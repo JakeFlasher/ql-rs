@@ -5831,3 +5831,112 @@ mod pasquariello_central_bank_fx_tests {
         }
     }
 }
+
+/// Input specification for the Christiansen, Ranaldo & Söderlind (2011) logistic smooth
+/// transition volatility-regime FX carry trade factor beta model (`evaluate_christiansen_ranaldo_soderlind_regime_fx_carry_beta`).
+///
+/// Reference: Christiansen, C., Ranaldo, A., & Söderlind, P. (2011), "The time-varying
+/// systematic risk of carry trade strategies," *Journal of Financial and Quantitative Analysis* 46(4), 1107–1125.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChristiansenRanaldoSoderlindCarrySpec<S: Real> {
+    /// Baseline tranquil-regime equity market beta of the FX carry trade $\beta_{\text{eq},0}$ (e.g., `0.15`).
+    pub tranquil_equity_beta: S,
+    /// Incremental crisis-regime equity beta jump $\Delta\beta_{\text{eq,crisis}} > 0$ (e.g., `0.68`).
+    pub crisis_equity_beta_increment: S,
+    /// Global FX volatility / VIX transition variable $V_t$ minus threshold $c_V$ (e.g., `0.04`).
+    pub fx_volatility_regime_gap: S,
+    /// Logistic smooth-transition speed $\gamma_{\text{LSTR}} > 0$ (e.g., `12.0`).
+    pub transition_steepness: S,
+    /// Global equity risk premium $\lambda_{\text{eq}} > 0$ (annualized decimal, e.g., `0.065`).
+    pub equity_risk_premium: S,
+}
+
+/// Output metrics for [`evaluate_christiansen_ranaldo_soderlind_regime_fx_carry_beta`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChristiansenRanaldoSoderlindCarryMetrics<S: Real> {
+    /// Logistic Smooth Transition Regression (LSTR) stress regime weight $G(V_t) \in (0, 1)$.
+    pub logistic_turbulence_weight: S,
+    /// Regime-dependent FX carry equity beta $\beta_{\text{carry},\text{eq}}(V_t)$.
+    pub state_dependent_equity_beta: S,
+    /// Safe-haven bond beta reversal $\beta_{\text{carry},\text{bond}}(V_t) < 0$ during high FX volatility.
+    pub state_dependent_bond_beta: S,
+    /// Systematic regime-conditional carry risk premium in basis points.
+    pub regime_conditional_carry_premium_bps: S,
+}
+
+/// Evaluates the Christiansen, Ranaldo & Söderlind (2011) Logistic Smooth Transition Regression
+/// (LSTR) model of FX carry trade risk, demonstrating that carry strategies exhibit near-zero
+/// equity beta in calm regimes but experience a sharp surge in equity beta and negative bond
+/// beta when FX volatility crosses the turbulence threshold.
+pub fn evaluate_christiansen_ranaldo_soderlind_regime_fx_carry_beta<S: Real>(
+    spec: &ChristiansenRanaldoSoderlindCarrySpec<S>,
+) -> ChristiansenRanaldoSoderlindCarryMetrics<S> {
+    let b0 = spec.tranquil_equity_beta;
+    let db = spec.crisis_equity_beta_increment.max_val(S::from_f64(0.0));
+    let v_gap = spec.fx_volatility_regime_gap;
+    let gam = spec.transition_steepness.max_val(S::from_f64(0.10));
+    let erp = spec.equity_risk_premium.max_val(S::from_f64(1e-4));
+
+    let g_wt = S::one() / (S::one() + (-gam * v_gap).exp());
+    let beta_eq = b0 + g_wt * db;
+    let beta_bond =
+        S::from_f64(0.05) - S::from_f64(0.45) * g_wt * (S::one() + S::from_f64(0.5) * db);
+    let carry_rp_bps = S::from_f64(10_000.0) * (beta_eq * erp - S::from_f64(0.025) * beta_bond);
+
+    ChristiansenRanaldoSoderlindCarryMetrics {
+        logistic_turbulence_weight: g_wt,
+        state_dependent_equity_beta: beta_eq,
+        state_dependent_bond_beta: beta_bond,
+        regime_conditional_carry_premium_bps: carry_rp_bps,
+    }
+}
+
+#[cfg(test)]
+mod christiansen_ranaldo_soderlind_carry_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn christiansen_ranaldo_soderlind_carry_invariants_and_ad_parity() {
+        let x0 = [0.15_f64, 0.68, 0.04, 12.0, 0.065];
+        let mk = |v: [f64; 5]| ChristiansenRanaldoSoderlindCarrySpec {
+            tranquil_equity_beta: v[0],
+            crisis_equity_beta_increment: v[1],
+            fx_volatility_regime_gap: v[2],
+            transition_steepness: v[3],
+            equity_risk_premium: v[4],
+        };
+        let base = evaluate_christiansen_ranaldo_soderlind_regime_fx_carry_beta(&mk(x0));
+        assert!(base.logistic_turbulence_weight > 0.5 && base.logistic_turbulence_weight < 1.0);
+        assert!(base.state_dependent_equity_beta > x0[0]);
+        assert!(base.state_dependent_bond_beta < 0.0);
+
+        let mut calm = x0;
+        calm[2] = -0.15;
+        let r_calm = evaluate_christiansen_ranaldo_soderlind_regime_fx_carry_beta(&mk(calm));
+        assert!(r_calm.state_dependent_equity_beta < base.state_dependent_equity_beta);
+
+        let dual_spec = ChristiansenRanaldoSoderlindCarrySpec {
+            tranquil_equity_beta: Dual::<5>::variable(x0[0], 0),
+            crisis_equity_beta_increment: Dual::<5>::variable(x0[1], 1),
+            fx_volatility_regime_gap: Dual::<5>::variable(x0[2], 2),
+            transition_steepness: Dual::<5>::variable(x0[3], 3),
+            equity_risk_premium: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_christiansen_ranaldo_soderlind_regime_fx_carry_beta(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_christiansen_ranaldo_soderlind_regime_fx_carry_beta(&mk(xp))
+                .regime_conditional_carry_premium_bps;
+            let ym = evaluate_christiansen_ranaldo_soderlind_regime_fx_carry_beta(&mk(xm))
+                .regime_conditional_carry_premium_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.regime_conditional_carry_premium_bps.d[i].abs() > 1e-9);
+            assert!((ad.regime_conditional_carry_premium_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

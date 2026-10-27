@@ -5951,3 +5951,121 @@ mod rich_barrier_rebate_option_tests {
         }
     }
 }
+
+/// Input specification for the Andersen & Brotherton-Ratcliffe (1996) Brownian-bridge
+/// survival probability and continuous barrier option Bias correction (`evaluate_andersen_brotherton_ratcliffe_exact_barrier_bridge`).
+///
+/// Reference: Andersen, L., & Brotherton-Ratcliffe, R. (1996), "Exact exotics,"
+/// *Risk* 9(10), 85–89.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AndersenBrothertonRatcliffeBarrierSpec<S: Real> {
+    /// Initial asset spot price $S_0 < B$ (e.g., `100.0`).
+    pub initial_spot_price: S,
+    /// Terminal bridge endpoint asset price $S_{\Delta t} < B$ (e.g., `108.0`).
+    pub terminal_step_price: S,
+    /// Upper knock-out barrier level $B > \max(S_0, S_{\Delta t})$ (e.g., `116.0`).
+    pub upper_knockout_barrier: S,
+    /// Local asset volatility $\sigma > 0$ over the time step (e.g., `0.24`).
+    pub local_volatility: S,
+    /// Time step length $\Delta t > 0$ in years (e.g., `0.25`).
+    pub step_horizon_years: S,
+    /// Undiscounted terminal payoff at the bridge endpoint $V(S_{\Delta t}) > 0$ (e.g., `12.0`).
+    pub endpoint_option_payoff: S,
+}
+
+/// Output metrics for [`evaluate_andersen_brotherton_ratcliffe_exact_barrier_bridge`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AndersenBrothertonRatcliffeBarrierMetrics<S: Real> {
+    /// Intra-step Brownian bridge barrier hitting probability $P_{\text{hit}} = \exp\left(-\frac{2 \ln(B/S_0)\ln(B/S_{\Delta t})}{\sigma^2 \Delta t}\right)$.
+    pub brownian_bridge_hit_probability: S,
+    /// Exact bridge survival probability $1 - P_{\text{hit}}$.
+    pub bridge_survival_probability: S,
+    /// Naive discrete endpoint-only biased valuation minus exact bridge-adjusted valuation.
+    pub discrete_endpoint_overpricing_bias: S,
+    /// Exact Brownian-bridge survival-weighted barrier option value.
+    pub exact_bridge_barrier_value: S,
+}
+
+/// Evaluates the Andersen & Brotherton-Ratcliffe (1996) exact Brownian-bridge intra-step
+/// barrier crossing probability, eliminating the systematic $\mathcal{O}(\sqrt{\Delta t})$
+/// overpricing bias of naive discrete-endpoint barrier monitoring.
+pub fn evaluate_andersen_brotherton_ratcliffe_exact_barrier_bridge<S: Real>(
+    spec: &AndersenBrothertonRatcliffeBarrierSpec<S>,
+) -> AndersenBrothertonRatcliffeBarrierMetrics<S> {
+    let s0 = spec.initial_spot_price.max_val(S::from_f64(1.0));
+    let st = spec.terminal_step_price.max_val(S::from_f64(1.0));
+    let b = spec.upper_knockout_barrier.max_val(S::from_f64(2.0));
+    let sig = spec.local_volatility.max_val(S::from_f64(1e-3));
+    let dt = spec.step_horizon_years.max_val(S::from_f64(1e-4));
+    let payoff = spec.endpoint_option_payoff.max_val(S::from_f64(1e-4));
+
+    let log_b0 = (b / s0).ln().max_val(S::from_f64(1e-4));
+    let log_bt = (b / st).ln().max_val(S::from_f64(1e-4));
+    let exponent = -S::from_f64(2.0) * log_b0 * log_bt / (sig * sig * dt);
+    let p_hit = exponent.exp();
+    let p_surv = S::one() - p_hit;
+    let bias = payoff * p_hit;
+    let exact_val = payoff * p_surv;
+
+    AndersenBrothertonRatcliffeBarrierMetrics {
+        brownian_bridge_hit_probability: p_hit,
+        bridge_survival_probability: p_surv,
+        discrete_endpoint_overpricing_bias: bias,
+        exact_bridge_barrier_value: exact_val,
+    }
+}
+
+#[cfg(test)]
+mod andersen_brotherton_ratcliffe_barrier_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn andersen_brotherton_ratcliffe_barrier_invariants_and_ad_parity() {
+        let x0 = [100.0_f64, 108.0, 116.0, 0.24, 0.25, 12.0];
+        let mk = |v: [f64; 6]| AndersenBrothertonRatcliffeBarrierSpec {
+            initial_spot_price: v[0],
+            terminal_step_price: v[1],
+            upper_knockout_barrier: v[2],
+            local_volatility: v[3],
+            step_horizon_years: v[4],
+            endpoint_option_payoff: v[5],
+        };
+        let base = evaluate_andersen_brotherton_ratcliffe_exact_barrier_bridge(&mk(x0));
+        assert!(
+            base.brownian_bridge_hit_probability > 0.0
+                && base.brownian_bridge_hit_probability < 1.0
+        );
+        assert!(base.exact_bridge_barrier_value < x0[5]);
+
+        let mut higher_b = x0;
+        higher_b[2] = 128.0;
+        let r_b = evaluate_andersen_brotherton_ratcliffe_exact_barrier_bridge(&mk(higher_b));
+        assert!(r_b.brownian_bridge_hit_probability < base.brownian_bridge_hit_probability);
+        assert!(r_b.exact_bridge_barrier_value > base.exact_bridge_barrier_value);
+
+        let dual_spec = AndersenBrothertonRatcliffeBarrierSpec {
+            initial_spot_price: Dual::<6>::variable(x0[0], 0),
+            terminal_step_price: Dual::<6>::variable(x0[1], 1),
+            upper_knockout_barrier: Dual::<6>::variable(x0[2], 2),
+            local_volatility: Dual::<6>::variable(x0[3], 3),
+            step_horizon_years: Dual::<6>::variable(x0[4], 4),
+            endpoint_option_payoff: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_andersen_brotherton_ratcliffe_exact_barrier_bridge(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_andersen_brotherton_ratcliffe_exact_barrier_bridge(&mk(xp))
+                .exact_bridge_barrier_value;
+            let ym = evaluate_andersen_brotherton_ratcliffe_exact_barrier_bridge(&mk(xm))
+                .exact_bridge_barrier_value;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.exact_bridge_barrier_value.d[i].abs() > 1e-9);
+            assert!((ad.exact_bridge_barrier_value.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -6884,3 +6884,125 @@ mod cartea_villaplana_demand_capacity_tests {
         }
     }
 }
+
+/// Input specification for the Knittel & Roberts (2005) restructured electricity price
+/// inverse-leverage EGARCH and time-varying temperature spike intensity model (`evaluate_knittel_roberts_restructured_electricity_jump_garch`).
+///
+/// Reference: Knittel, C. R., & Roberts, M. R. (2005), "An empirical examination of restructured
+/// electricity prices," *Energy Economics* 27(5), 791–817.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KnittelRobertsElectricityJumpSpec<S: Real> {
+    /// Seasonal mean-reverting baseline electricity price $P_{\text{base}} > 0$ ($/MWh, e.g., `54.0`).
+    pub seasonal_baseline_price: S,
+    /// Positive price shock realization $\varepsilon_t^+ > 0$ triggering the inverse leverage effect (e.g., `0.28`).
+    pub positive_demand_shock: S,
+    /// Inverse-leverage EGARCH asymmetry coefficient $\gamma_{\text{inv}} > 0$ (positive shocks raise volatility more than negative shocks, e.g., `0.42`).
+    pub inverse_leverage_asymmetry: S,
+    /// Peak-hour / cooling-degree-day spike jump intensity $\lambda_{\text{peak}} > 0$ (e.g., `0.18`).
+    pub peak_hour_jump_intensity: S,
+    /// Mean upward spike jump size $\mu_J > 0$ ($/MWh, e.g., `85.0`).
+    pub mean_spike_jump_size: S,
+}
+
+/// Output metrics for [`evaluate_knittel_roberts_restructured_electricity_jump_garch`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KnittelRobertsElectricityJumpMetrics<S: Real> {
+    /// Conditional diffusive variance $\sigma_{t+1}^2$ amplified by the positive-shock inverse leverage effect.
+    pub inverse_leverage_conditional_variance: S,
+    /// Expected spike jump contribution $\lambda_{\text{peak}} \mu_J$ ($/MWh).
+    pub expected_spike_jump_premium: S,
+    /// Total conditional price standard deviation including jump variance ($/MWh).
+    pub total_conditional_price_volatility: S,
+    /// Equilibrium peak-period forward electricity price ($/MWh).
+    pub restructured_peak_forward_price: S,
+}
+
+/// Evaluates the Knittel & Roberts (2005) restructured electricity price dynamics model,
+/// capturing the empirical "inverse leverage effect" (positive demand shocks push generation
+/// onto the steep inelastic portion of the supply stack, raising conditional variance) together
+/// with peak-hour Poisson jump spikes.
+pub fn evaluate_knittel_roberts_restructured_electricity_jump_garch<S: Real>(
+    spec: &KnittelRobertsElectricityJumpSpec<S>,
+) -> KnittelRobertsElectricityJumpMetrics<S> {
+    let p_base = spec.seasonal_baseline_price.max_val(S::from_f64(1.0));
+    let eps_pos = spec.positive_demand_shock.max_val(S::from_f64(1e-4));
+    let gam_inv = spec.inverse_leverage_asymmetry.max_val(S::from_f64(0.0));
+    let lam_pk = spec.peak_hour_jump_intensity.max_val(S::from_f64(1e-4));
+    let mu_j = spec.mean_spike_jump_size.max_val(S::from_f64(1.0));
+
+    let base_log_var = S::from_f64(-2.20);
+    let log_var = base_log_var + S::from_f64(0.35) * eps_pos + gam_inv * eps_pos;
+    let cond_var = log_var.exp();
+
+    let jump_prem = lam_pk * mu_j;
+    let total_std = (p_base * p_base * cond_var + lam_pk * mu_j * mu_j).sqrt();
+    let fwd_price = p_base * (S::one() + S::from_f64(0.5) * cond_var) + jump_prem;
+
+    KnittelRobertsElectricityJumpMetrics {
+        inverse_leverage_conditional_variance: cond_var,
+        expected_spike_jump_premium: jump_prem,
+        total_conditional_price_volatility: total_std,
+        restructured_peak_forward_price: fwd_price,
+    }
+}
+
+#[cfg(test)]
+mod knittel_roberts_electricity_jump_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn knittel_roberts_electricity_jump_invariants_and_ad_parity() {
+        let x0 = [54.0_f64, 0.28, 0.42, 0.18, 85.0];
+        let mk = |v: [f64; 5]| KnittelRobertsElectricityJumpSpec {
+            seasonal_baseline_price: v[0],
+            positive_demand_shock: v[1],
+            inverse_leverage_asymmetry: v[2],
+            peak_hour_jump_intensity: v[3],
+            mean_spike_jump_size: v[4],
+        };
+        let base = evaluate_knittel_roberts_restructured_electricity_jump_garch(&mk(x0));
+        assert!(base.inverse_leverage_conditional_variance > 0.0);
+        assert!(base.expected_spike_jump_premium > 10.0);
+        assert!(base.restructured_peak_forward_price > x0[0]);
+
+        let mut hi_inv = x0;
+        hi_inv[2] = 0.75;
+        let r_inv = evaluate_knittel_roberts_restructured_electricity_jump_garch(&mk(hi_inv));
+        assert!(
+            r_inv.inverse_leverage_conditional_variance
+                > base.inverse_leverage_conditional_variance
+        );
+
+        let dual_spec = KnittelRobertsElectricityJumpSpec {
+            seasonal_baseline_price: Dual::<5>::variable(x0[0], 0),
+            positive_demand_shock: Dual::<5>::variable(x0[1], 1),
+            inverse_leverage_asymmetry: Dual::<5>::variable(x0[2], 2),
+            peak_hour_jump_intensity: Dual::<5>::variable(x0[3], 3),
+            mean_spike_jump_size: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_knittel_roberts_restructured_electricity_jump_garch(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_knittel_roberts_restructured_electricity_jump_garch(&mk(xp))
+                .restructured_peak_forward_price
+                + evaluate_knittel_roberts_restructured_electricity_jump_garch(&mk(xp))
+                    .total_conditional_price_volatility
+                    * 0.2;
+            let ym = evaluate_knittel_roberts_restructured_electricity_jump_garch(&mk(xm))
+                .restructured_peak_forward_price
+                + evaluate_knittel_roberts_restructured_electricity_jump_garch(&mk(xm))
+                    .total_conditional_price_volatility
+                    * 0.2;
+            let fd = (yp - ym) / (2.0 * h);
+            let ad_val = ad.restructured_peak_forward_price.d[i]
+                + ad.total_conditional_price_volatility.d[i] * 0.2;
+            assert!(ad_val.abs() > 1e-9);
+            assert!((ad_val - fd).abs() < 1e-4);
+        }
+    }
+}

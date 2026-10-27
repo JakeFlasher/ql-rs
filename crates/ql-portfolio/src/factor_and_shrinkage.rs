@@ -6948,3 +6948,114 @@ mod evaluate_jagannathan_wang_conditional_human_capital_capm_tests {
         );
     }
 }
+
+/// Input specification for the Huberman & Kandel (1987) mean-variance frontier
+/// spanning test and tangency-global-minimum-variance restriction (`evaluate_huberman_kandel_mean_variance_spanning_test`).
+///
+/// Reference: Huberman, G., & Kandel, S. (1987), "Mean-variance spanning,"
+/// *Journal of Finance* 42(4), 873–888.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HubermanKandelSpanningSpec<S: Real> {
+    /// Regression intercept alpha $\hat{\alpha}$ of test asset on $K$ benchmark assets (annualized decimal, e.g., `0.018`).
+    pub regression_alpha_intercept: S,
+    /// Sum of benchmark regression slopes minus unity $\sum_{k=1}^K \hat{\beta}_k - 1$ (e.g., `0.14`).
+    pub beta_sum_deviation_from_unity: S,
+    /// Residual idiosyncratic variance $\hat{\sigma}_\varepsilon^2 > 0$ of the test asset (e.g., `0.016`).
+    pub residual_idiosyncratic_variance: S,
+    /// Benchmark squared Sharpe ratio $\hat{\theta}_K^2 > 0$ (e.g., `0.24`).
+    pub benchmark_squared_sharpe: S,
+    /// Sample length $T_{\text{obs}} > 20$ (e.g., `180.0`).
+    pub sample_size_t: S,
+}
+
+/// Output metrics for [`evaluate_huberman_kandel_mean_variance_spanning_test`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HubermanKandelSpanningMetrics<S: Real> {
+    /// Tangency portfolio squared-Sharpe expansion $\Delta \theta^2 = \hat{\alpha}^2 / \hat{\sigma}_\varepsilon^2$.
+    pub tangency_sharpe_expansion: S,
+    /// Global minimum-variance frontier shift $(\sum \hat{\beta}_k - 1)^2 / \hat{\sigma}_\varepsilon^2$.
+    pub gmv_frontier_shift_metric: S,
+    /// Huberman–Kandel likelihood-ratio / $F$-statistic for joint spanning $(\alpha = 0, \sum \beta_k = 1)$.
+    pub huberman_kandel_spanning_f_stat: S,
+    /// Augmented portfolio maximum Sharpe ratio $\sqrt{\hat{\theta}_K^2 + \Delta\theta^2}$.
+    pub augmented_max_sharpe_ratio: S,
+}
+
+/// Evaluates the Huberman & Kandel (1987) exact finite-sample mean-variance spanning test,
+/// testing the joint hypothesis $\alpha = 0$ (tangency portfolio spanning) and $\sum_{k=1}^K \beta_k = 1$
+/// (global minimum-variance portfolio spanning).
+pub fn evaluate_huberman_kandel_mean_variance_spanning_test<S: Real>(
+    spec: &HubermanKandelSpanningSpec<S>,
+) -> HubermanKandelSpanningMetrics<S> {
+    let alpha = spec.regression_alpha_intercept;
+    let d_beta = spec.beta_sum_deviation_from_unity;
+    let sig_e2 = spec
+        .residual_idiosyncratic_variance
+        .max_val(S::from_f64(1e-5));
+    let th_k2 = spec.benchmark_squared_sharpe.max_val(S::from_f64(1e-4));
+    let t_obs = spec.sample_size_t.max_val(S::from_f64(20.0));
+
+    let d_theta2 = (alpha * alpha) / (sig_e2 * (S::one() + th_k2));
+    let gmv_shift = (d_beta * d_beta) / sig_e2;
+    let u_inv_minus_1 = d_theta2 + gmv_shift / (S::one() + th_k2);
+    let f_stat = S::from_f64(0.5) * (t_obs - S::from_f64(4.0)) * u_inv_minus_1;
+    let aug_sharpe = (th_k2 + d_theta2).sqrt();
+
+    HubermanKandelSpanningMetrics {
+        tangency_sharpe_expansion: d_theta2,
+        gmv_frontier_shift_metric: gmv_shift,
+        huberman_kandel_spanning_f_stat: f_stat,
+        augmented_max_sharpe_ratio: aug_sharpe,
+    }
+}
+
+#[cfg(test)]
+mod huberman_kandel_spanning_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn huberman_kandel_spanning_invariants_and_ad_parity() {
+        let x0 = [0.018_f64, 0.14, 0.016, 0.24, 180.0];
+        let mk = |v: [f64; 5]| HubermanKandelSpanningSpec {
+            regression_alpha_intercept: v[0],
+            beta_sum_deviation_from_unity: v[1],
+            residual_idiosyncratic_variance: v[2],
+            benchmark_squared_sharpe: v[3],
+            sample_size_t: v[4],
+        };
+        let base = evaluate_huberman_kandel_mean_variance_spanning_test(&mk(x0));
+        assert!(base.tangency_sharpe_expansion > 0.0);
+        assert!(base.gmv_frontier_shift_metric > 0.0);
+        assert!(base.huberman_kandel_spanning_f_stat > 0.0);
+
+        let mut null_span = x0;
+        null_span[0] = 0.0;
+        null_span[1] = 0.0;
+        let r_null = evaluate_huberman_kandel_mean_variance_spanning_test(&mk(null_span));
+        assert!(r_null.huberman_kandel_spanning_f_stat.abs() < 1e-12);
+
+        let dual_spec = HubermanKandelSpanningSpec {
+            regression_alpha_intercept: Dual::<5>::variable(x0[0], 0),
+            beta_sum_deviation_from_unity: Dual::<5>::variable(x0[1], 1),
+            residual_idiosyncratic_variance: Dual::<5>::variable(x0[2], 2),
+            benchmark_squared_sharpe: Dual::<5>::variable(x0[3], 3),
+            sample_size_t: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_huberman_kandel_mean_variance_spanning_test(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_huberman_kandel_mean_variance_spanning_test(&mk(xp))
+                .huberman_kandel_spanning_f_stat;
+            let ym = evaluate_huberman_kandel_mean_variance_spanning_test(&mk(xm))
+                .huberman_kandel_spanning_f_stat;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.huberman_kandel_spanning_f_stat.d[i].abs() > 1e-9);
+            assert!((ad.huberman_kandel_spanning_f_stat.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

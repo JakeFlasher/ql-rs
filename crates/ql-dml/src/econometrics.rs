@@ -11117,3 +11117,118 @@ mod corsi_audrino_reno_har_cascade_tests {
         }
     }
 }
+
+/// Input specification for the Todorov & Bollerslev (2010) high-frequency multipower
+/// disentangled continuous vs rough/jump systematic beta estimator (`evaluate_todorov_bollerslev_disentangled_continuous_jump_beta`).
+///
+/// Reference: Todorov, V., & Bollerslev, T. (2010), "Jumps and betas: A new framework for
+/// disentangling and estimating systematic risks," *Journal of Econometrics* 157(2), 220–235.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TodorovBollerslevJumpBetaSpec<S: Real> {
+    /// Truncated diffusive covariation $\widehat{C}_{i,M}^c > 0$ between asset $i$ and market $M$ (e.g., `0.024`).
+    pub truncated_continuous_covariation: S,
+    /// Truncated diffusive market integrated variance $\widehat{V}_M^c > 0$ (e.g., `0.022`).
+    pub truncated_market_continuous_variance: S,
+    /// Higher-order power co-jump variation $\sum (\Delta_{j} p_i \Delta_{j} p_M)^2 > 0$ (e.g., `0.00042`).
+    pub quartic_cojump_variation: S,
+    /// Higher-order power market jump variation $\sum (\Delta_{j} p_M)^4 > 0$ (e.g., `0.00031`).
+    pub quartic_market_jump_variation: S,
+    /// Continuous vs jump risk premium ratio $\lambda_J / \lambda_c > 1$ (e.g., `1.65`).
+    pub jump_to_continuous_premium_ratio: S,
+}
+
+/// Output metrics for [`evaluate_todorov_bollerslev_disentangled_continuous_jump_beta`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TodorovBollerslevJumpBetaMetrics<S: Real> {
+    /// Disentangled diffusive continuous systematic beta $\hat{\beta}_i^c = \widehat{C}_{i,M}^c / \widehat{V}_M^c$.
+    pub continuous_diffusive_beta: S,
+    /// Disentangled systematic jump beta $\hat{\beta}_i^d = \text{sign}(\widehat{C}_{i,M}) \sqrt{\sum (\Delta p_i \Delta p_M)^2 / \sum (\Delta p_M)^4}$.
+    pub systematic_jump_beta: S,
+    /// Jump-to-continuous beta divergence wedge $\hat{\beta}_i^d - \hat{\beta}_i^c$.
+    pub jump_continuous_beta_wedge: S,
+    /// Disentangled two-beta expected excess return multiplier.
+    pub disentangled_two_beta_risk_score: S,
+}
+
+/// Evaluates the Todorov & Bollerslev (2010) high-frequency disentangled continuous and
+/// jump beta estimators $(\hat{\beta}_i^c, \hat{\beta}_i^d)$, using truncated bipower variation
+/// for diffusive co-movement and quartic multipower variation to isolate systematic jump risk.
+pub fn evaluate_todorov_bollerslev_disentangled_continuous_jump_beta<S: Real>(
+    spec: &TodorovBollerslevJumpBetaSpec<S>,
+) -> TodorovBollerslevJumpBetaMetrics<S> {
+    let cov_c = spec
+        .truncated_continuous_covariation
+        .max_val(S::from_f64(1e-6));
+    let var_mc = spec
+        .truncated_market_continuous_variance
+        .max_val(S::from_f64(1e-5));
+    let q_coj = spec.quartic_cojump_variation.max_val(S::from_f64(1e-8));
+    let q_mj = spec
+        .quartic_market_jump_variation
+        .max_val(S::from_f64(1e-8));
+    let prem_ratio = spec
+        .jump_to_continuous_premium_ratio
+        .max_val(S::from_f64(0.20));
+
+    let beta_c = cov_c / var_mc;
+    let beta_d = (q_coj / q_mj).sqrt();
+    let wedge = beta_d - beta_c;
+    let score = S::from_f64(0.045) * (beta_c + prem_ratio * beta_d);
+
+    TodorovBollerslevJumpBetaMetrics {
+        continuous_diffusive_beta: beta_c,
+        systematic_jump_beta: beta_d,
+        jump_continuous_beta_wedge: wedge,
+        disentangled_two_beta_risk_score: score,
+    }
+}
+
+#[cfg(test)]
+mod todorov_bollerslev_jump_beta_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn todorov_bollerslev_jump_beta_invariants_and_ad_parity() {
+        let x0 = [0.024_f64, 0.022, 0.00042, 0.00031, 1.65];
+        let mk = |v: [f64; 5]| TodorovBollerslevJumpBetaSpec {
+            truncated_continuous_covariation: v[0],
+            truncated_market_continuous_variance: v[1],
+            quartic_cojump_variation: v[2],
+            quartic_market_jump_variation: v[3],
+            jump_to_continuous_premium_ratio: v[4],
+        };
+        let base = evaluate_todorov_bollerslev_disentangled_continuous_jump_beta(&mk(x0));
+        assert!(base.continuous_diffusive_beta > 1.0);
+        assert!(base.systematic_jump_beta > base.continuous_diffusive_beta);
+        assert!(base.jump_continuous_beta_wedge > 0.0);
+
+        let mut hi_coj = x0;
+        hi_coj[2] = 0.00060;
+        let r_coj = evaluate_todorov_bollerslev_disentangled_continuous_jump_beta(&mk(hi_coj));
+        assert!(r_coj.systematic_jump_beta > base.systematic_jump_beta);
+
+        let dual_spec = TodorovBollerslevJumpBetaSpec {
+            truncated_continuous_covariation: Dual::<5>::variable(x0[0], 0),
+            truncated_market_continuous_variance: Dual::<5>::variable(x0[1], 1),
+            quartic_cojump_variation: Dual::<5>::variable(x0[2], 2),
+            quartic_market_jump_variation: Dual::<5>::variable(x0[3], 3),
+            jump_to_continuous_premium_ratio: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_todorov_bollerslev_disentangled_continuous_jump_beta(&dual_spec);
+        let h = 1e-7;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_todorov_bollerslev_disentangled_continuous_jump_beta(&mk(xp))
+                .disentangled_two_beta_risk_score;
+            let ym = evaluate_todorov_bollerslev_disentangled_continuous_jump_beta(&mk(xm))
+                .disentangled_two_beta_risk_score;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.disentangled_two_beta_risk_score.d[i].abs() > 1e-9);
+            assert!((ad.disentangled_two_beta_risk_score.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

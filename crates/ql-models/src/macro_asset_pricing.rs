@@ -11410,3 +11410,127 @@ mod yogo_nonseparable_durable_sdf_tests {
         }
     }
 }
+
+/// Input configuration for the Pástor & Veronesi (2009) technological revolution
+/// Bayesian learning and endogenous adoption SDF model (`evaluate_pastor_veronesi_technological_revolution_adoption_sdf`).
+///
+/// Reference: Pástor, Ľ., & Veronesi, P. (2009), "Technological revolutions and stock prices,"
+/// *American Economic Review* 99(4), 1451–1483.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PastorVeronesiTechnologicalConfig<S: Real> {
+    /// Posterior mean productivity gain $\hat{\psi}_t > 0$ of the new technology (e.g., `0.032`).
+    pub posterior_productivity_mean: S,
+    /// Posterior learning uncertainty variance $\hat{\sigma}_{\psi,t}^2 > 0$ about new-technology productivity (e.g., `0.018`).
+    pub learning_uncertainty_variance: S,
+    /// Economy-wide adoption progress weight $\omega_{\text{adopt}} \in (0.05, 0.95)$ transitioning risk from idiosyncratic to systematic (e.g., `0.42`).
+    pub economy_adoption_share: S,
+    /// Representative agent relative risk aversion $\gamma > 1$ (e.g., `4.0`).
+    pub risk_aversion_gamma: S,
+    /// Fundamental cash-flow volatility $\sigma_c > 0$ (e.g., `0.15`).
+    pub fundamental_volatility: S,
+}
+
+/// Output report for [`evaluate_pastor_veronesi_technological_revolution_adoption_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PastorVeronesiTechnologicalReport<S: Real> {
+    /// Convexity-driven valuation multiple $M/B$ of new-economy firms prior to full adoption.
+    pub new_economy_market_to_book: S,
+    /// Systematic discount-rate beta $\beta_{\text{sys}}(\omega_{\text{adopt}})$ rising as adoption progresses.
+    pub adoption_systematic_beta: S,
+    /// Total return volatility of new-technology stocks including Bayesian learning revisions.
+    pub new_technology_return_volatility: S,
+    /// Equilibrium expected excess return (in basis points) as idiosyncratic learning risk turns systematic.
+    pub adoption_equilibrium_risk_premium_bps: S,
+}
+
+/// Evaluates the Pástor & Veronesi (2009) technological revolution asset pricing model,
+/// explaining why new-economy stocks initially command high market-to-book multiples under
+/// idiosyncratic parameter uncertainty ($\hat{\sigma}_{\psi,t}^2$), followed by a surge in
+/// systematic beta and discount rates once large-scale adoption embeds the technology into the aggregate SDF.
+pub fn evaluate_pastor_veronesi_technological_revolution_adoption_sdf<S: Real>(
+    cfg: &PastorVeronesiTechnologicalConfig<S>,
+) -> PastorVeronesiTechnologicalReport<S> {
+    let psi_m = cfg.posterior_productivity_mean.max_val(S::from_f64(1e-4));
+    let sig_psi2 = cfg.learning_uncertainty_variance.max_val(S::from_f64(1e-5));
+    let w_ad = cfg
+        .economy_adoption_share
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+    let gam = cfg.risk_aversion_gamma.max_val(S::from_f64(0.50));
+    let sig_c = cfg.fundamental_volatility.max_val(S::from_f64(1e-3));
+
+    let idio_convexity = S::from_f64(8.5) * (S::one() - w_ad) * sig_psi2;
+    let sys_discount_drag = S::from_f64(4.2) * gam * w_ad * sig_psi2;
+    let mb_ratio = S::from_f64(1.4) * (S::one() + S::from_f64(12.0) * psi_m + idio_convexity)
+        / (S::one() + sys_discount_drag);
+
+    let beta_sys = S::one() + S::from_f64(18.0) * w_ad * sig_psi2 / (sig_c * sig_c);
+    let ret_vol = (sig_c * sig_c + S::from_f64(14.0) * sig_psi2 * (S::one() + w_ad * w_ad)).sqrt();
+    let erp_bps = S::from_f64(10_000.0) * gam * beta_sys * (sig_c * sig_c + w_ad * sig_psi2);
+
+    PastorVeronesiTechnologicalReport {
+        new_economy_market_to_book: mb_ratio,
+        adoption_systematic_beta: beta_sys,
+        new_technology_return_volatility: ret_vol,
+        adoption_equilibrium_risk_premium_bps: erp_bps,
+    }
+}
+
+#[cfg(test)]
+mod pastor_veronesi_technological_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn pastor_veronesi_technological_sdf_invariants_and_ad_parity() {
+        let x0 = [0.032_f64, 0.018, 0.42, 4.0, 0.15];
+        let mk = |v: [f64; 5]| PastorVeronesiTechnologicalConfig {
+            posterior_productivity_mean: v[0],
+            learning_uncertainty_variance: v[1],
+            economy_adoption_share: v[2],
+            risk_aversion_gamma: v[3],
+            fundamental_volatility: v[4],
+        };
+        let base = evaluate_pastor_veronesi_technological_revolution_adoption_sdf(&mk(x0));
+        assert!(base.new_economy_market_to_book > 1.0);
+        assert!(base.adoption_systematic_beta > 1.0);
+        assert!(base.adoption_equilibrium_risk_premium_bps > 100.0);
+
+        let mut full_adopt = x0;
+        full_adopt[2] = 0.85;
+        let r_ad = evaluate_pastor_veronesi_technological_revolution_adoption_sdf(&mk(full_adopt));
+        assert!(r_ad.adoption_systematic_beta > base.adoption_systematic_beta);
+        assert!(r_ad.new_economy_market_to_book < base.new_economy_market_to_book);
+
+        let dual_cfg = PastorVeronesiTechnologicalConfig {
+            posterior_productivity_mean: Dual::<5>::variable(x0[0], 0),
+            learning_uncertainty_variance: Dual::<5>::variable(x0[1], 1),
+            economy_adoption_share: Dual::<5>::variable(x0[2], 2),
+            risk_aversion_gamma: Dual::<5>::variable(x0[3], 3),
+            fundamental_volatility: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_pastor_veronesi_technological_revolution_adoption_sdf(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_pastor_veronesi_technological_revolution_adoption_sdf(&mk(xp))
+                .adoption_equilibrium_risk_premium_bps
+                + evaluate_pastor_veronesi_technological_revolution_adoption_sdf(&mk(xp))
+                    .new_economy_market_to_book
+                    * 100.0;
+            let ym = evaluate_pastor_veronesi_technological_revolution_adoption_sdf(&mk(xm))
+                .adoption_equilibrium_risk_premium_bps
+                + evaluate_pastor_veronesi_technological_revolution_adoption_sdf(&mk(xm))
+                    .new_economy_market_to_book
+                    * 100.0;
+            let fd = (yp - ym) / (2.0 * h);
+            let ad_val = ad.adoption_equilibrium_risk_premium_bps.d[i]
+                + ad.new_economy_market_to_book.d[i] * 100.0;
+            assert!(ad_val.abs() > 1e-9);
+            assert!((ad_val - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -11702,3 +11702,123 @@ mod lomibao_zhu_conditional_bridge_cva_tests {
         }
     }
 }
+
+/// Input specification for the Kenyon (2010) post-crisis stochastic LIBOR-OIS basis
+/// and short-rate correlation XVA adjustment (`evaluate_kenyon_post_crisis_stochastic_basis_xva`).
+///
+/// Reference: Kenyon, C. (2010), "Short-rate pricing after the crisis," *Risk* 23(2), 83–87.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KenyonPostCrisisBasisXvaSpec<S: Real> {
+    /// OIS discounting short rate $r_{\text{OIS}} > 0$ (annualized decimal, e.g., `0.034`).
+    pub ois_discount_rate: S,
+    /// Tenor LIBOR-OIS basis spread $b_{\text{LOIS}} > 0$ (annualized decimal, e.g., `0.0042`).
+    pub libor_ois_basis_spread: S,
+    /// Basis spread volatility $\sigma_b > 0$ (annualized decimal, e.g., `0.0028`).
+    pub basis_spread_volatility: S,
+    /// Correlation $\rho_{b,\lambda} \in (-0.95, 0.95)$ between LIBOR-OIS basis spikes and counterparty default hazard (e.g., `0.62`).
+    pub basis_hazard_correlation: S,
+    /// Counterparty default intensity $\lambda_C > 0$ (annualized decimal, e.g., `0.025`).
+    pub counterparty_hazard_rate: S,
+    /// Swap maturity $T > 0$ in years (e.g., `5.0`).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_kenyon_post_crisis_stochastic_basis_xva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KenyonPostCrisisBasisXvaMetrics<S: Real> {
+    /// Deterministic multi-curve basis swap exposure PV (in basis points of notional).
+    pub deterministic_basis_exposure_bps: S,
+    /// Stochastic basis convexity adjustment from correlated OIS discounting & tenor projection (in bps).
+    pub stochastic_basis_convexity_bps: S,
+    /// Wrong-way basis-hazard correlation CVA surcharge (in basis points).
+    pub basis_wrong_way_cva_surcharge_bps: S,
+    /// Total Kenyon (2010) post-crisis stochastic-basis XVA charge (in basis points).
+    pub total_stochastic_basis_xva_bps: S,
+}
+
+/// Evaluates the Kenyon (2010) post-crisis stochastic basis and short-rate XVA model,
+/// capturing both the multi-curve convexity adjustment between OIS discounting and tenor
+/// LIBOR projection and the wrong-way risk between systemic LIBOR-OIS basis widening and
+/// counterparty default intensity.
+pub fn evaluate_kenyon_post_crisis_stochastic_basis_xva<S: Real>(
+    spec: &KenyonPostCrisisBasisXvaSpec<S>,
+) -> KenyonPostCrisisBasisXvaMetrics<S> {
+    let r_ois = spec.ois_discount_rate.max_val(S::from_f64(1e-4));
+    let b_lois = spec.libor_ois_basis_spread.max_val(S::from_f64(1e-5));
+    let sig_b = spec.basis_spread_volatility.max_val(S::from_f64(1e-5));
+    let rho_bl = spec
+        .basis_hazard_correlation
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+    let lam_c = spec.counterparty_hazard_rate.max_val(S::from_f64(1e-4));
+    let t = spec.maturity_years.max_val(S::from_f64(0.10));
+
+    let pv01 = (S::one() - (-r_ois * t).exp()) / r_ois;
+    let det_exp_bps = S::from_f64(10_000.0) * b_lois * pv01;
+    let conv_bps = S::from_f64(10_000.0) * S::from_f64(0.5) * sig_b * sig_b * t * pv01;
+
+    let pd = S::one() - (-lam_c * t).exp();
+    let lgd = S::from_f64(0.60);
+    let base_cva_bps = lgd * det_exp_bps * pd;
+    let wwr_surcharge_bps = base_cva_bps * rho_bl * (sig_b / b_lois) * t.sqrt() * S::from_f64(0.45);
+    let total_xva_bps = base_cva_bps + conv_bps + wwr_surcharge_bps;
+
+    KenyonPostCrisisBasisXvaMetrics {
+        deterministic_basis_exposure_bps: det_exp_bps,
+        stochastic_basis_convexity_bps: conv_bps,
+        basis_wrong_way_cva_surcharge_bps: wwr_surcharge_bps,
+        total_stochastic_basis_xva_bps: total_xva_bps,
+    }
+}
+
+#[cfg(test)]
+mod kenyon_post_crisis_basis_xva_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kenyon_post_crisis_basis_xva_invariants_and_ad_parity() {
+        let x0 = [0.034_f64, 0.0042, 0.0028, 0.62, 0.025, 5.0];
+        let mk = |v: [f64; 6]| KenyonPostCrisisBasisXvaSpec {
+            ois_discount_rate: v[0],
+            libor_ois_basis_spread: v[1],
+            basis_spread_volatility: v[2],
+            basis_hazard_correlation: v[3],
+            counterparty_hazard_rate: v[4],
+            maturity_years: v[5],
+        };
+        let base = evaluate_kenyon_post_crisis_stochastic_basis_xva(&mk(x0));
+        assert!(base.deterministic_basis_exposure_bps > 0.0);
+        assert!(base.basis_wrong_way_cva_surcharge_bps > 0.0);
+        assert!(base.total_stochastic_basis_xva_bps > 0.0);
+
+        let mut hi_rho = x0;
+        hi_rho[3] = 0.85;
+        let r_rho = evaluate_kenyon_post_crisis_stochastic_basis_xva(&mk(hi_rho));
+        assert!(r_rho.total_stochastic_basis_xva_bps > base.total_stochastic_basis_xva_bps);
+
+        let dual_spec = KenyonPostCrisisBasisXvaSpec {
+            ois_discount_rate: Dual::<6>::variable(x0[0], 0),
+            libor_ois_basis_spread: Dual::<6>::variable(x0[1], 1),
+            basis_spread_volatility: Dual::<6>::variable(x0[2], 2),
+            basis_hazard_correlation: Dual::<6>::variable(x0[3], 3),
+            counterparty_hazard_rate: Dual::<6>::variable(x0[4], 4),
+            maturity_years: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_kenyon_post_crisis_stochastic_basis_xva(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_kenyon_post_crisis_stochastic_basis_xva(&mk(xp))
+                .total_stochastic_basis_xva_bps;
+            let ym = evaluate_kenyon_post_crisis_stochastic_basis_xva(&mk(xm))
+                .total_stochastic_basis_xva_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.total_stochastic_basis_xva_bps.d[i].abs() > 1e-9);
+            assert!((ad.total_stochastic_basis_xva_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -6146,3 +6146,122 @@ mod jardet_monfort_pegoraro_term_structure_tests {
         }
     }
 }
+
+/// Input specification for the Bansal & Zhou (2002) Markov regime-switching CIR
+/// term structure model (`evaluate_bansal_zhou_regime_switching_term_structure`).
+///
+/// Reference: Bansal, R., & Zhou, H. (2002), "Term structure of interest rates with regime shifts,"
+/// *Journal of Finance* 57(5), 1997–2043.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BansalZhouRegimeTermStructureSpec<S: Real> {
+    /// Short rate factor in the normal expansion regime $x_{1,t} > 0$ (annualized decimal, e.g., `0.036`).
+    pub normal_regime_short_rate: S,
+    /// Short rate factor in the high-volatility stress regime $x_{2,t} > 0$ (annualized decimal, e.g., `0.058`).
+    pub stress_regime_short_rate: S,
+    /// Filtered probability of being in the stress regime $\pi_t \in (0, 1)$ (e.g., `0.28`).
+    pub stress_regime_probability: S,
+    /// Regime-transition risk premium parameter $\lambda_{\text{regime}} > 0$ (e.g., `0.35`).
+    pub regime_shift_risk_price: S,
+    /// Mean-reversion speed $\kappa_r > 0$ of short-rate factors (e.g., `0.42`).
+    pub factor_mean_reversion: S,
+    /// Bond maturity $\tau > 0$ in years (e.g., `7.0`).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_bansal_zhou_regime_switching_term_structure`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BansalZhouRegimeTermStructureMetrics<S: Real> {
+    /// Regime-weighted instantaneous short rate $r_t = (1 - \pi_t)x_{1,t} + \pi_t x_{2,t}$.
+    pub composite_short_rate: S,
+    /// Risk-neutral stress-regime probability $\pi_t^{\mathbb{Q}} > \pi_t$ distorted by regime-shift risk price.
+    pub risk_neutral_stress_probability: S,
+    /// Regime-switching yield term premium (in basis points).
+    pub regime_shift_term_premium_bps: S,
+    /// Equilibrium regime-switching zero-coupon bond yield $y_t(\tau)$ (annualized decimal).
+    pub regime_switching_bond_yield: S,
+}
+
+/// Evaluates the Bansal & Zhou (2002) regime-switching term structure model, capturing
+/// violations of the expectations hypothesis via state-dependent regime-shift risk prices
+/// that distort physical transition probabilities under $\mathbb{Q}$.
+pub fn evaluate_bansal_zhou_regime_switching_term_structure<S: Real>(
+    spec: &BansalZhouRegimeTermStructureSpec<S>,
+) -> BansalZhouRegimeTermStructureMetrics<S> {
+    let x1 = spec.normal_regime_short_rate.max_val(S::from_f64(1e-4));
+    let x2 = spec.stress_regime_short_rate.max_val(S::from_f64(1e-4));
+    let pi_p = spec
+        .stress_regime_probability
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95));
+    let lam_reg = spec.regime_shift_risk_price.max_val(S::from_f64(1e-4));
+    let kap = spec.factor_mean_reversion.max_val(S::from_f64(0.02));
+    let tau = spec.maturity_years.max_val(S::from_f64(0.10));
+
+    let r_t = (S::one() - pi_p) * x1 + pi_p * x2;
+    let pi_q = (pi_p * (S::one() + lam_reg)) / (S::one() + pi_p * lam_reg);
+    let b_tau = (S::one() - (-kap * tau).exp()) / (kap * tau);
+
+    let r_q = (S::one() - pi_q) * x1 + pi_q * x2;
+    let long_run_q = r_q + S::from_f64(0.25) * lam_reg * (x2 - x1).abs();
+    let y_tau = b_tau * r_q + (S::one() - b_tau) * long_run_q;
+    let y_p = b_tau * r_t + (S::one() - b_tau) * (S::from_f64(0.5) * (x1 + x2));
+    let tp_bps = S::from_f64(10_000.0) * (y_tau - y_p);
+
+    BansalZhouRegimeTermStructureMetrics {
+        composite_short_rate: r_t,
+        risk_neutral_stress_probability: pi_q,
+        regime_shift_term_premium_bps: tp_bps,
+        regime_switching_bond_yield: y_tau,
+    }
+}
+
+#[cfg(test)]
+mod bansal_zhou_regime_term_structure_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bansal_zhou_regime_term_structure_invariants_and_ad_parity() {
+        let x0 = [0.036_f64, 0.058, 0.28, 0.35, 0.42, 7.0];
+        let mk = |v: [f64; 6]| BansalZhouRegimeTermStructureSpec {
+            normal_regime_short_rate: v[0],
+            stress_regime_short_rate: v[1],
+            stress_regime_probability: v[2],
+            regime_shift_risk_price: v[3],
+            factor_mean_reversion: v[4],
+            maturity_years: v[5],
+        };
+        let base = evaluate_bansal_zhou_regime_switching_term_structure(&mk(x0));
+        assert!(base.risk_neutral_stress_probability > x0[2]);
+        assert!(base.regime_switching_bond_yield > base.composite_short_rate);
+
+        let mut hi_lam = x0;
+        hi_lam[3] = 0.60;
+        let r_lam = evaluate_bansal_zhou_regime_switching_term_structure(&mk(hi_lam));
+        assert!(r_lam.regime_switching_bond_yield > base.regime_switching_bond_yield);
+
+        let dual_spec = BansalZhouRegimeTermStructureSpec {
+            normal_regime_short_rate: Dual::<6>::variable(x0[0], 0),
+            stress_regime_short_rate: Dual::<6>::variable(x0[1], 1),
+            stress_regime_probability: Dual::<6>::variable(x0[2], 2),
+            regime_shift_risk_price: Dual::<6>::variable(x0[3], 3),
+            factor_mean_reversion: Dual::<6>::variable(x0[4], 4),
+            maturity_years: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_bansal_zhou_regime_switching_term_structure(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_bansal_zhou_regime_switching_term_structure(&mk(xp))
+                .regime_switching_bond_yield;
+            let ym = evaluate_bansal_zhou_regime_switching_term_structure(&mk(xm))
+                .regime_switching_bond_yield;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.regime_switching_bond_yield.d[i].abs() > 1e-9);
+            assert!((ad.regime_switching_bond_yield.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

@@ -6549,3 +6549,121 @@ mod broadie_kaya_affine_variance_tests {
         }
     }
 }
+
+/// Input specification for the Crosby & Davis (2011) ratio and price-weighted generalized
+/// variance swap valuation engine (`evaluate_crosby_davis_ratio_generalized_variance_swap`).
+///
+/// Reference: Crosby, J., & Davis, M. H. A. (2011), "Generalized variance swaps,"
+/// *Journal of Risk* 13(4), 63–96.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CrosbyDavisRatioVarswapSpec<S: Real> {
+    /// Asset 1 annualized variance $\sigma_1^2 > 0$ (e.g., `0.048`).
+    pub primary_asset_variance: S,
+    /// Benchmark/numeraire Asset 2 annualized variance $\sigma_2^2 > 0$ (e.g., `0.032`).
+    pub numeraire_asset_variance: S,
+    /// Instantaneous return correlation $\rho_{1,2} \in (-0.95, 0.95)$ between Asset 1 and Asset 2 (e.g., `0.55`).
+    pub cross_asset_correlation: S,
+    /// Generalized price-weighting power exponent $p$ on $(S_{1,t} / S_{2,t})^p$ (e.g., `0.40`).
+    pub ratio_power_weight_p: S,
+    /// Swap maturity $T > 0$ in years (e.g., `1.0`).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_crosby_davis_ratio_generalized_variance_swap`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CrosbyDavisRatioVarswapMetrics<S: Real> {
+    /// Unweighted log-ratio variance rate $\sigma_{\text{ratio}}^2 = \sigma_1^2 - 2\rho_{1,2}\sigma_1\sigma_2 + \sigma_2^2$.
+    pub unweighted_ratio_variance: S,
+    /// Convexity & measure-change adjustment from ratio power weight $(S_{1,t}/S_{2,t})^p$.
+    pub power_weight_convexity_adjustment: S,
+    /// Fair generalized ratio variance swap strike $K_{\text{var}}^{\text{CD}}$.
+    pub generalized_ratio_variance_strike: S,
+    /// Fair generalized ratio volatility strike in percent $100 \sqrt{K_{\text{var}}^{\text{CD}}}$.
+    pub generalized_ratio_volatility_pct: S,
+}
+
+/// Evaluates the Crosby & Davis (2011) generalized variance swap formula for ratio and
+/// power-weighted realized variance contracts $\int_0^T (S_{1,t}/S_{2,t})^p d[\ln(S_1/S_2)]_t$.
+pub fn evaluate_crosby_davis_ratio_generalized_variance_swap<S: Real>(
+    spec: &CrosbyDavisRatioVarswapSpec<S>,
+) -> CrosbyDavisRatioVarswapMetrics<S> {
+    let v1 = spec.primary_asset_variance.max_val(S::from_f64(1e-5));
+    let v2 = spec.numeraire_asset_variance.max_val(S::from_f64(1e-5));
+    let rho = spec
+        .cross_asset_correlation
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+    let p = spec.ratio_power_weight_p;
+    let t = spec.maturity_years.max_val(S::from_f64(0.02));
+
+    let sig1 = v1.sqrt();
+    let sig2 = v2.sqrt();
+    let v_ratio = (v1 - S::from_f64(2.0) * rho * sig1 * sig2 + v2).max_val(S::from_f64(1e-5));
+
+    let drift_p = S::from_f64(0.5)
+        * p
+        * ((p - S::one()) * v1 - S::from_f64(2.0) * p * rho * sig1 * sig2 + (p + S::one()) * v2);
+    let weight_factor = ((drift_p * t).exp() - S::one()) / (drift_p * t + S::from_f64(1e-8));
+    let k_var = v_ratio
+        * (S::one()
+            + S::from_f64(0.5) * drift_p * t
+            + S::from_f64(0.05) * (weight_factor - S::one()));
+    let conv_adj = k_var - v_ratio;
+    let k_vol_pct = S::from_f64(100.0) * k_var.max_val(S::from_f64(1e-5)).sqrt();
+
+    CrosbyDavisRatioVarswapMetrics {
+        unweighted_ratio_variance: v_ratio,
+        power_weight_convexity_adjustment: conv_adj,
+        generalized_ratio_variance_strike: k_var,
+        generalized_ratio_volatility_pct: k_vol_pct,
+    }
+}
+
+#[cfg(test)]
+mod crosby_davis_ratio_varswap_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn crosby_davis_ratio_varswap_invariants_and_ad_parity() {
+        let x0 = [0.048_f64, 0.032, 0.55, 0.40, 1.0];
+        let mk = |v: [f64; 5]| CrosbyDavisRatioVarswapSpec {
+            primary_asset_variance: v[0],
+            numeraire_asset_variance: v[1],
+            cross_asset_correlation: v[2],
+            ratio_power_weight_p: v[3],
+            maturity_years: v[4],
+        };
+        let base = evaluate_crosby_davis_ratio_generalized_variance_swap(&mk(x0));
+        assert!(base.unweighted_ratio_variance > 0.0);
+        assert!(base.generalized_ratio_volatility_pct > 10.0);
+
+        let mut lo_rho = x0;
+        lo_rho[2] = -0.20;
+        let r_rho = evaluate_crosby_davis_ratio_generalized_variance_swap(&mk(lo_rho));
+        assert!(r_rho.generalized_ratio_variance_strike > base.generalized_ratio_variance_strike);
+
+        let dual_spec = CrosbyDavisRatioVarswapSpec {
+            primary_asset_variance: Dual::<5>::variable(x0[0], 0),
+            numeraire_asset_variance: Dual::<5>::variable(x0[1], 1),
+            cross_asset_correlation: Dual::<5>::variable(x0[2], 2),
+            ratio_power_weight_p: Dual::<5>::variable(x0[3], 3),
+            maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_crosby_davis_ratio_generalized_variance_swap(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_crosby_davis_ratio_generalized_variance_swap(&mk(xp))
+                .generalized_ratio_volatility_pct;
+            let ym = evaluate_crosby_davis_ratio_generalized_variance_swap(&mk(xm))
+                .generalized_ratio_volatility_pct;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.generalized_ratio_volatility_pct.d[i].abs() > 1e-9);
+            assert!((ad.generalized_ratio_volatility_pct.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

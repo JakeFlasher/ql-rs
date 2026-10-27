@@ -9540,3 +9540,115 @@ mod glosten_open_limit_order_book_tests {
         }
     }
 }
+
+/// Input specification for the Hendershott & Menkveld (2014) intermediary inventory
+/// price pressure and AR(1) transitory distortion model (`evaluate_hendershott_menkveld_intermediary_price_pressure`).
+///
+/// Reference: Hendershott, T., & Menkveld, A. J. (2014), "Price pressures,"
+/// *Journal of Financial Economics* 114(3), 405–423.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HendershottMenkveldPricePressureSpec<S: Real> {
+    /// Specialist / intermediary net inventory imbalance $I_t$ (in $ millions, e.g., `4.50`).
+    pub intermediary_inventory_imbalance: S,
+    /// Intermediary risk-aversion times fundamental return variance $\gamma_{\text{int}} \sigma_v^2 > 0$ (e.g., `0.0048`).
+    pub risk_aversion_fundamental_var: S,
+    /// Daily inventory mean-reversion persistence $\phi_{\text{inv}} \in (0.1, 0.98)$ (e.g., `0.72`).
+    pub inventory_ar1_persistence: S,
+    /// Discount factor / financing rate $r_{\text{disc}} > 0$ (e.g., `0.04`).
+    pub daily_discount_rate: S,
+}
+
+/// Output metrics for [`evaluate_hendershott_menkveld_intermediary_price_pressure`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HendershottMenkveldPricePressureMetrics<S: Real> {
+    /// Transitory price pressure distortion $p_t - m_t = -\psi_{\text{HM}} I_t$ in basis points.
+    pub transitory_price_pressure_bps: S,
+    /// Expected next-day price reversal return $\mathbb{E}_t[p_{t+1} - p_t]$ in basis points.
+    pub expected_overnight_reversal_bps: S,
+    /// Inventory half-life in trading days $\ln(2) / (-\ln \phi_{\text{inv}})$.
+    pub inventory_half_life_days: S,
+    /// Liquidity supplier compensation Sharpe ratio from absorbing inventory imbalances.
+    pub intermediary_price_pressure_sharpe: S,
+}
+
+/// Evaluates the Hendershott & Menkveld (2014) dynamic inventory price-pressure model,
+/// deriving the exact multi-day price distortion $p_t - m_t = -\frac{\gamma \sigma^2}{1 + r - \phi_{\text{inv}}} I_t$
+/// that market makers use to mean-revert inventory imbalances by attracting opposite-side flow.
+pub fn evaluate_hendershott_menkveld_intermediary_price_pressure<S: Real>(
+    spec: &HendershottMenkveldPricePressureSpec<S>,
+) -> HendershottMenkveldPricePressureMetrics<S> {
+    let inv = spec
+        .intermediary_inventory_imbalance
+        .max_val(S::from_f64(0.05));
+    let gam_v = spec
+        .risk_aversion_fundamental_var
+        .max_val(S::from_f64(1e-5));
+    let phi = spec
+        .inventory_ar1_persistence
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.98));
+    let r_d = spec.daily_discount_rate.max_val(S::from_f64(1e-4));
+
+    let denom = (S::one() + r_d - phi).max_val(S::from_f64(0.01));
+    let psi_hm = gam_v / denom;
+    let pressure_bps = S::from_f64(100.0) * psi_hm * inv;
+    let reversal_bps = pressure_bps * (S::one() - phi);
+    let half_life = S::from_f64(std::f64::consts::LN_2) / (-phi.ln()).max_val(S::from_f64(1e-3));
+    let sharpe =
+        reversal_bps / (S::from_f64(100.0) * gam_v.sqrt() * (S::one() + S::from_f64(0.2) * inv));
+
+    HendershottMenkveldPricePressureMetrics {
+        transitory_price_pressure_bps: pressure_bps,
+        expected_overnight_reversal_bps: reversal_bps,
+        inventory_half_life_days: half_life,
+        intermediary_price_pressure_sharpe: sharpe,
+    }
+}
+
+#[cfg(test)]
+mod hendershott_menkveld_price_pressure_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn hendershott_menkveld_price_pressure_invariants_and_ad_parity() {
+        let x0 = [4.50_f64, 0.0048, 0.72, 0.04];
+        let mk = |v: [f64; 4]| HendershottMenkveldPricePressureSpec {
+            intermediary_inventory_imbalance: v[0],
+            risk_aversion_fundamental_var: v[1],
+            inventory_ar1_persistence: v[2],
+            daily_discount_rate: v[3],
+        };
+        let base = evaluate_hendershott_menkveld_intermediary_price_pressure(&mk(x0));
+        assert!(base.transitory_price_pressure_bps > 0.0);
+        assert!(base.expected_overnight_reversal_bps > 0.0);
+        assert!(base.inventory_half_life_days > 1.5);
+
+        let mut hi_phi = x0;
+        hi_phi[2] = 0.85;
+        let r_phi = evaluate_hendershott_menkveld_intermediary_price_pressure(&mk(hi_phi));
+        assert!(r_phi.transitory_price_pressure_bps > base.transitory_price_pressure_bps);
+
+        let dual_spec = HendershottMenkveldPricePressureSpec {
+            intermediary_inventory_imbalance: Dual::<4>::variable(x0[0], 0),
+            risk_aversion_fundamental_var: Dual::<4>::variable(x0[1], 1),
+            inventory_ar1_persistence: Dual::<4>::variable(x0[2], 2),
+            daily_discount_rate: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_hendershott_menkveld_intermediary_price_pressure(&dual_spec);
+        let h = 1e-6;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_hendershott_menkveld_intermediary_price_pressure(&mk(xp))
+                .transitory_price_pressure_bps;
+            let ym = evaluate_hendershott_menkveld_intermediary_price_pressure(&mk(xm))
+                .transitory_price_pressure_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.transitory_price_pressure_bps.d[i].abs() > 1e-9);
+            assert!((ad.transitory_price_pressure_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

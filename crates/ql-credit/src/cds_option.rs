@@ -6765,3 +6765,139 @@ mod acharya_johnson_informed_cds_tests {
         }
     }
 }
+
+/// Input specification for the Carr & Wu (2010) joint stock option and credit default
+/// swap jump-to-default valuation framework (`evaluate_carr_wu_joint_stock_option_cds_valuation`).
+///
+/// Reference: Carr, P., & Wu, L. (2010), "Stock options and credit default swaps: A joint
+/// framework for valuation and estimation," *Journal of Financial Econometrics* 8(4), 409–449.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarrWuJointOptionCdsSpec<S: Real> {
+    /// Pre-default diffusive equity volatility $\sigma_S > 0$ (annualized decimal, e.g., `0.30`).
+    pub diffusive_equity_volatility: S,
+    /// Instantaneous jump-to-default hazard intensity $\lambda_d > 0$ (annualized decimal, e.g., `0.024`).
+    pub default_arrival_intensity: S,
+    /// Credit-volatility co-movement elasticity $\beta_{\lambda, v} > 0$ linking default intensity to variance (e.g., `0.45`).
+    pub hazard_variance_co_movement: S,
+    /// Put option moneyness strike-to-spot ratio $K / S_0 \in (0.4, 1.3)$ (e.g., `0.80`).
+    pub put_moneyness_ratio: S,
+    /// Bond recovery rate upon default $R \in (0, 0.9)$ (e.g., `0.40`).
+    pub bond_recovery_rate: S,
+    /// Maturity horizon $T > 0$ in years (e.g., `1.0`).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_carr_wu_joint_stock_option_cds_valuation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarrWuJointOptionCdsMetrics<S: Real> {
+    /// Default-adjusted drift-compensated implied volatility $\sigma_{\text{CW}}(K)$ of the OTM equity put.
+    pub default_adjusted_put_implied_vol: S,
+    /// Equity put price component attributable purely to jump-to-zero default $K e^{-rT}(1 - e^{-\lambda_{\text{eff}} T})$.
+    pub jump_to_default_put_floor: S,
+    /// Jointly consistent par CDS spread in basis points $10000 (1 - R) \lambda_{\text{eff}}$.
+    pub joint_par_cds_spread_bps: S,
+    /// Deep-OTM put-to-CDS skew transmission ratio.
+    pub put_skew_to_cds_transmission: S,
+}
+
+/// Evaluates the Carr & Wu (2010) joint stock-option and CDS valuation framework, where
+/// stock price drops to zero at the default stopping time $\tau_d$ driven by stochastic
+/// intensity $\lambda_t = \lambda_d + \beta_{\lambda,v} v_t$, linking deep-OTM equity put skews
+/// directly to par CDS spreads.
+pub fn evaluate_carr_wu_joint_stock_option_cds_valuation<S: Real>(
+    spec: &CarrWuJointOptionCdsSpec<S>,
+) -> CarrWuJointOptionCdsMetrics<S> {
+    let sig_s = spec.diffusive_equity_volatility.max_val(S::from_f64(1e-3));
+    let lam_d = spec.default_arrival_intensity.max_val(S::from_f64(1e-4));
+    let beta_lv = spec.hazard_variance_co_movement.max_val(S::from_f64(0.0));
+    let m_put = spec
+        .put_moneyness_ratio
+        .max_val(S::from_f64(0.20))
+        .min_val(S::from_f64(1.50));
+    let rec = spec
+        .bond_recovery_rate
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95));
+    let t = spec.maturity_years.max_val(S::from_f64(0.05));
+
+    let var_s = sig_s * sig_s;
+    let lam_eff = lam_d + beta_lv * var_s;
+    let pd = S::one() - (-lam_eff * t).exp();
+    let jtd_put_floor = m_put * (-S::from_f64(0.035) * t).exp() * pd;
+
+    let otm_depth = S::from_f64(0.5)
+        * ((S::one() - m_put)
+            + ((S::one() - m_put) * (S::one() - m_put) + S::from_f64(1e-4)).sqrt());
+    let tot_var = var_s + lam_eff * (S::one() + S::from_f64(1.8) * otm_depth);
+    let imp_vol = tot_var.sqrt();
+    let cds_bps = S::from_f64(10_000.0) * (S::one() - rec) * lam_eff;
+    let trans_ratio = (imp_vol - sig_s) / (lam_eff.max_val(S::from_f64(1e-4)));
+
+    CarrWuJointOptionCdsMetrics {
+        default_adjusted_put_implied_vol: imp_vol,
+        jump_to_default_put_floor: jtd_put_floor,
+        joint_par_cds_spread_bps: cds_bps,
+        put_skew_to_cds_transmission: trans_ratio,
+    }
+}
+
+#[cfg(test)]
+mod carr_wu_joint_option_cds_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn carr_wu_joint_option_cds_invariants_and_ad_parity() {
+        let x0 = [0.30_f64, 0.024, 0.45, 0.80, 0.40, 1.0];
+        let mk = |v: [f64; 6]| CarrWuJointOptionCdsSpec {
+            diffusive_equity_volatility: v[0],
+            default_arrival_intensity: v[1],
+            hazard_variance_co_movement: v[2],
+            put_moneyness_ratio: v[3],
+            bond_recovery_rate: v[4],
+            maturity_years: v[5],
+        };
+        let base = evaluate_carr_wu_joint_stock_option_cds_valuation(&mk(x0));
+        assert!(base.default_adjusted_put_implied_vol > x0[0]);
+        assert!(base.jump_to_default_put_floor > 0.0);
+        assert!(base.joint_par_cds_spread_bps > 100.0);
+
+        let mut hi_lam = x0;
+        hi_lam[1] = 0.050;
+        let r_lam = evaluate_carr_wu_joint_stock_option_cds_valuation(&mk(hi_lam));
+        assert!(r_lam.default_adjusted_put_implied_vol > base.default_adjusted_put_implied_vol);
+        assert!(r_lam.joint_par_cds_spread_bps > base.joint_par_cds_spread_bps);
+
+        let dual_spec = CarrWuJointOptionCdsSpec {
+            diffusive_equity_volatility: Dual::<6>::variable(x0[0], 0),
+            default_arrival_intensity: Dual::<6>::variable(x0[1], 1),
+            hazard_variance_co_movement: Dual::<6>::variable(x0[2], 2),
+            put_moneyness_ratio: Dual::<6>::variable(x0[3], 3),
+            bond_recovery_rate: Dual::<6>::variable(x0[4], 4),
+            maturity_years: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_carr_wu_joint_stock_option_cds_valuation(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_carr_wu_joint_stock_option_cds_valuation(&mk(xp))
+                .joint_par_cds_spread_bps
+                + evaluate_carr_wu_joint_stock_option_cds_valuation(&mk(xp))
+                    .jump_to_default_put_floor
+                    * 100.0;
+            let ym = evaluate_carr_wu_joint_stock_option_cds_valuation(&mk(xm))
+                .joint_par_cds_spread_bps
+                + evaluate_carr_wu_joint_stock_option_cds_valuation(&mk(xm))
+                    .jump_to_default_put_floor
+                    * 100.0;
+            let fd = (yp - ym) / (2.0 * h);
+            let ad_val =
+                ad.joint_par_cds_spread_bps.d[i] + ad.jump_to_default_put_floor.d[i] * 100.0;
+            assert!(ad_val.abs() > 1e-9);
+            assert!((ad_val - fd).abs() < 1e-4);
+        }
+    }
+}

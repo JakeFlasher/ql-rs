@@ -4130,3 +4130,127 @@ mod evaluate_mayers_sequential_financing_convertible_call_tests {
         );
     }
 }
+
+/// Input specification for the Asquith & Mullins (1991) convertible bond corporate call
+/// policy and after-tax dividend vs coupon cash-flow advantage model (`evaluate_asquith_mullins_convertible_call_cash_flow_advantage`).
+///
+/// Reference: Asquith, P., & Mullins, D. W. (1991), "Convertible debt: Corporate call policy and
+/// voluntary conversion," *Journal of Finance* 46(4), 1273–1289.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AsquithMullinsConvertibleCallSpec<S: Real> {
+    /// Conversion value of the bond in common stock $V_{\text{conv}}$ (per 100 par, e.g., `122.0`).
+    pub conversion_value: S,
+    /// Effective call price including accrued interest $K_{\text{call}}$ (per 100 par, e.g., `104.0`).
+    pub effective_call_price: S,
+    /// Annual convertible coupon rate $c_{\text{bond}}$ (decimal, e.g., `0.065`).
+    pub convertible_coupon_rate: S,
+    /// Common stock dividend yield $d_{\text{eq}}$ received upon conversion (decimal, e.g., `0.028`).
+    pub equity_dividend_yield: S,
+    /// Corporate marginal tax rate $\tau_c \in (0, 0.5)$ on deductible interest (e.g., `0.25`).
+    pub corporate_tax_rate: S,
+    /// Safety buffer volatility $\sigma_{\text{conv}} > 0$ over the 30-day call notice period (e.g., `0.26`).
+    pub notice_period_volatility: S,
+}
+
+/// Output metrics for [`evaluate_asquith_mullins_convertible_call_cash_flow_advantage`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AsquithMullinsConvertibleCallMetrics<S: Real> {
+    /// Annual cash-flow outflow savings to the firm from forcing conversion $(1 - \tau_c)c_{\text{bond}}\cdot 100 - d_{\text{eq}} V_{\text{conv}}$.
+    pub firm_cash_flow_advantage: S,
+    /// Minimum conversion-value call threshold $V_{\text{call}}^*$ including the 20% safety premium.
+    pub optimal_call_trigger_threshold: S,
+    /// Probability of voluntary/forced conversion without underwriting standby failure.
+    pub forced_conversion_success_probability: S,
+    /// Equilibrium convertible bond value incorporating call-delay cash-flow subsidy.
+    pub convertible_bond_equilibrium_value: S,
+}
+
+/// Evaluates the Asquith & Mullins (1991) corporate convertible call policy model,
+/// explaining why firms delay calling deep-in-the-money convertibles when after-tax interest
+/// expense $(1 - \tau_c)c_{\text{bond}}$ is lower than the common dividends $d_{\text{eq}} V_{\text{conv}}$
+/// payable after conversion, and only force conversion above the notice-period safety buffer.
+pub fn evaluate_asquith_mullins_convertible_call_cash_flow_advantage<S: Real>(
+    spec: &AsquithMullinsConvertibleCallSpec<S>,
+) -> AsquithMullinsConvertibleCallMetrics<S> {
+    let v_conv = spec.conversion_value.max_val(S::from_f64(20.0));
+    let k_call = spec.effective_call_price.max_val(S::from_f64(20.0));
+    let c_bond = spec.convertible_coupon_rate.max_val(S::from_f64(1e-4));
+    let d_eq = spec.equity_dividend_yield.max_val(S::from_f64(0.0));
+    let tau_c = spec
+        .corporate_tax_rate
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.55));
+    let sig = spec.notice_period_volatility.max_val(S::from_f64(1e-3));
+
+    let after_tax_coupon = (S::one() - tau_c) * c_bond * S::from_f64(100.0);
+    let post_conv_div = d_eq * v_conv;
+    let cf_adv = after_tax_coupon - post_conv_div;
+
+    let notice_std = sig * S::from_f64(0.28867513);
+    let v_trigger = k_call * (S::one() + S::from_f64(0.65) * notice_std);
+    let z_score = ((v_conv / k_call).ln() + S::from_f64(0.08) * cf_adv) / notice_std;
+    let p_conv = z_score.norm_cdf();
+
+    let delay_subsidy =
+        S::from_f64(0.5) * ((-cf_adv) + (cf_adv * cf_adv + S::from_f64(1.0)).sqrt());
+    let bond_val = v_conv + (S::one() - p_conv) * (k_call * S::from_f64(0.08) + delay_subsidy);
+
+    AsquithMullinsConvertibleCallMetrics {
+        firm_cash_flow_advantage: cf_adv,
+        optimal_call_trigger_threshold: v_trigger,
+        forced_conversion_success_probability: p_conv,
+        convertible_bond_equilibrium_value: bond_val,
+    }
+}
+
+#[cfg(test)]
+mod asquith_mullins_convertible_call_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn asquith_mullins_convertible_call_invariants_and_ad_parity() {
+        let x0 = [122.0_f64, 104.0, 0.065, 0.028, 0.25, 0.26];
+        let mk = |v: [f64; 6]| AsquithMullinsConvertibleCallSpec {
+            conversion_value: v[0],
+            effective_call_price: v[1],
+            convertible_coupon_rate: v[2],
+            equity_dividend_yield: v[3],
+            corporate_tax_rate: v[4],
+            notice_period_volatility: v[5],
+        };
+        let base = evaluate_asquith_mullins_convertible_call_cash_flow_advantage(&mk(x0));
+        assert!(base.firm_cash_flow_advantage > 0.0);
+        assert!(base.optimal_call_trigger_threshold > x0[1]);
+        assert!(base.convertible_bond_equilibrium_value > x0[0]);
+
+        let mut hi_div = x0;
+        hi_div[3] = 0.055;
+        let r_div = evaluate_asquith_mullins_convertible_call_cash_flow_advantage(&mk(hi_div));
+        assert!(r_div.firm_cash_flow_advantage < base.firm_cash_flow_advantage);
+
+        let dual_spec = AsquithMullinsConvertibleCallSpec {
+            conversion_value: Dual::<6>::variable(x0[0], 0),
+            effective_call_price: Dual::<6>::variable(x0[1], 1),
+            convertible_coupon_rate: Dual::<6>::variable(x0[2], 2),
+            equity_dividend_yield: Dual::<6>::variable(x0[3], 3),
+            corporate_tax_rate: Dual::<6>::variable(x0[4], 4),
+            notice_period_volatility: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_asquith_mullins_convertible_call_cash_flow_advantage(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_asquith_mullins_convertible_call_cash_flow_advantage(&mk(xp))
+                .convertible_bond_equilibrium_value;
+            let ym = evaluate_asquith_mullins_convertible_call_cash_flow_advantage(&mk(xm))
+                .convertible_bond_equilibrium_value;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.convertible_bond_equilibrium_value.d[i].abs() > 1e-9);
+            assert!((ad.convertible_bond_equilibrium_value.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}
