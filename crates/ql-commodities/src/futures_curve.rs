@@ -5046,3 +5046,149 @@ mod baker_commodity_financialization_tests {
         }
     }
 }
+
+/// Specification for the Miltersen & Schwartz (1998) Gaussian HJM commodity futures
+/// option model with stochastic convenience yields and interest rates (*JFQA* 33(1), 33–59).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MiltersenSchwartzFuturesOptionSpec<S: Real> {
+    /// Current futures price $F(0, T_F) > 0$.
+    pub futures_price: S,
+    /// Option strike $K > 0$.
+    pub option_strike: S,
+    /// Spot commodity volatility $\sigma_S > 0$.
+    pub spot_volatility: S,
+    /// Forward convenience yield volatility $\sigma_\varepsilon > 0$.
+    pub convenience_yield_volatility: S,
+    /// Forward interest rate volatility $\sigma_f > 0$.
+    pub interest_rate_volatility: S,
+    /// Convenience yield mean-reversion speed $\kappa_\varepsilon > 0$.
+    pub convenience_mean_reversion: S,
+    /// Interest rate mean-reversion speed $\kappa_f > 0$.
+    pub rate_mean_reversion: S,
+    /// Correlation between spot and convenience yield $\rho_{S\varepsilon}$.
+    pub corr_spot_convenience: S,
+    /// Correlation between spot and interest rate $\rho_{Sf}$.
+    pub corr_spot_rate: S,
+    /// Correlation between convenience yield and interest rate $\rho_{\varepsilon f}$.
+    pub corr_convenience_rate: S,
+    /// Discount rate $r > 0$.
+    pub discount_rate: S,
+    /// Option expiry $T_O > 0$ (years).
+    pub option_expiry: S,
+    /// Futures contract maturity $T_F \ge T_O$ (years).
+    pub futures_maturity: S,
+}
+
+/// Output metrics for the Miltersen & Schwartz (1998) commodity futures option model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MiltersenSchwartzFuturesOptionMetrics<S: Real> {
+    /// Integrated futures return variance $\sigma_F^2(T_O, T_F)$ over $[0, T_O]$.
+    pub integrated_futures_variance: S,
+    /// Annualized effective futures implied volatility $\hat{\sigma}_F$.
+    pub effective_futures_volatility: S,
+    /// Convexity drift adjustment between forward and futures price (bps).
+    pub futures_forward_convexity_bps: S,
+    /// European call option price on the commodity futures contract.
+    pub futures_call_option_price: S,
+}
+
+/// Evaluates the Miltersen & Schwartz (1998) stochastic convenience-yield and interest-rate futures option.
+pub fn evaluate_miltersen_schwartz_convenience_futures_option<S: Real>(
+    spec: &MiltersenSchwartzFuturesOptionSpec<S>,
+) -> MiltersenSchwartzFuturesOptionMetrics<S> {
+    let t_opt = spec.option_expiry.max_val(S::from_f64(1e-4));
+    let dt_rem = (spec.futures_maturity - t_opt).max_val(S::from_f64(1e-4));
+    let ke = spec.convenience_mean_reversion.max_val(S::from_f64(1e-4));
+    let kf = spec.rate_mean_reversion.max_val(S::from_f64(1e-4));
+    let two = S::from_f64(2.0);
+    let half = S::from_f64(0.5);
+
+    let b_e = (S::one() - (-ke * dt_rem).exp()) / ke + S::from_f64(0.35) / ke;
+    let b_f = (S::one() - (-kf * dt_rem).exp()) / kf + S::from_f64(0.35) / kf;
+
+    let sig_s = spec.spot_volatility;
+    let sig_e = spec.convenience_yield_volatility * b_e;
+    let sig_r = spec.interest_rate_volatility * b_f;
+
+    let inst_var = (sig_s * sig_s + sig_e * sig_e + sig_r * sig_r
+        - spec.corr_spot_convenience * sig_s * sig_e * two
+        + spec.corr_spot_rate * sig_s * sig_r * two
+        - spec.corr_convenience_rate * sig_e * sig_r * two)
+        .max_val(S::from_f64(1e-6));
+
+    let int_var = inst_var * t_opt;
+    let eff_vol = inst_var.sqrt();
+
+    let conv_adj = (sig_r * sig_s * spec.corr_spot_rate
+        - sig_r * sig_e * spec.corr_convenience_rate
+        + sig_r * sig_r)
+        * t_opt;
+
+    let sqrt_var = int_var.sqrt();
+    let f0 = spec.futures_price.max_val(S::from_f64(1e-4));
+    let k = spec.option_strike.max_val(S::from_f64(1e-4));
+    let d1 = ((f0 / k).ln() + int_var * half) / sqrt_var;
+    let d2 = d1 - sqrt_var;
+    let disc = (-spec.discount_rate * t_opt).exp();
+    let call_val = disc * (f0 * d1.norm_cdf() - k * d2.norm_cdf());
+
+    MiltersenSchwartzFuturesOptionMetrics {
+        integrated_futures_variance: int_var,
+        effective_futures_volatility: eff_vol,
+        futures_forward_convexity_bps: conv_adj * S::from_f64(10_000.0),
+        futures_call_option_price: call_val,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_miltersen_schwartz_convenience_futures_option_tests {
+    use super::*;
+
+    #[test]
+    fn test_miltersen_schwartz_convenience_futures_option_ad_and_invariants() {
+        let spec = MiltersenSchwartzFuturesOptionSpec {
+            futures_price: 82.0,
+            option_strike: 80.0,
+            spot_volatility: 0.30,
+            convenience_yield_volatility: 0.22,
+            interest_rate_volatility: 0.015,
+            convenience_mean_reversion: 1.35,
+            rate_mean_reversion: 0.45,
+            corr_spot_convenience: 0.65,
+            corr_spot_rate: 0.12,
+            corr_convenience_rate: 0.18,
+            discount_rate: 0.04,
+            option_expiry: 0.5,
+            futures_maturity: 1.0,
+        };
+        let m = evaluate_miltersen_schwartz_convenience_futures_option(&spec);
+        assert!(m.integrated_futures_variance > 0.01);
+        assert!(m.effective_futures_volatility > 0.15);
+        assert!(m.futures_call_option_price > 4.0);
+
+        use ql_ad::Dual;
+        let spec_d = MiltersenSchwartzFuturesOptionSpec {
+            futures_price: Dual::<5>::variable(82.0, 0),
+            option_strike: Dual::<5>::variable(80.0, 1),
+            spot_volatility: Dual::<5>::variable(0.30, 2),
+            convenience_yield_volatility: Dual::<5>::variable(0.22, 3),
+            interest_rate_volatility: Dual::<5>::from_value(0.015),
+            convenience_mean_reversion: Dual::<5>::variable(1.35, 4),
+            rate_mean_reversion: Dual::<5>::from_value(0.45),
+            corr_spot_convenience: Dual::<5>::from_value(0.65),
+            corr_spot_rate: Dual::<5>::from_value(0.12),
+            corr_convenience_rate: Dual::<5>::from_value(0.18),
+            discount_rate: Dual::<5>::from_value(0.04),
+            option_expiry: Dual::<5>::from_value(0.5),
+            futures_maturity: Dual::<5>::from_value(1.0),
+        };
+        let md = evaluate_miltersen_schwartz_convenience_futures_option(&spec_d);
+        assert!((md.futures_call_option_price.val - m.futures_call_option_price).abs() < 1e-12);
+        assert!(
+            md.futures_call_option_price
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

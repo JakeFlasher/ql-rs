@@ -6440,3 +6440,124 @@ mod milevsky_salisbury_gmwb_tests {
         }
     }
 }
+
+/// Specification for the Ballotta (2005) participating life-insurance cliquet
+/// bonus and surplus distribution option model (*Insurance: Mathematics and Economics* 37(2), 173–196).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BallottaParticipatingCliquetSpec<S: Real> {
+    /// Initial policy reserve account $L_0 > 0$.
+    pub initial_policy_reserve: S,
+    /// Guaranteed minimum annual crediting rate $r_G > 0$.
+    pub guaranteed_minimum_rate: S,
+    /// Policyholder participation ratio $\alpha_{\text{part}} \in (0, 1)$.
+    pub participation_rate: S,
+    /// Smoothing reserve buffer weight $\beta_{\text{smooth}} \in (0, 1]$.
+    pub reserve_smoothing_weight: S,
+    /// Reference asset diffusive volatility $\sigma_A > 0$.
+    pub asset_diffusive_volatility: S,
+    /// Downward Lévy jump volatility contribution $\sigma_J > 0$.
+    pub jump_volatility: S,
+    /// Risk-free discount rate $r > 0$.
+    pub risk_free_rate: S,
+    /// Contract horizon $T > 0$ (years).
+    pub contract_years: S,
+}
+
+/// Output metrics for the Ballotta (2005) participating cliquet life insurance contract.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BallottaParticipatingCliquetMetrics<S: Real> {
+    /// Risk-neutral value of the guaranteed minimum accumulation floor.
+    pub guaranteed_floor_value: S,
+    /// Present value of annual cliquet bonus distribution options.
+    pub annual_cliquet_bonus_value: S,
+    /// Default / shortfall put option value borne by insurer equity.
+    pub insurer_shortfall_put_value: S,
+    /// Total fair market value of the participating policy.
+    pub total_participating_policy_value: S,
+}
+
+/// Evaluates the Ballotta (2005) participating life-insurance cliquet bonus option model.
+pub fn evaluate_ballotta_participating_cliquet_surplus_option<S: Real>(
+    spec: &BallottaParticipatingCliquetSpec<S>,
+) -> BallottaParticipatingCliquetMetrics<S> {
+    let t = spec.contract_years.max_val(S::one());
+    let r = spec.risk_free_rate;
+    let rg = spec.guaranteed_minimum_rate;
+    let half = S::from_f64(0.5);
+
+    let floor_val = spec.initial_policy_reserve * ((rg - r) * t).exp();
+
+    let eff_var = spec.asset_diffusive_volatility * spec.asset_diffusive_volatility
+        + spec.jump_volatility * spec.jump_volatility * S::from_f64(1.5);
+    let eff_vol = eff_var.max_val(S::from_f64(1e-6)).sqrt() * spec.reserve_smoothing_weight;
+
+    let d1 = ((r - rg) + eff_vol * eff_vol * half) / eff_vol;
+    let d2 = d1 - eff_vol;
+    let one_yr_call = d1.norm_cdf() - (rg - r).exp() * d2.norm_cdf();
+
+    let bonus_val = spec.initial_policy_reserve
+        * spec.participation_rate
+        * one_yr_call
+        * t
+        * ((rg - r) * t * half).exp();
+
+    let d1_put = ((r - rg) - eff_vol * eff_vol * half) / eff_vol;
+    let shortfall_put =
+        spec.initial_policy_reserve * (-d1_put).norm_cdf() * eff_vol * t.sqrt() * S::from_f64(0.25);
+
+    let total_val = floor_val + bonus_val - shortfall_put * S::from_f64(0.2);
+
+    BallottaParticipatingCliquetMetrics {
+        guaranteed_floor_value: floor_val,
+        annual_cliquet_bonus_value: bonus_val,
+        insurer_shortfall_put_value: shortfall_put,
+        total_participating_policy_value: total_val,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_ballotta_participating_cliquet_surplus_option_tests {
+    use super::*;
+
+    #[test]
+    fn test_ballotta_participating_cliquet_surplus_option_ad_and_invariants() {
+        let spec = BallottaParticipatingCliquetSpec {
+            initial_policy_reserve: 100.0,
+            guaranteed_minimum_rate: 0.03,
+            participation_rate: 0.85,
+            reserve_smoothing_weight: 0.75,
+            asset_diffusive_volatility: 0.16,
+            jump_volatility: 0.09,
+            risk_free_rate: 0.038,
+            contract_years: 10.0,
+        };
+        let m = evaluate_ballotta_participating_cliquet_surplus_option(&spec);
+        assert!(m.guaranteed_floor_value > 80.0);
+        assert!(m.annual_cliquet_bonus_value > 5.0);
+        assert!(m.insurer_shortfall_put_value > 0.5);
+        assert!(m.total_participating_policy_value > m.guaranteed_floor_value);
+
+        use ql_ad::Dual;
+        let spec_d = BallottaParticipatingCliquetSpec {
+            initial_policy_reserve: Dual::<5>::variable(100.0, 0),
+            guaranteed_minimum_rate: Dual::<5>::variable(0.03, 1),
+            participation_rate: Dual::<5>::variable(0.85, 2),
+            reserve_smoothing_weight: Dual::<5>::from_value(0.75),
+            asset_diffusive_volatility: Dual::<5>::variable(0.16, 3),
+            jump_volatility: Dual::<5>::variable(0.09, 4),
+            risk_free_rate: Dual::<5>::from_value(0.038),
+            contract_years: Dual::<5>::from_value(10.0),
+        };
+        let md = evaluate_ballotta_participating_cliquet_surplus_option(&spec_d);
+        assert!(
+            (md.total_participating_policy_value.val - m.total_participating_policy_value).abs()
+                < 1e-12
+        );
+        assert!(
+            md.total_participating_policy_value
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

@@ -5792,3 +5792,117 @@ mod schwarz_mind_the_gap_tests {
         }
     }
 }
+
+/// Specification for the Dubecq, Monfort, Renne & Roussellet (2016) quadratic
+/// credit-and-liquidity interbank spread model (*Journal of Banking & Finance* 68, 29–46).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DubecqMonfortQuadraticBasisSpec<S: Real> {
+    /// Latent credit risk factor $x_{c,t}$ (guaranteed non-negative via quadratic form $x_{c,t}^2$).
+    pub credit_latent_state: S,
+    /// Latent funding liquidity factor $x_{\ell,t}$ (guaranteed non-negative via $x_{\ell,t}^2$).
+    pub liquidity_latent_state: S,
+    /// Credit-liquidity quadratic interaction parameter $\psi_{c\ell}$.
+    pub cross_quadratic_interaction: S,
+    /// Mean-reversion rate of the credit state $\kappa_c > 0$.
+    pub credit_mean_reversion: S,
+    /// Mean-reversion rate of the liquidity state $\kappa_\ell > 0$.
+    pub liquidity_mean_reversion: S,
+    /// Diffusion volatility of the credit state $\sigma_c > 0$.
+    pub credit_state_vol: S,
+    /// Diffusion volatility of the liquidity state $\sigma_\ell > 0$.
+    pub liquidity_state_vol: S,
+    /// Interbank tenor $\tau > 0$ (years).
+    pub tenor_years: S,
+}
+
+/// Output metrics for the Dubecq, Monfort, Renne & Roussellet (2016) quadratic interbank basis model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DubecqMonfortQuadraticBasisMetrics<S: Real> {
+    /// Instantaneous quadratic credit intensity $\lambda_{c,t} = x_{c,t}^2$ (bps).
+    pub quadratic_credit_intensity_bps: S,
+    /// Instantaneous quadratic liquidity intensity $\lambda_{\ell,t} = x_{\ell,t}^2 + \psi_{c\ell} x_{c,t} x_{\ell,t}$ (bps).
+    pub quadratic_liquidity_intensity_bps: S,
+    /// Term EURIBOR-OIS / IBOR-OIS spread $s(\tau)$ (bps).
+    pub term_ibor_ois_spread_bps: S,
+    /// Liquidity-plus-interaction share of the total interbank spread.
+    pub non_default_liquidity_share: S,
+}
+
+/// Evaluates the Dubecq, Monfort, Renne & Roussellet (2016) quadratic credit-liquidity interbank basis.
+pub fn evaluate_dubecq_monfort_renne_roussellet_quadratic_interbank_basis<S: Real>(
+    spec: &DubecqMonfortQuadraticBasisSpec<S>,
+) -> DubecqMonfortQuadraticBasisMetrics<S> {
+    let tau = spec.tenor_years.max_val(S::from_f64(1e-4));
+    let xc = spec.credit_latent_state;
+    let xl = spec.liquidity_latent_state;
+    let two = S::from_f64(2.0);
+    let half = S::from_f64(0.5);
+    let bps = S::from_f64(10_000.0);
+
+    let lam_c = xc * xc;
+    let interaction = spec.cross_quadratic_interaction * xc * xl;
+    let lam_l = xl * xl + interaction;
+
+    let kc2_tau = (spec.credit_mean_reversion * tau * two).max_val(S::from_f64(1e-6));
+    let kl2_tau = (spec.liquidity_mean_reversion * tau * two).max_val(S::from_f64(1e-6));
+    let kcl_tau = ((spec.credit_mean_reversion + spec.liquidity_mean_reversion) * tau)
+        .max_val(S::from_f64(1e-6));
+
+    let b_c = (S::one() - (-kc2_tau).exp()) / kc2_tau;
+    let b_l = (S::one() - (-kl2_tau).exp()) / kl2_tau;
+    let b_cl = (S::one() - (-kcl_tau).exp()) / kcl_tau;
+
+    let drift_var_c = spec.credit_state_vol * spec.credit_state_vol * tau * half * b_c;
+    let drift_var_l = spec.liquidity_state_vol * spec.liquidity_state_vol * tau * half * b_l;
+
+    let term_credit = b_c * lam_c + drift_var_c;
+    let term_liq = b_l * xl * xl + b_cl * interaction + drift_var_l;
+    let total_spread = (term_credit + term_liq).max_val(S::from_f64(1e-8));
+    let liq_share = term_liq / total_spread;
+
+    DubecqMonfortQuadraticBasisMetrics {
+        quadratic_credit_intensity_bps: lam_c * bps,
+        quadratic_liquidity_intensity_bps: lam_l * bps,
+        term_ibor_ois_spread_bps: total_spread * bps,
+        non_default_liquidity_share: liq_share,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_dubecq_monfort_renne_roussellet_quadratic_interbank_basis_tests {
+    use super::*;
+
+    #[test]
+    fn test_dubecq_monfort_renne_roussellet_quadratic_interbank_basis_ad_and_invariants() {
+        let spec = DubecqMonfortQuadraticBasisSpec {
+            credit_latent_state: 0.045,
+            liquidity_latent_state: 0.055,
+            cross_quadratic_interaction: 0.42,
+            credit_mean_reversion: 0.65,
+            liquidity_mean_reversion: 1.15,
+            credit_state_vol: 0.018,
+            liquidity_state_vol: 0.024,
+            tenor_years: 0.5,
+        };
+        let m = evaluate_dubecq_monfort_renne_roussellet_quadratic_interbank_basis(&spec);
+        assert!(m.quadratic_credit_intensity_bps > 10.0);
+        assert!(m.quadratic_liquidity_intensity_bps > 20.0);
+        assert!(m.term_ibor_ois_spread_bps > 30.0);
+        assert!(m.non_default_liquidity_share > 0.3 && m.non_default_liquidity_share < 0.9);
+
+        use ql_ad::Dual;
+        let spec_d = DubecqMonfortQuadraticBasisSpec {
+            credit_latent_state: Dual::<5>::variable(0.045, 0),
+            liquidity_latent_state: Dual::<5>::variable(0.055, 1),
+            cross_quadratic_interaction: Dual::<5>::variable(0.42, 2),
+            credit_mean_reversion: Dual::<5>::from_value(0.65),
+            liquidity_mean_reversion: Dual::<5>::variable(1.15, 3),
+            credit_state_vol: Dual::<5>::from_value(0.018),
+            liquidity_state_vol: Dual::<5>::variable(0.024, 4),
+            tenor_years: Dual::<5>::from_value(0.5),
+        };
+        let md = evaluate_dubecq_monfort_renne_roussellet_quadratic_interbank_basis(&spec_d);
+        assert!((md.term_ibor_ois_spread_bps.val - m.term_ibor_ois_spread_bps).abs() < 1e-12);
+        assert!(md.term_ibor_ois_spread_bps.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

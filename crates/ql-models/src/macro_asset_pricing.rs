@@ -10187,3 +10187,123 @@ mod koijen_lustig_van_nieuwerburgh_cyclical_sdf_tests {
         assert!(rd.implied_strip_yield_bps.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Configuration for the Santos & Veronesi (2006) labor-income-to-consumption
+/// share conditional equity risk premium SDF model (*Review of Financial Studies* 19(1), 1–44).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SantosVeronesiLaborShareSdfConfig<S: Real> {
+    /// Current labor income share of total consumption $s_t^w = W_t / C_t \in (0, 1)$.
+    pub labor_income_share: S,
+    /// Long-run steady-state labor share $\bar{s}^w \in (0, 1)$.
+    pub steady_state_labor_share: S,
+    /// Mean-reversion speed of the dividend share $\phi_s > 0$.
+    pub share_mean_reversion: S,
+    /// Aggregate consumption growth volatility $\sigma_c > 0$.
+    pub consumption_volatility: S,
+    /// Share process volatility scale $\sigma_s > 0$.
+    pub share_volatility: S,
+    /// Coefficient of relative risk aversion $\gamma > 0$.
+    pub risk_aversion_gamma: S,
+    /// Correlation between consumption growth and dividend share $\rho_{cs}$.
+    pub corr_consumption_dividend_share: S,
+}
+
+/// Report for the Santos & Veronesi (2006) labor-income share conditional asset pricing model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SantosVeronesiLaborShareSdfReport<S: Real> {
+    /// Current financial dividend share of consumption $s_t^d = 1 - s_t^w$.
+    pub dividend_consumption_share: S,
+    /// Endogenous cash-flow duration multiplier $M(s_t^w)$ on dividend claims.
+    pub cash_flow_duration_multiplier: S,
+    /// Conditional equity return volatility $\sigma_R(s_t^w)$ (%).
+    pub conditional_equity_volatility_pct: S,
+    /// Conditional market equity risk premium $\mathbb{E}_t[R_m^e]$ (bps).
+    pub conditional_equity_premium_bps: S,
+}
+
+/// Evaluates the Santos & Veronesi (2006) labor-income-to-consumption share SDF model.
+pub fn evaluate_santos_veronesi_labor_income_share_sdf<S: Real>(
+    cfg: &SantosVeronesiLaborShareSdfConfig<S>,
+) -> SantosVeronesiLaborShareSdfReport<S> {
+    let sw = cfg
+        .labor_income_share
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let sd = S::one() - sw;
+    let sd_bar = (S::one() - cfg.steady_state_labor_share).max_val(S::from_f64(0.05));
+    let phi = cfg.share_mean_reversion.max_val(S::from_f64(1e-4));
+    let two = S::from_f64(2.0);
+
+    // Cash-flow duration multiplier increases when labor share is low (dividend share high)
+    let dur_mult = S::one() + (sd_bar - sd) / (sd + phi * two);
+    let share_loading = sw * cfg.share_volatility / (sd + phi);
+
+    let eq_var = cfg.consumption_volatility * cfg.consumption_volatility
+        + share_loading * share_loading
+        + cfg.corr_consumption_dividend_share * cfg.consumption_volatility * share_loading * two;
+    let eq_vol = eq_var.max_val(S::from_f64(1e-6)).sqrt();
+
+    let cov_with_sdf = cfg.risk_aversion_gamma
+        * (cfg.consumption_volatility * cfg.consumption_volatility
+            + cfg.corr_consumption_dividend_share * cfg.consumption_volatility * share_loading
+            + share_loading * share_loading * (S::one() - sw));
+
+    SantosVeronesiLaborShareSdfReport {
+        dividend_consumption_share: sd,
+        cash_flow_duration_multiplier: dur_mult,
+        conditional_equity_volatility_pct: eq_vol * S::from_f64(100.0),
+        conditional_equity_premium_bps: cov_with_sdf * S::from_f64(10_000.0),
+    }
+}
+
+#[cfg(test)]
+mod evaluate_santos_veronesi_labor_income_share_sdf_tests {
+    use super::*;
+
+    #[test]
+    fn test_santos_veronesi_labor_income_share_sdf_ad_and_invariants() {
+        let cfg = SantosVeronesiLaborShareSdfConfig {
+            labor_income_share: 0.82,
+            steady_state_labor_share: 0.85,
+            share_mean_reversion: 0.16,
+            consumption_volatility: 0.022,
+            share_volatility: 0.065,
+            risk_aversion_gamma: 6.0,
+            corr_consumption_dividend_share: 0.45,
+        };
+        let r = evaluate_santos_veronesi_labor_income_share_sdf(&cfg);
+        assert!((r.dividend_consumption_share - 0.18).abs() < 1e-12);
+        assert!(r.cash_flow_duration_multiplier > 0.8);
+        assert!(r.conditional_equity_volatility_pct > 10.0);
+        assert!(r.conditional_equity_premium_bps > 200.0);
+
+        let cfg_high_w = SantosVeronesiLaborShareSdfConfig {
+            labor_income_share: 0.88,
+            ..cfg
+        };
+        let r_high_w = evaluate_santos_veronesi_labor_income_share_sdf(&cfg_high_w);
+        assert!(r_high_w.conditional_equity_premium_bps != r.conditional_equity_premium_bps);
+
+        use ql_ad::Dual;
+        let cfg_d = SantosVeronesiLaborShareSdfConfig {
+            labor_income_share: Dual::<5>::variable(0.82, 0),
+            steady_state_labor_share: Dual::<5>::from_value(0.85),
+            share_mean_reversion: Dual::<5>::variable(0.16, 1),
+            consumption_volatility: Dual::<5>::variable(0.022, 2),
+            share_volatility: Dual::<5>::variable(0.065, 3),
+            risk_aversion_gamma: Dual::<5>::variable(6.0, 4),
+            corr_consumption_dividend_share: Dual::<5>::from_value(0.45),
+        };
+        let rd = evaluate_santos_veronesi_labor_income_share_sdf(&cfg_d);
+        assert!(
+            (rd.conditional_equity_premium_bps.val - r.conditional_equity_premium_bps).abs()
+                < 1e-12
+        );
+        assert!(
+            rd.conditional_equity_premium_bps
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

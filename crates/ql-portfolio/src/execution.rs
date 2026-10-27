@@ -8427,3 +8427,101 @@ mod parlour_queue_limit_order_tests {
         );
     }
 }
+
+/// Specification for the Madhavan & Smidt (1993) Bayesian asymmetric-information
+/// and specialist inventory-control quote revision model (*Journal of Finance* 48(5), 1595–1628).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MadhavanSmidtInventoryQuoteSpec<S: Real> {
+    /// Signed incoming order flow $q_t$ (positive = buyer-initiated).
+    pub signed_order_flow: S,
+    /// Unexpected order-flow surprise $q_t - \mathbb{E}[q_t]$.
+    pub order_flow_surprise: S,
+    /// Current specialist inventory deviation from target $I_t - I^*$.
+    pub inventory_deviation: S,
+    /// Prior variance of fundamental asset value $\sigma_v^2 > 0$.
+    pub fundamental_prior_variance: S,
+    /// Variance of informed signal noise $\sigma_\eta^2 > 0$.
+    pub signal_noise_variance: S,
+    /// Specialist inventory carrying risk aversion $\gamma_{\text{inv}} > 0$.
+    pub inventory_risk_aversion: S,
+    /// Fixed order-processing cost per unit $\phi_{\text{cost}} > 0$.
+    pub order_processing_cost: S,
+}
+
+/// Output metrics for the Madhavan & Smidt (1993) specialist inventory and information quote model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MadhavanSmidtInventoryQuoteMetrics<S: Real> {
+    /// Bayesian adverse-selection price impact slope $\lambda_{\text{info}}$.
+    pub bayesian_adverse_selection_lambda: S,
+    /// Inventory-control quote shading adjustment $\Delta p_{\text{inv}}$.
+    pub inventory_quote_shading: S,
+    /// Total mid-quote revision $\Delta \mu_t$.
+    pub total_quote_revision: S,
+    /// Implied effective half-spread (price units).
+    pub effective_half_spread: S,
+}
+
+/// Evaluates the Madhavan & Smidt (1993) specialist inventory and asymmetric-information quote revision.
+pub fn evaluate_madhavan_smidt_specialist_inventory_quote_revision<S: Real>(
+    spec: &MadhavanSmidtInventoryQuoteSpec<S>,
+) -> MadhavanSmidtInventoryQuoteMetrics<S> {
+    let prior_v = spec.fundamental_prior_variance.max_val(S::from_f64(1e-6));
+    let noise_v = spec.signal_noise_variance.max_val(S::from_f64(1e-6));
+    let half = S::from_f64(0.5);
+
+    // Bayesian signal-to-noise weight pi = sigma_v^2 / (sigma_v^2 + sigma_eta^2)
+    let bayesian_weight = prior_v / (prior_v + noise_v);
+    let lambda_info = bayesian_weight * prior_v.sqrt() * half;
+
+    let inv_shading = -spec.inventory_risk_aversion * prior_v * spec.inventory_deviation;
+    let quote_rev = lambda_info * spec.order_flow_surprise + inv_shading;
+
+    let q_abs = (spec.signed_order_flow * spec.signed_order_flow + S::from_f64(0.01)).sqrt();
+    let inv_abs = (spec.inventory_deviation * spec.inventory_deviation + S::from_f64(0.01)).sqrt();
+    let half_spread = spec.order_processing_cost
+        + lambda_info * q_abs
+        + spec.inventory_risk_aversion * prior_v * inv_abs * half;
+
+    MadhavanSmidtInventoryQuoteMetrics {
+        bayesian_adverse_selection_lambda: lambda_info,
+        inventory_quote_shading: inv_shading,
+        total_quote_revision: quote_rev,
+        effective_half_spread: half_spread,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_madhavan_smidt_specialist_inventory_quote_revision_tests {
+    use super::*;
+
+    #[test]
+    fn test_madhavan_smidt_specialist_inventory_quote_revision_ad_and_invariants() {
+        let spec = MadhavanSmidtInventoryQuoteSpec {
+            signed_order_flow: 4.5,
+            order_flow_surprise: 3.2,
+            inventory_deviation: 6.0,
+            fundamental_prior_variance: 0.08,
+            signal_noise_variance: 0.12,
+            inventory_risk_aversion: 0.35,
+            order_processing_cost: 0.02,
+        };
+        let m = evaluate_madhavan_smidt_specialist_inventory_quote_revision(&spec);
+        assert!(m.bayesian_adverse_selection_lambda > 0.01);
+        assert!(m.inventory_quote_shading < 0.0);
+        assert!(m.effective_half_spread > 0.05);
+
+        use ql_ad::Dual;
+        let spec_d = MadhavanSmidtInventoryQuoteSpec {
+            signed_order_flow: Dual::<5>::variable(4.5, 0),
+            order_flow_surprise: Dual::<5>::from_value(3.2),
+            inventory_deviation: Dual::<5>::variable(6.0, 1),
+            fundamental_prior_variance: Dual::<5>::variable(0.08, 2),
+            signal_noise_variance: Dual::<5>::variable(0.12, 3),
+            inventory_risk_aversion: Dual::<5>::variable(0.35, 4),
+            order_processing_cost: Dual::<5>::from_value(0.02),
+        };
+        let md = evaluate_madhavan_smidt_specialist_inventory_quote_revision(&spec_d);
+        assert!((md.effective_half_spread.val - m.effective_half_spread).abs() < 1e-12);
+        assert!(md.effective_half_spread.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

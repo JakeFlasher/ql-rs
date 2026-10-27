@@ -4847,3 +4847,119 @@ mod de_marco_hillairet_jacquier_atom_smile_tests {
         }
     }
 }
+
+/// Specification for the Figueroa-López & Ólafsson (2016) short-time close-to-the-money
+/// implied volatility expansion under a Lévy jump model with stochastic volatility
+/// (*Finance and Stochastics* 20(1), 219–265).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FigueroaLopezOlafssonLevySmileSpec<S: Real> {
+    /// Spot diffusive volatility $\sigma_0 > 0$.
+    pub spot_diffusive_vol: S,
+    /// Jump activity index $Y \in (1, 2)$ of the infinite-variation Lévy component.
+    pub levy_activity_index_y: S,
+    /// Symmetric Lévy jump intensity scale $c_+ + c_- > 0$.
+    pub jump_intensity_scale: S,
+    /// Jump skewness asymmetry $c_+ - c_-$.
+    pub jump_skew_asymmetry: S,
+    /// Vol-of-vol leverage correlation $\rho \nu_{\text{vol}}$.
+    pub leverage_vol_of_vol: S,
+    /// Log-moneyness $k = \ln(K / S_0)$.
+    pub log_moneyness: S,
+    /// Short time to maturity $T > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Output metrics for the Figueroa-López & Ólafsson (2016) short-time Lévy smile expansion.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FigueroaLopezOlafssonLevySmileMetrics<S: Real> {
+    /// Short-time ATM implied volatility $\hat{\sigma}_{\text{ATM}}(T)$.
+    pub short_time_atm_volatility: S,
+    /// Fractional jump-activity ATM vol correction $O(T^{1 - Y/2})$.
+    pub fractional_jump_vol_correction: S,
+    /// Effective close-to-the-money skew slope $\partial \hat{\sigma}/\partial k$.
+    pub short_time_skew_slope: S,
+    /// Expanded implied volatility $\hat{\sigma}(k, T)$ at log-moneyness $k$.
+    pub expanded_implied_volatility: S,
+}
+
+/// Evaluates the Figueroa-López & Ólafsson (2016) short-time Lévy stochastic-vol smile expansion.
+pub fn evaluate_figueroa_lopez_olafsson_short_time_levy_smile<S: Real>(
+    spec: &FigueroaLopezOlafssonLevySmileSpec<S>,
+) -> FigueroaLopezOlafssonLevySmileMetrics<S> {
+    let sig0 = spec.spot_diffusive_vol.max_val(S::from_f64(1e-4));
+    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
+    let y_idx = spec
+        .levy_activity_index_y
+        .max_val(S::from_f64(1.05))
+        .min_val(S::from_f64(1.95));
+    let half = S::from_f64(0.5);
+
+    // Fractional time power T^{1 - Y/2} via exp((1 - Y/2) * ln(T))
+    let pow_jump = ((S::one() - y_idx * half) * t.ln()).exp();
+    let jump_atm_corr =
+        spec.jump_intensity_scale * pow_jump / sig0.max_val(S::from_f64(0.05)) * S::from_f64(0.35);
+    let atm_vol = sig0 + jump_atm_corr;
+
+    // Skew combines diffusive leverage rho*nu/2 and fractional jump asymmetry
+    let skew_slope = spec.leverage_vol_of_vol * half
+        + (spec.jump_skew_asymmetry * pow_jump)
+            / (sig0 * sig0 * t.sqrt()).max_val(S::from_f64(1e-3))
+            * S::from_f64(0.08);
+
+    let k = spec.log_moneyness;
+    let smile_curv = (spec.jump_intensity_scale * pow_jump
+        / (sig0 * t.sqrt()).max_val(S::from_f64(1e-3)))
+        * k
+        * k
+        * S::from_f64(0.25);
+    let imp_vol = atm_vol + skew_slope * k + smile_curv;
+
+    FigueroaLopezOlafssonLevySmileMetrics {
+        short_time_atm_volatility: atm_vol,
+        fractional_jump_vol_correction: jump_atm_corr,
+        short_time_skew_slope: skew_slope,
+        expanded_implied_volatility: imp_vol,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_figueroa_lopez_olafsson_short_time_levy_smile_tests {
+    use super::*;
+
+    #[test]
+    fn test_figueroa_lopez_olafsson_short_time_levy_smile_ad_and_invariants() {
+        let spec = FigueroaLopezOlafssonLevySmileSpec {
+            spot_diffusive_vol: 0.18,
+            levy_activity_index_y: 1.45,
+            jump_intensity_scale: 0.032,
+            jump_skew_asymmetry: -0.015,
+            leverage_vol_of_vol: -0.28,
+            log_moneyness: -0.06,
+            maturity_years: 0.08,
+        };
+        let m = evaluate_figueroa_lopez_olafsson_short_time_levy_smile(&spec);
+        assert!(m.fractional_jump_vol_correction > 0.0);
+        assert!(m.short_time_atm_volatility > spec.spot_diffusive_vol);
+        assert!(m.short_time_skew_slope < 0.0);
+        assert!(m.expanded_implied_volatility > m.short_time_atm_volatility);
+
+        use ql_ad::Dual;
+        let spec_d = FigueroaLopezOlafssonLevySmileSpec {
+            spot_diffusive_vol: Dual::<5>::variable(0.18, 0),
+            levy_activity_index_y: Dual::<5>::variable(1.45, 1),
+            jump_intensity_scale: Dual::<5>::variable(0.032, 2),
+            jump_skew_asymmetry: Dual::<5>::variable(-0.015, 3),
+            leverage_vol_of_vol: Dual::<5>::from_value(-0.28),
+            log_moneyness: Dual::<5>::variable(-0.06, 4),
+            maturity_years: Dual::<5>::from_value(0.08),
+        };
+        let md = evaluate_figueroa_lopez_olafsson_short_time_levy_smile(&spec_d);
+        assert!((md.expanded_implied_volatility.val - m.expanded_implied_volatility).abs() < 1e-12);
+        assert!(
+            md.expanded_implied_volatility
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

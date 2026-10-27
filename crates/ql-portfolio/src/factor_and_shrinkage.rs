@@ -6621,3 +6621,118 @@ mod pukthuanthong_roll_subrahmanyam_cca_tests {
         }
     }
 }
+
+/// Specification for the Shanken (1992) errors-in-variables (`EIV`) two-pass
+/// beta-pricing variance and shrinkage model (*Review of Financial Studies* 5(1), 1–33).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShankenErrorsInVariablesSpec<S: Real> {
+    /// Estimated factor risk premia $\hat{\lambda} \in \mathbb{R}^2$.
+    pub estimated_factor_premia: [S; 2],
+    /// Factor variances $\sigma_f^2 \in \mathbb{R}^2$.
+    pub factor_variances: [S; 2],
+    /// Cross-factor correlation $\rho_f \in (-0.9, 0.9)$.
+    pub factor_correlation: S,
+    /// Cross-sectional OLS beta dispersion $\text{Var}_i(\hat{\beta}_i) > 0$.
+    pub cross_sectional_beta_dispersion: S,
+    /// Average idiosyncratic residual variance $\bar{\sigma}_\varepsilon^2 > 0$.
+    pub idiosyncratic_residual_variance: S,
+    /// Time-series sample length $T > 1$.
+    pub sample_size_t: S,
+}
+
+/// Output metrics for the Shanken (1992) errors-in-variables two-pass regression correction.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShankenErrorsInVariablesMetrics<S: Real> {
+    /// Squared maximum Sharpe ratio of the traded/nontraded factors $\hat{\lambda}^\top \Sigma_f^{-1} \hat{\lambda}$.
+    pub factor_tangency_sharpe_sq: S,
+    /// Shanken multiplicative EIV correction factor $1 + \hat{\lambda}^\top \Sigma_f^{-1} \hat{\lambda}$.
+    pub shanken_eiv_multiplier: S,
+    /// EIV-corrected standard error of the first factor risk premium.
+    pub corrected_factor1_standard_error: S,
+    /// EIV-adjusted $t$-statistic for the primary factor risk premium.
+    pub shanken_adjusted_t_statistic: S,
+}
+
+/// Evaluates the Shanken (1992) errors-in-variables correction for two-pass beta-pricing regressions.
+pub fn evaluate_shanken_errors_in_variables_beta_pricing<S: Real>(
+    spec: &ShankenErrorsInVariablesSpec<S>,
+) -> ShankenErrorsInVariablesMetrics<S> {
+    let l1 = spec.estimated_factor_premia[0];
+    let l2 = spec.estimated_factor_premia[1];
+    let v1 = spec.factor_variances[0].max_val(S::from_f64(1e-6));
+    let v2 = spec.factor_variances[1].max_val(S::from_f64(1e-6));
+    let s1 = v1.sqrt();
+    let s2 = v2.sqrt();
+    let rho = spec.factor_correlation;
+    let one_minus_r2 = (S::one() - rho * rho).max_val(S::from_f64(1e-4));
+
+    // Quadratic form lambda^T Sigma_f^{-1} lambda
+    let sharpe_sq =
+        (l1 * l1 / v1 - rho * l1 * l2 * S::from_f64(2.0) / (s1 * s2) + l2 * l2 / v2) / one_minus_r2;
+    let c_shanken = S::one() + sharpe_sq;
+
+    let t_obs = spec.sample_size_t.max_val(S::from_f64(2.0));
+    let beta_disp = spec
+        .cross_sectional_beta_dispersion
+        .max_val(S::from_f64(1e-4));
+    // Cross-sectional beta dispersion scales the residual-noise contribution to the
+    // first-pass risk-premium variance; the Shanken EIV multiplier then inflates it.
+    let fm_var = (spec.idiosyncratic_residual_variance * beta_disp) * c_shanken + v1;
+    let se_1 = (fm_var / t_obs).sqrt();
+    let t_stat = l1 / se_1.max_val(S::from_f64(1e-8));
+
+    ShankenErrorsInVariablesMetrics {
+        factor_tangency_sharpe_sq: sharpe_sq,
+        shanken_eiv_multiplier: c_shanken,
+        corrected_factor1_standard_error: se_1,
+        shanken_adjusted_t_statistic: t_stat,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_shanken_errors_in_variables_beta_pricing_tests {
+    use super::*;
+
+    #[test]
+    fn test_shanken_errors_in_variables_beta_pricing_ad_and_invariants() {
+        let spec = ShankenErrorsInVariablesSpec {
+            estimated_factor_premia: [0.0065, 0.0042],
+            factor_variances: [0.0020, 0.0014],
+            factor_correlation: 0.22,
+            cross_sectional_beta_dispersion: 0.18,
+            idiosyncratic_residual_variance: 0.0035,
+            sample_size_t: 240.0,
+        };
+        let m = evaluate_shanken_errors_in_variables_beta_pricing(&spec);
+        assert!(m.factor_tangency_sharpe_sq > 0.01);
+        assert!(m.shanken_eiv_multiplier > 1.01);
+        assert!(m.corrected_factor1_standard_error > 0.001);
+        assert!(m.shanken_adjusted_t_statistic > 1.5);
+
+        use ql_ad::Dual;
+        let spec_d = ShankenErrorsInVariablesSpec {
+            estimated_factor_premia: [
+                Dual::<5>::variable(0.0065, 0),
+                Dual::<5>::variable(0.0042, 1),
+            ],
+            factor_variances: [
+                Dual::<5>::variable(0.0020, 2),
+                Dual::<5>::from_value(0.0014),
+            ],
+            factor_correlation: Dual::<5>::from_value(0.22),
+            cross_sectional_beta_dispersion: Dual::<5>::variable(0.18, 3),
+            idiosyncratic_residual_variance: Dual::<5>::variable(0.0035, 4),
+            sample_size_t: Dual::<5>::from_value(240.0),
+        };
+        let md = evaluate_shanken_errors_in_variables_beta_pricing(&spec_d);
+        assert!(
+            (md.shanken_adjusted_t_statistic.val - m.shanken_adjusted_t_statistic).abs() < 1e-12
+        );
+        assert!(
+            md.shanken_adjusted_t_statistic
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

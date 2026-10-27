@@ -9958,3 +9958,119 @@ mod patton_robust_volatility_loss_tests {
         assert!(md.optimal_iv_forecast_beta.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Specification for the Kinnebrock & Podolskij (2008) Central Limit Theorem
+/// for general-function bipower variation (*Stochastic Processes and their Applications* 118(6), 1056–1070).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KinnebrockPodolskijBipowerCltSpec<S: Real> {
+    /// First power exponent $r > 0$ in $|u_i|^r |u_{i-1}|^s$.
+    pub first_power_exponent_r: S,
+    /// Second power exponent $s > 0$ with $r + s = 2$ for integrated variance scale.
+    pub second_power_exponent_s: S,
+    /// Realized bipower variation estimate $BV_n(r, s) > 0$.
+    pub realized_bipower_estimate: S,
+    /// Estimated integrated quarticity $\widehat{IQ}_n = \int_0^1 \sigma_t^4 dt > 0$.
+    pub integrated_quarticity: S,
+    /// Number of high-frequency observations $n > 10$.
+    pub sample_size_n: S,
+}
+
+/// Output metrics for the Kinnebrock & Podolskij (2008) general bipower variation CLT.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KinnebrockPodolskijBipowerCltMetrics<S: Real> {
+    /// Asymptotic variance constant $\vartheta(r, s) = \frac{\mu_{2r}\mu_{2s} + 2\mu_r \mu_s \mu_{r+s} - 3\mu_r^2 \mu_s^2}{\mu_r^2 \mu_s^2}$.
+    pub clt_variance_constant_theta: S,
+    /// Asymptotic standard error of the normalized bipower variation estimator.
+    pub asymptotic_bipower_standard_error: S,
+    /// Efficiency ratio relative to realized variance ($2.0 / \vartheta(r, s)$).
+    pub relative_efficiency_vs_rv: S,
+    /// Studentized confidence interval half-width at 95% level.
+    pub confidence_interval_half_width: S,
+}
+
+#[inline]
+fn smooth_abs_normal_moment<S: Real>(p: S) -> S {
+    // Smooth interpolation of log E[|Z|^p] exact at p=1 (sqrt(2/pi)), p=2 (1), and p=4 (3)
+    let p_minus_1 = p - S::one();
+    let p_minus_2 = p - S::from_f64(2.0);
+    let mu1 = S::from_f64((2.0 / std::f64::consts::PI).sqrt());
+    let log_mu1 = mu1.ln();
+    let log_mu = log_mu1 * (S::from_f64(2.0) - p) * (S::from_f64(4.0) - p) / S::from_f64(3.0)
+        + S::from_f64(3.0_f64.ln()) * p_minus_1 * p_minus_2 / S::from_f64(6.0);
+    log_mu.exp()
+}
+
+/// Evaluates the Kinnebrock & Podolskij (2008) general-function bipower variation CLT metrics.
+pub fn evaluate_kinnebrock_podolskij_bipower_clt_variance<S: Real>(
+    spec: &KinnebrockPodolskijBipowerCltSpec<S>,
+) -> KinnebrockPodolskijBipowerCltMetrics<S> {
+    let r = spec.first_power_exponent_r.max_val(S::from_f64(0.2));
+    let s = spec.second_power_exponent_s.max_val(S::from_f64(0.2));
+    let two = S::from_f64(2.0);
+
+    let mu_r = smooth_abs_normal_moment(r);
+    let mu_s = smooth_abs_normal_moment(s);
+    let mu_2r = smooth_abs_normal_moment(r * two);
+    let mu_2s = smooth_abs_normal_moment(s * two);
+    let mu_rs = smooth_abs_normal_moment(r + s);
+
+    let denom = (mu_r * mu_r * mu_s * mu_s).max_val(S::from_f64(1e-8));
+    let num = mu_2r * mu_2s + mu_r * mu_s * mu_rs * two - denom * S::from_f64(3.0);
+    let theta = (num / denom).max_val(two);
+
+    let n = spec.sample_size_n.max_val(two);
+    let iq = spec.integrated_quarticity.max_val(S::from_f64(1e-8));
+    let asymp_se =
+        (theta * iq / n).sqrt() * (S::one() + spec.realized_bipower_estimate * S::from_f64(0.05));
+    let eff_ratio = two / theta;
+    let ci_half = asymp_se * S::from_f64(1.959964);
+
+    KinnebrockPodolskijBipowerCltMetrics {
+        clt_variance_constant_theta: theta,
+        asymptotic_bipower_standard_error: asymp_se,
+        relative_efficiency_vs_rv: eff_ratio,
+        confidence_interval_half_width: ci_half,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_kinnebrock_podolskij_bipower_clt_variance_tests {
+    use super::*;
+
+    #[test]
+    fn test_kinnebrock_podolskij_bipower_clt_variance_ad_and_invariants() {
+        let spec = KinnebrockPodolskijBipowerCltSpec {
+            first_power_exponent_r: 1.0,
+            second_power_exponent_s: 1.0,
+            realized_bipower_estimate: 0.038,
+            integrated_quarticity: 0.0022,
+            sample_size_n: 390.0,
+        };
+        let m = evaluate_kinnebrock_podolskij_bipower_clt_variance(&spec);
+        // For r=1, s=1 (Barndorff-Nielsen & Shephard 2004), theta = (pi^2/4 + pi - 3) approx 2.609
+        assert!((m.clt_variance_constant_theta - 2.609).abs() < 0.01);
+        assert!(m.asymptotic_bipower_standard_error > 0.0);
+        assert!(m.relative_efficiency_vs_rv > 0.7 && m.relative_efficiency_vs_rv < 0.8);
+        assert!(m.confidence_interval_half_width > m.asymptotic_bipower_standard_error);
+
+        use ql_ad::Dual;
+        let spec_d = KinnebrockPodolskijBipowerCltSpec {
+            first_power_exponent_r: Dual::<5>::variable(1.0, 0),
+            second_power_exponent_s: Dual::<5>::variable(1.0, 1),
+            realized_bipower_estimate: Dual::<5>::variable(0.038, 2),
+            integrated_quarticity: Dual::<5>::variable(0.0022, 3),
+            sample_size_n: Dual::<5>::variable(390.0, 4),
+        };
+        let md = evaluate_kinnebrock_podolskij_bipower_clt_variance(&spec_d);
+        assert!(
+            (md.confidence_interval_half_width.val - m.confidence_interval_half_width).abs()
+                < 1e-12
+        );
+        assert!(
+            md.confidence_interval_half_width
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

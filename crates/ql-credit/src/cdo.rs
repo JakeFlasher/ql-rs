@@ -6764,3 +6764,142 @@ mod frey_backhaus_interacting_cdo_tests {
         }
     }
 }
+
+/// Specification for the Graziano & Rogers (2009) continuous-time Markov-chain
+/// regime-modulated CDO tranche model (*Finance and Stochastics* 13(1), 45–68).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GrazianoRogersMarkovCdoSpec<S: Real> {
+    /// Default intensity in calm Markov state $\lambda_0 > 0$.
+    pub calm_regime_intensity: S,
+    /// Default intensity in stressed Markov state $\lambda_1 > \lambda_0$.
+    pub stressed_regime_intensity: S,
+    /// Regime transition rate from calm to stressed $q_{01} > 0$.
+    pub transition_rate_to_stressed: S,
+    /// Regime transition rate from stressed to calm $q_{10} > 0$.
+    pub transition_rate_to_calm: S,
+    /// Probability weight currently in stressed regime $p_1 \in (0, 1)$.
+    pub initial_stressed_regime_prob: S,
+    /// Tranche attachment point $K_A \in (0, 1)$.
+    pub attachment_point: S,
+    /// Tranche detachment point $K_D > K_A$.
+    pub detachment_point: S,
+    /// Loss given default $1 - R \in (0, 1)$.
+    pub loss_given_default: S,
+    /// Risk-free discount rate $r$.
+    pub risk_free_rate: S,
+    /// Tranche maturity $T > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Output metrics for the Graziano & Rogers (2009) Markov-modulated CDO tranche model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GrazianoRogersMarkovCdoMetrics<S: Real> {
+    /// Expected regime-averaged cumulative portfolio loss $\mathbb{E}[L_T]$.
+    pub expected_portfolio_loss: S,
+    /// Expected tranche loss fraction $\mathbb{E}[\ell_{[K_A, K_D]}(T)]$.
+    pub expected_tranche_loss_fraction: S,
+    /// Par Markov-modulated CDO tranche spread (bps).
+    pub markov_tranche_spread_bps: S,
+    /// Regime-switching contagion volatility premium (bps).
+    pub regime_switching_convexity_bps: S,
+}
+
+/// Evaluates the Graziano & Rogers (2009) continuous-time Markov-chain CDO tranche model.
+pub fn evaluate_graziano_rogers_markov_cdo_tranche<S: Real>(
+    spec: &GrazianoRogersMarkovCdoSpec<S>,
+) -> GrazianoRogersMarkovCdoMetrics<S> {
+    let t = spec.maturity_years.max_val(S::from_f64(0.25));
+    let q_sum = (spec.transition_rate_to_stressed + spec.transition_rate_to_calm)
+        .max_val(S::from_f64(1e-4));
+    let pi_stressed = spec.transition_rate_to_stressed / q_sum;
+    let decay = (S::one() - (-q_sum * t).exp()) / (q_sum * t);
+    let half = S::from_f64(0.5);
+    let bps = S::from_f64(10_000.0);
+
+    let eff_p1 = pi_stressed + (spec.initial_stressed_regime_prob - pi_stressed) * decay;
+    let eff_p0 = S::one() - eff_p1;
+
+    let int_0 = spec.calm_regime_intensity * t;
+    let int_1 = spec.stressed_regime_intensity * t;
+    let loss_0 = spec.loss_given_default * (S::one() - (-int_0).exp());
+    let loss_1 = spec.loss_given_default * (S::one() - (-int_1).exp());
+    let port_loss = eff_p0 * loss_0 + eff_p1 * loss_1;
+
+    let width = (spec.detachment_point - spec.attachment_point).max_val(S::from_f64(1e-4));
+    let eps = S::from_f64(0.0004);
+    let softplus = |x: S| (x + (x * x + eps).sqrt()) * half;
+
+    let tr_0 = (softplus(loss_0 - spec.attachment_point)
+        - softplus(loss_0 - spec.detachment_point))
+        / width;
+    let tr_1 = (softplus(loss_1 - spec.attachment_point)
+        - softplus(loss_1 - spec.detachment_point))
+        / width;
+    let tr_expected = (eff_p0 * tr_0 + eff_p1 * tr_1).min_val(S::from_f64(0.999));
+
+    let tr_at_mean = (softplus(port_loss - spec.attachment_point)
+        - softplus(port_loss - spec.detachment_point))
+        / width;
+    let regime_convexity = (tr_expected - tr_at_mean).max_val(S::from_f64(1e-6));
+
+    let r_eff = (spec.risk_free_rate + port_loss / t).max_val(S::from_f64(1e-4));
+    let rpv01 = ((S::one() - (-r_eff * t).exp()) / r_eff) * (S::one() - tr_expected * half);
+    let prot_leg = tr_expected * (-spec.risk_free_rate * t * half).exp();
+    let rpv01_safe = rpv01.max_val(S::from_f64(1e-4));
+    let spread = prot_leg / rpv01_safe;
+
+    GrazianoRogersMarkovCdoMetrics {
+        expected_portfolio_loss: port_loss,
+        expected_tranche_loss_fraction: tr_expected,
+        markov_tranche_spread_bps: spread * bps,
+        regime_switching_convexity_bps: (regime_convexity / rpv01_safe) * bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_graziano_rogers_markov_cdo_tranche_tests {
+    use super::*;
+
+    #[test]
+    fn test_graziano_rogers_markov_cdo_tranche_ad_and_invariants() {
+        let spec = GrazianoRogersMarkovCdoSpec {
+            calm_regime_intensity: 0.012,
+            stressed_regime_intensity: 0.085,
+            transition_rate_to_stressed: 0.25,
+            transition_rate_to_calm: 0.85,
+            initial_stressed_regime_prob: 0.18,
+            attachment_point: 0.03,
+            detachment_point: 0.07,
+            loss_given_default: 0.60,
+            risk_free_rate: 0.035,
+            maturity_years: 5.0,
+        };
+        let m = evaluate_graziano_rogers_markov_cdo_tranche(&spec);
+        assert!(m.expected_portfolio_loss > 0.02);
+        assert!(m.expected_tranche_loss_fraction > 0.1 && m.expected_tranche_loss_fraction < 0.95);
+        assert!(m.markov_tranche_spread_bps > 100.0);
+        assert!(m.regime_switching_convexity_bps > 0.0);
+
+        use ql_ad::Dual;
+        let spec_d = GrazianoRogersMarkovCdoSpec {
+            calm_regime_intensity: Dual::<5>::variable(0.012, 0),
+            stressed_regime_intensity: Dual::<5>::variable(0.085, 1),
+            transition_rate_to_stressed: Dual::<5>::variable(0.25, 2),
+            transition_rate_to_calm: Dual::<5>::from_value(0.85),
+            initial_stressed_regime_prob: Dual::<5>::variable(0.18, 3),
+            attachment_point: Dual::<5>::from_value(0.03),
+            detachment_point: Dual::<5>::from_value(0.07),
+            loss_given_default: Dual::<5>::variable(0.60, 4),
+            risk_free_rate: Dual::<5>::from_value(0.035),
+            maturity_years: Dual::<5>::from_value(5.0),
+        };
+        let md = evaluate_graziano_rogers_markov_cdo_tranche(&spec_d);
+        assert!((md.markov_tranche_spread_bps.val - m.markov_tranche_spread_bps).abs() < 1e-12);
+        assert!(
+            md.markov_tranche_spread_bps
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

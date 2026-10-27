@@ -10482,3 +10482,123 @@ mod castagna_funding_liquidity_xva_tests {
         );
     }
 }
+
+/// Specification for the Bichuch, Capponi & Sturm (2018) nonlinear BSDE arbitrage-free
+/// XVA valuation band model (*Mathematical Finance* 28(2), 582–620).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BichuchCapponiSturmXvaBandSpec<S: Real> {
+    /// Risk-free claim value $V_0$ before XVA adjustments.
+    pub clean_derivative_value: S,
+    /// Uncollateralized exposure volatility $\sigma_V > 0$.
+    pub exposure_volatility: S,
+    /// Collateralization fraction $\alpha_{\text{csa}} \in [0, 1)$.
+    pub csa_collateral_fraction: S,
+    /// Unsecured treasury borrowing spread $r_f^+ - r_D > 0$.
+    pub funding_borrowing_spread: S,
+    /// Unsecured treasury lending spread $r_f^- - r_D \ge 0$.
+    pub funding_lending_spread: S,
+    /// Counterparty loss-adjusted hazard rate $(1 - R_C)\lambda_C > 0$.
+    pub counterparty_lgd_hazard: S,
+    /// Institution loss-adjusted hazard rate $(1 - R_I)\lambda_I > 0$.
+    pub institution_lgd_hazard: S,
+    /// Repo / hedge financing spread $\Delta r_{\text{repo}} \ge 0$.
+    pub repo_hedge_spread: S,
+    /// Maturity $T > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Output metrics for the Bichuch, Capponi & Sturm (2018) arbitrage-free XVA valuation interval.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BichuchCapponiSturmXvaBandMetrics<S: Real> {
+    /// Buyer (bid) total XVA adjustment $\text{XVA}^{\text{bid}}$ (bps).
+    pub buyer_bid_xva_bps: S,
+    /// Seller (ask) total XVA adjustment $\text{XVA}^{\text{ask}}$ (bps).
+    pub seller_ask_xva_bps: S,
+    /// Width of the no-arbitrage XVA replication band $\text{XVA}^{\text{ask}} - \text{XVA}^{\text{bid}}$ (bps).
+    pub arbitrage_free_band_width_bps: S,
+    /// Mid-market nonlinear BSDE XVA-adjusted price.
+    pub mid_xva_adjusted_value: S,
+}
+
+/// Evaluates the Bichuch, Capponi & Sturm (2018) arbitrage-free nonlinear BSDE XVA interval.
+pub fn evaluate_bichuch_capponi_sturm_arbitrage_free_xva_band<S: Real>(
+    spec: &BichuchCapponiSturmXvaBandSpec<S>,
+) -> BichuchCapponiSturmXvaBandMetrics<S> {
+    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
+    let uncoll = (S::one() - spec.csa_collateral_fraction).max_val(S::from_f64(0.02));
+    let v0 = spec.clean_derivative_value;
+    let disp = spec.exposure_volatility * t.sqrt() * S::from_f64(0.4);
+    let half = S::from_f64(0.5);
+    let bps = S::from_f64(10_000.0);
+
+    let pos_exp = ((v0 + (v0 * v0 + S::from_f64(0.0004)).sqrt()) * half + disp) * uncoll;
+    let neg_exp = ((-v0 + (v0 * v0 + S::from_f64(0.0004)).sqrt()) * half + disp) * uncoll;
+
+    let tot_hazard =
+        (spec.counterparty_lgd_hazard + spec.institution_lgd_hazard + S::from_f64(0.03))
+            .max_val(S::from_f64(1e-4));
+    let eff_dur = (S::one() - (-tot_hazard * t).exp()) / tot_hazard;
+
+    let bilateral_cva =
+        (spec.counterparty_lgd_hazard * pos_exp - spec.institution_lgd_hazard * neg_exp) * eff_dur;
+
+    let fva_ask = (spec.funding_borrowing_spread * pos_exp - spec.funding_lending_spread * neg_exp
+        + spec.repo_hedge_spread * disp)
+        * eff_dur;
+    let fva_bid = (spec.funding_lending_spread * pos_exp
+        - spec.funding_borrowing_spread * neg_exp
+        - spec.repo_hedge_spread * disp)
+        * eff_dur;
+
+    let xva_ask = bilateral_cva + fva_ask;
+    let xva_bid = bilateral_cva + fva_bid;
+    let band_width = xva_ask - xva_bid;
+    let mid_val = v0 - (xva_ask + xva_bid) * half;
+
+    BichuchCapponiSturmXvaBandMetrics {
+        buyer_bid_xva_bps: xva_bid * bps,
+        seller_ask_xva_bps: xva_ask * bps,
+        arbitrage_free_band_width_bps: band_width * bps,
+        mid_xva_adjusted_value: mid_val,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_bichuch_capponi_sturm_arbitrage_free_xva_band_tests {
+    use super::*;
+
+    #[test]
+    fn test_bichuch_capponi_sturm_arbitrage_free_xva_band_ad_and_invariants() {
+        let spec = BichuchCapponiSturmXvaBandSpec {
+            clean_derivative_value: 0.04,
+            exposure_volatility: 0.09,
+            csa_collateral_fraction: 0.65,
+            funding_borrowing_spread: 0.014,
+            funding_lending_spread: 0.004,
+            counterparty_lgd_hazard: 0.018,
+            institution_lgd_hazard: 0.010,
+            repo_hedge_spread: 0.003,
+            maturity_years: 4.0,
+        };
+        let m = evaluate_bichuch_capponi_sturm_arbitrage_free_xva_band(&spec);
+        assert!(m.seller_ask_xva_bps > m.buyer_bid_xva_bps);
+        assert!(m.arbitrage_free_band_width_bps > 10.0);
+        assert!(m.mid_xva_adjusted_value.is_finite());
+
+        use ql_ad::Dual;
+        let spec_d = BichuchCapponiSturmXvaBandSpec {
+            clean_derivative_value: Dual::<5>::variable(0.04, 0),
+            exposure_volatility: Dual::<5>::variable(0.09, 1),
+            csa_collateral_fraction: Dual::<5>::variable(0.65, 2),
+            funding_borrowing_spread: Dual::<5>::variable(0.014, 3),
+            funding_lending_spread: Dual::<5>::from_value(0.004),
+            counterparty_lgd_hazard: Dual::<5>::variable(0.018, 4),
+            institution_lgd_hazard: Dual::<5>::from_value(0.010),
+            repo_hedge_spread: Dual::<5>::from_value(0.003),
+            maturity_years: Dual::<5>::from_value(4.0),
+        };
+        let md = evaluate_bichuch_capponi_sturm_arbitrage_free_xva_band(&spec_d);
+        assert!((md.seller_ask_xva_bps.val - m.seller_ask_xva_bps).abs() < 1e-12);
+        assert!(md.seller_ask_xva_bps.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

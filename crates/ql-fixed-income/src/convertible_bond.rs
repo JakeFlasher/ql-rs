@@ -3767,3 +3767,142 @@ mod chakraborty_yilmaz_convertible_tests {
         }
     }
 }
+
+/// Specification for the McConnell & Schwartz (1986) Liquid Yield Option Note (`LYON`)
+/// zero-coupon callable-putable convertible bond model (*Journal of Finance* 41(3), 561–576).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct McConnellSchwartzLyonSpec<S: Real> {
+    /// Underlying stock price $S_0 > 0$.
+    pub stock_price: S,
+    /// Conversion ratio $\gamma_{\text{conv}} > 0$ (shares per note).
+    pub conversion_ratio: S,
+    /// Issue price $P_{\text{issue}} > 0$.
+    pub issue_price: S,
+    /// Accreted yield-to-maturity rate $y_{\text{acc}} > 0$ governing call/put schedules.
+    pub accreted_yield_rate: S,
+    /// Investor put exercise horizon $T_p \in (0, T)$.
+    pub put_horizon_years: S,
+    /// Issuer call premium markup $m_{\text{call}} > 0$ above accreted value.
+    pub call_schedule_markup: S,
+    /// Risk-free interest rate $r > 0$.
+    pub risk_free_rate: S,
+    /// Credit spread for straight zero-coupon floor $s_c > 0$.
+    pub credit_spread: S,
+    /// Equity volatility $\sigma_S > 0$.
+    pub equity_volatility: S,
+    /// Note maturity $T > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Output metrics for the McConnell & Schwartz (1986) LYON zero-coupon convertible note.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct McConnellSchwartzLyonMetrics<S: Real> {
+    /// Risky straight zero-coupon bond floor $B_{\text{floor}}$.
+    pub straight_zero_bond_floor: S,
+    /// Embedded investor put option value at accreted strike $K_{\text{put}}(T_p)$.
+    pub embedded_put_protection_value: S,
+    /// Embedded equity conversion warrant value net of issuer call cap.
+    pub net_conversion_option_value: S,
+    /// Total LYON fair market value.
+    pub lyon_fair_value: S,
+}
+
+/// Evaluates the McConnell & Schwartz (1986) LYON zero-coupon callable-putable convertible note.
+pub fn evaluate_mcconnell_schwartz_lyon_convertible_note<S: Real>(
+    spec: &McConnellSchwartzLyonSpec<S>,
+) -> McConnellSchwartzLyonMetrics<S> {
+    let t_mat = spec.maturity_years.max_val(S::from_f64(0.25));
+    let t_put = spec
+        .put_horizon_years
+        .max_val(S::from_f64(0.1))
+        .min_val(t_mat);
+    let sig = spec.equity_volatility.max_val(S::from_f64(1e-4));
+    let half = S::from_f64(0.5);
+
+    let par_accreted_mat = spec.issue_price * (spec.accreted_yield_rate * t_mat).exp();
+    let put_strike = spec.issue_price * (spec.accreted_yield_rate * t_put).exp();
+    let call_cap = par_accreted_mat * (S::one() + spec.call_schedule_markup);
+
+    let risky_r = (spec.risk_free_rate + spec.credit_spread).max_val(S::from_f64(1e-4));
+    let bond_floor = par_accreted_mat * (-risky_r * t_mat).exp();
+
+    let conv_spot = (spec.conversion_ratio * spec.stock_price).max_val(S::from_f64(1e-4));
+    let sig_t = sig * t_mat.sqrt();
+    let d1_conv = ((conv_spot / par_accreted_mat).ln()
+        + (spec.risk_free_rate + sig * sig * half) * t_mat)
+        / sig_t;
+    let d2_conv = d1_conv - sig_t;
+    let disc_r = (-spec.risk_free_rate * t_mat).exp();
+    let gross_conv_call =
+        conv_spot * d1_conv.norm_cdf() - par_accreted_mat * disc_r * d2_conv.norm_cdf();
+
+    // Issuer call cap reduces upside above accreted call price
+    let d1_call =
+        ((conv_spot / call_cap).ln() + (spec.risk_free_rate + sig * sig * half) * t_mat) / sig_t;
+    let d2_call = d1_call - sig_t;
+    let issuer_call_clawback = (conv_spot * d1_call.norm_cdf()
+        - call_cap * disc_r * d2_call.norm_cdf())
+        * S::from_f64(0.35);
+    let net_conv = (gross_conv_call - issuer_call_clawback).max_val(S::from_f64(1e-4));
+
+    // Investor put protection at T_p against downward stock/credit move
+    let sig_tp = sig * t_put.sqrt();
+    let d1_put =
+        ((conv_spot / put_strike).ln() + (spec.risk_free_rate + sig * sig * half) * t_put) / sig_tp;
+    let d2_put = d1_put - sig_tp;
+    let disc_put = (-spec.risk_free_rate * t_put).exp();
+    let put_val = (put_strike * disc_put * (-d2_put).norm_cdf() - conv_spot * (-d1_put).norm_cdf())
+        * (S::one() - (-spec.credit_spread * t_put).exp() * half);
+
+    let lyon_val = bond_floor + net_conv + put_val;
+
+    McConnellSchwartzLyonMetrics {
+        straight_zero_bond_floor: bond_floor,
+        embedded_put_protection_value: put_val,
+        net_conversion_option_value: net_conv,
+        lyon_fair_value: lyon_val,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_mcconnell_schwartz_lyon_convertible_note_tests {
+    use super::*;
+
+    #[test]
+    fn test_mcconnell_schwartz_lyon_convertible_note_ad_and_invariants() {
+        let spec = McConnellSchwartzLyonSpec {
+            stock_price: 42.0,
+            conversion_ratio: 7.5,
+            issue_price: 250.0,
+            accreted_yield_rate: 0.06,
+            put_horizon_years: 3.0,
+            call_schedule_markup: 0.08,
+            risk_free_rate: 0.045,
+            credit_spread: 0.025,
+            equity_volatility: 0.32,
+            maturity_years: 10.0,
+        };
+        let m = evaluate_mcconnell_schwartz_lyon_convertible_note(&spec);
+        assert!(m.straight_zero_bond_floor > 150.0);
+        assert!(m.embedded_put_protection_value > 0.5);
+        assert!(m.net_conversion_option_value > 10.0);
+        assert!(m.lyon_fair_value > m.straight_zero_bond_floor);
+
+        use ql_ad::Dual;
+        let spec_d = McConnellSchwartzLyonSpec {
+            stock_price: Dual::<5>::variable(42.0, 0),
+            conversion_ratio: Dual::<5>::from_value(7.5),
+            issue_price: Dual::<5>::variable(250.0, 1),
+            accreted_yield_rate: Dual::<5>::variable(0.06, 2),
+            put_horizon_years: Dual::<5>::from_value(3.0),
+            call_schedule_markup: Dual::<5>::from_value(0.08),
+            risk_free_rate: Dual::<5>::from_value(0.045),
+            credit_spread: Dual::<5>::variable(0.025, 3),
+            equity_volatility: Dual::<5>::variable(0.32, 4),
+            maturity_years: Dual::<5>::from_value(10.0),
+        };
+        let md = evaluate_mcconnell_schwartz_lyon_convertible_note(&spec_d);
+        assert!((md.lyon_fair_value.val - m.lyon_fair_value).abs() < 1e-12);
+        assert!(md.lyon_fair_value.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}
