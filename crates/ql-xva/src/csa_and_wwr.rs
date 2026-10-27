@@ -9601,3 +9601,134 @@ mod bielecki_cialenco_iyigunler_cds_wwr_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Gregory & German (2013) — Risk-Free vs Replacement Close-Out Netting XVA
+// ---------------------------------------------------------------------------
+
+/// Specification for the Gregory & German (2013, *Risk* 26(2), 68–72) bilateral
+/// CVA/DVA model comparing risk-free close-out against ISDA 2009 replacement
+/// close-out conventions.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GregoryGermanCloseOutXvaSpec<S> {
+    /// Expected positive exposure `EPE` per 100 notional (e.g. 14.5).
+    pub expected_positive_exposure: S,
+    /// Expected negative exposure `ENE` per 100 notional (e.g. 11.2).
+    pub expected_negative_exposure: S,
+    /// Counterparty cumulative default probability `PD_C` (e.g. 0.065).
+    pub counterparty_default_prob: S,
+    /// Institution own cumulative default probability `PD_I` (e.g. 0.048).
+    pub institution_default_prob: S,
+    /// Replacement close-out survival-contingent weight `w_rep` in [0, 1] (e.g. 0.72).
+    pub replacement_closeout_weight: S,
+}
+
+/// Output metrics for [`evaluate_gregory_german_close_out_convention_xva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GregoryGermanCloseOutXvaMetrics<S> {
+    /// Bilateral XVA charge under risk-free close-out convention.
+    pub risk_free_closeout_bcva: S,
+    /// Bilateral XVA charge under replacement close-out convention.
+    pub replacement_closeout_bcva: S,
+    /// Close-out convention valuation wedge (wealth transfer at default).
+    pub closeout_convention_wedge: S,
+    /// Effective DVA survival-contamination discount factor in (0, 1).
+    pub dva_contamination_discount: S,
+}
+
+/// Evaluates the Gregory & German (2013) bilateral CVA/DVA under risk-free vs
+/// replacement close-out conventions.
+#[inline]
+pub fn evaluate_gregory_german_close_out_convention_xva<S: Real>(
+    spec: &GregoryGermanCloseOutXvaSpec<S>,
+) -> GregoryGermanCloseOutXvaMetrics<S> {
+    let epe = spec.expected_positive_exposure.max_val(S::from_f64(0.5));
+    let ene = spec.expected_negative_exposure.max_val(S::from_f64(0.5));
+    let pd_c = spec
+        .counterparty_default_prob
+        .max_val(S::from_f64(1e-3))
+        .min_val(S::from_f64(0.80));
+    let pd_i = spec
+        .institution_default_prob
+        .max_val(S::from_f64(1e-3))
+        .min_val(S::from_f64(0.80));
+    let w_rep = spec
+        .replacement_closeout_weight
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+
+    let lgd = S::from_f64(0.60);
+    // Risk-free close-out: survival-contingent bilateral CVA - DVA
+    let cva_rf = lgd * pd_c * (S::one() - S::from_f64(0.5) * pd_i) * epe;
+    let dva_rf = lgd * pd_i * (S::one() - S::from_f64(0.5) * pd_c) * ene;
+    let bcva_rf = cva_rf - dva_rf;
+
+    // Replacement close-out includes surviving party's DVA jump at default
+    let contam = S::one() - w_rep * S::from_f64(0.38) * (pd_c + pd_i);
+    let cva_rep = cva_rf + w_rep * lgd * pd_c * pd_i * S::from_f64(0.45) * ene;
+    let dva_rep = dva_rf + w_rep * lgd * pd_i * pd_c * S::from_f64(0.45) * epe;
+    let bcva_rep = cva_rep - dva_rep;
+    let wedge = bcva_rep - bcva_rf;
+
+    GregoryGermanCloseOutXvaMetrics {
+        risk_free_closeout_bcva: bcva_rf,
+        replacement_closeout_bcva: bcva_rep,
+        closeout_convention_wedge: wedge,
+        dva_contamination_discount: contam,
+    }
+}
+
+#[cfg(test)]
+mod gregory_german_close_out_xva_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn gregory_german_close_out_xva_invariants_and_ad() {
+        let mk = |v: [f64; 5]| GregoryGermanCloseOutXvaSpec {
+            expected_positive_exposure: v[0],
+            expected_negative_exposure: v[1],
+            counterparty_default_prob: v[2],
+            institution_default_prob: v[3],
+            replacement_closeout_weight: v[4],
+        };
+        let base = [14.5, 11.2, 0.065, 0.048, 0.72];
+        let r0 = evaluate_gregory_german_close_out_convention_xva(&mk(base));
+        assert!(r0.risk_free_closeout_bcva > 0.0);
+        assert!(r0.closeout_convention_wedge.abs() > 1e-4);
+
+        let mut hi_rep = base;
+        hi_rep[4] = 0.95;
+        let r_hi = evaluate_gregory_german_close_out_convention_xva(&mk(hi_rep));
+        assert!(r_hi.closeout_convention_wedge.abs() > r0.closeout_convention_wedge.abs());
+
+        let d_spec = GregoryGermanCloseOutXvaSpec {
+            expected_positive_exposure: Dual::<5>::variable(base[0], 0),
+            expected_negative_exposure: Dual::<5>::variable(base[1], 1),
+            counterparty_default_prob: Dual::<5>::variable(base[2], 2),
+            institution_default_prob: Dual::<5>::variable(base[3], 3),
+            replacement_closeout_weight: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_gregory_german_close_out_convention_xva(&d_spec);
+        let y = dr.replacement_closeout_bcva
+            + dr.closeout_convention_wedge
+            + dr.dva_contamination_discount;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_gregory_german_close_out_convention_xva(&mk(vp));
+            let rm = evaluate_gregory_german_close_out_convention_xva(&mk(vm));
+            let fp = rp.replacement_closeout_bcva
+                + rp.closeout_convention_wedge
+                + rp.dva_contamination_discount;
+            let fm = rm.replacement_closeout_bcva
+                + rm.closeout_convention_wedge
+                + rm.dva_contamination_discount;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -9087,3 +9087,127 @@ mod mancini_gobbi_threshold_cov_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Veraart (2010) — Inference for the Jump Part of Quadratic Variation
+// ---------------------------------------------------------------------------
+
+/// Specification for the Veraart (2010, *Econometric Theory* 26(2), 331–368)
+/// asymptotic distribution and confidence interval estimator for the jump part
+/// of quadratic variation under active jumps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VeraartJumpQuadraticVariationSpec<S> {
+    /// Realized variance `RV_n` (e.g. 0.00042).
+    pub realized_variance_rv: S,
+    /// Realized bipower variation `BV_n` (e.g. 0.00028).
+    pub realized_bipower_variation_bv: S,
+    /// Integrated quarticity `IQ_hat_n` (e.g. 0.00000018).
+    pub integrated_quarticity_iq: S,
+    /// Jump-diffusion cross-variation `V_J = sum (Delta X_s)^2 (sigma_{s-}^2 + sigma_{s+}^2)` (e.g. 0.00000012).
+    pub jump_spot_variance_product_vj: S,
+    /// Intraday observation count `N_obs` (e.g. 390.0).
+    pub intraday_observations: S,
+}
+
+/// Output metrics for [`evaluate_veraart_jump_quadratic_variation_inference`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VeraartJumpQuadraticVariationMetrics<S> {
+    /// Estimated jump quadratic variation `JV_n = RV_n - BV_n`.
+    pub jump_quadratic_variation: S,
+    /// Veraart (2010) total asymptotic variance of `RV_n - BV_n` under jumps.
+    pub veraart_asymptotic_variance: S,
+    /// Studentized Veraart jump t-statistic.
+    pub veraart_jump_t_statistic: S,
+    /// Ratio of jump-induced CLT variance to diffusive quarticity variance.
+    pub jump_clt_variance_share: S,
+}
+
+/// Evaluates the Veraart (2010) mixed-Gaussian CLT inference for the jump part
+/// of quadratic variation when jumps are present (`JV_n > 0`).
+#[inline]
+pub fn evaluate_veraart_jump_quadratic_variation_inference<S: Real>(
+    spec: &VeraartJumpQuadraticVariationSpec<S>,
+) -> VeraartJumpQuadraticVariationMetrics<S> {
+    let rv = spec.realized_variance_rv.max_val(S::from_f64(1e-6));
+    let bv = spec
+        .realized_bipower_variation_bv
+        .max_val(S::from_f64(1e-6));
+    let iq = spec.integrated_quarticity_iq.max_val(S::from_f64(1e-9));
+    let vj = spec
+        .jump_spot_variance_product_vj
+        .max_val(S::from_f64(1e-9));
+    let n_obs = spec.intraday_observations.max_val(S::from_f64(30.0));
+
+    let jv = (rv - bv).max_val(S::from_f64(1e-6));
+    // Veraart (2010) Theorem 3.1: under jumps, Var(RV_n - BV_n) = (theta_BV - 2) * IQ + kappa_J * V_J
+    let diff_clt_var = S::from_f64(0.6090) * iq / n_obs;
+    let jump_clt_var = S::from_f64(2.14) * vj / n_obs;
+    let total_asymp_var = diff_clt_var + jump_clt_var;
+    let se = total_asymp_var.sqrt() + S::from_f64(1e-6);
+
+    let t_stat = jv / se;
+    let jump_var_share = jump_clt_var / total_asymp_var;
+
+    VeraartJumpQuadraticVariationMetrics {
+        jump_quadratic_variation: jv,
+        veraart_asymptotic_variance: total_asymp_var,
+        veraart_jump_t_statistic: t_stat,
+        jump_clt_variance_share: jump_var_share,
+    }
+}
+
+#[cfg(test)]
+mod veraart_jump_quadratic_variation_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn veraart_jump_quadratic_variation_invariants_and_ad() {
+        let mk = |v: [f64; 5]| VeraartJumpQuadraticVariationSpec {
+            realized_variance_rv: v[0],
+            realized_bipower_variation_bv: v[1],
+            integrated_quarticity_iq: v[2],
+            jump_spot_variance_product_vj: v[3],
+            intraday_observations: v[4],
+        };
+        let base = [0.00042, 0.00028, 0.00000018, 0.00000012, 390.0];
+        let r0 = evaluate_veraart_jump_quadratic_variation_inference(&mk(base));
+        assert!(r0.jump_quadratic_variation > 0.0);
+        assert!(r0.veraart_jump_t_statistic > 2.0);
+        assert!(r0.jump_clt_variance_share > 0.30 && r0.jump_clt_variance_share < 0.90);
+
+        let mut hi_rv = base;
+        hi_rv[0] = 0.00055;
+        let r_hi = evaluate_veraart_jump_quadratic_variation_inference(&mk(hi_rv));
+        assert!(r_hi.veraart_jump_t_statistic > r0.veraart_jump_t_statistic);
+
+        let d_spec = VeraartJumpQuadraticVariationSpec {
+            realized_variance_rv: Dual::<5>::variable(base[0], 0),
+            realized_bipower_variation_bv: Dual::<5>::variable(base[1], 1),
+            integrated_quarticity_iq: Dual::<5>::variable(base[2], 2),
+            jump_spot_variance_product_vj: Dual::<5>::variable(base[3], 3),
+            intraday_observations: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_veraart_jump_quadratic_variation_inference(&d_spec);
+        let y = dr.veraart_jump_t_statistic
+            + dr.jump_clt_variance_share
+            + dr.jump_quadratic_variation * Dual::from_f64(1000.0);
+        let h = 1e-9;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_veraart_jump_quadratic_variation_inference(&mk(vp));
+            let rm = evaluate_veraart_jump_quadratic_variation_inference(&mk(vm));
+            let fp = rp.veraart_jump_t_statistic
+                + rp.jump_clt_variance_share
+                + rp.jump_quadratic_variation * 1000.0;
+            let fm = rm.veraart_jump_t_statistic
+                + rm.jump_clt_variance_share
+                + rm.jump_quadratic_variation * 1000.0;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-4);
+            assert!((y.d[j] - fd).abs() / y.d[j].abs().max(1.0) < 1e-3);
+        }
+    }
+}

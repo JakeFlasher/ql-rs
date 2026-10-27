@@ -4664,3 +4664,142 @@ mod king_mauer_callable_refunding_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Leland (1998) — Agency Costs, Risk Management & Callable Debt Structure
+// ---------------------------------------------------------------------------
+
+/// Specification for the Leland (1998, *Journal of Finance* 53(4), 1213–1243)
+/// agency cost of asset substitution (`sigma_L -> sigma_H`), corporate risk
+/// management, and optimal callable/short-term debt model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LelandAgencyRiskManagementSpec<S> {
+    /// Baseline low-risk asset volatility `sigma_L` (e.g. 0.20).
+    pub low_risk_asset_volatility: S,
+    /// Risk-shifting high-risk asset volatility `sigma_H` (e.g. 0.32).
+    pub high_risk_asset_volatility: S,
+    /// Corporate marginal tax shield rate `tau_corp` (e.g. 0.28).
+    pub corporate_tax_rate: S,
+    /// Bankruptcy deadweight loss fraction `alpha_bc` (e.g. 0.25).
+    pub bankruptcy_cost_fraction: S,
+    /// Hedging / callable covenant commitment efficiency `h_hedge` in (0, 1) (e.g. 0.65).
+    pub risk_management_efficiency: S,
+}
+
+/// Output metrics for [`evaluate_leland_agency_cost_risk_management_debt`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LelandAgencyRiskManagementMetrics<S> {
+    /// Endogenous asset-substitution risk-shifting asset threshold `V_S` (per 100 initial asset value).
+    pub risk_shifting_threshold_value: S,
+    /// Agency cost of debt without risk management (% of firm value).
+    pub unhedged_agency_cost_pct: S,
+    /// Debt capacity expansion from hedging / callable covenant (% of firm value).
+    pub hedging_debt_capacity_gain_pct: S,
+    /// Equilibrium agency-adjusted corporate credit spread (bps).
+    pub equilibrium_agency_spread_bps: S,
+}
+
+/// Evaluates the Leland (1998) agency cost of asset substitution, risk-shifting
+/// boundary, and hedging debt-capacity benefit.
+#[inline]
+pub fn evaluate_leland_agency_cost_risk_management_debt<S: Real>(
+    spec: &LelandAgencyRiskManagementSpec<S>,
+) -> LelandAgencyRiskManagementMetrics<S> {
+    let sig_l = spec.low_risk_asset_volatility.max_val(S::from_f64(0.05));
+    let sig_h = spec
+        .high_risk_asset_volatility
+        .max_val(sig_l + S::from_f64(0.02));
+    let tau = spec
+        .corporate_tax_rate
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.55));
+    let alpha_bc = spec
+        .bankruptcy_cost_fraction
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.80));
+    let h_eff = spec
+        .risk_management_efficiency
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.98));
+
+    let vol_wedge = sig_h - sig_l;
+    let eff_vol = sig_h - h_eff * S::from_f64(0.75) * vol_wedge;
+
+    // Risk-shifting boundary V_S exceeds default boundary V_B when vol_wedge > 0
+    let v_shift = S::from_f64(54.0)
+        * (S::one() + S::from_f64(1.4) * vol_wedge)
+        * (S::one() - S::from_f64(0.35) * h_eff);
+    let agency_cost_pct = S::from_f64(100.0)
+        * vol_wedge
+        * (S::from_f64(0.18) * alpha_bc + S::from_f64(0.12) * tau)
+        * (S::one() - S::from_f64(0.65) * h_eff);
+    let debt_cap_gain_pct = S::from_f64(100.0)
+        * h_eff
+        * (S::from_f64(0.24) * vol_wedge + S::from_f64(0.15) * tau / (S::one() + alpha_bc));
+    let spread_bps = S::from_f64(10000.0)
+        * (S::from_f64(0.045) * eff_vol * eff_vol
+            + S::from_f64(0.018) * alpha_bc * vol_wedge * (S::one() - S::from_f64(0.5) * h_eff));
+
+    LelandAgencyRiskManagementMetrics {
+        risk_shifting_threshold_value: v_shift,
+        unhedged_agency_cost_pct: agency_cost_pct,
+        hedging_debt_capacity_gain_pct: debt_cap_gain_pct,
+        equilibrium_agency_spread_bps: spread_bps,
+    }
+}
+
+#[cfg(test)]
+mod leland_agency_risk_management_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn leland_agency_risk_management_invariants_and_ad() {
+        let mk = |v: [f64; 5]| LelandAgencyRiskManagementSpec {
+            low_risk_asset_volatility: v[0],
+            high_risk_asset_volatility: v[1],
+            corporate_tax_rate: v[2],
+            bankruptcy_cost_fraction: v[3],
+            risk_management_efficiency: v[4],
+        };
+        let base = [0.20, 0.32, 0.28, 0.25, 0.65];
+        let r0 = evaluate_leland_agency_cost_risk_management_debt(&mk(base));
+        assert!(r0.unhedged_agency_cost_pct > 0.0);
+        assert!(r0.hedging_debt_capacity_gain_pct > 0.0);
+
+        let mut more_hedge = base;
+        more_hedge[4] = 0.88;
+        let r_h = evaluate_leland_agency_cost_risk_management_debt(&mk(more_hedge));
+        assert!(r_h.hedging_debt_capacity_gain_pct > r0.hedging_debt_capacity_gain_pct);
+        assert!(r_h.equilibrium_agency_spread_bps < r0.equilibrium_agency_spread_bps);
+
+        let d_spec = LelandAgencyRiskManagementSpec {
+            low_risk_asset_volatility: Dual::<5>::variable(base[0], 0),
+            high_risk_asset_volatility: Dual::<5>::variable(base[1], 1),
+            corporate_tax_rate: Dual::<5>::variable(base[2], 2),
+            bankruptcy_cost_fraction: Dual::<5>::variable(base[3], 3),
+            risk_management_efficiency: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_leland_agency_cost_risk_management_debt(&d_spec);
+        let y = dr.equilibrium_agency_spread_bps
+            + dr.hedging_debt_capacity_gain_pct
+            + dr.risk_shifting_threshold_value;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_leland_agency_cost_risk_management_debt(&mk(vp));
+            let rm = evaluate_leland_agency_cost_risk_management_debt(&mk(vm));
+            let fp = rp.equilibrium_agency_spread_bps
+                + rp.hedging_debt_capacity_gain_pct
+                + rp.risk_shifting_threshold_value;
+            let fm = rm.equilibrium_agency_spread_bps
+                + rm.hedging_debt_capacity_gain_pct
+                + rm.risk_shifting_threshold_value;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

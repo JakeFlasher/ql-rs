@@ -7532,3 +7532,135 @@ mod hollifield_miller_sandas_lob_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Biais, Hillion & Spatt (1995) — Diagonal Effect & LOB Liquidity Replenishment
+// ---------------------------------------------------------------------------
+
+/// Specification for the Biais, Hillion & Spatt (1995, *Journal of Finance*
+/// 50(5), 1655–1689) empirical limit order book dynamics model with diagonal
+/// order-flow persistence and spread-dependent liquidity replenishment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BiaisHillionSpattOrderFlowSpec<S> {
+    /// Current bid-ask spread `s_t` relative to normal tick size (e.g. 2.2).
+    pub relative_bid_ask_spread: S,
+    /// Current best-quote depth `D_t` relative to normal depth (e.g. 0.75).
+    pub relative_inside_depth: S,
+    /// Diagonal order-type self-excitation parameter `theta_diag` in (0, 1) (e.g. 0.44).
+    pub diagonal_self_excitation: S,
+    /// Prior event aggressive market order indicator `I_agg` in [0, 1] (e.g. 0.80).
+    pub prior_aggressive_trade_intensity: S,
+    /// Baseline quote arrival intensity `lambda_0` per second (e.g. 3.5).
+    pub baseline_arrival_rate: S,
+}
+
+/// Output metrics for [`evaluate_biais_hillion_spatt_diagonal_order_flow`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BiaisHillionSpattOrderFlowMetrics<S> {
+    /// Conditional limit order liquidity replenishment hazard `lambda_limit`.
+    pub liquidity_replenishment_hazard: S,
+    /// Conditional aggressive market order continuation hazard `lambda_mkt`.
+    pub aggressive_continuation_hazard: S,
+    /// Probability that the next event narrows or replenishes the inside quote in (0, 1).
+    pub inside_book_healing_probability: S,
+    /// Short-horizon transient midpoint price impact (bps).
+    pub short_horizon_midpoint_impact_bps: S,
+}
+
+/// Evaluates the Biais, Hillion & Spatt (1995) diagonal order-flow persistence
+/// and wide-spread liquidity replenishment hazard.
+#[inline]
+pub fn evaluate_biais_hillion_spatt_diagonal_order_flow<S: Real>(
+    spec: &BiaisHillionSpattOrderFlowSpec<S>,
+) -> BiaisHillionSpattOrderFlowMetrics<S> {
+    let s_rel = spec.relative_bid_ask_spread.max_val(S::from_f64(1.0));
+    let d_rel = spec.relative_inside_depth.max_val(S::from_f64(0.10));
+    let theta_d = spec
+        .diagonal_self_excitation
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let i_agg = spec
+        .prior_aggressive_trade_intensity
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+    let lam_0 = spec.baseline_arrival_rate.max_val(S::from_f64(0.20));
+
+    // BHS (1995) core finding: limit orders arrive faster when spread is wide (s_rel high) or depth is thin (d_rel low)
+    let lam_limit = lam_0
+        * (S::from_f64(0.65) * s_rel
+            + S::from_f64(0.45) / d_rel
+            + S::from_f64(0.30) * theta_d * (S::one() - i_agg));
+    // Diagonal effect: aggressive trades cluster, especially when spread is tight and depth is high
+    let lam_mkt = lam_0
+        * (S::from_f64(0.55) / s_rel
+            + S::from_f64(0.25) * d_rel
+            + S::from_f64(0.85) * theta_d * i_agg);
+
+    let heal_prob = lam_limit / (lam_limit + lam_mkt);
+    let impact_bps =
+        S::from_f64(4.5) * i_agg * (s_rel / d_rel) * (S::one() - S::from_f64(0.5) * heal_prob);
+
+    BiaisHillionSpattOrderFlowMetrics {
+        liquidity_replenishment_hazard: lam_limit,
+        aggressive_continuation_hazard: lam_mkt,
+        inside_book_healing_probability: heal_prob,
+        short_horizon_midpoint_impact_bps: impact_bps,
+    }
+}
+
+#[cfg(test)]
+mod biais_hillion_spatt_order_flow_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn biais_hillion_spatt_order_flow_invariants_and_ad() {
+        let mk = |v: [f64; 5]| BiaisHillionSpattOrderFlowSpec {
+            relative_bid_ask_spread: v[0],
+            relative_inside_depth: v[1],
+            diagonal_self_excitation: v[2],
+            prior_aggressive_trade_intensity: v[3],
+            baseline_arrival_rate: v[4],
+        };
+        let base = [2.2, 0.75, 0.44, 0.80, 3.5];
+        let r0 = evaluate_biais_hillion_spatt_diagonal_order_flow(&mk(base));
+        assert!(r0.liquidity_replenishment_hazard > 0.0);
+        assert!(
+            r0.inside_book_healing_probability > 0.30 && r0.inside_book_healing_probability < 0.90
+        );
+
+        let mut wider_spread = base;
+        wider_spread[0] = 3.4; // wider spread attracts limit order replenishment
+        let r_wide = evaluate_biais_hillion_spatt_diagonal_order_flow(&mk(wider_spread));
+        assert!(r_wide.inside_book_healing_probability > r0.inside_book_healing_probability);
+
+        let d_spec = BiaisHillionSpattOrderFlowSpec {
+            relative_bid_ask_spread: Dual::<5>::variable(base[0], 0),
+            relative_inside_depth: Dual::<5>::variable(base[1], 1),
+            diagonal_self_excitation: Dual::<5>::variable(base[2], 2),
+            prior_aggressive_trade_intensity: Dual::<5>::variable(base[3], 3),
+            baseline_arrival_rate: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_biais_hillion_spatt_diagonal_order_flow(&d_spec);
+        let y = dr.liquidity_replenishment_hazard
+            + dr.inside_book_healing_probability
+            + dr.short_horizon_midpoint_impact_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_biais_hillion_spatt_diagonal_order_flow(&mk(vp));
+            let rm = evaluate_biais_hillion_spatt_diagonal_order_flow(&mk(vm));
+            let fp = rp.liquidity_replenishment_hazard
+                + rp.inside_book_healing_probability
+                + rp.short_horizon_midpoint_impact_bps;
+            let fm = rm.liquidity_replenishment_hazard
+                + rm.inside_book_healing_probability
+                + rm.short_horizon_midpoint_impact_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

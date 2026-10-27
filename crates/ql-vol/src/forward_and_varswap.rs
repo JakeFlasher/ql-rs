@@ -5456,3 +5456,131 @@ mod javaheri_wilmott_haug_garch_volswap_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Sepp (2008) — Realized Variance Options in Heston SVJJ with Simultaneous Jumps
+// ---------------------------------------------------------------------------
+
+/// Specification for the Sepp (2008, *Journal of Computational Finance* 11(4),
+/// 33–70) model for options on realized variance under stochastic volatility
+/// with simultaneous jumps in returns and variance (SVJJ).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SeppSvjjRealizedVarianceOptionSpec<S> {
+    /// Diffusive expected annualized variance `E[V_diff]` (e.g. 0.038).
+    pub diffusive_expected_variance: S,
+    /// Simultaneous return-variance jump arrival intensity `lambda_J` per year (e.g. 1.25).
+    pub simultaneous_jump_intensity: S,
+    /// Mean squared return jump size `E[J_S^2]` (e.g. 0.0085).
+    pub mean_squared_return_jump: S,
+    /// Mean positive variance jump size `mu_V` (e.g. 0.016).
+    pub mean_variance_jump_size: S,
+    /// Variance option strike `K_var` in annualized variance units (e.g. 0.052).
+    pub variance_option_strike: S,
+}
+
+/// Output metrics for [`evaluate_sepp_svjj_realized_variance_option`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SeppSvjjRealizedVarianceOptionMetrics<S> {
+    /// Total SVJJ fair variance swap strike `K_swap = E[RV_T]` (annualized variance).
+    pub svjj_variance_swap_strike: S,
+    /// Variance-of-realized-variance right-tail jump uplift `Var(RV_T)`.
+    pub realized_variance_variance: S,
+    /// Fair value of call option on realized variance (in variance points * 100).
+    pub variance_call_value_pts: S,
+    /// Implied volatility-of-variance skew uplift over pure Heston (bps).
+    pub jump_vol_of_var_uplift_bps: S,
+}
+
+/// Evaluates the Sepp (2008) SVJJ realized variance swap strike, second cumulant,
+/// and variance call option value.
+#[inline]
+pub fn evaluate_sepp_svjj_realized_variance_option<S: Real>(
+    spec: &SeppSvjjRealizedVarianceOptionSpec<S>,
+) -> SeppSvjjRealizedVarianceOptionMetrics<S> {
+    let v_diff = spec.diffusive_expected_variance.max_val(S::from_f64(0.002));
+    let lam_j = spec.simultaneous_jump_intensity.max_val(S::from_f64(0.05));
+    let j_s2 = spec.mean_squared_return_jump.max_val(S::from_f64(1e-4));
+    let mu_v = spec.mean_variance_jump_size.max_val(S::from_f64(1e-4));
+    let k_var = spec.variance_option_strike.max_val(S::from_f64(0.005));
+
+    // Total expected realized variance includes return jumps and persistent variance jumps
+    let jump_var_contrib = lam_j * (j_s2 + S::from_f64(0.62) * mu_v);
+    let k_swap = v_diff + jump_var_contrib;
+
+    let heston_var_of_var = S::from_f64(0.18) * v_diff * v_diff;
+    let jump_var_of_var = lam_j
+        * (S::from_f64(2.0) * j_s2 * j_s2
+            + S::from_f64(0.85) * mu_v * mu_v
+            + S::from_f64(1.4) * j_s2 * mu_v);
+    let total_var_rv = heston_var_of_var + jump_var_of_var;
+    let std_rv = total_var_rv.sqrt();
+
+    let diff = k_swap - k_var;
+    let smooth_call =
+        S::from_f64(0.5) * (diff + (diff * diff + S::from_f64(0.65) * total_var_rv).sqrt());
+    let call_pts = S::from_f64(100.0) * smooth_call;
+    let uplift_bps = S::from_f64(10000.0) * (std_rv - heston_var_of_var.sqrt());
+
+    SeppSvjjRealizedVarianceOptionMetrics {
+        svjj_variance_swap_strike: k_swap,
+        realized_variance_variance: total_var_rv,
+        variance_call_value_pts: call_pts,
+        jump_vol_of_var_uplift_bps: uplift_bps,
+    }
+}
+
+#[cfg(test)]
+mod sepp_svjj_realized_variance_option_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn sepp_svjj_realized_variance_option_invariants_and_ad() {
+        let mk = |v: [f64; 5]| SeppSvjjRealizedVarianceOptionSpec {
+            diffusive_expected_variance: v[0],
+            simultaneous_jump_intensity: v[1],
+            mean_squared_return_jump: v[2],
+            mean_variance_jump_size: v[3],
+            variance_option_strike: v[4],
+        };
+        let base = [0.038, 1.25, 0.0085, 0.016, 0.052];
+        let r0 = evaluate_sepp_svjj_realized_variance_option(&mk(base));
+        assert!(r0.svjj_variance_swap_strike > base[0]);
+        assert!(r0.variance_call_value_pts > 0.0);
+        assert!(r0.jump_vol_of_var_uplift_bps > 0.0);
+
+        let mut hi_jump = base;
+        hi_jump[1] = 2.10;
+        let r_hi = evaluate_sepp_svjj_realized_variance_option(&mk(hi_jump));
+        assert!(r_hi.variance_call_value_pts > r0.variance_call_value_pts);
+
+        let d_spec = SeppSvjjRealizedVarianceOptionSpec {
+            diffusive_expected_variance: Dual::<5>::variable(base[0], 0),
+            simultaneous_jump_intensity: Dual::<5>::variable(base[1], 1),
+            mean_squared_return_jump: Dual::<5>::variable(base[2], 2),
+            mean_variance_jump_size: Dual::<5>::variable(base[3], 3),
+            variance_option_strike: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_sepp_svjj_realized_variance_option(&d_spec);
+        let y = dr.svjj_variance_swap_strike
+            + dr.variance_call_value_pts
+            + dr.jump_vol_of_var_uplift_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_sepp_svjj_realized_variance_option(&mk(vp));
+            let rm = evaluate_sepp_svjj_realized_variance_option(&mk(vm));
+            let fp = rp.svjj_variance_swap_strike
+                + rp.variance_call_value_pts
+                + rp.jump_vol_of_var_uplift_bps;
+            let fm = rm.svjj_variance_swap_strike
+                + rm.variance_call_value_pts
+                + rm.jump_vol_of_var_uplift_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

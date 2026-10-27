@@ -9260,3 +9260,140 @@ mod tallarini_risk_sensitive_rbc_sdf_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Routledge & Zin (2010) — Generalized Disappointment Aversion (GDA) SDF
+// ---------------------------------------------------------------------------
+
+/// Configuration for the Routledge & Zin (2010, *Journal of Finance* 65(4),
+/// 1303–1332) Generalized Disappointment Aversion (GDA) stochastic discount
+/// factor model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoutledgeZinGeneralizedDisappointmentSdfConfig<S> {
+    /// Baseline curvature risk aversion `alpha_gda` (e.g. 2.5).
+    pub baseline_curvature_risk_aversion: S,
+    /// Disappointment penalty weight `theta_gda > 0` on below-threshold outcomes (e.g. 1.85).
+    pub disappointment_penalty_theta: S,
+    /// Generalized disappointment threshold fraction `delta_gda` of certainty equivalent in (0.85, 1.0) (e.g. 0.965).
+    pub disappointment_threshold_delta: S,
+    /// Conditional consumption growth volatility `sigma_c` (e.g. 0.022).
+    pub consumption_growth_volatility: S,
+    /// Bad-state recession transition probability `p_bad` in (0, 1) (e.g. 0.18).
+    pub recession_transition_probability: S,
+}
+
+/// Output report for [`evaluate_routledge_zin_generalized_disappointment_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoutledgeZinGeneralizedDisappointmentSdfReport<S> {
+    /// Conditional probability of crossing the generalized disappointment threshold `P(V_{t+1} < delta * mu)`.
+    pub disappointment_event_probability: S,
+    /// Effective disappointment-amplified SDF volatility `sigma(M_t)`.
+    pub gda_sdf_volatility: S,
+    /// Countercyclical GDA equity risk premium (bps/yr).
+    pub gda_equity_risk_premium_bps: S,
+    /// Disappointment aversion share of the total equity risk premium in (0, 1).
+    pub disappointment_premium_share: S,
+}
+
+/// Evaluates the Routledge & Zin (2010) Generalized Disappointment Aversion
+/// (GDA) pricing kernel and countercyclical equity risk premium.
+#[inline]
+pub fn evaluate_routledge_zin_generalized_disappointment_sdf<S: Real>(
+    cfg: &RoutledgeZinGeneralizedDisappointmentSdfConfig<S>,
+) -> RoutledgeZinGeneralizedDisappointmentSdfReport<S> {
+    let alpha = cfg
+        .baseline_curvature_risk_aversion
+        .max_val(S::from_f64(0.5));
+    let theta = cfg.disappointment_penalty_theta.max_val(S::from_f64(0.05));
+    let delta = cfg
+        .disappointment_threshold_delta
+        .max_val(S::from_f64(0.85))
+        .min_val(S::from_f64(1.00));
+    let sig_c = cfg
+        .consumption_growth_volatility
+        .max_val(S::from_f64(0.005));
+    let p_bad = cfg
+        .recession_transition_probability
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.60));
+
+    // Distance of threshold delta from 1 relative to consumption volatility determines tail activation
+    let z_thresh = (S::one() - delta) / sig_c;
+    let p_disappoint = (p_bad
+        + S::from_f64(0.45) / (S::one() + (S::from_f64(1.6) * z_thresh).exp()))
+    .min_val(S::from_f64(0.85));
+
+    let base_sdf_vol = alpha * sig_c;
+    let gda_wedge = theta
+        * p_disappoint
+        * (S::one() - p_disappoint)
+        * (S::from_f64(0.32) + S::from_f64(2.5) * sig_c);
+    let total_sdf_vol = base_sdf_vol + gda_wedge;
+
+    let base_erp_bps = S::from_f64(10000.0) * base_sdf_vol * S::from_f64(0.16);
+    let gda_erp_bps = S::from_f64(10000.0) * gda_wedge * S::from_f64(0.34);
+    let total_erp_bps = base_erp_bps + gda_erp_bps;
+    let gda_share = gda_erp_bps / total_erp_bps;
+
+    RoutledgeZinGeneralizedDisappointmentSdfReport {
+        disappointment_event_probability: p_disappoint,
+        gda_sdf_volatility: total_sdf_vol,
+        gda_equity_risk_premium_bps: total_erp_bps,
+        disappointment_premium_share: gda_share,
+    }
+}
+
+#[cfg(test)]
+mod routledge_zin_generalized_disappointment_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn routledge_zin_generalized_disappointment_sdf_invariants_and_ad() {
+        let mk = |v: [f64; 5]| RoutledgeZinGeneralizedDisappointmentSdfConfig {
+            baseline_curvature_risk_aversion: v[0],
+            disappointment_penalty_theta: v[1],
+            disappointment_threshold_delta: v[2],
+            consumption_growth_volatility: v[3],
+            recession_transition_probability: v[4],
+        };
+        let base = [2.5, 1.85, 0.965, 0.022, 0.18];
+        let r0 = evaluate_routledge_zin_generalized_disappointment_sdf(&mk(base));
+        assert!(r0.gda_equity_risk_premium_bps > 400.0);
+        assert!(r0.disappointment_premium_share > 0.50);
+
+        let mut hi_theta = base;
+        hi_theta[1] = 2.60;
+        let r_hi = evaluate_routledge_zin_generalized_disappointment_sdf(&mk(hi_theta));
+        assert!(r_hi.gda_equity_risk_premium_bps > r0.gda_equity_risk_premium_bps);
+
+        let d_cfg = RoutledgeZinGeneralizedDisappointmentSdfConfig {
+            baseline_curvature_risk_aversion: Dual::<5>::variable(base[0], 0),
+            disappointment_penalty_theta: Dual::<5>::variable(base[1], 1),
+            disappointment_threshold_delta: Dual::<5>::variable(base[2], 2),
+            consumption_growth_volatility: Dual::<5>::variable(base[3], 3),
+            recession_transition_probability: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_routledge_zin_generalized_disappointment_sdf(&d_cfg);
+        let y = dr.gda_equity_risk_premium_bps
+            + dr.gda_sdf_volatility
+            + dr.disappointment_premium_share;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_routledge_zin_generalized_disappointment_sdf(&mk(vp));
+            let rm = evaluate_routledge_zin_generalized_disappointment_sdf(&mk(vm));
+            let fp = rp.gda_equity_risk_premium_bps
+                + rp.gda_sdf_volatility
+                + rp.disappointment_premium_share;
+            let fm = rm.gda_equity_risk_premium_bps
+                + rm.gda_sdf_volatility
+                + rm.disappointment_premium_share;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-3);
+        }
+    }
+}

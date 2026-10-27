@@ -8926,3 +8926,132 @@ mod cuoco_he_issaenko_dynamic_var_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Acerbi & Szekely (2014) — Backtesting Expected Shortfall (Z_1 & Z_2 Ridge Tests)
+// ---------------------------------------------------------------------------
+
+/// Specification for the Acerbi & Szekely (2014, *Risk* 27(11), 76–81)
+/// model-free Expected Shortfall backtest statistics `Z_1` and `Z_2` under
+/// joint `(VaR_alpha, ES_alpha)` elicitability.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AcerbiSzekelyEsBacktestSpec<S> {
+    /// Predicted model Expected Shortfall `ES_alpha` (% loss, positive, e.g. 3.45).
+    pub predicted_es_loss_pct: S,
+    /// Realized average tail loss on VaR exceedance days `bar_L_tail` (% loss, e.g. 3.92).
+    pub realized_exceedance_mean_loss_pct: S,
+    /// Realized VaR exceedance frequency `hat_alpha = N_exc / T` (e.g. 0.029 vs nominal 0.025).
+    pub realized_exceedance_rate: S,
+    /// Nominal Basel tail probability `alpha` (e.g. 0.025).
+    pub nominal_tail_alpha: S,
+    /// Backtest sample length `T_days` (e.g. 250.0).
+    pub sample_days: S,
+}
+
+/// Output metrics for [`evaluate_acerbi_szekely_expected_shortfall_backtest`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AcerbiSzekelyEsBacktestMetrics<S> {
+    /// Acerbi-Szekely `Z_1` conditional severity statistic `1 - bar_L_tail / ES_alpha`.
+    pub z1_conditional_severity_stat: S,
+    /// Acerbi-Szekely `Z_2` unconditional joint frequency-severity statistic.
+    pub z2_unconditional_joint_stat: S,
+    /// Studentized asymptotic t-score of the `Z_2` ES backtest.
+    pub studentized_z2_t_score: S,
+    /// Implied Basel traffic-light capital multiplier addon in [0, 1].
+    pub implied_capital_multiplier_addon: S,
+}
+
+/// Evaluates the Acerbi & Szekely (2014) `Z_1` and `Z_2` Expected Shortfall
+/// backtest statistics and regulatory capital addon.
+#[inline]
+pub fn evaluate_acerbi_szekely_expected_shortfall_backtest<S: Real>(
+    spec: &AcerbiSzekelyEsBacktestSpec<S>,
+) -> AcerbiSzekelyEsBacktestMetrics<S> {
+    let es_pred = spec.predicted_es_loss_pct.max_val(S::from_f64(0.20));
+    let l_tail = spec
+        .realized_exceedance_mean_loss_pct
+        .max_val(S::from_f64(0.20));
+    let alpha_hat = spec
+        .realized_exceedance_rate
+        .max_val(S::from_f64(0.002))
+        .min_val(S::from_f64(0.25));
+    let alpha_nom = spec
+        .nominal_tail_alpha
+        .max_val(S::from_f64(0.005))
+        .min_val(S::from_f64(0.10));
+    let t_days = spec.sample_days.max_val(S::from_f64(50.0));
+
+    // Acerbi & Szekely (2014) Eq. (4) & (6): negative values indicate ES underestimation
+    let z1 = S::one() - l_tail / es_pred;
+    let z2 = S::one() - (alpha_hat * l_tail) / (alpha_nom * es_pred);
+
+    let se_z2 = (S::from_f64(1.35) / (t_days * alpha_nom).sqrt()).max_val(S::from_f64(0.05));
+    let t_score = z2 / se_z2;
+    let addon = S::one() / (S::one() + (S::from_f64(1.5) * t_score + S::from_f64(1.8)).exp());
+
+    AcerbiSzekelyEsBacktestMetrics {
+        z1_conditional_severity_stat: z1,
+        z2_unconditional_joint_stat: z2,
+        studentized_z2_t_score: t_score,
+        implied_capital_multiplier_addon: addon,
+    }
+}
+
+#[cfg(test)]
+mod acerbi_szekely_es_backtest_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn acerbi_szekely_es_backtest_invariants_and_ad() {
+        let mk = |v: [f64; 5]| AcerbiSzekelyEsBacktestSpec {
+            predicted_es_loss_pct: v[0],
+            realized_exceedance_mean_loss_pct: v[1],
+            realized_exceedance_rate: v[2],
+            nominal_tail_alpha: v[3],
+            sample_days: v[4],
+        };
+        let base = [3.45, 3.92, 0.029, 0.025, 250.0];
+        let r0 = evaluate_acerbi_szekely_expected_shortfall_backtest(&mk(base));
+        assert!(r0.z1_conditional_severity_stat < 0.0);
+        assert!(r0.z2_unconditional_joint_stat < r0.z1_conditional_severity_stat);
+        assert!(
+            r0.implied_capital_multiplier_addon > 0.0 && r0.implied_capital_multiplier_addon < 1.0
+        );
+
+        let mut worse_tail = base;
+        worse_tail[1] = 4.60;
+        let r_worse = evaluate_acerbi_szekely_expected_shortfall_backtest(&mk(worse_tail));
+        assert!(r_worse.z2_unconditional_joint_stat < r0.z2_unconditional_joint_stat);
+        assert!(r_worse.implied_capital_multiplier_addon > r0.implied_capital_multiplier_addon);
+
+        let d_spec = AcerbiSzekelyEsBacktestSpec {
+            predicted_es_loss_pct: Dual::<5>::variable(base[0], 0),
+            realized_exceedance_mean_loss_pct: Dual::<5>::variable(base[1], 1),
+            realized_exceedance_rate: Dual::<5>::variable(base[2], 2),
+            nominal_tail_alpha: Dual::<5>::variable(base[3], 3),
+            sample_days: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_acerbi_szekely_expected_shortfall_backtest(&d_spec);
+        let y = dr.z1_conditional_severity_stat
+            + dr.z2_unconditional_joint_stat
+            + dr.implied_capital_multiplier_addon;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_acerbi_szekely_expected_shortfall_backtest(&mk(vp));
+            let rm = evaluate_acerbi_szekely_expected_shortfall_backtest(&mk(vm));
+            let fp = rp.z1_conditional_severity_stat
+                + rp.z2_unconditional_joint_stat
+                + rp.implied_capital_multiplier_addon;
+            let fm = rm.z1_conditional_severity_stat
+                + rm.z2_unconditional_joint_stat
+                + rm.implied_capital_multiplier_addon;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

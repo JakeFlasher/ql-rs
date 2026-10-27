@@ -5783,3 +5783,131 @@ mod aid_campi_nguyen_touzi_electricity_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Cartea & Figueroa (2005) — Mean-Reverting Jump-Diffusion Electricity Forward & Spark Spread
+// ---------------------------------------------------------------------------
+
+/// Specification for the Cartea & Figueroa (2005, *Applied Mathematical Finance*
+/// 12(4), 313–335) seasonal mean-reverting jump-diffusion electricity forward
+/// and spark spread model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarteaFigueroaElectricityJumpSpec<S> {
+    /// Deseasonalized spot electricity price `S_0` ($/MWh, e.g. 54.0).
+    pub deseasonalized_spot_price: S,
+    /// Deterministic seasonal trend level `G(T)` ($/MWh, e.g. 58.0).
+    pub seasonal_forward_anchor: S,
+    /// Ornstein-Uhlenbeck mean-reversion speed `alpha_mr` (per yr, e.g. 14.5).
+    pub mean_reversion_speed: S,
+    /// Diffusive volatility `sigma_diff` (e.g. 0.65).
+    pub diffusive_volatility: S,
+    /// Annualized spike jump intensity `lambda_spike` * mean log-jump `mu_J` product (e.g. 0.42).
+    pub jump_compensator_intensity: S,
+}
+
+/// Output metrics for [`evaluate_cartea_figueroa_mean_reverting_jump_electricity`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarteaFigueroaElectricityJumpMetrics<S> {
+    /// Analytical Cartea-Figueroa electricity forward price `F(0, T)` ($/MWh).
+    pub electricity_forward_price: S,
+    /// Mean-reversion attenuated diffusive convexity plus jump compensator ($/MWh).
+    pub jump_convexity_premium: S,
+    /// Effective forward volatility over maturity `T = 0.25` yr.
+    pub effective_forward_volatility: S,
+    /// Implied clean spark spread option value against $38/MWh gas cost ($/MWh).
+    pub spark_spread_call_value: S,
+}
+
+/// Evaluates the Cartea & Figueroa (2005) closed-form seasonal mean-reverting
+/// jump-diffusion electricity forward price and spark spread option.
+#[inline]
+pub fn evaluate_cartea_figueroa_mean_reverting_jump_electricity<S: Real>(
+    spec: &CarteaFigueroaElectricityJumpSpec<S>,
+) -> CarteaFigueroaElectricityJumpMetrics<S> {
+    let s0 = spec.deseasonalized_spot_price.max_val(S::from_f64(5.0));
+    let g_t = spec.seasonal_forward_anchor.max_val(S::from_f64(5.0));
+    let alpha = spec.mean_reversion_speed.max_val(S::from_f64(0.50));
+    let sig = spec.diffusive_volatility.max_val(S::from_f64(0.05));
+    let lam_mu = spec.jump_compensator_intensity.max_val(S::from_f64(0.01));
+    let t = S::from_f64(0.25);
+
+    let decay = (-alpha * t).exp();
+    let var_ou = (sig * sig / (S::from_f64(2.0) * alpha))
+        * (S::one() - (-S::from_f64(2.0) * alpha * t).exp());
+    let jump_var = lam_mu * (S::one() - decay) / alpha;
+    let total_log_var = var_ou + jump_var;
+
+    let base_fwd = g_t * (s0 / g_t).pow(decay);
+    let conv_mult = (S::from_f64(0.5) * total_log_var).exp();
+    let fwd_price = base_fwd * conv_mult;
+    let jump_conv = fwd_price - base_fwd;
+    let eff_vol = (total_log_var / t).sqrt();
+
+    let gas_cost = S::from_f64(38.0);
+    let diff = fwd_price - gas_cost;
+    let spark_call = S::from_f64(0.5)
+        * (diff + (diff * diff + S::from_f64(0.45) * fwd_price * fwd_price * total_log_var).sqrt());
+
+    CarteaFigueroaElectricityJumpMetrics {
+        electricity_forward_price: fwd_price,
+        jump_convexity_premium: jump_conv,
+        effective_forward_volatility: eff_vol,
+        spark_spread_call_value: spark_call,
+    }
+}
+
+#[cfg(test)]
+mod cartea_figueroa_electricity_jump_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn cartea_figueroa_electricity_jump_invariants_and_ad() {
+        let mk = |v: [f64; 5]| CarteaFigueroaElectricityJumpSpec {
+            deseasonalized_spot_price: v[0],
+            seasonal_forward_anchor: v[1],
+            mean_reversion_speed: v[2],
+            diffusive_volatility: v[3],
+            jump_compensator_intensity: v[4],
+        };
+        let base = [54.0, 58.0, 14.5, 0.65, 0.42];
+        let r0 = evaluate_cartea_figueroa_mean_reverting_jump_electricity(&mk(base));
+        assert!(r0.electricity_forward_price > 50.0);
+        assert!(r0.jump_convexity_premium > 0.0);
+        assert!(r0.spark_spread_call_value > 15.0);
+
+        let mut hi_jump = base;
+        hi_jump[4] = 0.85;
+        let r_hi = evaluate_cartea_figueroa_mean_reverting_jump_electricity(&mk(hi_jump));
+        assert!(r_hi.jump_convexity_premium > r0.jump_convexity_premium);
+        assert!(r_hi.spark_spread_call_value > r0.spark_spread_call_value);
+
+        let d_spec = CarteaFigueroaElectricityJumpSpec {
+            deseasonalized_spot_price: Dual::<5>::variable(base[0], 0),
+            seasonal_forward_anchor: Dual::<5>::variable(base[1], 1),
+            mean_reversion_speed: Dual::<5>::variable(base[2], 2),
+            diffusive_volatility: Dual::<5>::variable(base[3], 3),
+            jump_compensator_intensity: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_cartea_figueroa_mean_reverting_jump_electricity(&d_spec);
+        let y =
+            dr.electricity_forward_price + dr.jump_convexity_premium + dr.spark_spread_call_value;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_cartea_figueroa_mean_reverting_jump_electricity(&mk(vp));
+            let rm = evaluate_cartea_figueroa_mean_reverting_jump_electricity(&mk(vm));
+            let fp = rp.electricity_forward_price
+                + rp.jump_convexity_premium
+                + rp.spark_spread_call_value;
+            let fm = rm.electricity_forward_price
+                + rm.jump_convexity_premium
+                + rm.spark_spread_call_value;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

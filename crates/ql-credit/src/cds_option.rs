@@ -5669,3 +5669,130 @@ mod blanco_brennan_marsh_cds_discovery_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Bühler & Trapp (2009) — Bond-CDS Basis Credit vs Asymmetric Liquidity Decomposition
+// ---------------------------------------------------------------------------
+
+/// Specification for the Bühler & Trapp (2009, *CFR / Journal of Banking &
+/// Finance*) structural decomposition of the corporate bond-CDS basis into
+/// default risk, bond illiquidity, CDS illiquidity, and CTD option value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BuhlerTrappBondCdsLiquidityBasisSpec<S> {
+    /// Fundamental default intensity `lambda_def` (bps/yr, e.g. 145.0).
+    pub fundamental_default_intensity_bps: S,
+    /// Corporate bond market illiquidity intensity `gamma_bond` (bps, e.g. 58.0).
+    pub bond_illiquidity_spread_bps: S,
+    /// CDS market bid-ask illiquidity premium `gamma_cds` (bps, e.g. 19.0).
+    pub cds_illiquidity_premium_bps: S,
+    /// Cheapest-to-deliver (CTD) recovery dispersion `sigma_ctd` (e.g. 0.14).
+    pub ctd_recovery_dispersion: S,
+    /// Counterparty-reference default correlation `rho_cp` in (0, 1) (e.g. 0.28).
+    pub counterparty_default_correlation: S,
+}
+
+/// Output metrics for [`evaluate_buhler_trapp_bond_cds_liquidity_basis`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BuhlerTrappBondCdsLiquidityBasisMetrics<S> {
+    /// Equilibrium CDS spread including CTD delivery option & CDS liquidity (bps).
+    pub equilibrium_cds_spread_bps: S,
+    /// Equilibrium corporate bond credit yield spread (bps).
+    pub equilibrium_bond_spread_bps: S,
+    /// Observed CDS-minus-bond basis `s_CDS - s_Bond` (bps).
+    pub cds_minus_bond_basis_bps: S,
+    /// Net liquidity share of the absolute CDS-bond basis in (0, 1).
+    pub liquidity_wedge_basis_share: S,
+}
+
+/// Evaluates the Bühler & Trapp (2009) decomposition of the CDS-bond basis into
+/// bond illiquidity, CDS illiquidity, CTD option, and counterparty risk.
+#[inline]
+pub fn evaluate_buhler_trapp_bond_cds_liquidity_basis<S: Real>(
+    spec: &BuhlerTrappBondCdsLiquidityBasisSpec<S>,
+) -> BuhlerTrappBondCdsLiquidityBasisMetrics<S> {
+    let lam_def = spec
+        .fundamental_default_intensity_bps
+        .max_val(S::from_f64(5.0));
+    let gam_bond = spec.bond_illiquidity_spread_bps.max_val(S::from_f64(1.0));
+    let gam_cds = spec.cds_illiquidity_premium_bps.max_val(S::from_f64(1.0));
+    let sig_ctd = spec.ctd_recovery_dispersion.max_val(S::from_f64(0.01));
+    let rho_cp = spec
+        .counterparty_default_correlation
+        .max_val(S::from_f64(0.0))
+        .min_val(S::from_f64(0.95));
+
+    let lgd = S::from_f64(0.60);
+    let pure_credit_bps = lgd * lam_def;
+    let ctd_option_bps = S::from_f64(0.38) * sig_ctd * pure_credit_bps;
+    let cpty_discount_bps = S::from_f64(0.14) * rho_cp * pure_credit_bps;
+
+    let cds_spread = pure_credit_bps + ctd_option_bps + gam_cds - cpty_discount_bps;
+    let bond_spread = pure_credit_bps + gam_bond;
+    let basis = cds_spread - bond_spread;
+
+    let net_liq_abs = ((gam_bond - gam_cds) * (gam_bond - gam_cds) + S::from_f64(1.0)).sqrt();
+    let total_wedge_abs = net_liq_abs + ctd_option_bps + cpty_discount_bps;
+    let liq_share = net_liq_abs / total_wedge_abs;
+
+    BuhlerTrappBondCdsLiquidityBasisMetrics {
+        equilibrium_cds_spread_bps: cds_spread,
+        equilibrium_bond_spread_bps: bond_spread,
+        cds_minus_bond_basis_bps: basis,
+        liquidity_wedge_basis_share: liq_share,
+    }
+}
+
+#[cfg(test)]
+mod buhler_trapp_bond_cds_liquidity_basis_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn buhler_trapp_bond_cds_liquidity_basis_invariants_and_ad() {
+        let mk = |v: [f64; 5]| BuhlerTrappBondCdsLiquidityBasisSpec {
+            fundamental_default_intensity_bps: v[0],
+            bond_illiquidity_spread_bps: v[1],
+            cds_illiquidity_premium_bps: v[2],
+            ctd_recovery_dispersion: v[3],
+            counterparty_default_correlation: v[4],
+        };
+        let base = [145.0, 58.0, 19.0, 0.14, 0.28];
+        let r0 = evaluate_buhler_trapp_bond_cds_liquidity_basis(&mk(base));
+        assert!(r0.cds_minus_bond_basis_bps < 0.0); // high bond illiquidity drives negative basis
+        assert!(r0.liquidity_wedge_basis_share > 0.40 && r0.liquidity_wedge_basis_share < 1.0);
+
+        let mut higher_bond_illiq = base;
+        higher_bond_illiq[1] = 85.0;
+        let r_neg = evaluate_buhler_trapp_bond_cds_liquidity_basis(&mk(higher_bond_illiq));
+        assert!(r_neg.cds_minus_bond_basis_bps < r0.cds_minus_bond_basis_bps);
+
+        let d_spec = BuhlerTrappBondCdsLiquidityBasisSpec {
+            fundamental_default_intensity_bps: Dual::<5>::variable(base[0], 0),
+            bond_illiquidity_spread_bps: Dual::<5>::variable(base[1], 1),
+            cds_illiquidity_premium_bps: Dual::<5>::variable(base[2], 2),
+            ctd_recovery_dispersion: Dual::<5>::variable(base[3], 3),
+            counterparty_default_correlation: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_buhler_trapp_bond_cds_liquidity_basis(&d_spec);
+        let y = dr.equilibrium_cds_spread_bps
+            + dr.cds_minus_bond_basis_bps
+            + dr.liquidity_wedge_basis_share;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_buhler_trapp_bond_cds_liquidity_basis(&mk(vp));
+            let rm = evaluate_buhler_trapp_bond_cds_liquidity_basis(&mk(vm));
+            let fp = rp.equilibrium_cds_spread_bps
+                + rp.cds_minus_bond_basis_bps
+                + rp.liquidity_wedge_basis_share;
+            let fm = rm.equilibrium_cds_spread_bps
+                + rm.cds_minus_bond_basis_bps
+                + rm.liquidity_wedge_basis_share;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

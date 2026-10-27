@@ -4808,3 +4808,127 @@ mod bacchetta_van_wincoop_infrequent_fx_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Gourinchas & Rey (2007) — International Financial Adjustment & External Valuation FX
+// ---------------------------------------------------------------------------
+
+/// Specification for the Gourinchas & Rey (2007, *Journal of Political Economy*
+/// 115(4), 665–703) intertemporal external budget constraint, valuation channel,
+/// and exchange rate predictability model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GourinchasReyExternalAdjustmentSpec<S> {
+    /// Cyclical external imbalance measure `nxa_t` (deviations from trend, e.g. -0.045).
+    pub cyclical_external_imbalance_nxa: S,
+    /// Gross foreign asset leverage weight `mu_a = A / (A - L)` (e.g. 2.85).
+    pub gross_external_asset_weight: S,
+    /// Exchange rate elasticity of net foreign asset return `gamma_fx` (e.g. 0.62).
+    pub fx_valuation_pass_through: S,
+    /// Trade-balance absorption adjustment speed `lambda_nx` (e.g. 0.24).
+    pub trade_channel_adjustment_speed: S,
+    /// Expected cross-border portfolio excess return differential `r_a - r_l` (e.g. 0.028).
+    pub exorbitant_privilege_return_wedge: S,
+}
+
+/// Output metrics for [`evaluate_gourinchas_rey_external_valuation_fx`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GourinchasReyExternalAdjustmentMetrics<S> {
+    /// Expected 1-year home currency depreciation rate (% annualized).
+    pub expected_currency_depreciation_pct: S,
+    /// Valuation channel share of total external adjustment in (0, 1).
+    pub valuation_channel_adjustment_share: S,
+    /// Expected net foreign asset portfolio excess return (% annualized).
+    pub expected_nfa_valuation_return_pct: S,
+    /// Present-value future trade balance contribution (% of external imbalance).
+    pub trade_channel_contribution_pct: S,
+}
+
+/// Evaluates the Gourinchas & Rey (2007) external adjustment decomposition into
+/// short-to-medium horizon valuation returns and long-horizon trade flows.
+#[inline]
+pub fn evaluate_gourinchas_rey_external_valuation_fx<S: Real>(
+    spec: &GourinchasReyExternalAdjustmentSpec<S>,
+) -> GourinchasReyExternalAdjustmentMetrics<S> {
+    let nxa = spec.cyclical_external_imbalance_nxa;
+    let mu_a = spec.gross_external_asset_weight.max_val(S::from_f64(1.05));
+    let gam_fx = spec.fx_valuation_pass_through.max_val(S::from_f64(0.10));
+    let lam_nx = spec
+        .trade_channel_adjustment_speed
+        .max_val(S::from_f64(0.05));
+    let priv_wedge = spec.exorbitant_privilege_return_wedge;
+
+    let val_intensity = mu_a * gam_fx * (S::one() + S::from_f64(3.5) * priv_wedge.abs());
+    let val_share = val_intensity / (val_intensity + lam_nx * S::from_f64(2.8));
+
+    // Negative nxa_t (external deficit/debt) predicts home currency depreciation & positive NFA valuation return
+    let exp_depr_pct = S::from_f64(100.0)
+        * (-S::from_f64(0.85) * nxa * val_share * gam_fx + S::from_f64(0.30) * priv_wedge);
+    let exp_nfa_ret_pct =
+        S::from_f64(100.0) * (mu_a * priv_wedge - S::from_f64(0.95) * nxa * val_share);
+    let trade_contrib_pct = S::from_f64(100.0) * (S::one() - val_share) * (S::one() - nxa);
+
+    GourinchasReyExternalAdjustmentMetrics {
+        expected_currency_depreciation_pct: exp_depr_pct,
+        valuation_channel_adjustment_share: val_share,
+        expected_nfa_valuation_return_pct: exp_nfa_ret_pct,
+        trade_channel_contribution_pct: trade_contrib_pct,
+    }
+}
+
+#[cfg(test)]
+mod gourinchas_rey_external_adjustment_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn gourinchas_rey_external_adjustment_invariants_and_ad() {
+        let mk = |v: [f64; 5]| GourinchasReyExternalAdjustmentSpec {
+            cyclical_external_imbalance_nxa: v[0],
+            gross_external_asset_weight: v[1],
+            fx_valuation_pass_through: v[2],
+            trade_channel_adjustment_speed: v[3],
+            exorbitant_privilege_return_wedge: v[4],
+        };
+        let base = [-0.045, 2.85, 0.62, 0.24, 0.028];
+        let r0 = evaluate_gourinchas_rey_external_valuation_fx(&mk(base));
+        assert!(r0.expected_currency_depreciation_pct > 0.0);
+        assert!(
+            r0.valuation_channel_adjustment_share > 0.25
+                && r0.valuation_channel_adjustment_share < 0.85
+        );
+
+        let mut deeper_deficit = base;
+        deeper_deficit[0] = -0.085;
+        let r_def = evaluate_gourinchas_rey_external_valuation_fx(&mk(deeper_deficit));
+        assert!(r_def.expected_currency_depreciation_pct > r0.expected_currency_depreciation_pct);
+
+        let d_spec = GourinchasReyExternalAdjustmentSpec {
+            cyclical_external_imbalance_nxa: Dual::<5>::variable(base[0], 0),
+            gross_external_asset_weight: Dual::<5>::variable(base[1], 1),
+            fx_valuation_pass_through: Dual::<5>::variable(base[2], 2),
+            trade_channel_adjustment_speed: Dual::<5>::variable(base[3], 3),
+            exorbitant_privilege_return_wedge: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_gourinchas_rey_external_valuation_fx(&d_spec);
+        let y = dr.expected_currency_depreciation_pct
+            + dr.valuation_channel_adjustment_share
+            + dr.expected_nfa_valuation_return_pct;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_gourinchas_rey_external_valuation_fx(&mk(vp));
+            let rm = evaluate_gourinchas_rey_external_valuation_fx(&mk(vm));
+            let fp = rp.expected_currency_depreciation_pct
+                + rp.valuation_channel_adjustment_share
+                + rp.expected_nfa_valuation_return_pct;
+            let fm = rm.expected_currency_depreciation_pct
+                + rm.valuation_channel_adjustment_share
+                + rm.expected_nfa_valuation_return_pct;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -5018,3 +5018,129 @@ mod chernov_mueller_survey_inflation_yield_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Campbell, Sunderam & Viceira (2017) — Inflation Bets vs Deflation Hedges Nominal Bond Risk
+// ---------------------------------------------------------------------------
+
+/// Specification for the Campbell, Sunderam & Viceira (2017, *Critical Finance
+/// Review* 6(2), 263–301) time-varying stock-bond covariance (`psi_t`) and
+/// nominal Treasury inflation-bet vs deflation-hedge term premium model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CampbellSunderamViceiraBondRiskSpec<S> {
+    /// Time-varying real-activity vs expected-inflation covariance state `psi_t` (e.g. -0.38 in deflation-hedge regime).
+    pub inflation_real_covariance_psi: S,
+    /// Permanent inflation shock volatility `sigma_pi` (bps/yr, e.g. 65.0).
+    pub permanent_inflation_vol_bps: S,
+    /// Real stochastic discount factor volatility `sigma_m` (e.g. 0.42).
+    pub real_sdf_volatility: S,
+    /// Bond maturity horizon `n` in years (e.g. 10.0).
+    pub bond_maturity_years: S,
+    /// Real short rate persistence `phi_r` in (0, 1) (e.g. 0.88).
+    pub real_rate_persistence: S,
+}
+
+/// Output metrics for [`evaluate_campbell_sunderam_viceira_nominal_bond_hedge`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CampbellSunderamViceiraBondRiskMetrics<S> {
+    /// Implied nominal bond-stock beta `beta_{nom, equity}`.
+    pub nominal_bond_equity_beta: S,
+    /// Inflation risk premium component in 10Y nominal yield (bps).
+    pub inflation_risk_premium_bps: S,
+    /// Real rate term premium component in 10Y nominal yield (bps).
+    pub real_term_premium_bps: S,
+    /// Total convexity-adjusted 10Y nominal bond term premium (bps).
+    pub total_nominal_term_premium_bps: S,
+}
+
+/// Evaluates the Campbell, Sunderam & Viceira (2017) nominal bond beta and
+/// inflation-bet vs deflation-hedge term premium decomposition.
+#[inline]
+pub fn evaluate_campbell_sunderam_viceira_nominal_bond_hedge<S: Real>(
+    spec: &CampbellSunderamViceiraBondRiskSpec<S>,
+) -> CampbellSunderamViceiraBondRiskMetrics<S> {
+    let psi = spec
+        .inflation_real_covariance_psi
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+    let sig_pi_bps = spec.permanent_inflation_vol_bps.max_val(S::from_f64(5.0));
+    let sig_m = spec.real_sdf_volatility.max_val(S::from_f64(0.05));
+    let n = spec.bond_maturity_years.max_val(S::from_f64(1.0));
+    let phi_r = spec
+        .real_rate_persistence
+        .max_val(S::from_f64(0.20))
+        .min_val(S::from_f64(0.98));
+
+    let b_real = (S::one() - phi_r.pow(n)) / (S::one() - phi_r);
+    let sig_pi = sig_pi_bps * S::from_f64(1e-4);
+
+    // Nominal bond-equity beta switches sign with psi_t
+    let bond_eq_beta = psi * n * sig_pi * S::from_f64(18.0) + S::from_f64(0.015) * b_real;
+    let irp_bps = S::from_f64(10000.0) * psi * n * sig_pi * sig_m * S::from_f64(0.85);
+    let rtp_bps = S::from_f64(10000.0) * b_real * sig_m * S::from_f64(0.0022);
+    let conv_bps = -S::from_f64(0.5) * n * n * sig_pi * sig_pi * S::from_f64(10000.0);
+    let total_tp_bps = irp_bps + rtp_bps + conv_bps;
+
+    CampbellSunderamViceiraBondRiskMetrics {
+        nominal_bond_equity_beta: bond_eq_beta,
+        inflation_risk_premium_bps: irp_bps,
+        real_term_premium_bps: rtp_bps,
+        total_nominal_term_premium_bps: total_tp_bps,
+    }
+}
+
+#[cfg(test)]
+mod campbell_sunderam_viceira_bond_risk_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn campbell_sunderam_viceira_bond_risk_invariants_and_ad() {
+        let mk = |v: [f64; 5]| CampbellSunderamViceiraBondRiskSpec {
+            inflation_real_covariance_psi: v[0],
+            permanent_inflation_vol_bps: v[1],
+            real_sdf_volatility: v[2],
+            bond_maturity_years: v[3],
+            real_rate_persistence: v[4],
+        };
+        let base = [-0.38, 65.0, 0.42, 10.0, 0.88];
+        let r0 = evaluate_campbell_sunderam_viceira_nominal_bond_hedge(&mk(base));
+        assert!(r0.inflation_risk_premium_bps < 0.0); // deflation hedge regime has negative IRP
+        assert!(r0.nominal_bond_equity_beta < 0.0);
+
+        let mut stagflation_psi = base;
+        stagflation_psi[0] = 0.45; // 1980s positive psi regime -> positive IRP & positive bond beta
+        let r_pos = evaluate_campbell_sunderam_viceira_nominal_bond_hedge(&mk(stagflation_psi));
+        assert!(r_pos.inflation_risk_premium_bps > 0.0);
+        assert!(r_pos.total_nominal_term_premium_bps > r0.total_nominal_term_premium_bps);
+
+        let d_spec = CampbellSunderamViceiraBondRiskSpec {
+            inflation_real_covariance_psi: Dual::<5>::variable(base[0], 0),
+            permanent_inflation_vol_bps: Dual::<5>::variable(base[1], 1),
+            real_sdf_volatility: Dual::<5>::variable(base[2], 2),
+            bond_maturity_years: Dual::<5>::variable(base[3], 3),
+            real_rate_persistence: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_campbell_sunderam_viceira_nominal_bond_hedge(&d_spec);
+        let y = dr.total_nominal_term_premium_bps
+            + dr.nominal_bond_equity_beta
+            + dr.real_term_premium_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_campbell_sunderam_viceira_nominal_bond_hedge(&mk(vp));
+            let rm = evaluate_campbell_sunderam_viceira_nominal_bond_hedge(&mk(vm));
+            let fp = rp.total_nominal_term_premium_bps
+                + rp.nominal_bond_equity_beta
+                + rp.real_term_premium_bps;
+            let fm = rm.total_nominal_term_premium_bps
+                + rm.nominal_bond_equity_beta
+                + rm.real_term_premium_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

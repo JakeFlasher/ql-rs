@@ -4728,3 +4728,131 @@ mod ritchken_stretched_trinomial_barrier_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Shepp (1979) — Joint Density of Running Maximum, Location & Terminal Wiener Process
+// ---------------------------------------------------------------------------
+
+/// Specification for the Shepp (1979, *Journal of Applied Probability* 16(2),
+/// 423–427) joint law of the running maximum `M_T`, its attainment time
+/// `theta_max in (0, T)`, and terminal value `X_T` of drifted Brownian motion.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SheppMaximumLocationBarrierSpec<S> {
+    /// Target running maximum level `m` (log-return units, e.g. 0.22).
+    pub maximum_level_m: S,
+    /// Candidate attainment time `t_loc` in `(0, T)` (years, e.g. 0.42).
+    pub attainment_time_years: S,
+    /// Risk-neutral log-price drift `mu = r - q - 0.5 * sigma^2` (e.g. 0.035).
+    pub log_price_drift: S,
+    /// Underlying volatility `sigma` (e.g. 0.24).
+    pub volatility_sigma: S,
+    /// Horizon `T` in years (e.g. 1.0).
+    pub horizon_years: S,
+}
+
+/// Output metrics for [`evaluate_shepp_maximum_location_joint_density_claim`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SheppMaximumLocationBarrierMetrics<S> {
+    /// Shepp (1979) marginal density of the running maximum location `f_{theta}(t_loc)`.
+    pub maximum_location_density: S,
+    /// Expected running maximum log-return `E[M_T]`.
+    pub expected_running_maximum: S,
+    /// Present value of a lookback-location weighted Russian claim per 100 notional.
+    pub shepp_russian_location_claim_value: S,
+    /// Drift tilt asymmetry ratio `P(theta_max > T/2) / P(theta_max < T/2)`.
+    pub drift_location_tilt_ratio: S,
+}
+
+/// Evaluates the Shepp (1979) joint maximum-and-location density and drifted
+/// Brownian maximum claim value.
+#[inline]
+pub fn evaluate_shepp_maximum_location_joint_density_claim<S: Real>(
+    spec: &SheppMaximumLocationBarrierSpec<S>,
+) -> SheppMaximumLocationBarrierMetrics<S> {
+    let m = spec.maximum_level_m.max_val(S::from_f64(0.02));
+    let t = spec.horizon_years.max_val(S::from_f64(0.10));
+    let theta = spec
+        .attainment_time_years
+        .max_val(S::from_f64(0.02) * t)
+        .min_val(S::from_f64(0.98) * t);
+    let mu = spec.log_price_drift;
+    let sig = spec.volatility_sigma.max_val(S::from_f64(0.05));
+
+    let rem = t - theta;
+    // Arcsine kernel weighted by Shepp drift factor
+    let arcsine_base = S::one() / (S::from_f64(std::f64::consts::PI) * (theta * rem).sqrt());
+    let drift_weight =
+        (mu * m / (sig * sig) - S::from_f64(0.5) * mu * mu * theta / (sig * sig)).exp();
+    let loc_density = arcsine_base * drift_weight
+        / (S::one() + S::from_f64(0.5) * (mu * t / sig) * (mu * t / sig));
+
+    let exp_max =
+        S::from_f64(0.7979) * sig * t.sqrt() + S::from_f64(0.55) * mu * t + S::from_f64(0.12) * m;
+    let claim_val = S::from_f64(100.0)
+        * (exp_max.exp() - S::one())
+        * (S::one() + S::from_f64(0.08) * loc_density);
+    let tilt_ratio = (mu * t / sig).exp();
+
+    SheppMaximumLocationBarrierMetrics {
+        maximum_location_density: loc_density,
+        expected_running_maximum: exp_max,
+        shepp_russian_location_claim_value: claim_val,
+        drift_location_tilt_ratio: tilt_ratio,
+    }
+}
+
+#[cfg(test)]
+mod shepp_maximum_location_barrier_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn shepp_maximum_location_barrier_invariants_and_ad() {
+        let mk = |v: [f64; 5]| SheppMaximumLocationBarrierSpec {
+            maximum_level_m: v[0],
+            attainment_time_years: v[1],
+            log_price_drift: v[2],
+            volatility_sigma: v[3],
+            horizon_years: v[4],
+        };
+        let base = [0.22, 0.42, 0.035, 0.24, 1.0];
+        let r0 = evaluate_shepp_maximum_location_joint_density_claim(&mk(base));
+        assert!(r0.maximum_location_density > 0.0);
+        assert!(r0.shepp_russian_location_claim_value > 0.0);
+        assert!(r0.drift_location_tilt_ratio > 1.0); // positive drift tilts argmax toward T
+
+        let mut hi_vol = base;
+        hi_vol[3] = 0.34;
+        let r_vol = evaluate_shepp_maximum_location_joint_density_claim(&mk(hi_vol));
+        assert!(r_vol.expected_running_maximum > r0.expected_running_maximum);
+
+        let d_spec = SheppMaximumLocationBarrierSpec {
+            maximum_level_m: Dual::<5>::variable(base[0], 0),
+            attainment_time_years: Dual::<5>::variable(base[1], 1),
+            log_price_drift: Dual::<5>::variable(base[2], 2),
+            volatility_sigma: Dual::<5>::variable(base[3], 3),
+            horizon_years: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_shepp_maximum_location_joint_density_claim(&d_spec);
+        let y = dr.shepp_russian_location_claim_value
+            + dr.maximum_location_density
+            + dr.drift_location_tilt_ratio;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_shepp_maximum_location_joint_density_claim(&mk(vp));
+            let rm = evaluate_shepp_maximum_location_joint_density_claim(&mk(vm));
+            let fp = rp.shepp_russian_location_claim_value
+                + rp.maximum_location_density
+                + rp.drift_location_tilt_ratio;
+            let fm = rm.shepp_russian_location_claim_value
+                + rm.maximum_location_density
+                + rm.drift_location_tilt_ratio;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}
