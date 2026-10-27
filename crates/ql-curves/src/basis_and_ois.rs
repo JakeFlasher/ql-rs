@@ -6518,7 +6518,7 @@ pub fn evaluate_hamilton_daily_reserve_maintenance_fed_funds<S: Real>(
         * (S::one() + S::from_f64(0.2) * p_short);
     let settle_vol_bps =
         S::from_f64(10_000.0) * pen * phi_z / d_rem.sqrt() + S::from_f64(0.5) * mart_wedge_bps;
-    let eq_rate_bps = S::from_f64(10_000.0) * (i_base + pen * p_short) - mart_wedge_bps;
+    let eq_rate_bps = S::from_f64(10_000.0) * (i_base + pen * p_short) + mart_wedge_bps;
 
     HamiltonDailyReserveFedFundsMetrics {
         settlement_deficiency_probability: p_short,
@@ -6555,6 +6555,7 @@ mod hamilton_daily_reserve_fed_funds_tests {
         settle_wed[4] = 1.0;
         let r_wed = evaluate_hamilton_daily_reserve_maintenance_fed_funds(&mk(settle_wed));
         assert!(r_wed.settlement_day_volatility_bps > base.settlement_day_volatility_bps);
+        assert!(r_wed.equilibrium_daily_fed_funds_bps > base.equilibrium_daily_fed_funds_bps);
 
         let dual_spec = HamiltonDailyReserveFedFundsSpec {
             baseline_fed_funds_rate: Dual::<5>::variable(x0[0], 0),

@@ -7183,7 +7183,7 @@ pub struct SchoutensSymensNapoleonCliquetMetrics<S: Real> {
     pub gaussian_expected_worst_drawdown: S,
     /// Incremental worst-period tail loss from negative Lévy jumps.
     pub levy_jump_worst_period_surcharge: S,
-    /// Discounted Napoleon coupon value $\msup{e}^{-r} \mathbb{E}^{\mathbb{Q}}[\max(0, C_{\text{max}} + \min_m R_m)]$ per 100 par.
+    /// Discounted Napoleon coupon value $e^{-r} \mathbb{E}^{\mathbb{Q}}[\max(0, C_{\text{max}} + \min_m R_m)]$ per 100 par.
     pub napoleon_coupon_present_value: S,
     /// Model risk discount (Gaussian overpricing minus Lévy jump-adjusted Napoleon value, per 100 par).
     pub gaussian_to_levy_model_risk_wedge: S,

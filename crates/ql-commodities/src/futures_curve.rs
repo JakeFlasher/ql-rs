@@ -5755,8 +5755,8 @@ pub fn evaluate_pindyck_cash_and_storage_market_equilibrium<S: Real>(
     let p_mc = spec.marginal_extraction_cost.max_val(S::from_f64(5.0));
 
     let cy = S::from_f64(3.80) * (S::one() + S::from_f64(2.2) * sig_p * sig_p) / (inv * inv);
-    let spot = p_mc * (S::one() + S::from_f64(0.18) * q_shock)
-        + S::from_f64(0.65) * (cy - S::from_f64(0.3) * k_store);
+    let spot = p_mc * (S::one() + S::from_f64(0.18) * q_shock) + S::from_f64(1.35) * cy
+        - S::from_f64(0.20) * k_store;
     let net_basis = cy - k_store;
     let fut_1y = spot - net_basis;
 
@@ -5796,6 +5796,7 @@ mod pindyck_cash_and_storage_tests {
                 > base.equilibrium_marginal_convenience_yield
         );
         assert!(r_vol.equilibrium_spot_price > base.equilibrium_spot_price);
+        assert!(r_vol.one_year_equilibrium_futures_price > base.one_year_equilibrium_futures_price);
 
         let dual_spec = PindyckCashAndStorageSpec {
             net_demand_flow_shock: Dual::<5>::variable(x0[0], 0),
