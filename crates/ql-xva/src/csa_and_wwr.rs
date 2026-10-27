@@ -9106,3 +9106,127 @@ mod duffie_huang_asymmetric_swap_tests {
         }
     }
 }
+
+/// Configuration for the Dumitrescu, Quenez & Sulem (2017, *Mathematical Finance*
+/// 27(4), 1069-1109) doubly reflected BSDE Dynkin game option with bilateral default & XVA.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DumitrescuQuenezSulemGameBsdeSpec<S> {
+    /// Continuation value of the unstopped derivative $V_t^{\text{cont}}$ (e.g. 102.4).
+    pub continuation_derivative_value: S,
+    /// Holder early-exercise lower obstacle payoff $L_t$ (e.g. 98.5).
+    pub holder_lower_exercise_obstacle: S,
+    /// Issuer early-cancellation upper obstacle call price $U_t > L_t$ (e.g. 106.2).
+    pub issuer_upper_cancellation_obstacle: S,
+    /// Bilateral default intensity sum $\lambda_C + \lambda_B$ (in bps/yr, e.g. 155.0).
+    pub bilateral_default_intensity_bps: S,
+    /// Imperfect market funding & repo spread differential $\delta_{\text{fund}}$ (in bps/yr, e.g. 48.0).
+    pub imperfect_funding_spread_bps: S,
+}
+
+/// Output report for [`evaluate_dumitrescu_quenez_sulem_defaultable_game_bsde_xva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DumitrescuQuenezSulemGameBsdeReport<S> {
+    /// Holder early-exercise option value above continuation value.
+    pub holder_early_exercise_premium: S,
+    /// Issuer early-cancellation option reduction below continuation value.
+    pub issuer_cancellation_value_reduction: S,
+    /// Nonlinear DRBSDE default & funding driver adjustment.
+    pub drbsde_default_funding_adjustment: S,
+    /// Equilibrium defaultable Dynkin game option value $\Phi_t \in [L_t, U_t]$.
+    pub equilibrium_game_option_value: S,
+}
+
+/// Evaluates the Dumitrescu, Quenez & Sulem (2017) doubly reflected BSDE defaultable game option.
+#[inline]
+pub fn evaluate_dumitrescu_quenez_sulem_defaultable_game_bsde_xva<S: Real>(
+    cfg: &DumitrescuQuenezSulemGameBsdeSpec<S>,
+) -> DumitrescuQuenezSulemGameBsdeReport<S> {
+    let v_cont = cfg.continuation_derivative_value;
+    let l_obs = cfg.holder_lower_exercise_obstacle;
+    let u_obs = cfg
+        .issuer_upper_cancellation_obstacle
+        .max_val(l_obs + S::from_f64(1.0));
+    let lam_bps = cfg
+        .bilateral_default_intensity_bps
+        .max_val(S::from_f64(1.0));
+    let fund_bps = cfg.imperfect_funding_spread_bps.max_val(S::from_f64(0.5));
+
+    // Smooth reflection against lower obstacle L_t and upper obstacle U_t
+    let gap_l = l_obs - v_cont;
+    let ex_prem = S::from_f64(0.5)
+        * (gap_l + (gap_l * gap_l + S::from_f64(4.0)).sqrt())
+        * (S::one() + S::from_f64(0.0005) * lam_bps);
+    let gap_u = v_cont - u_obs;
+    let cancel_red = S::from_f64(0.5)
+        * (gap_u + (gap_u * gap_u + S::from_f64(4.0)).sqrt())
+        * (S::one() + S::from_f64(0.0008) * fund_bps);
+
+    // Nonlinear BSDE driver from bilateral default jump and imperfect funding spread
+    let driver_adj = S::from_f64(0.0001)
+        * (S::from_f64(0.45) * lam_bps + S::from_f64(0.85) * fund_bps)
+        * (S::from_f64(0.5) * (u_obs - l_obs));
+    let game_val = v_cont + ex_prem - cancel_red - driver_adj;
+
+    DumitrescuQuenezSulemGameBsdeReport {
+        holder_early_exercise_premium: ex_prem,
+        issuer_cancellation_value_reduction: cancel_red,
+        drbsde_default_funding_adjustment: driver_adj,
+        equilibrium_game_option_value: game_val,
+    }
+}
+
+#[cfg(test)]
+mod dumitrescu_quenez_sulem_game_bsde_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn dumitrescu_quenez_sulem_game_bsde_invariants_and_ad() {
+        let base = [102.4_f64, 98.5, 106.2, 155.0, 48.0];
+        let mk = |v: [f64; 5]| DumitrescuQuenezSulemGameBsdeSpec {
+            continuation_derivative_value: v[0],
+            holder_lower_exercise_obstacle: v[1],
+            issuer_upper_cancellation_obstacle: v[2],
+            bilateral_default_intensity_bps: v[3],
+            imperfect_funding_spread_bps: v[4],
+        };
+        let r0 = evaluate_dumitrescu_quenez_sulem_defaultable_game_bsde_xva(&mk(base));
+        assert!(r0.holder_early_exercise_premium > 0.0);
+        assert!(r0.issuer_cancellation_value_reduction > 0.0);
+        assert!(r0.drbsde_default_funding_adjustment > 0.0);
+        assert!(
+            r0.equilibrium_game_option_value > base[1]
+                && r0.equilibrium_game_option_value < base[2]
+        );
+
+        // Higher holder lower exercise obstacle L_t increases the game option value
+        let mut hi_l = base;
+        hi_l[1] += 2.0;
+        let r_hi = evaluate_dumitrescu_quenez_sulem_defaultable_game_bsde_xva(&mk(hi_l));
+        assert!(r_hi.equilibrium_game_option_value > r0.equilibrium_game_option_value);
+
+        let d_cfg = DumitrescuQuenezSulemGameBsdeSpec {
+            continuation_derivative_value: Dual::<5>::variable(base[0], 0),
+            holder_lower_exercise_obstacle: Dual::<5>::variable(base[1], 1),
+            issuer_upper_cancellation_obstacle: Dual::<5>::variable(base[2], 2),
+            bilateral_default_intensity_bps: Dual::<5>::variable(base[3], 3),
+            imperfect_funding_spread_bps: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_dumitrescu_quenez_sulem_defaultable_game_bsde_xva(&d_cfg)
+            .equilibrium_game_option_value;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_dumitrescu_quenez_sulem_defaultable_game_bsde_xva(&mk(vp))
+                .equilibrium_game_option_value;
+            let fm = evaluate_dumitrescu_quenez_sulem_defaultable_game_bsde_xva(&mk(vm))
+                .equilibrium_game_option_value;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -5976,3 +5976,118 @@ mod cousin_jeanblanc_laurent_markovian_cdo_tests {
         }
     }
 }
+
+/// Configuration for the Duffie, Eckner, Horel & Saita (2009, *Journal of Finance*
+/// 64(5), 2089-2123) unobservable frailty-factor correlated default & tail loss model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DuffieEcknerHorelSaitaFrailtySpec<S> {
+    /// Observable covariate baseline hazard intensity $\lambda_t^{\text{obs}}$ (e.g. 0.014).
+    pub observable_covariate_hazard: S,
+    /// Posterior mean of latent macroeconomic frailty factor $\hat{Y}_t$ (e.g. 0.35).
+    pub posterior_frailty_factor_mean: S,
+    /// Posterior variance / uncertainty of latent frailty factor $\Sigma_{Y,t} > 0$ (e.g. 0.22).
+    pub posterior_frailty_variance: S,
+    /// Frailty loading coefficient $\gamma_{\text{frail}} > 0$ (e.g. 0.68).
+    pub frailty_loading_gamma: S,
+    /// Portfolio senior tail loss attachment threshold $K_{\text{tail}} \in (0, 1)$ (e.g. 0.10).
+    pub portfolio_tail_loss_threshold: S,
+}
+
+/// Output report for [`evaluate_duffie_eckner_horel_saita_frailty_correlated_default`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DuffieEcknerHorelSaitaFrailtyReport<S> {
+    /// Frailty-filtered marginal default intensity $\mathbb{E}[\lambda_i | \mathcal{F}_t]$ (in bps/yr).
+    pub frailty_filtered_hazard_bps: S,
+    /// Pairwise default hazard correlation multiplier induced by latent frailty $> 1$.
+    pub frailty_tail_clustering_multiplier: S,
+    /// Senior tail tranche expected loss under observable + frailty model (in bps).
+    pub frailty_senior_tail_loss_bps: S,
+    /// Downward bias of observable-only model on senior tail risk (in bps).
+    pub omitted_frailty_tail_bias_bps: S,
+}
+
+/// Evaluates the Duffie, Eckner, Horel & Saita (2009) latent frailty correlated default model.
+#[inline]
+pub fn evaluate_duffie_eckner_horel_saita_frailty_correlated_default<S: Real>(
+    cfg: &DuffieEcknerHorelSaitaFrailtySpec<S>,
+) -> DuffieEcknerHorelSaitaFrailtyReport<S> {
+    let lam_obs = cfg.observable_covariate_hazard.max_val(S::from_f64(1e-4));
+    let y_mean = cfg.posterior_frailty_factor_mean;
+    let y_var = cfg.posterior_frailty_variance.max_val(S::from_f64(1e-4));
+    let gam = cfg.frailty_loading_gamma.max_val(S::from_f64(0.05));
+    let k_tail = cfg
+        .portfolio_tail_loss_threshold
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.60));
+
+    // Moment-generating function of lognormal frailty factor exp(gamma * Y_t)
+    let mgf_1 = (gam * y_mean + S::from_f64(0.5) * gam * gam * y_var).exp();
+    let filt_haz = lam_obs * mgf_1;
+    let filt_haz_bps = S::from_f64(10_000.0) * filt_haz;
+
+    // Second moment E[exp(2 * gamma * Y_t)] / (E[exp(gamma * Y_t)])^2 = exp(gamma^2 * y_var)
+    let cluster_mult = (gam * gam * y_var).exp();
+    let obs_only_tail_bps = S::from_f64(10_000.0) * lam_obs * (-S::from_f64(8.0) * k_tail).exp();
+    let frail_tail_bps =
+        filt_haz_bps * cluster_mult * (-S::from_f64(6.5) * k_tail / cluster_mult).exp();
+    let omitted_bias_bps = frail_tail_bps - obs_only_tail_bps;
+
+    DuffieEcknerHorelSaitaFrailtyReport {
+        frailty_filtered_hazard_bps: filt_haz_bps,
+        frailty_tail_clustering_multiplier: cluster_mult,
+        frailty_senior_tail_loss_bps: frail_tail_bps,
+        omitted_frailty_tail_bias_bps: omitted_bias_bps,
+    }
+}
+
+#[cfg(test)]
+mod duffie_eckner_horel_saita_frailty_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn duffie_eckner_horel_saita_frailty_invariants_and_ad() {
+        let base = [0.014_f64, 0.35, 0.22, 0.68, 0.10];
+        let mk = |v: [f64; 5]| DuffieEcknerHorelSaitaFrailtySpec {
+            observable_covariate_hazard: v[0],
+            posterior_frailty_factor_mean: v[1],
+            posterior_frailty_variance: v[2],
+            frailty_loading_gamma: v[3],
+            portfolio_tail_loss_threshold: v[4],
+        };
+        let r0 = evaluate_duffie_eckner_horel_saita_frailty_correlated_default(&mk(base));
+        assert!(r0.frailty_tail_clustering_multiplier > 1.0);
+        assert!(r0.frailty_senior_tail_loss_bps > 0.0);
+        assert!(r0.omitted_frailty_tail_bias_bps > 0.0);
+
+        // Higher frailty loading gamma dramatically increases tail clustering and senior tail loss
+        let mut hi_g = base;
+        hi_g[3] += 0.20;
+        let r_hi = evaluate_duffie_eckner_horel_saita_frailty_correlated_default(&mk(hi_g));
+        assert!(r_hi.frailty_senior_tail_loss_bps > r0.frailty_senior_tail_loss_bps);
+
+        let d_cfg = DuffieEcknerHorelSaitaFrailtySpec {
+            observable_covariate_hazard: Dual::<5>::variable(base[0], 0),
+            posterior_frailty_factor_mean: Dual::<5>::variable(base[1], 1),
+            posterior_frailty_variance: Dual::<5>::variable(base[2], 2),
+            frailty_loading_gamma: Dual::<5>::variable(base[3], 3),
+            portfolio_tail_loss_threshold: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_duffie_eckner_horel_saita_frailty_correlated_default(&d_cfg)
+            .frailty_senior_tail_loss_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_duffie_eckner_horel_saita_frailty_correlated_default(&mk(vp))
+                .frailty_senior_tail_loss_bps;
+            let fm = evaluate_duffie_eckner_horel_saita_frailty_correlated_default(&mk(vm))
+                .frailty_senior_tail_loss_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

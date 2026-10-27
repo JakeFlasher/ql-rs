@@ -5040,3 +5040,125 @@ mod corradin_maddaloni_special_repo_tests {
         }
     }
 }
+
+/// Configuration for the Eisenschmidt & Tapking (2009, *ECB Working Paper* No. 1020)
+/// unsecured interbank EURIBOR-OIS funding liquidity & term hoarding premium model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EisenschmidtTapkingInterbankBasisSpec<S> {
+    /// Expected borrower counterparty default probability over term $\tau$ (e.g. 0.008).
+    pub borrower_default_probability: S,
+    /// Lender own interim liquidity shock probability $q_{\text{liq}} \in (0, 1)$ (e.g. 0.24).
+    pub lender_liquidity_shock_prob: S,
+    /// Lender distressed refinancing surcharge spread over OIS $s_{\text{refi}}$ (in bps, e.g. 145.0).
+    pub lender_refinancing_surcharge_bps: S,
+    /// Central bank collateralized refinancing haircut $\eta_{\text{CB}} \in (0, 1)$ (e.g. 0.18).
+    pub central_bank_collateral_haircut: S,
+    /// Unsecured money-market loan tenor $\tau$ (in years, e.g. 0.25).
+    pub money_market_tenor_years: S,
+}
+
+/// Output report for [`evaluate_eisenschmidt_tapking_interbank_liquidity_basis`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EisenschmidtTapkingInterbankBasisReport<S> {
+    /// Pure borrower default-risk spread component of IBOR-OIS (in bps).
+    pub borrower_credit_spread_component_bps: S,
+    /// Lender precautionary liquidity hoarding / refinancing spread component (in bps).
+    pub lender_liquidity_hoarding_component_bps: S,
+    /// Total equilibrium unsecured IBOR-OIS basis spread (in bps).
+    pub total_unsecured_ibor_ois_basis_bps: S,
+    /// Share of IBOR-OIS spread explained by funding liquidity hoarding $\in (0, 1)$.
+    pub liquidity_hoarding_basis_share: S,
+}
+
+/// Evaluates the Eisenschmidt & Tapking (2009) interbank credit + liquidity hoarding basis model.
+#[inline]
+pub fn evaluate_eisenschmidt_tapking_interbank_liquidity_basis<S: Real>(
+    cfg: &EisenschmidtTapkingInterbankBasisSpec<S>,
+) -> EisenschmidtTapkingInterbankBasisReport<S> {
+    let pd = cfg
+        .borrower_default_probability
+        .max_val(S::from_f64(1e-4))
+        .min_val(S::from_f64(0.50));
+    let q_liq = cfg
+        .lender_liquidity_shock_prob
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95));
+    let s_refi = cfg
+        .lender_refinancing_surcharge_bps
+        .max_val(S::from_f64(1.0));
+    let haircut = cfg
+        .central_bank_collateral_haircut
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.90));
+    let tau = cfg.money_market_tenor_years.max_val(S::from_f64(0.02));
+
+    // Annualized borrower credit spread assuming 60% LGD
+    let credit_bps = S::from_f64(10_000.0) * (S::from_f64(0.60) * pd / (tau + S::from_f64(0.10)));
+    // Lender demands compensation for probability q_liq of needing interim funding when unsecured loan cannot be repoed at CB
+    let liq_bps = q_liq
+        * s_refi
+        * (S::from_f64(0.55) + S::from_f64(0.85) * haircut)
+        * (S::one() + S::from_f64(0.8) * tau);
+    let total_bps = credit_bps + liq_bps;
+    let liq_share = liq_bps / total_bps;
+
+    EisenschmidtTapkingInterbankBasisReport {
+        borrower_credit_spread_component_bps: credit_bps,
+        lender_liquidity_hoarding_component_bps: liq_bps,
+        total_unsecured_ibor_ois_basis_bps: total_bps,
+        liquidity_hoarding_basis_share: liq_share,
+    }
+}
+
+#[cfg(test)]
+mod eisenschmidt_tapking_interbank_basis_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn eisenschmidt_tapking_interbank_basis_invariants_and_ad() {
+        let base = [0.008_f64, 0.24, 145.0, 0.18, 0.25];
+        let mk = |v: [f64; 5]| EisenschmidtTapkingInterbankBasisSpec {
+            borrower_default_probability: v[0],
+            lender_liquidity_shock_prob: v[1],
+            lender_refinancing_surcharge_bps: v[2],
+            central_bank_collateral_haircut: v[3],
+            money_market_tenor_years: v[4],
+        };
+        let r0 = evaluate_eisenschmidt_tapking_interbank_liquidity_basis(&mk(base));
+        assert!(r0.borrower_credit_spread_component_bps > 0.0);
+        assert!(r0.lender_liquidity_hoarding_component_bps > 0.0);
+        assert!(r0.total_unsecured_ibor_ois_basis_bps > r0.borrower_credit_spread_component_bps);
+        assert!(r0.liquidity_hoarding_basis_share > 0.0 && r0.liquidity_hoarding_basis_share < 1.0);
+
+        // Higher lender liquidity shock probability widens the unsecured IBOR-OIS basis
+        let mut hi_q = base;
+        hi_q[1] += 0.15;
+        let r_hi = evaluate_eisenschmidt_tapking_interbank_liquidity_basis(&mk(hi_q));
+        assert!(r_hi.total_unsecured_ibor_ois_basis_bps > r0.total_unsecured_ibor_ois_basis_bps);
+
+        let d_cfg = EisenschmidtTapkingInterbankBasisSpec {
+            borrower_default_probability: Dual::<5>::variable(base[0], 0),
+            lender_liquidity_shock_prob: Dual::<5>::variable(base[1], 1),
+            lender_refinancing_surcharge_bps: Dual::<5>::variable(base[2], 2),
+            central_bank_collateral_haircut: Dual::<5>::variable(base[3], 3),
+            money_market_tenor_years: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_eisenschmidt_tapking_interbank_liquidity_basis(&d_cfg)
+            .total_unsecured_ibor_ois_basis_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_eisenschmidt_tapking_interbank_liquidity_basis(&mk(vp))
+                .total_unsecured_ibor_ois_basis_bps;
+            let fm = evaluate_eisenschmidt_tapking_interbank_liquidity_basis(&mk(vm))
+                .total_unsecured_ibor_ois_basis_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

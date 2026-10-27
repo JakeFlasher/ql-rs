@@ -4508,3 +4508,112 @@ mod itskhoki_mukhin_fx_disconnect_tests {
         }
     }
 }
+
+/// Configuration for the Du, Im & Schreger (2018, *Journal of Finance* 73(3), 1017-1050)
+/// U.S. Treasury premium, CIP deviation & sovereign convenience yield term structure model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DuImSchregerTreasuryPremiumSpec<S> {
+    /// Foreign local-currency government bond yield $y_{i,t}^{\text{gov}}$ (in bps, e.g. 245.0).
+    pub foreign_sovereign_yield_bps: S,
+    /// U.S. Treasury bond yield $y_{t}^{\text{UST}}$ at matched maturity (in bps, e.g. 385.0).
+    pub us_treasury_yield_bps: S,
+    /// Forward-implied FX swap / cross-currency differential $\rho_{i,t}^{\text{FX}}$ (in bps, e.g. -175.0).
+    pub fx_swap_implied_rate_diff_bps: S,
+    /// Sovereign CDS differential $s_{i,t}^{\text{CDS}} - s_{\text{US},t}^{\text{CDS}}$ (in bps, e.g. 18.0).
+    pub sovereign_cds_differential_bps: S,
+    /// Bank balance-sheet CIP intermediary friction $\Phi_{\text{CIP}}$ (in bps, e.g. 24.0).
+    pub cip_intermediary_friction_bps: S,
+}
+
+/// Output report for [`evaluate_du_im_schreger_us_treasury_cip_convenience`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DuImSchregerTreasuryPremiumReport<S> {
+    /// Swapped synthetic dollar yield of the foreign sovereign bond $y_{i,t}^{\text{gov}} - \rho_{i,t}^{\text{FX}}$ (in bps).
+    pub synthetic_dollar_sovereign_yield_bps: S,
+    /// Raw U.S. Treasury premium before credit adjustment (in bps).
+    pub raw_us_treasury_premium_bps: S,
+    /// Credit-adjusted pure U.S. Treasury convenience yield $\bar{\psi}_{i,t}$ (in bps).
+    pub credit_adjusted_treasury_convenience_bps: S,
+    /// Net specialness relative to CIP intermediary friction.
+    pub net_sovereign_specialness_bps: S,
+}
+
+/// Evaluates the Du, Im & Schreger (2018) U.S. Treasury convenience yield & CIP basis decomposition.
+#[inline]
+pub fn evaluate_du_im_schreger_us_treasury_cip_convenience<S: Real>(
+    cfg: &DuImSchregerTreasuryPremiumSpec<S>,
+) -> DuImSchregerTreasuryPremiumReport<S> {
+    let y_for = cfg.foreign_sovereign_yield_bps;
+    let y_ust = cfg.us_treasury_yield_bps;
+    let rho_fx = cfg.fx_swap_implied_rate_diff_bps;
+    let cds_diff = cfg.sovereign_cds_differential_bps;
+    let cip_fric = cfg.cip_intermediary_friction_bps;
+
+    // Du, Im & Schreger (2018, Eq. 3-5): Synthetic USD sovereign yield minus US Treasury yield
+    let synth_usd_bps = y_for - rho_fx;
+    let raw_prem_bps = synth_usd_bps - y_ust;
+    let conv_yield_bps = raw_prem_bps - cds_diff;
+    let net_spec_bps = conv_yield_bps - S::from_f64(0.65) * cip_fric;
+
+    DuImSchregerTreasuryPremiumReport {
+        synthetic_dollar_sovereign_yield_bps: synth_usd_bps,
+        raw_us_treasury_premium_bps: raw_prem_bps,
+        credit_adjusted_treasury_convenience_bps: conv_yield_bps,
+        net_sovereign_specialness_bps: net_spec_bps,
+    }
+}
+
+#[cfg(test)]
+mod du_im_schreger_treasury_premium_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn du_im_schreger_treasury_premium_invariants_and_ad() {
+        let base = [245.0_f64, 385.0, -175.0, 18.0, 24.0];
+        let mk = |v: [f64; 5]| DuImSchregerTreasuryPremiumSpec {
+            foreign_sovereign_yield_bps: v[0],
+            us_treasury_yield_bps: v[1],
+            fx_swap_implied_rate_diff_bps: v[2],
+            sovereign_cds_differential_bps: v[3],
+            cip_intermediary_friction_bps: v[4],
+        };
+        let r0 = evaluate_du_im_schreger_us_treasury_cip_convenience(&mk(base));
+        assert!(r0.synthetic_dollar_sovereign_yield_bps > base[1]);
+        assert!(r0.raw_us_treasury_premium_bps > 0.0);
+        assert!(r0.credit_adjusted_treasury_convenience_bps > 0.0);
+
+        // Higher foreign sovereign yield (holding FX swap diff fixed) increases the US Treasury convenience yield
+        let mut hi_y = base;
+        hi_y[0] += 20.0;
+        let r_hi = evaluate_du_im_schreger_us_treasury_cip_convenience(&mk(hi_y));
+        assert!(
+            r_hi.credit_adjusted_treasury_convenience_bps
+                > r0.credit_adjusted_treasury_convenience_bps
+        );
+
+        let d_cfg = DuImSchregerTreasuryPremiumSpec {
+            foreign_sovereign_yield_bps: Dual::<5>::variable(base[0], 0),
+            us_treasury_yield_bps: Dual::<5>::variable(base[1], 1),
+            fx_swap_implied_rate_diff_bps: Dual::<5>::variable(base[2], 2),
+            sovereign_cds_differential_bps: Dual::<5>::variable(base[3], 3),
+            cip_intermediary_friction_bps: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_du_im_schreger_us_treasury_cip_convenience(&d_cfg)
+            .net_sovereign_specialness_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_du_im_schreger_us_treasury_cip_convenience(&mk(vp))
+                .net_sovereign_specialness_bps;
+            let fm = evaluate_du_im_schreger_us_treasury_cip_convenience(&mk(vm))
+                .net_sovereign_specialness_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

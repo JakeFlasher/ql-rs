@@ -7187,3 +7187,112 @@ mod goettler_parlour_rajan_dynamic_lob_tests {
         }
     }
 }
+
+/// Configuration for the Handa & Schwartz (1996, *Journal of Finance* 51(5), 1835-1861)
+/// limit order trading ecology: transitory liquidity shock gain vs informed bag-holding loss.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HandaSchwartzLimitOrderSpec<S> {
+    /// Limit order placement distance from midpoint $L_{\text{dist}} > 0$ (in bps, e.g. 14.0).
+    pub limit_order_distance_bps: S,
+    /// Transitory liquidity trader volatility $\sigma_{\text{liq}} > 0$ (in bps, e.g. 22.0).
+    pub transitory_liquidity_vol_bps: S,
+    /// Permanent information shock volatility $\sigma_{\text{info}} > 0$ (in bps, e.g. 12.0).
+    pub permanent_information_vol_bps: S,
+    /// Forced market-order chase cost upon non-execution $c_{\text{chase}} > 0$ (in bps, e.g. 9.5).
+    pub non_execution_chase_cost_bps: S,
+    /// Order book monitoring horizon $\tau_{\text{hor}} > 0$ (e.g. 1.0).
+    pub monitoring_horizon: S,
+}
+
+/// Output report for [`evaluate_handa_schwartz_limit_order_compensating_spread`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HandaSchwartzLimitOrderReport<S> {
+    /// Expected price mean-reversion gain when filled by liquidity traders (in bps).
+    pub liquidity_shock_fill_gain_bps: S,
+    /// Expected adverse selection + non-execution chase loss (in bps).
+    pub adverse_selection_and_chase_loss_bps: S,
+    /// Equilibrium compensating limit-order spread $S^*_{\text{HS}}$ where expected net return is zero (in bps).
+    pub equilibrium_compensating_spread_bps: S,
+    /// Expected net return of patient limit-order strategy over market order (in bps).
+    pub net_limit_order_expected_return_bps: S,
+}
+
+/// Evaluates the Handa & Schwartz (1996) limit order trading ecology & compensating spread model.
+#[inline]
+pub fn evaluate_handa_schwartz_limit_order_compensating_spread<S: Real>(
+    cfg: &HandaSchwartzLimitOrderSpec<S>,
+) -> HandaSchwartzLimitOrderReport<S> {
+    let l_dist = cfg.limit_order_distance_bps.max_val(S::from_f64(1.0));
+    let sig_liq = cfg.transitory_liquidity_vol_bps.max_val(S::from_f64(1.0));
+    let sig_inf = cfg.permanent_information_vol_bps.max_val(S::from_f64(0.5));
+    let c_chase = cfg.non_execution_chase_cost_bps.max_val(S::from_f64(0.5));
+    let tau = cfg.monitoring_horizon.max_val(S::from_f64(0.1));
+
+    // Probability of fill by liquidity shock vs information shock
+    let p_liq_fill = (-l_dist / (sig_liq * tau.sqrt())).exp();
+    let p_inf_fill = (-l_dist / (sig_inf * tau.sqrt())).exp();
+    let liq_gain_bps = p_liq_fill * (l_dist + S::from_f64(0.35) * sig_liq);
+    let adv_loss_bps = p_inf_fill * S::from_f64(1.25) * sig_inf
+        + (S::one() - p_liq_fill) * S::from_f64(0.45) * c_chase;
+    let comp_spread_bps = S::from_f64(2.0) * adv_loss_bps / p_liq_fill.max_val(S::from_f64(0.05));
+    let net_ret_bps = liq_gain_bps - adv_loss_bps;
+
+    HandaSchwartzLimitOrderReport {
+        liquidity_shock_fill_gain_bps: liq_gain_bps,
+        adverse_selection_and_chase_loss_bps: adv_loss_bps,
+        equilibrium_compensating_spread_bps: comp_spread_bps,
+        net_limit_order_expected_return_bps: net_ret_bps,
+    }
+}
+
+#[cfg(test)]
+mod handa_schwartz_limit_order_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn handa_schwartz_limit_order_invariants_and_ad() {
+        let base = [14.0_f64, 22.0, 12.0, 9.5, 1.0];
+        let mk = |v: [f64; 5]| HandaSchwartzLimitOrderSpec {
+            limit_order_distance_bps: v[0],
+            transitory_liquidity_vol_bps: v[1],
+            permanent_information_vol_bps: v[2],
+            non_execution_chase_cost_bps: v[3],
+            monitoring_horizon: v[4],
+        };
+        let r0 = evaluate_handa_schwartz_limit_order_compensating_spread(&mk(base));
+        assert!(r0.liquidity_shock_fill_gain_bps > 0.0);
+        assert!(r0.adverse_selection_and_chase_loss_bps > 0.0);
+        assert!(r0.equilibrium_compensating_spread_bps > 0.0);
+
+        // Higher transitory volatility (order-driven liquidity shocks) increases net limit order profitability
+        let mut hi_l = base;
+        hi_l[1] += 8.0;
+        let r_hi = evaluate_handa_schwartz_limit_order_compensating_spread(&mk(hi_l));
+        assert!(r_hi.net_limit_order_expected_return_bps > r0.net_limit_order_expected_return_bps);
+
+        let d_cfg = HandaSchwartzLimitOrderSpec {
+            limit_order_distance_bps: Dual::<5>::variable(base[0], 0),
+            transitory_liquidity_vol_bps: Dual::<5>::variable(base[1], 1),
+            permanent_information_vol_bps: Dual::<5>::variable(base[2], 2),
+            non_execution_chase_cost_bps: Dual::<5>::variable(base[3], 3),
+            monitoring_horizon: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_handa_schwartz_limit_order_compensating_spread(&d_cfg)
+            .net_limit_order_expected_return_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_handa_schwartz_limit_order_compensating_spread(&mk(vp))
+                .net_limit_order_expected_return_bps;
+            let fm = evaluate_handa_schwartz_limit_order_compensating_spread(&mk(vm))
+                .net_limit_order_expected_return_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

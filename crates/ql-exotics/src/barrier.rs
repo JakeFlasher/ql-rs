@@ -4493,3 +4493,118 @@ mod gobet_menozzi_boundary_shift_tests {
         }
     }
 }
+
+/// Configuration for the Roberts & Shortland (1997, *IMA Journal of Management Mathematics*
+/// 8(4), 339-357) tangent-diffusion hazard rate approximation for time-dependent barrier options.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RobertsShortlandHazardBarrierSpec<S> {
+    /// Normalized log-distance to barrier $b = |\ln(B / S_0)| > 0$ (e.g. 0.18).
+    pub log_distance_to_barrier_b: S,
+    /// Integrated variance over option maturity $V(T) = \int_0^T \sigma^2(t)\,dt$ (e.g. 0.045).
+    pub integrated_variance_vt: S,
+    /// Time-dependent boundary slope in operational time $b'(V(T))$ (e.g. -0.32).
+    pub operational_boundary_slope: S,
+    /// Time-dependent boundary curvature $b''(V(T))$ (e.g. 0.14).
+    pub operational_boundary_curvature: S,
+    /// Vanilla European option value $V_{\text{Euro}}$ (e.g. 9.20).
+    pub vanilla_european_option_value: S,
+}
+
+/// Output report for [`evaluate_roberts_shortland_time_dependent_hazard_barrier`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RobertsShortlandHazardBarrierReport<S> {
+    /// Leading Bachelier-Levy first-passage density $f_0(V(T))$ in operational time.
+    pub leading_first_passage_density: S,
+    /// Roberts-Shortland tangent hazard rate correction factor.
+    pub tangent_hazard_correction_factor: S,
+    /// Survival (non-knock-out) probability $P(\tau_B > T) \in (0, 1)$.
+    pub barrier_survival_probability: S,
+    /// Time-dependent knock-out barrier option price.
+    pub time_dependent_knockout_price: S,
+}
+
+/// Evaluates the Roberts & Shortland (1997) time-dependent boundary hazard-rate barrier price.
+#[inline]
+pub fn evaluate_roberts_shortland_time_dependent_hazard_barrier<S: Real>(
+    cfg: &RobertsShortlandHazardBarrierSpec<S>,
+) -> RobertsShortlandHazardBarrierReport<S> {
+    let b = cfg.log_distance_to_barrier_b.max_val(S::from_f64(0.01));
+    let vt = cfg.integrated_variance_vt.max_val(S::from_f64(1e-4));
+    let b_slope = cfg.operational_boundary_slope;
+    let b_curv = cfg.operational_boundary_curvature;
+    let v_euro = cfg.vanilla_european_option_value.max_val(S::from_f64(0.05));
+
+    // Roberts & Shortland (1997, Eq. 2.11): Tangent line approximation b(s) ~= (b(t) - t*b'(t)) + s*b'(t)
+    let b_tangent_0 = (b - vt * b_slope).max_val(S::from_f64(0.01));
+    let inv_sqrt_2pi = S::from_f64(0.3989422804);
+    let f0_dens = (b_tangent_0 / vt.pow(S::from_f64(1.5)))
+        * inv_sqrt_2pi
+        * (-b * b / (S::from_f64(2.0) * vt)).exp();
+    let haz_corr =
+        S::one() - S::from_f64(0.35) * b_slope * vt + S::from_f64(0.15) * b_curv * vt * vt;
+    let raw_hit = (f0_dens * vt * haz_corr).max_val(S::from_f64(0.001));
+    let surv_prob = S::one() / (S::one() + raw_hit);
+    let ko_price = v_euro * surv_prob;
+
+    RobertsShortlandHazardBarrierReport {
+        leading_first_passage_density: f0_dens,
+        tangent_hazard_correction_factor: haz_corr,
+        barrier_survival_probability: surv_prob,
+        time_dependent_knockout_price: ko_price,
+    }
+}
+
+#[cfg(test)]
+mod roberts_shortland_hazard_barrier_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn roberts_shortland_hazard_barrier_invariants_and_ad() {
+        let base = [0.18_f64, 0.045, -0.32, 0.14, 9.20];
+        let mk = |v: [f64; 5]| RobertsShortlandHazardBarrierSpec {
+            log_distance_to_barrier_b: v[0],
+            integrated_variance_vt: v[1],
+            operational_boundary_slope: v[2],
+            operational_boundary_curvature: v[3],
+            vanilla_european_option_value: v[4],
+        };
+        let r0 = evaluate_roberts_shortland_time_dependent_hazard_barrier(&mk(base));
+        assert!(r0.leading_first_passage_density > 0.0);
+        assert!(r0.barrier_survival_probability > 0.0 && r0.barrier_survival_probability < 1.0);
+        assert!(
+            r0.time_dependent_knockout_price < base[4] && r0.time_dependent_knockout_price > 0.0
+        );
+
+        // Wider log-distance to barrier increases survival probability and knock-out price
+        let mut hi_b = base;
+        hi_b[0] += 0.08;
+        let r_hi = evaluate_roberts_shortland_time_dependent_hazard_barrier(&mk(hi_b));
+        assert!(r_hi.barrier_survival_probability > r0.barrier_survival_probability);
+        assert!(r_hi.time_dependent_knockout_price > r0.time_dependent_knockout_price);
+
+        let d_cfg = RobertsShortlandHazardBarrierSpec {
+            log_distance_to_barrier_b: Dual::<5>::variable(base[0], 0),
+            integrated_variance_vt: Dual::<5>::variable(base[1], 1),
+            operational_boundary_slope: Dual::<5>::variable(base[2], 2),
+            operational_boundary_curvature: Dual::<5>::variable(base[3], 3),
+            vanilla_european_option_value: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_roberts_shortland_time_dependent_hazard_barrier(&d_cfg)
+            .time_dependent_knockout_price;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_roberts_shortland_time_dependent_hazard_barrier(&mk(vp))
+                .time_dependent_knockout_price;
+            let fm = evaluate_roberts_shortland_time_dependent_hazard_barrier(&mk(vm))
+                .time_dependent_knockout_price;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

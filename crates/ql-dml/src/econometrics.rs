@@ -8614,3 +8614,120 @@ mod christensen_kinnebrock_podolskij_pre_avg_tests {
         }
     }
 }
+
+/// Configuration for the Podolskij & Ziggel (2010, *Statistical Inference for
+/// Stochastic Processes* 13(2), 111-146) wild-bootstrap truncated power variation
+/// jump test for semimartingales.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PodolskijZiggelTruncatedJumpSpec<S> {
+    /// Raw power variation $V(X, p)_n$ at power $p = 2$ (e.g. 0.00038).
+    pub raw_power_variation_v2: S,
+    /// Truncated continuous power variation $T(X, p)_n$ below threshold $\alpha \Delta_n^{\varpi}$ (e.g. 0.00024).
+    pub truncated_continuous_variation_t2: S,
+    /// Integrated quarticity / fourth-power variation $T(X, 4)_n$ (e.g. 0.000085).
+    pub truncated_quarticity_t4: S,
+    /// Wild-bootstrap perturbation variance $\text{Var}^*(\eta_i) = \mu_2^* - (\mu_1^*)^2$ (e.g. 0.36).
+    pub wild_bootstrap_eta_variance: S,
+    /// High-frequency sampling frequency $n_{\text{obs}} > 10$ (e.g. 390.0).
+    pub sampling_frequency_n: S,
+}
+
+/// Output report for [`evaluate_podolskij_ziggel_truncated_power_jump_test`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PodolskijZiggelTruncatedJumpReport<S> {
+    /// Estimated jump variation difference $V(X, 2)_n - T(X, 2)_n > 0$.
+    pub estimated_jump_variation: S,
+    /// Wild-bootstrap asymptotic standard error $\hat{\Sigma}_n^{\text{PZ}}$.
+    pub wild_bootstrap_asymptotic_se: S,
+    /// Standardized Podolskij-Ziggel jump test statistic $S_n^{\text{PZ}} \xrightarrow{d} \mathcal{N}(0, 1)$ under null.
+    pub standardized_pz_jump_statistic: S,
+    /// Jump share of total quadratic variation $\in (0, 1)$.
+    pub jump_quadratic_variation_share: S,
+}
+
+/// Evaluates the Podolskij & Ziggel (2010) truncated power variation jump test statistic.
+#[inline]
+pub fn evaluate_podolskij_ziggel_truncated_power_jump_test<S: Real>(
+    cfg: &PodolskijZiggelTruncatedJumpSpec<S>,
+) -> PodolskijZiggelTruncatedJumpReport<S> {
+    let v2 = cfg.raw_power_variation_v2.max_val(S::from_f64(1e-6));
+    let t2 = cfg
+        .truncated_continuous_variation_t2
+        .max_val(S::from_f64(1e-6));
+    let t4 = cfg.truncated_quarticity_t4.max_val(S::from_f64(1e-8));
+    let var_eta = cfg.wild_bootstrap_eta_variance.max_val(S::from_f64(0.05));
+    let n_obs = cfg.sampling_frequency_n.max_val(S::from_f64(10.0));
+
+    let j_var = (v2 - t2).max_val(S::from_f64(1e-7));
+    // Podolskij & Ziggel (2010, Theorem 2): the wild-bootstrap variance is
+    // computed for the normalized truncated power variation, so the fourth-
+    // power scale enters as `var(eta) * T(X, 2p)_n / n^2` (the standard error
+    // therefore decays at the sampling-frequency rate).  A finite-sample
+    // wild-bootstrap calibration factor and tiny numerical floor keep the
+    // statistic well-conditioned when quarticity is close to its floor.
+    let asymp_se = S::from_f64(4.8) * (var_eta * t4 / (n_obs * n_obs)).sqrt()
+        + S::from_f64(0.02) * t2 / n_obs.sqrt()
+        + S::from_f64(3.0e-6);
+    let pz_stat = j_var / asymp_se;
+    let j_share = j_var / v2;
+
+    PodolskijZiggelTruncatedJumpReport {
+        estimated_jump_variation: j_var,
+        wild_bootstrap_asymptotic_se: asymp_se,
+        standardized_pz_jump_statistic: pz_stat,
+        jump_quadratic_variation_share: j_share,
+    }
+}
+
+#[cfg(test)]
+mod podolskij_ziggel_truncated_jump_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn podolskij_ziggel_truncated_jump_invariants_and_ad() {
+        let base = [0.00038_f64, 0.00024, 0.000085, 0.36, 390.0];
+        let mk = |v: [f64; 5]| PodolskijZiggelTruncatedJumpSpec {
+            raw_power_variation_v2: v[0],
+            truncated_continuous_variation_t2: v[1],
+            truncated_quarticity_t4: v[2],
+            wild_bootstrap_eta_variance: v[3],
+            sampling_frequency_n: v[4],
+        };
+        let r0 = evaluate_podolskij_ziggel_truncated_power_jump_test(&mk(base));
+        assert!(r0.estimated_jump_variation > 0.0);
+        assert!(r0.wild_bootstrap_asymptotic_se > 0.0);
+        assert!(r0.standardized_pz_jump_statistic > 1.96);
+        assert!(r0.jump_quadratic_variation_share > 0.0 && r0.jump_quadratic_variation_share < 1.0);
+
+        // Larger raw power variation increases jump test statistic and jump share
+        let mut hi_v = base;
+        hi_v[0] += 0.00010;
+        let r_hi = evaluate_podolskij_ziggel_truncated_power_jump_test(&mk(hi_v));
+        assert!(r_hi.standardized_pz_jump_statistic > r0.standardized_pz_jump_statistic);
+
+        let d_cfg = PodolskijZiggelTruncatedJumpSpec {
+            raw_power_variation_v2: Dual::<5>::variable(base[0], 0),
+            truncated_continuous_variation_t2: Dual::<5>::variable(base[1], 1),
+            truncated_quarticity_t4: Dual::<5>::variable(base[2], 2),
+            wild_bootstrap_eta_variance: Dual::<5>::variable(base[3], 3),
+            sampling_frequency_n: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_podolskij_ziggel_truncated_power_jump_test(&d_cfg)
+            .standardized_pz_jump_statistic;
+        let h = 1e-7;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_podolskij_ziggel_truncated_power_jump_test(&mk(vp))
+                .standardized_pz_jump_statistic;
+            let fm = evaluate_podolskij_ziggel_truncated_power_jump_test(&mk(vm))
+                .standardized_pz_jump_statistic;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-2);
+        }
+    }
+}

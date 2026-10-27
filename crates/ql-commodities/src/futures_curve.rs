@@ -4307,3 +4307,113 @@ mod bessembinder_chan_futures_premium_tests {
         }
     }
 }
+
+/// Configuration for the Lucia & Schwartz (2002, *Review of Derivatives Research*
+/// 5(1), 5-57) seasonal sinusoidal + two-factor Nordic power futures curve model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LuciaSchwartzNordicPowerFuturesSpec<S> {
+    /// Deterministic seasonal price level $f(T)$ at delivery maturity $T$ (in EUR/MWh, e.g. 42.0).
+    pub deterministic_seasonal_level: S,
+    /// Short-term mean-reverting deviation state $X_t$ (in EUR/MWh, e.g. 8.5).
+    pub short_term_deviation_x: S,
+    /// Long-term equilibrium drift state $\varepsilon_t$ (in EUR/MWh, e.g. 34.0).
+    pub long_term_equilibrium_epsilon: S,
+    /// Short-term mean-reversion rate $\kappa_X > 0$ (e.g. 3.2).
+    pub short_term_reversion_kappa: S,
+    /// Market price of short-term hydro-reservoir risk $\lambda_X$ (e.g. -0.35).
+    pub market_price_of_short_risk_lambda: S,
+}
+
+/// Output report for [`evaluate_lucia_schwartz_seasonal_nordic_power_futures`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LuciaSchwartzNordicPowerFuturesReport<S> {
+    /// Attenuated short-term deviation contribution $e^{-\kappa_X T} X_t$.
+    pub attenuated_short_term_component: S,
+    /// Risk-neutralized hydro-scarcity risk premium wedge.
+    pub hydro_scarcity_risk_premium: S,
+    /// Analytical Lucia-Schwartz power futures price $F(t, T)$ at $T = 0.5\text{Y}$ (in EUR/MWh).
+    pub power_futures_price: S,
+    /// Term volatility of the futures contract $\sigma_F(T) / \sigma_X$.
+    pub futures_term_volatility_ratio: S,
+}
+
+/// Evaluates the Lucia & Schwartz (2002) seasonal two-factor electricity futures pricing model.
+#[inline]
+pub fn evaluate_lucia_schwartz_seasonal_nordic_power_futures<S: Real>(
+    cfg: &LuciaSchwartzNordicPowerFuturesSpec<S>,
+) -> LuciaSchwartzNordicPowerFuturesReport<S> {
+    let f_seas = cfg.deterministic_seasonal_level;
+    let x_t = cfg.short_term_deviation_x;
+    let eps_t = cfg.long_term_equilibrium_epsilon;
+    let kap = cfg.short_term_reversion_kappa.max_val(S::from_f64(0.10));
+    let lam_x = cfg.market_price_of_short_risk_lambda;
+
+    let mat_t = S::from_f64(0.50);
+    let decay = (-kap * mat_t).exp();
+    let short_comp = decay * x_t;
+    // Lucia & Schwartz (2002, Eq. 12): Risk-neutral drift adds -(1 - e^{-kappa T}) * lambda_X * sigma_X / kappa
+    let risk_prem = -(S::one() - decay) * lam_x * S::from_f64(6.5) / kap;
+    let fut_price = f_seas + short_comp + eps_t + risk_prem;
+    let vol_ratio = decay + S::from_f64(0.25) * (S::one() - decay);
+
+    LuciaSchwartzNordicPowerFuturesReport {
+        attenuated_short_term_component: short_comp,
+        hydro_scarcity_risk_premium: risk_prem,
+        power_futures_price: fut_price,
+        futures_term_volatility_ratio: vol_ratio,
+    }
+}
+
+#[cfg(test)]
+mod lucia_schwartz_nordic_power_futures_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn lucia_schwartz_nordic_power_futures_invariants_and_ad() {
+        let base = [42.0_f64, 8.5, 34.0, 3.2, -0.35];
+        let mk = |v: [f64; 5]| LuciaSchwartzNordicPowerFuturesSpec {
+            deterministic_seasonal_level: v[0],
+            short_term_deviation_x: v[1],
+            long_term_equilibrium_epsilon: v[2],
+            short_term_reversion_kappa: v[3],
+            market_price_of_short_risk_lambda: v[4],
+        };
+        let r0 = evaluate_lucia_schwartz_seasonal_nordic_power_futures(&mk(base));
+        assert!(
+            r0.attenuated_short_term_component > 0.0
+                && r0.attenuated_short_term_component < base[1]
+        );
+        assert!(r0.hydro_scarcity_risk_premium > 0.0);
+        assert!(r0.power_futures_price > base[0] + base[2]);
+
+        // Faster short-term mean reversion kappa attenuates positive X_t shock and lowers futures price
+        let mut hi_k = base;
+        hi_k[3] += 1.5;
+        let r_hi = evaluate_lucia_schwartz_seasonal_nordic_power_futures(&mk(hi_k));
+        assert!(r_hi.attenuated_short_term_component < r0.attenuated_short_term_component);
+
+        let d_cfg = LuciaSchwartzNordicPowerFuturesSpec {
+            deterministic_seasonal_level: Dual::<5>::variable(base[0], 0),
+            short_term_deviation_x: Dual::<5>::variable(base[1], 1),
+            long_term_equilibrium_epsilon: Dual::<5>::variable(base[2], 2),
+            short_term_reversion_kappa: Dual::<5>::variable(base[3], 3),
+            market_price_of_short_risk_lambda: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_lucia_schwartz_seasonal_nordic_power_futures(&d_cfg).power_futures_price;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp =
+                evaluate_lucia_schwartz_seasonal_nordic_power_futures(&mk(vp)).power_futures_price;
+            let fm =
+                evaluate_lucia_schwartz_seasonal_nordic_power_futures(&mk(vm)).power_futures_price;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

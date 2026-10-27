@@ -6258,3 +6258,116 @@ mod daniel_hirshleifer_sun_behavioral_tests {
         }
     }
 }
+
+/// Configuration for the Chordia, Roll & Subrahmanyam (2000, *Journal of Financial
+/// Economics* 56(1), 3-28) market-wide commonality in liquidity & inventory spread factor model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChordiaRollSubrahmanyamCommonalitySpec<S> {
+    /// Concurrent market-wide proportional bid-ask spread change $\Delta S_{M,t}$ (in bps, e.g. 6.5).
+    pub market_spread_change_bps: S,
+    /// Industry-level proportional spread change $\Delta S_{I,t}$ (in bps, e.g. 4.8).
+    pub industry_spread_change_bps: S,
+    /// Stock liquidity sensitivity to market-wide spread $\beta_{i,M}^{\text{liq}} > 0$ (e.g. 0.84).
+    pub market_liquidity_beta: S,
+    /// Stock liquidity sensitivity to industry spread $\beta_{i,I}^{\text{liq}} > 0$ (e.g. 0.52).
+    pub industry_liquidity_beta: S,
+    /// Asymmetric market downturn inventory cost shock $|R_{M,t}^-|$ (e.g. 0.022).
+    pub market_downturn_inventory_shock: S,
+}
+
+/// Output report for [`evaluate_chordia_roll_subrahmanyam_liquidity_commonality`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChordiaRollSubrahmanyamCommonalityReport<S> {
+    /// Market + industry systematic co-movement in asset bid-ask spread (in bps).
+    pub systematic_spread_comovement_bps: S,
+    /// Asymmetric dealer inventory-financing spread widening during market drops (in bps).
+    pub inventory_downturn_widening_bps: S,
+    /// Total forecasted individual stock proportional spread shift $\Delta \hat{S}_{i,t}$ (in bps).
+    pub total_forecasted_spread_shift_bps: S,
+    /// Non-diversifiable systematic share of portfolio transaction cost variance $\in (0, 1)$.
+    pub systematic_liquidity_variance_share: S,
+}
+
+/// Evaluates the Chordia, Roll & Subrahmanyam (2000) commonality-in-liquidity factor model.
+#[inline]
+pub fn evaluate_chordia_roll_subrahmanyam_liquidity_commonality<S: Real>(
+    cfg: &ChordiaRollSubrahmanyamCommonalitySpec<S>,
+) -> ChordiaRollSubrahmanyamCommonalityReport<S> {
+    let ds_m = cfg.market_spread_change_bps;
+    let ds_i = cfg.industry_spread_change_bps;
+    let beta_m = cfg.market_liquidity_beta.max_val(S::from_f64(0.05));
+    let beta_i = cfg.industry_liquidity_beta.max_val(S::from_f64(0.02));
+    let down_shk = cfg
+        .market_downturn_inventory_shock
+        .max_val(S::from_f64(1e-4));
+
+    let sys_comov_bps = beta_m * ds_m + beta_i * ds_i;
+    let inv_wid_bps =
+        S::from_f64(120.0) * down_shk * (S::from_f64(0.6) * beta_m + S::from_f64(0.4) * beta_i);
+    let total_shift_bps = sys_comov_bps + inv_wid_bps;
+    let sys_var = sys_comov_bps * sys_comov_bps + inv_wid_bps * inv_wid_bps;
+    let sys_share = sys_var / (sys_var + S::from_f64(12.0));
+
+    ChordiaRollSubrahmanyamCommonalityReport {
+        systematic_spread_comovement_bps: sys_comov_bps,
+        inventory_downturn_widening_bps: inv_wid_bps,
+        total_forecasted_spread_shift_bps: total_shift_bps,
+        systematic_liquidity_variance_share: sys_share,
+    }
+}
+
+#[cfg(test)]
+mod chordia_roll_subrahmanyam_commonality_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn chordia_roll_subrahmanyam_commonality_invariants_and_ad() {
+        let base = [6.5_f64, 4.8, 0.84, 0.52, 0.022];
+        let mk = |v: [f64; 5]| ChordiaRollSubrahmanyamCommonalitySpec {
+            market_spread_change_bps: v[0],
+            industry_spread_change_bps: v[1],
+            market_liquidity_beta: v[2],
+            industry_liquidity_beta: v[3],
+            market_downturn_inventory_shock: v[4],
+        };
+        let r0 = evaluate_chordia_roll_subrahmanyam_liquidity_commonality(&mk(base));
+        assert!(r0.systematic_spread_comovement_bps > 0.0);
+        assert!(r0.inventory_downturn_widening_bps > 0.0);
+        assert!(r0.total_forecasted_spread_shift_bps > r0.systematic_spread_comovement_bps);
+        assert!(
+            r0.systematic_liquidity_variance_share > 0.0
+                && r0.systematic_liquidity_variance_share < 1.0
+        );
+
+        // Higher market liquidity beta increases systematic spread co-movement and total spread shift
+        let mut hi_bm = base;
+        hi_bm[2] += 0.25;
+        let r_hi = evaluate_chordia_roll_subrahmanyam_liquidity_commonality(&mk(hi_bm));
+        assert!(r_hi.total_forecasted_spread_shift_bps > r0.total_forecasted_spread_shift_bps);
+
+        let d_cfg = ChordiaRollSubrahmanyamCommonalitySpec {
+            market_spread_change_bps: Dual::<5>::variable(base[0], 0),
+            industry_spread_change_bps: Dual::<5>::variable(base[1], 1),
+            market_liquidity_beta: Dual::<5>::variable(base[2], 2),
+            industry_liquidity_beta: Dual::<5>::variable(base[3], 3),
+            market_downturn_inventory_shock: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_chordia_roll_subrahmanyam_liquidity_commonality(&d_cfg)
+            .total_forecasted_spread_shift_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_chordia_roll_subrahmanyam_liquidity_commonality(&mk(vp))
+                .total_forecasted_spread_shift_bps;
+            let fm = evaluate_chordia_roll_subrahmanyam_liquidity_commonality(&mk(vm))
+                .total_forecasted_spread_shift_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

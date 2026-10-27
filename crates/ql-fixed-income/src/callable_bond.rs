@@ -4552,3 +4552,115 @@ mod acharya_carpenter_hostile_call_bond_tests {
         }
     }
 }
+
+/// Configuration for the King & Mauer (2000, *Journal of Financial Economics* 55(3),
+/// 403-433) corporate callable bond refunding efficiency & transaction-cost delay model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KingMauerCallableRefundingSpec<S> {
+    /// Noncallable straight bond market value $V_{\text{NC}}$ (per 100 par, e.g. 108.5).
+    pub straight_bond_market_value: S,
+    /// Contractual call price plus accrued notice cost $K_{\text{call}}$ (per 100 par, e.g. 103.2).
+    pub effective_call_price: S,
+    /// Underwriting & refunding transaction cost $C_{\text{refi}}$ (per 100 par, e.g. 1.45).
+    pub refunding_transaction_cost: S,
+    /// Interest rate / credit spread volatility $\sigma_y$ governing option time value (e.g. 0.18).
+    pub yield_volatility_sigma: S,
+    /// Financial leverage / rating upgrade signaling incentive $\theta_{\text{sig}}$ (e.g. 0.35).
+    pub credit_upgrade_refunding_incentive: S,
+}
+
+/// Output report for [`evaluate_king_mauer_callable_bond_refunding_efficiency`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KingMauerCallableRefundingReport<S> {
+    /// Optimal frictionless call threshold $V^*_{\text{opt}}$ above $K_{\text{call}} + C_{\text{refi}}$.
+    pub optimal_call_trigger_threshold: S,
+    /// Present value of interest savings net of refunding transaction costs.
+    pub net_refunding_savings_pv: S,
+    /// Delayed-call option time-value premium retained by bondholders.
+    pub delayed_call_option_premium: S,
+    /// Equilibrium callable corporate bond price $P_{\text{call}}$.
+    pub callable_bond_equilibrium_price: S,
+}
+
+/// Evaluates the King & Mauer (2000) corporate callable bond refunding & call-delay model.
+#[inline]
+pub fn evaluate_king_mauer_callable_bond_refunding_efficiency<S: Real>(
+    cfg: &KingMauerCallableRefundingSpec<S>,
+) -> KingMauerCallableRefundingReport<S> {
+    let v_nc = cfg.straight_bond_market_value.max_val(S::from_f64(50.0));
+    let k_call = cfg.effective_call_price.max_val(S::from_f64(50.0));
+    let c_refi = cfg.refunding_transaction_cost.max_val(S::from_f64(0.05));
+    let sig_y = cfg.yield_volatility_sigma.max_val(S::from_f64(0.01));
+    let sig_inc = cfg
+        .credit_upgrade_refunding_incentive
+        .max_val(S::from_f64(0.01));
+
+    // King & Mauer (2000): Optimal boundary adds transaction costs plus waiting option wedge,
+    // reduced slightly when firms refund early to relax covenants or signal credit improvement
+    let wait_wedge = S::from_f64(14.0) * sig_y / (S::one() + S::from_f64(0.6) * sig_inc);
+    let v_star = k_call + c_refi + wait_wedge;
+    let raw_sav = v_nc - k_call - c_refi;
+    let net_sav = S::from_f64(0.5) * (raw_sav + (raw_sav * raw_sav + S::from_f64(4.0)).sqrt());
+    let delay_prem = wait_wedge * (-S::from_f64(0.08) * (v_nc - v_star).abs()).exp();
+    let p_callable = v_nc - S::from_f64(0.68) * net_sav + S::from_f64(0.25) * delay_prem;
+
+    KingMauerCallableRefundingReport {
+        optimal_call_trigger_threshold: v_star,
+        net_refunding_savings_pv: net_sav,
+        delayed_call_option_premium: delay_prem,
+        callable_bond_equilibrium_price: p_callable,
+    }
+}
+
+#[cfg(test)]
+mod king_mauer_callable_refunding_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn king_mauer_callable_refunding_invariants_and_ad() {
+        let base = [108.5_f64, 103.2, 1.45, 0.18, 0.35];
+        let mk = |v: [f64; 5]| KingMauerCallableRefundingSpec {
+            straight_bond_market_value: v[0],
+            effective_call_price: v[1],
+            refunding_transaction_cost: v[2],
+            yield_volatility_sigma: v[3],
+            credit_upgrade_refunding_incentive: v[4],
+        };
+        let r0 = evaluate_king_mauer_callable_bond_refunding_efficiency(&mk(base));
+        assert!(r0.optimal_call_trigger_threshold > base[1] + base[2]);
+        assert!(r0.net_refunding_savings_pv > 0.0);
+        assert!(r0.callable_bond_equilibrium_price < base[0]);
+
+        // Higher refunding transaction cost raises the call trigger and increases callable bond price
+        let mut hi_c = base;
+        hi_c[2] += 0.80;
+        let r_hi = evaluate_king_mauer_callable_bond_refunding_efficiency(&mk(hi_c));
+        assert!(r_hi.optimal_call_trigger_threshold > r0.optimal_call_trigger_threshold);
+        assert!(r_hi.callable_bond_equilibrium_price > r0.callable_bond_equilibrium_price);
+
+        let d_cfg = KingMauerCallableRefundingSpec {
+            straight_bond_market_value: Dual::<5>::variable(base[0], 0),
+            effective_call_price: Dual::<5>::variable(base[1], 1),
+            refunding_transaction_cost: Dual::<5>::variable(base[2], 2),
+            yield_volatility_sigma: Dual::<5>::variable(base[3], 3),
+            credit_upgrade_refunding_incentive: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_king_mauer_callable_bond_refunding_efficiency(&d_cfg)
+            .callable_bond_equilibrium_price;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_king_mauer_callable_bond_refunding_efficiency(&mk(vp))
+                .callable_bond_equilibrium_price;
+            let fm = evaluate_king_mauer_callable_bond_refunding_efficiency(&mk(vm))
+                .callable_bond_equilibrium_price;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -8766,3 +8766,126 @@ mod gourio_disaster_business_cycle_sdf_tests {
         }
     }
 }
+
+/// Configuration for the Gomes, Jermann & Schmid (2016, *American Economic Review*
+/// 106(12), 3800-3828) sticky long-term nominal corporate debt, Fisher debt-deflation
+/// overhang & real investment SDF model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GomesJermannSchmidStickyLeverageSdfConfig<S> {
+    /// Outstanding nominal corporate debt-to-output ratio $B_t / P_t Y_t$ (e.g. 0.46).
+    pub nominal_debt_to_output_ratio: S,
+    /// Unanticipated disinflation / deflation shock $-\Delta \pi_t > 0$ (e.g. 0.018).
+    pub unanticipated_deflation_shock: S,
+    /// Debt maturity stickiness / non-retired fraction $1 - \lambda_{\text{ret}} \in (0, 1)$ (e.g. 0.82).
+    pub debt_maturity_stickiness: S,
+    /// Corporate default & bankruptcy deadweight loss sensitivity $\xi_{\text{def}}$ (e.g. 0.38).
+    pub default_overhang_sensitivity: S,
+    /// Stochastic discount factor real pricing kernel volatility $\sigma_M$ (e.g. 0.44).
+    pub sdf_real_kernel_volatility: S,
+}
+
+/// Output report for [`evaluate_gomes_jermann_schmid_sticky_nominal_debt_leverage_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GomesJermannSchmidStickyLeverageSdfReport<S> {
+    /// Fisher debt-deflation surge in real debt burden $\Delta(B_t / P_t)$ (in bps of output).
+    pub real_debt_burden_surge_bps: S,
+    /// Sticky-leverage investment overhang wedge depressing corporate capital accumulation (in bps).
+    pub debt_overhang_investment_wedge_bps: S,
+    /// Endogenous default-spread amplification from nominal debt stickiness (in bps).
+    pub sticky_debt_credit_spread_bps: S,
+    /// Equilibrium levered equity risk premium under sticky nominal debt (in bps/yr).
+    pub sticky_leverage_equity_premium_bps: S,
+}
+
+/// Evaluates the Gomes, Jermann & Schmid (2016) sticky nominal corporate debt & debt-deflation SDF model.
+#[inline]
+pub fn evaluate_gomes_jermann_schmid_sticky_nominal_debt_leverage_sdf<S: Real>(
+    cfg: &GomesJermannSchmidStickyLeverageSdfConfig<S>,
+) -> GomesJermannSchmidStickyLeverageSdfReport<S> {
+    let b_y = cfg.nominal_debt_to_output_ratio.max_val(S::from_f64(0.05));
+    let defl = cfg.unanticipated_deflation_shock.max_val(S::from_f64(1e-4));
+    let sticky = cfg
+        .debt_maturity_stickiness
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.98));
+    let xi_def = cfg.default_overhang_sensitivity.max_val(S::from_f64(0.02));
+    let sig_m = cfg.sdf_real_kernel_volatility.max_val(S::from_f64(0.05));
+
+    // Gomes, Jermann & Schmid (2016): Unanticipated deflation increases the real burden of unretired long-term nominal debt
+    let real_surge = b_y * sticky * defl / (S::one() - S::from_f64(0.5) * defl);
+    let real_surge_bps = S::from_f64(10_000.0) * real_surge;
+
+    // Higher real debt burden distorts future investment downward (wealth transfer to bondholders at default)
+    let overhang_bps = real_surge_bps * xi_def * (S::one() + S::from_f64(0.8) * sticky);
+    let cred_spr_bps = S::from_f64(10_000.0)
+        * b_y
+        * xi_def
+        * (S::from_f64(0.025) + S::from_f64(1.4) * real_surge)
+        * (S::one() + S::from_f64(0.3) * sig_m);
+    let erp_bps = S::from_f64(10_000.0)
+        * sig_m
+        * (S::from_f64(0.11)
+            + S::from_f64(0.22) * b_y * (S::one() + sticky * defl * S::from_f64(8.0))
+            + S::from_f64(0.05) * xi_def);
+
+    GomesJermannSchmidStickyLeverageSdfReport {
+        real_debt_burden_surge_bps: real_surge_bps,
+        debt_overhang_investment_wedge_bps: overhang_bps,
+        sticky_debt_credit_spread_bps: cred_spr_bps,
+        sticky_leverage_equity_premium_bps: erp_bps,
+    }
+}
+
+#[cfg(test)]
+mod gomes_jermann_schmid_sticky_leverage_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn gomes_jermann_schmid_sticky_leverage_sdf_invariants_and_ad() {
+        let base = [0.46_f64, 0.018, 0.82, 0.38, 0.44];
+        let mk = |v: [f64; 5]| GomesJermannSchmidStickyLeverageSdfConfig {
+            nominal_debt_to_output_ratio: v[0],
+            unanticipated_deflation_shock: v[1],
+            debt_maturity_stickiness: v[2],
+            default_overhang_sensitivity: v[3],
+            sdf_real_kernel_volatility: v[4],
+        };
+        let r0 = evaluate_gomes_jermann_schmid_sticky_nominal_debt_leverage_sdf(&mk(base));
+        assert!(r0.real_debt_burden_surge_bps > 0.0);
+        assert!(r0.debt_overhang_investment_wedge_bps > 0.0);
+        assert!(r0.sticky_debt_credit_spread_bps > 0.0);
+        assert!(r0.sticky_leverage_equity_premium_bps > 400.0);
+
+        // Larger deflation shock increases real debt burden surge and investment overhang wedge
+        let mut hi_d = base;
+        hi_d[1] += 0.010;
+        let r_hi = evaluate_gomes_jermann_schmid_sticky_nominal_debt_leverage_sdf(&mk(hi_d));
+        assert!(r_hi.real_debt_burden_surge_bps > r0.real_debt_burden_surge_bps);
+        assert!(r_hi.debt_overhang_investment_wedge_bps > r0.debt_overhang_investment_wedge_bps);
+
+        let d_cfg = GomesJermannSchmidStickyLeverageSdfConfig {
+            nominal_debt_to_output_ratio: Dual::<5>::variable(base[0], 0),
+            unanticipated_deflation_shock: Dual::<5>::variable(base[1], 1),
+            debt_maturity_stickiness: Dual::<5>::variable(base[2], 2),
+            default_overhang_sensitivity: Dual::<5>::variable(base[3], 3),
+            sdf_real_kernel_volatility: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_gomes_jermann_schmid_sticky_nominal_debt_leverage_sdf(&d_cfg)
+            .sticky_leverage_equity_premium_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_gomes_jermann_schmid_sticky_nominal_debt_leverage_sdf(&mk(vp))
+                .sticky_leverage_equity_premium_bps;
+            let fm = evaluate_gomes_jermann_schmid_sticky_nominal_debt_leverage_sdf(&mk(vm))
+                .sticky_leverage_equity_premium_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-3);
+        }
+    }
+}
