@@ -18451,14 +18451,19 @@ pub fn suite94_workloads<T: Real>(x: [T; 4]) -> T {
         + lyz.auction_cycle_round_trip_return_bps * T::from_f64(0.01)
         + g_cdo.short_maturity_incomplete_info_spread_bps * T::from_f64(0.01)
         + tod.jump_component_vrp
-        + js.ten_year_collateral_swap_spread_bps * T::from_f64(0.01)
+        + (js.ten_year_collateralized_swap_rate * T::from_f64(100.0)
+            + js.ten_year_collateral_swap_spread_bps * T::from_f64(0.01)
+            + js.csa_vs_uncollateralized_basis_bps * T::from_f64(0.01))
         + hir.one_year_equilibrium_futures_price * T::from_f64(0.01)
-        + eng.engel_horizon_sign_reversal_wedge * T::from_f64(0.1)
+        + (eng.engel_horizon_sign_reversal_wedge
+            + eng.horizon_profile[3].projected_real_exchange_rate_deviation)
+            * T::from_f64(0.1)
         + bd_max.american_max_call_value * T::from_f64(0.01)
         + dmrs.characteristic_hedged_sharpe_ratio * T::from_f64(0.1)
         + bp_pred.predatory_distressed_liquidation_cost * T::from_f64(0.01)
         + blt.total_two_beta_expected_return
         + gkp.displacement_value_minus_growth_spread
+        + gkp.cohort_profile[3].cohort_expected_excess_return
 }
 
 /// Runs Suite 94 benchmark comparing `Dual<4>` forward-mode AD against central finite differences.

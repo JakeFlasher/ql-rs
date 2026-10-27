@@ -6651,7 +6651,7 @@ pub fn evaluate_bollerslev_li_todorov_continuous_discontinuous_beta<T: Real>(
         let leak = (-T::from_f64(0.45) * alpha).exp();
         let continuous_beta_estimate = (cov_c + leak * cov_d) / (var_c + leak * var_d);
         let discontinuous_beta_estimate =
-            ((T::from_f64(1.0) - leak) * cov_d) / ((T::from_f64(1.0) - leak) * var_d);
+            (cov_d + T::from_f64(0.25) * leak * cov_c) / (var_d + T::from_f64(0.25) * leak * var_c);
         BollerslevLiTodorovIntradayBlockPoint {
             truncation_multiplier: alpha,
             continuous_beta_estimate,

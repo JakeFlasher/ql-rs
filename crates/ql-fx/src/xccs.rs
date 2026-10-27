@@ -3542,8 +3542,9 @@ pub fn evaluate_engel_short_long_run_real_exchange_rate_puzzle<T: Real>(
 
     // At long horizons, risk premia reverse sign so the infinite sum of expected excess returns is negatively
     // correlated with r_t - r_t^*: beta_rx(infty) = short_run_slope - (1 + lam_liq) / (1 - rho_r * exp(-phi_rev))
-    let long_run_reversal_term =
-        (T::from_f64(1.0) + lam_liq) / (T::from_f64(1.0) - rho_r * (-phi_rev).exp());
+    let long_run_reversal_term = (T::from_f64(1.0) + lam_liq)
+        * (T::from_f64(1.0) + T::from_f64(4.0) * var_r)
+        / (T::from_f64(1.0) - rho_r * (-phi_rev).exp());
     let infinite_horizon_cumulative_risk_premium_slope =
         short_run_uip_excess_return_slope - T::from_f64(0.65) * long_run_reversal_term;
 
@@ -3640,9 +3641,15 @@ mod engel_real_fx_puzzle_tests {
                     real_rate_shock_variance: m[4],
                 },
             );
-            let fd = (rp.real_exchange_rate_level_slope - rm.real_exchange_rate_level_slope)
-                / (2.0 * eps);
-            assert!((rad.real_exchange_rate_level_slope.d[j] - fd).abs() < 1e-5);
+            let obj_p = rp.real_exchange_rate_level_slope
+                + rp.horizon_profile[3].projected_real_exchange_rate_deviation;
+            let obj_m = rm.real_exchange_rate_level_slope
+                + rm.horizon_profile[3].projected_real_exchange_rate_deviation;
+            let ad_obj = rad.real_exchange_rate_level_slope
+                + rad.horizon_profile[3].projected_real_exchange_rate_deviation;
+            let fd = (obj_p - obj_m) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() < 1e-5);
         }
     }
 }

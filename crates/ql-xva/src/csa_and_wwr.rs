@@ -7210,10 +7210,18 @@ mod johannes_sundaresan_collateral_swap_tests {
                     collateral_swap_correlation: m[4],
                 },
             );
-            let fd = (rp.ten_year_collateral_swap_spread_bps
-                - rm.ten_year_collateral_swap_spread_bps)
-                / (2.0 * eps);
-            assert!((rad.ten_year_collateral_swap_spread_bps.d[j] - fd).abs() < 1e-4);
+            let obj_p = 10000.0 * rp.ten_year_collateralized_swap_rate
+                + rp.ten_year_collateral_swap_spread_bps
+                + rp.csa_vs_uncollateralized_basis_bps;
+            let obj_m = 10000.0 * rm.ten_year_collateralized_swap_rate
+                + rm.ten_year_collateral_swap_spread_bps
+                + rm.csa_vs_uncollateralized_basis_bps;
+            let ad_obj = Dual::<5>::from_f64(10000.0) * rad.ten_year_collateralized_swap_rate
+                + rad.ten_year_collateral_swap_spread_bps
+                + rad.csa_vs_uncollateralized_basis_bps;
+            let fd = (obj_p - obj_m) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() < 1e-4);
         }
     }
 }

@@ -6857,10 +6857,15 @@ mod garleanu_kogan_panageas_displacement_tests {
                     growth_option_share: m[4],
                 },
             );
-            let fd = (rp.displacement_value_minus_growth_spread
-                - rm.displacement_value_minus_growth_spread)
-                / (2.0 * eps);
-            assert!((rad.displacement_value_minus_growth_spread.d[j] - fd).abs() < 1e-5);
+            let obj_p = rp.displacement_value_minus_growth_spread
+                + rp.cohort_profile[3].cohort_expected_excess_return;
+            let obj_m = rm.displacement_value_minus_growth_spread
+                + rm.cohort_profile[3].cohort_expected_excess_return;
+            let ad_obj = rad.displacement_value_minus_growth_spread
+                + rad.cohort_profile[3].cohort_expected_excess_return;
+            let fd = (obj_p - obj_m) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() < 1e-5);
         }
     }
 }

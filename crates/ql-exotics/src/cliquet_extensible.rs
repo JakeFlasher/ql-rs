@@ -4750,9 +4750,15 @@ pub fn evaluate_broadie_detemple_multi_asset_american_max_option<T: Real>(
         // Boundary B_1^*(tau, S_2) rises above K and widens when S_2 is near S_1 due to the exchange option value
         let asset_1_exercise_boundary = k * (T::from_f64(1.0) + (r / q) * sigma * tau.sqrt())
             + continuation_corridor_exchange_option_wedge * (tau / t_mat).sqrt();
+        let net_carry_ratio =
+            (q * margrabe_spread_value * nd1 - r * k * (-r * tau).exp() * nd2) / k;
+        let corridor_attenuation =
+            T::from_f64(1.0) / (T::from_f64(1.0) + continuation_corridor_exchange_option_wedge / k);
         let early_exercise_premium_slice = T::from_f64(0.25)
             * t_mat
-            * (q * margrabe_spread_value * nd1 - r * k * df_r * nd2).exp()
+            * (-q * tau).exp()
+            * net_carry_ratio.exp()
+            * corridor_attenuation
             * q
             * k
             * T::from_f64(0.12);
@@ -4852,6 +4858,7 @@ mod broadie_detemple_multi_asset_max_tests {
                 },
             );
             let fd = (rp.american_max_call_value - rm.american_max_call_value) / (2.0 * eps);
+            assert!(rad.american_max_call_value.d[j].abs() > 1e-9);
             assert!((rad.american_max_call_value.d[j] - fd).abs() < 1e-4);
         }
     }
