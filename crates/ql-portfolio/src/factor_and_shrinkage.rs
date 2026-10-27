@@ -5889,3 +5889,144 @@ mod clarke_de_silva_thorley_min_variance_tests {
         }
     }
 }
+
+/// Configuration for the Hou–Xue–Zhang (2015) neoclassical investment $q$-factor
+/// model (Market, Size ME, Investment $I/A$, and Profitability ROE).
+///
+/// Reference: Hou, K., Xue, C. & Zhang, L. (2015), *"Digesting Anomalies: An Investment
+/// Approach"*, *Review of Financial Studies* 28(3), 650–705.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HouXueZhangInvestmentQFactorConfig<T> {
+    /// Market factor beta $\beta_{\text{MKT}}$.
+    pub market_beta: T,
+    /// Size factor beta $\beta_{\text{ME}}$.
+    pub size_me_beta: T,
+    /// Asset growth / investment-to-assets rate $I_t / A_t > 0$.
+    pub investment_to_assets_rate: T,
+    /// Return on Equity profitability $\text{ROE}_t$.
+    pub return_on_equity_roe: T,
+    /// Capital adjustment friction slope $\phi_q > 0$.
+    pub adjustment_cost_slope: T,
+}
+
+/// Output report for the Hou–Xue–Zhang (2015) $q$-factor asset pricing engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HouXueZhangInvestmentQFactorReport<T> {
+    /// Implied Tobin's marginal $q = 1 + \phi_q (I_t / A_t)$.
+    pub implied_marginal_q: T,
+    /// Investment factor ($r_{\text{I/A}}$) contribution to expected return (bps).
+    pub investment_factor_premium_bps: T,
+    /// Profitability factor ($r_{\text{ROE}}$) contribution to expected return (bps).
+    pub roe_profitability_premium_bps: T,
+    /// Total $q$-factor expected equity excess return (bps).
+    pub q_factor_expected_excess_return_bps: T,
+}
+
+/// Evaluates the Hou–Xue–Zhang (2015) investment $q$-factor expected return model.
+#[inline]
+pub fn evaluate_hou_xue_zhang_q_factor_expected_return<T: Real>(
+    cfg: &HouXueZhangInvestmentQFactorConfig<T>,
+) -> HouXueZhangInvestmentQFactorReport<T> {
+    let b_mkt = cfg.market_beta;
+    let b_me = cfg.size_me_beta;
+    let ia_rate = cfg.investment_to_assets_rate.max_val(T::from_f64(0.01));
+    let roe = cfg.return_on_equity_roe;
+    let phi = cfg.adjustment_cost_slope.max_val(T::from_f64(0.50));
+
+    let implied_marginal_q = T::one() + phi * ia_rate;
+    let inv_loading = (T::from_f64(0.12) - ia_rate) * (T::one() + T::from_f64(0.15) * phi);
+    let investment_factor_premium_bps = T::from_f64(450.0) * inv_loading;
+    let roe_loading = roe / implied_marginal_q;
+    let roe_profitability_premium_bps = T::from_f64(580.0) * roe_loading;
+    let q_factor_expected_excess_return_bps = T::from_f64(510.0) * b_mkt
+        + T::from_f64(240.0) * b_me
+        + investment_factor_premium_bps
+        + roe_profitability_premium_bps;
+
+    HouXueZhangInvestmentQFactorReport {
+        implied_marginal_q,
+        investment_factor_premium_bps,
+        roe_profitability_premium_bps,
+        q_factor_expected_excess_return_bps,
+    }
+}
+
+#[cfg(test)]
+mod hou_xue_zhang_q_factor_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn hou_xue_zhang_q_factor_invariants_and_ad() {
+        let base = [1.02_f64, 0.25, 0.08, 0.16, 2.4];
+        let cfg = HouXueZhangInvestmentQFactorConfig {
+            market_beta: base[0],
+            size_me_beta: base[1],
+            investment_to_assets_rate: base[2],
+            return_on_equity_roe: base[3],
+            adjustment_cost_slope: base[4],
+        };
+        let r0 = evaluate_hou_xue_zhang_q_factor_expected_return(&cfg);
+        assert!(r0.implied_marginal_q > 1.0);
+        assert!(r0.investment_factor_premium_bps > 0.0);
+        assert!(r0.roe_profitability_premium_bps > 0.0);
+
+        let high_inv =
+            evaluate_hou_xue_zhang_q_factor_expected_return(&HouXueZhangInvestmentQFactorConfig {
+                investment_to_assets_rate: 0.22,
+                ..cfg
+            });
+        assert!(
+            high_inv.q_factor_expected_excess_return_bps < r0.q_factor_expected_excess_return_bps
+        );
+
+        let dual_cfg = HouXueZhangInvestmentQFactorConfig {
+            market_beta: Dual::<5>::variable(base[0], 0),
+            size_me_beta: Dual::<5>::variable(base[1], 1),
+            investment_to_assets_rate: Dual::<5>::variable(base[2], 2),
+            return_on_equity_roe: Dual::<5>::variable(base[3], 3),
+            adjustment_cost_slope: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_hou_xue_zhang_q_factor_expected_return(&dual_cfg);
+        let y = rd.implied_marginal_q
+            + rd.investment_factor_premium_bps * Dual::<5>::from_f64(0.01)
+            + rd.roe_profitability_premium_bps * Dual::<5>::from_f64(0.01)
+            + rd.q_factor_expected_excess_return_bps * Dual::<5>::from_f64(0.01);
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_hou_xue_zhang_q_factor_expected_return(
+                &HouXueZhangInvestmentQFactorConfig {
+                    market_beta: bp[0],
+                    size_me_beta: bp[1],
+                    investment_to_assets_rate: bp[2],
+                    return_on_equity_roe: bp[3],
+                    adjustment_cost_slope: bp[4],
+                },
+            );
+            let rm = evaluate_hou_xue_zhang_q_factor_expected_return(
+                &HouXueZhangInvestmentQFactorConfig {
+                    market_beta: bm[0],
+                    size_me_beta: bm[1],
+                    investment_to_assets_rate: bm[2],
+                    return_on_equity_roe: bm[3],
+                    adjustment_cost_slope: bm[4],
+                },
+            );
+            let fp = rp.implied_marginal_q
+                + rp.investment_factor_premium_bps * 0.01
+                + rp.roe_profitability_premium_bps * 0.01
+                + rp.q_factor_expected_excess_return_bps * 0.01;
+            let fm = rm.implied_marginal_q
+                + rm.investment_factor_premium_bps * 0.01
+                + rm.roe_profitability_premium_bps * 0.01
+                + rm.q_factor_expected_excess_return_bps * 0.01;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

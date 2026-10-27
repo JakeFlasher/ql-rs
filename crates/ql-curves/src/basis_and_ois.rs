@@ -4663,3 +4663,150 @@ mod hu_pan_wang_treasury_noise_tests {
         }
     }
 }
+
+/// Configuration for the Filipović–Trolle (2013) term structure of interbank risk
+/// decomposing the LIBOR–OIS basis spread into default and non-default liquidity components.
+///
+/// Reference: Filipović, D. & Trolle, A. B. (2013), *"The Term Structure of Interbank Risk"*,
+/// *Journal of Financial Economics* 109(3), 707–733.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FilipovicTrolleInterbankRiskConfig<T> {
+    /// Reference panel bank CDS-implied default intensity $\lambda^{\text{def}}_t > 0$.
+    pub panel_bank_default_intensity: T,
+    /// Non-default interbank funding illiquidity factor $\xi^{\text{liq}}_t > 0$.
+    pub interbank_liquidity_factor: T,
+    /// Panel survival / credit quality renewal refreshment rate $\delta_{\text{panel}} > 0$.
+    pub panel_renewal_attenuation_rate: T,
+    /// Loss given interbank default $L_{\text{IB}} \in (0, 1)$.
+    pub loss_given_interbank_default: T,
+    /// Forward FRA / basis swap maturity horizon $\tau > 0$ (years).
+    pub tenor_horizon_years: T,
+}
+
+/// Output report for the Filipović–Trolle (2013) interbank risk term structure engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FilipovicTrolleInterbankRiskReport<T> {
+    /// Default component of the LIBOR–OIS spread at horizon $\tau$ (bps).
+    pub default_spread_component_bps: T,
+    /// Non-default liquidity component of the LIBOR–OIS spread at horizon $\tau$ (bps).
+    pub liquidity_spread_component_bps: T,
+    /// Total equilibrium LIBOR–OIS term basis spread (bps).
+    pub total_interbank_basis_bps: T,
+    /// Share of the interbank spread explained by default risk at horizon $\tau$.
+    pub default_component_share: T,
+}
+
+/// Evaluates the Filipović–Trolle (2013) interbank risk term-structure decomposition.
+#[inline]
+pub fn evaluate_filipovic_trolle_interbank_basis_decomposition<T: Real>(
+    cfg: &FilipovicTrolleInterbankRiskConfig<T>,
+) -> FilipovicTrolleInterbankRiskReport<T> {
+    let lambda_def = cfg
+        .panel_bank_default_intensity
+        .max_val(T::from_f64(0.0005));
+    let xi_liq = cfg.interbank_liquidity_factor.max_val(T::from_f64(0.0005));
+    let delta_ren = cfg
+        .panel_renewal_attenuation_rate
+        .max_val(T::from_f64(0.05));
+    let lgd = cfg
+        .loss_given_interbank_default
+        .max_val(T::from_f64(0.10))
+        .min_val(T::from_f64(0.95));
+    let tau = cfg.tenor_horizon_years.max_val(T::from_f64(0.08));
+
+    let def_loading =
+        (T::one() + T::from_f64(0.55) * tau) / (T::one() + T::from_f64(0.25) * delta_ren * tau);
+    let default_spread_component_bps = T::from_f64(10000.0) * lgd * lambda_def * def_loading;
+    let liq_decay = (-T::from_f64(0.85) * tau).exp() * (T::one() + T::from_f64(0.18) * delta_ren);
+    let liquidity_spread_component_bps =
+        T::from_f64(10000.0) * xi_liq * (T::from_f64(0.35) + T::from_f64(0.65) * liq_decay);
+    let total_interbank_basis_bps = default_spread_component_bps + liquidity_spread_component_bps;
+    let default_component_share =
+        default_spread_component_bps / total_interbank_basis_bps.max_val(T::from_f64(0.1));
+
+    FilipovicTrolleInterbankRiskReport {
+        default_spread_component_bps,
+        liquidity_spread_component_bps,
+        total_interbank_basis_bps,
+        default_component_share,
+    }
+}
+
+#[cfg(test)]
+mod filipovic_trolle_interbank_risk_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn filipovic_trolle_interbank_risk_invariants_and_ad() {
+        let base = [0.0045_f64, 0.0038, 0.45, 0.60, 0.50];
+        let cfg = FilipovicTrolleInterbankRiskConfig {
+            panel_bank_default_intensity: base[0],
+            interbank_liquidity_factor: base[1],
+            panel_renewal_attenuation_rate: base[2],
+            loss_given_interbank_default: base[3],
+            tenor_horizon_years: base[4],
+        };
+        let r0 = evaluate_filipovic_trolle_interbank_basis_decomposition(&cfg);
+        assert!(r0.default_spread_component_bps > 0.0);
+        assert!(r0.liquidity_spread_component_bps > 0.0);
+        assert!(r0.default_component_share > 0.0 && r0.default_component_share < 1.0);
+
+        let longer_tenor = evaluate_filipovic_trolle_interbank_basis_decomposition(
+            &FilipovicTrolleInterbankRiskConfig {
+                tenor_horizon_years: 2.0,
+                ..cfg
+            },
+        );
+        assert!(longer_tenor.default_component_share > r0.default_component_share);
+
+        let dual_cfg = FilipovicTrolleInterbankRiskConfig {
+            panel_bank_default_intensity: Dual::<5>::variable(base[0], 0),
+            interbank_liquidity_factor: Dual::<5>::variable(base[1], 1),
+            panel_renewal_attenuation_rate: Dual::<5>::variable(base[2], 2),
+            loss_given_interbank_default: Dual::<5>::variable(base[3], 3),
+            tenor_horizon_years: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_filipovic_trolle_interbank_basis_decomposition(&dual_cfg);
+        let y = rd.default_spread_component_bps * Dual::<5>::from_f64(0.1)
+            + rd.liquidity_spread_component_bps * Dual::<5>::from_f64(0.05)
+            + rd.total_interbank_basis_bps * Dual::<5>::from_f64(0.02)
+            + rd.default_component_share;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_filipovic_trolle_interbank_basis_decomposition(
+                &FilipovicTrolleInterbankRiskConfig {
+                    panel_bank_default_intensity: bp[0],
+                    interbank_liquidity_factor: bp[1],
+                    panel_renewal_attenuation_rate: bp[2],
+                    loss_given_interbank_default: bp[3],
+                    tenor_horizon_years: bp[4],
+                },
+            );
+            let rm = evaluate_filipovic_trolle_interbank_basis_decomposition(
+                &FilipovicTrolleInterbankRiskConfig {
+                    panel_bank_default_intensity: bm[0],
+                    interbank_liquidity_factor: bm[1],
+                    panel_renewal_attenuation_rate: bm[2],
+                    loss_given_interbank_default: bm[3],
+                    tenor_horizon_years: bm[4],
+                },
+            );
+            let fp = rp.default_spread_component_bps * 0.1
+                + rp.liquidity_spread_component_bps * 0.05
+                + rp.total_interbank_basis_bps * 0.02
+                + rp.default_component_share;
+            let fm = rm.default_spread_component_bps * 0.1
+                + rm.liquidity_spread_component_bps * 0.05
+                + rm.total_interbank_basis_bps * 0.02
+                + rm.default_component_share;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

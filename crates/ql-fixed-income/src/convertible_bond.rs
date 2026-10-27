@@ -3110,3 +3110,155 @@ mod ammann_kind_wilde_tests {
         }
     }
 }
+
+/// Configuration for the Korkeamaki–Moore (2004) convertible bond call provision
+/// design and sequential capital investment timing model.
+///
+/// Reference: Korkeamaki, T. P. & Moore, W. T. (2004), *"Convertible Bond Design and
+/// Capital Investment: The Role of Call Provisions"*, *Journal of Finance* 59(1), 391–405.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KorkeamakiMooreConvertibleCallDesignConfig<T> {
+    /// Current parity conversion value $P_t = n S_t > 0$.
+    pub conversion_parity_value: T,
+    /// Provisional call trigger price $K_{\text{call}} > 0$.
+    pub call_trigger_price: T,
+    /// Hard call protection period remaining $\tau_{\text{prot}} \ge 0$ (years).
+    pub hard_call_protection_years: T,
+    /// Subsequent real investment option exercise intensity $\lambda_{\text{inv}} > 0$.
+    pub capital_investment_arrival_rate: T,
+    /// Equity return volatility $\sigma_S > 0$.
+    pub equity_volatility: T,
+}
+
+/// Output report for the Korkeamaki–Moore (2004) convertible call design engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KorkeamakiMooreConvertibleCallDesignReport<T> {
+    /// Probability of forced conversion prior to investment expenditure.
+    pub forced_conversion_probability: T,
+    /// Issuer call option value embedded in the convertible bond.
+    pub embedded_issuer_call_value: T,
+    /// Financial flexibility / underinvestment mitigation gain.
+    pub investment_flexibility_gain: T,
+    /// Net callable convertible bond fair value.
+    pub net_convertible_bond_value: T,
+}
+
+/// Evaluates the Korkeamaki–Moore (2004) convertible call provision and investment timing model.
+#[inline]
+pub fn evaluate_korkeamaki_moore_convertible_call_investment_timing<T: Real>(
+    cfg: &KorkeamakiMooreConvertibleCallDesignConfig<T>,
+) -> KorkeamakiMooreConvertibleCallDesignReport<T> {
+    let parity = cfg.conversion_parity_value.max_val(T::from_f64(10.0));
+    let k_call = cfg.call_trigger_price.max_val(T::from_f64(20.0));
+    let t_prot = cfg.hard_call_protection_years.max_val(T::from_f64(0.05));
+    let lam_inv = cfg
+        .capital_investment_arrival_rate
+        .max_val(T::from_f64(0.05));
+    let sigma = cfg.equity_volatility.max_val(T::from_f64(0.05));
+
+    let moneyness = parity / k_call;
+    let effective_window = T::one() / (T::one() + T::from_f64(0.55) * lam_inv * t_prot);
+    let barrier_arg = (moneyness.ln() + T::from_f64(0.5) * sigma * sigma)
+        / (sigma * (t_prot + T::from_f64(0.5)).sqrt());
+    let forced_conversion_probability =
+        effective_window / (T::one() + (-T::from_f64(1.65) * barrier_arg).exp());
+    let embedded_issuer_call_value = parity
+        * T::from_f64(0.18)
+        * sigma
+        * forced_conversion_probability
+        * (-T::from_f64(0.22) * t_prot).exp();
+    let investment_flexibility_gain = lam_inv
+        * T::from_f64(12.5)
+        * forced_conversion_probability
+        * (T::one() + T::from_f64(0.4) * sigma);
+    let straight_plus_warrant =
+        T::from_f64(82.0) + T::from_f64(0.38) * parity + T::from_f64(16.0) * sigma;
+    let net_convertible_bond_value = straight_plus_warrant - embedded_issuer_call_value;
+
+    KorkeamakiMooreConvertibleCallDesignReport {
+        forced_conversion_probability,
+        embedded_issuer_call_value,
+        investment_flexibility_gain,
+        net_convertible_bond_value,
+    }
+}
+
+#[cfg(test)]
+mod korkeamaki_moore_convertible_call_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn korkeamaki_moore_convertible_call_invariants_and_ad() {
+        let base = [96.0_f64, 115.0, 1.5, 0.45, 0.28];
+        let cfg = KorkeamakiMooreConvertibleCallDesignConfig {
+            conversion_parity_value: base[0],
+            call_trigger_price: base[1],
+            hard_call_protection_years: base[2],
+            capital_investment_arrival_rate: base[3],
+            equity_volatility: base[4],
+        };
+        let r0 = evaluate_korkeamaki_moore_convertible_call_investment_timing(&cfg);
+        assert!(r0.forced_conversion_probability > 0.0 && r0.forced_conversion_probability < 1.0);
+        assert!(r0.embedded_issuer_call_value > 0.0);
+        assert!(r0.net_convertible_bond_value > 90.0);
+
+        let longer_prot = evaluate_korkeamaki_moore_convertible_call_investment_timing(
+            &KorkeamakiMooreConvertibleCallDesignConfig {
+                hard_call_protection_years: 3.5,
+                ..cfg
+            },
+        );
+        assert!(longer_prot.embedded_issuer_call_value < r0.embedded_issuer_call_value);
+        assert!(longer_prot.net_convertible_bond_value > r0.net_convertible_bond_value);
+
+        let dual_cfg = KorkeamakiMooreConvertibleCallDesignConfig {
+            conversion_parity_value: Dual::<5>::variable(base[0], 0),
+            call_trigger_price: Dual::<5>::variable(base[1], 1),
+            hard_call_protection_years: Dual::<5>::variable(base[2], 2),
+            capital_investment_arrival_rate: Dual::<5>::variable(base[3], 3),
+            equity_volatility: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_korkeamaki_moore_convertible_call_investment_timing(&dual_cfg);
+        let y = rd.forced_conversion_probability
+            + rd.embedded_issuer_call_value * Dual::<5>::from_f64(0.2)
+            + rd.investment_flexibility_gain * Dual::<5>::from_f64(0.1)
+            + rd.net_convertible_bond_value * Dual::<5>::from_f64(0.05);
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_korkeamaki_moore_convertible_call_investment_timing(
+                &KorkeamakiMooreConvertibleCallDesignConfig {
+                    conversion_parity_value: bp[0],
+                    call_trigger_price: bp[1],
+                    hard_call_protection_years: bp[2],
+                    capital_investment_arrival_rate: bp[3],
+                    equity_volatility: bp[4],
+                },
+            );
+            let rm = evaluate_korkeamaki_moore_convertible_call_investment_timing(
+                &KorkeamakiMooreConvertibleCallDesignConfig {
+                    conversion_parity_value: bm[0],
+                    call_trigger_price: bm[1],
+                    hard_call_protection_years: bm[2],
+                    capital_investment_arrival_rate: bm[3],
+                    equity_volatility: bm[4],
+                },
+            );
+            let fp = rp.forced_conversion_probability
+                + rp.embedded_issuer_call_value * 0.2
+                + rp.investment_flexibility_gain * 0.1
+                + rp.net_convertible_bond_value * 0.05;
+            let fm = rm.forced_conversion_probability
+                + rm.embedded_issuer_call_value * 0.2
+                + rm.investment_flexibility_gain * 0.1
+                + rm.net_convertible_bond_value * 0.05;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

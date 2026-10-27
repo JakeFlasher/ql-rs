@@ -8025,3 +8025,154 @@ mod gomes_kogan_yogo_durable_output_sdf_tests {
         }
     }
 }
+
+/// Configuration for the Belo–Lin–Vitorino (2014) brand capital accumulation,
+/// advertising investment adjustment costs, and intangible equity risk premium SDF model.
+///
+/// Reference: Belo, F., Lin, X. & Vitorino, M. A. (2014), *"Brand Capital and Firm Value"*,
+/// *Review of Economic Dynamics* 17(1), 150–169.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BeloLinVitorinoBrandCapitalSdfConfig<T> {
+    /// Advertising-to-brand-capital investment rate $A_t / B_t > 0$.
+    pub advertising_to_brand_capital_rate: T,
+    /// Brand capital to physical capital intensity ratio $B_t / K_t > 0$.
+    pub brand_to_physical_capital_ratio: T,
+    /// Brand capital depreciation / obsolescence rate $\delta_B \in (0, 1)$.
+    pub brand_depreciation_rate: T,
+    /// Convex brand adjustment cost parameter $\theta_B > 0$.
+    pub brand_adjustment_convexity: T,
+    /// Aggregate productivity shock beta $\beta_z > 0$.
+    pub aggregate_productivity_beta: T,
+}
+
+/// Output report for the Belo–Lin–Vitorino (2014) brand capital SDF engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BeloLinVitorinoBrandCapitalSdfReport<T> {
+    /// Shadow value (marginal $q_B$) of installed brand capital.
+    pub marginal_q_brand_capital: T,
+    /// Intangible brand share of total firm market value.
+    pub brand_value_share_of_firm: T,
+    /// Brand capital operating leverage risk premium wedge (bps).
+    pub brand_capital_risk_premium_bps: T,
+    /// Total expected equity excess return (bps).
+    pub total_expected_equity_return_bps: T,
+}
+
+/// Evaluates the Belo–Lin–Vitorino (2014) brand capital accumulation and equity return SDF model.
+#[inline]
+pub fn evaluate_belo_lin_vitorino_brand_capital_intangible_sdf<T: Real>(
+    cfg: &BeloLinVitorinoBrandCapitalSdfConfig<T>,
+) -> BeloLinVitorinoBrandCapitalSdfReport<T> {
+    let adv_rate = cfg
+        .advertising_to_brand_capital_rate
+        .max_val(T::from_f64(0.02));
+    let bk_ratio = cfg
+        .brand_to_physical_capital_ratio
+        .max_val(T::from_f64(0.02));
+    let delta_b = cfg
+        .brand_depreciation_rate
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.65));
+    let theta_b = cfg.brand_adjustment_convexity.max_val(T::from_f64(0.20));
+    let beta_z = cfg.aggregate_productivity_beta.max_val(T::from_f64(0.10));
+
+    let marginal_q_brand_capital =
+        T::one() + theta_b * (adv_rate - T::from_f64(0.5) * delta_b).max_val(T::from_f64(0.01));
+    let brand_to_physical_value = marginal_q_brand_capital * bk_ratio;
+    let brand_value_share_of_firm =
+        brand_to_physical_value / (T::from_f64(1.15) + brand_to_physical_value);
+    let brand_capital_risk_premium_bps = T::from_f64(320.0)
+        * brand_value_share_of_firm
+        * (T::one() + T::from_f64(0.75) * delta_b + T::from_f64(0.35) * theta_b * adv_rate)
+        * beta_z;
+    let total_expected_equity_return_bps =
+        T::from_f64(480.0) * beta_z + brand_capital_risk_premium_bps;
+
+    BeloLinVitorinoBrandCapitalSdfReport {
+        marginal_q_brand_capital,
+        brand_value_share_of_firm,
+        brand_capital_risk_premium_bps,
+        total_expected_equity_return_bps,
+    }
+}
+
+#[cfg(test)]
+mod belo_lin_vitorino_brand_capital_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn belo_lin_vitorino_brand_capital_sdf_invariants_and_ad() {
+        let base = [0.22_f64, 0.38, 0.20, 2.5, 1.05];
+        let cfg = BeloLinVitorinoBrandCapitalSdfConfig {
+            advertising_to_brand_capital_rate: base[0],
+            brand_to_physical_capital_ratio: base[1],
+            brand_depreciation_rate: base[2],
+            brand_adjustment_convexity: base[3],
+            aggregate_productivity_beta: base[4],
+        };
+        let r0 = evaluate_belo_lin_vitorino_brand_capital_intangible_sdf(&cfg);
+        assert!(r0.marginal_q_brand_capital > 1.0);
+        assert!(r0.brand_value_share_of_firm > 0.0 && r0.brand_value_share_of_firm < 1.0);
+        assert!(r0.brand_capital_risk_premium_bps > 0.0);
+
+        let higher_brand = evaluate_belo_lin_vitorino_brand_capital_intangible_sdf(
+            &BeloLinVitorinoBrandCapitalSdfConfig {
+                brand_to_physical_capital_ratio: 0.65,
+                ..cfg
+            },
+        );
+        assert!(
+            higher_brand.total_expected_equity_return_bps > r0.total_expected_equity_return_bps
+        );
+
+        let dual_cfg = BeloLinVitorinoBrandCapitalSdfConfig {
+            advertising_to_brand_capital_rate: Dual::<5>::variable(base[0], 0),
+            brand_to_physical_capital_ratio: Dual::<5>::variable(base[1], 1),
+            brand_depreciation_rate: Dual::<5>::variable(base[2], 2),
+            brand_adjustment_convexity: Dual::<5>::variable(base[3], 3),
+            aggregate_productivity_beta: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_belo_lin_vitorino_brand_capital_intangible_sdf(&dual_cfg);
+        let y = rd.marginal_q_brand_capital
+            + rd.brand_value_share_of_firm
+            + rd.brand_capital_risk_premium_bps * Dual::<5>::from_f64(0.01)
+            + rd.total_expected_equity_return_bps * Dual::<5>::from_f64(0.01);
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_belo_lin_vitorino_brand_capital_intangible_sdf(
+                &BeloLinVitorinoBrandCapitalSdfConfig {
+                    advertising_to_brand_capital_rate: bp[0],
+                    brand_to_physical_capital_ratio: bp[1],
+                    brand_depreciation_rate: bp[2],
+                    brand_adjustment_convexity: bp[3],
+                    aggregate_productivity_beta: bp[4],
+                },
+            );
+            let rm = evaluate_belo_lin_vitorino_brand_capital_intangible_sdf(
+                &BeloLinVitorinoBrandCapitalSdfConfig {
+                    advertising_to_brand_capital_rate: bm[0],
+                    brand_to_physical_capital_ratio: bm[1],
+                    brand_depreciation_rate: bm[2],
+                    brand_adjustment_convexity: bm[3],
+                    aggregate_productivity_beta: bm[4],
+                },
+            );
+            let fp = rp.marginal_q_brand_capital
+                + rp.brand_value_share_of_firm
+                + rp.brand_capital_risk_premium_bps * 0.01
+                + rp.total_expected_equity_return_bps * 0.01;
+            let fm = rm.marginal_q_brand_capital
+                + rm.brand_value_share_of_firm
+                + rm.brand_capital_risk_premium_bps * 0.01
+                + rm.total_expected_equity_return_bps * 0.01;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

@@ -4855,3 +4855,146 @@ mod gatheral_jaisson_rosenbaum_rough_vol_tests {
         }
     }
 }
+
+/// Configuration for the Egloff–Leippold–Wu (2010) two-factor stochastic variance
+/// swap term structure and optimal dynamic variance swap portfolio allocation model.
+///
+/// Reference: Egloff, D., Leippold, M. & Wu, L. (2010), *"The Term Structure of Variance
+/// Swap Rates and Optimal Variance Swap Investments"*, *JFQA* 45(5), 1279–1310.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EgloffLeippoldWuVarianceSwapTermConfig<T> {
+    /// Instantaneous variance rate $v_t > 0$.
+    pub instantaneous_variance_v: T,
+    /// Stochastic central-tendency long-run variance level $m_t > 0$.
+    pub central_tendency_variance_m: T,
+    /// Fast mean-reversion speed $\kappa_v > 0$ of $v_t$ toward $m_t$.
+    pub fast_reversion_kappa_v: T,
+    /// Slow mean-reversion speed $\kappa_m > 0$ of $m_t$ toward unconditional mean.
+    pub slow_reversion_kappa_m: T,
+    /// Variance swap maturity $\tau > 0$ (years).
+    pub swap_maturity_years: T,
+}
+
+/// Output report for the Egloff–Leippold–Wu (2010) two-factor variance swap engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EgloffLeippoldWuVarianceSwapTermReport<T> {
+    /// Fair two-factor variance swap strike $K_{\text{var}}(t, \tau)$.
+    pub fair_variance_swap_rate: T,
+    /// Loading $B_v(\tau)$ on instantaneous variance factor $v_t$.
+    pub short_variance_factor_loading: T,
+    /// Loading $B_m(\tau)$ on central-tendency variance factor $m_t$.
+    pub central_tendency_factor_loading: T,
+    /// Optimal short-vs-long variance swap straddle hedge ratio.
+    pub optimal_term_spread_allocation: T,
+}
+
+/// Evaluates the Egloff–Leippold–Wu (2010) two-factor variance swap term structure model.
+#[inline]
+pub fn evaluate_egloff_leippold_wu_two_factor_variance_swap_allocation<T: Real>(
+    cfg: &EgloffLeippoldWuVarianceSwapTermConfig<T>,
+) -> EgloffLeippoldWuVarianceSwapTermReport<T> {
+    let v_t = cfg.instantaneous_variance_v.max_val(T::from_f64(0.002));
+    let m_t = cfg.central_tendency_variance_m.max_val(T::from_f64(0.002));
+    let kv = cfg.fast_reversion_kappa_v.max_val(T::from_f64(1.20));
+    let km = cfg.slow_reversion_kappa_m.max_val(T::from_f64(0.10));
+    let tau = cfg.swap_maturity_years.max_val(T::from_f64(0.05));
+
+    let short_variance_factor_loading = (T::one() - (-kv * tau).exp()) / (kv * tau);
+    let slow_loading = (T::one() - (-km * tau).exp()) / (km * tau);
+    let diff_k = (kv - km).max_val(T::from_f64(0.20));
+    let central_tendency_factor_loading =
+        (kv / diff_k) * (slow_loading - short_variance_factor_loading);
+    let theta_inf = T::from_f64(0.042);
+    let fair_variance_swap_rate = short_variance_factor_loading * v_t
+        + central_tendency_factor_loading * m_t
+        + (T::one() - short_variance_factor_loading - central_tendency_factor_loading) * theta_inf;
+    let optimal_term_spread_allocation = -T::from_f64(2.4)
+        * (short_variance_factor_loading * (v_t - m_t)
+            + T::from_f64(0.35) * central_tendency_factor_loading * m_t);
+
+    EgloffLeippoldWuVarianceSwapTermReport {
+        fair_variance_swap_rate,
+        short_variance_factor_loading,
+        central_tendency_factor_loading,
+        optimal_term_spread_allocation,
+    }
+}
+
+#[cfg(test)]
+mod egloff_leippold_wu_varswap_term_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn egloff_leippold_wu_varswap_term_invariants_and_ad() {
+        let base = [0.048_f64, 0.036, 4.5, 0.65, 0.50];
+        let cfg = EgloffLeippoldWuVarianceSwapTermConfig {
+            instantaneous_variance_v: base[0],
+            central_tendency_variance_m: base[1],
+            fast_reversion_kappa_v: base[2],
+            slow_reversion_kappa_m: base[3],
+            swap_maturity_years: base[4],
+        };
+        let r0 = evaluate_egloff_leippold_wu_two_factor_variance_swap_allocation(&cfg);
+        assert!(r0.fair_variance_swap_rate > 0.03);
+        assert!(r0.short_variance_factor_loading > 0.0 && r0.short_variance_factor_loading < 1.0);
+        assert!(r0.central_tendency_factor_loading > 0.0);
+
+        let higher_v = evaluate_egloff_leippold_wu_two_factor_variance_swap_allocation(
+            &EgloffLeippoldWuVarianceSwapTermConfig {
+                instantaneous_variance_v: 0.068,
+                ..cfg
+            },
+        );
+        assert!(higher_v.fair_variance_swap_rate > r0.fair_variance_swap_rate);
+
+        let dual_cfg = EgloffLeippoldWuVarianceSwapTermConfig {
+            instantaneous_variance_v: Dual::<5>::variable(base[0], 0),
+            central_tendency_variance_m: Dual::<5>::variable(base[1], 1),
+            fast_reversion_kappa_v: Dual::<5>::variable(base[2], 2),
+            slow_reversion_kappa_m: Dual::<5>::variable(base[3], 3),
+            swap_maturity_years: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_egloff_leippold_wu_two_factor_variance_swap_allocation(&dual_cfg);
+        let y = rd.fair_variance_swap_rate * Dual::<5>::from_f64(10.0)
+            + rd.short_variance_factor_loading
+            + rd.central_tendency_factor_loading * Dual::<5>::from_f64(1.5)
+            + rd.optimal_term_spread_allocation;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_egloff_leippold_wu_two_factor_variance_swap_allocation(
+                &EgloffLeippoldWuVarianceSwapTermConfig {
+                    instantaneous_variance_v: bp[0],
+                    central_tendency_variance_m: bp[1],
+                    fast_reversion_kappa_v: bp[2],
+                    slow_reversion_kappa_m: bp[3],
+                    swap_maturity_years: bp[4],
+                },
+            );
+            let rm = evaluate_egloff_leippold_wu_two_factor_variance_swap_allocation(
+                &EgloffLeippoldWuVarianceSwapTermConfig {
+                    instantaneous_variance_v: bm[0],
+                    central_tendency_variance_m: bm[1],
+                    fast_reversion_kappa_v: bm[2],
+                    slow_reversion_kappa_m: bm[3],
+                    swap_maturity_years: bm[4],
+                },
+            );
+            let fp = rp.fair_variance_swap_rate * 10.0
+                + rp.short_variance_factor_loading
+                + rp.central_tendency_factor_loading * 1.5
+                + rp.optimal_term_spread_allocation;
+            let fm = rm.fair_variance_swap_rate * 10.0
+                + rm.short_variance_factor_loading
+                + rm.central_tendency_factor_loading * 1.5
+                + rm.optimal_term_spread_allocation;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

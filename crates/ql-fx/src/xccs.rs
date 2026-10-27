@@ -4128,3 +4128,146 @@ mod bakshi_panayotov_carry_predictability_tests {
         }
     }
 }
+
+/// Configuration for the Colacito–Riddiough–Sarno (2020) cross-country business cycle
+/// output-gap factor (GAP) and cyclical currency return model.
+///
+/// Reference: Colacito, R., Riddiough, S. J. & Sarno, L. (2020), *"Business Cycles and
+/// Currency Returns"*, *Journal of Financial Economics* 137(3), 659–678.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColacitoRiddioughSarnoBusinessCycleFxConfig<T> {
+    /// Foreign minus domestic output gap differential $\text{GAP}^*_t - \text{GAP}_t$.
+    pub relative_output_gap_differential: T,
+    /// Nominal short-rate carry differential $i^*_t - i_t$ (bps).
+    pub nominal_carry_differential_bps: T,
+    /// Relative pricing kernel cyclicality wedge $\chi_{\text{SDF}} > 0$.
+    pub sdf_cyclicality_sensitivity: T,
+    /// Real exchange rate PPP valuation deviation $q_t - \bar{q}$.
+    pub real_exchange_rate_misalignment: T,
+    /// Global business cycle dispersion $\sigma_{\text{GAP}} > 0$.
+    pub cross_country_gap_dispersion: T,
+}
+
+/// Output report for the Colacito–Riddiough–Sarno (2020) business cycle FX engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColacitoRiddioughSarnoBusinessCycleFxReport<T> {
+    /// Expected spot exchange rate appreciation component driven by the output gap (bps).
+    pub gap_driven_spot_appreciation_bps: T,
+    /// Pure business-cycle GAP factor risk premium (bps).
+    pub gap_factor_risk_premium_bps: T,
+    /// Combined GAP + Carry expected currency excess return (bps).
+    pub total_cyclical_currency_return_bps: T,
+    /// Implied GAP-sorted portfolio annualized Sharpe ratio.
+    pub gap_strategy_sharpe_ratio: T,
+}
+
+/// Evaluates the Colacito–Riddiough–Sarno (2020) business cycle output-gap FX model.
+#[inline]
+pub fn evaluate_colacito_riddiough_sarno_output_gap_currency_factor<T: Real>(
+    cfg: &ColacitoRiddioughSarnoBusinessCycleFxConfig<T>,
+) -> ColacitoRiddioughSarnoBusinessCycleFxReport<T> {
+    let dgap = cfg.relative_output_gap_differential;
+    let carry_bps = cfg.nominal_carry_differential_bps;
+    let chi = cfg.sdf_cyclicality_sensitivity.max_val(T::from_f64(0.10));
+    let rer_mis = cfg.real_exchange_rate_misalignment;
+    let disp = cfg.cross_country_gap_dispersion.max_val(T::from_f64(0.005));
+
+    let gap_driven_spot_appreciation_bps =
+        T::from_f64(10000.0) * (T::from_f64(0.42) * dgap * chi - T::from_f64(0.18) * rer_mis);
+    let gap_factor_risk_premium_bps =
+        gap_driven_spot_appreciation_bps + T::from_f64(10000.0) * T::from_f64(0.65) * disp * chi;
+    let total_cyclical_currency_return_bps =
+        gap_factor_risk_premium_bps + T::from_f64(0.62) * carry_bps;
+    let portfolio_vol_bps =
+        T::from_f64(740.0) * (T::one() + T::from_f64(8.5) * disp + T::from_f64(0.12) * chi);
+    let gap_strategy_sharpe_ratio = total_cyclical_currency_return_bps / portfolio_vol_bps;
+
+    ColacitoRiddioughSarnoBusinessCycleFxReport {
+        gap_driven_spot_appreciation_bps,
+        gap_factor_risk_premium_bps,
+        total_cyclical_currency_return_bps,
+        gap_strategy_sharpe_ratio,
+    }
+}
+
+#[cfg(test)]
+mod colacito_riddiough_sarno_business_cycle_fx_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn colacito_riddiough_sarno_business_cycle_fx_invariants_and_ad() {
+        let base = [0.024_f64, 180.0, 1.15, -0.04, 0.018];
+        let cfg = ColacitoRiddioughSarnoBusinessCycleFxConfig {
+            relative_output_gap_differential: base[0],
+            nominal_carry_differential_bps: base[1],
+            sdf_cyclicality_sensitivity: base[2],
+            real_exchange_rate_misalignment: base[3],
+            cross_country_gap_dispersion: base[4],
+        };
+        let r0 = evaluate_colacito_riddiough_sarno_output_gap_currency_factor(&cfg);
+        assert!(r0.gap_driven_spot_appreciation_bps > 0.0);
+        assert!(r0.gap_factor_risk_premium_bps > 0.0);
+        assert!(r0.gap_strategy_sharpe_ratio > 0.0);
+
+        let stronger_boom = evaluate_colacito_riddiough_sarno_output_gap_currency_factor(
+            &ColacitoRiddioughSarnoBusinessCycleFxConfig {
+                relative_output_gap_differential: 0.045,
+                ..cfg
+            },
+        );
+        assert!(
+            stronger_boom.total_cyclical_currency_return_bps
+                > r0.total_cyclical_currency_return_bps
+        );
+
+        let dual_cfg = ColacitoRiddioughSarnoBusinessCycleFxConfig {
+            relative_output_gap_differential: Dual::<5>::variable(base[0], 0),
+            nominal_carry_differential_bps: Dual::<5>::variable(base[1], 1),
+            sdf_cyclicality_sensitivity: Dual::<5>::variable(base[2], 2),
+            real_exchange_rate_misalignment: Dual::<5>::variable(base[3], 3),
+            cross_country_gap_dispersion: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_colacito_riddiough_sarno_output_gap_currency_factor(&dual_cfg);
+        let y = rd.gap_driven_spot_appreciation_bps * Dual::<5>::from_f64(0.01)
+            + rd.gap_factor_risk_premium_bps * Dual::<5>::from_f64(0.01)
+            + rd.total_cyclical_currency_return_bps * Dual::<5>::from_f64(0.01)
+            + rd.gap_strategy_sharpe_ratio;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_colacito_riddiough_sarno_output_gap_currency_factor(
+                &ColacitoRiddioughSarnoBusinessCycleFxConfig {
+                    relative_output_gap_differential: bp[0],
+                    nominal_carry_differential_bps: bp[1],
+                    sdf_cyclicality_sensitivity: bp[2],
+                    real_exchange_rate_misalignment: bp[3],
+                    cross_country_gap_dispersion: bp[4],
+                },
+            );
+            let rm = evaluate_colacito_riddiough_sarno_output_gap_currency_factor(
+                &ColacitoRiddioughSarnoBusinessCycleFxConfig {
+                    relative_output_gap_differential: bm[0],
+                    nominal_carry_differential_bps: bm[1],
+                    sdf_cyclicality_sensitivity: bm[2],
+                    real_exchange_rate_misalignment: bm[3],
+                    cross_country_gap_dispersion: bm[4],
+                },
+            );
+            let fp = rp.gap_driven_spot_appreciation_bps * 0.01
+                + rp.gap_factor_risk_premium_bps * 0.01
+                + rp.total_cyclical_currency_return_bps * 0.01
+                + rp.gap_strategy_sharpe_ratio;
+            let fm = rm.gap_driven_spot_appreciation_bps * 0.01
+                + rm.gap_factor_risk_premium_bps * 0.01
+                + rm.total_cyclical_currency_return_bps * 0.01
+                + rm.gap_strategy_sharpe_ratio;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

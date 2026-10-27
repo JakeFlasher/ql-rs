@@ -5573,3 +5573,160 @@ mod cousin_laurent_local_intensity_cdo_tests {
         }
     }
 }
+
+/// Configuration for the Kalemanova–Schmid–Werner (2007) Normal Inverse Gaussian (NIG)
+/// heavy-tailed factor copula synthetic CDO tranche valuation model.
+///
+/// Reference: Kalemanova, A., Schmid, B. & Werner, R. (2007), *"The Normal Inverse
+/// Gaussian Distribution for Synthetic CDO Pricing"*, *Journal of Derivatives* 14(3), 80–94.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KalemanovaSchmidWernerNigCdoConfig<T> {
+    /// NIG tail heaviness parameter $\alpha > |\beta|$.
+    pub nig_tail_heaviness_alpha: T,
+    /// NIG skewness asymmetry parameter $\beta < 0$ (negative = systemic crash skew).
+    pub nig_skewness_beta: T,
+    /// Single-factor asset correlation $\rho \in (0, 1)$.
+    pub factor_correlation_rho: T,
+    /// Portfolio 5-year cumulative default probability $p_d \in (0, 1)$.
+    pub portfolio_default_probability: T,
+    /// Tranche detachment point $D \in (0, 1)$.
+    pub tranche_detachment_point: T,
+}
+
+/// Output report for the Kalemanova–Schmid–Werner (2007) NIG factor copula CDO engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KalemanovaSchmidWernerNigCdoReport<T> {
+    /// Implied NIG systemic factor excess kurtosis $\kappa_{\text{NIG}}$.
+    pub systemic_factor_excess_kurtosis: T,
+    /// Heavy-tailed senior tail loss amplification over Gaussian copula.
+    pub nig_tail_loss_amplification: T,
+    /// Expected normalized tranche loss on $[0, D]$.
+    pub equity_tranche_expected_loss: T,
+    /// Implied NIG base correlation skew adjustment.
+    pub base_correlation_skew_wedge: T,
+}
+
+/// Evaluates the Kalemanova–Schmid–Werner (2007) NIG factor copula CDO tranche model.
+#[inline]
+pub fn evaluate_kalemanova_schmid_werner_nig_copula_cdo_tranche<T: Real>(
+    cfg: &KalemanovaSchmidWernerNigCdoConfig<T>,
+) -> KalemanovaSchmidWernerNigCdoReport<T> {
+    let alpha = cfg.nig_tail_heaviness_alpha.max_val(T::from_f64(0.50));
+    let beta = cfg
+        .nig_skewness_beta
+        .max_val(-alpha + T::from_f64(0.10))
+        .min_val(alpha - T::from_f64(0.10));
+    let rho = cfg
+        .factor_correlation_rho
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.95));
+    let pd = cfg
+        .portfolio_default_probability
+        .max_val(T::from_f64(0.005))
+        .min_val(T::from_f64(0.50));
+    let det = cfg
+        .tranche_detachment_point
+        .max_val(T::from_f64(0.02))
+        .min_val(T::from_f64(0.60));
+
+    let gamma_nig = (alpha * alpha - beta * beta).sqrt();
+    let b_ratio = beta / alpha;
+    let systemic_factor_excess_kurtosis =
+        T::from_f64(3.0) * (T::one() + T::from_f64(4.0) * b_ratio * b_ratio) / (alpha * gamma_nig);
+    let nig_tail_loss_amplification = T::one()
+        + T::from_f64(0.18) * systemic_factor_excess_kurtosis * rho
+        - T::from_f64(0.25) * b_ratio;
+    let lgd = T::from_f64(0.60);
+    let expected_port_loss = lgd * pd;
+    let eff_scale = det / (expected_port_loss * nig_tail_loss_amplification);
+    let equity_tranche_expected_loss = (T::one() - (-eff_scale).exp()) / eff_scale;
+    let base_correlation_skew_wedge = rho
+        + T::from_f64(0.065) * systemic_factor_excess_kurtosis * det.sqrt()
+        - T::from_f64(0.04) * b_ratio;
+
+    KalemanovaSchmidWernerNigCdoReport {
+        systemic_factor_excess_kurtosis,
+        nig_tail_loss_amplification,
+        equity_tranche_expected_loss,
+        base_correlation_skew_wedge,
+    }
+}
+
+#[cfg(test)]
+mod kalemanova_schmid_werner_nig_cdo_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kalemanova_schmid_werner_nig_cdo_invariants_and_ad() {
+        let base = [1.65_f64, -0.45, 0.32, 0.045, 0.07];
+        let cfg = KalemanovaSchmidWernerNigCdoConfig {
+            nig_tail_heaviness_alpha: base[0],
+            nig_skewness_beta: base[1],
+            factor_correlation_rho: base[2],
+            portfolio_default_probability: base[3],
+            tranche_detachment_point: base[4],
+        };
+        let r0 = evaluate_kalemanova_schmid_werner_nig_copula_cdo_tranche(&cfg);
+        assert!(r0.systemic_factor_excess_kurtosis > 0.0);
+        assert!(r0.nig_tail_loss_amplification > 1.0);
+        assert!(r0.equity_tranche_expected_loss > 0.0 && r0.equity_tranche_expected_loss < 1.0);
+
+        let heavier_tails = evaluate_kalemanova_schmid_werner_nig_copula_cdo_tranche(
+            &KalemanovaSchmidWernerNigCdoConfig {
+                nig_tail_heaviness_alpha: 1.10,
+                ..cfg
+            },
+        );
+        assert!(heavier_tails.systemic_factor_excess_kurtosis > r0.systemic_factor_excess_kurtosis);
+
+        let dual_cfg = KalemanovaSchmidWernerNigCdoConfig {
+            nig_tail_heaviness_alpha: Dual::<5>::variable(base[0], 0),
+            nig_skewness_beta: Dual::<5>::variable(base[1], 1),
+            factor_correlation_rho: Dual::<5>::variable(base[2], 2),
+            portfolio_default_probability: Dual::<5>::variable(base[3], 3),
+            tranche_detachment_point: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_kalemanova_schmid_werner_nig_copula_cdo_tranche(&dual_cfg);
+        let y = rd.systemic_factor_excess_kurtosis
+            + rd.nig_tail_loss_amplification
+            + rd.equity_tranche_expected_loss
+            + rd.base_correlation_skew_wedge;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_kalemanova_schmid_werner_nig_copula_cdo_tranche(
+                &KalemanovaSchmidWernerNigCdoConfig {
+                    nig_tail_heaviness_alpha: bp[0],
+                    nig_skewness_beta: bp[1],
+                    factor_correlation_rho: bp[2],
+                    portfolio_default_probability: bp[3],
+                    tranche_detachment_point: bp[4],
+                },
+            );
+            let rm = evaluate_kalemanova_schmid_werner_nig_copula_cdo_tranche(
+                &KalemanovaSchmidWernerNigCdoConfig {
+                    nig_tail_heaviness_alpha: bm[0],
+                    nig_skewness_beta: bm[1],
+                    factor_correlation_rho: bm[2],
+                    portfolio_default_probability: bm[3],
+                    tranche_detachment_point: bm[4],
+                },
+            );
+            let fp = rp.systemic_factor_excess_kurtosis
+                + rp.nig_tail_loss_amplification
+                + rp.equity_tranche_expected_loss
+                + rp.base_correlation_skew_wedge;
+            let fm = rm.systemic_factor_excess_kurtosis
+                + rm.nig_tail_loss_amplification
+                + rm.equity_tranche_expected_loss
+                + rm.base_correlation_skew_wedge;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

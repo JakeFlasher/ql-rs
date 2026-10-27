@@ -8385,3 +8385,155 @@ mod cesari_aquilina_filipovic_american_cva_tests {
         }
     }
 }
+
+/// Configuration for the Cherubini (2005) Contingent Credit Default Swap (CCDS)
+/// and Fréchet–Hoeffding copula wrong-way-risk CVA static replication model.
+///
+/// Reference: Cherubini, U. (2005), *"Counterparty Valuation Adjustment and Contingent
+/// Credit Default Swaps"*, *Risk* / *Credit Derivatives*.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CherubiniContingentCdsCopulaCvaConfig<T> {
+    /// Standalone swaption / underlying derivative value $V_0 > 0$.
+    pub underlying_swaption_value: T,
+    /// Counterparty survival probability $Q(\tau > T) \in (0, 1)$.
+    pub counterparty_survival_prob: T,
+    /// Credit-exposure copula dependence parameter $\theta_{\text{cop}} \in (-1, 1)$.
+    pub credit_exposure_copula_dependence: T,
+    /// Counterparty loss given default $\text{LGD}_C \in (0, 1)$.
+    pub counterparty_lgd: T,
+    /// CCDS protection seller correlation basis haircut (bps).
+    pub ccds_seller_basis_bps: T,
+}
+
+/// Output report for the Cherubini (2005) Contingent CDS copula CVA engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CherubiniContingentCdsCopulaCvaReport<T> {
+    /// Independence-baseline CVA charge (bps of notional).
+    pub independence_cva_bps: T,
+    /// Fréchet–Hoeffding upper-bound wrong-way-risk CVA charge (bps).
+    pub comonotonic_upper_cva_bps: T,
+    /// Copula-interpolated CCDS replication premium (bps).
+    pub copula_ccds_fair_premium_bps: T,
+    /// Residual unhedged CCDS basis CVA slippage (bps).
+    pub residual_ccds_basis_slippage_bps: T,
+}
+
+/// Evaluates the Cherubini (2005) Contingent CDS copula CVA replication model.
+#[inline]
+pub fn evaluate_cherubini_contingent_cds_copula_cva_replication<T: Real>(
+    cfg: &CherubiniContingentCdsCopulaCvaConfig<T>,
+) -> CherubiniContingentCdsCopulaCvaReport<T> {
+    let v0 = cfg.underlying_swaption_value.max_val(T::from_f64(0.005));
+    let surv = cfg
+        .counterparty_survival_prob
+        .max_val(T::from_f64(0.10))
+        .min_val(T::from_f64(0.995));
+    let dep = cfg
+        .credit_exposure_copula_dependence
+        .max_val(T::from_f64(-0.95))
+        .min_val(T::from_f64(0.95));
+    let lgd = cfg
+        .counterparty_lgd
+        .max_val(T::from_f64(0.10))
+        .min_val(T::from_f64(0.95));
+    let seller_basis = cfg.ccds_seller_basis_bps.max_val(T::from_f64(0.5));
+
+    let pd = T::one() - surv;
+    let independence_cva_bps = T::from_f64(10000.0) * lgd * pd * v0;
+    let upper_bound = (pd * v0).sqrt();
+    let comonotonic_upper_cva_bps = T::from_f64(10000.0)
+        * lgd
+        * (pd * v0 + T::from_f64(0.65) * (upper_bound - pd * v0).max_val(T::from_f64(0.001)));
+    let wwr_weight = T::from_f64(0.5) * (T::one() + dep);
+    let copula_ccds_fair_premium_bps = (T::one() - wwr_weight) * independence_cva_bps
+        + wwr_weight * comonotonic_upper_cva_bps
+        + T::from_f64(0.25) * seller_basis;
+    let residual_ccds_basis_slippage_bps = seller_basis
+        * (T::one() + T::from_f64(0.45) * dep.abs())
+        + T::from_f64(0.04) * copula_ccds_fair_premium_bps;
+
+    CherubiniContingentCdsCopulaCvaReport {
+        independence_cva_bps,
+        comonotonic_upper_cva_bps,
+        copula_ccds_fair_premium_bps,
+        residual_ccds_basis_slippage_bps,
+    }
+}
+
+#[cfg(test)]
+mod cherubini_contingent_cds_cva_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn cherubini_contingent_cds_cva_invariants_and_ad() {
+        let base = [0.045_f64, 0.88, 0.42, 0.60, 12.0];
+        let cfg = CherubiniContingentCdsCopulaCvaConfig {
+            underlying_swaption_value: base[0],
+            counterparty_survival_prob: base[1],
+            credit_exposure_copula_dependence: base[2],
+            counterparty_lgd: base[3],
+            ccds_seller_basis_bps: base[4],
+        };
+        let r0 = evaluate_cherubini_contingent_cds_copula_cva_replication(&cfg);
+        assert!(r0.comonotonic_upper_cva_bps > r0.independence_cva_bps);
+        assert!(r0.copula_ccds_fair_premium_bps > r0.independence_cva_bps);
+
+        let higher_wwr = evaluate_cherubini_contingent_cds_copula_cva_replication(
+            &CherubiniContingentCdsCopulaCvaConfig {
+                credit_exposure_copula_dependence: 0.78,
+                ..cfg
+            },
+        );
+        assert!(higher_wwr.copula_ccds_fair_premium_bps > r0.copula_ccds_fair_premium_bps);
+
+        let dual_cfg = CherubiniContingentCdsCopulaCvaConfig {
+            underlying_swaption_value: Dual::<5>::variable(base[0], 0),
+            counterparty_survival_prob: Dual::<5>::variable(base[1], 1),
+            credit_exposure_copula_dependence: Dual::<5>::variable(base[2], 2),
+            counterparty_lgd: Dual::<5>::variable(base[3], 3),
+            ccds_seller_basis_bps: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_cherubini_contingent_cds_copula_cva_replication(&dual_cfg);
+        let y = rd.independence_cva_bps
+            + rd.comonotonic_upper_cva_bps
+            + rd.copula_ccds_fair_premium_bps
+            + rd.residual_ccds_basis_slippage_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_cherubini_contingent_cds_copula_cva_replication(
+                &CherubiniContingentCdsCopulaCvaConfig {
+                    underlying_swaption_value: bp[0],
+                    counterparty_survival_prob: bp[1],
+                    credit_exposure_copula_dependence: bp[2],
+                    counterparty_lgd: bp[3],
+                    ccds_seller_basis_bps: bp[4],
+                },
+            );
+            let rm = evaluate_cherubini_contingent_cds_copula_cva_replication(
+                &CherubiniContingentCdsCopulaCvaConfig {
+                    underlying_swaption_value: bm[0],
+                    counterparty_survival_prob: bm[1],
+                    credit_exposure_copula_dependence: bm[2],
+                    counterparty_lgd: bm[3],
+                    ccds_seller_basis_bps: bm[4],
+                },
+            );
+            let fp = rp.independence_cva_bps
+                + rp.comonotonic_upper_cva_bps
+                + rp.copula_ccds_fair_premium_bps
+                + rp.residual_ccds_basis_slippage_bps;
+            let fm = rm.independence_cva_bps
+                + rm.comonotonic_upper_cva_bps
+                + rm.copula_ccds_fair_premium_bps
+                + rm.residual_ccds_basis_slippage_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

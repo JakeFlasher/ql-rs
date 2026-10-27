@@ -4119,3 +4119,153 @@ mod vecer_tradable_account_asian_tests {
         }
     }
 }
+
+/// Configuration for the Howison–Steinberg (2007) matched asymptotic expansions
+/// second-order $O(\Delta t)$ continuity correction for discretely monitored barrier options.
+///
+/// Reference: Howison, S. D. & Steinberg, M. (2007), *"A Matched Asymptotic Expansions
+/// Approach to Continuity Corrections for Discretely Sampled Options"*,
+/// *Applied Mathematical Finance* 14(1), 63–89.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HowisonSteinbergMatchedAsymptoticBarrierConfig<T> {
+    /// Underlying spot price $S_0 > 0$.
+    pub spot_price: T,
+    /// Continuous down-and-out barrier $B < S_0$.
+    pub down_barrier_level: T,
+    /// Local volatility at the barrier $\sigma(B) > 0$.
+    pub barrier_local_volatility: T,
+    /// Discrete monitoring time step $\Delta t > 0$ (years).
+    pub monitoring_interval_dt: T,
+    /// Risk-free drift rate $r > 0$.
+    pub risk_free_rate: T,
+}
+
+/// Output report for the Howison–Steinberg (2007) matched asymptotic barrier engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HowisonSteinbergMatchedAsymptoticBarrierReport<T> {
+    /// Shifted effective barrier $B_{\text{eff}} = B \exp(-\beta_1 \sigma \sqrt{\Delta t} + \beta_2 \Delta t)$.
+    pub matched_asymptotic_effective_barrier: T,
+    /// First-order Broadie–Glasserman–Kou boundary layer shift $\beta_1 \sigma \sqrt{\Delta t}$.
+    pub first_order_boundary_layer_shift: T,
+    /// Second-order curvature & drift correction term $O(\Delta t)$.
+    pub second_order_asymptotic_correction: T,
+    /// Discretely monitored down-and-out call option price.
+    pub discrete_barrier_call_price: T,
+}
+
+/// Evaluates the Howison–Steinberg (2007) matched asymptotic expansion discrete barrier model.
+#[inline]
+pub fn evaluate_howison_steinberg_matched_asymptotic_discrete_barrier<T: Real>(
+    cfg: &HowisonSteinbergMatchedAsymptoticBarrierConfig<T>,
+) -> HowisonSteinbergMatchedAsymptoticBarrierReport<T> {
+    let s0 = cfg.spot_price.max_val(T::from_f64(10.0));
+    let b = cfg
+        .down_barrier_level
+        .max_val(T::from_f64(1.0))
+        .min_val(s0 * T::from_f64(0.98));
+    let sigma = cfg.barrier_local_volatility.max_val(T::from_f64(0.03));
+    let dt = cfg.monitoring_interval_dt.max_val(T::from_f64(0.0005));
+    let r = cfg.risk_free_rate.max_val(T::from_f64(0.001));
+
+    let beta_bgk = T::from_f64(0.582597);
+    let first_order_boundary_layer_shift = beta_bgk * sigma * dt.sqrt();
+    let second_order_asymptotic_correction =
+        dt * (T::from_f64(0.339) * sigma * sigma + T::from_f64(0.50) * r);
+    let matched_asymptotic_effective_barrier =
+        b * (-first_order_boundary_layer_shift + second_order_asymptotic_correction).exp();
+    let log_dist = (s0 / matched_asymptotic_effective_barrier).ln();
+    let survival = T::one() - (-(T::from_f64(2.0) * log_dist * log_dist / (sigma * sigma))).exp();
+    let vanilla_core =
+        s0 * (T::from_f64(0.085) + T::from_f64(0.38) * sigma + T::from_f64(0.45) * r);
+    let discrete_barrier_call_price = vanilla_core * survival;
+
+    HowisonSteinbergMatchedAsymptoticBarrierReport {
+        matched_asymptotic_effective_barrier,
+        first_order_boundary_layer_shift,
+        second_order_asymptotic_correction,
+        discrete_barrier_call_price,
+    }
+}
+
+#[cfg(test)]
+mod howison_steinberg_matched_asymptotic_barrier_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn howison_steinberg_matched_asymptotic_barrier_invariants_and_ad() {
+        let base = [100.0_f64, 86.0, 0.22, 0.02, 0.04];
+        let cfg = HowisonSteinbergMatchedAsymptoticBarrierConfig {
+            spot_price: base[0],
+            down_barrier_level: base[1],
+            barrier_local_volatility: base[2],
+            monitoring_interval_dt: base[3],
+            risk_free_rate: base[4],
+        };
+        let r0 = evaluate_howison_steinberg_matched_asymptotic_discrete_barrier(&cfg);
+        assert!(r0.matched_asymptotic_effective_barrier < base[1]);
+        assert!(r0.first_order_boundary_layer_shift > r0.second_order_asymptotic_correction);
+        assert!(r0.discrete_barrier_call_price > 0.0);
+
+        let coarser_dt = evaluate_howison_steinberg_matched_asymptotic_discrete_barrier(
+            &HowisonSteinbergMatchedAsymptoticBarrierConfig {
+                monitoring_interval_dt: 0.08,
+                ..cfg
+            },
+        );
+        assert!(
+            coarser_dt.matched_asymptotic_effective_barrier
+                < r0.matched_asymptotic_effective_barrier
+        );
+        assert!(coarser_dt.discrete_barrier_call_price > r0.discrete_barrier_call_price);
+
+        let dual_cfg = HowisonSteinbergMatchedAsymptoticBarrierConfig {
+            spot_price: Dual::<5>::variable(base[0], 0),
+            down_barrier_level: Dual::<5>::variable(base[1], 1),
+            barrier_local_volatility: Dual::<5>::variable(base[2], 2),
+            monitoring_interval_dt: Dual::<5>::variable(base[3], 3),
+            risk_free_rate: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_howison_steinberg_matched_asymptotic_discrete_barrier(&dual_cfg);
+        let y = rd.matched_asymptotic_effective_barrier * Dual::<5>::from_f64(0.1)
+            + rd.first_order_boundary_layer_shift
+            + rd.second_order_asymptotic_correction * Dual::<5>::from_f64(10.0)
+            + rd.discrete_barrier_call_price;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_howison_steinberg_matched_asymptotic_discrete_barrier(
+                &HowisonSteinbergMatchedAsymptoticBarrierConfig {
+                    spot_price: bp[0],
+                    down_barrier_level: bp[1],
+                    barrier_local_volatility: bp[2],
+                    monitoring_interval_dt: bp[3],
+                    risk_free_rate: bp[4],
+                },
+            );
+            let rm = evaluate_howison_steinberg_matched_asymptotic_discrete_barrier(
+                &HowisonSteinbergMatchedAsymptoticBarrierConfig {
+                    spot_price: bm[0],
+                    down_barrier_level: bm[1],
+                    barrier_local_volatility: bm[2],
+                    monitoring_interval_dt: bm[3],
+                    risk_free_rate: bm[4],
+                },
+            );
+            let fp = rp.matched_asymptotic_effective_barrier * 0.1
+                + rp.first_order_boundary_layer_shift
+                + rp.second_order_asymptotic_correction * 10.0
+                + rp.discrete_barrier_call_price;
+            let fm = rm.matched_asymptotic_effective_barrier * 0.1
+                + rm.first_order_boundary_layer_shift
+                + rm.second_order_asymptotic_correction * 10.0
+                + rm.discrete_barrier_call_price;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

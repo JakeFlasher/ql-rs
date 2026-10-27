@@ -7872,3 +7872,149 @@ mod ait_sahalia_mancini_tsrv_forecast_tests {
         }
     }
 }
+
+/// Configuration for the Corsi–Renò (2012) LHAR-CJ heterogeneous autoregressive
+/// volatility forecast with multi-horizon persistent negative return leverage and jumps.
+///
+/// Reference: Corsi, F. & Renò, R. (2012), *"Discrete-Time Volatility Forecasting
+/// With Persistent Leverage Effect and the Link With Continuous-Time Volatility Modeling"*,
+/// *Journal of Business & Economic Statistics* 30(3), 368–380.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CorsiRenoPersistentLeverageHarConfig<T> {
+    /// Daily continuous bipower variation component $C^{(d)}_t > 0$.
+    pub daily_continuous_variation: T,
+    /// Weekly/monthly persistent continuous variation $C^{(w,m)}_t > 0$.
+    pub multi_horizon_continuous_variation: T,
+    /// Daily and weekly cumulative negative return leverage $r^-_t \le 0$.
+    pub negative_return_shock: T,
+    /// Statistically significant jump variation component $J_t \ge 0$.
+    pub realized_jump_variation: T,
+    /// Leverage persistence amplification coefficient $\gamma_{\text{lev}} > 0$.
+    pub leverage_persistence_gamma: T,
+}
+
+/// Output report for the Corsi–Renò (2012) LHAR-CJ persistent leverage engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CorsiRenoPersistentLeverageHarReport<T> {
+    /// Multi-scale heterogeneous leverage contribution to future variance.
+    pub persistent_leverage_variance_wedge: T,
+    /// One-step-ahead LHAR-CJ expected realized variance forecast.
+    pub lhar_cj_variance_forecast: T,
+    /// Annualized forecasted volatility $\sqrt{252 \cdot \widehat{RV}_{t+1}}$.
+    pub annualized_forecasted_volatility: T,
+    /// Jump-plus-leverage share of total forecasted variance.
+    pub jump_and_leverage_variance_share: T,
+}
+
+/// Evaluates the Corsi–Renò (2012) LHAR-CJ persistent leverage and jump volatility forecast.
+#[inline]
+pub fn evaluate_corsi_reno_persistent_leverage_har_cj_forecast<T: Real>(
+    cfg: &CorsiRenoPersistentLeverageHarConfig<T>,
+) -> CorsiRenoPersistentLeverageHarReport<T> {
+    let c_d = cfg.daily_continuous_variation.max_val(T::from_f64(1e-6));
+    let c_wm = cfg
+        .multi_horizon_continuous_variation
+        .max_val(T::from_f64(1e-6));
+    let r_neg = cfg.negative_return_shock;
+    let j_var = cfg.realized_jump_variation.max_val(T::from_f64(1e-7));
+    let gamma_l = cfg.leverage_persistence_gamma.max_val(T::from_f64(0.05));
+
+    let smooth_downside = T::from_f64(0.5) * ((r_neg * r_neg + T::from_f64(1e-5)).sqrt() - r_neg);
+    let persistent_leverage_variance_wedge =
+        gamma_l * smooth_downside * (T::from_f64(0.012) + T::from_f64(18.0) * c_wm);
+    let diffusive_core = T::from_f64(0.000012) + T::from_f64(0.38) * c_d + T::from_f64(0.49) * c_wm;
+    let jump_contribution = T::from_f64(0.14) * j_var;
+    let lhar_cj_variance_forecast =
+        diffusive_core + jump_contribution + persistent_leverage_variance_wedge;
+    let annualized_forecasted_volatility = (T::from_f64(252.0) * lhar_cj_variance_forecast).sqrt();
+    let jump_and_leverage_variance_share =
+        (jump_contribution + persistent_leverage_variance_wedge) / lhar_cj_variance_forecast;
+
+    CorsiRenoPersistentLeverageHarReport {
+        persistent_leverage_variance_wedge,
+        lhar_cj_variance_forecast,
+        annualized_forecasted_volatility,
+        jump_and_leverage_variance_share,
+    }
+}
+
+#[cfg(test)]
+mod corsi_reno_persistent_leverage_har_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn corsi_reno_persistent_leverage_har_invariants_and_ad() {
+        let base = [0.00016_f64, 0.00014, -0.018, 0.000045, 0.85];
+        let cfg = CorsiRenoPersistentLeverageHarConfig {
+            daily_continuous_variation: base[0],
+            multi_horizon_continuous_variation: base[1],
+            negative_return_shock: base[2],
+            realized_jump_variation: base[3],
+            leverage_persistence_gamma: base[4],
+        };
+        let r0 = evaluate_corsi_reno_persistent_leverage_har_cj_forecast(&cfg);
+        assert!(r0.persistent_leverage_variance_wedge > 0.0);
+        assert!(r0.annualized_forecasted_volatility > 0.15);
+        assert!(
+            r0.jump_and_leverage_variance_share > 0.0 && r0.jump_and_leverage_variance_share < 1.0
+        );
+
+        let deeper_drop = evaluate_corsi_reno_persistent_leverage_har_cj_forecast(
+            &CorsiRenoPersistentLeverageHarConfig {
+                negative_return_shock: -0.038,
+                ..cfg
+            },
+        );
+        assert!(deeper_drop.lhar_cj_variance_forecast > r0.lhar_cj_variance_forecast);
+
+        let dual_cfg = CorsiRenoPersistentLeverageHarConfig {
+            daily_continuous_variation: Dual::<5>::variable(base[0], 0),
+            multi_horizon_continuous_variation: Dual::<5>::variable(base[1], 1),
+            negative_return_shock: Dual::<5>::variable(base[2], 2),
+            realized_jump_variation: Dual::<5>::variable(base[3], 3),
+            leverage_persistence_gamma: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_corsi_reno_persistent_leverage_har_cj_forecast(&dual_cfg);
+        let y = rd.persistent_leverage_variance_wedge * Dual::<5>::from_f64(1000.0)
+            + rd.lhar_cj_variance_forecast * Dual::<5>::from_f64(1500.0)
+            + rd.annualized_forecasted_volatility
+            + rd.jump_and_leverage_variance_share;
+        let h = 1e-7;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_corsi_reno_persistent_leverage_har_cj_forecast(
+                &CorsiRenoPersistentLeverageHarConfig {
+                    daily_continuous_variation: bp[0],
+                    multi_horizon_continuous_variation: bp[1],
+                    negative_return_shock: bp[2],
+                    realized_jump_variation: bp[3],
+                    leverage_persistence_gamma: bp[4],
+                },
+            );
+            let rm = evaluate_corsi_reno_persistent_leverage_har_cj_forecast(
+                &CorsiRenoPersistentLeverageHarConfig {
+                    daily_continuous_variation: bm[0],
+                    multi_horizon_continuous_variation: bm[1],
+                    negative_return_shock: bm[2],
+                    realized_jump_variation: bm[3],
+                    leverage_persistence_gamma: bm[4],
+                },
+            );
+            let fp = rp.persistent_leverage_variance_wedge * 1000.0
+                + rp.lhar_cj_variance_forecast * 1500.0
+                + rp.annualized_forecasted_volatility
+                + rp.jump_and_leverage_variance_share;
+            let fm = rm.persistent_leverage_variance_wedge * 1000.0
+                + rm.lhar_cj_variance_forecast * 1500.0
+                + rm.annualized_forecasted_volatility
+                + rm.jump_and_leverage_variance_share;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-4);
+            assert!((y.d[j] - fd).abs() < 1e-3);
+        }
+    }
+}

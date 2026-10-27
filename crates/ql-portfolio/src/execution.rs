@@ -6808,3 +6808,148 @@ mod brogaard_hendershott_riordan_hft_discovery_tests {
         }
     }
 }
+
+/// Configuration for the Foucault–Kadan–Kandel (2005) dynamic limit order book
+/// waiting-cost, patient/impatient trader mix, and book resiliency model.
+///
+/// Reference: Foucault, T., Kadan, O. & Kandel, E. (2005), *"Limit Order Book as a
+/// Market for Liquidity"*, *Review of Financial Studies* 18(4), 1171–1217.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FoucaultKadanKandelDynamicLobResiliencyConfig<T> {
+    /// Order arrival rate $\lambda > 0$ (orders per second).
+    pub order_arrival_rate_lambda: T,
+    /// Proportion of patient traders $\theta_{\text{pat}} \in (0, 1)$.
+    pub patient_trader_proportion: T,
+    /// Waiting cost per unit time $\delta_w > 0$ (bps per second).
+    pub waiting_cost_rate_bps: T,
+    /// Minimum price tick size $\Delta_{\text{tick}} > 0$ (bps).
+    pub minimum_tick_size_bps: T,
+    /// Current bid-ask spread in ticks $j_t \ge 1$.
+    pub current_spread_in_ticks: T,
+}
+
+/// Output report for the Foucault–Kadan–Kandel (2005) dynamic LOB resiliency engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FoucaultKadanKandelDynamicLobResiliencyReport<T> {
+    /// Equilibrium limit-order aggressiveness (spread improvement in ticks).
+    pub equilibrium_spread_improvement_ticks: T,
+    /// Expected time to next spread-narrowing limit order arrival (seconds).
+    pub expected_recovery_time_seconds: T,
+    /// Limit order book resiliency rate $R_{\text{LOB}} > 0$ ($\text{s}^{-1}$).
+    pub book_resiliency_rate: T,
+    /// Equilibrium stationary inside bid-ask spread (bps).
+    pub stationary_inside_spread_bps: T,
+}
+
+/// Evaluates the Foucault–Kadan–Kandel (2005) dynamic limit order book resiliency model.
+#[inline]
+pub fn evaluate_foucault_kadan_kandel_dynamic_lob_resiliency<T: Real>(
+    cfg: &FoucaultKadanKandelDynamicLobResiliencyConfig<T>,
+) -> FoucaultKadanKandelDynamicLobResiliencyReport<T> {
+    let lambda = cfg.order_arrival_rate_lambda.max_val(T::from_f64(0.10));
+    let pat = cfg
+        .patient_trader_proportion
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.95));
+    let wait_cost = cfg.waiting_cost_rate_bps.max_val(T::from_f64(0.01));
+    let tick = cfg.minimum_tick_size_bps.max_val(T::from_f64(0.10));
+    let spread_ticks = cfg.current_spread_in_ticks.max_val(T::from_f64(1.0));
+
+    let patience_ratio =
+        lambda * tick * pat / (wait_cost + T::from_f64(0.25) * lambda * tick * (T::one() - pat));
+    let equilibrium_spread_improvement_ticks =
+        spread_ticks * (T::one() / (T::one() + T::from_f64(0.45) * patience_ratio));
+    let book_resiliency_rate =
+        lambda * pat * (T::one() + T::from_f64(0.18) * equilibrium_spread_improvement_ticks);
+    let expected_recovery_time_seconds =
+        (spread_ticks / book_resiliency_rate) * (T::one() + T::from_f64(0.12) * wait_cost / tick);
+    let stationary_inside_spread_bps = tick
+        * (T::one() + T::from_f64(1.6) * (T::one() - pat) * (wait_cost / (lambda * tick)).sqrt());
+
+    FoucaultKadanKandelDynamicLobResiliencyReport {
+        equilibrium_spread_improvement_ticks,
+        expected_recovery_time_seconds,
+        book_resiliency_rate,
+        stationary_inside_spread_bps,
+    }
+}
+
+#[cfg(test)]
+mod foucault_kadan_kandel_lob_resiliency_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn foucault_kadan_kandel_lob_resiliency_invariants_and_ad() {
+        let base = [4.5_f64, 0.62, 0.85, 1.5, 3.0];
+        let cfg = FoucaultKadanKandelDynamicLobResiliencyConfig {
+            order_arrival_rate_lambda: base[0],
+            patient_trader_proportion: base[1],
+            waiting_cost_rate_bps: base[2],
+            minimum_tick_size_bps: base[3],
+            current_spread_in_ticks: base[4],
+        };
+        let r0 = evaluate_foucault_kadan_kandel_dynamic_lob_resiliency(&cfg);
+        assert!(r0.book_resiliency_rate > 0.0);
+        assert!(r0.expected_recovery_time_seconds > 0.0);
+        assert!(r0.stationary_inside_spread_bps > base[3]);
+
+        let faster_arrival = evaluate_foucault_kadan_kandel_dynamic_lob_resiliency(
+            &FoucaultKadanKandelDynamicLobResiliencyConfig {
+                order_arrival_rate_lambda: 7.5,
+                ..cfg
+            },
+        );
+        assert!(faster_arrival.book_resiliency_rate > r0.book_resiliency_rate);
+        assert!(faster_arrival.stationary_inside_spread_bps < r0.stationary_inside_spread_bps);
+
+        let dual_cfg = FoucaultKadanKandelDynamicLobResiliencyConfig {
+            order_arrival_rate_lambda: Dual::<5>::variable(base[0], 0),
+            patient_trader_proportion: Dual::<5>::variable(base[1], 1),
+            waiting_cost_rate_bps: Dual::<5>::variable(base[2], 2),
+            minimum_tick_size_bps: Dual::<5>::variable(base[3], 3),
+            current_spread_in_ticks: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_foucault_kadan_kandel_dynamic_lob_resiliency(&dual_cfg);
+        let y = rd.equilibrium_spread_improvement_ticks
+            + rd.expected_recovery_time_seconds
+            + rd.book_resiliency_rate
+            + rd.stationary_inside_spread_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_foucault_kadan_kandel_dynamic_lob_resiliency(
+                &FoucaultKadanKandelDynamicLobResiliencyConfig {
+                    order_arrival_rate_lambda: bp[0],
+                    patient_trader_proportion: bp[1],
+                    waiting_cost_rate_bps: bp[2],
+                    minimum_tick_size_bps: bp[3],
+                    current_spread_in_ticks: bp[4],
+                },
+            );
+            let rm = evaluate_foucault_kadan_kandel_dynamic_lob_resiliency(
+                &FoucaultKadanKandelDynamicLobResiliencyConfig {
+                    order_arrival_rate_lambda: bm[0],
+                    patient_trader_proportion: bm[1],
+                    waiting_cost_rate_bps: bm[2],
+                    minimum_tick_size_bps: bm[3],
+                    current_spread_in_ticks: bm[4],
+                },
+            );
+            let fp = rp.equilibrium_spread_improvement_ticks
+                + rp.expected_recovery_time_seconds
+                + rp.book_resiliency_rate
+                + rp.stationary_inside_spread_bps;
+            let fm = rm.equilibrium_spread_improvement_ticks
+                + rm.expected_recovery_time_seconds
+                + rm.book_resiliency_rate
+                + rm.stationary_inside_spread_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

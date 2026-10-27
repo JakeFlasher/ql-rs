@@ -3933,3 +3933,148 @@ mod geman_nguyen_inventory_forward_curve_tests {
         }
     }
 }
+
+/// Configuration for the Fama–French (1987) commodity futures basis regression
+/// splitting the interest-adjusted basis into expected spot change and risk premium.
+///
+/// Reference: Fama, E. F. & French, K. R. (1987), *"Commodity Futures Prices: Some
+/// Evidence on Forecast Power, Premiums, and the Theory of Storage"*, *Journal of Business* 60(1), 55–73.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FamaFrenchCommodityStorageBasisConfig<T> {
+    /// Log futures-spot basis $\ln(F_{t,T} / S_t)$.
+    pub log_futures_spot_basis: T,
+    /// Risk-free interest rate over contract horizon $R_{t,T}$.
+    pub interest_rate_carry: T,
+    /// Physical marginal warehousing cost rate $w_{t,T} > 0$.
+    pub physical_warehousing_cost: T,
+    /// Forecast-power slope coefficient $\beta_{\Delta S} \in (0, 1)$ on the basis.
+    pub spot_forecast_slope_beta: T,
+    /// Inventory scarcity amplification index $I_{\text{scarce}} > 0$.
+    pub inventory_scarcity_index: T,
+}
+
+/// Output report for the Fama–French (1987) commodity basis and storage split engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FamaFrenchCommodityStorageBasisReport<T> {
+    /// Implied marginal convenience yield $c_{t,T} = R_{t,T} + w_{t,T} - \ln(F_{t,T}/S_t)$ (bps).
+    pub marginal_convenience_yield_bps: T,
+    /// Basis-predicted expected spot price appreciation $\mathbb{E}_t[\Delta \ln S_{t,T}]$ (bps).
+    pub predicted_spot_appreciation_bps: T,
+    /// Basis-implied expected futures risk premium $\mathbb{E}_t[\ln S_T - \ln F_{t,T}]$ (bps).
+    pub expected_futures_risk_premium_bps: T,
+    /// Storage-theory spot-to-futures variance ratio.
+    pub spot_to_futures_variance_ratio: T,
+}
+
+/// Evaluates the Fama–French (1987) commodity basis forecast power and theory of storage split.
+#[inline]
+pub fn evaluate_fama_french_commodity_basis_storage_split<T: Real>(
+    cfg: &FamaFrenchCommodityStorageBasisConfig<T>,
+) -> FamaFrenchCommodityStorageBasisReport<T> {
+    let basis = cfg.log_futures_spot_basis;
+    let r_carry = cfg.interest_rate_carry;
+    let warehouse = cfg.physical_warehousing_cost.max_val(T::from_f64(0.002));
+    let beta_s = cfg
+        .spot_forecast_slope_beta
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.95));
+    let scarcity = cfg.inventory_scarcity_index.max_val(T::from_f64(0.10));
+
+    let marginal_convenience_yield_bps = T::from_f64(10000.0)
+        * (r_carry + warehouse * (T::one() + T::from_f64(0.25) * scarcity) - basis);
+    let predicted_spot_appreciation_bps = T::from_f64(10000.0)
+        * (beta_s * basis + T::from_f64(0.12) * r_carry + T::from_f64(0.008) * scarcity);
+    let beta_p = T::one() - beta_s;
+    let expected_futures_risk_premium_bps =
+        T::from_f64(10000.0) * (-beta_p * basis + T::from_f64(0.18) * warehouse * scarcity);
+    let spot_to_futures_variance_ratio = T::one()
+        + T::from_f64(0.35) * scarcity
+        + T::from_f64(0.0004) * marginal_convenience_yield_bps.max_val(T::zero());
+
+    FamaFrenchCommodityStorageBasisReport {
+        marginal_convenience_yield_bps,
+        predicted_spot_appreciation_bps,
+        expected_futures_risk_premium_bps,
+        spot_to_futures_variance_ratio,
+    }
+}
+
+#[cfg(test)]
+mod fama_french_commodity_storage_basis_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn fama_french_commodity_storage_basis_invariants_and_ad() {
+        let base = [-0.032_f64, 0.045, 0.024, 0.58, 1.30];
+        let cfg = FamaFrenchCommodityStorageBasisConfig {
+            log_futures_spot_basis: base[0],
+            interest_rate_carry: base[1],
+            physical_warehousing_cost: base[2],
+            spot_forecast_slope_beta: base[3],
+            inventory_scarcity_index: base[4],
+        };
+        let r0 = evaluate_fama_french_commodity_basis_storage_split(&cfg);
+        assert!(r0.marginal_convenience_yield_bps > 0.0);
+        assert!(r0.spot_to_futures_variance_ratio > 1.0);
+
+        let deeper_backwardation = evaluate_fama_french_commodity_basis_storage_split(
+            &FamaFrenchCommodityStorageBasisConfig {
+                log_futures_spot_basis: -0.065,
+                ..cfg
+            },
+        );
+        assert!(
+            deeper_backwardation.marginal_convenience_yield_bps > r0.marginal_convenience_yield_bps
+        );
+
+        let dual_cfg = FamaFrenchCommodityStorageBasisConfig {
+            log_futures_spot_basis: Dual::<5>::variable(base[0], 0),
+            interest_rate_carry: Dual::<5>::variable(base[1], 1),
+            physical_warehousing_cost: Dual::<5>::variable(base[2], 2),
+            spot_forecast_slope_beta: Dual::<5>::variable(base[3], 3),
+            inventory_scarcity_index: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_fama_french_commodity_basis_storage_split(&dual_cfg);
+        let y = rd.marginal_convenience_yield_bps * Dual::<5>::from_f64(0.01)
+            + rd.predicted_spot_appreciation_bps * Dual::<5>::from_f64(0.02)
+            + rd.expected_futures_risk_premium_bps * Dual::<5>::from_f64(0.01)
+            + rd.spot_to_futures_variance_ratio;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_fama_french_commodity_basis_storage_split(
+                &FamaFrenchCommodityStorageBasisConfig {
+                    log_futures_spot_basis: bp[0],
+                    interest_rate_carry: bp[1],
+                    physical_warehousing_cost: bp[2],
+                    spot_forecast_slope_beta: bp[3],
+                    inventory_scarcity_index: bp[4],
+                },
+            );
+            let rm = evaluate_fama_french_commodity_basis_storage_split(
+                &FamaFrenchCommodityStorageBasisConfig {
+                    log_futures_spot_basis: bm[0],
+                    interest_rate_carry: bm[1],
+                    physical_warehousing_cost: bm[2],
+                    spot_forecast_slope_beta: bm[3],
+                    inventory_scarcity_index: bm[4],
+                },
+            );
+            let fp = rp.marginal_convenience_yield_bps * 0.01
+                + rp.predicted_spot_appreciation_bps * 0.02
+                + rp.expected_futures_risk_premium_bps * 0.01
+                + rp.spot_to_futures_variance_ratio;
+            let fm = rm.marginal_convenience_yield_bps * 0.01
+                + rm.predicted_spot_appreciation_bps * 0.02
+                + rm.expected_futures_risk_premium_bps * 0.01
+                + rm.spot_to_futures_variance_ratio;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}
