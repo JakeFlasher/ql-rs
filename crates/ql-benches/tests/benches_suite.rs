@@ -7,7 +7,7 @@ fn benchmarks_verify_parity_and_optional_sota_speedups() {
     // parity paths during normal `cargo test`; timing gates are inherently
     // host-dependent and opt in through QL_RUN_TIMING_GATES=1.
     let rows = run_all_benchmark_suites_with_config(1, 3);
-    assert_eq!(rows.len(), 120);
+    assert_eq!(rows.len(), 121);
     for row in &rows {
         assert!(!row.id.is_empty());
         assert!(!row.description.is_empty());
@@ -778,5 +778,15 @@ fn suite120_workload_is_registered() {
         "120_smith_taylor_policy_rule_term_structure_narayanan_lim_zero_coupon_call_provision_cao_yu_zhong_option_implied_cds_spread_little_pant_discrete_dividend_varswap_pde_pykhtin_zhu_mpor_threshold_exposure_cva_alexander_venkatramanan_compound_exchange_spread_campa_chang_target_zone_credibility_option_he_keirstead_rebholz_double_lookback_barrier_kusuoka_spectral_law_invariant_coherent_risk_glosten_harris_asymmetric_spread_decomposition_jacod_podolskij_vetter_noisy_quadratic_variation_veronesi_bayesian_regime_learning_sdf"
     );
     let row = ql_benches::benchmark_smith_taylor_policy_rule_term_structure_narayanan_lim_zero_coupon_call_provision_cao_yu_zhong_option_implied_cds_spread_little_pant_discrete_dividend_varswap_pde_pykhtin_zhu_mpor_threshold_exposure_cva_alexander_venkatramanan_compound_exchange_spread_campa_chang_target_zone_credibility_option_he_keirstead_rebholz_double_lookback_barrier_kusuoka_spectral_law_invariant_coherent_risk_glosten_harris_asymmetric_spread_decomposition_jacod_podolskij_vetter_noisy_quadratic_variation_veronesi_bayesian_regime_learning_sdf(1);
+    assert!(row.parity_ok && row.max_abs_diff < 1e-3);
+}
+
+#[test]
+fn suite121_workload_is_registered() {
+    assert_eq!(
+        ql_benches::ALL_SUITES[120],
+        "121_jarrow_protter_liquidity_supply_term_structure_boudoukh_richardson_smith_whitelaw_mbs_convexity_density_glasserman_suchintabandid_correlation_copula_cdo_tranche_gobet_miri_asymptotic_time_dependent_heston_smile_capponi_frei_dynamic_collateral_optimization_xva_kaldor_working_storage_curve_convenience_yield_kouri_balance_of_payments_portfolio_exchange_rate_detemple_kitapbayev_american_step_double_barrier_detemple_zapatero_habit_formation_portfolio_hedging_stoll_dealer_inventory_holding_cost_spread_gloter_jacod_diffusions_with_measurement_errors_kogan_real_investment_irreversibility_production_sdf"
+    );
+    let row = ql_benches::benchmark_jarrow_protter_liquidity_supply_term_structure_boudoukh_richardson_smith_whitelaw_mbs_convexity_density_glasserman_suchintabandid_correlation_copula_cdo_tranche_gobet_miri_asymptotic_time_dependent_heston_smile_capponi_frei_dynamic_collateral_optimization_xva_kaldor_working_storage_curve_convenience_yield_kouri_balance_of_payments_portfolio_exchange_rate_detemple_kitapbayev_american_step_double_barrier_detemple_zapatero_habit_formation_portfolio_hedging_stoll_dealer_inventory_holding_cost_spread_gloter_jacod_diffusions_with_measurement_errors_kogan_real_investment_irreversibility_production_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }

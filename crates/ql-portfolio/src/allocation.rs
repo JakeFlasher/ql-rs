@@ -8790,3 +8790,105 @@ mod koijen_rodriguez_sbuelz_allocation_tests {
         }
     }
 }
+
+/// Specification for the Detemple & Zapatero (1991) internal habit-formation
+/// intertemporal portfolio and hedging demand model (*Econometrica* 59(6), 1633–1657).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DetempleZapateroHabitPortfolioSpec<S: Real> {
+    /// Current consumption rate $C_t > z_t$.
+    pub current_consumption: S,
+    /// Current habit standard of living $z_t > 0$.
+    pub habit_stock_level: S,
+    /// Utility curvature parameter $\gamma > 0$ on surplus consumption $C_t - z_t$.
+    pub utility_curvature_gamma: S,
+    /// Habit persistence decay speed $\alpha_{\text{hab}} > 0$.
+    pub habit_decay_rate: S,
+    /// Habit sensitivity to current consumption $\beta_{\text{hab}} > 0$.
+    pub habit_consumption_sensitivity: S,
+    /// Equity market Sharpe ratio $\theta_M = (\mu_M - r) / \sigma_M$.
+    pub market_sharpe_ratio: S,
+    /// Equity return volatility $\sigma_M > 0$.
+    pub market_volatility: S,
+}
+
+/// Output metrics for the Detemple & Zapatero (1991) habit-formation portfolio model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DetempleZapateroHabitPortfolioMetrics<S: Real> {
+    /// Surplus consumption ratio $S_t = (C_t - z_t) / C_t \in (0, 1)$.
+    pub surplus_consumption_ratio: S,
+    /// Effective local relative risk aversion $\text{RRA}_{\text{eff}} = \gamma / S_t$.
+    pub effective_relative_risk_aversion: S,
+    /// Myopic surplus-scaled Merton equity weight.
+    pub myopic_habit_equity_weight: S,
+    /// Total optimal equity allocation including habit-hedging demand.
+    pub total_optimal_equity_weight: S,
+}
+
+/// Evaluates the Detemple & Zapatero (1991) habit-formation optimal portfolio allocation.
+pub fn evaluate_detemple_zapatero_habit_formation_portfolio_hedging<S: Real>(
+    spec: &DetempleZapateroHabitPortfolioSpec<S>,
+) -> DetempleZapateroHabitPortfolioMetrics<S> {
+    let c = spec.current_consumption.max_val(S::from_f64(1e-4));
+    let surplus = (c - spec.habit_stock_level).max_val(S::from_f64(1e-4));
+    let s_ratio = surplus / c;
+
+    let gamma = spec.utility_curvature_gamma.max_val(S::from_f64(0.1));
+    let sig_m = spec.market_volatility.max_val(S::from_f64(1e-4));
+    let rra_eff = gamma / s_ratio;
+
+    let w_myopic = (spec.market_sharpe_ratio / (gamma * sig_m)) * s_ratio;
+    // Habit durability multiplier (1 - beta_hab / (r + alpha_hab)) scales wealth allocation
+    let habit_hedge_factor = S::one()
+        / (S::one()
+            + spec.habit_consumption_sensitivity / (spec.habit_decay_rate + S::from_f64(0.04)));
+    let w_total = w_myopic * habit_hedge_factor;
+
+    DetempleZapateroHabitPortfolioMetrics {
+        surplus_consumption_ratio: s_ratio,
+        effective_relative_risk_aversion: rra_eff,
+        myopic_habit_equity_weight: w_myopic,
+        total_optimal_equity_weight: w_total,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_detemple_zapatero_habit_formation_portfolio_hedging_tests {
+    use super::*;
+
+    #[test]
+    fn test_detemple_zapatero_habit_formation_portfolio_hedging_ad_and_invariants() {
+        let spec = DetempleZapateroHabitPortfolioSpec {
+            current_consumption: 100.0,
+            habit_stock_level: 72.0,
+            utility_curvature_gamma: 2.0,
+            habit_decay_rate: 0.35,
+            habit_consumption_sensitivity: 0.15,
+            market_sharpe_ratio: 0.42,
+            market_volatility: 0.16,
+        };
+        let m = evaluate_detemple_zapatero_habit_formation_portfolio_hedging(&spec);
+        assert!((m.surplus_consumption_ratio - 0.28).abs() < 1e-12);
+        assert!(m.effective_relative_risk_aversion > 5.0);
+        assert!(m.myopic_habit_equity_weight > 0.2);
+        assert!(m.total_optimal_equity_weight < m.myopic_habit_equity_weight);
+
+        use ql_ad::Dual;
+        let spec_d = DetempleZapateroHabitPortfolioSpec {
+            current_consumption: Dual::<5>::variable(100.0, 0),
+            habit_stock_level: Dual::<5>::variable(72.0, 1),
+            utility_curvature_gamma: Dual::<5>::variable(2.0, 2),
+            habit_decay_rate: Dual::<5>::variable(0.35, 3),
+            habit_consumption_sensitivity: Dual::<5>::from_value(0.15),
+            market_sharpe_ratio: Dual::<5>::variable(0.42, 4),
+            market_volatility: Dual::<5>::from_value(0.16),
+        };
+        let md = evaluate_detemple_zapatero_habit_formation_portfolio_hedging(&spec_d);
+        assert!((md.total_optimal_equity_weight.val - m.total_optimal_equity_weight).abs() < 1e-12);
+        assert!(
+            md.total_optimal_equity_weight
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

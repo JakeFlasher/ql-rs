@@ -5343,3 +5343,99 @@ mod evaluate_bahaj_reis_central_bank_swap_line_cip_ceiling_tests {
         );
     }
 }
+
+/// Specification for the Kouri (1976) balance-of-payments and portfolio-balance
+/// exchange rate determination model (*Scandinavian Journal of Economics* 78(2), 280–304).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KouriBalanceOfPaymentsFxSpec<S: Real> {
+    /// Net foreign asset stock $F_t > 0$.
+    pub net_foreign_asset_stock: S,
+    /// Domestic monetary base / domestic bond stock $M_t > 0$.
+    pub domestic_monetary_stock: S,
+    /// Desired foreign portfolio share $\alpha_F(r_d - r_f) \in (0, 1)$.
+    pub desired_foreign_portfolio_share: S,
+    /// Trade-balance Marshall–Lerner exchange-rate elasticity $\eta_{\text{tb}} > 0$.
+    pub trade_balance_elasticity: S,
+    /// Autonomous current-account surplus shock $B_0$.
+    pub current_account_shock: S,
+}
+
+/// Output metrics for the Kouri (1976) balance-of-payments exchange rate model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KouriBalanceOfPaymentsFxMetrics<S: Real> {
+    /// Short-run asset-market clearing exchange rate $E_{\text{SR}} = \frac{\alpha_F}{1 - \alpha_F} \frac{M_t}{F_t}$.
+    pub short_run_portfolio_exchange_rate: S,
+    /// Long-run stationary current-account exchange rate $E_{\text{LR}}$.
+    pub long_run_stationary_exchange_rate: S,
+    /// Current-account accumulation speed $\dot{F}_t$ toward stationary equilibrium.
+    pub net_foreign_asset_accumulation_rate: S,
+    /// Short-run exchange rate overshooting gap vs long-run equilibrium (%).
+    pub exchange_rate_overshooting_pct: S,
+}
+
+/// Evaluates the Kouri (1976) balance-of-payments portfolio exchange-rate dynamics.
+pub fn evaluate_kouri_balance_of_payments_portfolio_exchange_rate<S: Real>(
+    spec: &KouriBalanceOfPaymentsFxSpec<S>,
+) -> KouriBalanceOfPaymentsFxMetrics<S> {
+    let f_stock = spec.net_foreign_asset_stock.max_val(S::from_f64(1e-4));
+    let m_stock = spec.domestic_monetary_stock.max_val(S::from_f64(1e-4));
+    let alpha = spec
+        .desired_foreign_portfolio_share
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let eta = spec.trade_balance_elasticity.max_val(S::from_f64(0.05));
+
+    // Short-run asset equilibrium: E_SR * F = (alpha / (1 - alpha)) * M
+    let e_sr = (alpha / (S::one() - alpha)) * (m_stock / f_stock);
+    let e_lr = e_sr * (-spec.current_account_shock / eta).exp();
+    let f_dot = spec.current_account_shock + eta * (e_sr / e_lr).ln();
+    let overshoot_pct = ((e_sr - e_lr) / e_lr) * S::from_f64(100.0);
+
+    KouriBalanceOfPaymentsFxMetrics {
+        short_run_portfolio_exchange_rate: e_sr,
+        long_run_stationary_exchange_rate: e_lr,
+        net_foreign_asset_accumulation_rate: f_dot,
+        exchange_rate_overshooting_pct: overshoot_pct,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_kouri_balance_of_payments_portfolio_exchange_rate_tests {
+    use super::*;
+
+    #[test]
+    fn test_kouri_balance_of_payments_portfolio_exchange_rate_ad_and_invariants() {
+        let spec = KouriBalanceOfPaymentsFxSpec {
+            net_foreign_asset_stock: 85.0,
+            domestic_monetary_stock: 190.0,
+            desired_foreign_portfolio_share: 0.35,
+            trade_balance_elasticity: 0.65,
+            current_account_shock: 0.04,
+        };
+        let m = evaluate_kouri_balance_of_payments_portfolio_exchange_rate(&spec);
+        assert!(m.short_run_portfolio_exchange_rate > 1.0);
+        assert!(m.long_run_stationary_exchange_rate < m.short_run_portfolio_exchange_rate);
+        assert!(m.net_foreign_asset_accumulation_rate > 0.0);
+        assert!(m.exchange_rate_overshooting_pct > 2.0);
+
+        use ql_ad::Dual;
+        let spec_d = KouriBalanceOfPaymentsFxSpec {
+            net_foreign_asset_stock: Dual::<5>::variable(85.0, 0),
+            domestic_monetary_stock: Dual::<5>::variable(190.0, 1),
+            desired_foreign_portfolio_share: Dual::<5>::variable(0.35, 2),
+            trade_balance_elasticity: Dual::<5>::variable(0.65, 3),
+            current_account_shock: Dual::<5>::variable(0.04, 4),
+        };
+        let md = evaluate_kouri_balance_of_payments_portfolio_exchange_rate(&spec_d);
+        assert!(
+            (md.short_run_portfolio_exchange_rate.val - m.short_run_portfolio_exchange_rate).abs()
+                < 1e-12
+        );
+        assert!(
+            md.long_run_stationary_exchange_rate
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

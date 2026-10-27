@@ -5192,3 +5192,99 @@ mod evaluate_miltersen_schwartz_convenience_futures_option_tests {
         );
     }
 }
+
+/// Specification for the Kaldor (1939) & Working (1949) price-of-storage curve
+/// and inventory-scarcity convenience yield model (*REStud* 7(1), 1–27; *AER* 39(6), 1254–1262).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KaldorWorkingStorageCurveSpec<S: Real> {
+    /// Spot commodity price $S_0 > 0$.
+    pub spot_price: S,
+    /// Normalized aggregate inventory-to-consumption ratio $I_t / I^* > 0$.
+    pub normalized_inventory_ratio: S,
+    /// Physical warehouse cost rate $c_{\text{store}} > 0$ (annualized).
+    pub physical_storage_cost_rate: S,
+    /// Convenience yield scarcity asymptote $\psi_{\text{scarcity}} > 0$.
+    pub scarcity_convenience_scale: S,
+    /// Working curve steepness exponent $\alpha_{\text{work}} > 0$.
+    pub working_curve_steepness: S,
+    /// Risk-free interest rate $r > 0$.
+    pub risk_free_rate: S,
+    /// Futures maturity $T > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Output metrics for the Kaldor (1939) & Working (1949) storage curve model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KaldorWorkingStorageCurveMetrics<S: Real> {
+    /// Kaldor marginal convenience yield $y(I_t) = \psi_{\text{scarcity}} e^{-\alpha_{\text{work}} I_t / I^*}$.
+    pub marginal_convenience_yield: S,
+    /// Working net price of storage $r + c_{\text{store}} - y(I_t)$ (annualized).
+    pub working_net_storage_rate: S,
+    /// Equilibrium commodity futures price $F(0, T) = S_0 \exp((r + c_{\text{store}} - y(I_t)) T)$.
+    pub equilibrium_futures_price: S,
+    /// Futures-spot basis percentage $(F(0, T) - S_0) / S_0$ (%).
+    pub futures_basis_pct: S,
+}
+
+/// Evaluates the Kaldor (1939) & Working (1949) storage supply curve and convenience yield.
+pub fn evaluate_kaldor_working_storage_curve_convenience_yield<S: Real>(
+    spec: &KaldorWorkingStorageCurveSpec<S>,
+) -> KaldorWorkingStorageCurveMetrics<S> {
+    let s0 = spec.spot_price.max_val(S::from_f64(1e-4));
+    let inv = spec.normalized_inventory_ratio.max_val(S::from_f64(0.05));
+    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
+
+    let conv_yield = spec.scarcity_convenience_scale * (-spec.working_curve_steepness * inv).exp();
+    let net_storage = spec.risk_free_rate + spec.physical_storage_cost_rate - conv_yield;
+    let fut_price = s0 * (net_storage * t).exp();
+    let basis_pct = ((fut_price - s0) / s0) * S::from_f64(100.0);
+
+    KaldorWorkingStorageCurveMetrics {
+        marginal_convenience_yield: conv_yield,
+        working_net_storage_rate: net_storage,
+        equilibrium_futures_price: fut_price,
+        futures_basis_pct: basis_pct,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_kaldor_working_storage_curve_convenience_yield_tests {
+    use super::*;
+
+    #[test]
+    fn test_kaldor_working_storage_curve_convenience_yield_ad_and_invariants() {
+        let spec = KaldorWorkingStorageCurveSpec {
+            spot_price: 78.0,
+            normalized_inventory_ratio: 0.65,
+            physical_storage_cost_rate: 0.035,
+            scarcity_convenience_scale: 0.28,
+            working_curve_steepness: 1.5,
+            risk_free_rate: 0.04,
+            maturity_years: 1.0,
+        };
+        let m = evaluate_kaldor_working_storage_curve_convenience_yield(&spec);
+        assert!(m.marginal_convenience_yield > 0.08);
+        assert!(m.working_net_storage_rate < 0.0);
+        assert!(m.equilibrium_futures_price < spec.spot_price);
+        assert!(m.futures_basis_pct < 0.0);
+
+        use ql_ad::Dual;
+        let spec_d = KaldorWorkingStorageCurveSpec {
+            spot_price: Dual::<5>::variable(78.0, 0),
+            normalized_inventory_ratio: Dual::<5>::variable(0.65, 1),
+            physical_storage_cost_rate: Dual::<5>::variable(0.035, 2),
+            scarcity_convenience_scale: Dual::<5>::variable(0.28, 3),
+            working_curve_steepness: Dual::<5>::variable(1.5, 4),
+            risk_free_rate: Dual::<5>::from_value(0.04),
+            maturity_years: Dual::<5>::from_value(1.0),
+        };
+        let md = evaluate_kaldor_working_storage_curve_convenience_yield(&spec_d);
+        assert!((md.equilibrium_futures_price.val - m.equilibrium_futures_price).abs() < 1e-12);
+        assert!(
+            md.equilibrium_futures_price
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

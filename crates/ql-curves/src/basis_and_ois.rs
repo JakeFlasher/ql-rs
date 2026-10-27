@@ -5906,3 +5906,102 @@ mod evaluate_dubecq_monfort_renne_roussellet_quadratic_interbank_basis_tests {
         assert!(md.term_ibor_ois_spread_bps.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Specification for the Çetin, Jarrow & Protter (2004) / Jarrow & Protter (2005)
+/// liquidity supply curve and block-trade yield-curve impact model (*Econometrica* 72(4), 1161–1183).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JarrowProtterLiquidityCurveSpec<S: Real> {
+    /// Frictionless mid-market zero-coupon yield $y_0(\tau)$ at maturity $\tau$.
+    pub frictionless_zero_yield: S,
+    /// Net dealer block-trade bond order size $x_{\text{order}}$ (positive = buyer-initiated).
+    pub block_order_size: S,
+    /// Linear supply-curve price impact slope $\alpha_{\text{liq}} > 0$.
+    pub linear_supply_slope: S,
+    /// Convexity / quadratic supply-curve curvature $\beta_{\text{liq}} \ge 0$.
+    pub quadratic_supply_curvature: S,
+    /// Cross-maturity resiliency decay rate $\kappa_{\text{res}} > 0$.
+    pub maturity_resiliency_decay: S,
+    /// Bond maturity $\tau > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Output metrics for the Jarrow & Protter (2005) liquidity supply term-structure model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JarrowProtterLiquidityCurveMetrics<S: Real> {
+    /// Frictionless zero-coupon bond price $P(t, T, 0) = e^{-y_0 \tau}$.
+    pub frictionless_bond_price: S,
+    /// Execution bond price along the supply curve $P(t, T, x) = P(t, T, 0)\exp(-\Lambda(\tau, x))$.
+    pub execution_supply_bond_price: S,
+    /// Round-trip quadratic liquidity cost in price units $\frac{1}{2} \frac{\partial P}{\partial x} x^2$.
+    pub quadratic_liquidity_cost: S,
+    /// Liquidity-adjusted execution yield concession (bps).
+    pub execution_yield_impact_bps: S,
+}
+
+/// Evaluates the Jarrow & Protter (2005) / Çetin–Jarrow–Protter (2004) supply-curve yield impact.
+pub fn evaluate_jarrow_protter_liquidity_supply_term_structure<S: Real>(
+    spec: &JarrowProtterLiquidityCurveSpec<S>,
+) -> JarrowProtterLiquidityCurveMetrics<S> {
+    let tau = spec.maturity_years.max_val(S::from_f64(1e-4));
+    let p_mid = (-spec.frictionless_zero_yield * tau).exp();
+
+    // Duration-scaled supply elasticity: longer maturities have higher price sensitivity
+    let k_tau = (spec.maturity_resiliency_decay * tau).max_val(S::from_f64(1e-5));
+    let duration_factor =
+        (S::one() - (-k_tau).exp()) / spec.maturity_resiliency_decay.max_val(S::from_f64(1e-4));
+
+    let x = spec.block_order_size;
+    let log_markup = duration_factor
+        * (spec.linear_supply_slope * x
+            + spec.quadratic_supply_curvature * x * x * S::from_f64(0.5));
+    let p_exec = p_mid * log_markup.exp();
+
+    let quad_cost = p_mid * duration_factor * spec.linear_supply_slope * x * x * S::from_f64(0.5);
+    let yield_impact = -(log_markup / tau);
+
+    JarrowProtterLiquidityCurveMetrics {
+        frictionless_bond_price: p_mid,
+        execution_supply_bond_price: p_exec,
+        quadratic_liquidity_cost: quad_cost,
+        execution_yield_impact_bps: yield_impact * S::from_f64(10_000.0),
+    }
+}
+
+#[cfg(test)]
+mod evaluate_jarrow_protter_liquidity_supply_term_structure_tests {
+    use super::*;
+
+    #[test]
+    fn test_jarrow_protter_liquidity_supply_term_structure_ad_and_invariants() {
+        let spec = JarrowProtterLiquidityCurveSpec {
+            frictionless_zero_yield: 0.042,
+            block_order_size: 2.5,
+            linear_supply_slope: 0.0018,
+            quadratic_supply_curvature: 0.0004,
+            maturity_resiliency_decay: 0.25,
+            maturity_years: 5.0,
+        };
+        let m = evaluate_jarrow_protter_liquidity_supply_term_structure(&spec);
+        assert!(m.execution_supply_bond_price > m.frictionless_bond_price);
+        assert!(m.quadratic_liquidity_cost > 0.005);
+        assert!(m.execution_yield_impact_bps < -5.0);
+
+        use ql_ad::Dual;
+        let spec_d = JarrowProtterLiquidityCurveSpec {
+            frictionless_zero_yield: Dual::<5>::variable(0.042, 0),
+            block_order_size: Dual::<5>::variable(2.5, 1),
+            linear_supply_slope: Dual::<5>::variable(0.0018, 2),
+            quadratic_supply_curvature: Dual::<5>::variable(0.0004, 3),
+            maturity_resiliency_decay: Dual::<5>::variable(0.25, 4),
+            maturity_years: Dual::<5>::from_value(5.0),
+        };
+        let md = evaluate_jarrow_protter_liquidity_supply_term_structure(&spec_d);
+        assert!((md.execution_supply_bond_price.val - m.execution_supply_bond_price).abs() < 1e-12);
+        assert!(
+            md.execution_supply_bond_price
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

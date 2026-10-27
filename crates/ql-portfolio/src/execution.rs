@@ -8615,3 +8615,92 @@ mod evaluate_glosten_harris_asymmetric_spread_decomposition_tests {
         );
     }
 }
+
+/// Specification for the Stoll (1978) dealer supply of immediacy and inventory
+/// holding-cost spread model (*Journal of Finance* 33(4), 1133–1151).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StollDealerInventorySpreadSpec<S: Real> {
+    /// Dealer relative risk aversion $z_{\text{dealer}} > 0$.
+    pub dealer_risk_aversion: S,
+    /// Dealer initial liquid wealth $W_0 > 0$.
+    pub dealer_initial_wealth: S,
+    /// Stock return variance over holding horizon $\sigma_i^2 \tau > 0$.
+    pub holding_period_return_variance: S,
+    /// Transaction dollar size $Q_i > 0$.
+    pub transaction_dollar_size: S,
+    /// Current dealer dollar inventory imbalance $I_0$.
+    pub current_dollar_inventory: S,
+    /// Adverse-selection / order-processing fixed cost ratio $c_{\text{fixed}} \ge 0$.
+    pub adverse_order_cost_ratio: S,
+}
+
+/// Output metrics for the Stoll (1978) dealer inventory holding-cost spread model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StollDealerInventorySpreadMetrics<S: Real> {
+    /// Proportional round-trip holding-cost spread $\frac{z_{\text{dealer}}}{W_0} \sigma_i^2 \tau |Q_i|$ (bps).
+    pub inventory_holding_spread_bps: S,
+    /// Mid-quote inventory shading adjustment $-\frac{z_{\text{dealer}}}{W_0} \sigma_i^2 \tau I_0$ (bps).
+    pub inventory_midquote_shading_bps: S,
+    /// Total Stoll proportional bid-ask spread including adverse/order costs (bps).
+    pub total_stoll_proportional_spread_bps: S,
+    /// Dealerreservation ask markup above true value (bps).
+    pub dealer_ask_markup_bps: S,
+}
+
+/// Evaluates the Stoll (1978) dealer inventory holding-cost and immediacy spread model.
+pub fn evaluate_stoll_dealer_inventory_holding_cost_spread<S: Real>(
+    spec: &StollDealerInventorySpreadSpec<S>,
+) -> StollDealerInventorySpreadMetrics<S> {
+    let w0 = spec.dealer_initial_wealth.max_val(S::from_f64(1e-4));
+    let q = spec.transaction_dollar_size.max_val(S::from_f64(1e-4));
+    let bps = S::from_f64(10_000.0);
+
+    // Stoll (1978) Eq. (13): proportional holding cost = (z / W_0) * sigma_i^2 * Q_i
+    let risk_coeff = (spec.dealer_risk_aversion / w0) * spec.holding_period_return_variance;
+    let hold_spread = risk_coeff * q;
+    let mid_shading = -risk_coeff * spec.current_dollar_inventory;
+    let tot_spread = hold_spread + spec.adverse_order_cost_ratio;
+    let ask_markup = tot_spread * S::from_f64(0.5) - mid_shading;
+
+    StollDealerInventorySpreadMetrics {
+        inventory_holding_spread_bps: hold_spread * bps,
+        inventory_midquote_shading_bps: mid_shading * bps,
+        total_stoll_proportional_spread_bps: tot_spread * bps,
+        dealer_ask_markup_bps: ask_markup * bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_stoll_dealer_inventory_holding_cost_spread_tests {
+    use super::*;
+
+    #[test]
+    fn test_stoll_dealer_inventory_holding_cost_spread_ad_and_invariants() {
+        let spec = StollDealerInventorySpreadSpec {
+            dealer_risk_aversion: 3.5,
+            dealer_initial_wealth: 50.0,
+            holding_period_return_variance: 0.008,
+            transaction_dollar_size: 4.0,
+            current_dollar_inventory: 2.5,
+            adverse_order_cost_ratio: 0.0012,
+        };
+        let m = evaluate_stoll_dealer_inventory_holding_cost_spread(&spec);
+        assert!(m.inventory_holding_spread_bps > 15.0);
+        assert!(m.inventory_midquote_shading_bps < 0.0);
+        assert!(m.total_stoll_proportional_spread_bps > m.inventory_holding_spread_bps);
+        assert!(m.dealer_ask_markup_bps > 10.0);
+
+        use ql_ad::Dual;
+        let spec_d = StollDealerInventorySpreadSpec {
+            dealer_risk_aversion: Dual::<5>::variable(3.5, 0),
+            dealer_initial_wealth: Dual::<5>::variable(50.0, 1),
+            holding_period_return_variance: Dual::<5>::variable(0.008, 2),
+            transaction_dollar_size: Dual::<5>::variable(4.0, 3),
+            current_dollar_inventory: Dual::<5>::variable(2.5, 4),
+            adverse_order_cost_ratio: Dual::<5>::from_value(0.0012),
+        };
+        let md = evaluate_stoll_dealer_inventory_holding_cost_spread(&spec_d);
+        assert!((md.dealer_ask_markup_bps.val - m.dealer_ask_markup_bps).abs() < 1e-12);
+        assert!(md.dealer_ask_markup_bps.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

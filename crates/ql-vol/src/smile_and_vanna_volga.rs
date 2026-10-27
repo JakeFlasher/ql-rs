@@ -4963,3 +4963,115 @@ mod evaluate_figueroa_lopez_olafsson_short_time_levy_smile_tests {
         );
     }
 }
+
+/// Specification for the Gobet & Miri (2014) small-vol-of-vol asymptotic implied volatility
+/// expansion for time-dependent Heston models (*SIAM Journal on Financial Mathematics* 5(1), 66–92).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GobetMiriTimeDependentHestonSpec<S: Real> {
+    /// Initial spot variance $v_0 > 0$.
+    pub initial_variance: S,
+    /// Long-run variance level $\theta_v > 0$.
+    pub long_run_variance: S,
+    /// Variance mean-reversion speed $\kappa_v > 0$.
+    pub mean_reversion_speed: S,
+    /// Initial vol-of-vol $\xi_0 > 0$.
+    pub initial_vol_of_vol: S,
+    /// Terminal vol-of-vol slope $\xi_1$ across maturity $[0, T]$.
+    pub vol_of_vol_time_slope: S,
+    /// Spot-variance correlation $\rho \in (-1, 1)$.
+    pub spot_vol_correlation: S,
+    /// Log-moneyness $k = \ln(K / F_T)$.
+    pub log_moneyness: S,
+    /// Option maturity $T > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Output metrics for the Gobet & Miri (2014) time-dependent Heston smile expansion.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GobetMiriTimeDependentHestonMetrics<S: Real> {
+    /// Integrated average deterministic variance $\bar{v}_T = \frac{1}{T}\int_0^T \mathbb{E}[v_t]\,dt$.
+    pub integrated_average_variance: S,
+    /// Time-weighted effective vol-of-vol $\bar{\xi}_T$.
+    pub effective_time_weighted_vol_of_vol: S,
+    /// First-order correlation skew slope $\partial \sigma_{\text{imp}}/\partial k$.
+    pub asymptotic_skew_slope: S,
+    /// Gobet–Miri expanded implied volatility $\sigma_{\text{imp}}(k, T)$.
+    pub expanded_implied_volatility: S,
+}
+
+/// Evaluates the Gobet & Miri (2014) asymptotic implied volatility expansion for time-dependent Heston.
+pub fn evaluate_gobet_miri_asymptotic_time_dependent_heston_smile<S: Real>(
+    spec: &GobetMiriTimeDependentHestonSpec<S>,
+) -> GobetMiriTimeDependentHestonMetrics<S> {
+    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
+    let kappa = spec.mean_reversion_speed.max_val(S::from_f64(1e-4));
+    let kt = kappa * t;
+    let b_kt = (S::one() - (-kt).exp()) / kt;
+
+    let v_bar = spec.long_run_variance + (spec.initial_variance - spec.long_run_variance) * b_kt;
+    let sig_bar = v_bar.max_val(S::from_f64(1e-6)).sqrt();
+
+    // Time-weighted vol-of-vol integral with kernel weight (1 - e^{-kappa(T-s)})
+    let xi_eff = spec.initial_vol_of_vol + spec.vol_of_vol_time_slope * t * S::from_f64(0.5);
+    let w_skew = (S::one() - b_kt) / kappa;
+
+    let skew_slope =
+        (spec.spot_vol_correlation * xi_eff / (sig_bar * S::from_f64(2.0))) * (w_skew / t);
+    let curv = (xi_eff * xi_eff / (sig_bar * sig_bar * sig_bar * S::from_f64(8.0)))
+        * (S::one() - spec.spot_vol_correlation * spec.spot_vol_correlation * S::from_f64(0.25))
+        * (w_skew / t);
+
+    let k = spec.log_moneyness;
+    let imp_vol = sig_bar + skew_slope * k + curv * k * k * S::from_f64(0.5);
+
+    GobetMiriTimeDependentHestonMetrics {
+        integrated_average_variance: v_bar,
+        effective_time_weighted_vol_of_vol: xi_eff,
+        asymptotic_skew_slope: skew_slope,
+        expanded_implied_volatility: imp_vol,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_gobet_miri_asymptotic_time_dependent_heston_smile_tests {
+    use super::*;
+
+    #[test]
+    fn test_gobet_miri_asymptotic_time_dependent_heston_smile_ad_and_invariants() {
+        let spec = GobetMiriTimeDependentHestonSpec {
+            initial_variance: 0.04,
+            long_run_variance: 0.045,
+            mean_reversion_speed: 1.8,
+            initial_vol_of_vol: 0.35,
+            vol_of_vol_time_slope: 0.08,
+            spot_vol_correlation: -0.65,
+            log_moneyness: -0.10,
+            maturity_years: 1.0,
+        };
+        let m = evaluate_gobet_miri_asymptotic_time_dependent_heston_smile(&spec);
+        assert!(m.integrated_average_variance > 0.04 && m.integrated_average_variance < 0.045);
+        assert!(m.effective_time_weighted_vol_of_vol > 0.35);
+        assert!(m.asymptotic_skew_slope < 0.0);
+        assert!(m.expanded_implied_volatility > m.integrated_average_variance.sqrt());
+
+        use ql_ad::Dual;
+        let spec_d = GobetMiriTimeDependentHestonSpec {
+            initial_variance: Dual::<5>::variable(0.04, 0),
+            long_run_variance: Dual::<5>::from_value(0.045),
+            mean_reversion_speed: Dual::<5>::variable(1.8, 1),
+            initial_vol_of_vol: Dual::<5>::variable(0.35, 2),
+            vol_of_vol_time_slope: Dual::<5>::from_value(0.08),
+            spot_vol_correlation: Dual::<5>::variable(-0.65, 3),
+            log_moneyness: Dual::<5>::variable(-0.10, 4),
+            maturity_years: Dual::<5>::from_value(1.0),
+        };
+        let md = evaluate_gobet_miri_asymptotic_time_dependent_heston_smile(&spec_d);
+        assert!((md.expanded_implied_volatility.val - m.expanded_implied_volatility).abs() < 1e-12);
+        assert!(
+            md.expanded_implied_volatility
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

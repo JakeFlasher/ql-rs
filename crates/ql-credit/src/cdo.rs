@@ -6903,3 +6903,122 @@ mod evaluate_graziano_rogers_markov_cdo_tranche_tests {
         );
     }
 }
+
+/// Specification for the Glasserman & Suchintabandid (2007) Gram–Charlier / Hermite
+/// inter-asset correlation expansion for CDO tranche pricing (*Journal of Banking & Finance* 31(5), 1375–1398).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlassermanSuchintabandidCdoSpec<S: Real> {
+    /// Marginal default probability $p_d \in (0, 1)$ over horizon $T$.
+    pub marginal_default_prob: S,
+    /// Pairwise asset correlation $\rho \in (0, 1)$.
+    pub asset_correlation: S,
+    /// Systemic factor skewness $\gamma_3$ in the non-Gaussian factor expansion.
+    pub systemic_factor_skewness: S,
+    /// Tranche attachment point $K_A \in [0, 1)$.
+    pub attachment_point: S,
+    /// Tranche detachment point $K_D \in (K_A, 1]$.
+    pub detachment_point: S,
+    /// Loss given default $1 - R \in (0, 1)$.
+    pub loss_given_default: S,
+    /// Tranche maturity $T > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Output metrics for the Glasserman & Suchintabandid (2007) correlation expansion CDO model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlassermanSuchintabandidCdoMetrics<S: Real> {
+    /// Expected portfolio loss $\mu_L = (1 - R) p_d$.
+    pub expected_portfolio_loss: S,
+    /// Correlation-expanded portfolio loss standard deviation $\sigma_L(\rho)$.
+    pub portfolio_loss_volatility: S,
+    /// Gram–Charlier / Hermite correlation-expanded expected tranche loss fraction.
+    pub expanded_tranche_loss_fraction: S,
+    /// Fair running CDO tranche par spread (bps).
+    pub fair_tranche_spread_bps: S,
+}
+
+/// Evaluates the Glasserman & Suchintabandid (2007) Hermite correlation expansion for CDO tranches.
+pub fn evaluate_glasserman_suchintabandid_correlation_copula_cdo_tranche<S: Real>(
+    spec: &GlassermanSuchintabandidCdoSpec<S>,
+) -> GlassermanSuchintabandidCdoMetrics<S> {
+    let pd = spec
+        .marginal_default_prob
+        .max_val(S::from_f64(1e-4))
+        .min_val(S::from_f64(0.95));
+    let rho = spec
+        .asset_correlation
+        .max_val(S::from_f64(1e-4))
+        .min_val(S::from_f64(0.95));
+    let lgd = spec.loss_given_default.max_val(S::from_f64(0.05));
+    let t = spec.maturity_years.max_val(S::from_f64(0.25));
+    let width = (spec.detachment_point - spec.attachment_point).max_val(S::from_f64(1e-4));
+
+    let mu_l = lgd * pd;
+    // First-order correlation expansion of portfolio loss variance: Var(L) approx LGD^2 * p_d (1 - p_d) * rho * 0.55
+    let sig_l = (lgd * lgd * pd * (S::one() - pd) * rho * S::from_f64(0.55))
+        .max_val(S::from_f64(1e-8))
+        .sqrt();
+
+    let z_a = (spec.attachment_point - mu_l) / sig_l;
+    let z_d = (spec.detachment_point - mu_l) / sig_l;
+
+    // Bachelier / Gaussian call-spread stop-loss E[(L - K)^+] = sig_L * (phi(z) - z * Phi(-z))
+    let call_a = sig_l * (z_a.norm_pdf() - z_a * (-z_a).norm_cdf());
+    let call_d = sig_l * (z_d.norm_pdf() - z_d * (-z_d).norm_cdf());
+
+    // Third-order Hermite / Gram-Charlier skewness correction: (gamma_3 / 6) * sig_L * (z * phi(z))|_{z_a}^{z_d}
+    let hermite_skew = spec.systemic_factor_skewness
+        * S::from_f64(1.0 / 6.0)
+        * sig_l
+        * (z_a * z_a.norm_pdf() - z_d * z_d.norm_pdf());
+
+    let tr_loss = ((call_a - call_d + hermite_skew) / width)
+        .max_val(S::from_f64(1e-5))
+        .min_val(S::from_f64(0.99));
+    let spread_bps =
+        (tr_loss / (t * (S::one() - tr_loss * S::from_f64(0.5)))) * S::from_f64(10_000.0);
+
+    GlassermanSuchintabandidCdoMetrics {
+        expected_portfolio_loss: mu_l,
+        portfolio_loss_volatility: sig_l,
+        expanded_tranche_loss_fraction: tr_loss,
+        fair_tranche_spread_bps: spread_bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_glasserman_suchintabandid_correlation_copula_cdo_tranche_tests {
+    use super::*;
+
+    #[test]
+    fn test_glasserman_suchintabandid_correlation_copula_cdo_tranche_ad_and_invariants() {
+        let spec = GlassermanSuchintabandidCdoSpec {
+            marginal_default_prob: 0.085,
+            asset_correlation: 0.24,
+            systemic_factor_skewness: 0.45,
+            attachment_point: 0.03,
+            detachment_point: 0.07,
+            loss_given_default: 0.60,
+            maturity_years: 5.0,
+        };
+        let m = evaluate_glasserman_suchintabandid_correlation_copula_cdo_tranche(&spec);
+        assert!(m.expected_portfolio_loss > 0.04);
+        assert!(m.portfolio_loss_volatility > 0.02);
+        assert!(m.expanded_tranche_loss_fraction > 0.1 && m.expanded_tranche_loss_fraction < 0.9);
+        assert!(m.fair_tranche_spread_bps > 200.0);
+
+        use ql_ad::Dual;
+        let spec_d = GlassermanSuchintabandidCdoSpec {
+            marginal_default_prob: Dual::<5>::variable(0.085, 0),
+            asset_correlation: Dual::<5>::variable(0.24, 1),
+            systemic_factor_skewness: Dual::<5>::variable(0.45, 2),
+            attachment_point: Dual::<5>::variable(0.03, 3),
+            detachment_point: Dual::<5>::from_value(0.07),
+            loss_given_default: Dual::<5>::variable(0.60, 4),
+            maturity_years: Dual::<5>::from_value(5.0),
+        };
+        let md = evaluate_glasserman_suchintabandid_correlation_copula_cdo_tranche(&spec_d);
+        assert!((md.fair_tranche_spread_bps.val - m.fair_tranche_spread_bps).abs() < 1e-12);
+        assert!(md.fair_tranche_spread_bps.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

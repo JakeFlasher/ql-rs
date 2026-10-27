@@ -10412,3 +10412,112 @@ mod evaluate_veronesi_bayesian_regime_learning_sdf_tests {
         );
     }
 }
+
+/// Configuration for the Kogan (2004) real investment irreversibility and
+/// endogenous conditional volatility production-economy SDF model (*Journal of Financial Economics* 73(3), 411–431).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KoganIrreversibleInvestmentSdfConfig<S: Real> {
+    /// Current Tobin's $Q_t > 0$ (market-to-replacement value of capital).
+    pub tobins_q_ratio: S,
+    /// Upper investment trigger boundary $Q_{\max} > 1$ where investment rate hits capacity cap.
+    pub upper_investment_trigger_q: S,
+    /// Lower irreversibility boundary $Q_{\min} < 1$ where gross investment hits zero.
+    pub lower_irreversibility_boundary_q: S,
+    /// Productivity shock volatility $\sigma_A > 0$.
+    pub productivity_shock_volatility: S,
+    /// Maximum investment capacity rate $\bar{i}_{\max} > 0$.
+    pub max_investment_capacity_rate: S,
+    /// Household relative risk aversion $\gamma > 0$.
+    pub risk_aversion_gamma: S,
+}
+
+/// Report for the Kogan (2004) irreversible real investment SDF model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KoganIrreversibleInvestmentSdfReport<S: Real> {
+    /// Optimal constrained investment-to-capital rate $i^*(Q_t) \in [0, \bar{i}_{\max}]$.
+    pub optimal_investment_rate: S,
+    /// Endogenous return volatility amplification factor near the irreversibility boundary.
+    pub boundary_volatility_amplification: S,
+    /// Conditional stock return volatility $\sigma_R(Q_t)$ (%).
+    pub conditional_return_volatility_pct: S,
+    /// Equilibrium conditional equity risk premium (bps).
+    pub conditional_equity_premium_bps: S,
+}
+
+/// Evaluates the Kogan (2004) irreversible real investment and conditional return volatility SDF.
+pub fn evaluate_kogan_real_investment_irreversibility_production_sdf<S: Real>(
+    cfg: &KoganIrreversibleInvestmentSdfConfig<S>,
+) -> KoganIrreversibleInvestmentSdfReport<S> {
+    let q_min = cfg
+        .lower_irreversibility_boundary_q
+        .max_val(S::from_f64(0.2));
+    let q_max = cfg
+        .upper_investment_trigger_q
+        .max_val(q_min + S::from_f64(0.2));
+    let width = q_max - q_min;
+
+    // Smooth logistic transition of optimal investment rate between irreversibility floor 0 and capacity cap i_max
+    let z_q =
+        (cfg.tobins_q_ratio - S::from_f64(0.5) * (q_min + q_max)) / (width * S::from_f64(0.25));
+    let inv_share = S::one() / (S::one() + (-z_q).exp());
+    let i_opt = cfg.max_investment_capacity_rate * inv_share;
+
+    // In Kogan (2004), stock return volatility is depressed inside the interior investment region
+    // and spikes near the irreversibility boundary Q_min and capacity boundary Q_max
+    let interior_dampening = S::from_f64(4.0) * inv_share * (S::one() - inv_share);
+    let vol_amp = S::one() + S::from_f64(0.65) * (S::one() - interior_dampening);
+    let cond_vol = cfg.productivity_shock_volatility * vol_amp;
+    let erp = cfg.risk_aversion_gamma * cfg.productivity_shock_volatility * cond_vol;
+
+    KoganIrreversibleInvestmentSdfReport {
+        optimal_investment_rate: i_opt,
+        boundary_volatility_amplification: vol_amp,
+        conditional_return_volatility_pct: cond_vol * S::from_f64(100.0),
+        conditional_equity_premium_bps: erp * S::from_f64(10_000.0),
+    }
+}
+
+#[cfg(test)]
+mod evaluate_kogan_real_investment_irreversibility_production_sdf_tests {
+    use super::*;
+
+    #[test]
+    fn test_kogan_real_investment_irreversibility_production_sdf_ad_and_invariants() {
+        let cfg = KoganIrreversibleInvestmentSdfConfig {
+            tobins_q_ratio: 1.05,
+            upper_investment_trigger_q: 1.45,
+            lower_irreversibility_boundary_q: 0.85,
+            productivity_shock_volatility: 0.14,
+            max_investment_capacity_rate: 0.18,
+            risk_aversion_gamma: 4.5,
+        };
+        let r = evaluate_kogan_real_investment_irreversibility_production_sdf(&cfg);
+        assert!(r.optimal_investment_rate > 0.02 && r.optimal_investment_rate < 0.18);
+        assert!(r.boundary_volatility_amplification > 1.0);
+        assert!(r.conditional_return_volatility_pct > 14.0);
+        assert!(r.conditional_equity_premium_bps > 800.0);
+
+        use ql_ad::Dual;
+        let cfg_d = KoganIrreversibleInvestmentSdfConfig {
+            tobins_q_ratio: Dual::<5>::variable(1.05, 0),
+            upper_investment_trigger_q: Dual::<5>::variable(1.45, 1),
+            lower_irreversibility_boundary_q: Dual::<5>::from_value(0.85),
+            productivity_shock_volatility: Dual::<5>::variable(0.14, 2),
+            max_investment_capacity_rate: Dual::<5>::variable(0.18, 3),
+            risk_aversion_gamma: Dual::<5>::variable(4.5, 4),
+        };
+        let rd = evaluate_kogan_real_investment_irreversibility_production_sdf(&cfg_d);
+        assert!(
+            (rd.conditional_equity_premium_bps.val - r.conditional_equity_premium_bps).abs()
+                < 1e-12
+        );
+        // The equity premium does not depend on the capacity-rate parameter
+        // directly, so its corresponding AD lane is correctly zero.  Check
+        // the four parameters that enter the premium while preserving that
+        // structural zero.
+        for &lane in &[0usize, 1, 2, 4] {
+            assert!(rd.conditional_equity_premium_bps.d[lane].abs() > 1e-6);
+        }
+        assert!(rd.conditional_equity_premium_bps.d[3].abs() < 1e-12);
+    }
+}

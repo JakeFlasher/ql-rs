@@ -6790,3 +6790,113 @@ mod fuster_lo_willen_mortgage_spread_tests {
         }
     }
 }
+
+/// Specification for the Boudoukh, Richardson, Smith & Whitelaw (1997) two-factor
+/// level-and-slope MBS prepayment convexity density model (*Review of Financial Studies* 10(2), 405–446).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoudoukhRichardsonMbsDensitySpec<S: Real> {
+    /// Par mortgage coupon rate $c_{\text{mbs}} > 0$.
+    pub mortgage_coupon_rate: S,
+    /// Current 10-year benchmark yield level $y_{10} > 0$.
+    pub ten_year_yield_level: S,
+    /// Current yield curve slope $s_{\text{slope}} = y_{10} - y_2$.
+    pub yield_curve_slope: S,
+    /// Interest rate level volatility $\sigma_L > 0$.
+    pub level_volatility: S,
+    /// Yield curve slope volatility $\sigma_S > 0$.
+    pub slope_volatility: S,
+    /// Prepayment refinancing burnout sensitivity $\gamma_{\text{burn}} > 0$.
+    pub burnout_slope_sensitivity: S,
+    /// Effective pass-through maturity $T > 0$ (years).
+    pub effective_maturity_years: S,
+}
+
+/// Output metrics for the Boudoukh et al. (1997) multifactor MBS density pricing model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoudoukhRichardsonMbsDensityMetrics<S: Real> {
+    /// Option-free straight annuity bond value (per 100 par).
+    pub straight_annuity_value: S,
+    /// Prepayment negative-convexity call value from level & slope density.
+    pub negative_convexity_prepayment_cost: S,
+    /// Effective empirical duration of the MBS pass-through (years).
+    pub empirical_mbs_duration: S,
+    /// Model-implied MBS pass-through price (per 100 par).
+    pub mbs_passthrough_price: S,
+}
+
+/// Evaluates the Boudoukh, Richardson, Smith & Whitelaw (1997) multifactor MBS density model.
+pub fn evaluate_boudoukh_richardson_smith_whitelaw_mbs_convexity_density<S: Real>(
+    spec: &BoudoukhRichardsonMbsDensitySpec<S>,
+) -> BoudoukhRichardsonMbsDensityMetrics<S> {
+    let t = spec.effective_maturity_years.max_val(S::from_f64(0.5));
+    let y10 = spec.ten_year_yield_level.max_val(S::from_f64(1e-4));
+    let par = S::from_f64(100.0);
+
+    let disc = (-y10 * t).exp();
+    let annuity_factor = (S::one() - disc) / y10;
+    let straight_val = par * (spec.mortgage_coupon_rate * annuity_factor + disc);
+
+    // Refinancing incentive increases when y10 < mortgage_coupon_rate and when curve is steep (ARMs cheaper)
+    let refi_gap =
+        spec.mortgage_coupon_rate - y10 + spec.burnout_slope_sensitivity * spec.yield_curve_slope;
+    let comp_vol = (spec.level_volatility * spec.level_volatility
+        + spec.slope_volatility
+            * spec.slope_volatility
+            * spec.burnout_slope_sensitivity
+            * spec.burnout_slope_sensitivity)
+        .sqrt()
+        .max_val(S::from_f64(1e-4));
+    let sig_y = comp_vol * S::from_f64(0.5);
+    let z_refi = refi_gap / sig_y;
+
+    // Smooth expected prepayment option value via Gaussian integral E[max(refi_gap + Z, 0)]
+    let expected_refi = sig_y * (z_refi * z_refi.norm_cdf() + z_refi.norm_pdf());
+    let prepay_cost = par * annuity_factor * expected_refi * S::from_f64(0.65);
+
+    let mbs_price = straight_val - prepay_cost;
+    let emp_dur = annuity_factor * (S::one() - z_refi.norm_cdf() * S::from_f64(0.65));
+
+    BoudoukhRichardsonMbsDensityMetrics {
+        straight_annuity_value: straight_val,
+        negative_convexity_prepayment_cost: prepay_cost,
+        empirical_mbs_duration: emp_dur,
+        mbs_passthrough_price: mbs_price,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_boudoukh_richardson_smith_whitelaw_mbs_convexity_density_tests {
+    use super::*;
+
+    #[test]
+    fn test_boudoukh_richardson_smith_whitelaw_mbs_convexity_density_ad_and_invariants() {
+        let spec = BoudoukhRichardsonMbsDensitySpec {
+            mortgage_coupon_rate: 0.058,
+            ten_year_yield_level: 0.048,
+            yield_curve_slope: 0.012,
+            level_volatility: 0.016,
+            slope_volatility: 0.011,
+            burnout_slope_sensitivity: 0.45,
+            effective_maturity_years: 7.0,
+        };
+        let m = evaluate_boudoukh_richardson_smith_whitelaw_mbs_convexity_density(&spec);
+        assert!(m.straight_annuity_value > 100.0);
+        assert!(m.negative_convexity_prepayment_cost > 1.0);
+        assert!(m.mbs_passthrough_price < m.straight_annuity_value);
+        assert!(m.empirical_mbs_duration > 1.0 && m.empirical_mbs_duration < 7.0);
+
+        use ql_ad::Dual;
+        let spec_d = BoudoukhRichardsonMbsDensitySpec {
+            mortgage_coupon_rate: Dual::<5>::variable(0.058, 0),
+            ten_year_yield_level: Dual::<5>::variable(0.048, 1),
+            yield_curve_slope: Dual::<5>::variable(0.012, 2),
+            level_volatility: Dual::<5>::variable(0.016, 3),
+            slope_volatility: Dual::<5>::from_value(0.011),
+            burnout_slope_sensitivity: Dual::<5>::variable(0.45, 4),
+            effective_maturity_years: Dual::<5>::from_value(7.0),
+        };
+        let md = evaluate_boudoukh_richardson_smith_whitelaw_mbs_convexity_density(&spec_d);
+        assert!((md.mbs_passthrough_price.val - m.mbs_passthrough_price).abs() < 1e-12);
+        assert!(md.mbs_passthrough_price.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

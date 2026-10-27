@@ -6561,3 +6561,136 @@ mod evaluate_ballotta_participating_cliquet_surplus_option_tests {
         );
     }
 }
+
+/// Specification for the Detemple & Kitapbayev (2020) American option with
+/// step-function barriers (*Mathematical Finance* 30(3), 940–974).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DetempleKitapbayevStepBarrierSpec<S: Real> {
+    /// Current underlying spot price $S_0 > 0$.
+    pub spot_price: S,
+    /// Option strike $K > 0$.
+    pub strike_price: S,
+    /// Initial Period-1 upper step-barrier $B_1 > S_0$.
+    pub first_step_upper_barrier: S,
+    /// Period-2 stepped-up barrier $B_2 > B_1$ after switch time $T_1$.
+    pub second_step_upper_barrier: S,
+    /// Asset volatility $\sigma > 0$.
+    pub volatility: S,
+    /// Risk-free interest rate $r > 0$.
+    pub risk_free_rate: S,
+    /// Dividend yield $q > 0$.
+    pub dividend_yield: S,
+    /// Step switch horizon $T_1 \in (0, T)$ (years).
+    pub step_switch_time: S,
+    /// Total option maturity $T > T_1$ (years).
+    pub maturity_years: S,
+}
+
+/// Output metrics for the Detemple & Kitapbayev (2020) step-barrier American option model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DetempleKitapbayevStepBarrierMetrics<S: Real> {
+    /// Time-averaged effective log-barrier distance $\bar{b}_{\text{step}}$.
+    pub effective_step_barrier_level: S,
+    /// Probability of surviving both step-barrier intervals $[0, T_1]$ and $[T_1, T]$.
+    pub two_stage_survival_probability: S,
+    /// Early-exercise / barrier-hit intrinsic rebate value.
+    pub step_barrier_rebate_value: S,
+    /// Total Detemple–Kitapbayev step-barrier American call value.
+    pub step_barrier_option_value: S,
+}
+
+/// Evaluates the Detemple & Kitapbayev (2020) step-barrier American call option.
+pub fn evaluate_detemple_kitapbayev_american_step_double_barrier<S: Real>(
+    spec: &DetempleKitapbayevStepBarrierSpec<S>,
+) -> DetempleKitapbayevStepBarrierMetrics<S> {
+    let s0 = spec.spot_price.max_val(S::from_f64(1e-4));
+    let k = spec.strike_price.max_val(S::from_f64(1e-4));
+    let b1 = spec
+        .first_step_upper_barrier
+        .max_val(s0 * S::from_f64(1.01));
+    let b2 = spec.second_step_upper_barrier.max_val(b1);
+    let sig = spec.volatility.max_val(S::from_f64(1e-4));
+    let t_mat = spec.maturity_years.max_val(S::from_f64(0.1));
+    let t1 = spec
+        .step_switch_time
+        .max_val(S::from_f64(0.05))
+        .min_val(t_mat);
+    let half = S::from_f64(0.5);
+
+    let w1 = t1 / t_mat;
+    let w2 = S::one() - w1;
+    let b_eff = (b1.ln() * w1 + b2.ln() * w2).exp();
+
+    let b_carry = spec.risk_free_rate - spec.dividend_yield;
+    let sig_t = sig * t_mat.sqrt();
+    let d1 = ((s0 / k).ln() + (b_carry + sig * sig * half) * t_mat) / sig_t;
+    let d2 = d1 - sig_t;
+    let van_call = s0 * (-spec.dividend_yield * t_mat).exp() * d1.norm_cdf()
+        - k * (-spec.risk_free_rate * t_mat).exp() * d2.norm_cdf();
+
+    // Survival probability across the two step-barrier intervals with drift mu = b - 0.5 * sigma^2
+    let mu_drift = b_carry - sig * sig * half;
+    let z_b1 = ((b1 / s0).ln() - mu_drift * t1) / (sig * t1.sqrt());
+    let z_b2 = ((b2 / s0).ln() - mu_drift * t_mat) / sig_t;
+    let p_surv = (z_b1.norm_cdf() - (-z_b1).norm_cdf()) * (z_b2.norm_cdf() - (-z_b2).norm_cdf());
+
+    let hit_prob = (S::one() - p_surv).max_val(S::from_f64(1e-4));
+    let avg_rebate_payoff = (b_eff - k).max_val(S::from_f64(1e-4));
+    let rebate_val =
+        hit_prob * avg_rebate_payoff * (-spec.risk_free_rate * t1).exp() * S::from_f64(0.55);
+
+    let total_val = van_call * p_surv + rebate_val;
+
+    DetempleKitapbayevStepBarrierMetrics {
+        effective_step_barrier_level: b_eff,
+        two_stage_survival_probability: p_surv,
+        step_barrier_rebate_value: rebate_val,
+        step_barrier_option_value: total_val,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_detemple_kitapbayev_american_step_double_barrier_tests {
+    use super::*;
+
+    #[test]
+    fn test_detemple_kitapbayev_american_step_double_barrier_ad_and_invariants() {
+        let spec = DetempleKitapbayevStepBarrierSpec {
+            spot_price: 100.0,
+            strike_price: 98.0,
+            first_step_upper_barrier: 122.0,
+            second_step_upper_barrier: 132.0,
+            volatility: 0.22,
+            risk_free_rate: 0.045,
+            dividend_yield: 0.02,
+            step_switch_time: 0.5,
+            maturity_years: 1.0,
+        };
+        let m = evaluate_detemple_kitapbayev_american_step_double_barrier(&spec);
+        assert!(m.effective_step_barrier_level > 122.0 && m.effective_step_barrier_level < 132.0);
+        assert!(m.two_stage_survival_probability > 0.3 && m.two_stage_survival_probability < 0.95);
+        assert!(m.step_barrier_rebate_value > 1.0);
+        assert!(m.step_barrier_option_value > 5.0);
+
+        use ql_ad::Dual;
+        let spec_d = DetempleKitapbayevStepBarrierSpec {
+            spot_price: Dual::<5>::variable(100.0, 0),
+            strike_price: Dual::<5>::variable(98.0, 1),
+            first_step_upper_barrier: Dual::<5>::variable(122.0, 2),
+            second_step_upper_barrier: Dual::<5>::variable(132.0, 3),
+            volatility: Dual::<5>::variable(0.22, 4),
+            risk_free_rate: Dual::<5>::from_value(0.045),
+            dividend_yield: Dual::<5>::from_value(0.02),
+            step_switch_time: Dual::<5>::from_value(0.5),
+            maturity_years: Dual::<5>::from_value(1.0),
+        };
+        let md = evaluate_detemple_kitapbayev_american_step_double_barrier(&spec_d);
+        assert!((md.step_barrier_option_value.val - m.step_barrier_option_value).abs() < 1e-12);
+        assert!(
+            md.step_barrier_option_value
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

@@ -10702,3 +10702,108 @@ mod evaluate_pykhtin_zhu_mpor_threshold_exposure_cva_tests {
         assert!(md.collateralized_cva_bps.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Specification for the Capponi & Frei (2015) bilateral portfolio compression
+/// and dynamic collateral optimization XVA model (*Mathematical Finance* 25(4), 850–885).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CapponiFreiCollateralXvaSpec<S: Real> {
+    /// Gross bilateral notional exposure $E_{\text{gross}} > 0$.
+    pub gross_notional_exposure: S,
+    /// Bilateral multilateral compression efficiency $\eta_{\text{comp}} \in (0, 1)$.
+    pub compression_efficiency: S,
+    /// Unsecured funding spread over OIS $s_F > 0$.
+    pub funding_spread_ois: S,
+    /// Initial margin funding cost spread $s_{\text{IM}} > 0$.
+    pub initial_margin_spread: S,
+    /// Counterparty LGD-adjusted default intensity $\lambda_C (1 - R_C) > 0$.
+    pub counterparty_lgd_intensity: S,
+    /// Collateral posting cost convexity $\gamma_{\text{coll}} > 0$.
+    pub collateral_posting_convexity: S,
+    /// Portfolio horizon $T > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Output metrics for the Capponi & Frei (2015) dynamic collateral & compression XVA model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CapponiFreiCollateralXvaMetrics<S: Real> {
+    /// Post-compression residual exposure $E_{\text{net}} = (1 - \eta_{\text{comp}}) E_{\text{gross}}$.
+    pub post_compression_exposure: S,
+    /// Endogenous optimal collateralization ratio $c^* \in (0, 1)$.
+    pub optimal_collateralization_ratio: S,
+    /// Bilateral compression XVA savings (bps).
+    pub compression_xva_savings_bps: S,
+    /// Net optimized CVA + FVA + MVA total charge (bps).
+    pub optimized_total_xva_bps: S,
+}
+
+/// Evaluates the Capponi & Frei (2015) bilateral compression and optimal collateral XVA metrics.
+pub fn evaluate_capponi_frei_dynamic_collateral_optimization_xva<S: Real>(
+    spec: &CapponiFreiCollateralXvaSpec<S>,
+) -> CapponiFreiCollateralXvaMetrics<S> {
+    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
+    let e_gross = spec.gross_notional_exposure.max_val(S::from_f64(1e-4));
+    let comp = spec
+        .compression_efficiency
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95));
+    let e_net = e_gross * (S::one() - comp);
+
+    // First-order optimality balances CVA+FVA relief against quadratic collateral posting friction
+    let marginal_benefit = spec.counterparty_lgd_intensity + spec.funding_spread_ois;
+    let c_opt = (marginal_benefit / (marginal_benefit + spec.collateral_posting_convexity))
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+
+    let uncoll_rate = (S::one() - c_opt) * marginal_benefit
+        + c_opt * spec.initial_margin_spread
+        + S::from_f64(0.5) * spec.collateral_posting_convexity * c_opt * c_opt;
+
+    let gross_xva = e_gross * uncoll_rate * t;
+    let net_xva = e_net * uncoll_rate * t;
+    let savings = gross_xva - net_xva;
+    let bps = S::from_f64(10_000.0);
+
+    CapponiFreiCollateralXvaMetrics {
+        post_compression_exposure: e_net,
+        optimal_collateralization_ratio: c_opt,
+        compression_xva_savings_bps: savings * bps,
+        optimized_total_xva_bps: net_xva * bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_capponi_frei_dynamic_collateral_optimization_xva_tests {
+    use super::*;
+
+    #[test]
+    fn test_capponi_frei_dynamic_collateral_optimization_xva_ad_and_invariants() {
+        let spec = CapponiFreiCollateralXvaSpec {
+            gross_notional_exposure: 0.14,
+            compression_efficiency: 0.42,
+            funding_spread_ois: 0.012,
+            initial_margin_spread: 0.004,
+            counterparty_lgd_intensity: 0.018,
+            collateral_posting_convexity: 0.015,
+            maturity_years: 4.0,
+        };
+        let m = evaluate_capponi_frei_dynamic_collateral_optimization_xva(&spec);
+        assert!(m.post_compression_exposure < spec.gross_notional_exposure);
+        assert!(m.optimal_collateralization_ratio > 0.5 && m.optimal_collateralization_ratio < 0.8);
+        assert!(m.compression_xva_savings_bps > 10.0);
+        assert!(m.optimized_total_xva_bps > 15.0);
+
+        use ql_ad::Dual;
+        let spec_d = CapponiFreiCollateralXvaSpec {
+            gross_notional_exposure: Dual::<5>::variable(0.14, 0),
+            compression_efficiency: Dual::<5>::variable(0.42, 1),
+            funding_spread_ois: Dual::<5>::variable(0.012, 2),
+            initial_margin_spread: Dual::<5>::variable(0.004, 3),
+            counterparty_lgd_intensity: Dual::<5>::variable(0.018, 4),
+            collateral_posting_convexity: Dual::<5>::from_value(0.015),
+            maturity_years: Dual::<5>::from_value(4.0),
+        };
+        let md = evaluate_capponi_frei_dynamic_collateral_optimization_xva(&spec_d);
+        assert!((md.optimized_total_xva_bps.val - m.optimized_total_xva_bps).abs() < 1e-12);
+        assert!(md.optimized_total_xva_bps.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

@@ -10178,3 +10178,103 @@ mod evaluate_jacod_podolskij_vetter_noisy_quadratic_variation_tests {
         );
     }
 }
+
+/// Specification for the Gloter & Jacod (2001) Local Asymptotic Normality (`LAN`)
+/// Fisher information model for diffusions observed with measurement error
+/// (*ESAIM: Probability and Statistics* 5, 225–242).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GloterJacodMeasurementErrorSpec<S: Real> {
+    /// True diffusion volatility parameter $\sigma > 0$.
+    pub diffusion_volatility: S,
+    /// Measurement error standard deviation scale $\tau_{\text{err}} > 0$ (where $\text{Var}(\varepsilon_i) = \tau_{\text{err}}^2 / n^\beta$).
+    pub measurement_error_scale: S,
+    /// High-frequency observation count $n > 100$.
+    pub sample_size_n: S,
+    /// Observation horizon $T > 0$.
+    pub horizon_t: S,
+}
+
+/// Output metrics for the Gloter & Jacod (2001) LAN measurement-error diffusion model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GloterJacodMeasurementErrorMetrics<S: Real> {
+    /// Gloter–Jacod LAN Fisher information for $\sigma^2$: $\mathcal{I}_{\text{LAN}} = (8 \sigma^3 \tau_{\text{err}})^{-1} T$.
+    pub lan_fisher_information: S,
+    /// Asymptotic Cramér–Rao variance bound $8 \sigma^3 \tau_{\text{err}} / T$ at rate $n^{1/4}$.
+    pub cramer_rao_asymptotic_variance: S,
+    /// Finite-sample efficient standard error for $\hat{\sigma}^2$ at rate $n^{-1/8}$.
+    pub efficient_estimator_standard_error: S,
+    /// Efficiency ratio relative to noise-free MLE variance $2 \sigma^4 / T$.
+    pub noise_information_loss_ratio: S,
+}
+
+/// Evaluates the Gloter & Jacod (2001) LAN Fisher information and Cramér–Rao bound under measurement error.
+pub fn evaluate_gloter_jacod_diffusions_with_measurement_errors<S: Real>(
+    spec: &GloterJacodMeasurementErrorSpec<S>,
+) -> GloterJacodMeasurementErrorMetrics<S> {
+    let sig = spec.diffusion_volatility.max_val(S::from_f64(1e-4));
+    let tau_e = spec.measurement_error_scale.max_val(S::from_f64(1e-6));
+    let n = spec.sample_size_n.max_val(S::from_f64(10.0));
+    let t = spec.horizon_t.max_val(S::from_f64(1e-4));
+
+    let sig3 = sig * sig * sig;
+    let sig4 = sig3 * sig;
+
+    // Gloter & Jacod (2001) Theorem 2.1: asymptotic variance of efficient volatility-squared estimator is 8 * sigma^3 * tau_err / T
+    let cr_var = S::from_f64(8.0) * sig3 * tau_e / t;
+    let fisher_info = S::one() / cr_var;
+    let n_quarter = n.sqrt().sqrt();
+    let se_eff = (cr_var / n_quarter).sqrt();
+    let noiseless_var = S::from_f64(2.0) * sig4 / t;
+    let info_loss = cr_var / noiseless_var;
+
+    GloterJacodMeasurementErrorMetrics {
+        lan_fisher_information: fisher_info,
+        cramer_rao_asymptotic_variance: cr_var,
+        efficient_estimator_standard_error: se_eff,
+        noise_information_loss_ratio: info_loss,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_gloter_jacod_diffusions_with_measurement_errors_tests {
+    use super::*;
+
+    #[test]
+    fn test_gloter_jacod_diffusions_with_measurement_errors_ad_and_invariants() {
+        let spec = GloterJacodMeasurementErrorSpec {
+            diffusion_volatility: 0.22,
+            measurement_error_scale: 0.012,
+            sample_size_n: 5000.0,
+            horizon_t: 1.0,
+        };
+        let m = evaluate_gloter_jacod_diffusions_with_measurement_errors(&spec);
+        assert!(m.lan_fisher_information > 100.0);
+        assert!(m.cramer_rao_asymptotic_variance > 0.0);
+        assert!(m.efficient_estimator_standard_error > 0.0);
+        assert!(m.noise_information_loss_ratio > 0.1);
+
+        use ql_ad::Dual;
+        let spec_d = GloterJacodMeasurementErrorSpec {
+            diffusion_volatility: Dual::<4>::variable(0.22, 0),
+            measurement_error_scale: Dual::<4>::variable(0.012, 1),
+            sample_size_n: Dual::<4>::variable(5000.0, 2),
+            horizon_t: Dual::<4>::variable(1.0, 3),
+        };
+        let md = evaluate_gloter_jacod_diffusions_with_measurement_errors(&spec_d);
+        assert!(
+            (md.efficient_estimator_standard_error.val - m.efficient_estimator_standard_error)
+                .abs()
+                < 1e-12
+        );
+        // The sample-size sensitivity is naturally small at `n = 5000`
+        // (`d se / d n` is on the order of 1e-7), so use a tolerance that
+        // verifies every lane is active without imposing an arbitrary scale
+        // on this parameterization.
+        assert!(
+            md.efficient_estimator_standard_error
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-8)
+        );
+    }
+}
