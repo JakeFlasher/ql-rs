@@ -7004,3 +7004,118 @@ mod evaluate_stanton_rational_prepayment_heterogeneous_mbs_tests {
         assert!(md.equilibrium_mbs_price.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Input specification for the Archer, Ling & McGill (1996) collateral- and payment-to-income
+/// constrained residential MBS prepayment model (`evaluate_archer_ling_mcgill_collateral_income_constrained_mbs`).
+///
+/// Reference: Archer, W. R., Ling, D. C., & McGill, G. A. (1996), "The effect of income and
+/// collateral constraints on residential mortgage terminations," *Regional Science and Urban Economics* 26(3-4), 235–261.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArcherLingMcGillConstrainedMbsSpec<S: Real> {
+    /// Refinancing coupon incentive $c_{\text{WAC}} - r_{\text{mkt}}$ (annualized decimal, e.g., `0.014`).
+    pub refinancing_rate_incentive: S,
+    /// Current mark-to-market loan-to-value ratio $\text{LTV}_t \in (0.2, 1.3)$ (e.g., `0.82`).
+    pub current_ltv_ratio: S,
+    /// Borrower payment-to-income ratio $\text{PTI}_t \in (0.05, 0.65)$ (e.g., `0.29`).
+    pub payment_to_income_ratio: S,
+    /// Unconstrained baseline demographic mobility turnover rate $h_0 > 0$ (annualized decimal, e.g., `0.065`).
+    pub baseline_mobility_turnover: S,
+    /// Remaining mortgage pool maturity $T > 0$ in years (e.g., `12.0`).
+    pub remaining_maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_archer_ling_mcgill_collateral_income_constrained_mbs`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArcherLingMcGillConstrainedMbsMetrics<S: Real> {
+    /// Unconstrained call-option refinancing hazard $h_{\text{unconstrained}}$ (annualized CPR decimal).
+    pub unconstrained_refinancing_cpr: S,
+    /// Collateral & income qualification probability $P_{\text{qual}}(\text{LTV}, \text{PTI}) \in (0, 1)$.
+    pub underwriting_qualification_probability: S,
+    /// Constrained effective conditional prepayment rate $\text{CPR}_{\text{constrained}}$ (annualized decimal).
+    pub constrained_effective_cpr: S,
+    /// Burnout- and constraint-adjusted MBS pool price (per 100 par).
+    pub constrained_mbs_pool_price: S,
+}
+
+/// Evaluates the Archer, Ling & McGill (1996) collateral- and income-constrained mortgage
+/// termination hazard, showing how high mark-to-market LTV or elevated payment-to-income (PTI)
+/// ratios lock in borrowers even when their refinancing option is deep in the money.
+pub fn evaluate_archer_ling_mcgill_collateral_income_constrained_mbs<S: Real>(
+    spec: &ArcherLingMcGillConstrainedMbsSpec<S>,
+) -> ArcherLingMcGillConstrainedMbsMetrics<S> {
+    let inc = spec.refinancing_rate_incentive;
+    let ltv = spec.current_ltv_ratio.max_val(S::from_f64(0.10));
+    let pti = spec.payment_to_income_ratio.max_val(S::from_f64(0.05));
+    let h0 = spec.baseline_mobility_turnover.max_val(S::from_f64(0.01));
+    let t_rem = spec.remaining_maturity_years.max_val(S::from_f64(0.50));
+
+    let inc_pos = S::from_f64(0.5) * (inc + (inc * inc + S::from_f64(1e-6)).sqrt());
+    let cpr_uncon = (h0 + S::from_f64(12.5) * inc_pos).min_val(S::from_f64(0.65));
+
+    let ltv_penalty = S::one() / (S::one() + (S::from_f64(8.0) * (ltv - S::from_f64(0.85))).exp());
+    let pti_penalty = S::one() / (S::one() + (S::from_f64(10.0) * (pti - S::from_f64(0.33))).exp());
+    let p_qual = ltv_penalty * pti_penalty;
+
+    let cpr_eff = S::from_f64(0.35) * h0 + p_qual * (cpr_uncon - S::from_f64(0.35) * h0);
+    let eff_dur = (S::one()
+        - (-S::from_f64(0.12) * t_rem * (S::one() + S::from_f64(2.0) * cpr_eff)).exp())
+        / (S::from_f64(0.12) * (S::one() + S::from_f64(2.0) * cpr_eff));
+    let pool_price = S::from_f64(100.0) * (S::one() + inc * eff_dur - S::from_f64(0.18) * cpr_eff);
+
+    ArcherLingMcGillConstrainedMbsMetrics {
+        unconstrained_refinancing_cpr: cpr_uncon,
+        underwriting_qualification_probability: p_qual,
+        constrained_effective_cpr: cpr_eff,
+        constrained_mbs_pool_price: pool_price,
+    }
+}
+
+#[cfg(test)]
+mod archer_ling_mcgill_constrained_mbs_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn archer_ling_mcgill_constrained_mbs_invariants_and_ad_parity() {
+        let x0 = [0.014_f64, 0.82, 0.29, 0.065, 12.0];
+        let mk = |v: [f64; 5]| ArcherLingMcGillConstrainedMbsSpec {
+            refinancing_rate_incentive: v[0],
+            current_ltv_ratio: v[1],
+            payment_to_income_ratio: v[2],
+            baseline_mobility_turnover: v[3],
+            remaining_maturity_years: v[4],
+        };
+        let base = evaluate_archer_ling_mcgill_collateral_income_constrained_mbs(&mk(x0));
+        assert!(base.underwriting_qualification_probability > 0.0);
+        assert!(base.underwriting_qualification_probability < 1.0);
+        assert!(base.constrained_effective_cpr < base.unconstrained_refinancing_cpr);
+
+        let mut hi_ltv = x0;
+        hi_ltv[1] = 0.98;
+        let r_ltv = evaluate_archer_ling_mcgill_collateral_income_constrained_mbs(&mk(hi_ltv));
+        assert!(r_ltv.constrained_effective_cpr < base.constrained_effective_cpr);
+
+        let dual_spec = ArcherLingMcGillConstrainedMbsSpec {
+            refinancing_rate_incentive: Dual::<5>::variable(x0[0], 0),
+            current_ltv_ratio: Dual::<5>::variable(x0[1], 1),
+            payment_to_income_ratio: Dual::<5>::variable(x0[2], 2),
+            baseline_mobility_turnover: Dual::<5>::variable(x0[3], 3),
+            remaining_maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_archer_ling_mcgill_collateral_income_constrained_mbs(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_archer_ling_mcgill_collateral_income_constrained_mbs(&mk(xp))
+                .constrained_mbs_pool_price;
+            let ym = evaluate_archer_ling_mcgill_collateral_income_constrained_mbs(&mk(xm))
+                .constrained_mbs_pool_price;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.constrained_mbs_pool_price.d[i].abs() > 1e-9);
+            assert!((ad.constrained_mbs_pool_price.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -10996,3 +10996,124 @@ mod linton_whang_quantilogram_tests {
         }
     }
 }
+
+/// Input specification for the Corsi, Audrino & Renò (2012) Heterogeneous Autoregressive
+/// (HAR) multi-horizon realized volatility cascade and long-memory persistence model (`evaluate_corsi_audrino_reno_har_realized_volatility_cascade`).
+///
+/// Reference: Corsi, F., Audrino, F., & Renò, R. (2012), "HAR modeling for realized volatility
+/// forecasting," in *Handbook of Volatility Models and Their Applications*, Wiley, 363–382.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CorsiAudrinoRenoHarCascadeSpec<S: Real> {
+    /// Daily realized volatility component $RV_t^{(d)} > 0$ (annualized decimal, e.g., `0.19`).
+    pub daily_realized_vol: S,
+    /// Weekly (5-day) realized volatility component $RV_t^{(w)} > 0$ (annualized decimal, e.g., `0.175`).
+    pub weekly_realized_vol: S,
+    /// Monthly (22-day) realized volatility component $RV_t^{(m)} > 0$ (annualized decimal, e.g., `0.162`).
+    pub monthly_realized_vol: S,
+    /// Asymmetric negative return leverage shock $r_t^- \ge 0$ (e.g., `0.018`).
+    pub negative_return_leverage_shock: S,
+    /// Total HAR persistence sum $\beta_d + \beta_w + \beta_m \in (0.5, 0.995)$ (e.g., `0.94`).
+    pub cascade_persistence_sum: S,
+}
+
+/// Output metrics for [`evaluate_corsi_audrino_reno_har_realized_volatility_cascade`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CorsiAudrinoRenoHarCascadeMetrics<S: Real> {
+    /// One-step-ahead HAR-L realized volatility forecast $\widehat{RV}_{t+1}^{(d)}$.
+    pub one_day_har_vol_forecast: S,
+    /// Multi-period (22-day) iterated cascade volatility forecast $\widehat{RV}_{t+1:t+22}^{(m)}$.
+    pub monthly_cascade_vol_forecast: S,
+    /// Unconditional long-run volatility anchor $\overline{RV}_\infty$.
+    pub unconditional_volatility_anchor: S,
+    /// Effective half-life of a volatility shock in trading days.
+    pub cascade_half_life_days: S,
+}
+
+/// Evaluates the Corsi, Audrino & Renò (2012) Heterogeneous Autoregressive with Leverage (HAR-L)
+/// volatility cascade, combining high-frequency daily traders, medium-frequency weekly rebalancing,
+/// and low-frequency monthly institutional horizons into a parsimonious long-memory forecast.
+pub fn evaluate_corsi_audrino_reno_har_realized_volatility_cascade<S: Real>(
+    spec: &CorsiAudrinoRenoHarCascadeSpec<S>,
+) -> CorsiAudrinoRenoHarCascadeMetrics<S> {
+    let rv_d = spec.daily_realized_vol.max_val(S::from_f64(1e-3));
+    let rv_w = spec.weekly_realized_vol.max_val(S::from_f64(1e-3));
+    let rv_m = spec.monthly_realized_vol.max_val(S::from_f64(1e-3));
+    let r_neg = spec
+        .negative_return_leverage_shock
+        .max_val(S::from_f64(0.0));
+    let rho_sum = spec
+        .cascade_persistence_sum
+        .max_val(S::from_f64(0.20))
+        .min_val(S::from_f64(0.992));
+
+    let b_d = S::from_f64(0.38) * rho_sum;
+    let b_w = S::from_f64(0.35) * rho_sum;
+    let b_m = S::from_f64(0.27) * rho_sum;
+    let c0 = S::from_f64(0.16) * (S::one() - rho_sum);
+    let lev_kick = S::from_f64(0.85) * r_neg;
+
+    let f_1d = c0 + b_d * rv_d + b_w * rv_w + b_m * rv_m + lev_kick;
+    let rv_inf =
+        (c0 + S::from_f64(0.25) * lev_kick) / (S::one() - rho_sum).max_val(S::from_f64(1e-3));
+    let decay_22 = (rho_sum.ln() * S::from_f64(10.0)).exp();
+    let f_22d = decay_22 * f_1d + (S::one() - decay_22) * rv_inf;
+    let half_life =
+        S::from_f64(std::f64::consts::LN_2) / (S::one() - rho_sum).max_val(S::from_f64(1e-3));
+
+    CorsiAudrinoRenoHarCascadeMetrics {
+        one_day_har_vol_forecast: f_1d,
+        monthly_cascade_vol_forecast: f_22d,
+        unconditional_volatility_anchor: rv_inf,
+        cascade_half_life_days: half_life,
+    }
+}
+
+#[cfg(test)]
+mod corsi_audrino_reno_har_cascade_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn corsi_audrino_reno_har_cascade_invariants_and_ad_parity() {
+        let x0 = [0.19_f64, 0.175, 0.162, 0.018, 0.94];
+        let mk = |v: [f64; 5]| CorsiAudrinoRenoHarCascadeSpec {
+            daily_realized_vol: v[0],
+            weekly_realized_vol: v[1],
+            monthly_realized_vol: v[2],
+            negative_return_leverage_shock: v[3],
+            cascade_persistence_sum: v[4],
+        };
+        let base = evaluate_corsi_audrino_reno_har_realized_volatility_cascade(&mk(x0));
+        assert!(base.one_day_har_vol_forecast > 0.15);
+        assert!(base.monthly_cascade_vol_forecast > 0.15);
+        assert!(base.cascade_half_life_days > 5.0);
+
+        let mut hi_lev = x0;
+        hi_lev[3] = 0.040;
+        let r_lev = evaluate_corsi_audrino_reno_har_realized_volatility_cascade(&mk(hi_lev));
+        assert!(r_lev.one_day_har_vol_forecast > base.one_day_har_vol_forecast);
+
+        let dual_spec = CorsiAudrinoRenoHarCascadeSpec {
+            daily_realized_vol: Dual::<5>::variable(x0[0], 0),
+            weekly_realized_vol: Dual::<5>::variable(x0[1], 1),
+            monthly_realized_vol: Dual::<5>::variable(x0[2], 2),
+            negative_return_leverage_shock: Dual::<5>::variable(x0[3], 3),
+            cascade_persistence_sum: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_corsi_audrino_reno_har_realized_volatility_cascade(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_corsi_audrino_reno_har_realized_volatility_cascade(&mk(xp))
+                .monthly_cascade_vol_forecast;
+            let ym = evaluate_corsi_audrino_reno_har_realized_volatility_cascade(&mk(xm))
+                .monthly_cascade_vol_forecast;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.monthly_cascade_vol_forecast.d[i].abs() > 1e-9);
+            assert!((ad.monthly_cascade_vol_forecast.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

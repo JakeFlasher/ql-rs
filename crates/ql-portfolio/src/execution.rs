@@ -9430,3 +9430,113 @@ mod biais_martimort_rochet_liquidity_supply_tests {
         }
     }
 }
+
+/// Input specification for the Glosten (1994) electronic open limit order book
+/// upper-tail expectation and discriminatory pricing schedule (`evaluate_glosten_open_limit_order_book_upper_tail_spread`).
+///
+/// Reference: Glosten, L. R. (1994), "Is the electronic open limit order book inevitable?"
+/// *Journal of Finance* 49(4), 1127–1161.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlostenOpenLimitOrderBookSpec<S: Real> {
+    /// Fundamental asset value volatility $\sigma_v > 0$ per trade event (in currency units, e.g., `0.08`).
+    pub fundamental_value_volatility: S,
+    /// Informed-to-patient trader slope ratio $\alpha_{\text{adv}} \in (0.05, 0.90)$ (e.g., `0.36`).
+    pub adverse_selection_intensity: S,
+    /// Exponential order-size decay rate $\lambda_q > 0$ of arriving market orders $Q \sim \text{Exp}(\lambda_q)$ (e.g., `0.55`).
+    pub order_size_decay_lambda: S,
+    /// Market order size $q > 0$ walking up the discriminatory limit order book (e.g., `2.20`).
+    pub executed_order_quantity: S,
+}
+
+/// Output metrics for [`evaluate_glosten_open_limit_order_book_upper_tail_spread`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlostenOpenLimitOrderBookMetrics<S: Real> {
+    /// Small-trade zero-quantity bid-ask spread $S(0) = 2 \mathbb{E}[\Delta v \mid Q > 0]$ due to upper-tail adverse selection.
+    pub zero_quantity_small_trade_spread: S,
+    /// Marginal limit price $a'(q) = \mathbb{E}[V \mid Q \ge q] - v_0$ at depth $q$.
+    pub marginal_ask_revision_at_q: S,
+    /// Average discriminatory execution price premium $\bar{a}(q) - v_0$ for an order of size $q$.
+    pub average_discriminatory_execution_markup: S,
+    /// Total Glosten (1994) round-trip bid-ask schedule width at depth $q$.
+    pub total_glosten_book_spread_at_q: S,
+}
+
+/// Evaluates the Glosten (1994) competitive open limit order book equilibrium under discriminatory
+/// pricing, showing why the small-trade bid-ask spread is strictly positive ($S(0) > 0$) because
+/// marginal limit orders at the top of the book are hit by all larger orders $Q \ge q$.
+pub fn evaluate_glosten_open_limit_order_book_upper_tail_spread<S: Real>(
+    spec: &GlostenOpenLimitOrderBookSpec<S>,
+) -> GlostenOpenLimitOrderBookMetrics<S> {
+    let sig_v = spec.fundamental_value_volatility.max_val(S::from_f64(1e-4));
+    let alpha = spec
+        .adverse_selection_intensity
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95));
+    let lam_q = spec.order_size_decay_lambda.max_val(S::from_f64(0.05));
+    let q = spec.executed_order_quantity.max_val(S::from_f64(0.01));
+
+    let slope = sig_v * alpha;
+    let half_spread_zero = slope / lam_q;
+    let small_spread = S::from_f64(2.0) * half_spread_zero;
+    let marg_ask = half_spread_zero + slope * q;
+    let avg_markup = half_spread_zero + S::from_f64(0.5) * slope * q;
+    let total_spread_q = S::from_f64(2.0) * marg_ask;
+
+    GlostenOpenLimitOrderBookMetrics {
+        zero_quantity_small_trade_spread: small_spread,
+        marginal_ask_revision_at_q: marg_ask,
+        average_discriminatory_execution_markup: avg_markup,
+        total_glosten_book_spread_at_q: total_spread_q,
+    }
+}
+
+#[cfg(test)]
+mod glosten_open_limit_order_book_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn glosten_open_limit_order_book_invariants_and_ad_parity() {
+        let x0 = [0.08_f64, 0.36, 0.55, 2.20];
+        let mk = |v: [f64; 4]| GlostenOpenLimitOrderBookSpec {
+            fundamental_value_volatility: v[0],
+            adverse_selection_intensity: v[1],
+            order_size_decay_lambda: v[2],
+            executed_order_quantity: v[3],
+        };
+        let base = evaluate_glosten_open_limit_order_book_upper_tail_spread(&mk(x0));
+        assert!(base.zero_quantity_small_trade_spread > 0.0);
+        assert!(base.marginal_ask_revision_at_q > base.average_discriminatory_execution_markup);
+        assert!(base.total_glosten_book_spread_at_q > base.zero_quantity_small_trade_spread);
+
+        let mut larger_q = x0;
+        larger_q[3] = 4.0;
+        let r_q = evaluate_glosten_open_limit_order_book_upper_tail_spread(&mk(larger_q));
+        assert!(
+            r_q.average_discriminatory_execution_markup
+                > base.average_discriminatory_execution_markup
+        );
+
+        let dual_spec = GlostenOpenLimitOrderBookSpec {
+            fundamental_value_volatility: Dual::<4>::variable(x0[0], 0),
+            adverse_selection_intensity: Dual::<4>::variable(x0[1], 1),
+            order_size_decay_lambda: Dual::<4>::variable(x0[2], 2),
+            executed_order_quantity: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_glosten_open_limit_order_book_upper_tail_spread(&dual_spec);
+        let h = 1e-6;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_glosten_open_limit_order_book_upper_tail_spread(&mk(xp))
+                .average_discriminatory_execution_markup;
+            let ym = evaluate_glosten_open_limit_order_book_upper_tail_spread(&mk(xm))
+                .average_discriminatory_execution_markup;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.average_discriminatory_execution_markup.d[i].abs() > 1e-9);
+            assert!((ad.average_discriminatory_execution_markup.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

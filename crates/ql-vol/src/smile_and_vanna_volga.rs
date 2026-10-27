@@ -5401,3 +5401,112 @@ mod evaluate_fukasawa_normalizing_transformation_smile_tests {
         );
     }
 }
+
+/// Input specification for the Tehranchi (2009) long-maturity implied volatility
+/// asymptotic flattening and moment-generating smile formula (`evaluate_tehranchi_long_maturity_asymptotic_smile`).
+///
+/// Reference: Tehranchi, M. R. (2009), "Asymptotics of implied volatility far from maturity,"
+/// *Journal of Applied Probability* 46(3), 629–650.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TehranchiLongMaturitySmileSpec<S: Real> {
+    /// Asymptotic infinite-horizon implied variance $\sigma_\infty^2 = -8 \ln \mathbb{E}[(S_T/F_T)^{1/2}] / T$ (e.g., `0.042`).
+    pub asymptotic_infinite_variance: S,
+    /// Log-moneyness $k = \ln(K / F_T)$ at fixed strike-to-forward ratio (e.g., `-0.20`).
+    pub log_moneyness_k: S,
+    /// Cumulant skewness parameter $\kappa_3$ of $\ln(S_T / F_T)$ per unit time (e.g., `-0.015`).
+    pub cumulant_skewness_rate: S,
+    /// Finite-maturity variance convergence offset $c_1$ in $\sigma^2(k, T) = \sigma_\infty^2 + (c_1 + \dots)/T$ (e.g., `0.028`).
+    pub finite_maturity_offset_c1: S,
+    /// Option maturity $T > 0$ in years (e.g., `5.0`).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_tehranchi_long_maturity_asymptotic_smile`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TehranchiLongMaturitySmileMetrics<S: Real> {
+    /// Asymptotic infinite-maturity implied volatility $\sigma_\infty = \sqrt{\sigma_\infty^2}$.
+    pub asymptotic_backbone_volatility: S,
+    /// Long-maturity $1/T$-decaying implied volatility skew $\partial \sigma(k, T) / \partial k$.
+    pub long_horizon_decaying_skew: S,
+    /// Fitted long-maturity implied variance $\sigma_{\text{imp}}^2(k, T)$.
+    pub long_maturity_implied_variance: S,
+    /// Fitted long-maturity implied volatility $\sigma_{\text{imp}}(k, T)$.
+    pub long_maturity_implied_volatility: S,
+}
+
+/// Evaluates the Tehranchi (2009) long-maturity implied volatility expansion, proving that
+/// for fixed log-moneyness $k$, implied variance converges to $\sigma_\infty^2$ at rate $\mathcal{O}(1/T)$
+/// and the fixed-strike skew flattens as $\mathcal{O}(1/T)$ as $T \to \infty$.
+pub fn evaluate_tehranchi_long_maturity_asymptotic_smile<S: Real>(
+    spec: &TehranchiLongMaturitySmileSpec<S>,
+) -> TehranchiLongMaturitySmileMetrics<S> {
+    let var_inf = spec.asymptotic_infinite_variance.max_val(S::from_f64(1e-4));
+    let k = spec.log_moneyness_k;
+    let kap3 = spec.cumulant_skewness_rate;
+    let c1 = spec.finite_maturity_offset_c1;
+    let t = spec.maturity_years.max_val(S::from_f64(0.25));
+
+    let sig_inf = var_inf.sqrt();
+    let var_kt = (var_inf
+        + (c1 + kap3 * k / var_inf + S::from_f64(0.25) * k * k / (var_inf * t)) / t)
+        .max_val(S::from_f64(1e-5));
+    let sig_kt = var_kt.sqrt();
+    let dvar_dk = (kap3 / var_inf + S::from_f64(0.5) * k / (var_inf * t)) / t;
+    let skew_kt = dvar_dk / (S::from_f64(2.0) * sig_kt);
+
+    TehranchiLongMaturitySmileMetrics {
+        asymptotic_backbone_volatility: sig_inf,
+        long_horizon_decaying_skew: skew_kt,
+        long_maturity_implied_variance: var_kt,
+        long_maturity_implied_volatility: sig_kt,
+    }
+}
+
+#[cfg(test)]
+mod tehranchi_long_maturity_smile_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn tehranchi_long_maturity_smile_invariants_and_ad_parity() {
+        let x0 = [0.042_f64, -0.20, -0.015, 0.028, 5.0];
+        let mk = |v: [f64; 5]| TehranchiLongMaturitySmileSpec {
+            asymptotic_infinite_variance: v[0],
+            log_moneyness_k: v[1],
+            cumulant_skewness_rate: v[2],
+            finite_maturity_offset_c1: v[3],
+            maturity_years: v[4],
+        };
+        let base = evaluate_tehranchi_long_maturity_asymptotic_smile(&mk(x0));
+        assert!(base.long_maturity_implied_volatility > base.asymptotic_backbone_volatility);
+        assert!(base.long_horizon_decaying_skew < 0.0);
+
+        let mut very_long = x0;
+        very_long[4] = 25.0;
+        let r_long = evaluate_tehranchi_long_maturity_asymptotic_smile(&mk(very_long));
+        assert!(r_long.long_horizon_decaying_skew.abs() < base.long_horizon_decaying_skew.abs());
+
+        let dual_spec = TehranchiLongMaturitySmileSpec {
+            asymptotic_infinite_variance: Dual::<5>::variable(x0[0], 0),
+            log_moneyness_k: Dual::<5>::variable(x0[1], 1),
+            cumulant_skewness_rate: Dual::<5>::variable(x0[2], 2),
+            finite_maturity_offset_c1: Dual::<5>::variable(x0[3], 3),
+            maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_tehranchi_long_maturity_asymptotic_smile(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_tehranchi_long_maturity_asymptotic_smile(&mk(xp))
+                .long_maturity_implied_volatility;
+            let ym = evaluate_tehranchi_long_maturity_asymptotic_smile(&mk(xm))
+                .long_maturity_implied_volatility;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.long_maturity_implied_volatility.d[i].abs() > 1e-9);
+            assert!((ad.long_maturity_implied_volatility.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

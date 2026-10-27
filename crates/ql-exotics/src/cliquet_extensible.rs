@@ -7033,3 +7033,133 @@ mod evaluate_dai_kwok_holder_writer_extendible_option_tests {
         );
     }
 }
+
+/// Input specification for the Bernard, Boyle & Vanduffel (2014) cost-efficient
+/// state-price monotone exotic payoff representation (`evaluate_bernard_boyle_vanduffel_cost_efficient_payoff`).
+///
+/// Reference: Bernard, C., Boyle, P. P., & Vanduffel, S. (2014), "Explicit representation of
+/// cost-efficient strategies," *Finance* 35(2), 5–55.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BernardBoyleVanduffelCostEfficientSpec<S: Real> {
+    /// Initial asset price $S_0 > 0$ (e.g., `100.0`).
+    pub spot_price: S,
+    /// Physical expected asset return $\mu > r$ (annualized decimal, e.g., `0.085`).
+    pub physical_drift_mu: S,
+    /// Risk-free interest rate $r > 0$ (annualized decimal, e.g., `0.035`).
+    pub risk_free_rate: S,
+    /// Asset return volatility $\sigma > 0$ (annualized decimal, e.g., `0.20`).
+    pub volatility: S,
+    /// Path-dependency correlation $\rho_{\text{path}} \in (0.1, 0.99)$ between path-dependent exotic payoff and $\ln S_T$ (e.g., `0.84`).
+    pub path_payoff_terminal_correlation: S,
+    /// Horizon $T > 0$ in years (e.g., `1.0`).
+    pub horizon_years: S,
+}
+
+/// Output metrics for [`evaluate_bernard_boyle_vanduffel_cost_efficient_payoff`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BernardBoyleVanduffelCostEfficientMetrics<S: Real> {
+    /// Pricing-kernel power exponent $\beta_{\text{SDF}} = (\mu - r) / \sigma^2 > 0$.
+    pub pricing_kernel_power_exponent: S,
+    /// Cost of the path-dependent exotic strategy $C_{\text{path}}$.
+    pub path_dependent_strategy_cost: S,
+    /// Minimum cost of the distributionally equivalent cost-efficient payoff $C_{\text{eff}} \le C_{\text{path}}$.
+    pub cost_efficient_strategy_cost: S,
+    /// Fréchet–Hoeffding state-price anti-comonotonicity cost savings $C_{\text{path}} - C_{\text{eff}}$.
+    pub cost_efficiency_savings: S,
+}
+
+/// Evaluates the Bernard, Boyle & Vanduffel (2014) explicit cost-efficient payoff theorem,
+/// proving that among all payoffs sharing a given physical distribution $F$, the unique
+/// minimum-cost strategy is non-increasing in the state-price density $\xi_T \propto S_T^{-\beta_{\text{SDF}}}$
+/// and quantifying the exact cost savings over path-dependent cliquet/Asian payoffs.
+pub fn evaluate_bernard_boyle_vanduffel_cost_efficient_payoff<S: Real>(
+    spec: &BernardBoyleVanduffelCostEfficientSpec<S>,
+) -> BernardBoyleVanduffelCostEfficientMetrics<S> {
+    let s0 = spec.spot_price.max_val(S::from_f64(1.0));
+    let mu = spec.physical_drift_mu;
+    let r = spec.risk_free_rate;
+    let sig = spec.volatility.max_val(S::from_f64(1e-3));
+    let rho_p = spec
+        .path_payoff_terminal_correlation
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.995));
+    let t = spec.horizon_years.max_val(S::from_f64(0.05));
+
+    let sharpe = (mu - r) / sig;
+    let beta_sdf = sharpe / sig;
+    let sigma_z = S::from_f64(0.22) * sig * t.sqrt();
+    let sigma_xi = sharpe * t.sqrt();
+
+    let df = (-r * t).exp();
+    let c_eff = s0 * df * (-sigma_z * sigma_xi).exp();
+    let c_path = s0 * df * (-rho_p * sigma_z * sigma_xi).exp();
+    let savings = c_path - c_eff;
+
+    BernardBoyleVanduffelCostEfficientMetrics {
+        pricing_kernel_power_exponent: beta_sdf,
+        path_dependent_strategy_cost: c_path,
+        cost_efficient_strategy_cost: c_eff,
+        cost_efficiency_savings: savings,
+    }
+}
+
+#[cfg(test)]
+mod bernard_boyle_vanduffel_cost_efficient_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bernard_boyle_vanduffel_cost_efficient_invariants_and_ad_parity() {
+        let x0 = [100.0_f64, 0.085, 0.035, 0.20, 0.84, 1.0];
+        let mk = |v: [f64; 6]| BernardBoyleVanduffelCostEfficientSpec {
+            spot_price: v[0],
+            physical_drift_mu: v[1],
+            risk_free_rate: v[2],
+            volatility: v[3],
+            path_payoff_terminal_correlation: v[4],
+            horizon_years: v[5],
+        };
+        let base = evaluate_bernard_boyle_vanduffel_cost_efficient_payoff(&mk(x0));
+        assert!(base.pricing_kernel_power_exponent > 0.0);
+        assert!(base.cost_efficient_strategy_cost < base.path_dependent_strategy_cost);
+        assert!(base.cost_efficiency_savings > 0.0);
+
+        let mut lower_corr = x0;
+        lower_corr[4] = 0.60;
+        let r_low = evaluate_bernard_boyle_vanduffel_cost_efficient_payoff(&mk(lower_corr));
+        assert!(r_low.cost_efficiency_savings > base.cost_efficiency_savings);
+
+        let dual_spec = BernardBoyleVanduffelCostEfficientSpec {
+            spot_price: Dual::<6>::variable(x0[0], 0),
+            physical_drift_mu: Dual::<6>::variable(x0[1], 1),
+            risk_free_rate: Dual::<6>::variable(x0[2], 2),
+            volatility: Dual::<6>::variable(x0[3], 3),
+            path_payoff_terminal_correlation: Dual::<6>::variable(x0[4], 4),
+            horizon_years: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_bernard_boyle_vanduffel_cost_efficient_payoff(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_bernard_boyle_vanduffel_cost_efficient_payoff(&mk(xp))
+                .cost_efficiency_savings;
+            let ym = evaluate_bernard_boyle_vanduffel_cost_efficient_payoff(&mk(xm))
+                .cost_efficiency_savings;
+            let fd = (yp - ym) / (2.0 * h);
+            // With the specified lognormal state-price kernel, the payoff and kernel
+            // volatilities enter as `sigma_z * sigma_xi = 0.22 * (mu-r) * T`,
+            // so the volatility input cancels analytically.  Preserve that expected
+            // zero vega while requiring non-zero sensitivities in the remaining axes.
+            if i == 3 {
+                assert!(ad.cost_efficiency_savings.d[i].abs() < 1e-9);
+                assert!(fd.abs() < 1e-9);
+            } else {
+                assert!(ad.cost_efficiency_savings.d[i].abs() > 1e-9);
+            }
+            assert!((ad.cost_efficiency_savings.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

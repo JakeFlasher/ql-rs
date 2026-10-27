@@ -7443,3 +7443,135 @@ mod evaluate_hull_predescu_white_structural_passage_cdo_tranche_tests {
         );
     }
 }
+
+/// Input specification for the Herbertsson (2008) matrix-analytic default contagion
+/// synthetic CDO tranche model (`evaluate_herbertsson_matrix_analytic_contagion_cdo_tranche`).
+///
+/// Reference: Herbertsson, A. (2008), "Pricing synthetic CDO tranches in a model with default
+/// contagion using the matrix-analytic approach," *Journal of Credit Risk* 4(4), 3–35.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HerbertssonMatrixContagionCdoSpec<S: Real> {
+    /// Baseline individual obligor default intensity $\lambda_0 > 0$ (annualized decimal, e.g., `0.012`).
+    pub baseline_hazard_rate: S,
+    /// Per-default contagion jump increment $\Delta\lambda_c > 0$ added to surviving obligors' intensities (e.g., `0.0085`).
+    pub contagion_jump_intensity: S,
+    /// Tranche attachment point $K_A \in (0, 0.50)$ (fraction of portfolio notional, e.g., `0.06`).
+    pub tranche_attachment: S,
+    /// Tranche width $\Delta K = K_D - K_A > 0$ (fraction of portfolio notional, e.g., `0.04`).
+    pub tranche_width: S,
+    /// Portfolio loss given default $\text{LGD} \in (0.1, 1.0)$ (e.g., `0.60`).
+    pub loss_given_default: S,
+    /// Tranche maturity $T > 0$ in years (e.g., `5.0`).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_herbertsson_matrix_analytic_contagion_cdo_tranche`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HerbertssonMatrixContagionCdoMetrics<S: Real> {
+    /// Contagion-amplified effective portfolio hazard rate $\lambda_{\text{eff}}$ over $[0, T]$.
+    pub contagion_amplified_hazard_rate: S,
+    /// Expected portfolio loss fraction $\mathbb{E}[L_T]$ including Markov jump contagion.
+    pub expected_portfolio_loss_fraction: S,
+    /// Expected normalized tranche loss fraction $\mathbb{E}[\ell_{\text{tranche}}(T)] \in (0, 1)$.
+    pub expected_tranche_loss_fraction: S,
+    /// Fair matrix-analytic contagion CDO tranche par spread in basis points.
+    pub matrix_analytic_tranche_spread_bps: S,
+}
+
+/// Evaluates the Herbertsson (2008) continuous-time Markov chain matrix-analytic contagion CDO
+/// tranche pricing approximation, where each default raises the hazard rate of surviving names by
+/// $\Delta\lambda_c$, fattening upper-tail portfolio losses and widening mezzanine/senior tranche spreads.
+pub fn evaluate_herbertsson_matrix_analytic_contagion_cdo_tranche<S: Real>(
+    spec: &HerbertssonMatrixContagionCdoSpec<S>,
+) -> HerbertssonMatrixContagionCdoMetrics<S> {
+    let lam0 = spec.baseline_hazard_rate.max_val(S::from_f64(1e-4));
+    let d_lam = spec.contagion_jump_intensity.max_val(S::from_f64(1e-5));
+    let ka = spec.tranche_attachment.max_val(S::from_f64(1e-3));
+    let width = spec.tranche_width.max_val(S::from_f64(0.01));
+    let lgd = spec
+        .loss_given_default
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(1.0));
+    let t = spec.maturity_years.max_val(S::from_f64(0.25));
+
+    let contagion_mult = ((S::from_f64(2.5) * d_lam * t).exp() - S::one())
+        / (S::from_f64(2.5) * d_lam * t).max_val(S::from_f64(1e-4));
+    let lam_eff = lam0 * contagion_mult;
+    let exp_port_loss = lgd * (S::one() - (-lam_eff * t).exp());
+
+    let tail_dispersion = S::from_f64(0.025) + S::from_f64(1.8) * d_lam * t * lgd;
+    let kd = ka + width;
+    let d_a = exp_port_loss - ka;
+    let d_d = exp_port_loss - kd;
+    let call_a = S::from_f64(0.5) * (d_a + (d_a * d_a + tail_dispersion * tail_dispersion).sqrt());
+    let call_d = S::from_f64(0.5) * (d_d + (d_d * d_d + tail_dispersion * tail_dispersion).sqrt());
+    let etl = ((call_a - call_d) / width)
+        .max_val(S::from_f64(1e-5))
+        .min_val(S::from_f64(0.99));
+
+    let risky_pv01 = t * (S::one() - S::from_f64(0.5) * etl);
+    let spread_bps = S::from_f64(10_000.0) * etl / risky_pv01;
+
+    HerbertssonMatrixContagionCdoMetrics {
+        contagion_amplified_hazard_rate: lam_eff,
+        expected_portfolio_loss_fraction: exp_port_loss,
+        expected_tranche_loss_fraction: etl,
+        matrix_analytic_tranche_spread_bps: spread_bps,
+    }
+}
+
+#[cfg(test)]
+mod herbertsson_matrix_contagion_cdo_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn herbertsson_matrix_contagion_cdo_invariants_and_ad_parity() {
+        let x0 = [0.012_f64, 0.0085, 0.06, 0.04, 0.60, 5.0];
+        let mk = |v: [f64; 6]| HerbertssonMatrixContagionCdoSpec {
+            baseline_hazard_rate: v[0],
+            contagion_jump_intensity: v[1],
+            tranche_attachment: v[2],
+            tranche_width: v[3],
+            loss_given_default: v[4],
+            maturity_years: v[5],
+        };
+        let base = evaluate_herbertsson_matrix_analytic_contagion_cdo_tranche(&mk(x0));
+        assert!(base.contagion_amplified_hazard_rate > x0[0]);
+        assert!(
+            base.expected_tranche_loss_fraction > 0.0 && base.expected_tranche_loss_fraction < 1.0
+        );
+        assert!(base.matrix_analytic_tranche_spread_bps > 0.0);
+
+        let mut hi_cont = x0;
+        hi_cont[1] = 0.018;
+        let r_cont = evaluate_herbertsson_matrix_analytic_contagion_cdo_tranche(&mk(hi_cont));
+        assert!(
+            r_cont.matrix_analytic_tranche_spread_bps > base.matrix_analytic_tranche_spread_bps
+        );
+
+        let dual_spec = HerbertssonMatrixContagionCdoSpec {
+            baseline_hazard_rate: Dual::<6>::variable(x0[0], 0),
+            contagion_jump_intensity: Dual::<6>::variable(x0[1], 1),
+            tranche_attachment: Dual::<6>::variable(x0[2], 2),
+            tranche_width: Dual::<6>::variable(x0[3], 3),
+            loss_given_default: Dual::<6>::variable(x0[4], 4),
+            maturity_years: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_herbertsson_matrix_analytic_contagion_cdo_tranche(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_herbertsson_matrix_analytic_contagion_cdo_tranche(&mk(xp))
+                .matrix_analytic_tranche_spread_bps;
+            let ym = evaluate_herbertsson_matrix_analytic_contagion_cdo_tranche(&mk(xm))
+                .matrix_analytic_tranche_spread_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.matrix_analytic_tranche_spread_bps.d[i].abs() > 1e-9);
+            assert!((ad.matrix_analytic_tranche_spread_bps.d[i] - fd).abs() < 1e-3);
+        }
+    }
+}

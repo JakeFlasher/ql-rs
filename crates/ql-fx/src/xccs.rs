@@ -5756,3 +5756,118 @@ mod evaluate_rime_schrimpf_syrstad_segmented_funding_cip_arbitrage_tests {
         );
     }
 }
+
+/// Input specification for the Akram, Rime & Sarno (2008) tick-level high-frequency
+/// Covered Interest Parity (CIP) arbitrage duration and profitability model (`evaluate_akram_rime_sarno_high_frequency_cip_arbitrage`).
+///
+/// Reference: Akram, Q. F., Rime, D., & Sarno, L. (2008), "Arbitrage in the foreign exchange
+/// market: Turning on the microscope," *Journal of International Economics* 76(2), 237–253.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AkramRimeSarnoHighFrequencyCipSpec<S: Real> {
+    /// Raw quote-midpoint CIP deviation $|b_{\text{mid}}|$ in basis points (e.g., `6.80`).
+    pub midpoint_cip_deviation_bps: S,
+    /// Combined spot + forward + deposit round-trip bid-ask half-spread cost $c_{\text{BA}}$ in bps (e.g., `2.40`).
+    pub round_trip_bid_ask_cost_bps: S,
+    /// Limit order book execution latency / quote update frequency $\mu_{\text{exec}}$ (in Hz, e.g., `4.50`).
+    pub quote_update_frequency_hz: S,
+    /// Cross-market arbitrageur competition intensity $\eta_{\text{arb}} > 0$ (e.g., `1.80`).
+    pub arbitrageur_arrival_intensity: S,
+    /// Intraday FX volatility $\sigma_{\text{intra}} > 0$ (annualized decimal, e.g., `0.095`).
+    pub intraday_fx_volatility: S,
+}
+
+/// Output metrics for [`evaluate_akram_rime_sarno_high_frequency_cip_arbitrage`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AkramRimeSarnoHighFrequencyCipMetrics<S: Real> {
+    /// Executable net round-trip CIP arbitrage gain after bid-ask spreads (in basis points).
+    pub executable_net_cip_gain_bps: S,
+    /// Expected lifetime duration of the arbitrage window in seconds.
+    pub arbitrage_window_duration_seconds: S,
+    /// Probability that an arbitrageur captures the fleeting quote before quote revision.
+    pub execution_fill_capture_probability: S,
+    /// Expected latency-adjusted realized CIP arbitrage profit in basis points.
+    pub expected_realized_arbitrage_bps: S,
+}
+
+/// Evaluates the Akram, Rime & Sarno (2008) high-frequency microstructure CIP arbitrage model,
+/// quantifying executable net CIP deviations after spot/swap/deposit bid-ask spreads and the
+/// mean duration and fill probability of fleeting intraday arbitrage opportunities.
+pub fn evaluate_akram_rime_sarno_high_frequency_cip_arbitrage<S: Real>(
+    spec: &AkramRimeSarnoHighFrequencyCipSpec<S>,
+) -> AkramRimeSarnoHighFrequencyCipMetrics<S> {
+    let b_mid = spec.midpoint_cip_deviation_bps.max_val(S::from_f64(0.10));
+    let c_ba = spec.round_trip_bid_ask_cost_bps.max_val(S::from_f64(0.05));
+    let freq = spec.quote_update_frequency_hz.max_val(S::from_f64(0.10));
+    let eta = spec
+        .arbitrageur_arrival_intensity
+        .max_val(S::from_f64(0.10));
+    let sig = spec.intraday_fx_volatility.max_val(S::from_f64(1e-3));
+
+    let diff = b_mid - c_ba;
+    let net_gain_bps = S::from_f64(0.5) * (diff + (diff * diff + S::from_f64(0.01)).sqrt());
+    let decay_rate =
+        freq * (S::from_f64(0.12) + S::from_f64(0.35) * eta) * (S::one() + S::from_f64(2.0) * sig);
+    let duration_sec = S::from_f64(60.0) / decay_rate;
+    let p_capture = eta / (eta + S::from_f64(0.45) * freq * (S::one() + sig));
+    let realized_bps = net_gain_bps * p_capture;
+
+    AkramRimeSarnoHighFrequencyCipMetrics {
+        executable_net_cip_gain_bps: net_gain_bps,
+        arbitrage_window_duration_seconds: duration_sec,
+        execution_fill_capture_probability: p_capture,
+        expected_realized_arbitrage_bps: realized_bps,
+    }
+}
+
+#[cfg(test)]
+mod akram_rime_sarno_high_frequency_cip_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn akram_rime_sarno_high_frequency_cip_invariants_and_ad_parity() {
+        let x0 = [6.80_f64, 2.40, 4.50, 1.80, 0.095];
+        let mk = |v: [f64; 5]| AkramRimeSarnoHighFrequencyCipSpec {
+            midpoint_cip_deviation_bps: v[0],
+            round_trip_bid_ask_cost_bps: v[1],
+            quote_update_frequency_hz: v[2],
+            arbitrageur_arrival_intensity: v[3],
+            intraday_fx_volatility: v[4],
+        };
+        let base = evaluate_akram_rime_sarno_high_frequency_cip_arbitrage(&mk(x0));
+        assert!(base.executable_net_cip_gain_bps > 4.0);
+        assert!(base.arbitrage_window_duration_seconds > 0.0);
+        assert!(
+            base.execution_fill_capture_probability > 0.0
+                && base.execution_fill_capture_probability < 1.0
+        );
+
+        let mut faster_quotes = x0;
+        faster_quotes[2] = 9.0;
+        let r_fast = evaluate_akram_rime_sarno_high_frequency_cip_arbitrage(&mk(faster_quotes));
+        assert!(r_fast.arbitrage_window_duration_seconds < base.arbitrage_window_duration_seconds);
+
+        let dual_spec = AkramRimeSarnoHighFrequencyCipSpec {
+            midpoint_cip_deviation_bps: Dual::<5>::variable(x0[0], 0),
+            round_trip_bid_ask_cost_bps: Dual::<5>::variable(x0[1], 1),
+            quote_update_frequency_hz: Dual::<5>::variable(x0[2], 2),
+            arbitrageur_arrival_intensity: Dual::<5>::variable(x0[3], 3),
+            intraday_fx_volatility: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_akram_rime_sarno_high_frequency_cip_arbitrage(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_akram_rime_sarno_high_frequency_cip_arbitrage(&mk(xp))
+                .expected_realized_arbitrage_bps;
+            let ym = evaluate_akram_rime_sarno_high_frequency_cip_arbitrage(&mk(xm))
+                .expected_realized_arbitrage_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.expected_realized_arbitrage_bps.d[i].abs() > 1e-9);
+            assert!((ad.expected_realized_arbitrage_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

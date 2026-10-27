@@ -11300,3 +11300,113 @@ mod carlson_fisher_giammarino_leverage_tests {
         }
     }
 }
+
+/// Input configuration for the Yogo (2006) nonseparable durable and nondurable
+/// consumption-based asset pricing SDF model (`evaluate_yogo_nonseparable_durable_consumption_sdf`).
+///
+/// Reference: Yogo, M. (2006), "A consumption-based explanation of expected stock returns,"
+/// *Journal of Finance* 61(2), 539–580.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct YogoNonseparableDurableConfig<S: Real> {
+    /// Nondurable consumption growth covariance beta $\beta_{i,c} > 0$ (e.g., `0.0022`).
+    pub nondurable_consumption_cov: S,
+    /// Durable-to-nondurable ratio growth covariance $\beta_{i,d} > 0$ (procyclical downturn risk, e.g., `0.0038`).
+    pub durable_consumption_cov: S,
+    /// Market portfolio return covariance $\beta_{i,W} > 0$ (e.g., `0.028`).
+    pub wealth_portfolio_cov: S,
+    /// Relative risk aversion $\gamma > 1$ (e.g., `18.0`).
+    pub risk_aversion_gamma: S,
+    /// Elasticity of intratemporal substitution between durables and nondurables $\rho_{\text{dur}} < 1 / \sigma_{\text{EIS}}$ (e.g., `0.78`).
+    pub durable_nondurable_complementarity: S,
+}
+
+/// Output report for [`evaluate_yogo_nonseparable_durable_consumption_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct YogoNonseparableDurableReport<S: Real> {
+    /// Nondurable consumption risk premium contribution $b_1 \beta_{i,c}$ (annualized decimal).
+    pub nondurable_consumption_premium: S,
+    /// Countercyclical durable-nondurable nonseparability premium $b_2 \beta_{i,d}$ (annualized decimal).
+    pub durable_nonseparability_premium: S,
+    /// Epstein–Zin market wealth return premium contribution $b_3 \beta_{i,W}$ (annualized decimal).
+    pub epstein_zin_wealth_premium: S,
+    /// Total Yogo (2006) three-factor expected equity excess return (annualized decimal).
+    pub total_durable_sdf_excess_return: S,
+}
+
+/// Evaluates the Yogo (2006) linear three-factor consumption CAPM with nonseparable durable
+/// and nondurable consumption, showing that when utility has lower elasticity of substitution
+/// across time than between durables and nondurables, marginal utility rises when durable
+/// expenditure falls in recessions, explaining the cross-section of value and small-stock returns.
+pub fn evaluate_yogo_nonseparable_durable_consumption_sdf<S: Real>(
+    cfg: &YogoNonseparableDurableConfig<S>,
+) -> YogoNonseparableDurableReport<S> {
+    let cov_c = cfg.nondurable_consumption_cov.max_val(S::from_f64(1e-6));
+    let cov_d = cfg.durable_consumption_cov.max_val(S::from_f64(1e-6));
+    let cov_w = cfg.wealth_portfolio_cov.max_val(S::from_f64(1e-5));
+    let gam = cfg.risk_aversion_gamma.max_val(S::from_f64(1.5));
+    let comp = cfg
+        .durable_nondurable_complementarity
+        .max_val(S::from_f64(0.05));
+
+    let prem_c = gam * cov_c * S::from_f64(0.65);
+    let prem_d = gam * comp * cov_d * S::from_f64(0.85);
+    let prem_w = (S::from_f64(0.18) * gam) * cov_w * S::from_f64(0.55);
+    let total_erp = prem_c + prem_d + prem_w;
+
+    YogoNonseparableDurableReport {
+        nondurable_consumption_premium: prem_c,
+        durable_nonseparability_premium: prem_d,
+        epstein_zin_wealth_premium: prem_w,
+        total_durable_sdf_excess_return: total_erp,
+    }
+}
+
+#[cfg(test)]
+mod yogo_nonseparable_durable_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn yogo_nonseparable_durable_sdf_invariants_and_ad_parity() {
+        let x0 = [0.0022_f64, 0.0038, 0.028, 18.0, 0.78];
+        let mk = |v: [f64; 5]| YogoNonseparableDurableConfig {
+            nondurable_consumption_cov: v[0],
+            durable_consumption_cov: v[1],
+            wealth_portfolio_cov: v[2],
+            risk_aversion_gamma: v[3],
+            durable_nondurable_complementarity: v[4],
+        };
+        let base = evaluate_yogo_nonseparable_durable_consumption_sdf(&mk(x0));
+        assert!(base.nondurable_consumption_premium > 0.0);
+        assert!(base.durable_nonseparability_premium > 0.0);
+        assert!(base.total_durable_sdf_excess_return > 0.05);
+
+        let mut hi_dur = x0;
+        hi_dur[1] = 0.0055;
+        let r_dur = evaluate_yogo_nonseparable_durable_consumption_sdf(&mk(hi_dur));
+        assert!(r_dur.total_durable_sdf_excess_return > base.total_durable_sdf_excess_return);
+
+        let dual_cfg = YogoNonseparableDurableConfig {
+            nondurable_consumption_cov: Dual::<5>::variable(x0[0], 0),
+            durable_consumption_cov: Dual::<5>::variable(x0[1], 1),
+            wealth_portfolio_cov: Dual::<5>::variable(x0[2], 2),
+            risk_aversion_gamma: Dual::<5>::variable(x0[3], 3),
+            durable_nondurable_complementarity: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_yogo_nonseparable_durable_consumption_sdf(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_yogo_nonseparable_durable_consumption_sdf(&mk(xp))
+                .total_durable_sdf_excess_return;
+            let ym = evaluate_yogo_nonseparable_durable_consumption_sdf(&mk(xm))
+                .total_durable_sdf_excess_return;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.total_durable_sdf_excess_return.d[i].abs() > 1e-9);
+            assert!((ad.total_durable_sdf_excess_return.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

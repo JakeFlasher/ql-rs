@@ -9009,3 +9009,116 @@ mod evaluate_balduzzi_lynch_transaction_cost_predictability_allocation_tests {
         );
     }
 }
+
+/// Input specification for the Campbell, Chan & Viceira (2003) multivariate VAR
+/// strategic asset allocation and intertemporal hedging demand model (`evaluate_campbell_chan_viceira_multivariate_strategic_allocation`).
+///
+/// Reference: Campbell, J. Y., Chan, Y. L., & Viceira, L. M. (2003), "A multivariate model of
+/// strategic asset allocation," *Journal of Financial Economics* 67(1), 41–80.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CampbellChanViceiraStrategicSpec<S: Real> {
+    /// Expected log excess stock return $\mu_e + \frac{1}{2}\sigma_e^2$ (annualized decimal, e.g., `0.068`).
+    pub expected_excess_return: S,
+    /// Stock return volatility $\sigma_e > 0$ (annualized decimal, e.g., `0.165`).
+    pub return_volatility: S,
+    /// Relative risk aversion $\gamma > 1$ under Epstein–Zin / power utility (e.g., `5.0`).
+    pub relative_risk_aversion: S,
+    /// Negative correlation between stock returns and discount-rate news $-\rho_{e,\text{DR}} > 0$ (e.g., `0.42`).
+    pub discount_rate_mean_reversion_cov: S,
+    /// Persistence of the dividend-price predictor $\phi_{\text{dp}} \in (0.1, 0.99)$ (e.g., `0.92`).
+    pub predictor_persistence_phi: S,
+}
+
+/// Output metrics for [`evaluate_campbell_chan_viceira_multivariate_strategic_allocation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CampbellChanViceiraStrategicMetrics<S: Real> {
+    /// Myopic Merton portfolio weight $\alpha_{\text{myopic}} = \frac{\mu_e + \frac{1}{2}\sigma_e^2}{\gamma \sigma_e^2}$.
+    pub myopic_equity_weight: S,
+    /// Intertemporal hedging demand $\alpha_{\text{hedge}}$ against reinvestment/discount-rate shocks.
+    pub intertemporal_hedging_demand: S,
+    /// Total strategic equity allocation $\alpha_{\text{total}} = \alpha_{\text{myopic}} + \alpha_{\text{hedge}}$.
+    pub total_strategic_equity_weight: S,
+    /// Share of total strategic equity demand explained by intertemporal hedging $\alpha_{\text{hedge}} / \alpha_{\text{total}}$.
+    pub hedging_share_of_total_demand: S,
+}
+
+/// Evaluates the Campbell, Chan & Viceira (2003) log-linearized VAR strategic asset allocation
+/// rule, decomposing total long-horizon equity demand into myopic risk-return demand and
+/// positive intertemporal hedging demand driven by return mean reversion.
+pub fn evaluate_campbell_chan_viceira_multivariate_strategic_allocation<S: Real>(
+    spec: &CampbellChanViceiraStrategicSpec<S>,
+) -> CampbellChanViceiraStrategicMetrics<S> {
+    let erp = spec.expected_excess_return.max_val(S::from_f64(1e-4));
+    let sig = spec.return_volatility.max_val(S::from_f64(1e-3));
+    let gam = spec.relative_risk_aversion.max_val(S::from_f64(1.05));
+    let cov_dr = spec.discount_rate_mean_reversion_cov;
+    let phi = spec
+        .predictor_persistence_phi
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.99));
+
+    let var = sig * sig;
+    let w_myo = erp / (gam * var);
+    let psi_persistence = phi / (S::one() - S::from_f64(0.96) * phi);
+    let w_hedge =
+        (S::one() - S::one() / gam) * (cov_dr / sig) * S::from_f64(0.045) * psi_persistence;
+    let w_tot = w_myo + w_hedge;
+    let h_share = w_hedge / w_tot.max_val(S::from_f64(1e-4));
+
+    CampbellChanViceiraStrategicMetrics {
+        myopic_equity_weight: w_myo,
+        intertemporal_hedging_demand: w_hedge,
+        total_strategic_equity_weight: w_tot,
+        hedging_share_of_total_demand: h_share,
+    }
+}
+
+#[cfg(test)]
+mod campbell_chan_viceira_strategic_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn campbell_chan_viceira_strategic_invariants_and_ad_parity() {
+        let x0 = [0.068_f64, 0.165, 5.0, 0.42, 0.92];
+        let mk = |v: [f64; 5]| CampbellChanViceiraStrategicSpec {
+            expected_excess_return: v[0],
+            return_volatility: v[1],
+            relative_risk_aversion: v[2],
+            discount_rate_mean_reversion_cov: v[3],
+            predictor_persistence_phi: v[4],
+        };
+        let base = evaluate_campbell_chan_viceira_multivariate_strategic_allocation(&mk(x0));
+        assert!(base.myopic_equity_weight > 0.0);
+        assert!(base.intertemporal_hedging_demand > 0.0);
+        assert!(base.total_strategic_equity_weight > base.myopic_equity_weight);
+
+        let mut log_util = x0;
+        log_util[2] = 1.05;
+        let r_log = evaluate_campbell_chan_viceira_multivariate_strategic_allocation(&mk(log_util));
+        assert!(r_log.hedging_share_of_total_demand < base.hedging_share_of_total_demand);
+
+        let dual_spec = CampbellChanViceiraStrategicSpec {
+            expected_excess_return: Dual::<5>::variable(x0[0], 0),
+            return_volatility: Dual::<5>::variable(x0[1], 1),
+            relative_risk_aversion: Dual::<5>::variable(x0[2], 2),
+            discount_rate_mean_reversion_cov: Dual::<5>::variable(x0[3], 3),
+            predictor_persistence_phi: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_campbell_chan_viceira_multivariate_strategic_allocation(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_campbell_chan_viceira_multivariate_strategic_allocation(&mk(xp))
+                .total_strategic_equity_weight;
+            let ym = evaluate_campbell_chan_viceira_multivariate_strategic_allocation(&mk(xm))
+                .total_strategic_equity_weight;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.total_strategic_equity_weight.d[i].abs() > 1e-9);
+            assert!((ad.total_strategic_equity_weight.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

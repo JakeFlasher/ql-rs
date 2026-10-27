@@ -6343,3 +6343,121 @@ mod evaluate_angelini_nobili_picillo_interbank_borrower_lender_spread_tests {
         );
     }
 }
+
+/// Input specification for the Bech & Klee (2011) federal funds market GSE vs bank
+/// bargaining power and IOER-EFFR corridor spread model (`evaluate_bech_klee_fed_funds_bargaining_basis`).
+///
+/// Reference: Bech, M. L., & Klee, E. (2011), "The mechanics of a graceful exit: Bargaining in
+/// the federal funds market," *Journal of Monetary Economics* 58(2), 99–111.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BechKleeFedFundsBargainingSpec<S: Real> {
+    /// Interest on Excess Reserves (IOER) rate $r_{\text{IOER}}$ (annualized decimal, e.g., `0.045`).
+    pub ioer_rate: S,
+    /// Discount window primary credit penalty rate $r_{\text{DW}} > r_{\text{IOER}}$ (annualized decimal, e.g., `0.0525`).
+    pub discount_window_rate: S,
+    /// Depository institution bargaining power against non-IOER-eligible GSEs $\theta_{\text{bank}} \in (0, 1)$ (e.g., `0.62`).
+    pub bank_bargaining_power: S,
+    /// Aggregate excess reserve balance scarcity factor $\zeta_{\text{scarcity}} > 0$ (e.g., `0.25`).
+    pub reserve_scarcity_probability: S,
+    /// GSE overnight cash share in total federal funds volume $\omega_{\text{GSE}} \in (0, 1)$ (e.g., `0.58`).
+    pub gse_lending_market_share: S,
+}
+
+/// Output metrics for [`evaluate_bech_klee_fed_funds_bargaining_basis`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BechKleeFedFundsBargainingMetrics<S: Real> {
+    /// Inter-bank competitive overnight rate $r_{\text{bank}} = r_{\text{IOER}} + \zeta_{\text{scarcity}}(r_{\text{DW}} - r_{\text{IOER}})$.
+    pub interbank_clearing_rate: S,
+    /// Bilateral Nash-bargained GSE lending rate $r_{\text{GSE}} < r_{\text{IOER}}$.
+    pub gse_bargained_lending_rate: S,
+    /// Volume-weighted Effective Federal Funds Rate (EFFR) $r_{\text{EFFR}}$.
+    pub effective_fed_funds_rate: S,
+    /// IOER-minus-EFFR segmented corridor wedge in basis points $10000(r_{\text{IOER}} - r_{\text{EFFR}})$.
+    pub ioer_effr_corridor_wedge_bps: S,
+}
+
+/// Evaluates the Bech & Klee (2011) dual-segment federal funds bargaining model,
+/// explaining why the Effective Federal Funds Rate (EFFR) trades below IOER in abundant-reserve
+/// regimes due to non-bank GSEs lacking access to the Federal Reserve's IOER facility.
+pub fn evaluate_bech_klee_fed_funds_bargaining_basis<S: Real>(
+    spec: &BechKleeFedFundsBargainingSpec<S>,
+) -> BechKleeFedFundsBargainingMetrics<S> {
+    let r_ioer = spec.ioer_rate.max_val(S::from_f64(1e-4));
+    let r_dw = spec.discount_window_rate.max_val(S::from_f64(1e-4));
+    let theta_b = spec
+        .bank_bargaining_power
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.98));
+    let zeta = spec
+        .reserve_scarcity_probability
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95));
+    let w_gse = spec
+        .gse_lending_market_share
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.98));
+
+    let r_bank = r_ioer + zeta * (r_dw - r_ioer);
+    let gse_outside_option = r_ioer * S::from_f64(0.76);
+    let r_gse = (S::one() - theta_b) * r_bank + theta_b * gse_outside_option;
+    let r_effr = w_gse * r_gse + (S::one() - w_gse) * r_bank;
+    let wedge_bps = S::from_f64(10_000.0) * (r_ioer - r_effr);
+
+    BechKleeFedFundsBargainingMetrics {
+        interbank_clearing_rate: r_bank,
+        gse_bargained_lending_rate: r_gse,
+        effective_fed_funds_rate: r_effr,
+        ioer_effr_corridor_wedge_bps: wedge_bps,
+    }
+}
+
+#[cfg(test)]
+mod bech_klee_fed_funds_bargaining_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bech_klee_fed_funds_bargaining_invariants_and_ad_parity() {
+        let x0 = [0.045_f64, 0.0525, 0.62, 0.25, 0.58];
+        let mk = |v: [f64; 5]| BechKleeFedFundsBargainingSpec {
+            ioer_rate: v[0],
+            discount_window_rate: v[1],
+            bank_bargaining_power: v[2],
+            reserve_scarcity_probability: v[3],
+            gse_lending_market_share: v[4],
+        };
+        let base = evaluate_bech_klee_fed_funds_bargaining_basis(&mk(x0));
+        assert!(base.interbank_clearing_rate > x0[0]);
+        assert!(base.gse_bargained_lending_rate < x0[0]);
+        assert!(base.ioer_effr_corridor_wedge_bps > 0.0);
+
+        let mut hi_bargain = x0;
+        hi_bargain[2] = 0.80;
+        let r_b = evaluate_bech_klee_fed_funds_bargaining_basis(&mk(hi_bargain));
+        assert!(r_b.gse_bargained_lending_rate < base.gse_bargained_lending_rate);
+        assert!(r_b.ioer_effr_corridor_wedge_bps > base.ioer_effr_corridor_wedge_bps);
+
+        let dual_spec = BechKleeFedFundsBargainingSpec {
+            ioer_rate: Dual::<5>::variable(x0[0], 0),
+            discount_window_rate: Dual::<5>::variable(x0[1], 1),
+            bank_bargaining_power: Dual::<5>::variable(x0[2], 2),
+            reserve_scarcity_probability: Dual::<5>::variable(x0[3], 3),
+            gse_lending_market_share: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_bech_klee_fed_funds_bargaining_basis(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp =
+                evaluate_bech_klee_fed_funds_bargaining_basis(&mk(xp)).ioer_effr_corridor_wedge_bps;
+            let ym =
+                evaluate_bech_klee_fed_funds_bargaining_basis(&mk(xm)).ioer_effr_corridor_wedge_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.ioer_effr_corridor_wedge_bps.d[i].abs() > 1e-9);
+            assert!((ad.ioer_effr_corridor_wedge_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

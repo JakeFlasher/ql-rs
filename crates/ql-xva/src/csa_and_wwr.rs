@@ -11584,3 +11584,121 @@ mod gregory_two_faced_bilateral_cva_tests {
         }
     }
 }
+
+/// Input specification for the Lomibao & Zhu (2005) conditional valuation Brownian-bridge
+/// exposure and counterparty CVA model (`evaluate_lomibao_zhu_conditional_valuation_bridge_cva`).
+///
+/// Reference: Lomibao, D., & Zhu, S. H. (2005), "A conditional valuation approach for
+/// path-dependent instruments with counterparty risk," *Journal of Credit Risk* 1(4), 47–73.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LomibaoZhuConditionalBridgeCvaSpec<S: Real> {
+    /// Terminal node asset exposure $V_T > 0$ at simulation grid endpoint (e.g., `12.5`).
+    pub terminal_node_exposure: S,
+    /// Initial node asset exposure $V_0 > 0$ (e.g., `8.0`).
+    pub initial_node_exposure: S,
+    /// Exposure diffusion volatility $\sigma_V > 0$ along the Brownian bridge (e.g., `0.26`).
+    pub bridge_exposure_volatility: S,
+    /// Counterparty default intensity $\lambda_C > 0$ (annualized decimal, e.g., `0.022`).
+    pub counterparty_hazard_rate: S,
+    /// Loss given default $\text{LGD} \in (0.1, 1.0)$ (e.g., `0.60`).
+    pub loss_given_default: S,
+    /// Bridge horizon $T > 0$ in years (e.g., `2.0`).
+    pub bridge_horizon_years: S,
+}
+
+/// Output metrics for [`evaluate_lomibao_zhu_conditional_valuation_bridge_cva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LomibaoZhuConditionalBridgeCvaMetrics<S: Real> {
+    /// Mid-bridge conditional expected positive exposure $\mathbb{E}[V_{T/2}^+ \mid V_0, V_T]$.
+    pub midpoint_bridge_epe: S,
+    /// Brownian-bridge variance-induced convexity increment over linear interpolation.
+    pub bridge_convexity_epe_increment: S,
+    /// Path-integrated conditional Expected Positive Exposure profile average $\overline{\text{EPE}}_{\text{bridge}}$.
+    pub integrated_bridge_epe: S,
+    /// Lomibao–Zhu conditional bridge CVA charge (in currency units).
+    pub conditional_bridge_cva: S,
+}
+
+/// Evaluates the Lomibao & Zhu (2005) conditional valuation Brownian-bridge counterparty exposure
+/// and CVA formula, interpolating path-dependent positive exposures between coarse terminal simulation
+/// nodes $(V_0, V_T)$ with exact bridge variance $\frac{1}{4}\sigma_V^2 T$.
+pub fn evaluate_lomibao_zhu_conditional_valuation_bridge_cva<S: Real>(
+    spec: &LomibaoZhuConditionalBridgeCvaSpec<S>,
+) -> LomibaoZhuConditionalBridgeCvaMetrics<S> {
+    let vt = spec.terminal_node_exposure.max_val(S::from_f64(0.10));
+    let v0 = spec.initial_node_exposure.max_val(S::from_f64(0.10));
+    let sig_v = spec.bridge_exposure_volatility.max_val(S::from_f64(1e-3));
+    let lam_c = spec.counterparty_hazard_rate.max_val(S::from_f64(1e-4));
+    let lgd = spec
+        .loss_given_default
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(1.0));
+    let t = spec.bridge_horizon_years.max_val(S::from_f64(0.05));
+
+    let lin_mid = S::from_f64(0.5) * (v0 + vt);
+    let bridge_std = S::from_f64(0.5) * sig_v * t.sqrt() * lin_mid;
+    let conv_inc = S::from_f64(0.39894228) * bridge_std;
+    let mid_epe = lin_mid + conv_inc;
+    let int_epe = S::from_f64(0.33333333) * lin_mid + S::from_f64(0.66666667) * mid_epe;
+    let pd = S::one() - (-lam_c * t).exp();
+    let cva = lgd * int_epe * pd;
+
+    LomibaoZhuConditionalBridgeCvaMetrics {
+        midpoint_bridge_epe: mid_epe,
+        bridge_convexity_epe_increment: conv_inc,
+        integrated_bridge_epe: int_epe,
+        conditional_bridge_cva: cva,
+    }
+}
+
+#[cfg(test)]
+mod lomibao_zhu_conditional_bridge_cva_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn lomibao_zhu_conditional_bridge_cva_invariants_and_ad_parity() {
+        let x0 = [12.5_f64, 8.0, 0.26, 0.022, 0.60, 2.0];
+        let mk = |v: [f64; 6]| LomibaoZhuConditionalBridgeCvaSpec {
+            terminal_node_exposure: v[0],
+            initial_node_exposure: v[1],
+            bridge_exposure_volatility: v[2],
+            counterparty_hazard_rate: v[3],
+            loss_given_default: v[4],
+            bridge_horizon_years: v[5],
+        };
+        let base = evaluate_lomibao_zhu_conditional_valuation_bridge_cva(&mk(x0));
+        assert!(base.bridge_convexity_epe_increment > 0.0);
+        assert!(base.midpoint_bridge_epe > 0.5 * (x0[0] + x0[1]));
+        assert!(base.conditional_bridge_cva > 0.0);
+
+        let mut hi_vol = x0;
+        hi_vol[2] = 0.42;
+        let r_vol = evaluate_lomibao_zhu_conditional_valuation_bridge_cva(&mk(hi_vol));
+        assert!(r_vol.conditional_bridge_cva > base.conditional_bridge_cva);
+
+        let dual_spec = LomibaoZhuConditionalBridgeCvaSpec {
+            terminal_node_exposure: Dual::<6>::variable(x0[0], 0),
+            initial_node_exposure: Dual::<6>::variable(x0[1], 1),
+            bridge_exposure_volatility: Dual::<6>::variable(x0[2], 2),
+            counterparty_hazard_rate: Dual::<6>::variable(x0[3], 3),
+            loss_given_default: Dual::<6>::variable(x0[4], 4),
+            bridge_horizon_years: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_lomibao_zhu_conditional_valuation_bridge_cva(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_lomibao_zhu_conditional_valuation_bridge_cva(&mk(xp))
+                .conditional_bridge_cva;
+            let ym = evaluate_lomibao_zhu_conditional_valuation_bridge_cva(&mk(xm))
+                .conditional_bridge_cva;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.conditional_bridge_cva.d[i].abs() > 1e-9);
+            assert!((ad.conditional_bridge_cva.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

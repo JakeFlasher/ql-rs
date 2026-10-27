@@ -5601,3 +5601,111 @@ mod evaluate_chambers_bailey_periodic_storage_equilibrium_tests {
         );
     }
 }
+
+/// Input specification for the Considine & Larson (2001) crude oil inventory uncertainty
+/// and real-option convenience yield model (`evaluate_considine_larson_inventory_uncertainty_convenience_yield`).
+///
+/// Reference: Considine, T. J., & Larson, D. F. (2001), "Uncertainty and the convenience yield
+/// in crude oil inventories," *Energy Economics* 23(5), 533–548.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConsidineLarsonInventoryUncertaintySpec<S: Real> {
+    /// Spot crude oil price $P_t > 0$ ($/bbl, e.g., `78.0`).
+    pub spot_oil_price: S,
+    /// Normalized commercial crude inventory ratio $I_t / I_{\text{norm}} > 0$ (e.g., `0.88`).
+    pub normalized_inventory_ratio: S,
+    /// Spot oil price volatility $\sigma_P > 0$ (annualized decimal, e.g., `0.34`).
+    pub oil_price_volatility: S,
+    /// Physical marginal storage & interest cost rate $c_{\text{store}} > 0$ (annualized decimal, e.g., `0.065`).
+    pub marginal_storage_cost_rate: S,
+    /// Futures contract maturity $T > 0$ in years (e.g., `0.50`).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_considine_larson_inventory_uncertainty_convenience_yield`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConsidineLarsonInventoryUncertaintyMetrics<S: Real> {
+    /// Operational stockout-avoidance convenience yield $\psi_{\text{ops}}(I_t)$ (annualized decimal).
+    pub operational_convenience_yield: S,
+    /// Real-option dispersion premium in convenience yield $\psi_{\text{vol}}(\sigma_P^2, I_t)$ (annualized decimal).
+    pub volatility_option_convenience_yield: S,
+    /// Total net convenience yield $\psi_{\text{total}} = \psi_{\text{ops}} + \psi_{\text{vol}}$ (annualized decimal).
+    pub total_marginal_convenience_yield: S,
+    /// Equilibrium crude oil futures price $F(t, T) = P_t \exp((c_{\text{store}} - \psi_{\text{total}})T)$ ($/bbl).
+    pub equilibrium_futures_price: S,
+}
+
+/// Evaluates the Considine & Larson (2001) structural crude oil convenience yield model,
+/// decomposing the marginal convenience yield into convex stockout-avoidance benefits and a
+/// real-option price-volatility component $\propto \sigma_P^2 / I_t$ arising from irreversible inventory draws.
+pub fn evaluate_considine_larson_inventory_uncertainty_convenience_yield<S: Real>(
+    spec: &ConsidineLarsonInventoryUncertaintySpec<S>,
+) -> ConsidineLarsonInventoryUncertaintyMetrics<S> {
+    let p_t = spec.spot_oil_price.max_val(S::from_f64(1.0));
+    let inv = spec.normalized_inventory_ratio.max_val(S::from_f64(0.15));
+    let sig_p = spec.oil_price_volatility.max_val(S::from_f64(1e-3));
+    let c_st = spec.marginal_storage_cost_rate.max_val(S::from_f64(1e-4));
+    let t = spec.maturity_years.max_val(S::from_f64(0.02));
+
+    let psi_ops = S::from_f64(0.055) / (inv * inv);
+    let psi_vol = S::from_f64(0.42) * sig_p * sig_p / inv;
+    let psi_tot = psi_ops + psi_vol;
+    let f_t = p_t * ((c_st - psi_tot) * t).exp();
+
+    ConsidineLarsonInventoryUncertaintyMetrics {
+        operational_convenience_yield: psi_ops,
+        volatility_option_convenience_yield: psi_vol,
+        total_marginal_convenience_yield: psi_tot,
+        equilibrium_futures_price: f_t,
+    }
+}
+
+#[cfg(test)]
+mod considine_larson_inventory_uncertainty_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn considine_larson_inventory_uncertainty_invariants_and_ad_parity() {
+        let x0 = [78.0_f64, 0.88, 0.34, 0.065, 0.50];
+        let mk = |v: [f64; 5]| ConsidineLarsonInventoryUncertaintySpec {
+            spot_oil_price: v[0],
+            normalized_inventory_ratio: v[1],
+            oil_price_volatility: v[2],
+            marginal_storage_cost_rate: v[3],
+            maturity_years: v[4],
+        };
+        let base = evaluate_considine_larson_inventory_uncertainty_convenience_yield(&mk(x0));
+        assert!(base.operational_convenience_yield > 0.0);
+        assert!(base.volatility_option_convenience_yield > 0.0);
+        assert!(base.equilibrium_futures_price < x0[0]);
+
+        let mut hi_vol = x0;
+        hi_vol[2] = 0.50;
+        let r_vol = evaluate_considine_larson_inventory_uncertainty_convenience_yield(&mk(hi_vol));
+        assert!(r_vol.total_marginal_convenience_yield > base.total_marginal_convenience_yield);
+        assert!(r_vol.equilibrium_futures_price < base.equilibrium_futures_price);
+
+        let dual_spec = ConsidineLarsonInventoryUncertaintySpec {
+            spot_oil_price: Dual::<5>::variable(x0[0], 0),
+            normalized_inventory_ratio: Dual::<5>::variable(x0[1], 1),
+            oil_price_volatility: Dual::<5>::variable(x0[2], 2),
+            marginal_storage_cost_rate: Dual::<5>::variable(x0[3], 3),
+            maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_considine_larson_inventory_uncertainty_convenience_yield(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_considine_larson_inventory_uncertainty_convenience_yield(&mk(xp))
+                .equilibrium_futures_price;
+            let ym = evaluate_considine_larson_inventory_uncertainty_convenience_yield(&mk(xm))
+                .equilibrium_futures_price;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.equilibrium_futures_price.d[i].abs() > 1e-9);
+            assert!((ad.equilibrium_futures_price.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}
