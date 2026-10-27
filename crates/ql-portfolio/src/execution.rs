@@ -8704,3 +8704,107 @@ mod evaluate_stoll_dealer_inventory_holding_cost_spread_tests {
         assert!(md.dealer_ask_markup_bps.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Specification for the Madhavan, Richardson & Roomans (1997) structural
+/// transaction-level price change and bid-ask spread model (*Review of Financial Studies* 10(4), 1035–1064).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MadhavanRichardsonRoomansSpec<S: Real> {
+    /// Asymmetric-information revision per trade sign $\theta_{\text{info}} > 0$.
+    pub information_asymmetry_theta: S,
+    /// Dealer order-processing cost per share $\phi_{\text{cost}} > 0$.
+    pub order_processing_cost_phi: S,
+    /// First-order autocorrelation of trade direction $\rho_q \in (0, 1)$.
+    pub trade_sign_autocorrelation: S,
+    /// Probability that a transaction occurs inside the quoted spread $\lambda_{\text{mid}} \in (0, 1)$.
+    pub midquote_execution_prob: S,
+    /// Public news variance between trades $\sigma_\varepsilon^2 > 0$.
+    pub public_news_variance: S,
+}
+
+/// Output metrics for the Madhavan, Richardson & Roomans (1997) structural spread model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MadhavanRichardsonRoomansMetrics<S: Real> {
+    /// Implied quoted bid-ask spread $S_{\text{quoted}} = 2(\phi_{\text{cost}} + \theta_{\text{info}})$.
+    pub implied_quoted_spread: S,
+    /// Effective spread accounting for midquote executions and trade autocorrelation.
+    pub effective_realized_spread: S,
+    /// Variance of transaction-to-transaction price changes $\text{Var}(\Delta p_t)$.
+    pub price_change_variance: S,
+    /// Fraction of price volatility attributable to private order-flow information.
+    pub private_information_volatility_share: S,
+}
+
+/// Evaluates the Madhavan, Richardson & Roomans (1997) structural transaction-level spread model.
+pub fn evaluate_madhavan_richardson_roomans_structural_order_flow_spread<S: Real>(
+    spec: &MadhavanRichardsonRoomansSpec<S>,
+) -> MadhavanRichardsonRoomansMetrics<S> {
+    let theta = spec.information_asymmetry_theta.max_val(S::from_f64(1e-5));
+    let phi = spec.order_processing_cost_phi.max_val(S::from_f64(1e-5));
+    let rho = spec
+        .trade_sign_autocorrelation
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95));
+    let lam = spec
+        .midquote_execution_prob
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95));
+    let two = S::from_f64(2.0);
+
+    let quoted_spread = two * (phi + theta);
+    let eff_spread = two * (S::one() - lam) * (phi + theta * (S::one() - rho));
+
+    let var_q = S::one() - lam;
+    let info_var = theta * theta * (S::one() - rho * rho) * var_q;
+    let trans_var = two * phi * phi * (S::one() - rho) * var_q;
+    let tot_var = (spec.public_news_variance + info_var + trans_var).max_val(S::from_f64(1e-8));
+    let info_share = info_var / tot_var;
+
+    MadhavanRichardsonRoomansMetrics {
+        implied_quoted_spread: quoted_spread,
+        effective_realized_spread: eff_spread,
+        price_change_variance: tot_var,
+        private_information_volatility_share: info_share,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_madhavan_richardson_roomans_structural_order_flow_spread_tests {
+    use super::*;
+
+    #[test]
+    fn test_madhavan_richardson_roomans_structural_order_flow_spread_ad_and_invariants() {
+        let spec = MadhavanRichardsonRoomansSpec {
+            information_asymmetry_theta: 0.032,
+            order_processing_cost_phi: 0.045,
+            trade_sign_autocorrelation: 0.36,
+            midquote_execution_prob: 0.24,
+            public_news_variance: 0.0015,
+        };
+        let m = evaluate_madhavan_richardson_roomans_structural_order_flow_spread(&spec);
+        assert!((m.implied_quoted_spread - 0.154).abs() < 1e-12);
+        assert!(m.effective_realized_spread < m.implied_quoted_spread);
+        assert!(m.price_change_variance > 0.002);
+        assert!(m.private_information_volatility_share > 0.1);
+
+        use ql_ad::Dual;
+        let spec_d = MadhavanRichardsonRoomansSpec {
+            information_asymmetry_theta: Dual::<5>::variable(0.032, 0),
+            order_processing_cost_phi: Dual::<5>::variable(0.045, 1),
+            trade_sign_autocorrelation: Dual::<5>::variable(0.36, 2),
+            midquote_execution_prob: Dual::<5>::variable(0.24, 3),
+            public_news_variance: Dual::<5>::variable(0.0015, 4),
+        };
+        let md = evaluate_madhavan_richardson_roomans_structural_order_flow_spread(&spec_d);
+        assert!(
+            (md.private_information_volatility_share.val - m.private_information_volatility_share)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            md.private_information_volatility_share
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

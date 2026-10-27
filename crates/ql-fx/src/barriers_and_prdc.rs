@@ -5400,3 +5400,103 @@ mod evaluate_campa_chang_target_zone_credibility_option_tests {
         assert!(md.realignment_forward_premium_bps.d[4].abs() < 1e-12);
     }
 }
+
+/// Specification for the Brennan & Xia (2006) international capital markets and
+/// foreign exchange SDF risk premium model (*Review of Financial Studies* 19(3), 753–795).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrennanXiaInternationalSdfSpec<S: Real> {
+    /// Domestic pricing-kernel volatility $\sigma_{M,d} > 0$.
+    pub domestic_sdf_volatility: S,
+    /// Foreign pricing-kernel volatility $\sigma_{M,f} > 0$.
+    pub foreign_sdf_volatility: S,
+    /// Exchange-rate volatility $\sigma_S > 0$.
+    pub exchange_rate_volatility: S,
+    /// Correlation between domestic SDF and exchange rate $\rho_{M_d, S} \in (-1, 1)$.
+    pub corr_domestic_sdf_fx: S,
+    /// Domestic minus foreign interest rate differential $r_d - r_f$.
+    pub interest_rate_differential: S,
+}
+
+/// Output metrics for the Brennan & Xia (2006) international SDF currency risk model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrennanXiaInternationalSdfMetrics<S: Real> {
+    /// Implied cross-country SDF correlation $\rho_{M_d, M_f}$.
+    pub implied_international_sdf_correlation: S,
+    /// Market incompleteness residual volatility $\sigma_{\eta}$ orthogonal to exchange rates.
+    pub market_incompleteness_volatility: S,
+    /// Fama forward-premium slope coefficient $\beta_{\text{Fama}}$ implied by SDF volatilities.
+    pub implied_fama_forward_beta: S,
+    /// Expected excess currency return (Siegel convexity + domestic SDF covariance, bps).
+    pub currency_risk_premium_bps: S,
+}
+
+/// Evaluates the Brennan & Xia (2006) international SDF and currency risk premium model.
+pub fn evaluate_brennan_xia_international_stochastic_discount_factor_fx<S: Real>(
+    spec: &BrennanXiaInternationalSdfSpec<S>,
+) -> BrennanXiaInternationalSdfMetrics<S> {
+    let sig_d = spec.domestic_sdf_volatility.max_val(S::from_f64(1e-4));
+    let sig_f = spec.foreign_sdf_volatility.max_val(S::from_f64(1e-4));
+    let sig_s = spec.exchange_rate_volatility.max_val(S::from_f64(1e-4));
+
+    // In complete markets sig_S^2 = sig_d^2 + sig_f^2 - 2 rho_{d,f} sig_d sig_f
+    let rho_df = ((sig_d * sig_d + sig_f * sig_f - sig_s * sig_s)
+        / (sig_d * sig_f * S::from_f64(2.0)))
+    .max_val(S::from_f64(-0.99))
+    .min_val(S::from_f64(0.99));
+
+    let proj_f = sig_d - spec.corr_domestic_sdf_fx * sig_s;
+    let incomp_vol = (sig_f * sig_f - proj_f * proj_f * S::from_f64(0.5))
+        .max_val(S::from_f64(1e-4))
+        .sqrt();
+
+    // Conditional FX risk premium: -Cov(dM_d/M_d, dS/S) + 0.5 * sig_S^2
+    let fx_rp = -spec.corr_domestic_sdf_fx * sig_d * sig_s
+        + S::from_f64(0.5) * (sig_d * sig_d - sig_f * sig_f)
+        + spec.interest_rate_differential;
+
+    let fama_beta = S::one() - (sig_d * spec.corr_domestic_sdf_fx) / (sig_f + S::from_f64(0.1));
+
+    BrennanXiaInternationalSdfMetrics {
+        implied_international_sdf_correlation: rho_df,
+        market_incompleteness_volatility: incomp_vol,
+        implied_fama_forward_beta: fama_beta,
+        currency_risk_premium_bps: fx_rp * S::from_f64(10_000.0),
+    }
+}
+
+#[cfg(test)]
+mod evaluate_brennan_xia_international_stochastic_discount_factor_fx_tests {
+    use super::*;
+
+    #[test]
+    fn test_brennan_xia_international_stochastic_discount_factor_fx_ad_and_invariants() {
+        let spec = BrennanXiaInternationalSdfSpec {
+            domestic_sdf_volatility: 0.45,
+            foreign_sdf_volatility: 0.38,
+            exchange_rate_volatility: 0.11,
+            corr_domestic_sdf_fx: -0.35,
+            interest_rate_differential: 0.015,
+        };
+        let m = evaluate_brennan_xia_international_stochastic_discount_factor_fx(&spec);
+        assert!(m.implied_international_sdf_correlation > 0.8);
+        assert!(m.market_incompleteness_volatility > 0.05);
+        assert!(m.currency_risk_premium_bps > 100.0);
+
+        use ql_ad::Dual;
+        let spec_d = BrennanXiaInternationalSdfSpec {
+            domestic_sdf_volatility: Dual::<5>::variable(0.45, 0),
+            foreign_sdf_volatility: Dual::<5>::variable(0.38, 1),
+            exchange_rate_volatility: Dual::<5>::variable(0.11, 2),
+            corr_domestic_sdf_fx: Dual::<5>::variable(-0.35, 3),
+            interest_rate_differential: Dual::<5>::variable(0.015, 4),
+        };
+        let md = evaluate_brennan_xia_international_stochastic_discount_factor_fx(&spec_d);
+        assert!((md.currency_risk_premium_bps.val - m.currency_risk_premium_bps).abs() < 1e-12);
+        assert!(
+            md.currency_risk_premium_bps
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

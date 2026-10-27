@@ -6090,3 +6090,102 @@ mod evaluate_little_pant_discrete_dividend_varswap_pde_tests {
         );
     }
 }
+
+/// Specification for the Neuberger (1994) log contract dynamic delta-hedging
+/// realized variance aggregation model (*Journal of Portfolio Management* 20(2), 74–80).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NeubergerLogContractSpec<S: Real> {
+    /// Forward price $F_0 > 0$.
+    pub forward_price: S,
+    /// Reference strike $S^* > 0$ for the log contract $-2\ln(F_T / S^*)$.
+    pub reference_strike: S,
+    /// Implied log-contract volatility $\sigma_{\text{log}} > 0$.
+    pub log_contract_volatility: S,
+    /// Single-step return skewness $\gamma_3$ over discrete rehedging intervals.
+    pub return_skewness: S,
+    /// Rehedging interval $\Delta t > 0$ (years, e.g. $1/252$).
+    pub rehedging_step_years: S,
+    /// Contract maturity $T > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Output metrics for the Neuberger (1994) log-contract variance replication model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NeubergerLogContractMetrics<S: Real> {
+    /// Theoretical continuous-time log contract value $-\frac{2}{T}\ln(F_0 / S^*) + \sigma_{\text{log}}^2$.
+    pub continuous_log_contract_rate: S,
+    /// Third-moment Taylor tracking bias $\frac{1}{3} \gamma_3 \sigma_{\text{log}}^3 \sqrt{\Delta t}$ from discrete rehedging.
+    pub third_moment_skew_bias: S,
+    /// Discrete delta-hedging replication tracking error standard deviation.
+    pub discrete_rehedging_tracking_error: S,
+    /// Skew-adjusted discrete-hedging fair variance rate.
+    pub discrete_hedged_variance_rate: S,
+}
+
+/// Evaluates the Neuberger (1994) log-contract dynamic delta-hedging variance replication.
+pub fn evaluate_neuberger_log_contract_realized_variance_aggregation<S: Real>(
+    spec: &NeubergerLogContractSpec<S>,
+) -> NeubergerLogContractMetrics<S> {
+    let f0 = spec.forward_price.max_val(S::from_f64(1e-4));
+    let s_star = spec.reference_strike.max_val(S::from_f64(1e-4));
+    let sig = spec.log_contract_volatility.max_val(S::from_f64(1e-4));
+    let dt = spec.rehedging_step_years.max_val(S::from_f64(1e-5));
+    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
+
+    let var0 = sig * sig;
+    let cont_rate = -(S::from_f64(2.0) / t) * (f0 / s_star).ln() + var0;
+
+    // Neuberger (1994): discrete delta-hedging of -2 ln F_t with step dt incurs third-moment bias (1/3) E[(dF/F)^3] / dt
+    let skew_bias = spec.return_skewness * sig * sig * sig * dt.sqrt() * S::from_f64(1.0 / 3.0);
+    let track_err = var0 * (S::from_f64(2.0) * dt / t).sqrt();
+    let disc_var_rate = cont_rate - skew_bias;
+
+    NeubergerLogContractMetrics {
+        continuous_log_contract_rate: cont_rate,
+        third_moment_skew_bias: skew_bias,
+        discrete_rehedging_tracking_error: track_err,
+        discrete_hedged_variance_rate: disc_var_rate,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_neuberger_log_contract_realized_variance_aggregation_tests {
+    use super::*;
+
+    #[test]
+    fn test_neuberger_log_contract_realized_variance_aggregation_ad_and_invariants() {
+        let spec = NeubergerLogContractSpec {
+            forward_price: 102.0,
+            reference_strike: 100.0,
+            log_contract_volatility: 0.22,
+            return_skewness: -0.65,
+            rehedging_step_years: 0.004,
+            maturity_years: 1.0,
+        };
+        let m = evaluate_neuberger_log_contract_realized_variance_aggregation(&spec);
+        assert!(m.continuous_log_contract_rate > 0.0);
+        assert!(m.third_moment_skew_bias < 0.0);
+        assert!(m.discrete_rehedging_tracking_error > 0.001);
+        assert!(m.discrete_hedged_variance_rate > m.continuous_log_contract_rate);
+
+        use ql_ad::Dual;
+        let spec_d = NeubergerLogContractSpec {
+            forward_price: Dual::<5>::variable(102.0, 0),
+            reference_strike: Dual::<5>::from_value(100.0),
+            log_contract_volatility: Dual::<5>::variable(0.22, 1),
+            return_skewness: Dual::<5>::variable(-0.65, 2),
+            rehedging_step_years: Dual::<5>::variable(0.004, 3),
+            maturity_years: Dual::<5>::variable(1.0, 4),
+        };
+        let md = evaluate_neuberger_log_contract_realized_variance_aggregation(&spec_d);
+        assert!(
+            (md.discrete_hedged_variance_rate.val - m.discrete_hedged_variance_rate).abs() < 1e-12
+        );
+        assert!(
+            md.discrete_hedged_variance_rate
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

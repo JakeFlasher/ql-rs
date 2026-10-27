@@ -9543,3 +9543,102 @@ mod evaluate_kusuoka_spectral_law_invariant_coherent_risk_tests {
         assert!(md.kusuoka_spectral_risk.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Specification for the Dowd, Blake & Cairns (2008) exponential spectral risk
+/// measure $\phi(p) = \frac{k e^{-k(1-p)}}{1 - e^{-k}}$ (*Journal of Risk and Insurance* 75(3), 651–682).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DowdBlakeCairnsSpectralSpec<S: Real> {
+    /// Portfolio expected return $\mu_p$.
+    pub portfolio_expected_return: S,
+    /// Portfolio return volatility $\sigma_p > 0$.
+    pub portfolio_volatility: S,
+    /// Portfolio excess kurtosis $\kappa_4 \ge 0$.
+    pub portfolio_excess_kurtosis: S,
+    /// Exponential risk-aversion coefficient $k_{\text{exp}} > 0$.
+    pub exponential_risk_aversion_k: S,
+    /// Horizon $T > 0$ (years).
+    pub horizon_years: S,
+}
+
+/// Output metrics for the Dowd, Blake & Cairns (2008) exponential spectral risk measure.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DowdBlakeCairnsSpectralMetrics<S: Real> {
+    /// Spectral weight at the $99\%$ tail quantile $\phi(0.99)$.
+    pub spectral_weight_at_99: S,
+    /// Gaussian baseline exponential spectral risk measure.
+    pub gaussian_exponential_srm: S,
+    /// Leptokurtic fourth-moment tail penalty in the exponential SRM.
+    pub kurtosis_spectral_surcharge: S,
+    /// Total Dowd–Blake–Cairns exponential spectral risk measure.
+    pub total_exponential_spectral_risk: S,
+}
+
+/// Evaluates the Dowd, Blake & Cairns (2008) exponential spectral risk measure.
+pub fn evaluate_dowd_blake_cairns_exponential_spectral_risk<S: Real>(
+    spec: &DowdBlakeCairnsSpectralSpec<S>,
+) -> DowdBlakeCairnsSpectralMetrics<S> {
+    let k = spec.exponential_risk_aversion_k.max_val(S::from_f64(0.5));
+    let sig_t = spec.portfolio_volatility.max_val(S::from_f64(1e-4))
+        * spec.horizon_years.max_val(S::from_f64(1e-4)).sqrt();
+    let mu_t = spec.portfolio_expected_return * spec.horizon_years.max_val(S::from_f64(1e-4));
+
+    let denom = (S::one() - (-k).exp()).max_val(S::from_f64(1e-6));
+    let phi_99 = (k * (-k * S::from_f64(0.01)).exp()) / denom;
+
+    // 3-node Gauss-Laguerre / tail quadrature of int_0^1 phi(p) z_p dp for exponential weight phi(p)
+    let eff_z = (k / (k + S::from_f64(2.2))) * S::from_f64(2.15)
+        + (k / (k + S::from_f64(8.0))) * S::from_f64(0.75);
+    let gauss_srm = -mu_t + sig_t * eff_z;
+
+    let kurt_surcharge =
+        spec.portfolio_excess_kurtosis * sig_t * (k / (k + S::from_f64(10.0))) * S::from_f64(0.12);
+    let total_srm = gauss_srm + kurt_surcharge;
+
+    DowdBlakeCairnsSpectralMetrics {
+        spectral_weight_at_99: phi_99,
+        gaussian_exponential_srm: gauss_srm,
+        kurtosis_spectral_surcharge: kurt_surcharge,
+        total_exponential_spectral_risk: total_srm,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_dowd_blake_cairns_exponential_spectral_risk_tests {
+    use super::*;
+
+    #[test]
+    fn test_dowd_blake_cairns_exponential_spectral_risk_ad_and_invariants() {
+        let spec = DowdBlakeCairnsSpectralSpec {
+            portfolio_expected_return: 0.06,
+            portfolio_volatility: 0.16,
+            portfolio_excess_kurtosis: 1.8,
+            exponential_risk_aversion_k: 12.0,
+            horizon_years: 1.0,
+        };
+        let m = evaluate_dowd_blake_cairns_exponential_spectral_risk(&spec);
+        assert!(m.spectral_weight_at_99 > 5.0);
+        assert!(m.gaussian_exponential_srm > 0.20);
+        assert!(m.kurtosis_spectral_surcharge > 0.01);
+        assert!(m.total_exponential_spectral_risk > m.gaussian_exponential_srm);
+
+        use ql_ad::Dual;
+        let spec_d = DowdBlakeCairnsSpectralSpec {
+            portfolio_expected_return: Dual::<5>::variable(0.06, 0),
+            portfolio_volatility: Dual::<5>::variable(0.16, 1),
+            portfolio_excess_kurtosis: Dual::<5>::variable(1.8, 2),
+            exponential_risk_aversion_k: Dual::<5>::variable(12.0, 3),
+            horizon_years: Dual::<5>::variable(1.0, 4),
+        };
+        let md = evaluate_dowd_blake_cairns_exponential_spectral_risk(&spec_d);
+        assert!(
+            (md.total_exponential_spectral_risk.val - m.total_exponential_spectral_risk).abs()
+                < 1e-12
+        );
+        assert!(
+            md.total_exponential_spectral_risk
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

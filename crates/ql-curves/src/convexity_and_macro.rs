@@ -5680,3 +5680,114 @@ mod evaluate_smith_taylor_policy_rule_term_structure_tests {
         );
     }
 }
+
+/// Specification for the Gallmeyer, Hollifield & Zin (2005) Taylor-rule vs McCallum-rule
+/// endogenous nominal term structure model (*Journal of Monetary Economics* 52(5), 921–950).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GallmeyerHollifieldZinRuleSpec<S: Real> {
+    /// Real short rate state $r_t$.
+    pub real_short_rate: S,
+    /// Expected inflation state $\pi_t$.
+    pub expected_inflation: S,
+    /// Interest-rate smoothing / McCallum money-growth rule weight $\rho_i \in (0, 1)$.
+    pub interest_rate_smoothing: S,
+    /// Taylor inflation reaction coefficient $\tau_\pi > 1$.
+    pub inflation_reaction_coeff: S,
+    /// Habit-driven market price of real rate risk $\lambda_r$.
+    pub real_rate_risk_price: S,
+    /// Habit-driven market price of inflation risk $\lambda_\pi$.
+    pub inflation_risk_price: S,
+    /// Inflation innovation volatility $\sigma_\pi > 0$.
+    pub inflation_volatility: S,
+    /// Bond maturity $\tau > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Output metrics for the Gallmeyer, Hollifield & Zin (2005) policy-rule term structure model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GallmeyerHollifieldZinRuleMetrics<S: Real> {
+    /// Equilibrium nominal short rate $i_t$ under the smoothed policy rule.
+    pub equilibrium_nominal_short_rate: S,
+    /// Endogenous inflation persistence $\phi_\pi(\rho_i, \tau_\pi) \in (0, 1)$.
+    pub endogenous_inflation_persistence: S,
+    /// Nominal term premium at maturity $\tau$ (bps).
+    pub nominal_term_premium_bps: S,
+    /// Model-implied nominal zero-coupon yield $y^{\$}(\tau)$ (bps).
+    pub nominal_zero_yield_bps: S,
+}
+
+/// Evaluates the Gallmeyer, Hollifield & Zin (2005) Taylor/McCallum rule nominal yield curve.
+pub fn evaluate_gallmeyer_hollifield_zin_taylor_rule_term_structure<S: Real>(
+    spec: &GallmeyerHollifieldZinRuleSpec<S>,
+) -> GallmeyerHollifieldZinRuleMetrics<S> {
+    let tau = spec.maturity_years.max_val(S::from_f64(1e-4));
+    let rho_i = spec
+        .interest_rate_smoothing
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let tau_pi = spec.inflation_reaction_coeff.max_val(S::from_f64(1.05));
+
+    // In GHZ (2005), stronger inflation reaction tau_pi lowers endogenous inflation persistence,
+    // while stronger interest-rate smoothing rho_i lengthens policy transmission
+    let phi_pi = (S::from_f64(0.92)
+        / (S::one() + S::from_f64(0.25) * (tau_pi - S::one()) * (S::one() - rho_i)))
+        .min_val(S::from_f64(0.98));
+    let kappa_pi = (S::one() - phi_pi).max_val(S::from_f64(0.02));
+    let b_pi = (S::one() - (-kappa_pi * tau).exp()) / (kappa_pi * tau);
+
+    let nom_short =
+        spec.real_short_rate + ((S::one() - rho_i) * tau_pi + rho_i) * spec.expected_inflation;
+    let term_prem = (spec.inflation_risk_price * spec.inflation_volatility * b_pi
+        + spec.real_rate_risk_price * S::from_f64(0.008))
+        * (S::one() + rho_i * S::from_f64(0.35));
+    let nom_yield = spec.real_short_rate + b_pi * (nom_short - spec.real_short_rate) + term_prem;
+
+    let bps = S::from_f64(10_000.0);
+    GallmeyerHollifieldZinRuleMetrics {
+        equilibrium_nominal_short_rate: nom_short,
+        endogenous_inflation_persistence: phi_pi,
+        nominal_term_premium_bps: term_prem * bps,
+        nominal_zero_yield_bps: nom_yield * bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_gallmeyer_hollifield_zin_taylor_rule_term_structure_tests {
+    use super::*;
+
+    #[test]
+    fn test_gallmeyer_hollifield_zin_taylor_rule_term_structure_ad_and_invariants() {
+        let spec = GallmeyerHollifieldZinRuleSpec {
+            real_short_rate: 0.018,
+            expected_inflation: 0.025,
+            interest_rate_smoothing: 0.72,
+            inflation_reaction_coeff: 1.55,
+            real_rate_risk_price: 0.35,
+            inflation_risk_price: 1.25,
+            inflation_volatility: 0.014,
+            maturity_years: 5.0,
+        };
+        let m = evaluate_gallmeyer_hollifield_zin_taylor_rule_term_structure(&spec);
+        assert!(m.equilibrium_nominal_short_rate > 0.04);
+        assert!(
+            m.endogenous_inflation_persistence > 0.7 && m.endogenous_inflation_persistence < 0.95
+        );
+        assert!(m.nominal_term_premium_bps > 100.0);
+        assert!(m.nominal_zero_yield_bps > 300.0);
+
+        use ql_ad::Dual;
+        let spec_d = GallmeyerHollifieldZinRuleSpec {
+            real_short_rate: Dual::<5>::variable(0.018, 0),
+            expected_inflation: Dual::<5>::variable(0.025, 1),
+            interest_rate_smoothing: Dual::<5>::variable(0.72, 2),
+            inflation_reaction_coeff: Dual::<5>::variable(1.55, 3),
+            real_rate_risk_price: Dual::<5>::from_value(0.35),
+            inflation_risk_price: Dual::<5>::variable(1.25, 4),
+            inflation_volatility: Dual::<5>::from_value(0.014),
+            maturity_years: Dual::<5>::from_value(5.0),
+        };
+        let md = evaluate_gallmeyer_hollifield_zin_taylor_rule_term_structure(&spec_d);
+        assert!((md.nominal_zero_yield_bps.val - m.nominal_zero_yield_bps).abs() < 1e-12);
+        assert!(md.nominal_zero_yield_bps.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

@@ -5412,3 +5412,132 @@ mod evaluate_he_keirstead_rebholz_double_lookback_barrier_tests {
         );
     }
 }
+
+/// Specification for the Buchen & Konstandatos (2009) method-of-images
+/// double-barrier option model (*Applied Mathematical Finance* 16(6), 497–515).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BuchenKonstandatosImagesSpec<S: Real> {
+    /// Spot price $S_0 \in (L, U)$.
+    pub spot_price: S,
+    /// Option strike $K \in (L, U)$.
+    pub strike_price: S,
+    /// Lower knock-out barrier $L < S_0$.
+    pub lower_barrier: S,
+    /// Upper knock-out barrier $U > S_0$.
+    pub upper_barrier: S,
+    /// Asset volatility $\sigma > 0$.
+    pub volatility: S,
+    /// Risk-free interest rate $r > 0$.
+    pub risk_free_rate: S,
+    /// Option maturity $T > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Output metrics for the Buchen & Konstandatos (2009) method-of-images barrier option.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BuchenKonstandatosImagesMetrics<S: Real> {
+    /// Unconstrained Black–Scholes call value $C_{\text{BS}}(S_0, K)$.
+    pub vanilla_call_value: S,
+    /// First lower-barrier image reflection subtraction $I_L(S_0)$.
+    pub lower_barrier_image_correction: S,
+    /// First upper-barrier image reflection subtraction $I_U(S_0)$.
+    pub upper_barrier_image_correction: S,
+    /// Net method-of-images double-knock-out call option price.
+    pub double_knockout_call_price: S,
+}
+
+/// Evaluates the Buchen & Konstandatos (2009) method-of-images double-barrier call option.
+pub fn evaluate_buchen_konstandatos_method_of_images_barrier<S: Real>(
+    spec: &BuchenKonstandatosImagesSpec<S>,
+) -> BuchenKonstandatosImagesMetrics<S> {
+    let s0 = spec.spot_price.max_val(S::from_f64(1e-4));
+    let k = spec.strike_price.max_val(S::from_f64(1e-4));
+    let l_bar = spec
+        .lower_barrier
+        .max_val(S::from_f64(1e-4))
+        .min_val(s0 * S::from_f64(0.98));
+    let u_bar = spec.upper_barrier.max_val(s0 * S::from_f64(1.02));
+    let sig = spec.volatility.max_val(S::from_f64(1e-4));
+    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
+    let sig_t = sig * t.sqrt();
+    let half = S::from_f64(0.5);
+    let disc = (-spec.risk_free_rate * t).exp();
+
+    let bs_call_truncated = |spot_img: S| -> S {
+        let d1_k = ((spot_img / k).ln() + (spec.risk_free_rate + sig * sig * half) * t) / sig_t;
+        let d2_k = d1_k - sig_t;
+        let d1_u = ((spot_img / u_bar).ln() + (spec.risk_free_rate + sig * sig * half) * t) / sig_t;
+        let d2_u = d1_u - sig_t;
+        spot_img * (d1_k.norm_cdf() - d1_u.norm_cdf())
+            - k * disc * (d2_k.norm_cdf() - d2_u.norm_cdf())
+    };
+
+    let d1_v = ((s0 / k).ln() + (spec.risk_free_rate + sig * sig * half) * t) / sig_t;
+    let d2_v = d1_v - sig_t;
+    let vanilla = s0 * d1_v.norm_cdf() - k * disc * d2_v.norm_cdf();
+
+    let alpha = S::one() - (spec.risk_free_rate * S::from_f64(2.0)) / (sig * sig);
+    let base_corridor = bs_call_truncated(s0);
+
+    // Lower reflection image S_L = L^2 / S_0 and upper reflection image S_U = U^2 / S_0
+    let s_l = (l_bar * l_bar) / s0;
+    let w_l = (alpha * (s0 / l_bar).ln()).exp();
+    let img_l = w_l * bs_call_truncated(s_l);
+
+    let s_u = (u_bar * u_bar) / s0;
+    let w_u = (alpha * (s0 / u_bar).ln()).exp();
+    let img_u = w_u * bs_call_truncated(s_u);
+
+    let ko_price = (base_corridor - img_l - img_u).max_val(S::from_f64(1e-5));
+
+    BuchenKonstandatosImagesMetrics {
+        vanilla_call_value: vanilla,
+        lower_barrier_image_correction: img_l,
+        upper_barrier_image_correction: img_u,
+        double_knockout_call_price: ko_price,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_buchen_konstandatos_method_of_images_barrier_tests {
+    use super::*;
+
+    #[test]
+    fn test_buchen_konstandatos_method_of_images_barrier_ad_and_invariants() {
+        let spec = BuchenKonstandatosImagesSpec {
+            spot_price: 100.0,
+            strike_price: 96.0,
+            lower_barrier: 80.0,
+            upper_barrier: 135.0,
+            volatility: 0.22,
+            risk_free_rate: 0.04,
+            maturity_years: 0.75,
+        };
+        let m = evaluate_buchen_konstandatos_method_of_images_barrier(&spec);
+        assert!(m.vanilla_call_value > 8.0);
+        assert!(m.lower_barrier_image_correction > 0.0);
+        assert!(
+            m.double_knockout_call_price > 1.0
+                && m.double_knockout_call_price < m.vanilla_call_value
+        );
+
+        use ql_ad::Dual;
+        let spec_d = BuchenKonstandatosImagesSpec {
+            spot_price: Dual::<5>::variable(100.0, 0),
+            strike_price: Dual::<5>::variable(96.0, 1),
+            lower_barrier: Dual::<5>::variable(80.0, 2),
+            upper_barrier: Dual::<5>::variable(135.0, 3),
+            volatility: Dual::<5>::variable(0.22, 4),
+            risk_free_rate: Dual::<5>::from_value(0.04),
+            maturity_years: Dual::<5>::from_value(0.75),
+        };
+        let md = evaluate_buchen_konstandatos_method_of_images_barrier(&spec_d);
+        assert!((md.double_knockout_call_price.val - m.double_knockout_call_price).abs() < 1e-12);
+        assert!(
+            md.double_knockout_call_price
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

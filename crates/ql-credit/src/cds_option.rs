@@ -6325,3 +6325,95 @@ mod evaluate_cao_yu_zhong_option_implied_cds_spread_tests {
         assert!(md.total_option_implied_cds_spread_bps.d[1].abs() < 1e-12);
     }
 }
+
+/// Specification for the Tang & Yan (2010) market conditions, default risk, and
+/// contract-liquidity CDS spread model (*Journal of Banking & Finance* 34(4), 743–753).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TangYanCdsLiquiditySpec<S: Real> {
+    /// Pure default intensity $\lambda_{\text{def}} > 0$.
+    pub baseline_default_intensity: S,
+    /// Loss given default $1 - R \in (0, 1)$.
+    pub loss_given_default: S,
+    /// Contract bid-ask illiquidity ratio $s_{\text{ba}} > 0$.
+    pub contract_bid_ask_ratio: S,
+    /// Trade-to-quote activity ratio $q_{\text{tq}} > 0$ (liquidity depth).
+    pub trade_to_quote_ratio: S,
+    /// Aggregate VIX / market volatility interaction $\sigma_{\text{mkt}} > 0$.
+    pub market_volatility_index: S,
+    /// CDS maturity $T > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Output metrics for the Tang & Yan (2010) liquidity-adjusted CDS spread model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TangYanCdsLiquidityMetrics<S: Real> {
+    /// Pure credit default component of the CDS spread (bps).
+    pub pure_credit_spread_bps: S,
+    /// Direct contract illiquidity premium from bid-ask and trade-to-quote friction (bps).
+    pub contract_illiquidity_premium_bps: S,
+    /// Default-liquidity interaction spillover $\lambda_{\text{def}} \times s_{\text{ba}} \times \sigma_{\text{mkt}}$ (bps).
+    pub default_liquidity_spillover_bps: S,
+    /// Total equilibrium Tang–Yan CDS spread (bps).
+    pub total_cds_spread_bps: S,
+}
+
+/// Evaluates the Tang & Yan (2010) default-liquidity interaction and CDS spread model.
+pub fn evaluate_tang_yan_liquidity_characteristics_cds_spread<S: Real>(
+    spec: &TangYanCdsLiquiditySpec<S>,
+) -> TangYanCdsLiquidityMetrics<S> {
+    let lam = spec.baseline_default_intensity.max_val(S::from_f64(1e-4));
+    let lgd = spec.loss_given_default.max_val(S::from_f64(0.05));
+    let tq = spec.trade_to_quote_ratio.max_val(S::from_f64(0.05));
+    let t = spec.maturity_years.max_val(S::from_f64(0.25));
+    let bps = S::from_f64(10_000.0);
+
+    let pure_credit = lam * lgd * (S::one() + S::from_f64(0.02) * t);
+    let illiq_prem = spec.contract_bid_ask_ratio * S::from_f64(0.35) / (S::one() + tq);
+    let spillover = pure_credit
+        * spec.contract_bid_ask_ratio
+        * spec.market_volatility_index
+        * S::from_f64(18.0);
+    let total = pure_credit + illiq_prem + spillover;
+
+    TangYanCdsLiquidityMetrics {
+        pure_credit_spread_bps: pure_credit * bps,
+        contract_illiquidity_premium_bps: illiq_prem * bps,
+        default_liquidity_spillover_bps: spillover * bps,
+        total_cds_spread_bps: total * bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_tang_yan_liquidity_characteristics_cds_spread_tests {
+    use super::*;
+
+    #[test]
+    fn test_tang_yan_liquidity_characteristics_cds_spread_ad_and_invariants() {
+        let spec = TangYanCdsLiquiditySpec {
+            baseline_default_intensity: 0.022,
+            loss_given_default: 0.60,
+            contract_bid_ask_ratio: 0.045,
+            trade_to_quote_ratio: 0.35,
+            market_volatility_index: 0.22,
+            maturity_years: 5.0,
+        };
+        let m = evaluate_tang_yan_liquidity_characteristics_cds_spread(&spec);
+        assert!(m.pure_credit_spread_bps > 100.0);
+        assert!(m.contract_illiquidity_premium_bps > 50.0);
+        assert!(m.default_liquidity_spillover_bps > 1.0);
+        assert!(m.total_cds_spread_bps > m.pure_credit_spread_bps);
+
+        use ql_ad::Dual;
+        let spec_d = TangYanCdsLiquiditySpec {
+            baseline_default_intensity: Dual::<5>::variable(0.022, 0),
+            loss_given_default: Dual::<5>::variable(0.60, 1),
+            contract_bid_ask_ratio: Dual::<5>::variable(0.045, 2),
+            trade_to_quote_ratio: Dual::<5>::variable(0.35, 3),
+            market_volatility_index: Dual::<5>::variable(0.22, 4),
+            maturity_years: Dual::<5>::from_value(5.0),
+        };
+        let md = evaluate_tang_yan_liquidity_characteristics_cds_spread(&spec_d);
+        assert!((md.total_cds_spread_bps.val - m.total_cds_spread_bps).abs() < 1e-12);
+        assert!(md.total_cds_spread_bps.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

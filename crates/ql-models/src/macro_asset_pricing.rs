@@ -10521,3 +10521,104 @@ mod evaluate_kogan_real_investment_irreversibility_production_sdf_tests {
         assert!(rd.conditional_equity_premium_bps.d[3].abs() < 1e-12);
     }
 }
+
+/// Configuration for the Menzly, Santos & Veronesi (2004) cross-sectional
+/// cash-flow share and habit-surplus predictability SDF model (*Journal of Political Economy* 112(1), 1–47).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MenzlySantosVeronesiSdfConfig<S: Real> {
+    /// Asset $i$'s current share of aggregate consumption $s_t^i \in (0, 1)$.
+    pub asset_cash_flow_share: S,
+    /// Asset $i$'s long-run mean share $\bar{s}^i \in (0, 1)$.
+    pub long_run_cash_flow_share: S,
+    /// Share mean-reversion speed $\phi_i > 0$.
+    pub share_mean_reversion_speed: S,
+    /// Inverse surplus consumption ratio $Y_t = C_t / (C_t - X_t) > 1$.
+    pub inverse_surplus_consumption_y: S,
+    /// Aggregate consumption growth volatility $\sigma_c > 0$.
+    pub consumption_growth_volatility: S,
+    /// Sensitivity of asset $i$'s cash-flow share to aggregate consumption shocks $\theta_{i,c}$.
+    pub cash_flow_consumption_beta: S,
+}
+
+/// Report for the Menzly, Santos & Veronesi (2004) cash-flow share predictability SDF model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MenzlySantosVeronesiSdfReport<S: Real> {
+    /// Equilibrium price-to-dividend ratio $P_t^i / D_t^i$.
+    pub equilibrium_price_dividend_ratio: S,
+    /// Cash-flow duration channel $1 + \frac{\phi_i}{\rho + \phi_i}(\frac{\bar{s}^i}{s_t^i} - 1)$.
+    pub share_mean_reversion_multiplier: S,
+    /// Conditional return beta with respect to the aggregate habit SDF.
+    pub conditional_sdf_beta: S,
+    /// Equilibrium conditional expected excess return (bps).
+    pub conditional_expected_return_bps: S,
+}
+
+/// Evaluates the Menzly, Santos & Veronesi (2004) cash-flow share and habit predictability SDF.
+pub fn evaluate_menzly_santos_veronesi_cash_flow_share_predictability_sdf<S: Real>(
+    cfg: &MenzlySantosVeronesiSdfConfig<S>,
+) -> MenzlySantosVeronesiSdfReport<S> {
+    let s_i = cfg.asset_cash_flow_share.max_val(S::from_f64(1e-4));
+    let s_bar = cfg.long_run_cash_flow_share.max_val(S::from_f64(1e-4));
+    let phi = cfg.share_mean_reversion_speed.max_val(S::from_f64(1e-4));
+    let rho_disc = S::from_f64(0.04);
+
+    // MSV (2004) Eq. (17): P_t^i / D_t^i is linear in 1/Y_t and in the relative share s_bar^i / s_t^i
+    let share_mult = S::one() + (phi / (rho_disc + phi)) * (s_bar / s_i - S::one());
+    let pd_ratio = (S::one() / rho_disc)
+        * share_mult
+        * (S::one() + S::from_f64(0.35) / cfg.inverse_surplus_consumption_y);
+
+    let sdf_vol = cfg.consumption_growth_volatility * cfg.inverse_surplus_consumption_y;
+    let cond_beta = S::one() + cfg.cash_flow_consumption_beta * (s_bar / s_i) * S::from_f64(0.5);
+    let erp = sdf_vol * cfg.consumption_growth_volatility * cond_beta * share_mult;
+
+    MenzlySantosVeronesiSdfReport {
+        equilibrium_price_dividend_ratio: pd_ratio,
+        share_mean_reversion_multiplier: share_mult,
+        conditional_sdf_beta: cond_beta,
+        conditional_expected_return_bps: erp * S::from_f64(10_000.0),
+    }
+}
+
+#[cfg(test)]
+mod evaluate_menzly_santos_veronesi_cash_flow_share_predictability_sdf_tests {
+    use super::*;
+
+    #[test]
+    fn test_menzly_santos_veronesi_cash_flow_share_predictability_sdf_ad_and_invariants() {
+        let cfg = MenzlySantosVeronesiSdfConfig {
+            asset_cash_flow_share: 0.045,
+            long_run_cash_flow_share: 0.055,
+            share_mean_reversion_speed: 0.18,
+            inverse_surplus_consumption_y: 6.5,
+            consumption_growth_volatility: 0.024,
+            cash_flow_consumption_beta: 1.4,
+        };
+        let r = evaluate_menzly_santos_veronesi_cash_flow_share_predictability_sdf(&cfg);
+        assert!(r.equilibrium_price_dividend_ratio > 20.0);
+        assert!(r.share_mean_reversion_multiplier > 1.0);
+        assert!(r.conditional_sdf_beta > 1.5);
+        assert!(r.conditional_expected_return_bps > 50.0);
+
+        use ql_ad::Dual;
+        let cfg_d = MenzlySantosVeronesiSdfConfig {
+            asset_cash_flow_share: Dual::<5>::variable(0.045, 0),
+            long_run_cash_flow_share: Dual::<5>::variable(0.055, 1),
+            share_mean_reversion_speed: Dual::<5>::variable(0.18, 2),
+            inverse_surplus_consumption_y: Dual::<5>::variable(6.5, 3),
+            consumption_growth_volatility: Dual::<5>::variable(0.024, 4),
+            cash_flow_consumption_beta: Dual::<5>::from_value(1.4),
+        };
+        let rd = evaluate_menzly_santos_veronesi_cash_flow_share_predictability_sdf(&cfg_d);
+        assert!(
+            (rd.conditional_expected_return_bps.val - r.conditional_expected_return_bps).abs()
+                < 1e-12
+        );
+        assert!(
+            rd.conditional_expected_return_bps
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

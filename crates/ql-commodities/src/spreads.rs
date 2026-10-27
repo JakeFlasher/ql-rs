@@ -6427,3 +6427,107 @@ mod evaluate_alexander_venkatramanan_compound_exchange_spread_tests {
         assert!(md.spread_call_price.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Specification for the Girma & Paulson (1999) cointegrated agricultural
+/// soybean crush spread option & arbitrage model (*Journal of Futures Markets* 19(8), 931–955).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GirmaPaulsonCrushSpreadSpec<S: Real> {
+    /// Soybean meal futures price $F_{\text{meal}} > 0$ ($/ton).
+    pub meal_futures_price: S,
+    /// Soybean oil futures price $F_{\text{oil}} > 0$ ($/cwt).
+    pub oil_futures_price: S,
+    /// Raw soybean futures price $F_{\text{beans}} > 0$ ($/bushel).
+    pub soybean_futures_price: S,
+    /// Long-run cointegrating equilibrium crush margin $\bar{M}_{\text{crush}}$.
+    pub equilibrium_crush_margin: S,
+    /// Error-correction mean-reversion speed $\kappa_{\text{crush}} > 0$.
+    pub crush_mean_reversion_speed: S,
+    /// Instantaneous crush spread volatility $\sigma_{\text{crush}} > 0$.
+    pub crush_spread_volatility: S,
+    /// Crush call strike $K_{\text{crush}}$.
+    pub crush_option_strike: S,
+    /// Option maturity $T > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Output metrics for the Girma & Paulson (1999) cointegrated soybean crush spread model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GirmaPaulsonCrushSpreadMetrics<S: Real> {
+    /// Current CBOT board crush margin $M_0 = 0.022 F_{\text{meal}} + 0.11 F_{\text{oil}} - F_{\text{beans}}$.
+    pub current_board_crush_margin: S,
+    /// Expected mean-reverting crush margin at horizon $T$.
+    pub expected_terminal_crush_margin: S,
+    /// OU-damped terminal crush spread standard deviation $\Sigma_{\text{OU}}(T)$.
+    pub terminal_crush_std_dev: S,
+    /// Bachelier-OU cointegrated crush spread call option value.
+    pub crush_spread_call_value: S,
+}
+
+/// Evaluates the Girma & Paulson (1999) cointegrated soybean crush spread option.
+pub fn evaluate_girma_paulson_soybean_crush_cointegrated_spread<S: Real>(
+    spec: &GirmaPaulsonCrushSpreadSpec<S>,
+) -> GirmaPaulsonCrushSpreadMetrics<S> {
+    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
+    let kappa = spec.crush_mean_reversion_speed.max_val(S::from_f64(1e-4));
+    let sig = spec.crush_spread_volatility.max_val(S::from_f64(1e-4));
+
+    // Standard CBOT 1-bushel soybean crush: 44 lbs (0.022 tons) meal + 11 lbs (0.11 cwt) oil - 1 bushel soybeans
+    let m0 = S::from_f64(0.022) * spec.meal_futures_price
+        + S::from_f64(0.11) * spec.oil_futures_price
+        - spec.soybean_futures_price;
+
+    let decay = (-kappa * t).exp();
+    let m_exp = spec.equilibrium_crush_margin + (m0 - spec.equilibrium_crush_margin) * decay;
+
+    let var_ou = (sig * sig / (kappa * S::from_f64(2.0))) * (S::one() - decay * decay);
+    let std_ou = var_ou.max_val(S::from_f64(1e-6)).sqrt();
+
+    let d = (m_exp - spec.crush_option_strike) / std_ou;
+    let call_val = (m_exp - spec.crush_option_strike) * d.norm_cdf() + std_ou * d.norm_pdf();
+
+    GirmaPaulsonCrushSpreadMetrics {
+        current_board_crush_margin: m0,
+        expected_terminal_crush_margin: m_exp,
+        terminal_crush_std_dev: std_ou,
+        crush_spread_call_value: call_val,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_girma_paulson_soybean_crush_cointegrated_spread_tests {
+    use super::*;
+
+    #[test]
+    fn test_girma_paulson_soybean_crush_cointegrated_spread_ad_and_invariants() {
+        let spec = GirmaPaulsonCrushSpreadSpec {
+            meal_futures_price: 380.0,
+            oil_futures_price: 52.0,
+            soybean_futures_price: 12.40,
+            equilibrium_crush_margin: 1.55,
+            crush_mean_reversion_speed: 1.8,
+            crush_spread_volatility: 0.48,
+            crush_option_strike: 1.50,
+            maturity_years: 0.5,
+        };
+        let m = evaluate_girma_paulson_soybean_crush_cointegrated_spread(&spec);
+        assert!(m.current_board_crush_margin > 1.0);
+        assert!(m.expected_terminal_crush_margin > 1.0);
+        assert!(m.terminal_crush_std_dev > 0.1);
+        assert!(m.crush_spread_call_value > 0.05);
+
+        use ql_ad::Dual;
+        let spec_d = GirmaPaulsonCrushSpreadSpec {
+            meal_futures_price: Dual::<5>::variable(380.0, 0),
+            oil_futures_price: Dual::<5>::variable(52.0, 1),
+            soybean_futures_price: Dual::<5>::variable(12.40, 2),
+            equilibrium_crush_margin: Dual::<5>::variable(1.55, 3),
+            crush_mean_reversion_speed: Dual::<5>::from_value(1.8),
+            crush_spread_volatility: Dual::<5>::variable(0.48, 4),
+            crush_option_strike: Dual::<5>::from_value(1.50),
+            maturity_years: Dual::<5>::from_value(0.5),
+        };
+        let md = evaluate_girma_paulson_soybean_crush_cointegrated_spread(&spec_d);
+        assert!((md.crush_spread_call_value.val - m.crush_spread_call_value).abs() < 1e-12);
+        assert!(md.crush_spread_call_value.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

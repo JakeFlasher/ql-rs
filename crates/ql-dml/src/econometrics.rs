@@ -10278,3 +10278,99 @@ mod evaluate_gloter_jacod_diffusions_with_measurement_errors_tests {
         );
     }
 }
+
+/// Specification for the Fan & Wang (2007) multi-scale wavelet jump detection
+/// and integrated volatility estimator (*JASA* 102(480), 1349–1362).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FanWangWaveletJumpRvSpec<S: Real> {
+    /// Total noisy two-scale realized variation $RV_{\text{total}} > 0$.
+    pub total_multiscale_rv: S,
+    /// Wavelet fine-scale detail energy $W_{j_n}$ capturing jump quadratic variation.
+    pub wavelet_jump_detail_energy: S,
+    /// Microstructure noise variance $\sigma_\varepsilon^2 > 0$.
+    pub microstructure_noise_variance: S,
+    /// Sample size $n > 100$.
+    pub sample_size_n: S,
+}
+
+/// Output metrics for the Fan & Wang (2007) wavelet jump-adjusted realized volatility model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FanWangWaveletJumpRvMetrics<S: Real> {
+    /// Universal Donoho–Johnstone wavelet jump threshold $\vartheta_n = \sigma_{\text{eff}} \sqrt{2 \ln n / n}$.
+    pub universal_wavelet_jump_threshold: S,
+    /// Estimated jump variation $\widehat{JV}_{\text{wav}}$.
+    pub estimated_wavelet_jump_variation: S,
+    /// Jump-adjusted multi-scale integrated volatility $\widehat{IV}_{\text{FW}}$.
+    pub jump_adjusted_integrated_variance: S,
+    /// Asymptotic standard error of $\widehat{IV}_{\text{FW}}$ at rate $n^{-1/4}$.
+    pub multiscale_standard_error: S,
+}
+
+/// Evaluates the Fan & Wang (2007) wavelet jump separation and multi-scale integrated volatility.
+pub fn evaluate_fan_wang_wavelet_jump_realized_volatility<S: Real>(
+    spec: &FanWangWaveletJumpRvSpec<S>,
+) -> FanWangWaveletJumpRvMetrics<S> {
+    let rv_tot = spec.total_multiscale_rv.max_val(S::from_f64(1e-5));
+    let w_jump = spec.wavelet_jump_detail_energy.max_val(S::from_f64(1e-6));
+    let noise_v = spec
+        .microstructure_noise_variance
+        .max_val(S::from_f64(1e-8));
+    let n = spec.sample_size_n.max_val(S::from_f64(20.0));
+
+    let thresh = (rv_tot + noise_v * n.sqrt()).sqrt() * (S::from_f64(2.0) * n.ln() / n).sqrt();
+    let jv_est = w_jump * (S::one() - (-w_jump / thresh.max_val(S::from_f64(1e-6))).exp());
+    let iv_est = (rv_tot - jv_est).max_val(S::from_f64(1e-5));
+
+    let n_quarter = n.sqrt().sqrt();
+    let se = (iv_est * (iv_est + noise_v.sqrt() * S::from_f64(2.5))).sqrt() / n_quarter;
+
+    FanWangWaveletJumpRvMetrics {
+        universal_wavelet_jump_threshold: thresh,
+        estimated_wavelet_jump_variation: jv_est,
+        jump_adjusted_integrated_variance: iv_est,
+        multiscale_standard_error: se,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_fan_wang_wavelet_jump_realized_volatility_tests {
+    use super::*;
+
+    #[test]
+    fn test_fan_wang_wavelet_jump_realized_volatility_ad_and_invariants() {
+        let spec = FanWangWaveletJumpRvSpec {
+            total_multiscale_rv: 0.048,
+            wavelet_jump_detail_energy: 0.011,
+            microstructure_noise_variance: 0.0002,
+            sample_size_n: 4500.0,
+        };
+        let m = evaluate_fan_wang_wavelet_jump_realized_volatility(&spec);
+        assert!(m.universal_wavelet_jump_threshold > 0.001);
+        assert!(
+            m.estimated_wavelet_jump_variation > 0.002
+                && m.estimated_wavelet_jump_variation < 0.011
+        );
+        assert!(m.jump_adjusted_integrated_variance < spec.total_multiscale_rv);
+        assert!(m.multiscale_standard_error > 0.0);
+
+        use ql_ad::Dual;
+        let spec_d = FanWangWaveletJumpRvSpec {
+            total_multiscale_rv: Dual::<4>::variable(0.048, 0),
+            wavelet_jump_detail_energy: Dual::<4>::variable(0.011, 1),
+            microstructure_noise_variance: Dual::<4>::variable(0.0002, 2),
+            sample_size_n: Dual::<4>::variable(4500.0, 3),
+        };
+        let md = evaluate_fan_wang_wavelet_jump_realized_volatility(&spec_d);
+        assert!((md.multiscale_standard_error.val - m.multiscale_standard_error).abs() < 1e-12);
+        // The sample-size sensitivity is naturally small at `n = 4500`
+        // (`d se / d n` is on the order of 1e-7), so use a tolerance that
+        // verifies every lane is active without imposing an arbitrary scale
+        // on this parameterization.
+        assert!(
+            md.multiscale_standard_error
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-8)
+        );
+    }
+}

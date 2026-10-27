@@ -10807,3 +10807,106 @@ mod evaluate_capponi_frei_dynamic_collateral_optimization_xva_tests {
         assert!(md.optimized_total_xva_bps.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Specification for the Hull & White (2012) exponential hazard-exposure linkage
+/// $\lambda(t) = \exp(a(t) + b V(t))$ wrong-way CVA model (*Financial Analysts Journal* 68(5), 58–69).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HullWhiteWrongWayCvaSpec<S: Real> {
+    /// Baseline average credit spread / hazard intensity $\lambda_0 > 0$.
+    pub baseline_hazard_rate: S,
+    /// Expected portfolio value $\mu_V$ over horizon $T$.
+    pub expected_portfolio_value: S,
+    /// Portfolio value standard deviation $\sigma_V > 0$.
+    pub portfolio_exposure_volatility: S,
+    /// Hull–White wrong-way sensitivity parameter $b$ linking $\ln \lambda(t)$ to $V(t)$.
+    pub wrong_way_sensitivity_b: S,
+    /// Loss given default $1 - R \in (0, 1)$.
+    pub loss_given_default: S,
+    /// Portfolio maturity $T > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Output metrics for the Hull & White (2012) exponential hazard wrong-way CVA model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HullWhiteWrongWayCvaMetrics<S: Real> {
+    /// Independent (zero-WWR, $b=0$) baseline CVA (bps).
+    pub independent_baseline_cva_bps: S,
+    /// Calibrated drift intercept $a = \ln \lambda_0 - b \mu_V - \frac{1}{2} b^2 \sigma_V^2$.
+    pub calibrated_hazard_intercept_a: S,
+    /// Wrong-way risk exposure shift multiplier over baseline EPE.
+    pub wrong_way_cva_multiplier: S,
+    /// Total Hull–White wrong-way CVA charge (bps).
+    pub wrong_way_cva_bps: S,
+}
+
+/// Evaluates the Hull & White (2012) exponential hazard-exposure wrong-way CVA model.
+pub fn evaluate_hull_white_wrong_way_hazard_credit_cva<S: Real>(
+    spec: &HullWhiteWrongWayCvaSpec<S>,
+) -> HullWhiteWrongWayCvaMetrics<S> {
+    let lam0 = spec.baseline_hazard_rate.max_val(S::from_f64(1e-5));
+    let sig_v = spec
+        .portfolio_exposure_volatility
+        .max_val(S::from_f64(1e-4));
+    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
+    let half = S::from_f64(0.5);
+    let bps = S::from_f64(10_000.0);
+
+    // Matching E[exp(a + b V)] = lam0 for V ~ N(mu_V, sig_V^2 * T) gives a = ln(lam0) - b * mu_V - 0.5 * b^2 * sig_V^2 * T
+    let sig_vt = sig_v * t.sqrt();
+    let b = spec.wrong_way_sensitivity_b;
+    let a_int = lam0.ln() - b * spec.expected_portfolio_value - half * b * b * sig_vt * sig_vt;
+
+    // Under the measure tilted by exp(b V - b mu_V - 0.5 b^2 sig_VT^2), V shifts by +b * sig_VT^2
+    let z0 = spec.expected_portfolio_value / sig_vt;
+    let epe_indep = sig_vt * (z0 * z0.norm_cdf() + z0.norm_pdf());
+
+    let mu_tilted = spec.expected_portfolio_value + b * sig_vt * sig_vt;
+    let z_wwr = mu_tilted / sig_vt;
+    let epe_wwr = sig_vt * (z_wwr * z_wwr.norm_cdf() + z_wwr.norm_pdf());
+
+    let surv_factor = S::one() - (-lam0 * t).exp();
+    let cva_indep = spec.loss_given_default * surv_factor * epe_indep;
+    let cva_wwr = spec.loss_given_default * surv_factor * epe_wwr;
+    let mult = epe_wwr / epe_indep.max_val(S::from_f64(1e-6));
+
+    HullWhiteWrongWayCvaMetrics {
+        independent_baseline_cva_bps: cva_indep * bps,
+        calibrated_hazard_intercept_a: a_int,
+        wrong_way_cva_multiplier: mult,
+        wrong_way_cva_bps: cva_wwr * bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_hull_white_wrong_way_hazard_credit_cva_tests {
+    use super::*;
+
+    #[test]
+    fn test_hull_white_wrong_way_hazard_credit_cva_ad_and_invariants() {
+        let spec = HullWhiteWrongWayCvaSpec {
+            baseline_hazard_rate: 0.022,
+            expected_portfolio_value: 0.02,
+            portfolio_exposure_volatility: 0.08,
+            wrong_way_sensitivity_b: 4.5,
+            loss_given_default: 0.60,
+            maturity_years: 4.0,
+        };
+        let m = evaluate_hull_white_wrong_way_hazard_credit_cva(&spec);
+        assert!(m.independent_baseline_cva_bps > 10.0);
+        assert!(m.wrong_way_cva_multiplier > 1.2);
+        assert!(m.wrong_way_cva_bps > m.independent_baseline_cva_bps);
+
+        use ql_ad::Dual;
+        let spec_d = HullWhiteWrongWayCvaSpec {
+            baseline_hazard_rate: Dual::<5>::variable(0.022, 0),
+            expected_portfolio_value: Dual::<5>::variable(0.02, 1),
+            portfolio_exposure_volatility: Dual::<5>::variable(0.08, 2),
+            wrong_way_sensitivity_b: Dual::<5>::variable(4.5, 3),
+            loss_given_default: Dual::<5>::variable(0.60, 4),
+            maturity_years: Dual::<5>::from_value(4.0),
+        };
+        let md = evaluate_hull_white_wrong_way_hazard_credit_cva(&spec_d);
+        assert!((md.wrong_way_cva_bps.val - m.wrong_way_cva_bps).abs() < 1e-12);
+        assert!(md.wrong_way_cva_bps.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

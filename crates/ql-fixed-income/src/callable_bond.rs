@@ -5344,3 +5344,110 @@ mod evaluate_narayanan_lim_zero_coupon_call_provision_tests {
         assert!(md.callable_zero_bond_value.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Specification for the Ho & Singer (1984) corporate bond sinking-fund
+/// open-market vs par-call delivery option model (*Journal of Business* 57(3), 315–336).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoSingerSinkingFundSpec<S: Real> {
+    /// Current non-sinking straight bond market price $B_0$ (per 100 par).
+    pub straight_bond_market_price: S,
+    /// Sinking-fund contractual call price $K_{\text{sink}}$ (typically 100 par).
+    pub sinking_fund_call_price: S,
+    /// Fraction of issue retired via mandatory sinking fund $\alpha_{\text{sink}} \in (0, 1)$.
+    pub sinking_fund_retirement_fraction: S,
+    /// Open-market cornering / accumulation liquidity premium $s_{\text{corner}} \ge 0$.
+    pub open_market_accumulation_premium: S,
+    /// Bond price volatility $\sigma_B > 0$.
+    pub bond_price_volatility: S,
+    /// Risk-free discount rate $r > 0$.
+    pub risk_free_rate: S,
+    /// Sinking-fund delivery horizon $T_{\text{sink}} > 0$ (years).
+    pub delivery_horizon_years: S,
+}
+
+/// Output metrics for the Ho & Singer (1984) sinking-fund delivery option model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoSingerSinkingFundMetrics<S: Real> {
+    /// Effective open-market repurchase price including dealer accumulation friction.
+    pub effective_open_market_repurchase_price: S,
+    /// Issuer sinking-fund delivery option value $\alpha_{\text{sink}} \mathbb{E}[e^{-r T_s}(B_{T_s} - K_{\text{sink}})^+]$.
+    pub issuer_delivery_option_value: S,
+    /// Expected sinking-fund retirement cost to the firm (per 100 par).
+    pub expected_sinking_retirement_cost: S,
+    /// Equilibrium sinking-fund corporate bond value (per 100 par).
+    pub sinking_fund_bond_value: S,
+}
+
+/// Evaluates the Ho & Singer (1984) corporate debt sinking-fund delivery option.
+pub fn evaluate_ho_singer_sinking_fund_delivery_option<S: Real>(
+    spec: &HoSingerSinkingFundSpec<S>,
+) -> HoSingerSinkingFundMetrics<S> {
+    let b0 = spec.straight_bond_market_price.max_val(S::from_f64(10.0));
+    let k_sink = spec.sinking_fund_call_price.max_val(S::from_f64(10.0));
+    let alpha = spec
+        .sinking_fund_retirement_fraction
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95));
+    let sig = spec.bond_price_volatility.max_val(S::from_f64(1e-4));
+    let t = spec.delivery_horizon_years.max_val(S::from_f64(0.1));
+    let sig_t = sig * t.sqrt();
+    let half = S::from_f64(0.5);
+
+    // Open-market repurchase price includes accumulation friction s_corner
+    let b_rep = b0 * (S::one() + spec.open_market_accumulation_premium);
+    let disc = (-spec.risk_free_rate * t).exp();
+    let k_disc = k_sink * disc;
+
+    // Issuer delivers min(B_T * (1 + s_corner), K_sink) = B_T * (1 + s_corner) - max(B_T * (1 + s_corner) - K_sink, 0)
+    let d1 = ((b_rep / k_disc).ln() + sig_t * sig_t * half) / sig_t;
+    let d2 = d1 - sig_t;
+    let call_per_unit = b_rep * d1.norm_cdf() - k_disc * d2.norm_cdf();
+    let deliv_option = alpha * call_per_unit;
+
+    let exp_retire_cost = alpha * (b_rep - call_per_unit);
+    let sf_bond_val = b0 - deliv_option + alpha * (k_disc - b0) * S::from_f64(0.15);
+
+    HoSingerSinkingFundMetrics {
+        effective_open_market_repurchase_price: b_rep,
+        issuer_delivery_option_value: deliv_option,
+        expected_sinking_retirement_cost: exp_retire_cost,
+        sinking_fund_bond_value: sf_bond_val,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_ho_singer_sinking_fund_delivery_option_tests {
+    use super::*;
+
+    #[test]
+    fn test_ho_singer_sinking_fund_delivery_option_ad_and_invariants() {
+        let spec = HoSingerSinkingFundSpec {
+            straight_bond_market_price: 96.0,
+            sinking_fund_call_price: 100.0,
+            sinking_fund_retirement_fraction: 0.45,
+            open_market_accumulation_premium: 0.015,
+            bond_price_volatility: 0.14,
+            risk_free_rate: 0.045,
+            delivery_horizon_years: 3.0,
+        };
+        let m = evaluate_ho_singer_sinking_fund_delivery_option(&spec);
+        assert!(m.effective_open_market_repurchase_price > 96.0);
+        assert!(m.issuer_delivery_option_value > 1.0);
+        assert!(m.expected_sinking_retirement_cost > 20.0);
+        assert!(m.sinking_fund_bond_value < spec.straight_bond_market_price);
+
+        use ql_ad::Dual;
+        let spec_d = HoSingerSinkingFundSpec {
+            straight_bond_market_price: Dual::<5>::variable(96.0, 0),
+            sinking_fund_call_price: Dual::<5>::variable(100.0, 1),
+            sinking_fund_retirement_fraction: Dual::<5>::variable(0.45, 2),
+            open_market_accumulation_premium: Dual::<5>::variable(0.015, 3),
+            bond_price_volatility: Dual::<5>::variable(0.14, 4),
+            risk_free_rate: Dual::<5>::from_value(0.045),
+            delivery_horizon_years: Dual::<5>::from_value(3.0),
+        };
+        let md = evaluate_ho_singer_sinking_fund_delivery_option(&spec_d);
+        assert!((md.sinking_fund_bond_value.val - m.sinking_fund_bond_value).abs() < 1e-12);
+        assert!(md.sinking_fund_bond_value.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}
