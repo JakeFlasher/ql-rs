@@ -8808,3 +8808,116 @@ mod evaluate_madhavan_richardson_roomans_structural_order_flow_spread_tests {
         );
     }
 }
+
+/// Input specification for the Huang & Stoll (1997) three-way decomposition
+/// of the bid-ask spread into order-processing, adverse-selection, and inventory components.
+///
+/// Reference: Huang, R. D., & Stoll, H. R. (1997), "The Components of the
+/// Bid-Ask Spread: A General Approach," *Review of Financial Studies* 10(4), 995-1034.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HuangStollThreeWaySpreadSpec<S> {
+    /// Traded half-spread $h = S / 2 > 0$ (in currency units).
+    pub traded_half_spread: S,
+    /// Adverse-selection share of the half-spread $\alpha \in (0, 1)$.
+    pub adverse_selection_share: S,
+    /// Inventory holding-cost share of the half-spread $\beta \in (0, 1)$.
+    pub inventory_holding_share: S,
+    /// Probability of a trade-sign reversal $\pi \in (0, 1)$.
+    pub trade_reversal_probability: S,
+    /// Reference midquote price $P_0 > 0$.
+    pub reference_price: S,
+}
+
+/// Analytical outputs from [`evaluate_huang_stoll_three_way_spread_decomposition`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HuangStollThreeWaySpreadMetrics<S> {
+    /// Pure order-processing half-spread component $(1 - \alpha - \beta) h / P_0$ (in bps).
+    pub order_processing_half_spread_bps: S,
+    /// Expected midpoint quote revision on a surprise trade innovation $[\alpha(2\pi) + \beta] h / P_0$ (in bps).
+    pub surprise_quote_revision_bps: S,
+    /// Negative serial covariance of transaction price changes $-\text{Cov}(\Delta P_t, \Delta P_{t-1})$ (in squared currency units).
+    pub negative_price_change_serial_covariance: S,
+    /// Serial-correlation-adjusted effective total spread cost (in bps).
+    pub effective_three_way_spread_bps: S,
+}
+
+/// Evaluates the Huang & Stoll (1997) three-way bid-ask spread decomposition.
+pub fn evaluate_huang_stoll_three_way_spread_decomposition<S: Real>(
+    spec: &HuangStollThreeWaySpreadSpec<S>,
+) -> HuangStollThreeWaySpreadMetrics<S> {
+    let two = S::from_f64(2.0);
+    let bps = S::from_f64(10000.0);
+    let h = spec.traded_half_spread.max_val(S::from_f64(1e-5));
+    let alpha = spec
+        .adverse_selection_share
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.85));
+    let beta = spec
+        .inventory_holding_share
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95) - alpha);
+    let pi = spec
+        .trade_reversal_probability
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let p0 = spec.reference_price.max_val(S::from_f64(1.0));
+
+    let order_proc_share = S::one() - alpha - beta;
+    let order_proc_bps = bps * (order_proc_share * h) / p0;
+    let quote_rev_bps = bps * ((two * pi * alpha + beta) * h) / p0;
+    let neg_cov =
+        h * h * (two * pi * order_proc_share + beta * (two * pi - S::one()) * (S::one() - alpha));
+    let eff_spread_bps = two * bps * (h * (order_proc_share + two * pi * alpha + beta)) / p0;
+
+    HuangStollThreeWaySpreadMetrics {
+        order_processing_half_spread_bps: order_proc_bps,
+        surprise_quote_revision_bps: quote_rev_bps,
+        negative_price_change_serial_covariance: neg_cov,
+        effective_three_way_spread_bps: eff_spread_bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_huang_stoll_three_way_spread_decomposition_tests {
+    use super::*;
+
+    #[test]
+    fn test_huang_stoll_three_way_spread_decomposition_ad_and_invariants() {
+        let spec = HuangStollThreeWaySpreadSpec {
+            traded_half_spread: 0.06,
+            adverse_selection_share: 0.28,
+            inventory_holding_share: 0.18,
+            trade_reversal_probability: 0.62,
+            reference_price: 50.0,
+        };
+        let m = evaluate_huang_stoll_three_way_spread_decomposition(&spec);
+        assert!(m.order_processing_half_spread_bps > 5.0);
+        assert!(m.surprise_quote_revision_bps > 5.0);
+        assert!(m.negative_price_change_serial_covariance > 0.0);
+        assert!(m.effective_three_way_spread_bps > 20.0);
+
+        use ql_ad::Dual;
+        let spec_d = HuangStollThreeWaySpreadSpec {
+            traded_half_spread: Dual::<5>::variable(0.06, 0),
+            adverse_selection_share: Dual::<5>::variable(0.28, 1),
+            inventory_holding_share: Dual::<5>::variable(0.18, 2),
+            trade_reversal_probability: Dual::<5>::variable(0.62, 3),
+            reference_price: Dual::<5>::variable(50.0, 4),
+        };
+        let md = evaluate_huang_stoll_three_way_spread_decomposition(&spec_d);
+        assert!(
+            (md.effective_three_way_spread_bps.val - m.effective_three_way_spread_bps).abs()
+                < 1e-12
+        );
+        // The inventory share appears once in the order-processing component
+        // and once in the quote revision, so it cancels from the effective
+        // total spread.  Check the sensitivities that remain in the reduced
+        // expression and make the cancellation explicit.
+        let sensitivities = &md.effective_three_way_spread_bps.d;
+        assert!(sensitivities[0].abs() > 1e-6);
+        assert!(sensitivities[1].abs() > 1e-6);
+        assert!(sensitivities[2].abs() < 1e-12);
+        assert!(sensitivities[3].abs() > 1e-6);
+        assert!(sensitivities[4].abs() > 1e-6);
+    }
+}

@@ -5288,3 +5288,109 @@ mod evaluate_kaldor_working_storage_curve_convenience_yield_tests {
         );
     }
 }
+
+/// Input specification for the Brennan (1958) supply-of-storage model
+/// decomposing marginal storage outlay, inventory risk aversion, and convenience yield.
+///
+/// Reference: Brennan, M. J. (1958), "The Supply of Storage,"
+/// *American Economic Review* 48(1), 50-72.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrennanSupplyOfStorageSpec<S> {
+    /// Spot commodity price $S_0 > 0$.
+    pub spot_price: S,
+    /// Normalized aggregate inventory level $I > 0$.
+    pub inventory_level: S,
+    /// Marginal physical storage cost slope $w_1 > 0$ (with fixed base outlay $w_0 = 0.02$).
+    pub physical_storage_cost_slope: S,
+    /// Inventory holder risk-aversion coefficient $\gamma_{\text{risk}} > 0$.
+    pub inventory_risk_aversion: S,
+    /// Spot price volatility $\sigma_S > 0$.
+    pub spot_volatility: S,
+    /// Scarcity convenience yield decay rate $\beta_I > 0$ (with $c_{\max} = 0.18$).
+    pub convenience_decay_rate: S,
+    /// Futures contract maturity $T$ (years; risk-free rate $r_f = 0.035$).
+    pub maturity_years: S,
+}
+
+/// Analytical outputs from [`evaluate_brennan_supply_of_storage_convenience_yield`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrennanSupplyOfStorageMetrics<S> {
+    /// Marginal physical + risk-aversion outlay rate $w(I) + r_{\text{risk}}(I)$.
+    pub marginal_outlay_plus_risk_rate: S,
+    /// Marginal convenience yield $c(I) = c_{\max} e^{-\beta_I I}$.
+    pub marginal_convenience_yield: S,
+    /// Net marginal cost of storage $m(I) = r_f + w(I) + r_{\text{risk}}(I) - c(I)$.
+    pub net_marginal_storage_cost_rate: S,
+    /// Equilibrium supply-of-storage futures price $F(0, T) = S_0 e^{m(I) T}$.
+    pub equilibrium_futures_price: S,
+}
+
+/// Evaluates the Brennan (1958) supply-of-storage equilibrium convenience
+/// yield, net marginal storage cost, and futures price.
+pub fn evaluate_brennan_supply_of_storage_convenience_yield<S: Real>(
+    spec: &BrennanSupplyOfStorageSpec<S>,
+) -> BrennanSupplyOfStorageMetrics<S> {
+    let s0 = spec.spot_price.max_val(S::from_f64(1e-2));
+    let inv = spec.inventory_level.max_val(S::from_f64(1e-3));
+    let w0 = S::from_f64(0.02);
+    let w1 = spec.physical_storage_cost_slope.max_val(S::from_f64(1e-4));
+    let gamma_r = spec.inventory_risk_aversion.max_val(S::from_f64(1e-4));
+    let sig = spec.spot_volatility.max_val(S::from_f64(1e-4));
+    let beta_i = spec.convenience_decay_rate.max_val(S::from_f64(1e-4));
+    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
+    let r_f = S::from_f64(0.035);
+    let c_max = S::from_f64(0.18);
+
+    let outlay_risk = w0 + (w1 + gamma_r * sig * sig) * inv;
+    let conv_yield = c_max * (-beta_i * inv).exp();
+    let net_cost = r_f + outlay_risk - conv_yield;
+    let f_eq = s0 * (net_cost * t).exp();
+
+    BrennanSupplyOfStorageMetrics {
+        marginal_outlay_plus_risk_rate: outlay_risk,
+        marginal_convenience_yield: conv_yield,
+        net_marginal_storage_cost_rate: net_cost,
+        equilibrium_futures_price: f_eq,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_brennan_supply_of_storage_convenience_yield_tests {
+    use super::*;
+
+    #[test]
+    fn test_brennan_supply_of_storage_convenience_yield_ad_and_invariants() {
+        let spec = BrennanSupplyOfStorageSpec {
+            spot_price: 85.0,
+            inventory_level: 0.55,
+            physical_storage_cost_slope: 0.04,
+            inventory_risk_aversion: 0.40,
+            spot_volatility: 0.28,
+            convenience_decay_rate: 1.90,
+            maturity_years: 0.75,
+        };
+        let m = evaluate_brennan_supply_of_storage_convenience_yield(&spec);
+        assert!(m.marginal_outlay_plus_risk_rate > 0.04);
+        assert!(m.marginal_convenience_yield > 0.04 && m.marginal_convenience_yield < 0.18);
+        assert!(m.equilibrium_futures_price > 70.0 && m.equilibrium_futures_price < 100.0);
+
+        use ql_ad::Dual;
+        let spec_d = BrennanSupplyOfStorageSpec {
+            spot_price: Dual::<5>::variable(85.0, 0),
+            inventory_level: Dual::<5>::variable(0.55, 1),
+            physical_storage_cost_slope: Dual::<5>::variable(0.04, 2),
+            inventory_risk_aversion: Dual::<5>::variable(0.40, 3),
+            spot_volatility: Dual::<5>::variable(0.28, 4),
+            convenience_decay_rate: Dual::<5>::from_value(1.90),
+            maturity_years: Dual::<5>::from_value(0.75),
+        };
+        let md = evaluate_brennan_supply_of_storage_convenience_yield(&spec_d);
+        assert!((md.equilibrium_futures_price.val - m.equilibrium_futures_price).abs() < 1e-12);
+        assert!(
+            md.equilibrium_futures_price
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

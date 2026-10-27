@@ -6736,3 +6736,112 @@ mod evaluate_shanken_errors_in_variables_beta_pricing_tests {
         );
     }
 }
+
+/// Input specification for the Ferson & Harvey (1991) conditional factor model
+/// with time-varying factor betas and macroeconomic risk premia.
+///
+/// Reference: Ferson, W. E., & Harvey, C. R. (1991), "The Variation of
+/// Economic Risk Premiums," *Journal of Political Economy* 99(2), 385-415.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FersonHarveyConditionalBetaSpec<S> {
+    /// Average unconditional factor beta $\beta_{i0}$.
+    pub baseline_factor_beta: S,
+    /// Sensitivity of conditional beta to macro state $\beta_{i1}$.
+    pub beta_macro_sensitivity: S,
+    /// Average unconditional factor risk premium $\lambda_0$ (decimal).
+    pub baseline_risk_premium: S,
+    /// Sensitivity of factor risk premium to macro state $\lambda_1$.
+    pub premium_macro_sensitivity: S,
+    /// Currentdemeaned macroeconomic state realization $z_t = Z_t - \bar{Z}$.
+    pub macro_instrument_deviation: S,
+    /// Unconditional standard deviation of the macro instrument $\sigma_Z > 0$.
+    pub macro_instrument_volatility: S,
+}
+
+/// Analytical outputs from [`evaluate_ferson_harvey_conditional_beta_time_varying_risk`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FersonHarveyConditionalBetaMetrics<S> {
+    /// Conditional factor beta $\beta_i(Z_t) = \beta_{i0} + \beta_{i1} z_t$.
+    pub conditional_factor_beta: S,
+    /// Conditional expected excess return $\mu_i(Z_t) = \beta_i(Z_t)\lambda(Z_t)$ (in bps).
+    pub conditional_expected_return_bps: S,
+    /// Unconditional expected excess return $\mathbb{E}[R_i] = \beta_{i0}\lambda_0 + \beta_{i1}\lambda_1\sigma_Z^2$ (in bps).
+    pub unconditional_expected_return_bps: S,
+    /// Predictable return standard deviation from time-varying premia and betas (in bps).
+    pub predictable_return_volatility_bps: S,
+}
+
+/// Evaluates the Ferson & Harvey (1991) conditional beta and time-varying
+/// risk premium decomposition.
+pub fn evaluate_ferson_harvey_conditional_beta_time_varying_risk<S: Real>(
+    spec: &FersonHarveyConditionalBetaSpec<S>,
+) -> FersonHarveyConditionalBetaMetrics<S> {
+    let two = S::from_f64(2.0);
+    let bps = S::from_f64(10000.0);
+    let b0 = spec.baseline_factor_beta;
+    let b1 = spec.beta_macro_sensitivity;
+    let lam0 = spec.baseline_risk_premium;
+    let lam1 = spec.premium_macro_sensitivity;
+    let z = spec.macro_instrument_deviation;
+    let sig_z = spec.macro_instrument_volatility.max_val(S::from_f64(1e-5));
+    let var_z = sig_z * sig_z;
+
+    let beta_t = b0 + b1 * z;
+    let lam_t = lam0 + lam1 * z;
+    let cond_ret = beta_t * lam_t;
+    let uncond_ret = b0 * lam0 + b1 * lam1 * var_z;
+
+    let lin_slope = b0 * lam1 + b1 * lam0;
+    let pred_var = lin_slope * lin_slope * var_z + two * b1 * b1 * lam1 * lam1 * var_z * var_z;
+    let pred_vol = pred_var.max_val(S::from_f64(1e-12)).sqrt();
+
+    FersonHarveyConditionalBetaMetrics {
+        conditional_factor_beta: beta_t,
+        conditional_expected_return_bps: cond_ret * bps,
+        unconditional_expected_return_bps: uncond_ret * bps,
+        predictable_return_volatility_bps: pred_vol * bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_ferson_harvey_conditional_beta_time_varying_risk_tests {
+    use super::*;
+
+    #[test]
+    fn test_ferson_harvey_conditional_beta_time_varying_risk_ad_and_invariants() {
+        let spec = FersonHarveyConditionalBetaSpec {
+            baseline_factor_beta: 1.10,
+            beta_macro_sensitivity: 0.45,
+            baseline_risk_premium: 0.065,
+            premium_macro_sensitivity: 0.035,
+            macro_instrument_deviation: 0.50,
+            macro_instrument_volatility: 0.80,
+        };
+        let m = evaluate_ferson_harvey_conditional_beta_time_varying_risk(&spec);
+        assert!(m.conditional_factor_beta > 1.30);
+        assert!(m.conditional_expected_return_bps > m.unconditional_expected_return_bps);
+        assert!(m.unconditional_expected_return_bps > 715.0);
+        assert!(m.predictable_return_volatility_bps > 100.0);
+
+        use ql_ad::Dual;
+        let spec_d = FersonHarveyConditionalBetaSpec {
+            baseline_factor_beta: Dual::<5>::variable(1.10, 0),
+            beta_macro_sensitivity: Dual::<5>::variable(0.45, 1),
+            baseline_risk_premium: Dual::<5>::variable(0.065, 2),
+            premium_macro_sensitivity: Dual::<5>::variable(0.035, 3),
+            macro_instrument_deviation: Dual::<5>::variable(0.50, 4),
+            macro_instrument_volatility: Dual::<5>::from_value(0.80),
+        };
+        let md = evaluate_ferson_harvey_conditional_beta_time_varying_risk(&spec_d);
+        assert!(
+            (md.conditional_expected_return_bps.val - m.conditional_expected_return_bps).abs()
+                < 1e-11
+        );
+        assert!(
+            md.conditional_expected_return_bps
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

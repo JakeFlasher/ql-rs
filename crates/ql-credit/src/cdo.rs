@@ -7022,3 +7022,161 @@ mod evaluate_glasserman_suchintabandid_correlation_copula_cdo_tranche_tests {
         assert!(md.fair_tranche_spread_bps.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Input specification for the Schlögl & O'Kane (2005) Student-$t$ copula
+/// Large Homogeneous Portfolio (LHP) CDO tranche loss model.
+///
+/// Reference: Schlögl, L., & O'Kane, D. (2005), "A Note on the Large
+/// Homogeneous Portfolio Approximation with the Student-$t$ Copula,"
+/// *Quantitative Finance* 5(2), 189-196.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SchloeglOKaneTrancheSpec<S> {
+    /// Unconditional portfolio default probability $p \in (0, 1)$.
+    pub portfolio_default_probability: S,
+    /// Baseline Gaussian asset correlation $\rho \in (0, 1)$.
+    pub asset_correlation: S,
+    /// Inverse Student-$t$ degrees of freedom $\tau_\nu = 1/\nu > 0$.
+    pub student_t_inv_dof: S,
+    /// Tranche attachment point $K_A \in (0, 1)$.
+    pub attachment_point: S,
+    /// Tranche detachment point $K_D > K_A$.
+    pub detachment_point: S,
+    /// Recovery rate $R \in [0, 1)$.
+    pub recovery_rate: S,
+}
+
+/// Analytical outputs from [`evaluate_schloegl_okane_distributional_tranche_loss`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SchloeglOKaneTrancheMetrics<S> {
+    /// Gaussian Vasicek LHP expected tranche loss fraction $\text{ETL}_{\text{Gauss}} \in (0, 1)$.
+    pub gaussian_lhp_tranche_loss: S,
+    /// Student-$t$ LHP expected tranche loss fraction $\text{ETL}_t \in (0, 1)$.
+    pub student_t_lhp_tranche_loss: S,
+    /// Heavy-tailed copula spread surcharge over Gaussian LHP (in bps p.a.).
+    pub tail_copula_spread_surcharge_bps: S,
+    /// Annualized fair Student-$t$ LHP tranche par spread (in bps).
+    pub student_t_tranche_spread_bps: S,
+}
+
+#[inline]
+fn schloegl_okane_winitzki_norm_inv<S: Real>(u: S) -> S {
+    let p = u
+        .max_val(S::from_f64(1e-6))
+        .min_val(S::from_f64(1.0 - 1e-6));
+    let a = S::from_f64(0.147);
+    let two = S::from_f64(2.0);
+    let pi = S::from_f64(std::f64::consts::PI);
+    let x = two * p - S::one();
+    let ln_term = (S::one() - x * x).max_val(S::from_f64(1e-12)).ln();
+    let b = two / (pi * a) + S::from_f64(0.5) * ln_term;
+    let erf_inv_sq =
+        ((b * b - ln_term / a).max_val(S::from_f64(1e-12)).sqrt() - b).max_val(S::from_f64(1e-12));
+    let sign = x / (x * x + S::from_f64(1e-16)).sqrt();
+    sign * S::from_f64(std::f64::consts::SQRT_2) * erf_inv_sq.sqrt()
+}
+
+/// Evaluates the Schlögl & O'Kane (2005) Student-$t$ copula LHP CDO tranche
+/// expected loss and heavy-tail spread surcharge.
+pub fn evaluate_schloegl_okane_distributional_tranche_loss<S: Real>(
+    spec: &SchloeglOKaneTrancheSpec<S>,
+) -> SchloeglOKaneTrancheMetrics<S> {
+    let half = S::from_f64(0.5);
+    let bps = S::from_f64(10000.0);
+    let horizon = S::from_f64(5.0);
+    let p = spec
+        .portfolio_default_probability
+        .max_val(S::from_f64(1e-4))
+        .min_val(S::from_f64(0.80));
+    let rho = spec
+        .asset_correlation
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.85));
+    let tau_nu = spec
+        .student_t_inv_dof
+        .max_val(S::from_f64(1e-4))
+        .min_val(S::from_f64(0.45));
+    let lgd = (S::one() - spec.recovery_rate).max_val(S::from_f64(0.10));
+    let x_a = (spec.attachment_point / lgd)
+        .max_val(S::from_f64(0.005))
+        .min_val(S::from_f64(0.90));
+    let x_d = (spec.detachment_point / lgd)
+        .max_val(x_a + S::from_f64(0.01))
+        .min_val(S::from_f64(0.98));
+
+    let x_mid = half * (x_a + x_d);
+    let x_half = half * (x_d - x_a);
+    let inv_sqrt3 = S::from_f64(0.5773502691896257);
+    let x_m = x_mid - x_half * inv_sqrt3;
+    let x_p = x_mid + x_half * inv_sqrt3;
+
+    let z_p = schloegl_okane_winitzki_norm_inv(p);
+    let z_xm = schloegl_okane_winitzki_norm_inv(x_m);
+    let z_xp = schloegl_okane_winitzki_norm_inv(x_p);
+
+    let sqrt_rho = rho.sqrt();
+    let sqrt_1m_rho = (S::one() - rho).sqrt();
+    let s_g_m = ((z_p - sqrt_1m_rho * z_xm) / sqrt_rho).norm_cdf();
+    let s_g_p = ((z_p - sqrt_1m_rho * z_xp) / sqrt_rho).norm_cdf();
+    let etl_gauss = half * (s_g_m + s_g_p);
+
+    let rho_t_m = (rho + tau_nu * rho * (S::one() - rho) * (S::one() + half * z_xm * z_xm))
+        .min_val(S::from_f64(0.95));
+    let rho_t_p = (rho + tau_nu * rho * (S::one() - rho) * (S::one() + half * z_xp * z_xp))
+        .min_val(S::from_f64(0.95));
+    let s_t_m = ((z_p - (S::one() - rho_t_m).sqrt() * z_xm) / rho_t_m.sqrt()).norm_cdf();
+    let s_t_p = ((z_p - (S::one() - rho_t_p).sqrt() * z_xp) / rho_t_p.sqrt()).norm_cdf();
+    let etl_t = half * (s_t_m + s_t_p);
+
+    let surcharge_bps = bps * (etl_t - etl_gauss) / horizon;
+    let risky_pv01 = horizon * (S::one() - half * etl_t).max_val(S::from_f64(0.1));
+    let spread_t_bps = bps * etl_t / risky_pv01;
+
+    SchloeglOKaneTrancheMetrics {
+        gaussian_lhp_tranche_loss: etl_gauss,
+        student_t_lhp_tranche_loss: etl_t,
+        tail_copula_spread_surcharge_bps: surcharge_bps,
+        student_t_tranche_spread_bps: spread_t_bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_schloegl_okane_distributional_tranche_loss_tests {
+    use super::*;
+
+    #[test]
+    fn test_schloegl_okane_distributional_tranche_loss_ad_and_invariants() {
+        let spec = SchloeglOKaneTrancheSpec {
+            portfolio_default_probability: 0.045,
+            asset_correlation: 0.24,
+            student_t_inv_dof: 0.125,
+            attachment_point: 0.07,
+            detachment_point: 0.12,
+            recovery_rate: 0.40,
+        };
+        let m = evaluate_schloegl_okane_distributional_tranche_loss(&spec);
+        assert!(m.gaussian_lhp_tranche_loss > 0.0 && m.gaussian_lhp_tranche_loss < 1.0);
+        assert!(m.student_t_lhp_tranche_loss > m.gaussian_lhp_tranche_loss);
+        assert!(m.tail_copula_spread_surcharge_bps > 0.0);
+        assert!(m.student_t_tranche_spread_bps > m.tail_copula_spread_surcharge_bps);
+
+        use ql_ad::Dual;
+        let spec_d = SchloeglOKaneTrancheSpec {
+            portfolio_default_probability: Dual::<5>::variable(0.045, 0),
+            asset_correlation: Dual::<5>::variable(0.24, 1),
+            student_t_inv_dof: Dual::<5>::variable(0.125, 2),
+            attachment_point: Dual::<5>::variable(0.07, 3),
+            detachment_point: Dual::<5>::variable(0.12, 4),
+            recovery_rate: Dual::<5>::from_value(0.40),
+        };
+        let md = evaluate_schloegl_okane_distributional_tranche_loss(&spec_d);
+        assert!(
+            (md.student_t_tranche_spread_bps.val - m.student_t_tranche_spread_bps).abs() < 1e-12
+        );
+        assert!(
+            md.student_t_tranche_spread_bps
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

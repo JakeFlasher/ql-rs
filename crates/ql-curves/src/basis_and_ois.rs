@@ -6005,3 +6005,118 @@ mod evaluate_jarrow_protter_liquidity_supply_term_structure_tests {
         );
     }
 }
+
+/// Input specification for the Kijima, Tanaka & Wong (2009) multi-quality
+/// linear-Gaussian IBOR-OIS basis curve and convexity adjustment model.
+///
+/// Reference: Kijima, M., Tanaka, K., & Wong, T. (2009), "A Multi-Quality
+/// Model of Interest Rates," *Quantitative Finance* 9(2), 133-145.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KijimaTanakaMultiCurveSpec<S> {
+    /// Current instantaneous IBOR-OIS spread $s_0$ (decimal).
+    pub initial_ibor_ois_spread: S,
+    /// Long-run mean IBOR-OIS spread $\theta_s$ (decimal).
+    pub long_run_ibor_ois_spread: S,
+    /// Mean-reversion speed of the IBOR-OIS spread $\kappa_s > 0$.
+    pub spread_mean_reversion: S,
+    /// OIS discount short-rate volatility $\sigma_d > 0$.
+    pub ois_volatility: S,
+    /// IBOR-OIS spread volatility $\sigma_s > 0$.
+    pub spread_volatility: S,
+    /// Instantaneous correlation $\rho_{ds} \in (-1, 1)$ between OIS rate and spread.
+    pub rate_spread_correlation: S,
+    /// Basis swap horizon $T$ (years).
+    pub swap_maturity_years: S,
+}
+
+/// Analytical outputs from [`evaluate_kijima_tanaka_linear_basis_multi_curve_swap`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KijimaTanakaMultiCurveMetrics<S> {
+    /// Risk-neutral expected average spread $\bar{s}_{\mathbb{Q}}(T)$ (in bps).
+    pub expected_average_spread_bps: S,
+    /// OIS forward-measure cross-factor Girsanov convexity adjustment (in bps).
+    pub cross_curve_convexity_bps: S,
+    /// Self-spread Jensen variance convexity adjustment (in bps).
+    pub spread_variance_convexity_bps: S,
+    /// Equilibrium multi-curve par basis swap spread (in bps).
+    pub multi_curve_basis_swap_spread_bps: S,
+}
+
+/// Evaluates the Kijima, Tanaka & Wong (2009) multi-quality IBOR-OIS basis
+/// curve and forward-measure convexity adjustment.
+pub fn evaluate_kijima_tanaka_linear_basis_multi_curve_swap<S: Real>(
+    spec: &KijimaTanakaMultiCurveSpec<S>,
+) -> KijimaTanakaMultiCurveMetrics<S> {
+    let half = S::from_f64(0.5);
+    let bps = S::from_f64(10000.0);
+    let t = spec.swap_maturity_years.max_val(S::from_f64(1e-4));
+    let kappa_s = spec.spread_mean_reversion.max_val(S::from_f64(1e-4));
+    let kappa_d = (half * kappa_s).max_val(S::from_f64(1e-4));
+    let sig_d = spec.ois_volatility.max_val(S::from_f64(1e-6));
+    let sig_s = spec.spread_volatility.max_val(S::from_f64(1e-6));
+    let rho = spec
+        .rate_spread_correlation
+        .max_val(S::from_f64(-0.99))
+        .min_val(S::from_f64(0.99));
+
+    let b_s = (S::one() - (-kappa_s * t).exp()) / kappa_s;
+    let b_d = (S::one() - (-kappa_d * t).exp()) / kappa_d;
+
+    let s_bar = spec.long_run_ibor_ois_spread
+        + (spec.initial_ibor_ois_spread - spec.long_run_ibor_ois_spread) * (b_s / t);
+    let conv_cross = -half * rho * sig_d * sig_s * b_d * (b_s / t);
+    let conv_var = half * sig_s * sig_s * b_s * (b_s / t);
+    let par_basis = s_bar + conv_cross + conv_var;
+
+    KijimaTanakaMultiCurveMetrics {
+        expected_average_spread_bps: s_bar * bps,
+        cross_curve_convexity_bps: conv_cross * bps,
+        spread_variance_convexity_bps: conv_var * bps,
+        multi_curve_basis_swap_spread_bps: par_basis * bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_kijima_tanaka_linear_basis_multi_curve_swap_tests {
+    use super::*;
+
+    #[test]
+    fn test_kijima_tanaka_linear_basis_multi_curve_swap_ad_and_invariants() {
+        let spec = KijimaTanakaMultiCurveSpec {
+            initial_ibor_ois_spread: 0.0025,
+            long_run_ibor_ois_spread: 0.0038,
+            spread_mean_reversion: 0.45,
+            ois_volatility: 0.0090,
+            spread_volatility: 0.0045,
+            rate_spread_correlation: -0.40,
+            swap_maturity_years: 5.0,
+        };
+        let m = evaluate_kijima_tanaka_linear_basis_multi_curve_swap(&spec);
+        assert!(m.expected_average_spread_bps > 25.0 && m.expected_average_spread_bps < 38.0);
+        assert!(m.cross_curve_convexity_bps > 0.0);
+        assert!(m.spread_variance_convexity_bps > 0.0);
+        assert!(m.multi_curve_basis_swap_spread_bps > m.expected_average_spread_bps);
+
+        use ql_ad::Dual;
+        let spec_d = KijimaTanakaMultiCurveSpec {
+            initial_ibor_ois_spread: Dual::<5>::variable(0.0025, 0),
+            long_run_ibor_ois_spread: Dual::<5>::variable(0.0038, 1),
+            spread_mean_reversion: Dual::<5>::variable(0.45, 2),
+            ois_volatility: Dual::<5>::variable(0.0090, 3),
+            spread_volatility: Dual::<5>::variable(0.0045, 4),
+            rate_spread_correlation: Dual::<5>::from_value(-0.40),
+            swap_maturity_years: Dual::<5>::from_value(5.0),
+        };
+        let md = evaluate_kijima_tanaka_linear_basis_multi_curve_swap(&spec_d);
+        assert!(
+            (md.multi_curve_basis_swap_spread_bps.val - m.multi_curve_basis_swap_spread_bps).abs()
+                < 1e-12
+        );
+        assert!(
+            md.multi_curve_basis_swap_spread_bps
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

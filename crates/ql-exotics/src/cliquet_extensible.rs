@@ -6694,3 +6694,103 @@ mod evaluate_detemple_kitapbayev_american_step_double_barrier_tests {
         );
     }
 }
+
+/// Input specification for the Shepp & Shiryaev (1993) perpetual Russian
+/// lookback option with optimal stopping boundary $\alpha = (M/S)^*$.
+///
+/// Reference: Shepp, L., & Shiryaev, A. N. (1993), "The Russian Option:
+/// Reduced Regret," *Annals of Applied Probability* 3(3), 631-640.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SheppShiryaevRussianSpec<S> {
+    /// Current underlying spot price $S_0 > 0$.
+    pub spot_price: S,
+    /// Current running maximum $M_0 \ge S_0$.
+    pub running_maximum: S,
+    /// Effective discount rate $r > 0$.
+    pub discount_rate: S,
+    /// Dividend / convenience yield $q > 0$.
+    pub dividend_yield: S,
+    /// Underlying volatility $\sigma > 0$.
+    pub volatility: S,
+}
+
+/// Analytical outputs from [`evaluate_shepp_shiryaev_russian_perpetual_lookback`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SheppShiryaevRussianMetrics<S> {
+    /// Negative characteristic root $\gamma_1 < 0$.
+    pub negative_characteristic_root: S,
+    /// Positive characteristic root $\gamma_2 > 1$.
+    pub positive_characteristic_root: S,
+    /// Optimal stopping ratio threshold $\alpha = (M/S)^* > 1$.
+    pub optimal_stopping_ratio_alpha: S,
+    /// Exact Shepp-Shiryaev perpetual Russian option value $V(S_0, M_0)$.
+    pub russian_option_value: S,
+}
+
+/// Evaluates the Shepp & Shiryaev (1993) perpetual Russian lookback option
+/// value and optimal stopping boundary $\alpha = (M/S)^*$.
+pub fn evaluate_shepp_shiryaev_russian_perpetual_lookback<S: Real>(
+    spec: &SheppShiryaevRussianSpec<S>,
+) -> SheppShiryaevRussianMetrics<S> {
+    let half = S::from_f64(0.5);
+    let two = S::from_f64(2.0);
+    let s0 = spec.spot_price.max_val(S::from_f64(1e-2));
+    let m0 = spec.running_maximum.max_val(s0);
+    let r = spec.discount_rate.max_val(S::from_f64(1e-4));
+    let q = spec.dividend_yield.max_val(S::from_f64(1e-4));
+    let sig = spec.volatility.max_val(S::from_f64(1e-4));
+    let sig2 = sig * sig;
+
+    let b = r - q + half * sig2;
+    let disc = (b * b + two * sig2 * q).sqrt();
+    let gamma1 = (b - disc) / sig2;
+    let gamma2 = (b + disc) / sig2;
+
+    let ratio_roots = (gamma2 * (gamma1 - S::one())) / (gamma1 * (gamma2 - S::one()));
+    let alpha = ratio_roots.pow(S::one() / (gamma2 - gamma1));
+
+    let x = (m0 / s0).min_val(alpha);
+    let numer = gamma2 * x.pow(gamma1) - gamma1 * x.pow(gamma2);
+    let denom = gamma2 * alpha.pow(gamma1 - S::one()) - gamma1 * alpha.pow(gamma2 - S::one());
+    let val = s0 * numer / denom;
+
+    SheppShiryaevRussianMetrics {
+        negative_characteristic_root: gamma1,
+        positive_characteristic_root: gamma2,
+        optimal_stopping_ratio_alpha: alpha,
+        russian_option_value: val,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_shepp_shiryaev_russian_perpetual_lookback_tests {
+    use super::*;
+
+    #[test]
+    fn test_shepp_shiryaev_russian_perpetual_lookback_ad_and_invariants() {
+        let spec = SheppShiryaevRussianSpec {
+            spot_price: 100.0,
+            running_maximum: 112.0,
+            discount_rate: 0.06,
+            dividend_yield: 0.03,
+            volatility: 0.25,
+        };
+        let m = evaluate_shepp_shiryaev_russian_perpetual_lookback(&spec);
+        assert!(m.negative_characteristic_root < 0.0);
+        assert!(m.positive_characteristic_root > 1.0);
+        assert!(m.optimal_stopping_ratio_alpha > 1.2);
+        assert!(m.russian_option_value > spec.running_maximum);
+
+        use ql_ad::Dual;
+        let spec_d = SheppShiryaevRussianSpec {
+            spot_price: Dual::<5>::variable(100.0, 0),
+            running_maximum: Dual::<5>::variable(112.0, 1),
+            discount_rate: Dual::<5>::variable(0.06, 2),
+            dividend_yield: Dual::<5>::variable(0.03, 3),
+            volatility: Dual::<5>::variable(0.25, 4),
+        };
+        let md = evaluate_shepp_shiryaev_russian_perpetual_lookback(&spec_d);
+        assert!((md.russian_option_value.val - m.russian_option_value).abs() < 1e-11);
+        assert!(md.russian_option_value.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

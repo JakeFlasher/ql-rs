@@ -154,7 +154,8 @@ pub mod prelude {
         BeloLinVitorinoBrandCapitalSdfReport, BerkGreenNaikGrowthOptionSdfAnalytics,
         BerkGreenNaikGrowthOptionSdfSpec, BernankeGertlerGilchristAcceleratorReport,
         BernankeGertlerGilchristAcceleratorSpec, BlanchardLhuillierLorenzoniNewsNoiseReport,
-        BlanchardLhuillierLorenzoniNewsNoiseSpec, BroadieGlassermanKouDiscreteBarrierReport,
+        BlanchardLhuillierLorenzoniNewsNoiseSpec, BoldrinChristianoFisherHabitConfig,
+        BoldrinChristianoFisherHabitReport, BroadieGlassermanKouDiscreteBarrierReport,
         BroadieGlassermanKouDiscreteBarrierSpec,
         BrunnermeierPedersenMarginSpiralLiquidityAnalytics,
         BrunnermeierPedersenMarginSpiralLiquiditySpec,
@@ -235,6 +236,7 @@ pub mod prelude {
         evaluate_berk_green_naik_endogenous_growth_option_sdf,
         evaluate_bernanke_gertler_gilchrist_financial_accelerator,
         evaluate_blanchard_lhuillier_lorenzoni_news_noise_kalman_filter,
+        evaluate_boldrin_christiano_fisher_habit_multisector_production_sdf,
         evaluate_broadie_glasserman_kou_discrete_barrier_lookback,
         evaluate_brunnermeier_pedersen_margin_spiral_liquidity,
         evaluate_brunnermeier_sannikov_intermediary_volatility_paradox,
@@ -877,10 +879,11 @@ pub enum TabId {
     SmithTaylorPolicyRuleTermStructureNarayananLimZeroCouponCallProvisionCaoYuZhongOptionImpliedCdsSpreadLittlePantDiscreteDividendVarswapPde,
     JarrowProtterLiquiditySupplyTermStructureBoudoukhRichardsonSmithWhitelawMbsConvexityDensityGlassermanSuchintabandidCorrelationCopulaCdoTrancheGobetMiriAsymptoticTimeDependentHestonSmile,
     GallmeyerHollifieldZinTaylorRuleTermStructureHoSingerSinkingFundDeliveryOptionTangYanLiquidityCharacteristicsCdsSpreadNeubergerLogContractRealizedVarianceAggregation,
+    KijimaTanakaLinearBasisMultiCurveSwapLauKwokCreditSpreadResetConvertibleSchloeglOkaneDistributionalTrancheLossLorigPagliaraniPascucciExplicitImpliedVols,
 }
 impl TabId {
-    pub const TAB_COUNT: usize = 120;
-    pub const ALL: [Self; 120] = [
+    pub const TAB_COUNT: usize = 121;
+    pub const ALL: [Self; 121] = [
         Self::Market,
         Self::Rates,
         Self::Credit,
@@ -1001,6 +1004,7 @@ impl TabId {
         Self::SmithTaylorPolicyRuleTermStructureNarayananLimZeroCouponCallProvisionCaoYuZhongOptionImpliedCdsSpreadLittlePantDiscreteDividendVarswapPde,
         Self::JarrowProtterLiquiditySupplyTermStructureBoudoukhRichardsonSmithWhitelawMbsConvexityDensityGlassermanSuchintabandidCorrelationCopulaCdoTrancheGobetMiriAsymptoticTimeDependentHestonSmile,
         Self::GallmeyerHollifieldZinTaylorRuleTermStructureHoSingerSinkingFundDeliveryOptionTangYanLiquidityCharacteristicsCdsSpreadNeubergerLogContractRealizedVarianceAggregation,
+        Self::KijimaTanakaLinearBasisMultiCurveSwapLauKwokCreditSpreadResetConvertibleSchloeglOkaneDistributionalTrancheLossLorigPagliaraniPascucciExplicitImpliedVols,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -1307,6 +1311,9 @@ impl TabId {
             }
             Self::GallmeyerHollifieldZinTaylorRuleTermStructureHoSingerSinkingFundDeliveryOptionTangYanLiquidityCharacteristicsCdsSpreadNeubergerLogContractRealizedVarianceAggregation => {
                 "120 GHZ-Taylor-McCallum-Yield / Ho-Singer-Sinking-Fund-Option / Tang-Yan-Liquidity-CDS-Spread / Neuberger-Log-Contract-Variance / Hull-White-Wrong-Way-Hazard-CVA / Girma-Paulson-Soybean-Crush / Brennan-Xia-International-SDF / Buchen-Konstandatos-Images-Barrier / DBC-Exponential-Spectral-Risk / MRR-Structural-Order-Flow-Spread / Fan-Wang-Wavelet-Jump-RV / MSV-Cash-Flow-Share-SDF"
+            }
+            Self::KijimaTanakaLinearBasisMultiCurveSwapLauKwokCreditSpreadResetConvertibleSchloeglOkaneDistributionalTrancheLossLorigPagliaraniPascucciExplicitImpliedVols => {
+                "121 Kijima-Tanaka-Basis / Lau-Kwok-Reset-Convertible / Schloegl-OKane-StudentT-CDO / LPP-Explicit-LSV-Smile / Piterbarg-CTD-CSA-Convexity / Brennan-Supply-Of-Storage / Frenkel-Levich-CIP-Band / Shepp-Shiryaev-Russian-Option / Ferson-Harvey-Conditional-Beta / Huang-Stoll-3Way-Spread / BNHLS-Subsampled-RK / BCF-Habit-Multisector-SDF"
             }
         }
     }
@@ -1749,6 +1756,7 @@ pub struct WorkstationFrameData {
     pub suite120_live_metric: f64,
     pub suite121_live_metric: f64,
     pub suite122_live_metric: f64,
+    pub suite123_live_metric: f64,
     pub blotter_rows: Vec<(String, f64, String)>,
 }
 
@@ -16131,6 +16139,157 @@ impl DeskWorkstation {
         )
     }
 
+    pub fn kijima_tanaka_linear_basis_multi_curve_swap_lau_kwok_credit_spread_reset_convertible_schloegl_okane_distributional_tranche_loss_lorig_pagliarani_pascucci_explicit_implied_vols_live_metric_from_market(
+        m: &MarketSnapshot,
+        credit_bump: f64,
+    ) -> f64 {
+        let rate = m.ois_quotes.first().copied().unwrap_or(0.03) + credit_bump;
+        let vol = m.eq_vol.max(0.12) * (1.0 + credit_bump * 2.0);
+        let kt = ql_curves::evaluate_kijima_tanaka_linear_basis_multi_curve_swap(
+            &ql_curves::KijimaTanakaMultiCurveSpec {
+                initial_ibor_ois_spread: 0.0025 + credit_bump * 0.5,
+                long_run_ibor_ois_spread: 0.0038 + credit_bump * 0.6,
+                spread_mean_reversion: 0.45,
+                ois_volatility: 0.0090 + credit_bump * 0.2,
+                spread_volatility: 0.0045 + credit_bump * 0.2,
+                rate_spread_correlation: -0.40,
+                swap_maturity_years: 5.0,
+            },
+        );
+        let lk = ql_fixed_income::evaluate_lau_kwok_credit_spread_reset_convertible(
+            &ql_fixed_income::LauKwokResetConvertibleSpec {
+                stock_price: 92.0 - credit_bump * 200.0,
+                initial_conversion_price: 100.0,
+                reset_floor_multiplier: 0.80,
+                equity_volatility: vol,
+                credit_spread: 0.025 + credit_bump * 1.5,
+                risk_free_rate: rate.max(0.01),
+                maturity_years: 4.0,
+            },
+        );
+        let so = ql_credit::evaluate_schloegl_okane_distributional_tranche_loss(
+            &ql_credit::SchloeglOKaneTrancheSpec {
+                portfolio_default_probability: 0.045 + credit_bump * 1.5,
+                asset_correlation: 0.24 + credit_bump * 1.0,
+                student_t_inv_dof: 0.125 + credit_bump * 0.5,
+                attachment_point: 0.07,
+                detachment_point: 0.12,
+                recovery_rate: 0.40,
+            },
+        );
+        let lpp = ql_vol::evaluate_lorig_pagliarani_pascucci_explicit_implied_vols(
+            &ql_vol::LorigPagliaraniPascucciLsvSpec {
+                initial_composite_volatility: vol,
+                local_vol_log_slope: -0.65 - credit_bump * 2.0,
+                stochastic_vol_of_vol: 0.45 + credit_bump * 1.5,
+                spot_vol_correlation: -0.60,
+                log_moneyness: -0.15,
+                maturity_years: 0.75,
+            },
+        );
+        let pit = ql_xva::evaluate_piterbarg_choice_of_collateral_currency_csa_convexity(
+            &ql_xva::PiterbargCollateralCurrencyCsaSpec {
+                expected_collateral_basis_spread: 0.0018 + credit_bump * 0.4,
+                collateral_basis_volatility: 0.0035 + credit_bump * 0.2,
+                derivative_exposure_volatility: 0.12 + credit_bump * 0.8,
+                payoff_collateral_correlation: -0.45,
+                maturity_years: 4.0,
+            },
+        );
+        let bren = ql_commodities::evaluate_brennan_supply_of_storage_convenience_yield(
+            &ql_commodities::BrennanSupplyOfStorageSpec {
+                spot_price: 85.0 + credit_bump * 100.0,
+                inventory_level: 0.55,
+                physical_storage_cost_slope: 0.04,
+                inventory_risk_aversion: 0.40 + credit_bump * 2.0,
+                spot_volatility: 0.28 + credit_bump * 1.5,
+                convenience_decay_rate: 1.90,
+                maturity_years: 0.75,
+            },
+        );
+        let fl = ql_fx::evaluate_frenkel_levich_covered_interest_arbitrage_neutral_band(
+            &ql_fx::FrenkelLevichNeutralBandSpec {
+                observed_cip_deviation_bps: 38.0 + credit_bump * 400.0,
+                spot_fx_transaction_cost: 0.0005,
+                forward_fx_transaction_cost: 0.0006,
+                domestic_security_transaction_cost: 0.0004,
+                foreign_security_transaction_cost: 0.0005,
+                horizon_years: 1.0,
+            },
+        );
+        let ss = ql_exotics::evaluate_shepp_shiryaev_russian_perpetual_lookback(
+            &ql_exotics::SheppShiryaevRussianSpec {
+                spot_price: 100.0,
+                running_maximum: 112.0,
+                discount_rate: rate.max(0.02),
+                dividend_yield: 0.03,
+                volatility: vol,
+            },
+        );
+        let fh = ql_portfolio::evaluate_ferson_harvey_conditional_beta_time_varying_risk(
+            &ql_portfolio::FersonHarveyConditionalBetaSpec {
+                baseline_factor_beta: 1.10,
+                beta_macro_sensitivity: 0.45,
+                baseline_risk_premium: 0.065 + credit_bump * 1.0,
+                premium_macro_sensitivity: 0.035,
+                macro_instrument_deviation: 0.50 + credit_bump * 5.0,
+                macro_instrument_volatility: 0.80,
+            },
+        );
+        let hs = ql_portfolio::evaluate_huang_stoll_three_way_spread_decomposition(
+            &ql_portfolio::HuangStollThreeWaySpreadSpec {
+                traded_half_spread: 0.06 + credit_bump * 0.5,
+                adverse_selection_share: 0.28 + credit_bump * 1.0,
+                inventory_holding_share: 0.18,
+                trade_reversal_probability: 0.62,
+                reference_price: 50.0,
+            },
+        );
+        let bnhls = ql_dml::evaluate_barndorff_nielsen_hansen_lunde_shephard_subsampled_rv(
+            &ql_dml::BnhlsSubsampledRealizedKernelSpec {
+                raw_realized_variance: 0.056 + credit_bump * 0.8,
+                subsampled_realized_variance: 0.041 + credit_bump * 0.5,
+                subsampling_grid_count: 15.0,
+                sample_size_n: 3600.0,
+            },
+        );
+        let bcf = ql_models::evaluate_boldrin_christiano_fisher_habit_multisector_production_sdf(
+            &ql_models::BoldrinChristianoFisherHabitConfig {
+                habit_persistence_b: 0.78 + credit_bump * 1.0,
+                intersectoral_immobility: 1.40 + credit_bump * 5.0,
+                productivity_shock_volatility: 0.032 + credit_bump * 0.3,
+                consumption_growth_rate: 0.018,
+                time_discount_factor: 0.985,
+            },
+        );
+        kt.multi_curve_basis_swap_spread_bps * 0.15
+            + lk.reset_convertible_value * 0.10
+            + so.student_t_tranche_spread_bps * 0.03
+            + lpp.explicit_lsv_implied_volatility * 25.0
+            + pit.total_ctd_csa_adjustment_bps * 0.08
+            + bren.equilibrium_futures_price * 0.12
+            + fl.exploitable_arbitrage_profit_bps * 0.20
+            + ss.russian_option_value * 0.08
+            + fh.conditional_expected_return_bps * 0.02
+            + hs.effective_three_way_spread_bps * 0.25
+            + bnhls.parzen_kernel_standard_error * 40.0
+            + bcf.production_equity_risk_premium_bps * 0.04
+    }
+
+    pub fn kijima_tanaka_linear_basis_multi_curve_swap_lau_kwok_credit_spread_reset_convertible_schloegl_okane_distributional_tranche_loss_lorig_pagliarani_pascucci_explicit_implied_vols_live_metric(
+        &self,
+    ) -> f64 {
+        let bump = match self.scenario {
+            ScenarioKind::CreditWideningPlus100Bp => 0.01,
+            ScenarioKind::StagflationPlus150Bp => 0.005,
+            _ => 0.0,
+        };
+        Self::kijima_tanaka_linear_basis_multi_curve_swap_lau_kwok_credit_spread_reset_convertible_schloegl_okane_distributional_tranche_loss_lorig_pagliarani_pascucci_explicit_implied_vols_live_metric_from_market(
+            &self.scenario_market(),
+            bump,
+        )
+    }
+
     pub fn klingler_syrstad_sofr_repo_spike_longstaff_mithal_neis_cds_bond_basis_pan_singleton_sovereign_cds_medvedev_scaillet_short_maturity_smile_live_metric_from_market(
         m: &MarketSnapshot,
         credit_bump: f64,
@@ -19610,6 +19769,10 @@ impl DeskWorkstation {
                 &market,
                 credit_bump,
             ),
+            suite123_live_metric: Self::kijima_tanaka_linear_basis_multi_curve_swap_lau_kwok_credit_spread_reset_convertible_schloegl_okane_distributional_tranche_loss_lorig_pagliarani_pascucci_explicit_implied_vols_live_metric_from_market(
+                &market,
+                credit_bump,
+            ),
             bcbs_irrbb_turfus_rfr_baran_mtm_bourgey_bg_metric: Self::bcbs_irrbb_turfus_rfr_baran_mtm_bourgey_bg_live_metric_from_market_with_bump(
                 &market,
                 if self.scenario == ScenarioKind::CreditWideningPlus100Bp {
@@ -19967,6 +20130,7 @@ impl DeskWorkstation {
             format!("118 Smith-Taylor-Policy-Rule-Yield/Narayanan-Lim-Zero-Callable/Cao-Yu-Zhong-Implied-Vol-CDS/Little-Pant-Discrete-Div-Varswap/Pykhtin-Zhu-MPOR-Threshold-CVA/Alexander-Venkatramanan-Spread/Campa-Chang-Target-Zone-Option/He-Keirstead-Rebholz-Lookback/Kusuoka-Spectral-Coherent-Risk/Glosten-Harris-Spread-Decomp/JPV-Noisy-Quadratic-Variation/Veronesi-Bayesian-Learning-SDF: {:.2}", frame.suite120_live_metric),
             format!("119 Jarrow-Protter-Liquidity-Curve/BRSW-MBS-Convexity-Density/Glasserman-Suchintabandid-CDO/Gobet-Miri-TD-Heston-Smile/Capponi-Frei-Collateral-XVA/Kaldor-Working-Storage-Curve/Kouri-BoP-Portfolio-FX/Detemple-Kitapbayev-Step-Barrier/Detemple-Zapatero-Habit-Portfolio/Stoll-Dealer-Inventory-Spread/Gloter-Jacod-LAN-Measurement/Kogan-Irreversible-Investment-SDF: {:.2}", frame.suite121_live_metric),
             format!("120 GHZ-Taylor-McCallum-Yield/Ho-Singer-Sinking-Fund-Option/Tang-Yan-Liquidity-CDS-Spread/Neuberger-Log-Contract-Variance/Hull-White-Wrong-Way-Hazard-CVA/Girma-Paulson-Soybean-Crush/Brennan-Xia-International-SDF/Buchen-Konstandatos-Images-Barrier/DBC-Exponential-Spectral-Risk/MRR-Structural-Order-Flow-Spread/Fan-Wang-Wavelet-Jump-RV/MSV-Cash-Flow-Share-SDF: {:.2}", frame.suite122_live_metric),
+            format!("121 Kijima-Tanaka-Basis/Lau-Kwok-Reset-Convertible/Schloegl-OKane-StudentT-CDO/LPP-Explicit-LSV-Smile/Piterbarg-CTD-CSA-Convexity/Brennan-Supply-Of-Storage/Frenkel-Levich-CIP-Band/Shepp-Shiryaev-Russian-Option/Ferson-Harvey-Conditional-Beta/Huang-Stoll-3Way-Spread/BNHLS-Subsampled-RK/BCF-Habit-Multisector-SDF: {:.2}", frame.suite123_live_metric),
             format!(
                 "DAG recomputed: {}/{}",
                 frame.dag_recomputed_trades, frame.dag_total_trades
@@ -20091,6 +20255,7 @@ impl DeskWorkstation {
         right_bottom.push(format!("118 Smith-Taylor-Policy-Rule-Yield/Narayanan-Lim-Zero-Callable/Cao-Yu-Zhong-Implied-Vol-CDS/Little-Pant-Discrete-Div-Varswap/Pykhtin-Zhu-MPOR-Threshold-CVA/Alexander-Venkatramanan-Spread/Campa-Chang-Target-Zone-Option/He-Keirstead-Rebholz-Lookback/Kusuoka-Spectral-Coherent-Risk/Glosten-Harris-Spread-Decomp/JPV-Noisy-Quadratic-Variation/Veronesi-Bayesian-Learning-SDF: {:.4}", self.smith_taylor_policy_rule_term_structure_narayanan_lim_zero_coupon_call_provision_cao_yu_zhong_option_implied_cds_spread_little_pant_discrete_dividend_varswap_pde_live_metric()));
         right_bottom.push(format!("119 Jarrow-Protter-Liquidity-Curve/BRSW-MBS-Convexity-Density/Glasserman-Suchintabandid-CDO/Gobet-Miri-TD-Heston-Smile/Capponi-Frei-Collateral-XVA/Kaldor-Working-Storage-Curve/Kouri-BoP-Portfolio-FX/Detemple-Kitapbayev-Step-Barrier/Detemple-Zapatero-Habit-Portfolio/Stoll-Dealer-Inventory-Spread/Gloter-Jacod-LAN-Measurement/Kogan-Irreversible-Investment-SDF: {:.4}", self.jarrow_protter_liquidity_supply_term_structure_boudoukh_richardson_smith_whitelaw_mbs_convexity_density_glasserman_suchintabandid_correlation_copula_cdo_tranche_gobet_miri_asymptotic_time_dependent_heston_smile_live_metric()));
         right_bottom.push(format!("120 GHZ-Taylor-McCallum-Yield/Ho-Singer-Sinking-Fund-Option/Tang-Yan-Liquidity-CDS-Spread/Neuberger-Log-Contract-Variance/Hull-White-Wrong-Way-Hazard-CVA/Girma-Paulson-Soybean-Crush/Brennan-Xia-International-SDF/Buchen-Konstandatos-Images-Barrier/DBC-Exponential-Spectral-Risk/MRR-Structural-Order-Flow-Spread/Fan-Wang-Wavelet-Jump-RV/MSV-Cash-Flow-Share-SDF: {:.4}", self.gallmeyer_hollifield_zin_taylor_rule_term_structure_ho_singer_sinking_fund_delivery_option_tang_yan_liquidity_characteristics_cds_spread_neuberger_log_contract_realized_variance_aggregation_live_metric()));
+        right_bottom.push(format!("121 Kijima-Tanaka-Basis/Lau-Kwok-Reset-Convertible/Schloegl-OKane-StudentT-CDO/LPP-Explicit-LSV-Smile/Piterbarg-CTD-CSA-Convexity/Brennan-Supply-Of-Storage/Frenkel-Levich-CIP-Band/Shepp-Shiryaev-Russian-Option/Ferson-Harvey-Conditional-Beta/Huang-Stoll-3Way-Spread/BNHLS-Subsampled-RK/BCF-Habit-Multisector-SDF: {:.4}", self.kijima_tanaka_linear_basis_multi_curve_swap_lau_kwok_credit_spread_reset_convertible_schloegl_okane_distributional_tranche_loss_lorig_pagliarani_pascucci_explicit_implied_vols_live_metric()));
         let bottom_rows = left_bottom.len().max(right_bottom.len());
         left_bottom.resize(bottom_rows, String::new());
         right_bottom.resize(bottom_rows, String::new());
@@ -20139,7 +20304,7 @@ mod domain_suite_26_tests {
     use super::*;
     #[test]
     fn suite26_tab_is_registered() {
-        assert_eq!(TabId::ALL.len(), 120);
+        assert_eq!(TabId::ALL.len(), 121);
         assert!(TabId::ALL.contains(&TabId::DoubleHestonTarfCocoHrp));
         assert!(TabId::ALL.contains(&TabId::JyInflationTbaBergomiNco));
         let mut ws = DeskWorkstation::new();
@@ -20180,7 +20345,7 @@ mod domain_suite_28_tests {
 
     #[test]
     fn suite28_tab_and_metric_are_live() {
-        assert_eq!(TabId::ALL.len(), 120);
+        assert_eq!(TabId::ALL.len(), 121);
         assert!(TabId::ALL.contains(&TabId::CheyetteCmoQrhBaseCorrCdar));
         let mut ws = DeskWorkstation::new();
         let frame = ws.step_tick();
@@ -20204,7 +20369,7 @@ mod domain_suite_29_tests {
 
     #[test]
     fn suite29_tab_metric_dashboard_and_rates_reactivity() {
-        assert_eq!(TabId::ALL.len(), 120);
+        assert_eq!(TabId::ALL.len(), 121);
         assert!(TabId::ALL.contains(&TabId::AswMf1fAndreasenHugeBessEp));
         assert_eq!(
             TabId::AswMf1fAndreasenHugeBessEp.label(),
@@ -20243,7 +20408,7 @@ mod domain_suite_30_tests {
     use super::*;
     #[test]
     fn suite30_tab_metric_dashboard_and_stress_reactivity() {
-        assert_eq!(TabId::ALL.len(), 120);
+        assert_eq!(TabId::ALL.len(), 121);
         assert_eq!(
             TabId::MtmXccsColvaZabrPdvWeatherEnb.label(),
             "28 MtM-XCCS / CTD-COLVA / ZABR-PDV / Weather / ENB"
@@ -20286,7 +20451,7 @@ mod domain_suite_31_tests {
 
     #[test]
     fn suite31_tab29_terminal_renders_and_ticks_cleanly() {
-        assert_eq!(TabId::ALL.len(), 120);
+        assert_eq!(TabId::ALL.len(), 121);
         assert_eq!(
             TabId::BurnoutCmcdsQuinticAfvCsSchur.label(),
             "29 Burnout-MBS / CMCDS / Quintic-OU / AFV-CB / CS-Swaption / Schur-HRP"
@@ -20324,7 +20489,7 @@ mod domain_suite_32_tests {
 
     #[test]
     fn suite32_tab_metric_dashboard_and_stress_reactivity() {
-        assert_eq!(TabId::ALL.len(), 120);
+        assert_eq!(TabId::ALL.len(), 121);
         assert!(TabId::ALL.contains(&TabId::SinHouMbRBergomiChoiAfsExpectile));
         let mut ws = DeskWorkstation::new();
         let normal = ws.step_tick();
@@ -20364,7 +20529,7 @@ mod domain_suite_33_tests {
 
     #[test]
     fn suite33_terminal_reactivity() {
-        assert_eq!(TabId::ALL.len(), 120);
+        assert_eq!(TabId::ALL.len(), 121);
         let mut ws = DeskWorkstation::new();
         let normal = ws.step_tick();
         let next = ws.step_tick();
@@ -20471,7 +20636,7 @@ mod domain_suite_36_tests {
     use super::*;
     #[test]
     fn suite36_tab_metric_tick_and_rate_reactivity() {
-        assert_eq!(TabId::ALL.len(), 120);
+        assert_eq!(TabId::ALL.len(), 121);
         assert!(
             TabId::MbsIoPoRmvMoXvaDilutionSigGarchPot
                 .label()
@@ -20603,8 +20768,8 @@ mod domain_suite_38_tests {
         assert!(ws.render_dashboard(&stressed, false).contains(
             "36 MF-Rates/Wildcard/TARF/Bergomi/Schönbucher/FRTB-CVA/Lookback/VTA/FLAM/ACD/HLZ/MLMC"
         ));
-        assert_eq!(crate::TabId::TAB_COUNT, 120);
-        assert_eq!(TabId::ALL.len(), 120);
+        assert_eq!(crate::TabId::TAB_COUNT, 121);
+        assert_eq!(TabId::ALL.len(), 121);
         assert!(TabId::ALL.contains(&TabId::MfRatesWildcardCtdPivotTarfBergomi));
     }
 }
@@ -20635,8 +20800,8 @@ mod domain_suite_39_tests {
                 "37 FTPL/G2/eSSVI/CB/CoCo/MPOR/Double-Heston/Curran/Warin/Roll/Busseti/KKT"
             )
         );
-        assert_eq!(crate::TabId::TAB_COUNT, 120);
-        assert_eq!(TabId::ALL.len(), 120);
+        assert_eq!(crate::TabId::TAB_COUNT, 121);
+        assert_eq!(TabId::ALL.len(), 121);
         assert!(TabId::ALL.contains(&TabId::CochraneFtplG2TwistEssviOffshoreCb));
     }
 
@@ -20679,7 +20844,7 @@ mod domain_suite_40_tests {
         ws.scenario = ScenarioKind::CreditWideningPlus100Bp;
         let stressed_frame = ws.step_tick();
         let stressed = ws.render_dashboard(&stressed_frame, false);
-        assert_eq!(TabId::ALL.len(), 120);
+        assert_eq!(TabId::ALL.len(), 121);
         assert!(TabId::ALL.contains(&TabId::BcbsIrrbbTurfusRfrBaranMtmBourgeyBg));
         assert!(
             normal
@@ -20712,7 +20877,7 @@ mod domain_suite_41_tests {
     use super::*;
     #[test]
     fn suite41_tab39_terminal_renders_and_reacts() {
-        assert_eq!(crate::TabId::TAB_COUNT, 120);
+        assert_eq!(crate::TabId::TAB_COUNT, 121);
         assert!(TabId::VeronesiConvLandoGenGatheralCorridor.label().starts_with("39 Veronesi / Lando-Log / Corridor-Var / Russian / Bates-SVJ / Koziol-CB / MFG / BCBS-Floor / CJP-LOB / ETF-AP / IC-Decay / Glasserman-IS"));
         let mut ws = DeskWorkstation::default();
         let a = ws.step_tick();
@@ -20737,8 +20902,8 @@ mod domain_suite_42_tests {
 
     #[test]
     fn suite42_tab40_terminal_renders_and_reacts() {
-        assert_eq!(crate::TabId::TAB_COUNT, 120);
-        assert_eq!(TabId::ALL.len(), 120);
+        assert_eq!(crate::TabId::TAB_COUNT, 121);
+        assert_eq!(TabId::ALL.len(), 121);
         assert!(
             TabId::RomerTaylorDamodaranCrpChristoffersenVar
                 .label()
@@ -20775,8 +20940,8 @@ mod domain_suite_43_tests {
 
     #[test]
     fn suite43_tab41_terminal_renders_and_reacts() {
-        assert_eq!(crate::TabId::TAB_COUNT, 120);
-        assert_eq!(TabId::ALL.len(), 120);
+        assert_eq!(crate::TabId::TAB_COUNT, 121);
+        assert_eq!(TabId::ALL.len(), 121);
         assert!(
             TabId::FabozziKrdCmoPacAsquithCbAsc470Colva
                 .label()
@@ -20818,8 +20983,8 @@ mod domain_suite_44_tests {
     use super::*;
     #[test]
     fn suite44_tab42_terminal_renders_and_reacts() {
-        assert_eq!(crate::TabId::TAB_COUNT, 120);
-        assert_eq!(TabId::ALL.len(), 120);
+        assert_eq!(crate::TabId::TAB_COUNT, 121);
+        assert_eq!(TabId::ALL.len(), 121);
         assert!(
             TabId::CheyetteCapletAdbNdirsZabrQrhCmcdsAdi
                 .label()
@@ -20859,8 +21024,8 @@ mod domain_suite_45_tests {
     use super::*;
     #[test]
     fn suite45_tab43_terminal_renders_and_reacts() {
-        assert_eq!(crate::TabId::TAB_COUNT, 120);
-        assert_eq!(TabId::ALL.len(), 120);
+        assert_eq!(crate::TabId::TAB_COUNT, 121);
+        assert_eq!(TabId::ALL.len(), 121);
         assert!(
             TabId::RebonatoCmsLelandToftAscotPoolRollRie
                 .label()
@@ -20891,7 +21056,7 @@ mod domain_suite_46_tests {
     use super::*;
     #[test]
     fn suite46_tab44_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::TuckmanRepoBkFvaDecsIoPoKylePinGjrLppl
                 .label()
@@ -20917,7 +21082,7 @@ mod domain_suite_47_tests {
     use super::*;
     #[test]
     fn suite47_tab45_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::HaganWestCtdSwitchAfvCbKthDefaultSaCva
                 .label()
@@ -20943,7 +21108,7 @@ mod domain_suite_48_tests {
     use super::*;
     #[test]
     fn suite48_tab46_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::BrigoCsaCtdCallableOasJltCorridorLsm
                 .label()
@@ -20969,7 +21134,7 @@ mod domain_suite_49_tests {
     use super::*;
     #[test]
     fn suite49_tab47_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::BrigoNssKrdTipsFloorRmvTriangleStickyLv
                 .label()
@@ -20992,7 +21157,7 @@ mod domain_suite_50_tests {
     use super::*;
     #[test]
     fn suite50_tab48_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::HaganWestTensionPacCmoFamaMacBethAsviBgk
                 .label()
@@ -21018,7 +21183,7 @@ mod domain_suite_51_tests {
     use super::*;
     #[test]
     fn suite51_tab49_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::BrigoXccyMtmSpecPoolMarshallOlkinVixVvix
                 .label()
@@ -21041,7 +21206,7 @@ mod domain_suite_52_tests {
     use super::*;
     #[test]
     fn suite52_tab50_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::BrigoOisFallbackCollaredFrnCdsFepSparkPrdc
                 .label()
@@ -21067,7 +21232,7 @@ mod domain_suite_53_tests {
     use super::*;
     #[test]
     fn suite53_tab51_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::AndersenCmsSpecialRepoCdsUpfrontSsrKvaCrack
                 .label()
@@ -21090,7 +21255,7 @@ mod domain_suite_54_tests {
     use super::*;
     #[test]
     fn suite54_tab52_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::DarbyshireStepOisCbSoftCallCdxSkewMalzFly
                 .label()
@@ -21116,7 +21281,7 @@ mod domain_suite_55_tests {
     use super::*;
     #[test]
     fn suite55_tab53_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::HenrardTenorBasisMsrRecaptureCdoBaseCorrKiko
                 .label()
@@ -21142,7 +21307,7 @@ mod domain_suite_56_tests {
     use super::*;
     #[test]
     fn suite56_tab54_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::BrigoDiffSwapCallableMuniBkmSkewBreakCva
                 .label()
@@ -21168,7 +21333,7 @@ mod domain_suite_57_tests {
     use super::*;
     #[test]
     fn suite57_tab55_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::AndersenSofrFutHayreMbsPedersenCdxDupireLv
                 .label()
@@ -21194,7 +21359,7 @@ mod domain_suite_58_tests {
     use super::*;
     #[test]
     fn suite58_tab56_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::LittermanScheinkmanPcaFlyTfSplitCbDoubleTCdoLeeWings
                 .label()
@@ -21220,7 +21385,7 @@ mod domain_suite_59_tests {
     use super::*;
     #[test]
     fn suite59_tab57_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::PiterbargCollateralOptTuckmanRolldownMertonKmvBartlettSabr
                 .label()
@@ -21247,7 +21412,7 @@ mod domain_suite_60_tests {
     use super::*;
     #[test]
     fn suite60_tab58_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::GswSvenssonCurveFabozziMbsEsfVasicekGordyIrbCarrWuVol
                 .label()
@@ -21273,7 +21438,7 @@ mod domain_suite_61_tests {
     use super::*;
     #[test]
     fn suite61_tab59_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::KimWrightShadowBrennanSchwartzCbDuffieSingletonRmvFukasawaGamma
                 .label()
@@ -21305,7 +21470,7 @@ mod domain_suite_62_tests {
     use super::*;
     #[test]
     fn suite62_tab60_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::JpsUnspannedMacroKalotayRefundingHullWhiteNtdDermanSticky
                 .label()
@@ -21332,7 +21497,7 @@ mod domain_suite_63_tests {
     use super::*;
     #[test]
     fn suite63_tab61_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::LyashenkoFmmCapletTuckmanCpiSeasonalityBrigoAlfonsiCirFouqueSv
                 .label()
@@ -21361,7 +21526,7 @@ mod domain_suite_64_tests {
     use super::*;
     #[test]
     fn suite64_tab62_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::JszCanonicalGdtsmTsiveriotisFernandesCbLaurentGregoryCdoBroadieJainVarswap
                 .label()
@@ -21387,7 +21552,7 @@ mod domain_suite_65_tests {
     use super::*;
     #[test]
     fn suite65_tab63_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::BianchettiTwoCurveQuantoBdtCallableBondSchonbucherCdsSwaptionBatesSvj
                 .label()
@@ -21413,7 +21578,7 @@ mod domain_suite_66_tests {
     use super::*;
     #[test]
     fn suite66_tab64_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::AndersenPiterbargCmsSpreadFabozziZBondCmoDuffieGarleanuAffineCdoCarrLee
                 .label()
@@ -21439,7 +21604,7 @@ mod domain_suite_67_tests {
     use super::*;
     #[test]
     fn suite67_tab65_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::PiterbargCtdCollateralTuckmanMakeWholeBondBrigoMoriniCmcdsHaganShiftedSabr
                 .label()
@@ -21465,7 +21630,7 @@ mod domain_suite_68_tests {
     use super::*;
     #[test]
     fn suite68_tab66_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::MercurioFvaMultiCurveSwapIngersollContingentCallCbHullWhiteImpliedCopulaCdoGatheralJacquierSviJw
                 .label()
@@ -21491,7 +21656,7 @@ mod domain_suite_69_tests {
     use super::*;
     #[test]
     fn suite69_tab67_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::AmetranoBianchettiTenorBasisFabozziHayreIoPoStripHullBrigoWwrCdsBossensVannaVolgaBarrier
                 .label()
@@ -21517,7 +21682,7 @@ mod domain_suite_70_tests {
     use super::*;
     #[test]
     fn suite70_tab68_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::SmithWilsonUfrKalotayWilliamsFabozziCallableSchonbucherClaytonCdoBuehlerVarianceCurve
                 .label()
@@ -21543,7 +21708,7 @@ mod domain_suite_71_tests {
     use super::*;
     #[test]
     fn suite71_tab69_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::McCullochTaxCurveAndersenBuffumCbOkaneRecoveryLockCdsDermanKaniImpliedTree
                 .label()
@@ -21569,7 +21734,7 @@ mod domain_suite_72_tests {
     use super::*;
     #[test]
     fn suite72_tab70_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::HaganWestMonotoneConvexFabozziEffectiveDurationOasFryeAltmanDownturnLgdGatheralJacquierSviArbitrage
                 .label()
@@ -21595,7 +21760,7 @@ mod domain_suite_73_tests {
     use super::*;
     #[test]
     fn suite73_tab71_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::MercurioRussoIborOisBasisJarrowYildirimYoyInflationDuffieLandoHybridCdsBayerFrizGatheralRoughSkew
                 .label()
@@ -21621,7 +21786,7 @@ mod domain_suite_74_tests {
     use super::*;
     #[test]
     fn suite74_tab72_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::FilipovicLarssonTrolleLinearRationalDuffieKrishnamurthySpecialRepoDuffieSaitaWangStochasticDefaultCarrMadanNeubergerLogContract
                 .label()
@@ -21647,7 +21812,7 @@ mod domain_suite_75_tests {
     use super::*;
     #[test]
     fn suite75_tab73_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::LyashenkoMercurioRfrInArrearsPennacchiSundaresanCocoAt1PedersenBrigoCdsIndexFepBroadieJainSeppSvjVolswap
                 .label()
@@ -21673,7 +21838,7 @@ mod domain_suite_76_tests {
     use super::*;
     #[test]
     fn suite76_tab74_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::CieslakPovalaTrendInflationCycleGabaixKrishnamurthyVigneronMbsOasErraisGieseckeGoldbergHawkesCreditMartinBondarenkoSvixLowerBound
                 .label()
@@ -21699,7 +21864,7 @@ mod domain_suite_77_tests {
     use super::*;
     #[test]
     fn suite77_tab75_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::BianchettiMercurioMultiCurveFraQuantoAcharyaAmihudBharathLiquidityStressBrigoAlfonsiCorrelatedCirCdsFukasawaAsymptoticSkewVarswap
                 .label()
@@ -21725,7 +21890,7 @@ mod domain_suite_78_tests {
     use super::*;
     #[test]
     fn suite78_tab76_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::HansonSteinGreenwoodVayanosDurationSupplyFleckensteinLongstaffLustigTipsPuzzleCollinDufresneGoldsteinYangSuperSeniorCdoTodorovOptionSpotVolatility
                 .label()
@@ -21751,7 +21916,7 @@ mod domain_suite_79_tests {
     use super::*;
     #[test]
     fn suite79_tab77_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::KlinglerSyrstadSofrRepoSpikeLongstaffMithalNeisCdsBondBasisPanSingletonSovereignCdsMedvedevScailletShortMaturitySmile
                 .label()
@@ -21777,7 +21942,7 @@ mod domain_suite_81_tests {
     use super::*;
     #[test]
     fn suite81_tab79_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::GurkaynakSackSwansonFomcPathBaoPanWangBondIlliquidityCollinDufresneGoldsteinMartinCreditDeterminantsAndersenFusariTodorovLeftTail
                 .label()
@@ -21803,7 +21968,7 @@ mod domain_suite_82_tests {
     use super::*;
     #[test]
     fn suite82_tab80_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::NakamuraSteinssonFomcInfoDickNielsenFeldhutterLandoIlliquidityBerndtDuffieCreditPremiaChristoffersenHestonJacobsVarianceKernel
                 .label()
@@ -21830,7 +21995,7 @@ mod domain_suite_83_tests {
     use super::*;
     #[test]
     fn suite83_tab81_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::WrightInflationUncertaintyDamicoFanKitsulTipsLiquidityCulpNozawaVeronesiPseudoFirmBollerslevTodorovXuTailPredictability
                 .label()
@@ -21856,7 +22021,7 @@ mod domain_suite_84_tests {
     use super::*;
     #[test]
     fn suite84_tab82_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::DuffieSingletonSwapSpreadChenLesmondWeiLotIlliquidityGieseckeLongstaffSchaeferStrebulaevDefaultRegimeDrechslerYaronUncertaintyJumpVrp
                 .label()
@@ -21882,7 +22047,7 @@ mod domain_suite_85_tests {
     use super::*;
     #[test]
     fn suite85_tab83_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::BikbovChernovMacroYieldKrishnamurthyVissingJorgensenTreasuryConvenienceBhamraKuehnStrebulaevCreditEquityPanImplicitJumpFearVrp
                 .label()
@@ -21908,7 +22073,7 @@ mod domain_suite_86_tests {
     use super::*;
     #[test]
     fn suite86_tab84_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::AngPiazzesiMacroVarHeKellyManelaIntermediaryBondHackbarthMiaoMorellecRegimeCreditBatesTwoFactorCrashSkew
                 .label()
@@ -21934,7 +22099,7 @@ mod domain_suite_87_tests {
     use super::*;
     #[test]
     fn suite87_tab85_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         assert!(
             TabId::LudvigsonNgMacroPcaBondGurkaynakSackWrightTipsBreakevenEomHelwegeHuangStructuralSpreadBakshiCaoChenSvjRateSmile
                 .label()
@@ -21961,7 +22126,7 @@ mod domain_suite_88_tests {
 
     #[test]
     fn suite88_tab86_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::DaiSingletonYangRegimeTermStructureBongaertsDeJongDriessenBondLiquidityChenCollinDufresneGoldsteinHabitCreditNeubergerRealizedSkewnessSwap;
         assert_eq!(TabId::ALL[85], tab);
         assert!(
@@ -21988,7 +22153,7 @@ mod domain_suite_89_tests {
 
     #[test]
     fn suite89_tab87_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::FrootSurveyExpectationsHypothesisDengQuigleyVanOrderMbsHazardEricssonJacobsOviedoCdsDeterminantsBondarenkoPriceWeightedVariance;
         assert_eq!(TabId::ALL[86], tab);
         assert!(tab.label().starts_with("87 Froot-Survey-EH-Slope"));
@@ -22012,7 +22177,7 @@ mod domain_suite_90_tests {
 
     #[test]
     fn suite90_tab88_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::BalduzziDasForesiSundaramCentralTendencyCampbellCoccoMortgageChoiceCremersDriessenMaenhoutOptionCreditAitSahaliaKaramanManciniVarswapTerm;
         assert_eq!(TabId::ALL[87], tab);
         assert!(tab.label().starts_with("88 BDFS-Central-Tendency-Yield"));
@@ -22036,7 +22201,7 @@ mod domain_suite_91_tests {
 
     #[test]
     fn suite91_tab89_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::BekaertChoMorenoNewKeynesianYieldStantonHeterogeneousMbsBurnoutFriewaldJankowitschSubrahmanyamBondIlliquiditySantaClaraYanJumpIntensityRp;
         assert_eq!(TabId::ALL[88], tab);
         assert!(tab.label().starts_with("89 BCM-New-Keynesian-Yield"));
@@ -22060,7 +22225,7 @@ mod domain_suite_92_tests {
 
     #[test]
     fn suite92_tab90_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::DuffeeHiddenFactorTermPremiumLongstaffCallableTreasuryPuzzleCovalJurekStaffordCatastropheTrancheDewBeckerGiglioForwardVarianceClaim;
         assert_eq!(TabId::ALL[89], tab);
         assert!(tab.label().starts_with("90 Duffee-Hidden-Factor-Yield"));
@@ -22084,7 +22249,7 @@ mod domain_suite_93_tests {
 
     #[test]
     fn suite93_tab91_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::AhnDittmarGallantQuadraticTermStructureDunnMcconnellGnmaMbsPrepaymentFeldhutterSchaeferCreditSpreadMythCarrWuShortMaturitySmileTail;
         assert_eq!(TabId::ALL[90], tab);
         assert!(tab.label().starts_with("91 ADG-Quadratic-Term-Structure"));
@@ -22108,7 +22273,7 @@ mod domain_suite_94_tests {
 
     #[test]
     fn suite94_tab92_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::BauerHamiltonRobustBondPremiaLouYanZhangTreasuryAuctionConcessionGieseckeIncompleteInfoCdoTodorovJumpVarianceRiskPremium;
         assert_eq!(TabId::ALL[91], tab);
         assert!(
@@ -22135,7 +22300,7 @@ mod domain_suite_95_tests {
 
     #[test]
     fn suite95_tab93_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::CrumpEusepiMoenchSurveyTermStructureChernovDunnLongstaffMacroPrepaymentMbsBenzoniCollinDufresneGoldsteinHelwegeFragileBeliefsBuraschiJackwerthOptionSmileSpanning;
         assert_eq!(TabId::ALL[92], tab);
         assert!(tab.label().starts_with("93 CEM-Survey-Term-Structure"));
@@ -22159,7 +22324,7 @@ mod domain_suite_96_tests {
 
     #[test]
     fn suite96_tab94_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::AbrahamsAdrianCrumpMoenchYuRealNominalYieldSteinBackdoorEquityConvertibleMortensenCorrelatedAffineCdoFeunouJahanParvarOkouDownsideVrp;
         assert_eq!(TabId::ALL[93], tab);
         assert!(tab.label().starts_with("94 AACMY-Real-Nominal-Yield"));
@@ -22183,7 +22348,7 @@ mod domain_suite_97_tests {
 
     #[test]
     fn suite97_tab95_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::BansalShaliastovichBondUncertaintyKangPfluegerCorporateInflationOehmkeZawadowskiCdsAnatomyGarleanuPedersenPoteshmanDemandOption;
         assert_eq!(TabId::ALL[94], tab);
         assert!(
@@ -22210,7 +22375,7 @@ mod domain_suite_98_tests {
 
     #[test]
     fn suite98_tab96_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::BoenkostSchmidtXccyBasisAmmannKindWildeConvertibleAndersenSideniusBasuRecursiveCdoBekaertHoerovaVixVariancePremium;
         assert_eq!(TabId::ALL[95], tab);
         assert!(tab.label().starts_with("96 Boenkost-Schmidt-XCCY-Basis"));
@@ -22234,7 +22399,7 @@ mod domain_suite_99_tests {
 
     #[test]
     fn suite99_tab97_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::FontaineGarciaBondLiquidityKitsulWrightInflationDensityHullPredescuWhiteCdsRatingBasisContDaFonsecaImpliedSurface;
         assert_eq!(TabId::ALL[96], tab);
         assert!(tab.label().starts_with("97 Fontaine-Garcia-Bond-Liquidity"));
@@ -22258,7 +22423,7 @@ mod domain_suite_100_tests {
 
     #[test]
     fn suite100_tab98_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::HuPanWangTreasuryNoiseHeMilbradtEndogenousBondLiquidityCousinLaurentLocalIntensityCdoGatheralJaissonRosenbaumRoughVol;
         assert_eq!(TabId::ALL[97], tab);
         assert!(tab.label().starts_with("98 Hu-Pan-Wang-Treasury-Noise"));
@@ -22282,7 +22447,7 @@ mod domain_suite_101_tests {
 
     #[test]
     fn suite101_tab99_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::HordahlTristaniVestinMacroYieldSchwartzTorousProportionalHazardsMbsDuffiePedersenSingletonSovereignSpreadDumasFlemingWhaleyImpliedVolFunction;
         assert_eq!(TabId::ALL[98], tab);
         assert!(tab.label().starts_with("99 HTV-Macro-Term-Structure"));
@@ -22306,7 +22471,7 @@ mod domain_suite_102_tests {
 
     #[test]
     fn suite102_tab100_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::FilipovicTrolleInterbankRiskKorkeamakiMooreConvertibleCallKalemanovaSchmidWernerNigCdoEgloffLeippoldWuVarswapTerm;
         assert_eq!(TabId::ALL[99], tab);
         assert!(
@@ -22333,7 +22498,7 @@ mod domain_suite_103_tests {
 
     #[test]
     fn suite103_tab101_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::DieboldRudebuschAruobaMacroYieldKauKeenanMullerEppersonMortgageAugustinSovereignCdsSlopeForesiWuCrashophobiaSmirk;
         assert_eq!(TabId::ALL[100], tab);
         assert!(tab.label().starts_with("101 DRA-Macro-Yield-Curve"));
@@ -22357,7 +22522,7 @@ mod domain_suite_104_tests {
 
     #[test]
     fn suite104_tab102_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::SchrimpfSushkoRfrCreditSpreadAcharyaCarpenterHostileCallBondBurtschellGregoryLaurentRandomRecoveryCdoFilipovicGourierManciniQuadraticVarswap;
         assert_eq!(TabId::ALL[101], tab);
         assert!(tab.label().starts_with("102 Schrimpf-Sushko-RFR-Credit"));
@@ -22381,7 +22546,7 @@ mod domain_suite_105_tests {
 
     #[test]
     fn suite105_tab103_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::JoslinLeSingletonMacroCanonicalYieldDowningStantonWallaceTwoFactorMbsJungeTrolleCdsLiquidityBetaCarrWuNearTermImpliedVol;
         assert_eq!(TabId::ALL[102], tab);
         assert!(tab.label().starts_with("103 JLS-Macro-Canonical-Yield"));
@@ -22405,7 +22570,7 @@ mod domain_suite_106_tests {
 
     #[test]
     fn suite106_tab104_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::CorradinMaddaloniSpecialRepoScarcityBrennanKrausVolatilitySignalingConvertibleCousinJeanblancLaurentMarkovianContagionCdoKallsenMuhleKarbeVossAffineVarianceOption;
         assert_eq!(TabId::ALL[103], tab);
         assert!(
@@ -22432,7 +22597,7 @@ mod domain_suite_107_tests {
 
     #[test]
     fn suite107_tab105_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::RudebuschWuMacroTaylorYieldCurveDuarteMortgageConvexityHedgingVolBerndtDouglasDuffieFergusonCdsRiskPremiumAlosLeonVivesShortTimeMallavinSkew;
         assert_eq!(TabId::ALL[104], tab);
         assert!(
@@ -22459,7 +22624,7 @@ mod domain_suite_108_tests {
 
     #[test]
     fn suite108_tab106_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::EisenschmidtTapkingInterbankLiquidityBasisKingMauerCallableBondRefundingEfficiencyDuffieEcknerHorelSaitaFrailtyCorrelatedDefaultContKokholmSpotVarianceLevyVarswap;
         assert_eq!(TabId::ALL[105], tab);
         assert!(
@@ -22486,7 +22651,7 @@ mod domain_suite_109_tests {
 
     #[test]
     fn suite109_tab107_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::ChernovMuellerHiddenSurveyInflationYieldBoudoukhWhitelawRichardsonStantonMbsPricingBlancoBrennanMarshCdsPriceDiscoveryDeuschelFrizJacquierViolanteTailSmile;
         assert_eq!(TabId::ALL[106], tab);
         assert!(
@@ -22513,7 +22678,7 @@ mod domain_suite_110_tests {
 
     #[test]
     fn suite110_tab108_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::TaylorWilliamsBlackSwanLiborOisBasisConstantinidesWarrantConvertibleDilutionBrigoPallaviciniTorresettiGplCdoJavaheriWilmottHaugGarchVolswapConvexity;
         assert_eq!(TabId::ALL[107], tab);
         assert!(
@@ -22540,7 +22705,7 @@ mod domain_suite_111_tests {
 
     #[test]
     fn suite111_tab109_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::McAndrewsSarkarWangTafInterbankBasisDunnSpattDueOnSalePrepaymentPenaltyEricssonRenebyBarrierCorporateSecurityFrizGerholdGulisashviliSturmRefinedWingSmile;
         assert_eq!(TabId::ALL[108], tab);
         assert!(tab.label().starts_with("109 MSW-TAF-Interbank-Basis"));
@@ -22564,7 +22729,7 @@ mod domain_suite_112_tests {
 
     #[test]
     fn suite112_tab110_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::CampbellSunderamViceiraNominalBondHedgeLelandAgencyCostRiskManagementDebtBuhlerTrappBondCdsLiquidityBasisSeppSvjjRealizedVarianceOption;
         assert_eq!(TabId::ALL[109], tab);
         assert!(tab.label().starts_with("110 CSV-Nominal-Bond-Hedge"));
@@ -22588,7 +22753,7 @@ mod domain_suite_113_tests {
 
     #[test]
     fn suite113_tab111_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::GyntelbergWooldridgeTrimmedInterbankFixingLewisConvertibleForcingCallDilutionOKaneLiveseyBaseCorrelationTrancheBenaimFrizRegularVariationSmileWing;
         assert_eq!(TabId::ALL[110], tab);
         assert!(tab.label().starts_with("111 GW-Trimmed-LIBOR-Fixing"));
@@ -22612,7 +22777,7 @@ mod domain_suite_114_tests {
 
     #[test]
     fn suite114_tab112_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::KozickiTinsleyShiftingEndpointTermStructureBadoerJamesLongTermCorporateGapFillingPackerZhuCdsRestructuringClausePremiumKaeckAlexanderNonAffineVarianceSwap;
         assert_eq!(TabId::ALL[111], tab);
         assert!(tab.label().starts_with("112 KT-Shifting-Endpoint-Yield"));
@@ -22636,7 +22801,7 @@ mod domain_suite_115_tests {
 
     #[test]
     fn suite115_tab113_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::GefangKoopPotterLiborOisDecompositionFusterLoWillenIntermediaryMortgageSpreadSchonbucherSchubertCopulaIntensityJumpFordeJacquierLeeSmallTimeHestonSmile;
         assert_eq!(TabId::ALL[112], tab);
         assert!(tab.label().starts_with("113 GKP-LIBOR-OIS-Decomp"));
@@ -22660,7 +22825,7 @@ mod domain_suite_116_tests {
 
     #[test]
     fn suite116_tab114_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::OrphanidesWeiEvolvingMacroTermStructureMauerLewellenTaxTimingCallableBondHilscherPolletWilsonEquityToCdsLeadLagKozhanNeubergerSchneiderSkewRiskPremium;
         assert_eq!(TabId::ALL[113], tab);
         assert!(tab.label().starts_with("114 Orphanides-Wei-Macro-Learning"));
@@ -22684,7 +22849,7 @@ mod domain_suite_117_tests {
 
     #[test]
     fn suite117_tab115_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::SchwarzMindTheGapLiquidityCreditSpreadChakrabortyYilmazAdverseSelectionConvertibleFreyBackhausInteractingIntensityCdoDeMarcoHillairetJacquierAtomZeroSmile;
         assert_eq!(TabId::ALL[114], tab);
         assert!(tab.label().starts_with("115 Schwarz-Mind-The-Gap-Spread"));
@@ -22708,7 +22873,7 @@ mod domain_suite_118_tests {
 
     #[test]
     fn suite118_tab116_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::ChunSurveyMonetaryPolicyTermStructureSarkarCallableBondRefundingProbabilitySiriwardaneDealerCapitalCdsSpreadDemeterfiDermanKamalZouVarswapStrikeGrid;
         assert_eq!(TabId::ALL[115], tab);
         assert!(tab.label().starts_with("116 Chun-Survey-Monetary-Yield"));
@@ -22732,7 +22897,7 @@ mod domain_suite_119_tests {
 
     #[test]
     fn suite119_tab117_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::DubecqMonfortRenneRousselletQuadraticInterbankBasisMcConnellSchwartzLyonConvertibleNoteGrazianoRogersMarkovCdoTrancheFigueroaLopezOlafssonShortTimeLevySmile;
         assert_eq!(TabId::ALL[116], tab);
         assert!(
@@ -22759,7 +22924,7 @@ mod domain_suite_120_tests {
 
     #[test]
     fn suite120_tab118_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::SmithTaylorPolicyRuleTermStructureNarayananLimZeroCouponCallProvisionCaoYuZhongOptionImpliedCdsSpreadLittlePantDiscreteDividendVarswapPde;
         assert_eq!(TabId::ALL[117], tab);
         assert!(
@@ -22786,7 +22951,7 @@ mod domain_suite_121_tests {
 
     #[test]
     fn suite121_tab119_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::JarrowProtterLiquiditySupplyTermStructureBoudoukhRichardsonSmithWhitelawMbsConvexityDensityGlassermanSuchintabandidCorrelationCopulaCdoTrancheGobetMiriAsymptoticTimeDependentHestonSmile;
         assert_eq!(TabId::ALL[118], tab);
         assert!(
@@ -22813,7 +22978,7 @@ mod domain_suite_122_tests {
 
     #[test]
     fn suite122_tab120_terminal_renders_and_reacts() {
-        assert_eq!(TabId::TAB_COUNT, 120);
+        assert_eq!(TabId::TAB_COUNT, 121);
         let tab = TabId::GallmeyerHollifieldZinTaylorRuleTermStructureHoSingerSinkingFundDeliveryOptionTangYanLiquidityCharacteristicsCdsSpreadNeubergerLogContractRealizedVarianceAggregation;
         assert_eq!(TabId::ALL[119], tab);
         assert!(tab.label().starts_with("120 GHZ-Taylor-McCallum-Yield"));
@@ -22827,6 +22992,30 @@ mod domain_suite_122_tests {
         assert!(
             ws.render_dashboard(&stressed, false)
                 .contains("120 GHZ-Taylor-McCallum-Yield")
+        );
+    }
+}
+
+#[cfg(test)]
+mod domain_suite_123_tests {
+    use super::*;
+
+    #[test]
+    fn suite123_tab121_terminal_renders_and_reacts() {
+        assert_eq!(TabId::TAB_COUNT, 121);
+        let tab = TabId::KijimaTanakaLinearBasisMultiCurveSwapLauKwokCreditSpreadResetConvertibleSchloeglOkaneDistributionalTrancheLossLorigPagliaraniPascucciExplicitImpliedVols;
+        assert_eq!(TabId::ALL[120], tab);
+        assert!(tab.label().starts_with("121 Kijima-Tanaka-Basis"));
+        let mut ws = DeskWorkstation::default();
+        let normal = ws.step_tick();
+        assert!(normal.suite123_live_metric.is_finite());
+        ws.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
+        let stressed = ws.step_tick();
+        assert!(stressed.suite123_live_metric.is_finite());
+        assert!((normal.suite123_live_metric - stressed.suite123_live_metric).abs() > 1e-8);
+        assert!(
+            ws.render_dashboard(&stressed, false)
+                .contains("121 Kijima-Tanaka-Basis")
         );
     }
 }

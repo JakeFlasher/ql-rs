@@ -3558,6 +3558,7 @@ pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
         benchmark_smith_taylor_policy_rule_term_structure_narayanan_lim_zero_coupon_call_provision_cao_yu_zhong_option_implied_cds_spread_little_pant_discrete_dividend_varswap_pde_pykhtin_zhu_mpor_threshold_exposure_cva_alexander_venkatramanan_compound_exchange_spread_campa_chang_target_zone_credibility_option_he_keirstead_rebholz_double_lookback_barrier_kusuoka_spectral_law_invariant_coherent_risk_glosten_harris_asymmetric_spread_decomposition_jacod_podolskij_vetter_noisy_quadratic_variation_veronesi_bayesian_regime_learning_sdf(scale),
         benchmark_jarrow_protter_liquidity_supply_term_structure_boudoukh_richardson_smith_whitelaw_mbs_convexity_density_glasserman_suchintabandid_correlation_copula_cdo_tranche_gobet_miri_asymptotic_time_dependent_heston_smile_capponi_frei_dynamic_collateral_optimization_xva_kaldor_working_storage_curve_convenience_yield_kouri_balance_of_payments_portfolio_exchange_rate_detemple_kitapbayev_american_step_double_barrier_detemple_zapatero_habit_formation_portfolio_hedging_stoll_dealer_inventory_holding_cost_spread_gloter_jacod_diffusions_with_measurement_errors_kogan_real_investment_irreversibility_production_sdf(scale),
         benchmark_gallmeyer_hollifield_zin_taylor_rule_term_structure_ho_singer_sinking_fund_delivery_option_tang_yan_liquidity_characteristics_cds_spread_neuberger_log_contract_realized_variance_aggregation_hull_white_wrong_way_hazard_credit_cva_girma_paulson_soybean_crush_cointegrated_spread_brennan_xia_international_stochastic_discount_factor_fx_buchen_konstandatos_method_of_images_barrier_dowd_blake_cairns_exponential_spectral_risk_madhavan_richardson_roomans_structural_order_flow_spread_fan_wang_wavelet_jump_realized_volatility_menzly_santos_veronesi_cash_flow_share_predictability_sdf(scale),
+        benchmark_kijima_tanaka_linear_basis_multi_curve_swap_lau_kwok_credit_spread_reset_convertible_schloegl_okane_distributional_tranche_loss_lorig_pagliarani_pascucci_explicit_implied_vols_piterbarg_choice_of_collateral_currency_csa_convexity_brennan_supply_of_storage_convenience_yield_frenkel_levich_covered_interest_arbitrage_neutral_band_shepp_shiryaev_russian_perpetual_lookback_ferson_harvey_conditional_beta_time_varying_risk_huang_stoll_three_way_spread_decomposition_barndorff_nielsen_hansen_lunde_shephard_subsampled_rv_boldrin_christiano_fisher_habit_multisector_production_sdf(scale),
     ]
 }
 
@@ -23972,6 +23973,203 @@ pub fn benchmark_gallmeyer_hollifield_zin_taylor_rule_term_structure_ho_singer_s
     run_comparison(
         "122_gallmeyer_hollifield_zin_taylor_rule_term_structure_ho_singer_sinking_fund_delivery_option_tang_yan_liquidity_characteristics_cds_spread_neuberger_log_contract_realized_variance_aggregation_hull_white_wrong_way_hazard_credit_cva_girma_paulson_soybean_crush_cointegrated_spread_brennan_xia_international_stochastic_discount_factor_fx_buchen_konstandatos_method_of_images_barrier_dowd_blake_cairns_exponential_spectral_risk_madhavan_richardson_roomans_structural_order_flow_spread_fan_wang_wavelet_jump_realized_volatility_menzly_santos_veronesi_cash_flow_share_predictability_sdf",
         "GHZ-Taylor-McCallum-Yield / Ho-Singer-Sinking-Fund-Option / Tang-Yan-Liquidity-CDS-Spread / Neuberger-Log-Contract-Variance / Hull-White-Wrong-Way-Hazard-CVA / Girma-Paulson-Soybean-Crush / Brennan-Xia-International-SDF / Buchen-Konstandatos-Images-Barrier / DBC-Exponential-Spectral-Risk / MRR-Structural-Order-Flow-Spread / Fan-Wang-Wavelet-Jump-RV / MSV-Cash-Flow-Share-SDF AD",
+        cfg,
+        1e-5,
+        baseline,
+        sota,
+    )
+}
+
+/// Suite 123 workload evaluating all 12 domain models over generic `T: Real`.
+#[inline]
+pub fn suite123_workloads<T: Real>(x: [T; 4]) -> T {
+    let x0 = x[0];
+    let x1 = x[1];
+    let x2 = x[2];
+    let x3 = x[3];
+
+    let kt = ql_curves::evaluate_kijima_tanaka_linear_basis_multi_curve_swap(
+        &ql_curves::KijimaTanakaMultiCurveSpec {
+            initial_ibor_ois_spread: T::from_f64(0.0025) + T::from_f64(0.0003) * x0,
+            long_run_ibor_ois_spread: T::from_f64(0.0038) + T::from_f64(0.0003) * x1,
+            spread_mean_reversion: T::from_f64(0.45) + T::from_f64(0.03) * x2,
+            ois_volatility: T::from_f64(0.0090) + T::from_f64(0.0005) * x3,
+            spread_volatility: T::from_f64(0.0045) + T::from_f64(0.0003) * x0,
+            rate_spread_correlation: T::from_f64(-0.40),
+            swap_maturity_years: T::from_f64(5.0),
+        },
+    );
+
+    let lk = ql_fixed_income::evaluate_lau_kwok_credit_spread_reset_convertible(
+        &ql_fixed_income::LauKwokResetConvertibleSpec {
+            stock_price: T::from_f64(92.0) + T::from_f64(2.0) * x1,
+            initial_conversion_price: T::from_f64(100.0),
+            reset_floor_multiplier: T::from_f64(0.80) + T::from_f64(0.02) * x2,
+            equity_volatility: T::from_f64(0.30) + T::from_f64(0.015) * x3,
+            credit_spread: T::from_f64(0.025) + T::from_f64(0.002) * x0,
+            risk_free_rate: T::from_f64(0.04) + T::from_f64(0.002) * x1,
+            maturity_years: T::from_f64(4.0),
+        },
+    );
+
+    let so = ql_credit::evaluate_schloegl_okane_distributional_tranche_loss(
+        &ql_credit::SchloeglOKaneTrancheSpec {
+            portfolio_default_probability: T::from_f64(0.045) + T::from_f64(0.003) * x2,
+            asset_correlation: T::from_f64(0.24) + T::from_f64(0.015) * x3,
+            student_t_inv_dof: T::from_f64(0.125) + T::from_f64(0.01) * x0,
+            attachment_point: T::from_f64(0.07),
+            detachment_point: T::from_f64(0.12) + T::from_f64(0.005) * x1,
+            recovery_rate: T::from_f64(0.40),
+        },
+    );
+
+    let lpp = ql_vol::evaluate_lorig_pagliarani_pascucci_explicit_implied_vols(
+        &ql_vol::LorigPagliaraniPascucciLsvSpec {
+            initial_composite_volatility: T::from_f64(0.20) + T::from_f64(0.012) * x0,
+            local_vol_log_slope: T::from_f64(-0.65) - T::from_f64(0.04) * x1,
+            stochastic_vol_of_vol: T::from_f64(0.45) + T::from_f64(0.03) * x2,
+            spot_vol_correlation: T::from_f64(-0.60) - T::from_f64(0.02) * x3,
+            log_moneyness: T::from_f64(-0.15) + T::from_f64(0.01) * x0,
+            maturity_years: T::from_f64(0.75),
+        },
+    );
+
+    let pit = ql_xva::evaluate_piterbarg_choice_of_collateral_currency_csa_convexity(
+        &ql_xva::PiterbargCollateralCurrencyCsaSpec {
+            expected_collateral_basis_spread: T::from_f64(0.0018) + T::from_f64(0.0002) * x1,
+            collateral_basis_volatility: T::from_f64(0.0035) + T::from_f64(0.0002) * x2,
+            derivative_exposure_volatility: T::from_f64(0.12) + T::from_f64(0.008) * x3,
+            payoff_collateral_correlation: T::from_f64(-0.45) - T::from_f64(0.02) * x0,
+            maturity_years: T::from_f64(4.0),
+        },
+    );
+
+    let bren = ql_commodities::evaluate_brennan_supply_of_storage_convenience_yield(
+        &ql_commodities::BrennanSupplyOfStorageSpec {
+            spot_price: T::from_f64(85.0) + T::from_f64(2.0) * x1,
+            inventory_level: T::from_f64(0.55) + T::from_f64(0.03) * x2,
+            physical_storage_cost_slope: T::from_f64(0.04) + T::from_f64(0.003) * x3,
+            inventory_risk_aversion: T::from_f64(0.40) + T::from_f64(0.02) * x0,
+            spot_volatility: T::from_f64(0.28) + T::from_f64(0.015) * x1,
+            convenience_decay_rate: T::from_f64(1.90),
+            maturity_years: T::from_f64(0.75),
+        },
+    );
+
+    let fl = ql_fx::evaluate_frenkel_levich_covered_interest_arbitrage_neutral_band(
+        &ql_fx::FrenkelLevichNeutralBandSpec {
+            observed_cip_deviation_bps: T::from_f64(38.0) + T::from_f64(2.0) * x2,
+            spot_fx_transaction_cost: T::from_f64(0.0005) + T::from_f64(0.00003) * x3,
+            forward_fx_transaction_cost: T::from_f64(0.0006) + T::from_f64(0.00003) * x0,
+            domestic_security_transaction_cost: T::from_f64(0.0004) + T::from_f64(0.00002) * x1,
+            foreign_security_transaction_cost: T::from_f64(0.0005) + T::from_f64(0.00002) * x2,
+            horizon_years: T::from_f64(1.0),
+        },
+    );
+
+    let ss = ql_exotics::evaluate_shepp_shiryaev_russian_perpetual_lookback(
+        &ql_exotics::SheppShiryaevRussianSpec {
+            spot_price: T::from_f64(100.0) + T::from_f64(1.5) * x3,
+            running_maximum: T::from_f64(112.0) + T::from_f64(1.5) * x0,
+            discount_rate: T::from_f64(0.06) + T::from_f64(0.002) * x1,
+            dividend_yield: T::from_f64(0.03) + T::from_f64(0.002) * x2,
+            volatility: T::from_f64(0.25) + T::from_f64(0.015) * x3,
+        },
+    );
+
+    let fh = ql_portfolio::evaluate_ferson_harvey_conditional_beta_time_varying_risk(
+        &ql_portfolio::FersonHarveyConditionalBetaSpec {
+            baseline_factor_beta: T::from_f64(1.10) + T::from_f64(0.05) * x0,
+            beta_macro_sensitivity: T::from_f64(0.45) + T::from_f64(0.03) * x1,
+            baseline_risk_premium: T::from_f64(0.065) + T::from_f64(0.003) * x2,
+            premium_macro_sensitivity: T::from_f64(0.035) + T::from_f64(0.002) * x3,
+            macro_instrument_deviation: T::from_f64(0.50) + T::from_f64(0.04) * x0,
+            macro_instrument_volatility: T::from_f64(0.80),
+        },
+    );
+
+    let hs = ql_portfolio::evaluate_huang_stoll_three_way_spread_decomposition(
+        &ql_portfolio::HuangStollThreeWaySpreadSpec {
+            traded_half_spread: T::from_f64(0.06) + T::from_f64(0.004) * x1,
+            adverse_selection_share: T::from_f64(0.28) + T::from_f64(0.02) * x2,
+            inventory_holding_share: T::from_f64(0.18) + T::from_f64(0.015) * x3,
+            trade_reversal_probability: T::from_f64(0.62) + T::from_f64(0.02) * x0,
+            reference_price: T::from_f64(50.0) + T::from_f64(1.0) * x1,
+        },
+    );
+
+    let bnhls = ql_dml::evaluate_barndorff_nielsen_hansen_lunde_shephard_subsampled_rv(
+        &ql_dml::BnhlsSubsampledRealizedKernelSpec {
+            raw_realized_variance: T::from_f64(0.056) + T::from_f64(0.003) * x2,
+            subsampled_realized_variance: T::from_f64(0.041) + T::from_f64(0.002) * x3,
+            subsampling_grid_count: T::from_f64(15.0) + T::from_f64(0.5) * x0,
+            sample_size_n: T::from_f64(3600.0) + T::from_f64(100.0) * x1,
+        },
+    );
+
+    let bcf = ql_models::evaluate_boldrin_christiano_fisher_habit_multisector_production_sdf(
+        &ql_models::BoldrinChristianoFisherHabitConfig {
+            habit_persistence_b: T::from_f64(0.78) + T::from_f64(0.015) * x2,
+            intersectoral_immobility: T::from_f64(1.40) + T::from_f64(0.08) * x3,
+            productivity_shock_volatility: T::from_f64(0.032) + T::from_f64(0.002) * x0,
+            consumption_growth_rate: T::from_f64(0.018) + T::from_f64(0.001) * x1,
+            time_discount_factor: T::from_f64(0.985),
+        },
+    );
+
+    T::from_f64(0.15) * kt.multi_curve_basis_swap_spread_bps
+        + T::from_f64(0.10) * lk.reset_convertible_value
+        + T::from_f64(0.03) * so.student_t_tranche_spread_bps
+        + T::from_f64(25.0) * lpp.explicit_lsv_implied_volatility
+        + T::from_f64(0.08) * pit.total_ctd_csa_adjustment_bps
+        + T::from_f64(0.12) * bren.equilibrium_futures_price
+        + T::from_f64(0.20) * fl.exploitable_arbitrage_profit_bps
+        + T::from_f64(0.08) * ss.russian_option_value
+        + T::from_f64(0.02) * fh.conditional_expected_return_bps
+        + T::from_f64(0.25) * hs.effective_three_way_spread_bps
+        + T::from_f64(40.0) * bnhls.parzen_kernel_standard_error
+        + T::from_f64(0.04) * bcf.production_equity_risk_premium_bps
+}
+
+/// Benchmark runner for Suite 123.
+pub fn benchmark_kijima_tanaka_linear_basis_multi_curve_swap_lau_kwok_credit_spread_reset_convertible_schloegl_okane_distributional_tranche_loss_lorig_pagliarani_pascucci_explicit_implied_vols_piterbarg_choice_of_collateral_currency_csa_convexity_brennan_supply_of_storage_convenience_yield_frenkel_levich_covered_interest_arbitrage_neutral_band_shepp_shiryaev_russian_perpetual_lookback_ferson_harvey_conditional_beta_time_varying_risk_huang_stoll_three_way_spread_decomposition_barndorff_nielsen_hansen_lunde_shephard_subsampled_rv_boldrin_christiano_fisher_habit_multisector_production_sdf(
+    scale: usize,
+) -> ComparisonRow {
+    let cfg = config(scale);
+    let x0 = [0.5_f64, 0.4_f64, 0.3_f64, 0.6_f64];
+    let h = 1e-5_f64;
+
+    let baseline = move || {
+        let mut z = suite123_workloads(std::hint::black_box(x0));
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            z += (suite123_workloads(std::hint::black_box(xp))
+                - suite123_workloads(std::hint::black_box(xm)))
+                / (2.0 * h);
+        }
+        for _ in 0..20 {
+            std::hint::black_box(suite123_workloads(std::hint::black_box(x0)));
+        }
+        z
+    };
+
+    let sota = move || {
+        let xd: [Dual<4>; 4] = [
+            Dual::variable(x0[0], 0),
+            Dual::variable(x0[1], 1),
+            Dual::variable(x0[2], 2),
+            Dual::variable(x0[3], 3),
+        ];
+        let out = suite123_workloads(xd);
+        out.val + out.d.iter().sum::<f64>()
+    };
+
+    run_comparison(
+        "123_kijima_tanaka_linear_basis_multi_curve_swap_lau_kwok_credit_spread_reset_convertible_schloegl_okane_distributional_tranche_loss_lorig_pagliarani_pascucci_explicit_implied_vols_piterbarg_choice_of_collateral_currency_csa_convexity_brennan_supply_of_storage_convenience_yield_frenkel_levich_covered_interest_arbitrage_neutral_band_shepp_shiryaev_russian_perpetual_lookback_ferson_harvey_conditional_beta_time_varying_risk_huang_stoll_three_way_spread_decomposition_barndorff_nielsen_hansen_lunde_shephard_subsampled_rv_boldrin_christiano_fisher_habit_multisector_production_sdf",
+        "Kijima-Tanaka-Basis / Lau-Kwok-Reset-Convertible / Schloegl-OKane-StudentT-CDO / LPP-Explicit-LSV-Smile / Piterbarg-CTD-CSA-Convexity / Brennan-Supply-Of-Storage / Frenkel-Levich-CIP-Band / Shepp-Shiryaev-Russian-Option / Ferson-Harvey-Conditional-Beta / Huang-Stoll-3Way-Spread / BNHLS-Subsampled-RK / BCF-Habit-Multisector-SDF AD",
         cfg,
         1e-5,
         baseline,

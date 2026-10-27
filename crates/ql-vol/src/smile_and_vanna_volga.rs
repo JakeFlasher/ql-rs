@@ -5075,3 +5075,115 @@ mod evaluate_gobet_miri_asymptotic_time_dependent_heston_smile_tests {
         );
     }
 }
+
+/// Input specification for the Lorig, Pagliarani & Pascucci (2017) explicit
+/// implied volatility expansion for Local-Stochastic Volatility (LSV) models.
+///
+/// Reference: Lorig, M., Pagliarani, S., & Pascucci, A. (2017), "Explicit
+/// Implied Volatilities for Multifactor Local-Stochastic Volatility Models,"
+/// *Mathematical Finance* 27(3), 926-960.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LorigPagliaraniPascucciLsvSpec<S> {
+    /// Initial composite spot volatility $a_0 = \sigma_{\text{loc}}(x_0) y_0 > 0$.
+    pub initial_composite_volatility: S,
+    /// Local-volatility log-slope $\eta_{\text{loc}} = \partial_x \ln \sigma_{\text{loc}}(x_0)$.
+    pub local_vol_log_slope: S,
+    /// Stochastic-volatility vol-of-vol rate $\nu > 0$.
+    pub stochastic_vol_of_vol: S,
+    /// Spot-volatility correlation $\rho \in (-1, 1)$.
+    pub spot_vol_correlation: S,
+    /// Log-moneyness $k = \ln(K / F_0)$.
+    pub log_moneyness: S,
+    /// Option maturity $T$ (years).
+    pub maturity_years: S,
+}
+
+/// Analytical outputs from [`evaluate_lorig_pagliarani_pascucci_explicit_implied_vols`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LorigPagliaraniPascucciLsvMetrics<S> {
+    /// First-order LSV moneyness skew slope $s_1 = \frac{\partial \sigma_{\text{imp}}}{\partial k}\big|_{k=0}$.
+    pub lsv_skew_slope: S,
+    /// Second-order LSV smile curvature $c_2 = \frac{1}{2}\frac{\partial^2 \sigma_{\text{imp}}}{\partial k^2}\big|_{k=0}$.
+    pub lsv_smile_curvature: S,
+    /// First-order maturity drift adjustment $\theta_T$.
+    pub maturity_drift_adjustment: S,
+    /// Explicit LSV implied volatility $\sigma_{\text{imp}}(T, k)$.
+    pub explicit_lsv_implied_volatility: S,
+}
+
+/// Evaluates the Lorig, Pagliarani & Pascucci (2017) explicit polynomial
+/// expansion for Local-Stochastic Volatility implied volatility.
+pub fn evaluate_lorig_pagliarani_pascucci_explicit_implied_vols<S: Real>(
+    spec: &LorigPagliaraniPascucciLsvSpec<S>,
+) -> LorigPagliaraniPascucciLsvMetrics<S> {
+    let half = S::from_f64(0.5);
+    let a0 = spec.initial_composite_volatility.max_val(S::from_f64(1e-4));
+    let eta = spec.local_vol_log_slope;
+    let nu = spec.stochastic_vol_of_vol.max_val(S::from_f64(1e-4));
+    let rho = spec
+        .spot_vol_correlation
+        .max_val(S::from_f64(-0.99))
+        .min_val(S::from_f64(0.99));
+    let k = spec.log_moneyness;
+    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
+
+    let s1 = half * (a0 * eta + rho * nu);
+    let two_m_3rho2 = S::from_f64(2.0) - S::from_f64(3.0) * rho * rho;
+    let c2 = (two_m_3rho2 * nu * nu + a0 * a0 * eta * eta + S::from_f64(2.0) * a0 * rho * nu * eta)
+        / (S::from_f64(12.0) * a0);
+    let theta_t = a0
+        * t
+        * (S::from_f64(0.25) * rho * nu * a0 * eta
+            + two_m_3rho2 * nu * nu / S::from_f64(24.0)
+            + half * a0 * a0 * eta * eta / S::from_f64(6.0));
+    let imp_vol = (a0 + theta_t + s1 * k + c2 * k * k).max_val(S::from_f64(1e-4));
+
+    LorigPagliaraniPascucciLsvMetrics {
+        lsv_skew_slope: s1,
+        lsv_smile_curvature: c2,
+        maturity_drift_adjustment: theta_t,
+        explicit_lsv_implied_volatility: imp_vol,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_lorig_pagliarani_pascucci_explicit_implied_vols_tests {
+    use super::*;
+
+    #[test]
+    fn test_lorig_pagliarani_pascucci_explicit_implied_vols_ad_and_invariants() {
+        let spec = LorigPagliaraniPascucciLsvSpec {
+            initial_composite_volatility: 0.20,
+            local_vol_log_slope: -0.65,
+            stochastic_vol_of_vol: 0.45,
+            spot_vol_correlation: -0.60,
+            log_moneyness: -0.15,
+            maturity_years: 0.75,
+        };
+        let m = evaluate_lorig_pagliarani_pascucci_explicit_implied_vols(&spec);
+        assert!(m.lsv_skew_slope < 0.0);
+        assert!(m.lsv_smile_curvature > 0.0);
+        assert!(m.explicit_lsv_implied_volatility > spec.initial_composite_volatility);
+
+        use ql_ad::Dual;
+        let spec_d = LorigPagliaraniPascucciLsvSpec {
+            initial_composite_volatility: Dual::<5>::variable(0.20, 0),
+            local_vol_log_slope: Dual::<5>::variable(-0.65, 1),
+            stochastic_vol_of_vol: Dual::<5>::variable(0.45, 2),
+            spot_vol_correlation: Dual::<5>::variable(-0.60, 3),
+            log_moneyness: Dual::<5>::variable(-0.15, 4),
+            maturity_years: Dual::<5>::from_value(0.75),
+        };
+        let md = evaluate_lorig_pagliarani_pascucci_explicit_implied_vols(&spec_d);
+        assert!(
+            (md.explicit_lsv_implied_volatility.val - m.explicit_lsv_implied_volatility).abs()
+                < 1e-12
+        );
+        assert!(
+            md.explicit_lsv_implied_volatility
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

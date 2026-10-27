@@ -5439,3 +5439,119 @@ mod evaluate_kouri_balance_of_payments_portfolio_exchange_rate_tests {
         );
     }
 }
+
+/// Input specification for the Frenkel & Levich (1975) Covered Interest
+/// Parity (CIP) transaction-cost neutral band and net arbitrage profit model.
+///
+/// Reference: Frenkel, J. A., & Levich, R. M. (1975), "Covered Interest
+/// Arbitrage: Unexploited Profits?," *Journal of Political Economy* 83(2), 325-338.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrenkelLevichNeutralBandSpec<S> {
+    /// Observed raw annualized CIP deviation $|\Delta_{\text{CIP}}|$ (in bps).
+    pub observed_cip_deviation_bps: S,
+    /// Proportional transaction cost in spot FX market $t_S$ (decimal).
+    pub spot_fx_transaction_cost: S,
+    /// Proportional transaction cost in forward FX market $t_F$ (decimal).
+    pub forward_fx_transaction_cost: S,
+    /// Proportional transaction cost in domestic securities $t_d$ (decimal).
+    pub domestic_security_transaction_cost: S,
+    /// Proportional transaction cost in foreign securities $t_f$ (decimal).
+    pub foreign_security_transaction_cost: S,
+    /// Arbitrage holding horizon $T$ (years).
+    pub horizon_years: S,
+}
+
+/// Analytical outputs from [`evaluate_frenkel_levich_covered_interest_arbitrage_neutral_band`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrenkelLevichNeutralBandMetrics<S> {
+    /// Round-trip retention factor $\Omega = (1 - t_S)(1 - t_F)(1 - t_d)(1 - t_f)$.
+    pub round_trip_retention_factor: S,
+    /// Annualized no-arbitrage neutral band half-width $b_{\text{total}}$ (in bps).
+    pub neutral_band_half_width_bps: S,
+    /// Net arbitrage basis deviation outside the neutral band (in bps, signed).
+    pub net_arbitrage_gap_bps: S,
+    /// Smooth exploitable arbitrage profit outside the neutral band (in bps).
+    pub exploitable_arbitrage_profit_bps: S,
+}
+
+/// Evaluates the Frenkel & Levich (1975) four-market transaction-cost neutral
+/// band around Covered Interest Parity and net exploitable arbitrage profit.
+pub fn evaluate_frenkel_levich_covered_interest_arbitrage_neutral_band<S: Real>(
+    spec: &FrenkelLevichNeutralBandSpec<S>,
+) -> FrenkelLevichNeutralBandMetrics<S> {
+    let half = S::from_f64(0.5);
+    let bps = S::from_f64(10000.0);
+    let t = spec.horizon_years.max_val(S::from_f64(1e-4));
+    let ts = spec
+        .spot_fx_transaction_cost
+        .max_val(S::from_f64(1e-6))
+        .min_val(S::from_f64(0.05));
+    let tf = spec
+        .forward_fx_transaction_cost
+        .max_val(S::from_f64(1e-6))
+        .min_val(S::from_f64(0.05));
+    let td = spec
+        .domestic_security_transaction_cost
+        .max_val(S::from_f64(1e-6))
+        .min_val(S::from_f64(0.05));
+    let tfor = spec
+        .foreign_security_transaction_cost
+        .max_val(S::from_f64(1e-6))
+        .min_val(S::from_f64(0.05));
+
+    let omega = (S::one() - ts) * (S::one() - tf) * (S::one() - td) * (S::one() - tfor);
+    let band_bps = bps * (-omega.ln()) / t;
+    let gap_bps = spec.observed_cip_deviation_bps - band_bps;
+    let eps = S::from_f64(0.25);
+    let profit_bps = half * (gap_bps + (gap_bps * gap_bps + eps * eps).sqrt());
+
+    FrenkelLevichNeutralBandMetrics {
+        round_trip_retention_factor: omega,
+        neutral_band_half_width_bps: band_bps,
+        net_arbitrage_gap_bps: gap_bps,
+        exploitable_arbitrage_profit_bps: profit_bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_frenkel_levich_covered_interest_arbitrage_neutral_band_tests {
+    use super::*;
+
+    #[test]
+    fn test_frenkel_levich_covered_interest_arbitrage_neutral_band_ad_and_invariants() {
+        let spec = FrenkelLevichNeutralBandSpec {
+            observed_cip_deviation_bps: 38.0,
+            spot_fx_transaction_cost: 0.0005,
+            forward_fx_transaction_cost: 0.0006,
+            domestic_security_transaction_cost: 0.0004,
+            foreign_security_transaction_cost: 0.0005,
+            horizon_years: 1.0,
+        };
+        let m = evaluate_frenkel_levich_covered_interest_arbitrage_neutral_band(&spec);
+        assert!(m.round_trip_retention_factor > 0.99 && m.round_trip_retention_factor < 1.0);
+        assert!(m.neutral_band_half_width_bps > 19.0 && m.neutral_band_half_width_bps < 21.0);
+        assert!(m.net_arbitrage_gap_bps > 17.0);
+        assert!(m.exploitable_arbitrage_profit_bps > m.net_arbitrage_gap_bps);
+
+        use ql_ad::Dual;
+        let spec_d = FrenkelLevichNeutralBandSpec {
+            observed_cip_deviation_bps: Dual::<5>::variable(38.0, 0),
+            spot_fx_transaction_cost: Dual::<5>::variable(0.0005, 1),
+            forward_fx_transaction_cost: Dual::<5>::variable(0.0006, 2),
+            domestic_security_transaction_cost: Dual::<5>::variable(0.0004, 3),
+            foreign_security_transaction_cost: Dual::<5>::variable(0.0005, 4),
+            horizon_years: Dual::<5>::from_value(1.0),
+        };
+        let md = evaluate_frenkel_levich_covered_interest_arbitrage_neutral_band(&spec_d);
+        assert!(
+            (md.exploitable_arbitrage_profit_bps.val - m.exploitable_arbitrage_profit_bps).abs()
+                < 1e-12
+        );
+        assert!(
+            md.exploitable_arbitrage_profit_bps
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

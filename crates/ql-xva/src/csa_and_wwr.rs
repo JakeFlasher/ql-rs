@@ -10910,3 +10910,109 @@ mod evaluate_hull_white_wrong_way_hazard_credit_cva_tests {
         assert!(md.wrong_way_cva_bps.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Input specification for the Piterbarg (2012) multi-currency CSA
+/// cheapest-to-deliver (CTD) collateral option and correlation convexity model.
+///
+/// Reference: Piterbarg, V. (2012), "Cooking with Collateral," *Risk* 25(8), 58-63.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PiterbargCollateralCurrencyCsaSpec<S> {
+    /// Expected foreign-vs-domestic collateral basis spread $\mu_s$ (decimal).
+    pub expected_collateral_basis_spread: S,
+    /// Collateral basis spread volatility $\sigma_s > 0$.
+    pub collateral_basis_volatility: S,
+    /// Derivative portfolio volatility $\sigma_V > 0$.
+    pub derivative_exposure_volatility: S,
+    /// Correlation $\rho_{Vs} \in (-1, 1)$ between payoff and collateral basis spread.
+    pub payoff_collateral_correlation: S,
+    /// Horizon maturity $T$ (years).
+    pub maturity_years: S,
+}
+
+/// Analytical outputs from [`evaluate_piterbarg_choice_of_collateral_currency_csa_convexity`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PiterbargCollateralCurrencyCsaMetrics<S> {
+    /// Risk-neutral probability of switching to foreign collateral $\Phi(\mu_s / \Sigma_s)$.
+    pub foreign_collateral_switch_probability: S,
+    /// Expected annualized CTD collateral yield advantage $\mathbb{E}[\max(s_f, 0)]$ (in bps).
+    pub expected_ctd_yield_advantage_bps: S,
+    /// Payoff-collateral correlation convexity adjustment over horizon $T$ (in bps).
+    pub csa_correlation_convexity_bps: S,
+    /// Total multi-currency CSA valuation adjustment over horizon $T$ (in bps).
+    pub total_ctd_csa_adjustment_bps: S,
+}
+
+/// Evaluates the Piterbarg (2012) multi-currency CSA cheapest-to-deliver
+/// collateral option value and correlation convexity adjustment.
+pub fn evaluate_piterbarg_choice_of_collateral_currency_csa_convexity<S: Real>(
+    spec: &PiterbargCollateralCurrencyCsaSpec<S>,
+) -> PiterbargCollateralCurrencyCsaMetrics<S> {
+    let half = S::from_f64(0.5);
+    let bps = S::from_f64(10000.0);
+    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
+    let sig_s = spec.collateral_basis_volatility.max_val(S::from_f64(1e-5));
+    let sig_v = spec
+        .derivative_exposure_volatility
+        .max_val(S::from_f64(1e-5));
+    let rho = spec
+        .payoff_collateral_correlation
+        .max_val(S::from_f64(-0.99))
+        .min_val(S::from_f64(0.99));
+
+    let sigma_int = sig_s * (t / S::from_f64(3.0)).sqrt();
+    let z = spec.expected_collateral_basis_spread / sigma_int;
+    let p_switch = z.norm_cdf();
+    let ctd_rate = spec.expected_collateral_basis_spread * p_switch + sigma_int * z.norm_pdf();
+    let conv_adj = -half * rho * sig_v * sig_s * p_switch * t;
+    let tot_adj = t * ctd_rate + conv_adj;
+
+    PiterbargCollateralCurrencyCsaMetrics {
+        foreign_collateral_switch_probability: p_switch,
+        expected_ctd_yield_advantage_bps: ctd_rate * bps,
+        csa_correlation_convexity_bps: conv_adj * bps,
+        total_ctd_csa_adjustment_bps: tot_adj * bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_piterbarg_choice_of_collateral_currency_csa_convexity_tests {
+    use super::*;
+
+    #[test]
+    fn test_piterbarg_choice_of_collateral_currency_csa_convexity_ad_and_invariants() {
+        let spec = PiterbargCollateralCurrencyCsaSpec {
+            expected_collateral_basis_spread: 0.0018,
+            collateral_basis_volatility: 0.0035,
+            derivative_exposure_volatility: 0.12,
+            payoff_collateral_correlation: -0.45,
+            maturity_years: 4.0,
+        };
+        let m = evaluate_piterbarg_choice_of_collateral_currency_csa_convexity(&spec);
+        assert!(
+            m.foreign_collateral_switch_probability > 0.50
+                && m.foreign_collateral_switch_probability < 1.0
+        );
+        assert!(m.expected_ctd_yield_advantage_bps > 18.0);
+        assert!(m.csa_correlation_convexity_bps > 0.0);
+        assert!(m.total_ctd_csa_adjustment_bps > m.expected_ctd_yield_advantage_bps * 4.0);
+
+        use ql_ad::Dual;
+        let spec_d = PiterbargCollateralCurrencyCsaSpec {
+            expected_collateral_basis_spread: Dual::<5>::variable(0.0018, 0),
+            collateral_basis_volatility: Dual::<5>::variable(0.0035, 1),
+            derivative_exposure_volatility: Dual::<5>::variable(0.12, 2),
+            payoff_collateral_correlation: Dual::<5>::variable(-0.45, 3),
+            maturity_years: Dual::<5>::variable(4.0, 4),
+        };
+        let md = evaluate_piterbarg_choice_of_collateral_currency_csa_convexity(&spec_d);
+        assert!(
+            (md.total_ctd_csa_adjustment_bps.val - m.total_ctd_csa_adjustment_bps).abs() < 1e-12
+        );
+        assert!(
+            md.total_ctd_csa_adjustment_bps
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

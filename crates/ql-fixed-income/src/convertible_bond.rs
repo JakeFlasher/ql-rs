@@ -3906,3 +3906,120 @@ mod evaluate_mcconnell_schwartz_lyon_convertible_note_tests {
         assert!(md.lyon_fair_value.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Input specification for the Lau & Kwok (2004) convertible bond with
+/// downward conversion-price reset and credit spread discounting.
+///
+/// Reference: Lau, K. W., & Kwok, Y. K. (2004), "Anatomy of Option Features
+/// in Convertible Bonds," *Journal of Futures Markets* 24(6), 513-534.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LauKwokResetConvertibleSpec<S> {
+    /// Current underlying stock price $S_0 > 0$.
+    pub stock_price: S,
+    /// Initial conversion price $K_0 > 0$ (par $= 100$).
+    pub initial_conversion_price: S,
+    /// Downward reset floor multiplier $\alpha_{\text{floor}} \in (0.4, 0.99)$.
+    pub reset_floor_multiplier: S,
+    /// Stock return volatility $\sigma > 0$.
+    pub equity_volatility: S,
+    /// Issuer credit spread $s_c > 0$.
+    pub credit_spread: S,
+    /// Risk-free interest rate $r$.
+    pub risk_free_rate: S,
+    /// Convertible maturity $T$ (years; interim reset at $T_r = 0.5 T$).
+    pub maturity_years: S,
+}
+
+/// Analytical outputs from [`evaluate_lau_kwok_credit_spread_reset_convertible`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LauKwokResetConvertibleMetrics<S> {
+    /// Credit-risky straight bond floor value $B_{\text{floor}}$.
+    pub straight_bond_floor: S,
+    /// Risk-neutral probability of triggering downward conversion reset at $T_r$.
+    pub reset_trigger_probability: S,
+    /// Incremental option value of the downward conversion reset feature.
+    pub reset_feature_premium: S,
+    /// Total convertible bond value including downward reset protection.
+    pub reset_convertible_value: S,
+}
+
+/// Evaluates the Lau & Kwok (2004) downward-reset convertible bond value and
+/// reset feature premium.
+pub fn evaluate_lau_kwok_credit_spread_reset_convertible<S: Real>(
+    spec: &LauKwokResetConvertibleSpec<S>,
+) -> LauKwokResetConvertibleMetrics<S> {
+    let par = S::from_f64(100.0);
+    let half = S::from_f64(0.5);
+    let s0 = spec.stock_price.max_val(S::from_f64(1.0));
+    let k0 = spec.initial_conversion_price.max_val(S::from_f64(1.0));
+    let alpha_f = spec
+        .reset_floor_multiplier
+        .max_val(S::from_f64(0.30))
+        .min_val(S::from_f64(0.98));
+    let sig = spec.equity_volatility.max_val(S::from_f64(1e-4));
+    let sc = spec.credit_spread.max_val(S::from_f64(1e-5));
+    let r = spec.risk_free_rate;
+    let t = spec.maturity_years.max_val(S::from_f64(0.1));
+    let t_r = half * t;
+
+    let n0 = par / k0;
+    let b_floor = par * (-(r + sc) * t).exp();
+    let k_eff = b_floor / n0;
+
+    let sig_sqrt_t = sig * t.sqrt();
+    let d1 = ((s0 / k_eff).ln() + half * sig * sig * t) / sig_sqrt_t;
+    let d2 = d1 - sig_sqrt_t;
+    let v_conv0 = n0 * (s0 * d1.norm_cdf() - k_eff * d2.norm_cdf());
+
+    let sig_sqrt_tr = sig * t_r.sqrt();
+    let d2_r = ((s0 / k0).ln() + (r - half * sig * sig) * t_r) / sig_sqrt_tr;
+    let p_reset = (-d2_r).norm_cdf();
+
+    let dilution_mult = S::one() / alpha_f - S::one();
+    let v_reset = p_reset * dilution_mult * v_conv0 * (-sc * t_r).exp();
+    let v_tot = b_floor + v_conv0 + v_reset;
+
+    LauKwokResetConvertibleMetrics {
+        straight_bond_floor: b_floor,
+        reset_trigger_probability: p_reset,
+        reset_feature_premium: v_reset,
+        reset_convertible_value: v_tot,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_lau_kwok_credit_spread_reset_convertible_tests {
+    use super::*;
+
+    #[test]
+    fn test_lau_kwok_credit_spread_reset_convertible_ad_and_invariants() {
+        let spec = LauKwokResetConvertibleSpec {
+            stock_price: 92.0,
+            initial_conversion_price: 100.0,
+            reset_floor_multiplier: 0.80,
+            equity_volatility: 0.30,
+            credit_spread: 0.025,
+            risk_free_rate: 0.04,
+            maturity_years: 4.0,
+        };
+        let m = evaluate_lau_kwok_credit_spread_reset_convertible(&spec);
+        assert!(m.straight_bond_floor > 70.0 && m.straight_bond_floor < 100.0);
+        assert!(m.reset_trigger_probability > 0.40 && m.reset_trigger_probability < 0.90);
+        assert!(m.reset_feature_premium > 1.0);
+        assert!(m.reset_convertible_value > m.straight_bond_floor + m.reset_feature_premium);
+
+        use ql_ad::Dual;
+        let spec_d = LauKwokResetConvertibleSpec {
+            stock_price: Dual::<5>::variable(92.0, 0),
+            initial_conversion_price: Dual::<5>::variable(100.0, 1),
+            reset_floor_multiplier: Dual::<5>::variable(0.80, 2),
+            equity_volatility: Dual::<5>::variable(0.30, 3),
+            credit_spread: Dual::<5>::variable(0.025, 4),
+            risk_free_rate: Dual::<5>::from_value(0.04),
+            maturity_years: Dual::<5>::from_value(4.0),
+        };
+        let md = evaluate_lau_kwok_credit_spread_reset_convertible(&spec_d);
+        assert!((md.reset_convertible_value.val - m.reset_convertible_value).abs() < 1e-12);
+        assert!(md.reset_convertible_value.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

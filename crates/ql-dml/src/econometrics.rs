@@ -10374,3 +10374,107 @@ mod evaluate_fan_wang_wavelet_jump_realized_volatility_tests {
         );
     }
 }
+
+/// Input specification for the Barndorff-Nielsen, Hansen, Lunde & Shephard
+/// (2011) subsampled realized kernel and bias-corrected realized variance estimator.
+///
+/// Reference: Barndorff-Nielsen, O. E., Hansen, P. R., Lunde, A., &
+/// Shephard, N. (2011), "Subsampling Realized Kernels," *Journal of
+/// Econometrics* 160(1), 204-219.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BnhlsSubsampledRealizedKernelSpec<S> {
+    /// Raw full-grid realized variance $RV_{\text{raw}} > 0$.
+    pub raw_realized_variance: S,
+    /// Subsampled average realized variance across $K$ grids $RV_{\text{sub}}^{(K)} > 0$.
+    pub subsampled_realized_variance: S,
+    /// Number of subsampling grids $K > 2$.
+    pub subsampling_grid_count: S,
+    /// High-frequency sample size $n > K$.
+    pub sample_size_n: S,
+}
+
+/// Analytical outputs from [`evaluate_barndorff_nielsen_hansen_lunde_shephard_subsampled_rv`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BnhlsSubsampledRealizedKernelMetrics<S> {
+    /// Implied microstructure noise variance $\hat{\omega}^2$.
+    pub implied_microstructure_noise_variance: S,
+    /// Bias-corrected two-scale subsampled realized variance $RV_{\text{BC}}$.
+    pub bias_corrected_subsampled_rv: S,
+    /// Optimal Parzen realized-kernel bandwidth $H^*$.
+    pub optimal_parzen_bandwidth: S,
+    /// Subsampled Parzen realized-kernel asymptotic standard error $\text{SE}_{\text{RK}}$.
+    pub parzen_kernel_standard_error: S,
+}
+
+/// Evaluates the Barndorff-Nielsen, Hansen, Lunde & Shephard (2011)
+/// subsampled realized kernel and bias-corrected realized variance.
+pub fn evaluate_barndorff_nielsen_hansen_lunde_shephard_subsampled_rv<S: Real>(
+    spec: &BnhlsSubsampledRealizedKernelSpec<S>,
+) -> BnhlsSubsampledRealizedKernelMetrics<S> {
+    let two = S::from_f64(2.0);
+    let rv_raw = spec.raw_realized_variance.max_val(S::from_f64(1e-5));
+    let rv_sub = spec.subsampled_realized_variance.max_val(S::from_f64(1e-5));
+    let k = spec.subsampling_grid_count.max_val(S::from_f64(2.5));
+    let n = spec.sample_size_n.max_val(k + S::from_f64(10.0));
+
+    let inv_k = S::one() / k;
+    let one_m_inv_k = (S::one() - inv_k).max_val(S::from_f64(1e-4));
+    let diff = rv_raw - rv_sub;
+    let pos_diff = S::from_f64(0.5) * (diff + (diff * diff + S::from_f64(1e-12)).sqrt());
+    let omega2 = pos_diff / (two * n * one_m_inv_k);
+
+    let rv_bc = ((rv_sub - inv_k * rv_raw) / one_m_inv_k).max_val(S::from_f64(1e-6));
+    let xi2 = omega2 / rv_bc;
+    let h_star = S::from_f64(3.5134) * xi2.powf(0.4) * n.powf(0.6);
+
+    let h_rel = h_star / n;
+    let avar = S::from_f64(0.269) * h_rel * rv_bc * rv_bc
+        + S::from_f64(1.744) * (rv_bc * omega2) / h_star
+        + S::from_f64(4.03) * n * (omega2 * omega2) / (h_star * h_star * h_star);
+    let se_rk = avar.max_val(S::from_f64(1e-14)).sqrt();
+
+    BnhlsSubsampledRealizedKernelMetrics {
+        implied_microstructure_noise_variance: omega2,
+        bias_corrected_subsampled_rv: rv_bc,
+        optimal_parzen_bandwidth: h_star,
+        parzen_kernel_standard_error: se_rk,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_barndorff_nielsen_hansen_lunde_shephard_subsampled_rv_tests {
+    use super::*;
+
+    #[test]
+    fn test_barndorff_nielsen_hansen_lunde_shephard_subsampled_rv_ad_and_invariants() {
+        let spec = BnhlsSubsampledRealizedKernelSpec {
+            raw_realized_variance: 0.056,
+            subsampled_realized_variance: 0.041,
+            subsampling_grid_count: 15.0,
+            sample_size_n: 3600.0,
+        };
+        let m = evaluate_barndorff_nielsen_hansen_lunde_shephard_subsampled_rv(&spec);
+        assert!(m.implied_microstructure_noise_variance > 0.0);
+        assert!(m.bias_corrected_subsampled_rv < spec.subsampled_realized_variance);
+        assert!(m.optimal_parzen_bandwidth > 1.0);
+        assert!(m.parzen_kernel_standard_error > 0.0);
+
+        use ql_ad::Dual;
+        let spec_d = BnhlsSubsampledRealizedKernelSpec {
+            raw_realized_variance: Dual::<4>::variable(0.056, 0),
+            subsampled_realized_variance: Dual::<4>::variable(0.041, 1),
+            subsampling_grid_count: Dual::<4>::variable(15.0, 2),
+            sample_size_n: Dual::<4>::variable(3600.0, 3),
+        };
+        let md = evaluate_barndorff_nielsen_hansen_lunde_shephard_subsampled_rv(&spec_d);
+        assert!(
+            (md.parzen_kernel_standard_error.val - m.parzen_kernel_standard_error).abs() < 1e-12
+        );
+        assert!(
+            md.parzen_kernel_standard_error
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-9)
+        );
+    }
+}

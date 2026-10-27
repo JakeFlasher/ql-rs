@@ -10622,3 +10622,117 @@ mod evaluate_menzly_santos_veronesi_cash_flow_share_predictability_sdf_tests {
         );
     }
 }
+
+/// Input configuration for the Boldrin, Christiano & Fisher (2001) two-sector
+/// production asset-pricing model with internal habit persistence and limited
+/// intersectoral factor mobility.
+///
+/// Reference: Boldrin, M., Christiano, L. J., & Fisher, J. D. M. (2001),
+/// "Habit Persistence, Asset Returns, and the Business Cycle," *American
+/// Economic Review* 91(1), 149-166.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoldrinChristianoFisherHabitConfig<S> {
+    /// Internal habit persistence parameter $b \in (0, 0.95)$.
+    pub habit_persistence_b: S,
+    /// Intersectoral capital/labor immobility parameter $\xi_{\text{mob}} > 0$.
+    pub intersectoral_immobility: S,
+    /// Aggregate productivity shock volatility $\sigma_z > 0$.
+    pub productivity_shock_volatility: S,
+    /// Steady-state consumption growth rate $g_c$.
+    pub consumption_growth_rate: S,
+    /// Subjective time discount factor $\beta \in (0.90, 0.999)$.
+    pub time_discount_factor: S,
+}
+
+/// Analytical report from [`evaluate_boldrin_christiano_fisher_habit_multisector_production_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoldrinChristianoFisherHabitReport<S> {
+    /// Effective local curvature of internal habit marginal utility $\gamma_{\text{eff}}$.
+    pub effective_habit_curvature: S,
+    /// Volatility of relative capital price (Tobin's $q$) $\sigma_q$.
+    pub tobin_q_volatility: S,
+    /// Equilibrium real risk-free rate $r_f$ (in bps).
+    pub equilibrium_risk_free_rate_bps: S,
+    /// Equilibrium two-sector production equity risk premium (in bps).
+    pub production_equity_risk_premium_bps: S,
+}
+
+/// Evaluates the Boldrin, Christiano & Fisher (2001) two-sector habit-persistence
+/// production SDF, Tobin's $q$ volatility, and equity risk premium.
+pub fn evaluate_boldrin_christiano_fisher_habit_multisector_production_sdf<S: Real>(
+    cfg: &BoldrinChristianoFisherHabitConfig<S>,
+) -> BoldrinChristianoFisherHabitReport<S> {
+    let half = S::from_f64(0.5);
+    let bps = S::from_f64(10000.0);
+    let b = cfg
+        .habit_persistence_b
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.92));
+    let xi = cfg.intersectoral_immobility.max_val(S::from_f64(0.05));
+    let sig_z = cfg.productivity_shock_volatility.max_val(S::from_f64(1e-4));
+    let gc = cfg.consumption_growth_rate;
+    let beta = cfg
+        .time_discount_factor
+        .max_val(S::from_f64(0.90))
+        .min_val(S::from_f64(0.999));
+
+    let b_disc = b * (-gc).exp();
+    let surplus = (S::one() - b_disc).max_val(S::from_f64(0.04));
+    let gamma_eff = (S::one() + beta * b_disc * b_disc) / surplus;
+
+    let sig_c = sig_z / (S::one() + half * xi);
+    let sig_q = (xi / (S::one() + xi)) * sig_z;
+    let sig_m = gamma_eff * sig_c;
+
+    let rf = -beta.ln() + gamma_eff * gc - half * sig_m * sig_m;
+    let leverage = S::from_f64(1.65);
+    let erp = sig_m * (sig_c + sig_q) * leverage;
+
+    BoldrinChristianoFisherHabitReport {
+        effective_habit_curvature: gamma_eff,
+        tobin_q_volatility: sig_q,
+        equilibrium_risk_free_rate_bps: rf * bps,
+        production_equity_risk_premium_bps: erp * bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_boldrin_christiano_fisher_habit_multisector_production_sdf_tests {
+    use super::*;
+
+    #[test]
+    fn test_boldrin_christiano_fisher_habit_multisector_production_sdf_ad_and_invariants() {
+        let cfg = BoldrinChristianoFisherHabitConfig {
+            habit_persistence_b: 0.78,
+            intersectoral_immobility: 1.40,
+            productivity_shock_volatility: 0.032,
+            consumption_growth_rate: 0.018,
+            time_discount_factor: 0.985,
+        };
+        let r = evaluate_boldrin_christiano_fisher_habit_multisector_production_sdf(&cfg);
+        assert!(r.effective_habit_curvature > 5.0);
+        assert!(r.tobin_q_volatility > 0.015);
+        assert!(r.production_equity_risk_premium_bps > 50.0);
+
+        use ql_ad::Dual;
+        let cfg_d = BoldrinChristianoFisherHabitConfig {
+            habit_persistence_b: Dual::<5>::variable(0.78, 0),
+            intersectoral_immobility: Dual::<5>::variable(1.40, 1),
+            productivity_shock_volatility: Dual::<5>::variable(0.032, 2),
+            consumption_growth_rate: Dual::<5>::variable(0.018, 3),
+            time_discount_factor: Dual::<5>::variable(0.985, 4),
+        };
+        let rd = evaluate_boldrin_christiano_fisher_habit_multisector_production_sdf(&cfg_d);
+        assert!(
+            (rd.production_equity_risk_premium_bps.val - r.production_equity_risk_premium_bps)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            rd.production_equity_risk_premium_bps
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}
