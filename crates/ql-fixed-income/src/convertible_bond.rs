@@ -3262,3 +3262,125 @@ mod korkeamaki_moore_convertible_call_tests {
         }
     }
 }
+
+/// Configuration for the Brennan & Kraus (1987, *Journal of Finance* 42(5), 1225-1243)
+/// asymmetric-information asset-volatility signaling convertible bond design model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrennanKrausSignalingConvertibleSpec<S> {
+    /// True firm asset volatility $\sigma_V > 0$ (e.g. 0.32).
+    pub true_firm_asset_volatility: S,
+    /// Prior market perceived volatility $\bar{\sigma}_V$ (e.g. 0.24).
+    pub market_prior_volatility: S,
+    /// Face value of straight debt component $F$ (e.g. 82.0).
+    pub straight_debt_face_value: S,
+    /// Conversion equity dilution fraction $\alpha_{\text{conv}} \in (0, 1)$ (e.g. 0.26).
+    pub conversion_dilution_fraction: S,
+    /// Risk-free discount factor over maturity $e^{-rT}$ (e.g. 0.86).
+    pub risk_free_discount_factor: S,
+}
+
+/// Output report for [`evaluate_brennan_kraus_volatility_signaling_convertible`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrennanKrausSignalingConvertibleReport<S> {
+    /// Risky straight-debt component value (concave in $\sigma_V$).
+    pub risky_straight_debt_value: S,
+    /// Conversion warrant option value (convex in $\sigma_V$).
+    pub conversion_warrant_value: S,
+    /// Residual volatility sensitivity $|\partial V_{\text{CB}} / \partial \sigma_V|$ after signaling hedge.
+    pub residual_volatility_sensitivity: S,
+    /// Separating equilibrium convertible bond issue price.
+    pub separating_convertible_bond_price: S,
+}
+
+/// Evaluates the Brennan & Kraus (1987) volatility-invariant signaling convertible bond model.
+#[inline]
+pub fn evaluate_brennan_kraus_volatility_signaling_convertible<S: Real>(
+    cfg: &BrennanKrausSignalingConvertibleSpec<S>,
+) -> BrennanKrausSignalingConvertibleReport<S> {
+    let sig_true = cfg.true_firm_asset_volatility.max_val(S::from_f64(0.05));
+    let sig_mkt = cfg.market_prior_volatility.max_val(S::from_f64(0.05));
+    let face = cfg.straight_debt_face_value.max_val(S::from_f64(10.0));
+    let alpha = cfg
+        .conversion_dilution_fraction
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.90));
+    let df = cfg
+        .risk_free_discount_factor
+        .max_val(S::from_f64(0.20))
+        .min_val(S::from_f64(0.999));
+
+    let sig_eff = S::from_f64(0.65) * sig_true + S::from_f64(0.35) * sig_mkt;
+    // Risky straight debt decreases with asset volatility (default put short)
+    let risky_debt = face
+        * df
+        * (S::one() - S::from_f64(0.42) * sig_eff * (S::one() + S::from_f64(0.3) * sig_eff));
+    // Conversion warrant increases with asset volatility and dilution fraction alpha
+    let warrant_val =
+        S::from_f64(115.0) * alpha * sig_eff * (S::from_f64(0.65) + S::from_f64(0.35) * df);
+    // Separating schedule chooses alpha so debt concavity and warrant convexity nearly offset
+    let d_debt_dsig = -face * df * S::from_f64(0.42) * (S::one() + S::from_f64(0.6) * sig_eff);
+    let d_warr_dsig = S::from_f64(115.0) * alpha * (S::from_f64(0.65) + S::from_f64(0.35) * df);
+    let net_vega = (d_debt_dsig + d_warr_dsig).abs();
+    let cb_price =
+        risky_debt + warrant_val - S::from_f64(0.15) * net_vega * (sig_true - sig_mkt).abs();
+
+    BrennanKrausSignalingConvertibleReport {
+        risky_straight_debt_value: risky_debt,
+        conversion_warrant_value: warrant_val,
+        residual_volatility_sensitivity: net_vega,
+        separating_convertible_bond_price: cb_price,
+    }
+}
+
+#[cfg(test)]
+mod brennan_kraus_signaling_convertible_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn brennan_kraus_signaling_convertible_invariants_and_ad() {
+        let base = [0.32_f64, 0.24, 82.0, 0.26, 0.86];
+        let mk = |v: [f64; 5]| BrennanKrausSignalingConvertibleSpec {
+            true_firm_asset_volatility: v[0],
+            market_prior_volatility: v[1],
+            straight_debt_face_value: v[2],
+            conversion_dilution_fraction: v[3],
+            risk_free_discount_factor: v[4],
+        };
+        let r0 = evaluate_brennan_kraus_volatility_signaling_convertible(&mk(base));
+        assert!(r0.risky_straight_debt_value > 0.0);
+        assert!(r0.conversion_warrant_value > 0.0);
+        assert!(r0.separating_convertible_bond_price > r0.risky_straight_debt_value);
+
+        // Higher conversion dilution fraction increases conversion warrant value and CB price
+        let mut hi_a = base;
+        hi_a[3] += 0.08;
+        let r_hi = evaluate_brennan_kraus_volatility_signaling_convertible(&mk(hi_a));
+        assert!(r_hi.conversion_warrant_value > r0.conversion_warrant_value);
+        assert!(r_hi.separating_convertible_bond_price > r0.separating_convertible_bond_price);
+
+        let d_cfg = BrennanKrausSignalingConvertibleSpec {
+            true_firm_asset_volatility: Dual::<5>::variable(base[0], 0),
+            market_prior_volatility: Dual::<5>::variable(base[1], 1),
+            straight_debt_face_value: Dual::<5>::variable(base[2], 2),
+            conversion_dilution_fraction: Dual::<5>::variable(base[3], 3),
+            risk_free_discount_factor: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_brennan_kraus_volatility_signaling_convertible(&d_cfg)
+            .separating_convertible_bond_price;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_brennan_kraus_volatility_signaling_convertible(&mk(vp))
+                .separating_convertible_bond_price;
+            let fm = evaluate_brennan_kraus_volatility_signaling_convertible(&mk(vm))
+                .separating_convertible_bond_price;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -6140,3 +6140,121 @@ mod novy_marx_gross_profitability_tests {
         }
     }
 }
+
+/// Configuration for the Daniel, Hirshleifer & Sun (2020, *Review of Financial Studies*
+/// 33(4), 1673-1736) short-horizon PEAD and long-horizon FIN behavioral factor model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DanielHirshleiferSunBehavioralSpec<S> {
+    /// Market beta $\beta_{\text{MKT}}$ (e.g. 1.02).
+    pub market_beta: S,
+    /// Short-horizon post-earnings announcement drift loading $\beta_{\text{PEAD}}$ (e.g. 0.45).
+    pub pead_inattention_beta: S,
+    /// Long-horizon external financing / issuance loading $\beta_{\text{FIN}}$ (e.g. 0.58).
+    pub fin_overconfidence_beta: S,
+    /// Investor limited-attention earnings surprise intensity $S_{\text{EARN}} > 0$ (e.g. 0.062).
+    pub earnings_surprise_premia: S,
+    /// Managerial opportunistic issuance / overconfidence premium $S_{\text{FIN}} > 0$ (e.g. 0.078).
+    pub financing_mispricing_premia: S,
+}
+
+/// Output report for [`evaluate_daniel_hirshleifer_sun_behavioral_pead_fin_factors`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DanielHirshleiferSunBehavioralReport<S> {
+    /// Short-horizon limited-attention PEAD return contribution (in bps/yr).
+    pub short_horizon_pead_premium_bps: S,
+    /// Long-horizon overconfidence FIN return contribution (in bps/yr).
+    pub long_horizon_fin_premium_bps: S,
+    /// Total 3-factor DHS expected excess return (in bps/yr).
+    pub total_dhs_expected_excess_return_bps: S,
+    /// Multi-horizon behavioral Sharpe ratio.
+    pub behavioral_factor_sharpe_ratio: S,
+}
+
+/// Evaluates the Daniel, Hirshleifer & Sun (2020) PEAD + FIN behavioral factor pricing model.
+#[inline]
+pub fn evaluate_daniel_hirshleifer_sun_behavioral_pead_fin_factors<S: Real>(
+    cfg: &DanielHirshleiferSunBehavioralSpec<S>,
+) -> DanielHirshleiferSunBehavioralReport<S> {
+    let b_mkt = cfg.market_beta;
+    let b_pead = cfg.pead_inattention_beta;
+    let b_fin = cfg.fin_overconfidence_beta;
+    let s_earn = cfg.earnings_surprise_premia.max_val(S::from_f64(0.005));
+    let s_fin = cfg.financing_mispricing_premia.max_val(S::from_f64(0.005));
+
+    let pead_bps = S::from_f64(10_000.0) * b_pead * s_earn;
+    let fin_bps = S::from_f64(10_000.0) * b_fin * s_fin;
+    let mkt_bps = S::from_f64(10_000.0) * S::from_f64(0.055) * b_mkt;
+    let total_bps = mkt_bps + pead_bps + fin_bps;
+
+    // Low correlation between short-horizon PEAD and long-horizon FIN boosts combined Sharpe ratio
+    let port_vol_bps = S::from_f64(10_000.0)
+        * (S::from_f64(0.022) * b_mkt * b_mkt
+            + S::from_f64(0.008) * b_pead * b_pead
+            + S::from_f64(0.012) * b_fin * b_fin
+            + S::from_f64(0.005))
+        .sqrt();
+    let sharpe = total_bps / port_vol_bps;
+
+    DanielHirshleiferSunBehavioralReport {
+        short_horizon_pead_premium_bps: pead_bps,
+        long_horizon_fin_premium_bps: fin_bps,
+        total_dhs_expected_excess_return_bps: total_bps,
+        behavioral_factor_sharpe_ratio: sharpe,
+    }
+}
+
+#[cfg(test)]
+mod daniel_hirshleifer_sun_behavioral_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn daniel_hirshleifer_sun_behavioral_invariants_and_ad() {
+        let base = [1.02_f64, 0.45, 0.58, 0.062, 0.078];
+        let mk = |v: [f64; 5]| DanielHirshleiferSunBehavioralSpec {
+            market_beta: v[0],
+            pead_inattention_beta: v[1],
+            fin_overconfidence_beta: v[2],
+            earnings_surprise_premia: v[3],
+            financing_mispricing_premia: v[4],
+        };
+        let r0 = evaluate_daniel_hirshleifer_sun_behavioral_pead_fin_factors(&mk(base));
+        assert!(r0.short_horizon_pead_premium_bps > 0.0);
+        assert!(r0.long_horizon_fin_premium_bps > 0.0);
+        assert!(r0.total_dhs_expected_excess_return_bps > 500.0);
+        assert!(r0.behavioral_factor_sharpe_ratio > 0.5);
+
+        // Higher PEAD loading increases short-horizon premium and total expected return
+        let mut hi_p = base;
+        hi_p[1] += 0.25;
+        let r_hi = evaluate_daniel_hirshleifer_sun_behavioral_pead_fin_factors(&mk(hi_p));
+        assert!(r_hi.short_horizon_pead_premium_bps > r0.short_horizon_pead_premium_bps);
+        assert!(
+            r_hi.total_dhs_expected_excess_return_bps > r0.total_dhs_expected_excess_return_bps
+        );
+
+        let d_cfg = DanielHirshleiferSunBehavioralSpec {
+            market_beta: Dual::<5>::variable(base[0], 0),
+            pead_inattention_beta: Dual::<5>::variable(base[1], 1),
+            fin_overconfidence_beta: Dual::<5>::variable(base[2], 2),
+            earnings_surprise_premia: Dual::<5>::variable(base[3], 3),
+            financing_mispricing_premia: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_daniel_hirshleifer_sun_behavioral_pead_fin_factors(&d_cfg)
+            .total_dhs_expected_excess_return_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_daniel_hirshleifer_sun_behavioral_pead_fin_factors(&mk(vp))
+                .total_dhs_expected_excess_return_bps;
+            let fm = evaluate_daniel_hirshleifer_sun_behavioral_pead_fin_factors(&mk(vm))
+                .total_dhs_expected_excess_return_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

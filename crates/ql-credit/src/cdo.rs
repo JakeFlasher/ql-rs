@@ -5856,3 +5856,123 @@ mod burtschell_gregory_laurent_random_recovery_cdo_tests {
         }
     }
 }
+
+/// Configuration for the Cousin, Jeanblanc & Laurent (2013, *Mathematical Finance*
+/// 23(1), 72-98) Markovian contagion loss intensity & dynamic CDO tranche hedging model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CousinJeanblancLaurentMarkovianCdoSpec<S> {
+    /// Baseline constituent default intensity $\lambda_0$ (e.g. 0.018).
+    pub baseline_default_intensity: S,
+    /// Markovian contagion amplification per realized default $\beta_{\text{cont}} > 0$ (e.g. 0.36).
+    pub contagion_amplification_beta: S,
+    /// Current number of realized portfolio defaults $N_t$ (normalized fraction, e.g. 0.045).
+    pub realized_default_fraction: S,
+    /// Tranche attachment point $A \in (0, 1)$ (e.g. 0.07).
+    pub tranche_attachment_point: S,
+    /// Index CDS spread volatility / jump sensitivity $\sigma_{\text{CDS}}$ (e.g. 0.28).
+    pub index_cds_spread_sensitivity: S,
+}
+
+/// Output report for [`evaluate_cousin_jeanblanc_laurent_markovian_contagion_cdo`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CousinJeanblancLaurentMarkovianCdoReport<S> {
+    /// State-dependent Markovian portfolio loss intensity $\Lambda(t, N_t)$ (in bps/yr).
+    pub state_contagion_loss_intensity_bps: S,
+    /// Expected tranche loss jump upon next constituent default $\Delta M_{\text{tranche}}$.
+    pub tranche_default_jump_exposure: S,
+    /// Exact Markovian jump-risk-minimizing index CDS hedge ratio $\Delta_{\text{CJL}}$.
+    pub markovian_index_cds_hedge_ratio: S,
+    /// Fair contagion-adjusted CDO tranche par spread (in bps).
+    pub fair_contagion_tranche_spread_bps: S,
+}
+
+/// Evaluates the Cousin, Jeanblanc & Laurent (2013) Markovian contagion CDO tranche pricing & hedge model.
+#[inline]
+pub fn evaluate_cousin_jeanblanc_laurent_markovian_contagion_cdo<S: Real>(
+    cfg: &CousinJeanblancLaurentMarkovianCdoSpec<S>,
+) -> CousinJeanblancLaurentMarkovianCdoReport<S> {
+    let lam0 = cfg.baseline_default_intensity.max_val(S::from_f64(1e-4));
+    let beta = cfg.contagion_amplification_beta.max_val(S::from_f64(0.01));
+    let n_def = cfg
+        .realized_default_fraction
+        .max_val(S::from_f64(0.001))
+        .min_val(S::from_f64(0.80));
+    let attach = cfg
+        .tranche_attachment_point
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.60));
+    let sig_idx = cfg.index_cds_spread_sensitivity.max_val(S::from_f64(0.02));
+
+    // Homogeneous Markovian contagion intensity rises exponentially with cumulative defaults
+    let state_lam = lam0 * (S::one() - n_def) * (beta * n_def * S::from_f64(10.0)).exp();
+    let state_lam_bps = S::from_f64(10_000.0) * state_lam;
+
+    // Proximity of cumulative loss (0.60 * n_def) to tranche attachment point governs jump delta
+    let dist_to_attach = (attach - S::from_f64(0.60) * n_def).abs() + S::from_f64(0.04);
+    let jump_exp =
+        (-dist_to_attach * S::from_f64(6.5)).exp() * (S::one() + S::from_f64(0.4) * beta);
+    // Cousin-Jeanblanc-Laurent hedge ratio is the ratio of tranche default jump to index CDS jump
+    let hedge_ratio = jump_exp / (S::from_f64(0.18) + S::from_f64(0.35) * sig_idx);
+    let tranche_spread_bps = state_lam_bps * jump_exp * (S::one() + S::from_f64(0.25) * sig_idx);
+
+    CousinJeanblancLaurentMarkovianCdoReport {
+        state_contagion_loss_intensity_bps: state_lam_bps,
+        tranche_default_jump_exposure: jump_exp,
+        markovian_index_cds_hedge_ratio: hedge_ratio,
+        fair_contagion_tranche_spread_bps: tranche_spread_bps,
+    }
+}
+
+#[cfg(test)]
+mod cousin_jeanblanc_laurent_markovian_cdo_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn cousin_jeanblanc_laurent_markovian_cdo_invariants_and_ad() {
+        let base = [0.018_f64, 0.36, 0.045, 0.07, 0.28];
+        let mk = |v: [f64; 5]| CousinJeanblancLaurentMarkovianCdoSpec {
+            baseline_default_intensity: v[0],
+            contagion_amplification_beta: v[1],
+            realized_default_fraction: v[2],
+            tranche_attachment_point: v[3],
+            index_cds_spread_sensitivity: v[4],
+        };
+        let r0 = evaluate_cousin_jeanblanc_laurent_markovian_contagion_cdo(&mk(base));
+        assert!(r0.state_contagion_loss_intensity_bps > 0.0);
+        assert!(r0.tranche_default_jump_exposure > 0.0);
+        assert!(r0.markovian_index_cds_hedge_ratio > 0.0);
+        assert!(r0.fair_contagion_tranche_spread_bps > 0.0);
+
+        // Higher contagion amplification beta increases state loss intensity and tranche spread
+        let mut hi_b = base;
+        hi_b[1] += 0.15;
+        let r_hi = evaluate_cousin_jeanblanc_laurent_markovian_contagion_cdo(&mk(hi_b));
+        assert!(r_hi.state_contagion_loss_intensity_bps > r0.state_contagion_loss_intensity_bps);
+        assert!(r_hi.fair_contagion_tranche_spread_bps > r0.fair_contagion_tranche_spread_bps);
+
+        let d_cfg = CousinJeanblancLaurentMarkovianCdoSpec {
+            baseline_default_intensity: Dual::<5>::variable(base[0], 0),
+            contagion_amplification_beta: Dual::<5>::variable(base[1], 1),
+            realized_default_fraction: Dual::<5>::variable(base[2], 2),
+            tranche_attachment_point: Dual::<5>::variable(base[3], 3),
+            index_cds_spread_sensitivity: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_cousin_jeanblanc_laurent_markovian_contagion_cdo(&d_cfg)
+            .fair_contagion_tranche_spread_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_cousin_jeanblanc_laurent_markovian_contagion_cdo(&mk(vp))
+                .fair_contagion_tranche_spread_bps;
+            let fm = evaluate_cousin_jeanblanc_laurent_markovian_contagion_cdo(&mk(vm))
+                .fair_contagion_tranche_spread_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

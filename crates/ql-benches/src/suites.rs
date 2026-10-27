@@ -3541,6 +3541,7 @@ pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
         benchmark_diebold_rudebusch_aruoba_macro_yield_kau_keenan_muller_epperson_mortgage_augustin_sovereign_cds_slope_foresi_wu_crashophobia_smirk_rosen_saunders_copula_wwr_cva_casassus_liu_tang_commodity_network_mancini_ranaldo_wrampelmeyer_fx_liquidity_kruse_noegel_forward_heston_cliquet_brodie_daubechies_de_mol_sparse_markowitz_zymler_kuhn_rustem_worst_case_var_boudt_croux_laurent_outlyingness_cov_garlappi_song_capital_utilization_sdf(scale),
         benchmark_schrimpf_sushko_rfr_credit_spread_acharya_carpenter_hostile_call_bond_burtschell_gregory_laurent_random_recovery_cdo_filipovic_gourier_mancini_quadratic_varswap_kenyon_stamm_double_collateral_xva_chiarella_kang_nikitopoulos_hump_oil_vol_ranaldo_soderlind_safe_haven_fx_sepp_double_exponential_jump_barrier_novy_marx_gross_profitability_rosu_dynamic_waiting_cost_lob_mancini_reno_threshold_jump_drift_kogan_papanikolaou_seru_stoffman_patent_sdf(scale),
         benchmark_joslin_le_singleton_macro_canonical_yield_downing_stanton_wallace_two_factor_mbs_junge_trolle_cds_liquidity_beta_carr_wu_near_term_implied_vol_brigo_liu_pallavicini_sloth_funding_bsde_carmona_coulon_structural_electricity_stack_menkhoff_sarno_schmeling_schrimpf_fx_momentum_bergomi_forward_skew_cliquet_frahm_memmel_dominating_min_variance_embrechts_puccetti_ruschendorf_rearrangement_var_hautsch_kyj_oomen_regularized_cov_kung_schmid_endogenous_rd_lrr_sdf(scale),
+        benchmark_corradin_maddaloni_special_repo_scarcity_brennan_kraus_volatility_signaling_convertible_cousin_jeanblanc_laurent_markovian_contagion_cdo_kallsen_muhle_karbe_voss_affine_variance_option_morini_prampolini_risky_funding_dva_liquidity_bessembinder_chan_macro_hedging_futures_premium_itskhoki_mukhin_financial_shock_fx_disconnect_gobet_menozzi_stopped_diffusion_boundary_shift_daniel_hirshleifer_sun_behavioral_pead_fin_factors_goettler_parlour_rajan_dynamic_limit_order_market_fan_liao_mincheva_poet_threshold_factor_cov_lustig_van_nieuwerburgh_housing_collateral_sdf(scale),
     ]
 }
 
@@ -20610,6 +20611,194 @@ pub fn benchmark_joslin_le_singleton_macro_canonical_yield_downing_stanton_walla
     run_comparison(
         "105_joslin_le_singleton_macro_canonical_yield_downing_stanton_wallace_two_factor_mbs_junge_trolle_cds_liquidity_beta_carr_wu_near_term_implied_vol_brigo_liu_pallavicini_sloth_funding_bsde_carmona_coulon_structural_electricity_stack_menkhoff_sarno_schmeling_schrimpf_fx_momentum_bergomi_forward_skew_cliquet_frahm_memmel_dominating_min_variance_embrechts_puccetti_ruschendorf_rearrangement_var_hautsch_kyj_oomen_regularized_cov_kung_schmid_endogenous_rd_lrr_sdf",
         "JLS-Macro-Canonical-Yield / DSW-Two-Factor-MBS-OAS / Junge-Trolle-CDS-Liquidity-Beta / Carr-Wu-Near-Term-IV-Surface / BLPS-Nonlinear-Funding-BSDE-XVA / Carmona-Coulon-Merit-Order-Power / MSSS-FX-Momentum-Limits / Bergomi-Forward-Skew-Cliquet / Frahm-Memmel-Stein-MinVar / EPR-Rearrangement-VaR-Bound / HKO-Blocking-Regularized-Cov / Kung-Schmid-Endogenous-RD-SDF AD",
+        cfg,
+        1e-3,
+        baseline,
+        sota,
+    )
+}
+
+/// Suite 106 workload evaluating all 12 domain models over generic `T: Real`.
+#[inline]
+pub fn suite106_workloads<T: Real>(x: [T; 4]) -> T {
+    let x0 = x[0];
+    let x1 = x[1];
+    let x2 = x[2];
+    let x3 = x[3];
+
+    let cm = ql_curves::evaluate_corradin_maddaloni_special_repo_scarcity_basis(
+        &ql_curves::CorradinMaddaloniSpecialRepoSpec {
+            general_collateral_repo_rate_bps: T::from_f64(340.0) + T::from_f64(25.0) * x0,
+            central_bank_qe_holding_share: T::from_f64(0.34) + T::from_f64(0.04) * x1,
+            dealer_short_covering_intensity: T::from_f64(0.28) + T::from_f64(0.03) * x2,
+            fail_to_deliver_penalty_bps: T::from_f64(250.0) + T::from_f64(20.0) * x3,
+            securities_lending_fee_cap_bps: T::from_f64(85.0) + T::from_f64(8.0) * x0,
+        },
+    );
+
+    let bk = ql_fixed_income::evaluate_brennan_kraus_volatility_signaling_convertible(
+        &ql_fixed_income::BrennanKrausSignalingConvertibleSpec {
+            true_firm_asset_volatility: T::from_f64(0.32) + T::from_f64(0.03) * x0,
+            market_prior_volatility: T::from_f64(0.24) + T::from_f64(0.025) * x1,
+            straight_debt_face_value: T::from_f64(82.0) + T::from_f64(5.0) * x2,
+            conversion_dilution_fraction: T::from_f64(0.26) + T::from_f64(0.03) * x3,
+            risk_free_discount_factor: T::from_f64(0.86) + T::from_f64(0.02) * x0,
+        },
+    );
+
+    let cjl = ql_credit::evaluate_cousin_jeanblanc_laurent_markovian_contagion_cdo(
+        &ql_credit::CousinJeanblancLaurentMarkovianCdoSpec {
+            baseline_default_intensity: T::from_f64(0.018) + T::from_f64(0.002) * x0,
+            contagion_amplification_beta: T::from_f64(0.36) + T::from_f64(0.04) * x1,
+            realized_default_fraction: T::from_f64(0.045) + T::from_f64(0.005) * x2,
+            tranche_attachment_point: T::from_f64(0.07) + T::from_f64(0.008) * x3,
+            index_cds_spread_sensitivity: T::from_f64(0.28) + T::from_f64(0.03) * x0,
+        },
+    );
+
+    let kmkv = ql_vol::evaluate_kallsen_muhle_karbe_voss_affine_variance_option(
+        &ql_vol::KallsenMuhleKarbeVossVarianceOptionSpec {
+            initial_instantaneous_variance: T::from_f64(0.042) + T::from_f64(0.005) * x0,
+            long_run_mean_variance: T::from_f64(0.048) + T::from_f64(0.005) * x1,
+            vol_of_variance_eta: T::from_f64(0.44) + T::from_f64(0.04) * x2,
+            jump_quartic_cumulant_k4: T::from_f64(0.0035) + T::from_f64(0.0004) * x3,
+            variance_option_strike: T::from_f64(0.044) + T::from_f64(0.003) * x0,
+        },
+    );
+
+    let mp = ql_xva::evaluate_morini_prampolini_risky_funding_dva_liquidity(
+        &ql_xva::MoriniPrampoliniRiskyFundingSpec {
+            positive_asset_exposure: T::from_f64(0.058) + T::from_f64(0.006) * x0,
+            negative_liability_exposure: T::from_f64(0.046) + T::from_f64(0.005) * x1,
+            bank_default_intensity_bps: T::from_f64(95.0) + T::from_f64(10.0) * x2,
+            bank_funding_liquidity_basis_bps: T::from_f64(38.0) + T::from_f64(4.0) * x3,
+            bank_recovery_rate: T::from_f64(0.40) + T::from_f64(0.04) * x0,
+        },
+    );
+
+    let bc = ql_commodities::evaluate_bessembinder_chan_macro_hedging_futures_premium(
+        &ql_commodities::BessembinderChanFuturesPremiumSpec {
+            treasury_bill_yield: T::from_f64(0.042) + T::from_f64(0.004) * x0,
+            junk_bond_default_spread: T::from_f64(0.018) + T::from_f64(0.002) * x1,
+            aggregate_dividend_yield: T::from_f64(0.026) + T::from_f64(0.003) * x2,
+            commercial_net_short_hedging: T::from_f64(0.24) + T::from_f64(0.03) * x3,
+            macro_default_spread_beta: T::from_f64(1.35) + T::from_f64(0.12) * x0,
+        },
+    );
+
+    let im = ql_fx::evaluate_itskhoki_mukhin_financial_shock_fx_disconnect(
+        &ql_fx::ItskhokiMukhinFxDisconnectSpec {
+            noise_trader_currency_demand_shock: T::from_f64(0.045) + T::from_f64(0.005) * x0,
+            intermediary_risk_bearing_friction: T::from_f64(0.28) + T::from_f64(0.03) * x1,
+            trade_openness_gamma: T::from_f64(0.12) + T::from_f64(0.01) * x2,
+            financial_shock_persistence_rho: T::from_f64(0.88) + T::from_f64(0.02) * x3,
+            interest_rate_differential: T::from_f64(0.015) + T::from_f64(0.002) * x0,
+        },
+    );
+
+    let gm = ql_exotics::evaluate_gobet_menozzi_stopped_diffusion_boundary_shift(
+        &ql_exotics::GobetMenozziBoundaryShiftSpec {
+            continuous_barrier_option_price: T::from_f64(7.45) + T::from_f64(0.6) * x0,
+            boundary_normal_volatility: T::from_f64(0.24) + T::from_f64(0.025) * x1,
+            monitoring_time_step_dt: T::from_f64(0.004) + T::from_f64(0.0005) * x2,
+            boundary_normal_gradient: T::from_f64(1.65) + T::from_f64(0.15) * x3,
+            boundary_local_drift_curvature: T::from_f64(0.08) + T::from_f64(0.01) * x0,
+        },
+    );
+
+    let dhs = ql_portfolio::evaluate_daniel_hirshleifer_sun_behavioral_pead_fin_factors(
+        &ql_portfolio::DanielHirshleiferSunBehavioralSpec {
+            market_beta: T::from_f64(1.02) + T::from_f64(0.08) * x0,
+            pead_inattention_beta: T::from_f64(0.45) + T::from_f64(0.05) * x1,
+            fin_overconfidence_beta: T::from_f64(0.58) + T::from_f64(0.06) * x2,
+            earnings_surprise_premia: T::from_f64(0.062) + T::from_f64(0.006) * x3,
+            financing_mispricing_premia: T::from_f64(0.078) + T::from_f64(0.008) * x0,
+        },
+    );
+
+    let gpr = ql_portfolio::evaluate_goettler_parlour_rajan_dynamic_limit_order_market(
+        &ql_portfolio::GoettlerParlourRajanDynamicLobSpec {
+            trader_private_valuation_gain_bps: T::from_f64(16.0) + T::from_f64(1.5) * x0,
+            fundamental_innovation_volatility_bps: T::from_f64(8.5) + T::from_f64(0.8) * x1,
+            quoted_spread_width_bps: T::from_f64(11.0) + T::from_f64(1.0) * x2,
+            best_quote_queue_depth: T::from_f64(4.2) + T::from_f64(0.4) * x3,
+            arrival_discount_factor: T::from_f64(0.92) + T::from_f64(0.015) * x0,
+        },
+    );
+
+    let flm = ql_dml::evaluate_fan_liao_mincheva_poet_threshold_factor_cov(
+        &ql_dml::FanLiaoMinchevaPoetCovSpec {
+            spiked_factor_eigenvalue: T::from_f64(0.42) + T::from_f64(0.04) * x0,
+            idiosyncratic_diagonal_variance: T::from_f64(0.028) + T::from_f64(0.003) * x1,
+            off_diagonal_residual_cov: T::from_f64(0.0085) + T::from_f64(0.001) * x2,
+            poet_convergence_rate_omega: T::from_f64(0.095) + T::from_f64(0.01) * x3,
+            adaptive_threshold_constant: T::from_f64(0.55) + T::from_f64(0.05) * x0,
+        },
+    );
+
+    let lvn = ql_models::evaluate_lustig_van_nieuwerburgh_housing_collateral_sdf(
+        &ql_models::LustigVanNieuwerburghHousingSdfConfig {
+            housing_collateral_ratio_my: T::from_f64(0.34) + T::from_f64(0.03) * x0,
+            aggregate_consumption_volatility: T::from_f64(0.018) + T::from_f64(0.002) * x1,
+            idiosyncratic_income_dispersion: T::from_f64(0.14) + T::from_f64(0.015) * x2,
+            household_risk_aversion: T::from_f64(7.5) + T::from_f64(0.5) * x3,
+            housing_expenditure_share: T::from_f64(0.22) + T::from_f64(0.02) * x0,
+        },
+    );
+
+    cm.implied_special_repo_rate_bps * T::from_f64(0.005)
+        + bk.separating_convertible_bond_price * T::from_f64(0.02)
+        + cjl.fair_contagion_tranche_spread_bps * T::from_f64(0.01)
+        + kmkv.variance_call_option_price * T::from_f64(0.5)
+        + mp.net_risky_funding_adjustment_bps * T::from_f64(0.05)
+        + bc.forecasted_futures_excess_return_bps * T::from_f64(0.003)
+        + im.equilibrium_real_exchange_rate_shift * T::from_f64(2.0)
+        + gm.discrete_stopped_diffusion_price * T::from_f64(0.2)
+        + dhs.total_dhs_expected_excess_return_bps * T::from_f64(0.002)
+        + gpr.limit_vs_market_order_surplus_bps * T::from_f64(0.1)
+        + flm.relative_covariance_loss_bound * T::from_f64(5.0)
+        + lvn.conditional_equity_risk_premium_bps * T::from_f64(0.002)
+}
+
+/// Runs Suite 106 benchmark comparing `Dual<4>` forward-mode AD against central finite differences.
+pub fn benchmark_corradin_maddaloni_special_repo_scarcity_brennan_kraus_volatility_signaling_convertible_cousin_jeanblanc_laurent_markovian_contagion_cdo_kallsen_muhle_karbe_voss_affine_variance_option_morini_prampolini_risky_funding_dva_liquidity_bessembinder_chan_macro_hedging_futures_premium_itskhoki_mukhin_financial_shock_fx_disconnect_gobet_menozzi_stopped_diffusion_boundary_shift_daniel_hirshleifer_sun_behavioral_pead_fin_factors_goettler_parlour_rajan_dynamic_limit_order_market_fan_liao_mincheva_poet_threshold_factor_cov_lustig_van_nieuwerburgh_housing_collateral_sdf(
+    scale: usize,
+) -> ComparisonRow {
+    let cfg = config(scale);
+    let x0 = [0.5_f64, 0.4_f64, 0.3_f64, 0.6_f64];
+    let h = 1e-5_f64;
+
+    let baseline = move || {
+        let mut z = suite106_workloads(std::hint::black_box(x0));
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            z += (suite106_workloads(std::hint::black_box(xp))
+                - suite106_workloads(std::hint::black_box(xm)))
+                / (2.0 * h);
+        }
+        for _ in 0..20 {
+            std::hint::black_box(suite106_workloads(std::hint::black_box(x0)));
+        }
+        z
+    };
+
+    let sota = move || {
+        let xd: [Dual<4>; 4] = [
+            Dual::variable(x0[0], 0),
+            Dual::variable(x0[1], 1),
+            Dual::variable(x0[2], 2),
+            Dual::variable(x0[3], 3),
+        ];
+        let out = suite106_workloads(xd);
+        out.val + out.d.iter().sum::<f64>()
+    };
+
+    run_comparison(
+        "106_corradin_maddaloni_special_repo_scarcity_brennan_kraus_volatility_signaling_convertible_cousin_jeanblanc_laurent_markovian_contagion_cdo_kallsen_muhle_karbe_voss_affine_variance_option_morini_prampolini_risky_funding_dva_liquidity_bessembinder_chan_macro_hedging_futures_premium_itskhoki_mukhin_financial_shock_fx_disconnect_gobet_menozzi_stopped_diffusion_boundary_shift_daniel_hirshleifer_sun_behavioral_pead_fin_factors_goettler_parlour_rajan_dynamic_limit_order_market_fan_liao_mincheva_poet_threshold_factor_cov_lustig_van_nieuwerburgh_housing_collateral_sdf",
+        "Corradin-Maddaloni-Special-Repo / Brennan-Kraus-Signaling-CB / CJL-Markovian-Contagion-CDO / KMKV-Affine-Variance-Option / Morini-Prampolini-Risky-Funding / Bessembinder-Chan-Futures-Prem / Itskhoki-Mukhin-FX-Disconnect / Gobet-Menozzi-Boundary-Shift / DHS-Behavioral-PEAD-FIN / GPR-Dynamic-Limit-Order-Book / FLM-POET-Factor-Covariance / LVN-Housing-Collateral-SDF AD",
         cfg,
         1e-3,
         baseline,

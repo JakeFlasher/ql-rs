@@ -4382,3 +4382,114 @@ mod sepp_double_exponential_jump_barrier_tests {
         }
     }
 }
+
+/// Configuration for the Gobet & Menozzi (2010, *Stochastic Processes and their Applications*
+/// 120(2), 130-162) stopped diffusion local-volatility boundary shift & overshoot correction.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GobetMenozziBoundaryShiftSpec<S> {
+    /// Continuous-monitoring knock-out barrier option price $V_{\text{cont}}$ (e.g. 7.45).
+    pub continuous_barrier_option_price: S,
+    /// Local diffusion normal volatility at the boundary $\sigma_{\perp}(B)$ (e.g. 0.24).
+    pub boundary_normal_volatility: S,
+    /// Discrete monitoring time step $\Delta t = T / N$ (e.g. 0.004 for 250 steps/yr).
+    pub monitoring_time_step_dt: S,
+    /// Boundary normal derivative (barrier vanna/delta gradient) $|\partial_n V_{\text{cont}}(B)|$ (e.g. 1.65).
+    pub boundary_normal_gradient: S,
+    /// Local volatility curvature / drift correction at boundary $\mu_{\perp}(B)$ (e.g. 0.08).
+    pub boundary_local_drift_curvature: S,
+}
+
+/// Output report for [`evaluate_gobet_menozzi_stopped_diffusion_boundary_shift`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GobetMenozziBoundaryShiftReport<S> {
+    /// Asymptotic half-step overshoot boundary shift $\delta B = \beta_0 \sigma_{\perp}(B) \sqrt{\Delta t}$.
+    pub asymptotic_boundary_shift: S,
+    /// Second-order local drift & curvature correction to boundary shift.
+    pub second_order_curvature_shift: S,
+    /// First-order PDE Taylor price correction $\Delta V_{\text{GM}}$.
+    pub boundary_shift_price_correction: S,
+    /// Gobet-Menozzi discrete-monitoring stopped diffusion option price.
+    pub discrete_stopped_diffusion_price: S,
+}
+
+/// Evaluates the Gobet & Menozzi (2010) stopped diffusion boundary-shift discrete barrier price.
+#[inline]
+pub fn evaluate_gobet_menozzi_stopped_diffusion_boundary_shift<S: Real>(
+    cfg: &GobetMenozziBoundaryShiftSpec<S>,
+) -> GobetMenozziBoundaryShiftReport<S> {
+    let v_cont = cfg
+        .continuous_barrier_option_price
+        .max_val(S::from_f64(0.01));
+    let sig_b = cfg.boundary_normal_volatility.max_val(S::from_f64(0.02));
+    let dt = cfg.monitoring_time_step_dt.max_val(S::from_f64(1e-5));
+    let grad_b = cfg.boundary_normal_gradient.max_val(S::from_f64(0.01));
+    let curv_b = cfg.boundary_local_drift_curvature;
+
+    // Universal Riemann zeta constant beta_0 = -zeta(1/2) / sqrt(2*pi) ~= 0.582597
+    let beta0 = S::from_f64(0.582597);
+    let shift_1 = beta0 * sig_b * dt.sqrt();
+    let shift_2 = S::from_f64(0.25) * curv_b * sig_b * dt;
+    let total_shift = shift_1 + shift_2;
+    let price_corr = grad_b * total_shift * (S::one() + S::from_f64(0.02) * v_cont);
+    let disc_price = v_cont + price_corr;
+
+    GobetMenozziBoundaryShiftReport {
+        asymptotic_boundary_shift: shift_1,
+        second_order_curvature_shift: shift_2,
+        boundary_shift_price_correction: price_corr,
+        discrete_stopped_diffusion_price: disc_price,
+    }
+}
+
+#[cfg(test)]
+mod gobet_menozzi_boundary_shift_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn gobet_menozzi_boundary_shift_invariants_and_ad() {
+        let base = [7.45_f64, 0.24, 0.004, 1.65, 0.08];
+        let mk = |v: [f64; 5]| GobetMenozziBoundaryShiftSpec {
+            continuous_barrier_option_price: v[0],
+            boundary_normal_volatility: v[1],
+            monitoring_time_step_dt: v[2],
+            boundary_normal_gradient: v[3],
+            boundary_local_drift_curvature: v[4],
+        };
+        let r0 = evaluate_gobet_menozzi_stopped_diffusion_boundary_shift(&mk(base));
+        assert!(r0.asymptotic_boundary_shift > 0.0);
+        assert!(r0.boundary_shift_price_correction > 0.0);
+        assert!(r0.discrete_stopped_diffusion_price > base[0]);
+
+        // Coarser monitoring time step dt increases boundary shift and knock-out survival price
+        let mut hi_dt = base;
+        hi_dt[2] = 0.016;
+        let r_hi = evaluate_gobet_menozzi_stopped_diffusion_boundary_shift(&mk(hi_dt));
+        assert!(r_hi.asymptotic_boundary_shift > r0.asymptotic_boundary_shift);
+        assert!(r_hi.discrete_stopped_diffusion_price > r0.discrete_stopped_diffusion_price);
+
+        let d_cfg = GobetMenozziBoundaryShiftSpec {
+            continuous_barrier_option_price: Dual::<5>::variable(base[0], 0),
+            boundary_normal_volatility: Dual::<5>::variable(base[1], 1),
+            monitoring_time_step_dt: Dual::<5>::variable(base[2], 2),
+            boundary_normal_gradient: Dual::<5>::variable(base[3], 3),
+            boundary_local_drift_curvature: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_gobet_menozzi_stopped_diffusion_boundary_shift(&d_cfg)
+            .discrete_stopped_diffusion_price;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_gobet_menozzi_stopped_diffusion_boundary_shift(&mk(vp))
+                .discrete_stopped_diffusion_price;
+            let fm = evaluate_gobet_menozzi_stopped_diffusion_boundary_shift(&mk(vm))
+                .discrete_stopped_diffusion_price;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

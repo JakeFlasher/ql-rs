@@ -8876,3 +8876,120 @@ mod brigo_liu_pallavicini_sloth_funding_bsde_tests {
         }
     }
 }
+
+/// Configuration for the Morini & Prampolini (2011, *Risk* 24(4), 70-75)
+/// unified risky-funding, DVA non-double-counting & pure liquidity spread XVA model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MoriniPrampoliniRiskyFundingSpec<S> {
+    /// Positive derivative asset exposure $E_t^+$ (fraction of notional, e.g. 0.058).
+    pub positive_asset_exposure: S,
+    /// Negative derivative liability exposure $E_t^-$ (fraction of notional, e.g. 0.046).
+    pub negative_liability_exposure: S,
+    /// Bank own default intensity $\lambda_B$ (in bps/yr, e.g. 95.0).
+    pub bank_default_intensity_bps: S,
+    /// Bank pure bond-CDS funding liquidity basis $\ell_B$ (in bps/yr, e.g. 38.0).
+    pub bank_funding_liquidity_basis_bps: S,
+    /// Bank bond recovery rate $R_B \in (0, 1)$ (e.g. 0.40).
+    pub bank_recovery_rate: S,
+}
+
+/// Output report for [`evaluate_morini_prampolini_risky_funding_dva_liquidity`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MoriniPrampoliniRiskyFundingReport<S> {
+    /// Accounting DVA benefit $(1 - R_B) \lambda_B E_t^-$ (in bps of notional).
+    pub accounting_dva_benefit_bps: S,
+    /// Double-counted funding windfall eliminated by Morini-Prampolini replication (in bps).
+    pub eliminated_dva_fva_overlap_bps: S,
+    /// Pure funding liquidity cost on net borrowing requirement (in bps).
+    pub pure_liquidity_funding_cost_bps: S,
+    /// Net Morini-Prampolini liquidity and credit funding adjustment (in bps).
+    pub net_risky_funding_adjustment_bps: S,
+}
+
+/// Evaluates the Morini & Prampolini (2011) risky funding, DVA & liquidity charge decomposition.
+#[inline]
+pub fn evaluate_morini_prampolini_risky_funding_dva_liquidity<S: Real>(
+    cfg: &MoriniPrampoliniRiskyFundingSpec<S>,
+) -> MoriniPrampoliniRiskyFundingReport<S> {
+    let e_pos = cfg.positive_asset_exposure.max_val(S::from_f64(1e-4));
+    let e_neg = cfg.negative_liability_exposure.max_val(S::from_f64(1e-4));
+    let lam_b = cfg.bank_default_intensity_bps.max_val(S::from_f64(1.0));
+    let liq_b = cfg
+        .bank_funding_liquidity_basis_bps
+        .max_val(S::from_f64(0.5));
+    let rec_b = cfg
+        .bank_recovery_rate
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.90));
+
+    let lgd_b = S::one() - rec_b;
+    // Standard unilateral DVA benefit on liability exposure
+    let dva_bps = lgd_b * lam_b * e_neg;
+    // Morini & Prampolini (2011): a bank cannot monetize its own default spread in funding assets;
+    // the credit component of borrowing cost (lgd_b * lam_b * e_pos) offsets DVA
+    let overlap_bps = lgd_b * lam_b * e_pos * (S::from_f64(0.75) + S::from_f64(0.25) * rec_b);
+    // Pure funding liquidity basis l_B is a real deadweight cost on positive funding need
+    let pure_liq_bps = liq_b * (e_pos + S::from_f64(0.25) * e_neg);
+    let net_fva_dva_bps = pure_liq_bps + overlap_bps - dva_bps;
+
+    MoriniPrampoliniRiskyFundingReport {
+        accounting_dva_benefit_bps: dva_bps,
+        eliminated_dva_fva_overlap_bps: overlap_bps,
+        pure_liquidity_funding_cost_bps: pure_liq_bps,
+        net_risky_funding_adjustment_bps: net_fva_dva_bps,
+    }
+}
+
+#[cfg(test)]
+mod morini_prampolini_risky_funding_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn morini_prampolini_risky_funding_invariants_and_ad() {
+        let base = [0.058_f64, 0.046, 95.0, 38.0, 0.40];
+        let mk = |v: [f64; 5]| MoriniPrampoliniRiskyFundingSpec {
+            positive_asset_exposure: v[0],
+            negative_liability_exposure: v[1],
+            bank_default_intensity_bps: v[2],
+            bank_funding_liquidity_basis_bps: v[3],
+            bank_recovery_rate: v[4],
+        };
+        let r0 = evaluate_morini_prampolini_risky_funding_dva_liquidity(&mk(base));
+        assert!(r0.accounting_dva_benefit_bps > 0.0);
+        assert!(r0.eliminated_dva_fva_overlap_bps > 0.0);
+        assert!(r0.pure_liquidity_funding_cost_bps > 0.0);
+        assert!(r0.net_risky_funding_adjustment_bps > 0.0);
+
+        // Wider bank funding liquidity basis increases pure liquidity funding cost and net adjustment
+        let mut hi_l = base;
+        hi_l[3] += 20.0;
+        let r_hi = evaluate_morini_prampolini_risky_funding_dva_liquidity(&mk(hi_l));
+        assert!(r_hi.pure_liquidity_funding_cost_bps > r0.pure_liquidity_funding_cost_bps);
+        assert!(r_hi.net_risky_funding_adjustment_bps > r0.net_risky_funding_adjustment_bps);
+
+        let d_cfg = MoriniPrampoliniRiskyFundingSpec {
+            positive_asset_exposure: Dual::<5>::variable(base[0], 0),
+            negative_liability_exposure: Dual::<5>::variable(base[1], 1),
+            bank_default_intensity_bps: Dual::<5>::variable(base[2], 2),
+            bank_funding_liquidity_basis_bps: Dual::<5>::variable(base[3], 3),
+            bank_recovery_rate: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_morini_prampolini_risky_funding_dva_liquidity(&d_cfg)
+            .net_risky_funding_adjustment_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_morini_prampolini_risky_funding_dva_liquidity(&mk(vp))
+                .net_risky_funding_adjustment_bps;
+            let fm = evaluate_morini_prampolini_risky_funding_dva_liquidity(&mk(vm))
+                .net_risky_funding_adjustment_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

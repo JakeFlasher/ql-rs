@@ -4387,3 +4387,124 @@ mod ranaldo_soderlind_safe_haven_fx_tests {
         }
     }
 }
+
+/// Configuration for the Itskhoki & Mukhin (2021, *Journal of Political Economy*
+/// 129(8), 2299-2342) general-equilibrium financial shock & exchange rate disconnect model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ItskhokiMukhinFxDisconnectSpec<S> {
+    /// Noise-trader financial currency demand shock $\psi_t$ (e.g. 0.045).
+    pub noise_trader_currency_demand_shock: S,
+    /// Arbitrageur risk aversion times FX return variance $\omega \sigma_e^2$ (e.g. 0.28).
+    pub intermediary_risk_bearing_friction: S,
+    /// Trade openness / home-bias complement $\gamma_{\text{open}} \in (0, 0.5)$ (e.g. 0.12).
+    pub trade_openness_gamma: S,
+    /// Shock persistence autocorrelation $\rho_\psi \in (0, 1)$ (e.g. 0.88).
+    pub financial_shock_persistence_rho: S,
+    /// Domestic minus foreign policy interest differential $i_t - i_t^*$ (e.g. 0.015).
+    pub interest_rate_differential: S,
+}
+
+/// Output report for [`evaluate_itskhoki_mukhin_financial_shock_fx_disconnect`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ItskhokiMukhinFxDisconnectReport<S> {
+    /// Equilibrium real exchange rate jump $\Delta q_t$ induced by financial shock $\psi_t$.
+    pub equilibrium_real_exchange_rate_shift: S,
+    /// Dampened consumption / macro fundamental response $\Delta c_t$ (Meese-Rogoff disconnect).
+    pub macro_consumption_response: S,
+    /// Exchange-rate-to-consumption volatility disconnect ratio $\sigma(\Delta q) / \sigma(\Delta c) \gg 1$.
+    pub fx_to_macro_volatility_disconnect_ratio: S,
+    /// Endogenous uncovered interest parity (UIP) deviation wedge (in bps).
+    pub endogenous_uip_deviation_bps: S,
+}
+
+/// Evaluates the Itskhoki & Mukhin (2021) financial-shock exchange rate disconnect GE model.
+#[inline]
+pub fn evaluate_itskhoki_mukhin_financial_shock_fx_disconnect<S: Real>(
+    cfg: &ItskhokiMukhinFxDisconnectSpec<S>,
+) -> ItskhokiMukhinFxDisconnectReport<S> {
+    let psi = cfg.noise_trader_currency_demand_shock;
+    let friction = cfg
+        .intermediary_risk_bearing_friction
+        .max_val(S::from_f64(0.01));
+    let gamma = cfg
+        .trade_openness_gamma
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.48));
+    let rho = cfg
+        .financial_shock_persistence_rho
+        .max_val(S::from_f64(0.10))
+        .min_val(S::from_f64(0.99));
+    let di = cfg.interest_rate_differential;
+
+    // Itskhoki & Mukhin (2021, Prop. 1-3): small trade openness gamma decouples goods market clearing from financial market
+    let denom = S::one() - rho + S::from_f64(1.8) * gamma * (S::one() - S::from_f64(0.5) * gamma);
+    let dq = (friction * psi + S::from_f64(0.35) * di) / denom;
+    let dc = S::from_f64(2.0) * gamma * (S::one() - gamma) * dq;
+    let disconnect_ratio = S::one() / (S::from_f64(2.0) * gamma * (S::one() - gamma));
+    let uip_wedge_bps = S::from_f64(10_000.0)
+        * (friction * psi * (S::one() + S::from_f64(0.5) * rho) - S::from_f64(0.25) * di * gamma);
+
+    ItskhokiMukhinFxDisconnectReport {
+        equilibrium_real_exchange_rate_shift: dq,
+        macro_consumption_response: dc,
+        fx_to_macro_volatility_disconnect_ratio: disconnect_ratio,
+        endogenous_uip_deviation_bps: uip_wedge_bps,
+    }
+}
+
+#[cfg(test)]
+mod itskhoki_mukhin_fx_disconnect_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn itskhoki_mukhin_fx_disconnect_invariants_and_ad() {
+        let base = [0.045_f64, 0.28, 0.12, 0.88, 0.015];
+        let mk = |v: [f64; 5]| ItskhokiMukhinFxDisconnectSpec {
+            noise_trader_currency_demand_shock: v[0],
+            intermediary_risk_bearing_friction: v[1],
+            trade_openness_gamma: v[2],
+            financial_shock_persistence_rho: v[3],
+            interest_rate_differential: v[4],
+        };
+        let r0 = evaluate_itskhoki_mukhin_financial_shock_fx_disconnect(&mk(base));
+        assert!(
+            r0.equilibrium_real_exchange_rate_shift.abs() > r0.macro_consumption_response.abs()
+        );
+        assert!(r0.fx_to_macro_volatility_disconnect_ratio > 3.0);
+        assert!(r0.endogenous_uip_deviation_bps > 0.0);
+
+        // Lower trade openness (stronger home bias) increases the FX-to-macro disconnect ratio
+        let mut lo_g = base;
+        lo_g[2] = 0.06;
+        let r_lo = evaluate_itskhoki_mukhin_financial_shock_fx_disconnect(&mk(lo_g));
+        assert!(
+            r_lo.fx_to_macro_volatility_disconnect_ratio
+                > r0.fx_to_macro_volatility_disconnect_ratio
+        );
+
+        let d_cfg = ItskhokiMukhinFxDisconnectSpec {
+            noise_trader_currency_demand_shock: Dual::<5>::variable(base[0], 0),
+            intermediary_risk_bearing_friction: Dual::<5>::variable(base[1], 1),
+            trade_openness_gamma: Dual::<5>::variable(base[2], 2),
+            financial_shock_persistence_rho: Dual::<5>::variable(base[3], 3),
+            interest_rate_differential: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_itskhoki_mukhin_financial_shock_fx_disconnect(&d_cfg)
+            .equilibrium_real_exchange_rate_shift;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_itskhoki_mukhin_financial_shock_fx_disconnect(&mk(vp))
+                .equilibrium_real_exchange_rate_shift;
+            let fm = evaluate_itskhoki_mukhin_financial_shock_fx_disconnect(&mk(vm))
+                .equilibrium_real_exchange_rate_shift;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

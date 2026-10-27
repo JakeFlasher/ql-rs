@@ -7063,3 +7063,127 @@ mod rosu_dynamic_waiting_cost_lob_tests {
         }
     }
 }
+
+/// Configuration for the Goettler, Parlour & Rajan (2005, *Journal of Finance*
+/// 60(5), 2149-2192) Markov-perfect dynamic limit order market equilibrium model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GoettlerParlourRajanDynamicLobSpec<S> {
+    /// Trader private intrinsic value gain from trade $\beta_i > 0$ (in bps, e.g. 16.0).
+    pub trader_private_valuation_gain_bps: S,
+    /// Fundamental asset value innovation volatility $\sigma_v > 0$ (in bps, e.g. 8.5).
+    pub fundamental_innovation_volatility_bps: S,
+    /// Current quoted bid-ask spread width $s_t > 0$ (in ticks/bps, e.g. 11.0).
+    pub quoted_spread_width_bps: S,
+    /// Queue depth at best quote $Q_1 > 0$ (e.g. 4.2).
+    pub best_quote_queue_depth: S,
+    /// Subjective time discount factor across order arrivals $\rho_{\text{wait}} \in (0, 1)$ (e.g. 0.92).
+    pub arrival_discount_factor: S,
+}
+
+/// Output report for [`evaluate_goettler_parlour_rajan_dynamic_limit_order_market`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GoettlerParlourRajanDynamicLobReport<S> {
+    /// Endogenous pick-off adverse selection cost from fundamental jumps (in bps).
+    pub endogenous_pick_off_cost_bps: S,
+    /// Expected limit order execution probability before cancellation.
+    pub limit_order_execution_probability: S,
+    /// Expected surplus of submitting a limit order vs market order (in bps).
+    pub limit_vs_market_order_surplus_bps: S,
+    /// True effective transaction cost relative to fundamental value (in bps).
+    pub effective_fundamental_cost_bps: S,
+}
+
+/// Evaluates the Goettler, Parlour & Rajan (2005) dynamic limit order market equilibrium.
+#[inline]
+pub fn evaluate_goettler_parlour_rajan_dynamic_limit_order_market<S: Real>(
+    cfg: &GoettlerParlourRajanDynamicLobSpec<S>,
+) -> GoettlerParlourRajanDynamicLobReport<S> {
+    let beta_val = cfg
+        .trader_private_valuation_gain_bps
+        .max_val(S::from_f64(0.5));
+    let sig_v = cfg
+        .fundamental_innovation_volatility_bps
+        .max_val(S::from_f64(0.2));
+    let spread = cfg.quoted_spread_width_bps.max_val(S::from_f64(0.5));
+    let depth = cfg.best_quote_queue_depth.max_val(S::from_f64(0.5));
+    let disc = cfg
+        .arrival_discount_factor
+        .max_val(S::from_f64(0.10))
+        .min_val(S::from_f64(0.999));
+
+    // Probability of execution decays with queue depth and fundamental volatility cancellation risk
+    let exec_prob = disc / (S::one() + S::from_f64(0.22) * depth + S::from_f64(0.03) * sig_v);
+    // Pick-off cost rises with fundamental innovation volatility and queue waiting time
+    let pick_off_bps = S::from_f64(0.45) * sig_v * (S::one() + S::from_f64(0.12) * depth)
+        / (S::one() + S::from_f64(0.04) * spread);
+    // Market order pays half-spread immediately; limit order captures half-spread minus pick-off cost when executed
+    let mkt_surplus = beta_val - S::from_f64(0.5) * spread;
+    let lim_surplus = exec_prob * (beta_val + S::from_f64(0.5) * spread - pick_off_bps);
+    let surplus_wedge = lim_surplus - mkt_surplus;
+    // Goettler-Parlour-Rajan key empirical result: true cost wrt fundamental value is smaller than quoted half-spread
+    let eff_cost_bps = S::from_f64(0.5) * spread - S::from_f64(0.32) * exec_prob * spread
+        + S::from_f64(0.25) * pick_off_bps
+        - S::from_f64(0.02) * beta_val;
+
+    GoettlerParlourRajanDynamicLobReport {
+        endogenous_pick_off_cost_bps: pick_off_bps,
+        limit_order_execution_probability: exec_prob,
+        limit_vs_market_order_surplus_bps: surplus_wedge,
+        effective_fundamental_cost_bps: eff_cost_bps,
+    }
+}
+
+#[cfg(test)]
+mod goettler_parlour_rajan_dynamic_lob_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn goettler_parlour_rajan_dynamic_lob_invariants_and_ad() {
+        let base = [16.0_f64, 8.5, 11.0, 4.2, 0.92];
+        let mk = |v: [f64; 5]| GoettlerParlourRajanDynamicLobSpec {
+            trader_private_valuation_gain_bps: v[0],
+            fundamental_innovation_volatility_bps: v[1],
+            quoted_spread_width_bps: v[2],
+            best_quote_queue_depth: v[3],
+            arrival_discount_factor: v[4],
+        };
+        let r0 = evaluate_goettler_parlour_rajan_dynamic_limit_order_market(&mk(base));
+        assert!(r0.endogenous_pick_off_cost_bps > 0.0);
+        assert!(
+            r0.limit_order_execution_probability > 0.0
+                && r0.limit_order_execution_probability < 1.0
+        );
+        assert!(r0.effective_fundamental_cost_bps < 0.5 * base[2]);
+
+        // Higher fundamental innovation volatility increases pick-off adverse selection cost
+        let mut hi_v = base;
+        hi_v[1] += 4.0;
+        let r_hi = evaluate_goettler_parlour_rajan_dynamic_limit_order_market(&mk(hi_v));
+        assert!(r_hi.endogenous_pick_off_cost_bps > r0.endogenous_pick_off_cost_bps);
+
+        let d_cfg = GoettlerParlourRajanDynamicLobSpec {
+            trader_private_valuation_gain_bps: Dual::<5>::variable(base[0], 0),
+            fundamental_innovation_volatility_bps: Dual::<5>::variable(base[1], 1),
+            quoted_spread_width_bps: Dual::<5>::variable(base[2], 2),
+            best_quote_queue_depth: Dual::<5>::variable(base[3], 3),
+            arrival_discount_factor: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_goettler_parlour_rajan_dynamic_limit_order_market(&d_cfg)
+            .limit_vs_market_order_surplus_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_goettler_parlour_rajan_dynamic_limit_order_market(&mk(vp))
+                .limit_vs_market_order_surplus_bps;
+            let fm = evaluate_goettler_parlour_rajan_dynamic_limit_order_market(&mk(vm))
+                .limit_vs_market_order_surplus_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

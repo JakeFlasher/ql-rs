@@ -8524,3 +8524,118 @@ mod kung_schmid_endogenous_rd_lrr_sdf_tests {
         }
     }
 }
+
+/// Configuration for the Lustig & Van Nieuwerburgh (2005, *Journal of Finance*
+/// 60(3), 1167-1219) housing collateral ratio & limited-commitment risk-sharing SDF model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LustigVanNieuwerburghHousingSdfConfig<S> {
+    /// Housing wealth-to-human wealth collateral ratio $my_t$ (normalized, e.g. 0.34).
+    pub housing_collateral_ratio_my: S,
+    /// Aggregate non-housing consumption growth volatility $\sigma_c > 0$ (e.g. 0.018).
+    pub aggregate_consumption_volatility: S,
+    /// Idiosyncratic household labor income dispersion $\sigma_{\eta} > 0$ (e.g. 0.14).
+    pub idiosyncratic_income_dispersion: S,
+    /// Relative risk aversion $\gamma > 1$ (e.g. 7.5).
+    pub household_risk_aversion: S,
+    /// Housing expenditure share $\alpha_h \in (0, 1)$ (e.g. 0.22).
+    pub housing_expenditure_share: S,
+}
+
+/// Output report for [`evaluate_lustig_van_nieuwerburgh_housing_collateral_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LustigVanNieuwerburghHousingSdfReport<S> {
+    /// Collateral scarcity multiplier $\xi(my_t) > 0$ governing binding solvency constraints.
+    pub collateral_scarcity_multiplier: S,
+    /// Cross-sectional consumption dispersion multiplier from limited risk sharing.
+    pub limited_commitment_dispersion_wedge: S,
+    /// Conditional market price of risk $\sigma(M_{t+1}) / \mathbb{E}_t[M_{t+1}]$.
+    pub conditional_market_price_of_risk: S,
+    /// Conditional countercyclical equity risk premium (in bps/yr).
+    pub conditional_equity_risk_premium_bps: S,
+}
+
+/// Evaluates the Lustig & Van Nieuwerburgh (2005) housing collateral scarcity SDF model.
+#[inline]
+pub fn evaluate_lustig_van_nieuwerburgh_housing_collateral_sdf<S: Real>(
+    cfg: &LustigVanNieuwerburghHousingSdfConfig<S>,
+) -> LustigVanNieuwerburghHousingSdfReport<S> {
+    let my = cfg.housing_collateral_ratio_my.max_val(S::from_f64(0.05));
+    let sig_c = cfg
+        .aggregate_consumption_volatility
+        .max_val(S::from_f64(0.002));
+    let sig_id = cfg
+        .idiosyncratic_income_dispersion
+        .max_val(S::from_f64(0.01));
+    let gamma = cfg.household_risk_aversion.max_val(S::from_f64(1.0));
+    let alpha_h = cfg
+        .housing_expenditure_share
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.80));
+
+    // When housing collateral ratio my_t falls, solvency constraints bind and scarcity multiplier surges
+    let scarcity_mult = S::one() / (my + S::from_f64(0.15) * (S::one() - alpha_h));
+    let disp_wedge = sig_id * scarcity_mult * (S::one() + S::from_f64(0.6) * alpha_h);
+    let mpr = gamma * sig_c + S::from_f64(0.55) * gamma * disp_wedge * sig_c * S::from_f64(12.0);
+    let erp_bps =
+        S::from_f64(10_000.0) * mpr * (S::from_f64(0.14) + S::from_f64(0.25) * disp_wedge);
+
+    LustigVanNieuwerburghHousingSdfReport {
+        collateral_scarcity_multiplier: scarcity_mult,
+        limited_commitment_dispersion_wedge: disp_wedge,
+        conditional_market_price_of_risk: mpr,
+        conditional_equity_risk_premium_bps: erp_bps,
+    }
+}
+
+#[cfg(test)]
+mod lustig_van_nieuwerburgh_housing_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn lustig_van_nieuwerburgh_housing_sdf_invariants_and_ad() {
+        let base = [0.34_f64, 0.018, 0.14, 7.5, 0.22];
+        let mk = |v: [f64; 5]| LustigVanNieuwerburghHousingSdfConfig {
+            housing_collateral_ratio_my: v[0],
+            aggregate_consumption_volatility: v[1],
+            idiosyncratic_income_dispersion: v[2],
+            household_risk_aversion: v[3],
+            housing_expenditure_share: v[4],
+        };
+        let r0 = evaluate_lustig_van_nieuwerburgh_housing_collateral_sdf(&mk(base));
+        assert!(r0.collateral_scarcity_multiplier > 1.0);
+        assert!(r0.conditional_market_price_of_risk > base[3] * base[1]);
+        assert!(r0.conditional_equity_risk_premium_bps > 200.0);
+
+        // Lower housing collateral ratio my_t tightens solvency constraints and raises conditional equity premium
+        let mut lo_my = base;
+        lo_my[0] = 0.20;
+        let r_lo = evaluate_lustig_van_nieuwerburgh_housing_collateral_sdf(&mk(lo_my));
+        assert!(r_lo.conditional_market_price_of_risk > r0.conditional_market_price_of_risk);
+        assert!(r_lo.conditional_equity_risk_premium_bps > r0.conditional_equity_risk_premium_bps);
+
+        let d_cfg = LustigVanNieuwerburghHousingSdfConfig {
+            housing_collateral_ratio_my: Dual::<5>::variable(base[0], 0),
+            aggregate_consumption_volatility: Dual::<5>::variable(base[1], 1),
+            idiosyncratic_income_dispersion: Dual::<5>::variable(base[2], 2),
+            household_risk_aversion: Dual::<5>::variable(base[3], 3),
+            housing_expenditure_share: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_lustig_van_nieuwerburgh_housing_collateral_sdf(&d_cfg)
+            .conditional_equity_risk_premium_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_lustig_van_nieuwerburgh_housing_collateral_sdf(&mk(vp))
+                .conditional_equity_risk_premium_bps;
+            let fm = evaluate_lustig_van_nieuwerburgh_housing_collateral_sdf(&mk(vm))
+                .conditional_equity_risk_premium_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-3);
+        }
+    }
+}

@@ -4925,3 +4925,118 @@ mod schrimpf_sushko_rfr_credit_spread_tests {
         }
     }
 }
+
+/// Configuration for the Corradin & Maddaloni (2020, *Review of Financial Studies*
+/// 33(2), 809-861) special repo rate scarcity & central-bank QE collateral squeeze model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CorradinMaddaloniSpecialRepoSpec<S> {
+    /// General collateral (GC) overnight repo rate $r_t^{\text{GC}}$ (in bps, e.g. 340.0).
+    pub general_collateral_repo_rate_bps: S,
+    /// Central-bank QE bond holdings share of free float $\theta_{\text{QE}} \in (0, 1)$ (e.g. 0.34).
+    pub central_bank_qe_holding_share: S,
+    /// Dealer short-covering demand / futures delivery demand ratio $D_{\text{short}}$ (e.g. 0.28).
+    pub dealer_short_covering_intensity: S,
+    /// Statutory fail-to-deliver penalty rate $P_{\text{fail}}$ (in bps, e.g. 250.0).
+    pub fail_to_deliver_penalty_bps: S,
+    /// Securities lending facility (SLF) fee cap $\bar{f}_{\text{SLF}}$ (in bps, e.g. 85.0).
+    pub securities_lending_fee_cap_bps: S,
+}
+
+/// Output report for [`evaluate_corradin_maddaloni_special_repo_scarcity_basis`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CorradinMaddaloniSpecialRepoReport<S> {
+    /// Uncapped scarcity specialness premium $s_t^{\text{raw}} = r_t^{\text{GC}} - r_t^{\text{spec}}$ (in bps).
+    pub uncapped_scarcity_specialness_bps: S,
+    /// Effective SLF and fail-penalty bounded specialness spread (in bps).
+    pub equilibrium_repo_specialness_bps: S,
+    /// Implied special collateral repo rate $r_t^{\text{spec}}$ (in bps).
+    pub implied_special_repo_rate_bps: S,
+    /// Cash-bond on-the-run / scarcity price premium (in bps of par).
+    pub cash_bond_scarcity_price_premium_bps: S,
+}
+
+/// Evaluates the Corradin & Maddaloni (2020) special repo scarcity & QE squeeze model.
+#[inline]
+pub fn evaluate_corradin_maddaloni_special_repo_scarcity_basis<S: Real>(
+    cfg: &CorradinMaddaloniSpecialRepoSpec<S>,
+) -> CorradinMaddaloniSpecialRepoReport<S> {
+    let r_gc = cfg.general_collateral_repo_rate_bps;
+    let qe = cfg
+        .central_bank_qe_holding_share
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.92));
+    let d_short = cfg
+        .dealer_short_covering_intensity
+        .max_val(S::from_f64(0.01));
+    let p_fail = cfg.fail_to_deliver_penalty_bps.max_val(S::from_f64(20.0));
+    let slf_cap = cfg.securities_lending_fee_cap_bps.max_val(S::from_f64(5.0));
+
+    // Nonlinear collateral scarcity multiplier as QE locks up available float (1 - qe)
+    let float_squeeze = d_short / (S::one() - S::from_f64(0.85) * qe);
+    let raw_spec_bps = p_fail * float_squeeze * (S::from_f64(0.45) + S::from_f64(0.35) * qe);
+    // Smooth saturation guided by central-bank securities lending fee cap and fail penalty
+    let eff_cap = slf_cap + S::from_f64(0.22) * p_fail + S::from_f64(0.02) * r_gc.abs();
+    let eq_spec_bps = eff_cap * raw_spec_bps / (eff_cap + raw_spec_bps);
+    let r_spec_bps = r_gc - eq_spec_bps;
+    let bond_prem_bps = eq_spec_bps * (S::from_f64(1.35) + S::from_f64(0.60) * qe);
+
+    CorradinMaddaloniSpecialRepoReport {
+        uncapped_scarcity_specialness_bps: raw_spec_bps,
+        equilibrium_repo_specialness_bps: eq_spec_bps,
+        implied_special_repo_rate_bps: r_spec_bps,
+        cash_bond_scarcity_price_premium_bps: bond_prem_bps,
+    }
+}
+
+#[cfg(test)]
+mod corradin_maddaloni_special_repo_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn corradin_maddaloni_special_repo_invariants_and_ad() {
+        let base = [340.0_f64, 0.34, 0.28, 250.0, 85.0];
+        let mk = |v: [f64; 5]| CorradinMaddaloniSpecialRepoSpec {
+            general_collateral_repo_rate_bps: v[0],
+            central_bank_qe_holding_share: v[1],
+            dealer_short_covering_intensity: v[2],
+            fail_to_deliver_penalty_bps: v[3],
+            securities_lending_fee_cap_bps: v[4],
+        };
+        let r0 = evaluate_corradin_maddaloni_special_repo_scarcity_basis(&mk(base));
+        assert!(r0.equilibrium_repo_specialness_bps > 0.0);
+        assert!(r0.implied_special_repo_rate_bps < base[0]);
+        assert!(r0.cash_bond_scarcity_price_premium_bps > r0.equilibrium_repo_specialness_bps);
+
+        // Higher central-bank QE holding share amplifies repo specialness and lowers special repo rate
+        let mut hi_qe = base;
+        hi_qe[1] += 0.15;
+        let r_qe = evaluate_corradin_maddaloni_special_repo_scarcity_basis(&mk(hi_qe));
+        assert!(r_qe.equilibrium_repo_specialness_bps > r0.equilibrium_repo_specialness_bps);
+        assert!(r_qe.implied_special_repo_rate_bps < r0.implied_special_repo_rate_bps);
+
+        let d_cfg = CorradinMaddaloniSpecialRepoSpec {
+            general_collateral_repo_rate_bps: Dual::<5>::variable(base[0], 0),
+            central_bank_qe_holding_share: Dual::<5>::variable(base[1], 1),
+            dealer_short_covering_intensity: Dual::<5>::variable(base[2], 2),
+            fail_to_deliver_penalty_bps: Dual::<5>::variable(base[3], 3),
+            securities_lending_fee_cap_bps: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_corradin_maddaloni_special_repo_scarcity_basis(&d_cfg)
+            .implied_special_repo_rate_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_corradin_maddaloni_special_repo_scarcity_basis(&mk(vp))
+                .implied_special_repo_rate_bps;
+            let fm = evaluate_corradin_maddaloni_special_repo_scarcity_basis(&mk(vm))
+                .implied_special_repo_rate_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

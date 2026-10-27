@@ -5108,3 +5108,119 @@ mod filipovic_gourier_mancini_quadratic_varswap_tests {
         }
     }
 }
+
+/// Configuration for the Kallsen, Muhle-Karbe & Voss (2011, *Finance and Stochastics*
+/// 15(4), 693-717) affine stochastic volatility & Lévy jump variance option model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KallsenMuhleKarbeVossVarianceOptionSpec<S> {
+    /// Initial instantaneous variance state $v_0 > 0$ (e.g. 0.042).
+    pub initial_instantaneous_variance: S,
+    /// Long-run mean variance level $\theta_v > 0$ (e.g. 0.048).
+    pub long_run_mean_variance: S,
+    /// Vol-of-variance parameter $\eta_v > 0$ (e.g. 0.44).
+    pub vol_of_variance_eta: S,
+    /// Co-jump / return jump fourth-moment contribution $\kappa_{4,J} \ge 0$ (e.g. 0.0035).
+    pub jump_quartic_cumulant_k4: S,
+    /// Variance call option strike $K_{\text{var}} > 0$ (e.g. 0.044).
+    pub variance_option_strike: S,
+}
+
+/// Output report for [`evaluate_kallsen_muhle_karbe_voss_affine_variance_option`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KallsenMuhleKarbeVossVarianceOptionReport<S> {
+    /// Expected integrated quadratic variation $\mathbb{E}^{\mathbb{Q}}[\langle X \rangle_T + \sum (\Delta X)^2]$.
+    pub first_cumulant_expected_variance: S,
+    /// Second cumulant (variance of realized variance) under affine SV + jumps.
+    pub second_cumulant_variance_of_variance: S,
+    /// Discrete-sampling versus continuous-quadratic-variation bias (in variance bps).
+    pub discrete_sampling_variance_bias_bps: S,
+    /// Fair call option price on realized variance (in variance points $\times 100$).
+    pub variance_call_option_price: S,
+}
+
+/// Evaluates the Kallsen, Muhle-Karbe & Voss (2011) affine variance option & cumulant pricing model.
+#[inline]
+pub fn evaluate_kallsen_muhle_karbe_voss_affine_variance_option<S: Real>(
+    cfg: &KallsenMuhleKarbeVossVarianceOptionSpec<S>,
+) -> KallsenMuhleKarbeVossVarianceOptionReport<S> {
+    let v0 = cfg
+        .initial_instantaneous_variance
+        .max_val(S::from_f64(1e-4));
+    let theta = cfg.long_run_mean_variance.max_val(S::from_f64(1e-4));
+    let eta = cfg.vol_of_variance_eta.max_val(S::from_f64(0.02));
+    let k4_j = cfg.jump_quartic_cumulant_k4.max_val(S::from_f64(1e-6));
+    let k_strike = cfg.variance_option_strike.max_val(S::from_f64(1e-4));
+
+    // Affine Laplace exponent cumulants over T = 1Y with mean reversion kappa = 2.0
+    let w0 = S::from_f64(0.432); // (1 - e^{-2}) / 2
+    let c1_mean = w0 * v0 + (S::one() - w0) * theta + S::from_f64(0.5) * k4_j.sqrt();
+    let c2_vov =
+        S::from_f64(0.18) * eta * eta * (S::from_f64(0.5) * v0 + S::from_f64(0.5) * theta) + k4_j;
+    // Smooth Bachelier-Laplace call valuation on realized variance
+    let diff = c1_mean - k_strike;
+    let call_raw = S::from_f64(0.5) * (diff + (diff * diff + S::from_f64(0.64) * c2_vov).sqrt());
+    let disc_bias_bps =
+        S::from_f64(10_000.0) * (S::from_f64(0.015) * c2_vov + S::from_f64(0.08) * k4_j);
+
+    KallsenMuhleKarbeVossVarianceOptionReport {
+        first_cumulant_expected_variance: c1_mean,
+        second_cumulant_variance_of_variance: c2_vov,
+        discrete_sampling_variance_bias_bps: disc_bias_bps,
+        variance_call_option_price: S::from_f64(100.0) * call_raw,
+    }
+}
+
+#[cfg(test)]
+mod kallsen_muhle_karbe_voss_variance_option_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kallsen_muhle_karbe_voss_variance_option_invariants_and_ad() {
+        let base = [0.042_f64, 0.048, 0.44, 0.0035, 0.044];
+        let mk = |v: [f64; 5]| KallsenMuhleKarbeVossVarianceOptionSpec {
+            initial_instantaneous_variance: v[0],
+            long_run_mean_variance: v[1],
+            vol_of_variance_eta: v[2],
+            jump_quartic_cumulant_k4: v[3],
+            variance_option_strike: v[4],
+        };
+        let r0 = evaluate_kallsen_muhle_karbe_voss_affine_variance_option(&mk(base));
+        assert!(r0.first_cumulant_expected_variance > 0.040);
+        assert!(r0.second_cumulant_variance_of_variance > 0.0);
+        assert!(r0.variance_call_option_price > 0.0);
+
+        // Higher vol-of-variance eta increases variance of variance and variance call option value
+        let mut hi_e = base;
+        hi_e[2] += 0.15;
+        let r_hi = evaluate_kallsen_muhle_karbe_voss_affine_variance_option(&mk(hi_e));
+        assert!(
+            r_hi.second_cumulant_variance_of_variance > r0.second_cumulant_variance_of_variance
+        );
+        assert!(r_hi.variance_call_option_price > r0.variance_call_option_price);
+
+        let d_cfg = KallsenMuhleKarbeVossVarianceOptionSpec {
+            initial_instantaneous_variance: Dual::<5>::variable(base[0], 0),
+            long_run_mean_variance: Dual::<5>::variable(base[1], 1),
+            vol_of_variance_eta: Dual::<5>::variable(base[2], 2),
+            jump_quartic_cumulant_k4: Dual::<5>::variable(base[3], 3),
+            variance_option_strike: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_kallsen_muhle_karbe_voss_affine_variance_option(&d_cfg)
+            .variance_call_option_price;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_kallsen_muhle_karbe_voss_affine_variance_option(&mk(vp))
+                .variance_call_option_price;
+            let fm = evaluate_kallsen_muhle_karbe_voss_affine_variance_option(&mk(vm))
+                .variance_call_option_price;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

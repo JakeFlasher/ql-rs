@@ -4195,3 +4195,115 @@ mod chiarella_kang_nikitopoulos_hump_oil_vol_tests {
         }
     }
 }
+
+/// Configuration for the Bessembinder & Chan (1992, *Journal of Financial Economics*
+/// 32(2), 169-193) macroeconomic state variables & hedging-pressure futures risk premium model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BessembinderChanFuturesPremiumSpec<S> {
+    /// Short-term Treasury bill yield $y_{\text{TB}}$ (e.g. 0.042).
+    pub treasury_bill_yield: S,
+    /// Corporate Baa-over-Aaa default yield spread $\text{DEF}_t$ (e.g. 0.018).
+    pub junk_bond_default_spread: S,
+    /// Aggregate equity dividend yield $\text{DIV}_t$ (e.g. 0.026).
+    pub aggregate_dividend_yield: S,
+    /// Commercial hedger net short position share $H_t^{\text{short}}$ (e.g. 0.24).
+    pub commercial_net_short_hedging: S,
+    /// Commodity beta to macro default-spread factor $\beta_{\text{DEF}}$ (e.g. 1.35).
+    pub macro_default_spread_beta: S,
+}
+
+/// Output report for [`evaluate_bessembinder_chan_macro_hedging_futures_premium`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BessembinderChanFuturesPremiumReport<S> {
+    /// Macroeconomic latent factor expected futures return component (in bps/yr).
+    pub macro_instrumental_return_bps: S,
+    /// Own-market commercial hedging pressure risk premium component (in bps/yr).
+    pub commercial_hedging_pressure_bps: S,
+    /// Total forecastable annualized commodity futures excess return (in bps/yr).
+    pub forecasted_futures_excess_return_bps: S,
+    /// Implied equilibrium futures-to-expected-spot discount ratio.
+    pub futures_expected_spot_discount_ratio: S,
+}
+
+/// Evaluates the Bessembinder & Chan (1992) time-varying futures risk premium forecasting model.
+#[inline]
+pub fn evaluate_bessembinder_chan_macro_hedging_futures_premium<S: Real>(
+    cfg: &BessembinderChanFuturesPremiumSpec<S>,
+) -> BessembinderChanFuturesPremiumReport<S> {
+    let tb = cfg.treasury_bill_yield;
+    let def = cfg.junk_bond_default_spread.max_val(S::from_f64(0.001));
+    let div = cfg.aggregate_dividend_yield.max_val(S::from_f64(0.001));
+    let h_short = cfg.commercial_net_short_hedging;
+    let beta_def = cfg.macro_default_spread_beta;
+
+    // Bessembinder & Chan (1992): T-bill yield negatively forecasts futures returns; DEF and DIV positively forecast
+    let macro_rp =
+        beta_def * (S::from_f64(1.45) * def + S::from_f64(0.95) * div - S::from_f64(0.55) * tb);
+    let macro_bps = S::from_f64(10_000.0) * macro_rp;
+    let hedge_bps =
+        S::from_f64(10_000.0) * S::from_f64(0.14) * h_short * (S::one() + S::from_f64(5.0) * def);
+    let total_bps = macro_bps + hedge_bps;
+    let disc_ratio = (-total_bps / S::from_f64(10_000.0)).exp();
+
+    BessembinderChanFuturesPremiumReport {
+        macro_instrumental_return_bps: macro_bps,
+        commercial_hedging_pressure_bps: hedge_bps,
+        forecasted_futures_excess_return_bps: total_bps,
+        futures_expected_spot_discount_ratio: disc_ratio,
+    }
+}
+
+#[cfg(test)]
+mod bessembinder_chan_futures_premium_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bessembinder_chan_futures_premium_invariants_and_ad() {
+        let base = [0.042_f64, 0.018, 0.026, 0.24, 1.35];
+        let mk = |v: [f64; 5]| BessembinderChanFuturesPremiumSpec {
+            treasury_bill_yield: v[0],
+            junk_bond_default_spread: v[1],
+            aggregate_dividend_yield: v[2],
+            commercial_net_short_hedging: v[3],
+            macro_default_spread_beta: v[4],
+        };
+        let r0 = evaluate_bessembinder_chan_macro_hedging_futures_premium(&mk(base));
+        assert!(r0.macro_instrumental_return_bps > 0.0);
+        assert!(r0.commercial_hedging_pressure_bps > 0.0);
+        assert!(r0.forecasted_futures_excess_return_bps > 0.0);
+        assert!(r0.futures_expected_spot_discount_ratio < 1.0);
+
+        // Higher junk bond default spread increases forecasted futures risk premium
+        let mut hi_def = base;
+        hi_def[1] += 0.010;
+        let r_hi = evaluate_bessembinder_chan_macro_hedging_futures_premium(&mk(hi_def));
+        assert!(
+            r_hi.forecasted_futures_excess_return_bps > r0.forecasted_futures_excess_return_bps
+        );
+
+        let d_cfg = BessembinderChanFuturesPremiumSpec {
+            treasury_bill_yield: Dual::<5>::variable(base[0], 0),
+            junk_bond_default_spread: Dual::<5>::variable(base[1], 1),
+            aggregate_dividend_yield: Dual::<5>::variable(base[2], 2),
+            commercial_net_short_hedging: Dual::<5>::variable(base[3], 3),
+            macro_default_spread_beta: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_bessembinder_chan_macro_hedging_futures_premium(&d_cfg)
+            .forecasted_futures_excess_return_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_bessembinder_chan_macro_hedging_futures_premium(&mk(vp))
+                .forecasted_futures_excess_return_bps;
+            let fm = evaluate_bessembinder_chan_macro_hedging_futures_premium(&mk(vm))
+                .forecasted_futures_excess_return_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

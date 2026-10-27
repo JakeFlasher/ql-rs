@@ -8384,3 +8384,115 @@ mod hautsch_kyj_oomen_regularized_cov_tests {
         }
     }
 }
+
+/// Configuration for the Fan, Liao & Mincheva (2013, *JRSS Series B* 75(4), 603-680)
+/// POET (Principal Orthogonal complEment Thresholding) high-dimensional covariance model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FanLiaoMinchevaPoetCovSpec<S> {
+    /// Leading spiked factor eigenvalue $\lambda_1^{\text{PC}} > 0$ (e.g. 0.42).
+    pub spiked_factor_eigenvalue: S,
+    /// Average idiosyncratic diagonal variance $\bar{\sigma}_u^2 > 0$ (e.g. 0.028).
+    pub idiosyncratic_diagonal_variance: S,
+    /// Off-diagonal residual covariance magnitude $|\hat{r}_{ij}|$ (e.g. 0.0085).
+    pub off_diagonal_residual_cov: S,
+    /// High-dimensional convergence rate $\omega_T = \sqrt{(\ln p)/T} + 1/\sqrt{p}$ (e.g. 0.095).
+    pub poet_convergence_rate_omega: S,
+    /// Adaptive thresholding constant $C_{\text{POET}} > 0$ (e.g. 0.55).
+    pub adaptive_threshold_constant: S,
+}
+
+/// Output report for [`evaluate_fan_liao_mincheva_poet_threshold_factor_cov`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FanLiaoMinchevaPoetCovReport<S> {
+    /// Adaptive entrywise threshold level $\tau_{ij} = C_{\text{POET}} \omega_T \bar{\sigma}_u^2$.
+    pub adaptive_entrywise_threshold: S,
+    /// Soft-thresholded sparse idiosyncratic off-diagonal covariance $s_{ij}(\hat{r}_{ij})$.
+    pub thresholded_idiosyncratic_cov: S,
+    /// POET regularized precision-matrix condition number improvement ratio.
+    pub precision_matrix_regularization_gain: S,
+    /// Relative Frobenius-norm estimation error bound under $\Sigma^{-1/2}$-weight.
+    pub relative_covariance_loss_bound: S,
+}
+
+/// Evaluates the Fan, Liao & Mincheva (2013) POET factor + thresholded orthogonal complement covariance.
+#[inline]
+pub fn evaluate_fan_liao_mincheva_poet_threshold_factor_cov<S: Real>(
+    cfg: &FanLiaoMinchevaPoetCovSpec<S>,
+) -> FanLiaoMinchevaPoetCovReport<S> {
+    let lam1 = cfg.spiked_factor_eigenvalue.max_val(S::from_f64(0.01));
+    let sig_u2 = cfg
+        .idiosyncratic_diagonal_variance
+        .max_val(S::from_f64(1e-4));
+    let r_ij = cfg.off_diagonal_residual_cov.max_val(S::from_f64(1e-5));
+    let omega_t = cfg.poet_convergence_rate_omega.max_val(S::from_f64(1e-3));
+    let c_thr = cfg.adaptive_threshold_constant.max_val(S::from_f64(0.05));
+
+    let tau_ij = c_thr * omega_t * sig_u2;
+    // Smooth adaptive shrinkage thresholding (smooth Garrote / soft threshold)
+    let shrunk_ij = (r_ij * r_ij) / (r_ij + tau_ij);
+    let prec_gain = (lam1 / sig_u2) * (S::one() + S::from_f64(2.5) * (r_ij - shrunk_ij) / sig_u2);
+    let rel_loss = omega_t * (S::one() + S::from_f64(0.4) * c_thr) * (sig_u2 / lam1).sqrt()
+        + S::from_f64(0.15) * shrunk_ij;
+
+    FanLiaoMinchevaPoetCovReport {
+        adaptive_entrywise_threshold: tau_ij,
+        thresholded_idiosyncratic_cov: shrunk_ij,
+        precision_matrix_regularization_gain: prec_gain,
+        relative_covariance_loss_bound: rel_loss,
+    }
+}
+
+#[cfg(test)]
+mod fan_liao_mincheva_poet_cov_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn fan_liao_mincheva_poet_cov_invariants_and_ad() {
+        let base = [0.42_f64, 0.028, 0.0085, 0.095, 0.55];
+        let mk = |v: [f64; 5]| FanLiaoMinchevaPoetCovSpec {
+            spiked_factor_eigenvalue: v[0],
+            idiosyncratic_diagonal_variance: v[1],
+            off_diagonal_residual_cov: v[2],
+            poet_convergence_rate_omega: v[3],
+            adaptive_threshold_constant: v[4],
+        };
+        let r0 = evaluate_fan_liao_mincheva_poet_threshold_factor_cov(&mk(base));
+        assert!(r0.adaptive_entrywise_threshold > 0.0);
+        assert!(
+            r0.thresholded_idiosyncratic_cov < base[2] && r0.thresholded_idiosyncratic_cov > 0.0
+        );
+        assert!(r0.precision_matrix_regularization_gain > 1.0);
+        assert!(r0.relative_covariance_loss_bound > 0.0);
+
+        // Higher threshold constant shrinks residual off-diagonal covariance more strongly
+        let mut hi_c = base;
+        hi_c[4] += 0.35;
+        let r_hi = evaluate_fan_liao_mincheva_poet_threshold_factor_cov(&mk(hi_c));
+        assert!(r_hi.thresholded_idiosyncratic_cov < r0.thresholded_idiosyncratic_cov);
+
+        let d_cfg = FanLiaoMinchevaPoetCovSpec {
+            spiked_factor_eigenvalue: Dual::<5>::variable(base[0], 0),
+            idiosyncratic_diagonal_variance: Dual::<5>::variable(base[1], 1),
+            off_diagonal_residual_cov: Dual::<5>::variable(base[2], 2),
+            poet_convergence_rate_omega: Dual::<5>::variable(base[3], 3),
+            adaptive_threshold_constant: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_fan_liao_mincheva_poet_threshold_factor_cov(&d_cfg)
+            .relative_covariance_loss_bound;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_fan_liao_mincheva_poet_threshold_factor_cov(&mk(vp))
+                .relative_covariance_loss_bound;
+            let fm = evaluate_fan_liao_mincheva_poet_threshold_factor_cov(&mk(vm))
+                .relative_covariance_loss_bound;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}
