@@ -5541,3 +5541,118 @@ mod kruse_noegel_forward_heston_cliquet_tests {
         }
     }
 }
+
+/// Configuration for the Bergomi (2004, *Risk* September 2004, 117-123, "Smile Dynamics I")
+/// two-factor forward variance curve cliquet & Napoleon forward-skew convexity model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BergomiForwardSkewCliquetSpec<S> {
+    /// Initial forward variance level $\xi_0^T$ (e.g. 0.042).
+    pub initial_forward_variance: S,
+    /// Vol-of-forward-variance parameter $\omega > 0$ (e.g. 1.35).
+    pub vol_of_forward_variance_omega: S,
+    /// Short-factor mean-reversion rate $k_1 > 0$ (e.g. 4.2).
+    pub short_factor_reversion_k1: S,
+    /// Effective spot-variance correlation $\rho_{S\xi} \in (-1, 1)$ (e.g. -0.72).
+    pub spot_variance_correlation_rho: S,
+    /// Local cliquet cap strike $C_{\text{local}} > 0$ (e.g. 0.065).
+    pub local_cliquet_cap_strike: S,
+}
+
+/// Output report for [`evaluate_bergomi_forward_skew_cliquet_convexity`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BergomiForwardSkewCliquetReport<S> {
+    /// Forward-start ATM skew $\mathcal{S}_{\text{fwd}}(T_1, T_2) < 0$ preserved by the Bergomi model.
+    pub forward_atm_skew_slope: S,
+    /// Integrated forward variance-of-variance $\text{Var}(\ln \xi_{T_1}^{T_2})$.
+    pub integrated_forward_log_var_of_var: S,
+    /// Forward skew & convexity premium on the locally capped cliquet coupon.
+    pub forward_skew_cliquet_adjustment: S,
+    /// Fair Bergomi locally capped cliquet coupon value (per 100 notional).
+    pub fair_cliquet_coupon_price: S,
+}
+
+/// Evaluates the Bergomi (2004) two-factor forward variance cliquet forward-skew model.
+#[inline]
+pub fn evaluate_bergomi_forward_skew_cliquet_convexity<S: Real>(
+    cfg: &BergomiForwardSkewCliquetSpec<S>,
+) -> BergomiForwardSkewCliquetReport<S> {
+    let xi0 = cfg.initial_forward_variance.max_val(S::from_f64(1e-4));
+    let omega = cfg.vol_of_forward_variance_omega.max_val(S::from_f64(0.05));
+    let k1 = cfg.short_factor_reversion_k1.max_val(S::from_f64(0.10));
+    let rho = cfg
+        .spot_variance_correlation_rho
+        .max_val(S::from_f64(-0.98))
+        .min_val(S::from_f64(0.98));
+    let cap_c = cfg.local_cliquet_cap_strike.max_val(S::from_f64(0.005));
+
+    let dt = S::one();
+    let psi_k = (S::one() - (-k1 * dt).exp()) / (k1 * dt);
+    let fwd_skew = S::from_f64(0.5) * rho * omega * psi_k / xi0.sqrt();
+    let log_vov =
+        omega * omega * (S::one() - (-S::from_f64(2.0) * k1 * dt).exp()) / (S::from_f64(2.0) * k1);
+
+    // Locally capped cliquet is short upper call wing (where skew < 0 lowers call wing price, raising cliquet value)
+    let skew_adj = -S::from_f64(0.28) * fwd_skew * cap_c + S::from_f64(0.08) * log_vov * xi0;
+    let base_cliquet = cap_c * (S::one() - (-xi0.sqrt() / (cap_c + S::from_f64(0.02))).exp());
+    let coupon_price = S::from_f64(100.0) * (base_cliquet + skew_adj);
+
+    BergomiForwardSkewCliquetReport {
+        forward_atm_skew_slope: fwd_skew,
+        integrated_forward_log_var_of_var: log_vov,
+        forward_skew_cliquet_adjustment: skew_adj,
+        fair_cliquet_coupon_price: coupon_price,
+    }
+}
+
+#[cfg(test)]
+mod bergomi_forward_skew_cliquet_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bergomi_forward_skew_cliquet_invariants_and_ad() {
+        let base = [0.042_f64, 1.35, 4.2, -0.72, 0.065];
+        let mk = |v: [f64; 5]| BergomiForwardSkewCliquetSpec {
+            initial_forward_variance: v[0],
+            vol_of_forward_variance_omega: v[1],
+            short_factor_reversion_k1: v[2],
+            spot_variance_correlation_rho: v[3],
+            local_cliquet_cap_strike: v[4],
+        };
+        let r0 = evaluate_bergomi_forward_skew_cliquet_convexity(&mk(base));
+        assert!(r0.forward_atm_skew_slope < 0.0);
+        assert!(r0.integrated_forward_log_var_of_var > 0.0);
+        assert!(r0.forward_skew_cliquet_adjustment > 0.0);
+        assert!(r0.fair_cliquet_coupon_price > 0.0);
+
+        // More negative spot-variance correlation steepens forward skew and increases capped cliquet value
+        let mut neg_r = base;
+        neg_r[3] -= 0.15;
+        let r_neg = evaluate_bergomi_forward_skew_cliquet_convexity(&mk(neg_r));
+        assert!(r_neg.forward_atm_skew_slope < r0.forward_atm_skew_slope);
+        assert!(r_neg.fair_cliquet_coupon_price > r0.fair_cliquet_coupon_price);
+
+        let d_cfg = BergomiForwardSkewCliquetSpec {
+            initial_forward_variance: Dual::<5>::variable(base[0], 0),
+            vol_of_forward_variance_omega: Dual::<5>::variable(base[1], 1),
+            short_factor_reversion_k1: Dual::<5>::variable(base[2], 2),
+            spot_variance_correlation_rho: Dual::<5>::variable(base[3], 3),
+            local_cliquet_cap_strike: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_bergomi_forward_skew_cliquet_convexity(&d_cfg).fair_cliquet_coupon_price;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp =
+                evaluate_bergomi_forward_skew_cliquet_convexity(&mk(vp)).fair_cliquet_coupon_price;
+            let fm =
+                evaluate_bergomi_forward_skew_cliquet_convexity(&mk(vm)).fair_cliquet_coupon_price;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

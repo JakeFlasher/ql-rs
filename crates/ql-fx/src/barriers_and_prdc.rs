@@ -4450,3 +4450,113 @@ mod mancini_ranaldo_wrampelmeyer_fx_liquidity_tests {
         }
     }
 }
+
+/// Configuration for the Menkhoff, Sarno, Schmeling & Schrimpf (2012, *Journal of
+/// Financial Economics* 106(3), 660-684) currency momentum & limits-to-arbitrage model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MenkhoffSarnoSchmelingSchrimpfFxMomentumSpec<S> {
+    /// Past formation-period currency excess return spread $R^{\text{form}}_{t-k,t}$ (e.g. 0.085).
+    pub formation_period_excess_return: S,
+    /// Idiosyncratic exchange rate volatility $\sigma_{\text{idio}}$ (e.g. 0.11).
+    pub idiosyncratic_fx_volatility: S,
+    /// Effective round-trip bid-ask transaction cost (in bps, e.g. 18.0).
+    pub effective_transaction_cost_bps: S,
+    /// Country sovereign / convertibility risk index $\text{CR}_i > 0$ (e.g. 1.35).
+    pub country_convertibility_risk: S,
+    /// Portfolio monthly turnover fraction $\tau_{\text{turn}} \in (0, 1)$ (e.g. 0.32).
+    pub monthly_turnover_fraction: S,
+}
+
+/// Output report for [`evaluate_menkhoff_sarno_schmeling_schrimpf_fx_momentum_limits`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MenkhoffSarnoSchmelingSchrimpfFxMomentumReport<S> {
+    /// Gross annualized currency momentum continuation return (in bps/yr).
+    pub gross_fx_momentum_return_bps: S,
+    /// Limits-to-arbitrage amplification multiplier $> 1$ from idiosyncratic vol & country risk.
+    pub limits_to_arbitrage_multiplier: S,
+    /// Annualized turnover-weighted transaction cost drag (in bps/yr).
+    pub annualized_transaction_cost_drag_bps: S,
+    /// Net implemented currency momentum excess return (in bps/yr).
+    pub net_fx_momentum_return_bps: S,
+}
+
+/// Evaluates the Menkhoff, Sarno, Schmeling & Schrimpf (2012) currency momentum & limits-to-arbitrage model.
+#[inline]
+pub fn evaluate_menkhoff_sarno_schmeling_schrimpf_fx_momentum_limits<S: Real>(
+    cfg: &MenkhoffSarnoSchmelingSchrimpfFxMomentumSpec<S>,
+) -> MenkhoffSarnoSchmelingSchrimpfFxMomentumReport<S> {
+    let r_form = cfg.formation_period_excess_return;
+    let sig_id = cfg.idiosyncratic_fx_volatility.max_val(S::from_f64(0.01));
+    let tc_bps = cfg.effective_transaction_cost_bps.max_val(S::from_f64(0.5));
+    let c_risk = cfg.country_convertibility_risk.max_val(S::from_f64(0.1));
+    let turn = cfg
+        .monthly_turnover_fraction
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(1.0));
+
+    // Limits to arbitrage (idiosyncratic volatility + country risk) slow fundamental convergence and amplify momentum
+    let lta_mult = S::one() + S::from_f64(2.4) * sig_id + S::from_f64(0.18) * c_risk;
+    let gross_mom_bps = S::from_f64(10_000.0) * S::from_f64(0.62) * r_form * lta_mult;
+    let tc_drag_bps = S::from_f64(12.0) * turn * tc_bps * (S::one() + S::from_f64(0.10) * c_risk);
+    let net_mom_bps = gross_mom_bps - tc_drag_bps;
+
+    MenkhoffSarnoSchmelingSchrimpfFxMomentumReport {
+        gross_fx_momentum_return_bps: gross_mom_bps,
+        limits_to_arbitrage_multiplier: lta_mult,
+        annualized_transaction_cost_drag_bps: tc_drag_bps,
+        net_fx_momentum_return_bps: net_mom_bps,
+    }
+}
+
+#[cfg(test)]
+mod menkhoff_sarno_schmeling_schrimpf_fx_momentum_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn menkhoff_sarno_schmeling_schrimpf_fx_momentum_invariants_and_ad() {
+        let base = [0.085_f64, 0.11, 18.0, 1.35, 0.32];
+        let mk = |v: [f64; 5]| MenkhoffSarnoSchmelingSchrimpfFxMomentumSpec {
+            formation_period_excess_return: v[0],
+            idiosyncratic_fx_volatility: v[1],
+            effective_transaction_cost_bps: v[2],
+            country_convertibility_risk: v[3],
+            monthly_turnover_fraction: v[4],
+        };
+        let r0 = evaluate_menkhoff_sarno_schmeling_schrimpf_fx_momentum_limits(&mk(base));
+        assert!(r0.limits_to_arbitrage_multiplier > 1.0);
+        assert!(r0.gross_fx_momentum_return_bps > 0.0);
+        assert!(r0.annualized_transaction_cost_drag_bps > 0.0);
+        assert!(r0.net_fx_momentum_return_bps > 0.0);
+
+        // Higher idiosyncratic FX volatility increases limits-to-arbitrage multiplier and gross momentum return
+        let mut hi_vol = base;
+        hi_vol[1] += 0.04;
+        let r_hi = evaluate_menkhoff_sarno_schmeling_schrimpf_fx_momentum_limits(&mk(hi_vol));
+        assert!(r_hi.gross_fx_momentum_return_bps > r0.gross_fx_momentum_return_bps);
+
+        let d_cfg = MenkhoffSarnoSchmelingSchrimpfFxMomentumSpec {
+            formation_period_excess_return: Dual::<5>::variable(base[0], 0),
+            idiosyncratic_fx_volatility: Dual::<5>::variable(base[1], 1),
+            effective_transaction_cost_bps: Dual::<5>::variable(base[2], 2),
+            country_convertibility_risk: Dual::<5>::variable(base[3], 3),
+            monthly_turnover_fraction: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_menkhoff_sarno_schmeling_schrimpf_fx_momentum_limits(&d_cfg)
+            .net_fx_momentum_return_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_menkhoff_sarno_schmeling_schrimpf_fx_momentum_limits(&mk(vp))
+                .net_fx_momentum_return_bps;
+            let fm = evaluate_menkhoff_sarno_schmeling_schrimpf_fx_momentum_limits(&mk(vm))
+                .net_fx_momentum_return_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

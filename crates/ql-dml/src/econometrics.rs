@@ -8263,3 +8263,124 @@ mod mancini_reno_threshold_jump_drift_tests {
         }
     }
 }
+
+/// Configuration for the Hautsch, Kyj & Oomen (2012, *Journal of Applied Econometrics*
+/// 27(4), 625-645) refresh-time blocking & spectral-regularized realized covariance model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HautschKyjOomenRegularizedCovSpec<S> {
+    /// Sample refresh-time smallest eigenvalue $\lambda_{\min}^{\text{raw}}$ (e.g. 0.000035).
+    pub raw_smallest_eigenvalue: S,
+    /// Factor-target prior eigenvalue floor $\lambda_{\text{target}} > \lambda_{\min}^{\text{raw}}$ (e.g. 0.00014).
+    pub factor_target_eigenvalue: S,
+    /// Cross-sectional dimension-to-refresh-sample ratio $p / N_{\text{RT}}$ (e.g. 0.45).
+    pub dimension_to_refresh_sample_ratio: S,
+    /// Asynchronous Epps-effect liquidity lag attenuation $\theta_{\text{Epps}} > 0$ (e.g. 0.24).
+    pub asynchronous_epps_attenuation: S,
+    /// Dominant market factor eigenvalue $\lambda_{\max}$ (e.g. 0.0032).
+    pub dominant_market_eigenvalue: S,
+}
+
+/// Output report for [`evaluate_hautsch_kyj_oomen_regularized_realized_cov`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HautschKyjOomenRegularizedCovReport<S> {
+    /// Optimal spectral shrinkage weight $\alpha_{\text{HKO}} \in (0, 1)$ toward factor target.
+    pub optimal_spectral_shrinkage_alpha: S,
+    /// Regularized smallest eigenvalue $\lambda_{\min}^{\text{HKO}} > \lambda_{\min}^{\text{raw}}$.
+    pub regularized_smallest_eigenvalue: S,
+    /// Epps-corrected and regularized condition number $\kappa(\Sigma_{\text{HKO}})$.
+    pub regularized_condition_number: S,
+    /// Out-of-sample minimum-variance portfolio tracking volatility.
+    pub regularized_portfolio_volatility: S,
+}
+
+/// Evaluates the Hautsch, Kyj & Oomen (2012) blocking & regularized realized covariance estimator.
+#[inline]
+pub fn evaluate_hautsch_kyj_oomen_regularized_realized_cov<S: Real>(
+    cfg: &HautschKyjOomenRegularizedCovSpec<S>,
+) -> HautschKyjOomenRegularizedCovReport<S> {
+    let lam_min = cfg.raw_smallest_eigenvalue.max_val(S::from_f64(1e-7));
+    let lam_tgt = cfg
+        .factor_target_eigenvalue
+        .max_val(lam_min + S::from_f64(1e-6));
+    let p_over_n = cfg
+        .dimension_to_refresh_sample_ratio
+        .max_val(S::from_f64(0.02));
+    let epps = cfg.asynchronous_epps_attenuation.max_val(S::from_f64(0.01));
+    let lam_max = cfg
+        .dominant_market_eigenvalue
+        .max_val(lam_tgt + S::from_f64(1e-4));
+
+    // Shrinkage intensity rises with Marchenko-Pastur ratio p/N_RT and Epps asynchronous noise
+    let raw_alpha = p_over_n * (S::one() + S::from_f64(0.8) * epps);
+    let alpha = raw_alpha / (S::one() + raw_alpha);
+
+    // Blocking & refresh-time correction lifts downward-biased correlation and regularizes extreme eigenvalues
+    let reg_min = (S::one() - alpha) * lam_min + alpha * lam_tgt;
+    let reg_max =
+        lam_max * (S::one() + S::from_f64(0.18) * epps * (S::one() - S::from_f64(0.5) * alpha));
+    let cond_num = reg_max / reg_min;
+    let port_vol = (S::from_f64(0.65) * reg_min + S::from_f64(0.08) * reg_max).sqrt();
+
+    HautschKyjOomenRegularizedCovReport {
+        optimal_spectral_shrinkage_alpha: alpha,
+        regularized_smallest_eigenvalue: reg_min,
+        regularized_condition_number: cond_num,
+        regularized_portfolio_volatility: port_vol,
+    }
+}
+
+#[cfg(test)]
+mod hautsch_kyj_oomen_regularized_cov_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn hautsch_kyj_oomen_regularized_cov_invariants_and_ad() {
+        let base = [0.000035_f64, 0.00014, 0.45, 0.24, 0.0032];
+        let mk = |v: [f64; 5]| HautschKyjOomenRegularizedCovSpec {
+            raw_smallest_eigenvalue: v[0],
+            factor_target_eigenvalue: v[1],
+            dimension_to_refresh_sample_ratio: v[2],
+            asynchronous_epps_attenuation: v[3],
+            dominant_market_eigenvalue: v[4],
+        };
+        let r0 = evaluate_hautsch_kyj_oomen_regularized_realized_cov(&mk(base));
+        assert!(
+            r0.optimal_spectral_shrinkage_alpha > 0.0 && r0.optimal_spectral_shrinkage_alpha < 1.0
+        );
+        assert!(r0.regularized_smallest_eigenvalue > base[0]);
+        assert!(r0.regularized_condition_number < base[4] / base[0]);
+        assert!(r0.regularized_portfolio_volatility > 0.0);
+
+        // Higher dimension-to-sample ratio increases spectral shrinkage alpha and lifts smallest eigenvalue
+        let mut hi_p = base;
+        hi_p[2] += 0.25;
+        let r_hi = evaluate_hautsch_kyj_oomen_regularized_realized_cov(&mk(hi_p));
+        assert!(r_hi.optimal_spectral_shrinkage_alpha > r0.optimal_spectral_shrinkage_alpha);
+        assert!(r_hi.regularized_smallest_eigenvalue > r0.regularized_smallest_eigenvalue);
+
+        let d_cfg = HautschKyjOomenRegularizedCovSpec {
+            raw_smallest_eigenvalue: Dual::<5>::variable(base[0], 0),
+            factor_target_eigenvalue: Dual::<5>::variable(base[1], 1),
+            dimension_to_refresh_sample_ratio: Dual::<5>::variable(base[2], 2),
+            asynchronous_epps_attenuation: Dual::<5>::variable(base[3], 3),
+            dominant_market_eigenvalue: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_hautsch_kyj_oomen_regularized_realized_cov(&d_cfg)
+            .regularized_portfolio_volatility;
+        let h = 1e-7;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_hautsch_kyj_oomen_regularized_realized_cov(&mk(vp))
+                .regularized_portfolio_volatility;
+            let fm = evaluate_hautsch_kyj_oomen_regularized_realized_cov(&mk(vm))
+                .regularized_portfolio_volatility;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

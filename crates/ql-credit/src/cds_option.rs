@@ -5333,3 +5333,116 @@ mod augustin_sovereign_cds_slope_tests {
         }
     }
 }
+
+/// Configuration for the Junge & Trolle (2015, *Liquidity Risk in Credit Default Swap Markets*)
+/// four-beta Liquidity-Adjusted CAPM for CDS spreads and excess returns.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JungeTrolleCdsLiquidityBetaSpec<S> {
+    /// Expected default-loss intensity spread $s^{\text{def}}$ (in bps, e.g. 125.0).
+    pub pure_default_spread_bps: S,
+    /// Contract bid-ask relative transaction cost $c_{i,t}$ (in bps, e.g. 9.5).
+    pub contract_bid_ask_cost_bps: S,
+    /// Market-wide CDS illiquidity shock $L_t^{\text{CDS}}$ (in bps, e.g. 14.0).
+    pub market_cds_illiquidity_bps: S,
+    /// Return-to-market-illiquidity flight-to-quality beta $\beta^{\text{LCAPM}}_3 > 0$ (e.g. 1.32).
+    pub illiquidity_return_beta: S,
+    /// Commonality-in-illiquidity beta $\beta^{\text{LCAPM}}_2 > 0$ (e.g. 0.48).
+    pub illiquidity_commonality_beta: S,
+}
+
+/// Output report for [`evaluate_junge_trolle_cds_market_liquidity_beta`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JungeTrolleCdsLiquidityBetaReport<S> {
+    /// Level transaction-cost amortized spread component (in bps).
+    pub expected_transaction_cost_spread_bps: S,
+    /// Systematic liquidity-risk-beta compensation component (in bps).
+    pub systematic_liquidity_beta_premium_bps: S,
+    /// Total Junge-Trolle equilibrium CDS spread (in bps).
+    pub total_liquidity_adjusted_cds_spread_bps: S,
+    /// Share of total CDS spread attributable to level + systematic liquidity risk $\in (0, 1)$.
+    pub total_liquidity_share_of_cds_spread: S,
+}
+
+/// Evaluates the Junge & Trolle (2015) CDS market liquidity risk beta pricing model.
+#[inline]
+pub fn evaluate_junge_trolle_cds_market_liquidity_beta<S: Real>(
+    cfg: &JungeTrolleCdsLiquidityBetaSpec<S>,
+) -> JungeTrolleCdsLiquidityBetaReport<S> {
+    let s_def = cfg.pure_default_spread_bps.max_val(S::from_f64(1.0));
+    let c_ba = cfg.contract_bid_ask_cost_bps.max_val(S::from_f64(0.1));
+    let l_mkt = cfg.market_cds_illiquidity_bps.max_val(S::from_f64(0.5));
+    let beta3 = cfg.illiquidity_return_beta.max_val(S::from_f64(0.05));
+    let beta2 = cfg.illiquidity_commonality_beta.max_val(S::from_f64(0.01));
+
+    let level_tc_bps = S::from_f64(1.45) * c_ba;
+    let sys_beta_prem_bps = l_mkt * (S::from_f64(0.95) * beta3 + S::from_f64(0.65) * beta2);
+    let liq_total = level_tc_bps + sys_beta_prem_bps;
+    let total_cds = s_def + liq_total;
+    let liq_share = liq_total / total_cds;
+
+    JungeTrolleCdsLiquidityBetaReport {
+        expected_transaction_cost_spread_bps: level_tc_bps,
+        systematic_liquidity_beta_premium_bps: sys_beta_prem_bps,
+        total_liquidity_adjusted_cds_spread_bps: total_cds,
+        total_liquidity_share_of_cds_spread: liq_share,
+    }
+}
+
+#[cfg(test)]
+mod junge_trolle_cds_liquidity_beta_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn junge_trolle_cds_liquidity_beta_invariants_and_ad() {
+        let base = [125.0_f64, 9.5, 14.0, 1.32, 0.48];
+        let mk = |v: [f64; 5]| JungeTrolleCdsLiquidityBetaSpec {
+            pure_default_spread_bps: v[0],
+            contract_bid_ask_cost_bps: v[1],
+            market_cds_illiquidity_bps: v[2],
+            illiquidity_return_beta: v[3],
+            illiquidity_commonality_beta: v[4],
+        };
+        let r0 = evaluate_junge_trolle_cds_market_liquidity_beta(&mk(base));
+        assert!(r0.expected_transaction_cost_spread_bps > 0.0);
+        assert!(r0.systematic_liquidity_beta_premium_bps > 0.0);
+        assert!(r0.total_liquidity_adjusted_cds_spread_bps > base[0]);
+        assert!(
+            r0.total_liquidity_share_of_cds_spread > 0.15
+                && r0.total_liquidity_share_of_cds_spread < 0.50
+        );
+
+        // Higher systematic illiquidity return beta increases CDS spread
+        let mut hi_b = base;
+        hi_b[3] += 0.25;
+        let r_hi = evaluate_junge_trolle_cds_market_liquidity_beta(&mk(hi_b));
+        assert!(
+            r_hi.total_liquidity_adjusted_cds_spread_bps
+                > r0.total_liquidity_adjusted_cds_spread_bps
+        );
+
+        let d_cfg = JungeTrolleCdsLiquidityBetaSpec {
+            pure_default_spread_bps: Dual::<5>::variable(base[0], 0),
+            contract_bid_ask_cost_bps: Dual::<5>::variable(base[1], 1),
+            market_cds_illiquidity_bps: Dual::<5>::variable(base[2], 2),
+            illiquidity_return_beta: Dual::<5>::variable(base[3], 3),
+            illiquidity_commonality_beta: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_junge_trolle_cds_market_liquidity_beta(&d_cfg)
+            .total_liquidity_adjusted_cds_spread_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_junge_trolle_cds_market_liquidity_beta(&mk(vp))
+                .total_liquidity_adjusted_cds_spread_bps;
+            let fm = evaluate_junge_trolle_cds_market_liquidity_beta(&mk(vm))
+                .total_liquidity_adjusted_cds_spread_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

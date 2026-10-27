@@ -8040,3 +8040,122 @@ mod brodie_daubechies_de_mol_sparse_markowitz_tests {
         }
     }
 }
+
+/// Configuration for the Frahm & Memmel (2010, *Journal of Econometrics* 159(2), 289-302)
+/// Stein-type dominating shrinkage estimator for the global minimum-variance portfolio.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrahmMemmelDominatingMinVarSpec<S> {
+    /// Sample global minimum-variance portfolio variance $\hat{\sigma}_{\text{GMV}}^2$ (e.g. 0.018).
+    pub sample_gmv_variance: S,
+    /// Naive $1/N$ reference portfolio variance $\hat{\sigma}_{\text{naive}}^2 > \hat{\sigma}_{\text{GMV}}^2$ (e.g. 0.026).
+    pub naive_reference_variance: S,
+    /// Number of risky assets $N \ge 4$ (e.g. 30.0).
+    pub asset_count_n: S,
+    /// Estimation sample length $T > N + 2$ (e.g. 120.0).
+    pub sample_length_t: S,
+    /// Active sample GMV weight coordinate $\hat{w}_{1,\text{GMV}}$ (e.g. 0.085).
+    pub sample_gmv_active_weight: S,
+}
+
+/// Output report for [`evaluate_frahm_memmel_dominating_shrinkage_min_variance`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrahmMemmelDominatingMinVarReport<S> {
+    /// Frahm-Memmel Stein shrinkage intensity $\kappa_{\text{FM}} \in (0, 1)$ toward naive $1/N$.
+    pub stein_shrinkage_intensity_kappa: S,
+    /// Shrunk dominating minimum-variance portfolio weight $w_{1,\text{FM}}$.
+    pub dominating_shrunk_weight: S,
+    /// Out-of-sample variance reduction over sample GMV (in bps of variance).
+    pub out_of_sample_variance_reduction_bps: S,
+    /// Expected out-of-sample portfolio volatility under dominating shrinkage.
+    pub expected_oos_portfolio_volatility: S,
+}
+
+/// Evaluates the Frahm & Memmel (2010) dominating shrinkage minimum-variance portfolio estimator.
+#[inline]
+pub fn evaluate_frahm_memmel_dominating_shrinkage_min_variance<S: Real>(
+    cfg: &FrahmMemmelDominatingMinVarSpec<S>,
+) -> FrahmMemmelDominatingMinVarReport<S> {
+    let var_gmv = cfg.sample_gmv_variance.max_val(S::from_f64(1e-4));
+    let var_naive = cfg
+        .naive_reference_variance
+        .max_val(var_gmv + S::from_f64(1e-4));
+    let n = cfg.asset_count_n.max_val(S::from_f64(4.0));
+    let t_obs = cfg.sample_length_t.max_val(n + S::from_f64(4.0));
+    let w_gmv = cfg.sample_gmv_active_weight;
+
+    // Frahm & Memmel (2010, Theorem 2): optimal Stein factor (N - 3) / (T - N + 2) scaled by variance ratio
+    let dof_factor = (n - S::from_f64(3.0)) / (t_obs - n + S::from_f64(2.0));
+    let rel_gap = (var_naive - var_gmv) / var_gmv;
+    let raw_kappa = dof_factor / (dof_factor + rel_gap);
+    let kappa = raw_kappa / (S::one() + S::from_f64(0.15) * raw_kappa);
+
+    let w_naive = S::one() / n;
+    let w_fm = (S::one() - kappa) * w_gmv + kappa * w_naive;
+
+    // Out-of-sample plug-in loss multiplier is (T - 2) / (T - N - 1); Stein shrinkage reduces OOS variance
+    let oos_plugin_var = var_gmv * (t_obs - S::from_f64(2.0)) / (t_obs - n - S::one());
+    let var_red = kappa * (oos_plugin_var - var_gmv) * (S::one() + S::from_f64(0.2) * w_gmv.abs());
+    let oos_vol = (oos_plugin_var - var_red).max_val(var_gmv).sqrt();
+
+    FrahmMemmelDominatingMinVarReport {
+        stein_shrinkage_intensity_kappa: kappa,
+        dominating_shrunk_weight: w_fm,
+        out_of_sample_variance_reduction_bps: S::from_f64(10_000.0) * var_red,
+        expected_oos_portfolio_volatility: oos_vol,
+    }
+}
+
+#[cfg(test)]
+mod frahm_memmel_dominating_min_variance_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn frahm_memmel_dominating_min_variance_invariants_and_ad() {
+        let base = [0.018_f64, 0.026, 30.0, 120.0, 0.085];
+        let mk = |v: [f64; 5]| FrahmMemmelDominatingMinVarSpec {
+            sample_gmv_variance: v[0],
+            naive_reference_variance: v[1],
+            asset_count_n: v[2],
+            sample_length_t: v[3],
+            sample_gmv_active_weight: v[4],
+        };
+        let r0 = evaluate_frahm_memmel_dominating_shrinkage_min_variance(&mk(base));
+        assert!(
+            r0.stein_shrinkage_intensity_kappa > 0.0 && r0.stein_shrinkage_intensity_kappa < 1.0
+        );
+        assert!(r0.dominating_shrunk_weight > 1.0 / 30.0 && r0.dominating_shrunk_weight < 0.085);
+        assert!(r0.out_of_sample_variance_reduction_bps > 0.0);
+        assert!(r0.expected_oos_portfolio_volatility > base[0].sqrt());
+
+        // Larger sample length T reduces estimation error and lowers shrinkage intensity kappa
+        let mut hi_t = base;
+        hi_t[3] += 60.0;
+        let r_hi = evaluate_frahm_memmel_dominating_shrinkage_min_variance(&mk(hi_t));
+        assert!(r_hi.stein_shrinkage_intensity_kappa < r0.stein_shrinkage_intensity_kappa);
+
+        let d_cfg = FrahmMemmelDominatingMinVarSpec {
+            sample_gmv_variance: Dual::<5>::variable(base[0], 0),
+            naive_reference_variance: Dual::<5>::variable(base[1], 1),
+            asset_count_n: Dual::<5>::variable(base[2], 2),
+            sample_length_t: Dual::<5>::variable(base[3], 3),
+            sample_gmv_active_weight: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_frahm_memmel_dominating_shrinkage_min_variance(&d_cfg)
+            .dominating_shrunk_weight;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_frahm_memmel_dominating_shrinkage_min_variance(&mk(vp))
+                .dominating_shrunk_weight;
+            let fm = evaluate_frahm_memmel_dominating_shrinkage_min_variance(&mk(vm))
+                .dominating_shrunk_weight;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-7);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

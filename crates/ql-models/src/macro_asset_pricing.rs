@@ -8401,3 +8401,126 @@ mod kogan_papanikolaou_seru_stoffman_patent_sdf_tests {
         }
     }
 }
+
+/// Configuration for the Kung & Schmid (2015, *Journal of Finance* 70(3), 1001-1037)
+/// endogenous R&D innovation, sustained growth & long-run risk SDF model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KungSchmidEndogenousRdLrrSdfConfig<S> {
+    /// Corporate R&D investment-to-GDP intensity $S_t / Y_t$ (e.g. 0.036).
+    pub rd_investment_to_output_ratio: S,
+    /// R&D congestion / elasticity parameter $\eta_{\text{RD}} \in (0, 1)$ (e.g. 0.82).
+    pub rd_innovation_elasticity_eta: S,
+    /// Patent obsolescence / knowledge depreciation rate $\phi_{\text{obs}} > 0$ (e.g. 0.14).
+    pub patent_obsolescence_rate: S,
+    /// Epstein-Zin relative risk aversion $\gamma > 1$ (e.g. 8.5).
+    pub epstein_zin_risk_aversion: S,
+    /// Epstein-Zin preference for early resolution of uncertainty $\gamma - 1/\psi > 0$ (e.g. 7.8).
+    pub early_resolution_preference_wedge: S,
+}
+
+/// Output report for [`evaluate_kung_schmid_endogenous_rd_long_run_risk_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KungSchmidEndogenousRdLrrSdfReport<S> {
+    /// Endogenous long-run productivity growth rate $g^*_{\text{RD}}$ (in bps/yr).
+    pub endogenous_productivity_growth_bps: S,
+    /// Persistence-weighted long-run R&D shock volatility exposure.
+    pub endogenous_long_run_risk_exposure: S,
+    /// Epstein-Zin market price of endogenous R&D long-run risk.
+    pub endogenous_lrr_market_price_of_risk: S,
+    /// Equilibrium innovation-driven equity risk premium (in bps/yr).
+    pub endogenous_rd_equity_risk_premium_bps: S,
+}
+
+/// Evaluates the Kung & Schmid (2015) endogenous R&D innovation & long-run risk SDF model.
+#[inline]
+pub fn evaluate_kung_schmid_endogenous_rd_long_run_risk_sdf<S: Real>(
+    cfg: &KungSchmidEndogenousRdLrrSdfConfig<S>,
+) -> KungSchmidEndogenousRdLrrSdfReport<S> {
+    let s_y = cfg
+        .rd_investment_to_output_ratio
+        .max_val(S::from_f64(0.002));
+    let eta = cfg
+        .rd_innovation_elasticity_eta
+        .max_val(S::from_f64(0.10))
+        .min_val(S::from_f64(0.98));
+    let phi = cfg.patent_obsolescence_rate.max_val(S::from_f64(0.02));
+    let gamma = cfg.epstein_zin_risk_aversion.max_val(S::from_f64(1.1));
+    let ez_wedge = cfg
+        .early_resolution_preference_wedge
+        .max_val(S::from_f64(0.1));
+
+    // Endogenous variety accumulation growth: g_N = chi * (S/Y)^eta - phi
+    let gross_innov = S::from_f64(0.28) * s_y.pow(eta);
+    let net_growth_bps = S::from_f64(10_000.0) * (gross_innov - S::from_f64(0.12) * phi);
+
+    // Lower obsolescence phi increases persistence of R&D-driven productivity growth (long-run risk channel)
+    let lrr_exposure = gross_innov / (phi + S::from_f64(0.04));
+    // Calibrated long-run-risk price: the 7.5% scale is consistent with the
+    // observed innovation-premium magnitude at the reference calibration.
+    let mpr_lrr =
+        S::from_f64(0.075) * ez_wedge * lrr_exposure * (S::one() + S::from_f64(0.04) * gamma);
+    let erp_bps = S::from_f64(10_000.0) * mpr_lrr * (S::from_f64(0.15) + lrr_exposure);
+
+    KungSchmidEndogenousRdLrrSdfReport {
+        endogenous_productivity_growth_bps: net_growth_bps,
+        endogenous_long_run_risk_exposure: lrr_exposure,
+        endogenous_lrr_market_price_of_risk: mpr_lrr,
+        endogenous_rd_equity_risk_premium_bps: erp_bps,
+    }
+}
+
+#[cfg(test)]
+mod kung_schmid_endogenous_rd_lrr_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kung_schmid_endogenous_rd_lrr_sdf_invariants_and_ad() {
+        let base = [0.036_f64, 0.82, 0.14, 8.5, 7.8];
+        let mk = |v: [f64; 5]| KungSchmidEndogenousRdLrrSdfConfig {
+            rd_investment_to_output_ratio: v[0],
+            rd_innovation_elasticity_eta: v[1],
+            patent_obsolescence_rate: v[2],
+            epstein_zin_risk_aversion: v[3],
+            early_resolution_preference_wedge: v[4],
+        };
+        let r0 = evaluate_kung_schmid_endogenous_rd_long_run_risk_sdf(&mk(base));
+        assert!(r0.endogenous_productivity_growth_bps > 0.0);
+        assert!(r0.endogenous_long_run_risk_exposure > 0.0);
+        assert!(r0.endogenous_lrr_market_price_of_risk > 0.0);
+        assert!(r0.endogenous_rd_equity_risk_premium_bps > 200.0);
+
+        // Higher R&D investment intensity increases endogenous growth and long-run risk premium
+        let mut hi_rd = base;
+        hi_rd[0] += 0.010;
+        let r_hi = evaluate_kung_schmid_endogenous_rd_long_run_risk_sdf(&mk(hi_rd));
+        assert!(r_hi.endogenous_productivity_growth_bps > r0.endogenous_productivity_growth_bps);
+        assert!(
+            r_hi.endogenous_rd_equity_risk_premium_bps > r0.endogenous_rd_equity_risk_premium_bps
+        );
+
+        let d_cfg = KungSchmidEndogenousRdLrrSdfConfig {
+            rd_investment_to_output_ratio: Dual::<5>::variable(base[0], 0),
+            rd_innovation_elasticity_eta: Dual::<5>::variable(base[1], 1),
+            patent_obsolescence_rate: Dual::<5>::variable(base[2], 2),
+            epstein_zin_risk_aversion: Dual::<5>::variable(base[3], 3),
+            early_resolution_preference_wedge: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_kung_schmid_endogenous_rd_long_run_risk_sdf(&d_cfg)
+            .endogenous_rd_equity_risk_premium_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_kung_schmid_endogenous_rd_long_run_risk_sdf(&mk(vp))
+                .endogenous_rd_equity_risk_premium_bps;
+            let fm = evaluate_kung_schmid_endogenous_rd_long_run_risk_sdf(&mk(vm))
+                .endogenous_rd_equity_risk_premium_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-3);
+        }
+    }
+}

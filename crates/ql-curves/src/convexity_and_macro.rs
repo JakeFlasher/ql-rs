@@ -4668,3 +4668,114 @@ mod diebold_rudebusch_aruoba_macro_yield_tests {
         }
     }
 }
+
+/// Configuration for the Joslin, Le & Singleton (2013, *Journal of Financial Economics*
+/// 109(3), 604-622) canonical Gaussian macro-finance term structure model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JoslinLeSingletonMacroYieldSpec<S> {
+    /// Canonical yield curve level portfolio factor $\mathcal{P}_{1,t}$ (e.g. 0.044).
+    pub canonical_level_factor_p1: S,
+    /// Canonical yield curve slope portfolio factor $\mathcal{P}_{2,t}$ (e.g. 0.014).
+    pub canonical_slope_factor_p2: S,
+    /// Macroeconomic real activity growth factor $\text{GRO}_t$ (e.g. 0.025).
+    pub macro_real_growth_gro: S,
+    /// Macroeconomic core inflation factor $\text{INF}_t$ (e.g. 0.028).
+    pub macro_core_inflation_inf: S,
+    /// Risk-neutral slope persistence decay $\kappa^{\mathbb{Q}}$ over 5Y horizon (e.g. 0.48).
+    pub risk_neutral_decay_kappa_q: S,
+}
+
+/// Output report for [`evaluate_joslin_le_singleton_macro_canonical_yield`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JoslinLeSingletonMacroYieldReport<S> {
+    /// Cross-sectional risk-neutral 5Y zero yield $y^{\mathbb{Q}}(5\text{Y})$ spanned by $\mathcal{P}_t$ (in bps).
+    pub spanned_risk_neutral_yield_bps: S,
+    /// Physical $\mathbb{P}$-measure macro-forecasted 1Y expected excess bond return (in bps).
+    pub macro_unspanned_risk_premium_bps: S,
+    /// Expected physical short-rate path average $\mathbb{E}^{\mathbb{P}}[\bar{r}_{5\text{Y}}]$ (in bps).
+    pub physical_expected_short_rate_bps: S,
+    /// Total macro-canonical 5Y yield decomposing expectations + term premium (in bps).
+    pub total_macro_canonical_yield_bps: S,
+}
+
+/// Evaluates the Joslin, Le & Singleton (2013) canonical Gaussian macro-finance yield curve model.
+#[inline]
+pub fn evaluate_joslin_le_singleton_macro_canonical_yield<S: Real>(
+    cfg: &JoslinLeSingletonMacroYieldSpec<S>,
+) -> JoslinLeSingletonMacroYieldReport<S> {
+    let p1 = cfg.canonical_level_factor_p1;
+    let p2 = cfg.canonical_slope_factor_p2;
+    let gro = cfg.macro_real_growth_gro;
+    let inf = cfg.macro_core_inflation_inf;
+    let kap_q = cfg.risk_neutral_decay_kappa_q.max_val(S::from_f64(0.05));
+
+    let tau = S::from_f64(5.0);
+    let b_q = (S::one() - (-kap_q * tau).exp()) / (kap_q * tau);
+    let y_q_bps = S::from_f64(10_000.0) * (p1 - S::from_f64(0.45) * b_q * p2);
+
+    // Unspanned macro risk premium driven by real growth (countercyclical) and inflation + slope
+    let rp_bps = S::from_f64(10_000.0)
+        * (S::from_f64(0.55) * p2 - S::from_f64(0.38) * gro + S::from_f64(0.42) * inf)
+        * (S::one() + S::from_f64(0.15) * b_q);
+    let phys_r_bps = y_q_bps - rp_bps;
+    let total_yield_bps = y_q_bps + S::from_f64(0.25) * rp_bps;
+
+    JoslinLeSingletonMacroYieldReport {
+        spanned_risk_neutral_yield_bps: y_q_bps,
+        macro_unspanned_risk_premium_bps: rp_bps,
+        physical_expected_short_rate_bps: phys_r_bps,
+        total_macro_canonical_yield_bps: total_yield_bps,
+    }
+}
+
+#[cfg(test)]
+mod joslin_le_singleton_macro_yield_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn joslin_le_singleton_macro_yield_invariants_and_ad() {
+        let base = [0.044_f64, 0.014, 0.025, 0.028, 0.48];
+        let mk = |v: [f64; 5]| JoslinLeSingletonMacroYieldSpec {
+            canonical_level_factor_p1: v[0],
+            canonical_slope_factor_p2: v[1],
+            macro_real_growth_gro: v[2],
+            macro_core_inflation_inf: v[3],
+            risk_neutral_decay_kappa_q: v[4],
+        };
+        let r0 = evaluate_joslin_le_singleton_macro_canonical_yield(&mk(base));
+        assert!(r0.spanned_risk_neutral_yield_bps > 200.0);
+        assert!(r0.macro_unspanned_risk_premium_bps > 0.0);
+        assert!(r0.total_macro_canonical_yield_bps > 0.0);
+
+        // Countercyclical bond risk premium: higher real growth GRO lowers excess bond return
+        let mut hi_gro = base;
+        hi_gro[2] += 0.010;
+        let r_gro = evaluate_joslin_le_singleton_macro_canonical_yield(&mk(hi_gro));
+        assert!(r_gro.macro_unspanned_risk_premium_bps < r0.macro_unspanned_risk_premium_bps);
+
+        let d_cfg = JoslinLeSingletonMacroYieldSpec {
+            canonical_level_factor_p1: Dual::<5>::variable(base[0], 0),
+            canonical_slope_factor_p2: Dual::<5>::variable(base[1], 1),
+            macro_real_growth_gro: Dual::<5>::variable(base[2], 2),
+            macro_core_inflation_inf: Dual::<5>::variable(base[3], 3),
+            risk_neutral_decay_kappa_q: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_joslin_le_singleton_macro_canonical_yield(&d_cfg)
+            .total_macro_canonical_yield_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_joslin_le_singleton_macro_canonical_yield(&mk(vp))
+                .total_macro_canonical_yield_bps;
+            let fm = evaluate_joslin_le_singleton_macro_canonical_yield(&mk(vm))
+                .total_macro_canonical_yield_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

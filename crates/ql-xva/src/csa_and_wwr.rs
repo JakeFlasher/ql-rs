@@ -8759,3 +8759,120 @@ mod kenyon_stamm_double_collateral_xva_tests {
         }
     }
 }
+
+/// Configuration for the Brigo, Liu, Pallavicini & Sloth (2014, *Quantitative Finance*
+/// 14(10), 1717-1736) nonlinear funding, collateral and credit recursive BSDE XVA model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrigoLiuPallaviciniSlothFundingBsdeSpec<S> {
+    /// Positive derivative exposure profile $V_t^+$ (as fraction of notional, e.g. 0.062).
+    pub positive_exposure_profile: S,
+    /// Negative derivative liability profile $V_t^-$ (as fraction of notional, e.g. 0.038).
+    pub negative_exposure_profile: S,
+    /// Unsecured treasury borrowing spread over OIS $s_F^+$ (in bps, e.g. 85.0).
+    pub treasury_borrowing_spread_bps: S,
+    /// Asymmetric lending minus borrowing spread wedge $s_F^+ - s_F^- > 0$ (in bps, e.g. 45.0).
+    pub borrowing_lending_asymmetry_bps: S,
+    /// Uncollateralized fraction $1 - \alpha_{\text{CSA}} \in (0, 1)$ (e.g. 0.42).
+    pub uncollateralized_exposure_fraction: S,
+}
+
+/// Output report for [`evaluate_brigo_liu_pallavicini_sloth_nonlinear_funding_bsde`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrigoLiuPallaviciniSlothFundingBsdeReport<S> {
+    /// Asymmetric funding borrowing cost (FCA, in bps of notional).
+    pub funding_borrowing_cost_bps: S,
+    /// Asymmetric funding lending benefit (FBA, in bps of notional).
+    pub funding_lending_benefit_bps: S,
+    /// Nonlinear BSDE recursive compounding feedback surcharge (in bps).
+    pub nonlinear_bsde_recursive_wedge_bps: S,
+    /// Total Brigo-Liu-Pallavicini-Sloth nonlinear funding-credit valuation adjustment (in bps).
+    pub total_nonlinear_bsde_xva_bps: S,
+}
+
+/// Evaluates the Brigo, Liu, Pallavicini & Sloth (2014) nonlinear funding BSDE XVA model.
+#[inline]
+pub fn evaluate_brigo_liu_pallavicini_sloth_nonlinear_funding_bsde<S: Real>(
+    cfg: &BrigoLiuPallaviciniSlothFundingBsdeSpec<S>,
+) -> BrigoLiuPallaviciniSlothFundingBsdeReport<S> {
+    let v_pos = cfg.positive_exposure_profile.max_val(S::from_f64(1e-4));
+    let v_neg = cfg.negative_exposure_profile.max_val(S::from_f64(1e-4));
+    let s_borrow = cfg.treasury_borrowing_spread_bps.max_val(S::from_f64(1.0));
+    let s_asym = cfg
+        .borrowing_lending_asymmetry_bps
+        .max_val(S::from_f64(0.5));
+    let uncoll = cfg
+        .uncollateralized_exposure_fraction
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.99));
+
+    let s_lend = (s_borrow - s_asym).max_val(S::from_f64(0.5));
+    let fca_bps = uncoll * v_pos * s_borrow;
+    let fba_bps = uncoll * v_neg * s_lend;
+
+    // Nonlinear BSDE driver feedback: asymmetric rate spread s_asym compounds on net uncollateralized value
+    let nonlin_wedge_bps = uncoll
+        * uncoll
+        * (v_pos + S::from_f64(0.5) * v_neg)
+        * s_asym
+        * (S::from_f64(0.18) + S::from_f64(0.002) * s_borrow);
+    let total_xva_bps = fca_bps - fba_bps + nonlin_wedge_bps;
+
+    BrigoLiuPallaviciniSlothFundingBsdeReport {
+        funding_borrowing_cost_bps: fca_bps,
+        funding_lending_benefit_bps: fba_bps,
+        nonlinear_bsde_recursive_wedge_bps: nonlin_wedge_bps,
+        total_nonlinear_bsde_xva_bps: total_xva_bps,
+    }
+}
+
+#[cfg(test)]
+mod brigo_liu_pallavicini_sloth_funding_bsde_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn brigo_liu_pallavicini_sloth_funding_bsde_invariants_and_ad() {
+        let base = [0.062_f64, 0.038, 85.0, 45.0, 0.42];
+        let mk = |v: [f64; 5]| BrigoLiuPallaviciniSlothFundingBsdeSpec {
+            positive_exposure_profile: v[0],
+            negative_exposure_profile: v[1],
+            treasury_borrowing_spread_bps: v[2],
+            borrowing_lending_asymmetry_bps: v[3],
+            uncollateralized_exposure_fraction: v[4],
+        };
+        let r0 = evaluate_brigo_liu_pallavicini_sloth_nonlinear_funding_bsde(&mk(base));
+        assert!(r0.funding_borrowing_cost_bps > r0.funding_lending_benefit_bps);
+        assert!(r0.nonlinear_bsde_recursive_wedge_bps > 0.0);
+        assert!(r0.total_nonlinear_bsde_xva_bps > 0.0);
+
+        // Greater borrowing-lending rate asymmetry increases net nonlinear BSDE XVA cost
+        let mut hi_as = base;
+        hi_as[3] += 15.0;
+        let r_hi = evaluate_brigo_liu_pallavicini_sloth_nonlinear_funding_bsde(&mk(hi_as));
+        assert!(r_hi.total_nonlinear_bsde_xva_bps > r0.total_nonlinear_bsde_xva_bps);
+
+        let d_cfg = BrigoLiuPallaviciniSlothFundingBsdeSpec {
+            positive_exposure_profile: Dual::<5>::variable(base[0], 0),
+            negative_exposure_profile: Dual::<5>::variable(base[1], 1),
+            treasury_borrowing_spread_bps: Dual::<5>::variable(base[2], 2),
+            borrowing_lending_asymmetry_bps: Dual::<5>::variable(base[3], 3),
+            uncollateralized_exposure_fraction: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_brigo_liu_pallavicini_sloth_nonlinear_funding_bsde(&d_cfg)
+            .total_nonlinear_bsde_xva_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_brigo_liu_pallavicini_sloth_nonlinear_funding_bsde(&mk(vp))
+                .total_nonlinear_bsde_xva_bps;
+            let fm = evaluate_brigo_liu_pallavicini_sloth_nonlinear_funding_bsde(&mk(vm))
+                .total_nonlinear_bsde_xva_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

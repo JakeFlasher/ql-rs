@@ -5446,3 +5446,118 @@ mod casassus_liu_tang_commodity_network_tests {
         }
     }
 }
+
+/// Configuration for the Carmona & Coulon (2014, *Quantitative Energy Finance*, Springer,
+/// 41-83) structural merit-order electricity supply stack & clean spark spread model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarmonaCoulonStructuralElectricitySpec<S> {
+    /// Normalized system load / demand-to-capacity ratio $D_t / C_{\max} \in (0, 1)$ (e.g. 0.78).
+    pub demand_to_capacity_ratio: S,
+    /// Natural gas fuel price $G_t$ (in $/MMBtu, e.g. 4.20).
+    pub natural_gas_fuel_price: S,
+    /// Carbon emission allowance price $E_t$ (in $/ton $\text{CO}_2$, e.g. 68.0).
+    pub carbon_allowance_price: S,
+    /// Marginal gas turbine heat rate $h_G$ (in MMBtu/MWh, e.g. 7.2).
+    pub marginal_heat_rate: S,
+    /// Merit-order supply stack convexity steepness $\xi_{\text{stack}} > 0$ (e.g. 2.8).
+    pub merit_order_convexity_steepness: S,
+}
+
+/// Output report for [`evaluate_carmona_coulon_structural_merit_order_electricity_stack`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarmonaCoulonStructuralElectricityReport<S> {
+    /// Marginal thermal generation fuel + carbon variable cost (in $/MWh).
+    pub marginal_thermal_fuel_carbon_cost: S,
+    /// Scarcity capacity-margin exponential spike multiplier $> 1$.
+    pub capacity_scarcity_spike_multiplier: S,
+    /// Structural equilibrium electricity spot price $P_t^{\text{elec}}$ (in $/MWh).
+    pub structural_electricity_price: S,
+    /// Implied clean spark spread $P_t^{\text{elec}} - h_G G_t - e_G E_t$ (in $/MWh).
+    pub implied_clean_spark_spread: S,
+}
+
+/// Evaluates the Carmona & Coulon (2014) structural merit-order electricity price & clean spark spread.
+#[inline]
+pub fn evaluate_carmona_coulon_structural_merit_order_electricity_stack<S: Real>(
+    cfg: &CarmonaCoulonStructuralElectricitySpec<S>,
+) -> CarmonaCoulonStructuralElectricityReport<S> {
+    let d_ratio = cfg
+        .demand_to_capacity_ratio
+        .max_val(S::from_f64(0.10))
+        .min_val(S::from_f64(0.98));
+    let gas = cfg.natural_gas_fuel_price.max_val(S::from_f64(0.50));
+    let co2 = cfg.carbon_allowance_price.max_val(S::from_f64(1.0));
+    let hr = cfg.marginal_heat_rate.max_val(S::from_f64(4.0));
+    let xi = cfg
+        .merit_order_convexity_steepness
+        .max_val(S::from_f64(0.20));
+
+    // Carbon emission intensity ~ 0.053 tons CO2 per MMBtu of natural gas burned
+    let emission_factor = S::from_f64(0.053) * hr;
+    let marginal_cost = hr * gas + emission_factor * co2;
+
+    // Exponential merit-order bid stack curve as demand approaches capacity reserve margin
+    let spike_mult = (xi * (d_ratio - S::from_f64(0.55))).exp();
+    let power_price = marginal_cost * spike_mult;
+    let clean_spark = power_price - marginal_cost;
+
+    CarmonaCoulonStructuralElectricityReport {
+        marginal_thermal_fuel_carbon_cost: marginal_cost,
+        capacity_scarcity_spike_multiplier: spike_mult,
+        structural_electricity_price: power_price,
+        implied_clean_spark_spread: clean_spark,
+    }
+}
+
+#[cfg(test)]
+mod carmona_coulon_structural_electricity_stack_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn carmona_coulon_structural_electricity_stack_invariants_and_ad() {
+        let base = [0.78_f64, 4.20, 68.0, 7.2, 2.8];
+        let mk = |v: [f64; 5]| CarmonaCoulonStructuralElectricitySpec {
+            demand_to_capacity_ratio: v[0],
+            natural_gas_fuel_price: v[1],
+            carbon_allowance_price: v[2],
+            marginal_heat_rate: v[3],
+            merit_order_convexity_steepness: v[4],
+        };
+        let r0 = evaluate_carmona_coulon_structural_merit_order_electricity_stack(&mk(base));
+        assert!(r0.marginal_thermal_fuel_carbon_cost > 30.0);
+        assert!(r0.capacity_scarcity_spike_multiplier > 1.0);
+        assert!(r0.structural_electricity_price > r0.marginal_thermal_fuel_carbon_cost);
+        assert!(r0.implied_clean_spark_spread > 0.0);
+
+        // Higher demand-to-capacity ratio triggers exponential merit-order price spike
+        let mut hi_d = base;
+        hi_d[0] += 0.08;
+        let r_hi = evaluate_carmona_coulon_structural_merit_order_electricity_stack(&mk(hi_d));
+        assert!(r_hi.structural_electricity_price > r0.structural_electricity_price);
+
+        let d_cfg = CarmonaCoulonStructuralElectricitySpec {
+            demand_to_capacity_ratio: Dual::<5>::variable(base[0], 0),
+            natural_gas_fuel_price: Dual::<5>::variable(base[1], 1),
+            carbon_allowance_price: Dual::<5>::variable(base[2], 2),
+            marginal_heat_rate: Dual::<5>::variable(base[3], 3),
+            merit_order_convexity_steepness: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_carmona_coulon_structural_merit_order_electricity_stack(&d_cfg)
+            .structural_electricity_price;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_carmona_coulon_structural_merit_order_electricity_stack(&mk(vp))
+                .structural_electricity_price;
+            let fm = evaluate_carmona_coulon_structural_merit_order_electricity_stack(&mk(vm))
+                .structural_electricity_price;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

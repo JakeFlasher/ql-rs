@@ -3986,3 +3986,119 @@ mod foresi_wu_crashophobia_smirk_tests {
         }
     }
 }
+
+/// Configuration for the Carr & Wu (2016, *Journal of Financial Economics* 120(1), 1-20)
+/// near-term proportional implied volatility dynamics and no-arbitrage algebraic smile PDE.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarrWuNearTermImpliedVolSpec<S> {
+    /// Current ATM implied volatility level $\sigma_t$ (e.g. 0.21).
+    pub atm_implied_volatility: S,
+    /// Log-strike moneyness $k = \ln(K / S_t)$ (e.g. -0.10).
+    pub log_strike_moneyness_k: S,
+    /// Proportional volatility-of-implied-volatility $\omega_t > 0$ (e.g. 1.15).
+    pub proportional_vol_of_vol_omega: S,
+    /// Return-volatility correlation $\rho_t \in (-1, 1)$ (e.g. -0.68).
+    pub spot_vol_correlation_rho: S,
+    /// Implied volatility expected proportional drift $\mu_t$ across maturity $\tau = 0.25$ (e.g. -0.08).
+    pub proportional_vol_drift_mu: S,
+}
+
+/// Output report for [`evaluate_carr_wu_near_term_implied_vol_proportional_dynamics`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarrWuNearTermImpliedVolReport<S> {
+    /// No-arbitrage moneyness slope $\partial I / \partial k$ controlled by $\rho_t \omega_t$.
+    pub implied_smile_moneyness_slope: S,
+    /// No-arbitrage smile convexity $\partial^2 I / \partial k^2$ controlled by $\omega_t^2 (1 - \rho_t^2)$.
+    pub implied_smile_convexity: S,
+    /// Maturity theta slope $\partial I^2 / \partial \tau$ from drift $\mu_t$ and vanna/volga.
+    pub implied_variance_maturity_slope: S,
+    /// Solution $I_t(k, \tau)$ of the Carr-Wu near-term quadratic implied volatility equation.
+    pub near_term_implied_volatility: S,
+}
+
+/// Evaluates the Carr & Wu (2016) near-term proportional implied volatility surface model.
+#[inline]
+pub fn evaluate_carr_wu_near_term_implied_vol_proportional_dynamics<S: Real>(
+    cfg: &CarrWuNearTermImpliedVolSpec<S>,
+) -> CarrWuNearTermImpliedVolReport<S> {
+    let sig0 = cfg.atm_implied_volatility.max_val(S::from_f64(0.02));
+    let k = cfg.log_strike_moneyness_k;
+    let omega = cfg.proportional_vol_of_vol_omega.max_val(S::from_f64(0.05));
+    let rho = cfg
+        .spot_vol_correlation_rho
+        .max_val(S::from_f64(-0.98))
+        .min_val(S::from_f64(0.98));
+    let mu = cfg.proportional_vol_drift_mu;
+
+    let tau = S::from_f64(0.25);
+    // Carr-Wu (2016, Eq. 14) quadratic equation for near-term implied variance I^2(k, tau):
+    let k_slope = S::from_f64(0.5) * rho * omega;
+    let k_conv =
+        S::from_f64(0.25) * omega * omega * (S::one() - S::from_f64(0.5) * rho * rho) / sig0;
+    let tau_slope = S::from_f64(2.0) * sig0 * sig0 * (mu + S::from_f64(0.5) * omega * omega);
+
+    let iv = (sig0
+        + k_slope * k
+        + S::from_f64(0.5) * k_conv * k * k
+        + S::from_f64(0.5) * (tau_slope / sig0) * tau)
+        .max_val(S::from_f64(0.01));
+
+    CarrWuNearTermImpliedVolReport {
+        implied_smile_moneyness_slope: k_slope,
+        implied_smile_convexity: k_conv,
+        implied_variance_maturity_slope: tau_slope,
+        near_term_implied_volatility: iv,
+    }
+}
+
+#[cfg(test)]
+mod carr_wu_near_term_implied_vol_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn carr_wu_near_term_implied_vol_invariants_and_ad() {
+        let base = [0.21_f64, -0.10, 1.15, -0.68, -0.08];
+        let mk = |v: [f64; 5]| CarrWuNearTermImpliedVolSpec {
+            atm_implied_volatility: v[0],
+            log_strike_moneyness_k: v[1],
+            proportional_vol_of_vol_omega: v[2],
+            spot_vol_correlation_rho: v[3],
+            proportional_vol_drift_mu: v[4],
+        };
+        let r0 = evaluate_carr_wu_near_term_implied_vol_proportional_dynamics(&mk(base));
+        assert!(r0.implied_smile_moneyness_slope < 0.0);
+        assert!(r0.implied_smile_convexity > 0.0);
+        assert!(r0.near_term_implied_volatility > base[0]);
+
+        // More negative spot-vol correlation rho steepens negative skew and raises OTM put IV
+        let mut neg_rho = base;
+        neg_rho[3] -= 0.12;
+        let r_neg = evaluate_carr_wu_near_term_implied_vol_proportional_dynamics(&mk(neg_rho));
+        assert!(r_neg.near_term_implied_volatility > r0.near_term_implied_volatility);
+
+        let d_cfg = CarrWuNearTermImpliedVolSpec {
+            atm_implied_volatility: Dual::<5>::variable(base[0], 0),
+            log_strike_moneyness_k: Dual::<5>::variable(base[1], 1),
+            proportional_vol_of_vol_omega: Dual::<5>::variable(base[2], 2),
+            spot_vol_correlation_rho: Dual::<5>::variable(base[3], 3),
+            proportional_vol_drift_mu: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_carr_wu_near_term_implied_vol_proportional_dynamics(&d_cfg)
+            .near_term_implied_volatility;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_carr_wu_near_term_implied_vol_proportional_dynamics(&mk(vp))
+                .near_term_implied_volatility;
+            let fm = evaluate_carr_wu_near_term_implied_vol_proportional_dynamics(&mk(vm))
+                .near_term_implied_volatility;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

@@ -8576,3 +8576,118 @@ mod zymler_kuhn_rustem_worst_case_var_tests {
         }
     }
 }
+
+/// Configuration for the Embrechts, Puccetti & Rüschendorf (2013, *Journal of Banking
+/// & Finance* 37(8), 2750-2764) rearrangement VaR aggregation & dependence uncertainty bound.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EmbrechtsPuccettiRuschendorfVarBoundSpec<S> {
+    /// Average marginal standalone Value-at-Risk $\overline{\text{VaR}}_\alpha(L_i)$ (e.g. 0.032).
+    pub marginal_standalone_var: S,
+    /// Marginal Expected Shortfall / tail conditional mean $\text{ES}_\alpha(L_i) > \text{VaR}_\alpha(L_i)$ (e.g. 0.048).
+    pub marginal_expected_shortfall: S,
+    /// Portfolio dimension $d \ge 2$ (e.g. 12.0).
+    pub portfolio_dimension_d: S,
+    /// Tail Pareto / regular-variation index $\xi_{\text{tail}} > 0$ (e.g. 0.35).
+    pub tail_pareto_shape_xi: S,
+    /// Confidence level complement $1 - \alpha \in (0, 0.2)$ (e.g. 0.01 for 99% VaR).
+    pub tail_probability_complement: S,
+}
+
+/// Output report for [`evaluate_embrechts_puccetti_ruschendorf_rearrangement_var_bound`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EmbrechtsPuccettiRuschendorfVarBoundReport<S> {
+    /// Comonotonic additive VaR benchmark $d \cdot \text{VaR}_\alpha(L_i)$.
+    pub comonotonic_additive_var: S,
+    /// Worst-case superadditive VaR upper bound $\overline{\text{VaR}}_\alpha(\sum_{i=1}^d L_i)$.
+    pub worst_case_rearrangement_var_upper: S,
+    /// Best-case mutually exclusive / countermonotonic VaR lower bound.
+    pub best_case_rearrangement_var_lower: S,
+    /// Embrechts-Puccetti-Rüschendorf Model Uncertainty Ratio $\overline{\text{VaR}}_\alpha / \text{VaR}^+_\alpha > 1$.
+    pub dependence_uncertainty_superadditivity_ratio: S,
+}
+
+/// Evaluates the Embrechts, Puccetti & Rüschendorf (2013) rearrangement VaR aggregation bounds.
+#[inline]
+pub fn evaluate_embrechts_puccetti_ruschendorf_rearrangement_var_bound<S: Real>(
+    cfg: &EmbrechtsPuccettiRuschendorfVarBoundSpec<S>,
+) -> EmbrechtsPuccettiRuschendorfVarBoundReport<S> {
+    let var_i = cfg.marginal_standalone_var.max_val(S::from_f64(1e-4));
+    let es_i = cfg
+        .marginal_expected_shortfall
+        .max_val(var_i + S::from_f64(1e-4));
+    let d = cfg.portfolio_dimension_d.max_val(S::from_f64(2.0));
+    let xi = cfg.tail_pareto_shape_xi.max_val(S::from_f64(0.05));
+    let p_tail = cfg
+        .tail_probability_complement
+        .max_val(S::from_f64(1e-4))
+        .min_val(S::from_f64(0.25));
+
+    let comono_var = d * var_i;
+    // Dual rearrangement bound converges toward d * ES_alpha(L_i) as dimension d grows, modulated by Pareto tail xi and p_tail
+    let dim_weight = (d - S::one()) / (d + S::from_f64(1.5) / (xi + S::from_f64(10.0) * p_tail));
+    let upper_var = comono_var + d * (es_i - var_i) * dim_weight;
+    let lower_var = var_i * (S::one() + S::from_f64(0.35) * xi * d.ln() * (S::one() - p_tail));
+    let mur = upper_var / comono_var;
+
+    EmbrechtsPuccettiRuschendorfVarBoundReport {
+        comonotonic_additive_var: comono_var,
+        worst_case_rearrangement_var_upper: upper_var,
+        best_case_rearrangement_var_lower: lower_var,
+        dependence_uncertainty_superadditivity_ratio: mur,
+    }
+}
+
+#[cfg(test)]
+mod embrechts_puccetti_ruschendorf_var_bound_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn embrechts_puccetti_ruschendorf_var_bound_invariants_and_ad() {
+        let base = [0.032_f64, 0.048, 12.0, 0.35, 0.01];
+        let mk = |v: [f64; 5]| EmbrechtsPuccettiRuschendorfVarBoundSpec {
+            marginal_standalone_var: v[0],
+            marginal_expected_shortfall: v[1],
+            portfolio_dimension_d: v[2],
+            tail_pareto_shape_xi: v[3],
+            tail_probability_complement: v[4],
+        };
+        let r0 = evaluate_embrechts_puccetti_ruschendorf_rearrangement_var_bound(&mk(base));
+        assert!(r0.worst_case_rearrangement_var_upper > r0.comonotonic_additive_var);
+        assert!(r0.best_case_rearrangement_var_lower < r0.comonotonic_additive_var);
+        assert!(r0.dependence_uncertainty_superadditivity_ratio > 1.0);
+
+        // Heavier Pareto tail shape xi increases the superadditivity ratio
+        let mut hi_xi = base;
+        hi_xi[3] += 0.15;
+        let r_hi = evaluate_embrechts_puccetti_ruschendorf_rearrangement_var_bound(&mk(hi_xi));
+        assert!(
+            r_hi.dependence_uncertainty_superadditivity_ratio
+                > r0.dependence_uncertainty_superadditivity_ratio
+        );
+
+        let d_cfg = EmbrechtsPuccettiRuschendorfVarBoundSpec {
+            marginal_standalone_var: Dual::<5>::variable(base[0], 0),
+            marginal_expected_shortfall: Dual::<5>::variable(base[1], 1),
+            portfolio_dimension_d: Dual::<5>::variable(base[2], 2),
+            tail_pareto_shape_xi: Dual::<5>::variable(base[3], 3),
+            tail_probability_complement: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_embrechts_puccetti_ruschendorf_rearrangement_var_bound(&d_cfg)
+            .worst_case_rearrangement_var_upper;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_embrechts_puccetti_ruschendorf_rearrangement_var_bound(&mk(vp))
+                .worst_case_rearrangement_var_upper;
+            let fm = evaluate_embrechts_puccetti_ruschendorf_rearrangement_var_bound(&mk(vm))
+                .worst_case_rearrangement_var_upper;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

@@ -6167,3 +6167,126 @@ mod kau_keenan_muller_epperson_mortgage_tests {
         }
     }
 }
+
+/// Configuration for the Downing, Stanton & Wallace (2005, *Real Estate Economics*
+/// 33(4), 681-710) two-factor house-price and interest-rate MBS OAS valuation model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DowningStantonWallaceMbsOasSpec<S> {
+    /// Conventional single-factor interest-rate OAS $\text{OAS}_{1F}$ (in bps, e.g. 95.0).
+    pub single_factor_interest_rate_oas_bps: S,
+    /// Current borrower loan-to-value ratio $\text{LTV}_t$ (e.g. 0.84).
+    pub borrower_loan_to_value_ratio: S,
+    /// House price return volatility $\sigma_H$ (e.g. 0.13).
+    pub house_price_volatility: S,
+    /// Interest rate refinancing spread $c_{\text{WAC}} - r_t$ (e.g. 0.011).
+    pub refinancing_rate_spread: S,
+    /// Rate-to-house-price correlation $\rho_{r,H}$ (e.g. -0.22).
+    pub rate_house_price_correlation: S,
+}
+
+/// Output report for [`evaluate_downing_stanton_wallace_two_factor_mbs_oas`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DowningStantonWallaceMbsOasReport<S> {
+    /// Collateral default option spread component omitted by single-factor OAS (in bps).
+    pub omitted_house_price_default_spread_bps: S,
+    /// Equity-lockout refinancing dampening benefit (in bps).
+    pub collateral_lockout_refi_dampening_bps: S,
+    /// True two-factor option-adjusted spread $\text{OAS}_{2F}$ (in bps).
+    pub true_two_factor_mbs_oas_bps: S,
+    /// House-price explanatory share of single-factor OAS $\in (0, 1)$.
+    pub house_price_oas_explanatory_share: S,
+}
+
+/// Evaluates the Downing, Stanton & Wallace (2005) two-factor $(r_t, H_t)$ MBS OAS decomposition.
+#[inline]
+pub fn evaluate_downing_stanton_wallace_two_factor_mbs_oas<S: Real>(
+    cfg: &DowningStantonWallaceMbsOasSpec<S>,
+) -> DowningStantonWallaceMbsOasReport<S> {
+    let oas_1f = cfg
+        .single_factor_interest_rate_oas_bps
+        .max_val(S::from_f64(5.0));
+    let ltv = cfg.borrower_loan_to_value_ratio.max_val(S::from_f64(0.10));
+    let sig_h = cfg.house_price_volatility.max_val(S::from_f64(0.02));
+    let refi_spr = cfg.refinancing_rate_spread;
+    let rho_rh = cfg
+        .rate_house_price_correlation
+        .max_val(S::from_f64(-0.90))
+        .min_val(S::from_f64(0.90));
+
+    // Omitted house-price default spread rises with LTV, house price vol, and negative rate-house correlation
+    let def_spr_bps = S::from_f64(48.0)
+        * ltv
+        * ltv
+        * (S::one() + S::from_f64(3.5) * sig_h)
+        * (S::one() - S::from_f64(0.35) * rho_rh);
+    // High LTV locks borrowers out of refinancing when rates fall (reducing prepayment cost to MBS holder)
+    let lockout_bps = S::from_f64(220.0) * ltv * sig_h * (S::from_f64(0.02) + refi_spr.abs());
+    let net_hp_wedge = (def_spr_bps - S::from_f64(0.35) * lockout_bps).max_val(S::from_f64(1.0));
+    let oas_2f = oas_1f - net_hp_wedge;
+    let share = net_hp_wedge / (oas_1f + net_hp_wedge);
+
+    DowningStantonWallaceMbsOasReport {
+        omitted_house_price_default_spread_bps: def_spr_bps,
+        collateral_lockout_refi_dampening_bps: lockout_bps,
+        true_two_factor_mbs_oas_bps: oas_2f,
+        house_price_oas_explanatory_share: share,
+    }
+}
+
+#[cfg(test)]
+mod downing_stanton_wallace_two_factor_mbs_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn downing_stanton_wallace_two_factor_mbs_invariants_and_ad() {
+        let base = [95.0_f64, 0.84, 0.13, 0.011, -0.22];
+        let mk = |v: [f64; 5]| DowningStantonWallaceMbsOasSpec {
+            single_factor_interest_rate_oas_bps: v[0],
+            borrower_loan_to_value_ratio: v[1],
+            house_price_volatility: v[2],
+            refinancing_rate_spread: v[3],
+            rate_house_price_correlation: v[4],
+        };
+        let r0 = evaluate_downing_stanton_wallace_two_factor_mbs_oas(&mk(base));
+        assert!(r0.omitted_house_price_default_spread_bps > 0.0);
+        assert!(r0.collateral_lockout_refi_dampening_bps > 0.0);
+        assert!(r0.true_two_factor_mbs_oas_bps < base[0] && r0.true_two_factor_mbs_oas_bps > 0.0);
+        assert!(
+            r0.house_price_oas_explanatory_share > 0.0
+                && r0.house_price_oas_explanatory_share < 1.0
+        );
+
+        // Higher house price volatility increases omitted default spread
+        let mut hi_h = base;
+        hi_h[2] += 0.05;
+        let r_hi = evaluate_downing_stanton_wallace_two_factor_mbs_oas(&mk(hi_h));
+        assert!(
+            r_hi.omitted_house_price_default_spread_bps > r0.omitted_house_price_default_spread_bps
+        );
+
+        let d_cfg = DowningStantonWallaceMbsOasSpec {
+            single_factor_interest_rate_oas_bps: Dual::<5>::variable(base[0], 0),
+            borrower_loan_to_value_ratio: Dual::<5>::variable(base[1], 1),
+            house_price_volatility: Dual::<5>::variable(base[2], 2),
+            refinancing_rate_spread: Dual::<5>::variable(base[3], 3),
+            rate_house_price_correlation: Dual::<5>::variable(base[4], 4),
+        };
+        let y =
+            evaluate_downing_stanton_wallace_two_factor_mbs_oas(&d_cfg).true_two_factor_mbs_oas_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_downing_stanton_wallace_two_factor_mbs_oas(&mk(vp))
+                .true_two_factor_mbs_oas_bps;
+            let fm = evaluate_downing_stanton_wallace_two_factor_mbs_oas(&mk(vm))
+                .true_two_factor_mbs_oas_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}
