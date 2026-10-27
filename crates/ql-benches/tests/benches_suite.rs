@@ -7,7 +7,7 @@ fn benchmarks_verify_parity_and_optional_sota_speedups() {
     // parity paths during normal `cargo test`; timing gates are inherently
     // host-dependent and opt in through QL_RUN_TIMING_GATES=1.
     let rows = run_all_benchmark_suites_with_config(1, 3);
-    assert_eq!(rows.len(), 123);
+    assert_eq!(rows.len(), 124);
     for row in &rows {
         assert!(!row.id.is_empty());
         assert!(!row.description.is_empty());
@@ -808,5 +808,15 @@ fn suite123_workload_is_registered() {
         "123_kijima_tanaka_linear_basis_multi_curve_swap_lau_kwok_credit_spread_reset_convertible_schloegl_okane_distributional_tranche_loss_lorig_pagliarani_pascucci_explicit_implied_vols_piterbarg_choice_of_collateral_currency_csa_convexity_brennan_supply_of_storage_convenience_yield_frenkel_levich_covered_interest_arbitrage_neutral_band_shepp_shiryaev_russian_perpetual_lookback_ferson_harvey_conditional_beta_time_varying_risk_huang_stoll_three_way_spread_decomposition_barndorff_nielsen_hansen_lunde_shephard_subsampled_rv_boldrin_christiano_fisher_habit_multisector_production_sdf"
     );
     let row = ql_benches::benchmark_kijima_tanaka_linear_basis_multi_curve_swap_lau_kwok_credit_spread_reset_convertible_schloegl_okane_distributional_tranche_loss_lorig_pagliarani_pascucci_explicit_implied_vols_piterbarg_choice_of_collateral_currency_csa_convexity_brennan_supply_of_storage_convenience_yield_frenkel_levich_covered_interest_arbitrage_neutral_band_shepp_shiryaev_russian_perpetual_lookback_ferson_harvey_conditional_beta_time_varying_risk_huang_stoll_three_way_spread_decomposition_barndorff_nielsen_hansen_lunde_shephard_subsampled_rv_boldrin_christiano_fisher_habit_multisector_production_sdf(1);
+    assert!(row.parity_ok && row.max_abs_diff < 1e-3);
+}
+
+#[test]
+fn suite124_workload_is_registered() {
+    assert_eq!(
+        ql_benches::ALL_SUITES[123],
+        "124_ireland_macro_no_arbitrage_term_structure_dunn_spatt_callable_refinancing_cost_cap_subrahmanyam_tang_wang_cds_inception_credit_risk_zhu_lian_heston_discrete_variance_swap_ghamami_goldberg_bilateral_collateral_cva_ng_pirrong_fundamentals_metal_spread_engel_exchange_rate_interest_rate_risk_premium_roberts_shortland_hazard_rate_barrier_kou_peng_heyde_external_risk_measure_sadka_illiquidity_permanent_variable_impact_tauchen_todorov_realized_laplace_transform_volatility_guvenen_limited_stock_market_participation_sdf"
+    );
+    let row = ql_benches::benchmark_ireland_macro_no_arbitrage_term_structure_dunn_spatt_callable_refinancing_cost_cap_subrahmanyam_tang_wang_cds_inception_credit_risk_zhu_lian_heston_discrete_variance_swap_ghamami_goldberg_bilateral_collateral_cva_ng_pirrong_fundamentals_metal_spread_engel_exchange_rate_interest_rate_risk_premium_roberts_shortland_hazard_rate_barrier_kou_peng_heyde_external_risk_measure_sadka_illiquidity_permanent_variable_impact_tauchen_todorov_realized_laplace_transform_volatility_guvenen_limited_stock_market_participation_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }

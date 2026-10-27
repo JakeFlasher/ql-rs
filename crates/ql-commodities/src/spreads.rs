@@ -6531,3 +6531,112 @@ mod evaluate_girma_paulson_soybean_crush_cointegrated_spread_tests {
         assert!(md.crush_spread_call_value.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Input specification for the Ng & Pirrong (1994) storage-fundamentals
+/// model of asymmetric spot, futures, and spread volatility in industrial metals.
+///
+/// Reference: Ng, V. K., & Pirrong, S. C. (1994), "Fundamentals and
+/// Volatility: Storage, Spreads, and Asymmetric Volatility," *Journal of
+/// Business* 67(2), 203-230.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NgPirrongMetalSpreadSpec<S> {
+    /// Baseline full-carry spot return volatility $\sigma_0 > 0$.
+    pub baseline_metal_volatility: S,
+    /// Interest-adjusted basis spread $b_t = (F_{t,T} - S_t e^{r T}) / (S_t e^{r T})$ (negative in backwardation).
+    pub interest_adjusted_spread: S,
+    /// Backwardation volatility elasticity $\gamma_{\text{backward}} > 0$.
+    pub backwardation_volatility_elasticity: S,
+    ///Samuelson convenience-yield mean-reversion rate $\kappa_b > 0$.
+    pub convenience_mean_reversion: S,
+    /// Short-end convenience-yield shock dispersion $\eta_{\text{cy}} > 0$.
+    pub convenience_shock_dispersion: S,
+    /// Futures maturity $T$ (years).
+    pub maturity_years: S,
+}
+
+/// Analytical outputs from [`evaluate_ng_pirrong_fundamentals_metal_spread`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NgPirrongMetalSpreadMetrics<S> {
+    /// Scarcity-amplified spot return volatility $\sigma_S(b_t)$.
+    pub spot_return_volatility: S,
+    /// Samuelson-damped futures return volatility $\sigma_F(b_t)$.
+    pub futures_return_volatility: S,
+    /// State-dependent spot-futures correlation $\rho_{SF}(b_t) \in (0, 1)$.
+    pub spot_futures_correlation: S,
+    /// Equilibrium calendar spread volatility $\sigma_{\text{spread}}(b_t)$.
+    pub calendar_spread_volatility: S,
+}
+
+/// Evaluates the Ng & Pirrong (1994) storage-fundamentals metal volatility
+/// and spot-futures correlation.
+pub fn evaluate_ng_pirrong_fundamentals_metal_spread<S: Real>(
+    spec: &NgPirrongMetalSpreadSpec<S>,
+) -> NgPirrongMetalSpreadMetrics<S> {
+    let two = S::from_f64(2.0);
+    let sig0 = spec.baseline_metal_volatility.max_val(S::from_f64(1e-4));
+    let b_t = spec
+        .interest_adjusted_spread
+        .max_val(S::from_f64(-0.50))
+        .min_val(S::from_f64(0.50));
+    let gamma_b = spec
+        .backwardation_volatility_elasticity
+        .max_val(S::from_f64(1e-4));
+    let kappa_b = spec.convenience_mean_reversion.max_val(S::from_f64(1e-4));
+    let eta_cy = spec.convenience_shock_dispersion.max_val(S::from_f64(1e-4));
+    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
+
+    let sig_s = sig0 * (-gamma_b * b_t).exp();
+    let samuelson_factor = (-kappa_b * t).exp();
+    let sig_f = sig0 * (-gamma_b * samuelson_factor * b_t).exp();
+
+    let rho_sf = S::one() / (S::one() + eta_cy * eta_cy * (-two * gamma_b * b_t).exp()).sqrt();
+    let spread_var =
+        (sig_s * sig_s + sig_f * sig_f - two * rho_sf * sig_s * sig_f).max_val(S::from_f64(1e-10));
+    let sig_spread = spread_var.sqrt();
+
+    NgPirrongMetalSpreadMetrics {
+        spot_return_volatility: sig_s,
+        futures_return_volatility: sig_f,
+        spot_futures_correlation: rho_sf,
+        calendar_spread_volatility: sig_spread,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_ng_pirrong_fundamentals_metal_spread_tests {
+    use super::*;
+
+    #[test]
+    fn test_ng_pirrong_fundamentals_metal_spread_ad_and_invariants() {
+        let spec = NgPirrongMetalSpreadSpec {
+            baseline_metal_volatility: 0.22,
+            interest_adjusted_spread: -0.06,
+            backwardation_volatility_elasticity: 3.50,
+            convenience_mean_reversion: 1.40,
+            convenience_shock_dispersion: 0.35,
+            maturity_years: 0.50,
+        };
+        let m = evaluate_ng_pirrong_fundamentals_metal_spread(&spec);
+        assert!(m.spot_return_volatility > m.futures_return_volatility);
+        assert!(m.spot_futures_correlation > 0.5 && m.spot_futures_correlation < 1.0);
+        assert!(m.calendar_spread_volatility > 0.05);
+
+        use ql_ad::Dual;
+        let spec_d = NgPirrongMetalSpreadSpec {
+            baseline_metal_volatility: Dual::<5>::variable(0.22, 0),
+            interest_adjusted_spread: Dual::<5>::variable(-0.06, 1),
+            backwardation_volatility_elasticity: Dual::<5>::variable(3.50, 2),
+            convenience_mean_reversion: Dual::<5>::variable(1.40, 3),
+            convenience_shock_dispersion: Dual::<5>::variable(0.35, 4),
+            maturity_years: Dual::<5>::from_value(0.50),
+        };
+        let md = evaluate_ng_pirrong_fundamentals_metal_spread(&spec_d);
+        assert!((md.calendar_spread_volatility.val - m.calendar_spread_volatility).abs() < 1e-12);
+        assert!(
+            md.calendar_spread_volatility
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

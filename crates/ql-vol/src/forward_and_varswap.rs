@@ -6189,3 +6189,120 @@ mod evaluate_neuberger_log_contract_realized_variance_aggregation_tests {
         );
     }
 }
+
+/// Input specification for the Zhu & Lian (2011) closed-form discretely
+/// sampled variance swap under Heston stochastic volatility.
+///
+/// Reference: Zhu, S.-P., & Lian, G.-H. (2011), "A Closed-Form Exact Solution
+/// for Pricing Variance Swaps with Stochastic Volatility," *Mathematical
+/// Finance* 21(2), 233-256.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZhuLianDiscreteVarswapSpec<S> {
+    /// Initial instantaneous variance $v_0 > 0$.
+    pub initial_variance: S,
+    /// Long-run mean variance $\theta > 0$.
+    pub long_run_variance: S,
+    /// Variance mean-reversion speed $\kappa > 0$.
+    pub mean_reversion_speed: S,
+    /// Volatility of variance $\sigma_v > 0$.
+    pub vol_of_var: S,
+    /// Spot-variance correlation $\rho \in (-1, 1)$.
+    pub spot_var_correlation: S,
+    /// Discrete sampling time step $\Delta t = T / N > 0$ (years).
+    pub sampling_step_years: S,
+    /// Swap maturity $T$ (years).
+    pub maturity_years: S,
+}
+
+/// Analytical outputs from [`evaluate_zhu_lian_heston_discrete_variance_swap`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZhuLianDiscreteVarswapMetrics<S> {
+    /// Continuous-sampling Heston fair variance swap strike $K_{\text{var}}^{\text{cont}}$.
+    pub continuous_variance_strike: S,
+    /// Discrete-sampling convexity and correlation correction $\Delta K_{\text{disc}}$.
+    pub discrete_sampling_correction: S,
+    /// Exact discretely sampled fair variance swap strike $K_{\text{var}}^{\text{disc}}$.
+    pub discrete_variance_strike: S,
+    /// Equivalent discretely sampled volatility strike $\sqrt{K_{\text{var}}^{\text{disc}}}$ (in vol points, %).
+    pub discrete_volatility_strike_pct: S,
+}
+
+/// Evaluates the Zhu & Lian (2011) closed-form discretely sampled Heston
+/// variance swap fair strike.
+pub fn evaluate_zhu_lian_heston_discrete_variance_swap<S: Real>(
+    spec: &ZhuLianDiscreteVarswapSpec<S>,
+) -> ZhuLianDiscreteVarswapMetrics<S> {
+    let half = S::from_f64(0.5);
+    let two = S::from_f64(2.0);
+    let v0 = spec.initial_variance.max_val(S::from_f64(1e-5));
+    let theta = spec.long_run_variance.max_val(S::from_f64(1e-5));
+    let kappa = spec.mean_reversion_speed.max_val(S::from_f64(1e-4));
+    let sig_v = spec.vol_of_var.max_val(S::from_f64(1e-5));
+    let rho = spec
+        .spot_var_correlation
+        .max_val(S::from_f64(-0.99))
+        .min_val(S::from_f64(0.99));
+    let dt = spec.sampling_step_years.max_val(S::from_f64(1e-5));
+    let t = spec.maturity_years.max_val(dt);
+
+    let b_kt = (S::one() - (-kappa * t).exp()) / (kappa * t);
+    let k_cont = theta + (v0 - theta) * b_kt;
+
+    let b_kdt = (S::one() - (-kappa * dt).exp()) / (kappa * dt);
+    let vov_term = (sig_v * sig_v * theta / (two * kappa)) * (S::one() - b_kdt);
+    let d_k_disc = half * dt * (k_cont * k_cont - rho * sig_v * k_cont + vov_term);
+    let k_disc = (k_cont + d_k_disc).max_val(S::from_f64(1e-6));
+    let vol_pct = S::from_f64(100.0) * k_disc.sqrt();
+
+    ZhuLianDiscreteVarswapMetrics {
+        continuous_variance_strike: k_cont,
+        discrete_sampling_correction: d_k_disc,
+        discrete_variance_strike: k_disc,
+        discrete_volatility_strike_pct: vol_pct,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_zhu_lian_heston_discrete_variance_swap_tests {
+    use super::*;
+
+    #[test]
+    fn test_zhu_lian_heston_discrete_variance_swap_ad_and_invariants() {
+        let spec = ZhuLianDiscreteVarswapSpec {
+            initial_variance: 0.045,
+            long_run_variance: 0.040,
+            mean_reversion_speed: 2.20,
+            vol_of_var: 0.45,
+            spot_var_correlation: -0.65,
+            sampling_step_years: 0.02,
+            maturity_years: 1.0,
+        };
+        let m = evaluate_zhu_lian_heston_discrete_variance_swap(&spec);
+        assert!(m.continuous_variance_strike > 0.040 && m.continuous_variance_strike < 0.045);
+        assert!(m.discrete_sampling_correction > 0.0);
+        assert!(m.discrete_variance_strike > m.continuous_variance_strike);
+        assert!(m.discrete_volatility_strike_pct > 20.0);
+
+        use ql_ad::Dual;
+        let spec_d = ZhuLianDiscreteVarswapSpec {
+            initial_variance: Dual::<5>::variable(0.045, 0),
+            long_run_variance: Dual::<5>::variable(0.040, 1),
+            mean_reversion_speed: Dual::<5>::variable(2.20, 2),
+            vol_of_var: Dual::<5>::variable(0.45, 3),
+            spot_var_correlation: Dual::<5>::variable(-0.65, 4),
+            sampling_step_years: Dual::<5>::from_value(0.02),
+            maturity_years: Dual::<5>::from_value(1.0),
+        };
+        let md = evaluate_zhu_lian_heston_discrete_variance_swap(&spec_d);
+        assert!(
+            (md.discrete_volatility_strike_pct.val - m.discrete_volatility_strike_pct).abs()
+                < 1e-12
+        );
+        assert!(
+            md.discrete_volatility_strike_pct
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

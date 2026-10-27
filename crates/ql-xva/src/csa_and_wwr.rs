@@ -11016,3 +11016,114 @@ mod evaluate_piterbarg_choice_of_collateral_currency_csa_convexity_tests {
         );
     }
 }
+
+/// Input specification for the Ghamami & Goldberg (2014) stochastic-intensity
+/// bilateral collateralized CVA/DVA model with wrong-way risk.
+///
+/// Reference: Ghamami, S., & Goldberg, L. R. (2014), "Stochastic Intensity
+/// Modeling of Wrong-Way Risk for Bilateral CVA," *Journal of Derivatives*
+/// 22(1), 7-23.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GhamamiGoldbergBilateralCvaSpec<S> {
+    /// Counterparty baseline hazard rate $\lambda_C > 0$.
+    pub counterparty_hazard_rate: S,
+    /// Investor (own) baseline hazard rate $\lambda_I > 0$.
+    pub investor_hazard_rate: S,
+    /// Uncollateralized MPOR exposure volatility $\sigma_{\text{MPOR}} > 0$.
+    pub mpor_exposure_volatility: S,
+    /// Wrong-way correlation $\rho_{VC} \in (-1, 1)$ between exposure and counterparty hazard.
+    pub counterparty_wrong_way_corr: S,
+    /// Counterparty hazard volatility $\sigma_C > 0$.
+    pub counterparty_hazard_volatility: S,
+    /// Portfolio maturity $T$ (years; $\text{LGD}_C = \text{LGD}_I = 0.60$).
+    pub maturity_years: S,
+}
+
+/// Analytical outputs from [`evaluate_ghamami_goldberg_bilateral_collateral_cva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GhamamiGoldbergBilateralCvaMetrics<S> {
+    /// Survival-weighted unilateral counterparty CVA component (in bps).
+    pub bilateral_cva_component_bps: S,
+    /// Survival-weighted own-default DVA benefit component (in bps).
+    pub bilateral_dva_component_bps: S,
+    /// Wrong-way risk amplification surcharge on CVA (in bps).
+    pub wrong_way_cva_surcharge_bps: S,
+    /// Net bilateral credit valuation adjustment $\text{BCVA} = \text{CVA} - \text{DVA}$ (in bps).
+    pub net_bilateral_cva_bps: S,
+}
+
+/// Evaluates the Ghamami & Goldberg (2014) bilateral stochastic-intensity
+/// wrong-way CVA and DVA.
+pub fn evaluate_ghamami_goldberg_bilateral_collateral_cva<S: Real>(
+    spec: &GhamamiGoldbergBilateralCvaSpec<S>,
+) -> GhamamiGoldbergBilateralCvaMetrics<S> {
+    let half = S::from_f64(0.5);
+    let bps = S::from_f64(10000.0);
+    let lgd = S::from_f64(0.60);
+    let inv_sqrt_2pi = S::from_f64(0.3989422804014327);
+
+    let lam_c = spec.counterparty_hazard_rate.max_val(S::from_f64(1e-5));
+    let lam_i = spec.investor_hazard_rate.max_val(S::from_f64(1e-5));
+    let sig_e = spec.mpor_exposure_volatility.max_val(S::from_f64(1e-5));
+    let rho_vc = spec
+        .counterparty_wrong_way_corr
+        .max_val(S::from_f64(-0.99))
+        .min_val(S::from_f64(0.99));
+    let sig_c = spec
+        .counterparty_hazard_volatility
+        .max_val(S::from_f64(1e-5));
+    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
+
+    let sqrt_t = t.sqrt();
+    let base_epe = sig_e * sqrt_t * inv_sqrt_2pi;
+    let p_def_c = (S::one() - (-lam_c * t).exp()) * (-half * lam_i * t).exp();
+    let p_def_i = (S::one() - (-lam_i * t).exp()) * (-half * lam_c * t).exp();
+
+    let wwr_mult = S::one() + half * rho_vc * sig_c * sqrt_t;
+    let cva_indep = lgd * p_def_c * base_epe;
+    let cva_bilat = cva_indep * wwr_mult;
+    let wwr_surcharge = cva_bilat - cva_indep;
+    let dva_bilat = lgd * p_def_i * base_epe;
+    let net_bcva = cva_bilat - dva_bilat;
+
+    GhamamiGoldbergBilateralCvaMetrics {
+        bilateral_cva_component_bps: cva_bilat * bps,
+        bilateral_dva_component_bps: dva_bilat * bps,
+        wrong_way_cva_surcharge_bps: wwr_surcharge * bps,
+        net_bilateral_cva_bps: net_bcva * bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_ghamami_goldberg_bilateral_collateral_cva_tests {
+    use super::*;
+
+    #[test]
+    fn test_ghamami_goldberg_bilateral_collateral_cva_ad_and_invariants() {
+        let spec = GhamamiGoldbergBilateralCvaSpec {
+            counterparty_hazard_rate: 0.026,
+            investor_hazard_rate: 0.012,
+            mpor_exposure_volatility: 0.065,
+            counterparty_wrong_way_corr: 0.55,
+            counterparty_hazard_volatility: 0.40,
+            maturity_years: 4.0,
+        };
+        let m = evaluate_ghamami_goldberg_bilateral_collateral_cva(&spec);
+        assert!(m.bilateral_cva_component_bps > m.bilateral_dva_component_bps);
+        assert!(m.wrong_way_cva_surcharge_bps > 0.0);
+        assert!(m.net_bilateral_cva_bps > 0.0);
+
+        use ql_ad::Dual;
+        let spec_d = GhamamiGoldbergBilateralCvaSpec {
+            counterparty_hazard_rate: Dual::<5>::variable(0.026, 0),
+            investor_hazard_rate: Dual::<5>::variable(0.012, 1),
+            mpor_exposure_volatility: Dual::<5>::variable(0.065, 2),
+            counterparty_wrong_way_corr: Dual::<5>::variable(0.55, 3),
+            counterparty_hazard_volatility: Dual::<5>::variable(0.40, 4),
+            maturity_years: Dual::<5>::from_value(4.0),
+        };
+        let md = evaluate_ghamami_goldberg_bilateral_collateral_cva(&spec_d);
+        assert!((md.net_bilateral_cva_bps.val - m.net_bilateral_cva_bps).abs() < 1e-12);
+        assert!(md.net_bilateral_cva_bps.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

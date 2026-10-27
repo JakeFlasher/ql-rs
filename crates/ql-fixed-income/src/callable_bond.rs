@@ -5451,3 +5451,107 @@ mod evaluate_ho_singer_sinking_fund_delivery_option_tests {
         assert!(md.sinking_fund_bond_value.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Input specification for the Dunn & Spatt (2005) callable debt model with
+/// proportional refinancing costs and repeated-call attenuation.
+///
+/// Reference: Dunn, K. B., & Spatt, C. S. (2005), "The Effect of Refinancing
+/// Costs and Market Imperfections on the Optimal Call Strategy and the Pricing
+/// of Debt Contracts," *Real Estate Economics* 33(4), 595-617.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DunnSpattRefinancingCapSpec<S> {
+    /// Non-callable straight bond market value $B_{\text{straight}} > 0$.
+    pub straight_bond_value: S,
+    /// Contractual call price $K_{\text{call}} > 0$ (e.g. $100$).
+    pub contractual_call_price: S,
+    /// Proportional refinancing transaction cost $c_{\text{refi}} > 0$ (decimal of call price).
+    pub refinancing_cost_ratio: S,
+    /// Underlying bond price volatility $\sigma_B > 0$.
+    pub bond_volatility: S,
+    /// Risk-free rate $r > 0$.
+    pub risk_free_rate: S,
+    /// Effective call option horizon $T$ (years).
+    pub call_horizon_years: S,
+}
+
+/// Analytical outputs from [`evaluate_dunn_spatt_callable_refinancing_cost_cap`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DunnSpattRefinancingCapMetrics<S> {
+    /// Effective call price ceiling $K_{\text{eff}} = K_{\text{call}}(1 + c_{\text{refi}})$.
+    pub effective_refinancing_cap_price: S,
+    /// One-time call option value into straight debt $C_{\text{one-time}}$.
+    pub one_time_call_option_value: S,
+    /// Repeated-refinancing call option value $C_{\text{net}} \le C_{\text{one-time}}$.
+    pub repeated_refinancing_call_value: S,
+    /// Equilibrium callable debt value $V_{\text{callable}} = B_{\text{straight}} - C_{\text{net}}$.
+    pub callable_debt_value: S,
+}
+
+/// Evaluates the Dunn & Spatt (2005) callable bond price cap and repeated
+/// refinancing call option value.
+pub fn evaluate_dunn_spatt_callable_refinancing_cost_cap<S: Real>(
+    spec: &DunnSpattRefinancingCapSpec<S>,
+) -> DunnSpattRefinancingCapMetrics<S> {
+    let half = S::from_f64(0.5);
+    let b0 = spec.straight_bond_value.max_val(S::from_f64(10.0));
+    let k_call = spec.contractual_call_price.max_val(S::from_f64(10.0));
+    let c_refi = spec
+        .refinancing_cost_ratio
+        .max_val(S::from_f64(1e-4))
+        .min_val(S::from_f64(0.25));
+    let sig = spec.bond_volatility.max_val(S::from_f64(1e-4));
+    let r = spec.risk_free_rate.max_val(S::from_f64(1e-4));
+    let t = spec.call_horizon_years.max_val(S::from_f64(0.1));
+
+    let k_eff = k_call * (S::one() + c_refi);
+    let disc_k = k_eff * (-r * t).exp();
+    let sig_sqrt_t = sig * t.sqrt();
+    let d1 = ((b0 / disc_k).ln() + half * sig * sig * t) / sig_sqrt_t;
+    let d2 = d1 - sig_sqrt_t;
+    let c_one = (b0 * d1.norm_cdf() - disc_k * d2.norm_cdf()).max_val(S::from_f64(1e-6));
+
+    let atten = S::one() / (S::one() + c_refi / sig_sqrt_t);
+    let c_net = atten * c_one;
+    let v_call = b0 - c_net;
+
+    DunnSpattRefinancingCapMetrics {
+        effective_refinancing_cap_price: k_eff,
+        one_time_call_option_value: c_one,
+        repeated_refinancing_call_value: c_net,
+        callable_debt_value: v_call,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_dunn_spatt_callable_refinancing_cost_cap_tests {
+    use super::*;
+
+    #[test]
+    fn test_dunn_spatt_callable_refinancing_cost_cap_ad_and_invariants() {
+        let spec = DunnSpattRefinancingCapSpec {
+            straight_bond_value: 103.5,
+            contractual_call_price: 100.0,
+            refinancing_cost_ratio: 0.025,
+            bond_volatility: 0.11,
+            risk_free_rate: 0.045,
+            call_horizon_years: 3.0,
+        };
+        let m = evaluate_dunn_spatt_callable_refinancing_cost_cap(&spec);
+        assert!((m.effective_refinancing_cap_price - 102.5).abs() < 1e-12);
+        assert!(m.repeated_refinancing_call_value < m.one_time_call_option_value);
+        assert!(m.callable_debt_value < spec.straight_bond_value);
+
+        use ql_ad::Dual;
+        let spec_d = DunnSpattRefinancingCapSpec {
+            straight_bond_value: Dual::<5>::variable(103.5, 0),
+            contractual_call_price: Dual::<5>::variable(100.0, 1),
+            refinancing_cost_ratio: Dual::<5>::variable(0.025, 2),
+            bond_volatility: Dual::<5>::variable(0.11, 3),
+            risk_free_rate: Dual::<5>::variable(0.045, 4),
+            call_horizon_years: Dual::<5>::from_value(3.0),
+        };
+        let md = evaluate_dunn_spatt_callable_refinancing_cost_cap(&spec_d);
+        assert!((md.callable_debt_value.val - m.callable_debt_value).abs() < 1e-12);
+        assert!(md.callable_debt_value.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

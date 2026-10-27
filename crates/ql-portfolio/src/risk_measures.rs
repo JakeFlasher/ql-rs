@@ -9642,3 +9642,127 @@ mod evaluate_dowd_blake_cairns_exponential_spectral_risk_tests {
         );
     }
 }
+
+/// Input specification for the Kou, Peng & Heyde (2013) Median Shortfall (MS)
+/// robust external risk measure and Lévy-Prokhorov tail robustness model.
+///
+/// Reference: Kou, S., Peng, X., & Heyde, C. C. (2013), "External Risk
+/// Measures and Basel Accord Statistics," *Mathematics of Operations Research*
+/// 38(3), 482-513.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KouPengHeydeMedianShortfallSpec<S> {
+    /// Expected portfolio return $\mu$ (annualized decimal).
+    pub expected_return: S,
+    /// Portfolio return volatility $\sigma > 0$ (annualized decimal).
+    pub portfolio_volatility: S,
+    /// Pareto / Fréchet heavy-tail index $\xi \in (0, 0.8)$.
+    pub heavy_tail_index_xi: S,
+    /// Regulatory tail confidence level $\alpha \in (0.90, 0.999)$.
+    pub confidence_level_alpha: S,
+    /// Holding horizon $T$ (years).
+    pub horizon_years: S,
+}
+
+/// Analytical outputs from [`evaluate_kou_peng_heyde_external_risk_measure`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KouPengHeydeMedianShortfallMetrics<S> {
+    /// Effective Median Shortfall quantile level $q_{\text{MS}} = (1 + \alpha) / 2$.
+    pub median_shortfall_quantile_level: S,
+    /// Baseline Gaussian Median Shortfall $\text{MS}_{\text{Gauss}}(\alpha)$.
+    pub gaussian_median_shortfall: S,
+    /// Heavy-tailed Median Shortfall $\text{MS}_{\text{heavy}}(\alpha)$.
+    pub heavy_tail_median_shortfall: S,
+    /// Non-robust Expected Shortfall tail-inflation surcharge over Median Shortfall.
+    pub expected_shortfall_instability_surcharge: S,
+}
+
+#[inline]
+fn kph_winitzki_norm_inv<S: Real>(u: S) -> S {
+    let p = u
+        .max_val(S::from_f64(1e-6))
+        .min_val(S::from_f64(1.0 - 1e-6));
+    let a = S::from_f64(0.147);
+    let two = S::from_f64(2.0);
+    let pi = S::from_f64(std::f64::consts::PI);
+    let x = two * p - S::one();
+    let ln_term = (S::one() - x * x).max_val(S::from_f64(1e-12)).ln();
+    let b = two / (pi * a) + S::from_f64(0.5) * ln_term;
+    let erf_inv_sq =
+        ((b * b - ln_term / a).max_val(S::from_f64(1e-12)).sqrt() - b).max_val(S::from_f64(1e-12));
+    let sign = x / (x * x + S::from_f64(1e-16)).sqrt();
+    sign * S::from_f64(std::f64::consts::SQRT_2) * erf_inv_sq.sqrt()
+}
+
+/// Evaluates the Kou, Peng & Heyde (2013) Median Shortfall external risk
+/// measure and compares its heavy-tail stability against Expected Shortfall.
+pub fn evaluate_kou_peng_heyde_external_risk_measure<S: Real>(
+    spec: &KouPengHeydeMedianShortfallSpec<S>,
+) -> KouPengHeydeMedianShortfallMetrics<S> {
+    let half = S::from_f64(0.5);
+    let sig = spec.portfolio_volatility.max_val(S::from_f64(1e-4));
+    let xi = spec
+        .heavy_tail_index_xi
+        .max_val(S::from_f64(1e-4))
+        .min_val(S::from_f64(0.85));
+    let alpha = spec
+        .confidence_level_alpha
+        .max_val(S::from_f64(0.80))
+        .min_val(S::from_f64(0.999));
+    let t = spec.horizon_years.max_val(S::from_f64(1e-4));
+
+    let q_ms = half * (S::one() + alpha);
+    let z_ms = kph_winitzki_norm_inv(q_ms);
+    let sig_t = sig * t.sqrt();
+    let ms_gauss = -spec.expected_return * t + sig_t * z_ms;
+
+    let tail_depth = (S::from_f64(2.0) / (S::one() - alpha)).ln();
+    let heavy_mult = S::one() + half * xi * tail_depth;
+    let ms_heavy = -spec.expected_return * t + sig_t * z_ms * heavy_mult;
+
+    let es_instability = sig_t * z_ms * (xi / (S::one() - xi)) * heavy_mult;
+
+    KouPengHeydeMedianShortfallMetrics {
+        median_shortfall_quantile_level: q_ms,
+        gaussian_median_shortfall: ms_gauss,
+        heavy_tail_median_shortfall: ms_heavy,
+        expected_shortfall_instability_surcharge: es_instability,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_kou_peng_heyde_external_risk_measure_tests {
+    use super::*;
+
+    #[test]
+    fn test_kou_peng_heyde_external_risk_measure_ad_and_invariants() {
+        let spec = KouPengHeydeMedianShortfallSpec {
+            expected_return: 0.06,
+            portfolio_volatility: 0.16,
+            heavy_tail_index_xi: 0.25,
+            confidence_level_alpha: 0.975,
+            horizon_years: 1.0,
+        };
+        let m = evaluate_kou_peng_heyde_external_risk_measure(&spec);
+        assert!((m.median_shortfall_quantile_level - 0.9875).abs() < 1e-12);
+        assert!(m.gaussian_median_shortfall > 0.25);
+        assert!(m.heavy_tail_median_shortfall > m.gaussian_median_shortfall);
+        assert!(m.expected_shortfall_instability_surcharge > 0.05);
+
+        use ql_ad::Dual;
+        let spec_d = KouPengHeydeMedianShortfallSpec {
+            expected_return: Dual::<5>::variable(0.06, 0),
+            portfolio_volatility: Dual::<5>::variable(0.16, 1),
+            heavy_tail_index_xi: Dual::<5>::variable(0.25, 2),
+            confidence_level_alpha: Dual::<5>::variable(0.975, 3),
+            horizon_years: Dual::<5>::variable(1.0, 4),
+        };
+        let md = evaluate_kou_peng_heyde_external_risk_measure(&spec_d);
+        assert!((md.heavy_tail_median_shortfall.val - m.heavy_tail_median_shortfall).abs() < 1e-12);
+        assert!(
+            md.heavy_tail_median_shortfall
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

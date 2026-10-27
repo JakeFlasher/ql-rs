@@ -5500,3 +5500,112 @@ mod evaluate_brennan_xia_international_stochastic_discount_factor_fx_tests {
         );
     }
 }
+
+/// Input specification for the Engel (2016) real exchange rate, interest-rate
+/// differential, and horizon-reversing currency risk premium model.
+///
+/// Reference: Engel, C. (2016), "Exchange Rates, Interest Rates, and the Risk
+/// Premium," *American Economic Review* 106(2), 436-474.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EngelFxInterestRateRiskPremiumSpec<S> {
+    /// Real interest-rate differential $d_t = r_t - r_t^*$ (home minus foreign, decimal).
+    pub real_interest_differential: S,
+    /// Persistence of the real interest-rate differential $\rho_d \in (0, 1)$.
+    pub interest_differential_persistence: S,
+    /// Home bond liquidity / safety convenience yield $\nu_t$ (decimal).
+    pub home_liquidity_yield: S,
+    /// Persistence of the liquidity / safety factor $\rho_\nu \in (\rho_d, 1)$.
+    pub liquidity_persistence: S,
+    /// Short-horizon Fama carry risk-premium loading $\beta_{\text{short}} > 0$.
+    pub short_horizon_carry_loading: S,
+}
+
+/// Analytical outputs from [`evaluate_engel_exchange_rate_interest_rate_risk_premium`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EngelFxInterestRateRiskPremiumMetrics<S> {
+    /// Short-horizon expected foreign currency excess return $\lambda_{1,t}$ (in bps).
+    pub short_run_fx_risk_premium_bps: S,
+    /// Cumulative expected interest-rate differential component $q_{\text{EH},t}$.
+    pub cumulative_interest_differential_level: S,
+    /// Infinite-horizon cumulative risk-premium level component $q_{\text{RP},t}$.
+    pub cumulative_risk_premium_level: S,
+    /// Equilibrium log real exchange rate deviation from PPP $q_t = q_{\text{EH},t} + q_{\text{RP},t}$.
+    pub equilibrium_real_exchange_rate_deviation: S,
+}
+
+/// Evaluates the Engel (2016) short-run vs long-run currency risk premium and
+/// real exchange rate level decomposition.
+pub fn evaluate_engel_exchange_rate_interest_rate_risk_premium<S: Real>(
+    spec: &EngelFxInterestRateRiskPremiumSpec<S>,
+) -> EngelFxInterestRateRiskPremiumMetrics<S> {
+    let bps = S::from_f64(10000.0);
+    let d_t = spec.real_interest_differential;
+    let rho_d = spec
+        .interest_differential_persistence
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let nu_t = spec.home_liquidity_yield;
+    let rho_nu = spec
+        .liquidity_persistence
+        .max_val(rho_d + S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+    let beta_s = spec.short_horizon_carry_loading.max_val(S::from_f64(0.05));
+    let gamma_liq = S::from_f64(1.25);
+
+    let short_rp = beta_s * d_t - gamma_liq * nu_t;
+    let q_eh = -d_t / (S::one() - rho_d);
+    let q_rp = beta_s * d_t / (S::one() - rho_d) - gamma_liq * nu_t / (S::one() - rho_nu);
+    let q_tot = q_eh + q_rp;
+
+    EngelFxInterestRateRiskPremiumMetrics {
+        short_run_fx_risk_premium_bps: short_rp * bps,
+        cumulative_interest_differential_level: q_eh,
+        cumulative_risk_premium_level: q_rp,
+        equilibrium_real_exchange_rate_deviation: q_tot,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_engel_exchange_rate_interest_rate_risk_premium_tests {
+    use super::*;
+
+    #[test]
+    fn test_engel_exchange_rate_interest_rate_risk_premium_ad_and_invariants() {
+        let spec = EngelFxInterestRateRiskPremiumSpec {
+            real_interest_differential: 0.020,
+            interest_differential_persistence: 0.78,
+            home_liquidity_yield: 0.012,
+            liquidity_persistence: 0.94,
+            short_horizon_carry_loading: 1.40,
+        };
+        let m = evaluate_engel_exchange_rate_interest_rate_risk_premium(&spec);
+        assert!(m.short_run_fx_risk_premium_bps > 100.0);
+        assert!(m.cumulative_interest_differential_level < 0.0);
+        assert!(m.cumulative_risk_premium_level < 0.0);
+        assert!(
+            m.equilibrium_real_exchange_rate_deviation < m.cumulative_interest_differential_level
+        );
+
+        use ql_ad::Dual;
+        let spec_d = EngelFxInterestRateRiskPremiumSpec {
+            real_interest_differential: Dual::<5>::variable(0.020, 0),
+            interest_differential_persistence: Dual::<5>::variable(0.78, 1),
+            home_liquidity_yield: Dual::<5>::variable(0.012, 2),
+            liquidity_persistence: Dual::<5>::variable(0.94, 3),
+            short_horizon_carry_loading: Dual::<5>::variable(1.40, 4),
+        };
+        let md = evaluate_engel_exchange_rate_interest_rate_risk_premium(&spec_d);
+        assert!(
+            (md.equilibrium_real_exchange_rate_deviation.val
+                - m.equilibrium_real_exchange_rate_deviation)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            md.equilibrium_real_exchange_rate_deviation
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

@@ -5541,3 +5541,132 @@ mod evaluate_buchen_konstandatos_method_of_images_barrier_tests {
         );
     }
 }
+
+/// Input specification for the Roberts & Shortland (1997) boundary-crossing
+/// hazard rate approximation for time-dependent barrier options.
+///
+/// Reference: Roberts, G. O., & Shortland, C. F. (1997), "Pricing Barrier
+/// Options with Time-Dependent Coefficients," *Mathematical Finance* 7(1), 83-93.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RobertsShortlandHazardRateBarrierSpec<S> {
+    /// Current spot price $S_0 > 0$.
+    pub spot_price: S,
+    /// Option strike price $K > 0$.
+    pub strike_price: S,
+    /// Initial lower knock-out barrier level $B_0 < S_0$.
+    pub initial_lower_barrier: S,
+    /// Exponential barrier drift rate $\beta_b$ (so $B(t) = B_0 e^{\beta_b t}$).
+    pub barrier_exponential_slope: S,
+    /// Underlying asset volatility $\sigma > 0$.
+    pub volatility: S,
+    /// Risk-free rate $r$.
+    pub risk_free_rate: S,
+    /// Option maturity $T$ (years).
+    pub maturity_years: S,
+}
+
+/// Analytical outputs from [`evaluate_roberts_shortland_hazard_rate_barrier`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RobertsShortlandHazardBarrierMetrics<S> {
+    /// Cumulative barrier-hitting probability $P_{\text{hit}}(T) \in (0, 1)$.
+    pub cumulative_hitting_probability: S,
+    /// Terminal boundary-crossing hazard rate $h(T)$ at maturity.
+    pub terminal_crossing_hazard_rate: S,
+    /// Vanilla Black-Scholes call price $V_{\text{BS}}$.
+    pub vanilla_call_price: S,
+    /// Roberts-Shortland hazard-adjusted down-and-out call price $V_{\text{DO}}$.
+    pub hazard_adjusted_down_and_out_call: S,
+}
+
+/// Evaluates the Roberts & Shortland (1997) boundary-crossing hazard rate and
+/// time-dependent barrier option value.
+pub fn evaluate_roberts_shortland_hazard_rate_barrier<S: Real>(
+    spec: &RobertsShortlandHazardRateBarrierSpec<S>,
+) -> RobertsShortlandHazardBarrierMetrics<S> {
+    let half = S::from_f64(0.5);
+    let two = S::from_f64(2.0);
+    let s0 = spec.spot_price.max_val(S::from_f64(1.0));
+    let k = spec.strike_price.max_val(S::from_f64(1.0));
+    let b0 = spec
+        .initial_lower_barrier
+        .max_val(S::from_f64(0.5))
+        .min_val(s0 * S::from_f64(0.98));
+    let beta_b = spec.barrier_exponential_slope;
+    let sig = spec.volatility.max_val(S::from_f64(1e-4));
+    let r = spec.risk_free_rate;
+    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
+
+    let x_b = (s0 / b0).ln().max_val(S::from_f64(1e-4));
+    let mu_b = r - half * sig * sig - beta_b;
+    let sig_sqrt_t = sig * t.sqrt();
+
+    let z1 = (-x_b - mu_b * t) / sig_sqrt_t;
+    let z2 = (-x_b + mu_b * t) / sig_sqrt_t;
+    let exp_tilt = ((-two * mu_b * x_b) / (sig * sig))
+        .min_val(S::from_f64(20.0))
+        .exp();
+    let p_hit = (z1.norm_cdf() + exp_tilt * z2.norm_cdf()).min_val(S::from_f64(0.999));
+    let surv = (S::one() - p_hit).max_val(S::from_f64(1e-4));
+
+    let f_hit = (x_b / (sig * t * t.sqrt())) * z1.norm_pdf();
+    let haz_t = f_hit / surv;
+
+    let d1 = ((s0 / k).ln() + (r + half * sig * sig) * t) / sig_sqrt_t;
+    let d2 = d1 - sig_sqrt_t;
+    let v_bs = s0 * d1.norm_cdf() - k * (-r * t).exp() * d2.norm_cdf();
+    let v_do = v_bs * surv;
+
+    RobertsShortlandHazardBarrierMetrics {
+        cumulative_hitting_probability: p_hit,
+        terminal_crossing_hazard_rate: haz_t,
+        vanilla_call_price: v_bs,
+        hazard_adjusted_down_and_out_call: v_do,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_roberts_shortland_hazard_rate_barrier_tests {
+    use super::*;
+
+    #[test]
+    fn test_roberts_shortland_hazard_rate_barrier_ad_and_invariants() {
+        let spec = RobertsShortlandHazardRateBarrierSpec {
+            spot_price: 100.0,
+            strike_price: 98.0,
+            initial_lower_barrier: 84.0,
+            barrier_exponential_slope: 0.015,
+            volatility: 0.24,
+            risk_free_rate: 0.04,
+            maturity_years: 1.0,
+        };
+        let m = evaluate_roberts_shortland_hazard_rate_barrier(&spec);
+        assert!(m.cumulative_hitting_probability > 0.05 && m.cumulative_hitting_probability < 0.90);
+        assert!(m.terminal_crossing_hazard_rate > 0.0);
+        assert!(
+            m.hazard_adjusted_down_and_out_call > 0.0
+                && m.hazard_adjusted_down_and_out_call < m.vanilla_call_price
+        );
+
+        use ql_ad::Dual;
+        let spec_d = RobertsShortlandHazardRateBarrierSpec {
+            spot_price: Dual::<5>::variable(100.0, 0),
+            strike_price: Dual::<5>::variable(98.0, 1),
+            initial_lower_barrier: Dual::<5>::variable(84.0, 2),
+            barrier_exponential_slope: Dual::<5>::variable(0.015, 3),
+            volatility: Dual::<5>::variable(0.24, 4),
+            risk_free_rate: Dual::<5>::from_value(0.04),
+            maturity_years: Dual::<5>::from_value(1.0),
+        };
+        let md = evaluate_roberts_shortland_hazard_rate_barrier(&spec_d);
+        assert!(
+            (md.hazard_adjusted_down_and_out_call.val - m.hazard_adjusted_down_and_out_call).abs()
+                < 1e-12
+        );
+        assert!(
+            md.hazard_adjusted_down_and_out_call
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

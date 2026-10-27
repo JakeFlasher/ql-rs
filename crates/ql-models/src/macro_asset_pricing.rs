@@ -10736,3 +10736,113 @@ mod evaluate_boldrin_christiano_fisher_habit_multisector_production_sdf_tests {
         );
     }
 }
+
+/// Input configuration for the Guvenen (2009) limited stock-market
+/// participation and heterogeneous-EIS macroeconomic asset-pricing model.
+///
+/// Reference: Guvenen, F. (2009), "A Parsimonious Macroeconomic Model for
+/// Asset Pricing," *Econometrica* 77(6), 1711-1750.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GuvenenLimitedParticipationConfig<S> {
+    /// Stockholder aggregate consumption share $s_h \in (0, 1)$.
+    pub stockholder_consumption_share: S,
+    /// Stockholder elasticity of intertemporal substitution $\psi_h > 0$.
+    pub stockholder_eis: S,
+    /// Non-stockholder elasticity of intertemporal substitution $\psi_n \in (0, \psi_h)$.
+    pub non_stockholder_eis: S,
+    /// Stockholder relative risk aversion $\gamma_h > 0$.
+    pub stockholder_risk_aversion: S,
+    /// Aggregate output growth volatility $\sigma_Y > 0$.
+    pub aggregate_output_volatility: S,
+}
+
+/// Analytical report from [`evaluate_guvenen_limited_stock_market_participation_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GuvenenLimitedParticipationReport<S> {
+    /// Amplified stockholder consumption growth volatility $\sigma_{c,h} > \sigma_Y$.
+    pub stockholder_consumption_volatility: S,
+    /// Stockholder SDF pricing kernel volatility (Sharpe ratio bound) $\sigma_M$.
+    pub stockholder_sdf_volatility: S,
+    /// Equilibrium real risk-free rate $r_f$ (in bps).
+    pub equilibrium_risk_free_rate_bps: S,
+    /// Equilibrium limited-participation levered equity risk premium (in bps).
+    pub limited_participation_equity_premium_bps: S,
+}
+
+/// Evaluates the Guvenen (2009) limited stock-market participation and
+/// heterogeneous-EIS stochastic discount factor.
+pub fn evaluate_guvenen_limited_stock_market_participation_sdf<S: Real>(
+    cfg: &GuvenenLimitedParticipationConfig<S>,
+) -> GuvenenLimitedParticipationReport<S> {
+    let half = S::from_f64(0.5);
+    let bps = S::from_f64(10000.0);
+    let s_h = cfg
+        .stockholder_consumption_share
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let psi_h = cfg.stockholder_eis.max_val(S::from_f64(0.05));
+    let psi_n = cfg.non_stockholder_eis.max_val(S::from_f64(0.02));
+    let gamma_h = cfg.stockholder_risk_aversion.max_val(S::from_f64(0.5));
+    let sig_y = cfg.aggregate_output_volatility.max_val(S::from_f64(1e-4));
+
+    let smoothing_transfer = ((S::one() - s_h) / s_h) * (psi_h / (psi_h + psi_n));
+    let sig_ch = sig_y * (S::one() + smoothing_transfer);
+    let sig_m = gamma_h * sig_ch;
+
+    let rho_time = S::from_f64(0.015);
+    let g_c = S::from_f64(0.018);
+    let rf =
+        rho_time + g_c / psi_h - half * gamma_h * (S::one() + S::one() / psi_h) * sig_ch * sig_ch;
+
+    let leverage = S::from_f64(1.60);
+    let erp = gamma_h * sig_ch * sig_ch * leverage;
+
+    GuvenenLimitedParticipationReport {
+        stockholder_consumption_volatility: sig_ch,
+        stockholder_sdf_volatility: sig_m,
+        equilibrium_risk_free_rate_bps: rf * bps,
+        limited_participation_equity_premium_bps: erp * bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_guvenen_limited_stock_market_participation_sdf_tests {
+    use super::*;
+
+    #[test]
+    fn test_guvenen_limited_stock_market_participation_sdf_ad_and_invariants() {
+        let cfg = GuvenenLimitedParticipationConfig {
+            stockholder_consumption_share: 0.32,
+            stockholder_eis: 0.50,
+            non_stockholder_eis: 0.12,
+            stockholder_risk_aversion: 6.0,
+            aggregate_output_volatility: 0.022,
+        };
+        let r = evaluate_guvenen_limited_stock_market_participation_sdf(&cfg);
+        assert!(r.stockholder_consumption_volatility > cfg.aggregate_output_volatility * 2.0);
+        assert!(r.stockholder_sdf_volatility > 0.30);
+        assert!(r.limited_participation_equity_premium_bps > 200.0);
+
+        use ql_ad::Dual;
+        let cfg_d = GuvenenLimitedParticipationConfig {
+            stockholder_consumption_share: Dual::<5>::variable(0.32, 0),
+            stockholder_eis: Dual::<5>::variable(0.50, 1),
+            non_stockholder_eis: Dual::<5>::variable(0.12, 2),
+            stockholder_risk_aversion: Dual::<5>::variable(6.0, 3),
+            aggregate_output_volatility: Dual::<5>::variable(0.022, 4),
+        };
+        let rd = evaluate_guvenen_limited_stock_market_participation_sdf(&cfg_d);
+        assert!(
+            (rd.limited_participation_equity_premium_bps.val
+                - r.limited_participation_equity_premium_bps)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            rd.limited_participation_equity_premium_bps
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

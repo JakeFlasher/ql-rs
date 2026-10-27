@@ -8921,3 +8921,106 @@ mod evaluate_huang_stoll_three_way_spread_decomposition_tests {
         assert!(sensitivities[4].abs() > 1e-6);
     }
 }
+
+/// Input specification for the Sadka (2006) decomposition of permanent vs.
+/// transitory fixed and variable market-impact illiquidity costs.
+///
+/// Reference: Sadka, R. (2006), "Momentum and Post-Earnings-Announcement
+/// Drift Anomalies: The Role of Liquidity Risk," *Journal of Financial
+/// Economics* 80(2), 309-349.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SadkaIlliquidityImpactSpec<S> {
+    /// Trade order size $V > 0$ (in thousands of shares).
+    pub order_size_thousands: S,
+    /// Unexpected order-flow innovation share $\eta_{\text{surprise}} \in (0, 1)$.
+    pub unexpected_order_flow_share: S,
+    /// Permanent variable informational price-impact slope $\bar{\lambda}_{\text{perm}} > 0$.
+    pub permanent_variable_slope: S,
+    /// Transitory inventory/order-processing variable slope $\lambda_{\text{trans}} > 0$.
+    pub transitory_variable_slope: S,
+    /// Fixed half-spread cost $\psi_{\text{fixed}} > 0$ (in currency units).
+    pub fixed_half_spread_cost: S,
+    /// Reference midquote price $P_0 > 0$.
+    pub reference_price: S,
+}
+
+/// Analytical outputs from [`evaluate_sadka_illiquidity_permanent_variable_impact`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SadkaIlliquidityImpactMetrics<S> {
+    /// Sadka permanent variable informational price impact (in bps).
+    pub permanent_variable_impact_bps: S,
+    /// Transitory fixed + variable liquidity impact (in bps).
+    pub transitory_liquidity_impact_bps: S,
+    /// Total trade execution price impact (in bps).
+    pub total_execution_impact_bps: S,
+    /// Share of total price impact driven by permanent variable information $\in (0, 1)$.
+    pub permanent_variable_impact_share: S,
+}
+
+/// Evaluates the Sadka (2006) permanent-variable vs. transitory price-impact
+/// decomposition.
+pub fn evaluate_sadka_illiquidity_permanent_variable_impact<S: Real>(
+    spec: &SadkaIlliquidityImpactSpec<S>,
+) -> SadkaIlliquidityImpactMetrics<S> {
+    let bps = S::from_f64(10000.0);
+    let v = spec.order_size_thousands.max_val(S::from_f64(1e-3));
+    let eta = spec
+        .unexpected_order_flow_share
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+    let lam_p = spec.permanent_variable_slope.max_val(S::from_f64(1e-5));
+    let lam_t = spec.transitory_variable_slope.max_val(S::from_f64(1e-5));
+    let psi = spec.fixed_half_spread_cost.max_val(S::from_f64(1e-5));
+    let p0 = spec.reference_price.max_val(S::from_f64(1.0));
+
+    let perm_var_bps = bps * (lam_p * eta * v) / p0;
+    let trans_bps = bps * (psi + lam_t * (S::one() - eta) * v) / p0;
+    let tot_bps = perm_var_bps + trans_bps;
+    let perm_share = perm_var_bps / tot_bps.max_val(S::from_f64(1e-6));
+
+    SadkaIlliquidityImpactMetrics {
+        permanent_variable_impact_bps: perm_var_bps,
+        transitory_liquidity_impact_bps: trans_bps,
+        total_execution_impact_bps: tot_bps,
+        permanent_variable_impact_share: perm_share,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_sadka_illiquidity_permanent_variable_impact_tests {
+    use super::*;
+
+    #[test]
+    fn test_sadka_illiquidity_permanent_variable_impact_ad_and_invariants() {
+        let spec = SadkaIlliquidityImpactSpec {
+            order_size_thousands: 12.0,
+            unexpected_order_flow_share: 0.65,
+            permanent_variable_slope: 0.0085,
+            transitory_variable_slope: 0.0040,
+            fixed_half_spread_cost: 0.025,
+            reference_price: 45.0,
+        };
+        let m = evaluate_sadka_illiquidity_permanent_variable_impact(&spec);
+        assert!(m.permanent_variable_impact_bps > 10.0);
+        assert!(m.transitory_liquidity_impact_bps > 5.0);
+        assert!(m.permanent_variable_impact_share > 0.4 && m.permanent_variable_impact_share < 0.9);
+
+        use ql_ad::Dual;
+        let spec_d = SadkaIlliquidityImpactSpec {
+            order_size_thousands: Dual::<5>::variable(12.0, 0),
+            unexpected_order_flow_share: Dual::<5>::variable(0.65, 1),
+            permanent_variable_slope: Dual::<5>::variable(0.0085, 2),
+            transitory_variable_slope: Dual::<5>::variable(0.0040, 3),
+            fixed_half_spread_cost: Dual::<5>::variable(0.025, 4),
+            reference_price: Dual::<5>::from_value(45.0),
+        };
+        let md = evaluate_sadka_illiquidity_permanent_variable_impact(&spec_d);
+        assert!((md.total_execution_impact_bps.val - m.total_execution_impact_bps).abs() < 1e-12);
+        assert!(
+            md.total_execution_impact_bps
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

@@ -6417,3 +6417,117 @@ mod evaluate_tang_yan_liquidity_characteristics_cds_spread_tests {
         assert!(md.total_cds_spread_bps.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Input specification for the Subrahmanyam, Tang & Wang (2014) empty-creditor
+/// CDS inception and distressed workout failure model.
+///
+/// Reference: Subrahmanyam, M. G., Tang, D. Y., & Wang, S. Q. (2014), "Does
+/// the Tail Wag the Dog?: The Effect of Credit Default Swaps on Credit Risk,"
+/// *Review of Financial Studies* 27(10), 2927-2960.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SubrahmanyamTangWangCdsSpec<S> {
+    /// Pre-CDS baseline structural default hazard rate $\lambda_0 > 0$.
+    pub baseline_default_hazard: S,
+    /// Distressed debt workout failure hazard increment $\Delta \lambda_{\text{distress}} > 0$.
+    pub distress_workout_hazard_increment: S,
+    /// Pre-CDS out-of-court restructuring success probability $p_{\text{workout},0} \in (0, 1)$.
+    pub baseline_workout_success_prob: S,
+    /// CDS notional coverage ratio $\theta_{\text{CDS}} \in (0, 1)$.
+    pub cds_coverage_ratio: S,
+    /// Empty-creditor bargaining toughness parameter $\gamma_{\text{empty}} > 0$.
+    pub empty_creditor_toughness: S,
+    /// Loss given default $\text{LGD} \in (0, 1]$.
+    pub loss_given_default: S,
+}
+
+/// Analytical outputs from [`evaluate_subrahmanyam_tang_wang_cds_inception_credit_risk`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SubrahmanyamTangWangCdsMetrics<S> {
+    /// Post-CDS out-of-court workout success probability $p_{\text{workout}}(\theta_{\text{CDS}})$.
+    pub post_cds_workout_success_prob: S,
+    /// Empty-creditor bankruptcy hazard surcharge $\Delta \lambda_{\text{CDS}}$ (in bps).
+    pub empty_creditor_hazard_surcharge_bps: S,
+    /// Total post-CDS default hazard rate $\lambda_{\text{post}}$ (in bps).
+    pub post_cds_default_hazard_bps: S,
+    /// Equilibrium post-inception CDS par spread (in bps).
+    pub post_inception_cds_spread_bps: S,
+}
+
+/// Evaluates the Subrahmanyam, Tang & Wang (2014) empty-creditor CDS inception
+/// bankruptcy hazard surcharge and par CDS spread.
+pub fn evaluate_subrahmanyam_tang_wang_cds_inception_credit_risk<S: Real>(
+    spec: &SubrahmanyamTangWangCdsSpec<S>,
+) -> SubrahmanyamTangWangCdsMetrics<S> {
+    let bps = S::from_f64(10000.0);
+    let lam0 = spec.baseline_default_hazard.max_val(S::from_f64(1e-5));
+    let d_lam = spec
+        .distress_workout_hazard_increment
+        .max_val(S::from_f64(1e-5));
+    let p_w0 = spec
+        .baseline_workout_success_prob
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let theta = spec
+        .cds_coverage_ratio
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+    let gamma = spec.empty_creditor_toughness.max_val(S::from_f64(0.05));
+    let lgd = spec
+        .loss_given_default
+        .max_val(S::from_f64(0.05))
+        .min_val(S::one());
+
+    let p_post = p_w0 * (-gamma * theta).exp();
+    let lam_pre = lam0 + d_lam * (S::one() - p_w0);
+    let lam_post = lam0 + d_lam * (S::one() - p_post);
+    let surcharge = lam_post - lam_pre;
+    let cds_spread = lgd * lam_post;
+
+    SubrahmanyamTangWangCdsMetrics {
+        post_cds_workout_success_prob: p_post,
+        empty_creditor_hazard_surcharge_bps: surcharge * bps,
+        post_cds_default_hazard_bps: lam_post * bps,
+        post_inception_cds_spread_bps: cds_spread * bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_subrahmanyam_tang_wang_cds_inception_credit_risk_tests {
+    use super::*;
+
+    #[test]
+    fn test_subrahmanyam_tang_wang_cds_inception_credit_risk_ad_and_invariants() {
+        let spec = SubrahmanyamTangWangCdsSpec {
+            baseline_default_hazard: 0.018,
+            distress_workout_hazard_increment: 0.025,
+            baseline_workout_success_prob: 0.65,
+            cds_coverage_ratio: 0.45,
+            empty_creditor_toughness: 1.35,
+            loss_given_default: 0.60,
+        };
+        let m = evaluate_subrahmanyam_tang_wang_cds_inception_credit_risk(&spec);
+        assert!(m.post_cds_workout_success_prob < spec.baseline_workout_success_prob);
+        assert!(m.empty_creditor_hazard_surcharge_bps > 10.0);
+        assert!(m.post_inception_cds_spread_bps > 150.0);
+
+        use ql_ad::Dual;
+        let spec_d = SubrahmanyamTangWangCdsSpec {
+            baseline_default_hazard: Dual::<5>::variable(0.018, 0),
+            distress_workout_hazard_increment: Dual::<5>::variable(0.025, 1),
+            baseline_workout_success_prob: Dual::<5>::variable(0.65, 2),
+            cds_coverage_ratio: Dual::<5>::variable(0.45, 3),
+            empty_creditor_toughness: Dual::<5>::variable(1.35, 4),
+            loss_given_default: Dual::<5>::from_value(0.60),
+        };
+        let md = evaluate_subrahmanyam_tang_wang_cds_inception_credit_risk(&spec_d);
+        assert!(
+            (md.post_inception_cds_spread_bps.val - m.post_inception_cds_spread_bps).abs() < 1e-12
+        );
+        assert!(
+            md.post_inception_cds_spread_bps
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

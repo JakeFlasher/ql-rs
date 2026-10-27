@@ -10478,3 +10478,103 @@ mod evaluate_barndorff_nielsen_hansen_lunde_shephard_subsampled_rv_tests {
         );
     }
 }
+
+/// Input specification for the Todorov & Tauchen (2012) Realized Laplace
+/// Transform (RLT) of volatility and jump-robust variance cumulant estimator.
+///
+/// Reference: Todorov, V., & Tauchen, G. (2012), "The Realized Laplace
+/// Transform of Volatility," *Econometrica* 80(3), 1105-1127.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TauchenTodorovRealizedLaplaceSpec<S> {
+    /// Mean diffusive integrated variance $\bar{V} > 0$.
+    pub mean_diffusive_variance: S,
+    /// Volatility-of-volatility Gamma dispersion parameter $\nu_V > 0$.
+    pub vol_of_vol_dispersion: S,
+    /// Laplace transform frequency argument $u > 0$.
+    pub laplace_frequency_u: S,
+    /// High-frequency observation count $n > 10$.
+    pub sample_size_n: S,
+}
+
+/// Analytical outputs from [`evaluate_tauchen_todorov_realized_laplace_transform_volatility`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TauchenTodorovRealizedLaplaceMetrics<S> {
+    /// Realized Laplace Transform $\mathcal{L}_V(u) \in (0, 1)$.
+    pub realized_laplace_transform: S,
+    /// Log-Laplace implied diffusive variance $-\ln \mathcal{L}_V(u) / u$.
+    pub implied_laplace_variance: S,
+    /// Volatility-of-volatility second cumulant curvature $\hat{C}_V(u)$.
+    pub vol_of_vol_laplace_curvature: S,
+    /// Asymptotic Central Limit Theorem standard error $\text{SE}_{\text{RLT}}(u)$.
+    pub asymptotic_rlt_standard_error: S,
+}
+
+/// Evaluates the Todorov & Tauchen (2012) Realized Laplace Transform of
+/// volatility and its asymptotic CLT standard error.
+pub fn evaluate_tauchen_todorov_realized_laplace_transform_volatility<S: Real>(
+    spec: &TauchenTodorovRealizedLaplaceSpec<S>,
+) -> TauchenTodorovRealizedLaplaceMetrics<S> {
+    let half = S::from_f64(0.5);
+    let two = S::from_f64(2.0);
+    let v_bar = spec.mean_diffusive_variance.max_val(S::from_f64(1e-5));
+    let nu_v = spec.vol_of_vol_dispersion.max_val(S::from_f64(1e-4));
+    let u = spec.laplace_frequency_u.max_val(S::from_f64(1e-2));
+    let n = spec.sample_size_n.max_val(S::from_f64(20.0));
+
+    let inv_nu = S::one() / nu_v;
+    let l_u = (-inv_nu * (S::one() + u * nu_v * v_bar).ln()).exp();
+    let l_2u = (-inv_nu * (S::one() + two * u * nu_v * v_bar).ln()).exp();
+    let l_4u = (-inv_nu * (S::one() + S::from_f64(4.0) * u * nu_v * v_bar).ln()).exp();
+
+    let ln_l_u = l_u.ln();
+    let imp_var = -ln_l_u / u;
+    let curv = two * (ln_l_u + u * v_bar) / (u * u);
+
+    let avar = half * (S::one() + l_4u) - l_2u;
+    let se_rlt = (avar / n).max_val(S::from_f64(1e-14)).sqrt();
+
+    TauchenTodorovRealizedLaplaceMetrics {
+        realized_laplace_transform: l_u,
+        implied_laplace_variance: imp_var,
+        vol_of_vol_laplace_curvature: curv,
+        asymptotic_rlt_standard_error: se_rlt,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_tauchen_todorov_realized_laplace_transform_volatility_tests {
+    use super::*;
+
+    #[test]
+    fn test_tauchen_todorov_realized_laplace_transform_volatility_ad_and_invariants() {
+        let spec = TauchenTodorovRealizedLaplaceSpec {
+            mean_diffusive_variance: 0.042,
+            vol_of_vol_dispersion: 0.35,
+            laplace_frequency_u: 8.0,
+            sample_size_n: 3600.0,
+        };
+        let m = evaluate_tauchen_todorov_realized_laplace_transform_volatility(&spec);
+        assert!(m.realized_laplace_transform > 0.5 && m.realized_laplace_transform < 1.0);
+        assert!(m.implied_laplace_variance > 0.03 && m.implied_laplace_variance < 0.042);
+        assert!(m.vol_of_vol_laplace_curvature > 0.0);
+        assert!(m.asymptotic_rlt_standard_error > 0.0);
+
+        use ql_ad::Dual;
+        let spec_d = TauchenTodorovRealizedLaplaceSpec {
+            mean_diffusive_variance: Dual::<4>::variable(0.042, 0),
+            vol_of_vol_dispersion: Dual::<4>::variable(0.35, 1),
+            laplace_frequency_u: Dual::<4>::variable(8.0, 2),
+            sample_size_n: Dual::<4>::variable(3600.0, 3),
+        };
+        let md = evaluate_tauchen_todorov_realized_laplace_transform_volatility(&spec_d);
+        assert!(
+            (md.asymptotic_rlt_standard_error.val - m.asymptotic_rlt_standard_error).abs() < 1e-12
+        );
+        assert!(
+            md.asymptotic_rlt_standard_error
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-9)
+        );
+    }
+}

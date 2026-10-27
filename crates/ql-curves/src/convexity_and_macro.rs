@@ -5791,3 +5791,116 @@ mod evaluate_gallmeyer_hollifield_zin_taylor_rule_term_structure_tests {
         assert!(md.nominal_zero_yield_bps.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Input specification for the Ireland (2015) macroeconomic no-arbitrage
+/// term-structure model linking monetary policy, output gaps, and bond risk premia.
+///
+/// Reference: Ireland, P. N. (2015), "Monetary Policy, Bond Risk Premia, and
+/// the Economy," *Review of Economics and Statistics* 97(2), 407-421.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IrelandMacroTermStructureSpec<S> {
+    /// Current short-term monetary policy rate $r_t$ (decimal).
+    pub current_policy_rate: S,
+    /// Long-run steady-state nominal short rate $r_\infty$ (decimal).
+    pub steady_state_short_rate: S,
+    /// Output gap $x_t$ (decimal; positive in economic expansions).
+    pub output_gap: S,
+    /// Inflation gap $\pi_t$ (decimal; deviation from target).
+    pub inflation_gap: S,
+    /// Policy rate mean-reversion speed $\kappa_r > 0$.
+    pub policy_mean_reversion: S,
+    /// Short-rate innovation volatility $\sigma_r > 0$.
+    pub short_rate_volatility: S,
+    /// Countercyclical output-gap risk price sensitivity $\lambda_x > 0$.
+    pub output_gap_risk_price_slope: S,
+    /// Maturity $\tau$ (years).
+    pub maturity_years: S,
+}
+
+/// Analytical outputs from [`evaluate_ireland_macro_no_arbitrage_term_structure`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IrelandMacroTermStructureMetrics<S> {
+    /// Expectations-hypothesis average short rate component $y_{\text{EH}}(\tau)$ (in bps).
+    pub expectations_hypothesis_yield_bps: S,
+    /// Countercyclical macroeconomic market price of risk $\Lambda_t$.
+    pub countercyclical_macro_risk_price: S,
+    /// Bond term premium component $\text{TP}(\tau)$ (in bps).
+    pub macro_bond_term_premium_bps: S,
+    /// Equilibrium nominal zero-coupon bond yield $y(\tau)$ (in bps).
+    pub nominal_bond_yield_bps: S,
+}
+
+/// Evaluates the Ireland (2015) macroeconomic no-arbitrage yield curve and
+/// countercyclical bond term premium.
+pub fn evaluate_ireland_macro_no_arbitrage_term_structure<S: Real>(
+    spec: &IrelandMacroTermStructureSpec<S>,
+) -> IrelandMacroTermStructureMetrics<S> {
+    let half = S::from_f64(0.5);
+    let bps = S::from_f64(10000.0);
+    let tau = spec.maturity_years.max_val(S::from_f64(1e-4));
+    let kappa = spec.policy_mean_reversion.max_val(S::from_f64(1e-4));
+    let sig_r = spec.short_rate_volatility.max_val(S::from_f64(1e-5));
+    let lam_x = spec.output_gap_risk_price_slope.max_val(S::from_f64(1e-4));
+
+    let b_r = (S::one() - (-kappa * tau).exp()) / (kappa * tau);
+    let y_eh = spec.steady_state_short_rate
+        + b_r * (spec.current_policy_rate - spec.steady_state_short_rate);
+
+    let lam0 = S::from_f64(0.35);
+    let lam_pi = S::from_f64(12.0);
+    let macro_lambda = lam0 - lam_x * spec.output_gap + lam_pi * spec.inflation_gap;
+
+    let dur_scale = S::one() - (-half * kappa * tau).exp();
+    let jensen = half * sig_r * sig_r * b_r * b_r * tau;
+    let term_prem = sig_r * b_r * dur_scale * macro_lambda * tau - jensen;
+    let y_nom = y_eh + term_prem;
+
+    IrelandMacroTermStructureMetrics {
+        expectations_hypothesis_yield_bps: y_eh * bps,
+        countercyclical_macro_risk_price: macro_lambda,
+        macro_bond_term_premium_bps: term_prem * bps,
+        nominal_bond_yield_bps: y_nom * bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_ireland_macro_no_arbitrage_term_structure_tests {
+    use super::*;
+
+    #[test]
+    fn test_ireland_macro_no_arbitrage_term_structure_ad_and_invariants() {
+        let spec = IrelandMacroTermStructureSpec {
+            current_policy_rate: 0.035,
+            steady_state_short_rate: 0.042,
+            output_gap: -0.015,
+            inflation_gap: 0.008,
+            policy_mean_reversion: 0.32,
+            short_rate_volatility: 0.012,
+            output_gap_risk_price_slope: 18.0,
+            maturity_years: 7.0,
+        };
+        let m = evaluate_ireland_macro_no_arbitrage_term_structure(&spec);
+        assert!(
+            m.expectations_hypothesis_yield_bps > 350.0
+                && m.expectations_hypothesis_yield_bps < 420.0
+        );
+        assert!(m.countercyclical_macro_risk_price > 0.5);
+        assert!(m.macro_bond_term_premium_bps > 10.0);
+        assert!(m.nominal_bond_yield_bps > m.expectations_hypothesis_yield_bps);
+
+        use ql_ad::Dual;
+        let spec_d = IrelandMacroTermStructureSpec {
+            current_policy_rate: Dual::<5>::variable(0.035, 0),
+            steady_state_short_rate: Dual::<5>::variable(0.042, 1),
+            output_gap: Dual::<5>::variable(-0.015, 2),
+            inflation_gap: Dual::<5>::variable(0.008, 3),
+            policy_mean_reversion: Dual::<5>::variable(0.32, 4),
+            short_rate_volatility: Dual::<5>::from_value(0.012),
+            output_gap_risk_price_slope: Dual::<5>::from_value(18.0),
+            maturity_years: Dual::<5>::from_value(7.0),
+        };
+        let md = evaluate_ireland_macro_no_arbitrage_term_structure(&spec_d);
+        assert!((md.nominal_bond_yield_bps.val - m.nominal_bond_yield_bps).abs() < 1e-11);
+        assert!(md.nominal_bond_yield_bps.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

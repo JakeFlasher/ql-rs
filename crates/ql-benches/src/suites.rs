@@ -3559,6 +3559,7 @@ pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
         benchmark_jarrow_protter_liquidity_supply_term_structure_boudoukh_richardson_smith_whitelaw_mbs_convexity_density_glasserman_suchintabandid_correlation_copula_cdo_tranche_gobet_miri_asymptotic_time_dependent_heston_smile_capponi_frei_dynamic_collateral_optimization_xva_kaldor_working_storage_curve_convenience_yield_kouri_balance_of_payments_portfolio_exchange_rate_detemple_kitapbayev_american_step_double_barrier_detemple_zapatero_habit_formation_portfolio_hedging_stoll_dealer_inventory_holding_cost_spread_gloter_jacod_diffusions_with_measurement_errors_kogan_real_investment_irreversibility_production_sdf(scale),
         benchmark_gallmeyer_hollifield_zin_taylor_rule_term_structure_ho_singer_sinking_fund_delivery_option_tang_yan_liquidity_characteristics_cds_spread_neuberger_log_contract_realized_variance_aggregation_hull_white_wrong_way_hazard_credit_cva_girma_paulson_soybean_crush_cointegrated_spread_brennan_xia_international_stochastic_discount_factor_fx_buchen_konstandatos_method_of_images_barrier_dowd_blake_cairns_exponential_spectral_risk_madhavan_richardson_roomans_structural_order_flow_spread_fan_wang_wavelet_jump_realized_volatility_menzly_santos_veronesi_cash_flow_share_predictability_sdf(scale),
         benchmark_kijima_tanaka_linear_basis_multi_curve_swap_lau_kwok_credit_spread_reset_convertible_schloegl_okane_distributional_tranche_loss_lorig_pagliarani_pascucci_explicit_implied_vols_piterbarg_choice_of_collateral_currency_csa_convexity_brennan_supply_of_storage_convenience_yield_frenkel_levich_covered_interest_arbitrage_neutral_band_shepp_shiryaev_russian_perpetual_lookback_ferson_harvey_conditional_beta_time_varying_risk_huang_stoll_three_way_spread_decomposition_barndorff_nielsen_hansen_lunde_shephard_subsampled_rv_boldrin_christiano_fisher_habit_multisector_production_sdf(scale),
+        benchmark_ireland_macro_no_arbitrage_term_structure_dunn_spatt_callable_refinancing_cost_cap_subrahmanyam_tang_wang_cds_inception_credit_risk_zhu_lian_heston_discrete_variance_swap_ghamami_goldberg_bilateral_collateral_cva_ng_pirrong_fundamentals_metal_spread_engel_exchange_rate_interest_rate_risk_premium_roberts_shortland_hazard_rate_barrier_kou_peng_heyde_external_risk_measure_sadka_illiquidity_permanent_variable_impact_tauchen_todorov_realized_laplace_transform_volatility_guvenen_limited_stock_market_participation_sdf(scale),
     ]
 }
 
@@ -24170,6 +24171,205 @@ pub fn benchmark_kijima_tanaka_linear_basis_multi_curve_swap_lau_kwok_credit_spr
     run_comparison(
         "123_kijima_tanaka_linear_basis_multi_curve_swap_lau_kwok_credit_spread_reset_convertible_schloegl_okane_distributional_tranche_loss_lorig_pagliarani_pascucci_explicit_implied_vols_piterbarg_choice_of_collateral_currency_csa_convexity_brennan_supply_of_storage_convenience_yield_frenkel_levich_covered_interest_arbitrage_neutral_band_shepp_shiryaev_russian_perpetual_lookback_ferson_harvey_conditional_beta_time_varying_risk_huang_stoll_three_way_spread_decomposition_barndorff_nielsen_hansen_lunde_shephard_subsampled_rv_boldrin_christiano_fisher_habit_multisector_production_sdf",
         "Kijima-Tanaka-Basis / Lau-Kwok-Reset-Convertible / Schloegl-OKane-StudentT-CDO / LPP-Explicit-LSV-Smile / Piterbarg-CTD-CSA-Convexity / Brennan-Supply-Of-Storage / Frenkel-Levich-CIP-Band / Shepp-Shiryaev-Russian-Option / Ferson-Harvey-Conditional-Beta / Huang-Stoll-3Way-Spread / BNHLS-Subsampled-RK / BCF-Habit-Multisector-SDF AD",
+        cfg,
+        1e-5,
+        baseline,
+        sota,
+    )
+}
+
+/// Suite 124 workload evaluating all 12 domain models over generic `T: Real`.
+#[inline]
+pub fn suite124_workloads<T: Real>(x: [T; 4]) -> T {
+    let x0 = x[0];
+    let x1 = x[1];
+    let x2 = x[2];
+    let x3 = x[3];
+
+    let ire = ql_curves::evaluate_ireland_macro_no_arbitrage_term_structure(
+        &ql_curves::IrelandMacroTermStructureSpec {
+            current_policy_rate: T::from_f64(0.035) + T::from_f64(0.002) * x0,
+            steady_state_short_rate: T::from_f64(0.042) + T::from_f64(0.002) * x1,
+            output_gap: T::from_f64(-0.015) - T::from_f64(0.002) * x2,
+            inflation_gap: T::from_f64(0.008) + T::from_f64(0.001) * x3,
+            policy_mean_reversion: T::from_f64(0.32) + T::from_f64(0.02) * x0,
+            short_rate_volatility: T::from_f64(0.012),
+            output_gap_risk_price_slope: T::from_f64(18.0),
+            maturity_years: T::from_f64(7.0),
+        },
+    );
+
+    let ds = ql_fixed_income::evaluate_dunn_spatt_callable_refinancing_cost_cap(
+        &ql_fixed_income::DunnSpattRefinancingCapSpec {
+            straight_bond_value: T::from_f64(103.5) + T::from_f64(1.5) * x1,
+            contractual_call_price: T::from_f64(100.0),
+            refinancing_cost_ratio: T::from_f64(0.025) + T::from_f64(0.002) * x2,
+            bond_volatility: T::from_f64(0.11) + T::from_f64(0.008) * x3,
+            risk_free_rate: T::from_f64(0.045) + T::from_f64(0.002) * x0,
+            call_horizon_years: T::from_f64(3.0),
+        },
+    );
+
+    let stw = ql_credit::evaluate_subrahmanyam_tang_wang_cds_inception_credit_risk(
+        &ql_credit::SubrahmanyamTangWangCdsSpec {
+            baseline_default_hazard: T::from_f64(0.018) + T::from_f64(0.002) * x1,
+            distress_workout_hazard_increment: T::from_f64(0.025) + T::from_f64(0.002) * x2,
+            baseline_workout_success_prob: T::from_f64(0.65) - T::from_f64(0.02) * x3,
+            cds_coverage_ratio: T::from_f64(0.45) + T::from_f64(0.03) * x0,
+            empty_creditor_toughness: T::from_f64(1.35) + T::from_f64(0.08) * x1,
+            loss_given_default: T::from_f64(0.60),
+        },
+    );
+
+    let zl = ql_vol::evaluate_zhu_lian_heston_discrete_variance_swap(
+        &ql_vol::ZhuLianDiscreteVarswapSpec {
+            initial_variance: T::from_f64(0.045) + T::from_f64(0.003) * x2,
+            long_run_variance: T::from_f64(0.040) + T::from_f64(0.002) * x3,
+            mean_reversion_speed: T::from_f64(2.20) + T::from_f64(0.1) * x0,
+            vol_of_var: T::from_f64(0.45) + T::from_f64(0.03) * x1,
+            spot_var_correlation: T::from_f64(-0.65) - T::from_f64(0.02) * x2,
+            sampling_step_years: T::from_f64(0.02),
+            maturity_years: T::from_f64(1.0),
+        },
+    );
+
+    let gg = ql_xva::evaluate_ghamami_goldberg_bilateral_collateral_cva(
+        &ql_xva::GhamamiGoldbergBilateralCvaSpec {
+            counterparty_hazard_rate: T::from_f64(0.026) + T::from_f64(0.002) * x3,
+            investor_hazard_rate: T::from_f64(0.012) + T::from_f64(0.001) * x0,
+            mpor_exposure_volatility: T::from_f64(0.065) + T::from_f64(0.004) * x1,
+            counterparty_wrong_way_corr: T::from_f64(0.55) + T::from_f64(0.03) * x2,
+            counterparty_hazard_volatility: T::from_f64(0.40) + T::from_f64(0.03) * x3,
+            maturity_years: T::from_f64(4.0),
+        },
+    );
+
+    let np = ql_commodities::evaluate_ng_pirrong_fundamentals_metal_spread(
+        &ql_commodities::NgPirrongMetalSpreadSpec {
+            baseline_metal_volatility: T::from_f64(0.22) + T::from_f64(0.015) * x0,
+            interest_adjusted_spread: T::from_f64(-0.06) - T::from_f64(0.005) * x1,
+            backwardation_volatility_elasticity: T::from_f64(3.50) + T::from_f64(0.2) * x2,
+            convenience_mean_reversion: T::from_f64(1.40) + T::from_f64(0.1) * x3,
+            convenience_shock_dispersion: T::from_f64(0.35) + T::from_f64(0.02) * x0,
+            maturity_years: T::from_f64(0.50),
+        },
+    );
+
+    let eng = ql_fx::evaluate_engel_exchange_rate_interest_rate_risk_premium(
+        &ql_fx::EngelFxInterestRateRiskPremiumSpec {
+            real_interest_differential: T::from_f64(0.020) + T::from_f64(0.002) * x1,
+            interest_differential_persistence: T::from_f64(0.78) + T::from_f64(0.01) * x2,
+            home_liquidity_yield: T::from_f64(0.012) + T::from_f64(0.001) * x3,
+            liquidity_persistence: T::from_f64(0.94) + T::from_f64(0.005) * x0,
+            short_horizon_carry_loading: T::from_f64(1.40) + T::from_f64(0.08) * x1,
+        },
+    );
+
+    let rs = ql_exotics::evaluate_roberts_shortland_hazard_rate_barrier(
+        &ql_exotics::RobertsShortlandHazardRateBarrierSpec {
+            spot_price: T::from_f64(100.0) + T::from_f64(2.0) * x2,
+            strike_price: T::from_f64(98.0) + T::from_f64(1.0) * x3,
+            initial_lower_barrier: T::from_f64(84.0) - T::from_f64(1.0) * x0,
+            barrier_exponential_slope: T::from_f64(0.015) + T::from_f64(0.002) * x1,
+            volatility: T::from_f64(0.24) + T::from_f64(0.015) * x2,
+            risk_free_rate: T::from_f64(0.04),
+            maturity_years: T::from_f64(1.0),
+        },
+    );
+
+    let kph = ql_portfolio::evaluate_kou_peng_heyde_external_risk_measure(
+        &ql_portfolio::KouPengHeydeMedianShortfallSpec {
+            expected_return: T::from_f64(0.06) + T::from_f64(0.003) * x3,
+            portfolio_volatility: T::from_f64(0.16) + T::from_f64(0.01) * x0,
+            heavy_tail_index_xi: T::from_f64(0.25) + T::from_f64(0.02) * x1,
+            confidence_level_alpha: T::from_f64(0.975) + T::from_f64(0.002) * x2,
+            horizon_years: T::from_f64(1.0),
+        },
+    );
+
+    let sad = ql_portfolio::evaluate_sadka_illiquidity_permanent_variable_impact(
+        &ql_portfolio::SadkaIlliquidityImpactSpec {
+            order_size_thousands: T::from_f64(12.0) + T::from_f64(0.8) * x3,
+            unexpected_order_flow_share: T::from_f64(0.65) + T::from_f64(0.03) * x0,
+            permanent_variable_slope: T::from_f64(0.0085) + T::from_f64(0.0005) * x1,
+            transitory_variable_slope: T::from_f64(0.0040) + T::from_f64(0.0003) * x2,
+            fixed_half_spread_cost: T::from_f64(0.025) + T::from_f64(0.002) * x3,
+            reference_price: T::from_f64(45.0),
+        },
+    );
+
+    let tt = ql_dml::evaluate_tauchen_todorov_realized_laplace_transform_volatility(
+        &ql_dml::TauchenTodorovRealizedLaplaceSpec {
+            mean_diffusive_variance: T::from_f64(0.042) + T::from_f64(0.003) * x0,
+            vol_of_vol_dispersion: T::from_f64(0.35) + T::from_f64(0.02) * x1,
+            laplace_frequency_u: T::from_f64(8.0) + T::from_f64(0.5) * x2,
+            sample_size_n: T::from_f64(3600.0) + T::from_f64(100.0) * x3,
+        },
+    );
+
+    let guv = ql_models::evaluate_guvenen_limited_stock_market_participation_sdf(
+        &ql_models::GuvenenLimitedParticipationConfig {
+            stockholder_consumption_share: T::from_f64(0.32) - T::from_f64(0.015) * x0,
+            stockholder_eis: T::from_f64(0.50) + T::from_f64(0.03) * x1,
+            non_stockholder_eis: T::from_f64(0.12) + T::from_f64(0.01) * x2,
+            stockholder_risk_aversion: T::from_f64(6.0) + T::from_f64(0.3) * x3,
+            aggregate_output_volatility: T::from_f64(0.022) + T::from_f64(0.002) * x0,
+        },
+    );
+
+    T::from_f64(0.04) * ire.nominal_bond_yield_bps
+        + T::from_f64(0.12) * ds.callable_debt_value
+        + T::from_f64(0.06) * stw.post_inception_cds_spread_bps
+        + T::from_f64(0.50) * zl.discrete_volatility_strike_pct
+        + T::from_f64(0.15) * gg.net_bilateral_cva_bps
+        + T::from_f64(18.0) * np.calendar_spread_volatility
+        + T::from_f64(10.0) * eng.equilibrium_real_exchange_rate_deviation
+        + T::from_f64(0.40) * rs.hazard_adjusted_down_and_out_call
+        + T::from_f64(12.0) * kph.heavy_tail_median_shortfall
+        + T::from_f64(0.30) * sad.total_execution_impact_bps
+        + T::from_f64(60.0) * tt.asymptotic_rlt_standard_error
+        + T::from_f64(0.03) * guv.limited_participation_equity_premium_bps
+}
+
+/// Benchmark runner for Suite 124.
+pub fn benchmark_ireland_macro_no_arbitrage_term_structure_dunn_spatt_callable_refinancing_cost_cap_subrahmanyam_tang_wang_cds_inception_credit_risk_zhu_lian_heston_discrete_variance_swap_ghamami_goldberg_bilateral_collateral_cva_ng_pirrong_fundamentals_metal_spread_engel_exchange_rate_interest_rate_risk_premium_roberts_shortland_hazard_rate_barrier_kou_peng_heyde_external_risk_measure_sadka_illiquidity_permanent_variable_impact_tauchen_todorov_realized_laplace_transform_volatility_guvenen_limited_stock_market_participation_sdf(
+    scale: usize,
+) -> ComparisonRow {
+    let cfg = config(scale);
+    let x0 = [0.5_f64, 0.4_f64, 0.3_f64, 0.6_f64];
+    let h = 1e-5_f64;
+
+    let baseline = move || {
+        let mut z = suite124_workloads(std::hint::black_box(x0));
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            z += (suite124_workloads(std::hint::black_box(xp))
+                - suite124_workloads(std::hint::black_box(xm)))
+                / (2.0 * h);
+        }
+        for _ in 0..20 {
+            std::hint::black_box(suite124_workloads(std::hint::black_box(x0)));
+        }
+        z
+    };
+
+    let sota = move || {
+        let xd: [Dual<4>; 4] = [
+            Dual::variable(x0[0], 0),
+            Dual::variable(x0[1], 1),
+            Dual::variable(x0[2], 2),
+            Dual::variable(x0[3], 3),
+        ];
+        let out = suite124_workloads(xd);
+        out.val + out.d.iter().sum::<f64>()
+    };
+
+    run_comparison(
+        "124_ireland_macro_no_arbitrage_term_structure_dunn_spatt_callable_refinancing_cost_cap_subrahmanyam_tang_wang_cds_inception_credit_risk_zhu_lian_heston_discrete_variance_swap_ghamami_goldberg_bilateral_collateral_cva_ng_pirrong_fundamentals_metal_spread_engel_exchange_rate_interest_rate_risk_premium_roberts_shortland_hazard_rate_barrier_kou_peng_heyde_external_risk_measure_sadka_illiquidity_permanent_variable_impact_tauchen_todorov_realized_laplace_transform_volatility_guvenen_limited_stock_market_participation_sdf",
+        "Ireland-Macro-Yield-Curve / Dunn-Spatt-Refinancing-Cap / STW-Empty-Creditor-CDS / Zhu-Lian-Discrete-Varswap / Ghamami-Goldberg-Bilateral-CVA / Ng-Pirrong-Metal-Spread / Engel-FX-Risk-Premium / Roberts-Shortland-Hazard-Barrier / KPH-Median-Shortfall-Risk / Sadka-Permanent-Variable-Impact / Tauchen-Todorov-Realized-Laplace / Guvenen-Limited-Participation-SDF AD",
         cfg,
         1e-5,
         baseline,
