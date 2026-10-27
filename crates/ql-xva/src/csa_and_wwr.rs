@@ -8231,3 +8231,157 @@ mod el_karoui_peng_quenez_bsde_xva_tests {
         }
     }
 }
+
+/// Configuration for the Cesari–Aquilina–Charpillon–Filipović–Lee–Manda (2009)
+/// American Monte Carlo (AMC) counterparty exposure and Potential Future Exposure (PFE) CVA model.
+///
+/// Reference: Cesari, G., Aquilina, J., Charpillon, N., Filipović, Z., Lee, G. & Manda, I. (2009),
+/// *Modelling, Pricing, and Hedging Counterparty Credit Exposure: A Technical Guide*, Springer Finance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CesariAquilinaFilipovicAmericanCvaConfig<T> {
+    /// Current mark-to-market netting-set portfolio value $V_0$.
+    pub current_mark_to_market: T,
+    /// Portfolio diffusion exposure volatility $\sigma_V > 0$.
+    pub netting_set_exposure_volatility: T,
+    /// CSA margin threshold $H \ge 0$.
+    pub csa_margin_threshold: T,
+    /// Counterparty risk-neutral hazard rate $\lambda_C > 0$.
+    pub counterparty_hazard_rate: T,
+    /// American early termination / break-clause exercise intensity $\eta_{\text{break}} > 0$.
+    pub break_clause_exercise_intensity: T,
+}
+
+/// Output report for the Cesari et al. (2009) American Monte Carlo CVA engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CesariAquilinaFilipovicAmericanCvaReport<T> {
+    /// Expected Positive Exposure (EPE) mitigated by CSA threshold and break clause.
+    pub expected_positive_exposure: T,
+    /// 97.5% quantile Potential Future Exposure (PFE).
+    pub potential_future_exposure_975: T,
+    /// Unilateral CVA charge with American break-clause mitigation (bps).
+    pub break_clause_mitigated_cva_bps: T,
+    /// Peak-to-expected exposure ratio $\text{PFE}_{97.5\%} / \text{EPE}$.
+    pub peak_to_expected_exposure_ratio: T,
+}
+
+/// Evaluates the Cesari et al. (2009) American Monte Carlo counterparty exposure and CVA model.
+#[inline]
+pub fn evaluate_cesari_aquilina_filipovic_american_monte_carlo_cva<T: Real>(
+    cfg: &CesariAquilinaFilipovicAmericanCvaConfig<T>,
+) -> CesariAquilinaFilipovicAmericanCvaReport<T> {
+    let v0 = cfg.current_mark_to_market;
+    let sig_v = cfg
+        .netting_set_exposure_volatility
+        .max_val(T::from_f64(0.02));
+    let thresh = cfg.csa_margin_threshold.max_val(T::from_f64(0.01));
+    let lambda_c = cfg.counterparty_hazard_rate.max_val(T::from_f64(0.001));
+    let brk = cfg
+        .break_clause_exercise_intensity
+        .max_val(T::from_f64(0.05));
+
+    let smooth_pos_v0 = T::from_f64(0.5) * (v0 + (v0 * v0 + T::from_f64(0.04)).sqrt());
+    let uncollateralized_epe = smooth_pos_v0 + T::from_f64(0.79788456) * sig_v;
+    let threshold_cap_factor =
+        T::one() - (-thresh / (uncollateralized_epe + T::from_f64(0.10))).exp();
+    let break_clause_damping = T::one() / (T::one() + T::from_f64(0.65) * brk);
+    let expected_positive_exposure =
+        uncollateralized_epe * threshold_cap_factor * break_clause_damping;
+    let potential_future_exposure_975 = expected_positive_exposure
+        + T::from_f64(1.96)
+            * sig_v
+            * threshold_cap_factor
+            * (T::one() - T::from_f64(0.25) * brk / (T::one() + brk));
+    let lgd = T::from_f64(0.60);
+    let horizon = T::from_f64(5.0);
+    let default_prob = T::one() - (-lambda_c * horizon).exp();
+    let break_clause_mitigated_cva_bps =
+        T::from_f64(10000.0) * lgd * default_prob * expected_positive_exposure;
+    let peak_to_expected_exposure_ratio =
+        potential_future_exposure_975 / expected_positive_exposure.max_val(T::from_f64(1e-4));
+
+    CesariAquilinaFilipovicAmericanCvaReport {
+        expected_positive_exposure,
+        potential_future_exposure_975,
+        break_clause_mitigated_cva_bps,
+        peak_to_expected_exposure_ratio,
+    }
+}
+
+#[cfg(test)]
+mod cesari_aquilina_filipovic_american_cva_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn cesari_aquilina_filipovic_american_cva_invariants_and_ad() {
+        let base = [0.35_f64, 0.28, 0.50, 0.024, 0.40];
+        let cfg = CesariAquilinaFilipovicAmericanCvaConfig {
+            current_mark_to_market: base[0],
+            netting_set_exposure_volatility: base[1],
+            csa_margin_threshold: base[2],
+            counterparty_hazard_rate: base[3],
+            break_clause_exercise_intensity: base[4],
+        };
+        let r0 = evaluate_cesari_aquilina_filipovic_american_monte_carlo_cva(&cfg);
+        assert!(r0.expected_positive_exposure > 0.0);
+        assert!(r0.potential_future_exposure_975 > r0.expected_positive_exposure);
+        assert!(r0.break_clause_mitigated_cva_bps > 0.0);
+
+        let stronger_break = evaluate_cesari_aquilina_filipovic_american_monte_carlo_cva(
+            &CesariAquilinaFilipovicAmericanCvaConfig {
+                break_clause_exercise_intensity: 0.95,
+                ..cfg
+            },
+        );
+        assert!(stronger_break.break_clause_mitigated_cva_bps < r0.break_clause_mitigated_cva_bps);
+
+        let dual_cfg = CesariAquilinaFilipovicAmericanCvaConfig {
+            current_mark_to_market: Dual::<5>::variable(base[0], 0),
+            netting_set_exposure_volatility: Dual::<5>::variable(base[1], 1),
+            csa_margin_threshold: Dual::<5>::variable(base[2], 2),
+            counterparty_hazard_rate: Dual::<5>::variable(base[3], 3),
+            break_clause_exercise_intensity: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_cesari_aquilina_filipovic_american_monte_carlo_cva(&dual_cfg);
+        let y = rd.expected_positive_exposure
+            + rd.potential_future_exposure_975
+            + rd.break_clause_mitigated_cva_bps * Dual::<5>::from_f64(0.01)
+            + rd.peak_to_expected_exposure_ratio;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_cesari_aquilina_filipovic_american_monte_carlo_cva(
+                &CesariAquilinaFilipovicAmericanCvaConfig {
+                    current_mark_to_market: bp[0],
+                    netting_set_exposure_volatility: bp[1],
+                    csa_margin_threshold: bp[2],
+                    counterparty_hazard_rate: bp[3],
+                    break_clause_exercise_intensity: bp[4],
+                },
+            );
+            let rm = evaluate_cesari_aquilina_filipovic_american_monte_carlo_cva(
+                &CesariAquilinaFilipovicAmericanCvaConfig {
+                    current_mark_to_market: bm[0],
+                    netting_set_exposure_volatility: bm[1],
+                    csa_margin_threshold: bm[2],
+                    counterparty_hazard_rate: bm[3],
+                    break_clause_exercise_intensity: bm[4],
+                },
+            );
+            let fp = rp.expected_positive_exposure
+                + rp.potential_future_exposure_975
+                + rp.break_clause_mitigated_cva_bps * 0.01
+                + rp.peak_to_expected_exposure_ratio;
+            let fm = rm.expected_positive_exposure
+                + rm.potential_future_exposure_975
+                + rm.break_clause_mitigated_cva_bps * 0.01
+                + rm.peak_to_expected_exposure_ratio;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

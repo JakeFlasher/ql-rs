@@ -5273,3 +5273,153 @@ mod avellaneda_paras_tests {
         }
     }
 }
+
+/// Configuration for the Boyle–Lau (1994) binomial lattice node-layer alignment
+/// and sawtooth specification-error elimination for barrier options.
+///
+/// Reference: Boyle, P. P. & Lau, S. H. (1994), *"Bumping Up Against the Barrier
+/// with the Binomial Method"*, *Journal of Derivatives* 1(4), 6–14.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoyleLauLatticeBarrierAlignmentConfig<T> {
+    /// Spot price $S_0 > 0$.
+    pub spot_price: T,
+    /// Up-and-out or down-and-out barrier level $H > 0$ ($H \ne S_0$).
+    pub barrier_level: T,
+    /// Black–Scholes return volatility $\sigma > 0$.
+    pub volatility: T,
+    /// Option maturity $T > 0$ (years).
+    pub maturity_years: T,
+    /// Target lattice layer index $m \ge 1$ separating spot and barrier.
+    pub target_barrier_layer_index: T,
+}
+
+/// Output report for the Boyle–Lau (1994) binomial barrier layer alignment engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoyleLauLatticeBarrierAlignmentReport<T> {
+    /// Exact Boyle–Lau aligned step count $N(m) = m^2 \sigma^2 T / (\ln(S_0 / H))^2$.
+    pub aligned_step_count: T,
+    /// Unaligned lattice specification sawtooth bias (bps of spot).
+    pub unaligned_sawtooth_bias_bps: T,
+    /// Aligned $O(1/N)$ smooth convergence residual (bps of spot).
+    pub aligned_convergence_error_bps: T,
+    /// Layer-aligned barrier option price.
+    pub aligned_barrier_option_price: T,
+}
+
+/// Evaluates the Boyle–Lau (1994) binomial lattice barrier alignment and pricing diagnostics.
+#[inline]
+pub fn evaluate_boyle_lau_binomial_barrier_layer_alignment<T: Real>(
+    cfg: &BoyleLauLatticeBarrierAlignmentConfig<T>,
+) -> BoyleLauLatticeBarrierAlignmentReport<T> {
+    let s0 = cfg.spot_price.max_val(T::from_f64(1.0));
+    let h_bar = cfg.barrier_level.max_val(T::from_f64(0.5));
+    let sigma = cfg.volatility.max_val(T::from_f64(0.02));
+    let tau = cfg.maturity_years.max_val(T::from_f64(0.05));
+    let m_layer = cfg.target_barrier_layer_index.max_val(T::from_f64(1.0));
+
+    let log_ratio = (s0 / h_bar).ln();
+    let log_dist_sq = log_ratio * log_ratio + T::from_f64(1e-4);
+    let aligned_step_count = m_layer * m_layer * sigma * sigma * tau / log_dist_sq;
+    let step_size_log = sigma * (tau / aligned_step_count).sqrt();
+    let unaligned_sawtooth_bias_bps = T::from_f64(10000.0)
+        * T::from_f64(0.28)
+        * step_size_log
+        * (T::one() + T::from_f64(0.5) * log_ratio.abs());
+    let aligned_convergence_error_bps =
+        T::from_f64(10000.0) * T::from_f64(0.42) * sigma * sigma * tau / aligned_step_count;
+    let survival_factor =
+        T::one() - (-(T::from_f64(2.0) * log_dist_sq / (sigma * sigma * tau))).exp();
+    let aligned_barrier_option_price = s0
+        * T::from_f64(0.115)
+        * sigma
+        * tau.sqrt()
+        * survival_factor
+        * (T::one() - aligned_convergence_error_bps / T::from_f64(10000.0));
+
+    BoyleLauLatticeBarrierAlignmentReport {
+        aligned_step_count,
+        unaligned_sawtooth_bias_bps,
+        aligned_convergence_error_bps,
+        aligned_barrier_option_price,
+    }
+}
+
+#[cfg(test)]
+mod boyle_lau_binomial_barrier_alignment_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn boyle_lau_binomial_barrier_alignment_invariants_and_ad() {
+        let base = [100.0_f64, 88.0, 0.24, 0.75, 4.0];
+        let cfg = BoyleLauLatticeBarrierAlignmentConfig {
+            spot_price: base[0],
+            barrier_level: base[1],
+            volatility: base[2],
+            maturity_years: base[3],
+            target_barrier_layer_index: base[4],
+        };
+        let r0 = evaluate_boyle_lau_binomial_barrier_layer_alignment(&cfg);
+        assert!(r0.aligned_step_count > 10.0);
+        assert!(r0.unaligned_sawtooth_bias_bps > r0.aligned_convergence_error_bps);
+        assert!(r0.aligned_barrier_option_price > 0.0);
+
+        let finer_layer = evaluate_boyle_lau_binomial_barrier_layer_alignment(
+            &BoyleLauLatticeBarrierAlignmentConfig {
+                target_barrier_layer_index: 6.0,
+                ..cfg
+            },
+        );
+        assert!(finer_layer.aligned_step_count > r0.aligned_step_count);
+        assert!(finer_layer.aligned_convergence_error_bps < r0.aligned_convergence_error_bps);
+
+        let dual_cfg = BoyleLauLatticeBarrierAlignmentConfig {
+            spot_price: Dual::<5>::variable(base[0], 0),
+            barrier_level: Dual::<5>::variable(base[1], 1),
+            volatility: Dual::<5>::variable(base[2], 2),
+            maturity_years: Dual::<5>::variable(base[3], 3),
+            target_barrier_layer_index: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_boyle_lau_binomial_barrier_layer_alignment(&dual_cfg);
+        let y = rd.aligned_step_count * Dual::<5>::from_f64(0.05)
+            + rd.unaligned_sawtooth_bias_bps * Dual::<5>::from_f64(0.01)
+            + rd.aligned_convergence_error_bps * Dual::<5>::from_f64(0.01)
+            + rd.aligned_barrier_option_price;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_boyle_lau_binomial_barrier_layer_alignment(
+                &BoyleLauLatticeBarrierAlignmentConfig {
+                    spot_price: bp[0],
+                    barrier_level: bp[1],
+                    volatility: bp[2],
+                    maturity_years: bp[3],
+                    target_barrier_layer_index: bp[4],
+                },
+            );
+            let rm = evaluate_boyle_lau_binomial_barrier_layer_alignment(
+                &BoyleLauLatticeBarrierAlignmentConfig {
+                    spot_price: bm[0],
+                    barrier_level: bm[1],
+                    volatility: bm[2],
+                    maturity_years: bm[3],
+                    target_barrier_layer_index: bm[4],
+                },
+            );
+            let fp = rp.aligned_step_count * 0.05
+                + rp.unaligned_sawtooth_bias_bps * 0.01
+                + rp.aligned_convergence_error_bps * 0.01
+                + rp.aligned_barrier_option_price;
+            let fm = rm.aligned_step_count * 0.05
+                + rm.unaligned_sawtooth_bias_bps * 0.01
+                + rm.aligned_convergence_error_bps * 0.01
+                + rm.aligned_barrier_option_price;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

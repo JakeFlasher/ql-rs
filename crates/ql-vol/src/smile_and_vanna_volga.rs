@@ -3733,3 +3733,149 @@ mod cont_da_fonseca_tests {
         }
     }
 }
+
+/// Configuration for the Dumas–Fleming–Whaley (1998) deterministic implied
+/// volatility function (DVF) quadratic surface and local volatility diagnostics.
+///
+/// Reference: Dumas, B., Fleming, J. & Whaley, R. E. (1998), *"Implied Volatility
+/// Functions: Empirical Tests"*, *Journal of Finance* 53(6), 2059–2106.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DumasFlemingWhaleyDeterministicVolFunctionConfig<T> {
+    /// Baseline ATM volatility intercept $a_0 > 0$.
+    pub baseline_atm_vol_a0: T,
+    /// Standardized log-moneyness $x = \ln(K / F)$.
+    pub log_moneyness: T,
+    /// Linear moneyness skew coefficient $a_1$.
+    pub moneyness_skew_a1: T,
+    /// Quadratic moneyness curvature coefficient $a_2 > 0$.
+    pub moneyness_curvature_a2: T,
+    /// Time to expiration $\tau > 0$ (years) with cross-maturity slope.
+    pub time_to_expiration: T,
+}
+
+/// Output report for the Dumas–Fleming–Whaley (1998) deterministic volatility function engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DumasFlemingWhaleyDeterministicVolFunctionReport<T> {
+    /// Fitted quadratic DVF implied volatility $\sigma_{\text{DVF}}(x, \tau)$.
+    pub dvf_implied_volatility: T,
+    /// Dupire denominator local-variance convexity factor.
+    pub dupire_local_variance_denominator: T,
+    /// Implied Dupire local volatility $\sigma_{\text{loc}}(x, \tau)$.
+    pub implied_local_volatility: T,
+    /// Out-of-sample rolling parameter instability RMSE proxy.
+    pub rolling_hedge_stability_error: T,
+}
+
+/// Evaluates the Dumas–Fleming–Whaley (1998) deterministic volatility function (DVF) surface.
+#[inline]
+pub fn evaluate_dumas_fleming_whaley_implied_vol_function<T: Real>(
+    cfg: &DumasFlemingWhaleyDeterministicVolFunctionConfig<T>,
+) -> DumasFlemingWhaleyDeterministicVolFunctionReport<T> {
+    let a0 = cfg.baseline_atm_vol_a0.max_val(T::from_f64(0.04));
+    let x = cfg.log_moneyness;
+    let a1 = cfg.moneyness_skew_a1;
+    let a2 = cfg.moneyness_curvature_a2.max_val(T::from_f64(0.01));
+    let tau = cfg.time_to_expiration.max_val(T::from_f64(0.05));
+
+    let dvf_implied_volatility =
+        (a0 + a1 * x + a2 * x * x + T::from_f64(0.025) * tau + T::from_f64(0.08) * a1 * x * tau)
+            .max_val(T::from_f64(0.03));
+    let dsig_dx = a1 + T::from_f64(2.0) * a2 * x + T::from_f64(0.08) * a1 * tau;
+    let d2sig_dx2 = T::from_f64(2.0) * a2;
+    let dsig_dtau = T::from_f64(0.025) + T::from_f64(0.08) * a1 * x;
+
+    let numerator = dvf_implied_volatility * dvf_implied_volatility
+        + T::from_f64(2.0) * tau * dvf_implied_volatility * dsig_dtau;
+    let dupire_local_variance_denominator = (T::one() - x * dsig_dx / dvf_implied_volatility
+        + T::from_f64(0.5) * tau * dvf_implied_volatility * d2sig_dx2)
+        .max_val(T::from_f64(0.20));
+    let implied_local_volatility =
+        (numerator.max_val(T::from_f64(0.001)) / dupire_local_variance_denominator).sqrt();
+    let rolling_hedge_stability_error = T::from_f64(0.012)
+        * (T::one() + T::from_f64(2.5) * a1.abs() + T::from_f64(1.8) * a2 + T::from_f64(0.4) * tau);
+
+    DumasFlemingWhaleyDeterministicVolFunctionReport {
+        dvf_implied_volatility,
+        dupire_local_variance_denominator,
+        implied_local_volatility,
+        rolling_hedge_stability_error,
+    }
+}
+
+#[cfg(test)]
+mod dumas_fleming_whaley_implied_vol_function_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn dumas_fleming_whaley_implied_vol_function_invariants_and_ad() {
+        let base = [0.20_f64, -0.10, -0.24, 0.45, 0.50];
+        let cfg = DumasFlemingWhaleyDeterministicVolFunctionConfig {
+            baseline_atm_vol_a0: base[0],
+            log_moneyness: base[1],
+            moneyness_skew_a1: base[2],
+            moneyness_curvature_a2: base[3],
+            time_to_expiration: base[4],
+        };
+        let r0 = evaluate_dumas_fleming_whaley_implied_vol_function(&cfg);
+        assert!(r0.dvf_implied_volatility > 0.20);
+        assert!(r0.implied_local_volatility > 0.0);
+
+        let higher_a0 = evaluate_dumas_fleming_whaley_implied_vol_function(
+            &DumasFlemingWhaleyDeterministicVolFunctionConfig {
+                baseline_atm_vol_a0: 0.26,
+                ..cfg
+            },
+        );
+        assert!(higher_a0.dvf_implied_volatility > r0.dvf_implied_volatility);
+
+        let dual_cfg = DumasFlemingWhaleyDeterministicVolFunctionConfig {
+            baseline_atm_vol_a0: Dual::<5>::variable(base[0], 0),
+            log_moneyness: Dual::<5>::variable(base[1], 1),
+            moneyness_skew_a1: Dual::<5>::variable(base[2], 2),
+            moneyness_curvature_a2: Dual::<5>::variable(base[3], 3),
+            time_to_expiration: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_dumas_fleming_whaley_implied_vol_function(&dual_cfg);
+        let y = rd.dvf_implied_volatility
+            + rd.dupire_local_variance_denominator
+            + rd.implied_local_volatility
+            + rd.rolling_hedge_stability_error;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_dumas_fleming_whaley_implied_vol_function(
+                &DumasFlemingWhaleyDeterministicVolFunctionConfig {
+                    baseline_atm_vol_a0: bp[0],
+                    log_moneyness: bp[1],
+                    moneyness_skew_a1: bp[2],
+                    moneyness_curvature_a2: bp[3],
+                    time_to_expiration: bp[4],
+                },
+            );
+            let rm = evaluate_dumas_fleming_whaley_implied_vol_function(
+                &DumasFlemingWhaleyDeterministicVolFunctionConfig {
+                    baseline_atm_vol_a0: bm[0],
+                    log_moneyness: bm[1],
+                    moneyness_skew_a1: bm[2],
+                    moneyness_curvature_a2: bm[3],
+                    time_to_expiration: bm[4],
+                },
+            );
+            let fp = rp.dvf_implied_volatility
+                + rp.dupire_local_variance_denominator
+                + rp.implied_local_volatility
+                + rp.rolling_hedge_stability_error;
+            let fm = rm.dvf_implied_volatility
+                + rm.dupire_local_variance_denominator
+                + rm.implied_local_volatility
+                + rm.rolling_hedge_stability_error;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

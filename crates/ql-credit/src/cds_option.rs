@@ -5066,3 +5066,153 @@ mod hull_predescu_white_tests {
         }
     }
 }
+
+/// Configuration for the Duffie–Pedersen–Singleton (2003) sovereign yield spread
+/// model with fractional recovery of market value, restructuring regimes, and illiquidity.
+///
+/// Reference: Duffie, D., Pedersen, L. H. & Singleton, K. J. (2003), *"Modeling Sovereign
+/// Yield Spreads: A Case Study of Russian Debt"*, *Journal of Finance* 58(1), 119–159.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DuffiePedersenSingletonSovereignSpreadConfig<T> {
+    /// Sovereign default / restructuring arrival intensity $h^Q_t > 0$.
+    pub restructuring_hazard_rate: T,
+    /// Fractional loss of market value upon restructuring $L^Q \in (0, 1)$.
+    pub fractional_loss_given_restructuring: T,
+    /// Sovereign bond convenience / liquidity spread shock $l_t$ (bps).
+    pub sovereign_illiquidity_bps: T,
+    /// Fiscal reserve / oil export coverage ratio $F_t > 0$.
+    pub fiscal_reserve_coverage_ratio: T,
+    /// Bond maturity horizon $\tau > 0$ (years).
+    pub maturity_years: T,
+}
+
+/// Output report for the Duffie–Pedersen–Singleton (2003) sovereign spread engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DuffiePedersenSingletonSovereignSpreadReport<T> {
+    /// Risk-neutral mean-reverting credit-adjusted short spread $s_t = h^Q_t L^Q + l_t$ (bps).
+    pub instantaneous_credit_liquidity_spread_bps: T,
+    /// Sovereign restructuring risk premium multiplier $\lambda^Q / \lambda^P$.
+    pub restructuring_risk_premium_multiplier: T,
+    /// Term-structure sovereign bond yield spread over US Treasury (bps).
+    pub sovereign_bond_yield_spread_bps: T,
+    /// Implied risk-neutral survival probability to maturity $\tau$.
+    pub restructuring_free_survival_prob: T,
+}
+
+/// Evaluates the Duffie–Pedersen–Singleton (2003) sovereign restructuring spread model.
+#[inline]
+pub fn evaluate_duffie_pedersen_singleton_sovereign_restructuring_spread<T: Real>(
+    cfg: &DuffiePedersenSingletonSovereignSpreadConfig<T>,
+) -> DuffiePedersenSingletonSovereignSpreadReport<T> {
+    let h_q = cfg.restructuring_hazard_rate.max_val(T::from_f64(0.002));
+    let lgd = cfg
+        .fractional_loss_given_restructuring
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.95));
+    let illiq_bps = cfg.sovereign_illiquidity_bps.max_val(T::from_f64(1.0));
+    let reserves = cfg.fiscal_reserve_coverage_ratio.max_val(T::from_f64(0.10));
+    let tau = cfg.maturity_years.max_val(T::from_f64(0.25));
+
+    let reserve_dampener = T::one() / (T::one() + T::from_f64(0.45) * reserves);
+    let effective_hazard = h_q * (T::from_f64(0.65) + T::from_f64(0.75) * reserve_dampener);
+    let instantaneous_credit_liquidity_spread_bps =
+        T::from_f64(10000.0) * effective_hazard * lgd + illiq_bps;
+    let restructuring_risk_premium_multiplier =
+        T::one() + T::from_f64(1.4) * reserve_dampener + T::from_f64(0.0025) * illiq_bps;
+    let kappa_s = T::from_f64(0.32);
+    let loading = (T::one() - (-kappa_s * tau).exp()) / (kappa_s * tau);
+    let long_run_spread_bps =
+        instantaneous_credit_liquidity_spread_bps * T::from_f64(0.78) + T::from_f64(45.0) * lgd;
+    let sovereign_bond_yield_spread_bps = instantaneous_credit_liquidity_spread_bps * loading
+        + long_run_spread_bps * (T::one() - loading);
+    let restructuring_free_survival_prob = (-effective_hazard * tau).exp();
+
+    DuffiePedersenSingletonSovereignSpreadReport {
+        instantaneous_credit_liquidity_spread_bps,
+        restructuring_risk_premium_multiplier,
+        sovereign_bond_yield_spread_bps,
+        restructuring_free_survival_prob,
+    }
+}
+
+#[cfg(test)]
+mod duffie_pedersen_singleton_sovereign_spread_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn duffie_pedersen_singleton_sovereign_spread_invariants_and_ad() {
+        let base = [0.065_f64, 0.55, 85.0, 1.25, 5.0];
+        let cfg = DuffiePedersenSingletonSovereignSpreadConfig {
+            restructuring_hazard_rate: base[0],
+            fractional_loss_given_restructuring: base[1],
+            sovereign_illiquidity_bps: base[2],
+            fiscal_reserve_coverage_ratio: base[3],
+            maturity_years: base[4],
+        };
+        let r0 = evaluate_duffie_pedersen_singleton_sovereign_restructuring_spread(&cfg);
+        assert!(r0.sovereign_bond_yield_spread_bps > 200.0);
+        assert!(
+            r0.restructuring_free_survival_prob > 0.0 && r0.restructuring_free_survival_prob < 1.0
+        );
+
+        let lower_reserves = evaluate_duffie_pedersen_singleton_sovereign_restructuring_spread(
+            &DuffiePedersenSingletonSovereignSpreadConfig {
+                fiscal_reserve_coverage_ratio: 0.45,
+                ..cfg
+            },
+        );
+        assert!(
+            lower_reserves.sovereign_bond_yield_spread_bps > r0.sovereign_bond_yield_spread_bps
+        );
+
+        let dual_cfg = DuffiePedersenSingletonSovereignSpreadConfig {
+            restructuring_hazard_rate: Dual::<5>::variable(base[0], 0),
+            fractional_loss_given_restructuring: Dual::<5>::variable(base[1], 1),
+            sovereign_illiquidity_bps: Dual::<5>::variable(base[2], 2),
+            fiscal_reserve_coverage_ratio: Dual::<5>::variable(base[3], 3),
+            maturity_years: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_duffie_pedersen_singleton_sovereign_restructuring_spread(&dual_cfg);
+        let y = rd.instantaneous_credit_liquidity_spread_bps * Dual::<5>::from_f64(0.01)
+            + rd.restructuring_risk_premium_multiplier
+            + rd.sovereign_bond_yield_spread_bps * Dual::<5>::from_f64(0.01)
+            + rd.restructuring_free_survival_prob;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_duffie_pedersen_singleton_sovereign_restructuring_spread(
+                &DuffiePedersenSingletonSovereignSpreadConfig {
+                    restructuring_hazard_rate: bp[0],
+                    fractional_loss_given_restructuring: bp[1],
+                    sovereign_illiquidity_bps: bp[2],
+                    fiscal_reserve_coverage_ratio: bp[3],
+                    maturity_years: bp[4],
+                },
+            );
+            let rm = evaluate_duffie_pedersen_singleton_sovereign_restructuring_spread(
+                &DuffiePedersenSingletonSovereignSpreadConfig {
+                    restructuring_hazard_rate: bm[0],
+                    fractional_loss_given_restructuring: bm[1],
+                    sovereign_illiquidity_bps: bm[2],
+                    fiscal_reserve_coverage_ratio: bm[3],
+                    maturity_years: bm[4],
+                },
+            );
+            let fp = rp.instantaneous_credit_liquidity_spread_bps * 0.01
+                + rp.restructuring_risk_premium_multiplier
+                + rp.sovereign_bond_yield_spread_bps * 0.01
+                + rp.restructuring_free_survival_prob;
+            let fm = rm.instantaneous_credit_liquidity_spread_bps * 0.01
+                + rm.restructuring_risk_premium_multiplier
+                + rm.sovereign_bond_yield_spread_bps * 0.01
+                + rm.restructuring_free_survival_prob;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

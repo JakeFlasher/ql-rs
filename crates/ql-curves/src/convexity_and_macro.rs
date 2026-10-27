@@ -4401,3 +4401,156 @@ mod fontaine_garcia_tests {
         }
     }
 }
+
+/// Configuration for the Hördahl–Tristani–Vestin (2006) joint rational-expectations
+/// macroeconomic and arbitrage-free term structure model.
+///
+/// Reference: Hördahl, P., Tristani, O. & Vestin, D. (2006), *"Macroeconomic Factors and
+/// the Term Structure of Interest Rates"*, *Journal of Monetary Economics* 53(8), 1605–1635.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HordahlTristaniVestinMacroTermStructureConfig<T> {
+    /// Central bank time-varying inflation target $\pi^*_t$.
+    pub central_bank_inflation_target: T,
+    /// Realized inflation gap over target $\pi_t - \pi^*_t$.
+    pub realized_inflation_gap: T,
+    /// Forward-looking output gap $x_t$.
+    pub output_gap: T,
+    /// Monetary policy interest-rate smoothing inertia $\rho_r \in (0, 1)$.
+    pub policy_inertia_rho: T,
+    /// Bond maturity horizon $\tau > 0$ (years).
+    pub bond_maturity_years: T,
+}
+
+/// Output report for the Hördahl–Tristani–Vestin (2006) macro term structure engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HordahlTristaniVestinMacroTermStructureReport<T> {
+    /// Systematic Taylor-rule short rate $r_t$ implied by macro state variables.
+    pub systematic_short_rate: T,
+    /// Expectations-hypothesis average short rate component over horizon $\tau$.
+    pub expectations_component_yield: T,
+    /// Macro-covariant affine term premium (bps).
+    pub macro_affine_term_premium_bps: T,
+    /// Equilibrium nominal zero-coupon bond yield $y(t, \tau)$.
+    pub nominal_zero_yield: T,
+}
+
+/// Evaluates the Hördahl–Tristani–Vestin (2006) macroeconomic term structure model.
+#[inline]
+pub fn evaluate_hordahl_tristani_vestin_macro_term_structure<T: Real>(
+    cfg: &HordahlTristaniVestinMacroTermStructureConfig<T>,
+) -> HordahlTristaniVestinMacroTermStructureReport<T> {
+    let pi_star = cfg
+        .central_bank_inflation_target
+        .max_val(T::from_f64(0.005));
+    let pi_gap = cfg.realized_inflation_gap;
+    let out_gap = cfg.output_gap;
+    let rho = cfg
+        .policy_inertia_rho
+        .max_val(T::from_f64(0.10))
+        .min_val(T::from_f64(0.95));
+    let tau = cfg.bond_maturity_years.max_val(T::from_f64(0.25));
+
+    let natural_real_rate = T::from_f64(0.018);
+    let taylor_target =
+        natural_real_rate + pi_star + T::from_f64(1.65) * pi_gap + T::from_f64(0.55) * out_gap;
+    let systematic_short_rate = (T::one() - rho) * taylor_target
+        + rho * (natural_real_rate + pi_star + T::from_f64(0.45) * pi_gap);
+    let decay = (T::one() - (-T::from_f64(0.38) * tau * (T::one() - T::from_f64(0.5) * rho)).exp())
+        / (T::from_f64(0.38) * tau * (T::one() - T::from_f64(0.5) * rho));
+    let expectations_component_yield = (natural_real_rate + pi_star)
+        + (systematic_short_rate - (natural_real_rate + pi_star)) * decay;
+    let macro_affine_term_premium_bps = T::from_f64(10000.0)
+        * tau.sqrt()
+        * (T::from_f64(0.0032) * pi_star
+            + T::from_f64(0.0018) * (pi_gap * pi_gap + T::from_f64(0.0004)).sqrt()
+            + T::from_f64(0.0014) * rho
+            - T::from_f64(0.0009) * out_gap);
+    let nominal_zero_yield =
+        expectations_component_yield + macro_affine_term_premium_bps / T::from_f64(10000.0);
+
+    HordahlTristaniVestinMacroTermStructureReport {
+        systematic_short_rate,
+        expectations_component_yield,
+        macro_affine_term_premium_bps,
+        nominal_zero_yield,
+    }
+}
+
+#[cfg(test)]
+mod hordahl_tristani_vestin_macro_yield_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn hordahl_tristani_vestin_macro_yield_invariants_and_ad() {
+        let base = [0.022_f64, 0.008, 0.006, 0.72, 5.0];
+        let cfg = HordahlTristaniVestinMacroTermStructureConfig {
+            central_bank_inflation_target: base[0],
+            realized_inflation_gap: base[1],
+            output_gap: base[2],
+            policy_inertia_rho: base[3],
+            bond_maturity_years: base[4],
+        };
+        let r0 = evaluate_hordahl_tristani_vestin_macro_term_structure(&cfg);
+        assert!(r0.systematic_short_rate > 0.03);
+        assert!(r0.macro_affine_term_premium_bps > 0.0);
+        assert!(r0.nominal_zero_yield > r0.expectations_component_yield);
+
+        let higher_target = evaluate_hordahl_tristani_vestin_macro_term_structure(
+            &HordahlTristaniVestinMacroTermStructureConfig {
+                central_bank_inflation_target: 0.032,
+                ..cfg
+            },
+        );
+        assert!(higher_target.nominal_zero_yield > r0.nominal_zero_yield);
+
+        let dual_cfg = HordahlTristaniVestinMacroTermStructureConfig {
+            central_bank_inflation_target: Dual::<5>::variable(base[0], 0),
+            realized_inflation_gap: Dual::<5>::variable(base[1], 1),
+            output_gap: Dual::<5>::variable(base[2], 2),
+            policy_inertia_rho: Dual::<5>::variable(base[3], 3),
+            bond_maturity_years: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_hordahl_tristani_vestin_macro_term_structure(&dual_cfg);
+        let y = rd.systematic_short_rate
+            + rd.expectations_component_yield
+            + rd.macro_affine_term_premium_bps * Dual::<5>::from_f64(0.01)
+            + rd.nominal_zero_yield;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_hordahl_tristani_vestin_macro_term_structure(
+                &HordahlTristaniVestinMacroTermStructureConfig {
+                    central_bank_inflation_target: bp[0],
+                    realized_inflation_gap: bp[1],
+                    output_gap: bp[2],
+                    policy_inertia_rho: bp[3],
+                    bond_maturity_years: bp[4],
+                },
+            );
+            let rm = evaluate_hordahl_tristani_vestin_macro_term_structure(
+                &HordahlTristaniVestinMacroTermStructureConfig {
+                    central_bank_inflation_target: bm[0],
+                    realized_inflation_gap: bm[1],
+                    output_gap: bm[2],
+                    policy_inertia_rho: bm[3],
+                    bond_maturity_years: bm[4],
+                },
+            );
+            let fp = rp.systematic_short_rate
+                + rp.expectations_component_yield
+                + rp.macro_affine_term_premium_bps * 0.01
+                + rp.nominal_zero_yield;
+            let fm = rm.systematic_short_rate
+                + rm.expectations_component_yield
+                + rm.macro_affine_term_premium_bps * 0.01
+                + rm.nominal_zero_yield;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

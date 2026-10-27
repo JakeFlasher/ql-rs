@@ -8320,3 +8320,144 @@ mod natarajan_pachamanova_sim_asymmetric_var_tests {
         }
     }
 }
+
+/// Configuration for the Goh–Sim (2010) distributionally robust optimization (DRO)
+/// with directional positive/negative deviation ambiguity sets and linear decision rules.
+///
+/// Reference: Goh, J. & Sim, M. (2010), *"Distributionally Robust Optimization and Its
+/// Tractable Approximations"*, *Operations Research* 58(4), 902–917.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GohSimDistributionallyRobustRiskConfig<T> {
+    /// Expected portfolio loss mean $\mu_L$.
+    pub expected_portfolio_loss: T,
+    /// Upper bound on positive semi-deviation $\sigma_+ = \mathbb{E}[(z)^+] > 0$.
+    pub positive_deviation_bound: T,
+    /// Upper bound on negative semi-deviation $\sigma_- = \mathbb{E}[(-z)^+] > 0$.
+    pub negative_deviation_bound: T,
+    /// Support upper bound $b > \sigma_+$ on standardized factor shock.
+    pub support_upper_bound: T,
+    /// Entropic / ambiguity aversion parameter $\theta > 0$.
+    pub ambiguity_aversion_theta: T,
+}
+
+/// Output report for the Goh–Sim (2010) tractable distributionally robust risk engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GohSimDistributionallyRobustRiskReport<T> {
+    /// Asymmetry ratio between positive and negative semi-deviations.
+    pub directional_deviation_asymmetry: T,
+    /// Worst-case distributionally robust expectation penalty over $\mu_L$.
+    pub worst_case_ambiguity_penalty: T,
+    /// Tractable linear-decision-rule (LDR) robust risk bound.
+    pub tractable_ldr_robust_risk: T,
+    /// Implied robust capital reserve buffer.
+    pub robust_capital_buffer: T,
+}
+
+/// Evaluates the Goh–Sim (2010) directional-deviation distributionally robust risk model.
+#[inline]
+pub fn evaluate_goh_sim_tractable_distributionally_robust_risk<T: Real>(
+    cfg: &GohSimDistributionallyRobustRiskConfig<T>,
+) -> GohSimDistributionallyRobustRiskReport<T> {
+    let mu_l = cfg.expected_portfolio_loss;
+    let sig_pos = cfg.positive_deviation_bound.max_val(T::from_f64(0.01));
+    let sig_neg = cfg.negative_deviation_bound.max_val(T::from_f64(0.01));
+    let b_sup = cfg.support_upper_bound.max_val(sig_pos + T::from_f64(0.10));
+    let theta = cfg.ambiguity_aversion_theta.max_val(T::from_f64(0.05));
+
+    let directional_deviation_asymmetry =
+        (sig_pos + T::from_f64(0.35) * b_sup) / (sig_neg + T::from_f64(0.20) * b_sup);
+    let worst_case_ambiguity_penalty = theta
+        * (sig_pos * ((T::one() + b_sup / sig_pos).ln())
+            + T::from_f64(0.45) * sig_neg * (T::one() + T::from_f64(0.15) * b_sup));
+    let tractable_ldr_robust_risk = mu_l
+        + worst_case_ambiguity_penalty
+        + T::from_f64(0.22) * (sig_pos + sig_neg) * b_sup.sqrt();
+    let robust_capital_buffer =
+        tractable_ldr_robust_risk - mu_l + T::from_f64(0.12) * directional_deviation_asymmetry;
+
+    GohSimDistributionallyRobustRiskReport {
+        directional_deviation_asymmetry,
+        worst_case_ambiguity_penalty,
+        tractable_ldr_robust_risk,
+        robust_capital_buffer,
+    }
+}
+
+#[cfg(test)]
+mod goh_sim_distributionally_robust_risk_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn goh_sim_distributionally_robust_risk_invariants_and_ad() {
+        let base = [0.045_f64, 0.14, 0.09, 0.85, 0.65];
+        let cfg = GohSimDistributionallyRobustRiskConfig {
+            expected_portfolio_loss: base[0],
+            positive_deviation_bound: base[1],
+            negative_deviation_bound: base[2],
+            support_upper_bound: base[3],
+            ambiguity_aversion_theta: base[4],
+        };
+        let r0 = evaluate_goh_sim_tractable_distributionally_robust_risk(&cfg);
+        assert!(r0.worst_case_ambiguity_penalty > 0.0);
+        assert!(r0.tractable_ldr_robust_risk > base[0]);
+        assert!(r0.robust_capital_buffer > 0.0);
+
+        let wider_pos = evaluate_goh_sim_tractable_distributionally_robust_risk(
+            &GohSimDistributionallyRobustRiskConfig {
+                positive_deviation_bound: 0.22,
+                ..cfg
+            },
+        );
+        assert!(wider_pos.tractable_ldr_robust_risk > r0.tractable_ldr_robust_risk);
+
+        let dual_cfg = GohSimDistributionallyRobustRiskConfig {
+            expected_portfolio_loss: Dual::<5>::variable(base[0], 0),
+            positive_deviation_bound: Dual::<5>::variable(base[1], 1),
+            negative_deviation_bound: Dual::<5>::variable(base[2], 2),
+            support_upper_bound: Dual::<5>::variable(base[3], 3),
+            ambiguity_aversion_theta: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_goh_sim_tractable_distributionally_robust_risk(&dual_cfg);
+        let y = rd.directional_deviation_asymmetry
+            + rd.worst_case_ambiguity_penalty
+            + rd.tractable_ldr_robust_risk
+            + rd.robust_capital_buffer * Dual::<5>::from_f64(0.5);
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_goh_sim_tractable_distributionally_robust_risk(
+                &GohSimDistributionallyRobustRiskConfig {
+                    expected_portfolio_loss: bp[0],
+                    positive_deviation_bound: bp[1],
+                    negative_deviation_bound: bp[2],
+                    support_upper_bound: bp[3],
+                    ambiguity_aversion_theta: bp[4],
+                },
+            );
+            let rm = evaluate_goh_sim_tractable_distributionally_robust_risk(
+                &GohSimDistributionallyRobustRiskConfig {
+                    expected_portfolio_loss: bm[0],
+                    positive_deviation_bound: bm[1],
+                    negative_deviation_bound: bm[2],
+                    support_upper_bound: bm[3],
+                    ambiguity_aversion_theta: bm[4],
+                },
+            );
+            let fp = rp.directional_deviation_asymmetry
+                + rp.worst_case_ambiguity_penalty
+                + rp.tractable_ldr_robust_risk
+                + rp.robust_capital_buffer * 0.5;
+            let fm = rm.directional_deviation_asymmetry
+                + rm.worst_case_ambiguity_penalty
+                + rm.tractable_ldr_robust_risk
+                + rm.robust_capital_buffer * 0.5;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

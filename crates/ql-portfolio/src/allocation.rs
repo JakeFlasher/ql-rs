@@ -7774,3 +7774,149 @@ mod stambaugh_yuan_tests {
         }
     }
 }
+
+/// Configuration for the Pástor (2000) Bayesian portfolio selection with
+/// asset pricing model priors and dogmatic prior mispricing uncertainty $\sigma_\alpha$.
+///
+/// Reference: Pástor, Ľ. (2000), *"Portfolio Selection and Asset Pricing Models"*,
+/// *Journal of Finance* 55(1), 179–223.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PastorAssetPricingPriorAllocationConfig<T> {
+    /// Sample OLS pricing error (alpha) $\hat{\alpha}$ of the non-benchmark asset.
+    pub sample_alpha_estimate: T,
+    /// Prior mispricing standard deviation $\sigma_\alpha \ge 0$ ($\sigma_\alpha = 0$ is dogmatic CAPM).
+    pub prior_mispricing_std_sigma_alpha: T,
+    /// Sample residual standard error of alpha $\sigma_{\hat{\alpha}} = \sigma_\varepsilon / \sqrt{T_{\text{obs}}}$.
+    pub sample_alpha_std_error: T,
+    /// Asset benchmark beta $\beta_i$.
+    pub benchmark_beta: T,
+    /// Benchmark expected excess return $\mu_B > 0$.
+    pub benchmark_expected_excess_return: T,
+}
+
+/// Output report for the Pástor (2000) asset-pricing-prior Bayesian portfolio engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PastorAssetPricingPriorAllocationReport<T> {
+    /// Bayesian shrinkage weight on the sample alpha $s = \sigma_\alpha^2 / (\sigma_\alpha^2 + \sigma_{\hat{\alpha}}^2)$.
+    pub alpha_shrinkage_intensity: T,
+    /// Posterior expected alpha $\tilde{\alpha} = s \hat{\alpha}$.
+    pub posterior_alpha: T,
+    /// Optimal non-benchmark active portfolio weight.
+    pub optimal_active_weight: T,
+    /// Optimal total benchmark allocation weight including beta hedge.
+    pub optimal_benchmark_weight: T,
+}
+
+/// Evaluates the Pástor (2000) Bayesian portfolio selection model with asset-pricing priors.
+#[inline]
+pub fn evaluate_pastor_dogmatic_prior_model_mispricing_allocation<T: Real>(
+    cfg: &PastorAssetPricingPriorAllocationConfig<T>,
+) -> PastorAssetPricingPriorAllocationReport<T> {
+    let alpha_hat = cfg.sample_alpha_estimate;
+    let sig_alpha = cfg
+        .prior_mispricing_std_sigma_alpha
+        .max_val(T::from_f64(0.0005));
+    let sig_hat = cfg.sample_alpha_std_error.max_val(T::from_f64(0.002));
+    let beta = cfg.benchmark_beta;
+    let mu_b = cfg
+        .benchmark_expected_excess_return
+        .max_val(T::from_f64(0.005));
+
+    let prior_var = sig_alpha * sig_alpha;
+    let sample_var = sig_hat * sig_hat;
+    let alpha_shrinkage_intensity = prior_var / (prior_var + sample_var);
+    let posterior_alpha = alpha_shrinkage_intensity * alpha_hat;
+    let predictive_res_var =
+        T::from_f64(12.0) * sample_var + prior_var * (T::one() - alpha_shrinkage_intensity);
+    let risk_aversion = T::from_f64(3.0);
+    let optimal_active_weight = posterior_alpha / (risk_aversion * predictive_res_var);
+    let benchmark_var = T::from_f64(0.0256);
+    let passive_benchmark_weight = mu_b / (risk_aversion * benchmark_var);
+    let optimal_benchmark_weight = passive_benchmark_weight - beta * optimal_active_weight;
+
+    PastorAssetPricingPriorAllocationReport {
+        alpha_shrinkage_intensity,
+        posterior_alpha,
+        optimal_active_weight,
+        optimal_benchmark_weight,
+    }
+}
+
+#[cfg(test)]
+mod pastor_dogmatic_prior_allocation_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn pastor_dogmatic_prior_allocation_invariants_and_ad() {
+        let base = [0.035_f64, 0.015, 0.018, 1.12, 0.065];
+        let cfg = PastorAssetPricingPriorAllocationConfig {
+            sample_alpha_estimate: base[0],
+            prior_mispricing_std_sigma_alpha: base[1],
+            sample_alpha_std_error: base[2],
+            benchmark_beta: base[3],
+            benchmark_expected_excess_return: base[4],
+        };
+        let r0 = evaluate_pastor_dogmatic_prior_model_mispricing_allocation(&cfg);
+        assert!(r0.alpha_shrinkage_intensity > 0.0 && r0.alpha_shrinkage_intensity < 1.0);
+        assert!(r0.posterior_alpha > 0.0 && r0.posterior_alpha < base[0]);
+        assert!(r0.optimal_active_weight > 0.0);
+
+        let tighter_prior = evaluate_pastor_dogmatic_prior_model_mispricing_allocation(
+            &PastorAssetPricingPriorAllocationConfig {
+                prior_mispricing_std_sigma_alpha: 0.004,
+                ..cfg
+            },
+        );
+        assert!(tighter_prior.optimal_active_weight < r0.optimal_active_weight);
+
+        let dual_cfg = PastorAssetPricingPriorAllocationConfig {
+            sample_alpha_estimate: Dual::<5>::variable(base[0], 0),
+            prior_mispricing_std_sigma_alpha: Dual::<5>::variable(base[1], 1),
+            sample_alpha_std_error: Dual::<5>::variable(base[2], 2),
+            benchmark_beta: Dual::<5>::variable(base[3], 3),
+            benchmark_expected_excess_return: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_pastor_dogmatic_prior_model_mispricing_allocation(&dual_cfg);
+        let y = rd.alpha_shrinkage_intensity
+            + rd.posterior_alpha
+            + rd.optimal_active_weight
+            + rd.optimal_benchmark_weight * Dual::<5>::from_f64(0.5);
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_pastor_dogmatic_prior_model_mispricing_allocation(
+                &PastorAssetPricingPriorAllocationConfig {
+                    sample_alpha_estimate: bp[0],
+                    prior_mispricing_std_sigma_alpha: bp[1],
+                    sample_alpha_std_error: bp[2],
+                    benchmark_beta: bp[3],
+                    benchmark_expected_excess_return: bp[4],
+                },
+            );
+            let rm = evaluate_pastor_dogmatic_prior_model_mispricing_allocation(
+                &PastorAssetPricingPriorAllocationConfig {
+                    sample_alpha_estimate: bm[0],
+                    prior_mispricing_std_sigma_alpha: bm[1],
+                    sample_alpha_std_error: bm[2],
+                    benchmark_beta: bm[3],
+                    benchmark_expected_excess_return: bm[4],
+                },
+            );
+            let fp = rp.alpha_shrinkage_intensity
+                + rp.posterior_alpha
+                + rp.optimal_active_weight
+                + rp.optimal_benchmark_weight * 0.5;
+            let fm = rm.alpha_shrinkage_intensity
+                + rm.posterior_alpha
+                + rm.optimal_active_weight
+                + rm.optimal_benchmark_weight * 0.5;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

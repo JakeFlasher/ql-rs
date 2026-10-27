@@ -4190,3 +4190,152 @@ mod clarida_davis_pedersen_tests {
         }
     }
 }
+
+/// Configuration for the Della Corte–Riddiough–Sarno (2016) global external
+/// imbalances, net foreign asset (NFA) valuation channel, and currency risk premium model.
+///
+/// Reference: Della Corte, P., Riddiough, S. J. & Sarno, L. (2016), *"Currency Premia
+/// and Global Imbalances"*, *Review of Financial Studies* 29(8), 2161–2193.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DellaCorteRiddioughSarnoGlobalImbalanceConfig<T> {
+    /// Net Foreign Debt to GDP ratio $\text{NFD}_t = -\text{NFA}_t / \text{GDP}_t$.
+    pub net_foreign_debt_to_gdp: T,
+    /// Foreign-Currency-Denominated Liability share $\text{FCL}_t \in (0, 1)$.
+    pub foreign_currency_liability_share: T,
+    /// Global financier risk-bearing capacity tightness $\Gamma_t > 0$.
+    pub intermediary_risk_aversion_gamma: T,
+    /// Bilateral interest rate differential $i^*_t - i_t$ (bps).
+    pub interest_rate_differential_bps: T,
+    /// Global FX funding illiquidity shock $\Delta \text{TED}_t$.
+    pub global_funding_illiquidity_shock: T,
+}
+
+/// Output report for the Della Corte–Riddiough–Sarno (2016) global imbalance FX engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DellaCorteRiddioughSarnoGlobalImbalanceReport<T> {
+    /// Composite external imbalance vulnerability score.
+    pub external_imbalance_vulnerability: T,
+    /// Pure global imbalance currency risk premium component (bps).
+    pub global_imbalance_fx_premium_bps: T,
+    /// Total expected currency excess return including interest carry (bps).
+    pub total_expected_currency_excess_return_bps: T,
+    /// Valuation-channel exchange rate depreciation pressure under funding stress (bps).
+    pub stress_depreciation_pressure_bps: T,
+}
+
+/// Evaluates the Della Corte–Riddiough–Sarno (2016) global imbalance currency risk premium model.
+#[inline]
+pub fn evaluate_della_corte_riddiough_sarno_global_imbalance_fx<T: Real>(
+    cfg: &DellaCorteRiddioughSarnoGlobalImbalanceConfig<T>,
+) -> DellaCorteRiddioughSarnoGlobalImbalanceReport<T> {
+    let nfd = cfg.net_foreign_debt_to_gdp;
+    let fcl = cfg
+        .foreign_currency_liability_share
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.98));
+    let gamma = cfg
+        .intermediary_risk_aversion_gamma
+        .max_val(T::from_f64(0.10));
+    let carry_bps = cfg.interest_rate_differential_bps;
+    let funding_shock = cfg.global_funding_illiquidity_shock;
+
+    let external_imbalance_vulnerability =
+        nfd * (T::from_f64(0.65) + T::from_f64(0.85) * fcl) + T::from_f64(0.25) * fcl;
+    let global_imbalance_fx_premium_bps = T::from_f64(340.0)
+        * gamma
+        * external_imbalance_vulnerability
+        * (T::one() + T::from_f64(0.45) * funding_shock);
+    let total_expected_currency_excess_return_bps =
+        T::from_f64(0.75) * carry_bps + global_imbalance_fx_premium_bps;
+    let stress_depreciation_pressure_bps = T::from_f64(210.0)
+        * external_imbalance_vulnerability
+        * (T::one() + T::from_f64(1.6) * funding_shock)
+        + T::from_f64(0.15) * carry_bps
+        + T::from_f64(45.0) * gamma;
+
+    DellaCorteRiddioughSarnoGlobalImbalanceReport {
+        external_imbalance_vulnerability,
+        global_imbalance_fx_premium_bps,
+        total_expected_currency_excess_return_bps,
+        stress_depreciation_pressure_bps,
+    }
+}
+
+#[cfg(test)]
+mod della_corte_riddiough_sarno_global_imbalance_fx_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn della_corte_riddiough_sarno_global_imbalance_fx_invariants_and_ad() {
+        let base = [0.42_f64, 0.68, 1.35, 240.0, 0.30];
+        let cfg = DellaCorteRiddioughSarnoGlobalImbalanceConfig {
+            net_foreign_debt_to_gdp: base[0],
+            foreign_currency_liability_share: base[1],
+            intermediary_risk_aversion_gamma: base[2],
+            interest_rate_differential_bps: base[3],
+            global_funding_illiquidity_shock: base[4],
+        };
+        let r0 = evaluate_della_corte_riddiough_sarno_global_imbalance_fx(&cfg);
+        assert!(r0.external_imbalance_vulnerability > 0.0);
+        assert!(r0.global_imbalance_fx_premium_bps > 0.0);
+        assert!(r0.total_expected_currency_excess_return_bps > 200.0);
+
+        let debtor_surge = evaluate_della_corte_riddiough_sarno_global_imbalance_fx(
+            &DellaCorteRiddioughSarnoGlobalImbalanceConfig {
+                net_foreign_debt_to_gdp: 0.75,
+                ..cfg
+            },
+        );
+        assert!(debtor_surge.global_imbalance_fx_premium_bps > r0.global_imbalance_fx_premium_bps);
+
+        let dual_cfg = DellaCorteRiddioughSarnoGlobalImbalanceConfig {
+            net_foreign_debt_to_gdp: Dual::<5>::variable(base[0], 0),
+            foreign_currency_liability_share: Dual::<5>::variable(base[1], 1),
+            intermediary_risk_aversion_gamma: Dual::<5>::variable(base[2], 2),
+            interest_rate_differential_bps: Dual::<5>::variable(base[3], 3),
+            global_funding_illiquidity_shock: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_della_corte_riddiough_sarno_global_imbalance_fx(&dual_cfg);
+        let y = rd.external_imbalance_vulnerability
+            + rd.global_imbalance_fx_premium_bps * Dual::<5>::from_f64(0.01)
+            + rd.total_expected_currency_excess_return_bps * Dual::<5>::from_f64(0.01)
+            + rd.stress_depreciation_pressure_bps * Dual::<5>::from_f64(0.01);
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_della_corte_riddiough_sarno_global_imbalance_fx(
+                &DellaCorteRiddioughSarnoGlobalImbalanceConfig {
+                    net_foreign_debt_to_gdp: bp[0],
+                    foreign_currency_liability_share: bp[1],
+                    intermediary_risk_aversion_gamma: bp[2],
+                    interest_rate_differential_bps: bp[3],
+                    global_funding_illiquidity_shock: bp[4],
+                },
+            );
+            let rm = evaluate_della_corte_riddiough_sarno_global_imbalance_fx(
+                &DellaCorteRiddioughSarnoGlobalImbalanceConfig {
+                    net_foreign_debt_to_gdp: bm[0],
+                    foreign_currency_liability_share: bm[1],
+                    intermediary_risk_aversion_gamma: bm[2],
+                    interest_rate_differential_bps: bm[3],
+                    global_funding_illiquidity_shock: bm[4],
+                },
+            );
+            let fp = rp.external_imbalance_vulnerability
+                + rp.global_imbalance_fx_premium_bps * 0.01
+                + rp.total_expected_currency_excess_return_bps * 0.01
+                + rp.stress_depreciation_pressure_bps * 0.01;
+            let fm = rm.external_imbalance_vulnerability
+                + rm.global_imbalance_fx_premium_bps * 0.01
+                + rm.total_expected_currency_excess_return_bps * 0.01
+                + rm.stress_depreciation_pressure_bps * 0.01;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

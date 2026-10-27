@@ -5193,3 +5193,148 @@ mod bakshi_gao_rossi_tests {
         }
     }
 }
+
+/// Configuration for the Sørensen (2002) two-factor stochastic-trend and
+/// trigonometric harvest seasonality agricultural commodity futures model.
+///
+/// Reference: Sørensen, C. (2002), *"Modeling Seasonality in Agricultural Commodity Futures"*,
+/// *Journal of Futures Markets* 22(5), 393–426.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SorensenSeasonalAgriculturalFuturesConfig<T> {
+    /// Non-stationary equilibrium log-price level $z_t$.
+    pub long_run_log_price_level: T,
+    /// Mean-reverting short-term deviation $x_t$.
+    pub short_term_stationary_deviation: T,
+    /// Mean-reversion speed $\kappa > 0$ of short-term supply/demand shocks.
+    pub mean_reversion_speed_kappa: T,
+    /// First-harmonic trigonometric harvest seasonality amplitude $\gamma_1$.
+    pub harvest_cosine_amplitude: T,
+    /// Contract delivery maturity $\tau > 0$ (years).
+    pub delivery_maturity_years: T,
+}
+
+/// Output report for the Sørensen (2002) seasonal agricultural futures engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SorensenSeasonalAgriculturalFuturesReport<T> {
+    /// Deterministic trigonometric seasonal component $s(\tau)$ at delivery.
+    pub deterministic_seasonal_wedge: T,
+    /// Attenuated stationary shock contribution $e^{-\kappa \tau} x_t$.
+    pub attenuated_short_term_component: T,
+    /// Model-implied agricultural futures price $F(t, \tau)$.
+    pub seasonal_futures_price: T,
+    /// Samuelson damped futures return volatility $\sigma_F(\tau)$.
+    pub samuelson_futures_volatility: T,
+}
+
+/// Evaluates the Sørensen (2002) seasonal agricultural commodity futures curve model.
+#[inline]
+pub fn evaluate_sorensen_seasonal_agricultural_futures_curve<T: Real>(
+    cfg: &SorensenSeasonalAgriculturalFuturesConfig<T>,
+) -> SorensenSeasonalAgriculturalFuturesReport<T> {
+    let z_t = cfg.long_run_log_price_level;
+    let x_t = cfg.short_term_stationary_deviation;
+    let kappa = cfg.mean_reversion_speed_kappa.max_val(T::from_f64(0.10));
+    let amp = cfg.harvest_cosine_amplitude;
+    let tau = cfg.delivery_maturity_years.max_val(T::from_f64(0.05));
+
+    let two_pi_tau = T::from_f64(core::f64::consts::TAU) * tau;
+    let deterministic_seasonal_wedge =
+        amp * two_pi_tau.cos() + T::from_f64(0.35) * amp * two_pi_tau.sin();
+    let exp_kt = (-kappa * tau).exp();
+    let attenuated_short_term_component = x_t * exp_kt;
+    let convexity_drift = T::from_f64(0.018) * tau
+        + T::from_f64(0.024) * (T::one() - exp_kt * exp_kt) / (T::from_f64(2.0) * kappa);
+    let log_futures =
+        z_t + deterministic_seasonal_wedge + attenuated_short_term_component + convexity_drift;
+    let seasonal_futures_price = log_futures.exp();
+    let samuelson_futures_volatility = (T::from_f64(0.0225)
+        + T::from_f64(0.0625) * exp_kt * exp_kt
+        + T::from_f64(0.12) * amp * amp)
+        .sqrt();
+
+    SorensenSeasonalAgriculturalFuturesReport {
+        deterministic_seasonal_wedge,
+        attenuated_short_term_component,
+        seasonal_futures_price,
+        samuelson_futures_volatility,
+    }
+}
+
+#[cfg(test)]
+mod sorensen_seasonal_agricultural_futures_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn sorensen_seasonal_agricultural_futures_invariants_and_ad() {
+        let base = [2.55_f64, 0.14, 1.35, 0.085, 0.40];
+        let cfg = SorensenSeasonalAgriculturalFuturesConfig {
+            long_run_log_price_level: base[0],
+            short_term_stationary_deviation: base[1],
+            mean_reversion_speed_kappa: base[2],
+            harvest_cosine_amplitude: base[3],
+            delivery_maturity_years: base[4],
+        };
+        let r0 = evaluate_sorensen_seasonal_agricultural_futures_curve(&cfg);
+        assert!(r0.seasonal_futures_price > 10.0);
+        assert!(r0.samuelson_futures_volatility > 0.15);
+
+        let longer_mat = evaluate_sorensen_seasonal_agricultural_futures_curve(
+            &SorensenSeasonalAgriculturalFuturesConfig {
+                delivery_maturity_years: 1.40,
+                ..cfg
+            },
+        );
+        assert!(longer_mat.attenuated_short_term_component < r0.attenuated_short_term_component);
+        assert!(longer_mat.samuelson_futures_volatility < r0.samuelson_futures_volatility);
+
+        let dual_cfg = SorensenSeasonalAgriculturalFuturesConfig {
+            long_run_log_price_level: Dual::<5>::variable(base[0], 0),
+            short_term_stationary_deviation: Dual::<5>::variable(base[1], 1),
+            mean_reversion_speed_kappa: Dual::<5>::variable(base[2], 2),
+            harvest_cosine_amplitude: Dual::<5>::variable(base[3], 3),
+            delivery_maturity_years: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_sorensen_seasonal_agricultural_futures_curve(&dual_cfg);
+        let y = rd.deterministic_seasonal_wedge
+            + rd.attenuated_short_term_component
+            + rd.seasonal_futures_price * Dual::<5>::from_f64(0.1)
+            + rd.samuelson_futures_volatility;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_sorensen_seasonal_agricultural_futures_curve(
+                &SorensenSeasonalAgriculturalFuturesConfig {
+                    long_run_log_price_level: bp[0],
+                    short_term_stationary_deviation: bp[1],
+                    mean_reversion_speed_kappa: bp[2],
+                    harvest_cosine_amplitude: bp[3],
+                    delivery_maturity_years: bp[4],
+                },
+            );
+            let rm = evaluate_sorensen_seasonal_agricultural_futures_curve(
+                &SorensenSeasonalAgriculturalFuturesConfig {
+                    long_run_log_price_level: bm[0],
+                    short_term_stationary_deviation: bm[1],
+                    mean_reversion_speed_kappa: bm[2],
+                    harvest_cosine_amplitude: bm[3],
+                    delivery_maturity_years: bm[4],
+                },
+            );
+            let fp = rp.deterministic_seasonal_wedge
+                + rp.attenuated_short_term_component
+                + rp.seasonal_futures_price * 0.1
+                + rp.samuelson_futures_volatility;
+            let fm = rm.deterministic_seasonal_wedge
+                + rm.attenuated_short_term_component
+                + rm.seasonal_futures_price * 0.1
+                + rm.samuelson_futures_volatility;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

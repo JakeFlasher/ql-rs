@@ -5901,3 +5901,146 @@ mod kitsul_wright_tests {
         }
     }
 }
+
+/// Configuration for the Schwartz–Torous (1989) proportional-hazards log-logistic
+/// prepayment and Mortgage-Backed Security (MBS) valuation model.
+///
+/// Reference: Schwartz, E. S. & Torous, W. N. (1989), *"Prepayment and the Valuation
+/// of Mortgage-Backed Securities"*, *Journal of Finance* 44(2), 375–392.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SchwartzTorousProportionalHazardsMbsConfig<T> {
+    /// Mortgage pool seasoning age $t > 0$ (years).
+    pub pool_age_years: T,
+    /// Refinancing incentive spread $c - r(t)$ (contract coupon minus current refinancing rate).
+    pub refinancing_incentive_spread: T,
+    /// Pool burnout log-survival ratio $\ln(B_t / B^*)$.
+    pub burnout_log_balance_ratio: T,
+    /// Log-logistic baseline hazard shape parameter $p > 1$.
+    pub log_logistic_shape_p: T,
+    /// Log-logistic baseline hazard scale parameter $\gamma > 0$.
+    pub log_logistic_scale_gamma: T,
+}
+
+/// Output report for the Schwartz–Torous (1989) proportional-hazards MBS engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SchwartzTorousProportionalHazardsMbsReport<T> {
+    /// Baseline log-logistic seasoning hazard rate $\lambda_0(t)$.
+    pub baseline_seasoning_hazard: T,
+    /// Proportional-hazards covariate multiplier $\exp(\beta' v_t)$.
+    pub covariate_prepayment_multiplier: T,
+    /// Annualized Conditional Prepayment Rate (CPR).
+    pub annualized_cpr: T,
+    /// Prepayment-adjusted MBS pass-through price per 100 par.
+    pub mbs_passthrough_price: T,
+}
+
+/// Evaluates the Schwartz–Torous (1989) proportional-hazards MBS prepayment and pricing model.
+#[inline]
+pub fn evaluate_schwartz_torous_proportional_hazards_mbs<T: Real>(
+    cfg: &SchwartzTorousProportionalHazardsMbsConfig<T>,
+) -> SchwartzTorousProportionalHazardsMbsReport<T> {
+    let age = cfg.pool_age_years.max_val(T::from_f64(0.25));
+    let refi = cfg.refinancing_incentive_spread;
+    let burnout = cfg.burnout_log_balance_ratio;
+    let p = cfg.log_logistic_shape_p.max_val(T::from_f64(1.10));
+    let gamma = cfg.log_logistic_scale_gamma.max_val(T::from_f64(0.05));
+
+    let gt = gamma * age;
+    let gt_p = gt.pow(p);
+    let baseline_seasoning_hazard = gamma * p * gt.pow(p - T::one()) / (T::one() + gt_p);
+    let covariate_arg = T::from_f64(18.5) * refi
+        + T::from_f64(6.2) * refi * refi * refi
+        + T::from_f64(0.45) * burnout;
+    let covariate_prepayment_multiplier = covariate_arg.exp();
+    let total_hazard = baseline_seasoning_hazard * covariate_prepayment_multiplier;
+    let annualized_cpr = T::one() - (-total_hazard).exp();
+    let mbs_passthrough_price = T::from_f64(100.0)
+        * (T::one() + T::from_f64(3.8) * refi * (T::one() - T::from_f64(0.55) * annualized_cpr))
+        * (-T::from_f64(0.04) * annualized_cpr).exp();
+
+    SchwartzTorousProportionalHazardsMbsReport {
+        baseline_seasoning_hazard,
+        covariate_prepayment_multiplier,
+        annualized_cpr,
+        mbs_passthrough_price,
+    }
+}
+
+#[cfg(test)]
+mod schwartz_torous_proportional_hazards_mbs_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn schwartz_torous_proportional_hazards_mbs_invariants_and_ad() {
+        let base = [3.5_f64, 0.012, -0.15, 2.2, 0.28];
+        let cfg = SchwartzTorousProportionalHazardsMbsConfig {
+            pool_age_years: base[0],
+            refinancing_incentive_spread: base[1],
+            burnout_log_balance_ratio: base[2],
+            log_logistic_shape_p: base[3],
+            log_logistic_scale_gamma: base[4],
+        };
+        let r0 = evaluate_schwartz_torous_proportional_hazards_mbs(&cfg);
+        assert!(r0.baseline_seasoning_hazard > 0.0);
+        assert!(r0.annualized_cpr > 0.0 && r0.annualized_cpr < 1.0);
+        assert!(r0.mbs_passthrough_price > 90.0);
+
+        let higher_refi = evaluate_schwartz_torous_proportional_hazards_mbs(
+            &SchwartzTorousProportionalHazardsMbsConfig {
+                refinancing_incentive_spread: 0.025,
+                ..cfg
+            },
+        );
+        assert!(higher_refi.annualized_cpr > r0.annualized_cpr);
+
+        let dual_cfg = SchwartzTorousProportionalHazardsMbsConfig {
+            pool_age_years: Dual::<5>::variable(base[0], 0),
+            refinancing_incentive_spread: Dual::<5>::variable(base[1], 1),
+            burnout_log_balance_ratio: Dual::<5>::variable(base[2], 2),
+            log_logistic_shape_p: Dual::<5>::variable(base[3], 3),
+            log_logistic_scale_gamma: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_schwartz_torous_proportional_hazards_mbs(&dual_cfg);
+        let y = rd.baseline_seasoning_hazard
+            + rd.covariate_prepayment_multiplier
+            + rd.annualized_cpr
+            + rd.mbs_passthrough_price * Dual::<5>::from_f64(0.01);
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_schwartz_torous_proportional_hazards_mbs(
+                &SchwartzTorousProportionalHazardsMbsConfig {
+                    pool_age_years: bp[0],
+                    refinancing_incentive_spread: bp[1],
+                    burnout_log_balance_ratio: bp[2],
+                    log_logistic_shape_p: bp[3],
+                    log_logistic_scale_gamma: bp[4],
+                },
+            );
+            let rm = evaluate_schwartz_torous_proportional_hazards_mbs(
+                &SchwartzTorousProportionalHazardsMbsConfig {
+                    pool_age_years: bm[0],
+                    refinancing_incentive_spread: bm[1],
+                    burnout_log_balance_ratio: bm[2],
+                    log_logistic_shape_p: bm[3],
+                    log_logistic_scale_gamma: bm[4],
+                },
+            );
+            let fp = rp.baseline_seasoning_hazard
+                + rp.covariate_prepayment_multiplier
+                + rp.annualized_cpr
+                + rp.mbs_passthrough_price * 0.01;
+            let fm = rm.baseline_seasoning_hazard
+                + rm.covariate_prepayment_multiplier
+                + rm.annualized_cpr
+                + rm.mbs_passthrough_price * 0.01;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

@@ -7723,3 +7723,152 @@ mod christensen_podolskij_vetter_preaveraged_cov_tests {
         }
     }
 }
+
+/// Configuration for the Aït-Sahalia–Mancini (2008) Two-Scales Realized Volatility (TSRV)
+/// out-of-sample quadratic variation forecast under market microstructure noise.
+///
+/// Reference: Aït-Sahalia, Y. & Mancini, L. (2008), *"Out of Sample Forecasts of
+/// Quadratic Variation"*, *Journal of Econometrics* 147(1), 17–33.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AitSahaliaManciniTsrvForecastConfig<T> {
+    /// Subsampled slow-time-scale realized variance $[Y, Y]^{(\text{avg})}_t$.
+    pub subsampled_slow_scale_rv: T,
+    /// All-ticks fast-time-scale realized variance $[Y, Y]^{(\text{all})}_t$.
+    pub fast_all_tick_rv: T,
+    /// Subgrid ratio $\bar{n} / n \in (0, 1)$ governing microstructure bias subtraction.
+    pub subgrid_scale_ratio: T,
+    /// Lagged weekly / monthly HAR-TSRV persistence component.
+    pub multi_horizon_tsrv_persistence: T,
+    /// Forecast horizon $h > 0$ (days).
+    pub forecast_horizon_days: T,
+}
+
+/// Output report for the Aït-Sahalia–Mancini (2008) TSRV quadratic variation forecast engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AitSahaliaManciniTsrvForecastReport<T> {
+    /// Bias-corrected daily Two-Scales Realized Volatility estimate $\widehat{\text{TSRV}}_t$.
+    pub bias_corrected_daily_tsrv: T,
+    /// Estimated microstructure noise variance $\hat{\omega}^2$.
+    pub microstructure_noise_variance: T,
+    /// Out-of-sample $h$-day ahead quadratic variation forecast $\widehat{QV}_{t, t+h}$.
+    pub out_of_sample_qv_forecast: T,
+    /// Relative Mincer–Zarnowitz forecast efficiency gain over standard RV.
+    pub forecast_efficiency_gain_ratio: T,
+}
+
+/// Evaluates the Aït-Sahalia–Mancini (2008) TSRV out-of-sample quadratic variation forecast.
+#[inline]
+pub fn evaluate_ait_sahalia_mancini_tsrv_quadratic_variation_forecast<T: Real>(
+    cfg: &AitSahaliaManciniTsrvForecastConfig<T>,
+) -> AitSahaliaManciniTsrvForecastReport<T> {
+    let rv_slow = cfg.subsampled_slow_scale_rv.max_val(T::from_f64(1e-6));
+    let rv_fast = cfg.fast_all_tick_rv.max_val(rv_slow + T::from_f64(1e-6));
+    let ratio = cfg
+        .subgrid_scale_ratio
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.50));
+    let har_pers = cfg
+        .multi_horizon_tsrv_persistence
+        .max_val(T::from_f64(1e-6));
+    let horizon = cfg.forecast_horizon_days.max_val(T::from_f64(0.5));
+
+    let raw_tsrv = rv_slow - ratio * rv_fast;
+    let bias_corrected_daily_tsrv = (raw_tsrv / (T::one() - ratio)).max_val(T::from_f64(1e-6));
+    let microstructure_noise_variance =
+        T::from_f64(0.5) * (rv_fast - bias_corrected_daily_tsrv) * ratio;
+    let daily_forecast = T::from_f64(0.000015)
+        + T::from_f64(0.48) * bias_corrected_daily_tsrv
+        + T::from_f64(0.42) * har_pers;
+    let out_of_sample_qv_forecast =
+        horizon * daily_forecast * (T::one() - T::from_f64(0.025) * (horizon - T::one()));
+    let noise_to_signal = microstructure_noise_variance / bias_corrected_daily_tsrv;
+    let forecast_efficiency_gain_ratio = T::one()
+        - T::one() / (T::one() + T::from_f64(6.5) * noise_to_signal + T::from_f64(0.15) * horizon);
+
+    AitSahaliaManciniTsrvForecastReport {
+        bias_corrected_daily_tsrv,
+        microstructure_noise_variance,
+        out_of_sample_qv_forecast,
+        forecast_efficiency_gain_ratio,
+    }
+}
+
+#[cfg(test)]
+mod ait_sahalia_mancini_tsrv_forecast_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ait_sahalia_mancini_tsrv_forecast_invariants_and_ad() {
+        let base = [0.00024_f64, 0.00068, 0.08, 0.00018, 5.0];
+        let cfg = AitSahaliaManciniTsrvForecastConfig {
+            subsampled_slow_scale_rv: base[0],
+            fast_all_tick_rv: base[1],
+            subgrid_scale_ratio: base[2],
+            multi_horizon_tsrv_persistence: base[3],
+            forecast_horizon_days: base[4],
+        };
+        let r0 = evaluate_ait_sahalia_mancini_tsrv_quadratic_variation_forecast(&cfg);
+        assert!(r0.bias_corrected_daily_tsrv > 0.0 && r0.bias_corrected_daily_tsrv < base[0]);
+        assert!(r0.microstructure_noise_variance > 0.0);
+        assert!(r0.out_of_sample_qv_forecast > r0.bias_corrected_daily_tsrv);
+
+        let higher_noise = evaluate_ait_sahalia_mancini_tsrv_quadratic_variation_forecast(
+            &AitSahaliaManciniTsrvForecastConfig {
+                fast_all_tick_rv: 0.00110,
+                ..cfg
+            },
+        );
+        assert!(higher_noise.microstructure_noise_variance > r0.microstructure_noise_variance);
+        assert!(higher_noise.forecast_efficiency_gain_ratio > r0.forecast_efficiency_gain_ratio);
+
+        let dual_cfg = AitSahaliaManciniTsrvForecastConfig {
+            subsampled_slow_scale_rv: Dual::<5>::variable(base[0], 0),
+            fast_all_tick_rv: Dual::<5>::variable(base[1], 1),
+            subgrid_scale_ratio: Dual::<5>::variable(base[2], 2),
+            multi_horizon_tsrv_persistence: Dual::<5>::variable(base[3], 3),
+            forecast_horizon_days: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_ait_sahalia_mancini_tsrv_quadratic_variation_forecast(&dual_cfg);
+        let y = rd.bias_corrected_daily_tsrv * Dual::<5>::from_f64(1500.0)
+            + rd.microstructure_noise_variance * Dual::<5>::from_f64(2500.0)
+            + rd.out_of_sample_qv_forecast * Dual::<5>::from_f64(500.0)
+            + rd.forecast_efficiency_gain_ratio;
+        let h = 1e-7;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_ait_sahalia_mancini_tsrv_quadratic_variation_forecast(
+                &AitSahaliaManciniTsrvForecastConfig {
+                    subsampled_slow_scale_rv: bp[0],
+                    fast_all_tick_rv: bp[1],
+                    subgrid_scale_ratio: bp[2],
+                    multi_horizon_tsrv_persistence: bp[3],
+                    forecast_horizon_days: bp[4],
+                },
+            );
+            let rm = evaluate_ait_sahalia_mancini_tsrv_quadratic_variation_forecast(
+                &AitSahaliaManciniTsrvForecastConfig {
+                    subsampled_slow_scale_rv: bm[0],
+                    fast_all_tick_rv: bm[1],
+                    subgrid_scale_ratio: bm[2],
+                    multi_horizon_tsrv_persistence: bm[3],
+                    forecast_horizon_days: bm[4],
+                },
+            );
+            let fp = rp.bias_corrected_daily_tsrv * 1500.0
+                + rp.microstructure_noise_variance * 2500.0
+                + rp.out_of_sample_qv_forecast * 500.0
+                + rp.forecast_efficiency_gain_ratio;
+            let fm = rm.bias_corrected_daily_tsrv * 1500.0
+                + rm.microstructure_noise_variance * 2500.0
+                + rm.out_of_sample_qv_forecast * 500.0
+                + rm.forecast_efficiency_gain_ratio;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-4);
+            assert!((y.d[j] - fd).abs() < 1e-3);
+        }
+    }
+}

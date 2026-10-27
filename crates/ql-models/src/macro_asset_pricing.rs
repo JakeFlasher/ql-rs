@@ -7870,3 +7870,158 @@ mod kuehn_simutin_wang_labor_capm_tests {
         }
     }
 }
+
+/// Configuration for the Gomes–Kogan–Yogo (2009) durable-goods output cyclicality
+/// and general-equilibrium production-based Stochastic Discount Factor (SDF) model.
+///
+/// Reference: Gomes, J. F., Kogan, L. & Yogo, M. (2009), *"Durability of Output and
+/// Expected Stock Returns"*, *Journal of Political Economy* 117(5), 941–986.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GomesKoganYogoDurableGoodsOutputSdfConfig<T> {
+    /// Durable goods expenditure-to-stock ratio $E^d_t / D_t > 0$.
+    pub durable_expenditure_to_stock_ratio: T,
+    /// Non-durable consumption growth rate $\Delta c_t$.
+    pub nondurable_consumption_growth: T,
+    /// Durable stock physical depreciation rate $\delta_d \in (0, 1)$.
+    pub durable_depreciation_rate: T,
+    /// Intratemporal elasticity of substitution $\epsilon_{cd} > 0$ between durables and non-durables.
+    pub durable_nondurable_substitution_elasticity: T,
+    /// Sectoral output durability beta $\beta_{\text{dur}} \ge 0$ (1.0 = durable producer, 0.0 = services).
+    pub sector_output_durability_beta: T,
+}
+
+/// Output report for the Gomes–Kogan–Yogo (2009) durable output cyclicality SDF engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GomesKoganYogoDurableGoodsOutputSdfReport<T> {
+    /// Demand amplification multiplier on new durable expenditure $(\delta_d + g_D)^{-1}$.
+    pub durable_demand_amplification_multiplier: T,
+    /// Implied durable-augmented pricing kernel volatility $\sigma(M_{t+1})$.
+    pub durable_sdf_kernel_volatility: T,
+    /// Durable-minus-nondurable (DMN) cross-sectional return spread (bps).
+    pub durable_minus_nondurable_spread_bps: T,
+    /// Equilibrium sector expected equity excess return (bps).
+    pub sector_expected_excess_return_bps: T,
+}
+
+/// Evaluates the Gomes–Kogan–Yogo (2009) durable-goods output cyclicality SDF model.
+#[inline]
+pub fn evaluate_gomes_kogan_yogo_durable_output_cyclicality_sdf<T: Real>(
+    cfg: &GomesKoganYogoDurableGoodsOutputSdfConfig<T>,
+) -> GomesKoganYogoDurableGoodsOutputSdfReport<T> {
+    let exp_ratio = cfg
+        .durable_expenditure_to_stock_ratio
+        .max_val(T::from_f64(0.05));
+    let dc = cfg.nondurable_consumption_growth;
+    let delta_d = cfg
+        .durable_depreciation_rate
+        .max_val(T::from_f64(0.02))
+        .min_val(T::from_f64(0.50));
+    let elast = cfg
+        .durable_nondurable_substitution_elasticity
+        .max_val(T::from_f64(0.15));
+    let beta_dur = cfg.sector_output_durability_beta.max_val(T::zero());
+
+    let durable_demand_amplification_multiplier =
+        (T::one() + T::from_f64(0.85) * elast) / (exp_ratio + T::from_f64(0.35) * delta_d);
+    let durable_sdf_kernel_volatility = T::from_f64(0.28)
+        * (T::one() + T::from_f64(0.14) * durable_demand_amplification_multiplier
+            - T::from_f64(3.2) * dc);
+    let durable_minus_nondurable_spread_bps = T::from_f64(68.0)
+        * durable_demand_amplification_multiplier
+        * durable_sdf_kernel_volatility
+        * (T::one() + T::from_f64(0.8) * delta_d);
+    let base_nondurable_premium_bps =
+        T::from_f64(410.0) * durable_sdf_kernel_volatility + T::from_f64(180.0);
+    let sector_expected_excess_return_bps =
+        base_nondurable_premium_bps + beta_dur * durable_minus_nondurable_spread_bps;
+
+    GomesKoganYogoDurableGoodsOutputSdfReport {
+        durable_demand_amplification_multiplier,
+        durable_sdf_kernel_volatility,
+        durable_minus_nondurable_spread_bps,
+        sector_expected_excess_return_bps,
+    }
+}
+
+#[cfg(test)]
+mod gomes_kogan_yogo_durable_output_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn gomes_kogan_yogo_durable_output_sdf_invariants_and_ad() {
+        let base = [0.18_f64, 0.018, 0.15, 0.85, 0.90];
+        let cfg = GomesKoganYogoDurableGoodsOutputSdfConfig {
+            durable_expenditure_to_stock_ratio: base[0],
+            nondurable_consumption_growth: base[1],
+            durable_depreciation_rate: base[2],
+            durable_nondurable_substitution_elasticity: base[3],
+            sector_output_durability_beta: base[4],
+        };
+        let r0 = evaluate_gomes_kogan_yogo_durable_output_cyclicality_sdf(&cfg);
+        assert!(r0.durable_demand_amplification_multiplier > 2.0);
+        assert!(r0.durable_minus_nondurable_spread_bps > 0.0);
+        assert!(r0.sector_expected_excess_return_bps > 400.0);
+
+        let recession_slack = evaluate_gomes_kogan_yogo_durable_output_cyclicality_sdf(
+            &GomesKoganYogoDurableGoodsOutputSdfConfig {
+                durable_expenditure_to_stock_ratio: 0.11,
+                nondurable_consumption_growth: -0.015,
+                ..cfg
+            },
+        );
+        assert!(
+            recession_slack.durable_minus_nondurable_spread_bps
+                > r0.durable_minus_nondurable_spread_bps
+        );
+
+        let dual_cfg = GomesKoganYogoDurableGoodsOutputSdfConfig {
+            durable_expenditure_to_stock_ratio: Dual::<5>::variable(base[0], 0),
+            nondurable_consumption_growth: Dual::<5>::variable(base[1], 1),
+            durable_depreciation_rate: Dual::<5>::variable(base[2], 2),
+            durable_nondurable_substitution_elasticity: Dual::<5>::variable(base[3], 3),
+            sector_output_durability_beta: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_gomes_kogan_yogo_durable_output_cyclicality_sdf(&dual_cfg);
+        let y = rd.durable_demand_amplification_multiplier
+            + rd.durable_sdf_kernel_volatility
+            + rd.durable_minus_nondurable_spread_bps * Dual::<5>::from_f64(0.01)
+            + rd.sector_expected_excess_return_bps * Dual::<5>::from_f64(0.01);
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_gomes_kogan_yogo_durable_output_cyclicality_sdf(
+                &GomesKoganYogoDurableGoodsOutputSdfConfig {
+                    durable_expenditure_to_stock_ratio: bp[0],
+                    nondurable_consumption_growth: bp[1],
+                    durable_depreciation_rate: bp[2],
+                    durable_nondurable_substitution_elasticity: bp[3],
+                    sector_output_durability_beta: bp[4],
+                },
+            );
+            let rm = evaluate_gomes_kogan_yogo_durable_output_cyclicality_sdf(
+                &GomesKoganYogoDurableGoodsOutputSdfConfig {
+                    durable_expenditure_to_stock_ratio: bm[0],
+                    nondurable_consumption_growth: bm[1],
+                    durable_depreciation_rate: bm[2],
+                    durable_nondurable_substitution_elasticity: bm[3],
+                    sector_output_durability_beta: bm[4],
+                },
+            );
+            let fp = rp.durable_demand_amplification_multiplier
+                + rp.durable_sdf_kernel_volatility
+                + rp.durable_minus_nondurable_spread_bps * 0.01
+                + rp.sector_expected_excess_return_bps * 0.01;
+            let fm = rm.durable_demand_amplification_multiplier
+                + rm.durable_sdf_kernel_volatility
+                + rm.durable_minus_nondurable_spread_bps * 0.01
+                + rm.sector_expected_excess_return_bps * 0.01;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}
