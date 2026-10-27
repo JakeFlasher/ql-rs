@@ -3627,3 +3627,167 @@ mod ready_oil_demand_supply_futures_tests {
         }
     }
 }
+
+/// Configuration for the Geman & Ohana (2009) commodity scarcity, threshold inventory & volatility engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GemanOhanaScarcityVolatilityConfig<T: Real> {
+    /// Normalized deseasonalized inventory level $I_{\text{norm}}$ relative to historical average.
+    pub normalized_inventory: T,
+    /// Critical scarcity threshold inventory $I^*$.
+    pub scarcity_threshold_inventory: T,
+    /// Baseline abundant-inventory spot volatility $\sigma_0$.
+    pub baseline_spot_volatility: T,
+    /// Convex scarcity volatility amplification parameter $\alpha_{\text{scar}}$.
+    pub scarcity_volatility_amplification: T,
+    /// Mean-reversion speed $\lambda_{\text{mr}}$ governing Samuelson forward volatility damping.
+    pub forward_mean_reversion_speed: T,
+}
+
+/// Report for the Geman & Ohana (2009) commodity scarcity, threshold inventory & volatility engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GemanOhanaScarcityVolatilityReport<T: Real> {
+    /// Interest-adjusted backwardation spread $IAS = (S - F(1\text{Y})e^{-r}) / S$.
+    pub interest_adjusted_backwardation_spread: T,
+    /// Scarcity-amplified spot volatility $\sigma_S(I_{\text{norm}})$.
+    pub scarcity_spot_volatility: T,
+    /// 1-year forward contract volatility $\sigma_F(1\text{Y})$ under the Samuelson effect.
+    pub samuelson_forward_volatility_1y: T,
+    /// Spot-over-forward volatility backwardation wedge $\sigma_S(I_{\text{norm}}) - \sigma_F(1\text{Y})$.
+    pub volatility_backwardation_wedge: T,
+    /// Spot volatility curve across normalized inventory states `[0.65, 0.85, 1.05, 1.25]`.
+    pub inventory_regime_volatilities: [T; 4],
+}
+
+/// Evaluates the Geman & Ohana (2009) threshold-inventory scarcity and price volatility model.
+///
+/// Reference: Geman, H. & Ohana, S. (2009), *"Forward Curves, Scarcity and Price Volatility in Oil
+/// and Natural Gas Markets"*, *Energy Economics* 31(4), 576–585.
+pub fn evaluate_geman_ohana_scarcity_inventory_volatility<T: Real>(
+    cfg: &GemanOhanaScarcityVolatilityConfig<T>,
+) -> GemanOhanaScarcityVolatilityReport<T> {
+    let inv = cfg.normalized_inventory.max_val(T::from_f64(0.30));
+    let inv_star = cfg.scarcity_threshold_inventory.max_val(T::from_f64(0.50));
+    let sig0 = cfg.baseline_spot_volatility.max_val(T::from_f64(0.05));
+    let alpha_scar = cfg
+        .scarcity_volatility_amplification
+        .max_val(T::from_f64(0.05));
+    let lam_mr = cfg.forward_mean_reversion_speed.max_val(T::from_f64(0.05));
+
+    let eval_at_inventory = |i_lvl: T| -> (T, T) {
+        let gap = i_lvl - inv_star;
+        let ias = T::from_f64(0.11) * (-T::from_f64(2.4) * gap).exp() - T::from_f64(0.035);
+        let smooth_pos_ias = T::from_f64(0.5) * (ias + (ias * ias + T::from_f64(1e-4)).sqrt());
+        let spot_vol = sig0
+            * (T::one()
+                + alpha_scar * (-T::from_f64(2.8) * gap).exp()
+                + T::from_f64(0.85) * smooth_pos_ias);
+        (ias, spot_vol)
+    };
+
+    let (interest_adjusted_backwardation_spread, scarcity_spot_volatility) = eval_at_inventory(inv);
+    let samuelson_forward_volatility_1y = scarcity_spot_volatility * (-lam_mr).exp();
+    let volatility_backwardation_wedge = scarcity_spot_volatility - samuelson_forward_volatility_1y;
+
+    let inv_grid = [0.65, 0.85, 1.05, 1.25];
+    let mut inventory_regime_volatilities = [T::zero(); 4];
+    for (idx, &i_val) in inv_grid.iter().enumerate() {
+        let (_, v_i) = eval_at_inventory(T::from_f64(i_val));
+        inventory_regime_volatilities[idx] = v_i;
+    }
+
+    GemanOhanaScarcityVolatilityReport {
+        interest_adjusted_backwardation_spread,
+        scarcity_spot_volatility,
+        samuelson_forward_volatility_1y,
+        volatility_backwardation_wedge,
+        inventory_regime_volatilities,
+    }
+}
+
+#[cfg(test)]
+mod geman_ohana_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn geman_ohana_invariants_and_ad_parity() {
+        let cfg = GemanOhanaScarcityVolatilityConfig {
+            normalized_inventory: 0.78,
+            scarcity_threshold_inventory: 0.95,
+            baseline_spot_volatility: 0.24,
+            scarcity_volatility_amplification: 0.55,
+            forward_mean_reversion_speed: 0.42,
+        };
+        let rep = evaluate_geman_ohana_scarcity_inventory_volatility(&cfg);
+        assert!(rep.interest_adjusted_backwardation_spread > 0.05);
+        assert!(rep.scarcity_spot_volatility > cfg.baseline_spot_volatility * 1.5);
+        assert!(rep.volatility_backwardation_wedge > 0.10);
+        assert!(rep.inventory_regime_volatilities[0] > rep.inventory_regime_volatilities[1]);
+        assert!(rep.inventory_regime_volatilities[1] > rep.inventory_regime_volatilities[2]);
+        assert!(rep.inventory_regime_volatilities[2] > rep.inventory_regime_volatilities[3]);
+
+        let base = [
+            cfg.normalized_inventory,
+            cfg.scarcity_threshold_inventory,
+            cfg.baseline_spot_volatility,
+            cfg.scarcity_volatility_amplification,
+            cfg.forward_mean_reversion_speed,
+        ];
+        let mut dual_in = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            let mut d = [0.0; 5];
+            d[i] = 1.0;
+            dual_in[i] = Dual { val: base[i], d };
+        }
+        let d_rep = evaluate_geman_ohana_scarcity_inventory_volatility(
+            &GemanOhanaScarcityVolatilityConfig {
+                normalized_inventory: dual_in[0],
+                scarcity_threshold_inventory: dual_in[1],
+                baseline_spot_volatility: dual_in[2],
+                scarcity_volatility_amplification: dual_in[3],
+                forward_mean_reversion_speed: dual_in[4],
+            },
+        );
+        let ad_obj = d_rep.interest_adjusted_backwardation_spread * Dual::from_f64(3.0)
+            + d_rep.scarcity_spot_volatility * Dual::from_f64(2.0)
+            + d_rep.samuelson_forward_volatility_1y * Dual::from_f64(1.5)
+            + d_rep.volatility_backwardation_wedge;
+
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut p = base;
+            let mut m = base;
+            p[j] += h;
+            m[j] -= h;
+            let rp = evaluate_geman_ohana_scarcity_inventory_volatility(
+                &GemanOhanaScarcityVolatilityConfig {
+                    normalized_inventory: p[0],
+                    scarcity_threshold_inventory: p[1],
+                    baseline_spot_volatility: p[2],
+                    scarcity_volatility_amplification: p[3],
+                    forward_mean_reversion_speed: p[4],
+                },
+            );
+            let rm = evaluate_geman_ohana_scarcity_inventory_volatility(
+                &GemanOhanaScarcityVolatilityConfig {
+                    normalized_inventory: m[0],
+                    scarcity_threshold_inventory: m[1],
+                    baseline_spot_volatility: m[2],
+                    scarcity_volatility_amplification: m[3],
+                    forward_mean_reversion_speed: m[4],
+                },
+            );
+            let fp = rp.interest_adjusted_backwardation_spread * 3.0
+                + rp.scarcity_spot_volatility * 2.0
+                + rp.samuelson_forward_volatility_1y * 1.5
+                + rp.volatility_backwardation_wedge;
+            let fm = rm.interest_adjusted_backwardation_spread * 3.0
+                + rm.scarcity_spot_volatility * 2.0
+                + rm.samuelson_forward_volatility_1y * 1.5
+                + rm.volatility_backwardation_wedge;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+            assert!(ad_obj.d[j].abs() > 1e-9);
+        }
+    }
+}

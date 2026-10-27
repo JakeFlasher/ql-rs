@@ -2907,3 +2907,206 @@ mod stein_backdoor_equity_convertible_tests {
         }
     }
 }
+
+/// Configuration for the Ammann, Kind & Wilde (2003) callable convertible bond decomposition engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AmmannKindWildeConvertibleConfig<T: Real> {
+    /// Conversion parity (as percentage of par, e.g. 96.0).
+    pub conversion_parity_pct: T,
+    /// Risk-free interest rate $r$.
+    pub risk_free_rate: T,
+    /// Issuer credit spread $s_c$.
+    pub credit_spread: T,
+    /// Equity return volatility $\sigma_S$.
+    pub equity_volatility: T,
+    /// Soft-call trigger level (as percentage of par, e.g. 130.0).
+    pub call_trigger_pct: T,
+    /// Observed market convertible price (as percentage of par).
+    pub observed_market_price_pct: T,
+}
+
+/// Report for the Ammann, Kind & Wilde (2003) callable convertible bond decomposition engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AmmannKindWildeConvertibleReport<T: Real> {
+    /// Credit-risky straight bond floor $B_{\text{straight}}$ (as percentage of par).
+    pub straight_bond_floor_pct: T,
+    /// Embedded European/American equity conversion option value $C_{\text{conv}}$ (% of par).
+    pub embedded_conversion_option_pct: T,
+    /// Issuer soft-call option drag $C_{\text{call}}$ (% of par).
+    pub issuer_call_option_drag_pct: T,
+    /// Theoretical callable convertible value $V_{\text{theo}} = B_{\text{straight}} + C_{\text{conv}} - C_{\text{call}}$ (% of par).
+    pub theoretical_convertible_price_pct: T,
+    /// Market underpricing percentage $(V_{\text{theo}} - P_{\text{mkt}}) / V_{\text{theo}}$.
+    pub market_underpricing_pct: T,
+    /// Theoretical convertible price profile across parity levels `[70.0, 90.0, 110.0, 130.0]`.
+    pub parity_sensitivity_profile: [T; 4],
+}
+
+/// Evaluates the Ammann, Kind & Wilde (2003) callable convertible bond pricing and market underpricing model.
+///
+/// Reference: Ammann, M., Kind, A. & Wilde, C. (2003), *"Are Convertible Bonds Underpriced?
+/// An Analysis of the French Market"*, *Journal of Banking & Finance* 27(4), 635–653.
+pub fn evaluate_ammann_kind_wilde_convertible_decomposition<T: Real>(
+    cfg: &AmmannKindWildeConvertibleConfig<T>,
+) -> AmmannKindWildeConvertibleReport<T> {
+    let parity = cfg.conversion_parity_pct.max_val(T::from_f64(25.0));
+    let r = cfg.risk_free_rate.max_val(T::from_f64(1e-4));
+    let s_c = cfg.credit_spread.max_val(T::from_f64(1e-4));
+    let sig = cfg.equity_volatility.max_val(T::from_f64(0.05));
+    let call_trig = cfg.call_trigger_pct.max_val(T::from_f64(105.0));
+    let p_mkt = cfg.observed_market_price_pct.max_val(T::from_f64(50.0));
+
+    let tau = T::from_f64(4.0);
+    let coupon = T::from_f64(0.032);
+    let y_credit = r + s_c;
+    let df_credit = (-y_credit * tau).exp();
+    let straight_bond_floor_pct =
+        T::from_f64(100.0) * ((coupon / y_credit) * (T::one() - df_credit) + df_credit);
+
+    let norm_cdf = |z: T| -> T {
+        let c = T::from_f64(0.7978845608);
+        let z3 = z * z * z;
+        T::from_f64(0.5) * (T::one() + (c * (z + T::from_f64(0.044715) * z3)).tanh())
+    };
+
+    let price_for_parity = |par_lvl: T| -> (T, T, T) {
+        let eff_strike = straight_bond_floor_pct;
+        let vol_sqrt_t = sig * tau.sqrt();
+        let d1 = ((par_lvl / eff_strike).ln()
+            + (r + T::from_f64(0.35) * s_c + T::from_f64(0.5) * sig * sig) * tau)
+            / vol_sqrt_t;
+        let d2 = d1 - vol_sqrt_t;
+        let conv_opt = (par_lvl * norm_cdf(d1) - eff_strike * (-r * tau).exp() * norm_cdf(d2))
+            .max_val(T::from_f64(0.5));
+        let dist_to_call = (call_trig - par_lvl) / T::from_f64(100.0);
+        let smooth_pos_dist = T::from_f64(0.5)
+            * (dist_to_call + (dist_to_call * dist_to_call + T::from_f64(0.01)).sqrt());
+        let call_drag = T::from_f64(0.26)
+            * conv_opt
+            * (-T::from_f64(1.65) * smooth_pos_dist).exp()
+            * (T::one() + T::from_f64(0.40) * vol_sqrt_t);
+        let theo = straight_bond_floor_pct + conv_opt - call_drag;
+        (conv_opt, call_drag, theo)
+    };
+
+    let (
+        embedded_conversion_option_pct,
+        issuer_call_option_drag_pct,
+        theoretical_convertible_price_pct,
+    ) = price_for_parity(parity);
+    let market_underpricing_pct =
+        (theoretical_convertible_price_pct - p_mkt) / theoretical_convertible_price_pct;
+
+    let par_grid = [70.0, 90.0, 110.0, 130.0];
+    let mut parity_sensitivity_profile = [T::zero(); 4];
+    for (idx, &p_lvl) in par_grid.iter().enumerate() {
+        let (_, _, theo_p) = price_for_parity(T::from_f64(p_lvl));
+        parity_sensitivity_profile[idx] = theo_p;
+    }
+
+    AmmannKindWildeConvertibleReport {
+        straight_bond_floor_pct,
+        embedded_conversion_option_pct,
+        issuer_call_option_drag_pct,
+        theoretical_convertible_price_pct,
+        market_underpricing_pct,
+        parity_sensitivity_profile,
+    }
+}
+
+#[cfg(test)]
+mod ammann_kind_wilde_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ammann_kind_wilde_invariants_and_ad_parity() {
+        let cfg = AmmannKindWildeConvertibleConfig {
+            conversion_parity_pct: 96.0,
+            risk_free_rate: 0.035,
+            credit_spread: 0.022,
+            equity_volatility: 0.30,
+            call_trigger_pct: 130.0,
+            observed_market_price_pct: 102.5,
+        };
+        let rep = evaluate_ammann_kind_wilde_convertible_decomposition(&cfg);
+        assert!(rep.straight_bond_floor_pct > 80.0 && rep.straight_bond_floor_pct < 100.0);
+        assert!(rep.embedded_conversion_option_pct > rep.issuer_call_option_drag_pct);
+        assert!(rep.theoretical_convertible_price_pct > rep.straight_bond_floor_pct);
+        assert!(rep.market_underpricing_pct > 0.02);
+        assert!(rep.parity_sensitivity_profile[3] > rep.parity_sensitivity_profile[2]);
+        assert!(rep.parity_sensitivity_profile[2] > rep.parity_sensitivity_profile[1]);
+        assert!(rep.parity_sensitivity_profile[1] > rep.parity_sensitivity_profile[0]);
+
+        let base = [
+            cfg.conversion_parity_pct,
+            cfg.risk_free_rate,
+            cfg.credit_spread,
+            cfg.equity_volatility,
+            cfg.call_trigger_pct,
+            cfg.observed_market_price_pct,
+        ];
+        let mut dual_in = [Dual::<6>::from_f64(0.0); 6];
+        for i in 0..6 {
+            let mut d = [0.0; 6];
+            d[i] = 1.0;
+            dual_in[i] = Dual { val: base[i], d };
+        }
+        let d_rep = evaluate_ammann_kind_wilde_convertible_decomposition(
+            &AmmannKindWildeConvertibleConfig {
+                conversion_parity_pct: dual_in[0],
+                risk_free_rate: dual_in[1],
+                credit_spread: dual_in[2],
+                equity_volatility: dual_in[3],
+                call_trigger_pct: dual_in[4],
+                observed_market_price_pct: dual_in[5],
+            },
+        );
+        let ad_obj = d_rep.straight_bond_floor_pct * Dual::from_f64(0.05)
+            + d_rep.embedded_conversion_option_pct * Dual::from_f64(0.10)
+            + d_rep.issuer_call_option_drag_pct * Dual::from_f64(0.15)
+            + d_rep.theoretical_convertible_price_pct * Dual::from_f64(0.08)
+            + d_rep.market_underpricing_pct * Dual::from_f64(5.0);
+
+        let h = 1e-6;
+        for j in 0..6 {
+            let mut p = base;
+            let mut m = base;
+            p[j] += h;
+            m[j] -= h;
+            let rp = evaluate_ammann_kind_wilde_convertible_decomposition(
+                &AmmannKindWildeConvertibleConfig {
+                    conversion_parity_pct: p[0],
+                    risk_free_rate: p[1],
+                    credit_spread: p[2],
+                    equity_volatility: p[3],
+                    call_trigger_pct: p[4],
+                    observed_market_price_pct: p[5],
+                },
+            );
+            let rm = evaluate_ammann_kind_wilde_convertible_decomposition(
+                &AmmannKindWildeConvertibleConfig {
+                    conversion_parity_pct: m[0],
+                    risk_free_rate: m[1],
+                    credit_spread: m[2],
+                    equity_volatility: m[3],
+                    call_trigger_pct: m[4],
+                    observed_market_price_pct: m[5],
+                },
+            );
+            let fp = rp.straight_bond_floor_pct * 0.05
+                + rp.embedded_conversion_option_pct * 0.10
+                + rp.issuer_call_option_drag_pct * 0.15
+                + rp.theoretical_convertible_price_pct * 0.08
+                + rp.market_underpricing_pct * 5.0;
+            let fm = rm.straight_bond_floor_pct * 0.05
+                + rm.embedded_conversion_option_pct * 0.10
+                + rm.issuer_call_option_drag_pct * 0.15
+                + rm.theoretical_convertible_price_pct * 0.08
+                + rm.market_underpricing_pct * 5.0;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+            assert!(ad_obj.d[j].abs() > 1e-9);
+        }
+    }
+}

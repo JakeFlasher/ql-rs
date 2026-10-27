@@ -7369,3 +7369,172 @@ mod eisfeldt_papanikolaou_org_capital_sdf_tests {
         }
     }
 }
+
+/// Configuration for the Lin, Palazzo & Yang (2020) old-capital age & technology adoption SDF engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinPalazzoYangOldCapitalAgeSdfConfig<T: Real> {
+    /// Average vintage capital age $\text{Age}_i$ (in years, relative to technological frontier).
+    pub firm_capital_age_years: T,
+    /// Embodied frontier technology shock volatility $\sigma_{\varepsilon}$.
+    pub frontier_tech_volatility: T,
+    /// Fixed technology adoption / replacement adjustment cost $f_{\text{adopt}}$.
+    pub adoption_fixed_cost: T,
+    /// Operating leverage / maintenance cost of old capital $m_{\text{old}}$.
+    pub old_capital_operating_cost: T,
+    /// Stochastic discount factor market price of embodied technology risk $\lambda_{\varepsilon}$.
+    pub embodied_tech_risk_price: T,
+}
+
+/// Report for the Lin, Palazzo & Yang (2020) old-capital age & technology adoption SDF engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinPalazzoYangOldCapitalAgeSdfReport<T: Real> {
+    /// Technology replacement hazard rate $h_{\text{adopt}}(\text{Age}_i) \in (0, 1)$.
+    pub technology_adoption_hazard: T,
+    /// Exposure beta to frontier embodied technology shocks $\beta_{i,\varepsilon} > 0$.
+    pub frontier_obsolescence_beta: T,
+    /// Firm expected equity excess return $\mathbb{E}[R_i^e]$ (annualized).
+    pub firm_expected_excess_return: T,
+    /// Old-Minus-Young ($OMY$) capital-age return spread $\mathbb{E}[R_{\text{Old}} - R_{\text{Young}}]$ (in bps).
+    pub old_minus_young_capital_spread_bps: T,
+    /// Expected excess return profile across capital-age quartiles `[3Y, 6Y, 10Y, 15Y]`.
+    pub capital_age_quartile_returns: [T; 4],
+}
+
+/// Evaluates the Lin, Palazzo & Yang (2020) vintage capital age and endogenous technology adoption SDF model.
+///
+/// Reference: Lin, X., Palazzo, D. & Yang, F. (2020), *"The Risks of Old Capital Age: Asset Pricing
+/// Implications of Technology Adoption"*, *Journal of Monetary Economics* 115, 145–161.
+pub fn evaluate_lin_palazzo_yang_old_capital_mortality_sdf<T: Real>(
+    cfg: &LinPalazzoYangOldCapitalAgeSdfConfig<T>,
+) -> LinPalazzoYangOldCapitalAgeSdfReport<T> {
+    let age = cfg.firm_capital_age_years.max_val(T::from_f64(0.5));
+    let sig_eps = cfg.frontier_tech_volatility.max_val(T::from_f64(0.02));
+    let f_adopt = cfg.adoption_fixed_cost.max_val(T::from_f64(0.05));
+    let m_old = cfg.old_capital_operating_cost.max_val(T::from_f64(0.01));
+    let lam_eps = cfg.embodied_tech_risk_price.max_val(T::from_f64(0.05));
+
+    let eval_at_age = |a_yr: T| -> (T, T, T) {
+        let age_norm = a_yr / T::from_f64(10.0);
+        let adopt_drive = (age_norm
+            * (T::one() + T::from_f64(1.8) * m_old)
+            * (T::one() + T::from_f64(1.2) * sig_eps))
+            / (T::one() + T::from_f64(1.5) * f_adopt);
+        let hazard = T::one() - (-T::from_f64(0.32) * adopt_drive).exp();
+        let beta_obs = T::from_f64(0.45)
+            + T::from_f64(0.82) * age_norm * (T::one() + T::from_f64(1.5) * m_old)
+            + T::from_f64(0.35) * hazard
+            - T::from_f64(0.15) * f_adopt;
+        let er = T::from_f64(0.042) + beta_obs * sig_eps * lam_eps;
+        (hazard, beta_obs, er)
+    };
+
+    let (technology_adoption_hazard, frontier_obsolescence_beta, firm_expected_excess_return) =
+        eval_at_age(age);
+
+    let age_grid = [3.0, 6.0, 10.0, 15.0];
+    let mut capital_age_quartile_returns = [T::zero(); 4];
+    for (idx, &a_val) in age_grid.iter().enumerate() {
+        let (_, _, er_q) = eval_at_age(T::from_f64(a_val));
+        capital_age_quartile_returns[idx] = er_q;
+    }
+
+    let old_minus_young_capital_spread_bps =
+        T::from_f64(1e4) * (capital_age_quartile_returns[3] - capital_age_quartile_returns[0]);
+
+    LinPalazzoYangOldCapitalAgeSdfReport {
+        technology_adoption_hazard,
+        frontier_obsolescence_beta,
+        firm_expected_excess_return,
+        old_minus_young_capital_spread_bps,
+        capital_age_quartile_returns,
+    }
+}
+
+#[cfg(test)]
+mod lin_palazzo_yang_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn lin_palazzo_yang_invariants_and_ad_parity() {
+        let cfg = LinPalazzoYangOldCapitalAgeSdfConfig {
+            firm_capital_age_years: 11.5,
+            frontier_tech_volatility: 0.16,
+            adoption_fixed_cost: 0.28,
+            old_capital_operating_cost: 0.18,
+            embodied_tech_risk_price: 0.42,
+        };
+        let rep = evaluate_lin_palazzo_yang_old_capital_mortality_sdf(&cfg);
+        assert!(rep.technology_adoption_hazard > 0.15 && rep.technology_adoption_hazard < 0.90);
+        assert!(rep.frontier_obsolescence_beta > 1.2);
+        assert!(rep.firm_expected_excess_return > 0.10);
+        assert!(rep.old_minus_young_capital_spread_bps > 400.0);
+        assert!(rep.capital_age_quartile_returns[3] > rep.capital_age_quartile_returns[2]);
+        assert!(rep.capital_age_quartile_returns[2] > rep.capital_age_quartile_returns[1]);
+        assert!(rep.capital_age_quartile_returns[1] > rep.capital_age_quartile_returns[0]);
+
+        let base = [
+            cfg.firm_capital_age_years,
+            cfg.frontier_tech_volatility,
+            cfg.adoption_fixed_cost,
+            cfg.old_capital_operating_cost,
+            cfg.embodied_tech_risk_price,
+        ];
+        let mut dual_in = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            let mut d = [0.0; 5];
+            d[i] = 1.0;
+            dual_in[i] = Dual { val: base[i], d };
+        }
+        let d_rep = evaluate_lin_palazzo_yang_old_capital_mortality_sdf(
+            &LinPalazzoYangOldCapitalAgeSdfConfig {
+                firm_capital_age_years: dual_in[0],
+                frontier_tech_volatility: dual_in[1],
+                adoption_fixed_cost: dual_in[2],
+                old_capital_operating_cost: dual_in[3],
+                embodied_tech_risk_price: dual_in[4],
+            },
+        );
+        let ad_obj = d_rep.technology_adoption_hazard * Dual::from_f64(2.0)
+            + d_rep.frontier_obsolescence_beta * Dual::from_f64(1.5)
+            + d_rep.firm_expected_excess_return * Dual::from_f64(5.0)
+            + d_rep.old_minus_young_capital_spread_bps * Dual::from_f64(0.01);
+
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut p = base;
+            let mut m = base;
+            p[j] += h;
+            m[j] -= h;
+            let rp = evaluate_lin_palazzo_yang_old_capital_mortality_sdf(
+                &LinPalazzoYangOldCapitalAgeSdfConfig {
+                    firm_capital_age_years: p[0],
+                    frontier_tech_volatility: p[1],
+                    adoption_fixed_cost: p[2],
+                    old_capital_operating_cost: p[3],
+                    embodied_tech_risk_price: p[4],
+                },
+            );
+            let rm = evaluate_lin_palazzo_yang_old_capital_mortality_sdf(
+                &LinPalazzoYangOldCapitalAgeSdfConfig {
+                    firm_capital_age_years: m[0],
+                    frontier_tech_volatility: m[1],
+                    adoption_fixed_cost: m[2],
+                    old_capital_operating_cost: m[3],
+                    embodied_tech_risk_price: m[4],
+                },
+            );
+            let fp = rp.technology_adoption_hazard * 2.0
+                + rp.frontier_obsolescence_beta * 1.5
+                + rp.firm_expected_excess_return * 5.0
+                + rp.old_minus_young_capital_spread_bps * 0.01;
+            let fm = rm.technology_adoption_hazard * 2.0
+                + rm.frontier_obsolescence_beta * 1.5
+                + rm.firm_expected_excess_return * 5.0
+                + rm.old_minus_young_capital_spread_bps * 0.01;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+            assert!(ad_obj.d[j].abs() > 1e-9);
+        }
+    }
+}

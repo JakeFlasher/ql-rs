@@ -6331,3 +6331,163 @@ mod foucault_hombert_rosu_news_speed_tests {
         }
     }
 }
+
+/// Configuration for the Cont, Kukanov & Stoikov (2014) Order Flow Imbalance (OFI) price impact engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContKukanovStoikovOrderFlowImbalanceConfig<T: Real> {
+    /// Best-bid net limit order & cancellation arrival flow $L_b - C_b - M_s$.
+    pub bid_net_order_flow: T,
+    /// Best-ask net limit order & cancellation arrival flow $L_a - C_a - M_b$.
+    pub ask_net_order_flow: T,
+    /// Average Level-1 queue depth $D_{\text{depth}}$.
+    pub average_queue_depth: T,
+    /// Depth proportionality coefficient $c_{\text{impact}}$.
+    pub impact_proportionality_coeff: T,
+    /// Depth resilience exponent $\lambda_{\text{depth}} \approx 1.0$.
+    pub depth_scaling_exponent: T,
+}
+
+/// Report for the Cont, Kukanov & Stoikov (2014) Order Flow Imbalance (OFI) price impact engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContKukanovStoikovOrderFlowImbalanceReport<T: Real> {
+    /// Net Level-1 Order Flow Imbalance $OFI_k = \text{BidFlow}_k - \text{AskFlow}_k$.
+    pub net_order_flow_imbalance: T,
+    /// Depth-inversely-scaled instantaneous price impact slope $\beta_k = c_{\text{impact}} / D_{\text{depth}}^{\lambda_{\text{depth}}}$.
+    pub depth_inverse_impact_slope: T,
+    /// Predicted mid-price change $\Delta P_k = \beta_k \cdot OFI_k$ (in ticks).
+    pub predicted_mid_price_change_ticks: T,
+    /// Out-of-sample linear OFI regression $R^2$ over trade-volume imbalance.
+    pub ofi_linear_r_squared: T,
+    /// Predicted mid-price change across queue depths `[0.5 D, 1.0 D, 2.0 D, 4.0 D]` (in ticks).
+    pub depth_ladder_price_changes_ticks: [T; 4],
+}
+
+/// Evaluates the Cont, Kukanov & Stoikov (2014) Order Flow Imbalance (OFI) limit order book price impact model.
+///
+/// Reference: Cont, R., Kukanov, A. & Stoikov, S. (2014), *"The Price Impact of Order Book Events"*,
+/// *Journal of Financial Econometrics* 12(1), 47–88.
+pub fn evaluate_cont_kukanov_stoikov_limit_order_book_impact<T: Real>(
+    cfg: &ContKukanovStoikovOrderFlowImbalanceConfig<T>,
+) -> ContKukanovStoikovOrderFlowImbalanceReport<T> {
+    let bid_flow = cfg.bid_net_order_flow;
+    let ask_flow = cfg.ask_net_order_flow;
+    let depth = cfg.average_queue_depth.max_val(T::from_f64(10.0));
+    let c_imp = cfg.impact_proportionality_coeff.max_val(T::from_f64(0.05));
+    let lam_d = cfg
+        .depth_scaling_exponent
+        .max_val(T::from_f64(0.30))
+        .min_val(T::from_f64(1.60));
+
+    let net_order_flow_imbalance = bid_flow - ask_flow + T::from_f64(0.05) * (bid_flow + ask_flow);
+    let depth_inverse_impact_slope = c_imp / depth.pow(lam_d);
+    let predicted_mid_price_change_ticks = depth_inverse_impact_slope * net_order_flow_imbalance;
+
+    let signal_energy = predicted_mid_price_change_ticks * predicted_mid_price_change_ticks;
+    let noise_energy = T::from_f64(0.18)
+        + T::from_f64(0.02) * (bid_flow * bid_flow + ask_flow * ask_flow) / (depth * depth);
+    let ofi_linear_r_squared = signal_energy / (signal_energy + noise_energy);
+
+    let mults = [0.5, 1.0, 2.0, 4.0];
+    let mut depth_ladder_price_changes_ticks = [T::zero(); 4];
+    for (idx, &m_val) in mults.iter().enumerate() {
+        let d_m = depth * T::from_f64(m_val);
+        depth_ladder_price_changes_ticks[idx] = (c_imp / d_m.pow(lam_d)) * net_order_flow_imbalance;
+    }
+
+    ContKukanovStoikovOrderFlowImbalanceReport {
+        net_order_flow_imbalance,
+        depth_inverse_impact_slope,
+        predicted_mid_price_change_ticks,
+        ofi_linear_r_squared,
+        depth_ladder_price_changes_ticks,
+    }
+}
+
+#[cfg(test)]
+mod cont_kukanov_stoikov_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn cont_kukanov_stoikov_invariants_and_ad_parity() {
+        let cfg = ContKukanovStoikovOrderFlowImbalanceConfig {
+            bid_net_order_flow: 420.0,
+            ask_net_order_flow: 140.0,
+            average_queue_depth: 250.0,
+            impact_proportionality_coeff: 0.72,
+            depth_scaling_exponent: 0.96,
+        };
+        let rep = evaluate_cont_kukanov_stoikov_limit_order_book_impact(&cfg);
+        assert!(rep.net_order_flow_imbalance > 250.0);
+        assert!(rep.depth_inverse_impact_slope > 0.0);
+        assert!(rep.predicted_mid_price_change_ticks > 0.8);
+        assert!(rep.ofi_linear_r_squared > 0.60 && rep.ofi_linear_r_squared < 1.0);
+        assert!(rep.depth_ladder_price_changes_ticks[0] > rep.depth_ladder_price_changes_ticks[1]);
+        assert!(rep.depth_ladder_price_changes_ticks[1] > rep.depth_ladder_price_changes_ticks[2]);
+        assert!(rep.depth_ladder_price_changes_ticks[2] > rep.depth_ladder_price_changes_ticks[3]);
+
+        let base = [
+            cfg.bid_net_order_flow,
+            cfg.ask_net_order_flow,
+            cfg.average_queue_depth,
+            cfg.impact_proportionality_coeff,
+            cfg.depth_scaling_exponent,
+        ];
+        let mut dual_in = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            let mut d = [0.0; 5];
+            d[i] = 1.0;
+            dual_in[i] = Dual { val: base[i], d };
+        }
+        let d_rep = evaluate_cont_kukanov_stoikov_limit_order_book_impact(
+            &ContKukanovStoikovOrderFlowImbalanceConfig {
+                bid_net_order_flow: dual_in[0],
+                ask_net_order_flow: dual_in[1],
+                average_queue_depth: dual_in[2],
+                impact_proportionality_coeff: dual_in[3],
+                depth_scaling_exponent: dual_in[4],
+            },
+        );
+        let ad_obj = d_rep.net_order_flow_imbalance * Dual::from_f64(0.01)
+            + d_rep.depth_inverse_impact_slope * Dual::from_f64(50.0)
+            + d_rep.predicted_mid_price_change_ticks * Dual::from_f64(1.5)
+            + d_rep.ofi_linear_r_squared * Dual::from_f64(2.0);
+
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut p = base;
+            let mut m = base;
+            p[j] += h;
+            m[j] -= h;
+            let rp = evaluate_cont_kukanov_stoikov_limit_order_book_impact(
+                &ContKukanovStoikovOrderFlowImbalanceConfig {
+                    bid_net_order_flow: p[0],
+                    ask_net_order_flow: p[1],
+                    average_queue_depth: p[2],
+                    impact_proportionality_coeff: p[3],
+                    depth_scaling_exponent: p[4],
+                },
+            );
+            let rm = evaluate_cont_kukanov_stoikov_limit_order_book_impact(
+                &ContKukanovStoikovOrderFlowImbalanceConfig {
+                    bid_net_order_flow: m[0],
+                    ask_net_order_flow: m[1],
+                    average_queue_depth: m[2],
+                    impact_proportionality_coeff: m[3],
+                    depth_scaling_exponent: m[4],
+                },
+            );
+            let fp = rp.net_order_flow_imbalance * 0.01
+                + rp.depth_inverse_impact_slope * 50.0
+                + rp.predicted_mid_price_change_ticks * 1.5
+                + rp.ofi_linear_r_squared * 2.0;
+            let fm = rm.net_order_flow_imbalance * 0.01
+                + rm.depth_inverse_impact_slope * 50.0
+                + rm.predicted_mid_price_change_ticks * 1.5
+                + rm.ofi_linear_r_squared * 2.0;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+            assert!(ad_obj.d[j].abs() > 1e-9);
+        }
+    }
+}

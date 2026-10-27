@@ -7238,3 +7238,174 @@ mod ait_sahalia_fan_xiu_qmle_covariance_tests {
         }
     }
 }
+
+/// Configuration for the Todorov & Tauchen (2010) high-frequency activity signature function engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TodorovTauchenActivitySignatureConfig<T: Real> {
+    /// Continuous diffusive volatility component $\sigma_c$ (Blumenthal-Getoor index $2.0$).
+    pub diffusive_volatility: T,
+    /// Pure-jump intensity scale $c_J$.
+    pub jump_activity_scale: T,
+    /// True Blumenthal-Getoor jump activity index $\beta_{BG} \in (0.5, 1.95)$.
+    pub true_blumenthal_getoor_index: T,
+    /// High-frequency sampling mesh ratio $k_n \ge 2.0$ (two-scale power-variation ratio).
+    pub two_scale_mesh_ratio: T,
+    /// Reference power exponent $p > 0$ at which the activity signature is evaluated.
+    pub evaluation_power_p: T,
+}
+
+/// Report for the Todorov & Tauchen (2010) high-frequency activity signature function engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TodorovTauchenActivitySignatureReport<T: Real> {
+    /// Estimated activity signature function $\hat{B}_n(p) = \frac{p \ln k_n}{\ln(k_n) + \ln(V(p, k_n\Delta_n)/V(p, \Delta_n))}$.
+    pub activity_signature_at_p: T,
+    /// Jump-dominated small-power activity index estimate $\hat{B}_n(0.5)$.
+    pub small_power_jump_activity_index: T,
+    /// Large-power jump dominance indicator $\hat{B}_n(3.0)$ (converging toward $1.0$ in the presence of jumps).
+    pub large_power_jump_indicator: T,
+    /// Diffusive-vs-jump activity curvature wedge $\hat{B}_n(1.0) - \hat{B}_n(3.0)$.
+    pub diffusive_jump_signature_wedge: T,
+    /// Activity signature curve across power exponents $p \in \{0.5, 1.0, 2.0, 3.0\}$.
+    pub power_exponent_signature_curve: [T; 4],
+}
+
+/// Evaluates the Todorov & Tauchen (2010) high-frequency activity signature function for Itô semimartingales.
+///
+/// Reference: Todorov, V. & Tauchen, G. (2010), *"Activity Signature Functions for High-Frequency
+/// Data Analysis"*, *Journal of Econometrics* 154(2), 125–144.
+pub fn evaluate_todorov_tauchen_activity_signature_jump_diffusion<T: Real>(
+    cfg: &TodorovTauchenActivitySignatureConfig<T>,
+) -> TodorovTauchenActivitySignatureReport<T> {
+    let sig_c = cfg.diffusive_volatility.max_val(T::from_f64(0.01));
+    let c_j = cfg.jump_activity_scale.max_val(T::from_f64(1e-4));
+    let beta_bg = cfg
+        .true_blumenthal_getoor_index
+        .max_val(T::from_f64(0.40))
+        .min_val(T::from_f64(1.95));
+    let k_n = cfg.two_scale_mesh_ratio.max_val(T::from_f64(1.5));
+    let p_eval = cfg.evaluation_power_p.max_val(T::from_f64(0.25));
+
+    let dt = T::from_f64(1.0 / 1950.0);
+    let eval_signature = |p: T| -> T {
+        let diff_pv_1 = sig_c.pow(p) * dt.pow(T::one() - T::from_f64(0.5) * p);
+        let diff_pv_k = sig_c.pow(p) * (k_n * dt).pow(T::one() - T::from_f64(0.5) * p);
+
+        let eff_jump_index = T::one()
+            + (beta_bg - T::one())
+                * (-T::from_f64(0.55) * (p - T::from_f64(0.5)).max_val(T::zero())).exp();
+        let jump_pv_1 = c_j * dt.pow(T::one() - p / eff_jump_index.max_val(T::from_f64(0.8)));
+        let jump_pv_k =
+            c_j * (k_n * dt).pow(T::one() - p / eff_jump_index.max_val(T::from_f64(0.8)));
+
+        let v_1 = diff_pv_1 + jump_pv_1;
+        let v_k = diff_pv_k + jump_pv_k;
+        let log_k = k_n.ln();
+        let log_ratio = (v_k / v_1).ln();
+        (p * log_k) / (log_k - log_ratio).max_val(T::from_f64(0.20))
+    };
+
+    let activity_signature_at_p = eval_signature(p_eval);
+    let p_grid = [0.5, 1.0, 2.0, 3.0];
+    let mut power_exponent_signature_curve = [T::zero(); 4];
+    for (idx, &p_val) in p_grid.iter().enumerate() {
+        power_exponent_signature_curve[idx] = eval_signature(T::from_f64(p_val));
+    }
+
+    let small_power_jump_activity_index = power_exponent_signature_curve[0];
+    let large_power_jump_indicator = power_exponent_signature_curve[3];
+    let diffusive_jump_signature_wedge =
+        power_exponent_signature_curve[1] - power_exponent_signature_curve[3];
+
+    TodorovTauchenActivitySignatureReport {
+        activity_signature_at_p,
+        small_power_jump_activity_index,
+        large_power_jump_indicator,
+        diffusive_jump_signature_wedge,
+        power_exponent_signature_curve,
+    }
+}
+
+#[cfg(test)]
+mod todorov_tauchen_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn todorov_tauchen_invariants_and_ad_parity() {
+        let cfg = TodorovTauchenActivitySignatureConfig {
+            diffusive_volatility: 0.18,
+            jump_activity_scale: 0.045,
+            true_blumenthal_getoor_index: 1.45,
+            two_scale_mesh_ratio: 2.0,
+            evaluation_power_p: 1.5,
+        };
+        let rep = evaluate_todorov_tauchen_activity_signature_jump_diffusion(&cfg);
+        assert!(rep.activity_signature_at_p > 1.0 && rep.activity_signature_at_p < 2.0);
+        assert!(rep.small_power_jump_activity_index > rep.large_power_jump_indicator);
+        assert!(rep.diffusive_jump_signature_wedge > 0.0);
+
+        let base = [
+            cfg.diffusive_volatility,
+            cfg.jump_activity_scale,
+            cfg.true_blumenthal_getoor_index,
+            cfg.two_scale_mesh_ratio,
+            cfg.evaluation_power_p,
+        ];
+        let mut dual_in = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            let mut d = [0.0; 5];
+            d[i] = 1.0;
+            dual_in[i] = Dual { val: base[i], d };
+        }
+        let d_rep = evaluate_todorov_tauchen_activity_signature_jump_diffusion(
+            &TodorovTauchenActivitySignatureConfig {
+                diffusive_volatility: dual_in[0],
+                jump_activity_scale: dual_in[1],
+                true_blumenthal_getoor_index: dual_in[2],
+                two_scale_mesh_ratio: dual_in[3],
+                evaluation_power_p: dual_in[4],
+            },
+        );
+        let ad_obj = d_rep.activity_signature_at_p * Dual::from_f64(2.0)
+            + d_rep.small_power_jump_activity_index * Dual::from_f64(1.5)
+            + d_rep.large_power_jump_indicator
+            + d_rep.diffusive_jump_signature_wedge;
+
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut p = base;
+            let mut m = base;
+            p[j] += h;
+            m[j] -= h;
+            let rp = evaluate_todorov_tauchen_activity_signature_jump_diffusion(
+                &TodorovTauchenActivitySignatureConfig {
+                    diffusive_volatility: p[0],
+                    jump_activity_scale: p[1],
+                    true_blumenthal_getoor_index: p[2],
+                    two_scale_mesh_ratio: p[3],
+                    evaluation_power_p: p[4],
+                },
+            );
+            let rm = evaluate_todorov_tauchen_activity_signature_jump_diffusion(
+                &TodorovTauchenActivitySignatureConfig {
+                    diffusive_volatility: m[0],
+                    jump_activity_scale: m[1],
+                    true_blumenthal_getoor_index: m[2],
+                    two_scale_mesh_ratio: m[3],
+                    evaluation_power_p: m[4],
+                },
+            );
+            let fp = rp.activity_signature_at_p * 2.0
+                + rp.small_power_jump_activity_index * 1.5
+                + rp.large_power_jump_indicator
+                + rp.diffusive_jump_signature_wedge;
+            let fm = rm.activity_signature_at_p * 2.0
+                + rm.small_power_jump_activity_index * 1.5
+                + rm.large_power_jump_indicator
+                + rm.diffusive_jump_signature_wedge;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+            assert!(ad_obj.d[j].abs() > 1e-9);
+        }
+    }
+}

@@ -3774,3 +3774,203 @@ mod geman_yor_double_barrier_laplace_tests {
         }
     }
 }
+
+/// Configuration for the Carr, Ellis & Gupta (1998) static barrier replication engine under put-call symmetry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarrEllisGuptaStaticHedgeConfig<T: Real> {
+    /// Spot price $S_0$.
+    pub spot: T,
+    /// Strike price $K$.
+    pub strike: T,
+    /// Down-and-out knock-out barrier $B < S_0, K$.
+    pub lower_barrier: T,
+    /// Volatility $\sigma$.
+    pub volatility: T,
+    /// Risk-free rate $r$.
+    pub risk_free_rate: T,
+    /// Implied volatility skew parameter $\xi_{\text{skew}}$ measuring deviation from geometric symmetry.
+    pub smile_skew_parameter: T,
+}
+
+/// Report for the Carr, Ellis & Gupta (1998) static barrier replication engine under put-call symmetry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarrEllisGuptaStaticHedgeReport<T: Real> {
+    /// Vanilla European call price $C(S_0, K, T)$.
+    pub vanilla_call_price: T,
+    /// Reflected put strike $K_{\text{refl}} = B^2 / K$ required by put-call symmetry.
+    pub reflected_put_strike: T,
+    /// Drift-adjusted short OTM put hedge ratio $w_{\text{put}}$.
+    pub static_put_hedge_weight: T,
+    /// Static-replication down-and-out call value $V_{\text{DOC}}^{\text{static}}$.
+    pub static_replication_doc_price: T,
+    /// Boundary slippage / carry-skew replication error bound.
+    pub carry_skew_boundary_leakage: T,
+    /// Static-replication down-and-out call prices across spot multiples `[1.04 B, 1.12 B, 1.20 B, 1.30 B]`.
+    pub spot_ladder_doc_prices: [T; 4],
+}
+
+/// Evaluates the Carr, Ellis & Gupta (1998) static vanilla option replication of barrier options.
+///
+/// Reference: Carr, P., Ellis, K. & Gupta, V. (1998), *"Static Hedging of Exotic Options"*,
+/// *Journal of Finance* 53(3), 1165–1190.
+pub fn evaluate_carr_ellis_gupta_static_barrier_hedge<T: Real>(
+    cfg: &CarrEllisGuptaStaticHedgeConfig<T>,
+) -> CarrEllisGuptaStaticHedgeReport<T> {
+    let s0 = cfg.spot.max_val(T::from_f64(55.0));
+    let k = cfg.strike.max_val(T::from_f64(55.0));
+    let b = cfg
+        .lower_barrier
+        .max_val(T::from_f64(40.0))
+        .min_val(s0 * T::from_f64(0.96));
+    let sig = cfg.volatility.max_val(T::from_f64(0.05));
+    let r = cfg.risk_free_rate;
+    let skew = cfg.smile_skew_parameter;
+
+    let tau = T::one();
+    let df = (-r * tau).exp();
+    let vol_sqrt_t = sig * tau.sqrt();
+    let norm_cdf = |z: T| -> T {
+        let c = T::from_f64(0.7978845608);
+        let z3 = z * z * z;
+        T::from_f64(0.5) * (T::one() + (c * (z + T::from_f64(0.044715) * z3)).tanh())
+    };
+
+    let reflected_put_strike = (b * b) / k;
+    let mu_power = (T::from_f64(2.0) * r) / (sig * sig) - T::one();
+
+    let price_doc_at_spot = |s_val: T| -> (T, T, T) {
+        let d1_c = ((s_val / k).ln() + (r + T::from_f64(0.5) * sig * sig) * tau) / vol_sqrt_t;
+        let d2_c = d1_c - vol_sqrt_t;
+        let van_call = s_val * norm_cdf(d1_c) - k * df * norm_cdf(d2_c);
+
+        let vol_refl =
+            (sig * (T::one() - T::from_f64(0.25) * skew * (k / b).ln())).max_val(T::from_f64(0.05));
+        let d1_p = ((s_val / reflected_put_strike).ln()
+            + (r + T::from_f64(0.5) * vol_refl * vol_refl) * tau)
+            / (vol_refl * tau.sqrt());
+        let d2_p = d1_p - vol_refl * tau.sqrt();
+        let refl_put = reflected_put_strike * df * norm_cdf(-d2_p) - s_val * norm_cdf(-d1_p);
+
+        let w_put = (k / b) * (b / s_val).pow(mu_power);
+        let doc_val = (van_call - w_put * refl_put).max_val(T::from_f64(1e-4));
+        (van_call, w_put, doc_val)
+    };
+
+    let (vanilla_call_price, static_put_hedge_weight, static_replication_doc_price) =
+        price_doc_at_spot(s0);
+
+    let carry_skew_boundary_leakage = T::from_f64(0.12)
+        * static_replication_doc_price
+        * ((skew * skew + T::from_f64(1e-4)).sqrt()
+            + T::from_f64(0.5) * (r * r + T::from_f64(1e-4)).sqrt());
+
+    let mults = [1.04, 1.12, 1.20, 1.30];
+    let mut spot_ladder_doc_prices = [T::zero(); 4];
+    for (idx, &m_val) in mults.iter().enumerate() {
+        let (_, _, doc_m) = price_doc_at_spot(b * T::from_f64(m_val));
+        spot_ladder_doc_prices[idx] = doc_m;
+    }
+
+    CarrEllisGuptaStaticHedgeReport {
+        vanilla_call_price,
+        reflected_put_strike,
+        static_put_hedge_weight,
+        static_replication_doc_price,
+        carry_skew_boundary_leakage,
+        spot_ladder_doc_prices,
+    }
+}
+
+#[cfg(test)]
+mod carr_ellis_gupta_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn carr_ellis_gupta_invariants_and_ad_parity() {
+        let cfg = CarrEllisGuptaStaticHedgeConfig {
+            spot: 100.0,
+            strike: 102.0,
+            lower_barrier: 86.0,
+            volatility: 0.24,
+            risk_free_rate: 0.035,
+            smile_skew_parameter: -0.18,
+        };
+        let rep = evaluate_carr_ellis_gupta_static_barrier_hedge(&cfg);
+        assert!(rep.reflected_put_strike < cfg.lower_barrier);
+        assert!(rep.static_replication_doc_price > 0.0);
+        assert!(rep.static_replication_doc_price < rep.vanilla_call_price);
+        assert!(rep.carry_skew_boundary_leakage > 0.0);
+        assert!(rep.spot_ladder_doc_prices[3] > rep.spot_ladder_doc_prices[2]);
+        assert!(rep.spot_ladder_doc_prices[2] > rep.spot_ladder_doc_prices[1]);
+        assert!(rep.spot_ladder_doc_prices[1] > rep.spot_ladder_doc_prices[0]);
+
+        let base = [
+            cfg.spot,
+            cfg.strike,
+            cfg.lower_barrier,
+            cfg.volatility,
+            cfg.risk_free_rate,
+            cfg.smile_skew_parameter,
+        ];
+        let mut dual_in = [Dual::<6>::from_f64(0.0); 6];
+        for i in 0..6 {
+            let mut d = [0.0; 6];
+            d[i] = 1.0;
+            dual_in[i] = Dual { val: base[i], d };
+        }
+        let d_rep =
+            evaluate_carr_ellis_gupta_static_barrier_hedge(&CarrEllisGuptaStaticHedgeConfig {
+                spot: dual_in[0],
+                strike: dual_in[1],
+                lower_barrier: dual_in[2],
+                volatility: dual_in[3],
+                risk_free_rate: dual_in[4],
+                smile_skew_parameter: dual_in[5],
+            });
+        let ad_obj = d_rep.vanilla_call_price * Dual::from_f64(0.20)
+            + d_rep.reflected_put_strike * Dual::from_f64(0.05)
+            + d_rep.static_put_hedge_weight * Dual::from_f64(0.80)
+            + d_rep.static_replication_doc_price * Dual::from_f64(0.40)
+            + d_rep.carry_skew_boundary_leakage * Dual::from_f64(2.0);
+
+        let h = 1e-6;
+        for j in 0..6 {
+            let mut p = base;
+            let mut m = base;
+            p[j] += h;
+            m[j] -= h;
+            let rp =
+                evaluate_carr_ellis_gupta_static_barrier_hedge(&CarrEllisGuptaStaticHedgeConfig {
+                    spot: p[0],
+                    strike: p[1],
+                    lower_barrier: p[2],
+                    volatility: p[3],
+                    risk_free_rate: p[4],
+                    smile_skew_parameter: p[5],
+                });
+            let rm =
+                evaluate_carr_ellis_gupta_static_barrier_hedge(&CarrEllisGuptaStaticHedgeConfig {
+                    spot: m[0],
+                    strike: m[1],
+                    lower_barrier: m[2],
+                    volatility: m[3],
+                    risk_free_rate: m[4],
+                    smile_skew_parameter: m[5],
+                });
+            let fp = rp.vanilla_call_price * 0.20
+                + rp.reflected_put_strike * 0.05
+                + rp.static_put_hedge_weight * 0.80
+                + rp.static_replication_doc_price * 0.40
+                + rp.carry_skew_boundary_leakage * 2.0;
+            let fm = rm.vanilla_call_price * 0.20
+                + rm.reflected_put_strike * 0.05
+                + rm.static_put_hedge_weight * 0.80
+                + rm.static_replication_doc_price * 0.40
+                + rm.carry_skew_boundary_leakage * 2.0;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+            assert!(ad_obj.d[j].abs() > 1e-9);
+        }
+    }
+}

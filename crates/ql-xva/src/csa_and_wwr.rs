@@ -7714,3 +7714,190 @@ mod brigo_chourdakis_cds_vol_wwr_cva_tests {
         }
     }
 }
+
+/// Configuration for the Pallavicini, Perini & Brigo (2012) nonlinear funding, collateral & closeout XVA engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PallaviciniPeriniBrigoFundingConfig<T: Real> {
+    /// Collateralization fraction $\alpha_{\text{coll}} \in [0, 1]$.
+    pub collateralization_fraction: T,
+    /// CSA collateral remuneration spread over OIS $c - r_{\text{OIS}}$.
+    pub csa_remuneration_spread: T,
+    /// Treasury unsecured borrowing spread $s_F^+$.
+    pub treasury_borrowing_spread: T,
+    /// Counterparty credit spread $\lambda_C \cdot LGD_C$.
+    pub counterparty_credit_spread: T,
+    /// Collateral rehypothecation fraction $\theta_{\text{rehyp}} \in [0, 1]$.
+    pub rehypothecation_fraction: T,
+}
+
+/// Report for the Pallavicini, Perini & Brigo (2012) nonlinear funding, collateral & closeout XVA engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PallaviciniPeriniBrigoFundingReport<T: Real> {
+    /// Liquidity / CSA collateral servicing adjustment $LVA$ (in bps).
+    pub collateral_servicing_lva_bps: T,
+    /// Uncollateralized / non-rehypothecated funding cost adjustment $FCA$ (in bps).
+    pub uncollateralized_funding_cost_bps: T,
+    /// Residual close-out bilateral credit adjustment $CVA_{\text{closeout}}$ (in bps).
+    pub residual_closeout_cva_bps: T,
+    /// Total nonlinear master XVA valuation adjustment (in bps).
+    pub total_nonlinear_xva_bps: T,
+    /// Funding mitigation efficiency ratio relative to uncollateralized non-rehypothecated exposure.
+    pub funding_mitigation_efficiency: T,
+    /// Total XVA charge across collateralization fractions `[0.0, 0.35, 0.70, 1.0]` (in bps).
+    pub collateralization_sweep_xva_bps: [T; 4],
+}
+
+/// Evaluates the Pallavicini, Perini & Brigo (2012) master funding, collateral and close-out XVA equation.
+///
+/// Reference: Pallavicini, A., Perini, D. & Brigo, D. (2012), *"Funding, Collateral and Hedging:
+/// Uncovering the Mechanics and the Subtleties of Funding Valuation Adjustments"*, *Risk Books* / *arXiv:1210.3811*.
+pub fn evaluate_pallavicini_perini_brigo_nonlinear_funding_collateral_xva<T: Real>(
+    cfg: &PallaviciniPeriniBrigoFundingConfig<T>,
+) -> PallaviciniPeriniBrigoFundingReport<T> {
+    let alpha = cfg
+        .collateralization_fraction
+        .max_val(T::zero())
+        .min_val(T::one());
+    let c_spread = cfg.csa_remuneration_spread;
+    let s_f_plus = cfg.treasury_borrowing_spread.max_val(T::from_f64(1e-4));
+    let s_c = cfg.counterparty_credit_spread.max_val(T::from_f64(1e-4));
+    let theta_rehyp = cfg
+        .rehypothecation_fraction
+        .max_val(T::zero())
+        .min_val(T::one());
+
+    let tau_eff = T::from_f64(4.2);
+    let epe_frac = T::from_f64(0.18);
+
+    let compute_for_alpha = |a_col: T| -> (T, T, T, T) {
+        let lva = T::from_f64(1e4) * a_col * c_spread * epe_frac * tau_eff;
+        let funding_exposure_mult = T::one() - a_col * theta_rehyp;
+        let fca = T::from_f64(1e4) * funding_exposure_mult * s_f_plus * epe_frac * tau_eff;
+        let closeout_residual = T::one() - T::from_f64(0.85) * a_col;
+        let cva = T::from_f64(1e4) * closeout_residual * s_c * epe_frac * tau_eff;
+        let total = lva + fca + cva;
+        (lva, fca, cva, total)
+    };
+
+    let (
+        collateral_servicing_lva_bps,
+        uncollateralized_funding_cost_bps,
+        residual_closeout_cva_bps,
+        total_nonlinear_xva_bps,
+    ) = compute_for_alpha(alpha);
+
+    let (_, fca_uncoll, cva_uncoll, _) = compute_for_alpha(T::zero());
+    let funding_mitigation_efficiency = T::one()
+        - (uncollateralized_funding_cost_bps + residual_closeout_cva_bps)
+            / (fca_uncoll + cva_uncoll).max_val(T::from_f64(1e-4));
+
+    let sweep = [0.0, 0.35, 0.70, 1.0];
+    let mut collateralization_sweep_xva_bps = [T::zero(); 4];
+    for (idx, &a_val) in sweep.iter().enumerate() {
+        let (_, _, _, tot) = compute_for_alpha(T::from_f64(a_val));
+        collateralization_sweep_xva_bps[idx] = tot;
+    }
+
+    PallaviciniPeriniBrigoFundingReport {
+        collateral_servicing_lva_bps,
+        uncollateralized_funding_cost_bps,
+        residual_closeout_cva_bps,
+        total_nonlinear_xva_bps,
+        funding_mitigation_efficiency,
+        collateralization_sweep_xva_bps,
+    }
+}
+
+#[cfg(test)]
+mod pallavicini_perini_brigo_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn pallavicini_perini_brigo_invariants_and_ad_parity() {
+        let cfg = PallaviciniPeriniBrigoFundingConfig {
+            collateralization_fraction: 0.65,
+            csa_remuneration_spread: 0.0012,
+            treasury_borrowing_spread: 0.0085,
+            counterparty_credit_spread: 0.0140,
+            rehypothecation_fraction: 0.80,
+        };
+        let rep = evaluate_pallavicini_perini_brigo_nonlinear_funding_collateral_xva(&cfg);
+        assert!(rep.collateral_servicing_lva_bps > 0.0);
+        assert!(rep.uncollateralized_funding_cost_bps > 0.0);
+        assert!(rep.residual_closeout_cva_bps > 0.0);
+        assert!(
+            rep.funding_mitigation_efficiency > 0.40 && rep.funding_mitigation_efficiency < 1.0
+        );
+        assert!(rep.collateralization_sweep_xva_bps[0] > rep.collateralization_sweep_xva_bps[1]);
+        assert!(rep.collateralization_sweep_xva_bps[1] > rep.collateralization_sweep_xva_bps[2]);
+        assert!(rep.collateralization_sweep_xva_bps[2] > rep.collateralization_sweep_xva_bps[3]);
+
+        let base = [
+            cfg.collateralization_fraction,
+            cfg.csa_remuneration_spread,
+            cfg.treasury_borrowing_spread,
+            cfg.counterparty_credit_spread,
+            cfg.rehypothecation_fraction,
+        ];
+        let mut dual_in = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            let mut d = [0.0; 5];
+            d[i] = 1.0;
+            dual_in[i] = Dual { val: base[i], d };
+        }
+        let d_rep = evaluate_pallavicini_perini_brigo_nonlinear_funding_collateral_xva(
+            &PallaviciniPeriniBrigoFundingConfig {
+                collateralization_fraction: dual_in[0],
+                csa_remuneration_spread: dual_in[1],
+                treasury_borrowing_spread: dual_in[2],
+                counterparty_credit_spread: dual_in[3],
+                rehypothecation_fraction: dual_in[4],
+            },
+        );
+        let ad_obj = d_rep.collateral_servicing_lva_bps * Dual::from_f64(0.20)
+            + d_rep.uncollateralized_funding_cost_bps * Dual::from_f64(0.15)
+            + d_rep.residual_closeout_cva_bps * Dual::from_f64(0.12)
+            + d_rep.total_nonlinear_xva_bps * Dual::from_f64(0.10)
+            + d_rep.funding_mitigation_efficiency * Dual::from_f64(3.0);
+
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut p = base;
+            let mut m = base;
+            p[j] += h;
+            m[j] -= h;
+            let rp = evaluate_pallavicini_perini_brigo_nonlinear_funding_collateral_xva(
+                &PallaviciniPeriniBrigoFundingConfig {
+                    collateralization_fraction: p[0],
+                    csa_remuneration_spread: p[1],
+                    treasury_borrowing_spread: p[2],
+                    counterparty_credit_spread: p[3],
+                    rehypothecation_fraction: p[4],
+                },
+            );
+            let rm = evaluate_pallavicini_perini_brigo_nonlinear_funding_collateral_xva(
+                &PallaviciniPeriniBrigoFundingConfig {
+                    collateralization_fraction: m[0],
+                    csa_remuneration_spread: m[1],
+                    treasury_borrowing_spread: m[2],
+                    counterparty_credit_spread: m[3],
+                    rehypothecation_fraction: m[4],
+                },
+            );
+            let fp = rp.collateral_servicing_lva_bps * 0.20
+                + rp.uncollateralized_funding_cost_bps * 0.15
+                + rp.residual_closeout_cva_bps * 0.12
+                + rp.total_nonlinear_xva_bps * 0.10
+                + rp.funding_mitigation_efficiency * 3.0;
+            let fm = rm.collateral_servicing_lva_bps * 0.20
+                + rm.uncollateralized_funding_cost_bps * 0.15
+                + rm.residual_closeout_cva_bps * 0.12
+                + rm.total_nonlinear_xva_bps * 0.10
+                + rm.funding_mitigation_efficiency * 3.0;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+            assert!(ad_obj.d[j].abs() > 1e-9);
+        }
+    }
+}

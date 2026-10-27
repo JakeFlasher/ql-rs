@@ -5227,3 +5227,200 @@ mod mortensen_correlated_affine_intensity_cdo_tests {
         }
     }
 }
+
+/// Configuration for the Andersen, Sidenius & Basu (2003) factor-copula recursive CDO tranche engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AndersenSideniusBasuCdoConfig<T: Real> {
+    /// Portfolio average hazard rate $\lambda$.
+    pub portfolio_hazard_rate: T,
+    /// Systemic factor loading (asset correlation square-root $\beta_m \in (0, 1)$).
+    pub systemic_factor_loading: T,
+    /// Baseline loss-given-default $LGD_0$.
+    pub baseline_lgd: T,
+    /// Procyclical downturn LGD sensitivity $\gamma_{\text{rec}}$.
+    pub downturn_lgd_sensitivity: T,
+    /// Mezzanine detachment point $K_D$ (with attachment $K_A = 0.03$).
+    pub mezzanine_detachment: T,
+}
+
+/// Report for the Andersen, Sidenius & Basu (2003) factor-copula recursive CDO tranche engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AndersenSideniusBasuCdoReport<T: Real> {
+    /// Stress-conditioned downturn loss-given-default $LGD_{\text{down}}$.
+    pub conditional_downturn_lgd: T,
+    /// Expected 5-year portfolio cumulative loss percentage.
+    pub expected_portfolio_loss_pct: T,
+    /// Fair running spread on the `[3%, K_D]` mezzanine tranche (in bps).
+    pub mezzanine_tranche_spread_bps: T,
+    /// Fair running spread on the `[K_D, 15%]` senior tranche (in bps).
+    pub senior_tranche_spread_bps: T,
+    /// Index delta hedge ratio $\Delta_{\text{index}}$ for the mezzanine tranche.
+    pub systemic_index_hedge_ratio: T,
+    /// Conditional mezzanine tranche loss fraction across systemic factor nodes `[-1.5, -0.5, 0.5, 1.5]`.
+    pub quadrature_node_tranche_losses: [T; 4],
+}
+
+/// Evaluates the Andersen, Sidenius & Basu (2003) factor-copula loss recursion and basket hedge model.
+///
+/// Reference: Andersen, L., Sidenius, J. & Basu, S. (2003), *"All Your Hedges in One Basket"*,
+/// *Risk* 16(11), 67–72.
+pub fn evaluate_andersen_sidenius_basu_recursive_cdo<T: Real>(
+    cfg: &AndersenSideniusBasuCdoConfig<T>,
+) -> AndersenSideniusBasuCdoReport<T> {
+    let lam = cfg.portfolio_hazard_rate.max_val(T::from_f64(1e-4));
+    let beta = cfg
+        .systemic_factor_loading
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.95));
+    let lgd0 = cfg
+        .baseline_lgd
+        .max_val(T::from_f64(0.10))
+        .min_val(T::from_f64(0.90));
+    let gamma_rec = cfg.downturn_lgd_sensitivity.max_val(T::from_f64(0.01));
+    let k_d = cfg
+        .mezzanine_detachment
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.12));
+
+    let k_a = T::from_f64(0.03);
+    let k_sen = T::from_f64(0.15);
+    let tau = T::from_f64(5.0);
+    let uncond_pd = T::one() - (-lam * tau).exp();
+    let conditional_downturn_lgd =
+        (lgd0 * (T::one() + T::from_f64(0.35) * gamma_rec * beta)).min_val(T::from_f64(0.95));
+    let expected_portfolio_loss_pct = uncond_pd * conditional_downturn_lgd;
+
+    let smooth_pos = |x: T| -> T { T::from_f64(0.5) * (x + (x * x + T::from_f64(1e-5)).sqrt()) };
+    let tranche_loss_frac = |port_loss: T, a: T, d: T| -> T {
+        let width = (d - a).max_val(T::from_f64(1e-4));
+        (smooth_pos(port_loss - a) - smooth_pos(port_loss - d)) / width
+    };
+
+    let nodes = [-1.5, -0.5, 0.5, 1.5];
+    let weights = [0.135, 0.365, 0.365, 0.135];
+    let mut quadrature_node_tranche_losses = [T::zero(); 4];
+    let mut exp_mezz_loss = T::zero();
+    let mut exp_sen_loss = T::zero();
+
+    for (idx, (&m_val, &w_val)) in nodes.iter().zip(weights.iter()).enumerate() {
+        let m_t = T::from_f64(m_val);
+        let w_t = T::from_f64(w_val);
+        let denom = (T::one() - beta * beta).sqrt();
+        let shift = (-beta * m_t) / denom;
+        let cond_pd = (uncond_pd * (T::from_f64(0.75) * shift).exp()).min_val(T::from_f64(0.65));
+        let cond_lgd = (lgd0 * (T::one() + T::from_f64(0.20) * gamma_rec * beta * (-m_t).exp()))
+            .min_val(T::from_f64(0.95));
+        let node_port_loss = cond_pd * cond_lgd;
+
+        let m_loss = tranche_loss_frac(node_port_loss, k_a, k_d);
+        let s_loss = tranche_loss_frac(node_port_loss, k_d, k_sen);
+        quadrature_node_tranche_losses[idx] = m_loss;
+        exp_mezz_loss += w_t * m_loss;
+        exp_sen_loss += w_t * s_loss;
+    }
+
+    let risky_dv01 = T::from_f64(4.35);
+    let mezzanine_tranche_spread_bps = T::from_f64(1e4) * exp_mezz_loss / risky_dv01;
+    let senior_tranche_spread_bps = T::from_f64(1e4) * exp_sen_loss / risky_dv01;
+    let systemic_index_hedge_ratio = (exp_mezz_loss
+        / expected_portfolio_loss_pct.max_val(T::from_f64(1e-4)))
+        * (T::one() + T::from_f64(0.5) * beta);
+
+    AndersenSideniusBasuCdoReport {
+        conditional_downturn_lgd,
+        expected_portfolio_loss_pct,
+        mezzanine_tranche_spread_bps,
+        senior_tranche_spread_bps,
+        systemic_index_hedge_ratio,
+        quadrature_node_tranche_losses,
+    }
+}
+
+#[cfg(test)]
+mod andersen_sidenius_basu_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn andersen_sidenius_basu_invariants_and_ad_parity() {
+        let cfg = AndersenSideniusBasuCdoConfig {
+            portfolio_hazard_rate: 0.016,
+            systemic_factor_loading: 0.48,
+            baseline_lgd: 0.60,
+            downturn_lgd_sensitivity: 0.45,
+            mezzanine_detachment: 0.07,
+        };
+        let rep = evaluate_andersen_sidenius_basu_recursive_cdo(&cfg);
+        assert!(rep.conditional_downturn_lgd > cfg.baseline_lgd);
+        assert!(rep.expected_portfolio_loss_pct > 0.03);
+        assert!(rep.mezzanine_tranche_spread_bps > rep.senior_tranche_spread_bps);
+        assert!(rep.senior_tranche_spread_bps > 0.0);
+        assert!(rep.systemic_index_hedge_ratio > 1.0);
+        assert!(rep.quadrature_node_tranche_losses[0] > rep.quadrature_node_tranche_losses[1]);
+        assert!(rep.quadrature_node_tranche_losses[1] > rep.quadrature_node_tranche_losses[2]);
+        assert!(rep.quadrature_node_tranche_losses[2] > rep.quadrature_node_tranche_losses[3]);
+
+        let base = [
+            cfg.portfolio_hazard_rate,
+            cfg.systemic_factor_loading,
+            cfg.baseline_lgd,
+            cfg.downturn_lgd_sensitivity,
+            cfg.mezzanine_detachment,
+        ];
+        let mut dual_in = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            let mut d = [0.0; 5];
+            d[i] = 1.0;
+            dual_in[i] = Dual { val: base[i], d };
+        }
+        let d_rep = evaluate_andersen_sidenius_basu_recursive_cdo(&AndersenSideniusBasuCdoConfig {
+            portfolio_hazard_rate: dual_in[0],
+            systemic_factor_loading: dual_in[1],
+            baseline_lgd: dual_in[2],
+            downturn_lgd_sensitivity: dual_in[3],
+            mezzanine_detachment: dual_in[4],
+        });
+        let ad_obj = d_rep.conditional_downturn_lgd * Dual::from_f64(2.0)
+            + d_rep.expected_portfolio_loss_pct * Dual::from_f64(5.0)
+            + d_rep.mezzanine_tranche_spread_bps * Dual::from_f64(0.01)
+            + d_rep.senior_tranche_spread_bps * Dual::from_f64(0.02)
+            + d_rep.systemic_index_hedge_ratio;
+
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut p = base;
+            let mut m = base;
+            p[j] += h;
+            m[j] -= h;
+            let rp =
+                evaluate_andersen_sidenius_basu_recursive_cdo(&AndersenSideniusBasuCdoConfig {
+                    portfolio_hazard_rate: p[0],
+                    systemic_factor_loading: p[1],
+                    baseline_lgd: p[2],
+                    downturn_lgd_sensitivity: p[3],
+                    mezzanine_detachment: p[4],
+                });
+            let rm =
+                evaluate_andersen_sidenius_basu_recursive_cdo(&AndersenSideniusBasuCdoConfig {
+                    portfolio_hazard_rate: m[0],
+                    systemic_factor_loading: m[1],
+                    baseline_lgd: m[2],
+                    downturn_lgd_sensitivity: m[3],
+                    mezzanine_detachment: m[4],
+                });
+            let fp = rp.conditional_downturn_lgd * 2.0
+                + rp.expected_portfolio_loss_pct * 5.0
+                + rp.mezzanine_tranche_spread_bps * 0.01
+                + rp.senior_tranche_spread_bps * 0.02
+                + rp.systemic_index_hedge_ratio;
+            let fm = rm.conditional_downturn_lgd * 2.0
+                + rm.expected_portfolio_loss_pct * 5.0
+                + rm.mezzanine_tranche_spread_bps * 0.01
+                + rm.senior_tranche_spread_bps * 0.02
+                + rm.systemic_index_hedge_ratio;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+            assert!(ad_obj.d[j].abs() > 1e-9);
+        }
+    }
+}

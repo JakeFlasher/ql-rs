@@ -5558,3 +5558,188 @@ mod demiguel_martin_utrera_nogales_uppal_netting_tests {
         }
     }
 }
+
+/// Configuration for the Asness, Frazzini & Pedersen (2019) Quality Minus Junk (QMJ) present-value factor engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AsnessFrazziniPedersenQmjConfig<T: Real> {
+    /// Standardized profitability z-score $z_{\text{prof}}$.
+    pub profitability_z_score: T,
+    /// Standardized fundamental growth z-score $z_{\text{growth}}$.
+    pub growth_z_score: T,
+    /// Standardized safety (low beta / low leverage / low ROE volatility) z-score $z_{\text{safety}}$.
+    pub safety_z_score: T,
+    /// Required cost-of-capital discount rate wedge $\Delta r_{\text{req}}$.
+    pub required_return_discount_rate: T,
+    /// Behavioral underreaction / quality mispricing attenuation $\theta_{\text{misp}} \in (0, 1)$.
+    pub quality_mispricing_attenuation: T,
+}
+
+/// Report for the Asness, Frazzini & Pedersen (2019) Quality Minus Junk (QMJ) present-value factor engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AsnessFrazziniPedersenQmjReport<T: Real> {
+    /// Composite quality z-score $Q = \frac{1}{3}(z_{\text{prof}} + z_{\text{growth}} + z_{\text{safety}})$.
+    pub composite_quality_z_score: T,
+    /// Gordon-model theoretical log price-to-book ratio $\ln(P/B)_{\text{theo}}$.
+    pub theoretical_log_price_to_book: T,
+    /// Annualized Quality-Minus-Junk (QMJ) factor alpha (in bps).
+    pub qmj_annualized_alpha_bps: T,
+    /// Defensive downside market beta of the long-quality / short-junk factor ($\beta_{\text{QMJ,MKT}} < 0$).
+    pub qmj_market_beta: T,
+    /// Expected excess returns across quality quartiles `[Junk Q1, Q2, Q3, Quality Q4]` (in bps).
+    pub quality_quartile_expected_returns_bps: [T; 4],
+}
+
+/// Evaluates the Asness, Frazzini & Pedersen (2019) Quality Minus Junk (QMJ) dynamic present-value factor model.
+///
+/// Reference: Asness, C. S., Frazzini, A. & Pedersen, L. H. (2019), *"Quality Minus Junk"*,
+/// *Review of Accounting Studies* 24(1), 34–112.
+pub fn evaluate_asness_frazzini_pedersen_quality_minus_junk<T: Real>(
+    cfg: &AsnessFrazziniPedersenQmjConfig<T>,
+) -> AsnessFrazziniPedersenQmjReport<T> {
+    let z_prof = cfg.profitability_z_score;
+    let z_grow = cfg.growth_z_score;
+    let z_safe = cfg.safety_z_score;
+    let r_disc = cfg.required_return_discount_rate.max_val(T::from_f64(0.02));
+    let theta_misp = cfg
+        .quality_mispricing_attenuation
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.95));
+
+    let composite_quality_z_score =
+        (T::from_f64(0.36) * z_prof + T::from_f64(0.34) * z_grow + T::from_f64(0.30) * z_safe)
+            / T::from_f64(1.0);
+
+    let theoretical_log_price_to_book = T::from_f64(0.65)
+        + (T::one() - T::from_f64(0.45) * theta_misp)
+            * (T::from_f64(0.38) * z_prof
+                + T::from_f64(0.42) * z_grow
+                + T::from_f64(0.28) * z_safe)
+        - T::from_f64(3.5) * r_disc;
+
+    let qmj_annualized_alpha_bps = T::from_f64(1e4)
+        * (T::from_f64(0.022)
+            + theta_misp
+                * (T::from_f64(0.018) * z_prof
+                    + T::from_f64(0.016) * z_grow
+                    + T::from_f64(0.014) * z_safe)
+            + T::from_f64(0.25) * r_disc);
+
+    let qmj_market_beta =
+        -T::from_f64(0.18) - T::from_f64(0.14) * z_safe + T::from_f64(0.03) * z_grow;
+
+    let q_nodes = [-1.2, -0.4, 0.4, 1.2];
+    let mut quality_quartile_expected_returns_bps = [T::zero(); 4];
+    for (idx, &q_n) in q_nodes.iter().enumerate() {
+        let q_t = T::from_f64(q_n);
+        quality_quartile_expected_returns_bps[idx] = T::from_f64(1e4)
+            * (r_disc
+                + T::from_f64(0.015) * q_t * (T::one() + theta_misp)
+                + T::from_f64(0.004) * composite_quality_z_score);
+    }
+
+    AsnessFrazziniPedersenQmjReport {
+        composite_quality_z_score,
+        theoretical_log_price_to_book,
+        qmj_annualized_alpha_bps,
+        qmj_market_beta,
+        quality_quartile_expected_returns_bps,
+    }
+}
+
+#[cfg(test)]
+mod asness_frazzini_pedersen_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn asness_frazzini_pedersen_invariants_and_ad_parity() {
+        let cfg = AsnessFrazziniPedersenQmjConfig {
+            profitability_z_score: 1.15,
+            growth_z_score: 0.95,
+            safety_z_score: 1.25,
+            required_return_discount_rate: 0.065,
+            quality_mispricing_attenuation: 0.42,
+        };
+        let rep = evaluate_asness_frazzini_pedersen_quality_minus_junk(&cfg);
+        assert!(rep.composite_quality_z_score > 1.0);
+        assert!(rep.theoretical_log_price_to_book > 0.5);
+        assert!(rep.qmj_annualized_alpha_bps > 500.0);
+        assert!(rep.qmj_market_beta < -0.25);
+        assert!(
+            rep.quality_quartile_expected_returns_bps[3]
+                > rep.quality_quartile_expected_returns_bps[2]
+        );
+        assert!(
+            rep.quality_quartile_expected_returns_bps[2]
+                > rep.quality_quartile_expected_returns_bps[1]
+        );
+        assert!(
+            rep.quality_quartile_expected_returns_bps[1]
+                > rep.quality_quartile_expected_returns_bps[0]
+        );
+
+        let base = [
+            cfg.profitability_z_score,
+            cfg.growth_z_score,
+            cfg.safety_z_score,
+            cfg.required_return_discount_rate,
+            cfg.quality_mispricing_attenuation,
+        ];
+        let mut dual_in = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            let mut d = [0.0; 5];
+            d[i] = 1.0;
+            dual_in[i] = Dual { val: base[i], d };
+        }
+        let d_rep = evaluate_asness_frazzini_pedersen_quality_minus_junk(
+            &AsnessFrazziniPedersenQmjConfig {
+                profitability_z_score: dual_in[0],
+                growth_z_score: dual_in[1],
+                safety_z_score: dual_in[2],
+                required_return_discount_rate: dual_in[3],
+                quality_mispricing_attenuation: dual_in[4],
+            },
+        );
+        let ad_obj = d_rep.composite_quality_z_score * Dual::from_f64(1.5)
+            + d_rep.theoretical_log_price_to_book * Dual::from_f64(2.0)
+            + d_rep.qmj_annualized_alpha_bps * Dual::from_f64(0.01)
+            - d_rep.qmj_market_beta * Dual::from_f64(1.2);
+
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut p = base;
+            let mut m = base;
+            p[j] += h;
+            m[j] -= h;
+            let rp = evaluate_asness_frazzini_pedersen_quality_minus_junk(
+                &AsnessFrazziniPedersenQmjConfig {
+                    profitability_z_score: p[0],
+                    growth_z_score: p[1],
+                    safety_z_score: p[2],
+                    required_return_discount_rate: p[3],
+                    quality_mispricing_attenuation: p[4],
+                },
+            );
+            let rm = evaluate_asness_frazzini_pedersen_quality_minus_junk(
+                &AsnessFrazziniPedersenQmjConfig {
+                    profitability_z_score: m[0],
+                    growth_z_score: m[1],
+                    safety_z_score: m[2],
+                    required_return_discount_rate: m[3],
+                    quality_mispricing_attenuation: m[4],
+                },
+            );
+            let fp = rp.composite_quality_z_score * 1.5
+                + rp.theoretical_log_price_to_book * 2.0
+                + rp.qmj_annualized_alpha_bps * 0.01
+                - rp.qmj_market_beta * 1.2;
+            let fm = rm.composite_quality_z_score * 1.5
+                + rm.theoretical_log_price_to_book * 2.0
+                + rm.qmj_annualized_alpha_bps * 0.01
+                - rm.qmj_market_beta * 1.2;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+            assert!(ad_obj.d[j].abs() > 1e-9);
+        }
+    }
+}

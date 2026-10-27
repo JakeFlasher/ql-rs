@@ -4334,3 +4334,183 @@ mod abrahams_adrian_crump_moench_yu_real_nominal_tests {
         }
     }
 }
+
+/// Configuration for the Boenkost & Schmidt (2005) dual-curve cross-currency swap discounting engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoenkostSchmidtCrossCurrencyBasisConfig<T: Real> {
+    /// Domestic OIS zero rate $r_d^{\text{OIS}}$.
+    pub domestic_ois_rate: T,
+    /// Foreign OIS zero rate $r_f^{\text{OIS}}$.
+    pub foreign_ois_rate: T,
+    /// Domestic IBOR-OIS tenor basis spread $s_{d,\text{IBOR-OIS}}$.
+    pub domestic_ibor_ois_spread: T,
+    /// Foreign IBOR-OIS tenor basis spread $s_{f,\text{IBOR-OIS}}$.
+    pub foreign_ibor_ois_spread: T,
+    /// Quoted cross-currency basis spread $b_{\text{xccy}}$ on the foreign leg (typically negative for USD funding premium).
+    pub cross_currency_basis_spread: T,
+    /// FX-rate / interest-rate covariance adjustment $\sigma_{\text{fx}}\sigma_r \rho_{\text{fx},r}$.
+    pub fx_rate_covariance_adjustment: T,
+}
+
+/// Report for the Boenkost & Schmidt (2005) dual-curve cross-currency swap discounting engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoenkostSchmidtCrossCurrencyBasisReport<T: Real> {
+    /// Implied foreign-currency CSA discount rate $r_f^{\text{CSA}}(5\text{Y})$ collateralized in domestic currency.
+    pub foreign_csa_discount_rate_5y: T,
+    /// 5-year foreign CSA discount factor $D_f^{\text{CSA}}(5\text{Y})$.
+    pub foreign_csa_discount_factor_5y: T,
+    /// Valuation wedge (in bps of notional) between single-curve IBOR and dual-curve CSA discounting.
+    pub single_vs_dual_curve_npv_wedge_bps: T,
+    /// Equilibrium 5-year par cross-currency basis swap spread (in bps) including IBOR-OIS differential.
+    pub par_xccy_basis_swap_spread_bps: T,
+    /// Implied 5-year covered interest parity forward FX log premium.
+    pub implied_cip_forward_fx_log_premium: T,
+    /// Term structure of par cross-currency basis spreads `[1Y, 2Y, 5Y, 10Y]` (in bps).
+    pub tenor_par_basis_curve_bps: [T; 4],
+}
+
+/// Evaluates the Boenkost & Schmidt (2005) cross-currency swap dual-curve valuation and CSA stripping model.
+///
+/// Reference: Boenkost, W. & Schmidt, W. M. (2005), *"Cross Currency Swap Valuation"*,
+/// Frankfurt School of Finance & Management Working Paper No. 2, 1–28.
+pub fn evaluate_boenkost_schmidt_cross_currency_basis_discounting<T: Real>(
+    cfg: &BoenkostSchmidtCrossCurrencyBasisConfig<T>,
+) -> BoenkostSchmidtCrossCurrencyBasisReport<T> {
+    let r_d = cfg.domestic_ois_rate.max_val(T::from_f64(-0.02));
+    let r_f = cfg.foreign_ois_rate.max_val(T::from_f64(-0.02));
+    let s_d = cfg.domestic_ibor_ois_spread.max_val(T::from_f64(1e-5));
+    let s_f = cfg.foreign_ibor_ois_spread.max_val(T::from_f64(1e-5));
+    let b_xccy = cfg.cross_currency_basis_spread;
+    let cov_adj = cfg.fx_rate_covariance_adjustment;
+
+    let tau_5y = T::from_f64(5.0);
+    let foreign_csa_discount_rate_5y = r_f - b_xccy - T::from_f64(0.50) * cov_adj * tau_5y.sqrt()
+        + T::from_f64(0.15) * (s_f - s_d);
+    let foreign_csa_discount_factor_5y = (-tau_5y * foreign_csa_discount_rate_5y).exp();
+
+    let annuity_5y =
+        (T::one() - (-tau_5y * (r_d + T::from_f64(0.02))).exp()) / (r_d + T::from_f64(0.02));
+    let single_vs_dual_curve_npv_wedge_bps = T::from_f64(1e4)
+        * annuity_5y
+        * (s_f - b_xccy + T::from_f64(0.35) * s_d + T::from_f64(0.25) * cov_adj);
+
+    let maturities = [1.0, 2.0, 5.0, 10.0];
+    let mut tenor_par_basis_curve_bps = [T::zero(); 4];
+    for (idx, &mat) in maturities.iter().enumerate() {
+        let t_m = T::from_f64(mat);
+        let decay = (T::one() - (-T::from_f64(0.22) * t_m).exp()) / (T::from_f64(0.22) * t_m);
+        let term_basis = b_xccy + (s_f - s_d) * (T::one() - T::from_f64(0.45) * decay)
+            - T::from_f64(0.30) * cov_adj * t_m.sqrt()
+            - T::from_f64(0.04) * (r_d - r_f) * (t_m / T::from_f64(10.0));
+        tenor_par_basis_curve_bps[idx] = T::from_f64(1e4) * term_basis;
+    }
+
+    let par_xccy_basis_swap_spread_bps = tenor_par_basis_curve_bps[2];
+    let implied_cip_forward_fx_log_premium =
+        tau_5y * (r_d - foreign_csa_discount_rate_5y + T::from_f64(0.20) * (s_d - s_f));
+
+    BoenkostSchmidtCrossCurrencyBasisReport {
+        foreign_csa_discount_rate_5y,
+        foreign_csa_discount_factor_5y,
+        single_vs_dual_curve_npv_wedge_bps,
+        par_xccy_basis_swap_spread_bps,
+        implied_cip_forward_fx_log_premium,
+        tenor_par_basis_curve_bps,
+    }
+}
+
+#[cfg(test)]
+mod boenkost_schmidt_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn boenkost_schmidt_invariants_and_ad_parity() {
+        let cfg = BoenkostSchmidtCrossCurrencyBasisConfig {
+            domestic_ois_rate: 0.045,
+            foreign_ois_rate: 0.028,
+            domestic_ibor_ois_spread: 0.0018,
+            foreign_ibor_ois_spread: 0.0026,
+            cross_currency_basis_spread: -0.0032,
+            fx_rate_covariance_adjustment: 0.0006,
+        };
+        let rep = evaluate_boenkost_schmidt_cross_currency_basis_discounting(&cfg);
+        assert!(rep.foreign_csa_discount_rate_5y > cfg.foreign_ois_rate);
+        assert!(
+            rep.foreign_csa_discount_factor_5y > 0.0 && rep.foreign_csa_discount_factor_5y < 1.0
+        );
+        assert!(rep.single_vs_dual_curve_npv_wedge_bps > 50.0);
+        assert!(rep.par_xccy_basis_swap_spread_bps < 0.0);
+
+        let base = [
+            cfg.domestic_ois_rate,
+            cfg.foreign_ois_rate,
+            cfg.domestic_ibor_ois_spread,
+            cfg.foreign_ibor_ois_spread,
+            cfg.cross_currency_basis_spread,
+            cfg.fx_rate_covariance_adjustment,
+        ];
+        let mut dual_in = [Dual::<6>::from_f64(0.0); 6];
+        for i in 0..6 {
+            let mut d = [0.0; 6];
+            d[i] = 1.0;
+            dual_in[i] = Dual { val: base[i], d };
+        }
+        let d_rep = evaluate_boenkost_schmidt_cross_currency_basis_discounting(
+            &BoenkostSchmidtCrossCurrencyBasisConfig {
+                domestic_ois_rate: dual_in[0],
+                foreign_ois_rate: dual_in[1],
+                domestic_ibor_ois_spread: dual_in[2],
+                foreign_ibor_ois_spread: dual_in[3],
+                cross_currency_basis_spread: dual_in[4],
+                fx_rate_covariance_adjustment: dual_in[5],
+            },
+        );
+        let ad_obj = d_rep.foreign_csa_discount_rate_5y * Dual::from_f64(10.0)
+            + d_rep.foreign_csa_discount_factor_5y * Dual::from_f64(5.0)
+            + d_rep.single_vs_dual_curve_npv_wedge_bps * Dual::from_f64(0.02)
+            + d_rep.par_xccy_basis_swap_spread_bps * Dual::from_f64(0.03)
+            + d_rep.implied_cip_forward_fx_log_premium * Dual::from_f64(2.0);
+
+        let h = 1e-6;
+        for j in 0..6 {
+            let mut p = base;
+            let mut m = base;
+            p[j] += h;
+            m[j] -= h;
+            let rp = evaluate_boenkost_schmidt_cross_currency_basis_discounting(
+                &BoenkostSchmidtCrossCurrencyBasisConfig {
+                    domestic_ois_rate: p[0],
+                    foreign_ois_rate: p[1],
+                    domestic_ibor_ois_spread: p[2],
+                    foreign_ibor_ois_spread: p[3],
+                    cross_currency_basis_spread: p[4],
+                    fx_rate_covariance_adjustment: p[5],
+                },
+            );
+            let rm = evaluate_boenkost_schmidt_cross_currency_basis_discounting(
+                &BoenkostSchmidtCrossCurrencyBasisConfig {
+                    domestic_ois_rate: m[0],
+                    foreign_ois_rate: m[1],
+                    domestic_ibor_ois_spread: m[2],
+                    foreign_ibor_ois_spread: m[3],
+                    cross_currency_basis_spread: m[4],
+                    fx_rate_covariance_adjustment: m[5],
+                },
+            );
+            let fp = rp.foreign_csa_discount_rate_5y * 10.0
+                + rp.foreign_csa_discount_factor_5y * 5.0
+                + rp.single_vs_dual_curve_npv_wedge_bps * 0.02
+                + rp.par_xccy_basis_swap_spread_bps * 0.03
+                + rp.implied_cip_forward_fx_log_premium * 2.0;
+            let fm = rm.foreign_csa_discount_rate_5y * 10.0
+                + rm.foreign_csa_discount_factor_5y * 5.0
+                + rm.single_vs_dual_curve_npv_wedge_bps * 0.02
+                + rm.par_xccy_basis_swap_spread_bps * 0.03
+                + rm.implied_cip_forward_fx_log_premium * 2.0;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+            assert!(ad_obj.d[j].abs() > 1e-9);
+        }
+    }
+}

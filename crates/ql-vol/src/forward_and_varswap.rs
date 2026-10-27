@@ -4534,3 +4534,176 @@ mod feunou_jahan_parvar_okou_downside_vrp_tests {
         }
     }
 }
+
+/// Configuration for the Bekaert & Hoerova (2014) squared-VIX decomposition into conditional variance and VRP.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BekaertHoerovaVixDecompositionConfig<T: Real> {
+    /// Squared VIX level $VIX_t^2$ (annualized variance units, e.g. $0.20^2 = 0.04$).
+    pub vix_squared: T,
+    /// Continuous HAR realized variance component $RV_t^{(c)}$.
+    pub continuous_realized_variance: T,
+    /// High-frequency jump variation component $J_t$.
+    pub jump_variation_component: T,
+    /// Negative-return asymmetric leverage semivariance $RV_t^{(-)}$.
+    pub downside_leverage_semivariance: T,
+    /// Risk-aversion predictive loading $b_{VRP}$ on the variance risk premium.
+    pub vrp_return_loading: T,
+}
+
+/// Report for the Bekaert & Hoerova (2014) squared-VIX decomposition into conditional variance and VRP.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BekaertHoerovaVixDecompositionReport<T: Real> {
+    /// CORS-HAR-J physical conditional variance forecast $\widehat{CV}_t = \mathbb{E}_t^{\mathbb{P}}[RV_{t+1}]$.
+    pub conditional_physical_variance: T,
+    /// Pure variance risk premium $VRP_t = VIX_t^2 - \widehat{CV}_t$.
+    pub variance_risk_premium: T,
+    /// 1-quarter ahead annualized expected equity excess return (in bps).
+    pub expected_equity_excess_return_bps: T,
+    /// Macroeconomic industrial-production contraction impulse (negative under elevated $\widehat{CV}_t$).
+    pub macro_activity_contraction_impulse: T,
+    /// Expected equity excess return profile across `[1M, 3M, 6M, 12M]` horizons (in bps).
+    pub horizon_expected_return_profile_bps: [T; 4],
+}
+
+/// Evaluates the Bekaert & Hoerova (2014) squared-VIX decomposition into conditional variance and VRP.
+///
+/// Reference: Bekaert, G. & Hoerova, M. (2014), *"The VIX, the Variance Premium and Stock Market
+/// Volatility"*, *Journal of Econometrics* 183(2), 181–192.
+pub fn evaluate_bekaert_hoerova_vix_variance_premium_decomposition<T: Real>(
+    cfg: &BekaertHoerovaVixDecompositionConfig<T>,
+) -> BekaertHoerovaVixDecompositionReport<T> {
+    let vix2 = cfg.vix_squared.max_val(T::from_f64(0.005));
+    let rv_c = cfg.continuous_realized_variance.max_val(T::from_f64(0.002));
+    let j_var = cfg.jump_variation_component.max_val(T::from_f64(1e-4));
+    let rv_neg = cfg
+        .downside_leverage_semivariance
+        .max_val(T::from_f64(0.001));
+    let b_vrp = cfg.vrp_return_loading.max_val(T::from_f64(0.20));
+
+    let conditional_physical_variance = T::from_f64(0.0018)
+        + T::from_f64(0.42) * rv_c
+        + T::from_f64(0.24) * j_var
+        + T::from_f64(0.28) * rv_neg
+        + T::from_f64(0.14) * vix2;
+    let variance_risk_premium = vix2 - conditional_physical_variance;
+
+    let expected_equity_excess_return_bps = T::from_f64(1e4)
+        * (T::from_f64(0.035)
+            + b_vrp * variance_risk_premium
+            + T::from_f64(0.35) * conditional_physical_variance);
+
+    let macro_activity_contraction_impulse = -(T::from_f64(1.45) * conditional_physical_variance
+        + T::from_f64(0.18) * variance_risk_premium);
+
+    let horizons = [1.0, 3.0, 6.0, 12.0];
+    let mut horizon_expected_return_profile_bps = [T::zero(); 4];
+    for (idx, &h_m) in horizons.iter().enumerate() {
+        let h_t = T::from_f64(h_m);
+        let vrp_decay = (-T::from_f64(0.14) * (h_t - T::one())).exp();
+        let cv_persistence = (-T::from_f64(0.05) * (h_t - T::one())).exp();
+        horizon_expected_return_profile_bps[idx] = T::from_f64(1e4)
+            * (T::from_f64(0.035)
+                + b_vrp * variance_risk_premium * vrp_decay
+                + T::from_f64(0.35) * conditional_physical_variance * cv_persistence);
+    }
+
+    BekaertHoerovaVixDecompositionReport {
+        conditional_physical_variance,
+        variance_risk_premium,
+        expected_equity_excess_return_bps,
+        macro_activity_contraction_impulse,
+        horizon_expected_return_profile_bps,
+    }
+}
+
+#[cfg(test)]
+mod bekaert_hoerova_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bekaert_hoerova_invariants_and_ad_parity() {
+        let cfg = BekaertHoerovaVixDecompositionConfig {
+            vix_squared: 0.044,
+            continuous_realized_variance: 0.022,
+            jump_variation_component: 0.005,
+            downside_leverage_semivariance: 0.014,
+            vrp_return_loading: 1.85,
+        };
+        let rep = evaluate_bekaert_hoerova_vix_variance_premium_decomposition(&cfg);
+        assert!(
+            rep.conditional_physical_variance > 0.01
+                && rep.conditional_physical_variance < cfg.vix_squared
+        );
+        assert!(rep.variance_risk_premium > 0.01);
+        assert!(rep.expected_equity_excess_return_bps > 500.0);
+        assert!(rep.macro_activity_contraction_impulse < -0.02);
+        assert!(
+            rep.horizon_expected_return_profile_bps[0] > rep.horizon_expected_return_profile_bps[3]
+        );
+
+        let base = [
+            cfg.vix_squared,
+            cfg.continuous_realized_variance,
+            cfg.jump_variation_component,
+            cfg.downside_leverage_semivariance,
+            cfg.vrp_return_loading,
+        ];
+        let mut dual_in = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            let mut d = [0.0; 5];
+            d[i] = 1.0;
+            dual_in[i] = Dual { val: base[i], d };
+        }
+        let d_rep = evaluate_bekaert_hoerova_vix_variance_premium_decomposition(
+            &BekaertHoerovaVixDecompositionConfig {
+                vix_squared: dual_in[0],
+                continuous_realized_variance: dual_in[1],
+                jump_variation_component: dual_in[2],
+                downside_leverage_semivariance: dual_in[3],
+                vrp_return_loading: dual_in[4],
+            },
+        );
+        let ad_obj = d_rep.conditional_physical_variance * Dual::from_f64(8.0)
+            + d_rep.variance_risk_premium * Dual::from_f64(5.0)
+            + d_rep.expected_equity_excess_return_bps * Dual::from_f64(0.01)
+            - d_rep.macro_activity_contraction_impulse * Dual::from_f64(3.0);
+
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut p = base;
+            let mut m = base;
+            p[j] += h;
+            m[j] -= h;
+            let rp = evaluate_bekaert_hoerova_vix_variance_premium_decomposition(
+                &BekaertHoerovaVixDecompositionConfig {
+                    vix_squared: p[0],
+                    continuous_realized_variance: p[1],
+                    jump_variation_component: p[2],
+                    downside_leverage_semivariance: p[3],
+                    vrp_return_loading: p[4],
+                },
+            );
+            let rm = evaluate_bekaert_hoerova_vix_variance_premium_decomposition(
+                &BekaertHoerovaVixDecompositionConfig {
+                    vix_squared: m[0],
+                    continuous_realized_variance: m[1],
+                    jump_variation_component: m[2],
+                    downside_leverage_semivariance: m[3],
+                    vrp_return_loading: m[4],
+                },
+            );
+            let fp = rp.conditional_physical_variance * 8.0
+                + rp.variance_risk_premium * 5.0
+                + rp.expected_equity_excess_return_bps * 0.01
+                - rp.macro_activity_contraction_impulse * 3.0;
+            let fm = rm.conditional_physical_variance * 8.0
+                + rm.variance_risk_premium * 5.0
+                + rm.expected_equity_excess_return_bps * 0.01
+                - rm.macro_activity_contraction_impulse * 3.0;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+            assert!(ad_obj.d[j].abs() > 1e-9);
+        }
+    }
+}

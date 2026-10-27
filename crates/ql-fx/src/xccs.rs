@@ -3815,3 +3815,168 @@ mod hassan_mano_multi_currency_forward_carry_tests {
         }
     }
 }
+
+/// Configuration for the Evans & Lyons (2002) FX order-flow portfolio-shift microstructure engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EvansLyonsOrderFlowConfig<T: Real> {
+    /// Net interdealer foreign-currency buyer-initiated order flow $\Delta x_t$ (in USD billions).
+    pub net_interdealer_order_flow: T,
+    /// Public macroeconomic interest-rate differential innovation $\Delta(i_d - i_f)$.
+    pub public_interest_differential_change: T,
+    /// Portfolio-shift price impact coefficient $b_{\text{flow}}$ per USD billion.
+    pub portfolio_shift_impact_coeff: T,
+    /// Overnight public risk-bearing capacity parameter $\gamma_{\text{public}}$.
+    pub public_risk_absorption_capacity: T,
+    /// Intraday interdealer hot-potato inventory quote-shading parameter $\lambda_{\text{dealer}}$.
+    pub interdealer_hot_potato_shading: T,
+}
+
+/// Report for the Evans & Lyons (2002) FX order-flow portfolio-shift microstructure engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EvansLyonsOrderFlowReport<T: Real> {
+    /// Permanent portfolio-shift exchange rate appreciation (in bps).
+    pub permanent_portfolio_shift_impact_bps: T,
+    /// Transitory intraday interdealer hot-potato quote shading (in bps).
+    pub transitory_hot_potato_quote_shade_bps: T,
+    /// Total daily log exchange rate change $\Delta p_t$ (in bps).
+    pub total_exchange_rate_change_bps: T,
+    /// Fraction of exchange rate variance explained by order flow $R^2_{\text{flow}} \in (0, 1)$.
+    pub order_flow_explained_variance_share: T,
+    /// Cumulative FX quote progression across `[Round 1, Round 2, Round 3, Close]` (in bps).
+    pub trading_round_quote_progression_bps: [T; 4],
+}
+
+/// Evaluates the Evans & Lyons (2002) portfolio-shift model of FX order flow and exchange rate dynamics.
+///
+/// Reference: Evans, M. D. D. & Lyons, R. K. (2002), *"Order Flow and Exchange Rate Dynamics"*,
+/// *Journal of Political Economy* 110(1), 170–180.
+pub fn evaluate_evans_lyons_fx_order_flow_microstructure<T: Real>(
+    cfg: &EvansLyonsOrderFlowConfig<T>,
+) -> EvansLyonsOrderFlowReport<T> {
+    let dx = cfg.net_interdealer_order_flow;
+    let di = cfg.public_interest_differential_change;
+    let b_flow = cfg.portfolio_shift_impact_coeff.max_val(T::from_f64(1e-4));
+    let gamma_pub = cfg
+        .public_risk_absorption_capacity
+        .max_val(T::from_f64(0.10));
+    let lam_dealer = cfg
+        .interdealer_hot_potato_shading
+        .max_val(T::from_f64(1e-4));
+
+    let public_macro_bps = T::from_f64(1e4) * di;
+    let permanent_portfolio_shift_impact_bps =
+        T::from_f64(1e4) * b_flow * dx * (T::one() + T::from_f64(0.35) / gamma_pub);
+    let transitory_hot_potato_quote_shade_bps =
+        T::from_f64(1e4) * lam_dealer * dx * (T::one() + T::from_f64(0.15) * dx.abs());
+    let total_exchange_rate_change_bps = public_macro_bps
+        + permanent_portfolio_shift_impact_bps
+        + T::from_f64(0.25) * transitory_hot_potato_quote_shade_bps;
+
+    let flow_var = permanent_portfolio_shift_impact_bps * permanent_portfolio_shift_impact_bps;
+    let macro_var = public_macro_bps * public_macro_bps + T::from_f64(225.0);
+    let order_flow_explained_variance_share = flow_var / (flow_var + macro_var);
+
+    let trading_round_quote_progression_bps = [
+        public_macro_bps + T::from_f64(0.25) * permanent_portfolio_shift_impact_bps,
+        public_macro_bps
+            + T::from_f64(0.65) * permanent_portfolio_shift_impact_bps
+            + transitory_hot_potato_quote_shade_bps,
+        public_macro_bps
+            + T::from_f64(0.90) * permanent_portfolio_shift_impact_bps
+            + T::from_f64(0.50) * transitory_hot_potato_quote_shade_bps,
+        total_exchange_rate_change_bps,
+    ];
+
+    EvansLyonsOrderFlowReport {
+        permanent_portfolio_shift_impact_bps,
+        transitory_hot_potato_quote_shade_bps,
+        total_exchange_rate_change_bps,
+        order_flow_explained_variance_share,
+        trading_round_quote_progression_bps,
+    }
+}
+
+#[cfg(test)]
+mod evans_lyons_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn evans_lyons_invariants_and_ad_parity() {
+        let cfg = EvansLyonsOrderFlowConfig {
+            net_interdealer_order_flow: 1.40,
+            public_interest_differential_change: 0.0012,
+            portfolio_shift_impact_coeff: 0.0042,
+            public_risk_absorption_capacity: 0.85,
+            interdealer_hot_potato_shading: 0.0011,
+        };
+        let rep = evaluate_evans_lyons_fx_order_flow_microstructure(&cfg);
+        assert!(rep.permanent_portfolio_shift_impact_bps > 50.0);
+        assert!(rep.transitory_hot_potato_quote_shade_bps > 10.0);
+        assert!(rep.total_exchange_rate_change_bps > rep.permanent_portfolio_shift_impact_bps);
+        assert!(
+            rep.order_flow_explained_variance_share > 0.60
+                && rep.order_flow_explained_variance_share < 1.0
+        );
+
+        let base = [
+            cfg.net_interdealer_order_flow,
+            cfg.public_interest_differential_change,
+            cfg.portfolio_shift_impact_coeff,
+            cfg.public_risk_absorption_capacity,
+            cfg.interdealer_hot_potato_shading,
+        ];
+        let mut dual_in = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            let mut d = [0.0; 5];
+            d[i] = 1.0;
+            dual_in[i] = Dual { val: base[i], d };
+        }
+        let d_rep = evaluate_evans_lyons_fx_order_flow_microstructure(&EvansLyonsOrderFlowConfig {
+            net_interdealer_order_flow: dual_in[0],
+            public_interest_differential_change: dual_in[1],
+            portfolio_shift_impact_coeff: dual_in[2],
+            public_risk_absorption_capacity: dual_in[3],
+            interdealer_hot_potato_shading: dual_in[4],
+        });
+        let ad_obj = d_rep.permanent_portfolio_shift_impact_bps * Dual::from_f64(0.04)
+            + d_rep.transitory_hot_potato_quote_shade_bps * Dual::from_f64(0.08)
+            + d_rep.total_exchange_rate_change_bps * Dual::from_f64(0.05)
+            + d_rep.order_flow_explained_variance_share * Dual::from_f64(4.0);
+
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut p = base;
+            let mut m = base;
+            p[j] += h;
+            m[j] -= h;
+            let rp =
+                evaluate_evans_lyons_fx_order_flow_microstructure(&EvansLyonsOrderFlowConfig {
+                    net_interdealer_order_flow: p[0],
+                    public_interest_differential_change: p[1],
+                    portfolio_shift_impact_coeff: p[2],
+                    public_risk_absorption_capacity: p[3],
+                    interdealer_hot_potato_shading: p[4],
+                });
+            let rm =
+                evaluate_evans_lyons_fx_order_flow_microstructure(&EvansLyonsOrderFlowConfig {
+                    net_interdealer_order_flow: m[0],
+                    public_interest_differential_change: m[1],
+                    portfolio_shift_impact_coeff: m[2],
+                    public_risk_absorption_capacity: m[3],
+                    interdealer_hot_potato_shading: m[4],
+                });
+            let fp = rp.permanent_portfolio_shift_impact_bps * 0.04
+                + rp.transitory_hot_potato_quote_shade_bps * 0.08
+                + rp.total_exchange_rate_change_bps * 0.05
+                + rp.order_flow_explained_variance_share * 4.0;
+            let fm = rm.permanent_portfolio_shift_impact_bps * 0.04
+                + rm.transitory_hot_potato_quote_shade_bps * 0.08
+                + rm.total_exchange_rate_change_bps * 0.05
+                + rm.order_flow_explained_variance_share * 4.0;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+            assert!(ad_obj.d[j].abs() > 1e-9);
+        }
+    }
+}
