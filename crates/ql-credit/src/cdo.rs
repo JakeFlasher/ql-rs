@@ -4773,8 +4773,10 @@ mod coval_jurek_stafford_catastrophe_tranche_mod {
 
         // Senior tranche concentrates defaults purely in systematic crash states (high k_att & rho)
         let tail_concentration = (one + T::from_f64(3.8) * rho) * (one + T::from_f64(4.5) * k_att);
-        let q_over_p_mult =
-            one + (m_crash - one) * (one + T::from_f64(6.0) * skew) * (tail_concentration / (one + tail_concentration));
+        let q_over_p_mult = one
+            + (m_crash - one)
+                * (one + T::from_f64(6.0) * skew)
+                * (tail_concentration / (one + tail_concentration));
         let tranche_bps = el_p * q_over_p_mult;
         let wedge_bps = tranche_bps - single_name_bps;
 
@@ -4831,11 +4833,11 @@ mod coval_jurek_stafford_catastrophe_tranche_mod {
                 let mut xm = x0;
                 xp[i] += h;
                 xm[i] -= h;
-                let fd = (obj(
-                    &evaluate_coval_jurek_stafford_economic_catastrophe_tranche(&mk(xp)),
-                ) - obj(
-                    &evaluate_coval_jurek_stafford_economic_catastrophe_tranche(&mk(xm)),
-                )) / (2.0 * h);
+                let fd = (obj(&evaluate_coval_jurek_stafford_economic_catastrophe_tranche(
+                    &mk(xp),
+                )) - obj(&evaluate_coval_jurek_stafford_economic_catastrophe_tranche(
+                    &mk(xm),
+                ))) / (2.0 * h);
                 assert!(ad_obj.d[i].abs() > 1e-9);
                 assert!((ad_obj.d[i] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
             }
@@ -4843,6 +4845,6 @@ mod coval_jurek_stafford_catastrophe_tranche_mod {
     }
 }
 pub use coval_jurek_stafford_catastrophe_tranche_mod::{
-    evaluate_coval_jurek_stafford_economic_catastrophe_tranche,
     CovalJurekStaffordCatastropheTrancheAnalytics, CovalJurekStaffordCatastropheTrancheSpec,
+    evaluate_coval_jurek_stafford_economic_catastrophe_tranche,
 };

@@ -1720,10 +1720,7 @@ fn suite92_tab90_terminal_renders_and_reacts() {
     assert_eq!(TabId::TAB_COUNT, 90);
     let tab = TabId::DuffeeHiddenFactorTermPremiumLongstaffCallableTreasuryPuzzleCovalJurekStaffordCatastropheTrancheDewBeckerGiglioForwardVarianceClaim;
     assert_eq!(TabId::ALL[89], tab);
-    assert!(
-        tab.label()
-            .starts_with("90 Duffee-Hidden-Factor-Yield")
-    );
+    assert!(tab.label().starts_with("90 Duffee-Hidden-Factor-Yield"));
     let mut desk = DeskWorkstation::default();
     desk.scenario = ScenarioKind::Normal;
     let n = desk.duffee_hidden_factor_term_premium_longstaff_callable_treasury_puzzle_coval_jurek_stafford_catastrophe_tranche_dew_becker_giglio_forward_variance_claim_live_metric();

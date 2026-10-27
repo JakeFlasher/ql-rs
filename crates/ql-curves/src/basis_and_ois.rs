@@ -3889,14 +3889,14 @@ mod duffee_hidden_factor_term_structure_mod {
         // while raising term premium by +lam_h * h_t * B_h(tau); under Q they nearly cancel!
         let b_h = (one - (-kp_h * tau).exp()) / (kp_h * tau);
         let exp_short_bps = (l_t + b_s * s_t - T::from_f64(0.012) * kp_h * b_h * h_t) * bps;
-        let tp_bps = (T::from_f64(0.004) * (one - b_s) * tau
-            + T::from_f64(0.012) * lam_h * b_h * h_t)
-            * bps;
+        let tp_bps =
+            (T::from_f64(0.004) * (one - b_s) * tau + T::from_f64(0.012) * lam_h * b_h * h_t) * bps;
         let y_bps = exp_short_bps + tp_bps;
 
         let unspanned_var = (lam_h * b_h * h_t) * (lam_h * b_h * h_t);
         let spanned_var = (s_t * (one - b_s)) * (s_t * (one - b_s)) + T::from_f64(0.015);
-        let unspanned_share = unspanned_var / (unspanned_var + spanned_var).max_val(T::from_f64(1e-6));
+        let unspanned_share =
+            unspanned_var / (unspanned_var + spanned_var).max_val(T::from_f64(1e-6));
 
         DuffeeHiddenFactorTermStructureAnalytics {
             observed_zero_yield_bps: y_bps,
@@ -3951,9 +3951,11 @@ mod duffee_hidden_factor_term_structure_mod {
                 let mut xm = x0;
                 xp[i] += h;
                 xm[i] -= h;
-                let fd = (obj(&evaluate_duffee_hidden_unspanned_factor_term_premium(&mk(xp)))
-                    - obj(&evaluate_duffee_hidden_unspanned_factor_term_premium(&mk(xm))))
-                    / (2.0 * h);
+                let fd = (obj(&evaluate_duffee_hidden_unspanned_factor_term_premium(&mk(
+                    xp,
+                ))) - obj(&evaluate_duffee_hidden_unspanned_factor_term_premium(&mk(
+                    xm,
+                )))) / (2.0 * h);
                 assert!(ad_obj.d[i].abs() > 1e-9);
                 assert!((ad_obj.d[i] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
             }
@@ -3961,6 +3963,6 @@ mod duffee_hidden_factor_term_structure_mod {
     }
 }
 pub use duffee_hidden_factor_term_structure_mod::{
-    evaluate_duffee_hidden_unspanned_factor_term_premium,
     DuffeeHiddenFactorTermStructureAnalytics, DuffeeHiddenFactorTermStructureSpec,
+    evaluate_duffee_hidden_unspanned_factor_term_premium,
 };

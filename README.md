@@ -35,8 +35,8 @@
 | `ql-commodities` | `crates/ql-commodities` | Asset classes | Futures curves, Schwartz–Smith, Clewlow–Strickland strip swaptions, weather HDD/CDD, clean spark/dark spreads, 3-leg spreads, Average Price Options (APO), take-or-pay and BESS arbitrage DP |
 | `ql-levy` | `crates/ql-levy` | Models | Merton, Kou, VG, CGMY COS, Lewis/Carr–Madan FFT |
 | `ql-fixed-income` | `crates/ql-fixed-income` | Rates | NSS, callable/OAS, CoCo AT1 bonds, convertibles, AFV default-coupled PDE, CPI/MBS burnout/OAS, specified pools, TBA rolls, Treasury futures CTD, Agency CMO waterfalls, ASW and IFT z-spreads |
-| `ql-benches` | `crates/ql-benches` | Delivery | 91-suite parity/timing harness |
-| `ql-terminal` | `crates/ql-terminal` | Delivery | Unified SDK, 89-tab Braille/ANSI workstation |
+| `ql-benches` | `crates/ql-benches` | Delivery | 92-suite parity/timing harness |
+| `ql-terminal` | `crates/ql-terminal` | Delivery | Unified SDK, 90-tab Braille/ANSI workstation |
 
 ## Numerical capabilities
 
@@ -46,7 +46,7 @@ The workspace includes multi-curve OIS/IBOR bootstrapping, Black/Bachelier and a
 
 The offline benchmark harness checks numerical parity against independent baselines. Results below are generated from the current release tree; run the benchmark command on your hardware for fresh timings.
 
-**Benchmark summary:** 91 suites and 89 workstation tabs.
+**Benchmark summary:** 92 suites and 90 workstation tabs.
 
 | Benchmark ID | Architectural Comparison | Legacy Baseline (ns/op) | ql-rs SOTA (ns/op) | Speedup (x) | Parity Diff |
 |---|---|---:|---:|---:|---:|

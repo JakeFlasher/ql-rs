@@ -18074,7 +18074,9 @@ pub fn suite92_workloads<T: Real>(x: [T; 4]) -> T {
 }
 
 /// Runs Suite 92 benchmark comparing `Dual<4>` forward-mode AD against central finite differences.
-pub fn benchmark_duffee_hidden_factor_term_premium_longstaff_callable_treasury_puzzle_coval_jurek_stafford_catastrophe_tranche_dew_becker_giglio_forward_variance_claim_garleanu_pedersen_margin_capm_basis_litzenberger_rabinowitz_extraction_backwardation_backus_foresi_telmer_affine_fx_anomaly_carr_jarrow_myneni_early_exercise_premium_lettau_pelger_risk_premium_pca_gatheral_power_law_no_arbitrage_impact_mykland_zhang_block_local_volatility_papanikolaou_two_sector_ist_sdf(scale: usize) -> ComparisonRow {
+pub fn benchmark_duffee_hidden_factor_term_premium_longstaff_callable_treasury_puzzle_coval_jurek_stafford_catastrophe_tranche_dew_becker_giglio_forward_variance_claim_garleanu_pedersen_margin_capm_basis_litzenberger_rabinowitz_extraction_backwardation_backus_foresi_telmer_affine_fx_anomaly_carr_jarrow_myneni_early_exercise_premium_lettau_pelger_risk_premium_pca_gatheral_power_law_no_arbitrage_impact_mykland_zhang_block_local_volatility_papanikolaou_two_sector_ist_sdf(
+    scale: usize,
+) -> ComparisonRow {
     let cfg = config(scale);
     let x0 = [0.5_f64, 0.4_f64, 0.3_f64, 0.6_f64];
     let h = 1e-5_f64;

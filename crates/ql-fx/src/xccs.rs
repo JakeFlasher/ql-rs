@@ -3465,9 +3465,11 @@ mod backus_foresi_telmer_affine_fx_mod {
                 let mut xm = x0;
                 xp[i] += h;
                 xm[i] -= h;
-                let fd = (obj(&evaluate_backus_foresi_telmer_affine_fx_forward_anomaly(&mk(xp)))
-                    - obj(&evaluate_backus_foresi_telmer_affine_fx_forward_anomaly(&mk(xm))))
-                    / (2.0 * h);
+                let fd = (obj(&evaluate_backus_foresi_telmer_affine_fx_forward_anomaly(
+                    &mk(xp),
+                )) - obj(&evaluate_backus_foresi_telmer_affine_fx_forward_anomaly(
+                    &mk(xm),
+                ))) / (2.0 * h);
                 assert!(ad_obj.d[i].abs() > 1e-9);
                 assert!((ad_obj.d[i] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
             }
@@ -3475,6 +3477,6 @@ mod backus_foresi_telmer_affine_fx_mod {
     }
 }
 pub use backus_foresi_telmer_affine_fx_mod::{
-    evaluate_backus_foresi_telmer_affine_fx_forward_anomaly, BackusForesiTelmerAffineFxAnalytics,
-    BackusForesiTelmerAffineFxSpec,
+    BackusForesiTelmerAffineFxAnalytics, BackusForesiTelmerAffineFxSpec,
+    evaluate_backus_foresi_telmer_affine_fx_forward_anomaly,
 };

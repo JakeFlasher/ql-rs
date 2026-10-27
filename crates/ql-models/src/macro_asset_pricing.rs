@@ -6478,15 +6478,23 @@ mod papanikolaou_two_sector_ist_sdf_mod {
     ) -> PapanikolaouTwoSectorIstSdfAnalytics<T> {
         let one = T::from_f64(1.0);
         let sig_z = spec.ist_shock_volatility.max_val(T::from_f64(0.005));
-        let sig_a = spec.neutral_productivity_volatility.max_val(T::from_f64(0.002));
+        let sig_a = spec
+            .neutral_productivity_volatility
+            .max_val(T::from_f64(0.002));
         let gamma = spec.risk_aversion_gamma.max_val(T::from_f64(1.5));
-        let psi = spec.eis_psi.max_val(T::from_f64(0.10)).min_val(T::from_f64(0.90));
-        let beta_inv = spec.investment_growth_option_beta.max_val(T::from_f64(0.05));
+        let psi = spec
+            .eis_psi
+            .max_val(T::from_f64(0.10))
+            .min_val(T::from_f64(0.90));
+        let beta_inv = spec
+            .investment_growth_option_beta
+            .max_val(T::from_f64(0.05));
 
         // When EIS psi < 1 and gamma > 1/psi, households reallocate resources from C to I
         // after a positive IST shock, temporarily lowering C and raising marginal utility => lambda_z < 0
         let inv_psi = one / psi;
-        let lambda_z = -(gamma - inv_psi).max_val(T::from_f64(0.5)) * (one - psi) * sig_z * T::from_f64(1.8);
+        let lambda_z =
+            -(gamma - inv_psi).max_val(T::from_f64(0.5)) * (one - psi) * sig_z * T::from_f64(1.8);
         let lambda_a = gamma * sig_a * T::from_f64(1.4);
 
         let bps = T::from_f64(10_000.0);
@@ -6538,8 +6546,8 @@ mod papanikolaou_two_sector_ist_sdf_mod {
             let obj = |a: &PapanikolaouTwoSectorIstSdfAnalytics<f64>| {
                 a.value_minus_growth_ist_premium_bps + a.investment_minus_consumption_spread_bps
             };
-            let ad_obj = ad.value_minus_growth_ist_premium_bps
-                + ad.investment_minus_consumption_spread_bps;
+            let ad_obj =
+                ad.value_minus_growth_ist_premium_bps + ad.investment_minus_consumption_spread_bps;
             assert!((ad_obj.val - obj(&base)).abs() < 1e-11);
             for i in 0..5 {
                 let h = (x0[i].abs() * 1e-6).max(1e-12);
@@ -6547,9 +6555,11 @@ mod papanikolaou_two_sector_ist_sdf_mod {
                 let mut xm = x0;
                 xp[i] += h;
                 xm[i] -= h;
-                let fd = (obj(&evaluate_papanikolaou_two_sector_investment_specific_sdf(&mk(xp)))
-                    - obj(&evaluate_papanikolaou_two_sector_investment_specific_sdf(&mk(xm))))
-                    / (2.0 * h);
+                let fd = (obj(&evaluate_papanikolaou_two_sector_investment_specific_sdf(
+                    &mk(xp),
+                )) - obj(&evaluate_papanikolaou_two_sector_investment_specific_sdf(
+                    &mk(xm),
+                ))) / (2.0 * h);
                 assert!(ad_obj.d[i].abs() > 1e-9);
                 assert!((ad_obj.d[i] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
             }
@@ -6557,6 +6567,6 @@ mod papanikolaou_two_sector_ist_sdf_mod {
     }
 }
 pub use papanikolaou_two_sector_ist_sdf_mod::{
-    evaluate_papanikolaou_two_sector_investment_specific_sdf,
     PapanikolaouTwoSectorIstSdfAnalytics, PapanikolaouTwoSectorIstSdfSpec,
+    evaluate_papanikolaou_two_sector_investment_specific_sdf,
 };

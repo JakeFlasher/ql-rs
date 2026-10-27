@@ -5977,7 +5977,9 @@ mod gatheral_power_law_impact_mod {
             let base = evaluate_gatheral_power_law_no_dynamic_arbitrage_impact(&mk(x0));
             assert!(base.no_dynamic_arbitrage_slack > 0.0);
             assert!(base.peak_metaorder_impact_bps > base.expected_implementation_shortfall_bps);
-            assert!(base.post_trade_retention_ratio > 0.20 && base.post_trade_retention_ratio < 0.80);
+            assert!(
+                base.post_trade_retention_ratio > 0.20 && base.post_trade_retention_ratio < 0.80
+            );
 
             let ad = evaluate_gatheral_power_law_no_dynamic_arbitrage_impact(
                 &GatheralPowerLawImpactSpec {
@@ -6000,9 +6002,11 @@ mod gatheral_power_law_impact_mod {
                 let mut xm = x0;
                 xp[i] += h;
                 xm[i] -= h;
-                let fd = (obj(&evaluate_gatheral_power_law_no_dynamic_arbitrage_impact(&mk(xp)))
-                    - obj(&evaluate_gatheral_power_law_no_dynamic_arbitrage_impact(&mk(xm))))
-                    / (2.0 * h);
+                let fd = (obj(&evaluate_gatheral_power_law_no_dynamic_arbitrage_impact(
+                    &mk(xp),
+                )) - obj(&evaluate_gatheral_power_law_no_dynamic_arbitrage_impact(
+                    &mk(xm),
+                ))) / (2.0 * h);
                 assert!(ad_obj.d[i].abs() > 1e-9);
                 assert!((ad_obj.d[i] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
             }
@@ -6010,6 +6014,6 @@ mod gatheral_power_law_impact_mod {
     }
 }
 pub use gatheral_power_law_impact_mod::{
-    evaluate_gatheral_power_law_no_dynamic_arbitrage_impact, GatheralPowerLawImpactAnalytics,
-    GatheralPowerLawImpactSpec,
+    GatheralPowerLawImpactAnalytics, GatheralPowerLawImpactSpec,
+    evaluate_gatheral_power_law_no_dynamic_arbitrage_impact,
 };

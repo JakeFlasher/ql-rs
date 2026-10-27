@@ -6409,7 +6409,8 @@ mod mykland_zhang_block_local_vol_mod {
                 },
             );
             let obj = |a: &MyklandZhangBlockLocalVolAnalytics<f64>| {
-                100.0 * a.bias_corrected_volatility_power + 1000.0 * a.asymptotic_block_standard_error
+                100.0 * a.bias_corrected_volatility_power
+                    + 1000.0 * a.asymptotic_block_standard_error
             };
             let ad_obj = Dual::from_f64(100.0) * ad.bias_corrected_volatility_power
                 + Dual::from_f64(1000.0) * ad.asymptotic_block_standard_error;
@@ -6420,11 +6421,12 @@ mod mykland_zhang_block_local_vol_mod {
                 let mut xm = x0;
                 xp[i] += h;
                 xm[i] -= h;
-                let fd = (obj(
-                    &evaluate_mykland_zhang_block_local_spot_volatility_inference(&mk(xp)),
-                ) - obj(
-                    &evaluate_mykland_zhang_block_local_spot_volatility_inference(&mk(xm)),
-                )) / (2.0 * h);
+                let fd =
+                    (obj(&evaluate_mykland_zhang_block_local_spot_volatility_inference(&mk(xp)))
+                        - obj(
+                            &evaluate_mykland_zhang_block_local_spot_volatility_inference(&mk(xm)),
+                        ))
+                        / (2.0 * h);
                 assert!(ad_obj.d[i].abs() > 1e-9);
                 assert!((ad_obj.d[i] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
             }
@@ -6432,6 +6434,6 @@ mod mykland_zhang_block_local_vol_mod {
     }
 }
 pub use mykland_zhang_block_local_vol_mod::{
-    evaluate_mykland_zhang_block_local_spot_volatility_inference,
     MyklandZhangBlockLocalVolAnalytics, MyklandZhangBlockLocalVolSpec,
+    evaluate_mykland_zhang_block_local_spot_volatility_inference,
 };

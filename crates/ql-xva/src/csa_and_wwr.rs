@@ -6858,7 +6858,8 @@ mod garleanu_pedersen_margin_capm_basis_mod {
         let mkt_rp_bps = spec.market_risk_premium_bps.max_val(T::from_f64(10.0));
 
         let capm_comp_bps = beta_c * mkt_rp_bps;
-        let cash_margin_prem_bps = m_cash * psi_bps * (T::from_f64(1.0) + T::from_f64(0.15) * beta_c);
+        let cash_margin_prem_bps =
+            m_cash * psi_bps * (T::from_f64(1.0) + T::from_f64(0.15) * beta_c);
         let csa_margin_prem_bps = m_csa * psi_bps * (T::from_f64(1.0) + T::from_f64(0.15) * beta_c);
 
         let basis_bps = cash_margin_prem_bps - csa_margin_prem_bps;
@@ -6928,6 +6929,6 @@ mod garleanu_pedersen_margin_capm_basis_mod {
     }
 }
 pub use garleanu_pedersen_margin_capm_basis_mod::{
-    evaluate_garleanu_pedersen_margin_capm_csa_basis, GarleanuPedersenMarginCapmBasisAnalytics,
-    GarleanuPedersenMarginCapmBasisSpec,
+    GarleanuPedersenMarginCapmBasisAnalytics, GarleanuPedersenMarginCapmBasisSpec,
+    evaluate_garleanu_pedersen_margin_capm_csa_basis,
 };

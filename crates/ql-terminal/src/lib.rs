@@ -170,7 +170,6 @@ pub mod prelude {
         GabaixRareDisastersResilienceAnalytics, GabaixRareDisastersResilienceSpec,
         GabaixVariableRareDisasterReport, GabaixVariableRareDisasterSpec,
         GarleanuPanageasYuDisplacementSdfAnalytics, GarleanuPanageasYuDisplacementSdfSpec,
-        PapanikolaouTwoSectorIstSdfAnalytics, PapanikolaouTwoSectorIstSdfSpec,
         GertlerKaradiUnconventionalMonetaryPolicyAnalytics,
         GertlerKaradiUnconventionalMonetaryPolicySpec,
         GomesKoganZhangProductionCrossSectionAnalytics, GomesKoganZhangProductionCrossSectionSpec,
@@ -187,7 +186,8 @@ pub mod prelude {
         LjungqvistNewKeynesianReeSpec, LjungqvistSargentMccallSearchReport,
         LjungqvistSargentMccallSearchSpec, LucasMehraPrescottEndowmentTreeReport,
         LucasMehraPrescottEndowmentTreeSpec, OhlsonPenmanLinearInfoDynamicsReport,
-        OhlsonPenmanLinearInfoDynamicsSpec, PastorVeronesiPoliticalUncertaintyAnalytics,
+        OhlsonPenmanLinearInfoDynamicsSpec, PapanikolaouTwoSectorIstSdfAnalytics,
+        PapanikolaouTwoSectorIstSdfSpec, PastorVeronesiPoliticalUncertaintyAnalytics,
         PastorVeronesiPoliticalUncertaintySpec, PenmanNissimDuPontReoiValuationReport,
         PenmanNissimDuPontReoiValuationSpec, PenmanReoiOhlsonJuettnerReport,
         PenmanReoiOhlsonJuettnerSpec, PiazzesiSchneiderNominalBondAnalytics,
@@ -220,7 +220,6 @@ pub mod prelude {
         evaluate_gabaix_rare_disasters_time_varying_resilience_equity_premium,
         evaluate_gabaix_variable_rare_disaster_resilience_equity_puzzle,
         evaluate_garleanu_panageas_yu_embodied_technology_displacement_sdf,
-        evaluate_papanikolaou_two_sector_investment_specific_sdf,
         evaluate_gertler_karadi_intermediary_credit_policy,
         evaluate_gomes_kogan_zhang_production_equilibrium_size_bm_sdf,
         evaluate_he_krishnamurthy_intermediary_capital_constraint_sdf,
@@ -236,6 +235,7 @@ pub mod prelude {
         evaluate_ljungqvist_sargent_mccall_bellman_search,
         evaluate_lucas_mehra_prescott_endowment_tree_equity_premium,
         evaluate_ohlson_penman_linear_information_dynamics,
+        evaluate_papanikolaou_two_sector_investment_specific_sdf,
         evaluate_pastor_veronesi_political_uncertainty_risk_premium,
         evaluate_penman_nissim_dupont_and_reoi_valuation,
         evaluate_penman_reoi_and_ohlson_juettner_aeg_valuation,
@@ -11332,15 +11332,16 @@ impl DeskWorkstation {
                 maturity_years: 5.0,
             },
         );
-        let longstaff = ql_fixed_income::evaluate_longstaff_callable_treasury_negative_option_puzzle(
-            &ql_fixed_income::LongstaffCallableTreasuryPuzzleSpec {
-                strips_replicated_straight_price: 103.5 - rate * 10.0,
-                embedded_call_intrinsic_vol_value: 1.75 + vol * 0.5,
-                strips_illiquidity_premium: 2.05 + credit_bump * 5.0,
-                deliverable_ctd_convenience_value: 0.44,
-                tax_timing_straddle_benefit: 0.30,
-            },
-        );
+        let longstaff =
+            ql_fixed_income::evaluate_longstaff_callable_treasury_negative_option_puzzle(
+                &ql_fixed_income::LongstaffCallableTreasuryPuzzleSpec {
+                    strips_replicated_straight_price: 103.5 - rate * 10.0,
+                    embedded_call_intrinsic_vol_value: 1.75 + vol * 0.5,
+                    strips_illiquidity_premium: 2.05 + credit_bump * 5.0,
+                    deliverable_ctd_convenience_value: 0.44,
+                    tax_timing_straddle_benefit: 0.30,
+                },
+            );
         let cjs = ql_credit::evaluate_coval_jurek_stafford_economic_catastrophe_tranche(
             &ql_credit::CovalJurekStaffordCatastropheTrancheSpec {
                 physical_expected_loss_bps: 26.0 + credit_bump * 400.0,
@@ -17214,10 +17215,7 @@ mod domain_suite_92_tests {
         assert_eq!(TabId::TAB_COUNT, 90);
         let tab = TabId::DuffeeHiddenFactorTermPremiumLongstaffCallableTreasuryPuzzleCovalJurekStaffordCatastropheTrancheDewBeckerGiglioForwardVarianceClaim;
         assert_eq!(TabId::ALL[89], tab);
-        assert!(
-            tab.label()
-                .starts_with("90 Duffee-Hidden-Factor-Yield")
-        );
+        assert!(tab.label().starts_with("90 Duffee-Hidden-Factor-Yield"));
         let mut ws = DeskWorkstation::default();
         let normal = ws.step_tick();
         assert!(normal.suite92_live_metric.is_finite());

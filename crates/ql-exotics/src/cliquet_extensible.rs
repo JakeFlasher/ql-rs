@@ -4550,8 +4550,8 @@ mod carr_jarrow_myneni_early_exercise_mod {
         let sqrt_t = t_mat.sqrt();
         let d1 = ((s / k).ln() + (r - q + half * sig2) * t_mat) / (sig * sqrt_t);
         let d2 = d1 - sig * sqrt_t;
-        let p_euro =
-            k * (-r * t_mat).exp() * norm_cdf_smooth(-d2) - s * (-q * t_mat).exp() * norm_cdf_smooth(-d1);
+        let p_euro = k * (-r * t_mat).exp() * norm_cdf_smooth(-d2)
+            - s * (-q * t_mat).exp() * norm_cdf_smooth(-d1);
 
         // Perpetual / finite-horizon smooth exercise boundary B(u)
         let b_hat = (r - q) / sig2 - half;
@@ -4573,7 +4573,7 @@ mod carr_jarrow_myneni_early_exercise_mod {
             let d2_b = d1_b - sig * su;
             let integrand = r * k * (-r * u).exp() * norm_cdf_smooth(-d2_b)
                 - q * s * (-q * u).exp() * norm_cdf_smooth(-d1_b);
-            eep = eep + w * integrand.max_val(T::from_f64(1e-6));
+            eep += w * integrand.max_val(T::from_f64(1e-6));
         }
 
         let p_amer = p_euro + eep;
@@ -4605,7 +4605,9 @@ mod carr_jarrow_myneni_early_exercise_mod {
             assert!(base.european_put_price > 5.0);
             assert!(base.early_exercise_premium > 0.20);
             assert!(base.american_put_price > base.european_put_price);
-            assert!(base.initial_exercise_boundary < 100.0 && base.initial_exercise_boundary > 60.0);
+            assert!(
+                base.initial_exercise_boundary < 100.0 && base.initial_exercise_boundary > 60.0
+            );
 
             let ad = evaluate_carr_jarrow_myneni_early_exercise_premium_decomposition(
                 &CarrJarrowMyneniEarlyExerciseSpec {
@@ -4640,6 +4642,6 @@ mod carr_jarrow_myneni_early_exercise_mod {
     }
 }
 pub use carr_jarrow_myneni_early_exercise_mod::{
-    evaluate_carr_jarrow_myneni_early_exercise_premium_decomposition,
     CarrJarrowMyneniEarlyExerciseAnalytics, CarrJarrowMyneniEarlyExerciseSpec,
+    evaluate_carr_jarrow_myneni_early_exercise_premium_decomposition,
 };

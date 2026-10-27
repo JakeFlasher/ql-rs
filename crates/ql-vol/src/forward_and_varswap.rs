@@ -4111,20 +4111,25 @@ mod dew_becker_giglio_forward_variance_mod {
         let one = T::from_f64(1.0);
         let v_t = spec.spot_variance.max_val(T::from_f64(1e-4));
         let v_bar = spec.long_run_variance.max_val(T::from_f64(1e-4));
-        let lam_rv = spec.realized_variance_shock_price.max_val(T::from_f64(0.05));
+        let lam_rv = spec
+            .realized_variance_shock_price
+            .max_val(T::from_f64(0.05));
         let lam_fv = spec.forward_variance_news_price.max_val(T::from_f64(0.005));
         let n_mo = spec.forward_horizon_months.max_val(T::from_f64(0.5));
 
         let decay = (-T::from_f64(0.38) * n_mo).exp();
-        let fwd_strike = v_bar + decay * (v_t - v_bar)
-            + T::from_f64(0.004) * (lam_rv * (-T::from_f64(1.2) * n_mo).exp() + lam_fv * (one - decay));
+        let fwd_strike = v_bar
+            + decay * (v_t - v_bar)
+            + T::from_f64(0.004)
+                * (lam_rv * (-T::from_f64(1.2) * n_mo).exp() + lam_fv * (one - decay));
 
         // Long 1-month variance swap has large negative Sharpe (~ -1.2 to -1.5)
         let spot_sharpe = -(lam_rv * (v_t / v_bar).sqrt() + T::from_f64(0.25) * lam_fv);
         // Forward variance claim at horizon n has heavily attenuated RV exposure
         let fwd_sharpe = -(lam_rv * (-T::from_f64(1.1) * n_mo).exp() + lam_fv * decay);
 
-        let front_conc = spot_sharpe.abs() / (spot_sharpe.abs() + fwd_sharpe.abs()).max_val(T::from_f64(1e-6));
+        let front_conc =
+            spot_sharpe.abs() / (spot_sharpe.abs() + fwd_sharpe.abs()).max_val(T::from_f64(1e-6));
 
         DewBeckerGiglioForwardVarianceAnalytics {
             spot_realized_variance_sharpe: spot_sharpe,
@@ -4178,11 +4183,14 @@ mod dew_becker_giglio_forward_variance_mod {
                 let mut xm = x0;
                 xp[i] += h;
                 xm[i] -= h;
-                let fd = (obj(
-                    &evaluate_dew_becker_giglio_le_rodriguez_forward_variance_claim(&mk(xp)),
-                ) - obj(
-                    &evaluate_dew_becker_giglio_le_rodriguez_forward_variance_claim(&mk(xm)),
-                )) / (2.0 * h);
+                let fd =
+                    (obj(&evaluate_dew_becker_giglio_le_rodriguez_forward_variance_claim(&mk(xp)))
+                        - obj(
+                            &evaluate_dew_becker_giglio_le_rodriguez_forward_variance_claim(&mk(
+                                xm,
+                            )),
+                        ))
+                        / (2.0 * h);
                 assert!(ad_obj.d[i].abs() > 1e-9);
                 assert!((ad_obj.d[i] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
             }
@@ -4190,6 +4198,6 @@ mod dew_becker_giglio_forward_variance_mod {
     }
 }
 pub use dew_becker_giglio_forward_variance_mod::{
-    evaluate_dew_becker_giglio_le_rodriguez_forward_variance_claim,
     DewBeckerGiglioForwardVarianceAnalytics, DewBeckerGiglioForwardVarianceSpec,
+    evaluate_dew_becker_giglio_le_rodriguez_forward_variance_claim,
 };

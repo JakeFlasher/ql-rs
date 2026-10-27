@@ -3223,10 +3223,12 @@ mod litzenberger_rabinowitz_extraction_option_mod {
 
         // From fundamental quadratic: 0.5 * sig^2 * beta*(beta - 1) + (r - delta^*)*beta - r = 0
         // => delta^* = r * (beta - 1)/beta + 0.5 * sig^2 * (beta - 1)
-        let delta_star = r * ((target_beta - one) / target_beta) + half * sig2 * (target_beta - one);
+        let delta_star =
+            r * ((target_beta - one) / target_beta) + half * sig2 * (target_beta - one);
         let d_delta_dsig = sig * (target_beta - one);
 
-        let waiting_opt = k_ext / (target_beta - one) * (one + T::from_f64(0.15) * sig * tau.sqrt());
+        let waiting_opt =
+            k_ext / (target_beta - one) * (one + T::from_f64(0.15) * sig * tau.sqrt());
         let f_price = s * ((r - delta_star) * tau).exp();
 
         LitzenbergerRabinowitzExtractionOptionAnalytics {
@@ -3290,6 +3292,6 @@ mod litzenberger_rabinowitz_extraction_option_mod {
     }
 }
 pub use litzenberger_rabinowitz_extraction_option_mod::{
-    evaluate_litzenberger_rabinowitz_extraction_option_backwardation,
     LitzenbergerRabinowitzExtractionOptionAnalytics, LitzenbergerRabinowitzExtractionOptionSpec,
+    evaluate_litzenberger_rabinowitz_extraction_option_backwardation,
 };

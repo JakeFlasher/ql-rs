@@ -4035,10 +4035,16 @@ mod longstaff_callable_treasury_puzzle_mod {
     pub fn evaluate_longstaff_callable_treasury_negative_option_puzzle<T: Real>(
         spec: &LongstaffCallableTreasuryPuzzleSpec<T>,
     ) -> LongstaffCallableTreasuryPuzzleAnalytics<T> {
-        let p_strips = spec.strips_replicated_straight_price.max_val(T::from_f64(50.0));
-        let c_true = spec.embedded_call_intrinsic_vol_value.max_val(T::from_f64(0.01));
+        let p_strips = spec
+            .strips_replicated_straight_price
+            .max_val(T::from_f64(50.0));
+        let c_true = spec
+            .embedded_call_intrinsic_vol_value
+            .max_val(T::from_f64(0.01));
         let illiq = spec.strips_illiquidity_premium.max_val(T::from_f64(0.01));
-        let ctd = spec.deliverable_ctd_convenience_value.max_val(T::from_f64(0.01));
+        let ctd = spec
+            .deliverable_ctd_convenience_value
+            .max_val(T::from_f64(0.01));
         let tax = spec.tax_timing_straddle_benefit.max_val(T::from_f64(0.01));
 
         let wedge = illiq + ctd + tax;
@@ -4095,9 +4101,12 @@ mod longstaff_callable_treasury_puzzle_mod {
                 let mut xm = x0;
                 xp[i] += h;
                 xm[i] -= h;
-                let fd = (obj(&evaluate_longstaff_callable_treasury_negative_option_puzzle(&mk(xp)))
-                    - obj(&evaluate_longstaff_callable_treasury_negative_option_puzzle(&mk(xm))))
-                    / (2.0 * h);
+                let fd =
+                    (obj(&evaluate_longstaff_callable_treasury_negative_option_puzzle(&mk(xp)))
+                        - obj(
+                            &evaluate_longstaff_callable_treasury_negative_option_puzzle(&mk(xm)),
+                        ))
+                        / (2.0 * h);
                 assert!(ad_obj.d[i].abs() > 1e-9);
                 assert!((ad_obj.d[i] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
             }
@@ -4105,6 +4114,6 @@ mod longstaff_callable_treasury_puzzle_mod {
     }
 }
 pub use longstaff_callable_treasury_puzzle_mod::{
-    evaluate_longstaff_callable_treasury_negative_option_puzzle,
     LongstaffCallableTreasuryPuzzleAnalytics, LongstaffCallableTreasuryPuzzleSpec,
+    evaluate_longstaff_callable_treasury_negative_option_puzzle,
 };

@@ -5225,6 +5225,6 @@ mod lettau_pelger_risk_premium_pca_mod {
     }
 }
 pub use lettau_pelger_risk_premium_pca_mod::{
-    evaluate_lettau_pelger_risk_premium_pca_eigenvalue, LettauPelgerRiskPremiumPcaAnalytics,
-    LettauPelgerRiskPremiumPcaSpec,
+    LettauPelgerRiskPremiumPcaAnalytics, LettauPelgerRiskPremiumPcaSpec,
+    evaluate_lettau_pelger_risk_premium_pca_eigenvalue,
 };
