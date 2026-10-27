@@ -8537,3 +8537,115 @@ mod cherubini_contingent_cds_cva_tests {
         }
     }
 }
+
+/// Configuration for the Rosen & Saunders (2012, *Journal of Risk Management in
+/// Financial Institutions* 5(3), 252-272) latent factor copula wrong-way-risk CVA model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RosenSaundersWrongWayCvaSpec<S> {
+    /// Unconditional baseline expected positive exposure $\text{EPE}_0$ (as fraction of notional, e.g. 0.042).
+    pub baseline_unconditional_epe: S,
+    /// Counterparty cumulative default probability $p_D \in (0, 1)$ (e.g. 0.065).
+    pub counterparty_default_probability: S,
+    /// Credit-exposure latent factor correlation $\rho_{CM} \in (-1, 1)$ (e.g. 0.48).
+    pub credit_market_factor_correlation: S,
+    /// Market exposure volatility $\sigma_E$ over horizon (e.g. 0.35).
+    pub exposure_factor_volatility: S,
+    /// Counterparty loss given default $\text{LGD}_C$ (e.g. 0.60).
+    pub counterparty_lgd: S,
+}
+
+/// Output report for [`evaluate_rosen_saunders_copula_wrong_way_cva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RosenSaundersWrongWayCvaReport<S> {
+    /// Independence CVA charge $\text{CVA}_{\perp}$ (in bps of notional).
+    pub independence_cva_bps: S,
+    /// Conditional default-time expected positive exposure $\text{EPE}(\tau_C \le T)$.
+    pub conditional_wrong_way_epe: S,
+    /// Wrong-way risk CVA multiplier $\text{CVA}_{\text{WWR}} / \text{CVA}_{\perp}$.
+    pub wrong_way_cva_multiplier: S,
+    /// Total Rosen-Saunders copula wrong-way CVA charge (in bps of notional).
+    pub copula_wrong_way_cva_bps: S,
+}
+
+/// Evaluates the Rosen & Saunders (2012) latent factor copula wrong-way-risk CVA model.
+#[inline]
+pub fn evaluate_rosen_saunders_copula_wrong_way_cva<S: Real>(
+    cfg: &RosenSaundersWrongWayCvaSpec<S>,
+) -> RosenSaundersWrongWayCvaReport<S> {
+    let epe0 = cfg.baseline_unconditional_epe.max_val(S::from_f64(1e-4));
+    let pd = cfg
+        .counterparty_default_probability
+        .max_val(S::from_f64(1e-4))
+        .min_val(S::from_f64(0.95));
+    let rho = cfg
+        .credit_market_factor_correlation
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+    let sig_e = cfg.exposure_factor_volatility.max_val(S::from_f64(0.02));
+    let lgd = cfg.counterparty_lgd.max_val(S::from_f64(0.05));
+
+    // Conditional expectation of normal market factor given default threshold:
+    // Smooth inverse hazard mill's ratio proxy (-ln(pd))^0.62 > 0 increasing as default becomes rarer tail event
+    let tail_score = (-pd.ln()).pow(S::from_f64(0.62));
+    let wwr_exponent = rho * sig_e * tail_score - S::from_f64(0.5) * rho * rho * sig_e * sig_e;
+    let mult = wwr_exponent.exp();
+    let cond_epe = epe0 * mult;
+    let cva_ind_bps = S::from_f64(10_000.0) * lgd * pd * epe0;
+    let cva_wwr_bps = cva_ind_bps * mult;
+
+    RosenSaundersWrongWayCvaReport {
+        independence_cva_bps: cva_ind_bps,
+        conditional_wrong_way_epe: cond_epe,
+        wrong_way_cva_multiplier: mult,
+        copula_wrong_way_cva_bps: cva_wwr_bps,
+    }
+}
+
+#[cfg(test)]
+mod rosen_saunders_copula_wwr_cva_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn rosen_saunders_copula_wwr_cva_invariants_and_ad() {
+        let base = [0.042_f64, 0.065, 0.48, 0.35, 0.60];
+        let mk = |v: [f64; 5]| RosenSaundersWrongWayCvaSpec {
+            baseline_unconditional_epe: v[0],
+            counterparty_default_probability: v[1],
+            credit_market_factor_correlation: v[2],
+            exposure_factor_volatility: v[3],
+            counterparty_lgd: v[4],
+        };
+        let r0 = evaluate_rosen_saunders_copula_wrong_way_cva(&mk(base));
+        assert!(r0.independence_cva_bps > 0.0);
+        assert!(r0.wrong_way_cva_multiplier > 1.0);
+        assert!(r0.copula_wrong_way_cva_bps > r0.independence_cva_bps);
+
+        // Higher credit-market correlation rho increases wrong-way CVA
+        let mut hi_rho = base;
+        hi_rho[2] += 0.15;
+        let r_hi = evaluate_rosen_saunders_copula_wrong_way_cva(&mk(hi_rho));
+        assert!(r_hi.copula_wrong_way_cva_bps > r0.copula_wrong_way_cva_bps);
+
+        let d_cfg = RosenSaundersWrongWayCvaSpec {
+            baseline_unconditional_epe: Dual::<5>::variable(base[0], 0),
+            counterparty_default_probability: Dual::<5>::variable(base[1], 1),
+            credit_market_factor_correlation: Dual::<5>::variable(base[2], 2),
+            exposure_factor_volatility: Dual::<5>::variable(base[3], 3),
+            counterparty_lgd: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_rosen_saunders_copula_wrong_way_cva(&d_cfg).copula_wrong_way_cva_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_rosen_saunders_copula_wrong_way_cva(&mk(vp)).copula_wrong_way_cva_bps;
+            let fm = evaluate_rosen_saunders_copula_wrong_way_cva(&mk(vm)).copula_wrong_way_cva_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

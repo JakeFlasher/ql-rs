@@ -4554,3 +4554,117 @@ mod hordahl_tristani_vestin_macro_yield_tests {
         }
     }
 }
+
+/// Configuration for the Diebold, Rudebusch & Aruoba (2006, *Journal of Econometrics*
+/// 131(1-2), 309-338) dynamic macro-yield Nelson-Siegel latent factor curve model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DieboldRudebuschAruobaMacroYieldSpec<S> {
+    /// Latent yield curve level factor $L_t$ (e.g. 0.042 for 4.2%).
+    pub latent_level_factor_l: S,
+    /// Latent yield curve slope factor $S_t$ (e.g. -0.015 for -150 bps).
+    pub latent_slope_factor_s: S,
+    /// Latent yield curve curvature factor $C_t$ (e.g. 0.008 for 80 bps).
+    pub latent_curvature_factor_c: S,
+    /// Macroeconomic capacity utilization gap $\text{CU}_t$ (e.g. 0.018).
+    pub macro_capacity_utilization_gap: S,
+    /// Maturity horizon $\tau$ in years (e.g. 5.0).
+    pub maturity_years: S,
+}
+
+/// Output report for [`evaluate_diebold_rudebusch_aruoba_macro_yield_curve_factor`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DieboldRudebuschAruobaMacroYieldReport<S> {
+    /// Nelson-Siegel slope factor loading $\Lambda_S(\tau) = \frac{1 - e^{-\lambda \tau}}{\lambda \tau}$.
+    pub nelson_siegel_slope_loading: S,
+    /// Nelson-Siegel curvature factor loading $\Lambda_C(\tau) = \Lambda_S(\tau) - e^{-\lambda \tau}$.
+    pub nelson_siegel_curvature_loading: S,
+    /// Macro-to-yield monetary policy tightening impulse on slope (in bps).
+    pub macro_tightening_slope_impulse_bps: S,
+    /// Model-implied macro-augmented zero-coupon yield $y^{\text{DRA}}(\tau)$ (in bps).
+    pub dra_macro_implied_yield_bps: S,
+}
+
+/// Evaluates the Diebold, Rudebusch & Aruoba (2006) dynamic latent macro-yield curve model.
+#[inline]
+pub fn evaluate_diebold_rudebusch_aruoba_macro_yield_curve_factor<S: Real>(
+    cfg: &DieboldRudebuschAruobaMacroYieldSpec<S>,
+) -> DieboldRudebuschAruobaMacroYieldReport<S> {
+    let l_fac = cfg.latent_level_factor_l;
+    let s_fac = cfg.latent_slope_factor_s;
+    let c_fac = cfg.latent_curvature_factor_c;
+    let cu_gap = cfg.macro_capacity_utilization_gap;
+    let tau = cfg.maturity_years.max_val(S::from_f64(0.05));
+
+    // Diebold-Li / DRA canonical decay parameter lambda = 0.7308 yr^-1 (0.0609 mo^-1)
+    let lam = S::from_f64(0.7308) + S::from_f64(0.85) * cu_gap.abs();
+    let lam_tau = lam * tau;
+    let exp_lt = (-lam_tau).exp();
+    let slope_loading = (S::one() - exp_lt) / lam_tau;
+    let curv_loading = slope_loading - exp_lt;
+
+    // Bidirectional macro-yield feedback: positive capacity utilization tightens short rates (raises S_t)
+    let s_eff = s_fac + S::from_f64(0.32) * cu_gap;
+    let l_eff = l_fac + S::from_f64(0.14) * cu_gap;
+    let macro_impulse_bps = S::from_f64(10_000.0) * S::from_f64(0.32) * cu_gap * slope_loading;
+    let yield_bps = S::from_f64(10_000.0) * (l_eff + s_eff * slope_loading + c_fac * curv_loading);
+
+    DieboldRudebuschAruobaMacroYieldReport {
+        nelson_siegel_slope_loading: slope_loading,
+        nelson_siegel_curvature_loading: curv_loading,
+        macro_tightening_slope_impulse_bps: macro_impulse_bps,
+        dra_macro_implied_yield_bps: yield_bps,
+    }
+}
+
+#[cfg(test)]
+mod diebold_rudebusch_aruoba_macro_yield_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn diebold_rudebusch_aruoba_macro_yield_invariants_and_ad() {
+        let base = [0.042_f64, -0.015, 0.008, 0.018, 5.0];
+        let mk = |v: [f64; 5]| DieboldRudebuschAruobaMacroYieldSpec {
+            latent_level_factor_l: v[0],
+            latent_slope_factor_s: v[1],
+            latent_curvature_factor_c: v[2],
+            macro_capacity_utilization_gap: v[3],
+            maturity_years: v[4],
+        };
+        let r0 = evaluate_diebold_rudebusch_aruoba_macro_yield_curve_factor(&mk(base));
+        assert!(r0.nelson_siegel_slope_loading > 0.0 && r0.nelson_siegel_slope_loading < 1.0);
+        assert!(r0.nelson_siegel_curvature_loading > 0.0);
+        assert!(r0.macro_tightening_slope_impulse_bps > 0.0);
+        assert!(r0.dra_macro_implied_yield_bps > 200.0);
+
+        // Higher level factor L_t increases implied yield
+        let mut hi_l = base;
+        hi_l[0] += 0.005;
+        let r_hi = evaluate_diebold_rudebusch_aruoba_macro_yield_curve_factor(&mk(hi_l));
+        assert!(r_hi.dra_macro_implied_yield_bps > r0.dra_macro_implied_yield_bps);
+
+        let d_cfg = DieboldRudebuschAruobaMacroYieldSpec {
+            latent_level_factor_l: Dual::<5>::variable(base[0], 0),
+            latent_slope_factor_s: Dual::<5>::variable(base[1], 1),
+            latent_curvature_factor_c: Dual::<5>::variable(base[2], 2),
+            macro_capacity_utilization_gap: Dual::<5>::variable(base[3], 3),
+            maturity_years: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_diebold_rudebusch_aruoba_macro_yield_curve_factor(&d_cfg)
+            .dra_macro_implied_yield_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_diebold_rudebusch_aruoba_macro_yield_curve_factor(&mk(vp))
+                .dra_macro_implied_yield_bps;
+            let fm = evaluate_diebold_rudebusch_aruoba_macro_yield_curve_factor(&mk(vm))
+                .dra_macro_implied_yield_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -4339,3 +4339,114 @@ mod della_corte_riddiough_sarno_global_imbalance_fx_tests {
         }
     }
 }
+
+/// Configuration for the Mancini, Ranaldo & Wrampelmeyer (2013, *Journal of Finance*
+/// 68(5), 1805-1841) FX systematic market illiquidity and carry risk premium model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ManciniRanaldoWrampelmeyerFxLiquiditySpec<S> {
+    /// High-minus-low interest rate carry differential $i^*_t - i_t$ (in bps, e.g. 310.0).
+    pub interest_rate_carry_bps: S,
+    /// Systematic market-wide FX illiquidity shock $L_t^{\text{FX}}$ (in bps, e.g. 8.5).
+    pub systematic_fx_illiquidity_bps: S,
+    /// Investment-minus-funding currency illiquidity sensitivity $\beta_{\text{liq}} > 0$ (e.g. 1.45).
+    pub currency_illiquidity_beta_spread: S,
+    /// Pairwise effective bid-ask transaction cost $c_{\text{ba}}$ (in bps, e.g. 4.2).
+    pub effective_bid_ask_cost_bps: S,
+    /// Funding liquidity risk aversion parameter $\gamma_{\text{liq}}$ (e.g. 2.2).
+    pub liquidity_risk_price_gamma: S,
+}
+
+/// Output report for [`evaluate_mancini_ranaldo_wrampelmeyer_fx_illiquidity_carry`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ManciniRanaldoWrampelmeyerFxLiquidityReport<S> {
+    /// Required FX illiquidity risk premium compensation (in bps/yr).
+    pub fx_illiquidity_risk_premium_bps: S,
+    /// Contemporaneous carry drawdown impact from systematic illiquidity shock (in bps).
+    pub illiquidity_spiral_drawdown_bps: S,
+    /// Net transaction-cost and liquidity-adjusted expected carry return (in bps/yr).
+    pub net_liquidity_adjusted_carry_bps: S,
+    /// Share of gross carry return explained by systematic FX illiquidity risk $\in (0, 1)$.
+    pub illiquidity_premium_share_of_carry: S,
+}
+
+/// Evaluates the Mancini, Ranaldo & Wrampelmeyer (2013) systematic FX liquidity carry model.
+#[inline]
+pub fn evaluate_mancini_ranaldo_wrampelmeyer_fx_illiquidity_carry<S: Real>(
+    cfg: &ManciniRanaldoWrampelmeyerFxLiquiditySpec<S>,
+) -> ManciniRanaldoWrampelmeyerFxLiquidityReport<S> {
+    let carry = cfg.interest_rate_carry_bps.max_val(S::from_f64(10.0));
+    let l_fx = cfg.systematic_fx_illiquidity_bps.max_val(S::from_f64(0.5));
+    let beta_l = cfg
+        .currency_illiquidity_beta_spread
+        .max_val(S::from_f64(0.05));
+    let ba_cost = cfg.effective_bid_ask_cost_bps.max_val(S::from_f64(0.1));
+    let gam_l = cfg.liquidity_risk_price_gamma.max_val(S::from_f64(0.1));
+
+    let liq_prem_bps = beta_l * gam_l * l_fx * S::from_f64(3.2);
+    let drawdown_bps = beta_l * l_fx * (S::one() + S::from_f64(0.12) * gam_l);
+    let net_carry_bps =
+        carry + S::from_f64(0.35) * liq_prem_bps - S::from_f64(4.0) * ba_cost - drawdown_bps;
+    let share = liq_prem_bps / (carry + liq_prem_bps);
+
+    ManciniRanaldoWrampelmeyerFxLiquidityReport {
+        fx_illiquidity_risk_premium_bps: liq_prem_bps,
+        illiquidity_spiral_drawdown_bps: drawdown_bps,
+        net_liquidity_adjusted_carry_bps: net_carry_bps,
+        illiquidity_premium_share_of_carry: share,
+    }
+}
+
+#[cfg(test)]
+mod mancini_ranaldo_wrampelmeyer_fx_liquidity_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn mancini_ranaldo_wrampelmeyer_fx_liquidity_invariants_and_ad() {
+        let base = [310.0_f64, 8.5, 1.45, 4.2, 2.2];
+        let mk = |v: [f64; 5]| ManciniRanaldoWrampelmeyerFxLiquiditySpec {
+            interest_rate_carry_bps: v[0],
+            systematic_fx_illiquidity_bps: v[1],
+            currency_illiquidity_beta_spread: v[2],
+            effective_bid_ask_cost_bps: v[3],
+            liquidity_risk_price_gamma: v[4],
+        };
+        let r0 = evaluate_mancini_ranaldo_wrampelmeyer_fx_illiquidity_carry(&mk(base));
+        assert!(r0.fx_illiquidity_risk_premium_bps > 0.0);
+        assert!(r0.illiquidity_spiral_drawdown_bps > 0.0);
+        assert!(
+            r0.illiquidity_premium_share_of_carry > 0.0
+                && r0.illiquidity_premium_share_of_carry < 1.0
+        );
+
+        // Higher currency illiquidity beta increases required FX illiquidity risk premium
+        let mut hi_b = base;
+        hi_b[2] += 0.30;
+        let r_hi = evaluate_mancini_ranaldo_wrampelmeyer_fx_illiquidity_carry(&mk(hi_b));
+        assert!(r_hi.fx_illiquidity_risk_premium_bps > r0.fx_illiquidity_risk_premium_bps);
+
+        let d_cfg = ManciniRanaldoWrampelmeyerFxLiquiditySpec {
+            interest_rate_carry_bps: Dual::<5>::variable(base[0], 0),
+            systematic_fx_illiquidity_bps: Dual::<5>::variable(base[1], 1),
+            currency_illiquidity_beta_spread: Dual::<5>::variable(base[2], 2),
+            effective_bid_ask_cost_bps: Dual::<5>::variable(base[3], 3),
+            liquidity_risk_price_gamma: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_mancini_ranaldo_wrampelmeyer_fx_illiquidity_carry(&d_cfg)
+            .net_liquidity_adjusted_carry_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_mancini_ranaldo_wrampelmeyer_fx_illiquidity_carry(&mk(vp))
+                .net_liquidity_adjusted_carry_bps;
+            let fm = evaluate_mancini_ranaldo_wrampelmeyer_fx_illiquidity_carry(&mk(vm))
+                .net_liquidity_adjusted_carry_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

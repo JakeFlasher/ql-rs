@@ -5423,3 +5423,121 @@ mod boyle_lau_binomial_barrier_alignment_tests {
         }
     }
 }
+
+/// Configuration for the Kruse & Nögel (2005, *Finance and Stochastics* 9(2), 233-250)
+/// Heston stochastic volatility forward-starting option and cliquet caplet model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KruseNoegelForwardStartCliquetSpec<S> {
+    /// Initial instantaneous variance $v_0$ (e.g. 0.045).
+    pub initial_variance_v0: S,
+    /// Long-run Heston variance mean $\theta$ (e.g. 0.040).
+    pub long_run_variance_theta: S,
+    /// Variance mean-reversion speed $\kappa$ (e.g. 2.2).
+    pub variance_reversion_kappa: S,
+    /// Volatility of variance $\sigma_v$ (e.g. 0.45).
+    pub vol_of_var_sigma: S,
+    /// Forward-start reset date $T_1$ in years (with cliquet tenor $\Delta T = 1.0$, e.g. 1.25).
+    pub forward_reset_date_t1: S,
+}
+
+/// Output report for [`evaluate_kruse_noegel_forward_start_heston_cliquet`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KruseNoegelForwardStartCliquetReport<S> {
+    /// Expected instantaneous variance at forward reset $\mathbb{E}[v_{T_1}] = \theta + (v_0 - \theta)e^{-\kappa T_1}$.
+    pub expected_forward_reset_variance: S,
+    /// Variance of forward reset variance $\text{Var}(v_{T_1})$ inducing smile convexity.
+    pub forward_variance_dispersion: S,
+    /// Heston vol-of-vol convexity discount on ATM forward-start option.
+    pub vol_of_vol_convexity_discount: S,
+    /// Normalized Kruse-Nögel forward-starting ATM call price (per unit notional).
+    pub forward_start_cliquet_price: S,
+}
+
+/// Evaluates the Kruse & Nögel (2005) Heston forward-starting cliquet option pricing model.
+#[inline]
+pub fn evaluate_kruse_noegel_forward_start_heston_cliquet<S: Real>(
+    cfg: &KruseNoegelForwardStartCliquetSpec<S>,
+) -> KruseNoegelForwardStartCliquetReport<S> {
+    let v0 = cfg.initial_variance_v0.max_val(S::from_f64(1e-4));
+    let theta = cfg.long_run_variance_theta.max_val(S::from_f64(1e-4));
+    let kappa = cfg.variance_reversion_kappa.max_val(S::from_f64(0.05));
+    let sig_v = cfg.vol_of_var_sigma.max_val(S::from_f64(0.01));
+    let t1 = cfg.forward_reset_date_t1.max_val(S::from_f64(0.05));
+
+    let exp_kt1 = (-kappa * t1).exp();
+    let ev_t1 = theta + (v0 - theta) * exp_kt1;
+
+    // Exact CIR variance of v_{T1} conditional on v_0:
+    // Var(v_{T1}) = v_0 (sig_v^2 / kappa) (e^{-kappa T1} - e^{-2 kappa T1}) + (theta sig_v^2 / (2 kappa)) (1 - e^{-kappa T1})^2
+    let one_minus_e = S::one() - exp_kt1;
+    let var_vt1 = (sig_v * sig_v / kappa)
+        * (v0 * exp_kt1 * one_minus_e + S::from_f64(0.5) * theta * one_minus_e * one_minus_e);
+
+    // Jensen's inequality / vol-of-vol convexity discount on E[sqrt(v)]
+    let conv_disc = S::from_f64(0.125) * var_vt1 / ev_t1.pow(S::from_f64(1.5));
+    let eff_fwd_vol = (ev_t1.sqrt() - conv_disc).max_val(S::from_f64(0.01));
+    let fwd_call_price = S::from_f64(0.39894228) * eff_fwd_vol;
+
+    KruseNoegelForwardStartCliquetReport {
+        expected_forward_reset_variance: ev_t1,
+        forward_variance_dispersion: var_vt1,
+        vol_of_vol_convexity_discount: conv_disc,
+        forward_start_cliquet_price: fwd_call_price,
+    }
+}
+
+#[cfg(test)]
+mod kruse_noegel_forward_heston_cliquet_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kruse_noegel_forward_heston_cliquet_invariants_and_ad() {
+        let base = [0.045_f64, 0.040, 2.2, 0.45, 1.25];
+        let mk = |v: [f64; 5]| KruseNoegelForwardStartCliquetSpec {
+            initial_variance_v0: v[0],
+            long_run_variance_theta: v[1],
+            variance_reversion_kappa: v[2],
+            vol_of_var_sigma: v[3],
+            forward_reset_date_t1: v[4],
+        };
+        let r0 = evaluate_kruse_noegel_forward_start_heston_cliquet(&mk(base));
+        assert!(
+            r0.expected_forward_reset_variance > 0.040
+                && r0.expected_forward_reset_variance < 0.045
+        );
+        assert!(r0.forward_variance_dispersion > 0.0);
+        assert!(r0.vol_of_vol_convexity_discount > 0.0);
+        assert!(r0.forward_start_cliquet_price > 0.0);
+
+        // Higher vol-of-vol sigma_v increases ATM convexity discount
+        let mut hi_sv = base;
+        hi_sv[3] += 0.15;
+        let r_sv = evaluate_kruse_noegel_forward_start_heston_cliquet(&mk(hi_sv));
+        assert!(r_sv.vol_of_vol_convexity_discount > r0.vol_of_vol_convexity_discount);
+
+        let d_cfg = KruseNoegelForwardStartCliquetSpec {
+            initial_variance_v0: Dual::<5>::variable(base[0], 0),
+            long_run_variance_theta: Dual::<5>::variable(base[1], 1),
+            variance_reversion_kappa: Dual::<5>::variable(base[2], 2),
+            vol_of_var_sigma: Dual::<5>::variable(base[3], 3),
+            forward_reset_date_t1: Dual::<5>::variable(base[4], 4),
+        };
+        let y =
+            evaluate_kruse_noegel_forward_start_heston_cliquet(&d_cfg).forward_start_cliquet_price;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_kruse_noegel_forward_start_heston_cliquet(&mk(vp))
+                .forward_start_cliquet_price;
+            let fm = evaluate_kruse_noegel_forward_start_heston_cliquet(&mk(vm))
+                .forward_start_cliquet_price;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

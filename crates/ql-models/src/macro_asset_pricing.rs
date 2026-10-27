@@ -8176,3 +8176,112 @@ mod belo_lin_vitorino_brand_capital_sdf_tests {
         }
     }
 }
+
+/// Configuration for the Garlappi & Song (2017, *Review of Financial Studies*
+/// 30(4), 1192-1237) capital utilization, market power & investment shock SDF model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GarlappiSongCapitalUtilizationSdfConfig<S> {
+    /// Product market price-cost markup $\mu_p \ge 1$ (e.g. 1.25).
+    pub monopoly_markup_ratio: S,
+    /// Capital utilization elasticity $\xi_u > 0$ (inverse depreciation convexity, e.g. 0.65).
+    pub utilization_elasticity_xi: S,
+    /// Investment-specific technology (IST) shock volatility $\sigma_z$ (e.g. 0.085).
+    pub ist_shock_volatility: S,
+    /// Firm growth-option / investment intensity beta $\beta_{\text{inv}}$ (e.g. 1.15).
+    pub firm_investment_beta: S,
+    /// Intertemporal elasticity / risk aversion curvature $\gamma$ (e.g. 4.5).
+    pub household_risk_aversion_gamma: S,
+}
+
+/// Output report for [`evaluate_garlappi_song_capital_utilization_monopoly_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GarlappiSongCapitalUtilizationSdfReport<S> {
+    /// Equilibrium output-to-IST shock elasticity $\epsilon_{Y,z}$ amplified by utilization and markup.
+    pub output_ist_shock_elasticity: S,
+    /// Market price of investment-specific technology risk $\lambda_{\text{IST}}$.
+    pub ist_market_price_of_risk: S,
+    /// Expected equity risk premium from utilization-adjusted IST exposure (in bps/yr).
+    pub utilization_adjusted_equity_premium_bps: S,
+    /// Stochastic discount factor variance $\text{Var}(M_{t+1})$.
+    pub sdf_variance: S,
+}
+
+/// Evaluates the Garlappi & Song (2017) capital utilization & monopoly power IST SDF model.
+#[inline]
+pub fn evaluate_garlappi_song_capital_utilization_monopoly_sdf<S: Real>(
+    cfg: &GarlappiSongCapitalUtilizationSdfConfig<S>,
+) -> GarlappiSongCapitalUtilizationSdfReport<S> {
+    let markup = cfg.monopoly_markup_ratio.max_val(S::from_f64(1.01));
+    let xi_u = cfg.utilization_elasticity_xi.max_val(S::from_f64(0.05));
+    let sig_z = cfg.ist_shock_volatility.max_val(S::from_f64(0.01));
+    let beta_i = cfg.firm_investment_beta;
+    let gamma = cfg.household_risk_aversion_gamma.max_val(S::from_f64(0.5));
+
+    // With market power (markup > 1) and flexible utilization xi_u, positive IST shocks expand utilization & output
+    let profit_share = (markup - S::one()) / markup;
+    let out_elast = xi_u * (S::from_f64(0.45) + S::from_f64(1.2) * profit_share);
+    let lambda_ist = gamma * sig_z * (out_elast - S::from_f64(0.18));
+    let erp_bps = S::from_f64(10_000.0) * beta_i * sig_z * lambda_ist;
+    let sdf_var = lambda_ist * lambda_ist + S::from_f64(0.025) * gamma;
+
+    GarlappiSongCapitalUtilizationSdfReport {
+        output_ist_shock_elasticity: out_elast,
+        ist_market_price_of_risk: lambda_ist,
+        utilization_adjusted_equity_premium_bps: erp_bps,
+        sdf_variance: sdf_var,
+    }
+}
+
+#[cfg(test)]
+mod garlappi_song_capital_utilization_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn garlappi_song_capital_utilization_sdf_invariants_and_ad() {
+        let base = [1.25_f64, 0.65, 0.085, 1.15, 4.5];
+        let mk = |v: [f64; 5]| GarlappiSongCapitalUtilizationSdfConfig {
+            monopoly_markup_ratio: v[0],
+            utilization_elasticity_xi: v[1],
+            ist_shock_volatility: v[2],
+            firm_investment_beta: v[3],
+            household_risk_aversion_gamma: v[4],
+        };
+        let r0 = evaluate_garlappi_song_capital_utilization_monopoly_sdf(&mk(base));
+        assert!(r0.output_ist_shock_elasticity > 0.18);
+        assert!(r0.ist_market_price_of_risk > 0.0);
+        assert!(r0.utilization_adjusted_equity_premium_bps > 0.0);
+        assert!(r0.sdf_variance > 0.0);
+
+        // Higher utilization elasticity increases output response and IST price of risk
+        let mut hi_u = base;
+        hi_u[1] += 0.15;
+        let r_hi = evaluate_garlappi_song_capital_utilization_monopoly_sdf(&mk(hi_u));
+        assert!(r_hi.output_ist_shock_elasticity > r0.output_ist_shock_elasticity);
+        assert!(r_hi.ist_market_price_of_risk > r0.ist_market_price_of_risk);
+
+        let d_cfg = GarlappiSongCapitalUtilizationSdfConfig {
+            monopoly_markup_ratio: Dual::<5>::variable(base[0], 0),
+            utilization_elasticity_xi: Dual::<5>::variable(base[1], 1),
+            ist_shock_volatility: Dual::<5>::variable(base[2], 2),
+            firm_investment_beta: Dual::<5>::variable(base[3], 3),
+            household_risk_aversion_gamma: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_garlappi_song_capital_utilization_monopoly_sdf(&d_cfg)
+            .utilization_adjusted_equity_premium_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_garlappi_song_capital_utilization_monopoly_sdf(&mk(vp))
+                .utilization_adjusted_equity_premium_bps;
+            let fm = evaluate_garlappi_song_capital_utilization_monopoly_sdf(&mk(vm))
+                .utilization_adjusted_equity_premium_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

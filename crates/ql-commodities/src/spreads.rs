@@ -5338,3 +5338,111 @@ mod sorensen_seasonal_agricultural_futures_tests {
         }
     }
 }
+
+/// Configuration for the Casassus, Liu & Tang (2013, *Review of Financial Studies*
+/// 26(5), 1324-1362) economic-linkage & relative-scarcity commodity spread model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CasassusLiuTangCommoditySpreadSpec<S> {
+    /// Upstream-downstream log price spread $X_t = \ln P_{2,t} - \alpha_{12}\ln P_{1,t}$ (e.g. 0.085).
+    pub relative_scarcity_log_spread: S,
+    /// Production input-output linkage intensity $\alpha_{12} > 0$ (e.g. 0.68).
+    pub production_linkage_intensity: S,
+    /// Cross-commodity feedback speed $\kappa_{\text{net}} > 0$ (e.g. 1.35).
+    pub network_cointegration_speed: S,
+    /// Downstream convenience yield differential $\delta_{2,t} - \delta_{1,t}$ (e.g. 0.032).
+    pub convenience_yield_differential: S,
+    /// Spread volatility $\sigma_{\text{spr}}$ (e.g. 0.22).
+    pub spread_volatility: S,
+}
+
+/// Output report for [`evaluate_casassus_liu_tang_production_network_commodity_spread`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CasassusLiuTangCommoditySpreadReport<S> {
+    /// Equilibrium feedback drift on the downstream commodity (in bps/yr).
+    pub equilibrium_spread_reversion_drift_bps: S,
+    /// Cross-commodity linkage beta $\beta_{\text{link}}$ on upstream scarcity.
+    pub economic_linkage_scarcity_beta: S,
+    /// Expected futures spread excess return (in bps/yr).
+    pub expected_futures_spread_return_bps: S,
+    /// Annualized network spread trade Sharpe ratio.
+    pub network_spread_sharpe_ratio: S,
+}
+
+/// Evaluates the Casassus, Liu & Tang (2013) economic-linkage commodity futures spread model.
+#[inline]
+pub fn evaluate_casassus_liu_tang_production_network_commodity_spread<S: Real>(
+    cfg: &CasassusLiuTangCommoditySpreadSpec<S>,
+) -> CasassusLiuTangCommoditySpreadReport<S> {
+    let x_spr = cfg.relative_scarcity_log_spread;
+    let alpha = cfg.production_linkage_intensity.max_val(S::from_f64(0.05));
+    let kap = cfg.network_cointegration_speed.max_val(S::from_f64(0.10));
+    let dy_diff = cfg.convenience_yield_differential;
+    let sig = cfg.spread_volatility.max_val(S::from_f64(0.02));
+
+    // Co-integrated feedback: high relative scarcity log spread reverts at rate kappa * alpha
+    let link_beta = alpha * kap / (S::one() + S::from_f64(0.45) * alpha);
+    let rev_drift_bps = S::from_f64(10_000.0) * (-link_beta * x_spr);
+    let expected_ret_bps = S::from_f64(10_000.0)
+        * (link_beta * x_spr + S::from_f64(0.75) * dy_diff + S::from_f64(0.25) * sig * sig);
+    let sharpe = (expected_ret_bps / S::from_f64(10_000.0)) / sig;
+
+    CasassusLiuTangCommoditySpreadReport {
+        equilibrium_spread_reversion_drift_bps: rev_drift_bps,
+        economic_linkage_scarcity_beta: link_beta,
+        expected_futures_spread_return_bps: expected_ret_bps,
+        network_spread_sharpe_ratio: sharpe,
+    }
+}
+
+#[cfg(test)]
+mod casassus_liu_tang_commodity_network_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn casassus_liu_tang_commodity_network_invariants_and_ad() {
+        let base = [0.085_f64, 0.68, 1.35, 0.032, 0.22];
+        let mk = |v: [f64; 5]| CasassusLiuTangCommoditySpreadSpec {
+            relative_scarcity_log_spread: v[0],
+            production_linkage_intensity: v[1],
+            network_cointegration_speed: v[2],
+            convenience_yield_differential: v[3],
+            spread_volatility: v[4],
+        };
+        let r0 = evaluate_casassus_liu_tang_production_network_commodity_spread(&mk(base));
+        assert!(r0.economic_linkage_scarcity_beta > 0.0);
+        assert!(r0.equilibrium_spread_reversion_drift_bps < 0.0);
+        assert!(r0.expected_futures_spread_return_bps > 0.0);
+        assert!(r0.network_spread_sharpe_ratio > 0.0);
+
+        // Stronger production linkage intensity increases scarcity feedback beta
+        let mut hi_a = base;
+        hi_a[1] += 0.15;
+        let r_hi = evaluate_casassus_liu_tang_production_network_commodity_spread(&mk(hi_a));
+        assert!(r_hi.economic_linkage_scarcity_beta > r0.economic_linkage_scarcity_beta);
+
+        let d_cfg = CasassusLiuTangCommoditySpreadSpec {
+            relative_scarcity_log_spread: Dual::<5>::variable(base[0], 0),
+            production_linkage_intensity: Dual::<5>::variable(base[1], 1),
+            network_cointegration_speed: Dual::<5>::variable(base[2], 2),
+            convenience_yield_differential: Dual::<5>::variable(base[3], 3),
+            spread_volatility: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_casassus_liu_tang_production_network_commodity_spread(&d_cfg)
+            .expected_futures_spread_return_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_casassus_liu_tang_production_network_commodity_spread(&mk(vp))
+                .expected_futures_spread_return_bps;
+            let fm = evaluate_casassus_liu_tang_production_network_commodity_spread(&mk(vm))
+                .expected_futures_spread_return_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

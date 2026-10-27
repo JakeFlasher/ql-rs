@@ -8018,3 +8018,111 @@ mod corsi_reno_persistent_leverage_har_tests {
         }
     }
 }
+
+/// Configuration for the Boudt, Croux & Laurent (2011, *Journal of Financial Econometrics*
+/// 9(4), 657-684) Outlyingness Weighted Quadratic Covariation (OWQC) estimator.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoudtCrouxLaurentOwCovSpec<S> {
+    /// Core diffusive realized covariance component $\text{RCov}_{\text{core}}$ (e.g. 0.00018).
+    pub core_diffusive_realized_cov: S,
+    /// Outlier / co-jump return cross-product component $J_{12}$ (e.g. 0.00009).
+    pub outlier_cojump_cross_product: S,
+    /// Squared Mahalanobis intraday outlyingness statistic $d_i$ (e.g. 7.8).
+    pub mahalanobis_outlyingness_d: S,
+    /// Chi-square critical threshold $c_\beta$ (e.g. 5.991 for $\chi^2_2(0.95)$).
+    pub chi_square_threshold_c: S,
+    /// Finite-sample Gaussian efficiency correction factor $c_{\text{conv}} > 1$ (e.g. 1.094).
+    pub gaussian_consistency_factor: S,
+}
+
+/// Output report for [`evaluate_boudt_croux_laurent_outlyingness_weighted_cov`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoudtCrouxLaurentOwCovReport<S> {
+    /// Smooth outlyingness weight $w(d_i) \in (0, 1)$ assigned to the extreme return interval.
+    pub smooth_outlyingness_weight: S,
+    /// Unweighted standard realized covariance $\text{RCov}_{\text{raw}}$.
+    pub unweighted_realized_covariance: S,
+    /// Jump-robust Outlyingness Weighted Quadratic Covariation $\text{OWQC}$.
+    pub outlyingness_weighted_covariance: S,
+    /// Detected co-jump covariation wedge $\text{RCov}_{\text{raw}} - \text{OWQC}$.
+    pub filtered_cojump_covariation_wedge: S,
+}
+
+/// Evaluates the Boudt, Croux & Laurent (2011) Outlyingness Weighted Quadratic Covariation.
+#[inline]
+pub fn evaluate_boudt_croux_laurent_outlyingness_weighted_cov<S: Real>(
+    cfg: &BoudtCrouxLaurentOwCovSpec<S>,
+) -> BoudtCrouxLaurentOwCovReport<S> {
+    let rcov_core = cfg.core_diffusive_realized_cov.max_val(S::from_f64(1e-6));
+    let j_cross = cfg.outlier_cojump_cross_product.max_val(S::from_f64(1e-6));
+    let d_stat = cfg.mahalanobis_outlyingness_d.max_val(S::from_f64(0.1));
+    let c_thresh = cfg.chi_square_threshold_c.max_val(S::from_f64(0.5));
+    let c_conv = cfg.gaussian_consistency_factor.max_val(S::from_f64(1.0));
+
+    // Smooth Huber-type outlyingness weight w(d) = 1 / (1 + (d / c_beta)^2)
+    let ratio = d_stat / c_thresh;
+    let w_out = S::one() / (S::one() + ratio * ratio);
+    let raw_cov = rcov_core + j_cross;
+    let owqc = c_conv * (rcov_core + w_out * j_cross);
+    let wedge = raw_cov - owqc / c_conv;
+
+    BoudtCrouxLaurentOwCovReport {
+        smooth_outlyingness_weight: w_out,
+        unweighted_realized_covariance: raw_cov,
+        outlyingness_weighted_covariance: owqc,
+        filtered_cojump_covariation_wedge: wedge,
+    }
+}
+
+#[cfg(test)]
+mod boudt_croux_laurent_outlyingness_cov_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn boudt_croux_laurent_outlyingness_cov_invariants_and_ad() {
+        let base = [0.00018_f64, 0.00009, 7.8, 5.991, 1.094];
+        let mk = |v: [f64; 5]| BoudtCrouxLaurentOwCovSpec {
+            core_diffusive_realized_cov: v[0],
+            outlier_cojump_cross_product: v[1],
+            mahalanobis_outlyingness_d: v[2],
+            chi_square_threshold_c: v[3],
+            gaussian_consistency_factor: v[4],
+        };
+        let r0 = evaluate_boudt_croux_laurent_outlyingness_weighted_cov(&mk(base));
+        assert!(r0.smooth_outlyingness_weight > 0.0 && r0.smooth_outlyingness_weight < 0.5);
+        assert!(r0.outlyingness_weighted_covariance > 0.0);
+        assert!(r0.filtered_cojump_covariation_wedge > 0.0);
+
+        // Larger Mahalanobis outlyingness d_i downweights the co-jump more aggressively
+        let mut hi_d = base;
+        hi_d[2] += 3.0;
+        let r_hi = evaluate_boudt_croux_laurent_outlyingness_weighted_cov(&mk(hi_d));
+        assert!(r_hi.smooth_outlyingness_weight < r0.smooth_outlyingness_weight);
+        assert!(r_hi.outlyingness_weighted_covariance < r0.outlyingness_weighted_covariance);
+
+        let d_cfg = BoudtCrouxLaurentOwCovSpec {
+            core_diffusive_realized_cov: Dual::<5>::variable(base[0], 0),
+            outlier_cojump_cross_product: Dual::<5>::variable(base[1], 1),
+            mahalanobis_outlyingness_d: Dual::<5>::variable(base[2], 2),
+            chi_square_threshold_c: Dual::<5>::variable(base[3], 3),
+            gaussian_consistency_factor: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_boudt_croux_laurent_outlyingness_weighted_cov(&d_cfg)
+            .outlyingness_weighted_covariance;
+        let h = 1e-7;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_boudt_croux_laurent_outlyingness_weighted_cov(&mk(vp))
+                .outlyingness_weighted_covariance;
+            let fm = evaluate_boudt_croux_laurent_outlyingness_weighted_cov(&mk(vm))
+                .outlyingness_weighted_covariance;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-8);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

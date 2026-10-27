@@ -5216,3 +5216,120 @@ mod duffie_pedersen_singleton_sovereign_spread_tests {
         }
     }
 }
+
+/// Configuration for the Augustin (2018, *Journal of Monetary Economics* 96, 53-76)
+/// global-versus-local sovereign CDS term structure slope model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AugustinSovereignCdsTermSlopeSpec<S> {
+    /// Global financial volatility factor $\sigma_G^2$ (e.g. 0.032).
+    pub global_financial_variance: S,
+    /// Domestic sovereign fiscal distress intensity $\lambda_L$ (e.g. 0.018).
+    pub domestic_fiscal_distress_intensity: S,
+    /// Mean-reversion speed of domestic distress $\kappa_L$ (e.g. 0.55).
+    pub domestic_reversion_speed_kappa: S,
+    /// Risk-neutral market price of global volatility risk $\theta_G$ (e.g. 0.42).
+    pub global_risk_premium_loading: S,
+    /// Sovereign loss given default $\text{LGD}_{\text{sov}}$ (e.g. 0.55).
+    pub sovereign_loss_given_default: S,
+}
+
+/// Output report for [`evaluate_augustin_sovereign_cds_global_local_slope`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AugustinSovereignCdsTermSlopeReport<S> {
+    /// Short-horizon 1-year sovereign CDS spread $S_{1\text{Y}}$ (in bps).
+    pub short_1y_sovereign_cds_bps: S,
+    /// Long-horizon 10-year sovereign CDS spread $S_{10\text{Y}}$ (in bps).
+    pub long_10y_sovereign_cds_bps: S,
+    /// Sovereign CDS 10Y-1Y term slope $S_{10\text{Y}} - S_{1\text{Y}}$ (in bps).
+    pub sovereign_cds_10y_1y_slope_bps: S,
+    /// Global variance share of long-horizon sovereign spread $\in (0, 1)$.
+    pub global_factor_variance_share: S,
+}
+
+/// Evaluates the Augustin (2018) global vs. domestic sovereign CDS term structure model.
+#[inline]
+pub fn evaluate_augustin_sovereign_cds_global_local_slope<S: Real>(
+    cfg: &AugustinSovereignCdsTermSlopeSpec<S>,
+) -> AugustinSovereignCdsTermSlopeReport<S> {
+    let var_g = cfg.global_financial_variance.max_val(S::from_f64(1e-4));
+    let lam_l = cfg
+        .domestic_fiscal_distress_intensity
+        .max_val(S::from_f64(1e-4));
+    let kap_l = cfg
+        .domestic_reversion_speed_kappa
+        .max_val(S::from_f64(0.05));
+    let theta_g = cfg.global_risk_premium_loading.max_val(S::from_f64(0.01));
+    let lgd = cfg.sovereign_loss_given_default.max_val(S::from_f64(0.10));
+
+    // Domestic distress mean-reverts toward baseline, inverting the term structure when elevated;
+    // Global factor carries an upward-sloping risk premium across horizon T
+    let b_l_1y = (S::one() - (-kap_l).exp()) / kap_l;
+    let b_l_10y = (S::one() - (-S::from_f64(10.0) * kap_l).exp()) / (S::from_f64(10.0) * kap_l);
+
+    let g_1y = var_g * (S::from_f64(0.35) + S::from_f64(0.25) * theta_g);
+    let g_10y = var_g * (S::from_f64(0.35) + S::from_f64(0.85) * theta_g);
+
+    let s_1y_bps = S::from_f64(10_000.0) * lgd * (lam_l * b_l_1y + g_1y);
+    let s_10y_bps = S::from_f64(10_000.0) * lgd * (lam_l * b_l_10y + g_10y);
+    let slope_bps = s_10y_bps - s_1y_bps;
+    let global_share = g_10y / (lam_l * b_l_10y + g_10y);
+
+    AugustinSovereignCdsTermSlopeReport {
+        short_1y_sovereign_cds_bps: s_1y_bps,
+        long_10y_sovereign_cds_bps: s_10y_bps,
+        sovereign_cds_10y_1y_slope_bps: slope_bps,
+        global_factor_variance_share: global_share,
+    }
+}
+
+#[cfg(test)]
+mod augustin_sovereign_cds_slope_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn augustin_sovereign_cds_slope_invariants_and_ad() {
+        let base = [0.032_f64, 0.018, 0.55, 0.42, 0.55];
+        let mk = |v: [f64; 5]| AugustinSovereignCdsTermSlopeSpec {
+            global_financial_variance: v[0],
+            domestic_fiscal_distress_intensity: v[1],
+            domestic_reversion_speed_kappa: v[2],
+            global_risk_premium_loading: v[3],
+            sovereign_loss_given_default: v[4],
+        };
+        let r0 = evaluate_augustin_sovereign_cds_global_local_slope(&mk(base));
+        assert!(r0.short_1y_sovereign_cds_bps > 0.0);
+        assert!(r0.long_10y_sovereign_cds_bps > 0.0);
+        assert!(r0.global_factor_variance_share > 0.0 && r0.global_factor_variance_share < 1.0);
+
+        // Acute domestic fiscal distress shock lowers (inverts) the 10Y-1Y CDS slope
+        let mut hi_dom = base;
+        hi_dom[1] += 0.025;
+        let r_dom = evaluate_augustin_sovereign_cds_global_local_slope(&mk(hi_dom));
+        assert!(r_dom.sovereign_cds_10y_1y_slope_bps < r0.sovereign_cds_10y_1y_slope_bps);
+
+        let d_cfg = AugustinSovereignCdsTermSlopeSpec {
+            global_financial_variance: Dual::<5>::variable(base[0], 0),
+            domestic_fiscal_distress_intensity: Dual::<5>::variable(base[1], 1),
+            domestic_reversion_speed_kappa: Dual::<5>::variable(base[2], 2),
+            global_risk_premium_loading: Dual::<5>::variable(base[3], 3),
+            sovereign_loss_given_default: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_augustin_sovereign_cds_global_local_slope(&d_cfg)
+            .sovereign_cds_10y_1y_slope_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_augustin_sovereign_cds_global_local_slope(&mk(vp))
+                .sovereign_cds_10y_1y_slope_bps;
+            let fm = evaluate_augustin_sovereign_cds_global_local_slope(&mk(vm))
+                .sovereign_cds_10y_1y_slope_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

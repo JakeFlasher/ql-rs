@@ -8461,3 +8461,118 @@ mod goh_sim_distributionally_robust_risk_tests {
         }
     }
 }
+
+/// Configuration for the Zymler, Kuhn & Rustem (2013, *Management Science* 59(1), 172-188)
+/// semidefinite worst-case Value-at-Risk (WCVaR) of nonlinear quadratic portfolios.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZymlerKuhnRustemWorstCaseVarSpec<S> {
+    /// Expected linear portfolio loss $-\delta^\top \mu$ (e.g. -0.008).
+    pub expected_linear_loss: S,
+    /// Linear delta portfolio return volatility $\sqrt{\delta^\top \Sigma \delta}$ (e.g. 0.024).
+    pub linear_delta_volatility: S,
+    /// Portfolio gamma concavity trace penalty $-\frac{1}{2}\text{tr}(\Gamma \Sigma)$ (e.g. 0.0045).
+    pub gamma_concavity_loss_trace: S,
+    /// Frobenius norm of variance-scaled gamma $\|\Sigma^{1/2}\Gamma\Sigma^{1/2}\|_F$ (e.g. 0.009).
+    pub gamma_frobenius_dispersion: S,
+    /// Tail probability tolerance $\epsilon \in (0, 1)$ (e.g. 0.05 for 95% WCVaR).
+    pub tail_probability_epsilon: S,
+}
+
+/// Output report for [`evaluate_zymler_kuhn_rustem_semidefinite_worst_case_var`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZymlerKuhnRustemWorstCaseVarReport<S> {
+    /// Cantelli worst-case quantile multiplier $\kappa(\epsilon) = \sqrt{(1 - \epsilon)/\epsilon}$.
+    pub cantelli_quantile_multiplier: S,
+    /// First-order linear worst-case VaR bound (El Ghaoui-Oks-Oustry bound).
+    pub linear_worst_case_var: S,
+    /// Second-order quadratic gamma worst-case surcharge.
+    pub quadratic_gamma_wcvar_surcharge: S,
+    /// Total Zymler-Kuhn-Rustem semidefinite worst-case Value-at-Risk.
+    pub total_semidefinite_worst_case_var: S,
+}
+
+/// Evaluates the Zymler, Kuhn & Rustem (2013) worst-case VaR for delta-gamma option portfolios.
+#[inline]
+pub fn evaluate_zymler_kuhn_rustem_semidefinite_worst_case_var<S: Real>(
+    cfg: &ZymlerKuhnRustemWorstCaseVarSpec<S>,
+) -> ZymlerKuhnRustemWorstCaseVarReport<S> {
+    let mu_loss = cfg.expected_linear_loss;
+    let sig_d = cfg.linear_delta_volatility.max_val(S::from_f64(1e-4));
+    let tr_gam = cfg.gamma_concavity_loss_trace;
+    let frob_gam = cfg.gamma_frobenius_dispersion.max_val(S::from_f64(1e-5));
+    let eps = cfg
+        .tail_probability_epsilon
+        .max_val(S::from_f64(0.001))
+        .min_val(S::from_f64(0.49));
+
+    let kappa_eps = ((S::one() - eps) / eps).sqrt();
+    let linear_wcvar = mu_loss + kappa_eps * sig_d;
+
+    // Coupled delta-gamma SDP moment bound surcharge
+    let eff_disp = (sig_d * sig_d + S::from_f64(0.5) * frob_gam * frob_gam).sqrt();
+    let total_wcvar = mu_loss
+        + tr_gam
+        + kappa_eps * eff_disp
+        + S::from_f64(0.5) * kappa_eps * kappa_eps * frob_gam;
+    let gamma_surcharge = total_wcvar - linear_wcvar;
+
+    ZymlerKuhnRustemWorstCaseVarReport {
+        cantelli_quantile_multiplier: kappa_eps,
+        linear_worst_case_var: linear_wcvar,
+        quadratic_gamma_wcvar_surcharge: gamma_surcharge,
+        total_semidefinite_worst_case_var: total_wcvar,
+    }
+}
+
+#[cfg(test)]
+mod zymler_kuhn_rustem_worst_case_var_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn zymler_kuhn_rustem_worst_case_var_invariants_and_ad() {
+        let base = [-0.008_f64, 0.024, 0.0045, 0.009, 0.05];
+        let mk = |v: [f64; 5]| ZymlerKuhnRustemWorstCaseVarSpec {
+            expected_linear_loss: v[0],
+            linear_delta_volatility: v[1],
+            gamma_concavity_loss_trace: v[2],
+            gamma_frobenius_dispersion: v[3],
+            tail_probability_epsilon: v[4],
+        };
+        let r0 = evaluate_zymler_kuhn_rustem_semidefinite_worst_case_var(&mk(base));
+        assert!((r0.cantelli_quantile_multiplier - 19.0_f64.sqrt()).abs() < 1e-10);
+        assert!(r0.linear_worst_case_var > 0.0);
+        assert!(r0.quadratic_gamma_wcvar_surcharge > 0.0);
+        assert!(r0.total_semidefinite_worst_case_var > r0.linear_worst_case_var);
+
+        // Tighter tail tolerance epsilon increases worst-case VaR
+        let mut lo_eps = base;
+        lo_eps[4] = 0.025;
+        let r_lo = evaluate_zymler_kuhn_rustem_semidefinite_worst_case_var(&mk(lo_eps));
+        assert!(r_lo.total_semidefinite_worst_case_var > r0.total_semidefinite_worst_case_var);
+
+        let d_cfg = ZymlerKuhnRustemWorstCaseVarSpec {
+            expected_linear_loss: Dual::<5>::variable(base[0], 0),
+            linear_delta_volatility: Dual::<5>::variable(base[1], 1),
+            gamma_concavity_loss_trace: Dual::<5>::variable(base[2], 2),
+            gamma_frobenius_dispersion: Dual::<5>::variable(base[3], 3),
+            tail_probability_epsilon: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_zymler_kuhn_rustem_semidefinite_worst_case_var(&d_cfg)
+            .total_semidefinite_worst_case_var;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_zymler_kuhn_rustem_semidefinite_worst_case_var(&mk(vp))
+                .total_semidefinite_worst_case_var;
+            let fm = evaluate_zymler_kuhn_rustem_semidefinite_worst_case_var(&mk(vm))
+                .total_semidefinite_worst_case_var;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

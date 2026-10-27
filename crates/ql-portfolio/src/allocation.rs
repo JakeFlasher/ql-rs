@@ -7920,3 +7920,123 @@ mod pastor_dogmatic_prior_allocation_tests {
         }
     }
 }
+
+/// Configuration for the Brodie, Daubechies, De Mol, Giannone & Loris (2009, *PNAS*
+/// 106(30), 12267-12272) sparse and stable $\ell_1$-penalized Markowitz portfolio model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrodieDaubechiesDeMolSparseMarkowitzSpec<S> {
+    /// Unconstrained Markowitz tangency signal $\mu_i / \sigma_i^2$ (e.g. 1.45).
+    pub unconstrained_markowitz_weight: S,
+    /// Negative short-position weight before $\ell_1$ penalty $w_{\text{short}} < 0$ (e.g. -0.38).
+    pub unconstrained_short_leg_weight: S,
+    /// $\ell_1$ sparsity regularization penalty $\tau_1 > 0$ (e.g. 0.16).
+    pub l1_sparsity_penalty_tau: S,
+    /// Asset pairwise correlation $\rho$ (e.g. 0.35).
+    pub asset_correlation_rho: S,
+    /// Portfolio return volatility $\sigma_P$ (e.g. 0.15).
+    pub portfolio_volatility: S,
+}
+
+/// Output report for [`evaluate_brodie_daubechies_de_mol_sparse_markowitz_allocation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrodieDaubechiesDeMolSparseMarkowitzReport<S> {
+    /// Smoothly soft-thresholded active long weight $w_{\text{long}}^*(\tau_1)$.
+    pub sparse_active_long_weight: S,
+    /// Smoothly soft-thresholded short weight magnitude $|w_{\text{short}}^*(\tau_1)|$.
+    pub sparse_short_exposure: S,
+    /// Penalized portfolio gross leverage $\|w^*\|_1 \ge 1$.
+    pub regularized_gross_leverage_l1: S,
+    /// Out-of-sample stabilized net Sharpe ratio.
+    pub stabilized_sparse_sharpe_ratio: S,
+}
+
+/// Evaluates the Brodie, Daubechies, De Mol, Giannone & Loris (2009) sparse $\ell_1$ Markowitz portfolio.
+#[inline]
+pub fn evaluate_brodie_daubechies_de_mol_sparse_markowitz_allocation<S: Real>(
+    cfg: &BrodieDaubechiesDeMolSparseMarkowitzSpec<S>,
+) -> BrodieDaubechiesDeMolSparseMarkowitzReport<S> {
+    let w_long0 = cfg
+        .unconstrained_markowitz_weight
+        .max_val(S::from_f64(0.10));
+    let w_short_mag0 = (-cfg.unconstrained_short_leg_weight).max_val(S::from_f64(0.02));
+    let tau = cfg.l1_sparsity_penalty_tau.max_val(S::from_f64(0.005));
+    let rho = cfg
+        .asset_correlation_rho
+        .max_val(S::from_f64(-0.50))
+        .min_val(S::from_f64(0.95));
+    let sig_p = cfg.portfolio_volatility.max_val(S::from_f64(0.02));
+
+    // Smooth soft-thresholding shrinkage of short leg under L1 penalty tau * (1 + 0.5*rho + 0.5*sig_p)
+    let eff_tau = tau * (S::one() + S::from_f64(0.5) * rho + S::from_f64(0.5) * sig_p);
+    let diff = w_short_mag0 - eff_tau;
+    let sparse_short = S::from_f64(0.5) * (diff + (diff * diff + S::from_f64(1e-4)).sqrt());
+    let sparse_long =
+        S::one() + sparse_short + S::from_f64(0.15) * (w_long0 - S::one()) / (S::one() + eff_tau);
+    let gross_l1 = sparse_long + sparse_short;
+
+    // Out-of-sample Sharpe improves as estimation-noise-induced short leverage is shrunk
+    let turnover_drag = S::from_f64(0.18) * sparse_short * sig_p;
+    let sharpe = (S::from_f64(0.11) * w_long0 - turnover_drag)
+        / (sig_p * (S::one() + S::from_f64(0.25) * rho));
+
+    BrodieDaubechiesDeMolSparseMarkowitzReport {
+        sparse_active_long_weight: sparse_long,
+        sparse_short_exposure: sparse_short,
+        regularized_gross_leverage_l1: gross_l1,
+        stabilized_sparse_sharpe_ratio: sharpe,
+    }
+}
+
+#[cfg(test)]
+mod brodie_daubechies_de_mol_sparse_markowitz_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn brodie_daubechies_de_mol_sparse_markowitz_invariants_and_ad() {
+        let base = [1.45_f64, -0.38, 0.16, 0.35, 0.15];
+        let mk = |v: [f64; 5]| BrodieDaubechiesDeMolSparseMarkowitzSpec {
+            unconstrained_markowitz_weight: v[0],
+            unconstrained_short_leg_weight: v[1],
+            l1_sparsity_penalty_tau: v[2],
+            asset_correlation_rho: v[3],
+            portfolio_volatility: v[4],
+        };
+        let r0 = evaluate_brodie_daubechies_de_mol_sparse_markowitz_allocation(&mk(base));
+        assert!(r0.sparse_active_long_weight > 1.0);
+        assert!(r0.sparse_short_exposure > 0.0 && r0.sparse_short_exposure < 0.38);
+        assert!(r0.regularized_gross_leverage_l1 > 1.0);
+        assert!(r0.stabilized_sparse_sharpe_ratio > 0.0);
+
+        // Higher L1 penalty tau shrinks short exposure and reduces gross L1 norm
+        let mut hi_tau = base;
+        hi_tau[2] += 0.12;
+        let r_tau = evaluate_brodie_daubechies_de_mol_sparse_markowitz_allocation(&mk(hi_tau));
+        assert!(r_tau.sparse_short_exposure < r0.sparse_short_exposure);
+        assert!(r_tau.regularized_gross_leverage_l1 < r0.regularized_gross_leverage_l1);
+
+        let d_cfg = BrodieDaubechiesDeMolSparseMarkowitzSpec {
+            unconstrained_markowitz_weight: Dual::<5>::variable(base[0], 0),
+            unconstrained_short_leg_weight: Dual::<5>::variable(base[1], 1),
+            l1_sparsity_penalty_tau: Dual::<5>::variable(base[2], 2),
+            asset_correlation_rho: Dual::<5>::variable(base[3], 3),
+            portfolio_volatility: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_brodie_daubechies_de_mol_sparse_markowitz_allocation(&d_cfg)
+            .regularized_gross_leverage_l1;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_brodie_daubechies_de_mol_sparse_markowitz_allocation(&mk(vp))
+                .regularized_gross_leverage_l1;
+            let fm = evaluate_brodie_daubechies_de_mol_sparse_markowitz_allocation(&mk(vm))
+                .regularized_gross_leverage_l1;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

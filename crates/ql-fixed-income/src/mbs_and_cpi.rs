@@ -6044,3 +6044,126 @@ mod schwartz_torous_proportional_hazards_mbs_tests {
         }
     }
 }
+
+/// Configuration for the Kau, Keenan, Muller & Epperson (1992, *Journal of Money,
+/// Credit and Banking* 24(3), 279-299) two-state residential mortgage valuation model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KauKeenanMullerEppersonMortgageSpec<S> {
+    /// Non-callable straight mortgage present value $V_{\text{straight}}$ (per 100 par, e.g. 103.5).
+    pub straight_mortgage_present_value: S,
+    /// Current loan-to-value ratio $\text{LTV}_t = M_t / H_t$ (e.g. 0.82).
+    pub current_loan_to_value_ratio: S,
+    /// Interest rate refinancing moneyness $c_0 - r_t$ (e.g. 0.012 for 120 bps in-the-money).
+    pub refinancing_rate_incentive: S,
+    /// House price return volatility $\sigma_H$ (e.g. 0.14).
+    pub house_price_volatility: S,
+    /// Interest rate volatility $\sigma_r$ (e.g. 0.011).
+    pub interest_rate_volatility: S,
+}
+
+/// Output report for [`evaluate_kau_keenan_muller_epperson_two_state_mortgage`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KauKeenanMullerEppersonMortgageReport<S> {
+    /// Embedded borrower prepayment call option value $C_{\text{refi}}$ (per 100 par).
+    pub prepayment_refinancing_call_value: S,
+    /// Embedded borrower ruthless default put option value $P_{\text{def}}$ (per 100 par).
+    pub default_ruthless_put_value: S,
+    /// Joint compound option extinguish interaction reduction $I_{\text{joint}} > 0$.
+    pub compound_termination_interaction: S,
+    /// Equilibrium two-state mortgage market value $V_{\text{KKME}}$ (per 100 par).
+    pub two_state_mortgage_value: S,
+}
+
+/// Evaluates the Kau, Keenan, Muller & Epperson (1992) two-state mortgage contingent claim model.
+#[inline]
+pub fn evaluate_kau_keenan_muller_epperson_two_state_mortgage<S: Real>(
+    cfg: &KauKeenanMullerEppersonMortgageSpec<S>,
+) -> KauKeenanMullerEppersonMortgageReport<S> {
+    let v_str = cfg
+        .straight_mortgage_present_value
+        .max_val(S::from_f64(50.0));
+    let ltv = cfg.current_loan_to_value_ratio.max_val(S::from_f64(0.10));
+    let refi_inc = cfg.refinancing_rate_incentive;
+    let sig_h = cfg.house_price_volatility.max_val(S::from_f64(0.02));
+    let sig_r = cfg.interest_rate_volatility.max_val(S::from_f64(0.001));
+
+    // Smooth prepayment call value driven by refinancing incentive and rate vol
+    let z_refi = S::from_f64(45.0) * refi_inc + S::from_f64(35.0) * sig_r;
+    let p_refi = S::one() / (S::one() + (-z_refi).exp());
+    let call_val = v_str
+        * (S::from_f64(0.015) + S::from_f64(0.065) * p_refi)
+        * (S::one() + S::from_f64(8.0) * sig_r);
+
+    // Smooth ruthless default put driven by LTV and house price volatility
+    let z_def = S::from_f64(6.0) * (ltv - S::from_f64(0.95)) + S::from_f64(4.5) * sig_h;
+    let p_def = S::one() / (S::one() + (-z_def).exp());
+    let put_val = v_str
+        * (S::from_f64(0.004) + S::from_f64(0.055) * p_def)
+        * (S::one() + S::from_f64(1.8) * sig_h);
+
+    // Compound interaction: exercising default extinguishes future prepayment call and vice versa
+    let interaction = S::from_f64(0.32) * call_val * put_val / v_str;
+    let net_option_cost = call_val + put_val - interaction;
+    let v_mort = v_str - net_option_cost;
+
+    KauKeenanMullerEppersonMortgageReport {
+        prepayment_refinancing_call_value: call_val,
+        default_ruthless_put_value: put_val,
+        compound_termination_interaction: interaction,
+        two_state_mortgage_value: v_mort,
+    }
+}
+
+#[cfg(test)]
+mod kau_keenan_muller_epperson_mortgage_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kau_keenan_muller_epperson_mortgage_invariants_and_ad() {
+        let base = [103.5_f64, 0.82, 0.012, 0.14, 0.011];
+        let mk = |v: [f64; 5]| KauKeenanMullerEppersonMortgageSpec {
+            straight_mortgage_present_value: v[0],
+            current_loan_to_value_ratio: v[1],
+            refinancing_rate_incentive: v[2],
+            house_price_volatility: v[3],
+            interest_rate_volatility: v[4],
+        };
+        let r0 = evaluate_kau_keenan_muller_epperson_two_state_mortgage(&mk(base));
+        assert!(r0.prepayment_refinancing_call_value > 0.0);
+        assert!(r0.default_ruthless_put_value > 0.0);
+        assert!(r0.compound_termination_interaction > 0.0);
+        assert!(r0.two_state_mortgage_value < base[0] && r0.two_state_mortgage_value > 80.0);
+
+        // Higher LTV increases default put value and reduces mortgage value
+        let mut hi_ltv = base;
+        hi_ltv[1] += 0.10;
+        let r_ltv = evaluate_kau_keenan_muller_epperson_two_state_mortgage(&mk(hi_ltv));
+        assert!(r_ltv.default_ruthless_put_value > r0.default_ruthless_put_value);
+        assert!(r_ltv.two_state_mortgage_value < r0.two_state_mortgage_value);
+
+        let d_cfg = KauKeenanMullerEppersonMortgageSpec {
+            straight_mortgage_present_value: Dual::<5>::variable(base[0], 0),
+            current_loan_to_value_ratio: Dual::<5>::variable(base[1], 1),
+            refinancing_rate_incentive: Dual::<5>::variable(base[2], 2),
+            house_price_volatility: Dual::<5>::variable(base[3], 3),
+            interest_rate_volatility: Dual::<5>::variable(base[4], 4),
+        };
+        let y =
+            evaluate_kau_keenan_muller_epperson_two_state_mortgage(&d_cfg).two_state_mortgage_value;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_kau_keenan_muller_epperson_two_state_mortgage(&mk(vp))
+                .two_state_mortgage_value;
+            let fm = evaluate_kau_keenan_muller_epperson_two_state_mortgage(&mk(vm))
+                .two_state_mortgage_value;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}
