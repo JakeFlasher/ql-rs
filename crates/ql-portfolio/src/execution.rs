@@ -9768,3 +9768,113 @@ mod foucault_order_placement_pick_off_tests {
         }
     }
 }
+
+/// Input specification for the Parlour & Seppi (2003) intermarket liquidity competition
+/// between a pure limit order book and a hybrid specialist/limit-order exchange (`evaluate_parlour_seppi_intermarket_liquidity_competition`).
+///
+/// Reference: Parlour, C. A., & Seppi, D. J. (2003), "Liquidity-based competition for order flow,"
+/// *Review of Financial Studies* 16(2), 301–343.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParlourSeppiLiquidityCompetitionSpec<S: Real> {
+    /// Specialist price-improvement and last-mover cost advantage $\Delta c_{\text{spec}} > 0$ (e.g., `0.18`).
+    pub specialist_cost_advantage: S,
+    /// Pure electronic limit order book queue depth $D_{\text{LOB}} > 0$ (e.g., `1.45`).
+    pub electronic_lob_depth: S,
+    /// Order-routing friction / preferencing cost $\kappa_{\text{route}} > 0$ (e.g., `0.08`).
+    pub routing_friction_cost: S,
+    /// Institutional large-order arrival probability $\pi_{\text{large}} \in (0.05, 0.95)$ (e.g., `0.36`).
+    pub large_order_arrival_share: S,
+}
+
+/// Output metrics for [`evaluate_parlour_seppi_intermarket_liquidity_competition`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParlourSeppiLiquidityCompetitionMetrics<S: Real> {
+    /// Equilibrium market-order flow share routed to the hybrid specialist venue.
+    pub hybrid_specialist_market_share: S,
+    /// Cream-skimming adverse impact on pure limit-order-book fill probability.
+    pub lob_fill_rate_attenuation: S,
+    /// Consolidated effective half-spread across competing venues.
+    pub competing_venue_effective_spread: S,
+    /// Intermarket competition welfare / liquidity improvement index.
+    pub intermarket_liquidity_index: S,
+}
+
+/// Evaluates the Parlour & Seppi (2003) model of liquidity-based intermarket competition
+/// between a pure electronic limit order book and a hybrid specialist exchange, quantifying
+/// how specialist price-improvement ("cream-skimming") alters limit order queues and market shares.
+pub fn evaluate_parlour_seppi_intermarket_liquidity_competition<S: Real>(
+    spec: &ParlourSeppiLiquidityCompetitionSpec<S>,
+) -> ParlourSeppiLiquidityCompetitionMetrics<S> {
+    let adv_s = spec.specialist_cost_advantage.max_val(S::from_f64(0.01));
+    let d_lob = spec.electronic_lob_depth.max_val(S::from_f64(0.10));
+    let k_rt = spec.routing_friction_cost.max_val(S::from_f64(0.005));
+    let pi_lg = spec
+        .large_order_arrival_share
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.98));
+
+    let spec_pull = adv_s * (S::one() + S::from_f64(0.6) * pi_lg);
+    let lob_pull = S::from_f64(0.25) * d_lob + k_rt;
+    let m_hybrid = spec_pull / (spec_pull + lob_pull);
+    let fill_atten = m_hybrid * (S::one() - S::from_f64(0.3) * pi_lg);
+    let eff_spread = S::from_f64(0.35) / (d_lob + S::from_f64(2.0) * adv_s)
+        + S::from_f64(0.4) * k_rt * (S::one() + pi_lg);
+    let liq_idx = (d_lob + S::from_f64(1.8) * adv_s) / (S::one() + eff_spread);
+
+    ParlourSeppiLiquidityCompetitionMetrics {
+        hybrid_specialist_market_share: m_hybrid,
+        lob_fill_rate_attenuation: fill_atten,
+        competing_venue_effective_spread: eff_spread,
+        intermarket_liquidity_index: liq_idx,
+    }
+}
+
+#[cfg(test)]
+mod parlour_seppi_liquidity_competition_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn parlour_seppi_liquidity_competition_invariants_and_ad_parity() {
+        let x0 = [0.18_f64, 1.45, 0.08, 0.36];
+        let mk = |v: [f64; 4]| ParlourSeppiLiquidityCompetitionSpec {
+            specialist_cost_advantage: v[0],
+            electronic_lob_depth: v[1],
+            routing_friction_cost: v[2],
+            large_order_arrival_share: v[3],
+        };
+        let base = evaluate_parlour_seppi_intermarket_liquidity_competition(&mk(x0));
+        assert!(
+            base.hybrid_specialist_market_share > 0.1 && base.hybrid_specialist_market_share < 0.9
+        );
+        assert!(base.competing_venue_effective_spread > 0.0);
+        assert!(base.intermarket_liquidity_index > 1.0);
+
+        let mut hi_spec = x0;
+        hi_spec[0] = 0.35;
+        let r_s = evaluate_parlour_seppi_intermarket_liquidity_competition(&mk(hi_spec));
+        assert!(r_s.hybrid_specialist_market_share > base.hybrid_specialist_market_share);
+
+        let dual_spec = ParlourSeppiLiquidityCompetitionSpec {
+            specialist_cost_advantage: Dual::<4>::variable(x0[0], 0),
+            electronic_lob_depth: Dual::<4>::variable(x0[1], 1),
+            routing_friction_cost: Dual::<4>::variable(x0[2], 2),
+            large_order_arrival_share: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_parlour_seppi_intermarket_liquidity_competition(&dual_spec);
+        let h = 1e-6;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_parlour_seppi_intermarket_liquidity_competition(&mk(xp))
+                .intermarket_liquidity_index;
+            let ym = evaluate_parlour_seppi_intermarket_liquidity_competition(&mk(xm))
+                .intermarket_liquidity_index;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.intermarket_liquidity_index.d[i].abs() > 1e-9);
+            assert!((ad.intermarket_liquidity_index.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -5940,3 +5940,118 @@ mod christiansen_ranaldo_soderlind_carry_tests {
         }
     }
 }
+
+/// Input specification for the Müller, Dacorogna, Davé, Olsen, Pictet & von Weizsäcker (1997)
+/// Heterogeneous ARCH (HARCH) multi-timescale FX volatility model (`evaluate_muller_dacorogna_harch_multi_horizon_fx_volatility`).
+///
+/// Reference: Müller, U. A., Dacorogna, M. M., Davé, R. D., Olsen, R. B., Pictet, O. V., &
+/// von Weizsäcker, J. E. (1997), "Volatilities of different time resolutions — Analyzing the
+/// dynamics of market components," *Journal of Empirical Finance* 4(2–3), 213–239.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MullerDacorognaHarchFxSpec<S: Real> {
+    /// Short-horizon (intraday dealer) squared return innovation $r_{\text{short}}^2 > 0$ (e.g., `0.012`).
+    pub intraday_dealer_return_sq: S,
+    /// Medium-horizon (weekly corporate/hedge) aggregated squared return $r_{\text{med}}^2 > 0$ (e.g., `0.014`).
+    pub medium_horizon_return_sq: S,
+    /// Long-horizon (monthly central-bank/macro) aggregated squared return $r_{\text{long}}^2 > 0$ (e.g., `0.018`).
+    pub coarse_macro_return_sq: S,
+    /// Coarse-to-fine asymmetric information transmission weight $c_{\text{coarse}} > 0$ (e.g., `0.46`).
+    pub coarse_to_fine_transmission: S,
+    /// Unconditional baseline FX variance $\omega_0 > 0$ (e.g., `0.0025`).
+    pub baseline_fx_variance: S,
+}
+
+/// Output metrics for [`evaluate_muller_dacorogna_harch_multi_horizon_fx_volatility`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MullerDacorognaHarchFxMetrics<S: Real> {
+    /// Conditional HARCH multi-horizon FX variance $\sigma_{\text{HARCH}}^2$.
+    pub harch_conditional_variance: S,
+    /// Annualized HARCH FX volatility $\sigma_{\text{HARCH}}$.
+    pub harch_annualized_volatility: S,
+    /// Coarse-to-fine Granger causality asymmetry ratio (coarse volatility predicting fine volatility).
+    pub coarse_to_fine_asymmetry_ratio: S,
+    /// Multi-horizon Heterogeneous Market Hypothesis persistence index.
+    pub heterogeneous_persistence_score: S,
+}
+
+/// Evaluates the Müller et al. (1997) Heterogeneous ARCH (HARCH) FX volatility model under
+/// the Heterogeneous Market Hypothesis, where conditional variance depends on squared returns
+/// aggregated over multiple time resolutions and coarse-horizon volatility asymmetrically
+/// drives fine-horizon intraday volatility.
+pub fn evaluate_muller_dacorogna_harch_multi_horizon_fx_volatility<S: Real>(
+    spec: &MullerDacorognaHarchFxSpec<S>,
+) -> MullerDacorognaHarchFxMetrics<S> {
+    let r_s2 = spec.intraday_dealer_return_sq.max_val(S::from_f64(1e-6));
+    let r_m2 = spec.medium_horizon_return_sq.max_val(S::from_f64(1e-6));
+    let r_l2 = spec.coarse_macro_return_sq.max_val(S::from_f64(1e-6));
+    let c_coarse = spec
+        .coarse_to_fine_transmission
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.80));
+    let om0 = spec.baseline_fx_variance.max_val(S::from_f64(1e-5));
+
+    let c_short = S::from_f64(0.18);
+    let c_med = S::from_f64(0.28);
+    let h_var = om0 + c_short * r_s2 + c_med * r_m2 + c_coarse * r_l2;
+    let h_vol = h_var.sqrt();
+
+    let asym_ratio = (c_coarse * r_l2) / (c_short * r_s2 + S::from_f64(1e-6));
+    let persist = (c_short + c_med + c_coarse) * (S::one() + S::from_f64(2.0) * (r_l2 - r_s2));
+
+    MullerDacorognaHarchFxMetrics {
+        harch_conditional_variance: h_var,
+        harch_annualized_volatility: h_vol,
+        coarse_to_fine_asymmetry_ratio: asym_ratio,
+        heterogeneous_persistence_score: persist,
+    }
+}
+
+#[cfg(test)]
+mod muller_dacorogna_harch_fx_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn muller_dacorogna_harch_fx_invariants_and_ad_parity() {
+        let x0 = [0.012_f64, 0.014, 0.018, 0.46, 0.0025];
+        let mk = |v: [f64; 5]| MullerDacorognaHarchFxSpec {
+            intraday_dealer_return_sq: v[0],
+            medium_horizon_return_sq: v[1],
+            coarse_macro_return_sq: v[2],
+            coarse_to_fine_transmission: v[3],
+            baseline_fx_variance: v[4],
+        };
+        let base = evaluate_muller_dacorogna_harch_multi_horizon_fx_volatility(&mk(x0));
+        assert!(base.harch_annualized_volatility > 0.10);
+        assert!(base.coarse_to_fine_asymmetry_ratio > 1.0);
+        assert!(base.heterogeneous_persistence_score > 0.5);
+
+        let mut hi_coarse = x0;
+        hi_coarse[2] = 0.032;
+        let r_c = evaluate_muller_dacorogna_harch_multi_horizon_fx_volatility(&mk(hi_coarse));
+        assert!(r_c.harch_annualized_volatility > base.harch_annualized_volatility);
+
+        let dual_spec = MullerDacorognaHarchFxSpec {
+            intraday_dealer_return_sq: Dual::<5>::variable(x0[0], 0),
+            medium_horizon_return_sq: Dual::<5>::variable(x0[1], 1),
+            coarse_macro_return_sq: Dual::<5>::variable(x0[2], 2),
+            coarse_to_fine_transmission: Dual::<5>::variable(x0[3], 3),
+            baseline_fx_variance: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_muller_dacorogna_harch_multi_horizon_fx_volatility(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_muller_dacorogna_harch_multi_horizon_fx_volatility(&mk(xp))
+                .harch_annualized_volatility;
+            let ym = evaluate_muller_dacorogna_harch_multi_horizon_fx_volatility(&mk(xm))
+                .harch_annualized_volatility;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.harch_annualized_volatility.d[i].abs() > 1e-9);
+            assert!((ad.harch_annualized_volatility.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

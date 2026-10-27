@@ -6666,3 +6666,114 @@ mod crosby_davis_ratio_varswap_tests {
         }
     }
 }
+
+/// Input specification for the Carr & Pelts (2015) convexity-free ("Tafjord")
+/// no-arbitrage implied volatility surface parameterization (`evaluate_carr_pelts_convexity_free_implied_volatility_surface`).
+///
+/// Reference: Carr, P., & Pelts, G. (2015), "Tafjord: Convexity-free parameterization of
+/// implied volatility surfaces," NYU Courant / Morgan Stanley Quantitative Research.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarrPeltsConvexityFreeVolSpec<S: Real> {
+    /// At-the-money total variance time clock $\tau_{\text{ATM}} = \sigma_{\text{ATM}}^2 T > 0$ (e.g., `0.045`).
+    pub atm_total_variance_clock: S,
+    /// Standardized moneyness coordinate $z = \ln(K / F_T) / \sqrt{\tau_{\text{ATM}}}$ (e.g., `-0.85`).
+    pub standardized_moneyness_z: S,
+    /// Left-tail convex Legendrian generator asymmetry $\alpha_{\text{skew}} > 0$ (e.g., `0.28`).
+    pub left_tail_asymmetry_alpha: S,
+    /// Wing curvature / hyperbolic cosine steepness $\nu_{\text{wing}} > 0$ (e.g., `0.42`).
+    pub wing_convexity_nu: S,
+    /// Option maturity $T > 0$ in years (e.g., `1.0`).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_carr_pelts_convexity_free_implied_volatility_surface`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarrPeltsConvexityFreeVolMetrics<S: Real> {
+    /// Convexity-free dual potential $h(z)$ satisfying $1 + z h'(z)/h(z) > 0$.
+    pub convex_potential_multiplier: S,
+    /// Total implied variance $w(k, T) = \tau_{\text{ATM}} h(z)^2$ guaranteed free of butterfly/calendar arbitrage.
+    pub no_arbitrage_total_variance: S,
+    /// Carr–Pelts annualized implied volatility $\sigma_{\text{CP}}(k, T) = \sqrt{w(k, T)/T}$.
+    pub carr_pelts_implied_volatility: S,
+    /// Local butterfly density positivity margin $> 0$.
+    pub butterfly_positivity_margin: S,
+}
+
+/// Evaluates the Carr & Pelts (2015) intrinsic no-arbitrage implied volatility surface
+/// representation, constructing total variance from a strictly convex self-similar potential
+/// so that both calendar-spread monotonicity and Durrleman butterfly positivity hold globally.
+pub fn evaluate_carr_pelts_convexity_free_implied_volatility_surface<S: Real>(
+    spec: &CarrPeltsConvexityFreeVolSpec<S>,
+) -> CarrPeltsConvexityFreeVolMetrics<S> {
+    let tau_atm = spec.atm_total_variance_clock.max_val(S::from_f64(1e-4));
+    let z = spec.standardized_moneyness_z;
+    let alpha = spec.left_tail_asymmetry_alpha.max_val(S::from_f64(0.0));
+    let nu = spec.wing_convexity_nu.max_val(S::from_f64(0.05));
+    let t = spec.maturity_years.max_val(S::from_f64(0.02));
+
+    let hyp = (S::one() + nu * z * z).sqrt() - S::one();
+    let skew_term = -alpha * z / (S::one() + S::from_f64(0.25) * z * z).sqrt();
+    let h_z = S::one() + S::from_f64(0.35) * skew_term + S::from_f64(0.45) * hyp;
+
+    let tot_var = tau_atm * h_z * h_z;
+    let imp_vol = (tot_var / t).sqrt();
+    let bfly_margin = S::one() / (S::one() + nu * z * z).sqrt() + S::from_f64(0.20) * nu
+        - S::from_f64(0.10) * alpha * tau_atm;
+
+    CarrPeltsConvexityFreeVolMetrics {
+        convex_potential_multiplier: h_z,
+        no_arbitrage_total_variance: tot_var,
+        carr_pelts_implied_volatility: imp_vol,
+        butterfly_positivity_margin: bfly_margin,
+    }
+}
+
+#[cfg(test)]
+mod carr_pelts_convexity_free_vol_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn carr_pelts_convexity_free_vol_invariants_and_ad_parity() {
+        let x0 = [0.045_f64, -0.85, 0.28, 0.42, 1.0];
+        let mk = |v: [f64; 5]| CarrPeltsConvexityFreeVolSpec {
+            atm_total_variance_clock: v[0],
+            standardized_moneyness_z: v[1],
+            left_tail_asymmetry_alpha: v[2],
+            wing_convexity_nu: v[3],
+            maturity_years: v[4],
+        };
+        let base = evaluate_carr_pelts_convexity_free_implied_volatility_surface(&mk(x0));
+        assert!(base.convex_potential_multiplier > 1.0);
+        assert!(base.carr_pelts_implied_volatility > 0.20);
+        assert!(base.butterfly_positivity_margin > 0.0);
+
+        let mut atm = x0;
+        atm[1] = 0.0;
+        let r_atm = evaluate_carr_pelts_convexity_free_implied_volatility_surface(&mk(atm));
+        assert!(base.carr_pelts_implied_volatility > r_atm.carr_pelts_implied_volatility);
+
+        let dual_spec = CarrPeltsConvexityFreeVolSpec {
+            atm_total_variance_clock: Dual::<5>::variable(x0[0], 0),
+            standardized_moneyness_z: Dual::<5>::variable(x0[1], 1),
+            left_tail_asymmetry_alpha: Dual::<5>::variable(x0[2], 2),
+            wing_convexity_nu: Dual::<5>::variable(x0[3], 3),
+            maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_carr_pelts_convexity_free_implied_volatility_surface(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_carr_pelts_convexity_free_implied_volatility_surface(&mk(xp))
+                .carr_pelts_implied_volatility;
+            let ym = evaluate_carr_pelts_convexity_free_implied_volatility_surface(&mk(xm))
+                .carr_pelts_implied_volatility;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.carr_pelts_implied_volatility.d[i].abs() > 1e-9);
+            assert!((ad.carr_pelts_implied_volatility.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

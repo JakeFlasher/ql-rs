@@ -6271,3 +6271,121 @@ mod bansal_zhou_regime_term_structure_tests {
         }
     }
 }
+
+/// Input specification for the Buraschi & Jiltsov (2005) monetary habit formation
+/// and time-varying nominal inflation risk premium model (`evaluate_buraschi_jiltsov_monetary_habit_inflation_risk_premium`).
+///
+/// Reference: Buraschi, A., & Jiltsov, A. (2005), "Inflation risk premia and the expectations
+/// hypothesis," *Journal of Finance* 60(1), 427–499.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BuraschiJiltsovMonetaryHabitSpec<S: Real> {
+    /// Real short rate $r_{\text{real}} > 0$ (annualized decimal, e.g., `0.022`).
+    pub real_short_rate: S,
+    /// Expected monetary inflation rate $\pi_t > 0$ (annualized decimal, e.g., `0.028`).
+    pub expected_inflation_rate: S,
+    /// Consumption surplus ratio relative to external habit $s_t = (C_t - X_t)/C_t \in (0.02, 0.40)$ (e.g., `0.085`).
+    pub habit_surplus_consumption_ratio: S,
+    /// Monetary velocity / fiscal money-growth volatility $\sigma_m > 0$ (annualized decimal, e.g., `0.034`).
+    pub monetary_growth_volatility: S,
+    /// Nominal bond maturity $\tau > 0$ in years (e.g., `10.0`).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_buraschi_jiltsov_monetary_habit_inflation_risk_premium`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BuraschiJiltsovMonetaryHabitMetrics<S: Real> {
+    /// Countercyclical local risk-aversion multiplier $\gamma / s_t$.
+    pub local_habit_risk_aversion: S,
+    /// Time-varying nominal inflation risk premium $\text{IRP}_t(\tau)$ in basis points.
+    pub inflation_risk_premium_bps: S,
+    /// Expectations-hypothesis slope departure bias in basis points.
+    pub expectations_hypothesis_departure_bps: S,
+    /// Equilibrium nominal zero-coupon bond yield $y_{\text{nom}}(\tau)$ (annualized decimal).
+    pub nominal_habit_bond_yield: S,
+}
+
+/// Evaluates the Buraschi & Jiltsov (2005) monetary external-habit term structure model,
+/// showing how taxes and monetary velocity shocks interact with countercyclical habit surplus
+/// consumption $s_t$ to generate a time-varying inflation risk premium and violations of the
+/// expectations hypothesis.
+pub fn evaluate_buraschi_jiltsov_monetary_habit_inflation_risk_premium<S: Real>(
+    spec: &BuraschiJiltsovMonetaryHabitSpec<S>,
+) -> BuraschiJiltsovMonetaryHabitMetrics<S> {
+    let r_real = spec.real_short_rate.max_val(S::from_f64(1e-4));
+    let pi_e = spec.expected_inflation_rate.max_val(S::from_f64(1e-4));
+    let s_hab = spec
+        .habit_surplus_consumption_ratio
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.50));
+    let sig_m = spec.monetary_growth_volatility.max_val(S::from_f64(1e-3));
+    let tau = spec.maturity_years.max_val(S::from_f64(0.25));
+
+    let gamma_base = S::from_f64(2.0);
+    let loc_ra = gamma_base / s_hab;
+    let horizon_mult = (S::one() - (-S::from_f64(0.22) * tau).exp()) / (S::from_f64(0.22) * tau);
+    let irp_dec = loc_ra
+        * sig_m
+        * sig_m
+        * (S::one() + S::from_f64(4.0) * pi_e)
+        * (S::one() - S::from_f64(0.35) * horizon_mult);
+    let irp_bps = S::from_f64(10_000.0) * irp_dec;
+    let eh_dep_bps = irp_bps * (S::one() - horizon_mult);
+    let y_nom = r_real + pi_e + irp_dec;
+
+    BuraschiJiltsovMonetaryHabitMetrics {
+        local_habit_risk_aversion: loc_ra,
+        inflation_risk_premium_bps: irp_bps,
+        expectations_hypothesis_departure_bps: eh_dep_bps,
+        nominal_habit_bond_yield: y_nom,
+    }
+}
+
+#[cfg(test)]
+mod buraschi_jiltsov_monetary_habit_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn buraschi_jiltsov_monetary_habit_invariants_and_ad_parity() {
+        let x0 = [0.022_f64, 0.028, 0.085, 0.034, 10.0];
+        let mk = |v: [f64; 5]| BuraschiJiltsovMonetaryHabitSpec {
+            real_short_rate: v[0],
+            expected_inflation_rate: v[1],
+            habit_surplus_consumption_ratio: v[2],
+            monetary_growth_volatility: v[3],
+            maturity_years: v[4],
+        };
+        let base = evaluate_buraschi_jiltsov_monetary_habit_inflation_risk_premium(&mk(x0));
+        assert!(base.local_habit_risk_aversion > 10.0);
+        assert!(base.inflation_risk_premium_bps > 15.0);
+        assert!(base.nominal_habit_bond_yield > x0[0] + x0[1]);
+
+        let mut recession = x0;
+        recession[2] = 0.045;
+        let r_rec = evaluate_buraschi_jiltsov_monetary_habit_inflation_risk_premium(&mk(recession));
+        assert!(r_rec.inflation_risk_premium_bps > base.inflation_risk_premium_bps);
+
+        let dual_spec = BuraschiJiltsovMonetaryHabitSpec {
+            real_short_rate: Dual::<5>::variable(x0[0], 0),
+            expected_inflation_rate: Dual::<5>::variable(x0[1], 1),
+            habit_surplus_consumption_ratio: Dual::<5>::variable(x0[2], 2),
+            monetary_growth_volatility: Dual::<5>::variable(x0[3], 3),
+            maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_buraschi_jiltsov_monetary_habit_inflation_risk_premium(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_buraschi_jiltsov_monetary_habit_inflation_risk_premium(&mk(xp))
+                .nominal_habit_bond_yield;
+            let ym = evaluate_buraschi_jiltsov_monetary_habit_inflation_risk_premium(&mk(xm))
+                .nominal_habit_bond_yield;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.nominal_habit_bond_yield.d[i].abs() > 1e-9);
+            assert!((ad.nominal_habit_bond_yield.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

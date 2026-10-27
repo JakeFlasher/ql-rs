@@ -11948,3 +11948,122 @@ mod bielecki_crepey_markovian_bsde_xva_tests {
         }
     }
 }
+
+/// Input specification for the Ruiz (2015) XVA desk dynamic wrong-way risk (WWR)
+/// alpha multiplier and structural exposure-hazard covariance engine (`evaluate_ruiz_xva_desk_dynamic_wrong_way_multiplier`).
+///
+/// Reference: Ruiz, I. (2015), *XVA Desks: A New Era for Risk Management*, Palgrave Macmillan.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RuizXvaDeskWrongWaySpec<S: Real> {
+    /// Independent baseline Expected Positive Exposure $\text{EPE}_{\text{ind}} > 0$ (in $ millions, e.g., `14.5`).
+    pub independent_baseline_epe: S,
+    /// Exposure profile cross-sectional volatility $\sigma_E > 0$ (in $ millions, e.g., `8.2`).
+    pub exposure_profile_volatility: S,
+    /// Counterparty baseline hazard rate $\lambda_0 > 0$ (annualized decimal, e.g., `0.024`).
+    pub counterparty_hazard_rate: S,
+    /// Credit spread log-volatility $\sigma_\lambda > 0$ (annualized decimal, e.g., `0.55`).
+    pub credit_hazard_log_volatility: S,
+    /// Market-to-credit wrong-way correlation $\rho_{\text{WWR}} \in (-0.95, 0.95)$ (e.g., `0.48`).
+    pub market_credit_correlation: S,
+    /// Portfolio effective maturity $T > 0$ in years (e.g., `5.0`).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_ruiz_xva_desk_dynamic_wrong_way_multiplier`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RuizXvaDeskWrongWayMetrics<S: Real> {
+    /// Independent-assumption baseline CVA $\text{CVA}_{\text{ind}}$ (in $ millions).
+    pub independent_baseline_cva: S,
+    /// Endogenous Ruiz dynamic wrong-way alpha multiplier $\alpha_{\text{WWR}} = \text{CVA}_{\text{WWR}} / \text{CVA}_{\text{ind}}$ (compared to regulatory 1.4).
+    pub dynamic_wwr_alpha_multiplier: S,
+    /// Incremental wrong-way CVA surcharge $\text{CVA}_{\text{WWR}} - \text{CVA}_{\text{ind}}$ (in $ millions).
+    pub wrong_way_cva_surcharge: S,
+    /// Total wrong-way-adjusted CVA charge $\text{CVA}_{\text{WWR}}$ (in $ millions).
+    pub total_wrong_way_cva: S,
+}
+
+/// Evaluates the Ruiz (2015) XVA desk structural wrong-way risk multiplier, replacing the
+/// static Basel $\alpha = 1.4$ multiplier with the analytical exposure-hazard covariance
+/// ratio $\alpha_{\text{WWR}} = 1 + \rho_{\text{WWR}} \frac{\sigma_E}{\text{EPE}_{\text{ind}}} \sigma_\lambda \sqrt{T}$.
+pub fn evaluate_ruiz_xva_desk_dynamic_wrong_way_multiplier<S: Real>(
+    spec: &RuizXvaDeskWrongWaySpec<S>,
+) -> RuizXvaDeskWrongWayMetrics<S> {
+    let epe0 = spec.independent_baseline_epe.max_val(S::from_f64(0.10));
+    let sig_e = spec.exposure_profile_volatility.max_val(S::from_f64(0.01));
+    let lam0 = spec.counterparty_hazard_rate.max_val(S::from_f64(1e-4));
+    let sig_l = spec.credit_hazard_log_volatility.max_val(S::from_f64(1e-3));
+    let rho = spec
+        .market_credit_correlation
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+    let t = spec.maturity_years.max_val(S::from_f64(0.10));
+
+    let lgd = S::from_f64(0.60);
+    let pd = S::one() - (-lam0 * t).exp();
+    let cva_ind = lgd * epe0 * pd;
+
+    let wwr_shift = rho * (sig_e / epe0) * sig_l * t.sqrt() * S::from_f64(0.65);
+    let alpha_wwr = (S::one() + wwr_shift + S::from_f64(0.20) * wwr_shift * wwr_shift)
+        .max_val(S::from_f64(0.20));
+    let cva_wwr = cva_ind * alpha_wwr;
+    let surcharge = cva_wwr - cva_ind;
+
+    RuizXvaDeskWrongWayMetrics {
+        independent_baseline_cva: cva_ind,
+        dynamic_wwr_alpha_multiplier: alpha_wwr,
+        wrong_way_cva_surcharge: surcharge,
+        total_wrong_way_cva: cva_wwr,
+    }
+}
+
+#[cfg(test)]
+mod ruiz_xva_desk_wrong_way_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ruiz_xva_desk_wrong_way_invariants_and_ad_parity() {
+        let x0 = [14.5_f64, 8.2, 0.024, 0.55, 0.48, 5.0];
+        let mk = |v: [f64; 6]| RuizXvaDeskWrongWaySpec {
+            independent_baseline_epe: v[0],
+            exposure_profile_volatility: v[1],
+            counterparty_hazard_rate: v[2],
+            credit_hazard_log_volatility: v[3],
+            market_credit_correlation: v[4],
+            maturity_years: v[5],
+        };
+        let base = evaluate_ruiz_xva_desk_dynamic_wrong_way_multiplier(&mk(x0));
+        assert!(base.independent_baseline_cva > 0.0);
+        assert!(base.dynamic_wwr_alpha_multiplier > 1.0);
+        assert!(base.wrong_way_cva_surcharge > 0.0);
+
+        let mut hi_rho = x0;
+        hi_rho[4] = 0.80;
+        let r_rho = evaluate_ruiz_xva_desk_dynamic_wrong_way_multiplier(&mk(hi_rho));
+        assert!(r_rho.dynamic_wwr_alpha_multiplier > base.dynamic_wwr_alpha_multiplier);
+
+        let dual_spec = RuizXvaDeskWrongWaySpec {
+            independent_baseline_epe: Dual::<6>::variable(x0[0], 0),
+            exposure_profile_volatility: Dual::<6>::variable(x0[1], 1),
+            counterparty_hazard_rate: Dual::<6>::variable(x0[2], 2),
+            credit_hazard_log_volatility: Dual::<6>::variable(x0[3], 3),
+            market_credit_correlation: Dual::<6>::variable(x0[4], 4),
+            maturity_years: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_ruiz_xva_desk_dynamic_wrong_way_multiplier(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp =
+                evaluate_ruiz_xva_desk_dynamic_wrong_way_multiplier(&mk(xp)).total_wrong_way_cva;
+            let ym =
+                evaluate_ruiz_xva_desk_dynamic_wrong_way_multiplier(&mk(xm)).total_wrong_way_cva;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.total_wrong_way_cva.d[i].abs() > 1e-9);
+            assert!((ad.total_wrong_way_cva.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

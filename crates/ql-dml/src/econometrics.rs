@@ -11342,3 +11342,113 @@ mod andersen_bollerslev_dobrev_jump_tests {
         }
     }
 }
+
+/// Input specification for the Barndorff-Nielsen & Veraart (2013) stochastic
+/// volatility-of-volatility (SVV) quadratic variation of spot variance estimator (`evaluate_barndorff_nielsen_veraart_stochastic_vol_of_vol`).
+///
+/// Reference: Barndorff-Nielsen, O. E., & Veraart, A. E. D. (2013), "Stochastic volatility of
+/// volatility in continuous-time," *Journal of Econometrics* 172(1), 211–226.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarndorffNielsenVeraartVolOfVolSpec<S: Real> {
+    /// Local block realized variance estimate $\hat{\sigma}_t^2 > 0$ (e.g., `0.038`).
+    pub local_spot_variance: S,
+    /// Realized quadratic variation of local variance increments $\sum (\Delta \hat{\sigma}_{j}^2)^2 > 0$ (e.g., `0.0042`).
+    pub realized_variance_of_variance: S,
+    /// Pre-averaging block size $K_{\text{block}} \ge 10$ for local spot variance estimation (e.g., `24.0`).
+    pub local_window_block_size: S,
+    /// Volatility-of-volatility leverage correlation $-\rho_{\sigma,\omega} > 0$ (e.g., `0.52`).
+    pub vol_of_vol_leverage_correlation: S,
+}
+
+/// Output metrics for [`evaluate_barndorff_nielsen_veraart_stochastic_vol_of_vol`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarndorffNielsenVeraartVolOfVolMetrics<S: Real> {
+    /// Finite-sample estimation-error bias correction $\frac{2}{K_{\text{block}}} \hat{\sigma}_t^4$.
+    pub spot_variance_estimation_bias: S,
+    /// Bias-corrected integrated volatility-of-volatility $[\sigma^2]_T > 0$.
+    pub bias_corrected_integrated_vol_of_vol: S,
+    /// Annualized spot volatility-of-volatility parameter $\omega_t = \sqrt{[\sigma^2]_T} / \hat{\sigma}_t$.
+    pub relative_vol_of_vol_parameter: S,
+    /// Fourth-moment tail-heaviness index driven by stochastic vol-of-vol.
+    pub stochastic_vol_of_vol_tail_index: S,
+}
+
+/// Evaluates the Barndorff-Nielsen & Veraart (2013) continuous-time stochastic volatility
+/// of volatility (SVV) estimator, recovering the quadratic variation of spot variance $[\sigma^2]_T$
+/// from overlapping/non-overlapping local realized variance blocks after subtracting the
+/// asymptotic $2\sigma_t^4 / K_{\text{block}}$ finite-sample estimation bias.
+pub fn evaluate_barndorff_nielsen_veraart_stochastic_vol_of_vol<S: Real>(
+    spec: &BarndorffNielsenVeraartVolOfVolSpec<S>,
+) -> BarndorffNielsenVeraartVolOfVolMetrics<S> {
+    let v_loc = spec.local_spot_variance.max_val(S::from_f64(1e-4));
+    let rvv = spec
+        .realized_variance_of_variance
+        .max_val(S::from_f64(1e-6));
+    let k_blk = spec.local_window_block_size.max_val(S::from_f64(4.0));
+    let rho_vw = spec
+        .vol_of_vol_leverage_correlation
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+
+    let bias = S::from_f64(2.0) * v_loc * v_loc / k_blk;
+    let diff = rvv - bias;
+    let qv_vol = S::from_f64(0.5) * (diff + (diff * diff + S::from_f64(1e-8)).sqrt());
+    let rel_vov = qv_vol.sqrt() / v_loc.sqrt();
+    let tail_idx = S::from_f64(3.0)
+        * (S::one() + S::from_f64(0.85) * rel_vov * (S::one() + S::from_f64(0.4) * rho_vw));
+
+    BarndorffNielsenVeraartVolOfVolMetrics {
+        spot_variance_estimation_bias: bias,
+        bias_corrected_integrated_vol_of_vol: qv_vol,
+        relative_vol_of_vol_parameter: rel_vov,
+        stochastic_vol_of_vol_tail_index: tail_idx,
+    }
+}
+
+#[cfg(test)]
+mod barndorff_nielsen_veraart_vol_of_vol_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn barndorff_nielsen_veraart_vol_of_vol_invariants_and_ad_parity() {
+        let x0 = [0.038_f64, 0.0042, 24.0, 0.52];
+        let mk = |v: [f64; 4]| BarndorffNielsenVeraartVolOfVolSpec {
+            local_spot_variance: v[0],
+            realized_variance_of_variance: v[1],
+            local_window_block_size: v[2],
+            vol_of_vol_leverage_correlation: v[3],
+        };
+        let base = evaluate_barndorff_nielsen_veraart_stochastic_vol_of_vol(&mk(x0));
+        assert!(base.spot_variance_estimation_bias > 0.0);
+        assert!(base.bias_corrected_integrated_vol_of_vol > 0.0);
+        assert!(base.stochastic_vol_of_vol_tail_index > 3.0);
+
+        let mut hi_rvv = x0;
+        hi_rvv[1] = 0.0068;
+        let r_hi = evaluate_barndorff_nielsen_veraart_stochastic_vol_of_vol(&mk(hi_rvv));
+        assert!(r_hi.relative_vol_of_vol_parameter > base.relative_vol_of_vol_parameter);
+
+        let dual_spec = BarndorffNielsenVeraartVolOfVolSpec {
+            local_spot_variance: Dual::<4>::variable(x0[0], 0),
+            realized_variance_of_variance: Dual::<4>::variable(x0[1], 1),
+            local_window_block_size: Dual::<4>::variable(x0[2], 2),
+            vol_of_vol_leverage_correlation: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_barndorff_nielsen_veraart_stochastic_vol_of_vol(&dual_spec);
+        let h = 1e-6;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_barndorff_nielsen_veraart_stochastic_vol_of_vol(&mk(xp))
+                .stochastic_vol_of_vol_tail_index;
+            let ym = evaluate_barndorff_nielsen_veraart_stochastic_vol_of_vol(&mk(xm))
+                .stochastic_vol_of_vol_tail_index;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.stochastic_vol_of_vol_tail_index.d[i].abs() > 1e-9);
+            assert!((ad.stochastic_vol_of_vol_tail_index.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -9986,3 +9986,127 @@ mod rockafellar_uryasev_zabarankin_deviation_tests {
         }
     }
 }
+
+/// Input specification for the Tasche (2002) Euler homogeneous Expected Shortfall
+/// capital allocation and RORAC performance suitability engine (`evaluate_tasche_euler_expected_shortfall_capital_allocation`).
+///
+/// Reference: Tasche, D. (2002), "Expected shortfall and beyond,"
+/// *Journal of Banking & Finance* 26(7), 1519–1533.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TascheEulerCapitalAllocationSpec<S: Real> {
+    /// Sub-portfolio weight $w_i \in (0.05, 0.95)$ in the aggregate bank portfolio (e.g., `0.25`).
+    pub subportfolio_weight: S,
+    /// Sub-portfolio loss volatility $\sigma_i > 0$ (annualized decimal, e.g., `0.22`).
+    pub subportfolio_volatility: S,
+    /// Rest-of-portfolio loss volatility $\sigma_{-i} > 0$ (annualized decimal, e.g., `0.15`).
+    pub rest_of_portfolio_volatility: S,
+    /// Tail correlation $\rho_{i,-i} \in (-0.9, 0.95)$ between sub-portfolio $i$ and rest of bank (e.g., `0.58`).
+    pub portfolio_tail_correlation: S,
+    /// Sub-portfolio expected excess return $\mu_i > 0$ for RORAC evaluation (e.g., `0.038`).
+    pub subportfolio_expected_return: S,
+}
+
+/// Output metrics for [`evaluate_tasche_euler_expected_shortfall_capital_allocation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TascheEulerCapitalAllocationMetrics<S: Real> {
+    /// Aggregate portfolio $99\%$ Expected Shortfall $\text{ES}_\alpha(L)$.
+    pub portfolio_expected_shortfall: S,
+    /// Tasche Euler marginal ES capital contribution $w_i \frac{\partial \text{ES}_\alpha}{\partial w_i} = w_i \mathbb{E}[L_i \mid L \ge q_\alpha]$.
+    pub euler_allocated_es_capital: S,
+    /// Diversification benefit reduction vs standalone sub-portfolio ES.
+    pub standalone_es_diversification_benefit: S,
+    /// Return on Risk-Adjusted Capital $\text{RORAC}_i = w_i \mu_i / \text{Capital}_i^{\text{Euler}}$.
+    pub subportfolio_euler_rorac: S,
+}
+
+/// Evaluates the Tasche (2002) Euler capital allocation theorem for Expected Shortfall,
+/// proving that $\frac{\partial \text{ES}_\alpha}{\partial w_i} = \mathbb{E}[L_i \mid L \ge \text{VaR}_\alpha(L)]$
+/// is the unique capital allocation rule compatible with RORAC-based portfolio optimization.
+pub fn evaluate_tasche_euler_expected_shortfall_capital_allocation<S: Real>(
+    spec: &TascheEulerCapitalAllocationSpec<S>,
+) -> TascheEulerCapitalAllocationMetrics<S> {
+    let wi = spec
+        .subportfolio_weight
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+    let sig_i = spec.subportfolio_volatility.max_val(S::from_f64(1e-3));
+    let sig_r = spec.rest_of_portfolio_volatility.max_val(S::from_f64(1e-3));
+    let rho = spec
+        .portfolio_tail_correlation
+        .max_val(S::from_f64(-0.90))
+        .min_val(S::from_f64(0.98));
+    let mu_i = spec.subportfolio_expected_return.max_val(S::from_f64(1e-4));
+
+    let wr = S::one() - wi;
+    let cov_i_p = wi * sig_i * sig_i + wr * rho * sig_i * sig_r;
+    let var_p = wi * wi * sig_i * sig_i
+        + S::from_f64(2.0) * wi * wr * rho * sig_i * sig_r
+        + wr * wr * sig_r * sig_r;
+    let sig_p = var_p.max_val(S::from_f64(1e-6)).sqrt();
+
+    // 99% Gaussian/Cornish-Fisher ES multiplier phi(Phi^{-1}(0.99)) / 0.01 = 2.6652
+    let es_mult = S::from_f64(2.665214);
+    let port_es = es_mult * sig_p;
+    let marginal_es_i = es_mult * (cov_i_p / sig_p);
+    let euler_cap = wi * marginal_es_i;
+    let standalone_es = wi * es_mult * sig_i;
+    let div_benefit = standalone_es - euler_cap;
+    let rorac = (wi * mu_i) / euler_cap.max_val(S::from_f64(1e-4));
+
+    TascheEulerCapitalAllocationMetrics {
+        portfolio_expected_shortfall: port_es,
+        euler_allocated_es_capital: euler_cap,
+        standalone_es_diversification_benefit: div_benefit,
+        subportfolio_euler_rorac: rorac,
+    }
+}
+
+#[cfg(test)]
+mod tasche_euler_capital_allocation_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn tasche_euler_capital_allocation_invariants_and_ad_parity() {
+        let x0 = [0.25_f64, 0.22, 0.15, 0.58, 0.038];
+        let mk = |v: [f64; 5]| TascheEulerCapitalAllocationSpec {
+            subportfolio_weight: v[0],
+            subportfolio_volatility: v[1],
+            rest_of_portfolio_volatility: v[2],
+            portfolio_tail_correlation: v[3],
+            subportfolio_expected_return: v[4],
+        };
+        let base = evaluate_tasche_euler_expected_shortfall_capital_allocation(&mk(x0));
+        assert!(base.euler_allocated_es_capital > 0.0);
+        assert!(base.standalone_es_diversification_benefit > 0.0);
+        assert!(base.subportfolio_euler_rorac > 0.05);
+
+        let mut hi_rho = x0;
+        hi_rho[3] = 0.85;
+        let r_rho = evaluate_tasche_euler_expected_shortfall_capital_allocation(&mk(hi_rho));
+        assert!(r_rho.euler_allocated_es_capital > base.euler_allocated_es_capital);
+
+        let dual_spec = TascheEulerCapitalAllocationSpec {
+            subportfolio_weight: Dual::<5>::variable(x0[0], 0),
+            subportfolio_volatility: Dual::<5>::variable(x0[1], 1),
+            rest_of_portfolio_volatility: Dual::<5>::variable(x0[2], 2),
+            portfolio_tail_correlation: Dual::<5>::variable(x0[3], 3),
+            subportfolio_expected_return: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_tasche_euler_expected_shortfall_capital_allocation(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_tasche_euler_expected_shortfall_capital_allocation(&mk(xp))
+                .subportfolio_euler_rorac;
+            let ym = evaluate_tasche_euler_expected_shortfall_capital_allocation(&mk(xm))
+                .subportfolio_euler_rorac;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.subportfolio_euler_rorac.d[i].abs() > 1e-9);
+            assert!((ad.subportfolio_euler_rorac.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

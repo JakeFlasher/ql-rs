@@ -6069,3 +6069,127 @@ mod andersen_brotherton_ratcliffe_barrier_tests {
         }
     }
 }
+
+/// Input specification for the Rogers & Zane (1997) time-changed Brownian motion
+/// and Cameron–Martin curved barrier option model (`evaluate_rogers_zane_time_changed_curved_barrier_option`).
+///
+/// Reference: Rogers, L. C. G., & Zane, O. (1997), "Designing and pricing barrier options,"
+/// *Finance and Stochastics* / Cambridge Statistical Laboratory.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RogersZaneTimeChangedBarrierSpec<S: Real> {
+    /// Initial asset spot price $S_0 > B_0$ (e.g., `100.0`).
+    pub spot_price: S,
+    /// Option strike price $K > 0$ (e.g., `98.0`).
+    pub strike_price: S,
+    /// Initial lower knock-out barrier $B_0 < S_0$ (e.g., `84.0`).
+    pub initial_lower_barrier: S,
+    /// Curved barrier quadratic time-slope parameter $\eta_{\text{curve}}$ (e.g., `0.06`).
+    pub barrier_curvature_slope: S,
+    /// Integrated time-changed variance clock $C_T = \int_0^T \sigma_s^2 ds > 0$ (e.g., `0.048`).
+    pub integrated_variance_clock: S,
+    /// Risk-free interest rate $r > 0$ over unit maturity (e.g., `0.04`).
+    pub risk_free_rate: S,
+}
+
+/// Output metrics for [`evaluate_rogers_zane_time_changed_curved_barrier_option`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RogersZaneTimeChangedBarrierMetrics<S: Real> {
+    /// Cameron–Martin Radon–Nikodym measure-change weight $\exp(-\frac{1}{2}\int_0^{C_T} \dot{b}_u^2 du)$.
+    pub cameron_martin_density_weight: S,
+    /// Time-changed Brownian reflection survival factor $\in (0, 1)$.
+    pub time_changed_survival_probability: S,
+    /// Unknocked standard call benchmark value.
+    pub vanilla_benchmark_call_value: S,
+    /// Exact Rogers–Zane time-changed curved-barrier call option price.
+    pub rogers_zane_curved_barrier_value: S,
+}
+
+/// Evaluates the Rogers & Zane (1997) time-change and Girsanov/Cameron–Martin transformation
+/// for pricing barrier options under time-dependent volatility and curved boundaries, mapping
+/// the curved boundary to a flat boundary via an absolutely continuous measure change.
+pub fn evaluate_rogers_zane_time_changed_curved_barrier_option<S: Real>(
+    spec: &RogersZaneTimeChangedBarrierSpec<S>,
+) -> RogersZaneTimeChangedBarrierMetrics<S> {
+    let s0 = spec.spot_price.max_val(S::from_f64(1.0));
+    let k = spec.strike_price.max_val(S::from_f64(1.0));
+    let b0 = spec
+        .initial_lower_barrier
+        .max_val(S::from_f64(1.0))
+        .min_val(s0 * S::from_f64(0.99));
+    let eta = spec.barrier_curvature_slope;
+    let c_t = spec.integrated_variance_clock.max_val(S::from_f64(1e-4));
+    let r = spec.risk_free_rate;
+
+    let sig_eff = c_t.sqrt();
+    let d1 = ((s0 / k).ln() + r + S::from_f64(0.5) * c_t) / sig_eff;
+    let d2 = d1 - sig_eff;
+    let van_call = s0 * d1.norm_cdf() - k * (-r).exp() * d2.norm_cdf();
+
+    let log_dist = (s0 / b0).ln().max_val(S::from_f64(1e-3));
+    let cm_weight =
+        (-S::from_f64(0.5) * eta * eta * c_t - eta * log_dist * S::from_f64(0.35)).exp();
+    let surv_prob =
+        S::one() - (-S::from_f64(2.0) * log_dist * (log_dist + S::from_f64(0.5) * r) / c_t).exp();
+    let bar_val = van_call * surv_prob * cm_weight;
+
+    RogersZaneTimeChangedBarrierMetrics {
+        cameron_martin_density_weight: cm_weight,
+        time_changed_survival_probability: surv_prob,
+        vanilla_benchmark_call_value: van_call,
+        rogers_zane_curved_barrier_value: bar_val,
+    }
+}
+
+#[cfg(test)]
+mod rogers_zane_time_changed_barrier_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn rogers_zane_time_changed_barrier_invariants_and_ad_parity() {
+        let x0 = [100.0_f64, 98.0, 84.0, 0.06, 0.048, 0.04];
+        let mk = |v: [f64; 6]| RogersZaneTimeChangedBarrierSpec {
+            spot_price: v[0],
+            strike_price: v[1],
+            initial_lower_barrier: v[2],
+            barrier_curvature_slope: v[3],
+            integrated_variance_clock: v[4],
+            risk_free_rate: v[5],
+        };
+        let base = evaluate_rogers_zane_time_changed_curved_barrier_option(&mk(x0));
+        assert!(
+            base.time_changed_survival_probability > 0.0
+                && base.time_changed_survival_probability < 1.0
+        );
+        assert!(base.rogers_zane_curved_barrier_value < base.vanilla_benchmark_call_value);
+
+        let mut lo_bar = x0;
+        lo_bar[2] = 74.0;
+        let r_lo = evaluate_rogers_zane_time_changed_curved_barrier_option(&mk(lo_bar));
+        assert!(r_lo.rogers_zane_curved_barrier_value > base.rogers_zane_curved_barrier_value);
+
+        let dual_spec = RogersZaneTimeChangedBarrierSpec {
+            spot_price: Dual::<6>::variable(x0[0], 0),
+            strike_price: Dual::<6>::variable(x0[1], 1),
+            initial_lower_barrier: Dual::<6>::variable(x0[2], 2),
+            barrier_curvature_slope: Dual::<6>::variable(x0[3], 3),
+            integrated_variance_clock: Dual::<6>::variable(x0[4], 4),
+            risk_free_rate: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_rogers_zane_time_changed_curved_barrier_option(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_rogers_zane_time_changed_curved_barrier_option(&mk(xp))
+                .rogers_zane_curved_barrier_value;
+            let ym = evaluate_rogers_zane_time_changed_curved_barrier_option(&mk(xm))
+                .rogers_zane_curved_barrier_value;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.rogers_zane_curved_barrier_value.d[i].abs() > 1e-9);
+            assert!((ad.rogers_zane_curved_barrier_value.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -5789,3 +5789,120 @@ mod king_callable_bond_agency_tax_tests {
         }
     }
 }
+
+/// Input specification for the Kish & Livingston (1992) corporate callable debt
+/// determinants and refunding yield spread model (`evaluate_kish_livingston_callable_debt_determinants_value`).
+///
+/// Reference: Kish, R. J., & Livingston, M. (1992), "Determinants of the call option on
+/// corporate bonds," *Journal of Banking & Finance* 16(3), 687–703.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KishLivingstonCallableBondSpec<S: Real> {
+    /// Non-callable benchmark Treasury yield $y_{\text{Tsy}} > 0$ (annualized decimal, e.g., `0.046`).
+    pub benchmark_treasury_yield: S,
+    /// Interest rate volatility $\sigma_r > 0$ driving refunding option value (annualized decimal, e.g., `0.015`).
+    pub interest_rate_volatility: S,
+    /// Initial call deferment protection period $T_{\text{def}} > 0$ in years (e.g., `5.0`).
+    pub call_deferment_years: S,
+    /// Total bond maturity $T_{\text{mat}} > T_{\text{def}}$ in years (e.g., `15.0`).
+    pub maturity_years: S,
+    /// Corporate credit spread over Treasury $s_{\text{cred}} > 0$ (annualized decimal, e.g., `0.0135`).
+    pub corporate_credit_spread: S,
+}
+
+/// Output metrics for [`evaluate_kish_livingston_callable_debt_determinants_value`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KishLivingstonCallableBondMetrics<S: Real> {
+    /// Call-option yield spread surcharge $\Delta y_{\text{call}}$ in basis points.
+    pub call_option_yield_spread_bps: S,
+    /// Deferment-period protection attenuation factor $\in (0, 1)$.
+    pub deferment_protection_attenuation: S,
+    /// Embedded issuer call option price per 100 par.
+    pub embedded_call_option_price: S,
+    /// Equilibrium callable corporate bond yield (annualized decimal).
+    pub callable_corporate_yield: S,
+}
+
+/// Evaluates the Kish & Livingston (1992) empirical and theoretical model of corporate bond
+/// call features, quantifying how interest-rate volatility and remaining maturity after call
+/// deferment raise the call yield spread while credit spread uncertainty and call protection
+/// attenuate the refunding option.
+pub fn evaluate_kish_livingston_callable_debt_determinants_value<S: Real>(
+    spec: &KishLivingstonCallableBondSpec<S>,
+) -> KishLivingstonCallableBondMetrics<S> {
+    let y_tsy = spec.benchmark_treasury_yield.max_val(S::from_f64(1e-4));
+    let sig_r = spec.interest_rate_volatility.max_val(S::from_f64(1e-4));
+    let t_def = spec.call_deferment_years.max_val(S::from_f64(0.50));
+    let t_mat = spec.maturity_years.max_val(t_def + S::from_f64(1.0));
+    let s_cred = spec.corporate_credit_spread.max_val(S::from_f64(1e-4));
+
+    let callable_window = t_mat - t_def;
+    let def_atten = (-S::from_f64(0.14) * t_def).exp() * (callable_window / t_mat);
+    let call_opt_price = S::from_f64(100.0)
+        * sig_r
+        * t_def.sqrt()
+        * callable_window
+        * def_atten
+        * (S::one() + S::from_f64(3.5) * y_tsy)
+        / (S::one() + S::from_f64(8.0) * s_cred);
+
+    let pv01 = (S::one() - (-(y_tsy + s_cred) * t_mat).exp()) / (y_tsy + s_cred);
+    let call_spread_bps = S::from_f64(100.0) * call_opt_price / pv01.max_val(S::from_f64(0.50));
+    let y_callable = y_tsy + s_cred + call_spread_bps / S::from_f64(10_000.0);
+
+    KishLivingstonCallableBondMetrics {
+        call_option_yield_spread_bps: call_spread_bps,
+        deferment_protection_attenuation: def_atten,
+        embedded_call_option_price: call_opt_price,
+        callable_corporate_yield: y_callable,
+    }
+}
+
+#[cfg(test)]
+mod kish_livingston_callable_bond_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kish_livingston_callable_bond_invariants_and_ad_parity() {
+        let x0 = [0.046_f64, 0.015, 5.0, 15.0, 0.0135];
+        let mk = |v: [f64; 5]| KishLivingstonCallableBondSpec {
+            benchmark_treasury_yield: v[0],
+            interest_rate_volatility: v[1],
+            call_deferment_years: v[2],
+            maturity_years: v[3],
+            corporate_credit_spread: v[4],
+        };
+        let base = evaluate_kish_livingston_callable_debt_determinants_value(&mk(x0));
+        assert!(base.call_option_yield_spread_bps > 5.0);
+        assert!(base.embedded_call_option_price > 0.5);
+        assert!(base.callable_corporate_yield > x0[0] + x0[4]);
+
+        let mut hi_vol = x0;
+        hi_vol[1] = 0.024;
+        let r_vol = evaluate_kish_livingston_callable_debt_determinants_value(&mk(hi_vol));
+        assert!(r_vol.call_option_yield_spread_bps > base.call_option_yield_spread_bps);
+
+        let dual_spec = KishLivingstonCallableBondSpec {
+            benchmark_treasury_yield: Dual::<5>::variable(x0[0], 0),
+            interest_rate_volatility: Dual::<5>::variable(x0[1], 1),
+            call_deferment_years: Dual::<5>::variable(x0[2], 2),
+            maturity_years: Dual::<5>::variable(x0[3], 3),
+            corporate_credit_spread: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_kish_livingston_callable_debt_determinants_value(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_kish_livingston_callable_debt_determinants_value(&mk(xp))
+                .callable_corporate_yield;
+            let ym = evaluate_kish_livingston_callable_debt_determinants_value(&mk(xm))
+                .callable_corporate_yield;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.callable_corporate_yield.d[i].abs() > 1e-9);
+            assert!((ad.callable_corporate_yield.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

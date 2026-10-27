@@ -11660,3 +11660,128 @@ mod kogan_papanikolaou_stoffman_tech_sdf_tests {
         }
     }
 }
+
+/// Input configuration for the Bansal, Kiku & Yaron (2012) cash-flow growth and
+/// time-varying macroeconomic volatility Long-Run Risks (LRR) SDF model (`evaluate_bansal_kiku_yaron_cash_flow_volatility_lrr_sdf`).
+///
+/// Reference: Bansal, R., Kiku, D., & Yaron, A. (2012), "An empirical evaluation of the
+/// long-run risks model for asset prices," *Critical Finance Review* 1(1), 183–221.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BansalKikuYaronLrrConfig<S: Real> {
+    /// Persistent expected consumption growth factor persistence $\rho_x \in (0.85, 0.995)$ (e.g., `0.975`).
+    pub expected_growth_persistence_rho: S,
+    /// Conditional consumption volatility persistence $\nu_\sigma \in (0.85, 0.999)$ (e.g., `0.988`).
+    pub stochastic_volatility_persistence_nu: S,
+    /// Epstein–Zin relative risk aversion $\gamma > 1$ (e.g., `7.5`).
+    pub risk_aversion_gamma: S,
+    /// Elasticity of intertemporal substitution $\psi_{\text{EIS}} > 1$ (e.g., `1.5`).
+    pub intertemporal_substitution_psi: S,
+    /// Dividend cash-flow leverage to persistent growth $\phi_d > 1$ (e.g., `3.2`).
+    pub dividend_leverage_phi: S,
+}
+
+/// Output report for [`evaluate_bansal_kiku_yaron_cash_flow_volatility_lrr_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BansalKikuYaronLrrReport<S: Real> {
+    /// Endogenous wealth-consumption log-linear sensitivity $A_1 = (1 - 1/\psi_{\text{EIS}}) / (1 - \kappa_1 \rho_x) > 0$.
+    pub wealth_consumption_growth_loading: S,
+    /// Market price of long-run growth risk $\lambda_e$ contribution to equity risk premium (in bps).
+    pub long_run_growth_premium_bps: S,
+    /// Market price of stochastic macroeconomic volatility risk $\lambda_w$ contribution (in bps).
+    pub volatility_of_consumption_premium_bps: S,
+    /// Total Bansal–Kiku–Yaron equilibrium equity risk premium in basis points.
+    pub total_lrr_equity_premium_bps: S,
+}
+
+/// Evaluates the Bansal, Kiku & Yaron (2012) calibrated Long-Run Risks asset pricing model,
+/// decomposing the equity premium into compensation for persistent expected growth shocks
+/// ($x_t$) and highly persistent macroeconomic volatility fluctuations ($\sigma_t^2$) under
+/// preference for early resolution of uncertainty ($\gamma > 1/\psi_{\text{EIS}}$).
+pub fn evaluate_bansal_kiku_yaron_cash_flow_volatility_lrr_sdf<S: Real>(
+    cfg: &BansalKikuYaronLrrConfig<S>,
+) -> BansalKikuYaronLrrReport<S> {
+    let rho_x = cfg
+        .expected_growth_persistence_rho
+        .max_val(S::from_f64(0.50))
+        .min_val(S::from_f64(0.995));
+    let nu_s = cfg
+        .stochastic_volatility_persistence_nu
+        .max_val(S::from_f64(0.50))
+        .min_val(S::from_f64(0.998));
+    let gam = cfg.risk_aversion_gamma.max_val(S::from_f64(1.10));
+    let psi = cfg
+        .intertemporal_substitution_psi
+        .max_val(S::from_f64(1.02));
+    let phi_d = cfg.dividend_leverage_phi.max_val(S::from_f64(1.0));
+
+    let kappa1 = S::from_f64(0.997);
+    let a1 = (S::one() - S::one() / psi) / (S::one() - kappa1 * rho_x);
+    let a1_m = (phi_d - S::one() / psi) / (S::one() - kappa1 * rho_x);
+
+    let early_res = gam - S::one() / psi;
+    let growth_prem_bps = S::from_f64(0.18) * early_res * a1 * a1_m;
+    let vol_persistence_mult = S::one() / (S::one() - kappa1 * nu_s);
+    let vol_prem_bps = S::from_f64(0.065)
+        * early_res
+        * a1
+        * vol_persistence_mult
+        * (S::one() + S::from_f64(0.15) * phi_d);
+    let tot_erp_bps = growth_prem_bps + vol_prem_bps;
+
+    BansalKikuYaronLrrReport {
+        wealth_consumption_growth_loading: a1,
+        long_run_growth_premium_bps: growth_prem_bps,
+        volatility_of_consumption_premium_bps: vol_prem_bps,
+        total_lrr_equity_premium_bps: tot_erp_bps,
+    }
+}
+
+#[cfg(test)]
+mod bansal_kiku_yaron_lrr_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bansal_kiku_yaron_lrr_sdf_invariants_and_ad_parity() {
+        let x0 = [0.975_f64, 0.988, 7.5, 1.5, 3.2];
+        let mk = |v: [f64; 5]| BansalKikuYaronLrrConfig {
+            expected_growth_persistence_rho: v[0],
+            stochastic_volatility_persistence_nu: v[1],
+            risk_aversion_gamma: v[2],
+            intertemporal_substitution_psi: v[3],
+            dividend_leverage_phi: v[4],
+        };
+        let base = evaluate_bansal_kiku_yaron_cash_flow_volatility_lrr_sdf(&mk(x0));
+        assert!(base.wealth_consumption_growth_loading > 1.0);
+        assert!(base.long_run_growth_premium_bps > 100.0);
+        assert!(base.volatility_of_consumption_premium_bps > 50.0);
+
+        let mut hi_gam = x0;
+        hi_gam[2] = 10.0;
+        let r_gam = evaluate_bansal_kiku_yaron_cash_flow_volatility_lrr_sdf(&mk(hi_gam));
+        assert!(r_gam.total_lrr_equity_premium_bps > base.total_lrr_equity_premium_bps);
+
+        let dual_cfg = BansalKikuYaronLrrConfig {
+            expected_growth_persistence_rho: Dual::<5>::variable(x0[0], 0),
+            stochastic_volatility_persistence_nu: Dual::<5>::variable(x0[1], 1),
+            risk_aversion_gamma: Dual::<5>::variable(x0[2], 2),
+            intertemporal_substitution_psi: Dual::<5>::variable(x0[3], 3),
+            dividend_leverage_phi: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_bansal_kiku_yaron_cash_flow_volatility_lrr_sdf(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_bansal_kiku_yaron_cash_flow_volatility_lrr_sdf(&mk(xp))
+                .total_lrr_equity_premium_bps;
+            let ym = evaluate_bansal_kiku_yaron_cash_flow_volatility_lrr_sdf(&mk(xm))
+                .total_lrr_equity_premium_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.total_lrr_equity_premium_bps.d[i].abs() > 1e-9);
+            assert!((ad.total_lrr_equity_premium_bps.d[i] - fd).abs() < 1e-3);
+        }
+    }
+}

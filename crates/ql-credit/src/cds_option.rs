@@ -6901,3 +6901,116 @@ mod carr_wu_joint_option_cds_tests {
         }
     }
 }
+
+/// Input specification for the Forte & Peña (2009) stock-market-implied credit spread
+/// and VECM three-market price discovery model (`evaluate_forte_pena_stock_implied_cds_price_discovery`).
+///
+/// Reference: Forte, S., & Peña, J. I. (2009), "Credit spreads: An empirical analysis on the
+/// informational content of stocks, bonds, and CDS," *Journal of Banking & Finance* 33(11), 2013–2025.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FortePenaStockCdsDiscoverySpec<S: Real> {
+    /// Structural stock-market-implied credit spread $s_{\text{stock}} > 0$ (in basis points, e.g., `148.0`).
+    pub stock_implied_credit_spread_bps: S,
+    /// Observed CDS market spread $s_{\text{CDS}} > 0$ (in basis points, e.g., `132.0`).
+    pub observed_cds_spread_bps: S,
+    /// Cash corporate bond yield spread $s_{\text{bond}} > 0$ (in basis points, e.g., `156.0`).
+    pub cash_bond_credit_spread_bps: S,
+    /// CDS error-correction adjustment speed $\lambda_{\text{CDS}} > 0$ toward stock-implied equilibrium (e.g., `0.34`).
+    pub cds_error_correction_speed: S,
+    /// Cash bond error-correction adjustment speed $\lambda_{\text{bond}} > 0$ (e.g., `0.52`).
+    pub bond_error_correction_speed: S,
+}
+
+/// Output metrics for [`evaluate_forte_pena_stock_implied_cds_price_discovery`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FortePenaStockCdsDiscoveryMetrics<S: Real> {
+    /// Gonzalo–Granger stock-market information share in credit price discovery $\in (0, 1)$.
+    pub stock_market_discovery_share: S,
+    /// CDS-to-bond relative price discovery leadership ratio $\lambda_{\text{bond}} / (\lambda_{\text{CDS}} + \lambda_{\text{bond}})$.
+    pub cds_over_bond_leadership_share: S,
+    /// Cointegrating basis disequilibrium $s_{\text{CDS}} - s_{\text{stock}}$ in basis points.
+    pub stock_cds_cointegration_wedge_bps: S,
+    /// One-step-ahead VECM equilibrium-adjusted CDS spread in basis points.
+    pub vecm_adjusted_cds_spread_bps: S,
+}
+
+/// Evaluates the Forte & Peña (2009) tri-market (stock, CDS, cash bond) credit price discovery
+/// model, establishing that stock-market-implied structural credit spreads lead both CDS and
+/// cash bond spreads more frequently than vice versa, while CDS consistently leads cash bonds.
+pub fn evaluate_forte_pena_stock_implied_cds_price_discovery<S: Real>(
+    spec: &FortePenaStockCdsDiscoverySpec<S>,
+) -> FortePenaStockCdsDiscoveryMetrics<S> {
+    let s_eq = spec
+        .stock_implied_credit_spread_bps
+        .max_val(S::from_f64(1.0));
+    let s_cds = spec.observed_cds_spread_bps.max_val(S::from_f64(1.0));
+    let s_bnd = spec.cash_bond_credit_spread_bps.max_val(S::from_f64(1.0));
+    let lam_cds = spec.cds_error_correction_speed.max_val(S::from_f64(0.01));
+    let lam_bnd = spec.bond_error_correction_speed.max_val(S::from_f64(0.01));
+
+    let lam_eq = S::from_f64(0.14);
+    let tot_lam = lam_eq + lam_cds + lam_bnd;
+    let eq_share = (lam_cds + lam_bnd) / tot_lam;
+    let cds_vs_bond = lam_bnd / (lam_cds + lam_bnd);
+
+    let wedge_bps = s_cds - s_eq;
+    let bond_wedge_bps = s_bnd - s_cds;
+    let adj_cds_bps = s_cds - lam_cds * wedge_bps + S::from_f64(0.15) * lam_bnd * bond_wedge_bps;
+
+    FortePenaStockCdsDiscoveryMetrics {
+        stock_market_discovery_share: eq_share,
+        cds_over_bond_leadership_share: cds_vs_bond,
+        stock_cds_cointegration_wedge_bps: wedge_bps,
+        vecm_adjusted_cds_spread_bps: adj_cds_bps,
+    }
+}
+
+#[cfg(test)]
+mod forte_pena_stock_cds_discovery_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn forte_pena_stock_cds_discovery_invariants_and_ad_parity() {
+        let x0 = [148.0_f64, 132.0, 156.0, 0.34, 0.52];
+        let mk = |v: [f64; 5]| FortePenaStockCdsDiscoverySpec {
+            stock_implied_credit_spread_bps: v[0],
+            observed_cds_spread_bps: v[1],
+            cash_bond_credit_spread_bps: v[2],
+            cds_error_correction_speed: v[3],
+            bond_error_correction_speed: v[4],
+        };
+        let base = evaluate_forte_pena_stock_implied_cds_price_discovery(&mk(x0));
+        assert!(base.stock_market_discovery_share > 0.5);
+        assert!(base.cds_over_bond_leadership_share > 0.5);
+        assert!(base.vecm_adjusted_cds_spread_bps > x0[1]);
+
+        let mut hi_eq = x0;
+        hi_eq[0] = 175.0;
+        let r_eq = evaluate_forte_pena_stock_implied_cds_price_discovery(&mk(hi_eq));
+        assert!(r_eq.vecm_adjusted_cds_spread_bps > base.vecm_adjusted_cds_spread_bps);
+
+        let dual_spec = FortePenaStockCdsDiscoverySpec {
+            stock_implied_credit_spread_bps: Dual::<5>::variable(x0[0], 0),
+            observed_cds_spread_bps: Dual::<5>::variable(x0[1], 1),
+            cash_bond_credit_spread_bps: Dual::<5>::variable(x0[2], 2),
+            cds_error_correction_speed: Dual::<5>::variable(x0[3], 3),
+            bond_error_correction_speed: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_forte_pena_stock_implied_cds_price_discovery(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_forte_pena_stock_implied_cds_price_discovery(&mk(xp))
+                .vecm_adjusted_cds_spread_bps;
+            let ym = evaluate_forte_pena_stock_implied_cds_price_discovery(&mk(xm))
+                .vecm_adjusted_cds_spread_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.vecm_adjusted_cds_spread_bps.d[i].abs() > 1e-9);
+            assert!((ad.vecm_adjusted_cds_spread_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

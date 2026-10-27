@@ -7006,3 +7006,119 @@ mod knittel_roberts_electricity_jump_tests {
         }
     }
 }
+
+/// Input specification for the Pirrong & Jermakyan (2008) two-factor power load and
+/// fuel-price non-storable electricity forward and option pricing model (`evaluate_pirrong_jermakyan_power_load_weather_forward_skew`).
+///
+/// Reference: Pirrong, C., & Jermakyan, M. (2008), "The price of power: The valuation of power
+/// and weather derivatives," *Journal of Computational Finance* 11(4), 1–43.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PirrongJermakyanPowerLoadSpec<S: Real> {
+    /// Expected peak system electricity load $q_t$ relative to nameplate capacity (e.g., `0.84`).
+    pub normalized_system_load: S,
+    /// Marginal fuel (natural gas) spot price $G_t > 0$ ($/MMBtu, e.g., `4.20`).
+    pub marginal_fuel_gas_price: S,
+    /// Weather/load forecast volatility $\sigma_q > 0$ over the delivery horizon (e.g., `0.095`).
+    pub load_weather_volatility: S,
+    /// Market price of non-storable load/weather risk $\lambda_q > 0$ (e.g., `0.38`).
+    pub market_price_of_load_risk: S,
+    /// Convexity exponent $\beta_{\text{stack}} > 2$ of the generation merit-order heat-rate function (e.g., `6.5`).
+    pub heat_rate_convexity_exponent: S,
+}
+
+/// Output metrics for [`evaluate_pirrong_jermakyan_power_load_weather_forward_skew`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PirrongJermakyanPowerLoadMetrics<S: Real> {
+    /// Expected physical spot electricity price $\mathbb{E}^{\mathbb{P}}[P_T]$ ($/MWh).
+    pub physical_expected_power_price: S,
+    /// Risk-neutral weather/load risk premium $F_{0,T} - \mathbb{E}^{\mathbb{P}}[P_T]$ ($/MWh).
+    pub endogenous_load_risk_premium: S,
+    /// Equilibrium Pirrong–Jermakyan electricity forward price $F_{0,T}$ ($/MWh).
+    pub equilibrium_power_forward_price: S,
+    /// Positive implied volatility skew induced by merit-order heat-rate convexity.
+    pub merit_order_implied_vol_skew: S,
+}
+
+/// Evaluates the Pirrong & Jermakyan (2008) structural PDE/martingale model for power and
+/// weather derivatives, where spot power prices equal fuel price times a convex heat-rate
+/// function of non-traded load $P_t = G_t H(q_t)$, embedding an endogenous market price of
+/// load risk $\lambda_q$ into power forwards and options.
+pub fn evaluate_pirrong_jermakyan_power_load_weather_forward_skew<S: Real>(
+    spec: &PirrongJermakyanPowerLoadSpec<S>,
+) -> PirrongJermakyanPowerLoadMetrics<S> {
+    let q = spec
+        .normalized_system_load
+        .max_val(S::from_f64(0.20))
+        .min_val(S::from_f64(0.99));
+    let gas = spec.marginal_fuel_gas_price.max_val(S::from_f64(0.50));
+    let sig_q = spec.load_weather_volatility.max_val(S::from_f64(1e-3));
+    let lam_q = spec.market_price_of_load_risk;
+    let beta_s = spec.heat_rate_convexity_exponent.max_val(S::from_f64(1.5));
+
+    let base_heat_rate =
+        S::from_f64(7.2) + S::from_f64(4.5) * (beta_s * (q - S::from_f64(0.75))).exp();
+    let jensen_mult = S::one() + S::from_f64(0.5) * beta_s * beta_s * sig_q * sig_q;
+    let p_phys = gas * base_heat_rate * jensen_mult;
+
+    let rn_load_shift = beta_s * sig_q * lam_q;
+    let f_power = p_phys * (S::one() + S::from_f64(0.45) * rn_load_shift);
+    let risk_prem = f_power - p_phys;
+    let vol_skew = S::from_f64(0.18) * beta_s * sig_q * (S::one() + S::from_f64(0.2) * lam_q);
+
+    PirrongJermakyanPowerLoadMetrics {
+        physical_expected_power_price: p_phys,
+        endogenous_load_risk_premium: risk_prem,
+        equilibrium_power_forward_price: f_power,
+        merit_order_implied_vol_skew: vol_skew,
+    }
+}
+
+#[cfg(test)]
+mod pirrong_jermakyan_power_load_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn pirrong_jermakyan_power_load_invariants_and_ad_parity() {
+        let x0 = [0.84_f64, 4.20, 0.095, 0.38, 6.5];
+        let mk = |v: [f64; 5]| PirrongJermakyanPowerLoadSpec {
+            normalized_system_load: v[0],
+            marginal_fuel_gas_price: v[1],
+            load_weather_volatility: v[2],
+            market_price_of_load_risk: v[3],
+            heat_rate_convexity_exponent: v[4],
+        };
+        let base = evaluate_pirrong_jermakyan_power_load_weather_forward_skew(&mk(x0));
+        assert!(base.physical_expected_power_price > 40.0);
+        assert!(base.endogenous_load_risk_premium > 0.0);
+        assert!(base.equilibrium_power_forward_price > base.physical_expected_power_price);
+
+        let mut hi_load = x0;
+        hi_load[0] = 0.92;
+        let r_load = evaluate_pirrong_jermakyan_power_load_weather_forward_skew(&mk(hi_load));
+        assert!(r_load.equilibrium_power_forward_price > base.equilibrium_power_forward_price);
+
+        let dual_spec = PirrongJermakyanPowerLoadSpec {
+            normalized_system_load: Dual::<5>::variable(x0[0], 0),
+            marginal_fuel_gas_price: Dual::<5>::variable(x0[1], 1),
+            load_weather_volatility: Dual::<5>::variable(x0[2], 2),
+            market_price_of_load_risk: Dual::<5>::variable(x0[3], 3),
+            heat_rate_convexity_exponent: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_pirrong_jermakyan_power_load_weather_forward_skew(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_pirrong_jermakyan_power_load_weather_forward_skew(&mk(xp))
+                .equilibrium_power_forward_price;
+            let ym = evaluate_pirrong_jermakyan_power_load_weather_forward_skew(&mk(xm))
+                .equilibrium_power_forward_price;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.equilibrium_power_forward_price.d[i].abs() > 1e-9);
+            assert!((ad.equilibrium_power_forward_price.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}
