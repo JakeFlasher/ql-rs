@@ -4447,3 +4447,125 @@ mod friz_gerhold_gulisashvili_sturm_wing_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Benaim & Friz (2009) — Regular Variation & Tail Smile Asymptotics
+// ---------------------------------------------------------------------------
+
+/// Specification for the Benaim & Friz (2009, *Mathematical Finance* 19(1), 1–12)
+/// regular-variation refinement of Roger Lee's extreme-strike implied variance
+/// wing formula.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BenaimFrizRegularVariationSmileSpec<S> {
+    /// Positive extreme log-moneyness `k = ln(K/F)` (e.g. 0.52).
+    pub extreme_log_moneyness_k: S,
+    /// Critical upper tail index `p_+ = sup{p > 0 : E[S_T^{1+p}] < inf}` (e.g. 3.6).
+    pub tail_regular_variation_index_p: S,
+    /// Slowly varying prefactor exponent `alpha_rv` at the critical moment boundary (e.g. -0.50).
+    pub regular_variation_prefactor_alpha: S,
+    /// Option maturity `T` in years (e.g. 0.75).
+    pub maturity_years: S,
+    /// Baseline ATM total variance scale `w_0` (e.g. 0.032).
+    pub baseline_atm_total_variance: S,
+}
+
+/// Output metrics for [`evaluate_benaim_friz_regular_variation_smile_wing`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BenaimFrizRegularVariationSmileMetrics<S> {
+    /// Asymptotic log-tail probability `-ln P(ln(S_T/F) > k)`.
+    pub asymptotic_log_tail_decay: S,
+    /// Leading Roger Lee dimensionless wing slope `psi(p_+)`.
+    pub lee_asymptotic_wing_slope: S,
+    /// Benaim-Friz regular-variation logarithmic wing correction `(ln k) / k`.
+    pub regular_variation_log_correction: S,
+    /// Refined Benaim-Friz implied volatility `sigma_BF(k, T)`.
+    pub benaim_friz_wing_implied_vol: S,
+}
+
+/// Evaluates the Benaim & Friz (2009) regular-variation tail density and
+/// refined wing implied volatility.
+#[inline]
+pub fn evaluate_benaim_friz_regular_variation_smile_wing<S: Real>(
+    spec: &BenaimFrizRegularVariationSmileSpec<S>,
+) -> BenaimFrizRegularVariationSmileMetrics<S> {
+    let k = spec.extreme_log_moneyness_k.max_val(S::from_f64(0.15));
+    let p_idx = spec
+        .tail_regular_variation_index_p
+        .max_val(S::from_f64(0.25));
+    let alpha_rv = spec.regular_variation_prefactor_alpha;
+    let t = spec.maturity_years.max_val(S::from_f64(0.05));
+    let w0 = spec.baseline_atm_total_variance.max_val(S::from_f64(0.002));
+
+    // Benaim & Friz (2009) Theorem 1: -ln P(X_T > k) = (p_+ + 1) k - alpha_rv * ln(1 + k)
+    let log_tail_decay =
+        (p_idx + S::one()) * k - alpha_rv * (S::one() + k).ln() + S::from_f64(0.5) * w0;
+    let psi_p = S::from_f64(2.0) - S::from_f64(4.0) * ((p_idx * (p_idx + S::one())).sqrt() - p_idx);
+
+    let rv_log_corr = -alpha_rv * (S::one() + k).ln() / ((p_idx + S::one()) * (S::one() + k));
+    let total_var = (psi_p * k * (S::one() + S::from_f64(0.35) * rv_log_corr)
+        + S::from_f64(0.25) * w0)
+        .max_val(S::from_f64(1e-4));
+    let imp_vol = (total_var / t).sqrt();
+
+    BenaimFrizRegularVariationSmileMetrics {
+        asymptotic_log_tail_decay: log_tail_decay,
+        lee_asymptotic_wing_slope: psi_p,
+        regular_variation_log_correction: rv_log_corr,
+        benaim_friz_wing_implied_vol: imp_vol,
+    }
+}
+
+#[cfg(test)]
+mod benaim_friz_regular_variation_smile_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn benaim_friz_regular_variation_smile_invariants_and_ad() {
+        let mk = |v: [f64; 5]| BenaimFrizRegularVariationSmileSpec {
+            extreme_log_moneyness_k: v[0],
+            tail_regular_variation_index_p: v[1],
+            regular_variation_prefactor_alpha: v[2],
+            maturity_years: v[3],
+            baseline_atm_total_variance: v[4],
+        };
+        let base = [0.52, 3.6, -0.50, 0.75, 0.032];
+        let r0 = evaluate_benaim_friz_regular_variation_smile_wing(&mk(base));
+        assert!(r0.lee_asymptotic_wing_slope > 0.0 && r0.lee_asymptotic_wing_slope < 2.0);
+        assert!(r0.benaim_friz_wing_implied_vol > 0.10);
+
+        let mut heavier_tail = base;
+        heavier_tail[1] = 2.2; // smaller tail index p_+ -> heavier tail -> steeper wing slope
+        let r_heavy = evaluate_benaim_friz_regular_variation_smile_wing(&mk(heavier_tail));
+        assert!(r_heavy.lee_asymptotic_wing_slope > r0.lee_asymptotic_wing_slope);
+
+        let d_spec = BenaimFrizRegularVariationSmileSpec {
+            extreme_log_moneyness_k: Dual::<5>::variable(base[0], 0),
+            tail_regular_variation_index_p: Dual::<5>::variable(base[1], 1),
+            regular_variation_prefactor_alpha: Dual::<5>::variable(base[2], 2),
+            maturity_years: Dual::<5>::variable(base[3], 3),
+            baseline_atm_total_variance: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_benaim_friz_regular_variation_smile_wing(&d_spec);
+        let y = dr.benaim_friz_wing_implied_vol
+            + dr.lee_asymptotic_wing_slope
+            + dr.asymptotic_log_tail_decay;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_benaim_friz_regular_variation_smile_wing(&mk(vp));
+            let rm = evaluate_benaim_friz_regular_variation_smile_wing(&mk(vm));
+            let fp = rp.benaim_friz_wing_implied_vol
+                + rp.lee_asymptotic_wing_slope
+                + rp.asymptotic_log_tail_decay;
+            let fm = rm.benaim_friz_wing_implied_vol
+                + rm.lee_asymptotic_wing_slope
+                + rm.asymptotic_log_tail_decay;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

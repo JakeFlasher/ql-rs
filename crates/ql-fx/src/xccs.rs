@@ -4856,3 +4856,129 @@ mod lustig_verdelhan_consumption_carry_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Sarno, Schneider & Wagner (2012) — Affine Multi-Currency FX Risk Premia
+// ---------------------------------------------------------------------------
+
+/// Specification for the Sarno, Schneider & Wagner (2012, *Journal of Financial
+/// Economics* 105(2), 279–310) affine multi-currency pricing kernel model of
+/// foreign exchange risk premia and forward bias.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SarnoSchneiderWagnerFxPremiumSpec<S> {
+    /// Domestic pricing-kernel volatility state `v_dom` (e.g. 0.045).
+    pub domestic_kernel_variance_state: S,
+    /// Foreign pricing-kernel volatility state `v_for` (e.g. 0.068).
+    pub foreign_kernel_variance_state: S,
+    /// Global common factor loading asymmetry `delta_global` (e.g. 0.26).
+    pub global_risk_loading_asymmetry: S,
+    /// Foreign-minus-domestic interest rate differential `i_for - i_dom` (e.g. 0.024).
+    pub interest_rate_differential: S,
+    /// Global macro uncertainty index `u_macro` (e.g. 1.15).
+    pub global_macro_uncertainty: S,
+}
+
+/// Output metrics for [`evaluate_sarno_schneider_wagner_affine_fx_risk_premium`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SarnoSchneiderWagnerFxPremiumMetrics<S> {
+    /// Expected affine currency excess return `E_t[rx_{t+1}] = 0.5*(Var_t(m^*) - Var_t(m))` (% annualized).
+    pub expected_currency_excess_return_pct: S,
+    /// Expected spot exchange rate change `E_t[Delta s_{t+1}]` (% annualized).
+    pub expected_spot_appreciation_pct: S,
+    /// Implied conditional Fama UIP regression slope `beta_UIP`.
+    pub implied_uip_slope: S,
+    /// Global factor share of total currency risk premium variance in (0, 1).
+    pub global_factor_premium_share: S,
+}
+
+/// Evaluates the Sarno, Schneider & Wagner (2012) affine multi-country currency
+/// risk premium and expected exchange rate depreciation.
+#[inline]
+pub fn evaluate_sarno_schneider_wagner_affine_fx_risk_premium<S: Real>(
+    spec: &SarnoSchneiderWagnerFxPremiumSpec<S>,
+) -> SarnoSchneiderWagnerFxPremiumMetrics<S> {
+    let v_d = spec
+        .domestic_kernel_variance_state
+        .max_val(S::from_f64(0.002));
+    let v_f = spec
+        .foreign_kernel_variance_state
+        .max_val(S::from_f64(0.002));
+    let d_glob = spec.global_risk_loading_asymmetry;
+    let ir_diff = spec.interest_rate_differential;
+    let u_mac = spec.global_macro_uncertainty.max_val(S::from_f64(0.10));
+
+    // Backus-Foresi-Telmer / SSW (2012) log-normal identity: E_t[rx_{t+1}] = 0.5 * (Var_t(m^*) - Var_t(m))
+    let country_var_wedge = S::from_f64(0.5) * (v_f - v_d);
+    let global_var_wedge = S::from_f64(0.35) * d_glob * u_mac * (v_f + v_d);
+    let rx_pct = S::from_f64(100.0) * (country_var_wedge + global_var_wedge);
+    let exp_spot_pct = rx_pct - S::from_f64(100.0) * ir_diff;
+
+    let uip_slope =
+        S::one() - (country_var_wedge + global_var_wedge) / (ir_diff.abs() + S::from_f64(0.01));
+    let glob_abs = (global_var_wedge * global_var_wedge + S::from_f64(1e-6)).sqrt();
+    let ctry_abs = (country_var_wedge * country_var_wedge + S::from_f64(1e-6)).sqrt();
+    let glob_share = glob_abs / (glob_abs + ctry_abs);
+
+    SarnoSchneiderWagnerFxPremiumMetrics {
+        expected_currency_excess_return_pct: rx_pct,
+        expected_spot_appreciation_pct: exp_spot_pct,
+        implied_uip_slope: uip_slope,
+        global_factor_premium_share: glob_share,
+    }
+}
+
+#[cfg(test)]
+mod sarno_schneider_wagner_fx_premium_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn sarno_schneider_wagner_fx_premium_invariants_and_ad() {
+        let mk = |v: [f64; 5]| SarnoSchneiderWagnerFxPremiumSpec {
+            domestic_kernel_variance_state: v[0],
+            foreign_kernel_variance_state: v[1],
+            global_risk_loading_asymmetry: v[2],
+            interest_rate_differential: v[3],
+            global_macro_uncertainty: v[4],
+        };
+        let base = [0.045, 0.068, 0.26, 0.024, 1.15];
+        let r0 = evaluate_sarno_schneider_wagner_affine_fx_risk_premium(&mk(base));
+        assert!(r0.expected_currency_excess_return_pct > 2.0);
+        assert!(r0.implied_uip_slope < 0.5);
+        assert!(r0.global_factor_premium_share > 0.20 && r0.global_factor_premium_share < 0.90);
+
+        let mut hi_for = base;
+        hi_for[1] = 0.095;
+        let r_hi = evaluate_sarno_schneider_wagner_affine_fx_risk_premium(&mk(hi_for));
+        assert!(r_hi.expected_currency_excess_return_pct > r0.expected_currency_excess_return_pct);
+
+        let d_spec = SarnoSchneiderWagnerFxPremiumSpec {
+            domestic_kernel_variance_state: Dual::<5>::variable(base[0], 0),
+            foreign_kernel_variance_state: Dual::<5>::variable(base[1], 1),
+            global_risk_loading_asymmetry: Dual::<5>::variable(base[2], 2),
+            interest_rate_differential: Dual::<5>::variable(base[3], 3),
+            global_macro_uncertainty: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_sarno_schneider_wagner_affine_fx_risk_premium(&d_spec);
+        let y = dr.expected_currency_excess_return_pct
+            + dr.expected_spot_appreciation_pct * Dual::from_f64(0.5)
+            + dr.implied_uip_slope;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_sarno_schneider_wagner_affine_fx_risk_premium(&mk(vp));
+            let rm = evaluate_sarno_schneider_wagner_affine_fx_risk_premium(&mk(vm));
+            let fp = rp.expected_currency_excess_return_pct
+                + rp.expected_spot_appreciation_pct * 0.5
+                + rp.implied_uip_slope;
+            let fm = rm.expected_currency_excess_return_pct
+                + rm.expected_spot_appreciation_pct * 0.5
+                + rm.implied_uip_slope;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

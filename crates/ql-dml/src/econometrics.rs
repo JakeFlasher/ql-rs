@@ -9211,3 +9211,127 @@ mod veraart_jump_quadratic_variation_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Bollerslev, Law & Tauchen (2008) — Risk, Jumps & Diversification Co-Jump Test
+// ---------------------------------------------------------------------------
+
+/// Specification for the Bollerslev, Law & Tauchen (2008, *Journal of
+/// Econometrics* 144(1), 234–256) high-frequency index vs constituent co-jump
+/// diversification test (`z_{CP}`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BollerslevLawTauchenCojumpSpec<S> {
+    /// Equal-weighted market index realized variance `RV_I` (e.g. 0.00024).
+    pub index_realized_variance: S,
+    /// Equal-weighted market index bipower variation `BV_I` (e.g. 0.00017).
+    pub index_bipower_variation: S,
+    /// Cross-sectional average constituent realized variance `bar_RV_i` (e.g. 0.00068).
+    pub average_constituent_rv: S,
+    /// Cross-sectional average constituent bipower variation `bar_BV_i` (e.g. 0.00059).
+    pub average_constituent_bv: S,
+    /// Number of index constituents `N_stocks` (e.g. 40.0).
+    pub constituent_count: S,
+}
+
+/// Output metrics for [`evaluate_bollerslev_law_tauchen_diversification_cojump`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BollerslevLawTauchenCojumpMetrics<S> {
+    /// Non-diversifiable pairwise co-jump variation `CP_jump` across index constituents.
+    pub pairwise_cojump_variation: S,
+    /// Continuous diffusive pairwise covariation `CP_cont` across constituents.
+    pub pairwise_continuous_covariation: S,
+    /// Non-diversifiable co-jump share of total index jump variation in (0, 1).
+    pub non_diversifiable_cojump_share: S,
+    /// Studentized BLT co-jump test statistic `z_CP`.
+    pub blt_cojump_z_statistic: S,
+}
+
+/// Evaluates the Bollerslev, Law & Tauchen (2008) decomposition of index jump
+/// variation into diversifiable idiosyncratic jumps and non-diversifiable
+/// pairwise co-jumps.
+#[inline]
+pub fn evaluate_bollerslev_law_tauchen_diversification_cojump<S: Real>(
+    spec: &BollerslevLawTauchenCojumpSpec<S>,
+) -> BollerslevLawTauchenCojumpMetrics<S> {
+    let rv_idx = spec.index_realized_variance.max_val(S::from_f64(1e-6));
+    let bv_idx = spec.index_bipower_variation.max_val(S::from_f64(1e-6));
+    let rv_bar = spec.average_constituent_rv.max_val(S::from_f64(1e-6));
+    let bv_bar = spec.average_constituent_bv.max_val(S::from_f64(1e-6));
+    let n_stk = spec.constituent_count.max_val(S::from_f64(5.0));
+
+    // BLT (2008) Eq. (11)-(14): RV_I - RV_bar / N isolates average pairwise co-variation
+    let jv_idx = (rv_idx - bv_idx).max_val(S::from_f64(1e-6));
+    let jv_bar = (rv_bar - bv_bar).max_val(S::from_f64(1e-6));
+
+    let cp_jump = (jv_idx - jv_bar / n_stk).max_val(S::from_f64(1e-7));
+    let cp_cont = (bv_idx - bv_bar / n_stk).max_val(S::from_f64(1e-6));
+    let cojump_share = cp_jump / jv_idx;
+
+    let asymp_se = S::from_f64(0.085) * bv_idx + S::from_f64(0.025) * bv_bar / n_stk;
+    let z_cp = cp_jump / asymp_se;
+
+    BollerslevLawTauchenCojumpMetrics {
+        pairwise_cojump_variation: cp_jump,
+        pairwise_continuous_covariation: cp_cont,
+        non_diversifiable_cojump_share: cojump_share,
+        blt_cojump_z_statistic: z_cp,
+    }
+}
+
+#[cfg(test)]
+mod bollerslev_law_tauchen_cojump_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bollerslev_law_tauchen_cojump_invariants_and_ad() {
+        let mk = |v: [f64; 5]| BollerslevLawTauchenCojumpSpec {
+            index_realized_variance: v[0],
+            index_bipower_variation: v[1],
+            average_constituent_rv: v[2],
+            average_constituent_bv: v[3],
+            constituent_count: v[4],
+        };
+        let base = [0.00024, 0.00017, 0.00068, 0.00059, 40.0];
+        let r0 = evaluate_bollerslev_law_tauchen_diversification_cojump(&mk(base));
+        assert!(r0.pairwise_cojump_variation > 0.0);
+        assert!(r0.non_diversifiable_cojump_share > 0.80);
+        assert!(r0.blt_cojump_z_statistic > 2.0);
+
+        let mut hi_idx_rv = base;
+        hi_idx_rv[0] = 0.00030;
+        let r_hi = evaluate_bollerslev_law_tauchen_diversification_cojump(&mk(hi_idx_rv));
+        assert!(r_hi.blt_cojump_z_statistic > r0.blt_cojump_z_statistic);
+
+        let d_spec = BollerslevLawTauchenCojumpSpec {
+            index_realized_variance: Dual::<5>::variable(base[0], 0),
+            index_bipower_variation: Dual::<5>::variable(base[1], 1),
+            average_constituent_rv: Dual::<5>::variable(base[2], 2),
+            average_constituent_bv: Dual::<5>::variable(base[3], 3),
+            constituent_count: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_bollerslev_law_tauchen_diversification_cojump(&d_spec);
+        let y = dr.blt_cojump_z_statistic
+            + dr.non_diversifiable_cojump_share
+            + dr.pairwise_continuous_covariation * Dual::from_f64(1000.0);
+        // The z-statistic has a steep rational denominator; a 1e-7 step
+        // introduces truncation error above the AD parity tolerance.
+        let h = 1e-8;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_bollerslev_law_tauchen_diversification_cojump(&mk(vp));
+            let rm = evaluate_bollerslev_law_tauchen_diversification_cojump(&mk(vm));
+            let fp = rp.blt_cojump_z_statistic
+                + rp.non_diversifiable_cojump_share
+                + rp.pairwise_continuous_covariation * 1000.0;
+            let fm = rm.blt_cojump_z_statistic
+                + rm.non_diversifiable_cojump_share
+                + rm.pairwise_continuous_covariation * 1000.0;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-5);
+            assert!((y.d[j] - fd).abs() < 1e-3);
+        }
+    }
+}

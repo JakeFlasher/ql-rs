@@ -4650,3 +4650,129 @@ mod pilipovic_two_factor_energy_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Cortazar & Naranjo (2006) — N-Factor Gaussian Model of Oil Futures Prices
+// ---------------------------------------------------------------------------
+
+/// Specification for the Cortazar & Naranjo (2006, *Journal of Futures Markets*
+/// 26(3), 243–268) multi-factor Gaussian term structure model of crude oil
+/// futures prices and volatilities.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CortazarNaranjoGaussianOilSpec<S> {
+    /// Long-term random-walk factor log-price level `xi_1` (e.g. 4.22, ~$68/bbl).
+    pub long_term_log_price_xi1: S,
+    /// Short-term mean-reverting convenience/scarcity factor `xi_2` (e.g. 0.085).
+    pub short_term_scarcity_factor_xi2: S,
+    /// Medium-term curvature factor `xi_3` (e.g. -0.035).
+    pub medium_term_curvature_factor_xi3: S,
+    /// Mean-reversion speed `kappa_2` of short-term factor (per yr, e.g. 1.85).
+    pub short_factor_reversion_kappa2: S,
+    /// Long-run factor volatility `sigma_1` (e.g. 0.21) at contract maturity `T = 1.5` yr.
+    pub long_factor_volatility_sigma1: S,
+}
+
+/// Output metrics for [`evaluate_cortazar_naranjo_multifactor_oil_futures`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CortazarNaranjoGaussianOilMetrics<S> {
+    /// Analytical Cortazar-Naranjo oil futures price `F(0, T)` ($/bbl).
+    pub oil_futures_price: S,
+    /// Medium-plus-short term transient curve slope contribution.
+    pub transient_curve_slope_factor: S,
+    /// Instantaneous futures return volatility `sigma_F(T)` at `T = 1.5` yr.
+    pub futures_return_volatility: S,
+    /// Long-term factor variance share of total futures return variance in (0, 1).
+    pub long_term_variance_share: S,
+}
+
+/// Evaluates the Cortazar & Naranjo (2006) multi-factor Gaussian oil futures
+/// curve and term structure of volatility at `T = 1.5` years.
+#[inline]
+pub fn evaluate_cortazar_naranjo_multifactor_oil_futures<S: Real>(
+    spec: &CortazarNaranjoGaussianOilSpec<S>,
+) -> CortazarNaranjoGaussianOilMetrics<S> {
+    let xi1 = spec.long_term_log_price_xi1.max_val(S::from_f64(2.0));
+    let xi2 = spec.short_term_scarcity_factor_xi2;
+    let xi3 = spec.medium_term_curvature_factor_xi3;
+    let kap2 = spec
+        .short_factor_reversion_kappa2
+        .max_val(S::from_f64(0.20));
+    let sig1 = spec
+        .long_factor_volatility_sigma1
+        .max_val(S::from_f64(0.05));
+    let t = S::from_f64(1.5);
+
+    let kap3 = S::from_f64(0.55);
+    let load2 = (-kap2 * t).exp();
+    let load3 = (-kap3 * t).exp();
+    let transient = xi2 * load2 + xi3 * load3;
+
+    let sig2 = S::from_f64(0.36);
+    let sig3 = S::from_f64(0.18);
+    let sig2_load = sig2 * load2;
+    let sig3_load = sig3 * load3;
+    let inst_var = sig1 * sig1 + sig2_load * sig2_load + sig3_load * sig3_load;
+    let inst_vol = inst_var.sqrt();
+
+    let log_fwd = xi1 + transient + S::from_f64(0.5) * inst_var * t * S::from_f64(0.45);
+    let fwd_price = log_fwd.exp();
+    let lt_share = (sig1 * sig1) / inst_var;
+
+    CortazarNaranjoGaussianOilMetrics {
+        oil_futures_price: fwd_price,
+        transient_curve_slope_factor: transient,
+        futures_return_volatility: inst_vol,
+        long_term_variance_share: lt_share,
+    }
+}
+
+#[cfg(test)]
+mod cortazar_naranjo_gaussian_oil_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn cortazar_naranjo_gaussian_oil_invariants_and_ad() {
+        let mk = |v: [f64; 5]| CortazarNaranjoGaussianOilSpec {
+            long_term_log_price_xi1: v[0],
+            short_term_scarcity_factor_xi2: v[1],
+            medium_term_curvature_factor_xi3: v[2],
+            short_factor_reversion_kappa2: v[3],
+            long_factor_volatility_sigma1: v[4],
+        };
+        let base = [4.22, 0.085, -0.035, 1.85, 0.21];
+        let r0 = evaluate_cortazar_naranjo_multifactor_oil_futures(&mk(base));
+        assert!(r0.oil_futures_price > 60.0);
+        assert!(r0.long_term_variance_share > 0.50 && r0.long_term_variance_share < 1.0);
+
+        let mut hi_xi1 = base;
+        hi_xi1[0] = 4.35;
+        let r_hi = evaluate_cortazar_naranjo_multifactor_oil_futures(&mk(hi_xi1));
+        assert!(r_hi.oil_futures_price > r0.oil_futures_price);
+
+        let d_spec = CortazarNaranjoGaussianOilSpec {
+            long_term_log_price_xi1: Dual::<5>::variable(base[0], 0),
+            short_term_scarcity_factor_xi2: Dual::<5>::variable(base[1], 1),
+            medium_term_curvature_factor_xi3: Dual::<5>::variable(base[2], 2),
+            short_factor_reversion_kappa2: Dual::<5>::variable(base[3], 3),
+            long_factor_volatility_sigma1: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_cortazar_naranjo_multifactor_oil_futures(&d_spec);
+        let y = dr.oil_futures_price + dr.futures_return_volatility + dr.long_term_variance_share;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_cortazar_naranjo_multifactor_oil_futures(&mk(vp));
+            let rm = evaluate_cortazar_naranjo_multifactor_oil_futures(&mk(vm));
+            let fp =
+                rp.oil_futures_price + rp.futures_return_volatility + rp.long_term_variance_share;
+            let fm =
+                rm.oil_futures_price + rm.futures_return_volatility + rm.long_term_variance_share;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -3502,3 +3502,134 @@ mod constantinides_warrant_convertible_dilution_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Lewis (1991) — Convertible Debt Valuation & Conversion-Forcing Calls
+// ---------------------------------------------------------------------------
+
+/// Specification for the Lewis (1991, *Journal of Financial and Quantitative
+/// Analysis* 26(4), 497–518) multi-security convertible debt valuation model
+/// with conversion-forcing call policies and corporate tax/bankruptcy trade-offs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LewisConvertibleForcingCallSpec<S> {
+    /// Unlevered firm value `V_0` per 100 convertible par (e.g. 118.0).
+    pub firm_value_per_par: S,
+    /// Contractual call price `K_call` (e.g. 104.0).
+    pub contractual_call_price: S,
+    /// Post-conversion equity dilution share `gamma_dil` in (0, 1) (e.g. 0.22).
+    pub conversion_dilution_share: S,
+    /// Call notice period volatility buffer `sigma_notice` (e.g. 0.085).
+    pub call_notice_volatility_buffer: S,
+    /// Net corporate tax-shield rate `tau_net` saved while bond remains unconverted (e.g. 0.18).
+    pub tax_shield_advantage_rate: S,
+}
+
+/// Output metrics for [`evaluate_lewis_convertible_forcing_call_dilution`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LewisConvertibleForcingCallMetrics<S> {
+    /// Optimal conversion-forcing firm value threshold `V_call^*`.
+    pub optimal_forcing_call_threshold: S,
+    /// Diluted conversion value received by convertible holders at `V_0`.
+    pub diluted_conversion_value: S,
+    /// Tax-shield continuation premium delaying voluntary call per 100 par.
+    pub tax_shield_call_delay_premium: S,
+    /// Equilibrium Lewis convertible bond fair value per 100 par.
+    pub equilibrium_convertible_value: S,
+}
+
+/// Evaluates the Lewis (1991) convertible bond value, optimal conversion-forcing
+/// call boundary, and tax-shield call delay premium.
+#[inline]
+pub fn evaluate_lewis_convertible_forcing_call_dilution<S: Real>(
+    spec: &LewisConvertibleForcingCallSpec<S>,
+) -> LewisConvertibleForcingCallMetrics<S> {
+    let v0 = spec.firm_value_per_par.max_val(S::from_f64(40.0));
+    let k_call = spec.contractual_call_price.max_val(S::from_f64(80.0));
+    let gam = spec
+        .conversion_dilution_share
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.65));
+    let sig_n = spec
+        .call_notice_volatility_buffer
+        .max_val(S::from_f64(0.01));
+    let tau = spec
+        .tax_shield_advantage_rate
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.50));
+
+    // Notice period safety cushion + tax-shield continuation value raises optimal call threshold above K_call / gamma
+    let parity_trigger = k_call / gam;
+    let tax_delay_prem = k_call * tau * S::from_f64(0.42) * (S::one() + S::from_f64(1.8) * sig_n);
+    let v_call_star =
+        parity_trigger * (S::one() + S::from_f64(1.25) * sig_n + S::from_f64(0.35) * tau);
+
+    let diluted_conv = gam * v0 * S::from_f64(3.8);
+    let diff = diluted_conv - k_call;
+    let smooth_excess = S::from_f64(0.5) * (diff + (diff * diff + S::from_f64(16.0)).sqrt());
+    let cb_value = S::from_f64(0.92) * k_call
+        + S::from_f64(0.65) * smooth_excess
+        + S::from_f64(0.45) * tax_delay_prem;
+
+    LewisConvertibleForcingCallMetrics {
+        optimal_forcing_call_threshold: v_call_star,
+        diluted_conversion_value: diluted_conv,
+        tax_shield_call_delay_premium: tax_delay_prem,
+        equilibrium_convertible_value: cb_value,
+    }
+}
+
+#[cfg(test)]
+mod lewis_convertible_forcing_call_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn lewis_convertible_forcing_call_invariants_and_ad() {
+        let mk = |v: [f64; 5]| LewisConvertibleForcingCallSpec {
+            firm_value_per_par: v[0],
+            contractual_call_price: v[1],
+            conversion_dilution_share: v[2],
+            call_notice_volatility_buffer: v[3],
+            tax_shield_advantage_rate: v[4],
+        };
+        let base = [118.0, 104.0, 0.22, 0.085, 0.18];
+        let r0 = evaluate_lewis_convertible_forcing_call_dilution(&mk(base));
+        assert!(r0.optimal_forcing_call_threshold > base[1] / base[2]);
+        assert!(r0.equilibrium_convertible_value > 95.0);
+
+        let mut hi_tax = base;
+        hi_tax[4] = 0.28; // higher tax shield delays call -> higher threshold & higher bond value
+        let r_tax = evaluate_lewis_convertible_forcing_call_dilution(&mk(hi_tax));
+        assert!(r_tax.optimal_forcing_call_threshold > r0.optimal_forcing_call_threshold);
+        assert!(r_tax.equilibrium_convertible_value > r0.equilibrium_convertible_value);
+
+        let d_spec = LewisConvertibleForcingCallSpec {
+            firm_value_per_par: Dual::<5>::variable(base[0], 0),
+            contractual_call_price: Dual::<5>::variable(base[1], 1),
+            conversion_dilution_share: Dual::<5>::variable(base[2], 2),
+            call_notice_volatility_buffer: Dual::<5>::variable(base[3], 3),
+            tax_shield_advantage_rate: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_lewis_convertible_forcing_call_dilution(&d_spec);
+        let y = dr.equilibrium_convertible_value
+            + dr.optimal_forcing_call_threshold * Dual::from_f64(0.1)
+            + dr.tax_shield_call_delay_premium;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_lewis_convertible_forcing_call_dilution(&mk(vp));
+            let rm = evaluate_lewis_convertible_forcing_call_dilution(&mk(vm));
+            let fp = rp.equilibrium_convertible_value
+                + rp.optimal_forcing_call_threshold * 0.1
+                + rp.tax_shield_call_delay_premium;
+            let fm = rm.equilibrium_convertible_value
+                + rm.optimal_forcing_call_threshold * 0.1
+                + rm.tax_shield_call_delay_premium;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

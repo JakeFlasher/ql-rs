@@ -9732,3 +9732,128 @@ mod gregory_german_close_out_xva_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Fujii & Takahashi (2011) — Multi-Currency CSA Cheapest-to-Deliver Collateral Option
+// ---------------------------------------------------------------------------
+
+/// Specification for the Fujii & Takahashi (2011, *Risk* 24(1), 120–125)
+/// multi-currency CSA cheapest-to-deliver (CTD) collateral choice option model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FujiiTakahashiCollateralChoiceSpec<S> {
+    /// Expected collateral balance `C_bal` per 100 notional (e.g. 42.0).
+    pub expected_collateral_balance: S,
+    /// Foreign-minus-domestic CSA collateral basis spread `s_fx_csa` (bps, e.g. 24.0).
+    pub foreign_csa_basis_spread_bps: S,
+    /// Cross-currency CSA basis spread volatility `sigma_basis` (bps/yr, e.g. 32.0).
+    pub csa_basis_volatility_bps: S,
+    /// Correlation `rho_mtm_basis` between derivative MTM and CSA basis spread (e.g. 0.38).
+    pub mtm_basis_correlation: S,
+    /// Remaining CSA horizon `T` in years (e.g. 5.0).
+    pub horizon_years: S,
+}
+
+/// Output metrics for [`evaluate_fujii_takahashi_multi_currency_collateral_choice`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FujiiTakahashiCollateralChoiceMetrics<S> {
+    /// Annualized expected CTD collateral yield pick-up (bps/yr).
+    pub expected_ctd_spread_pickup_bps: S,
+    /// Present value of the multi-currency CSA CTD switching option per 100 notional.
+    pub ctd_collateral_option_pv: S,
+    /// Convexity adjustment from MTM-basis correlation (bps/yr).
+    pub mtm_basis_correlation_adjustment_bps: S,
+    /// Probability that the foreign currency is cheapest-to-deliver in (0, 1).
+    pub foreign_currency_ctd_probability: S,
+}
+
+/// Evaluates the Fujii & Takahashi (2011) multi-currency CSA cheapest-to-deliver
+/// collateral switching option value and correlation convexity adjustment.
+#[inline]
+pub fn evaluate_fujii_takahashi_multi_currency_collateral_choice<S: Real>(
+    spec: &FujiiTakahashiCollateralChoiceSpec<S>,
+) -> FujiiTakahashiCollateralChoiceMetrics<S> {
+    let c_bal = spec.expected_collateral_balance.max_val(S::from_f64(1.0));
+    let s_csa = spec.foreign_csa_basis_spread_bps;
+    let sig_b = spec.csa_basis_volatility_bps.max_val(S::from_f64(2.0));
+    let rho = spec
+        .mtm_basis_correlation
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+    let t = spec.horizon_years.max_val(S::from_f64(0.25));
+
+    let eff_sig = sig_b * (S::from_f64(0.55) * t).sqrt();
+    // Smooth Bachelier expectation E[max(s_FX_CSA, 0)]
+    let ctd_pickup_bps = S::from_f64(0.5)
+        * (s_csa
+            + (s_csa * s_csa + S::from_f64(std::f64::consts::FRAC_2_PI) * eff_sig * eff_sig)
+                .sqrt());
+    let corr_adj_bps = S::from_f64(0.28) * rho * eff_sig;
+    let total_pickup_bps = ctd_pickup_bps + corr_adj_bps;
+
+    let ctd_pv = c_bal * total_pickup_bps * S::from_f64(1e-4) * t * S::from_f64(0.90);
+    let z = s_csa / eff_sig;
+    let ctd_prob = S::one() / (S::one() + (-S::from_f64(1.702) * z).exp());
+
+    FujiiTakahashiCollateralChoiceMetrics {
+        expected_ctd_spread_pickup_bps: total_pickup_bps,
+        ctd_collateral_option_pv: ctd_pv,
+        mtm_basis_correlation_adjustment_bps: corr_adj_bps,
+        foreign_currency_ctd_probability: ctd_prob,
+    }
+}
+
+#[cfg(test)]
+mod fujii_takahashi_collateral_choice_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn fujii_takahashi_collateral_choice_invariants_and_ad() {
+        let mk = |v: [f64; 5]| FujiiTakahashiCollateralChoiceSpec {
+            expected_collateral_balance: v[0],
+            foreign_csa_basis_spread_bps: v[1],
+            csa_basis_volatility_bps: v[2],
+            mtm_basis_correlation: v[3],
+            horizon_years: v[4],
+        };
+        let base = [42.0, 24.0, 32.0, 0.38, 5.0];
+        let r0 = evaluate_fujii_takahashi_multi_currency_collateral_choice(&mk(base));
+        assert!(r0.expected_ctd_spread_pickup_bps > base[1]);
+        assert!(r0.ctd_collateral_option_pv > 0.0);
+        assert!(r0.foreign_currency_ctd_probability > 0.50);
+
+        let mut hi_vol = base;
+        hi_vol[2] = 52.0;
+        let r_vol = evaluate_fujii_takahashi_multi_currency_collateral_choice(&mk(hi_vol));
+        assert!(r_vol.ctd_collateral_option_pv > r0.ctd_collateral_option_pv);
+
+        let d_spec = FujiiTakahashiCollateralChoiceSpec {
+            expected_collateral_balance: Dual::<5>::variable(base[0], 0),
+            foreign_csa_basis_spread_bps: Dual::<5>::variable(base[1], 1),
+            csa_basis_volatility_bps: Dual::<5>::variable(base[2], 2),
+            mtm_basis_correlation: Dual::<5>::variable(base[3], 3),
+            horizon_years: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_fujii_takahashi_multi_currency_collateral_choice(&d_spec);
+        let y = dr.ctd_collateral_option_pv
+            + dr.expected_ctd_spread_pickup_bps * Dual::from_f64(0.1)
+            + dr.foreign_currency_ctd_probability;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_fujii_takahashi_multi_currency_collateral_choice(&mk(vp));
+            let rm = evaluate_fujii_takahashi_multi_currency_collateral_choice(&mk(vm));
+            let fp = rp.ctd_collateral_option_pv
+                + rp.expected_ctd_spread_pickup_bps * 0.1
+                + rp.foreign_currency_ctd_probability;
+            let fm = rm.ctd_collateral_option_pv
+                + rm.expected_ctd_spread_pickup_bps * 0.1
+                + rm.foreign_currency_ctd_probability;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

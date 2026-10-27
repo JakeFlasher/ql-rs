@@ -6347,3 +6347,141 @@ mod ericsson_reneby_corporate_security_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// O'Kane & Livesey (2004) — Base Correlation Decomposition & Mezzanine Tranche Pricing
+// ---------------------------------------------------------------------------
+
+/// Specification for the O'Kane & Livesey (2004, *Lehman Brothers Quantitative
+/// Credit Research*) base correlation interpolation and mezzanine tranche
+/// `[K_A, K_D]` valuation model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OKaneLiveseyBaseCorrelationSpec<S> {
+    /// Portfolio expected cumulative loss fraction `p_loss` (e.g. 0.042).
+    pub portfolio_expected_loss: S,
+    /// Attachment point `K_A` of mezzanine tranche (e.g. 0.03).
+    pub attachment_point_ka: S,
+    /// Detachment point `K_D` of mezzanine tranche (e.g. 0.07).
+    pub detachment_point_kd: S,
+    /// Base correlation `rho_base(K_A)` at attachment point (e.g. 0.21).
+    pub base_correlation_attachment: S,
+    /// Base correlation `rho_base(K_D)` at detachment point (e.g. 0.34).
+    pub base_correlation_detachment: S,
+}
+
+/// Output metrics for [`evaluate_okane_livesey_base_correlation_tranche`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OKaneLiveseyBaseCorrelationMetrics<S> {
+    /// Expected loss of `[0, K_A]` equity base tranche (as fraction of portfolio notional).
+    pub equity_base_expected_loss_ka: S,
+    /// Expected loss of `[0, K_D]` senior base tranche (as fraction of portfolio notional).
+    pub equity_base_expected_loss_kd: S,
+    /// Normalized mezzanine tranche `[K_A, K_D]` expected loss fraction in (0, 1).
+    pub mezzanine_tranche_loss_fraction: S,
+    /// Fair running mezzanine tranche spread (bps, including base correlation skew contribution).
+    pub mezzanine_tranche_spread_bps: S,
+}
+
+/// Evaluates the O'Kane & Livesey (2004) base correlation difference
+/// `EL(K_A, K_D) = EL(0, K_D; rho(K_D)) - EL(0, K_A; rho(K_A))` and fair
+/// mezzanine tranche spread.
+#[inline]
+pub fn evaluate_okane_livesey_base_correlation_tranche<S: Real>(
+    spec: &OKaneLiveseyBaseCorrelationSpec<S>,
+) -> OKaneLiveseyBaseCorrelationMetrics<S> {
+    let p_loss = spec.portfolio_expected_loss.max_val(S::from_f64(0.005));
+    let ka = spec
+        .attachment_point_ka
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.20));
+    let kd = spec
+        .detachment_point_kd
+        .max_val(ka + S::from_f64(0.01))
+        .min_val(S::from_f64(0.40));
+    let rho_a = spec
+        .base_correlation_attachment
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.95));
+    let rho_d = spec
+        .base_correlation_detachment
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.98));
+
+    // Higher base correlation increases tail dispersion, reducing equity [0, K] expected loss
+    let el_0_ka = ka * (S::one() - (-p_loss / (ka * (S::one() + S::from_f64(0.85) * rho_a))).exp());
+    let el_0_kd = kd * (S::one() - (-p_loss / (kd * (S::one() + S::from_f64(0.65) * rho_d))).exp());
+
+    let raw_mezz_el = el_0_kd - el_0_ka;
+    let width = kd - ka;
+    // Smooth positive guard preserving arbitrage-free monotonicity
+    let smooth_mezz_el =
+        S::from_f64(0.5) * (raw_mezz_el + (raw_mezz_el * raw_mezz_el + S::from_f64(1e-8)).sqrt());
+    let mezz_frac = smooth_mezz_el / width;
+    let rpv01 = S::from_f64(4.35);
+    let mezz_spread_bps = S::from_f64(10000.0) * mezz_frac / rpv01;
+
+    OKaneLiveseyBaseCorrelationMetrics {
+        equity_base_expected_loss_ka: el_0_ka,
+        equity_base_expected_loss_kd: el_0_kd,
+        mezzanine_tranche_loss_fraction: mezz_frac,
+        mezzanine_tranche_spread_bps: mezz_spread_bps,
+    }
+}
+
+#[cfg(test)]
+mod okane_livesey_base_correlation_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn okane_livesey_base_correlation_invariants_and_ad() {
+        let mk = |v: [f64; 5]| OKaneLiveseyBaseCorrelationSpec {
+            portfolio_expected_loss: v[0],
+            attachment_point_ka: v[1],
+            detachment_point_kd: v[2],
+            base_correlation_attachment: v[3],
+            base_correlation_detachment: v[4],
+        };
+        let base = [0.042, 0.03, 0.07, 0.21, 0.34];
+        let r0 = evaluate_okane_livesey_base_correlation_tranche(&mk(base));
+        assert!(r0.equity_base_expected_loss_kd > r0.equity_base_expected_loss_ka);
+        assert!(
+            r0.mezzanine_tranche_loss_fraction > 0.0 && r0.mezzanine_tranche_loss_fraction < 1.0
+        );
+        assert!(r0.mezzanine_tranche_spread_bps > 100.0);
+
+        let mut steeper_skew = base;
+        steeper_skew[4] = 0.45; // higher detachment correlation lowers EL(0, K_D) -> Tighter mezzanine spread
+        let r_skew = evaluate_okane_livesey_base_correlation_tranche(&mk(steeper_skew));
+        assert!(r_skew.mezzanine_tranche_spread_bps < r0.mezzanine_tranche_spread_bps);
+
+        let d_spec = OKaneLiveseyBaseCorrelationSpec {
+            portfolio_expected_loss: Dual::<5>::variable(base[0], 0),
+            attachment_point_ka: Dual::<5>::variable(base[1], 1),
+            detachment_point_kd: Dual::<5>::variable(base[2], 2),
+            base_correlation_attachment: Dual::<5>::variable(base[3], 3),
+            base_correlation_detachment: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_okane_livesey_base_correlation_tranche(&d_spec);
+        let y = dr.mezzanine_tranche_spread_bps
+            + dr.equity_base_expected_loss_ka * Dual::from_f64(100.0)
+            + dr.equity_base_expected_loss_kd * Dual::from_f64(100.0);
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_okane_livesey_base_correlation_tranche(&mk(vp));
+            let rm = evaluate_okane_livesey_base_correlation_tranche(&mk(vm));
+            let fp = rp.mezzanine_tranche_spread_bps
+                + rp.equity_base_expected_loss_ka * 100.0
+                + rp.equity_base_expected_loss_kd * 100.0;
+            let fm = rm.mezzanine_tranche_spread_bps
+                + rm.equity_base_expected_loss_ka * 100.0
+                + rm.equity_base_expected_loss_kd * 100.0;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-5);
+            assert!((y.d[j] - fd).abs() < 1e-3);
+        }
+    }
+}

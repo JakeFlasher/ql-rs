@@ -9397,3 +9397,132 @@ mod routledge_zin_generalized_disappointment_sdf_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Piazzesi, Schneider & Tuzel (2007) — Housing Composition Risk & Asset Pricing SDF
+// ---------------------------------------------------------------------------
+
+/// Configuration for the Piazzesi, Schneider & Tuzel (2007, *Journal of
+/// Financial Economics* 83(3), 531–569) non-separable housing and non-housing
+/// consumption composition risk stochastic discount factor model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PiazzesiSchneiderTuzelHousingSdfConfig<S> {
+    /// Non-housing numeraire expenditure share `alpha_t` in (0.65, 0.90) (e.g. 0.78).
+    pub non_housing_expenditure_share: S,
+    /// Intratemporal elasticity of substitution `epsilon_ces` between housing and non-housing (> 1, e.g. 1.25).
+    pub intratemporal_substitution_elasticity: S,
+    /// Coefficient of relative risk aversion `gamma` (e.g. 12.0).
+    pub risk_aversion_gamma: S,
+    /// Numeraire consumption growth volatility `sigma_c` (e.g. 0.016).
+    pub consumption_growth_volatility: S,
+    /// Expenditure share growth volatility `sigma_alpha` (e.g. 0.024).
+    pub expenditure_share_volatility: S,
+}
+
+/// Output report for [`evaluate_piazzesi_schneider_tuzel_housing_composition_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PiazzesiSchneiderTuzelHousingSdfReport<S> {
+    /// Composition-risk pricing kernel exponent `(gamma * epsilon - 1) / (epsilon - 1)`.
+    pub composition_risk_sdf_exponent: S,
+    /// Total housing-adjusted SDF volatility `sigma(M_t)`.
+    pub housing_adjusted_sdf_volatility: S,
+    /// Equilibrium composition-augmented equity risk premium (bps/yr).
+    pub equilibrium_equity_risk_premium_bps: S,
+    /// Housing expenditure-share predictability premium contribution (bps/yr).
+    pub composition_risk_premium_bps: S,
+}
+
+/// Evaluates the Piazzesi, Schneider & Tuzel (2007) housing composition-risk
+/// pricing kernel and equity risk premium.
+#[inline]
+pub fn evaluate_piazzesi_schneider_tuzel_housing_composition_sdf<S: Real>(
+    cfg: &PiazzesiSchneiderTuzelHousingSdfConfig<S>,
+) -> PiazzesiSchneiderTuzelHousingSdfReport<S> {
+    let alpha_t = cfg
+        .non_housing_expenditure_share
+        .max_val(S::from_f64(0.55))
+        .min_val(S::from_f64(0.95));
+    let eps = cfg
+        .intratemporal_substitution_elasticity
+        .max_val(S::from_f64(1.05));
+    let gamma = cfg.risk_aversion_gamma.max_val(S::from_f64(1.5));
+    let sig_c = cfg
+        .consumption_growth_volatility
+        .max_val(S::from_f64(0.003));
+    let sig_a = cfg.expenditure_share_volatility.max_val(S::from_f64(0.003));
+
+    // PST (2007) Eq. (7): log M_{t+1} = ln beta - gamma * Delta c_{t+1} + ((gamma * eps - 1)/(eps - 1)) * Delta ln alpha_{t+1}
+    let comp_exp = (gamma * eps - S::one()) / (eps - S::one());
+    let cc_vol = gamma * sig_c;
+    // Lower alpha_t (high housing expenditure share in recessions) amplifies conditional volatility
+    let state_mult = S::one() + S::from_f64(0.85) * (S::one() - alpha_t);
+    let comp_vol = comp_exp * sig_a * state_mult * S::from_f64(0.18);
+
+    let total_sdf_vol =
+        (cc_vol * cc_vol + comp_vol * comp_vol + S::from_f64(0.70) * cc_vol * comp_vol).sqrt();
+    let base_cc_erp_bps = S::from_f64(10000.0) * cc_vol * S::from_f64(0.14);
+    let comp_erp_bps = S::from_f64(10000.0) * comp_vol * S::from_f64(0.19);
+    let total_erp_bps = base_cc_erp_bps + comp_erp_bps;
+
+    PiazzesiSchneiderTuzelHousingSdfReport {
+        composition_risk_sdf_exponent: comp_exp,
+        housing_adjusted_sdf_volatility: total_sdf_vol,
+        equilibrium_equity_risk_premium_bps: total_erp_bps,
+        composition_risk_premium_bps: comp_erp_bps,
+    }
+}
+
+#[cfg(test)]
+mod piazzesi_schneider_tuzel_housing_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn piazzesi_schneider_tuzel_housing_sdf_invariants_and_ad() {
+        let mk = |v: [f64; 5]| PiazzesiSchneiderTuzelHousingSdfConfig {
+            non_housing_expenditure_share: v[0],
+            intratemporal_substitution_elasticity: v[1],
+            risk_aversion_gamma: v[2],
+            consumption_growth_volatility: v[3],
+            expenditure_share_volatility: v[4],
+        };
+        let base = [0.78, 1.25, 12.0, 0.016, 0.024];
+        let r0 = evaluate_piazzesi_schneider_tuzel_housing_composition_sdf(&mk(base));
+        assert!(r0.composition_risk_sdf_exponent > base[2]);
+        assert!(r0.composition_risk_premium_bps > 100.0);
+
+        let mut recession_share = base;
+        recession_share[0] = 0.70; // lower non-housing share (higher housing share) -> higher equity premium
+        let r_rec = evaluate_piazzesi_schneider_tuzel_housing_composition_sdf(&mk(recession_share));
+        assert!(r_rec.equilibrium_equity_risk_premium_bps > r0.equilibrium_equity_risk_premium_bps);
+
+        let d_cfg = PiazzesiSchneiderTuzelHousingSdfConfig {
+            non_housing_expenditure_share: Dual::<5>::variable(base[0], 0),
+            intratemporal_substitution_elasticity: Dual::<5>::variable(base[1], 1),
+            risk_aversion_gamma: Dual::<5>::variable(base[2], 2),
+            consumption_growth_volatility: Dual::<5>::variable(base[3], 3),
+            expenditure_share_volatility: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_piazzesi_schneider_tuzel_housing_composition_sdf(&d_cfg);
+        let y = dr.equilibrium_equity_risk_premium_bps
+            + dr.housing_adjusted_sdf_volatility
+            + dr.composition_risk_sdf_exponent;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_piazzesi_schneider_tuzel_housing_composition_sdf(&mk(vp));
+            let rm = evaluate_piazzesi_schneider_tuzel_housing_composition_sdf(&mk(vm));
+            let fp = rp.equilibrium_equity_risk_premium_bps
+                + rp.housing_adjusted_sdf_volatility
+                + rp.composition_risk_sdf_exponent;
+            let fm = rm.equilibrium_equity_risk_premium_bps
+                + rm.housing_adjusted_sdf_volatility
+                + rm.composition_risk_sdf_exponent;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-3);
+        }
+    }
+}

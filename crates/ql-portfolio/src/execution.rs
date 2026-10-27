@@ -7664,3 +7664,125 @@ mod biais_hillion_spatt_order_flow_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Seppi (1997) — Hybrid Limit Order Book & Strategic Specialist Undercutting
+// ---------------------------------------------------------------------------
+
+/// Specification for the Seppi (1997, *Review of Financial Studies* 10(1),
+/// 103–150) hybrid market microstructure model with a public limit order book
+/// competing against a strategic specialist with last-mover price improvement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SeppiStrategicSpecialistLobSpec<S> {
+    /// Minimum price tick size `delta_tick` ($ per share, e.g. 0.05).
+    pub minimum_tick_size: S,
+    /// Incoming market order size `Q_order` (in 100-share lots, e.g. 8.5).
+    pub market_order_size_lots: S,
+    /// Public limit order book cumulative depth cost slope `lambda_lob` (e.g. 0.018).
+    pub public_book_cost_slope: S,
+    /// Specialist inventory holding cost parameter `gamma_spec` (e.g. 0.012).
+    pub specialist_inventory_cost: S,
+    /// Fixed limit order submission / monitoring cost `c_sub` (e.g. 0.008).
+    pub limit_order_submission_cost: S,
+}
+
+/// Output metrics for [`evaluate_seppi_strategic_specialist_limit_order_book`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SeppiStrategicSpecialistLobMetrics<S> {
+    /// Critical order size threshold `Q_hat` below which the specialist undercuts the book.
+    pub specialist_undercut_threshold_lots: S,
+    /// Equilibrium public limit order book inside half-spread ($ per share).
+    pub equilibrium_inside_half_spread: S,
+    /// Expected specialist price-improvement participation share in (0, 1).
+    pub specialist_participation_share: S,
+    /// Expected execution cost per share for the incoming market order ($ per share).
+    pub expected_execution_cost_per_share: S,
+}
+
+/// Evaluates the Seppi (1997) hybrid specialist and limit order book competition
+/// equilibrium, undercut threshold, and expected execution cost.
+#[inline]
+pub fn evaluate_seppi_strategic_specialist_limit_order_book<S: Real>(
+    spec: &SeppiStrategicSpecialistLobSpec<S>,
+) -> SeppiStrategicSpecialistLobMetrics<S> {
+    let tick = spec.minimum_tick_size.max_val(S::from_f64(0.005));
+    let q_ord = spec.market_order_size_lots.max_val(S::from_f64(0.5));
+    let lam_lob = spec.public_book_cost_slope.max_val(S::from_f64(0.001));
+    let gam_sp = spec.specialist_inventory_cost.max_val(S::from_f64(0.001));
+    let c_sub = spec
+        .limit_order_submission_cost
+        .max_val(S::from_f64(0.0005));
+
+    // Seppi (1997) Proposition 2: specialist undercuts by 1 tick on small orders where inventory cost is low
+    // and clean-up cost on large orders exceeds public book depth
+    let q_hat = (tick + c_sub) / (gam_sp * S::from_f64(0.65) + S::from_f64(0.15) * lam_lob);
+    let inside_half_spread = S::from_f64(0.5) * tick + c_sub + S::from_f64(0.35) * lam_lob * q_ord;
+
+    let q_ratio = q_ord / q_hat;
+    let spec_share = S::one() / (S::one() + q_ratio * q_ratio);
+    let exp_cost = inside_half_spread - spec_share * S::from_f64(0.45) * tick
+        + (S::one() - spec_share) * S::from_f64(0.25) * gam_sp * q_ord;
+
+    SeppiStrategicSpecialistLobMetrics {
+        specialist_undercut_threshold_lots: q_hat,
+        equilibrium_inside_half_spread: inside_half_spread,
+        specialist_participation_share: spec_share,
+        expected_execution_cost_per_share: exp_cost,
+    }
+}
+
+#[cfg(test)]
+mod seppi_strategic_specialist_lob_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn seppi_strategic_specialist_lob_invariants_and_ad() {
+        let mk = |v: [f64; 5]| SeppiStrategicSpecialistLobSpec {
+            minimum_tick_size: v[0],
+            market_order_size_lots: v[1],
+            public_book_cost_slope: v[2],
+            specialist_inventory_cost: v[3],
+            limit_order_submission_cost: v[4],
+        };
+        let base = [0.05, 8.5, 0.018, 0.012, 0.008];
+        let r0 = evaluate_seppi_strategic_specialist_limit_order_book(&mk(base));
+        assert!(r0.specialist_undercut_threshold_lots > 1.0);
+        assert!(r0.specialist_participation_share > 0.0 && r0.specialist_participation_share < 1.0);
+
+        let mut larger_order = base;
+        larger_order[1] = 16.0; // larger order is left more to the public limit order book
+        let r_lrg = evaluate_seppi_strategic_specialist_limit_order_book(&mk(larger_order));
+        assert!(r_lrg.specialist_participation_share < r0.specialist_participation_share);
+        assert!(r_lrg.expected_execution_cost_per_share > r0.expected_execution_cost_per_share);
+
+        let d_spec = SeppiStrategicSpecialistLobSpec {
+            minimum_tick_size: Dual::<5>::variable(base[0], 0),
+            market_order_size_lots: Dual::<5>::variable(base[1], 1),
+            public_book_cost_slope: Dual::<5>::variable(base[2], 2),
+            specialist_inventory_cost: Dual::<5>::variable(base[3], 3),
+            limit_order_submission_cost: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_seppi_strategic_specialist_limit_order_book(&d_spec);
+        let y = dr.specialist_undercut_threshold_lots
+            + dr.expected_execution_cost_per_share * Dual::from_f64(10.0)
+            + dr.specialist_participation_share;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_seppi_strategic_specialist_limit_order_book(&mk(vp));
+            let rm = evaluate_seppi_strategic_specialist_limit_order_book(&mk(vm));
+            let fp = rp.specialist_undercut_threshold_lots
+                + rp.expected_execution_cost_per_share * 10.0
+                + rp.specialist_participation_share;
+            let fm = rm.specialist_undercut_threshold_lots
+                + rm.expected_execution_cost_per_share * 10.0
+                + rm.specialist_participation_share;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

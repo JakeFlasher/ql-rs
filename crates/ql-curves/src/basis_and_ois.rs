@@ -5403,3 +5403,130 @@ mod mcandrews_sarkar_wang_taf_basis_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Gyntelberg & Wooldridge (2008) — Interbank Rate Fixings & Trimmed-Mean Stigma Bias
+// ---------------------------------------------------------------------------
+
+/// Specification for the Gyntelberg & Wooldridge (2008, *BIS Quarterly Review*,
+/// March 2008, 59–72) model of interbank rate fixings, trimmed-mean panel
+/// aggregation, and strategic credit-stigma under-reporting bias.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GyntelbergWooldridgeFixingBiasSpec<S> {
+    /// True unsecured interbank funding spread over OIS `s_true` (bps, e.g. 112.0).
+    pub true_unsecured_funding_spread_bps: S,
+    /// Cross-sectional contributor quote dispersion `sigma_panel` (bps, e.g. 28.0).
+    pub contributor_quote_dispersion_bps: S,
+    /// Strategic stigma lowballing intensity `theta_stigma` in (0, 1) (e.g. 0.36).
+    pub stigma_underreporting_intensity: S,
+    /// Interquartile trimming fraction `alpha_trim` per tail in (0.10, 0.35) (e.g. 0.25).
+    pub tail_trimming_fraction: S,
+    /// FX swap-implied dollar funding spread `s_fx_swap` (bps, e.g. 134.0).
+    pub fx_swap_implied_spread_bps: S,
+}
+
+/// Output metrics for [`evaluate_gyntelberg_wooldridge_trimmed_interbank_fixing`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GyntelbergWooldridgeFixingBiasMetrics<S> {
+    /// Published trimmed-mean interbank fixing spread over OIS (bps).
+    pub published_trimmed_fixing_bps: S,
+    /// Strategic stigma downward fixing bias `s_true - s_published` (bps).
+    pub strategic_stigma_downward_bias_bps: S,
+    /// FX-swap implied minus published fixing dislocation wedge (bps).
+    pub fx_swap_fixing_dislocation_bps: S,
+    /// Effective outlier attenuation efficiency of interquartile trimming in (0, 1).
+    pub trimming_outlier_attenuation: S,
+}
+
+/// Evaluates the Gyntelberg & Wooldridge (2008) trimmed-mean interbank rate
+/// fixing, stigma under-reporting bias, and FX-swap funding dislocation.
+#[inline]
+pub fn evaluate_gyntelberg_wooldridge_trimmed_interbank_fixing<S: Real>(
+    spec: &GyntelbergWooldridgeFixingBiasSpec<S>,
+) -> GyntelbergWooldridgeFixingBiasMetrics<S> {
+    let s_true = spec
+        .true_unsecured_funding_spread_bps
+        .max_val(S::from_f64(5.0));
+    let sig_p = spec
+        .contributor_quote_dispersion_bps
+        .max_val(S::from_f64(1.0));
+    let theta_st = spec
+        .stigma_underreporting_intensity
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.90));
+    let a_trim = spec
+        .tail_trimming_fraction
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.40));
+    let s_fx = spec.fx_swap_implied_spread_bps.max_val(S::from_f64(5.0));
+
+    // Trimming removes upper-tail distressed quotes while widespread stigma shifts the median downward
+    let trim_attenuation = S::one() - (-S::from_f64(4.5) * a_trim).exp();
+    let downward_bias =
+        theta_st * (S::from_f64(0.22) * s_true + S::from_f64(0.65) * sig_p * trim_attenuation);
+    let published_fixing = (s_true - downward_bias).max_val(S::from_f64(1.0));
+    let fx_dislocation = s_fx - published_fixing;
+
+    GyntelbergWooldridgeFixingBiasMetrics {
+        published_trimmed_fixing_bps: published_fixing,
+        strategic_stigma_downward_bias_bps: downward_bias,
+        fx_swap_fixing_dislocation_bps: fx_dislocation,
+        trimming_outlier_attenuation: trim_attenuation,
+    }
+}
+
+#[cfg(test)]
+mod gyntelberg_wooldridge_fixing_bias_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn gyntelberg_wooldridge_fixing_bias_invariants_and_ad() {
+        let mk = |v: [f64; 5]| GyntelbergWooldridgeFixingBiasSpec {
+            true_unsecured_funding_spread_bps: v[0],
+            contributor_quote_dispersion_bps: v[1],
+            stigma_underreporting_intensity: v[2],
+            tail_trimming_fraction: v[3],
+            fx_swap_implied_spread_bps: v[4],
+        };
+        let base = [112.0, 28.0, 0.36, 0.25, 134.0];
+        let r0 = evaluate_gyntelberg_wooldridge_trimmed_interbank_fixing(&mk(base));
+        assert!(r0.published_trimmed_fixing_bps < base[0]);
+        assert!(r0.strategic_stigma_downward_bias_bps > 0.0);
+        assert!(r0.fx_swap_fixing_dislocation_bps > 20.0);
+
+        let mut hi_stigma = base;
+        hi_stigma[2] = 0.55;
+        let r_hi = evaluate_gyntelberg_wooldridge_trimmed_interbank_fixing(&mk(hi_stigma));
+        assert!(r_hi.strategic_stigma_downward_bias_bps > r0.strategic_stigma_downward_bias_bps);
+
+        let d_spec = GyntelbergWooldridgeFixingBiasSpec {
+            true_unsecured_funding_spread_bps: Dual::<5>::variable(base[0], 0),
+            contributor_quote_dispersion_bps: Dual::<5>::variable(base[1], 1),
+            stigma_underreporting_intensity: Dual::<5>::variable(base[2], 2),
+            tail_trimming_fraction: Dual::<5>::variable(base[3], 3),
+            fx_swap_implied_spread_bps: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_gyntelberg_wooldridge_trimmed_interbank_fixing(&d_spec);
+        let y = dr.published_trimmed_fixing_bps
+            + dr.fx_swap_fixing_dislocation_bps * Dual::from_f64(0.5)
+            + dr.trimming_outlier_attenuation;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_gyntelberg_wooldridge_trimmed_interbank_fixing(&mk(vp));
+            let rm = evaluate_gyntelberg_wooldridge_trimmed_interbank_fixing(&mk(vm));
+            let fp = rp.published_trimmed_fixing_bps
+                + rp.fx_swap_fixing_dislocation_bps * 0.5
+                + rp.trimming_outlier_attenuation;
+            let fm = rm.published_trimmed_fixing_bps
+                + rm.fx_swap_fixing_dislocation_bps * 0.5
+                + rm.trimming_outlier_attenuation;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

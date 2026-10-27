@@ -8527,3 +8527,137 @@ mod frost_savarino_empirical_bayes_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Kandel & Stambaugh (1996) — Bayesian Predictive-Regression Asset Allocation
+// ---------------------------------------------------------------------------
+
+/// Specification for the Kandel & Stambaugh (1996, *Journal of Finance* 51(2),
+/// 385–424) Bayesian asset allocation model under weak statistical return
+/// predictability (`R^2`) and parameter estimation uncertainty.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KandelStambaughPredictiveAllocationSpec<S> {
+    /// Sample predictive regression R-squared `R^2` (e.g. 0.024).
+    pub predictive_regression_r_squared: S,
+    /// Standardized predictor variable deviation `z_x = (x_T - bar_x) / sigma_x` (e.g. 1.35).
+    pub standardized_predictor_deviation: S,
+    /// Unconditional sample equity risk premium `mu_0` (e.g. 0.064).
+    pub unconditional_equity_premium: S,
+    /// Prior precision weight `w_prior` on no-predictability dogmatic prior in (0, 1) (e.g. 0.35).
+    pub no_predictability_prior_weight: S,
+    /// Investor relative risk aversion `gamma` (e.g. 4.0) with sample length `T = 120` months.
+    pub relative_risk_aversion: S,
+}
+
+/// Output metrics for [`evaluate_kandel_stambaugh_bayesian_predictive_allocation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KandelStambaughPredictiveAllocationMetrics<S> {
+    /// Posterior conditional expected equity excess return `E[r_{T+1} | x_T, D_T]`.
+    pub posterior_conditional_expected_return: S,
+    /// Optimal Bayesian equity allocation weight `w_KS`.
+    pub optimal_bayesian_equity_weight: S,
+    /// Allocation shift `w_KS(z_x) - w_uncond` induced by the predictor signal.
+    pub predictor_induced_allocation_shift: S,
+    /// Economic certainty-equivalent utility gain of conditioning on `x_T` (bps/yr).
+    pub certainty_equivalent_predictability_bps: S,
+}
+
+/// Evaluates the Kandel & Stambaugh (1996) posterior predictive equity weight
+/// and economic certainty-equivalent value of a low-`R^2` predictor.
+#[inline]
+pub fn evaluate_kandel_stambaugh_bayesian_predictive_allocation<S: Real>(
+    spec: &KandelStambaughPredictiveAllocationSpec<S>,
+) -> KandelStambaughPredictiveAllocationMetrics<S> {
+    let r2 = spec
+        .predictive_regression_r_squared
+        .max_val(S::from_f64(0.001))
+        .min_val(S::from_f64(0.35));
+    let z_x = spec.standardized_predictor_deviation;
+    let mu_0 = spec.unconditional_equity_premium.max_val(S::from_f64(0.01));
+    let w_pr = spec
+        .no_predictability_prior_weight
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95));
+    let gamma = spec.relative_risk_aversion.max_val(S::from_f64(0.5));
+
+    let sigma_ret = S::from_f64(0.155);
+    let var_ret = sigma_ret * sigma_ret;
+
+    // Posterior shrinkage of predictive slope under prior weight w_pr
+    let post_slope_signal = (S::one() - w_pr) * r2.sqrt() * sigma_ret * z_x;
+    let post_mean = mu_0 + post_slope_signal;
+
+    // Predictive variance includes residual variance (1 - R^2)*sigma^2 plus parameter uncertainty
+    let pred_var = var_ret
+        * (S::one() - (S::one() - w_pr) * r2)
+        * (S::one() + S::from_f64(0.018) * (S::one() + z_x * z_x));
+    let w_ks = post_mean / (gamma * pred_var);
+    let w_uncond = mu_0 / (gamma * var_ret * S::from_f64(1.008));
+    let shift = w_ks - w_uncond;
+    let ce_bps = S::from_f64(10000.0) * S::from_f64(0.5) * gamma * pred_var * shift * shift;
+
+    KandelStambaughPredictiveAllocationMetrics {
+        posterior_conditional_expected_return: post_mean,
+        optimal_bayesian_equity_weight: w_ks,
+        predictor_induced_allocation_shift: shift,
+        certainty_equivalent_predictability_bps: ce_bps,
+    }
+}
+
+#[cfg(test)]
+mod kandel_stambaugh_predictive_allocation_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kandel_stambaugh_predictive_allocation_invariants_and_ad() {
+        let mk = |v: [f64; 5]| KandelStambaughPredictiveAllocationSpec {
+            predictive_regression_r_squared: v[0],
+            standardized_predictor_deviation: v[1],
+            unconditional_equity_premium: v[2],
+            no_predictability_prior_weight: v[3],
+            relative_risk_aversion: v[4],
+        };
+        let base = [0.024, 1.35, 0.064, 0.35, 4.0];
+        let r0 = evaluate_kandel_stambaugh_bayesian_predictive_allocation(&mk(base));
+        assert!(r0.predictor_induced_allocation_shift > 0.10);
+        assert!(r0.certainty_equivalent_predictability_bps > 15.0);
+
+        let mut hi_r2 = base;
+        hi_r2[0] = 0.048;
+        let r_hi = evaluate_kandel_stambaugh_bayesian_predictive_allocation(&mk(hi_r2));
+        assert!(
+            r_hi.certainty_equivalent_predictability_bps
+                > r0.certainty_equivalent_predictability_bps
+        );
+
+        let d_spec = KandelStambaughPredictiveAllocationSpec {
+            predictive_regression_r_squared: Dual::<5>::variable(base[0], 0),
+            standardized_predictor_deviation: Dual::<5>::variable(base[1], 1),
+            unconditional_equity_premium: Dual::<5>::variable(base[2], 2),
+            no_predictability_prior_weight: Dual::<5>::variable(base[3], 3),
+            relative_risk_aversion: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_kandel_stambaugh_bayesian_predictive_allocation(&d_spec);
+        let y = dr.optimal_bayesian_equity_weight
+            + dr.predictor_induced_allocation_shift
+            + dr.certainty_equivalent_predictability_bps * Dual::from_f64(0.01);
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_kandel_stambaugh_bayesian_predictive_allocation(&mk(vp));
+            let rm = evaluate_kandel_stambaugh_bayesian_predictive_allocation(&mk(vm));
+            let fp = rp.optimal_bayesian_equity_weight
+                + rp.predictor_induced_allocation_shift
+                + rp.certainty_equivalent_predictability_bps * 0.01;
+            let fm = rm.optimal_bayesian_equity_weight
+                + rm.predictor_induced_allocation_shift
+                + rm.certainty_equivalent_predictability_bps * 0.01;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

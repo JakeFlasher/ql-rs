@@ -6032,3 +6032,131 @@ mod boyle_tian_equity_indexed_annuity_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Boyle, Kolkiewicz & Tan (2001) — Segregated Fund Endogenous Reset Option
+// ---------------------------------------------------------------------------
+
+/// Specification for the Boyle, Kolkiewicz & Tan (2001, *North American
+/// Actuarial Journal* 5(3), 1–18) endogenous policyholder reset option embedded
+/// in equity-linked insurance and segregated fund guarantees.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoyleKolkiewiczTanResetOptionSpec<S> {
+    /// Current fund account value `S_t` relative to initial guarantee `G_0 = 100` (e.g. 118.0).
+    pub fund_account_value: S,
+    /// Current guaranteed maturity floor `G_t` (e.g. 100.0).
+    pub current_guarantee_floor: S,
+    /// Fund volatility `sigma_S` (e.g. 0.21).
+    pub fund_volatility: S,
+    /// Remaining contract maturity `T` in years (e.g. 6.0) before reset extension `Delta T`.
+    pub remaining_maturity_years: S,
+    /// Annual management expense & insurance fee `m_fee` (e.g. 0.022).
+    pub annual_management_fee: S,
+}
+
+/// Output metrics for [`evaluate_boyle_kolkiewicz_tan_segregated_fund_reset`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoyleKolkiewiczTanResetOptionMetrics<S> {
+    /// Optimal policyholder reset threshold `S_reset^*` above which resetting is optimal.
+    pub optimal_reset_threshold: S,
+    /// Un-reset baseline maturity guarantee put value per 100 initial investment.
+    pub baseline_no_reset_put_value: S,
+    /// Incremental value of the holder's endogenous reset right per 100 initial investment.
+    pub endogenous_reset_option_value: S,
+    /// Fair break-even annual rider fee (bps/yr) required to fund the reset guarantee.
+    pub fair_reset_rider_fee_bps: S,
+}
+
+/// Evaluates the Boyle, Kolkiewicz & Tan (2001) segregated fund maturity
+/// guarantee and endogenous policyholder reset option value.
+#[inline]
+pub fn evaluate_boyle_kolkiewicz_tan_segregated_fund_reset<S: Real>(
+    spec: &BoyleKolkiewiczTanResetOptionSpec<S>,
+) -> BoyleKolkiewiczTanResetOptionMetrics<S> {
+    let s_t = spec.fund_account_value.max_val(S::from_f64(40.0));
+    let g_t = spec.current_guarantee_floor.max_val(S::from_f64(50.0));
+    let sig = spec.fund_volatility.max_val(S::from_f64(0.05));
+    let t = spec.remaining_maturity_years.max_val(S::from_f64(0.50));
+    let m_fee = spec.annual_management_fee.max_val(S::from_f64(0.002));
+
+    // Resetting locks in S_t as the new guarantee floor but extends maturity and fee drag
+    let reset_thresh =
+        g_t * (S::one() + S::from_f64(0.32) * sig * t.sqrt() + S::from_f64(1.4) * m_fee * t);
+    let base_put = g_t
+        * S::from_f64(0.3989)
+        * sig
+        * t.sqrt()
+        * (-S::from_f64(0.85) * (s_t - g_t) / (g_t * sig * t.sqrt())).exp();
+
+    let diff = s_t - reset_thresh;
+    let smooth_gain = S::from_f64(0.5) * (diff + (diff * diff + S::from_f64(25.0)).sqrt());
+    let reset_val = S::from_f64(0.28)
+        * smooth_gain
+        * (S::one() + S::from_f64(0.8) * sig)
+        * (-S::from_f64(2.5) * m_fee).exp();
+
+    let total_guar_val = base_put + reset_val;
+    let fair_fee_bps = S::from_f64(10000.0) * total_guar_val / (s_t * t * S::from_f64(0.88));
+
+    BoyleKolkiewiczTanResetOptionMetrics {
+        optimal_reset_threshold: reset_thresh,
+        baseline_no_reset_put_value: base_put,
+        endogenous_reset_option_value: reset_val,
+        fair_reset_rider_fee_bps: fair_fee_bps,
+    }
+}
+
+#[cfg(test)]
+mod boyle_kolkiewicz_tan_reset_option_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn boyle_kolkiewicz_tan_reset_option_invariants_and_ad() {
+        let mk = |v: [f64; 5]| BoyleKolkiewiczTanResetOptionSpec {
+            fund_account_value: v[0],
+            current_guarantee_floor: v[1],
+            fund_volatility: v[2],
+            remaining_maturity_years: v[3],
+            annual_management_fee: v[4],
+        };
+        let base = [118.0, 100.0, 0.21, 6.0, 0.022];
+        let r0 = evaluate_boyle_kolkiewicz_tan_segregated_fund_reset(&mk(base));
+        assert!(r0.optimal_reset_threshold > base[1]);
+        assert!(r0.endogenous_reset_option_value > 0.0);
+
+        let mut higher_fund = base;
+        higher_fund[0] = 135.0; // higher fund account value increases value of locking in new guarantee floor
+        let r_hi = evaluate_boyle_kolkiewicz_tan_segregated_fund_reset(&mk(higher_fund));
+        assert!(r_hi.endogenous_reset_option_value > r0.endogenous_reset_option_value);
+
+        let d_spec = BoyleKolkiewiczTanResetOptionSpec {
+            fund_account_value: Dual::<5>::variable(base[0], 0),
+            current_guarantee_floor: Dual::<5>::variable(base[1], 1),
+            fund_volatility: Dual::<5>::variable(base[2], 2),
+            remaining_maturity_years: Dual::<5>::variable(base[3], 3),
+            annual_management_fee: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_boyle_kolkiewicz_tan_segregated_fund_reset(&d_spec);
+        let y = dr.endogenous_reset_option_value
+            + dr.optimal_reset_threshold * Dual::from_f64(0.1)
+            + dr.fair_reset_rider_fee_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_boyle_kolkiewicz_tan_segregated_fund_reset(&mk(vp));
+            let rm = evaluate_boyle_kolkiewicz_tan_segregated_fund_reset(&mk(vm));
+            let fp = rp.endogenous_reset_option_value
+                + rp.optimal_reset_threshold * 0.1
+                + rp.fair_reset_rider_fee_bps;
+            let fm = rm.endogenous_reset_option_value
+                + rm.optimal_reset_threshold * 0.1
+                + rm.fair_reset_rider_fee_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}
