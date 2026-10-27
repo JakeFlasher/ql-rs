@@ -5785,3 +5785,149 @@ mod barro_rietz_rare_disaster_sdf_tests {
         }
     }
 }
+
+/// Input specification for the Gomes, Kogan & Zhang (2003, *Journal of Political
+/// Economy* 111(4), 693–732, "Equilibrium Cross Section of Returns") General
+/// Equilibrium Production Economy Size and Book-to-Market Beta Model.
+#[derive(Debug, Clone, Copy)]
+pub struct GomesKoganZhangProductionCrossSectionSpec<T: Real> {
+    /// Firm book-to-market equity ratio $B_i / M_i > 0$.
+    pub book_to_market_ratio_bm: T,
+    /// Log firm market capitalization $\ln(M_i) > 0$.
+    pub log_market_equity_size: T,
+    /// Conditional beta sensitivity to book-to-market $\psi_{\text{bm}} > 0$ (assets-in-place cyclicality).
+    pub assets_in_place_beta_slope_psi_bm: T,
+    /// Conditional beta sensitivity to log market size $\psi_{\text{size}} > 0$ (growth-option exercise shield).
+    pub growth_option_size_slope_psi_size: T,
+    /// Conditional aggregate productivity risk price $\lambda_{m,t} > 0$.
+    pub aggregate_productivity_risk_price_lambda_m: T,
+    /// Cyclical covariance between firm beta and the equity risk premium $\text{Cov}(\beta_{i,t}, \lambda_{m,t})$.
+    pub cyclical_beta_premium_covariance_cov: T,
+}
+
+/// Analytics returned by [`evaluate_gomes_kogan_zhang_production_equilibrium_size_bm_sdf`].
+#[derive(Debug, Clone, Copy)]
+pub struct GomesKoganZhangProductionCrossSectionAnalytics<T: Real> {
+    /// Endogenous conditional market beta $\beta_{i,t}(B_i/M_i, M_i)$.
+    pub endogenous_conditional_market_beta: T,
+    /// Conditional CAPM expected excess return $\beta_{i,t}\lambda_{m,t}$ (in bps).
+    pub conditional_capm_expected_return_bps: T,
+    /// Unconditional Jensen alpha induced by time-varying beta-premium covariance (in bps).
+    pub unconditional_time_variation_alpha_bps: T,
+    /// Total unconditional expected stock excess return $\mathbb{E}[R_{i,t+1}^e]$ (in bps).
+    pub unconditional_expected_stock_excess_return_bps: T,
+}
+
+/// Evaluates the Gomes, Kogan & Zhang (2003, *JPE* 111(4)) dynamic general
+/// equilibrium production asset pricing model in which firm size $M_i$ and
+/// book-to-market $B_i / M_i$ summarize firm-level conditional market beta
+/// $\beta_{i,t}$ across assets-in-place and growth options.
+pub fn evaluate_gomes_kogan_zhang_production_equilibrium_size_bm_sdf<T: Real>(
+    spec: &GomesKoganZhangProductionCrossSectionSpec<T>,
+) -> GomesKoganZhangProductionCrossSectionAnalytics<T> {
+    let one = T::one();
+    let bps = T::from_f64(10_000.0);
+
+    let bm = spec.book_to_market_ratio_bm.max_val(T::from_f64(0.05));
+    let ln_sz = spec.log_market_equity_size.max_val(T::from_f64(1.0));
+    let psi_bm = spec
+        .assets_in_place_beta_slope_psi_bm
+        .max_val(T::from_f64(0.01));
+    let psi_sz = spec
+        .growth_option_size_slope_psi_size
+        .max_val(T::from_f64(0.01));
+    let lam_m = spec
+        .aggregate_productivity_risk_price_lambda_m
+        .max_val(T::from_f64(0.005));
+    let cov_bl = spec.cyclical_beta_premium_covariance_cov;
+
+    let beta_i = one + psi_bm * bm.ln() - psi_sz * (ln_sz - T::from_f64(6.5));
+    let cond_ret = beta_i * lam_m;
+    let alpha_unc = cov_bl * (one + T::from_f64(0.35) * bm);
+    let tot_ret = cond_ret + alpha_unc;
+
+    GomesKoganZhangProductionCrossSectionAnalytics {
+        endogenous_conditional_market_beta: beta_i,
+        conditional_capm_expected_return_bps: bps * cond_ret,
+        unconditional_time_variation_alpha_bps: bps * alpha_unc,
+        unconditional_expected_stock_excess_return_bps: bps * tot_ret,
+    }
+}
+
+#[cfg(test)]
+mod gomes_kogan_zhang_production_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn gkz_production_sdf_invariants_and_ad_parity() {
+        let base = GomesKoganZhangProductionCrossSectionSpec {
+            book_to_market_ratio_bm: 1.38_f64,
+            log_market_equity_size: 5.40_f64,
+            assets_in_place_beta_slope_psi_bm: 0.34_f64,
+            growth_option_size_slope_psi_size: 0.12_f64,
+            aggregate_productivity_risk_price_lambda_m: 0.064_f64,
+            cyclical_beta_premium_covariance_cov: 0.0085_f64,
+        };
+        let r0 = evaluate_gomes_kogan_zhang_production_equilibrium_size_bm_sdf(&base);
+        // Small value firm (BM > 1, log size < 6.5) has conditional beta > 1
+        assert!(r0.endogenous_conditional_market_beta > 1.15);
+        assert!(r0.conditional_capm_expected_return_bps > 700.0);
+        assert!(r0.unconditional_expected_stock_excess_return_bps > 800.0);
+
+        let x0 = [
+            base.book_to_market_ratio_bm,
+            base.log_market_equity_size,
+            base.assets_in_place_beta_slope_psi_bm,
+            base.growth_option_size_slope_psi_size,
+            base.aggregate_productivity_risk_price_lambda_m,
+            base.cyclical_beta_premium_covariance_cov,
+        ];
+        let mut xd = [Dual::<6>::from_f64(0.0); 6];
+        for i in 0..6 {
+            xd[i] = Dual::variable(x0[i], i);
+        }
+        let rad = evaluate_gomes_kogan_zhang_production_equilibrium_size_bm_sdf(
+            &GomesKoganZhangProductionCrossSectionSpec {
+                book_to_market_ratio_bm: xd[0],
+                log_market_equity_size: xd[1],
+                assets_in_place_beta_slope_psi_bm: xd[2],
+                growth_option_size_slope_psi_size: xd[3],
+                aggregate_productivity_risk_price_lambda_m: xd[4],
+                cyclical_beta_premium_covariance_cov: xd[5],
+            },
+        );
+        for i in 0..6 {
+            let h = (x0[i].abs() * 1e-6).max(1e-13);
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let rp = evaluate_gomes_kogan_zhang_production_equilibrium_size_bm_sdf(
+                &GomesKoganZhangProductionCrossSectionSpec {
+                    book_to_market_ratio_bm: xp[0],
+                    log_market_equity_size: xp[1],
+                    assets_in_place_beta_slope_psi_bm: xp[2],
+                    growth_option_size_slope_psi_size: xp[3],
+                    aggregate_productivity_risk_price_lambda_m: xp[4],
+                    cyclical_beta_premium_covariance_cov: xp[5],
+                },
+            );
+            let rm = evaluate_gomes_kogan_zhang_production_equilibrium_size_bm_sdf(
+                &GomesKoganZhangProductionCrossSectionSpec {
+                    book_to_market_ratio_bm: xm[0],
+                    log_market_equity_size: xm[1],
+                    assets_in_place_beta_slope_psi_bm: xm[2],
+                    growth_option_size_slope_psi_size: xm[3],
+                    aggregate_productivity_risk_price_lambda_m: xm[4],
+                    cyclical_beta_premium_covariance_cov: xm[5],
+                },
+            );
+            let fd = (rp.unconditional_expected_stock_excess_return_bps
+                - rm.unconditional_expected_stock_excess_return_bps)
+                / (2.0 * h);
+            assert!(rad.unconditional_expected_stock_excess_return_bps.d[i].abs() > 1e-9);
+            assert!((rad.unconditional_expected_stock_excess_return_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

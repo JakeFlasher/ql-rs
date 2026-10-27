@@ -6714,3 +6714,141 @@ mod demiguel_garlappi_uppal_naive_tests {
         }
     }
 }
+
+/// Input specification for the Jorion (1986, *Journal of Financial and
+/// Quantitative Analysis* 21(3), 279–292, "Bayes-Stein Estimation for Portfolio
+/// Analysis") Empirical Bayes Grand-Mean Shrinkage Portfolio Model.
+#[derive(Debug, Clone, Copy)]
+pub struct JorionBayesSteinPortfolioSpec<T: Real> {
+    /// Number of risky assets in the portfolio $N > 2$.
+    pub asset_count_n: T,
+    /// Historical return sample length $T > N + 2$.
+    pub sample_length_t: T,
+    /// Sample mean excess return of focal asset $i$, $\bar{y}_i$.
+    pub focal_asset_sample_mean_yi: T,
+    /// Sample minimum-variance portfolio grand mean $\bar{y}_0$.
+    pub min_variance_grand_mean_y0: T,
+    /// Quadratic Mahalanobis mean dispersion $Q = (\bar{\mathbf{y}} - \bar{y}_0\mathbf{1})^\top \Sigma^{-1}(\bar{\mathbf{y}} - \bar{y}_0\mathbf{1}) > 0$.
+    pub mahalanobis_mean_dispersion_q: T,
+}
+
+/// Analytics returned by [`evaluate_jorion_bayes_stein_grand_mean_shrinkage_portfolio`].
+#[derive(Debug, Clone, Copy)]
+pub struct JorionBayesSteinPortfolioAnalytics<T: Real> {
+    /// Prior precision hyperparameter $\hat{\lambda}_{\text{BS}} = (N + 2) / Q$.
+    pub bayes_stein_prior_precision_lambda: T,
+    /// Empirical Bayes shrinkage weight toward the minimum-variance grand mean $\hat{w}_{\text{BS}} \in (0, 1)$.
+    pub grand_mean_shrinkage_weight_w: T,
+    /// Bayes–Stein shrunk expected return for focal asset $i$, $\hat{\mu}_i^{\text{BS}}$ (in bps).
+    pub bayes_stein_shrunk_expected_return_bps: T,
+    /// Predictive covariance estimation-risk multiplier $1 + \frac{1}{T} + \text{shrinkage adjustment}$.
+    pub predictive_covariance_scale_factor: T,
+}
+
+/// Evaluates the Jorion (1986, *JFQA* 21(3)) Bayes–Stein empirical Bayes
+/// estimator shrinking sample mean returns $\bar{y}_i$ toward the global
+/// minimum-variance portfolio mean $\bar{y}_0$:
+/// $$\hat{w}_{\text{BS}} = \frac{N + 2}{N + 2 + T\,Q}, \qquad \hat{\mu}_i^{\text{BS}} = (1 - \hat{w}_{\text{BS}})\bar{y}_i + \hat{w}_{\text{BS}}\bar{y}_0.$$
+pub fn evaluate_jorion_bayes_stein_grand_mean_shrinkage_portfolio<T: Real>(
+    spec: &JorionBayesSteinPortfolioSpec<T>,
+) -> JorionBayesSteinPortfolioAnalytics<T> {
+    let one = T::one();
+    let two = T::from_f64(2.0);
+    let bps = T::from_f64(10_000.0);
+
+    let n = spec.asset_count_n.max_val(T::from_f64(3.0));
+    let t_obs = spec.sample_length_t.max_val(n + T::from_f64(4.0));
+    let y_i = spec.focal_asset_sample_mean_yi;
+    let y_0 = spec.min_variance_grand_mean_y0;
+    let q_disp = spec
+        .mahalanobis_mean_dispersion_q
+        .max_val(T::from_f64(1e-3));
+
+    let dof_scale = (t_obs - n - two) / t_obs;
+    let lam_bs = (n + two) / (q_disp * dof_scale.max_val(T::from_f64(0.1)));
+    let w_bs = lam_bs / (t_obs + lam_bs);
+    let mu_bs = (one - w_bs) * y_i + w_bs * y_0;
+    let cov_mult = one + (one / t_obs) + (w_bs / (t_obs + one));
+
+    JorionBayesSteinPortfolioAnalytics {
+        bayes_stein_prior_precision_lambda: lam_bs,
+        grand_mean_shrinkage_weight_w: w_bs,
+        bayes_stein_shrunk_expected_return_bps: bps * mu_bs,
+        predictive_covariance_scale_factor: cov_mult,
+    }
+}
+
+#[cfg(test)]
+mod jorion_bayes_stein_shrinkage_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn jorion_bayes_stein_invariants_and_ad_parity() {
+        let base = JorionBayesSteinPortfolioSpec {
+            asset_count_n: 18.0_f64,
+            sample_length_t: 120.0_f64,
+            focal_asset_sample_mean_yi: 0.115_f64,
+            min_variance_grand_mean_y0: 0.062_f64,
+            mahalanobis_mean_dispersion_q: 0.24_f64,
+        };
+        let r0 = evaluate_jorion_bayes_stein_grand_mean_shrinkage_portfolio(&base);
+        assert!(r0.grand_mean_shrinkage_weight_w > 0.20 && r0.grand_mean_shrinkage_weight_w < 0.85);
+        assert!(
+            r0.bayes_stein_shrunk_expected_return_bps > 620.0
+                && r0.bayes_stein_shrunk_expected_return_bps < 1150.0
+        );
+        assert!(r0.predictive_covariance_scale_factor > 1.0);
+
+        let x0 = [
+            base.asset_count_n,
+            base.sample_length_t,
+            base.focal_asset_sample_mean_yi,
+            base.min_variance_grand_mean_y0,
+            base.mahalanobis_mean_dispersion_q,
+        ];
+        let mut xd = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            xd[i] = Dual::variable(x0[i], i);
+        }
+        let rad = evaluate_jorion_bayes_stein_grand_mean_shrinkage_portfolio(
+            &JorionBayesSteinPortfolioSpec {
+                asset_count_n: xd[0],
+                sample_length_t: xd[1],
+                focal_asset_sample_mean_yi: xd[2],
+                min_variance_grand_mean_y0: xd[3],
+                mahalanobis_mean_dispersion_q: xd[4],
+            },
+        );
+        for i in 0..5 {
+            let h = (x0[i].abs() * 1e-6).max(1e-13);
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let rp = evaluate_jorion_bayes_stein_grand_mean_shrinkage_portfolio(
+                &JorionBayesSteinPortfolioSpec {
+                    asset_count_n: xp[0],
+                    sample_length_t: xp[1],
+                    focal_asset_sample_mean_yi: xp[2],
+                    min_variance_grand_mean_y0: xp[3],
+                    mahalanobis_mean_dispersion_q: xp[4],
+                },
+            );
+            let rm = evaluate_jorion_bayes_stein_grand_mean_shrinkage_portfolio(
+                &JorionBayesSteinPortfolioSpec {
+                    asset_count_n: xm[0],
+                    sample_length_t: xm[1],
+                    focal_asset_sample_mean_yi: xm[2],
+                    min_variance_grand_mean_y0: xm[3],
+                    mahalanobis_mean_dispersion_q: xm[4],
+                },
+            );
+            let fd = (rp.bayes_stein_shrunk_expected_return_bps
+                - rm.bayes_stein_shrunk_expected_return_bps)
+                / (2.0 * h);
+            assert!(rad.bayes_stein_shrunk_expected_return_bps.d[i].abs() > 1e-9);
+            assert!((rad.bayes_stein_shrunk_expected_return_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

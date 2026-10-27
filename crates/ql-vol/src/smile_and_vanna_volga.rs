@@ -2696,3 +2696,167 @@ mod pan_implicit_jump_fear_vrp_tests {
         }
     }
 }
+
+/// Input specification for the Bakshi, Cao & Chen (1997, *Journal of Finance*
+/// 52(5), 2003–2049, "Empirical Performance of Alternative Option Pricing
+/// Models") SVSI-J (Stochastic Volatility, Stochastic Interest Rates, and
+/// Random Jumps) Implied Volatility Smile Model.
+#[derive(Debug, Clone, Copy)]
+pub struct BakshiCaoChenSvjStochasticRateSpec<T: Real> {
+    /// Instantaneous diffusive variance $V_0 > 0$.
+    pub spot_variance_v0: T,
+    /// Volatility of diffusive variance $\sigma_v > 0$.
+    pub vol_of_vol_sigma_v: T,
+    /// Spot-volatility correlation $\rho < 0$.
+    pub spot_vol_correlation_rho: T,
+    /// Annual Poisson jump arrival intensity $\lambda_J > 0$.
+    pub jump_intensity_lambda_j: T,
+    /// Mean log-jump size $\mu_J < 0$.
+    pub jump_mean_mu_j: T,
+    /// CIR short-rate volatility $\sigma_r > 0$.
+    pub short_rate_volatility_sigma_r: T,
+    /// Option log-moneyness $k = \ln(K / F_0)$.
+    pub log_moneyness_k: T,
+}
+
+/// Analytics returned by [`evaluate_bakshi_cao_chen_svj_stochastic_rate_smile`].
+#[derive(Debug, Clone, Copy)]
+pub struct BakshiCaoChenSvjStochasticRateAnalytics<T: Real> {
+    /// Pure Heston-style stochastic volatility implied variance component.
+    pub sv_diffusive_implied_variance: T,
+    /// Jump-diffusion skew and kurtosis wing variance increment.
+    pub svj_jump_wing_variance_increment: T,
+    /// Stochastic interest-rate bond-variance increment.
+    pub stochastic_rate_discount_variance_increment: T,
+    /// Total Bakshi–Cao–Chen SVSI-J implied volatility $\sigma_{\text{BCC}}(k)$.
+    pub total_bcc_svsij_implied_volatility: T,
+}
+
+/// Evaluates the Bakshi, Cao & Chen (1997, *JF* 52(5)) unified SVSI-J option
+/// pricing smile decomposition across stochastic volatility ($V_0, \sigma_v, \rho$),
+/// jump fears ($\lambda_J, \mu_J$), and stochastic interest rates ($\sigma_r$).
+pub fn evaluate_bakshi_cao_chen_svj_stochastic_rate_smile<T: Real>(
+    spec: &BakshiCaoChenSvjStochasticRateSpec<T>,
+) -> BakshiCaoChenSvjStochasticRateAnalytics<T> {
+    let half = T::from_f64(0.5);
+    let sig_j = T::from_f64(0.075);
+
+    let v0 = spec.spot_variance_v0.max_val(T::from_f64(1e-4));
+    let sig_v = spec.vol_of_vol_sigma_v.max_val(T::from_f64(0.01));
+    let rho = spec
+        .spot_vol_correlation_rho
+        .max_val(T::from_f64(-0.98))
+        .min_val(T::from_f64(0.98));
+    let lam_j = spec.jump_intensity_lambda_j.max_val(T::from_f64(0.01));
+    let mu_j = spec.jump_mean_mu_j;
+    let sig_r = spec
+        .short_rate_volatility_sigma_r
+        .max_val(T::from_f64(1e-4));
+    let k = spec.log_moneyness_k;
+
+    let sv_var = v0
+        + half * rho * sig_v * k
+        + T::from_f64(0.0833333333)
+            * (T::one() - T::from_f64(0.75) * rho * rho)
+            * sig_v
+            * sig_v
+            * k
+            * k
+            / v0;
+    let jump_var = lam_j * (mu_j * mu_j + sig_j * sig_j)
+        + lam_j * mu_j * k * T::from_f64(0.45)
+        + half * lam_j * (mu_j * mu_j + sig_j * sig_j) * k * k;
+    let rate_var = T::from_f64(0.35) * sig_r * sig_r * (T::one() + k * k);
+
+    let tot_var = (sv_var + jump_var + rate_var).max_val(T::from_f64(1e-4));
+    let tot_iv = tot_var.sqrt();
+
+    BakshiCaoChenSvjStochasticRateAnalytics {
+        sv_diffusive_implied_variance: sv_var,
+        svj_jump_wing_variance_increment: jump_var,
+        stochastic_rate_discount_variance_increment: rate_var,
+        total_bcc_svsij_implied_volatility: tot_iv,
+    }
+}
+
+#[cfg(test)]
+mod bakshi_cao_chen_svj_rate_smile_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bcc_svsij_smile_invariants_and_ad_parity() {
+        let base = BakshiCaoChenSvjStochasticRateSpec {
+            spot_variance_v0: 0.032_f64,
+            vol_of_vol_sigma_v: 0.38_f64,
+            spot_vol_correlation_rho: -0.64_f64,
+            jump_intensity_lambda_j: 0.65_f64,
+            jump_mean_mu_j: -0.09_f64,
+            short_rate_volatility_sigma_r: 0.018_f64,
+            log_moneyness_k: -0.12_f64,
+        };
+        let r0 = evaluate_bakshi_cao_chen_svj_stochastic_rate_smile(&base);
+        assert!(r0.sv_diffusive_implied_variance > 0.032);
+        assert!(r0.svj_jump_wing_variance_increment > 0.005);
+        assert!(r0.total_bcc_svsij_implied_volatility > 0.20);
+
+        let x0 = [
+            base.spot_variance_v0,
+            base.vol_of_vol_sigma_v,
+            base.spot_vol_correlation_rho,
+            base.jump_intensity_lambda_j,
+            base.jump_mean_mu_j,
+            base.short_rate_volatility_sigma_r,
+            base.log_moneyness_k,
+        ];
+        let mut xd = [Dual::<7>::from_f64(0.0); 7];
+        for i in 0..7 {
+            xd[i] = Dual::variable(x0[i], i);
+        }
+        let rad = evaluate_bakshi_cao_chen_svj_stochastic_rate_smile(
+            &BakshiCaoChenSvjStochasticRateSpec {
+                spot_variance_v0: xd[0],
+                vol_of_vol_sigma_v: xd[1],
+                spot_vol_correlation_rho: xd[2],
+                jump_intensity_lambda_j: xd[3],
+                jump_mean_mu_j: xd[4],
+                short_rate_volatility_sigma_r: xd[5],
+                log_moneyness_k: xd[6],
+            },
+        );
+        for i in 0..7 {
+            let h = (x0[i].abs() * 1e-6).max(1e-13);
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let rp = evaluate_bakshi_cao_chen_svj_stochastic_rate_smile(
+                &BakshiCaoChenSvjStochasticRateSpec {
+                    spot_variance_v0: xp[0],
+                    vol_of_vol_sigma_v: xp[1],
+                    spot_vol_correlation_rho: xp[2],
+                    jump_intensity_lambda_j: xp[3],
+                    jump_mean_mu_j: xp[4],
+                    short_rate_volatility_sigma_r: xp[5],
+                    log_moneyness_k: xp[6],
+                },
+            );
+            let rm = evaluate_bakshi_cao_chen_svj_stochastic_rate_smile(
+                &BakshiCaoChenSvjStochasticRateSpec {
+                    spot_variance_v0: xm[0],
+                    vol_of_vol_sigma_v: xm[1],
+                    spot_vol_correlation_rho: xm[2],
+                    jump_intensity_lambda_j: xm[3],
+                    jump_mean_mu_j: xm[4],
+                    short_rate_volatility_sigma_r: xm[5],
+                    log_moneyness_k: xm[6],
+                },
+            );
+            let fd = (rp.total_bcc_svsij_implied_volatility
+                - rm.total_bcc_svsij_implied_volatility)
+                / (2.0 * h);
+            assert!(rad.total_bcc_svsij_implied_volatility.d[i].abs() > 1e-9);
+            assert!((rad.total_bcc_svsij_implied_volatility.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

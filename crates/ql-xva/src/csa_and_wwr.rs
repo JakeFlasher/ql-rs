@@ -6150,3 +6150,155 @@ mod cont_minca_cds_network_xva_tests {
         }
     }
 }
+
+/// Input specification for the Crépey, Sabbagh & Song (2020, *SIAM Journal on
+/// Financial Mathematics* 11(1), 65–95, "When Capital is a Funding Source: The
+/// XVA Anticipated BSDEs") Capital-as-Funding-Source KVA–FVA Overlap Model.
+#[derive(Debug, Clone, Copy)]
+pub struct CrepeySabbaghSongCapitalFundingXvaSpec<T: Real> {
+    /// Expected uncollateralized variation margin funding requirement $M > 0$.
+    pub uncollateralized_funding_need_m: T,
+    /// Regulatory / economic capital at risk $\text{EC} > 0$.
+    pub economic_capital_at_risk_ec: T,
+    /// Fraction of economic capital fungible for variation margin funding $\phi_{\text{fung}} \in (0, 1]$.
+    pub capital_fungibility_fraction_phi: T,
+    /// Unsecured treasury funding spread over risk-free rate $\lambda_{\text{fund}} > 0$.
+    pub unsecured_funding_spread_lambda_f: T,
+    /// Shareholder hurdle rate over risk-free rate $h_{\text{hurdle}} > 0$.
+    pub shareholder_hurdle_rate_h: T,
+    /// Portfolio effective maturity in years $T > 0$.
+    pub maturity_years_t: T,
+}
+
+/// Analytics returned by [`evaluate_crepey_sabbagh_song_capital_funding_kva_fva_overlap`].
+#[derive(Debug, Clone, Copy)]
+pub struct CrepeySabbaghSongCapitalFundingXvaAnalytics<T: Real> {
+    /// Naive unadjusted Funding Valuation Adjustment $\text{FVA}_{\text{naive}}$ (ignoring capital fungibility).
+    pub naive_unadjusted_fva: T,
+    /// Funding deduction from using regulatory capital as a funding source.
+    pub capital_fungibility_fva_deduction: T,
+    /// Capital-adjusted Funding Valuation Adjustment $\text{FVA}_{\text{CSS}}$.
+    pub capital_adjusted_fva: T,
+    /// Anticipated-BSDE Capital Valuation Adjustment $\text{KVA}_{\text{CSS}}$.
+    pub anticipated_bsde_kva: T,
+    /// Total non-overlapping Crépey–Sabbagh–Song funding and capital adjustment $\text{FVA}_{\text{CSS}} + \text{KVA}_{\text{CSS}}$.
+    pub total_crepey_sabbagh_song_fva_kva: T,
+}
+
+/// Evaluates the Crépey, Sabbagh & Song (2020, *SIFIN* 11(1)) anticipated-BSDE
+/// XVA framework where regulatory capital $\phi_{\text{fung}}\text{EC}_t$
+/// reduces unsecured treasury borrowing needs $(M_t - \phi_{\text{fung}}\text{EC}_t)^+$.
+pub fn evaluate_crepey_sabbagh_song_capital_funding_kva_fva_overlap<T: Real>(
+    spec: &CrepeySabbaghSongCapitalFundingXvaSpec<T>,
+) -> CrepeySabbaghSongCapitalFundingXvaAnalytics<T> {
+    let one = T::one();
+    let r = T::from_f64(0.035);
+
+    let m_need = spec
+        .uncollateralized_funding_need_m
+        .max_val(T::from_f64(1.0));
+    let ec = spec.economic_capital_at_risk_ec.max_val(T::from_f64(0.5));
+    let phi = spec
+        .capital_fungibility_fraction_phi
+        .max_val(T::from_f64(0.01))
+        .min_val(one);
+    let lam_f = spec
+        .unsecured_funding_spread_lambda_f
+        .max_val(T::from_f64(1e-4));
+    let h_hurdle = spec.shareholder_hurdle_rate_h.max_val(T::from_f64(0.01));
+    let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
+
+    let disc_f = (one - (-((r + lam_f) * t)).exp()) / (r + lam_f);
+    let disc_k = (one - (-((r + h_hurdle) * t)).exp()) / (r + h_hurdle);
+
+    let fva_naive = lam_f * m_need * disc_f;
+    let net_borrowing = (m_need - phi * ec).max_val(T::from_f64(0.1));
+    let fva_css = lam_f * net_borrowing * disc_f;
+    let fva_deduction = fva_naive - fva_css;
+    let kva_css = h_hurdle * ec * disc_k;
+    let tot_css = fva_css + kva_css;
+
+    CrepeySabbaghSongCapitalFundingXvaAnalytics {
+        naive_unadjusted_fva: fva_naive,
+        capital_fungibility_fva_deduction: fva_deduction,
+        capital_adjusted_fva: fva_css,
+        anticipated_bsde_kva: kva_css,
+        total_crepey_sabbagh_song_fva_kva: tot_css,
+    }
+}
+
+#[cfg(test)]
+mod crepey_sabbagh_song_capital_xva_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn css_capital_funding_xva_invariants_and_ad_parity() {
+        let base = CrepeySabbaghSongCapitalFundingXvaSpec {
+            uncollateralized_funding_need_m: 120.0_f64,
+            economic_capital_at_risk_ec: 45.0_f64,
+            capital_fungibility_fraction_phi: 0.75_f64,
+            unsecured_funding_spread_lambda_f: 0.0145_f64,
+            shareholder_hurdle_rate_h: 0.105_f64,
+            maturity_years_t: 5.0_f64,
+        };
+        let r0 = evaluate_crepey_sabbagh_song_capital_funding_kva_fva_overlap(&base);
+        assert!(r0.capital_fungibility_fva_deduction > 0.0);
+        assert!(r0.capital_adjusted_fva < r0.naive_unadjusted_fva);
+        assert!(r0.total_crepey_sabbagh_song_fva_kva > r0.anticipated_bsde_kva);
+
+        let x0 = [
+            base.uncollateralized_funding_need_m,
+            base.economic_capital_at_risk_ec,
+            base.capital_fungibility_fraction_phi,
+            base.unsecured_funding_spread_lambda_f,
+            base.shareholder_hurdle_rate_h,
+            base.maturity_years_t,
+        ];
+        let mut xd = [Dual::<6>::from_f64(0.0); 6];
+        for i in 0..6 {
+            xd[i] = Dual::variable(x0[i], i);
+        }
+        let rad = evaluate_crepey_sabbagh_song_capital_funding_kva_fva_overlap(
+            &CrepeySabbaghSongCapitalFundingXvaSpec {
+                uncollateralized_funding_need_m: xd[0],
+                economic_capital_at_risk_ec: xd[1],
+                capital_fungibility_fraction_phi: xd[2],
+                unsecured_funding_spread_lambda_f: xd[3],
+                shareholder_hurdle_rate_h: xd[4],
+                maturity_years_t: xd[5],
+            },
+        );
+        for i in 0..6 {
+            let h = (x0[i].abs() * 1e-6).max(1e-13);
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let rp = evaluate_crepey_sabbagh_song_capital_funding_kva_fva_overlap(
+                &CrepeySabbaghSongCapitalFundingXvaSpec {
+                    uncollateralized_funding_need_m: xp[0],
+                    economic_capital_at_risk_ec: xp[1],
+                    capital_fungibility_fraction_phi: xp[2],
+                    unsecured_funding_spread_lambda_f: xp[3],
+                    shareholder_hurdle_rate_h: xp[4],
+                    maturity_years_t: xp[5],
+                },
+            );
+            let rm = evaluate_crepey_sabbagh_song_capital_funding_kva_fva_overlap(
+                &CrepeySabbaghSongCapitalFundingXvaSpec {
+                    uncollateralized_funding_need_m: xm[0],
+                    economic_capital_at_risk_ec: xm[1],
+                    capital_fungibility_fraction_phi: xm[2],
+                    unsecured_funding_spread_lambda_f: xm[3],
+                    shareholder_hurdle_rate_h: xm[4],
+                    maturity_years_t: xm[5],
+                },
+            );
+            let fd = (rp.total_crepey_sabbagh_song_fva_kva - rm.total_crepey_sabbagh_song_fva_kva)
+                / (2.0 * h);
+            assert!(rad.total_crepey_sabbagh_song_fva_kva.d[i].abs() > 1e-9);
+            assert!((rad.total_crepey_sabbagh_song_fva_kva.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

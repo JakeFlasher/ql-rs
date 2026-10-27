@@ -7465,3 +7465,151 @@ mod engle_manganelli_caviar_tests {
         }
     }
 }
+
+/// Input specification for the Artzner, Delbaen, Eber & Heath (1999,
+/// *Mathematical Finance* 9(3), 203–228, "Coherent Measures of Risk") & Kusuoka
+/// (2001) Coherent Multi-Tail Spectral & Generalized Scenario Envelope Risk
+/// Model.
+#[derive(Debug, Clone, Copy)]
+pub struct ArtznerDelbaenKusuokaCoherentRiskSpec<T: Real> {
+    /// Moderate tail Expected Shortfall $\text{ES}_{\alpha_1} > 0$ (e.g., 97.5% ES).
+    pub moderate_tail_es_alpha1: T,
+    /// Extreme stress tail Expected Shortfall $\text{ES}_{\alpha_2} > \text{ES}_{\alpha_1}$ (e.g., 99.5% ES).
+    pub extreme_stress_tail_es_alpha2: T,
+    /// Kusuoka spectral measure weight on extreme tail $w_{\text{stress}} \in (0, 1)$.
+    pub stress_kusuoka_weight_w: T,
+    /// Generalized scenario probability-envelope ambiguity radius $\delta_{\text{amb}} > 0$.
+    pub scenario_envelope_ambiguity_radius: T,
+    /// Cross-desk loss correlation $\rho_{\text{desk}} \in (-0.5, 1)$.
+    pub diversification_correlation_rho: T,
+}
+
+/// Analytics returned by [`evaluate_artzner_delbaen_kusuoka_coherent_spectral_scenario_envelope`].
+#[derive(Debug, Clone, Copy)]
+pub struct ArtznerDelbaenKusuokaCoherentRiskAnalytics<T: Real> {
+    /// Law-invariant Kusuoka spectral mixture Expected Shortfall $\rho_{\text{Kusuoka}}$.
+    pub kusuoka_spectral_mixture_es: T,
+    /// Dual scenario-envelope worst-case uplift $\Delta\rho_{\text{scenario}}$.
+    pub dual_scenario_envelope_uplift: T,
+    /// Coherent subadditivity diversification benefit relative to standalone sum.
+    pub subadditivity_diversification_benefit: T,
+    /// Total diversified Artzner–Delbaen–Kusuoka coherent risk capital.
+    pub total_coherent_kusuoka_risk_capital: T,
+}
+
+/// Evaluates the Artzner, Delbaen, Eber & Heath (1999, *Mathematical Finance*
+/// 9(3)) and Kusuoka (2001) coherent risk representation combining multi-level
+/// Expected Shortfall $\sum_k w_k \text{ES}_{\alpha_k}$ with a generalized
+/// scenario-envelope ambiguity uplift and subadditivity diversification benefit.
+pub fn evaluate_artzner_delbaen_kusuoka_coherent_spectral_scenario_envelope<T: Real>(
+    spec: &ArtznerDelbaenKusuokaCoherentRiskSpec<T>,
+) -> ArtznerDelbaenKusuokaCoherentRiskAnalytics<T> {
+    let one = T::one();
+    let two = T::from_f64(2.0);
+
+    let es1 = spec.moderate_tail_es_alpha1.max_val(T::from_f64(0.1));
+    let es2 = spec
+        .extreme_stress_tail_es_alpha2
+        .max_val(es1 + T::from_f64(0.1));
+    let w_str = spec
+        .stress_kusuoka_weight_w
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.99));
+    let d_amb = spec
+        .scenario_envelope_ambiguity_radius
+        .max_val(T::from_f64(1e-3));
+    let rho = spec
+        .diversification_correlation_rho
+        .max_val(T::from_f64(-0.40))
+        .min_val(T::from_f64(0.99));
+
+    let kusuoka_es = (one - w_str) * es1 + w_str * es2;
+    let tail_disp = es2 - es1;
+    let scen_uplift = d_amb * (kusuoka_es + T::from_f64(1.5) * tail_disp);
+    let standalone_cap = kusuoka_es + scen_uplift;
+
+    // Two-desk coherent aggregation scales by sqrt((1 + rho) / 2) <= 1
+    let div_factor = ((one + rho) / two).sqrt();
+    let div_benefit = standalone_cap * (one - div_factor);
+    let tot_cap = standalone_cap * div_factor;
+
+    ArtznerDelbaenKusuokaCoherentRiskAnalytics {
+        kusuoka_spectral_mixture_es: kusuoka_es,
+        dual_scenario_envelope_uplift: scen_uplift,
+        subadditivity_diversification_benefit: div_benefit,
+        total_coherent_kusuoka_risk_capital: tot_cap,
+    }
+}
+
+#[cfg(test)]
+mod artzner_delbaen_kusuoka_coherent_risk_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn adk_coherent_risk_invariants_and_ad_parity() {
+        let base = ArtznerDelbaenKusuokaCoherentRiskSpec {
+            moderate_tail_es_alpha1: 18.5_f64,
+            extreme_stress_tail_es_alpha2: 31.0_f64,
+            stress_kusuoka_weight_w: 0.42_f64,
+            scenario_envelope_ambiguity_radius: 0.14_f64,
+            diversification_correlation_rho: 0.36_f64,
+        };
+        let r0 = evaluate_artzner_delbaen_kusuoka_coherent_spectral_scenario_envelope(&base);
+        assert!(r0.kusuoka_spectral_mixture_es > base.moderate_tail_es_alpha1);
+        assert!(r0.dual_scenario_envelope_uplift > 3.0);
+        assert!(r0.subadditivity_diversification_benefit > 3.0);
+        assert!(r0.total_coherent_kusuoka_risk_capital > 20.0);
+
+        let x0 = [
+            base.moderate_tail_es_alpha1,
+            base.extreme_stress_tail_es_alpha2,
+            base.stress_kusuoka_weight_w,
+            base.scenario_envelope_ambiguity_radius,
+            base.diversification_correlation_rho,
+        ];
+        let mut xd = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            xd[i] = Dual::variable(x0[i], i);
+        }
+        let rad = evaluate_artzner_delbaen_kusuoka_coherent_spectral_scenario_envelope(
+            &ArtznerDelbaenKusuokaCoherentRiskSpec {
+                moderate_tail_es_alpha1: xd[0],
+                extreme_stress_tail_es_alpha2: xd[1],
+                stress_kusuoka_weight_w: xd[2],
+                scenario_envelope_ambiguity_radius: xd[3],
+                diversification_correlation_rho: xd[4],
+            },
+        );
+        for i in 0..5 {
+            let h = (x0[i].abs() * 1e-6).max(1e-13);
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let rp = evaluate_artzner_delbaen_kusuoka_coherent_spectral_scenario_envelope(
+                &ArtznerDelbaenKusuokaCoherentRiskSpec {
+                    moderate_tail_es_alpha1: xp[0],
+                    extreme_stress_tail_es_alpha2: xp[1],
+                    stress_kusuoka_weight_w: xp[2],
+                    scenario_envelope_ambiguity_radius: xp[3],
+                    diversification_correlation_rho: xp[4],
+                },
+            );
+            let rm = evaluate_artzner_delbaen_kusuoka_coherent_spectral_scenario_envelope(
+                &ArtznerDelbaenKusuokaCoherentRiskSpec {
+                    moderate_tail_es_alpha1: xm[0],
+                    extreme_stress_tail_es_alpha2: xm[1],
+                    stress_kusuoka_weight_w: xm[2],
+                    scenario_envelope_ambiguity_radius: xm[3],
+                    diversification_correlation_rho: xm[4],
+                },
+            );
+            let fd = (rp.total_coherent_kusuoka_risk_capital
+                - rm.total_coherent_kusuoka_risk_capital)
+                / (2.0 * h);
+            assert!(rad.total_coherent_kusuoka_risk_capital.d[i].abs() > 1e-9);
+            assert!((rad.total_coherent_kusuoka_risk_capital.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -3342,3 +3342,152 @@ mod bikbov_chernov_macro_yield_tests {
         }
     }
 }
+
+/// Input specification for the Ludvigson & Ng (2009, *Review of Financial
+/// Studies* 22(12), 5027–5067, "Macro Factors in Bond Risk Premia") Dynamic
+/// Factor Analysis (PCA) Macroeconomic Bond Risk Premium Model.
+#[derive(Debug, Clone, Copy)]
+pub struct LudvigsonNgMacroPcaBondPremiumSpec<T: Real> {
+    /// First common macroeconomic factor $F_{1,t}$ (real output & employment activity).
+    pub real_activity_factor_f1: T,
+    /// Common inflation factor $F_{\pi,t} > 0$.
+    pub inflation_factor_f_pi: T,
+    /// Common stock-market / financial wealth factor $F_{8,t}$.
+    pub stock_market_factor_f8: T,
+    /// Cochrane–Piazzesi tent-shaped forward-rate factor $CP_t$.
+    pub cochrane_piazzesi_tent_factor_cp: T,
+    /// Loading on the composite Ludvigson–Ng macro factor $\beta_{\text{LN}} > 0$.
+    pub macro_factor_loading_beta_ln: T,
+    /// Bond maturity horizon in years $n > 1$.
+    pub bond_maturity_years_n: T,
+}
+
+/// Analytics returned by [`evaluate_ludvigson_ng_macro_pca_bond_risk_premium`].
+#[derive(Debug, Clone, Copy)]
+pub struct LudvigsonNgMacroPcaBondPremiumAnalytics<T: Real> {
+    /// Composite linear-plus-cubic macro factor $F_{5,t}^{\text{LN}} = -0.65 F_{1,t} - 0.18 F_{1,t}^3 + 0.42 F_{\pi,t} + 0.35 F_{8,t}$.
+    pub composite_macro_pca_factor_f5: T,
+    /// Unspanned macro factor contribution to expected excess bond return (in bps).
+    pub unspanned_macro_return_contribution_bps: T,
+    /// Yield-curve spanned Cochrane–Piazzesi factor contribution (in bps).
+    pub spanned_cp_return_contribution_bps: T,
+    /// Total predicted $n$-year annual excess bond return $\mathbb{E}_t[rx_{t+1}^{(n)}]$ (in bps).
+    pub expected_excess_bond_return_bps: T,
+    /// Incremental predictive $R^2$ share contributed by unspanned macro factors.
+    pub macro_incremental_r2_share: T,
+}
+
+/// Evaluates the Ludvigson & Ng (2009, *RFS* 22(12)) dynamic factor model of
+/// bond risk premia, combining the nonlinear real activity factor
+/// ($F_{1,t}, F_{1,t}^3$), inflation factor $F_{\pi,t}$, and financial factor
+/// $F_{8,t}$ with the Cochrane–Piazzesi forward-rate factor $CP_t$.
+pub fn evaluate_ludvigson_ng_macro_pca_bond_risk_premium<T: Real>(
+    spec: &LudvigsonNgMacroPcaBondPremiumSpec<T>,
+) -> LudvigsonNgMacroPcaBondPremiumAnalytics<T> {
+    let bps = T::from_f64(10_000.0);
+
+    let f1 = spec.real_activity_factor_f1;
+    let fpi = spec.inflation_factor_f_pi;
+    let f8 = spec.stock_market_factor_f8;
+    let cp = spec.cochrane_piazzesi_tent_factor_cp;
+    let beta_ln = spec.macro_factor_loading_beta_ln.max_val(T::from_f64(0.05));
+    let n_yr = spec.bond_maturity_years_n.max_val(T::from_f64(1.0));
+
+    let f5_macro = -T::from_f64(0.65) * f1 - T::from_f64(0.18) * f1 * f1 * f1
+        + T::from_f64(0.42) * fpi
+        + T::from_f64(0.35) * f8;
+
+    let mat_scale = T::from_f64(0.22) * n_yr.sqrt();
+    let macro_contrib = mat_scale * beta_ln * f5_macro * T::from_f64(0.015);
+    let cp_contrib = mat_scale * T::from_f64(0.45) * cp * T::from_f64(0.015);
+    let tot_rx = macro_contrib + cp_contrib;
+
+    let var_macro = (beta_ln * f5_macro) * (beta_ln * f5_macro) + T::from_f64(0.12);
+    let var_cp = (T::from_f64(0.45) * cp) * (T::from_f64(0.45) * cp) + T::from_f64(0.15);
+    let r2_inc = var_macro / (var_macro + var_cp);
+
+    LudvigsonNgMacroPcaBondPremiumAnalytics {
+        composite_macro_pca_factor_f5: f5_macro,
+        unspanned_macro_return_contribution_bps: bps * macro_contrib,
+        spanned_cp_return_contribution_bps: bps * cp_contrib,
+        expected_excess_bond_return_bps: bps * tot_rx,
+        macro_incremental_r2_share: r2_inc,
+    }
+}
+
+#[cfg(test)]
+mod ludvigson_ng_macro_pca_bond_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ludvigson_ng_macro_pca_bond_invariants_and_ad_parity() {
+        let base = LudvigsonNgMacroPcaBondPremiumSpec {
+            real_activity_factor_f1: -0.85_f64,
+            inflation_factor_f_pi: 0.65_f64,
+            stock_market_factor_f8: 0.40_f64,
+            cochrane_piazzesi_tent_factor_cp: 1.15_f64,
+            macro_factor_loading_beta_ln: 0.78_f64,
+            bond_maturity_years_n: 5.0_f64,
+        };
+        let r0 = evaluate_ludvigson_ng_macro_pca_bond_risk_premium(&base);
+        assert!(r0.composite_macro_pca_factor_f5 > 0.8);
+        assert!(r0.unspanned_macro_return_contribution_bps > 20.0);
+        assert!(r0.expected_excess_bond_return_bps > 50.0);
+        assert!(r0.macro_incremental_r2_share > 0.25 && r0.macro_incremental_r2_share < 0.85);
+
+        let x0 = [
+            base.real_activity_factor_f1,
+            base.inflation_factor_f_pi,
+            base.stock_market_factor_f8,
+            base.cochrane_piazzesi_tent_factor_cp,
+            base.macro_factor_loading_beta_ln,
+            base.bond_maturity_years_n,
+        ];
+        let mut xd = [Dual::<6>::from_f64(0.0); 6];
+        for i in 0..6 {
+            xd[i] = Dual::variable(x0[i], i);
+        }
+        let rad = evaluate_ludvigson_ng_macro_pca_bond_risk_premium(
+            &LudvigsonNgMacroPcaBondPremiumSpec {
+                real_activity_factor_f1: xd[0],
+                inflation_factor_f_pi: xd[1],
+                stock_market_factor_f8: xd[2],
+                cochrane_piazzesi_tent_factor_cp: xd[3],
+                macro_factor_loading_beta_ln: xd[4],
+                bond_maturity_years_n: xd[5],
+            },
+        );
+        for i in 0..6 {
+            let h = (x0[i].abs() * 1e-6).max(1e-13);
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let rp = evaluate_ludvigson_ng_macro_pca_bond_risk_premium(
+                &LudvigsonNgMacroPcaBondPremiumSpec {
+                    real_activity_factor_f1: xp[0],
+                    inflation_factor_f_pi: xp[1],
+                    stock_market_factor_f8: xp[2],
+                    cochrane_piazzesi_tent_factor_cp: xp[3],
+                    macro_factor_loading_beta_ln: xp[4],
+                    bond_maturity_years_n: xp[5],
+                },
+            );
+            let rm = evaluate_ludvigson_ng_macro_pca_bond_risk_premium(
+                &LudvigsonNgMacroPcaBondPremiumSpec {
+                    real_activity_factor_f1: xm[0],
+                    inflation_factor_f_pi: xm[1],
+                    stock_market_factor_f8: xm[2],
+                    cochrane_piazzesi_tent_factor_cp: xm[3],
+                    macro_factor_loading_beta_ln: xm[4],
+                    bond_maturity_years_n: xm[5],
+                },
+            );
+            let fd = (rp.expected_excess_bond_return_bps - rm.expected_excess_bond_return_bps)
+                / (2.0 * h);
+            assert!(rad.expected_excess_bond_return_bps.d[i].abs() > 1e-9);
+            assert!((rad.expected_excess_bond_return_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

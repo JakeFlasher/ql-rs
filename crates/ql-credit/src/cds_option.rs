@@ -3983,3 +3983,176 @@ mod bhamra_kuehn_strebulaev_credit_tests {
         }
     }
 }
+
+/// Input specification for the Eom, Helwege & Huang (2004, *Review of Financial
+/// Studies* 17(2), 499–546, "Structural Models of Corporate Bond Pricing: An
+/// Empirical Analysis") Stationary Target-Leverage vs. Merton Structural Spread
+/// Dispersion Model.
+#[derive(Debug, Clone, Copy)]
+pub struct EomHelwegeHuangStructuralSpreadSpec<T: Real> {
+    /// Current quasi-market leverage ratio $\ell_t = K / V_t \in (0, 1)$.
+    pub market_quasi_leverage_l: T,
+    /// Long-run stationary target leverage ratio $\bar{\ell} \in (0, 1)$.
+    pub stationary_target_leverage_lbar: T,
+    /// Speed of mean reversion of log leverage toward target $\kappa_\ell > 0$.
+    pub leverage_mean_reversion_kappa: T,
+    /// Unlevered firm asset return volatility $\sigma_V > 0$.
+    pub asset_volatility_sigma_v: T,
+    /// Correlation between firm asset value and risk-free short rate $\rho_{V,r} \in (-1, 1)$.
+    pub rate_asset_correlation_rho: T,
+    /// Default write-down loss fraction $w_{\text{def}} \in (0, 1)$.
+    pub write_down_loss_given_default_w: T,
+}
+
+/// Analytics returned by [`evaluate_eom_helwege_huang_structural_spread_dispersion`].
+#[derive(Debug, Clone, Copy)]
+pub struct EomHelwegeHuangStructuralSpreadAnalytics<T: Real> {
+    /// Classical Merton (1974) constant-debt distance to default $\text{DD}_{\text{Merton}}$.
+    pub merton_distance_to_default: T,
+    /// Collin-Dufresne & Goldstein (2001) / EHH stationary target-leverage distance to default $\text{DD}_{\text{CDG}}$.
+    pub stationary_leverage_distance_to_default: T,
+    /// Baseline Merton structural credit spread (in bps).
+    pub merton_structural_spread_bps: T,
+    /// Stationary target-leverage structural credit spread (in bps).
+    pub cdg_stationary_leverage_spread_bps: T,
+}
+
+/// Evaluates the Eom, Helwege & Huang (2004, *RFS* 17(2)) structural bond
+/// pricing comparison between the baseline Merton (1974) model and the
+/// Collin-Dufresne & Goldstein (2001) stationary mean-reverting leverage model.
+pub fn evaluate_eom_helwege_huang_structural_spread_dispersion<T: Real>(
+    spec: &EomHelwegeHuangStructuralSpreadSpec<T>,
+) -> EomHelwegeHuangStructuralSpreadAnalytics<T> {
+    let one = T::one();
+    let half = T::from_f64(0.5);
+    let t_mat = T::from_f64(5.0);
+    let r = T::from_f64(0.045);
+    let sig_r = T::from_f64(0.015);
+    let bps = T::from_f64(10_000.0);
+
+    let l_t = spec
+        .market_quasi_leverage_l
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.95));
+    let l_bar = spec
+        .stationary_target_leverage_lbar
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.95));
+    let kappa = spec
+        .leverage_mean_reversion_kappa
+        .max_val(T::from_f64(0.02));
+    let sig_v = spec.asset_volatility_sigma_v.max_val(T::from_f64(0.05));
+    let rho_vr = spec
+        .rate_asset_correlation_rho
+        .max_val(T::from_f64(-0.90))
+        .min_val(T::from_f64(0.90));
+    let w_lgd = spec
+        .write_down_loss_given_default_w
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.95));
+
+    let log_inv_l = (one / l_t).ln();
+    let log_inv_lbar = (one / l_bar).ln();
+    let sqrt_t = t_mat.sqrt();
+
+    let dd_merton = (log_inv_l + (r - half * sig_v * sig_v) * t_mat) / (sig_v * sqrt_t);
+
+    let mr_weight = one - (-(kappa * t_mat)).exp();
+    let eff_log_dist = (one - mr_weight) * log_inv_l + mr_weight * log_inv_lbar
+        - half * sig_v * sig_v * t_mat * (one - T::from_f64(0.5) * mr_weight);
+    let eff_var_scale = (one - T::from_f64(2.0) * rho_vr * (sig_r / sig_v)
+        + (sig_r / sig_v) * (sig_r / sig_v))
+        .sqrt();
+    let dd_cdg = eff_log_dist / (sig_v * sqrt_t * eff_var_scale);
+
+    let p_merton = (-dd_merton).norm_cdf();
+    let p_cdg = (-dd_cdg).norm_cdf();
+
+    let s_merton_bps = -(bps / t_mat) * (one - w_lgd * p_merton).max_val(T::from_f64(0.05)).ln();
+    let s_cdg_bps = -(bps / t_mat) * (one - w_lgd * p_cdg).max_val(T::from_f64(0.05)).ln();
+
+    EomHelwegeHuangStructuralSpreadAnalytics {
+        merton_distance_to_default: dd_merton,
+        stationary_leverage_distance_to_default: dd_cdg,
+        merton_structural_spread_bps: s_merton_bps,
+        cdg_stationary_leverage_spread_bps: s_cdg_bps,
+    }
+}
+
+#[cfg(test)]
+mod eom_helwege_huang_structural_spread_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ehh_structural_spread_invariants_and_ad_parity() {
+        let base = EomHelwegeHuangStructuralSpreadSpec {
+            market_quasi_leverage_l: 0.32_f64,
+            stationary_target_leverage_lbar: 0.48_f64,
+            leverage_mean_reversion_kappa: 0.25_f64,
+            asset_volatility_sigma_v: 0.24_f64,
+            rate_asset_correlation_rho: -0.25_f64,
+            write_down_loss_given_default_w: 0.56_f64,
+        };
+        let r0 = evaluate_eom_helwege_huang_structural_spread_dispersion(&base);
+        // Low-leverage firm reverting upward toward target leverage has higher CDG spread than Merton spread
+        assert!(r0.stationary_leverage_distance_to_default < r0.merton_distance_to_default);
+        assert!(r0.cdg_stationary_leverage_spread_bps > r0.merton_structural_spread_bps);
+        assert!(r0.cdg_stationary_leverage_spread_bps > 40.0);
+
+        let x0 = [
+            base.market_quasi_leverage_l,
+            base.stationary_target_leverage_lbar,
+            base.leverage_mean_reversion_kappa,
+            base.asset_volatility_sigma_v,
+            base.rate_asset_correlation_rho,
+            base.write_down_loss_given_default_w,
+        ];
+        let mut xd = [Dual::<6>::from_f64(0.0); 6];
+        for i in 0..6 {
+            xd[i] = Dual::variable(x0[i], i);
+        }
+        let rad = evaluate_eom_helwege_huang_structural_spread_dispersion(
+            &EomHelwegeHuangStructuralSpreadSpec {
+                market_quasi_leverage_l: xd[0],
+                stationary_target_leverage_lbar: xd[1],
+                leverage_mean_reversion_kappa: xd[2],
+                asset_volatility_sigma_v: xd[3],
+                rate_asset_correlation_rho: xd[4],
+                write_down_loss_given_default_w: xd[5],
+            },
+        );
+        for i in 0..6 {
+            let h = (x0[i].abs() * 1e-6).max(1e-13);
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let rp = evaluate_eom_helwege_huang_structural_spread_dispersion(
+                &EomHelwegeHuangStructuralSpreadSpec {
+                    market_quasi_leverage_l: xp[0],
+                    stationary_target_leverage_lbar: xp[1],
+                    leverage_mean_reversion_kappa: xp[2],
+                    asset_volatility_sigma_v: xp[3],
+                    rate_asset_correlation_rho: xp[4],
+                    write_down_loss_given_default_w: xp[5],
+                },
+            );
+            let rm = evaluate_eom_helwege_huang_structural_spread_dispersion(
+                &EomHelwegeHuangStructuralSpreadSpec {
+                    market_quasi_leverage_l: xm[0],
+                    stationary_target_leverage_lbar: xm[1],
+                    leverage_mean_reversion_kappa: xm[2],
+                    asset_volatility_sigma_v: xm[3],
+                    rate_asset_correlation_rho: xm[4],
+                    write_down_loss_given_default_w: xm[5],
+                },
+            );
+            let fd = (rp.cdg_stationary_leverage_spread_bps
+                - rm.cdg_stationary_leverage_spread_bps)
+                / (2.0 * h);
+            assert!(rad.cdg_stationary_leverage_spread_bps.d[i].abs() > 1e-9);
+            assert!((rad.cdg_stationary_leverage_spread_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

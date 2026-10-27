@@ -5673,3 +5673,151 @@ mod andersen_dobrev_schaumburg_medrv_tests {
         }
     }
 }
+
+/// Input specification for the Corsi, Pirino & Renò (2010, *Journal of
+/// Econometrics* 159(2), 276–288, "Threshold Bipower Variation and the Impact
+/// of Jumps on Volatility Forecasting") `HAR-TCJ` Threshold Bipower Volatility
+/// Forecast Model.
+#[derive(Debug, Clone, Copy)]
+pub struct CorsiPirinoRenoThresholdBipowerHarSpec<T: Real> {
+    /// Daily Threshold Bipower Variation continuous component $\text{TC}_t^{(d)} > 0$.
+    pub daily_threshold_bipower_tc_d: T,
+    /// Weekly average Threshold Bipower Variation $\text{TC}_t^{(w)} > 0$.
+    pub weekly_threshold_bipower_tc_w: T,
+    /// Monthly average Threshold Bipower Variation $\text{TC}_t^{(m)} > 0$.
+    pub monthly_threshold_bipower_tc_m: T,
+    /// Significant Threshold Jump variation $\text{TJ}_t = \max(\text{RV}_t - \text{TBV}_t, 0) > 0$.
+    pub threshold_jump_variation_tj: T,
+    /// Daily continuous volatility persistence coefficient $\beta_d > 0$.
+    pub daily_continuous_persistence_beta_d: T,
+    /// Positive threshold jump forecasting slope $\beta_J > 0$.
+    pub threshold_jump_forecast_slope_beta_j: T,
+}
+
+/// Analytics returned by [`evaluate_corsi_pirino_reno_threshold_bipower_har_jump_forecast`].
+#[derive(Debug, Clone, Copy)]
+pub struct CorsiPirinoRenoThresholdBipowerHarAnalytics<T: Real> {
+    /// Multi-scale continuous cascade forecast contribution $\beta_0 + \beta_d \text{TC}_t^{(d)} + \beta_w \text{TC}_t^{(w)} + \beta_m \text{TC}_t^{(m)}$.
+    pub continuous_har_cascade_forecast: T,
+    /// Positive threshold-jump volatility forecast increment $\beta_J \text{TJ}_t$.
+    pub threshold_jump_forecast_increment: T,
+    /// Next-day `HAR-TCJ` realized variance forecast $\widehat{\text{RV}}_{t+1}^{\text{HAR-TCJ}}$.
+    pub har_tc_tj_next_day_rv_forecast: T,
+    /// Implied annualized `HAR-TCJ` volatility forecast $\sqrt{252 \cdot \widehat{\text{RV}}_{t+1}}$.
+    pub annualized_har_tc_tj_volatility: T,
+}
+
+/// Evaluates the Corsi, Pirino & Renò (2010, *J. Econometrics* 159(2)) `HAR-TCJ`
+/// realized volatility forecasting model using Threshold Bipower Variation
+/// (`TBV`) to remove small-sample jump bias and isolate the positive impact of
+/// jumps $\text{TJ}_t$ on future volatility.
+pub fn evaluate_corsi_pirino_reno_threshold_bipower_har_jump_forecast<T: Real>(
+    spec: &CorsiPirinoRenoThresholdBipowerHarSpec<T>,
+) -> CorsiPirinoRenoThresholdBipowerHarAnalytics<T> {
+    let beta0 = T::from_f64(0.000_012);
+    let beta_w = T::from_f64(0.34);
+    let beta_m = T::from_f64(0.22);
+
+    let tc_d = spec.daily_threshold_bipower_tc_d.max_val(T::from_f64(1e-7));
+    let tc_w = spec
+        .weekly_threshold_bipower_tc_w
+        .max_val(T::from_f64(1e-7));
+    let tc_m = spec
+        .monthly_threshold_bipower_tc_m
+        .max_val(T::from_f64(1e-7));
+    let tj = spec.threshold_jump_variation_tj.max_val(T::from_f64(1e-8));
+    let beta_d = spec
+        .daily_continuous_persistence_beta_d
+        .max_val(T::from_f64(0.05));
+    let beta_j = spec
+        .threshold_jump_forecast_slope_beta_j
+        .max_val(T::from_f64(0.01));
+
+    let cont_fc = beta0 + beta_d * tc_d + beta_w * tc_w + beta_m * tc_m;
+    let jump_inc = beta_j * tj;
+    let rv_fc = cont_fc + jump_inc;
+    let ann_vol = (T::from_f64(252.0) * rv_fc).sqrt();
+
+    CorsiPirinoRenoThresholdBipowerHarAnalytics {
+        continuous_har_cascade_forecast: cont_fc,
+        threshold_jump_forecast_increment: jump_inc,
+        har_tc_tj_next_day_rv_forecast: rv_fc,
+        annualized_har_tc_tj_volatility: ann_vol,
+    }
+}
+
+#[cfg(test)]
+mod corsi_pirino_reno_threshold_bipower_har_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn cpr_threshold_bipower_har_invariants_and_ad_parity() {
+        let base = CorsiPirinoRenoThresholdBipowerHarSpec {
+            daily_threshold_bipower_tc_d: 0.000165_f64,
+            weekly_threshold_bipower_tc_w: 0.000148_f64,
+            monthly_threshold_bipower_tc_m: 0.000135_f64,
+            threshold_jump_variation_tj: 0.000058_f64,
+            daily_continuous_persistence_beta_d: 0.38_f64,
+            threshold_jump_forecast_slope_beta_j: 0.19_f64,
+        };
+        let r0 = evaluate_corsi_pirino_reno_threshold_bipower_har_jump_forecast(&base);
+        assert!(r0.threshold_jump_forecast_increment > 0.0);
+        assert!(r0.har_tc_tj_next_day_rv_forecast > r0.continuous_har_cascade_forecast);
+        assert!(r0.annualized_har_tc_tj_volatility > 0.15);
+
+        let x0 = [
+            base.daily_threshold_bipower_tc_d,
+            base.weekly_threshold_bipower_tc_w,
+            base.monthly_threshold_bipower_tc_m,
+            base.threshold_jump_variation_tj,
+            base.daily_continuous_persistence_beta_d,
+            base.threshold_jump_forecast_slope_beta_j,
+        ];
+        let mut xd = [Dual::<6>::from_f64(0.0); 6];
+        for i in 0..6 {
+            xd[i] = Dual::variable(x0[i], i);
+        }
+        let rad = evaluate_corsi_pirino_reno_threshold_bipower_har_jump_forecast(
+            &CorsiPirinoRenoThresholdBipowerHarSpec {
+                daily_threshold_bipower_tc_d: xd[0],
+                weekly_threshold_bipower_tc_w: xd[1],
+                monthly_threshold_bipower_tc_m: xd[2],
+                threshold_jump_variation_tj: xd[3],
+                daily_continuous_persistence_beta_d: xd[4],
+                threshold_jump_forecast_slope_beta_j: xd[5],
+            },
+        );
+        for i in 0..6 {
+            let h = (x0[i].abs() * 1e-6).max(1e-13);
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let rp = evaluate_corsi_pirino_reno_threshold_bipower_har_jump_forecast(
+                &CorsiPirinoRenoThresholdBipowerHarSpec {
+                    daily_threshold_bipower_tc_d: xp[0],
+                    weekly_threshold_bipower_tc_w: xp[1],
+                    monthly_threshold_bipower_tc_m: xp[2],
+                    threshold_jump_variation_tj: xp[3],
+                    daily_continuous_persistence_beta_d: xp[4],
+                    threshold_jump_forecast_slope_beta_j: xp[5],
+                },
+            );
+            let rm = evaluate_corsi_pirino_reno_threshold_bipower_har_jump_forecast(
+                &CorsiPirinoRenoThresholdBipowerHarSpec {
+                    daily_threshold_bipower_tc_d: xm[0],
+                    weekly_threshold_bipower_tc_w: xm[1],
+                    monthly_threshold_bipower_tc_m: xm[2],
+                    threshold_jump_variation_tj: xm[3],
+                    daily_continuous_persistence_beta_d: xm[4],
+                    threshold_jump_forecast_slope_beta_j: xm[5],
+                },
+            );
+            let fd = (rp.annualized_har_tc_tj_volatility - rm.annualized_har_tc_tj_volatility)
+                / (2.0 * h);
+            assert!(rad.annualized_har_tc_tj_volatility.d[i].abs() > 1e-9);
+            assert!((rad.annualized_har_tc_tj_volatility.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

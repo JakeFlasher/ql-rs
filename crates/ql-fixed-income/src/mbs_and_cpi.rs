@@ -4864,3 +4864,150 @@ mod krishnamurthy_vissing_jorgensen_convenience_tests {
         }
     }
 }
+
+/// Input specification for the Gürkaynak, Sack & Wright (2010, *American
+/// Economic Journal: Macroeconomics* 2(1), 70–92, "The TIPS Yield Curve and
+/// Inflation Compensation") TIPS Breakeven Inflation and Illiquidity Wedge
+/// Decomposition Model.
+#[derive(Debug, Clone, Copy)]
+pub struct GurkaynakSackWrightTipsBreakevenSpec<T: Real> {
+    /// Nominal Svensson Treasury zero-coupon yield $y_{t,n}^{\text{nom}} > 0$.
+    pub nominal_svensson_yield: T,
+    /// TIPS real Svensson zero-coupon yield $y_{t,n}^{\text{real}}$.
+    pub tips_real_svensson_yield: T,
+    /// TIPS relative bid-ask / turnover illiquidity wedge $w_{\text{tips,bps}} > 0$ (in bps).
+    pub tips_bid_ask_illiquidity_wedge_bps: T,
+    /// Nominal Treasury on-the-run repo specialness advantage $s_{\text{repo,bps}} > 0$ (in bps).
+    pub nominal_on_the_run_repo_specialness_bps: T,
+    /// Inflation shock volatility $\sigma_\pi > 0$.
+    pub inflation_volatility_sigma_pi: T,
+    /// Maturity horizon in years $n > 0$.
+    pub horizon_years_n: T,
+}
+
+/// Analytics returned by [`evaluate_gurkaynak_sack_wright_tips_breakeven_inflation_decomposition`].
+#[derive(Debug, Clone, Copy)]
+pub struct GurkaynakSackWrightTipsBreakevenAnalytics<T: Real> {
+    /// Raw unadjusted TIPS breakeven inflation rate $\text{BEI}_{t,n}^{\text{raw}} = y_{t,n}^{\text{nom}} - y_{t,n}^{\text{real}}$ (in bps).
+    pub raw_breakeven_inflation_bps: T,
+    /// Total TIPS relative illiquidity premium $\mathcal{L}_{t,n}^{\text{TIPS}}$ (in bps).
+    pub tips_illiquidity_discount_bps: T,
+    /// Horizon-scaled inflation risk premium $\text{IRP}_{t,n}$ (in bps).
+    pub inflation_risk_premium_bps: T,
+    /// True liquidity-and-risk-adjusted expected inflation $\pi_{t,n}^e = \text{BEI}_{t,n}^{\text{raw}} + \mathcal{L}_{t,n}^{\text{TIPS}} - \text{IRP}_{t,n}$ (in bps).
+    pub liquidity_adjusted_expected_inflation_bps: T,
+}
+
+/// Evaluates the Gürkaynak, Sack & Wright (2010, *AEJ: Macroeconomics* 2(1))
+/// decomposition of TIPS breakeven inflation compensation into true expected
+/// inflation $\pi_{t,n}^e$, the inflation risk premium $\text{IRP}_{t,n}$, and
+/// the TIPS relative illiquidity discount $\mathcal{L}_{t,n}^{\text{TIPS}}$.
+pub fn evaluate_gurkaynak_sack_wright_tips_breakeven_inflation_decomposition<T: Real>(
+    spec: &GurkaynakSackWrightTipsBreakevenSpec<T>,
+) -> GurkaynakSackWrightTipsBreakevenAnalytics<T> {
+    let bps = T::from_f64(10_000.0);
+
+    let y_nom = spec.nominal_svensson_yield;
+    let y_real = spec.tips_real_svensson_yield;
+    let w_tips = spec
+        .tips_bid_ask_illiquidity_wedge_bps
+        .max_val(T::from_f64(0.5));
+    let s_repo = spec
+        .nominal_on_the_run_repo_specialness_bps
+        .max_val(T::from_f64(0.5));
+    let sig_pi = spec
+        .inflation_volatility_sigma_pi
+        .max_val(T::from_f64(0.001));
+    let n_yr = spec.horizon_years_n.max_val(T::from_f64(0.5));
+
+    let raw_bei_bps = bps * (y_nom - y_real);
+    let liq_disc_bps = T::from_f64(0.75) * w_tips
+        + T::from_f64(0.60) * s_repo / (T::one() + T::from_f64(0.08) * n_yr);
+    let irp_bps = bps * T::from_f64(4.5) * sig_pi * sig_pi * n_yr.sqrt();
+    let true_exp_inf_bps = raw_bei_bps + liq_disc_bps - irp_bps;
+
+    GurkaynakSackWrightTipsBreakevenAnalytics {
+        raw_breakeven_inflation_bps: raw_bei_bps,
+        tips_illiquidity_discount_bps: liq_disc_bps,
+        inflation_risk_premium_bps: irp_bps,
+        liquidity_adjusted_expected_inflation_bps: true_exp_inf_bps,
+    }
+}
+
+#[cfg(test)]
+mod gurkaynak_sack_wright_tips_breakeven_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn gsw_tips_breakeven_invariants_and_ad_parity() {
+        let base = GurkaynakSackWrightTipsBreakevenSpec {
+            nominal_svensson_yield: 0.0425_f64,
+            tips_real_svensson_yield: 0.0195_f64,
+            tips_bid_ask_illiquidity_wedge_bps: 28.0_f64,
+            nominal_on_the_run_repo_specialness_bps: 18.0_f64,
+            inflation_volatility_sigma_pi: 0.014_f64,
+            horizon_years_n: 10.0_f64,
+        };
+        let r0 = evaluate_gurkaynak_sack_wright_tips_breakeven_inflation_decomposition(&base);
+        assert!((r0.raw_breakeven_inflation_bps - 230.0).abs() < 1e-6);
+        assert!(r0.tips_illiquidity_discount_bps > 20.0);
+        assert!(r0.inflation_risk_premium_bps > 15.0);
+        assert!(r0.liquidity_adjusted_expected_inflation_bps > 200.0);
+
+        let x0 = [
+            base.nominal_svensson_yield,
+            base.tips_real_svensson_yield,
+            base.tips_bid_ask_illiquidity_wedge_bps,
+            base.nominal_on_the_run_repo_specialness_bps,
+            base.inflation_volatility_sigma_pi,
+            base.horizon_years_n,
+        ];
+        let mut xd = [Dual::<6>::from_f64(0.0); 6];
+        for i in 0..6 {
+            xd[i] = Dual::variable(x0[i], i);
+        }
+        let rad = evaluate_gurkaynak_sack_wright_tips_breakeven_inflation_decomposition(
+            &GurkaynakSackWrightTipsBreakevenSpec {
+                nominal_svensson_yield: xd[0],
+                tips_real_svensson_yield: xd[1],
+                tips_bid_ask_illiquidity_wedge_bps: xd[2],
+                nominal_on_the_run_repo_specialness_bps: xd[3],
+                inflation_volatility_sigma_pi: xd[4],
+                horizon_years_n: xd[5],
+            },
+        );
+        for i in 0..6 {
+            let h = (x0[i].abs() * 1e-6).max(1e-13);
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let rp = evaluate_gurkaynak_sack_wright_tips_breakeven_inflation_decomposition(
+                &GurkaynakSackWrightTipsBreakevenSpec {
+                    nominal_svensson_yield: xp[0],
+                    tips_real_svensson_yield: xp[1],
+                    tips_bid_ask_illiquidity_wedge_bps: xp[2],
+                    nominal_on_the_run_repo_specialness_bps: xp[3],
+                    inflation_volatility_sigma_pi: xp[4],
+                    horizon_years_n: xp[5],
+                },
+            );
+            let rm = evaluate_gurkaynak_sack_wright_tips_breakeven_inflation_decomposition(
+                &GurkaynakSackWrightTipsBreakevenSpec {
+                    nominal_svensson_yield: xm[0],
+                    tips_real_svensson_yield: xm[1],
+                    tips_bid_ask_illiquidity_wedge_bps: xm[2],
+                    nominal_on_the_run_repo_specialness_bps: xm[3],
+                    inflation_volatility_sigma_pi: xm[4],
+                    horizon_years_n: xm[5],
+                },
+            );
+            let fd = (rp.liquidity_adjusted_expected_inflation_bps
+                - rm.liquidity_adjusted_expected_inflation_bps)
+                / (2.0 * h);
+            assert!(rad.liquidity_adjusted_expected_inflation_bps.d[i].abs() > 1e-9);
+            assert!((rad.liquidity_adjusted_expected_inflation_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

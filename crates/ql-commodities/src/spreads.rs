@@ -4199,3 +4199,151 @@ mod singleton_commodity_investor_flow_tests {
         }
     }
 }
+
+/// Input specification for the Gorton & Rouwenhorst (2006, *Financial Analysts
+/// Journal* 62(2), 47–68, "Facts and Fantasies about Commodity Futures") & Erb
+/// & Harvey (2006) Equally Weighted Commodity Futures Rebalancing and
+/// Diversification Return Model.
+#[derive(Debug, Clone, Copy)]
+pub struct GortonRouwenhorstCommodityDiversificationSpec<T: Real> {
+    /// Number of equally weighted commodity futures in the index $K \ge 2$.
+    pub constituent_count_k: T,
+    /// Average annualized standalone commodity return volatility $\bar{\sigma} > 0$.
+    pub average_commodity_volatility_sigma: T,
+    /// Average pairwise return correlation across commodities $\bar{\rho} \in (-0.2, 0.95)$.
+    pub average_pairwise_correlation_rho: T,
+    /// Average constituent backwardation / roll yield $\bar{g}_{\text{roll}}$.
+    pub average_constituent_roll_yield: T,
+    /// Commodity index inflation-shock hedging beta $\beta_\pi > 0$.
+    pub inflation_hedge_beta: T,
+    /// Unexpected inflation shock $\pi_{\text{shock}}$.
+    pub unexpected_inflation_shock_pi: T,
+}
+
+/// Analytics returned by [`evaluate_gorton_rouwenhorst_commodity_rebalancing_diversification_return`].
+#[derive(Debug, Clone, Copy)]
+pub struct GortonRouwenhorstCommodityDiversificationAnalytics<T: Real> {
+    /// Equal-weighted commodity index variance $\sigma_p^2 = \frac{1}{K}\bar{\sigma}^2 + \left(1 - \frac{1}{K}\right)\bar{\rho}\bar{\sigma}^2$.
+    pub index_portfolio_variance: T,
+    /// Rebalancing diversification return bonus $R_{\text{div}} = \frac{1}{2}(\bar{\sigma}^2 - \sigma_p^2)$ (in bps).
+    pub rebalancing_diversification_return_bps: T,
+    /// Inflation-hedging return component $\beta_\pi \pi_{\text{shock}}$ (in bps).
+    pub inflation_hedging_return_component_bps: T,
+    /// Total expected geometric excess return of the rebalanced commodity index (in bps).
+    pub total_expected_geometric_index_return_bps: T,
+}
+
+/// Evaluates the Gorton & Rouwenhorst (2006, *FAJ* 62(2)) and Erb & Harvey
+/// (2006) decomposition of an equally weighted rebalanced commodity futures
+/// index into constituent roll yield, rebalancing diversification return
+/// $\frac{1}{2}(1 - 1/K)(1 - \bar{\rho})\bar{\sigma}^2$, and inflation-shock protection.
+pub fn evaluate_gorton_rouwenhorst_commodity_rebalancing_diversification_return<T: Real>(
+    spec: &GortonRouwenhorstCommodityDiversificationSpec<T>,
+) -> GortonRouwenhorstCommodityDiversificationAnalytics<T> {
+    let one = T::one();
+    let half = T::from_f64(0.5);
+    let bps = T::from_f64(10_000.0);
+
+    let k_cnt = spec.constituent_count_k.max_val(T::from_f64(2.0));
+    let sig = spec
+        .average_commodity_volatility_sigma
+        .max_val(T::from_f64(0.05));
+    let rho = spec
+        .average_pairwise_correlation_rho
+        .max_val(T::from_f64(-0.10))
+        .min_val(T::from_f64(0.95));
+    let g_roll = spec.average_constituent_roll_yield;
+    let beta_pi = spec.inflation_hedge_beta;
+    let pi_shock = spec.unexpected_inflation_shock_pi;
+
+    let sig2 = sig * sig;
+    let inv_k = one / k_cnt;
+    let var_p = sig2 * (inv_k + (one - inv_k) * rho);
+    let r_div = half * (sig2 - var_p);
+    let inf_comp = beta_pi * pi_shock;
+    let tot_geo = g_roll + r_div + inf_comp;
+
+    GortonRouwenhorstCommodityDiversificationAnalytics {
+        index_portfolio_variance: var_p,
+        rebalancing_diversification_return_bps: bps * r_div,
+        inflation_hedging_return_component_bps: bps * inf_comp,
+        total_expected_geometric_index_return_bps: bps * tot_geo,
+    }
+}
+
+#[cfg(test)]
+mod gorton_rouwenhorst_commodity_rebalancing_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn gorton_rouwenhorst_rebalancing_invariants_and_ad_parity() {
+        let base = GortonRouwenhorstCommodityDiversificationSpec {
+            constituent_count_k: 28.0_f64,
+            average_commodity_volatility_sigma: 0.29_f64,
+            average_pairwise_correlation_rho: 0.16_f64,
+            average_constituent_roll_yield: 0.018_f64,
+            inflation_hedge_beta: 2.35_f64,
+            unexpected_inflation_shock_pi: 0.012_f64,
+        };
+        let r0 = evaluate_gorton_rouwenhorst_commodity_rebalancing_diversification_return(&base);
+        assert!(r0.index_portfolio_variance < 0.29 * 0.29);
+        assert!(r0.rebalancing_diversification_return_bps > 300.0);
+        assert!(r0.total_expected_geometric_index_return_bps > 700.0);
+
+        let x0 = [
+            base.constituent_count_k,
+            base.average_commodity_volatility_sigma,
+            base.average_pairwise_correlation_rho,
+            base.average_constituent_roll_yield,
+            base.inflation_hedge_beta,
+            base.unexpected_inflation_shock_pi,
+        ];
+        let mut xd = [Dual::<6>::from_f64(0.0); 6];
+        for i in 0..6 {
+            xd[i] = Dual::variable(x0[i], i);
+        }
+        let rad = evaluate_gorton_rouwenhorst_commodity_rebalancing_diversification_return(
+            &GortonRouwenhorstCommodityDiversificationSpec {
+                constituent_count_k: xd[0],
+                average_commodity_volatility_sigma: xd[1],
+                average_pairwise_correlation_rho: xd[2],
+                average_constituent_roll_yield: xd[3],
+                inflation_hedge_beta: xd[4],
+                unexpected_inflation_shock_pi: xd[5],
+            },
+        );
+        for i in 0..6 {
+            let h = (x0[i].abs() * 1e-6).max(1e-13);
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let rp = evaluate_gorton_rouwenhorst_commodity_rebalancing_diversification_return(
+                &GortonRouwenhorstCommodityDiversificationSpec {
+                    constituent_count_k: xp[0],
+                    average_commodity_volatility_sigma: xp[1],
+                    average_pairwise_correlation_rho: xp[2],
+                    average_constituent_roll_yield: xp[3],
+                    inflation_hedge_beta: xp[4],
+                    unexpected_inflation_shock_pi: xp[5],
+                },
+            );
+            let rm = evaluate_gorton_rouwenhorst_commodity_rebalancing_diversification_return(
+                &GortonRouwenhorstCommodityDiversificationSpec {
+                    constituent_count_k: xm[0],
+                    average_commodity_volatility_sigma: xm[1],
+                    average_pairwise_correlation_rho: xm[2],
+                    average_constituent_roll_yield: xm[3],
+                    inflation_hedge_beta: xm[4],
+                    unexpected_inflation_shock_pi: xm[5],
+                },
+            );
+            let fd = (rp.total_expected_geometric_index_return_bps
+                - rm.total_expected_geometric_index_return_bps)
+                / (2.0 * h);
+            assert!(rad.total_expected_geometric_index_return_bps.d[i].abs() > 1e-9);
+            assert!((rad.total_expected_geometric_index_return_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

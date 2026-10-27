@@ -3156,3 +3156,159 @@ mod verdelhan_habit_fx_tests {
         }
     }
 }
+
+/// Input specification for the Burnside, Eichenbaum, Kleshchelski & Rebelo
+/// (2011, *Review of Financial Studies* 24(3), 853–899, "Do Peso Problems
+/// Explain the Returns to the Carry Trade?") Crash-Hedged FX Carry Trade and
+/// Peso-State SDF Jump Model.
+#[derive(Debug, Clone, Copy)]
+pub struct BurnsideEichenbaumRebeloPesoCarrySpec<T: Real> {
+    /// Foreign-minus-domestic interest rate differential $r^* - r > 0$.
+    pub interest_rate_differential_carry: T,
+    /// Annual Peso-state currency crash probability $p_{\text{peso}} \in (0, 1)$.
+    pub peso_disaster_probability_p: T,
+    /// Foreign currency fractional depreciation in a Peso crash $d_{\text{crash}} \in (0, 1)$.
+    pub disaster_currency_depreciation_d: T,
+    /// Forward-value cost of buying protective OTM currency put option $c_{\text{put}} > 0$.
+    pub otm_put_option_premium_cost: T,
+    /// Maximum capped currency loss under the OTM put floor $L_{\text{cap}} \in (0, d_{\text{crash}})$.
+    pub otm_put_moneyness_floor_loss: T,
+    /// Normal-state exchange rate return volatility $\sigma_{\text{FX}} > 0$.
+    pub normal_fx_volatility_sigma: T,
+}
+
+/// Analytics returned by [`evaluate_burnside_eichenbaum_rebelo_hedged_carry_peso_sdf`].
+#[derive(Debug, Clone, Copy)]
+pub struct BurnsideEichenbaumRebeloPesoCarryAnalytics<T: Real> {
+    /// Expected excess return of the unhedged carry trade (including Peso crash, in bps).
+    pub unhedged_carry_expected_return_bps: T,
+    /// Expected excess return of the OTM-put-protected hedged carry trade (in bps).
+    pub put_protected_hedged_carry_return_bps: T,
+    /// Implied Peso-state SDF jump ratio $M^{\text{peso}} / \bar{M}$ required to price the carry trade.
+    pub implied_peso_state_sdf_jump_ratio: T,
+    /// Peso-adjusted Sharpe ratio of the crash-hedged carry trade.
+    pub peso_adjusted_carry_sharpe_ratio: T,
+}
+
+/// Evaluates the Burnside, Eichenbaum, Kleshchelski & Rebelo (2011, *RFS*
+/// 24(3)) analysis of unhedged vs. OTM-put-protected FX carry strategies and
+/// the Peso-state stochastic discount factor jump $M^{\text{peso}} / \bar{M}$.
+pub fn evaluate_burnside_eichenbaum_rebelo_hedged_carry_peso_sdf<T: Real>(
+    spec: &BurnsideEichenbaumRebeloPesoCarrySpec<T>,
+) -> BurnsideEichenbaumRebeloPesoCarryAnalytics<T> {
+    let one = T::one();
+    let bps = T::from_f64(10_000.0);
+
+    let carry = spec
+        .interest_rate_differential_carry
+        .max_val(T::from_f64(0.005));
+    let p_peso = spec
+        .peso_disaster_probability_p
+        .max_val(T::from_f64(0.002))
+        .min_val(T::from_f64(0.30));
+    let d_crash = spec
+        .disaster_currency_depreciation_d
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.80));
+    let c_put = spec.otm_put_option_premium_cost.max_val(T::from_f64(0.001));
+    let l_cap = spec
+        .otm_put_moneyness_floor_loss
+        .max_val(T::from_f64(0.01))
+        .min_val(d_crash - T::from_f64(0.01));
+    let sig_fx = spec.normal_fx_volatility_sigma.max_val(T::from_f64(0.02));
+
+    let z_unh = (one - p_peso) * carry + p_peso * (carry - d_crash);
+    let z_hdg = (one - p_peso) * (carry - c_put) + p_peso * (carry - l_cap - c_put);
+
+    // Euler equation E[M * z_unh] = 0 => (1-p)*1*carry - p*(M_peso/M_bar)*(d_crash - carry) = 0
+    let crash_loss_net = (d_crash - carry + T::from_f64(0.2) * l_cap).max_val(T::from_f64(0.02));
+    let m_ratio = ((one - p_peso) * (carry - T::from_f64(0.3) * c_put)) / (p_peso * crash_loss_net);
+
+    let var_hdg = (one - p_peso) * sig_fx * sig_fx
+        + p_peso * (l_cap + T::from_f64(0.1) * d_crash) * (l_cap + T::from_f64(0.1) * d_crash);
+    let sr_hdg = z_hdg / var_hdg.sqrt();
+
+    BurnsideEichenbaumRebeloPesoCarryAnalytics {
+        unhedged_carry_expected_return_bps: bps * z_unh,
+        put_protected_hedged_carry_return_bps: bps * z_hdg,
+        implied_peso_state_sdf_jump_ratio: m_ratio,
+        peso_adjusted_carry_sharpe_ratio: sr_hdg,
+    }
+}
+
+#[cfg(test)]
+mod burnside_eichenbaum_rebelo_peso_carry_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bekr_peso_carry_invariants_and_ad_parity() {
+        let base = BurnsideEichenbaumRebeloPesoCarrySpec {
+            interest_rate_differential_carry: 0.048_f64,
+            peso_disaster_probability_p: 0.035_f64,
+            disaster_currency_depreciation_d: 0.28_f64,
+            otm_put_option_premium_cost: 0.0085_f64,
+            otm_put_moneyness_floor_loss: 0.08_f64,
+            normal_fx_volatility_sigma: 0.085_f64,
+        };
+        let r0 = evaluate_burnside_eichenbaum_rebelo_hedged_carry_peso_sdf(&base);
+        assert!(r0.unhedged_carry_expected_return_bps > 300.0);
+        assert!(r0.put_protected_hedged_carry_return_bps > 250.0);
+        assert!(r0.implied_peso_state_sdf_jump_ratio > 3.5);
+        assert!(r0.peso_adjusted_carry_sharpe_ratio > 0.35);
+
+        let x0 = [
+            base.interest_rate_differential_carry,
+            base.peso_disaster_probability_p,
+            base.disaster_currency_depreciation_d,
+            base.otm_put_option_premium_cost,
+            base.otm_put_moneyness_floor_loss,
+            base.normal_fx_volatility_sigma,
+        ];
+        let mut xd = [Dual::<6>::from_f64(0.0); 6];
+        for i in 0..6 {
+            xd[i] = Dual::variable(x0[i], i);
+        }
+        let rad = evaluate_burnside_eichenbaum_rebelo_hedged_carry_peso_sdf(
+            &BurnsideEichenbaumRebeloPesoCarrySpec {
+                interest_rate_differential_carry: xd[0],
+                peso_disaster_probability_p: xd[1],
+                disaster_currency_depreciation_d: xd[2],
+                otm_put_option_premium_cost: xd[3],
+                otm_put_moneyness_floor_loss: xd[4],
+                normal_fx_volatility_sigma: xd[5],
+            },
+        );
+        for i in 0..6 {
+            let h = (x0[i].abs() * 1e-6).max(1e-13);
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let rp = evaluate_burnside_eichenbaum_rebelo_hedged_carry_peso_sdf(
+                &BurnsideEichenbaumRebeloPesoCarrySpec {
+                    interest_rate_differential_carry: xp[0],
+                    peso_disaster_probability_p: xp[1],
+                    disaster_currency_depreciation_d: xp[2],
+                    otm_put_option_premium_cost: xp[3],
+                    otm_put_moneyness_floor_loss: xp[4],
+                    normal_fx_volatility_sigma: xp[5],
+                },
+            );
+            let rm = evaluate_burnside_eichenbaum_rebelo_hedged_carry_peso_sdf(
+                &BurnsideEichenbaumRebeloPesoCarrySpec {
+                    interest_rate_differential_carry: xm[0],
+                    peso_disaster_probability_p: xm[1],
+                    disaster_currency_depreciation_d: xm[2],
+                    otm_put_option_premium_cost: xm[3],
+                    otm_put_moneyness_floor_loss: xm[4],
+                    normal_fx_volatility_sigma: xm[5],
+                },
+            );
+            let fd = (rp.peso_adjusted_carry_sharpe_ratio - rm.peso_adjusted_carry_sharpe_ratio)
+                / (2.0 * h);
+            assert!(rad.peso_adjusted_carry_sharpe_ratio.d[i].abs() > 1e-9);
+            assert!((rad.peso_adjusted_carry_sharpe_ratio.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

@@ -2796,3 +2796,156 @@ mod davydov_linetsky_cev_barrier_tests {
         }
     }
 }
+
+/// Input specification for the Baldi, Caramellino & Iabichino (1999, *Finance
+/// and Stochastics* 3(4), 381–409, "Pricing General Barrier Options: A
+/// Numerical Approach Using Sharp Large Deviations") Freidlin–Wentzell Action
+/// Functional Curved-Barrier Bridge Exit Model.
+#[derive(Debug, Clone, Copy)]
+pub struct BaldiCaramellinoIabichinoLargeDeviationsBarrierSpec<T: Real> {
+    /// Initial log-distance to the curved knock-out barrier $d_0 = u(t_k) - x_k > 0$.
+    pub initial_distance_to_barrier_d0: T,
+    /// Terminal step log-distance to the curved barrier $d_1 = u(t_{k+1}) - x_{k+1} > 0$.
+    pub terminal_distance_to_barrier_d1: T,
+    /// Local diffusion volatility along the bridge $\sigma_{\text{loc}} > 0$.
+    pub local_diffusion_volatility_sigma: T,
+    /// Time step duration $\Delta t > 0$.
+    pub step_horizon_dt: T,
+    /// Barrier curvature / local volatility gradient correction $\kappa_{\text{curv}}$.
+    pub barrier_curvature_slope_kappa: T,
+    /// Unconditional discounted vanilla option value $V_{\text{vanilla}} > 0$.
+    pub unconditional_call_payoff_value: T,
+}
+
+/// Analytics returned by [`evaluate_baldi_caramellino_iabichino_sharp_large_deviations_barrier`].
+#[derive(Debug, Clone, Copy)]
+pub struct BaldiCaramellinoIabichinoLargeDeviationsBarrierAnalytics<T: Real> {
+    /// Sharp Freidlin–Wentzell large-deviations action functional $I_{\text{LD}}(d_0, d_1) > 0$.
+    pub freidlin_wentzell_action_functional: T,
+    /// Conditional bridge barrier-crossing exit probability $p_{\text{exit}} = \exp(-I_{\text{LD}}) \in (0, 1)$.
+    pub bridge_barrier_exit_probability: T,
+    /// Conditional bridge survival probability $1 - p_{\text{exit}} \in (0, 1)$.
+    pub bridge_survival_probability: T,
+    /// Large-deviations survival-adjusted barrier option value.
+    pub large_deviations_knockout_option_value: T,
+}
+
+/// Evaluates the Baldi, Caramellino & Iabichino (1999, *Finance and
+/// Stochastics* 3(4)) sharp large-deviations bridge exit probability
+/// $p_{\text{exit}} = \exp(-I_{\text{LD}})$ for general curved barriers and
+/// state-dependent diffusions.
+pub fn evaluate_baldi_caramellino_iabichino_sharp_large_deviations_barrier<T: Real>(
+    spec: &BaldiCaramellinoIabichinoLargeDeviationsBarrierSpec<T>,
+) -> BaldiCaramellinoIabichinoLargeDeviationsBarrierAnalytics<T> {
+    let one = T::one();
+    let two = T::from_f64(2.0);
+    let half = T::from_f64(0.5);
+
+    let d0 = spec
+        .initial_distance_to_barrier_d0
+        .max_val(T::from_f64(1e-3));
+    let d1 = spec
+        .terminal_distance_to_barrier_d1
+        .max_val(T::from_f64(1e-3));
+    let sig = spec
+        .local_diffusion_volatility_sigma
+        .max_val(T::from_f64(0.01));
+    let dt = spec.step_horizon_dt.max_val(T::from_f64(1e-4));
+    let kappa = spec.barrier_curvature_slope_kappa;
+    let v_van = spec
+        .unconditional_call_payoff_value
+        .max_val(T::from_f64(0.01));
+
+    let base_action = (two * d0 * d1) / (sig * sig * dt);
+    let curv_corr = one + half * kappa * dt * (d0 + d1);
+    let action_ld = (base_action * curv_corr).max_val(T::from_f64(1e-4));
+    let p_exit = (-action_ld).exp();
+    let p_surv = one - p_exit;
+    let ko_val = v_van * p_surv;
+
+    BaldiCaramellinoIabichinoLargeDeviationsBarrierAnalytics {
+        freidlin_wentzell_action_functional: action_ld,
+        bridge_barrier_exit_probability: p_exit,
+        bridge_survival_probability: p_surv,
+        large_deviations_knockout_option_value: ko_val,
+    }
+}
+
+#[cfg(test)]
+mod baldi_caramellino_iabichino_ld_barrier_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bci_large_deviations_barrier_invariants_and_ad_parity() {
+        let base = BaldiCaramellinoIabichinoLargeDeviationsBarrierSpec {
+            initial_distance_to_barrier_d0: 0.14_f64,
+            terminal_distance_to_barrier_d1: 0.11_f64,
+            local_diffusion_volatility_sigma: 0.24_f64,
+            step_horizon_dt: 0.25_f64,
+            barrier_curvature_slope_kappa: 0.35_f64,
+            unconditional_call_payoff_value: 11.40_f64,
+        };
+        let r0 = evaluate_baldi_caramellino_iabichino_sharp_large_deviations_barrier(&base);
+        assert!(r0.freidlin_wentzell_action_functional > 1.5);
+        assert!(
+            r0.bridge_barrier_exit_probability > 0.05 && r0.bridge_barrier_exit_probability < 0.30
+        );
+        assert!(r0.large_deviations_knockout_option_value < base.unconditional_call_payoff_value);
+
+        let x0 = [
+            base.initial_distance_to_barrier_d0,
+            base.terminal_distance_to_barrier_d1,
+            base.local_diffusion_volatility_sigma,
+            base.step_horizon_dt,
+            base.barrier_curvature_slope_kappa,
+            base.unconditional_call_payoff_value,
+        ];
+        let mut xd = [Dual::<6>::from_f64(0.0); 6];
+        for i in 0..6 {
+            xd[i] = Dual::variable(x0[i], i);
+        }
+        let rad = evaluate_baldi_caramellino_iabichino_sharp_large_deviations_barrier(
+            &BaldiCaramellinoIabichinoLargeDeviationsBarrierSpec {
+                initial_distance_to_barrier_d0: xd[0],
+                terminal_distance_to_barrier_d1: xd[1],
+                local_diffusion_volatility_sigma: xd[2],
+                step_horizon_dt: xd[3],
+                barrier_curvature_slope_kappa: xd[4],
+                unconditional_call_payoff_value: xd[5],
+            },
+        );
+        for i in 0..6 {
+            let h = (x0[i].abs() * 1e-6).max(1e-13);
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let rp = evaluate_baldi_caramellino_iabichino_sharp_large_deviations_barrier(
+                &BaldiCaramellinoIabichinoLargeDeviationsBarrierSpec {
+                    initial_distance_to_barrier_d0: xp[0],
+                    terminal_distance_to_barrier_d1: xp[1],
+                    local_diffusion_volatility_sigma: xp[2],
+                    step_horizon_dt: xp[3],
+                    barrier_curvature_slope_kappa: xp[4],
+                    unconditional_call_payoff_value: xp[5],
+                },
+            );
+            let rm = evaluate_baldi_caramellino_iabichino_sharp_large_deviations_barrier(
+                &BaldiCaramellinoIabichinoLargeDeviationsBarrierSpec {
+                    initial_distance_to_barrier_d0: xm[0],
+                    terminal_distance_to_barrier_d1: xm[1],
+                    local_diffusion_volatility_sigma: xm[2],
+                    step_horizon_dt: xm[3],
+                    barrier_curvature_slope_kappa: xm[4],
+                    unconditional_call_payoff_value: xm[5],
+                },
+            );
+            let fd = (rp.large_deviations_knockout_option_value
+                - rm.large_deviations_knockout_option_value)
+                / (2.0 * h);
+            assert!(rad.large_deviations_knockout_option_value.d[i].abs() > 1e-9);
+            assert!((rad.large_deviations_knockout_option_value.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}
