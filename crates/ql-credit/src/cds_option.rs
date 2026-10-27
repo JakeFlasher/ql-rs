@@ -6207,3 +6207,121 @@ mod hilscher_pollet_wilson_lead_lag_tests {
         );
     }
 }
+
+/// Specification for the Cao, Yu & Zhong (2010) option-implied volatility and
+/// skew CDS spread valuation model (*Journal of Financial Markets* 13(3), 321–343).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaoYuZhongOptionImpliedCdsSpec<S: Real> {
+    /// Option-implied ATM equity volatility $\sigma_{\text{IV}} > 0$.
+    pub option_implied_atm_vol: S,
+    /// Historical realized equity volatility $\sigma_{\text{hist}} > 0$.
+    pub historical_realized_vol: S,
+    /// Option-implied OTM put skew $\text{Skew}_{\text{IV}} = \sigma_{\text{OTM put}} - \sigma_{\text{ATM}}$.
+    pub option_implied_put_skew: S,
+    /// Market leverage ratio $L = D / (D + E) \in (0, 1)$.
+    pub firm_leverage_ratio: S,
+    /// Loss given default $1 - R \in (0, 1)$.
+    pub loss_given_default: S,
+    /// CDS maturity $T > 0$ (years).
+    pub cds_tenor_years: S,
+}
+
+/// Output metrics for the Cao, Yu & Zhong (2010) option-implied volatility CDS model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaoYuZhongOptionImpliedCdsMetrics<S: Real> {
+    /// Baseline structural CDS spread using historical volatility (bps).
+    pub historical_vol_cds_spread_bps: S,
+    /// Incremental CDS spread component from forward-looking implied volatility $\sigma_{\text{IV}} - \sigma_{\text{hist}}$ (bps).
+    pub implied_vol_innovation_premium_bps: S,
+    /// Incremental CDS spread component from jump-to-default put skew (bps).
+    pub implied_skew_jump_premium_bps: S,
+    /// Total option-implied equilibrium CDS spread (bps).
+    pub total_option_implied_cds_spread_bps: S,
+}
+
+/// Evaluates the Cao, Yu & Zhong (2010) option-implied volatility and skew CDS spread model.
+pub fn evaluate_cao_yu_zhong_option_implied_cds_spread<S: Real>(
+    spec: &CaoYuZhongOptionImpliedCdsSpec<S>,
+) -> CaoYuZhongOptionImpliedCdsMetrics<S> {
+    let lev = spec
+        .firm_leverage_ratio
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let t = spec.cds_tenor_years.max_val(S::from_f64(0.25));
+    let sqrt_t = t.sqrt();
+    let lgd = spec.loss_given_default.max_val(S::from_f64(0.05));
+    let bps = S::from_f64(10_000.0);
+
+    let sig_h = spec.historical_realized_vol.max_val(S::from_f64(0.05));
+    let sig_iv = spec.option_implied_atm_vol.max_val(S::from_f64(0.05));
+
+    // Distance to default under historical vs implied asset volatility (sigma_A approx (1 - L) * sigma_E)
+    let dd_hist = -lev.ln() / (sig_h * (S::one() - lev * S::from_f64(0.5)) * sqrt_t);
+    let dd_iv = -lev.ln() / (sig_iv * (S::one() - lev * S::from_f64(0.5)) * sqrt_t);
+
+    let pd_hist = (-dd_hist).norm_cdf();
+    let pd_iv = (-dd_iv).norm_cdf();
+
+    let s_hist = (pd_hist / t) * lgd;
+    let s_iv_base = (pd_iv / t) * lgd;
+    let iv_prem = s_iv_base - s_hist;
+
+    // Put skew captures left-tail jump-to-default intensity
+    let skew_prem = spec.option_implied_put_skew * sig_iv * lev * lgd * S::from_f64(0.45);
+    let total_cds = s_iv_base + skew_prem;
+
+    CaoYuZhongOptionImpliedCdsMetrics {
+        historical_vol_cds_spread_bps: s_hist * bps,
+        implied_vol_innovation_premium_bps: iv_prem * bps,
+        implied_skew_jump_premium_bps: skew_prem * bps,
+        total_option_implied_cds_spread_bps: total_cds * bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_cao_yu_zhong_option_implied_cds_spread_tests {
+    use super::*;
+
+    #[test]
+    fn test_cao_yu_zhong_option_implied_cds_spread_ad_and_invariants() {
+        let spec = CaoYuZhongOptionImpliedCdsSpec {
+            option_implied_atm_vol: 0.34,
+            historical_realized_vol: 0.26,
+            option_implied_put_skew: 0.08,
+            firm_leverage_ratio: 0.48,
+            loss_given_default: 0.60,
+            cds_tenor_years: 5.0,
+        };
+        let m = evaluate_cao_yu_zhong_option_implied_cds_spread(&spec);
+        assert!(m.historical_vol_cds_spread_bps > 10.0);
+        assert!(m.implied_vol_innovation_premium_bps > 10.0);
+        assert!(m.implied_skew_jump_premium_bps > 5.0);
+        assert!(m.total_option_implied_cds_spread_bps > m.historical_vol_cds_spread_bps);
+
+        use ql_ad::Dual;
+        let spec_d = CaoYuZhongOptionImpliedCdsSpec {
+            option_implied_atm_vol: Dual::<6>::variable(0.34, 0),
+            historical_realized_vol: Dual::<6>::variable(0.26, 1),
+            option_implied_put_skew: Dual::<6>::variable(0.08, 2),
+            firm_leverage_ratio: Dual::<6>::variable(0.48, 3),
+            loss_given_default: Dual::<6>::variable(0.60, 4),
+            cds_tenor_years: Dual::<6>::variable(5.0, 5),
+        };
+        let md = evaluate_cao_yu_zhong_option_implied_cds_spread(&spec_d);
+        assert!(
+            (md.total_option_implied_cds_spread_bps.val - m.total_option_implied_cds_spread_bps)
+                .abs()
+                < 1e-12
+        );
+        // Historical volatility affects only the innovation-premium component;
+        // the total spread is otherwise sensitive to each remaining input.
+        assert!(
+            md.total_option_implied_cds_spread_bps
+                .d
+                .iter()
+                .enumerate()
+                .all(|(i, v)| i == 1 || v.abs() > 1e-6)
+        );
+        assert!(md.total_option_implied_cds_spread_bps.d[1].abs() < 1e-12);
+    }
+}

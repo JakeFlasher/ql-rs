@@ -8525,3 +8525,93 @@ mod evaluate_madhavan_smidt_specialist_inventory_quote_revision_tests {
         assert!(md.effective_half_spread.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Specification for the Glosten & Harris (1988) econometric decomposition of the
+/// bid-ask spread into permanent adverse-selection and transitory order-processing
+/// components (*Journal of Financial Economics* 21(1), 123–142).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlostenHarrisSpreadSpec<S: Real> {
+    /// Fixed transitory order-processing half-spread $c_0 > 0$.
+    pub fixed_transitory_cost_c0: S,
+    /// Size-dependent transitory cost slope $c_1 > 0$.
+    pub size_transitory_slope_c1: S,
+    /// Fixed permanent adverse-selection component $z_0 > 0$.
+    pub fixed_adverse_selection_z0: S,
+    /// Size-dependent permanent adverse-selection slope $z_1 > 0$.
+    pub size_adverse_selection_slope_z1: S,
+    /// Trade size $V_t > 0$ (in round lots).
+    pub trade_volume_lots: S,
+}
+
+/// Output metrics for the Glosten & Harris (1988) bid-ask spread decomposition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlostenHarrisSpreadMetrics<S: Real> {
+    /// Transitory half-spread component $C(V_t) = c_0 + c_1 V_t$.
+    pub transitory_half_spread: S,
+    /// Permanent adverse-selection half-spread component $Z(V_t) = z_0 + z_1 V_t$.
+    pub permanent_adverse_selection_half_spread: S,
+    /// Total effective round-trip bid-ask spread $S(V_t) = 2(C(V_t) + Z(V_t))$.
+    pub total_effective_spread: S,
+    /// Adverse-selection share of total bid-ask spread $Z(V_t) / (C(V_t) + Z(V_t))$.
+    pub adverse_selection_spread_share: S,
+}
+
+/// Evaluates the Glosten & Harris (1988) permanent vs transitory bid-ask spread decomposition.
+pub fn evaluate_glosten_harris_asymmetric_spread_decomposition<S: Real>(
+    spec: &GlostenHarrisSpreadSpec<S>,
+) -> GlostenHarrisSpreadMetrics<S> {
+    let v = spec.trade_volume_lots.max_val(S::from_f64(1e-4));
+    let c_trans = spec.fixed_transitory_cost_c0 + spec.size_transitory_slope_c1 * v;
+    let z_perm = spec.fixed_adverse_selection_z0 + spec.size_adverse_selection_slope_z1 * v;
+    let half_tot = (c_trans + z_perm).max_val(S::from_f64(1e-8));
+    let full_spread = half_tot * S::from_f64(2.0);
+    let adv_share = z_perm / half_tot;
+
+    GlostenHarrisSpreadMetrics {
+        transitory_half_spread: c_trans,
+        permanent_adverse_selection_half_spread: z_perm,
+        total_effective_spread: full_spread,
+        adverse_selection_spread_share: adv_share,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_glosten_harris_asymmetric_spread_decomposition_tests {
+    use super::*;
+
+    #[test]
+    fn test_glosten_harris_asymmetric_spread_decomposition_ad_and_invariants() {
+        let spec = GlostenHarrisSpreadSpec {
+            fixed_transitory_cost_c0: 0.035,
+            size_transitory_slope_c1: 0.002,
+            fixed_adverse_selection_z0: 0.015,
+            size_adverse_selection_slope_z1: 0.006,
+            trade_volume_lots: 10.0,
+        };
+        let m = evaluate_glosten_harris_asymmetric_spread_decomposition(&spec);
+        assert!((m.transitory_half_spread - 0.055).abs() < 1e-12);
+        assert!((m.permanent_adverse_selection_half_spread - 0.075).abs() < 1e-12);
+        assert!((m.total_effective_spread - 0.26).abs() < 1e-12);
+        assert!(m.adverse_selection_spread_share > 0.5);
+
+        use ql_ad::Dual;
+        let spec_d = GlostenHarrisSpreadSpec {
+            fixed_transitory_cost_c0: Dual::<5>::variable(0.035, 0),
+            size_transitory_slope_c1: Dual::<5>::variable(0.002, 1),
+            fixed_adverse_selection_z0: Dual::<5>::variable(0.015, 2),
+            size_adverse_selection_slope_z1: Dual::<5>::variable(0.006, 3),
+            trade_volume_lots: Dual::<5>::variable(10.0, 4),
+        };
+        let md = evaluate_glosten_harris_asymmetric_spread_decomposition(&spec_d);
+        assert!(
+            (md.adverse_selection_spread_share.val - m.adverse_selection_spread_share).abs()
+                < 1e-12
+        );
+        assert!(
+            md.adverse_selection_spread_share
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

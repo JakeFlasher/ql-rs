@@ -5284,3 +5284,119 @@ mod farhi_fraiberger_gabaix_fx_crash_tests {
         );
     }
 }
+
+/// Specification for the Campa & Chang (1996) arbitrage-based FX target-zone
+/// credibility and realignment intensity model (*American Economic Review* 86(4), 726–740).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CampaChangTargetZoneSpec<S: Real> {
+    /// Current forward exchange rate $F_0 > 0$.
+    pub forward_exchange_rate: S,
+    /// Upper (weak-currency) target-zone band ceiling $U_{\text{band}} > F_0$.
+    pub upper_band_ceiling: S,
+    /// Observed European call price $C_{\text{mkt}}(K)$ at strike $K \ge U_{\text{band}}$.
+    pub observed_outside_band_call: S,
+    /// Option strike $K \ge U_{\text{band}}$.
+    pub outside_band_strike: S,
+    /// Expected conditional depreciation jump size upon realignment $\Delta S_{\text{realign}} > 0$.
+    pub conditional_realignment_jump: S,
+    /// Domestic risk-free rate $r_d$.
+    pub domestic_rate: S,
+    /// Option maturity $T > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Output metrics for the Campa & Chang (1996) FX target-zone credibility model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CampaChangTargetZoneMetrics<S: Real> {
+    /// Maximum possible forward rate under 100% band credibility.
+    pub credible_band_ceiling: S,
+    /// Model-free minimal realignment intensity bound $p_{\min}^{\text{realign}}$.
+    pub minimal_realignment_probability: S,
+    /// Implied target-zone credibility index $1 - p_{\min}^{\text{realign}} \in (0, 1)$.
+    pub target_zone_credibility_index: S,
+    /// Realignment risk premium embedded in the forward rate (bps).
+    pub realignment_forward_premium_bps: S,
+}
+
+/// Evaluates the Campa & Chang (1996) arbitrage-based FX target-zone credibility bounds.
+pub fn evaluate_campa_chang_target_zone_credibility_option<S: Real>(
+    spec: &CampaChangTargetZoneSpec<S>,
+) -> CampaChangTargetZoneMetrics<S> {
+    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
+    let exp_rt = (spec.domestic_rate * t).exp();
+    let jump = spec.conditional_realignment_jump.max_val(S::from_f64(1e-4));
+
+    // Under Campa & Chang (1996), any call value with strike K >= U_band must arise from realignment:
+    // p_min = e^{r_d T} C(K) / Delta S_realign
+    let p_min = (exp_rt * spec.observed_outside_band_call / jump)
+        .min_val(S::from_f64(0.99))
+        .max_val(S::from_f64(1e-4));
+    let cred_idx = S::one() - p_min;
+
+    let dist_to_ceiling = (spec.upper_band_ceiling - spec.forward_exchange_rate)
+        / spec.upper_band_ceiling.max_val(S::from_f64(1e-4));
+    let strike_depth = (spec.outside_band_strike - spec.upper_band_ceiling)
+        / spec.upper_band_ceiling.max_val(S::from_f64(1e-4));
+
+    let fwd_prem = p_min
+        * (jump / spec.forward_exchange_rate.max_val(S::from_f64(1e-4)))
+        * (S::one() + strike_depth * S::from_f64(0.5) - dist_to_ceiling * S::from_f64(0.25));
+
+    CampaChangTargetZoneMetrics {
+        credible_band_ceiling: spec.upper_band_ceiling,
+        minimal_realignment_probability: p_min,
+        target_zone_credibility_index: cred_idx,
+        realignment_forward_premium_bps: fwd_prem * S::from_f64(10_000.0),
+    }
+}
+
+#[cfg(test)]
+mod evaluate_campa_chang_target_zone_credibility_option_tests {
+    use super::*;
+
+    #[test]
+    fn test_campa_chang_target_zone_credibility_option_ad_and_invariants() {
+        let spec = CampaChangTargetZoneSpec {
+            forward_exchange_rate: 1.12,
+            upper_band_ceiling: 1.15,
+            observed_outside_band_call: 0.018,
+            outside_band_strike: 1.16,
+            conditional_realignment_jump: 0.12,
+            domestic_rate: 0.04,
+            maturity_years: 0.5,
+        };
+        let m = evaluate_campa_chang_target_zone_credibility_option(&spec);
+        assert!((m.credible_band_ceiling - 1.15).abs() < 1e-12);
+        assert!(
+            m.minimal_realignment_probability > 0.10 && m.minimal_realignment_probability < 0.30
+        );
+        assert!(m.target_zone_credibility_index > 0.70);
+        assert!(m.realignment_forward_premium_bps > 100.0);
+
+        use ql_ad::Dual;
+        let spec_d = CampaChangTargetZoneSpec {
+            forward_exchange_rate: Dual::<5>::variable(1.12, 0),
+            upper_band_ceiling: Dual::<5>::variable(1.15, 1),
+            observed_outside_band_call: Dual::<5>::variable(0.018, 2),
+            outside_band_strike: Dual::<5>::variable(1.16, 3),
+            conditional_realignment_jump: Dual::<5>::variable(0.12, 4),
+            domestic_rate: Dual::<5>::from_value(0.04),
+            maturity_years: Dual::<5>::from_value(0.5),
+        };
+        let md = evaluate_campa_chang_target_zone_credibility_option(&spec_d);
+        assert!(
+            (md.realignment_forward_premium_bps.val - m.realignment_forward_premium_bps).abs()
+                < 1e-12
+        );
+        // The jump size cancels between the lower-bound probability and the
+        // premium multiplier, so only the other quoted inputs move this metric.
+        assert!(
+            md.realignment_forward_premium_bps
+                .d
+                .iter()
+                .enumerate()
+                .all(|(i, v)| i == 4 || v.abs() > 1e-6)
+        );
+        assert!(md.realignment_forward_premium_bps.d[4].abs() < 1e-12);
+    }
+}

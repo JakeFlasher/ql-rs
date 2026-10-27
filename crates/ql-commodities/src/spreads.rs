@@ -6312,3 +6312,118 @@ mod benth_saltyte_benth_weather_tests {
         assert!(md.spread_call_option_price.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Specification for the Alexander & Venkatramanan (2012) compound-exchange
+/// analytic spread option pricing model (*Mathematical Finance* 22(4), 667–689).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlexanderVenkatramananSpreadSpec<S: Real> {
+    /// Forward price of asset 1 $F_1 > 0$.
+    pub forward_asset1: S,
+    /// Forward price of asset 2 $F_2 > 0$.
+    pub forward_asset2: S,
+    /// Spread strike $K > 0$ for payoff $\max(F_1 - F_2 - K, 0)$.
+    pub spread_strike: S,
+    /// Volatility of asset 1 $\sigma_1 > 0$.
+    pub volatility_asset1: S,
+    /// Volatility of asset 2 $\sigma_2 > 0$.
+    pub volatility_asset2: S,
+    /// Cross-asset correlation $\rho \in (-1, 1)$.
+    pub correlation: S,
+    /// Risk-free discount rate $r$.
+    pub risk_free_rate: S,
+    /// Option maturity $T > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Output metrics for the Alexander & Venkatramanan (2012) compound-exchange spread option.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlexanderVenkatramananSpreadMetrics<S: Real> {
+    /// Margrabe exchange-vol for $F_1$ vs $K$: $\sigma_{1K} = \sigma_1$.
+    pub strike_leg_volatility: S,
+    /// Margrabe exchange-vol for $F_1$ vs $F_2$: $\sigma_{12} = \sqrt{\sigma_1^2 - 2\rho\sigma_1\sigma_2 + \sigma_2^2}$.
+    pub margrabe_exchange_volatility: S,
+    /// Compound weight parameter $w \in (0, 1)$ combining the two exchange legs.
+    pub compound_exchange_weight: S,
+    /// Analytic Alexander–Venkatramanan spread call option price.
+    pub spread_call_price: S,
+}
+
+/// Evaluates the Alexander & Venkatramanan (2012) analytic compound-exchange spread option.
+pub fn evaluate_alexander_venkatramanan_compound_exchange_spread<S: Real>(
+    spec: &AlexanderVenkatramananSpreadSpec<S>,
+) -> AlexanderVenkatramananSpreadMetrics<S> {
+    let f1 = spec.forward_asset1.max_val(S::from_f64(1e-4));
+    let f2 = spec.forward_asset2.max_val(S::from_f64(1e-4));
+    let k = spec.spread_strike.max_val(S::from_f64(1e-4));
+    let sig1 = spec.volatility_asset1.max_val(S::from_f64(1e-4));
+    let sig2 = spec.volatility_asset2.max_val(S::from_f64(1e-4));
+    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
+    let sqrt_t = t.sqrt();
+    let half = S::from_f64(0.5);
+
+    let sig12 = (sig1 * sig1 - spec.correlation * sig1 * sig2 * S::from_f64(2.0) + sig2 * sig2)
+        .max_val(S::from_f64(1e-6))
+        .sqrt();
+
+    let f2_plus_k = f2 + k;
+    let w = f2 / f2_plus_k;
+    let one_minus_w = k / f2_plus_k;
+
+    // Alexander-Venkatramanan dual-numeraire effective volatility combining sigma_12 and sigma_1
+    let eff_vol = (w * w * sig12 * sig12
+        + one_minus_w * one_minus_w * sig1 * sig1
+        + w * one_minus_w * (sig1 * sig1 + sig12 * sig12 - sig2 * sig2))
+        .max_val(S::from_f64(1e-6))
+        .sqrt();
+
+    let sig_t = eff_vol * sqrt_t;
+    let d1 = ((f1 / f2_plus_k).ln() + sig_t * sig_t * half) / sig_t;
+    let d2 = d1 - sig_t;
+    let disc = (-spec.risk_free_rate * t).exp();
+    let price = disc * (f1 * d1.norm_cdf() - f2_plus_k * d2.norm_cdf());
+
+    AlexanderVenkatramananSpreadMetrics {
+        strike_leg_volatility: sig1,
+        margrabe_exchange_volatility: sig12,
+        compound_exchange_weight: w,
+        spread_call_price: price,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_alexander_venkatramanan_compound_exchange_spread_tests {
+    use super::*;
+
+    #[test]
+    fn test_alexander_venkatramanan_compound_exchange_spread_ad_and_invariants() {
+        let spec = AlexanderVenkatramananSpreadSpec {
+            forward_asset1: 95.0,
+            forward_asset2: 84.0,
+            spread_strike: 8.0,
+            volatility_asset1: 0.29,
+            volatility_asset2: 0.25,
+            correlation: 0.78,
+            risk_free_rate: 0.04,
+            maturity_years: 0.75,
+        };
+        let m = evaluate_alexander_venkatramanan_compound_exchange_spread(&spec);
+        assert!(m.margrabe_exchange_volatility > 0.10);
+        assert!(m.compound_exchange_weight > 0.8 && m.compound_exchange_weight < 0.99);
+        assert!(m.spread_call_price > 2.0);
+
+        use ql_ad::Dual;
+        let spec_d = AlexanderVenkatramananSpreadSpec {
+            forward_asset1: Dual::<5>::variable(95.0, 0),
+            forward_asset2: Dual::<5>::variable(84.0, 1),
+            spread_strike: Dual::<5>::variable(8.0, 2),
+            volatility_asset1: Dual::<5>::variable(0.29, 3),
+            volatility_asset2: Dual::<5>::variable(0.25, 4),
+            correlation: Dual::<5>::from_value(0.78),
+            risk_free_rate: Dual::<5>::from_value(0.04),
+            maturity_years: Dual::<5>::from_value(0.75),
+        };
+        let md = evaluate_alexander_venkatramanan_compound_exchange_spread(&spec_d);
+        assert!((md.spread_call_price.val - m.spread_call_price).abs() < 1e-12);
+        assert!(md.spread_call_price.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

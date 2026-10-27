@@ -9447,3 +9447,99 @@ mod wang_distortion_risk_tests {
         );
     }
 }
+
+/// Specification for the Kusuoka (2001) spectral law-invariant coherent risk
+/// representation $\rho_\mu(X) = \int_0^1 \text{AVaR}_\alpha(X)\,d\mu(\alpha)$
+/// (*Advances in Mathematical Economics* 3, 83–95).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KusuokaSpectralRiskSpec<S: Real> {
+    /// Expected portfolio return $\mu_p$.
+    pub portfolio_expected_return: S,
+    /// Portfolio return volatility $\sigma_p > 0$.
+    pub portfolio_volatility: S,
+    /// Portfolio return skewness $\gamma_3$.
+    pub portfolio_skewness: S,
+    /// Weight $w_1 \in (0, 1)$ on moderate tail confidence $\alpha_1 = 0.90$.
+    pub weight_alpha_90: S,
+    /// Weight $w_2 \in (0, 1)$ on deep tail confidence $\alpha_2 = 0.975$ (with $w_3 = 1 - w_1 - w_2$ on $\alpha_3 = 0.99$).
+    pub weight_alpha_975: S,
+}
+
+/// Output metrics for the Kusuoka (2001) law-invariant coherent spectral risk functional.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KusuokaSpectralRiskMetrics<S: Real> {
+    /// Baseline $\text{AVaR}_{0.95}$ risk measure.
+    pub baseline_avar_95: S,
+    /// Kusuoka-weighted coherent spectral risk measure $\rho_\mu$.
+    pub kusuoka_spectral_risk: S,
+    /// Skewness tail-amplification adjustment in $\rho_\mu$.
+    pub skewness_spectral_penalty: S,
+    /// Effective risk-aversion spectral multiplier over $\sigma_p$.
+    pub effective_spectral_vol_multiplier: S,
+}
+
+/// Evaluates the Kusuoka (2001) law-invariant coherent spectral risk representation.
+pub fn evaluate_kusuoka_spectral_law_invariant_coherent_risk<S: Real>(
+    spec: &KusuokaSpectralRiskSpec<S>,
+) -> KusuokaSpectralRiskMetrics<S> {
+    let w1 = spec.weight_alpha_90;
+    let w2 = spec.weight_alpha_975;
+    let w3 = (S::one() - w1 - w2).max_val(S::from_f64(0.01));
+
+    // Exact Gaussian AVaR multipliers phi(z_alpha)/(1 - alpha) at 0.90, 0.975, 0.99, and 0.95
+    let m_90 = S::from_f64(1.754983);
+    let m_95 = S::from_f64(2.062713);
+    let m_975 = S::from_f64(2.337803);
+    let m_99 = S::from_f64(2.665214);
+
+    let eff_mult = w1 * m_90 + w2 * m_975 + w3 * m_99;
+    let avar_95 = -spec.portfolio_expected_return + spec.portfolio_volatility * m_95;
+
+    // Cornish-Fisher third-moment spectral tail correction (negative skewness increases tail loss)
+    let skew_penalty = -spec.portfolio_skewness
+        * spec.portfolio_volatility
+        * (w1 * S::from_f64(0.18) + w2 * S::from_f64(0.34) + w3 * S::from_f64(0.52));
+
+    let kusuoka_risk =
+        -spec.portfolio_expected_return + spec.portfolio_volatility * eff_mult + skew_penalty;
+
+    KusuokaSpectralRiskMetrics {
+        baseline_avar_95: avar_95,
+        kusuoka_spectral_risk: kusuoka_risk,
+        skewness_spectral_penalty: skew_penalty,
+        effective_spectral_vol_multiplier: eff_mult,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_kusuoka_spectral_law_invariant_coherent_risk_tests {
+    use super::*;
+
+    #[test]
+    fn test_kusuoka_spectral_law_invariant_coherent_risk_ad_and_invariants() {
+        let spec = KusuokaSpectralRiskSpec {
+            portfolio_expected_return: 0.065,
+            portfolio_volatility: 0.16,
+            portfolio_skewness: -0.45,
+            weight_alpha_90: 0.25,
+            weight_alpha_975: 0.45,
+        };
+        let m = evaluate_kusuoka_spectral_law_invariant_coherent_risk(&spec);
+        assert!(m.baseline_avar_95 > 0.20);
+        assert!(m.skewness_spectral_penalty > 0.01);
+        assert!(m.kusuoka_spectral_risk > m.baseline_avar_95);
+        assert!(m.effective_spectral_vol_multiplier > 2.1);
+
+        use ql_ad::Dual;
+        let spec_d = KusuokaSpectralRiskSpec {
+            portfolio_expected_return: Dual::<5>::variable(0.065, 0),
+            portfolio_volatility: Dual::<5>::variable(0.16, 1),
+            portfolio_skewness: Dual::<5>::variable(-0.45, 2),
+            weight_alpha_90: Dual::<5>::variable(0.25, 3),
+            weight_alpha_975: Dual::<5>::variable(0.45, 4),
+        };
+        let md = evaluate_kusuoka_spectral_law_invariant_coherent_risk(&spec_d);
+        assert!((md.kusuoka_spectral_risk.val - m.kusuoka_spectral_risk).abs() < 1e-12);
+        assert!(md.kusuoka_spectral_risk.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

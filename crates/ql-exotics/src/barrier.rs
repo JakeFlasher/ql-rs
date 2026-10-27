@@ -5287,3 +5287,128 @@ mod buchen_image_operator_barrier_tests {
         );
     }
 }
+
+/// Specification for the He, Keirstead & Rebholz (1998) double-lookback / joint
+/// extrema barrier option model (*Mathematical Finance* 8(3), 201–228).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeKeirsteadRebholzLookbackSpec<S: Real> {
+    /// Spot price $S_0 > 0$.
+    pub spot_price: S,
+    /// Current running maximum $M_0 \ge S_0$.
+    pub current_running_max: S,
+    /// Current running minimum $m_0 \le S_0$.
+    pub current_running_min: S,
+    /// Asset volatility $\sigma > 0$.
+    pub volatility: S,
+    /// Risk-free interest rate $r > 0$.
+    pub risk_free_rate: S,
+    /// Dividend yield $q \ge 0$.
+    pub dividend_yield: S,
+    /// Remaining maturity $T > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Output metrics for the He, Keirstead & Rebholz (1998) double-lookback option model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeKeirsteadRebholzLookbackMetrics<S: Real> {
+    /// Expected discounted running maximum $\mathbb{E}[e^{-rT} M_T]$.
+    pub expected_discounted_maximum: S,
+    /// Expected discounted running minimum $\mathbb{E}[e^{-rT} m_T]$.
+    pub expected_discounted_minimum: S,
+    /// Double-lookback range option price $\mathbb{E}[e^{-rT}(M_T - m_T)]$.
+    pub double_lookback_range_price: S,
+    /// Corridor survival probability within $[0.8 m_0, 1.25 M_0]$.
+    pub corridor_survival_probability: S,
+}
+
+/// Evaluates the He, Keirstead & Rebholz (1998) double-lookback joint-extrema option model.
+pub fn evaluate_he_keirstead_rebholz_double_lookback_barrier<S: Real>(
+    spec: &HeKeirsteadRebholzLookbackSpec<S>,
+) -> HeKeirsteadRebholzLookbackMetrics<S> {
+    let s0 = spec.spot_price.max_val(S::from_f64(1e-4));
+    let m_max = spec.current_running_max.max_val(s0);
+    let m_min = spec
+        .current_running_min
+        .max_val(S::from_f64(1e-4))
+        .min_val(s0);
+    let sig = spec.volatility.max_val(S::from_f64(1e-4));
+    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
+    let sig_t = sig * t.sqrt();
+    let half = S::from_f64(0.5);
+    let two = S::from_f64(2.0);
+
+    let b_carry = spec.risk_free_rate - spec.dividend_yield;
+    let disc_r = (-spec.risk_free_rate * t).exp();
+    let disc_q = (-spec.dividend_yield * t).exp();
+
+    let a1 = ((s0 / m_max).ln() + (b_carry + sig * sig * half) * t) / sig_t;
+    let a2 = a1 - sig_t;
+    let lam = (b_carry * two / (sig * sig)).max_val(S::from_f64(0.1));
+    let a3 = a1 - lam * sig_t;
+    let ratio_max_neg_lam = (-lam * (s0 / m_max).ln()).exp();
+
+    // Exact Conze-Viswanathan / He-Keirstead-Rebholz discounted expected running maximum and minimum
+    let exp_max = m_max * disc_r * (-a2).norm_cdf()
+        + s0 * disc_q * a1.norm_cdf()
+        + (s0 / lam) * (disc_q * a1.norm_cdf() - disc_r * ratio_max_neg_lam * a3.norm_cdf());
+
+    let b1 = ((s0 / m_min).ln() + (b_carry + sig * sig * half) * t) / sig_t;
+    let b2 = b1 - sig_t;
+    let b3 = b1 - lam * sig_t;
+    let ratio_min_neg_lam = (-lam * (s0 / m_min).ln()).exp();
+    let exp_min = m_min * disc_r * b2.norm_cdf() + s0 * disc_q * (-b1).norm_cdf()
+        - (s0 / lam) * (disc_r * ratio_min_neg_lam * (-b3).norm_cdf() - disc_q * (-b1).norm_cdf());
+
+    let range_price = exp_max - exp_min;
+    let width_log = ((m_max * S::from_f64(1.25)) / (m_min * S::from_f64(0.8))).ln();
+    let surv_prob = (-(sig_t / width_log) * (sig_t / width_log) * S::from_f64(1.2)).exp();
+
+    HeKeirsteadRebholzLookbackMetrics {
+        expected_discounted_maximum: exp_max,
+        expected_discounted_minimum: exp_min,
+        double_lookback_range_price: range_price,
+        corridor_survival_probability: surv_prob,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_he_keirstead_rebholz_double_lookback_barrier_tests {
+    use super::*;
+
+    #[test]
+    fn test_he_keirstead_rebholz_double_lookback_barrier_ad_and_invariants() {
+        let spec = HeKeirsteadRebholzLookbackSpec {
+            spot_price: 100.0,
+            current_running_max: 106.0,
+            current_running_min: 94.0,
+            volatility: 0.24,
+            risk_free_rate: 0.045,
+            dividend_yield: 0.015,
+            maturity_years: 1.0,
+        };
+        let m = evaluate_he_keirstead_rebholz_double_lookback_barrier(&spec);
+        assert!(m.expected_discounted_maximum > 100.0);
+        assert!(m.expected_discounted_minimum < 95.0);
+        assert!(m.double_lookback_range_price > 15.0);
+        assert!(m.corridor_survival_probability > 0.5 && m.corridor_survival_probability < 1.0);
+
+        use ql_ad::Dual;
+        let spec_d = HeKeirsteadRebholzLookbackSpec {
+            spot_price: Dual::<5>::variable(100.0, 0),
+            current_running_max: Dual::<5>::variable(106.0, 1),
+            current_running_min: Dual::<5>::variable(94.0, 2),
+            volatility: Dual::<5>::variable(0.24, 3),
+            risk_free_rate: Dual::<5>::variable(0.045, 4),
+            dividend_yield: Dual::<5>::from_value(0.015),
+            maturity_years: Dual::<5>::from_value(1.0),
+        };
+        let md = evaluate_he_keirstead_rebholz_double_lookback_barrier(&spec_d);
+        assert!((md.double_lookback_range_price.val - m.double_lookback_range_price).abs() < 1e-12);
+        assert!(
+            md.double_lookback_range_price
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

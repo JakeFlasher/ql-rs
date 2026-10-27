@@ -5565,3 +5565,118 @@ mod orphanides_wei_macro_learning_tests {
         assert!(md.fitted_bond_yield_bps.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Specification for the Smith & Taylor (2009) affine policy-rule term structure model
+/// (*Journal of Monetary Economics* 56(7), 907–917).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SmithTaylorPolicyRuleYieldSpec<S: Real> {
+    /// Current inflation rate $\pi_t$.
+    pub current_inflation: S,
+    /// Current output gap $y_t$.
+    pub current_output_gap: S,
+    /// Central bank Taylor-rule inflation response $\gamma_\pi > 1$.
+    pub policy_inflation_response: S,
+    /// Central bank Taylor-rule output gap response $\gamma_y > 0$.
+    pub policy_output_response: S,
+    /// IS/Phillips sensitivity of macro persistence to policy aggressiveness $\alpha_{\text{macro}} > 0$.
+    pub macro_transmission_sensitivity: S,
+    /// Baseline autonomous inflation persistence $\rho_0 \in (0, 1)$.
+    pub baseline_inflation_persistence: S,
+    /// Market price of inflation risk $\lambda_\pi$.
+    pub inflation_risk_price: S,
+    /// Inflation shock volatility $\sigma_\pi > 0$.
+    pub inflation_shock_vol: S,
+    /// Bond maturity $\tau > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Output metrics for the Smith & Taylor (2009) policy-rule term structure model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SmithTaylorPolicyRuleYieldMetrics<S: Real> {
+    /// Endogenous closed-loop inflation decay rate $\kappa_\pi(\gamma_\pi)$ under the policy rule.
+    pub endogenous_inflation_decay_rate: S,
+    /// Long-horizon inflation response slope $\delta_\pi(\tau) = \partial y(\tau)/\partial \pi_t$.
+    pub yield_inflation_slope_loading: S,
+    /// Long-horizon output-gap response slope $\delta_y(\tau) = \partial y(\tau)/\partial y_t$.
+    pub yield_output_gap_slope_loading: S,
+    /// Model-implied zero-coupon bond yield $y(\tau)$ (bps).
+    pub policy_rule_bond_yield_bps: S,
+}
+
+/// Evaluates the Smith & Taylor (2009) term structure of monetary policy rules.
+pub fn evaluate_smith_taylor_policy_rule_term_structure<S: Real>(
+    spec: &SmithTaylorPolicyRuleYieldSpec<S>,
+) -> SmithTaylorPolicyRuleYieldMetrics<S> {
+    let tau = spec.maturity_years.max_val(S::from_f64(1e-4));
+    // More aggressive Taylor rule (higher gamma_pi - 1) increases endogenous mean reversion kappa_pi
+    let base_kappa = (S::one() - spec.baseline_inflation_persistence).max_val(S::from_f64(0.05));
+    let policy_excess = spec.policy_inflation_response - S::one();
+    let smooth_excess = (policy_excess
+        + (policy_excess * policy_excess + S::from_f64(0.01)).sqrt())
+        * S::from_f64(0.5);
+    let kappa_pi = base_kappa + spec.macro_transmission_sensitivity * smooth_excess;
+
+    let k_tau = (kappa_pi * tau).max_val(S::from_f64(1e-6));
+    let b_pi = (S::one() - (-k_tau).exp()) / k_tau;
+
+    let delta_pi = spec.policy_inflation_response * b_pi
+        + spec.inflation_risk_price * spec.inflation_shock_vol * b_pi * tau * S::from_f64(0.5);
+    let delta_y = spec.policy_output_response * b_pi;
+
+    let r_neutral = S::from_f64(0.02);
+    let yield_level =
+        r_neutral + delta_pi * spec.current_inflation + delta_y * spec.current_output_gap;
+
+    SmithTaylorPolicyRuleYieldMetrics {
+        endogenous_inflation_decay_rate: kappa_pi,
+        yield_inflation_slope_loading: delta_pi,
+        yield_output_gap_slope_loading: delta_y,
+        policy_rule_bond_yield_bps: yield_level * S::from_f64(10_000.0),
+    }
+}
+
+#[cfg(test)]
+mod evaluate_smith_taylor_policy_rule_term_structure_tests {
+    use super::*;
+
+    #[test]
+    fn test_smith_taylor_policy_rule_term_structure_ad_and_invariants() {
+        let spec = SmithTaylorPolicyRuleYieldSpec {
+            current_inflation: 0.028,
+            current_output_gap: 0.008,
+            policy_inflation_response: 1.65,
+            policy_output_response: 0.55,
+            macro_transmission_sensitivity: 0.35,
+            baseline_inflation_persistence: 0.82,
+            inflation_risk_price: 1.40,
+            inflation_shock_vol: 0.014,
+            maturity_years: 5.0,
+        };
+        let m = evaluate_smith_taylor_policy_rule_term_structure(&spec);
+        assert!(m.endogenous_inflation_decay_rate > 0.18);
+        assert!(m.yield_inflation_slope_loading > 0.3);
+        assert!(m.yield_output_gap_slope_loading > 0.1);
+        assert!(m.policy_rule_bond_yield_bps > 250.0);
+
+        use ql_ad::Dual;
+        let spec_d = SmithTaylorPolicyRuleYieldSpec {
+            current_inflation: Dual::<5>::variable(0.028, 0),
+            current_output_gap: Dual::<5>::variable(0.008, 1),
+            policy_inflation_response: Dual::<5>::variable(1.65, 2),
+            policy_output_response: Dual::<5>::variable(0.55, 3),
+            macro_transmission_sensitivity: Dual::<5>::from_value(0.35),
+            baseline_inflation_persistence: Dual::<5>::from_value(0.82),
+            inflation_risk_price: Dual::<5>::variable(1.40, 4),
+            inflation_shock_vol: Dual::<5>::from_value(0.014),
+            maturity_years: Dual::<5>::from_value(5.0),
+        };
+        let md = evaluate_smith_taylor_policy_rule_term_structure(&spec_d);
+        assert!((md.policy_rule_bond_yield_bps.val - m.policy_rule_bond_yield_bps).abs() < 1e-12);
+        assert!(
+            md.policy_rule_bond_yield_bps
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

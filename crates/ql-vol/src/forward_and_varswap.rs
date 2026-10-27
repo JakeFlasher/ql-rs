@@ -5987,3 +5987,106 @@ mod kozhan_neuberger_schneider_skew_tests {
         );
     }
 }
+
+/// Specification for the Little & Pant (2001) discrete cash-dividend jump
+/// variance swap valuation model (*Journal of Computational Finance* 5(1), 81–101).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LittlePantDiscreteDivVarswapSpec<S: Real> {
+    /// Spot price $S_0 > 0$.
+    pub spot_price: S,
+    /// Diffusive volatility $\sigma_0 > 0$ of the ex-dividend stock process.
+    pub diffusive_volatility: S,
+    /// Cash dividend amount $D_{\text{cash}} > 0$ paid at ex-dividend date $t_d \in (0, T)$.
+    pub discrete_cash_dividend: S,
+    /// Ex-dividend date $t_d \in (0, T)$ (years).
+    pub ex_dividend_time: S,
+    /// Risk-free interest rate $r$.
+    pub risk_free_rate: S,
+    /// Variance swap maturity $T > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Output metrics for the Little & Pant (2001) discrete-dividend variance swap model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LittlePantDiscreteDivVarswapMetrics<S: Real> {
+    /// Continuous-yield baseline annualized variance $K_{\text{var}}^{\text{cont}}$.
+    pub continuous_yield_variance: S,
+    /// Discrete cash-dividend jump contribution to annualized realized variance (var pts).
+    pub discrete_dividend_jump_variance_pts: S,
+    /// Total Little–Pant fair variance swap strike $K_{\text{var}}^{\text{LP}}$.
+    pub total_fair_variance_strike: S,
+    /// Fair variance swap volatility strike $\sqrt{K_{\text{var}}^{\text{LP}}}$ (%).
+    pub fair_volatility_strike_pct: S,
+}
+
+/// Evaluates the Little & Pant (2001) discrete cash-dividend variance swap jump correction.
+pub fn evaluate_little_pant_discrete_dividend_varswap_pde<S: Real>(
+    spec: &LittlePantDiscreteDivVarswapSpec<S>,
+) -> LittlePantDiscreteDivVarswapMetrics<S> {
+    let s0 = spec.spot_price.max_val(S::from_f64(1.0));
+    let sig = spec.diffusive_volatility.max_val(S::from_f64(1e-4));
+    let t_mat = spec.maturity_years.max_val(S::from_f64(1e-4));
+    let t_div = spec
+        .ex_dividend_time
+        .max_val(S::from_f64(1e-4))
+        .min_val(t_mat);
+
+    let cont_var = sig * sig;
+
+    // Expected stock price just prior to ex-dividend date t_d: F(t_d) = S_0 * exp(r * t_d)
+    let fwd_td = s0 * (spec.risk_free_rate * t_div).exp();
+    let div_ratio = (spec.discrete_cash_dividend / fwd_td).min_val(S::from_f64(0.5));
+    let log_drop = (S::one() - div_ratio).ln();
+
+    // Second-order Gauss-Hermite expansion of E[(ln(1 - D / S_{t_d^-}))^2] / T
+    let var_td = sig * sig * t_div;
+    let jump_var = (log_drop * log_drop / t_mat) * (S::one() + var_td * S::from_f64(1.5));
+    let total_var = cont_var + jump_var;
+
+    LittlePantDiscreteDivVarswapMetrics {
+        continuous_yield_variance: cont_var,
+        discrete_dividend_jump_variance_pts: jump_var * S::from_f64(10_000.0),
+        total_fair_variance_strike: total_var,
+        fair_volatility_strike_pct: total_var.sqrt() * S::from_f64(100.0),
+    }
+}
+
+#[cfg(test)]
+mod evaluate_little_pant_discrete_dividend_varswap_pde_tests {
+    use super::*;
+
+    #[test]
+    fn test_little_pant_discrete_dividend_varswap_pde_ad_and_invariants() {
+        let spec = LittlePantDiscreteDivVarswapSpec {
+            spot_price: 100.0,
+            diffusive_volatility: 0.20,
+            discrete_cash_dividend: 3.5,
+            ex_dividend_time: 0.25,
+            risk_free_rate: 0.04,
+            maturity_years: 0.5,
+        };
+        let m = evaluate_little_pant_discrete_dividend_varswap_pde(&spec);
+        assert!((m.continuous_yield_variance - 0.04).abs() < 1e-12);
+        assert!(m.discrete_dividend_jump_variance_pts > 10.0);
+        assert!(m.total_fair_variance_strike > m.continuous_yield_variance);
+        assert!(m.fair_volatility_strike_pct > 20.0);
+
+        use ql_ad::Dual;
+        let spec_d = LittlePantDiscreteDivVarswapSpec {
+            spot_price: Dual::<5>::variable(100.0, 0),
+            diffusive_volatility: Dual::<5>::variable(0.20, 1),
+            discrete_cash_dividend: Dual::<5>::variable(3.5, 2),
+            ex_dividend_time: Dual::<5>::variable(0.25, 3),
+            risk_free_rate: Dual::<5>::variable(0.04, 4),
+            maturity_years: Dual::<5>::from_value(0.5),
+        };
+        let md = evaluate_little_pant_discrete_dividend_varswap_pde(&spec_d);
+        assert!((md.fair_volatility_strike_pct.val - m.fair_volatility_strike_pct).abs() < 1e-12);
+        assert!(
+            md.fair_volatility_strike_pct
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

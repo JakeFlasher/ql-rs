@@ -3555,6 +3555,7 @@ pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
         benchmark_schwarz_mind_the_gap_liquidity_credit_spread_chakraborty_yilmaz_adverse_selection_convertible_frey_backhaus_interacting_intensity_cdo_de_marco_hillairet_jacquier_atom_zero_smile_castagna_asymmetric_funding_liquidity_value_baker_financialization_commodity_futures_cenedese_della_corte_wang_dealer_leverage_cip_milevsky_salisbury_gmwb_withdrawal_guarantee_koijen_rodriguez_sbuelz_momentum_mean_reversion_allocation_parlour_queue_depth_limit_order_game_patton_imperfect_proxy_robust_volatility_loss_koijen_lustig_van_nieuwerburgh_bond_stock_cyclical_sdf(scale),
         benchmark_chun_survey_monetary_policy_term_structure_sarkar_callable_bond_refunding_probability_siriwardane_dealer_capital_cds_spread_demeterfi_derman_kamal_zou_varswap_strike_grid_brigo_buescu_morini_closeout_convention_cva_shimko_convenience_yield_spread_option_lettau_maggiori_weber_downside_risk_fx_carry_kwok_wu_yu_external_barrier_option_pflug_romisch_wasserstein_robust_risk_huberman_stanzl_no_price_manipulation_impact_meddahi_eigenfunction_realized_volatility_noise_van_binsbergen_brandt_koijen_short_dividend_strip_sdf(scale),
         benchmark_dubecq_monfort_renne_roussellet_quadratic_interbank_basis_mcconnell_schwartz_lyon_convertible_note_graziano_rogers_markov_cdo_tranche_figueroa_lopez_olafsson_short_time_levy_smile_bichuch_capponi_sturm_arbitrage_free_xva_band_miltersen_schwartz_convenience_futures_option_bahaj_reis_central_bank_swap_line_cip_ceiling_ballotta_participating_cliquet_surplus_option_shanken_errors_in_variables_beta_pricing_madhavan_smidt_specialist_inventory_quote_revision_kinnebrock_podolskij_bipower_clt_variance_santos_veronesi_labor_income_share_sdf(scale),
+        benchmark_smith_taylor_policy_rule_term_structure_narayanan_lim_zero_coupon_call_provision_cao_yu_zhong_option_implied_cds_spread_little_pant_discrete_dividend_varswap_pde_pykhtin_zhu_mpor_threshold_exposure_cva_alexander_venkatramanan_compound_exchange_spread_campa_chang_target_zone_credibility_option_he_keirstead_rebholz_double_lookback_barrier_kusuoka_spectral_law_invariant_coherent_risk_glosten_harris_asymmetric_spread_decomposition_jacod_podolskij_vetter_noisy_quadratic_variation_veronesi_bayesian_regime_learning_sdf(scale),
     ]
 }
 
@@ -23355,6 +23356,212 @@ pub fn benchmark_dubecq_monfort_renne_roussellet_quadratic_interbank_basis_mccon
     run_comparison(
         "119_dubecq_monfort_renne_roussellet_quadratic_interbank_basis_mcconnell_schwartz_lyon_convertible_note_graziano_rogers_markov_cdo_tranche_figueroa_lopez_olafsson_short_time_levy_smile_bichuch_capponi_sturm_arbitrage_free_xva_band_miltersen_schwartz_convenience_futures_option_bahaj_reis_central_bank_swap_line_cip_ceiling_ballotta_participating_cliquet_surplus_option_shanken_errors_in_variables_beta_pricing_madhavan_smidt_specialist_inventory_quote_revision_kinnebrock_podolskij_bipower_clt_variance_santos_veronesi_labor_income_share_sdf",
         "DMRR-Quadratic-Interbank-Basis / McConnell-Schwartz-LYON / Graziano-Rogers-Markov-CDO / FLO-Short-Time-Levy-Smile / BCS-Arbitrage-Free-XVA-Band / Miltersen-Schwartz-Futures-Option / Bahaj-Reis-Swap-Line-CIP / Ballotta-Participating-Cliquet / Shanken-EIV-Beta-Pricing / Madhavan-Smidt-Inventory-Quote / KP-Bipower-CLT-Variance / Santos-Veronesi-Labor-Share-SDF AD",
+        cfg,
+        1e-5,
+        baseline,
+        sota,
+    )
+}
+
+/// Suite 120 workload evaluating all 12 domain models over generic `T: Real`.
+#[inline]
+pub fn suite120_workloads<T: Real>(x: [T; 4]) -> T {
+    let x0 = x[0];
+    let x1 = x[1];
+    let x2 = x[2];
+    let x3 = x[3];
+
+    let st = ql_curves::evaluate_smith_taylor_policy_rule_term_structure(
+        &ql_curves::SmithTaylorPolicyRuleYieldSpec {
+            current_inflation: T::from_f64(0.028) + T::from_f64(0.002) * x0,
+            current_output_gap: T::from_f64(0.008) + T::from_f64(0.001) * x1,
+            policy_inflation_response: T::from_f64(1.65) + T::from_f64(0.05) * x2,
+            policy_output_response: T::from_f64(0.55) + T::from_f64(0.03) * x3,
+            macro_transmission_sensitivity: T::from_f64(0.35),
+            baseline_inflation_persistence: T::from_f64(0.82),
+            inflation_risk_price: T::from_f64(1.40) + T::from_f64(0.05) * x0,
+            inflation_shock_vol: T::from_f64(0.014),
+            maturity_years: T::from_f64(5.0),
+        },
+    );
+
+    let nl = ql_fixed_income::evaluate_narayanan_lim_zero_coupon_call_provision(
+        &ql_fixed_income::NarayananLimZeroCallableSpec {
+            firm_asset_value: T::from_f64(145.0) + T::from_f64(4.0) * x1,
+            bond_face_value: T::from_f64(100.0),
+            call_redemption_price: T::from_f64(82.0) + T::from_f64(2.0) * x2,
+            asset_volatility: T::from_f64(0.26) + T::from_f64(0.015) * x3,
+            risk_free_rate: T::from_f64(0.045) + T::from_f64(0.002) * x0,
+            rate_volatility: T::from_f64(0.018),
+            agency_growth_benefit: T::from_f64(0.08) + T::from_f64(0.005) * x1,
+            call_horizon_years: T::from_f64(3.0),
+            maturity_years: T::from_f64(8.0),
+        },
+    );
+
+    let cyz = ql_credit::evaluate_cao_yu_zhong_option_implied_cds_spread(
+        &ql_credit::CaoYuZhongOptionImpliedCdsSpec {
+            option_implied_atm_vol: T::from_f64(0.34) + T::from_f64(0.02) * x2,
+            historical_realized_vol: T::from_f64(0.26) + T::from_f64(0.01) * x3,
+            option_implied_put_skew: T::from_f64(0.08) + T::from_f64(0.005) * x0,
+            firm_leverage_ratio: T::from_f64(0.48) + T::from_f64(0.02) * x1,
+            loss_given_default: T::from_f64(0.60) + T::from_f64(0.02) * x2,
+            cds_tenor_years: T::from_f64(5.0),
+        },
+    );
+
+    let lp = ql_vol::evaluate_little_pant_discrete_dividend_varswap_pde(
+        &ql_vol::LittlePantDiscreteDivVarswapSpec {
+            spot_price: T::from_f64(100.0) + T::from_f64(3.0) * x3,
+            diffusive_volatility: T::from_f64(0.20) + T::from_f64(0.015) * x0,
+            discrete_cash_dividend: T::from_f64(3.5) + T::from_f64(0.2) * x1,
+            ex_dividend_time: T::from_f64(0.25),
+            risk_free_rate: T::from_f64(0.04) + T::from_f64(0.002) * x2,
+            maturity_years: T::from_f64(0.5),
+        },
+    );
+
+    let pz =
+        ql_xva::evaluate_pykhtin_zhu_mpor_threshold_exposure_cva(&ql_xva::PykhtinZhuMporCvaSpec {
+            portfolio_volatility: T::from_f64(0.12) + T::from_f64(0.01) * x0,
+            collateral_threshold: T::from_f64(0.015) + T::from_f64(0.001) * x1,
+            minimum_transfer_amount: T::from_f64(0.003) + T::from_f64(0.0002) * x2,
+            margin_period_of_risk_years: T::from_f64(0.04) + T::from_f64(0.002) * x3,
+            counterparty_hazard_rate: T::from_f64(0.025) + T::from_f64(0.002) * x0,
+            loss_given_default: T::from_f64(0.60),
+            maturity_years: T::from_f64(5.0),
+        });
+
+    let av = ql_commodities::evaluate_alexander_venkatramanan_compound_exchange_spread(
+        &ql_commodities::AlexanderVenkatramananSpreadSpec {
+            forward_asset1: T::from_f64(95.0) + T::from_f64(3.0) * x1,
+            forward_asset2: T::from_f64(84.0) + T::from_f64(2.0) * x2,
+            spread_strike: T::from_f64(8.0) + T::from_f64(0.4) * x3,
+            volatility_asset1: T::from_f64(0.29) + T::from_f64(0.015) * x0,
+            volatility_asset2: T::from_f64(0.25) + T::from_f64(0.012) * x1,
+            correlation: T::from_f64(0.78),
+            risk_free_rate: T::from_f64(0.04),
+            maturity_years: T::from_f64(0.75),
+        },
+    );
+
+    let cc = ql_fx::evaluate_campa_chang_target_zone_credibility_option(
+        &ql_fx::CampaChangTargetZoneSpec {
+            forward_exchange_rate: T::from_f64(1.12) + T::from_f64(0.005) * x2,
+            upper_band_ceiling: T::from_f64(1.15) + T::from_f64(0.005) * x3,
+            observed_outside_band_call: T::from_f64(0.018) + T::from_f64(0.001) * x0,
+            outside_band_strike: T::from_f64(1.16) + T::from_f64(0.005) * x1,
+            conditional_realignment_jump: T::from_f64(0.12) + T::from_f64(0.008) * x2,
+            domestic_rate: T::from_f64(0.04),
+            maturity_years: T::from_f64(0.5),
+        },
+    );
+
+    let hkr = ql_exotics::evaluate_he_keirstead_rebholz_double_lookback_barrier(
+        &ql_exotics::HeKeirsteadRebholzLookbackSpec {
+            spot_price: T::from_f64(100.0) + T::from_f64(2.0) * x3,
+            current_running_max: T::from_f64(106.0) + T::from_f64(2.5) * x0,
+            current_running_min: T::from_f64(94.0) - T::from_f64(2.0) * x1,
+            volatility: T::from_f64(0.24) + T::from_f64(0.015) * x2,
+            risk_free_rate: T::from_f64(0.045) + T::from_f64(0.002) * x3,
+            dividend_yield: T::from_f64(0.015),
+            maturity_years: T::from_f64(1.0),
+        },
+    );
+
+    let kus = ql_portfolio::evaluate_kusuoka_spectral_law_invariant_coherent_risk(
+        &ql_portfolio::KusuokaSpectralRiskSpec {
+            portfolio_expected_return: T::from_f64(0.065) + T::from_f64(0.004) * x0,
+            portfolio_volatility: T::from_f64(0.16) + T::from_f64(0.012) * x1,
+            portfolio_skewness: T::from_f64(-0.45) - T::from_f64(0.04) * x2,
+            weight_alpha_90: T::from_f64(0.25) + T::from_f64(0.02) * x3,
+            weight_alpha_975: T::from_f64(0.45) + T::from_f64(0.02) * x0,
+        },
+    );
+
+    let gh = ql_portfolio::evaluate_glosten_harris_asymmetric_spread_decomposition(
+        &ql_portfolio::GlostenHarrisSpreadSpec {
+            fixed_transitory_cost_c0: T::from_f64(0.035) + T::from_f64(0.002) * x1,
+            size_transitory_slope_c1: T::from_f64(0.002) + T::from_f64(0.0002) * x2,
+            fixed_adverse_selection_z0: T::from_f64(0.015) + T::from_f64(0.001) * x3,
+            size_adverse_selection_slope_z1: T::from_f64(0.006) + T::from_f64(0.0005) * x0,
+            trade_volume_lots: T::from_f64(10.0) + T::from_f64(0.8) * x1,
+        },
+    );
+
+    let jpv = ql_dml::evaluate_jacod_podolskij_vetter_noisy_quadratic_variation(
+        &ql_dml::JacodPodolskijVetterQvSpec {
+            volatility_level: T::from_f64(0.20) + T::from_f64(0.015) * x2,
+            noise_std_omega: T::from_f64(0.015) + T::from_f64(0.001) * x3,
+            preaveraging_window_theta: T::from_f64(0.45) + T::from_f64(0.03) * x0,
+            sample_size_n: T::from_f64(4000.0) + T::from_f64(100.0) * x1,
+        },
+    );
+
+    let ver = ql_models::evaluate_veronesi_bayesian_regime_learning_sdf(
+        &ql_models::VeronesiBayesianLearningSdfConfig {
+            high_growth_posterior_prob: T::from_f64(0.78) + T::from_f64(0.02) * x2,
+            high_state_growth_rate: T::from_f64(0.045) + T::from_f64(0.003) * x3,
+            low_state_growth_rate: T::from_f64(-0.010),
+            dividend_signal_volatility: T::from_f64(0.035) + T::from_f64(0.002) * x0,
+            regime_switching_intensity: T::from_f64(0.20) + T::from_f64(0.01) * x1,
+            investor_risk_aversion: T::from_f64(4.5) + T::from_f64(0.3) * x2,
+        },
+    );
+
+    T::from_f64(0.05) * st.policy_rule_bond_yield_bps
+        + T::from_f64(0.15) * nl.callable_zero_bond_value
+        + T::from_f64(0.04) * cyz.total_option_implied_cds_spread_bps
+        + T::from_f64(0.30) * lp.fair_volatility_strike_pct
+        + T::from_f64(0.15) * pz.collateralized_cva_bps
+        + T::from_f64(0.50) * av.spread_call_price
+        + T::from_f64(0.04) * cc.realignment_forward_premium_bps
+        + T::from_f64(0.25) * hkr.double_lookback_range_price
+        + T::from_f64(6.00) * kus.kusuoka_spectral_risk
+        + T::from_f64(8.00) * gh.total_effective_spread
+        + T::from_f64(25.0) * jpv.finite_sample_standard_error
+        + T::from_f64(0.03) * ver.learning_induced_equity_premium_bps
+}
+
+/// Benchmark runner for Suite 120.
+pub fn benchmark_smith_taylor_policy_rule_term_structure_narayanan_lim_zero_coupon_call_provision_cao_yu_zhong_option_implied_cds_spread_little_pant_discrete_dividend_varswap_pde_pykhtin_zhu_mpor_threshold_exposure_cva_alexander_venkatramanan_compound_exchange_spread_campa_chang_target_zone_credibility_option_he_keirstead_rebholz_double_lookback_barrier_kusuoka_spectral_law_invariant_coherent_risk_glosten_harris_asymmetric_spread_decomposition_jacod_podolskij_vetter_noisy_quadratic_variation_veronesi_bayesian_regime_learning_sdf(
+    scale: usize,
+) -> ComparisonRow {
+    let cfg = config(scale);
+    let x0 = [0.5_f64, 0.4_f64, 0.3_f64, 0.6_f64];
+    let h = 1e-5_f64;
+
+    let baseline = move || {
+        let mut z = suite120_workloads(std::hint::black_box(x0));
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            z += (suite120_workloads(std::hint::black_box(xp))
+                - suite120_workloads(std::hint::black_box(xm)))
+                / (2.0 * h);
+        }
+        for _ in 0..20 {
+            std::hint::black_box(suite120_workloads(std::hint::black_box(x0)));
+        }
+        z
+    };
+
+    let sota = move || {
+        let xd: [Dual<4>; 4] = [
+            Dual::variable(x0[0], 0),
+            Dual::variable(x0[1], 1),
+            Dual::variable(x0[2], 2),
+            Dual::variable(x0[3], 3),
+        ];
+        let out = suite120_workloads(xd);
+        out.val + out.d.iter().sum::<f64>()
+    };
+
+    run_comparison(
+        "120_smith_taylor_policy_rule_term_structure_narayanan_lim_zero_coupon_call_provision_cao_yu_zhong_option_implied_cds_spread_little_pant_discrete_dividend_varswap_pde_pykhtin_zhu_mpor_threshold_exposure_cva_alexander_venkatramanan_compound_exchange_spread_campa_chang_target_zone_credibility_option_he_keirstead_rebholz_double_lookback_barrier_kusuoka_spectral_law_invariant_coherent_risk_glosten_harris_asymmetric_spread_decomposition_jacod_podolskij_vetter_noisy_quadratic_variation_veronesi_bayesian_regime_learning_sdf",
+        "Smith-Taylor-Policy-Rule-Yield / Narayanan-Lim-Zero-Callable / Cao-Yu-Zhong-Implied-Vol-CDS / Little-Pant-Discrete-Div-Varswap / Pykhtin-Zhu-MPOR-Threshold-CVA / Alexander-Venkatramanan-Spread / Campa-Chang-Target-Zone-Option / He-Keirstead-Rebholz-Lookback / Kusuoka-Spectral-Coherent-Risk / Glosten-Harris-Spread-Decomp / JPV-Noisy-Quadratic-Variation / Veronesi-Bayesian-Learning-SDF AD",
         cfg,
         1e-5,
         baseline,

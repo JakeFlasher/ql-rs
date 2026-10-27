@@ -10074,3 +10074,107 @@ mod evaluate_kinnebrock_podolskij_bipower_clt_variance_tests {
         );
     }
 }
+
+/// Specification for the Jacod, Podolskij & Vetter (2010) pre-averaging
+/// quadratic variation estimator under market microstructure noise
+/// (*Annals of Applied Probability* 20(4), 1478–1509).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JacodPodolskijVetterQvSpec<S: Real> {
+    /// Spot / integrated volatility level $\sigma > 0$.
+    pub volatility_level: S,
+    /// Microstructure noise standard deviation $\omega > 0$.
+    pub noise_std_omega: S,
+    /// Pre-averaging window tuning parameter $\theta \in (0.1, 2.0)$ where $k_n = \theta \sqrt{n}$.
+    pub preaveraging_window_theta: S,
+    /// Sample size $n > 100$.
+    pub sample_size_n: S,
+}
+
+/// Output metrics for the Jacod, Podolskij & Vetter (2010) pre-averaged quadratic variation model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JacodPodolskijVetterQvMetrics<S: Real> {
+    /// Asymptotic variance at rate $n^{1/4}$ for the pre-averaged QV estimator.
+    pub preaveraged_asymptotic_variance: S,
+    /// Asymptotic-variance-minimizing pre-averaging window ratio $\theta^* \propto \omega / \sigma$.
+    pub optimal_window_theta: S,
+    /// Finite-sample bias correction $\frac{1}{\theta^2 \psi_2} \hat{\omega}^2$.
+    pub noise_bias_correction: S,
+    /// Asymptotic standard error of the pre-averaged estimator at rate $n^{-1/8}$.
+    pub finite_sample_standard_error: S,
+}
+
+/// Evaluates the Jacod, Podolskij & Vetter (2010) noisy quadratic variation pre-averaging metrics.
+pub fn evaluate_jacod_podolskij_vetter_noisy_quadratic_variation<S: Real>(
+    spec: &JacodPodolskijVetterQvSpec<S>,
+) -> JacodPodolskijVetterQvMetrics<S> {
+    let sig = spec.volatility_level.max_val(S::from_f64(1e-4));
+    let omega = spec.noise_std_omega.max_val(S::from_f64(1e-6));
+    let theta = spec.preaveraging_window_theta.max_val(S::from_f64(0.05));
+    let n = spec.sample_size_n.max_val(S::from_f64(10.0));
+
+    let sig2 = sig * sig;
+    let sig4 = sig2 * sig2;
+    let omega2 = omega * omega;
+    let omega4 = omega2 * omega2;
+
+    // For tent kernel g(x) = min(x, 1-x): psi_1 = 1, psi_2 = 1/12, Phi_11 = 1/6, Phi_12 = 1/96, Phi_22 = 151/80640
+    // Asymptotic variance Gamma(theta) = 4 / psi_2^2 * [theta * Phi_22 * sigma^4 + Phi_12 * sigma^2 * omega^2 / theta + Phi_11 * omega^4 / theta^3]
+    let c_sig4 = S::from_f64(4.0 * 144.0 * (151.0 / 80640.0)); // ~ 1.07857
+    let c_cross = S::from_f64(4.0 * 144.0 * (1.0 / 96.0)); // = 6.0
+    let c_noise = S::from_f64(4.0 * 144.0 * (1.0 / 6.0)); // = 96.0
+
+    let asymp_var = theta * c_sig4 * sig4
+        + (c_cross * sig2 * omega2) / theta
+        + (c_noise * omega4) / (theta * theta * theta);
+
+    // Optimal theta minimizes theta * c_sig4 * sig4 + c_noise * omega4 / theta^3 => theta^4 = 3 * c_noise / c_sig4 * (omega / sig)^4
+    let theta_opt = S::from_f64((3.0 * 96.0 / 1.0785714_f64).powf(0.25)) * (omega / sig);
+    let bias_corr = S::from_f64(12.0) * omega2 / (theta * theta);
+    let n_quarter = n.sqrt().sqrt();
+    let se = (asymp_var / n_quarter).sqrt();
+
+    JacodPodolskijVetterQvMetrics {
+        preaveraged_asymptotic_variance: asymp_var,
+        optimal_window_theta: theta_opt,
+        noise_bias_correction: bias_corr,
+        finite_sample_standard_error: se,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_jacod_podolskij_vetter_noisy_quadratic_variation_tests {
+    use super::*;
+
+    #[test]
+    fn test_jacod_podolskij_vetter_noisy_quadratic_variation_ad_and_invariants() {
+        let spec = JacodPodolskijVetterQvSpec {
+            volatility_level: 0.20,
+            noise_std_omega: 0.015,
+            preaveraging_window_theta: 0.45,
+            sample_size_n: 4000.0,
+        };
+        let m = evaluate_jacod_podolskij_vetter_noisy_quadratic_variation(&spec);
+        assert!(m.preaveraged_asymptotic_variance > 0.0);
+        assert!(m.optimal_window_theta > 0.1);
+        assert!(m.noise_bias_correction > 0.001);
+        assert!(m.finite_sample_standard_error > 0.0);
+
+        use ql_ad::Dual;
+        let spec_d = JacodPodolskijVetterQvSpec {
+            volatility_level: Dual::<4>::variable(0.20, 0),
+            noise_std_omega: Dual::<4>::variable(0.015, 1),
+            preaveraging_window_theta: Dual::<4>::variable(0.45, 2),
+            sample_size_n: Dual::<4>::variable(4000.0, 3),
+        };
+        let md = evaluate_jacod_podolskij_vetter_noisy_quadratic_variation(&spec_d);
+        assert!(
+            (md.finite_sample_standard_error.val - m.finite_sample_standard_error).abs() < 1e-12
+        );
+        assert!(
+            md.finite_sample_standard_error
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-10)
+        );
+    }
+}

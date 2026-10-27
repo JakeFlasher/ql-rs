@@ -10602,3 +10602,103 @@ mod evaluate_bichuch_capponi_sturm_arbitrage_free_xva_band_tests {
         assert!(md.seller_ask_xva_bps.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Specification for the Pykhtin & Zhu (2007) margin period of risk (`MPOR`),
+/// threshold $H_{\text{th}}$, and minimum transfer amount (`MTA`) collateralized CVA model
+/// (*GARP Risk Review*, July/August 2007, 16–22).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PykhtinZhuMporCvaSpec<S: Real> {
+    /// Uncollateralized portfolio volatility $\sigma_P > 0$.
+    pub portfolio_volatility: S,
+    /// CSA unsecured threshold $H_{\text{th}} \ge 0$.
+    pub collateral_threshold: S,
+    /// Minimum transfer amount $\text{MTA} \ge 0$.
+    pub minimum_transfer_amount: S,
+    /// Margin period of risk $\Delta t_{\text{mpor}} > 0$ (years, e.g. 10 days $\approx 0.04$).
+    pub margin_period_of_risk_years: S,
+    /// Counterparty hazard rate $\lambda_C > 0$.
+    pub counterparty_hazard_rate: S,
+    /// Loss given default $1 - R_C \in (0, 1)$.
+    pub loss_given_default: S,
+    /// Trade maturity $T > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Output metrics for the Pykhtin & Zhu (2007) MPOR collateralized exposure and CVA model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PykhtinZhuMporCvaMetrics<S: Real> {
+    /// Uncollateralized expected positive exposure $\text{EPE}_{\text{uncoll}}$.
+    pub uncollateralized_epe: S,
+    /// MPOR slippage standard deviation $\sigma_{\text{mpor}} = \sigma_P \sqrt{\Delta t_{\text{mpor}}}$.
+    pub mpor_exposure_volatility: S,
+    /// Collateralized expected positive exposure $\text{EPE}_{\text{CSA}}$ with threshold + MTA + MPOR.
+    pub collateralized_mpor_epe: S,
+    /// Collateralized unilateral CVA charge (bps).
+    pub collateralized_cva_bps: S,
+}
+
+/// Evaluates the Pykhtin & Zhu (2007) MPOR, threshold, and MTA collateralized EPE and CVA.
+pub fn evaluate_pykhtin_zhu_mpor_threshold_exposure_cva<S: Real>(
+    spec: &PykhtinZhuMporCvaSpec<S>,
+) -> PykhtinZhuMporCvaMetrics<S> {
+    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
+    let mpor = spec.margin_period_of_risk_years.max_val(S::from_f64(1e-5));
+    let sig_p = spec.portfolio_volatility.max_val(S::from_f64(1e-4));
+    let inv_sqrt_2pi = S::from_f64(1.0 / (2.0 * std::f64::consts::PI).sqrt());
+
+    let uncoll_epe = sig_p * t.sqrt() * inv_sqrt_2pi * S::from_f64(0.6666667);
+    let sig_mpor = sig_p * mpor.sqrt();
+
+    let eff_cap = spec.collateral_threshold + spec.minimum_transfer_amount * S::from_f64(0.5);
+    // Smooth transition between uncollateralized cap and MPOR residual exposure
+    let cap_ratio = eff_cap / uncoll_epe.max_val(S::from_f64(1e-4));
+    let capped_exposure = uncoll_epe * (S::one() - (-cap_ratio).exp());
+    let coll_epe = capped_exposure + sig_mpor * inv_sqrt_2pi;
+
+    let surv_dur = (S::one() - (-spec.counterparty_hazard_rate * t).exp())
+        / spec.counterparty_hazard_rate.max_val(S::from_f64(1e-5));
+    let cva = spec.loss_given_default * spec.counterparty_hazard_rate * surv_dur * coll_epe;
+
+    PykhtinZhuMporCvaMetrics {
+        uncollateralized_epe: uncoll_epe,
+        mpor_exposure_volatility: sig_mpor,
+        collateralized_mpor_epe: coll_epe,
+        collateralized_cva_bps: cva * S::from_f64(10_000.0),
+    }
+}
+
+#[cfg(test)]
+mod evaluate_pykhtin_zhu_mpor_threshold_exposure_cva_tests {
+    use super::*;
+
+    #[test]
+    fn test_pykhtin_zhu_mpor_threshold_exposure_cva_ad_and_invariants() {
+        let spec = PykhtinZhuMporCvaSpec {
+            portfolio_volatility: 0.12,
+            collateral_threshold: 0.015,
+            minimum_transfer_amount: 0.003,
+            margin_period_of_risk_years: 0.04,
+            counterparty_hazard_rate: 0.025,
+            loss_given_default: 0.60,
+            maturity_years: 5.0,
+        };
+        let m = evaluate_pykhtin_zhu_mpor_threshold_exposure_cva(&spec);
+        assert!(m.uncollateralized_epe > m.collateralized_mpor_epe);
+        assert!(m.mpor_exposure_volatility > 0.01);
+        assert!(m.collateralized_cva_bps > 5.0);
+
+        use ql_ad::Dual;
+        let spec_d = PykhtinZhuMporCvaSpec {
+            portfolio_volatility: Dual::<5>::variable(0.12, 0),
+            collateral_threshold: Dual::<5>::variable(0.015, 1),
+            minimum_transfer_amount: Dual::<5>::variable(0.003, 2),
+            margin_period_of_risk_years: Dual::<5>::variable(0.04, 3),
+            counterparty_hazard_rate: Dual::<5>::variable(0.025, 4),
+            loss_given_default: Dual::<5>::from_value(0.60),
+            maturity_years: Dual::<5>::from_value(5.0),
+        };
+        let md = evaluate_pykhtin_zhu_mpor_threshold_exposure_cva(&spec_d);
+        assert!((md.collateralized_cva_bps.val - m.collateralized_cva_bps).abs() < 1e-12);
+        assert!(md.collateralized_cva_bps.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

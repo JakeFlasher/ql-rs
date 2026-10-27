@@ -10307,3 +10307,108 @@ mod evaluate_santos_veronesi_labor_income_share_sdf_tests {
         );
     }
 }
+
+/// Configuration for the Veronesi (1999) Bayesian dividend-growth regime learning
+/// asset pricing model (*Review of Financial Studies* 12(5), 975–1007).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VeronesiBayesianLearningSdfConfig<S: Real> {
+    /// Posterior probability $\pi_t \in (0, 1)$ of the high-growth economic state.
+    pub high_growth_posterior_prob: S,
+    /// Dividend drift in the high-growth state $\theta_H$.
+    pub high_state_growth_rate: S,
+    /// Dividend drift in the low-growth state $\theta_L < \theta_H$.
+    pub low_state_growth_rate: S,
+    /// Dividend signal volatility $\sigma_D > 0$.
+    pub dividend_signal_volatility: S,
+    /// Markov regime switching rate $\lambda_{\text{switch}} > 0$.
+    pub regime_switching_intensity: S,
+    /// Investor CARA/CRRA risk aversion $\gamma > 0$.
+    pub investor_risk_aversion: S,
+}
+
+/// Report for the Veronesi (1999) Bayesian regime-learning equilibrium SDF model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VeronesiBayesianLearningSdfReport<S: Real> {
+    /// Filtered expected dividend growth $\hat{\mu}_t = \pi_t \theta_H + (1 - \pi_t)\theta_L$.
+    pub filtered_expected_growth: S,
+    /// Bayesian state uncertainty $\pi_t (1 - \pi_t) (\theta_H - \theta_L) / \sigma_D$.
+    pub posterior_belief_volatility: S,
+    /// Overreaction sensitivity of stock returns to bad news in good times.
+    pub bad_news_in_good_times_amplification: S,
+    /// Equilibrium conditional equity risk premium (bps).
+    pub learning_induced_equity_premium_bps: S,
+}
+
+/// Evaluates the Veronesi (1999) Bayesian regime-learning overreaction SDF model.
+pub fn evaluate_veronesi_bayesian_regime_learning_sdf<S: Real>(
+    cfg: &VeronesiBayesianLearningSdfConfig<S>,
+) -> VeronesiBayesianLearningSdfReport<S> {
+    let pi = cfg
+        .high_growth_posterior_prob
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+    let sig_d = cfg.dividend_signal_volatility.max_val(S::from_f64(1e-4));
+    let delta_theta =
+        (cfg.high_state_growth_rate - cfg.low_state_growth_rate).max_val(S::from_f64(1e-4));
+
+    let exp_growth = pi * cfg.high_state_growth_rate + (S::one() - pi) * cfg.low_state_growth_rate;
+    let belief_vol = pi * (S::one() - pi) * (delta_theta / sig_d);
+
+    let disc_denom =
+        (cfg.regime_switching_intensity + S::from_f64(0.05)).max_val(S::from_f64(1e-4));
+    let learning_amp = S::one() + (cfg.investor_risk_aversion * delta_theta * pi) / disc_denom;
+
+    let eq_vol = sig_d * learning_amp + belief_vol * S::from_f64(0.5);
+    let erp = cfg.investor_risk_aversion * sig_d * eq_vol;
+
+    VeronesiBayesianLearningSdfReport {
+        filtered_expected_growth: exp_growth,
+        posterior_belief_volatility: belief_vol,
+        bad_news_in_good_times_amplification: learning_amp,
+        learning_induced_equity_premium_bps: erp * S::from_f64(10_000.0),
+    }
+}
+
+#[cfg(test)]
+mod evaluate_veronesi_bayesian_regime_learning_sdf_tests {
+    use super::*;
+
+    #[test]
+    fn test_veronesi_bayesian_regime_learning_sdf_ad_and_invariants() {
+        let cfg = VeronesiBayesianLearningSdfConfig {
+            high_growth_posterior_prob: 0.78,
+            high_state_growth_rate: 0.045,
+            low_state_growth_rate: -0.010,
+            dividend_signal_volatility: 0.035,
+            regime_switching_intensity: 0.20,
+            investor_risk_aversion: 4.5,
+        };
+        let r = evaluate_veronesi_bayesian_regime_learning_sdf(&cfg);
+        assert!(r.filtered_expected_growth > 0.02);
+        assert!(r.posterior_belief_volatility > 0.1);
+        assert!(r.bad_news_in_good_times_amplification > 1.2);
+        assert!(r.learning_induced_equity_premium_bps > 100.0);
+
+        use ql_ad::Dual;
+        let cfg_d = VeronesiBayesianLearningSdfConfig {
+            high_growth_posterior_prob: Dual::<5>::variable(0.78, 0),
+            high_state_growth_rate: Dual::<5>::variable(0.045, 1),
+            low_state_growth_rate: Dual::<5>::from_value(-0.010),
+            dividend_signal_volatility: Dual::<5>::variable(0.035, 2),
+            regime_switching_intensity: Dual::<5>::variable(0.20, 3),
+            investor_risk_aversion: Dual::<5>::variable(4.5, 4),
+        };
+        let rd = evaluate_veronesi_bayesian_regime_learning_sdf(&cfg_d);
+        assert!(
+            (rd.learning_induced_equity_premium_bps.val - r.learning_induced_equity_premium_bps)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            rd.learning_induced_equity_premium_bps
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

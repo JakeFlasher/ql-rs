@@ -5216,3 +5216,131 @@ mod mauer_lewellen_tax_timing_tests {
         );
     }
 }
+
+/// Specification for the Narayanan & Lim (1989) corporate zero-coupon callable bond
+/// model under tax-timing and underinvestment agency incentives (*JFQA* 24(1), 91–103).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NarayananLimZeroCallableSpec<S: Real> {
+    /// Current firm asset value $V_0 > 0$.
+    pub firm_asset_value: S,
+    /// Zero-coupon face value $F > 0$ at maturity $T$.
+    pub bond_face_value: S,
+    /// Contractual call price $K_{\text{call}} < F$ at call date $T_c$.
+    pub call_redemption_price: S,
+    /// Firm asset volatility $\sigma_V > 0$.
+    pub asset_volatility: S,
+    /// Risk-free interest rate $r > 0$.
+    pub risk_free_rate: S,
+    /// Interest rate volatility $\sigma_r > 0$.
+    pub rate_volatility: S,
+    /// Growth option / agency underinvestment recovery benefit $\alpha_{\text{agency}} \ge 0$.
+    pub agency_growth_benefit: S,
+    /// Call protection horizon $T_c > 0$ (years).
+    pub call_horizon_years: S,
+    /// Bond maturity $T > T_c$ (years).
+    pub maturity_years: S,
+}
+
+/// Output metrics for the Narayanan & Lim (1989) zero-coupon callable corporate bond model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NarayananLimZeroCallableMetrics<S: Real> {
+    /// Default-risky non-callable zero-coupon bond value $B_{\text{NC}}$.
+    pub noncallable_zero_bond_value: S,
+    /// Embedded issuer call option value $C_{\text{call}}$.
+    pub embedded_call_option_value: S,
+    /// Agency underinvestment mitigation value gain from the call feature.
+    pub agency_mitigation_surplus: S,
+    /// Equilibrium callable zero-coupon corporate bond value $B_{\text{callable}}$.
+    pub callable_zero_bond_value: S,
+}
+
+/// Evaluates the Narayanan & Lim (1989) zero-coupon corporate bond call provision model.
+pub fn evaluate_narayanan_lim_zero_coupon_call_provision<S: Real>(
+    spec: &NarayananLimZeroCallableSpec<S>,
+) -> NarayananLimZeroCallableMetrics<S> {
+    let v0 = spec.firm_asset_value.max_val(S::from_f64(1e-4));
+    let f_par = spec.bond_face_value.max_val(S::from_f64(1e-4));
+    let k_call = spec.call_redemption_price.max_val(S::from_f64(1e-4));
+    let t_mat = spec.maturity_years.max_val(S::from_f64(0.5));
+    let t_call = spec
+        .call_horizon_years
+        .max_val(S::from_f64(0.1))
+        .min_val(t_mat);
+    let sig_v = spec.asset_volatility.max_val(S::from_f64(1e-4));
+    let half = S::from_f64(0.5);
+
+    let sig_vt = sig_v * t_mat.sqrt();
+    let d1_def =
+        ((v0 / f_par).ln() + (spec.risk_free_rate + sig_v * sig_v * half) * t_mat) / sig_vt;
+    let d2_def = d1_def - sig_vt;
+    let disc_t = (-spec.risk_free_rate * t_mat).exp();
+
+    // Merton default-risky zero-coupon bond: F e^{-rT} - Put(V_0, F, T)
+    let default_put = f_par * disc_t * (-d2_def).norm_cdf() - v0 * (-d1_def).norm_cdf();
+    let noncallable_val = f_par * disc_t - default_put;
+
+    // Forward bond value at T_c and composite bond-rate volatility over [0, T_c]
+    let dt_rem = (t_mat - t_call).max_val(S::from_f64(0.1));
+    let comp_vol = (sig_v * sig_v * S::from_f64(0.25)
+        + spec.rate_volatility * spec.rate_volatility * dt_rem * dt_rem)
+        .sqrt()
+        .max_val(S::from_f64(1e-4));
+    let sig_c = comp_vol * t_call.sqrt();
+    let disc_c = (-spec.risk_free_rate * t_call).exp();
+    let k_disc = k_call * disc_c;
+
+    let d1_c = ((noncallable_val / k_disc).ln() + sig_c * sig_c * half) / sig_c;
+    let d2_c = d1_c - sig_c;
+    let call_opt = noncallable_val * d1_c.norm_cdf() - k_disc * d2_c.norm_cdf();
+
+    let agency_surplus = spec.agency_growth_benefit * v0 * d1_c.norm_cdf() * S::from_f64(0.15);
+    let callable_val = noncallable_val - call_opt + agency_surplus * S::from_f64(0.25);
+
+    NarayananLimZeroCallableMetrics {
+        noncallable_zero_bond_value: noncallable_val,
+        embedded_call_option_value: call_opt,
+        agency_mitigation_surplus: agency_surplus,
+        callable_zero_bond_value: callable_val,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_narayanan_lim_zero_coupon_call_provision_tests {
+    use super::*;
+
+    #[test]
+    fn test_narayanan_lim_zero_coupon_call_provision_ad_and_invariants() {
+        let spec = NarayananLimZeroCallableSpec {
+            firm_asset_value: 145.0,
+            bond_face_value: 100.0,
+            call_redemption_price: 82.0,
+            asset_volatility: 0.26,
+            risk_free_rate: 0.045,
+            rate_volatility: 0.018,
+            agency_growth_benefit: 0.08,
+            call_horizon_years: 3.0,
+            maturity_years: 8.0,
+        };
+        let m = evaluate_narayanan_lim_zero_coupon_call_provision(&spec);
+        assert!(m.noncallable_zero_bond_value > 50.0);
+        assert!(m.embedded_call_option_value > 0.5);
+        assert!(m.agency_mitigation_surplus > 0.1);
+        assert!(m.callable_zero_bond_value < m.noncallable_zero_bond_value);
+
+        use ql_ad::Dual;
+        let spec_d = NarayananLimZeroCallableSpec {
+            firm_asset_value: Dual::<5>::variable(145.0, 0),
+            bond_face_value: Dual::<5>::from_value(100.0),
+            call_redemption_price: Dual::<5>::variable(82.0, 1),
+            asset_volatility: Dual::<5>::variable(0.26, 2),
+            risk_free_rate: Dual::<5>::variable(0.045, 3),
+            rate_volatility: Dual::<5>::from_value(0.018),
+            agency_growth_benefit: Dual::<5>::variable(0.08, 4),
+            call_horizon_years: Dual::<5>::from_value(3.0),
+            maturity_years: Dual::<5>::from_value(8.0),
+        };
+        let md = evaluate_narayanan_lim_zero_coupon_call_provision(&spec_d);
+        assert!((md.callable_zero_bond_value.val - m.callable_zero_bond_value).abs() < 1e-12);
+        assert!(md.callable_zero_bond_value.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}
