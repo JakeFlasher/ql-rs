@@ -3529,6 +3529,7 @@ pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
         benchmark_bekaert_cho_moreno_new_keynesian_yield_stanton_heterogeneous_mbs_burnout_friewald_jankowitsch_subrahmanyam_bond_illiquidity_santa_clara_yan_jump_intensity_rp_duffie_scheicher_vuillemey_ccp_collateral_pindyck_inventory_convenience_yield_engel_fx_level_risk_premium_reversal_peskir_maximum_process_lookback_pastor_stambaugh_model_mispricing_follmer_knispel_coherent_entropic_risk_ait_sahalia_xiu_high_frequency_pca_garleanu_panageas_yu_displacement_sdf(scale),
         benchmark_duffee_hidden_factor_term_premium_longstaff_callable_treasury_puzzle_coval_jurek_stafford_catastrophe_tranche_dew_becker_giglio_forward_variance_claim_garleanu_pedersen_margin_capm_basis_litzenberger_rabinowitz_extraction_backwardation_backus_foresi_telmer_affine_fx_anomaly_carr_jarrow_myneni_early_exercise_premium_lettau_pelger_risk_premium_pca_gatheral_power_law_no_arbitrage_impact_mykland_zhang_block_local_volatility_papanikolaou_two_sector_ist_sdf(scale),
         benchmark_ahn_dittmar_gallant_quadratic_term_structure_dunn_mcconnell_gnma_mbs_prepayment_feldhutter_schaefer_credit_spread_myth_carr_wu_short_maturity_smile_tail_brunnermeier_oehmke_maturity_rat_race_xva_carlson_khokher_titman_exhaustible_resource_bansal_dahlquist_state_dependent_uip_beaglehole_dybvig_zhou_extreme_bridge_barrier_liu_loewenstein_transaction_cost_no_trade_aumann_serrano_economic_riskiness_index_lee_mykland_nonparametric_jump_test_berk_green_naik_growth_options_sdf(scale),
+        benchmark_bauer_hamilton_robust_bond_premia_lou_yan_zhang_treasury_auction_concession_giesecke_incomplete_info_cdo_todorov_jump_variance_risk_premium_johannes_sundaresan_collateral_swap_basis_hirshleifer_residual_risk_futures_engel_short_long_run_real_fx_puzzle_broadie_detemple_multi_asset_american_max_daniel_mota_rottke_santos_hedged_factors_brunnermeier_pedersen_predatory_trading_bollerslev_li_todorov_continuous_jump_beta_garleanu_kogan_panageas_displacement_sdf(scale),
     ]
 }
 
@@ -18303,6 +18304,202 @@ pub fn benchmark_ahn_dittmar_gallant_quadratic_term_structure_dunn_mcconnell_gnm
     run_comparison(
         "93_ahn_dittmar_gallant_quadratic_term_structure_dunn_mcconnell_gnma_mbs_prepayment_feldhutter_schaefer_credit_spread_myth_carr_wu_short_maturity_smile_tail_brunnermeier_oehmke_maturity_rat_race_xva_carlson_khokher_titman_exhaustible_resource_bansal_dahlquist_state_dependent_uip_beaglehole_dybvig_zhou_extreme_bridge_barrier_liu_loewenstein_transaction_cost_no_trade_aumann_serrano_economic_riskiness_index_lee_mykland_nonparametric_jump_test_berk_green_naik_growth_options_sdf",
         "ADG-Quadratic-Term-Structure / Dunn-McConnell-GNMA-MBS / Feldhutter-Schaefer-Credit-Myth / Carr-Wu-Short-Maturity-Tail / Brunnermeier-Oehmke-Rat-Race-XVA / CKT-Exhaustible-Resource / Bansal-Dahlquist-State-UIP / BDZ-Extreme-Bridge-Barrier / Liu-Loewenstein-No-Trade-Zone / Aumann-Serrano-Riskiness-Index / Lee-Mykland-Jump-Test / Berk-Green-Naik-Growth-SDF AD",
+        cfg,
+        1e-3,
+        baseline,
+        sota,
+    )
+}
+
+/// Suite 94 workload evaluating all 12 domain models over generic `T: Real`.
+#[inline]
+pub fn suite94_workloads<T: Real>(x: [T; 4]) -> T {
+    let x0 = x[0];
+    let x1 = x[1];
+    let x2 = x[2];
+    let x3 = x[3];
+
+    let bh = ql_curves::evaluate_bauer_hamilton_robust_spanning_bond_risk_premia(
+        &ql_curves::BauerHamiltonRobustSpanningBondRiskPremiaConfig {
+            yield_pc1_level: T::from_f64(0.040) + T::from_f64(0.004) * x0,
+            yield_pc2_slope: T::from_f64(0.016) + T::from_f64(0.003) * x1,
+            yield_pc3_curvature: T::from_f64(-0.003) + T::from_f64(0.001) * x2,
+            macro_predictor_z: T::from_f64(0.60) + T::from_f64(0.08) * x3,
+            pc1_persistence_rho: T::from_f64(0.95) + T::from_f64(0.01) * x0,
+            sample_months: T::from_f64(220.0) + T::from_f64(20.0) * x1,
+        },
+    );
+
+    let lyz = ql_fixed_income::evaluate_lou_yan_zhang_treasury_auction_supply_concession(
+        &ql_fixed_income::LouYanZhangTreasuryAuctionSupplyConcessionConfig {
+            auction_supply_shock_ratio: T::from_f64(1.30) + T::from_f64(0.10) * x0,
+            dealer_risk_aversion: T::from_f64(3.1) + T::from_f64(0.3) * x1,
+            capital_mobility_speed: T::from_f64(1.35) + T::from_f64(0.15) * x2,
+            treasury_yield_volatility: T::from_f64(0.0082) + T::from_f64(0.0008) * x3,
+            modified_duration_years: T::from_f64(8.2) + T::from_f64(0.5) * x0,
+        },
+    );
+
+    let g_cdo = ql_credit::evaluate_giesecke_incomplete_information_correlated_default_cdo(
+        &ql_credit::GieseckeIncompleteInformationCorrelatedDefaultCdoConfig {
+            asset_volatility: T::from_f64(0.23) + T::from_f64(0.03) * x0,
+            random_barrier_rate_lambda: T::from_f64(1.75) + T::from_f64(0.20) * x1,
+            observed_running_min_drawdown: T::from_f64(-0.17) - T::from_f64(0.03) * x2,
+            barrier_frailty_clayton_theta: T::from_f64(0.62) + T::from_f64(0.08) * x3,
+            horizon_years: T::from_f64(1.0) + T::from_f64(0.2) * x0,
+        },
+    );
+
+    let tod = ql_vol::evaluate_todorov_jump_driven_variance_risk_premium(
+        &ql_vol::TodorovJumpDrivenVarianceRiskPremiumConfig {
+            continuous_spot_variance: T::from_f64(0.021) + T::from_f64(0.003) * x0,
+            jump_intensity_state: T::from_f64(2.3) + T::from_f64(0.3) * x1,
+            physical_mean_squared_jump: T::from_f64(0.0042) + T::from_f64(0.0006) * x2,
+            jump_fear_pricing_tilt: T::from_f64(0.82) + T::from_f64(0.08) * x3,
+            jump_intensity_mean_reversion: T::from_f64(3.1) + T::from_f64(0.3) * x0,
+            continuous_vrp_wedge: T::from_f64(0.26) + T::from_f64(0.04) * x1,
+        },
+    );
+
+    let js = ql_xva::evaluate_johannes_sundaresan_costly_collateral_swap_basis(
+        &ql_xva::JohannesSundaresanCostlyCollateralSwapBasisConfig {
+            treasury_risk_free_rate: T::from_f64(0.037) + T::from_f64(0.003) * x0,
+            collateral_opportunity_cost_spread: T::from_f64(0.0031) + T::from_f64(0.0005) * x1,
+            uncollateralized_bilateral_default_spread: T::from_f64(0.0017)
+                + T::from_f64(0.0003) * x2,
+            swap_rate_volatility: T::from_f64(0.0092) + T::from_f64(0.0010) * x3,
+            collateral_swap_correlation: T::from_f64(0.40) + T::from_f64(0.06) * x0,
+        },
+    );
+
+    let hir = ql_commodities::evaluate_hirshleifer_residual_risk_commodity_futures_equilibrium(
+        &ql_commodities::HirshleiferResidualRiskCommodityFuturesEquilibriumConfig {
+            expected_spot_price: T::from_f64(80.0) + T::from_f64(4.0) * x0,
+            systematic_market_risk_premium: T::from_f64(0.024) + T::from_f64(0.004) * x1,
+            net_producer_hedging_imbalance: T::from_f64(1.55) + T::from_f64(0.15) * x2,
+            residual_idiosyncratic_variance: T::from_f64(0.062) + T::from_f64(0.008) * x3,
+            speculator_participation_cost: T::from_f64(0.017) + T::from_f64(0.003) * x0,
+            speculator_risk_aversion: T::from_f64(2.1) + T::from_f64(0.2) * x1,
+        },
+    );
+
+    let eng = ql_fx::evaluate_engel_short_long_run_real_exchange_rate_puzzle(
+        &ql_fx::EngelShortLongRunRealExchangeRatePuzzleConfig {
+            real_interest_rate_differential: T::from_f64(0.024) + T::from_f64(0.004) * x0,
+            interest_differential_persistence: T::from_f64(0.83) + T::from_f64(0.03) * x1,
+            short_run_liquidity_risk_sensitivity: T::from_f64(0.70) + T::from_f64(0.06) * x2,
+            risk_premium_reversal_decay: T::from_f64(0.36) + T::from_f64(0.04) * x3,
+            real_rate_shock_variance: T::from_f64(0.0011) + T::from_f64(0.0002) * x0,
+        },
+    );
+
+    let bd_max = ql_exotics::evaluate_broadie_detemple_multi_asset_american_max_option(
+        &ql_exotics::BroadieDetempleMultiAssetAmericanMaxOptionConfig {
+            spot_asset_1: T::from_f64(104.0) + T::from_f64(3.0) * x0,
+            spot_asset_2: T::from_f64(99.0) + T::from_f64(3.0) * x1,
+            strike_price: T::from_f64(100.0) + T::from_f64(2.0) * x2,
+            risk_free_rate: T::from_f64(0.048) + T::from_f64(0.004) * x3,
+            dividend_yield: T::from_f64(0.038) + T::from_f64(0.004) * x0,
+            asset_volatility: T::from_f64(0.24) + T::from_f64(0.03) * x1,
+            asset_correlation: T::from_f64(0.28) + T::from_f64(0.04) * x2,
+            maturity_years: T::from_f64(0.95) + T::from_f64(0.10) * x3,
+        },
+    );
+
+    let dmrs = ql_portfolio::evaluate_daniel_mota_rottke_santos_characteristic_hedged_factors(
+        &ql_portfolio::DanielMotaRottkeSantosCharacteristicHedgedFactorsConfig {
+            raw_characteristic_factor_return: T::from_f64(0.046) + T::from_f64(0.006) * x0,
+            raw_characteristic_factor_variance: T::from_f64(0.014) + T::from_f64(0.002) * x1,
+            unpriced_hedge_portfolio_variance: T::from_f64(0.0082) + T::from_f64(0.0010) * x2,
+            factor_hedge_covariance: T::from_f64(0.0064) + T::from_f64(0.0008) * x3,
+            hedge_portfolio_expected_return: T::from_f64(0.0018) + T::from_f64(0.0004) * x0,
+        },
+    );
+
+    let bp_pred = ql_portfolio::evaluate_brunnermeier_pedersen_predatory_trading_execution(
+        &ql_portfolio::BrunnermeierPedersenPredatoryTradingExecutionConfig {
+            distressed_liquidation_size: T::from_f64(11.5) + T::from_f64(1.0) * x0,
+            permanent_impact_lambda: T::from_f64(0.043) + T::from_f64(0.005) * x1,
+            temporary_friction_eta: T::from_f64(0.011) + T::from_f64(0.002) * x2,
+            arbitrageur_holding_cost: T::from_f64(0.14) + T::from_f64(0.02) * x3,
+            number_of_predators: T::from_f64(2.0) + T::from_f64(0.4) * x0,
+        },
+    );
+
+    let blt = ql_dml::evaluate_bollerslev_li_todorov_continuous_discontinuous_beta(
+        &ql_dml::BollerslevLiTodorovContinuousDiscontinuousBetaConfig {
+            truncated_continuous_covariation: T::from_f64(0.0175) + T::from_f64(0.0020) * x0,
+            truncated_continuous_market_variation: T::from_f64(0.0195) + T::from_f64(0.0020) * x1,
+            intraday_jump_covariation: T::from_f64(0.0105) + T::from_f64(0.0015) * x2,
+            intraday_market_jump_variation: T::from_f64(0.0072) + T::from_f64(0.0010) * x3,
+            continuous_beta_risk_price: T::from_f64(0.034) + T::from_f64(0.004) * x0,
+            discontinuous_jump_beta_risk_price: T::from_f64(0.080) + T::from_f64(0.008) * x1,
+        },
+    );
+
+    let gkp = ql_models::evaluate_garleanu_kogan_panageas_displacement_risk_sdf(
+        &ql_models::GarleanuKoganPanageasDisplacementRiskSdfConfig {
+            relative_risk_aversion: T::from_f64(4.3) + T::from_f64(0.4) * x0,
+            cohort_arrival_rate_nu: T::from_f64(0.043) + T::from_f64(0.005) * x1,
+            embodied_innovation_volatility: T::from_f64(0.155) + T::from_f64(0.015) * x2,
+            neutral_productivity_volatility: T::from_f64(0.034) + T::from_f64(0.004) * x3,
+            growth_option_share: T::from_f64(0.53) + T::from_f64(0.05) * x0,
+        },
+    );
+
+    bh.ten_year_robust_bias_corrected_return
+        + lyz.auction_cycle_round_trip_return_bps * T::from_f64(0.01)
+        + g_cdo.short_maturity_incomplete_info_spread_bps * T::from_f64(0.01)
+        + tod.jump_component_vrp
+        + js.ten_year_collateral_swap_spread_bps * T::from_f64(0.01)
+        + hir.one_year_equilibrium_futures_price * T::from_f64(0.01)
+        + eng.engel_horizon_sign_reversal_wedge * T::from_f64(0.1)
+        + bd_max.american_max_call_value * T::from_f64(0.01)
+        + dmrs.characteristic_hedged_sharpe_ratio * T::from_f64(0.1)
+        + bp_pred.predatory_distressed_liquidation_cost * T::from_f64(0.01)
+        + blt.total_two_beta_expected_return
+        + gkp.displacement_value_minus_growth_spread
+}
+
+/// Runs Suite 94 benchmark comparing `Dual<4>` forward-mode AD against central finite differences.
+pub fn benchmark_bauer_hamilton_robust_bond_premia_lou_yan_zhang_treasury_auction_concession_giesecke_incomplete_info_cdo_todorov_jump_variance_risk_premium_johannes_sundaresan_collateral_swap_basis_hirshleifer_residual_risk_futures_engel_short_long_run_real_fx_puzzle_broadie_detemple_multi_asset_american_max_daniel_mota_rottke_santos_hedged_factors_brunnermeier_pedersen_predatory_trading_bollerslev_li_todorov_continuous_jump_beta_garleanu_kogan_panageas_displacement_sdf(
+    scale: usize,
+) -> ComparisonRow {
+    let cfg = config(scale);
+    let x0 = [0.5_f64, 0.4_f64, 0.3_f64, 0.6_f64];
+    let h = 1e-5_f64;
+
+    let baseline = move || {
+        let mut z = suite94_workloads(std::hint::black_box(x0));
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            z += (suite94_workloads(std::hint::black_box(xp))
+                - suite94_workloads(std::hint::black_box(xm)))
+                / (2.0 * h);
+        }
+        for _ in 0..20 {
+            std::hint::black_box(suite94_workloads(std::hint::black_box(x0)));
+        }
+        z
+    };
+
+    let sota = move || {
+        let xd: [Dual<4>; 4] = [
+            Dual::variable(x0[0], 0),
+            Dual::variable(x0[1], 1),
+            Dual::variable(x0[2], 2),
+            Dual::variable(x0[3], 3),
+        ];
+        let out = suite94_workloads(xd);
+        out.val + out.d.iter().sum::<f64>()
+    };
+
+    run_comparison(
+        "94_bauer_hamilton_robust_bond_premia_lou_yan_zhang_treasury_auction_concession_giesecke_incomplete_info_cdo_todorov_jump_variance_risk_premium_johannes_sundaresan_collateral_swap_basis_hirshleifer_residual_risk_futures_engel_short_long_run_real_fx_puzzle_broadie_detemple_multi_asset_american_max_daniel_mota_rottke_santos_hedged_factors_brunnermeier_pedersen_predatory_trading_bollerslev_li_todorov_continuous_jump_beta_garleanu_kogan_panageas_displacement_sdf",
+        "Bauer-Hamilton-Robust-Bond-Premia / Lou-Yan-Zhang-Treasury-Auction / Giesecke-Incomplete-Info-CDO / Todorov-Jump-VRP / Johannes-Sundaresan-Collateral-Swap / Hirshleifer-Residual-Risk-Futures / Engel-Short-Long-Real-FX / Broadie-Detemple-Multi-Asset-American / DMRS-Characteristic-Hedged-Factors / Brunnermeier-Pedersen-Predatory-Trading / BLT-Continuous-Jump-Beta / GKP-Displacement-Risk-SDF AD",
         cfg,
         1e-3,
         baseline,

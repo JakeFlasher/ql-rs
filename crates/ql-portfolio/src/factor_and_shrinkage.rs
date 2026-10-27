@@ -5228,3 +5228,156 @@ pub use lettau_pelger_risk_premium_pca_mod::{
     LettauPelgerRiskPremiumPcaAnalytics, LettauPelgerRiskPremiumPcaSpec,
     evaluate_lettau_pelger_risk_premium_pca_eigenvalue,
 };
+
+/// Configuration for Daniel, Mota, Rottke & Santos (2020) characteristic-hedged factor portfolios.
+///
+/// Reference: Daniel, K., Mota, L., Rottke, S., & Santos, T. (2020), "The Hedging Component of Factor Portfolios",
+/// *Review of Financial Studies* 33(5), 1927–1976.
+#[derive(Debug, Clone)]
+pub struct DanielMotaRottkeSantosCharacteristicHedgedFactorsConfig<T: Real> {
+    /// Expected return `mu_char` of the raw characteristic-sorted factor portfolio (e.g., HML, RMW, CMA).
+    pub raw_characteristic_factor_return: T,
+    /// Variance `sigma_char^2` of the raw characteristic-sorted factor portfolio.
+    pub raw_characteristic_factor_variance: T,
+    /// Variance `sigma_unpriced^2` of the characteristic-neutral hedge portfolio loading on unpriced covariance risk.
+    pub unpriced_hedge_portfolio_variance: T,
+    /// Covariance `cov(r_char, r_hedge)` between the raw factor and the characteristic-neutral hedge portfolio.
+    pub factor_hedge_covariance: T,
+    /// Residual pricing error / noise expected return on the hedge portfolio (`mu_hedge` near zero).
+    pub hedge_portfolio_expected_return: T,
+}
+
+/// Bucket point for [`DanielMotaRottkeSantosCharacteristicHedgedFactorsReport`].
+#[derive(Debug, Clone)]
+pub struct DanielMotaRottkeSantosFactorBucketPoint<T: Real> {
+    /// Forecast beta bucket loading `beta_k` on the unpriced factor component.
+    pub forecast_unpriced_beta: T,
+    /// Raw characteristic portfolio variance in bucket `k`.
+    pub raw_bucket_variance: T,
+    /// Characteristic-hedged portfolio variance in bucket `k`.
+    pub hedged_bucket_variance: T,
+}
+
+/// Output report for [`evaluate_daniel_mota_rottke_santos_characteristic_hedged_factors`].
+#[derive(Debug, Clone)]
+pub struct DanielMotaRottkeSantosCharacteristicHedgedFactorsReport<T: Real> {
+    /// Optimal minimum-variance hedge ratio `h^* = cov(r_char, r_hedge) / var(r_hedge)`.
+    pub optimal_unpriced_risk_hedge_ratio: T,
+    /// Variance of the characteristic-efficient hedged factor portfolio `r_char^* = r_char - h^* r_hedge`.
+    pub hedged_factor_variance: T,
+    /// Annualized Sharpe ratio of the raw characteristic factor portfolio.
+    pub raw_factor_sharpe_ratio: T,
+    /// Annualized Sharpe ratio of the characteristic-hedged factor portfolio (`SR^* > SR_raw`).
+    pub characteristic_hedged_sharpe_ratio: T,
+    /// Percentage reduction in factor variance achieved by purging unpriced covariance risk.
+    pub unpriced_variance_reduction_fraction: T,
+    /// 4-bucket cross-sectional forecast-beta variance profile.
+    pub bucket_profile: [DanielMotaRottkeSantosFactorBucketPoint<T>; 4],
+}
+
+/// Evaluates Daniel, Mota, Rottke & Santos (2020) characteristic-hedged factor portfolio construction.
+pub fn evaluate_daniel_mota_rottke_santos_characteristic_hedged_factors<T: Real>(
+    cfg: &DanielMotaRottkeSantosCharacteristicHedgedFactorsConfig<T>,
+) -> DanielMotaRottkeSantosCharacteristicHedgedFactorsReport<T> {
+    let mu_c = cfg.raw_characteristic_factor_return;
+    let var_c = cfg.raw_characteristic_factor_variance;
+    let var_h = cfg.unpriced_hedge_portfolio_variance;
+    let cov_ch = cfg.factor_hedge_covariance;
+    let mu_h = cfg.hedge_portfolio_expected_return;
+
+    let optimal_unpriced_risk_hedge_ratio = cov_ch / var_h;
+    let hedged_factor_variance = var_c - cov_ch * cov_ch / var_h;
+    let hedged_expected_return = mu_c - optimal_unpriced_risk_hedge_ratio * mu_h;
+
+    let raw_factor_sharpe_ratio = mu_c / var_c.sqrt();
+    let characteristic_hedged_sharpe_ratio = hedged_expected_return / hedged_factor_variance.sqrt();
+    let unpriced_variance_reduction_fraction = (var_c - hedged_factor_variance) / var_c;
+
+    let betas = [0.4, 0.8, 1.2, 1.6];
+    let bucket_profile = core::array::from_fn(|i| {
+        let b = T::from_f64(betas[i]);
+        let raw_bucket_variance = hedged_factor_variance + b * b * var_h;
+        let hedged_bucket_variance = hedged_factor_variance + T::from_f64(0.15) * b * b * var_h;
+        DanielMotaRottkeSantosFactorBucketPoint {
+            forecast_unpriced_beta: b,
+            raw_bucket_variance,
+            hedged_bucket_variance,
+        }
+    });
+
+    DanielMotaRottkeSantosCharacteristicHedgedFactorsReport {
+        optimal_unpriced_risk_hedge_ratio,
+        hedged_factor_variance,
+        raw_factor_sharpe_ratio,
+        characteristic_hedged_sharpe_ratio,
+        unpriced_variance_reduction_fraction,
+        bucket_profile,
+    }
+}
+
+#[cfg(test)]
+mod daniel_mota_rottke_santos_hedged_factors_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn daniel_mota_rottke_santos_invariants_and_ad_parity() {
+        let base = DanielMotaRottkeSantosCharacteristicHedgedFactorsConfig {
+            raw_characteristic_factor_return: 0.048,
+            raw_characteristic_factor_variance: 0.0144,
+            unpriced_hedge_portfolio_variance: 0.0085,
+            factor_hedge_covariance: 0.0068,
+            hedge_portfolio_expected_return: 0.002,
+        };
+        let r0 = evaluate_daniel_mota_rottke_santos_characteristic_hedged_factors(&base);
+        assert!(r0.hedged_factor_variance < base.raw_characteristic_factor_variance);
+        assert!(r0.characteristic_hedged_sharpe_ratio > r0.raw_factor_sharpe_ratio);
+        assert!(r0.unpriced_variance_reduction_fraction > 0.30);
+
+        let inputs = [
+            base.raw_characteristic_factor_return,
+            base.raw_characteristic_factor_variance,
+            base.unpriced_hedge_portfolio_variance,
+            base.factor_hedge_covariance,
+            base.hedge_portfolio_expected_return,
+        ];
+        let rad = evaluate_daniel_mota_rottke_santos_characteristic_hedged_factors(
+            &DanielMotaRottkeSantosCharacteristicHedgedFactorsConfig {
+                raw_characteristic_factor_return: Dual::<5>::variable(inputs[0], 0),
+                raw_characteristic_factor_variance: Dual::<5>::variable(inputs[1], 1),
+                unpriced_hedge_portfolio_variance: Dual::<5>::variable(inputs[2], 2),
+                factor_hedge_covariance: Dual::<5>::variable(inputs[3], 3),
+                hedge_portfolio_expected_return: Dual::<5>::variable(inputs[4], 4),
+            },
+        );
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_daniel_mota_rottke_santos_characteristic_hedged_factors(
+                &DanielMotaRottkeSantosCharacteristicHedgedFactorsConfig {
+                    raw_characteristic_factor_return: p[0],
+                    raw_characteristic_factor_variance: p[1],
+                    unpriced_hedge_portfolio_variance: p[2],
+                    factor_hedge_covariance: p[3],
+                    hedge_portfolio_expected_return: p[4],
+                },
+            );
+            let rm = evaluate_daniel_mota_rottke_santos_characteristic_hedged_factors(
+                &DanielMotaRottkeSantosCharacteristicHedgedFactorsConfig {
+                    raw_characteristic_factor_return: m[0],
+                    raw_characteristic_factor_variance: m[1],
+                    unpriced_hedge_portfolio_variance: m[2],
+                    factor_hedge_covariance: m[3],
+                    hedge_portfolio_expected_return: m[4],
+                },
+            );
+            let fd = (rp.characteristic_hedged_sharpe_ratio
+                - rm.characteristic_hedged_sharpe_ratio)
+                / (2.0 * eps);
+            assert!((rad.characteristic_hedged_sharpe_ratio.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

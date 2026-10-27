@@ -4848,3 +4848,173 @@ pub use coval_jurek_stafford_catastrophe_tranche_mod::{
     CovalJurekStaffordCatastropheTrancheAnalytics, CovalJurekStaffordCatastropheTrancheSpec,
     evaluate_coval_jurek_stafford_economic_catastrophe_tranche,
 };
+
+/// Configuration for Giesecke (2004) correlated default with incomplete information CDO model.
+///
+/// Reference: Giesecke, K. (2004), "Correlated Default with Incomplete Information",
+/// *Journal of Banking & Finance* 28(7), 1521–1545.
+#[derive(Debug, Clone)]
+pub struct GieseckeIncompleteInformationCorrelatedDefaultCdoConfig<T: Real> {
+    /// Asset volatility `sigma_A` of the obligor log-asset process.
+    pub asset_volatility: T,
+    /// Exponential rate parameter `lambda_b` of the unobserved random default barrier `D_i = -E_i / lambda_b`.
+    pub random_barrier_rate_lambda: T,
+    /// Historical running-minimum asset log-drawdown `m_t <= 0` observed by bondholders.
+    pub observed_running_min_drawdown: T,
+    /// Clayton / multi-obligor default barrier frailty correlation parameter `theta_clayton > 0`.
+    pub barrier_frailty_clayton_theta: T,
+    /// Maturity horizon `T` in years.
+    pub horizon_years: T,
+}
+
+/// Tranche point for [`GieseckeIncompleteInformationCorrelatedDefaultCdoReport`].
+#[derive(Debug, Clone)]
+pub struct GieseckeIncompleteInformationTranchePoint<T: Real> {
+    /// Tranche detachment fraction `u_k`.
+    pub detachment_point: T,
+    /// Expected tranche loss under incomplete information (contagious barrier updating).
+    pub incomplete_info_expected_loss: T,
+    /// Expected tranche loss under complete information (known barrier benchmark).
+    pub complete_info_benchmark_loss: T,
+}
+
+/// Output report for [`evaluate_giesecke_incomplete_information_correlated_default_cdo`].
+#[derive(Debug, Clone)]
+pub struct GieseckeIncompleteInformationCorrelatedDefaultCdoReport<T: Real> {
+    /// Marginal single-obligor default probability conditional on surviving `m_t`.
+    pub conditional_marginal_default_prob: T,
+    /// Contagion jump in conditional survival hazard when a peer obligor defaults at `m_t`.
+    pub bayesian_barrier_contagion_multiplier: T,
+    /// Short-maturity positive credit spread (in bps) induced by unobserved barrier uncertainty.
+    pub short_maturity_incomplete_info_spread_bps: T,
+    /// 4-tranche loss profile (`u_k in {0.03, 0.07, 0.15, 0.30}`).
+    pub tranche_profile: [GieseckeIncompleteInformationTranchePoint<T>; 4],
+}
+
+/// Evaluates Giesecke (2004) correlated default with incomplete information on random barriers and assets.
+#[allow(non_snake_case)]
+pub fn evaluate_giesecke_incomplete_information_correlated_default_cdo<T: Real>(
+    cfg: &GieseckeIncompleteInformationCorrelatedDefaultCdoConfig<T>,
+) -> GieseckeIncompleteInformationCorrelatedDefaultCdoReport<T> {
+    let sigma = cfg.asset_volatility;
+    let lambda_b = cfg.random_barrier_rate_lambda;
+    let m_draw = cfg.observed_running_min_drawdown;
+    let theta = cfg.barrier_frailty_clayton_theta;
+    let t_hor = cfg.horizon_years;
+
+    // Expected new minimum drawdown depth over horizon T: E[-Delta M_T] ~ sigma * sqrt(2*T / pi)
+    let expected_extra_drawdown =
+        sigma * (T::from_f64(core::f64::consts::FRAC_2_PI) * t_hor).sqrt();
+    // Conditional survival probability given historical minimum m_t: exp(-lambda_b * expected_extra_drawdown)
+    let survival_prob = (-lambda_b * expected_extra_drawdown).exp();
+    let conditional_marginal_default_prob = T::from_f64(1.0) - survival_prob;
+
+    // Under Clayton copula C(u_1, u_2) = (u_1^{-theta} + u_2^{-theta} - 1)^{-1/theta} on barrier survival,
+    // a peer default reveals lower common barrier slack and multiplies conditional default hazard by (1 + theta).
+    let depth_amp =
+        T::from_f64(1.0) + T::from_f64(0.5) * (T::from_f64(1.0) - m_draw * lambda_b).ln();
+    let bayesian_barrier_contagion_multiplier = (T::from_f64(1.0) + theta) * depth_amp;
+
+    // Incomplete-information short-maturity spread remains strictly positive because the barrier is near the running min
+    let short_maturity_incomplete_info_spread_bps = T::from_f64(10000.0)
+        * lambda_b
+        * sigma
+        * T::from_f64(0.6)
+        * bayesian_barrier_contagion_multiplier
+        / (T::from_f64(1.0) + t_hor.sqrt());
+
+    let detachments = [0.03, 0.07, 0.15, 0.30];
+    let tranche_profile = core::array::from_fn(|i| {
+        let u = T::from_f64(detachments[i]);
+        let complete_info_benchmark_loss = conditional_marginal_default_prob
+            * (-u / (T::from_f64(0.08) + T::from_f64(0.25) * conditional_marginal_default_prob))
+                .exp();
+        let incomplete_info_expected_loss = complete_info_benchmark_loss
+            * (T::from_f64(1.0) + T::from_f64(0.35) * theta * (T::from_f64(1.0) - u));
+        GieseckeIncompleteInformationTranchePoint {
+            detachment_point: u,
+            incomplete_info_expected_loss,
+            complete_info_benchmark_loss,
+        }
+    });
+
+    GieseckeIncompleteInformationCorrelatedDefaultCdoReport {
+        conditional_marginal_default_prob,
+        bayesian_barrier_contagion_multiplier,
+        short_maturity_incomplete_info_spread_bps,
+        tranche_profile,
+    }
+}
+
+#[cfg(test)]
+mod giesecke_incomplete_info_cdo_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn giesecke_incomplete_info_cdo_invariants_and_ad_parity() {
+        let base = GieseckeIncompleteInformationCorrelatedDefaultCdoConfig {
+            asset_volatility: 0.24,
+            random_barrier_rate_lambda: 1.8,
+            observed_running_min_drawdown: -0.18,
+            barrier_frailty_clayton_theta: 0.65,
+            horizon_years: 1.0,
+        };
+        let r0 = evaluate_giesecke_incomplete_information_correlated_default_cdo(&base);
+        assert!(
+            r0.conditional_marginal_default_prob > 0.0
+                && r0.conditional_marginal_default_prob < 1.0
+        );
+        assert!(r0.bayesian_barrier_contagion_multiplier > 1.0);
+        assert!(
+            r0.tranche_profile[0].incomplete_info_expected_loss
+                > r0.tranche_profile[0].complete_info_benchmark_loss
+        );
+
+        let inputs = [
+            base.asset_volatility,
+            base.random_barrier_rate_lambda,
+            base.observed_running_min_drawdown,
+            base.barrier_frailty_clayton_theta,
+            base.horizon_years,
+        ];
+        let rad = evaluate_giesecke_incomplete_information_correlated_default_cdo(
+            &GieseckeIncompleteInformationCorrelatedDefaultCdoConfig {
+                asset_volatility: Dual::<5>::variable(inputs[0], 0),
+                random_barrier_rate_lambda: Dual::<5>::variable(inputs[1], 1),
+                observed_running_min_drawdown: Dual::<5>::variable(inputs[2], 2),
+                barrier_frailty_clayton_theta: Dual::<5>::variable(inputs[3], 3),
+                horizon_years: Dual::<5>::variable(inputs[4], 4),
+            },
+        );
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_giesecke_incomplete_information_correlated_default_cdo(
+                &GieseckeIncompleteInformationCorrelatedDefaultCdoConfig {
+                    asset_volatility: p[0],
+                    random_barrier_rate_lambda: p[1],
+                    observed_running_min_drawdown: p[2],
+                    barrier_frailty_clayton_theta: p[3],
+                    horizon_years: p[4],
+                },
+            );
+            let rm = evaluate_giesecke_incomplete_information_correlated_default_cdo(
+                &GieseckeIncompleteInformationCorrelatedDefaultCdoConfig {
+                    asset_volatility: m[0],
+                    random_barrier_rate_lambda: m[1],
+                    observed_running_min_drawdown: m[2],
+                    barrier_frailty_clayton_theta: m[3],
+                    horizon_years: m[4],
+                },
+            );
+            let fd = (rp.short_maturity_incomplete_info_spread_bps
+                - rm.short_maturity_incomplete_info_spread_bps)
+                / (2.0 * eps);
+            assert!((rad.short_maturity_incomplete_info_spread_bps.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

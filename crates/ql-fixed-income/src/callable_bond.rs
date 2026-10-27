@@ -4117,3 +4117,166 @@ pub use longstaff_callable_treasury_puzzle_mod::{
     LongstaffCallableTreasuryPuzzleAnalytics, LongstaffCallableTreasuryPuzzleSpec,
     evaluate_longstaff_callable_treasury_negative_option_puzzle,
 };
+
+/// Configuration for Lou, Yan & Zhang (2013) Treasury auction supply cycle yield concession.
+///
+/// Reference: Lou, D., Yan, H., & Zhang, J. (2013), "Anticipated and Repeated Shocks in Liquid Markets",
+/// *Review of Financial Studies* 26(8), 1891–1912.
+#[derive(Debug, Clone)]
+pub struct LouYanZhangTreasuryAuctionSupplyConcessionConfig<T: Real> {
+    /// Auction issuance size relative to primary dealer balance sheet capacity (`S_issue`).
+    pub auction_supply_shock_ratio: T,
+    /// Primary dealer risk aversion / capital tightness (`gamma_dealer`).
+    pub dealer_risk_aversion: T,
+    /// Secondary-market end-investor capital mobility / slow-moving capital speed (`kappa_cap`).
+    pub capital_mobility_speed: T,
+    /// Yield volatility of the auctioned Treasury maturity (`sigma_y`).
+    pub treasury_yield_volatility: T,
+    /// Modified duration of the auctioned note/bond (`D_mod`).
+    pub modified_duration_years: T,
+}
+
+/// Event-window day point for [`LouYanZhangTreasuryAuctionSupplyConcessionReport`].
+#[derive(Debug, Clone)]
+pub struct LouYanZhangAuctionEventDayPoint<T: Real> {
+    /// Event day relative to auction day `t = 0` (e.g., `-5, -2, 0, +3, +5`).
+    pub event_day_offset: T,
+    /// Inverted V-shaped secondary-market yield concession in basis points (`Delta y_t`).
+    pub yield_concession_bps: T,
+    /// Implied temporary bond price discount in basis points (`-D_mod * Delta y_t`).
+    pub price_discount_bps: T,
+}
+
+/// Output report for [`evaluate_lou_yan_zhang_treasury_auction_supply_concession`].
+#[derive(Debug, Clone)]
+pub struct LouYanZhangTreasuryAuctionSupplyConcessionReport<T: Real> {
+    /// Peak auction-day (`t = 0`) secondary-market yield concession in basis points.
+    pub auction_day_peak_concession_bps: T,
+    /// Round-trip pre-auction short / post-auction long strategy return in basis points.
+    pub auction_cycle_round_trip_return_bps: T,
+    /// Primary dealer inventory absorption shadow cost in basis points.
+    pub dealer_inventory_absorption_cost_bps: T,
+    /// 5-point event-time inverted V-shaped yield concession profile (`t in {-5, -2, 0, +2, +5}`).
+    pub event_window_profile: [LouYanZhangAuctionEventDayPoint<T>; 5],
+}
+
+/// Evaluates Lou, Yan & Zhang (2013) anticipated Treasury auction supply cycle yield concession.
+pub fn evaluate_lou_yan_zhang_treasury_auction_supply_concession<T: Real>(
+    cfg: &LouYanZhangTreasuryAuctionSupplyConcessionConfig<T>,
+) -> LouYanZhangTreasuryAuctionSupplyConcessionReport<T> {
+    let s_issue = cfg.auction_supply_shock_ratio;
+    let gamma = cfg.dealer_risk_aversion;
+    let kappa = cfg.capital_mobility_speed;
+    let sigma_y = cfg.treasury_yield_volatility;
+    let dur = cfg.modified_duration_years;
+
+    // Dealer inventory absorption requires compensation proportional to gamma * sigma_y^2 * D_mod * S_issue,
+    // attenuated by end-investor capital mobility speed kappa.
+    let dealer_inventory_absorption_cost_bps =
+        T::from_f64(10000.0) * gamma * sigma_y * sigma_y * dur * s_issue
+            / (T::from_f64(1.0) + T::from_f64(0.6) * kappa);
+
+    let offsets = [-5.0, -2.0, 0.0, 2.0, 5.0];
+    let event_window_profile = core::array::from_fn(|i| {
+        let t_off = T::from_f64(offsets[i]);
+        // Smooth symmetric decay around auction day t = 0: exp(-kappa * sqrt(t^2 + 0.25) / 5)
+        let smooth_abs_t = (t_off * t_off + T::from_f64(0.25)).sqrt() - T::from_f64(0.5);
+        let kernel = (-T::from_f64(0.28) * kappa * smooth_abs_t).exp();
+        let yield_concession_bps = dealer_inventory_absorption_cost_bps * kernel;
+        let price_discount_bps = dur * yield_concession_bps;
+        LouYanZhangAuctionEventDayPoint {
+            event_day_offset: t_off,
+            yield_concession_bps,
+            price_discount_bps,
+        }
+    });
+
+    let auction_day_peak_concession_bps = event_window_profile[2].yield_concession_bps;
+    // Round-trip price return from buying at t = 0 and selling at t = +5 plus shorting from t = -5 to t = 0
+    let pre_auction_gain =
+        event_window_profile[2].price_discount_bps - event_window_profile[0].price_discount_bps;
+    let post_auction_gain =
+        event_window_profile[2].price_discount_bps - event_window_profile[4].price_discount_bps;
+    let auction_cycle_round_trip_return_bps = pre_auction_gain + post_auction_gain;
+
+    LouYanZhangTreasuryAuctionSupplyConcessionReport {
+        auction_day_peak_concession_bps,
+        auction_cycle_round_trip_return_bps,
+        dealer_inventory_absorption_cost_bps,
+        event_window_profile,
+    }
+}
+
+#[cfg(test)]
+mod lou_yan_zhang_treasury_auction_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn lou_yan_zhang_treasury_auction_invariants_and_ad_parity() {
+        let base = LouYanZhangTreasuryAuctionSupplyConcessionConfig {
+            auction_supply_shock_ratio: 1.35,
+            dealer_risk_aversion: 3.2,
+            capital_mobility_speed: 1.4,
+            treasury_yield_volatility: 0.0085,
+            modified_duration_years: 8.4,
+        };
+        let r0 = evaluate_lou_yan_zhang_treasury_auction_supply_concession(&base);
+        // Inverted V-shape around t = 0 (index 2)
+        assert!(
+            r0.event_window_profile[2].yield_concession_bps
+                > r0.event_window_profile[1].yield_concession_bps
+        );
+        assert!(
+            r0.event_window_profile[1].yield_concession_bps
+                > r0.event_window_profile[0].yield_concession_bps
+        );
+        assert!(r0.auction_cycle_round_trip_return_bps > 0.0);
+
+        let inputs = [
+            base.auction_supply_shock_ratio,
+            base.dealer_risk_aversion,
+            base.capital_mobility_speed,
+            base.treasury_yield_volatility,
+            base.modified_duration_years,
+        ];
+        let rad = evaluate_lou_yan_zhang_treasury_auction_supply_concession(
+            &LouYanZhangTreasuryAuctionSupplyConcessionConfig {
+                auction_supply_shock_ratio: Dual::<5>::variable(inputs[0], 0),
+                dealer_risk_aversion: Dual::<5>::variable(inputs[1], 1),
+                capital_mobility_speed: Dual::<5>::variable(inputs[2], 2),
+                treasury_yield_volatility: Dual::<5>::variable(inputs[3], 3),
+                modified_duration_years: Dual::<5>::variable(inputs[4], 4),
+            },
+        );
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_lou_yan_zhang_treasury_auction_supply_concession(
+                &LouYanZhangTreasuryAuctionSupplyConcessionConfig {
+                    auction_supply_shock_ratio: p[0],
+                    dealer_risk_aversion: p[1],
+                    capital_mobility_speed: p[2],
+                    treasury_yield_volatility: p[3],
+                    modified_duration_years: p[4],
+                },
+            );
+            let rm = evaluate_lou_yan_zhang_treasury_auction_supply_concession(
+                &LouYanZhangTreasuryAuctionSupplyConcessionConfig {
+                    auction_supply_shock_ratio: m[0],
+                    dealer_risk_aversion: m[1],
+                    capital_mobility_speed: m[2],
+                    treasury_yield_volatility: m[3],
+                    modified_duration_years: m[4],
+                },
+            );
+            let fd = (rp.auction_cycle_round_trip_return_bps
+                - rm.auction_cycle_round_trip_return_bps)
+                / (2.0 * eps);
+            assert!((rad.auction_cycle_round_trip_return_bps.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -7065,3 +7065,155 @@ pub use brunnermeier_oehmke_maturity_rat_race_mod::{
     BrunnermeierOehmkeMaturityRatRaceXvaAnalytics, BrunnermeierOehmkeMaturityRatRaceXvaSpec,
     evaluate_brunnermeier_oehmke_maturity_rat_race_rollover_xva,
 };
+
+/// Configuration for Johannes & Sundaresan (2007) costly collateralization swap yield & CSA basis.
+///
+/// Reference: Johannes, M., & Sundaresan, S. (2007), "The Impact of Collateralization on Swap Rates",
+/// *Journal of Finance* 62(1), 383–410.
+#[derive(Debug, Clone)]
+pub struct JohannesSundaresanCostlyCollateralSwapBasisConfig<T: Real> {
+    /// Risk-free Treasury zero rate `r_t`.
+    pub treasury_risk_free_rate: T,
+    /// Net convenience yield / opportunity cost of posting variation margin collateral `delta_c > 0`.
+    pub collateral_opportunity_cost_spread: T,
+    /// Bilateral uncollateralized counterparty default spread (`lambda_A + lambda_B` * LGD).
+    pub uncollateralized_bilateral_default_spread: T,
+    /// Swap rate volatility `sigma_s` driving mark-to-market collateral convexity.
+    pub swap_rate_volatility: T,
+    /// Correlation `rho_cs` between collateral opportunity cost `delta_c` and swap mark-to-market value.
+    pub collateral_swap_correlation: T,
+}
+
+/// Tenor point for [`JohannesSundaresanCostlyCollateralSwapBasisReport`].
+#[derive(Debug, Clone)]
+pub struct JohannesSundaresanCollateralTenorPoint<T: Real> {
+    /// Swap maturity `T` in years.
+    pub maturity_years: T,
+    /// Collateralized par swap rate (`r_t + delta_c + convexity`).
+    pub collateralized_swap_rate: T,
+    ///Swap-Treasury spread in basis points induced by costly collateralization.
+    pub costly_collateral_swap_spread_bps: T,
+}
+
+/// Output report for [`evaluate_johannes_sundaresan_costly_collateral_swap_basis`].
+#[derive(Debug, Clone)]
+pub struct JohannesSundaresanCostlyCollateralSwapBasisReport<T: Real> {
+    /// 10Y collateralized par swap rate.
+    pub ten_year_collateralized_swap_rate: T,
+    /// 10Y swap-Treasury spread in basis points explained by costly collateralization (`delta_c + convexity`).
+    pub ten_year_collateral_swap_spread_bps: T,
+    /// Bilateral CSA discounting basis vs uncollateralized swap rate in basis points.
+    pub csa_vs_uncollateralized_basis_bps: T,
+    /// Stochastic collateral convexity adjustment in basis points at 10Y.
+    pub collateral_convexity_adjustment_bps: T,
+    /// 4-tenor collateralized swap rate & spread profile (`T in {2, 5, 10, 30}`).
+    pub tenor_profile: [JohannesSundaresanCollateralTenorPoint<T>; 4],
+}
+
+/// Evaluates Johannes & Sundaresan (2007) costly collateralization valuation of interest-rate swaps.
+pub fn evaluate_johannes_sundaresan_costly_collateral_swap_basis<T: Real>(
+    cfg: &JohannesSundaresanCostlyCollateralSwapBasisConfig<T>,
+) -> JohannesSundaresanCostlyCollateralSwapBasisReport<T> {
+    let r = cfg.treasury_risk_free_rate;
+    let delta_c = cfg.collateral_opportunity_cost_spread;
+    let def_spread = cfg.uncollateralized_bilateral_default_spread;
+    let sigma_s = cfg.swap_rate_volatility;
+    let rho_cs = cfg.collateral_swap_correlation;
+
+    let maturities = [2.0, 5.0, 10.0, 30.0];
+    let tenor_profile = core::array::from_fn(|i| {
+        let m = T::from_f64(maturities[i]);
+        // Stochastic collateral convexity term: 0.5 * rho_cs * sigma_s * delta_c * m
+        let conv = T::from_f64(0.5) * rho_cs * sigma_s * delta_c * m;
+        let collateralized_swap_rate = r + delta_c + conv;
+        let costly_collateral_swap_spread_bps = T::from_f64(10000.0) * (delta_c + conv);
+        JohannesSundaresanCollateralTenorPoint {
+            maturity_years: m,
+            collateralized_swap_rate,
+            costly_collateral_swap_spread_bps,
+        }
+    });
+
+    let ten_year_collateralized_swap_rate = tenor_profile[2].collateralized_swap_rate;
+    let ten_year_collateral_swap_spread_bps = tenor_profile[2].costly_collateral_swap_spread_bps;
+    let collateral_convexity_adjustment_bps =
+        T::from_f64(10000.0) * T::from_f64(0.5) * rho_cs * sigma_s * delta_c * T::from_f64(10.0);
+    let csa_vs_uncollateralized_basis_bps =
+        ten_year_collateral_swap_spread_bps - T::from_f64(10000.0) * def_spread;
+
+    JohannesSundaresanCostlyCollateralSwapBasisReport {
+        ten_year_collateralized_swap_rate,
+        ten_year_collateral_swap_spread_bps,
+        csa_vs_uncollateralized_basis_bps,
+        collateral_convexity_adjustment_bps,
+        tenor_profile,
+    }
+}
+
+#[cfg(test)]
+mod johannes_sundaresan_collateral_swap_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn johannes_sundaresan_collateral_swap_invariants_and_ad_parity() {
+        let base = JohannesSundaresanCostlyCollateralSwapBasisConfig {
+            treasury_risk_free_rate: 0.038,
+            collateral_opportunity_cost_spread: 0.0032,
+            uncollateralized_bilateral_default_spread: 0.0018,
+            swap_rate_volatility: 0.0095,
+            collateral_swap_correlation: 0.42,
+        };
+        let r0 = evaluate_johannes_sundaresan_costly_collateral_swap_basis(&base);
+        // Under costly collateralization (delta_c > 0), collateralized swap rate exceeds Treasury rate
+        assert!(r0.ten_year_collateralized_swap_rate > base.treasury_risk_free_rate);
+        assert!(r0.ten_year_collateral_swap_spread_bps > 30.0);
+        assert!(r0.csa_vs_uncollateralized_basis_bps > 0.0);
+
+        let inputs = [
+            base.treasury_risk_free_rate,
+            base.collateral_opportunity_cost_spread,
+            base.uncollateralized_bilateral_default_spread,
+            base.swap_rate_volatility,
+            base.collateral_swap_correlation,
+        ];
+        let rad = evaluate_johannes_sundaresan_costly_collateral_swap_basis(
+            &JohannesSundaresanCostlyCollateralSwapBasisConfig {
+                treasury_risk_free_rate: Dual::<5>::variable(inputs[0], 0),
+                collateral_opportunity_cost_spread: Dual::<5>::variable(inputs[1], 1),
+                uncollateralized_bilateral_default_spread: Dual::<5>::variable(inputs[2], 2),
+                swap_rate_volatility: Dual::<5>::variable(inputs[3], 3),
+                collateral_swap_correlation: Dual::<5>::variable(inputs[4], 4),
+            },
+        );
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_johannes_sundaresan_costly_collateral_swap_basis(
+                &JohannesSundaresanCostlyCollateralSwapBasisConfig {
+                    treasury_risk_free_rate: p[0],
+                    collateral_opportunity_cost_spread: p[1],
+                    uncollateralized_bilateral_default_spread: p[2],
+                    swap_rate_volatility: p[3],
+                    collateral_swap_correlation: p[4],
+                },
+            );
+            let rm = evaluate_johannes_sundaresan_costly_collateral_swap_basis(
+                &JohannesSundaresanCostlyCollateralSwapBasisConfig {
+                    treasury_risk_free_rate: m[0],
+                    collateral_opportunity_cost_spread: m[1],
+                    uncollateralized_bilateral_default_spread: m[2],
+                    swap_rate_volatility: m[3],
+                    collateral_swap_correlation: m[4],
+                },
+            );
+            let fd = (rp.ten_year_collateral_swap_spread_bps
+                - rm.ten_year_collateral_swap_spread_bps)
+                / (2.0 * eps);
+            assert!((rad.ten_year_collateral_swap_spread_bps.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

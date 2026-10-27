@@ -3295,3 +3295,166 @@ pub use litzenberger_rabinowitz_extraction_option_mod::{
     LitzenbergerRabinowitzExtractionOptionAnalytics, LitzenbergerRabinowitzExtractionOptionSpec,
     evaluate_litzenberger_rabinowitz_extraction_option_backwardation,
 };
+
+/// Configuration for Hirshleifer (1988) residual risk & fixed setup cost commodity futures equilibrium.
+///
+/// Reference: Hirshleifer, D. (1988), "Risk, Futures Pricing, and the Organization of Production in Commodity Markets",
+/// *Journal of Political Economy* 96(6), 1206–1220.
+#[derive(Debug, Clone)]
+pub struct HirshleiferResidualRiskCommodityFuturesEquilibriumConfig<T: Real> {
+    /// Expected spot price `E[P_T]` at harvest/delivery.
+    pub expected_spot_price: T,
+    /// Systematic CAPM beta risk premium component `beta_P * lambda_mkt`.
+    pub systematic_market_risk_premium: T,
+    /// Producer-consumer net hedging imbalance `H_net` (positive when producers short-hedge net supply).
+    pub net_producer_hedging_imbalance: T,
+    /// Residual (non-market) spot price variance `sigma_epsilon^2` combined with output quantity uncertainty.
+    pub residual_idiosyncratic_variance: T,
+    /// Fixed participation/setup cost `K_entry` restricting outside speculator entry.
+    pub speculator_participation_cost: T,
+    /// Speculator absolute risk aversion `A_spec`.
+    pub speculator_risk_aversion: T,
+}
+
+/// Maturity point for [`HirshleiferResidualRiskCommodityFuturesEquilibriumReport`].
+#[derive(Debug, Clone)]
+pub struct HirshleiferCommodityMaturityPoint<T: Real> {
+    /// Delivery horizon `T` in years.
+    pub maturity_years: T,
+    /// Equilibrium futures price `F(0, T)`.
+    pub equilibrium_futures_price: T,
+    /// Total annualized futures risk premium (`(E[P_T] - F(0,T)) / (E[P_T] * T)`).
+    pub annualized_futures_risk_premium: T,
+}
+
+/// Output report for [`evaluate_hirshleifer_residual_risk_commodity_futures_equilibrium`].
+#[derive(Debug, Clone)]
+pub struct HirshleiferResidualRiskCommodityFuturesEquilibriumReport<T: Real> {
+    /// Endogenous equilibrium mass of active speculators `N_spec^*`.
+    pub endogenous_speculator_mass: T,
+    /// Residual risk / limited-participation hedging pressure premium component.
+    pub residual_risk_hedging_pressure_premium: T,
+    /// 1-year equilibrium futures price `F(0, 1)`.
+    pub one_year_equilibrium_futures_price: T,
+    /// Total 1-year futures normal backwardation discount `E[P_1] - F(0, 1)`.
+    pub total_normal_backwardation_discount: T,
+    /// 4-maturity futures equilibrium curve (`T in {0.25, 0.5, 1.0, 2.0}`).
+    pub maturity_profile: [HirshleiferCommodityMaturityPoint<T>; 4],
+}
+
+/// Evaluates Hirshleifer (1988) commodity futures equilibrium with fixed participation costs and residual risk.
+pub fn evaluate_hirshleifer_residual_risk_commodity_futures_equilibrium<T: Real>(
+    cfg: &HirshleiferResidualRiskCommodityFuturesEquilibriumConfig<T>,
+) -> HirshleiferResidualRiskCommodityFuturesEquilibriumReport<T> {
+    let ep = cfg.expected_spot_price;
+    let sys_prem = cfg.systematic_market_risk_premium;
+    let h_net = cfg.net_producer_hedging_imbalance;
+    let var_eps = cfg.residual_idiosyncratic_variance;
+    let k_entry = cfg.speculator_participation_cost;
+    let a_spec = cfg.speculator_risk_aversion;
+
+    // Free-entry condition: speculators enter until certainty-equivalent trading surplus equals K_entry.
+    // Smooth positive mass N_spec^* decreases in K_entry and increases in hedging demand |H_net| * sqrt(var_eps).
+    let demand_scale = (h_net * h_net * var_eps + T::from_f64(1e-6)).sqrt();
+    let endogenous_speculator_mass =
+        T::from_f64(1.0) + demand_scale / (T::from_f64(2.0) * a_spec * k_entry).sqrt();
+
+    // Residual risk premium per unit of expected spot: (A_spec / N_spec^*) * H_net * var_eps
+    let residual_risk_hedging_pressure_premium =
+        (a_spec / endogenous_speculator_mass) * h_net * var_eps;
+
+    let maturities = [0.25, 0.5, 1.0, 2.0];
+    let maturity_profile = core::array::from_fn(|i| {
+        let m = T::from_f64(maturities[i]);
+        let annualized_futures_risk_premium = sys_prem + residual_risk_hedging_pressure_premium;
+        let equilibrium_futures_price = ep * (-annualized_futures_risk_premium * m).exp();
+        HirshleiferCommodityMaturityPoint {
+            maturity_years: m,
+            equilibrium_futures_price,
+            annualized_futures_risk_premium,
+        }
+    });
+
+    let one_year_equilibrium_futures_price = maturity_profile[2].equilibrium_futures_price;
+    let total_normal_backwardation_discount = ep - one_year_equilibrium_futures_price;
+
+    HirshleiferResidualRiskCommodityFuturesEquilibriumReport {
+        endogenous_speculator_mass,
+        residual_risk_hedging_pressure_premium,
+        one_year_equilibrium_futures_price,
+        total_normal_backwardation_discount,
+        maturity_profile,
+    }
+}
+
+#[cfg(test)]
+mod hirshleifer_residual_risk_futures_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn hirshleifer_residual_risk_futures_invariants_and_ad_parity() {
+        let base = HirshleiferResidualRiskCommodityFuturesEquilibriumConfig {
+            expected_spot_price: 82.0,
+            systematic_market_risk_premium: 0.025,
+            net_producer_hedging_imbalance: 1.6,
+            residual_idiosyncratic_variance: 0.065,
+            speculator_participation_cost: 0.018,
+            speculator_risk_aversion: 2.2,
+        };
+        let r0 = evaluate_hirshleifer_residual_risk_commodity_futures_equilibrium(&base);
+        assert!(r0.endogenous_speculator_mass > 1.0);
+        assert!(r0.residual_risk_hedging_pressure_premium > 0.0);
+        assert!(r0.total_normal_backwardation_discount > 0.0);
+
+        let inputs = [
+            base.expected_spot_price,
+            base.systematic_market_risk_premium,
+            base.net_producer_hedging_imbalance,
+            base.residual_idiosyncratic_variance,
+            base.speculator_participation_cost,
+            base.speculator_risk_aversion,
+        ];
+        let rad = evaluate_hirshleifer_residual_risk_commodity_futures_equilibrium(
+            &HirshleiferResidualRiskCommodityFuturesEquilibriumConfig {
+                expected_spot_price: Dual::<6>::variable(inputs[0], 0),
+                systematic_market_risk_premium: Dual::<6>::variable(inputs[1], 1),
+                net_producer_hedging_imbalance: Dual::<6>::variable(inputs[2], 2),
+                residual_idiosyncratic_variance: Dual::<6>::variable(inputs[3], 3),
+                speculator_participation_cost: Dual::<6>::variable(inputs[4], 4),
+                speculator_risk_aversion: Dual::<6>::variable(inputs[5], 5),
+            },
+        );
+        let eps = 1e-6;
+        for j in 0..6 {
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_hirshleifer_residual_risk_commodity_futures_equilibrium(
+                &HirshleiferResidualRiskCommodityFuturesEquilibriumConfig {
+                    expected_spot_price: p[0],
+                    systematic_market_risk_premium: p[1],
+                    net_producer_hedging_imbalance: p[2],
+                    residual_idiosyncratic_variance: p[3],
+                    speculator_participation_cost: p[4],
+                    speculator_risk_aversion: p[5],
+                },
+            );
+            let rm = evaluate_hirshleifer_residual_risk_commodity_futures_equilibrium(
+                &HirshleiferResidualRiskCommodityFuturesEquilibriumConfig {
+                    expected_spot_price: m[0],
+                    systematic_market_risk_premium: m[1],
+                    net_producer_hedging_imbalance: m[2],
+                    residual_idiosyncratic_variance: m[3],
+                    speculator_participation_cost: m[4],
+                    speculator_risk_aversion: m[5],
+                },
+            );
+            let fd = (rp.one_year_equilibrium_futures_price
+                - rm.one_year_equilibrium_futures_price)
+                / (2.0 * eps);
+            assert!((rad.one_year_equilibrium_futures_price.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

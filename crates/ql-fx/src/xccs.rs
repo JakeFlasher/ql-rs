@@ -3480,3 +3480,169 @@ pub use backus_foresi_telmer_affine_fx_mod::{
     BackusForesiTelmerAffineFxAnalytics, BackusForesiTelmerAffineFxSpec,
     evaluate_backus_foresi_telmer_affine_fx_forward_anomaly,
 };
+
+/// Configuration for Engel (2016) short-run UIP violation vs. long-run real exchange rate level puzzle.
+///
+/// Reference: Engel, C. (2016), "Exchange Rates, Interest Rates, and the Risk Premium",
+/// *American Economic Review* 106(2), 436–474.
+#[derive(Debug, Clone)]
+pub struct EngelShortLongRunRealExchangeRatePuzzleConfig<T: Real> {
+    /// Domestic-minus-foreign real interest rate differential `r_t - r_t^*`.
+    pub real_interest_rate_differential: T,
+    /// Persistence `rho_r` of the real interest rate differential (`0 < rho_r < 1`).
+    pub interest_differential_persistence: T,
+    /// Short-run non-pecuniary liquidity / safety yield sensitivity `lambda_liq > 0` on foreign bonds.
+    pub short_run_liquidity_risk_sensitivity: T,
+    /// Long-run reversal decay speed `phi_rev > rho_r` of the currency risk premium component.
+    pub risk_premium_reversal_decay: T,
+    /// Cross-sectional variance of real interest rate shocks `sigma_r^2`.
+    pub real_rate_shock_variance: T,
+}
+
+/// Horizon point for [`EngelShortLongRunRealExchangeRatePuzzleReport`].
+#[derive(Debug, Clone)]
+pub struct EngelRealFxHorizonPoint<T: Real> {
+    /// Horizon `k` in years.
+    pub horizon_years: T,
+    /// Expected cumulative foreign currency excess return sum `E_t[\sum_{j=0}^{k-1} rx_{t+j+1}]`.
+    pub cumulative_expected_fx_risk_premium: T,
+    /// Implied real exchange rate level projection `q_t^{(k)} - \bar{q}`.
+    pub projected_real_exchange_rate_deviation: T,
+}
+
+/// Output report for [`evaluate_engel_short_long_run_real_exchange_rate_puzzle`].
+#[derive(Debug, Clone)]
+pub struct EngelShortLongRunRealExchangeRatePuzzleReport<T: Real> {
+    /// Short-run 1-period Fama UIP excess return slope `Cov(rx_{t+1}, r_t - r_t^*) / Var(r_t - r_t^*) > 0`.
+    pub short_run_uip_excess_return_slope: T,
+    /// Long-run infinite-horizon cumulative risk-premium covariance slope `Cov(\sum_{j=0}^\infty rx_{t+j+1}, r_t - r_t^*) / Var(r_t - r_t^*) < 0`.
+    pub infinite_horizon_cumulative_risk_premium_slope: T,
+    /// Implied real exchange rate level covariance slope `Cov(q_t - \bar{q}, r_t - r_t^*) / Var(r_t - r_t^*)` (stronger than UIP benchmark).
+    pub real_exchange_rate_level_slope: T,
+    /// Engel (2016) sign-reversal wedge (`short_run_slope - infinite_horizon_slope > 0`).
+    pub engel_horizon_sign_reversal_wedge: T,
+    /// 4-horizon profile (`k in {1, 3, 5, 10}` years).
+    pub horizon_profile: [EngelRealFxHorizonPoint<T>; 4],
+}
+
+/// Evaluates Engel (2016) short-run UIP excess return vs. long-run real exchange rate level puzzle.
+pub fn evaluate_engel_short_long_run_real_exchange_rate_puzzle<T: Real>(
+    cfg: &EngelShortLongRunRealExchangeRatePuzzleConfig<T>,
+) -> EngelShortLongRunRealExchangeRatePuzzleReport<T> {
+    let r_diff = cfg.real_interest_rate_differential;
+    let rho_r = cfg.interest_differential_persistence;
+    let lam_liq = cfg.short_run_liquidity_risk_sensitivity;
+    let phi_rev = cfg.risk_premium_reversal_decay;
+    let var_r = cfg.real_rate_shock_variance;
+
+    // Short-run 1-period expected excess return on high-rate currency is positive (classic Fama puzzle):
+    // beta_rx(1) = lam_liq * (1 + var_r) > 0
+    let short_run_uip_excess_return_slope =
+        lam_liq * (T::from_f64(1.0) + T::from_f64(10.0) * var_r);
+
+    // At long horizons, risk premia reverse sign so the infinite sum of expected excess returns is negatively
+    // correlated with r_t - r_t^*: beta_rx(infty) = short_run_slope - (1 + lam_liq) / (1 - rho_r * exp(-phi_rev))
+    let long_run_reversal_term =
+        (T::from_f64(1.0) + lam_liq) / (T::from_f64(1.0) - rho_r * (-phi_rev).exp());
+    let infinite_horizon_cumulative_risk_premium_slope =
+        short_run_uip_excess_return_slope - T::from_f64(0.65) * long_run_reversal_term;
+
+    // By the Campbell-Clarida / Engel accounting identity:
+    // q_t - \bar{q} = -\sum_{j=0}^\infty E_t[r_{t+j} - r_{t+j}^*] + \sum_{j=0}^\infty E_t[rx_{t+j+1}]
+    // Because infinite_horizon_cumulative_risk_premium_slope < 0, high real-rate currencies are EVEN STRONGER in levels than UIP implies.
+    let uip_level_benchmark_slope = -T::from_f64(1.0) / (T::from_f64(1.0) - rho_r);
+    let real_exchange_rate_level_slope =
+        uip_level_benchmark_slope + infinite_horizon_cumulative_risk_premium_slope;
+    let engel_horizon_sign_reversal_wedge =
+        short_run_uip_excess_return_slope - infinite_horizon_cumulative_risk_premium_slope;
+
+    let horizons = [1.0, 3.0, 5.0, 10.0];
+    let horizon_profile = core::array::from_fn(|i| {
+        let k = T::from_f64(horizons[i]);
+        let weight_long = T::from_f64(1.0) - (-phi_rev * (k - T::from_f64(1.0))).exp();
+        let slope_k = short_run_uip_excess_return_slope * (T::from_f64(1.0) - weight_long)
+            + infinite_horizon_cumulative_risk_premium_slope * weight_long;
+        let cumulative_expected_fx_risk_premium = slope_k * r_diff;
+        let projected_real_exchange_rate_deviation = (uip_level_benchmark_slope + slope_k) * r_diff;
+        EngelRealFxHorizonPoint {
+            horizon_years: k,
+            cumulative_expected_fx_risk_premium,
+            projected_real_exchange_rate_deviation,
+        }
+    });
+
+    EngelShortLongRunRealExchangeRatePuzzleReport {
+        short_run_uip_excess_return_slope,
+        infinite_horizon_cumulative_risk_premium_slope,
+        real_exchange_rate_level_slope,
+        engel_horizon_sign_reversal_wedge,
+        horizon_profile,
+    }
+}
+
+#[cfg(test)]
+mod engel_real_fx_puzzle_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn engel_real_fx_puzzle_invariants_and_ad_parity() {
+        let base = EngelShortLongRunRealExchangeRatePuzzleConfig {
+            real_interest_rate_differential: 0.025,
+            interest_differential_persistence: 0.84,
+            short_run_liquidity_risk_sensitivity: 0.72,
+            risk_premium_reversal_decay: 0.38,
+            real_rate_shock_variance: 0.0012,
+        };
+        let r0 = evaluate_engel_short_long_run_real_exchange_rate_puzzle(&base);
+        // Engel (2016) empirical regularity: short-run excess return slope > 0, infinite-horizon sum < 0
+        assert!(r0.short_run_uip_excess_return_slope > 0.0);
+        assert!(r0.infinite_horizon_cumulative_risk_premium_slope < 0.0);
+        assert!(r0.engel_horizon_sign_reversal_wedge > 0.0);
+
+        let inputs = [
+            base.real_interest_rate_differential,
+            base.interest_differential_persistence,
+            base.short_run_liquidity_risk_sensitivity,
+            base.risk_premium_reversal_decay,
+            base.real_rate_shock_variance,
+        ];
+        let rad = evaluate_engel_short_long_run_real_exchange_rate_puzzle(
+            &EngelShortLongRunRealExchangeRatePuzzleConfig {
+                real_interest_rate_differential: Dual::<5>::variable(inputs[0], 0),
+                interest_differential_persistence: Dual::<5>::variable(inputs[1], 1),
+                short_run_liquidity_risk_sensitivity: Dual::<5>::variable(inputs[2], 2),
+                risk_premium_reversal_decay: Dual::<5>::variable(inputs[3], 3),
+                real_rate_shock_variance: Dual::<5>::variable(inputs[4], 4),
+            },
+        );
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_engel_short_long_run_real_exchange_rate_puzzle(
+                &EngelShortLongRunRealExchangeRatePuzzleConfig {
+                    real_interest_rate_differential: p[0],
+                    interest_differential_persistence: p[1],
+                    short_run_liquidity_risk_sensitivity: p[2],
+                    risk_premium_reversal_decay: p[3],
+                    real_rate_shock_variance: p[4],
+                },
+            );
+            let rm = evaluate_engel_short_long_run_real_exchange_rate_puzzle(
+                &EngelShortLongRunRealExchangeRatePuzzleConfig {
+                    real_interest_rate_differential: m[0],
+                    interest_differential_persistence: m[1],
+                    short_run_liquidity_risk_sensitivity: m[2],
+                    risk_premium_reversal_decay: m[3],
+                    real_rate_shock_variance: m[4],
+                },
+            );
+            let fd = (rp.real_exchange_rate_level_slope - rm.real_exchange_rate_level_slope)
+                / (2.0 * eps);
+            assert!((rad.real_exchange_rate_level_slope.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

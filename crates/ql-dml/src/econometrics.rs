@@ -6574,3 +6574,171 @@ pub use lee_mykland_intraday_jump_test_mod::{
     LeeMyklandIntradayJumpTestAnalytics, LeeMyklandIntradayJumpTestSpec,
     evaluate_lee_mykland_nonparametric_intraday_jump_test,
 };
+
+/// Configuration for Bollerslev, Li & Todorov (2016) continuous vs. discontinuous jump betas.
+///
+/// Reference: Bollerslev, T., Li, S. Z., & Todorov, V. (2016), "Roughing Up Beta: Continuous Versus
+/// Discontinuous Betas and the Cross Section of Expected Stock Returns", *Journal of Financial Economics* 120(3), 464–490.
+#[derive(Debug, Clone)]
+pub struct BollerslevLiTodorovContinuousDiscontinuousBetaConfig<T: Real> {
+    /// Truncated diffusive co-variation `[X^c, M^c]_T` between asset and market over the window.
+    pub truncated_continuous_covariation: T,
+    /// Truncated diffusive market variation `[M^c, M^c]_T`.
+    pub truncated_continuous_market_variation: T,
+    /// Intraday co-jump variation `\sum \Delta X_s \Delta M_s \mathbf{1}_{\{|\Delta M_s| > u_n\}}`.
+    pub intraday_jump_covariation: T,
+    /// Intraday market jump variation `\sum (\Delta M_s)^2 \mathbf{1}_{\{|\Delta M_s| > u_n\}}`.
+    pub intraday_market_jump_variation: T,
+    /// Cross-sectional market price of continuous diffusive beta risk `\lambda_c`.
+    pub continuous_beta_risk_price: T,
+    /// Cross-sectional market price of rough discontinuous co-jump beta risk `\lambda_d > \lambda_c`.
+    pub discontinuous_jump_beta_risk_price: T,
+}
+
+/// Intraday block point for [`BollerslevLiTodorovContinuousDiscontinuousBetaReport`].
+#[derive(Debug, Clone)]
+pub struct BollerslevLiTodorovIntradayBlockPoint<T: Real> {
+    /// Intraday truncation threshold multiplier `alpha_tr`.
+    pub truncation_multiplier: T,
+    /// Estimated continuous diffusive beta `\hat{\beta}^c(alpha_tr)`.
+    pub continuous_beta_estimate: T,
+    /// Estimated discontinuous jump beta `\hat{\beta}^d(alpha_tr)`.
+    pub discontinuous_beta_estimate: T,
+}
+
+/// Output report for [`evaluate_bollerslev_li_todorov_continuous_discontinuous_beta`].
+#[derive(Debug, Clone)]
+pub struct BollerslevLiTodorovContinuousDiscontinuousBetaReport<T: Real> {
+    /// Continuous diffusive market beta `\beta^c = [X^c, M^c]_T / [M^c, M^c]_T`.
+    pub continuous_diffusive_beta: T,
+    /// Discontinuous rough jump beta `\beta^d = \sum \Delta X \Delta M / \sum (\Delta M)^2`.
+    pub discontinuous_jump_beta: T,
+    /// Standard blended total CAPM beta `\beta^{\text{CAPM}}`.
+    pub blended_standard_capm_beta: T,
+    /// Cross-sectional expected excess return premium explained by the jump-vs-continuous beta spread.
+    pub rough_jump_beta_return_premium: T,
+    /// Total Bollerslev-Li-Todorov two-beta expected excess return.
+    pub total_two_beta_expected_return: T,
+    /// 4-threshold robustness profile.
+    pub block_profile: [BollerslevLiTodorovIntradayBlockPoint<T>; 4],
+}
+
+/// Evaluates Bollerslev, Li & Todorov (2016) continuous vs. discontinuous intraday beta decomposition.
+pub fn evaluate_bollerslev_li_todorov_continuous_discontinuous_beta<T: Real>(
+    cfg: &BollerslevLiTodorovContinuousDiscontinuousBetaConfig<T>,
+) -> BollerslevLiTodorovContinuousDiscontinuousBetaReport<T> {
+    let cov_c = cfg.truncated_continuous_covariation;
+    let var_c = cfg.truncated_continuous_market_variation;
+    let cov_d = cfg.intraday_jump_covariation;
+    let var_d = cfg.intraday_market_jump_variation;
+    let lam_c = cfg.continuous_beta_risk_price;
+    let lam_d = cfg.discontinuous_jump_beta_risk_price;
+
+    let continuous_diffusive_beta = cov_c / var_c;
+    let discontinuous_jump_beta = cov_d / var_d;
+    let blended_standard_capm_beta = (cov_c + cov_d) / (var_c + var_d);
+
+    // Bollerslev, Li & Todorov (2016) show that discontinuous jump beta carries a substantial cross-sectional premium
+    // relative to continuous diffusive beta.
+    let rough_jump_beta_return_premium =
+        (discontinuous_jump_beta - continuous_diffusive_beta) * lam_d;
+    let total_two_beta_expected_return =
+        continuous_diffusive_beta * lam_c + rough_jump_beta_return_premium;
+
+    let multipliers = [3.0, 3.5, 4.0, 4.5];
+    let block_profile = core::array::from_fn(|i| {
+        let alpha = T::from_f64(multipliers[i]);
+        let leak = (-T::from_f64(0.45) * alpha).exp();
+        let continuous_beta_estimate = (cov_c + leak * cov_d) / (var_c + leak * var_d);
+        let discontinuous_beta_estimate =
+            ((T::from_f64(1.0) - leak) * cov_d) / ((T::from_f64(1.0) - leak) * var_d);
+        BollerslevLiTodorovIntradayBlockPoint {
+            truncation_multiplier: alpha,
+            continuous_beta_estimate,
+            discontinuous_beta_estimate,
+        }
+    });
+
+    BollerslevLiTodorovContinuousDiscontinuousBetaReport {
+        continuous_diffusive_beta,
+        discontinuous_jump_beta,
+        blended_standard_capm_beta,
+        rough_jump_beta_return_premium,
+        total_two_beta_expected_return,
+        block_profile,
+    }
+}
+
+#[cfg(test)]
+mod bollerslev_li_todorov_beta_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bollerslev_li_todorov_beta_invariants_and_ad_parity() {
+        let base = BollerslevLiTodorovContinuousDiscontinuousBetaConfig {
+            truncated_continuous_covariation: 0.018,
+            truncated_continuous_market_variation: 0.020,
+            intraday_jump_covariation: 0.011,
+            intraday_market_jump_variation: 0.0075,
+            continuous_beta_risk_price: 0.035,
+            discontinuous_jump_beta_risk_price: 0.082,
+        };
+        let r0 = evaluate_bollerslev_li_todorov_continuous_discontinuous_beta(&base);
+        assert!(r0.discontinuous_jump_beta > r0.continuous_diffusive_beta);
+        assert!(
+            r0.blended_standard_capm_beta > r0.continuous_diffusive_beta
+                && r0.blended_standard_capm_beta < r0.discontinuous_jump_beta
+        );
+        assert!(r0.rough_jump_beta_return_premium > 0.0);
+
+        let inputs = [
+            base.truncated_continuous_covariation,
+            base.truncated_continuous_market_variation,
+            base.intraday_jump_covariation,
+            base.intraday_market_jump_variation,
+            base.continuous_beta_risk_price,
+            base.discontinuous_jump_beta_risk_price,
+        ];
+        let rad = evaluate_bollerslev_li_todorov_continuous_discontinuous_beta(
+            &BollerslevLiTodorovContinuousDiscontinuousBetaConfig {
+                truncated_continuous_covariation: Dual::<6>::variable(inputs[0], 0),
+                truncated_continuous_market_variation: Dual::<6>::variable(inputs[1], 1),
+                intraday_jump_covariation: Dual::<6>::variable(inputs[2], 2),
+                intraday_market_jump_variation: Dual::<6>::variable(inputs[3], 3),
+                continuous_beta_risk_price: Dual::<6>::variable(inputs[4], 4),
+                discontinuous_jump_beta_risk_price: Dual::<6>::variable(inputs[5], 5),
+            },
+        );
+        let eps = 1e-6;
+        for j in 0..6 {
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_bollerslev_li_todorov_continuous_discontinuous_beta(
+                &BollerslevLiTodorovContinuousDiscontinuousBetaConfig {
+                    truncated_continuous_covariation: p[0],
+                    truncated_continuous_market_variation: p[1],
+                    intraday_jump_covariation: p[2],
+                    intraday_market_jump_variation: p[3],
+                    continuous_beta_risk_price: p[4],
+                    discontinuous_jump_beta_risk_price: p[5],
+                },
+            );
+            let rm = evaluate_bollerslev_li_todorov_continuous_discontinuous_beta(
+                &BollerslevLiTodorovContinuousDiscontinuousBetaConfig {
+                    truncated_continuous_covariation: m[0],
+                    truncated_continuous_market_variation: m[1],
+                    intraday_jump_covariation: m[2],
+                    intraday_market_jump_variation: m[3],
+                    continuous_beta_risk_price: m[4],
+                    discontinuous_jump_beta_risk_price: m[5],
+                },
+            );
+            let fd = (rp.total_two_beta_expected_return - rm.total_two_beta_expected_return)
+                / (2.0 * eps);
+            assert!((rad.total_two_beta_expected_return.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

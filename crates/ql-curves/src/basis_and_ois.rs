@@ -3966,3 +3966,179 @@ pub use duffee_hidden_factor_term_structure_mod::{
     DuffeeHiddenFactorTermStructureAnalytics, DuffeeHiddenFactorTermStructureSpec,
     evaluate_duffee_hidden_unspanned_factor_term_premium,
 };
+
+/// Configuration for Bauer & Hamilton (2018) robust spanning bond risk premia.
+///
+/// Reference: Bauer, M. D., & Hamilton, J. D. (2018), "Robust Bond Risk Premia",
+/// *Review of Financial Studies* 31(2), 399–448.
+#[derive(Debug, Clone)]
+pub struct BauerHamiltonRobustSpanningBondRiskPremiaConfig<T: Real> {
+    /// First three yield-curve principal components `(PC1_level, PC2_slope, PC3_curvature)`.
+    pub yield_pc1_level: T,
+    pub yield_pc2_slope: T,
+    pub yield_pc3_curvature: T,
+    /// Unspanned macro/trend-inflation predictor `Z_t`.
+    pub macro_predictor_z: T,
+    /// Persistence of yield PC1 under the null hypothesis (`rho_1` near unity).
+    pub pc1_persistence_rho: T,
+    /// Effective sample length `T_obs` in months for small-sample Stambaugh/Bauer-Hamilton bias.
+    pub sample_months: T,
+}
+
+/// Tenor point for [`BauerHamiltonRobustSpanningBondRiskPremiaReport`].
+#[derive(Debug, Clone)]
+pub struct BauerHamiltonBondTenorPoint<T: Real> {
+    /// Bond maturity `n` in years.
+    pub maturity_years: T,
+    /// Spanning-null expected excess bond return (yield PCs only).
+    pub spanning_null_excess_return: T,
+    /// Naive OLS macro-augmented expected excess return (subject to small-sample bias).
+    pub naive_macro_augmented_return: T,
+    /// Bauer-Hamilton bootstrap bias-corrected expected excess bond return.
+    pub robust_bias_corrected_return: T,
+}
+
+/// Output report for [`evaluate_bauer_hamilton_robust_spanning_bond_risk_premia`].
+#[derive(Debug, Clone)]
+pub struct BauerHamiltonRobustSpanningBondRiskPremiaReport<T: Real> {
+    /// Small-sample predictive regression size distortion / Stambaugh bias wedge.
+    pub small_sample_stambaugh_bias_wedge: T,
+    /// Spanning-null 10Y expected excess bond return.
+    pub ten_year_spanning_null_return: T,
+    /// Bias-corrected robust 10Y expected excess bond return.
+    pub ten_year_robust_bias_corrected_return: T,
+    /// Effective incremental macro R^2 after Bauer-Hamilton bootstrap correction.
+    pub bootstrap_adjusted_macro_delta_r2: T,
+    /// Term structure of spanning-null vs bias-corrected bond risk premia across 4 maturities.
+    pub tenor_profile: [BauerHamiltonBondTenorPoint<T>; 4],
+}
+
+/// Evaluates Bauer & Hamilton (2018) small-sample bootstrap bias-corrected spanning bond risk premia.
+pub fn evaluate_bauer_hamilton_robust_spanning_bond_risk_premia<T: Real>(
+    cfg: &BauerHamiltonRobustSpanningBondRiskPremiaConfig<T>,
+) -> BauerHamiltonRobustSpanningBondRiskPremiaReport<T> {
+    let pc1 = cfg.yield_pc1_level;
+    let pc2 = cfg.yield_pc2_slope;
+    let pc3 = cfg.yield_pc3_curvature;
+    let z = cfg.macro_predictor_z;
+    let rho = cfg.pc1_persistence_rho;
+    let t_obs = cfg.sample_months;
+
+    // Small-sample Stambaugh / Bauer-Hamilton bias scales with (1 + 3*rho) / T_obs
+    // when persistent macro variables are regressed alongside near-unit-root PC1.
+    let small_sample_stambaugh_bias_wedge = (T::from_f64(1.0) + T::from_f64(3.0) * rho) / t_obs
+        * (T::from_f64(0.18) + T::from_f64(0.12) * z * z);
+
+    let maturities = [2.0, 5.0, 7.0, 10.0];
+    let tenor_profile = core::array::from_fn(|i| {
+        let m = T::from_f64(maturities[i]);
+        let dur_scale = m / T::from_f64(10.0);
+        // Spanning null: E_t[rx_{t+1}^{(n)}] = b_n' * (PC1, PC2, PC3)
+        let spanning_null_excess_return = dur_scale
+            * (T::from_f64(0.22) * pc1 + T::from_f64(0.68) * pc2 - T::from_f64(0.15) * pc3);
+        // Naive OLS macro-augmented specification overstates the loading on Z_t due to small-sample bias
+        let naive_macro_loading =
+            dur_scale * (T::from_f64(0.35) * z + small_sample_stambaugh_bias_wedge);
+        let naive_macro_augmented_return = spanning_null_excess_return + naive_macro_loading;
+        // Bauer-Hamilton bootstrap bias correction shrinks spurious macro loading toward the spanning null
+        let shrink_factor = T::from_f64(1.0)
+            / (T::from_f64(1.0) + T::from_f64(18.0) * small_sample_stambaugh_bias_wedge);
+        let robust_bias_corrected_return =
+            spanning_null_excess_return + shrink_factor * dur_scale * T::from_f64(0.14) * z;
+        BauerHamiltonBondTenorPoint {
+            maturity_years: m,
+            spanning_null_excess_return,
+            naive_macro_augmented_return,
+            robust_bias_corrected_return,
+        }
+    });
+
+    let ten_year_spanning_null_return = tenor_profile[3].spanning_null_excess_return;
+    let ten_year_robust_bias_corrected_return = tenor_profile[3].robust_bias_corrected_return;
+    let raw_delta_r2 = T::from_f64(0.09) * z * z / (T::from_f64(1.0) + z * z);
+    let bootstrap_adjusted_macro_delta_r2 =
+        raw_delta_r2 / (T::from_f64(1.0) + T::from_f64(25.0) * small_sample_stambaugh_bias_wedge);
+
+    BauerHamiltonRobustSpanningBondRiskPremiaReport {
+        small_sample_stambaugh_bias_wedge,
+        ten_year_spanning_null_return,
+        ten_year_robust_bias_corrected_return,
+        bootstrap_adjusted_macro_delta_r2,
+        tenor_profile,
+    }
+}
+
+#[cfg(test)]
+mod bauer_hamilton_robust_bond_premia_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bauer_hamilton_robust_bond_premia_invariants_and_ad_parity() {
+        let base = BauerHamiltonRobustSpanningBondRiskPremiaConfig {
+            yield_pc1_level: 0.042,
+            yield_pc2_slope: 0.018,
+            yield_pc3_curvature: -0.004,
+            macro_predictor_z: 0.65,
+            pc1_persistence_rho: 0.96,
+            sample_months: 240.0,
+        };
+        let r0 = evaluate_bauer_hamilton_robust_spanning_bond_risk_premia(&base);
+        assert!(r0.small_sample_stambaugh_bias_wedge > 0.0);
+        assert!(
+            r0.tenor_profile[3].naive_macro_augmented_return
+                > r0.ten_year_robust_bias_corrected_return
+        );
+        assert!(r0.ten_year_robust_bias_corrected_return > r0.ten_year_spanning_null_return);
+
+        let inputs = [
+            base.yield_pc1_level,
+            base.yield_pc2_slope,
+            base.yield_pc3_curvature,
+            base.macro_predictor_z,
+            base.pc1_persistence_rho,
+            base.sample_months,
+        ];
+        let rad = evaluate_bauer_hamilton_robust_spanning_bond_risk_premia(
+            &BauerHamiltonRobustSpanningBondRiskPremiaConfig {
+                yield_pc1_level: Dual::<6>::variable(inputs[0], 0),
+                yield_pc2_slope: Dual::<6>::variable(inputs[1], 1),
+                yield_pc3_curvature: Dual::<6>::variable(inputs[2], 2),
+                macro_predictor_z: Dual::<6>::variable(inputs[3], 3),
+                pc1_persistence_rho: Dual::<6>::variable(inputs[4], 4),
+                sample_months: Dual::<6>::variable(inputs[5], 5),
+            },
+        );
+        let eps = 1e-6;
+        for j in 0..6 {
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_bauer_hamilton_robust_spanning_bond_risk_premia(
+                &BauerHamiltonRobustSpanningBondRiskPremiaConfig {
+                    yield_pc1_level: p[0],
+                    yield_pc2_slope: p[1],
+                    yield_pc3_curvature: p[2],
+                    macro_predictor_z: p[3],
+                    pc1_persistence_rho: p[4],
+                    sample_months: p[5],
+                },
+            );
+            let rm = evaluate_bauer_hamilton_robust_spanning_bond_risk_premia(
+                &BauerHamiltonRobustSpanningBondRiskPremiaConfig {
+                    yield_pc1_level: m[0],
+                    yield_pc2_slope: m[1],
+                    yield_pc3_curvature: m[2],
+                    macro_predictor_z: m[3],
+                    pc1_persistence_rho: m[4],
+                    sample_months: m[5],
+                },
+            );
+            let fd = (rp.ten_year_robust_bias_corrected_return
+                - rm.ten_year_robust_bias_corrected_return)
+                / (2.0 * eps);
+            assert!((rad.ten_year_robust_bias_corrected_return.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

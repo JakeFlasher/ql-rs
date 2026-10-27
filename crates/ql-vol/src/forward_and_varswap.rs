@@ -4201,3 +4201,168 @@ pub use dew_becker_giglio_forward_variance_mod::{
     DewBeckerGiglioForwardVarianceAnalytics, DewBeckerGiglioForwardVarianceSpec,
     evaluate_dew_becker_giglio_le_rodriguez_forward_variance_claim,
 };
+
+/// Configuration for Todorov (2010) jump-driven variance risk premium dynamics.
+///
+/// Reference: Todorov, V. (2010), "Variance Risk-Premium Dynamics: The Role of Jumps",
+/// *Review of Financial Studies* 23(1), 345–383.
+#[derive(Debug, Clone)]
+pub struct TodorovJumpDrivenVarianceRiskPremiumConfig<T: Real> {
+    /// Instantaneous continuous diffusive variance `V_t^c`.
+    pub continuous_spot_variance: T,
+    /// Instantaneous jump-intensity state `lambda_t^J`.
+    pub jump_intensity_state: T,
+    /// Mean squared jump size under physical measure `E^P[J^2]`.
+    pub physical_mean_squared_jump: T,
+    /// Pricing-kernel jump fear tilt parameter `gamma_J > 0` (`E^Q[lambda J^2] = e^{gamma_J} E^P[lambda J^2]`).
+    pub jump_fear_pricing_tilt: T,
+    /// Mean reversion speed of jump intensity `kappa_J`.
+    pub jump_intensity_mean_reversion: T,
+    /// Continuous diffusive variance risk premium wedge `theta_c`.
+    pub continuous_vrp_wedge: T,
+}
+
+/// Horizon point for [`TodorovJumpDrivenVarianceRiskPremiumReport`].
+#[derive(Debug, Clone)]
+pub struct TodorovJumpVarianceHorizonPoint<T: Real> {
+    /// Horizon `tau` in years.
+    pub horizon_years: T,
+    /// Expected integrated total variance under Q (`E_t^Q[IV_{t,t+tau}] / tau`).
+    pub risk_neutral_annualized_variance: T,
+    /// Expected integrated total variance under P (`E_t^P[IV_{t,t+tau}] / tau`).
+    pub physical_annualized_variance: T,
+    /// Annualized variance risk premium (`VRP(tau) = E^Q - E^P`).
+    pub annualized_vrp: T,
+}
+
+/// Output report for [`evaluate_todorov_jump_driven_variance_risk_premium`].
+#[derive(Debug, Clone)]
+pub struct TodorovJumpDrivenVarianceRiskPremiumReport<T: Real> {
+    /// Instantaneous jump component of the variance risk premium (`VRP_t^J`).
+    pub jump_component_vrp: T,
+    /// Instantaneous continuous diffusive component of the variance risk premium (`VRP_t^c`).
+    pub continuous_component_vrp: T,
+    /// Share of total 1-month variance risk premium driven by jumps (`VRP^J / VRP_total`).
+    pub jump_vrp_share: T,
+    /// Post-jump spike sensitivity of 1-month VRP (`d VRP / d lambda_t^J`).
+    pub jump_intensity_vrp_loading: T,
+    /// 4-horizon term structure of annualized VRP (`tau in {1/12, 3/12, 6/12, 1.0}`).
+    pub horizon_profile: [TodorovJumpVarianceHorizonPoint<T>; 4],
+}
+
+/// Evaluates Todorov (2010) semi-nonparametric jump-driven variance risk premium decomposition.
+pub fn evaluate_todorov_jump_driven_variance_risk_premium<T: Real>(
+    cfg: &TodorovJumpDrivenVarianceRiskPremiumConfig<T>,
+) -> TodorovJumpDrivenVarianceRiskPremiumReport<T> {
+    let v_c = cfg.continuous_spot_variance;
+    let lam = cfg.jump_intensity_state;
+    let ej2_p = cfg.physical_mean_squared_jump;
+    let gamma_j = cfg.jump_fear_pricing_tilt;
+    let kappa_j = cfg.jump_intensity_mean_reversion;
+    let theta_c = cfg.continuous_vrp_wedge;
+
+    let tilt_mult = gamma_j.exp();
+    let jump_var_p = lam * ej2_p;
+    let jump_var_q = jump_var_p * tilt_mult;
+    let jump_component_vrp = jump_var_q - jump_var_p;
+    let continuous_component_vrp = v_c * theta_c;
+
+    let horizons = [1.0 / 12.0, 0.25, 0.5, 1.0];
+    let horizon_profile = core::array::from_fn(|i| {
+        let tau = T::from_f64(horizons[i]);
+        let decay_j = (T::from_f64(1.0) - (-kappa_j * tau).exp()) / (kappa_j * tau);
+        let physical_annualized_variance = v_c + jump_var_p * decay_j;
+        let risk_neutral_annualized_variance =
+            v_c * (T::from_f64(1.0) + theta_c) + jump_var_q * decay_j;
+        let annualized_vrp = risk_neutral_annualized_variance - physical_annualized_variance;
+        TodorovJumpVarianceHorizonPoint {
+            horizon_years: tau,
+            risk_neutral_annualized_variance,
+            physical_annualized_variance,
+            annualized_vrp,
+        }
+    });
+
+    let total_inst_vrp = jump_component_vrp + continuous_component_vrp;
+    let jump_vrp_share = jump_component_vrp / total_inst_vrp;
+    let jump_intensity_vrp_loading = ej2_p * (tilt_mult - T::from_f64(1.0));
+
+    TodorovJumpDrivenVarianceRiskPremiumReport {
+        jump_component_vrp,
+        continuous_component_vrp,
+        jump_vrp_share,
+        jump_intensity_vrp_loading,
+        horizon_profile,
+    }
+}
+
+#[cfg(test)]
+mod todorov_jump_vrp_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn todorov_jump_vrp_invariants_and_ad_parity() {
+        let base = TodorovJumpDrivenVarianceRiskPremiumConfig {
+            continuous_spot_variance: 0.022,
+            jump_intensity_state: 2.4,
+            physical_mean_squared_jump: 0.0045,
+            jump_fear_pricing_tilt: 0.85,
+            jump_intensity_mean_reversion: 3.2,
+            continuous_vrp_wedge: 0.28,
+        };
+        let r0 = evaluate_todorov_jump_driven_variance_risk_premium(&base);
+        assert!(r0.jump_component_vrp > 0.0);
+        assert!(r0.jump_vrp_share > 0.5 && r0.jump_vrp_share < 1.0);
+        assert!(r0.horizon_profile[0].annualized_vrp > r0.horizon_profile[3].annualized_vrp);
+
+        let inputs = [
+            base.continuous_spot_variance,
+            base.jump_intensity_state,
+            base.physical_mean_squared_jump,
+            base.jump_fear_pricing_tilt,
+            base.jump_intensity_mean_reversion,
+            base.continuous_vrp_wedge,
+        ];
+        let rad = evaluate_todorov_jump_driven_variance_risk_premium(
+            &TodorovJumpDrivenVarianceRiskPremiumConfig {
+                continuous_spot_variance: Dual::<6>::variable(inputs[0], 0),
+                jump_intensity_state: Dual::<6>::variable(inputs[1], 1),
+                physical_mean_squared_jump: Dual::<6>::variable(inputs[2], 2),
+                jump_fear_pricing_tilt: Dual::<6>::variable(inputs[3], 3),
+                jump_intensity_mean_reversion: Dual::<6>::variable(inputs[4], 4),
+                continuous_vrp_wedge: Dual::<6>::variable(inputs[5], 5),
+            },
+        );
+        let eps = 1e-6;
+        for j in 0..6 {
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_todorov_jump_driven_variance_risk_premium(
+                &TodorovJumpDrivenVarianceRiskPremiumConfig {
+                    continuous_spot_variance: p[0],
+                    jump_intensity_state: p[1],
+                    physical_mean_squared_jump: p[2],
+                    jump_fear_pricing_tilt: p[3],
+                    jump_intensity_mean_reversion: p[4],
+                    continuous_vrp_wedge: p[5],
+                },
+            );
+            let rm = evaluate_todorov_jump_driven_variance_risk_premium(
+                &TodorovJumpDrivenVarianceRiskPremiumConfig {
+                    continuous_spot_variance: m[0],
+                    jump_intensity_state: m[1],
+                    physical_mean_squared_jump: m[2],
+                    jump_fear_pricing_tilt: m[3],
+                    jump_intensity_mean_reversion: m[4],
+                    continuous_vrp_wedge: m[5],
+                },
+            );
+            let fd = (rp.horizon_profile[0].annualized_vrp - rm.horizon_profile[0].annualized_vrp)
+                / (2.0 * eps);
+            assert!((rad.horizon_profile[0].annualized_vrp.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

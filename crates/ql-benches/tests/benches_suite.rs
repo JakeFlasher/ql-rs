@@ -7,7 +7,7 @@ fn benchmarks_verify_parity_and_optional_sota_speedups() {
     // parity paths during normal `cargo test`; timing gates are inherently
     // host-dependent and opt in through QL_RUN_TIMING_GATES=1.
     let rows = run_all_benchmark_suites_with_config(1, 3);
-    assert_eq!(rows.len(), 93);
+    assert_eq!(rows.len(), 94);
     for row in &rows {
         assert!(!row.id.is_empty());
         assert!(!row.description.is_empty());
@@ -508,5 +508,15 @@ fn suite93_workload_is_registered() {
         "93_ahn_dittmar_gallant_quadratic_term_structure_dunn_mcconnell_gnma_mbs_prepayment_feldhutter_schaefer_credit_spread_myth_carr_wu_short_maturity_smile_tail_brunnermeier_oehmke_maturity_rat_race_xva_carlson_khokher_titman_exhaustible_resource_bansal_dahlquist_state_dependent_uip_beaglehole_dybvig_zhou_extreme_bridge_barrier_liu_loewenstein_transaction_cost_no_trade_aumann_serrano_economic_riskiness_index_lee_mykland_nonparametric_jump_test_berk_green_naik_growth_options_sdf"
     );
     let row = ql_benches::benchmark_ahn_dittmar_gallant_quadratic_term_structure_dunn_mcconnell_gnma_mbs_prepayment_feldhutter_schaefer_credit_spread_myth_carr_wu_short_maturity_smile_tail_brunnermeier_oehmke_maturity_rat_race_xva_carlson_khokher_titman_exhaustible_resource_bansal_dahlquist_state_dependent_uip_beaglehole_dybvig_zhou_extreme_bridge_barrier_liu_loewenstein_transaction_cost_no_trade_aumann_serrano_economic_riskiness_index_lee_mykland_nonparametric_jump_test_berk_green_naik_growth_options_sdf(1);
+    assert!(row.parity_ok && row.max_abs_diff < 1e-3);
+}
+
+#[test]
+fn suite94_workload_is_registered() {
+    assert_eq!(
+        ql_benches::ALL_SUITES[93],
+        "94_bauer_hamilton_robust_bond_premia_lou_yan_zhang_treasury_auction_concession_giesecke_incomplete_info_cdo_todorov_jump_variance_risk_premium_johannes_sundaresan_collateral_swap_basis_hirshleifer_residual_risk_futures_engel_short_long_run_real_fx_puzzle_broadie_detemple_multi_asset_american_max_daniel_mota_rottke_santos_hedged_factors_brunnermeier_pedersen_predatory_trading_bollerslev_li_todorov_continuous_jump_beta_garleanu_kogan_panageas_displacement_sdf"
+    );
+    let row = ql_benches::benchmark_bauer_hamilton_robust_bond_premia_lou_yan_zhang_treasury_auction_concession_giesecke_incomplete_info_cdo_todorov_jump_variance_risk_premium_johannes_sundaresan_collateral_swap_basis_hirshleifer_residual_risk_futures_engel_short_long_run_real_fx_puzzle_broadie_detemple_multi_asset_american_max_daniel_mota_rottke_santos_hedged_factors_brunnermeier_pedersen_predatory_trading_bollerslev_li_todorov_continuous_jump_beta_garleanu_kogan_panageas_displacement_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }

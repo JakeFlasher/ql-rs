@@ -6017,3 +6017,160 @@ pub use gatheral_power_law_impact_mod::{
     GatheralPowerLawImpactAnalytics, GatheralPowerLawImpactSpec,
     evaluate_gatheral_power_law_no_dynamic_arbitrage_impact,
 };
+
+/// Configuration for Brunnermeier & Pedersen (2005) strategic predatory trading execution.
+///
+/// Reference: Brunnermeier, M. K., & Pedersen, L. H. (2005), "Predatory Trading",
+/// *Journal of Finance* 60(4), 1825–1863.
+#[derive(Debug, Clone)]
+pub struct BrunnermeierPedersenPredatoryTradingExecutionConfig<T: Real> {
+    /// Distressed trader's forced liquidation position `X_0 > 0`.
+    pub distressed_liquidation_size: T,
+    /// Permanent price impact slope `lambda_perm > 0` (`dP = lambda_perm * dQ`).
+    pub permanent_impact_lambda: T,
+    /// Temporary / instantaneous execution friction `eta_temp > 0`.
+    pub temporary_friction_eta: T,
+    /// Long-term investor holding/carrying cost rate `a_hold > 0` driving gradual price recovery.
+    pub arbitrageur_holding_cost: T,
+    /// Number of strategic predatory arbitrageurs `N_pred >= 1` front-running the distressed liquidation.
+    pub number_of_predators: T,
+}
+
+/// Execution-phase point for [`BrunnermeierPedersenPredatoryTradingExecutionReport`].
+#[derive(Debug, Clone)]
+pub struct BrunnermeierPedersenPredatoryPhasePoint<T: Real> {
+    /// Normalized execution time fraction `t / T_liq`.
+    pub normalized_time: T,
+    /// Remaining inventory of the distressed trader `X_t`.
+    pub distressed_remaining_inventory: T,
+    /// Cumulative price overshooting discount relative to fundamental value (`-\Delta P_t`).
+    pub price_overshooting_discount: T,
+}
+
+/// Output report for [`evaluate_brunnermeier_pedersen_predatory_trading_execution`].
+#[derive(Debug, Clone)]
+pub struct BrunnermeierPedersenPredatoryTradingExecutionReport<T: Real> {
+    /// Cooperative (no-predation) liquidation cost benchmark for the distressed trader (`0.5 * lambda * X_0^2 + ...`).
+    pub cooperative_liquidation_cost: T,
+    /// Predatory equilibrium liquidation shortfall suffered by the distressed trader.
+    pub predatory_distressed_liquidation_cost: T,
+    /// Expected profit captured by the predatory trader(s) from selling early and buying back in the trough.
+    pub predator_expected_front_running_profit: T,
+    /// Maximum price overshooting ratio relative to permanent fundamental impact (`\Delta P_{max} / (\lambda X_0) > 1`).
+    pub price_overshooting_amplification_ratio: T,
+    /// 4-point predatory liquidation & overshooting trajectory.
+    pub phase_profile: [BrunnermeierPedersenPredatoryPhasePoint<T>; 4],
+}
+
+/// Evaluates Brunnermeier & Pedersen (2005) strategic predatory trading and price overshooting.
+pub fn evaluate_brunnermeier_pedersen_predatory_trading_execution<T: Real>(
+    cfg: &BrunnermeierPedersenPredatoryTradingExecutionConfig<T>,
+) -> BrunnermeierPedersenPredatoryTradingExecutionReport<T> {
+    let x0 = cfg.distressed_liquidation_size;
+    let lam = cfg.permanent_impact_lambda;
+    let eta = cfg.temporary_friction_eta;
+    let a_hold = cfg.arbitrageur_holding_cost;
+    let n_pred = cfg.number_of_predators;
+
+    // Without predation, the distressed trader incurs 0.5 * lambda * X_0^2 plus temporary friction
+    let cooperative_liquidation_cost =
+        T::from_f64(0.5) * lam * x0 * x0 + eta * x0 * x0 * (T::from_f64(1.0) + a_hold);
+
+    // With N_pred strategic predators selling alongside the distressed trader during [0, T_liq] and buying back after,
+    // total selling flow is amplified by (1 + n_pred / (n_pred + 2)), causing price overshooting and extra shortfall.
+    let pred_amplification = n_pred / (n_pred + T::from_f64(2.0));
+    let price_overshooting_amplification_ratio =
+        T::from_f64(1.0) + T::from_f64(0.5) * pred_amplification / (T::from_f64(1.0) + a_hold);
+
+    let predatory_distressed_liquidation_cost =
+        cooperative_liquidation_cost * (T::from_f64(1.0) + T::from_f64(0.6) * pred_amplification);
+    let predator_expected_front_running_profit =
+        T::from_f64(0.25) * lam * x0 * x0 * pred_amplification / (T::from_f64(1.0) + eta / lam);
+
+    let time_grid = [0.25, 0.50, 0.75, 1.00];
+    let phase_profile = core::array::from_fn(|i| {
+        let tau = T::from_f64(time_grid[i]);
+        let distressed_remaining_inventory = x0 * (T::from_f64(1.0) - tau);
+        let price_overshooting_discount = lam * x0 * tau * price_overshooting_amplification_ratio;
+        BrunnermeierPedersenPredatoryPhasePoint {
+            normalized_time: tau,
+            distressed_remaining_inventory,
+            price_overshooting_discount,
+        }
+    });
+
+    BrunnermeierPedersenPredatoryTradingExecutionReport {
+        cooperative_liquidation_cost,
+        predatory_distressed_liquidation_cost,
+        predator_expected_front_running_profit,
+        price_overshooting_amplification_ratio,
+        phase_profile,
+    }
+}
+
+#[cfg(test)]
+mod brunnermeier_pedersen_predatory_trading_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn brunnermeier_pedersen_predatory_invariants_and_ad_parity() {
+        let base = BrunnermeierPedersenPredatoryTradingExecutionConfig {
+            distressed_liquidation_size: 12.0,
+            permanent_impact_lambda: 0.045,
+            temporary_friction_eta: 0.012,
+            arbitrageur_holding_cost: 0.15,
+            number_of_predators: 2.0,
+        };
+        let r0 = evaluate_brunnermeier_pedersen_predatory_trading_execution(&base);
+        assert!(r0.predatory_distressed_liquidation_cost > r0.cooperative_liquidation_cost);
+        assert!(r0.predator_expected_front_running_profit > 0.0);
+        assert!(r0.price_overshooting_amplification_ratio > 1.0);
+
+        let inputs = [
+            base.distressed_liquidation_size,
+            base.permanent_impact_lambda,
+            base.temporary_friction_eta,
+            base.arbitrageur_holding_cost,
+            base.number_of_predators,
+        ];
+        let rad = evaluate_brunnermeier_pedersen_predatory_trading_execution(
+            &BrunnermeierPedersenPredatoryTradingExecutionConfig {
+                distressed_liquidation_size: Dual::<5>::variable(inputs[0], 0),
+                permanent_impact_lambda: Dual::<5>::variable(inputs[1], 1),
+                temporary_friction_eta: Dual::<5>::variable(inputs[2], 2),
+                arbitrageur_holding_cost: Dual::<5>::variable(inputs[3], 3),
+                number_of_predators: Dual::<5>::variable(inputs[4], 4),
+            },
+        );
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_brunnermeier_pedersen_predatory_trading_execution(
+                &BrunnermeierPedersenPredatoryTradingExecutionConfig {
+                    distressed_liquidation_size: p[0],
+                    permanent_impact_lambda: p[1],
+                    temporary_friction_eta: p[2],
+                    arbitrageur_holding_cost: p[3],
+                    number_of_predators: p[4],
+                },
+            );
+            let rm = evaluate_brunnermeier_pedersen_predatory_trading_execution(
+                &BrunnermeierPedersenPredatoryTradingExecutionConfig {
+                    distressed_liquidation_size: m[0],
+                    permanent_impact_lambda: m[1],
+                    temporary_friction_eta: m[2],
+                    arbitrageur_holding_cost: m[3],
+                    number_of_predators: m[4],
+                },
+            );
+            let fd = (rp.predatory_distressed_liquidation_cost
+                - rm.predatory_distressed_liquidation_cost)
+                / (2.0 * eps);
+            assert!((rad.predatory_distressed_liquidation_cost.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

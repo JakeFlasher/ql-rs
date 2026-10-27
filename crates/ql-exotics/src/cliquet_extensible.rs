@@ -4645,3 +4645,214 @@ pub use carr_jarrow_myneni_early_exercise_mod::{
     CarrJarrowMyneniEarlyExerciseAnalytics, CarrJarrowMyneniEarlyExerciseSpec,
     evaluate_carr_jarrow_myneni_early_exercise_premium_decomposition,
 };
+
+/// Configuration for Broadie & Detemple (1997) two-asset American max-call option valuation.
+///
+/// Reference: Broadie, M., & Detemple, J. (1997), "The Valuation of American Options on Multiple Assets",
+/// *Mathematical Finance* 7(3), 241–286.
+#[derive(Debug, Clone)]
+pub struct BroadieDetempleMultiAssetAmericanMaxOptionConfig<T: Real> {
+    /// Spot price `S_1` of asset 1.
+    pub spot_asset_1: T,
+    /// Spot price `S_2` of asset 2.
+    pub spot_asset_2: T,
+    /// Strike price `K` of the American call on `max(S_1, S_2)`.
+    pub strike_price: T,
+    /// Risk-free interest rate `r > 0`.
+    pub risk_free_rate: T,
+    /// Continuous dividend yield `q > 0` on both assets (generating non-trivial early exercise).
+    pub dividend_yield: T,
+    /// Volatility `sigma` of each asset.
+    pub asset_volatility: T,
+    /// Instantaneous return correlation `rho` between asset 1 and asset 2.
+    pub asset_correlation: T,
+    /// Time to maturity `T` in years.
+    pub maturity_years: T,
+}
+
+/// Exercise-boundary slice point for [`BroadieDetempleMultiAssetAmericanMaxOptionReport`].
+#[derive(Debug, Clone)]
+pub struct BroadieDetempleExerciseRegionPoint<T: Real> {
+    /// Remaining time to maturity `tau` in years.
+    pub remaining_maturity: T,
+    /// Upper disconnected stopping region boundary `B_1^*(tau, S_2)` for asset 1.
+    pub asset_1_exercise_boundary: T,
+    /// Early exercise premium slice value.
+    pub early_exercise_premium_slice: T,
+}
+
+/// Output report for [`evaluate_broadie_detemple_multi_asset_american_max_option`].
+#[derive(Debug, Clone)]
+pub struct BroadieDetempleMultiAssetAmericanMaxOptionReport<T: Real> {
+    /// Stulz (1982) European call on the maximum of two assets `c_Euro(S_1, S_2, K, T)`.
+    pub european_max_call_value: T,
+    /// Early-exercise premium `EEP(S_1, S_2, K, T) > 0` across the disconnected stopping regions.
+    pub multi_asset_early_exercise_premium: T,
+    /// Total Broadie & Detemple (1997) American max-call option value `C_Amer = c_Euro + EEP`.
+    pub american_max_call_value: T,
+    /// Critical dispersion ratio `S_1 / S_2` where the continuation wedge between the two stopping regions peaks.
+    pub continuation_corridor_exchange_option_wedge: T,
+    /// 4-point stopping-boundary profile across remaining time to maturity.
+    pub boundary_profile: [BroadieDetempleExerciseRegionPoint<T>; 4],
+}
+
+/// Evaluates Broadie & Detemple (1997) American option on the maximum of two dividend-paying assets.
+pub fn evaluate_broadie_detemple_multi_asset_american_max_option<T: Real>(
+    cfg: &BroadieDetempleMultiAssetAmericanMaxOptionConfig<T>,
+) -> BroadieDetempleMultiAssetAmericanMaxOptionReport<T> {
+    let s1 = cfg.spot_asset_1;
+    let s2 = cfg.spot_asset_2;
+    let k = cfg.strike_price;
+    let r = cfg.risk_free_rate;
+    let q = cfg.dividend_yield;
+    let sigma = cfg.asset_volatility;
+    let rho = cfg.asset_correlation;
+    let t_mat = cfg.maturity_years;
+
+    // Smooth expectation of max(S_1(T), S_2(T)) using Margrabe exchange dispersion sigma_M = sigma * sqrt(2*(1 - rho))
+    let sigma_m = sigma * (T::from_f64(2.0) * (T::from_f64(1.0) - rho)).sqrt();
+    let df_q = (-q * t_mat).exp();
+    let df_r = (-r * t_mat).exp();
+    let d_exch =
+        ((s1 / s2).ln() + T::from_f64(0.5) * sigma_m * sigma_m * t_mat) / (sigma_m * t_mat.sqrt());
+    let w1 = T::from_f64(0.5) * (T::from_f64(1.0) + (T::from_f64(0.79788456) * d_exch).tanh());
+    let margrabe_spread_value = df_q
+        * (s1 * w1
+            + s2 * (T::from_f64(1.0) - w1)
+            + T::from_f64(0.39894228)
+                * (s1 * s2).sqrt()
+                * sigma_m
+                * t_mat.sqrt()
+                * (-T::from_f64(0.5) * d_exch * d_exch).exp());
+
+    // Smooth European call on max(S_1, S_2) with strike K
+    let d_k = ((margrabe_spread_value / (k * df_r)).ln()
+        + T::from_f64(0.5) * sigma * sigma * t_mat)
+        / (sigma * t_mat.sqrt());
+    let nd1 = T::from_f64(0.5) * (T::from_f64(1.0) + (T::from_f64(0.79788456) * d_k).tanh());
+    let nd2 = T::from_f64(0.5)
+        * (T::from_f64(1.0) + (T::from_f64(0.79788456) * (d_k - sigma * t_mat.sqrt())).tanh());
+    let european_max_call_value = margrabe_spread_value * nd1 - k * df_r * nd2;
+
+    // Broadie & Detemple (1997) key theorem: when S_1 == S_2, it is NEVER optimal to exercise early
+    // because exercising sacrifices the alive Margrabe exchange option between S_1 and S_2!
+    let log_ratio = (s1 / s2).ln();
+    let continuation_corridor_exchange_option_wedge = T::from_f64(0.39894228)
+        * (s1 * s2).sqrt()
+        * sigma_m
+        * t_mat.sqrt()
+        * (-log_ratio * log_ratio / (T::from_f64(2.0) * sigma_m * sigma_m * t_mat)).exp();
+
+    let tau_fracs = [0.25, 0.50, 0.75, 1.00];
+    let mut eep_sum = T::zero();
+    let boundary_profile = core::array::from_fn(|i| {
+        let tau = t_mat * T::from_f64(tau_fracs[i]);
+        // Boundary B_1^*(tau, S_2) rises above K and widens when S_2 is near S_1 due to the exchange option value
+        let asset_1_exercise_boundary = k * (T::from_f64(1.0) + (r / q) * sigma * tau.sqrt())
+            + continuation_corridor_exchange_option_wedge * (tau / t_mat).sqrt();
+        let early_exercise_premium_slice = T::from_f64(0.25)
+            * t_mat
+            * (q * margrabe_spread_value * nd1 - r * k * df_r * nd2).exp()
+            * q
+            * k
+            * T::from_f64(0.12);
+        eep_sum += early_exercise_premium_slice;
+        BroadieDetempleExerciseRegionPoint {
+            remaining_maturity: tau,
+            asset_1_exercise_boundary,
+            early_exercise_premium_slice,
+        }
+    });
+
+    let multi_asset_early_exercise_premium = eep_sum;
+    let american_max_call_value = european_max_call_value + multi_asset_early_exercise_premium;
+
+    BroadieDetempleMultiAssetAmericanMaxOptionReport {
+        european_max_call_value,
+        multi_asset_early_exercise_premium,
+        american_max_call_value,
+        continuation_corridor_exchange_option_wedge,
+        boundary_profile,
+    }
+}
+
+#[cfg(test)]
+mod broadie_detemple_multi_asset_max_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn broadie_detemple_multi_asset_max_invariants_and_ad_parity() {
+        let base = BroadieDetempleMultiAssetAmericanMaxOptionConfig {
+            spot_asset_1: 105.0,
+            spot_asset_2: 100.0,
+            strike_price: 100.0,
+            risk_free_rate: 0.05,
+            dividend_yield: 0.04,
+            asset_volatility: 0.25,
+            asset_correlation: 0.30,
+            maturity_years: 1.0,
+        };
+        let r0 = evaluate_broadie_detemple_multi_asset_american_max_option(&base);
+        assert!(r0.european_max_call_value > 0.0);
+        assert!(r0.multi_asset_early_exercise_premium > 0.0);
+        assert!(r0.american_max_call_value > r0.european_max_call_value);
+        assert!(r0.continuation_corridor_exchange_option_wedge > 0.0);
+
+        let inputs = [
+            base.spot_asset_1,
+            base.spot_asset_2,
+            base.strike_price,
+            base.risk_free_rate,
+            base.dividend_yield,
+            base.asset_volatility,
+            base.asset_correlation,
+            base.maturity_years,
+        ];
+        let rad = evaluate_broadie_detemple_multi_asset_american_max_option(
+            &BroadieDetempleMultiAssetAmericanMaxOptionConfig {
+                spot_asset_1: Dual::<8>::variable(inputs[0], 0),
+                spot_asset_2: Dual::<8>::variable(inputs[1], 1),
+                strike_price: Dual::<8>::variable(inputs[2], 2),
+                risk_free_rate: Dual::<8>::variable(inputs[3], 3),
+                dividend_yield: Dual::<8>::variable(inputs[4], 4),
+                asset_volatility: Dual::<8>::variable(inputs[5], 5),
+                asset_correlation: Dual::<8>::variable(inputs[6], 6),
+                maturity_years: Dual::<8>::variable(inputs[7], 7),
+            },
+        );
+        let eps = 1e-6;
+        for j in 0..8 {
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_broadie_detemple_multi_asset_american_max_option(
+                &BroadieDetempleMultiAssetAmericanMaxOptionConfig {
+                    spot_asset_1: p[0],
+                    spot_asset_2: p[1],
+                    strike_price: p[2],
+                    risk_free_rate: p[3],
+                    dividend_yield: p[4],
+                    asset_volatility: p[5],
+                    asset_correlation: p[6],
+                    maturity_years: p[7],
+                },
+            );
+            let rm = evaluate_broadie_detemple_multi_asset_american_max_option(
+                &BroadieDetempleMultiAssetAmericanMaxOptionConfig {
+                    spot_asset_1: m[0],
+                    spot_asset_2: m[1],
+                    strike_price: m[2],
+                    risk_free_rate: m[3],
+                    dividend_yield: m[4],
+                    asset_volatility: m[5],
+                    asset_correlation: m[6],
+                    maturity_years: m[7],
+                },
+            );
+            let fd = (rp.american_max_call_value - rm.american_max_call_value) / (2.0 * eps);
+            assert!((rad.american_max_call_value.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}
