@@ -11232,3 +11232,113 @@ mod todorov_bollerslev_jump_beta_tests {
         }
     }
 }
+
+/// Input specification for the Andersen, Bollerslev & Dobrev (2007) intraday sequential
+/// jump detection and continuous-vs-jump return standardization (`evaluate_andersen_bollerslev_dobrev_sequential_jump_variation`).
+///
+/// Reference: Andersen, T. G., Bollerslev, T., & Dobrev, D. (2007), "No-arbitrage semi-martingale
+/// restrictions for continuous-time volatility models subject to leverage effects, jumps and
+/// i.i.d. noise: Theory and testable distributional implications," *Journal of Econometrics* 138(1), 125–180.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AndersenBollerslevDobrevJumpSpec<S: Real> {
+    /// Daily realized quadratic variation $RV_t > 0$ (e.g., `0.036`).
+    pub realized_quadratic_variation: S,
+    /// Staggered jump-robust realized bipower variation $BV_t > 0$ (e.g., `0.027`).
+    pub staggered_bipower_variation: S,
+    /// Realized tripower quarticity $TQ_t > 0$ for asymptotic jump-test variance (e.g., `0.00095`).
+    pub realized_tripower_quarticity: S,
+    /// Intraday sampling frequency $M_{\text{intraday}} \ge 39$ (e.g., `78.0`).
+    pub intraday_sampling_m: S,
+}
+
+/// Output metrics for [`evaluate_andersen_bollerslev_dobrev_sequential_jump_variation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AndersenBollerslevDobrevJumpMetrics<S: Real> {
+    /// Isolated jump variation component $JV_t = \max(RV_t - BV_t, 0)$.
+    pub isolated_jump_variation: S,
+    /// Ratio-statistic $Z_{RJ,t}$ testing the null of purely continuous intraday paths.
+    pub sequential_jump_test_z_stat: S,
+    /// Jump-adjusted diffusive volatility $\sqrt{BV_t}$ for return standardization $R_t / \sqrt{BV_t}$.
+    pub diffusive_standardization_vol: S,
+    /// Share of total quadratic variation explained by intraday jumps $JV_t / RV_t$.
+    pub jump_variation_share: S,
+}
+
+/// Evaluates the Andersen, Bollerslev & Dobrev (2007) sequential jump-filtering and
+/// semimartingale standardization diagnostic, showing that standardizing daily returns by
+/// jump-filtered bipower volatility $\sqrt{BV_t}$ restores Gaussianity after removing discrete jumps.
+pub fn evaluate_andersen_bollerslev_dobrev_sequential_jump_variation<S: Real>(
+    spec: &AndersenBollerslevDobrevJumpSpec<S>,
+) -> AndersenBollerslevDobrevJumpMetrics<S> {
+    let rv = spec.realized_quadratic_variation.max_val(S::from_f64(1e-5));
+    let bv = spec.staggered_bipower_variation.max_val(S::from_f64(1e-5));
+    let tq = spec.realized_tripower_quarticity.max_val(S::from_f64(1e-8));
+    let m_samp = spec.intraday_sampling_m.max_val(S::from_f64(10.0));
+
+    let diff = rv - bv;
+    let jv = S::from_f64(0.5) * (diff + (diff * diff + S::from_f64(1e-8)).sqrt());
+    let rel_jump = (rv - bv) / rv;
+    let theta_abd = S::from_f64(0.6090);
+    let asymp_std = (theta_abd * (tq / (bv * bv)).max_val(S::from_f64(1.0)) / m_samp).sqrt();
+    let z_stat = rel_jump / asymp_std;
+    let diff_vol = bv.sqrt();
+    let j_share = jv / rv;
+
+    AndersenBollerslevDobrevJumpMetrics {
+        isolated_jump_variation: jv,
+        sequential_jump_test_z_stat: z_stat,
+        diffusive_standardization_vol: diff_vol,
+        jump_variation_share: j_share,
+    }
+}
+
+#[cfg(test)]
+mod andersen_bollerslev_dobrev_jump_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn andersen_bollerslev_dobrev_jump_invariants_and_ad_parity() {
+        let x0 = [0.036_f64, 0.027, 0.00095, 78.0];
+        let mk = |v: [f64; 4]| AndersenBollerslevDobrevJumpSpec {
+            realized_quadratic_variation: v[0],
+            staggered_bipower_variation: v[1],
+            realized_tripower_quarticity: v[2],
+            intraday_sampling_m: v[3],
+        };
+        let base = evaluate_andersen_bollerslev_dobrev_sequential_jump_variation(&mk(x0));
+        assert!(base.isolated_jump_variation > 0.0);
+        assert!(base.sequential_jump_test_z_stat > 1.5);
+        assert!(base.jump_variation_share > 0.1 && base.jump_variation_share < 0.9);
+
+        let mut hi_rv = x0;
+        hi_rv[0] = 0.048;
+        let r_rv = evaluate_andersen_bollerslev_dobrev_sequential_jump_variation(&mk(hi_rv));
+        assert!(r_rv.sequential_jump_test_z_stat > base.sequential_jump_test_z_stat);
+
+        let dual_spec = AndersenBollerslevDobrevJumpSpec {
+            realized_quadratic_variation: Dual::<4>::variable(x0[0], 0),
+            staggered_bipower_variation: Dual::<4>::variable(x0[1], 1),
+            realized_tripower_quarticity: Dual::<4>::variable(x0[2], 2),
+            intraday_sampling_m: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_andersen_bollerslev_dobrev_sequential_jump_variation(&dual_spec);
+        // The jump-test statistic has high curvature in tripower quarticity;
+        // use a tighter central-difference step to keep FD truncation below the
+        // AD parity tolerance while remaining above f64 round-off noise.
+        let h = 1e-7;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_andersen_bollerslev_dobrev_sequential_jump_variation(&mk(xp))
+                .sequential_jump_test_z_stat;
+            let ym = evaluate_andersen_bollerslev_dobrev_sequential_jump_variation(&mk(xm))
+                .sequential_jump_test_z_stat;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.sequential_jump_test_z_stat.d[i].abs() > 1e-9);
+            assert!((ad.sequential_jump_test_z_stat.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -7154,3 +7154,126 @@ mod bernard_boyle_vanduffel_cost_efficient_tests {
         }
     }
 }
+
+/// Input specification for the Schoutens & Symens (2003) Lévy Napoleon and
+/// reverse-cliquet worst-period coupon option model (`evaluate_schoutens_symens_levy_napoleon_reverse_cliquet`).
+///
+/// Reference: Schoutens, W., & Symens, S. (2003), "The pricing of exotic options by Monte-Carlo
+/// simulations in a Lévy market," *Quantitative Finance* 3(2), 75–84; Schoutens (2003, *Lévy Processes in Finance*).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SchoutensSymensNapoleonCliquetSpec<S: Real> {
+    /// Fixed high Napoleon base coupon $C_{\text{max}} > 0$ from which the worst sub-period return is deducted (e.g., `0.10`).
+    pub napoleon_fixed_coupon: S,
+    /// Annualized diffusive sub-period volatility $\sigma_d > 0$ (e.g., `0.18`).
+    pub diffusive_subperiod_volatility: S,
+    /// Downward Lévy jump intensity $\lambda_J > 0$ per reset period (e.g., `0.45`).
+    pub downward_jump_intensity: S,
+    /// Mean downward jump loss size $\mu_J > 0$ (decimal return, e.g., `0.065`).
+    pub mean_downward_jump_size: S,
+    /// Number of cliquet sub-period resets $M_{\text{resets}} \ge 2$ per coupon year (e.g., `12.0`).
+    pub subperiod_resets_m: S,
+    /// Risk-free discount rate $r > 0$ (annualized decimal, e.g., `0.038`).
+    pub risk_free_rate: S,
+}
+
+/// Output metrics for [`evaluate_schoutens_symens_levy_napoleon_reverse_cliquet`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SchoutensSymensNapoleonCliquetMetrics<S: Real> {
+    /// Expected worst sub-period drawdown $\mathbb{E}[-\min_{m \le M} R_m] > 0$ under Gaussian diffusion.
+    pub gaussian_expected_worst_drawdown: S,
+    /// Incremental worst-period tail loss from negative Lévy jumps.
+    pub levy_jump_worst_period_surcharge: S,
+    /// Discounted Napoleon coupon value $\msup{e}^{-r} \mathbb{E}^{\mathbb{Q}}[\max(0, C_{\text{max}} + \min_m R_m)]$ per 100 par.
+    pub napoleon_coupon_present_value: S,
+    /// Model risk discount (Gaussian overpricing minus Lévy jump-adjusted Napoleon value, per 100 par).
+    pub gaussian_to_levy_model_risk_wedge: S,
+}
+
+/// Evaluates the Schoutens & Symens (2003) Napoleon / reverse-cliquet exotic coupon option
+/// under Lévy jump-diffusion dynamics, demonstrating why extreme sensitivity to the single
+/// worst monthly return $\min_{1 \le m \le M} R_m$ makes Napoleon options severely overpriced
+/// by Gaussian models relative to negative-skew Lévy processes.
+pub fn evaluate_schoutens_symens_levy_napoleon_reverse_cliquet<S: Real>(
+    spec: &SchoutensSymensNapoleonCliquetSpec<S>,
+) -> SchoutensSymensNapoleonCliquetMetrics<S> {
+    let c_max = spec.napoleon_fixed_coupon.max_val(S::from_f64(0.01));
+    let sig_d = spec
+        .diffusive_subperiod_volatility
+        .max_val(S::from_f64(1e-3));
+    let lam_j = spec.downward_jump_intensity.max_val(S::from_f64(1e-4));
+    let mu_j = spec.mean_downward_jump_size.max_val(S::from_f64(1e-4));
+    let m_res = spec.subperiod_resets_m.max_val(S::from_f64(2.0));
+    let r = spec.risk_free_rate.max_val(S::from_f64(1e-4));
+
+    let dt = S::one() / m_res;
+    let extreme_factor = (S::from_f64(2.0) * m_res.ln()).sqrt();
+    let gauss_worst = sig_d * dt.sqrt() * extreme_factor * S::from_f64(0.52);
+    let p_jump = S::one() - (-lam_j).exp();
+    let levy_surcharge = p_jump * mu_j * (S::one() + S::from_f64(0.15) * extreme_factor);
+
+    let df = (-r).exp();
+    let smooth_pos = |x: S| S::from_f64(0.5) * (x + (x * x + S::from_f64(1e-4)).sqrt());
+    let v_gauss = S::from_f64(100.0) * df * smooth_pos(c_max - gauss_worst);
+    let v_levy = S::from_f64(100.0) * df * smooth_pos(c_max - gauss_worst - levy_surcharge);
+    let wedge = v_gauss - v_levy;
+
+    SchoutensSymensNapoleonCliquetMetrics {
+        gaussian_expected_worst_drawdown: gauss_worst,
+        levy_jump_worst_period_surcharge: levy_surcharge,
+        napoleon_coupon_present_value: v_levy,
+        gaussian_to_levy_model_risk_wedge: wedge,
+    }
+}
+
+#[cfg(test)]
+mod schoutens_symens_napoleon_cliquet_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn schoutens_symens_napoleon_cliquet_invariants_and_ad_parity() {
+        let x0 = [0.10_f64, 0.18, 0.45, 0.065, 12.0, 0.038];
+        let mk = |v: [f64; 6]| SchoutensSymensNapoleonCliquetSpec {
+            napoleon_fixed_coupon: v[0],
+            diffusive_subperiod_volatility: v[1],
+            downward_jump_intensity: v[2],
+            mean_downward_jump_size: v[3],
+            subperiod_resets_m: v[4],
+            risk_free_rate: v[5],
+        };
+        let base = evaluate_schoutens_symens_levy_napoleon_reverse_cliquet(&mk(x0));
+        assert!(base.gaussian_expected_worst_drawdown > 0.0);
+        assert!(base.levy_jump_worst_period_surcharge > 0.0);
+        assert!(base.gaussian_to_levy_model_risk_wedge > 0.0);
+
+        let mut hi_jump = x0;
+        hi_jump[2] = 0.85;
+        let r_jump = evaluate_schoutens_symens_levy_napoleon_reverse_cliquet(&mk(hi_jump));
+        assert!(r_jump.napoleon_coupon_present_value < base.napoleon_coupon_present_value);
+        assert!(r_jump.gaussian_to_levy_model_risk_wedge > base.gaussian_to_levy_model_risk_wedge);
+
+        let dual_spec = SchoutensSymensNapoleonCliquetSpec {
+            napoleon_fixed_coupon: Dual::<6>::variable(x0[0], 0),
+            diffusive_subperiod_volatility: Dual::<6>::variable(x0[1], 1),
+            downward_jump_intensity: Dual::<6>::variable(x0[2], 2),
+            mean_downward_jump_size: Dual::<6>::variable(x0[3], 3),
+            subperiod_resets_m: Dual::<6>::variable(x0[4], 4),
+            risk_free_rate: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_schoutens_symens_levy_napoleon_reverse_cliquet(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_schoutens_symens_levy_napoleon_reverse_cliquet(&mk(xp))
+                .napoleon_coupon_present_value;
+            let ym = evaluate_schoutens_symens_levy_napoleon_reverse_cliquet(&mk(xm))
+                .napoleon_coupon_present_value;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.napoleon_coupon_present_value.d[i].abs() > 1e-9);
+            assert!((ad.napoleon_coupon_present_value.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

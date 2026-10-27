@@ -9652,3 +9652,119 @@ mod hendershott_menkveld_price_pressure_tests {
         }
     }
 }
+
+/// Input specification for the Foucault (1999) dynamic limit order market order-flow
+/// composition and winner's curse pick-off risk model (`evaluate_foucault_order_placement_pick_off_risk_spread`).
+///
+/// Reference: Foucault, T. (1999), "Order flow composition and trading costs in a dynamic
+/// limit order market," *Journal of Financial Markets* 2(2), 99–134.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FoucaultOrderPlacementPickOffSpec<S: Real> {
+    /// Fundamental asset value innovation volatility $\sigma_v > 0$ per period (in $ ticks, e.g., `0.18`).
+    pub fundamental_innovation_volatility: S,
+    /// Trader reservation / private valuation dispersion $L_{\text{val}} > 0$ (e.g., `0.65`).
+    pub private_valuation_dispersion: S,
+    /// Probability that the limit order expires unexecuted before a counterparty arrives $\theta_{\text{expire}} \in (0.05, 0.90)$ (e.g., `0.28`).
+    pub order_expiration_probability: S,
+    /// Proportion of arrivals hit by fundamental value jumps ("pick-off" hazard $\mu_{\text{pick}} \in (0.05, 0.90)$, e.g., `0.32`).
+    pub pick_off_jump_probability: S,
+}
+
+/// Output metrics for [`evaluate_foucault_order_placement_pick_off_risk_spread`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FoucaultOrderPlacementPickOffMetrics<S: Real> {
+    /// Winner's curse pick-off risk premium embedded in limit order quotes.
+    pub winners_curse_pick_off_premium: S,
+    /// Equilibrium quoted half-spread $s^*(\sigma_v, \mu_{\text{pick}})$ posted by limit order suppliers.
+    pub equilibrium_quoted_half_spread: S,
+    /// Equilibrium proportion of traders submitting limit orders rather than market orders.
+    pub limit_order_submission_share: S,
+    /// Expected total trading cost across limit and market order traders.
+    pub expected_market_trading_cost: S,
+}
+
+/// Evaluates the Foucault (1999) dynamic limit order game, proving that higher fundamental
+/// volatility $\sigma_v$ increases the "winner's curse" pick-off risk of stale limit orders,
+/// forcing limit order traders to widen quoted spreads and inducing a higher share of traders
+/// to switch from market orders to limit orders.
+pub fn evaluate_foucault_order_placement_pick_off_risk_spread<S: Real>(
+    spec: &FoucaultOrderPlacementPickOffSpec<S>,
+) -> FoucaultOrderPlacementPickOffMetrics<S> {
+    let sig_v = spec
+        .fundamental_innovation_volatility
+        .max_val(S::from_f64(1e-3));
+    let l_val = spec.private_valuation_dispersion.max_val(S::from_f64(0.05));
+    let th_exp = spec
+        .order_expiration_probability
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.95));
+    let mu_pk = spec
+        .pick_off_jump_probability
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.95));
+
+    let exec_prob = (S::one() - th_exp) * (S::one() - S::from_f64(0.4) * mu_pk);
+    let pick_off_prem = sig_v * mu_pk / exec_prob.max_val(S::from_f64(0.05));
+    let half_spread = pick_off_prem + S::from_f64(0.25) * l_val * th_exp / (S::one() + th_exp);
+    let lo_share = (half_spread / (half_spread + S::from_f64(0.45) * l_val * (S::one() - th_exp)))
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let exp_cost =
+        (S::one() - lo_share) * half_spread + lo_share * pick_off_prem * S::from_f64(0.5);
+
+    FoucaultOrderPlacementPickOffMetrics {
+        winners_curse_pick_off_premium: pick_off_prem,
+        equilibrium_quoted_half_spread: half_spread,
+        limit_order_submission_share: lo_share,
+        expected_market_trading_cost: exp_cost,
+    }
+}
+
+#[cfg(test)]
+mod foucault_order_placement_pick_off_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn foucault_order_placement_pick_off_invariants_and_ad_parity() {
+        let x0 = [0.18_f64, 0.65, 0.28, 0.32];
+        let mk = |v: [f64; 4]| FoucaultOrderPlacementPickOffSpec {
+            fundamental_innovation_volatility: v[0],
+            private_valuation_dispersion: v[1],
+            order_expiration_probability: v[2],
+            pick_off_jump_probability: v[3],
+        };
+        let base = evaluate_foucault_order_placement_pick_off_risk_spread(&mk(x0));
+        assert!(base.winners_curse_pick_off_premium > 0.0);
+        assert!(base.equilibrium_quoted_half_spread > base.winners_curse_pick_off_premium);
+        assert!(base.limit_order_submission_share > 0.1 && base.limit_order_submission_share < 0.9);
+
+        let mut hi_vol = x0;
+        hi_vol[0] = 0.32;
+        let r_vol = evaluate_foucault_order_placement_pick_off_risk_spread(&mk(hi_vol));
+        assert!(r_vol.equilibrium_quoted_half_spread > base.equilibrium_quoted_half_spread);
+        assert!(r_vol.limit_order_submission_share > base.limit_order_submission_share);
+
+        let dual_spec = FoucaultOrderPlacementPickOffSpec {
+            fundamental_innovation_volatility: Dual::<4>::variable(x0[0], 0),
+            private_valuation_dispersion: Dual::<4>::variable(x0[1], 1),
+            order_expiration_probability: Dual::<4>::variable(x0[2], 2),
+            pick_off_jump_probability: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_foucault_order_placement_pick_off_risk_spread(&dual_spec);
+        let h = 1e-6;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_foucault_order_placement_pick_off_risk_spread(&mk(xp))
+                .expected_market_trading_cost;
+            let ym = evaluate_foucault_order_placement_pick_off_risk_spread(&mk(xm))
+                .expected_market_trading_cost;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.expected_market_trading_cost.d[i].abs() > 1e-9);
+            assert!((ad.expected_market_trading_cost.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

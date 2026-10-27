@@ -11534,3 +11534,129 @@ mod pastor_veronesi_technological_sdf_tests {
         }
     }
 }
+
+/// Input configuration for the Kogan, Papanikolaou & Stoffman (2020) technological
+/// innovation, creative destruction, and cohort consumption inequality SDF model (`evaluate_kogan_papanikolaou_stoffman_technological_innovation_inequality_sdf`).
+///
+/// Reference: Kogan, L., Papanikolaou, D., & Stoffman, N. (2020), "Technological innovation,
+/// resource allocation, and growth," *Journal of Political Economy* 128(3), 855–906.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KoganPapanikolaouStoffmanTechConfig<S: Real> {
+    /// Embodied frontier innovation arrival intensity $\lambda_{\text{innov}} > 0$ (e.g., `0.18`).
+    pub frontier_innovation_arrival_rate: S,
+    /// Incumbent human-capital and asset displacement share $\delta_{\text{disp}} \in (0.05, 0.80)$ (e.g., `0.26`).
+    pub incumbent_displacement_share: S,
+    /// Growth-option share of firm market value $V_{\text{growth}} / V_{\text{firm}} \in (0.05, 0.95)$ (e.g., `0.62`).
+    pub firm_growth_option_share: S,
+    /// Representative stockholder relative risk aversion $\gamma > 1$ (e.g., `6.5`).
+    pub stockholder_risk_aversion: S,
+    /// Aggregate output diffusive volatility $\sigma_y > 0$ (e.g., `0.032`).
+    pub aggregate_output_volatility: S,
+}
+
+/// Output report for [`evaluate_kogan_papanikolaou_stoffman_technological_innovation_inequality_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KoganPapanikolaouStoffmanTechReport<S: Real> {
+    /// Negative market price of embodied technological innovation risk $\lambda_{\text{tech}} < 0$.
+    pub negative_innovation_risk_price: S,
+    /// Value-minus-growth displacement risk premium in basis points.
+    pub value_minus_growth_displacement_bps: S,
+    /// Firm-specific expected excess return in basis points.
+    pub firm_equilibrium_risk_premium_bps: S,
+    /// Implied stochastic discount factor volatility $\sigma(M_{t+1}/M_t)$.
+    pub implied_sdf_volatility: S,
+}
+
+/// Evaluates the Kogan, Papanikolaou & Stoffman (2020) general equilibrium asset pricing model
+/// with embodied technological innovation and limited inter-cohort risk sharing, showing why
+/// frontier innovations redistribute wealth away from incumbent shareholders and command a
+/// negative price of risk ($\lambda_{\text{tech}} < 0$), generating a positive value premium.
+pub fn evaluate_kogan_papanikolaou_stoffman_technological_innovation_inequality_sdf<S: Real>(
+    cfg: &KoganPapanikolaouStoffmanTechConfig<S>,
+) -> KoganPapanikolaouStoffmanTechReport<S> {
+    let lam_in = cfg
+        .frontier_innovation_arrival_rate
+        .max_val(S::from_f64(1e-4));
+    let disp = cfg
+        .incumbent_displacement_share
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95));
+    let g_share = cfg
+        .firm_growth_option_share
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+    let gam = cfg.stockholder_risk_aversion.max_val(S::from_f64(0.50));
+    let sig_y = cfg.aggregate_output_volatility.max_val(S::from_f64(1e-3));
+
+    let neg_tech_price = -gam * disp * lam_in.sqrt();
+    let vmg_bps = S::from_f64(10_000.0) * (-neg_tech_price) * disp * S::from_f64(0.38);
+    let base_erp_bps = S::from_f64(10_000.0) * gam * sig_y * sig_y * S::from_f64(6.5);
+    let firm_erp_bps =
+        base_erp_bps + (S::one() - g_share) * vmg_bps - S::from_f64(0.35) * g_share * vmg_bps;
+    let sdf_vol = (gam * gam * sig_y * sig_y + neg_tech_price * neg_tech_price).sqrt();
+
+    KoganPapanikolaouStoffmanTechReport {
+        negative_innovation_risk_price: neg_tech_price,
+        value_minus_growth_displacement_bps: vmg_bps,
+        firm_equilibrium_risk_premium_bps: firm_erp_bps,
+        implied_sdf_volatility: sdf_vol,
+    }
+}
+
+#[cfg(test)]
+mod kogan_papanikolaou_stoffman_tech_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kogan_papanikolaou_stoffman_tech_sdf_invariants_and_ad_parity() {
+        let x0 = [0.18_f64, 0.26, 0.62, 6.5, 0.032];
+        let mk = |v: [f64; 5]| KoganPapanikolaouStoffmanTechConfig {
+            frontier_innovation_arrival_rate: v[0],
+            incumbent_displacement_share: v[1],
+            firm_growth_option_share: v[2],
+            stockholder_risk_aversion: v[3],
+            aggregate_output_volatility: v[4],
+        };
+        let base =
+            evaluate_kogan_papanikolaou_stoffman_technological_innovation_inequality_sdf(&mk(x0));
+        assert!(base.negative_innovation_risk_price < 0.0);
+        assert!(base.value_minus_growth_displacement_bps > 50.0);
+        assert!(base.implied_sdf_volatility > 0.20);
+
+        let mut value_firm = x0;
+        value_firm[2] = 0.20;
+        let r_val = evaluate_kogan_papanikolaou_stoffman_technological_innovation_inequality_sdf(
+            &mk(value_firm),
+        );
+        assert!(r_val.firm_equilibrium_risk_premium_bps > base.firm_equilibrium_risk_premium_bps);
+
+        let dual_cfg = KoganPapanikolaouStoffmanTechConfig {
+            frontier_innovation_arrival_rate: Dual::<5>::variable(x0[0], 0),
+            incumbent_displacement_share: Dual::<5>::variable(x0[1], 1),
+            firm_growth_option_share: Dual::<5>::variable(x0[2], 2),
+            stockholder_risk_aversion: Dual::<5>::variable(x0[3], 3),
+            aggregate_output_volatility: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad =
+            evaluate_kogan_papanikolaou_stoffman_technological_innovation_inequality_sdf(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_kogan_papanikolaou_stoffman_technological_innovation_inequality_sdf(
+                &mk(xp),
+            )
+            .firm_equilibrium_risk_premium_bps;
+            let ym = evaluate_kogan_papanikolaou_stoffman_technological_innovation_inequality_sdf(
+                &mk(xm),
+            )
+            .firm_equilibrium_risk_premium_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.firm_equilibrium_risk_premium_bps.d[i].abs() > 1e-9);
+            assert!((ad.firm_equilibrium_risk_premium_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

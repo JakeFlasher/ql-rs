@@ -6461,3 +6461,122 @@ mod bech_klee_fed_funds_bargaining_tests {
         }
     }
 }
+
+/// Input specification for the Hamilton (1996) daily reserve maintenance period
+/// and settlement-Wednesday federal funds rate model (`evaluate_hamilton_daily_reserve_maintenance_fed_funds`).
+///
+/// Reference: Hamilton, J. D. (1996), "The daily market for federal funds,"
+/// *Journal of Political Economy* 104(1), 26–56.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HamiltonDailyReserveFedFundsSpec<S: Real> {
+    /// Target / baseline interbank federal funds rate $i_{\text{target}} > 0$ (annualized decimal, e.g., `0.045`).
+    pub baseline_fed_funds_rate: S,
+    /// Discount window penalty spread over target $\pi_{\text{dw}} > 0$ (annualized decimal, e.g., `0.0075`).
+    pub discount_window_penalty_spread: S,
+    /// Cumulative reserve deficiency ratio $z_t$ relative to settlement requirement (e.g., `0.32`).
+    pub reserve_deficiency_z_score: S,
+    /// Line-of-defense transaction / overnight carry friction $\delta_{\text{line}} > 0$ breaking the martingale hypothesis (e.g., `0.0012`).
+    pub line_of_defense_friction: S,
+    /// Remaining days in the two-week reserve maintenance period $D_{\text{rem}} \ge 1$ (e.g., `2.0`).
+    pub remaining_maintenance_days: S,
+}
+
+/// Output metrics for [`evaluate_hamilton_daily_reserve_maintenance_fed_funds`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HamiltonDailyReserveFedFundsMetrics<S: Real> {
+    /// Probability of end-of-period reserve deficiency forcing discount window borrowing $\Phi(z_t / \sqrt{D_{\text{rem}}})$.
+    pub settlement_deficiency_probability: S,
+    /// Expected martingale violation drift $i_t - \mathbb{E}_t[i_{T_{\text{settle}}}]$ in basis points.
+    pub martingale_departure_wedge_bps: S,
+    /// Settlement-Wednesday conditional rate volatility amplification in basis points.
+    pub settlement_day_volatility_bps: S,
+    /// Equilibrium daily federal funds rate in basis points.
+    pub equilibrium_daily_fed_funds_bps: S,
+}
+
+/// Evaluates the Hamilton (1996) daily federal funds reserve-maintenance model, showing why
+/// line-of-defense reserve accounting frictions violate the martingale hypothesis across the
+/// two-week maintenance period and generate sharp rate spikes and volatility on settlement Wednesday.
+pub fn evaluate_hamilton_daily_reserve_maintenance_fed_funds<S: Real>(
+    spec: &HamiltonDailyReserveFedFundsSpec<S>,
+) -> HamiltonDailyReserveFedFundsMetrics<S> {
+    let i_base = spec.baseline_fed_funds_rate.max_val(S::from_f64(1e-4));
+    let pen = spec
+        .discount_window_penalty_spread
+        .max_val(S::from_f64(1e-4));
+    let z_def = spec.reserve_deficiency_z_score;
+    let fric = spec.line_of_defense_friction.max_val(S::from_f64(1e-5));
+    let d_rem = spec.remaining_maintenance_days.max_val(S::from_f64(0.50));
+
+    let eff_z = z_def / d_rem.sqrt();
+    let p_short = eff_z.norm_cdf();
+    let phi_z = eff_z.norm_pdf();
+
+    let mart_wedge_bps = S::from_f64(10_000.0)
+        * fric
+        * (S::one() + S::from_f64(1.5) / d_rem)
+        * (S::one() + S::from_f64(0.2) * p_short);
+    let settle_vol_bps =
+        S::from_f64(10_000.0) * pen * phi_z / d_rem.sqrt() + S::from_f64(0.5) * mart_wedge_bps;
+    let eq_rate_bps = S::from_f64(10_000.0) * (i_base + pen * p_short) - mart_wedge_bps;
+
+    HamiltonDailyReserveFedFundsMetrics {
+        settlement_deficiency_probability: p_short,
+        martingale_departure_wedge_bps: mart_wedge_bps,
+        settlement_day_volatility_bps: settle_vol_bps,
+        equilibrium_daily_fed_funds_bps: eq_rate_bps,
+    }
+}
+
+#[cfg(test)]
+mod hamilton_daily_reserve_fed_funds_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn hamilton_daily_reserve_fed_funds_invariants_and_ad_parity() {
+        let x0 = [0.045_f64, 0.0075, 0.32, 0.0012, 2.0];
+        let mk = |v: [f64; 5]| HamiltonDailyReserveFedFundsSpec {
+            baseline_fed_funds_rate: v[0],
+            discount_window_penalty_spread: v[1],
+            reserve_deficiency_z_score: v[2],
+            line_of_defense_friction: v[3],
+            remaining_maintenance_days: v[4],
+        };
+        let base = evaluate_hamilton_daily_reserve_maintenance_fed_funds(&mk(x0));
+        assert!(
+            base.settlement_deficiency_probability > 0.5
+                && base.settlement_deficiency_probability < 1.0
+        );
+        assert!(base.martingale_departure_wedge_bps > 0.0);
+        assert!(base.settlement_day_volatility_bps > 0.0);
+
+        let mut settle_wed = x0;
+        settle_wed[4] = 1.0;
+        let r_wed = evaluate_hamilton_daily_reserve_maintenance_fed_funds(&mk(settle_wed));
+        assert!(r_wed.settlement_day_volatility_bps > base.settlement_day_volatility_bps);
+
+        let dual_spec = HamiltonDailyReserveFedFundsSpec {
+            baseline_fed_funds_rate: Dual::<5>::variable(x0[0], 0),
+            discount_window_penalty_spread: Dual::<5>::variable(x0[1], 1),
+            reserve_deficiency_z_score: Dual::<5>::variable(x0[2], 2),
+            line_of_defense_friction: Dual::<5>::variable(x0[3], 3),
+            remaining_maintenance_days: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_hamilton_daily_reserve_maintenance_fed_funds(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_hamilton_daily_reserve_maintenance_fed_funds(&mk(xp))
+                .equilibrium_daily_fed_funds_bps;
+            let ym = evaluate_hamilton_daily_reserve_maintenance_fed_funds(&mk(xm))
+                .equilibrium_daily_fed_funds_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.equilibrium_daily_fed_funds_bps.d[i].abs() > 1e-9);
+            assert!((ad.equilibrium_daily_fed_funds_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -7119,3 +7119,124 @@ mod archer_ling_mcgill_constrained_mbs_tests {
         }
     }
 }
+
+/// Input specification for the Mattey & Wallace (2001) regional housing-price cycle
+/// dispersion and heterogeneous mortgage pool burnout model (`evaluate_mattey_wallace_housing_price_dispersion_mbs_burnout`).
+///
+/// Reference: Mattey, J., & Wallace, N. (2001), "Housing-price cycles and prepayment rates of
+/// U.S. mortgage pools," *Real Estate Economics* 29(4), 521–554.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MatteyWallaceHousingMbsSpec<S: Real> {
+    /// Refinancing coupon incentive $c_{\text{pool}} - r_{\text{mtg}} > 0$ (decimal, e.g., `0.015`).
+    pub refinancing_coupon_spread: S,
+    /// Cumulative mean home-price appreciation since pool origination $\Delta \ln H_t$ (e.g., `0.08`).
+    pub cumulative_house_price_growth: S,
+    /// Cross-sectional regional house-price dispersion $\sigma_H > 0$ within the pool (e.g., `0.18`).
+    pub regional_price_dispersion: S,
+    /// Cumulative prior refinancing burnout factor $B_t \in (0, 1)$ (e.g., `0.35`).
+    pub cumulative_pool_burnout: S,
+    /// Remaining pool effective duration $D_{\text{eff}} > 0$ in years (e.g., `6.5`).
+    pub effective_duration_years: S,
+}
+
+/// Output metrics for [`evaluate_mattey_wallace_housing_price_dispersion_mbs_burnout`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MatteyWallaceHousingMbsMetrics<S: Real> {
+    /// Share of pool borrowers above the home-equity refinancing threshold $\Phi((\Delta \ln H_t + 0.10)/\sigma_H)$.
+    pub positive_equity_eligible_share: S,
+    /// Burnout- and house-price-adjusted Conditional Prepayment Rate (CPR, annualized decimal).
+    pub housing_adjusted_cpr: S,
+    /// Prepayment attenuation wedge due to regional negative-equity lock-in and burnout.
+    pub equity_burnout_cpr_attenuation: S,
+    /// Equilibrium MBS pass-through price per 100 par.
+    pub pass_through_pool_price: S,
+}
+
+/// Evaluates the Mattey & Wallace (2001) housing-price dispersion MBS prepayment model,
+/// demonstrating that cross-sectional house-price variance and cumulative burnout jointly
+/// govern the proportion of borrowers able to exercise in-the-money refinancing options.
+pub fn evaluate_mattey_wallace_housing_price_dispersion_mbs_burnout<S: Real>(
+    spec: &MatteyWallaceHousingMbsSpec<S>,
+) -> MatteyWallaceHousingMbsMetrics<S> {
+    let refi = spec.refinancing_coupon_spread;
+    let h_grow = spec.cumulative_house_price_growth;
+    let sig_h = spec.regional_price_dispersion.max_val(S::from_f64(0.02));
+    let burn = spec
+        .cumulative_pool_burnout
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95));
+    let dur = spec.effective_duration_years.max_val(S::from_f64(0.50));
+
+    let z_eq = (h_grow + S::from_f64(0.10)) / sig_h;
+    let elig_share = z_eq.norm_cdf();
+    let unconstrained_cpr = S::from_f64(0.06)
+        + S::from_f64(0.38)
+            / (S::one() + (-S::from_f64(140.0) * (refi - S::from_f64(0.006))).exp());
+    let burnout_mult = (-S::from_f64(0.85) * burn).exp();
+    let adj_cpr = unconstrained_cpr * elig_share * burnout_mult;
+    let atten = unconstrained_cpr - adj_cpr;
+
+    let price = S::from_f64(100.0)
+        + S::from_f64(100.0)
+            * dur
+            * (refi * (S::one() - S::from_f64(1.4) * adj_cpr) + S::from_f64(0.04) * atten);
+
+    MatteyWallaceHousingMbsMetrics {
+        positive_equity_eligible_share: elig_share,
+        housing_adjusted_cpr: adj_cpr,
+        equity_burnout_cpr_attenuation: atten,
+        pass_through_pool_price: price,
+    }
+}
+
+#[cfg(test)]
+mod mattey_wallace_housing_mbs_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn mattey_wallace_housing_mbs_invariants_and_ad_parity() {
+        let x0 = [0.015_f64, 0.08, 0.18, 0.35, 6.5];
+        let mk = |v: [f64; 5]| MatteyWallaceHousingMbsSpec {
+            refinancing_coupon_spread: v[0],
+            cumulative_house_price_growth: v[1],
+            regional_price_dispersion: v[2],
+            cumulative_pool_burnout: v[3],
+            effective_duration_years: v[4],
+        };
+        let base = evaluate_mattey_wallace_housing_price_dispersion_mbs_burnout(&mk(x0));
+        assert!(
+            base.positive_equity_eligible_share > 0.5 && base.positive_equity_eligible_share < 1.0
+        );
+        assert!(base.housing_adjusted_cpr > 0.05);
+        assert!(base.equity_burnout_cpr_attenuation > 0.0);
+
+        let mut hi_burn = x0;
+        hi_burn[3] = 0.65;
+        let r_burn = evaluate_mattey_wallace_housing_price_dispersion_mbs_burnout(&mk(hi_burn));
+        assert!(r_burn.housing_adjusted_cpr < base.housing_adjusted_cpr);
+
+        let dual_spec = MatteyWallaceHousingMbsSpec {
+            refinancing_coupon_spread: Dual::<5>::variable(x0[0], 0),
+            cumulative_house_price_growth: Dual::<5>::variable(x0[1], 1),
+            regional_price_dispersion: Dual::<5>::variable(x0[2], 2),
+            cumulative_pool_burnout: Dual::<5>::variable(x0[3], 3),
+            effective_duration_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_mattey_wallace_housing_price_dispersion_mbs_burnout(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_mattey_wallace_housing_price_dispersion_mbs_burnout(&mk(xp))
+                .pass_through_pool_price;
+            let ym = evaluate_mattey_wallace_housing_price_dispersion_mbs_burnout(&mk(xm))
+                .pass_through_pool_price;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.pass_through_pool_price.d[i].abs() > 1e-9);
+            assert!((ad.pass_through_pool_price.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

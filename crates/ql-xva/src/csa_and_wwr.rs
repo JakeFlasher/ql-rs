@@ -11822,3 +11822,129 @@ mod kenyon_post_crisis_basis_xva_tests {
         }
     }
 }
+
+/// Input specification for the Bielecki & Crépey (2014) Markovian BSDE dynamic hedging
+/// of counterparty exposure with asymmetric funding and collateral rates (`evaluate_bielecki_crepey_markovian_bsde_bilateral_xva`).
+///
+/// Reference: Bielecki, T. R., & Crépey, S. (2014), "Dynamic hedging of counterparty exposure,"
+/// *Mathematics and Financial Economics* 8(4), 393–433.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BieleckiCrepeyMarkovianBsdeXvaSpec<S: Real> {
+    /// Clean mark-to-market exposure $P_t > 0$ (in $ millions, e.g., `18.0`).
+    pub clean_exposure_value: S,
+    /// Posted CSA variation margin fraction $\alpha_{\text{CSA}} \in (0, 1)$ (e.g., `0.65`).
+    pub csa_collateralization_ratio: S,
+    /// Asymmetric borrowing-minus-lending treasury funding spread $b_f^+ - b_f^- > 0$ (annualized decimal, e.g., `0.0085`).
+    pub asymmetric_funding_spread: S,
+    /// Counterparty jump-to-default intensity $\lambda_C > 0$ (annualized decimal, e.g., `0.022`).
+    pub counterparty_default_intensity: S,
+    /// Imperfect default-jump hedge residual variance $\sigma_{\text{hedge}}^2 > 0$ (e.g., `0.032`).
+    pub unhedged_jump_residual_variance: S,
+    /// Remaining contract maturity $T > 0$ in years (e.g., `4.0`).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_bielecki_crepey_markovian_bsde_bilateral_xva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BieleckiCrepeyMarkovianBsdeXvaMetrics<S: Real> {
+    /// Uncollateralized default-gap CVA component $\text{CVA}_{\text{gap}}$.
+    pub markovian_gap_cva: S,
+    /// Nonlinear BSDE driver asymmetric funding cost $\text{FVA}_{\text{BSDE}}$.
+    pub asymmetric_bsde_funding_cost: S,
+    /// Min-variance dynamic jump-hedging residual adjustment.
+    pub jump_hedging_residual_adjustment: S,
+    /// Total Bielecki–Crépey Markovian BSDE bilateral XVA $\Theta_t$.
+    pub total_markovian_bsde_xva: S,
+}
+
+/// Evaluates the Bielecki & Crépey (2014) Markovian BSDE counterparty valuation and dynamic
+/// hedging engine, combining uncollateralized exposure gap CVA, nonlinear asymmetric funding
+/// BSDE drift, and residual jump-to-default hedging error.
+pub fn evaluate_bielecki_crepey_markovian_bsde_bilateral_xva<S: Real>(
+    spec: &BieleckiCrepeyMarkovianBsdeXvaSpec<S>,
+) -> BieleckiCrepeyMarkovianBsdeXvaMetrics<S> {
+    let p_clean = spec.clean_exposure_value.max_val(S::from_f64(0.10));
+    let alpha_csa = spec
+        .csa_collateralization_ratio
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+    let s_fund = spec.asymmetric_funding_spread.max_val(S::from_f64(1e-5));
+    let lam_c = spec
+        .counterparty_default_intensity
+        .max_val(S::from_f64(1e-4));
+    let var_h = spec
+        .unhedged_jump_residual_variance
+        .max_val(S::from_f64(1e-5));
+    let t = spec.maturity_years.max_val(S::from_f64(0.10));
+
+    let uncoll_gap = p_clean * (S::one() - alpha_csa);
+    let lgd = S::from_f64(0.60);
+    let eff_annuity = (S::one() - (-(lam_c + s_fund) * t).exp()) / (lam_c + s_fund);
+
+    let gap_cva = lgd * uncoll_gap * lam_c * eff_annuity;
+    let bsde_fva = uncoll_gap * s_fund * eff_annuity * (S::one() + S::from_f64(0.25) * alpha_csa);
+    let hedge_adj = p_clean
+        * (var_h * lam_c * t).sqrt()
+        * S::from_f64(0.18)
+        * (S::one() - S::from_f64(0.5) * alpha_csa);
+    let total_xva = gap_cva + bsde_fva + hedge_adj;
+
+    BieleckiCrepeyMarkovianBsdeXvaMetrics {
+        markovian_gap_cva: gap_cva,
+        asymmetric_bsde_funding_cost: bsde_fva,
+        jump_hedging_residual_adjustment: hedge_adj,
+        total_markovian_bsde_xva: total_xva,
+    }
+}
+
+#[cfg(test)]
+mod bielecki_crepey_markovian_bsde_xva_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bielecki_crepey_markovian_bsde_xva_invariants_and_ad_parity() {
+        let x0 = [18.0_f64, 0.65, 0.0085, 0.022, 0.032, 4.0];
+        let mk = |v: [f64; 6]| BieleckiCrepeyMarkovianBsdeXvaSpec {
+            clean_exposure_value: v[0],
+            csa_collateralization_ratio: v[1],
+            asymmetric_funding_spread: v[2],
+            counterparty_default_intensity: v[3],
+            unhedged_jump_residual_variance: v[4],
+            maturity_years: v[5],
+        };
+        let base = evaluate_bielecki_crepey_markovian_bsde_bilateral_xva(&mk(x0));
+        assert!(base.markovian_gap_cva > 0.0);
+        assert!(base.asymmetric_bsde_funding_cost > 0.0);
+        assert!(base.total_markovian_bsde_xva > base.markovian_gap_cva);
+
+        let mut higher_csa = x0;
+        higher_csa[1] = 0.85;
+        let r_csa = evaluate_bielecki_crepey_markovian_bsde_bilateral_xva(&mk(higher_csa));
+        assert!(r_csa.total_markovian_bsde_xva < base.total_markovian_bsde_xva);
+
+        let dual_spec = BieleckiCrepeyMarkovianBsdeXvaSpec {
+            clean_exposure_value: Dual::<6>::variable(x0[0], 0),
+            csa_collateralization_ratio: Dual::<6>::variable(x0[1], 1),
+            asymmetric_funding_spread: Dual::<6>::variable(x0[2], 2),
+            counterparty_default_intensity: Dual::<6>::variable(x0[3], 3),
+            unhedged_jump_residual_variance: Dual::<6>::variable(x0[4], 4),
+            maturity_years: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_bielecki_crepey_markovian_bsde_bilateral_xva(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_bielecki_crepey_markovian_bsde_bilateral_xva(&mk(xp))
+                .total_markovian_bsde_xva;
+            let ym = evaluate_bielecki_crepey_markovian_bsde_bilateral_xva(&mk(xm))
+                .total_markovian_bsde_xva;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.total_markovian_bsde_xva.d[i].abs() > 1e-9);
+            assert!((ad.total_markovian_bsde_xva.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

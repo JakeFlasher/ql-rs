@@ -7575,3 +7575,140 @@ mod herbertsson_matrix_contagion_cdo_tests {
         }
     }
 }
+
+/// Input specification for the Longstaff & Rajan (2008) three-factor portfolio credit
+/// jump-loss CDO pricing model (`evaluate_longstaff_rajan_three_factor_portfolio_credit_cdo`).
+///
+/// Reference: Longstaff, F. A., & Rajan, A. (2008), "An empirical analysis of the pricing of
+/// collateralized debt obligations," *Journal of Finance* 63(2), 529–563.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LongstaffRajanThreeFactorCdoSpec<S: Real> {
+    /// Idiosyncratic single-name default arrival intensity $\lambda_1 > 0$ (mean jump size $0.48\%$, e.g., `0.85`).
+    pub idiosyncratic_jump_intensity: S,
+    /// Sector/industry cluster default arrival intensity $\lambda_2 > 0$ (mean jump size $6.0\%$, e.g., `0.16`).
+    pub sector_cluster_jump_intensity: S,
+    /// Macroeconomic catastrophic default arrival intensity $\lambda_3 > 0$ (mean jump size $35.0\%$, e.g., `0.018`).
+    pub catastrophic_macro_jump_intensity: S,
+    /// Tranche attachment point $K_A \in [0, 0.30)$ (e.g., `0.07`).
+    pub tranche_attachment: S,
+    /// Tranche detachment point $K_D > K_A$ (e.g., `0.10`).
+    pub tranche_detachment: S,
+    /// Maturity horizon $T > 0$ in years (e.g., `5.0`).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_longstaff_rajan_three_factor_portfolio_credit_cdo`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LongstaffRajanThreeFactorCdoMetrics<S: Real> {
+    /// Total expected annualized portfolio loss rate $\sum_{k=1}^3 \gamma_k \lambda_k$ (in basis points).
+    pub total_portfolio_loss_rate_bps: S,
+    /// Share of portfolio loss attributable to sector and catastrophic jump factors.
+    pub systemic_cluster_loss_share: S,
+    /// Expected cumulative tranche loss fraction over $[0, T]$.
+    pub expected_tranche_loss_fraction: S,
+    /// Fair Longstaff–Rajan three-factor CDO tranche spread in basis points.
+    pub three_factor_tranche_spread_bps: S,
+}
+
+/// Evaluates the Longstaff & Rajan (2008) three-factor Poisson jump portfolio loss model for
+/// CDX/iTraxx tranches, decomposing index losses into firm-specific ($0.48\%$), sector-wide ($6\%$),
+/// and economy-wide ($35\%$) jump processes that explain equity, mezzanine, and senior tranche spreads simultaneously.
+pub fn evaluate_longstaff_rajan_three_factor_portfolio_credit_cdo<S: Real>(
+    spec: &LongstaffRajanThreeFactorCdoSpec<S>,
+) -> LongstaffRajanThreeFactorCdoMetrics<S> {
+    let lam1 = spec.idiosyncratic_jump_intensity.max_val(S::from_f64(1e-4));
+    let lam2 = spec
+        .sector_cluster_jump_intensity
+        .max_val(S::from_f64(1e-4));
+    let lam3 = spec
+        .catastrophic_macro_jump_intensity
+        .max_val(S::from_f64(1e-5));
+    let ka = spec.tranche_attachment.max_val(S::from_f64(0.001));
+    let kd = spec.tranche_detachment.max_val(ka + S::from_f64(0.01));
+    let t = spec.maturity_years.max_val(S::from_f64(0.25));
+
+    let g1 = S::from_f64(0.0048);
+    let g2 = S::from_f64(0.060);
+    let g3 = S::from_f64(0.350);
+
+    let l1 = g1 * lam1;
+    let l2 = g2 * lam2;
+    let l3 = g3 * lam3;
+    let l_tot = l1 + l2 + l3;
+    let loss_bps = S::from_f64(10_000.0) * l_tot;
+    let sys_share = (l2 + l3) / l_tot.max_val(S::from_f64(1e-6));
+
+    let width = kd - ka;
+    let mean_l = l_tot * t;
+    let var_l = (g1 * g1 * lam1 + g2 * g2 * lam2 + g3 * g3 * lam3) * t;
+    let std_l = var_l.max_val(S::from_f64(1e-6)).sqrt();
+
+    let call_smooth = |k: S| -> S {
+        let d = (mean_l - k) / std_l;
+        (mean_l - k) * d.norm_cdf() + std_l * d.norm_pdf()
+    };
+    let tr_loss = ((call_smooth(ka) - call_smooth(kd)) / width)
+        .max_val(S::from_f64(1e-5))
+        .min_val(S::from_f64(0.99));
+    let spread_bps =
+        S::from_f64(10_000.0) * tr_loss / (t * (S::one() - S::from_f64(0.5) * tr_loss));
+
+    LongstaffRajanThreeFactorCdoMetrics {
+        total_portfolio_loss_rate_bps: loss_bps,
+        systemic_cluster_loss_share: sys_share,
+        expected_tranche_loss_fraction: tr_loss,
+        three_factor_tranche_spread_bps: spread_bps,
+    }
+}
+
+#[cfg(test)]
+mod longstaff_rajan_three_factor_cdo_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn longstaff_rajan_three_factor_cdo_invariants_and_ad_parity() {
+        let x0 = [0.85_f64, 0.16, 0.018, 0.07, 0.10, 5.0];
+        let mk = |v: [f64; 6]| LongstaffRajanThreeFactorCdoSpec {
+            idiosyncratic_jump_intensity: v[0],
+            sector_cluster_jump_intensity: v[1],
+            catastrophic_macro_jump_intensity: v[2],
+            tranche_attachment: v[3],
+            tranche_detachment: v[4],
+            maturity_years: v[5],
+        };
+        let base = evaluate_longstaff_rajan_three_factor_portfolio_credit_cdo(&mk(x0));
+        assert!(base.total_portfolio_loss_rate_bps > 100.0);
+        assert!(base.systemic_cluster_loss_share > 0.3 && base.systemic_cluster_loss_share < 0.95);
+        assert!(base.three_factor_tranche_spread_bps > 50.0);
+
+        let mut hi_cat = x0;
+        hi_cat[2] = 0.035;
+        let r_cat = evaluate_longstaff_rajan_three_factor_portfolio_credit_cdo(&mk(hi_cat));
+        assert!(r_cat.three_factor_tranche_spread_bps > base.three_factor_tranche_spread_bps);
+
+        let dual_spec = LongstaffRajanThreeFactorCdoSpec {
+            idiosyncratic_jump_intensity: Dual::<6>::variable(x0[0], 0),
+            sector_cluster_jump_intensity: Dual::<6>::variable(x0[1], 1),
+            catastrophic_macro_jump_intensity: Dual::<6>::variable(x0[2], 2),
+            tranche_attachment: Dual::<6>::variable(x0[3], 3),
+            tranche_detachment: Dual::<6>::variable(x0[4], 4),
+            maturity_years: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_longstaff_rajan_three_factor_portfolio_credit_cdo(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_longstaff_rajan_three_factor_portfolio_credit_cdo(&mk(xp))
+                .three_factor_tranche_spread_bps;
+            let ym = evaluate_longstaff_rajan_three_factor_portfolio_credit_cdo(&mk(xm))
+                .three_factor_tranche_spread_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.three_factor_tranche_spread_bps.d[i].abs() > 1e-9);
+            assert!((ad.three_factor_tranche_spread_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

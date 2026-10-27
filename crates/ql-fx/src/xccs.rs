@@ -5871,3 +5871,123 @@ mod akram_rime_sarno_high_frequency_cip_tests {
         }
     }
 }
+
+/// Input specification for the Chaboud, Chiquoine, Hjalmarsson & Vega (2014) algorithmic
+/// trading triangular arbitrage and FX price discovery efficiency model (`evaluate_chaboud_chiquoine_hjalmarsson_vega_algorithmic_fx_arbitrage`).
+///
+/// Reference: Chaboud, A. P., Chiquoine, B., Hjalmarsson, E., & Vega, C. (2014),
+/// "Rise of the machines: Algorithmic trading in the foreign exchange market,"
+/// *Journal of Finance* 69(5), 2045–2087.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChaboudChiquoineHjalmarssonVegaSpec<S: Real> {
+    /// Share of EBS electronic volume executed by algorithmic traders $\alpha_{\text{algo}} \in (0.05, 0.95)$ (e.g., `0.64`).
+    pub algorithmic_trading_share: S,
+    /// Pre-algo baseline triangular arbitrage discrepancy in basis points (e.g., `2.80`).
+    pub baseline_triangular_discrepancy_bps: S,
+    /// Human order-flow price impact parameter $\lambda_{\text{human}} > 0$ (bps per $100M, e.g., `1.45`).
+    pub human_order_flow_impact_bps: S,
+    /// Correlated algorithmic liquidity-taking synchronicity $\rho_{\text{algo}} \in (0, 1)$ (e.g., `0.38`).
+    pub algorithmic_flow_correlation: S,
+    /// High-frequency return autocorrelation horizon $\tau_{\text{hf}} > 0$ in seconds (e.g., `5.0`).
+    pub quote_refresh_seconds: S,
+}
+
+/// Output metrics for [`evaluate_chaboud_chiquoine_hjalmarsson_vega_algorithmic_fx_arbitrage`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChaboudChiquoineHjalmarssonVegaMetrics<S: Real> {
+    /// Residual triangular arbitrage deviation (EUR/USD * USD/JPY vs EUR/JPY) in basis points.
+    pub residual_triangular_arbitrage_bps: S,
+    /// High-frequency return autocorrelation decay reduction from algorithmic quote updates.
+    pub autocorrelation_efficiency_gain: S,
+    /// Effective cross-currency price discovery impact in basis points.
+    pub composite_price_discovery_impact_bps: S,
+    /// Net algorithmic market-quality efficiency score.
+    pub algorithmic_fx_efficiency_score: S,
+}
+
+/// Evaluates the Chaboud, Chiquoine, Hjalmarsson & Vega (2014) empirical model of algorithmic
+/// FX trading on EBS, quantifying how machine participation eliminates triangular arbitrage
+/// violations and reduces high-frequency return autocorrelation while human order flow remains
+/// the primary driver of fundamental exchange-rate innovations.
+pub fn evaluate_chaboud_chiquoine_hjalmarsson_vega_algorithmic_fx_arbitrage<S: Real>(
+    spec: &ChaboudChiquoineHjalmarssonVegaSpec<S>,
+) -> ChaboudChiquoineHjalmarssonVegaMetrics<S> {
+    let a_share = spec
+        .algorithmic_trading_share
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+    let tri0 = spec
+        .baseline_triangular_discrepancy_bps
+        .max_val(S::from_f64(0.05));
+    let lam_h = spec.human_order_flow_impact_bps.max_val(S::from_f64(0.05));
+    let rho_a = spec
+        .algorithmic_flow_correlation
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+    let tau_s = spec.quote_refresh_seconds.max_val(S::from_f64(0.20));
+
+    let res_tri_bps =
+        tri0 * (-S::from_f64(2.4) * a_share / (S::one() + S::from_f64(0.1) * tau_s)).exp();
+    let autocorr_gain = (tri0 - res_tri_bps) / (S::one() + S::from_f64(0.35) * rho_a);
+    let impact_bps = (S::one() - S::from_f64(0.65) * a_share) * lam_h
+        + S::from_f64(0.25) * a_share * rho_a * lam_h;
+    let eff_score = autocorr_gain / (res_tri_bps + S::from_f64(0.30) * impact_bps);
+
+    ChaboudChiquoineHjalmarssonVegaMetrics {
+        residual_triangular_arbitrage_bps: res_tri_bps,
+        autocorrelation_efficiency_gain: autocorr_gain,
+        composite_price_discovery_impact_bps: impact_bps,
+        algorithmic_fx_efficiency_score: eff_score,
+    }
+}
+
+#[cfg(test)]
+mod chaboud_chiquoine_hjalmarsson_vega_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn chaboud_chiquoine_hjalmarsson_vega_invariants_and_ad_parity() {
+        let x0 = [0.64_f64, 2.80, 1.45, 0.38, 5.0];
+        let mk = |v: [f64; 5]| ChaboudChiquoineHjalmarssonVegaSpec {
+            algorithmic_trading_share: v[0],
+            baseline_triangular_discrepancy_bps: v[1],
+            human_order_flow_impact_bps: v[2],
+            algorithmic_flow_correlation: v[3],
+            quote_refresh_seconds: v[4],
+        };
+        let base = evaluate_chaboud_chiquoine_hjalmarsson_vega_algorithmic_fx_arbitrage(&mk(x0));
+        assert!(base.residual_triangular_arbitrage_bps < x0[1]);
+        assert!(base.autocorrelation_efficiency_gain > 0.0);
+        assert!(base.algorithmic_fx_efficiency_score > 0.5);
+
+        let mut hi_algo = x0;
+        hi_algo[0] = 0.85;
+        let r_algo =
+            evaluate_chaboud_chiquoine_hjalmarsson_vega_algorithmic_fx_arbitrage(&mk(hi_algo));
+        assert!(r_algo.residual_triangular_arbitrage_bps < base.residual_triangular_arbitrage_bps);
+
+        let dual_spec = ChaboudChiquoineHjalmarssonVegaSpec {
+            algorithmic_trading_share: Dual::<5>::variable(x0[0], 0),
+            baseline_triangular_discrepancy_bps: Dual::<5>::variable(x0[1], 1),
+            human_order_flow_impact_bps: Dual::<5>::variable(x0[2], 2),
+            algorithmic_flow_correlation: Dual::<5>::variable(x0[3], 3),
+            quote_refresh_seconds: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_chaboud_chiquoine_hjalmarsson_vega_algorithmic_fx_arbitrage(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_chaboud_chiquoine_hjalmarsson_vega_algorithmic_fx_arbitrage(&mk(xp))
+                .algorithmic_fx_efficiency_score;
+            let ym = evaluate_chaboud_chiquoine_hjalmarsson_vega_algorithmic_fx_arbitrage(&mk(xm))
+                .algorithmic_fx_efficiency_score;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.algorithmic_fx_efficiency_score.d[i].abs() > 1e-9);
+            assert!((ad.algorithmic_fx_efficiency_score.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -9122,3 +9122,130 @@ mod campbell_chan_viceira_strategic_tests {
         }
     }
 }
+
+/// Input specification for the Ang & Bekaert (2002) international asset allocation
+/// with asymmetric bear-regime correlation shifts (`evaluate_ang_bekaert_international_regime_switching_allocation`).
+///
+/// Reference: Ang, A., & Bekaert, G. (2002), "International asset allocation with regime shifts,"
+/// *Review of Financial Studies* 15(4), 1137–1187.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AngBekaertInternationalRegimeSpec<S: Real> {
+    /// Expected excess return in the normal low-volatility regime $\mu_{\text{norm}} > 0$ (e.g., `0.075`).
+    pub normal_regime_excess_return: S,
+    /// Normal-regime international equity correlation $\rho_{\text{norm}} \in (0, 0.8)$ (e.g., `0.42`).
+    pub normal_regime_correlation: S,
+    /// High-volatility bear-regime correlation surge $\rho_{\text{bear}} \in (\rho_{\text{norm}}, 0.98)$ (e.g., `0.82`).
+    pub bear_regime_correlation: S,
+    /// Filtered probability of the global bear/contagion regime $\pi_{\text{bear}} \in (0.01, 0.95)$ (e.g., `0.25`).
+    pub bear_regime_probability: S,
+    /// Investor relative risk aversion $\gamma > 1$ (e.g., `5.0`).
+    pub relative_risk_aversion: S,
+}
+
+/// Output metrics for [`evaluate_ang_bekaert_international_regime_switching_allocation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AngBekaertInternationalRegimeMetrics<S: Real> {
+    /// Regime-blended effective international equity correlation $\bar{\rho}(\pi_{\text{bear}})$.
+    pub effective_regime_correlation: S,
+    /// Optimal international equity portfolio weight accounting for regime shifts.
+    pub regime_switching_international_weight: S,
+    /// Naive single-regime weight minus regime-switching weight.
+    pub asymmetric_correlation_weight_reduction: S,
+    /// Annualized certainty-equivalent economic cost (in basis points) of ignoring bear-regime correlation spikes.
+    pub ignoring_regime_shift_cost_bps: S,
+}
+
+/// Evaluates the Ang & Bekaert (2002) international regime-switching asset allocation model,
+/// showing that even though international equity correlations spike and expected returns fall
+/// in bear regimes, accounting for regime switching preserves substantial certainty-equivalent
+/// welfare gains relative to myopic single-regime rules.
+pub fn evaluate_ang_bekaert_international_regime_switching_allocation<S: Real>(
+    spec: &AngBekaertInternationalRegimeSpec<S>,
+) -> AngBekaertInternationalRegimeMetrics<S> {
+    let mu_n = spec.normal_regime_excess_return.max_val(S::from_f64(1e-3));
+    let rho_n = spec
+        .normal_regime_correlation
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95));
+    let rho_b = spec
+        .bear_regime_correlation
+        .max_val(rho_n + S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+    let pi_b = spec
+        .bear_regime_probability
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95));
+    let gam = spec.relative_risk_aversion.max_val(S::from_f64(1.05));
+
+    let var_n = S::from_f64(0.0256);
+    let var_b = S::from_f64(0.0784);
+    let eff_rho = (S::one() - pi_b) * rho_n + pi_b * rho_b;
+    let eff_var =
+        (S::one() - pi_b) * var_n * (S::one() + rho_n) + pi_b * var_b * (S::one() + rho_b);
+    let eff_mu = (S::one() - pi_b) * mu_n + pi_b * S::from_f64(0.35) * mu_n;
+
+    let w_naive = mu_n / (gam * var_n * (S::one() + rho_n));
+    let w_regime = eff_mu / (gam * eff_var);
+    let w_red = w_naive - w_regime;
+    let ceq_cost_bps = S::from_f64(10_000.0) * S::from_f64(0.5) * gam * eff_var * w_red * w_red;
+
+    AngBekaertInternationalRegimeMetrics {
+        effective_regime_correlation: eff_rho,
+        regime_switching_international_weight: w_regime,
+        asymmetric_correlation_weight_reduction: w_red,
+        ignoring_regime_shift_cost_bps: ceq_cost_bps,
+    }
+}
+
+#[cfg(test)]
+mod ang_bekaert_international_regime_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ang_bekaert_international_regime_invariants_and_ad_parity() {
+        let x0 = [0.075_f64, 0.42, 0.82, 0.25, 5.0];
+        let mk = |v: [f64; 5]| AngBekaertInternationalRegimeSpec {
+            normal_regime_excess_return: v[0],
+            normal_regime_correlation: v[1],
+            bear_regime_correlation: v[2],
+            bear_regime_probability: v[3],
+            relative_risk_aversion: v[4],
+        };
+        let base = evaluate_ang_bekaert_international_regime_switching_allocation(&mk(x0));
+        assert!(base.effective_regime_correlation > x0[1]);
+        assert!(base.asymmetric_correlation_weight_reduction > 0.0);
+        assert!(base.ignoring_regime_shift_cost_bps > 10.0);
+
+        let mut hi_bear = x0;
+        hi_bear[3] = 0.50;
+        let r_bear = evaluate_ang_bekaert_international_regime_switching_allocation(&mk(hi_bear));
+        assert!(
+            r_bear.regime_switching_international_weight
+                < base.regime_switching_international_weight
+        );
+
+        let dual_spec = AngBekaertInternationalRegimeSpec {
+            normal_regime_excess_return: Dual::<5>::variable(x0[0], 0),
+            normal_regime_correlation: Dual::<5>::variable(x0[1], 1),
+            bear_regime_correlation: Dual::<5>::variable(x0[2], 2),
+            bear_regime_probability: Dual::<5>::variable(x0[3], 3),
+            relative_risk_aversion: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_ang_bekaert_international_regime_switching_allocation(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_ang_bekaert_international_regime_switching_allocation(&mk(xp))
+                .ignoring_regime_shift_cost_bps;
+            let ym = evaluate_ang_bekaert_international_regime_switching_allocation(&mk(xm))
+                .ignoring_regime_shift_cost_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.ignoring_regime_shift_cost_bps.d[i].abs() > 1e-9);
+            assert!((ad.ignoring_regime_shift_cost_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

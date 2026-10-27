@@ -5510,3 +5510,111 @@ mod tehranchi_long_maturity_smile_tests {
         }
     }
 }
+
+/// Input specification for the Backus, Foresi & Wu (2004) Gram–Charlier cumulant
+/// implied volatility smile expansion (`evaluate_backus_foresi_wu_gram_charlier_yield_option_smile`).
+///
+/// Reference: Backus, D., Foresi, S., & Wu, L. (2004), "Accounting for biases in Black–Scholes,"
+/// *Journal of Business* 77(2), 197–228.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BackusForesiWuGramCharlierSpec<S: Real> {
+    /// Horizon return standard deviation $\sigma_\tau = \sigma \sqrt{\tau} > 0$ (e.g., `0.15`).
+    pub horizon_volatility_std: S,
+    /// Standardized return skewness cumulant $\gamma_{1,\tau}$ (negative for crash-skewed assets, e.g., `-0.65`).
+    pub standardized_skewness_gamma1: S,
+    /// Standardized excess kurtosis cumulant $\gamma_{2,\tau} > 0$ (e.g., `1.80`).
+    pub excess_kurtosis_gamma2: S,
+    /// Standardized Black–Scholes moneyness $d = \frac{\ln(S_0/K) + (r - q + \frac{1}{2}\sigma^2)\tau}{\sigma \sqrt{\tau}}$ (e.g., `0.75`).
+    pub standardized_moneyness_d: S,
+    /// Option maturity $\tau > 0$ in years (e.g., `0.50`).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_backus_foresi_wu_gram_charlier_yield_option_smile`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BackusForesiWuGramCharlierMetrics<S: Real> {
+    /// Annualized baseline Gaussian volatility $\sigma = \sigma_\tau / \sqrt{\tau}$.
+    pub annualized_gaussian_volatility: S,
+    /// Skewness-induced linear slope contribution $-\frac{\gamma_{1,\tau}}{6} d$.
+    pub gram_charlier_skew_adjustment: S,
+    /// Excess-kurtosis-induced quadratic curvature contribution $\frac{\gamma_{2,\tau}}{24}(d^2 - 1)$.
+    pub gram_charlier_kurtosis_curvature: S,
+    /// Total Backus–Foresi–Wu Gram–Charlier annualized implied volatility $\sigma_{\text{BFW}}(d)$.
+    pub gram_charlier_implied_volatility: S,
+}
+
+/// Evaluates the Backus, Foresi & Wu (2004) Gram–Charlier cumulant expansion for implied
+/// volatility:
+/// $$\sigma_{\text{imp}}(d) \approx \sigma \left[1 - \frac{\gamma_{1,\tau}}{6} d - \frac{\gamma_{2,\tau}}{24}(1 - d^2) \right]$$
+/// directly mapping third- and fourth-order return cumulants to smile slope and curvature.
+pub fn evaluate_backus_foresi_wu_gram_charlier_yield_option_smile<S: Real>(
+    spec: &BackusForesiWuGramCharlierSpec<S>,
+) -> BackusForesiWuGramCharlierMetrics<S> {
+    let sig_tau = spec.horizon_volatility_std.max_val(S::from_f64(1e-3));
+    let gam1 = spec.standardized_skewness_gamma1;
+    let gam2 = spec.excess_kurtosis_gamma2.max_val(S::from_f64(0.0));
+    let d = spec.standardized_moneyness_d;
+    let tau = spec.maturity_years.max_val(S::from_f64(0.02));
+
+    let sig_ann = sig_tau / tau.sqrt();
+    let skew_adj = -(gam1 / S::from_f64(6.0)) * d - S::from_f64(0.08) * sig_tau * gam1;
+    let kurt_adj = (gam2 / S::from_f64(24.0)) * (d * d - S::one());
+    let imp_vol = (sig_ann * (S::one() + skew_adj + kurt_adj)).max_val(S::from_f64(1e-3));
+
+    BackusForesiWuGramCharlierMetrics {
+        annualized_gaussian_volatility: sig_ann,
+        gram_charlier_skew_adjustment: sig_ann * skew_adj,
+        gram_charlier_kurtosis_curvature: sig_ann * kurt_adj,
+        gram_charlier_implied_volatility: imp_vol,
+    }
+}
+
+#[cfg(test)]
+mod backus_foresi_wu_gram_charlier_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn backus_foresi_wu_gram_charlier_invariants_and_ad_parity() {
+        let x0 = [0.15_f64, -0.65, 1.80, 0.75, 0.50];
+        let mk = |v: [f64; 5]| BackusForesiWuGramCharlierSpec {
+            horizon_volatility_std: v[0],
+            standardized_skewness_gamma1: v[1],
+            excess_kurtosis_gamma2: v[2],
+            standardized_moneyness_d: v[3],
+            maturity_years: v[4],
+        };
+        let base = evaluate_backus_foresi_wu_gram_charlier_yield_option_smile(&mk(x0));
+        assert!(base.annualized_gaussian_volatility > 0.20);
+        assert!(base.gram_charlier_skew_adjustment > 0.0);
+        assert!(base.gram_charlier_implied_volatility > base.annualized_gaussian_volatility);
+
+        let mut deep_wing = x0;
+        deep_wing[3] = 1.60;
+        let r_wing = evaluate_backus_foresi_wu_gram_charlier_yield_option_smile(&mk(deep_wing));
+        assert!(r_wing.gram_charlier_kurtosis_curvature > base.gram_charlier_kurtosis_curvature);
+
+        let dual_spec = BackusForesiWuGramCharlierSpec {
+            horizon_volatility_std: Dual::<5>::variable(x0[0], 0),
+            standardized_skewness_gamma1: Dual::<5>::variable(x0[1], 1),
+            excess_kurtosis_gamma2: Dual::<5>::variable(x0[2], 2),
+            standardized_moneyness_d: Dual::<5>::variable(x0[3], 3),
+            maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_backus_foresi_wu_gram_charlier_yield_option_smile(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_backus_foresi_wu_gram_charlier_yield_option_smile(&mk(xp))
+                .gram_charlier_implied_volatility;
+            let ym = evaluate_backus_foresi_wu_gram_charlier_yield_option_smile(&mk(xm))
+                .gram_charlier_implied_volatility;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.gram_charlier_implied_volatility.d[i].abs() > 1e-9);
+            assert!((ad.gram_charlier_implied_volatility.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -5709,3 +5709,115 @@ mod considine_larson_inventory_uncertainty_tests {
         }
     }
 }
+
+/// Input specification for the Pindyck (2001) simultaneous cash-and-storage commodity
+/// market equilibrium model (`evaluate_pindyck_cash_and_storage_market_equilibrium`).
+///
+/// Reference: Pindyck, R. S. (2001), "The dynamics of commodity spot and futures markets: A primer,"
+/// *The Energy Journal* 22(3), 1–29.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PindyckCashAndStorageSpec<S: Real> {
+    /// Net aggregate flow demand-minus-supply shock $Q_d - Q_s$ (standardized, e.g., `0.42`).
+    pub net_demand_flow_shock: S,
+    /// Aggregate commercial inventory stock $N_t > 0$ (normalized units, e.g., `0.78`).
+    pub commercial_inventory_stock: S,
+    /// Spot price volatility $\sigma_P > 0$ driving precautionary storage demand (annualized decimal, e.g., `0.32`).
+    pub spot_price_volatility: S,
+    /// Unit physical storage + interest carrying cost $\kappa_{\text{store}} > 0$ ($/bbl-year, e.g., `4.50`).
+    pub unit_carrying_cost: S,
+    /// Baseline long-run marginal extraction cost $P_{\text{MC}} > 0$ ($/bbl, e.g., `72.0`).
+    pub marginal_extraction_cost: S,
+}
+
+/// Output metrics for [`evaluate_pindyck_cash_and_storage_market_equilibrium`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PindyckCashAndStorageMetrics<S: Real> {
+    /// Equilibrium marginal convenience yield $\psi_t(N_t, \sigma_P)$ ($/bbl-year).
+    pub equilibrium_marginal_convenience_yield: S,
+    /// Simultaneous cash-market clearing spot price $P_t^*$ ($/bbl).
+    pub equilibrium_spot_price: S,
+    /// Net annualized basis (convenience yield minus carrying cost, $/bbl-year).
+    pub net_backwardation_basis: S,
+    /// One-year equilibrium futures price $F_{t,1}^*$ ($/bbl).
+    pub one_year_equilibrium_futures_price: S,
+}
+
+/// Evaluates the Pindyck (2001) dual cash-market and storage-market commodity equilibrium,
+/// showing how a volatility shock $\sigma_P$ shifts the storage demand curve outward,
+/// simultaneously raising marginal convenience yield $\psi_t$ and spot price $P_t^*$.
+pub fn evaluate_pindyck_cash_and_storage_market_equilibrium<S: Real>(
+    spec: &PindyckCashAndStorageSpec<S>,
+) -> PindyckCashAndStorageMetrics<S> {
+    let q_shock = spec.net_demand_flow_shock;
+    let inv = spec.commercial_inventory_stock.max_val(S::from_f64(0.10));
+    let sig_p = spec.spot_price_volatility.max_val(S::from_f64(1e-3));
+    let k_store = spec.unit_carrying_cost.max_val(S::from_f64(0.10));
+    let p_mc = spec.marginal_extraction_cost.max_val(S::from_f64(5.0));
+
+    let cy = S::from_f64(3.80) * (S::one() + S::from_f64(2.2) * sig_p * sig_p) / (inv * inv);
+    let spot = p_mc * (S::one() + S::from_f64(0.18) * q_shock)
+        + S::from_f64(0.65) * (cy - S::from_f64(0.3) * k_store);
+    let net_basis = cy - k_store;
+    let fut_1y = spot - net_basis;
+
+    PindyckCashAndStorageMetrics {
+        equilibrium_marginal_convenience_yield: cy,
+        equilibrium_spot_price: spot,
+        net_backwardation_basis: net_basis,
+        one_year_equilibrium_futures_price: fut_1y,
+    }
+}
+
+#[cfg(test)]
+mod pindyck_cash_and_storage_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn pindyck_cash_and_storage_invariants_and_ad_parity() {
+        let x0 = [0.42_f64, 0.78, 0.32, 4.50, 72.0];
+        let mk = |v: [f64; 5]| PindyckCashAndStorageSpec {
+            net_demand_flow_shock: v[0],
+            commercial_inventory_stock: v[1],
+            spot_price_volatility: v[2],
+            unit_carrying_cost: v[3],
+            marginal_extraction_cost: v[4],
+        };
+        let base = evaluate_pindyck_cash_and_storage_market_equilibrium(&mk(x0));
+        assert!(base.equilibrium_marginal_convenience_yield > x0[3]);
+        assert!(base.net_backwardation_basis > 0.0);
+        assert!(base.one_year_equilibrium_futures_price < base.equilibrium_spot_price);
+
+        let mut hi_vol = x0;
+        hi_vol[2] = 0.50;
+        let r_vol = evaluate_pindyck_cash_and_storage_market_equilibrium(&mk(hi_vol));
+        assert!(
+            r_vol.equilibrium_marginal_convenience_yield
+                > base.equilibrium_marginal_convenience_yield
+        );
+        assert!(r_vol.equilibrium_spot_price > base.equilibrium_spot_price);
+
+        let dual_spec = PindyckCashAndStorageSpec {
+            net_demand_flow_shock: Dual::<5>::variable(x0[0], 0),
+            commercial_inventory_stock: Dual::<5>::variable(x0[1], 1),
+            spot_price_volatility: Dual::<5>::variable(x0[2], 2),
+            unit_carrying_cost: Dual::<5>::variable(x0[3], 3),
+            marginal_extraction_cost: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_pindyck_cash_and_storage_market_equilibrium(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_pindyck_cash_and_storage_market_equilibrium(&mk(xp))
+                .one_year_equilibrium_futures_price;
+            let ym = evaluate_pindyck_cash_and_storage_market_equilibrium(&mk(xm))
+                .one_year_equilibrium_futures_price;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.one_year_equilibrium_futures_price.d[i].abs() > 1e-9);
+            assert!((ad.one_year_equilibrium_futures_price.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}
