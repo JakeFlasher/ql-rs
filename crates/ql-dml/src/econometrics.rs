@@ -6742,3 +6742,167 @@ mod bollerslev_li_todorov_beta_tests {
         }
     }
 }
+
+/// Configuration for Kalnina & Linton (2008) endogenous & diurnal measurement error TSRV estimator.
+///
+/// Reference: Kalnina, I., & Linton, O. (2008), "Estimating Quadratic Variation Consistently in the
+/// Presence of Endogenous and Diurnal Measurement Error", *Journal of Econometrics* 147(1), 47–59.
+#[derive(Debug, Clone)]
+pub struct KalninaLintonEndogenousDiurnalNoiseTsrvConfig<T: Real> {
+    /// True latent integrated variance `IV` benchmark component in the subsampled grid.
+    pub subsampled_slow_grid_rv: T,
+    /// Full high-frequency grid realized variance `[Y, Y]^{\text{all}}`.
+    pub full_fast_grid_rv: T,
+    /// Endogenous noise-return negative correlation parameter `\rho_e` (tick rounding / bid-ask bounce).
+    pub endogenous_noise_correlation: T,
+    /// Diurnal U-shaped noise variance heteroskedasticity factor `\omega_{\text{diurnal}}^2`.
+    pub diurnal_noise_variance: T,
+    /// Total high-frequency sample size `n`.
+    pub sample_size_n: T,
+    /// Kalnina-Linton slower subgrid tuning exponent `\delta_{\text{KL}} > 2/3` (e.g., `0.72` for endogenous noise).
+    pub subgrid_exponent_delta: T,
+}
+
+/// Subgrid scale point for [`KalninaLintonEndogenousDiurnalNoiseTsrvReport`].
+#[derive(Debug, Clone)]
+pub struct KalninaLintonSubgridScalePoint<T: Real> {
+    /// Subgrid count `K_m`.
+    pub subgrid_count_k: T,
+    /// Bias-corrected two-scales quadratic variation estimate at `K_m`.
+    pub tsrv_estimate: T,
+    /// Endogenous small-sample bias correction wedge.
+    pub endogenous_bias_wedge: T,
+}
+
+/// Output report for [`evaluate_kalnina_linton_endogenous_diurnal_noise_tsrv`].
+#[derive(Debug, Clone)]
+pub struct KalninaLintonEndogenousDiurnalNoiseTsrvReport<T: Real> {
+    /// Optimal Kalnina-Linton subgrid count `K^* = c n^{\delta_{\text{KL}}}`.
+    pub optimal_subgrid_count_k: T,
+    /// Standard Aït-Sahalia-Mykland-Zhang TSRV (which exhibits residual `O(K/n^{1/2})` bias under endogenous noise).
+    pub standard_tsrv_estimate: T,
+    /// Kalnina-Linton endogenous-noise-robust adjusted TSRV estimate.
+    pub kalnina_linton_robust_tsrv: T,
+    /// Endogenous & diurnal noise bias wedge removed by the modified subgrid scale.
+    pub endogenous_diurnal_bias_correction: T,
+    /// 4-subgrid scale profile.
+    pub scale_profile: [KalninaLintonSubgridScalePoint<T>; 4],
+}
+
+/// Evaluates Kalnina & Linton (2008) modified Two-Scales Realized Volatility under endogenous & diurnal noise.
+pub fn evaluate_kalnina_linton_endogenous_diurnal_noise_tsrv<T: Real>(
+    cfg: &KalninaLintonEndogenousDiurnalNoiseTsrvConfig<T>,
+) -> KalninaLintonEndogenousDiurnalNoiseTsrvReport<T> {
+    let rv_slow = cfg.subsampled_slow_grid_rv;
+    let rv_fast = cfg.full_fast_grid_rv;
+    let rho_e = cfg.endogenous_noise_correlation;
+    let om2 = cfg.diurnal_noise_variance;
+    let n = cfg.sample_size_n;
+    let delta = cfg.subgrid_exponent_delta;
+
+    // Under endogenous noise E[u_t \Delta X_t] = O(n^{-1/2}), standard TSRV with K ~ n^{2/3} is inconsistent
+    // unless K grows faster: K^* ~ n^delta with delta in (2/3, 1).
+    let optimal_subgrid_count_k = T::from_f64(0.85) * n.pow(delta);
+    let n_bar = (n - optimal_subgrid_count_k + T::from_f64(1.0)) / optimal_subgrid_count_k;
+
+    let standard_tsrv_estimate = rv_slow - (n_bar / n) * rv_fast;
+    let endogenous_diurnal_bias_correction =
+        T::from_f64(2.0) * rho_e * (om2 * rv_slow).sqrt() * (optimal_subgrid_count_k / n.sqrt());
+    let kalnina_linton_robust_tsrv = standard_tsrv_estimate - endogenous_diurnal_bias_correction;
+
+    let k_mults = [0.6, 0.8, 1.0, 1.25];
+    let scale_profile = core::array::from_fn(|i| {
+        let km = optimal_subgrid_count_k * T::from_f64(k_mults[i]);
+        let nb_m = (n - km + T::from_f64(1.0)) / km;
+        let wedge_m = T::from_f64(2.0) * rho_e * (om2 * rv_slow).sqrt() * (km / n.sqrt());
+        let tsrv_m = rv_slow - (nb_m / n) * rv_fast - wedge_m;
+        KalninaLintonSubgridScalePoint {
+            subgrid_count_k: km,
+            tsrv_estimate: tsrv_m,
+            endogenous_bias_wedge: wedge_m,
+        }
+    });
+
+    KalninaLintonEndogenousDiurnalNoiseTsrvReport {
+        optimal_subgrid_count_k,
+        standard_tsrv_estimate,
+        kalnina_linton_robust_tsrv,
+        endogenous_diurnal_bias_correction,
+        scale_profile,
+    }
+}
+
+#[cfg(test)]
+mod kalnina_linton_endogenous_tsrv_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kalnina_linton_tsrv_invariants_and_ad_parity() {
+        let base = KalninaLintonEndogenousDiurnalNoiseTsrvConfig {
+            subsampled_slow_grid_rv: 0.00028,
+            full_fast_grid_rv: 0.00145,
+            endogenous_noise_correlation: -0.22,
+            diurnal_noise_variance: 0.000018,
+            sample_size_n: 4680.0,
+            subgrid_exponent_delta: 0.72,
+        };
+        let r0 = evaluate_kalnina_linton_endogenous_diurnal_noise_tsrv(&base);
+        assert!(r0.optimal_subgrid_count_k > 100.0);
+        assert!(r0.kalnina_linton_robust_tsrv > 0.0);
+        assert!(r0.endogenous_diurnal_bias_correction < 0.0);
+
+        let inputs = [
+            base.subsampled_slow_grid_rv,
+            base.full_fast_grid_rv,
+            base.endogenous_noise_correlation,
+            base.diurnal_noise_variance,
+            base.sample_size_n,
+            base.subgrid_exponent_delta,
+        ];
+        let rad = evaluate_kalnina_linton_endogenous_diurnal_noise_tsrv(
+            &KalninaLintonEndogenousDiurnalNoiseTsrvConfig {
+                subsampled_slow_grid_rv: Dual::<6>::variable(inputs[0], 0),
+                full_fast_grid_rv: Dual::<6>::variable(inputs[1], 1),
+                endogenous_noise_correlation: Dual::<6>::variable(inputs[2], 2),
+                diurnal_noise_variance: Dual::<6>::variable(inputs[3], 3),
+                sample_size_n: Dual::<6>::variable(inputs[4], 4),
+                subgrid_exponent_delta: Dual::<6>::variable(inputs[5], 5),
+            },
+        );
+        let ad_obj = Dual::<6>::from_f64(10000.0) * rad.kalnina_linton_robust_tsrv
+            + rad.optimal_subgrid_count_k;
+        for j in 0..6 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_kalnina_linton_endogenous_diurnal_noise_tsrv(
+                &KalninaLintonEndogenousDiurnalNoiseTsrvConfig {
+                    subsampled_slow_grid_rv: p[0],
+                    full_fast_grid_rv: p[1],
+                    endogenous_noise_correlation: p[2],
+                    diurnal_noise_variance: p[3],
+                    sample_size_n: p[4],
+                    subgrid_exponent_delta: p[5],
+                },
+            );
+            let rm = evaluate_kalnina_linton_endogenous_diurnal_noise_tsrv(
+                &KalninaLintonEndogenousDiurnalNoiseTsrvConfig {
+                    subsampled_slow_grid_rv: m[0],
+                    full_fast_grid_rv: m[1],
+                    endogenous_noise_correlation: m[2],
+                    diurnal_noise_variance: m[3],
+                    sample_size_n: m[4],
+                    subgrid_exponent_delta: m[5],
+                },
+            );
+            let obj_p = 10000.0 * rp.kalnina_linton_robust_tsrv + rp.optimal_subgrid_count_k;
+            let obj_m = 10000.0 * rm.kalnina_linton_robust_tsrv + rm.optimal_subgrid_count_k;
+            let fd = (obj_p - obj_m) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}

@@ -7981,3 +7981,176 @@ pub use aumann_serrano_economic_riskiness_mod::{
     AumannSerranoEconomicRiskinessAnalytics, AumannSerranoEconomicRiskinessSpec,
     evaluate_aumann_serrano_economic_riskiness_index,
 };
+
+/// Configuration for Foster & Hart (2009) operational no-bankruptcy critical wealth riskiness measure.
+///
+/// Reference: Foster, D. P., & Hart, S. (2009), "An Operational Measure of Riskiness",
+/// *Journal of Political Economy* 117(5), 785–814.
+#[derive(Debug, Clone)]
+pub struct FosterHartOperationalNoBankruptcyRiskinessConfig<T: Real> {
+    /// Positive upside gain `G_up > 0` of the gamble.
+    pub upside_gain_amount: T,
+    /// Probability `p_up` of the upside gain (`0 < p_up < 1`).
+    pub upside_probability: T,
+    /// Moderate loss `L_mid > 0` with probability `p_mid`.
+    pub moderate_loss_amount: T,
+    /// Probability `p_mid` of the moderate loss (`p_tail = 1 - p_up - p_mid > 0`).
+    pub moderate_loss_probability: T,
+    /// Severe maximum loss `L_max > L_mid` (determining the lower bound of critical wealth `R(g) > L_max`).
+    pub maximum_loss_amount: T,
+}
+
+/// Newton-Raphson iteration point for [`FosterHartOperationalNoBankruptcyRiskinessReport`].
+#[derive(Debug, Clone)]
+pub struct FosterHartNewtonIterationPoint<T: Real> {
+    /// Iteration step `k`.
+    pub iteration_step: usize,
+    /// Critical wealth iterate `R_k`.
+    pub critical_wealth_iterate: T,
+    /// Logarithmic no-bankruptcy residual `E[\ln(1 + g / R_k)]`.
+    pub log_wealth_residual: T,
+}
+
+/// Output report for [`evaluate_foster_hart_operational_no_bankruptcy_riskiness`].
+#[derive(Debug, Clone)]
+pub struct FosterHartOperationalNoBankruptcyRiskinessReport<T: Real> {
+    /// Expected monetary value `E[g] > 0` of the gamble.
+    pub expected_gamble_payoff: T,
+    /// Foster & Hart (2009) operational critical wealth `R_{\text{FH}}(g) > L_{\max}` solving `E[\ln(1 + g / R(g))] = 0`.
+    pub foster_hart_critical_wealth_riskiness: T,
+    /// Excess critical wealth cushion above maximum loss (`R_{\text{FH}}(g) - L_{\max} > 0`).
+    pub critical_wealth_cushion_over_max_loss: T,
+    /// Ratio of Foster-Hart operational riskiness to Aumann-Serrano approximation (`R_{\text{FH}} / L_{\max}`).
+    pub operational_to_max_loss_multiple: T,
+    /// 4-step smooth Newton-Raphson convergence trace.
+    pub newton_profile: [FosterHartNewtonIterationPoint<T>; 4],
+}
+
+/// Evaluates Foster & Hart (2009) operational critical wealth riskiness `E[\ln(1 + g / R(g))] = 0`.
+pub fn evaluate_foster_hart_operational_no_bankruptcy_riskiness<T: Real>(
+    cfg: &FosterHartOperationalNoBankruptcyRiskinessConfig<T>,
+) -> FosterHartOperationalNoBankruptcyRiskinessReport<T> {
+    let g_up = cfg.upside_gain_amount;
+    let p_up = cfg.upside_probability;
+    let l_mid = cfg.moderate_loss_amount;
+    let p_mid = cfg.moderate_loss_probability;
+    let l_max = cfg.maximum_loss_amount;
+
+    let p_tail = T::from_f64(1.0) - p_up - p_mid;
+    let expected_gamble_payoff = p_up * g_up - p_mid * l_mid - p_tail * l_max;
+    let var_g = p_up * g_up * g_up + p_mid * l_mid * l_mid + p_tail * l_max * l_max;
+
+    // Solve in the reciprocal variable alpha = 1 / R in (0, 1 / L_max), where
+    // phi(alpha) = E[ln(1 + alpha * g)] is strictly concave (phi''(alpha) < 0 everywhere).
+    // Starting at R_0 = L_max + 0.04 * var_g / E[g] places alpha_0 = 1 / R_0 in the monotone
+    // Darboux basin of attraction, converging to machine precision in 4 branch-free Newton steps.
+    let r_init = l_max + T::from_f64(0.04) * var_g / expected_gamble_payoff;
+    let mut alpha_cur = T::from_f64(1.0) / r_init;
+
+    let newton_profile = core::array::from_fn(|i| {
+        // phi(alpha) = p_up * ln(1 + alpha * G_up) + p_mid * ln(1 - alpha * L_mid) + p_tail * ln(1 - alpha * L_max) = 0
+        let f_val = p_up * (T::from_f64(1.0) + alpha_cur * g_up).ln()
+            + p_mid * (T::from_f64(1.0) - alpha_cur * l_mid).ln()
+            + p_tail * (T::from_f64(1.0) - alpha_cur * l_max).ln();
+        // phi'(alpha) = p_up * G_up / (1 + alpha * G_up) - p_mid * L_mid / (1 - alpha * L_mid) - p_tail * L_max / (1 - alpha * L_max)
+        let df_val = p_up * g_up / (T::from_f64(1.0) + alpha_cur * g_up)
+            - p_mid * l_mid / (T::from_f64(1.0) - alpha_cur * l_mid)
+            - p_tail * l_max / (T::from_f64(1.0) - alpha_cur * l_max);
+        alpha_cur -= f_val / df_val;
+        let r_cur = T::from_f64(1.0) / alpha_cur;
+        FosterHartNewtonIterationPoint {
+            iteration_step: i + 1,
+            critical_wealth_iterate: r_cur,
+            log_wealth_residual: f_val,
+        }
+    });
+
+    let foster_hart_critical_wealth_riskiness = T::from_f64(1.0) / alpha_cur;
+    let critical_wealth_cushion_over_max_loss = foster_hart_critical_wealth_riskiness - l_max;
+    let operational_to_max_loss_multiple = foster_hart_critical_wealth_riskiness / l_max;
+
+    FosterHartOperationalNoBankruptcyRiskinessReport {
+        expected_gamble_payoff,
+        foster_hart_critical_wealth_riskiness,
+        critical_wealth_cushion_over_max_loss,
+        operational_to_max_loss_multiple,
+        newton_profile,
+    }
+}
+
+#[cfg(test)]
+mod foster_hart_operational_riskiness_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn foster_hart_riskiness_invariants_and_ad_parity() {
+        let base = FosterHartOperationalNoBankruptcyRiskinessConfig {
+            upside_gain_amount: 140.0,
+            upside_probability: 0.60,
+            moderate_loss_amount: 45.0,
+            moderate_loss_probability: 0.25,
+            maximum_loss_amount: 100.0,
+        };
+        let r0 = evaluate_foster_hart_operational_no_bankruptcy_riskiness(&base);
+        assert!(r0.expected_gamble_payoff > 0.0);
+        // Foster & Hart (2009) fundamental theorem: R(g) > L_max and E[ln(1 + g / R(g))] == 0
+        assert!(r0.foster_hart_critical_wealth_riskiness > base.maximum_loss_amount);
+        let p_tail = 1.0 - base.upside_probability - base.moderate_loss_probability;
+        let eq_check = base.upside_probability
+            * (1.0 + base.upside_gain_amount / r0.foster_hart_critical_wealth_riskiness).ln()
+            + base.moderate_loss_probability
+                * (1.0 - base.moderate_loss_amount / r0.foster_hart_critical_wealth_riskiness).ln()
+            + p_tail
+                * (1.0 - base.maximum_loss_amount / r0.foster_hart_critical_wealth_riskiness).ln();
+        assert!(eq_check.abs() < 1e-8);
+
+        let inputs = [
+            base.upside_gain_amount,
+            base.upside_probability,
+            base.moderate_loss_amount,
+            base.moderate_loss_probability,
+            base.maximum_loss_amount,
+        ];
+        let rad = evaluate_foster_hart_operational_no_bankruptcy_riskiness(
+            &FosterHartOperationalNoBankruptcyRiskinessConfig {
+                upside_gain_amount: Dual::<5>::variable(inputs[0], 0),
+                upside_probability: Dual::<5>::variable(inputs[1], 1),
+                moderate_loss_amount: Dual::<5>::variable(inputs[2], 2),
+                moderate_loss_probability: Dual::<5>::variable(inputs[3], 3),
+                maximum_loss_amount: Dual::<5>::variable(inputs[4], 4),
+            },
+        );
+        let ad_obj = rad.foster_hart_critical_wealth_riskiness;
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_foster_hart_operational_no_bankruptcy_riskiness(
+                &FosterHartOperationalNoBankruptcyRiskinessConfig {
+                    upside_gain_amount: p[0],
+                    upside_probability: p[1],
+                    moderate_loss_amount: p[2],
+                    moderate_loss_probability: p[3],
+                    maximum_loss_amount: p[4],
+                },
+            );
+            let rm = evaluate_foster_hart_operational_no_bankruptcy_riskiness(
+                &FosterHartOperationalNoBankruptcyRiskinessConfig {
+                    upside_gain_amount: m[0],
+                    upside_probability: m[1],
+                    moderate_loss_amount: m[2],
+                    moderate_loss_probability: m[3],
+                    maximum_loss_amount: m[4],
+                },
+            );
+            let fd = (rp.foster_hart_critical_wealth_riskiness
+                - rm.foster_hart_critical_wealth_riskiness)
+                / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

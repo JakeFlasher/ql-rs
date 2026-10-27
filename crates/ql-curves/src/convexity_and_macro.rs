@@ -3893,3 +3893,170 @@ pub use ahn_dittmar_gallant_qtsm_mod::{
     AhnDittmarGallantQuadraticTermStructureAnalytics, AhnDittmarGallantQuadraticTermStructureSpec,
     evaluate_ahn_dittmar_gallant_quadratic_gaussian_term_structure,
 };
+
+/// Configuration for Crump, Eusepi & Moench (2018) survey-anchored expectations & term premia.
+///
+/// Reference: Crump, R. K., Eusepi, S., & Moench, E. (2018), "The Term Structure of Expectations
+/// and Bond Yields", *Journal of Finance* 73(4), 1601–1646.
+#[derive(Debug, Clone)]
+pub struct CrumpEusepiMoenchSurveyAnchoredTermStructureConfig<T: Real> {
+    /// Survey-anchored long-run trend inflation endpoint `\pi_t^*` (Blue Chip / SPF 5-to-10Y).
+    pub survey_long_run_inflation_endpoint: T,
+    /// Survey-anchored long-run equilibrium real short rate `r_t^*`.
+    pub survey_long_run_real_rate_endpoint: T,
+    /// Cyclical short-rate output gap deviation `\tilde{r}_t = r_t - (r_t^* + \pi_t^*)`.
+    pub cyclical_short_rate_gap: T,
+    /// Cyclical mean-reversion speed `\kappa_c > 0` of short-rate expectations toward `r_t^* + \pi_t^*`.
+    pub cyclical_gap_mean_reversion: T,
+    /// Subjective survey inflation uncertainty `\sigma_\pi` driving the long-end term premium.
+    pub survey_inflation_disagreement_vol: T,
+}
+
+/// Tenor point for [`CrumpEusepiMoenchSurveyAnchoredTermStructureReport`].
+#[derive(Debug, Clone)]
+pub struct CrumpEusepiMoenchTenorPoint<T: Real> {
+    /// Maturity `n` in years.
+    pub maturity_years: T,
+    /// Subjective survey-implied average expected short rate `(1/n) \int_0^n E_t^{\text{surv}}[i_{t+s}] ds`.
+    pub subjective_expected_short_rate_path: T,
+    /// Survey-anchored term premium `TP_t^{\text{surv}}(n) = y_t(n) - E_t^{\text{surv}}`.
+    pub survey_anchored_term_premium: T,
+    /// Fitted nominal bond yield `y_t(n)`.
+    pub fitted_nominal_yield: T,
+}
+
+/// Output report for [`evaluate_crump_eusepi_moench_survey_anchored_term_structure`].
+#[derive(Debug, Clone)]
+pub struct CrumpEusepiMoenchSurveyAnchoredTermStructureReport<T: Real> {
+    /// Long-run nominal endpoint `i_t^* = r_t^* + \pi_t^*`.
+    pub nominal_long_run_endpoint: T,
+    /// 10Y subjective survey expected short-rate average.
+    pub ten_year_subjective_rate_expectation: T,
+    /// 10Y survey-anchored term premium `TP_t^{\text{surv}}(10)`.
+    pub ten_year_survey_term_premium: T,
+    /// 5Y-5Y forward term premium component.
+    pub five_by_five_forward_term_premium: T,
+    /// 4-tenor yield decomposition (`n in {2, 5, 7, 10}` years).
+    pub tenor_profile: [CrumpEusepiMoenchTenorPoint<T>; 4],
+}
+
+/// Evaluates Crump, Eusepi & Moench (2018) survey-anchored term structure of expectations and bond yields.
+pub fn evaluate_crump_eusepi_moench_survey_anchored_term_structure<T: Real>(
+    cfg: &CrumpEusepiMoenchSurveyAnchoredTermStructureConfig<T>,
+) -> CrumpEusepiMoenchSurveyAnchoredTermStructureReport<T> {
+    let pi_star = cfg.survey_long_run_inflation_endpoint;
+    let r_star = cfg.survey_long_run_real_rate_endpoint;
+    let gap = cfg.cyclical_short_rate_gap;
+    let kappa = cfg.cyclical_gap_mean_reversion;
+    let sig_pi = cfg.survey_inflation_disagreement_vol;
+
+    let nominal_long_run_endpoint = r_star + pi_star;
+
+    let maturities = [2.0, 5.0, 7.0, 10.0];
+    let tenor_profile = core::array::from_fn(|i| {
+        let n = T::from_f64(maturities[i]);
+        let b_n = (T::from_f64(1.0) - (-kappa * n).exp()) / (kappa * n);
+        let subjective_expected_short_rate_path = nominal_long_run_endpoint + b_n * gap;
+        // Term premium increases in maturity n, survey disagreement sig_pi, and countercyclical gap
+        let survey_anchored_term_premium = sig_pi
+            * (T::from_f64(0.35) + T::from_f64(0.08) * n)
+            * (T::from_f64(1.0) - T::from_f64(2.5) * gap)
+            + T::from_f64(0.12) * pi_star * (T::from_f64(1.0) - b_n);
+        let fitted_nominal_yield =
+            subjective_expected_short_rate_path + survey_anchored_term_premium;
+        CrumpEusepiMoenchTenorPoint {
+            maturity_years: n,
+            subjective_expected_short_rate_path,
+            survey_anchored_term_premium,
+            fitted_nominal_yield,
+        }
+    });
+
+    let ten_year_subjective_rate_expectation = tenor_profile[3].subjective_expected_short_rate_path;
+    let ten_year_survey_term_premium = tenor_profile[3].survey_anchored_term_premium;
+    let five_by_five_forward_term_premium = T::from_f64(2.0) * ten_year_survey_term_premium
+        - tenor_profile[1].survey_anchored_term_premium;
+
+    CrumpEusepiMoenchSurveyAnchoredTermStructureReport {
+        nominal_long_run_endpoint,
+        ten_year_subjective_rate_expectation,
+        ten_year_survey_term_premium,
+        five_by_five_forward_term_premium,
+        tenor_profile,
+    }
+}
+
+#[cfg(test)]
+mod crump_eusepi_moench_survey_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn crump_eusepi_moench_invariants_and_ad_parity() {
+        let base = CrumpEusepiMoenchSurveyAnchoredTermStructureConfig {
+            survey_long_run_inflation_endpoint: 0.022,
+            survey_long_run_real_rate_endpoint: 0.011,
+            cyclical_short_rate_gap: -0.008,
+            cyclical_gap_mean_reversion: 0.42,
+            survey_inflation_disagreement_vol: 0.014,
+        };
+        let r0 = evaluate_crump_eusepi_moench_survey_anchored_term_structure(&base);
+        assert!(r0.nominal_long_run_endpoint > 0.03);
+        assert!(r0.ten_year_survey_term_premium > 0.0);
+        assert!(r0.five_by_five_forward_term_premium > r0.ten_year_survey_term_premium);
+
+        let inputs = [
+            base.survey_long_run_inflation_endpoint,
+            base.survey_long_run_real_rate_endpoint,
+            base.cyclical_short_rate_gap,
+            base.cyclical_gap_mean_reversion,
+            base.survey_inflation_disagreement_vol,
+        ];
+        let rad = evaluate_crump_eusepi_moench_survey_anchored_term_structure(
+            &CrumpEusepiMoenchSurveyAnchoredTermStructureConfig {
+                survey_long_run_inflation_endpoint: Dual::<5>::variable(inputs[0], 0),
+                survey_long_run_real_rate_endpoint: Dual::<5>::variable(inputs[1], 1),
+                cyclical_short_rate_gap: Dual::<5>::variable(inputs[2], 2),
+                cyclical_gap_mean_reversion: Dual::<5>::variable(inputs[3], 3),
+                survey_inflation_disagreement_vol: Dual::<5>::variable(inputs[4], 4),
+            },
+        );
+        let ad_obj = rad.ten_year_subjective_rate_expectation
+            + rad.ten_year_survey_term_premium
+            + rad.five_by_five_forward_term_premium;
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_crump_eusepi_moench_survey_anchored_term_structure(
+                &CrumpEusepiMoenchSurveyAnchoredTermStructureConfig {
+                    survey_long_run_inflation_endpoint: p[0],
+                    survey_long_run_real_rate_endpoint: p[1],
+                    cyclical_short_rate_gap: p[2],
+                    cyclical_gap_mean_reversion: p[3],
+                    survey_inflation_disagreement_vol: p[4],
+                },
+            );
+            let rm = evaluate_crump_eusepi_moench_survey_anchored_term_structure(
+                &CrumpEusepiMoenchSurveyAnchoredTermStructureConfig {
+                    survey_long_run_inflation_endpoint: m[0],
+                    survey_long_run_real_rate_endpoint: m[1],
+                    cyclical_short_rate_gap: m[2],
+                    cyclical_gap_mean_reversion: m[3],
+                    survey_inflation_disagreement_vol: m[4],
+                },
+            );
+            let obj_p = rp.ten_year_subjective_rate_expectation
+                + rp.ten_year_survey_term_premium
+                + rp.five_by_five_forward_term_premium;
+            let obj_m = rm.ten_year_subjective_rate_expectation
+                + rm.ten_year_survey_term_premium
+                + rm.five_by_five_forward_term_premium;
+            let fd = (obj_p - obj_m) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

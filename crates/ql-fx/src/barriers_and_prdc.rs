@@ -3702,3 +3702,165 @@ pub use bansal_dahlquist_state_dependent_uip_mod::{
     BansalDahlquistStateDependentUipAnalytics, BansalDahlquistStateDependentUipSpec,
     evaluate_bansal_dahlquist_state_dependent_uip_asymmetry,
 };
+
+/// Configuration for Jordà & Taylor (2012) FEER-conditioned FX carry trade strategy.
+///
+/// Reference: Jordà, Ò., & Taylor, A. M. (2012), "The Carry Trade and Fundamentals: Nothing to Fear
+/// But FEER Itself", *Journal of International Economics* 88(1), 74–90.
+#[derive(Debug, Clone)]
+pub struct JordaTaylorFeerConditionedFxCarryConfig<T: Real> {
+    /// Nominal foreign-minus-domestic short rate carry `i_t^* - i_t`.
+    pub nominal_interest_carry_spread: T,
+    /// Log real exchange rate overvaluation gap relative to Fundamental Equilibrium Exchange Rate (`q_t - q_t^{\text{FEER}}`).
+    pub feer_real_overvaluation_gap: T,
+    /// Error-correction mean-reversion speed `\phi_{\text{FEER}} > 0` toward FEER equilibrium.
+    pub feer_error_correction_speed: T,
+    /// Terms-of-trade / net-foreign-asset fundamental drift `\mu_{\text{fund}}`.
+    pub fundamental_equilibrium_drift: T,
+    /// Unconditional FX return volatility `\sigma_{FX}`.
+    pub fx_return_volatility: T,
+}
+
+/// Currency-pair state point for [`JordaTaylorFeerConditionedFxCarryReport`].
+#[derive(Debug, Clone)]
+pub struct JordaTaylorCurrencyPairPoint<T: Real> {
+    /// FEER overvaluation state `gap_k`.
+    pub feer_gap: T,
+    /// Naive carry weight (`sign(i^* - i)`).
+    pub naive_carry_signal: T,
+    /// FEER-conditioned fundamental carry signal.
+    pub feer_conditioned_signal: T,
+}
+
+/// Output report for [`evaluate_jorda_taylor_feer_conditioned_fx_carry`].
+#[derive(Debug, Clone)]
+pub struct JordaTaylorFeerConditionedFxCarryReport<T: Real> {
+    /// Expected return of the naive unhedged carry trade (exposed to overvaluation crash risk).
+    pub naive_carry_expected_return: T,
+    /// Expected return of the Jordà-Taylor FEER-conditioned carry trade.
+    pub feer_conditioned_expected_return: T,
+    /// Negative skewness / crash risk reduction achieved by filtering out overvalued high-yield currencies.
+    pub crash_skewness_shield_improvement: T,
+    /// FEER-conditioned annualized Sharpe ratio.
+    pub feer_conditioned_sharpe_ratio: T,
+    /// 4-state FEER overvaluation profile.
+    pub pair_profile: [JordaTaylorCurrencyPairPoint<T>; 4],
+}
+
+/// Evaluates Jordà & Taylor (2012) FEER-conditioned FX carry trade and crash-skewness reduction.
+pub fn evaluate_jorda_taylor_feer_conditioned_fx_carry<T: Real>(
+    cfg: &JordaTaylorFeerConditionedFxCarryConfig<T>,
+) -> JordaTaylorFeerConditionedFxCarryReport<T> {
+    let carry = cfg.nominal_interest_carry_spread;
+    let gap = cfg.feer_real_overvaluation_gap;
+    let phi = cfg.feer_error_correction_speed;
+    let mu_f = cfg.fundamental_equilibrium_drift;
+    let sig = cfg.fx_return_volatility;
+
+    // Expected exchange rate change under FEER error correction: E[\Delta s_{t+1}] = -phi * gap + mu_f
+    let expected_spot_return = -phi * gap + mu_f;
+    let naive_carry_weight = (T::from_f64(25.0) * carry).tanh();
+    let naive_carry_expected_return = naive_carry_weight * (carry + expected_spot_return);
+
+    // Jordà & Taylor (2012) combine carry and FEER valuation error correction:
+    // when a high-interest currency is severely overvalued (gap > 0), FEER reversion offsets or flips the carry signal
+    let combined_forecast = carry - phi * gap + mu_f;
+    let feer_weight = (T::from_f64(25.0) * combined_forecast).tanh();
+    let feer_conditioned_expected_return =
+        feer_weight * combined_forecast + T::from_f64(0.35) * phi * gap * gap;
+
+    let crash_skewness_shield_improvement =
+        phi * (gap * gap + T::from_f64(0.001)).sqrt() * (T::from_f64(1.0) + carry / sig);
+    let feer_conditioned_sharpe_ratio = feer_conditioned_expected_return / sig;
+
+    let gaps = [-0.10, -0.03, 0.04, 0.12];
+    let pair_profile = core::array::from_fn(|i| {
+        let g_k = T::from_f64(gaps[i]);
+        let f_k = carry - phi * g_k + mu_f;
+        JordaTaylorCurrencyPairPoint {
+            feer_gap: g_k,
+            naive_carry_signal: naive_carry_weight,
+            feer_conditioned_signal: (T::from_f64(25.0) * f_k).tanh(),
+        }
+    });
+
+    JordaTaylorFeerConditionedFxCarryReport {
+        naive_carry_expected_return,
+        feer_conditioned_expected_return,
+        crash_skewness_shield_improvement,
+        feer_conditioned_sharpe_ratio,
+        pair_profile,
+    }
+}
+
+#[cfg(test)]
+mod jorda_taylor_feer_carry_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn jorda_taylor_feer_carry_invariants_and_ad_parity() {
+        let base = JordaTaylorFeerConditionedFxCarryConfig {
+            nominal_interest_carry_spread: 0.042,
+            feer_real_overvaluation_gap: 0.14,
+            feer_error_correction_speed: 0.38,
+            fundamental_equilibrium_drift: 0.005,
+            fx_return_volatility: 0.105,
+        };
+        let r0 = evaluate_jorda_taylor_feer_conditioned_fx_carry(&base);
+        // When the high-rate currency is 14% overvalued relative to FEER, FEER-conditioned strategy outperforms naive carry
+        assert!(r0.feer_conditioned_expected_return > r0.naive_carry_expected_return);
+        assert!(r0.crash_skewness_shield_improvement > 0.0);
+        assert!(
+            r0.pair_profile[0].feer_conditioned_signal > r0.pair_profile[3].feer_conditioned_signal
+        );
+
+        let inputs = [
+            base.nominal_interest_carry_spread,
+            base.feer_real_overvaluation_gap,
+            base.feer_error_correction_speed,
+            base.fundamental_equilibrium_drift,
+            base.fx_return_volatility,
+        ];
+        let rad = evaluate_jorda_taylor_feer_conditioned_fx_carry(
+            &JordaTaylorFeerConditionedFxCarryConfig {
+                nominal_interest_carry_spread: Dual::<5>::variable(inputs[0], 0),
+                feer_real_overvaluation_gap: Dual::<5>::variable(inputs[1], 1),
+                feer_error_correction_speed: Dual::<5>::variable(inputs[2], 2),
+                fundamental_equilibrium_drift: Dual::<5>::variable(inputs[3], 3),
+                fx_return_volatility: Dual::<5>::variable(inputs[4], 4),
+            },
+        );
+        let ad_obj = rad.feer_conditioned_sharpe_ratio + rad.crash_skewness_shield_improvement;
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_jorda_taylor_feer_conditioned_fx_carry(
+                &JordaTaylorFeerConditionedFxCarryConfig {
+                    nominal_interest_carry_spread: p[0],
+                    feer_real_overvaluation_gap: p[1],
+                    feer_error_correction_speed: p[2],
+                    fundamental_equilibrium_drift: p[3],
+                    fx_return_volatility: p[4],
+                },
+            );
+            let rm = evaluate_jorda_taylor_feer_conditioned_fx_carry(
+                &JordaTaylorFeerConditionedFxCarryConfig {
+                    nominal_interest_carry_spread: m[0],
+                    feer_real_overvaluation_gap: m[1],
+                    feer_error_correction_speed: m[2],
+                    fundamental_equilibrium_drift: m[3],
+                    fx_return_volatility: m[4],
+                },
+            );
+            let obj_p = rp.feer_conditioned_sharpe_ratio + rp.crash_skewness_shield_improvement;
+            let obj_m = rm.feer_conditioned_sharpe_ratio + rm.crash_skewness_shield_improvement;
+            let fd = (obj_p - obj_m) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

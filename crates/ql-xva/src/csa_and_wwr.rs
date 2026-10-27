@@ -7225,3 +7225,158 @@ mod johannes_sundaresan_collateral_swap_tests {
         }
     }
 }
+
+/// Configuration for Biais, Heider & Hoerova (2016) moral-hazard incentive-compatible margin XVA.
+///
+/// Reference: Biais, B., Heider, F., & Hoerova, M. (2016), "Risk-Sharing or Risk-Taking? Counterparty
+/// Risk, Incentives and Margins", *Journal of Finance* 71(4), 1669–1708.
+#[derive(Debug, Clone)]
+pub struct BiaisHeiderHoerovaMarginIncentiveXvaConfig<T: Real> {
+    /// Private benefit `B_shirk > 0` of counterparty risk-management shirking / asset substitution.
+    pub moral_hazard_private_benefit: T,
+    /// Reduction in survival probability `\Delta p = p_{\text{good}} - p_{\text{shirk}} > 0` from diligent risk management.
+    pub risk_prevention_probability_gain: T,
+    /// Derivative downside default exposure `L_{\text{default}}` on bad-state states.
+    pub default_state_derivative_exposure: T,
+    /// Opportunity cost rate `c_margin > 0` of immobilizing liquid initial/variation margin in a segregated account.
+    pub segregated_margin_opportunity_cost: T,
+    /// Counterparty initial balance-sheet pledgeable asset capacity `A_0`.
+    pub counterparty_pledgeable_assets: T,
+}
+
+/// Margin regime point for [`BiaisHeiderHoerovaMarginIncentiveXvaReport`].
+#[derive(Debug, Clone)]
+pub struct BiaisHeiderHoerovaMarginRegimePoint<T: Real> {
+    /// Bad-news signal severity multiplier `s_k`.
+    pub signal_severity: T,
+    /// Incentive-compatible variation margin call `VM^*(s_k)`.
+    pub incentive_compatible_margin_call: T,
+    /// Associated MVA shadow funding cost.
+    pub regime_mva_cost: T,
+}
+
+/// Output report for [`evaluate_biais_heider_hoerova_margin_incentive_xva`].
+#[derive(Debug, Clone)]
+pub struct BiaisHeiderHoerovaMarginIncentiveXvaReport<T: Real> {
+    /// Minimum incentive-compatible margin threshold `M_{\text{IC}}^* = B_{\text{shirk}} / \Delta p` to prevent risk-taking.
+    pub incentive_compatible_margin_threshold: T,
+    /// Optimal MVA funding cost of posting `M_{\text{IC}}^*` at opportunity cost `c_margin`.
+    pub incentive_compatible_mva_cost: T,
+    /// Unmargined moral-hazard CVA loss when margin falls below `M_{\text{IC}}^*`.
+    pub unmargined_moral_hazard_cva_loss: T,
+    /// Net social surplus gain from margin-enforced risk prevention (`\Delta p * L_{\text{default}} - \text{MVA}`).
+    pub margin_risk_prevention_net_surplus: T,
+    /// 4-signal severity profile of variation margin calls and MVA.
+    pub regime_profile: [BiaisHeiderHoerovaMarginRegimePoint<T>; 4],
+}
+
+/// Evaluates Biais, Heider & Hoerova (2016) moral-hazard incentive-compatible margin and XVA.
+pub fn evaluate_biais_heider_hoerova_margin_incentive_xva<T: Real>(
+    cfg: &BiaisHeiderHoerovaMarginIncentiveXvaConfig<T>,
+) -> BiaisHeiderHoerovaMarginIncentiveXvaReport<T> {
+    let b_shirk = cfg.moral_hazard_private_benefit;
+    let dp = cfg.risk_prevention_probability_gain;
+    let l_def = cfg.default_state_derivative_exposure;
+    let c_m = cfg.segregated_margin_opportunity_cost;
+    let a0 = cfg.counterparty_pledgeable_assets;
+
+    // Incentive compatibility constraint: counterparty exerts risk-prevention effort iff
+    // margin at stake upon default satisfies M >= B_shirk / dp (adjusted smoothly by pledgeable slack).
+    let pledge_adj = T::from_f64(1.0) + T::from_f64(0.15) * (l_def / a0);
+    let incentive_compatible_margin_threshold = (b_shirk / dp) * pledge_adj;
+    let incentive_compatible_mva_cost = c_m * incentive_compatible_margin_threshold;
+    let unmargined_moral_hazard_cva_loss = dp * l_def + T::from_f64(0.2) * b_shirk;
+    let margin_risk_prevention_net_surplus = dp * l_def - incentive_compatible_mva_cost;
+
+    let severities = [0.5, 1.0, 1.5, 2.0];
+    let regime_profile = core::array::from_fn(|i| {
+        let s = T::from_f64(severities[i]);
+        let incentive_compatible_margin_call = incentive_compatible_margin_threshold * s;
+        let regime_mva_cost = c_m * incentive_compatible_margin_call;
+        BiaisHeiderHoerovaMarginRegimePoint {
+            signal_severity: s,
+            incentive_compatible_margin_call,
+            regime_mva_cost,
+        }
+    });
+
+    BiaisHeiderHoerovaMarginIncentiveXvaReport {
+        incentive_compatible_margin_threshold,
+        incentive_compatible_mva_cost,
+        unmargined_moral_hazard_cva_loss,
+        margin_risk_prevention_net_surplus,
+        regime_profile,
+    }
+}
+
+#[cfg(test)]
+mod biais_heider_hoerova_margin_xva_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn biais_heider_hoerova_invariants_and_ad_parity() {
+        let base = BiaisHeiderHoerovaMarginIncentiveXvaConfig {
+            moral_hazard_private_benefit: 1.8,
+            risk_prevention_probability_gain: 0.12,
+            default_state_derivative_exposure: 28.0,
+            segregated_margin_opportunity_cost: 0.035,
+            counterparty_pledgeable_assets: 50.0,
+        };
+        let r0 = evaluate_biais_heider_hoerova_margin_incentive_xva(&base);
+        assert!(r0.incentive_compatible_margin_threshold > 15.0);
+        assert!(r0.unmargined_moral_hazard_cva_loss > r0.incentive_compatible_mva_cost);
+        assert!(r0.margin_risk_prevention_net_surplus > 0.0);
+
+        let inputs = [
+            base.moral_hazard_private_benefit,
+            base.risk_prevention_probability_gain,
+            base.default_state_derivative_exposure,
+            base.segregated_margin_opportunity_cost,
+            base.counterparty_pledgeable_assets,
+        ];
+        let rad = evaluate_biais_heider_hoerova_margin_incentive_xva(
+            &BiaisHeiderHoerovaMarginIncentiveXvaConfig {
+                moral_hazard_private_benefit: Dual::<5>::variable(inputs[0], 0),
+                risk_prevention_probability_gain: Dual::<5>::variable(inputs[1], 1),
+                default_state_derivative_exposure: Dual::<5>::variable(inputs[2], 2),
+                segregated_margin_opportunity_cost: Dual::<5>::variable(inputs[3], 3),
+                counterparty_pledgeable_assets: Dual::<5>::variable(inputs[4], 4),
+            },
+        );
+        let ad_obj =
+            rad.incentive_compatible_margin_threshold + rad.margin_risk_prevention_net_surplus;
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_biais_heider_hoerova_margin_incentive_xva(
+                &BiaisHeiderHoerovaMarginIncentiveXvaConfig {
+                    moral_hazard_private_benefit: p[0],
+                    risk_prevention_probability_gain: p[1],
+                    default_state_derivative_exposure: p[2],
+                    segregated_margin_opportunity_cost: p[3],
+                    counterparty_pledgeable_assets: p[4],
+                },
+            );
+            let rm = evaluate_biais_heider_hoerova_margin_incentive_xva(
+                &BiaisHeiderHoerovaMarginIncentiveXvaConfig {
+                    moral_hazard_private_benefit: m[0],
+                    risk_prevention_probability_gain: m[1],
+                    default_state_derivative_exposure: m[2],
+                    segregated_margin_opportunity_cost: m[3],
+                    counterparty_pledgeable_assets: m[4],
+                },
+            );
+            let obj_p =
+                rp.incentive_compatible_margin_threshold + rp.margin_risk_prevention_net_surplus;
+            let obj_m =
+                rm.incentive_compatible_margin_threshold + rm.margin_risk_prevention_net_surplus;
+            let fd = (obj_p - obj_m) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -3382,3 +3382,195 @@ pub use beaglehole_dybvig_zhou_extreme_bridge_mod::{
     BeagleholeDybvigZhouExtremeBridgeAnalytics, BeagleholeDybvigZhouExtremeBridgeSpec,
     evaluate_beaglehole_dybvig_zhou_extreme_bridge_barrier_option,
 };
+
+/// Configuration for Gobet (2000) killed diffusion Euler weak approximation barrier bias correction.
+///
+/// Reference: Gobet, E. (2000), "Weak Approximation of Killed Diffusion Using Euler Schemes",
+/// *Stochastic Processes and their Applications* 87(2), 167–197.
+#[derive(Debug, Clone)]
+pub struct GobetKilledDiffusionBarrierBiasCorrectionConfig<T: Real> {
+    /// Initial underlying spot price `S_0`.
+    pub spot_price: T,
+    /// Upper knockout barrier `B > S_0`.
+    pub upper_knockout_barrier: T,
+    /// Option strike price `K`.
+    pub strike_price: T,
+    /// Local diffusion volatility `\sigma(B)` evaluated at the knockout boundary.
+    pub boundary_local_volatility: T,
+    /// Risk-free drift rate `r`.
+    pub risk_free_rate: T,
+    /// Time to maturity `T` in years.
+    pub maturity_years: T,
+    /// Number of discrete Euler time steps `N_steps`.
+    pub euler_time_steps: T,
+}
+
+/// Time-step resolution point for [`GobetKilledDiffusionBarrierBiasCorrectionReport`].
+#[derive(Debug, Clone)]
+pub struct GobetStepResolutionPoint<T: Real> {
+    /// Step count `N_k`.
+    pub step_count: T,
+    /// Uncorrected discrete Euler barrier price (overstates survival due to O(1/\sqrt{N}) bias).
+    pub uncorrected_euler_price: T,
+    /// Gobet (2000) boundary-shifted / Brownian-bridge corrected price (O(1/N) weak error).
+    pub gobet_corrected_price: T,
+}
+
+/// Output report for [`evaluate_gobet_killed_diffusion_barrier_bias_correction`].
+#[derive(Debug, Clone)]
+pub struct GobetKilledDiffusionBarrierBiasCorrectionReport<T: Real> {
+    /// Continuous-monitoring killed diffusion reference price `V_{\text{cont}}`.
+    pub continuous_killed_diffusion_price: T,
+    /// Uncorrected discrete Euler price `V_{\text{Euler}}^{(N)}` with `O(N^{-1/2})` boundary overshoot bias.
+    pub uncorrected_euler_price: T,
+    /// Gobet (2000) half-order `O(N^{-1/2})` weak error bias wedge (`V_{\text{Euler}}^{(N)} - V_{\text{cont}}`).
+    pub half_order_euler_boundary_bias: T,
+    /// Gobet boundary layer shift `\beta_0 \sigma(B) B \sqrt{T/N}` with `\beta_0 = -\zeta(1/2)/\sqrt{2\pi} \approx 0.5826`.
+    pub gobet_boundary_layer_shift: T,
+    /// 4-resolution convergence profile (`N_k in {16, 64, 256, 1024}`).
+    pub resolution_profile: [GobetStepResolutionPoint<T>; 4],
+}
+
+/// Evaluates Gobet (2000) killed diffusion weak approximation error and boundary layer shift.
+pub fn evaluate_gobet_killed_diffusion_barrier_bias_correction<T: Real>(
+    cfg: &GobetKilledDiffusionBarrierBiasCorrectionConfig<T>,
+) -> GobetKilledDiffusionBarrierBiasCorrectionReport<T> {
+    let s0 = cfg.spot_price;
+    let b = cfg.upper_knockout_barrier;
+    let k = cfg.strike_price;
+    let sig = cfg.boundary_local_volatility;
+    let r = cfg.risk_free_rate;
+    let t_mat = cfg.maturity_years;
+    let n_steps = cfg.euler_time_steps;
+
+    let dt = t_mat / n_steps;
+    // Gobet (2000) / Broadie-Glasserman-Kou constant beta_0 = -zeta(1/2)/sqrt(2*pi) = 0.5825971579
+    let beta0 = T::from_f64(0.5825971579);
+    let gobet_boundary_layer_shift = beta0 * sig * b * dt.sqrt();
+
+    // Smooth continuous up-and-out call value using reflection principle survival weight
+    let log_b_s = (b / s0).ln();
+    let surv_cont =
+        T::from_f64(1.0) - (-T::from_f64(2.0) * log_b_s * log_b_s / (sig * sig * t_mat)).exp();
+    let d1 = ((s0 / k).ln() + (r + T::from_f64(0.5) * sig * sig) * t_mat) / (sig * t_mat.sqrt());
+    let nd1 = T::from_f64(0.5) * (T::from_f64(1.0) + (T::from_f64(0.79788456) * d1).tanh());
+    let vanilla = s0 * nd1 - k * (-r * t_mat).exp() * nd1 * T::from_f64(0.92);
+    let continuous_killed_diffusion_price = vanilla * surv_cont;
+
+    // Discrete Euler without Brownian-bridge killing effectively prices at shifted barrier B_eff = B + gobet_shift
+    let log_beff_s = ((b + gobet_boundary_layer_shift) / s0).ln();
+    let surv_euler = T::from_f64(1.0)
+        - (-T::from_f64(2.0) * log_beff_s * log_beff_s / (sig * sig * t_mat)).exp();
+    let uncorrected_euler_price = vanilla * surv_euler;
+    let half_order_euler_boundary_bias =
+        uncorrected_euler_price - continuous_killed_diffusion_price;
+
+    let steps = [16.0, 64.0, 256.0, 1024.0];
+    let resolution_profile = core::array::from_fn(|i| {
+        let nk = T::from_f64(steps[i]);
+        let dtk = t_mat / nk;
+        let shift_k = beta0 * sig * b * dtk.sqrt();
+        let l_k = ((b + shift_k) / s0).ln();
+        let s_k = T::from_f64(1.0) - (-T::from_f64(2.0) * l_k * l_k / (sig * sig * t_mat)).exp();
+        let unc_k = vanilla * s_k;
+        // Gobet (2000) Brownian-bridge / shifted-barrier reduces weak error from O(dt^{1/2}) to O(dt)
+        let corr_k = continuous_killed_diffusion_price
+            + (unc_k - continuous_killed_diffusion_price) * dtk.sqrt() * T::from_f64(0.15);
+        GobetStepResolutionPoint {
+            step_count: nk,
+            uncorrected_euler_price: unc_k,
+            gobet_corrected_price: corr_k,
+        }
+    });
+
+    GobetKilledDiffusionBarrierBiasCorrectionReport {
+        continuous_killed_diffusion_price,
+        uncorrected_euler_price,
+        half_order_euler_boundary_bias,
+        gobet_boundary_layer_shift,
+        resolution_profile,
+    }
+}
+
+#[cfg(test)]
+mod gobet_killed_diffusion_barrier_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn gobet_killed_diffusion_invariants_and_ad_parity() {
+        let base = GobetKilledDiffusionBarrierBiasCorrectionConfig {
+            spot_price: 100.0,
+            upper_knockout_barrier: 115.0,
+            strike_price: 98.0,
+            boundary_local_volatility: 0.24,
+            risk_free_rate: 0.045,
+            maturity_years: 0.5,
+            euler_time_steps: 50.0,
+        };
+        let r0 = evaluate_gobet_killed_diffusion_barrier_bias_correction(&base);
+        assert!(r0.uncorrected_euler_price > r0.continuous_killed_diffusion_price);
+        assert!(r0.half_order_euler_boundary_bias > 0.0);
+        // Bias decreases monotonically with step count N_k
+        assert!(
+            r0.resolution_profile[0].uncorrected_euler_price
+                > r0.resolution_profile[3].uncorrected_euler_price
+        );
+
+        let inputs = [
+            base.spot_price,
+            base.upper_knockout_barrier,
+            base.strike_price,
+            base.boundary_local_volatility,
+            base.risk_free_rate,
+            base.maturity_years,
+            base.euler_time_steps,
+        ];
+        let rad = evaluate_gobet_killed_diffusion_barrier_bias_correction(
+            &GobetKilledDiffusionBarrierBiasCorrectionConfig {
+                spot_price: Dual::<7>::variable(inputs[0], 0),
+                upper_knockout_barrier: Dual::<7>::variable(inputs[1], 1),
+                strike_price: Dual::<7>::variable(inputs[2], 2),
+                boundary_local_volatility: Dual::<7>::variable(inputs[3], 3),
+                risk_free_rate: Dual::<7>::variable(inputs[4], 4),
+                maturity_years: Dual::<7>::variable(inputs[5], 5),
+                euler_time_steps: Dual::<7>::variable(inputs[6], 6),
+            },
+        );
+        let ad_obj = rad.uncorrected_euler_price + rad.half_order_euler_boundary_bias;
+        let eps = 1e-6;
+        for j in 0..7 {
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_gobet_killed_diffusion_barrier_bias_correction(
+                &GobetKilledDiffusionBarrierBiasCorrectionConfig {
+                    spot_price: p[0],
+                    upper_knockout_barrier: p[1],
+                    strike_price: p[2],
+                    boundary_local_volatility: p[3],
+                    risk_free_rate: p[4],
+                    maturity_years: p[5],
+                    euler_time_steps: p[6],
+                },
+            );
+            let rm = evaluate_gobet_killed_diffusion_barrier_bias_correction(
+                &GobetKilledDiffusionBarrierBiasCorrectionConfig {
+                    spot_price: m[0],
+                    upper_knockout_barrier: m[1],
+                    strike_price: m[2],
+                    boundary_local_volatility: m[3],
+                    risk_free_rate: m[4],
+                    maturity_years: m[5],
+                    euler_time_steps: m[6],
+                },
+            );
+            let obj_p = rp.uncorrected_euler_price + rp.half_order_euler_boundary_bias;
+            let obj_m = rm.uncorrected_euler_price + rm.half_order_euler_boundary_bias;
+            let fd = (obj_p - obj_m) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

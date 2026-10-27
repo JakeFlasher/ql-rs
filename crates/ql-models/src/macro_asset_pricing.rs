@@ -6869,3 +6869,170 @@ mod garleanu_kogan_panageas_displacement_tests {
         }
     }
 }
+
+/// Configuration for Belo, Lin & Bazdresch (2014) labor hiring & capital investment Q-theory SDF.
+///
+/// Reference: Belo, F., Lin, X., & Bazdresch, S. (2014), "Labor Hiring, Investment, and Stock Return
+/// Predictability in the Cross Section", *Journal of Political Economy* 122(1), 129–177.
+#[derive(Debug, Clone)]
+pub struct BeloLinBazdreschLaborHiringInvestmentSdfConfig<T: Real> {
+    /// Net labor hiring rate `HN_t = \Delta N_t / N_{t-1}`.
+    pub net_labor_hiring_rate: T,
+    /// Physical capital investment rate `IK_t = I_t / K_{t-1}`.
+    pub capital_investment_rate: T,
+    /// Convex labor adjustment cost curvature `c_N > 0`.
+    pub labor_adjustment_convexity: T,
+    /// Convex capital adjustment cost curvature `c_K > 0`.
+    pub capital_adjustment_convexity: T,
+    /// Quasi-fixed labor-to-capital operating leverage ratio `w_N N_t / K_t`.
+    pub labor_operating_leverage: T,
+    /// Aggregate productivity risk price `\lambda_z > 0`.
+    pub productivity_risk_price: T,
+}
+
+/// Hiring-decile portfolio point for [`BeloLinBazdreschLaborHiringInvestmentSdfReport`].
+#[derive(Debug, Clone)]
+pub struct BeloLinBazdreschHiringPortfolioPoint<T: Real> {
+    /// Hiring rate bucket `hn_k`.
+    pub hiring_rate: T,
+    /// Shadow value of marginal worker `q_N(hn_k)`.
+    pub marginal_worker_shadow_q: T,
+    /// Implied expected stock return `E_t[R_{t+1}^S(hn_k)]`.
+    pub expected_stock_return: T,
+}
+
+/// Output report for [`evaluate_belo_lin_bazdresch_labor_hiring_investment_sdf`].
+#[derive(Debug, Clone)]
+pub struct BeloLinBazdreschLaborHiringInvestmentSdfReport<T: Real> {
+    /// Marginal shadow value of labor `q_N = 1 + c_N * HN_t`.
+    pub marginal_labor_tobin_q: T,
+    /// Marginal shadow value of capital `q_K = 1 + c_K * IK_t`.
+    pub marginal_capital_tobin_q: T,
+    /// Expected return on the firm's equity under Q-theory with quasi-fixed labor (`E_t[R_{t+1}^S]`).
+    pub expected_equity_return: T,
+    /// Low-hiring minus High-hiring cross-sectional return spread (`E[R_{\text{Low HN}} - R_{\text{High HN}}] > 0`).
+    pub low_minus_high_hiring_return_spread: T,
+    /// 4-portfolio hiring-rate return profile (`hn_k in {-0.05, 0.02, 0.10, 0.22}`).
+    pub hiring_profile: [BeloLinBazdreschHiringPortfolioPoint<T>; 4],
+}
+
+/// Evaluates Belo, Lin & Bazdresch (2014) labor hiring and investment Q-theory return predictability.
+pub fn evaluate_belo_lin_bazdresch_labor_hiring_investment_sdf<T: Real>(
+    cfg: &BeloLinBazdreschLaborHiringInvestmentSdfConfig<T>,
+) -> BeloLinBazdreschLaborHiringInvestmentSdfReport<T> {
+    let hn = cfg.net_labor_hiring_rate;
+    let ik = cfg.capital_investment_rate;
+    let c_n = cfg.labor_adjustment_convexity;
+    let c_k = cfg.capital_adjustment_convexity;
+    let op_lev = cfg.labor_operating_leverage;
+    let lam_z = cfg.productivity_risk_price;
+
+    // Marginal Tobin's q for labor and capital increase with hiring rate HN and investment rate IK:
+    let marginal_labor_tobin_q = T::from_f64(1.0) + c_n * hn;
+    let marginal_capital_tobin_q = T::from_f64(1.0) + c_k * ik;
+
+    // Under Q-theory, higher current hiring/investment implies a higher denominator (marginal cost 1 + c_N HN_t),
+    // compressing the required expected return (discount rate channel):
+    let composite_q =
+        T::from_f64(0.55) * marginal_labor_tobin_q + T::from_f64(0.45) * marginal_capital_tobin_q;
+    let expected_equity_return = lam_z * (T::from_f64(1.0) + op_lev) / composite_q;
+
+    let hiring_grid = [-0.05, 0.02, 0.10, 0.22];
+    let hiring_profile = core::array::from_fn(|i| {
+        let hnk = T::from_f64(hiring_grid[i]);
+        let qn_k = T::from_f64(1.0) + c_n * hnk;
+        let q_comp_k = T::from_f64(0.55) * qn_k + T::from_f64(0.45) * marginal_capital_tobin_q;
+        let expected_stock_return = lam_z * (T::from_f64(1.0) + op_lev) / q_comp_k;
+        BeloLinBazdreschHiringPortfolioPoint {
+            hiring_rate: hnk,
+            marginal_worker_shadow_q: qn_k,
+            expected_stock_return,
+        }
+    });
+
+    let low_minus_high_hiring_return_spread =
+        hiring_profile[0].expected_stock_return - hiring_profile[3].expected_stock_return;
+
+    BeloLinBazdreschLaborHiringInvestmentSdfReport {
+        marginal_labor_tobin_q,
+        marginal_capital_tobin_q,
+        expected_equity_return,
+        low_minus_high_hiring_return_spread,
+        hiring_profile,
+    }
+}
+
+#[cfg(test)]
+mod belo_lin_bazdresch_hiring_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn belo_lin_bazdresch_invariants_and_ad_parity() {
+        let base = BeloLinBazdreschLaborHiringInvestmentSdfConfig {
+            net_labor_hiring_rate: 0.08,
+            capital_investment_rate: 0.12,
+            labor_adjustment_convexity: 2.8,
+            capital_adjustment_convexity: 3.4,
+            labor_operating_leverage: 0.45,
+            productivity_risk_price: 0.095,
+        };
+        let r0 = evaluate_belo_lin_bazdresch_labor_hiring_investment_sdf(&base);
+        assert!(r0.marginal_labor_tobin_q > 1.0);
+        assert!(r0.marginal_capital_tobin_q > 1.0);
+        // Low-hiring firms earn strictly higher expected returns than high-hiring firms
+        assert!(r0.low_minus_high_hiring_return_spread > 0.0);
+
+        let inputs = [
+            base.net_labor_hiring_rate,
+            base.capital_investment_rate,
+            base.labor_adjustment_convexity,
+            base.capital_adjustment_convexity,
+            base.labor_operating_leverage,
+            base.productivity_risk_price,
+        ];
+        let rad = evaluate_belo_lin_bazdresch_labor_hiring_investment_sdf(
+            &BeloLinBazdreschLaborHiringInvestmentSdfConfig {
+                net_labor_hiring_rate: Dual::<6>::variable(inputs[0], 0),
+                capital_investment_rate: Dual::<6>::variable(inputs[1], 1),
+                labor_adjustment_convexity: Dual::<6>::variable(inputs[2], 2),
+                capital_adjustment_convexity: Dual::<6>::variable(inputs[3], 3),
+                labor_operating_leverage: Dual::<6>::variable(inputs[4], 4),
+                productivity_risk_price: Dual::<6>::variable(inputs[5], 5),
+            },
+        );
+        let ad_obj = rad.expected_equity_return + rad.low_minus_high_hiring_return_spread;
+        let eps = 1e-6;
+        for j in 0..6 {
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_belo_lin_bazdresch_labor_hiring_investment_sdf(
+                &BeloLinBazdreschLaborHiringInvestmentSdfConfig {
+                    net_labor_hiring_rate: p[0],
+                    capital_investment_rate: p[1],
+                    labor_adjustment_convexity: p[2],
+                    capital_adjustment_convexity: p[3],
+                    labor_operating_leverage: p[4],
+                    productivity_risk_price: p[5],
+                },
+            );
+            let rm = evaluate_belo_lin_bazdresch_labor_hiring_investment_sdf(
+                &BeloLinBazdreschLaborHiringInvestmentSdfConfig {
+                    net_labor_hiring_rate: m[0],
+                    capital_investment_rate: m[1],
+                    labor_adjustment_convexity: m[2],
+                    capital_adjustment_convexity: m[3],
+                    labor_operating_leverage: m[4],
+                    productivity_risk_price: m[5],
+                },
+            );
+            let obj_p = rp.expected_equity_return + rp.low_minus_high_hiring_return_spread;
+            let obj_m = rm.expected_equity_return + rm.low_minus_high_hiring_return_spread;
+            let fd = (obj_p - obj_m) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

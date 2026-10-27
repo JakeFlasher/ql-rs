@@ -3530,6 +3530,7 @@ pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
         benchmark_duffee_hidden_factor_term_premium_longstaff_callable_treasury_puzzle_coval_jurek_stafford_catastrophe_tranche_dew_becker_giglio_forward_variance_claim_garleanu_pedersen_margin_capm_basis_litzenberger_rabinowitz_extraction_backwardation_backus_foresi_telmer_affine_fx_anomaly_carr_jarrow_myneni_early_exercise_premium_lettau_pelger_risk_premium_pca_gatheral_power_law_no_arbitrage_impact_mykland_zhang_block_local_volatility_papanikolaou_two_sector_ist_sdf(scale),
         benchmark_ahn_dittmar_gallant_quadratic_term_structure_dunn_mcconnell_gnma_mbs_prepayment_feldhutter_schaefer_credit_spread_myth_carr_wu_short_maturity_smile_tail_brunnermeier_oehmke_maturity_rat_race_xva_carlson_khokher_titman_exhaustible_resource_bansal_dahlquist_state_dependent_uip_beaglehole_dybvig_zhou_extreme_bridge_barrier_liu_loewenstein_transaction_cost_no_trade_aumann_serrano_economic_riskiness_index_lee_mykland_nonparametric_jump_test_berk_green_naik_growth_options_sdf(scale),
         benchmark_bauer_hamilton_robust_bond_premia_lou_yan_zhang_treasury_auction_concession_giesecke_incomplete_info_cdo_todorov_jump_variance_risk_premium_johannes_sundaresan_collateral_swap_basis_hirshleifer_residual_risk_futures_engel_short_long_run_real_fx_puzzle_broadie_detemple_multi_asset_american_max_daniel_mota_rottke_santos_hedged_factors_brunnermeier_pedersen_predatory_trading_bollerslev_li_todorov_continuous_jump_beta_garleanu_kogan_panageas_displacement_sdf(scale),
+        benchmark_crump_eusepi_moench_survey_term_structure_chernov_dunn_longstaff_macro_prepayment_mbs_benzoni_collin_dufresne_goldstein_helwege_fragile_beliefs_buraschi_jackwerth_option_smile_spanning_biais_heider_hoerova_margin_incentive_xva_kogan_livdan_yaron_investment_constraint_oil_jorda_taylor_feer_conditioned_fx_carry_gobet_killed_diffusion_barrier_bias_balduzzi_lynch_predictability_transaction_cost_foster_hart_operational_no_bankruptcy_riskiness_kalnina_linton_endogenous_diurnal_noise_tsrv_belo_lin_bazdresch_labor_hiring_sdf(scale),
     ]
 }
 
@@ -18505,6 +18506,200 @@ pub fn benchmark_bauer_hamilton_robust_bond_premia_lou_yan_zhang_treasury_auctio
     run_comparison(
         "94_bauer_hamilton_robust_bond_premia_lou_yan_zhang_treasury_auction_concession_giesecke_incomplete_info_cdo_todorov_jump_variance_risk_premium_johannes_sundaresan_collateral_swap_basis_hirshleifer_residual_risk_futures_engel_short_long_run_real_fx_puzzle_broadie_detemple_multi_asset_american_max_daniel_mota_rottke_santos_hedged_factors_brunnermeier_pedersen_predatory_trading_bollerslev_li_todorov_continuous_jump_beta_garleanu_kogan_panageas_displacement_sdf",
         "Bauer-Hamilton-Robust-Bond-Premia / Lou-Yan-Zhang-Treasury-Auction / Giesecke-Incomplete-Info-CDO / Todorov-Jump-VRP / Johannes-Sundaresan-Collateral-Swap / Hirshleifer-Residual-Risk-Futures / Engel-Short-Long-Real-FX / Broadie-Detemple-Multi-Asset-American / DMRS-Characteristic-Hedged-Factors / Brunnermeier-Pedersen-Predatory-Trading / BLT-Continuous-Jump-Beta / GKP-Displacement-Risk-SDF AD",
+        cfg,
+        1e-3,
+        baseline,
+        sota,
+    )
+}
+
+/// Suite 95 workload evaluating all 12 domain models over generic `T: Real`.
+#[inline]
+pub fn suite95_workloads<T: Real>(x: [T; 4]) -> T {
+    let x0 = x[0];
+    let x1 = x[1];
+    let x2 = x[2];
+    let x3 = x[3];
+
+    let cem = ql_curves::evaluate_crump_eusepi_moench_survey_anchored_term_structure(
+        &ql_curves::CrumpEusepiMoenchSurveyAnchoredTermStructureConfig {
+            survey_long_run_inflation_endpoint: T::from_f64(0.021) + T::from_f64(0.003) * x0,
+            survey_long_run_real_rate_endpoint: T::from_f64(0.010) + T::from_f64(0.002) * x1,
+            cyclical_short_rate_gap: T::from_f64(-0.007) + T::from_f64(0.002) * x2,
+            cyclical_gap_mean_reversion: T::from_f64(0.40) + T::from_f64(0.05) * x3,
+            survey_inflation_disagreement_vol: T::from_f64(0.013) + T::from_f64(0.002) * x0,
+        },
+    );
+
+    let cdl = ql_fixed_income::evaluate_chernov_dunn_longstaff_macro_prepayment_mbs(
+        &ql_fixed_income::ChernovDunnLongstaffMacroPrepaymentMbsConfig {
+            mortgage_coupon_rate: T::from_f64(0.058) + T::from_f64(0.004) * x0,
+            refinancing_mortgage_rate: T::from_f64(0.046) + T::from_f64(0.003) * x1,
+            macro_housing_turnover_factor: T::from_f64(1.10) + T::from_f64(0.10) * x2,
+            prepayment_risk_premium_lambda: T::from_f64(0.30) + T::from_f64(0.05) * x3,
+            maturity_years: T::from_f64(11.5) + T::from_f64(1.0) * x0,
+        },
+    );
+
+    let bcdgh =
+        ql_credit::evaluate_benzoni_collin_dufresne_goldstein_helwege_fragile_beliefs_credit(
+            &ql_credit::BenzoniCollinDufresneGoldsteinHelwegeFragileBeliefsConfig {
+                prior_bad_regime_probability: T::from_f64(0.11) + T::from_f64(0.02) * x0,
+                good_regime_hazard_lambda: T::from_f64(0.0075) + T::from_f64(0.0010) * x1,
+                bad_regime_hazard_lambda: T::from_f64(0.062) + T::from_f64(0.008) * x2,
+                ambiguity_aversion_theta: T::from_f64(8.0) + T::from_f64(1.0) * x3,
+                loss_given_default: T::from_f64(0.58) + T::from_f64(0.04) * x0,
+            },
+        );
+
+    let bj = ql_vol::evaluate_buraschi_jackwerth_option_smile_spanning_test(
+        &ql_vol::BuraschiJackwerthOptionSmileSpanningTestConfig {
+            atm_implied_volatility: T::from_f64(0.17) + T::from_f64(0.02) * x0,
+            spanned_local_vol_skew_slope: T::from_f64(0.20) + T::from_f64(0.03) * x1,
+            unspanned_stochastic_vol_factor: T::from_f64(0.42) + T::from_f64(0.06) * x2,
+            unspanned_smile_risk_price: T::from_f64(0.60) + T::from_f64(0.08) * x3,
+            maturity_years: T::from_f64(0.24) + T::from_f64(0.04) * x0,
+        },
+    );
+
+    let bhh = ql_xva::evaluate_biais_heider_hoerova_margin_incentive_xva(
+        &ql_xva::BiaisHeiderHoerovaMarginIncentiveXvaConfig {
+            moral_hazard_private_benefit: T::from_f64(1.7) + T::from_f64(0.2) * x0,
+            risk_prevention_probability_gain: T::from_f64(0.115) + T::from_f64(0.015) * x1,
+            default_state_derivative_exposure: T::from_f64(26.0) + T::from_f64(3.0) * x2,
+            segregated_margin_opportunity_cost: T::from_f64(0.033) + T::from_f64(0.004) * x3,
+            counterparty_pledgeable_assets: T::from_f64(48.0) + T::from_f64(4.0) * x0,
+        },
+    );
+
+    let kly = ql_commodities::evaluate_kogan_livdan_yaron_investment_constraint_oil_futures(
+        &ql_commodities::KoganLivdanYaronInvestmentConstraintOilFuturesConfig {
+            log_futures_basis_slope: T::from_f64(-0.085) - T::from_f64(0.015) * x0,
+            neutral_basis_center: T::from_f64(0.002) * x1,
+            unconstrained_trough_volatility: T::from_f64(0.21) + T::from_f64(0.02) * x2,
+            constraint_volatility_curvature: T::from_f64(1.40) + T::from_f64(0.15) * x3,
+            demand_shock_persistence: T::from_f64(0.86) + T::from_f64(0.03) * x0,
+        },
+    );
+
+    let jt = ql_fx::evaluate_jorda_taylor_feer_conditioned_fx_carry(
+        &ql_fx::JordaTaylorFeerConditionedFxCarryConfig {
+            nominal_interest_carry_spread: T::from_f64(0.040) + T::from_f64(0.005) * x0,
+            feer_real_overvaluation_gap: T::from_f64(0.13) + T::from_f64(0.02) * x1,
+            feer_error_correction_speed: T::from_f64(0.36) + T::from_f64(0.04) * x2,
+            fundamental_equilibrium_drift: T::from_f64(0.004) + T::from_f64(0.001) * x3,
+            fx_return_volatility: T::from_f64(0.10) + T::from_f64(0.01) * x0,
+        },
+    );
+
+    let gob = ql_exotics::evaluate_gobet_killed_diffusion_barrier_bias_correction(
+        &ql_exotics::GobetKilledDiffusionBarrierBiasCorrectionConfig {
+            spot_price: T::from_f64(99.0) + T::from_f64(2.0) * x0,
+            upper_knockout_barrier: T::from_f64(114.0) + T::from_f64(2.0) * x1,
+            strike_price: T::from_f64(97.0) + T::from_f64(2.0) * x2,
+            boundary_local_volatility: T::from_f64(0.23) + T::from_f64(0.02) * x3,
+            risk_free_rate: T::from_f64(0.043) + T::from_f64(0.004) * x0,
+            maturity_years: T::from_f64(0.48) + T::from_f64(0.05) * x1,
+            euler_time_steps: T::from_f64(48.0) + T::from_f64(4.0) * x2,
+        },
+    );
+
+    let bl_tc = ql_portfolio::evaluate_balduzzi_lynch_predictability_transaction_cost_allocation(
+        &ql_portfolio::BalduzziLynchPredictabilityTransactionCostAllocationConfig {
+            unconditional_excess_return: T::from_f64(0.058) + T::from_f64(0.006) * x0,
+            dividend_yield_predictor_state: T::from_f64(0.70) + T::from_f64(0.10) * x1,
+            predictor_return_loading: T::from_f64(0.022) + T::from_f64(0.004) * x2,
+            return_volatility: T::from_f64(0.155) + T::from_f64(0.015) * x3,
+            proportional_transaction_cost: T::from_f64(0.0045) + T::from_f64(0.0008) * x0,
+            relative_risk_aversion: T::from_f64(3.8) + T::from_f64(0.4) * x1,
+        },
+    );
+
+    let fh = ql_portfolio::evaluate_foster_hart_operational_no_bankruptcy_riskiness(
+        &ql_portfolio::FosterHartOperationalNoBankruptcyRiskinessConfig {
+            upside_gain_amount: T::from_f64(136.0) + T::from_f64(8.0) * x0,
+            upside_probability: T::from_f64(0.58) + T::from_f64(0.03) * x1,
+            moderate_loss_amount: T::from_f64(43.0) + T::from_f64(4.0) * x2,
+            moderate_loss_probability: T::from_f64(0.24) + T::from_f64(0.02) * x3,
+            maximum_loss_amount: T::from_f64(98.0) + T::from_f64(4.0) * x0,
+        },
+    );
+
+    let kl = ql_dml::evaluate_kalnina_linton_endogenous_diurnal_noise_tsrv(
+        &ql_dml::KalninaLintonEndogenousDiurnalNoiseTsrvConfig {
+            subsampled_slow_grid_rv: T::from_f64(0.00026) + T::from_f64(0.00004) * x0,
+            full_fast_grid_rv: T::from_f64(0.00140) + T::from_f64(0.00010) * x1,
+            endogenous_noise_correlation: T::from_f64(-0.21) - T::from_f64(0.03) * x2,
+            diurnal_noise_variance: T::from_f64(0.000016) + T::from_f64(0.000004) * x3,
+            sample_size_n: T::from_f64(4600.0) + T::from_f64(200.0) * x0,
+            subgrid_exponent_delta: T::from_f64(0.71) + T::from_f64(0.02) * x1,
+        },
+    );
+
+    let blb = ql_models::evaluate_belo_lin_bazdresch_labor_hiring_investment_sdf(
+        &ql_models::BeloLinBazdreschLaborHiringInvestmentSdfConfig {
+            net_labor_hiring_rate: T::from_f64(0.075) + T::from_f64(0.015) * x0,
+            capital_investment_rate: T::from_f64(0.115) + T::from_f64(0.015) * x1,
+            labor_adjustment_convexity: T::from_f64(2.7) + T::from_f64(0.3) * x2,
+            capital_adjustment_convexity: T::from_f64(3.3) + T::from_f64(0.3) * x3,
+            labor_operating_leverage: T::from_f64(0.43) + T::from_f64(0.05) * x0,
+            productivity_risk_price: T::from_f64(0.092) + T::from_f64(0.010) * x1,
+        },
+    );
+
+    (cem.ten_year_subjective_rate_expectation + cem.ten_year_survey_term_premium)
+        + cdl.macro_kernel_mbs_price * T::from_f64(0.01)
+        + bcdgh.five_year_post_contagion_cds_spread_bps * T::from_f64(0.01)
+        + bj.gmm_spanning_rejection_j_stat * T::from_f64(0.01)
+        + bhh.incentive_compatible_margin_threshold * T::from_f64(0.01)
+        + kly.current_v_shaped_futures_volatility
+        + jt.feer_conditioned_sharpe_ratio * T::from_f64(0.1)
+        + gob.uncorrected_euler_price * T::from_f64(0.1)
+        + bl_tc.ignoring_predictability_utility_cost_bps * T::from_f64(0.01)
+        + fh.foster_hart_critical_wealth_riskiness * T::from_f64(0.01)
+        + kl.kalnina_linton_robust_tsrv * T::from_f64(100.0)
+        + (blb.expected_equity_return + blb.low_minus_high_hiring_return_spread)
+}
+
+/// Runs Suite 95 benchmark comparing `Dual<4>` forward-mode AD against central finite differences.
+pub fn benchmark_crump_eusepi_moench_survey_term_structure_chernov_dunn_longstaff_macro_prepayment_mbs_benzoni_collin_dufresne_goldstein_helwege_fragile_beliefs_buraschi_jackwerth_option_smile_spanning_biais_heider_hoerova_margin_incentive_xva_kogan_livdan_yaron_investment_constraint_oil_jorda_taylor_feer_conditioned_fx_carry_gobet_killed_diffusion_barrier_bias_balduzzi_lynch_predictability_transaction_cost_foster_hart_operational_no_bankruptcy_riskiness_kalnina_linton_endogenous_diurnal_noise_tsrv_belo_lin_bazdresch_labor_hiring_sdf(
+    scale: usize,
+) -> ComparisonRow {
+    let cfg = config(scale);
+    let x0 = [0.5_f64, 0.4_f64, 0.3_f64, 0.6_f64];
+    let h = 1e-5_f64;
+
+    let baseline = move || {
+        let mut z = suite95_workloads(std::hint::black_box(x0));
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            z += (suite95_workloads(std::hint::black_box(xp))
+                - suite95_workloads(std::hint::black_box(xm)))
+                / (2.0 * h);
+        }
+        for _ in 0..20 {
+            std::hint::black_box(suite95_workloads(std::hint::black_box(x0)));
+        }
+        z
+    };
+
+    let sota = move || {
+        let xd: [Dual<4>; 4] = [
+            Dual::variable(x0[0], 0),
+            Dual::variable(x0[1], 1),
+            Dual::variable(x0[2], 2),
+            Dual::variable(x0[3], 3),
+        ];
+        let out = suite95_workloads(xd);
+        out.val + out.d.iter().sum::<f64>()
+    };
+
+    run_comparison(
+        "95_crump_eusepi_moench_survey_term_structure_chernov_dunn_longstaff_macro_prepayment_mbs_benzoni_collin_dufresne_goldstein_helwege_fragile_beliefs_buraschi_jackwerth_option_smile_spanning_biais_heider_hoerova_margin_incentive_xva_kogan_livdan_yaron_investment_constraint_oil_jorda_taylor_feer_conditioned_fx_carry_gobet_killed_diffusion_barrier_bias_balduzzi_lynch_predictability_transaction_cost_foster_hart_operational_no_bankruptcy_riskiness_kalnina_linton_endogenous_diurnal_noise_tsrv_belo_lin_bazdresch_labor_hiring_sdf",
+        "CEM-Survey-Term-Structure / CDL-Macro-Prepayment-MBS / BCDGH-Fragile-Beliefs-Credit / Buraschi-Jackwerth-Smile-Spanning / BHH-Margin-Incentive-XVA / KLY-Investment-Constraint-Oil / Jorda-Taylor-FEER-FX-Carry / Gobet-Killed-Diffusion-Barrier / Balduzzi-Lynch-Predictability-TC / Foster-Hart-Operational-Riskiness / Kalnina-Linton-Endogenous-TSRV / BLB-Labor-Hiring-Q-SDF AD",
         cfg,
         1e-3,
         baseline,

@@ -5406,3 +5406,166 @@ pub use dunn_mcconnell_gnma_mbs_mod::{
     DunnMcconnellGnmaMbsPrepaymentAnalytics, DunnMcconnellGnmaMbsPrepaymentSpec,
     evaluate_dunn_mcconnell_gnma_mbs_rational_prepayment,
 };
+
+/// Configuration for Chernov, Dunn & Longstaff (2018) macroeconomic-driven prepayment MBS model.
+///
+/// Reference: Chernov, M., Dunn, B. R., & Longstaff, F. A. (2018), "Macroeconomic-Driven Prepayment
+/// Risk and the Valuation of Mortgage-Backed Securities", *Review of Financial Studies* 31(3), 1132–1183.
+#[derive(Debug, Clone)]
+pub struct ChernovDunnLongstaffMacroPrepaymentMbsConfig<T: Real> {
+    /// Pass-through MBS mortgage coupon rate `c_mbs`.
+    pub mortgage_coupon_rate: T,
+    /// Current 10Y mortgage refinancing benchmark rate `r_mtg`.
+    pub refinancing_mortgage_rate: T,
+    /// Macroeconomic housing/refinancing efficiency factor `X_macro` (e.g., HPA & FICO/underwriting ease).
+    pub macro_housing_turnover_factor: T,
+    /// Market price of macroeconomic prepayment risk `\lambda_prepay > 0` (making Q-prepayment faster in low-rate states).
+    pub prepayment_risk_premium_lambda: T,
+    /// Effective annuity maturity `T` in years.
+    pub maturity_years: T,
+}
+
+/// Coupon stack point for [`ChernovDunnLongstaffMacroPrepaymentMbsReport`].
+#[derive(Debug, Clone)]
+pub struct ChernovDunnLongstaffCouponPoint<T: Real> {
+    /// Coupon moneyness spread `c_k - r_mtg` in percentage points.
+    pub coupon_refi_incentive: T,
+    /// Physical CPR prepayment speed `CPR^P(c_k)`.
+    pub physical_cpr_speed: T,
+    /// Risk-neutral pricing-kernel-tilted prepayment speed `CPR^Q(c_k)`.
+    pub risk_neutral_cpr_speed: T,
+}
+
+/// Output report for [`evaluate_chernov_dunn_longstaff_macro_prepayment_mbs`].
+#[derive(Debug, Clone)]
+pub struct ChernovDunnLongstaffMacroPrepaymentMbsReport<T: Real> {
+    /// Physical annual conditional prepayment rate `CPR^P`.
+    pub physical_cpr_rate: T,
+    /// Risk-neutral annual conditional prepayment rate `CPR^Q > CPR^P` for premium coupons.
+    pub risk_neutral_cpr_rate: T,
+    /// Prepayment risk premium wedge `CPR^Q - CPR^P`.
+    pub prepayment_risk_premium_cpr_wedge: T,
+    /// Implied pass-through MBS price per 100 par under the macro-prepayment kernel.
+    pub macro_kernel_mbs_price: T,
+    /// 4-coupon stack profile across moneyness offsets.
+    pub coupon_profile: [ChernovDunnLongstaffCouponPoint<T>; 4],
+}
+
+/// Evaluates Chernov, Dunn & Longstaff (2018) macroeconomic-driven prepayment risk MBS valuation.
+pub fn evaluate_chernov_dunn_longstaff_macro_prepayment_mbs<T: Real>(
+    cfg: &ChernovDunnLongstaffMacroPrepaymentMbsConfig<T>,
+) -> ChernovDunnLongstaffMacroPrepaymentMbsReport<T> {
+    let c = cfg.mortgage_coupon_rate;
+    let r_m = cfg.refinancing_mortgage_rate;
+    let x_mac = cfg.macro_housing_turnover_factor;
+    let lam_p = cfg.prepayment_risk_premium_lambda;
+    let t_mat = cfg.maturity_years;
+
+    let incentive = c - r_m;
+    // Smooth S-curve refinancing response: 0.06 + 0.28 * 0.5 * (1 + tanh(35 * incentive)) * x_mac
+    let s_curve = T::from_f64(0.5) * (T::from_f64(1.0) + (T::from_f64(35.0) * incentive).tanh());
+    let physical_cpr_rate = T::from_f64(0.06) + T::from_f64(0.26) * s_curve * x_mac;
+
+    // Under Q, investors attach high marginal utility to high-prepayment / low-rate states,
+    // amplifying effective risk-neutral prepayment speed by exp(lam_p * (0.5 + s_curve))
+    let q_tilt = (lam_p * (T::from_f64(0.5) + s_curve)).exp();
+    let risk_neutral_cpr_rate = physical_cpr_rate * q_tilt;
+    let prepayment_risk_premium_cpr_wedge = risk_neutral_cpr_rate - physical_cpr_rate;
+
+    // Effective discounted cash flow valuation with prepayment hazard risk_neutral_cpr_rate
+    let eff_rate = r_m + risk_neutral_cpr_rate;
+    let annuity = (T::from_f64(1.0) - (-eff_rate * t_mat).exp()) / eff_rate;
+    let macro_kernel_mbs_price =
+        T::from_f64(100.0) * ((c + risk_neutral_cpr_rate) * annuity + (-eff_rate * t_mat).exp());
+
+    let offsets = [-0.01, 0.0, 0.01, 0.02];
+    let coupon_profile = core::array::from_fn(|i| {
+        let inc_k = incentive + T::from_f64(offsets[i]);
+        let sc_k = T::from_f64(0.5) * (T::from_f64(1.0) + (T::from_f64(35.0) * inc_k).tanh());
+        let cpr_p = T::from_f64(0.06) + T::from_f64(0.26) * sc_k * x_mac;
+        let cpr_q = cpr_p * (lam_p * (T::from_f64(0.5) + sc_k)).exp();
+        ChernovDunnLongstaffCouponPoint {
+            coupon_refi_incentive: inc_k,
+            physical_cpr_speed: cpr_p,
+            risk_neutral_cpr_speed: cpr_q,
+        }
+    });
+
+    ChernovDunnLongstaffMacroPrepaymentMbsReport {
+        physical_cpr_rate,
+        risk_neutral_cpr_rate,
+        prepayment_risk_premium_cpr_wedge,
+        macro_kernel_mbs_price,
+        coupon_profile,
+    }
+}
+
+#[cfg(test)]
+mod chernov_dunn_longstaff_mbs_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn chernov_dunn_longstaff_mbs_invariants_and_ad_parity() {
+        let base = ChernovDunnLongstaffMacroPrepaymentMbsConfig {
+            mortgage_coupon_rate: 0.060,
+            refinancing_mortgage_rate: 0.048,
+            macro_housing_turnover_factor: 1.15,
+            prepayment_risk_premium_lambda: 0.32,
+            maturity_years: 12.0,
+        };
+        let r0 = evaluate_chernov_dunn_longstaff_macro_prepayment_mbs(&base);
+        assert!(r0.risk_neutral_cpr_rate > r0.physical_cpr_rate);
+        assert!(r0.prepayment_risk_premium_cpr_wedge > 0.0);
+        assert!(r0.macro_kernel_mbs_price > 100.0);
+
+        let inputs = [
+            base.mortgage_coupon_rate,
+            base.refinancing_mortgage_rate,
+            base.macro_housing_turnover_factor,
+            base.prepayment_risk_premium_lambda,
+            base.maturity_years,
+        ];
+        let rad = evaluate_chernov_dunn_longstaff_macro_prepayment_mbs(
+            &ChernovDunnLongstaffMacroPrepaymentMbsConfig {
+                mortgage_coupon_rate: Dual::<5>::variable(inputs[0], 0),
+                refinancing_mortgage_rate: Dual::<5>::variable(inputs[1], 1),
+                macro_housing_turnover_factor: Dual::<5>::variable(inputs[2], 2),
+                prepayment_risk_premium_lambda: Dual::<5>::variable(inputs[3], 3),
+                maturity_years: Dual::<5>::variable(inputs[4], 4),
+            },
+        );
+        let ad_obj = rad.macro_kernel_mbs_price
+            + Dual::<5>::from_f64(100.0) * rad.prepayment_risk_premium_cpr_wedge;
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_chernov_dunn_longstaff_macro_prepayment_mbs(
+                &ChernovDunnLongstaffMacroPrepaymentMbsConfig {
+                    mortgage_coupon_rate: p[0],
+                    refinancing_mortgage_rate: p[1],
+                    macro_housing_turnover_factor: p[2],
+                    prepayment_risk_premium_lambda: p[3],
+                    maturity_years: p[4],
+                },
+            );
+            let rm = evaluate_chernov_dunn_longstaff_macro_prepayment_mbs(
+                &ChernovDunnLongstaffMacroPrepaymentMbsConfig {
+                    mortgage_coupon_rate: m[0],
+                    refinancing_mortgage_rate: m[1],
+                    macro_housing_turnover_factor: m[2],
+                    prepayment_risk_premium_lambda: m[3],
+                    maturity_years: m[4],
+                },
+            );
+            let obj_p = rp.macro_kernel_mbs_price + 100.0 * rp.prepayment_risk_premium_cpr_wedge;
+            let obj_m = rm.macro_kernel_mbs_price + 100.0 * rm.prepayment_risk_premium_cpr_wedge;
+            let fd = (obj_p - obj_m) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

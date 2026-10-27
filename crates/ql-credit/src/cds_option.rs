@@ -4556,3 +4556,171 @@ pub use feldhutter_schaefer_credit_spread_mod::{
     FeldhutterSchaeferCreditSpreadAnalytics, FeldhutterSchaeferCreditSpreadSpec,
     evaluate_feldhutter_schaefer_heterogeneous_black_cox_credit_spread,
 };
+
+/// Configuration for Benzoni, Collin-Dufresne, Goldstein & Helwege (2015) fragile beliefs credit contagion.
+///
+/// Reference: Benzoni, L., Collin-Dufresne, P., Goldstein, R. S., & Helwege, J. (2015),
+/// "Modeling Credit Contagion via the Updating of Fragile Beliefs", *Review of Financial Studies* 28(7), 1960–2008.
+#[derive(Debug, Clone)]
+pub struct BenzoniCollinDufresneGoldsteinHelwegeFragileBeliefsConfig<T: Real> {
+    /// Prior probability `p_bad` assigned by agents to the hidden high-default macroeconomic regime.
+    pub prior_bad_regime_probability: T,
+    /// Good-regime default hazard `\lambda_G` (low baseline intensity).
+    pub good_regime_hazard_lambda: T,
+    /// Bad-regime default hazard `\lambda_B > \lambda_G` (crisis default cluster intensity).
+    pub bad_regime_hazard_lambda: T,
+    /// Ambiguity aversion / fragile-beliefs robustness parameter `\theta_{\text{amb}} > 0` (Hansen-Sargent / KMM).
+    pub ambiguity_aversion_theta: T,
+    /// Loss given default `LGD` fraction.
+    pub loss_given_default: T,
+}
+
+/// Horizon point for [`BenzoniCollinDufresneGoldsteinHelwegeFragileBeliefsReport`].
+#[derive(Debug, Clone)]
+pub struct BenzoniFragileBeliefHorizonPoint<T: Real> {
+    /// CDS maturity `T` in years.
+    pub maturity_years: T,
+    /// Pre-contagion CDS spread in basis points.
+    pub pre_contagion_cds_spread_bps: T,
+    /// Post-peer-default contagion CDS spread in basis points.
+    pub post_contagion_cds_spread_bps: T,
+}
+
+/// Output report for [`evaluate_benzoni_collin_dufresne_goldstein_helwege_fragile_beliefs_credit`].
+#[derive(Debug, Clone)]
+pub struct BenzoniCollinDufresneGoldsteinHelwegeFragileBeliefsReport<T: Real> {
+    /// Bayesian posterior bad-regime probability `p_bad^+` immediately after observing a peer default.
+    pub posterior_bad_regime_prob_after_default: T,
+    /// Ambiguity-distorted worst-case bad-regime weight `\tilde{p}_bad^+ > p_bad^+`.
+    pub fragile_belief_distorted_bad_prob: T,
+    /// 5Y CDS contagion spread jump in basis points triggered by a single peer default.
+    pub five_year_contagion_spread_jump_bps: T,
+    /// 5Y post-contagion CDS spread in basis points.
+    pub five_year_post_contagion_cds_spread_bps: T,
+    /// 4-tenor CDS spread profile (`T in {1, 3, 5, 10}` years).
+    pub horizon_profile: [BenzoniFragileBeliefHorizonPoint<T>; 4],
+}
+
+/// Evaluates Benzoni, Collin-Dufresne, Goldstein & Helwege (2015) fragile-beliefs credit contagion.
+pub fn evaluate_benzoni_collin_dufresne_goldstein_helwege_fragile_beliefs_credit<T: Real>(
+    cfg: &BenzoniCollinDufresneGoldsteinHelwegeFragileBeliefsConfig<T>,
+) -> BenzoniCollinDufresneGoldsteinHelwegeFragileBeliefsReport<T> {
+    let p_0 = cfg.prior_bad_regime_probability;
+    let lam_g = cfg.good_regime_hazard_lambda;
+    let lam_b = cfg.bad_regime_hazard_lambda;
+    let theta_amb = cfg.ambiguity_aversion_theta;
+    let lgd = cfg.loss_given_default;
+
+    // Bayes' rule upon observing a peer default event:
+    // p_bad^+ = (p_0 * lam_b) / (p_0 * lam_b + (1 - p_0) * lam_g)
+    let denom_bayes = p_0 * lam_b + (T::from_f64(1.0) - p_0) * lam_g;
+    let posterior_bad_regime_prob_after_default = (p_0 * lam_b) / denom_bayes;
+
+    // Fragile-beliefs ambiguity distortion tilts posterior probability toward the high-loss regime
+    let exp_tilt = (theta_amb * (lam_b - lam_g) * lgd).exp();
+    let fragile_belief_distorted_bad_prob = (posterior_bad_regime_prob_after_default * exp_tilt)
+        / (posterior_bad_regime_prob_after_default * exp_tilt
+            + (T::from_f64(1.0) - posterior_bad_regime_prob_after_default));
+
+    let pre_tilt_prob = (p_0 * exp_tilt) / (p_0 * exp_tilt + (T::from_f64(1.0) - p_0));
+
+    let maturities = [1.0, 3.0, 5.0, 10.0];
+    let horizon_profile = core::array::from_fn(|i| {
+        let m = T::from_f64(maturities[i]);
+        let rev_decay =
+            (T::from_f64(1.0) - (-T::from_f64(0.25) * m).exp()) / (T::from_f64(0.25) * m);
+        let eff_pre_p = p_0 + (pre_tilt_prob - p_0) * rev_decay;
+        let eff_post_p = p_0 + (fragile_belief_distorted_bad_prob - p_0) * rev_decay;
+        let pre_haz = eff_pre_p * lam_b + (T::from_f64(1.0) - eff_pre_p) * lam_g;
+        let post_haz = eff_post_p * lam_b + (T::from_f64(1.0) - eff_post_p) * lam_g;
+        BenzoniFragileBeliefHorizonPoint {
+            maturity_years: m,
+            pre_contagion_cds_spread_bps: T::from_f64(10000.0) * lgd * pre_haz,
+            post_contagion_cds_spread_bps: T::from_f64(10000.0) * lgd * post_haz,
+        }
+    });
+
+    let five_year_post_contagion_cds_spread_bps = horizon_profile[2].post_contagion_cds_spread_bps;
+    let five_year_contagion_spread_jump_bps =
+        five_year_post_contagion_cds_spread_bps - horizon_profile[2].pre_contagion_cds_spread_bps;
+
+    BenzoniCollinDufresneGoldsteinHelwegeFragileBeliefsReport {
+        posterior_bad_regime_prob_after_default,
+        fragile_belief_distorted_bad_prob,
+        five_year_contagion_spread_jump_bps,
+        five_year_post_contagion_cds_spread_bps,
+        horizon_profile,
+    }
+}
+
+#[cfg(test)]
+mod benzoni_fragile_beliefs_credit_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn benzoni_fragile_beliefs_invariants_and_ad_parity() {
+        let base = BenzoniCollinDufresneGoldsteinHelwegeFragileBeliefsConfig {
+            prior_bad_regime_probability: 0.12,
+            good_regime_hazard_lambda: 0.008,
+            bad_regime_hazard_lambda: 0.065,
+            ambiguity_aversion_theta: 8.5,
+            loss_given_default: 0.60,
+        };
+        let r0 = evaluate_benzoni_collin_dufresne_goldstein_helwege_fragile_beliefs_credit(&base);
+        assert!(r0.posterior_bad_regime_prob_after_default > base.prior_bad_regime_probability);
+        assert!(r0.fragile_belief_distorted_bad_prob > r0.posterior_bad_regime_prob_after_default);
+        assert!(r0.five_year_contagion_spread_jump_bps > 50.0);
+
+        let inputs = [
+            base.prior_bad_regime_probability,
+            base.good_regime_hazard_lambda,
+            base.bad_regime_hazard_lambda,
+            base.ambiguity_aversion_theta,
+            base.loss_given_default,
+        ];
+        let rad = evaluate_benzoni_collin_dufresne_goldstein_helwege_fragile_beliefs_credit(
+            &BenzoniCollinDufresneGoldsteinHelwegeFragileBeliefsConfig {
+                prior_bad_regime_probability: Dual::<5>::variable(inputs[0], 0),
+                good_regime_hazard_lambda: Dual::<5>::variable(inputs[1], 1),
+                bad_regime_hazard_lambda: Dual::<5>::variable(inputs[2], 2),
+                ambiguity_aversion_theta: Dual::<5>::variable(inputs[3], 3),
+                loss_given_default: Dual::<5>::variable(inputs[4], 4),
+            },
+        );
+        let ad_obj =
+            rad.five_year_post_contagion_cds_spread_bps + rad.five_year_contagion_spread_jump_bps;
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_benzoni_collin_dufresne_goldstein_helwege_fragile_beliefs_credit(
+                &BenzoniCollinDufresneGoldsteinHelwegeFragileBeliefsConfig {
+                    prior_bad_regime_probability: p[0],
+                    good_regime_hazard_lambda: p[1],
+                    bad_regime_hazard_lambda: p[2],
+                    ambiguity_aversion_theta: p[3],
+                    loss_given_default: p[4],
+                },
+            );
+            let rm = evaluate_benzoni_collin_dufresne_goldstein_helwege_fragile_beliefs_credit(
+                &BenzoniCollinDufresneGoldsteinHelwegeFragileBeliefsConfig {
+                    prior_bad_regime_probability: m[0],
+                    good_regime_hazard_lambda: m[1],
+                    bad_regime_hazard_lambda: m[2],
+                    ambiguity_aversion_theta: m[3],
+                    loss_given_default: m[4],
+                },
+            );
+            let obj_p =
+                rp.five_year_post_contagion_cds_spread_bps + rp.five_year_contagion_spread_jump_bps;
+            let obj_m =
+                rm.five_year_post_contagion_cds_spread_bps + rm.five_year_contagion_spread_jump_bps;
+            let fd = (obj_p - obj_m) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

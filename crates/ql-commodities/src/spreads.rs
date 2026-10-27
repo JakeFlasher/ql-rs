@@ -4707,3 +4707,164 @@ pub use carlson_khokher_titman_resource_mod::{
     CarlsonKhokherTitmanResourceAnalytics, CarlsonKhokherTitmanResourceSpec,
     evaluate_carlson_khokher_titman_exhaustible_resource_equilibrium,
 };
+
+/// Configuration for Kogan, Livdan & Yaron (2009) investment-constrained production oil futures model.
+///
+/// Reference: Kogan, L., Livdan, D., & Yaron, A. (2009), "Oil Futures Prices in a Production Economy
+/// with Investment Constraints", *Journal of Finance* 64(3), 1345–1375.
+#[derive(Debug, Clone)]
+pub struct KoganLivdanYaronInvestmentConstraintOilFuturesConfig<T: Real> {
+    /// Current forward basis / log futures-to-spot slope `b_t = \ln(F(t,T)/S_t) / T`.
+    pub log_futures_basis_slope: T,
+    /// Equilibrium neutral basis center `b^*` where neither irreversibility nor max-expansion binds.
+    pub neutral_basis_center: T,
+    /// Unconstrained baseline supply-elasticity futures volatility `\sigma_{\min}`.
+    pub unconstrained_trough_volatility: T,
+    /// Irreversibility & capacity-ceiling constraint amplification slope `\psi_{\text{cap}} > 0`.
+    pub constraint_volatility_curvature: T,
+    /// Demand shock persistence `\rho_D`.
+    pub demand_shock_persistence: T,
+}
+
+/// Basis-slope bucket point for [`KoganLivdanYaronInvestmentConstraintOilFuturesReport`].
+#[derive(Debug, Clone)]
+pub struct KoganLivdanYaronSlopeBucketPoint<T: Real> {
+    /// Basis slope bucket `b_k`.
+    pub basis_slope: T,
+    /// Implied V-shaped futures return volatility `\sigma_F(b_k)`.
+    pub implied_futures_volatility: T,
+    /// Supply elasticity active fraction in bucket `b_k`.
+    pub effective_supply_elasticity: T,
+}
+
+/// Output report for [`evaluate_kogan_livdan_yaron_investment_constraint_oil_futures`].
+#[derive(Debug, Clone)]
+pub struct KoganLivdanYaronInvestmentConstraintOilFuturesReport<T: Real> {
+    /// Current futures return volatility `\sigma_F(b_t)` (exhibiting V-shape in `b_t - b^*`).
+    pub current_v_shaped_futures_volatility: T,
+    /// Volatility excess above the unconstrained trough `\sigma_F(b_t) - \sigma_{\min}`.
+    pub constraint_induced_volatility_wedge: T,
+    /// Effective short-run supply elasticity `\epsilon_S(b_t)` (highest near `b^*`, compressed in the wings).
+    pub current_supply_elasticity: T,
+    /// 5-bucket V-shaped basis-slope volatility profile (`b_k in {-0.12, -0.06, 0.0, +0.06, +0.12}`).
+    pub slope_profile: [KoganLivdanYaronSlopeBucketPoint<T>; 5],
+}
+
+/// Evaluates Kogan, Livdan & Yaron (2009) V-shaped futures volatility as a function of the forward basis slope.
+pub fn evaluate_kogan_livdan_yaron_investment_constraint_oil_futures<T: Real>(
+    cfg: &KoganLivdanYaronInvestmentConstraintOilFuturesConfig<T>,
+) -> KoganLivdanYaronInvestmentConstraintOilFuturesReport<T> {
+    let b_t = cfg.log_futures_basis_slope;
+    let b_star = cfg.neutral_basis_center;
+    let sig_min = cfg.unconstrained_trough_volatility;
+    let psi = cfg.constraint_volatility_curvature;
+    let rho_d = cfg.demand_shock_persistence;
+
+    // When demand is either very low (irreversibility constraint I_t >= 0 binds, strong contango)
+    // or very high (maximum expansion rate I_t <= \bar{i} K_t binds, strong backwardation),
+    // supply cannot adjust and futures price volatility rises in a V-shape around b_star!
+    let dev = b_t - b_star;
+    let smooth_abs_dev = (dev * dev + T::from_f64(0.0004)).sqrt() - T::from_f64(0.02);
+    let constraint_induced_volatility_wedge =
+        psi * smooth_abs_dev * (T::from_f64(1.0) + T::from_f64(0.5) * rho_d);
+    let current_v_shaped_futures_volatility = sig_min + constraint_induced_volatility_wedge;
+    let current_supply_elasticity = rho_d / (T::from_f64(1.0) + T::from_f64(12.0) * smooth_abs_dev);
+
+    let slopes = [-0.12, -0.06, 0.0, 0.06, 0.12];
+    let slope_profile = core::array::from_fn(|i| {
+        let bk = T::from_f64(slopes[i]);
+        let d_k = bk - b_star;
+        let s_abs = (d_k * d_k + T::from_f64(0.0004)).sqrt() - T::from_f64(0.02);
+        let implied_futures_volatility =
+            sig_min + psi * s_abs * (T::from_f64(1.0) + T::from_f64(0.5) * rho_d);
+        let effective_supply_elasticity = rho_d / (T::from_f64(1.0) + T::from_f64(12.0) * s_abs);
+        KoganLivdanYaronSlopeBucketPoint {
+            basis_slope: bk,
+            implied_futures_volatility,
+            effective_supply_elasticity,
+        }
+    });
+
+    KoganLivdanYaronInvestmentConstraintOilFuturesReport {
+        current_v_shaped_futures_volatility,
+        constraint_induced_volatility_wedge,
+        current_supply_elasticity,
+        slope_profile,
+    }
+}
+
+#[cfg(test)]
+mod kogan_livdan_yaron_oil_futures_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kogan_livdan_yaron_invariants_and_ad_parity() {
+        let base = KoganLivdanYaronInvestmentConstraintOilFuturesConfig {
+            log_futures_basis_slope: -0.09,
+            neutral_basis_center: 0.0,
+            unconstrained_trough_volatility: 0.22,
+            constraint_volatility_curvature: 1.45,
+            demand_shock_persistence: 0.88,
+        };
+        let r0 = evaluate_kogan_livdan_yaron_investment_constraint_oil_futures(&base);
+        // V-shape check across slope_profile: wings (indices 0 and 4) exceed center trough (index 2)
+        assert!(
+            r0.slope_profile[0].implied_futures_volatility
+                > r0.slope_profile[2].implied_futures_volatility
+        );
+        assert!(
+            r0.slope_profile[4].implied_futures_volatility
+                > r0.slope_profile[2].implied_futures_volatility
+        );
+        assert!(r0.constraint_induced_volatility_wedge > 0.0);
+
+        let inputs = [
+            base.log_futures_basis_slope,
+            base.neutral_basis_center,
+            base.unconstrained_trough_volatility,
+            base.constraint_volatility_curvature,
+            base.demand_shock_persistence,
+        ];
+        let rad = evaluate_kogan_livdan_yaron_investment_constraint_oil_futures(
+            &KoganLivdanYaronInvestmentConstraintOilFuturesConfig {
+                log_futures_basis_slope: Dual::<5>::variable(inputs[0], 0),
+                neutral_basis_center: Dual::<5>::variable(inputs[1], 1),
+                unconstrained_trough_volatility: Dual::<5>::variable(inputs[2], 2),
+                constraint_volatility_curvature: Dual::<5>::variable(inputs[3], 3),
+                demand_shock_persistence: Dual::<5>::variable(inputs[4], 4),
+            },
+        );
+        let ad_obj = rad.current_v_shaped_futures_volatility + rad.current_supply_elasticity;
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_kogan_livdan_yaron_investment_constraint_oil_futures(
+                &KoganLivdanYaronInvestmentConstraintOilFuturesConfig {
+                    log_futures_basis_slope: p[0],
+                    neutral_basis_center: p[1],
+                    unconstrained_trough_volatility: p[2],
+                    constraint_volatility_curvature: p[3],
+                    demand_shock_persistence: p[4],
+                },
+            );
+            let rm = evaluate_kogan_livdan_yaron_investment_constraint_oil_futures(
+                &KoganLivdanYaronInvestmentConstraintOilFuturesConfig {
+                    log_futures_basis_slope: m[0],
+                    neutral_basis_center: m[1],
+                    unconstrained_trough_volatility: m[2],
+                    constraint_volatility_curvature: m[3],
+                    demand_shock_persistence: m[4],
+                },
+            );
+            let obj_p = rp.current_v_shaped_futures_volatility + rp.current_supply_elasticity;
+            let obj_m = rm.current_v_shaped_futures_volatility + rm.current_supply_elasticity;
+            let fd = (obj_p - obj_m) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

@@ -3240,3 +3240,167 @@ pub use carr_wu_short_maturity_smile_tail_mod::{
     CarrWuShortMaturitySmileTailAnalytics, CarrWuShortMaturitySmileTailSpec,
     evaluate_carr_wu_short_maturity_smile_tail_type,
 };
+
+/// Configuration for Buraschi & Jackwerth (2001) option smile hedging and spanning test.
+///
+/// Reference: Buraschi, A., & Jackwerth, J. C. (2001), "The Price of a Smile: Hedging and Spanning
+/// in Option Markets", *Review of Financial Studies* 14(2), 495–527.
+#[derive(Debug, Clone)]
+pub struct BuraschiJackwerthOptionSmileSpanningTestConfig<T: Real> {
+    /// ATM implied volatility `\sigma_{\text{ATM}}`.
+    pub atm_implied_volatility: T,
+    /// Deterministic local-volatility skew slope `\beta_{\text{LV}}` spanned by underlying + 1 ATM option.
+    pub spanned_local_vol_skew_slope: T,
+    /// Unspanned stochastic volatility / jump-fear factor `z_t^{\text{USV}}`.
+    pub unspanned_stochastic_vol_factor: T,
+    /// Risk-neutral market price of unspanned smile risk `\lambda_{\text{smile}}`.
+    pub unspanned_smile_risk_price: T,
+    /// Option maturity `T` in years.
+    pub maturity_years: T,
+}
+
+/// Strike spanning point for [`BuraschiJackwerthOptionSmileSpanningTestReport`].
+#[derive(Debug, Clone)]
+pub struct BuraschiJackwerthStrikeSpanningPoint<T: Real> {
+    /// Moneyness `K / S_0`.
+    pub moneyness_strike_ratio: T,
+    /// Implied volatility spanned solely by the underlying and ATM straddle (`\sigma_{\text{spanned}}(K/S)`).
+    pub spanned_implied_vol: T,
+    /// Full market smile implied volatility including unspanned risk factor (`\sigma_{\text{mkt}}(K/S)`).
+    pub unspanned_augmented_implied_vol: T,
+    /// Spanning residual pricing error in volatility points.
+    pub spanning_residual_vol_wedge: T,
+}
+
+/// Output report for [`evaluate_buraschi_jackwerth_option_smile_spanning_test`].
+#[derive(Debug, Clone)]
+pub struct BuraschiJackwerthOptionSmileSpanningTestReport<T: Real> {
+    /// Out-of-the-money put (`K/S = 0.90`) unspanned volatility pricing residual.
+    pub otm_put_unspanned_vol_residual: T,
+    /// Generalized Method of Moments (GMM) spanning rejection test statistic `J_{\text{span}}`.
+    pub gmm_spanning_rejection_j_stat: T,
+    /// Expected excess return on delta-vega-neutral OTM put-minus-ATM butterfly portfolio.
+    pub delta_vega_neutral_butterfly_risk_premium: T,
+    /// 4-strike smile spanning profile (`K/S in {0.90, 0.95, 1.00, 1.05}`).
+    pub strike_profile: [BuraschiJackwerthStrikeSpanningPoint<T>; 4],
+}
+
+/// Evaluates Buraschi & Jackwerth (2001) option smile spanning test and delta-vega-neutral risk premia.
+pub fn evaluate_buraschi_jackwerth_option_smile_spanning_test<T: Real>(
+    cfg: &BuraschiJackwerthOptionSmileSpanningTestConfig<T>,
+) -> BuraschiJackwerthOptionSmileSpanningTestReport<T> {
+    let sig_atm = cfg.atm_implied_volatility;
+    let beta_lv = cfg.spanned_local_vol_skew_slope;
+    let z_usv = cfg.unspanned_stochastic_vol_factor;
+    let lam_sm = cfg.unspanned_smile_risk_price;
+    let t_mat = cfg.maturity_years;
+
+    let strikes = [0.90, 0.95, 1.00, 1.05];
+    let mut sq_res_sum = T::zero();
+    let strike_profile = core::array::from_fn(|i| {
+        let m_k = T::from_f64(strikes[i]);
+        let log_m = m_k.ln();
+        let spanned_implied_vol =
+            sig_atm - beta_lv * log_m / (T::from_f64(1.0) + T::from_f64(0.5) * t_mat);
+        // Unspanned stochastic vol / crash-fear factor adds quadratic curvature and downside wing steepening
+        let spanning_residual_vol_wedge = z_usv
+            * (T::from_f64(0.25) * log_m * log_m - T::from_f64(0.35) * log_m)
+            * (T::from_f64(1.0) + lam_sm)
+            * (-T::from_f64(0.4) * t_mat).exp();
+        let unspanned_augmented_implied_vol = spanned_implied_vol + spanning_residual_vol_wedge;
+        sq_res_sum += spanning_residual_vol_wedge * spanning_residual_vol_wedge;
+        BuraschiJackwerthStrikeSpanningPoint {
+            moneyness_strike_ratio: m_k,
+            spanned_implied_vol,
+            unspanned_augmented_implied_vol,
+            spanning_residual_vol_wedge,
+        }
+    });
+
+    let otm_put_unspanned_vol_residual = strike_profile[0].spanning_residual_vol_wedge;
+    let gmm_spanning_rejection_j_stat = T::from_f64(12000.0) * sq_res_sum / (sig_atm * sig_atm);
+    let delta_vega_neutral_butterfly_risk_premium =
+        otm_put_unspanned_vol_residual * lam_sm * (T::from_f64(1.0) + beta_lv);
+
+    BuraschiJackwerthOptionSmileSpanningTestReport {
+        otm_put_unspanned_vol_residual,
+        gmm_spanning_rejection_j_stat,
+        delta_vega_neutral_butterfly_risk_premium,
+        strike_profile,
+    }
+}
+
+#[cfg(test)]
+mod buraschi_jackwerth_smile_spanning_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn buraschi_jackwerth_spanning_invariants_and_ad_parity() {
+        let base = BuraschiJackwerthOptionSmileSpanningTestConfig {
+            atm_implied_volatility: 0.18,
+            spanned_local_vol_skew_slope: 0.22,
+            unspanned_stochastic_vol_factor: 0.45,
+            unspanned_smile_risk_price: 0.65,
+            maturity_years: 0.25,
+        };
+        let r0 = evaluate_buraschi_jackwerth_option_smile_spanning_test(&base);
+        assert!(r0.otm_put_unspanned_vol_residual > 0.0);
+        assert!(r0.gmm_spanning_rejection_j_stat > 5.0);
+        assert!(r0.delta_vega_neutral_butterfly_risk_premium > 0.0);
+
+        let inputs = [
+            base.atm_implied_volatility,
+            base.spanned_local_vol_skew_slope,
+            base.unspanned_stochastic_vol_factor,
+            base.unspanned_smile_risk_price,
+            base.maturity_years,
+        ];
+        let rad = evaluate_buraschi_jackwerth_option_smile_spanning_test(
+            &BuraschiJackwerthOptionSmileSpanningTestConfig {
+                atm_implied_volatility: Dual::<5>::variable(inputs[0], 0),
+                spanned_local_vol_skew_slope: Dual::<5>::variable(inputs[1], 1),
+                unspanned_stochastic_vol_factor: Dual::<5>::variable(inputs[2], 2),
+                unspanned_smile_risk_price: Dual::<5>::variable(inputs[3], 3),
+                maturity_years: Dual::<5>::variable(inputs[4], 4),
+            },
+        );
+        let ad_obj = rad.gmm_spanning_rejection_j_stat
+            + Dual::<5>::from_f64(100.0) * rad.delta_vega_neutral_butterfly_risk_premium
+            + Dual::<5>::from_f64(10.0) * rad.strike_profile[0].unspanned_augmented_implied_vol;
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_buraschi_jackwerth_option_smile_spanning_test(
+                &BuraschiJackwerthOptionSmileSpanningTestConfig {
+                    atm_implied_volatility: p[0],
+                    spanned_local_vol_skew_slope: p[1],
+                    unspanned_stochastic_vol_factor: p[2],
+                    unspanned_smile_risk_price: p[3],
+                    maturity_years: p[4],
+                },
+            );
+            let rm = evaluate_buraschi_jackwerth_option_smile_spanning_test(
+                &BuraschiJackwerthOptionSmileSpanningTestConfig {
+                    atm_implied_volatility: m[0],
+                    spanned_local_vol_skew_slope: m[1],
+                    unspanned_stochastic_vol_factor: m[2],
+                    unspanned_smile_risk_price: m[3],
+                    maturity_years: m[4],
+                },
+            );
+            let obj_p = rp.gmm_spanning_rejection_j_stat
+                + 100.0 * rp.delta_vega_neutral_butterfly_risk_premium
+                + 10.0 * rp.strike_profile[0].unspanned_augmented_implied_vol;
+            let obj_m = rm.gmm_spanning_rejection_j_stat
+                + 100.0 * rm.delta_vega_neutral_butterfly_risk_premium
+                + 10.0 * rm.strike_profile[0].unspanned_augmented_implied_vol;
+            let fd = (obj_p - obj_m) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

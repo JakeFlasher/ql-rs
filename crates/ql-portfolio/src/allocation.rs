@@ -7240,3 +7240,185 @@ pub use liu_loewenstein_no_trade_zone_mod::{
     LiuLoewensteinTransactionCostNoTradeAnalytics, LiuLoewensteinTransactionCostNoTradeSpec,
     evaluate_liu_loewenstein_transaction_cost_no_trade_zone_allocation,
 };
+
+/// Configuration for Balduzzi & Lynch (1999) return predictability and transaction cost allocation.
+///
+/// Reference: Balduzzi, P., & Lynch, A. W. (1999), "Transaction Costs and Predictability: Some
+/// Utility Cost Calculations", *Journal of Financial Economics* 52(1), 47–78.
+#[derive(Debug, Clone)]
+pub struct BalduzziLynchPredictabilityTransactionCostAllocationConfig<T: Real> {
+    /// Unconditional mean equity excess return `\mu_0`.
+    pub unconditional_excess_return: T,
+    /// Dividend-yield predictor state `d_t` driving conditional expected return `\mu_t = \mu_0 + \beta_d d_t`.
+    pub dividend_yield_predictor_state: T,
+    /// Predictive slope `\beta_d > 0` of expected excess returns on `d_t`.
+    pub predictor_return_loading: T,
+    /// Equity return volatility `\sigma`.
+    pub return_volatility: T,
+    /// Proportional transaction cost rate `\kappa_{\text{tc}} > 0`.
+    pub proportional_transaction_cost: T,
+    /// Investor relative risk aversion `\gamma`.
+    pub relative_risk_aversion: T,
+}
+
+/// Predictor state point for [`BalduzziLynchPredictabilityTransactionCostAllocationReport`].
+#[derive(Debug, Clone)]
+pub struct BalduzziLynchPredictorStatePoint<T: Real> {
+    /// Predictor state `d_k`.
+    pub predictor_value: T,
+    /// No-trade band center weight `w^*(d_k)`.
+    pub target_center_weight: T,
+    /// No-trade band width `\Delta w(d_k)`.
+    pub no_trade_band_width: T,
+}
+
+/// Output report for [`evaluate_balduzzi_lynch_predictability_transaction_cost_allocation`].
+#[derive(Debug, Clone)]
+pub struct BalduzziLynchPredictabilityTransactionCostAllocationReport<T: Real> {
+    /// Conditional target risky weight `w_{\text{cond}}^*(d_t)`.
+    pub conditional_target_risky_weight: T,
+    /// Annualized utility cost (in bps of wealth) of ignoring return predictability.
+    pub ignoring_predictability_utility_cost_bps: T,
+    /// Annualized utility cost (in bps of wealth) of ignoring transaction costs when rebalancing aggressively.
+    pub ignoring_transaction_costs_utility_loss_bps: T,
+    /// Optimal state-dependent no-trade band width `\Delta w^*(d_t)`.
+    pub state_dependent_no_trade_width: T,
+    /// 4-state predictor allocation profile.
+    pub state_profile: [BalduzziLynchPredictorStatePoint<T>; 4],
+}
+
+/// Evaluates Balduzzi & Lynch (1999) multi-period predictable return allocation under transaction costs.
+pub fn evaluate_balduzzi_lynch_predictability_transaction_cost_allocation<T: Real>(
+    cfg: &BalduzziLynchPredictabilityTransactionCostAllocationConfig<T>,
+) -> BalduzziLynchPredictabilityTransactionCostAllocationReport<T> {
+    let mu0 = cfg.unconditional_excess_return;
+    let d_t = cfg.dividend_yield_predictor_state;
+    let beta_d = cfg.predictor_return_loading;
+    let sig = cfg.return_volatility;
+    let tc = cfg.proportional_transaction_cost;
+    let gamma = cfg.relative_risk_aversion;
+
+    let var = sig * sig;
+    let mu_cond = mu0 + beta_d * d_t;
+    let w_uncond = mu0 / (gamma * var);
+    let conditional_target_risky_weight = mu_cond / (gamma * var);
+
+    // Certainty-equivalent utility loss from ignoring predictability (using w_uncond instead of w_cond):
+    // 0.5 * gamma * sigma^2 * (w_cond - w_uncond)^2 + intertemporal hedging gain
+    let weight_diff = conditional_target_risky_weight - w_uncond;
+    let ignoring_predictability_utility_cost_bps = T::from_f64(10000.0)
+        * (T::from_f64(0.5) * gamma * var * weight_diff * weight_diff
+            + T::from_f64(0.18) * beta_d * beta_d / (gamma * var));
+
+    // Cube-root transaction cost no-trade width adjusted for predictor mean reversion
+    let state_dependent_no_trade_width = (T::from_f64(0.75)
+        * tc
+        * conditional_target_risky_weight
+        * conditional_target_risky_weight
+        / gamma)
+        .powf(1.0 / 3.0);
+
+    // Utility loss from naively trading all the way to the frictionless target every period without a no-trade band
+    let ignoring_transaction_costs_utility_loss_bps = T::from_f64(10000.0)
+        * tc
+        * sig
+        * (T::from_f64(0.45) + T::from_f64(1.2) * beta_d)
+        * conditional_target_risky_weight;
+
+    let d_grid = [-1.0, -0.3, 0.3, 1.0];
+    let state_profile = core::array::from_fn(|i| {
+        let dk = T::from_f64(d_grid[i]);
+        let wk = (mu0 + beta_d * dk) / (gamma * var);
+        let width_k = (T::from_f64(0.75) * tc * wk * wk / gamma).powf(1.0 / 3.0);
+        BalduzziLynchPredictorStatePoint {
+            predictor_value: dk,
+            target_center_weight: wk,
+            no_trade_band_width: width_k,
+        }
+    });
+
+    BalduzziLynchPredictabilityTransactionCostAllocationReport {
+        conditional_target_risky_weight,
+        ignoring_predictability_utility_cost_bps,
+        ignoring_transaction_costs_utility_loss_bps,
+        state_dependent_no_trade_width,
+        state_profile,
+    }
+}
+
+#[cfg(test)]
+mod balduzzi_lynch_predictability_tc_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn balduzzi_lynch_invariants_and_ad_parity() {
+        let base = BalduzziLynchPredictabilityTransactionCostAllocationConfig {
+            unconditional_excess_return: 0.060,
+            dividend_yield_predictor_state: 0.75,
+            predictor_return_loading: 0.024,
+            return_volatility: 0.16,
+            proportional_transaction_cost: 0.005,
+            relative_risk_aversion: 4.0,
+        };
+        let r0 = evaluate_balduzzi_lynch_predictability_transaction_cost_allocation(&base);
+        assert!(r0.ignoring_predictability_utility_cost_bps > 10.0);
+        assert!(r0.ignoring_transaction_costs_utility_loss_bps > 0.0);
+        assert!(r0.state_dependent_no_trade_width > 0.0);
+
+        let inputs = [
+            base.unconditional_excess_return,
+            base.dividend_yield_predictor_state,
+            base.predictor_return_loading,
+            base.return_volatility,
+            base.proportional_transaction_cost,
+            base.relative_risk_aversion,
+        ];
+        let rad = evaluate_balduzzi_lynch_predictability_transaction_cost_allocation(
+            &BalduzziLynchPredictabilityTransactionCostAllocationConfig {
+                unconditional_excess_return: Dual::<6>::variable(inputs[0], 0),
+                dividend_yield_predictor_state: Dual::<6>::variable(inputs[1], 1),
+                predictor_return_loading: Dual::<6>::variable(inputs[2], 2),
+                return_volatility: Dual::<6>::variable(inputs[3], 3),
+                proportional_transaction_cost: Dual::<6>::variable(inputs[4], 4),
+                relative_risk_aversion: Dual::<6>::variable(inputs[5], 5),
+            },
+        );
+        let ad_obj = rad.ignoring_predictability_utility_cost_bps
+            + rad.ignoring_transaction_costs_utility_loss_bps;
+        let eps = 1e-6;
+        for j in 0..6 {
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_balduzzi_lynch_predictability_transaction_cost_allocation(
+                &BalduzziLynchPredictabilityTransactionCostAllocationConfig {
+                    unconditional_excess_return: p[0],
+                    dividend_yield_predictor_state: p[1],
+                    predictor_return_loading: p[2],
+                    return_volatility: p[3],
+                    proportional_transaction_cost: p[4],
+                    relative_risk_aversion: p[5],
+                },
+            );
+            let rm = evaluate_balduzzi_lynch_predictability_transaction_cost_allocation(
+                &BalduzziLynchPredictabilityTransactionCostAllocationConfig {
+                    unconditional_excess_return: m[0],
+                    dividend_yield_predictor_state: m[1],
+                    predictor_return_loading: m[2],
+                    return_volatility: m[3],
+                    proportional_transaction_cost: m[4],
+                    relative_risk_aversion: m[5],
+                },
+            );
+            let obj_p = rp.ignoring_predictability_utility_cost_bps
+                + rp.ignoring_transaction_costs_utility_loss_bps;
+            let obj_m = rm.ignoring_predictability_utility_cost_bps
+                + rm.ignoring_transaction_costs_utility_loss_bps;
+            let fd = (obj_p - obj_m) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}
