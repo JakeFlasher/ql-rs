@@ -5162,3 +5162,117 @@ mod eisenschmidt_tapking_interbank_basis_tests {
         }
     }
 }
+
+/// Configuration for the Taylor & Williams (2009, *American Economic Journal:
+/// Macroeconomics* 1(1), 58-83) Black-Swan LIBOR-OIS counterparty credit vs TAF
+/// liquidity auction decomposition model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TaylorWilliamsLiborOisBasisSpec<S> {
+    /// Interbank panel median 5Y CDS spread $s_t^{\text{CDS}}$ (in bps, e.g. 142.0).
+    pub bank_panel_cds_spread_bps: S,
+    /// Unsecured LIBOR minus repo spread differential $s_t^{\text{Libor-Repo}}$ (in bps, e.g. 88.0).
+    pub libor_minus_repo_spread_bps: S,
+    /// Term Auction Facility (TAF) central-bank liquidity injection volume ratio $V_{\text{TAF}}$ (e.g. 0.35).
+    pub taf_auction_liquidity_ratio: S,
+    /// Overnight federal funds vs target expectations dispersion $\sigma_{\text{OIS}}$ (in bps, e.g. 18.0).
+    pub ois_expectations_dispersion_bps: S,
+    /// Term money-market maturity $T$ (in years, e.g. 0.25).
+    pub term_maturity_years: S,
+}
+
+/// Output report for [`evaluate_taylor_williams_black_swan_libor_ois_basis`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TaylorWilliamsLiborOisBasisReport<S> {
+    /// Counterparty default risk component of the 3M LIBOR-OIS spread (in bps).
+    pub counterparty_credit_component_bps: S,
+    /// Residual funding / TAF liquidity relief component (in bps).
+    pub taf_liquidity_relief_bps: S,
+    /// Equilibrium Black-Swan 3M LIBOR-OIS spread (in bps).
+    pub equilibrium_libor_ois_spread_bps: S,
+    /// Fraction of LIBOR-OIS spread driven by counterparty credit risk $\in (0, 1)$.
+    pub counterparty_credit_basis_share: S,
+}
+
+/// Evaluates the Taylor & Williams (2009) Black-Swan LIBOR-OIS counterparty vs TAF model.
+#[inline]
+pub fn evaluate_taylor_williams_black_swan_libor_ois_basis<S: Real>(
+    cfg: &TaylorWilliamsLiborOisBasisSpec<S>,
+) -> TaylorWilliamsLiborOisBasisReport<S> {
+    let s_cds = cfg.bank_panel_cds_spread_bps.max_val(S::from_f64(1.0));
+    let s_lr = cfg.libor_minus_repo_spread_bps.max_val(S::from_f64(1.0));
+    let v_taf = cfg.taf_auction_liquidity_ratio.max_val(S::from_f64(0.01));
+    let sig_ois = cfg
+        .ois_expectations_dispersion_bps
+        .max_val(S::from_f64(0.5));
+    let tau = cfg.term_maturity_years.max_val(S::from_f64(0.02));
+
+    // Taylor & Williams (2009): Counterparty credit risk (measured by bank CDS and Libor-Repo)
+    // dominates the persistent LIBOR-OIS jump, while TAF auctions provide only modest temporary relief
+    let cred_bps = (S::from_f64(0.42) * s_cds + S::from_f64(0.58) * s_lr)
+        * (S::from_f64(0.8) + S::from_f64(0.8) * tau);
+    let taf_relief_bps = S::from_f64(12.0) * v_taf / (S::one() + S::from_f64(0.02) * s_cds);
+    let non_cred_bps = S::from_f64(0.45) * sig_ois + S::from_f64(8.0) / (S::one() + v_taf);
+    let total_bps = (cred_bps + non_cred_bps - taf_relief_bps).max_val(S::from_f64(5.0));
+    let cred_share = cred_bps / (cred_bps + non_cred_bps);
+
+    TaylorWilliamsLiborOisBasisReport {
+        counterparty_credit_component_bps: cred_bps,
+        taf_liquidity_relief_bps: taf_relief_bps,
+        equilibrium_libor_ois_spread_bps: total_bps,
+        counterparty_credit_basis_share: cred_share,
+    }
+}
+
+#[cfg(test)]
+mod taylor_williams_libor_ois_basis_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn taylor_williams_libor_ois_basis_invariants_and_ad() {
+        let base = [142.0_f64, 88.0, 0.35, 18.0, 0.25];
+        let mk = |v: [f64; 5]| TaylorWilliamsLiborOisBasisSpec {
+            bank_panel_cds_spread_bps: v[0],
+            libor_minus_repo_spread_bps: v[1],
+            taf_auction_liquidity_ratio: v[2],
+            ois_expectations_dispersion_bps: v[3],
+            term_maturity_years: v[4],
+        };
+        let r0 = evaluate_taylor_williams_black_swan_libor_ois_basis(&mk(base));
+        assert!(r0.counterparty_credit_component_bps > 80.0);
+        assert!(
+            r0.counterparty_credit_basis_share > 0.70 && r0.counterparty_credit_basis_share < 1.0
+        );
+        assert!(r0.equilibrium_libor_ois_spread_bps > 80.0);
+
+        // Higher interbank CDS spread widens the equilibrium LIBOR-OIS spread
+        let mut hi_c = base;
+        hi_c[0] += 40.0;
+        let r_hi = evaluate_taylor_williams_black_swan_libor_ois_basis(&mk(hi_c));
+        assert!(r_hi.equilibrium_libor_ois_spread_bps > r0.equilibrium_libor_ois_spread_bps);
+
+        let d_cfg = TaylorWilliamsLiborOisBasisSpec {
+            bank_panel_cds_spread_bps: Dual::<5>::variable(base[0], 0),
+            libor_minus_repo_spread_bps: Dual::<5>::variable(base[1], 1),
+            taf_auction_liquidity_ratio: Dual::<5>::variable(base[2], 2),
+            ois_expectations_dispersion_bps: Dual::<5>::variable(base[3], 3),
+            term_maturity_years: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_taylor_williams_black_swan_libor_ois_basis(&d_cfg)
+            .equilibrium_libor_ois_spread_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_taylor_williams_black_swan_libor_ois_basis(&mk(vp))
+                .equilibrium_libor_ois_spread_bps;
+            let fm = evaluate_taylor_williams_black_swan_libor_ois_basis(&mk(vm))
+                .equilibrium_libor_ois_spread_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

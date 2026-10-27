@@ -3384,3 +3384,121 @@ mod brennan_kraus_signaling_convertible_tests {
         }
     }
 }
+
+/// Configuration for the Constantinides (1984, *Journal of Financial Economics*
+/// 13(3), 371-397) competitive sequential vs block warrant/convertible dilution model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConstantinidesConvertibleDilutionSpec<S> {
+    /// Pre-conversion firm enterprise equity value per original share $V_t / N_0$ (e.g. 112.0).
+    pub pre_conversion_firm_value_per_share: S,
+    /// Conversion / warrant exercise price per new share $K_{\text{conv}}$ (e.g. 95.0).
+    pub conversion_strike_per_share: S,
+    /// Dilution factor $q = \Delta N / (N_0 + \Delta N) \in (0, 1)$ (e.g. 0.24).
+    pub equity_dilution_fraction_q: S,
+    /// Dividend / payout yield leakage on common stock $\delta_{\text{div}}$ (e.g. 0.035).
+    pub common_dividend_yield: S,
+    /// Competitive versus monopolistic holder concentration $\theta_{\text{comp}} \in [0, 1]$ (e.g. 0.80).
+    pub competitive_holder_dispersion: S,
+}
+
+/// Output report for [`evaluate_constantinides_warrant_convertible_dilution`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConstantinidesConvertibleDilutionReport<S> {
+    /// Block-exercise diluted conversion value $(1 - q)(V_t/N_0 - K_{\text{conv}})^+$.
+    pub block_conversion_diluted_value: S,
+    /// Sequential competitive early-exercise value gain over simultaneous block exercise.
+    pub sequential_competitive_exercise_gain: S,
+    /// Equilibrium competitive warrant / conversion option value per unit.
+    pub equilibrium_conversion_option_value: S,
+    /// Post-conversion diluted share price.
+    pub post_conversion_diluted_share_price: S,
+}
+
+/// Evaluates the Constantinides (1984) competitive sequential vs block convertible dilution model.
+#[inline]
+pub fn evaluate_constantinides_warrant_convertible_dilution<S: Real>(
+    cfg: &ConstantinidesConvertibleDilutionSpec<S>,
+) -> ConstantinidesConvertibleDilutionReport<S> {
+    let v_sh = cfg
+        .pre_conversion_firm_value_per_share
+        .max_val(S::from_f64(20.0));
+    let k_conv = cfg.conversion_strike_per_share.max_val(S::from_f64(10.0));
+    let q = cfg
+        .equity_dilution_fraction_q
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.85));
+    let div_y = cfg.common_dividend_yield.max_val(S::from_f64(1e-3));
+    let comp = cfg
+        .competitive_holder_dispersion
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+
+    let raw_itm = v_sh - k_conv;
+    let smooth_itm = S::from_f64(0.5) * (raw_itm + (raw_itm * raw_itm + S::from_f64(4.0)).sqrt());
+    let block_val = (S::one() - q) * smooth_itm;
+    // Constantinides (1984, Theorem 2): Competitive holders exercise sequentially prior to ex-dividend dates,
+    // raising the equilibrium warrant/convertible value above the monopolistic block-exercise value
+    let seq_gain = q * comp * smooth_itm * (S::from_f64(0.35) + S::from_f64(4.0) * div_y);
+    let opt_val = block_val + seq_gain;
+    let post_share = v_sh - q * opt_val;
+
+    ConstantinidesConvertibleDilutionReport {
+        block_conversion_diluted_value: block_val,
+        sequential_competitive_exercise_gain: seq_gain,
+        equilibrium_conversion_option_value: opt_val,
+        post_conversion_diluted_share_price: post_share,
+    }
+}
+
+#[cfg(test)]
+mod constantinides_warrant_convertible_dilution_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn constantinides_warrant_convertible_dilution_invariants_and_ad() {
+        let base = [112.0_f64, 95.0, 0.24, 0.035, 0.80];
+        let mk = |v: [f64; 5]| ConstantinidesConvertibleDilutionSpec {
+            pre_conversion_firm_value_per_share: v[0],
+            conversion_strike_per_share: v[1],
+            equity_dilution_fraction_q: v[2],
+            common_dividend_yield: v[3],
+            competitive_holder_dispersion: v[4],
+        };
+        let r0 = evaluate_constantinides_warrant_convertible_dilution(&mk(base));
+        assert!(r0.block_conversion_diluted_value > 0.0);
+        assert!(r0.sequential_competitive_exercise_gain > 0.0);
+        assert!(r0.equilibrium_conversion_option_value > r0.block_conversion_diluted_value);
+        assert!(r0.post_conversion_diluted_share_price < base[0]);
+
+        // Higher competitive holder dispersion increases sequential exercise gain and equilibrium option value
+        let mut hi_c = base;
+        hi_c[4] += 0.15;
+        let r_hi = evaluate_constantinides_warrant_convertible_dilution(&mk(hi_c));
+        assert!(r_hi.equilibrium_conversion_option_value > r0.equilibrium_conversion_option_value);
+
+        let d_cfg = ConstantinidesConvertibleDilutionSpec {
+            pre_conversion_firm_value_per_share: Dual::<5>::variable(base[0], 0),
+            conversion_strike_per_share: Dual::<5>::variable(base[1], 1),
+            equity_dilution_fraction_q: Dual::<5>::variable(base[2], 2),
+            common_dividend_yield: Dual::<5>::variable(base[3], 3),
+            competitive_holder_dispersion: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_constantinides_warrant_convertible_dilution(&d_cfg)
+            .equilibrium_conversion_option_value;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_constantinides_warrant_convertible_dilution(&mk(vp))
+                .equilibrium_conversion_option_value;
+            let fm = evaluate_constantinides_warrant_convertible_dilution(&mk(vm))
+                .equilibrium_conversion_option_value;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

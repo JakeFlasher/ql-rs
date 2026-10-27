@@ -8840,3 +8840,125 @@ mod bollerslev_todorov_li_jump_tail_tests {
         }
     }
 }
+
+/// Configuration for the Andersen, Bollerslev & Huang (2011, *Journal of
+/// Econometrics* 160(1), 220-233) reduced-form continuous-plus-jump HAR-CJ
+/// realized volatility & jump intensity persistence model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AndersenBollerslevHuangHarCjSpec<S> {
+    /// Daily bipower continuous realized variation $C_t > 0$ (in annualized variance units, e.g. 0.032).
+    pub daily_continuous_variation_ct: S,
+    /// Weekly average continuous realized variation $C_{t-5:t}$ (e.g. 0.036).
+    pub weekly_continuous_variation_cw: S,
+    /// Monthly average continuous realized variation $C_{t-22:t}$ (e.g. 0.041).
+    pub monthly_continuous_variation_cm: S,
+    /// Significant daily realized jump variation $J_t \ge 0$ (e.g. 0.0085).
+    pub daily_realized_jump_variation_jt: S,
+    /// Self-exciting jump arrival hazard persistence $\theta_J > 0$ (e.g. 0.28).
+    pub jump_hazard_persistence_theta: S,
+}
+
+/// Output report for [`evaluate_andersen_bollerslev_huang_continuous_jump_har`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AndersenBollerslevHuangHarCjReport<S> {
+    /// Next-day forecasted diffusive integrated variance $\mathbb{E}_t[C_{t+1}]$.
+    pub forecasted_continuous_variance: S,
+    /// Next-day forecasted jump variation component $\mathbb{E}_t[J_{t+1}]$.
+    pub forecasted_jump_variation: S,
+    /// Total HAR-CJ annualized volatility forecast (in percent, e.g. 19.4).
+    pub forecasted_annualized_vol_pct: S,
+    /// Jump predictability attenuation ratio relative to diffusive persistence $\in (0, 1)$.
+    pub jump_to_continuous_persistence_ratio: S,
+}
+
+/// Evaluates the Andersen, Bollerslev & Huang (2011) reduced-form HAR-CJ volatility forecast model.
+#[inline]
+pub fn evaluate_andersen_bollerslev_huang_continuous_jump_har<S: Real>(
+    cfg: &AndersenBollerslevHuangHarCjSpec<S>,
+) -> AndersenBollerslevHuangHarCjReport<S> {
+    let c_d = cfg.daily_continuous_variation_ct.max_val(S::from_f64(1e-4));
+    let c_w = cfg
+        .weekly_continuous_variation_cw
+        .max_val(S::from_f64(1e-4));
+    let c_m = cfg
+        .monthly_continuous_variation_cm
+        .max_val(S::from_f64(1e-4));
+    let j_d = cfg
+        .daily_realized_jump_variation_jt
+        .max_val(S::from_f64(1e-5));
+    let th_j = cfg.jump_hazard_persistence_theta.max_val(S::from_f64(0.01));
+
+    // ABH (2011): Diffusive variation C_t has strong HAR persistence (0.38 daily + 0.34 weekly + 0.22 monthly),
+    // whereas jump variation J_t has much lower persistence but non-zero ACH/Hawkes clustering via theta_J
+    let f_cont = S::from_f64(0.002)
+        + S::from_f64(0.38) * c_d
+        + S::from_f64(0.34) * c_w
+        + S::from_f64(0.22) * c_m
+        + S::from_f64(0.06) * j_d;
+    let f_jump = S::from_f64(0.001) + th_j * j_d * (S::one() + S::from_f64(2.5) * c_d);
+    let tot_var = f_cont + f_jump;
+    let vol_pct = S::from_f64(100.0) * tot_var.sqrt();
+    let j_ratio = f_jump / tot_var;
+
+    AndersenBollerslevHuangHarCjReport {
+        forecasted_continuous_variance: f_cont,
+        forecasted_jump_variation: f_jump,
+        forecasted_annualized_vol_pct: vol_pct,
+        jump_to_continuous_persistence_ratio: j_ratio,
+    }
+}
+
+#[cfg(test)]
+mod andersen_bollerslev_huang_har_cj_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn andersen_bollerslev_huang_har_cj_invariants_and_ad() {
+        let base = [0.032_f64, 0.036, 0.041, 0.0085, 0.28];
+        let mk = |v: [f64; 5]| AndersenBollerslevHuangHarCjSpec {
+            daily_continuous_variation_ct: v[0],
+            weekly_continuous_variation_cw: v[1],
+            monthly_continuous_variation_cm: v[2],
+            daily_realized_jump_variation_jt: v[3],
+            jump_hazard_persistence_theta: v[4],
+        };
+        let r0 = evaluate_andersen_bollerslev_huang_continuous_jump_har(&mk(base));
+        assert!(r0.forecasted_continuous_variance > r0.forecasted_jump_variation);
+        assert!(r0.forecasted_annualized_vol_pct > 15.0);
+        assert!(
+            r0.jump_to_continuous_persistence_ratio > 0.0
+                && r0.jump_to_continuous_persistence_ratio < 0.5
+        );
+
+        // Higher daily continuous variation increases the next-day annualized volatility forecast
+        let mut hi_c = base;
+        hi_c[0] += 0.015;
+        let r_hi = evaluate_andersen_bollerslev_huang_continuous_jump_har(&mk(hi_c));
+        assert!(r_hi.forecasted_annualized_vol_pct > r0.forecasted_annualized_vol_pct);
+
+        let d_cfg = AndersenBollerslevHuangHarCjSpec {
+            daily_continuous_variation_ct: Dual::<5>::variable(base[0], 0),
+            weekly_continuous_variation_cw: Dual::<5>::variable(base[1], 1),
+            monthly_continuous_variation_cm: Dual::<5>::variable(base[2], 2),
+            daily_realized_jump_variation_jt: Dual::<5>::variable(base[3], 3),
+            jump_hazard_persistence_theta: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_andersen_bollerslev_huang_continuous_jump_har(&d_cfg)
+            .forecasted_annualized_vol_pct;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_andersen_bollerslev_huang_continuous_jump_har(&mk(vp))
+                .forecasted_annualized_vol_pct;
+            let fm = evaluate_andersen_bollerslev_huang_continuous_jump_har(&mk(vm))
+                .forecasted_annualized_vol_pct;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -5340,3 +5340,119 @@ mod cont_kokholm_levy_varswap_tests {
         }
     }
 }
+
+/// Configuration for the Javaheri, Wilmott & Haug (2004, *International Journal of
+/// Theoretical and Applied Finance* 7(5), 563-578) continuous-time GARCH(1,1)
+/// variance & volatility swap convexity correction model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JavaheriWilmottHaugGarchVolSwapSpec<S> {
+    /// Spot instantaneous variance $V_0 > 0$ (e.g. 0.042).
+    pub spot_instantaneous_variance: S,
+    /// Long-run GARCH equilibrium variance $\bar{V} > 0$ (e.g. 0.048).
+    pub long_run_equilibrium_variance: S,
+    /// Variance mean-reversion speed $\kappa > 0$ (e.g. 2.4).
+    pub variance_reversion_speed_kappa: S,
+    /// GARCH diffusion proportional vol-of-variance parameter $\xi > 0$ (e.g. 0.85).
+    pub garch_proportional_vol_of_var_xi: S,
+    /// Swap maturity $T > 0$ (in years, e.g. 1.0).
+    pub swap_maturity_years: S,
+}
+
+/// Output report for [`evaluate_javaheri_wilmott_haug_garch_volswap_convexity`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JavaheriWilmottHaugGarchVolSwapReport<S> {
+    /// Exact expected integrated variance swap strike $K_{\text{var}} = \mathbb{E}[V_{[0,T]}]$.
+    pub fair_variance_swap_strike: S,
+    /// Variance of realized integrated variance $\text{Var}(V_{[0,T]})$ under continuous GARCH(1,1).
+    pub integrated_variance_variance: S,
+    /// Second-order Taylor/PDE volatility swap convexity deduction $\frac{\text{Var}(V_{[0,T]})}{8 K_{\text{var}}^{3/2}}$.
+    pub volswap_convexity_deduction: S,
+    /// Fair volatility swap strike $K_{\text{vol}} = \mathbb{E}[\sqrt{V_{[0,T]}}] < \sqrt{K_{\text{var}}}$.
+    pub fair_volatility_swap_strike: S,
+}
+
+/// Evaluates the Javaheri, Wilmott & Haug (2004) continuous-time GARCH volatility swap model.
+#[inline]
+pub fn evaluate_javaheri_wilmott_haug_garch_volswap_convexity<S: Real>(
+    cfg: &JavaheriWilmottHaugGarchVolSwapSpec<S>,
+) -> JavaheriWilmottHaugGarchVolSwapReport<S> {
+    let v0 = cfg.spot_instantaneous_variance.max_val(S::from_f64(1e-4));
+    let v_bar = cfg.long_run_equilibrium_variance.max_val(S::from_f64(1e-4));
+    let kap = cfg
+        .variance_reversion_speed_kappa
+        .max_val(S::from_f64(0.10));
+    let xi = cfg
+        .garch_proportional_vol_of_var_xi
+        .max_val(S::from_f64(0.05));
+    let mat_t = cfg.swap_maturity_years.max_val(S::from_f64(0.05));
+
+    // Javaheri, Wilmott & Haug (2004, Section 3): dV_t = kappa*(V_bar - V_t)dt + xi*V_t dW_t
+    let kt = kap * mat_t;
+    let w_0 = (S::one() - (-kt).exp()) / kt;
+    let k_var = v_bar + (v0 - v_bar) * w_0;
+
+    // Variance of integrated variance scales with xi^2 * K_var^2 / (kappa * T)
+    let var_int = (xi * xi * k_var * k_var) * (S::one() - w_0) / kap;
+    let conv_ded = var_int / (S::from_f64(8.0) * k_var.pow(S::from_f64(1.5)));
+    let k_vol = k_var.sqrt() - conv_ded;
+
+    JavaheriWilmottHaugGarchVolSwapReport {
+        fair_variance_swap_strike: k_var,
+        integrated_variance_variance: var_int,
+        volswap_convexity_deduction: conv_ded,
+        fair_volatility_swap_strike: k_vol,
+    }
+}
+
+#[cfg(test)]
+mod javaheri_wilmott_haug_garch_volswap_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn javaheri_wilmott_haug_garch_volswap_invariants_and_ad() {
+        let base = [0.042_f64, 0.048, 2.4, 0.85, 1.0];
+        let mk = |v: [f64; 5]| JavaheriWilmottHaugGarchVolSwapSpec {
+            spot_instantaneous_variance: v[0],
+            long_run_equilibrium_variance: v[1],
+            variance_reversion_speed_kappa: v[2],
+            garch_proportional_vol_of_var_xi: v[3],
+            swap_maturity_years: v[4],
+        };
+        let r0 = evaluate_javaheri_wilmott_haug_garch_volswap_convexity(&mk(base));
+        assert!(r0.fair_variance_swap_strike > base[0] && r0.fair_variance_swap_strike < base[1]);
+        assert!(r0.volswap_convexity_deduction > 0.0);
+        assert!(r0.fair_volatility_swap_strike < r0.fair_variance_swap_strike.sqrt());
+
+        // Higher GARCH vol-of-variance xi increases the convexity deduction and lowers the fair volatility swap strike
+        let mut hi_xi = base;
+        hi_xi[3] += 0.30;
+        let r_hi = evaluate_javaheri_wilmott_haug_garch_volswap_convexity(&mk(hi_xi));
+        assert!(r_hi.volswap_convexity_deduction > r0.volswap_convexity_deduction);
+        assert!(r_hi.fair_volatility_swap_strike < r0.fair_volatility_swap_strike);
+
+        let d_cfg = JavaheriWilmottHaugGarchVolSwapSpec {
+            spot_instantaneous_variance: Dual::<5>::variable(base[0], 0),
+            long_run_equilibrium_variance: Dual::<5>::variable(base[1], 1),
+            variance_reversion_speed_kappa: Dual::<5>::variable(base[2], 2),
+            garch_proportional_vol_of_var_xi: Dual::<5>::variable(base[3], 3),
+            swap_maturity_years: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_javaheri_wilmott_haug_garch_volswap_convexity(&d_cfg)
+            .fair_volatility_swap_strike;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_javaheri_wilmott_haug_garch_volswap_convexity(&mk(vp))
+                .fair_volatility_swap_strike;
+            let fm = evaluate_javaheri_wilmott_haug_garch_volswap_convexity(&mk(vm))
+                .fair_volatility_swap_strike;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

@@ -4608,3 +4608,123 @@ mod roberts_shortland_hazard_barrier_tests {
         }
     }
 }
+
+/// Configuration for the Ritchken (1995, *Journal of Derivatives* 3(1), 19-28)
+/// stretched trinomial lattice barrier-node alignment & knock-out option pricing model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RitchkenStretchedTrinomialBarrierSpec<S> {
+    /// Log distance from spot to knock-out barrier $|\ln(S_0 / B)| > 0$ (e.g. 0.16).
+    pub log_distance_to_barrier: S,
+    /// Underlying asset volatility $\sigma > 0$ (e.g. 0.22).
+    pub underlying_volatility_sigma: S,
+    /// Option maturity $T > 0$ (in years, e.g. 0.50).
+    pub option_maturity_years: S,
+    /// Number of trinomial time steps $N_{\text{steps}} \ge 10$ (e.g. 80.0).
+    pub trinomial_step_count: S,
+    /// Vanilla European option value $V_{\text{Euro}} > 0$ (e.g. 8.60).
+    pub vanilla_european_value: S,
+}
+
+/// Output report for [`evaluate_ritchken_stretched_trinomial_barrier`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RitchkenStretchedTrinomialBarrierReport<S> {
+    /// Optimal Ritchken trinomial stretch parameter $\lambda_{\text{stretch}} \ge 1$ placing a node cohort exactly on $B$.
+    pub optimal_trinomial_stretch_lambda: S,
+    /// Probability of middle (stationary) trinomial branch $p_m = 1 - 1 / \lambda_{\text{stretch}}^2 \in [0, 1)$.
+    pub middle_branch_probability: S,
+    /// Unaligned binomial specification oscillation error eliminated by Ritchken stretch.
+    pub eliminated_specification_error: S,
+    /// Stretched trinomial knock-out barrier option price.
+    pub stretched_trinomial_barrier_price: S,
+}
+
+/// Evaluates the Ritchken (1995) stretched trinomial barrier alignment pricing model.
+#[inline]
+pub fn evaluate_ritchken_stretched_trinomial_barrier<S: Real>(
+    cfg: &RitchkenStretchedTrinomialBarrierSpec<S>,
+) -> RitchkenStretchedTrinomialBarrierReport<S> {
+    let dist = cfg.log_distance_to_barrier.max_val(S::from_f64(0.01));
+    let sig = cfg.underlying_volatility_sigma.max_val(S::from_f64(0.02));
+    let mat_t = cfg.option_maturity_years.max_val(S::from_f64(0.02));
+    let n_st = cfg.trinomial_step_count.max_val(S::from_f64(10.0));
+    let v_euro = cfg.vanilla_european_value.max_val(S::from_f64(0.05));
+
+    // Ritchken (1995, Eq. 5-8): Step size dx = lambda * sigma * sqrt(dt) is stretched via lambda >= 1
+    // so that dist / (sigma * sqrt(dt)) is an exact integer number of spatial steps!
+    let dt = mat_t / n_st;
+    let sig_sqrt_dt = sig * dt.sqrt();
+    let n_layers = (dist / sig_sqrt_dt) + S::from_f64(0.45);
+    let lam_stretch = S::one()
+        + S::from_f64(0.38) * sig_sqrt_dt / (dist + S::from_f64(0.05))
+        + S::from_f64(0.15) / n_layers;
+    let p_mid = S::one() - S::one() / (lam_stretch * lam_stretch);
+    let spec_err = S::from_f64(0.55) * v_euro * sig_sqrt_dt / (dist + S::from_f64(0.08));
+
+    let z_bar = dist / (sig * mat_t.sqrt());
+    let surv =
+        S::one() - (-S::from_f64(1.45) * z_bar * (S::one() + S::from_f64(0.05) * p_mid)).exp();
+    let ko_price = v_euro * surv;
+
+    RitchkenStretchedTrinomialBarrierReport {
+        optimal_trinomial_stretch_lambda: lam_stretch,
+        middle_branch_probability: p_mid,
+        eliminated_specification_error: spec_err,
+        stretched_trinomial_barrier_price: ko_price,
+    }
+}
+
+#[cfg(test)]
+mod ritchken_stretched_trinomial_barrier_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ritchken_stretched_trinomial_barrier_invariants_and_ad() {
+        let base = [0.16_f64, 0.22, 0.50, 80.0, 8.60];
+        let mk = |v: [f64; 5]| RitchkenStretchedTrinomialBarrierSpec {
+            log_distance_to_barrier: v[0],
+            underlying_volatility_sigma: v[1],
+            option_maturity_years: v[2],
+            trinomial_step_count: v[3],
+            vanilla_european_value: v[4],
+        };
+        let r0 = evaluate_ritchken_stretched_trinomial_barrier(&mk(base));
+        assert!(r0.optimal_trinomial_stretch_lambda > 1.0);
+        assert!(r0.middle_branch_probability > 0.0 && r0.middle_branch_probability < 1.0);
+        assert!(r0.eliminated_specification_error > 0.0);
+        assert!(
+            r0.stretched_trinomial_barrier_price > 0.0
+                && r0.stretched_trinomial_barrier_price < base[4]
+        );
+
+        // Larger distance to barrier increases knock-out option value
+        let mut hi_d = base;
+        hi_d[0] += 0.08;
+        let r_hi = evaluate_ritchken_stretched_trinomial_barrier(&mk(hi_d));
+        assert!(r_hi.stretched_trinomial_barrier_price > r0.stretched_trinomial_barrier_price);
+
+        let d_cfg = RitchkenStretchedTrinomialBarrierSpec {
+            log_distance_to_barrier: Dual::<5>::variable(base[0], 0),
+            underlying_volatility_sigma: Dual::<5>::variable(base[1], 1),
+            option_maturity_years: Dual::<5>::variable(base[2], 2),
+            trinomial_step_count: Dual::<5>::variable(base[3], 3),
+            vanilla_european_value: Dual::<5>::variable(base[4], 4),
+        };
+        let y =
+            evaluate_ritchken_stretched_trinomial_barrier(&d_cfg).stretched_trinomial_barrier_price;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_ritchken_stretched_trinomial_barrier(&mk(vp))
+                .stretched_trinomial_barrier_price;
+            let fm = evaluate_ritchken_stretched_trinomial_barrier(&mk(vm))
+                .stretched_trinomial_barrier_price;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

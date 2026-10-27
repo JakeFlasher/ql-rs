@@ -6371,3 +6371,124 @@ mod chordia_roll_subrahmanyam_commonality_tests {
         }
     }
 }
+
+/// Configuration for the Novy-Marx & Velikov (2016, *Review of Financial Studies*
+/// 29(1), 104-147) anomaly taxonomy, turnover transaction-cost erosion & buy/hold
+/// banding mitigation model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NovyMarxVelikovAnomalyTurnoverSpec<S> {
+    /// Gross paper anomaly factor alpha $\alpha_{\text{gross}}$ (in bps/month, e.g. 68.0).
+    pub gross_anomaly_alpha_bps: S,
+    /// Monthly one-way portfolio turnover rate $\tau_{\text{turn}} \in (0, 1)$ (e.g. 0.34).
+    pub monthly_one_way_turnover: S,
+    /// Effective round-trip trading cost spread $c_{\text{trade}}$ (in bps, e.g. 95.0).
+    pub effective_trading_spread_bps: S,
+    /// Buy/hold no-trade threshold band width $\delta_{\text{band}} \in (0, 1)$ (e.g. 0.25).
+    pub banding_mitigation_width: S,
+    /// Anomaly signal decay persistence $\rho_{\text{sig}} \in (0, 1)$ (e.g. 0.78).
+    pub signal_persistence_rho: S,
+}
+
+/// Output report for [`evaluate_novy_marx_velikov_anomaly_turnover_shrinkage`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NovyMarxVelikovAnomalyTurnoverReport<S> {
+    /// Naive unbanded transaction cost drag $2 \tau_{\text{turn}} c_{\text{trade}}$ (in bps/month).
+    pub unbanded_transaction_cost_drag_bps: S,
+    /// Mitigated turnover after applying Novy-Marx-Velikov buy/hold banding $\tau_{\text{band}}$.
+    pub mitigated_banded_turnover: S,
+    /// Net-of-cost monthly anomaly alpha with buy/hold banding (in bps/month).
+    pub banded_net_anomaly_alpha_bps: S,
+    /// Net alpha improvement from buy/hold banding over naive rebalancing (in bps/month).
+    pub banding_alpha_improvement_bps: S,
+}
+
+/// Evaluates the Novy-Marx & Velikov (2016) anomaly turnover & buy/hold banding model.
+#[inline]
+pub fn evaluate_novy_marx_velikov_anomaly_turnover_shrinkage<S: Real>(
+    cfg: &NovyMarxVelikovAnomalyTurnoverSpec<S>,
+) -> NovyMarxVelikovAnomalyTurnoverReport<S> {
+    let a_gross = cfg.gross_anomaly_alpha_bps.max_val(S::from_f64(1.0));
+    let turn = cfg
+        .monthly_one_way_turnover
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+    let c_trd = cfg.effective_trading_spread_bps.max_val(S::from_f64(1.0));
+    let band = cfg
+        .banding_mitigation_width
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.90));
+    let rho_s = cfg
+        .signal_persistence_rho
+        .max_val(S::from_f64(0.10))
+        .min_val(S::from_f64(0.98));
+
+    let unbanded_drag_bps = S::from_f64(2.0) * turn * c_trd;
+    let unbanded_net_bps = a_gross - unbanded_drag_bps;
+
+    // Novy-Marx & Velikov (2016): Buy/hold banding (e.g. buy top 10%, hold until dropping out of top 20%)
+    // slashes turnover by ~40-50% while retaining most of the gross signal when persistence rho_s is high
+    let band_turn = turn * (-S::from_f64(1.8) * band).exp();
+    let retained_alpha =
+        a_gross * (S::one() - S::from_f64(0.25) * band * (S::one() - S::from_f64(0.5) * rho_s));
+    let banded_net_bps = retained_alpha - S::from_f64(2.0) * band_turn * c_trd;
+    let imp_bps = banded_net_bps - unbanded_net_bps;
+
+    NovyMarxVelikovAnomalyTurnoverReport {
+        unbanded_transaction_cost_drag_bps: unbanded_drag_bps,
+        mitigated_banded_turnover: band_turn,
+        banded_net_anomaly_alpha_bps: banded_net_bps,
+        banding_alpha_improvement_bps: imp_bps,
+    }
+}
+
+#[cfg(test)]
+mod novy_marx_velikov_anomaly_turnover_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn novy_marx_velikov_anomaly_turnover_invariants_and_ad() {
+        let base = [68.0_f64, 0.34, 95.0, 0.25, 0.78];
+        let mk = |v: [f64; 5]| NovyMarxVelikovAnomalyTurnoverSpec {
+            gross_anomaly_alpha_bps: v[0],
+            monthly_one_way_turnover: v[1],
+            effective_trading_spread_bps: v[2],
+            banding_mitigation_width: v[3],
+            signal_persistence_rho: v[4],
+        };
+        let r0 = evaluate_novy_marx_velikov_anomaly_turnover_shrinkage(&mk(base));
+        assert!(r0.mitigated_banded_turnover < base[1]);
+        assert!(r0.banding_alpha_improvement_bps > 0.0);
+        assert!(r0.banded_net_anomaly_alpha_bps > 0.0);
+
+        // Higher trading cost spread reduces net alpha
+        let mut hi_c = base;
+        hi_c[2] += 20.0;
+        let r_hi = evaluate_novy_marx_velikov_anomaly_turnover_shrinkage(&mk(hi_c));
+        assert!(r_hi.banded_net_anomaly_alpha_bps < r0.banded_net_anomaly_alpha_bps);
+
+        let d_cfg = NovyMarxVelikovAnomalyTurnoverSpec {
+            gross_anomaly_alpha_bps: Dual::<5>::variable(base[0], 0),
+            monthly_one_way_turnover: Dual::<5>::variable(base[1], 1),
+            effective_trading_spread_bps: Dual::<5>::variable(base[2], 2),
+            banding_mitigation_width: Dual::<5>::variable(base[3], 3),
+            signal_persistence_rho: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_novy_marx_velikov_anomaly_turnover_shrinkage(&d_cfg)
+            .banded_net_anomaly_alpha_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_novy_marx_velikov_anomaly_turnover_shrinkage(&mk(vp))
+                .banded_net_anomaly_alpha_bps;
+            let fm = evaluate_novy_marx_velikov_anomaly_turnover_shrinkage(&mk(vm))
+                .banded_net_anomaly_alpha_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

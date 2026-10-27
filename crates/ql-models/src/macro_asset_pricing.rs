@@ -9010,3 +9010,118 @@ mod favilukis_lin_sticky_wage_sdf_tests {
         }
     }
 }
+
+/// Configuration for the Jermann (1998, *Journal of Monetary Economics* 41(2),
+/// 257-275) production economy with internal habit formation & convex capital
+/// adjustment costs SDF model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JermannHabitCapitalAdjustmentSdfConfig<S> {
+    /// Internal habit persistence parameter $b_{\text{habit}} \in (0, 1)$ (e.g. 0.82).
+    pub habit_persistence_parameter_b: S,
+    /// Inverse capital adjustment cost elasticity $1 / \xi_{\text{adj}} > 0$ (e.g. 4.35).
+    pub capital_adjustment_curvature: S,
+    /// Aggregate productivity growth volatility $\sigma_z > 0$ (e.g. 0.018).
+    pub productivity_shock_volatility: S,
+    /// Utility curvature parameter $\tau_{\text{util}} > 1$ (e.g. 5.0).
+    pub utility_curvature_tau: S,
+    /// Financial leverage multiplier $\mathcal{L}_{\text{fin}} \ge 1$ (e.g. 1.65).
+    pub financial_leverage_multiplier: S,
+}
+
+/// Output report for [`evaluate_jermann_habit_capital_adjustment_cost_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JermannHabitCapitalAdjustmentSdfReport<S> {
+    /// Marginal Tobin's $q$ volatility $\sigma_q = \sigma_I / \xi_{\text{adj}}$.
+    pub marginal_tobins_q_volatility: S,
+    /// Stochastic discount factor volatility $\sigma_M$ amplified by habit + adjustment costs.
+    pub habit_sdf_pricing_kernel_volatility: S,
+    /// Equilibrium low real risk-free rate $r_f$ (in bps/yr).
+    pub equilibrium_real_risk_free_rate_bps: S,
+    /// Equilibrium levered production-economy equity risk premium (in bps/yr).
+    pub production_habit_equity_premium_bps: S,
+}
+
+/// Evaluates the Jermann (1998) habit formation + capital adjustment cost production SDF model.
+#[inline]
+pub fn evaluate_jermann_habit_capital_adjustment_cost_sdf<S: Real>(
+    cfg: &JermannHabitCapitalAdjustmentSdfConfig<S>,
+) -> JermannHabitCapitalAdjustmentSdfReport<S> {
+    let b_hab = cfg
+        .habit_persistence_parameter_b
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let xi_inv = cfg.capital_adjustment_curvature.max_val(S::from_f64(0.10));
+    let sig_z = cfg.productivity_shock_volatility.max_val(S::from_f64(1e-3));
+    let tau_u = cfg.utility_curvature_tau.max_val(S::from_f64(1.0));
+    let lev = cfg.financial_leverage_multiplier.max_val(S::from_f64(1.0));
+
+    // Jermann (1998): Without capital adjustment costs (xi_inv -> 0), agents smooth consumption via investment
+    // and equity returns have zero capital-gain volatility; both habit (b_hab) AND adjustment curvature (xi_inv)
+    // are jointly required to match the equity premium!
+    let adj_factor = xi_inv / (S::one() + S::from_f64(0.25) * xi_inv);
+    let sig_q = sig_z * S::from_f64(2.6) * adj_factor;
+    let hab_amp = S::one() / (S::one() - S::from_f64(0.75) * b_hab);
+    let sig_m = tau_u * sig_z * hab_amp * (S::from_f64(0.55) + S::from_f64(0.25) * adj_factor);
+    let rf_bps = S::from_f64(10_000.0) * (S::from_f64(0.032) - S::from_f64(0.045) * sig_m * sig_z);
+    let erp_bps = S::from_f64(10_000.0) * lev * sig_m * (sig_q + S::from_f64(0.8) * sig_z);
+
+    JermannHabitCapitalAdjustmentSdfReport {
+        marginal_tobins_q_volatility: sig_q,
+        habit_sdf_pricing_kernel_volatility: sig_m,
+        equilibrium_real_risk_free_rate_bps: rf_bps,
+        production_habit_equity_premium_bps: erp_bps,
+    }
+}
+
+#[cfg(test)]
+mod jermann_habit_capital_adjustment_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn jermann_habit_capital_adjustment_sdf_invariants_and_ad() {
+        let base = [0.82_f64, 4.35, 0.018, 5.0, 1.65];
+        let mk = |v: [f64; 5]| JermannHabitCapitalAdjustmentSdfConfig {
+            habit_persistence_parameter_b: v[0],
+            capital_adjustment_curvature: v[1],
+            productivity_shock_volatility: v[2],
+            utility_curvature_tau: v[3],
+            financial_leverage_multiplier: v[4],
+        };
+        let r0 = evaluate_jermann_habit_capital_adjustment_cost_sdf(&mk(base));
+        assert!(r0.marginal_tobins_q_volatility > 0.0);
+        assert!(r0.habit_sdf_pricing_kernel_volatility > 0.15);
+        assert!(r0.production_habit_equity_premium_bps > 350.0);
+
+        // Higher capital adjustment cost curvature increases Tobin's q volatility and equity risk premium
+        let mut hi_x = base;
+        hi_x[1] += 1.5;
+        let r_hi = evaluate_jermann_habit_capital_adjustment_cost_sdf(&mk(hi_x));
+        assert!(r_hi.marginal_tobins_q_volatility > r0.marginal_tobins_q_volatility);
+        assert!(r_hi.production_habit_equity_premium_bps > r0.production_habit_equity_premium_bps);
+
+        let d_cfg = JermannHabitCapitalAdjustmentSdfConfig {
+            habit_persistence_parameter_b: Dual::<5>::variable(base[0], 0),
+            capital_adjustment_curvature: Dual::<5>::variable(base[1], 1),
+            productivity_shock_volatility: Dual::<5>::variable(base[2], 2),
+            utility_curvature_tau: Dual::<5>::variable(base[3], 3),
+            financial_leverage_multiplier: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_jermann_habit_capital_adjustment_cost_sdf(&d_cfg)
+            .production_habit_equity_premium_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_jermann_habit_capital_adjustment_cost_sdf(&mk(vp))
+                .production_habit_equity_premium_bps;
+            let fm = evaluate_jermann_habit_capital_adjustment_cost_sdf(&mk(vm))
+                .production_habit_equity_premium_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-3);
+        }
+    }
+}

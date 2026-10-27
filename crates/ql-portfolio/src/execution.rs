@@ -7296,3 +7296,117 @@ mod handa_schwartz_limit_order_tests {
         }
     }
 }
+
+/// Configuration for the Bouchaud, Gefen, Potters & Wyart (2004, *Quantitative
+/// Finance* 4(2), 176-190) transient power-law propagator impact & diffusive
+/// efficiency condition model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BouchaudGefenPottersWyartPropagatorSpec<S> {
+    /// Order-sign long-memory Hurst-like correlation decay exponent $\gamma_{\text{sign}} \in (0, 1)$ (e.g. 0.46).
+    pub order_sign_correlation_gamma: S,
+    /// Single-trade bare impact scale $G_0(1) > 0$ (in bps, e.g. 4.2).
+    pub bare_single_trade_impact_bps: S,
+    /// Metaorder participation trade count $N_{\text{trades}} > 1$ (e.g. 120.0).
+    pub metaorder_trade_count: S,
+    /// Liquidity provider inventory buffer relaxation parameter $\kappa_{\text{MM}}$ (e.g. 0.18).
+    pub market_maker_relaxation_kappa: S,
+    /// Temporary spread compensation surcharge $s_{\text{MM}}$ (in bps, e.g. 3.5).
+    pub market_maker_spread_bps: S,
+}
+
+/// Output report for [`evaluate_bouchaud_gefen_potters_wyart_propagator_impact`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BouchaudGefenPottersWyartPropagatorReport<S> {
+    /// Critical propagator decay exponent $\beta_c = (1 - \gamma_{\text{sign}}) / 2$ required for diffusive prices.
+    pub critical_propagator_decay_beta: S,
+    /// Propagator kernel value at lag $N_{\text{trades}}$: $G_0(N) = G_0(1) N^{-\beta_c}$ (in bps).
+    pub terminal_lag_propagator_bps: S,
+    /// Cumulative concave metaorder price impact $\mathcal{I}(N) \propto N^{1 - \beta_c}$ (in bps).
+    pub cumulative_metaorder_impact_bps: S,
+    /// Post-completion price relaxation decay (in bps).
+    pub post_metaorder_relaxation_bps: S,
+}
+
+/// Evaluates the Bouchaud, Gefen, Potters & Wyart (2004) transient propagator price impact model.
+#[inline]
+pub fn evaluate_bouchaud_gefen_potters_wyart_propagator_impact<S: Real>(
+    cfg: &BouchaudGefenPottersWyartPropagatorSpec<S>,
+) -> BouchaudGefenPottersWyartPropagatorReport<S> {
+    let gam_s = cfg
+        .order_sign_correlation_gamma
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let g0 = cfg.bare_single_trade_impact_bps.max_val(S::from_f64(0.1));
+    let n_tr = cfg.metaorder_trade_count.max_val(S::from_f64(2.0));
+    let kap_mm = cfg.market_maker_relaxation_kappa.max_val(S::from_f64(0.01));
+    let s_mm = cfg.market_maker_spread_bps.max_val(S::from_f64(0.1));
+
+    // BGPW (2004, Eq. 14): Exact diffusive efficiency requires beta_c = (1 - gamma) / 2
+    let beta_c = S::from_f64(0.5) * (S::one() - gam_s);
+    let g_n = g0 * n_tr.pow(-beta_c) / (S::one() + S::from_f64(0.2) * kap_mm);
+    let cum_imp_bps = (g0 / (S::one() - beta_c))
+        * n_tr.pow(S::one() - beta_c)
+        * (S::one() - S::from_f64(0.15) * kap_mm)
+        + S::from_f64(0.5) * s_mm;
+    let relax_bps = cum_imp_bps * (S::one() - S::from_f64(0.5_f64).pow(S::one() - beta_c));
+
+    BouchaudGefenPottersWyartPropagatorReport {
+        critical_propagator_decay_beta: beta_c,
+        terminal_lag_propagator_bps: g_n,
+        cumulative_metaorder_impact_bps: cum_imp_bps,
+        post_metaorder_relaxation_bps: relax_bps,
+    }
+}
+
+#[cfg(test)]
+mod bouchaud_gefen_potters_wyart_propagator_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bouchaud_gefen_potters_wyart_propagator_invariants_and_ad() {
+        let base = [0.46_f64, 4.2, 120.0, 0.18, 3.5];
+        let mk = |v: [f64; 5]| BouchaudGefenPottersWyartPropagatorSpec {
+            order_sign_correlation_gamma: v[0],
+            bare_single_trade_impact_bps: v[1],
+            metaorder_trade_count: v[2],
+            market_maker_relaxation_kappa: v[3],
+            market_maker_spread_bps: v[4],
+        };
+        let r0 = evaluate_bouchaud_gefen_potters_wyart_propagator_impact(&mk(base));
+        assert!(r0.critical_propagator_decay_beta > 0.0 && r0.critical_propagator_decay_beta < 0.5);
+        assert!(r0.terminal_lag_propagator_bps < base[1]);
+        assert!(r0.cumulative_metaorder_impact_bps > base[1]);
+        assert!(r0.post_metaorder_relaxation_bps > 0.0);
+
+        // Larger metaorder trade count N increases cumulative impact sub-linearly
+        let mut hi_n = base;
+        hi_n[2] += 60.0;
+        let r_hi = evaluate_bouchaud_gefen_potters_wyart_propagator_impact(&mk(hi_n));
+        assert!(r_hi.cumulative_metaorder_impact_bps > r0.cumulative_metaorder_impact_bps);
+
+        let d_cfg = BouchaudGefenPottersWyartPropagatorSpec {
+            order_sign_correlation_gamma: Dual::<5>::variable(base[0], 0),
+            bare_single_trade_impact_bps: Dual::<5>::variable(base[1], 1),
+            metaorder_trade_count: Dual::<5>::variable(base[2], 2),
+            market_maker_relaxation_kappa: Dual::<5>::variable(base[3], 3),
+            market_maker_spread_bps: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_bouchaud_gefen_potters_wyart_propagator_impact(&d_cfg)
+            .cumulative_metaorder_impact_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_bouchaud_gefen_potters_wyart_propagator_impact(&mk(vp))
+                .cumulative_metaorder_impact_bps;
+            let fm = evaluate_bouchaud_gefen_potters_wyart_propagator_impact(&mk(vm))
+                .cumulative_metaorder_impact_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

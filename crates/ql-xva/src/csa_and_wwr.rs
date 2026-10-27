@@ -9347,3 +9347,122 @@ mod armenti_crepey_ccp_default_fund_tests {
         }
     }
 }
+
+/// Configuration for the Albanese & Andersen (2014, *Risk* 27(11), 60-65)
+/// OTC derivatives accounting FVA, DVA2 windfall & shareholder-vs-bondholder
+/// wealth transfer model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlbaneseAndersenFvaWealthTransferSpec<S> {
+    /// Expected positive unsecured funding borrowing exposure $EPE_{\text{fund}}$ (in $M, e.g. 65.0).
+    pub expected_funding_borrowing_exposure: S,
+    /// Expected negative unsecured funding lending exposure $ENE_{\text{fund}}$ (in $M, e.g. 40.0).
+    pub expected_funding_lending_exposure: S,
+    /// Bank senior unsecured bond credit spread $s_B > 0$ (in bps/yr, e.g. 115.0).
+    pub bank_unsecured_credit_spread_bps: S,
+    /// Re-hypothecation / treasury liquidity buffer spread $s_{\text{liq}}$ (in bps/yr, e.g. 28.0).
+    pub treasury_liquidity_buffer_spread_bps: S,
+    /// Effective portfolio duration $T_{\text{eff}}$ (in years, e.g. 4.2).
+    pub effective_portfolio_duration: S,
+}
+
+/// Output report for [`evaluate_albanese_andersen_fva_shareholder_wealth_transfer`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlbaneseAndersenFvaWealthTransferReport<S> {
+    /// Funding Cost Adjustment $\text{FCA}$ across borrowing states (in $M).
+    pub funding_cost_adjustment_fca: S,
+    /// Funding Benefit Adjustment $\text{FBA} / \text{DVA}_2$ windfall accruing to bondholders at default (in $M).
+    pub bondholder_dva2_windfall_fba: S,
+    /// Shareholder-relevant net funding valuation adjustment $\text{FVA}_{\text{SH}}$ (excluding $\text{DVA}_2$ windfall, in $M).
+    pub shareholder_net_fva_charge: S,
+    /// Symmetrical accounting FVA ($\text{FCA} - \text{FBA}$, in $M).
+    pub symmetrical_accounting_fva: S,
+}
+
+/// Evaluates the Albanese & Andersen (2014) FVA/DVA2 shareholder-vs-bondholder wealth transfer model.
+#[inline]
+pub fn evaluate_albanese_andersen_fva_shareholder_wealth_transfer<S: Real>(
+    cfg: &AlbaneseAndersenFvaWealthTransferSpec<S>,
+) -> AlbaneseAndersenFvaWealthTransferReport<S> {
+    let epe = cfg
+        .expected_funding_borrowing_exposure
+        .max_val(S::from_f64(0.5));
+    let ene = cfg
+        .expected_funding_lending_exposure
+        .max_val(S::from_f64(0.5));
+    let s_b = cfg
+        .bank_unsecured_credit_spread_bps
+        .max_val(S::from_f64(1.0));
+    let s_liq = cfg
+        .treasury_liquidity_buffer_spread_bps
+        .max_val(S::from_f64(0.5));
+    let dur = cfg.effective_portfolio_duration.max_val(S::from_f64(0.2));
+
+    // Albanese & Andersen (2014): FCA = EPE * (s_B + s_liq) * T,
+    // while the credit-spread part of FBA (ENE * s_B * T) is a DVA2 windfall to bondholders at default,
+    // so shareholders only benefit from the pure liquidity spread s_liq on ENE!
+    let fca = epe * ((s_b + s_liq) * S::from_f64(1e-4)) * dur;
+    let dva2_fba = ene * (s_b * S::from_f64(1e-4)) * dur;
+    let liq_fba = ene * (s_liq * S::from_f64(1e-4)) * dur;
+    let sh_fva = fca - liq_fba;
+    let sym_fva = fca - (dva2_fba + liq_fba);
+
+    AlbaneseAndersenFvaWealthTransferReport {
+        funding_cost_adjustment_fca: fca,
+        bondholder_dva2_windfall_fba: dva2_fba,
+        shareholder_net_fva_charge: sh_fva,
+        symmetrical_accounting_fva: sym_fva,
+    }
+}
+
+#[cfg(test)]
+mod albanese_andersen_fva_wealth_transfer_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn albanese_andersen_fva_wealth_transfer_invariants_and_ad() {
+        let base = [65.0_f64, 40.0, 115.0, 28.0, 4.2];
+        let mk = |v: [f64; 5]| AlbaneseAndersenFvaWealthTransferSpec {
+            expected_funding_borrowing_exposure: v[0],
+            expected_funding_lending_exposure: v[1],
+            bank_unsecured_credit_spread_bps: v[2],
+            treasury_liquidity_buffer_spread_bps: v[3],
+            effective_portfolio_duration: v[4],
+        };
+        let r0 = evaluate_albanese_andersen_fva_shareholder_wealth_transfer(&mk(base));
+        assert!(r0.funding_cost_adjustment_fca > 0.0);
+        assert!(r0.bondholder_dva2_windfall_fba > 0.0);
+        // Shareholder net FVA charge strictly exceeds symmetrical accounting FVA by the DVA2 windfall
+        assert!(r0.shareholder_net_fva_charge > r0.symmetrical_accounting_fva);
+
+        // Wider bank credit spread increases FCA and shareholder net FVA charge
+        let mut hi_s = base;
+        hi_s[2] += 35.0;
+        let r_hi = evaluate_albanese_andersen_fva_shareholder_wealth_transfer(&mk(hi_s));
+        assert!(r_hi.shareholder_net_fva_charge > r0.shareholder_net_fva_charge);
+
+        let d_cfg = AlbaneseAndersenFvaWealthTransferSpec {
+            expected_funding_borrowing_exposure: Dual::<5>::variable(base[0], 0),
+            expected_funding_lending_exposure: Dual::<5>::variable(base[1], 1),
+            bank_unsecured_credit_spread_bps: Dual::<5>::variable(base[2], 2),
+            treasury_liquidity_buffer_spread_bps: Dual::<5>::variable(base[3], 3),
+            effective_portfolio_duration: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_albanese_andersen_fva_shareholder_wealth_transfer(&d_cfg)
+            .symmetrical_accounting_fva;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_albanese_andersen_fva_shareholder_wealth_transfer(&mk(vp))
+                .symmetrical_accounting_fva;
+            let fm = evaluate_albanese_andersen_fva_shareholder_wealth_transfer(&mk(vm))
+                .symmetrical_accounting_fva;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

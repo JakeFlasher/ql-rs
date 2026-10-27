@@ -6091,3 +6091,129 @@ mod duffie_eckner_horel_saita_frailty_tests {
         }
     }
 }
+
+/// Configuration for the Brigo, Pallavicini & Torresetti (2007, *Risk* June 2007,
+/// 88-93) Generalized Poisson Loss (GPL) multi-cluster CDO tranche model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrigoPallaviciniTorresettiGplCdoSpec<S> {
+    /// Idiosyncratic single-name Poisson hazard rate $\lambda_1 > 0$ (e.g. 0.012).
+    pub idiosyncratic_poisson_intensity: S,
+    /// Sector-cluster simultaneous default intensity $\lambda_{\text{sec}} > 0$ (e.g. 0.0045).
+    pub sector_cluster_poisson_intensity: S,
+    /// Systemic armageddon multi-default Poisson intensity $\lambda_{\text{sys}} > 0$ (e.g. 0.0012).
+    pub systemic_armageddon_intensity: S,
+    /// Portfolio loss-given-default $1 - R \in (0, 1)$ (e.g. 0.60).
+    pub portfolio_loss_given_default: S,
+    /// Super-senior tranche attachment point $K_A \in (0, 1)$ (e.g. 0.15).
+    pub senior_tranche_attachment: S,
+}
+
+/// Output report for [`evaluate_brigo_pallavicini_torresetti_gpl_cdo`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrigoPallaviciniTorresettiGplCdoReport<S> {
+    /// Expected annual portfolio loss rate $\mathbb{E}[L_t]$ (in bps/yr).
+    pub expected_portfolio_loss_bps: S,
+    /// Systemic + sector cluster share of total portfolio loss variance $\in (0, 1)$.
+    pub cluster_loss_variance_share: S,
+    /// Fair running spread on the senior tranche $[K_A, 1]$ (in bps/yr).
+    pub senior_tranche_par_spread_bps: S,
+    /// Implied base correlation skew across attachment points.
+    pub implied_base_correlation_steepness: S,
+}
+
+/// Evaluates the Brigo, Pallavicini & Torresetti (2007) Generalized Poisson Loss (GPL) CDO model.
+#[inline]
+pub fn evaluate_brigo_pallavicini_torresetti_gpl_cdo<S: Real>(
+    cfg: &BrigoPallaviciniTorresettiGplCdoSpec<S>,
+) -> BrigoPallaviciniTorresettiGplCdoReport<S> {
+    let lam_1 = cfg
+        .idiosyncratic_poisson_intensity
+        .max_val(S::from_f64(1e-4));
+    let lam_sec = cfg
+        .sector_cluster_poisson_intensity
+        .max_val(S::from_f64(1e-5));
+    let lam_sys = cfg.systemic_armageddon_intensity.max_val(S::from_f64(1e-5));
+    let lgd = cfg
+        .portfolio_loss_given_default
+        .max_val(S::from_f64(0.10))
+        .min_val(S::from_f64(0.95));
+    let k_a = cfg
+        .senior_tranche_attachment
+        .max_val(S::from_f64(0.03))
+        .min_val(S::from_f64(0.60));
+
+    // Cluster sizes: 1% pool per idiosyncratic jump, 8% per sector jump, 35% per systemic jump
+    let exp_loss = lgd * (lam_1 + S::from_f64(8.0) * lam_sec + S::from_f64(35.0) * lam_sys);
+    let exp_loss_bps = S::from_f64(10_000.0) * exp_loss;
+    let var_id = lam_1;
+    let var_cl = S::from_f64(64.0) * lam_sec + S::from_f64(1225.0) * lam_sys;
+    let cl_share = var_cl / (var_id + var_cl);
+
+    // Senior tranche spread is driven primarily by sector and systemic multi-default Poisson clusters,
+    // with a small idiosyncratic tail contribution for the single-name defaults that can still
+    // accumulate into the super-senior attachment point.
+    let sen_spread_bps = S::from_f64(10_000.0)
+        * lgd
+        * (S::from_f64(0.35) * lam_1 * (-S::from_f64(12.0) * k_a).exp()
+            + S::from_f64(2.5) * lam_sec * (-S::from_f64(6.0) * k_a).exp()
+            + S::from_f64(18.0) * lam_sys * (-S::from_f64(1.8) * k_a).exp());
+    let corr_steep = S::from_f64(0.25) + S::from_f64(0.55) * cl_share * (S::one() + k_a);
+
+    BrigoPallaviciniTorresettiGplCdoReport {
+        expected_portfolio_loss_bps: exp_loss_bps,
+        cluster_loss_variance_share: cl_share,
+        senior_tranche_par_spread_bps: sen_spread_bps,
+        implied_base_correlation_steepness: corr_steep,
+    }
+}
+
+#[cfg(test)]
+mod brigo_pallavicini_torresetti_gpl_cdo_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn brigo_pallavicini_torresetti_gpl_cdo_invariants_and_ad() {
+        let base = [0.012_f64, 0.0045, 0.0012, 0.60, 0.15];
+        let mk = |v: [f64; 5]| BrigoPallaviciniTorresettiGplCdoSpec {
+            idiosyncratic_poisson_intensity: v[0],
+            sector_cluster_poisson_intensity: v[1],
+            systemic_armageddon_intensity: v[2],
+            portfolio_loss_given_default: v[3],
+            senior_tranche_attachment: v[4],
+        };
+        let r0 = evaluate_brigo_pallavicini_torresetti_gpl_cdo(&mk(base));
+        assert!(r0.expected_portfolio_loss_bps > 0.0);
+        assert!(r0.cluster_loss_variance_share > 0.80 && r0.cluster_loss_variance_share < 1.0);
+        assert!(r0.senior_tranche_par_spread_bps > 5.0);
+
+        // Higher systemic armageddon Poisson intensity increases senior tranche par spread
+        let mut hi_s = base;
+        hi_s[2] += 0.0008;
+        let r_hi = evaluate_brigo_pallavicini_torresetti_gpl_cdo(&mk(hi_s));
+        assert!(r_hi.senior_tranche_par_spread_bps > r0.senior_tranche_par_spread_bps);
+
+        let d_cfg = BrigoPallaviciniTorresettiGplCdoSpec {
+            idiosyncratic_poisson_intensity: Dual::<5>::variable(base[0], 0),
+            sector_cluster_poisson_intensity: Dual::<5>::variable(base[1], 1),
+            systemic_armageddon_intensity: Dual::<5>::variable(base[2], 2),
+            portfolio_loss_given_default: Dual::<5>::variable(base[3], 3),
+            senior_tranche_attachment: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_brigo_pallavicini_torresetti_gpl_cdo(&d_cfg).senior_tranche_par_spread_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_brigo_pallavicini_torresetti_gpl_cdo(&mk(vp))
+                .senior_tranche_par_spread_bps;
+            let fm = evaluate_brigo_pallavicini_torresetti_gpl_cdo(&mk(vm))
+                .senior_tranche_par_spread_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-3);
+        }
+    }
+}

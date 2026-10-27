@@ -4417,3 +4417,116 @@ mod lucia_schwartz_nordic_power_futures_tests {
         }
     }
 }
+
+/// Configuration for the de Roon, Nijman & Veld (2000, *Journal of Finance*
+/// 55(3), 1437-1456) own-market and cross-market hedging pressure futures risk premium model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeRoonNijmanVeldCrossHedgingSpec<S> {
+    /// Own-commodity net commercial short hedging pressure $q_i^{\text{own}} \in (-1, 1)$ (e.g. 0.28).
+    pub own_commodity_hedging_pressure: S,
+    /// Cross-commodity complex net short hedging pressure $q_{-i}^{\text{cross}} \in (-1, 1)$ (e.g. 0.22).
+    pub cross_commodity_hedging_pressure: S,
+    /// Systematic market beta of the commodity futures contract $\beta_{i,M}$ (e.g. 0.18).
+    pub systematic_market_beta: S,
+    /// Own return variance $\sigma_i^2$ times hedger risk aversion $\gamma_{\text{hedger}}$ (e.g. 0.16).
+    pub own_variance_risk_aversion_product: S,
+    /// Cross-commodity return covariance $\sigma_{i,-i}$ times hedger risk aversion (e.g. 0.095).
+    pub cross_covariance_risk_aversion_product: S,
+}
+
+/// Output report for [`evaluate_de_roon_nijman_veld_cross_hedging_futures_premium`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeRoonNijmanVeldCrossHedgingReport<S> {
+    /// Own-market hedging pressure risk premium contribution (in bps/yr).
+    pub own_hedging_pressure_premium_bps: S,
+    /// Cross-market spillover hedging pressure risk premium contribution (in bps/yr).
+    pub cross_hedging_spillover_premium_bps: S,
+    /// Total equilibrium expected futures return premium $\mathbb{E}_t[R_{i,t+1}^{\text{fut}}]$ (in bps/yr).
+    pub total_futures_risk_premium_bps: S,
+    /// Share of non-systematic hedging pressure in total futures risk premium $\in (0, 1)$.
+    pub hedging_pressure_premium_share: S,
+}
+
+/// Evaluates the de Roon, Nijman & Veld (2000) own- and cross-hedging pressure futures model.
+#[inline]
+pub fn evaluate_de_roon_nijman_veld_cross_hedging_futures_premium<S: Real>(
+    cfg: &DeRoonNijmanVeldCrossHedgingSpec<S>,
+) -> DeRoonNijmanVeldCrossHedgingReport<S> {
+    let q_own = cfg.own_commodity_hedging_pressure;
+    let q_crs = cfg.cross_commodity_hedging_pressure;
+    let beta_m = cfg.systematic_market_beta;
+    let gam_own = cfg
+        .own_variance_risk_aversion_product
+        .max_val(S::from_f64(0.01));
+    let gam_crs = cfg
+        .cross_covariance_risk_aversion_product
+        .max_val(S::from_f64(0.005));
+
+    // de Roon, Nijman & Veld (2000, Eq. 6): E[R_i] = beta_{i,M} * E[R_M] + gamma * Cov(R_i, R_h) * q_h
+    let sys_bps = S::from_f64(600.0) * beta_m;
+    let own_hp_bps = S::from_f64(10_000.0) * gam_own * q_own;
+    let crs_hp_bps = S::from_f64(10_000.0) * gam_crs * q_crs;
+    let total_bps = sys_bps + own_hp_bps + crs_hp_bps;
+    let hp_abs = own_hp_bps.abs() + crs_hp_bps.abs();
+    let hp_share = hp_abs / (hp_abs + sys_bps.abs() + S::from_f64(1.0));
+
+    DeRoonNijmanVeldCrossHedgingReport {
+        own_hedging_pressure_premium_bps: own_hp_bps,
+        cross_hedging_spillover_premium_bps: crs_hp_bps,
+        total_futures_risk_premium_bps: total_bps,
+        hedging_pressure_premium_share: hp_share,
+    }
+}
+
+#[cfg(test)]
+mod de_roon_nijman_veld_cross_hedging_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn de_roon_nijman_veld_cross_hedging_invariants_and_ad() {
+        let base = [0.28_f64, 0.22, 0.18, 0.16, 0.095];
+        let mk = |v: [f64; 5]| DeRoonNijmanVeldCrossHedgingSpec {
+            own_commodity_hedging_pressure: v[0],
+            cross_commodity_hedging_pressure: v[1],
+            systematic_market_beta: v[2],
+            own_variance_risk_aversion_product: v[3],
+            cross_covariance_risk_aversion_product: v[4],
+        };
+        let r0 = evaluate_de_roon_nijman_veld_cross_hedging_futures_premium(&mk(base));
+        assert!(r0.own_hedging_pressure_premium_bps > 0.0);
+        assert!(r0.cross_hedging_spillover_premium_bps > 0.0);
+        assert!(r0.total_futures_risk_premium_bps > r0.own_hedging_pressure_premium_bps);
+        assert!(r0.hedging_pressure_premium_share > 0.5 && r0.hedging_pressure_premium_share < 1.0);
+
+        // Higher cross-commodity net short hedging pressure increases total futures risk premium
+        let mut hi_q = base;
+        hi_q[1] += 0.15;
+        let r_hi = evaluate_de_roon_nijman_veld_cross_hedging_futures_premium(&mk(hi_q));
+        assert!(r_hi.total_futures_risk_premium_bps > r0.total_futures_risk_premium_bps);
+
+        let d_cfg = DeRoonNijmanVeldCrossHedgingSpec {
+            own_commodity_hedging_pressure: Dual::<5>::variable(base[0], 0),
+            cross_commodity_hedging_pressure: Dual::<5>::variable(base[1], 1),
+            systematic_market_beta: Dual::<5>::variable(base[2], 2),
+            own_variance_risk_aversion_product: Dual::<5>::variable(base[3], 3),
+            cross_covariance_risk_aversion_product: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_de_roon_nijman_veld_cross_hedging_futures_premium(&d_cfg)
+            .total_futures_risk_premium_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_de_roon_nijman_veld_cross_hedging_futures_premium(&mk(vp))
+                .total_futures_risk_premium_bps;
+            let fm = evaluate_de_roon_nijman_veld_cross_hedging_futures_premium(&mk(vm))
+                .total_futures_risk_premium_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-3);
+        }
+    }
+}

@@ -4617,3 +4617,120 @@ mod du_im_schreger_treasury_premium_tests {
         }
     }
 }
+
+/// Configuration for the Andersen, Bollerslev, Diebold & Vega (2003, *American
+/// Economic Review* 93(1), 38-62) real-time macroeconomic announcement FX jump &
+/// asymmetric bad-news volatility response model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AndersenBollerslevDieboldVegaFxSpec<S> {
+    /// Standardized macroeconomic news surprise $S_{k,t} = (A_{k,t} - E_{k,t}) / \hat{\sigma}_k$ (e.g. 1.65).
+    pub standardized_macro_news_surprise: S,
+    /// Conditional mean FX jump response coefficient $\beta_k > 0$ (in bps per SD, e.g. 38.0).
+    pub conditional_mean_jump_beta_bps: S,
+    /// State-dependent bad-times / contraction uncertainty indicator $\Psi_{\text{bad}} > 0$ (e.g. 0.45).
+    pub bad_times_uncertainty_regime: S,
+    /// Baseline pre-announcement high-frequency FX volatility $\sigma_0^{\text{FX}}$ (in bps, e.g. 24.0).
+    pub pre_announcement_fx_vol_bps: S,
+    /// Post-announcement volatility persistence decay rate $\rho_{\text{vol}} \in (0, 1)$ (e.g. 0.68).
+    pub post_announcement_vol_decay: S,
+}
+
+/// Output report for [`evaluate_andersen_bollerslev_diebold_vega_macro_fx_jump`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AndersenBollerslevDieboldVegaFxReport<S> {
+    /// Instantaneous conditional-mean FX jump discovery (in bps).
+    pub instantaneous_fx_discovery_jump_bps: S,
+    /// Asymmetric post-announcement volatility surge (in bps).
+    pub post_announcement_volatility_surge_bps: S,
+    /// Total 1-hour post-announcement FX return standard deviation (in bps).
+    pub total_announcement_window_vol_bps: S,
+    /// Signal-to-noise price discovery ratio $\in (0, 1)$.
+    pub announcement_signal_to_noise_ratio: S,
+}
+
+/// Evaluates the Andersen, Bollerslev, Diebold & Vega (2003) macro announcement FX discovery model.
+#[inline]
+pub fn evaluate_andersen_bollerslev_diebold_vega_macro_fx_jump<S: Real>(
+    cfg: &AndersenBollerslevDieboldVegaFxSpec<S>,
+) -> AndersenBollerslevDieboldVegaFxReport<S> {
+    let surp = cfg.standardized_macro_news_surprise;
+    let beta_k = cfg.conditional_mean_jump_beta_bps.max_val(S::from_f64(1.0));
+    let bad_reg = cfg.bad_times_uncertainty_regime.max_val(S::from_f64(0.01));
+    let sig_0 = cfg.pre_announcement_fx_vol_bps.max_val(S::from_f64(1.0));
+    let rho_v = cfg
+        .post_announcement_vol_decay
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.98));
+
+    // ABDV (2003): Conditional mean adjusts almost instantaneously via beta_k * S_{k,t},
+    // while volatility stays elevated for hours and responds asymmetrically strongly in bad times
+    let jump_bps = beta_k * surp * (S::one() + S::from_f64(0.25) * bad_reg);
+    let vol_surge_bps = S::from_f64(14.0) * surp.abs() * (S::one() + S::from_f64(0.85) * bad_reg)
+        / (S::one() - S::from_f64(0.5) * rho_v);
+    let tot_vol_bps = (sig_0 * sig_0 + jump_bps * jump_bps + vol_surge_bps * vol_surge_bps).sqrt();
+    let snr = (jump_bps * jump_bps) / (tot_vol_bps * tot_vol_bps);
+
+    AndersenBollerslevDieboldVegaFxReport {
+        instantaneous_fx_discovery_jump_bps: jump_bps,
+        post_announcement_volatility_surge_bps: vol_surge_bps,
+        total_announcement_window_vol_bps: tot_vol_bps,
+        announcement_signal_to_noise_ratio: snr,
+    }
+}
+
+#[cfg(test)]
+mod andersen_bollerslev_diebold_vega_fx_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn andersen_bollerslev_diebold_vega_fx_invariants_and_ad() {
+        let base = [1.65_f64, 38.0, 0.45, 24.0, 0.68];
+        let mk = |v: [f64; 5]| AndersenBollerslevDieboldVegaFxSpec {
+            standardized_macro_news_surprise: v[0],
+            conditional_mean_jump_beta_bps: v[1],
+            bad_times_uncertainty_regime: v[2],
+            pre_announcement_fx_vol_bps: v[3],
+            post_announcement_vol_decay: v[4],
+        };
+        let r0 = evaluate_andersen_bollerslev_diebold_vega_macro_fx_jump(&mk(base));
+        assert!(r0.instantaneous_fx_discovery_jump_bps > 50.0);
+        assert!(r0.post_announcement_volatility_surge_bps > 0.0);
+        assert!(r0.total_announcement_window_vol_bps > base[3]);
+        assert!(
+            r0.announcement_signal_to_noise_ratio > 0.3
+                && r0.announcement_signal_to_noise_ratio < 1.0
+        );
+
+        // Larger standardized macro surprise increases instantaneous FX price jump and total announcement vol
+        let mut hi_s = base;
+        hi_s[0] += 0.50;
+        let r_hi = evaluate_andersen_bollerslev_diebold_vega_macro_fx_jump(&mk(hi_s));
+        assert!(r_hi.instantaneous_fx_discovery_jump_bps > r0.instantaneous_fx_discovery_jump_bps);
+        assert!(r_hi.total_announcement_window_vol_bps > r0.total_announcement_window_vol_bps);
+
+        let d_cfg = AndersenBollerslevDieboldVegaFxSpec {
+            standardized_macro_news_surprise: Dual::<5>::variable(base[0], 0),
+            conditional_mean_jump_beta_bps: Dual::<5>::variable(base[1], 1),
+            bad_times_uncertainty_regime: Dual::<5>::variable(base[2], 2),
+            pre_announcement_fx_vol_bps: Dual::<5>::variable(base[3], 3),
+            post_announcement_vol_decay: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_andersen_bollerslev_diebold_vega_macro_fx_jump(&d_cfg)
+            .total_announcement_window_vol_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_andersen_bollerslev_diebold_vega_macro_fx_jump(&mk(vp))
+                .total_announcement_window_vol_bps;
+            let fm = evaluate_andersen_bollerslev_diebold_vega_macro_fx_jump(&mk(vm))
+                .total_announcement_window_vol_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}
