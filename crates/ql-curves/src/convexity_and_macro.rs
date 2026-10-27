@@ -5372,6 +5372,99 @@ pub fn evaluate_orphanides_wei_evolving_macro_term_structure<S: Real>(
     }
 }
 
+/// Specification for the Chun (2011) Blue-Chip survey forecast monetary policy
+/// affine term structure model (*Review of Financial Studies* 24(1), 208–247).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChunSurveyMonetaryYieldSpec<S: Real> {
+    /// Baseline equilibrium real plus inflation short rate $r_0$.
+    pub baseline_short_rate: S,
+    /// Survey consensus inflation forecast $\pi_t^e$.
+    pub survey_inflation_forecast: S,
+    /// Survey consensus output gap forecast $g_t^e$.
+    pub survey_output_gap_forecast: S,
+    /// Survey consensus federal funds rate forecast $i_t^e$.
+    pub survey_fed_funds_forecast: S,
+    /// Taylor rule inflation response coefficient $\phi_\pi > 1$.
+    pub taylor_inflation_weight: S,
+    /// Taylor rule output gap response coefficient $\phi_g > 0$.
+    pub taylor_output_gap_weight: S,
+    /// Monetary policy inertia parameter $\rho_i \in (0, 1)$.
+    pub policy_smoothing_inertia: S,
+    /// Mean-reversion speed of inflation expectations $\kappa_\pi > 0$.
+    pub inflation_mean_reversion: S,
+    /// Mean-reversion speed of output gap expectations $\kappa_g > 0$.
+    pub output_gap_mean_reversion: S,
+    /// Mean-reversion speed of policy inertia $\kappa_i > 0$.
+    pub policy_mean_reversion: S,
+    /// Market price of inflation survey risk $\lambda_\pi$.
+    pub inflation_risk_price: S,
+    /// Volatility of survey inflation revisions $\sigma_\pi$.
+    pub inflation_forecast_vol: S,
+    /// Bond maturity $\tau > 0$ (years).
+    pub maturity: S,
+}
+
+/// Output metrics for the Chun (2011) survey-forecast monetary policy yield curve.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChunSurveyMonetaryYieldMetrics<S: Real> {
+    /// Implied forward-looking Taylor rule target rate $r_t^*$.
+    pub implied_taylor_target_rate: S,
+    /// Expectations-hypothesis average short rate $y^{\text{EH}}(\tau)$ (bps).
+    pub expectations_hypothesis_yield_bps: S,
+    /// Survey-implied bond term premium $\text{TP}(\tau)$ (bps).
+    pub survey_term_premium_bps: S,
+    /// Fitted zero-coupon bond yield $y(\tau)$ (bps).
+    pub fitted_bond_yield_bps: S,
+    /// Pass-through sensitivity of the $\tau$-maturity yield to survey inflation $\partial y(\tau)/\partial \pi_t^e$.
+    pub inflation_survey_pass_through: S,
+}
+
+/// Evaluates the Chun (2011) Blue-Chip survey expectations monetary policy term structure.
+pub fn evaluate_chun_survey_monetary_policy_term_structure<S: Real>(
+    spec: &ChunSurveyMonetaryYieldSpec<S>,
+) -> ChunSurveyMonetaryYieldMetrics<S> {
+    let tau = spec.maturity.max_val(S::from_f64(1e-4));
+    let k_pi_tau = (spec.inflation_mean_reversion * tau).max_val(S::from_f64(1e-6));
+    let k_g_tau = (spec.output_gap_mean_reversion * tau).max_val(S::from_f64(1e-6));
+    let k_i_tau = (spec.policy_mean_reversion * tau).max_val(S::from_f64(1e-6));
+
+    let b_pi = (S::one() - (-k_pi_tau).exp()) / k_pi_tau;
+    let b_g = (S::one() - (-k_g_tau).exp()) / k_g_tau;
+    let b_i = (S::one() - (-k_i_tau).exp()) / k_i_tau;
+
+    let taylor_target = spec.baseline_short_rate
+        + spec.taylor_inflation_weight * spec.survey_inflation_forecast
+        + spec.taylor_output_gap_weight * spec.survey_output_gap_forecast;
+
+    let one_minus_rho = S::one() - spec.policy_smoothing_inertia;
+    let eh_yield = spec.baseline_short_rate
+        + one_minus_rho * spec.taylor_inflation_weight * b_pi * spec.survey_inflation_forecast
+        + one_minus_rho * spec.taylor_output_gap_weight * b_g * spec.survey_output_gap_forecast
+        + spec.policy_smoothing_inertia * b_i * spec.survey_fed_funds_forecast;
+
+    let var_pi = spec.inflation_forecast_vol * spec.inflation_forecast_vol;
+    let convexity_drag = var_pi * b_pi * b_pi * tau * 0.5;
+    let risk_comp = spec.inflation_risk_price
+        * var_pi
+        * tau
+        * b_pi
+        * b_pi
+        * (S::one() + spec.survey_inflation_forecast * 4.0 + spec.survey_output_gap_forecast * 2.0);
+    let term_premium = risk_comp - convexity_drag;
+    let fitted_yield = eh_yield + term_premium;
+
+    let pass_through = one_minus_rho * spec.taylor_inflation_weight * b_pi
+        + spec.inflation_risk_price * var_pi * tau * b_pi * b_pi * 4.0;
+
+    ChunSurveyMonetaryYieldMetrics {
+        implied_taylor_target_rate: taylor_target,
+        expectations_hypothesis_yield_bps: eh_yield * 10_000.0,
+        survey_term_premium_bps: term_premium * 10_000.0,
+        fitted_bond_yield_bps: fitted_yield * 10_000.0,
+        inflation_survey_pass_through: pass_through,
+    }
+}
+
 #[cfg(test)]
 mod orphanides_wei_macro_learning_tests {
     use super::*;
@@ -5426,5 +5519,49 @@ mod orphanides_wei_macro_learning_tests {
             assert!(ad_val.d[j].abs() > 1e-6);
             assert!((ad_val.d[j] - fd).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn test_chun_survey_monetary_policy_term_structure_ad_and_invariants() {
+        let spec = ChunSurveyMonetaryYieldSpec {
+            baseline_short_rate: 0.015,
+            survey_inflation_forecast: 0.024,
+            survey_output_gap_forecast: 0.006,
+            survey_fed_funds_forecast: 0.038,
+            taylor_inflation_weight: 1.50,
+            taylor_output_gap_weight: 0.50,
+            policy_smoothing_inertia: 0.72,
+            inflation_mean_reversion: 0.28,
+            output_gap_mean_reversion: 0.55,
+            policy_mean_reversion: 0.85,
+            inflation_risk_price: 1.85,
+            inflation_forecast_vol: 0.012,
+            maturity: 5.0,
+        };
+        let m = evaluate_chun_survey_monetary_policy_term_structure(&spec);
+        assert!(m.implied_taylor_target_rate > 0.04);
+        assert!(m.expectations_hypothesis_yield_bps > 150.0);
+        assert!(m.fitted_bond_yield_bps > m.expectations_hypothesis_yield_bps);
+        assert!(m.inflation_survey_pass_through > 0.0);
+
+        use ql_ad::Dual;
+        let spec_d = ChunSurveyMonetaryYieldSpec {
+            baseline_short_rate: Dual::<5>::variable(0.015, 0),
+            survey_inflation_forecast: Dual::<5>::variable(0.024, 1),
+            survey_output_gap_forecast: Dual::<5>::variable(0.006, 2),
+            survey_fed_funds_forecast: Dual::<5>::variable(0.038, 3),
+            taylor_inflation_weight: Dual::<5>::from_value(1.50),
+            taylor_output_gap_weight: Dual::<5>::from_value(0.50),
+            policy_smoothing_inertia: Dual::<5>::from_value(0.72),
+            inflation_mean_reversion: Dual::<5>::from_value(0.28),
+            output_gap_mean_reversion: Dual::<5>::from_value(0.55),
+            policy_mean_reversion: Dual::<5>::from_value(0.85),
+            inflation_risk_price: Dual::<5>::variable(1.85, 4),
+            inflation_forecast_vol: Dual::<5>::from_value(0.012),
+            maturity: Dual::<5>::from_value(5.0),
+        };
+        let md = evaluate_chun_survey_monetary_policy_term_structure(&spec_d);
+        assert!((md.fitted_bond_yield_bps.val - m.fitted_bond_yield_bps).abs() < 1e-12);
+        assert!(md.fitted_bond_yield_bps.d.iter().all(|v| v.abs() > 1e-6));
     }
 }

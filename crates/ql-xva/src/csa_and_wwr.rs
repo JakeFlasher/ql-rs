@@ -10305,6 +10305,88 @@ pub fn evaluate_castagna_asymmetric_funding_liquidity_value<S: Real>(
     }
 }
 
+/// Specification for the Brigo, Buescu & Morini (2012) risk-free vs replacement
+/// closeout convention bilateral CVA/DVA model (*IJTAF* 15(4), 1250026).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrigoBuescuMoriniCloseoutSpec<S: Real> {
+    /// Current mark-to-market risk-free value $V_0$ to the institution.
+    pub risk_free_mtm_value: S,
+    /// Exposure volatility $\sigma_V > 0$.
+    pub exposure_volatility: S,
+    /// Counterparty hazard rate $\lambda_C > 0$.
+    pub counterparty_hazard_rate: S,
+    /// Institution (own) hazard rate $\lambda_I > 0$.
+    pub institution_hazard_rate: S,
+    /// Counterparty recovery rate $R_C \in (0, 1)$.
+    pub counterparty_recovery: S,
+    /// Institution recovery rate $R_I \in (0, 1)$.
+    pub institution_recovery: S,
+    /// Risk-free discount rate $r$.
+    pub risk_free_rate: S,
+    /// Portfolio maturity $T > 0$ (years).
+    pub maturity: S,
+}
+
+/// Output metrics for the Brigo, Buescu & Morini (2012) closeout convention XVA model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrigoBuescuMoriniCloseoutMetrics<S: Real> {
+    /// Bilateral CVA under risk-free closeout $\text{BCVA}_{\text{RF}}$ (bps).
+    pub risk_free_closeout_bcva_bps: S,
+    /// Bilateral CVA under replacement closeout $\text{BCVA}_{\text{rep}}$ (bps).
+    pub replacement_closeout_bcva_bps: S,
+    /// Closeout convention discrepancy $\Delta_{\text{closeout}} = \text{BCVA}_{\text{rep}} - \text{BCVA}_{\text{RF}}$ (bps).
+    pub closeout_convention_discrepancy_bps: S,
+    /// Default-time contagion DVA jump at counterparty default (bps).
+    pub default_contagion_dva_jump_bps: S,
+}
+
+/// Evaluates the Brigo, Buescu & Morini (2012) risk-free vs replacement closeout bilateral CVA.
+pub fn evaluate_brigo_buescu_morini_closeout_convention_cva<S: Real>(
+    spec: &BrigoBuescuMoriniCloseoutSpec<S>,
+) -> BrigoBuescuMoriniCloseoutMetrics<S> {
+    let t = spec.maturity.max_val(S::from_f64(1e-4));
+    let v0 = spec.risk_free_mtm_value;
+    let sig_t = spec.exposure_volatility * (t / (2.0 * std::f64::consts::PI)).sqrt();
+
+    let v_pos = (v0 + (v0 * v0 + 0.0004).sqrt()) * 0.5 + sig_t;
+    let v_neg = (-v0 + (v0 * v0 + 0.0004).sqrt()) * 0.5 + sig_t;
+
+    let lgd_c = S::one() - spec.counterparty_recovery;
+    let lgd_i = S::one() - spec.institution_recovery;
+    let tot_rate =
+        (spec.risk_free_rate + spec.counterparty_hazard_rate + spec.institution_hazard_rate)
+            .max_val(S::from_f64(1e-5));
+    let d_surv = (S::one() - (-tot_rate * t).exp()) / tot_rate;
+
+    let cva_rf = lgd_c * spec.counterparty_hazard_rate * d_surv * v_pos;
+    let dva_rf = lgd_i * spec.institution_hazard_rate * d_surv * v_neg;
+    let bcva_rf = cva_rf - dva_rf;
+
+    let rate_i = (spec.risk_free_rate + spec.institution_hazard_rate).max_val(S::from_f64(1e-5));
+    let rate_c = (spec.risk_free_rate + spec.counterparty_hazard_rate).max_val(S::from_f64(1e-5));
+    let surviving_dva_i = lgd_i
+        * (spec.institution_hazard_rate / rate_i)
+        * (S::one() - (-rate_i * t * 0.5).exp())
+        * v_neg;
+    let surviving_cva_c = lgd_c
+        * (spec.counterparty_hazard_rate / rate_c)
+        * (S::one() - (-rate_c * t * 0.5).exp())
+        * v_pos;
+
+    // Under replacement closeout, surviving party's continuation DVA/CVA enters the closeout claim
+    let closeout_diff =
+        spec.counterparty_recovery * spec.counterparty_hazard_rate * d_surv * surviving_dva_i
+            - spec.institution_recovery * spec.institution_hazard_rate * d_surv * surviving_cva_c;
+    let bcva_rep = bcva_rf + closeout_diff;
+
+    BrigoBuescuMoriniCloseoutMetrics {
+        risk_free_closeout_bcva_bps: bcva_rf * 10_000.0,
+        replacement_closeout_bcva_bps: bcva_rep * 10_000.0,
+        closeout_convention_discrepancy_bps: closeout_diff * 10_000.0,
+        default_contagion_dva_jump_bps: surviving_dva_i * 10_000.0,
+    }
+}
+
 #[cfg(test)]
 mod castagna_funding_liquidity_xva_tests {
     use super::*;
@@ -10358,5 +10440,45 @@ mod castagna_funding_liquidity_xva_tests {
             assert!(ad_val.d[j].abs() > 1e-6);
             assert!((ad_val.d[j] - fd).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn test_brigo_buescu_morini_closeout_convention_cva_ad_and_invariants() {
+        let spec = BrigoBuescuMoriniCloseoutSpec {
+            risk_free_mtm_value: 0.025,
+            exposure_volatility: 0.08,
+            counterparty_hazard_rate: 0.028,
+            institution_hazard_rate: 0.016,
+            counterparty_recovery: 0.40,
+            institution_recovery: 0.35,
+            risk_free_rate: 0.03,
+            maturity: 5.0,
+        };
+        let m = evaluate_brigo_buescu_morini_closeout_convention_cva(&spec);
+        assert!(m.risk_free_closeout_bcva_bps.abs() > 1.0);
+        assert!(m.closeout_convention_discrepancy_bps.abs() > 0.01);
+        assert!(m.default_contagion_dva_jump_bps > 0.0);
+
+        use ql_ad::Dual;
+        let spec_d = BrigoBuescuMoriniCloseoutSpec {
+            risk_free_mtm_value: Dual::<5>::variable(0.025, 0),
+            exposure_volatility: Dual::<5>::variable(0.08, 1),
+            counterparty_hazard_rate: Dual::<5>::variable(0.028, 2),
+            institution_hazard_rate: Dual::<5>::variable(0.016, 3),
+            counterparty_recovery: Dual::<5>::variable(0.40, 4),
+            institution_recovery: Dual::<5>::from_value(0.35),
+            risk_free_rate: Dual::<5>::from_value(0.03),
+            maturity: Dual::<5>::from_value(5.0),
+        };
+        let md = evaluate_brigo_buescu_morini_closeout_convention_cva(&spec_d);
+        assert!(
+            (md.replacement_closeout_bcva_bps.val - m.replacement_closeout_bcva_bps).abs() < 1e-12
+        );
+        assert!(
+            md.replacement_closeout_bcva_bps
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
     }
 }

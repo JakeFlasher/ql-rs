@@ -7,7 +7,7 @@ fn benchmarks_verify_parity_and_optional_sota_speedups() {
     // parity paths during normal `cargo test`; timing gates are inherently
     // host-dependent and opt in through QL_RUN_TIMING_GATES=1.
     let rows = run_all_benchmark_suites_with_config(1, 3);
-    assert_eq!(rows.len(), 117);
+    assert_eq!(rows.len(), 118);
     for row in &rows {
         assert!(!row.id.is_empty());
         assert!(!row.description.is_empty());
@@ -748,5 +748,15 @@ fn suite117_workload_is_registered() {
         "117_schwarz_mind_the_gap_liquidity_credit_spread_chakraborty_yilmaz_adverse_selection_convertible_frey_backhaus_interacting_intensity_cdo_de_marco_hillairet_jacquier_atom_zero_smile_castagna_asymmetric_funding_liquidity_value_baker_financialization_commodity_futures_cenedese_della_corte_wang_dealer_leverage_cip_milevsky_salisbury_gmwb_withdrawal_guarantee_koijen_rodriguez_sbuelz_momentum_mean_reversion_allocation_parlour_queue_depth_limit_order_game_patton_imperfect_proxy_robust_volatility_loss_koijen_lustig_van_nieuwerburgh_bond_stock_cyclical_sdf"
     );
     let row = ql_benches::benchmark_schwarz_mind_the_gap_liquidity_credit_spread_chakraborty_yilmaz_adverse_selection_convertible_frey_backhaus_interacting_intensity_cdo_de_marco_hillairet_jacquier_atom_zero_smile_castagna_asymmetric_funding_liquidity_value_baker_financialization_commodity_futures_cenedese_della_corte_wang_dealer_leverage_cip_milevsky_salisbury_gmwb_withdrawal_guarantee_koijen_rodriguez_sbuelz_momentum_mean_reversion_allocation_parlour_queue_depth_limit_order_game_patton_imperfect_proxy_robust_volatility_loss_koijen_lustig_van_nieuwerburgh_bond_stock_cyclical_sdf(1);
+    assert!(row.parity_ok && row.max_abs_diff < 1e-3);
+}
+
+#[test]
+fn suite118_workload_is_registered() {
+    assert_eq!(
+        ql_benches::ALL_SUITES[117],
+        "118_chun_survey_monetary_policy_term_structure_sarkar_callable_bond_refunding_probability_siriwardane_dealer_capital_cds_spread_demeterfi_derman_kamal_zou_varswap_strike_grid_brigo_buescu_morini_closeout_convention_cva_shimko_convenience_yield_spread_option_lettau_maggiori_weber_downside_risk_fx_carry_kwok_wu_yu_external_barrier_option_pflug_romisch_wasserstein_robust_risk_huberman_stanzl_no_price_manipulation_impact_meddahi_eigenfunction_realized_volatility_noise_van_binsbergen_brandt_koijen_short_dividend_strip_sdf"
+    );
+    let row = ql_benches::benchmark_chun_survey_monetary_policy_term_structure_sarkar_callable_bond_refunding_probability_siriwardane_dealer_capital_cds_spread_demeterfi_derman_kamal_zou_varswap_strike_grid_brigo_buescu_morini_closeout_convention_cva_shimko_convenience_yield_spread_option_lettau_maggiori_weber_downside_risk_fx_carry_kwok_wu_yu_external_barrier_option_pflug_romisch_wasserstein_robust_risk_huberman_stanzl_no_price_manipulation_impact_meddahi_eigenfunction_realized_volatility_noise_van_binsbergen_brandt_koijen_short_dividend_strip_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }

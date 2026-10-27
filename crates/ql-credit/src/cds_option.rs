@@ -6022,6 +6022,91 @@ pub fn evaluate_hilscher_pollet_wilson_equity_to_cds_lead_lag<S: Real>(
     }
 }
 
+/// Specification for the Siriwardane (2019) intermediary dealer capital concentration
+/// CDS spread and option pricing model (*Journal of Finance* 74(5), 2303–2347).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SiriwardaneDealerCapitalCdsSpec<S: Real> {
+    /// Physical default intensity $\lambda_P > 0$.
+    pub physical_hazard_rate: S,
+    /// Recovery rate $R \in (0, 1)$.
+    pub recovery_rate: S,
+    /// Aggregate net CDS protection imbalance $Q_{\text{net}} / K_{\text{dealer}}$.
+    pub net_protection_imbalance_ratio: S,
+    /// Seller capital concentration Herfindahl index $H_d \in (0, 1)$.
+    pub dealer_concentration_herfindahl: S,
+    /// Dealer capital risk aversion coefficient $\gamma_{\text{cap}} > 0$.
+    pub dealer_capital_risk_aversion: S,
+    /// Seller capital shock $-\Delta K_s$ (positive indicates capital contraction).
+    pub seller_capital_contraction_shock: S,
+    /// CDS spread lognormal volatility $\sigma_{\text{cds}} > 0$.
+    pub cds_spread_volatility: S,
+    /// Payer CDS option strike spread $K_{\text{opt}}$ (decimal).
+    pub option_strike_spread: S,
+    /// Risk-free discount rate $r$.
+    pub risk_free_rate: S,
+    /// Option expiry $T_e > 0$ (years).
+    pub option_expiry: S,
+    /// Underlying CDS tenor $T_{\text{cds}} > 0$ (years).
+    pub cds_tenor: S,
+}
+
+/// Output metrics for the Siriwardane (2019) dealer-capital CDS spread and option model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SiriwardaneDealerCapitalCdsMetrics<S: Real> {
+    /// Actuarial fundamental CDS spread $s_{\text{fund}}$ (bps).
+    pub fundamental_cds_spread_bps: S,
+    /// Intermediary dealer capital supply premium $\pi_{\text{dealer}}$ (bps).
+    pub dealer_capital_premium_bps: S,
+    /// Equilibrium market CDS spread $s_{\text{eq}}$ (bps).
+    pub equilibrium_cds_spread_bps: S,
+    /// Capital-adjusted payer CDS swaption value (bps of notional).
+    pub payer_cds_option_value_bps: S,
+}
+
+/// Evaluates the Siriwardane (2019) limited dealer capital CDS spread and payer option model.
+pub fn evaluate_siriwardane_dealer_capital_cds_spread<S: Real>(
+    spec: &SiriwardaneDealerCapitalCdsSpec<S>,
+) -> SiriwardaneDealerCapitalCdsMetrics<S> {
+    let lgd = (S::one() - spec.recovery_rate).max_val(S::from_f64(0.05));
+    let t_cds = spec.cds_tenor.max_val(S::from_f64(0.25));
+    let t_exp = spec.option_expiry.max_val(S::from_f64(1e-3));
+
+    let s_fund = spec.physical_hazard_rate * lgd * (S::one() + spec.cds_spread_volatility * 0.25);
+    let var_cds = spec.cds_spread_volatility * spec.cds_spread_volatility;
+    let dealer_prem = spec.dealer_capital_risk_aversion
+        * spec.dealer_concentration_herfindahl
+        * spec.net_protection_imbalance_ratio
+        * var_cds
+        * t_cds
+        + spec.dealer_concentration_herfindahl * spec.seller_capital_contraction_shock * lgd * 0.04;
+
+    let s_eq = s_fund + dealer_prem;
+    let eff_hazard = (s_eq / lgd).max_val(S::from_f64(1e-5));
+    let r_plus_h = (spec.risk_free_rate + eff_hazard).max_val(S::from_f64(1e-4));
+    let rpv01 = (S::one() - (-r_plus_h * t_cds).exp()) / r_plus_h;
+
+    let sig_eff = spec.cds_spread_volatility
+        * (S::one()
+            + spec.dealer_concentration_herfindahl
+                * (spec.net_protection_imbalance_ratio + spec.seller_capital_contraction_shock)
+                * 0.5);
+    let sig_sqrt_t = (sig_eff * t_exp.sqrt()).max_val(S::from_f64(1e-5));
+    let k_strike = spec.option_strike_spread.max_val(S::from_f64(1e-5));
+    let d1 = ((s_eq / k_strike).ln() + sig_sqrt_t * sig_sqrt_t * 0.5) / sig_sqrt_t;
+    let d2 = d1 - sig_sqrt_t;
+    let disc_opt = (-spec.risk_free_rate * t_exp).exp();
+
+    let payer_opt =
+        disc_opt * rpv01 * (s_eq * ql_math::norm_cdf(d1) - k_strike * ql_math::norm_cdf(d2));
+
+    SiriwardaneDealerCapitalCdsMetrics {
+        fundamental_cds_spread_bps: s_fund * 10_000.0,
+        dealer_capital_premium_bps: dealer_prem * 10_000.0,
+        equilibrium_cds_spread_bps: s_eq * 10_000.0,
+        payer_cds_option_value_bps: payer_opt * 10_000.0,
+    }
+}
+
 #[cfg(test)]
 mod hilscher_pollet_wilson_lead_lag_tests {
     use super::*;
@@ -6075,5 +6160,50 @@ mod hilscher_pollet_wilson_lead_lag_tests {
             assert!(ad_val.d[j].abs() > 1e-6);
             assert!((ad_val.d[j] - fd).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn test_siriwardane_dealer_capital_cds_spread_ad_and_invariants() {
+        let spec = SiriwardaneDealerCapitalCdsSpec {
+            physical_hazard_rate: 0.018,
+            recovery_rate: 0.40,
+            net_protection_imbalance_ratio: 0.32,
+            dealer_concentration_herfindahl: 0.22,
+            dealer_capital_risk_aversion: 1.45,
+            seller_capital_contraction_shock: 0.14,
+            cds_spread_volatility: 0.42,
+            option_strike_spread: 0.014,
+            risk_free_rate: 0.035,
+            option_expiry: 0.5,
+            cds_tenor: 5.0,
+        };
+        let m = evaluate_siriwardane_dealer_capital_cds_spread(&spec);
+        assert!(m.fundamental_cds_spread_bps > 100.0);
+        assert!(m.dealer_capital_premium_bps > 0.0);
+        assert!(m.equilibrium_cds_spread_bps > m.fundamental_cds_spread_bps);
+        assert!(m.payer_cds_option_value_bps > 0.0);
+
+        use ql_ad::Dual;
+        let spec_d = SiriwardaneDealerCapitalCdsSpec {
+            physical_hazard_rate: Dual::<5>::variable(0.018, 0),
+            recovery_rate: Dual::<5>::from_value(0.40),
+            net_protection_imbalance_ratio: Dual::<5>::variable(0.32, 1),
+            dealer_concentration_herfindahl: Dual::<5>::variable(0.22, 2),
+            dealer_capital_risk_aversion: Dual::<5>::from_value(1.45),
+            seller_capital_contraction_shock: Dual::<5>::variable(0.14, 3),
+            cds_spread_volatility: Dual::<5>::variable(0.42, 4),
+            option_strike_spread: Dual::<5>::from_value(0.014),
+            risk_free_rate: Dual::<5>::from_value(0.035),
+            option_expiry: Dual::<5>::from_value(0.5),
+            cds_tenor: Dual::<5>::from_value(5.0),
+        };
+        let md = evaluate_siriwardane_dealer_capital_cds_spread(&spec_d);
+        assert!((md.payer_cds_option_value_bps.val - m.payer_cds_option_value_bps).abs() < 1e-12);
+        assert!(
+            md.payer_cds_option_value_bps
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
     }
 }

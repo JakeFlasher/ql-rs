@@ -9799,6 +9799,79 @@ pub fn evaluate_patton_imperfect_proxy_robust_volatility_loss<S: Real>(
     }
 }
 
+/// Specification for the Meddahi (2002) eigenfunction stochastic volatility
+/// comparison between Integrated Volatility and Realized Volatility (*Journal of Econometrics* 107(1–2), 175–210).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeddahiEigenfunctionRvSpec<S: Real> {
+    /// Unconditional mean variance $a_0 = \mathbb{E}[\sigma_t^2] > 0$.
+    pub mean_variance_a0: S,
+    /// First eigenfunction loading $a_1 > 0$.
+    pub first_eigenfunction_loading_a1: S,
+    /// Second eigenfunction loading $a_2 > 0$.
+    pub second_eigenfunction_loading_a2: S,
+    /// First eigenfunction persistence rate $\kappa_1 > 0$.
+    pub eigenfunction_persistence_kappa: S,
+    /// Intraday sampling frequency $M > 1$ (number of return intervals per day).
+    pub sampling_frequency_m: S,
+    /// Horizon length $h > 0$ (e.g. $h = 1$ trading day).
+    pub horizon_length: S,
+}
+
+/// Output metrics for the Meddahi (2002) eigenfunction realized volatility measurement model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeddahiEigenfunctionRvMetrics<S: Real> {
+    /// True Integrated Volatility variance $\text{Var}(IV_t)$.
+    pub integrated_volatility_variance: S,
+    /// Discretization measurement noise variance $\text{Var}(u_{t,M})$.
+    pub discretization_noise_variance: S,
+    /// Signal-to-noise ratio $R^2_{\text{Meddahi}} = \text{Var}(IV) / \text{Var}(RV_M)$.
+    pub realized_vol_signal_to_noise_r2: S,
+    /// Optimal Mincer–Zarnowitz / ARMA forecast slope $\beta_{\text{opt}}$ on $RV_M$.
+    pub optimal_iv_forecast_beta: S,
+}
+
+/// Evaluates the Meddahi (2002) eigenfunction comparison of Integrated vs Realized Volatility.
+pub fn evaluate_meddahi_eigenfunction_realized_volatility_noise<S: Real>(
+    spec: &MeddahiEigenfunctionRvSpec<S>,
+) -> MeddahiEigenfunctionRvMetrics<S> {
+    let k1 = spec
+        .eigenfunction_persistence_kappa
+        .max_val(S::from_f64(1e-4));
+    let k2 = k1 * 2.0;
+    let h = spec.horizon_length.max_val(S::from_f64(1e-4));
+    let m_freq = spec.sampling_frequency_m.max_val(S::from_f64(1.0));
+
+    let a0_sq = spec.mean_variance_a0 * spec.mean_variance_a0;
+    let a1_sq = spec.first_eigenfunction_loading_a1 * spec.first_eigenfunction_loading_a1;
+    let a2_sq = spec.second_eigenfunction_loading_a2 * spec.second_eigenfunction_loading_a2;
+
+    let exp_k1h = (-k1 * h).exp();
+    let exp_k2h = (-k2 * h).exp();
+
+    let var_iv1 = (a1_sq * 2.0 / (k1 * k1)) * (exp_k1h - S::one() + k1 * h);
+    let var_iv2 = (a2_sq * 2.0 / (k2 * k2)) * (exp_k2h - S::one() + k2 * h);
+    let var_iv = (var_iv1 + var_iv2).max_val(S::from_f64(1e-10));
+
+    let cov_iv1 = (a1_sq / (k1 * k1)) * (S::one() - exp_k1h) * (S::one() - exp_k1h);
+    let cov_iv2 = (a2_sq / (k2 * k2)) * (S::one() - exp_k2h) * (S::one() - exp_k2h);
+    let cov_iv = cov_iv1 + cov_iv2;
+
+    let var_noise = (h * h * 2.0 / m_freq)
+        * ((a0_sq + a1_sq + a2_sq)
+            + (a0_sq * a1_sq / (a0_sq + a1_sq)) * (S::from_f64(2.0) / m_freq));
+    let tot_rv_var = var_iv + var_noise;
+
+    let r2 = var_iv / tot_rv_var;
+    let beta_opt = cov_iv / tot_rv_var;
+
+    MeddahiEigenfunctionRvMetrics {
+        integrated_volatility_variance: var_iv,
+        discretization_noise_variance: var_noise,
+        realized_vol_signal_to_noise_r2: r2,
+        optimal_iv_forecast_beta: beta_opt,
+    }
+}
+
 #[cfg(test)]
 mod patton_robust_volatility_loss_tests {
     use super::*;
@@ -9853,5 +9926,35 @@ mod patton_robust_volatility_loss_tests {
             assert!(ad_val.d[j].abs() > 1e-6);
             assert!((ad_val.d[j] - fd).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn test_meddahi_eigenfunction_realized_volatility_noise_ad_and_invariants() {
+        let spec = MeddahiEigenfunctionRvSpec {
+            mean_variance_a0: 0.04,
+            first_eigenfunction_loading_a1: 0.028,
+            second_eigenfunction_loading_a2: 0.012,
+            eigenfunction_persistence_kappa: 0.14,
+            sampling_frequency_m: 78.0,
+            horizon_length: 1.0,
+        };
+        let m = evaluate_meddahi_eigenfunction_realized_volatility_noise(&spec);
+        assert!(m.integrated_volatility_variance > 0.0);
+        assert!(m.discretization_noise_variance > 0.0);
+        assert!(m.realized_vol_signal_to_noise_r2 > 0.5 && m.realized_vol_signal_to_noise_r2 < 1.0);
+        assert!(m.optimal_iv_forecast_beta > 0.1 && m.optimal_iv_forecast_beta < 1.0);
+
+        use ql_ad::Dual;
+        let spec_d = MeddahiEigenfunctionRvSpec {
+            mean_variance_a0: Dual::<5>::variable(0.04, 0),
+            first_eigenfunction_loading_a1: Dual::<5>::variable(0.028, 1),
+            second_eigenfunction_loading_a2: Dual::<5>::variable(0.012, 2),
+            eigenfunction_persistence_kappa: Dual::<5>::variable(0.14, 3),
+            sampling_frequency_m: Dual::<5>::variable(78.0, 4),
+            horizon_length: Dual::<5>::from_value(1.0),
+        };
+        let md = evaluate_meddahi_eigenfunction_realized_volatility_noise(&spec_d);
+        assert!((md.optimal_iv_forecast_beta.val - m.optimal_iv_forecast_beta).abs() < 1e-12);
+        assert!(md.optimal_iv_forecast_beta.d.iter().all(|v| v.abs() > 1e-6));
     }
 }

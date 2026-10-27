@@ -12,7 +12,7 @@ use ql_benches::{
 #[test]
 fn suite33_suite33_and_invariants() {
     let rows = with_config_override(1, 3, || run_all_benchmarks(1));
-    assert_eq!(rows.len(), 117);
+    assert_eq!(rows.len(), 118);
     let row = with_config_override(1, 3, || {
         benchmark_monotone_convex_clark_saccr_rvol_cartea_paleologo_aad(1)
     });
@@ -148,7 +148,7 @@ fn suite45_suite45_and_invariants() {
     for y in ql_benches::suite45_workloads(x) {
         assert!(y.d.iter().map(|v| v.abs()).sum::<f64>() > 1e-9);
     }
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_rebonato_cms_lm_all_engines(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-4);
 }
@@ -165,7 +165,7 @@ fn suite46_suite46_and_invariants() {
     for y in ql_benches::suite46_workloads(x) {
         assert!(y.d.iter().map(|v| v.abs()).sum::<f64>() > 1e-9);
     }
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_tuckman_repo_bk_fva_decs_mbs_io_po_kyle_pin_gp_aim_gjr_dcc_lppl_spectral_brinson_carino_prelec_path_sig(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-4);
 }
@@ -182,7 +182,7 @@ fn suite47_suite47_and_invariants() {
     for y in ql_benches::suite47_workloads(x) {
         assert!(y.d.iter().map(|v| v.abs()).sum::<f64>() > 1e-9);
     }
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row =
         ql_benches::benchmark_hagan_west_ctd_afv_kth_sacva_gs_kirk_fx_vv_napoleon_tc_meucci_krr_eva(
             1,
@@ -202,7 +202,7 @@ fn suite48_suite48_and_invariants() {
     for y in ql_benches::suite48_workloads(x) {
         assert!(y.d.iter().map(|v| v.abs()).sum::<f64>() > 1e-9);
     }
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_brigo_csa_ctd_fabozzi_callable_oas_lando_jlt_migration_gatheral_corridor_varswap_glasserman_lsm_rogers_dual_cartea_lob_mm_lo_mackinlay_vr_lopez_dsr_purged_cv_roncalli_spinu_erc_ilmanen_vmc_penman_reoi_mccall_bellman(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-4);
 }
@@ -219,7 +219,7 @@ fn suite49_suite49_and_invariants() {
     for y in ql_benches::suite49_workloads(x) {
         assert!(y.d.iter().map(|v| v.abs()).sum::<f64>() > 1e-9);
     }
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_brigo_nss_krd_tuckman_tips_floor_schonbucher_rmv_rt_rfv_gatheral_sticky_lv_gregory_simm_ccp_mva_schwartz_smith_kalman_wystup_fx_dnt_bouzoubaa_timer_meucci_bl_woodbury_gueant_ac_sinh_zou_elastic_net_nk_ree(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-4);
 }
@@ -236,7 +236,7 @@ fn suite50_suite50_and_invariants() {
     for y in ql_benches::suite50_workloads(x) {
         assert!(y.d.iter().map(|v| v.abs()).sum::<f64>() > 1e-9);
     }
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_hagan_west_tension_duffie_lando_pac_cmo_fama_macbeth_shanken_gatheral_asvi_bgk_discrete_barrier_bouchaud_cross_impact_karnosky_singer_merton_jump_campbell_viceira_ohlson_lid_griewank_revolve(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-4);
 }
@@ -253,7 +253,7 @@ fn suite51_suite51_and_invariants() {
     for y in ql_benches::suite51_workloads(x) {
         assert!(y.d.iter().map(|v| v.abs()).sum::<f64>() > 1e-9);
     }
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_brigo_xccy_mtm_fabozzi_spec_pool_io_po_lando_marshall_olkin_gatheral_vix_vvix_gregory_wwr_cva_geman_gibson_schwartz_clark_fx_fva_rubinstein_chooser_grinold_flam_tc_meucci_es_euler_james_stein_sure_campbell_cochrane_habit(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-4);
 }
@@ -302,7 +302,7 @@ fn suite52_suite52_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_brigo_ois_fallback_fabozzi_collared_frn_schonbucher_cds_swaption_fep_bergomi_2f_skew_gregory_sa_ccr_ead_eydeland_spark_spread_wystup_prdc_geske_compound_qian_alpha_decay_roncalli_enb_johansen_vecm_bansal_yaron_lrr(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-4);
 }
@@ -351,7 +351,7 @@ fn suite53_suite53_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_andersen_cms_replication_tuckman_special_repo_okane_cds_upfront_gatheral_ssr_tanaka_gregory_saccr_kva_eydeland_crack_spread_wystup_prdc_cap_haug_eso_dilution_qian_spinu_erc_rockafellar_cvar_htf_pls_krylov_piazzesi_fomc(1);
     // Timing ratios are host-dependent; the numerical parity gate is the
     // deterministic invariant checked by this test.
@@ -402,7 +402,7 @@ fn suite54_suite54_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_darbyshire_step_ois_turn_despiegeleer_cb_soft_call_okane_cds_index_skew_gatheral_varswap_truncation_gregory_fva_overlap_geman_working_storage_wystup_malz_fx_fly_goldman_sosin_lookback_ledoit_wolf_shrinkage_almgren_chriss_cara_tsay_estar_acm_cp(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-4);
 }
@@ -451,7 +451,7 @@ fn suite55_suite55_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_henrard_tenor_basis_fabozzi_msr_recapture_okane_cdo_base_corr_gatheral_fwd_start_smile_gregory_pykhtin_csa_mta_eydeland_gas_swing_wystup_fx_kiko_stulz_rainbow_jagannathan_ma_obizhaeva_wang_newey_west_hac_gabaix_disaster(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-4);
 }
@@ -500,7 +500,7 @@ fn suite56_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_brigo_diff_swap_quanto_fabozzi_callable_muni_ytw_bielecki_step_up_bond_bkm_moment_strip_gregory_break_clause_cva_bessembinder_power_skew_wystup_fx_fader_longstaff_extendible_kan_zhou_3fund_sharpe_rbsa_diebold_mariano_hln_laubach_williams_rstar(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-4);
 }
@@ -549,7 +549,7 @@ fn suite57_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_andersen_sofr_futures_fra_hayre_mbs_scurve_pedersen_cdx_fep_gatheral_dupire_total_var_gregory_simm_mva_routledge_stockout_baba_cip_basis_carr_chou_symmetry_pastor_stambaugh_treynor_black_engle_granger_ecm_epstein_zin_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -598,7 +598,7 @@ fn suite58_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_litterman_scheinkman_pca_fly_tf_split_cb_hull_white_double_t_cdo_roger_lee_moment_wings_brigo_capponi_cds_contagion_schwartz_ou_futures_wystup_dcd_yield_passport_option_grs_factor_ftest_bouchaud_sqrt_impact_bns_bipower_har_cj_lettau_ludvigson_cay(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -647,7 +647,7 @@ fn suite59_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_piterbarg_collateral_option_tuckman_rolldown_merton_kmv_dd_hagan_bartlett_sabr_pykhtin_mpor_spike_deng_locational_ftr_wystup_digital_overhedge_conze_fixed_lookback_tasche_hot_spots_es_frazzini_bab_pesaran_timmermann_lucas_mehra_prescott(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -696,7 +696,7 @@ fn suite60_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_gsw_svensson_curve_fabozzi_mbs_esf_vasicek_gordy_irb_ga_carr_wu_vol_drift_gregory_marginal_cva_working_brennan_storage_wystup_forward_extra_rubinstein_exchange_opt_hlz_factor_fdr_holden_subrahmanyam_kyle_bollerslev_garch_kurtosis_campbell_shiller_cape(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -745,7 +745,7 @@ fn suite61_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_kim_wright_shadow_rate_brennan_schwartz_cb_duffie_singleton_rmv_fukasawa_gamma_swap_burgard_kjaer_fva_carmona_durrleman_spark_wystup_fx_tarf_bgk_discrete_lookback_novy_marx_ff5_acerbi_spectral_es_corsi_har_rv_bll_news_noise(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -794,7 +794,7 @@ fn suite62_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_jps_unspanned_macro_kalotay_refunding_hull_white_ntd_derman_sticky_regimes_hull_white_wwr_cva_gibson_schwartz_samuelson_reiner_quanto_fx_turnbull_wakeman_asian_amp_value_momentum_garleanu_pedersen_aim_bai_ng_icp2_bgg_accelerator(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -843,7 +843,7 @@ fn suite63_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_lyashenko_fmm_caplet_tuckman_cpi_seasonality_brigo_alfonsi_cir_cds_fouque_multiscale_sv_gregory_bilateral_ftd_eydeland_vpp_heat_rate_wystup_fx_corridor_rubinstein_reiner_barrier_lns_gls_r2_bellini_expectile_bns_quarticity_kiyotaki_moore_cycle(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -892,7 +892,7 @@ fn suite64_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_jsz_canonical_gdtsm_tsiveriotis_fernandes_cb_laurent_gregory_cdo_broadie_jain_varswap_albanese_sa_ccr_kva_rss_equilibrium_storage_du_tepper_verdelhan_cip_wilmott_cliquet_bsv_parametric_portfolio_ahmadi_javid_evar_engle_kroner_bekk_gabaix_disaster(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -941,7 +941,7 @@ fn suite65_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_bianchetti_two_curve_quanto_bdt_callable_bond_schonbucher_cds_swaption_bates_svj_smile_brigo_pallavicini_ccp_xva_dmt_cointegrated_crack_piterbarg_prdc_tarn_bgk_discrete_barrier_connor_korajczyk_apt_afs_transient_impact_hamilton_markov_switching_bansal_yaron_lrr(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -990,7 +990,7 @@ fn suite66_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_andersen_piterbarg_cms_spread_fabozzi_z_bond_cmo_duffie_garleanu_affine_cdo_carr_lee_vol_swap_green_leverage_ratio_kva_cortazar_schwartz_3f_oil_fujii_collateralized_xccs_pechtl_haug_time_switch_boudt_cornish_fisher_mvar_rockafellar_quadrangle_hasbrouck_info_share_he_krishnamurthy_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -1039,7 +1039,7 @@ fn suite67_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_piterbarg_ctd_collateral_tuckman_make_whole_bond_brigo_morini_cmcds_hagan_shifted_sabr_green_kenyon_tva_eydeland_interconnector_spread_wystup_clark_fx_strangle_kunitomo_ikeda_curved_barrier_clmx_variance_decomp_kyle_multi_period_lambda_hansen_lunde_overnight_rv_goldstein_pauzner_bank_run(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -1088,7 +1088,7 @@ fn suite68_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_mercurio_fva_multi_curve_swap_ingersoll_contingent_call_cb_hull_white_implied_copula_cdo_gatheral_jacquier_svi_jw_burgard_kjaer_semi_replication_xva_benth_seasonal_hdd_cdd_swap_baba_packer_fx_swap_dollar_basis_conze_viswanathan_lookback_he_litterman_bl_posterior_ghs_importance_sampling_cvar_engle_granger_johansen_vecm_gabaix_rare_disasters_resilience(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -1137,7 +1137,7 @@ fn suite69_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_ametrano_bianchetti_tenor_basis_fabozzi_hayre_io_po_strip_hull_brigo_wwr_cds_bossens_vanna_volga_barrier_gregory_simm_mva_carmona_clean_dark_spread_reiner_haug_quanto_call_hart_ross_soft_barrier_pastor_stambaugh_alpha_shrinkage_obizhaeva_wang_impulse_lob_diebold_mariano_west_hln_piazzesi_schneider_nominal_tp(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -1186,7 +1186,7 @@ fn suite70_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_smith_wilson_ufr_kalotay_williams_fabozzi_callable_schonbucher_clayton_cdo_buehler_variance_curve_pykhtin_rosen_marginal_cva_hilliard_reis_jump_futures_gabaix_maggiori_fx_carry_cheuk_vorst_shout_option_grossman_zhou_drawdown_kelly_gls_tasche_cornish_fisher_raroc_andrews_ploberger_wald_break_jermann_quadrini_financial_shock(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -1235,7 +1235,7 @@ fn suite71_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_mcculloch_tax_curve_andersen_buffum_cb_okane_recovery_lock_cds_derman_kani_implied_tree_kenyon_green_csa_lva_boogert_de_jong_gas_ratchet_garman_kohlhagen_baw_fx_hui_haug_binary_barrier_kan_robotti_hj_distance_cartea_jaimungal_order_flow_ait_sahalia_jacod_jump_test_wachter_disaster_volatility(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -1284,7 +1284,7 @@ fn suite72_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_hagan_west_monotone_convex_fabozzi_effective_duration_oas_frye_altman_downturn_lgd_gatheral_jacquier_svi_arbitrage_gregory_brigo_ftd_bilateral_cva_brennan_schwartz_mine_hysteresis_wystup_fx_fader_broadie_detemple_capped_call_meucci_entropy_pooling_cont_deguest_scandolo_robust_risk_pesaran_shin_smith_ardl_christiano_eichenbaum_evans_nk(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -1333,7 +1333,7 @@ fn suite73_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_mercurio_russo_ibor_ois_basis_jarrow_yildirim_yoy_inflation_duffie_lando_hybrid_cds_bayer_friz_gatheral_rough_skew_andersen_pykhtin_sokol_mpor_bjerksund_stensland_321_crack_carr_chou_symmetry_barrier_chesney_jeanblanc_yor_parisian_demiguel_brodie_norm_shrinkage_gueant_lehalle_tapia_mm_hansen_white_spa_test_brunnermeier_sannikov_paradox(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -1382,7 +1382,7 @@ fn suite74_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_filipovic_larsson_trolle_linear_rational_duffie_krishnamurthy_special_repo_duffie_saita_wang_stochastic_default_carr_madan_neuberger_log_contract_hull_white_burgard_kjaer_fva_windfall_casassus_collin_dufresne_convenience_yield_lustig_roussanov_verdelhan_fx_carry_carr_lee_corridor_varswap_garlappi_uppal_wang_multi_prior_mcneil_frey_evt_garch_patton_sjc_copula_pastor_veronesi_political_uncertainty(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -1431,7 +1431,7 @@ fn suite75_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_lyashenko_mercurio_rfr_in_arrears_pennacchi_sundaresan_coco_at1_pedersen_brigo_cds_index_fep_broadie_jain_sepp_svj_volswap_brigo_capponi_pallavicini_contagion_wwr_routledge_seppi_spatt_storage_piterbarg_prdc_hybrid_broadie_glasserman_kou_discrete_barrier_brandt_santa_clara_valkanov_ppp_gatheral_schied_slynko_transient_impact_corsi_bpq_harq_lettau_ludvigson_cay(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -1480,7 +1480,7 @@ fn suite76_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_cieslak_povala_trend_inflation_cycle_gabaix_krishnamurthy_vigneron_mbs_oas_errais_giesecke_goldberg_hawkes_credit_martin_bondarenko_svix_lower_bound_crepey_bichuch_capponi_xva_bsde_trolle_schwartz_usv_commodity_ivashina_scharfstein_stein_cip_wilmott_windcliff_cliquet_skew_ledoit_wolf_nonlinear_shrinkage_adrian_brunnermeier_delta_covar_bollerslev_tauchen_zhou_vrp_campbell_vuolteenaho_bad_good_beta(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -1529,7 +1529,7 @@ fn suite77_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_bianchetti_mercurio_multi_curve_fra_quanto_acharya_amihud_bharath_liquidity_stress_brigo_alfonsi_correlated_cir_cds_fukasawa_asymptotic_skew_varswap_andersen_duffie_song_debt_overhang_fva_pirrong_structural_inventory_spread_lipton_castagna_fx_dnt_vanna_volga_linetsky_step_barrier_koijen_yogo_demand_system_kyle_obizhaeva_invariance_gu_kelly_xiu_oos_r2_drechsler_savov_schnabl_deposit_channel(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -1578,7 +1578,7 @@ fn suite78_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_hanson_stein_greenwood_vayanos_duration_supply_fleckenstein_longstaff_lustig_tips_puzzle_collin_dufresne_goldstein_yang_super_senior_cdo_todorov_option_spot_volatility_albanese_caenazzo_crepey_bilateral_kva_acharya_lochstoer_ramadorai_hedging_pressure_brunnermeier_nagel_pedersen_fx_crash_broadie_yamamoto_fgt_asian_kelly_pruitt_su_ipca_brownlees_engle_srisk_andersen_bollerslev_diebold_labys_arfima_farhi_gabaix_disaster_fx(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -1627,7 +1627,7 @@ fn suite79_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_klingler_syrstad_sofr_repo_spike_longstaff_mithal_neis_cds_bond_basis_pan_singleton_sovereign_cds_medvedev_scaillet_short_maturity_smile_duffie_zhu_ccp_netting_gorton_hayashi_rouwenhorst_inventory_basis_della_corte_ramadorai_sarno_fx_vrp_pelsser_laplace_double_barrier_moreira_muir_volatility_managed_budish_cramton_shim_fba_ait_sahalia_mykland_zhang_tsrv_gertler_karadi_credit_policy(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -1676,7 +1676,7 @@ fn suite80_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_bauer_rudebusch_qe_signaling_boyarchenko_fuster_lucca_mbs_oas_azizpour_giesecke_schwenkler_default_clustering_bollerslev_todorov_jump_fear_ghamami_glasserman_clearing_mva_szymanowska_de_roon_nijman_commodity_premia_menkhoff_sarno_schmeling_schrimpf_fx_vol_milevsky_posner_reciprocal_gamma_asian_kozak_nagel_santosh_sdf_shrinkage_acharya_pedersen_philippon_richardson_ses_bnhls_realized_kernel_brunnermeier_pedersen_margin_spiral(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -1725,7 +1725,7 @@ fn suite81_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_gurkaynak_sack_swanson_fomc_path_bao_pan_wang_bond_illiquidity_collin_dufresne_goldstein_martin_credit_determinants_andersen_fusari_todorov_left_tail_capponi_cheng_ccp_margin_kang_rouwenhorst_tang_two_premiums_lustig_roussanov_verdelhan_dollar_carry_geman_yor_bessel_asian_tu_zhou_markowitz_talmud_biais_foucault_moinas_fast_trading_christensen_oomen_podolskij_uhf_jumps_gabaix_granular_residual(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -1774,7 +1774,7 @@ fn suite82_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_nakamura_steinsson_fomc_info_dick_nielsen_feldhutter_lando_illiquidity_berndt_duffie_credit_premia_christoffersen_heston_jacobs_variance_kernel_brigo_francischello_pallavicini_closeout_xva_boons_prado_basis_momentum_colacito_croce_gavazzoni_ready_recursive_fx_fusai_meucci_erlang_asian_freyberger_neuhierl_weber_characteristics_kelly_jiang_tail_risk_jacod_li_mykland_podolskij_vetter_preaveraging_adrian_etula_muir_broker_dealer_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -1823,7 +1823,7 @@ fn suite83_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_wright_inflation_uncertainty_damico_fan_kitsul_tips_liquidity_culp_nozawa_veronesi_pseudo_firm_bollerslev_todorov_xu_tail_predictability_piterbarg_lou_multicurrency_csa_ctd_basak_pavlova_commodity_financialization_mueller_tahbaz_salehi_vedolin_fomc_fx_kou_wang_jump_first_passage_barrier_ao_li_zheng_maxser_portfolio_menkveld_multi_venue_hft_patton_sheppard_realized_semivariance_bksy_macro_volatility_lrr(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -1872,7 +1872,7 @@ fn suite84_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_duffie_singleton_swap_spread_chen_lesmond_wei_lot_illiquidity_giesecke_longstaff_schaefer_strebulaev_default_regime_drechsler_yaron_uncertainty_jump_vrp_glasserman_yang_entropy_wwr_cva_hamilton_wu_affine_commodity_premia_hassan_country_size_currency_safety_linetsky_whittaker_spectral_asian_barillas_shanken_factor_squared_sharpe_giglio_kelly_pruitt_systemic_pqr_mancini_threshold_realized_variance_constantinides_duffie_heterogeneous_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -1921,7 +1921,7 @@ fn suite85_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_bikbov_chernov_macro_yield_krishnamurthy_vissing_jorgensen_treasury_convenience_bhamra_kuehn_strebulaev_credit_equity_pan_implicit_jump_fear_vrp_bo_capponi_contagion_bilateral_cva_singleton_commodity_investor_flows_verdelhan_habit_fx_premium_davydov_linetsky_cev_barrier_demiguel_garlappi_uppal_naive_diversification_engle_manganelli_asymmetric_caviar_barndorff_nielsen_multipower_variation_clt_kogan_papanikolaou_ist_shock_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -1970,7 +1970,7 @@ fn suite86_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_ang_piazzesi_macro_var_he_kelly_manela_intermediary_bond_hackbarth_miao_morellec_regime_credit_bates_two_factor_crash_skew_cont_minca_cds_network_xva_henderson_pearson_wang_cln_hedging_maggiori_financial_fragility_fx_kou_petrella_laplace_lookback_britten_jones_tangency_ols_back_baruch_glosten_kyle_andersen_dobrev_schaumburg_medrv_barro_rietz_rare_disaster_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -2019,7 +2019,7 @@ fn suite87_and_invariants() {
         }
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_ludvigson_ng_macro_pca_bond_gurkaynak_sack_wright_tips_breakeven_eom_helwege_huang_structural_spread_bakshi_cao_chen_svj_rate_smile_crepey_sabbagh_song_capital_xva_gorton_rouwenhorst_commodity_rebalancing_burnside_eichenbaum_rebelo_peso_carry_baldi_caramellino_iabichino_ld_barrier_jorion_bayes_stein_shrinkage_artzner_delbaen_kusuoka_coherent_risk_corsi_pirino_reno_threshold_bipower_har_gomes_kogan_zhang_production_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -2106,7 +2106,7 @@ fn suite89_and_invariants() {
         assert!((grad.gradient(xt[k]) - y_dual.d[k]).abs() < 1e-9);
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_froot_survey_expectations_hypothesis_deng_quigley_van_order_mbs_hazard_ericsson_jacobs_oviedo_cds_determinants_bondarenko_price_weighted_variance_acemoglu_ozdaglar_tahbaz_salehi_network_xva_hong_yogo_commodity_open_interest_ready_roussanov_ward_commodity_fx_fusai_abrahams_sgarra_wiener_hopf_barrier_maccheroni_marinacci_ruffino_ambiguity_portfolio_cherny_madan_acceptability_index_zhang_mykland_ait_sahalia_tsrv_kaltenbrunner_lochstoer_production_lrr(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -2150,7 +2150,7 @@ fn suite90_and_invariants() {
         assert!((grad.gradient(xt[k]) - y_dual.d[k]).abs() < 1e-9);
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_balduzzi_das_foresi_sundaram_central_tendency_campbell_cocco_mortgage_choice_cremers_driessen_maenhout_option_credit_ait_sahalia_karaman_mancini_varswap_term_elliott_golub_jackson_cross_holdings_xva_bessembinder_futures_mean_reversion_jurek_crash_neutral_fx_carry_gerber_shiu_discounted_penalty_lookback_chamberlain_rothschild_approximate_factor_schied_schoneborn_cara_liquidation_podolskij_vetter_modulated_bipower_croce_long_run_productivity_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -2194,7 +2194,7 @@ fn suite91_and_invariants() {
         assert!((grad.gradient(xt[k]) - y_dual.d[k]).abs() < 1e-9);
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_bekaert_cho_moreno_new_keynesian_yield_stanton_heterogeneous_mbs_burnout_friewald_jankowitsch_subrahmanyam_bond_illiquidity_santa_clara_yan_jump_intensity_rp_duffie_scheicher_vuillemey_ccp_collateral_pindyck_inventory_convenience_yield_engel_fx_level_risk_premium_reversal_peskir_maximum_process_lookback_pastor_stambaugh_model_mispricing_follmer_knispel_coherent_entropic_risk_ait_sahalia_xiu_high_frequency_pca_garleanu_panageas_yu_displacement_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -2238,7 +2238,7 @@ fn suite92_and_invariants() {
         assert!((grad.gradient(xt[k]) - y_dual.d[k]).abs() < 1e-9);
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_duffee_hidden_factor_term_premium_longstaff_callable_treasury_puzzle_coval_jurek_stafford_catastrophe_tranche_dew_becker_giglio_forward_variance_claim_garleanu_pedersen_margin_capm_basis_litzenberger_rabinowitz_extraction_backwardation_backus_foresi_telmer_affine_fx_anomaly_carr_jarrow_myneni_early_exercise_premium_lettau_pelger_risk_premium_pca_gatheral_power_law_no_arbitrage_impact_mykland_zhang_block_local_volatility_papanikolaou_two_sector_ist_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -2282,7 +2282,7 @@ fn suite93_and_invariants() {
         assert!((grad.gradient(xt[k]) - y_dual.d[k]).abs() < 1e-9);
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_ahn_dittmar_gallant_quadratic_term_structure_dunn_mcconnell_gnma_mbs_prepayment_feldhutter_schaefer_credit_spread_myth_carr_wu_short_maturity_smile_tail_brunnermeier_oehmke_maturity_rat_race_xva_carlson_khokher_titman_exhaustible_resource_bansal_dahlquist_state_dependent_uip_beaglehole_dybvig_zhou_extreme_bridge_barrier_liu_loewenstein_transaction_cost_no_trade_aumann_serrano_economic_riskiness_index_lee_mykland_nonparametric_jump_test_berk_green_naik_growth_options_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -2326,7 +2326,7 @@ fn suite94_and_invariants() {
         assert!((grad.gradient(xt[k]) - y_dual.d[k]).abs() < 1e-9);
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_bauer_hamilton_robust_bond_premia_lou_yan_zhang_treasury_auction_concession_giesecke_incomplete_info_cdo_todorov_jump_variance_risk_premium_johannes_sundaresan_collateral_swap_basis_hirshleifer_residual_risk_futures_engel_short_long_run_real_fx_puzzle_broadie_detemple_multi_asset_american_max_daniel_mota_rottke_santos_hedged_factors_brunnermeier_pedersen_predatory_trading_bollerslev_li_todorov_continuous_jump_beta_garleanu_kogan_panageas_displacement_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -2370,7 +2370,7 @@ fn suite95_and_invariants() {
         assert!((grad.gradient(xt[k]) - y_dual.d[k]).abs() < 1e-9);
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_crump_eusepi_moench_survey_term_structure_chernov_dunn_longstaff_macro_prepayment_mbs_benzoni_collin_dufresne_goldstein_helwege_fragile_beliefs_buraschi_jackwerth_option_smile_spanning_biais_heider_hoerova_margin_incentive_xva_kogan_livdan_yaron_investment_constraint_oil_jorda_taylor_feer_conditioned_fx_carry_gobet_killed_diffusion_barrier_bias_balduzzi_lynch_predictability_transaction_cost_foster_hart_operational_no_bankruptcy_riskiness_kalnina_linton_endogenous_diurnal_noise_tsrv_belo_lin_bazdresch_labor_hiring_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -2414,7 +2414,7 @@ fn suite96_and_invariants() {
         assert!((grad.gradient(xt[k]) - y_dual.d[k]).abs() < 1e-9);
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_abrahams_adrian_crump_moench_yu_real_nominal_yield_stein_backdoor_equity_convertible_mortensen_correlated_affine_cdo_feunou_jahan_parvar_okou_downside_vrp_arora_gandhi_longstaff_dealer_cds_xva_ready_oil_demand_supply_futures_hassan_mano_multi_currency_forward_carry_windcliff_forsyth_vetzal_jump_cliquet_demiguel_martin_utrera_nogales_uppal_netting_foucault_hombert_rosu_news_speed_andersen_bollerslev_meddahi_rv_forecast_ai_croce_li_intangible_capital_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -2458,7 +2458,7 @@ fn suite97_and_invariants() {
         assert!((grad.gradient(xt[k]) - y_dual.d[k]).abs() < 1e-9);
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_bansal_shaliastovich_bond_uncertainty_kang_pflueger_corporate_inflation_oehmke_zawadowski_cds_anatomy_garleanu_pedersen_poteshman_demand_option_brigo_chourdakis_cds_vol_wwr_cva_gospodinov_ng_convenience_yield_inflation_lustig_stathopoulos_verdelhan_term_fx_carry_geman_yor_double_barrier_laplace_stambaugh_predictive_regression_allocation_natarajan_pachamanova_sim_asymmetric_var_ait_sahalia_fan_xiu_qmle_covariance_eisfeldt_papanikolaou_org_capital_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -2502,7 +2502,7 @@ fn suite98_and_invariants() {
         assert!((grad.gradient(xt[k]) - y_dual.d[k]).abs() < 1e-9);
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_boenkost_schmidt_xccy_basis_ammann_kind_wilde_convertible_andersen_sidenius_basu_recursive_cdo_bekaert_hoerova_vix_variance_premium_pallavicini_perini_brigo_funding_xva_geman_ohana_scarcity_volatility_evans_lyons_fx_order_flow_carr_ellis_gupta_static_barrier_asness_frazzini_pedersen_qmj_cont_kukanov_stoikov_obi_impact_todorov_tauchen_activity_signature_lin_palazzo_yang_capital_age_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -2546,7 +2546,7 @@ fn suite99_and_invariants() {
         assert!((grad.gradient(xt[k]) - y_dual.d[k]).abs() < 1e-9);
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_fontaine_garcia_bond_liquidity_kitsul_wright_inflation_density_hull_predescu_white_cds_rating_basis_cont_da_fonseca_implied_surface_fujii_takahashi_asymmetric_collateral_cva_bakshi_gao_rossi_commodity_factors_clarida_davis_pedersen_carry_regime_avellaneda_paras_uncertain_volatility_stambaugh_yuan_mispricing_factors_hendershott_jones_menkveld_algo_liquidity_jacod_todorov_bivariate_cojump_croce_kung_nguyen_schmid_fiscal_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -2590,7 +2590,7 @@ fn suite100_and_invariants() {
         assert!((grad.gradient(xt[k]) - y_dual.d[k]).abs() < 1e-9);
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_hu_pan_wang_treasury_noise_he_milbradt_endogenous_bond_liquidity_cousin_laurent_local_intensity_cdo_gatheral_jaisson_rosenbaum_rough_vol_el_karoui_peng_quenez_bsde_xva_geman_nguyen_soybean_scarcity_bakshi_panayotov_carry_predictability_vecer_tradable_account_asian_clarke_de_silva_thorley_min_variance_brogaard_hendershott_riordan_hft_discovery_christensen_podolskij_vetter_preaveraged_cov_kuehn_simutin_wang_labor_capm_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -2634,7 +2634,7 @@ fn suite101_and_invariants() {
         assert!((grad.gradient(xt[k]) - y_dual.d[k]).abs() < 1e-9);
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_hordahl_tristani_vestin_macro_yield_schwartz_torous_proportional_hazards_mbs_duffie_pedersen_singleton_sovereign_spread_dumas_fleming_whaley_implied_vol_function_cesari_aquilina_filipovic_american_cva_sorensen_seasonal_agricultural_futures_della_corte_riddiough_sarno_global_imbalance_fx_boyle_lau_binomial_barrier_alignment_pastor_dogmatic_prior_allocation_goh_sim_distributionally_robust_risk_ait_sahalia_mancini_tsrv_forecast_gomes_kogan_yogo_durable_output_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -2678,7 +2678,7 @@ fn suite102_and_invariants() {
         assert!((grad.gradient(xt[k]) - y_dual.d[k]).abs() < 1e-9);
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_filipovic_trolle_interbank_risk_korkeamaki_moore_convertible_call_kalemanova_schmid_werner_nig_cdo_egloff_leippold_wu_varswap_term_cherubini_contingent_cds_cva_fama_french_commodity_storage_basis_colacito_riddiough_sarno_business_cycle_fx_howison_steinberg_matched_asymptotic_barrier_hou_xue_zhang_q_factor_foucault_kadan_kandel_lob_resiliency_corsi_reno_persistent_leverage_har_belo_lin_vitorino_brand_capital_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }
@@ -2722,7 +2722,7 @@ fn suite103_and_invariants() {
         assert!((grad.gradient(xt[k]) - y_dual.d[k]).abs() < 1e-9);
     }
     drop(guard);
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let h = 1e-5_f64;
     for k in 0..4 {
         let mut xp = x0;
@@ -2786,7 +2786,7 @@ fn suite104_and_invariants() {
             (ql_benches::suite104_workloads(xp) - ql_benches::suite104_workloads(xm)) / (2.0 * h);
         assert!((fd - y_dual.d[k]).abs() < 1e-5);
     }
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_schrimpf_sushko_rfr_credit_spread_acharya_carpenter_hostile_call_bond_burtschell_gregory_laurent_random_recovery_cdo_filipovic_gourier_mancini_quadratic_varswap_kenyon_stamm_double_collateral_xva_chiarella_kang_nikitopoulos_hump_oil_vol_ranaldo_soderlind_safe_haven_fx_sepp_double_exponential_jump_barrier_novy_marx_gross_profitability_rosu_dynamic_waiting_cost_lob_mancini_reno_threshold_jump_drift_kogan_papanikolaou_seru_stoffman_patent_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-5);
 }
@@ -2840,7 +2840,7 @@ fn suite105_and_invariants() {
             (ql_benches::suite105_workloads(xp) - ql_benches::suite105_workloads(xm)) / (2.0 * h);
         assert!((fd - y_dual.d[k]).abs() < 1e-5);
     }
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_joslin_le_singleton_macro_canonical_yield_downing_stanton_wallace_two_factor_mbs_junge_trolle_cds_liquidity_beta_carr_wu_near_term_implied_vol_brigo_liu_pallavicini_sloth_funding_bsde_carmona_coulon_structural_electricity_stack_menkhoff_sarno_schmeling_schrimpf_fx_momentum_bergomi_forward_skew_cliquet_frahm_memmel_dominating_min_variance_embrechts_puccetti_ruschendorf_rearrangement_var_hautsch_kyj_oomen_regularized_cov_kung_schmid_endogenous_rd_lrr_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-5);
 }
@@ -2894,7 +2894,7 @@ fn suite106_and_invariants() {
             (ql_benches::suite106_workloads(xp) - ql_benches::suite106_workloads(xm)) / (2.0 * h);
         assert!((fd - y_dual.d[k]).abs() < 1e-5);
     }
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_corradin_maddaloni_special_repo_scarcity_brennan_kraus_volatility_signaling_convertible_cousin_jeanblanc_laurent_markovian_contagion_cdo_kallsen_muhle_karbe_voss_affine_variance_option_morini_prampolini_risky_funding_dva_liquidity_bessembinder_chan_macro_hedging_futures_premium_itskhoki_mukhin_financial_shock_fx_disconnect_gobet_menozzi_stopped_diffusion_boundary_shift_daniel_hirshleifer_sun_behavioral_pead_fin_factors_goettler_parlour_rajan_dynamic_limit_order_market_fan_liao_mincheva_poet_threshold_factor_cov_lustig_van_nieuwerburgh_housing_collateral_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-5);
 }
@@ -2948,7 +2948,7 @@ fn suite107_and_invariants() {
             (ql_benches::suite107_workloads(xp) - ql_benches::suite107_workloads(xm)) / (2.0 * h);
         assert!((fd - y_dual.d[k]).abs() < 1e-5);
     }
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_rudebusch_wu_macro_taylor_yield_curve_duarte_mortgage_convexity_hedging_vol_berndt_douglas_duffie_ferguson_cds_risk_premium_alos_leon_vives_short_time_mallavin_skew_duffie_huang_asymmetric_defaultable_swap_benth_kallsen_meyer_brandis_non_gaussian_ou_electricity_maggiori_neiman_schreger_currency_capital_allocation_di_graziano_rogers_markov_modulated_cliquet_chopra_ziemba_mean_variance_estimation_sensitivity_basak_shapiro_var_risk_management_horizon_christensen_kinnebrock_podolskij_pre_averaging_cov_gourio_time_varying_disaster_business_cycle_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-5);
 }
@@ -3002,7 +3002,7 @@ fn suite108_and_invariants() {
             (ql_benches::suite108_workloads(xp) - ql_benches::suite108_workloads(xm)) / (2.0 * h);
         assert!((fd - y_dual.d[k]).abs() < 1e-5);
     }
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_eisenschmidt_tapking_interbank_liquidity_basis_king_mauer_callable_bond_refunding_efficiency_duffie_eckner_horel_saita_frailty_correlated_default_cont_kokholm_spot_variance_levy_varswap_dumitrescu_quenez_sulem_defaultable_game_bsde_xva_lucia_schwartz_seasonal_nordic_power_futures_du_im_schreger_us_treasury_cip_convenience_roberts_shortland_time_dependent_hazard_barrier_chordia_roll_subrahmanyam_liquidity_commonality_handa_schwartz_limit_order_compensating_spread_podolskij_ziggel_truncated_power_jump_test_gomes_jermann_schmid_sticky_nominal_debt_leverage_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-5);
 }
@@ -3056,7 +3056,7 @@ fn suite109_and_invariants() {
             (ql_benches::suite109_workloads(xp) - ql_benches::suite109_workloads(xm)) / (2.0 * h);
         assert!((fd - y_dual.d[k]).abs() < 1e-5);
     }
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_chernov_mueller_hidden_survey_inflation_yield_boudoukh_whitelaw_richardson_stanton_mbs_pricing_blanco_brennan_marsh_cds_price_discovery_deuschel_friz_jacquier_violante_tail_smile_armenti_crepey_ccp_default_fund_mva_kva_aid_campi_nguyen_touzi_structural_electricity_bacchetta_van_wincoop_infrequent_fx_portfolio_cariboni_schoutens_levy_napoleon_cliquet_mackinlay_pastor_missing_factor_portfolio_cuoco_he_issaenko_dynamic_var_limit_bollerslev_todorov_li_systemic_jump_tail_beta_favilukis_lin_sticky_wage_operating_leverage_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-5);
 }
@@ -3110,7 +3110,7 @@ fn suite110_and_invariants() {
             (ql_benches::suite110_workloads(xp) - ql_benches::suite110_workloads(xm)) / (2.0 * h);
         assert!((fd - y_dual.d[k]).abs() < 1e-5);
     }
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_taylor_williams_black_swan_libor_ois_basis_constantinides_warrant_convertible_dilution_brigo_pallavicini_torresetti_gpl_cdo_javaheri_wilmott_haug_garch_volswap_convexity_albanese_andersen_fva_shareholder_wealth_transfer_de_roon_nijman_veld_cross_hedging_futures_premium_andersen_bollerslev_diebold_vega_macro_fx_jump_ritchken_stretched_trinomial_barrier_novy_marx_velikov_anomaly_turnover_shrinkage_bouchaud_gefen_potters_wyart_propagator_impact_andersen_bollerslev_huang_continuous_jump_har_jermann_habit_capital_adjustment_cost_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-5);
 }
@@ -3164,7 +3164,7 @@ fn suite111_and_invariants() {
             (ql_benches::suite111_workloads(xp) - ql_benches::suite111_workloads(xm)) / (2.0 * h);
         assert!((fd - y_dual.d[k]).abs() < 1e-5);
     }
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_mcandrews_sarkar_wang_taf_interbank_basis_dunn_spatt_due_on_sale_prepayment_penalty_ericsson_reneby_barrier_corporate_security_friz_gerhold_gulisashvili_sturm_refined_wing_smile_bielecki_cialenco_iyigunler_collateralized_cds_wwr_pilipovic_two_factor_energy_forward_lustig_verdelhan_consumption_currency_carry_boyle_tian_equity_indexed_annuity_cliquet_frost_savarino_empirical_bayes_portfolio_hollifield_miller_sandas_limit_order_tradeoff_mancini_gobbi_threshold_cojump_covariation_tallarini_risk_sensitive_rbc_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-5);
 }
@@ -3218,7 +3218,7 @@ fn suite112_and_invariants() {
             (ql_benches::suite112_workloads(xp) - ql_benches::suite112_workloads(xm)) / (2.0 * h);
         assert!((fd - y_dual.d[k]).abs() < 1e-5);
     }
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_campbell_sunderam_viceira_nominal_bond_hedge_leland_agency_cost_risk_management_debt_buhler_trapp_bond_cds_liquidity_basis_sepp_svjj_realized_variance_option_gregory_german_close_out_convention_xva_cartea_figueroa_mean_reverting_jump_electricity_gourinchas_rey_external_valuation_fx_shepp_maximum_location_joint_density_claim_acerbi_szekely_expected_shortfall_backtest_biais_hillion_spatt_diagonal_order_flow_veraart_jump_quadratic_variation_inference_routledge_zin_generalized_disappointment_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-5);
 }
@@ -3272,7 +3272,7 @@ fn suite113_and_invariants() {
             (ql_benches::suite113_workloads(xp) - ql_benches::suite113_workloads(xm)) / (2.0 * h);
         assert!((fd - y_dual.d[k]).abs() < 1e-5);
     }
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_gyntelberg_wooldridge_trimmed_interbank_fixing_lewis_convertible_forcing_call_dilution_okane_livesey_base_correlation_tranche_benaim_friz_regular_variation_smile_wing_fujii_takahashi_multi_currency_collateral_choice_cortazar_naranjo_multifactor_oil_futures_sarno_schneider_wagner_affine_fx_risk_premium_boyle_kolkiewicz_tan_segregated_fund_reset_kandel_stambaugh_bayesian_predictive_allocation_seppi_strategic_specialist_limit_order_book_bollerslev_law_tauchen_diversification_cojump_piazzesi_schneider_tuzel_housing_composition_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-5);
 }
@@ -3326,7 +3326,7 @@ fn suite114_and_invariants() {
             (ql_benches::suite114_workloads(xp) - ql_benches::suite114_workloads(xm)) / (2.0 * h);
         assert!((fd - y_dual.d[k]).abs() < 1e-5);
     }
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_kozicki_tinsley_shifting_endpoint_term_structure_badoer_james_long_term_corporate_gap_filling_packer_zhu_cds_restructuring_clause_premium_kaeck_alexander_non_affine_variance_swap_elouerkhaoui_credit_trigger_csa_xva_paschke_prokopczuk_carma_commodity_spread_mueller_stathopoulos_vedolin_fx_correlation_risk_baldi_caramellino_iovino_sharp_bridge_barrier_bellini_bignozzi_elicitable_expectile_risk_buti_rindi_werner_dark_pool_lob_competition_bibinger_hautsch_malec_reiss_spectral_lmm_covariance_lochstoer_muir_slow_moving_volatility_expectations_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-5);
 }
@@ -3380,7 +3380,7 @@ fn suite115_and_invariants() {
             (ql_benches::suite115_workloads(xp) - ql_benches::suite115_workloads(xm)) / (2.0 * h);
         assert!((fd - y_dual.d[k]).abs() < 1e-5);
     }
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_gefang_koop_potter_libor_ois_decomposition_fuster_lo_willen_intermediary_mortgage_spread_schonbucher_schubert_copula_intensity_jump_forde_jacquier_lee_small_time_heston_smile_bielecki_rutkowski_hedger_funding_collateral_bsde_sockin_xiong_informational_friction_commodity_futures_coffey_hrung_sarkar_capital_constraint_cip_hardy_regime_switching_gmmb_ratchet_pukthuanthong_roll_subrahmanyam_cca_factor_protocol_ohara_high_frequency_quote_to_trade_toxicity_boswijk_laeven_lalu_self_exciting_jump_test_constantinides_ghosh_household_skewness_lrr_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-5);
 }
@@ -3434,7 +3434,7 @@ fn suite116_and_invariants() {
             (ql_benches::suite116_workloads(xp) - ql_benches::suite116_workloads(xm)) / (2.0 * h);
         assert!((fd - y_dual.d[k]).abs() < 1e-5);
     }
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_orphanides_wei_evolving_macro_term_structure_mauer_lewellen_tax_timing_callable_bond_hilscher_pollet_wilson_equity_to_cds_lead_lag_kozhan_neuberger_schneider_skew_risk_premium_kenyon_green_simm_mva_replication_benth_saltyte_benth_temperature_energy_spread_farhi_fraiberger_gabaix_ranciere_verdelhan_fx_crash_buchen_image_operator_barrier_option_wang_proportional_hazard_distortion_risk_large_hawkes_order_book_resiliency_ait_sahalia_xiu_hausman_noise_test_lettau_wachter_cash_flow_duration_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-5);
 }
@@ -3488,7 +3488,61 @@ fn suite117_and_invariants() {
             (ql_benches::suite117_workloads(xp) - ql_benches::suite117_workloads(xm)) / (2.0 * h);
         assert!((fd - y_dual.d[k]).abs() < 1e-5);
     }
-    assert_eq!(ql_benches::SUITE_COUNT, 117);
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
     let row = ql_benches::benchmark_schwarz_mind_the_gap_liquidity_credit_spread_chakraborty_yilmaz_adverse_selection_convertible_frey_backhaus_interacting_intensity_cdo_de_marco_hillairet_jacquier_atom_zero_smile_castagna_asymmetric_funding_liquidity_value_baker_financialization_commodity_futures_cenedese_della_corte_wang_dealer_leverage_cip_milevsky_salisbury_gmwb_withdrawal_guarantee_koijen_rodriguez_sbuelz_momentum_mean_reversion_allocation_parlour_queue_depth_limit_order_game_patton_imperfect_proxy_robust_volatility_loss_koijen_lustig_van_nieuwerburgh_bond_stock_cyclical_sdf(1);
+    assert!(row.parity_ok && row.max_abs_diff < 1e-5);
+}
+
+#[test]
+fn suite118_and_invariants() {
+    use ql_ad::{Dual, Dual2, TapeScope};
+    let x0 = [0.5_f64, 0.4, 0.3, 0.6];
+    let x: [Dual<4>; 4] = [
+        Dual::variable(x0[0], 0),
+        Dual::variable(x0[1], 1),
+        Dual::variable(x0[2], 2),
+        Dual::variable(x0[3], 3),
+    ];
+    let y_dual = ql_benches::suite118_workloads(x);
+    assert!(y_dual.val.is_finite());
+    assert!(y_dual.d.iter().all(|v| v.abs() > 1e-9));
+    let x2: [Dual2<4>; 4] = [
+        Dual2::variable(x0[0], 0),
+        Dual2::variable(x0[1], 1),
+        Dual2::variable(x0[2], 2),
+        Dual2::variable(x0[3], 3),
+    ];
+    let y_dual2 = ql_benches::suite118_workloads(x2);
+    assert!((y_dual.val - y_dual2.val).abs() < 1e-12);
+    for k in 0..4 {
+        assert!((y_dual.d[k] - y_dual2.d1[k]).abs() < 1e-9);
+    }
+    let guard = TapeScope::guard();
+    let xt = TapeScope::with_active(|t| {
+        [
+            t.variable(x0[0]),
+            t.variable(x0[1]),
+            t.variable(x0[2]),
+            t.variable(x0[3]),
+        ]
+    });
+    let yt = ql_benches::suite118_workloads(xt);
+    let grad = TapeScope::gradient_from(yt);
+    for k in 0..4 {
+        assert!((grad.gradient(xt[k]) - y_dual.d[k]).abs() < 1e-9);
+    }
+    drop(guard);
+    let h = 1e-5_f64;
+    for k in 0..4 {
+        let mut xp = x0;
+        let mut xm = x0;
+        xp[k] += h;
+        xm[k] -= h;
+        let fd =
+            (ql_benches::suite118_workloads(xp) - ql_benches::suite118_workloads(xm)) / (2.0 * h);
+        assert!((fd - y_dual.d[k]).abs() < 1e-5);
+    }
+    assert_eq!(ql_benches::SUITE_COUNT, 118);
+    let row = ql_benches::benchmark_chun_survey_monetary_policy_term_structure_sarkar_callable_bond_refunding_probability_siriwardane_dealer_capital_cds_spread_demeterfi_derman_kamal_zou_varswap_strike_grid_brigo_buescu_morini_closeout_convention_cva_shimko_convenience_yield_spread_option_lettau_maggiori_weber_downside_risk_fx_carry_kwok_wu_yu_external_barrier_option_pflug_romisch_wasserstein_robust_risk_huberman_stanzl_no_price_manipulation_impact_meddahi_eigenfunction_realized_volatility_noise_van_binsbergen_brandt_koijen_short_dividend_strip_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-5);
 }

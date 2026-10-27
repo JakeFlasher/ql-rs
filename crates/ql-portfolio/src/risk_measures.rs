@@ -9268,6 +9268,78 @@ pub fn evaluate_wang_proportional_hazard_distortion_risk<S: Real>(
     }
 }
 
+/// Specification for the Pflug & Römisch (2007) Kantorovich–Wasserstein
+/// distributionally robust risk functional (*Modeling, Measuring and Managing Risk*).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PflugRomischWassersteinRiskSpec<S: Real> {
+    /// Portfolio weights $w \in \mathbb{R}^3$.
+    pub portfolio_weights: [S; 3],
+    /// Expected asset returns $\mu \in \mathbb{R}^3$.
+    pub asset_expected_returns: [S; 3],
+    /// Asset return volatilities $\sigma \in \mathbb{R}^3$.
+    pub asset_volatilities: [S; 3],
+    /// Pairwise correlation $\rho \in (-0.5, 1)$.
+    pub equicorrelation: S,
+    /// Tail confidence level $\alpha \in (0.5, 0.999)$.
+    pub tail_confidence_alpha: S,
+    /// Standard normal quantile $z_\alpha = \Phi^{-1}(\alpha)$.
+    pub normal_quantile_z: S,
+    /// Wasserstein ambiguity radius $\varepsilon > 0$.
+    pub wasserstein_radius: S,
+    /// Dual norm regularization parameter $\lambda_{\text{dual}} > 0$.
+    pub dual_norm_regularization: S,
+}
+
+/// Output metrics for the Pflug & Römisch (2007) Wasserstein distributionally robust risk model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PflugRomischWassersteinRiskMetrics<S: Real> {
+    /// Nominal reference Average Value-at-Risk $\text{AVaR}_\alpha(\hat{P})$.
+    pub nominal_avar_risk: S,
+    /// Dual Lipschitz / Wasserstein ambiguity penalty $\Delta \rho_{\text{W}}(\varepsilon)$.
+    pub wasserstein_ambiguity_penalty: S,
+    /// Worst-case distributionally robust risk $\rho_{\text{DR}}(\varepsilon)$.
+    pub distributionally_robust_avar: S,
+    /// Sensitivity of worst-case risk to Wasserstein ball radius $\partial \rho_{\text{DR}}/\partial \varepsilon$.
+    pub ambiguity_radius_sensitivity: S,
+}
+
+/// Evaluates the Pflug & Römisch (2007) Kantorovich–Wasserstein distributionally robust AVaR.
+pub fn evaluate_pflug_romisch_wasserstein_robust_risk<S: Real>(
+    spec: &PflugRomischWassersteinRiskSpec<S>,
+) -> PflugRomischWassersteinRiskMetrics<S> {
+    let w = &spec.portfolio_weights;
+    let mu = &spec.asset_expected_returns;
+    let sig = &spec.asset_volatilities;
+    let rho = spec.equicorrelation;
+
+    let port_mu = w[0] * mu[0] + w[1] * mu[1] + w[2] * mu[2];
+    let ws0 = w[0] * sig[0];
+    let ws1 = w[1] * sig[1];
+    let ws2 = w[2] * sig[2];
+
+    let port_var =
+        (ws0 * ws0 + ws1 * ws1 + ws2 * ws2 + rho * (ws0 * ws1 + ws0 * ws2 + ws1 * ws2) * 2.0)
+            .max_val(S::from_f64(1e-8));
+    let port_vol = port_var.sqrt();
+
+    let tail_prob = (S::one() - spec.tail_confidence_alpha).max_val(S::from_f64(1e-4));
+    let phi_z = ql_math::norm_pdf(spec.normal_quantile_z);
+    let nominal_avar = -port_mu + port_vol * (phi_z / tail_prob);
+
+    let l2_sq = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
+    let dual_norm = (port_var + spec.dual_norm_regularization * l2_sq).sqrt();
+    let radius_sens = dual_norm / tail_prob;
+    let penalty = spec.wasserstein_radius * radius_sens;
+    let robust_avar = nominal_avar + penalty;
+
+    PflugRomischWassersteinRiskMetrics {
+        nominal_avar_risk: nominal_avar,
+        wasserstein_ambiguity_penalty: penalty,
+        distributionally_robust_avar: robust_avar,
+        ambiguity_radius_sensitivity: radius_sens,
+    }
+}
+
 #[cfg(test)]
 mod wang_distortion_risk_tests {
     use super::*;
@@ -9320,5 +9392,58 @@ mod wang_distortion_risk_tests {
             assert!(ad_val.d[j].abs() > 1e-6);
             assert!((ad_val.d[j] - fd).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn test_pflug_romisch_wasserstein_robust_risk_ad_and_invariants() {
+        let spec = PflugRomischWassersteinRiskSpec {
+            portfolio_weights: [0.45, 0.35, 0.20],
+            asset_expected_returns: [0.08, 0.06, 0.04],
+            asset_volatilities: [0.18, 0.14, 0.09],
+            equicorrelation: 0.35,
+            tail_confidence_alpha: 0.95,
+            normal_quantile_z: 1.6448536,
+            wasserstein_radius: 0.012,
+            dual_norm_regularization: 0.015,
+        };
+        let m = evaluate_pflug_romisch_wasserstein_robust_risk(&spec);
+        assert!(m.nominal_avar_risk > 0.10);
+        assert!(m.wasserstein_ambiguity_penalty > 0.01);
+        assert!(m.distributionally_robust_avar > m.nominal_avar_risk);
+        assert!(m.ambiguity_radius_sensitivity > 1.0);
+
+        use ql_ad::Dual;
+        let spec_d = PflugRomischWassersteinRiskSpec {
+            portfolio_weights: [
+                Dual::<5>::variable(0.45, 0),
+                Dual::<5>::variable(0.35, 1),
+                Dual::<5>::from_value(0.20),
+            ],
+            asset_expected_returns: [
+                Dual::<5>::from_value(0.08),
+                Dual::<5>::from_value(0.06),
+                Dual::<5>::from_value(0.04),
+            ],
+            asset_volatilities: [
+                Dual::<5>::variable(0.18, 2),
+                Dual::<5>::from_value(0.14),
+                Dual::<5>::from_value(0.09),
+            ],
+            equicorrelation: Dual::<5>::variable(0.35, 3),
+            tail_confidence_alpha: Dual::<5>::from_value(0.95),
+            normal_quantile_z: Dual::<5>::from_value(1.6448536),
+            wasserstein_radius: Dual::<5>::variable(0.012, 4),
+            dual_norm_regularization: Dual::<5>::from_value(0.015),
+        };
+        let md = evaluate_pflug_romisch_wasserstein_robust_risk(&spec_d);
+        assert!(
+            (md.distributionally_robust_avar.val - m.distributionally_robust_avar).abs() < 1e-12
+        );
+        assert!(
+            md.distributionally_robust_avar
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
     }
 }

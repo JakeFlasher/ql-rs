@@ -5136,6 +5136,60 @@ pub fn evaluate_farhi_fraiberger_gabaix_ranciere_verdelhan_fx_crash<S: Real>(
     }
 }
 
+/// Specification for the Lettau, Maggiori & Weber (2014) downside-risk conditional
+/// CAPM currency carry pricing model (*Journal of Financial Economics* 114(2), 197–225).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LettauMaggioriWeberDownsideFxSpec<S: Real> {
+    /// Foreign minus domestic interest rate differential $i^* - i$.
+    pub interest_rate_differential: S,
+    /// Expected spot exchange rate appreciation $\mathbb{E}[\Delta s]$.
+    pub expected_spot_change: S,
+    /// Unconditional market beta $\beta_{\text{CAPM}}$.
+    pub unconditional_market_beta: S,
+    /// Conditional downside market beta $\beta^-$ when market return is below threshold.
+    pub conditional_downside_beta: S,
+    /// Unconditional market price of risk $\lambda_m > 0$.
+    pub market_risk_price: S,
+    /// Downside beta price of risk $\lambda_- > 0$.
+    pub downside_beta_risk_price: S,
+    /// Conditional FX volatility in downside market states $\sigma_{\text{fx}}^- > 0$.
+    pub downside_fx_volatility: S,
+}
+
+/// Output metrics for the Lettau, Maggiori & Weber (2014) downside-risk FX carry model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LettauMaggioriWeberDownsideFxMetrics<S: Real> {
+    /// DR-CAPM required currency excess return $\mathbb{E}[r_{\text{fx}}^e]$ (bps).
+    pub required_downside_risk_premia_bps: S,
+    /// Pure downside-beta incremental risk compensation $\lambda_-(\beta^- - \beta)$ (bps).
+    pub downside_beta_spread_premia_bps: S,
+    /// Pricing error alpha $\alpha_{\text{DR-CAPM}}$ relative to observed carry return (bps).
+    pub dr_capm_pricing_alpha_bps: S,
+    /// Downside Sharpe / carry-to-downside-risk ratio.
+    pub carry_to_downside_vol_ratio: S,
+}
+
+/// Evaluates the Lettau, Maggiori & Weber (2014) downside-risk conditional FX carry model.
+pub fn evaluate_lettau_maggiori_weber_downside_risk_fx_carry<S: Real>(
+    spec: &LettauMaggioriWeberDownsideFxSpec<S>,
+) -> LettauMaggioriWeberDownsideFxMetrics<S> {
+    let beta_spread = spec.conditional_downside_beta - spec.unconditional_market_beta;
+    let downside_comp = spec.downside_beta_risk_price * beta_spread;
+    let required_premia = spec.market_risk_price * spec.unconditional_market_beta + downside_comp;
+
+    let observed_carry_excess = spec.interest_rate_differential + spec.expected_spot_change;
+    let alpha = observed_carry_excess - required_premia;
+    let down_vol = spec.downside_fx_volatility.max_val(S::from_f64(1e-4));
+    let carry_ratio = (observed_carry_excess + S::from_f64(0.25) * downside_comp) / down_vol;
+
+    LettauMaggioriWeberDownsideFxMetrics {
+        required_downside_risk_premia_bps: required_premia * 10_000.0,
+        downside_beta_spread_premia_bps: downside_comp * 10_000.0,
+        dr_capm_pricing_alpha_bps: alpha * 10_000.0,
+        carry_to_downside_vol_ratio: carry_ratio,
+    }
+}
+
 #[cfg(test)]
 mod farhi_fraiberger_gabaix_fx_crash_tests {
     use super::*;
@@ -5192,5 +5246,41 @@ mod farhi_fraiberger_gabaix_fx_crash_tests {
             assert!(ad_val.d[j].abs() > 1e-6);
             assert!((ad_val.d[j] - fd).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn test_lettau_maggiori_weber_downside_risk_fx_carry_ad_and_invariants() {
+        let spec = LettauMaggioriWeberDownsideFxSpec {
+            interest_rate_differential: 0.052,
+            expected_spot_change: -0.008,
+            unconditional_market_beta: 0.24,
+            conditional_downside_beta: 0.68,
+            market_risk_price: 0.045,
+            downside_beta_risk_price: 0.072,
+            downside_fx_volatility: 0.115,
+        };
+        let m = evaluate_lettau_maggiori_weber_downside_risk_fx_carry(&spec);
+        assert!(m.downside_beta_spread_premia_bps > 100.0);
+        assert!(m.required_downside_risk_premia_bps > m.downside_beta_spread_premia_bps);
+        assert!(m.carry_to_downside_vol_ratio > 0.1);
+
+        use ql_ad::Dual;
+        let spec_d = LettauMaggioriWeberDownsideFxSpec {
+            interest_rate_differential: Dual::<5>::variable(0.052, 0),
+            expected_spot_change: Dual::<5>::from_value(-0.008),
+            unconditional_market_beta: Dual::<5>::variable(0.24, 1),
+            conditional_downside_beta: Dual::<5>::variable(0.68, 2),
+            market_risk_price: Dual::<5>::from_value(0.045),
+            downside_beta_risk_price: Dual::<5>::variable(0.072, 3),
+            downside_fx_volatility: Dual::<5>::variable(0.115, 4),
+        };
+        let md = evaluate_lettau_maggiori_weber_downside_risk_fx_carry(&spec_d);
+        assert!((md.carry_to_downside_vol_ratio.val - m.carry_to_downside_vol_ratio).abs() < 1e-12);
+        assert!(
+            md.carry_to_downside_vol_ratio
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
     }
 }

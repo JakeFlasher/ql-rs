@@ -8257,6 +8257,73 @@ pub fn evaluate_parlour_queue_depth_limit_order_game<S: Real>(
     }
 }
 
+/// Specification for the Huberman & Stanzl (2004) no-price-manipulation and
+/// quasi-arbitrage linear permanent impact execution model (*Econometrica* 72(4), 1247–1275).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HubermanStanzlNoManipulationSpec<S: Real> {
+    /// Target parent order quantity $Q > 0$.
+    pub order_quantity: S,
+    /// Permanent buy price impact slope $\gamma_{\text{buy}} > 0$.
+    pub permanent_buy_slope: S,
+    /// Permanent sell price impact slope $\gamma_{\text{sell}} > 0$.
+    pub permanent_sell_slope: S,
+    /// Temporary price impact slope $\eta > 0$.
+    pub temporary_impact_slope: S,
+    /// Execution volatility $\sigma > 0$.
+    pub volatility: S,
+    /// Trader CARA risk aversion $\lambda_{\text{risk}} > 0$.
+    pub risk_aversion: S,
+    /// Number of discrete child execution slices $N_{\text{trades}} > 1$.
+    pub num_slices: S,
+    /// Execution horizon $T > 0$.
+    pub execution_horizon: S,
+}
+
+/// Output metrics for the Huberman & Stanzl (2004) no-price-manipulation impact model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HubermanStanzlNoManipulationMetrics<S: Real> {
+    /// Symmetrized no-manipulation linear permanent impact slope $\bar{\gamma}$.
+    pub no_manipulation_permanent_slope: S,
+    /// Round-trip pump-and-dump manipulation bound $\Pi_{\text{RT}}(Q)$.
+    pub round_trip_manipulation_bound: S,
+    /// Optimal manipulation-free expected execution cost $\text{Cost}_{\text{HS}}(Q)$.
+    pub manipulation_free_execution_cost: S,
+    /// Risk-adjusted urgency decay rate $\kappa = \sqrt{\lambda \sigma^2 / \eta}$.
+    pub urgency_decay_rate: S,
+}
+
+/// Evaluates the Huberman & Stanzl (2004) no-price-manipulation linear impact execution model.
+pub fn evaluate_huberman_stanzl_no_price_manipulation_impact<S: Real>(
+    spec: &HubermanStanzlNoManipulationSpec<S>,
+) -> HubermanStanzlNoManipulationMetrics<S> {
+    let q = spec.order_quantity.max_val(S::from_f64(1e-4));
+    let q_sq = q * q;
+    let n_slices = spec.num_slices.max_val(S::from_f64(1.0));
+    let eta = spec.temporary_impact_slope.max_val(S::from_f64(1e-6));
+    let t = spec.execution_horizon.max_val(S::from_f64(1e-4));
+
+    let gamma_bar = (spec.permanent_buy_slope + spec.permanent_sell_slope) * 0.5;
+    let asym_gap = spec.permanent_sell_slope - spec.permanent_buy_slope;
+    let rt_bound = asym_gap * q_sq * 0.5 - (eta * 2.0) * (q_sq / n_slices);
+
+    let kappa = ((spec.risk_aversion * spec.volatility * spec.volatility) / eta)
+        .max_val(S::from_f64(1e-8))
+        .sqrt();
+    let half_kt = (kappa * t * 0.5).max_val(S::from_f64(1e-4));
+    let coth_factor = half_kt / half_kt.tanh();
+
+    let exec_cost = gamma_bar * q_sq * 0.5
+        + (eta * q_sq / n_slices) * coth_factor
+        + asym_gap * asym_gap * q_sq * 0.1;
+
+    HubermanStanzlNoManipulationMetrics {
+        no_manipulation_permanent_slope: gamma_bar,
+        round_trip_manipulation_bound: rt_bound,
+        manipulation_free_execution_cost: exec_cost,
+        urgency_decay_rate: kappa,
+    }
+}
+
 #[cfg(test)]
 mod parlour_queue_limit_order_tests {
     use super::*;
@@ -8316,5 +8383,47 @@ mod parlour_queue_limit_order_tests {
             assert!(ad_val.d[j].abs() > 1e-6);
             assert!((ad_val.d[j] - fd).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn test_huberman_stanzl_no_price_manipulation_impact_ad_and_invariants() {
+        let spec = HubermanStanzlNoManipulationSpec {
+            order_quantity: 10.0,
+            permanent_buy_slope: 0.042,
+            permanent_sell_slope: 0.040,
+            temporary_impact_slope: 0.085,
+            volatility: 0.24,
+            risk_aversion: 0.65,
+            num_slices: 20.0,
+            execution_horizon: 1.0,
+        };
+        let m = evaluate_huberman_stanzl_no_price_manipulation_impact(&spec);
+        assert!((m.no_manipulation_permanent_slope - 0.041).abs() < 1e-12);
+        assert!(m.round_trip_manipulation_bound < 0.0);
+        assert!(m.manipulation_free_execution_cost > 2.0);
+        assert!(m.urgency_decay_rate > 0.1);
+
+        use ql_ad::Dual;
+        let spec_d = HubermanStanzlNoManipulationSpec {
+            order_quantity: Dual::<5>::variable(10.0, 0),
+            permanent_buy_slope: Dual::<5>::variable(0.042, 1),
+            permanent_sell_slope: Dual::<5>::variable(0.040, 2),
+            temporary_impact_slope: Dual::<5>::variable(0.085, 3),
+            volatility: Dual::<5>::variable(0.24, 4),
+            risk_aversion: Dual::<5>::from_value(0.65),
+            num_slices: Dual::<5>::from_value(20.0),
+            execution_horizon: Dual::<5>::from_value(1.0),
+        };
+        let md = evaluate_huberman_stanzl_no_price_manipulation_impact(&spec_d);
+        assert!(
+            (md.manipulation_free_execution_cost.val - m.manipulation_free_execution_cost).abs()
+                < 1e-12
+        );
+        assert!(
+            md.manipulation_free_execution_cost
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
     }
 }

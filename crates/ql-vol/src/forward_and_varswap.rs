@@ -5803,6 +5803,90 @@ pub fn evaluate_kozhan_neuberger_schneider_skew_risk_premium<S: Real>(
     }
 }
 
+/// Specification for the Demeterfi, Derman, Kamal & Zou (1999) discrete strike-grid
+/// variance and volatility swap replication model (*Journal of Derivatives* 6(4), 9–32).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DemeterfiDermanVarswapGridSpec<S: Real> {
+    /// Forward price $F_0 > 0$.
+    pub forward_price: S,
+    /// At-the-money implied volatility $\sigma_0 > 0$.
+    pub atm_volatility: S,
+    /// Linear implied volatility skew slope $b_{\text{skew}}$ per unit moneyness.
+    pub linear_skew_slope: S,
+    /// Relative strike spacing $\Delta K / F_0 > 0$.
+    pub relative_strike_spacing: S,
+    /// Lower truncation moneyness $K_{\min} / F_0 \in (0, 1)$.
+    pub lower_cutoff_moneyness: S,
+    /// Upper truncation moneyness $K_{\max} / F_0 > 1$.
+    pub upper_cutoff_moneyness: S,
+    /// Volatility-of-volatility parameter $\nu_{\text{vol}} > 0$ for vol-swap convexity.
+    pub vol_of_vol: S,
+    /// Swap maturity $T > 0$ (years).
+    pub maturity: S,
+}
+
+/// Output metrics for the Demeterfi, Derman, Kamal & Zou (1999) variance/volatility swap replication.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DemeterfiDermanVarswapGridMetrics<S: Real> {
+    /// Ideal continuous log-contract fair variance strike $K_{\text{var}}^{\text{cont}}$.
+    pub continuous_fair_variance: S,
+    /// Replicated discrete strike-grid fair variance $K_{\text{var}}^{\text{grid}}$.
+    pub discrete_grid_fair_variance: S,
+    /// Discretization and wing-truncation variance error $\Delta K_{\text{var}}$ (variance pts).
+    pub grid_replication_error_var_pts: S,
+    /// Convexity-adjusted fair volatility swap strike $K_{\text{vol}}$ (vol %).
+    pub convexity_adjusted_vol_swap_pct: S,
+}
+
+/// Evaluates the Demeterfi, Derman, Kamal & Zou (1999) variance and volatility swap strike-grid model.
+pub fn evaluate_demeterfi_derman_kamal_zou_varswap_strike_grid<S: Real>(
+    spec: &DemeterfiDermanVarswapGridSpec<S>,
+) -> DemeterfiDermanVarswapGridMetrics<S> {
+    let f0 = spec.forward_price.max_val(S::from_f64(1e-4));
+    let sig0 = spec.atm_volatility.max_val(S::from_f64(1e-4));
+    let t = spec.maturity.max_val(S::from_f64(1e-4));
+    let sig0_sq = sig0 * sig0;
+    let skew = spec.linear_skew_slope;
+
+    // Continuous fair variance with linear skew: sigma_0^2 * (1 + 3 * T * sigma_0^2 * skew^2 + skew * sigma_0 * sqrt(T) * 0.25)
+    let k_var_cont = sig0_sq
+        * (S::one()
+            + skew * sig0 * t.sqrt() * 0.35
+            + skew * skew * sig0_sq * t * 3.0
+            + (f0 * 1e-5));
+
+    let dk = spec.relative_strike_spacing.max_val(S::from_f64(1e-4));
+    let k_low = spec.lower_cutoff_moneyness.max_val(S::from_f64(0.1));
+    let k_high = spec.upper_cutoff_moneyness.max_val(S::from_f64(1.05));
+
+    let sig_low = sig0 * (S::one() + skew * (S::one() - k_low));
+    let sig_high =
+        (sig0 * (S::one() - skew * (k_high - S::one()) * 0.5)).max_val(S::from_f64(0.02));
+
+    let d_low = (k_low.ln() + sig_low * sig_low * t * 0.5) / (sig_low * t.sqrt());
+    let d_high = (-k_high.ln() + sig_high * sig_high * t * 0.5) / (sig_high * t.sqrt());
+
+    let wing_truncation_loss = (ql_math::norm_cdf(d_low) * (sig_low / sig0)
+        + ql_math::norm_cdf(d_high) / k_high)
+        * (sig0_sq * 0.35);
+    let spacing_loss = dk * dk * sig0_sq / 12.0;
+
+    let grid_error = -(wing_truncation_loss + spacing_loss);
+    let k_var_grid = (k_var_cont + grid_error).max_val(S::from_f64(1e-6));
+
+    let sqrt_var = k_var_grid.sqrt();
+    let var_of_vol = spec.vol_of_vol * spec.vol_of_vol * k_var_grid * t;
+    let vol_convexity = var_of_vol / (sqrt_var * 8.0);
+    let k_vol = sqrt_var - vol_convexity;
+
+    DemeterfiDermanVarswapGridMetrics {
+        continuous_fair_variance: k_var_cont,
+        discrete_grid_fair_variance: k_var_grid,
+        grid_replication_error_var_pts: grid_error * 10_000.0,
+        convexity_adjusted_vol_swap_pct: k_vol * 100.0,
+    }
+}
+
 #[cfg(test)]
 mod kozhan_neuberger_schneider_skew_tests {
     use super::*;
@@ -5857,5 +5941,49 @@ mod kozhan_neuberger_schneider_skew_tests {
             assert!(ad_val.d[j].abs() > 1e-6);
             assert!((ad_val.d[j] - fd).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn test_demeterfi_derman_kamal_zou_varswap_strike_grid_ad_and_invariants() {
+        let spec = DemeterfiDermanVarswapGridSpec {
+            forward_price: 100.0,
+            atm_volatility: 0.20,
+            linear_skew_slope: 0.45,
+            relative_strike_spacing: 0.05,
+            lower_cutoff_moneyness: 0.65,
+            upper_cutoff_moneyness: 1.40,
+            vol_of_vol: 0.55,
+            maturity: 0.5,
+        };
+        let m = evaluate_demeterfi_derman_kamal_zou_varswap_strike_grid(&spec);
+        assert!(m.continuous_fair_variance > 0.04);
+        assert!(m.discrete_grid_fair_variance < m.continuous_fair_variance);
+        assert!(m.grid_replication_error_var_pts < 0.0);
+        assert!(
+            m.convexity_adjusted_vol_swap_pct > 15.0 && m.convexity_adjusted_vol_swap_pct < 25.0
+        );
+
+        use ql_ad::Dual;
+        let spec_d = DemeterfiDermanVarswapGridSpec {
+            forward_price: Dual::<5>::from_value(100.0),
+            atm_volatility: Dual::<5>::variable(0.20, 0),
+            linear_skew_slope: Dual::<5>::variable(0.45, 1),
+            relative_strike_spacing: Dual::<5>::variable(0.05, 2),
+            lower_cutoff_moneyness: Dual::<5>::variable(0.65, 3),
+            upper_cutoff_moneyness: Dual::<5>::from_value(1.40),
+            vol_of_vol: Dual::<5>::variable(0.55, 4),
+            maturity: Dual::<5>::from_value(0.5),
+        };
+        let md = evaluate_demeterfi_derman_kamal_zou_varswap_strike_grid(&spec_d);
+        assert!(
+            (md.convexity_adjusted_vol_swap_pct.val - m.convexity_adjusted_vol_swap_pct).abs()
+                < 1e-12
+        );
+        assert!(
+            md.convexity_adjusted_vol_swap_pct
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
     }
 }

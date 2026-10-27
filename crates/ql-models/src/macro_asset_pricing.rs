@@ -10024,6 +10024,74 @@ pub fn evaluate_koijen_lustig_van_nieuwerburgh_bond_stock_cyclical_sdf<S: Real>(
     }
 }
 
+/// Configuration for the Van Binsbergen, Brandt & Koijen (2012) short-horizon
+/// equity dividend strip SDF model (*American Economic Review* 102(4), 1596–1618).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VanBinsbergenBrandtKoijenStripSdfConfig<S: Real> {
+    /// Aggregate index spot level $S_0 > 0$.
+    pub index_spot: S,
+    /// European call price $C_0(K, \tau)$ at strike $K$.
+    pub call_option_price: S,
+    /// European put price $P_0(K, \tau)$ at strike $K$.
+    pub put_option_price: S,
+    /// Common option strike $K > 0$.
+    pub option_strike: S,
+    /// Risk-free interest rate $r$.
+    pub risk_free_rate: S,
+    /// Short-horizon dividend risk premium $\pi_{\text{short}} > 0$.
+    pub short_horizon_risk_premium: S,
+    /// Long-horizon equity risk premium $\pi_{\text{long}} > 0$.
+    pub long_horizon_risk_premium: S,
+    /// Risk-premium mean-reversion speed $\kappa_{\text{rp}} > 0$.
+    pub risk_premium_mean_reversion: S,
+    /// Expected dividend growth state $g_t$.
+    pub expected_dividend_growth: S,
+    /// Dividend strip maturity $\tau > 0$ (years).
+    pub strip_maturity: S,
+}
+
+/// Report for the Van Binsbergen, Brandt & Koijen (2012) short-maturity dividend strip model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VanBinsbergenBrandtKoijenStripSdfReport<S: Real> {
+    /// Synthetic dividend strip price $P_{\text{strip}}(\tau)$ recovered via put-call parity.
+    pub synthetic_dividend_strip_price: S,
+    /// Short-maturity dividend strip risk premium $\text{RP}_{\text{strip}}(\tau)$ (bps).
+    pub strip_expected_excess_return_bps: S,
+    /// Equity risk premium term-structure slope $\pi_{\text{long}} - \text{RP}_{\text{strip}}(\tau)$ (bps).
+    pub equity_term_structure_slope_bps: S,
+    /// Implied affine SDF dividend strip yield $y_{\text{strip}}(\tau)$ (bps).
+    pub implied_strip_yield_bps: S,
+}
+
+/// Evaluates the Van Binsbergen, Brandt & Koijen (2012) short-horizon equity dividend strip SDF model.
+pub fn evaluate_van_binsbergen_brandt_koijen_short_dividend_strip_sdf<S: Real>(
+    cfg: &VanBinsbergenBrandtKoijenStripSdfConfig<S>,
+) -> VanBinsbergenBrandtKoijenStripSdfReport<S> {
+    let tau = cfg.strip_maturity.max_val(S::from_f64(1e-4));
+    let disc_r = (-cfg.risk_free_rate * tau).exp();
+
+    // Put-call parity recovery of present value of dividends over [0, tau]:
+    // P_strip(tau) = S_0 - C_0 + P_0 - K * exp(-r * tau)
+    let p_strip =
+        cfg.index_spot - cfg.call_option_price + cfg.put_option_price - cfg.option_strike * disc_r;
+
+    let k_tau = (cfg.risk_premium_mean_reversion * tau).max_val(S::from_f64(1e-6));
+    let w_short = (S::one() - (-k_tau).exp()) / k_tau;
+    let strip_rp = cfg.short_horizon_risk_premium * w_short
+        + cfg.long_horizon_risk_premium * (S::one() - w_short);
+    let erp_slope = cfg.long_horizon_risk_premium - strip_rp;
+
+    let strip_yield = cfg.risk_free_rate + strip_rp - cfg.expected_dividend_growth
+        + p_strip / (cfg.index_spot.max_val(S::from_f64(1.0)) * tau) * 0.05;
+
+    VanBinsbergenBrandtKoijenStripSdfReport {
+        synthetic_dividend_strip_price: p_strip,
+        strip_expected_excess_return_bps: strip_rp * 10_000.0,
+        equity_term_structure_slope_bps: erp_slope * 10_000.0,
+        implied_strip_yield_bps: strip_yield * 10_000.0,
+    }
+}
+
 #[cfg(test)]
 mod koijen_lustig_van_nieuwerburgh_cyclical_sdf_tests {
     use super::*;
@@ -10079,5 +10147,43 @@ mod koijen_lustig_van_nieuwerburgh_cyclical_sdf_tests {
             assert!(ad_val.d[j].abs() > 1e-6);
             assert!((ad_val.d[j] - fd).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn test_van_binsbergen_brandt_koijen_short_dividend_strip_sdf_ad_and_invariants() {
+        let cfg = VanBinsbergenBrandtKoijenStripSdfConfig {
+            index_spot: 1400.0,
+            call_option_price: 92.0,
+            put_option_price: 78.5,
+            option_strike: 1400.0,
+            risk_free_rate: 0.032,
+            short_horizon_risk_premium: 0.095,
+            long_horizon_risk_premium: 0.055,
+            risk_premium_mean_reversion: 0.45,
+            expected_dividend_growth: 0.022,
+            strip_maturity: 1.5,
+        };
+        let r = evaluate_van_binsbergen_brandt_koijen_short_dividend_strip_sdf(&cfg);
+        assert!(r.synthetic_dividend_strip_price > 40.0);
+        assert!(r.strip_expected_excess_return_bps > 600.0);
+        assert!(r.equity_term_structure_slope_bps < 0.0);
+        assert!(r.implied_strip_yield_bps > 500.0);
+
+        use ql_ad::Dual;
+        let cfg_d = VanBinsbergenBrandtKoijenStripSdfConfig {
+            index_spot: Dual::<5>::variable(1400.0, 0),
+            call_option_price: Dual::<5>::variable(92.0, 1),
+            put_option_price: Dual::<5>::variable(78.5, 2),
+            option_strike: Dual::<5>::from_value(1400.0),
+            risk_free_rate: Dual::<5>::from_value(0.032),
+            short_horizon_risk_premium: Dual::<5>::variable(0.095, 3),
+            long_horizon_risk_premium: Dual::<5>::variable(0.055, 4),
+            risk_premium_mean_reversion: Dual::<5>::from_value(0.45),
+            expected_dividend_growth: Dual::<5>::from_value(0.022),
+            strip_maturity: Dual::<5>::from_value(1.5),
+        };
+        let rd = evaluate_van_binsbergen_brandt_koijen_short_dividend_strip_sdf(&cfg_d);
+        assert!((rd.implied_strip_yield_bps.val - r.implied_strip_yield_bps).abs() < 1e-12);
+        assert!(rd.implied_strip_yield_bps.d.iter().all(|v| v.abs() > 1e-6));
     }
 }

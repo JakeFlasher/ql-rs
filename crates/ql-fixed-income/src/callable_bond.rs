@@ -5025,6 +5025,92 @@ pub fn evaluate_mauer_lewellen_tax_timing_callable_bond<S: Real>(
     }
 }
 
+/// Specification for the Sarkar (2001) structural callable bond call probability
+/// and refunding likelihood model (*Journal of Banking & Finance* 25(3), 505–533).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SarkarCallableRefundingSpec<S: Real> {
+    /// Current spot interest rate $r_0 > 0$.
+    pub spot_short_rate: S,
+    /// Annual coupon rate $c > 0$.
+    pub coupon_rate: S,
+    /// Effective call price $K$ per unit par.
+    pub call_price: S,
+    /// Proportional refunding flotation cost $\xi_{\text{cost}} \ge 0$.
+    pub refunding_cost_rate: S,
+    /// Corporate tax rate $\tau_{\text{tax}} \in (0, 1)$.
+    pub corporate_tax_rate: S,
+    /// Interest rate proportional drift $\mu_r$.
+    pub rate_drift: S,
+    /// Interest rate proportional volatility $\sigma_r > 0$.
+    pub rate_volatility: S,
+    /// Remaining bond maturity $T > 0$ (years).
+    pub bond_maturity: S,
+    /// Refunding forecast horizon $H \in (0, T]$ (years).
+    pub refunding_horizon: S,
+}
+
+/// Output metrics for the Sarkar (2001) callable corporate bond refunding model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SarkarCallableRefundingMetrics<S: Real> {
+    /// Optimal critical interest rate threshold $r^*$ triggering bond call/refunding.
+    pub critical_refunding_rate_threshold: S,
+    /// Cumulative first-passage probability of calling the bond within horizon $H$.
+    pub cumulative_call_probability: S,
+    /// After-tax refunding option value $V_{\text{refund}}$ (per 100 par).
+    pub refunding_option_value_pct: S,
+    /// Callable corporate bond fair value $V_{\text{callable}}$ (per 100 par).
+    pub callable_bond_fair_value_pct: S,
+}
+
+/// Evaluates the Sarkar (2001) callable corporate bond call probability and refunding value.
+pub fn evaluate_sarkar_callable_bond_refunding_probability<S: Real>(
+    spec: &SarkarCallableRefundingSpec<S>,
+) -> SarkarCallableRefundingMetrics<S> {
+    let r0 = spec.spot_short_rate.max_val(S::from_f64(1e-4));
+    let sig = spec.rate_volatility.max_val(S::from_f64(1e-4));
+    let sig2 = sig * sig;
+    let h = spec.refunding_horizon.max_val(S::from_f64(1e-4));
+    let t_mat = spec.bond_maturity.max_val(h);
+
+    let beta_drift = S::from_f64(0.5) - spec.rate_drift / sig2;
+    let gamma = beta_drift + (beta_drift * beta_drift + r0 * 2.0 / sig2).sqrt();
+
+    let after_tax_coupon = spec.coupon_rate * (S::one() - spec.corporate_tax_rate);
+    let total_call_outlay = spec.call_price * (S::one() + spec.refunding_cost_rate);
+    let r_star_raw = (after_tax_coupon / total_call_outlay) * (gamma / (gamma + S::one()));
+    let r_star = r_star_raw.max_val(S::from_f64(1e-4));
+
+    // Smooth positive log-distance b = ln(r0 / r*)
+    let log_ratio = (r0 / r_star).ln();
+    let b_pos = (log_ratio + (log_ratio * log_ratio + 0.0025).sqrt()) * 0.5;
+    let nu = spec.rate_drift - sig2 * 0.5;
+    let sig_sqrt_h = sig * h.sqrt();
+
+    let z1 = (-b_pos - nu * h) / sig_sqrt_h;
+    let z2 = (-b_pos + nu * h) / sig_sqrt_h;
+    let exp_term = ((-nu * b_pos * 2.0 / sig2).min_val(S::from_f64(12.0))).exp();
+    let call_prob = (ql_math::norm_cdf(z1) + exp_term * ql_math::norm_cdf(z2))
+        .min_val(S::from_f64(0.999))
+        .max_val(S::from_f64(0.001));
+
+    let disc_t = (-r0 * t_mat).exp();
+    let straight_bond = (spec.coupon_rate / r0) * (S::one() - disc_t) + disc_t;
+
+    let disc_star = (-r_star * t_mat).exp();
+    let straight_at_star = (spec.coupon_rate / r_star) * (S::one() - disc_star) + disc_star;
+    let raw_surplus = straight_at_star - total_call_outlay;
+    let smooth_surplus = (raw_surplus + (raw_surplus * raw_surplus + 0.0004).sqrt()) * 0.5;
+    let refund_option = smooth_surplus * (-gamma * b_pos).exp();
+    let callable_val = straight_bond - refund_option;
+
+    SarkarCallableRefundingMetrics {
+        critical_refunding_rate_threshold: r_star,
+        cumulative_call_probability: call_prob,
+        refunding_option_value_pct: refund_option * 100.0,
+        callable_bond_fair_value_pct: callable_val * 100.0,
+    }
+}
+
 #[cfg(test)]
 mod mauer_lewellen_tax_timing_tests {
     use super::*;
@@ -5082,5 +5168,51 @@ mod mauer_lewellen_tax_timing_tests {
             assert!(ad_val.d[j].abs() > 1e-6);
             assert!((ad_val.d[j] - fd).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn test_sarkar_callable_bond_refunding_probability_ad_and_invariants() {
+        let spec = SarkarCallableRefundingSpec {
+            spot_short_rate: 0.048,
+            coupon_rate: 0.068,
+            call_price: 1.02,
+            refunding_cost_rate: 0.012,
+            corporate_tax_rate: 0.25,
+            rate_drift: -0.015,
+            rate_volatility: 0.18,
+            bond_maturity: 12.0,
+            refunding_horizon: 3.0,
+        };
+        let m = evaluate_sarkar_callable_bond_refunding_probability(&spec);
+        assert!(
+            m.critical_refunding_rate_threshold > 0.01
+                && m.critical_refunding_rate_threshold < spec.spot_short_rate
+        );
+        assert!(m.cumulative_call_probability > 0.01 && m.cumulative_call_probability < 0.99);
+        assert!(m.refunding_option_value_pct > 0.0);
+        assert!(m.callable_bond_fair_value_pct > 50.0);
+
+        use ql_ad::Dual;
+        let spec_d = SarkarCallableRefundingSpec {
+            spot_short_rate: Dual::<5>::variable(0.048, 0),
+            coupon_rate: Dual::<5>::variable(0.068, 1),
+            call_price: Dual::<5>::variable(1.02, 2),
+            refunding_cost_rate: Dual::<5>::variable(0.012, 3),
+            corporate_tax_rate: Dual::<5>::from_value(0.25),
+            rate_drift: Dual::<5>::from_value(-0.015),
+            rate_volatility: Dual::<5>::variable(0.18, 4),
+            bond_maturity: Dual::<5>::from_value(12.0),
+            refunding_horizon: Dual::<5>::from_value(3.0),
+        };
+        let md = evaluate_sarkar_callable_bond_refunding_probability(&spec_d);
+        assert!(
+            (md.callable_bond_fair_value_pct.val - m.callable_bond_fair_value_pct).abs() < 1e-12
+        );
+        assert!(
+            md.callable_bond_fair_value_pct
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
     }
 }

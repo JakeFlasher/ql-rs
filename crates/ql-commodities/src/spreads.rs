@@ -6124,6 +6124,94 @@ pub fn evaluate_benth_saltyte_benth_temperature_energy_spread<S: Real>(
     }
 }
 
+/// Specification for the Shimko (1994) nonzero-strike futures spread option model
+/// under Ornstein–Uhlenbeck stochastic convenience yields (*Risk* 7(10), 63–66).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShimkoConvenienceSpreadSpec<S: Real> {
+    /// Futures price on leg 1 $F_1 > 0$.
+    pub futures_leg1: S,
+    /// Futures price on leg 2 $F_2 > 0$.
+    pub futures_leg2: S,
+    /// Spread option strike $K > 0$ for payoff $\max(F_2 - F_1 - K, 0)$.
+    pub spread_strike: S,
+    /// Spot volatility of commodity 1 $\sigma_{S,1} > 0$.
+    pub spot_vol1: S,
+    /// Spot volatility of commodity 2 $\sigma_{S,2} > 0$.
+    pub spot_vol2: S,
+    /// Convenience yield volatility of leg 1 $\sigma_{\delta,1} > 0$.
+    pub convenience_vol1: S,
+    /// Convenience yield volatility of leg 2 $\sigma_{\delta,2} > 0$.
+    pub convenience_vol2: S,
+    /// Convenience yield mean-reversion speed $\kappa_\delta > 0$.
+    pub convenience_mean_reversion: S,
+    /// Cross-commodity correlation $\rho_{12} \in (-1, 1)$.
+    pub cross_correlation: S,
+    /// Spot-convenience correlation $\rho_{S\delta} \in (-1, 1)$.
+    pub spot_convenience_correlation: S,
+    /// Risk-free discount rate $r$.
+    pub risk_free_rate: S,
+    /// Option expiry $T_e > 0$ and remaining futures tenor $\Delta T = T_f - T_e > 0$.
+    pub option_expiry: S,
+    /// Remaining futures contract tenor after option expiry $\Delta T > 0$.
+    pub remaining_futures_tenor: S,
+}
+
+/// Output metrics for the Shimko (1994) stochastic convenience yield spread option model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShimkoConvenienceSpreadMetrics<S: Real> {
+    /// Effective convenience-adjusted volatility of futures leg 1 $v_1$.
+    pub effective_leg1_volatility: S,
+    /// Effective convenience-adjusted volatility of futures leg 2 $v_2$.
+    pub effective_leg2_volatility: S,
+    /// Composite shifted-lognormal spread volatility $\sigma_{\text{spread}}$.
+    pub composite_spread_volatility: S,
+    /// Analytical spread call option price $V_{\text{spread}}$.
+    pub spread_call_option_price: S,
+}
+
+/// Evaluates the Shimko (1994) nonzero-strike futures spread option with convenience yields.
+pub fn evaluate_shimko_convenience_yield_spread_option<S: Real>(
+    spec: &ShimkoConvenienceSpreadSpec<S>,
+) -> ShimkoConvenienceSpreadMetrics<S> {
+    let kappa = spec.convenience_mean_reversion.max_val(S::from_f64(1e-4));
+    let dt = spec.remaining_futures_tenor.max_val(S::from_f64(1e-4));
+    let b_dt = (S::one() - (-kappa * dt).exp()) / kappa;
+
+    let v1_sq = (spec.spot_vol1 * spec.spot_vol1
+        + spec.convenience_vol1 * spec.convenience_vol1 * b_dt * b_dt
+        - spec.spot_convenience_correlation * spec.spot_vol1 * spec.convenience_vol1 * b_dt * 2.0)
+        .max_val(S::from_f64(1e-6));
+    let v2_sq = (spec.spot_vol2 * spec.spot_vol2
+        + spec.convenience_vol2 * spec.convenience_vol2 * b_dt * b_dt
+        - spec.spot_convenience_correlation * spec.spot_vol2 * spec.convenience_vol2 * b_dt * 2.0)
+        .max_val(S::from_f64(1e-6));
+
+    let v1 = v1_sq.sqrt();
+    let v2 = v2_sq.sqrt();
+
+    let f_adj = (spec.futures_leg1 + spec.spread_strike).max_val(S::from_f64(1e-4));
+    let weight1 = spec.futures_leg1 / f_adj;
+    let spread_var = (v2_sq - spec.cross_correlation * v1 * v2 * weight1 * 2.0
+        + v1_sq * weight1 * weight1)
+        .max_val(S::from_f64(1e-6));
+    let sig_spread = spread_var.sqrt();
+
+    let t_exp = spec.option_expiry.max_val(S::from_f64(1e-4));
+    let sig_sqrt_t = sig_spread * t_exp.sqrt();
+    let d1 = ((spec.futures_leg2 / f_adj).ln() + spread_var * t_exp * 0.5) / sig_sqrt_t;
+    let d2 = d1 - sig_sqrt_t;
+    let disc = (-spec.risk_free_rate * t_exp).exp();
+
+    let price = disc * (spec.futures_leg2 * ql_math::norm_cdf(d1) - f_adj * ql_math::norm_cdf(d2));
+
+    ShimkoConvenienceSpreadMetrics {
+        effective_leg1_volatility: v1,
+        effective_leg2_volatility: v2,
+        composite_spread_volatility: sig_spread,
+        spread_call_option_price: price,
+    }
+}
+
 #[cfg(test)]
 mod benth_saltyte_benth_weather_tests {
     use super::*;
@@ -6178,5 +6266,49 @@ mod benth_saltyte_benth_weather_tests {
             assert!(ad_val.d[j].abs() > 1e-6);
             assert!((ad_val.d[j] - fd).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn test_shimko_convenience_yield_spread_option_ad_and_invariants() {
+        let spec = ShimkoConvenienceSpreadSpec {
+            futures_leg1: 72.0,
+            futures_leg2: 78.5,
+            spread_strike: 4.0,
+            spot_vol1: 0.28,
+            spot_vol2: 0.31,
+            convenience_vol1: 0.18,
+            convenience_vol2: 0.22,
+            convenience_mean_reversion: 1.40,
+            cross_correlation: 0.82,
+            spot_convenience_correlation: 0.45,
+            risk_free_rate: 0.04,
+            option_expiry: 0.5,
+            remaining_futures_tenor: 0.5,
+        };
+        let m = evaluate_shimko_convenience_yield_spread_option(&spec);
+        assert!(m.effective_leg1_volatility > 0.10);
+        assert!(m.effective_leg2_volatility > 0.10);
+        assert!(m.composite_spread_volatility > 0.05);
+        assert!(m.spread_call_option_price > 0.5);
+
+        use ql_ad::Dual;
+        let spec_d = ShimkoConvenienceSpreadSpec {
+            futures_leg1: Dual::<5>::variable(72.0, 0),
+            futures_leg2: Dual::<5>::variable(78.5, 1),
+            spread_strike: Dual::<5>::variable(4.0, 2),
+            spot_vol1: Dual::<5>::from_value(0.28),
+            spot_vol2: Dual::<5>::variable(0.31, 3),
+            convenience_vol1: Dual::<5>::from_value(0.18),
+            convenience_vol2: Dual::<5>::variable(0.22, 4),
+            convenience_mean_reversion: Dual::<5>::from_value(1.40),
+            cross_correlation: Dual::<5>::from_value(0.82),
+            spot_convenience_correlation: Dual::<5>::from_value(0.45),
+            risk_free_rate: Dual::<5>::from_value(0.04),
+            option_expiry: Dual::<5>::from_value(0.5),
+            remaining_futures_tenor: Dual::<5>::from_value(0.5),
+        };
+        let md = evaluate_shimko_convenience_yield_spread_option(&spec_d);
+        assert!((md.spread_call_option_price.val - m.spread_call_option_price).abs() < 1e-12);
+        assert!(md.spread_call_option_price.d.iter().all(|v| v.abs() > 1e-6));
     }
 }

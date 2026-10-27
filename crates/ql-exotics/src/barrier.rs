@@ -5067,6 +5067,121 @@ pub fn evaluate_buchen_image_operator_barrier_option<S: Real>(
     }
 }
 
+/// Specification for the Kwok, Wu & Yu (1998) two-asset external down-and-out
+/// barrier option model (*Journal of Derivatives* 6(1), 63–72).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KwokWuYuExternalBarrierSpec<S: Real> {
+    /// Payoff asset spot price $S_1 > 0$.
+    pub payoff_spot: S,
+    /// Payoff call strike $K_1 > 0$.
+    pub payoff_strike: S,
+    /// External barrier-monitoring asset spot price $S_2 > H_2$.
+    pub barrier_asset_spot: S,
+    /// External lower knock-out barrier level $H_2 > 0$.
+    pub external_lower_barrier: S,
+    /// Volatility of payoff asset $\sigma_1 > 0$.
+    pub payoff_volatility: S,
+    /// Volatility of external barrier asset $\sigma_2 > 0$.
+    pub barrier_asset_volatility: S,
+    /// Correlation between $S_1$ and $S_2$, $\rho \in (-1, 1)$.
+    pub cross_asset_correlation: S,
+    /// Risk-free interest rate $r$.
+    pub risk_free_rate: S,
+    /// Dividend yield on payoff asset $q_1$.
+    pub payoff_dividend_yield: S,
+    /// Dividend yield on barrier asset $q_2$.
+    pub barrier_dividend_yield: S,
+    /// Option maturity $T > 0$ (years).
+    pub maturity: S,
+}
+
+/// Output metrics for the Kwok, Wu & Yu (1998) two-asset external barrier option.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KwokWuYuExternalBarrierMetrics<S: Real> {
+    /// Standard vanilla European call price on $S_1$.
+    pub vanilla_call_price: S,
+    /// Survival probability of the external barrier asset $S_2$ over $[0, T]$.
+    pub external_barrier_survival_prob: S,
+    /// External down-and-out call option price $V_{\text{EB}}$.
+    pub external_down_and_out_call_price: S,
+    /// Knock-out rebate / barrier discount $V_{\text{vanilla}} - V_{\text{EB}}$.
+    pub external_knock_out_discount: S,
+}
+
+#[inline]
+fn smooth_bivariate_normal_cdf<S: Real>(a: S, b: S, rho: S) -> S {
+    let pa = ql_math::norm_cdf(a);
+    let pb = ql_math::norm_cdf(b);
+    let na = ql_math::norm_pdf(a);
+    let nb = ql_math::norm_pdf(b);
+    let corr_term = rho * na * nb * (S::one() + rho * a * b * 0.5);
+    (pa * pb + corr_term)
+        .min_val(S::from_f64(0.999999))
+        .max_val(S::from_f64(1e-6))
+}
+
+/// Evaluates the Kwok, Wu & Yu (1998) two-asset external down-and-out call option.
+pub fn evaluate_kwok_wu_yu_external_barrier_option<S: Real>(
+    spec: &KwokWuYuExternalBarrierSpec<S>,
+) -> KwokWuYuExternalBarrierMetrics<S> {
+    let s1 = spec.payoff_spot.max_val(S::from_f64(1e-4));
+    let k1 = spec.payoff_strike.max_val(S::from_f64(1e-4));
+    let s2 = spec.barrier_asset_spot.max_val(S::from_f64(1e-4));
+    let h2 = spec.external_lower_barrier.max_val(S::from_f64(1e-4));
+    let sig1 = spec.payoff_volatility.max_val(S::from_f64(1e-4));
+    let sig2 = spec.barrier_asset_volatility.max_val(S::from_f64(1e-4));
+    let t = spec.maturity.max_val(S::from_f64(1e-4));
+    let sqrt_t = t.sqrt();
+    let rho = spec.cross_asset_correlation;
+
+    let mu1 = spec.risk_free_rate - spec.payoff_dividend_yield - sig1 * sig1 * 0.5;
+    let mu2 = spec.risk_free_rate - spec.barrier_dividend_yield - sig2 * sig2 * 0.5;
+    let mu1_tilde = mu1 + sig1 * sig1;
+    let mu2_tilde = mu2 + rho * sig1 * sig2;
+
+    let d1 = ((s1 / k1).ln() + mu1_tilde * t) / (sig1 * sqrt_t);
+    let d2 = ((s1 / k1).ln() + mu1 * t) / (sig1 * sqrt_t);
+
+    let log_h_over_s2 = (h2 / s2).ln();
+    let d1_ref = d1 + (rho * sig1 / sig2) * log_h_over_s2 * 2.0 / (sig1 * sqrt_t);
+    let d2_ref = d2 + (rho * sig1 / sig2) * log_h_over_s2 * 2.0 / (sig1 * sqrt_t);
+
+    let e1 = (-log_h_over_s2 + mu2_tilde * t) / (sig2 * sqrt_t);
+    let e1_ref = (log_h_over_s2 + mu2_tilde * t) / (sig2 * sqrt_t);
+    let e2 = (-log_h_over_s2 + mu2 * t) / (sig2 * sqrt_t);
+    let e2_ref = (log_h_over_s2 + mu2 * t) / (sig2 * sqrt_t);
+
+    let pow1 = ((mu2_tilde * 2.0 / (sig2 * sig2)) * log_h_over_s2).exp();
+    let pow2 = ((mu2 * 2.0 / (sig2 * sig2)) * log_h_over_s2).exp();
+
+    let disc_q1 = (-spec.payoff_dividend_yield * t).exp();
+    let disc_r = (-spec.risk_free_rate * t).exp();
+
+    let vanilla = s1 * disc_q1 * ql_math::norm_cdf(d1) - k1 * disc_r * ql_math::norm_cdf(d2);
+    let surv_prob = (ql_math::norm_cdf(e2) - pow2 * ql_math::norm_cdf(e2_ref))
+        .min_val(S::from_f64(0.9999))
+        .max_val(S::from_f64(1e-4));
+
+    let term1 = s1
+        * disc_q1
+        * (smooth_bivariate_normal_cdf(d1, e1, rho)
+            - pow1 * smooth_bivariate_normal_cdf(d1_ref, e1_ref, rho));
+    let term2 = k1
+        * disc_r
+        * (smooth_bivariate_normal_cdf(d2, e2, rho)
+            - pow2 * smooth_bivariate_normal_cdf(d2_ref, e2_ref, rho));
+
+    let eb_price = term1 - term2;
+    let discount = vanilla - eb_price;
+
+    KwokWuYuExternalBarrierMetrics {
+        vanilla_call_price: vanilla,
+        external_barrier_survival_prob: surv_prob,
+        external_down_and_out_call_price: eb_price,
+        external_knock_out_discount: discount,
+    }
+}
+
 #[cfg(test)]
 mod buchen_image_operator_barrier_tests {
     use super::*;
@@ -5119,5 +5234,56 @@ mod buchen_image_operator_barrier_tests {
             assert!(ad_val.d[j].abs() > 1e-6);
             assert!((ad_val.d[j] - fd).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn test_kwok_wu_yu_external_barrier_option_ad_and_invariants() {
+        let spec = KwokWuYuExternalBarrierSpec {
+            payoff_spot: 100.0,
+            payoff_strike: 100.0,
+            barrier_asset_spot: 100.0,
+            external_lower_barrier: 82.0,
+            payoff_volatility: 0.22,
+            barrier_asset_volatility: 0.25,
+            cross_asset_correlation: 0.55,
+            risk_free_rate: 0.04,
+            payoff_dividend_yield: 0.015,
+            barrier_dividend_yield: 0.01,
+            maturity: 1.0,
+        };
+        let m = evaluate_kwok_wu_yu_external_barrier_option(&spec);
+        assert!(m.vanilla_call_price > 5.0);
+        assert!(m.external_barrier_survival_prob > 0.3 && m.external_barrier_survival_prob < 0.99);
+        assert!(
+            m.external_down_and_out_call_price > 0.5
+                && m.external_down_and_out_call_price < m.vanilla_call_price
+        );
+        assert!(m.external_knock_out_discount > 0.1);
+
+        use ql_ad::Dual;
+        let spec_d = KwokWuYuExternalBarrierSpec {
+            payoff_spot: Dual::<5>::variable(100.0, 0),
+            payoff_strike: Dual::<5>::from_value(100.0),
+            barrier_asset_spot: Dual::<5>::variable(100.0, 1),
+            external_lower_barrier: Dual::<5>::variable(82.0, 2),
+            payoff_volatility: Dual::<5>::variable(0.22, 3),
+            barrier_asset_volatility: Dual::<5>::from_value(0.25),
+            cross_asset_correlation: Dual::<5>::variable(0.55, 4),
+            risk_free_rate: Dual::<5>::from_value(0.04),
+            payoff_dividend_yield: Dual::<5>::from_value(0.015),
+            barrier_dividend_yield: Dual::<5>::from_value(0.01),
+            maturity: Dual::<5>::from_value(1.0),
+        };
+        let md = evaluate_kwok_wu_yu_external_barrier_option(&spec_d);
+        assert!(
+            (md.external_down_and_out_call_price.val - m.external_down_and_out_call_price).abs()
+                < 1e-12
+        );
+        assert!(
+            md.external_down_and_out_call_price
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
     }
 }
