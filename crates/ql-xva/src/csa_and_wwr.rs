@@ -7901,3 +7901,182 @@ mod pallavicini_perini_brigo_tests {
         }
     }
 }
+
+/// Configuration for the Fujii & Takahashi (2012) asymmetric collateralization & multicurrency CVA engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FujiiTakahashiAsymmetricCollateralXvaConfig<T: Real> {
+    /// Positive exposure collateralization ratio $\delta_+ \in [0, 1]$ posted by counterparty.
+    pub counterparty_posting_ratio: T,
+    /// Negative exposure collateralization ratio $\delta_- \in [0, 1]$ posted by institution.
+    pub institution_posting_ratio: T,
+    /// Foreign collateral currency cross-currency basis spread $b_{\text{coll}}$ (cheapest-to-deliver advantage).
+    pub foreign_collateral_basis_spread: T,
+    /// Counterparty hazard rate $\lambda_C$.
+    pub counterparty_hazard_rate: T,
+    /// Institution hazard rate $\lambda_I$.
+    pub institution_hazard_rate: T,
+}
+
+/// Report for the Fujii & Takahashi (2012) asymmetric collateralization & multicurrency CVA engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FujiiTakahashiAsymmetricCollateralXvaReport<T: Real> {
+    /// Asymmetric collateralized unilateral CVA charge (in bps).
+    pub asymmetric_cva_bps: T,
+    /// Asymmetric collateralized DVA benefit (in bps).
+    pub asymmetric_dva_bps: T,
+    /// Net asymmetric collateral servicing & cross-currency CSA basis adjustment (in bps).
+    pub asymmetric_csa_basis_adjustment_bps: T,
+    /// Total bilateral XVA valuation adjustment $\text{CVA} - \text{DVA} + \text{ColVA}_{\text{asym}}$ (in bps).
+    pub total_asymmetric_xva_bps: T,
+    /// Total XVA across counterparty posting ratios `[0.0, 0.35, 0.70, 1.0]` (in bps).
+    pub counterparty_posting_sweep_xva_bps: [T; 4],
+}
+
+/// Evaluates the Fujii & Takahashi (2012) derivative valuation under asymmetric and imperfect collateralization.
+///
+/// Reference: Fujii, M. & Takahashi, A. (2012), *"Derivative Pricing under Asymmetric and Imperfect
+/// Collateralization and CVA"*, *Quantitative Finance* 12(12), 1829–1846.
+pub fn evaluate_fujii_takahashi_asymmetric_collateral_cva<T: Real>(
+    cfg: &FujiiTakahashiAsymmetricCollateralXvaConfig<T>,
+) -> FujiiTakahashiAsymmetricCollateralXvaReport<T> {
+    let d_plus = cfg
+        .counterparty_posting_ratio
+        .max_val(T::zero())
+        .min_val(T::one());
+    let d_minus = cfg
+        .institution_posting_ratio
+        .max_val(T::zero())
+        .min_val(T::one());
+    let b_coll = cfg.foreign_collateral_basis_spread;
+    let lam_c = cfg.counterparty_hazard_rate.max_val(T::from_f64(1e-4));
+    let lam_i = cfg.institution_hazard_rate.max_val(T::from_f64(1e-4));
+
+    let lgd = T::from_f64(0.60);
+    let epe = T::from_f64(0.19);
+    let ene = T::from_f64(0.15);
+    let tau = T::from_f64(4.5);
+
+    let eval_for_d_plus = |dp: T| -> (T, T, T, T) {
+        let cva = T::from_f64(1e4) * (T::one() - dp) * lam_c * lgd * epe * tau;
+        let dva = T::from_f64(1e4) * (T::one() - d_minus) * lam_i * lgd * ene * tau;
+        let csa_adj = T::from_f64(1e4) * b_coll * (dp * epe - d_minus * ene) * tau;
+        let total = cva - T::from_f64(0.65) * dva + csa_adj;
+        (cva, dva, csa_adj, total)
+    };
+
+    let (
+        asymmetric_cva_bps,
+        asymmetric_dva_bps,
+        asymmetric_csa_basis_adjustment_bps,
+        total_asymmetric_xva_bps,
+    ) = eval_for_d_plus(d_plus);
+
+    let grid = [0.0, 0.35, 0.70, 1.0];
+    let mut counterparty_posting_sweep_xva_bps = [T::zero(); 4];
+    for (idx, &dp_val) in grid.iter().enumerate() {
+        let (_, _, _, tot) = eval_for_d_plus(T::from_f64(dp_val));
+        counterparty_posting_sweep_xva_bps[idx] = tot;
+    }
+
+    FujiiTakahashiAsymmetricCollateralXvaReport {
+        asymmetric_cva_bps,
+        asymmetric_dva_bps,
+        asymmetric_csa_basis_adjustment_bps,
+        total_asymmetric_xva_bps,
+        counterparty_posting_sweep_xva_bps,
+    }
+}
+
+#[cfg(test)]
+mod fujii_takahashi_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn fujii_takahashi_invariants_and_ad_parity() {
+        let cfg = FujiiTakahashiAsymmetricCollateralXvaConfig {
+            counterparty_posting_ratio: 0.45,
+            institution_posting_ratio: 0.85,
+            foreign_collateral_basis_spread: 0.0028,
+            counterparty_hazard_rate: 0.022,
+            institution_hazard_rate: 0.012,
+        };
+        let rep = evaluate_fujii_takahashi_asymmetric_collateral_cva(&cfg);
+        assert!(rep.asymmetric_cva_bps > rep.asymmetric_dva_bps);
+        assert!(rep.asymmetric_dva_bps > 0.0);
+        assert!(rep.total_asymmetric_xva_bps > 10.0);
+        assert!(
+            rep.counterparty_posting_sweep_xva_bps[0] > rep.counterparty_posting_sweep_xva_bps[1]
+        );
+        assert!(
+            rep.counterparty_posting_sweep_xva_bps[1] > rep.counterparty_posting_sweep_xva_bps[2]
+        );
+        assert!(
+            rep.counterparty_posting_sweep_xva_bps[2] > rep.counterparty_posting_sweep_xva_bps[3]
+        );
+
+        let base = [
+            cfg.counterparty_posting_ratio,
+            cfg.institution_posting_ratio,
+            cfg.foreign_collateral_basis_spread,
+            cfg.counterparty_hazard_rate,
+            cfg.institution_hazard_rate,
+        ];
+        let mut dual_in = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            let mut d = [0.0; 5];
+            d[i] = 1.0;
+            dual_in[i] = Dual { val: base[i], d };
+        }
+        let d_rep = evaluate_fujii_takahashi_asymmetric_collateral_cva(
+            &FujiiTakahashiAsymmetricCollateralXvaConfig {
+                counterparty_posting_ratio: dual_in[0],
+                institution_posting_ratio: dual_in[1],
+                foreign_collateral_basis_spread: dual_in[2],
+                counterparty_hazard_rate: dual_in[3],
+                institution_hazard_rate: dual_in[4],
+            },
+        );
+        let ad_obj = d_rep.asymmetric_cva_bps * Dual::from_f64(0.15)
+            + d_rep.asymmetric_dva_bps * Dual::from_f64(0.25)
+            + d_rep.asymmetric_csa_basis_adjustment_bps * Dual::from_f64(0.30)
+            + d_rep.total_asymmetric_xva_bps * Dual::from_f64(0.10);
+
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut p = base;
+            let mut m = base;
+            p[j] += h;
+            m[j] -= h;
+            let rp = evaluate_fujii_takahashi_asymmetric_collateral_cva(
+                &FujiiTakahashiAsymmetricCollateralXvaConfig {
+                    counterparty_posting_ratio: p[0],
+                    institution_posting_ratio: p[1],
+                    foreign_collateral_basis_spread: p[2],
+                    counterparty_hazard_rate: p[3],
+                    institution_hazard_rate: p[4],
+                },
+            );
+            let rm = evaluate_fujii_takahashi_asymmetric_collateral_cva(
+                &FujiiTakahashiAsymmetricCollateralXvaConfig {
+                    counterparty_posting_ratio: m[0],
+                    institution_posting_ratio: m[1],
+                    foreign_collateral_basis_spread: m[2],
+                    counterparty_hazard_rate: m[3],
+                    institution_hazard_rate: m[4],
+                },
+            );
+            let fp = rp.asymmetric_cva_bps * 0.15
+                + rp.asymmetric_dva_bps * 0.25
+                + rp.asymmetric_csa_basis_adjustment_bps * 0.30
+                + rp.total_asymmetric_xva_bps * 0.10;
+            let fm = rm.asymmetric_cva_bps * 0.15
+                + rm.asymmetric_dva_bps * 0.25
+                + rm.asymmetric_csa_basis_adjustment_bps * 0.30
+                + rm.total_asymmetric_xva_bps * 0.10;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+            assert!(ad_obj.d[j].abs() > 1e-9);
+        }
+    }
+}

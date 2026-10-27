@@ -4230,3 +4230,174 @@ mod bansal_shaliastovich_bond_uncertainty_tests {
         }
     }
 }
+
+/// Configuration for the Fontaine & Garcia (2012) bond age liquidity & funding factor term structure engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FontaineGarciaBondLiquidityConfig<T: Real> {
+    /// Latent funding-liquidity factor level $L_t$ (standardized units).
+    pub funding_liquidity_factor: T,
+    /// Off-the-run bond age $a_i$ (in years since issuance).
+    pub bond_age_years: T,
+    /// Repo specialness / collateral scarcity spread $s_{\text{repo}}$ (in bps).
+    pub repo_specialness_bps: T,
+    /// Aggregate intermediary shadow-cost of capital $\lambda_{\text{fund}}$.
+    pub intermediary_funding_shadow_cost: T,
+    /// Decay rate $\kappa_a$ of on-the-run liquidity advantage across bond age.
+    pub age_liquidity_decay_rate: T,
+}
+
+/// Report for the Fontaine & Garcia (2012) bond age liquidity & funding factor term structure engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FontaineGarciaBondLiquidityReport<T: Real> {
+    /// On-the-run vs. off-the-run yield spread (illiquidity discount, in bps) at bond age $a_i$.
+    pub off_the_run_yield_spread_bps: T,
+    /// Expected 1-year excess bond return reduction due to funding liquidity tightened conditions (in bps).
+    pub liquidity_adjusted_bond_risk_premium_bps: T,
+    /// On-the-run price premium (% of par) over an identical-cashflow off-the-run Treasury.
+    pub on_the_run_price_premium_pct: T,
+    /// Campbell-Shiller excess return predictability increment $\Delta R^2_{\text{liq}} \in (0, 1)$.
+    pub excess_return_predictability_r2_gain: T,
+    /// Off-the-run liquidity yield spread across bond ages `[0.25Y, 1.0Y, 2.5Y, 5.0Y]` (in bps).
+    pub age_profile_yield_spreads_bps: [T; 4],
+}
+
+/// Evaluates the Fontaine & Garcia (2012) arbitrage-free bond liquidity factor & on-the-run premium model.
+///
+/// Reference: Fontaine, J.-S. & Garcia, R. (2012), *"Bond Liquidity Premia"*,
+/// *Review of Financial Studies* 25(4), 1207–1254.
+pub fn evaluate_fontaine_garcia_bond_liquidity_funding_factor<T: Real>(
+    cfg: &FontaineGarciaBondLiquidityConfig<T>,
+) -> FontaineGarciaBondLiquidityReport<T> {
+    let l_fac = cfg.funding_liquidity_factor.max_val(T::from_f64(0.05));
+    let age = cfg.bond_age_years.max_val(T::from_f64(0.05));
+    let repo_bps = cfg.repo_specialness_bps.max_val(T::from_f64(1.0));
+    let lam_fund = cfg
+        .intermediary_funding_shadow_cost
+        .max_val(T::from_f64(0.05));
+    let kap_a = cfg.age_liquidity_decay_rate.max_val(T::from_f64(0.10));
+
+    let spread_at_age = |a_yr: T| -> T {
+        let age_saturation = T::one() - (-kap_a * a_yr).exp();
+        (T::from_f64(4.5) * l_fac * (T::one() + T::from_f64(0.65) * lam_fund)
+            + T::from_f64(0.38) * repo_bps)
+            * age_saturation
+    };
+
+    let off_the_run_yield_spread_bps = spread_at_age(age);
+    let eff_duration = T::from_f64(6.8);
+    let on_the_run_price_premium_pct =
+        eff_duration * off_the_run_yield_spread_bps * T::from_f64(1e-2);
+
+    let liquidity_adjusted_bond_risk_premium_bps = T::from_f64(115.0)
+        - T::from_f64(28.0) * l_fac * lam_fund
+        + T::from_f64(0.45) * off_the_run_yield_spread_bps;
+
+    let signal = l_fac * lam_fund + T::from_f64(0.01) * repo_bps;
+    let excess_return_predictability_r2_gain =
+        (signal * signal) / (signal * signal + T::from_f64(1.25));
+
+    let ages = [0.25, 1.0, 2.5, 5.0];
+    let mut age_profile_yield_spreads_bps = [T::zero(); 4];
+    for (idx, &a_val) in ages.iter().enumerate() {
+        age_profile_yield_spreads_bps[idx] = spread_at_age(T::from_f64(a_val));
+    }
+
+    FontaineGarciaBondLiquidityReport {
+        off_the_run_yield_spread_bps,
+        liquidity_adjusted_bond_risk_premium_bps,
+        on_the_run_price_premium_pct,
+        excess_return_predictability_r2_gain,
+        age_profile_yield_spreads_bps,
+    }
+}
+
+#[cfg(test)]
+mod fontaine_garcia_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn fontaine_garcia_invariants_and_ad_parity() {
+        let cfg = FontaineGarciaBondLiquidityConfig {
+            funding_liquidity_factor: 1.35,
+            bond_age_years: 2.0,
+            repo_specialness_bps: 24.0,
+            intermediary_funding_shadow_cost: 0.55,
+            age_liquidity_decay_rate: 0.85,
+        };
+        let rep = evaluate_fontaine_garcia_bond_liquidity_funding_factor(&cfg);
+        assert!(rep.off_the_run_yield_spread_bps > 10.0);
+        assert!(rep.on_the_run_price_premium_pct > 0.5);
+        assert!(
+            rep.excess_return_predictability_r2_gain > 0.15
+                && rep.excess_return_predictability_r2_gain < 1.0
+        );
+        assert!(rep.age_profile_yield_spreads_bps[3] > rep.age_profile_yield_spreads_bps[2]);
+        assert!(rep.age_profile_yield_spreads_bps[2] > rep.age_profile_yield_spreads_bps[1]);
+        assert!(rep.age_profile_yield_spreads_bps[1] > rep.age_profile_yield_spreads_bps[0]);
+
+        let base = [
+            cfg.funding_liquidity_factor,
+            cfg.bond_age_years,
+            cfg.repo_specialness_bps,
+            cfg.intermediary_funding_shadow_cost,
+            cfg.age_liquidity_decay_rate,
+        ];
+        let mut dual_in = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            let mut d = [0.0; 5];
+            d[i] = 1.0;
+            dual_in[i] = Dual { val: base[i], d };
+        }
+        let d_rep = evaluate_fontaine_garcia_bond_liquidity_funding_factor(
+            &FontaineGarciaBondLiquidityConfig {
+                funding_liquidity_factor: dual_in[0],
+                bond_age_years: dual_in[1],
+                repo_specialness_bps: dual_in[2],
+                intermediary_funding_shadow_cost: dual_in[3],
+                age_liquidity_decay_rate: dual_in[4],
+            },
+        );
+        let ad_obj = d_rep.off_the_run_yield_spread_bps * Dual::from_f64(0.1)
+            + d_rep.liquidity_adjusted_bond_risk_premium_bps * Dual::from_f64(0.05)
+            + d_rep.on_the_run_price_premium_pct * Dual::from_f64(2.0)
+            + d_rep.excess_return_predictability_r2_gain * Dual::from_f64(5.0);
+
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut p = base;
+            let mut m = base;
+            p[j] += h;
+            m[j] -= h;
+            let rp = evaluate_fontaine_garcia_bond_liquidity_funding_factor(
+                &FontaineGarciaBondLiquidityConfig {
+                    funding_liquidity_factor: p[0],
+                    bond_age_years: p[1],
+                    repo_specialness_bps: p[2],
+                    intermediary_funding_shadow_cost: p[3],
+                    age_liquidity_decay_rate: p[4],
+                },
+            );
+            let rm = evaluate_fontaine_garcia_bond_liquidity_funding_factor(
+                &FontaineGarciaBondLiquidityConfig {
+                    funding_liquidity_factor: m[0],
+                    bond_age_years: m[1],
+                    repo_specialness_bps: m[2],
+                    intermediary_funding_shadow_cost: m[3],
+                    age_liquidity_decay_rate: m[4],
+                },
+            );
+            let fp = rp.off_the_run_yield_spread_bps * 0.1
+                + rp.liquidity_adjusted_bond_risk_premium_bps * 0.05
+                + rp.on_the_run_price_premium_pct * 2.0
+                + rp.excess_return_predictability_r2_gain * 5.0;
+            let fm = rm.off_the_run_yield_spread_bps * 0.1
+                + rm.liquidity_adjusted_bond_risk_premium_bps * 0.05
+                + rm.on_the_run_price_premium_pct * 2.0
+                + rm.excess_return_predictability_r2_gain * 5.0;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+            assert!(ad_obj.d[j].abs() > 1e-9);
+        }
+    }
+}

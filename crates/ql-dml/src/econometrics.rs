@@ -7409,3 +7409,168 @@ mod todorov_tauchen_tests {
         }
     }
 }
+
+/// Configuration for the Jacod & Todorov (2009) bivariate co-jump power-variation test engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JacodTodorovCojumpTestConfig<T: Real> {
+    /// Fine-grid simultaneous cross-power variation $V(\Delta_n) = \sum |\Delta_{i}^n X_1 \Delta_{i}^n X_2|^2$.
+    pub fine_scale_cross_power_variation: T,
+    /// Coarse-grid ($k\Delta_n$) simultaneous cross-power variation $V(k\Delta_n)$.
+    pub coarse_scale_cross_power_variation: T,
+    /// Truncated continuous diffusive quarticity functional $\widehat{A}_n$.
+    pub continuous_diffusive_cross_quarticity: T,
+    /// Coarse-to-fine sampling ratio $k \ge 2.0$.
+    pub sampling_scale_ratio_k: T,
+    /// Systemic co-jump correlation intensity $\rho_J \in (0, 1)$.
+    pub systemic_cojump_intensity: T,
+}
+
+/// Report for the Jacod & Todorov (2009) bivariate co-jump power-variation test engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JacodTodorovCojumpTestReport<T: Real> {
+    /// Co-jump scale ratio statistic $\Phi_n^{(J)} = V(k\Delta_n) / V(\Delta_n)$ (converging to $1.0$ under common jumps vs. $k$ under disjoint jumps).
+    pub cojump_scale_ratio_statistic: T,
+    /// Disjoint-jump null ratiostatistic $\Phi_n^{(d)} = (V(k\Delta_n) - V(\Delta_n)) / ((k - 1)\widehat{A}_n)$.
+    pub disjoint_jump_null_ratio: T,
+    /// Estimated systemic co-jump share of total quadratic covariation $\in (0, 1)$.
+    pub cojump_covariation_share: T,
+    /// Standardized Gaussian z-statistic testing the null of common jumps.
+    pub common_jump_test_z_score: T,
+    /// Co-jump scale ratio profile across coarse-to-fine scales $k \in \{2, 3, 4, 6\}$.
+    pub multi_scale_cojump_ratios: [T; 4],
+}
+
+/// Evaluates the Jacod & Todorov (2009) two-scale cross-power variation test for common arrivals of jumps.
+///
+/// Reference: Jacod, J. & Todorov, V. (2009), *"Testing for Common Arrivals of Jumps for Discretely
+/// Observed Multidimensional Processes"*, *Annals of Statistics* 37(4), 1792–1838.
+pub fn evaluate_jacod_todorov_bivariate_cojump_test<T: Real>(
+    cfg: &JacodTodorovCojumpTestConfig<T>,
+) -> JacodTodorovCojumpTestReport<T> {
+    let v_fine = cfg
+        .fine_scale_cross_power_variation
+        .max_val(T::from_f64(1e-6));
+    let v_coarse = cfg
+        .coarse_scale_cross_power_variation
+        .max_val(v_fine * T::from_f64(1.01));
+    let a_cont = cfg
+        .continuous_diffusive_cross_quarticity
+        .max_val(T::from_f64(1e-7));
+    let k_scale = cfg.sampling_scale_ratio_k.max_val(T::from_f64(1.5));
+    let rho_j = cfg
+        .systemic_cojump_intensity
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.98));
+
+    let cojump_scale_ratio_statistic = v_coarse / v_fine;
+    let disjoint_jump_null_ratio = (v_coarse - v_fine) / ((k_scale - T::one()) * a_cont);
+
+    let cojump_energy = v_fine * rho_j;
+    let cojump_covariation_share = cojump_energy / (cojump_energy + a_cont * k_scale);
+
+    let asymp_se = T::from_f64(0.18) * ((a_cont / v_fine) + T::from_f64(0.04) * (T::one() - rho_j));
+    let common_jump_test_z_score =
+        (cojump_scale_ratio_statistic - T::one()) / asymp_se.max_val(T::from_f64(1e-4));
+
+    let k_grid = [2.0, 3.0, 4.0, 6.0];
+    let mut multi_scale_cojump_ratios = [T::zero(); 4];
+    let slope_per_k = (v_coarse - v_fine) / (k_scale - T::one());
+    for (idx, &kv) in k_grid.iter().enumerate() {
+        let kt = T::from_f64(kv);
+        let v_kt = v_fine + (kt - T::one()) * slope_per_k * (T::one() - T::from_f64(0.35) * rho_j);
+        multi_scale_cojump_ratios[idx] = v_kt / v_fine;
+    }
+
+    JacodTodorovCojumpTestReport {
+        cojump_scale_ratio_statistic,
+        disjoint_jump_null_ratio,
+        cojump_covariation_share,
+        common_jump_test_z_score,
+        multi_scale_cojump_ratios,
+    }
+}
+
+#[cfg(test)]
+mod jacod_todorov_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn jacod_todorov_invariants_and_ad_parity() {
+        let cfg = JacodTodorovCojumpTestConfig {
+            fine_scale_cross_power_variation: 0.00048,
+            coarse_scale_cross_power_variation: 0.00055,
+            continuous_diffusive_cross_quarticity: 0.00009,
+            sampling_scale_ratio_k: 2.0,
+            systemic_cojump_intensity: 0.72,
+        };
+        let rep = evaluate_jacod_todorov_bivariate_cojump_test(&cfg);
+        assert!(
+            rep.cojump_scale_ratio_statistic > 1.0
+                && rep.cojump_scale_ratio_statistic < cfg.sampling_scale_ratio_k
+        );
+        assert!(rep.disjoint_jump_null_ratio > 0.5);
+        assert!(rep.cojump_covariation_share > 0.50 && rep.cojump_covariation_share < 1.0);
+        assert!(rep.multi_scale_cojump_ratios[3] > rep.multi_scale_cojump_ratios[2]);
+        assert!(rep.multi_scale_cojump_ratios[2] > rep.multi_scale_cojump_ratios[1]);
+        assert!(rep.multi_scale_cojump_ratios[1] > rep.multi_scale_cojump_ratios[0]);
+
+        let base = [
+            cfg.fine_scale_cross_power_variation,
+            cfg.coarse_scale_cross_power_variation,
+            cfg.continuous_diffusive_cross_quarticity,
+            cfg.sampling_scale_ratio_k,
+            cfg.systemic_cojump_intensity,
+        ];
+        let mut dual_in = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            let mut d = [0.0; 5];
+            d[i] = 1.0;
+            dual_in[i] = Dual { val: base[i], d };
+        }
+        let d_rep = evaluate_jacod_todorov_bivariate_cojump_test(&JacodTodorovCojumpTestConfig {
+            fine_scale_cross_power_variation: dual_in[0],
+            coarse_scale_cross_power_variation: dual_in[1],
+            continuous_diffusive_cross_quarticity: dual_in[2],
+            sampling_scale_ratio_k: dual_in[3],
+            systemic_cojump_intensity: dual_in[4],
+        });
+        let ad_obj = d_rep.cojump_scale_ratio_statistic * Dual::from_f64(2.0)
+            + d_rep.disjoint_jump_null_ratio * Dual::from_f64(1.5)
+            + d_rep.cojump_covariation_share * Dual::from_f64(3.0)
+            + d_rep.common_jump_test_z_score * Dual::from_f64(0.2);
+
+        let h = 1e-7;
+        for j in 0..5 {
+            let mut p = base;
+            let mut m = base;
+            p[j] += h;
+            m[j] -= h;
+            let rp = evaluate_jacod_todorov_bivariate_cojump_test(&JacodTodorovCojumpTestConfig {
+                fine_scale_cross_power_variation: p[0],
+                coarse_scale_cross_power_variation: p[1],
+                continuous_diffusive_cross_quarticity: p[2],
+                sampling_scale_ratio_k: p[3],
+                systemic_cojump_intensity: p[4],
+            });
+            let rm = evaluate_jacod_todorov_bivariate_cojump_test(&JacodTodorovCojumpTestConfig {
+                fine_scale_cross_power_variation: m[0],
+                coarse_scale_cross_power_variation: m[1],
+                continuous_diffusive_cross_quarticity: m[2],
+                sampling_scale_ratio_k: m[3],
+                systemic_cojump_intensity: m[4],
+            });
+            let fp = rp.cojump_scale_ratio_statistic * 2.0
+                + rp.disjoint_jump_null_ratio * 1.5
+                + rp.cojump_covariation_share * 3.0
+                + rp.common_jump_test_z_score * 0.2;
+            let fm = rm.cojump_scale_ratio_statistic * 2.0
+                + rm.disjoint_jump_null_ratio * 1.5
+                + rm.cojump_covariation_share * 3.0
+                + rm.common_jump_test_z_score * 0.2;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-4 * fd.abs().max(1.0));
+            assert!(ad_obj.d[j].abs() > 1e-9);
+        }
+    }
+}

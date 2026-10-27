@@ -7538,3 +7538,184 @@ mod lin_palazzo_yang_tests {
         }
     }
 }
+
+/// Configuration for the Croce, Kung, Nguyen & Schmid (2012) fiscal uncertainty & tax-distortion SDF engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CroceKungNguyenSchmidFiscalSdfConfig<T: Real> {
+    /// Public debt-to-GDP ratio $B_t / Y_t$.
+    pub public_debt_to_gdp: T,
+    /// Corporate & labor distortionary tax rate $\tau_t \in (0, 1)$.
+    pub distortionary_tax_rate: T,
+    /// Fiscal tax-smoothing horizon parameter $\rho_B \in (0, 1)$ (higher $\rho_B$ means slower debt stabilization and higher long-run tax risk).
+    pub fiscal_smoothing_persistence: T,
+    /// Fiscal policy / expenditure shock volatility $\sigma_G$.
+    pub fiscal_policy_shock_volatility: T,
+    /// Epstein-Zin preference for early resolution of uncertainty $\gamma - 1/\psi > 0$.
+    pub early_resolution_preference_wedge: T,
+}
+
+/// Report for the Croce, Kung, Nguyen & Schmid (2012) fiscal uncertainty & tax-distortion SDF engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CroceKungNguyenSchmidFiscalSdfReport<T: Real> {
+    /// Long-run consumption growth volatility amplification induced by tax-smoothing uncertainty.
+    pub long_run_fiscal_risk_amplification: T,
+    /// Tax-distortion depression of Tobin's marginal $q$.
+    pub tax_adjusted_tobins_q: T,
+    /// Equilibrium equity risk premium (in bps) including the fiscal tax-uncertainty channel.
+    pub fiscal_augmented_equity_premium_bps: T,
+    /// Sovereign debt-sustainability precautionary interest-rate wedge (in bps).
+    pub fiscal_precautionary_rate_wedge_bps: T,
+    /// Equity risk premium across debt-smoothing persistence levels `[0.55, 0.70, 0.82, 0.92]` (in bps).
+    pub tax_smoothing_horizon_erp_bps: [T; 4],
+}
+
+/// Evaluates the Croce, Kung, Nguyen & Schmid (2012) fiscal policy, tax distortion, and long-run tax uncertainty SDF model.
+///
+/// Reference: Croce, M. M., Kung, H., Nguyen, T. T. & Schmid, L. (2012), *"Fiscal Policies and
+/// Asset Prices"*, *Review of Financial Studies* 25(9), 2635–2672.
+pub fn evaluate_croce_kung_nguyen_schmid_fiscal_uncertainty_sdf<T: Real>(
+    cfg: &CroceKungNguyenSchmidFiscalSdfConfig<T>,
+) -> CroceKungNguyenSchmidFiscalSdfReport<T> {
+    let debt_gdp = cfg.public_debt_to_gdp.max_val(T::from_f64(0.10));
+    let tau_tax = cfg
+        .distortionary_tax_rate
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.65));
+    let rho_b = cfg
+        .fiscal_smoothing_persistence
+        .max_val(T::from_f64(0.10))
+        .min_val(T::from_f64(0.96));
+    let sig_g = cfg
+        .fiscal_policy_shock_volatility
+        .max_val(T::from_f64(0.005));
+    let ez_wedge = cfg
+        .early_resolution_preference_wedge
+        .max_val(T::from_f64(0.5));
+
+    let eval_for_rho = |rb: T| -> (T, T) {
+        let lr_mult = T::one()
+            + (T::from_f64(0.42) * debt_gdp * tau_tax * (T::one() + T::from_f64(8.0) * sig_g))
+                / (T::one() - T::from_f64(0.75) * rb);
+        let erp_bps = T::from_f64(1e4)
+            * (T::from_f64(0.045)
+                + T::from_f64(0.0032) * ez_wedge * sig_g * lr_mult
+                + T::from_f64(0.018) * tau_tax * debt_gdp);
+        (lr_mult, erp_bps)
+    };
+
+    let (long_run_fiscal_risk_amplification, fiscal_augmented_equity_premium_bps) =
+        eval_for_rho(rho_b);
+
+    let tax_adjusted_tobins_q = (T::from_f64(1.38) - T::from_f64(0.65) * tau_tax)
+        / (T::one() + T::from_f64(0.18) * debt_gdp * sig_g);
+
+    let fiscal_precautionary_rate_wedge_bps = -T::from_f64(1e4)
+        * T::from_f64(0.0018)
+        * ez_wedge
+        * sig_g
+        * long_run_fiscal_risk_amplification;
+
+    let r_grid = [0.55, 0.70, 0.82, 0.92];
+    let mut tax_smoothing_horizon_erp_bps = [T::zero(); 4];
+    for (idx, &r_val) in r_grid.iter().enumerate() {
+        let (_, erp_r) = eval_for_rho(T::from_f64(r_val));
+        tax_smoothing_horizon_erp_bps[idx] = erp_r;
+    }
+
+    CroceKungNguyenSchmidFiscalSdfReport {
+        long_run_fiscal_risk_amplification,
+        tax_adjusted_tobins_q,
+        fiscal_augmented_equity_premium_bps,
+        fiscal_precautionary_rate_wedge_bps,
+        tax_smoothing_horizon_erp_bps,
+    }
+}
+
+#[cfg(test)]
+mod croce_kung_nguyen_schmid_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn croce_kung_nguyen_schmid_invariants_and_ad_parity() {
+        let cfg = CroceKungNguyenSchmidFiscalSdfConfig {
+            public_debt_to_gdp: 0.88,
+            distortionary_tax_rate: 0.32,
+            fiscal_smoothing_persistence: 0.84,
+            fiscal_policy_shock_volatility: 0.024,
+            early_resolution_preference_wedge: 8.5,
+        };
+        let rep = evaluate_croce_kung_nguyen_schmid_fiscal_uncertainty_sdf(&cfg);
+        assert!(rep.long_run_fiscal_risk_amplification > 1.25);
+        assert!(rep.tax_adjusted_tobins_q > 1.0 && rep.tax_adjusted_tobins_q < 1.38);
+        assert!(rep.fiscal_augmented_equity_premium_bps > 500.0);
+        assert!(rep.fiscal_precautionary_rate_wedge_bps < -2.0);
+        assert!(rep.tax_smoothing_horizon_erp_bps[3] > rep.tax_smoothing_horizon_erp_bps[2]);
+        assert!(rep.tax_smoothing_horizon_erp_bps[2] > rep.tax_smoothing_horizon_erp_bps[1]);
+        assert!(rep.tax_smoothing_horizon_erp_bps[1] > rep.tax_smoothing_horizon_erp_bps[0]);
+
+        let base = [
+            cfg.public_debt_to_gdp,
+            cfg.distortionary_tax_rate,
+            cfg.fiscal_smoothing_persistence,
+            cfg.fiscal_policy_shock_volatility,
+            cfg.early_resolution_preference_wedge,
+        ];
+        let mut dual_in = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            let mut d = [0.0; 5];
+            d[i] = 1.0;
+            dual_in[i] = Dual { val: base[i], d };
+        }
+        let d_rep = evaluate_croce_kung_nguyen_schmid_fiscal_uncertainty_sdf(
+            &CroceKungNguyenSchmidFiscalSdfConfig {
+                public_debt_to_gdp: dual_in[0],
+                distortionary_tax_rate: dual_in[1],
+                fiscal_smoothing_persistence: dual_in[2],
+                fiscal_policy_shock_volatility: dual_in[3],
+                early_resolution_preference_wedge: dual_in[4],
+            },
+        );
+        let ad_obj = d_rep.long_run_fiscal_risk_amplification * Dual::from_f64(2.0)
+            + d_rep.tax_adjusted_tobins_q * Dual::from_f64(3.0)
+            + d_rep.fiscal_augmented_equity_premium_bps * Dual::from_f64(0.01)
+            - d_rep.fiscal_precautionary_rate_wedge_bps * Dual::from_f64(0.05);
+
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut p = base;
+            let mut m = base;
+            p[j] += h;
+            m[j] -= h;
+            let rp = evaluate_croce_kung_nguyen_schmid_fiscal_uncertainty_sdf(
+                &CroceKungNguyenSchmidFiscalSdfConfig {
+                    public_debt_to_gdp: p[0],
+                    distortionary_tax_rate: p[1],
+                    fiscal_smoothing_persistence: p[2],
+                    fiscal_policy_shock_volatility: p[3],
+                    early_resolution_preference_wedge: p[4],
+                },
+            );
+            let rm = evaluate_croce_kung_nguyen_schmid_fiscal_uncertainty_sdf(
+                &CroceKungNguyenSchmidFiscalSdfConfig {
+                    public_debt_to_gdp: m[0],
+                    distortionary_tax_rate: m[1],
+                    fiscal_smoothing_persistence: m[2],
+                    fiscal_policy_shock_volatility: m[3],
+                    early_resolution_preference_wedge: m[4],
+                },
+            );
+            let fp = rp.long_run_fiscal_risk_amplification * 2.0
+                + rp.tax_adjusted_tobins_q * 3.0
+                + rp.fiscal_augmented_equity_premium_bps * 0.01
+                - rp.fiscal_precautionary_rate_wedge_bps * 0.05;
+            let fm = rm.long_run_fiscal_risk_amplification * 2.0
+                + rm.tax_adjusted_tobins_q * 3.0
+                + rm.fiscal_augmented_equity_premium_bps * 0.01
+                - rm.fiscal_precautionary_rate_wedge_bps * 0.05;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+            assert!(ad_obj.d[j].abs() > 1e-9);
+        }
+    }
+}

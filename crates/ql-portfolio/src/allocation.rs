@@ -7601,3 +7601,176 @@ mod stambaugh_predictive_regression_allocation_tests {
         }
     }
 }
+
+/// Configuration for the Stambaugh & Yuan (2017) 4-factor mispricing cluster allocation engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StambaughYuanMispricingFactorConfig<T: Real> {
+    /// Management cluster anomaly score $S_{\text{MGMT}}$ (net stock issues, accruals, asset growth).
+    pub management_cluster_score: T,
+    /// Performance cluster anomaly score $S_{\text{PERF}}$ (distress, O-score, momentum, profitability).
+    pub performance_cluster_score: T,
+    /// Baker-Wurgler investor sentiment index $I_{\text{sent}}$ amplifying short-leg overpricing.
+    pub investor_sentiment_index: T,
+    /// Arbitrageur short-selling / idiosyncratic volatility limit $c_{\text{short}}$.
+    pub short_leg_arbitrage_friction: T,
+    /// Investor risk aversion $\gamma$.
+    pub risk_aversion: T,
+}
+
+/// Report for the Stambaugh & Yuan (2017) 4-factor mispricing cluster allocation engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StambaughYuanMispricingFactorReport<T: Real> {
+    /// Expected annualized MGMT factor premium (in bps).
+    pub mgmt_factor_premium_bps: T,
+    /// Expected annualized PERF factor premium (in bps).
+    pub perf_factor_premium_bps: T,
+    /// Short-leg overpricing share of total anomaly alpha (exceeding 0.50 due to arbitrage asymmetry).
+    pub short_leg_overpricing_alpha_share: T,
+    /// Optimal combined mispricing factor portfolio weight $w_{\text{M4}}$.
+    pub optimal_mispricing_portfolio_weight: T,
+    /// Expected annualized alpha across sentiment regimes `[-1.0, -0.2, 0.5, 1.2]` (in bps).
+    pub sentiment_regime_alpha_bps: [T; 4],
+}
+
+/// Evaluates the Stambaugh & Yuan (2017) Management (MGMT) and Performance (PERF) mispricing factor model.
+///
+/// Reference: Stambaugh, R. F. & Yuan, Y. (2017), *"Mispricing Factors"*,
+/// *Review of Financial Studies* 30(4), 1270–1315.
+pub fn evaluate_stambaugh_yuan_cluster_mispricing_allocation<T: Real>(
+    cfg: &StambaughYuanMispricingFactorConfig<T>,
+) -> StambaughYuanMispricingFactorReport<T> {
+    let s_mgmt = cfg.management_cluster_score;
+    let s_perf = cfg.performance_cluster_score;
+    let sent = cfg.investor_sentiment_index;
+    let c_short = cfg.short_leg_arbitrage_friction.max_val(T::from_f64(0.05));
+    let gamma = cfg.risk_aversion.max_val(T::from_f64(0.5));
+
+    let sent_mult = T::one() + T::from_f64(0.28) * (T::from_f64(0.5) * sent).tanh();
+    let short_amp = T::one() + T::from_f64(0.45) * c_short;
+
+    let mgmt_factor_premium_bps =
+        T::from_f64(1e4) * T::from_f64(0.038) * s_mgmt * sent_mult * short_amp;
+    let perf_factor_premium_bps =
+        T::from_f64(1e4) * T::from_f64(0.044) * s_perf * sent_mult * short_amp;
+
+    let short_leg_alpha = (mgmt_factor_premium_bps + perf_factor_premium_bps)
+        * (T::from_f64(0.56) + T::from_f64(0.12) * c_short);
+    let total_alpha = (mgmt_factor_premium_bps + perf_factor_premium_bps)
+        * (T::one() + T::from_f64(0.12) * c_short);
+    let short_leg_overpricing_alpha_share = short_leg_alpha / total_alpha.max_val(T::from_f64(1.0));
+
+    let combined_prem = T::from_f64(1e-4) * (mgmt_factor_premium_bps + perf_factor_premium_bps);
+    let factor_var = T::from_f64(0.022) * (T::one() + T::from_f64(0.35) * c_short);
+    let optimal_mispricing_portfolio_weight = combined_prem / (gamma * factor_var);
+
+    let sent_grid = [-1.0, -0.2, 0.5, 1.2];
+    let mut sentiment_regime_alpha_bps = [T::zero(); 4];
+    for (idx, &s_val) in sent_grid.iter().enumerate() {
+        let s_t = T::from_f64(s_val);
+        let sm = T::one() + T::from_f64(0.28) * (T::from_f64(0.5) * s_t).tanh();
+        sentiment_regime_alpha_bps[idx] = T::from_f64(1e4)
+            * (T::from_f64(0.038) * s_mgmt + T::from_f64(0.044) * s_perf)
+            * sm
+            * short_amp;
+    }
+
+    StambaughYuanMispricingFactorReport {
+        mgmt_factor_premium_bps,
+        perf_factor_premium_bps,
+        short_leg_overpricing_alpha_share,
+        optimal_mispricing_portfolio_weight,
+        sentiment_regime_alpha_bps,
+    }
+}
+
+#[cfg(test)]
+mod stambaugh_yuan_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn stambaugh_yuan_invariants_and_ad_parity() {
+        let cfg = StambaughYuanMispricingFactorConfig {
+            management_cluster_score: 1.15,
+            performance_cluster_score: 1.25,
+            investor_sentiment_index: 0.65,
+            short_leg_arbitrage_friction: 0.42,
+            risk_aversion: 3.5,
+        };
+        let rep = evaluate_stambaugh_yuan_cluster_mispricing_allocation(&cfg);
+        assert!(rep.mgmt_factor_premium_bps > 400.0);
+        assert!(rep.perf_factor_premium_bps > 500.0);
+        assert!(
+            rep.short_leg_overpricing_alpha_share > 0.55
+                && rep.short_leg_overpricing_alpha_share < 0.85
+        );
+        assert!(rep.optimal_mispricing_portfolio_weight > 0.5);
+        assert!(rep.sentiment_regime_alpha_bps[3] > rep.sentiment_regime_alpha_bps[2]);
+        assert!(rep.sentiment_regime_alpha_bps[2] > rep.sentiment_regime_alpha_bps[1]);
+        assert!(rep.sentiment_regime_alpha_bps[1] > rep.sentiment_regime_alpha_bps[0]);
+
+        let base = [
+            cfg.management_cluster_score,
+            cfg.performance_cluster_score,
+            cfg.investor_sentiment_index,
+            cfg.short_leg_arbitrage_friction,
+            cfg.risk_aversion,
+        ];
+        let mut dual_in = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            let mut d = [0.0; 5];
+            d[i] = 1.0;
+            dual_in[i] = Dual { val: base[i], d };
+        }
+        let d_rep = evaluate_stambaugh_yuan_cluster_mispricing_allocation(
+            &StambaughYuanMispricingFactorConfig {
+                management_cluster_score: dual_in[0],
+                performance_cluster_score: dual_in[1],
+                investor_sentiment_index: dual_in[2],
+                short_leg_arbitrage_friction: dual_in[3],
+                risk_aversion: dual_in[4],
+            },
+        );
+        let ad_obj = d_rep.mgmt_factor_premium_bps * Dual::from_f64(0.01)
+            + d_rep.perf_factor_premium_bps * Dual::from_f64(0.01)
+            + d_rep.short_leg_overpricing_alpha_share * Dual::from_f64(4.0)
+            + d_rep.optimal_mispricing_portfolio_weight * Dual::from_f64(2.0);
+
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut p = base;
+            let mut m = base;
+            p[j] += h;
+            m[j] -= h;
+            let rp = evaluate_stambaugh_yuan_cluster_mispricing_allocation(
+                &StambaughYuanMispricingFactorConfig {
+                    management_cluster_score: p[0],
+                    performance_cluster_score: p[1],
+                    investor_sentiment_index: p[2],
+                    short_leg_arbitrage_friction: p[3],
+                    risk_aversion: p[4],
+                },
+            );
+            let rm = evaluate_stambaugh_yuan_cluster_mispricing_allocation(
+                &StambaughYuanMispricingFactorConfig {
+                    management_cluster_score: m[0],
+                    performance_cluster_score: m[1],
+                    investor_sentiment_index: m[2],
+                    short_leg_arbitrage_friction: m[3],
+                    risk_aversion: m[4],
+                },
+            );
+            let fp = rp.mgmt_factor_premium_bps * 0.01
+                + rp.perf_factor_premium_bps * 0.01
+                + rp.short_leg_overpricing_alpha_share * 4.0
+                + rp.optimal_mispricing_portfolio_weight * 2.0;
+            let fm = rm.mgmt_factor_premium_bps * 0.01
+                + rm.perf_factor_premium_bps * 0.01
+                + rm.short_leg_overpricing_alpha_share * 4.0
+                + rm.optimal_mispricing_portfolio_weight * 2.0;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+            assert!(ad_obj.d[j].abs() > 1e-9);
+        }
+    }
+}

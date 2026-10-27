@@ -4019,3 +4019,174 @@ mod lustig_stathopoulos_verdelhan_term_carry_tests {
         }
     }
 }
+
+/// Configuration for the Clarida, Davis & Pedersen (2009) FX carry volatility regime & risk-reversal engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClaridaDavisPedersenCarryRegimeConfig<T: Real> {
+    /// Forward interest rate differential $i_f - i_d > 0$.
+    pub interest_rate_differential: T,
+    /// Current global FX realized/implied volatility level $\sigma_{\text{FX}}$.
+    pub fx_volatility_level: T,
+    /// Regime transition threshold volatility $\sigma^*$.
+    pub regime_threshold_volatility: T,
+    /// Low-volatility regime Fama slope $\beta_{\text{low}} < 0$ (forward bias puzzle).
+    pub low_vol_fama_beta: T,
+    /// High-volatility regime crash-unwinding Fama slope $\beta_{\text{high}} > 1$.
+    pub high_vol_unwind_beta: T,
+}
+
+/// Report for the Clarida, Davis & Pedersen (2009) FX carry volatility regime & risk-reversal engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClaridaDavisPedersenCarryRegimeReport<T: Real> {
+    /// Smooth logistic probability $p_{\text{high}}(\sigma_{\text{FX}}) \in (0, 1)$ of being in the high-volatility unwind regime.
+    pub high_volatility_regime_prob: T,
+    /// Regime-blended Fama UIP regression slope $\beta(\sigma_{\text{FX}})$.
+    pub regime_blended_fama_slope: T,
+    /// Expected annualized carry trade excess return $(1 - \beta(\sigma_{\text{FX}}))(i_f - i_d)$ (in bps).
+    pub expected_carry_excess_return_bps: T,
+    /// 25-delta FX risk-reversal skew (in vol points) induced by high-vol carry crash risk.
+    pub implied_risk_reversal_skew_vol_pts: T,
+    /// Expected carry excess returns across FX volatility states `[0.07, 0.11, 0.15, 0.21]` (in bps).
+    pub volatility_regime_carry_returns_bps: [T; 4],
+}
+
+/// Evaluates the Clarida, Davis & Pedersen (2009) volatility-regime-dependent Fama regression and carry crash model.
+///
+/// Reference: Clarida, R., Davis, J. & Pedersen, N. (2009), *"Currency Carry Trade Regimes:
+/// Beyond the Fama Regression"*, *Journal of International Money and Finance* 28(8), 1375–1389.
+pub fn evaluate_clarida_davis_pedersen_fx_carry_vol_regime<T: Real>(
+    cfg: &ClaridaDavisPedersenCarryRegimeConfig<T>,
+) -> ClaridaDavisPedersenCarryRegimeReport<T> {
+    let idiff = cfg.interest_rate_differential.max_val(T::from_f64(0.005));
+    let sig = cfg.fx_volatility_level.max_val(T::from_f64(0.03));
+    let sig_star = cfg.regime_threshold_volatility.max_val(T::from_f64(0.05));
+    let b_low = cfg.low_vol_fama_beta;
+    let b_high = cfg.high_vol_unwind_beta;
+
+    let eval_at_vol = |v_fx: T| -> (T, T, T) {
+        let z = T::from_f64(22.0) * (v_fx - sig_star);
+        let p_high = T::from_f64(0.5) * (T::one() + (T::from_f64(0.5) * z).tanh());
+        let fama_beta = (T::one() - p_high) * b_low + p_high * b_high;
+        let carry_bps = T::from_f64(1e4) * (T::one() - fama_beta) * idiff;
+        (p_high, fama_beta, carry_bps)
+    };
+
+    let (high_volatility_regime_prob, regime_blended_fama_slope, expected_carry_excess_return_bps) =
+        eval_at_vol(sig);
+
+    let implied_risk_reversal_skew_vol_pts = T::from_f64(100.0)
+        * sig
+        * (T::from_f64(0.12) + T::from_f64(0.38) * high_volatility_regime_prob)
+        * (T::one() + T::from_f64(6.0) * idiff);
+
+    let vol_grid = [0.07, 0.11, 0.15, 0.21];
+    let mut volatility_regime_carry_returns_bps = [T::zero(); 4];
+    for (idx, &v_val) in vol_grid.iter().enumerate() {
+        let (_, _, c_bps) = eval_at_vol(T::from_f64(v_val));
+        volatility_regime_carry_returns_bps[idx] = c_bps;
+    }
+
+    ClaridaDavisPedersenCarryRegimeReport {
+        high_volatility_regime_prob,
+        regime_blended_fama_slope,
+        expected_carry_excess_return_bps,
+        implied_risk_reversal_skew_vol_pts,
+        volatility_regime_carry_returns_bps,
+    }
+}
+
+#[cfg(test)]
+mod clarida_davis_pedersen_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn clarida_davis_pedersen_invariants_and_ad_parity() {
+        let cfg = ClaridaDavisPedersenCarryRegimeConfig {
+            interest_rate_differential: 0.045,
+            fx_volatility_level: 0.095,
+            regime_threshold_volatility: 0.135,
+            low_vol_fama_beta: -0.65,
+            high_vol_unwind_beta: 1.55,
+        };
+        let rep = evaluate_clarida_davis_pedersen_fx_carry_vol_regime(&cfg);
+        assert!(rep.high_volatility_regime_prob > 0.05 && rep.high_volatility_regime_prob < 0.45);
+        assert!(rep.regime_blended_fama_slope < 0.0);
+        assert!(rep.expected_carry_excess_return_bps > 450.0);
+        assert!(rep.implied_risk_reversal_skew_vol_pts > 1.5);
+        assert!(
+            rep.volatility_regime_carry_returns_bps[0] > rep.volatility_regime_carry_returns_bps[1]
+        );
+        assert!(
+            rep.volatility_regime_carry_returns_bps[1] > rep.volatility_regime_carry_returns_bps[2]
+        );
+        assert!(
+            rep.volatility_regime_carry_returns_bps[2] > rep.volatility_regime_carry_returns_bps[3]
+        );
+        assert!(rep.volatility_regime_carry_returns_bps[3] < 0.0);
+
+        let base = [
+            cfg.interest_rate_differential,
+            cfg.fx_volatility_level,
+            cfg.regime_threshold_volatility,
+            cfg.low_vol_fama_beta,
+            cfg.high_vol_unwind_beta,
+        ];
+        let mut dual_in = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            let mut d = [0.0; 5];
+            d[i] = 1.0;
+            dual_in[i] = Dual { val: base[i], d };
+        }
+        let d_rep = evaluate_clarida_davis_pedersen_fx_carry_vol_regime(
+            &ClaridaDavisPedersenCarryRegimeConfig {
+                interest_rate_differential: dual_in[0],
+                fx_volatility_level: dual_in[1],
+                regime_threshold_volatility: dual_in[2],
+                low_vol_fama_beta: dual_in[3],
+                high_vol_unwind_beta: dual_in[4],
+            },
+        );
+        let ad_obj = d_rep.high_volatility_regime_prob * Dual::from_f64(3.0)
+            + d_rep.regime_blended_fama_slope * Dual::from_f64(1.5)
+            + d_rep.expected_carry_excess_return_bps * Dual::from_f64(0.02)
+            + d_rep.implied_risk_reversal_skew_vol_pts * Dual::from_f64(0.8);
+
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut p = base;
+            let mut m = base;
+            p[j] += h;
+            m[j] -= h;
+            let rp = evaluate_clarida_davis_pedersen_fx_carry_vol_regime(
+                &ClaridaDavisPedersenCarryRegimeConfig {
+                    interest_rate_differential: p[0],
+                    fx_volatility_level: p[1],
+                    regime_threshold_volatility: p[2],
+                    low_vol_fama_beta: p[3],
+                    high_vol_unwind_beta: p[4],
+                },
+            );
+            let rm = evaluate_clarida_davis_pedersen_fx_carry_vol_regime(
+                &ClaridaDavisPedersenCarryRegimeConfig {
+                    interest_rate_differential: m[0],
+                    fx_volatility_level: m[1],
+                    regime_threshold_volatility: m[2],
+                    low_vol_fama_beta: m[3],
+                    high_vol_unwind_beta: m[4],
+                },
+            );
+            let fp = rp.high_volatility_regime_prob * 3.0
+                + rp.regime_blended_fama_slope * 1.5
+                + rp.expected_carry_excess_return_bps * 0.02
+                + rp.implied_risk_reversal_skew_vol_pts * 0.8;
+            let fm = rm.high_volatility_regime_prob * 3.0
+                + rm.regime_blended_fama_slope * 1.5
+                + rm.expected_carry_excess_return_bps * 0.02
+                + rm.implied_risk_reversal_skew_vol_pts * 0.8;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+            assert!(ad_obj.d[j].abs() > 1e-9);
+        }
+    }
+}

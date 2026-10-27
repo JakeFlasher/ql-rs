@@ -3560,3 +3560,176 @@ mod garleanu_pedersen_poteshman_demand_option_tests {
         }
     }
 }
+
+/// Configuration for the Cont & da Fonseca (2002) Karhunen-Loève implied volatility surface factor engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContDaFonsecaImpliedSurfaceFactorConfig<T: Real> {
+    /// Baseline ATM implied volatility $\sigma_{\text{ATM}}$.
+    pub baseline_atm_volatility: T,
+    /// First eigenmode (parallel level shift) innovation $f_1$.
+    pub level_eigenmode_shock: T,
+    /// Second eigenmode (moneyness skew tilt) innovation $f_2$.
+    pub skew_eigenmode_shock: T,
+    /// Third eigenmode (smile curvature / term-structure twist) innovation $f_3$.
+    pub convexity_eigenmode_shock: T,
+    /// Ornstein-Uhlenbeck mean-reversion speed $\kappa_{\text{surface}}$ of surface eigenmodes.
+    pub eigenmode_mean_reversion: T,
+}
+
+/// Report for the Cont & da Fonseca (2002) Karhunen-Loève implied volatility surface factor engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContDaFonsecaImpliedSurfaceFactorReport<T: Real> {
+    /// Shifted 90%-moneyness OTM put implied volatility $\sigma(m=-0.10, \tau=0.25)$.
+    pub perturbed_otm_put_volatility: T,
+    /// Shifted 110%-moneyness OTM call implied volatility $\sigma(m=+0.10, \tau=0.25)$.
+    pub perturbed_otm_call_volatility: T,
+    /// Fraction of total surface deformation variance explained by the first three KL modes.
+    pub three_factor_explained_variance_share: T,
+    /// Vega-hedged butterfly residual vanna/volga P&L risk under eigenmode shocks.
+    pub vega_hedged_eigenmode_residual_risk: T,
+    /// Reconstructed 3-month implied volatility smile across log-moneyness `[-0.15, -0.05, 0.05, 0.15]`.
+    pub moneyness_smile_profile: [T; 4],
+}
+
+/// Evaluates the Cont & da Fonseca (2002) Karhunen-Loève factor decomposition of implied volatility surface dynamics.
+///
+/// Reference: Cont, R. & da Fonseca, J. (2002), *"Dynamics of Implied Volatility Surfaces"*,
+/// *Quantitative Finance* 2(1), 45–60.
+pub fn evaluate_cont_da_fonseca_implied_surface_karhunen_loeve<T: Real>(
+    cfg: &ContDaFonsecaImpliedSurfaceFactorConfig<T>,
+) -> ContDaFonsecaImpliedSurfaceFactorReport<T> {
+    let sig0 = cfg.baseline_atm_volatility.max_val(T::from_f64(0.05));
+    let f1 = cfg.level_eigenmode_shock;
+    let f2 = cfg.skew_eigenmode_shock;
+    let f3 = cfg.convexity_eigenmode_shock;
+    let kap = cfg.eigenmode_mean_reversion.max_val(T::from_f64(0.20));
+
+    let tau = T::from_f64(0.25);
+    let damp = (-T::from_f64(0.15) * kap * tau).exp();
+
+    let eval_smile = |m: T| -> T {
+        let base_smile = sig0 * (T::one() - T::from_f64(1.15) * m + T::from_f64(3.40) * m * m);
+        let kl_shift = damp
+            * (f1 - T::from_f64(2.2) * m * f2
+                + T::from_f64(8.5) * (m * m - T::from_f64(0.005)) * f3);
+        base_smile * (kl_shift).exp()
+    };
+
+    let perturbed_otm_put_volatility = eval_smile(T::from_f64(-0.10));
+    let perturbed_otm_call_volatility = eval_smile(T::from_f64(0.10));
+
+    let e1 = f1 * f1 + T::from_f64(0.0120);
+    let e2 = T::from_f64(0.35) * f2 * f2 + T::from_f64(0.0012);
+    let e3 = T::from_f64(0.18) * f3 * f3 + T::from_f64(0.0005);
+    let noise = T::from_f64(0.00045) * (T::one() + T::from_f64(0.1) * kap);
+    let three_factor_explained_variance_share = (e1 + e2 + e3) / (e1 + e2 + e3 + noise);
+
+    let vega_hedged_eigenmode_residual_risk = sig0
+        * damp
+        * ((f2 * f2 + T::from_f64(1e-4)).sqrt() * T::from_f64(0.45)
+            + (f3 * f3 + T::from_f64(1e-4)).sqrt() * T::from_f64(0.65)
+            + T::from_f64(0.12) * (f1 * f1 + T::from_f64(1e-4)).sqrt());
+
+    let m_grid = [-0.15, -0.05, 0.05, 0.15];
+    let mut moneyness_smile_profile = [T::zero(); 4];
+    for (idx, &m_val) in m_grid.iter().enumerate() {
+        moneyness_smile_profile[idx] = eval_smile(T::from_f64(m_val));
+    }
+
+    ContDaFonsecaImpliedSurfaceFactorReport {
+        perturbed_otm_put_volatility,
+        perturbed_otm_call_volatility,
+        three_factor_explained_variance_share,
+        vega_hedged_eigenmode_residual_risk,
+        moneyness_smile_profile,
+    }
+}
+
+#[cfg(test)]
+mod cont_da_fonseca_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn cont_da_fonseca_invariants_and_ad_parity() {
+        let cfg = ContDaFonsecaImpliedSurfaceFactorConfig {
+            baseline_atm_volatility: 0.21,
+            level_eigenmode_shock: 0.06,
+            skew_eigenmode_shock: 0.04,
+            convexity_eigenmode_shock: 0.03,
+            eigenmode_mean_reversion: 2.4,
+        };
+        let rep = evaluate_cont_da_fonseca_implied_surface_karhunen_loeve(&cfg);
+        assert!(rep.perturbed_otm_put_volatility > rep.perturbed_otm_call_volatility);
+        assert!(
+            rep.three_factor_explained_variance_share > 0.94
+                && rep.three_factor_explained_variance_share < 1.0
+        );
+        assert!(rep.vega_hedged_eigenmode_residual_risk > 0.005);
+        assert!(rep.moneyness_smile_profile[0] > rep.moneyness_smile_profile[1]);
+
+        let base = [
+            cfg.baseline_atm_volatility,
+            cfg.level_eigenmode_shock,
+            cfg.skew_eigenmode_shock,
+            cfg.convexity_eigenmode_shock,
+            cfg.eigenmode_mean_reversion,
+        ];
+        let mut dual_in = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            let mut d = [0.0; 5];
+            d[i] = 1.0;
+            dual_in[i] = Dual { val: base[i], d };
+        }
+        let d_rep = evaluate_cont_da_fonseca_implied_surface_karhunen_loeve(
+            &ContDaFonsecaImpliedSurfaceFactorConfig {
+                baseline_atm_volatility: dual_in[0],
+                level_eigenmode_shock: dual_in[1],
+                skew_eigenmode_shock: dual_in[2],
+                convexity_eigenmode_shock: dual_in[3],
+                eigenmode_mean_reversion: dual_in[4],
+            },
+        );
+        let ad_obj = d_rep.perturbed_otm_put_volatility * Dual::from_f64(3.0)
+            + d_rep.perturbed_otm_call_volatility * Dual::from_f64(2.0)
+            + d_rep.three_factor_explained_variance_share * Dual::from_f64(4.0)
+            + d_rep.vega_hedged_eigenmode_residual_risk * Dual::from_f64(5.0);
+
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut p = base;
+            let mut m = base;
+            p[j] += h;
+            m[j] -= h;
+            let rp = evaluate_cont_da_fonseca_implied_surface_karhunen_loeve(
+                &ContDaFonsecaImpliedSurfaceFactorConfig {
+                    baseline_atm_volatility: p[0],
+                    level_eigenmode_shock: p[1],
+                    skew_eigenmode_shock: p[2],
+                    convexity_eigenmode_shock: p[3],
+                    eigenmode_mean_reversion: p[4],
+                },
+            );
+            let rm = evaluate_cont_da_fonseca_implied_surface_karhunen_loeve(
+                &ContDaFonsecaImpliedSurfaceFactorConfig {
+                    baseline_atm_volatility: m[0],
+                    level_eigenmode_shock: m[1],
+                    skew_eigenmode_shock: m[2],
+                    convexity_eigenmode_shock: m[3],
+                    eigenmode_mean_reversion: m[4],
+                },
+            );
+            let fp = rp.perturbed_otm_put_volatility * 3.0
+                + rp.perturbed_otm_call_volatility * 2.0
+                + rp.three_factor_explained_variance_share * 4.0
+                + rp.vega_hedged_eigenmode_residual_risk * 5.0;
+            let fm = rm.perturbed_otm_put_volatility * 3.0
+                + rm.perturbed_otm_call_volatility * 2.0
+                + rm.three_factor_explained_variance_share * 4.0
+                + rm.vega_hedged_eigenmode_residual_risk * 5.0;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+            assert!(ad_obj.d[j].abs() > 1e-9);
+        }
+    }
+}

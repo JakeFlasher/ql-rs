@@ -6491,3 +6491,172 @@ mod cont_kukanov_stoikov_tests {
         }
     }
 }
+
+/// Configuration for the Hendershott, Jones & Menkveld (2011) algorithmic trading liquidity & spread decomposition engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HendershottJonesMenkveldAlgoLiquidityConfig<T: Real> {
+    /// Normalized electronic message traffic / algorithmic trading intensity $AT_i$ (messages per $100 volume).
+    pub algorithmic_message_intensity: T,
+    /// Baseline pre-autoquote effective half-spread $s_0$ (in bps).
+    pub baseline_effective_spread_bps: T,
+    /// Baseline adverse-selection price impact component $\pi_0$ (in bps).
+    pub baseline_adverse_selection_bps: T,
+    /// Algorithmic quote-sniping defense efficiency $\eta_{\text{algo}} > 0$.
+    pub algo_quote_defense_efficiency: T,
+    /// Order-processing / inventory holding cost $c_{\text{inv}}$ (in bps).
+    pub inventory_holding_cost_bps: T,
+}
+
+/// Report for the Hendershott, Jones & Menkveld (2011) algorithmic trading liquidity & spread decomposition engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HendershottJonesMenkveldAlgoLiquidityReport<T: Real> {
+    /// Post-AT effective half-spread $ES_i$ (in bps).
+    pub effective_half_spread_bps: T,
+    /// 5-minute price-impact (adverse selection) component $\Delta P_{\text{adv}}$ (in bps).
+    pub adverse_selection_price_impact_bps: T,
+    /// Realized spread (liquidity-provider gross revenue $RS_i = ES_i - \Delta P_{\text{adv}}$, in bps).
+    pub dealer_realized_spread_bps: T,
+    /// Share of price discovery occurring through quotes rather than trades $\in (0, 1)$.
+    pub quote_driven_discovery_share: T,
+    /// Effective half-spread profile across AT intensity levels `[0.5, 1.0, 2.0, 4.0]` (in bps).
+    pub at_intensity_effective_spreads_bps: [T; 4],
+}
+
+/// Evaluates the Hendershott, Jones & Menkveld (2011) algorithmic trading effective/realized spread and adverse selection model.
+///
+/// Reference: Hendershott, T., Jones, C. M. & Menkveld, A. J. (2011), *"Does Algorithmic Trading
+/// Improve Liquidity?"*, *Journal of Finance* 66(1), 1–33.
+pub fn evaluate_hendershott_jones_menkveld_algo_liquidity_spread<T: Real>(
+    cfg: &HendershottJonesMenkveldAlgoLiquidityConfig<T>,
+) -> HendershottJonesMenkveldAlgoLiquidityReport<T> {
+    let at_int = cfg.algorithmic_message_intensity.max_val(T::from_f64(0.10));
+    let s0 = cfg.baseline_effective_spread_bps.max_val(T::from_f64(2.0));
+    let pi0 = cfg.baseline_adverse_selection_bps.max_val(T::from_f64(0.5));
+    let eta = cfg.algo_quote_defense_efficiency.max_val(T::from_f64(0.05));
+    let c_inv = cfg.inventory_holding_cost_bps.max_val(T::from_f64(0.2));
+
+    let eval_at_intensity = |at_lvl: T| -> (T, T, T) {
+        let adv_sel = pi0 / (T::one() + T::from_f64(0.55) * eta * at_lvl);
+        let realized = c_inv * (T::one() + T::from_f64(0.22) * (at_lvl / (T::one() + at_lvl)))
+            + T::from_f64(0.08) * s0 * (-T::from_f64(0.15) * at_lvl).exp();
+        let eff_spread = adv_sel + realized;
+        (eff_spread, adv_sel, realized)
+    };
+
+    let (effective_half_spread_bps, adverse_selection_price_impact_bps, dealer_realized_spread_bps) =
+        eval_at_intensity(at_int);
+
+    let quote_info = T::from_f64(0.45) + T::from_f64(0.50) * eta * at_int;
+    let quote_driven_discovery_share =
+        quote_info / (quote_info + T::from_f64(0.35) + T::from_f64(0.02) * pi0);
+
+    let grid = [0.5, 1.0, 2.0, 4.0];
+    let mut at_intensity_effective_spreads_bps = [T::zero(); 4];
+    for (idx, &a_val) in grid.iter().enumerate() {
+        let (es_a, _, _) = eval_at_intensity(T::from_f64(a_val));
+        at_intensity_effective_spreads_bps[idx] = es_a;
+    }
+
+    HendershottJonesMenkveldAlgoLiquidityReport {
+        effective_half_spread_bps,
+        adverse_selection_price_impact_bps,
+        dealer_realized_spread_bps,
+        quote_driven_discovery_share,
+        at_intensity_effective_spreads_bps,
+    }
+}
+
+#[cfg(test)]
+mod hendershott_jones_menkveld_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn hendershott_jones_menkveld_invariants_and_ad_parity() {
+        let cfg = HendershottJonesMenkveldAlgoLiquidityConfig {
+            algorithmic_message_intensity: 2.2,
+            baseline_effective_spread_bps: 9.5,
+            baseline_adverse_selection_bps: 5.8,
+            algo_quote_defense_efficiency: 0.75,
+            inventory_holding_cost_bps: 1.9,
+        };
+        let rep = evaluate_hendershott_jones_menkveld_algo_liquidity_spread(&cfg);
+        assert!(rep.effective_half_spread_bps < cfg.baseline_effective_spread_bps);
+        assert!(rep.adverse_selection_price_impact_bps < cfg.baseline_adverse_selection_bps);
+        assert!(rep.dealer_realized_spread_bps > 1.5);
+        assert!(rep.quote_driven_discovery_share > 0.60 && rep.quote_driven_discovery_share < 1.0);
+        assert!(
+            rep.at_intensity_effective_spreads_bps[0] > rep.at_intensity_effective_spreads_bps[1]
+        );
+        assert!(
+            rep.at_intensity_effective_spreads_bps[1] > rep.at_intensity_effective_spreads_bps[2]
+        );
+        assert!(
+            rep.at_intensity_effective_spreads_bps[2] > rep.at_intensity_effective_spreads_bps[3]
+        );
+
+        let base = [
+            cfg.algorithmic_message_intensity,
+            cfg.baseline_effective_spread_bps,
+            cfg.baseline_adverse_selection_bps,
+            cfg.algo_quote_defense_efficiency,
+            cfg.inventory_holding_cost_bps,
+        ];
+        let mut dual_in = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            let mut d = [0.0; 5];
+            d[i] = 1.0;
+            dual_in[i] = Dual { val: base[i], d };
+        }
+        let d_rep = evaluate_hendershott_jones_menkveld_algo_liquidity_spread(
+            &HendershottJonesMenkveldAlgoLiquidityConfig {
+                algorithmic_message_intensity: dual_in[0],
+                baseline_effective_spread_bps: dual_in[1],
+                baseline_adverse_selection_bps: dual_in[2],
+                algo_quote_defense_efficiency: dual_in[3],
+                inventory_holding_cost_bps: dual_in[4],
+            },
+        );
+        let ad_obj = d_rep.effective_half_spread_bps * Dual::from_f64(0.30)
+            + d_rep.adverse_selection_price_impact_bps * Dual::from_f64(0.25)
+            + d_rep.dealer_realized_spread_bps * Dual::from_f64(0.45)
+            + d_rep.quote_driven_discovery_share * Dual::from_f64(3.0);
+
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut p = base;
+            let mut m = base;
+            p[j] += h;
+            m[j] -= h;
+            let rp = evaluate_hendershott_jones_menkveld_algo_liquidity_spread(
+                &HendershottJonesMenkveldAlgoLiquidityConfig {
+                    algorithmic_message_intensity: p[0],
+                    baseline_effective_spread_bps: p[1],
+                    baseline_adverse_selection_bps: p[2],
+                    algo_quote_defense_efficiency: p[3],
+                    inventory_holding_cost_bps: p[4],
+                },
+            );
+            let rm = evaluate_hendershott_jones_menkveld_algo_liquidity_spread(
+                &HendershottJonesMenkveldAlgoLiquidityConfig {
+                    algorithmic_message_intensity: m[0],
+                    baseline_effective_spread_bps: m[1],
+                    baseline_adverse_selection_bps: m[2],
+                    algo_quote_defense_efficiency: m[3],
+                    inventory_holding_cost_bps: m[4],
+                },
+            );
+            let fp = rp.effective_half_spread_bps * 0.30
+                + rp.adverse_selection_price_impact_bps * 0.25
+                + rp.dealer_realized_spread_bps * 0.45
+                + rp.quote_driven_discovery_share * 3.0;
+            let fm = rm.effective_half_spread_bps * 0.30
+                + rm.adverse_selection_price_impact_bps * 0.25
+                + rm.dealer_realized_spread_bps * 0.45
+                + rm.quote_driven_discovery_share * 3.0;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+            assert!(ad_obj.d[j].abs() > 1e-9);
+        }
+    }
+}

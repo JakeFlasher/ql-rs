@@ -4891,3 +4891,178 @@ mod oehmke_zawadowski_cds_anatomy_tests {
         }
     }
 }
+
+/// Configuration for the Hull, Predescu & White (2004) CDS-bond basis & rating announcement anticipation engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HullPredescuWhiteCdsRatingBasisConfig<T: Real> {
+    /// Observed corporate bond yield $y_{\text{bond}}$ (in bps).
+    pub corporate_bond_yield_bps: T,
+    /// Swap-rate benchmark risk-free reference rate $r_{\text{swap}}$ (in bps).
+    pub benchmark_swap_rate_bps: T,
+    /// True Treasury-to-swap benchmark liquidity offset $s_{\text{swap-treas}}$ (in bps).
+    pub swap_treasury_offset_bps: T,
+    /// Credit rating review-for-downgrade signal intensity $\theta_{\text{watch}} \ge 0$.
+    pub negative_watch_signal_intensity: T,
+    /// Cheapest-to-deliver (CTD) restructuring option value $v_{\text{CTD}}$ (in bps).
+    pub ctd_delivery_option_bps: T,
+}
+
+/// Report for the Hull, Predescu & White (2004) CDS-bond basis & rating announcement anticipation engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HullPredescuWhiteCdsRatingBasisReport<T: Real> {
+    /// Implied risk-free benchmark rate $r^* = r_{\text{swap}} - \alpha s_{\text{swap-treas}}$ (in bps) from CDS-bond parity.
+    pub implied_risk_free_benchmark_bps: T,
+    /// Equilibrium 5-year CDS par spread $s_{\text{CDS}}$ (in bps) including CTD delivery option and rating anticipation.
+    pub equilibrium_cds_spread_bps: T,
+    /// Observed CDS-bond basis $s_{\text{CDS}} - (y_{\text{bond}} - r_{\text{swap}})$ (in bps).
+    pub cds_bond_basis_bps: T,
+    /// Pre-announcement cumulative abnormal CDS spread widening (in bps) over `[-30, -1]` trading days.
+    pub pre_downgrade_anticipation_widening_bps: T,
+    /// Event-window cumulative CDS spread jump profile `[-30d, -10d, 0d, +10d]` (in bps).
+    pub rating_event_window_spread_jumps_bps: [T; 4],
+}
+
+/// Evaluates the Hull, Predescu & White (2004) CDS-bond basis, implied risk-free rate, and rating event study model.
+///
+/// Reference: Hull, J., Predescu, M. & White, A. (2004), *"The Relationship Between Credit Default
+/// Swap Spreads, Bond Yields, and Credit Rating Announcements"*, *Journal of Banking & Finance* 28(11), 2789–2811.
+pub fn evaluate_hull_predescu_white_cds_bond_rating_basis<T: Real>(
+    cfg: &HullPredescuWhiteCdsRatingBasisConfig<T>,
+) -> HullPredescuWhiteCdsRatingBasisReport<T> {
+    let y_bond = cfg.corporate_bond_yield_bps.max_val(T::from_f64(50.0));
+    let r_swap = cfg.benchmark_swap_rate_bps.max_val(T::from_f64(10.0));
+    let s_st = cfg.swap_treasury_offset_bps.max_val(T::from_f64(1.0));
+    let watch = cfg
+        .negative_watch_signal_intensity
+        .max_val(T::from_f64(0.05));
+    let ctd_bps = cfg.ctd_delivery_option_bps.max_val(T::from_f64(0.5));
+
+    let implied_risk_free_benchmark_bps = r_swap - T::from_f64(0.18) * s_st;
+    let bond_spread_over_swap = y_bond - r_swap;
+    let pre_downgrade_anticipation_widening_bps =
+        T::from_f64(14.5) * watch * (T::one() + T::from_f64(0.002) * bond_spread_over_swap);
+
+    let equilibrium_cds_spread_bps = bond_spread_over_swap
+        + ctd_bps
+        + T::from_f64(0.18) * s_st
+        + T::from_f64(0.65) * pre_downgrade_anticipation_widening_bps;
+    let cds_bond_basis_bps = equilibrium_cds_spread_bps - bond_spread_over_swap;
+
+    let rating_event_window_spread_jumps_bps = [
+        T::from_f64(0.35) * pre_downgrade_anticipation_widening_bps,
+        T::from_f64(0.75) * pre_downgrade_anticipation_widening_bps,
+        pre_downgrade_anticipation_widening_bps + T::from_f64(0.25) * ctd_bps,
+        pre_downgrade_anticipation_widening_bps
+            + T::from_f64(0.35) * ctd_bps
+            + T::from_f64(0.08) * s_st,
+    ];
+
+    HullPredescuWhiteCdsRatingBasisReport {
+        implied_risk_free_benchmark_bps,
+        equilibrium_cds_spread_bps,
+        cds_bond_basis_bps,
+        pre_downgrade_anticipation_widening_bps,
+        rating_event_window_spread_jumps_bps,
+    }
+}
+
+#[cfg(test)]
+mod hull_predescu_white_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn hull_predescu_white_invariants_and_ad_parity() {
+        let cfg = HullPredescuWhiteCdsRatingBasisConfig {
+            corporate_bond_yield_bps: 540.0,
+            benchmark_swap_rate_bps: 380.0,
+            swap_treasury_offset_bps: 35.0,
+            negative_watch_signal_intensity: 1.25,
+            ctd_delivery_option_bps: 11.0,
+        };
+        let rep = evaluate_hull_predescu_white_cds_bond_rating_basis(&cfg);
+        assert!(rep.implied_risk_free_benchmark_bps < cfg.benchmark_swap_rate_bps);
+        assert!(
+            rep.implied_risk_free_benchmark_bps
+                > cfg.benchmark_swap_rate_bps - cfg.swap_treasury_offset_bps
+        );
+        assert!(rep.cds_bond_basis_bps > 15.0);
+        assert!(rep.pre_downgrade_anticipation_widening_bps > 15.0);
+        assert!(
+            rep.rating_event_window_spread_jumps_bps[3]
+                > rep.rating_event_window_spread_jumps_bps[2]
+        );
+        assert!(
+            rep.rating_event_window_spread_jumps_bps[2]
+                > rep.rating_event_window_spread_jumps_bps[1]
+        );
+        assert!(
+            rep.rating_event_window_spread_jumps_bps[1]
+                > rep.rating_event_window_spread_jumps_bps[0]
+        );
+
+        let base = [
+            cfg.corporate_bond_yield_bps,
+            cfg.benchmark_swap_rate_bps,
+            cfg.swap_treasury_offset_bps,
+            cfg.negative_watch_signal_intensity,
+            cfg.ctd_delivery_option_bps,
+        ];
+        let mut dual_in = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            let mut d = [0.0; 5];
+            d[i] = 1.0;
+            dual_in[i] = Dual { val: base[i], d };
+        }
+        let d_rep = evaluate_hull_predescu_white_cds_bond_rating_basis(
+            &HullPredescuWhiteCdsRatingBasisConfig {
+                corporate_bond_yield_bps: dual_in[0],
+                benchmark_swap_rate_bps: dual_in[1],
+                swap_treasury_offset_bps: dual_in[2],
+                negative_watch_signal_intensity: dual_in[3],
+                ctd_delivery_option_bps: dual_in[4],
+            },
+        );
+        let ad_obj = d_rep.implied_risk_free_benchmark_bps * Dual::from_f64(0.05)
+            + d_rep.equilibrium_cds_spread_bps * Dual::from_f64(0.10)
+            + d_rep.cds_bond_basis_bps * Dual::from_f64(0.15)
+            + d_rep.pre_downgrade_anticipation_widening_bps * Dual::from_f64(0.20);
+
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut p = base;
+            let mut m = base;
+            p[j] += h;
+            m[j] -= h;
+            let rp = evaluate_hull_predescu_white_cds_bond_rating_basis(
+                &HullPredescuWhiteCdsRatingBasisConfig {
+                    corporate_bond_yield_bps: p[0],
+                    benchmark_swap_rate_bps: p[1],
+                    swap_treasury_offset_bps: p[2],
+                    negative_watch_signal_intensity: p[3],
+                    ctd_delivery_option_bps: p[4],
+                },
+            );
+            let rm = evaluate_hull_predescu_white_cds_bond_rating_basis(
+                &HullPredescuWhiteCdsRatingBasisConfig {
+                    corporate_bond_yield_bps: m[0],
+                    benchmark_swap_rate_bps: m[1],
+                    swap_treasury_offset_bps: m[2],
+                    negative_watch_signal_intensity: m[3],
+                    ctd_delivery_option_bps: m[4],
+                },
+            );
+            let fp = rp.implied_risk_free_benchmark_bps * 0.05
+                + rp.equilibrium_cds_spread_bps * 0.10
+                + rp.cds_bond_basis_bps * 0.15
+                + rp.pre_downgrade_anticipation_widening_bps * 0.20;
+            let fm = rm.implied_risk_free_benchmark_bps * 0.05
+                + rm.equilibrium_cds_spread_bps * 0.10
+                + rm.cds_bond_basis_bps * 0.15
+                + rm.pre_downgrade_anticipation_widening_bps * 0.20;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+            assert!(ad_obj.d[j].abs() > 1e-9);
+        }
+    }
+}

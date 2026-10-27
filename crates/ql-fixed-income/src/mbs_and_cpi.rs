@@ -5732,3 +5732,172 @@ mod kang_pflueger_corporate_inflation_risk_tests {
         }
     }
 }
+
+/// Configuration for the Kitsul & Wright (2013) options-implied inflation probability density engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KitsulWrightInflationOptionDensityConfig<T: Real> {
+    /// Forward breakeven inflation rate $\pi^e$.
+    pub mean_inflation_expectation: T,
+    /// ATM inflation cap/floor implied volatility $\sigma_\pi$.
+    pub atm_inflation_volatility: T,
+    /// Downside deflation floor wing skew $\xi_{\text{defl}}$.
+    pub deflation_wing_skew: T,
+    /// Upside high-inflation cap tail kurtosis $\kappa_{\text{tail}}$.
+    pub tail_kurtosis_parameter: T,
+    /// Pricing kernel aversion to deflationary slump $\gamma_{\text{defl}}$.
+    pub deflation_state_price_aversion: T,
+}
+
+/// Report for the Kitsul & Wright (2013) options-implied inflation probability density engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KitsulWrightInflationOptionDensityReport<T: Real> {
+    /// Risk-neutral ($\mathbb{Q}$) probability of deflation $\mathbb{Q}(\pi_T < 0)$.
+    pub risk_neutral_deflation_prob: T,
+    /// Physical ($\mathbb{P}$) probability of deflation $\mathbb{P}(\pi_T < 0)$ after Radon-Nikodym adjustment.
+    pub physical_deflation_prob: T,
+    /// Risk-neutral probability of high inflation $\mathbb{Q}(\pi_T > 4\%)$.
+    pub risk_neutral_high_inflation_prob: T,
+    /// Deflation state-price density ratio $\mathbb{Q}(\pi_T < 0) / \mathbb{P}(\pi_T < 0) > 1$.
+    pub deflation_radon_nikodym_wedge: T,
+    /// Breeden-Litzenberger implied tail probabilities across strikes `[0.0%, 1.0%, 3.0%, 4.0%]`.
+    pub strike_tail_probability_curve: [T; 4],
+}
+
+/// Evaluates the Kitsul & Wright (2013) CPI cap/floor Breeden-Litzenberger inflation density and tail risk model.
+///
+/// Reference: Kitsul, Y. & Wright, J. H. (2013), *"The Economics of Options-Implied Inflation
+/// Probability Densities"*, *Journal of Financial Economics* 110(3), 696–711.
+pub fn evaluate_kitsul_wright_inflation_caps_floors_density<T: Real>(
+    cfg: &KitsulWrightInflationOptionDensityConfig<T>,
+) -> KitsulWrightInflationOptionDensityReport<T> {
+    let mu_pi = cfg.mean_inflation_expectation;
+    let sig_pi = cfg.atm_inflation_volatility.max_val(T::from_f64(0.003));
+    let skew_d = cfg.deflation_wing_skew.max_val(T::from_f64(0.01));
+    let kurt = cfg.tail_kurtosis_parameter.max_val(T::from_f64(0.01));
+    let gam_d = cfg
+        .deflation_state_price_aversion
+        .max_val(T::from_f64(0.05));
+
+    let norm_cdf = |z: T| -> T {
+        let c = T::from_f64(0.7978845608);
+        let z3 = z * z * z;
+        T::from_f64(0.5) * (T::one() + (c * (z + T::from_f64(0.044715) * z3)).tanh())
+    };
+
+    let eff_down_vol = sig_pi * (T::one() + T::from_f64(0.45) * skew_d + T::from_f64(0.20) * kurt);
+    let z_zero = -mu_pi / eff_down_vol;
+    let risk_neutral_deflation_prob = norm_cdf(z_zero);
+
+    let rn_multiplier = (gam_d * (sig_pi * T::from_f64(25.0) + T::from_f64(0.30) * skew_d)).exp();
+    let physical_deflation_prob = risk_neutral_deflation_prob / rn_multiplier;
+    let deflation_radon_nikodym_wedge = rn_multiplier;
+
+    let eff_up_vol = sig_pi * (T::one() + T::from_f64(0.35) * kurt);
+    let z_high = (mu_pi - T::from_f64(0.04)) / eff_up_vol;
+    let risk_neutral_high_inflation_prob = norm_cdf(z_high);
+
+    let strikes = [0.0, 0.01, 0.03, 0.04];
+    let mut strike_tail_probability_curve = [T::zero(); 4];
+    for (idx, &k_pi) in strikes.iter().enumerate() {
+        let k_t = T::from_f64(k_pi);
+        let z_k = (k_t - mu_pi) / (sig_pi * (T::one() + T::from_f64(0.25) * kurt));
+        strike_tail_probability_curve[idx] = norm_cdf(z_k);
+    }
+
+    KitsulWrightInflationOptionDensityReport {
+        risk_neutral_deflation_prob,
+        physical_deflation_prob,
+        risk_neutral_high_inflation_prob,
+        deflation_radon_nikodym_wedge,
+        strike_tail_probability_curve,
+    }
+}
+
+#[cfg(test)]
+mod kitsul_wright_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kitsul_wright_invariants_and_ad_parity() {
+        let cfg = KitsulWrightInflationOptionDensityConfig {
+            mean_inflation_expectation: 0.019,
+            atm_inflation_volatility: 0.014,
+            deflation_wing_skew: 0.35,
+            tail_kurtosis_parameter: 0.28,
+            deflation_state_price_aversion: 0.65,
+        };
+        let rep = evaluate_kitsul_wright_inflation_caps_floors_density(&cfg);
+        assert!(rep.risk_neutral_deflation_prob > rep.physical_deflation_prob);
+        assert!(rep.physical_deflation_prob > 0.02);
+        assert!(rep.risk_neutral_high_inflation_prob > 0.02);
+        assert!(rep.deflation_radon_nikodym_wedge > 1.2);
+        assert!(rep.strike_tail_probability_curve[3] > rep.strike_tail_probability_curve[2]);
+        assert!(rep.strike_tail_probability_curve[2] > rep.strike_tail_probability_curve[1]);
+        assert!(rep.strike_tail_probability_curve[1] > rep.strike_tail_probability_curve[0]);
+
+        let base = [
+            cfg.mean_inflation_expectation,
+            cfg.atm_inflation_volatility,
+            cfg.deflation_wing_skew,
+            cfg.tail_kurtosis_parameter,
+            cfg.deflation_state_price_aversion,
+        ];
+        let mut dual_in = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            let mut d = [0.0; 5];
+            d[i] = 1.0;
+            dual_in[i] = Dual { val: base[i], d };
+        }
+        let d_rep = evaluate_kitsul_wright_inflation_caps_floors_density(
+            &KitsulWrightInflationOptionDensityConfig {
+                mean_inflation_expectation: dual_in[0],
+                atm_inflation_volatility: dual_in[1],
+                deflation_wing_skew: dual_in[2],
+                tail_kurtosis_parameter: dual_in[3],
+                deflation_state_price_aversion: dual_in[4],
+            },
+        );
+        let ad_obj = d_rep.risk_neutral_deflation_prob * Dual::from_f64(4.0)
+            + d_rep.physical_deflation_prob * Dual::from_f64(3.0)
+            + d_rep.risk_neutral_high_inflation_prob * Dual::from_f64(5.0)
+            + d_rep.deflation_radon_nikodym_wedge * Dual::from_f64(1.5);
+
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut p = base;
+            let mut m = base;
+            p[j] += h;
+            m[j] -= h;
+            let rp = evaluate_kitsul_wright_inflation_caps_floors_density(
+                &KitsulWrightInflationOptionDensityConfig {
+                    mean_inflation_expectation: p[0],
+                    atm_inflation_volatility: p[1],
+                    deflation_wing_skew: p[2],
+                    tail_kurtosis_parameter: p[3],
+                    deflation_state_price_aversion: p[4],
+                },
+            );
+            let rm = evaluate_kitsul_wright_inflation_caps_floors_density(
+                &KitsulWrightInflationOptionDensityConfig {
+                    mean_inflation_expectation: m[0],
+                    atm_inflation_volatility: m[1],
+                    deflation_wing_skew: m[2],
+                    tail_kurtosis_parameter: m[3],
+                    deflation_state_price_aversion: m[4],
+                },
+            );
+            let fp = rp.risk_neutral_deflation_prob * 4.0
+                + rp.physical_deflation_prob * 3.0
+                + rp.risk_neutral_high_inflation_prob * 5.0
+                + rp.deflation_radon_nikodym_wedge * 1.5;
+            let fm = rm.risk_neutral_deflation_prob * 4.0
+                + rm.physical_deflation_prob * 3.0
+                + rm.risk_neutral_high_inflation_prob * 5.0
+                + rm.deflation_radon_nikodym_wedge * 1.5;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+            assert!(ad_obj.d[j].abs() > 1e-9);
+        }
+    }
+}

@@ -50,10 +50,20 @@ pub fn with_config_override<R>(warmup_iters: usize, samples: usize, f: impl FnOn
 }
 
 pub(crate) fn configured_counts(default_warmup: usize, default_samples: usize) -> (usize, usize) {
-    config_override()
+    let (warmup, samples) = config_override()
         .lock()
         .expect("benchmark config mutex poisoned")
-        .unwrap_or((default_warmup, default_samples))
+        .unwrap_or((default_warmup, default_samples));
+
+    // Timing gates run alongside the workspace's release tests, so a three
+    // sample/one-iteration probe is too sensitive to scheduler contention.
+    // Increase the sample count only for the opt-in gate; normal parity tests
+    // retain their fast deterministic configuration.
+    if std::env::var_os("QL_RUN_TIMING_GATES").is_some() {
+        (warmup.max(3), samples.max(5))
+    } else {
+        (warmup, samples)
+    }
 }
 
 pub fn measure_ns<F: FnMut() -> f64>(cfg: BenchConfig, mut f: F) -> (f64, f64, f64) {

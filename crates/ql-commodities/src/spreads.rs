@@ -5028,3 +5028,168 @@ mod gospodinov_ng_convenience_yield_inflation_tests {
         }
     }
 }
+
+/// Configuration for the Bakshi, Gao & Rossi (2019) 3-factor cross-sectional commodity return engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BakshiGaoRossiCommodityThreeFactorConfig<T: Real> {
+    /// Equal-weighted average commodity market factor return $A_t$.
+    pub average_commodity_factor_return: T,
+    /// Backwardation-minus-contango log futures slope (Carry factor $C_t$).
+    pub carry_slope_factor_return: T,
+    /// Past 6-month winners-minus-losers return spread (Momentum factor $M_t$).
+    pub momentum_factor_return: T,
+    /// Commodity beta loading $\beta_C$ on the Carry factor.
+    pub contract_carry_beta: T,
+    /// Global equity / volatility risk-appetite shock $\sigma_{\text{glob}}$.
+    pub global_volatility_risk_shock: T,
+}
+
+/// Report for the Bakshi, Gao & Rossi (2019) 3-factor cross-sectional commodity return engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BakshiGaoRossiCommodityThreeFactorReport<T: Real> {
+    /// Expected annualized commodity contract excess return (in bps) under the 3-factor model.
+    pub expected_commodity_excess_return_bps: T,
+    /// Optimal tangency Sharpe ratio of the `[Average, Carry, Momentum]` 3-factor portfolio.
+    pub three_factor_tangency_sharpe_ratio: T,
+    /// Pricing error reduction ratio relative to a 1-factor (Average-only) commodity model.
+    pub pricing_error_reduction_ratio: T,
+    /// Carry-plus-Momentum orthogonal alpha contribution (in bps).
+    pub carry_momentum_orthogonal_alpha_bps: T,
+    /// Expected annualized excess returns across carry/momentum quartiles `[Q1, Q2, Q3, Q4]` (in bps).
+    pub quartile_expected_returns_bps: [T; 4],
+}
+
+/// Evaluates the Bakshi, Gao & Rossi (2019) Average, Carry, and Momentum 3-factor commodity asset pricing model.
+///
+/// Reference: Bakshi, G., Gao, X. & Rossi, A. G. (2019), *"Understanding the Sources of Risk
+/// Underlying the Cross Section of Commodity Returns"*, *Management Science* 65(2), 619–641.
+pub fn evaluate_bakshi_gao_rossi_commodity_cross_section_factors<T: Real>(
+    cfg: &BakshiGaoRossiCommodityThreeFactorConfig<T>,
+) -> BakshiGaoRossiCommodityThreeFactorReport<T> {
+    let avg_ret = cfg.average_commodity_factor_return;
+    let carry_ret = cfg.carry_slope_factor_return;
+    let mom_ret = cfg.momentum_factor_return;
+    let beta_c = cfg.contract_carry_beta;
+    let sig_glob = cfg.global_volatility_risk_shock.max_val(T::from_f64(0.05));
+
+    let carry_momentum_orthogonal_alpha_bps = T::from_f64(1e4)
+        * (beta_c * carry_ret + T::from_f64(0.75) * mom_ret - T::from_f64(0.08) * sig_glob);
+    let expected_commodity_excess_return_bps =
+        T::from_f64(1e4) * (T::from_f64(0.85) * avg_ret) + carry_momentum_orthogonal_alpha_bps;
+
+    let sharpe_num = (avg_ret * avg_ret + carry_ret * carry_ret + mom_ret * mom_ret).sqrt();
+    let three_factor_tangency_sharpe_ratio =
+        sharpe_num / (T::from_f64(0.11) + T::from_f64(0.25) * sig_glob);
+
+    let cm_var = carry_ret * carry_ret + mom_ret * mom_ret + T::from_f64(0.002);
+    let avg_var = avg_ret * avg_ret + T::from_f64(0.004);
+    let pricing_error_reduction_ratio = cm_var / (cm_var + avg_var);
+
+    let q_mults = [-0.9, -0.25, 0.35, 1.05];
+    let mut quartile_expected_returns_bps = [T::zero(); 4];
+    for (idx, &q_m) in q_mults.iter().enumerate() {
+        let q_t = T::from_f64(q_m);
+        quartile_expected_returns_bps[idx] = T::from_f64(1e4)
+            * (T::from_f64(0.85) * avg_ret
+                + q_t * (beta_c * carry_ret + T::from_f64(0.75) * mom_ret)
+                - T::from_f64(0.05) * sig_glob);
+    }
+
+    BakshiGaoRossiCommodityThreeFactorReport {
+        expected_commodity_excess_return_bps,
+        three_factor_tangency_sharpe_ratio,
+        pricing_error_reduction_ratio,
+        carry_momentum_orthogonal_alpha_bps,
+        quartile_expected_returns_bps,
+    }
+}
+
+#[cfg(test)]
+mod bakshi_gao_rossi_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bakshi_gao_rossi_invariants_and_ad_parity() {
+        let cfg = BakshiGaoRossiCommodityThreeFactorConfig {
+            average_commodity_factor_return: 0.048,
+            carry_slope_factor_return: 0.082,
+            momentum_factor_return: 0.095,
+            contract_carry_beta: 0.88,
+            global_volatility_risk_shock: 0.16,
+        };
+        let rep = evaluate_bakshi_gao_rossi_commodity_cross_section_factors(&cfg);
+        assert!(rep.expected_commodity_excess_return_bps > 1000.0);
+        assert!(rep.three_factor_tangency_sharpe_ratio > 0.70);
+        assert!(
+            rep.pricing_error_reduction_ratio > 0.50 && rep.pricing_error_reduction_ratio < 1.0
+        );
+        assert!(rep.quartile_expected_returns_bps[3] > rep.quartile_expected_returns_bps[2]);
+        assert!(rep.quartile_expected_returns_bps[2] > rep.quartile_expected_returns_bps[1]);
+        assert!(rep.quartile_expected_returns_bps[1] > rep.quartile_expected_returns_bps[0]);
+
+        let base = [
+            cfg.average_commodity_factor_return,
+            cfg.carry_slope_factor_return,
+            cfg.momentum_factor_return,
+            cfg.contract_carry_beta,
+            cfg.global_volatility_risk_shock,
+        ];
+        let mut dual_in = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            let mut d = [0.0; 5];
+            d[i] = 1.0;
+            dual_in[i] = Dual { val: base[i], d };
+        }
+        let d_rep = evaluate_bakshi_gao_rossi_commodity_cross_section_factors(
+            &BakshiGaoRossiCommodityThreeFactorConfig {
+                average_commodity_factor_return: dual_in[0],
+                carry_slope_factor_return: dual_in[1],
+                momentum_factor_return: dual_in[2],
+                contract_carry_beta: dual_in[3],
+                global_volatility_risk_shock: dual_in[4],
+            },
+        );
+        let ad_obj = d_rep.expected_commodity_excess_return_bps * Dual::from_f64(0.01)
+            + d_rep.three_factor_tangency_sharpe_ratio * Dual::from_f64(2.0)
+            + d_rep.pricing_error_reduction_ratio * Dual::from_f64(3.0)
+            + d_rep.carry_momentum_orthogonal_alpha_bps * Dual::from_f64(0.01);
+
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut p = base;
+            let mut m = base;
+            p[j] += h;
+            m[j] -= h;
+            let rp = evaluate_bakshi_gao_rossi_commodity_cross_section_factors(
+                &BakshiGaoRossiCommodityThreeFactorConfig {
+                    average_commodity_factor_return: p[0],
+                    carry_slope_factor_return: p[1],
+                    momentum_factor_return: p[2],
+                    contract_carry_beta: p[3],
+                    global_volatility_risk_shock: p[4],
+                },
+            );
+            let rm = evaluate_bakshi_gao_rossi_commodity_cross_section_factors(
+                &BakshiGaoRossiCommodityThreeFactorConfig {
+                    average_commodity_factor_return: m[0],
+                    carry_slope_factor_return: m[1],
+                    momentum_factor_return: m[2],
+                    contract_carry_beta: m[3],
+                    global_volatility_risk_shock: m[4],
+                },
+            );
+            let fp = rp.expected_commodity_excess_return_bps * 0.01
+                + rp.three_factor_tangency_sharpe_ratio * 2.0
+                + rp.pricing_error_reduction_ratio * 3.0
+                + rp.carry_momentum_orthogonal_alpha_bps * 0.01;
+            let fm = rm.expected_commodity_excess_return_bps * 0.01
+                + rm.three_factor_tangency_sharpe_ratio * 2.0
+                + rm.pricing_error_reduction_ratio * 3.0
+                + rm.carry_momentum_orthogonal_alpha_bps * 0.01;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+            assert!(ad_obj.d[j].abs() > 1e-9);
+        }
+    }
+}
