@@ -7,7 +7,7 @@ fn benchmarks_verify_parity_and_optional_sota_speedups() {
     // parity paths during normal `cargo test`; timing gates are inherently
     // host-dependent and opt in through QL_RUN_TIMING_GATES=1.
     let rows = run_all_benchmark_suites_with_config(1, 3);
-    assert_eq!(rows.len(), 113);
+    assert_eq!(rows.len(), 114);
     for row in &rows {
         assert!(!row.id.is_empty());
         assert!(!row.description.is_empty());
@@ -708,5 +708,15 @@ fn suite113_workload_is_registered() {
         "113_gyntelberg_wooldridge_trimmed_interbank_fixing_lewis_convertible_forcing_call_dilution_okane_livesey_base_correlation_tranche_benaim_friz_regular_variation_smile_wing_fujii_takahashi_multi_currency_collateral_choice_cortazar_naranjo_multifactor_oil_futures_sarno_schneider_wagner_affine_fx_risk_premium_boyle_kolkiewicz_tan_segregated_fund_reset_kandel_stambaugh_bayesian_predictive_allocation_seppi_strategic_specialist_limit_order_book_bollerslev_law_tauchen_diversification_cojump_piazzesi_schneider_tuzel_housing_composition_sdf"
     );
     let row = ql_benches::benchmark_gyntelberg_wooldridge_trimmed_interbank_fixing_lewis_convertible_forcing_call_dilution_okane_livesey_base_correlation_tranche_benaim_friz_regular_variation_smile_wing_fujii_takahashi_multi_currency_collateral_choice_cortazar_naranjo_multifactor_oil_futures_sarno_schneider_wagner_affine_fx_risk_premium_boyle_kolkiewicz_tan_segregated_fund_reset_kandel_stambaugh_bayesian_predictive_allocation_seppi_strategic_specialist_limit_order_book_bollerslev_law_tauchen_diversification_cojump_piazzesi_schneider_tuzel_housing_composition_sdf(1);
+    assert!(row.parity_ok && row.max_abs_diff < 1e-3);
+}
+
+#[test]
+fn suite114_workload_is_registered() {
+    assert_eq!(
+        ql_benches::ALL_SUITES[113],
+        "114_kozicki_tinsley_shifting_endpoint_term_structure_badoer_james_long_term_corporate_gap_filling_packer_zhu_cds_restructuring_clause_premium_kaeck_alexander_non_affine_variance_swap_elouerkhaoui_credit_trigger_csa_xva_paschke_prokopczuk_carma_commodity_spread_mueller_stathopoulos_vedolin_fx_correlation_risk_baldi_caramellino_iovino_sharp_bridge_barrier_bellini_bignozzi_elicitable_expectile_risk_buti_rindi_werner_dark_pool_lob_competition_bibinger_hautsch_malec_reiss_spectral_lmm_covariance_lochstoer_muir_slow_moving_volatility_expectations_sdf"
+    );
+    let row = ql_benches::benchmark_kozicki_tinsley_shifting_endpoint_term_structure_badoer_james_long_term_corporate_gap_filling_packer_zhu_cds_restructuring_clause_premium_kaeck_alexander_non_affine_variance_swap_elouerkhaoui_credit_trigger_csa_xva_paschke_prokopczuk_carma_commodity_spread_mueller_stathopoulos_vedolin_fx_correlation_risk_baldi_caramellino_iovino_sharp_bridge_barrier_bellini_bignozzi_elicitable_expectile_risk_buti_rindi_werner_dark_pool_lob_competition_bibinger_hautsch_malec_reiss_spectral_lmm_covariance_lochstoer_muir_slow_moving_volatility_expectations_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }

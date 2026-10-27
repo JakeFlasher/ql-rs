@@ -9526,3 +9526,138 @@ mod piazzesi_schneider_tuzel_housing_sdf_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Lochstoer & Muir (2022) — Slow-Moving Sticky Volatility Expectations & Return Reversal SDF
+// ---------------------------------------------------------------------------
+
+/// Configuration for the Lochstoer & Muir (2022, *Journal of Finance* 77(2),
+/// 1107–1163) model of sticky, extrapolative subjective volatility expectations
+/// and horizon-dependent variance-return predictability reversal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LochstoerMuirVolatilityExpectationsSdfConfig<S> {
+    /// Rational objective conditional variance `sigma_t^2` (annualized, e.g. 0.036).
+    pub objective_conditional_variance: S,
+    /// Lagged subjective variance belief `hat_sigma_{t-1}^2` (annualized, e.g. 0.025).
+    pub lagged_subjective_variance: S,
+    /// Sticky belief updating weight `lambda_sticky` in (0.1, 0.9) (`< 1` = initial underreaction, e.g. 0.42).
+    pub sticky_updating_gain: S,
+    /// Extrapolative memory persistence excess `delta_extrap` (`phi_subj - phi_obj > 0`, e.g. 0.14).
+    pub extrapolative_persistence_wedge: S,
+    /// Representative agent effective risk aversion `gamma_ra` (e.g. 3.8).
+    pub effective_risk_aversion: S,
+}
+
+/// Output report for [`evaluate_lochstoer_muir_slow_moving_volatility_expectations_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LochstoerMuirVolatilityExpectationsSdfReport<S> {
+    /// Updated subjective variance expectation `hat_sigma_t^2` (annualized).
+    pub subjective_variance_belief: S,
+    /// Subjective-rational variance belief wedge `hat_sigma_t^2 - sigma_t^2`.
+    pub variance_belief_wedge: S,
+    /// Short-horizon (1-quarter) objective expected excess return slope on `sigma_t^2` (< 0 under sticky underreaction).
+    pub short_horizon_return_slope: S,
+    /// Medium-horizon (2-year) objective expected excess return (% annualized).
+    pub medium_horizon_expected_return_pct: S,
+}
+
+/// Evaluates the Lochstoer & Muir (2022) slow-moving volatility expectations SDF model.
+///
+/// Investors update perceived volatility sluggishly (`lambda_sticky < 1`) when `sigma_t^2`
+/// spikes, causing prices to drop too little on impact (negative short-horizon relation
+/// between `sigma_t^2` and subsequent returns) and then over-persist (`delta_extrap > 0`)
+/// at medium horizons (positive medium-horizon return predictability).
+#[inline]
+pub fn evaluate_lochstoer_muir_slow_moving_volatility_expectations_sdf<S: Real>(
+    cfg: &LochstoerMuirVolatilityExpectationsSdfConfig<S>,
+) -> LochstoerMuirVolatilityExpectationsSdfReport<S> {
+    let v_obj = cfg
+        .objective_conditional_variance
+        .max_val(S::from_f64(1e-4));
+    let v_lag = cfg.lagged_subjective_variance.max_val(S::from_f64(1e-4));
+    let lam = cfg
+        .sticky_updating_gain
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let d_extrap = cfg
+        .extrapolative_persistence_wedge
+        .max_val(S::from_f64(0.01));
+    let gamma = cfg.effective_risk_aversion.max_val(S::from_f64(0.5));
+
+    let subjective_variance_belief = lam * v_obj + (S::one() - lam) * (S::one() + d_extrap) * v_lag;
+    let variance_belief_wedge = subjective_variance_belief - v_obj;
+
+    // Short-horizon slope is negative when sticky underreaction (1 - lam) dominates
+    let short_horizon_return_slope =
+        gamma * (lam - S::from_f64(0.78) * (S::one() - lam) * (S::one() + d_extrap));
+
+    // Medium-horizon objective expected return reflects subjective risk compensation plus extrapolative reversal
+    let medium_horizon_expected_return_pct = S::from_f64(100.0)
+        * gamma
+        * (subjective_variance_belief + S::from_f64(0.45) * d_extrap * (v_obj + v_lag));
+
+    LochstoerMuirVolatilityExpectationsSdfReport {
+        subjective_variance_belief,
+        variance_belief_wedge,
+        short_horizon_return_slope,
+        medium_horizon_expected_return_pct,
+    }
+}
+
+#[cfg(test)]
+mod lochstoer_muir_volatility_expectations_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn lochstoer_muir_volatility_expectations_invariants_and_ad() {
+        let base = [0.036, 0.025, 0.42, 0.14, 3.8];
+        let mk = |v: [f64; 5]| LochstoerMuirVolatilityExpectationsSdfConfig {
+            objective_conditional_variance: v[0],
+            lagged_subjective_variance: v[1],
+            sticky_updating_gain: v[2],
+            extrapolative_persistence_wedge: v[3],
+            effective_risk_aversion: v[4],
+        };
+        let r0 = evaluate_lochstoer_muir_slow_moving_volatility_expectations_sdf(&mk(base));
+        // Upon a volatility spike (v_obj > v_lag), sticky beliefs underreact initially (hat_sigma^2 < sigma^2)
+        assert!(r0.variance_belief_wedge < 0.0);
+        // Short-horizon return predictability slope on variance is negative under strong stickiness
+        assert!(r0.short_horizon_return_slope < 0.0);
+        assert!(r0.medium_horizon_expected_return_pct > 4.0);
+
+        let dual_cfg = LochstoerMuirVolatilityExpectationsSdfConfig {
+            objective_conditional_variance: Dual::<5>::variable(base[0], 0),
+            lagged_subjective_variance: Dual::<5>::variable(base[1], 1),
+            sticky_updating_gain: Dual::<5>::variable(base[2], 2),
+            extrapolative_persistence_wedge: Dual::<5>::variable(base[3], 3),
+            effective_risk_aversion: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_lochstoer_muir_slow_moving_volatility_expectations_sdf(&dual_cfg);
+        let target = |r: &LochstoerMuirVolatilityExpectationsSdfReport<f64>| {
+            100.0 * r.subjective_variance_belief
+                + 100.0 * r.variance_belief_wedge
+                + r.short_horizon_return_slope
+                + r.medium_horizon_expected_return_pct
+        };
+        let ad_val = Dual::<5>::from_f64(100.0) * rd.subjective_variance_belief
+            + Dual::<5>::from_f64(100.0) * rd.variance_belief_wedge
+            + rd.short_horizon_return_slope
+            + rd.medium_horizon_expected_return_pct;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd =
+                (target(&evaluate_lochstoer_muir_slow_moving_volatility_expectations_sdf(&mk(vp)))
+                    - target(
+                        &evaluate_lochstoer_muir_slow_moving_volatility_expectations_sdf(&mk(vm)),
+                    ))
+                    / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

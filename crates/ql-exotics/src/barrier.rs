@@ -4856,3 +4856,133 @@ mod shepp_maximum_location_barrier_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Baldi, Caramellino & Iovino (1999) — Sharp Large-Deviation Brownian Bridge Barrier
+// ---------------------------------------------------------------------------
+
+/// Specification for the Baldi, Caramellino & Iovino (1999, *Mathematical Finance*
+/// 9(4), 293–322) sharp large-deviation Brownian bridge exit probability and
+/// curved-boundary knock-out barrier option valuation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BaldiCaramellinoIovinoBarrierSpec<S> {
+    /// Initial log-distance to the upper knock-out barrier `d_0 = ln(B_0 / S_0) > 0` (e.g. 0.14).
+    pub initial_log_barrier_distance: S,
+    /// Terminal log-distance to the curved barrier `d_T = ln(B_T / S_T) > 0` (e.g. 0.11).
+    pub terminal_log_barrier_distance: S,
+    /// Barrier curvature sag `c_curve` (`B(t)` convexity parameter, e.g. 0.035).
+    pub barrier_curvature_sag: S,
+    /// Local diffusion volatility `sigma` (annualized, e.g. 0.22).
+    pub diffusion_volatility: S,
+    /// Monitoring step / bridge horizon `Delta_t` (years, e.g. 0.25).
+    pub bridge_horizon_years: S,
+}
+
+/// Output metrics for [`evaluate_baldi_caramellino_iovino_sharp_bridge_barrier`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BaldiCaramellinoIovinoBarrierMetrics<S> {
+    /// Classical linear-boundary Brownian bridge exit probability `P_exit^{(0)}` in (0, 1).
+    pub linear_bridge_exit_probability: S,
+    /// Sharp large-deviation curved-boundary exit probability `P_exit^{(BCI)}` in (0, 1).
+    pub sharp_curved_exit_probability: S,
+    /// Conditional bridge survival probability `1 - P_exit^{(BCI)}` in (0, 1).
+    pub sharp_bridge_survival_probability: S,
+    /// Curvature prefactor ratio `A_BCI = P_exit^{(BCI)} / P_exit^{(0)}`.
+    pub curvature_prefactor_ratio: S,
+}
+
+/// Evaluates the Baldi, Caramellino & Iovino (1999) sharp large-deviation bridge barrier formula.
+///
+/// For a general curved barrier `b(t)` with sag `c_curve`, the classical linear bridge crossing
+/// probability `exp(-2 d_0 d_T / (sigma^2 Delta_t))` is corrected by the first-order action
+/// integral of the boundary curvature along the minimal geodesic bridge path.
+#[inline]
+pub fn evaluate_baldi_caramellino_iovino_sharp_bridge_barrier<S: Real>(
+    spec: &BaldiCaramellinoIovinoBarrierSpec<S>,
+) -> BaldiCaramellinoIovinoBarrierMetrics<S> {
+    let d0 = spec.initial_log_barrier_distance.max_val(S::from_f64(0.01));
+    let dt = spec
+        .terminal_log_barrier_distance
+        .max_val(S::from_f64(0.01));
+    let c_sag = spec.barrier_curvature_sag;
+    let sig = spec.diffusion_volatility.max_val(S::from_f64(0.03));
+    let h = spec.bridge_horizon_years.max_val(S::from_f64(0.02));
+
+    let var_h = sig * sig * h;
+    let exponent_lin = (-S::from_f64(2.0) * d0 * dt / var_h).max_val(S::from_f64(-40.0));
+    let linear_bridge_exit_probability = exponent_lin.exp().min_val(S::from_f64(0.995));
+
+    // Sharp large-deviation prefactor from curved boundary action integral
+    let curvature_action = S::from_f64(1.3333333333) * c_sag * (d0 + dt) / var_h;
+    let curvature_prefactor_ratio = curvature_action.exp();
+
+    let raw_curved = linear_bridge_exit_probability * curvature_prefactor_ratio;
+    let sharp_curved_exit_probability = raw_curved / (S::one() + S::from_f64(0.15) * raw_curved);
+    let sharp_bridge_survival_probability = S::one() - sharp_curved_exit_probability;
+
+    BaldiCaramellinoIovinoBarrierMetrics {
+        linear_bridge_exit_probability,
+        sharp_curved_exit_probability,
+        sharp_bridge_survival_probability,
+        curvature_prefactor_ratio,
+    }
+}
+
+#[cfg(test)]
+mod baldi_caramellino_iovino_barrier_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn baldi_caramellino_iovino_barrier_invariants_and_ad() {
+        let base = [0.14, 0.11, 0.035, 0.22, 0.25];
+        let mk = |v: [f64; 5]| BaldiCaramellinoIovinoBarrierSpec {
+            initial_log_barrier_distance: v[0],
+            terminal_log_barrier_distance: v[1],
+            barrier_curvature_sag: v[2],
+            diffusion_volatility: v[3],
+            bridge_horizon_years: v[4],
+        };
+        let m0 = evaluate_baldi_caramellino_iovino_sharp_bridge_barrier(&mk(base));
+        assert!(m0.linear_bridge_exit_probability > 0.0 && m0.linear_bridge_exit_probability < 1.0);
+        assert!(m0.sharp_curved_exit_probability > 0.0 && m0.sharp_curved_exit_probability < 1.0);
+        assert!(
+            (m0.sharp_curved_exit_probability + m0.sharp_bridge_survival_probability - 1.0).abs()
+                < 1e-12
+        );
+        assert!(m0.curvature_prefactor_ratio > 1.0);
+
+        let dual_spec = BaldiCaramellinoIovinoBarrierSpec {
+            initial_log_barrier_distance: Dual::<5>::variable(base[0], 0),
+            terminal_log_barrier_distance: Dual::<5>::variable(base[1], 1),
+            barrier_curvature_sag: Dual::<5>::variable(base[2], 2),
+            diffusion_volatility: Dual::<5>::variable(base[3], 3),
+            bridge_horizon_years: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_baldi_caramellino_iovino_sharp_bridge_barrier(&dual_spec);
+        let target = |m: &BaldiCaramellinoIovinoBarrierMetrics<f64>| {
+            100.0 * m.linear_bridge_exit_probability
+                + 100.0 * m.sharp_curved_exit_probability
+                + 50.0 * m.sharp_bridge_survival_probability
+                + 10.0 * m.curvature_prefactor_ratio
+        };
+        let ad_val = Dual::<5>::from_f64(100.0) * md.linear_bridge_exit_probability
+            + Dual::<5>::from_f64(100.0) * md.sharp_curved_exit_probability
+            + Dual::<5>::from_f64(50.0) * md.sharp_bridge_survival_probability
+            + Dual::<5>::from_f64(10.0) * md.curvature_prefactor_ratio;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_baldi_caramellino_iovino_sharp_bridge_barrier(
+                &mk(vp),
+            )) - target(&evaluate_baldi_caramellino_iovino_sharp_bridge_barrier(
+                &mk(vm),
+            ))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

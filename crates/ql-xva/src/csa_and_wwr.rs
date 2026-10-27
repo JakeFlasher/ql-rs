@@ -9857,3 +9857,141 @@ mod fujii_takahashi_collateral_choice_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Elouerkhaoui (2016) — Multi-Curve Credit-Trigger CSA Downgrade Jump & XVA
+// ---------------------------------------------------------------------------
+
+/// Specification for the Elouerkhaoui (2016, *Credit Correlation: Theory and Practice*,
+/// Palgrave Macmillan) model of credit-rating trigger CSAs, downgrade threshold step-down
+/// collateral jumps, and contingent CVA/FVA trade-off.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElouerkhaouiCreditTriggerCsaSpec<S> {
+    /// Uncollateralized expected positive exposure `EPE_0` (bps of notional, e.g. 340.0).
+    pub uncollateralized_epe_bps: S,
+    /// Pre-downgrade CSA threshold `H_pre` as fraction of EPE in (0.1, 1.0) (e.g. 0.65).
+    pub pre_downgrade_threshold_ratio: S,
+    /// Credit-rating downgrade trigger hazard rate `lambda_down` (annualized, e.g. 0.14).
+    pub downgrade_trigger_hazard: S,
+    /// Counterparty default hazard rate `lambda_def` (annualized, e.g. 0.028).
+    pub counterparty_default_hazard: S,
+    /// Unsecured funding spread over OIS `s_fund` (annualized, e.g. 0.0135).
+    pub unsecured_funding_spread: S,
+}
+
+/// Output metrics for [`evaluate_elouerkhaoui_credit_trigger_csa_xva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElouerkhaouiCreditTriggerCsaMetrics<S> {
+    /// Credit-trigger CSA CVA (bps of notional).
+    pub credit_trigger_cva_bps: S,
+    /// Contingent downgrade margin funding cost (contingent FVA/MVA, bps of notional).
+    pub contingent_downgrade_fva_bps: S,
+    /// CVA reduction achieved by the downgrade CSA trigger vs fixed threshold (bps).
+    pub trigger_cva_reduction_bps: S,
+    /// Net all-in XVA cost (`CVA + Contingent FVA`, bps of notional).
+    pub net_credit_trigger_xva_bps: S,
+}
+
+/// Evaluates the Elouerkhaoui (2016) credit-trigger CSA valuation adjustment model.
+///
+/// A rating-trigger CSA reduces the collateral threshold from `H_pre` toward zero upon
+/// a downgrade event occurring before default (probability `lambda_down / (lambda_down + lambda_def)`),
+/// reducing CVA at the expense of a contingent liquidity/funding cliff (`Contingent FVA`).
+#[inline]
+pub fn evaluate_elouerkhaoui_credit_trigger_csa_xva<S: Real>(
+    spec: &ElouerkhaouiCreditTriggerCsaSpec<S>,
+) -> ElouerkhaouiCreditTriggerCsaMetrics<S> {
+    let epe = spec.uncollateralized_epe_bps.max_val(S::from_f64(10.0));
+    let h_pre = spec
+        .pre_downgrade_threshold_ratio
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(1.0));
+    let lam_down = spec.downgrade_trigger_hazard.max_val(S::from_f64(0.005));
+    let lam_def = spec.counterparty_default_hazard.max_val(S::from_f64(0.001));
+    let s_fund = spec.unsecured_funding_spread.max_val(S::from_f64(0.0005));
+
+    let horizon = S::from_f64(5.0);
+    let lgd = S::from_f64(0.60);
+    let cum_def_prob = S::one() - (-lam_def * horizon).exp();
+
+    // Probability that downgrade trigger fires prior to default
+    let p_trigger_before_def = lam_down / (lam_down + lam_def + S::from_f64(0.08));
+    let fixed_threshold_cva_bps = lgd * cum_def_prob * h_pre * epe;
+
+    // Residual MPoR exposure after trigger step-down is 15% of pre-downgrade threshold
+    let effective_residual_ratio = h_pre * (S::one() - S::from_f64(0.82) * p_trigger_before_def);
+    let credit_trigger_cva_bps = lgd * cum_def_prob * effective_residual_ratio * epe;
+    let trigger_cva_reduction_bps = fixed_threshold_cva_bps - credit_trigger_cva_bps;
+
+    // Contingent collateral call upon downgrade creates a funding cliff proportional to s_fund
+    let cum_down_prob = S::one() - (-lam_down * horizon).exp();
+    let contingent_downgrade_fva_bps =
+        S::from_f64(0.55) * horizon * s_fund * cum_down_prob * h_pre * epe;
+    let net_credit_trigger_xva_bps = credit_trigger_cva_bps + contingent_downgrade_fva_bps;
+
+    ElouerkhaouiCreditTriggerCsaMetrics {
+        credit_trigger_cva_bps,
+        contingent_downgrade_fva_bps,
+        trigger_cva_reduction_bps,
+        net_credit_trigger_xva_bps,
+    }
+}
+
+#[cfg(test)]
+mod elouerkhaoui_credit_trigger_csa_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn elouerkhaoui_credit_trigger_csa_invariants_and_ad() {
+        let base = [340.0, 0.65, 0.14, 0.028, 0.0135];
+        let mk = |v: [f64; 5]| ElouerkhaouiCreditTriggerCsaSpec {
+            uncollateralized_epe_bps: v[0],
+            pre_downgrade_threshold_ratio: v[1],
+            downgrade_trigger_hazard: v[2],
+            counterparty_default_hazard: v[3],
+            unsecured_funding_spread: v[4],
+        };
+        let m0 = evaluate_elouerkhaoui_credit_trigger_csa_xva(&mk(base));
+        assert!(m0.credit_trigger_cva_bps > 0.0);
+        assert!(m0.trigger_cva_reduction_bps > 0.0);
+        assert!(m0.contingent_downgrade_fva_bps > 0.0);
+        assert!(
+            (m0.net_credit_trigger_xva_bps
+                - (m0.credit_trigger_cva_bps + m0.contingent_downgrade_fva_bps))
+                .abs()
+                < 1e-12
+        );
+
+        let dual_spec = ElouerkhaouiCreditTriggerCsaSpec {
+            uncollateralized_epe_bps: Dual::<5>::variable(base[0], 0),
+            pre_downgrade_threshold_ratio: Dual::<5>::variable(base[1], 1),
+            downgrade_trigger_hazard: Dual::<5>::variable(base[2], 2),
+            counterparty_default_hazard: Dual::<5>::variable(base[3], 3),
+            unsecured_funding_spread: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_elouerkhaoui_credit_trigger_csa_xva(&dual_spec);
+        let target = |m: &ElouerkhaouiCreditTriggerCsaMetrics<f64>| {
+            m.credit_trigger_cva_bps
+                + m.contingent_downgrade_fva_bps
+                + m.trigger_cva_reduction_bps
+                + m.net_credit_trigger_xva_bps
+        };
+        let ad_val = md.credit_trigger_cva_bps
+            + md.contingent_downgrade_fva_bps
+            + md.trigger_cva_reduction_bps
+            + md.net_credit_trigger_xva_bps;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_elouerkhaoui_credit_trigger_csa_xva(&mk(vp)))
+                - target(&evaluate_elouerkhaoui_credit_trigger_csa_xva(&mk(vm))))
+                / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

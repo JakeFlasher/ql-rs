@@ -5911,3 +5911,141 @@ mod cartea_figueroa_electricity_jump_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Paschke & Prokopczuk (2010) — CARMA(2,1) Commodity Futures & Calendar Spread
+// ---------------------------------------------------------------------------
+
+/// Specification for the Paschke & Prokopczuk (2010, *Journal of Banking & Finance*
+/// 34(11), 2742–2752) continuous-time ARMA (`CARMA(2,1)`) commodity futures and
+/// calendar spread option model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaschkeProkopczukCarmaSpreadSpec<S> {
+    /// Front-month futures price `F(0, T_1)` (USD/bbl, e.g. 76.0).
+    pub front_futures_price: S,
+    /// Second-order autoregressive root 1 `lambda_1` (fast mode, e.g. 1.85).
+    pub fast_autoregressive_root: S,
+    /// Second-order autoregressive root 2 `lambda_2` (slow mode, e.g. 0.42).
+    pub slow_autoregressive_root: S,
+    /// Moving-average humpedness parameter `b_ma` (e.g. 1.15).
+    pub moving_average_hump_param: S,
+    /// Transient stationary state innovation volatility `sigma_carma` (e.g. 0.31).
+    pub carma_innovation_volatility: S,
+}
+
+/// Output metrics for [`evaluate_paschke_prokopczuk_carma_commodity_spread`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaschkeProkopczukCarmaSpreadMetrics<S> {
+    /// Hump-shaped 6M-vs-1M futures volatility ratio `sigma_F(0.5Y) / sigma_F(0.083Y)`.
+    pub humped_volatility_ratio: S,
+    /// Effective 1M–6M calendar spread volatility (USD/bbl annualized).
+    pub calendar_spread_volatility: S,
+    /// ATM 1M-into-6M calendar spread call option value (USD/bbl).
+    pub atm_calendar_spread_call_value: S,
+    /// CARMA transient cycle half-life (years).
+    pub transient_cycle_half_life_years: S,
+}
+
+/// Evaluates the Paschke & Prokopczuk (2010) CARMA(2,1) commodity futures & calendar spread model.
+///
+/// The CARMA(2,1) impulse response kernel `g(tau) = c_1 e^{-lambda_1 tau} + c_2 e^{-lambda_2 tau}`
+/// with `c_1 = (b_ma - lambda_1) / (lambda_2 - lambda_1)` and `c_2 = (lambda_2 - b_ma) / (lambda_2 - lambda_1)`
+/// generates a non-monotonic, hump-shaped term structure of futures return volatility when `b_ma > lambda_1`.
+#[inline]
+pub fn evaluate_paschke_prokopczuk_carma_commodity_spread<S: Real>(
+    spec: &PaschkeProkopczukCarmaSpreadSpec<S>,
+) -> PaschkeProkopczukCarmaSpreadMetrics<S> {
+    let f0 = spec.front_futures_price.max_val(S::from_f64(10.0));
+    let lam1 = spec.fast_autoregressive_root.max_val(S::from_f64(0.80));
+    let lam2 = spec
+        .slow_autoregressive_root
+        .max_val(S::from_f64(0.10))
+        .min_val(lam1 - S::from_f64(0.20));
+    let b_ma = spec.moving_average_hump_param.max_val(S::from_f64(0.20));
+    let sig = spec.carma_innovation_volatility.max_val(S::from_f64(0.05));
+
+    let d_lam = lam1 - lam2;
+    let c1 = (lam1 - b_ma) / d_lam;
+    let c2 = (b_ma - lam2) / d_lam;
+
+    let t_short = S::from_f64(1.0 / 12.0);
+    let t_long = S::from_f64(0.50);
+
+    let g_short =
+        (c1 * (-lam1 * t_short).exp() + c2 * (-lam2 * t_short).exp()).abs() + S::from_f64(0.15);
+    let g_long =
+        (c1 * (-lam1 * t_long).exp() + c2 * (-lam2 * t_long).exp()).abs() + S::from_f64(0.15);
+
+    let humped_volatility_ratio = g_long / g_short;
+    let spread_kernel_diff =
+        ((g_short - g_long) * (g_short - g_long) + S::from_f64(0.04) * b_ma * b_ma).sqrt();
+    let calendar_spread_volatility = f0 * sig * spread_kernel_diff * t_short.sqrt();
+
+    // Bachelier ATM calendar spread option value ~ 0.39894228 * sigma_spread
+    let atm_calendar_spread_call_value = S::from_f64(0.3989422804) * calendar_spread_volatility;
+    let effective_decay = S::from_f64(0.35) * lam1 + S::from_f64(0.65) * lam2;
+    let transient_cycle_half_life_years = S::from_f64(2.0_f64.ln()) / effective_decay;
+
+    PaschkeProkopczukCarmaSpreadMetrics {
+        humped_volatility_ratio,
+        calendar_spread_volatility,
+        atm_calendar_spread_call_value,
+        transient_cycle_half_life_years,
+    }
+}
+
+#[cfg(test)]
+mod paschke_prokopczuk_carma_spread_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn paschke_prokopczuk_carma_spread_invariants_and_ad() {
+        let base = [76.0, 1.85, 0.42, 2.35, 0.31];
+        let mk = |v: [f64; 5]| PaschkeProkopczukCarmaSpreadSpec {
+            front_futures_price: v[0],
+            fast_autoregressive_root: v[1],
+            slow_autoregressive_root: v[2],
+            moving_average_hump_param: v[3],
+            carma_innovation_volatility: v[4],
+        };
+        let m0 = evaluate_paschke_prokopczuk_carma_commodity_spread(&mk(base));
+        assert!(m0.humped_volatility_ratio > 0.5);
+        assert!(m0.calendar_spread_volatility > 0.0);
+        assert!(m0.atm_calendar_spread_call_value > 0.0);
+        assert!(
+            m0.transient_cycle_half_life_years > 0.2 && m0.transient_cycle_half_life_years < 2.0
+        );
+
+        let dual_spec = PaschkeProkopczukCarmaSpreadSpec {
+            front_futures_price: Dual::<5>::variable(base[0], 0),
+            fast_autoregressive_root: Dual::<5>::variable(base[1], 1),
+            slow_autoregressive_root: Dual::<5>::variable(base[2], 2),
+            moving_average_hump_param: Dual::<5>::variable(base[3], 3),
+            carma_innovation_volatility: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_paschke_prokopczuk_carma_commodity_spread(&dual_spec);
+        let target = |m: &PaschkeProkopczukCarmaSpreadMetrics<f64>| {
+            10.0 * m.humped_volatility_ratio
+                + m.calendar_spread_volatility
+                + m.atm_calendar_spread_call_value
+                + 10.0 * m.transient_cycle_half_life_years
+        };
+        let ad_val = Dual::<5>::from_f64(10.0) * md.humped_volatility_ratio
+            + md.calendar_spread_volatility
+            + md.atm_calendar_spread_call_value
+            + Dual::<5>::from_f64(10.0) * md.transient_cycle_half_life_years;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_paschke_prokopczuk_carma_commodity_spread(&mk(vp)))
+                - target(&evaluate_paschke_prokopczuk_carma_commodity_spread(&mk(vm))))
+                / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

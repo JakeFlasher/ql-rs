@@ -7786,3 +7786,140 @@ mod seppi_strategic_specialist_lob_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Buti, Rindi & Werner (2017) — Dark Pool Trading Strategies & Lit LOB Competition
+// ---------------------------------------------------------------------------
+
+/// Specification for the Buti, Rindi & Werner (2017, *Journal of Financial Economics*
+/// 124(2), 372–398) equilibrium model of dark pool vs lit limit order book competition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ButiRindiWernerDarkPoolSpec<S> {
+    /// Initial lit limit order book inside depth `D_lit` (normalized units, e.g. 1.65).
+    pub lit_book_inside_depth: S,
+    /// Minimum tick / baseline lit half-spread `s_tick_bps` (bps, e.g. 4.2).
+    pub baseline_lit_half_spread_bps: S,
+    /// Fundamental asset volatility `sigma_v` (bps per trade interval, e.g. 12.5).
+    pub fundamental_volatility_bps: S,
+    /// Institutional patient trader share `alpha_inst` in (0.1, 0.9) (e.g. 0.44).
+    pub institutional_patient_share: S,
+    /// Dark pool midpoint crossing accessibility `theta_dark` in (0, 1) (e.g. 0.58).
+    pub dark_pool_accessibility: S,
+}
+
+/// Output metrics for [`evaluate_buti_rindi_werner_dark_pool_lob_competition`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ButiRindiWernerDarkPoolMetrics<S> {
+    /// Equilibrium dark pool market share of total volume in (0, 1).
+    pub dark_pool_volume_share: S,
+    /// Dark pool midpoint crossing fill probability in (0, 1).
+    pub dark_pool_fill_probability: S,
+    /// Equilibrium lit inside half-spread after order-flow migration (bps).
+    pub equilibrium_lit_half_spread_bps: S,
+    /// Net institutional execution cost savings vs lit-only market (bps).
+    pub institutional_cost_savings_bps: S,
+}
+
+/// Evaluates the Buti, Rindi & Werner (2017) dark pool and lit limit order book model.
+///
+/// When a midpoint dark pool competes with a lit limit order book, patient orders migrate
+/// to the dark pool when lit depth is deep (high queue-waiting risk) and tick size is wide,
+/// generating a self-reinforcing dark liquidity pool while potentially widening the lit
+/// spread when lit depth is initially thin.
+#[inline]
+pub fn evaluate_buti_rindi_werner_dark_pool_lob_competition<S: Real>(
+    spec: &ButiRindiWernerDarkPoolSpec<S>,
+) -> ButiRindiWernerDarkPoolMetrics<S> {
+    let d_lit = spec.lit_book_inside_depth.max_val(S::from_f64(0.10));
+    let s_tick = spec.baseline_lit_half_spread_bps.max_val(S::from_f64(0.5));
+    let sig_v = spec.fundamental_volatility_bps.max_val(S::from_f64(1.0));
+    let a_inst = spec
+        .institutional_patient_share
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let theta_d = spec
+        .dark_pool_accessibility
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.98));
+
+    // Dark migration increases with lit queue depth, tick spread, and patient share,
+    // and decreases when fundamental volatility creates midpoint adverse selection
+    let dark_attractiveness =
+        theta_d * a_inst * (S::one() + S::from_f64(0.35) * d_lit + S::from_f64(0.12) * s_tick)
+            / (S::one() + S::from_f64(0.05) * sig_v);
+    let dark_pool_volume_share = dark_attractiveness / (S::one() + dark_attractiveness);
+
+    let dark_pool_fill_probability = (S::from_f64(0.30)
+        + S::from_f64(0.85) * dark_pool_volume_share)
+        / (S::one() + S::from_f64(0.25) * d_lit);
+
+    // Cream-skimming of uninformed orders into dark pool increases lit adverse selection when d_lit is small
+    let cream_skimming_impact =
+        S::from_f64(0.28) * dark_pool_volume_share * sig_v / (d_lit + S::from_f64(0.45));
+    let equilibrium_lit_half_spread_bps = s_tick + cream_skimming_impact;
+
+    let institutional_cost_savings_bps =
+        dark_pool_fill_probability * s_tick - S::from_f64(0.35) * cream_skimming_impact;
+
+    ButiRindiWernerDarkPoolMetrics {
+        dark_pool_volume_share,
+        dark_pool_fill_probability,
+        equilibrium_lit_half_spread_bps,
+        institutional_cost_savings_bps,
+    }
+}
+
+#[cfg(test)]
+mod buti_rindi_werner_dark_pool_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn buti_rindi_werner_dark_pool_invariants_and_ad() {
+        let base = [1.65, 4.2, 12.5, 0.44, 0.58];
+        let mk = |v: [f64; 5]| ButiRindiWernerDarkPoolSpec {
+            lit_book_inside_depth: v[0],
+            baseline_lit_half_spread_bps: v[1],
+            fundamental_volatility_bps: v[2],
+            institutional_patient_share: v[3],
+            dark_pool_accessibility: v[4],
+        };
+        let m0 = evaluate_buti_rindi_werner_dark_pool_lob_competition(&mk(base));
+        assert!(m0.dark_pool_volume_share > 0.05 && m0.dark_pool_volume_share < 0.80);
+        assert!(m0.dark_pool_fill_probability > 0.10 && m0.dark_pool_fill_probability < 0.90);
+        assert!(m0.equilibrium_lit_half_spread_bps > base[1]);
+
+        let dual_spec = ButiRindiWernerDarkPoolSpec {
+            lit_book_inside_depth: Dual::<5>::variable(base[0], 0),
+            baseline_lit_half_spread_bps: Dual::<5>::variable(base[1], 1),
+            fundamental_volatility_bps: Dual::<5>::variable(base[2], 2),
+            institutional_patient_share: Dual::<5>::variable(base[3], 3),
+            dark_pool_accessibility: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_buti_rindi_werner_dark_pool_lob_competition(&dual_spec);
+        let target = |m: &ButiRindiWernerDarkPoolMetrics<f64>| {
+            100.0 * m.dark_pool_volume_share
+                + 100.0 * m.dark_pool_fill_probability
+                + m.equilibrium_lit_half_spread_bps
+                + m.institutional_cost_savings_bps
+        };
+        let ad_val = Dual::<5>::from_f64(100.0) * md.dark_pool_volume_share
+            + Dual::<5>::from_f64(100.0) * md.dark_pool_fill_probability
+            + md.equilibrium_lit_half_spread_bps
+            + md.institutional_cost_savings_bps;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_buti_rindi_werner_dark_pool_lob_competition(&mk(
+                vp,
+            ))) - target(&evaluate_buti_rindi_werner_dark_pool_lob_competition(&mk(
+                vm,
+            )))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

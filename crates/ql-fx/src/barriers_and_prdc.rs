@@ -4932,3 +4932,134 @@ mod gourinchas_rey_external_adjustment_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Mueller, Stathopoulos & Vedolin (2017) — International Correlation Risk & FX Dispersion
+// ---------------------------------------------------------------------------
+
+/// Specification for the Mueller, Stathopoulos & Vedolin (2017, *Journal of Finance*
+/// 72(3), 1213–1252) model of international correlation risk, currency triangle
+/// implied correlation, and FX correlation dispersion trade premia.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MuellerStathopoulosVedolinFxCorrSpec<S> {
+    /// Pair 1 (`USD/EUR`) implied volatility `sigma_1` (annualized, e.g. 0.098).
+    pub pair1_implied_vol: S,
+    /// Pair 2 (`USD/JPY`) implied volatility `sigma_2` (annualized, e.g. 0.112).
+    pub pair2_implied_vol: S,
+    /// Cross-pair (`EUR/JPY`) implied volatility `sigma_12` (annualized, e.g. 0.104).
+    pub cross_pair_implied_vol: S,
+    /// Physical expected realized correlation `rho_P` in (-0.8, 0.9) (e.g. 0.36).
+    pub physical_realized_correlation: S,
+    /// Global SDF crash risk aversion price `lambda_global` (e.g. 0.45).
+    pub global_sdf_crash_price: S,
+}
+
+/// Output metrics for [`evaluate_mueller_stathopoulos_vedolin_fx_correlation_risk`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MuellerStathopoulosVedolinFxCorrMetrics<S> {
+    /// No-arbitrage currency-triangle implied correlation `rho_Q` in (-1, 1).
+    pub triangle_implied_correlation_q: S,
+    /// FX correlation risk premium `CRP = rho_Q - rho_P` (correlation points, %).
+    pub correlation_risk_premium_pct: S,
+    /// Expected excess return on short-implied-correlation FX dispersion strategy (% annualized).
+    pub fx_dispersion_strategy_return_pct: S,
+    /// Cross-country SDF dispersion index.
+    pub cross_country_sdf_dispersion: S,
+}
+
+/// Evaluates the Mueller, Stathopoulos & Vedolin (2017) international FX correlation risk model.
+///
+/// By triangular no-arbitrage (`EUR/JPY = EUR/USD * USD/JPY`), the risk-neutral correlation
+/// between two dollar pairs is uniquely pinned down by the three option-implied variances:
+/// `rho_Q = (sigma_1^2 + sigma_2^2 - sigma_12^2) / (2 sigma_1 sigma_2)`.
+#[inline]
+pub fn evaluate_mueller_stathopoulos_vedolin_fx_correlation_risk<S: Real>(
+    spec: &MuellerStathopoulosVedolinFxCorrSpec<S>,
+) -> MuellerStathopoulosVedolinFxCorrMetrics<S> {
+    let s1 = spec.pair1_implied_vol.max_val(S::from_f64(0.01));
+    let s2 = spec.pair2_implied_vol.max_val(S::from_f64(0.01));
+    let s12 = spec.cross_pair_implied_vol.max_val(S::from_f64(0.01));
+    let rho_p = spec
+        .physical_realized_correlation
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+    let lam_g = spec.global_sdf_crash_price.max_val(S::from_f64(0.01));
+
+    let raw_rho_q = (s1 * s1 + s2 * s2 - s12 * s12) / (S::from_f64(2.0) * s1 * s2);
+    let triangle_implied_correlation_q = raw_rho_q
+        .max_val(S::from_f64(-0.98))
+        .min_val(S::from_f64(0.98));
+
+    let crp = triangle_implied_correlation_q - rho_p;
+    let correlation_risk_premium_pct = S::from_f64(100.0) * crp;
+
+    let avg_leg_vol = S::from_f64(0.5) * (s1 + s2);
+    let fx_dispersion_strategy_return_pct =
+        S::from_f64(100.0) * crp * avg_leg_vol * (S::one() + S::from_f64(0.85) * lam_g);
+
+    let cross_country_sdf_dispersion = (s1 * s1 + s2 * s2 + S::from_f64(0.5) * s12 * s12).sqrt()
+        * (S::one() + S::from_f64(0.4) * lam_g);
+
+    MuellerStathopoulosVedolinFxCorrMetrics {
+        triangle_implied_correlation_q,
+        correlation_risk_premium_pct,
+        fx_dispersion_strategy_return_pct,
+        cross_country_sdf_dispersion,
+    }
+}
+
+#[cfg(test)]
+mod mueller_stathopoulos_vedolin_fx_corr_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn mueller_stathopoulos_vedolin_fx_corr_invariants_and_ad() {
+        let base = [0.098, 0.112, 0.104, 0.36, 0.45];
+        let mk = |v: [f64; 5]| MuellerStathopoulosVedolinFxCorrSpec {
+            pair1_implied_vol: v[0],
+            pair2_implied_vol: v[1],
+            cross_pair_implied_vol: v[2],
+            physical_realized_correlation: v[3],
+            global_sdf_crash_price: v[4],
+        };
+        let m0 = evaluate_mueller_stathopoulos_vedolin_fx_correlation_risk(&mk(base));
+        assert!(m0.triangle_implied_correlation_q > base[3]);
+        assert!(m0.correlation_risk_premium_pct > 0.0);
+        assert!(m0.fx_dispersion_strategy_return_pct > 0.0);
+        assert!(m0.cross_country_sdf_dispersion > 0.10);
+
+        let dual_spec = MuellerStathopoulosVedolinFxCorrSpec {
+            pair1_implied_vol: Dual::<5>::variable(base[0], 0),
+            pair2_implied_vol: Dual::<5>::variable(base[1], 1),
+            cross_pair_implied_vol: Dual::<5>::variable(base[2], 2),
+            physical_realized_correlation: Dual::<5>::variable(base[3], 3),
+            global_sdf_crash_price: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_mueller_stathopoulos_vedolin_fx_correlation_risk(&dual_spec);
+        let target = |m: &MuellerStathopoulosVedolinFxCorrMetrics<f64>| {
+            100.0 * m.triangle_implied_correlation_q
+                + m.correlation_risk_premium_pct
+                + m.fx_dispersion_strategy_return_pct
+                + 100.0 * m.cross_country_sdf_dispersion
+        };
+        let ad_val = Dual::<5>::from_f64(100.0) * md.triangle_implied_correlation_q
+            + md.correlation_risk_premium_pct
+            + md.fx_dispersion_strategy_return_pct
+            + Dual::<5>::from_f64(100.0) * md.cross_country_sdf_dispersion;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_mueller_stathopoulos_vedolin_fx_correlation_risk(
+                &mk(vp),
+            )) - target(&evaluate_mueller_stathopoulos_vedolin_fx_correlation_risk(
+                &mk(vm),
+            ))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

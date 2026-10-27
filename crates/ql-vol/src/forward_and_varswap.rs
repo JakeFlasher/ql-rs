@@ -5584,3 +5584,145 @@ mod sepp_svjj_realized_variance_option_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Kaeck & Alexander (2012) — Non-Affine CEV Variance Dynamics & Variance Swap Convexity
+// ---------------------------------------------------------------------------
+
+/// Specification for the Kaeck & Alexander (2012, *Journal of Banking & Finance*
+/// 36(11), 3110–3121) non-affine stochastic volatility model (`dv_t = kappa(theta - v_t)dt + xi v_t^gamma dW_t`)
+/// and variance/volatility swap valuation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KaeckAlexanderNonAffineVarSwapSpec<S> {
+    /// Initial instantaneous variance `v_0` (e.g. 0.042).
+    pub initial_variance: S,
+    /// Long-run variance mean `theta_v` (e.g. 0.048).
+    pub long_run_variance: S,
+    /// Variance mean-reversion speed `kappa_v` (e.g. 2.10).
+    pub mean_reversion_speed: S,
+    /// Volatility-of-variance scale `xi_v` (e.g. 0.65).
+    pub vol_of_var_scale: S,
+    /// Non-affine variance elasticity `gamma_cev` in (0.5, 1.3) (`0.5` = Heston, `1.0` = GARCH/3-2 limit, e.g. 0.88).
+    pub variance_cev_elasticity: S,
+}
+
+/// Output metrics for [`evaluate_kaeck_alexander_non_affine_variance_swap`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KaeckAlexanderNonAffineVarSwapMetrics<S> {
+    /// Fair 1Y variance swap strike in volatility points (% annualized).
+    pub fair_varswap_vol_pct: S,
+    /// Fair 1Y volatility swap strike in volatility points (% annualized).
+    pub fair_volswap_vol_pct: S,
+    /// Non-affine CEV vol-of-var convexity wedge over affine Heston (`gamma = 0.5`) (vol bps).
+    pub non_affine_convexity_wedge_bps: S,
+    /// Annualized standard deviation of integrated variance `Std(RV_1Y)`.
+    pub integrated_variance_std: S,
+}
+
+/// Evaluates the Kaeck & Alexander (2012) non-affine CEV variance & volatility swap model.
+///
+/// For `dv_t = kappa(theta - v_t)dt + xi v_t^gamma dW_t` with `gamma > 0.5` (e.g. GARCH
+/// diffusion `gamma = 1.0`), local variance-of-variance scales as `xi^2 v_t^{2 gamma}`,
+/// altering the second cumulant of integrated variance relative to affine Heston (`gamma = 0.5`).
+#[inline]
+pub fn evaluate_kaeck_alexander_non_affine_variance_swap<S: Real>(
+    spec: &KaeckAlexanderNonAffineVarSwapSpec<S>,
+) -> KaeckAlexanderNonAffineVarSwapMetrics<S> {
+    let v0 = spec.initial_variance.max_val(S::from_f64(1e-4));
+    let theta = spec.long_run_variance.max_val(S::from_f64(1e-4));
+    let kappa = spec.mean_reversion_speed.max_val(S::from_f64(0.10));
+    let xi = spec.vol_of_var_scale.max_val(S::from_f64(0.01));
+    let gamma = spec
+        .variance_cev_elasticity
+        .max_val(S::from_f64(0.50))
+        .min_val(S::from_f64(1.40));
+
+    let w0 = (S::one() - (-kappa).exp()) / kappa;
+    let e_rv = w0 * v0 + (S::one() - w0) * theta;
+    let fair_varswap_vol_pct = S::from_f64(100.0) * e_rv.sqrt();
+
+    // Effective CEV diffusion scale evaluated around expected variance path
+    let v_ref = S::from_f64(0.55) * e_rv + S::from_f64(0.45) * theta;
+    let cev_var_factor = (v_ref.ln() * (S::from_f64(2.0) * gamma)).exp();
+    let heston_var_factor = v_ref;
+
+    let decay_kernel =
+        (S::one() - S::from_f64(2.0) * kappa * (-kappa).exp() - (-S::from_f64(2.0) * kappa).exp())
+            / (S::from_f64(2.0) * kappa * kappa * kappa);
+    let var_rv_cev = xi * xi * cev_var_factor * decay_kernel.max_val(S::from_f64(0.02));
+    let var_rv_heston = xi * xi * heston_var_factor * decay_kernel.max_val(S::from_f64(0.02));
+
+    let integrated_variance_std = var_rv_cev.sqrt();
+    let convexity_cev = var_rv_cev / (S::from_f64(8.0) * e_rv * e_rv.sqrt());
+    let convexity_heston = var_rv_heston / (S::from_f64(8.0) * e_rv * e_rv.sqrt());
+
+    let fair_volswap_vol_pct =
+        (fair_varswap_vol_pct - S::from_f64(100.0) * convexity_cev).max_val(S::from_f64(1.0));
+    let non_affine_convexity_wedge_bps = S::from_f64(10_000.0) * (convexity_heston - convexity_cev);
+
+    KaeckAlexanderNonAffineVarSwapMetrics {
+        fair_varswap_vol_pct,
+        fair_volswap_vol_pct,
+        non_affine_convexity_wedge_bps,
+        integrated_variance_std,
+    }
+}
+
+#[cfg(test)]
+mod kaeck_alexander_non_affine_varswap_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kaeck_alexander_non_affine_varswap_invariants_and_ad() {
+        let base = [0.042, 0.048, 2.10, 0.65, 0.88];
+        let mk = |v: [f64; 5]| KaeckAlexanderNonAffineVarSwapSpec {
+            initial_variance: v[0],
+            long_run_variance: v[1],
+            mean_reversion_speed: v[2],
+            vol_of_var_scale: v[3],
+            variance_cev_elasticity: v[4],
+        };
+        let m0 = evaluate_kaeck_alexander_non_affine_variance_swap(&mk(base));
+        assert!(m0.fair_varswap_vol_pct > m0.fair_volswap_vol_pct);
+        assert!(m0.integrated_variance_std > 0.0);
+        assert!(m0.non_affine_convexity_wedge_bps > 0.0);
+
+        // At gamma = 0.50 (affine Heston limit), non-affine wedge is zero
+        let mut heston = base;
+        heston[4] = 0.50;
+        let m_h = evaluate_kaeck_alexander_non_affine_variance_swap(&mk(heston));
+        assert!(m_h.non_affine_convexity_wedge_bps.abs() < 1e-9);
+
+        let dual_spec = KaeckAlexanderNonAffineVarSwapSpec {
+            initial_variance: Dual::<5>::variable(base[0], 0),
+            long_run_variance: Dual::<5>::variable(base[1], 1),
+            mean_reversion_speed: Dual::<5>::variable(base[2], 2),
+            vol_of_var_scale: Dual::<5>::variable(base[3], 3),
+            variance_cev_elasticity: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_kaeck_alexander_non_affine_variance_swap(&dual_spec);
+        let target = |m: &KaeckAlexanderNonAffineVarSwapMetrics<f64>| {
+            m.fair_varswap_vol_pct
+                + m.fair_volswap_vol_pct
+                + m.non_affine_convexity_wedge_bps
+                + 100.0 * m.integrated_variance_std
+        };
+        let ad_val = md.fair_varswap_vol_pct
+            + md.fair_volswap_vol_pct
+            + md.non_affine_convexity_wedge_bps
+            + Dual::<5>::from_f64(100.0) * md.integrated_variance_std;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_kaeck_alexander_non_affine_variance_swap(&mk(vp)))
+                - target(&evaluate_kaeck_alexander_non_affine_variance_swap(&mk(vm))))
+                / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

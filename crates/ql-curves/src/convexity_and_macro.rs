@@ -5144,3 +5144,153 @@ mod campbell_sunderam_viceira_bond_risk_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Kozicki & Tinsley (2001) — Shifting Endpoints in the Term Structure of Interest Rates
+// ---------------------------------------------------------------------------
+
+/// Specification for the Kozicki & Tinsley (2001, *Journal of Monetary Economics*
+/// 47(3), 613–644) model of shifting perceived long-run inflation target endpoints
+/// and distant-horizon nominal Treasury yield sensitivity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KozickiTinsleyShiftingEndpointSpec<S> {
+    /// Perceived long-run inflation endpoint `pi_infty` (annualized, e.g. 0.026).
+    pub perceived_inflation_endpoint: S,
+    /// Current cyclical short-rate gap `r_gap = r_t - r_infty` (e.g. -0.008).
+    pub cyclical_short_rate_gap: S,
+    /// Mean-reversion speed toward shifting endpoint `kappa_cy` (e.g. 0.34).
+    pub cyclical_mean_reversion_speed: S,
+    /// Adaptive endpoint learning gain `gamma_learn` in (0, 0.5) (e.g. 0.18).
+    pub endpoint_learning_gain: S,
+    /// Recent realized inflation surprise `delta_pi` (e.g. 0.011).
+    pub recent_inflation_surprise: S,
+}
+
+/// Output metrics for [`evaluate_kozicki_tinsley_shifting_endpoint_term_structure`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KozickiTinsleyShiftingEndpointMetrics<S> {
+    /// Updated perceived long-run nominal rate endpoint `r_infty_updated` (bps).
+    pub updated_nominal_endpoint_bps: S,
+    /// Distant 10Y instantaneous forward rate `f_10y` (bps).
+    pub distant_10y_forward_rate_bps: S,
+    /// 10Y-minus-2Y nominal yield slope under shifting endpoints (bps).
+    pub shifting_endpoint_slope_10y_2y_bps: S,
+    /// Share of 10Y yield variation explained by shifting endpoint vs transitory cycle in (0, 1).
+    pub endpoint_variance_share: S,
+}
+
+/// Evaluates the Kozicki & Tinsley (2001) shifting-endpoint term structure model.
+///
+/// Under adaptive endpoint learning, perceived long-run inflation updates by
+/// `pi_infty^+ = pi_infty + gamma_learn * delta_pi`, shifting the entire long end
+/// one-for-one (`B_infty(n) = 1`) while the cyclical gap decays at `(1 - e^{-kappa n}) / (kappa n)`.
+#[inline]
+pub fn evaluate_kozicki_tinsley_shifting_endpoint_term_structure<S: Real>(
+    spec: &KozickiTinsleyShiftingEndpointSpec<S>,
+) -> KozickiTinsleyShiftingEndpointMetrics<S> {
+    let pi_inf = spec.perceived_inflation_endpoint;
+    let r_gap = spec.cyclical_short_rate_gap;
+    let kappa = spec
+        .cyclical_mean_reversion_speed
+        .max_val(S::from_f64(0.05));
+    let gamma = spec
+        .endpoint_learning_gain
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.80));
+    let d_pi = spec.recent_inflation_surprise;
+
+    let real_star = S::from_f64(0.015);
+    let updated_pi_inf = pi_inf + gamma * d_pi;
+    let r_inf = real_star + updated_pi_inf;
+    let updated_nominal_endpoint_bps = S::from_f64(10_000.0) * r_inf;
+
+    let n2 = S::from_f64(2.0);
+    let n10 = S::from_f64(10.0);
+    let b2 = (S::one() - (-kappa * n2).exp()) / (kappa * n2);
+    let b10 = (S::one() - (-kappa * n10).exp()) / (kappa * n10);
+
+    // Endpoint uncertainty term premium increases with learning gain and surprise magnitude
+    let endpoint_tp_per_yr = S::from_f64(0.0008)
+        * (S::one() + S::from_f64(2.2) * gamma)
+        * (S::one() + S::from_f64(18.0) * (d_pi * d_pi + S::from_f64(1e-6)).sqrt());
+
+    let y2 = r_inf + b2 * r_gap + n2 * endpoint_tp_per_yr;
+    let y10 = r_inf + b10 * r_gap + n10 * endpoint_tp_per_yr;
+    let f10 = r_inf + (-kappa * n10).exp() * r_gap + S::from_f64(1.65) * n10 * endpoint_tp_per_yr;
+
+    let distant_10y_forward_rate_bps = S::from_f64(10_000.0) * f10;
+    let shifting_endpoint_slope_10y_2y_bps = S::from_f64(10_000.0) * (y10 - y2);
+
+    let endpoint_var =
+        (updated_pi_inf * updated_pi_inf) + (gamma * d_pi) * (gamma * d_pi) + S::from_f64(1e-5);
+    let cycle_var = (b10 * r_gap) * (b10 * r_gap) + S::from_f64(2e-5);
+    let endpoint_variance_share = endpoint_var / (endpoint_var + cycle_var);
+
+    KozickiTinsleyShiftingEndpointMetrics {
+        updated_nominal_endpoint_bps,
+        distant_10y_forward_rate_bps,
+        shifting_endpoint_slope_10y_2y_bps,
+        endpoint_variance_share,
+    }
+}
+
+#[cfg(test)]
+mod kozicki_tinsley_shifting_endpoint_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kozicki_tinsley_shifting_endpoint_invariants_and_ad() {
+        let base = [0.026, -0.008, 0.34, 0.18, 0.011];
+        let mk = |v: [f64; 5]| KozickiTinsleyShiftingEndpointSpec {
+            perceived_inflation_endpoint: v[0],
+            cyclical_short_rate_gap: v[1],
+            cyclical_mean_reversion_speed: v[2],
+            endpoint_learning_gain: v[3],
+            recent_inflation_surprise: v[4],
+        };
+        let m0 = evaluate_kozicki_tinsley_shifting_endpoint_term_structure(&mk(base));
+        assert!(m0.updated_nominal_endpoint_bps > 400.0);
+        assert!(m0.distant_10y_forward_rate_bps > m0.updated_nominal_endpoint_bps);
+        assert!(m0.shifting_endpoint_slope_10y_2y_bps > 0.0);
+        assert!(m0.endpoint_variance_share > 0.50 && m0.endpoint_variance_share < 1.0);
+
+        let mut hi_surprise = base;
+        hi_surprise[4] = 0.022;
+        let m_hi = evaluate_kozicki_tinsley_shifting_endpoint_term_structure(&mk(hi_surprise));
+        assert!(m_hi.distant_10y_forward_rate_bps > m0.distant_10y_forward_rate_bps);
+
+        let dual_spec = KozickiTinsleyShiftingEndpointSpec {
+            perceived_inflation_endpoint: Dual::<5>::variable(base[0], 0),
+            cyclical_short_rate_gap: Dual::<5>::variable(base[1], 1),
+            cyclical_mean_reversion_speed: Dual::<5>::variable(base[2], 2),
+            endpoint_learning_gain: Dual::<5>::variable(base[3], 3),
+            recent_inflation_surprise: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_kozicki_tinsley_shifting_endpoint_term_structure(&dual_spec);
+        let target = |m: &KozickiTinsleyShiftingEndpointMetrics<f64>| {
+            m.updated_nominal_endpoint_bps
+                + m.distant_10y_forward_rate_bps
+                + m.shifting_endpoint_slope_10y_2y_bps
+                + 100.0 * m.endpoint_variance_share
+        };
+        let ad_val = md.updated_nominal_endpoint_bps
+            + md.distant_10y_forward_rate_bps
+            + md.shifting_endpoint_slope_10y_2y_bps
+            + Dual::<5>::from_f64(100.0) * md.endpoint_variance_share;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_kozicki_tinsley_shifting_endpoint_term_structure(
+                &mk(vp),
+            )) - target(&evaluate_kozicki_tinsley_shifting_endpoint_term_structure(
+                &mk(vm),
+            ))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

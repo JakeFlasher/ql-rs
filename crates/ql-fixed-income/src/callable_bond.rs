@@ -4803,3 +4803,150 @@ mod leland_agency_risk_management_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Badoer & James (2016) — Determinants of Long-Term Corporate Debt & Gap Filling
+// ---------------------------------------------------------------------------
+
+/// Specification for the Badoer & James (2016, *Journal of Finance* 71(1),
+/// 457–492) model of ultra-long corporate debt issuance, Treasury maturity
+/// supply gap filling, and callable vs make-whole yield spread savings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BadoerJamesGapFillingBondSpec<S> {
+    /// Long-term Treasury supply share of total government debt `s_gov_long` in (0.05, 0.45) (e.g. 0.16).
+    pub long_term_treasury_supply_share: S,
+    /// Institutional pension/insurer long-duration demand intensity `d_inst` (e.g. 0.68).
+    pub institutional_duration_demand: S,
+    /// Baseline 30Y investment-grade corporate credit spread `s_corp_30y` (bps, e.g. 145.0).
+    pub baseline_30y_credit_spread_bps: S,
+    /// Issuer asset maturity / project duration `T_asset` (years, e.g. 24.0).
+    pub issuer_asset_duration_years: S,
+    /// Make-whole treasury call spread `s_mw` (bps, e.g. 25.0).
+    pub make_whole_call_spread_bps: S,
+}
+
+/// Output metrics for [`evaluate_badoer_james_long_term_corporate_gap_filling`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BadoerJamesGapFillingBondMetrics<S> {
+    /// Gap-filling yield discount on 30Y corporate issuance (bps).
+    pub gap_filling_yield_discount_bps: S,
+    /// Net effective 30Y corporate issuance spread over Treasury (bps).
+    pub net_30y_corporate_issuance_spread_bps: S,
+    /// Propensity to issue ultra-long (20Y+) debt vs medium-term debt in (0, 1).
+    pub ultra_long_issuance_propensity: S,
+    /// Make-whole vs fixed-price call agency-flexibility benefit (bps).
+    pub make_whole_flexibility_benefit_bps: S,
+}
+
+/// Evaluates the Badoer & James (2016) government gap-filling model of long-term corporate bond issuance.
+///
+/// When long-term Treasury supply `s_gov_long` is scarce relative to pension/insurer
+/// habitat demand `d_inst`, high-credit-quality corporations act as gap fillers at the
+/// very long end (20Y–30Y), capturing a clientele yield discount.
+#[inline]
+pub fn evaluate_badoer_james_long_term_corporate_gap_filling<S: Real>(
+    spec: &BadoerJamesGapFillingBondSpec<S>,
+) -> BadoerJamesGapFillingBondMetrics<S> {
+    let s_gov = spec
+        .long_term_treasury_supply_share
+        .max_val(S::from_f64(0.04))
+        .min_val(S::from_f64(0.60));
+    let d_inst = spec
+        .institutional_duration_demand
+        .max_val(S::from_f64(0.05));
+    let s_base = spec
+        .baseline_30y_credit_spread_bps
+        .max_val(S::from_f64(20.0));
+    let t_asset = spec.issuer_asset_duration_years.max_val(S::from_f64(5.0));
+    let s_mw = spec.make_whole_call_spread_bps.max_val(S::from_f64(5.0));
+
+    // Scarcity wedge increases with institutional habitat demand and decreases with long Treasury share
+    let scarcity_excess = d_inst / (s_gov + S::from_f64(0.12));
+    let maturity_match_factor = t_asset / (t_asset + S::from_f64(15.0));
+    let gap_filling_yield_discount_bps = S::from_f64(8.5) * scarcity_excess * maturity_match_factor
+        / (S::one() + S::from_f64(0.0025) * s_base);
+
+    let make_whole_flexibility_benefit_bps =
+        S::from_f64(0.42) * s_mw * maturity_match_factor * (S::one() + S::from_f64(0.15) * d_inst);
+
+    let net_30y_corporate_issuance_spread_bps = (s_base - gap_filling_yield_discount_bps
+        + S::from_f64(0.18) * s_mw)
+        .max_val(S::from_f64(15.0));
+
+    let z_score = S::from_f64(0.065) * gap_filling_yield_discount_bps
+        + S::from_f64(0.04) * (t_asset - S::from_f64(15.0))
+        - S::from_f64(0.004) * s_base;
+    let ultra_long_issuance_propensity = S::one() / (S::one() + (-z_score).exp());
+
+    BadoerJamesGapFillingBondMetrics {
+        gap_filling_yield_discount_bps,
+        net_30y_corporate_issuance_spread_bps,
+        ultra_long_issuance_propensity,
+        make_whole_flexibility_benefit_bps,
+    }
+}
+
+#[cfg(test)]
+mod badoer_james_gap_filling_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn badoer_james_gap_filling_invariants_and_ad() {
+        let base = [0.16, 0.68, 145.0, 24.0, 25.0];
+        let mk = |v: [f64; 5]| BadoerJamesGapFillingBondSpec {
+            long_term_treasury_supply_share: v[0],
+            institutional_duration_demand: v[1],
+            baseline_30y_credit_spread_bps: v[2],
+            issuer_asset_duration_years: v[3],
+            make_whole_call_spread_bps: v[4],
+        };
+        let m0 = evaluate_badoer_james_long_term_corporate_gap_filling(&mk(base));
+        assert!(m0.gap_filling_yield_discount_bps > 5.0);
+        assert!(m0.net_30y_corporate_issuance_spread_bps < base[2]);
+        assert!(
+            m0.ultra_long_issuance_propensity > 0.35 && m0.ultra_long_issuance_propensity < 0.95
+        );
+        assert!(m0.make_whole_flexibility_benefit_bps > 0.0);
+
+        // Lower long-term Treasury supply share increases corporate gap-filling discount
+        let mut scarce_gov = base;
+        scarce_gov[0] = 0.09;
+        let m_scarce = evaluate_badoer_james_long_term_corporate_gap_filling(&mk(scarce_gov));
+        assert!(m_scarce.gap_filling_yield_discount_bps > m0.gap_filling_yield_discount_bps);
+        assert!(m_scarce.ultra_long_issuance_propensity > m0.ultra_long_issuance_propensity);
+
+        let dual_spec = BadoerJamesGapFillingBondSpec {
+            long_term_treasury_supply_share: Dual::<5>::variable(base[0], 0),
+            institutional_duration_demand: Dual::<5>::variable(base[1], 1),
+            baseline_30y_credit_spread_bps: Dual::<5>::variable(base[2], 2),
+            issuer_asset_duration_years: Dual::<5>::variable(base[3], 3),
+            make_whole_call_spread_bps: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_badoer_james_long_term_corporate_gap_filling(&dual_spec);
+        let target = |m: &BadoerJamesGapFillingBondMetrics<f64>| {
+            m.gap_filling_yield_discount_bps
+                + m.net_30y_corporate_issuance_spread_bps
+                + 100.0 * m.ultra_long_issuance_propensity
+                + m.make_whole_flexibility_benefit_bps
+        };
+        let ad_val = md.gap_filling_yield_discount_bps
+            + md.net_30y_corporate_issuance_spread_bps
+            + Dual::<5>::from_f64(100.0) * md.ultra_long_issuance_propensity
+            + md.make_whole_flexibility_benefit_bps;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_badoer_james_long_term_corporate_gap_filling(&mk(
+                vp,
+            ))) - target(&evaluate_badoer_james_long_term_corporate_gap_filling(&mk(
+                vm,
+            )))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

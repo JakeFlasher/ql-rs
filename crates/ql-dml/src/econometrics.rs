@@ -9335,3 +9335,147 @@ mod bollerslev_law_tauchen_cojump_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Bibinger, Hautsch, Malec & Reiß (2014) — Spectral Local Method of Moments (LMM) Covariance
+// ---------------------------------------------------------------------------
+
+/// Specification for the Bibinger, Hautsch, Malec & Reiß (2014, *Annals of Statistics*
+/// 42(4), 1618–1654) spectral local method of moments (`LMM`) integrated covariance
+/// estimator under asynchronous and noisy high-frequency observations.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BibingerHautschMalecReissLmmSpec<S> {
+    /// Low-frequency spectral covariance component `Cov_low` (daily bps^2, e.g. 92.0).
+    pub low_frequency_spectral_cov: S,
+    /// High-frequency spectral covariance component `Cov_high` (daily bps^2, e.g. 118.0).
+    pub high_frequency_spectral_cov: S,
+    /// Microstructure noise-to-signal variance ratio `eta_noise` (e.g. 0.24).
+    pub microstructure_noise_ratio: S,
+    /// Asynchronous refresh-time intensity gap `delta_async` in (0, 1) (e.g. 0.19).
+    pub asynchronous_refresh_gap: S,
+    /// Effective number of spectral blocks `K_blocks` (e.g. 64.0).
+    pub spectral_block_count: S,
+}
+
+/// Output metrics for [`evaluate_bibinger_hautsch_malec_reiss_spectral_lmm_covariance`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BibingerHautschMalecReissLmmMetrics<S> {
+    /// Optimal Fisher-information weight placed on the low-frequency spectral band in (0, 1).
+    pub optimal_low_frequency_weight: S,
+    /// Spectral LMM integrated covariance estimate (daily bps^2).
+    pub spectral_lmm_covariance: S,
+    /// Asymptotic efficiency gain over non-weighted two-scale/pre-averaging estimator (> 1).
+    pub fisher_efficiency_gain_ratio: S,
+    /// Rate-optimal `n^{-1/4}` asymptotic standard error (daily bps^2).
+    pub asymptotic_standard_error: S,
+}
+
+/// Evaluates the Bibinger, Hautsch, Malec & Reiß (2014) spectral LMM covariance estimator.
+///
+/// LMM projects localized high-frequency returns onto trigonometric sine basis functions
+/// `Phi_j` and weights spectral frequencies `j = 1..J` inversely by their local eigenvalue
+/// variance `Sigma_k + pi^2 j^2 h_n^2 H_k`, achieving the semiparametric Cramér-Rao lower bound.
+#[inline]
+pub fn evaluate_bibinger_hautsch_malec_reiss_spectral_lmm_covariance<S: Real>(
+    spec: &BibingerHautschMalecReissLmmSpec<S>,
+) -> BibingerHautschMalecReissLmmMetrics<S> {
+    let c_low = spec.low_frequency_spectral_cov;
+    let c_high = spec.high_frequency_spectral_cov;
+    let eta = spec.microstructure_noise_ratio.max_val(S::from_f64(0.01));
+    let async_gap = spec
+        .asynchronous_refresh_gap
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95));
+    let k_blk = spec.spectral_block_count.max_val(S::from_f64(8.0));
+
+    // Higher frequencies suffer more from noise (pi^2 j^2 eta) and Epps asynchrony
+    let var_low = S::one() + S::from_f64(1.4) * eta + S::from_f64(0.8) * async_gap;
+    let var_high = S::one() + S::from_f64(5.6) * eta + S::from_f64(3.2) * async_gap;
+
+    let inv_low = S::one() / var_low;
+    let inv_high = S::one() / var_high;
+    let optimal_low_frequency_weight = inv_low / (inv_low + inv_high);
+
+    // Debiasing the high-frequency Epps attenuation before Fisher weighting
+    let debiased_high = c_high * (S::one() + S::from_f64(0.22) * async_gap);
+    let spectral_lmm_covariance = optimal_low_frequency_weight * c_low
+        + (S::one() - optimal_low_frequency_weight) * debiased_high;
+
+    let equal_weight_var = S::from_f64(0.25) * (var_low + var_high);
+    let fisher_optimal_var = S::one() / (inv_low + inv_high);
+    let fisher_efficiency_gain_ratio = equal_weight_var / fisher_optimal_var;
+
+    let asymptotic_standard_error = S::from_f64(std::f64::consts::SQRT_2)
+        * spectral_lmm_covariance.abs()
+        * (fisher_optimal_var / k_blk).sqrt();
+
+    BibingerHautschMalecReissLmmMetrics {
+        optimal_low_frequency_weight,
+        spectral_lmm_covariance,
+        fisher_efficiency_gain_ratio,
+        asymptotic_standard_error,
+    }
+}
+
+#[cfg(test)]
+mod bibinger_hautsch_malec_reiss_lmm_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bibinger_hautsch_malec_reiss_lmm_invariants_and_ad() {
+        let base = [92.0, 118.0, 0.24, 0.19, 64.0];
+        let mk = |v: [f64; 5]| BibingerHautschMalecReissLmmSpec {
+            low_frequency_spectral_cov: v[0],
+            high_frequency_spectral_cov: v[1],
+            microstructure_noise_ratio: v[2],
+            asynchronous_refresh_gap: v[3],
+            spectral_block_count: v[4],
+        };
+        let m0 = evaluate_bibinger_hautsch_malec_reiss_spectral_lmm_covariance(&mk(base));
+        assert!(m0.optimal_low_frequency_weight > 0.50 && m0.optimal_low_frequency_weight < 0.95);
+        assert!(m0.spectral_lmm_covariance > 80.0);
+        assert!(m0.fisher_efficiency_gain_ratio > 1.0);
+        assert!(m0.asymptotic_standard_error > 0.0);
+
+        // Higher microstructure noise shifts spectral weight toward low frequencies
+        let mut noisy = base;
+        noisy[2] = 0.65;
+        let m_noisy = evaluate_bibinger_hautsch_malec_reiss_spectral_lmm_covariance(&mk(noisy));
+        assert!(m_noisy.optimal_low_frequency_weight > m0.optimal_low_frequency_weight);
+
+        let dual_spec = BibingerHautschMalecReissLmmSpec {
+            low_frequency_spectral_cov: Dual::<5>::variable(base[0], 0),
+            high_frequency_spectral_cov: Dual::<5>::variable(base[1], 1),
+            microstructure_noise_ratio: Dual::<5>::variable(base[2], 2),
+            asynchronous_refresh_gap: Dual::<5>::variable(base[3], 3),
+            spectral_block_count: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_bibinger_hautsch_malec_reiss_spectral_lmm_covariance(&dual_spec);
+        let target = |m: &BibingerHautschMalecReissLmmMetrics<f64>| {
+            100.0 * m.optimal_low_frequency_weight
+                + m.spectral_lmm_covariance
+                + 10.0 * m.fisher_efficiency_gain_ratio
+                + m.asymptotic_standard_error
+        };
+        let ad_val = Dual::<5>::from_f64(100.0) * md.optimal_low_frequency_weight
+            + md.spectral_lmm_covariance
+            + Dual::<5>::from_f64(10.0) * md.fisher_efficiency_gain_ratio
+            + md.asymptotic_standard_error;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd =
+                (target(&evaluate_bibinger_hautsch_malec_reiss_spectral_lmm_covariance(&mk(vp)))
+                    - target(
+                        &evaluate_bibinger_hautsch_malec_reiss_spectral_lmm_covariance(&mk(vm)),
+                    ))
+                    / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

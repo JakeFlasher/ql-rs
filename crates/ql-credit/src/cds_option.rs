@@ -5796,3 +5796,157 @@ mod buhler_trapp_bond_cds_liquidity_basis_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Packer & Zhu (2005) — Contractual Terms and CDS Restructuring Clause Pricing
+// ---------------------------------------------------------------------------
+
+/// Specification for the Packer & Zhu (2005, *BIS Quarterly Review*, March 2005,
+/// 89–100) model of ISDA CDS restructuring clauses (`CR`, `MR`, `MM`, `XR`) and
+/// cheapest-to-deliver maturity-cap option valuation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PackerZhuCdsRestructuringSpec<S> {
+    /// Ex-restructuring (`XR`) baseline CDS par spread (bps, e.g. 125.0).
+    pub xr_baseline_cds_spread_bps: S,
+    /// Conditional ratio of soft restructuring hazard to hard default hazard `q_restruct` (e.g. 0.42).
+    pub restructuring_to_default_hazard_ratio: S,
+    /// Post-restructuring deliverable bond price dispersion `sigma_ctd` (in price points, e.g. 11.5).
+    pub deliverable_bond_price_dispersion: S,
+    /// Deliverable maturity cap `T_cap` (years: e.g. 2.5 for `MR`, 5.0 for `MM`, 30.0 for `CR`).
+    pub deliverable_maturity_cap_years: S,
+    /// Expected recovery rate in hard bankruptcy `R_hard` in (0.15, 0.70) (e.g. 0.40).
+    pub hard_default_recovery_rate: S,
+}
+
+/// Output metrics for [`evaluate_packer_zhu_cds_restructuring_clause_premium`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PackerZhuCdsRestructuringMetrics<S> {
+    /// Restructuring-inclusive CDS spread (bps).
+    pub restructuring_inclusive_cds_spread_bps: S,
+    /// Restructuring clause spread premium over `XR` (`s_clause - s_XR`, bps).
+    pub restructuring_clause_premium_bps: S,
+    /// Cheapest-to-deliver maturity-cap option component (bps).
+    pub ctd_maturity_cap_option_bps: S,
+    /// Implied percentage restructuring basis (`(s_clause - s_XR) / s_XR * 100`, %).
+    pub percentage_restructuring_basis: S,
+}
+
+/// Evaluates the Packer & Zhu (2005) CDS restructuring clause pricing model.
+///
+/// The spread wedge between a restructuring-inclusive CDS (`CR`, `MM`, `MR`) and
+/// a no-restructuring (`XR`) contract combines: (i) the probability of a soft
+/// debt restructuring credit event, and (ii) the protection buyer's cheapest-to-deliver
+/// (CTD) option, which increases monotonically with the deliverable maturity cap `T_cap`.
+#[inline]
+pub fn evaluate_packer_zhu_cds_restructuring_clause_premium<S: Real>(
+    spec: &PackerZhuCdsRestructuringSpec<S>,
+) -> PackerZhuCdsRestructuringMetrics<S> {
+    let s_xr = spec.xr_baseline_cds_spread_bps.max_val(S::from_f64(10.0));
+    let q_res = spec
+        .restructuring_to_default_hazard_ratio
+        .max_val(S::from_f64(0.02));
+    let sig_ctd = spec
+        .deliverable_bond_price_dispersion
+        .max_val(S::from_f64(0.5));
+    let t_cap = spec
+        .deliverable_maturity_cap_years
+        .max_val(S::from_f64(0.5));
+    let rec = spec
+        .hard_default_recovery_rate
+        .max_val(S::from_f64(0.10))
+        .min_val(S::from_f64(0.80));
+
+    let lgd_hard = S::one() - rec;
+    // Soft restructuring typically has higher recovery than hard default, moderated by CTD option
+    let soft_event_spread_bps = S::from_f64(0.32) * q_res * lgd_hard * s_xr;
+
+    // Maturity cap factor saturates smoothly from 0 at T_cap=0 toward 1 as T_cap -> 30Y (CR)
+    let cap_saturation = t_cap / (t_cap + S::from_f64(3.5));
+    let ctd_maturity_cap_option_bps =
+        S::from_f64(0.018) * s_xr * q_res * sig_ctd * cap_saturation / lgd_hard;
+
+    let restructuring_clause_premium_bps = soft_event_spread_bps + ctd_maturity_cap_option_bps;
+    let restructuring_inclusive_cds_spread_bps = s_xr + restructuring_clause_premium_bps;
+    let percentage_restructuring_basis =
+        S::from_f64(100.0) * restructuring_clause_premium_bps / s_xr;
+
+    PackerZhuCdsRestructuringMetrics {
+        restructuring_inclusive_cds_spread_bps,
+        restructuring_clause_premium_bps,
+        ctd_maturity_cap_option_bps,
+        percentage_restructuring_basis,
+    }
+}
+
+#[cfg(test)]
+mod packer_zhu_cds_restructuring_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn packer_zhu_cds_restructuring_invariants_and_ad() {
+        let base = [125.0, 0.42, 11.5, 5.0, 0.40];
+        let mk = |v: [f64; 5]| PackerZhuCdsRestructuringSpec {
+            xr_baseline_cds_spread_bps: v[0],
+            restructuring_to_default_hazard_ratio: v[1],
+            deliverable_bond_price_dispersion: v[2],
+            deliverable_maturity_cap_years: v[3],
+            hard_default_recovery_rate: v[4],
+        };
+        let m_mm = evaluate_packer_zhu_cds_restructuring_clause_premium(&mk(base));
+        assert!(m_mm.restructuring_clause_premium_bps > 0.0);
+        assert!(m_mm.ctd_maturity_cap_option_bps > 0.0);
+        assert!(
+            m_mm.percentage_restructuring_basis > 5.0 && m_mm.percentage_restructuring_basis < 35.0
+        );
+
+        // Packer-Zhu hierarchy: XR < MR (2.5Y cap) < MM (5.0Y cap) < CR (30Y cap)
+        let mut mr = base;
+        mr[3] = 2.5;
+        let mut cr = base;
+        cr[3] = 30.0;
+        let m_mr = evaluate_packer_zhu_cds_restructuring_clause_premium(&mk(mr));
+        let m_cr = evaluate_packer_zhu_cds_restructuring_clause_premium(&mk(cr));
+        assert!(
+            m_mr.restructuring_inclusive_cds_spread_bps
+                < m_mm.restructuring_inclusive_cds_spread_bps
+        );
+        assert!(
+            m_mm.restructuring_inclusive_cds_spread_bps
+                < m_cr.restructuring_inclusive_cds_spread_bps
+        );
+
+        let dual_spec = PackerZhuCdsRestructuringSpec {
+            xr_baseline_cds_spread_bps: Dual::<5>::variable(base[0], 0),
+            restructuring_to_default_hazard_ratio: Dual::<5>::variable(base[1], 1),
+            deliverable_bond_price_dispersion: Dual::<5>::variable(base[2], 2),
+            deliverable_maturity_cap_years: Dual::<5>::variable(base[3], 3),
+            hard_default_recovery_rate: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_packer_zhu_cds_restructuring_clause_premium(&dual_spec);
+        let target = |m: &PackerZhuCdsRestructuringMetrics<f64>| {
+            m.restructuring_inclusive_cds_spread_bps
+                + m.restructuring_clause_premium_bps
+                + m.ctd_maturity_cap_option_bps
+                + m.percentage_restructuring_basis
+        };
+        let ad_val = md.restructuring_inclusive_cds_spread_bps
+            + md.restructuring_clause_premium_bps
+            + md.ctd_maturity_cap_option_bps
+            + md.percentage_restructuring_basis;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_packer_zhu_cds_restructuring_clause_premium(&mk(
+                vp,
+            ))) - target(&evaluate_packer_zhu_cds_restructuring_clause_premium(&mk(
+                vm,
+            )))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

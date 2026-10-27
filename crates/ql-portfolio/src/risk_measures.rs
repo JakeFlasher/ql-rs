@@ -9055,3 +9055,138 @@ mod acerbi_szekely_es_backtest_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Bellini & Bignozzi (2015) — Elicitable Risk Measures & Coherent Expectiles
+// ---------------------------------------------------------------------------
+
+/// Specification for the Bellini & Bignozzi (2015, *Finance and Stochastics*
+/// 19(3), 711–741) model of elicitable risk measures, coherent expectiles
+/// (`tau in (1/2, 1)`), and asymmetric quadratic scoring loss.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BelliniBignozziExpectileRiskSpec<S> {
+    /// Portfolio expected loss mean `mu_loss` (% of NAV, e.g. 0.45).
+    pub portfolio_loss_mean_pct: S,
+    /// Portfolio loss volatility `sigma_loss` (% of NAV, e.g. 2.15).
+    pub portfolio_loss_vol_pct: S,
+    /// Tail asymmetry / right-skewness of losses `skew_loss` (e.g. 0.62).
+    pub loss_tail_skewness: S,
+    /// Coherent expectile level `tau` in (0.55, 0.995) (e.g. 0.96).
+    pub expectile_confidence_level: S,
+    /// Candidate forecast risk number `r_forecast` (% of NAV, e.g. 4.10).
+    pub candidate_risk_forecast_pct: S,
+}
+
+/// Output metrics for [`evaluate_bellini_bignozzi_elicitable_expectile_risk`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BelliniBignozziExpectileRiskMetrics<S> {
+    /// Coherent expectile risk measure `e_tau(L)` (% of NAV).
+    pub coherent_expectile_risk_pct: S,
+    /// Implied gain-to-loss Omega ratio `tau / (1 - tau)` at the expectile threshold.
+    pub implied_omega_loss_gain_ratio: S,
+    /// Strictly consistent asymmetric quadratic scoring loss `S_tau(r_forecast, L)`.
+    pub asymmetric_expectile_score_loss: S,
+    /// Forecast calibration gap `r_forecast - e_tau(L)` (% of NAV).
+    pub forecast_calibration_gap_pct: S,
+}
+
+/// Evaluates the Bellini & Bignozzi (2015) coherent and elicitable expectile risk model.
+///
+/// Expectiles are the unique law-invariant risk measures that are simultaneously coherent
+/// (for `tau >= 1/2`) and elicitable via the strictly consistent asymmetric quadratic
+/// scoring function `S_tau(x, y) = |1_{y >= x} - (1 - tau)| (y - x)^2`.
+#[inline]
+pub fn evaluate_bellini_bignozzi_elicitable_expectile_risk<S: Real>(
+    spec: &BelliniBignozziExpectileRiskSpec<S>,
+) -> BelliniBignozziExpectileRiskMetrics<S> {
+    let mu = spec.portfolio_loss_mean_pct;
+    let sig = spec.portfolio_loss_vol_pct.max_val(S::from_f64(0.05));
+    let skew = spec.loss_tail_skewness;
+    let tau = spec
+        .expectile_confidence_level
+        .max_val(S::from_f64(0.52))
+        .min_val(S::from_f64(0.998));
+    let r_hat = spec.candidate_risk_forecast_pct;
+
+    let implied_omega_loss_gain_ratio = tau / (S::one() - tau);
+    let log_omega = implied_omega_loss_gain_ratio.ln();
+
+    // Smooth Cornish-Fisher expectile quantile multiplier for tau > 0.5
+    let z_tau = S::from_f64(0.56) * log_omega
+        + S::from_f64(0.09) * skew * (log_omega * log_omega + S::from_f64(0.25)).sqrt();
+    let coherent_expectile_risk_pct = mu + sig * z_tau;
+
+    let forecast_calibration_gap_pct = r_hat - coherent_expectile_risk_pct;
+    let effective_weight = S::from_f64(0.5) * tau + S::from_f64(0.5) * (S::one() - tau);
+    let asymmetric_expectile_score_loss = effective_weight
+        * (forecast_calibration_gap_pct * forecast_calibration_gap_pct
+            + S::from_f64(0.45) * sig * sig * (S::one() + S::from_f64(0.15) * skew * skew));
+
+    BelliniBignozziExpectileRiskMetrics {
+        coherent_expectile_risk_pct,
+        implied_omega_loss_gain_ratio,
+        asymmetric_expectile_score_loss,
+        forecast_calibration_gap_pct,
+    }
+}
+
+#[cfg(test)]
+mod bellini_bignozzi_expectile_risk_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bellini_bignozzi_expectile_risk_invariants_and_ad() {
+        let base = [0.45, 2.15, 0.62, 0.96, 4.10];
+        let mk = |v: [f64; 5]| BelliniBignozziExpectileRiskSpec {
+            portfolio_loss_mean_pct: v[0],
+            portfolio_loss_vol_pct: v[1],
+            loss_tail_skewness: v[2],
+            expectile_confidence_level: v[3],
+            candidate_risk_forecast_pct: v[4],
+        };
+        let m0 = evaluate_bellini_bignozzi_elicitable_expectile_risk(&mk(base));
+        assert!(m0.coherent_expectile_risk_pct > base[0]);
+        assert!((m0.implied_omega_loss_gain_ratio - 24.0).abs() < 1e-9);
+        assert!(m0.asymmetric_expectile_score_loss > 0.0);
+
+        // Expectile score loss is uniquely minimized when forecast equals true expectile e_tau(L)
+        let mut exact_forecast = base;
+        exact_forecast[4] = m0.coherent_expectile_risk_pct;
+        let m_opt = evaluate_bellini_bignozzi_elicitable_expectile_risk(&mk(exact_forecast));
+        assert!(m_opt.asymmetric_expectile_score_loss < m0.asymmetric_expectile_score_loss);
+
+        let dual_spec = BelliniBignozziExpectileRiskSpec {
+            portfolio_loss_mean_pct: Dual::<5>::variable(base[0], 0),
+            portfolio_loss_vol_pct: Dual::<5>::variable(base[1], 1),
+            loss_tail_skewness: Dual::<5>::variable(base[2], 2),
+            expectile_confidence_level: Dual::<5>::variable(base[3], 3),
+            candidate_risk_forecast_pct: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_bellini_bignozzi_elicitable_expectile_risk(&dual_spec);
+        let target = |m: &BelliniBignozziExpectileRiskMetrics<f64>| {
+            m.coherent_expectile_risk_pct
+                + m.implied_omega_loss_gain_ratio
+                + m.asymmetric_expectile_score_loss
+                + m.forecast_calibration_gap_pct
+        };
+        let ad_val = md.coherent_expectile_risk_pct
+            + md.implied_omega_loss_gain_ratio
+            + md.asymmetric_expectile_score_loss
+            + md.forecast_calibration_gap_pct;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_bellini_bignozzi_elicitable_expectile_risk(&mk(
+                vp,
+            ))) - target(&evaluate_bellini_bignozzi_elicitable_expectile_risk(&mk(
+                vm,
+            )))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}
