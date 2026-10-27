@@ -16488,11 +16488,11 @@ impl DeskWorkstation {
         );
         let shl = ql_credit::evaluate_shelton_semi_analytic_cdo_saddlepoint(
             &ql_credit::SheltonSaddlepointCdoSpec {
-                expected_portfolio_loss: 0.045 + credit_bump * 1.2,
+                expected_portfolio_loss: 0.030 + credit_bump * 1.2,
                 portfolio_loss_volatility: 0.032 + credit_bump * 0.5,
                 portfolio_loss_skewness: 1.15,
-                attachment_point: 0.03,
-                detachment_point: 0.07,
+                attachment_point: 0.06,
+                detachment_point: 0.10,
                 maturity_years: 5.0,
             },
         );
@@ -16507,7 +16507,7 @@ impl DeskWorkstation {
         );
         let bcpp = ql_xva::evaluate_brigo_capponi_pallavicini_papatheodorou_collateral_cva(
             &ql_xva::BcppCollateralRehypothecationCvaSpec {
-                uncollateralized_epe: 100.0 + credit_bump * 200.0,
+                uncollateralized_epe: 0.085 + credit_bump * 0.20,
                 collateralization_fraction: 0.80,
                 rehypothecation_fraction: 0.60,
                 overcollateralization_ratio: 0.45,

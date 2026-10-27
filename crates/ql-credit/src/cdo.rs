@@ -7231,7 +7231,7 @@ pub fn evaluate_shelton_semi_analytic_cdo_saddlepoint<S: Real>(
         .portfolio_loss_skewness
         .max_val(S::from_f64(0.01))
         .min_val(S::from_f64(2.50));
-    let ka = spec.attachment_point.max_val(mu + S::from_f64(0.005));
+    let ka = spec.attachment_point.max_val(S::from_f64(1e-4));
     let kd = spec.detachment_point.max_val(ka + S::from_f64(0.01));
     let width = kd - ka;
     let t = spec.maturity_years.max_val(S::from_f64(0.25));

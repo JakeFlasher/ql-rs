@@ -24411,11 +24411,11 @@ pub fn suite125_workloads<T: Real>(x: [T; 4]) -> T {
 
     let shl = ql_credit::evaluate_shelton_semi_analytic_cdo_saddlepoint(
         &ql_credit::SheltonSaddlepointCdoSpec {
-            expected_portfolio_loss: T::from_f64(0.045) + T::from_f64(0.003) * x1,
+            expected_portfolio_loss: T::from_f64(0.030) + T::from_f64(0.003) * x1,
             portfolio_loss_volatility: T::from_f64(0.032) + T::from_f64(0.002) * x2,
             portfolio_loss_skewness: T::from_f64(1.15) + T::from_f64(0.05) * x3,
-            attachment_point: T::from_f64(0.03),
-            detachment_point: T::from_f64(0.07) + T::from_f64(0.002) * x0,
+            attachment_point: T::from_f64(0.06),
+            detachment_point: T::from_f64(0.10) + T::from_f64(0.002) * x0,
             maturity_years: T::from_f64(5.0),
         },
     );
@@ -24432,7 +24432,7 @@ pub fn suite125_workloads<T: Real>(x: [T; 4]) -> T {
 
     let bcpp = ql_xva::evaluate_brigo_capponi_pallavicini_papatheodorou_collateral_cva(
         &ql_xva::BcppCollateralRehypothecationCvaSpec {
-            uncollateralized_epe: T::from_f64(100.0) + T::from_f64(4.0) * x3,
+            uncollateralized_epe: T::from_f64(0.085) + T::from_f64(0.004) * x3,
             collateralization_fraction: T::from_f64(0.80) + T::from_f64(0.02) * x0,
             rehypothecation_fraction: T::from_f64(0.60) + T::from_f64(0.03) * x1,
             overcollateralization_ratio: T::from_f64(0.45) + T::from_f64(0.02) * x2,
