@@ -7,7 +7,7 @@ fn benchmarks_verify_parity_and_optional_sota_speedups() {
     // parity paths during normal `cargo test`; timing gates are inherently
     // host-dependent and opt in through QL_RUN_TIMING_GATES=1.
     let rows = run_all_benchmark_suites_with_config(1, 3);
-    assert_eq!(rows.len(), 110);
+    assert_eq!(rows.len(), 111);
     for row in &rows {
         assert!(!row.id.is_empty());
         assert!(!row.description.is_empty());
@@ -678,5 +678,15 @@ fn suite110_workload_is_registered() {
         "110_taylor_williams_black_swan_libor_ois_basis_constantinides_warrant_convertible_dilution_brigo_pallavicini_torresetti_gpl_cdo_javaheri_wilmott_haug_garch_volswap_convexity_albanese_andersen_fva_shareholder_wealth_transfer_de_roon_nijman_veld_cross_hedging_futures_premium_andersen_bollerslev_diebold_vega_macro_fx_jump_ritchken_stretched_trinomial_barrier_novy_marx_velikov_anomaly_turnover_shrinkage_bouchaud_gefen_potters_wyart_propagator_impact_andersen_bollerslev_huang_continuous_jump_har_jermann_habit_capital_adjustment_cost_sdf"
     );
     let row = ql_benches::benchmark_taylor_williams_black_swan_libor_ois_basis_constantinides_warrant_convertible_dilution_brigo_pallavicini_torresetti_gpl_cdo_javaheri_wilmott_haug_garch_volswap_convexity_albanese_andersen_fva_shareholder_wealth_transfer_de_roon_nijman_veld_cross_hedging_futures_premium_andersen_bollerslev_diebold_vega_macro_fx_jump_ritchken_stretched_trinomial_barrier_novy_marx_velikov_anomaly_turnover_shrinkage_bouchaud_gefen_potters_wyart_propagator_impact_andersen_bollerslev_huang_continuous_jump_har_jermann_habit_capital_adjustment_cost_sdf(1);
+    assert!(row.parity_ok && row.max_abs_diff < 1e-3);
+}
+
+#[test]
+fn suite111_workload_is_registered() {
+    assert_eq!(
+        ql_benches::ALL_SUITES[110],
+        "111_mcandrews_sarkar_wang_taf_interbank_basis_dunn_spatt_due_on_sale_prepayment_penalty_ericsson_reneby_barrier_corporate_security_friz_gerhold_gulisashvili_sturm_refined_wing_smile_bielecki_cialenco_iyigunler_collateralized_cds_wwr_pilipovic_two_factor_energy_forward_lustig_verdelhan_consumption_currency_carry_boyle_tian_equity_indexed_annuity_cliquet_frost_savarino_empirical_bayes_portfolio_hollifield_miller_sandas_limit_order_tradeoff_mancini_gobbi_threshold_cojump_covariation_tallarini_risk_sensitive_rbc_sdf"
+    );
+    let row = ql_benches::benchmark_mcandrews_sarkar_wang_taf_interbank_basis_dunn_spatt_due_on_sale_prepayment_penalty_ericsson_reneby_barrier_corporate_security_friz_gerhold_gulisashvili_sturm_refined_wing_smile_bielecki_cialenco_iyigunler_collateralized_cds_wwr_pilipovic_two_factor_energy_forward_lustig_verdelhan_consumption_currency_carry_boyle_tian_equity_indexed_annuity_cliquet_frost_savarino_empirical_bayes_portfolio_hollifield_miller_sandas_limit_order_tradeoff_mancini_gobbi_threshold_cojump_covariation_tallarini_risk_sensitive_rbc_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }

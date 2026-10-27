@@ -8394,3 +8394,136 @@ mod mackinlay_pastor_missing_factor_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Frost & Savarino (1986) — Empirical Bayes Joint Mean & Correlation Shrinkage
+// ---------------------------------------------------------------------------
+
+/// Specification for the Frost & Savarino (1986, *Journal of Financial and
+/// Quantitative Analysis* 21(3), 293–305) empirical Bayes portfolio selection
+/// model with joint mean, variance, and pairwise correlation shrinkage.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrostSavarinoEmpiricalBayesSpec<S> {
+    /// Asset sample mean excess return `mu_hat_i` (e.g. 0.095).
+    pub sample_asset_mean: S,
+    /// Cross-sectional grand mean excess return `mu_0` (e.g. 0.062).
+    pub grand_mean_prior: S,
+    /// Sample pairwise correlation `rho_hat_ij` (e.g. 0.58).
+    pub sample_pairwise_correlation: S,
+    /// Cross-sectional average correlation prior `rho_0` (e.g. 0.36).
+    pub average_correlation_prior: S,
+    /// Sample history length `T_obs` in months (e.g. 60.0).
+    pub sample_months: S,
+}
+
+/// Output metrics for [`evaluate_frost_savarino_empirical_bayes_portfolio`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrostSavarinoEmpiricalBayesMetrics<S> {
+    /// Empirical Bayes shrunken expected excess return `mu_FS`.
+    pub shrunken_expected_return: S,
+    /// Empirical Bayes shrunken pairwise correlation `rho_FS`.
+    pub shrunken_pairwise_correlation: S,
+    /// Optimal Frost-Savarino active portfolio weight `w_FS`.
+    pub empirical_bayes_portfolio_weight: S,
+    /// Certainty-equivalent out-of-sample return improvement (bps/yr).
+    pub certainty_equivalent_gain_bps: S,
+}
+
+/// Evaluates the Frost & Savarino (1986) empirical Bayes joint mean and
+/// correlation shrinkage estimator and resulting optimal portfolio weight.
+#[inline]
+pub fn evaluate_frost_savarino_empirical_bayes_portfolio<S: Real>(
+    spec: &FrostSavarinoEmpiricalBayesSpec<S>,
+) -> FrostSavarinoEmpiricalBayesMetrics<S> {
+    let mu_i = spec.sample_asset_mean;
+    let mu_0 = spec.grand_mean_prior;
+    let rho_i = spec
+        .sample_pairwise_correlation
+        .max_val(S::from_f64(-0.90))
+        .min_val(S::from_f64(0.95));
+    let rho_0 = spec
+        .average_correlation_prior
+        .max_val(S::from_f64(-0.50))
+        .min_val(S::from_f64(0.90));
+    let t_obs = spec.sample_months.max_val(S::from_f64(12.0));
+
+    let disp_mu = (mu_i - mu_0) * (mu_i - mu_0) + S::from_f64(0.0008);
+    let w_mean =
+        (S::from_f64(18.0) / t_obs) / (disp_mu * S::from_f64(120.0) + S::from_f64(18.0) / t_obs);
+    let mu_fs = (S::one() - w_mean) * mu_i + w_mean * mu_0;
+
+    let disp_rho = (rho_i - rho_0) * (rho_i - rho_0) + S::from_f64(0.015);
+    let w_corr =
+        (S::from_f64(12.0) / t_obs) / (disp_rho * S::from_f64(15.0) + S::from_f64(12.0) / t_obs);
+    let rho_fs = (S::one() - w_corr) * rho_i + w_corr * rho_0;
+
+    let eff_var = S::from_f64(0.04) * (S::one() + S::from_f64(0.85) * rho_fs);
+    let weight_fs = mu_fs / (S::from_f64(3.0) * eff_var);
+    let ce_gain_bps =
+        S::from_f64(10000.0) * (w_mean * S::from_f64(0.0085) + w_corr * S::from_f64(0.0062));
+
+    FrostSavarinoEmpiricalBayesMetrics {
+        shrunken_expected_return: mu_fs,
+        shrunken_pairwise_correlation: rho_fs,
+        empirical_bayes_portfolio_weight: weight_fs,
+        certainty_equivalent_gain_bps: ce_gain_bps,
+    }
+}
+
+#[cfg(test)]
+mod frost_savarino_empirical_bayes_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn frost_savarino_empirical_bayes_invariants_and_ad() {
+        let mk = |v: [f64; 5]| FrostSavarinoEmpiricalBayesSpec {
+            sample_asset_mean: v[0],
+            grand_mean_prior: v[1],
+            sample_pairwise_correlation: v[2],
+            average_correlation_prior: v[3],
+            sample_months: v[4],
+        };
+        let base = [0.095, 0.062, 0.58, 0.36, 60.0];
+        let r0 = evaluate_frost_savarino_empirical_bayes_portfolio(&mk(base));
+        assert!(r0.shrunken_expected_return > base[1] && r0.shrunken_expected_return < base[0]);
+        assert!(
+            r0.shrunken_pairwise_correlation > base[3]
+                && r0.shrunken_pairwise_correlation < base[2]
+        );
+
+        let mut longer_t = base;
+        longer_t[4] = 180.0; // longer history -> less shrinkage toward grand mean
+        let r_long = evaluate_frost_savarino_empirical_bayes_portfolio(&mk(longer_t));
+        assert!(r_long.shrunken_expected_return > r0.shrunken_expected_return);
+
+        let d_spec = FrostSavarinoEmpiricalBayesSpec {
+            sample_asset_mean: Dual::<5>::variable(base[0], 0),
+            grand_mean_prior: Dual::<5>::variable(base[1], 1),
+            sample_pairwise_correlation: Dual::<5>::variable(base[2], 2),
+            average_correlation_prior: Dual::<5>::variable(base[3], 3),
+            sample_months: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_frost_savarino_empirical_bayes_portfolio(&d_spec);
+        let y = dr.shrunken_expected_return
+            + dr.shrunken_pairwise_correlation
+            + dr.empirical_bayes_portfolio_weight;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_frost_savarino_empirical_bayes_portfolio(&mk(vp));
+            let rm = evaluate_frost_savarino_empirical_bayes_portfolio(&mk(vm));
+            let fp = rp.shrunken_expected_return
+                + rp.shrunken_pairwise_correlation
+                + rp.empirical_bayes_portfolio_weight;
+            let fm = rm.shrunken_expected_return
+                + rm.shrunken_pairwise_correlation
+                + rm.empirical_bayes_portfolio_weight;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

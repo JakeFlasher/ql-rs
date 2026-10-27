@@ -5276,3 +5276,130 @@ mod taylor_williams_libor_ois_basis_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// McAndrews, Sarkar & Wang (2017) — Term Auction Facility & Interbank LIBOR-OIS Basis
+// ---------------------------------------------------------------------------
+
+/// Specification for the McAndrews, Sarkar & Wang (2017, *Journal of Banking &
+/// Finance* 83, 135–152) central bank Term Auction Facility (TAF) liquidity relief
+/// and 3M LIBOR-OIS interbank funding basis model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct McAndrewsSarkarWangTafBasisSpec<S> {
+    /// Counterparty default CDS spread component of interbank banks `s_cds` (bps, e.g. 95.0).
+    pub interbank_cds_spread_bps: S,
+    /// Funding liquidity hoarding stress intensity `lambda_liq` (e.g. 0.65).
+    pub funding_hoarding_intensity: S,
+    /// Central bank Term Auction Facility allotment ratio `q_taf` (fraction of funding gap, e.g. 0.42).
+    pub taf_allotment_fraction: S,
+    /// Stigma-free auction participation elasticity `eta_taf` (e.g. 0.78).
+    pub auction_participation_elasticity: S,
+    /// Overnight OIS policy expectations volatility `sigma_ois` (bps, e.g. 38.0).
+    pub ois_rate_volatility_bps: S,
+}
+
+/// Output metrics for [`evaluate_mcandrews_sarkar_wang_taf_interbank_basis`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct McAndrewsSarkarWangTafBasisMetrics<S> {
+    /// Pre-intervention stressed 3M LIBOR-OIS spread (bps).
+    pub stressed_libor_ois_basis_bps: S,
+    /// TAF liquidity relief basis compression (bps, positive relief).
+    pub taf_liquidity_relief_bps: S,
+    /// Post-TAF equilibrium 3M LIBOR-OIS spread (bps).
+    pub equilibrium_libor_ois_basis_bps: S,
+    /// Non-default liquidity share of the equilibrium LIBOR-OIS spread in (0, 1).
+    pub non_default_liquidity_share: S,
+}
+
+/// Evaluates the McAndrews, Sarkar & Wang (2017) Term Auction Facility (TAF)
+/// interbank liquidity relief and LIBOR-OIS basis decomposition.
+#[inline]
+pub fn evaluate_mcandrews_sarkar_wang_taf_interbank_basis<S: Real>(
+    spec: &McAndrewsSarkarWangTafBasisSpec<S>,
+) -> McAndrewsSarkarWangTafBasisMetrics<S> {
+    let s_cds = spec.interbank_cds_spread_bps.max_val(S::from_f64(5.0));
+    let lam_liq = spec.funding_hoarding_intensity.max_val(S::from_f64(0.05));
+    let q_taf = spec
+        .taf_allotment_fraction
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.95));
+    let eta = spec
+        .auction_participation_elasticity
+        .max_val(S::from_f64(0.10));
+    let sig_ois = spec.ois_rate_volatility_bps.max_val(S::from_f64(5.0));
+
+    let pre_liq_wedge =
+        lam_liq * (S::from_f64(82.0) + S::from_f64(0.65) * sig_ois + S::from_f64(0.18) * s_cds);
+    let stressed_basis = S::from_f64(0.72) * s_cds + pre_liq_wedge;
+
+    let relief_factor = (S::one() - (-eta * q_taf).exp())
+        * (S::from_f64(0.55) + S::from_f64(0.25) * lam_liq / (S::one() + lam_liq));
+    let taf_relief = pre_liq_wedge * relief_factor;
+    let post_liq_wedge = pre_liq_wedge - taf_relief;
+    let eq_basis = S::from_f64(0.72) * s_cds + post_liq_wedge;
+    let liq_share = post_liq_wedge / (eq_basis + S::from_f64(1e-6));
+
+    McAndrewsSarkarWangTafBasisMetrics {
+        stressed_libor_ois_basis_bps: stressed_basis,
+        taf_liquidity_relief_bps: taf_relief,
+        equilibrium_libor_ois_basis_bps: eq_basis,
+        non_default_liquidity_share: liq_share,
+    }
+}
+
+#[cfg(test)]
+mod mcandrews_sarkar_wang_taf_basis_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn mcandrews_sarkar_wang_taf_basis_invariants_and_ad() {
+        let mk = |v: [f64; 5]| McAndrewsSarkarWangTafBasisSpec {
+            interbank_cds_spread_bps: v[0],
+            funding_hoarding_intensity: v[1],
+            taf_allotment_fraction: v[2],
+            auction_participation_elasticity: v[3],
+            ois_rate_volatility_bps: v[4],
+        };
+        let base = [95.0, 0.65, 0.42, 0.78, 38.0];
+        let r0 = evaluate_mcandrews_sarkar_wang_taf_interbank_basis(&mk(base));
+        assert!(r0.taf_liquidity_relief_bps > 0.0);
+        assert!(r0.equilibrium_libor_ois_basis_bps < r0.stressed_libor_ois_basis_bps);
+        assert!(r0.non_default_liquidity_share > 0.0 && r0.non_default_liquidity_share < 1.0);
+
+        let mut hi_taf = base;
+        hi_taf[2] = 0.70;
+        let r_hi = evaluate_mcandrews_sarkar_wang_taf_interbank_basis(&mk(hi_taf));
+        assert!(r_hi.taf_liquidity_relief_bps > r0.taf_liquidity_relief_bps);
+        assert!(r_hi.equilibrium_libor_ois_basis_bps < r0.equilibrium_libor_ois_basis_bps);
+
+        let d_spec = McAndrewsSarkarWangTafBasisSpec {
+            interbank_cds_spread_bps: Dual::<5>::variable(base[0], 0),
+            funding_hoarding_intensity: Dual::<5>::variable(base[1], 1),
+            taf_allotment_fraction: Dual::<5>::variable(base[2], 2),
+            auction_participation_elasticity: Dual::<5>::variable(base[3], 3),
+            ois_rate_volatility_bps: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_mcandrews_sarkar_wang_taf_interbank_basis(&d_spec);
+        let y = dr.equilibrium_libor_ois_basis_bps
+            + dr.taf_liquidity_relief_bps
+            + dr.non_default_liquidity_share;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_mcandrews_sarkar_wang_taf_interbank_basis(&mk(vp));
+            let rm = evaluate_mcandrews_sarkar_wang_taf_interbank_basis(&mk(vm));
+            let fp = rp.equilibrium_libor_ois_basis_bps
+                + rp.taf_liquidity_relief_bps
+                + rp.non_default_liquidity_share;
+            let fm = rm.equilibrium_libor_ois_basis_bps
+                + rm.taf_liquidity_relief_bps
+                + rm.non_default_liquidity_share;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

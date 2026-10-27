@@ -6519,3 +6519,135 @@ mod boudoukh_whitelaw_richardson_stanton_mbs_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Dunn & Spatt (1985) — Mortgage Prepayment Penalties & Due-on-Sale Contracting
+// ---------------------------------------------------------------------------
+
+/// Specification for the Dunn & Spatt (1985, *Journal of Finance* 40(1), 293–308)
+/// mortgage contracting model with prepayment penalties and due-on-sale clauses.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DunnSpattMortgageContractingSpec<S> {
+    /// Frictionless par mortgage coupon rate `c_par` (e.g. 0.068).
+    pub frictionless_par_coupon: S,
+    /// Contractual prepayment penalty fraction `p_pen` of principal (e.g. 0.025).
+    pub prepayment_penalty_fraction: S,
+    /// Exogenous borrower housing mobility arrival rate `mu_move` per year (e.g. 0.11).
+    pub borrower_mobility_hazard: S,
+    /// Due-on-sale enforcement strictness `theta_dos` in (0, 1) (e.g. 0.85).
+    pub due_on_sale_strictness: S,
+    /// Interest rate refinancing volatility `sigma_r` (e.g. 0.014).
+    pub rate_volatility: S,
+}
+
+/// Output metrics for [`evaluate_dunn_spatt_due_on_sale_prepayment_penalty`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DunnSpattMortgageContractingMetrics<S> {
+    /// Optimal refinancing rate drop threshold `Delta r^*` (bps).
+    pub optimal_refinancing_threshold_bps: S,
+    /// Due-on-sale mobility lock-in cost reduction to lender (bps/yr).
+    pub due_on_sale_lender_gain_bps: S,
+    /// Prepayment penalty insurance value to risk-averse/mobile pool (bps/yr).
+    pub prepayment_penalty_rebate_bps: S,
+    /// Equilibrium contracted mortgage coupon rate (decimal).
+    pub equilibrium_contract_coupon: S,
+}
+
+/// Evaluates the Dunn & Spatt (1985) mortgage contracting equilibrium with
+/// prepayment penalties and due-on-sale enforcement.
+#[inline]
+pub fn evaluate_dunn_spatt_due_on_sale_prepayment_penalty<S: Real>(
+    spec: &DunnSpattMortgageContractingSpec<S>,
+) -> DunnSpattMortgageContractingMetrics<S> {
+    let c_par = spec.frictionless_par_coupon.max_val(S::from_f64(0.01));
+    let p_pen = spec
+        .prepayment_penalty_fraction
+        .max_val(S::from_f64(0.001))
+        .min_val(S::from_f64(0.10));
+    let mu_move = spec
+        .borrower_mobility_hazard
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.50));
+    let theta_dos = spec
+        .due_on_sale_strictness
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.99));
+    let sig_r = spec.rate_volatility.max_val(S::from_f64(0.002));
+
+    let refi_thresh_bps = S::from_f64(10000.0)
+        * (S::from_f64(0.85) * sig_r
+            + S::from_f64(0.42) * p_pen * (S::one() + S::from_f64(1.5) * mu_move));
+    let dos_gain_bps = S::from_f64(10000.0)
+        * theta_dos
+        * mu_move
+        * (S::from_f64(0.18) * c_par + S::from_f64(0.35) * sig_r)
+        / (S::one() + S::from_f64(2.5) * mu_move);
+    let pen_rebate_bps = S::from_f64(10000.0)
+        * p_pen
+        * (S::from_f64(0.28) * sig_r / (sig_r + S::from_f64(0.01))
+            + S::from_f64(0.14) * (S::one() - S::from_f64(0.4) * mu_move));
+    let eq_coupon = c_par - (dos_gain_bps + pen_rebate_bps) * S::from_f64(1e-4);
+
+    DunnSpattMortgageContractingMetrics {
+        optimal_refinancing_threshold_bps: refi_thresh_bps,
+        due_on_sale_lender_gain_bps: dos_gain_bps,
+        prepayment_penalty_rebate_bps: pen_rebate_bps,
+        equilibrium_contract_coupon: eq_coupon,
+    }
+}
+
+#[cfg(test)]
+mod dunn_spatt_mortgage_contracting_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn dunn_spatt_mortgage_contracting_invariants_and_ad() {
+        let mk = |v: [f64; 5]| DunnSpattMortgageContractingSpec {
+            frictionless_par_coupon: v[0],
+            prepayment_penalty_fraction: v[1],
+            borrower_mobility_hazard: v[2],
+            due_on_sale_strictness: v[3],
+            rate_volatility: v[4],
+        };
+        let base = [0.068, 0.025, 0.11, 0.85, 0.014];
+        let r0 = evaluate_dunn_spatt_due_on_sale_prepayment_penalty(&mk(base));
+        assert!(r0.optimal_refinancing_threshold_bps > 15.0);
+        assert!(r0.equilibrium_contract_coupon < base[0]);
+
+        let mut hi_pen = base;
+        hi_pen[1] = 0.045;
+        let r_hi = evaluate_dunn_spatt_due_on_sale_prepayment_penalty(&mk(hi_pen));
+        assert!(r_hi.optimal_refinancing_threshold_bps > r0.optimal_refinancing_threshold_bps);
+        assert!(r_hi.equilibrium_contract_coupon < r0.equilibrium_contract_coupon);
+
+        let d_spec = DunnSpattMortgageContractingSpec {
+            frictionless_par_coupon: Dual::<5>::variable(base[0], 0),
+            prepayment_penalty_fraction: Dual::<5>::variable(base[1], 1),
+            borrower_mobility_hazard: Dual::<5>::variable(base[2], 2),
+            due_on_sale_strictness: Dual::<5>::variable(base[3], 3),
+            rate_volatility: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_dunn_spatt_due_on_sale_prepayment_penalty(&d_spec);
+        let y = dr.optimal_refinancing_threshold_bps
+            + dr.due_on_sale_lender_gain_bps
+            + dr.equilibrium_contract_coupon;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_dunn_spatt_due_on_sale_prepayment_penalty(&mk(vp));
+            let rm = evaluate_dunn_spatt_due_on_sale_prepayment_penalty(&mk(vm));
+            let fp = rp.optimal_refinancing_threshold_bps
+                + rp.due_on_sale_lender_gain_bps
+                + rp.equilibrium_contract_coupon;
+            let fm = rm.optimal_refinancing_threshold_bps
+                + rm.due_on_sale_lender_gain_bps
+                + rm.equilibrium_contract_coupon;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

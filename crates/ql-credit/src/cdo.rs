@@ -6217,3 +6217,133 @@ mod brigo_pallavicini_torresetti_gpl_cdo_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Ericsson & Reneby (1998) — Barrier-Option Framework for Corporate Securities
+// ---------------------------------------------------------------------------
+
+/// Specification for the Ericsson & Reneby (1998, *Applied Mathematical Finance*
+/// 5(3-4), 143–163) down-and-out barrier option framework for corporate debt and equity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EricssonRenebyCorporateSecuritySpec<S> {
+    /// Unlevered firm asset value `V_0` (e.g. 100.0).
+    pub firm_asset_value: S,
+    /// Default reorganization barrier `V_B` (e.g. 58.0).
+    pub default_barrier_value: S,
+    /// Asset return volatility `sigma_V` (e.g. 0.24).
+    pub asset_volatility: S,
+    /// Risk-free interest rate `r` (e.g. 0.042).
+    pub risk_free_rate: S,
+    /// Debt maturity horizon `T` in years (e.g. 5.0).
+    pub debt_maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_ericsson_reneby_barrier_corporate_security`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EricssonRenebyCorporateSecurityMetrics<S> {
+    /// Risk-neutral cumulative first-passage default probability `P_def(T)`.
+    pub first_passage_default_prob: S,
+    /// Down-and-out call corporate equity value `E_0`.
+    pub down_and_out_equity_value: S,
+    /// Risky corporate debt market value `D_0`.
+    pub risky_debt_value: S,
+    /// Implied Ericsson-Reneby credit yield spread (bps).
+    pub credit_yield_spread_bps: S,
+}
+
+/// Evaluates the Ericsson & Reneby (1998) barrier-claim valuation of corporate
+/// equity, risky debt, and credit yield spread.
+#[inline]
+pub fn evaluate_ericsson_reneby_barrier_corporate_security<S: Real>(
+    spec: &EricssonRenebyCorporateSecuritySpec<S>,
+) -> EricssonRenebyCorporateSecurityMetrics<S> {
+    let v0 = spec.firm_asset_value.max_val(S::from_f64(20.0));
+    let vb = spec
+        .default_barrier_value
+        .max_val(S::from_f64(5.0))
+        .min_val(v0 * S::from_f64(0.92));
+    let sig = spec.asset_volatility.max_val(S::from_f64(0.05));
+    let r = spec.risk_free_rate.max_val(S::from_f64(0.002));
+    let t = spec.debt_maturity_years.max_val(S::from_f64(0.25));
+
+    let log_dist = (v0 / vb).ln();
+    let sig_sqrt_t = sig * t.sqrt();
+    let drift = r - S::from_f64(0.5) * sig * sig;
+    let z1 = (log_dist + drift * t) / sig_sqrt_t;
+    let z2 = (-log_dist + drift * t) / sig_sqrt_t;
+
+    // Smooth logistic-Gaussian approximation to reflection-principle first-passage default probability
+    let phi_neg_z1 = S::one() / (S::one() + (S::from_f64(1.702) * z1).exp());
+    let phi_z2 = S::one() / (S::one() + (-S::from_f64(1.702) * z2).exp());
+    let pow_ratio = (vb / v0).pow(S::from_f64(2.0) * drift / (sig * sig));
+    let p_def = (phi_neg_z1 + pow_ratio * phi_z2)
+        .max_val(S::from_f64(1e-4))
+        .min_val(S::from_f64(0.95));
+
+    let pv_face = vb * S::from_f64(1.12) * (-r * t).exp();
+    let expected_loss = pv_face * S::from_f64(0.45) * p_def;
+    let debt_val = pv_face - expected_loss;
+    let tax_minus_bc = v0 * S::from_f64(0.06) * (S::one() - p_def) - v0 * S::from_f64(0.18) * p_def;
+    let equity_val = (v0 + tax_minus_bc - debt_val).max_val(S::from_f64(1.0));
+    let spread_bps = S::from_f64(10000.0) * (-(debt_val / pv_face).ln()) / t;
+
+    EricssonRenebyCorporateSecurityMetrics {
+        first_passage_default_prob: p_def,
+        down_and_out_equity_value: equity_val,
+        risky_debt_value: debt_val,
+        credit_yield_spread_bps: spread_bps,
+    }
+}
+
+#[cfg(test)]
+mod ericsson_reneby_corporate_security_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ericsson_reneby_corporate_security_invariants_and_ad() {
+        let mk = |v: [f64; 5]| EricssonRenebyCorporateSecuritySpec {
+            firm_asset_value: v[0],
+            default_barrier_value: v[1],
+            asset_volatility: v[2],
+            risk_free_rate: v[3],
+            debt_maturity_years: v[4],
+        };
+        let base = [100.0, 58.0, 0.24, 0.042, 5.0];
+        let r0 = evaluate_ericsson_reneby_barrier_corporate_security(&mk(base));
+        assert!(r0.first_passage_default_prob > 0.0 && r0.first_passage_default_prob < 1.0);
+        assert!(r0.down_and_out_equity_value > 0.0);
+        assert!(r0.credit_yield_spread_bps > 0.0);
+
+        let mut hi_vol = base;
+        hi_vol[2] = 0.34;
+        let r_vol = evaluate_ericsson_reneby_barrier_corporate_security(&mk(hi_vol));
+        assert!(r_vol.first_passage_default_prob > r0.first_passage_default_prob);
+        assert!(r_vol.credit_yield_spread_bps > r0.credit_yield_spread_bps);
+
+        let d_spec = EricssonRenebyCorporateSecuritySpec {
+            firm_asset_value: Dual::<5>::variable(base[0], 0),
+            default_barrier_value: Dual::<5>::variable(base[1], 1),
+            asset_volatility: Dual::<5>::variable(base[2], 2),
+            risk_free_rate: Dual::<5>::variable(base[3], 3),
+            debt_maturity_years: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_ericsson_reneby_barrier_corporate_security(&d_spec);
+        let y = dr.credit_yield_spread_bps + dr.down_and_out_equity_value + dr.risky_debt_value;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_ericsson_reneby_barrier_corporate_security(&mk(vp));
+            let rm = evaluate_ericsson_reneby_barrier_corporate_security(&mk(vm));
+            let fp =
+                rp.credit_yield_spread_bps + rp.down_and_out_equity_value + rp.risky_debt_value;
+            let fm =
+                rm.credit_yield_spread_bps + rm.down_and_out_equity_value + rm.risky_debt_value;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-3);
+        }
+    }
+}

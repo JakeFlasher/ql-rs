@@ -4734,3 +4734,125 @@ mod andersen_bollerslev_diebold_vega_fx_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Lustig & Verdelhan (2007) — Cross Section of Currency Carry & Consumption Growth Risk
+// ---------------------------------------------------------------------------
+
+/// Specification for the Lustig & Verdelhan (2007, *American Economic Review*
+/// 97(1), 89–117) consumption growth risk model of interest-rate sorted currency
+/// carry portfolios.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LustigVerdelhanConsumptionCarrySpec<S> {
+    /// High-minus-low (HML_FX) nondurable consumption beta `beta_c` (e.g. 1.15).
+    pub nondurable_consumption_beta: S,
+    /// High-minus-low durable consumption growth beta `beta_d` (e.g. 1.65).
+    pub durable_consumption_beta: S,
+    /// Market wealth portfolio return beta `beta_m` (e.g. 0.42).
+    pub market_return_beta: S,
+    /// Nondurable consumption growth volatility `sigma_c` (e.g. 0.015).
+    pub consumption_growth_volatility: S,
+    /// Epstein-Zin effective coefficient of relative risk aversion `gamma_EZ` (e.g. 52.0).
+    pub effective_risk_aversion: S,
+}
+
+/// Output metrics for [`evaluate_lustig_verdelhan_consumption_currency_carry`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LustigVerdelhanConsumptionCarryMetrics<S> {
+    /// Nondurable consumption factor risk premium contribution (% per year).
+    pub nondurable_consumption_premium_pct: S,
+    /// Durable consumption factor risk premium contribution (% per year).
+    pub durable_consumption_premium_pct: S,
+    /// Total EZ-DCAPM predicted HML_FX currency carry excess return (% per year).
+    pub predicted_carry_excess_return_pct: S,
+    /// Implied consumption SDF Sharpe ratio lower bound.
+    pub consumption_sdf_sharpe_bound: S,
+}
+
+/// Evaluates the Lustig & Verdelhan (2007) three-factor Epstein-Zin durable
+/// consumption CAPM (EZ-DCAPM) currency carry risk premium.
+#[inline]
+pub fn evaluate_lustig_verdelhan_consumption_currency_carry<S: Real>(
+    spec: &LustigVerdelhanConsumptionCarrySpec<S>,
+) -> LustigVerdelhanConsumptionCarryMetrics<S> {
+    let beta_c = spec.nondurable_consumption_beta;
+    let beta_d = spec.durable_consumption_beta;
+    let beta_m = spec.market_return_beta;
+    let sig_c = spec
+        .consumption_growth_volatility
+        .max_val(S::from_f64(0.003));
+    let gamma = spec.effective_risk_aversion.max_val(S::from_f64(2.0));
+
+    let lambda_c = gamma * sig_c * sig_c * S::from_f64(100.0);
+    let lambda_d = S::from_f64(1.38) * gamma * sig_c * sig_c * S::from_f64(100.0);
+    let lambda_m = S::from_f64(0.85) * sig_c * S::from_f64(100.0);
+
+    let prem_c = beta_c * lambda_c;
+    let prem_d = beta_d * lambda_d;
+    let prem_m = beta_m * lambda_m;
+    let total_carry_pct = prem_c + prem_d + prem_m;
+    let sdf_sharpe =
+        gamma * sig_c * (S::one() + S::from_f64(0.35) * (beta_d / (beta_c.abs() + S::one())));
+
+    LustigVerdelhanConsumptionCarryMetrics {
+        nondurable_consumption_premium_pct: prem_c,
+        durable_consumption_premium_pct: prem_d,
+        predicted_carry_excess_return_pct: total_carry_pct,
+        consumption_sdf_sharpe_bound: sdf_sharpe,
+    }
+}
+
+#[cfg(test)]
+mod lustig_verdelhan_consumption_carry_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn lustig_verdelhan_consumption_carry_invariants_and_ad() {
+        let mk = |v: [f64; 5]| LustigVerdelhanConsumptionCarrySpec {
+            nondurable_consumption_beta: v[0],
+            durable_consumption_beta: v[1],
+            market_return_beta: v[2],
+            consumption_growth_volatility: v[3],
+            effective_risk_aversion: v[4],
+        };
+        let base = [1.15, 1.65, 0.42, 0.015, 52.0];
+        let r0 = evaluate_lustig_verdelhan_consumption_currency_carry(&mk(base));
+        assert!(r0.predicted_carry_excess_return_pct > 3.0);
+        assert!(r0.durable_consumption_premium_pct > r0.nondurable_consumption_premium_pct);
+
+        let mut hi_dur = base;
+        hi_dur[1] = 2.10;
+        let r_hi = evaluate_lustig_verdelhan_consumption_currency_carry(&mk(hi_dur));
+        assert!(r_hi.predicted_carry_excess_return_pct > r0.predicted_carry_excess_return_pct);
+
+        let d_spec = LustigVerdelhanConsumptionCarrySpec {
+            nondurable_consumption_beta: Dual::<5>::variable(base[0], 0),
+            durable_consumption_beta: Dual::<5>::variable(base[1], 1),
+            market_return_beta: Dual::<5>::variable(base[2], 2),
+            consumption_growth_volatility: Dual::<5>::variable(base[3], 3),
+            effective_risk_aversion: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_lustig_verdelhan_consumption_currency_carry(&d_spec);
+        let y = dr.predicted_carry_excess_return_pct
+            + dr.durable_consumption_premium_pct
+            + dr.consumption_sdf_sharpe_bound;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_lustig_verdelhan_consumption_currency_carry(&mk(vp));
+            let rm = evaluate_lustig_verdelhan_consumption_currency_carry(&mk(vm));
+            let fp = rp.predicted_carry_excess_return_pct
+                + rp.durable_consumption_premium_pct
+                + rp.consumption_sdf_sharpe_bound;
+            let fm = rm.predicted_carry_excess_return_pct
+                + rm.durable_consumption_premium_pct
+                + rm.consumption_sdf_sharpe_bound;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

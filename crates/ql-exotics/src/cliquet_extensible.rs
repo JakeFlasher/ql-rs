@@ -5904,3 +5904,131 @@ mod cariboni_schoutens_levy_napoleon_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Boyle & Tian (2008) — Optimal Equity-Indexed Annuity & Cliquet Cap Design
+// ---------------------------------------------------------------------------
+
+/// Specification for the Boyle & Tian (2008, *Insurance: Mathematics and
+/// Economics* 43(3), 303–315) equity-indexed annuity (EIA) cliquet participation
+/// and cap design model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoyleTianEquityIndexedAnnuitySpec<S> {
+    /// Risk-free interest rate `r` (e.g. 0.045).
+    pub risk_free_rate: S,
+    /// Minimum guaranteed annual floor rate `g_floor` (e.g. 0.015).
+    pub guaranteed_floor_rate: S,
+    /// Equity index volatility `sigma_S` (e.g. 0.19).
+    pub index_volatility: S,
+    /// Annual cliquet cap rate `c_cap` (e.g. 0.11).
+    pub annual_cap_rate: S,
+    /// Contract maturity `T` in annual reset periods (e.g. 7.0).
+    pub reset_periods_years: S,
+}
+
+/// Output metrics for [`evaluate_boyle_tian_equity_indexed_annuity_cliquet`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoyleTianEquityIndexedAnnuityMetrics<S> {
+    /// Fair break-even index participation rate `alpha^*` in (0, 1.5).
+    pub fair_participation_rate: S,
+    /// Present value of the guaranteed floor bond per 100 initial premium.
+    pub guaranteed_floor_bond_pv: S,
+    /// Single-period capped call option budget per unit participation.
+    pub capped_call_unit_cost: S,
+    /// Expected utility certainty-equivalent yield advantage over fixed bond (bps/yr).
+    pub certainty_equivalent_gain_bps: S,
+}
+
+/// Evaluates the Boyle & Tian (2008) fair participation rate and investor utility
+/// gain for a capped annual-reset cliquet equity-indexed annuity.
+#[inline]
+pub fn evaluate_boyle_tian_equity_indexed_annuity_cliquet<S: Real>(
+    spec: &BoyleTianEquityIndexedAnnuitySpec<S>,
+) -> BoyleTianEquityIndexedAnnuityMetrics<S> {
+    let r = spec.risk_free_rate.max_val(S::from_f64(0.005));
+    let g = spec
+        .guaranteed_floor_rate
+        .max_val(S::from_f64(0.0))
+        .min_val(r - S::from_f64(0.002));
+    let sig = spec.index_volatility.max_val(S::from_f64(0.05));
+    let c_cap = spec.annual_cap_rate.max_val(S::from_f64(0.03));
+    let t = spec.reset_periods_years.max_val(S::from_f64(1.0));
+
+    let floor_pv = S::from_f64(100.0) * ((g - r) * t).exp();
+    let option_budget = (S::from_f64(100.0) - floor_pv).max_val(S::from_f64(1.0));
+
+    // Smooth Bachelier/BS approximation to 1-year ATM-floor call minus OTM-cap call
+    let atm_call =
+        S::from_f64(0.3989) * sig + S::from_f64(0.45) * (r - g).max_val(S::from_f64(0.001));
+    let cap_call = atm_call * (-c_cap / (S::from_f64(0.85) * sig)).exp();
+    let unit_spread_cost = (atm_call - cap_call).max_val(S::from_f64(0.005));
+
+    let fair_alpha =
+        (option_budget / (S::from_f64(100.0) * t * unit_spread_cost)).min_val(S::from_f64(1.60));
+    let ce_gain_bps = S::from_f64(10000.0)
+        * fair_alpha
+        * unit_spread_cost
+        * (S::from_f64(0.35) + S::from_f64(0.20) * (c_cap / (sig + S::from_f64(0.05))));
+
+    BoyleTianEquityIndexedAnnuityMetrics {
+        fair_participation_rate: fair_alpha,
+        guaranteed_floor_bond_pv: floor_pv,
+        capped_call_unit_cost: unit_spread_cost,
+        certainty_equivalent_gain_bps: ce_gain_bps,
+    }
+}
+
+#[cfg(test)]
+mod boyle_tian_equity_indexed_annuity_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn boyle_tian_equity_indexed_annuity_invariants_and_ad() {
+        let mk = |v: [f64; 5]| BoyleTianEquityIndexedAnnuitySpec {
+            risk_free_rate: v[0],
+            guaranteed_floor_rate: v[1],
+            index_volatility: v[2],
+            annual_cap_rate: v[3],
+            reset_periods_years: v[4],
+        };
+        let base = [0.045, 0.015, 0.19, 0.11, 7.0];
+        let r0 = evaluate_boyle_tian_equity_indexed_annuity_cliquet(&mk(base));
+        assert!(r0.fair_participation_rate > 0.20);
+        assert!(r0.guaranteed_floor_bond_pv < 100.0);
+
+        let mut tighter_cap = base;
+        tighter_cap[3] = 0.08; // tighter cap reduces unit option cost -> higher participation rate
+        let r_cap = evaluate_boyle_tian_equity_indexed_annuity_cliquet(&mk(tighter_cap));
+        assert!(r_cap.fair_participation_rate > r0.fair_participation_rate);
+
+        let d_spec = BoyleTianEquityIndexedAnnuitySpec {
+            risk_free_rate: Dual::<5>::variable(base[0], 0),
+            guaranteed_floor_rate: Dual::<5>::variable(base[1], 1),
+            index_volatility: Dual::<5>::variable(base[2], 2),
+            annual_cap_rate: Dual::<5>::variable(base[3], 3),
+            reset_periods_years: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_boyle_tian_equity_indexed_annuity_cliquet(&d_spec);
+        let y = dr.fair_participation_rate
+            + dr.guaranteed_floor_bond_pv
+            + dr.certainty_equivalent_gain_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_boyle_tian_equity_indexed_annuity_cliquet(&mk(vp));
+            let rm = evaluate_boyle_tian_equity_indexed_annuity_cliquet(&mk(vm));
+            let fp = rp.fair_participation_rate
+                + rp.guaranteed_floor_bond_pv
+                + rp.certainty_equivalent_gain_bps;
+            let fm = rm.fair_participation_rate
+                + rm.guaranteed_floor_bond_pv
+                + rm.certainty_equivalent_gain_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

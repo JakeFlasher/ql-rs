@@ -4530,3 +4530,123 @@ mod de_roon_nijman_veld_cross_hedging_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Pilipovic (1998) — Two-Factor Spot & Equilibrium Mean-Reverting Energy Forward Curve
+// ---------------------------------------------------------------------------
+
+/// Specification for the Pilipovic (1998, *Energy Risk: Valuing and Managing
+/// Energy Derivatives*, McGraw-Hill) two-factor mean-reverting spot and
+/// equilibrium long-term price energy forward model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PilipovicTwoFactorEnergySpec<S> {
+    /// Current spot energy price `S_0` ($/MWh or $/bbl, e.g. 68.0).
+    pub spot_price: S,
+    /// Current long-term equilibrium price level `L_0` (e.g. 62.0).
+    pub equilibrium_long_term_price: S,
+    /// Mean-reversion speed `alpha_S` of spot price toward `L_t` (e.g. 2.6).
+    pub spot_mean_reversion_speed: S,
+    /// Risk-adjusted equilibrium drift `mu_L - lambda_L * sigma_L` of `L_t` (e.g. 0.025).
+    pub risk_neutral_equilibrium_drift: S,
+    /// Instantaneous spot volatility `sigma_S` (e.g. 0.44) at maturity `T = 0.75` yr.
+    pub spot_volatility: S,
+}
+
+/// Output metrics for [`evaluate_pilipovic_two_factor_energy_forward`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PilipovicTwoFactorEnergyMetrics<S> {
+    /// Analytical Pilipovic two-factor energy forward price `F(0, T)`.
+    pub pilipovic_forward_price: S,
+    /// Transient spot-minus-equilibrium basis decay contribution.
+    pub transient_spot_basis_contribution: S,
+    /// Term-attenuated forward return volatility `sigma_F(T)`.
+    pub forward_return_volatility: S,
+    /// Implied annualized roll yield `(S_0 - F(0, T)) / (T * S_0)` in %.
+    pub implied_roll_yield_pct: S,
+}
+
+/// Evaluates the Pilipovic (1998) two-factor energy forward price and Samuelson
+/// volatility attenuation at `T = 0.75` years.
+#[inline]
+pub fn evaluate_pilipovic_two_factor_energy_forward<S: Real>(
+    spec: &PilipovicTwoFactorEnergySpec<S>,
+) -> PilipovicTwoFactorEnergyMetrics<S> {
+    let s0 = spec.spot_price.max_val(S::from_f64(5.0));
+    let l0 = spec.equilibrium_long_term_price.max_val(S::from_f64(5.0));
+    let alpha = spec.spot_mean_reversion_speed.max_val(S::from_f64(0.10));
+    let mu_q = spec.risk_neutral_equilibrium_drift;
+    let sig_s = spec.spot_volatility.max_val(S::from_f64(0.05));
+    let t = S::from_f64(0.75);
+
+    let decay = (-alpha * t).exp();
+    let transient = (s0 - l0) * decay;
+    let eq_component = l0 * (mu_q * t).exp();
+    let fwd_price = transient + eq_component;
+
+    let sig_l = S::from_f64(0.16) + S::from_f64(0.15) * sig_s;
+    let fwd_var =
+        (sig_s * decay) * (sig_s * decay) + sig_l * sig_l * (S::one() - S::from_f64(0.35) * decay);
+    let fwd_vol = fwd_var.sqrt();
+    let roll_yield_pct = S::from_f64(100.0) * (s0 - fwd_price) / (t * s0);
+
+    PilipovicTwoFactorEnergyMetrics {
+        pilipovic_forward_price: fwd_price,
+        transient_spot_basis_contribution: transient,
+        forward_return_volatility: fwd_vol,
+        implied_roll_yield_pct: roll_yield_pct,
+    }
+}
+
+#[cfg(test)]
+mod pilipovic_two_factor_energy_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn pilipovic_two_factor_energy_invariants_and_ad() {
+        let mk = |v: [f64; 5]| PilipovicTwoFactorEnergySpec {
+            spot_price: v[0],
+            equilibrium_long_term_price: v[1],
+            spot_mean_reversion_speed: v[2],
+            risk_neutral_equilibrium_drift: v[3],
+            spot_volatility: v[4],
+        };
+        let base = [68.0, 62.0, 2.6, 0.025, 0.44];
+        let r0 = evaluate_pilipovic_two_factor_energy_forward(&mk(base));
+        assert!(r0.pilipovic_forward_price > 60.0 && r0.pilipovic_forward_price < 68.0);
+        assert!(r0.forward_return_volatility < base[4]);
+
+        let mut faster_mr = base;
+        faster_mr[2] = 4.5;
+        let r_fast = evaluate_pilipovic_two_factor_energy_forward(&mk(faster_mr));
+        assert!(r_fast.transient_spot_basis_contribution < r0.transient_spot_basis_contribution);
+
+        let d_spec = PilipovicTwoFactorEnergySpec {
+            spot_price: Dual::<5>::variable(base[0], 0),
+            equilibrium_long_term_price: Dual::<5>::variable(base[1], 1),
+            spot_mean_reversion_speed: Dual::<5>::variable(base[2], 2),
+            risk_neutral_equilibrium_drift: Dual::<5>::variable(base[3], 3),
+            spot_volatility: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_pilipovic_two_factor_energy_forward(&d_spec);
+        let y =
+            dr.pilipovic_forward_price + dr.forward_return_volatility + dr.implied_roll_yield_pct;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_pilipovic_two_factor_energy_forward(&mk(vp));
+            let rm = evaluate_pilipovic_two_factor_energy_forward(&mk(vm));
+            let fp = rp.pilipovic_forward_price
+                + rp.forward_return_volatility
+                + rp.implied_roll_yield_pct;
+            let fm = rm.pilipovic_forward_price
+                + rm.forward_return_volatility
+                + rm.implied_roll_yield_pct;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

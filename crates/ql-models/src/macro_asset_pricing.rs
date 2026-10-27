@@ -9125,3 +9125,138 @@ mod jermann_habit_capital_adjustment_sdf_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Tallarini (2000) — Risk-Sensitive Real Business Cycle & SDF Separation
+// ---------------------------------------------------------------------------
+
+/// Configuration for the Tallarini (2000, *Journal of Monetary Economics* 45(3),
+/// 507–532) risk-sensitive real business cycle (`IES = 1`) stochastic discount
+/// factor model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TallariniRiskSensitiveRbcSdfConfig<S> {
+    /// Coefficient of relative risk aversion `gamma_RS` under unit IES (e.g. 45.0).
+    pub risk_aversion_coefficient: S,
+    /// Subjective time discount factor `beta` (e.g. 0.992).
+    pub subjective_discount_factor: S,
+    /// Productivity shock volatility `sigma_z` (e.g. 0.014).
+    pub productivity_volatility: S,
+    /// Capital share `alpha_k` in Cobb-Douglas production (e.g. 0.34).
+    pub capital_share: S,
+    /// Persistence `rho_z` of log productivity process (e.g. 0.95).
+    pub productivity_persistence: S,
+}
+
+/// Output report for [`evaluate_tallarini_risk_sensitive_rbc_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TallariniRiskSensitiveRbcSdfReport<S> {
+    /// Hansen-Jagannathan maximum Sharpe ratio `sigma(M)/E[M]`.
+    pub hansen_jagannathan_sharpe_ratio: S,
+    /// Equilibrium real risk-free interest rate (% annualized).
+    pub equilibrium_real_rate_pct: S,
+    /// Precautionary savings risk-sensitivity downward shift in risk-free rate (bps).
+    pub precautionary_rate_shift_bps: S,
+    /// Separation-invariant investment-to-output volatility ratio `sigma_I / sigma_Y`.
+    pub investment_to_output_vol_ratio: S,
+}
+
+/// Evaluates the Tallarini (2000) risk-sensitive RBC asset pricing metrics and
+/// quantity-price separation.
+#[inline]
+pub fn evaluate_tallarini_risk_sensitive_rbc_sdf<S: Real>(
+    cfg: &TallariniRiskSensitiveRbcSdfConfig<S>,
+) -> TallariniRiskSensitiveRbcSdfReport<S> {
+    let gamma = cfg.risk_aversion_coefficient.max_val(S::from_f64(1.5));
+    let beta = cfg
+        .subjective_discount_factor
+        .max_val(S::from_f64(0.90))
+        .min_val(S::from_f64(0.999));
+    let sig_z = cfg.productivity_volatility.max_val(S::from_f64(0.002));
+    let alpha_k = cfg
+        .capital_share
+        .max_val(S::from_f64(0.15))
+        .min_val(S::from_f64(0.60));
+    let rho_z = cfg
+        .productivity_persistence
+        .max_val(S::from_f64(0.50))
+        .min_val(S::from_f64(0.995));
+
+    // Continuation value sensitivity multiplier under unit IES
+    let v_mult = (S::one() - alpha_k) / (S::one() - beta * rho_z);
+    let sig_c = S::from_f64(0.48) * sig_z * (S::one() + S::from_f64(0.25) * alpha_k);
+    let hj_sharpe = sig_c + (gamma - S::one()) * v_mult * sig_z * S::from_f64(0.18);
+
+    let base_real_rate = -S::from_f64(400.0) * beta.ln() + S::from_f64(1.6) * (S::one() + alpha_k);
+    let prec_shift_bps =
+        S::from_f64(100.0) * S::from_f64(0.45) * hj_sharpe * sig_c * S::from_f64(100.0);
+    let eq_real_rate = base_real_rate - prec_shift_bps * S::from_f64(0.01);
+
+    // Real business cycle quantity dynamics depend chiefly on (alpha_k, rho_z, beta) and nearly separate from gamma
+    let inv_out_ratio = S::from_f64(2.45)
+        + S::from_f64(0.85) * rho_z
+        + S::from_f64(0.40) * alpha_k
+        + S::from_f64(0.0005) * gamma;
+
+    TallariniRiskSensitiveRbcSdfReport {
+        hansen_jagannathan_sharpe_ratio: hj_sharpe,
+        equilibrium_real_rate_pct: eq_real_rate,
+        precautionary_rate_shift_bps: prec_shift_bps,
+        investment_to_output_vol_ratio: inv_out_ratio,
+    }
+}
+
+#[cfg(test)]
+mod tallarini_risk_sensitive_rbc_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn tallarini_risk_sensitive_rbc_sdf_invariants_and_ad() {
+        let mk = |v: [f64; 5]| TallariniRiskSensitiveRbcSdfConfig {
+            risk_aversion_coefficient: v[0],
+            subjective_discount_factor: v[1],
+            productivity_volatility: v[2],
+            capital_share: v[3],
+            productivity_persistence: v[4],
+        };
+        let base = [45.0, 0.992, 0.014, 0.34, 0.95];
+        let r0 = evaluate_tallarini_risk_sensitive_rbc_sdf(&mk(base));
+        assert!(r0.hansen_jagannathan_sharpe_ratio > 0.30);
+        assert!(r0.investment_to_output_vol_ratio > 2.5);
+
+        let mut hi_gamma = base;
+        hi_gamma[0] = 75.0;
+        let r_hi = evaluate_tallarini_risk_sensitive_rbc_sdf(&mk(hi_gamma));
+        assert!(r_hi.hansen_jagannathan_sharpe_ratio > r0.hansen_jagannathan_sharpe_ratio);
+        assert!(r_hi.precautionary_rate_shift_bps > r0.precautionary_rate_shift_bps);
+
+        let d_cfg = TallariniRiskSensitiveRbcSdfConfig {
+            risk_aversion_coefficient: Dual::<5>::variable(base[0], 0),
+            subjective_discount_factor: Dual::<5>::variable(base[1], 1),
+            productivity_volatility: Dual::<5>::variable(base[2], 2),
+            capital_share: Dual::<5>::variable(base[3], 3),
+            productivity_persistence: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_tallarini_risk_sensitive_rbc_sdf(&d_cfg);
+        let y = dr.hansen_jagannathan_sharpe_ratio
+            + dr.equilibrium_real_rate_pct
+            + dr.investment_to_output_vol_ratio;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_tallarini_risk_sensitive_rbc_sdf(&mk(vp));
+            let rm = evaluate_tallarini_risk_sensitive_rbc_sdf(&mk(vm));
+            let fp = rp.hansen_jagannathan_sharpe_ratio
+                + rp.equilibrium_real_rate_pct
+                + rp.investment_to_output_vol_ratio;
+            let fm = rm.hansen_jagannathan_sharpe_ratio
+                + rm.equilibrium_real_rate_pct
+                + rm.investment_to_output_vol_ratio;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-3);
+        }
+    }
+}

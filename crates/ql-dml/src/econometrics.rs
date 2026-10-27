@@ -8962,3 +8962,128 @@ mod andersen_bollerslev_huang_har_cj_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Mancini & Gobbi (2012) — Threshold Realized Covariation & Co-Jump Separation
+// ---------------------------------------------------------------------------
+
+/// Specification for the Mancini & Gobbi (2012, *Econometric Theory* 28(2),
+/// 249–273) threshold estimator separating continuous Brownian covariation from
+/// simultaneous co-jumps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ManciniGobbiThresholdCovSpec<S> {
+    /// Total un-truncated realized covariation `RC_n` (e.g. 0.00032).
+    pub raw_realized_covariation: S,
+    /// Threshold-truncated continuous integrated covariation `IC_hat_n` (e.g. 0.00021).
+    pub truncated_continuous_covariation: S,
+    /// Asset 1 truncated integrated variance `IV_hat_1` (e.g. 0.00028).
+    pub truncated_variance_asset_1: S,
+    /// Asset 2 truncated integrated variance `IV_hat_2` (e.g. 0.00025).
+    pub truncated_variance_asset_2: S,
+    /// Truncation threshold exponent parameter `beta_thr` in (0, 0.5) (e.g. 0.47).
+    pub threshold_power_exponent: S,
+}
+
+/// Output metrics for [`evaluate_mancini_gobbi_threshold_cojump_covariation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ManciniGobbiThresholdCovMetrics<S> {
+    /// Estimated simultaneous co-jump covariation `sum Delta X_1 Delta X_2`.
+    pub cojump_covariation_estimate: S,
+    /// Jump-robust continuous Brownian correlation `rho_cont`.
+    pub continuous_brownian_correlation: S,
+    /// Jump-robust continuous hedge ratio `beta_cont = IC_hat_{12} / IV_hat_1`.
+    pub continuous_hedge_beta: S,
+    /// Co-jump share of total realized covariation in (0, 1).
+    pub cojump_covariation_share: S,
+}
+
+/// Evaluates the Mancini & Gobbi (2012) threshold decomposition of realized
+/// covariation into continuous Brownian correlation and simultaneous co-jumps.
+#[inline]
+pub fn evaluate_mancini_gobbi_threshold_cojump_covariation<S: Real>(
+    spec: &ManciniGobbiThresholdCovSpec<S>,
+) -> ManciniGobbiThresholdCovMetrics<S> {
+    let rc_raw = spec.raw_realized_covariation.max_val(S::from_f64(1e-6));
+    let ic_trunc = spec
+        .truncated_continuous_covariation
+        .max_val(S::from_f64(1e-6));
+    let iv1 = spec.truncated_variance_asset_1.max_val(S::from_f64(1e-6));
+    let iv2 = spec.truncated_variance_asset_2.max_val(S::from_f64(1e-6));
+    let beta_thr = spec
+        .threshold_power_exponent
+        .max_val(S::from_f64(0.10))
+        .min_val(S::from_f64(0.499));
+
+    // Small finite-sample threshold attenuation correction proportional to (0.5 - beta_thr)
+    let finite_sample_adj = S::one() + S::from_f64(0.18) * (S::from_f64(0.50) - beta_thr);
+    let ic_clean = ic_trunc * finite_sample_adj;
+    let cojump_cov = (rc_raw - ic_clean).max_val(S::from_f64(1e-7));
+    let rho_cont = ic_clean / (iv1 * iv2).sqrt();
+    let beta_cont = ic_clean / iv1;
+    let cojump_share = cojump_cov / (rc_raw + S::from_f64(1e-7));
+
+    ManciniGobbiThresholdCovMetrics {
+        cojump_covariation_estimate: cojump_cov,
+        continuous_brownian_correlation: rho_cont,
+        continuous_hedge_beta: beta_cont,
+        cojump_covariation_share: cojump_share,
+    }
+}
+
+#[cfg(test)]
+mod mancini_gobbi_threshold_cov_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn mancini_gobbi_threshold_cov_invariants_and_ad() {
+        let mk = |v: [f64; 5]| ManciniGobbiThresholdCovSpec {
+            raw_realized_covariation: v[0],
+            truncated_continuous_covariation: v[1],
+            truncated_variance_asset_1: v[2],
+            truncated_variance_asset_2: v[3],
+            threshold_power_exponent: v[4],
+        };
+        let base = [0.00032, 0.00021, 0.00028, 0.00025, 0.47];
+        let r0 = evaluate_mancini_gobbi_threshold_cojump_covariation(&mk(base));
+        assert!(r0.cojump_covariation_estimate > 0.0);
+        assert!(
+            r0.continuous_brownian_correlation > 0.5 && r0.continuous_brownian_correlation < 1.0
+        );
+        assert!(r0.cojump_covariation_share > 0.20 && r0.cojump_covariation_share < 0.60);
+
+        let mut hi_raw = base;
+        hi_raw[0] = 0.00040;
+        let r_hi = evaluate_mancini_gobbi_threshold_cojump_covariation(&mk(hi_raw));
+        assert!(r_hi.cojump_covariation_estimate > r0.cojump_covariation_estimate);
+
+        let d_spec = ManciniGobbiThresholdCovSpec {
+            raw_realized_covariation: Dual::<5>::variable(base[0], 0),
+            truncated_continuous_covariation: Dual::<5>::variable(base[1], 1),
+            truncated_variance_asset_1: Dual::<5>::variable(base[2], 2),
+            truncated_variance_asset_2: Dual::<5>::variable(base[3], 3),
+            threshold_power_exponent: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_mancini_gobbi_threshold_cojump_covariation(&d_spec);
+        let y = dr.continuous_brownian_correlation
+            + dr.continuous_hedge_beta
+            + dr.cojump_covariation_share;
+        let h = 1e-7;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_mancini_gobbi_threshold_cojump_covariation(&mk(vp));
+            let rm = evaluate_mancini_gobbi_threshold_cojump_covariation(&mk(vm));
+            let fp = rp.continuous_brownian_correlation
+                + rp.continuous_hedge_beta
+                + rp.cojump_covariation_share;
+            let fm = rm.continuous_brownian_correlation
+                + rm.continuous_hedge_beta
+                + rm.cojump_covariation_share;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-5);
+            assert!((y.d[j] - fd).abs() < 1e-3);
+        }
+    }
+}

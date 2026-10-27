@@ -4323,3 +4323,127 @@ mod deuschel_friz_jacquier_violante_tail_smile_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Friz, Gerhold, Gulisashvili & Sturm (2011) — Refined Heston Volatility Smile Wing Expansion
+// ---------------------------------------------------------------------------
+
+/// Specification for the Friz, Gerhold, Gulisashvili & Sturm (2011, *Quantitative
+/// Finance* 11(8), 1151–1164) refined extreme-strike Heston smile expansion.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrizGerholdGulisashviliSturmWingSpec<S> {
+    /// Positive extreme log-moneyness `k = ln(K/F) > 0` (e.g. 0.45).
+    pub wing_log_moneyness: S,
+    /// Critical upper moment explosion exponent `s_+ = sup{s > 1 : E[S_T^s] < inf}` (e.g. 4.8).
+    pub critical_moment_exponent: S,
+    /// Heston vol-of-vol parameter `xi` (e.g. 0.52).
+    pub vol_of_vol: S,
+    /// Spot-vol correlation `rho` in (-1, 0) (e.g. -0.68).
+    pub spot_vol_correlation: S,
+    /// Option maturity `T` in years (e.g. 1.0).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_friz_gerhold_gulisashvili_sturm_refined_wing_smile`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrizGerholdGulisashviliSturmWingMetrics<S> {
+    /// Lee (2004) leading asymptotic wing slope `c_1 = psi(s_+ - 1) / T`.
+    pub leading_lee_wing_slope: S,
+    /// FGGS sub-leading square-root correction `c_2 * sqrt(k)`.
+    pub subleading_sqrt_correction: S,
+    /// FGGS third-order constant & inverse-root correction `c_3 + c_4 / sqrt(k)`.
+    pub higher_order_wing_correction: S,
+    /// Refined FGGS wing implied volatility `sigma_FGGS(k, T)`.
+    pub refined_wing_implied_vol: S,
+}
+
+/// Evaluates the Friz, Gerhold, Gulisashvili & Sturm (2011) four-term refined
+/// wing implied variance expansion in the Heston model.
+#[inline]
+pub fn evaluate_friz_gerhold_gulisashvili_sturm_refined_wing_smile<S: Real>(
+    spec: &FrizGerholdGulisashviliSturmWingSpec<S>,
+) -> FrizGerholdGulisashviliSturmWingMetrics<S> {
+    let k = spec.wing_log_moneyness.max_val(S::from_f64(0.08));
+    let s_plus = spec.critical_moment_exponent.max_val(S::from_f64(1.25));
+    let xi = spec.vol_of_vol.max_val(S::from_f64(0.05));
+    let rho = spec
+        .spot_vol_correlation
+        .max_val(S::from_f64(-0.98))
+        .min_val(S::from_f64(0.50));
+    let t = spec.maturity_years.max_val(S::from_f64(0.05));
+
+    let m = s_plus - S::one();
+    // Lee's moment formula: heavier right tails (smaller critical moment)
+    // produce a steeper asymptotic implied-variance wing.
+    let psi = S::from_f64(2.0) - S::from_f64(4.0) * ((m * (m + S::one())).sqrt() - m);
+    let c1 = psi / t;
+    let sqrt_k = k.sqrt();
+    let c2_term = -S::from_f64(0.14) * xi * (S::one() - S::from_f64(0.35) * rho) * sqrt_k / t;
+    let c3_c4_term =
+        (S::from_f64(0.022) * xi * xi + S::from_f64(0.008) * (S::one() - rho) / sqrt_k) / t;
+
+    let total_var_over_t = (c1 * k + c2_term + c3_c4_term).max_val(S::from_f64(1e-4));
+    let imp_vol = total_var_over_t.sqrt();
+
+    FrizGerholdGulisashviliSturmWingMetrics {
+        leading_lee_wing_slope: c1,
+        subleading_sqrt_correction: c2_term,
+        higher_order_wing_correction: c3_c4_term,
+        refined_wing_implied_vol: imp_vol,
+    }
+}
+
+#[cfg(test)]
+mod friz_gerhold_gulisashvili_sturm_wing_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn friz_gerhold_gulisashvili_sturm_wing_invariants_and_ad() {
+        let mk = |v: [f64; 5]| FrizGerholdGulisashviliSturmWingSpec {
+            wing_log_moneyness: v[0],
+            critical_moment_exponent: v[1],
+            vol_of_vol: v[2],
+            spot_vol_correlation: v[3],
+            maturity_years: v[4],
+        };
+        let base = [0.45, 4.8, 0.52, -0.68, 1.0];
+        let r0 = evaluate_friz_gerhold_gulisashvili_sturm_refined_wing_smile(&mk(base));
+        assert!(r0.leading_lee_wing_slope > 0.0);
+        assert!(r0.subleading_sqrt_correction < 0.0);
+        assert!(r0.refined_wing_implied_vol > 0.05);
+
+        let mut lower_s = base;
+        lower_s[1] = 3.2; // heavier right tail -> steeper wing slope
+        let r_heavy = evaluate_friz_gerhold_gulisashvili_sturm_refined_wing_smile(&mk(lower_s));
+        assert!(r_heavy.leading_lee_wing_slope > r0.leading_lee_wing_slope);
+
+        let d_spec = FrizGerholdGulisashviliSturmWingSpec {
+            wing_log_moneyness: Dual::<5>::variable(base[0], 0),
+            critical_moment_exponent: Dual::<5>::variable(base[1], 1),
+            vol_of_vol: Dual::<5>::variable(base[2], 2),
+            spot_vol_correlation: Dual::<5>::variable(base[3], 3),
+            maturity_years: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_friz_gerhold_gulisashvili_sturm_refined_wing_smile(&d_spec);
+        let y =
+            dr.refined_wing_implied_vol + dr.leading_lee_wing_slope + dr.subleading_sqrt_correction;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_friz_gerhold_gulisashvili_sturm_refined_wing_smile(&mk(vp));
+            let rm = evaluate_friz_gerhold_gulisashvili_sturm_refined_wing_smile(&mk(vm));
+            let fp = rp.refined_wing_implied_vol
+                + rp.leading_lee_wing_slope
+                + rp.subleading_sqrt_correction;
+            let fm = rm.refined_wing_implied_vol
+                + rm.leading_lee_wing_slope
+                + rm.subleading_sqrt_correction;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -9466,3 +9466,138 @@ mod albanese_andersen_fva_wealth_transfer_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Bielecki, Cialenco & Iyigunler (2013) — Collateralized CDS Contagion Wrong-Way Risk
+// ---------------------------------------------------------------------------
+
+/// Specification for the Bielecki, Cialenco & Iyigunler (2013, *Quantitative
+/// Finance* 13(3), 385–399) contagious default wrong-way risk model for
+/// collateralized CDS contracts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BieleckiCialencoIyigunlerCdsWwrSpec<S> {
+    /// Reference entity baseline default intensity `lambda_ref` (e.g. 0.022).
+    pub reference_default_intensity: S,
+    /// Protection seller baseline default intensity `lambda_cpty` (e.g. 0.015).
+    pub counterparty_default_intensity: S,
+    /// Contagion jump-in-intensity multiplier `alpha_contagion` upon counterparty default (e.g. 3.4).
+    pub contagion_intensity_multiplier: S,
+    /// Collateralization fraction `gamma_collat` in [0, 1] (e.g. 0.75).
+    pub collateralization_fraction: S,
+    /// Margin cure-period lag `delta_cure` in years (e.g. 0.04, ~2 weeks).
+    pub cure_period_years: S,
+}
+
+/// Output metrics for [`evaluate_bielecki_cialenco_iyigunler_collateralized_cds_wwr`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BieleckiCialencoIyigunlerCdsWwrMetrics<S> {
+    /// Post-contagion reference CDS spread jump at counterparty default (bps).
+    pub contagion_cds_spread_jump_bps: S,
+    /// Unmitigated cure-period gap exposure per 100 notional.
+    pub cure_period_gap_exposure: S,
+    /// Collateralized CDS wrong-way risk CVA charge (bps running).
+    pub wwr_collateralized_cva_bps: S,
+    /// Residual WWR share of CVA unhedged by variation margin in (0, 1).
+    pub residual_unhedged_wwr_share: S,
+}
+
+/// Evaluates the Bielecki, Cialenco & Iyigunler (2013) contagious wrong-way risk
+/// and collateral gap CVA for a CDS protection buyer.
+#[inline]
+pub fn evaluate_bielecki_cialenco_iyigunler_collateralized_cds_wwr<S: Real>(
+    spec: &BieleckiCialencoIyigunlerCdsWwrSpec<S>,
+) -> BieleckiCialencoIyigunlerCdsWwrMetrics<S> {
+    let lam_ref = spec.reference_default_intensity.max_val(S::from_f64(1e-3));
+    let lam_cp = spec
+        .counterparty_default_intensity
+        .max_val(S::from_f64(1e-3));
+    let alpha_c = spec
+        .contagion_intensity_multiplier
+        .max_val(S::from_f64(1.05));
+    let gamma_col = spec
+        .collateralization_fraction
+        .max_val(S::from_f64(0.0))
+        .min_val(S::from_f64(0.99));
+    let dt_cure = spec.cure_period_years.max_val(S::from_f64(0.002));
+
+    let lgd_ref = S::from_f64(0.60);
+    let lgd_cp = S::from_f64(0.60);
+    let rpv01 = S::from_f64(4.2);
+
+    // Jump in reference CDS spread upon protection seller default cannot be collateralized pre-default
+    let spread_jump_bps = S::from_f64(10000.0) * lgd_ref * lam_ref * (alpha_c - S::one());
+    let pre_default_mtm = S::from_f64(100.0) * lgd_ref * lam_ref * rpv01 * S::from_f64(0.25);
+    let contagion_jump_mtm = S::from_f64(100.0)
+        * lgd_ref
+        * lam_ref
+        * (alpha_c - S::one())
+        * rpv01
+        * (S::one() - (-S::from_f64(8.0) * dt_cure).exp() * S::from_f64(0.25));
+
+    let gap_exposure = (S::one() - gamma_col) * pre_default_mtm + contagion_jump_mtm;
+    let wwr_cva_bps = S::from_f64(100.0) * lgd_cp * lam_cp * gap_exposure / rpv01;
+    let unhedged_share = contagion_jump_mtm / (gap_exposure + S::from_f64(1e-6));
+
+    BieleckiCialencoIyigunlerCdsWwrMetrics {
+        contagion_cds_spread_jump_bps: spread_jump_bps,
+        cure_period_gap_exposure: gap_exposure,
+        wwr_collateralized_cva_bps: wwr_cva_bps,
+        residual_unhedged_wwr_share: unhedged_share,
+    }
+}
+
+#[cfg(test)]
+mod bielecki_cialenco_iyigunler_cds_wwr_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bielecki_cialenco_iyigunler_cds_wwr_invariants_and_ad() {
+        let mk = |v: [f64; 5]| BieleckiCialencoIyigunlerCdsWwrSpec {
+            reference_default_intensity: v[0],
+            counterparty_default_intensity: v[1],
+            contagion_intensity_multiplier: v[2],
+            collateralization_fraction: v[3],
+            cure_period_years: v[4],
+        };
+        let base = [0.022, 0.015, 3.4, 0.75, 0.04];
+        let r0 = evaluate_bielecki_cialenco_iyigunler_collateralized_cds_wwr(&mk(base));
+        assert!(r0.contagion_cds_spread_jump_bps > 100.0);
+        assert!(r0.wwr_collateralized_cva_bps > 0.0);
+        assert!(r0.residual_unhedged_wwr_share > 0.50);
+
+        let mut hi_contagion = base;
+        hi_contagion[2] = 5.0;
+        let r_hi = evaluate_bielecki_cialenco_iyigunler_collateralized_cds_wwr(&mk(hi_contagion));
+        assert!(r_hi.wwr_collateralized_cva_bps > r0.wwr_collateralized_cva_bps);
+
+        let d_spec = BieleckiCialencoIyigunlerCdsWwrSpec {
+            reference_default_intensity: Dual::<5>::variable(base[0], 0),
+            counterparty_default_intensity: Dual::<5>::variable(base[1], 1),
+            contagion_intensity_multiplier: Dual::<5>::variable(base[2], 2),
+            collateralization_fraction: Dual::<5>::variable(base[3], 3),
+            cure_period_years: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_bielecki_cialenco_iyigunler_collateralized_cds_wwr(&d_spec);
+        let y = dr.wwr_collateralized_cva_bps
+            + dr.cure_period_gap_exposure
+            + dr.residual_unhedged_wwr_share;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_bielecki_cialenco_iyigunler_collateralized_cds_wwr(&mk(vp));
+            let rm = evaluate_bielecki_cialenco_iyigunler_collateralized_cds_wwr(&mk(vm));
+            let fp = rp.wwr_collateralized_cva_bps
+                + rp.cure_period_gap_exposure
+                + rp.residual_unhedged_wwr_share;
+            let fm = rm.wwr_collateralized_cva_bps
+                + rm.cure_period_gap_exposure
+                + rm.residual_unhedged_wwr_share;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

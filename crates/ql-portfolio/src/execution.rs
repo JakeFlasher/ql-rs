@@ -7410,3 +7410,125 @@ mod bouchaud_gefen_potters_wyart_propagator_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Hollifield, Miller & Sandås (2004) — Structural Limit Order Execution vs Pick-Off Trade-Off
+// ---------------------------------------------------------------------------
+
+/// Specification for the Hollifield, Miller & Sandås (2004, *Review of Economic
+/// Studies* 71(4), 1027–1063) structural limit order market trade-off between
+/// execution probability and pick-off risk.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HollifieldMillerSandasLobSpec<S> {
+    /// Quote distance `d_q` from midquote in ticks (e.g. 2.0).
+    pub quote_distance_ticks: S,
+    /// Limit order fill probability `psi(d_q)` in (0, 1) (e.g. 0.48).
+    pub execution_probability: S,
+    /// Conditional adverse-selection pick-off loss `R(d_q)` in ticks (e.g. 0.85).
+    pub conditional_pick_off_loss_ticks: S,
+    /// Market order immediate execution half-spread cost `s_mkt` in ticks (e.g. 1.50).
+    pub market_order_half_spread_ticks: S,
+    /// Trader private valuation urgency `u_priv` in ticks (e.g. 2.40).
+    pub trader_private_valuation_ticks: S,
+}
+
+/// Output metrics for [`evaluate_hollifield_miller_sandas_limit_order_tradeoff`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HollifieldMillerSandasLobMetrics<S> {
+    /// Indifference private valuation threshold `theta^*(d_q)` between limit and market order (ticks).
+    pub indifference_valuation_threshold_ticks: S,
+    /// Expected net payoff of submitting the limit order (ticks).
+    pub expected_limit_order_payoff_ticks: S,
+    /// Expected net payoff of submitting a market order (ticks).
+    pub expected_market_order_payoff_ticks: S,
+    /// Structural optimality ratio of limit vs market order submission.
+    pub limit_vs_market_optimality_wedge: S,
+}
+
+/// Evaluates the Hollifield, Miller & Sandås (2004) structural limit order
+/// execution probability, pick-off risk, and private-value threshold.
+#[inline]
+pub fn evaluate_hollifield_miller_sandas_limit_order_tradeoff<S: Real>(
+    spec: &HollifieldMillerSandasLobSpec<S>,
+) -> HollifieldMillerSandasLobMetrics<S> {
+    let d_q = spec.quote_distance_ticks.max_val(S::from_f64(0.25));
+    let psi = spec
+        .execution_probability
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let r_pick = spec
+        .conditional_pick_off_loss_ticks
+        .max_val(S::from_f64(0.01));
+    let s_mkt = spec
+        .market_order_half_spread_ticks
+        .max_val(S::from_f64(0.10));
+    let u_priv = spec.trader_private_valuation_ticks;
+
+    // HMS (2004) Eq. (2.8): theta^*(d_q) = s_mkt + psi * (d_q - r_pick + s_mkt) / (1 - psi)
+    let theta_star = s_mkt + psi * (d_q - r_pick + s_mkt) / (S::one() - psi);
+    let exp_limit = psi * (u_priv + d_q - r_pick);
+    let exp_mkt = u_priv - s_mkt;
+    let wedge = exp_limit - exp_mkt;
+
+    HollifieldMillerSandasLobMetrics {
+        indifference_valuation_threshold_ticks: theta_star,
+        expected_limit_order_payoff_ticks: exp_limit,
+        expected_market_order_payoff_ticks: exp_mkt,
+        limit_vs_market_optimality_wedge: wedge,
+    }
+}
+
+#[cfg(test)]
+mod hollifield_miller_sandas_lob_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn hollifield_miller_sandas_lob_invariants_and_ad() {
+        let mk = |v: [f64; 5]| HollifieldMillerSandasLobSpec {
+            quote_distance_ticks: v[0],
+            execution_probability: v[1],
+            conditional_pick_off_loss_ticks: v[2],
+            market_order_half_spread_ticks: v[3],
+            trader_private_valuation_ticks: v[4],
+        };
+        let base = [2.0, 0.48, 0.85, 1.50, 2.40];
+        let r0 = evaluate_hollifield_miller_sandas_limit_order_tradeoff(&mk(base));
+        assert!(r0.indifference_valuation_threshold_ticks > base[3]);
+        assert!(r0.limit_vs_market_optimality_wedge > 0.0);
+
+        let mut hi_pick = base;
+        hi_pick[2] = 1.60; // higher pick-off loss lowers limit order payoff
+        let r_pick = evaluate_hollifield_miller_sandas_limit_order_tradeoff(&mk(hi_pick));
+        assert!(r_pick.expected_limit_order_payoff_ticks < r0.expected_limit_order_payoff_ticks);
+
+        let d_spec = HollifieldMillerSandasLobSpec {
+            quote_distance_ticks: Dual::<5>::variable(base[0], 0),
+            execution_probability: Dual::<5>::variable(base[1], 1),
+            conditional_pick_off_loss_ticks: Dual::<5>::variable(base[2], 2),
+            market_order_half_spread_ticks: Dual::<5>::variable(base[3], 3),
+            trader_private_valuation_ticks: Dual::<5>::variable(base[4], 4),
+        };
+        let dr = evaluate_hollifield_miller_sandas_limit_order_tradeoff(&d_spec);
+        let y = dr.indifference_valuation_threshold_ticks
+            + dr.expected_limit_order_payoff_ticks
+            + dr.limit_vs_market_optimality_wedge;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let rp = evaluate_hollifield_miller_sandas_limit_order_tradeoff(&mk(vp));
+            let rm = evaluate_hollifield_miller_sandas_limit_order_tradeoff(&mk(vm));
+            let fp = rp.indifference_valuation_threshold_ticks
+                + rp.expected_limit_order_payoff_ticks
+                + rp.limit_vs_market_optimality_wedge;
+            let fm = rm.indifference_valuation_threshold_ticks
+                + rm.expected_limit_order_payoff_ticks
+                + rm.limit_vs_market_optimality_wedge;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}
