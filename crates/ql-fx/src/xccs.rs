@@ -3653,3 +3653,165 @@ mod engel_real_fx_puzzle_tests {
         }
     }
 }
+
+/// Configuration for Hassan & Mano (2019) multi-currency forward and carry
+/// trade decomposition.
+///
+/// Reference: Hassan, T. A., & Mano, R. C. (2019), "Forward and Spot Exchange
+/// Rates in a Multi-Currency World", *Quarterly Journal of Economics* 134(1), 397–450.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HassanManoMultiCurrencyForwardCarryConfig<T: Real> {
+    /// Cross-sectional static forward premium dispersion $\sigma_{\text{static}}^2$.
+    pub static_forward_premium_variance: T,
+    /// Dynamic dollar-factor forward premium variance $\sigma_{\text{dollar}}^2$.
+    pub dynamic_dollar_forward_variance: T,
+    /// Dynamic cross-currency forward anomaly variance $\sigma_{\text{dynamic}}^2$.
+    pub dynamic_cross_currency_variance: T,
+    /// Static cross-currency risk-premium elasticity $\beta_{\text{static}} \in (0, 1]$.
+    pub static_carry_return_elasticity: T,
+    /// Dynamic forward-premium puzzle elasticity $\beta_{\text{dynamic}} > 1$.
+    pub dynamic_forward_anomaly_elasticity: T,
+    /// Dynamic dollar-trade return elasticity $\beta_{\text{dollar}} > 1$.
+    pub dynamic_dollar_return_elasticity: T,
+}
+
+impl Default for HassanManoMultiCurrencyForwardCarryConfig<f64> {
+    fn default() -> Self {
+        Self {
+            static_forward_premium_variance: 0.0018,
+            dynamic_dollar_forward_variance: 0.0005,
+            dynamic_cross_currency_variance: 0.0004,
+            static_carry_return_elasticity: 0.72,
+            dynamic_forward_anomaly_elasticity: 1.48,
+            dynamic_dollar_return_elasticity: 1.85,
+        }
+    }
+}
+
+/// Output report for [`evaluate_hassan_mano_multi_currency_forward_carry_decomposition`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HassanManoMultiCurrencyForwardCarryReport<T: Real> {
+    /// Expected excess return of the static cross-sectional carry trade.
+    pub static_carry_expected_return: T,
+    /// Expected excess return of the dynamic cross-currency trade.
+    pub dynamic_cross_currency_expected_return: T,
+    /// Expected excess return of the dynamic dollar carry trade.
+    pub dynamic_dollar_expected_return: T,
+    /// Share of cross-sectional carry trade return explained by persistent static currency premia.
+    pub static_carry_share: T,
+    /// Implied pooled Fama (1984) UIP regression slope $\beta_{\text{UIP}}$ on exchange rate depreciation.
+    pub implied_pooled_fama_uip_slope: T,
+    /// Portfolio expected returns across `[Static, Dynamic Cross-Currency, Dynamic Dollar, Total Carry+Dollar]`.
+    pub decomposed_portfolio_returns: [T; 4],
+}
+
+/// Evaluates the Hassan & Mano (2019) variance-covariance decomposition of
+/// currency excess returns into the static carry trade, dynamic cross-currency
+/// forward-premium trade, and dynamic dollar trade.
+pub fn evaluate_hassan_mano_multi_currency_forward_carry_decomposition<T: Real>(
+    cfg: &HassanManoMultiCurrencyForwardCarryConfig<T>,
+) -> HassanManoMultiCurrencyForwardCarryReport<T> {
+    let v_stat = cfg.static_forward_premium_variance;
+    let v_dol = cfg.dynamic_dollar_forward_variance;
+    let v_dyn = cfg.dynamic_cross_currency_variance;
+    let b_stat = cfg.static_carry_return_elasticity;
+    let b_dyn = cfg.dynamic_forward_anomaly_elasticity;
+    let b_dol = cfg.dynamic_dollar_return_elasticity;
+
+    let ret_stat = b_stat * v_stat * T::from_f64(25.0);
+    let ret_dyn = b_dyn * v_dyn * T::from_f64(25.0);
+    let ret_dol = b_dol * v_dol * T::from_f64(25.0);
+
+    let carry_total = ret_stat + ret_dyn;
+    let static_share = ret_stat / carry_total;
+
+    let v_tot = v_stat + v_dyn + v_dol;
+    let weighted_return_beta = (v_stat * b_stat + v_dyn * b_dyn + v_dol * b_dol) / v_tot;
+    // Spot depreciation slope in Fama (1984) regression is 1 - beta_rx
+    let fama_uip_slope = T::one() - weighted_return_beta;
+
+    let portfolios = [ret_stat, ret_dyn, ret_dol, carry_total + ret_dol];
+
+    HassanManoMultiCurrencyForwardCarryReport {
+        static_carry_expected_return: ret_stat,
+        dynamic_cross_currency_expected_return: ret_dyn,
+        dynamic_dollar_expected_return: ret_dol,
+        static_carry_share: static_share,
+        implied_pooled_fama_uip_slope: fama_uip_slope,
+        decomposed_portfolio_returns: portfolios,
+    }
+}
+
+#[cfg(test)]
+mod hassan_mano_multi_currency_forward_carry_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn hassan_mano_invariants_and_ad_parity() {
+        let cfg = HassanManoMultiCurrencyForwardCarryConfig::default();
+        let rep = evaluate_hassan_mano_multi_currency_forward_carry_decomposition(&cfg);
+        assert!(rep.static_carry_expected_return > rep.dynamic_cross_currency_expected_return);
+        assert!(rep.static_carry_share > 0.60 && rep.static_carry_share < 1.0);
+        assert!(rep.implied_pooled_fama_uip_slope < 0.5);
+        assert!(rep.decomposed_portfolio_returns[3] > rep.static_carry_expected_return);
+
+        let inputs = [
+            cfg.static_forward_premium_variance,
+            cfg.dynamic_dollar_forward_variance,
+            cfg.dynamic_cross_currency_variance,
+            cfg.static_carry_return_elasticity,
+            cfg.dynamic_forward_anomaly_elasticity,
+            cfg.dynamic_dollar_return_elasticity,
+        ];
+        let dual_cfg = HassanManoMultiCurrencyForwardCarryConfig {
+            static_forward_premium_variance: Dual::<6>::variable(inputs[0], 0),
+            dynamic_dollar_forward_variance: Dual::<6>::variable(inputs[1], 1),
+            dynamic_cross_currency_variance: Dual::<6>::variable(inputs[2], 2),
+            static_carry_return_elasticity: Dual::<6>::variable(inputs[3], 3),
+            dynamic_forward_anomaly_elasticity: Dual::<6>::variable(inputs[4], 4),
+            dynamic_dollar_return_elasticity: Dual::<6>::variable(inputs[5], 5),
+        };
+        let ad_rep = evaluate_hassan_mano_multi_currency_forward_carry_decomposition(&dual_cfg);
+        let ad_obj = ad_rep.decomposed_portfolio_returns[3]
+            + ad_rep.static_carry_share
+            + ad_rep.implied_pooled_fama_uip_slope;
+
+        for j in 0..6 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_hassan_mano_multi_currency_forward_carry_decomposition(
+                &HassanManoMultiCurrencyForwardCarryConfig {
+                    static_forward_premium_variance: p[0],
+                    dynamic_dollar_forward_variance: p[1],
+                    dynamic_cross_currency_variance: p[2],
+                    static_carry_return_elasticity: p[3],
+                    dynamic_forward_anomaly_elasticity: p[4],
+                    dynamic_dollar_return_elasticity: p[5],
+                },
+            );
+            let rm = evaluate_hassan_mano_multi_currency_forward_carry_decomposition(
+                &HassanManoMultiCurrencyForwardCarryConfig {
+                    static_forward_premium_variance: m[0],
+                    dynamic_dollar_forward_variance: m[1],
+                    dynamic_cross_currency_variance: m[2],
+                    static_carry_return_elasticity: m[3],
+                    dynamic_forward_anomaly_elasticity: m[4],
+                    dynamic_dollar_return_elasticity: m[5],
+                },
+            );
+            let fp = rp.decomposed_portfolio_returns[3]
+                + rp.static_carry_share
+                + rp.implied_pooled_fama_uip_slope;
+            let fm = rm.decomposed_portfolio_returns[3]
+                + rm.static_carry_share
+                + rm.implied_pooled_fama_uip_slope;
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}

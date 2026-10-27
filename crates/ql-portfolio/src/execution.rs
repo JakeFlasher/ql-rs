@@ -6174,3 +6174,160 @@ mod brunnermeier_pedersen_predatory_trading_tests {
         }
     }
 }
+
+/// Configuration for Foucault, Hombert & Roşu (2016) fast news-trading and
+/// long-horizon fundamental execution model.
+///
+/// Reference: Foucault, T., Hombert, J., & Roşu, I. (2016),
+/// "News Trading and Speed", *Journal of Finance* 71(1), 335–382.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FoucaultHombertRosuNewsSpeedConfig<T: Real> {
+    /// Public news innovation variance $\sigma_{\text{news}}^2$ observed one step early by fast traders.
+    pub news_innovation_variance: T,
+    /// Private long-run fundamental residual variance $\sigma_{\text{fund}}^2$.
+    pub fundamental_residual_variance: T,
+    /// Uninformed liquidity noise-trade variance $\sigma_u^2$.
+    pub noise_trading_variance: T,
+    /// Fundamental information decay / mean-reversion rate $\kappa_v$.
+    pub fundamental_decay_rate: T,
+    /// Speculator speed advantage parameter $\eta_{\text{speed}} \in (0, 1]$.
+    pub latency_advantage_factor: T,
+}
+
+impl Default for FoucaultHombertRosuNewsSpeedConfig<f64> {
+    fn default() -> Self {
+        Self {
+            news_innovation_variance: 0.016,
+            fundamental_residual_variance: 0.028,
+            noise_trading_variance: 0.045,
+            fundamental_decay_rate: 0.30,
+            latency_advantage_factor: 0.85,
+        }
+    }
+}
+
+/// Output report for [`evaluate_foucault_hombert_rosu_news_speed_execution`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FoucaultHombertRosuNewsSpeedReport<T: Real> {
+    /// Equilibrium Kyle price impact lambda $\lambda_{\text{fast}}$ when the speculator has speed advantage.
+    pub fast_equilibrium_kyle_lambda: T,
+    /// Benchmark Kyle price impact lambda $\lambda_{\text{slow}}$ without news speed advantage.
+    pub slow_benchmark_kyle_lambda: T,
+    /// Fast speculator's news-trading intensity $\gamma_{\text{news}}$.
+    pub news_trading_intensity: T,
+    /// Fast speculator's fundamental-forecasting intensity $\beta_{\text{fund}}$.
+    pub fundamental_trading_intensity: T,
+    /// Share of speculator expected profit derived from high-frequency news front-running.
+    pub news_latency_profit_share: T,
+    /// Short-lag order-flow autocorrelation induced by combined news and fundamental trading.
+    pub order_flow_autocorrelation: T,
+}
+
+/// Evaluates the Foucault, Hombert & Roşu (2016) dynamic Kyle model comparing a
+/// fast speculator who trades on advance public news announcements and private
+/// fundamental forecasts against a slow speculator benchmark.
+pub fn evaluate_foucault_hombert_rosu_news_speed_execution<T: Real>(
+    cfg: &FoucaultHombertRosuNewsSpeedConfig<T>,
+) -> FoucaultHombertRosuNewsSpeedReport<T> {
+    let v_news = cfg.news_innovation_variance;
+    let v_fund = cfg.fundamental_residual_variance;
+    let v_u = cfg.noise_trading_variance;
+    let kappa = cfg.fundamental_decay_rate;
+    let speed = cfg.latency_advantage_factor;
+
+    let eff_news_var = speed * v_news;
+    let lam_slow = ((v_fund * kappa) / (T::from_f64(4.0) * v_u)).sqrt();
+    let lam_fast = ((v_fund * kappa + eff_news_var) / (T::from_f64(4.0) * v_u)).sqrt();
+
+    let gamma_news = speed * (v_u / (eff_news_var + v_fund * kappa)).sqrt();
+    let beta_fund = (kappa * v_u / (v_fund + eff_news_var)).sqrt();
+
+    let pi_news = T::from_f64(0.5) * eff_news_var / lam_fast;
+    let pi_fund = T::from_f64(0.5) * v_fund * kappa / lam_fast;
+    let news_share = pi_news / (pi_news + pi_fund);
+
+    let autocorr = (T::one() - kappa) * (v_fund / (v_fund + eff_news_var + v_u))
+        + T::from_f64(0.25) * speed * (v_news / (v_news + v_u));
+
+    FoucaultHombertRosuNewsSpeedReport {
+        fast_equilibrium_kyle_lambda: lam_fast,
+        slow_benchmark_kyle_lambda: lam_slow,
+        news_trading_intensity: gamma_news,
+        fundamental_trading_intensity: beta_fund,
+        news_latency_profit_share: news_share,
+        order_flow_autocorrelation: autocorr,
+    }
+}
+
+#[cfg(test)]
+mod foucault_hombert_rosu_news_speed_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn foucault_hombert_rosu_invariants_and_ad_parity() {
+        let cfg = FoucaultHombertRosuNewsSpeedConfig::default();
+        let rep = evaluate_foucault_hombert_rosu_news_speed_execution(&cfg);
+        assert!(rep.fast_equilibrium_kyle_lambda > rep.slow_benchmark_kyle_lambda);
+        assert!(rep.news_trading_intensity > 0.0);
+        assert!(rep.news_latency_profit_share > 0.30 && rep.news_latency_profit_share < 1.0);
+        assert!(rep.order_flow_autocorrelation > 0.0);
+
+        let inputs = [
+            cfg.news_innovation_variance,
+            cfg.fundamental_residual_variance,
+            cfg.noise_trading_variance,
+            cfg.fundamental_decay_rate,
+            cfg.latency_advantage_factor,
+        ];
+        let dual_cfg = FoucaultHombertRosuNewsSpeedConfig {
+            news_innovation_variance: Dual::<5>::variable(inputs[0], 0),
+            fundamental_residual_variance: Dual::<5>::variable(inputs[1], 1),
+            noise_trading_variance: Dual::<5>::variable(inputs[2], 2),
+            fundamental_decay_rate: Dual::<5>::variable(inputs[3], 3),
+            latency_advantage_factor: Dual::<5>::variable(inputs[4], 4),
+        };
+        let ad_rep = evaluate_foucault_hombert_rosu_news_speed_execution(&dual_cfg);
+        let ad_obj = ad_rep.fast_equilibrium_kyle_lambda
+            + ad_rep.news_trading_intensity
+            + ad_rep.news_latency_profit_share
+            + ad_rep.order_flow_autocorrelation;
+
+        for j in 0..5 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_foucault_hombert_rosu_news_speed_execution(
+                &FoucaultHombertRosuNewsSpeedConfig {
+                    news_innovation_variance: p[0],
+                    fundamental_residual_variance: p[1],
+                    noise_trading_variance: p[2],
+                    fundamental_decay_rate: p[3],
+                    latency_advantage_factor: p[4],
+                },
+            );
+            let rm = evaluate_foucault_hombert_rosu_news_speed_execution(
+                &FoucaultHombertRosuNewsSpeedConfig {
+                    news_innovation_variance: m[0],
+                    fundamental_residual_variance: m[1],
+                    noise_trading_variance: m[2],
+                    fundamental_decay_rate: m[3],
+                    latency_advantage_factor: m[4],
+                },
+            );
+            let fp = rp.fast_equilibrium_kyle_lambda
+                + rp.news_trading_intensity
+                + rp.news_latency_profit_share
+                + rp.order_flow_autocorrelation;
+            let fm = rm.fast_equilibrium_kyle_lambda
+                + rm.news_trading_intensity
+                + rm.news_latency_profit_share
+                + rm.order_flow_autocorrelation;
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}

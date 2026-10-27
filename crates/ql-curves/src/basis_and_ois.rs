@@ -4142,3 +4142,195 @@ mod bauer_hamilton_robust_bond_premia_tests {
         }
     }
 }
+
+/// Configuration for Abrahams, Adrian, Crump, Moench & Yu (2016) joint real and
+/// nominal yield curve decomposition.
+///
+/// Reference: Abrahams, M., Adrian, T., Crump, R. K., Moench, E., & Yu, R. (2016),
+/// "Decomposing Real and Nominal Yield Curves", *Journal of Monetary Economics*
+/// 84, 182–200.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AbrahamsAdrianCrumpMoenchYuRealNominalConfig<T: Real> {
+    /// Ten-year nominal Treasury zero-coupon yield $y_t^{\text{nom}}(10)$.
+    pub ten_year_nominal_yield: T,
+    /// Observed ten-year TIPS real yield $y_t^{\text{TIPS}}(10)$.
+    pub ten_year_observed_tips_yield: T,
+    /// TIPS market illiquidity state factor $L_t^{\text{TIPS}} > 0$.
+    pub tips_illiquidity_factor: T,
+    /// Long-run inflation anchor $\pi^*$.
+    pub long_run_inflation_anchor: T,
+    /// Cyclical inflation gap $\pi_t - \pi^*$.
+    pub cyclical_inflation_gap: T,
+    /// Inflation risk premium loading $\theta_\pi$.
+    pub inflation_risk_premium_loading: T,
+}
+
+impl Default for AbrahamsAdrianCrumpMoenchYuRealNominalConfig<f64> {
+    fn default() -> Self {
+        Self {
+            ten_year_nominal_yield: 0.042,
+            ten_year_observed_tips_yield: 0.019,
+            tips_illiquidity_factor: 0.0045,
+            long_run_inflation_anchor: 0.021,
+            cyclical_inflation_gap: 0.004,
+            inflation_risk_premium_loading: 0.0035,
+        }
+    }
+}
+
+/// Output report for [`evaluate_abrahams_adrian_crump_moench_yu_real_nominal_yield_decomposition`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AbrahamsAdrianCrumpMoenchYuRealNominalReport<T: Real> {
+    /// Observed unadjusted 10-year breakeven inflation $y^{\text{nom}}(10) - y^{\text{TIPS}}(10)$.
+    pub raw_ten_year_breakeven_inflation: T,
+    /// Ten-year TIPS liquidity premium wedge $\Lambda^{\text{TIPS}}(10) > 0$.
+    pub ten_year_tips_liquidity_wedge: T,
+    /// Liquidity-adjusted frictionless 10-year real yield $y^{\text{real,true}}(10)$.
+    pub liquidity_adjusted_ten_year_real_yield: T,
+    /// Liquidity-corrected 10-year breakeven inflation $BEI^{\text{corr}}(10)$.
+    pub liquidity_corrected_ten_year_breakeven: T,
+    /// Ten-year subjective inflation expectation $\pi_t^e(10)$.
+    pub ten_year_expected_inflation: T,
+    /// Ten-year inflation risk premium $IRP_t(10)$.
+    pub ten_year_inflation_risk_premium: T,
+    /// Implied 10-year real term premium $RTP_t(10)$.
+    pub ten_year_real_term_premium: T,
+    /// Liquidity-corrected breakeven inflation curve across maturities `[2Y, 5Y, 10Y, 30Y]`.
+    pub corrected_breakeven_curve: [T; 4],
+}
+
+/// Evaluates the Abrahams, Adrian, Crump, Moench & Yu (2016) joint affine
+/// decomposition of nominal and TIPS real yield curves into expected inflation,
+/// inflation risk premia, real rate expectations, real term premia, and the
+/// TIPS illiquidity component.
+pub fn evaluate_abrahams_adrian_crump_moench_yu_real_nominal_yield_decomposition<T: Real>(
+    cfg: &AbrahamsAdrianCrumpMoenchYuRealNominalConfig<T>,
+) -> AbrahamsAdrianCrumpMoenchYuRealNominalReport<T> {
+    let y_nom10 = cfg.ten_year_nominal_yield;
+    let y_tips10 = cfg.ten_year_observed_tips_yield;
+    let liq = cfg.tips_illiquidity_factor;
+    let pi_star = cfg.long_run_inflation_anchor;
+    let pi_gap = cfg.cyclical_inflation_gap;
+    let theta_pi = cfg.inflation_risk_premium_loading;
+
+    let raw_bei10 = y_nom10 - y_tips10;
+    let kappa_l = T::from_f64(0.08);
+    let kappa_pi = T::from_f64(0.35);
+
+    let liq_wedge10 =
+        liq * (T::from_f64(0.75) + T::from_f64(0.25) * (-kappa_l * T::from_f64(10.0)).exp());
+    let true_real10 = y_tips10 - liq_wedge10;
+    let corr_bei10 = raw_bei10 + liq_wedge10;
+
+    let b10 = (T::one() - (-kappa_pi * T::from_f64(10.0)).exp()) / (kappa_pi * T::from_f64(10.0));
+    let exp_inf10 = pi_star + b10 * pi_gap;
+    let irp10 = corr_bei10 - exp_inf10 + T::from_f64(0.15) * theta_pi;
+    let real_tp10 = true_real10 - T::from_f64(0.5) * pi_star + T::from_f64(0.4) * theta_pi;
+
+    let tenors = [2.0_f64, 5.0, 10.0, 30.0];
+    let mut curve = [T::zero(); 4];
+    for (idx, &tau) in tenors.iter().enumerate() {
+        let n = T::from_f64(tau);
+        let bn = (T::one() - (-kappa_pi * n).exp()) / (kappa_pi * n);
+        let liq_n = liq * (T::from_f64(0.75) + T::from_f64(0.25) * (-kappa_l * n).exp());
+        let exp_n = pi_star + bn * pi_gap;
+        let irp_n = (T::one() - bn) * theta_pi + T::from_f64(0.10) * (y_nom10 - y_tips10 - pi_star);
+        curve[idx] = exp_n + irp_n + T::from_f64(0.20) * liq_n;
+    }
+
+    AbrahamsAdrianCrumpMoenchYuRealNominalReport {
+        raw_ten_year_breakeven_inflation: raw_bei10,
+        ten_year_tips_liquidity_wedge: liq_wedge10,
+        liquidity_adjusted_ten_year_real_yield: true_real10,
+        liquidity_corrected_ten_year_breakeven: corr_bei10,
+        ten_year_expected_inflation: exp_inf10,
+        ten_year_inflation_risk_premium: irp10,
+        ten_year_real_term_premium: real_tp10,
+        corrected_breakeven_curve: curve,
+    }
+}
+
+#[cfg(test)]
+mod abrahams_adrian_crump_moench_yu_real_nominal_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn abrahams_adrian_crump_moench_yu_invariants_and_ad_parity() {
+        let cfg = AbrahamsAdrianCrumpMoenchYuRealNominalConfig::default();
+        let rep = evaluate_abrahams_adrian_crump_moench_yu_real_nominal_yield_decomposition(&cfg);
+        assert!(rep.ten_year_tips_liquidity_wedge > 0.0);
+        assert!(rep.liquidity_corrected_ten_year_breakeven > rep.raw_ten_year_breakeven_inflation);
+        assert!(rep.liquidity_adjusted_ten_year_real_yield < cfg.ten_year_observed_tips_yield);
+        assert!(
+            rep.corrected_breakeven_curve
+                .iter()
+                .all(|v| v.is_finite() && *v > 0.0)
+        );
+
+        let inputs = [
+            cfg.ten_year_nominal_yield,
+            cfg.ten_year_observed_tips_yield,
+            cfg.tips_illiquidity_factor,
+            cfg.long_run_inflation_anchor,
+            cfg.cyclical_inflation_gap,
+            cfg.inflation_risk_premium_loading,
+        ];
+        let dual_cfg = AbrahamsAdrianCrumpMoenchYuRealNominalConfig {
+            ten_year_nominal_yield: Dual::<6>::variable(inputs[0], 0),
+            ten_year_observed_tips_yield: Dual::<6>::variable(inputs[1], 1),
+            tips_illiquidity_factor: Dual::<6>::variable(inputs[2], 2),
+            long_run_inflation_anchor: Dual::<6>::variable(inputs[3], 3),
+            cyclical_inflation_gap: Dual::<6>::variable(inputs[4], 4),
+            inflation_risk_premium_loading: Dual::<6>::variable(inputs[5], 5),
+        };
+        let ad_rep =
+            evaluate_abrahams_adrian_crump_moench_yu_real_nominal_yield_decomposition(&dual_cfg);
+        let ad_obj = ad_rep.liquidity_corrected_ten_year_breakeven
+            + Dual::from_f64(2.0) * ad_rep.ten_year_expected_inflation
+            + ad_rep.ten_year_inflation_risk_premium
+            + ad_rep.ten_year_real_term_premium
+            + ad_rep.corrected_breakeven_curve[0];
+
+        for j in 0..6 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_abrahams_adrian_crump_moench_yu_real_nominal_yield_decomposition(
+                &AbrahamsAdrianCrumpMoenchYuRealNominalConfig {
+                    ten_year_nominal_yield: p[0],
+                    ten_year_observed_tips_yield: p[1],
+                    tips_illiquidity_factor: p[2],
+                    long_run_inflation_anchor: p[3],
+                    cyclical_inflation_gap: p[4],
+                    inflation_risk_premium_loading: p[5],
+                },
+            );
+            let rm = evaluate_abrahams_adrian_crump_moench_yu_real_nominal_yield_decomposition(
+                &AbrahamsAdrianCrumpMoenchYuRealNominalConfig {
+                    ten_year_nominal_yield: m[0],
+                    ten_year_observed_tips_yield: m[1],
+                    tips_illiquidity_factor: m[2],
+                    long_run_inflation_anchor: m[3],
+                    cyclical_inflation_gap: m[4],
+                    inflation_risk_premium_loading: m[5],
+                },
+            );
+            let fp = rp.liquidity_corrected_ten_year_breakeven
+                + 2.0 * rp.ten_year_expected_inflation
+                + rp.ten_year_inflation_risk_premium
+                + rp.ten_year_real_term_premium
+                + rp.corrected_breakeven_curve[0];
+            let fm = rm.liquidity_corrected_ten_year_breakeven
+                + 2.0 * rm.ten_year_expected_inflation
+                + rm.ten_year_inflation_risk_premium
+                + rm.ten_year_real_term_premium
+                + rm.corrected_breakeven_curve[0];
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}

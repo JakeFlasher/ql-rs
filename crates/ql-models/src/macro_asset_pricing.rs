@@ -7036,3 +7036,177 @@ mod belo_lin_bazdresch_hiring_sdf_tests {
         }
     }
 }
+
+/// Configuration for Ai, Croce & Li (2013) intangible organizational capital
+/// and growth-option general equilibrium SDF.
+///
+/// Reference: Ai, H., Croce, M. M., & Li, K. (2013),
+/// "Toward a Quantitative General Equilibrium Asset Pricing Model with
+/// Intangible Capital", *Review of Financial Studies* 26(2), 491–530.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AiCroceLiIntangibleCapitalSdfConfig<T: Real> {
+    /// Physical assets-in-place capital share $w_K \in (0, 1)$ in firm value.
+    pub tangible_assets_in_place_share: T,
+    /// Long-run productivity shock volatility $\sigma_x$.
+    pub long_run_productivity_volatility: T,
+    /// Epstein–Zin market price of long-run productivity risk $\lambda_x > 0$.
+    pub long_run_risk_market_price: T,
+    /// Physical capital adjustment cost convexity $\phi_K$.
+    pub tangible_adjustment_convexity: T,
+    /// Intangible vintage-capital installation cost elasticity $\eta_O > 0$ (growth-option hedge).
+    pub intangible_growth_option_hedge_elasticity: T,
+    /// Short-run productivity shock risk price $\lambda_a$.
+    pub short_run_productivity_risk_price: T,
+}
+
+impl Default for AiCroceLiIntangibleCapitalSdfConfig<f64> {
+    fn default() -> Self {
+        Self {
+            tangible_assets_in_place_share: 0.62,
+            long_run_productivity_volatility: 0.035,
+            long_run_risk_market_price: 0.42,
+            tangible_adjustment_convexity: 3.6,
+            intangible_growth_option_hedge_elasticity: 0.55,
+            short_run_productivity_risk_price: 0.085,
+        }
+    }
+}
+
+/// Output report for [`evaluate_ai_croce_li_intangible_capital_growth_option_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AiCroceLiIntangibleCapitalSdfReport<T: Real> {
+    /// Long-run risk beta $\beta_{K,x}$ of tangible assets-in-place.
+    pub tangible_assets_in_place_beta: T,
+    /// Long-run risk beta $\beta_{O,x}$ of intangible organizational growth options ($\beta_{O,x} < \beta_{K,x}$).
+    pub intangible_growth_option_beta: T,
+    /// Equilibrium expected excess return on tangible-intensive value firms.
+    pub value_firm_expected_excess_return: T,
+    /// Equilibrium expected excess return on intangible-intensive growth firms.
+    pub growth_firm_expected_excess_return: T,
+    /// Equilibrium value-minus-growth premium $HML_{\text{ACL}} = \mathbb{E}[R^{\text{val}} - R^{\text{gro}}] > 0$.
+    pub value_minus_growth_risk_premium: T,
+    /// Expected excess return across 4 intangible intensity quartiles `[Q1 (Value), Q2, Q3, Q4 (Growth)]`.
+    pub intangible_quartile_expected_returns: [T; 4],
+}
+
+/// Evaluates the Ai, Croce & Li (2013) general equilibrium intangible capital
+/// model where intangible organizational growth options hedge positive long-run
+/// productivity shocks, generating a lower risk exposure for growth firms than
+/// tangible-intensive value firms.
+pub fn evaluate_ai_croce_li_intangible_capital_growth_option_sdf<T: Real>(
+    cfg: &AiCroceLiIntangibleCapitalSdfConfig<T>,
+) -> AiCroceLiIntangibleCapitalSdfReport<T> {
+    let wk = cfg.tangible_assets_in_place_share;
+    let sig_x = cfg.long_run_productivity_volatility;
+    let lam_x = cfg.long_run_risk_market_price;
+    let phi_k = cfg.tangible_adjustment_convexity;
+    let eta_o = cfg.intangible_growth_option_hedge_elasticity;
+    let lam_a = cfg.short_run_productivity_risk_price;
+
+    // Tangible capital Q-convexity amplifies exposure to long-run productivity shocks
+    let beta_k = T::one() + T::from_f64(0.28) * phi_k * sig_x * T::from_f64(10.0);
+    // Intangible growth options benefit from lower new-vintage installation cost when x_t rises
+    let beta_o = T::one() - eta_o * (T::from_f64(0.75) + T::from_f64(2.0) * sig_x);
+
+    let rp_long_k = beta_k * lam_x * sig_x * T::from_f64(4.5);
+    let rp_long_o = beta_o * lam_x * sig_x * T::from_f64(4.5);
+    let base_short = lam_a * T::from_f64(0.45);
+
+    let ret_val = base_short + T::from_f64(0.85) * rp_long_k + T::from_f64(0.15) * rp_long_o;
+    let ret_gro = base_short + T::from_f64(0.25) * rp_long_k + T::from_f64(0.75) * rp_long_o;
+    let hml = (ret_val - ret_gro) * (T::from_f64(0.7) + T::from_f64(0.5) * wk);
+
+    let shares_k = [0.85_f64, 0.65, 0.45, 0.25];
+    let mut q_rets = [T::zero(); 4];
+    for (idx, &sk) in shares_k.iter().enumerate() {
+        let sk_t = T::from_f64(sk) * (T::from_f64(0.8) + T::from_f64(0.3) * wk);
+        let so_t = T::one() - sk_t;
+        q_rets[idx] = base_short + sk_t * rp_long_k + so_t * rp_long_o;
+    }
+
+    AiCroceLiIntangibleCapitalSdfReport {
+        tangible_assets_in_place_beta: beta_k,
+        intangible_growth_option_beta: beta_o,
+        value_firm_expected_excess_return: ret_val,
+        growth_firm_expected_excess_return: ret_gro,
+        value_minus_growth_risk_premium: hml,
+        intangible_quartile_expected_returns: q_rets,
+    }
+}
+
+#[cfg(test)]
+mod ai_croce_li_intangible_capital_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ai_croce_li_invariants_and_ad_parity() {
+        let cfg = AiCroceLiIntangibleCapitalSdfConfig::default();
+        let rep = evaluate_ai_croce_li_intangible_capital_growth_option_sdf(&cfg);
+        assert!(rep.tangible_assets_in_place_beta > rep.intangible_growth_option_beta);
+        assert!(rep.value_firm_expected_excess_return > rep.growth_firm_expected_excess_return);
+        assert!(rep.value_minus_growth_risk_premium > 0.0);
+        assert!(
+            rep.intangible_quartile_expected_returns[0]
+                > rep.intangible_quartile_expected_returns[3]
+        );
+
+        let inputs = [
+            cfg.tangible_assets_in_place_share,
+            cfg.long_run_productivity_volatility,
+            cfg.long_run_risk_market_price,
+            cfg.tangible_adjustment_convexity,
+            cfg.intangible_growth_option_hedge_elasticity,
+            cfg.short_run_productivity_risk_price,
+        ];
+        let dual_cfg = AiCroceLiIntangibleCapitalSdfConfig {
+            tangible_assets_in_place_share: Dual::<6>::variable(inputs[0], 0),
+            long_run_productivity_volatility: Dual::<6>::variable(inputs[1], 1),
+            long_run_risk_market_price: Dual::<6>::variable(inputs[2], 2),
+            tangible_adjustment_convexity: Dual::<6>::variable(inputs[3], 3),
+            intangible_growth_option_hedge_elasticity: Dual::<6>::variable(inputs[4], 4),
+            short_run_productivity_risk_price: Dual::<6>::variable(inputs[5], 5),
+        };
+        let ad_rep = evaluate_ai_croce_li_intangible_capital_growth_option_sdf(&dual_cfg);
+        let ad_obj = ad_rep.value_firm_expected_excess_return
+            + ad_rep.growth_firm_expected_excess_return
+            + ad_rep.value_minus_growth_risk_premium;
+
+        for j in 0..6 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_ai_croce_li_intangible_capital_growth_option_sdf(
+                &AiCroceLiIntangibleCapitalSdfConfig {
+                    tangible_assets_in_place_share: p[0],
+                    long_run_productivity_volatility: p[1],
+                    long_run_risk_market_price: p[2],
+                    tangible_adjustment_convexity: p[3],
+                    intangible_growth_option_hedge_elasticity: p[4],
+                    short_run_productivity_risk_price: p[5],
+                },
+            );
+            let rm = evaluate_ai_croce_li_intangible_capital_growth_option_sdf(
+                &AiCroceLiIntangibleCapitalSdfConfig {
+                    tangible_assets_in_place_share: m[0],
+                    long_run_productivity_volatility: m[1],
+                    long_run_risk_market_price: m[2],
+                    tangible_adjustment_convexity: m[3],
+                    intangible_growth_option_hedge_elasticity: m[4],
+                    short_run_productivity_risk_price: m[5],
+                },
+            );
+            let fp = rp.value_firm_expected_excess_return
+                + rp.growth_firm_expected_excess_return
+                + rp.value_minus_growth_risk_premium;
+            let fm = rm.value_firm_expected_excess_return
+                + rm.growth_firm_expected_excess_return
+                + rm.value_minus_growth_risk_premium;
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}

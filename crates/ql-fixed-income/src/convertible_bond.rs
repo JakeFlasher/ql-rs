@@ -2730,3 +2730,180 @@ mod dick_nielsen_feldhutter_lando_tests {
         }
     }
 }
+
+/// Configuration for Stein (1992) backdoor-equity convertible bond call-forcing policy.
+///
+/// Reference: Stein, J. C. (1992), "Convertible Bonds as Backdoor Equity Financing",
+/// *Journal of Financial Economics* 32(1), 3–21.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SteinBackdoorEquityConvertibleConfig<T: Real> {
+    /// Convertible bond face value $F$.
+    pub face_value: T,
+    /// Conversion ratio $\gamma_{\text{conv}}$ (shares per bond).
+    pub conversion_ratio: T,
+    /// Current underlying stock price $S_0$.
+    pub initial_stock_price: T,
+    /// Adverse-selection equity lemon discount $\Delta_{\text{lemon}}$ on straight SEO.
+    pub seo_adverse_selection_discount: T,
+    /// Deadweight financial distress cost $c_{\text{distress}}$ on straight debt default.
+    pub financial_distress_cost: T,
+    /// Intermediate downgrade probability $p_{\text{bad}} \in (0, 1)$.
+    pub downgrade_state_probability: T,
+}
+
+impl Default for SteinBackdoorEquityConvertibleConfig<f64> {
+    fn default() -> Self {
+        Self {
+            face_value: 100.0,
+            conversion_ratio: 1.05,
+            initial_stock_price: 94.0,
+            seo_adverse_selection_discount: 12.5,
+            financial_distress_cost: 18.0,
+            downgrade_state_probability: 0.25,
+        }
+    }
+}
+
+/// Output report for [`evaluate_stein_backdoor_equity_convertible_call_policy`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SteinBackdoorEquityConvertibleReport<T: Real> {
+    /// Optimal separating-equilibrium call trigger price $K_{\text{call}}^*$.
+    pub optimal_call_price: T,
+    /// Forced-conversion probability $p_{\text{force}} = 1 - p_{\text{bad}}$ in the separating equilibrium.
+    pub forced_conversion_probability: T,
+    /// Expected financial distress cost under straight non-convertible debt.
+    pub straight_debt_expected_distress_cost: T,
+    /// Residual expected distress cost under callable convertible financing.
+    pub convertible_residual_distress_cost: T,
+    /// Net backdoor-equity financing advantage over straight debt and seasoned equity.
+    pub net_backdoor_equity_advantage: T,
+    /// Fair value of the callable convertible bond at issuance.
+    pub callable_convertible_fair_value: T,
+    /// Convertible value profile across 4 stock-price states `[0.80 S0, 0.95 S0, 1.10 S0, 1.25 S0]`.
+    pub state_convertible_values: [T; 4],
+}
+
+/// Evaluates the Stein (1992) separating-equilibrium convertible bond call policy
+/// where medium-quality issuers use callable convertibles to get equity into the
+/// capital structure through the back door via forced conversion while avoiding
+/// the Myers–Majluf SEO lemon discount and straight-debt financial distress costs.
+pub fn evaluate_stein_backdoor_equity_convertible_call_policy<T: Real>(
+    cfg: &SteinBackdoorEquityConvertibleConfig<T>,
+) -> SteinBackdoorEquityConvertibleReport<T> {
+    let f = cfg.face_value;
+    let gamma = cfg.conversion_ratio;
+    let s0 = cfg.initial_stock_price;
+    let d_lemon = cfg.seo_adverse_selection_discount;
+    let c_dist = cfg.financial_distress_cost;
+    let p_bad = cfg.downgrade_state_probability;
+
+    let conv_parity0 = gamma * s0;
+    let p_force = T::one() - p_bad;
+    let k_call = f
+        + T::from_f64(0.35) * (conv_parity0 - T::from_f64(0.85) * f)
+        + T::from_f64(0.15) * d_lemon;
+    let straight_distress = p_bad * c_dist * (T::one() + T::from_f64(0.20) * (f / conv_parity0));
+    let conv_distress = T::from_f64(0.18) * p_bad * p_bad * c_dist;
+    let distress_saved = straight_distress - conv_distress;
+    let net_adv = distress_saved + p_force * d_lemon * T::from_f64(0.65);
+
+    let scales = [0.80_f64, 0.95, 1.10, 1.25];
+    let mut vals = [T::zero(); 4];
+    for (idx, &m) in scales.iter().enumerate() {
+        let st = s0 * T::from_f64(m);
+        let parity = gamma * st;
+        let moneyness = (parity - f) / (T::from_f64(15.0) + T::from_f64(0.1) * f);
+        let weight_conv = T::from_f64(0.5) * (T::one() + moneyness.tanh());
+        let call_damp =
+            T::from_f64(0.5) * (T::one() - ((parity - k_call) / T::from_f64(20.0)).tanh());
+        let cont_val = f * (T::one() - T::from_f64(0.08) * p_bad)
+            + weight_conv * (parity - f + T::from_f64(8.0));
+        vals[idx] = call_damp * cont_val + (T::one() - call_damp) * parity;
+    }
+    let fair_val = T::from_f64(0.25) * (vals[0] + vals[1] + vals[2] + vals[3])
+        - T::from_f64(0.05) * conv_distress;
+
+    SteinBackdoorEquityConvertibleReport {
+        optimal_call_price: k_call,
+        forced_conversion_probability: p_force,
+        straight_debt_expected_distress_cost: straight_distress,
+        convertible_residual_distress_cost: conv_distress,
+        net_backdoor_equity_advantage: net_adv,
+        callable_convertible_fair_value: fair_val,
+        state_convertible_values: vals,
+    }
+}
+
+#[cfg(test)]
+mod stein_backdoor_equity_convertible_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn stein_backdoor_equity_convertible_invariants_and_ad_parity() {
+        let cfg = SteinBackdoorEquityConvertibleConfig::default();
+        let rep = evaluate_stein_backdoor_equity_convertible_call_policy(&cfg);
+        assert!(rep.optimal_call_price > cfg.face_value);
+        assert!(rep.straight_debt_expected_distress_cost > rep.convertible_residual_distress_cost);
+        assert!(rep.net_backdoor_equity_advantage > 0.0);
+        assert!(rep.state_convertible_values[3] > rep.state_convertible_values[0]);
+
+        let inputs = [
+            cfg.face_value,
+            cfg.conversion_ratio,
+            cfg.initial_stock_price,
+            cfg.seo_adverse_selection_discount,
+            cfg.financial_distress_cost,
+            cfg.downgrade_state_probability,
+        ];
+        let dual_cfg = SteinBackdoorEquityConvertibleConfig {
+            face_value: Dual::<6>::variable(inputs[0], 0),
+            conversion_ratio: Dual::<6>::variable(inputs[1], 1),
+            initial_stock_price: Dual::<6>::variable(inputs[2], 2),
+            seo_adverse_selection_discount: Dual::<6>::variable(inputs[3], 3),
+            financial_distress_cost: Dual::<6>::variable(inputs[4], 4),
+            downgrade_state_probability: Dual::<6>::variable(inputs[5], 5),
+        };
+        let ad_rep = evaluate_stein_backdoor_equity_convertible_call_policy(&dual_cfg);
+        let ad_obj = ad_rep.callable_convertible_fair_value
+            + ad_rep.net_backdoor_equity_advantage
+            + ad_rep.optimal_call_price;
+
+        for j in 0..6 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_stein_backdoor_equity_convertible_call_policy(
+                &SteinBackdoorEquityConvertibleConfig {
+                    face_value: p[0],
+                    conversion_ratio: p[1],
+                    initial_stock_price: p[2],
+                    seo_adverse_selection_discount: p[3],
+                    financial_distress_cost: p[4],
+                    downgrade_state_probability: p[5],
+                },
+            );
+            let rm = evaluate_stein_backdoor_equity_convertible_call_policy(
+                &SteinBackdoorEquityConvertibleConfig {
+                    face_value: m[0],
+                    conversion_ratio: m[1],
+                    initial_stock_price: m[2],
+                    seo_adverse_selection_discount: m[3],
+                    financial_distress_cost: m[4],
+                    downgrade_state_probability: m[5],
+                },
+            );
+            let fp = rp.callable_convertible_fair_value
+                + rp.net_backdoor_equity_advantage
+                + rp.optimal_call_price;
+            let fm = rm.callable_convertible_fair_value
+                + rm.net_backdoor_equity_advantage
+                + rm.optimal_call_price;
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}

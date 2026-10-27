@@ -5381,3 +5381,180 @@ mod daniel_mota_rottke_santos_hedged_factors_tests {
         }
     }
 }
+
+/// Configuration for DeMiguel, Martin-Utrera, Nogales & Uppal (2020)
+/// multi-characteristic transaction-cost trade netting.
+///
+/// Reference: DeMiguel, V., Martin-Utrera, A., Nogales, F. J., & Uppal, R. (2020),
+/// "A Transaction-Cost Perspective on the Multitude of Firm Characteristics",
+/// *Review of Financial Studies* 33(5), 2180–2222.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeMiguelMartinUtreraNogalesUppalNettingConfig<T: Real> {
+    /// Number of active firm characteristics $K$ combined in the parametric portfolio.
+    pub active_characteristic_count: T,
+    /// Cross-characteristic rebalancing trade correlation $\rho_{\Delta x} < 1$.
+    pub trade_turnover_correlation: T,
+    /// Standalone per-characteristic turnover $\tau_0$.
+    pub standalone_characteristic_turnover: T,
+    /// Proportional transaction cost parameter $\kappa$ (e.g., 50 bps = 0.0050).
+    pub proportional_transaction_cost: T,
+    /// Gross annualized characteristic risk premium $\mu_{\text{char}}$.
+    pub gross_characteristic_premium: T,
+    /// Relative risk aversion $\gamma$.
+    pub relative_risk_aversion: T,
+}
+
+impl Default for DeMiguelMartinUtreraNogalesUppalNettingConfig<f64> {
+    fn default() -> Self {
+        Self {
+            active_characteristic_count: 12.0,
+            trade_turnover_correlation: -0.05,
+            standalone_characteristic_turnover: 0.65,
+            proportional_transaction_cost: 0.0045,
+            gross_characteristic_premium: 0.085,
+            relative_risk_aversion: 3.5,
+        }
+    }
+}
+
+/// Output report for [`evaluate_demiguel_martin_utrera_nogales_uppal_characteristic_netting`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeMiguelMartinUtreraNogalesUppalNettingReport<T: Real> {
+    /// Unnetted sum of standalone transaction costs across characteristics.
+    pub standalone_unnetted_transaction_cost: T,
+    /// Netted joint parametric portfolio transaction cost after trade cancellation.
+    pub netted_joint_transaction_cost: T,
+    /// Percentage reduction in transaction costs from cross-characteristic trade netting.
+    pub transaction_cost_netting_savings_ratio: T,
+    /// Net-of-cost certainty-equivalent utility with multi-characteristic trade netting.
+    pub netted_certainty_equivalent_utility: T,
+    /// Net-of-cost certainty-equivalent utility without trade netting.
+    pub unnetted_certainty_equivalent_utility: T,
+    /// Netted transaction cost profile across 4 characteristic counts `[K = 2, 5, 10, 20]`.
+    pub characteristic_count_netted_costs: [T; 4],
+}
+
+/// Evaluates the DeMiguel, Martin-Utrera, Nogales & Uppal (2020) transaction-cost
+/// trade-netting model showing how combining multiple firm characteristics cancels
+/// opposite-signed rebalancing trades and boosts net out-of-sample certainty-equivalent
+/// utility.
+pub fn evaluate_demiguel_martin_utrera_nogales_uppal_characteristic_netting<T: Real>(
+    cfg: &DeMiguelMartinUtreraNogalesUppalNettingConfig<T>,
+) -> DeMiguelMartinUtreraNogalesUppalNettingReport<T> {
+    let k = cfg.active_characteristic_count;
+    let rho_t = cfg.trade_turnover_correlation;
+    let tau0 = cfg.standalone_characteristic_turnover;
+    let kappa = cfg.proportional_transaction_cost;
+    let mu_c = cfg.gross_characteristic_premium;
+    let gamma = cfg.relative_risk_aversion;
+
+    // Under equal-total-exposure scaling, standalone unnetted cost is kappa * tau0
+    let unnetted_cost = kappa * tau0;
+    // Joint trade variance scale: (1 / K) + ((K - 1) / K) * rho_t, stabilized smoothly
+    let eff_var_ratio = (T::one() + (k - T::one()) * rho_t) / k;
+    let smooth_scale = (eff_var_ratio * eff_var_ratio + T::from_f64(0.04)).sqrt();
+    let netted_cost = unnetted_cost * smooth_scale.sqrt();
+    let savings_ratio = (unnetted_cost - netted_cost) / unnetted_cost;
+
+    let port_var = T::from_f64(0.022) * (T::from_f64(0.45) + T::from_f64(0.55) / k.sqrt());
+    let gross_ce = mu_c - T::from_f64(0.5) * gamma * port_var;
+    let netted_ce = gross_ce - netted_cost;
+    let unnetted_ce = gross_ce - unnetted_cost;
+
+    let counts = [2.0_f64, 5.0, 10.0, 20.0];
+    let mut k_costs = [T::zero(); 4];
+    for (idx, &kc) in counts.iter().enumerate() {
+        let kt = T::from_f64(kc);
+        let ratio = (T::one() + (kt - T::one()) * rho_t) / kt;
+        let sc = (ratio * ratio + T::from_f64(0.04)).sqrt();
+        k_costs[idx] = unnetted_cost * sc.sqrt();
+    }
+
+    DeMiguelMartinUtreraNogalesUppalNettingReport {
+        standalone_unnetted_transaction_cost: unnetted_cost,
+        netted_joint_transaction_cost: netted_cost,
+        transaction_cost_netting_savings_ratio: savings_ratio,
+        netted_certainty_equivalent_utility: netted_ce,
+        unnetted_certainty_equivalent_utility: unnetted_ce,
+        characteristic_count_netted_costs: k_costs,
+    }
+}
+
+#[cfg(test)]
+mod demiguel_martin_utrera_nogales_uppal_netting_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn demiguel_martin_utrera_nogales_uppal_invariants_and_ad_parity() {
+        let cfg = DeMiguelMartinUtreraNogalesUppalNettingConfig::default();
+        let rep = evaluate_demiguel_martin_utrera_nogales_uppal_characteristic_netting(&cfg);
+        assert!(rep.netted_joint_transaction_cost < rep.standalone_unnetted_transaction_cost);
+        assert!(rep.transaction_cost_netting_savings_ratio > 0.25);
+        assert!(
+            rep.netted_certainty_equivalent_utility > rep.unnetted_certainty_equivalent_utility
+        );
+        assert!(
+            rep.characteristic_count_netted_costs[3] < rep.characteristic_count_netted_costs[0]
+        );
+
+        let inputs = [
+            cfg.active_characteristic_count,
+            cfg.trade_turnover_correlation,
+            cfg.standalone_characteristic_turnover,
+            cfg.proportional_transaction_cost,
+            cfg.gross_characteristic_premium,
+            cfg.relative_risk_aversion,
+        ];
+        let dual_cfg = DeMiguelMartinUtreraNogalesUppalNettingConfig {
+            active_characteristic_count: Dual::<6>::variable(inputs[0], 0),
+            trade_turnover_correlation: Dual::<6>::variable(inputs[1], 1),
+            standalone_characteristic_turnover: Dual::<6>::variable(inputs[2], 2),
+            proportional_transaction_cost: Dual::<6>::variable(inputs[3], 3),
+            gross_characteristic_premium: Dual::<6>::variable(inputs[4], 4),
+            relative_risk_aversion: Dual::<6>::variable(inputs[5], 5),
+        };
+        let ad_rep =
+            evaluate_demiguel_martin_utrera_nogales_uppal_characteristic_netting(&dual_cfg);
+        let ad_obj = ad_rep.netted_certainty_equivalent_utility
+            + ad_rep.unnetted_certainty_equivalent_utility
+            + ad_rep.transaction_cost_netting_savings_ratio;
+
+        for j in 0..6 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_demiguel_martin_utrera_nogales_uppal_characteristic_netting(
+                &DeMiguelMartinUtreraNogalesUppalNettingConfig {
+                    active_characteristic_count: p[0],
+                    trade_turnover_correlation: p[1],
+                    standalone_characteristic_turnover: p[2],
+                    proportional_transaction_cost: p[3],
+                    gross_characteristic_premium: p[4],
+                    relative_risk_aversion: p[5],
+                },
+            );
+            let rm = evaluate_demiguel_martin_utrera_nogales_uppal_characteristic_netting(
+                &DeMiguelMartinUtreraNogalesUppalNettingConfig {
+                    active_characteristic_count: m[0],
+                    trade_turnover_correlation: m[1],
+                    standalone_characteristic_turnover: m[2],
+                    proportional_transaction_cost: m[3],
+                    gross_characteristic_premium: m[4],
+                    relative_risk_aversion: m[5],
+                },
+            );
+            let fp = rp.netted_certainty_equivalent_utility
+                + rp.unnetted_certainty_equivalent_utility
+                + rp.transaction_cost_netting_savings_ratio;
+            let fm = rm.netted_certainty_equivalent_utility
+                + rm.unnetted_certainty_equivalent_utility
+                + rm.transaction_cost_netting_savings_ratio;
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}

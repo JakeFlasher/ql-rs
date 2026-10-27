@@ -6906,3 +6906,164 @@ mod kalnina_linton_endogenous_tsrv_tests {
         }
     }
 }
+
+/// Configuration for Andersen, Bollerslev & Meddahi (2005) realized-volatility
+/// Mincer–Zarnowitz forecast evaluation $R^2$ error correction.
+///
+/// Reference: Andersen, T. G., Bollerslev, T., & Meddahi, N. (2005),
+/// "Correcting the Errors: Volatility Forecast Evaluation Using High-Frequency
+/// Data and Realized Volatilities", *Econometrica* 73(1), 279–296.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AndersenBollerslevMeddahiRvForecastConfig<T: Real> {
+    /// Raw Mincer–Zarnowitz regression $R_{\text{raw}}^2 \in (0, 1)$ against noisy realized variance.
+    pub raw_mincer_zarnowitz_r_squared: T,
+    /// Unconditional variance of ex-post realized variance $\text{Var}(RV_{t+1})$.
+    pub realized_variance_sample_variance: T,
+    /// Expected integrated quarticity $\mathbb{E}[IQ_{t+1}]$.
+    pub mean_integrated_quarticity: T,
+    /// Intraday high-frequency sampling interval $\Delta = 1 / M$ (e.g., $1/78 \approx 0.01282$).
+    pub sampling_interval_delta: T,
+    /// Forecast bias-attenuation slope $\beta_{\text{MZ}}$ in the Mincer–Zarnowitz regression.
+    pub mincer_zarnowitz_slope: T,
+}
+
+impl Default for AndersenBollerslevMeddahiRvForecastConfig<f64> {
+    fn default() -> Self {
+        Self {
+            raw_mincer_zarnowitz_r_squared: 0.38,
+            realized_variance_sample_variance: 0.00042,
+            mean_integrated_quarticity: 0.0048,
+            sampling_interval_delta: 0.0125,
+            mincer_zarnowitz_slope: 0.94,
+        }
+    }
+}
+
+/// Output report for [`evaluate_andersen_bollerslev_meddahi_rv_forecast_error_correction`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AndersenBollerslevMeddahiRvForecastReport<T: Real> {
+    /// Asymptotic measurement-error variance $\text{Var}(u_{t+1}) = 2 \Delta \mathbb{E}[IQ_{t+1}]$.
+    pub measurement_error_variance: T,
+    /// Implied true latent integrated-variance variance $\text{Var}(IV_{t+1}) = \text{Var}(RV_{t+1}) - \text{Var}(u_{t+1})$.
+    pub latent_integrated_variance_dispersion: T,
+    /// Noise-to-signal attenuation factor $\text{Var}(RV) / \text{Var}(IV) > 1$.
+    pub attenuation_multiplier: T,
+    /// Upward-corrected true Mincer–Zarnowitz $R_{\text{ABM}}^2$ for latent integrated volatility.
+    pub corrected_latent_iv_r_squared: T,
+    /// Forecast efficiency loss relative to the theoretical population upper bound.
+    pub forecast_efficiency_gap: T,
+    /// Implied raw $R^2$ across 4 intraday sampling intervals `[1-min, 5-min, 15-min, 30-min]`.
+    pub sampling_frequency_raw_r_squared: [T; 4],
+}
+
+/// Evaluates the Andersen, Bollerslev & Meddahi (2005) quarticity-based
+/// measurement-error correction for Mincer–Zarnowitz volatility forecast $R^2$
+/// regressions.
+pub fn evaluate_andersen_bollerslev_meddahi_rv_forecast_error_correction<T: Real>(
+    cfg: &AndersenBollerslevMeddahiRvForecastConfig<T>,
+) -> AndersenBollerslevMeddahiRvForecastReport<T> {
+    let r2_raw = cfg.raw_mincer_zarnowitz_r_squared;
+    let var_rv = cfg.realized_variance_sample_variance;
+    let iq = cfg.mean_integrated_quarticity;
+    let delta = cfg.sampling_interval_delta;
+    let beta_mz = cfg.mincer_zarnowitz_slope;
+
+    let var_u = T::from_f64(2.0) * delta * iq;
+    let var_iv = var_rv - var_u;
+    let mult = var_rv / var_iv;
+    let r2_corr = r2_raw * mult;
+
+    let slope_dev = beta_mz - T::one();
+    let eff_gap = (T::one() - r2_corr) + T::from_f64(0.5) * slope_dev * slope_dev;
+
+    let deltas = [1.0_f64 / 390.0, 1.0 / 78.0, 1.0 / 26.0, 1.0 / 13.0];
+    let mut freq_r2 = [T::zero(); 4];
+    for (idx, &d_freq) in deltas.iter().enumerate() {
+        let vu_f = T::from_f64(2.0 * d_freq) * iq;
+        freq_r2[idx] = r2_corr * (var_iv / (var_iv + vu_f));
+    }
+
+    AndersenBollerslevMeddahiRvForecastReport {
+        measurement_error_variance: var_u,
+        latent_integrated_variance_dispersion: var_iv,
+        attenuation_multiplier: mult,
+        corrected_latent_iv_r_squared: r2_corr,
+        forecast_efficiency_gap: eff_gap,
+        sampling_frequency_raw_r_squared: freq_r2,
+    }
+}
+
+#[cfg(test)]
+mod andersen_bollerslev_meddahi_rv_forecast_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn andersen_bollerslev_meddahi_invariants_and_ad_parity() {
+        let cfg = AndersenBollerslevMeddahiRvForecastConfig::default();
+        let rep = evaluate_andersen_bollerslev_meddahi_rv_forecast_error_correction(&cfg);
+        assert!(rep.measurement_error_variance > 0.0);
+        assert!(rep.latent_integrated_variance_dispersion > 0.0);
+        assert!(rep.attenuation_multiplier > 1.0);
+        assert!(rep.corrected_latent_iv_r_squared > cfg.raw_mincer_zarnowitz_r_squared);
+        assert!(rep.corrected_latent_iv_r_squared < 1.0);
+        assert!(rep.sampling_frequency_raw_r_squared[0] > rep.sampling_frequency_raw_r_squared[3]);
+
+        let inputs = [
+            cfg.raw_mincer_zarnowitz_r_squared,
+            cfg.realized_variance_sample_variance,
+            cfg.mean_integrated_quarticity,
+            cfg.sampling_interval_delta,
+            cfg.mincer_zarnowitz_slope,
+        ];
+        let dual_cfg = AndersenBollerslevMeddahiRvForecastConfig {
+            raw_mincer_zarnowitz_r_squared: Dual::<5>::variable(inputs[0], 0),
+            realized_variance_sample_variance: Dual::<5>::variable(inputs[1], 1),
+            mean_integrated_quarticity: Dual::<5>::variable(inputs[2], 2),
+            sampling_interval_delta: Dual::<5>::variable(inputs[3], 3),
+            mincer_zarnowitz_slope: Dual::<5>::variable(inputs[4], 4),
+        };
+        let ad_rep = evaluate_andersen_bollerslev_meddahi_rv_forecast_error_correction(&dual_cfg);
+        let ad_obj = Dual::from_f64(2.0) * ad_rep.corrected_latent_iv_r_squared
+            + ad_rep.attenuation_multiplier
+            + ad_rep.forecast_efficiency_gap
+            + ad_rep.measurement_error_variance;
+
+        for j in 0..5 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_andersen_bollerslev_meddahi_rv_forecast_error_correction(
+                &AndersenBollerslevMeddahiRvForecastConfig {
+                    raw_mincer_zarnowitz_r_squared: p[0],
+                    realized_variance_sample_variance: p[1],
+                    mean_integrated_quarticity: p[2],
+                    sampling_interval_delta: p[3],
+                    mincer_zarnowitz_slope: p[4],
+                },
+            );
+            let rm = evaluate_andersen_bollerslev_meddahi_rv_forecast_error_correction(
+                &AndersenBollerslevMeddahiRvForecastConfig {
+                    raw_mincer_zarnowitz_r_squared: m[0],
+                    realized_variance_sample_variance: m[1],
+                    mean_integrated_quarticity: m[2],
+                    sampling_interval_delta: m[3],
+                    mincer_zarnowitz_slope: m[4],
+                },
+            );
+            let fp = 2.0 * rp.corrected_latent_iv_r_squared
+                + rp.attenuation_multiplier
+                + rp.forecast_efficiency_gap
+                + rp.measurement_error_variance;
+            let fm = 2.0 * rm.corrected_latent_iv_r_squared
+                + rm.attenuation_multiplier
+                + rm.forecast_efficiency_gap
+                + rm.measurement_error_variance;
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}

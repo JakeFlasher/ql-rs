@@ -3458,3 +3458,172 @@ mod hirshleifer_residual_risk_futures_tests {
         }
     }
 }
+
+/// Configuration for Ready (2018) structural oil demand vs. supply shock
+/// futures curve decomposition.
+///
+/// Reference: Ready, R. C. (2018), "Oil Prices and the Stock Market",
+/// *Review of Financial Studies* 31(4), 1425–1467.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReadyOilDemandSupplyFuturesConfig<T: Real> {
+    /// Total 1-month oil futures log return innovation $\Delta p_t^{\text{oil}}$.
+    pub total_oil_futures_innovation: T,
+    /// Global oil-producer equity index return innovation $R_t^{\text{prod}}$.
+    pub oil_producer_equity_return: T,
+    /// ARMA-filtered implied volatility index innovation $\Delta \text{VIX}_t$.
+    pub vix_discount_rate_innovation: T,
+    /// Demand-shock loading $\beta_{d,\text{prod}}$ on oil-producer equity returns.
+    pub demand_producer_loading: T,
+    /// VIX uncertainty loading $\beta_{v,\text{vix}}$ on oil futures returns.
+    pub vix_uncertainty_loading: T,
+}
+
+impl Default for ReadyOilDemandSupplyFuturesConfig<f64> {
+    fn default() -> Self {
+        Self {
+            total_oil_futures_innovation: 0.045,
+            oil_producer_equity_return: 0.038,
+            vix_discount_rate_innovation: -0.015,
+            demand_producer_loading: 0.82,
+            vix_uncertainty_loading: -0.45,
+        }
+    }
+}
+
+/// Output report for [`evaluate_ready_oil_demand_supply_futures_decomposition`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReadyOilDemandSupplyFuturesReport<T: Real> {
+    /// Structural global aggregate demand shock $d_t$.
+    pub structural_demand_shock: T,
+    /// Structural VIX discount-rate / risk-aversion shock $v_t$.
+    pub structural_vix_shock: T,
+    /// Residual physical oil supply shock $s_t = \Delta p_t^{\text{oil}} - d_t - v_t$.
+    pub structural_supply_shock: T,
+    /// Predicted broad stock market return response to the decomposed oil price innovation.
+    pub predicted_stock_market_response: T,
+    /// Demand-vs-supply equity beta wedge $\beta_{\text{mkt},d} - \beta_{\text{mkt},s} > 0$.
+    pub demand_minus_supply_equity_beta_wedge: T,
+    /// Oil futures term-structure shock response across 4 tenors `[1M, 6M, 12M, 24M]`.
+    pub futures_curve_shock_response: [T; 4],
+}
+
+/// Evaluates the Ready (2018) orthogonal structural decomposition of crude oil
+/// futures price changes into global demand shocks, VIX risk-aversion shocks,
+/// and physical oil supply shocks.
+pub fn evaluate_ready_oil_demand_supply_futures_decomposition<T: Real>(
+    cfg: &ReadyOilDemandSupplyFuturesConfig<T>,
+) -> ReadyOilDemandSupplyFuturesReport<T> {
+    let dp_oil = cfg.total_oil_futures_innovation;
+    let r_prod = cfg.oil_producer_equity_return;
+    let dvix = cfg.vix_discount_rate_innovation;
+    let b_prod = cfg.demand_producer_loading;
+    let b_vix = cfg.vix_uncertainty_loading;
+
+    // Orthogonalized demand shock purged of VIX innovation
+    let orth_prod = r_prod - T::from_f64(-0.60) * dvix;
+    let d_shock = b_prod * orth_prod;
+    let v_shock = b_vix * dvix;
+    let s_shock = dp_oil - d_shock - v_shock;
+
+    // Demand shocks increase broad stock market returns, whereas adverse supply price hikes reduce them
+    let beta_mkt_d = T::from_f64(0.52) + T::from_f64(0.10) * b_prod;
+    let beta_mkt_s = T::from_f64(-0.28) + T::from_f64(0.05) * b_vix;
+    let mkt_resp = beta_mkt_d * d_shock + beta_mkt_s * s_shock - T::from_f64(0.40) * dvix;
+    let beta_wedge = beta_mkt_d - beta_mkt_s;
+
+    let tenors = [1.0_f64 / 12.0, 0.5, 1.0, 2.0];
+    let mut curve = [T::zero(); 4];
+    for (idx, &tau) in tenors.iter().enumerate() {
+        let t = T::from_f64(tau);
+        // Demand shocks are more persistent across the back of the futures curve than transitory supply shocks
+        let d_persist = (-T::from_f64(0.22) * t).exp();
+        let s_persist = (-T::from_f64(0.85) * t).exp();
+        let v_persist = (-T::from_f64(0.50) * t).exp();
+        curve[idx] = d_shock * d_persist + s_shock * s_persist + v_shock * v_persist;
+    }
+
+    ReadyOilDemandSupplyFuturesReport {
+        structural_demand_shock: d_shock,
+        structural_vix_shock: v_shock,
+        structural_supply_shock: s_shock,
+        predicted_stock_market_response: mkt_resp,
+        demand_minus_supply_equity_beta_wedge: beta_wedge,
+        futures_curve_shock_response: curve,
+    }
+}
+
+#[cfg(test)]
+mod ready_oil_demand_supply_futures_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ready_oil_demand_supply_invariants_and_ad_parity() {
+        let cfg = ReadyOilDemandSupplyFuturesConfig::default();
+        let rep = evaluate_ready_oil_demand_supply_futures_decomposition(&cfg);
+        let recon =
+            rep.structural_demand_shock + rep.structural_vix_shock + rep.structural_supply_shock;
+        assert!((recon - cfg.total_oil_futures_innovation).abs() < 1e-12);
+        assert!(rep.structural_demand_shock > 0.0);
+        assert!(rep.demand_minus_supply_equity_beta_wedge > 0.5);
+        assert!(
+            rep.futures_curve_shock_response
+                .iter()
+                .all(|v| v.is_finite())
+        );
+
+        let inputs = [
+            cfg.total_oil_futures_innovation,
+            cfg.oil_producer_equity_return,
+            cfg.vix_discount_rate_innovation,
+            cfg.demand_producer_loading,
+            cfg.vix_uncertainty_loading,
+        ];
+        let dual_cfg = ReadyOilDemandSupplyFuturesConfig {
+            total_oil_futures_innovation: Dual::<5>::variable(inputs[0], 0),
+            oil_producer_equity_return: Dual::<5>::variable(inputs[1], 1),
+            vix_discount_rate_innovation: Dual::<5>::variable(inputs[2], 2),
+            demand_producer_loading: Dual::<5>::variable(inputs[3], 3),
+            vix_uncertainty_loading: Dual::<5>::variable(inputs[4], 4),
+        };
+        let ad_rep = evaluate_ready_oil_demand_supply_futures_decomposition(&dual_cfg);
+        let ad_obj = ad_rep.predicted_stock_market_response
+            + ad_rep.demand_minus_supply_equity_beta_wedge
+            + ad_rep.futures_curve_shock_response[2];
+
+        for j in 0..5 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_ready_oil_demand_supply_futures_decomposition(
+                &ReadyOilDemandSupplyFuturesConfig {
+                    total_oil_futures_innovation: p[0],
+                    oil_producer_equity_return: p[1],
+                    vix_discount_rate_innovation: p[2],
+                    demand_producer_loading: p[3],
+                    vix_uncertainty_loading: p[4],
+                },
+            );
+            let rm = evaluate_ready_oil_demand_supply_futures_decomposition(
+                &ReadyOilDemandSupplyFuturesConfig {
+                    total_oil_futures_innovation: m[0],
+                    oil_producer_equity_return: m[1],
+                    vix_discount_rate_innovation: m[2],
+                    demand_producer_loading: m[3],
+                    vix_uncertainty_loading: m[4],
+                },
+            );
+            let fp = rp.predicted_stock_market_response
+                + rp.demand_minus_supply_equity_beta_wedge
+                + rp.futures_curve_shock_response[2];
+            let fm = rm.predicted_stock_market_response
+                + rm.demand_minus_supply_equity_beta_wedge
+                + rm.futures_curve_shock_response[2];
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}

@@ -3531,6 +3531,7 @@ pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
         benchmark_ahn_dittmar_gallant_quadratic_term_structure_dunn_mcconnell_gnma_mbs_prepayment_feldhutter_schaefer_credit_spread_myth_carr_wu_short_maturity_smile_tail_brunnermeier_oehmke_maturity_rat_race_xva_carlson_khokher_titman_exhaustible_resource_bansal_dahlquist_state_dependent_uip_beaglehole_dybvig_zhou_extreme_bridge_barrier_liu_loewenstein_transaction_cost_no_trade_aumann_serrano_economic_riskiness_index_lee_mykland_nonparametric_jump_test_berk_green_naik_growth_options_sdf(scale),
         benchmark_bauer_hamilton_robust_bond_premia_lou_yan_zhang_treasury_auction_concession_giesecke_incomplete_info_cdo_todorov_jump_variance_risk_premium_johannes_sundaresan_collateral_swap_basis_hirshleifer_residual_risk_futures_engel_short_long_run_real_fx_puzzle_broadie_detemple_multi_asset_american_max_daniel_mota_rottke_santos_hedged_factors_brunnermeier_pedersen_predatory_trading_bollerslev_li_todorov_continuous_jump_beta_garleanu_kogan_panageas_displacement_sdf(scale),
         benchmark_crump_eusepi_moench_survey_term_structure_chernov_dunn_longstaff_macro_prepayment_mbs_benzoni_collin_dufresne_goldstein_helwege_fragile_beliefs_buraschi_jackwerth_option_smile_spanning_biais_heider_hoerova_margin_incentive_xva_kogan_livdan_yaron_investment_constraint_oil_jorda_taylor_feer_conditioned_fx_carry_gobet_killed_diffusion_barrier_bias_balduzzi_lynch_predictability_transaction_cost_foster_hart_operational_no_bankruptcy_riskiness_kalnina_linton_endogenous_diurnal_noise_tsrv_belo_lin_bazdresch_labor_hiring_sdf(scale),
+        benchmark_abrahams_adrian_crump_moench_yu_real_nominal_yield_stein_backdoor_equity_convertible_mortensen_correlated_affine_cdo_feunou_jahan_parvar_okou_downside_vrp_arora_gandhi_longstaff_dealer_cds_xva_ready_oil_demand_supply_futures_hassan_mano_multi_currency_forward_carry_windcliff_forsyth_vetzal_jump_cliquet_demiguel_martin_utrera_nogales_uppal_netting_foucault_hombert_rosu_news_speed_andersen_bollerslev_meddahi_rv_forecast_ai_croce_li_intangible_capital_sdf(scale),
     ]
 }
 
@@ -18700,6 +18701,203 @@ pub fn benchmark_crump_eusepi_moench_survey_term_structure_chernov_dunn_longstaf
     run_comparison(
         "95_crump_eusepi_moench_survey_term_structure_chernov_dunn_longstaff_macro_prepayment_mbs_benzoni_collin_dufresne_goldstein_helwege_fragile_beliefs_buraschi_jackwerth_option_smile_spanning_biais_heider_hoerova_margin_incentive_xva_kogan_livdan_yaron_investment_constraint_oil_jorda_taylor_feer_conditioned_fx_carry_gobet_killed_diffusion_barrier_bias_balduzzi_lynch_predictability_transaction_cost_foster_hart_operational_no_bankruptcy_riskiness_kalnina_linton_endogenous_diurnal_noise_tsrv_belo_lin_bazdresch_labor_hiring_sdf",
         "CEM-Survey-Term-Structure / CDL-Macro-Prepayment-MBS / BCDGH-Fragile-Beliefs-Credit / Buraschi-Jackwerth-Smile-Spanning / BHH-Margin-Incentive-XVA / KLY-Investment-Constraint-Oil / Jorda-Taylor-FEER-FX-Carry / Gobet-Killed-Diffusion-Barrier / Balduzzi-Lynch-Predictability-TC / Foster-Hart-Operational-Riskiness / Kalnina-Linton-Endogenous-TSRV / BLB-Labor-Hiring-Q-SDF AD",
+        cfg,
+        1e-3,
+        baseline,
+        sota,
+    )
+}
+
+/// Suite 96 workload evaluating all 12 domain models over generic `T: Real`.
+#[inline]
+pub fn suite96_workloads<T: Real>(x: [T; 4]) -> T {
+    let x0 = x[0];
+    let x1 = x[1];
+    let x2 = x[2];
+    let x3 = x[3];
+
+    let aacmy =
+        ql_curves::evaluate_abrahams_adrian_crump_moench_yu_real_nominal_yield_decomposition(
+            &ql_curves::AbrahamsAdrianCrumpMoenchYuRealNominalConfig {
+                ten_year_nominal_yield: T::from_f64(0.041) + T::from_f64(0.004) * x0,
+                ten_year_observed_tips_yield: T::from_f64(0.018) + T::from_f64(0.002) * x1,
+                tips_illiquidity_factor: T::from_f64(0.0042) + T::from_f64(0.0008) * x2,
+                long_run_inflation_anchor: T::from_f64(0.021) + T::from_f64(0.002) * x3,
+                cyclical_inflation_gap: T::from_f64(0.0035) + T::from_f64(0.0010) * x0,
+                inflation_risk_premium_loading: T::from_f64(0.0032) + T::from_f64(0.0006) * x1,
+            },
+        );
+
+    let stein = ql_fixed_income::evaluate_stein_backdoor_equity_convertible_call_policy(
+        &ql_fixed_income::SteinBackdoorEquityConvertibleConfig {
+            face_value: T::from_f64(100.0) + T::from_f64(2.0) * x0,
+            conversion_ratio: T::from_f64(1.04) + T::from_f64(0.04) * x1,
+            initial_stock_price: T::from_f64(93.0) + T::from_f64(3.0) * x2,
+            seo_adverse_selection_discount: T::from_f64(12.0) + T::from_f64(1.5) * x3,
+            financial_distress_cost: T::from_f64(17.5) + T::from_f64(2.0) * x0,
+            downgrade_state_probability: T::from_f64(0.24) + T::from_f64(0.03) * x1,
+        },
+    );
+
+    let mort = ql_credit::evaluate_mortensen_correlated_affine_intensity_cdo(
+        &ql_credit::MortensenCorrelatedAffineIntensityCdoConfig {
+            systemic_intensity_level: T::from_f64(0.011) + T::from_f64(0.002) * x0,
+            idiosyncratic_intensity_level: T::from_f64(0.0095) + T::from_f64(0.0015) * x1,
+            systemic_factor_loading: T::from_f64(0.82) + T::from_f64(0.06) * x2,
+            systemic_jump_arrival_rate: T::from_f64(0.24) + T::from_f64(0.04) * x3,
+            systemic_jump_mean_size: T::from_f64(0.019) + T::from_f64(0.003) * x0,
+            loss_given_default: T::from_f64(0.58) + T::from_f64(0.04) * x1,
+        },
+    );
+
+    let fjpo = ql_vol::evaluate_feunou_jahan_parvar_okou_downside_variance_risk_premium(
+        &ql_vol::FeunouJahanParvarOkouDownsideVrpConfig {
+            risk_neutral_downside_variance: T::from_f64(0.025) + T::from_f64(0.004) * x0,
+            risk_neutral_upside_variance: T::from_f64(0.011) + T::from_f64(0.002) * x1,
+            physical_expected_downside_semivariance: T::from_f64(0.013) + T::from_f64(0.002) * x2,
+            physical_expected_upside_semivariance: T::from_f64(0.0115) + T::from_f64(0.0015) * x3,
+            downside_vrp_return_loading: T::from_f64(2.75) + T::from_f64(0.30) * x0,
+        },
+    );
+
+    let agl = ql_xva::evaluate_arora_gandhi_longstaff_dealer_counterparty_cds_xva(
+        &ql_xva::AroraGandhiLongstaffDealerCdsXvaConfig {
+            reference_risk_free_cds_spread_bps: T::from_f64(160.0) + T::from_f64(15.0) * x0,
+            dealer_credit_spread_bps: T::from_f64(175.0) + T::from_f64(20.0) * x1,
+            csa_collateralization_fraction: T::from_f64(0.82) + T::from_f64(0.04) * x2,
+            dealer_reference_wwr_correlation: T::from_f64(0.28) + T::from_f64(0.05) * x3,
+            margin_period_of_risk_years: T::from_f64(0.038) + T::from_f64(0.006) * x0,
+        },
+    );
+
+    let rdy = ql_commodities::evaluate_ready_oil_demand_supply_futures_decomposition(
+        &ql_commodities::ReadyOilDemandSupplyFuturesConfig {
+            total_oil_futures_innovation: T::from_f64(0.042) + T::from_f64(0.008) * x0,
+            oil_producer_equity_return: T::from_f64(0.036) + T::from_f64(0.006) * x1,
+            vix_discount_rate_innovation: T::from_f64(-0.014) - T::from_f64(0.004) * x2,
+            demand_producer_loading: T::from_f64(0.80) + T::from_f64(0.05) * x3,
+            vix_uncertainty_loading: T::from_f64(-0.44) - T::from_f64(0.04) * x0,
+        },
+    );
+
+    let hm = ql_fx::evaluate_hassan_mano_multi_currency_forward_carry_decomposition(
+        &ql_fx::HassanManoMultiCurrencyForwardCarryConfig {
+            static_forward_premium_variance: T::from_f64(0.0017) + T::from_f64(0.0003) * x0,
+            dynamic_dollar_forward_variance: T::from_f64(0.00048) + T::from_f64(0.00008) * x1,
+            dynamic_cross_currency_variance: T::from_f64(0.00038) + T::from_f64(0.00006) * x2,
+            static_carry_return_elasticity: T::from_f64(0.70) + T::from_f64(0.05) * x3,
+            dynamic_forward_anomaly_elasticity: T::from_f64(1.45) + T::from_f64(0.10) * x0,
+            dynamic_dollar_return_elasticity: T::from_f64(1.80) + T::from_f64(0.12) * x1,
+        },
+    );
+
+    let wfv = ql_exotics::evaluate_windcliff_forsyth_vetzal_jump_diffusion_cliquet(
+        &ql_exotics::WindcliffForsythVetzalJumpCliquetConfig {
+            notional_principal: T::from_f64(100.0) + T::from_f64(2.0) * x0,
+            local_cap_rate: T::from_f64(0.078) + T::from_f64(0.006) * x1,
+            local_floor_rate: T::from_f64(-0.038) - T::from_f64(0.004) * x2,
+            global_floor_rate: T::from_f64(0.058) + T::from_f64(0.005) * x3,
+            diffusive_volatility: T::from_f64(0.155) + T::from_f64(0.015) * x0,
+            jump_arrival_intensity: T::from_f64(0.42) + T::from_f64(0.06) * x1,
+            downward_jump_mean: T::from_f64(0.088) + T::from_f64(0.010) * x2,
+        },
+    );
+
+    let dmnu = ql_portfolio::evaluate_demiguel_martin_utrera_nogales_uppal_characteristic_netting(
+        &ql_portfolio::DeMiguelMartinUtreraNogalesUppalNettingConfig {
+            active_characteristic_count: T::from_f64(11.0) + T::from_f64(2.0) * x0,
+            trade_turnover_correlation: T::from_f64(-0.04) - T::from_f64(0.02) * x1,
+            standalone_characteristic_turnover: T::from_f64(0.62) + T::from_f64(0.06) * x2,
+            proportional_transaction_cost: T::from_f64(0.0042) + T::from_f64(0.0006) * x3,
+            gross_characteristic_premium: T::from_f64(0.082) + T::from_f64(0.008) * x0,
+            relative_risk_aversion: T::from_f64(3.4) + T::from_f64(0.3) * x1,
+        },
+    );
+
+    let fhr = ql_portfolio::evaluate_foucault_hombert_rosu_news_speed_execution(
+        &ql_portfolio::FoucaultHombertRosuNewsSpeedConfig {
+            news_innovation_variance: T::from_f64(0.015) + T::from_f64(0.003) * x0,
+            fundamental_residual_variance: T::from_f64(0.027) + T::from_f64(0.004) * x1,
+            noise_trading_variance: T::from_f64(0.044) + T::from_f64(0.005) * x2,
+            fundamental_decay_rate: T::from_f64(0.28) + T::from_f64(0.04) * x3,
+            latency_advantage_factor: T::from_f64(0.82) + T::from_f64(0.06) * x0,
+        },
+    );
+
+    let abm = ql_dml::evaluate_andersen_bollerslev_meddahi_rv_forecast_error_correction(
+        &ql_dml::AndersenBollerslevMeddahiRvForecastConfig {
+            raw_mincer_zarnowitz_r_squared: T::from_f64(0.36) + T::from_f64(0.04) * x0,
+            realized_variance_sample_variance: T::from_f64(0.00040) + T::from_f64(0.00004) * x1,
+            mean_integrated_quarticity: T::from_f64(0.0045) + T::from_f64(0.0005) * x2,
+            sampling_interval_delta: T::from_f64(0.0120) + T::from_f64(0.0015) * x3,
+            mincer_zarnowitz_slope: T::from_f64(0.93) + T::from_f64(0.02) * x0,
+        },
+    );
+
+    let acl = ql_models::evaluate_ai_croce_li_intangible_capital_growth_option_sdf(
+        &ql_models::AiCroceLiIntangibleCapitalSdfConfig {
+            tangible_assets_in_place_share: T::from_f64(0.60) + T::from_f64(0.05) * x0,
+            long_run_productivity_volatility: T::from_f64(0.034) + T::from_f64(0.004) * x1,
+            long_run_risk_market_price: T::from_f64(0.40) + T::from_f64(0.05) * x2,
+            tangible_adjustment_convexity: T::from_f64(3.5) + T::from_f64(0.4) * x3,
+            intangible_growth_option_hedge_elasticity: T::from_f64(0.52) + T::from_f64(0.06) * x0,
+            short_run_productivity_risk_price: T::from_f64(0.082) + T::from_f64(0.010) * x1,
+        },
+    );
+
+    (aacmy.liquidity_corrected_ten_year_breakeven + aacmy.ten_year_expected_inflation)
+        + stein.callable_convertible_fair_value * T::from_f64(0.01)
+        + mort.mezzanine_tranche_spread_bps * T::from_f64(0.01)
+        + fjpo.downside_variance_risk_premium * T::from_f64(10.0)
+        + agl.transacted_cds_spread_bps * T::from_f64(0.01)
+        + rdy.predicted_stock_market_response * T::from_f64(10.0)
+        + hm.decomposed_portfolio_returns[3]
+        + wfv.jump_diffusion_cliquet_price * T::from_f64(0.1)
+        + dmnu.netted_certainty_equivalent_utility * T::from_f64(10.0)
+        + fhr.fast_equilibrium_kyle_lambda
+        + abm.corrected_latent_iv_r_squared
+        + (acl.value_firm_expected_excess_return + acl.value_minus_growth_risk_premium)
+}
+
+/// Runs Suite 96 benchmark comparing `Dual<4>` forward-mode AD against central finite differences.
+pub fn benchmark_abrahams_adrian_crump_moench_yu_real_nominal_yield_stein_backdoor_equity_convertible_mortensen_correlated_affine_cdo_feunou_jahan_parvar_okou_downside_vrp_arora_gandhi_longstaff_dealer_cds_xva_ready_oil_demand_supply_futures_hassan_mano_multi_currency_forward_carry_windcliff_forsyth_vetzal_jump_cliquet_demiguel_martin_utrera_nogales_uppal_netting_foucault_hombert_rosu_news_speed_andersen_bollerslev_meddahi_rv_forecast_ai_croce_li_intangible_capital_sdf(
+    scale: usize,
+) -> ComparisonRow {
+    let cfg = config(scale);
+    let x0 = [0.5_f64, 0.4_f64, 0.3_f64, 0.6_f64];
+    let h = 1e-5_f64;
+
+    let baseline = move || {
+        let mut z = suite96_workloads(std::hint::black_box(x0));
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            z += (suite96_workloads(std::hint::black_box(xp))
+                - suite96_workloads(std::hint::black_box(xm)))
+                / (2.0 * h);
+        }
+        for _ in 0..20 {
+            std::hint::black_box(suite96_workloads(std::hint::black_box(x0)));
+        }
+        z
+    };
+
+    let sota = move || {
+        let xd: [Dual<4>; 4] = [
+            Dual::variable(x0[0], 0),
+            Dual::variable(x0[1], 1),
+            Dual::variable(x0[2], 2),
+            Dual::variable(x0[3], 3),
+        ];
+        let out = suite96_workloads(xd);
+        out.val + out.d.iter().sum::<f64>()
+    };
+
+    run_comparison(
+        "96_abrahams_adrian_crump_moench_yu_real_nominal_yield_stein_backdoor_equity_convertible_mortensen_correlated_affine_cdo_feunou_jahan_parvar_okou_downside_vrp_arora_gandhi_longstaff_dealer_cds_xva_ready_oil_demand_supply_futures_hassan_mano_multi_currency_forward_carry_windcliff_forsyth_vetzal_jump_cliquet_demiguel_martin_utrera_nogales_uppal_netting_foucault_hombert_rosu_news_speed_andersen_bollerslev_meddahi_rv_forecast_ai_croce_li_intangible_capital_sdf",
+        "AACMY-Real-Nominal-Yield / Stein-Backdoor-Convertible / Mortensen-Affine-CDO / FJPO-Downside-VRP / AGL-Dealer-CDS-XVA / Ready-Oil-Demand-Supply / Hassan-Mano-Multi-Currency-Carry / WFV-Jump-Cliquet / DMNU-Characteristic-Netting / FHR-News-Speed-Execution / ABM-RV-Forecast-Correction / ACL-Intangible-Capital-SDF AD",
         cfg,
         1e-3,
         baseline,

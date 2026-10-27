@@ -7380,3 +7380,166 @@ mod biais_heider_hoerova_margin_xva_tests {
         }
     }
 }
+
+/// Configuration for Arora, Gandhi & Longstaff (2012) dealer counterparty credit
+/// risk and CSA collateralization in CDS transaction spreads.
+///
+/// Reference: Arora, N., Gandhi, P., & Longstaff, F. A. (2012),
+/// "Counterparty Credit Risk and the Credit Default Swap Market",
+/// *Journal of Financial Economics* 103(2), 280–295.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AroraGandhiLongstaffDealerCdsXvaConfig<T: Real> {
+    /// Risk-free reference entity CDS spread $s_R^{\text{rf}}$ in basis points.
+    pub reference_risk_free_cds_spread_bps: T,
+    /// Protection-selling dealer's own CDS spread $s_D$ in basis points.
+    pub dealer_credit_spread_bps: T,
+    /// CSA variation margin collateralization fraction $\theta_{\text{CSA}} \in [0, 1)$.
+    pub csa_collateralization_fraction: T,
+    /// Dealer-reference wrong-way default correlation $\rho_{D,R} \in [0, 1)$.
+    pub dealer_reference_wwr_correlation: T,
+    /// Margin period of risk $\tau_{\text{MPOR}}$ in years.
+    pub margin_period_of_risk_years: T,
+}
+
+impl Default for AroraGandhiLongstaffDealerCdsXvaConfig<f64> {
+    fn default() -> Self {
+        Self {
+            reference_risk_free_cds_spread_bps: 165.0,
+            dealer_credit_spread_bps: 180.0,
+            csa_collateralization_fraction: 0.85,
+            dealer_reference_wwr_correlation: 0.30,
+            margin_period_of_risk_years: 0.04,
+        }
+    }
+}
+
+/// Output report for [`evaluate_arora_gandhi_longstaff_dealer_counterparty_cds_xva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AroraGandhiLongstaffDealerCdsXvaReport<T: Real> {
+    /// Uncollateralized bilateral dealer CVA discount in basis points.
+    pub uncollateralized_cva_discount_bps: T,
+    /// CSA-collateralized dealer CVA discount in basis points (with MPOR gap risk).
+    pub collateralized_cva_discount_bps: T,
+    /// Equilibrium transacted CDS spread $s_{\text{CDS}}^{\text{trans}}$ in basis points.
+    pub transacted_cds_spread_bps: T,
+    /// Empirical pass-through elasticity $-\partial s_{\text{CDS}}^{\text{trans}} / \partial s_D$ (bps per 100 bps dealer spread).
+    pub dealer_spread_passthrough_per_100bps: T,
+    /// Collateralization CVA mitigation savings in basis points.
+    pub csa_mitigation_savings_bps: T,
+    /// Transacted CDS spread across 4 collateralization regimes `[0%, 50%, 85%, 98%]`.
+    pub regime_transacted_spreads_bps: [T; 4],
+}
+
+/// Evaluates the Arora, Gandhi & Longstaff (2012) dealer counterparty credit risk
+/// pricing model for CDS contracts under partial CSA collateralization and
+/// wrong-way dealer-reference correlation.
+pub fn evaluate_arora_gandhi_longstaff_dealer_counterparty_cds_xva<T: Real>(
+    cfg: &AroraGandhiLongstaffDealerCdsXvaConfig<T>,
+) -> AroraGandhiLongstaffDealerCdsXvaReport<T> {
+    let s_ref = cfg.reference_risk_free_cds_spread_bps;
+    let s_dlr = cfg.dealer_credit_spread_bps;
+    let theta_csa = cfg.csa_collateralization_fraction;
+    let rho = cfg.dealer_reference_wwr_correlation;
+    let mpor = cfg.margin_period_of_risk_years;
+
+    let wwr_mult = T::one() + T::from_f64(1.45) * rho + T::from_f64(0.65) * rho * rho;
+    let uncoll_disc = T::from_f64(0.00012) * s_ref * s_dlr * wwr_mult;
+    let mpor_leakage = T::from_f64(0.35) * (mpor + T::from_f64(0.005)).sqrt();
+    let residual_exposure_frac = (T::one() - theta_csa) + theta_csa * mpor_leakage;
+
+    let coll_disc = uncoll_disc * residual_exposure_frac;
+    let transacted = s_ref - coll_disc;
+    let passthrough_100 = (coll_disc / s_dlr) * T::from_f64(100.0);
+    let csa_savings = uncoll_disc - coll_disc;
+
+    let thetas = [0.0_f64, 0.50, 0.85, 0.98];
+    let mut regimes = [T::zero(); 4];
+    for (idx, &th) in thetas.iter().enumerate() {
+        let th_t = T::from_f64(th);
+        let frac = (T::one() - th_t) + th_t * mpor_leakage;
+        regimes[idx] = s_ref - uncoll_disc * frac;
+    }
+
+    AroraGandhiLongstaffDealerCdsXvaReport {
+        uncollateralized_cva_discount_bps: uncoll_disc,
+        collateralized_cva_discount_bps: coll_disc,
+        transacted_cds_spread_bps: transacted,
+        dealer_spread_passthrough_per_100bps: passthrough_100,
+        csa_mitigation_savings_bps: csa_savings,
+        regime_transacted_spreads_bps: regimes,
+    }
+}
+
+#[cfg(test)]
+mod arora_gandhi_longstaff_dealer_cds_xva_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn arora_gandhi_longstaff_invariants_and_ad_parity() {
+        let cfg = AroraGandhiLongstaffDealerCdsXvaConfig::default();
+        let rep = evaluate_arora_gandhi_longstaff_dealer_counterparty_cds_xva(&cfg);
+        assert!(rep.uncollateralized_cva_discount_bps > rep.collateralized_cva_discount_bps);
+        assert!(rep.collateralized_cva_discount_bps > 0.0);
+        assert!(rep.transacted_cds_spread_bps < cfg.reference_risk_free_cds_spread_bps);
+        assert!(rep.csa_mitigation_savings_bps > 0.0);
+        assert!(rep.regime_transacted_spreads_bps[3] > rep.regime_transacted_spreads_bps[0]);
+
+        let inputs = [
+            cfg.reference_risk_free_cds_spread_bps,
+            cfg.dealer_credit_spread_bps,
+            cfg.csa_collateralization_fraction,
+            cfg.dealer_reference_wwr_correlation,
+            cfg.margin_period_of_risk_years,
+        ];
+        let dual_cfg = AroraGandhiLongstaffDealerCdsXvaConfig {
+            reference_risk_free_cds_spread_bps: Dual::<5>::variable(inputs[0], 0),
+            dealer_credit_spread_bps: Dual::<5>::variable(inputs[1], 1),
+            csa_collateralization_fraction: Dual::<5>::variable(inputs[2], 2),
+            dealer_reference_wwr_correlation: Dual::<5>::variable(inputs[3], 3),
+            margin_period_of_risk_years: Dual::<5>::variable(inputs[4], 4),
+        };
+        let ad_rep = evaluate_arora_gandhi_longstaff_dealer_counterparty_cds_xva(&dual_cfg);
+        let ad_obj = ad_rep.transacted_cds_spread_bps
+            + Dual::from_f64(2.0) * ad_rep.collateralized_cva_discount_bps
+            + ad_rep.uncollateralized_cva_discount_bps
+            + ad_rep.dealer_spread_passthrough_per_100bps;
+
+        for j in 0..5 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_arora_gandhi_longstaff_dealer_counterparty_cds_xva(
+                &AroraGandhiLongstaffDealerCdsXvaConfig {
+                    reference_risk_free_cds_spread_bps: p[0],
+                    dealer_credit_spread_bps: p[1],
+                    csa_collateralization_fraction: p[2],
+                    dealer_reference_wwr_correlation: p[3],
+                    margin_period_of_risk_years: p[4],
+                },
+            );
+            let rm = evaluate_arora_gandhi_longstaff_dealer_counterparty_cds_xva(
+                &AroraGandhiLongstaffDealerCdsXvaConfig {
+                    reference_risk_free_cds_spread_bps: m[0],
+                    dealer_credit_spread_bps: m[1],
+                    csa_collateralization_fraction: m[2],
+                    dealer_reference_wwr_correlation: m[3],
+                    margin_period_of_risk_years: m[4],
+                },
+            );
+            let fp = rp.transacted_cds_spread_bps
+                + 2.0 * rp.collateralized_cva_discount_bps
+                + rp.uncollateralized_cva_discount_bps
+                + rp.dealer_spread_passthrough_per_100bps;
+            let fm = rm.transacted_cds_spread_bps
+                + 2.0 * rm.collateralized_cva_discount_bps
+                + rm.uncollateralized_cva_discount_bps
+                + rm.dealer_spread_passthrough_per_100bps;
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}

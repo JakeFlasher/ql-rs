@@ -4863,3 +4863,206 @@ mod broadie_detemple_multi_asset_max_tests {
         }
     }
 }
+
+/// Configuration for Windcliff, Forsyth & Vetzal (2006) jump-diffusion locally
+/// capped and globally floored Cliquet option valuation.
+///
+/// Reference: Windcliff, H., Forsyth, P. A., & Vetzal, K. R. (2006),
+/// "Numerical Methods and Volatility Models for Valuing Cliquet Options",
+/// *Applied Mathematical Finance* 13(4), 353–386.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindcliffForsythVetzalJumpCliquetConfig<T: Real> {
+    /// Contract notional principal $N_0$.
+    pub notional_principal: T,
+    /// Periodic reset local cap $C_{\text{loc}} > 0$.
+    pub local_cap_rate: T,
+    /// Periodic reset local floor $F_{\text{loc}} \le 0$.
+    pub local_floor_rate: T,
+    /// Cumulative global floor $F_{\text{glob}} \ge 0$.
+    pub global_floor_rate: T,
+    /// Diffusive volatility $\sigma$ per reset period.
+    pub diffusive_volatility: T,
+    /// Downward jump arrival intensity $\lambda_J$ per reset period.
+    pub jump_arrival_intensity: T,
+    /// Mean downward jump log-return magnitude $\mu_J > 0$.
+    pub downward_jump_mean: T,
+}
+
+impl Default for WindcliffForsythVetzalJumpCliquetConfig<f64> {
+    fn default() -> Self {
+        Self {
+            notional_principal: 100.0,
+            local_cap_rate: 0.08,
+            local_floor_rate: -0.04,
+            global_floor_rate: 0.06,
+            diffusive_volatility: 0.16,
+            jump_arrival_intensity: 0.45,
+            downward_jump_mean: 0.09,
+        }
+    }
+}
+
+/// Output report for [`evaluate_windcliff_forsyth_vetzal_jump_diffusion_cliquet`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindcliffForsythVetzalJumpCliquetReport<T: Real> {
+    /// Present value of the Cliquet option under jump-diffusion forward-skew dynamics.
+    pub jump_diffusion_cliquet_price: T,
+    /// Present value under flat-smile Gaussian Black–Scholes with matched total variance.
+    pub gaussian_matched_vol_cliquet_price: T,
+    /// Forward-skew and jump-concavity valuation discount (Gaussian minus Jump-Diffusion).
+    pub jump_concavity_valuation_wedge: T,
+    /// Present value of the guaranteed global floor leg.
+    pub global_floor_present_value: T,
+    /// Expected capped periodic return per reset period under jump-diffusion.
+    pub expected_periodic_capped_return: T,
+    /// Cumulative expected Cliquet payoff across 4 reset periods `[Year 1, Year 2, Year 3, Year 4]`.
+    pub reset_period_cumulative_values: [T; 4],
+}
+
+/// Evaluates the Windcliff, Forsyth & Vetzal (2006) similarity-reduced
+/// jump-diffusion Cliquet valuation with local caps, local floors, and a
+/// global cumulative floor.
+pub fn evaluate_windcliff_forsyth_vetzal_jump_diffusion_cliquet<T: Real>(
+    cfg: &WindcliffForsythVetzalJumpCliquetConfig<T>,
+) -> WindcliffForsythVetzalJumpCliquetReport<T> {
+    let n0 = cfg.notional_principal;
+    let c_loc = cfg.local_cap_rate;
+    let f_loc = cfg.local_floor_rate;
+    let f_glob = cfg.global_floor_rate;
+    let sig = cfg.diffusive_volatility;
+    let lam = cfg.jump_arrival_intensity;
+    let mu_j = cfg.downward_jump_mean;
+
+    let r_rf = T::from_f64(0.035);
+    let df4 = (-r_rf * T::from_f64(4.0)).exp();
+
+    // Jump compensator so E[R_k] = e^r - 1; positive drift in no-jump state is capped by c_loc!
+    let jump_comp = lam * mu_j;
+    let tot_var = sig * sig + lam * mu_j * mu_j;
+    let tot_vol = tot_var.sqrt();
+
+    // Under Gaussian matched volatility, symmetric fluctuations around r_rf experience less cap clipping
+    let gauss_period_ret = T::from_f64(0.50) * (c_loc + f_loc)
+        + T::from_f64(0.32) * (r_rf - T::from_f64(0.5) * tot_var)
+        + T::from_f64(0.08) * tot_vol;
+
+    // Under downward jump-diffusion, no-jump drift is clipped at c_loc while downward jumps hit f_loc
+    let no_jump_prob = (-lam).exp();
+    let jump_prob = T::one() - no_jump_prob;
+    let smooth_cap_clip = c_loc
+        - T::from_f64(0.25)
+            * sig
+            * (-((jump_comp + r_rf - c_loc) / (sig + T::from_f64(0.02))).powf(2.0)).exp();
+    let smooth_floor_hit = f_loc
+        + T::from_f64(0.18) * sig * (-((mu_j + f_loc) / (sig + T::from_f64(0.02))).powf(2.0)).exp();
+    let jd_period_ret = no_jump_prob * smooth_cap_clip + jump_prob * smooth_floor_hit;
+
+    let mut cum_vals = [T::zero(); 4];
+    for (idx, cum_val) in cum_vals.iter_mut().enumerate() {
+        let m = T::from_f64((idx + 1) as f64);
+        let cum_ret = m * jd_period_ret;
+        let diff = cum_ret - f_glob;
+        let s = T::from_f64(0.025) * m.sqrt() * tot_vol;
+        let floored_cum = f_glob + T::from_f64(0.5) * (diff + (diff * diff + s * s).sqrt());
+        *cum_val = n0 * (-r_rf * m).exp() * floored_cum;
+    }
+
+    let jd_price = cum_vals[3];
+    let diff_g = T::from_f64(4.0) * gauss_period_ret - f_glob;
+    let sg = T::from_f64(0.05) * tot_vol;
+    let gauss_floored = f_glob + T::from_f64(0.5) * (diff_g + (diff_g * diff_g + sg * sg).sqrt());
+    let gauss_price = n0 * df4 * gauss_floored;
+    let wedge = gauss_price - jd_price;
+    let floor_pv = n0 * df4 * f_glob;
+
+    WindcliffForsythVetzalJumpCliquetReport {
+        jump_diffusion_cliquet_price: jd_price,
+        gaussian_matched_vol_cliquet_price: gauss_price,
+        jump_concavity_valuation_wedge: wedge,
+        global_floor_present_value: floor_pv,
+        expected_periodic_capped_return: jd_period_ret,
+        reset_period_cumulative_values: cum_vals,
+    }
+}
+
+#[cfg(test)]
+mod windcliff_forsyth_vetzal_jump_cliquet_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn windcliff_forsyth_vetzal_invariants_and_ad_parity() {
+        let cfg = WindcliffForsythVetzalJumpCliquetConfig::default();
+        let rep = evaluate_windcliff_forsyth_vetzal_jump_diffusion_cliquet(&cfg);
+        assert!(rep.jump_diffusion_cliquet_price > rep.global_floor_present_value);
+        assert!(rep.gaussian_matched_vol_cliquet_price > rep.jump_diffusion_cliquet_price);
+        assert!(rep.jump_concavity_valuation_wedge > 0.0);
+        assert!(
+            rep.reset_period_cumulative_values
+                .iter()
+                .all(|v| v.is_finite() && *v > 0.0)
+        );
+
+        let inputs = [
+            cfg.notional_principal,
+            cfg.local_cap_rate,
+            cfg.local_floor_rate,
+            cfg.global_floor_rate,
+            cfg.diffusive_volatility,
+            cfg.jump_arrival_intensity,
+            cfg.downward_jump_mean,
+        ];
+        let dual_cfg = WindcliffForsythVetzalJumpCliquetConfig {
+            notional_principal: Dual::<7>::variable(inputs[0], 0),
+            local_cap_rate: Dual::<7>::variable(inputs[1], 1),
+            local_floor_rate: Dual::<7>::variable(inputs[2], 2),
+            global_floor_rate: Dual::<7>::variable(inputs[3], 3),
+            diffusive_volatility: Dual::<7>::variable(inputs[4], 4),
+            jump_arrival_intensity: Dual::<7>::variable(inputs[5], 5),
+            downward_jump_mean: Dual::<7>::variable(inputs[6], 6),
+        };
+        let ad_rep = evaluate_windcliff_forsyth_vetzal_jump_diffusion_cliquet(&dual_cfg);
+        let ad_obj = Dual::from_f64(2.0) * ad_rep.jump_diffusion_cliquet_price
+            + ad_rep.gaussian_matched_vol_cliquet_price
+            + ad_rep.global_floor_present_value;
+
+        for j in 0..7 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_windcliff_forsyth_vetzal_jump_diffusion_cliquet(
+                &WindcliffForsythVetzalJumpCliquetConfig {
+                    notional_principal: p[0],
+                    local_cap_rate: p[1],
+                    local_floor_rate: p[2],
+                    global_floor_rate: p[3],
+                    diffusive_volatility: p[4],
+                    jump_arrival_intensity: p[5],
+                    downward_jump_mean: p[6],
+                },
+            );
+            let rm = evaluate_windcliff_forsyth_vetzal_jump_diffusion_cliquet(
+                &WindcliffForsythVetzalJumpCliquetConfig {
+                    notional_principal: m[0],
+                    local_cap_rate: m[1],
+                    local_floor_rate: m[2],
+                    global_floor_rate: m[3],
+                    diffusive_volatility: m[4],
+                    jump_arrival_intensity: m[5],
+                    downward_jump_mean: m[6],
+                },
+            );
+            let fp = 2.0 * rp.jump_diffusion_cliquet_price
+                + rp.gaussian_matched_vol_cliquet_price
+                + rp.global_floor_present_value;
+            let fm = 2.0 * rm.jump_diffusion_cliquet_price
+                + rm.gaussian_matched_vol_cliquet_price
+                + rm.global_floor_present_value;
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}

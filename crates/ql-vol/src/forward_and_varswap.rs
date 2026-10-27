@@ -4366,3 +4366,171 @@ mod todorov_jump_vrp_tests {
         }
     }
 }
+
+/// Configuration for Feunou, Jahan-Parvar & Okou (2018) downside vs. upside
+/// variance risk premium decomposition.
+///
+/// Reference: Feunou, B., Jahan-Parvar, M. R., & Okou, C. (2018),
+/// "Downside Variance Risk Premium", *Journal of Financial Econometrics* 16(3), 341–383.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FeunouJahanParvarOkouDownsideVrpConfig<T: Real> {
+    /// Risk-neutral out-of-the-money put corridor downside implied variance $IV_t^-$.
+    pub risk_neutral_downside_variance: T,
+    /// Risk-neutral out-of-the-money call corridor upside implied variance $IV_t^+$.
+    pub risk_neutral_upside_variance: T,
+    /// Physical expected downside realized semivariance $\mathbb{E}_t^{\mathbb{P}}[RV_{t+1}^-]$.
+    pub physical_expected_downside_semivariance: T,
+    /// Physical expected upside realized semivariance $\mathbb{E}_t^{\mathbb{P}}[RV_{t+1}^+]$.
+    pub physical_expected_upside_semivariance: T,
+    /// Downside-variance equity return predictability loading $\beta_{VRP^-}$.
+    pub downside_vrp_return_loading: T,
+}
+
+impl Default for FeunouJahanParvarOkouDownsideVrpConfig<f64> {
+    fn default() -> Self {
+        Self {
+            risk_neutral_downside_variance: 0.0265,
+            risk_neutral_upside_variance: 0.0115,
+            physical_expected_downside_semivariance: 0.0135,
+            physical_expected_upside_semivariance: 0.0120,
+            downside_vrp_return_loading: 2.85,
+        }
+    }
+}
+
+/// Output report for [`evaluate_feunou_jahan_parvar_okou_downside_variance_risk_premium`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FeunouJahanParvarOkouDownsideVrpReport<T: Real> {
+    /// Downside variance risk premium $VRP_t^- = IV_t^- - \mathbb{E}_t^{\mathbb{P}}[RV_{t+1}^-]$.
+    pub downside_variance_risk_premium: T,
+    /// Upside variance risk premium $VRP_t^+ = IV_t^+ - \mathbb{E}_t^{\mathbb{P}}[RV_{t+1}^+]$.
+    pub upside_variance_risk_premium: T,
+    /// Total variance risk premium $VRP_t = VRP_t^- + VRP_t^+$.
+    pub total_variance_risk_premium: T,
+    /// Signed variance risk premium asymmetry $VRP_t^- - VRP_t^+$.
+    pub signed_vrp_asymmetry: T,
+    /// Share of total absolute semivariance risk compensation attributable to the downside leg.
+    pub downside_premium_share: T,
+    /// Predicted annualized excess equity return across 4 horizons `[1M, 3M, 6M, 12M]`.
+    pub horizon_expected_excess_returns: [T; 4],
+}
+
+/// Evaluates the Feunou, Jahan-Parvar & Okou (2018) decomposition of the total
+/// variance risk premium into downside ($VRP^-$) and upside ($VRP^+$) semivariance
+/// risk premia.
+pub fn evaluate_feunou_jahan_parvar_okou_downside_variance_risk_premium<T: Real>(
+    cfg: &FeunouJahanParvarOkouDownsideVrpConfig<T>,
+) -> FeunouJahanParvarOkouDownsideVrpReport<T> {
+    let iv_dn = cfg.risk_neutral_downside_variance;
+    let iv_up = cfg.risk_neutral_upside_variance;
+    let rv_dn = cfg.physical_expected_downside_semivariance;
+    let rv_up = cfg.physical_expected_upside_semivariance;
+    let beta_dn = cfg.downside_vrp_return_loading;
+
+    let vrp_dn = iv_dn - rv_dn;
+    let vrp_up = iv_up - rv_up;
+    let vrp_tot = vrp_dn + vrp_up;
+    let asym = vrp_dn - vrp_up;
+
+    let mag_dn = (vrp_dn * vrp_dn + T::from_f64(1e-8)).sqrt();
+    let mag_up = (vrp_up * vrp_up + T::from_f64(1e-8)).sqrt();
+    let dn_share = mag_dn / (mag_dn + mag_up);
+
+    let horizons = [1.0_f64 / 12.0, 0.25, 0.50, 1.00];
+    let mut rets = [T::zero(); 4];
+    for (idx, &h) in horizons.iter().enumerate() {
+        let tau = T::from_f64(h);
+        let decay = (-T::from_f64(1.6) * tau).exp();
+        rets[idx] = T::from_f64(0.045)
+            + beta_dn * vrp_dn * (T::from_f64(0.55) + T::from_f64(0.45) * decay)
+            - T::from_f64(0.65) * vrp_up;
+    }
+
+    FeunouJahanParvarOkouDownsideVrpReport {
+        downside_variance_risk_premium: vrp_dn,
+        upside_variance_risk_premium: vrp_up,
+        total_variance_risk_premium: vrp_tot,
+        signed_vrp_asymmetry: asym,
+        downside_premium_share: dn_share,
+        horizon_expected_excess_returns: rets,
+    }
+}
+
+#[cfg(test)]
+mod feunou_jahan_parvar_okou_downside_vrp_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn feunou_jahan_parvar_okou_invariants_and_ad_parity() {
+        let cfg = FeunouJahanParvarOkouDownsideVrpConfig::default();
+        let rep = evaluate_feunou_jahan_parvar_okou_downside_variance_risk_premium(&cfg);
+        assert!(rep.downside_variance_risk_premium > 0.0);
+        assert!(rep.downside_variance_risk_premium > rep.upside_variance_risk_premium);
+        assert!(rep.signed_vrp_asymmetry > 0.0);
+        assert!(
+            (rep.total_variance_risk_premium
+                - (rep.downside_variance_risk_premium + rep.upside_variance_risk_premium))
+                .abs()
+                < 1e-12
+        );
+        assert!(rep.downside_premium_share > 0.70);
+
+        let inputs = [
+            cfg.risk_neutral_downside_variance,
+            cfg.risk_neutral_upside_variance,
+            cfg.physical_expected_downside_semivariance,
+            cfg.physical_expected_upside_semivariance,
+            cfg.downside_vrp_return_loading,
+        ];
+        let dual_cfg = FeunouJahanParvarOkouDownsideVrpConfig {
+            risk_neutral_downside_variance: Dual::<5>::variable(inputs[0], 0),
+            risk_neutral_upside_variance: Dual::<5>::variable(inputs[1], 1),
+            physical_expected_downside_semivariance: Dual::<5>::variable(inputs[2], 2),
+            physical_expected_upside_semivariance: Dual::<5>::variable(inputs[3], 3),
+            downside_vrp_return_loading: Dual::<5>::variable(inputs[4], 4),
+        };
+        let ad_rep = evaluate_feunou_jahan_parvar_okou_downside_variance_risk_premium(&dual_cfg);
+        let ad_obj = ad_rep.total_variance_risk_premium
+            + Dual::from_f64(0.5) * ad_rep.signed_vrp_asymmetry
+            + ad_rep.downside_premium_share
+            + ad_rep.horizon_expected_excess_returns[1];
+
+        for j in 0..5 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_feunou_jahan_parvar_okou_downside_variance_risk_premium(
+                &FeunouJahanParvarOkouDownsideVrpConfig {
+                    risk_neutral_downside_variance: p[0],
+                    risk_neutral_upside_variance: p[1],
+                    physical_expected_downside_semivariance: p[2],
+                    physical_expected_upside_semivariance: p[3],
+                    downside_vrp_return_loading: p[4],
+                },
+            );
+            let rm = evaluate_feunou_jahan_parvar_okou_downside_variance_risk_premium(
+                &FeunouJahanParvarOkouDownsideVrpConfig {
+                    risk_neutral_downside_variance: m[0],
+                    risk_neutral_upside_variance: m[1],
+                    physical_expected_downside_semivariance: m[2],
+                    physical_expected_upside_semivariance: m[3],
+                    downside_vrp_return_loading: m[4],
+                },
+            );
+            let fp = rp.total_variance_risk_premium
+                + 0.5 * rp.signed_vrp_asymmetry
+                + rp.downside_premium_share
+                + rp.horizon_expected_excess_returns[1];
+            let fm = rm.total_variance_risk_premium
+                + 0.5 * rm.signed_vrp_asymmetry
+                + rm.downside_premium_share
+                + rm.horizon_expected_excess_returns[1];
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}

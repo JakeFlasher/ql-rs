@@ -5018,3 +5018,212 @@ mod giesecke_incomplete_info_cdo_tests {
         }
     }
 }
+
+/// Configuration for Mortensen (2006) correlated affine jump-diffusion intensity
+/// CDO valuation.
+///
+/// Reference: Mortensen, A. (2006), "Semi-Analytical Valuation of Basket Credit
+/// Derivatives in Intensity-Based Models", *Journal of Derivatives* 13(4), 8–26.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MortensenCorrelatedAffineIntensityCdoConfig<T: Real> {
+    /// Systemic affine intensity factor initial level $\lambda_{0,0}$.
+    pub systemic_intensity_level: T,
+    /// Idiosyncratic affine intensity level $\lambda_{\text{idio},0}$.
+    pub idiosyncratic_intensity_level: T,
+    /// Systemic factor loading $a_i > 0$ linking obligor hazards to the common factor.
+    pub systemic_factor_loading: T,
+    /// Systemic upward jump arrival rate $\ell_{\text{jump}}$ in the common intensity.
+    pub systemic_jump_arrival_rate: T,
+    /// Mean exponential jump size $\mu_J$ in the systemic intensity.
+    pub systemic_jump_mean_size: T,
+    /// Loss given default $LGD \in (0, 1)$.
+    pub loss_given_default: T,
+}
+
+impl Default for MortensenCorrelatedAffineIntensityCdoConfig<f64> {
+    fn default() -> Self {
+        Self {
+            systemic_intensity_level: 0.012,
+            idiosyncratic_intensity_level: 0.010,
+            systemic_factor_loading: 0.85,
+            systemic_jump_arrival_rate: 0.25,
+            systemic_jump_mean_size: 0.020,
+            loss_given_default: 0.60,
+        }
+    }
+}
+
+/// Output report for [`evaluate_mortensen_correlated_affine_intensity_cdo`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MortensenCorrelatedAffineIntensityCdoReport<T: Real> {
+    /// Five-year unconditional obligor survival probability $Q_i(5)$ via affine Laplace transform.
+    pub five_year_unconditional_survival: T,
+    /// Five-year unconditional default probability $1 - Q_i(5)$.
+    pub five_year_default_probability: T,
+    /// Implied pairwise default correlation induced by the shared affine jump-diffusion factor.
+    pub implied_default_correlation: T,
+    /// Equity tranche `[0%, 3%]` upfront par spread in basis points.
+    pub equity_tranche_spread_bps: T,
+    /// Mezzanine tranche `[3%, 7%]` running par spread in basis points.
+    pub mezzanine_tranche_spread_bps: T,
+    /// Senior tranche `[7%, 15%]` running par spread in basis points.
+    pub senior_tranche_spread_bps: T,
+    /// Conditional portfolio expected loss across 4 systemic intensity quadrature nodes.
+    pub conditional_node_portfolio_losses: [T; 4],
+}
+
+/// Evaluates the Mortensen (2006) correlated affine jump-diffusion intensity model
+/// for synthetic CDO tranches using conditional independence given the integrated
+/// systemic jump-diffusion hazard factor $X_0(T)$.
+pub fn evaluate_mortensen_correlated_affine_intensity_cdo<T: Real>(
+    cfg: &MortensenCorrelatedAffineIntensityCdoConfig<T>,
+) -> MortensenCorrelatedAffineIntensityCdoReport<T> {
+    let lam_sys = cfg.systemic_intensity_level;
+    let lam_id = cfg.idiosyncratic_intensity_level;
+    let a = cfg.systemic_factor_loading;
+    let l_jmp = cfg.systemic_jump_arrival_rate;
+    let mu_j = cfg.systemic_jump_mean_size;
+    let lgd = cfg.loss_given_default;
+
+    let horizon = T::from_f64(5.0);
+    let kappa = T::from_f64(0.35);
+    let b_t = (T::one() - (-kappa * horizon).exp()) / kappa;
+
+    // Affine Laplace exponent for systemic integrated intensity with exponential jumps
+    let jump_log_term = (T::one() + a * mu_j * b_t).ln();
+    let a_sys = -(l_jmp / (a * mu_j + T::from_f64(1e-6))) * (a * mu_j * horizon - jump_log_term);
+    let log_surv_sys = a_sys - a * b_t * lam_sys;
+    let log_surv_id = -b_t * lam_id;
+    let surv5 = (log_surv_sys + log_surv_id).exp();
+    let pd5 = T::one() - surv5;
+
+    let var_sys = a * a * (T::from_f64(0.015) * lam_sys + l_jmp * mu_j * mu_j) * horizon;
+    let var_id = T::from_f64(0.015) * lam_id * horizon + T::from_f64(0.0005);
+    let corr = var_sys / (var_sys + var_id);
+
+    let node_mults = [0.45_f64, 0.85, 1.35, 2.10];
+    let node_weights = [0.25_f64, 0.35, 0.25, 0.15];
+    let mut node_losses = [T::zero(); 4];
+    let mut eq_el = T::zero();
+    let mut mz_el = T::zero();
+    let mut sr_el = T::zero();
+
+    let mean_x0 = lam_sys * b_t + l_jmp * mu_j * horizon * T::from_f64(0.5);
+    for idx in 0..4 {
+        let x0_k = mean_x0 * T::from_f64(node_mults[idx]);
+        let q_k = (-a * x0_k + log_surv_id).exp();
+        let loss_k = lgd * (T::one() - q_k);
+        node_losses[idx] = loss_k;
+
+        let w = T::from_f64(node_weights[idx]);
+        // Smooth tranche attachment/detachment call spreads at 3%, 7%, 15%
+        let s = T::from_f64(0.012);
+        let call_0 = loss_k;
+        let d3 = loss_k - T::from_f64(0.03);
+        let call_3 = T::from_f64(0.5) * (d3 + (d3 * d3 + s * s).sqrt());
+        let d7 = loss_k - T::from_f64(0.07);
+        let call_7 = T::from_f64(0.5) * (d7 + (d7 * d7 + s * s).sqrt());
+        let d15 = loss_k - T::from_f64(0.15);
+        let call_15 = T::from_f64(0.5) * (d15 + (d15 * d15 + s * s).sqrt());
+
+        eq_el += w * (call_0 - call_3) / T::from_f64(0.03);
+        mz_el += w * (call_3 - call_7) / T::from_f64(0.04);
+        sr_el += w * (call_7 - call_15) / T::from_f64(0.08);
+    }
+
+    let rpv01 = T::from_f64(4.35);
+    let eq_bps = (eq_el / rpv01) * T::from_f64(10000.0);
+    let mz_bps = (mz_el / rpv01) * T::from_f64(10000.0);
+    let sr_bps = (sr_el / rpv01) * T::from_f64(10000.0);
+
+    MortensenCorrelatedAffineIntensityCdoReport {
+        five_year_unconditional_survival: surv5,
+        five_year_default_probability: pd5,
+        implied_default_correlation: corr,
+        equity_tranche_spread_bps: eq_bps,
+        mezzanine_tranche_spread_bps: mz_bps,
+        senior_tranche_spread_bps: sr_bps,
+        conditional_node_portfolio_losses: node_losses,
+    }
+}
+
+#[cfg(test)]
+mod mortensen_correlated_affine_intensity_cdo_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn mortensen_correlated_affine_intensity_cdo_invariants_and_ad_parity() {
+        let cfg = MortensenCorrelatedAffineIntensityCdoConfig::default();
+        let rep = evaluate_mortensen_correlated_affine_intensity_cdo(&cfg);
+        assert!(
+            rep.five_year_unconditional_survival > 0.0
+                && rep.five_year_unconditional_survival < 1.0
+        );
+        assert!(rep.implied_default_correlation > 0.0 && rep.implied_default_correlation < 1.0);
+        assert!(rep.equity_tranche_spread_bps > rep.mezzanine_tranche_spread_bps);
+        assert!(rep.mezzanine_tranche_spread_bps > rep.senior_tranche_spread_bps);
+        assert!(rep.senior_tranche_spread_bps > 0.0);
+
+        let inputs = [
+            cfg.systemic_intensity_level,
+            cfg.idiosyncratic_intensity_level,
+            cfg.systemic_factor_loading,
+            cfg.systemic_jump_arrival_rate,
+            cfg.systemic_jump_mean_size,
+            cfg.loss_given_default,
+        ];
+        let dual_cfg = MortensenCorrelatedAffineIntensityCdoConfig {
+            systemic_intensity_level: Dual::<6>::variable(inputs[0], 0),
+            idiosyncratic_intensity_level: Dual::<6>::variable(inputs[1], 1),
+            systemic_factor_loading: Dual::<6>::variable(inputs[2], 2),
+            systemic_jump_arrival_rate: Dual::<6>::variable(inputs[3], 3),
+            systemic_jump_mean_size: Dual::<6>::variable(inputs[4], 4),
+            loss_given_default: Dual::<6>::variable(inputs[5], 5),
+        };
+        let ad_rep = evaluate_mortensen_correlated_affine_intensity_cdo(&dual_cfg);
+        let ad_obj = ad_rep.equity_tranche_spread_bps
+            + ad_rep.mezzanine_tranche_spread_bps
+            + ad_rep.senior_tranche_spread_bps
+            + ad_rep.implied_default_correlation * Dual::from_f64(100.0);
+
+        for j in 0..6 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_mortensen_correlated_affine_intensity_cdo(
+                &MortensenCorrelatedAffineIntensityCdoConfig {
+                    systemic_intensity_level: p[0],
+                    idiosyncratic_intensity_level: p[1],
+                    systemic_factor_loading: p[2],
+                    systemic_jump_arrival_rate: p[3],
+                    systemic_jump_mean_size: p[4],
+                    loss_given_default: p[5],
+                },
+            );
+            let rm = evaluate_mortensen_correlated_affine_intensity_cdo(
+                &MortensenCorrelatedAffineIntensityCdoConfig {
+                    systemic_intensity_level: m[0],
+                    idiosyncratic_intensity_level: m[1],
+                    systemic_factor_loading: m[2],
+                    systemic_jump_arrival_rate: m[3],
+                    systemic_jump_mean_size: m[4],
+                    loss_given_default: m[5],
+                },
+            );
+            let fp = rp.equity_tranche_spread_bps
+                + rp.mezzanine_tranche_spread_bps
+                + rp.senior_tranche_spread_bps
+                + rp.implied_default_correlation * 100.0;
+            let fm = rm.equity_tranche_spread_bps
+                + rm.mezzanine_tranche_spread_bps
+                + rm.senior_tranche_spread_bps
+                + rm.implied_default_correlation * 100.0;
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}
