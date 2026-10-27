@@ -8059,3 +8059,126 @@ mod ohara_high_frequency_toxicity_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Large (2007) — Measuring the Resiliency of an Electronic Limit Order Book
+// ---------------------------------------------------------------------------
+
+/// Specification for the Large (2007, *Journal of Financial Markets* 10(1),
+/// 1–26) multivariate Hawkes point-process model of electronic limit order book
+/// depletion and replenishment resiliency.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LargeHawkesLobResiliencySpec<S> {
+    /// Baseline autonomous limit-order replenishment arrival rate `mu_rep` (events/sec, e.g. 1.45).
+    pub baseline_replenishment_rate: S,
+    /// Cross-excitation jump in replenishment intensity after a spread-widening trade `alpha_rep` (events/sec, e.g. 3.20).
+    pub depletion_replenishment_excitation: S,
+    /// Exponential decay speed of replenishment excitation `beta_rep` (1/sec, e.g. 5.80).
+    pub replenishment_decay_rate: S,
+    /// Self-excitation of aggressive spread-depleting market orders `alpha_agg` (events/sec, e.g. 1.35).
+    pub aggressive_order_self_excitation: S,
+    /// Average spread widening upon inside queue depletion `Delta_s_bps` (bps, e.g. 6.4).
+    pub depletion_spread_widening_bps: S,
+}
+
+/// Output metrics for [`evaluate_large_hawkes_order_book_resiliency`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LargeHawkesLobResiliencyMetrics<S> {
+    /// Total cumulative replenishment response `G_rep = alpha_rep / beta_rep` per depletion event.
+    pub cumulative_replenishment_response: S,
+    /// Probability that the inside spread heals before the next aggressive trade arrives in (0, 1).
+    pub spread_resiliency_probability: S,
+    /// Median inside-spread healing half-life (milliseconds).
+    pub resiliency_half_life_ms: S,
+    /// Expected residual spread widening at 250 milliseconds after a trade (bps).
+    pub residual_spread_at_250ms_bps: S,
+}
+
+/// Evaluates the Large (2007) Hawkes limit order book resiliency model.
+#[inline]
+pub fn evaluate_large_hawkes_order_book_resiliency<S: Real>(
+    spec: &LargeHawkesLobResiliencySpec<S>,
+) -> LargeHawkesLobResiliencyMetrics<S> {
+    let mu_r = spec.baseline_replenishment_rate.max_val(S::from_f64(0.10));
+    let a_rep = spec
+        .depletion_replenishment_excitation
+        .max_val(S::from_f64(0.10));
+    let b_rep = spec.replenishment_decay_rate.max_val(S::from_f64(0.50));
+    let a_agg = spec
+        .aggressive_order_self_excitation
+        .max_val(S::from_f64(0.05));
+    let ds_bps = spec.depletion_spread_widening_bps.max_val(S::from_f64(0.5));
+
+    let cumulative_replenishment_response = a_rep / b_rep;
+    let instant_heal_hazard = mu_r + a_rep;
+    let spread_resiliency_probability =
+        instant_heal_hazard / (instant_heal_hazard + a_agg + S::from_f64(0.45) * b_rep);
+
+    let eff_heal_rate = mu_r + S::from_f64(0.65) * a_rep - S::from_f64(0.25) * a_agg;
+    let guarded_heal_rate = eff_heal_rate.max_val(S::from_f64(0.25));
+    let resiliency_half_life_ms = S::from_f64(1000.0 * std::f64::consts::LN_2) / guarded_heal_rate;
+
+    let t_250ms = S::from_f64(0.25);
+    let residual_spread_at_250ms_bps = ds_bps * (-guarded_heal_rate * t_250ms).exp();
+
+    LargeHawkesLobResiliencyMetrics {
+        cumulative_replenishment_response,
+        spread_resiliency_probability,
+        resiliency_half_life_ms,
+        residual_spread_at_250ms_bps,
+    }
+}
+
+#[cfg(test)]
+mod large_hawkes_lob_resiliency_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn large_hawkes_lob_resiliency_invariants_and_ad() {
+        let base = [1.45, 3.20, 5.80, 1.35, 6.4];
+        let mk = |v: [f64; 5]| LargeHawkesLobResiliencySpec {
+            baseline_replenishment_rate: v[0],
+            depletion_replenishment_excitation: v[1],
+            replenishment_decay_rate: v[2],
+            aggressive_order_self_excitation: v[3],
+            depletion_spread_widening_bps: v[4],
+        };
+        let m0 = evaluate_large_hawkes_order_book_resiliency(&mk(base));
+        assert!(m0.cumulative_replenishment_response > 0.40);
+        assert!(m0.spread_resiliency_probability > 0.40 && m0.spread_resiliency_probability < 0.90);
+        assert!(m0.resiliency_half_life_ms > 50.0 && m0.resiliency_half_life_ms < 500.0);
+        assert!(m0.residual_spread_at_250ms_bps < base[4]);
+
+        let dual_spec = LargeHawkesLobResiliencySpec {
+            baseline_replenishment_rate: Dual::<5>::variable(base[0], 0),
+            depletion_replenishment_excitation: Dual::<5>::variable(base[1], 1),
+            replenishment_decay_rate: Dual::<5>::variable(base[2], 2),
+            aggressive_order_self_excitation: Dual::<5>::variable(base[3], 3),
+            depletion_spread_widening_bps: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_large_hawkes_order_book_resiliency(&dual_spec);
+        let target = |m: &LargeHawkesLobResiliencyMetrics<f64>| {
+            100.0 * m.cumulative_replenishment_response
+                + 100.0 * m.spread_resiliency_probability
+                + m.resiliency_half_life_ms
+                + 10.0 * m.residual_spread_at_250ms_bps
+        };
+        let ad_val = Dual::<5>::from_f64(100.0) * md.cumulative_replenishment_response
+            + Dual::<5>::from_f64(100.0) * md.spread_resiliency_probability
+            + md.resiliency_half_life_ms
+            + Dual::<5>::from_f64(10.0) * md.residual_spread_at_250ms_bps;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_large_hawkes_order_book_resiliency(&mk(vp)))
+                - target(&evaluate_large_hawkes_order_book_resiliency(&mk(vm))))
+                / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

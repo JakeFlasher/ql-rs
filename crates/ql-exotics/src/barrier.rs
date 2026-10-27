@@ -4986,3 +4986,138 @@ mod baldi_caramellino_iovino_barrier_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Buchen (2001) — Image Options & Reflection Operator Barrier Valuation
+// ---------------------------------------------------------------------------
+
+/// Specification for the Buchen (2001, *Mathematical Finance* 11(3), 339–353)
+/// method-of-images operator `I_B[V](S) = (S / B)^{1 - 2r / sigma^2} V(B^2 / S)`
+/// for down-and-out / down-and-in barrier options.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BuchenImageOperatorBarrierSpec<S> {
+    /// Spot price `S_0` (`> B`, e.g. 105.0).
+    pub spot_price: S,
+    /// Lower knock-out barrier `B` (`< S_0`, e.g. 88.0).
+    pub lower_barrier: S,
+    /// Option strike `K` (e.g. 100.0).
+    pub strike_price: S,
+    /// Risk-free drift rate `r` (annualized, e.g. 0.038).
+    pub risk_free_rate: S,
+    /// Black-Scholes volatility `sigma` (annualized, e.g. 0.24).
+    pub volatility: S,
+}
+
+/// Output metrics for [`evaluate_buchen_image_operator_barrier_option`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BuchenImageOperatorBarrierMetrics<S> {
+    /// Buchen drift-reflection power weight `(B / S_0)^{2 r / sigma^2 - 1}`.
+    pub buchen_image_reflection_weight: S,
+    /// Reflected image spot coordinate `S_image = B^2 / S_0`.
+    pub reflected_image_spot: S,
+    /// Down-and-in call value via the Buchen image operator `I_B[C](S_0)`.
+    pub down_and_in_image_call_value: S,
+    /// Down-and-out call value `C(S_0) - I_B[C](S_0)`.
+    pub down_and_out_call_value: S,
+}
+
+/// Evaluates the Buchen (2001) image-option operator barrier valuation.
+#[inline]
+pub fn evaluate_buchen_image_operator_barrier_option<S: Real>(
+    spec: &BuchenImageOperatorBarrierSpec<S>,
+) -> BuchenImageOperatorBarrierMetrics<S> {
+    let s0 = spec.spot_price.max_val(S::from_f64(20.0));
+    let b = spec
+        .lower_barrier
+        .max_val(S::from_f64(10.0))
+        .min_val(s0 - S::from_f64(2.0));
+    let k = spec.strike_price.max_val(S::from_f64(20.0));
+    let r = spec.risk_free_rate;
+    let sig = spec.volatility.max_val(S::from_f64(0.05));
+
+    let power_exp = S::from_f64(2.0) * r / (sig * sig) - S::one();
+    let buchen_image_reflection_weight = ((b / s0).ln() * power_exp).exp();
+    let reflected_image_spot = b * b / s0;
+
+    // 1-year smooth Black-Scholes call approximation evaluated at S_0 and reflected spot B^2 / S_0
+    let df = (-r).exp();
+    let f_direct = s0 - k * df;
+    let std_direct = s0 * sig;
+    let vanilla_call = S::from_f64(0.5)
+        * (f_direct
+            + (f_direct * f_direct
+                + S::from_f64(std::f64::consts::FRAC_2_PI) * std_direct * std_direct)
+                .sqrt());
+
+    let f_img = reflected_image_spot - k * df;
+    let std_img = reflected_image_spot * sig;
+    let image_call_at_reflected = S::from_f64(0.5)
+        * (f_img
+            + (f_img * f_img + S::from_f64(std::f64::consts::FRAC_2_PI) * std_img * std_img)
+                .sqrt());
+
+    let down_and_in_image_call_value = buchen_image_reflection_weight * image_call_at_reflected;
+    let down_and_out_call_value =
+        (vanilla_call - down_and_in_image_call_value).max_val(S::from_f64(0.01));
+
+    BuchenImageOperatorBarrierMetrics {
+        buchen_image_reflection_weight,
+        reflected_image_spot,
+        down_and_in_image_call_value,
+        down_and_out_call_value,
+    }
+}
+
+#[cfg(test)]
+mod buchen_image_operator_barrier_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn buchen_image_operator_barrier_invariants_and_ad() {
+        let base = [105.0, 88.0, 100.0, 0.038, 0.24];
+        let mk = |v: [f64; 5]| BuchenImageOperatorBarrierSpec {
+            spot_price: v[0],
+            lower_barrier: v[1],
+            strike_price: v[2],
+            risk_free_rate: v[3],
+            volatility: v[4],
+        };
+        let m0 = evaluate_buchen_image_operator_barrier_option(&mk(base));
+        assert!(m0.buchen_image_reflection_weight > 0.5 && m0.buchen_image_reflection_weight < 1.2);
+        assert!(m0.reflected_image_spot < base[1]);
+        assert!(m0.down_and_in_image_call_value > 0.0);
+        assert!(m0.down_and_out_call_value > 0.0);
+
+        let dual_spec = BuchenImageOperatorBarrierSpec {
+            spot_price: Dual::<5>::variable(base[0], 0),
+            lower_barrier: Dual::<5>::variable(base[1], 1),
+            strike_price: Dual::<5>::variable(base[2], 2),
+            risk_free_rate: Dual::<5>::variable(base[3], 3),
+            volatility: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_buchen_image_operator_barrier_option(&dual_spec);
+        let target = |m: &BuchenImageOperatorBarrierMetrics<f64>| {
+            100.0 * m.buchen_image_reflection_weight
+                + m.reflected_image_spot
+                + 10.0 * m.down_and_in_image_call_value
+                + 10.0 * m.down_and_out_call_value
+        };
+        let ad_val = Dual::<5>::from_f64(100.0) * md.buchen_image_reflection_weight
+            + md.reflected_image_spot
+            + Dual::<5>::from_f64(10.0) * md.down_and_in_image_call_value
+            + Dual::<5>::from_f64(10.0) * md.down_and_out_call_value;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_buchen_image_operator_barrier_option(&mk(vp)))
+                - target(&evaluate_buchen_image_operator_barrier_option(&mk(vm))))
+                / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

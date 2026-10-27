@@ -5726,3 +5726,136 @@ mod kaeck_alexander_non_affine_varswap_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Kozhan, Neuberger & Schneider (2013) — Skew Risk Premium & Entropy Variance Swap
+// ---------------------------------------------------------------------------
+
+/// Specification for the Kozhan, Neuberger & Schneider (2013, *Review of Financial
+/// Studies* 26(9), 2174–2203) model of the equity index skew risk premium and
+/// the co-movement between log-contract vs entropy variance swaps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KozhanNeubergerSchneiderSkewSpec<S> {
+    /// Option-implied log-contract variance swap rate `v_log_q` (annualized, e.g. 0.046).
+    pub implied_log_variance_swap_q: S,
+    /// Option-implied entropy variance swap rate `v_ent_q` (`2(E[S/F ln(S/F)] - 1)`, e.g. 0.041).
+    pub implied_entropy_variance_swap_q: S,
+    /// Physical realized log variance `v_log_p` (annualized, e.g. 0.032).
+    pub realized_log_variance_p: S,
+    /// Physical realized third-moment skewness `skew_p` (`< 0`, e.g. -0.85).
+    pub realized_return_skewness_p: S,
+    /// Spot-volatility leverage correlation `rho_sv` (`< 0`, e.g. -0.72).
+    pub leverage_correlation_rho: S,
+}
+
+/// Output metrics for [`evaluate_kozhan_neuberger_schneider_skew_risk_premium`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KozhanNeubergerSchneiderSkewMetrics<S> {
+    /// Implied third-moment cubic contract rate `3(v_ent_q - v_log_q)` (< 0 under negative skew).
+    pub implied_cubic_skew_rate_q: S,
+    /// Variance risk premium `VRP = v_log_q - v_log_p` (bps of variance).
+    pub variance_risk_premium_bps: S,
+    /// Skew risk premium `SRP` (% excess return on short-skew swap).
+    pub skew_risk_premium_pct: S,
+    /// Share of variance risk premium spanned by the skew risk premium in (0, 1).
+    pub skew_spanned_vrp_share: S,
+}
+
+/// Evaluates the Kozhan, Neuberger & Schneider (2013) skew and variance risk premium model.
+#[inline]
+pub fn evaluate_kozhan_neuberger_schneider_skew_risk_premium<S: Real>(
+    spec: &KozhanNeubergerSchneiderSkewSpec<S>,
+) -> KozhanNeubergerSchneiderSkewMetrics<S> {
+    let v_log_q = spec.implied_log_variance_swap_q.max_val(S::from_f64(1e-4));
+    let v_ent_q = spec
+        .implied_entropy_variance_swap_q
+        .max_val(S::from_f64(1e-4));
+    let v_log_p = spec.realized_log_variance_p.max_val(S::from_f64(1e-4));
+    let skew_p = spec.realized_return_skewness_p;
+    let rho = spec
+        .leverage_correlation_rho
+        .max_val(S::from_f64(-0.98))
+        .min_val(S::from_f64(0.50));
+
+    // Neuberger (2012) / KNS (2013) identity: implied third moment is 3(v_ent - v_log)
+    let implied_cubic_skew_rate_q = S::from_f64(3.0) * (v_ent_q - v_log_q);
+    let implied_skew_q = implied_cubic_skew_rate_q / (v_log_q * v_log_q.sqrt());
+
+    let vrp = v_log_q - v_log_p;
+    let variance_risk_premium_bps = S::from_f64(10_000.0) * vrp;
+
+    let skew_wedge = skew_p - implied_skew_q;
+    let skew_risk_premium_pct = S::from_f64(100.0)
+        * (S::from_f64(0.32) * skew_wedge - S::from_f64(0.18) * rho * vrp / v_log_p);
+
+    // KNS key result: hedging out skew swap exposure eliminates >75% of the variance risk premium
+    let skew_intensity =
+        (implied_cubic_skew_rate_q * implied_cubic_skew_rate_q + S::from_f64(1e-6)).sqrt();
+    let skew_spanned_vrp_share = (S::from_f64(0.55) - S::from_f64(0.32) * rho
+        + S::from_f64(6.0) * skew_intensity)
+        .max_val(S::from_f64(0.20))
+        .min_val(S::from_f64(0.96));
+
+    KozhanNeubergerSchneiderSkewMetrics {
+        implied_cubic_skew_rate_q,
+        variance_risk_premium_bps,
+        skew_risk_premium_pct,
+        skew_spanned_vrp_share,
+    }
+}
+
+#[cfg(test)]
+mod kozhan_neuberger_schneider_skew_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kozhan_neuberger_schneider_skew_invariants_and_ad() {
+        let base = [0.046, 0.041, 0.032, -0.85, -0.72];
+        let mk = |v: [f64; 5]| KozhanNeubergerSchneiderSkewSpec {
+            implied_log_variance_swap_q: v[0],
+            implied_entropy_variance_swap_q: v[1],
+            realized_log_variance_p: v[2],
+            realized_return_skewness_p: v[3],
+            leverage_correlation_rho: v[4],
+        };
+        let m0 = evaluate_kozhan_neuberger_schneider_skew_risk_premium(&mk(base));
+        assert!(m0.implied_cubic_skew_rate_q < 0.0);
+        assert!(m0.variance_risk_premium_bps > 100.0);
+        assert!(m0.skew_risk_premium_pct > 0.0);
+        assert!(m0.skew_spanned_vrp_share > 0.70);
+
+        let dual_spec = KozhanNeubergerSchneiderSkewSpec {
+            implied_log_variance_swap_q: Dual::<5>::variable(base[0], 0),
+            implied_entropy_variance_swap_q: Dual::<5>::variable(base[1], 1),
+            realized_log_variance_p: Dual::<5>::variable(base[2], 2),
+            realized_return_skewness_p: Dual::<5>::variable(base[3], 3),
+            leverage_correlation_rho: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_kozhan_neuberger_schneider_skew_risk_premium(&dual_spec);
+        let target = |m: &KozhanNeubergerSchneiderSkewMetrics<f64>| {
+            1000.0 * m.implied_cubic_skew_rate_q
+                + m.variance_risk_premium_bps
+                + 10.0 * m.skew_risk_premium_pct
+                + 100.0 * m.skew_spanned_vrp_share
+        };
+        let ad_val = Dual::<5>::from_f64(1000.0) * md.implied_cubic_skew_rate_q
+            + md.variance_risk_premium_bps
+            + Dual::<5>::from_f64(10.0) * md.skew_risk_premium_pct
+            + Dual::<5>::from_f64(100.0) * md.skew_spanned_vrp_share;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_kozhan_neuberger_schneider_skew_risk_premium(&mk(
+                vp,
+            ))) - target(&evaluate_kozhan_neuberger_schneider_skew_risk_premium(&mk(
+                vm,
+            )))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

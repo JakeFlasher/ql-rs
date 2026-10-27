@@ -4950,3 +4950,137 @@ mod badoer_james_gap_filling_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Mauer & Lewellen (1987) — Tax-Timing Options in Callable Corporate Bonds
+// ---------------------------------------------------------------------------
+
+/// Specification for the Mauer & Lewellen (1987, *Journal of Financial and
+/// Quantitative Analysis* 22(1), 45–61) model of corporate debt tax-timing
+/// options: calling at par when rates fall vs open-market repurchase tax-loss
+/// harvesting when rates rise.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MauerLewellenTaxTimingBondSpec<S> {
+    /// Straight non-callable bond price `P_straight` per 100 par (e.g. 98.5).
+    pub straight_bond_price: S,
+    /// Contractual call price `K_call` per 100 par (e.g. 103.0).
+    pub contractual_call_price: S,
+    /// Bond price volatility `sigma_p` (price points over refunding horizon, e.g. 8.4).
+    pub bond_price_volatility: S,
+    /// Corporate marginal tax rate `tau_corp` in (0.10, 0.50) (e.g. 0.25).
+    pub corporate_tax_rate: S,
+    /// Refunding transaction cost `c_refund` per 100 par (e.g. 1.15).
+    pub refunding_transaction_cost: S,
+}
+
+/// Output metrics for [`evaluate_mauer_lewellen_tax_timing_callable_bond`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MauerLewellenTaxTimingBondMetrics<S> {
+    /// Issuer call option value when bond trades at premium (per 100 par).
+    pub issuer_call_option_value: S,
+    /// Issuer tax-loss repurchase option value when bond trades at discount (per 100 par).
+    pub tax_timing_repurchase_option_value: S,
+    /// Total straddle-like debt management value to the firm (`Call + TaxTiming`, per 100 par).
+    pub total_debt_management_option_value: S,
+    /// Equilibrium callable bond market price (`P_straight - CallOption`, per 100 par).
+    pub equilibrium_callable_bond_price: S,
+}
+
+/// Evaluates the Mauer & Lewellen (1987) tax-timing callable corporate bond model.
+#[inline]
+pub fn evaluate_mauer_lewellen_tax_timing_callable_bond<S: Real>(
+    spec: &MauerLewellenTaxTimingBondSpec<S>,
+) -> MauerLewellenTaxTimingBondMetrics<S> {
+    let p_str = spec.straight_bond_price.max_val(S::from_f64(50.0));
+    let k_call = spec.contractual_call_price.max_val(S::from_f64(95.0));
+    let sig_p = spec.bond_price_volatility.max_val(S::from_f64(0.5));
+    let tau = spec
+        .corporate_tax_rate
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.55));
+    let c_ref = spec.refunding_transaction_cost.max_val(S::from_f64(0.05));
+
+    // Smooth Bachelier call option above effective call strike K_call + c_ref / (1 - tau)
+    let eff_call_strike = k_call + c_ref / (S::one() - tau);
+    let call_diff = p_str - eff_call_strike;
+    let issuer_call_option_value = (S::one() - tau)
+        * S::from_f64(0.5)
+        * (call_diff + (call_diff * call_diff + S::from_f64(0.64) * sig_p * sig_p).sqrt());
+
+    // Smooth Bachelier put option for tax-loss harvesting below par (100 - c_ref / tau)
+    let eff_put_strike = S::from_f64(100.0) - c_ref / tau;
+    let put_diff = eff_put_strike - p_str;
+    let tax_timing_repurchase_option_value = tau
+        * S::from_f64(0.5)
+        * (put_diff + (put_diff * put_diff + S::from_f64(0.64) * sig_p * sig_p).sqrt());
+
+    let total_debt_management_option_value =
+        issuer_call_option_value + tax_timing_repurchase_option_value;
+    let equilibrium_callable_bond_price = p_str - issuer_call_option_value;
+
+    MauerLewellenTaxTimingBondMetrics {
+        issuer_call_option_value,
+        tax_timing_repurchase_option_value,
+        total_debt_management_option_value,
+        equilibrium_callable_bond_price,
+    }
+}
+
+#[cfg(test)]
+mod mauer_lewellen_tax_timing_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn mauer_lewellen_tax_timing_invariants_and_ad() {
+        let base = [98.5, 103.0, 8.4, 0.25, 1.15];
+        let mk = |v: [f64; 5]| MauerLewellenTaxTimingBondSpec {
+            straight_bond_price: v[0],
+            contractual_call_price: v[1],
+            bond_price_volatility: v[2],
+            corporate_tax_rate: v[3],
+            refunding_transaction_cost: v[4],
+        };
+        let m0 = evaluate_mauer_lewellen_tax_timing_callable_bond(&mk(base));
+        assert!(m0.issuer_call_option_value > 0.0);
+        assert!(m0.tax_timing_repurchase_option_value > 0.0);
+        assert!(m0.equilibrium_callable_bond_price < base[0]);
+
+        // Higher bond volatility increases both the call option and the tax-timing repurchase option
+        let mut hi_vol = base;
+        hi_vol[2] = 12.0;
+        let m_hi = evaluate_mauer_lewellen_tax_timing_callable_bond(&mk(hi_vol));
+        assert!(m_hi.total_debt_management_option_value > m0.total_debt_management_option_value);
+
+        let dual_spec = MauerLewellenTaxTimingBondSpec {
+            straight_bond_price: Dual::<5>::variable(base[0], 0),
+            contractual_call_price: Dual::<5>::variable(base[1], 1),
+            bond_price_volatility: Dual::<5>::variable(base[2], 2),
+            corporate_tax_rate: Dual::<5>::variable(base[3], 3),
+            refunding_transaction_cost: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_mauer_lewellen_tax_timing_callable_bond(&dual_spec);
+        let target = |m: &MauerLewellenTaxTimingBondMetrics<f64>| {
+            m.issuer_call_option_value
+                + m.tax_timing_repurchase_option_value
+                + m.total_debt_management_option_value
+                + m.equilibrium_callable_bond_price
+        };
+        let ad_val = md.issuer_call_option_value
+            + md.tax_timing_repurchase_option_value
+            + md.total_debt_management_option_value
+            + md.equilibrium_callable_bond_price;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_mauer_lewellen_tax_timing_callable_bond(&mk(vp)))
+                - target(&evaluate_mauer_lewellen_tax_timing_callable_bond(&mk(vm))))
+                / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

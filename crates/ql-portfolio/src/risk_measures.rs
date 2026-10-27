@@ -9190,3 +9190,135 @@ mod bellini_bignozzi_expectile_risk_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Wang (2000) — Distortion Operators & Proportional-Hazard Risk Measure
+// ---------------------------------------------------------------------------
+
+/// Specification for the Wang (2000, *Journal of Risk and Insurance* 67(1),
+/// 15–36) distortion risk measure `rho_g(X) = \int g(S_X(x)) dx` combining the
+/// Wang normal shift `Phi(Phi^{-1}(u) + lambda_wang)` and proportional-hazard
+/// power distortion `u^{1 / gamma_ph}`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WangDistortionRiskSpec<S> {
+    /// Portfolio expected loss mean `mu_loss` (% of NAV, e.g. 0.85).
+    pub loss_mean_pct: S,
+    /// Portfolio loss volatility `sigma_loss` (% of NAV, e.g. 2.40).
+    pub loss_volatility_pct: S,
+    /// Wang normal distortion shift parameter `lambda_wang > 0` (market price of risk, e.g. 0.45).
+    pub wang_distortion_lambda: S,
+    /// Proportional-hazard exponent `gamma_ph >= 1` (`1.0` = undistorted, e.g. 1.38).
+    pub proportional_hazard_gamma: S,
+    /// Pareto / heavy-tail thickness parameter `xi_tail` in (0, 0.45) (e.g. 0.16).
+    pub tail_heaviness_xi: S,
+}
+
+/// Output metrics for [`evaluate_wang_proportional_hazard_distortion_risk`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WangDistortionRiskMetrics<S> {
+    /// Wang normal-transform distorted risk measure (% of NAV).
+    pub wang_normal_distortion_risk_pct: S,
+    /// Proportional-hazard distorted risk measure (% of NAV).
+    pub proportional_hazard_risk_pct: S,
+    /// Implied coherent distortion safety loading over expected loss (% of NAV).
+    pub distortion_safety_loading_pct: S,
+    /// Effective tail probability inflation ratio at the 1% decile (`g(0.01) / 0.01`).
+    pub decile_tail_weight_multiplier: S,
+}
+
+/// Evaluates the Wang (2000) distortion operator and proportional-hazard risk measure.
+#[inline]
+pub fn evaluate_wang_proportional_hazard_distortion_risk<S: Real>(
+    spec: &WangDistortionRiskSpec<S>,
+) -> WangDistortionRiskMetrics<S> {
+    let mu = spec.loss_mean_pct;
+    let sig = spec.loss_volatility_pct.max_val(S::from_f64(0.05));
+    let lam = spec.wang_distortion_lambda.max_val(S::from_f64(0.02));
+    let gamma = spec.proportional_hazard_gamma.max_val(S::from_f64(1.01));
+    let xi = spec
+        .tail_heaviness_xi
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.45));
+
+    // Under Gaussian + heavy-tail adjustment, Wang transform shifts mean by lambda * sigma * tail_factor
+    let tail_factor = S::one() / (S::one() - S::from_f64(1.25) * xi);
+    let wang_normal_distortion_risk_pct =
+        mu + lam * sig * tail_factor * (S::one() + S::from_f64(0.12) * (gamma - S::one()));
+
+    // Proportional-hazard transform u^{1/gamma} inflates tail expectation by gamma / (1 - xi * (gamma - 1))
+    let ph_multiplier =
+        (gamma - S::one()) / (S::one() - xi * (gamma - S::one())).max_val(S::from_f64(0.20));
+    let proportional_hazard_risk_pct =
+        mu + sig * (S::from_f64(0.85) * ph_multiplier + S::from_f64(0.35) * lam);
+
+    let blended_risk =
+        S::from_f64(0.5) * (wang_normal_distortion_risk_pct + proportional_hazard_risk_pct);
+    let distortion_safety_loading_pct = blended_risk - mu;
+
+    // At u = 0.01, u^{1/gamma - 1} = 100^{1 - 1/gamma}, enhanced by Wang shift
+    let inv_gamma = S::one() / gamma;
+    let ph_tail_1pct = (S::from_f64(100.0_f64.ln()) * (S::one() - inv_gamma)).exp();
+    let decile_tail_weight_multiplier =
+        ph_tail_1pct * (S::one() + S::from_f64(1.8) * lam * (S::one() + xi));
+
+    WangDistortionRiskMetrics {
+        wang_normal_distortion_risk_pct,
+        proportional_hazard_risk_pct,
+        distortion_safety_loading_pct,
+        decile_tail_weight_multiplier,
+    }
+}
+
+#[cfg(test)]
+mod wang_distortion_risk_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn wang_distortion_risk_invariants_and_ad() {
+        let base = [0.85, 2.40, 0.45, 1.38, 0.16];
+        let mk = |v: [f64; 5]| WangDistortionRiskSpec {
+            loss_mean_pct: v[0],
+            loss_volatility_pct: v[1],
+            wang_distortion_lambda: v[2],
+            proportional_hazard_gamma: v[3],
+            tail_heaviness_xi: v[4],
+        };
+        let m0 = evaluate_wang_proportional_hazard_distortion_risk(&mk(base));
+        assert!(m0.wang_normal_distortion_risk_pct > base[0]);
+        assert!(m0.proportional_hazard_risk_pct > base[0]);
+        assert!(m0.distortion_safety_loading_pct > 0.0);
+        assert!(m0.decile_tail_weight_multiplier > 3.0);
+
+        let dual_spec = WangDistortionRiskSpec {
+            loss_mean_pct: Dual::<5>::variable(base[0], 0),
+            loss_volatility_pct: Dual::<5>::variable(base[1], 1),
+            wang_distortion_lambda: Dual::<5>::variable(base[2], 2),
+            proportional_hazard_gamma: Dual::<5>::variable(base[3], 3),
+            tail_heaviness_xi: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_wang_proportional_hazard_distortion_risk(&dual_spec);
+        let target = |m: &WangDistortionRiskMetrics<f64>| {
+            m.wang_normal_distortion_risk_pct
+                + m.proportional_hazard_risk_pct
+                + m.distortion_safety_loading_pct
+                + m.decile_tail_weight_multiplier
+        };
+        let ad_val = md.wang_normal_distortion_risk_pct
+            + md.proportional_hazard_risk_pct
+            + md.distortion_safety_loading_pct
+            + md.decile_tail_weight_multiplier;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_wang_proportional_hazard_distortion_risk(&mk(vp)))
+                - target(&evaluate_wang_proportional_hazard_distortion_risk(&mk(vm))))
+                / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

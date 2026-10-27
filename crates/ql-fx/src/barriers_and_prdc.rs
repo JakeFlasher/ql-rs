@@ -5063,3 +5063,134 @@ mod mueller_stathopoulos_vedolin_fx_corr_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Farhi, Fraiberger, Gabaix, Ranciere & Verdelhan (2015) — Crash Risk in Currency Markets
+// ---------------------------------------------------------------------------
+
+/// Specification for the Farhi, Fraiberger, Gabaix, Ranciere & Verdelhan (2015)
+/// two-component Gaussian-plus-disaster FX option and carry trade model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FarhiFraibergerGabaixFxCrashSpec<S> {
+    /// Foreign minus domestic interest-rate carry differential `r_for - r_dom` (annualized, e.g. 0.042).
+    pub interest_rate_carry_differential: S,
+    /// 25-delta FX risk reversal skew `RR_25d = sigma_call - sigma_put` (`< 0` for high-yielders, e.g. -0.028).
+    pub risk_reversal_25d_skew: S,
+    /// ATM Gaussian currency volatility `sigma_atm` (annualized, e.g. 0.105).
+    pub atm_gaussian_volatility: S,
+    /// Global disaster arrival probability `p_dis` (annualized, e.g. 0.035).
+    pub global_disaster_probability: S,
+    /// Currency crash resilience gap `b_for - b_dom` (`> 0` for fragile carry currency, e.g. 0.22).
+    pub disaster_depreciation_exposure: S,
+}
+
+/// Output metrics for [`evaluate_farhi_fraiberger_gabaix_ranciere_verdelhan_fx_crash`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FarhiFraibergerGabaixFxCrashMetrics<S> {
+    /// Disaster-component currency risk premium (% annualized).
+    pub disaster_crash_risk_premium_pct: S,
+    /// Gaussian diffusive currency risk premium (% annualized).
+    pub gaussian_diffusive_premium_pct: S,
+    /// Share of carry trade excess return explained by rare disaster crash risk in (0, 1).
+    pub disaster_share_of_carry_return: S,
+    /// Put-hedged carry trade excess return (% annualized).
+    pub crash_hedged_carry_return_pct: S,
+}
+
+/// Evaluates the Farhi, Fraiberger, Gabaix, Ranciere & Verdelhan (2015) currency crash risk model.
+#[inline]
+pub fn evaluate_farhi_fraiberger_gabaix_ranciere_verdelhan_fx_crash<S: Real>(
+    spec: &FarhiFraibergerGabaixFxCrashSpec<S>,
+) -> FarhiFraibergerGabaixFxCrashMetrics<S> {
+    let carry = spec.interest_rate_carry_differential;
+    let rr = spec.risk_reversal_25d_skew;
+    let sig_g = spec.atm_gaussian_volatility.max_val(S::from_f64(0.02));
+    let p_dis = spec
+        .global_disaster_probability
+        .max_val(S::from_f64(0.002))
+        .min_val(S::from_f64(0.25));
+    let b_crash = spec
+        .disaster_depreciation_exposure
+        .max_val(S::from_f64(0.01));
+
+    // Risk-neutral disaster intensity amplified by risk aversion and 25d risk-reversal skew
+    let rr_penalty = S::from_f64(0.5) * (-rr + (rr * rr + S::from_f64(1e-4)).sqrt());
+    let disaster_crash_risk_premium_pct = S::from_f64(100.0)
+        * (p_dis * ((S::from_f64(2.2) * b_crash).exp() - S::one())
+            + S::from_f64(0.45) * rr_penalty);
+
+    let gaussian_diffusive_premium_pct =
+        S::from_f64(100.0) * (S::from_f64(0.35) * carry + S::from_f64(1.2) * sig_g * sig_g);
+
+    let total_prem = disaster_crash_risk_premium_pct + gaussian_diffusive_premium_pct;
+    let disaster_share_of_carry_return = disaster_crash_risk_premium_pct / total_prem;
+
+    // Hedging via 25d OTM put removes the disaster premium at the cost of the risk-reversal skew
+    let crash_hedged_carry_return_pct =
+        gaussian_diffusive_premium_pct - S::from_f64(100.0) * S::from_f64(0.25) * rr_penalty;
+
+    FarhiFraibergerGabaixFxCrashMetrics {
+        disaster_crash_risk_premium_pct,
+        gaussian_diffusive_premium_pct,
+        disaster_share_of_carry_return,
+        crash_hedged_carry_return_pct,
+    }
+}
+
+#[cfg(test)]
+mod farhi_fraiberger_gabaix_fx_crash_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn farhi_fraiberger_gabaix_fx_crash_invariants_and_ad() {
+        let base = [0.042, -0.028, 0.105, 0.035, 0.22];
+        let mk = |v: [f64; 5]| FarhiFraibergerGabaixFxCrashSpec {
+            interest_rate_carry_differential: v[0],
+            risk_reversal_25d_skew: v[1],
+            atm_gaussian_volatility: v[2],
+            global_disaster_probability: v[3],
+            disaster_depreciation_exposure: v[4],
+        };
+        let m0 = evaluate_farhi_fraiberger_gabaix_ranciere_verdelhan_fx_crash(&mk(base));
+        assert!(m0.disaster_crash_risk_premium_pct > 1.0);
+        assert!(m0.gaussian_diffusive_premium_pct > 1.0);
+        assert!(
+            m0.disaster_share_of_carry_return > 0.25 && m0.disaster_share_of_carry_return < 0.85
+        );
+
+        let dual_spec = FarhiFraibergerGabaixFxCrashSpec {
+            interest_rate_carry_differential: Dual::<5>::variable(base[0], 0),
+            risk_reversal_25d_skew: Dual::<5>::variable(base[1], 1),
+            atm_gaussian_volatility: Dual::<5>::variable(base[2], 2),
+            global_disaster_probability: Dual::<5>::variable(base[3], 3),
+            disaster_depreciation_exposure: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_farhi_fraiberger_gabaix_ranciere_verdelhan_fx_crash(&dual_spec);
+        let target = |m: &FarhiFraibergerGabaixFxCrashMetrics<f64>| {
+            m.disaster_crash_risk_premium_pct
+                + m.gaussian_diffusive_premium_pct
+                + 100.0 * m.disaster_share_of_carry_return
+                + m.crash_hedged_carry_return_pct
+        };
+        let ad_val = md.disaster_crash_risk_premium_pct
+            + md.gaussian_diffusive_premium_pct
+            + Dual::<5>::from_f64(100.0) * md.disaster_share_of_carry_return
+            + md.crash_hedged_carry_return_pct;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd =
+                (target(&evaluate_farhi_fraiberger_gabaix_ranciere_verdelhan_fx_crash(&mk(vp)))
+                    - target(
+                        &evaluate_farhi_fraiberger_gabaix_ranciere_verdelhan_fx_crash(&mk(vm)),
+                    ))
+                    / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

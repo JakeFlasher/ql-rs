@@ -5950,3 +5950,130 @@ mod packer_zhu_cds_restructuring_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Hilscher, Pollet & Wilson (2015) — Equity-to-CDS Information Lead-Lag
+// ---------------------------------------------------------------------------
+
+/// Specification for the Hilscher, Pollet & Wilson (2015, *Review of Financial
+/// Studies* 28(2), 542–572) model of informed trading venue choice and
+/// equity-to-CDS spread lead-lag return predictability.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HilscherPolletWilsonLeadLagSpec<S> {
+    /// Contemporaneous equity log return `r_eq` (e.g. -0.045).
+    pub equity_return_shock: S,
+    /// Structural Merton credit-equity hedge elasticity `delta_cds_eq` (`< 0`, e.g. -4.2).
+    pub structural_cds_equity_elasticity: S,
+    /// CDS market bid-ask transaction cost `c_cds_bps` (bps, e.g. 14.5).
+    pub cds_bid_ask_cost_bps: S,
+    /// Equity market bid-ask transaction cost `c_eq_bps` (bps, e.g. 2.1).
+    pub equity_bid_ask_cost_bps: S,
+    /// Earnings/credit news event surprise intensity `I_news` (e.g. 1.35).
+    pub credit_event_news_intensity: S,
+}
+
+/// Output metrics for [`evaluate_hilscher_pollet_wilson_equity_to_cds_lead_lag`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HilscherPolletWilsonLeadLagMetrics<S> {
+    /// Share of informed credit traders routing to equity vs CDS market in (0, 1).
+    pub equity_informed_routing_share: S,
+    /// Contemporaneous same-day CDS spread adjustment (bps).
+    pub contemporaneous_cds_change_bps: S,
+    /// Predictable delayed lagged CDS spread adjustment over subsequent days (bps).
+    pub delayed_lead_lag_cds_change_bps: S,
+    /// Net CDS momentum / equity-lead trading signal (bps).
+    pub net_cds_trading_edge_bps: S,
+}
+
+/// Evaluates the Hilscher, Pollet & Wilson (2015) equity-to-CDS information flow model.
+#[inline]
+pub fn evaluate_hilscher_pollet_wilson_equity_to_cds_lead_lag<S: Real>(
+    spec: &HilscherPolletWilsonLeadLagSpec<S>,
+) -> HilscherPolletWilsonLeadLagMetrics<S> {
+    let r_eq = spec.equity_return_shock;
+    let elas = spec.structural_cds_equity_elasticity;
+    let c_cds = spec.cds_bid_ask_cost_bps.max_val(S::from_f64(1.0));
+    let c_eq = spec.equity_bid_ask_cost_bps.max_val(S::from_f64(0.2));
+    let news = spec.credit_event_news_intensity.max_val(S::from_f64(0.10));
+
+    // Informed traders prefer the lower-cost equity market unless news intensity is extreme
+    let cost_ratio = c_cds / (c_cds + S::from_f64(2.5) * c_eq * news);
+    let equity_informed_routing_share = cost_ratio
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.98));
+
+    let total_fundamental_cds_move_bps =
+        S::from_f64(100.0) * elas * r_eq * (S::one() + S::from_f64(0.20) * news);
+    let contemporaneous_cds_change_bps = (S::one()
+        - S::from_f64(0.65) * equity_informed_routing_share)
+        * total_fundamental_cds_move_bps;
+    let delayed_lead_lag_cds_change_bps =
+        total_fundamental_cds_move_bps - contemporaneous_cds_change_bps;
+
+    let abs_delayed = (delayed_lead_lag_cds_change_bps * delayed_lead_lag_cds_change_bps
+        + S::from_f64(0.25))
+    .sqrt();
+    let net_cds_trading_edge_bps = abs_delayed - c_cds;
+
+    HilscherPolletWilsonLeadLagMetrics {
+        equity_informed_routing_share,
+        contemporaneous_cds_change_bps,
+        delayed_lead_lag_cds_change_bps,
+        net_cds_trading_edge_bps,
+    }
+}
+
+#[cfg(test)]
+mod hilscher_pollet_wilson_lead_lag_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn hilscher_pollet_wilson_lead_lag_invariants_and_ad() {
+        let base = [-0.045, -4.2, 14.5, 2.1, 1.35];
+        let mk = |v: [f64; 5]| HilscherPolletWilsonLeadLagSpec {
+            equity_return_shock: v[0],
+            structural_cds_equity_elasticity: v[1],
+            cds_bid_ask_cost_bps: v[2],
+            equity_bid_ask_cost_bps: v[3],
+            credit_event_news_intensity: v[4],
+        };
+        let m0 = evaluate_hilscher_pollet_wilson_equity_to_cds_lead_lag(&mk(base));
+        assert!(m0.equity_informed_routing_share > 0.50);
+        assert!(m0.contemporaneous_cds_change_bps > 0.0);
+        assert!(m0.delayed_lead_lag_cds_change_bps > 0.0);
+
+        let dual_spec = HilscherPolletWilsonLeadLagSpec {
+            equity_return_shock: Dual::<5>::variable(base[0], 0),
+            structural_cds_equity_elasticity: Dual::<5>::variable(base[1], 1),
+            cds_bid_ask_cost_bps: Dual::<5>::variable(base[2], 2),
+            equity_bid_ask_cost_bps: Dual::<5>::variable(base[3], 3),
+            credit_event_news_intensity: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_hilscher_pollet_wilson_equity_to_cds_lead_lag(&dual_spec);
+        let target = |m: &HilscherPolletWilsonLeadLagMetrics<f64>| {
+            100.0 * m.equity_informed_routing_share
+                + m.contemporaneous_cds_change_bps
+                + m.delayed_lead_lag_cds_change_bps
+                + m.net_cds_trading_edge_bps
+        };
+        let ad_val = Dual::<5>::from_f64(100.0) * md.equity_informed_routing_share
+            + md.contemporaneous_cds_change_bps
+            + md.delayed_lead_lag_cds_change_bps
+            + md.net_cds_trading_edge_bps;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_hilscher_pollet_wilson_equity_to_cds_lead_lag(
+                &mk(vp),
+            )) - target(&evaluate_hilscher_pollet_wilson_equity_to_cds_lead_lag(
+                &mk(vm),
+            ))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

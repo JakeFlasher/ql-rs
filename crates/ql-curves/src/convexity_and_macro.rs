@@ -5294,3 +5294,137 @@ mod kozicki_tinsley_shifting_endpoint_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Orphanides & Wei (2012) — Evolving Macroeconomic Perceptions & Term Structure
+// ---------------------------------------------------------------------------
+
+/// Specification for the Orphanides & Wei (2012, *Journal of Economic Dynamics
+/// and Control* 36(2), 239–254) model of real-time recursive macro-VAR learning,
+/// survey forecast dispersion, and long-term Treasury yield sensitivity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OrphanidesWeiMacroLearningSpec<S> {
+    /// Perceived long-run output growth trend `g_hat` (annualized, e.g. 0.021).
+    pub perceived_growth_trend: S,
+    /// Real-time inflation persistence perception `rho_pi_hat` in (0.4, 0.96) (e.g. 0.82).
+    pub perceived_inflation_persistence: S,
+    /// Cross-sectional survey forecast dispersion `sigma_disp` (annualized, e.g. 0.0065).
+    pub survey_forecast_dispersion: S,
+    /// Constant-gain recursive VAR learning window parameter `nu_gain` in (0.01, 0.25) (e.g. 0.06).
+    pub constant_gain_parameter: S,
+    /// Current macro inflation-output shock `u_macro` (annualized, e.g. 0.008).
+    pub current_macro_shock: S,
+}
+
+/// Output metrics for [`evaluate_orphanides_wei_evolving_macro_term_structure`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OrphanidesWeiMacroLearningMetrics<S> {
+    /// Model-implied 10Y nominal yield under recursive VAR learning (bps).
+    pub learning_implied_10y_yield_bps: S,
+    /// Excess sensitivity of 10Y yield to current macro shock relative to fixed-parameter VAR.
+    pub excess_long_yield_sensitivity_ratio: S,
+    /// Learning-induced model uncertainty term premium (bps).
+    pub learning_uncertainty_term_premium_bps: S,
+    /// Perceived 5Y-5Y forward inflation expectation (bps).
+    pub perceived_5y5y_inflation_bps: S,
+}
+
+/// Evaluates the Orphanides & Wei (2012) evolving macroeconomic perceptions yield curve model.
+#[inline]
+pub fn evaluate_orphanides_wei_evolving_macro_term_structure<S: Real>(
+    spec: &OrphanidesWeiMacroLearningSpec<S>,
+) -> OrphanidesWeiMacroLearningMetrics<S> {
+    let g_hat = spec.perceived_growth_trend.max_val(S::from_f64(0.002));
+    let rho_pi = spec
+        .perceived_inflation_persistence
+        .max_val(S::from_f64(0.30))
+        .min_val(S::from_f64(0.96));
+    let sig_d = spec.survey_forecast_dispersion.max_val(S::from_f64(0.0005));
+    let nu = spec
+        .constant_gain_parameter
+        .max_val(S::from_f64(0.005))
+        .min_val(S::from_f64(0.35));
+    let u_m = spec.current_macro_shock;
+
+    let decay_10 = (S::one() - (S::from_f64(10.0) * rho_pi.ln()).exp())
+        / ((S::one() - rho_pi) * S::from_f64(10.0));
+    // Constant-gain parameter revision amplifies distant-horizon response
+    let excess_long_yield_sensitivity_ratio =
+        S::one() + S::from_f64(4.5) * nu / (S::one() - rho_pi + S::from_f64(0.08));
+
+    let perceived_5y5y_inflation_bps = S::from_f64(10_000.0)
+        * (S::from_f64(0.020)
+            + (decay_10 * excess_long_yield_sensitivity_ratio) * u_m
+            + S::from_f64(0.35) * sig_d);
+
+    let learning_uncertainty_term_premium_bps =
+        S::from_f64(10_000.0) * S::from_f64(1.35) * sig_d * (S::one() + S::from_f64(6.0) * nu)
+            / (S::one() - S::from_f64(0.65) * rho_pi);
+
+    let learning_implied_10y_yield_bps = S::from_f64(10_000.0) * g_hat
+        + perceived_5y5y_inflation_bps
+        + learning_uncertainty_term_premium_bps;
+
+    OrphanidesWeiMacroLearningMetrics {
+        learning_implied_10y_yield_bps,
+        excess_long_yield_sensitivity_ratio,
+        learning_uncertainty_term_premium_bps,
+        perceived_5y5y_inflation_bps,
+    }
+}
+
+#[cfg(test)]
+mod orphanides_wei_macro_learning_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn orphanides_wei_macro_learning_invariants_and_ad() {
+        let base = [0.021, 0.82, 0.0065, 0.06, 0.008];
+        let mk = |v: [f64; 5]| OrphanidesWeiMacroLearningSpec {
+            perceived_growth_trend: v[0],
+            perceived_inflation_persistence: v[1],
+            survey_forecast_dispersion: v[2],
+            constant_gain_parameter: v[3],
+            current_macro_shock: v[4],
+        };
+        let m0 = evaluate_orphanides_wei_evolving_macro_term_structure(&mk(base));
+        assert!(m0.learning_implied_10y_yield_bps > 350.0);
+        assert!(m0.excess_long_yield_sensitivity_ratio > 1.5);
+        assert!(m0.learning_uncertainty_term_premium_bps > 20.0);
+        assert!(m0.perceived_5y5y_inflation_bps > 200.0);
+
+        let dual_spec = OrphanidesWeiMacroLearningSpec {
+            perceived_growth_trend: Dual::<5>::variable(base[0], 0),
+            perceived_inflation_persistence: Dual::<5>::variable(base[1], 1),
+            survey_forecast_dispersion: Dual::<5>::variable(base[2], 2),
+            constant_gain_parameter: Dual::<5>::variable(base[3], 3),
+            current_macro_shock: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_orphanides_wei_evolving_macro_term_structure(&dual_spec);
+        let target = |m: &OrphanidesWeiMacroLearningMetrics<f64>| {
+            m.learning_implied_10y_yield_bps
+                + 100.0 * m.excess_long_yield_sensitivity_ratio
+                + m.learning_uncertainty_term_premium_bps
+                + m.perceived_5y5y_inflation_bps
+        };
+        let ad_val = md.learning_implied_10y_yield_bps
+            + Dual::<5>::from_f64(100.0) * md.excess_long_yield_sensitivity_ratio
+            + md.learning_uncertainty_term_premium_bps
+            + md.perceived_5y5y_inflation_bps;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_orphanides_wei_evolving_macro_term_structure(&mk(
+                vp,
+            ))) - target(&evaluate_orphanides_wei_evolving_macro_term_structure(&mk(
+                vm,
+            )))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

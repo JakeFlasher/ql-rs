@@ -9600,3 +9600,125 @@ mod boswijk_laeven_lalu_self_exciting_jump_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Aït-Sahalia & Xiu (2019) — Hausman Test for Market Microstructure Noise
+// ---------------------------------------------------------------------------
+
+/// Specification for the Aït-Sahalia & Xiu (2019, *Econometrica* 87(3),
+/// 1029–1068) Hausman test comparing simple Realized Volatility (`RV`, efficient
+/// under no noise, inconsistent under noise) against Quasi-Maximum Likelihood
+/// (`QMLE`, consistent under noise).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AitSahaliaXiuHausmanNoiseSpec<S> {
+    /// Simple realized variance `RV_n` (daily bps^2, e.g. 168.0).
+    pub simple_realized_variance: S,
+    /// Noise-robust QMLE integrated variance `IV_qmle` (daily bps^2, e.g. 114.0).
+    pub qmle_integrated_variance: S,
+    /// Estimated integrated quarticity `IQ_hat` (bps^4, e.g. 15_400.0).
+    pub integrated_quarticity: S,
+    /// Fourth moment of microstructure noise `E[epsilon^4]` (bps^4, e.g. 24.0).
+    pub noise_fourth_moment: S,
+    /// Intraday high-frequency sample size `n_obs` (e.g. 2_340.0).
+    pub sample_size_n: S,
+}
+
+/// Output metrics for [`evaluate_ait_sahalia_xiu_hausman_noise_test`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AitSahaliaXiuHausmanNoiseMetrics<S> {
+    /// Implied microstructure noise variance `a_hat^2 = (RV_n - IV_qmle) / (2 n_obs)` (bps^2).
+    pub implied_noise_variance: S,
+    /// Asymptotic Hausman variance difference `V_H` under the null of zero noise.
+    pub hausman_asymptotic_variance: S,
+    /// Studentized Hausman noise test statistic `H_n` (asymptotically `N(0,1)` or `chi^2_1`).
+    pub hausman_noise_z_statistic: S,
+    /// Optimal MSE shrinkage weight placed on simple `RV_n` vs `IV_qmle` in (0, 1).
+    pub optimal_rv_shrinkage_weight: S,
+}
+
+/// Evaluates the Aït-Sahalia & Xiu (2019) Hausman microstructure noise test.
+#[inline]
+pub fn evaluate_ait_sahalia_xiu_hausman_noise_test<S: Real>(
+    spec: &AitSahaliaXiuHausmanNoiseSpec<S>,
+) -> AitSahaliaXiuHausmanNoiseMetrics<S> {
+    let rv = spec.simple_realized_variance.max_val(S::from_f64(1.0));
+    let qmle = spec.qmle_integrated_variance.max_val(S::from_f64(1.0));
+    let iq = spec.integrated_quarticity.max_val(S::from_f64(10.0));
+    let e_eps4 = spec.noise_fourth_moment.max_val(S::from_f64(0.10));
+    let n = spec.sample_size_n.max_val(S::from_f64(50.0));
+
+    let wedge = rv - qmle;
+    let implied_noise_variance = S::from_f64(0.5)
+        * (wedge + (wedge * wedge + S::from_f64(1.0)).sqrt())
+        / (S::from_f64(2.0) * n);
+
+    // Under null of zero noise, Var(RV - QMLE) scales with 2 IQ / n + fourth-moment finite-sample term
+    let hausman_asymptotic_variance = (S::from_f64(2.0) * iq + S::from_f64(12.0) * e_eps4) / n;
+    let hausman_noise_z_statistic = wedge / hausman_asymptotic_variance.sqrt();
+
+    let mse_rv = wedge * wedge + S::from_f64(2.0) * iq / n;
+    let mse_qmle = S::from_f64(8.0) * qmle * (implied_noise_variance + S::from_f64(0.01)).sqrt()
+        / n.sqrt()
+        + S::from_f64(2.0) * iq / n;
+    let optimal_rv_shrinkage_weight = mse_qmle / (mse_rv + mse_qmle);
+
+    AitSahaliaXiuHausmanNoiseMetrics {
+        implied_noise_variance,
+        hausman_asymptotic_variance,
+        hausman_noise_z_statistic,
+        optimal_rv_shrinkage_weight,
+    }
+}
+
+#[cfg(test)]
+mod ait_sahalia_xiu_hausman_noise_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ait_sahalia_xiu_hausman_noise_invariants_and_ad() {
+        let base = [168.0, 114.0, 15_400.0, 24.0, 2_340.0];
+        let mk = |v: [f64; 5]| AitSahaliaXiuHausmanNoiseSpec {
+            simple_realized_variance: v[0],
+            qmle_integrated_variance: v[1],
+            integrated_quarticity: v[2],
+            noise_fourth_moment: v[3],
+            sample_size_n: v[4],
+        };
+        let m0 = evaluate_ait_sahalia_xiu_hausman_noise_test(&mk(base));
+        assert!(m0.implied_noise_variance > 0.0);
+        assert!(m0.hausman_noise_z_statistic > 4.0);
+        assert!(m0.optimal_rv_shrinkage_weight > 0.0 && m0.optimal_rv_shrinkage_weight < 0.50);
+
+        let dual_spec = AitSahaliaXiuHausmanNoiseSpec {
+            simple_realized_variance: Dual::<5>::variable(base[0], 0),
+            qmle_integrated_variance: Dual::<5>::variable(base[1], 1),
+            integrated_quarticity: Dual::<5>::variable(base[2], 2),
+            noise_fourth_moment: Dual::<5>::variable(base[3], 3),
+            sample_size_n: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_ait_sahalia_xiu_hausman_noise_test(&dual_spec);
+        let target = |m: &AitSahaliaXiuHausmanNoiseMetrics<f64>| {
+            1000.0 * m.implied_noise_variance
+                + m.hausman_asymptotic_variance
+                + 10.0 * m.hausman_noise_z_statistic
+                + 100.0 * m.optimal_rv_shrinkage_weight
+        };
+        let ad_val = Dual::<5>::from_f64(1000.0) * md.implied_noise_variance
+            + md.hausman_asymptotic_variance
+            + Dual::<5>::from_f64(10.0) * md.hausman_noise_z_statistic
+            + Dual::<5>::from_f64(100.0) * md.optimal_rv_shrinkage_weight;
+
+        let eps = 1e-5;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_ait_sahalia_xiu_hausman_noise_test(&mk(vp)))
+                - target(&evaluate_ait_sahalia_xiu_hausman_noise_test(&mk(vm))))
+                / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-3);
+        }
+    }
+}

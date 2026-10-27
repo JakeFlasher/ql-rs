@@ -6049,3 +6049,134 @@ mod paschke_prokopczuk_carma_spread_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Benth & Šaltytė-Benth (2007) — CAR(p) Temperature Volatility & Energy-Weather Spread
+// ---------------------------------------------------------------------------
+
+/// Specification for the Benth & Šaltytė-Benth (2007, *IJTAF* 10(5), 757–785)
+/// seasonal continuous-time autoregressive (`CAR(p)`) temperature model and
+/// energy-weather quanto/cross-spread option valuation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BenthSaltyteBenthWeatherSpreadSpec<S> {
+    /// Expected cumulative degree-day index `E[DD]` over contract period (e.g. 620.0).
+    pub expected_degree_day_index: S,
+    /// Temperature mean-reversion speed `alpha_temp` (per day, e.g. 0.24).
+    pub temperature_reversion_speed: S,
+    /// Seasonal daily temperature volatility `sigma_temp` (deg C / day^{1/2}, e.g. 2.6).
+    pub seasonal_temperature_vol: S,
+    /// Natural gas / power forward price `F_energy` (USD/MMBtu, e.g. 4.15).
+    pub energy_forward_price: S,
+    /// Temperature-energy price correlation `rho_te` in (-0.9, 0.9) (e.g. 0.56).
+    pub temperature_energy_correlation: S,
+}
+
+/// Output metrics for [`evaluate_benth_saltyte_benth_temperature_energy_spread`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BenthSaltyteBenthWeatherSpreadMetrics<S> {
+    /// CAR(1) Samuelson-attenuated degree-day swap volatility over 30-day contract.
+    pub degree_day_swap_volatility: S,
+    /// Fair degree-day forward rate under market price of weather risk.
+    pub weather_swap_forward_rate: S,
+    /// Quanto energy-weather cross-product covariance uplift (%).
+    pub quanto_temperature_energy_uplift_pct: S,
+    /// ATM energy-weather cross-spread option value (USD).
+    pub cross_weather_energy_option_value: S,
+}
+
+/// Evaluates the Benth & Šaltytė-Benth (2007) temperature-energy weather derivative model.
+#[inline]
+pub fn evaluate_benth_saltyte_benth_temperature_energy_spread<S: Real>(
+    spec: &BenthSaltyteBenthWeatherSpreadSpec<S>,
+) -> BenthSaltyteBenthWeatherSpreadMetrics<S> {
+    let dd0 = spec.expected_degree_day_index.max_val(S::from_f64(20.0));
+    let alpha = spec.temperature_reversion_speed.max_val(S::from_f64(0.02));
+    let sig_t = spec.seasonal_temperature_vol.max_val(S::from_f64(0.20));
+    let f_en = spec.energy_forward_price.max_val(S::from_f64(0.50));
+    let rho = spec
+        .temperature_energy_correlation
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+
+    let days = S::from_f64(30.0);
+    let atten = (S::one() - (-alpha * days).exp()) / alpha;
+    let degree_day_swap_volatility = sig_t * (days / (alpha * alpha) + atten / alpha).sqrt();
+
+    let weather_swap_forward_rate = dd0 + S::from_f64(0.18) * rho * degree_day_swap_volatility;
+
+    let energy_vol = S::from_f64(0.35);
+    let quanto_temperature_energy_uplift_pct =
+        S::from_f64(100.0) * rho * energy_vol * (degree_day_swap_volatility / dd0);
+
+    let joint_vol = f_en
+        * ((degree_day_swap_volatility / dd0) * (degree_day_swap_volatility / dd0)
+            + S::from_f64(2.0) * rho * energy_vol * (degree_day_swap_volatility / dd0)
+            + energy_vol * energy_vol)
+            .max_val(S::from_f64(0.01))
+            .sqrt();
+    let cross_weather_energy_option_value =
+        S::from_f64(0.39894228) * joint_vol * (dd0 / S::from_f64(100.0));
+
+    BenthSaltyteBenthWeatherSpreadMetrics {
+        degree_day_swap_volatility,
+        weather_swap_forward_rate,
+        quanto_temperature_energy_uplift_pct,
+        cross_weather_energy_option_value,
+    }
+}
+
+#[cfg(test)]
+mod benth_saltyte_benth_weather_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn benth_saltyte_benth_weather_invariants_and_ad() {
+        let base = [620.0, 0.24, 2.6, 4.15, 0.56];
+        let mk = |v: [f64; 5]| BenthSaltyteBenthWeatherSpreadSpec {
+            expected_degree_day_index: v[0],
+            temperature_reversion_speed: v[1],
+            seasonal_temperature_vol: v[2],
+            energy_forward_price: v[3],
+            temperature_energy_correlation: v[4],
+        };
+        let m0 = evaluate_benth_saltyte_benth_temperature_energy_spread(&mk(base));
+        assert!(m0.degree_day_swap_volatility > 10.0);
+        assert!(m0.weather_swap_forward_rate > base[0]);
+        assert!(m0.quanto_temperature_energy_uplift_pct > 0.0);
+        assert!(m0.cross_weather_energy_option_value > 0.0);
+
+        let dual_spec = BenthSaltyteBenthWeatherSpreadSpec {
+            expected_degree_day_index: Dual::<5>::variable(base[0], 0),
+            temperature_reversion_speed: Dual::<5>::variable(base[1], 1),
+            seasonal_temperature_vol: Dual::<5>::variable(base[2], 2),
+            energy_forward_price: Dual::<5>::variable(base[3], 3),
+            temperature_energy_correlation: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_benth_saltyte_benth_temperature_energy_spread(&dual_spec);
+        let target = |m: &BenthSaltyteBenthWeatherSpreadMetrics<f64>| {
+            m.degree_day_swap_volatility
+                + m.weather_swap_forward_rate
+                + 10.0 * m.quanto_temperature_energy_uplift_pct
+                + 10.0 * m.cross_weather_energy_option_value
+        };
+        let ad_val = md.degree_day_swap_volatility
+            + md.weather_swap_forward_rate
+            + Dual::<5>::from_f64(10.0) * md.quanto_temperature_energy_uplift_pct
+            + Dual::<5>::from_f64(10.0) * md.cross_weather_energy_option_value;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_benth_saltyte_benth_temperature_energy_spread(
+                &mk(vp),
+            )) - target(&evaluate_benth_saltyte_benth_temperature_energy_spread(
+                &mk(vm),
+            ))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

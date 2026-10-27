@@ -9811,3 +9811,136 @@ mod constantinides_ghosh_household_skewness_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Lettau & Wachter (2007) — Cash-Flow Duration & Downward-Sloping Equity Term Structure
+// ---------------------------------------------------------------------------
+
+/// Configuration for the Lettau & Wachter (2007, *Journal of Finance* 62(1),
+/// 55–92) cash-flow duration model where short-duration value stocks load
+/// heavily on priced cash-flow shocks while long-duration growth stocks are
+/// hedged by unpriced mean-reverting discount-rate shocks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LettauWachterDurationSdfConfig<S> {
+    /// Short-horizon dividend strip cash-flow duration `D_value` (years, e.g. 6.5).
+    pub value_strip_duration_years: S,
+    /// Long-horizon dividend strip cash-flow duration `D_growth` (years, e.g. 22.0).
+    pub growth_strip_duration_years: S,
+    /// Priced aggregate dividend growth volatility `sigma_d` (annualized, e.g. 0.115).
+    pub dividend_growth_volatility: S,
+    /// Market price of cash-flow risk persistence `phi_x` in (0.5, 0.98) (e.g. 0.87).
+    pub risk_price_persistence: S,
+    /// Unpriced discount-rate shock correlation with dividend growth `rho_dr` (`< 0`, e.g. -0.58).
+    pub discount_rate_cashflow_correlation: S,
+}
+
+/// Output report for [`evaluate_lettau_wachter_cash_flow_duration_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LettauWachterDurationSdfReport<S> {
+    /// Expected excess return on short-duration value strip (% annualized).
+    pub short_duration_value_return_pct: S,
+    /// Expected excess return on long-duration growth strip (% annualized).
+    pub long_duration_growth_return_pct: S,
+    /// Downward-sloping value-minus-growth equity term spread (% annualized).
+    pub value_minus_growth_duration_spread_pct: S,
+    /// Long-duration CAPM beta exaggeration ratio (`beta_CAPM(growth) / beta_CF(growth)` > 1).
+    pub growth_capm_beta_exaggeration: S,
+}
+
+/// Evaluates the Lettau & Wachter (2007) cash-flow duration SDF model.
+#[inline]
+pub fn evaluate_lettau_wachter_cash_flow_duration_sdf<S: Real>(
+    cfg: &LettauWachterDurationSdfConfig<S>,
+) -> LettauWachterDurationSdfReport<S> {
+    let d_val = cfg.value_strip_duration_years.max_val(S::from_f64(1.0));
+    let d_gro = cfg
+        .growth_strip_duration_years
+        .max_val(d_val + S::from_f64(2.0));
+    let sig_d = cfg.dividend_growth_volatility.max_val(S::from_f64(0.02));
+    let phi_x = cfg
+        .risk_price_persistence
+        .max_val(S::from_f64(0.30))
+        .min_val(S::from_f64(0.98));
+    let rho_dr = cfg
+        .discount_rate_cashflow_correlation
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(-0.05));
+
+    // Negative correlation between dividend shocks and discount-rate shocks hedges long-duration strips
+    let val_decay = (S::one() - (d_val * phi_x.ln()).exp()) / ((S::one() - phi_x) * d_val);
+    let gro_decay = (S::one() - (d_gro * phi_x.ln()).exp()) / ((S::one() - phi_x) * d_gro);
+
+    let base_cf_prem = S::from_f64(100.0) * S::from_f64(6.8) * sig_d * sig_d;
+    let short_duration_value_return_pct =
+        base_cf_prem * (S::one() + S::from_f64(0.55) * (-rho_dr) * val_decay);
+    let long_duration_growth_return_pct =
+        base_cf_prem * (S::one() - S::from_f64(0.45) * (-rho_dr) * (S::one() - gro_decay));
+
+    let value_minus_growth_duration_spread_pct =
+        short_duration_value_return_pct - long_duration_growth_return_pct;
+
+    // Unpriced discount-rate volatility inflates long-duration market CAPM beta without raising expected return
+    let growth_capm_beta_exaggeration = S::one()
+        + S::from_f64(0.035) * (d_gro - d_val) * (S::one() + (-rho_dr))
+            / (S::one() - S::from_f64(0.5) * phi_x);
+
+    LettauWachterDurationSdfReport {
+        short_duration_value_return_pct,
+        long_duration_growth_return_pct,
+        value_minus_growth_duration_spread_pct,
+        growth_capm_beta_exaggeration,
+    }
+}
+
+#[cfg(test)]
+mod lettau_wachter_duration_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn lettau_wachter_duration_sdf_invariants_and_ad() {
+        let base = [6.5, 22.0, 0.115, 0.87, -0.58];
+        let mk = |v: [f64; 5]| LettauWachterDurationSdfConfig {
+            value_strip_duration_years: v[0],
+            growth_strip_duration_years: v[1],
+            dividend_growth_volatility: v[2],
+            risk_price_persistence: v[3],
+            discount_rate_cashflow_correlation: v[4],
+        };
+        let r0 = evaluate_lettau_wachter_cash_flow_duration_sdf(&mk(base));
+        assert!(r0.short_duration_value_return_pct > r0.long_duration_growth_return_pct);
+        assert!(r0.value_minus_growth_duration_spread_pct > 1.5);
+        assert!(r0.growth_capm_beta_exaggeration > 1.2);
+
+        let dual_cfg = LettauWachterDurationSdfConfig {
+            value_strip_duration_years: Dual::<5>::variable(base[0], 0),
+            growth_strip_duration_years: Dual::<5>::variable(base[1], 1),
+            dividend_growth_volatility: Dual::<5>::variable(base[2], 2),
+            risk_price_persistence: Dual::<5>::variable(base[3], 3),
+            discount_rate_cashflow_correlation: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_lettau_wachter_cash_flow_duration_sdf(&dual_cfg);
+        let target = |r: &LettauWachterDurationSdfReport<f64>| {
+            r.short_duration_value_return_pct
+                + r.long_duration_growth_return_pct
+                + r.value_minus_growth_duration_spread_pct
+                + 10.0 * r.growth_capm_beta_exaggeration
+        };
+        let ad_val = rd.short_duration_value_return_pct
+            + rd.long_duration_growth_return_pct
+            + rd.value_minus_growth_duration_spread_pct
+            + Dual::<5>::from_f64(10.0) * rd.growth_capm_beta_exaggeration;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_lettau_wachter_cash_flow_duration_sdf(&mk(vp)))
+                - target(&evaluate_lettau_wachter_cash_flow_duration_sdf(&mk(vm))))
+                / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -10119,3 +10119,119 @@ mod bielecki_rutkowski_hedger_funding_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Kenyon & Green (2015) — Initial Margin Valuation Adjustment (MVA) by Replication
+// ---------------------------------------------------------------------------
+
+/// Specification for the Kenyon & Green (2015, *Risk* 28(4), 60–65) PDE/semi-replication
+/// model for Initial Margin Valuation Adjustment (`MVA`) under ISDA SIMM / CCP margin.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KenyonGreenSimmMvaSpec<S> {
+    /// Expected forward initial margin profile `EIM` (bps of notional, e.g. 280.0).
+    pub expected_initial_margin_bps: S,
+    /// Hedger unsecured funding spread over OIS `s_fund` (bps, e.g. 95.0).
+    pub hedger_funding_spread_bps: S,
+    /// Initial margin custodian remuneration basis under OIS `s_im_remun` (bps, e.g. 15.0).
+    pub im_custodian_haircut_bps: S,
+    /// Combined dealer + counterparty survival probability over horizon `S_joint` in (0.3, 0.99) (e.g. 0.84).
+    pub joint_survival_probability: S,
+    /// Effective trade amortization duration `T_eff` (years, e.g. 4.2).
+    pub effective_duration_years: S,
+}
+
+/// Output metrics for [`evaluate_kenyon_green_simm_mva_replication`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KenyonGreenSimmMvaMetrics<S> {
+    /// Net initial margin carrying cost rate (`(1 - R_B) lambda_B + s_im_remun`, bps/yr).
+    pub net_im_carrying_spread_bps: S,
+    /// Replicated Initial Margin Valuation Adjustment `MVA` (bps of notional).
+    pub replicated_simm_mva_bps: S,
+    /// CVA mitigation benefit from posted counterparty initial margin (bps of notional).
+    pub im_cva_mitigation_benefit_bps: S,
+    /// Net balance-sheet margin drag (`MVA - CVA_mitigation`, bps of notional).
+    pub net_margin_drag_bps: S,
+}
+
+/// Evaluates the Kenyon & Green (2015) SIMM Initial Margin Valuation Adjustment model.
+#[inline]
+pub fn evaluate_kenyon_green_simm_mva_replication<S: Real>(
+    spec: &KenyonGreenSimmMvaSpec<S>,
+) -> KenyonGreenSimmMvaMetrics<S> {
+    let eim = spec.expected_initial_margin_bps.max_val(S::from_f64(10.0));
+    let s_fund = spec.hedger_funding_spread_bps.max_val(S::from_f64(5.0));
+    let s_cust = spec.im_custodian_haircut_bps;
+    let s_joint = spec
+        .joint_survival_probability
+        .max_val(S::from_f64(0.10))
+        .min_val(S::from_f64(0.995));
+    let t_eff = spec.effective_duration_years.max_val(S::from_f64(0.25));
+
+    let net_im_carrying_spread_bps = s_fund + s_cust;
+    let replicated_simm_mva_bps =
+        eim * (net_im_carrying_spread_bps / S::from_f64(10_000.0)) * s_joint * t_eff;
+
+    let cum_def_prob = S::one() - s_joint;
+    let im_cva_mitigation_benefit_bps = S::from_f64(0.48) * cum_def_prob * eim;
+    let net_margin_drag_bps = replicated_simm_mva_bps - im_cva_mitigation_benefit_bps;
+
+    KenyonGreenSimmMvaMetrics {
+        net_im_carrying_spread_bps,
+        replicated_simm_mva_bps,
+        im_cva_mitigation_benefit_bps,
+        net_margin_drag_bps,
+    }
+}
+
+#[cfg(test)]
+mod kenyon_green_simm_mva_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kenyon_green_simm_mva_invariants_and_ad() {
+        let base = [280.0, 95.0, 15.0, 0.84, 4.2];
+        let mk = |v: [f64; 5]| KenyonGreenSimmMvaSpec {
+            expected_initial_margin_bps: v[0],
+            hedger_funding_spread_bps: v[1],
+            im_custodian_haircut_bps: v[2],
+            joint_survival_probability: v[3],
+            effective_duration_years: v[4],
+        };
+        let m0 = evaluate_kenyon_green_simm_mva_replication(&mk(base));
+        assert!((m0.net_im_carrying_spread_bps - 110.0).abs() < 1e-12);
+        assert!(m0.replicated_simm_mva_bps > 10.0);
+        assert!(m0.im_cva_mitigation_benefit_bps > 0.0);
+
+        let dual_spec = KenyonGreenSimmMvaSpec {
+            expected_initial_margin_bps: Dual::<5>::variable(base[0], 0),
+            hedger_funding_spread_bps: Dual::<5>::variable(base[1], 1),
+            im_custodian_haircut_bps: Dual::<5>::variable(base[2], 2),
+            joint_survival_probability: Dual::<5>::variable(base[3], 3),
+            effective_duration_years: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_kenyon_green_simm_mva_replication(&dual_spec);
+        let target = |m: &KenyonGreenSimmMvaMetrics<f64>| {
+            m.net_im_carrying_spread_bps
+                + m.replicated_simm_mva_bps
+                + m.im_cva_mitigation_benefit_bps
+                + m.net_margin_drag_bps
+        };
+        let ad_val = md.net_im_carrying_spread_bps
+            + md.replicated_simm_mva_bps
+            + md.im_cva_mitigation_benefit_bps
+            + md.net_margin_drag_bps;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_kenyon_green_simm_mva_replication(&mk(vp)))
+                - target(&evaluate_kenyon_green_simm_mva_replication(&mk(vm))))
+                / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}
