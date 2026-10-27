@@ -7067,3 +7067,174 @@ mod andersen_bollerslev_meddahi_rv_forecast_tests {
         }
     }
 }
+
+/// Configuration for Aït-Sahalia, Fan & Xiu (2010) refresh-time synchronized
+/// polarization QMLE high-frequency covariance estimator.
+///
+/// Reference: Aït-Sahalia, Y., Fan, J., & Xiu, D. (2010), "High-Frequency
+/// Covariance Estimates With Noisy and Asynchronous Financial Data",
+/// *Journal of the American Statistical Association* 105(492), 1504–1517.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AitSahaliaFanXiuSynchronizedQmleCovConfig<T: Real> {
+    /// Polarized sum-portfolio QMLE integrated variance $\widehat{IV}(X_1 + X_2)$.
+    pub polarized_plus_portfolio_qmle_iv: T,
+    /// Polarized difference-portfolio QMLE integrated variance $\widehat{IV}(X_1 - X_2)$.
+    pub polarized_minus_portfolio_qmle_iv: T,
+    /// Asset 1 QMLE integrated variance $\hat{\sigma}_1^2$.
+    pub asset_one_qmle_variance: T,
+    /// Asset 2 QMLE integrated variance $\hat{\sigma}_2^2$.
+    pub asset_two_qmle_variance: T,
+    /// Asynchronous Poisson non-trading arrival duration $\bar{\tau}_{\text{async}}$ (in seconds).
+    pub asynchronous_interarrival_seconds: T,
+    /// Average market microstructure noise variance $\eta^2$.
+    pub microstructure_noise_variance: T,
+}
+
+impl Default for AitSahaliaFanXiuSynchronizedQmleCovConfig<f64> {
+    fn default() -> Self {
+        Self {
+            polarized_plus_portfolio_qmle_iv: 0.00072,
+            polarized_minus_portfolio_qmle_iv: 0.00024,
+            asset_one_qmle_variance: 0.00025,
+            asset_two_qmle_variance: 0.00023,
+            asynchronous_interarrival_seconds: 4.5,
+            microstructure_noise_variance: 0.000018,
+        }
+    }
+}
+
+/// Output report for [`evaluate_ait_sahalia_fan_xiu_hayashi_yoshida_qmle_covariance`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AitSahaliaFanXiuSynchronizedQmleCovReport<T: Real> {
+    /// Polarized QMLE integrated covariance $\hat{\Sigma}_{12}^{\text{QMLE}} = \frac{1}{4}(\widehat{IV}(X_1+X_2) - \widehat{IV}(X_1-X_2))$.
+    pub qmle_integrated_covariance: T,
+    /// Consistent QMLE high-frequency correlation $\hat{\rho}_{12}^{\text{QMLE}}$.
+    pub qmle_synchronized_correlation: T,
+    /// Naive unsynchronized noisy sample correlation suffering Epps & microstructure attenuation.
+    pub epps_attenuated_naive_correlation: T,
+    /// Total Epps + microstructure correlation bias recovered by QMLE.
+    pub recovered_epps_noise_correlation_bias: T,
+    /// Asymptotic QMLE standard error scale $n_{\text{RT}}^{-1/4}$.
+    pub asymptotic_qmle_std_error: T,
+    /// Naive correlation Epps curve across 4 sampling intervals `[1s, 5s, 30s, 300s]`.
+    pub epps_sampling_correlation_curve: [T; 4],
+}
+
+/// Evaluates the Aït-Sahalia, Fan & Xiu (2010) refresh-time synchronized
+/// polarization QMLE estimator for high-frequency covariance and correlation.
+pub fn evaluate_ait_sahalia_fan_xiu_hayashi_yoshida_qmle_covariance<T: Real>(
+    cfg: &AitSahaliaFanXiuSynchronizedQmleCovConfig<T>,
+) -> AitSahaliaFanXiuSynchronizedQmleCovReport<T> {
+    let iv_plus = cfg.polarized_plus_portfolio_qmle_iv;
+    let iv_minus = cfg.polarized_minus_portfolio_qmle_iv;
+    let v1 = cfg.asset_one_qmle_variance;
+    let v2 = cfg.asset_two_qmle_variance;
+    let tau_async = cfg.asynchronous_interarrival_seconds;
+    let eta2 = cfg.microstructure_noise_variance;
+
+    let cov_qmle = T::from_f64(0.25) * (iv_plus - iv_minus);
+    let denom_vol = (v1 * v2).sqrt();
+    let rho_qmle = cov_qmle / denom_vol;
+
+    // Epps asynchronous factor at 5-second sampling and microstructure noise inflation
+    let dt_5s = T::from_f64(5.0);
+    let epps_factor = T::one() - (tau_async / dt_5s) * (T::one() - (-dt_5s / tau_async).exp());
+    let noise_factor = denom_vol / (denom_vol + T::from_f64(2.0) * eta2);
+    let rho_naive = rho_qmle * epps_factor * noise_factor;
+    let bias_rec = rho_qmle - rho_naive;
+
+    let n_refresh = T::from_f64(23400.0) / (tau_async + T::from_f64(1.0));
+    let std_err = (T::one() + T::from_f64(8.0) * eta2 / denom_vol).sqrt() / n_refresh.powf(0.25);
+
+    let grid_sec = [1.0_f64, 5.0, 30.0, 300.0];
+    let mut epps_curve = [T::zero(); 4];
+    for (idx, &sec) in grid_sec.iter().enumerate() {
+        let dt = T::from_f64(sec);
+        let ef = T::one() - (tau_async / dt) * (T::one() - (-dt / tau_async).exp());
+        let nf = denom_vol / (denom_vol + T::from_f64(2.0) * eta2 * (T::from_f64(5.0) / dt));
+        epps_curve[idx] = rho_qmle * ef * nf;
+    }
+
+    AitSahaliaFanXiuSynchronizedQmleCovReport {
+        qmle_integrated_covariance: cov_qmle,
+        qmle_synchronized_correlation: rho_qmle,
+        epps_attenuated_naive_correlation: rho_naive,
+        recovered_epps_noise_correlation_bias: bias_rec,
+        asymptotic_qmle_std_error: std_err,
+        epps_sampling_correlation_curve: epps_curve,
+    }
+}
+
+#[cfg(test)]
+mod ait_sahalia_fan_xiu_qmle_covariance_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ait_sahalia_fan_xiu_invariants_and_ad_parity() {
+        let cfg = AitSahaliaFanXiuSynchronizedQmleCovConfig::default();
+        let rep = evaluate_ait_sahalia_fan_xiu_hayashi_yoshida_qmle_covariance(&cfg);
+        assert!(rep.qmle_integrated_covariance > 0.0);
+        assert!(rep.qmle_synchronized_correlation > rep.epps_attenuated_naive_correlation);
+        assert!(rep.recovered_epps_noise_correlation_bias > 0.0);
+        assert!(rep.epps_sampling_correlation_curve[3] > rep.epps_sampling_correlation_curve[0]);
+
+        let inputs = [
+            cfg.polarized_plus_portfolio_qmle_iv,
+            cfg.polarized_minus_portfolio_qmle_iv,
+            cfg.asset_one_qmle_variance,
+            cfg.asset_two_qmle_variance,
+            cfg.asynchronous_interarrival_seconds,
+            cfg.microstructure_noise_variance,
+        ];
+        let dual_cfg = AitSahaliaFanXiuSynchronizedQmleCovConfig {
+            polarized_plus_portfolio_qmle_iv: Dual::<6>::variable(inputs[0], 0),
+            polarized_minus_portfolio_qmle_iv: Dual::<6>::variable(inputs[1], 1),
+            asset_one_qmle_variance: Dual::<6>::variable(inputs[2], 2),
+            asset_two_qmle_variance: Dual::<6>::variable(inputs[3], 3),
+            asynchronous_interarrival_seconds: Dual::<6>::variable(inputs[4], 4),
+            microstructure_noise_variance: Dual::<6>::variable(inputs[5], 5),
+        };
+        let ad_rep = evaluate_ait_sahalia_fan_xiu_hayashi_yoshida_qmle_covariance(&dual_cfg);
+        let ad_obj = ad_rep.qmle_synchronized_correlation
+            + ad_rep.epps_attenuated_naive_correlation
+            + ad_rep.asymptotic_qmle_std_error;
+
+        for j in 0..6 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_ait_sahalia_fan_xiu_hayashi_yoshida_qmle_covariance(
+                &AitSahaliaFanXiuSynchronizedQmleCovConfig {
+                    polarized_plus_portfolio_qmle_iv: p[0],
+                    polarized_minus_portfolio_qmle_iv: p[1],
+                    asset_one_qmle_variance: p[2],
+                    asset_two_qmle_variance: p[3],
+                    asynchronous_interarrival_seconds: p[4],
+                    microstructure_noise_variance: p[5],
+                },
+            );
+            let rm = evaluate_ait_sahalia_fan_xiu_hayashi_yoshida_qmle_covariance(
+                &AitSahaliaFanXiuSynchronizedQmleCovConfig {
+                    polarized_plus_portfolio_qmle_iv: m[0],
+                    polarized_minus_portfolio_qmle_iv: m[1],
+                    asset_one_qmle_variance: m[2],
+                    asset_two_qmle_variance: m[3],
+                    asynchronous_interarrival_seconds: m[4],
+                    microstructure_noise_variance: m[5],
+                },
+            );
+            let fp = rp.qmle_synchronized_correlation
+                + rp.epps_attenuated_naive_correlation
+                + rp.asymptotic_qmle_std_error;
+            let fm = rm.qmle_synchronized_correlation
+                + rm.epps_attenuated_naive_correlation
+                + rm.asymptotic_qmle_std_error;
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}

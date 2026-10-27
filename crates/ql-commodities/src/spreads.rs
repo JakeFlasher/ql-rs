@@ -4868,3 +4868,163 @@ mod kogan_livdan_yaron_oil_futures_tests {
         }
     }
 }
+
+/// Configuration for Gospodinov & Ng (2013) cross-commodity convenience yield
+/// principal components and inflation forecasting.
+///
+/// Reference: Gospodinov, N., & Ng, S. (2013), "Commodity Prices, Convenience
+/// Yields, and Inflation", *Review of Economics and Statistics* 95(1), 206–219.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GospodinovNgConvenienceYieldInflationConfig<T: Real> {
+    /// First principal component $PC_1^{\text{cy}}$ (global commodity inventory scarcity level).
+    pub convenience_yield_pc1_level: T,
+    /// Second principal component $PC_2^{\text{cy}}$ (industrial energy vs. agricultural slope).
+    pub convenience_yield_pc2_slope: T,
+    /// Lagged headline inflation anchor $\pi_{t-1}$.
+    pub lagged_headline_inflation: T,
+    /// Macroeconomic Phillips-curve output gap $\tilde{y}_t$.
+    pub macro_output_gap: T,
+    /// Convenience-yield predictive loading $\gamma_{cy} > 0$.
+    pub convenience_yield_inflation_loading: T,
+}
+
+impl Default for GospodinovNgConvenienceYieldInflationConfig<f64> {
+    fn default() -> Self {
+        Self {
+            convenience_yield_pc1_level: 0.032,
+            convenience_yield_pc2_slope: 0.015,
+            lagged_headline_inflation: 0.024,
+            macro_output_gap: 0.008,
+            convenience_yield_inflation_loading: 0.28,
+        }
+    }
+}
+
+/// Output report for [`evaluate_gospodinov_ng_convenience_yield_inflation_predictor`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GospodinovNgConvenienceYieldInflationReport<T: Real> {
+    /// Baseline Phillips-curve inflation forecast without commodity convenience yields.
+    pub macro_baseline_inflation_forecast: T,
+    /// Incremental cost-push inflation impulse predicted by $PC_1^{\text{cy}}$ and $PC_2^{\text{cy}}$.
+    pub convenience_yield_inflation_impulse: T,
+    /// One-year-ahead convenience-yield-augmented CPI inflation forecast.
+    pub augmented_one_year_inflation_forecast: T,
+    /// Out-of-sample RMSE reduction ratio from including commodity convenience yields.
+    pub out_of_sample_rmse_reduction_ratio: T,
+    /// Augmented inflation forecast curve across `[3M, 6M, 12M, 24M]` horizons.
+    pub horizon_inflation_forecasts: [T; 4],
+}
+
+/// Evaluates the Gospodinov & Ng (2013) inflation forecasting model driven by
+/// common principal components of cross-commodity net convenience yields.
+pub fn evaluate_gospodinov_ng_convenience_yield_inflation_predictor<T: Real>(
+    cfg: &GospodinovNgConvenienceYieldInflationConfig<T>,
+) -> GospodinovNgConvenienceYieldInflationReport<T> {
+    let pc1 = cfg.convenience_yield_pc1_level;
+    let pc2 = cfg.convenience_yield_pc2_slope;
+    let pi_lag = cfg.lagged_headline_inflation;
+    let y_gap = cfg.macro_output_gap;
+    let gam_cy = cfg.convenience_yield_inflation_loading;
+
+    let base_fc = T::from_f64(0.006) + T::from_f64(0.75) * pi_lag + T::from_f64(0.22) * y_gap;
+    let cy_impulse = gam_cy * (pc1 + T::from_f64(0.45) * pc2);
+    let aug_fc1y = base_fc + cy_impulse;
+
+    let signal_strength = cy_impulse * cy_impulse;
+    let noise_var = T::from_f64(0.00012) + T::from_f64(0.02) * pi_lag * pi_lag;
+    let rmse_red = T::one() - (noise_var / (noise_var + signal_strength)).sqrt();
+
+    let horizons = [0.25_f64, 0.50, 1.00, 2.00];
+    let mut curve = [T::zero(); 4];
+    for (idx, &h) in horizons.iter().enumerate() {
+        let tau = T::from_f64(h);
+        // Convenience yield scarcity peaks around 6-12M and mean-reverts over 24M
+        let hump = (tau * T::from_f64(1.35)) * (-T::from_f64(0.65) * tau).exp();
+        curve[idx] = base_fc + cy_impulse * (T::from_f64(0.60) + T::from_f64(0.75) * hump);
+    }
+
+    GospodinovNgConvenienceYieldInflationReport {
+        macro_baseline_inflation_forecast: base_fc,
+        convenience_yield_inflation_impulse: cy_impulse,
+        augmented_one_year_inflation_forecast: aug_fc1y,
+        out_of_sample_rmse_reduction_ratio: rmse_red,
+        horizon_inflation_forecasts: curve,
+    }
+}
+
+#[cfg(test)]
+mod gospodinov_ng_convenience_yield_inflation_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn gospodinov_ng_invariants_and_ad_parity() {
+        let cfg = GospodinovNgConvenienceYieldInflationConfig::default();
+        let rep = evaluate_gospodinov_ng_convenience_yield_inflation_predictor(&cfg);
+        assert!(rep.convenience_yield_inflation_impulse > 0.0);
+        assert!(rep.augmented_one_year_inflation_forecast > rep.macro_baseline_inflation_forecast);
+        assert!(
+            rep.out_of_sample_rmse_reduction_ratio > 0.0
+                && rep.out_of_sample_rmse_reduction_ratio < 1.0
+        );
+        assert!(
+            rep.horizon_inflation_forecasts
+                .iter()
+                .all(|v| v.is_finite() && *v > 0.0)
+        );
+
+        let inputs = [
+            cfg.convenience_yield_pc1_level,
+            cfg.convenience_yield_pc2_slope,
+            cfg.lagged_headline_inflation,
+            cfg.macro_output_gap,
+            cfg.convenience_yield_inflation_loading,
+        ];
+        let dual_cfg = GospodinovNgConvenienceYieldInflationConfig {
+            convenience_yield_pc1_level: Dual::<5>::variable(inputs[0], 0),
+            convenience_yield_pc2_slope: Dual::<5>::variable(inputs[1], 1),
+            lagged_headline_inflation: Dual::<5>::variable(inputs[2], 2),
+            macro_output_gap: Dual::<5>::variable(inputs[3], 3),
+            convenience_yield_inflation_loading: Dual::<5>::variable(inputs[4], 4),
+        };
+        let ad_rep = evaluate_gospodinov_ng_convenience_yield_inflation_predictor(&dual_cfg);
+        let ad_obj = ad_rep.augmented_one_year_inflation_forecast
+            + ad_rep.convenience_yield_inflation_impulse
+            + ad_rep.out_of_sample_rmse_reduction_ratio;
+
+        for j in 0..5 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_gospodinov_ng_convenience_yield_inflation_predictor(
+                &GospodinovNgConvenienceYieldInflationConfig {
+                    convenience_yield_pc1_level: p[0],
+                    convenience_yield_pc2_slope: p[1],
+                    lagged_headline_inflation: p[2],
+                    macro_output_gap: p[3],
+                    convenience_yield_inflation_loading: p[4],
+                },
+            );
+            let rm = evaluate_gospodinov_ng_convenience_yield_inflation_predictor(
+                &GospodinovNgConvenienceYieldInflationConfig {
+                    convenience_yield_pc1_level: m[0],
+                    convenience_yield_pc2_slope: m[1],
+                    lagged_headline_inflation: m[2],
+                    macro_output_gap: m[3],
+                    convenience_yield_inflation_loading: m[4],
+                },
+            );
+            let fp = rp.augmented_one_year_inflation_forecast
+                + rp.convenience_yield_inflation_impulse
+                + rp.out_of_sample_rmse_reduction_ratio;
+            let fm = rm.augmented_one_year_inflation_forecast
+                + rm.convenience_yield_inflation_impulse
+                + rm.out_of_sample_rmse_reduction_ratio;
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}

@@ -4724,3 +4724,170 @@ mod benzoni_fragile_beliefs_credit_tests {
         }
     }
 }
+
+/// Configuration for Oehmke & Zawadowski (2017) CDS market standardization,
+/// bond fragmentation, and negative-basis arbitrage anatomy.
+///
+/// Reference: Oehmke, M., & Zawadowski, A. (2017), "The Anatomy of the CDS
+/// Market", *Review of Financial Studies* 30(1), 80–119.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OehmkeZawadowskiCdsAnatomyConfig<T: Real> {
+    /// Number of separate underlying corporate bond issues $N_{\text{bonds}}$ (fragmentation proxy).
+    pub underlying_bond_issue_count: T,
+    /// Investor default-intensity belief disagreement $\Delta \lambda$ in basis points.
+    pub default_belief_disagreement_bps: T,
+    /// Baseline per-issue corporate bond transaction cost $c_{\text{bond},0}$ in basis points.
+    pub baseline_bond_illiquidity_bps: T,
+    /// Standardized single-name CDS transaction cost $c_{\text{CDS}}$ in basis points.
+    pub standardized_cds_transaction_cost_bps: T,
+    /// Arbitrageur balance-sheet funding cost $f_{\text{arb}}$ in basis points.
+    pub arbitrageur_funding_cost_bps: T,
+}
+
+impl Default for OehmkeZawadowskiCdsAnatomyConfig<f64> {
+    fn default() -> Self {
+        Self {
+            underlying_bond_issue_count: 14.0,
+            default_belief_disagreement_bps: 45.0,
+            baseline_bond_illiquidity_bps: 32.0,
+            standardized_cds_transaction_cost_bps: 8.5,
+            arbitrageur_funding_cost_bps: 28.0,
+        }
+    }
+}
+
+/// Output report for [`evaluate_oehmke_zawadowski_cds_market_standardization_basis`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OehmkeZawadowskiCdsAnatomyReport<T: Real> {
+    /// Effective fragmented corporate bond illiquidity cost $c_{\text{bond}}(N_{\text{bonds}})$ in bps.
+    pub fragmented_bond_illiquidity_bps: T,
+    /// Standardization liquidity advantage $c_{\text{bond}}(N_{\text{bonds}}) - c_{\text{CDS}} > 0$ in bps.
+    pub cds_standardization_advantage_bps: T,
+    /// Hedging demand component of net CDS notional (% of debt).
+    pub hedging_net_cds_notional_pct: T,
+    /// Speculative disagreement component of net CDS notional (% of debt).
+    pub speculative_net_cds_notional_pct: T,
+    /// Arbitrageur negative-basis position (% of debt).
+    pub arbitrage_basis_notional_pct: T,
+    /// Total equilibrium net CDS notional to total debt ratio (%).
+    pub total_net_cds_to_debt_pct: T,
+    /// Equilibrium negative CDS-bond basis in basis points.
+    pub equilibrium_cds_bond_basis_bps: T,
+}
+
+/// Evaluates the Oehmke & Zawadowski (2017) equilibrium model of single-name
+/// CDS markets where underlying bond fragmentation drives standardization
+/// migration of hedgers and speculators into CDS while basis arbitrageurs link
+/// the two markets.
+pub fn evaluate_oehmke_zawadowski_cds_market_standardization_basis<T: Real>(
+    cfg: &OehmkeZawadowskiCdsAnatomyConfig<T>,
+) -> OehmkeZawadowskiCdsAnatomyReport<T> {
+    let n_bonds = cfg.underlying_bond_issue_count;
+    let dis_bps = cfg.default_belief_disagreement_bps;
+    let c_bond0 = cfg.baseline_bond_illiquidity_bps;
+    let c_cds = cfg.standardized_cds_transaction_cost_bps;
+    let f_arb = cfg.arbitrageur_funding_cost_bps;
+
+    // Fragmentation increases search and ticket costs in the underlying bond market
+    let c_bond = c_bond0 * (T::one() + T::from_f64(0.18) * n_bonds.ln());
+    let std_adv = c_bond - c_cds;
+
+    let hedge_pct = T::from_f64(2.4) + T::from_f64(0.12) * std_adv;
+    let spec_pct = T::from_f64(0.085) * dis_bps * (std_adv / (c_cds + T::from_f64(10.0)));
+    let arb_pct = T::from_f64(0.045) * (dis_bps + std_adv) / (T::one() + T::from_f64(0.02) * f_arb);
+    let tot_notional_pct = hedge_pct + spec_pct + arb_pct;
+
+    // Negative CDS-bond basis bounded by funding cost + transaction costs
+    let basis_bps = -(T::from_f64(0.55) * f_arb + T::from_f64(0.35) * (c_bond + c_cds)
+        - T::from_f64(0.12) * dis_bps);
+
+    OehmkeZawadowskiCdsAnatomyReport {
+        fragmented_bond_illiquidity_bps: c_bond,
+        cds_standardization_advantage_bps: std_adv,
+        hedging_net_cds_notional_pct: hedge_pct,
+        speculative_net_cds_notional_pct: spec_pct,
+        arbitrage_basis_notional_pct: arb_pct,
+        total_net_cds_to_debt_pct: tot_notional_pct,
+        equilibrium_cds_bond_basis_bps: basis_bps,
+    }
+}
+
+#[cfg(test)]
+mod oehmke_zawadowski_cds_anatomy_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn oehmke_zawadowski_invariants_and_ad_parity() {
+        let cfg = OehmkeZawadowskiCdsAnatomyConfig::default();
+        let rep = evaluate_oehmke_zawadowski_cds_market_standardization_basis(&cfg);
+        assert!(rep.fragmented_bond_illiquidity_bps > cfg.baseline_bond_illiquidity_bps);
+        assert!(rep.cds_standardization_advantage_bps > 0.0);
+        assert!(rep.hedging_net_cds_notional_pct > 0.0);
+        assert!(rep.speculative_net_cds_notional_pct > 0.0);
+        assert!(rep.arbitrage_basis_notional_pct > 0.0);
+        assert!(
+            (rep.total_net_cds_to_debt_pct
+                - (rep.hedging_net_cds_notional_pct
+                    + rep.speculative_net_cds_notional_pct
+                    + rep.arbitrage_basis_notional_pct))
+                .abs()
+                < 1e-12
+        );
+        assert!(rep.equilibrium_cds_bond_basis_bps < 0.0);
+
+        let inputs = [
+            cfg.underlying_bond_issue_count,
+            cfg.default_belief_disagreement_bps,
+            cfg.baseline_bond_illiquidity_bps,
+            cfg.standardized_cds_transaction_cost_bps,
+            cfg.arbitrageur_funding_cost_bps,
+        ];
+        let dual_cfg = OehmkeZawadowskiCdsAnatomyConfig {
+            underlying_bond_issue_count: Dual::<5>::variable(inputs[0], 0),
+            default_belief_disagreement_bps: Dual::<5>::variable(inputs[1], 1),
+            baseline_bond_illiquidity_bps: Dual::<5>::variable(inputs[2], 2),
+            standardized_cds_transaction_cost_bps: Dual::<5>::variable(inputs[3], 3),
+            arbitrageur_funding_cost_bps: Dual::<5>::variable(inputs[4], 4),
+        };
+        let ad_rep = evaluate_oehmke_zawadowski_cds_market_standardization_basis(&dual_cfg);
+        let ad_obj = ad_rep.total_net_cds_to_debt_pct
+            + ad_rep.cds_standardization_advantage_bps
+            + ad_rep.equilibrium_cds_bond_basis_bps;
+
+        for j in 0..5 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_oehmke_zawadowski_cds_market_standardization_basis(
+                &OehmkeZawadowskiCdsAnatomyConfig {
+                    underlying_bond_issue_count: p[0],
+                    default_belief_disagreement_bps: p[1],
+                    baseline_bond_illiquidity_bps: p[2],
+                    standardized_cds_transaction_cost_bps: p[3],
+                    arbitrageur_funding_cost_bps: p[4],
+                },
+            );
+            let rm = evaluate_oehmke_zawadowski_cds_market_standardization_basis(
+                &OehmkeZawadowskiCdsAnatomyConfig {
+                    underlying_bond_issue_count: m[0],
+                    default_belief_disagreement_bps: m[1],
+                    baseline_bond_illiquidity_bps: m[2],
+                    standardized_cds_transaction_cost_bps: m[3],
+                    arbitrageur_funding_cost_bps: m[4],
+                },
+            );
+            let fp = rp.total_net_cds_to_debt_pct
+                + rp.cds_standardization_advantage_bps
+                + rp.equilibrium_cds_bond_basis_bps;
+            let fm = rm.total_net_cds_to_debt_pct
+                + rm.cds_standardization_advantage_bps
+                + rm.equilibrium_cds_bond_basis_bps;
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}

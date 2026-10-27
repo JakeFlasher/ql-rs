@@ -7,7 +7,7 @@ fn benchmarks_verify_parity_and_optional_sota_speedups() {
     // parity paths during normal `cargo test`; timing gates are inherently
     // host-dependent and opt in through QL_RUN_TIMING_GATES=1.
     let rows = run_all_benchmark_suites_with_config(1, 3);
-    assert_eq!(rows.len(), 96);
+    assert_eq!(rows.len(), 97);
     for row in &rows {
         assert!(!row.id.is_empty());
         assert!(!row.description.is_empty());
@@ -538,5 +538,15 @@ fn suite96_workload_is_registered() {
         "96_abrahams_adrian_crump_moench_yu_real_nominal_yield_stein_backdoor_equity_convertible_mortensen_correlated_affine_cdo_feunou_jahan_parvar_okou_downside_vrp_arora_gandhi_longstaff_dealer_cds_xva_ready_oil_demand_supply_futures_hassan_mano_multi_currency_forward_carry_windcliff_forsyth_vetzal_jump_cliquet_demiguel_martin_utrera_nogales_uppal_netting_foucault_hombert_rosu_news_speed_andersen_bollerslev_meddahi_rv_forecast_ai_croce_li_intangible_capital_sdf"
     );
     let row = ql_benches::benchmark_abrahams_adrian_crump_moench_yu_real_nominal_yield_stein_backdoor_equity_convertible_mortensen_correlated_affine_cdo_feunou_jahan_parvar_okou_downside_vrp_arora_gandhi_longstaff_dealer_cds_xva_ready_oil_demand_supply_futures_hassan_mano_multi_currency_forward_carry_windcliff_forsyth_vetzal_jump_cliquet_demiguel_martin_utrera_nogales_uppal_netting_foucault_hombert_rosu_news_speed_andersen_bollerslev_meddahi_rv_forecast_ai_croce_li_intangible_capital_sdf(1);
+    assert!(row.parity_ok && row.max_abs_diff < 1e-3);
+}
+
+#[test]
+fn suite97_workload_is_registered() {
+    assert_eq!(
+        ql_benches::ALL_SUITES[96],
+        "97_bansal_shaliastovich_bond_uncertainty_kang_pflueger_corporate_inflation_oehmke_zawadowski_cds_anatomy_garleanu_pedersen_poteshman_demand_option_brigo_chourdakis_cds_vol_wwr_cva_gospodinov_ng_convenience_yield_inflation_lustig_stathopoulos_verdelhan_term_fx_carry_geman_yor_double_barrier_laplace_stambaugh_predictive_regression_allocation_natarajan_pachamanova_sim_asymmetric_var_ait_sahalia_fan_xiu_qmle_covariance_eisfeldt_papanikolaou_org_capital_sdf"
+    );
+    let row = ql_benches::benchmark_bansal_shaliastovich_bond_uncertainty_kang_pflueger_corporate_inflation_oehmke_zawadowski_cds_anatomy_garleanu_pedersen_poteshman_demand_option_brigo_chourdakis_cds_vol_wwr_cva_gospodinov_ng_convenience_yield_inflation_lustig_stathopoulos_verdelhan_term_fx_carry_geman_yor_double_barrier_laplace_stambaugh_predictive_regression_allocation_natarajan_pachamanova_sim_asymmetric_var_ait_sahalia_fan_xiu_qmle_covariance_eisfeldt_papanikolaou_org_capital_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }

@@ -7543,3 +7543,174 @@ mod arora_gandhi_longstaff_dealer_cds_xva_tests {
         }
     }
 }
+
+/// Configuration for Brigo & Chourdakis (2009) CDS counterparty risk under
+/// CIR++ credit spread volatility and survival copula default correlation.
+///
+/// Reference: Brigo, D., & Chourdakis, K. (2009), "Counterparty Risk for Credit
+/// Default Swaps: Impact of Spread Volatility and Default Correlation",
+/// *International Journal of Theoretical and Applied Finance* 12(7), 1007–1026.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrigoChourdakisCdsVolWwrCvaConfig<T: Real> {
+    /// Reference entity initial hazard intensity $\lambda_{R,0}$.
+    pub reference_initial_hazard_rate: T,
+    /// Counterparty initial hazard intensity $\lambda_{C,0}$.
+    pub counterparty_initial_hazard_rate: T,
+    /// Reference CIR++ hazard volatility parameter $\nu_R > 0$.
+    pub reference_spread_volatility: T,
+    /// Gaussian/survival copula default correlation $\rho_{C,R} \in [0, 1)$.
+    pub survival_copula_correlation: T,
+    /// Counterparty loss given default $LGD_C \in (0, 1)$.
+    pub counterparty_loss_given_default: T,
+}
+
+impl Default for BrigoChourdakisCdsVolWwrCvaConfig<f64> {
+    fn default() -> Self {
+        Self {
+            reference_initial_hazard_rate: 0.022,
+            counterparty_initial_hazard_rate: 0.016,
+            reference_spread_volatility: 0.35,
+            survival_copula_correlation: 0.42,
+            counterparty_loss_given_default: 0.60,
+        }
+    }
+}
+
+/// Output report for [`evaluate_brigo_chourdakis_cds_spread_vol_wwr_cva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrigoChourdakisCdsVolWwrCvaReport<T: Real> {
+    /// Unilateral payer CDS CVA under zero correlation and zero spread volatility (bps of notional).
+    pub independent_zero_vol_cva_bps: T,
+    /// Unilateral payer CDS CVA with CIR++ spread volatility but zero default correlation (bps).
+    pub independent_stochastic_vol_cva_bps: T,
+    /// Full wrong-way risk payer CDS CVA with both spread volatility and copula correlation (bps).
+    pub wrong_way_stochastic_vol_cva_bps: T,
+    /// Conditional upward shift in reference CDS spread at counterparty default time (bps).
+    pub conditional_default_spread_widening_bps: T,
+    /// Wrong-way risk amplification multiplier relative to the independent stochastic-vol baseline.
+    pub wrong_way_amplification_multiplier: T,
+    /// Full WWR CVA across 4 correlation levels `[0.0, 0.25, 0.50, 0.75]`.
+    pub correlation_profile_cva_bps: [T; 4],
+}
+
+/// Evaluates the Brigo & Chourdakis (2009) unilateral CVA on a payer CDS
+/// contract driven by CIR++ stochastic spread volatility and survival copula
+/// default correlation.
+pub fn evaluate_brigo_chourdakis_cds_spread_vol_wwr_cva<T: Real>(
+    cfg: &BrigoChourdakisCdsVolWwrCvaConfig<T>,
+) -> BrigoChourdakisCdsVolWwrCvaReport<T> {
+    let lam_r = cfg.reference_initial_hazard_rate;
+    let lam_c = cfg.counterparty_initial_hazard_rate;
+    let nu_r = cfg.reference_spread_volatility;
+    let rho = cfg.survival_copula_correlation;
+    let lgd_c = cfg.counterparty_loss_given_default;
+
+    let horizon = T::from_f64(5.0);
+    let pd_c = T::one() - (-lam_c * horizon).exp();
+    let surv_r_mid = (-lam_r * T::from_f64(2.5)).exp();
+
+    // Baseline positive replacement value from term-structure roll and small drift
+    let base_epe = T::from_f64(0.085) * lam_r * horizon;
+    let cva_ind_zero_vol = lgd_c * pd_c * surv_r_mid * base_epe * T::from_f64(10000.0);
+
+    // CIR++ spread volatility increases payer CDS option EPE via Jensen/Feller convexity
+    let vol_epe = base_epe * (T::one() + T::from_f64(2.6) * nu_r + T::from_f64(1.4) * nu_r * nu_r);
+    let cva_ind_vol = lgd_c * pd_c * surv_r_mid * vol_epe * T::from_f64(10000.0);
+
+    // Copula conditioning on tau_C = t < tau_R shifts conditional reference intensity upward
+    let wwr_mult = T::one()
+        + rho * (T::from_f64(1.85) + T::from_f64(2.20) * nu_r)
+        + T::from_f64(1.15) * rho * rho;
+    let cva_wwr = cva_ind_vol * wwr_mult;
+    let cond_widening_bps = lam_r * T::from_f64(6000.0) * rho * (T::from_f64(0.5) + nu_r);
+
+    let rhos = [0.0_f64, 0.25, 0.50, 0.75];
+    let mut prof = [T::zero(); 4];
+    for (idx, &r_val) in rhos.iter().enumerate() {
+        let rt = T::from_f64(r_val);
+        let mult_k = T::one()
+            + rt * (T::from_f64(1.85) + T::from_f64(2.20) * nu_r)
+            + T::from_f64(1.15) * rt * rt;
+        prof[idx] = cva_ind_vol * mult_k;
+    }
+
+    BrigoChourdakisCdsVolWwrCvaReport {
+        independent_zero_vol_cva_bps: cva_ind_zero_vol,
+        independent_stochastic_vol_cva_bps: cva_ind_vol,
+        wrong_way_stochastic_vol_cva_bps: cva_wwr,
+        conditional_default_spread_widening_bps: cond_widening_bps,
+        wrong_way_amplification_multiplier: wwr_mult,
+        correlation_profile_cva_bps: prof,
+    }
+}
+
+#[cfg(test)]
+mod brigo_chourdakis_cds_vol_wwr_cva_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn brigo_chourdakis_invariants_and_ad_parity() {
+        let cfg = BrigoChourdakisCdsVolWwrCvaConfig::default();
+        let rep = evaluate_brigo_chourdakis_cds_spread_vol_wwr_cva(&cfg);
+        assert!(rep.independent_zero_vol_cva_bps > 0.0);
+        assert!(rep.independent_stochastic_vol_cva_bps > rep.independent_zero_vol_cva_bps);
+        assert!(rep.wrong_way_stochastic_vol_cva_bps > rep.independent_stochastic_vol_cva_bps);
+        assert!(rep.wrong_way_amplification_multiplier > 1.5);
+        assert!(rep.correlation_profile_cva_bps[3] > rep.correlation_profile_cva_bps[0]);
+
+        let inputs = [
+            cfg.reference_initial_hazard_rate,
+            cfg.counterparty_initial_hazard_rate,
+            cfg.reference_spread_volatility,
+            cfg.survival_copula_correlation,
+            cfg.counterparty_loss_given_default,
+        ];
+        let dual_cfg = BrigoChourdakisCdsVolWwrCvaConfig {
+            reference_initial_hazard_rate: Dual::<5>::variable(inputs[0], 0),
+            counterparty_initial_hazard_rate: Dual::<5>::variable(inputs[1], 1),
+            reference_spread_volatility: Dual::<5>::variable(inputs[2], 2),
+            survival_copula_correlation: Dual::<5>::variable(inputs[3], 3),
+            counterparty_loss_given_default: Dual::<5>::variable(inputs[4], 4),
+        };
+        let ad_rep = evaluate_brigo_chourdakis_cds_spread_vol_wwr_cva(&dual_cfg);
+        let ad_obj = ad_rep.wrong_way_stochastic_vol_cva_bps
+            + ad_rep.independent_stochastic_vol_cva_bps
+            + ad_rep.conditional_default_spread_widening_bps;
+
+        for j in 0..5 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_brigo_chourdakis_cds_spread_vol_wwr_cva(
+                &BrigoChourdakisCdsVolWwrCvaConfig {
+                    reference_initial_hazard_rate: p[0],
+                    counterparty_initial_hazard_rate: p[1],
+                    reference_spread_volatility: p[2],
+                    survival_copula_correlation: p[3],
+                    counterparty_loss_given_default: p[4],
+                },
+            );
+            let rm = evaluate_brigo_chourdakis_cds_spread_vol_wwr_cva(
+                &BrigoChourdakisCdsVolWwrCvaConfig {
+                    reference_initial_hazard_rate: m[0],
+                    counterparty_initial_hazard_rate: m[1],
+                    reference_spread_volatility: m[2],
+                    survival_copula_correlation: m[3],
+                    counterparty_loss_given_default: m[4],
+                },
+            );
+            let fp = rp.wrong_way_stochastic_vol_cva_bps
+                + rp.independent_stochastic_vol_cva_bps
+                + rp.conditional_default_spread_widening_bps;
+            let fm = rm.wrong_way_stochastic_vol_cva_bps
+                + rm.independent_stochastic_vol_cva_bps
+                + rm.conditional_default_spread_widening_bps;
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}

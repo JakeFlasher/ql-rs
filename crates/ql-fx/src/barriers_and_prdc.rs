@@ -3864,3 +3864,158 @@ mod jorda_taylor_feer_carry_tests {
         }
     }
 }
+
+/// Configuration for Lustig, Stathopoulos & Verdelhan (2019) downward-sloping
+/// term structure of currency carry trade risk premia.
+///
+/// Reference: Lustig, H., Stathopoulos, A., & Verdelhan, A. (2019),
+/// "The Term Structure of Currency Carry Trade Risk Premia",
+/// *American Economic Review* 109(12), 4142–4177.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LustigStathopoulosVerdelhanTermCarryConfig<T: Real> {
+    /// Short-horizon 1-month FX carry trade expected excess return $rx_t^{\text{FX}}(0)$.
+    pub short_horizon_fx_carry_premium: T,
+    /// Domestic (low-rate funding currency) 10-year local bond term premium $TP_d(10)$.
+    pub funding_currency_bond_term_premium: T,
+    /// Foreign (high-rate investment currency) 10-year local bond term premium $TP_f(10) < TP_d(10)$.
+    pub investment_currency_bond_term_premium: T,
+    /// Mean-reversion speed $\kappa_z$ of country-specific pricing kernel state variable.
+    pub country_factor_mean_reversion: T,
+    /// Permanent global pricing-kernel volatility share $\omega_{\text{perm}} \in (0, 1)$.
+    pub permanent_sdf_component_share: T,
+}
+
+impl Default for LustigStathopoulosVerdelhanTermCarryConfig<f64> {
+    fn default() -> Self {
+        Self {
+            short_horizon_fx_carry_premium: 0.048,
+            funding_currency_bond_term_premium: 0.024,
+            investment_currency_bond_term_premium: -0.012,
+            country_factor_mean_reversion: 0.28,
+            permanent_sdf_component_share: 0.78,
+        }
+    }
+}
+
+/// Output report for [`evaluate_lustig_stathopoulos_verdelhan_term_structure_fx_carry`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LustigStathopoulosVerdelhanTermCarryReport<T: Real> {
+    /// Local-currency 10-year bond term premium differential $TP_f(10) - TP_d(10) < 0$.
+    pub local_bond_term_premium_differential: T,
+    /// Ten-year bond-funded currency carry expected excess return.
+    pub ten_year_bond_carry_excess_return: T,
+    /// Short-minus-long maturity carry term spread $rx^{\text{carry}}(1\text{Y}) - rx^{\text{carry}}(10\text{Y}) > 0$.
+    pub short_minus_long_carry_slope: T,
+    /// Long-horizon uncovered return parity convergence ratio.
+    pub long_horizon_urp_convergence_ratio: T,
+    /// Currency bond carry expected excess return across maturities `[1Y, 2Y, 5Y, 10Y]`.
+    pub maturity_carry_excess_returns: [T; 4],
+}
+
+/// Evaluates the Lustig, Stathopoulos & Verdelhan (2019) term structure of
+/// currency carry trade risk premia, demonstrating how negative local bond
+/// term premium differentials offset short-term FX carry at long maturities.
+pub fn evaluate_lustig_stathopoulos_verdelhan_term_structure_fx_carry<T: Real>(
+    cfg: &LustigStathopoulosVerdelhanTermCarryConfig<T>,
+) -> LustigStathopoulosVerdelhanTermCarryReport<T> {
+    let rx0 = cfg.short_horizon_fx_carry_premium;
+    let tp_d = cfg.funding_currency_bond_term_premium;
+    let tp_f = cfg.investment_currency_bond_term_premium;
+    let kappa = cfg.country_factor_mean_reversion;
+    let w_perm = cfg.permanent_sdf_component_share;
+
+    let tp_diff10 = tp_f - tp_d;
+    let tenors = [1.0_f64, 2.0, 5.0, 10.0];
+    let mut curve = [T::zero(); 4];
+    for (idx, &tau) in tenors.iter().enumerate() {
+        let n = T::from_f64(tau);
+        let bn = (T::one() - (-kappa * n).exp()) / (kappa * n);
+        // As maturity n grows, local bond term premium differential offsets short-rate carry
+        let offset_weight = (T::one() - bn) * (T::from_f64(0.65) + T::from_f64(0.35) * w_perm);
+        curve[idx] = rx0 * bn + tp_diff10 * offset_weight;
+    }
+
+    let carry10 = curve[3];
+    let slope = curve[0] - carry10;
+    let urp_conv =
+        T::one() - (carry10 * carry10 + T::from_f64(1e-6)).sqrt() / (rx0 + T::from_f64(1e-6));
+
+    LustigStathopoulosVerdelhanTermCarryReport {
+        local_bond_term_premium_differential: tp_diff10,
+        ten_year_bond_carry_excess_return: carry10,
+        short_minus_long_carry_slope: slope,
+        long_horizon_urp_convergence_ratio: urp_conv,
+        maturity_carry_excess_returns: curve,
+    }
+}
+
+#[cfg(test)]
+mod lustig_stathopoulos_verdelhan_term_carry_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn lustig_stathopoulos_verdelhan_invariants_and_ad_parity() {
+        let cfg = LustigStathopoulosVerdelhanTermCarryConfig::default();
+        let rep = evaluate_lustig_stathopoulos_verdelhan_term_structure_fx_carry(&cfg);
+        assert!(rep.local_bond_term_premium_differential < 0.0);
+        assert!(rep.short_minus_long_carry_slope > 0.02);
+        assert!(rep.maturity_carry_excess_returns[0] > rep.maturity_carry_excess_returns[1]);
+        assert!(rep.maturity_carry_excess_returns[1] > rep.maturity_carry_excess_returns[2]);
+        assert!(rep.maturity_carry_excess_returns[2] > rep.maturity_carry_excess_returns[3]);
+
+        let inputs = [
+            cfg.short_horizon_fx_carry_premium,
+            cfg.funding_currency_bond_term_premium,
+            cfg.investment_currency_bond_term_premium,
+            cfg.country_factor_mean_reversion,
+            cfg.permanent_sdf_component_share,
+        ];
+        let dual_cfg = LustigStathopoulosVerdelhanTermCarryConfig {
+            short_horizon_fx_carry_premium: Dual::<5>::variable(inputs[0], 0),
+            funding_currency_bond_term_premium: Dual::<5>::variable(inputs[1], 1),
+            investment_currency_bond_term_premium: Dual::<5>::variable(inputs[2], 2),
+            country_factor_mean_reversion: Dual::<5>::variable(inputs[3], 3),
+            permanent_sdf_component_share: Dual::<5>::variable(inputs[4], 4),
+        };
+        let ad_rep = evaluate_lustig_stathopoulos_verdelhan_term_structure_fx_carry(&dual_cfg);
+        let ad_obj = ad_rep.ten_year_bond_carry_excess_return
+            + ad_rep.maturity_carry_excess_returns[0]
+            + ad_rep.long_horizon_urp_convergence_ratio;
+
+        for j in 0..5 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_lustig_stathopoulos_verdelhan_term_structure_fx_carry(
+                &LustigStathopoulosVerdelhanTermCarryConfig {
+                    short_horizon_fx_carry_premium: p[0],
+                    funding_currency_bond_term_premium: p[1],
+                    investment_currency_bond_term_premium: p[2],
+                    country_factor_mean_reversion: p[3],
+                    permanent_sdf_component_share: p[4],
+                },
+            );
+            let rm = evaluate_lustig_stathopoulos_verdelhan_term_structure_fx_carry(
+                &LustigStathopoulosVerdelhanTermCarryConfig {
+                    short_horizon_fx_carry_premium: m[0],
+                    funding_currency_bond_term_premium: m[1],
+                    investment_currency_bond_term_premium: m[2],
+                    country_factor_mean_reversion: m[3],
+                    permanent_sdf_component_share: m[4],
+                },
+            );
+            let fp = rp.ten_year_bond_carry_excess_return
+                + rp.maturity_carry_excess_returns[0]
+                + rp.long_horizon_urp_convergence_ratio;
+            let fm = rm.ten_year_bond_carry_excess_return
+                + rm.maturity_carry_excess_returns[0]
+                + rm.long_horizon_urp_convergence_ratio;
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}

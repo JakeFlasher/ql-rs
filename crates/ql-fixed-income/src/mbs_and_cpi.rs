@@ -5569,3 +5569,166 @@ mod chernov_dunn_longstaff_mbs_tests {
         }
     }
 }
+
+/// Configuration for Kang & Pflueger (2015) corporate bond inflation risk
+/// (debt-deflation volatility and stagflation cyclicality channels).
+///
+/// Reference: Kang, J., & Pflueger, C. E. (2015), "Inflation Risk in Corporate
+/// Bonds", *Journal of Finance* 70(1), 115–162.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KangPfluegerCorporateInflationRiskConfig<T: Real> {
+    /// Real frictionless baseline credit spread $s_{\text{real},0}$ in basis points.
+    pub baseline_real_credit_spread_bps: T,
+    /// Annualized expected inflation volatility $\sigma_\pi$.
+    pub inflation_volatility: T,
+    /// Stock-inflation correlation $\rho_{s,\pi}$ (negative in stagflation regimes).
+    pub stock_inflation_correlation: T,
+    /// Firm financial leverage ratio $L \in (0, 1)$.
+    pub firm_leverage_ratio: T,
+    /// Real asset volatility $\sigma_A$.
+    pub real_asset_volatility: T,
+}
+
+impl Default for KangPfluegerCorporateInflationRiskConfig<f64> {
+    fn default() -> Self {
+        Self {
+            baseline_real_credit_spread_bps: 95.0,
+            inflation_volatility: 0.024,
+            stock_inflation_correlation: -0.32,
+            firm_leverage_ratio: 0.44,
+            real_asset_volatility: 0.22,
+        }
+    }
+}
+
+/// Output report for [`evaluate_kang_pflueger_corporate_bond_inflation_risk`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KangPfluegerCorporateInflationRiskReport<T: Real> {
+    /// Credit spread component driven by inflation volatility / debt-deflation risk (bps).
+    pub debt_deflation_volatility_spread_bps: T,
+    /// Credit spread component driven by stock-inflation cyclicality / stagflation risk (bps).
+    pub stagflation_cyclicality_spread_bps: T,
+    /// Total inflation-induced corporate credit spread wedge in basis points.
+    pub total_inflation_credit_wedge_bps: T,
+    /// Equilibrium nominal corporate bond credit spread in basis points.
+    pub equilibrium_nominal_credit_spread_bps: T,
+    /// Implied real-to-nominal default probability amplification ratio.
+    pub nominal_to_real_default_amplification: T,
+    /// Nominal corporate credit spread across 4 leverage tiers `[0.25, 0.40, 0.55, 0.70]`.
+    pub leverage_tier_credit_spreads_bps: [T; 4],
+}
+
+/// Evaluates the Kang & Pflueger (2015) structural corporate bond pricing model
+/// quantifying how inflation volatility (debt deflation) and stock-inflation
+/// covariance (stagflation) widen nominal corporate bond credit spreads.
+pub fn evaluate_kang_pflueger_corporate_bond_inflation_risk<T: Real>(
+    cfg: &KangPfluegerCorporateInflationRiskConfig<T>,
+) -> KangPfluegerCorporateInflationRiskReport<T> {
+    let s_base = cfg.baseline_real_credit_spread_bps;
+    let sig_pi = cfg.inflation_volatility;
+    let rho_sp = cfg.stock_inflation_correlation;
+    let lev = cfg.firm_leverage_ratio;
+    let sig_a = cfg.real_asset_volatility;
+
+    // Debt-deflation channel: higher sig_pi widens nominal default boundary variance
+    let debt_deflation_bps = T::from_f64(42000.0)
+        * sig_pi
+        * sig_pi
+        * (T::from_f64(0.5) + lev)
+        * (T::one() + T::from_f64(0.8) * sig_a);
+    // Stagflation / procyclicality channel: negative stock-inflation correlation raises default risk premium
+    let cyclical_factor = T::from_f64(0.5) * (T::one() + (T::from_f64(0.45) - rho_sp).tanh());
+    let stagflation_bps = T::from_f64(1850.0) * sig_pi * sig_a * lev * cyclical_factor;
+
+    let total_wedge = debt_deflation_bps + stagflation_bps;
+    let nom_spread = s_base + total_wedge;
+    let amp_ratio = nom_spread / s_base;
+
+    let levs = [0.25_f64, 0.40, 0.55, 0.70];
+    let mut tiers = [T::zero(); 4];
+    for (idx, &lv) in levs.iter().enumerate() {
+        let lv_t = T::from_f64(lv);
+        let scale = (lv_t / lev).powf(1.35);
+        tiers[idx] = s_base * scale + total_wedge * scale;
+    }
+
+    KangPfluegerCorporateInflationRiskReport {
+        debt_deflation_volatility_spread_bps: debt_deflation_bps,
+        stagflation_cyclicality_spread_bps: stagflation_bps,
+        total_inflation_credit_wedge_bps: total_wedge,
+        equilibrium_nominal_credit_spread_bps: nom_spread,
+        nominal_to_real_default_amplification: amp_ratio,
+        leverage_tier_credit_spreads_bps: tiers,
+    }
+}
+
+#[cfg(test)]
+mod kang_pflueger_corporate_inflation_risk_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kang_pflueger_invariants_and_ad_parity() {
+        let cfg = KangPfluegerCorporateInflationRiskConfig::default();
+        let rep = evaluate_kang_pflueger_corporate_bond_inflation_risk(&cfg);
+        assert!(rep.debt_deflation_volatility_spread_bps > 0.0);
+        assert!(rep.stagflation_cyclicality_spread_bps > 0.0);
+        assert!(rep.equilibrium_nominal_credit_spread_bps > cfg.baseline_real_credit_spread_bps);
+        assert!(rep.nominal_to_real_default_amplification > 1.15);
+        assert!(rep.leverage_tier_credit_spreads_bps[3] > rep.leverage_tier_credit_spreads_bps[0]);
+
+        let inputs = [
+            cfg.baseline_real_credit_spread_bps,
+            cfg.inflation_volatility,
+            cfg.stock_inflation_correlation,
+            cfg.firm_leverage_ratio,
+            cfg.real_asset_volatility,
+        ];
+        let dual_cfg = KangPfluegerCorporateInflationRiskConfig {
+            baseline_real_credit_spread_bps: Dual::<5>::variable(inputs[0], 0),
+            inflation_volatility: Dual::<5>::variable(inputs[1], 1),
+            stock_inflation_correlation: Dual::<5>::variable(inputs[2], 2),
+            firm_leverage_ratio: Dual::<5>::variable(inputs[3], 3),
+            real_asset_volatility: Dual::<5>::variable(inputs[4], 4),
+        };
+        let ad_rep = evaluate_kang_pflueger_corporate_bond_inflation_risk(&dual_cfg);
+        let ad_obj = ad_rep.equilibrium_nominal_credit_spread_bps
+            + ad_rep.total_inflation_credit_wedge_bps
+            + ad_rep.nominal_to_real_default_amplification;
+
+        for j in 0..5 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_kang_pflueger_corporate_bond_inflation_risk(
+                &KangPfluegerCorporateInflationRiskConfig {
+                    baseline_real_credit_spread_bps: p[0],
+                    inflation_volatility: p[1],
+                    stock_inflation_correlation: p[2],
+                    firm_leverage_ratio: p[3],
+                    real_asset_volatility: p[4],
+                },
+            );
+            let rm = evaluate_kang_pflueger_corporate_bond_inflation_risk(
+                &KangPfluegerCorporateInflationRiskConfig {
+                    baseline_real_credit_spread_bps: m[0],
+                    inflation_volatility: m[1],
+                    stock_inflation_correlation: m[2],
+                    firm_leverage_ratio: m[3],
+                    real_asset_volatility: m[4],
+                },
+            );
+            let fp = rp.equilibrium_nominal_credit_spread_bps
+                + rp.total_inflation_credit_wedge_bps
+                + rp.nominal_to_real_default_amplification;
+            let fm = rm.equilibrium_nominal_credit_spread_bps
+                + rm.total_inflation_credit_wedge_bps
+                + rm.nominal_to_real_default_amplification;
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}

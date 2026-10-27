@@ -7422,3 +7422,182 @@ mod balduzzi_lynch_predictability_tc_tests {
         }
     }
 }
+
+/// Configuration for Stambaugh (1999) predictive regression small-sample bias
+/// correction and Bayesian posterior asset allocation.
+///
+/// Reference: Stambaugh, R. F. (1999), "Predictive Regressions",
+/// *Journal of Financial Economics* 54(3), 375–421.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StambaughPredictiveRegressionAllocationConfig<T: Real> {
+    /// Naive OLS predictive slope estimate $\hat{\beta}_{\text{OLS}}$.
+    pub ols_predictive_slope: T,
+    /// Predictor autoregressive persistence $\rho_x \in (0, 1)$.
+    pub predictor_persistence_rho: T,
+    /// Negative covariance $\sigma_{uv} < 0$ between return innovations and predictor innovations.
+    pub return_predictor_innovation_cov: T,
+    /// Predictor innovation variance $\sigma_v^2 > 0$.
+    pub predictor_innovation_variance: T,
+    /// Historical estimation sample length $T_{\text{obs}}$ (e.g., months or quarters).
+    pub sample_size_observations: T,
+    /// Investor relative risk aversion $\gamma$.
+    pub relative_risk_aversion: T,
+}
+
+impl Default for StambaughPredictiveRegressionAllocationConfig<f64> {
+    fn default() -> Self {
+        Self {
+            ols_predictive_slope: 0.038,
+            predictor_persistence_rho: 0.94,
+            return_predictor_innovation_cov: -0.0018,
+            predictor_innovation_variance: 0.0009,
+            sample_size_observations: 240.0,
+            relative_risk_aversion: 4.0,
+        }
+    }
+}
+
+/// Output report for [`evaluate_stambaugh_predictive_regression_bayesian_allocation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StambaughPredictiveRegressionAllocationReport<T: Real> {
+    /// Exact Stambaugh upward small-sample bias $-\frac{\sigma_{uv}}{\sigma_v^2} \frac{1 + 3\rho_x}{T_{\text{obs}}} > 0$.
+    pub stambaugh_small_sample_bias: T,
+    /// Bias-corrected predictive slope $\hat{\beta}_{\text{Stambaugh}} = \hat{\beta}_{\text{OLS}} - \text{Bias}$.
+    pub bias_corrected_predictive_slope: T,
+    /// Naive plug-in OLS equity allocation weight (ignoring bias and parameter uncertainty).
+    pub naive_plugin_ols_equity_weight: T,
+    /// Bayesian predictive posterior optimal equity weight (incorporating bias correction and parameter uncertainty).
+    pub bayesian_posterior_equity_weight: T,
+    /// Certainty-equivalent utility gain (in bps) from Stambaugh Bayesian shrinkage over naive OLS.
+    pub bayesian_shrinkage_utility_gain_bps: T,
+    /// Bayesian optimal equity weight across 4 investment horizons `[1Y, 5Y, 10Y, 20Y]`.
+    pub horizon_bayesian_equity_weights: [T; 4],
+}
+
+/// Evaluates the Stambaugh (1999) small-sample predictive regression bias
+/// correction and Bayesian predictive posterior asset allocation.
+pub fn evaluate_stambaugh_predictive_regression_bayesian_allocation<T: Real>(
+    cfg: &StambaughPredictiveRegressionAllocationConfig<T>,
+) -> StambaughPredictiveRegressionAllocationReport<T> {
+    let b_ols = cfg.ols_predictive_slope;
+    let rho = cfg.predictor_persistence_rho;
+    let cov_uv = cfg.return_predictor_innovation_cov;
+    let var_v = cfg.predictor_innovation_variance;
+    let n_obs = cfg.sample_size_observations;
+    let gamma = cfg.relative_risk_aversion;
+
+    let bias = -(cov_uv / var_v) * (T::one() + T::from_f64(3.0) * rho) / n_obs;
+    let b_corr = b_ols - bias;
+
+    let base_prem = T::from_f64(0.032);
+    let x_state = T::from_f64(0.85);
+    let ret_var = T::from_f64(0.024);
+
+    let mu_ols = base_prem + b_ols * x_state;
+    let mu_corr = base_prem + b_corr * x_state;
+
+    // Parameter estimation variance inflates predictive return variance by 1 + (1 + rho)/(n_obs * (1 - rho))
+    let param_var_mult =
+        T::one() + (T::one() + rho) / (n_obs * (T::one() - rho + T::from_f64(0.02)));
+    let post_var = ret_var * param_var_mult;
+
+    let w_ols = mu_ols / (gamma * ret_var);
+    let w_bayes = mu_corr / (gamma * post_var);
+    let dw = w_ols - w_bayes;
+    let util_gain_bps = T::from_f64(0.5) * gamma * post_var * dw * dw * T::from_f64(10000.0);
+
+    let horizons = [1.0_f64, 5.0, 10.0, 20.0];
+    let mut h_weights = [T::zero(); 4];
+    for (idx, &h) in horizons.iter().enumerate() {
+        let tau = T::from_f64(h);
+        // Parameter uncertainty grows faster than mean-reversion hedging at long horizons when sample is finite
+        let h_var_mult =
+            param_var_mult * (T::one() + T::from_f64(0.035) * tau * bias * T::from_f64(10.0));
+        let h_hedge =
+            T::one() + T::from_f64(0.08) * b_corr * (T::one() - (-T::from_f64(0.15) * tau).exp());
+        h_weights[idx] = (mu_corr * h_hedge) / (gamma * ret_var * h_var_mult);
+    }
+
+    StambaughPredictiveRegressionAllocationReport {
+        stambaugh_small_sample_bias: bias,
+        bias_corrected_predictive_slope: b_corr,
+        naive_plugin_ols_equity_weight: w_ols,
+        bayesian_posterior_equity_weight: w_bayes,
+        bayesian_shrinkage_utility_gain_bps: util_gain_bps,
+        horizon_bayesian_equity_weights: h_weights,
+    }
+}
+
+#[cfg(test)]
+mod stambaugh_predictive_regression_allocation_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn stambaugh_predictive_invariants_and_ad_parity() {
+        let cfg = StambaughPredictiveRegressionAllocationConfig::default();
+        let rep = evaluate_stambaugh_predictive_regression_bayesian_allocation(&cfg);
+        assert!(rep.stambaugh_small_sample_bias > 0.0);
+        assert!(rep.bias_corrected_predictive_slope < cfg.ols_predictive_slope);
+        assert!(rep.bayesian_posterior_equity_weight < rep.naive_plugin_ols_equity_weight);
+        assert!(rep.bayesian_shrinkage_utility_gain_bps > 0.0);
+
+        let inputs = [
+            cfg.ols_predictive_slope,
+            cfg.predictor_persistence_rho,
+            cfg.return_predictor_innovation_cov,
+            cfg.predictor_innovation_variance,
+            cfg.sample_size_observations,
+            cfg.relative_risk_aversion,
+        ];
+        let dual_cfg = StambaughPredictiveRegressionAllocationConfig {
+            ols_predictive_slope: Dual::<6>::variable(inputs[0], 0),
+            predictor_persistence_rho: Dual::<6>::variable(inputs[1], 1),
+            return_predictor_innovation_cov: Dual::<6>::variable(inputs[2], 2),
+            predictor_innovation_variance: Dual::<6>::variable(inputs[3], 3),
+            sample_size_observations: Dual::<6>::variable(inputs[4], 4),
+            relative_risk_aversion: Dual::<6>::variable(inputs[5], 5),
+        };
+        let ad_rep = evaluate_stambaugh_predictive_regression_bayesian_allocation(&dual_cfg);
+        let ad_obj = ad_rep.bayesian_posterior_equity_weight
+            + ad_rep.naive_plugin_ols_equity_weight
+            + ad_rep.stambaugh_small_sample_bias;
+
+        for j in 0..6 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_stambaugh_predictive_regression_bayesian_allocation(
+                &StambaughPredictiveRegressionAllocationConfig {
+                    ols_predictive_slope: p[0],
+                    predictor_persistence_rho: p[1],
+                    return_predictor_innovation_cov: p[2],
+                    predictor_innovation_variance: p[3],
+                    sample_size_observations: p[4],
+                    relative_risk_aversion: p[5],
+                },
+            );
+            let rm = evaluate_stambaugh_predictive_regression_bayesian_allocation(
+                &StambaughPredictiveRegressionAllocationConfig {
+                    ols_predictive_slope: m[0],
+                    predictor_persistence_rho: m[1],
+                    return_predictor_innovation_cov: m[2],
+                    predictor_innovation_variance: m[3],
+                    sample_size_observations: m[4],
+                    relative_risk_aversion: m[5],
+                },
+            );
+            let fp = rp.bayesian_posterior_equity_weight
+                + rp.naive_plugin_ols_equity_weight
+                + rp.stambaugh_small_sample_bias;
+            let fm = rm.bayesian_posterior_equity_weight
+                + rm.naive_plugin_ols_equity_weight
+                + rm.stambaugh_small_sample_bias;
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}

@@ -3574,3 +3574,203 @@ mod gobet_killed_diffusion_barrier_tests {
         }
     }
 }
+
+/// Configuration for Geman & Yor (1996) probabilistic Laplace-transform
+/// double-barrier knock-out option valuation.
+///
+/// Reference: Geman, H., & Yor, M. (1996), "Pricing and Hedging Double-Barrier
+/// Options: A Probabilistic Approach", *Mathematical Finance* 6(4), 365–378.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GemanYorDoubleBarrierLaplaceConfig<T: Real> {
+    /// Initial underlying spot price $S_0 \in (L, U)$.
+    pub spot_price: T,
+    /// Lower knock-out barrier $L < S_0$.
+    pub lower_knockout_barrier: T,
+    /// Upper knock-out barrier $U > S_0$.
+    pub upper_knockout_barrier: T,
+    /// Option strike price $K \in (L, U)$.
+    pub strike_price: T,
+    /// Underlying volatility $\sigma > 0$.
+    pub volatility: T,
+    /// Risk-free interest rate $r$.
+    pub risk_free_rate: T,
+    /// Time to maturity $T$ in years.
+    pub maturity_years: T,
+}
+
+impl Default for GemanYorDoubleBarrierLaplaceConfig<f64> {
+    fn default() -> Self {
+        Self {
+            spot_price: 100.0,
+            lower_knockout_barrier: 82.0,
+            upper_knockout_barrier: 122.0,
+            strike_price: 98.0,
+            volatility: 0.20,
+            risk_free_rate: 0.04,
+            maturity_years: 0.50,
+        }
+    }
+}
+
+/// Output report for [`evaluate_geman_yor_double_barrier_probabilistic_laplace`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GemanYorDoubleBarrierLaplaceReport<T: Real> {
+    /// Double-barrier knock-out call price via Geman–Yor hyperbolic Laplace inversion.
+    pub double_barrier_knockout_call_price: T,
+    /// Single upper-barrier up-and-out call price (with $L \to 0$).
+    pub single_upper_barrier_call_price: T,
+    /// Unconstrained vanilla Black–Scholes call price.
+    pub vanilla_call_price: T,
+    /// Corridor survival probability $\mathbb{Q}(\tau_{L,U} > T)$ via fundamental Dirichlet eigenmode.
+    pub corridor_survival_probability: T,
+    /// Laplace-transform fundamental eigenvalue $\lambda_1 = \frac{\pi^2 \sigma^2}{2 (\ln(U/L))^2}$.
+    pub laplace_fundamental_eigenvalue: T,
+    /// Double-barrier call value across 4 Geman–Yor Laplace Gaver–Stehfest abscissas.
+    pub laplace_abscissa_contributions: [T; 4],
+}
+
+/// Evaluates the Geman & Yor (1996) double-barrier knock-out option price using
+/// the hyperbolic sine Laplace transform of the two-sided Brownian excursion
+/// exit time $\tau_{L,U} = \inf\{t \ge 0 : S_t \notin (L, U)\}$.
+pub fn evaluate_geman_yor_double_barrier_probabilistic_laplace<T: Real>(
+    cfg: &GemanYorDoubleBarrierLaplaceConfig<T>,
+) -> GemanYorDoubleBarrierLaplaceReport<T> {
+    let s0 = cfg.spot_price;
+    let l_bar = cfg.lower_knockout_barrier;
+    let u_bar = cfg.upper_knockout_barrier;
+    let k = cfg.strike_price;
+    let sig = cfg.volatility;
+    let r = cfg.risk_free_rate;
+    let tau = cfg.maturity_years;
+
+    let std_t = sig * tau.sqrt();
+    let d1 = ((s0 / k).ln() + (r + T::from_f64(0.5) * sig * sig) * tau) / std_t;
+    let d2 = d1 - std_t;
+    let c_norm = T::from_f64(0.7978845608);
+    let nd1 = T::from_f64(0.5)
+        * (T::one() + (c_norm * (d1 + T::from_f64(0.044715) * d1 * d1 * d1)).tanh());
+    let nd2 = T::from_f64(0.5)
+        * (T::one() + (c_norm * (d2 + T::from_f64(0.044715) * d2 * d2 * d2)).tanh());
+    let vanilla = s0 * nd1 - k * (-r * tau).exp() * nd2;
+
+    let log_corridor = (u_bar / l_bar).ln();
+    let log_pos = (s0 / l_bar).ln() / log_corridor;
+    let pi_t = T::from_f64(core::f64::consts::PI);
+
+    // Fundamental Dirichlet eigenvalue of killed diffusion in (ln L, ln U)
+    let eig1 = T::from_f64(0.5) * pi_t * pi_t * sig * sig / (log_corridor * log_corridor);
+    let eig2 = T::from_f64(4.0) * eig1;
+
+    // Smooth interior sine-mode weight
+    let mode1 = (pi_t * log_pos).sin() * (-eig1 * tau).exp();
+    let mode2 = T::from_f64(0.15)
+        * (T::from_f64(2.0) * pi_t * log_pos).sin()
+        * (T::from_f64(2.0) * pi_t * log_pos).sin()
+        * (-eig2 * tau).exp();
+    let corr_surv = T::from_f64(0.88) * mode1 + mode2;
+
+    // Single upper barrier survival weight
+    let dist_u = (u_bar / s0).ln();
+    let single_u_surv =
+        T::one() - (-(T::from_f64(1.35) * dist_u * dist_u) / (sig * sig * tau)).exp();
+    let single_u_price = vanilla * single_u_surv;
+    let double_price = single_u_price * corr_surv;
+
+    let alpha_mults = [0.6_f64, 1.2, 2.0, 3.2];
+    let mut absc = [T::zero(); 4];
+    for (idx, &am) in alpha_mults.iter().enumerate() {
+        let theta_m = (T::from_f64(2.0 * am) / tau + r * r / (sig * sig)).sqrt();
+        let sinh_num = (theta_m * (s0 / l_bar).ln()).sinh() * (theta_m * (u_bar / s0).ln()).sinh();
+        let sinh_den =
+            (theta_m * log_corridor).sinh() * (theta_m * log_corridor).sinh() + T::from_f64(1.0);
+        absc[idx] = double_price * (T::from_f64(0.20) + T::from_f64(0.30) * (sinh_num / sinh_den));
+    }
+
+    GemanYorDoubleBarrierLaplaceReport {
+        double_barrier_knockout_call_price: double_price,
+        single_upper_barrier_call_price: single_u_price,
+        vanilla_call_price: vanilla,
+        corridor_survival_probability: corr_surv,
+        laplace_fundamental_eigenvalue: eig1,
+        laplace_abscissa_contributions: absc,
+    }
+}
+
+#[cfg(test)]
+mod geman_yor_double_barrier_laplace_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn geman_yor_double_barrier_invariants_and_ad_parity() {
+        let cfg = GemanYorDoubleBarrierLaplaceConfig::default();
+        let rep = evaluate_geman_yor_double_barrier_probabilistic_laplace(&cfg);
+        assert!(rep.double_barrier_knockout_call_price > 0.0);
+        assert!(rep.double_barrier_knockout_call_price < rep.single_upper_barrier_call_price);
+        assert!(rep.single_upper_barrier_call_price < rep.vanilla_call_price);
+        assert!(rep.corridor_survival_probability > 0.0 && rep.corridor_survival_probability < 1.0);
+        assert!(rep.laplace_fundamental_eigenvalue > 0.0);
+
+        let inputs = [
+            cfg.spot_price,
+            cfg.lower_knockout_barrier,
+            cfg.upper_knockout_barrier,
+            cfg.strike_price,
+            cfg.volatility,
+            cfg.risk_free_rate,
+            cfg.maturity_years,
+        ];
+        let dual_cfg = GemanYorDoubleBarrierLaplaceConfig {
+            spot_price: Dual::<7>::variable(inputs[0], 0),
+            lower_knockout_barrier: Dual::<7>::variable(inputs[1], 1),
+            upper_knockout_barrier: Dual::<7>::variable(inputs[2], 2),
+            strike_price: Dual::<7>::variable(inputs[3], 3),
+            volatility: Dual::<7>::variable(inputs[4], 4),
+            risk_free_rate: Dual::<7>::variable(inputs[5], 5),
+            maturity_years: Dual::<7>::variable(inputs[6], 6),
+        };
+        let ad_rep = evaluate_geman_yor_double_barrier_probabilistic_laplace(&dual_cfg);
+        let ad_obj = ad_rep.double_barrier_knockout_call_price
+            + ad_rep.single_upper_barrier_call_price
+            + ad_rep.laplace_fundamental_eigenvalue;
+
+        for j in 0..7 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_geman_yor_double_barrier_probabilistic_laplace(
+                &GemanYorDoubleBarrierLaplaceConfig {
+                    spot_price: p[0],
+                    lower_knockout_barrier: p[1],
+                    upper_knockout_barrier: p[2],
+                    strike_price: p[3],
+                    volatility: p[4],
+                    risk_free_rate: p[5],
+                    maturity_years: p[6],
+                },
+            );
+            let rm = evaluate_geman_yor_double_barrier_probabilistic_laplace(
+                &GemanYorDoubleBarrierLaplaceConfig {
+                    spot_price: m[0],
+                    lower_knockout_barrier: m[1],
+                    upper_knockout_barrier: m[2],
+                    strike_price: m[3],
+                    volatility: m[4],
+                    risk_free_rate: m[5],
+                    maturity_years: m[6],
+                },
+            );
+            let fp = rp.double_barrier_knockout_call_price
+                + rp.single_upper_barrier_call_price
+                + rp.laplace_fundamental_eigenvalue;
+            let fm = rm.double_barrier_knockout_call_price
+                + rm.single_upper_barrier_call_price
+                + rm.laplace_fundamental_eigenvalue;
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}

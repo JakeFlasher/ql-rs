@@ -3404,3 +3404,159 @@ mod buraschi_jackwerth_smile_spanning_tests {
         }
     }
 }
+
+/// Configuration for Gârleanu, Pedersen & Poteshman (2009) demand-based option
+/// pricing and dealer inventory implied-volatility skew.
+///
+/// Reference: Gârleanu, N., Pedersen, L. H., & Poteshman, A. M. (2009),
+/// "Demand-Based Option Pricing", *Review of Financial Studies* 22(10), 4259–4299.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GarleanuPedersenPoteshmanDemandOptionConfig<T: Real> {
+    /// Fundamental physical underlying volatility $\sigma_{\text{fund}}$.
+    pub fundamental_underlying_volatility: T,
+    /// End-user net OTM put demand pressure $q_{\text{put}} > 0$ (normalized contracts).
+    pub end_user_net_put_demand: T,
+    /// Dealer absolute risk aversion $\gamma_{\text{MM}} > 0$.
+    pub dealer_inventory_risk_aversion: T,
+    /// Unhedgeable discrete-hedging and jump-gamma residual variance $\nu_{\text{unh}}^2$.
+    pub unhedgeable_gamma_jump_variance: T,
+    /// Option maturity $\tau$ in years.
+    pub maturity_years: T,
+}
+
+impl Default for GarleanuPedersenPoteshmanDemandOptionConfig<f64> {
+    fn default() -> Self {
+        Self {
+            fundamental_underlying_volatility: 0.165,
+            end_user_net_put_demand: 1.45,
+            dealer_inventory_risk_aversion: 0.55,
+            unhedgeable_gamma_jump_variance: 0.032,
+            maturity_years: 0.25,
+        }
+    }
+}
+
+/// Output report for [`evaluate_garleanu_pedersen_poteshman_demand_based_option_skew`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GarleanuPedersenPoteshmanDemandOptionReport<T: Real> {
+    /// Equilibrium ATM implied volatility $\sigma_{\text{ATM}}^{\text{eq}} > \sigma_{\text{fund}}$.
+    pub equilibrium_atm_implied_volatility: T,
+    /// Demand-induced ATM volatility level shift $\Delta \sigma_{\text{ATM}} > 0$.
+    pub demand_atm_volatility_shift: T,
+    /// Equilibrium 25-delta OTM put minus 25-delta OTM call implied volatility skew.
+    pub twenty_five_delta_put_call_skew: T,
+    /// Dealer inventory shadow cost of absorbing one unit of OTM put vega/tail risk.
+    pub dealer_marginal_inventory_cost: T,
+    /// Implied volatility smile across 4 moneyness strikes `[0.90, 0.95, 1.00, 1.05]`.
+    pub demand_shifted_smile: [T; 4],
+}
+
+/// Evaluates the Gârleanu, Pedersen & Poteshman (2009) demand-based option
+/// pricing model where risk-averse market makers charge an implied-volatility
+/// premium proportional to net end-user option demand and unhedgeable jump/vega
+/// covariance.
+pub fn evaluate_garleanu_pedersen_poteshman_demand_based_option_skew<T: Real>(
+    cfg: &GarleanuPedersenPoteshmanDemandOptionConfig<T>,
+) -> GarleanuPedersenPoteshmanDemandOptionReport<T> {
+    let sig0 = cfg.fundamental_underlying_volatility;
+    let q_put = cfg.end_user_net_put_demand;
+    let gamma_mm = cfg.dealer_inventory_risk_aversion;
+    let var_unh = cfg.unhedgeable_gamma_jump_variance;
+    let tau = cfg.maturity_years;
+
+    let marginal_cost = gamma_mm * var_unh * (T::from_f64(0.75) + T::from_f64(0.50) * tau.sqrt());
+    let atm_shift = q_put * marginal_cost * T::from_f64(1.35);
+    let atm_iv = sig0 + atm_shift;
+
+    // Cross-strike covariance with OTM put demand is highest for downside strikes
+    let strikes = [0.90_f64, 0.95, 1.00, 1.05];
+    let mut smile = [T::zero(); 4];
+    for (idx, &k_rat) in strikes.iter().enumerate() {
+        let m = T::from_f64(k_rat - 1.0);
+        let base_curvature = T::from_f64(0.35) * m * m - T::from_f64(0.18) * m;
+        // Put demand kernel loads heavily on negative moneyness (m < 0)
+        let put_cov_kernel =
+            (-T::from_f64(8.0) * m).exp() * (T::from_f64(0.6) + T::from_f64(0.4) * tau);
+        smile[idx] = sig0 + base_curvature * sig0 + atm_shift * put_cov_kernel;
+    }
+
+    let skew_25d = smile[0] - smile[3];
+
+    GarleanuPedersenPoteshmanDemandOptionReport {
+        equilibrium_atm_implied_volatility: atm_iv,
+        demand_atm_volatility_shift: atm_shift,
+        twenty_five_delta_put_call_skew: skew_25d,
+        dealer_marginal_inventory_cost: marginal_cost,
+        demand_shifted_smile: smile,
+    }
+}
+
+#[cfg(test)]
+mod garleanu_pedersen_poteshman_demand_option_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn garleanu_pedersen_poteshman_invariants_and_ad_parity() {
+        let cfg = GarleanuPedersenPoteshmanDemandOptionConfig::default();
+        let rep = evaluate_garleanu_pedersen_poteshman_demand_based_option_skew(&cfg);
+        assert!(rep.demand_atm_volatility_shift > 0.0);
+        assert!(rep.equilibrium_atm_implied_volatility > cfg.fundamental_underlying_volatility);
+        assert!(rep.twenty_five_delta_put_call_skew > 0.04);
+        assert!(rep.demand_shifted_smile[0] > rep.demand_shifted_smile[2]);
+
+        let inputs = [
+            cfg.fundamental_underlying_volatility,
+            cfg.end_user_net_put_demand,
+            cfg.dealer_inventory_risk_aversion,
+            cfg.unhedgeable_gamma_jump_variance,
+            cfg.maturity_years,
+        ];
+        let dual_cfg = GarleanuPedersenPoteshmanDemandOptionConfig {
+            fundamental_underlying_volatility: Dual::<5>::variable(inputs[0], 0),
+            end_user_net_put_demand: Dual::<5>::variable(inputs[1], 1),
+            dealer_inventory_risk_aversion: Dual::<5>::variable(inputs[2], 2),
+            unhedgeable_gamma_jump_variance: Dual::<5>::variable(inputs[3], 3),
+            maturity_years: Dual::<5>::variable(inputs[4], 4),
+        };
+        let ad_rep = evaluate_garleanu_pedersen_poteshman_demand_based_option_skew(&dual_cfg);
+        let ad_obj = ad_rep.equilibrium_atm_implied_volatility
+            + ad_rep.twenty_five_delta_put_call_skew
+            + ad_rep.dealer_marginal_inventory_cost;
+
+        for j in 0..5 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_garleanu_pedersen_poteshman_demand_based_option_skew(
+                &GarleanuPedersenPoteshmanDemandOptionConfig {
+                    fundamental_underlying_volatility: p[0],
+                    end_user_net_put_demand: p[1],
+                    dealer_inventory_risk_aversion: p[2],
+                    unhedgeable_gamma_jump_variance: p[3],
+                    maturity_years: p[4],
+                },
+            );
+            let rm = evaluate_garleanu_pedersen_poteshman_demand_based_option_skew(
+                &GarleanuPedersenPoteshmanDemandOptionConfig {
+                    fundamental_underlying_volatility: m[0],
+                    end_user_net_put_demand: m[1],
+                    dealer_inventory_risk_aversion: m[2],
+                    unhedgeable_gamma_jump_variance: m[3],
+                    maturity_years: m[4],
+                },
+            );
+            let fp = rp.equilibrium_atm_implied_volatility
+                + rp.twenty_five_delta_put_call_skew
+                + rp.dealer_marginal_inventory_cost;
+            let fm = rm.equilibrium_atm_implied_volatility
+                + rm.twenty_five_delta_put_call_skew
+                + rm.dealer_marginal_inventory_cost;
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}

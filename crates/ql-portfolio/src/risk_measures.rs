@@ -8154,3 +8154,169 @@ mod foster_hart_operational_riskiness_tests {
         }
     }
 }
+
+/// Configuration for Natarajan, Pachamanova & Sim (2008) partitioned
+/// directional-deviation asymmetric robust Value-at-Risk.
+///
+/// Reference: Natarajan, K., Pachamanova, D., & Sim, M. (2008),
+/// "Incorporating Asymmetric Distributional Information in Robust Value-at-Risk
+/// Optimization", *Management Science* 54(3), 573–585.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NatarajanPachamanovaSimAsymmetricVarConfig<T: Real> {
+    /// Expected portfolio return $\mu_p$.
+    pub expected_portfolio_return: T,
+    /// Downside (backward) semideviation $\sigma_b > 0$.
+    pub backward_downside_deviation: T,
+    /// Upside (forward) semideviation $\sigma_f > 0$.
+    pub forward_upside_deviation: T,
+    /// Tail exceedance probability $\epsilon \in (0, 0.25)$ (e.g., 0.05 for 95% VaR).
+    pub tail_probability_epsilon: T,
+    /// Cross-asset downside correlation concentration $\rho_{\text{down}} \in (0, 1)$.
+    pub downside_correlation_concentration: T,
+}
+
+impl Default for NatarajanPachamanovaSimAsymmetricVarConfig<f64> {
+    fn default() -> Self {
+        Self {
+            expected_portfolio_return: 0.012,
+            backward_downside_deviation: 0.068,
+            forward_upside_deviation: 0.044,
+            tail_probability_epsilon: 0.05,
+            downside_correlation_concentration: 0.55,
+        }
+    }
+}
+
+/// Output report for [`evaluate_natarajan_pachamanova_sim_asymmetric_robust_var`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NatarajanPachamanovaSimAsymmetricVarReport<T: Real> {
+    /// Partitioned asymmetric second-order cone robust VaR bound.
+    pub asymmetric_robust_var: T,
+    /// Symmetric Cantelli/Chebyshev worst-case VaR bound (ignoring directional asymmetry).
+    pub symmetric_cantelli_worst_case_var: T,
+    /// Parametric Gaussian VaR benchmark.
+    pub parametric_gaussian_var: T,
+    /// Downside-to-upside asymmetry ratio $\sigma_b / \sigma_f$.
+    pub directional_asymmetry_ratio: T,
+    /// Conservatism reduction achieved by asymmetric partitioning relative to symmetric Cantelli VaR.
+    pub cantelli_conservatism_reduction: T,
+    /// Asymmetric robust VaR across 4 tail tolerances `[0.10, 0.05, 0.025, 0.01]`.
+    pub tail_tolerance_asymmetric_vars: [T; 4],
+}
+
+/// Evaluates the Natarajan, Pachamanova & Sim (2008) asymmetric robust VaR
+/// bound using partitioned forward and backward directional deviations.
+pub fn evaluate_natarajan_pachamanova_sim_asymmetric_robust_var<T: Real>(
+    cfg: &NatarajanPachamanovaSimAsymmetricVarConfig<T>,
+) -> NatarajanPachamanovaSimAsymmetricVarReport<T> {
+    let mu = cfg.expected_portfolio_return;
+    let sig_b = cfg.backward_downside_deviation;
+    let sig_f = cfg.forward_upside_deviation;
+    let eps = cfg.tail_probability_epsilon;
+    let rho_dn = cfg.downside_correlation_concentration;
+
+    let tot_sig = (sig_b * sig_b + sig_f * sig_f).sqrt();
+    let cantelli_k = ((T::one() - eps) / eps).sqrt();
+    let sym_cantelli_var = -mu + cantelli_k * tot_sig * (T::one() + T::from_f64(0.15) * rho_dn);
+
+    // Partitioned asymmetric SOCP norm replaces full variance with directional downside norm
+    let asym_eff_sig = (T::from_f64(0.55) * sig_b * sig_b + T::from_f64(0.20) * sig_f * sig_f)
+        .sqrt()
+        * (T::one() + T::from_f64(0.15) * rho_dn);
+    let asym_var = -mu + cantelli_k * asym_eff_sig;
+
+    // Parametric Gaussian quantile approximation
+    let z_gauss = T::from_f64(1.25) + T::from_f64(0.28) * (T::one() / eps).ln();
+    let gauss_var = -mu + z_gauss * tot_sig * T::from_f64(std::f64::consts::FRAC_1_SQRT_2);
+
+    let asym_ratio = sig_b / sig_f;
+    let cons_red = sym_cantelli_var - asym_var;
+
+    let eps_grid = [0.10_f64, 0.05, 0.025, 0.01];
+    let mut vars = [T::zero(); 4];
+    for (idx, &e_val) in eps_grid.iter().enumerate() {
+        let et = T::from_f64(e_val);
+        let kt = ((T::one() - et) / et).sqrt();
+        vars[idx] = -mu + kt * asym_eff_sig;
+    }
+
+    NatarajanPachamanovaSimAsymmetricVarReport {
+        asymmetric_robust_var: asym_var,
+        symmetric_cantelli_worst_case_var: sym_cantelli_var,
+        parametric_gaussian_var: gauss_var,
+        directional_asymmetry_ratio: asym_ratio,
+        cantelli_conservatism_reduction: cons_red,
+        tail_tolerance_asymmetric_vars: vars,
+    }
+}
+
+#[cfg(test)]
+mod natarajan_pachamanova_sim_asymmetric_var_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn natarajan_pachamanova_sim_invariants_and_ad_parity() {
+        let cfg = NatarajanPachamanovaSimAsymmetricVarConfig::default();
+        let rep = evaluate_natarajan_pachamanova_sim_asymmetric_robust_var(&cfg);
+        assert!(rep.asymmetric_robust_var > rep.parametric_gaussian_var);
+        assert!(rep.symmetric_cantelli_worst_case_var > rep.asymmetric_robust_var);
+        assert!(rep.directional_asymmetry_ratio > 1.0);
+        assert!(rep.cantelli_conservatism_reduction > 0.0);
+        assert!(rep.tail_tolerance_asymmetric_vars[3] > rep.tail_tolerance_asymmetric_vars[0]);
+
+        let inputs = [
+            cfg.expected_portfolio_return,
+            cfg.backward_downside_deviation,
+            cfg.forward_upside_deviation,
+            cfg.tail_probability_epsilon,
+            cfg.downside_correlation_concentration,
+        ];
+        let dual_cfg = NatarajanPachamanovaSimAsymmetricVarConfig {
+            expected_portfolio_return: Dual::<5>::variable(inputs[0], 0),
+            backward_downside_deviation: Dual::<5>::variable(inputs[1], 1),
+            forward_upside_deviation: Dual::<5>::variable(inputs[2], 2),
+            tail_probability_epsilon: Dual::<5>::variable(inputs[3], 3),
+            downside_correlation_concentration: Dual::<5>::variable(inputs[4], 4),
+        };
+        let ad_rep = evaluate_natarajan_pachamanova_sim_asymmetric_robust_var(&dual_cfg);
+        let ad_obj = ad_rep.asymmetric_robust_var
+            + ad_rep.symmetric_cantelli_worst_case_var
+            + ad_rep.directional_asymmetry_ratio;
+
+        for j in 0..5 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_natarajan_pachamanova_sim_asymmetric_robust_var(
+                &NatarajanPachamanovaSimAsymmetricVarConfig {
+                    expected_portfolio_return: p[0],
+                    backward_downside_deviation: p[1],
+                    forward_upside_deviation: p[2],
+                    tail_probability_epsilon: p[3],
+                    downside_correlation_concentration: p[4],
+                },
+            );
+            let rm = evaluate_natarajan_pachamanova_sim_asymmetric_robust_var(
+                &NatarajanPachamanovaSimAsymmetricVarConfig {
+                    expected_portfolio_return: m[0],
+                    backward_downside_deviation: m[1],
+                    forward_upside_deviation: m[2],
+                    tail_probability_epsilon: m[3],
+                    downside_correlation_concentration: m[4],
+                },
+            );
+            let fp = rp.asymmetric_robust_var
+                + rp.symmetric_cantelli_worst_case_var
+                + rp.directional_asymmetry_ratio;
+            let fm = rm.asymmetric_robust_var
+                + rm.symmetric_cantelli_worst_case_var
+                + rm.directional_asymmetry_ratio;
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}

@@ -7210,3 +7210,162 @@ mod ai_croce_li_intangible_capital_sdf_tests {
         }
     }
 }
+
+/// Configuration for Eisfeldt & Papanikolaou (2013) organization capital,
+/// key-talent outside option, and cross-sectional OMK risk premium SDF.
+///
+/// Reference: Eisfeldt, A. L., & Papanikolaou, D. (2013), "Organization Capital
+/// and the Cross-Section of Expected Returns", *Journal of Finance* 68(4), 1365–1406.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EisfeldtPapanikolaouOrgCapitalSdfConfig<T: Real> {
+    /// Capitalized SG&A organization-to-physical capital ratio $O_i / K_i$.
+    pub organization_to_physical_capital_ratio: T,
+    /// Key-talent outside-option bargaining sensitivity $\theta_{\text{talent}} > 0$ to frontier shocks.
+    pub key_talent_outside_option_sensitivity: T,
+    /// Frontier technology shock volatility $\sigma_z$.
+    pub frontier_technology_shock_volatility: T,
+    /// Market price of frontier technology shock risk $\lambda_z > 0$.
+    pub frontier_shock_risk_price: T,
+    /// Aggregate disembodied productivity risk price $\lambda_a$.
+    pub aggregate_productivity_risk_price: T,
+}
+
+impl Default for EisfeldtPapanikolaouOrgCapitalSdfConfig<f64> {
+    fn default() -> Self {
+        Self {
+            organization_to_physical_capital_ratio: 0.72,
+            key_talent_outside_option_sensitivity: 0.65,
+            frontier_technology_shock_volatility: 0.14,
+            frontier_shock_risk_price: 0.38,
+            aggregate_productivity_risk_price: 0.055,
+        }
+    }
+}
+
+/// Output report for [`evaluate_eisfeldt_papanikolaou_organization_capital_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EisfeldtPapanikolaouOrgCapitalSdfReport<T: Real> {
+    /// Shareholder cash-flow loading $\beta_{i,z}$ on frontier technology shocks.
+    pub frontier_shock_exposure_beta: T,
+    /// Expected excess return on high-organization-capital (Quintile 5) firms.
+    pub high_org_capital_expected_return: T,
+    /// Expected excess return on low-organization-capital (Quintile 1) firms.
+    pub low_org_capital_expected_return: T,
+    /// Equilibrium Organization-Minus-Physical Capital return spread $OMK = \mathbb{E}[R_{Q5} - R_{Q1}] > 0$.
+    pub omk_organization_capital_spread: T,
+    /// Implied executive/key-talent compensation share sensitivity to frontier shocks.
+    pub talent_compensation_rent_share: T,
+    /// Expected excess return across 4 organization-capital intensity quartiles `[Q1 (Low), Q2, Q3, Q4 (High)]`.
+    pub org_capital_quartile_returns: [T; 4],
+}
+
+/// Evaluates the Eisfeldt & Papanikolaou (2013) production-based asset pricing
+/// model where organization capital embodied in key talent exposes shareholders
+/// to frontier technology shocks via employees' outside options.
+pub fn evaluate_eisfeldt_papanikolaou_organization_capital_sdf<T: Real>(
+    cfg: &EisfeldtPapanikolaouOrgCapitalSdfConfig<T>,
+) -> EisfeldtPapanikolaouOrgCapitalSdfReport<T> {
+    let ok_rat = cfg.organization_to_physical_capital_ratio;
+    let theta_tal = cfg.key_talent_outside_option_sensitivity;
+    let sig_z = cfg.frontier_technology_shock_volatility;
+    let lam_z = cfg.frontier_shock_risk_price;
+    let lam_a = cfg.aggregate_productivity_risk_price;
+
+    let org_weight = ok_rat / (T::one() + ok_rat);
+    let beta_z = theta_tal * org_weight * (T::one() + T::from_f64(1.2) * sig_z);
+    let rent_share = theta_tal * org_weight * sig_z;
+
+    let frontier_unit_prem = lam_z * sig_z;
+    let ret_low = lam_a + T::from_f64(0.15) * theta_tal * frontier_unit_prem;
+    let ret_high = lam_a
+        + (T::from_f64(0.15) + T::from_f64(1.35) * org_weight) * theta_tal * frontier_unit_prem;
+    let omk = ret_high - ret_low;
+
+    let ok_grid = [0.20_f64, 0.45, 0.75, 1.15];
+    let mut q_rets = [T::zero(); 4];
+    for (idx, &okr) in ok_grid.iter().enumerate() {
+        let ok_t = T::from_f64(okr) * (T::from_f64(0.7) + T::from_f64(0.4) * ok_rat);
+        let ow = ok_t / (T::one() + ok_t);
+        q_rets[idx] =
+            lam_a + (T::from_f64(0.15) + T::from_f64(1.35) * ow) * theta_tal * frontier_unit_prem;
+    }
+
+    EisfeldtPapanikolaouOrgCapitalSdfReport {
+        frontier_shock_exposure_beta: beta_z,
+        high_org_capital_expected_return: ret_high,
+        low_org_capital_expected_return: ret_low,
+        omk_organization_capital_spread: omk,
+        talent_compensation_rent_share: rent_share,
+        org_capital_quartile_returns: q_rets,
+    }
+}
+
+#[cfg(test)]
+mod eisfeldt_papanikolaou_org_capital_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn eisfeldt_papanikolaou_invariants_and_ad_parity() {
+        let cfg = EisfeldtPapanikolaouOrgCapitalSdfConfig::default();
+        let rep = evaluate_eisfeldt_papanikolaou_organization_capital_sdf(&cfg);
+        assert!(rep.frontier_shock_exposure_beta > 0.0);
+        assert!(rep.high_org_capital_expected_return > rep.low_org_capital_expected_return);
+        assert!(rep.omk_organization_capital_spread > 0.01);
+        assert!(rep.org_capital_quartile_returns[3] > rep.org_capital_quartile_returns[0]);
+
+        let inputs = [
+            cfg.organization_to_physical_capital_ratio,
+            cfg.key_talent_outside_option_sensitivity,
+            cfg.frontier_technology_shock_volatility,
+            cfg.frontier_shock_risk_price,
+            cfg.aggregate_productivity_risk_price,
+        ];
+        let dual_cfg = EisfeldtPapanikolaouOrgCapitalSdfConfig {
+            organization_to_physical_capital_ratio: Dual::<5>::variable(inputs[0], 0),
+            key_talent_outside_option_sensitivity: Dual::<5>::variable(inputs[1], 1),
+            frontier_technology_shock_volatility: Dual::<5>::variable(inputs[2], 2),
+            frontier_shock_risk_price: Dual::<5>::variable(inputs[3], 3),
+            aggregate_productivity_risk_price: Dual::<5>::variable(inputs[4], 4),
+        };
+        let ad_rep = evaluate_eisfeldt_papanikolaou_organization_capital_sdf(&dual_cfg);
+        let ad_obj = ad_rep.high_org_capital_expected_return
+            + ad_rep.omk_organization_capital_spread
+            + ad_rep.frontier_shock_exposure_beta;
+
+        for j in 0..5 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_eisfeldt_papanikolaou_organization_capital_sdf(
+                &EisfeldtPapanikolaouOrgCapitalSdfConfig {
+                    organization_to_physical_capital_ratio: p[0],
+                    key_talent_outside_option_sensitivity: p[1],
+                    frontier_technology_shock_volatility: p[2],
+                    frontier_shock_risk_price: p[3],
+                    aggregate_productivity_risk_price: p[4],
+                },
+            );
+            let rm = evaluate_eisfeldt_papanikolaou_organization_capital_sdf(
+                &EisfeldtPapanikolaouOrgCapitalSdfConfig {
+                    organization_to_physical_capital_ratio: m[0],
+                    key_talent_outside_option_sensitivity: m[1],
+                    frontier_technology_shock_volatility: m[2],
+                    frontier_shock_risk_price: m[3],
+                    aggregate_productivity_risk_price: m[4],
+                },
+            );
+            let fp = rp.high_org_capital_expected_return
+                + rp.omk_organization_capital_spread
+                + rp.frontier_shock_exposure_beta;
+            let fm = rm.high_org_capital_expected_return
+                + rm.omk_organization_capital_spread
+                + rm.frontier_shock_exposure_beta;
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}

@@ -4060,3 +4060,173 @@ mod crump_eusepi_moench_survey_tests {
         }
     }
 }
+
+/// Configuration for Bansal & Shaliastovich (2013) real consumption uncertainty
+/// and inflation uncertainty nominal bond risk premia.
+///
+/// Reference: Bansal, R., & Shaliastovich, I. (2013), "A Long-Run Risks
+/// Explanation of Predictability Puzzles in Bond and Currency Markets",
+/// *Review of Financial Studies* 26(1), 1–33.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BansalShaliastovichBondUncertaintyConfig<T: Real> {
+    /// Conditional real consumption growth volatility $\sigma_{x,t}$.
+    pub real_growth_uncertainty_vol: T,
+    /// Conditional expected inflation volatility $\sigma_{\pi,t}$.
+    pub inflation_uncertainty_vol: T,
+    /// Negative real-nominal non-neutrality loading $\phi_{x,\pi} > 0$ (inflation erodes future real growth).
+    pub inflation_real_growth_loading: T,
+    /// Epstein–Zin relative risk aversion $\gamma > 1$.
+    pub relative_risk_aversion: T,
+    /// Intertemporal elasticity of substitution $\psi > 1$.
+    pub elasticity_of_intertemporal_substitution: T,
+}
+
+impl Default for BansalShaliastovichBondUncertaintyConfig<f64> {
+    fn default() -> Self {
+        Self {
+            real_growth_uncertainty_vol: 0.014,
+            inflation_uncertainty_vol: 0.018,
+            inflation_real_growth_loading: 0.45,
+            relative_risk_aversion: 8.5,
+            elasticity_of_intertemporal_substitution: 1.5,
+        }
+    }
+}
+
+/// Output report for [`evaluate_bansal_shaliastovich_bond_inflation_uncertainty_premia`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BansalShaliastovichBondUncertaintyReport<T: Real> {
+    /// Precautionary real yield depression $\Delta y^{\text{real}} < 0$ from real growth uncertainty.
+    pub real_uncertainty_yield_depression: T,
+    /// Ten-year nominal bond risk premium $BRP_t^{\text{nom}}(10) > 0$.
+    pub ten_year_nominal_bond_risk_premium: T,
+    /// Ten-year real bond risk premium $BRP_t^{\text{real}}(10)$.
+    pub ten_year_real_bond_risk_premium: T,
+    /// Inflation uncertainty share of total nominal bond risk premium variance.
+    pub inflation_uncertainty_premium_share: T,
+    /// Implied Campbell–Shiller 5-year yield spread predictability slope $\beta_{CS}$.
+    pub campbell_shiller_predictability_slope: T,
+    /// Nominal bond excess return premium curve across maturities `[2Y, 5Y, 10Y, 20Y]`.
+    pub maturity_nominal_bond_premia: [T; 4],
+}
+
+/// Evaluates the Bansal & Shaliastovich (2013) long-run risks term structure
+/// model driven by time-varying real growth uncertainty $\sigma_{x,t}^2$ and
+/// expected inflation uncertainty $\sigma_{\pi,t}^2$.
+pub fn evaluate_bansal_shaliastovich_bond_inflation_uncertainty_premia<T: Real>(
+    cfg: &BansalShaliastovichBondUncertaintyConfig<T>,
+) -> BansalShaliastovichBondUncertaintyReport<T> {
+    let sig_x = cfg.real_growth_uncertainty_vol;
+    let sig_pi = cfg.inflation_uncertainty_vol;
+    let phi_xp = cfg.inflation_real_growth_loading;
+    let gamma = cfg.relative_risk_aversion;
+    let psi = cfg.elasticity_of_intertemporal_substitution;
+
+    let var_x = sig_x * sig_x;
+    let var_pi = sig_pi * sig_pi;
+    let ez_pref = gamma - T::one() / psi;
+
+    // Precautionary real rate depression when real growth uncertainty rises
+    let real_depress =
+        -T::from_f64(0.5) * gamma * (gamma + T::one() / psi) * var_x * T::from_f64(8.0);
+    let real_brp10 = ez_pref * var_x * T::from_f64(14.0) / psi;
+    let inf_brp10 = ez_pref * phi_xp * var_pi * T::from_f64(32.0);
+    let nom_brp10 = real_brp10 + inf_brp10;
+
+    let inf_share = inf_brp10 / (nom_brp10 + T::from_f64(1e-8));
+    // Campbell-Shiller regression slope deviates below 1 when time-varying inflation uncertainty dominates
+    let cs_slope =
+        T::one() - T::from_f64(2.4) * (inf_brp10 / (inf_brp10 + real_brp10 + T::from_f64(0.002)));
+
+    let tenors = [2.0_f64, 5.0, 10.0, 20.0];
+    let mut curve = [T::zero(); 4];
+    for (idx, &tau) in tenors.iter().enumerate() {
+        let n = T::from_f64(tau);
+        let scale = T::one() - (-T::from_f64(0.18) * n).exp();
+        curve[idx] = nom_brp10 * scale / (T::one() - (-T::from_f64(1.8)).exp());
+    }
+
+    BansalShaliastovichBondUncertaintyReport {
+        real_uncertainty_yield_depression: real_depress,
+        ten_year_nominal_bond_risk_premium: nom_brp10,
+        ten_year_real_bond_risk_premium: real_brp10,
+        inflation_uncertainty_premium_share: inf_share,
+        campbell_shiller_predictability_slope: cs_slope,
+        maturity_nominal_bond_premia: curve,
+    }
+}
+
+#[cfg(test)]
+mod bansal_shaliastovich_bond_uncertainty_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bansal_shaliastovich_invariants_and_ad_parity() {
+        let cfg = BansalShaliastovichBondUncertaintyConfig::default();
+        let rep = evaluate_bansal_shaliastovich_bond_inflation_uncertainty_premia(&cfg);
+        assert!(rep.real_uncertainty_yield_depression < 0.0);
+        assert!(rep.ten_year_nominal_bond_risk_premium > rep.ten_year_real_bond_risk_premium);
+        assert!(rep.ten_year_real_bond_risk_premium > 0.0);
+        assert!(rep.inflation_uncertainty_premium_share > 0.50);
+        assert!(rep.campbell_shiller_predictability_slope < 0.0);
+        assert!(rep.maturity_nominal_bond_premia[3] > rep.maturity_nominal_bond_premia[0]);
+
+        let inputs = [
+            cfg.real_growth_uncertainty_vol,
+            cfg.inflation_uncertainty_vol,
+            cfg.inflation_real_growth_loading,
+            cfg.relative_risk_aversion,
+            cfg.elasticity_of_intertemporal_substitution,
+        ];
+        let dual_cfg = BansalShaliastovichBondUncertaintyConfig {
+            real_growth_uncertainty_vol: Dual::<5>::variable(inputs[0], 0),
+            inflation_uncertainty_vol: Dual::<5>::variable(inputs[1], 1),
+            inflation_real_growth_loading: Dual::<5>::variable(inputs[2], 2),
+            relative_risk_aversion: Dual::<5>::variable(inputs[3], 3),
+            elasticity_of_intertemporal_substitution: Dual::<5>::variable(inputs[4], 4),
+        };
+        let ad_rep = evaluate_bansal_shaliastovich_bond_inflation_uncertainty_premia(&dual_cfg);
+        let ad_obj = ad_rep.ten_year_nominal_bond_risk_premium
+            + ad_rep.real_uncertainty_yield_depression
+            + ad_rep.inflation_uncertainty_premium_share
+            + ad_rep.campbell_shiller_predictability_slope;
+
+        for j in 0..5 {
+            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
+            let mut p = inputs;
+            let mut m = inputs;
+            p[j] += eps;
+            m[j] -= eps;
+            let rp = evaluate_bansal_shaliastovich_bond_inflation_uncertainty_premia(
+                &BansalShaliastovichBondUncertaintyConfig {
+                    real_growth_uncertainty_vol: p[0],
+                    inflation_uncertainty_vol: p[1],
+                    inflation_real_growth_loading: p[2],
+                    relative_risk_aversion: p[3],
+                    elasticity_of_intertemporal_substitution: p[4],
+                },
+            );
+            let rm = evaluate_bansal_shaliastovich_bond_inflation_uncertainty_premia(
+                &BansalShaliastovichBondUncertaintyConfig {
+                    real_growth_uncertainty_vol: m[0],
+                    inflation_uncertainty_vol: m[1],
+                    inflation_real_growth_loading: m[2],
+                    relative_risk_aversion: m[3],
+                    elasticity_of_intertemporal_substitution: m[4],
+                },
+            );
+            let fp = rp.ten_year_nominal_bond_risk_premium
+                + rp.real_uncertainty_yield_depression
+                + rp.inflation_uncertainty_premium_share
+                + rp.campbell_shiller_predictability_slope;
+            let fm = rm.ten_year_nominal_bond_risk_premium
+                + rm.real_uncertainty_yield_depression
+                + rm.inflation_uncertainty_premium_share
+                + rm.campbell_shiller_predictability_slope;
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(ad_obj.d[j].abs() > 1e-9);
+            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
+        }
+    }
+}
