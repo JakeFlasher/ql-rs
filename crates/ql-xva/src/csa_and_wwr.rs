@@ -11513,14 +11513,14 @@ pub fn evaluate_gregory_two_faced_bilateral_counterparty_cva<S: Real>(
         * epe
         * lam_c
         * ftd_factor
-        * (S::one() + S::from_f64(0.15) * rho);
+        * (S::one() - S::from_f64(0.10) * rho);
     let surv_dva_bps = S::from_f64(10_000.0)
         * lgd
         * ene
         * lam_i
         * ftd_factor
         * (S::one() - S::from_f64(0.15) * rho);
-    let offset_bps = (unilat_cva_bps - surv_cva_bps).abs();
+    let offset_bps = unilat_cva_bps - surv_cva_bps;
     let net_bcva_bps = surv_cva_bps - surv_dva_bps;
 
     GregoryTwoFacedBilateralCvaMetrics {
@@ -11550,6 +11550,7 @@ mod gregory_two_faced_bilateral_cva_tests {
         let base = evaluate_gregory_two_faced_bilateral_counterparty_cva(&mk(x0));
         assert!(base.bilateral_survival_cva_bps > 0.0);
         assert!(base.bilateral_survival_dva_bps > 0.0);
+        assert!(base.survival_contingency_offset_bps > 0.0);
         assert!(base.net_bilateral_cva_bps > 0.0);
 
         let mut hi_own = x0;
