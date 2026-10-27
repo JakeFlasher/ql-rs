@@ -6845,3 +6845,106 @@ mod evaluate_ferson_harvey_conditional_beta_time_varying_risk_tests {
         );
     }
 }
+
+/// Input specification for the Jagannathan & Wang (1996) Conditional CAPM
+/// with time-varying beta-premium covariance and human-capital labor return.
+///
+/// Reference: Jagannathan, R., & Wang, Z. (1996), "The Conditional CAPM and
+/// the Cross-Section of Expected Returns," *Journal of Finance* 51(1), 3-53.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JagannathanWangConditionalCapmSpec<S> {
+    /// Unconditional equity market beta $\bar{\beta}_{i,M}$.
+    pub unconditional_market_beta: S,
+    /// Beta sensitivity to default-spread business-cycle premium $\beta_{i,\text{prem}}$.
+    pub beta_premium_sensitivity: S,
+    /// Human-capital labor-income growth beta $\beta_{i,\text{labor}}$.
+    pub labor_income_beta: S,
+    /// Unconditional market risk premium $\bar{\gamma}_M > 0$ (decimal).
+    pub unconditional_market_premium: S,
+    /// Variance of the conditional market risk premium / credit spread $\sigma_{\text{prem}}^2 > 0$.
+    pub market_premium_variance: S,
+    /// Labor-income growth risk premium $\gamma_{\text{labor}} > 0$ (decimal).
+    pub labor_income_risk_premium: S,
+}
+
+/// Analytical outputs from [`evaluate_jagannathan_wang_conditional_human_capital_capm`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JagannathanWangConditionalCapmMetrics<S> {
+    /// Static unconditional CAPM expected excess return $\bar{\beta}_{i,M} \bar{\gamma}_M$ (in bps).
+    pub static_capm_return_bps: S,
+    /// Beta-instability covariance premium $\text{Cov}(\beta_{i,t}, \gamma_{M,t})$ (in bps).
+    pub beta_instability_premium_bps: S,
+    /// Human-capital labor-income return premium $\beta_{i,\text{labor}} \gamma_{\text{labor}}$ (in bps).
+    pub human_capital_premium_bps: S,
+    /// Total unconditional expected excess return under the Jagannathan-Wang 3-beta model (in bps).
+    pub total_conditional_capm_return_bps: S,
+}
+
+/// Evaluates the Jagannathan & Wang (1996) conditional CAPM expected return
+/// decomposing static market beta, beta-premium covariance, and human capital.
+pub fn evaluate_jagannathan_wang_conditional_human_capital_capm<S: Real>(
+    spec: &JagannathanWangConditionalCapmSpec<S>,
+) -> JagannathanWangConditionalCapmMetrics<S> {
+    let bps = S::from_f64(10000.0);
+    let b_m = spec.unconditional_market_beta;
+    let b_prem = spec.beta_premium_sensitivity;
+    let b_lab = spec.labor_income_beta;
+    let gam_m = spec.unconditional_market_premium;
+    let var_prem = spec.market_premium_variance.max_val(S::from_f64(1e-6));
+    let gam_lab = spec.labor_income_risk_premium;
+
+    let r_static = b_m * gam_m;
+    let r_instab = b_prem * var_prem;
+    let r_labor = b_lab * gam_lab;
+    let r_tot = r_static + r_instab + r_labor;
+
+    JagannathanWangConditionalCapmMetrics {
+        static_capm_return_bps: r_static * bps,
+        beta_instability_premium_bps: r_instab * bps,
+        human_capital_premium_bps: r_labor * bps,
+        total_conditional_capm_return_bps: r_tot * bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_jagannathan_wang_conditional_human_capital_capm_tests {
+    use super::*;
+
+    #[test]
+    fn test_jagannathan_wang_conditional_human_capital_capm_ad_and_invariants() {
+        let spec = JagannathanWangConditionalCapmSpec {
+            unconditional_market_beta: 1.15,
+            beta_premium_sensitivity: 12.0,
+            labor_income_beta: 0.45,
+            unconditional_market_premium: 0.06,
+            market_premium_variance: 0.0012,
+            labor_income_risk_premium: 0.025,
+        };
+        let m = evaluate_jagannathan_wang_conditional_human_capital_capm(&spec);
+        assert!(m.static_capm_return_bps > 600.0);
+        assert!(m.beta_instability_premium_bps > 100.0);
+        assert!(m.human_capital_premium_bps > 100.0);
+        assert!(m.total_conditional_capm_return_bps > 850.0);
+
+        use ql_ad::Dual;
+        let spec_d = JagannathanWangConditionalCapmSpec {
+            unconditional_market_beta: Dual::<5>::variable(1.15, 0),
+            beta_premium_sensitivity: Dual::<5>::variable(12.0, 1),
+            labor_income_beta: Dual::<5>::variable(0.45, 2),
+            unconditional_market_premium: Dual::<5>::variable(0.06, 3),
+            market_premium_variance: Dual::<5>::variable(0.0012, 4),
+            labor_income_risk_premium: Dual::<5>::from_value(0.025),
+        };
+        let md = evaluate_jagannathan_wang_conditional_human_capital_capm(&spec_d);
+        assert!(
+            (md.total_conditional_capm_return_bps.val - m.total_conditional_capm_return_bps).abs()
+                < 1e-11
+        );
+        assert!(
+            md.total_conditional_capm_return_bps
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

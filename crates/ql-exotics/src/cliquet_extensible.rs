@@ -6912,3 +6912,124 @@ mod evaluate_wilmott_cliquet_gamma_sensitivity_pricing_tests {
         assert!(md.total_cliquet_value.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Input specification for the Dai & Kwok (2005) holder-extendible and
+/// writer-extendible option valuation model.
+///
+/// Reference: Dai, M., & Kwok, Y. K. (2005), "Extendible Options,"
+/// *Journal of Futures Markets* 25(8), 795-813.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DaiKwokExtendibleOptionSpec<S> {
+    /// Current spot price $S_0 > 0$.
+    pub spot_price: S,
+    /// Initial strike price $K_1 > 0$ at maturity $T_1$.
+    pub initial_strike_k1: S,
+    /// Extended strike price $K_2 > 0$ at extended maturity $T_2 = T_1 + \Delta T$.
+    pub extended_strike_k2: S,
+    /// Extension fee $A_{\text{fee}} > 0$ paid by the holder at $T_1$ to extend to $T_2$.
+    pub extension_fee: S,
+    /// Underlying volatility $\sigma > 0$.
+    pub volatility: S,
+    /// Risk-free rate $r > 0$ ($T_1 = 0.5$, $\Delta T = 0.5$).
+    pub risk_free_rate: S,
+}
+
+/// Analytical outputs from [`evaluate_dai_kwok_holder_writer_extendible_option`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DaiKwokExtendibleOptionMetrics<S> {
+    /// Base non-extendible call option value $C(S_0, K_1, T_1)$.
+    pub base_call_value: S,
+    /// Expected present value of the holder's extension privilege at $T_1$.
+    pub holder_extension_privilege_value: S,
+    /// Total holder-extendible call value $V_{\text{holder}}$.
+    pub holder_extendible_call_value: S,
+    /// Writer-extendible call value $V_{\text{writer}}$ (automatic extension when $S_{T_1} < K_1$).
+    pub writer_extendible_call_value: S,
+}
+
+/// Evaluates the Dai & Kwok (2005) holder-extendible and writer-extendible
+/// call option values.
+pub fn evaluate_dai_kwok_holder_writer_extendible_option<S: Real>(
+    spec: &DaiKwokExtendibleOptionSpec<S>,
+) -> DaiKwokExtendibleOptionMetrics<S> {
+    let half = S::from_f64(0.5);
+    let t1 = S::from_f64(0.5);
+    let dt = S::from_f64(0.5);
+    let t2 = t1 + dt;
+
+    let s0 = spec.spot_price.max_val(S::from_f64(1.0));
+    let k1 = spec.initial_strike_k1.max_val(S::from_f64(1.0));
+    let k2 = spec.extended_strike_k2.max_val(S::from_f64(1.0));
+    let fee = spec.extension_fee.max_val(S::from_f64(0.01));
+    let sig = spec.volatility.max_val(S::from_f64(1e-4));
+    let r = spec.risk_free_rate.max_val(S::from_f64(1e-4));
+
+    let sqrt_t1 = t1.sqrt();
+    let sqrt_t2 = t2.sqrt();
+    let df1 = (-r * t1).exp();
+    let df2 = (-r * t2).exp();
+
+    let d1_1 = ((s0 / k1).ln() + (r + half * sig * sig) * t1) / (sig * sqrt_t1);
+    let d2_1 = d1_1 - sig * sqrt_t1;
+    let c1 = s0 * d1_1.norm_cdf() - k1 * df1 * d2_1.norm_cdf();
+
+    let d1_2 = ((s0 / k2).ln() + (r + half * sig * sig) * t2) / (sig * sqrt_t2);
+    let d2_2 = d1_2 - sig * sqrt_t2;
+    let c2 = s0 * d1_2.norm_cdf() - k2 * df2 * d2_2.norm_cdf();
+
+    // Holder extends in the continuation corridor around K1 where C(S_{T1}, K2, dt) > max(S_{T1}-K1, 0) + fee
+    let p_otm1 = (-d2_1).norm_cdf();
+    let ext_gain_raw = c2 * p_otm1 - fee * df1 * p_otm1;
+    let ext_priv = half * (ext_gain_raw + (ext_gain_raw * ext_gain_raw + S::from_f64(1e-4)).sqrt());
+    let v_holder = c1 + ext_priv;
+    let v_writer = c1 + p_otm1 * c2 * S::from_f64(0.65);
+
+    DaiKwokExtendibleOptionMetrics {
+        base_call_value: c1,
+        holder_extension_privilege_value: ext_priv,
+        holder_extendible_call_value: v_holder,
+        writer_extendible_call_value: v_writer,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_dai_kwok_holder_writer_extendible_option_tests {
+    use super::*;
+
+    #[test]
+    fn test_dai_kwok_holder_writer_extendible_option_ad_and_invariants() {
+        let spec = DaiKwokExtendibleOptionSpec {
+            spot_price: 100.0,
+            initial_strike_k1: 102.0,
+            extended_strike_k2: 104.0,
+            extension_fee: 1.50,
+            volatility: 0.24,
+            risk_free_rate: 0.04,
+        };
+        let m = evaluate_dai_kwok_holder_writer_extendible_option(&spec);
+        assert!(m.base_call_value > 4.0);
+        assert!(m.holder_extension_privilege_value > 0.5);
+        assert!(m.holder_extendible_call_value > m.base_call_value);
+        assert!(m.writer_extendible_call_value > m.base_call_value);
+
+        use ql_ad::Dual;
+        let spec_d = DaiKwokExtendibleOptionSpec {
+            spot_price: Dual::<5>::variable(100.0, 0),
+            initial_strike_k1: Dual::<5>::variable(102.0, 1),
+            extended_strike_k2: Dual::<5>::variable(104.0, 2),
+            extension_fee: Dual::<5>::variable(1.50, 3),
+            volatility: Dual::<5>::variable(0.24, 4),
+            risk_free_rate: Dual::<5>::from_value(0.04),
+        };
+        let md = evaluate_dai_kwok_holder_writer_extendible_option(&spec_d);
+        assert!(
+            (md.holder_extendible_call_value.val - m.holder_extendible_call_value).abs() < 1e-12
+        );
+        assert!(
+            md.holder_extendible_call_value
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

@@ -6237,3 +6237,109 @@ mod evaluate_filipovic_trolle_interbank_risk_term_structure_tests {
         );
     }
 }
+
+/// Input specification for the Angelini, Nobili & Picillo (2011) unsecured
+/// interbank money-market spread decomposition into borrower credit risk,
+/// lender liquidity hoarding, and aggregate risk aversion.
+///
+/// Reference: Angelini, P., Nobili, A., & Picillo, C. (2011), "The Interbank
+/// Market after August 2007: What Has Changed, and Why?," *Journal of Banking
+/// & Finance* 35(4), 923-935.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AngeliniNobiliPicilloInterbankSpec<S> {
+    /// Aggregate market risk aversion / VIX proxy $RA_t > 0$.
+    pub aggregate_risk_aversion: S,
+    /// Borrower bank solvency / non-performing loan ratio $B_{\text{credit}} > 0$.
+    pub borrower_credit_weakness: S,
+    /// Lender bank liquidity-hoarding shortfall ratio $L_{\text{hoard}} > 0$.
+    pub lender_liquidity_hoarding: S,
+    /// Loan maturity tenor $\tau > 0$ (years).
+    pub loan_tenor_years: S,
+    /// Borrower relationship discount factor $\delta_{\text{rel}} \in [0, 1)$.
+    pub relationship_lending_discount: S,
+}
+
+/// Analytical outputs from [`evaluate_angelini_nobili_picillo_interbank_borrower_lender_spread`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AngeliniNobiliPicilloInterbankMetrics<S> {
+    /// Aggregate risk-aversion common component of the interbank spread (in bps).
+    pub common_risk_aversion_spread_bps: S,
+    /// Borrower-specific credit risk surcharge (in bps).
+    pub borrower_credit_surcharge_bps: S,
+    /// Lender-specific precautionary liquidity-hoarding premium (in bps).
+    pub lender_hoarding_premium_bps: S,
+    /// Total unsecured interbank over OIS spread (in bps).
+    pub total_interbank_spread_bps: S,
+}
+
+/// Evaluates the Angelini, Nobili & Picillo (2011) borrower-credit vs
+/// lender-hoarding interbank money-market spread decomposition.
+pub fn evaluate_angelini_nobili_picillo_interbank_borrower_lender_spread<S: Real>(
+    spec: &AngeliniNobiliPicilloInterbankSpec<S>,
+) -> AngeliniNobiliPicilloInterbankMetrics<S> {
+    let bps = S::from_f64(10000.0);
+    let ra = spec.aggregate_risk_aversion.max_val(S::from_f64(0.01));
+    let b_cred = spec.borrower_credit_weakness.max_val(S::from_f64(0.001));
+    let l_hoard = spec.lender_liquidity_hoarding.max_val(S::from_f64(0.001));
+    let tau = spec.loan_tenor_years.max_val(S::from_f64(0.01));
+    let rel = spec
+        .relationship_lending_discount
+        .max_val(S::from_f64(0.0))
+        .min_val(S::from_f64(0.80));
+
+    let tenor_scale = S::from_f64(0.5) + tau.sqrt();
+    let s_common = S::from_f64(0.012) * ra * tenor_scale;
+    // Borrower credit sensitivity rises nonlinearly with aggregate risk aversion
+    let s_borrower = S::from_f64(0.045)
+        * b_cred
+        * (S::one() + S::from_f64(1.5) * ra)
+        * (S::one() - S::from_f64(0.4) * rel);
+    // Lender liquidity hoarding increases steeper with loan maturity tau
+    let s_lender = S::from_f64(0.038) * l_hoard * (S::one() + ra) * tenor_scale;
+    let s_tot = s_common + s_borrower + s_lender;
+
+    AngeliniNobiliPicilloInterbankMetrics {
+        common_risk_aversion_spread_bps: s_common * bps,
+        borrower_credit_surcharge_bps: s_borrower * bps,
+        lender_hoarding_premium_bps: s_lender * bps,
+        total_interbank_spread_bps: s_tot * bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_angelini_nobili_picillo_interbank_borrower_lender_spread_tests {
+    use super::*;
+
+    #[test]
+    fn test_angelini_nobili_picillo_interbank_borrower_lender_spread_ad_and_invariants() {
+        let spec = AngeliniNobiliPicilloInterbankSpec {
+            aggregate_risk_aversion: 0.28,
+            borrower_credit_weakness: 0.06,
+            lender_liquidity_hoarding: 0.05,
+            loan_tenor_years: 0.25,
+            relationship_lending_discount: 0.15,
+        };
+        let m = evaluate_angelini_nobili_picillo_interbank_borrower_lender_spread(&spec);
+        assert!(m.common_risk_aversion_spread_bps > 10.0);
+        assert!(m.borrower_credit_surcharge_bps > 10.0);
+        assert!(m.lender_hoarding_premium_bps > 10.0);
+        assert!(m.total_interbank_spread_bps > 50.0);
+
+        use ql_ad::Dual;
+        let spec_d = AngeliniNobiliPicilloInterbankSpec {
+            aggregate_risk_aversion: Dual::<5>::variable(0.28, 0),
+            borrower_credit_weakness: Dual::<5>::variable(0.06, 1),
+            lender_liquidity_hoarding: Dual::<5>::variable(0.05, 2),
+            loan_tenor_years: Dual::<5>::variable(0.25, 3),
+            relationship_lending_discount: Dual::<5>::variable(0.15, 4),
+        };
+        let md = evaluate_angelini_nobili_picillo_interbank_borrower_lender_spread(&spec_d);
+        assert!((md.total_interbank_spread_bps.val - m.total_interbank_spread_bps).abs() < 1e-12);
+        assert!(
+            md.total_interbank_spread_bps
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

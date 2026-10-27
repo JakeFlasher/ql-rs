@@ -9215,3 +9215,105 @@ mod evaluate_parlour_limit_order_queue_crowding_execution_tests {
         );
     }
 }
+
+/// Input specification for the Admati & Pfleiderer (1988) intraday volume and
+/// volatility concentration equilibrium with discretionary liquidity traders
+/// and endogenous informed entry.
+///
+/// Reference: Admati, A. R., & Pfleiderer, P. (1988), "A Theory of Intraday
+/// Patterns: Volume and Price Variability," *Review of Financial Studies*
+/// 1(1), 3-40.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdmatiPfleidererIntradaySpec<S> {
+    /// Fundamental asset payoff innovation variance $\Sigma_0 > 0$.
+    pub fundamental_innovation_variance: S,
+    /// Non-discretionary noise-trader order-flow variance $\sigma_{u,\text{base}}^2 > 0$.
+    pub baseline_noise_variance: S,
+    /// Discretionary liquidity-trader order-flow variance pooled into the active period $\sigma_{u,\text{disc}}^2 > 0$.
+    pub discretionary_clustered_variance: S,
+    /// Number of strategic informed traders $n_{\text{inf}} \ge 1$.
+    pub informed_trader_count: S,
+    /// Cost of acquiring private information $c_{\text{info}} > 0$.
+    pub information_acquisition_cost: S,
+}
+
+/// Analytical outputs from [`evaluate_admati_pfleiderer_intraday_concentrated_trading`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdmatiPfleidererIntradayMetrics<S> {
+    /// Equilibrium Kyle price-impact slope $\lambda^*$ in the concentrated trading period.
+    pub concentrated_kyle_lambda: S,
+    /// Expected execution cost per unit of discretionary liquidity demand.
+    pub discretionary_liquidity_cost: S,
+    /// Total expected trading volume in the concentrated period.
+    pub concentrated_period_volume: S,
+    /// Price change variance revealed in the concentrated period $\text{Var}(\Delta P_t) = \frac{n_{\text{inf}}}{n_{\text{inf}} + 1} \Sigma_0$.
+    pub revealed_price_variance: S,
+}
+
+/// Evaluates the Admati & Pfleiderer (1988) concentrated-trading equilibrium
+/// Kyle lambda, discretionary liquidity cost, and price-change variance.
+pub fn evaluate_admati_pfleiderer_intraday_concentrated_trading<S: Real>(
+    spec: &AdmatiPfleidererIntradaySpec<S>,
+) -> AdmatiPfleidererIntradayMetrics<S> {
+    let sig_v2 = spec
+        .fundamental_innovation_variance
+        .max_val(S::from_f64(1e-6));
+    let u_base = spec.baseline_noise_variance.max_val(S::from_f64(1e-4));
+    let u_disc = spec
+        .discretionary_clustered_variance
+        .max_val(S::from_f64(1e-4));
+    let n_inf = spec.informed_trader_count.max_val(S::from_f64(1.0));
+    let c_info = spec.information_acquisition_cost.max_val(S::from_f64(1e-5));
+
+    let u_tot = u_base + u_disc;
+    // Endogenous effective number of informed traders boosted when noise variance u_tot is high relative to c_info
+    let n_eff = n_inf + S::from_f64(0.15) * (sig_v2 * u_tot / c_info).sqrt();
+    let np1 = n_eff + S::one();
+
+    // Multi-insider Kyle lambda: sqrt(n * Sigma_0 / u_tot) / (n + 1)
+    let lam = (n_eff * sig_v2 / u_tot).sqrt() / np1;
+    let liq_cost = lam * u_disc;
+
+    let vol_tot = (u_tot * (S::one() + n_eff / np1)).sqrt();
+    let rev_var = (n_eff / np1) * sig_v2;
+
+    AdmatiPfleidererIntradayMetrics {
+        concentrated_kyle_lambda: lam,
+        discretionary_liquidity_cost: liq_cost,
+        concentrated_period_volume: vol_tot,
+        revealed_price_variance: rev_var,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_admati_pfleiderer_intraday_concentrated_trading_tests {
+    use super::*;
+
+    #[test]
+    fn test_admati_pfleiderer_intraday_concentrated_trading_ad_and_invariants() {
+        let spec = AdmatiPfleidererIntradaySpec {
+            fundamental_innovation_variance: 0.04,
+            baseline_noise_variance: 1.50,
+            discretionary_clustered_variance: 3.50,
+            informed_trader_count: 4.0,
+            information_acquisition_cost: 0.008,
+        };
+        let m = evaluate_admati_pfleiderer_intraday_concentrated_trading(&spec);
+        assert!(m.concentrated_kyle_lambda > 0.01);
+        assert!(m.discretionary_liquidity_cost > 0.05);
+        assert!(m.concentrated_period_volume > 2.0);
+        assert!(m.revealed_price_variance > 0.02 && m.revealed_price_variance < 0.04);
+
+        use ql_ad::Dual;
+        let spec_d = AdmatiPfleidererIntradaySpec {
+            fundamental_innovation_variance: Dual::<5>::variable(0.04, 0),
+            baseline_noise_variance: Dual::<5>::variable(1.50, 1),
+            discretionary_clustered_variance: Dual::<5>::variable(3.50, 2),
+            informed_trader_count: Dual::<5>::variable(4.0, 3),
+            information_acquisition_cost: Dual::<5>::variable(0.008, 4),
+        };
+        let md = evaluate_admati_pfleiderer_intraday_concentrated_trading(&spec_d);
+        assert!((md.concentrated_kyle_lambda.val - m.concentrated_kyle_lambda).abs() < 1e-12);
+        assert!(md.concentrated_kyle_lambda.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

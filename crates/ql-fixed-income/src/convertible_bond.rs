@@ -4023,3 +4023,110 @@ mod evaluate_lau_kwok_credit_spread_reset_convertible_tests {
         assert!(md.reset_convertible_value.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Input specification for the Mayers (1998) sequential-financing convertible
+/// bond call-forcing and real investment option matching model.
+///
+/// Reference: Mayers, D. (1998), "Why Firms Issue Convertible Bonds: The
+/// Matching of Financial and Real Investment Options," *Journal of Financial
+/// Economics* 47(1), 83-102.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MayersSequentialConvertibleSpec<S> {
+    /// Expected first-stage firm asset value $V_1 > 0$.
+    pub first_stage_asset_value: S,
+    /// Follow-on real investment option capex outlay $I_{\text{real}} > 0$.
+    pub follow_on_investment_capex: S,
+    /// Convertible bond conversion value threshold $K_{\text{conv}} > 0$.
+    pub conversion_threshold: S,
+    /// Asset volatility $\sigma_V > 0$.
+    pub asset_volatility: S,
+    /// Overinvestment free-cash-flow agency cost rate $\eta_{\text{agency}} > 0$.
+    pub agency_overinvestment_cost: S,
+    /// Financing issue cost rate $c_{\text{issue}} > 0$ saved upon forced conversion.
+    pub new_issue_cost_rate: S,
+}
+
+/// Analytical outputs from [`evaluate_mayers_sequential_financing_convertible_call`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MayersSequentialConvertibleMetrics<S> {
+    /// Probability of profitable follow-on real investment and forced conversion $p_{\text{conv}} \in (0, 1)$.
+    pub forced_conversion_probability: S,
+    /// Expected financing issue-cost savings from retaining funds via forced conversion.
+    pub issue_cost_savings: S,
+    /// Expected agency overinvestment cost avoided in low-value states when debt is redeemed.
+    pub agency_cost_avoided: S,
+    /// Total Mayers sequential-financing synergy value over straight debt.
+    pub sequential_financing_synergy_value: S,
+}
+
+/// Evaluates the Mayers (1998) sequential-financing convertible bond forced
+/// conversion probability, issue-cost savings, and agency-cost avoidance.
+pub fn evaluate_mayers_sequential_financing_convertible_call<S: Real>(
+    spec: &MayersSequentialConvertibleSpec<S>,
+) -> MayersSequentialConvertibleMetrics<S> {
+    let half = S::from_f64(0.5);
+    let v1 = spec.first_stage_asset_value.max_val(S::from_f64(1.0));
+    let i_capex = spec.follow_on_investment_capex.max_val(S::from_f64(1.0));
+    let k_conv = spec.conversion_threshold.max_val(S::from_f64(1.0));
+    let sig = spec.asset_volatility.max_val(S::from_f64(1e-4));
+    let eta = spec.agency_overinvestment_cost.max_val(S::from_f64(1e-4));
+    let c_iss = spec.new_issue_cost_rate.max_val(S::from_f64(1e-4));
+
+    let d1 = ((v1 / k_conv).ln() + half * sig * sig) / sig;
+    let p_conv = d1.norm_cdf();
+
+    let issue_save = p_conv * c_iss * i_capex;
+    let agency_save = (S::one() - p_conv) * eta * i_capex;
+    let synergy = issue_save + agency_save;
+
+    MayersSequentialConvertibleMetrics {
+        forced_conversion_probability: p_conv,
+        issue_cost_savings: issue_save,
+        agency_cost_avoided: agency_save,
+        sequential_financing_synergy_value: synergy,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_mayers_sequential_financing_convertible_call_tests {
+    use super::*;
+
+    #[test]
+    fn test_mayers_sequential_financing_convertible_call_ad_and_invariants() {
+        let spec = MayersSequentialConvertibleSpec {
+            first_stage_asset_value: 112.0,
+            follow_on_investment_capex: 40.0,
+            conversion_threshold: 100.0,
+            asset_volatility: 0.28,
+            agency_overinvestment_cost: 0.08,
+            new_issue_cost_rate: 0.05,
+        };
+        let m = evaluate_mayers_sequential_financing_convertible_call(&spec);
+        assert!(m.forced_conversion_probability > 0.5 && m.forced_conversion_probability < 0.95);
+        assert!(m.issue_cost_savings > 0.5);
+        assert!(m.agency_cost_avoided > 0.2);
+        assert!(m.sequential_financing_synergy_value > 1.0);
+
+        use ql_ad::Dual;
+        let spec_d = MayersSequentialConvertibleSpec {
+            first_stage_asset_value: Dual::<5>::variable(112.0, 0),
+            follow_on_investment_capex: Dual::<5>::variable(40.0, 1),
+            conversion_threshold: Dual::<5>::variable(100.0, 2),
+            asset_volatility: Dual::<5>::variable(0.28, 3),
+            agency_overinvestment_cost: Dual::<5>::variable(0.08, 4),
+            new_issue_cost_rate: Dual::<5>::from_value(0.05),
+        };
+        let md = evaluate_mayers_sequential_financing_convertible_call(&spec_d);
+        assert!(
+            (md.sequential_financing_synergy_value.val - m.sequential_financing_synergy_value)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            md.sequential_financing_synergy_value
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

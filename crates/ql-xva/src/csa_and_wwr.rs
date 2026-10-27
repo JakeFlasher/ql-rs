@@ -11345,3 +11345,110 @@ mod evaluate_crepey_song_immersion_beyond_wrong_way_xva_tests {
         );
     }
 }
+
+/// Input specification for the Lou (2015) economic value of collateral and
+/// segregated vs rehypothecable CSA discounting XVA model.
+///
+/// Reference: Lou, W. (2015), "Economic Value of Collateral," *Risk* 28(11),
+/// 62-67.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LouEconomicCollateralValueSpec<S> {
+    /// Expected collateral balance posted/received $C_{\text{bal}} > 0$.
+    pub expected_collateral_balance: S,
+    /// Risk-free OIS rate $r_{\text{OIS}}$.
+    pub ois_rate: S,
+    /// Contractual CSA collateral remuneration rate $r_{\text{CSA}}$.
+    pub csa_collateral_rate: S,
+    /// Bank unsecured funding spread over OIS $s_{\text{fund}} > 0$.
+    pub bank_funding_spread: S,
+    /// Encumbrance / liquidity buffer haircut fraction $h_{\text{enc}} \in [0, 1)$ reducing usable funding benefit.
+    pub collateral_encumbrance_haircut: S,
+    /// Trade horizon $T > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Analytical outputs from [`evaluate_lou_economic_value_of_collateral_xva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LouEconomicCollateralValueMetrics<S> {
+    /// Effective economic collateral discount rate $r_{\text{econ}}$.
+    pub economic_collateral_discount_rate: S,
+    /// Contractual CSA interest spread cost $(r_{\text{CSA}} - r_{\text{OIS}})$ value.
+    pub csa_remuneration_cost: S,
+    /// Net liquidity/funding benefit from usable unencumbered collateral.
+    pub net_collateral_funding_benefit: S,
+    /// Total Economic Value of Collateral adjustment ($\text{EVC}$).
+    pub economic_value_of_collateral: S,
+}
+
+/// Evaluates the Lou (2015) economic value of collateral ($\text{EVC}$) and
+/// encumbrance-adjusted collateral discount rate.
+pub fn evaluate_lou_economic_value_of_collateral_xva<S: Real>(
+    spec: &LouEconomicCollateralValueSpec<S>,
+) -> LouEconomicCollateralValueMetrics<S> {
+    let c_bal = spec.expected_collateral_balance.max_val(S::from_f64(1e-4));
+    let r_ois = spec.ois_rate;
+    let r_csa = spec.csa_collateral_rate;
+    let s_fund = spec.bank_funding_spread.max_val(S::from_f64(1e-5));
+    let h_enc = spec
+        .collateral_encumbrance_haircut
+        .max_val(S::from_f64(0.0))
+        .min_val(S::from_f64(0.95));
+    let t = spec.maturity_years.max_val(S::from_f64(0.1));
+
+    let usable_share = S::one() - h_enc;
+    let r_econ = r_ois + usable_share * s_fund;
+    let df_econ = (-r_econ.max_val(S::from_f64(1e-4)) * t).exp();
+    let annuity = (S::one() - df_econ) / r_econ.max_val(S::from_f64(1e-4));
+
+    let csa_cost = c_bal * (r_csa - r_ois) * annuity;
+    let fund_benefit = c_bal * usable_share * s_fund * annuity;
+    let evc = fund_benefit - csa_cost;
+
+    LouEconomicCollateralValueMetrics {
+        economic_collateral_discount_rate: r_econ,
+        csa_remuneration_cost: csa_cost,
+        net_collateral_funding_benefit: fund_benefit,
+        economic_value_of_collateral: evc,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_lou_economic_value_of_collateral_xva_tests {
+    use super::*;
+
+    #[test]
+    fn test_lou_economic_value_of_collateral_xva_ad_and_invariants() {
+        let spec = LouEconomicCollateralValueSpec {
+            expected_collateral_balance: 100.0,
+            ois_rate: 0.035,
+            csa_collateral_rate: 0.037,
+            bank_funding_spread: 0.0095,
+            collateral_encumbrance_haircut: 0.20,
+            maturity_years: 4.0,
+        };
+        let m = evaluate_lou_economic_value_of_collateral_xva(&spec);
+        assert!(m.economic_collateral_discount_rate > spec.ois_rate);
+        assert!(m.net_collateral_funding_benefit > m.csa_remuneration_cost);
+        assert!(m.economic_value_of_collateral > 1.0);
+
+        use ql_ad::Dual;
+        let spec_d = LouEconomicCollateralValueSpec {
+            expected_collateral_balance: Dual::<5>::variable(100.0, 0),
+            ois_rate: Dual::<5>::variable(0.035, 1),
+            csa_collateral_rate: Dual::<5>::variable(0.037, 2),
+            bank_funding_spread: Dual::<5>::variable(0.0095, 3),
+            collateral_encumbrance_haircut: Dual::<5>::variable(0.20, 4),
+            maturity_years: Dual::<5>::from_value(4.0),
+        };
+        let md = evaluate_lou_economic_value_of_collateral_xva(&spec_d);
+        assert!(
+            (md.economic_value_of_collateral.val - m.economic_value_of_collateral).abs() < 1e-12
+        );
+        assert!(
+            md.economic_value_of_collateral
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

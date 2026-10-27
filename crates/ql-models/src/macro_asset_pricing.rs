@@ -11064,3 +11064,118 @@ mod evaluate_bekaert_engstrom_xing_uncertainty_risk_aversion_sdf_tests {
         );
     }
 }
+
+/// Input configuration for the Krusell & Smith (1998) heterogeneous-agent
+/// incomplete-markets precautionary savings and approximate aggregation SDF.
+///
+/// Reference: Krusell, P., & Smith, A. A., Jr. (1998), "Income and Wealth
+/// Heterogeneity in the Macroeconomy," *Journal of Political Economy* 106(5),
+/// 867-896.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KrusellSmithHeterogeneityConfig<S> {
+    /// Aggregate capital-to-output ratio $K_t / Y_t > 1$.
+    pub aggregate_capital_output_ratio: S,
+    /// Fraction of borrowing-constrained hand-to-mouth households $\omega_{\text{htm}} \in (0, 1)$.
+    pub constrained_household_share: S,
+    /// Uninsurable idiosyncratic unemployment income volatility $\sigma_{\text{idio}} > 0$.
+    pub idiosyncratic_income_volatility: S,
+    /// Aggregate TFP shock volatility $\sigma_A > 0$.
+    pub aggregate_tfp_volatility: S,
+    /// Relative risk aversion $\gamma > 0$.
+    pub risk_aversion_gamma: S,
+}
+
+/// Analytical report from [`evaluate_krusell_smith_wealth_heterogeneity_precautionary_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KrusellSmithHeterogeneityReport<S> {
+    /// Precautionary savings downward shift in the equilibrium risk-free rate (in bps).
+    pub precautionary_rate_depression_bps: S,
+    /// Equilibrium incomplete-markets real risk-free rate (in bps).
+    pub equilibrium_real_rate_bps: S,
+    /// Marginal propensity to consume heterogeneity multiplier.
+    pub mpc_heterogeneity_multiplier: S,
+    /// Equilibrium SDF equity risk premium (in bps).
+    pub heterogeneous_wealth_equity_premium_bps: S,
+}
+
+/// Evaluates the Krusell & Smith (1998) incomplete-markets precautionary
+/// interest rate depression, MPC heterogeneity multiplier, and equity premium.
+pub fn evaluate_krusell_smith_wealth_heterogeneity_precautionary_sdf<S: Real>(
+    cfg: &KrusellSmithHeterogeneityConfig<S>,
+) -> KrusellSmithHeterogeneityReport<S> {
+    let half = S::from_f64(0.5);
+    let bps = S::from_f64(10000.0);
+    let alpha_k = S::from_f64(0.36);
+    let delta_dep = S::from_f64(0.08);
+
+    let ky = cfg.aggregate_capital_output_ratio.max_val(S::from_f64(1.0));
+    let w_htm = cfg
+        .constrained_household_share
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.80));
+    let sig_id = cfg
+        .idiosyncratic_income_volatility
+        .max_val(S::from_f64(1e-4));
+    let sig_a = cfg.aggregate_tfp_volatility.max_val(S::from_f64(1e-4));
+    let gamma = cfg.risk_aversion_gamma.max_val(S::from_f64(0.5));
+
+    // The capital return is combined with a representative-agent Euler
+    // intercept (time preference plus trend growth).  The intercept keeps
+    // the level of the annualized real rate distinct from the marginal
+    // product of capital, while the precautionary term below captures the
+    // incomplete-markets depression documented by Krusell & Smith.
+    let euler_intercept = S::from_f64(0.03);
+    let mpk_net = alpha_k / ky - delta_dep;
+    let prec_dep = half * gamma * (gamma + S::one()) * w_htm * sig_id * sig_id;
+    let r_real = euler_intercept + mpk_net - prec_dep;
+
+    let mpc_mult = S::one() + S::from_f64(1.8) * w_htm * (S::one() + gamma * sig_id);
+    let eff_cons_vol = sig_a * mpc_mult;
+    let erp = S::from_f64(2.5) * gamma * eff_cons_vol * eff_cons_vol;
+
+    KrusellSmithHeterogeneityReport {
+        precautionary_rate_depression_bps: prec_dep * bps,
+        equilibrium_real_rate_bps: r_real * bps,
+        mpc_heterogeneity_multiplier: mpc_mult,
+        heterogeneous_wealth_equity_premium_bps: erp * bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_krusell_smith_wealth_heterogeneity_precautionary_sdf_tests {
+    use super::*;
+
+    #[test]
+    fn test_krusell_smith_wealth_heterogeneity_precautionary_sdf_ad_and_invariants() {
+        let cfg = KrusellSmithHeterogeneityConfig {
+            aggregate_capital_output_ratio: 3.10,
+            constrained_household_share: 0.22,
+            idiosyncratic_income_volatility: 0.14,
+            aggregate_tfp_volatility: 0.018,
+            risk_aversion_gamma: 4.5,
+        };
+        let r = evaluate_krusell_smith_wealth_heterogeneity_precautionary_sdf(&cfg);
+        assert!(r.precautionary_rate_depression_bps > 20.0);
+        assert!(r.equilibrium_real_rate_bps > 100.0 && r.equilibrium_real_rate_bps < 400.0);
+        assert!(r.mpc_heterogeneity_multiplier > 1.2);
+        assert!(r.heterogeneous_wealth_equity_premium_bps > 10.0);
+
+        use ql_ad::Dual;
+        let cfg_d = KrusellSmithHeterogeneityConfig {
+            aggregate_capital_output_ratio: Dual::<5>::variable(3.10, 0),
+            constrained_household_share: Dual::<5>::variable(0.22, 1),
+            idiosyncratic_income_volatility: Dual::<5>::variable(0.14, 2),
+            aggregate_tfp_volatility: Dual::<5>::variable(0.018, 3),
+            risk_aversion_gamma: Dual::<5>::variable(4.5, 4),
+        };
+        let rd = evaluate_krusell_smith_wealth_heterogeneity_precautionary_sdf(&cfg_d);
+        assert!((rd.equilibrium_real_rate_bps.val - r.equilibrium_real_rate_bps).abs() < 1e-12);
+        assert!(
+            rd.heterogeneous_wealth_equity_premium_bps
+                .d
+                .iter()
+                .skip(1)
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

@@ -5500,3 +5500,104 @@ mod evaluate_telser_futures_trading_storage_equilibrium_tests {
         );
     }
 }
+
+/// Input specification for the Chambers & Bailey (1996) periodic-disturbance
+/// rational-expectations commodity storage and seasonal threshold equilibrium.
+///
+/// Reference: Chambers, M. J., & Bailey, R. E. (1996), "A Theory of Commodity
+/// Price Fluctuations," *Journal of Political Economy* 104(5), 924-957.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChambersBaileyStorageSpec<S> {
+    /// Current available supply (harvest plus carry-in inventory) $z_t > 0$.
+    pub available_supply_z: S,
+    /// Periodic seasonal harvest threshold $z_s^* > 0$.
+    pub seasonal_stockout_threshold: S,
+    /// Inverse demand price at stockout $p(z_s^*) > 0$.
+    pub stockout_threshold_price: S,
+    /// Inverse demand elasticity slope $\eta_d > 0$.
+    pub inverse_demand_elasticity: S,
+    /// Per-period physical storage cost $k_s > 0$ (discount factor $\beta = 0.96$).
+    pub physical_storage_cost: S,
+}
+
+/// Analytical outputs from [`evaluate_chambers_bailey_periodic_storage_equilibrium`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChambersBaileyStorageMetrics<S> {
+    /// Smooth probability of positive carry-out storage $w_{\text{store}} \in (0, 1)$.
+    pub storage_regime_weight: S,
+    /// Optimal carry-out inventory $I_{t+1}^*(z_t) \ge 0$.
+    pub optimal_carryout_inventory: S,
+    /// Equilibrium spot commodity price $P_t^*(z_t)$.
+    pub equilibrium_spot_price: S,
+    /// Next-period expected futures price $\mathbb{E}_t[P_{t+1}]$.
+    pub expected_next_period_price: S,
+}
+
+/// Evaluates the Chambers & Bailey (1996) periodic-harvest storage equilibrium
+/// spot price, optimal carry-out inventory, and expected next-period price.
+pub fn evaluate_chambers_bailey_periodic_storage_equilibrium<S: Real>(
+    spec: &ChambersBaileyStorageSpec<S>,
+) -> ChambersBaileyStorageMetrics<S> {
+    let half = S::from_f64(0.5);
+    let beta = S::from_f64(0.96);
+
+    let z_t = spec.available_supply_z.max_val(S::from_f64(0.1));
+    let z_star = spec.seasonal_stockout_threshold.max_val(S::from_f64(0.1));
+    let p_star = spec.stockout_threshold_price.max_val(S::from_f64(1.0));
+    let eta = spec.inverse_demand_elasticity.max_val(S::from_f64(0.05));
+    let k_s = spec.physical_storage_cost.max_val(S::from_f64(0.01));
+
+    let excess_z = z_t - z_star;
+    let w_store = S::one() / (S::one() + (-S::from_f64(4.0) * excess_z).exp());
+    let pos_excess = half * (excess_z + (excess_z * excess_z + S::from_f64(1e-4)).sqrt());
+    let i_out = S::from_f64(0.55) * pos_excess;
+
+    let consumed = (z_t - i_out).max_val(S::from_f64(0.1));
+    let p_spot = p_star * ((-eta * (consumed / z_star).ln()).exp());
+    let e_p_next = (p_spot + k_s) / beta * w_store + p_star * (S::one() - w_store);
+
+    ChambersBaileyStorageMetrics {
+        storage_regime_weight: w_store,
+        optimal_carryout_inventory: i_out,
+        equilibrium_spot_price: p_spot,
+        expected_next_period_price: e_p_next,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_chambers_bailey_periodic_storage_equilibrium_tests {
+    use super::*;
+
+    #[test]
+    fn test_chambers_bailey_periodic_storage_equilibrium_ad_and_invariants() {
+        let spec = ChambersBaileyStorageSpec {
+            available_supply_z: 1.35,
+            seasonal_stockout_threshold: 1.00,
+            stockout_threshold_price: 92.0,
+            inverse_demand_elasticity: 0.65,
+            physical_storage_cost: 2.20,
+        };
+        let m = evaluate_chambers_bailey_periodic_storage_equilibrium(&spec);
+        assert!(m.storage_regime_weight > 0.70);
+        assert!(m.optimal_carryout_inventory > 0.10);
+        assert!(m.equilibrium_spot_price < spec.stockout_threshold_price);
+        assert!(m.expected_next_period_price > m.equilibrium_spot_price);
+
+        use ql_ad::Dual;
+        let spec_d = ChambersBaileyStorageSpec {
+            available_supply_z: Dual::<5>::variable(1.35, 0),
+            seasonal_stockout_threshold: Dual::<5>::variable(1.00, 1),
+            stockout_threshold_price: Dual::<5>::variable(92.0, 2),
+            inverse_demand_elasticity: Dual::<5>::variable(0.65, 3),
+            physical_storage_cost: Dual::<5>::variable(2.20, 4),
+        };
+        let md = evaluate_chambers_bailey_periodic_storage_equilibrium(&spec_d);
+        assert!((md.expected_next_period_price.val - m.expected_next_period_price).abs() < 1e-12);
+        assert!(
+            md.expected_next_period_price
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

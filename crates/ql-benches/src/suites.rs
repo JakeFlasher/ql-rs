@@ -3562,6 +3562,7 @@ pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
         benchmark_ireland_macro_no_arbitrage_term_structure_dunn_spatt_callable_refinancing_cost_cap_subrahmanyam_tang_wang_cds_inception_credit_risk_zhu_lian_heston_discrete_variance_swap_ghamami_goldberg_bilateral_collateral_cva_ng_pirrong_fundamentals_metal_spread_engel_exchange_rate_interest_rate_risk_premium_roberts_shortland_hazard_rate_barrier_kou_peng_heyde_external_risk_measure_sadka_illiquidity_permanent_variable_impact_tauchen_todorov_realized_laplace_transform_volatility_guvenen_limited_stock_market_participation_sdf(scale),
         benchmark_filipovic_trolle_interbank_risk_term_structure_stanton_rational_prepayment_heterogeneous_mbs_shelton_semi_analytic_cdo_saddlepoint_gulisashvili_asymptotic_wing_tail_smile_brigo_capponi_pallavicini_papatheodorou_collateral_cva_telser_futures_trading_storage_equilibrium_mcbrady_mortal_schill_opportunistic_foreign_bond_issuance_cip_wilmott_cliquet_gamma_sensitivity_pricing_balduzzi_lynch_transaction_cost_predictability_allocation_foucault_kadan_kandel_make_take_liquidity_cycles_reiss_asymptotic_equivalence_spectral_volatility_jermann_quadrini_financial_shocks_enforcement_sdf(scale),
         benchmark_bekaert_engstrom_grenadier_moody_investor_term_structure_jordan_jorgensen_kuipers_callable_puttable_bond_zhang_zhou_zhu_equity_volatility_jump_cds_spread_zheng_kwok_generalized_corridor_variance_swap_crepey_song_immersion_beyond_wrong_way_xva_benth_cartea_kiesel_power_forward_risk_premium_chernov_graveline_zviadadze_fx_crash_jump_intensity_boyarchenko_levendorskii_regular_levy_barrier_artzner_delbaen_eber_heath_ku_multiperiod_coherent_risk_parlour_limit_order_queue_crowding_execution_xiu_high_frequency_qmle_volatility_bekaert_engstrom_xing_uncertainty_risk_aversion_sdf(scale),
+        benchmark_angelini_nobili_picillo_interbank_borrower_lender_spread_mayers_sequential_financing_convertible_call_hull_predescu_white_structural_passage_cdo_tranche_fukasawa_normalizing_transformation_smile_lou_economic_value_of_collateral_xva_chambers_bailey_periodic_storage_equilibrium_rime_schrimpf_syrstad_segmented_funding_cip_arbitrage_dai_kwok_holder_writer_extendible_option_jagannathan_wang_conditional_human_capital_capm_admati_pfleiderer_intraday_concentrated_trading_mykland_zhang_block_martingale_volatility_efficiency_krusell_smith_wealth_heterogeneity_precautionary_sdf(scale),
     ]
 }
 
@@ -24767,6 +24768,198 @@ pub fn benchmark_bekaert_engstrom_grenadier_moody_investor_term_structure_jordan
     run_comparison(
         "126_bekaert_engstrom_grenadier_moody_investor_term_structure_jordan_jorgensen_kuipers_callable_puttable_bond_zhang_zhou_zhu_equity_volatility_jump_cds_spread_zheng_kwok_generalized_corridor_variance_swap_crepey_song_immersion_beyond_wrong_way_xva_benth_cartea_kiesel_power_forward_risk_premium_chernov_graveline_zviadadze_fx_crash_jump_intensity_boyarchenko_levendorskii_regular_levy_barrier_artzner_delbaen_eber_heath_ku_multiperiod_coherent_risk_parlour_limit_order_queue_crowding_execution_xiu_high_frequency_qmle_volatility_bekaert_engstrom_xing_uncertainty_risk_aversion_sdf",
         "BEG-Moody-Investor-Term / JJK-Callable-Puttable-Bond / ZZZ-Volatility-Jump-CDS / Zheng-Kwok-Corridor-Varswap / Crepey-Song-Beyond-Immersion-XVA / BCK-Power-Forward-Premia / CGZ-FX-Crash-Jump / Boyarchenko-Levendorski-RLPE-Barrier / Artzner-Multiperiod-Bellman-Risk / Parlour-LOB-Queue-Crowding / Xiu-High-Frequency-QMLE / BEX-Uncertainty-Risk-Aversion-SDF AD",
+        cfg,
+        1e-5,
+        baseline,
+        sota,
+    )
+}
+
+/// Suite 127 workload evaluating all 12 domain models over generic `T: Real`.
+#[inline]
+pub fn suite127_workloads<T: Real>(x: [T; 4]) -> T {
+    let x0 = x[0];
+    let x1 = x[1];
+    let x2 = x[2];
+    let x3 = x[3];
+
+    let anp = ql_curves::evaluate_angelini_nobili_picillo_interbank_borrower_lender_spread(
+        &ql_curves::AngeliniNobiliPicilloInterbankSpec {
+            aggregate_risk_aversion: T::from_f64(0.28) + T::from_f64(0.02) * x0,
+            borrower_credit_weakness: T::from_f64(0.06) + T::from_f64(0.004) * x1,
+            lender_liquidity_hoarding: T::from_f64(0.05) + T::from_f64(0.004) * x2,
+            loan_tenor_years: T::from_f64(0.25) + T::from_f64(0.02) * x3,
+            relationship_lending_discount: T::from_f64(0.15),
+        },
+    );
+
+    let may = ql_fixed_income::evaluate_mayers_sequential_financing_convertible_call(
+        &ql_fixed_income::MayersSequentialConvertibleSpec {
+            first_stage_asset_value: T::from_f64(112.0) + T::from_f64(2.0) * x0,
+            follow_on_investment_capex: T::from_f64(40.0) + T::from_f64(1.5) * x1,
+            conversion_threshold: T::from_f64(100.0) + T::from_f64(1.0) * x2,
+            asset_volatility: T::from_f64(0.28) + T::from_f64(0.015) * x3,
+            agency_overinvestment_cost: T::from_f64(0.08),
+            new_issue_cost_rate: T::from_f64(0.05),
+        },
+    );
+
+    let hpw = ql_credit::evaluate_hull_predescu_white_structural_passage_cdo_tranche(
+        &ql_credit::HullPredescuWhiteStructuralCdoSpec {
+            unconditional_default_prob: T::from_f64(0.055) + T::from_f64(0.003) * x1,
+            baseline_asset_correlation: T::from_f64(0.20) + T::from_f64(0.01) * x2,
+            systemic_stress_corr_increment: T::from_f64(0.18) + T::from_f64(0.01) * x3,
+            systemic_factor_realization: T::from_f64(-0.60) - T::from_f64(0.04) * x0,
+            attachment_point: T::from_f64(0.03),
+            loss_given_default: T::from_f64(0.60),
+        },
+    );
+
+    let fuk = ql_vol::evaluate_fukasawa_normalizing_transformation_smile(
+        &ql_vol::FukasawaNormalizingSmileSpec {
+            log_moneyness: T::from_f64(-0.15) - T::from_f64(0.01) * x2,
+            atm_implied_volatility: T::from_f64(0.20) + T::from_f64(0.01) * x3,
+            atm_smile_skew: T::from_f64(-0.25) - T::from_f64(0.02) * x0,
+            atm_smile_curvature: T::from_f64(0.40) + T::from_f64(0.03) * x1,
+            maturity_years: T::from_f64(0.50),
+        },
+    );
+
+    let lou = ql_xva::evaluate_lou_economic_value_of_collateral_xva(
+        &ql_xva::LouEconomicCollateralValueSpec {
+            expected_collateral_balance: T::from_f64(100.0) + T::from_f64(3.0) * x3,
+            ois_rate: T::from_f64(0.035) + T::from_f64(0.002) * x0,
+            csa_collateral_rate: T::from_f64(0.037) + T::from_f64(0.002) * x1,
+            bank_funding_spread: T::from_f64(0.0095) + T::from_f64(0.0005) * x2,
+            collateral_encumbrance_haircut: T::from_f64(0.20),
+            maturity_years: T::from_f64(4.0),
+        },
+    );
+
+    let cb = ql_commodities::evaluate_chambers_bailey_periodic_storage_equilibrium(
+        &ql_commodities::ChambersBaileyStorageSpec {
+            available_supply_z: T::from_f64(1.35) + T::from_f64(0.05) * x0,
+            seasonal_stockout_threshold: T::from_f64(1.00) + T::from_f64(0.03) * x1,
+            stockout_threshold_price: T::from_f64(92.0) + T::from_f64(2.0) * x2,
+            inverse_demand_elasticity: T::from_f64(0.65) + T::from_f64(0.03) * x3,
+            physical_storage_cost: T::from_f64(2.20),
+        },
+    );
+
+    let rss = ql_fx::evaluate_rime_schrimpf_syrstad_segmented_funding_cip_arbitrage(
+        &ql_fx::RimeSchrimpfSyrstadCipSpec {
+            ois_cip_basis_magnitude: T::from_f64(0.0038) + T::from_f64(0.0003) * x1,
+            marginal_usd_cp_funding_spread: T::from_f64(0.0022) + T::from_f64(0.0002) * x2,
+            foreign_cb_deposit_spread: T::from_f64(0.0005) + T::from_f64(0.0001) * x3,
+            balance_sheet_leverage_charge: T::from_f64(0.0014) + T::from_f64(0.0001) * x0,
+            bank_funding_dispersion: T::from_f64(0.0012),
+        },
+    );
+
+    let dk = ql_exotics::evaluate_dai_kwok_holder_writer_extendible_option(
+        &ql_exotics::DaiKwokExtendibleOptionSpec {
+            spot_price: T::from_f64(100.0) + T::from_f64(1.5) * x2,
+            initial_strike_k1: T::from_f64(102.0) + T::from_f64(0.8) * x3,
+            extended_strike_k2: T::from_f64(104.0) + T::from_f64(0.8) * x0,
+            extension_fee: T::from_f64(1.50),
+            volatility: T::from_f64(0.24) + T::from_f64(0.015) * x1,
+            risk_free_rate: T::from_f64(0.04),
+        },
+    );
+
+    let jw = ql_portfolio::evaluate_jagannathan_wang_conditional_human_capital_capm(
+        &ql_portfolio::JagannathanWangConditionalCapmSpec {
+            unconditional_market_beta: T::from_f64(1.15) + T::from_f64(0.05) * x3,
+            beta_premium_sensitivity: T::from_f64(12.0) + T::from_f64(0.5) * x0,
+            labor_income_beta: T::from_f64(0.45) + T::from_f64(0.03) * x1,
+            unconditional_market_premium: T::from_f64(0.06) + T::from_f64(0.002) * x2,
+            market_premium_variance: T::from_f64(0.0012),
+            labor_income_risk_premium: T::from_f64(0.025),
+        },
+    );
+
+    let ap = ql_portfolio::evaluate_admati_pfleiderer_intraday_concentrated_trading(
+        &ql_portfolio::AdmatiPfleidererIntradaySpec {
+            fundamental_innovation_variance: T::from_f64(0.04) + T::from_f64(0.002) * x0,
+            baseline_noise_variance: T::from_f64(1.50) + T::from_f64(0.1) * x1,
+            discretionary_clustered_variance: T::from_f64(3.50) + T::from_f64(0.2) * x2,
+            informed_trader_count: T::from_f64(4.0) + T::from_f64(0.2) * x3,
+            information_acquisition_cost: T::from_f64(0.008),
+        },
+    );
+
+    let mz = ql_dml::evaluate_mykland_zhang_block_martingale_volatility_efficiency(
+        &ql_dml::MyklandZhangBlockMartingaleSpec {
+            unweighted_realized_variance: T::from_f64(0.038) + T::from_f64(0.002) * x0,
+            realized_quarticity: T::from_f64(0.0022) + T::from_f64(0.0002) * x1,
+            block_observation_size: T::from_f64(15.0) + T::from_f64(0.8) * x2,
+            sample_size_n: T::from_f64(1950.0) + T::from_f64(50.0) * x3,
+        },
+    );
+
+    let ks = ql_models::evaluate_krusell_smith_wealth_heterogeneity_precautionary_sdf(
+        &ql_models::KrusellSmithHeterogeneityConfig {
+            aggregate_capital_output_ratio: T::from_f64(3.10) + T::from_f64(0.10) * x0,
+            constrained_household_share: T::from_f64(0.22) + T::from_f64(0.01) * x1,
+            idiosyncratic_income_volatility: T::from_f64(0.14) + T::from_f64(0.01) * x2,
+            aggregate_tfp_volatility: T::from_f64(0.018) + T::from_f64(0.001) * x3,
+            risk_aversion_gamma: T::from_f64(4.5),
+        },
+    );
+
+    T::from_f64(0.10) * anp.total_interbank_spread_bps
+        + T::from_f64(1.20) * may.sequential_financing_synergy_value
+        + T::from_f64(0.04) * hpw.structural_tranche_spread_bps
+        + T::from_f64(15.0) * fuk.normalized_variance_swap_rate
+        + T::from_f64(1.50) * lou.economic_value_of_collateral
+        + T::from_f64(0.12) * cb.expected_next_period_price
+        + T::from_f64(10.0) * rss.active_arbitrageur_bank_share
+        + T::from_f64(0.60) * dk.holder_extendible_call_value
+        + T::from_f64(0.02) * jw.total_conditional_capm_return_bps
+        + T::from_f64(12.0) * ap.discretionary_liquidity_cost
+        + T::from_f64(50.0) * mz.efficiency_weighted_iv
+        + T::from_f64(0.08) * ks.heterogeneous_wealth_equity_premium_bps
+}
+
+/// Benchmark runner for Suite 127.
+pub fn benchmark_angelini_nobili_picillo_interbank_borrower_lender_spread_mayers_sequential_financing_convertible_call_hull_predescu_white_structural_passage_cdo_tranche_fukasawa_normalizing_transformation_smile_lou_economic_value_of_collateral_xva_chambers_bailey_periodic_storage_equilibrium_rime_schrimpf_syrstad_segmented_funding_cip_arbitrage_dai_kwok_holder_writer_extendible_option_jagannathan_wang_conditional_human_capital_capm_admati_pfleiderer_intraday_concentrated_trading_mykland_zhang_block_martingale_volatility_efficiency_krusell_smith_wealth_heterogeneity_precautionary_sdf(
+    scale: usize,
+) -> ComparisonRow {
+    let cfg = config(scale);
+    let x0 = [0.5_f64, 0.4_f64, 0.3_f64, 0.6_f64];
+    let h = 1e-5_f64;
+
+    let baseline = move || {
+        let mut z = suite127_workloads(std::hint::black_box(x0));
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            z += (suite127_workloads(std::hint::black_box(xp))
+                - suite127_workloads(std::hint::black_box(xm)))
+                / (2.0 * h);
+        }
+        for _ in 0..20 {
+            std::hint::black_box(suite127_workloads(std::hint::black_box(x0)));
+        }
+        z
+    };
+
+    let sota = move || {
+        let xd: [Dual<4>; 4] = [
+            Dual::variable(x0[0], 0),
+            Dual::variable(x0[1], 1),
+            Dual::variable(x0[2], 2),
+            Dual::variable(x0[3], 3),
+        ];
+        let out = suite127_workloads(xd);
+        out.val + out.d.iter().sum::<f64>()
+    };
+
+    run_comparison(
+        "127_angelini_nobili_picillo_interbank_borrower_lender_spread_mayers_sequential_financing_convertible_call_hull_predescu_white_structural_passage_cdo_tranche_fukasawa_normalizing_transformation_smile_lou_economic_value_of_collateral_xva_chambers_bailey_periodic_storage_equilibrium_rime_schrimpf_syrstad_segmented_funding_cip_arbitrage_dai_kwok_holder_writer_extendible_option_jagannathan_wang_conditional_human_capital_capm_admati_pfleiderer_intraday_concentrated_trading_mykland_zhang_block_martingale_volatility_efficiency_krusell_smith_wealth_heterogeneity_precautionary_sdf",
+        "ANP-Interbank-Spread / Mayers-Sequential-Convertible / HPW-Structural-Passage-CDO / Fukasawa-Normalizing-Smile / Lou-Economic-Collateral-XVA / Chambers-Bailey-Storage / RSS-Segmented-Funding-CIP / Dai-Kwok-Extendible-Option / Jagannathan-Wang-Cond-CAPM / Admati-Pfleiderer-Intraday / Mykland-Zhang-Block-Martingale / Krusell-Smith-Heterogeneity-SDF AD",
         cfg,
         1e-5,
         baseline,

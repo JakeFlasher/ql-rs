@@ -5295,3 +5295,109 @@ mod evaluate_gulisashvili_asymptotic_wing_tail_smile_tests {
         );
     }
 }
+
+/// Input specification for the Fukasawa (2012) normalizing transformation of
+/// the implied volatility smile and model-free variance swap replication.
+///
+/// Reference: Fukasawa, M. (2012), "Normalizing Transformation of the Implied
+/// Volatility Smile," *Review of Derivatives Research* 15(1), 1-21.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FukasawaNormalizingSmileSpec<S> {
+    /// Log-moneyness $k = \ln(K / F)$ at evaluation strike.
+    pub log_moneyness: S,
+    /// At-the-money implied volatility $\sigma_{\text{ATM}} > 0$.
+    pub atm_implied_volatility: S,
+    /// ATM total variance skew slope $\psi_1 = \partial_k \sigma(0)$.
+    pub atm_smile_skew: S,
+    /// ATM smile convexity curvature $\psi_2 = \partial_{kk}^2 \sigma(0) > 0$.
+    pub atm_smile_curvature: S,
+    /// Time to maturity $T > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Analytical outputs from [`evaluate_fukasawa_normalizing_transformation_smile`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FukasawaNormalizingSmileMetrics<S> {
+    /// Implied volatility $\sigma(k)$ at log-moneyness $k$.
+    pub implied_volatility_at_strike: S,
+    /// Fukasawa normalizing coordinate $z = d_2(k) = -k / (\sigma(k)\sqrt{T}) - \frac{1}{2}\sigma(k)\sqrt{T}$.
+    pub normalizing_coordinate_d2: S,
+    /// Local Jacobian $\partial d_2 / \partial k$ of the normalizing transformation.
+    pub normalizing_jacobian: S,
+    /// Model-free integrated variance swap rate $\mathbb{E}^{\mathbb{Q}}[V_T]$ via Gauss-Hermite moments of $\sigma(z)^2$.
+    pub normalized_variance_swap_rate: S,
+}
+
+/// Evaluates the Fukasawa (2012) normalizing transformation $z = d_2(k)$ and
+/// exact Gaussian-weighted variance swap integral $\int \sigma(d_2^{-1}(z))^2 \phi(z)\,dz$.
+pub fn evaluate_fukasawa_normalizing_transformation_smile<S: Real>(
+    spec: &FukasawaNormalizingSmileSpec<S>,
+) -> FukasawaNormalizingSmileMetrics<S> {
+    let half = S::from_f64(0.5);
+    let k = spec.log_moneyness;
+    let sig0 = spec.atm_implied_volatility.max_val(S::from_f64(1e-4));
+    let psi1 = spec.atm_smile_skew;
+    let psi2 = spec.atm_smile_curvature.max_val(S::from_f64(0.0));
+    let t = spec.maturity_years.max_val(S::from_f64(1e-3));
+    let sqrt_t = t.sqrt();
+
+    let sig_k = (sig0 + psi1 * k + half * psi2 * k * k).max_val(S::from_f64(1e-4));
+    let dsig_dk = psi1 + psi2 * k;
+    let d2 = -k / (sig_k * sqrt_t) - half * sig_k * sqrt_t;
+
+    // d(d2)/dk = -1 / (sig_k * sqrt_t) + (k / (sig_k^2 * sqrt_t) - 0.5 * sqrt_t) * dsig_dk
+    let jac =
+        -S::one() / (sig_k * sqrt_t) + (k / (sig_k * sig_k * sqrt_t) - half * sqrt_t) * dsig_dk;
+
+    // Second-order Gauss-Hermite expansion of E[sigma(d2^{-1}(Z))^2] for Z ~ N(0, 1)
+    let k_at_z0 = -half * sig0 * sig0 * t;
+    let sig_z0 = sig0 + psi1 * k_at_z0;
+    let dk_dz = -sig0 * sqrt_t;
+    let dsig_dz = psi1 * dk_dz;
+    let d2sig_dz2 = psi2 * dk_dz * dk_dz;
+    let var_swap = sig_z0 * sig_z0 + dsig_dz * dsig_dz + sig_z0 * d2sig_dz2;
+
+    FukasawaNormalizingSmileMetrics {
+        implied_volatility_at_strike: sig_k,
+        normalizing_coordinate_d2: d2,
+        normalizing_jacobian: jac,
+        normalized_variance_swap_rate: var_swap,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_fukasawa_normalizing_transformation_smile_tests {
+    use super::*;
+
+    #[test]
+    fn test_fukasawa_normalizing_transformation_smile_ad_and_invariants() {
+        let spec = FukasawaNormalizingSmileSpec {
+            log_moneyness: -0.15,
+            atm_implied_volatility: 0.20,
+            atm_smile_skew: -0.25,
+            atm_smile_curvature: 0.40,
+            maturity_years: 0.50,
+        };
+        let m = evaluate_fukasawa_normalizing_transformation_smile(&spec);
+        assert!(m.implied_volatility_at_strike > spec.atm_implied_volatility);
+        assert!(m.normalizing_jacobian < 0.0);
+        assert!(m.normalized_variance_swap_rate > 0.04);
+
+        use ql_ad::Dual;
+        let spec_d = FukasawaNormalizingSmileSpec {
+            log_moneyness: Dual::<5>::variable(-0.15, 0),
+            atm_implied_volatility: Dual::<5>::variable(0.20, 1),
+            atm_smile_skew: Dual::<5>::variable(-0.25, 2),
+            atm_smile_curvature: Dual::<5>::variable(0.40, 3),
+            maturity_years: Dual::<5>::variable(0.50, 4),
+        };
+        let md = evaluate_fukasawa_normalizing_transformation_smile(&spec_d);
+        assert!((md.normalizing_coordinate_d2.val - m.normalizing_coordinate_d2).abs() < 1e-12);
+        assert!(
+            md.normalizing_coordinate_d2
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

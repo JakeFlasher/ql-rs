@@ -7303,3 +7303,143 @@ mod evaluate_shelton_semi_analytic_cdo_saddlepoint_tests {
         );
     }
 }
+
+/// Input specification for the Hull, Predescu & White (2010) structural
+/// first-passage dynamic asset-correlation CDO tranche valuation model.
+///
+/// Reference: Hull, J., Predescu, M., & White, A. (2010), "The Valuation of
+/// Correlation-Dependent Credit Derivatives Using a Structural Model,"
+/// *Journal of Financial and Quantitative Analysis* 45(4), 1025-1048.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HullPredescuWhiteStructuralCdoSpec<S> {
+    /// Unconditional single-name first-passage default probability $p_{\text{def}} \in (0, 1)$.
+    pub unconditional_default_prob: S,
+    /// Baseline structural asset correlation $\rho_0 \in (0, 1)$.
+    pub baseline_asset_correlation: S,
+    /// Downside systemic stress correlation increment $\Delta \rho_{\text{stress}} \ge 0$.
+    pub systemic_stress_corr_increment: S,
+    /// Realized systemic factor draw $Z_m$ (negative in downturns).
+    pub systemic_factor_realization: S,
+    /// Tranche attachment point $K_A \in [0, 1)$ (detachment $K_D = K_A + 0.04$).
+    pub attachment_point: S,
+    /// Loss given default $LGD \in (0, 1]$.
+    pub loss_given_default: S,
+}
+
+/// Analytical outputs from [`evaluate_hull_predescu_white_structural_passage_cdo_tranche`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HullPredescuWhiteStructuralCdoMetrics<S> {
+    /// State-dependent structural asset correlation $\rho_{\text{eff}}(Z_m)$.
+    pub effective_structural_correlation: S,
+    /// Conditional portfolio loss fraction $L(Z_m)$ under first-passage threshold.
+    pub conditional_portfolio_loss: S,
+    /// Expected tranche loss fraction $ETL_{\text{structural}} \in [0, 1]$.
+    pub structural_tranche_expected_loss: S,
+    /// Implied senior/mezzanine tranche spread (in bps p.a. over $T = 5$ years).
+    pub structural_tranche_spread_bps: S,
+}
+
+/// Evaluates the Hull, Predescu & White (2010) structural first-passage CDO
+/// tranche expected loss and state-dependent correlation skew.
+pub fn evaluate_hull_predescu_white_structural_passage_cdo_tranche<S: Real>(
+    spec: &HullPredescuWhiteStructuralCdoSpec<S>,
+) -> HullPredescuWhiteStructuralCdoMetrics<S> {
+    let half = S::from_f64(0.5);
+    let bps = S::from_f64(10000.0);
+
+    let p_def = spec
+        .unconditional_default_prob
+        .max_val(S::from_f64(1e-4))
+        .min_val(S::from_f64(0.50));
+    let rho0 = spec
+        .baseline_asset_correlation
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.80));
+    let d_rho = spec
+        .systemic_stress_corr_increment
+        .max_val(S::from_f64(0.0));
+    let z_m = spec.systemic_factor_realization;
+    let ka = spec.attachment_point.max_val(S::from_f64(1e-4));
+    let width = S::from_f64(0.04);
+    let lgd = spec
+        .loss_given_default
+        .max_val(S::from_f64(0.05))
+        .min_val(S::one());
+
+    // Smooth logistic state-dependent correlation increasing when systemic factor Z_m < 0
+    let stress_weight = S::one() / (S::one() + (S::from_f64(1.5) * z_m).exp());
+    let rho_eff = (rho0 + d_rho * stress_weight).min_val(S::from_f64(0.95));
+
+    // Winitzki approximation for Phi^{-1}(p_def)
+    let a = S::from_f64(0.147);
+    let four_p = S::from_f64(4.0) * p_def * (S::one() - p_def);
+    let ln_term = four_p.max_val(S::from_f64(1e-12)).ln();
+    let w = S::from_f64(2.0 / std::f64::consts::PI) / a + half * ln_term;
+    let erf_inv = (-(w - (w * w - ln_term / a).sqrt()))
+        .max_val(S::from_f64(1e-12))
+        .sqrt();
+    let k_thresh = -S::from_f64(std::f64::consts::SQRT_2) * erf_inv;
+
+    let sqrt_rho = rho_eff.sqrt();
+    let sqrt_1m_rho = (S::one() - rho_eff).sqrt();
+    let d_cond = (k_thresh - sqrt_rho * z_m) / sqrt_1m_rho;
+    let l_cond = lgd * d_cond.norm_cdf();
+
+    // Smooth softplus tranche payoff over [ka, ka + width]
+    let eps = S::from_f64(1e-5);
+    let d_a = l_cond - ka;
+    let d_d = l_cond - (ka + width);
+    let call_a = half * (d_a + (d_a * d_a + eps).sqrt());
+    let call_d = half * (d_d + (d_d * d_d + eps).sqrt());
+    let etl = ((call_a - call_d) / width).min_val(S::from_f64(0.99));
+    let spread_bps = bps * etl / (S::from_f64(5.0) * (S::one() - half * etl));
+
+    HullPredescuWhiteStructuralCdoMetrics {
+        effective_structural_correlation: rho_eff,
+        conditional_portfolio_loss: l_cond,
+        structural_tranche_expected_loss: etl,
+        structural_tranche_spread_bps: spread_bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_hull_predescu_white_structural_passage_cdo_tranche_tests {
+    use super::*;
+
+    #[test]
+    fn test_hull_predescu_white_structural_passage_cdo_tranche_ad_and_invariants() {
+        let spec = HullPredescuWhiteStructuralCdoSpec {
+            unconditional_default_prob: 0.055,
+            baseline_asset_correlation: 0.20,
+            systemic_stress_corr_increment: 0.18,
+            systemic_factor_realization: -0.60,
+            attachment_point: 0.03,
+            loss_given_default: 0.60,
+        };
+        let m = evaluate_hull_predescu_white_structural_passage_cdo_tranche(&spec);
+        assert!(m.effective_structural_correlation > spec.baseline_asset_correlation);
+        assert!(m.conditional_portfolio_loss > 0.02);
+        assert!(m.structural_tranche_expected_loss > 0.01);
+        assert!(m.structural_tranche_spread_bps > 20.0);
+
+        use ql_ad::Dual;
+        let spec_d = HullPredescuWhiteStructuralCdoSpec {
+            unconditional_default_prob: Dual::<5>::variable(0.055, 0),
+            baseline_asset_correlation: Dual::<5>::variable(0.20, 1),
+            systemic_stress_corr_increment: Dual::<5>::variable(0.18, 2),
+            systemic_factor_realization: Dual::<5>::variable(-0.60, 3),
+            attachment_point: Dual::<5>::variable(0.03, 4),
+            loss_given_default: Dual::<5>::from_value(0.60),
+        };
+        let md = evaluate_hull_predescu_white_structural_passage_cdo_tranche(&spec_d);
+        assert!(
+            (md.structural_tranche_spread_bps.val - m.structural_tranche_spread_bps).abs() < 1e-12
+        );
+        assert!(
+            md.structural_tranche_spread_bps
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

@@ -5655,3 +5655,104 @@ mod evaluate_mcbrady_mortal_schill_opportunistic_foreign_bond_issuance_cip_tests
         );
     }
 }
+
+/// Input specification for the Rime, Schrimpf & Syrstad (2022) segmented
+/// marginal-funding Covered Interest Parity (CIP) arbitrage model.
+///
+/// Reference: Rime, D., Schrimpf, A., & Syrstad, O. (2022), "Covered Interest
+/// Parity Arbitrage," *Review of Financial Studies* 35(11), 5185-5227.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RimeSchrimpfSyrstadCipSpec<S> {
+    /// Textbook OIS/IBOR cross-currency basis swap deviation $|b_{\text{OIS}}|$ (decimal).
+    pub ois_cip_basis_magnitude: S,
+    /// Marginal wholesale USD commercial-paper / CD funding spread $s_{\text{CP}}$ over OIS (decimal).
+    pub marginal_usd_cp_funding_spread: S,
+    /// Foreign central-bank deposit facility / safe-asset return excess $s_{\text{CB}}$ (decimal).
+    pub foreign_cb_deposit_spread: S,
+    /// Basel III leverage-ratio balance-sheet capital charge $c_{\text{LR}} > 0$ (decimal).
+    pub balance_sheet_leverage_charge: S,
+    /// Top-tier bank funding-cost heterogeneity dispersion $\sigma_{\text{bank}} > 0$ (decimal).
+    pub bank_funding_dispersion: S,
+}
+
+/// Analytical outputs from [`evaluate_rime_schrimpf_syrstad_segmented_funding_cip_arbitrage`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RimeSchrimpfSyrstadCipMetrics<S> {
+    /// True marginal funding-adjusted CIP arbitrage spread before balance-sheet charges (in bps).
+    pub marginal_funding_cip_spread_bps: S,
+    /// Net actionable CIP arbitrage profit after Basel III leverage charge (in bps).
+    pub net_actionable_arbitrage_bps: S,
+    /// Minimum textbook OIS basis no-arbitrage bound required for marginal entry (in bps).
+    pub no_arbitrage_ois_basis_bound_bps: S,
+    /// Share of global banks with positive net CIP arbitrage profit $\in (0, 1)$.
+    pub active_arbitrageur_bank_share: S,
+}
+
+/// Evaluates the Rime, Schrimpf & Syrstad (2022) marginal wholesale-funding
+/// CIP arbitrage profitability and active arbitrageur bank share.
+pub fn evaluate_rime_schrimpf_syrstad_segmented_funding_cip_arbitrage<S: Real>(
+    spec: &RimeSchrimpfSyrstadCipSpec<S>,
+) -> RimeSchrimpfSyrstadCipMetrics<S> {
+    let bps = S::from_f64(10000.0);
+    let b_ois = spec.ois_cip_basis_magnitude.max_val(S::from_f64(1e-5));
+    let s_cp = spec
+        .marginal_usd_cp_funding_spread
+        .max_val(S::from_f64(0.0));
+    let s_cb = spec.foreign_cb_deposit_spread;
+    let c_lr = spec.balance_sheet_leverage_charge.max_val(S::from_f64(0.0));
+    let sig_b = spec.bank_funding_dispersion.max_val(S::from_f64(1e-4));
+
+    let marg_spread = b_ois - s_cp + s_cb;
+    let net_arb = marg_spread - c_lr;
+    let bound = s_cp - s_cb + c_lr;
+
+    let z_bank = net_arb / sig_b;
+    let share = z_bank.norm_cdf();
+
+    RimeSchrimpfSyrstadCipMetrics {
+        marginal_funding_cip_spread_bps: marg_spread * bps,
+        net_actionable_arbitrage_bps: net_arb * bps,
+        no_arbitrage_ois_basis_bound_bps: bound * bps,
+        active_arbitrageur_bank_share: share,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_rime_schrimpf_syrstad_segmented_funding_cip_arbitrage_tests {
+    use super::*;
+
+    #[test]
+    fn test_rime_schrimpf_syrstad_segmented_funding_cip_arbitrage_ad_and_invariants() {
+        let spec = RimeSchrimpfSyrstadCipSpec {
+            ois_cip_basis_magnitude: 0.0038,
+            marginal_usd_cp_funding_spread: 0.0022,
+            foreign_cb_deposit_spread: 0.0005,
+            balance_sheet_leverage_charge: 0.0014,
+            bank_funding_dispersion: 0.0012,
+        };
+        let m = evaluate_rime_schrimpf_syrstad_segmented_funding_cip_arbitrage(&spec);
+        assert!(m.marginal_funding_cip_spread_bps > 15.0);
+        assert!(m.net_actionable_arbitrage_bps > 0.0);
+        assert!(m.no_arbitrage_ois_basis_bound_bps > 25.0);
+        assert!(m.active_arbitrageur_bank_share > 0.5 && m.active_arbitrageur_bank_share < 0.9);
+
+        use ql_ad::Dual;
+        let spec_d = RimeSchrimpfSyrstadCipSpec {
+            ois_cip_basis_magnitude: Dual::<5>::variable(0.0038, 0),
+            marginal_usd_cp_funding_spread: Dual::<5>::variable(0.0022, 1),
+            foreign_cb_deposit_spread: Dual::<5>::variable(0.0005, 2),
+            balance_sheet_leverage_charge: Dual::<5>::variable(0.0014, 3),
+            bank_funding_dispersion: Dual::<5>::variable(0.0012, 4),
+        };
+        let md = evaluate_rime_schrimpf_syrstad_segmented_funding_cip_arbitrage(&spec_d);
+        assert!(
+            (md.active_arbitrageur_bank_share.val - m.active_arbitrageur_bank_share).abs() < 1e-12
+        );
+        assert!(
+            md.active_arbitrageur_bank_share
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

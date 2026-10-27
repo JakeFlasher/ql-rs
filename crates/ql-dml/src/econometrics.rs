@@ -10779,3 +10779,103 @@ mod evaluate_xiu_high_frequency_qmle_volatility_tests {
         assert!(md.qmle_integrated_variance.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Input specification for the Mykland & Zhang (2009) block-constant
+/// martingale measure change and high-frequency spot/integrated volatility
+/// asymptotic efficiency bound.
+///
+/// Reference: Mykland, P. A., & Zhang, L. (2009), "Inference for Continuous
+/// Semimartingales Observed at High Frequency," *Econometrica* 77(5),
+/// 1403-1445.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MyklandZhangBlockMartingaleSpec<S> {
+    /// Unweighted realized variance $\widehat{IV}_{\text{raw}} > 0$.
+    pub unweighted_realized_variance: S,
+    /// Realized quarticity $\widehat{IQ} > 0$.
+    pub realized_quarticity: S,
+    /// Observations per local constant-volatility block $M_{\text{block}} \ge 2$.
+    pub block_observation_size: S,
+    /// Total high-frequency sample size $n > 50$.
+    pub sample_size_n: S,
+}
+
+/// Analytical outputs from [`evaluate_mykland_zhang_block_martingale_volatility_efficiency`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MyklandZhangBlockMartingaleMetrics<S> {
+    /// Finite-block variance inflation factor $\frac{M_{\text{block}}}{M_{\text{block}} - 1} > 1$.
+    pub block_variance_inflation_factor: S,
+    /// Block-adjusted asymptotic variance of the volatility estimator.
+    pub block_adjusted_asymptotic_variance: S,
+    /// Inverse-variance efficiency-weighted integrated variance estimate.
+    pub efficiency_weighted_iv: S,
+    /// Mykland-Zhang block-martingale standard error.
+    pub block_martingale_standard_error: S,
+}
+
+/// Evaluates the Mykland & Zhang (2009) block-constant martingale asymptotic
+/// variance inflation factor and standard error.
+pub fn evaluate_mykland_zhang_block_martingale_volatility_efficiency<S: Real>(
+    spec: &MyklandZhangBlockMartingaleSpec<S>,
+) -> MyklandZhangBlockMartingaleMetrics<S> {
+    let iv_raw = spec.unweighted_realized_variance.max_val(S::from_f64(1e-5));
+    let iq = spec.realized_quarticity.max_val(S::from_f64(1e-7));
+    let m_blk = spec.block_observation_size.max_val(S::from_f64(2.0));
+    let n = spec.sample_size_n.max_val(S::from_f64(50.0));
+
+    // Theorem 3 of Mykland & Zhang (2009): block estimation inflates asymptotic variance by M / (M - 1)
+    let infl = m_blk / (m_blk - S::one());
+    let avar = S::from_f64(2.0) * infl * iq;
+
+    let jensen_ratio = (iq / (iv_raw * iv_raw)).max_val(S::one());
+    let eff_iv = iv_raw / (S::one() + (jensen_ratio - S::one()) / (m_blk * n.sqrt()));
+    let se = (avar / n).sqrt();
+
+    MyklandZhangBlockMartingaleMetrics {
+        block_variance_inflation_factor: infl,
+        block_adjusted_asymptotic_variance: avar,
+        efficiency_weighted_iv: eff_iv,
+        block_martingale_standard_error: se,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_mykland_zhang_block_martingale_volatility_efficiency_tests {
+    use super::*;
+
+    #[test]
+    fn test_mykland_zhang_block_martingale_volatility_efficiency_ad_and_invariants() {
+        let spec = MyklandZhangBlockMartingaleSpec {
+            unweighted_realized_variance: 0.038,
+            realized_quarticity: 0.0022,
+            block_observation_size: 15.0,
+            sample_size_n: 1950.0,
+        };
+        let m = evaluate_mykland_zhang_block_martingale_volatility_efficiency(&spec);
+        assert!(
+            m.block_variance_inflation_factor > 1.05 && m.block_variance_inflation_factor < 1.15
+        );
+        assert!(m.block_adjusted_asymptotic_variance > 0.004);
+        assert!(m.efficiency_weighted_iv > 0.030);
+        assert!(m.block_martingale_standard_error > 0.0);
+
+        use ql_ad::Dual;
+        let spec_d = MyklandZhangBlockMartingaleSpec {
+            unweighted_realized_variance: Dual::<4>::variable(0.038, 0),
+            realized_quarticity: Dual::<4>::variable(0.0022, 1),
+            block_observation_size: Dual::<4>::variable(15.0, 2),
+            sample_size_n: Dual::<4>::variable(1950.0, 3),
+        };
+        let md = evaluate_mykland_zhang_block_martingale_volatility_efficiency(&spec_d);
+        assert!(
+            (md.block_martingale_standard_error.val - m.block_martingale_standard_error).abs()
+                < 1e-12
+        );
+        assert!(
+            md.block_martingale_standard_error
+                .d
+                .iter()
+                .skip(1)
+                .all(|v| v.abs() > 1e-8)
+        );
+    }
+}
