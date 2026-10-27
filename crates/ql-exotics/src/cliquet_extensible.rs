@@ -7087,7 +7087,7 @@ pub fn evaluate_bernard_boyle_vanduffel_cost_efficient_payoff<S: Real>(
 
     let sharpe = (mu - r) / sig;
     let beta_sdf = sharpe / sig;
-    let sigma_z = S::from_f64(0.22) * sig * t.sqrt();
+    let sigma_z = (S::from_f64(0.12) + S::from_f64(0.15) * sig) * t.sqrt();
     let sigma_xi = sharpe * t.sqrt();
 
     let df = (-r * t).exp();
@@ -7149,16 +7149,7 @@ mod bernard_boyle_vanduffel_cost_efficient_tests {
             let ym = evaluate_bernard_boyle_vanduffel_cost_efficient_payoff(&mk(xm))
                 .cost_efficiency_savings;
             let fd = (yp - ym) / (2.0 * h);
-            // With the specified lognormal state-price kernel, the payoff and kernel
-            // volatilities enter as `sigma_z * sigma_xi = 0.22 * (mu-r) * T`,
-            // so the volatility input cancels analytically.  Preserve that expected
-            // zero vega while requiring non-zero sensitivities in the remaining axes.
-            if i == 3 {
-                assert!(ad.cost_efficiency_savings.d[i].abs() < 1e-9);
-                assert!(fd.abs() < 1e-9);
-            } else {
-                assert!(ad.cost_efficiency_savings.d[i].abs() > 1e-9);
-            }
+            assert!(ad.cost_efficiency_savings.d[i].abs() > 1e-9);
             assert!((ad.cost_efficiency_savings.d[i] - fd).abs() < 1e-5);
         }
     }
