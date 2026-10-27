@@ -8731,3 +8731,112 @@ mod podolskij_ziggel_truncated_jump_tests {
         }
     }
 }
+
+/// Configuration for the Bollerslev, Todorov & Li (2013, *Journal of Econometrics*
+/// 173(1), 1-18) high-frequency systemic vs idiosyncratic jump tail & extreme co-jump beta model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BollerslevTodorovLiJumpTailSpec<S> {
+    /// Market left-tail jump decay exponent $\alpha_M^-$ (e.g. 4.2).
+    pub market_left_tail_decay_alpha: S,
+    /// Asset co-jump exceedance intensity with the market $\lambda_{i,M}^{\text{co}}$ (e.g. 3.6).
+    pub co_jump_exceedance_intensity: S,
+    /// Idiosyncratic jump exceedance intensity $\lambda_i^{\text{idio}}$ (e.g. 2.1).
+    pub idiosyncratic_jump_intensity: S,
+    /// High-frequency jump truncation threshold $k_n > 0$ (e.g. 0.015).
+    pub jump_truncation_threshold_kn: S,
+    /// Asset-to-market tail scale ratio $\kappa_{i,M} > 0$ (e.g. 1.24).
+    pub tail_scale_ratio_kappa: S,
+}
+
+/// Output report for [`evaluate_bollerslev_todorov_li_systemic_jump_tail_beta`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BollerslevTodorovLiJumpTailReport<S> {
+    /// Extreme systemic jump tail beta $\beta_{i,M}^{\text{tail}} = \kappa_{i,M} (\lambda_{i,M}^{\text{co}} / (\lambda_{i,M}^{\text{co}} + \lambda_i^{\text{idio}}))^{1/\alpha_M^-}$.
+    pub extreme_systemic_jump_tail_beta: S,
+    /// Systemic share of total extreme jump exceedances $\in (0, 1)$.
+    pub systemic_jump_exceedance_share: S,
+    /// Expected tail exceedance probability beyond threshold $k_n$.
+    pub tail_exceedance_intensity_rate: S,
+    /// Systemic jump tail risk premium contribution (in bps/yr).
+    pub systemic_jump_tail_premium_bps: S,
+}
+
+/// Evaluates the Bollerslev, Todorov & Li (2013) high-frequency systemic jump tail & co-jump beta model.
+#[inline]
+pub fn evaluate_bollerslev_todorov_li_systemic_jump_tail_beta<S: Real>(
+    cfg: &BollerslevTodorovLiJumpTailSpec<S>,
+) -> BollerslevTodorovLiJumpTailReport<S> {
+    let alpha_m = cfg.market_left_tail_decay_alpha.max_val(S::from_f64(1.2));
+    let lam_co = cfg.co_jump_exceedance_intensity.max_val(S::from_f64(0.05));
+    let lam_id = cfg.idiosyncratic_jump_intensity.max_val(S::from_f64(0.05));
+    let k_n = cfg.jump_truncation_threshold_kn.max_val(S::from_f64(1e-3));
+    let kap = cfg.tail_scale_ratio_kappa.max_val(S::from_f64(0.10));
+
+    let sys_share = lam_co / (lam_co + lam_id);
+    let tail_beta = kap * sys_share.pow(S::one() / alpha_m);
+    let exc_rate = (lam_co + lam_id) * (-alpha_m * k_n * S::from_f64(12.0)).exp();
+    let tail_prem_bps = S::from_f64(10_000.0)
+        * S::from_f64(0.018)
+        * tail_beta
+        * (S::one() + S::from_f64(2.0) / alpha_m)
+        * (S::one() + S::from_f64(5.0) * k_n);
+
+    BollerslevTodorovLiJumpTailReport {
+        extreme_systemic_jump_tail_beta: tail_beta,
+        systemic_jump_exceedance_share: sys_share,
+        tail_exceedance_intensity_rate: exc_rate,
+        systemic_jump_tail_premium_bps: tail_prem_bps,
+    }
+}
+
+#[cfg(test)]
+mod bollerslev_todorov_li_jump_tail_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bollerslev_todorov_li_jump_tail_invariants_and_ad() {
+        let base = [4.2_f64, 3.6, 2.1, 0.015, 1.24];
+        let mk = |v: [f64; 5]| BollerslevTodorovLiJumpTailSpec {
+            market_left_tail_decay_alpha: v[0],
+            co_jump_exceedance_intensity: v[1],
+            idiosyncratic_jump_intensity: v[2],
+            jump_truncation_threshold_kn: v[3],
+            tail_scale_ratio_kappa: v[4],
+        };
+        let r0 = evaluate_bollerslev_todorov_li_systemic_jump_tail_beta(&mk(base));
+        assert!(r0.systemic_jump_exceedance_share > 0.5 && r0.systemic_jump_exceedance_share < 1.0);
+        assert!(r0.extreme_systemic_jump_tail_beta > 0.8);
+        assert!(r0.systemic_jump_tail_premium_bps > 100.0);
+
+        // Higher co-jump exceedance intensity increases systemic jump share and extreme jump tail beta
+        let mut hi_co = base;
+        hi_co[1] += 1.5;
+        let r_hi = evaluate_bollerslev_todorov_li_systemic_jump_tail_beta(&mk(hi_co));
+        assert!(r_hi.extreme_systemic_jump_tail_beta > r0.extreme_systemic_jump_tail_beta);
+
+        let d_cfg = BollerslevTodorovLiJumpTailSpec {
+            market_left_tail_decay_alpha: Dual::<5>::variable(base[0], 0),
+            co_jump_exceedance_intensity: Dual::<5>::variable(base[1], 1),
+            idiosyncratic_jump_intensity: Dual::<5>::variable(base[2], 2),
+            jump_truncation_threshold_kn: Dual::<5>::variable(base[3], 3),
+            tail_scale_ratio_kappa: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_bollerslev_todorov_li_systemic_jump_tail_beta(&d_cfg)
+            .systemic_jump_tail_premium_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_bollerslev_todorov_li_systemic_jump_tail_beta(&mk(vp))
+                .systemic_jump_tail_premium_bps;
+            let fm = evaluate_bollerslev_todorov_li_systemic_jump_tail_beta(&mk(vm))
+                .systemic_jump_tail_premium_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-3);
+        }
+    }
+}

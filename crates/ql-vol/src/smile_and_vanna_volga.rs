@@ -4215,3 +4215,111 @@ mod alos_leon_vives_short_time_skew_tests {
         }
     }
 }
+
+/// Configuration for the Deuschel, Friz, Jacquier & Violante (2014, *Communications on
+/// Pure and Applied Mathematics* 67(1), 40-82) Laplace / saddlepoint large-deviation
+/// tail density & wing implied volatility expansion.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeuschelFrizJacquierViolanteTailSmileSpec<S> {
+    /// Positive extreme log-moneyness $k = \ln(K / F_0) > 0$ (e.g. 0.35).
+    pub extreme_log_moneyness_k: S,
+    /// Leading energy / rate function $I(k) > 0$ from minimal geodesic (e.g. 0.42).
+    pub leading_rate_function_ik: S,
+    /// Van Vleck determinant prefactor $A(k) > 0$ governing sub-exponential density term (e.g. 1.18).
+    pub van_vleck_prefactor_ak: S,
+    /// Second-order Laplace curvature correction $c_2(k)$ (e.g. 0.08).
+    pub laplace_curvature_correction_c2: S,
+    /// Option maturity $T > 0$ (in years, e.g. 0.50).
+    pub option_maturity_years: S,
+}
+
+/// Output report for [`evaluate_deuschel_friz_jacquier_violante_tail_smile`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeuschelFrizJacquierViolanteTailSmileReport<S> {
+    /// Leading large-deviation squared implied volatility $k^2 / (2 T I(k))$.
+    pub leading_geodesic_variance: S,
+    /// Van Vleck sub-leading density correction to total variance.
+    pub van_vleck_variance_correction: S,
+    /// Refined DFJV wing implied volatility $\sigma_{\text{DFJV}}(k, T)$.
+    pub refined_wing_implied_volatility: S,
+    /// Asymptotic marginal density $p(k, T)$ in the wing.
+    pub asymptotic_wing_marginal_density: S,
+}
+
+/// Evaluates the Deuschel, Friz, Jacquier & Violante (2014) refined Laplace wing smile expansion.
+#[inline]
+pub fn evaluate_deuschel_friz_jacquier_violante_tail_smile<S: Real>(
+    cfg: &DeuschelFrizJacquierViolanteTailSmileSpec<S>,
+) -> DeuschelFrizJacquierViolanteTailSmileReport<S> {
+    let k = cfg.extreme_log_moneyness_k.max_val(S::from_f64(0.02));
+    let i_k = cfg.leading_rate_function_ik.max_val(S::from_f64(0.01));
+    let a_k = cfg.van_vleck_prefactor_ak.max_val(S::from_f64(0.05));
+    let c2 = cfg.laplace_curvature_correction_c2;
+    let mat_t = cfg.option_maturity_years.max_val(S::from_f64(0.02));
+
+    // DFJV (2014, Corollary 2.6): sigma^2(k, T) = k^2 / (2 T I(k)) * [1 + I(k)^{-1} ln(...) + c_2 / I(k)]
+    let v_lead = (k * k) / (S::from_f64(2.0) * mat_t * i_k);
+    let vv_corr = v_lead * (S::from_f64(0.18) * a_k.ln() + c2) / (i_k + S::from_f64(0.5));
+    let v_tot = (v_lead + vv_corr).max_val(S::from_f64(1e-4));
+    let imp_vol = v_tot.sqrt();
+    let wing_dens = a_k * (-i_k / mat_t.sqrt()).exp() * (S::one() + c2 * mat_t);
+
+    DeuschelFrizJacquierViolanteTailSmileReport {
+        leading_geodesic_variance: v_lead,
+        van_vleck_variance_correction: vv_corr,
+        refined_wing_implied_volatility: imp_vol,
+        asymptotic_wing_marginal_density: wing_dens,
+    }
+}
+
+#[cfg(test)]
+mod deuschel_friz_jacquier_violante_tail_smile_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn deuschel_friz_jacquier_violante_tail_smile_invariants_and_ad() {
+        let base = [0.35_f64, 0.42, 1.18, 0.08, 0.50];
+        let mk = |v: [f64; 5]| DeuschelFrizJacquierViolanteTailSmileSpec {
+            extreme_log_moneyness_k: v[0],
+            leading_rate_function_ik: v[1],
+            van_vleck_prefactor_ak: v[2],
+            laplace_curvature_correction_c2: v[3],
+            option_maturity_years: v[4],
+        };
+        let r0 = evaluate_deuschel_friz_jacquier_violante_tail_smile(&mk(base));
+        assert!(r0.leading_geodesic_variance > 0.0);
+        assert!(r0.refined_wing_implied_volatility > 0.15);
+        assert!(r0.asymptotic_wing_marginal_density > 0.0);
+
+        // Smaller energy rate function I(k) (fatter tails) increases wing implied volatility
+        let mut lo_i = base;
+        lo_i[1] -= 0.10;
+        let r_fat = evaluate_deuschel_friz_jacquier_violante_tail_smile(&mk(lo_i));
+        assert!(r_fat.refined_wing_implied_volatility > r0.refined_wing_implied_volatility);
+
+        let d_cfg = DeuschelFrizJacquierViolanteTailSmileSpec {
+            extreme_log_moneyness_k: Dual::<5>::variable(base[0], 0),
+            leading_rate_function_ik: Dual::<5>::variable(base[1], 1),
+            van_vleck_prefactor_ak: Dual::<5>::variable(base[2], 2),
+            laplace_curvature_correction_c2: Dual::<5>::variable(base[3], 3),
+            option_maturity_years: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_deuschel_friz_jacquier_violante_tail_smile(&d_cfg)
+            .refined_wing_implied_volatility;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_deuschel_friz_jacquier_violante_tail_smile(&mk(vp))
+                .refined_wing_implied_volatility;
+            let fm = evaluate_deuschel_friz_jacquier_violante_tail_smile(&mk(vm))
+                .refined_wing_implied_volatility;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

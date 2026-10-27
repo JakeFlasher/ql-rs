@@ -6406,3 +6406,116 @@ mod duarte_mortgage_convexity_vol_tests {
         }
     }
 }
+
+/// Configuration for the Boudoukh, Whitelaw, Richardson & Stanton (1997, *Review of
+/// Financial Studies* 10(2), 405-446) multifactor interest-rate level & slope MBS pricing model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoudoukhWhitelawRichardsonStantonMbsSpec<S> {
+    /// Mortgage coupon minus 10Y benchmark rate refinancing incentive $c_{\text{WAC}} - y_{10,t}$ (e.g. 0.012).
+    pub coupon_minus_long_rate_spread: S,
+    /// Term structure slope factor $y_{10,t} - y_{3\text{m},t}$ (e.g. 0.014).
+    pub yield_curve_slope_factor: S,
+    /// Historical low-rate burnout indicator $B_{\text{hist}} > 0$ (e.g. 0.35).
+    pub historical_burnout_state: S,
+    /// Interest rate level volatility $\sigma_L > 0$ (e.g. 0.011).
+    pub interest_rate_level_vol: S,
+    /// Option-free mortgage annuity present value (per 100 par, e.g. 104.8).
+    pub option_free_mortgage_pv: S,
+}
+
+/// Output report for [`evaluate_boudoukh_whitelaw_richardson_stanton_mbs_pricing`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoudoukhWhitelawRichardsonStantonMbsReport<S> {
+    /// Multifactor conditional prepayment rate $\text{CPR}(r_t, s_t, B_t) \in (0, 1)$.
+    pub multifactor_prepayment_cpr: S,
+    /// Embedded homeowner prepayment option value (per 100 par).
+    pub embedded_prepayment_option_value: S,
+    /// Equilibrium multifactor MBS pass-through price (per 100 par).
+    pub equilibrium_mbs_passthrough_price: S,
+    /// Effective MBS negative convexity wrt parallel yield shifts.
+    pub effective_mbs_negative_convexity: S,
+}
+
+/// Evaluates the Boudoukh, Whitelaw, Richardson & Stanton (1997) multifactor MBS pricing model.
+#[inline]
+pub fn evaluate_boudoukh_whitelaw_richardson_stanton_mbs_pricing<S: Real>(
+    cfg: &BoudoukhWhitelawRichardsonStantonMbsSpec<S>,
+) -> BoudoukhWhitelawRichardsonStantonMbsReport<S> {
+    let refi = cfg.coupon_minus_long_rate_spread;
+    let slope = cfg.yield_curve_slope_factor;
+    let burn = cfg.historical_burnout_state.max_val(S::from_f64(0.01));
+    let sig_l = cfg.interest_rate_level_vol.max_val(S::from_f64(1e-4));
+    let pv_free = cfg.option_free_mortgage_pv.max_val(S::from_f64(70.0));
+
+    // Smooth logistic refinancing S-curve attenuated by burnout and steep curve slope
+    let z = S::from_f64(95.0) * refi - S::from_f64(25.0) * slope - S::from_f64(1.4) * burn;
+    let sig_z = S::one() / (S::one() + (-z).exp());
+    let cpr = S::from_f64(0.05) + S::from_f64(0.45) * sig_z / (S::one() + S::from_f64(0.8) * burn);
+
+    let opt_val = (S::from_f64(6.5) * cpr + S::from_f64(180.0) * sig_l)
+        * (S::one() + S::from_f64(0.3) * slope.abs());
+    let mbs_price = pv_free - opt_val;
+    let neg_conv =
+        -S::from_f64(45.0) * sig_z * (S::one() - sig_z) * (S::one() + S::from_f64(30.0) * sig_l);
+
+    BoudoukhWhitelawRichardsonStantonMbsReport {
+        multifactor_prepayment_cpr: cpr,
+        embedded_prepayment_option_value: opt_val,
+        equilibrium_mbs_passthrough_price: mbs_price,
+        effective_mbs_negative_convexity: neg_conv,
+    }
+}
+
+#[cfg(test)]
+mod boudoukh_whitelaw_richardson_stanton_mbs_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn boudoukh_whitelaw_richardson_stanton_mbs_invariants_and_ad() {
+        let base = [0.012_f64, 0.014, 0.35, 0.011, 104.8];
+        let mk = |v: [f64; 5]| BoudoukhWhitelawRichardsonStantonMbsSpec {
+            coupon_minus_long_rate_spread: v[0],
+            yield_curve_slope_factor: v[1],
+            historical_burnout_state: v[2],
+            interest_rate_level_vol: v[3],
+            option_free_mortgage_pv: v[4],
+        };
+        let r0 = evaluate_boudoukh_whitelaw_richardson_stanton_mbs_pricing(&mk(base));
+        assert!(r0.multifactor_prepayment_cpr > 0.05 && r0.multifactor_prepayment_cpr < 0.60);
+        assert!(r0.embedded_prepayment_option_value > 0.0);
+        assert!(r0.equilibrium_mbs_passthrough_price < base[4]);
+        assert!(r0.effective_mbs_negative_convexity < 0.0);
+
+        // Higher pool burnout lowers conditional prepayment speed and raises MBS price
+        let mut hi_b = base;
+        hi_b[2] += 0.30;
+        let r_hi = evaluate_boudoukh_whitelaw_richardson_stanton_mbs_pricing(&mk(hi_b));
+        assert!(r_hi.multifactor_prepayment_cpr < r0.multifactor_prepayment_cpr);
+        assert!(r_hi.equilibrium_mbs_passthrough_price > r0.equilibrium_mbs_passthrough_price);
+
+        let d_cfg = BoudoukhWhitelawRichardsonStantonMbsSpec {
+            coupon_minus_long_rate_spread: Dual::<5>::variable(base[0], 0),
+            yield_curve_slope_factor: Dual::<5>::variable(base[1], 1),
+            historical_burnout_state: Dual::<5>::variable(base[2], 2),
+            interest_rate_level_vol: Dual::<5>::variable(base[3], 3),
+            option_free_mortgage_pv: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_boudoukh_whitelaw_richardson_stanton_mbs_pricing(&d_cfg)
+            .equilibrium_mbs_passthrough_price;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_boudoukh_whitelaw_richardson_stanton_mbs_pricing(&mk(vp))
+                .equilibrium_mbs_passthrough_price;
+            let fm = evaluate_boudoukh_whitelaw_richardson_stanton_mbs_pricing(&mk(vm))
+                .equilibrium_mbs_passthrough_price;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

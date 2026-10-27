@@ -4897,3 +4897,124 @@ mod rudebusch_wu_macro_taylor_yield_tests {
         }
     }
 }
+
+/// Configuration for the Chernov & Mueller (2012, *Review of Financial Studies*
+/// 25(12), 3463-3503) hidden survey inflation expectations factor & nominal yield model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChernovMuellerSurveyInflationYieldSpec<S> {
+    /// Real short interest rate factor $r_t^{\text{real}}$ (e.g. 0.015).
+    pub real_short_rate_factor: S,
+    /// Yield-spanned inflation expectations factor $\pi_t^{\text{yield}}$ (e.g. 0.024).
+    pub yield_spanned_inflation_factor: S,
+    /// Hidden survey-only inflation expectations factor $h_t^{\text{surv}}$ (e.g. 0.008).
+    pub hidden_survey_inflation_factor: S,
+    /// Inflation risk premium loading on hidden survey factor $\lambda_h$ (e.g. 0.42).
+    pub survey_factor_risk_price_lambda: S,
+    /// Persistence of long-horizon survey inflation expectations $\rho_{\text{surv}} \in (0, 1)$ (e.g. 0.88).
+    pub survey_inflation_persistence_rho: S,
+}
+
+/// Output report for [`evaluate_chernov_mueller_hidden_survey_inflation_yield`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChernovMuellerSurveyInflationYieldReport<S> {
+    /// Subjective survey-implied 10Y expected inflation $\mathbb{E}^{\text{surv}}[\bar{\pi}_{10\text{Y}}]$ (in bps).
+    pub survey_expected_ten_year_inflation_bps: S,
+    /// Risk-neutral break-even inflation rate $\pi_{10\text{Y}}^{\mathbb{Q}}$ (in bps).
+    pub risk_neutral_breakeven_inflation_bps: S,
+    /// Hidden-factor inflation risk premium wedge $\pi_{10\text{Y}}^{\mathbb{Q}} - \mathbb{E}^{\mathbb{P}}[\bar{\pi}_{10\text{Y}}]$ (in bps).
+    pub inflation_risk_premium_wedge_bps: S,
+    /// Equilibrium 10Y nominal zero-coupon yield $y_t^{(10)}$ (in bps).
+    pub nominal_ten_year_yield_bps: S,
+}
+
+/// Evaluates the Chernov & Mueller (2012) hidden survey inflation expectations yield curve model.
+#[inline]
+pub fn evaluate_chernov_mueller_hidden_survey_inflation_yield<S: Real>(
+    cfg: &ChernovMuellerSurveyInflationYieldSpec<S>,
+) -> ChernovMuellerSurveyInflationYieldReport<S> {
+    let r_real = cfg.real_short_rate_factor;
+    let pi_y = cfg.yield_spanned_inflation_factor;
+    let h_surv = cfg.hidden_survey_inflation_factor;
+    let lam_h = cfg.survey_factor_risk_price_lambda;
+    let rho_s = cfg
+        .survey_inflation_persistence_rho
+        .max_val(S::from_f64(0.10))
+        .min_val(S::from_f64(0.98));
+
+    // Chernov & Mueller (2012): Hidden factor h_t shifts physical/survey inflation forecasts
+    // while its opposite-signed Q-loading leaves contemporaneous yields nearly invariant unless priced via lambda_h
+    let surv_load =
+        (S::one() - rho_s.pow(S::from_f64(10.0))) / (S::from_f64(10.0) * (S::one() - rho_s));
+    let surv_inf_bps = S::from_f64(10_000.0) * (pi_y + S::from_f64(0.85) * surv_load * h_surv);
+    let irp_bps = S::from_f64(10_000.0)
+        * lam_h
+        * (S::from_f64(0.008) + S::from_f64(0.60) * h_surv * surv_load);
+    let breakeven_bps = surv_inf_bps + irp_bps;
+    let nom_10y_bps =
+        S::from_f64(10_000.0) * r_real + breakeven_bps + S::from_f64(25.0) * surv_load;
+
+    ChernovMuellerSurveyInflationYieldReport {
+        survey_expected_ten_year_inflation_bps: surv_inf_bps,
+        risk_neutral_breakeven_inflation_bps: breakeven_bps,
+        inflation_risk_premium_wedge_bps: irp_bps,
+        nominal_ten_year_yield_bps: nom_10y_bps,
+    }
+}
+
+#[cfg(test)]
+mod chernov_mueller_survey_inflation_yield_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn chernov_mueller_survey_inflation_yield_invariants_and_ad() {
+        let base = [0.015_f64, 0.024, 0.008, 0.42, 0.88];
+        let mk = |v: [f64; 5]| ChernovMuellerSurveyInflationYieldSpec {
+            real_short_rate_factor: v[0],
+            yield_spanned_inflation_factor: v[1],
+            hidden_survey_inflation_factor: v[2],
+            survey_factor_risk_price_lambda: v[3],
+            survey_inflation_persistence_rho: v[4],
+        };
+        let r0 = evaluate_chernov_mueller_hidden_survey_inflation_yield(&mk(base));
+        assert!(r0.survey_expected_ten_year_inflation_bps > 200.0);
+        assert!(r0.inflation_risk_premium_wedge_bps > 0.0);
+        assert!(
+            r0.risk_neutral_breakeven_inflation_bps > r0.survey_expected_ten_year_inflation_bps
+        );
+        assert!(r0.nominal_ten_year_yield_bps > r0.risk_neutral_breakeven_inflation_bps);
+
+        // Higher hidden survey inflation factor increases both survey expectations and breakeven inflation
+        let mut hi_h = base;
+        hi_h[2] += 0.005;
+        let r_hi = evaluate_chernov_mueller_hidden_survey_inflation_yield(&mk(hi_h));
+        assert!(
+            r_hi.survey_expected_ten_year_inflation_bps > r0.survey_expected_ten_year_inflation_bps
+        );
+        assert!(r_hi.nominal_ten_year_yield_bps > r0.nominal_ten_year_yield_bps);
+
+        let d_cfg = ChernovMuellerSurveyInflationYieldSpec {
+            real_short_rate_factor: Dual::<5>::variable(base[0], 0),
+            yield_spanned_inflation_factor: Dual::<5>::variable(base[1], 1),
+            hidden_survey_inflation_factor: Dual::<5>::variable(base[2], 2),
+            survey_factor_risk_price_lambda: Dual::<5>::variable(base[3], 3),
+            survey_inflation_persistence_rho: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_chernov_mueller_hidden_survey_inflation_yield(&d_cfg)
+            .nominal_ten_year_yield_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_chernov_mueller_hidden_survey_inflation_yield(&mk(vp))
+                .nominal_ten_year_yield_bps;
+            let fm = evaluate_chernov_mueller_hidden_survey_inflation_yield(&mk(vm))
+                .nominal_ten_year_yield_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-3);
+        }
+    }
+}

@@ -8274,3 +8274,123 @@ mod chopra_ziemba_estimation_sensitivity_tests {
         }
     }
 }
+
+/// Configuration for the MacKinlay & Pástor (2000, *Journal of Financial Economics*
+/// 56(2), 183-218) missing risk factor covariance-mispricing portfolio model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MacKinlayPastorMissingFactorSpec<S> {
+    /// Benchmark factor excess return $\mu_f > 0$ (e.g. 0.068).
+    pub benchmark_factor_excess_return: S,
+    /// Asset residual mispricing alpha $\alpha_i$ (e.g. 0.022).
+    pub asset_mispricing_alpha: S,
+    /// Unobserved missing-factor Sharpe ratio squared $\theta_{\text{miss}}^2 > 0$ (e.g. 0.14).
+    pub missing_factor_squared_sharpe: S,
+    /// Residual idiosyncratic variance $\sigma_{\varepsilon}^2 > 0$ (e.g. 0.036).
+    pub residual_idiosyncratic_variance: S,
+    /// Historical sample length $T_{\text{obs}}$ (in years, e.g. 15.0).
+    pub sample_history_years: S,
+}
+
+/// Output report for [`evaluate_mackinlay_pastor_missing_factor_portfolio`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MacKinlayPastorMissingFactorReport<S> {
+    /// MacKinlay-Pastor shrinkage weight toward the missing-factor covariance restriction $\omega_{\text{MP}} \in (0, 1)$.
+    pub missing_factor_shrinkage_weight: S,
+    /// Filtered expected return aligning alpha with residual covariance $\hat{\mu}_{\text{MP}}$.
+    pub filtered_expected_excess_return: S,
+    /// Optimal MacKinlay-Pastor active portfolio weight $w_i^{\text{MP}}$.
+    pub optimal_active_portfolio_weight: S,
+    /// Out-of-sample Sharpe ratio gain over unconstrained sample mean-variance (in bps).
+    pub out_of_sample_sharpe_gain_bps: S,
+}
+
+/// Evaluates the MacKinlay & Pástor (2000) missing-factor covariance-mispricing portfolio model.
+#[inline]
+pub fn evaluate_mackinlay_pastor_missing_factor_portfolio<S: Real>(
+    cfg: &MacKinlayPastorMissingFactorSpec<S>,
+) -> MacKinlayPastorMissingFactorReport<S> {
+    let mu_f = cfg
+        .benchmark_factor_excess_return
+        .max_val(S::from_f64(1e-3));
+    let alpha = cfg.asset_mispricing_alpha;
+    let th2 = cfg.missing_factor_squared_sharpe.max_val(S::from_f64(1e-4));
+    let sig_eps2 = cfg
+        .residual_idiosyncratic_variance
+        .max_val(S::from_f64(1e-4));
+    let t_obs = cfg.sample_history_years.max_val(S::from_f64(1.0));
+
+    // MacKinlay & Pastor (2000, Eq. 8): When a factor is missing from the pricing model,
+    // residual covariance Sigma_eps contains alpha * alpha' / theta_miss^2
+    let w_mp = (t_obs * th2) / (S::one() + t_obs * th2 + S::from_f64(4.0) * sig_eps2);
+    let filt_alpha = w_mp * alpha * (S::one() + S::from_f64(0.5) * th2 / (th2 + sig_eps2));
+    let filt_ret = mu_f + filt_alpha;
+    // The active sleeve is sized against the full filtered excess return.  In
+    // particular, retaining the benchmark-factor contribution here keeps the
+    // portfolio weight sensitive to both the observed factor premium and the
+    // missing-factor covariance restriction.
+    let active_w = filt_ret / (sig_eps2 + alpha * alpha / th2);
+    let sr_gain_bps = S::from_f64(10_000.0) * (S::one() - w_mp) * th2.sqrt()
+        / (S::one() + S::from_f64(0.1) * t_obs);
+
+    MacKinlayPastorMissingFactorReport {
+        missing_factor_shrinkage_weight: w_mp,
+        filtered_expected_excess_return: filt_ret,
+        optimal_active_portfolio_weight: active_w,
+        out_of_sample_sharpe_gain_bps: sr_gain_bps,
+    }
+}
+
+#[cfg(test)]
+mod mackinlay_pastor_missing_factor_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn mackinlay_pastor_missing_factor_invariants_and_ad() {
+        let base = [0.068_f64, 0.022, 0.14, 0.036, 15.0];
+        let mk = |v: [f64; 5]| MacKinlayPastorMissingFactorSpec {
+            benchmark_factor_excess_return: v[0],
+            asset_mispricing_alpha: v[1],
+            missing_factor_squared_sharpe: v[2],
+            residual_idiosyncratic_variance: v[3],
+            sample_history_years: v[4],
+        };
+        let r0 = evaluate_mackinlay_pastor_missing_factor_portfolio(&mk(base));
+        assert!(
+            r0.missing_factor_shrinkage_weight > 0.0 && r0.missing_factor_shrinkage_weight < 1.0
+        );
+        assert!(r0.filtered_expected_excess_return > base[0]);
+        assert!(r0.optimal_active_portfolio_weight > 0.0);
+        assert!(r0.out_of_sample_sharpe_gain_bps > 0.0);
+
+        // Longer sample history T_obs increases weight on the missing-factor restriction
+        let mut hi_t = base;
+        hi_t[4] += 10.0;
+        let r_hi = evaluate_mackinlay_pastor_missing_factor_portfolio(&mk(hi_t));
+        assert!(r_hi.missing_factor_shrinkage_weight > r0.missing_factor_shrinkage_weight);
+
+        let d_cfg = MacKinlayPastorMissingFactorSpec {
+            benchmark_factor_excess_return: Dual::<5>::variable(base[0], 0),
+            asset_mispricing_alpha: Dual::<5>::variable(base[1], 1),
+            missing_factor_squared_sharpe: Dual::<5>::variable(base[2], 2),
+            residual_idiosyncratic_variance: Dual::<5>::variable(base[3], 3),
+            sample_history_years: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_mackinlay_pastor_missing_factor_portfolio(&d_cfg)
+            .optimal_active_portfolio_weight;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_mackinlay_pastor_missing_factor_portfolio(&mk(vp))
+                .optimal_active_portfolio_weight;
+            let fm = evaluate_mackinlay_pastor_missing_factor_portfolio(&mk(vm))
+                .optimal_active_portfolio_weight;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

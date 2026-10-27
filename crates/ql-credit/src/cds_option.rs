@@ -5560,3 +5560,112 @@ mod berndt_douglas_duffie_ferguson_cds_tests {
         }
     }
 }
+
+/// Configuration for the Blanco, Brennan & Marsh (2005, *Journal of Finance* 60(5),
+/// 2255-2281) CDS-bond cointegration & Gonzalo-Granger / Hasbrouck price discovery model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlancoBrennanMarshCdsDiscoverySpec<S> {
+    /// Quoted 5-year CDS par spread $s_t^{\text{CDS}}$ (in bps, e.g. 135.0).
+    pub cds_par_spread_bps: S,
+    /// Cash corporate bond credit spread over swap curve $s_t^{\text{Bond}}$ (in bps, e.g. 118.0).
+    pub corporate_bond_swap_spread_bps: S,
+    /// Bond market error-correction adjustment speed $\lambda_{\text{Bond}} > 0$ (e.g. 0.24).
+    pub bond_error_correction_lambda: S,
+    /// CDS market error-correction adjustment speed $|\lambda_{\text{CDS}}| \ge 0$ (e.g. 0.05).
+    pub cds_error_correction_lambda: S,
+    /// Cash bond short-sale / repo specialness friction $c_{\text{short}}$ (in bps, e.g. 12.0).
+    pub bond_short_sale_repo_cost_bps: S,
+}
+
+/// Output report for [`evaluate_blanco_brennan_marsh_cds_price_discovery`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlancoBrennanMarshCdsDiscoveryReport<S> {
+    /// Non-transient equilibrium CDS-bond basis $s_t^{\text{CDS}} - s_t^{\text{Bond}} - c_{\text{short}}$ (in bps).
+    pub friction_adjusted_cds_bond_basis_bps: S,
+    /// Gonzalo-Granger CDS market permanent factor share $GG_{\text{CDS}} \in (0, 1)$.
+    pub gonzalo_granger_cds_discovery_share: S,
+    /// Next-period error-corrected corporate bond spread forecast (in bps).
+    pub forecasted_bond_spread_bps: S,
+    /// Implied fundamental credit default swap parity spread (in bps).
+    pub fundamental_credit_parity_spread_bps: S,
+}
+
+/// Evaluates the Blanco, Brennan & Marsh (2005) CDS vs cash bond price discovery VECM model.
+#[inline]
+pub fn evaluate_blanco_brennan_marsh_cds_price_discovery<S: Real>(
+    cfg: &BlancoBrennanMarshCdsDiscoverySpec<S>,
+) -> BlancoBrennanMarshCdsDiscoveryReport<S> {
+    let s_cds = cfg.cds_par_spread_bps.max_val(S::from_f64(1.0));
+    let s_bond = cfg.corporate_bond_swap_spread_bps.max_val(S::from_f64(1.0));
+    let lam_b = cfg.bond_error_correction_lambda.max_val(S::from_f64(1e-3));
+    let lam_c = cfg.cds_error_correction_lambda.max_val(S::from_f64(1e-3));
+    let c_repo = cfg.bond_short_sale_repo_cost_bps;
+
+    // Blanco, Brennan & Marsh (2005, Eq. 4-6): Gonzalo-Granger price discovery share of CDS
+    // GG_CDS = lambda_Bond / (lambda_Bond + |lambda_CDS|) ~ 80% in IG corporate credit
+    let gg_cds = lam_b / (lam_b + lam_c);
+    let basis_bps = s_cds - s_bond - S::from_f64(0.65) * c_repo;
+    let next_bond_bps = s_bond + lam_b * basis_bps;
+    let fund_spread_bps =
+        gg_cds * (s_cds - S::from_f64(0.65) * c_repo) + (S::one() - gg_cds) * s_bond;
+
+    BlancoBrennanMarshCdsDiscoveryReport {
+        friction_adjusted_cds_bond_basis_bps: basis_bps,
+        gonzalo_granger_cds_discovery_share: gg_cds,
+        forecasted_bond_spread_bps: next_bond_bps,
+        fundamental_credit_parity_spread_bps: fund_spread_bps,
+    }
+}
+
+#[cfg(test)]
+mod blanco_brennan_marsh_cds_discovery_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn blanco_brennan_marsh_cds_discovery_invariants_and_ad() {
+        let base = [135.0_f64, 118.0, 0.24, 0.05, 12.0];
+        let mk = |v: [f64; 5]| BlancoBrennanMarshCdsDiscoverySpec {
+            cds_par_spread_bps: v[0],
+            corporate_bond_swap_spread_bps: v[1],
+            bond_error_correction_lambda: v[2],
+            cds_error_correction_lambda: v[3],
+            bond_short_sale_repo_cost_bps: v[4],
+        };
+        let r0 = evaluate_blanco_brennan_marsh_cds_price_discovery(&mk(base));
+        // CDS leads price discovery when cash bonds error-correct faster than CDS (GG_CDS > 0.75)
+        assert!(r0.gonzalo_granger_cds_discovery_share > 0.75);
+        assert!(r0.friction_adjusted_cds_bond_basis_bps > 0.0);
+        assert!(r0.forecasted_bond_spread_bps > base[1]);
+
+        // Faster bond error-correction speed increases CDS Gonzalo-Granger price discovery share
+        let mut hi_lb = base;
+        hi_lb[2] += 0.10;
+        let r_hi = evaluate_blanco_brennan_marsh_cds_price_discovery(&mk(hi_lb));
+        assert!(r_hi.gonzalo_granger_cds_discovery_share > r0.gonzalo_granger_cds_discovery_share);
+
+        let d_cfg = BlancoBrennanMarshCdsDiscoverySpec {
+            cds_par_spread_bps: Dual::<5>::variable(base[0], 0),
+            corporate_bond_swap_spread_bps: Dual::<5>::variable(base[1], 1),
+            bond_error_correction_lambda: Dual::<5>::variable(base[2], 2),
+            cds_error_correction_lambda: Dual::<5>::variable(base[3], 3),
+            bond_short_sale_repo_cost_bps: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_blanco_brennan_marsh_cds_price_discovery(&d_cfg)
+            .fundamental_credit_parity_spread_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_blanco_brennan_marsh_cds_price_discovery(&mk(vp))
+                .fundamental_credit_parity_spread_bps;
+            let fm = evaluate_blanco_brennan_marsh_cds_price_discovery(&mk(vm))
+                .fundamental_credit_parity_spread_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

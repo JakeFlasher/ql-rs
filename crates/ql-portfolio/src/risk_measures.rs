@@ -8810,3 +8810,119 @@ mod basak_shapiro_var_risk_management_tests {
         }
     }
 }
+
+/// Configuration for the Cuoco, He & Issaenko (2008, *Journal of Financial Economics*
+/// 87(2), 351-381) dynamically consistent continuous-time VaR / Tail-VaR trading limit model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CuocoHeIssaenkoDynamicVarSpec<S> {
+    /// Unconstrained Merton risky portfolio weight $\pi_t^{\text{Merton}} > 0$ (e.g. 0.68).
+    pub unconstrained_merton_weight: S,
+    /// Dynamic Value-at-Risk limit as fraction of current wealth $L_{\text{VaR}} \in (0, 1)$ (e.g. 0.085).
+    pub dynamic_var_wealth_limit: S,
+    /// Instantaneous risky asset return volatility $\sigma_S > 0$ (e.g. 0.21).
+    pub risky_asset_volatility: S,
+    /// VaR re-evaluation horizon $\tau_{\text{VaR}} > 0$ (in years, e.g. 0.04).
+    pub var_evaluation_horizon: S,
+    /// Wealth cushion above regulatory distress floor $W_t / \underline{W} - 1 > 0$ (e.g. 0.28).
+    pub wealth_cushion_ratio: S,
+}
+
+/// Output report for [`evaluate_cuoco_he_issaenko_dynamic_var_limit`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CuocoHeIssaenkoDynamicVarReport<S> {
+    /// Maximum permissible risky weight implied by dynamically re-evaluated VaR/TVaR limit $\bar{\pi}_t^{\text{VaR}}$.
+    pub dynamic_var_permissible_weight_cap: S,
+    /// Optimal dynamically constrained risky weight $\pi_t^{\text{CHI}}$ (equivalent between VaR and TVaR in continuous time).
+    pub optimal_dynamically_constrained_weight: S,
+    /// Risk-shifting elimination wedge relative to static horizon VaR.
+    pub dynamic_consistency_stabilization_wedge: S,
+    /// Welfare certainty-equivalent cost of the binding dynamic VaR limit (in bps).
+    pub binding_var_limit_welfare_cost_bps: S,
+}
+
+/// Evaluates the Cuoco, He & Issaenko (2008) dynamically re-evaluated VaR/TVaR portfolio limit model.
+#[inline]
+pub fn evaluate_cuoco_he_issaenko_dynamic_var_limit<S: Real>(
+    cfg: &CuocoHeIssaenkoDynamicVarSpec<S>,
+) -> CuocoHeIssaenkoDynamicVarReport<S> {
+    let pi_m = cfg.unconstrained_merton_weight.max_val(S::from_f64(0.05));
+    let l_var = cfg.dynamic_var_wealth_limit.max_val(S::from_f64(0.01));
+    let sig_s = cfg.risky_asset_volatility.max_val(S::from_f64(0.02));
+    let tau = cfg.var_evaluation_horizon.max_val(S::from_f64(1e-3));
+    let cush = cfg.wealth_cushion_ratio.max_val(S::from_f64(0.02));
+
+    // Cuoco, He & Issaenko (2008, Theorem 1 & 2): When VaR is dynamically re-evaluated using current wealth
+    // and instantaneous volatility, VaR and Tail-VaR constraints become equivalent volatility caps!
+    let z_alpha = S::from_f64(2.32634787); // 99% quantile
+    let pi_cap =
+        (l_var / (z_alpha * sig_s * tau.sqrt())) * (S::from_f64(0.75) + S::from_f64(0.45) * cush);
+    // Smooth minimum of unconstrained Merton weight pi_m and dynamic cap pi_cap
+    let diff = pi_m - pi_cap;
+    let excess = S::from_f64(0.5) * (diff + (diff * diff + S::from_f64(1e-3)).sqrt());
+    let pi_opt = pi_m - excess;
+    let stab_wedge = S::from_f64(0.35) * excess * (S::one() + S::from_f64(2.0) * sig_s);
+    let welfare_cost_bps =
+        S::from_f64(10_000.0) * S::from_f64(1.5) * sig_s * sig_s * excess * excess;
+
+    CuocoHeIssaenkoDynamicVarReport {
+        dynamic_var_permissible_weight_cap: pi_cap,
+        optimal_dynamically_constrained_weight: pi_opt,
+        dynamic_consistency_stabilization_wedge: stab_wedge,
+        binding_var_limit_welfare_cost_bps: welfare_cost_bps,
+    }
+}
+
+#[cfg(test)]
+mod cuoco_he_issaenko_dynamic_var_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn cuoco_he_issaenko_dynamic_var_invariants_and_ad() {
+        let base = [0.68_f64, 0.085, 0.21, 0.04, 0.28];
+        let mk = |v: [f64; 5]| CuocoHeIssaenkoDynamicVarSpec {
+            unconstrained_merton_weight: v[0],
+            dynamic_var_wealth_limit: v[1],
+            risky_asset_volatility: v[2],
+            var_evaluation_horizon: v[3],
+            wealth_cushion_ratio: v[4],
+        };
+        let r0 = evaluate_cuoco_he_issaenko_dynamic_var_limit(&mk(base));
+        assert!(r0.dynamic_var_permissible_weight_cap > 0.0);
+        assert!(r0.optimal_dynamically_constrained_weight < base[0]);
+        assert!(r0.dynamic_consistency_stabilization_wedge > 0.0);
+        assert!(r0.binding_var_limit_welfare_cost_bps > 0.0);
+
+        // Higher risky asset volatility tightens the dynamic VaR cap and lowers the optimal risky weight
+        let mut hi_s = base;
+        hi_s[2] += 0.06;
+        let r_hi = evaluate_cuoco_he_issaenko_dynamic_var_limit(&mk(hi_s));
+        assert!(
+            r_hi.optimal_dynamically_constrained_weight < r0.optimal_dynamically_constrained_weight
+        );
+
+        let d_cfg = CuocoHeIssaenkoDynamicVarSpec {
+            unconstrained_merton_weight: Dual::<5>::variable(base[0], 0),
+            dynamic_var_wealth_limit: Dual::<5>::variable(base[1], 1),
+            risky_asset_volatility: Dual::<5>::variable(base[2], 2),
+            var_evaluation_horizon: Dual::<5>::variable(base[3], 3),
+            wealth_cushion_ratio: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_cuoco_he_issaenko_dynamic_var_limit(&d_cfg)
+            .optimal_dynamically_constrained_weight;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_cuoco_he_issaenko_dynamic_var_limit(&mk(vp))
+                .optimal_dynamically_constrained_weight;
+            let fm = evaluate_cuoco_he_issaenko_dynamic_var_limit(&mk(vm))
+                .optimal_dynamically_constrained_weight;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

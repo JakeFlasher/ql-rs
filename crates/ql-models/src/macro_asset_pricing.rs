@@ -8889,3 +8889,124 @@ mod gomes_jermann_schmid_sticky_leverage_sdf_tests {
         }
     }
 }
+
+/// Configuration for the Favilukis & Lin (2016, *Journal of Political Economy*
+/// 124(3), 823-872) infrequent wage resetting, sticky labor cost operating leverage &
+/// cross-sectional equity premium SDF model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FavilukisLinStickyWageSdfConfig<S> {
+    /// Calvo wage stickiness / non-resetting fraction $\mu_{\text{wage}} \in (0, 1)$ (e.g. 0.72).
+    pub wage_stickiness_fraction: S,
+    /// Firm labor-to-output cost share $W_t N_t / Y_t \in (0, 1)$ (e.g. 0.64).
+    pub labor_cost_to_output_share: S,
+    /// CES capital-labor elasticity of substitution complement $1 / \sigma_{\text{CES}}$ (e.g. 1.45).
+    pub capital_labor_complementarity: S,
+    /// Aggregate productivity volatility $\sigma_Z > 0$ (e.g. 0.032).
+    pub aggregate_tfp_volatility: S,
+    /// Epstein-Zin pricing kernel market price of risk $\Lambda_M > 0$ (e.g. 0.48).
+    pub sdf_market_price_of_risk: S,
+}
+
+/// Output report for [`evaluate_favilukis_lin_sticky_wage_operating_leverage_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FavilukisLinStickyWageSdfReport<S> {
+    /// Endogenous sticky-wage operating leverage multiplier $> 1$.
+    pub sticky_wage_operating_leverage_multiplier: S,
+    /// Procyclical profit volatility $\sigma_{\Pi}$ amplified by smooth wages.
+    pub amplified_profit_volatility: S,
+    /// Value-minus-growth labor operating leverage return spread (in bps/yr).
+    pub value_minus_growth_wage_spread_bps: S,
+    /// Equilibrium aggregate equity risk premium under sticky wages (in bps/yr).
+    pub sticky_wage_equity_premium_bps: S,
+}
+
+/// Evaluates the Favilukis & Lin (2016) sticky wage resetting & operating leverage SDF model.
+#[inline]
+pub fn evaluate_favilukis_lin_sticky_wage_operating_leverage_sdf<S: Real>(
+    cfg: &FavilukisLinStickyWageSdfConfig<S>,
+) -> FavilukisLinStickyWageSdfReport<S> {
+    let mu_w = cfg
+        .wage_stickiness_fraction
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.98));
+    let s_lab = cfg
+        .labor_cost_to_output_share
+        .max_val(S::from_f64(0.10))
+        .min_val(S::from_f64(0.90));
+    let comp = cfg.capital_labor_complementarity.max_val(S::from_f64(0.20));
+    let sig_z = cfg.aggregate_tfp_volatility.max_val(S::from_f64(1e-3));
+    let lam_m = cfg.sdf_market_price_of_risk.max_val(S::from_f64(0.05));
+
+    // Favilukis & Lin (2016): Under frictionless spot wages, wages co-move 1-for-1 with output and hedge profits;
+    // when wages are sticky (mu_w > 0), committed wage bill acts like debt, creating operating leverage
+    let op_lev = S::one()
+        + (mu_w * s_lab / (S::one() - s_lab)) * (S::from_f64(0.6) + S::from_f64(0.4) * comp);
+    let prof_vol = sig_z * op_lev;
+    let vmg_bps = S::from_f64(10_000.0) * lam_m * sig_z * (op_lev - S::one()) * S::from_f64(1.4);
+    let erp_bps =
+        S::from_f64(10_000.0) * lam_m * prof_vol * (S::from_f64(1.2) + S::from_f64(0.25) * comp);
+
+    FavilukisLinStickyWageSdfReport {
+        sticky_wage_operating_leverage_multiplier: op_lev,
+        amplified_profit_volatility: prof_vol,
+        value_minus_growth_wage_spread_bps: vmg_bps,
+        sticky_wage_equity_premium_bps: erp_bps,
+    }
+}
+
+#[cfg(test)]
+mod favilukis_lin_sticky_wage_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn favilukis_lin_sticky_wage_sdf_invariants_and_ad() {
+        let base = [0.72_f64, 0.64, 1.45, 0.032, 0.48];
+        let mk = |v: [f64; 5]| FavilukisLinStickyWageSdfConfig {
+            wage_stickiness_fraction: v[0],
+            labor_cost_to_output_share: v[1],
+            capital_labor_complementarity: v[2],
+            aggregate_tfp_volatility: v[3],
+            sdf_market_price_of_risk: v[4],
+        };
+        let r0 = evaluate_favilukis_lin_sticky_wage_operating_leverage_sdf(&mk(base));
+        assert!(r0.sticky_wage_operating_leverage_multiplier > 1.5);
+        assert!(r0.amplified_profit_volatility > base[3]);
+        assert!(r0.value_minus_growth_wage_spread_bps > 0.0);
+        assert!(r0.sticky_wage_equity_premium_bps > 300.0);
+
+        // Higher wage stickiness mu_w increases operating leverage, profit volatility, and equity risk premium
+        let mut hi_w = base;
+        hi_w[0] += 0.15;
+        let r_hi = evaluate_favilukis_lin_sticky_wage_operating_leverage_sdf(&mk(hi_w));
+        assert!(
+            r_hi.sticky_wage_operating_leverage_multiplier
+                > r0.sticky_wage_operating_leverage_multiplier
+        );
+        assert!(r_hi.sticky_wage_equity_premium_bps > r0.sticky_wage_equity_premium_bps);
+
+        let d_cfg = FavilukisLinStickyWageSdfConfig {
+            wage_stickiness_fraction: Dual::<5>::variable(base[0], 0),
+            labor_cost_to_output_share: Dual::<5>::variable(base[1], 1),
+            capital_labor_complementarity: Dual::<5>::variable(base[2], 2),
+            aggregate_tfp_volatility: Dual::<5>::variable(base[3], 3),
+            sdf_market_price_of_risk: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_favilukis_lin_sticky_wage_operating_leverage_sdf(&d_cfg)
+            .sticky_wage_equity_premium_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_favilukis_lin_sticky_wage_operating_leverage_sdf(&mk(vp))
+                .sticky_wage_equity_premium_bps;
+            let fm = evaluate_favilukis_lin_sticky_wage_operating_leverage_sdf(&mk(vm))
+                .sticky_wage_equity_premium_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-3);
+        }
+    }
+}

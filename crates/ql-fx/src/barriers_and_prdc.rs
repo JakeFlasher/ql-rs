@@ -4685,3 +4685,126 @@ mod maggiori_neiman_schreger_currency_alloc_tests {
         }
     }
 }
+
+/// Configuration for the Bacchetta & van Wincoop (2010, *American Economic Review*
+/// 100(3), 870-904) infrequent FX portfolio decisions, delayed overshooting & UIP puzzle model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BacchettaVanWincoopInfrequentFxSpec<S> {
+    /// Foreign-minus-domestic short rate differential $i_t^* - i_t$ (in bps, e.g. 180.0).
+    pub interest_rate_differential_bps: S,
+    /// Fraction of investors actively rebalancing FX portfolios each period $1 / T_{\text{rebal}} \in (0, 1)$ (e.g. 0.22).
+    pub active_rebalancing_investor_share: S,
+    /// Interest-rate differential persistence $\rho_i \in (0, 1)$ (e.g. 0.84).
+    pub rate_differential_persistence_rho: S,
+    /// FX risk aversion times exchange-rate return variance $\gamma \sigma_{\Delta s}^2$ (e.g. 0.36).
+    pub fx_risk_aversion_variance_product: S,
+    /// Passive portfolio currency drift accumulation factor $\kappa_{\text{drift}}$ (e.g. 0.48).
+    pub passive_portfolio_drift_factor: S,
+}
+
+/// Output report for [`evaluate_bacchetta_van_wincoop_infrequent_fx_portfolio`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BacchettaVanWincoopInfrequentFxReport<S> {
+    /// Expected excess currency return $\mathbb{E}_t[s_{t+1} - s_t + i_t^* - i_t]$ (in bps).
+    pub expected_currency_excess_return_bps: S,
+    /// Implied Fama UIP regression slope coefficient $\beta_{\text{Fama}} < 1$.
+    pub implied_fama_uip_slope_beta: S,
+    /// Peak delayed overshooting horizon amplification multiplier $> 1$.
+    pub delayed_overshooting_amplification: S,
+    /// Active vs passive investor portfolio risk premium wedge (in bps).
+    pub infrequent_rebalancing_premium_bps: S,
+}
+
+/// Evaluates the Bacchetta & van Wincoop (2010) infrequent FX portfolio rebalancing & UIP model.
+#[inline]
+pub fn evaluate_bacchetta_van_wincoop_infrequent_fx_portfolio<S: Real>(
+    cfg: &BacchettaVanWincoopInfrequentFxSpec<S>,
+) -> BacchettaVanWincoopInfrequentFxReport<S> {
+    let di_bps = cfg.interest_rate_differential_bps;
+    let phi_act = cfg
+        .active_rebalancing_investor_share
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.99));
+    let rho_i = cfg
+        .rate_differential_persistence_rho
+        .max_val(S::from_f64(0.10))
+        .min_val(S::from_f64(0.98));
+    let gam_sig2 = cfg
+        .fx_risk_aversion_variance_product
+        .max_val(S::from_f64(0.02));
+    let k_drift = cfg
+        .passive_portfolio_drift_factor
+        .max_val(S::from_f64(0.05));
+
+    // Bacchetta & van Wincoop (2010): When phi_act is small, active investors must absorb the entire FX supply shock,
+    // generating negative Fama beta and delayed currency appreciation (overshooting)
+    let inact_share = S::one() - phi_act;
+    let reb_mult =
+        inact_share * gam_sig2 * (S::one() + k_drift * rho_i) / (phi_act + S::from_f64(0.15));
+    let fama_beta = S::one() - S::from_f64(2.4) * reb_mult;
+    let ex_ret_bps = di_bps * (S::one() - fama_beta);
+    let overshoot_amp =
+        S::one() + S::from_f64(1.6) * inact_share * rho_i / (phi_act + S::from_f64(0.10));
+    let infreq_prem_bps = ex_ret_bps - di_bps * S::from_f64(0.25) * gam_sig2;
+
+    BacchettaVanWincoopInfrequentFxReport {
+        expected_currency_excess_return_bps: ex_ret_bps,
+        implied_fama_uip_slope_beta: fama_beta,
+        delayed_overshooting_amplification: overshoot_amp,
+        infrequent_rebalancing_premium_bps: infreq_prem_bps,
+    }
+}
+
+#[cfg(test)]
+mod bacchetta_van_wincoop_infrequent_fx_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bacchetta_van_wincoop_infrequent_fx_invariants_and_ad() {
+        let base = [180.0_f64, 0.22, 0.84, 0.36, 0.48];
+        let mk = |v: [f64; 5]| BacchettaVanWincoopInfrequentFxSpec {
+            interest_rate_differential_bps: v[0],
+            active_rebalancing_investor_share: v[1],
+            rate_differential_persistence_rho: v[2],
+            fx_risk_aversion_variance_product: v[3],
+            passive_portfolio_drift_factor: v[4],
+        };
+        let r0 = evaluate_bacchetta_van_wincoop_infrequent_fx_portfolio(&mk(base));
+        // Infrequent portfolio rebalancing produces negative Fama UIP slope beta < 0 and delayed overshooting > 1
+        assert!(r0.implied_fama_uip_slope_beta < 0.0);
+        assert!(r0.delayed_overshooting_amplification > 1.0);
+        assert!(r0.expected_currency_excess_return_bps > base[0]);
+
+        // Higher active rebalancing share moves Fama beta closer to 1 and reduces delayed overshooting
+        let mut hi_act = base;
+        hi_act[1] += 0.30;
+        let r_hi = evaluate_bacchetta_van_wincoop_infrequent_fx_portfolio(&mk(hi_act));
+        assert!(r_hi.implied_fama_uip_slope_beta > r0.implied_fama_uip_slope_beta);
+        assert!(r_hi.delayed_overshooting_amplification < r0.delayed_overshooting_amplification);
+
+        let d_cfg = BacchettaVanWincoopInfrequentFxSpec {
+            interest_rate_differential_bps: Dual::<5>::variable(base[0], 0),
+            active_rebalancing_investor_share: Dual::<5>::variable(base[1], 1),
+            rate_differential_persistence_rho: Dual::<5>::variable(base[2], 2),
+            fx_risk_aversion_variance_product: Dual::<5>::variable(base[3], 3),
+            passive_portfolio_drift_factor: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_bacchetta_van_wincoop_infrequent_fx_portfolio(&d_cfg)
+            .expected_currency_excess_return_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_bacchetta_van_wincoop_infrequent_fx_portfolio(&mk(vp))
+                .expected_currency_excess_return_bps;
+            let fm = evaluate_bacchetta_van_wincoop_infrequent_fx_portfolio(&mk(vm))
+                .expected_currency_excess_return_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

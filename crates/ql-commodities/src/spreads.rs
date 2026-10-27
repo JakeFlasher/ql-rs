@@ -5672,3 +5672,114 @@ mod benth_kallsen_meyer_brandis_power_tests {
         }
     }
 }
+
+/// Configuration for the Aïd, Campi, Nguyen Huu & Touzi (2013, *Finance and Stochastics*
+/// 17(1), 1-28) structural multi-fuel generation stack & scarcity electricity price model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AidCampiNguyenTouziElectricitySpec<S> {
+    /// Residual inelastic electricity demand $D_t > 0$ (in GW, e.g. 62.0).
+    pub residual_electricity_demand_gw: S,
+    /// Total available dispatchable generation capacity $C_{\max} > D_t$ (in GW, e.g. 74.0).
+    pub available_generation_capacity_gw: S,
+    /// Marginal base-load / gas fuel heat-rate cost $S_t^{\text{fuel}}$ (in EUR/MWh, e.g. 48.0).
+    pub marginal_fuel_generation_cost: S,
+    /// Peaker oil/diesel marginal cost surcharge $\Delta S_t^{\text{peak}}$ (in EUR/MWh, e.g. 55.0).
+    pub peaker_fuel_cost_surcharge: S,
+    /// Scarcity curvature parameter $\alpha_{\text{scarcity}} > 0$ (e.g. 1.35).
+    pub capacity_scarcity_curvature: S,
+}
+
+/// Output report for [`evaluate_aid_campi_nguyen_touzi_structural_electricity`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AidCampiNguyenTouziElectricityReport<S> {
+    /// Available reserve margin $C_{\max} - D_t$ (in GW).
+    pub reserve_capacity_margin_gw: S,
+    /// Scarcity price spike component triggered as reserve margin shrinks (in EUR/MWh).
+    pub scarcity_spike_component: S,
+    /// Structural equilibrium spot electricity price $P_t^{\text{elec}}$ (in EUR/MWh).
+    pub structural_electricity_spot_price: S,
+    /// Implied clean spark spread over base-load fuel cost (in EUR/MWh).
+    pub implied_clean_spark_spread: S,
+}
+
+/// Evaluates the Aïd, Campi, Nguyen Huu & Touzi (2013) structural electricity price model.
+#[inline]
+pub fn evaluate_aid_campi_nguyen_touzi_structural_electricity<S: Real>(
+    cfg: &AidCampiNguyenTouziElectricitySpec<S>,
+) -> AidCampiNguyenTouziElectricityReport<S> {
+    let dem = cfg.residual_electricity_demand_gw.max_val(S::from_f64(5.0));
+    let cap = cfg
+        .available_generation_capacity_gw
+        .max_val(dem + S::from_f64(1.5));
+    let s_fuel = cfg.marginal_fuel_generation_cost.max_val(S::from_f64(5.0));
+    let ds_peak = cfg.peaker_fuel_cost_surcharge.max_val(S::from_f64(1.0));
+    let alpha = cfg.capacity_scarcity_curvature.max_val(S::from_f64(0.2));
+
+    let margin_gw = cap - dem;
+    let util_ratio = dem / cap;
+    // Aïd et al. (2013): Marginal cost escalates convexly as demand approaches total capacity C_max
+    let scarcity_comp =
+        ds_peak * util_ratio.pow(S::from_f64(2.0)) * (alpha * S::from_f64(6.0) / margin_gw);
+    let spot_price = s_fuel + scarcity_comp;
+    let spark_spread = spot_price - s_fuel;
+
+    AidCampiNguyenTouziElectricityReport {
+        reserve_capacity_margin_gw: margin_gw,
+        scarcity_spike_component: scarcity_comp,
+        structural_electricity_spot_price: spot_price,
+        implied_clean_spark_spread: spark_spread,
+    }
+}
+
+#[cfg(test)]
+mod aid_campi_nguyen_touzi_electricity_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn aid_campi_nguyen_touzi_electricity_invariants_and_ad() {
+        let base = [62.0_f64, 74.0, 48.0, 55.0, 1.35];
+        let mk = |v: [f64; 5]| AidCampiNguyenTouziElectricitySpec {
+            residual_electricity_demand_gw: v[0],
+            available_generation_capacity_gw: v[1],
+            marginal_fuel_generation_cost: v[2],
+            peaker_fuel_cost_surcharge: v[3],
+            capacity_scarcity_curvature: v[4],
+        };
+        let r0 = evaluate_aid_campi_nguyen_touzi_structural_electricity(&mk(base));
+        assert!(r0.reserve_capacity_margin_gw > 0.0);
+        assert!(r0.scarcity_spike_component > 0.0);
+        assert!(r0.structural_electricity_spot_price > base[2]);
+
+        // Higher demand narrows the reserve capacity margin and triggers a larger scarcity spike
+        let mut hi_d = base;
+        hi_d[0] += 4.0;
+        let r_hi = evaluate_aid_campi_nguyen_touzi_structural_electricity(&mk(hi_d));
+        assert!(r_hi.reserve_capacity_margin_gw < r0.reserve_capacity_margin_gw);
+        assert!(r_hi.structural_electricity_spot_price > r0.structural_electricity_spot_price);
+
+        let d_cfg = AidCampiNguyenTouziElectricitySpec {
+            residual_electricity_demand_gw: Dual::<5>::variable(base[0], 0),
+            available_generation_capacity_gw: Dual::<5>::variable(base[1], 1),
+            marginal_fuel_generation_cost: Dual::<5>::variable(base[2], 2),
+            peaker_fuel_cost_surcharge: Dual::<5>::variable(base[3], 3),
+            capacity_scarcity_curvature: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_aid_campi_nguyen_touzi_structural_electricity(&d_cfg)
+            .structural_electricity_spot_price;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_aid_campi_nguyen_touzi_structural_electricity(&mk(vp))
+                .structural_electricity_spot_price;
+            let fm = evaluate_aid_campi_nguyen_touzi_structural_electricity(&mk(vm))
+                .structural_electricity_spot_price;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

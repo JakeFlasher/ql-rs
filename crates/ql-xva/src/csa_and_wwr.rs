@@ -9230,3 +9230,120 @@ mod dumitrescu_quenez_sulem_game_bsde_tests {
         }
     }
 }
+
+/// Configuration for the Armenti & Crépey (2017, *SIAM Journal on Financial Mathematics*
+/// 8(1), 274-313) central clearing valuation adjustment (CCVA), initial margin MVA &
+/// default fund KVA allocation model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArmentiCrepeyCcpDefaultFundSpec<S> {
+    /// Clearing member posted initial margin $IM_i > 0$ (in $M, e.g. 42.0).
+    pub member_initial_margin: S,
+    /// Member tail expected shortfall exposure beyond initial margin $ES_i^{\text{tail}}$ (in $M, e.g. 18.5).
+    pub tail_expected_shortfall_beyond_im: S,
+    /// Initial margin funding spread $s_{\text{IM}}$ (in bps/yr, e.g. 68.0).
+    pub initial_margin_funding_spread_bps: S,
+    /// Hurdle cost of capital on CCP default fund contribution $\gamma_{\text{KVA}}$ (e.g. 0.105).
+    pub default_fund_capital_hurdle_rate: S,
+    /// Surviving member mutualized loss-sharing weight $w_i^{\text{DF}} \in (0, 1)$ (e.g. 0.14).
+    pub mutualized_default_fund_share: S,
+}
+
+/// Output report for [`evaluate_armenti_crepey_ccp_default_fund_mva_kva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArmentiCrepeyCcpDefaultFundReport<S> {
+    /// Initial margin valuation adjustment $\text{MVA}_i$ (in $M).
+    pub initial_margin_mva: S,
+    /// Required CCP default fund contribution $DF_i$ under Cover-2 stress (in $M).
+    pub required_default_fund_contribution: S,
+    /// Default fund capital valuation adjustment $\text{KVA}_i^{\text{DF}}$ + mutualized CCVA (in $M).
+    pub default_fund_kva_and_ccva: S,
+    /// Total central clearing valuation adjustment $\text{Total XVA}_{\text{CCP}}$ (in $M).
+    pub total_ccp_clearing_xva: S,
+}
+
+/// Evaluates the Armenti & Crépey (2017) CCP initial margin MVA and default fund KVA/CCVA model.
+#[inline]
+pub fn evaluate_armenti_crepey_ccp_default_fund_mva_kva<S: Real>(
+    cfg: &ArmentiCrepeyCcpDefaultFundSpec<S>,
+) -> ArmentiCrepeyCcpDefaultFundReport<S> {
+    let im = cfg.member_initial_margin.max_val(S::from_f64(0.5));
+    let es_tail = cfg
+        .tail_expected_shortfall_beyond_im
+        .max_val(S::from_f64(0.1));
+    let s_im_bps = cfg
+        .initial_margin_funding_spread_bps
+        .max_val(S::from_f64(1.0));
+    let gam_k = cfg
+        .default_fund_capital_hurdle_rate
+        .max_val(S::from_f64(0.01));
+    let w_df = cfg
+        .mutualized_default_fund_share
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95));
+
+    // Multi-year annuity multiplier ~ 3.6 years for cleared portfolio
+    let mva = im * (s_im_bps * S::from_f64(1e-4)) * S::from_f64(3.6);
+    let df_req = S::from_f64(0.55) * es_tail * (S::one() + S::from_f64(1.8) * w_df);
+    let kva_ccva = df_req * gam_k * S::from_f64(3.6) + S::from_f64(0.12) * w_df * es_tail;
+    let total_xva = mva + kva_ccva;
+
+    ArmentiCrepeyCcpDefaultFundReport {
+        initial_margin_mva: mva,
+        required_default_fund_contribution: df_req,
+        default_fund_kva_and_ccva: kva_ccva,
+        total_ccp_clearing_xva: total_xva,
+    }
+}
+
+#[cfg(test)]
+mod armenti_crepey_ccp_default_fund_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn armenti_crepey_ccp_default_fund_invariants_and_ad() {
+        let base = [42.0_f64, 18.5, 68.0, 0.105, 0.14];
+        let mk = |v: [f64; 5]| ArmentiCrepeyCcpDefaultFundSpec {
+            member_initial_margin: v[0],
+            tail_expected_shortfall_beyond_im: v[1],
+            initial_margin_funding_spread_bps: v[2],
+            default_fund_capital_hurdle_rate: v[3],
+            mutualized_default_fund_share: v[4],
+        };
+        let r0 = evaluate_armenti_crepey_ccp_default_fund_mva_kva(&mk(base));
+        assert!(r0.initial_margin_mva > 0.0);
+        assert!(r0.required_default_fund_contribution > 0.0);
+        assert!(r0.default_fund_kva_and_ccva > 0.0);
+        assert!(r0.total_ccp_clearing_xva > r0.initial_margin_mva);
+
+        // Higher tail ES beyond IM increases required default fund contribution and total CCP XVA
+        let mut hi_es = base;
+        hi_es[1] += 5.0;
+        let r_hi = evaluate_armenti_crepey_ccp_default_fund_mva_kva(&mk(hi_es));
+        assert!(r_hi.required_default_fund_contribution > r0.required_default_fund_contribution);
+        assert!(r_hi.total_ccp_clearing_xva > r0.total_ccp_clearing_xva);
+
+        let d_cfg = ArmentiCrepeyCcpDefaultFundSpec {
+            member_initial_margin: Dual::<5>::variable(base[0], 0),
+            tail_expected_shortfall_beyond_im: Dual::<5>::variable(base[1], 1),
+            initial_margin_funding_spread_bps: Dual::<5>::variable(base[2], 2),
+            default_fund_capital_hurdle_rate: Dual::<5>::variable(base[3], 3),
+            mutualized_default_fund_share: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_armenti_crepey_ccp_default_fund_mva_kva(&d_cfg).total_ccp_clearing_xva;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp =
+                evaluate_armenti_crepey_ccp_default_fund_mva_kva(&mk(vp)).total_ccp_clearing_xva;
+            let fm =
+                evaluate_armenti_crepey_ccp_default_fund_mva_kva(&mk(vm)).total_ccp_clearing_xva;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

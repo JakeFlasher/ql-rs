@@ -5780,3 +5780,127 @@ mod di_graziano_rogers_markov_cliquet_tests {
         }
     }
 }
+
+/// Configuration for the Cariboni & Schoutens (2007, *Journal of Computational Finance*
+/// 10(4), 71-91) Lévy jump-driven Napoleon & reverse-cliquet guaranteed coupon option model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CariboniSchoutensLevyNapoleonSpec<S> {
+    /// Guaranteed Napoleon base coupon $C_{\max} > 0$ (e.g. 0.085).
+    pub guaranteed_napoleon_base_coupon: S,
+    /// Continuous Gaussian volatility component $\sigma_{\text{diff}} > 0$ (e.g. 0.16).
+    pub diffusive_volatility_sigma: S,
+    /// Downward Lévy jump arrival intensity $\lambda_{\text{down}} > 0$ (e.g. 1.40).
+    pub downward_jump_intensity: S,
+    /// Mean downward jump severity $\mu_{\text{down}} > 0$ (e.g. 0.045).
+    pub mean_downward_jump_severity: S,
+    /// Sub-period observation frequency per year $M_{\text{obs}} \ge 1$ (e.g. 12.0).
+    pub subperiod_observation_frequency: S,
+}
+
+/// Output report for [`evaluate_cariboni_schoutens_levy_napoleon_cliquet`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CariboniSchoutensLevyNapoleonReport<S> {
+    /// Expected worst sub-period return deduction under pure diffusion.
+    pub diffusive_worst_return_deduction: S,
+    /// Additional tail jump deduction from downward Lévy jumps.
+    pub levy_jump_worst_return_deduction: S,
+    /// Equilibrium Napoleon option price (per 100 notional).
+    pub napoleon_cliquet_price_per_100: S,
+    /// Overpricing bias of Black-Scholes Gaussian model relative to Lévy model (per 100 notional).
+    pub gaussian_model_overpricing_bias: S,
+}
+
+/// Evaluates the Cariboni & Schoutens (2007) Lévy-driven Napoleon cliquet valuation model.
+#[inline]
+pub fn evaluate_cariboni_schoutens_levy_napoleon_cliquet<S: Real>(
+    cfg: &CariboniSchoutensLevyNapoleonSpec<S>,
+) -> CariboniSchoutensLevyNapoleonReport<S> {
+    let c_max = cfg
+        .guaranteed_napoleon_base_coupon
+        .max_val(S::from_f64(0.01));
+    let sig_d = cfg.diffusive_volatility_sigma.max_val(S::from_f64(0.02));
+    let lam_j = cfg.downward_jump_intensity.max_val(S::from_f64(0.05));
+    let mu_j = cfg.mean_downward_jump_severity.max_val(S::from_f64(0.005));
+    let m_obs = cfg
+        .subperiod_observation_frequency
+        .max_val(S::from_f64(1.0));
+
+    // Cariboni & Schoutens (2007): Napoleon payoff = max(0, C_max + min_{k=1..M} R_k)
+    // Extreme-value minimum of M subperiods scales with sigma / sqrt(M) * sqrt(2 ln M),
+    // while downward Levy jumps hit the minimum directly without sqrt(1/M) attenuation!
+    let log_factor = (S::one() + S::from_f64(0.35) * m_obs.ln()) / m_obs.sqrt();
+    let diff_ded = S::from_f64(0.75) * sig_d * log_factor;
+    let p_jump_hit = S::one() - (-lam_j).exp();
+    let jump_ded = p_jump_hit * mu_j * (S::one() + S::from_f64(0.04) * m_obs.ln());
+
+    let raw_payoff = c_max - diff_ded - jump_ded;
+    let smooth_payoff =
+        S::from_f64(0.5) * (raw_payoff + (raw_payoff * raw_payoff + S::from_f64(4e-4)).sqrt());
+    let nap_price = S::from_f64(100.0) * smooth_payoff;
+
+    let raw_gauss = c_max - diff_ded;
+    let gauss_payoff =
+        S::from_f64(0.5) * (raw_gauss + (raw_gauss * raw_gauss + S::from_f64(4e-4)).sqrt());
+    let gauss_bias = S::from_f64(100.0) * (gauss_payoff - smooth_payoff);
+
+    CariboniSchoutensLevyNapoleonReport {
+        diffusive_worst_return_deduction: diff_ded,
+        levy_jump_worst_return_deduction: jump_ded,
+        napoleon_cliquet_price_per_100: nap_price,
+        gaussian_model_overpricing_bias: gauss_bias,
+    }
+}
+
+#[cfg(test)]
+mod cariboni_schoutens_levy_napoleon_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn cariboni_schoutens_levy_napoleon_invariants_and_ad() {
+        let base = [0.085_f64, 0.16, 1.40, 0.045, 12.0];
+        let mk = |v: [f64; 5]| CariboniSchoutensLevyNapoleonSpec {
+            guaranteed_napoleon_base_coupon: v[0],
+            diffusive_volatility_sigma: v[1],
+            downward_jump_intensity: v[2],
+            mean_downward_jump_severity: v[3],
+            subperiod_observation_frequency: v[4],
+        };
+        let r0 = evaluate_cariboni_schoutens_levy_napoleon_cliquet(&mk(base));
+        assert!(r0.diffusive_worst_return_deduction > 0.0);
+        assert!(r0.levy_jump_worst_return_deduction > 0.0);
+        assert!(r0.napoleon_cliquet_price_per_100 > 0.0 && r0.napoleon_cliquet_price_per_100 < 8.5);
+        assert!(r0.gaussian_model_overpricing_bias > 0.0);
+
+        // Higher downward jump severity lowers the Napoleon cliquet value and widens Gaussian overpricing bias
+        let mut hi_j = base;
+        hi_j[3] += 0.015;
+        let r_hi = evaluate_cariboni_schoutens_levy_napoleon_cliquet(&mk(hi_j));
+        assert!(r_hi.napoleon_cliquet_price_per_100 < r0.napoleon_cliquet_price_per_100);
+        assert!(r_hi.gaussian_model_overpricing_bias > r0.gaussian_model_overpricing_bias);
+
+        let d_cfg = CariboniSchoutensLevyNapoleonSpec {
+            guaranteed_napoleon_base_coupon: Dual::<5>::variable(base[0], 0),
+            diffusive_volatility_sigma: Dual::<5>::variable(base[1], 1),
+            downward_jump_intensity: Dual::<5>::variable(base[2], 2),
+            mean_downward_jump_severity: Dual::<5>::variable(base[3], 3),
+            subperiod_observation_frequency: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_cariboni_schoutens_levy_napoleon_cliquet(&d_cfg)
+            .napoleon_cliquet_price_per_100;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_cariboni_schoutens_levy_napoleon_cliquet(&mk(vp))
+                .napoleon_cliquet_price_per_100;
+            let fm = evaluate_cariboni_schoutens_levy_napoleon_cliquet(&mk(vm))
+                .napoleon_cliquet_price_per_100;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}
