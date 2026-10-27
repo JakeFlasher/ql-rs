@@ -6202,9 +6202,14 @@ pub fn evaluate_bansal_zhou_regime_switching_term_structure<S: Real>(
     let b_tau = (S::one() - (-kap * tau).exp()) / (kap * tau);
 
     let r_q = (S::one() - pi_q) * x1 + pi_q * x2;
-    let long_run_q = r_q + S::from_f64(0.25) * lam_reg * (x2 - x1).abs();
+    let pi_bar_q =
+        (S::from_f64(0.5) * (S::one() + lam_reg)) / (S::one() + S::from_f64(0.5) * lam_reg);
+    let r_bar_p = S::from_f64(0.5) * (x1 + x2);
+    let regime_gap = ((x2 - x1) * (x2 - x1) + S::from_f64(1e-8)).sqrt();
+    let long_run_q =
+        (S::one() - pi_bar_q) * x1 + pi_bar_q * x2 + S::from_f64(0.25) * lam_reg * regime_gap;
     let y_tau = b_tau * r_q + (S::one() - b_tau) * long_run_q;
-    let y_p = b_tau * r_t + (S::one() - b_tau) * (S::from_f64(0.5) * (x1 + x2));
+    let y_p = b_tau * r_t + (S::one() - b_tau) * r_bar_p;
     let tp_bps = S::from_f64(10_000.0) * (y_tau - y_p);
 
     BansalZhouRegimeTermStructureMetrics {
@@ -6233,6 +6238,7 @@ mod bansal_zhou_regime_term_structure_tests {
         };
         let base = evaluate_bansal_zhou_regime_switching_term_structure(&mk(x0));
         assert!(base.risk_neutral_stress_probability > x0[2]);
+        assert!(base.regime_shift_term_premium_bps > 0.0);
         assert!(base.regime_switching_bond_yield > base.composite_short_rate);
 
         let mut hi_lam = x0;

@@ -6971,7 +6971,7 @@ pub struct HubermanKandelSpanningSpec<S: Real> {
 /// Output metrics for [`evaluate_huberman_kandel_mean_variance_spanning_test`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HubermanKandelSpanningMetrics<S: Real> {
-    /// Tangency portfolio squared-Sharpe expansion $\Delta \theta^2 = \hat{\alpha}^2 / \hat{\sigma}_\varepsilon^2$.
+    /// Tangency portfolio squared-Sharpe expansion $\Delta \theta^2 = \hat{\alpha}^2 / (\hat{\sigma}_\varepsilon^2 (1 + \hat{\theta}_K^2))$.
     pub tangency_sharpe_expansion: S,
     /// Global minimum-variance frontier shift $(\sum \hat{\beta}_k - 1)^2 / \hat{\sigma}_\varepsilon^2$.
     pub gmv_frontier_shift_metric: S,

@@ -6603,11 +6603,10 @@ pub fn evaluate_crosby_davis_ratio_generalized_variance_swap<S: Real>(
     let drift_p = S::from_f64(0.5)
         * p
         * ((p - S::one()) * v1 - S::from_f64(2.0) * p * rho * sig1 * sig2 + (p + S::one()) * v2);
-    let weight_factor = ((drift_p * t).exp() - S::one()) / (drift_p * t + S::from_f64(1e-8));
-    let k_var = v_ratio
-        * (S::one()
-            + S::from_f64(0.5) * drift_p * t
-            + S::from_f64(0.05) * (weight_factor - S::one()));
+    let x = drift_p * t;
+    let weight_excess =
+        x * (S::from_f64(0.5) + x * (S::from_f64(1.0 / 6.0) + S::from_f64(1.0 / 24.0) * x));
+    let k_var = v_ratio * (S::one() + S::from_f64(0.55) * weight_excess);
     let conv_adj = k_var - v_ratio;
     let k_vol_pct = S::from_f64(100.0) * k_var.max_val(S::from_f64(1e-5)).sqrt();
 
