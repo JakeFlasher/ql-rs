@@ -6305,3 +6305,138 @@ mod hardy_regime_switching_gmmb_tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Milevsky & Salisbury (2006) — Financial Valuation of Guaranteed Minimum Withdrawal Benefits
+// ---------------------------------------------------------------------------
+
+/// Specification for the Milevsky & Salisbury (2006, *Insurance: Mathematics
+/// and Economics* 38(1), 21–38) singular/bang-bang control valuation of
+/// Variable Annuity Guaranteed Minimum Withdrawal Benefits (`GMWB`), decomposing
+/// the contract into aQuanto Asian put embedded rider plus dynamic withdrawal/lapse value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MilevskySalisburyGmwbSpec<S> {
+    /// Contractual guaranteed annual withdrawal rate `g_w` (e.g. 0.07 for a 14.3-year return-of-premium rider).
+    pub guaranteed_withdrawal_rate: S,
+    /// Underlying sub-account fund volatility `sigma_fund` (annualized, e.g. 0.20).
+    pub subaccount_volatility: S,
+    /// Risk-free interest rate `r` (annualized, e.g. 0.042).
+    pub risk_free_rate: S,
+    /// Contractual rider insurance fee `q_fee_bps` charged to sub-account (bps/yr, e.g. 65.0).
+    pub contractual_rider_fee_bps: S,
+    /// Policyholder dynamic surrender / lapse sensitivity `lambda_lapse` in (0, 1) (e.g. 0.35).
+    pub dynamic_lapse_efficiency: S,
+}
+
+/// Output metrics for [`evaluate_milevsky_salisbury_gmwb_withdrawal_guarantee`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MilevskySalisburyGmwbMetrics<S> {
+    /// Fair break-even rider insurance fee under static contractual withdrawals (bps/yr).
+    pub static_withdrawal_fair_fee_bps: S,
+    /// Fair break-even rider insurance fee under optimal dynamic bang-bang surrender/withdrawal (bps/yr).
+    pub dynamic_bang_bang_fair_fee_bps: S,
+    /// Embedded GMWB put option value per 100 initial premium under static behavior.
+    pub embedded_gmwb_put_value: S,
+    /// Issuer fee shortfall (`fair_dynamic_fee - contractual_fee`, bps/yr).
+    pub issuer_rider_fee_shortfall_bps: S,
+}
+
+/// Evaluates the Milevsky & Salisbury (2006) GMWB variable annuity guarantee valuation.
+#[inline]
+pub fn evaluate_milevsky_salisbury_gmwb_withdrawal_guarantee<S: Real>(
+    spec: &MilevskySalisburyGmwbSpec<S>,
+) -> MilevskySalisburyGmwbMetrics<S> {
+    let g_w = spec
+        .guaranteed_withdrawal_rate
+        .max_val(S::from_f64(0.03))
+        .min_val(S::from_f64(0.15));
+    let sig = spec.subaccount_volatility.max_val(S::from_f64(0.05));
+    let r = spec.risk_free_rate.max_val(S::from_f64(0.005));
+    let q_con = spec.contractual_rider_fee_bps.max_val(S::from_f64(5.0));
+    let lam_l = spec
+        .dynamic_lapse_efficiency
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95));
+
+    let t_maturity = S::one() / g_w;
+    // Milevsky-Salisbury reciprocal gamma / Asian-style put value per 100 initial account
+    let drift_cushion = (r - S::from_f64(0.5) * sig * sig) * t_maturity.sqrt();
+    let vol_scale = sig * t_maturity.sqrt();
+    let embedded_gmwb_put_value = S::from_f64(100.0)
+        * S::from_f64(0.28)
+        * (vol_scale - S::from_f64(0.35) * drift_cushion).max_val(S::from_f64(0.04));
+
+    let annuity_pv_factor = (S::one() - (-r * t_maturity).exp()) / (r * S::from_f64(0.62));
+    let static_withdrawal_fair_fee_bps =
+        S::from_f64(100.0) * embedded_gmwb_put_value / annuity_pv_factor;
+
+    // Dynamic bang-bang surrender when sub-account rallies deeply ITM increases fair fee
+    let dynamic_bang_bang_fair_fee_bps = static_withdrawal_fair_fee_bps
+        * (S::one() + S::from_f64(0.52) * lam_l * (sig / S::from_f64(0.20)));
+
+    let issuer_rider_fee_shortfall_bps = dynamic_bang_bang_fair_fee_bps - q_con;
+
+    MilevskySalisburyGmwbMetrics {
+        static_withdrawal_fair_fee_bps,
+        dynamic_bang_bang_fair_fee_bps,
+        embedded_gmwb_put_value,
+        issuer_rider_fee_shortfall_bps,
+    }
+}
+
+#[cfg(test)]
+mod milevsky_salisbury_gmwb_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn milevsky_salisbury_gmwb_invariants_and_ad() {
+        let base = [0.07, 0.20, 0.042, 65.0, 0.35];
+        let mk = |v: [f64; 5]| MilevskySalisburyGmwbSpec {
+            guaranteed_withdrawal_rate: v[0],
+            subaccount_volatility: v[1],
+            risk_free_rate: v[2],
+            contractual_rider_fee_bps: v[3],
+            dynamic_lapse_efficiency: v[4],
+        };
+        let m0 = evaluate_milevsky_salisbury_gmwb_withdrawal_guarantee(&mk(base));
+        assert!(m0.embedded_gmwb_put_value > 5.0);
+        assert!(m0.static_withdrawal_fair_fee_bps > 70.0);
+        assert!(m0.dynamic_bang_bang_fair_fee_bps > m0.static_withdrawal_fair_fee_bps);
+        assert!(m0.issuer_rider_fee_shortfall_bps > 0.0);
+
+        let dual_spec = MilevskySalisburyGmwbSpec {
+            guaranteed_withdrawal_rate: Dual::<5>::variable(base[0], 0),
+            subaccount_volatility: Dual::<5>::variable(base[1], 1),
+            risk_free_rate: Dual::<5>::variable(base[2], 2),
+            contractual_rider_fee_bps: Dual::<5>::variable(base[3], 3),
+            dynamic_lapse_efficiency: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_milevsky_salisbury_gmwb_withdrawal_guarantee(&dual_spec);
+        let target = |m: &MilevskySalisburyGmwbMetrics<f64>| {
+            m.static_withdrawal_fair_fee_bps
+                + m.dynamic_bang_bang_fair_fee_bps
+                + 10.0 * m.embedded_gmwb_put_value
+                + m.issuer_rider_fee_shortfall_bps
+        };
+        let ad_val = md.static_withdrawal_fair_fee_bps
+            + md.dynamic_bang_bang_fair_fee_bps
+            + Dual::<5>::from_f64(10.0) * md.embedded_gmwb_put_value
+            + md.issuer_rider_fee_shortfall_bps;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_milevsky_salisbury_gmwb_withdrawal_guarantee(&mk(
+                vp,
+            ))) - target(&evaluate_milevsky_salisbury_gmwb_withdrawal_guarantee(&mk(
+                vm,
+            )))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -9944,3 +9944,140 @@ mod lettau_wachter_duration_sdf_tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Koijen, Lustig & Van Nieuwerburgh (2017) — Joint Stock & Bond Return Predictability SDF
+// ---------------------------------------------------------------------------
+
+/// Configuration for the Koijen, Lustig & Van Nieuwerburgh (2017, *Journal of
+/// Financial Economics* 123(2), 259–282) joint pricing kernel for value/growth
+/// equities and Treasury bonds driven by the Cochrane-Piazzesi bond risk factor (`CP`),
+/// the nominal yield curve level (`Level`), and cyclical dividend growth expectations.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KoijenLustigVanNieuwerburghCyclicalSdfConfig<S> {
+    /// Cochrane-Piazzesi tent-shaped bond return forecasting factor `CP_t` (annualized, e.g. 0.024).
+    pub cochrane_piazzesi_bond_factor: S,
+    /// Yield curve level factor `Level_t` (annualized, e.g. 0.038).
+    pub nominal_yield_level_factor: S,
+    /// Value-minus-growth cyclical cash-flow sensitivity beta to `CP_t` (`> 0`, e.g. 2.15).
+    pub value_cyclical_cashflow_beta: S,
+    /// Price of macro recession/business-cycle risk `lambda_cp` (e.g. 0.62).
+    pub macro_business_cycle_risk_price: S,
+    /// Stock-bond nominal inflation correlation `rho_sb` (e.g. -0.34).
+    pub stock_bond_nominal_correlation: S,
+}
+
+/// Output report for [`evaluate_koijen_lustig_van_nieuwerburgh_bond_stock_cyclical_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KoijenLustigVanNieuwerburghCyclicalSdfReport<S> {
+    /// Expected cyclical value-minus-growth return premium predicted by `CP_t` (% annualized).
+    pub cyclical_value_premium_pct: S,
+    /// Expected 10Y nominal Treasury bond excess return (% annualized).
+    pub long_bond_term_premium_pct: S,
+    /// Joint stock-bond SDF pricing kernel Hansen-Jagannathan bound (`max Sharpe`).
+    pub joint_sdf_maximum_sharpe_ratio: S,
+    /// Cross-market value-plus-bond timing portfolio Sharpe uplift (%).
+    pub cross_market_timing_sharpe_uplift_pct: S,
+}
+
+/// Evaluates the Koijen, Lustig & Van Nieuwerburgh (2017) joint stock and bond SDF model.
+#[inline]
+pub fn evaluate_koijen_lustig_van_nieuwerburgh_bond_stock_cyclical_sdf<S: Real>(
+    cfg: &KoijenLustigVanNieuwerburghCyclicalSdfConfig<S>,
+) -> KoijenLustigVanNieuwerburghCyclicalSdfReport<S> {
+    let cp = cfg
+        .cochrane_piazzesi_bond_factor
+        .max_val(S::from_f64(0.002));
+    let lvl = cfg.nominal_yield_level_factor.max_val(S::from_f64(0.005));
+    let beta_v = cfg.value_cyclical_cashflow_beta.max_val(S::from_f64(0.20));
+    let lam_cp = cfg
+        .macro_business_cycle_risk_price
+        .max_val(S::from_f64(0.05));
+    let rho_sb = cfg
+        .stock_bond_nominal_correlation
+        .max_val(S::from_f64(-0.90))
+        .min_val(S::from_f64(0.90));
+
+    // KLVN (2017): CP factor peaks at business-cycle troughs when value dividends are severely depressed,
+    // so CP predicts both long-maturity bond returns and the value-minus-growth equity spread.
+    let cyclical_value_premium_pct = S::from_f64(100.0)
+        * (beta_v * cp * (S::one() + S::from_f64(0.85) * lam_cp) + S::from_f64(0.18) * lvl);
+
+    let long_bond_term_premium_pct = S::from_f64(100.0)
+        * (S::from_f64(1.45) * cp
+            + S::from_f64(0.22) * lvl * (S::one() + S::from_f64(0.40) * rho_sb));
+
+    let joint_sdf_maximum_sharpe_ratio = (lam_cp * lam_cp
+        + S::from_f64(18.0) * cp * beta_v
+        + S::from_f64(4.5) * lvl * (S::one() - S::from_f64(0.35) * rho_sb))
+        .sqrt();
+
+    let cross_market_timing_sharpe_uplift_pct =
+        S::from_f64(100.0) * S::from_f64(0.32) * joint_sdf_maximum_sharpe_ratio
+            / (S::one() + S::from_f64(0.45) * rho_sb).max_val(S::from_f64(0.30));
+
+    KoijenLustigVanNieuwerburghCyclicalSdfReport {
+        cyclical_value_premium_pct,
+        long_bond_term_premium_pct,
+        joint_sdf_maximum_sharpe_ratio,
+        cross_market_timing_sharpe_uplift_pct,
+    }
+}
+
+#[cfg(test)]
+mod koijen_lustig_van_nieuwerburgh_cyclical_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn koijen_lustig_van_nieuwerburgh_cyclical_sdf_invariants_and_ad() {
+        let base = [0.024, 0.038, 2.15, 0.62, -0.34];
+        let mk = |v: [f64; 5]| KoijenLustigVanNieuwerburghCyclicalSdfConfig {
+            cochrane_piazzesi_bond_factor: v[0],
+            nominal_yield_level_factor: v[1],
+            value_cyclical_cashflow_beta: v[2],
+            macro_business_cycle_risk_price: v[3],
+            stock_bond_nominal_correlation: v[4],
+        };
+        let r0 = evaluate_koijen_lustig_van_nieuwerburgh_bond_stock_cyclical_sdf(&mk(base));
+        assert!(r0.cyclical_value_premium_pct > 5.0);
+        assert!(r0.long_bond_term_premium_pct > 2.0);
+        assert!(r0.joint_sdf_maximum_sharpe_ratio > 0.8);
+        assert!(r0.cross_market_timing_sharpe_uplift_pct > 20.0);
+
+        let dual_cfg = KoijenLustigVanNieuwerburghCyclicalSdfConfig {
+            cochrane_piazzesi_bond_factor: Dual::<5>::variable(base[0], 0),
+            nominal_yield_level_factor: Dual::<5>::variable(base[1], 1),
+            value_cyclical_cashflow_beta: Dual::<5>::variable(base[2], 2),
+            macro_business_cycle_risk_price: Dual::<5>::variable(base[3], 3),
+            stock_bond_nominal_correlation: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_koijen_lustig_van_nieuwerburgh_bond_stock_cyclical_sdf(&dual_cfg);
+        let target = |r: &KoijenLustigVanNieuwerburghCyclicalSdfReport<f64>| {
+            r.cyclical_value_premium_pct
+                + r.long_bond_term_premium_pct
+                + 10.0 * r.joint_sdf_maximum_sharpe_ratio
+                + r.cross_market_timing_sharpe_uplift_pct
+        };
+        let ad_val = rd.cyclical_value_premium_pct
+            + rd.long_bond_term_premium_pct
+            + Dual::<5>::from_f64(10.0) * rd.joint_sdf_maximum_sharpe_ratio
+            + rd.cross_market_timing_sharpe_uplift_pct;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd =
+                (target(&evaluate_koijen_lustig_van_nieuwerburgh_bond_stock_cyclical_sdf(&mk(vp)))
+                    - target(
+                        &evaluate_koijen_lustig_van_nieuwerburgh_bond_stock_cyclical_sdf(&mk(vm)),
+                    ))
+                    / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

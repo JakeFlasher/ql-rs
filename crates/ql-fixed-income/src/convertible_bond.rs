@@ -3633,3 +3633,137 @@ mod lewis_convertible_forcing_call_tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Chakraborty & Yilmaz (2011) — Adverse Selection & Convertible Bond Late Call
+// ---------------------------------------------------------------------------
+
+/// Specification for the Chakraborty & Yilmaz (2011, *Journal of Financial
+/// Economics* 100(1), 125–143) model of convertible bond design under two-sided
+/// asymmetric information and financial distress costs, explaining why callable
+/// convertibles include call-protection periods and why firms delay calling
+/// deep in-the-money convertibles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChakrabortyYilmazConvertibleSpec<S> {
+    /// Conversion value of the bond `V_conv = N_conv * S_0` per 100 par (e.g. 124.0).
+    pub conversion_equity_value: S,
+    /// Contractual call price `K_call` per 100 par (e.g. 104.0).
+    pub contractual_call_price: S,
+    /// Private information asymmetry dispersion between good and bad firms `sigma_info` (e.g. 0.28).
+    pub information_asymmetry_dispersion: S,
+    /// Expected bankruptcy / financial distress deadweight cost `c_distress` per 100 par (e.g. 18.0).
+    pub financial_distress_cost: S,
+    /// Remaining call-protection period `T_prot` (years, e.g. 1.5).
+    pub call_protection_horizon_years: S,
+}
+
+/// Output metrics for [`evaluate_chakraborty_yilmaz_adverse_selection_convertible`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChakrabortyYilmazConvertibleMetrics<S> {
+    /// Optimal endogenous call-policy premium over call price before forcing conversion (%).
+    pub optimal_call_delay_cushion_pct: S,
+    /// Adverse-selection lemon discount avoided by issuing callable convertible vs equity (per 100 par).
+    pub avoided_equity_lemon_discount: S,
+    /// Expected distress-cost reduction from path-dependent conversion (per 100 par).
+    pub expected_distress_cost_saving: S,
+    /// Separating equilibrium convertible bond value (per 100 par).
+    pub equilibrium_convertible_value: S,
+}
+
+/// Evaluates the Chakraborty & Yilmaz (2011) adverse-selection convertible bond model.
+#[inline]
+pub fn evaluate_chakraborty_yilmaz_adverse_selection_convertible<S: Real>(
+    spec: &ChakrabortyYilmazConvertibleSpec<S>,
+) -> ChakrabortyYilmazConvertibleMetrics<S> {
+    let v_conv = spec.conversion_equity_value.max_val(S::from_f64(60.0));
+    let k_call = spec.contractual_call_price.max_val(S::from_f64(90.0));
+    let sig_i = spec
+        .information_asymmetry_dispersion
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.85));
+    let c_dis = spec.financial_distress_cost.max_val(S::from_f64(1.0));
+    let t_prot = spec
+        .call_protection_horizon_years
+        .max_val(S::from_f64(0.10));
+
+    // Good types delay calling above K_call to avoid pooling with overvalued firms
+    let optimal_call_delay_cushion_pct = S::from_f64(100.0)
+        * (S::from_f64(0.45) * sig_i * t_prot.sqrt() + S::from_f64(0.0035) * c_dis);
+
+    let avoided_equity_lemon_discount =
+        v_conv * sig_i * S::from_f64(0.32) / (S::one() + S::from_f64(0.40) * t_prot);
+    let expected_distress_cost_saving =
+        c_dis * (v_conv / (v_conv + k_call)) * (S::one() - (-S::from_f64(0.65) * t_prot).exp());
+
+    let itm_excess = v_conv - k_call;
+    let smooth_itm =
+        S::from_f64(0.5) * (itm_excess + (itm_excess * itm_excess + S::from_f64(16.0)).sqrt());
+    let equilibrium_convertible_value = k_call
+        + smooth_itm
+        + S::from_f64(0.35) * avoided_equity_lemon_discount
+        + S::from_f64(0.25) * expected_distress_cost_saving;
+
+    ChakrabortyYilmazConvertibleMetrics {
+        optimal_call_delay_cushion_pct,
+        avoided_equity_lemon_discount,
+        expected_distress_cost_saving,
+        equilibrium_convertible_value,
+    }
+}
+
+#[cfg(test)]
+mod chakraborty_yilmaz_convertible_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn chakraborty_yilmaz_convertible_invariants_and_ad() {
+        let base = [124.0, 104.0, 0.28, 18.0, 1.5];
+        let mk = |v: [f64; 5]| ChakrabortyYilmazConvertibleSpec {
+            conversion_equity_value: v[0],
+            contractual_call_price: v[1],
+            information_asymmetry_dispersion: v[2],
+            financial_distress_cost: v[3],
+            call_protection_horizon_years: v[4],
+        };
+        let m0 = evaluate_chakraborty_yilmaz_adverse_selection_convertible(&mk(base));
+        assert!(m0.optimal_call_delay_cushion_pct > 15.0);
+        assert!(m0.avoided_equity_lemon_discount > 5.0);
+        assert!(m0.expected_distress_cost_saving > 4.0);
+        assert!(m0.equilibrium_convertible_value > base[0]);
+
+        let dual_spec = ChakrabortyYilmazConvertibleSpec {
+            conversion_equity_value: Dual::<5>::variable(base[0], 0),
+            contractual_call_price: Dual::<5>::variable(base[1], 1),
+            information_asymmetry_dispersion: Dual::<5>::variable(base[2], 2),
+            financial_distress_cost: Dual::<5>::variable(base[3], 3),
+            call_protection_horizon_years: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_chakraborty_yilmaz_adverse_selection_convertible(&dual_spec);
+        let target = |m: &ChakrabortyYilmazConvertibleMetrics<f64>| {
+            m.optimal_call_delay_cushion_pct
+                + m.avoided_equity_lemon_discount
+                + m.expected_distress_cost_saving
+                + m.equilibrium_convertible_value
+        };
+        let ad_val = md.optimal_call_delay_cushion_pct
+            + md.avoided_equity_lemon_discount
+            + md.expected_distress_cost_saving
+            + md.equilibrium_convertible_value;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_chakraborty_yilmaz_adverse_selection_convertible(
+                &mk(vp),
+            )) - target(&evaluate_chakraborty_yilmaz_adverse_selection_convertible(
+                &mk(vm),
+            ))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

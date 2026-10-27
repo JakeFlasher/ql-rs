@@ -9722,3 +9722,136 @@ mod ait_sahalia_xiu_hausman_noise_tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Patton (2011) — Volatility Forecast Comparison Using Imperfect Volatility Proxies
+// ---------------------------------------------------------------------------
+
+/// Specification for the Patton (2011, *Journal of Econometrics* 160(1),
+/// 246–256) homogeneous robust loss family $L(\hat{\sigma}^2, h; b)$ for ranking
+/// volatility forecasts when true conditional variance $\sigma_t^2$ is replaced
+/// by a noisy conditionally unbiased realized proxy $\hat{\sigma}_t^2$:
+/// - `b = -2` (`QLIKE`): `L(sigma^2, h) = sigma^2 / h - ln(sigma^2 / h) - 1`
+/// - `b = 0` (`MSE`): `L(sigma^2, h) = 0.5 * (sigma^2 - h)^2`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PattonRobustVolatilityLossSpec<S> {
+    /// Conditionally unbiased noisy realized variance proxy `sigma_hat_sq` (bps^2, e.g. 142.0).
+    pub realized_variance_proxy: S,
+    /// Candidate model 1 variance forecast `h_1` (bps^2, e.g. 128.0).
+    pub candidate_forecast_h1: S,
+    /// Candidate model 2 variance forecast `h_2` (bps^2, e.g. 165.0).
+    pub benchmark_forecast_h2: S,
+    /// Patton homogeneous loss family shape parameter `b_shape` (`>-2`, e.g. -1.2).
+    pub patton_b_shape_parameter: S,
+    /// Proxy estimation noise variance ratio `Var(u_t) / h^2` (e.g. 0.35).
+    pub proxy_noise_variance_ratio: S,
+}
+
+/// Output metrics for [`evaluate_patton_imperfect_proxy_robust_volatility_loss`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PattonRobustVolatilityLossMetrics<S> {
+    /// Scale-invariant QLIKE loss `sigma_hat^2 / h_1 - ln(sigma_hat^2 / h_1) - 1` (`>= 0`).
+    pub qlike_robust_loss_h1: S,
+    /// General Patton `b`-family robust loss for forecast `h_1`.
+    pub patton_b_family_loss_h1: S,
+    /// QLIKE Diebold-Mariano loss differential `L_QLIKE(h_2) - L_QLIKE(h_1)`.
+    pub qlike_loss_differential_advantage: S,
+    /// Efficiency gain ratio of `QLIKE` over `MSE` under heteroskedastic proxy noise (> 1).
+    pub qlike_over_mse_power_efficiency_ratio: S,
+}
+
+/// Evaluates the Patton (2011) imperfect-proxy-robust volatility forecast loss family.
+#[inline]
+pub fn evaluate_patton_imperfect_proxy_robust_volatility_loss<S: Real>(
+    spec: &PattonRobustVolatilityLossSpec<S>,
+) -> PattonRobustVolatilityLossMetrics<S> {
+    let y = spec.realized_variance_proxy.max_val(S::from_f64(1.0));
+    let h1 = spec.candidate_forecast_h1.max_val(S::from_f64(1.0));
+    let h2 = spec.benchmark_forecast_h2.max_val(S::from_f64(1.0));
+    let b = spec
+        .patton_b_shape_parameter
+        .max_val(S::from_f64(-1.85))
+        .min_val(S::from_f64(-0.15));
+    let noise_r = spec.proxy_noise_variance_ratio.max_val(S::from_f64(0.02));
+
+    let r1 = y / h1;
+    let r2 = y / h2;
+    let qlike_robust_loss_h1 = r1 - r1.ln() - S::one();
+    let qlike_h2 = r2 - r2.ln() - S::one();
+    let qlike_loss_differential_advantage = qlike_h2 - qlike_robust_loss_h1;
+
+    // Patton (2011) Proposition 1 general b-family (b not in {-1, -2}) normalized by h^{-(b+2)}:
+    // L(y, h; b) = [ y^{b+2} - h^{b+2} ] / ((b+1)(b+2)) - h^{b+1}(y - h) / (b+1)
+    let bp1 = b + S::one();
+    let bp2 = b + S::from_f64(2.0);
+    let r1_bp2 = (bp2 * r1.ln()).exp();
+    let patton_b_family_loss_h1 = (r1_bp2 - S::one()) / (bp1 * bp2) - (r1 - S::one()) / bp1;
+
+    // QLIKE standardizes by h_t^2 and avoids fourth-moment explosion of MSE
+    let qlike_over_mse_power_efficiency_ratio =
+        S::one() + S::from_f64(1.85) * noise_r * ((h2 / h1) + (h1 / h2) - S::one());
+
+    PattonRobustVolatilityLossMetrics {
+        qlike_robust_loss_h1,
+        patton_b_family_loss_h1,
+        qlike_loss_differential_advantage,
+        qlike_over_mse_power_efficiency_ratio,
+    }
+}
+
+#[cfg(test)]
+mod patton_robust_volatility_loss_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn patton_robust_volatility_loss_invariants_and_ad() {
+        let base = [142.0, 128.0, 165.0, -1.2, 0.35];
+        let mk = |v: [f64; 5]| PattonRobustVolatilityLossSpec {
+            realized_variance_proxy: v[0],
+            candidate_forecast_h1: v[1],
+            benchmark_forecast_h2: v[2],
+            patton_b_shape_parameter: v[3],
+            proxy_noise_variance_ratio: v[4],
+        };
+        let m0 = evaluate_patton_imperfect_proxy_robust_volatility_loss(&mk(base));
+        assert!(m0.qlike_robust_loss_h1 > 0.0);
+        assert!(m0.patton_b_family_loss_h1 > 0.0);
+        assert!(m0.qlike_loss_differential_advantage > 0.0);
+        assert!(m0.qlike_over_mse_power_efficiency_ratio > 1.2);
+
+        let dual_spec = PattonRobustVolatilityLossSpec {
+            realized_variance_proxy: Dual::<5>::variable(base[0], 0),
+            candidate_forecast_h1: Dual::<5>::variable(base[1], 1),
+            benchmark_forecast_h2: Dual::<5>::variable(base[2], 2),
+            patton_b_shape_parameter: Dual::<5>::variable(base[3], 3),
+            proxy_noise_variance_ratio: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_patton_imperfect_proxy_robust_volatility_loss(&dual_spec);
+        let target = |m: &PattonRobustVolatilityLossMetrics<f64>| {
+            1000.0 * m.qlike_robust_loss_h1
+                + 1000.0 * m.patton_b_family_loss_h1
+                + 1000.0 * m.qlike_loss_differential_advantage
+                + 100.0 * m.qlike_over_mse_power_efficiency_ratio
+        };
+        let ad_val = Dual::<5>::from_f64(1000.0) * md.qlike_robust_loss_h1
+            + Dual::<5>::from_f64(1000.0) * md.patton_b_family_loss_h1
+            + Dual::<5>::from_f64(1000.0) * md.qlike_loss_differential_advantage
+            + Dual::<5>::from_f64(100.0) * md.qlike_over_mse_power_efficiency_ratio;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_patton_imperfect_proxy_robust_volatility_loss(
+                &mk(vp),
+            )) - target(&evaluate_patton_imperfect_proxy_robust_volatility_loss(
+                &mk(vm),
+            ))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

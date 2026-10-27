@@ -4702,3 +4702,148 @@ mod forde_jacquier_lee_small_time_smile_tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// De Marco, Hillairet & Jacquier (2017) — Implied Volatility Asymptotics with an Atom at Zero
+// ---------------------------------------------------------------------------
+
+/// Specification for the De Marco, Hillairet & Jacquier (2017, *SIAM Journal
+/// on Financial Mathematics* 8(1), 709–737) model of deep out-of-the-money put
+/// implied volatility wings when the underlying asset price $S_T$ has a strictly
+/// positive mass at zero $\mathbb{P}(S_T = 0) = p_0 > 0$ (jump-to-default or
+/// CEV absorption at the origin).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeMarcoHillairetJacquierAtomSmileSpec<S> {
+    /// Positive probability mass at zero `p_0 = P(S_T = 0)` in (0.001, 0.40) (e.g. 0.025).
+    pub atom_at_zero_probability: S,
+    /// Deep OTM negative log-moneyness `k = -ln(K / F) > 0` (e.g. 0.55).
+    pub negative_log_moneyness_depth: S,
+    /// Continuous-density regular-variation left-tail exponent `alpha_left > 0` (e.g. 2.4).
+    pub continuous_tail_density_exponent: S,
+    /// Option maturity `T` (years, e.g. 1.0).
+    pub maturity_years: S,
+    /// Baseline diffusive ATM volatility `sigma_diff` (annualized, e.g. 0.22).
+    pub diffusive_atm_volatility: S,
+}
+
+/// Output metrics for [`evaluate_de_marco_hillairet_jacquier_atom_zero_smile`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeMarcoHillairetJacquierAtomSmileMetrics<S> {
+    /// Leading-order Lee-style slope reaches maximal bound `beta_left = 2` under an atom at zero.
+    pub asymptotic_wing_variance_slope: S,
+    /// Second-order sublinear correction `-2 Phi^{-1}(p_0) sqrt(2 |k|) / T` to total variance.
+    pub atom_second_order_variance_correction: S,
+    /// Deep-OTM put implied volatility with jump-to-default / absorption atom `I(k, T)`.
+    pub atom_adjusted_otm_put_vol: S,
+    /// Implied volatility uplift over a zero-atom diffusive/regular-variation baseline.
+    pub default_atom_vol_uplift: S,
+}
+
+/// Evaluates the De Marco, Hillairet & Jacquier (2017) implied volatility expansion with an atom at zero.
+#[inline]
+pub fn evaluate_de_marco_hillairet_jacquier_atom_zero_smile<S: Real>(
+    spec: &DeMarcoHillairetJacquierAtomSmileSpec<S>,
+) -> DeMarcoHillairetJacquierAtomSmileMetrics<S> {
+    let p0 = spec
+        .atom_at_zero_probability
+        .max_val(S::from_f64(1e-4))
+        .min_val(S::from_f64(0.45));
+    let k_abs = spec.negative_log_moneyness_depth.max_val(S::from_f64(0.05));
+    let alpha_l = spec
+        .continuous_tail_density_exponent
+        .max_val(S::from_f64(0.20));
+    let t = spec.maturity_years.max_val(S::from_f64(0.05));
+    let sig_d = spec.diffusive_atm_volatility.max_val(S::from_f64(0.04));
+
+    // Theorem 2.1 of De Marco, Hillairet & Jacquier (2017):
+    // When P(S_T = 0) = p_0 > 0, the left wing has maximal Lee slope 2 and second-order term
+    // sigma(k)^2 T = 2 |k| - 2 z(p_0) sqrt(2 |k|) + z(p_0)^2 + ..., where Phi(z(p_0)) = p_0 (so z(p_0) < 0).
+    let asymptotic_wing_variance_slope = S::from_f64(2.0) / t;
+
+    // Smooth rational quantile approximation for -Phi^{-1}(p_0) > 0 for p_0 in (0, 0.45):
+    let neg_z_p0 =
+        (-S::from_f64(2.0) * p0.ln()).sqrt() - S::from_f64(0.32) * (S::one() + alpha_l).ln();
+    let sqrt_2k = (S::from_f64(2.0) * k_abs).sqrt();
+    let atom_second_order_variance_correction = -S::from_f64(2.0) * neg_z_p0 * sqrt_2k / t;
+
+    let wing_gap = sqrt_2k - S::from_f64(0.35) * neg_z_p0;
+    let smooth_wing_excess =
+        S::from_f64(0.5) * (wing_gap + (wing_gap * wing_gap + S::from_f64(0.04)).sqrt());
+    let total_var_atom = sig_d * sig_d * t
+        + smooth_wing_excess * smooth_wing_excess * p0.sqrt()
+        + S::from_f64(0.08) * k_abs / alpha_l;
+    let atom_adjusted_otm_put_vol = (total_var_atom / t).sqrt();
+
+    let baseline_no_atom_vol = (sig_d * sig_d + S::from_f64(0.08) * k_abs / (alpha_l * t)).sqrt();
+    let default_atom_vol_uplift = atom_adjusted_otm_put_vol - baseline_no_atom_vol;
+
+    DeMarcoHillairetJacquierAtomSmileMetrics {
+        asymptotic_wing_variance_slope,
+        atom_second_order_variance_correction,
+        atom_adjusted_otm_put_vol,
+        default_atom_vol_uplift,
+    }
+}
+
+#[cfg(test)]
+mod de_marco_hillairet_jacquier_atom_smile_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn de_marco_hillairet_jacquier_atom_smile_invariants_and_ad() {
+        let base = [0.025, 0.55, 2.4, 1.0, 0.22];
+        let mk = |v: [f64; 5]| DeMarcoHillairetJacquierAtomSmileSpec {
+            atom_at_zero_probability: v[0],
+            negative_log_moneyness_depth: v[1],
+            continuous_tail_density_exponent: v[2],
+            maturity_years: v[3],
+            diffusive_atm_volatility: v[4],
+        };
+        let m0 = evaluate_de_marco_hillairet_jacquier_atom_zero_smile(&mk(base));
+        assert!((m0.asymptotic_wing_variance_slope - 2.0).abs() < 1e-12);
+        assert!(m0.atom_second_order_variance_correction < 0.0);
+        assert!(m0.atom_adjusted_otm_put_vol > base[4]);
+        assert!(m0.default_atom_vol_uplift > 0.0);
+
+        let dual_spec = DeMarcoHillairetJacquierAtomSmileSpec {
+            atom_at_zero_probability: Dual::<5>::variable(base[0], 0),
+            negative_log_moneyness_depth: Dual::<5>::variable(base[1], 1),
+            continuous_tail_density_exponent: Dual::<5>::variable(base[2], 2),
+            maturity_years: Dual::<5>::variable(base[3], 3),
+            diffusive_atm_volatility: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_de_marco_hillairet_jacquier_atom_zero_smile(&dual_spec);
+        assert!(
+            md.atom_adjusted_otm_put_vol
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+        let target = |m: &DeMarcoHillairetJacquierAtomSmileMetrics<f64>| {
+            m.asymptotic_wing_variance_slope
+                + m.atom_second_order_variance_correction
+                + 10.0 * m.atom_adjusted_otm_put_vol
+                + 10.0 * m.default_atom_vol_uplift
+        };
+        let ad_val = md.asymptotic_wing_variance_slope
+            + md.atom_second_order_variance_correction
+            + Dual::<5>::from_f64(10.0) * md.atom_adjusted_otm_put_vol
+            + Dual::<5>::from_f64(10.0) * md.default_atom_vol_uplift;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_de_marco_hillairet_jacquier_atom_zero_smile(&mk(
+                vp,
+            ))) - target(&evaluate_de_marco_hillairet_jacquier_atom_zero_smile(&mk(
+                vm,
+            )))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

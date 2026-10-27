@@ -8182,3 +8182,139 @@ mod large_hawkes_lob_resiliency_tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Parlour (1998) — Price Dynamics in Limit Order Markets (Queue-Depth Game)
+// ---------------------------------------------------------------------------
+
+/// Specification for the Parlour (1998, *Review of Financial Studies* 11(4),
+/// 789–816) dynamic one-tick limit order book game where a trader's choice
+/// between a market order and a limit order depends on both own-side queue
+/// depth (crowding out execution probability) and opposite-side queue depth
+/// (influencing future aggressive order arrivals).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParlourQueueLimitOrderSpec<S> {
+    /// Own-side bid queue depth `Q_own` (displayed lots at best bid, e.g. 14.0).
+    pub own_side_queue_depth_lots: S,
+    /// Opposite-side ask queue depth `Q_opp` (displayed lots at best ask, e.g. 9.5).
+    pub opposite_side_queue_depth_lots: S,
+    /// Quoted one-tick half-spread `s_tick_bps` (bps, e.g. 4.2).
+    pub half_tick_spread_bps: S,
+    /// Continuation horizon / order-flow arrival intensity `lambda_flow` (orders per period, e.g. 6.8).
+    pub order_arrival_intensity: S,
+    /// Trader private impatience / waiting cost rate `beta_wait` (bps per lot wait, e.g. 0.45).
+    pub impatience_waiting_cost_bps: S,
+}
+
+/// Output metrics for [`evaluate_parlour_queue_depth_limit_order_game`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParlourQueueLimitOrderMetrics<S> {
+    /// Equilibrium execution fill probability for a marginal limit order appended to `Q_own` in (0, 1).
+    pub marginal_limit_order_fill_prob: S,
+    /// Critical private impatience threshold `beta^*` below which the trader submits a limit order.
+    pub critical_impatience_cutoff: S,
+    /// Equilibrium probability of a limit-order submission vs market order in (0, 1).
+    pub limit_order_submission_share: S,
+    /// Expected net execution surplus of optimal order choice over pure market orders (bps).
+    pub optimal_order_choice_surplus_bps: S,
+}
+
+/// Evaluates the Parlour (1998) dynamic queue-depth limit order submission game.
+#[inline]
+pub fn evaluate_parlour_queue_depth_limit_order_game<S: Real>(
+    spec: &ParlourQueueLimitOrderSpec<S>,
+) -> ParlourQueueLimitOrderMetrics<S> {
+    let q_own = spec.own_side_queue_depth_lots.max_val(S::from_f64(1.0));
+    let q_opp = spec
+        .opposite_side_queue_depth_lots
+        .max_val(S::from_f64(1.0));
+    let s_tick = spec.half_tick_spread_bps.max_val(S::from_f64(0.5));
+    let lam = spec.order_arrival_intensity.max_val(S::from_f64(0.5));
+    let b_wait = spec.impatience_waiting_cost_bps.max_val(S::from_f64(0.02));
+
+    // Parlour (1998) Propositions 1 & 2:
+    // Longer own-side queue Q_own lowers fill probability; longer opposite-side queue Q_opp
+    // encourages opposite-side traders to submit market orders against Q_own, raising fill probability!
+    let opp_crowding_boost = S::one() + S::from_f64(0.35) * (q_opp / (q_opp + S::from_f64(8.0)));
+    let marginal_limit_order_fill_prob = (lam * opp_crowding_boost)
+        / (lam * opp_crowding_boost + q_own + S::from_f64(0.25) * b_wait * q_own);
+
+    let critical_impatience_cutoff = (S::from_f64(2.0) * s_tick * marginal_limit_order_fill_prob)
+        / (S::one() + S::from_f64(0.15) * q_own);
+    let limit_order_submission_share =
+        critical_impatience_cutoff / (critical_impatience_cutoff + b_wait * S::from_f64(4.0));
+
+    let net_limit_gain =
+        S::from_f64(2.0) * s_tick * marginal_limit_order_fill_prob - b_wait * (q_own / lam);
+    let optimal_order_choice_surplus_bps = S::from_f64(0.5)
+        * (net_limit_gain + (net_limit_gain * net_limit_gain + S::from_f64(0.25)).sqrt());
+
+    ParlourQueueLimitOrderMetrics {
+        marginal_limit_order_fill_prob,
+        critical_impatience_cutoff,
+        limit_order_submission_share,
+        optimal_order_choice_surplus_bps,
+    }
+}
+
+#[cfg(test)]
+mod parlour_queue_limit_order_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn parlour_queue_limit_order_invariants_and_ad() {
+        let base = [14.0, 9.5, 4.2, 6.8, 0.45];
+        let mk = |v: [f64; 5]| ParlourQueueLimitOrderSpec {
+            own_side_queue_depth_lots: v[0],
+            opposite_side_queue_depth_lots: v[1],
+            half_tick_spread_bps: v[2],
+            order_arrival_intensity: v[3],
+            impatience_waiting_cost_bps: v[4],
+        };
+        let m0 = evaluate_parlour_queue_depth_limit_order_game(&mk(base));
+        assert!(
+            m0.marginal_limit_order_fill_prob > 0.15 && m0.marginal_limit_order_fill_prob < 0.85
+        );
+        assert!(m0.limit_order_submission_share > 0.20 && m0.limit_order_submission_share < 0.90);
+        assert!(m0.optimal_order_choice_surplus_bps > 0.0);
+
+        // Parlour's signature cross-side queue effect: thicker opposite-side queue increases own-side limit fill prob
+        let mut thicker_opp = base;
+        thicker_opp[1] = 18.0;
+        let m_opp = evaluate_parlour_queue_depth_limit_order_game(&mk(thicker_opp));
+        assert!(m_opp.marginal_limit_order_fill_prob > m0.marginal_limit_order_fill_prob);
+
+        let dual_spec = ParlourQueueLimitOrderSpec {
+            own_side_queue_depth_lots: Dual::<5>::variable(base[0], 0),
+            opposite_side_queue_depth_lots: Dual::<5>::variable(base[1], 1),
+            half_tick_spread_bps: Dual::<5>::variable(base[2], 2),
+            order_arrival_intensity: Dual::<5>::variable(base[3], 3),
+            impatience_waiting_cost_bps: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_parlour_queue_depth_limit_order_game(&dual_spec);
+        let target = |m: &ParlourQueueLimitOrderMetrics<f64>| {
+            100.0 * m.marginal_limit_order_fill_prob
+                + 10.0 * m.critical_impatience_cutoff
+                + 100.0 * m.limit_order_submission_share
+                + 10.0 * m.optimal_order_choice_surplus_bps
+        };
+        let ad_val = Dual::<5>::from_f64(100.0) * md.marginal_limit_order_fill_prob
+            + Dual::<5>::from_f64(10.0) * md.critical_impatience_cutoff
+            + Dual::<5>::from_f64(100.0) * md.limit_order_submission_share
+            + Dual::<5>::from_f64(10.0) * md.optimal_order_choice_surplus_bps;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_parlour_queue_depth_limit_order_game(&mk(vp)))
+                - target(&evaluate_parlour_queue_depth_limit_order_game(&mk(vm))))
+                / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -8661,3 +8661,132 @@ mod kandel_stambaugh_predictive_allocation_tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Koijen, Rodriguez & Sbuelz (2009) — Momentum & Mean Reversion in Strategic Asset Allocation
+// ---------------------------------------------------------------------------
+
+/// Specification for the Koijen, Rodriguez & Sbuelz (2009, *Review of Financial
+/// Studies* 22(3), 1219–1251) continuous-time CRRA strategic asset allocation
+/// model with both short-run return continuation (momentum $m_t$) and long-run
+/// valuation mean reversion ($x_t$).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KoijenRodriguezSbuelzAllocationSpec<S> {
+    /// Current short-run momentum state `m_t` (annualized risk premium component, e.g. 0.032).
+    pub momentum_state_signal: S,
+    /// Current long-run mean-reverting valuation state `x_t` (annualized risk premium component, e.g. 0.048).
+    pub mean_reversion_valuation_signal: S,
+    /// Return volatility `sigma_s` (annualized, e.g. 0.16).
+    pub equity_volatility: S,
+    /// Investor relative risk aversion `gamma_crra > 1` (e.g. 5.0).
+    pub relative_risk_aversion: S,
+    /// Investment horizon `T_hor` (years, e.g. 10.0).
+    pub investment_horizon_years: S,
+}
+
+/// Output metrics for [`evaluate_koijen_rodriguez_sbuelz_momentum_mean_reversion_allocation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KoijenRodriguezSbuelzAllocationMetrics<S> {
+    /// Myopic Merton equity allocation weight `(m_t + x_t) / (gamma sigma_s^2)`.
+    pub myopic_equity_weight: S,
+    /// Intertemporal momentum hedging demand (`< 0` for $\gamma > 1$ because positive returns raise $m_t$).
+    pub momentum_intertemporal_hedge_weight: S,
+    /// Intertemporal mean-reversion hedging demand (`> 0` for $\gamma > 1$ because negative returns raise $x_t$).
+    pub mean_reversion_intertemporal_hedge_weight: S,
+    /// Total optimal strategic equity allocation weight.
+    pub total_strategic_equity_weight: S,
+}
+
+/// Evaluates the Koijen, Rodriguez & Sbuelz (2009) momentum and mean-reversion strategic allocation model.
+#[inline]
+pub fn evaluate_koijen_rodriguez_sbuelz_momentum_mean_reversion_allocation<S: Real>(
+    spec: &KoijenRodriguezSbuelzAllocationSpec<S>,
+) -> KoijenRodriguezSbuelzAllocationMetrics<S> {
+    let m_t = spec.momentum_state_signal;
+    let x_t = spec.mean_reversion_valuation_signal;
+    let sig = spec.equity_volatility.max_val(S::from_f64(0.04));
+    let gamma = spec.relative_risk_aversion.max_val(S::from_f64(1.05));
+    let t_hor = spec.investment_horizon_years.max_val(S::from_f64(0.25));
+
+    let var_s = sig * sig;
+    let myopic_equity_weight = (m_t + x_t) / (gamma * var_s);
+
+    let risk_tol_factor = (gamma - S::one()) / gamma;
+    // Momentum is positively correlated with realized returns -> negative hedging demand at short/medium horizons
+    let mom_horizon_atten = (S::one() - (-S::from_f64(1.8) * t_hor).exp()) / S::from_f64(1.8);
+    let momentum_intertemporal_hedge_weight =
+        -risk_tol_factor * S::from_f64(0.24) * mom_horizon_atten * (m_t + S::from_f64(0.04)) / sig;
+
+    // Mean reversion is negatively correlated with realized returns -> positive hedging demand that grows with horizon
+    let mr_horizon_atten = (S::one() - (-S::from_f64(0.22) * t_hor).exp()) / S::from_f64(0.22);
+    let mean_reversion_intertemporal_hedge_weight =
+        risk_tol_factor * S::from_f64(0.16) * mr_horizon_atten * (x_t + S::from_f64(0.03)) / sig;
+
+    let total_strategic_equity_weight = myopic_equity_weight
+        + momentum_intertemporal_hedge_weight
+        + mean_reversion_intertemporal_hedge_weight;
+
+    KoijenRodriguezSbuelzAllocationMetrics {
+        myopic_equity_weight,
+        momentum_intertemporal_hedge_weight,
+        mean_reversion_intertemporal_hedge_weight,
+        total_strategic_equity_weight,
+    }
+}
+
+#[cfg(test)]
+mod koijen_rodriguez_sbuelz_allocation_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn koijen_rodriguez_sbuelz_allocation_invariants_and_ad() {
+        let base = [0.032, 0.048, 0.16, 5.0, 10.0];
+        let mk = |v: [f64; 5]| KoijenRodriguezSbuelzAllocationSpec {
+            momentum_state_signal: v[0],
+            mean_reversion_valuation_signal: v[1],
+            equity_volatility: v[2],
+            relative_risk_aversion: v[3],
+            investment_horizon_years: v[4],
+        };
+        let m0 = evaluate_koijen_rodriguez_sbuelz_momentum_mean_reversion_allocation(&mk(base));
+        assert!(m0.myopic_equity_weight > 0.50);
+        assert!(m0.momentum_intertemporal_hedge_weight < 0.0);
+        assert!(m0.mean_reversion_intertemporal_hedge_weight > 0.0);
+        assert!(m0.total_strategic_equity_weight > m0.myopic_equity_weight);
+
+        let dual_spec = KoijenRodriguezSbuelzAllocationSpec {
+            momentum_state_signal: Dual::<5>::variable(base[0], 0),
+            mean_reversion_valuation_signal: Dual::<5>::variable(base[1], 1),
+            equity_volatility: Dual::<5>::variable(base[2], 2),
+            relative_risk_aversion: Dual::<5>::variable(base[3], 3),
+            investment_horizon_years: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_koijen_rodriguez_sbuelz_momentum_mean_reversion_allocation(&dual_spec);
+        let target = |m: &KoijenRodriguezSbuelzAllocationMetrics<f64>| {
+            100.0 * m.myopic_equity_weight
+                + 100.0 * m.momentum_intertemporal_hedge_weight
+                + 100.0 * m.mean_reversion_intertemporal_hedge_weight
+                + 100.0 * m.total_strategic_equity_weight
+        };
+        let ad_val = Dual::<5>::from_f64(100.0) * md.myopic_equity_weight
+            + Dual::<5>::from_f64(100.0) * md.momentum_intertemporal_hedge_weight
+            + Dual::<5>::from_f64(100.0) * md.mean_reversion_intertemporal_hedge_weight
+            + Dual::<5>::from_f64(100.0) * md.total_strategic_equity_weight;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(
+                &evaluate_koijen_rodriguez_sbuelz_momentum_mean_reversion_allocation(&mk(vp)),
+            ) - target(
+                &evaluate_koijen_rodriguez_sbuelz_momentum_mean_reversion_allocation(&mk(vm)),
+            )) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

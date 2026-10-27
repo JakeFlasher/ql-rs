@@ -5120,3 +5120,131 @@ mod coffey_hrung_sarkar_cip_tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Cenedese, Della Corte & Wang (2021) — Currency Mispricing & Dealer Balance Sheets
+// ---------------------------------------------------------------------------
+
+/// Specification for the Cenedese, Della Corte & Wang (2021, *Journal of
+/// Financial Economics* 142(3), 1187–1214) contract-level model of covered
+/// interest parity (CIP) deviations driven by Basel III dealer leverage-ratio
+/// requirements and client synthetic dollar demand imbalance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CenedeseDellaCorteWangDealerCipSpec<S> {
+    /// Dealer regulatory supplementary leverage ratio excess buffer `SLR_buf` (% above minimum, e.g. 1.15).
+    pub dealer_leverage_buffer_pct: S,
+    /// Real-money / hedge-fund net synthetic dollar demand `D_client` (normalized z-score, e.g. 1.65).
+    pub client_dollar_demand_imbalance: S,
+    /// Quarter-end regulatory reporting window indicator intensity `I_qend` in (0, 2) (e.g. 0.85).
+    pub quarter_end_window_dressing_intensity: S,
+    /// FX forward maturity exposure weight `w_mat` (years, e.g. 0.25).
+    pub forward_maturity_years: S,
+    /// Dealer unsecured wholesale funding spread `s_dealer_bps` (bps, e.g. 38.0).
+    pub dealer_funding_spread_bps: S,
+}
+
+/// Output metrics for [`evaluate_cenedese_della_corte_wang_dealer_leverage_cip`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CenedeseDellaCorteWangDealerCipMetrics<S> {
+    /// Shadow balance-sheet cost of dealer leverage constraint (bps annualized).
+    pub dealer_leverage_shadow_cost_bps: S,
+    /// Quarter-end regulatory window-dressing spike in CIP basis (bps).
+    pub quarter_end_cip_spike_bps: S,
+    /// Equilibrium dealer-quoted cross-currency basis deviation `|b_cip|` (bps).
+    pub dealer_quoted_cip_mispricing_bps: S,
+    /// Client-to-dealer bid-ask mark-up dispersion across dealer leverage tiers (bps).
+    pub cross_dealer_quote_dispersion_bps: S,
+}
+
+/// Evaluates the Cenedese, Della Corte & Wang (2021) dealer balance-sheet CIP mispricing model.
+#[inline]
+pub fn evaluate_cenedese_della_corte_wang_dealer_leverage_cip<S: Real>(
+    spec: &CenedeseDellaCorteWangDealerCipSpec<S>,
+) -> CenedeseDellaCorteWangDealerCipMetrics<S> {
+    let slr_buf = spec.dealer_leverage_buffer_pct.max_val(S::from_f64(0.15));
+    let d_cli = spec
+        .client_dollar_demand_imbalance
+        .max_val(S::from_f64(0.10));
+    let i_qe = spec
+        .quarter_end_window_dressing_intensity
+        .max_val(S::from_f64(0.05));
+    let w_mat = spec.forward_maturity_years.max_val(S::from_f64(0.04));
+    let s_fund = spec.dealer_funding_spread_bps.max_val(S::from_f64(2.0));
+
+    // Constrained dealers (small SLR buffer) charge a convex balance-sheet rental fee
+    let dealer_leverage_shadow_cost_bps =
+        (S::from_f64(22.0) / (slr_buf + S::from_f64(0.35))) * d_cli + S::from_f64(0.30) * s_fund;
+
+    let quarter_end_cip_spike_bps =
+        S::from_f64(14.5) * i_qe * d_cli / (w_mat.sqrt() * (slr_buf + S::from_f64(0.40)));
+
+    let dealer_quoted_cip_mispricing_bps =
+        dealer_leverage_shadow_cost_bps + quarter_end_cip_spike_bps;
+
+    let cross_dealer_quote_dispersion_bps =
+        S::from_f64(0.28) * dealer_leverage_shadow_cost_bps * (S::one() + S::from_f64(0.35) * i_qe);
+
+    CenedeseDellaCorteWangDealerCipMetrics {
+        dealer_leverage_shadow_cost_bps,
+        quarter_end_cip_spike_bps,
+        dealer_quoted_cip_mispricing_bps,
+        cross_dealer_quote_dispersion_bps,
+    }
+}
+
+#[cfg(test)]
+mod cenedese_della_corte_wang_dealer_cip_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn cenedese_della_corte_wang_dealer_cip_invariants_and_ad() {
+        let base = [1.15, 1.65, 0.85, 0.25, 38.0];
+        let mk = |v: [f64; 5]| CenedeseDellaCorteWangDealerCipSpec {
+            dealer_leverage_buffer_pct: v[0],
+            client_dollar_demand_imbalance: v[1],
+            quarter_end_window_dressing_intensity: v[2],
+            forward_maturity_years: v[3],
+            dealer_funding_spread_bps: v[4],
+        };
+        let m0 = evaluate_cenedese_della_corte_wang_dealer_leverage_cip(&mk(base));
+        assert!(m0.dealer_leverage_shadow_cost_bps > 20.0);
+        assert!(m0.quarter_end_cip_spike_bps > 10.0);
+        assert!(m0.dealer_quoted_cip_mispricing_bps > m0.dealer_leverage_shadow_cost_bps);
+        assert!(m0.cross_dealer_quote_dispersion_bps > 5.0);
+
+        let dual_spec = CenedeseDellaCorteWangDealerCipSpec {
+            dealer_leverage_buffer_pct: Dual::<5>::variable(base[0], 0),
+            client_dollar_demand_imbalance: Dual::<5>::variable(base[1], 1),
+            quarter_end_window_dressing_intensity: Dual::<5>::variable(base[2], 2),
+            forward_maturity_years: Dual::<5>::variable(base[3], 3),
+            dealer_funding_spread_bps: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_cenedese_della_corte_wang_dealer_leverage_cip(&dual_spec);
+        let target = |m: &CenedeseDellaCorteWangDealerCipMetrics<f64>| {
+            m.dealer_leverage_shadow_cost_bps
+                + m.quarter_end_cip_spike_bps
+                + m.dealer_quoted_cip_mispricing_bps
+                + m.cross_dealer_quote_dispersion_bps
+        };
+        let ad_val = md.dealer_leverage_shadow_cost_bps
+            + md.quarter_end_cip_spike_bps
+            + md.dealer_quoted_cip_mispricing_bps
+            + md.cross_dealer_quote_dispersion_bps;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_cenedese_della_corte_wang_dealer_leverage_cip(
+                &mk(vp),
+            )) - target(&evaluate_cenedese_della_corte_wang_dealer_leverage_cip(
+                &mk(vm),
+            ))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

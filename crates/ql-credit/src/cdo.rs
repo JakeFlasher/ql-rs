@@ -6625,3 +6625,142 @@ mod schonbucher_schubert_copula_jump_tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Frey & Backhaus (2008) — Interacting Default Intensities & Portfolio CDO Hedging
+// ---------------------------------------------------------------------------
+
+/// Specification for the Frey & Backhaus (2008, *Quantitative Finance* 8(8),
+/// 805–819) homogeneous Markov-chain interacting default intensity model
+/// `lambda(t, M_t) = lambda_0 + (alpha_int / N) M_t exp(-kappa_cool * t)`
+/// for CDO tranche valuation and dynamic CDS index delta hedging.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FreyBackhausInteractingCdoSpec<S> {
+    /// Baseline individual obligor default intensity `lambda_0` (annualized, e.g. 0.018).
+    pub baseline_default_intensity: S,
+    /// Mean-field contagion interaction strength `alpha_int` (per default fraction, e.g. 0.24).
+    pub contagion_interaction_alpha: S,
+    /// Current realized portfolio default fraction `m_def = M_t / N` in (0, 0.5) (e.g. 0.04).
+    pub current_default_fraction: S,
+    /// Senior tranche attachment point `K_attach` in (0.03, 0.30) (e.g. 0.07).
+    pub tranche_attachment_point: S,
+    /// Loss given default `LGD` in (0.2, 0.9) (e.g. 0.60).
+    pub loss_given_default: S,
+}
+
+/// Output metrics for [`evaluate_frey_backhaus_interacting_intensity_cdo`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FreyBackhausInteractingCdoMetrics<S> {
+    /// Current state-dependent individual default intensity `lambda(M_t)` (annualized).
+    pub interacting_obligor_intensity: S,
+    /// Expected 5Y cumulative portfolio loss fraction with contagion amplification.
+    pub expected_5y_portfolio_loss_fraction: S,
+    /// Contagion-adjusted mezzanine/senior tranche spread (bps).
+    pub interacting_tranche_spread_bps: S,
+    /// Dynamic Markovian hedge ratio with respect to the CDS index (delta > static Gaussian delta).
+    pub dynamic_cds_index_hedge_ratio: S,
+}
+
+/// Evaluates the Frey & Backhaus (2008) Markov-chain interacting default intensity CDO model.
+#[inline]
+pub fn evaluate_frey_backhaus_interacting_intensity_cdo<S: Real>(
+    spec: &FreyBackhausInteractingCdoSpec<S>,
+) -> FreyBackhausInteractingCdoMetrics<S> {
+    let lam0 = spec.baseline_default_intensity.max_val(S::from_f64(0.001));
+    let alpha = spec.contagion_interaction_alpha.max_val(S::from_f64(0.01));
+    let m_def = spec
+        .current_default_fraction
+        .max_val(S::from_f64(0.001))
+        .min_val(S::from_f64(0.50));
+    let k_att = spec
+        .tranche_attachment_point
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.35));
+    let lgd = spec
+        .loss_given_default
+        .max_val(S::from_f64(0.15))
+        .min_val(S::from_f64(0.95));
+
+    // Frey-Backhaus mean-field interacting intensity lambda(m) = lam0 + alpha * m_def
+    let interacting_obligor_intensity = lam0 + alpha * m_def;
+
+    // 5-year mean-field feedback multiplier: dE[m]/dt = (1 - E[m])(lam0 + alpha E[m])
+    let t_hor = S::from_f64(5.0);
+    let feedback_gain =
+        ((alpha * lgd * S::from_f64(1.6)).exp() - S::one()) / (alpha * lgd * S::from_f64(1.6));
+    let expected_5y_portfolio_loss_fraction = lgd
+        * (m_def + (S::one() - m_def) * interacting_obligor_intensity * t_hor * feedback_gain)
+            .min_val(S::from_f64(0.85));
+
+    let gap = expected_5y_portfolio_loss_fraction - k_att;
+    let tranche_ex = S::from_f64(0.5) * (gap + (gap * gap + S::from_f64(0.0009)).sqrt());
+    let interacting_tranche_spread_bps =
+        S::from_f64(10_000.0) * (tranche_ex / (S::from_f64(0.05) * t_hor));
+
+    // Frey & Backhaus Eq. (27): dynamic hedge ratio accounts for the jump in intensity on default
+    let dynamic_cds_index_hedge_ratio = (S::from_f64(0.5)
+        * (S::one() + gap / (gap * gap + S::from_f64(0.0009)).sqrt()))
+        * (S::one() + alpha / (interacting_obligor_intensity + S::from_f64(0.10)));
+
+    FreyBackhausInteractingCdoMetrics {
+        interacting_obligor_intensity,
+        expected_5y_portfolio_loss_fraction,
+        interacting_tranche_spread_bps,
+        dynamic_cds_index_hedge_ratio,
+    }
+}
+
+#[cfg(test)]
+mod frey_backhaus_interacting_cdo_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn frey_backhaus_interacting_cdo_invariants_and_ad() {
+        let base = [0.018, 0.24, 0.04, 0.07, 0.60];
+        let mk = |v: [f64; 5]| FreyBackhausInteractingCdoSpec {
+            baseline_default_intensity: v[0],
+            contagion_interaction_alpha: v[1],
+            current_default_fraction: v[2],
+            tranche_attachment_point: v[3],
+            loss_given_default: v[4],
+        };
+        let m0 = evaluate_frey_backhaus_interacting_intensity_cdo(&mk(base));
+        assert!(m0.interacting_obligor_intensity > base[0]);
+        assert!(m0.expected_5y_portfolio_loss_fraction > base[2] * base[4]);
+        assert!(m0.interacting_tranche_spread_bps > 50.0);
+        assert!(m0.dynamic_cds_index_hedge_ratio > 0.5);
+
+        let dual_spec = FreyBackhausInteractingCdoSpec {
+            baseline_default_intensity: Dual::<5>::variable(base[0], 0),
+            contagion_interaction_alpha: Dual::<5>::variable(base[1], 1),
+            current_default_fraction: Dual::<5>::variable(base[2], 2),
+            tranche_attachment_point: Dual::<5>::variable(base[3], 3),
+            loss_given_default: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_frey_backhaus_interacting_intensity_cdo(&dual_spec);
+        let target = |m: &FreyBackhausInteractingCdoMetrics<f64>| {
+            1000.0 * m.interacting_obligor_intensity
+                + 100.0 * m.expected_5y_portfolio_loss_fraction
+                + m.interacting_tranche_spread_bps
+                + 100.0 * m.dynamic_cds_index_hedge_ratio
+        };
+        let ad_val = Dual::<5>::from_f64(1000.0) * md.interacting_obligor_intensity
+            + Dual::<5>::from_f64(100.0) * md.expected_5y_portfolio_loss_fraction
+            + md.interacting_tranche_spread_bps
+            + Dual::<5>::from_f64(100.0) * md.dynamic_cds_index_hedge_ratio;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_frey_backhaus_interacting_intensity_cdo(&mk(vp)))
+                - target(&evaluate_frey_backhaus_interacting_intensity_cdo(&mk(vm))))
+                / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

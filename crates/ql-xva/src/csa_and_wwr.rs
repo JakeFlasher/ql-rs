@@ -10235,3 +10235,128 @@ mod kenyon_green_simm_mva_tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Castagna (2014) — Fair Value & Asymmetric Funding Liquidity Value Adjustment (LVA)
+// ---------------------------------------------------------------------------
+
+/// Specification for the Castagna (2014, *Journal of Banking & Finance* 49,
+/// 212–227) replication framework separating pure credit DVA windfall at
+/// default from ongoing asymmetric Treasury funding liquidity value adjustments (`FLVA`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CastagnaFundingLiquidityXvaSpec<S> {
+    /// Expected positive funding requirement `EPE_fund` (bps of notional, e.g. 420.0).
+    pub expected_positive_funding_bps: S,
+    /// Expected negative funding cash-generation `ENE_fund` (bps of notional, e.g. 310.0).
+    pub expected_negative_funding_bps: S,
+    /// Bank unsecured bond-CDS pure funding liquidity basis `s_liq_fund` (bps, e.g. 46.0).
+    pub bank_pure_funding_liquidity_bps: S,
+    /// Bank own-default CDS hazard spread `s_cds_own` (bps, e.g. 88.0).
+    pub bank_own_cds_spread_bps: S,
+    /// Effective funding horizon `T_fund` (years, e.g. 3.6).
+    pub funding_horizon_years: S,
+}
+
+/// Output metrics for [`evaluate_castagna_asymmetric_funding_liquidity_value`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CastagnaFundingLiquidityXvaMetrics<S> {
+    /// Pure Funding Liquidity Value Adjustment `FLVA` beyond default risk (bps).
+    pub pure_funding_liquidity_va_bps: S,
+    /// Non-monetizable own-default DVA overlap on borrowing (bps).
+    pub unhedgeable_dva_funding_overlap_bps: S,
+    /// Asymmetric cash-investment benefit on negative exposure `FBA_liq` (bps).
+    pub asymmetric_funding_benefit_bps: S,
+    /// Shareholder-relevant net funding cost adjustment (bps).
+    pub net_shareholder_funding_cost_bps: S,
+}
+
+/// Evaluates the Castagna (2014) asymmetric funding and liquidity value adjustment model.
+#[inline]
+pub fn evaluate_castagna_asymmetric_funding_liquidity_value<S: Real>(
+    spec: &CastagnaFundingLiquidityXvaSpec<S>,
+) -> CastagnaFundingLiquidityXvaMetrics<S> {
+    let epe = spec
+        .expected_positive_funding_bps
+        .max_val(S::from_f64(10.0));
+    let ene = spec
+        .expected_negative_funding_bps
+        .max_val(S::from_f64(10.0));
+    let s_liq = spec
+        .bank_pure_funding_liquidity_bps
+        .max_val(S::from_f64(1.0));
+    let s_cds = spec.bank_own_cds_spread_bps.max_val(S::from_f64(2.0));
+    let t_f = spec.funding_horizon_years.max_val(S::from_f64(0.25));
+
+    let pure_funding_liquidity_va_bps = epe * (s_liq / S::from_f64(10_000.0)) * t_f;
+    let unhedgeable_dva_funding_overlap_bps = epe * (s_cds / S::from_f64(10_000.0)) * t_f;
+    // Surplus cash reduces short-term liquidity spread only partially
+    let asymmetric_funding_benefit_bps =
+        S::from_f64(0.45) * ene * (s_liq / S::from_f64(10_000.0)) * t_f;
+
+    let net_shareholder_funding_cost_bps = pure_funding_liquidity_va_bps
+        + unhedgeable_dva_funding_overlap_bps
+        - asymmetric_funding_benefit_bps;
+
+    CastagnaFundingLiquidityXvaMetrics {
+        pure_funding_liquidity_va_bps,
+        unhedgeable_dva_funding_overlap_bps,
+        asymmetric_funding_benefit_bps,
+        net_shareholder_funding_cost_bps,
+    }
+}
+
+#[cfg(test)]
+mod castagna_funding_liquidity_xva_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn castagna_funding_liquidity_xva_invariants_and_ad() {
+        let base = [420.0, 310.0, 46.0, 88.0, 3.6];
+        let mk = |v: [f64; 5]| CastagnaFundingLiquidityXvaSpec {
+            expected_positive_funding_bps: v[0],
+            expected_negative_funding_bps: v[1],
+            bank_pure_funding_liquidity_bps: v[2],
+            bank_own_cds_spread_bps: v[3],
+            funding_horizon_years: v[4],
+        };
+        let m0 = evaluate_castagna_asymmetric_funding_liquidity_value(&mk(base));
+        assert!(m0.pure_funding_liquidity_va_bps > 0.0);
+        assert!(m0.unhedgeable_dva_funding_overlap_bps > 0.0);
+        assert!(m0.net_shareholder_funding_cost_bps > m0.pure_funding_liquidity_va_bps);
+
+        let dual_spec = CastagnaFundingLiquidityXvaSpec {
+            expected_positive_funding_bps: Dual::<5>::variable(base[0], 0),
+            expected_negative_funding_bps: Dual::<5>::variable(base[1], 1),
+            bank_pure_funding_liquidity_bps: Dual::<5>::variable(base[2], 2),
+            bank_own_cds_spread_bps: Dual::<5>::variable(base[3], 3),
+            funding_horizon_years: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_castagna_asymmetric_funding_liquidity_value(&dual_spec);
+        let target = |m: &CastagnaFundingLiquidityXvaMetrics<f64>| {
+            m.pure_funding_liquidity_va_bps
+                + m.unhedgeable_dva_funding_overlap_bps
+                + 2.0 * m.asymmetric_funding_benefit_bps
+                + m.net_shareholder_funding_cost_bps
+        };
+        let ad_val = md.pure_funding_liquidity_va_bps
+            + md.unhedgeable_dva_funding_overlap_bps
+            + 2.0 * md.asymmetric_funding_benefit_bps
+            + md.net_shareholder_funding_cost_bps;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_castagna_asymmetric_funding_liquidity_value(&mk(
+                vp,
+            ))) - target(&evaluate_castagna_asymmetric_funding_liquidity_value(&mk(
+                vm,
+            )))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

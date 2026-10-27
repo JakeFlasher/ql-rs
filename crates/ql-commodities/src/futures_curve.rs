@@ -4914,3 +4914,135 @@ mod sockin_xiong_commodity_info_tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Baker (2021) — Financialization and the Dynamics of Commodity Futures
+// ---------------------------------------------------------------------------
+
+/// Specification for the Baker (2021, *Journal of Finance* 76(2), 779–826)
+/// dynamic stochastic general equilibrium model of commodity financialization,
+/// where institutional index investors enter to share inventory and hedging
+/// risk with commodity producers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BakerCommodityFinancializationSpec<S> {
+    /// Producer net short hedging demand `H_prod` (fraction of annual output, e.g. 0.34).
+    pub producer_hedging_supply: S,
+    /// Financial index investor market participation share `omega_fin` in (0.05, 0.90) (e.g. 0.46).
+    pub financial_investor_participation: S,
+    /// Commodity spot harvest / output volatility `sigma_q` (annualized, e.g. 0.26).
+    pub commodity_spot_volatility: S,
+    /// Aggregate equity-market correlation pre-financialization `rho_0` (e.g. 0.12).
+    pub baseline_equity_correlation: S,
+    /// Physical storage carry elasticity `eta_store` (e.g. 0.58).
+    pub storage_carry_elasticity: S,
+}
+
+/// Output metrics for [`evaluate_baker_financialization_commodity_futures`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BakerCommodityFinancializationMetrics<S> {
+    /// Equilibrium commodity futures risk premium post-financialization (% annualized).
+    pub equilibrium_futures_risk_premium_pct: S,
+    /// Reduction in producer hedging cost from institutional risk sharing (bps/yr).
+    pub financialization_hedging_cost_reduction_bps: S,
+    /// Endogenous commodity-equity return correlation under index integration.
+    pub endogenous_commodity_equity_correlation: S,
+    /// Equilibrium physical inventory buffer uplift (%).
+    pub equilibrium_inventory_uplift_pct: S,
+}
+
+/// Evaluates the Baker (2021) commodity financialization and risk-sharing futures model.
+#[inline]
+pub fn evaluate_baker_financialization_commodity_futures<S: Real>(
+    spec: &BakerCommodityFinancializationSpec<S>,
+) -> BakerCommodityFinancializationMetrics<S> {
+    let h_prod = spec.producer_hedging_supply.max_val(S::from_f64(0.05));
+    let w_fin = spec
+        .financial_investor_participation
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.95));
+    let sig_q = spec.commodity_spot_volatility.max_val(S::from_f64(0.05));
+    let rho0 = spec
+        .baseline_equity_correlation
+        .max_val(S::from_f64(-0.50))
+        .min_val(S::from_f64(0.80));
+    let eta_s = spec.storage_carry_elasticity.max_val(S::from_f64(0.10));
+
+    // Pre-financialization segmented risk premium is high; index investor entry compresses the idiosyncratic hedging pressure
+    let segmented_prem_pct = S::from_f64(100.0) * S::from_f64(2.8) * h_prod * sig_q * sig_q;
+    let risk_sharing_factor = S::one() / (S::one() + S::from_f64(1.65) * w_fin);
+    let systematic_equity_prem_pct =
+        S::from_f64(100.0) * S::from_f64(0.45) * w_fin * sig_q * (rho0 + S::from_f64(0.35) * w_fin);
+
+    let equilibrium_futures_risk_premium_pct =
+        segmented_prem_pct * risk_sharing_factor + systematic_equity_prem_pct;
+    let financialization_hedging_cost_reduction_bps =
+        S::from_f64(100.0) * (segmented_prem_pct - equilibrium_futures_risk_premium_pct);
+
+    let endogenous_commodity_equity_correlation =
+        (rho0 + S::from_f64(0.48) * w_fin * (S::one() - rho0)).min_val(S::from_f64(0.92));
+    // Lower futures discount / higher forward price stimulates competitive storage
+    let equilibrium_inventory_uplift_pct =
+        eta_s * financialization_hedging_cost_reduction_bps / S::from_f64(25.0);
+
+    BakerCommodityFinancializationMetrics {
+        equilibrium_futures_risk_premium_pct,
+        financialization_hedging_cost_reduction_bps,
+        endogenous_commodity_equity_correlation,
+        equilibrium_inventory_uplift_pct,
+    }
+}
+
+#[cfg(test)]
+mod baker_commodity_financialization_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn baker_commodity_financialization_invariants_and_ad() {
+        let base = [0.34, 0.46, 0.26, 0.12, 0.58];
+        let mk = |v: [f64; 5]| BakerCommodityFinancializationSpec {
+            producer_hedging_supply: v[0],
+            financial_investor_participation: v[1],
+            commodity_spot_volatility: v[2],
+            baseline_equity_correlation: v[3],
+            storage_carry_elasticity: v[4],
+        };
+        let m0 = evaluate_baker_financialization_commodity_futures(&mk(base));
+        assert!(m0.equilibrium_futures_risk_premium_pct > 1.0);
+        assert!(m0.financialization_hedging_cost_reduction_bps > 50.0);
+        assert!(m0.endogenous_commodity_equity_correlation > base[3]);
+        assert!(m0.equilibrium_inventory_uplift_pct > 0.0);
+
+        let dual_spec = BakerCommodityFinancializationSpec {
+            producer_hedging_supply: Dual::<5>::variable(base[0], 0),
+            financial_investor_participation: Dual::<5>::variable(base[1], 1),
+            commodity_spot_volatility: Dual::<5>::variable(base[2], 2),
+            baseline_equity_correlation: Dual::<5>::variable(base[3], 3),
+            storage_carry_elasticity: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_baker_financialization_commodity_futures(&dual_spec);
+        let target = |m: &BakerCommodityFinancializationMetrics<f64>| {
+            10.0 * m.equilibrium_futures_risk_premium_pct
+                + m.financialization_hedging_cost_reduction_bps
+                + 100.0 * m.endogenous_commodity_equity_correlation
+                + 10.0 * m.equilibrium_inventory_uplift_pct
+        };
+        let ad_val = Dual::<5>::from_f64(10.0) * md.equilibrium_futures_risk_premium_pct
+            + md.financialization_hedging_cost_reduction_bps
+            + Dual::<5>::from_f64(100.0) * md.endogenous_commodity_equity_correlation
+            + Dual::<5>::from_f64(10.0) * md.equilibrium_inventory_uplift_pct;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_baker_financialization_commodity_futures(&mk(vp)))
+                - target(&evaluate_baker_financialization_commodity_futures(&mk(vm))))
+                / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}
