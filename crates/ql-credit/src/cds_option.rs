@@ -6531,3 +6531,115 @@ mod evaluate_subrahmanyam_tang_wang_cds_inception_credit_risk_tests {
         );
     }
 }
+
+/// Input specification for the Zhang, Zhou & Zhu (2009) structural-stochastic
+/// volatility and equity jump risk CDS spread model.
+///
+/// Reference: Zhang, B. Y., Zhou, H., & Zhu, H. (2009), "Explaining Credit
+/// Default Swap Spreads with the Equity Volatility and Jump Risks of Individual
+/// Firms," *Review of Financial Studies* 22(12), 5099-5131.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZhangZhouZhuVolatilityJumpCdsSpec<S> {
+    /// Firm quasi-market leverage ratio $L_t \in (0, 1)$.
+    pub firm_leverage_ratio: S,
+    /// Diffusive equity return volatility $\sigma_E > 0$.
+    pub diffusive_equity_volatility: S,
+    /// High-frequency realized equity jump volatility $J_E \ge 0$.
+    pub equity_jump_volatility: S,
+    /// Negative equity jump skewness/tail intensity $\zeta_{\text{neg}} \ge 0$.
+    pub negative_jump_tail_intensity: S,
+    /// Loss given default $(1 - R) \in (0, 1]$.
+    pub loss_given_default: S,
+    /// CDS maturity $T > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Analytical outputs from [`evaluate_zhang_zhou_zhu_equity_volatility_jump_cds_spread`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZhangZhouZhuVolatilityJumpCdsMetrics<S> {
+    /// Unlevered asset diffusive volatility $\sigma_V = (1 - L_t) \sigma_E$.
+    pub implied_asset_volatility: S,
+    /// Diffusive distance-to-default $DD_{\text{diff}}$.
+    pub diffusive_distance_to_default: S,
+    /// Jump-induced CDS spread component $s_{\text{jump}}$ (in bps).
+    pub jump_risk_cds_component_bps: S,
+    /// Total equilibrium CDS par spread $s_{\text{total}}$ (in bps).
+    pub total_cds_spread_bps: S,
+}
+
+/// Evaluates the Zhang, Zhou & Zhu (2009) equity volatility and jump-risk
+/// decomposition of single-name CDS spreads.
+pub fn evaluate_zhang_zhou_zhu_equity_volatility_jump_cds_spread<S: Real>(
+    spec: &ZhangZhouZhuVolatilityJumpCdsSpec<S>,
+) -> ZhangZhouZhuVolatilityJumpCdsMetrics<S> {
+    let half = S::from_f64(0.5);
+    let bps = S::from_f64(10000.0);
+
+    let lev = spec
+        .firm_leverage_ratio
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let sig_e = spec.diffusive_equity_volatility.max_val(S::from_f64(1e-3));
+    let j_e = spec.equity_jump_volatility.max_val(S::from_f64(1e-4));
+    let zeta = spec.negative_jump_tail_intensity.max_val(S::from_f64(0.0));
+    let lgd = spec
+        .loss_given_default
+        .max_val(S::from_f64(0.05))
+        .min_val(S::one());
+    let t = spec.maturity_years.max_val(S::from_f64(0.25));
+
+    let sig_v = (S::one() - lev) * sig_e;
+    let drift_v = S::from_f64(0.045) - half * sig_v * sig_v;
+    let dd = ((-lev.ln()) + drift_v * t) / (sig_v * t.sqrt());
+
+    let p_def_diff = (-dd).norm_cdf();
+    let lambda_diff = -((S::one() - p_def_diff).max_val(S::from_f64(1e-6))).ln() / t;
+    let s_diff = lgd * lambda_diff;
+
+    // Jump risk bypasses diffusive survival buffer, especially at short/medium horizons
+    let lambda_jump = lev * j_e * (S::from_f64(0.35) + S::from_f64(0.25) * zeta);
+    let s_jump = lgd * lambda_jump;
+    let s_tot = s_diff + s_jump;
+
+    ZhangZhouZhuVolatilityJumpCdsMetrics {
+        implied_asset_volatility: sig_v,
+        diffusive_distance_to_default: dd,
+        jump_risk_cds_component_bps: s_jump * bps,
+        total_cds_spread_bps: s_tot * bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_zhang_zhou_zhu_equity_volatility_jump_cds_spread_tests {
+    use super::*;
+
+    #[test]
+    fn test_zhang_zhou_zhu_equity_volatility_jump_cds_spread_ad_and_invariants() {
+        let spec = ZhangZhouZhuVolatilityJumpCdsSpec {
+            firm_leverage_ratio: 0.45,
+            diffusive_equity_volatility: 0.32,
+            equity_jump_volatility: 0.14,
+            negative_jump_tail_intensity: 0.60,
+            loss_given_default: 0.60,
+            maturity_years: 5.0,
+        };
+        let m = evaluate_zhang_zhou_zhu_equity_volatility_jump_cds_spread(&spec);
+        assert!(m.implied_asset_volatility > 0.10);
+        assert!(m.diffusive_distance_to_default > 1.0);
+        assert!(m.jump_risk_cds_component_bps > 50.0);
+        assert!(m.total_cds_spread_bps > m.jump_risk_cds_component_bps);
+
+        use ql_ad::Dual;
+        let spec_d = ZhangZhouZhuVolatilityJumpCdsSpec {
+            firm_leverage_ratio: Dual::<5>::variable(0.45, 0),
+            diffusive_equity_volatility: Dual::<5>::variable(0.32, 1),
+            equity_jump_volatility: Dual::<5>::variable(0.14, 2),
+            negative_jump_tail_intensity: Dual::<5>::variable(0.60, 3),
+            loss_given_default: Dual::<5>::variable(0.60, 4),
+            maturity_years: Dual::<5>::from_value(5.0),
+        };
+        let md = evaluate_zhang_zhou_zhu_equity_volatility_jump_cds_spread(&spec_d);
+        assert!((md.total_cds_spread_bps.val - m.total_cds_spread_bps).abs() < 1e-12);
+        assert!(md.total_cds_spread_bps.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

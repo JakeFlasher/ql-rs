@@ -7,7 +7,7 @@ fn benchmarks_verify_parity_and_optional_sota_speedups() {
     // parity paths during normal `cargo test`; timing gates are inherently
     // host-dependent and opt in through QL_RUN_TIMING_GATES=1.
     let rows = run_all_benchmark_suites_with_config(1, 3);
-    assert_eq!(rows.len(), 125);
+    assert_eq!(rows.len(), 126);
     for row in &rows {
         assert!(!row.id.is_empty());
         assert!(!row.description.is_empty());
@@ -828,5 +828,15 @@ fn suite125_workload_is_registered() {
         "125_filipovic_trolle_interbank_risk_term_structure_stanton_rational_prepayment_heterogeneous_mbs_shelton_semi_analytic_cdo_saddlepoint_gulisashvili_asymptotic_wing_tail_smile_brigo_capponi_pallavicini_papatheodorou_collateral_cva_telser_futures_trading_storage_equilibrium_mcbrady_mortal_schill_opportunistic_foreign_bond_issuance_cip_wilmott_cliquet_gamma_sensitivity_pricing_balduzzi_lynch_transaction_cost_predictability_allocation_foucault_kadan_kandel_make_take_liquidity_cycles_reiss_asymptotic_equivalence_spectral_volatility_jermann_quadrini_financial_shocks_enforcement_sdf"
     );
     let row = ql_benches::benchmark_filipovic_trolle_interbank_risk_term_structure_stanton_rational_prepayment_heterogeneous_mbs_shelton_semi_analytic_cdo_saddlepoint_gulisashvili_asymptotic_wing_tail_smile_brigo_capponi_pallavicini_papatheodorou_collateral_cva_telser_futures_trading_storage_equilibrium_mcbrady_mortal_schill_opportunistic_foreign_bond_issuance_cip_wilmott_cliquet_gamma_sensitivity_pricing_balduzzi_lynch_transaction_cost_predictability_allocation_foucault_kadan_kandel_make_take_liquidity_cycles_reiss_asymptotic_equivalence_spectral_volatility_jermann_quadrini_financial_shocks_enforcement_sdf(1);
+    assert!(row.parity_ok && row.max_abs_diff < 1e-3);
+}
+
+#[test]
+fn suite126_workload_is_registered() {
+    assert_eq!(
+        ql_benches::ALL_SUITES[125],
+        "126_bekaert_engstrom_grenadier_moody_investor_term_structure_jordan_jorgensen_kuipers_callable_puttable_bond_zhang_zhou_zhu_equity_volatility_jump_cds_spread_zheng_kwok_generalized_corridor_variance_swap_crepey_song_immersion_beyond_wrong_way_xva_benth_cartea_kiesel_power_forward_risk_premium_chernov_graveline_zviadadze_fx_crash_jump_intensity_boyarchenko_levendorskii_regular_levy_barrier_artzner_delbaen_eber_heath_ku_multiperiod_coherent_risk_parlour_limit_order_queue_crowding_execution_xiu_high_frequency_qmle_volatility_bekaert_engstrom_xing_uncertainty_risk_aversion_sdf"
+    );
+    let row = ql_benches::benchmark_bekaert_engstrom_grenadier_moody_investor_term_structure_jordan_jorgensen_kuipers_callable_puttable_bond_zhang_zhou_zhu_equity_volatility_jump_cds_spread_zheng_kwok_generalized_corridor_variance_swap_crepey_song_immersion_beyond_wrong_way_xva_benth_cartea_kiesel_power_forward_risk_premium_chernov_graveline_zviadadze_fx_crash_jump_intensity_boyarchenko_levendorskii_regular_levy_barrier_artzner_delbaen_eber_heath_ku_multiperiod_coherent_risk_parlour_limit_order_queue_crowding_execution_xiu_high_frequency_qmle_volatility_bekaert_engstrom_xing_uncertainty_risk_aversion_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }

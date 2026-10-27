@@ -9117,3 +9117,101 @@ mod evaluate_foucault_kadan_kandel_make_take_liquidity_cycles_tests {
         assert!(md.equilibrium_trading_rate.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Input specification for the Parlour (1998) one-tick dynamic limit-order
+/// book queue crowding and market-vs-limit execution choice model.
+///
+/// Reference: Parlour, C. A. (1998), "Price Dynamics in Limit Order Markets,"
+/// *Review of Financial Studies* 11(4), 789-816.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParlourLimitOrderCrowdingSpec<S> {
+    /// Quoted one-tick half-spread $h_{\text{tick}} > 0$.
+    pub tick_half_spread: S,
+    /// Same-side limit-order queue depth $Q_{\text{own}} > 0$ (in lots).
+    pub own_side_queue_depth: S,
+    /// Opposite-side limit-order queue depth $Q_{\text{opp}} > 0$ (in lots).
+    pub opposite_side_queue_depth: S,
+    /// Market-order arrival rate per period $\mu_{\text{MO}} > 0$.
+    pub market_order_arrival_rate: S,
+    /// Trader patience / private valuation urgency $\beta_{\text{urgency}} > 0$.
+    pub trader_urgency_beta: S,
+}
+
+/// Analytical outputs from [`evaluate_parlour_limit_order_queue_crowding_execution`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParlourLimitOrderCrowdingMetrics<S> {
+    /// Endogenous limit-order fill probability $p_{\text{fill}}(Q_{\text{own}}, Q_{\text{opp}}) \in (0, 1)$.
+    pub limit_order_fill_probability: S,
+    /// Marginal Valuation threshold $\beta^*$ between market and limit order submission.
+    pub marginal_submission_threshold: S,
+    /// Equilibrium market-order submission share $P(\text{MarketOrder}) \in (0, 1)$.
+    pub market_order_submission_share: S,
+    /// Expected net execution surplus per share.
+    pub expected_execution_surplus: S,
+}
+
+/// Evaluates the Parlour (1998) limit-order queue crowding fill probability
+/// and equilibrium market-vs-limit order submission share.
+pub fn evaluate_parlour_limit_order_queue_crowding_execution<S: Real>(
+    spec: &ParlourLimitOrderCrowdingSpec<S>,
+) -> ParlourLimitOrderCrowdingMetrics<S> {
+    let h = spec.tick_half_spread.max_val(S::from_f64(1e-4));
+    let q_own = spec.own_side_queue_depth.max_val(S::from_f64(0.1));
+    let q_opp = spec.opposite_side_queue_depth.max_val(S::from_f64(0.1));
+    let mu_mo = spec.market_order_arrival_rate.max_val(S::from_f64(0.1));
+    let beta_u = spec.trader_urgency_beta.max_val(S::from_f64(1e-4));
+
+    // Longer own-side queue reduces fill probability; thicker opposite-side queue crowds out opposite limit orders into market orders that hit own side
+    let opp_boost = S::one() + S::from_f64(0.15) * (q_opp / (q_opp + S::from_f64(5.0)));
+    let p_fill = ((mu_mo * opp_boost) / (mu_mo * opp_boost + q_own)).min_val(S::from_f64(0.99));
+
+    // Marginal trader indifferent between paying +h now vs earning -h with probability p_fill
+    let beta_star = h * (S::one() + p_fill) / (S::one() - p_fill).max_val(S::from_f64(1e-3));
+    let mo_share = beta_u / (beta_u + beta_star);
+    let surplus = mo_share * (beta_u - h) + (S::one() - mo_share) * p_fill * (beta_u + h);
+
+    ParlourLimitOrderCrowdingMetrics {
+        limit_order_fill_probability: p_fill,
+        marginal_submission_threshold: beta_star,
+        market_order_submission_share: mo_share,
+        expected_execution_surplus: surplus,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_parlour_limit_order_queue_crowding_execution_tests {
+    use super::*;
+
+    #[test]
+    fn test_parlour_limit_order_queue_crowding_execution_ad_and_invariants() {
+        let spec = ParlourLimitOrderCrowdingSpec {
+            tick_half_spread: 0.01,
+            own_side_queue_depth: 6.0,
+            opposite_side_queue_depth: 8.0,
+            market_order_arrival_rate: 4.5,
+            trader_urgency_beta: 0.035,
+        };
+        let m = evaluate_parlour_limit_order_queue_crowding_execution(&spec);
+        assert!(m.limit_order_fill_probability > 0.3 && m.limit_order_fill_probability < 0.9);
+        assert!(m.marginal_submission_threshold > 0.01);
+        assert!(m.market_order_submission_share > 0.1 && m.market_order_submission_share < 0.9);
+        assert!(m.expected_execution_surplus > 0.0);
+
+        use ql_ad::Dual;
+        let spec_d = ParlourLimitOrderCrowdingSpec {
+            tick_half_spread: Dual::<5>::variable(0.01, 0),
+            own_side_queue_depth: Dual::<5>::variable(6.0, 1),
+            opposite_side_queue_depth: Dual::<5>::variable(8.0, 2),
+            market_order_arrival_rate: Dual::<5>::variable(4.5, 3),
+            trader_urgency_beta: Dual::<5>::variable(0.035, 4),
+        };
+        let md = evaluate_parlour_limit_order_queue_crowding_execution(&spec_d);
+        assert!((md.expected_execution_surplus.val - m.expected_execution_surplus).abs() < 1e-12);
+        assert!(
+            md.expected_execution_surplus
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

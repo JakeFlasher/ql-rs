@@ -5904,3 +5904,119 @@ mod evaluate_ireland_macro_no_arbitrage_term_structure_tests {
         assert!(md.nominal_bond_yield_bps.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Input specification for the Bekaert, Engstrom & Grenadier (2010) moody-investor
+/// stochastic risk aversion and inflation affine term structure model.
+///
+/// Reference: Bekaert, G., Engstrom, E., & Grenadier, S. R. (2010), "Stock and
+/// Bond Returns with Moody Investors," *Journal of Empirical Finance* 17(5), 867-894.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BekaertEngstromGrenadierTermSpec<S> {
+    /// Expected real consumption growth $g_c$ (decimal).
+    pub real_consumption_growth: S,
+    /// Expected inflation rate $\pi_t$ (decimal).
+    pub expected_inflation: S,
+    /// Investor stochastic local risk aversion state $q_t > 0$.
+    pub investor_risk_aversion_state: S,
+    /// Consumption growth volatility $\sigma_c > 0$.
+    pub consumption_volatility: S,
+    /// Inflation shock volatility $\sigma_\pi > 0$.
+    pub inflation_volatility: S,
+    /// Real-nominal consumption-inflation correlation $\rho_{c,\pi} \in (-1, 1)$.
+    pub consumption_inflation_corr: S,
+    /// Risk-aversion mean-reversion speed $\kappa_q > 0$.
+    pub risk_aversion_mean_reversion: S,
+    /// Bond maturity $\tau > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Analytical outputs from [`evaluate_bekaert_engstrom_grenadier_moody_investor_term_structure`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BekaertEngstromGrenadierTermMetrics<S> {
+    /// Equilibrium real short rate $r_{\text{real},t}$ (in bps).
+    pub real_short_rate_bps: S,
+    /// Moody-investor real bond term premium (in bps).
+    pub moody_investor_real_term_premium_bps: S,
+    /// Inflation risk premium driven by $\rho_{c,\pi}$ and $q_t$ (in bps).
+    pub inflation_risk_premium_bps: S,
+    /// Equilibrium nominal yield $y_t(\tau)$ at maturity $\tau$ (in bps).
+    pub nominal_bond_yield_bps: S,
+}
+
+/// Evaluates the Bekaert, Engstrom & Grenadier (2010) moody-investor real and
+/// nominal bond yield curve and inflation risk premium.
+pub fn evaluate_bekaert_engstrom_grenadier_moody_investor_term_structure<S: Real>(
+    spec: &BekaertEngstromGrenadierTermSpec<S>,
+) -> BekaertEngstromGrenadierTermMetrics<S> {
+    let half = S::from_f64(0.5);
+    let bps = S::from_f64(10000.0);
+    let rho_time = S::from_f64(0.015);
+
+    let g_c = spec.real_consumption_growth;
+    let pi_t = spec.expected_inflation;
+    let q_t = spec.investor_risk_aversion_state.max_val(S::from_f64(0.2));
+    let sig_c = spec.consumption_volatility.max_val(S::from_f64(1e-4));
+    let sig_pi = spec.inflation_volatility.max_val(S::from_f64(1e-4));
+    let rho_cpi = spec
+        .consumption_inflation_corr
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+    let kappa_q = spec.risk_aversion_mean_reversion.max_val(S::from_f64(1e-3));
+    let tau = spec.maturity_years.max_val(S::from_f64(1e-2));
+
+    let b_q = (S::one() - (-kappa_q * tau).exp()) / (kappa_q * tau);
+    let r_real = rho_time + g_c - half * q_t * q_t * sig_c * sig_c;
+
+    // Countercyclical risk aversion amplifies real bond term premium as q_t rises
+    let real_tp = half * (S::one() - b_q) * q_t * sig_c * sig_c * S::from_f64(12.0);
+    // Negative correlation between consumption and inflation (stagflation risk) makes nominal bonds risky
+    let inf_rp =
+        -rho_cpi * q_t * sig_c * sig_pi * (S::one() + half * (S::one() - b_q)) * S::from_f64(15.0);
+    let nom_yield = r_real + pi_t + real_tp + inf_rp;
+
+    BekaertEngstromGrenadierTermMetrics {
+        real_short_rate_bps: r_real * bps,
+        moody_investor_real_term_premium_bps: real_tp * bps,
+        inflation_risk_premium_bps: inf_rp * bps,
+        nominal_bond_yield_bps: nom_yield * bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_bekaert_engstrom_grenadier_moody_investor_term_structure_tests {
+    use super::*;
+
+    #[test]
+    fn test_bekaert_engstrom_grenadier_moody_investor_term_structure_ad_and_invariants() {
+        let spec = BekaertEngstromGrenadierTermSpec {
+            real_consumption_growth: 0.020,
+            expected_inflation: 0.024,
+            investor_risk_aversion_state: 4.5,
+            consumption_volatility: 0.018,
+            inflation_volatility: 0.014,
+            consumption_inflation_corr: -0.35,
+            risk_aversion_mean_reversion: 0.25,
+            maturity_years: 10.0,
+        };
+        let m = evaluate_bekaert_engstrom_grenadier_moody_investor_term_structure(&spec);
+        assert!(m.real_short_rate_bps > 200.0 && m.real_short_rate_bps < 400.0);
+        assert!(m.moody_investor_real_term_premium_bps > 0.0);
+        assert!(m.inflation_risk_premium_bps > 0.0);
+        assert!(m.nominal_bond_yield_bps > 450.0);
+
+        use ql_ad::Dual;
+        let spec_d = BekaertEngstromGrenadierTermSpec {
+            real_consumption_growth: Dual::<6>::variable(0.020, 0),
+            expected_inflation: Dual::<6>::variable(0.024, 1),
+            investor_risk_aversion_state: Dual::<6>::variable(4.5, 2),
+            consumption_volatility: Dual::<6>::variable(0.018, 3),
+            inflation_volatility: Dual::<6>::variable(0.014, 4),
+            consumption_inflation_corr: Dual::<6>::variable(-0.35, 5),
+            risk_aversion_mean_reversion: Dual::<6>::from_value(0.25),
+            maturity_years: Dual::<6>::from_value(10.0),
+        };
+        let md = evaluate_bekaert_engstrom_grenadier_moody_investor_term_structure(&spec_d);
+        assert!((md.nominal_bond_yield_bps.val - m.nominal_bond_yield_bps).abs() < 1e-12);
+        assert!(md.nominal_bond_yield_bps.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

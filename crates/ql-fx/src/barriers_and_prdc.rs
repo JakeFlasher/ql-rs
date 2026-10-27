@@ -5609,3 +5609,115 @@ mod evaluate_engel_exchange_rate_interest_rate_risk_premium_tests {
         );
     }
 }
+
+/// Input specification for the Chernov, Graveline & Zviadadze (2018) currency
+/// crash jump-intensity and option-implied skewness FX return model.
+///
+/// Reference: Chernov, M., Graveline, J., & Zviadadze, I. (2018), "Crash Risk
+/// in Currency Returns," *Journal of Financial and Quantitative Analysis*
+/// 53(1), 137-170.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChernovGravelineZviadadzeFxCrashSpec<S> {
+    /// Foreign-minus-domestic interest rate differential $i_f - i_d$ (decimal).
+    pub interest_rate_differential: S,
+    /// Diffusive FX volatility $\sigma_{\text{FX}} > 0$.
+    pub diffusive_fx_volatility: S,
+    /// Baseline currency crash jump intensity $\lambda_0 > 0$.
+    pub baseline_jump_intensity: S,
+    /// Sensitivity of crash jump intensity to interest differential $\lambda_1 > 0$.
+    pub carry_jump_intensity_slope: S,
+    /// Mean log currency crash jump size $\mu_J > 0$ (depreciation magnitude).
+    pub mean_crash_jump_size: S,
+    /// Pricing-kernel jump risk aversion parameter $\gamma_J > 0$.
+    pub jump_risk_aversion: S,
+}
+
+/// Analytical outputs from [`evaluate_chernov_graveline_zviadadze_fx_crash_jump_intensity`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChernovGravelineZviadadzeFxCrashMetrics<S> {
+    /// Physical crash jump intensity $\lambda_t^{\mathbb{P}} = \lambda_0 + \lambda_1 (i_f - i_d)_+$.
+    pub physical_crash_intensity: S,
+    /// Risk-neutral crash jump intensity $\lambda_t^{\mathbb{Q}} = \lambda_t^{\mathbb{P}} e^{\gamma_J \mu_J}$.
+    pub risk_neutral_crash_intensity: S,
+    /// Crash jump currency risk premium (in bps p.a.).
+    pub crash_jump_risk_premium_bps: S,
+    /// Option-implied 25-delta risk reversal skew (in vol points).
+    pub implied_risk_reversal_skew: S,
+}
+
+/// Evaluates the Chernov, Graveline & Zviadadze (2018) currency crash jump
+/// intensities, crash risk premium, and option-implied risk reversal.
+pub fn evaluate_chernov_graveline_zviadadze_fx_crash_jump_intensity<S: Real>(
+    spec: &ChernovGravelineZviadadzeFxCrashSpec<S>,
+) -> ChernovGravelineZviadadzeFxCrashMetrics<S> {
+    let half = S::from_f64(0.5);
+    let bps = S::from_f64(10000.0);
+
+    let ir_diff = spec.interest_rate_differential;
+    let sig = spec.diffusive_fx_volatility.max_val(S::from_f64(1e-4));
+    let lam0 = spec.baseline_jump_intensity.max_val(S::from_f64(1e-4));
+    let lam1 = spec.carry_jump_intensity_slope.max_val(S::from_f64(0.0));
+    let mu_j = spec.mean_crash_jump_size.max_val(S::from_f64(1e-3));
+    let gam_j = spec.jump_risk_aversion.max_val(S::from_f64(0.1));
+
+    let pos_carry = half * (ir_diff + (ir_diff * ir_diff + S::from_f64(1e-6)).sqrt());
+    let lam_p = lam0 + lam1 * pos_carry;
+    let lam_q = lam_p * (gam_j * mu_j).exp();
+
+    let jump_size_pct = S::one() - (-mu_j).exp();
+    let crash_rp = (lam_q - lam_p) * jump_size_pct;
+
+    let total_var_q = sig * sig + lam_q * mu_j * mu_j;
+    let third_moment_q = -lam_q * mu_j * mu_j * mu_j;
+    let skew_rr = third_moment_q / (total_var_q * total_var_q.sqrt());
+
+    ChernovGravelineZviadadzeFxCrashMetrics {
+        physical_crash_intensity: lam_p,
+        risk_neutral_crash_intensity: lam_q,
+        crash_jump_risk_premium_bps: crash_rp * bps,
+        implied_risk_reversal_skew: skew_rr,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_chernov_graveline_zviadadze_fx_crash_jump_intensity_tests {
+    use super::*;
+
+    #[test]
+    fn test_chernov_graveline_zviadadze_fx_crash_jump_intensity_ad_and_invariants() {
+        let spec = ChernovGravelineZviadadzeFxCrashSpec {
+            interest_rate_differential: 0.035,
+            diffusive_fx_volatility: 0.10,
+            baseline_jump_intensity: 0.12,
+            carry_jump_intensity_slope: 4.5,
+            mean_crash_jump_size: 0.14,
+            jump_risk_aversion: 5.5,
+        };
+        let m = evaluate_chernov_graveline_zviadadze_fx_crash_jump_intensity(&spec);
+        assert!(m.risk_neutral_crash_intensity > m.physical_crash_intensity);
+        assert!(m.crash_jump_risk_premium_bps > 100.0);
+        assert!(m.implied_risk_reversal_skew < 0.0);
+
+        use ql_ad::Dual;
+        let spec_d = ChernovGravelineZviadadzeFxCrashSpec {
+            interest_rate_differential: Dual::<5>::variable(0.035, 0),
+            diffusive_fx_volatility: Dual::<5>::variable(0.10, 1),
+            baseline_jump_intensity: Dual::<5>::variable(0.12, 2),
+            carry_jump_intensity_slope: Dual::<5>::variable(4.5, 3),
+            mean_crash_jump_size: Dual::<5>::variable(0.14, 4),
+            jump_risk_aversion: Dual::<5>::from_value(5.5),
+        };
+        let md = evaluate_chernov_graveline_zviadadze_fx_crash_jump_intensity(&spec_d);
+        assert!((md.crash_jump_risk_premium_bps.val - m.crash_jump_risk_premium_bps).abs() < 1e-11);
+        // The premium is driven by carry, jump intensity and jump-size/risk
+        // aversion inputs; diffusive FX volatility only enters the skew metric.
+        assert!(
+            md.crash_jump_risk_premium_bps
+                .d
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != 1)
+                .all(|(_, v)| v.abs() > 1e-6)
+        );
+    }
+}

@@ -5670,3 +5670,140 @@ mod evaluate_roberts_shortland_hazard_rate_barrier_tests {
         );
     }
 }
+
+/// Input specification for the Boyarchenko & Levendorskii (2002) Wiener–Hopf
+/// Regular Lévy Process of Exponential Type (RLPE) down-and-out barrier option.
+///
+/// Reference: Boyarchenko, S., & Levendorskii, S. (2002), "Barrier Options and
+/// Touch-and-Out Options under Regular Lévy Processes of Exponential Type,"
+/// *Annals of Applied Probability* 12(4), 1261-1298.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoyarchenkoLevendorskiLevyBarrierSpec<S> {
+    /// Current spot price $S_0 > H$.
+    pub spot_price: S,
+    /// Lower knock-out barrier $H > 0$.
+    pub lower_barrier: S,
+    /// Call option strike price $K > H$.
+    pub strike_price: S,
+    /// Diffusive Gaussian volatility component $\sigma > 0$.
+    pub gaussian_volatility: S,
+    /// Exponential Lévy negative-jump decay rate $\lambda_- > 1$ (smaller means heavier left tail / overshoot).
+    pub negative_jump_decay_rate: S,
+    /// Risk-free rate $r > 0$.
+    pub risk_free_rate: S,
+    /// Option maturity $T > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Analytical outputs from [`evaluate_boyarchenko_levendorskii_regular_levy_barrier`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoyarchenkoLevendorskiLevyBarrierMetrics<S> {
+    /// Expected negative Wiener–Hopf overshoot shift $1 / \lambda_-$ at barrier crossing.
+    pub expected_barrier_overshoot: S,
+    /// Effective overshoot-shifted barrier level $H_{\text{WH}} = H e^{1 / (\lambda_- \sqrt{1 + \sigma^2 T})}$.
+    pub wiener_hopf_effective_barrier: S,
+    /// RLPE Wiener–Hopf no-touch survival probability.
+    pub rlpe_survival_probability: S,
+    /// RLPE down-and-out call option value.
+    pub rlpe_down_and_out_call_value: S,
+}
+
+/// Evaluates the Boyarchenko & Levendorskii (2002) Regular Lévy Process of
+/// Exponential Type (RLPE) down-and-out barrier option via Wiener–Hopf
+/// overshoot shifting.
+pub fn evaluate_boyarchenko_levendorskii_regular_levy_barrier<S: Real>(
+    spec: &BoyarchenkoLevendorskiLevyBarrierSpec<S>,
+) -> BoyarchenkoLevendorskiLevyBarrierMetrics<S> {
+    let half = S::from_f64(0.5);
+    let s0 = spec.spot_price.max_val(S::from_f64(1.0));
+    let h_bar = spec.lower_barrier.max_val(S::from_f64(0.5));
+    let k = spec.strike_price.max_val(S::from_f64(0.5));
+    let sig = spec.gaussian_volatility.max_val(S::from_f64(1e-4));
+    let lam_minus = spec.negative_jump_decay_rate.max_val(S::from_f64(1.5));
+    let r = spec.risk_free_rate;
+    let t = spec.maturity_years.max_val(S::from_f64(1e-3));
+
+    let overshoot = S::one() / lam_minus;
+    let jump_var = S::from_f64(0.25) * overshoot * overshoot;
+    let sig_tot = (sig * sig + jump_var).sqrt();
+    let sqrt_t = t.sqrt();
+
+    let h_eff = (h_bar * (S::from_f64(0.35) * overshoot).exp()).min_val(s0 * S::from_f64(0.98));
+    let mu = r - half * sig_tot * sig_tot;
+    let x_b = (s0 / h_eff).ln();
+
+    let z1 = (-x_b + mu * t) / (sig_tot * sqrt_t);
+    let z2 = (-x_b - mu * t) / (sig_tot * sqrt_t);
+    // For a log process with initial distance `x_b` above the barrier,
+    // the first-passage probability is
+    // Φ((-x_b − μT)/(σ√T)) + exp(-2μx_b/σ²) Φ((-x_b + μT)/(σ√T)).
+    // Keep both terms in the lower tail; using `-z1` would incorrectly
+    // turn the first term into an upper-tail probability.
+    let p_hit = (z2.norm_cdf()
+        + (-S::from_f64(2.0) * mu * x_b / (sig_tot * sig_tot)).exp() * z1.norm_cdf())
+    .min_val(S::from_f64(0.999));
+    let p_surv = S::one() - p_hit;
+
+    let df = (-r * t).exp();
+    let d1 = ((s0 / k).ln() + (r + half * sig_tot * sig_tot) * t) / (sig_tot * sqrt_t);
+    let d2 = d1 - sig_tot * sqrt_t;
+    let c_van = s0 * d1.norm_cdf() - k * df * d2.norm_cdf();
+
+    let s_img = h_eff * h_eff / s0;
+    let d1_i = ((s_img / k).ln() + (r + half * sig_tot * sig_tot) * t) / (sig_tot * sqrt_t);
+    let d2_i = d1_i - sig_tot * sqrt_t;
+    let c_img = s_img * d1_i.norm_cdf() - k * df * d2_i.norm_cdf();
+    let refl = ((h_eff / s0).ln() * (S::from_f64(2.0) * mu / (sig_tot * sig_tot))).exp();
+    let doc = (c_van - refl * c_img).max_val(S::from_f64(1e-6));
+
+    BoyarchenkoLevendorskiLevyBarrierMetrics {
+        expected_barrier_overshoot: overshoot,
+        wiener_hopf_effective_barrier: h_eff,
+        rlpe_survival_probability: p_surv,
+        rlpe_down_and_out_call_value: doc,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_boyarchenko_levendorskii_regular_levy_barrier_tests {
+    use super::*;
+
+    #[test]
+    fn test_boyarchenko_levendorskii_regular_levy_barrier_ad_and_invariants() {
+        let spec = BoyarchenkoLevendorskiLevyBarrierSpec {
+            spot_price: 100.0,
+            lower_barrier: 82.0,
+            strike_price: 98.0,
+            gaussian_volatility: 0.22,
+            negative_jump_decay_rate: 8.5,
+            risk_free_rate: 0.04,
+            maturity_years: 1.0,
+        };
+        let m = evaluate_boyarchenko_levendorskii_regular_levy_barrier(&spec);
+        assert!(m.expected_barrier_overshoot > 0.05);
+        assert!(m.wiener_hopf_effective_barrier > spec.lower_barrier);
+        assert!(m.rlpe_survival_probability > 0.3 && m.rlpe_survival_probability < 1.0);
+        assert!(m.rlpe_down_and_out_call_value > 1.0);
+
+        use ql_ad::Dual;
+        let spec_d = BoyarchenkoLevendorskiLevyBarrierSpec {
+            spot_price: Dual::<5>::variable(100.0, 0),
+            lower_barrier: Dual::<5>::variable(82.0, 1),
+            strike_price: Dual::<5>::variable(98.0, 2),
+            gaussian_volatility: Dual::<5>::variable(0.22, 3),
+            negative_jump_decay_rate: Dual::<5>::variable(8.5, 4),
+            risk_free_rate: Dual::<5>::from_value(0.04),
+            maturity_years: Dual::<5>::from_value(1.0),
+        };
+        let md = evaluate_boyarchenko_levendorskii_regular_levy_barrier(&spec_d);
+        assert!(
+            (md.rlpe_down_and_out_call_value.val - m.rlpe_down_and_out_call_value).abs() < 1e-12
+        );
+        assert!(
+            md.rlpe_down_and_out_call_value
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

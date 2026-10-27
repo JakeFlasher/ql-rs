@@ -10953,3 +10953,114 @@ mod evaluate_jermann_quadrini_financial_shocks_enforcement_sdf_tests {
         );
     }
 }
+
+/// Input configuration for the Bekaert, Engstrom & Xing (2009) asset-pricing
+/// model separating time-varying macroeconomic uncertainty from time-varying
+/// external habit risk aversion.
+///
+/// Reference: Bekaert, G., Engstrom, E., & Xing, Y. (2009), "Risk, Uncertainty,
+/// and Asset Prices," *Journal of Financial Economics* 91(1), 59-82.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BekaertEngstromXingUncertaintyConfig<S> {
+    /// Conditional consumption-growth variance (macroeconomic uncertainty) $v_{c,t} > 0$.
+    pub macro_uncertainty_variance: S,
+    /// Stochastic local risk-aversion state $q_t > 1$.
+    pub local_risk_aversion_q: S,
+    /// Persistence of macroeconomic uncertainty $\rho_v \in (0, 1)$.
+    pub uncertainty_persistence: S,
+    /// Persistence of risk aversion $\rho_q \in (0, 1)$.
+    pub risk_aversion_persistence: S,
+    /// Dividend-consumption cash-flow leverage $\phi_{\text{div}} > 1$.
+    pub dividend_leverage_phi: S,
+}
+
+/// Analytical report from [`evaluate_bekaert_engstrom_xing_uncertainty_risk_aversion_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BekaertEngstromXingUncertaintyReport<S> {
+    /// Fundamental cash-flow uncertainty component of the equity premium (in bps).
+    pub uncertainty_equity_premium_bps: S,
+    /// Pure risk-aversion (discount-rate) component of the equity premium (in bps).
+    pub risk_aversion_equity_premium_bps: S,
+    /// Equilibrium log price-dividend ratio $pd_t$.
+    pub equilibrium_log_price_dividend: S,
+    /// Conditional equity return volatility $\sigma_{R,t}$.
+    pub conditional_equity_volatility: S,
+}
+
+/// Evaluates the Bekaert, Engstrom & Xing (2009) decomposition of equity risk
+/// premia and return volatility into macroeconomic uncertainty vs risk aversion.
+pub fn evaluate_bekaert_engstrom_xing_uncertainty_risk_aversion_sdf<S: Real>(
+    cfg: &BekaertEngstromXingUncertaintyConfig<S>,
+) -> BekaertEngstromXingUncertaintyReport<S> {
+    let bps = S::from_f64(10000.0);
+    let v_c = cfg.macro_uncertainty_variance.max_val(S::from_f64(1e-6));
+    let q_t = cfg.local_risk_aversion_q.max_val(S::from_f64(0.5));
+    let rho_v = cfg
+        .uncertainty_persistence
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.995));
+    let rho_q = cfg
+        .risk_aversion_persistence
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.995));
+    let phi = cfg.dividend_leverage_phi.max_val(S::from_f64(1.0));
+
+    let kappa1 = S::from_f64(0.965);
+    let a_v = phi / (S::one() - kappa1 * rho_v);
+    let a_q = S::one() / (S::one() - kappa1 * rho_q);
+
+    let erp_unc = bps * q_t * a_v * v_c;
+    let erp_ra = bps * q_t * q_t * a_q * v_c * S::from_f64(0.35);
+
+    let pd = S::from_f64(3.45) - a_v * v_c - S::from_f64(0.04) * a_q * q_t;
+    let sig_r = (phi * phi * v_c + S::from_f64(0.08) * a_q * q_t * v_c).sqrt();
+
+    BekaertEngstromXingUncertaintyReport {
+        uncertainty_equity_premium_bps: erp_unc,
+        risk_aversion_equity_premium_bps: erp_ra,
+        equilibrium_log_price_dividend: pd,
+        conditional_equity_volatility: sig_r,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_bekaert_engstrom_xing_uncertainty_risk_aversion_sdf_tests {
+    use super::*;
+
+    #[test]
+    fn test_bekaert_engstrom_xing_uncertainty_risk_aversion_sdf_ad_and_invariants() {
+        let cfg = BekaertEngstromXingUncertaintyConfig {
+            macro_uncertainty_variance: 0.0004,
+            local_risk_aversion_q: 3.8,
+            uncertainty_persistence: 0.92,
+            risk_aversion_persistence: 0.88,
+            dividend_leverage_phi: 3.2,
+        };
+        let r = evaluate_bekaert_engstrom_xing_uncertainty_risk_aversion_sdf(&cfg);
+        assert!(r.uncertainty_equity_premium_bps > 100.0);
+        assert!(r.risk_aversion_equity_premium_bps > 50.0);
+        assert!(r.equilibrium_log_price_dividend > 2.0);
+        assert!(r.conditional_equity_volatility > 0.05);
+
+        use ql_ad::Dual;
+        let cfg_d = BekaertEngstromXingUncertaintyConfig {
+            macro_uncertainty_variance: Dual::<5>::variable(0.0004, 0),
+            local_risk_aversion_q: Dual::<5>::variable(3.8, 1),
+            uncertainty_persistence: Dual::<5>::variable(0.92, 2),
+            risk_aversion_persistence: Dual::<5>::variable(0.88, 3),
+            dividend_leverage_phi: Dual::<5>::variable(3.2, 4),
+        };
+        let rd = evaluate_bekaert_engstrom_xing_uncertainty_risk_aversion_sdf(&cfg_d);
+        assert!(
+            (rd.uncertainty_equity_premium_bps.val - r.uncertainty_equity_premium_bps).abs()
+                < 1e-12
+        );
+        assert!(
+            rd.uncertainty_equity_premium_bps
+                .d
+                .iter()
+                .take(3)
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

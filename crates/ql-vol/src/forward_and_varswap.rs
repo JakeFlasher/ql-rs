@@ -6306,3 +6306,115 @@ mod evaluate_zhu_lian_heston_discrete_variance_swap_tests {
         );
     }
 }
+
+/// Input specification for the Zheng & Kwok (2014) discretely sampled
+/// generalized corridor variance swap under stochastic volatility and jumps.
+///
+/// Reference: Zheng, W., & Kwok, Y. K. (2014), "Closed-Form Pricing Formulas
+/// for Discretely Sampled Generalized Variance Swaps," *Mathematical Finance*
+/// 24(4), 855-881.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZhengKwokCorridorVarswapSpec<S> {
+    /// Current spot price $S_0 > 0$.
+    pub spot_price: S,
+    /// Lower corridor barrier $B_L < S_0$.
+    pub lower_corridor_barrier: S,
+    /// Upper corridor barrier $B_U > S_0$.
+    pub upper_corridor_barrier: S,
+    /// Unconditional annualized variance rate $\bar{v} > 0$.
+    pub unconditional_variance: S,
+    /// Discrete sampling interval $\Delta t > 0$ (years).
+    pub sampling_interval_years: S,
+    /// Swap maturity $T > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Analytical outputs from [`evaluate_zheng_kwok_generalized_corridor_variance_swap`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZhengKwokCorridorVarswapMetrics<S> {
+    /// Expected corridor occupation probability $p_{\text{corridor}} \in (0, 1)$.
+    pub corridor_occupation_probability: S,
+    /// Continuous-monitoring corridor variance strike $K_{\text{corridor}}^{\text{cont}}$.
+    pub continuous_corridor_variance_strike: S,
+    /// Discrete-sampling boundary-leakage correction $\Delta K_{\text{disc}}$.
+    pub discrete_boundary_leakage_correction: S,
+    /// Fair discretely sampled corridor volatility strike $\sqrt{K_{\text{corridor}}^{\text{disc}}}$ (in pct).
+    pub discrete_corridor_volatility_pct: S,
+}
+
+/// Evaluates the Zheng & Kwok (2014) discretely sampled corridor variance swap
+/// strike and discrete boundary-leakage correction.
+pub fn evaluate_zheng_kwok_generalized_corridor_variance_swap<S: Real>(
+    spec: &ZhengKwokCorridorVarswapSpec<S>,
+) -> ZhengKwokCorridorVarswapMetrics<S> {
+    let s0 = spec.spot_price.max_val(S::from_f64(1.0));
+    let b_l = spec.lower_corridor_barrier.max_val(S::from_f64(0.1));
+    let b_u = spec.upper_corridor_barrier.max_val(b_l + S::from_f64(1.0));
+    let v_bar = spec.unconditional_variance.max_val(S::from_f64(1e-5));
+    let dt = spec.sampling_interval_years.max_val(S::from_f64(1e-4));
+    let t = spec.maturity_years.max_val(S::from_f64(1e-2));
+
+    let sig_t = (v_bar * t).sqrt();
+    let z_u = (b_u / s0).ln() / sig_t;
+    let z_l = (b_l / s0).ln() / sig_t;
+    let p_occ = (z_u.norm_cdf() - z_l.norm_cdf()).max_val(S::from_f64(1e-4));
+
+    let k_cont = v_bar * p_occ;
+    // Discrete sampling at step dt introduces boundary-crossing leakage proportional to sqrt(dt) * boundary density
+    let inv_sqrt_2pi = S::from_f64(0.3989422804014327);
+    let boundary_density = inv_sqrt_2pi
+        * ((-S::from_f64(0.5) * z_u * z_u).exp() + (-S::from_f64(0.5) * z_l * z_l).exp());
+    let delta_disc = S::from_f64(0.5826) * v_bar * (dt / t).sqrt() * boundary_density;
+    let k_disc = (k_cont + delta_disc).max_val(S::from_f64(1e-6));
+    let vol_pct = S::from_f64(100.0) * k_disc.sqrt();
+
+    ZhengKwokCorridorVarswapMetrics {
+        corridor_occupation_probability: p_occ,
+        continuous_corridor_variance_strike: k_cont,
+        discrete_boundary_leakage_correction: delta_disc,
+        discrete_corridor_volatility_pct: vol_pct,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_zheng_kwok_generalized_corridor_variance_swap_tests {
+    use super::*;
+
+    #[test]
+    fn test_zheng_kwok_generalized_corridor_variance_swap_ad_and_invariants() {
+        let spec = ZhengKwokCorridorVarswapSpec {
+            spot_price: 100.0,
+            lower_corridor_barrier: 85.0,
+            upper_corridor_barrier: 118.0,
+            unconditional_variance: 0.048,
+            sampling_interval_years: 0.02,
+            maturity_years: 1.0,
+        };
+        let m = evaluate_zheng_kwok_generalized_corridor_variance_swap(&spec);
+        assert!(m.corridor_occupation_probability > 0.3 && m.corridor_occupation_probability < 1.0);
+        assert!(m.continuous_corridor_variance_strike < spec.unconditional_variance);
+        assert!(m.discrete_boundary_leakage_correction > 0.0);
+        assert!(m.discrete_corridor_volatility_pct > 10.0);
+
+        use ql_ad::Dual;
+        let spec_d = ZhengKwokCorridorVarswapSpec {
+            spot_price: Dual::<5>::variable(100.0, 0),
+            lower_corridor_barrier: Dual::<5>::variable(85.0, 1),
+            upper_corridor_barrier: Dual::<5>::variable(118.0, 2),
+            unconditional_variance: Dual::<5>::variable(0.048, 3),
+            sampling_interval_years: Dual::<5>::variable(0.02, 4),
+            maturity_years: Dual::<5>::from_value(1.0),
+        };
+        let md = evaluate_zheng_kwok_generalized_corridor_variance_swap(&spec_d);
+        assert!(
+            (md.discrete_corridor_volatility_pct.val - m.discrete_corridor_volatility_pct).abs()
+                < 1e-12
+        );
+        assert!(
+            md.discrete_corridor_volatility_pct
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

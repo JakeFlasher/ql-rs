@@ -6640,3 +6640,124 @@ mod evaluate_ng_pirrong_fundamentals_metal_spread_tests {
         );
     }
 }
+
+/// Input specification for the Benth, Cartea & Kiesel (2008) electricity forward
+/// risk premium model under certainty equivalence with non-storable spike jumps
+/// and producer/retailer hedging pressure.
+///
+/// Reference: Benth, F. E., Cartea, Á., & Kiesel, R. (2008), "Pricing Forward
+/// Contracts in Power Markets by the Certainty Equivalence Principle: Explaining
+/// the Sign of the Market Risk Premium," *Journal of Banking & Finance* 32(10),
+/// 2006-2021.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BenthCarteaKieselPowerForwardSpec<S> {
+    /// Expected spot electricity price at delivery $\mathbb{E}^{\mathbb{P}}[S_T] > 0$.
+    pub expected_spot_power_price: S,
+    /// Diffusive spot volatility $\sigma_S > 0$.
+    pub diffusive_spot_volatility: S,
+    /// Positive spike jump intensity $\lambda_{\text{spike}} > 0$.
+    pub spike_jump_intensity: S,
+    /// Mean positive spike jump size $\mu_J > 0$.
+    pub mean_spike_jump_size: S,
+    /// Retailer vs generator risk-aversion imbalance $\theta_{\text{imb}}$ (positive when retailers dominate short-end).
+    pub retailer_generator_risk_imbalance: S,
+    /// Spike mean-reversion speed $\kappa_{\text{spike}} > 0$.
+    pub spike_mean_reversion: S,
+    /// Time to delivery $T > 0$ (years).
+    pub delivery_horizon_years: S,
+}
+
+/// Analytical outputs from [`evaluate_benth_cartea_kiesel_power_forward_risk_premium`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BenthCarteaKieselPowerForwardMetrics<S> {
+    /// Short-maturity retailer spike-fear premium component.
+    pub retailer_spike_risk_premium: S,
+    /// Long-maturity generator diffusive hedging discount component.
+    pub generator_hedging_discount: S,
+    /// Net market risk premium $F(0, T) - \mathbb{E}^{\mathbb{P}}[S_T]$.
+    pub net_power_forward_risk_premium: S,
+    /// Equilibrium electricity forward price $F(0, T)$.
+    pub equilibrium_power_forward_price: S,
+}
+
+/// Evaluates the Benth, Cartea & Kiesel (2008) certainty-equivalence power
+/// forward price and sign-switching market risk premium.
+pub fn evaluate_benth_cartea_kiesel_power_forward_risk_premium<S: Real>(
+    spec: &BenthCarteaKieselPowerForwardSpec<S>,
+) -> BenthCarteaKieselPowerForwardMetrics<S> {
+    let e_spot = spec.expected_spot_price_safe();
+    let sig_s = spec.diffusive_spot_volatility.max_val(S::from_f64(1e-4));
+    let lam_j = spec.spike_jump_intensity.max_val(S::from_f64(1e-4));
+    let mu_j = spec.mean_spike_jump_size.max_val(S::from_f64(1e-4));
+    let imb = spec.retailer_generator_risk_imbalance;
+    let kappa_j = spec.spike_mean_reversion.max_val(S::from_f64(0.1));
+    let t = spec.delivery_horizon_years.max_val(S::from_f64(1e-3));
+
+    // Short-maturity spike premium decays exponentially at spike mean-reversion rate kappa_j
+    let spike_decay = (-kappa_j * t).exp();
+    let spike_prem = e_spot * lam_j * ((imb * mu_j).exp() - S::one()) * spike_decay;
+
+    // Long-maturity diffusive hedging pressure from generators (who are net short forward)
+    let gen_disc = e_spot * S::from_f64(0.5) * sig_s * sig_s * (S::one() - spike_decay);
+
+    let net_rp = spike_prem - gen_disc;
+    let f_price = e_spot + net_rp;
+
+    BenthCarteaKieselPowerForwardMetrics {
+        retailer_spike_risk_premium: spike_prem,
+        generator_hedging_discount: gen_disc,
+        net_power_forward_risk_premium: net_rp,
+        equilibrium_power_forward_price: f_price,
+    }
+}
+
+impl<S: Real> BenthCarteaKieselPowerForwardSpec<S> {
+    #[inline]
+    fn expected_spot_price_safe(&self) -> S {
+        self.expected_spot_power_price.max_val(S::from_f64(1.0))
+    }
+}
+
+#[cfg(test)]
+mod evaluate_benth_cartea_kiesel_power_forward_risk_premium_tests {
+    use super::*;
+
+    #[test]
+    fn test_benth_cartea_kiesel_power_forward_risk_premium_ad_and_invariants() {
+        let spec = BenthCarteaKieselPowerForwardSpec {
+            expected_spot_power_price: 65.0,
+            diffusive_spot_volatility: 0.35,
+            spike_jump_intensity: 0.40,
+            mean_spike_jump_size: 0.55,
+            retailer_generator_risk_imbalance: 0.45,
+            spike_mean_reversion: 3.50,
+            delivery_horizon_years: 0.25,
+        };
+        let m = evaluate_benth_cartea_kiesel_power_forward_risk_premium(&spec);
+        assert!(m.retailer_spike_risk_premium > 0.0);
+        assert!(m.generator_hedging_discount > 0.0);
+        assert!(m.equilibrium_power_forward_price > 60.0);
+
+        use ql_ad::Dual;
+        let spec_d = BenthCarteaKieselPowerForwardSpec {
+            expected_spot_power_price: Dual::<5>::variable(65.0, 0),
+            diffusive_spot_volatility: Dual::<5>::variable(0.35, 1),
+            spike_jump_intensity: Dual::<5>::variable(0.40, 2),
+            mean_spike_jump_size: Dual::<5>::variable(0.55, 3),
+            retailer_generator_risk_imbalance: Dual::<5>::variable(0.45, 4),
+            spike_mean_reversion: Dual::<5>::from_value(3.50),
+            delivery_horizon_years: Dual::<5>::from_value(0.25),
+        };
+        let md = evaluate_benth_cartea_kiesel_power_forward_risk_premium(&spec_d);
+        assert!(
+            (md.equilibrium_power_forward_price.val - m.equilibrium_power_forward_price).abs()
+                < 1e-12
+        );
+        assert!(
+            md.equilibrium_power_forward_price
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

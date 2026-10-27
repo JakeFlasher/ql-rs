@@ -11239,3 +11239,109 @@ mod evaluate_brigo_capponi_pallavicini_papatheodorou_collateral_cva_tests {
         );
     }
 }
+
+/// Input specification for the Crépey & Song (2016) counterparty risk and
+/// funding XVA model beyond the immersion $(H)$-hypothesis with default-jump
+/// wrong-way exposure jump.
+///
+/// Reference: Crépey, S., & Song, S. (2016), "Counterparty Risk and Funding:
+/// Immersion and Beyond," *Finance and Stochastics* 20(4), 901-930.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CrepeySongImmersionBeyondXvaSpec<S> {
+    /// Pre-default baseline expected positive exposure $EPE_0 > 0$.
+    pub pre_default_epe: S,
+    /// Relative exposure jump at counterparty default $\Delta_{\text{WWR}} > 0$ (violation of immersion).
+    pub default_exposure_jump_ratio: S,
+    /// Counterparty pre-default hazard rate $\lambda_C > 0$.
+    pub counterparty_hazard_rate: S,
+    /// Unsecured funding spread over OIS $s_F > 0$.
+    pub funding_spread: S,
+    /// Counterparty loss given default $LGD_C \in (0, 1]$.
+    pub counterparty_lgd: S,
+    /// Portfolio maturity $T > 0$ (years).
+    pub maturity_years: S,
+}
+
+/// Analytical outputs from [`evaluate_crepey_song_immersion_beyond_wrong_way_xva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CrepeySongImmersionBeyondXvaMetrics<S> {
+    /// Immersion-baseline CVA under the $(H)$-hypothesis $\text{CVA}_{\text{immersion}}$.
+    pub immersion_baseline_cva: S,
+    /// Non-immersion wrong-way jump surcharge $\Delta \text{CVA}_{\text{beyond}}$.
+    pub non_immersion_wwr_surcharge: S,
+    /// Survival-weighted funding valuation adjustment $\text{FVA}$.
+    pub survival_weighted_fva: S,
+    /// Total XVA charge $\text{XVA}_{\text{total}} = \text{CVA}_{\text{immersion}} + \Delta \text{CVA}_{\text{beyond}} + \text{FVA}$.
+    pub total_beyond_immersion_xva: S,
+}
+
+/// Evaluates the Crépey & Song (2016) CVA and FVA under non-immersion
+/// wrong-way default exposure jumps.
+pub fn evaluate_crepey_song_immersion_beyond_wrong_way_xva<S: Real>(
+    spec: &CrepeySongImmersionBeyondXvaSpec<S>,
+) -> CrepeySongImmersionBeyondXvaMetrics<S> {
+    let epe0 = spec.pre_default_epe.max_val(S::from_f64(1e-4));
+    let j_wwr = spec.default_exposure_jump_ratio.max_val(S::from_f64(0.0));
+    let lam_c = spec.counterparty_hazard_rate.max_val(S::from_f64(1e-4));
+    let s_f = spec.funding_spread.max_val(S::from_f64(1e-5));
+    let lgd = spec
+        .counterparty_lgd
+        .max_val(S::from_f64(0.05))
+        .min_val(S::one());
+    let t = spec.maturity_years.max_val(S::from_f64(0.1));
+
+    let pd_c = S::one() - (-lam_c * t).exp();
+    let cva_imm = lgd * epe0 * pd_c;
+    let cva_surcharge = lgd * epe0 * j_wwr * pd_c;
+
+    let eff_annuity = pd_c / lam_c;
+    let fva = s_f * epe0 * (S::one() + S::from_f64(0.5) * j_wwr * pd_c) * eff_annuity;
+    let xva_tot = cva_imm + cva_surcharge + fva;
+
+    CrepeySongImmersionBeyondXvaMetrics {
+        immersion_baseline_cva: cva_imm,
+        non_immersion_wwr_surcharge: cva_surcharge,
+        survival_weighted_fva: fva,
+        total_beyond_immersion_xva: xva_tot,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_crepey_song_immersion_beyond_wrong_way_xva_tests {
+    use super::*;
+
+    #[test]
+    fn test_crepey_song_immersion_beyond_wrong_way_xva_ad_and_invariants() {
+        let spec = CrepeySongImmersionBeyondXvaSpec {
+            pre_default_epe: 100.0,
+            default_exposure_jump_ratio: 0.35,
+            counterparty_hazard_rate: 0.025,
+            funding_spread: 0.0085,
+            counterparty_lgd: 0.60,
+            maturity_years: 4.0,
+        };
+        let m = evaluate_crepey_song_immersion_beyond_wrong_way_xva(&spec);
+        assert!(m.immersion_baseline_cva > 4.0);
+        assert!(m.non_immersion_wwr_surcharge > 1.0);
+        assert!(m.survival_weighted_fva > 2.0);
+        assert!(m.total_beyond_immersion_xva > m.immersion_baseline_cva);
+
+        use ql_ad::Dual;
+        let spec_d = CrepeySongImmersionBeyondXvaSpec {
+            pre_default_epe: Dual::<5>::variable(100.0, 0),
+            default_exposure_jump_ratio: Dual::<5>::variable(0.35, 1),
+            counterparty_hazard_rate: Dual::<5>::variable(0.025, 2),
+            funding_spread: Dual::<5>::variable(0.0085, 3),
+            counterparty_lgd: Dual::<5>::variable(0.60, 4),
+            maturity_years: Dual::<5>::from_value(4.0),
+        };
+        let md = evaluate_crepey_song_immersion_beyond_wrong_way_xva(&spec_d);
+        assert!((md.total_beyond_immersion_xva.val - m.total_beyond_immersion_xva).abs() < 1e-12);
+        assert!(
+            md.total_beyond_immersion_xva
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

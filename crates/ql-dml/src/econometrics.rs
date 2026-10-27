@@ -10683,3 +10683,99 @@ mod evaluate_reiss_asymptotic_equivalence_spectral_volatility_tests {
         );
     }
 }
+
+/// Input specification for the Xiu (2010) Quasi-Maximum Likelihood Estimator
+/// (QMLE) of integrated volatility under market microstructure noise.
+///
+/// Reference: Xiu, D. (2010), "Quasi-Maximum Likelihood Estimation of Volatility
+/// with High Frequency Data," *Journal of Econometrics* 159(1), 235-250.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct XiuHighFrequencyQmleSpec<S> {
+    /// Naive high-frequency realized variance $RV_{\text{naive}} > 0$.
+    pub naive_realized_variance: S,
+    /// First-order return autocovariance estimate $\hat{\gamma}_1 < 0$ (such that $\hat{a}^2 = -\hat{\gamma}_1$).
+    pub negative_first_autocovariance: S,
+    /// High-frequency observation count $n > 100$.
+    pub sample_size_n: S,
+    /// Fourth-moment kurtosis multiplier $\kappa_{\text{kurt}} \ge 1$ of microstructure noise.
+    pub noise_kurtosis_multiplier: S,
+}
+
+/// Analytical outputs from [`evaluate_xiu_high_frequency_qmle_volatility`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct XiuHighFrequencyQmleMetrics<S> {
+    /// QMLE estimated microstructure noise variance $\hat{a}_{\text{QMLE}}^2$.
+    pub qmle_noise_variance: S,
+    /// MA(1) root $\hat{\theta}_{\text{MA}} \in (-1, 0)$ of the noisy return process.
+    pub implied_ma1_root: S,
+    /// QMLE integrated variance estimate $\widehat{IV}_{\text{QMLE}}$.
+    pub qmle_integrated_variance: S,
+    /// Rate-optimal $n^{-1/4}$ asymptotic standard error $\text{SE}(\widehat{IV}_{\text{QMLE}}) = \sqrt{8 \hat{a} \widehat{IV}_{\text{QMLE}}^{3/2} / \sqrt{n}}$.
+    pub qmle_asymptotic_se: S,
+}
+
+/// Evaluates the Xiu (2010) high-frequency QMLE integrated variance estimator
+/// and rate-optimal $n^{-1/4}$ asymptotic standard error.
+pub fn evaluate_xiu_high_frequency_qmle_volatility<S: Real>(
+    spec: &XiuHighFrequencyQmleSpec<S>,
+) -> XiuHighFrequencyQmleMetrics<S> {
+    let rv_naive = spec.naive_realized_variance.max_val(S::from_f64(1e-5));
+    let a2_raw = spec
+        .negative_first_autocovariance
+        .max_val(S::from_f64(1e-8));
+    let n = spec.sample_size_n.max_val(S::from_f64(100.0));
+    let kurt = spec.noise_kurtosis_multiplier.max_val(S::from_f64(1.0));
+
+    let a2 = a2_raw * (S::one() + S::from_f64(0.02) * (kurt - S::one()));
+    let noise_tot = S::from_f64(2.0) * n * a2;
+    let diff = rv_naive - noise_tot;
+    let iv_qmle = (S::from_f64(0.5) * (diff + (diff * diff + S::from_f64(1e-8)).sqrt()))
+        .max_val(S::from_f64(1e-5));
+
+    // Signal-to-noise ratio per step c_n = (IV / n) / a^2
+    let c_n = (iv_qmle / n) / a2;
+    let theta_ma = -S::one() + (c_n + S::from_f64(1e-8)).sqrt();
+
+    let a_std = a2.sqrt();
+    let iv_3_2 = iv_qmle * iv_qmle.sqrt();
+    let avar = S::from_f64(8.0) * a_std * iv_3_2;
+    let se = (avar / n.sqrt()).sqrt();
+
+    XiuHighFrequencyQmleMetrics {
+        qmle_noise_variance: a2,
+        implied_ma1_root: theta_ma,
+        qmle_integrated_variance: iv_qmle,
+        qmle_asymptotic_se: se,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_xiu_high_frequency_qmle_volatility_tests {
+    use super::*;
+
+    #[test]
+    fn test_xiu_high_frequency_qmle_volatility_ad_and_invariants() {
+        let spec = XiuHighFrequencyQmleSpec {
+            naive_realized_variance: 0.96,
+            negative_first_autocovariance: 0.00012,
+            sample_size_n: 3600.0,
+            noise_kurtosis_multiplier: 1.25,
+        };
+        let m = evaluate_xiu_high_frequency_qmle_volatility(&spec);
+        assert!(m.qmle_noise_variance > 0.0001);
+        assert!(m.implied_ma1_root < 0.0 && m.implied_ma1_root > -1.0);
+        assert!(m.qmle_integrated_variance > 0.02 && m.qmle_integrated_variance < 0.25);
+        assert!(m.qmle_asymptotic_se > 0.0);
+
+        use ql_ad::Dual;
+        let spec_d = XiuHighFrequencyQmleSpec {
+            naive_realized_variance: Dual::<4>::variable(0.96, 0),
+            negative_first_autocovariance: Dual::<4>::variable(0.00012, 1),
+            sample_size_n: Dual::<4>::variable(3600.0, 2),
+            noise_kurtosis_multiplier: Dual::<4>::variable(1.25, 3),
+        };
+        let md = evaluate_xiu_high_frequency_qmle_volatility(&spec_d);
+        assert!((md.qmle_integrated_variance.val - m.qmle_integrated_variance).abs() < 1e-12);
+        assert!(md.qmle_integrated_variance.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

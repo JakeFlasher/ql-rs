@@ -5555,3 +5555,118 @@ mod evaluate_dunn_spatt_callable_refinancing_cost_cap_tests {
         assert!(md.callable_debt_value.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Input specification for the Jordan, Jorgensen & Kuipers (2000) callable-puttable
+/// corporate bond valuation model with joint issuer-call and holder-put interaction.
+///
+/// Reference: Jordan, B. D., Jorgensen, R. D., & Kuipers, D. R. (2000),
+/// *Journal of Financial Research* 23(4), 399-420.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JordanJorgensenKuipersBondSpec<S> {
+    /// Option-free straight bond value $B_{\text{straight}} > 0$.
+    pub straight_bond_value: S,
+    /// Issuer call strike price $K_{\text{call}} > K_{\text{put}}$.
+    pub call_strike_price: S,
+    /// Holder put strike price $K_{\text{put}} > 0$.
+    pub put_strike_price: S,
+    /// Forward bond price volatility $\sigma_B > 0$.
+    pub bond_price_volatility: S,
+    /// Risk-free funding rate $r > 0$.
+    pub risk_free_rate: S,
+    /// Option exercise horizon $T > 0$ (years).
+    pub option_horizon_years: S,
+}
+
+/// Analytical outputs from [`evaluate_jordan_jorgensen_kuipers_callable_puttable_bond`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JordanJorgensenKuipersBondMetrics<S> {
+    /// Standalone issuer call option value $C_{\text{standalone}}$.
+    pub standalone_call_value: S,
+    /// Standalone holder put option value $P_{\text{standalone}}$.
+    pub standalone_put_value: S,
+    /// Joint call-put interaction overlap adjustment $\Delta V_{\text{interaction}} > 0$.
+    pub call_put_interaction_value: S,
+    /// Net callable-puttable bond value $V_{\text{CP}} = B_{\text{straight}} - C + P + \Delta V_{\text{interaction}}$.
+    pub callable_puttable_bond_value: S,
+}
+
+/// Evaluates the Jordan, Jorgensen & Kuipers (2000) callable-puttable bond
+/// value and joint option interaction adjustment.
+pub fn evaluate_jordan_jorgensen_kuipers_callable_puttable_bond<S: Real>(
+    spec: &JordanJorgensenKuipersBondSpec<S>,
+) -> JordanJorgensenKuipersBondMetrics<S> {
+    let half = S::from_f64(0.5);
+    let b_val = spec.straight_bond_value.max_val(S::from_f64(1.0));
+    let k_call = spec.call_strike_price.max_val(S::from_f64(1.0));
+    let k_put = spec.put_strike_price.max_val(S::from_f64(1.0));
+    let sig = spec.bond_price_volatility.max_val(S::from_f64(1e-4));
+    let r = spec.risk_free_rate.max_val(S::from_f64(1e-4));
+    let t = spec.option_horizon_years.max_val(S::from_f64(1e-3));
+
+    let sqrt_t = t.sqrt();
+    let df = (-r * t).exp();
+
+    let pv_k_call = k_call * df;
+    let d1_c = ((b_val / pv_k_call).ln() + half * sig * sig * t) / (sig * sqrt_t);
+    let d2_c = d1_c - sig * sqrt_t;
+    let c_val = b_val * d1_c.norm_cdf() - pv_k_call * d2_c.norm_cdf();
+
+    let pv_k_put = k_put * df;
+    let d1_p = ((b_val / pv_k_put).ln() + half * sig * sig * t) / (sig * sqrt_t);
+    let d2_p = d1_p - sig * sqrt_t;
+    let p_val = pv_k_put * (-d2_p).norm_cdf() - b_val * (-d1_p).norm_cdf();
+
+    // Early exercise interaction: presence of both boundaries truncates paths that cross both
+    let log_corridor = (k_call / k_put).max_val(S::from_f64(1.001)).ln();
+    let interaction = (c_val * p_val / b_val) * (-log_corridor / (sig * sqrt_t)).exp();
+    let v_cp = b_val - c_val + p_val + interaction;
+
+    JordanJorgensenKuipersBondMetrics {
+        standalone_call_value: c_val,
+        standalone_put_value: p_val,
+        call_put_interaction_value: interaction,
+        callable_puttable_bond_value: v_cp,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_jordan_jorgensen_kuipers_callable_puttable_bond_tests {
+    use super::*;
+
+    #[test]
+    fn test_jordan_jorgensen_kuipers_callable_puttable_bond_ad_and_invariants() {
+        let spec = JordanJorgensenKuipersBondSpec {
+            straight_bond_value: 101.0,
+            call_strike_price: 103.0,
+            put_strike_price: 97.0,
+            bond_price_volatility: 0.12,
+            risk_free_rate: 0.04,
+            option_horizon_years: 3.0,
+        };
+        let m = evaluate_jordan_jorgensen_kuipers_callable_puttable_bond(&spec);
+        assert!(m.standalone_call_value > 0.5);
+        assert!(m.standalone_put_value > 0.5);
+        assert!(m.call_put_interaction_value > 0.0);
+        assert!(m.callable_puttable_bond_value > 80.0 && m.callable_puttable_bond_value < 120.0);
+
+        use ql_ad::Dual;
+        let spec_d = JordanJorgensenKuipersBondSpec {
+            straight_bond_value: Dual::<5>::variable(101.0, 0),
+            call_strike_price: Dual::<5>::variable(103.0, 1),
+            put_strike_price: Dual::<5>::variable(97.0, 2),
+            bond_price_volatility: Dual::<5>::variable(0.12, 3),
+            risk_free_rate: Dual::<5>::variable(0.04, 4),
+            option_horizon_years: Dual::<5>::from_value(3.0),
+        };
+        let md = evaluate_jordan_jorgensen_kuipers_callable_puttable_bond(&spec_d);
+        assert!(
+            (md.callable_puttable_bond_value.val - m.callable_puttable_bond_value).abs() < 1e-12
+        );
+        assert!(
+            md.callable_puttable_bond_value
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

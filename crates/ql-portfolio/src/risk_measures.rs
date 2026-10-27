@@ -9766,3 +9766,110 @@ mod evaluate_kou_peng_heyde_external_risk_measure_tests {
         );
     }
 }
+
+/// Input specification for the Artzner, Delbaen, Eber, Heath & Ku (2007)
+/// time-consistent multiperiod coherent risk measure via backward Bellman
+/// recursion.
+///
+/// Reference: Artzner, P., Delbaen, F., Eber, J.-M., Heath, D., & Ku, H. (2007),
+/// "Coherent Multiperiod Risk Adjusted Values and Bellman's Principle,"
+/// *Annals of Operations Research* 152(1), 5-22.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArtznerMultiperiodCoherentRiskSpec<S> {
+    /// Single-period expected portfolio return $\mu_1$.
+    pub period_expected_return: S,
+    /// Baseline period volatility $\sigma_1 > 0$.
+    pub baseline_period_volatility: S,
+    /// Stressed-regime period volatility $\sigma_{\text{stress}} > \sigma_1$.
+    pub stressed_period_volatility: S,
+    /// Ambiguity-set worst-case transition weight $q_{\text{stress}} \in (0, 1)$ on the stressed state.
+    pub worst_case_stress_weight: S,
+    /// Conditional tail risk aversion multiplier $m_{\text{tail}} > 1$.
+    pub tail_risk_multiplier: S,
+}
+
+/// Analytical outputs from [`evaluate_artzner_delbaen_eber_heath_ku_multiperiod_coherent_risk`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArtznerMultiperiodCoherentRiskMetrics<S> {
+    /// Period-2 conditional coherent risk in the normal state $\rho_1^{\text{normal}}$.
+    pub normal_state_conditional_risk: S,
+    /// Period-2 conditional coherent risk in the stressed state $\rho_1^{\text{stress}}$.
+    pub stressed_state_conditional_risk: S,
+    /// Time-consistent two-period Bellman dynamic risk $\rho_{0,2}^{\text{Bellman}}$.
+    pub bellman_time_consistent_risk: S,
+    /// Dynamic time-consistency surcharge over static two-period risk.
+    pub dynamic_time_consistency_surcharge: S,
+}
+
+/// Evaluates the Artzner et al. (2007) time-consistent multiperiod coherent
+/// risk measure via backward Bellman recursion.
+pub fn evaluate_artzner_delbaen_eber_heath_ku_multiperiod_coherent_risk<S: Real>(
+    spec: &ArtznerMultiperiodCoherentRiskSpec<S>,
+) -> ArtznerMultiperiodCoherentRiskMetrics<S> {
+    let mu = spec.period_expected_return;
+    let sig_n = spec.baseline_period_volatility.max_val(S::from_f64(1e-4));
+    let sig_s = spec.stressed_period_volatility.max_val(sig_n);
+    let q_s = spec
+        .worst_case_stress_weight
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+    let m_tail = spec.tail_risk_multiplier.max_val(S::from_f64(1.0));
+
+    let rho1_n = -mu + m_tail * sig_n;
+    let rho1_s = -mu + m_tail * sig_s;
+
+    // Bellman recursion: worst-case expectation of period-1 loss + period-2 conditional risk
+    let expected_step2 = (S::one() - q_s) * rho1_n + q_s * rho1_s;
+    let step1_dispersion = q_s * (S::one() - q_s) * (rho1_s - rho1_n);
+    let rho_bellman = rho1_n + expected_step2 + S::from_f64(0.5) * m_tail * step1_dispersion;
+
+    let static_vol = ((S::one() - q_s) * sig_n * sig_n + q_s * sig_s * sig_s).sqrt();
+    let rho_static = -S::from_f64(2.0) * mu + S::from_f64(2.0).sqrt() * m_tail * static_vol;
+    let surcharge = rho_bellman - rho_static;
+
+    ArtznerMultiperiodCoherentRiskMetrics {
+        normal_state_conditional_risk: rho1_n,
+        stressed_state_conditional_risk: rho1_s,
+        bellman_time_consistent_risk: rho_bellman,
+        dynamic_time_consistency_surcharge: surcharge,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_artzner_delbaen_eber_heath_ku_multiperiod_coherent_risk_tests {
+    use super::*;
+
+    #[test]
+    fn test_artzner_delbaen_eber_heath_ku_multiperiod_coherent_risk_ad_and_invariants() {
+        let spec = ArtznerMultiperiodCoherentRiskSpec {
+            period_expected_return: 0.03,
+            baseline_period_volatility: 0.12,
+            stressed_period_volatility: 0.28,
+            worst_case_stress_weight: 0.35,
+            tail_risk_multiplier: 2.33,
+        };
+        let m = evaluate_artzner_delbaen_eber_heath_ku_multiperiod_coherent_risk(&spec);
+        assert!(m.stressed_state_conditional_risk > m.normal_state_conditional_risk);
+        assert!(m.bellman_time_consistent_risk > m.normal_state_conditional_risk);
+        assert!(m.dynamic_time_consistency_surcharge > 0.0);
+
+        use ql_ad::Dual;
+        let spec_d = ArtznerMultiperiodCoherentRiskSpec {
+            period_expected_return: Dual::<5>::variable(0.03, 0),
+            baseline_period_volatility: Dual::<5>::variable(0.12, 1),
+            stressed_period_volatility: Dual::<5>::variable(0.28, 2),
+            worst_case_stress_weight: Dual::<5>::variable(0.35, 3),
+            tail_risk_multiplier: Dual::<5>::variable(2.33, 4),
+        };
+        let md = evaluate_artzner_delbaen_eber_heath_ku_multiperiod_coherent_risk(&spec_d);
+        assert!(
+            (md.bellman_time_consistent_risk.val - m.bellman_time_consistent_risk).abs() < 1e-12
+        );
+        assert!(
+            md.bellman_time_consistent_risk
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}
