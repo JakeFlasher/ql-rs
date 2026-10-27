@@ -5999,3 +5999,154 @@ mod bo_capponi_contagion_bcva_tests {
         }
     }
 }
+
+/// Input specification for the Cont & Minca (2016, *Mathematical Finance*
+/// 26(4), 835–868, "Credit Default Swaps and Systemic Risk") Interconnected
+/// Dealer CDS Network Clearing and Illiquidity Cascade XVA Model.
+#[derive(Debug, Clone, Copy)]
+pub struct ContMincaCdsNetworkClearingXvaSpec<T: Real> {
+    /// Gross bilateral CDS notional across the dealer network $G_{\text{cds}} > 0$.
+    pub gross_network_cds_notional_g: T,
+    /// Multilateral compression / CCP netting efficiency $\nu_{\text{net}} \in (0, 1)$.
+    pub multilateral_compression_ratio_nu: T,
+    /// Reference-entity jump-to-default / variation margin shock fraction $\delta_{\text{shock}} \in (0, 1)$.
+    pub reference_credit_shock_fraction_delta: T,
+    /// Aggregate liquid collateral buffer held by protection sellers $B_{\text{liq}} > 0$.
+    pub dealer_liquid_collateral_buffer_b: T,
+    /// Inter-dealer receivables matrix spectral radius $\rho_{\text{net}} \in (0, 1)$.
+    pub network_receivables_spectral_radius_rho: T,
+    /// Counterparty default fire-sale deadweight loss rate $\alpha_{\text{fire}} \in (0, 1)$.
+    pub fire_sale_deadweight_loss_alpha: T,
+}
+
+/// Analytics returned by [`evaluate_cont_minca_cds_network_clearing_spiral_xva`].
+#[derive(Debug, Clone, Copy)]
+pub struct ContMincaCdsNetworkClearingXvaAnalytics<T: Real> {
+    /// Post-compression net CDS variation margin / protection payable $D_0 = \delta_{\text{shock}} G_{\text{cds}}(1 - \nu_{\text{net}})$.
+    pub net_post_compression_cds_payable: T,
+    /// First-round dealer liquidity shortfall $S_1 = \max(D_0 - B_{\text{liq}}, 0)$.
+    pub first_round_liquidity_shortfall: T,
+    /// Network contagion clearing multiplier $(1 - \rho_{\text{net}})^{-1}$.
+    pub network_cascade_amplification_multiplier: T,
+    /// Total Cont–Minca systemic network XVA charge.
+    pub systemic_network_xva_charge: T,
+}
+
+/// Evaluates the Cont & Minca (2016, *Mathematical Finance* 26(4)) CDS clearing
+/// cascade and illiquidity contagion model, quantifying how multilateral
+/// compression $\nu_{\text{net}}$ and liquid buffers $B_{\text{liq}}$ mitigate
+/// inter-dealer default spirals.
+pub fn evaluate_cont_minca_cds_network_clearing_spiral_xva<T: Real>(
+    spec: &ContMincaCdsNetworkClearingXvaSpec<T>,
+) -> ContMincaCdsNetworkClearingXvaAnalytics<T> {
+    let one = T::one();
+
+    let g_cds = spec.gross_network_cds_notional_g.max_val(T::from_f64(1.0));
+    let nu_net = spec
+        .multilateral_compression_ratio_nu
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.98));
+    let delta_s = spec
+        .reference_credit_shock_fraction_delta
+        .max_val(T::from_f64(1e-4))
+        .min_val(T::from_f64(0.95));
+    let b_liq = spec
+        .dealer_liquid_collateral_buffer_b
+        .max_val(T::from_f64(0.1));
+    let rho_net = spec
+        .network_receivables_spectral_radius_rho
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.95));
+    let alpha_f = spec
+        .fire_sale_deadweight_loss_alpha
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.95));
+
+    let d0 = delta_s * g_cds * (one - nu_net);
+    let s1 = (d0 - b_liq).max_val(T::from_f64(1e-4));
+    let mult = one / (one - rho_net);
+    let xva_sys = alpha_f * mult * s1;
+
+    ContMincaCdsNetworkClearingXvaAnalytics {
+        net_post_compression_cds_payable: d0,
+        first_round_liquidity_shortfall: s1,
+        network_cascade_amplification_multiplier: mult,
+        systemic_network_xva_charge: xva_sys,
+    }
+}
+
+#[cfg(test)]
+mod cont_minca_cds_network_xva_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn cont_minca_cds_network_invariants_and_ad_parity() {
+        let base = ContMincaCdsNetworkClearingXvaSpec {
+            gross_network_cds_notional_g: 1_200.0_f64,
+            multilateral_compression_ratio_nu: 0.65_f64,
+            reference_credit_shock_fraction_delta: 0.14_f64,
+            dealer_liquid_collateral_buffer_b: 32.0_f64,
+            network_receivables_spectral_radius_rho: 0.42_f64,
+            fire_sale_deadweight_loss_alpha: 0.35_f64,
+        };
+        let r0 = evaluate_cont_minca_cds_network_clearing_spiral_xva(&base);
+        assert!(r0.net_post_compression_cds_payable > base.dealer_liquid_collateral_buffer_b);
+        assert!(r0.first_round_liquidity_shortfall > 20.0);
+        assert!(r0.network_cascade_amplification_multiplier > 1.5);
+        assert!(r0.systemic_network_xva_charge > 10.0);
+
+        let x0 = [
+            base.gross_network_cds_notional_g,
+            base.multilateral_compression_ratio_nu,
+            base.reference_credit_shock_fraction_delta,
+            base.dealer_liquid_collateral_buffer_b,
+            base.network_receivables_spectral_radius_rho,
+            base.fire_sale_deadweight_loss_alpha,
+        ];
+        let mut xd = [Dual::<6>::from_f64(0.0); 6];
+        for i in 0..6 {
+            xd[i] = Dual::variable(x0[i], i);
+        }
+        let rad = evaluate_cont_minca_cds_network_clearing_spiral_xva(
+            &ContMincaCdsNetworkClearingXvaSpec {
+                gross_network_cds_notional_g: xd[0],
+                multilateral_compression_ratio_nu: xd[1],
+                reference_credit_shock_fraction_delta: xd[2],
+                dealer_liquid_collateral_buffer_b: xd[3],
+                network_receivables_spectral_radius_rho: xd[4],
+                fire_sale_deadweight_loss_alpha: xd[5],
+            },
+        );
+        let h = 1e-7;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let rp = evaluate_cont_minca_cds_network_clearing_spiral_xva(
+                &ContMincaCdsNetworkClearingXvaSpec {
+                    gross_network_cds_notional_g: xp[0],
+                    multilateral_compression_ratio_nu: xp[1],
+                    reference_credit_shock_fraction_delta: xp[2],
+                    dealer_liquid_collateral_buffer_b: xp[3],
+                    network_receivables_spectral_radius_rho: xp[4],
+                    fire_sale_deadweight_loss_alpha: xp[5],
+                },
+            );
+            let rm = evaluate_cont_minca_cds_network_clearing_spiral_xva(
+                &ContMincaCdsNetworkClearingXvaSpec {
+                    gross_network_cds_notional_g: xm[0],
+                    multilateral_compression_ratio_nu: xm[1],
+                    reference_credit_shock_fraction_delta: xm[2],
+                    dealer_liquid_collateral_buffer_b: xm[3],
+                    network_receivables_spectral_radius_rho: xm[4],
+                    fire_sale_deadweight_loss_alpha: xm[5],
+                },
+            );
+            let fd = (rp.systemic_network_xva_charge - rm.systemic_network_xva_charge) / (2.0 * h);
+            assert!(rad.systemic_network_xva_charge.d[i].abs() > 1e-9);
+            assert!((rad.systemic_network_xva_charge.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

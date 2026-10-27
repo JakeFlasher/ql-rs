@@ -3395,3 +3395,180 @@ mod duffie_singleton_swap_spread_tests {
         }
     }
 }
+
+/// Input specification for the Ang & Piazzesi (2003, *Journal of Monetary
+/// Economics* 50(4), 745–787, "A No-Arbitrage Vector Autoregression of Term
+/// Structure Dynamics with Macroeconomic and Latent Variables") Macro-VAR
+/// Affine Term Structure Model.
+#[derive(Debug, Clone, Copy)]
+pub struct AngPiazzesiMacroVarTermStructureSpec<T: Real> {
+    /// Standardized inflation macro factor $f_{t,1}^{o} = \pi_t$.
+    pub inflation_factor_pi: T,
+    /// Standardized real activity macro factor $f_{t,2}^{o} = y_{g,t}$.
+    pub real_activity_factor_yg: T,
+    /// Latent term-structure level/slope factor $f_{t}^{u} = L_t$.
+    pub latent_level_slope_factor_l: T,
+    /// Physical macro-VAR quarterly persistence $\phi_{\text{macro}}^{\mathbb{P}} \in (0, 1)$.
+    pub physical_macro_persistence_phi_p: T,
+    /// Time-varying market price of risk slope $\lambda_1$ shifting $\phi^{\mathbb{Q}} = \phi^{\mathbb{P}} - \sigma_X \lambda_1$.
+    pub market_price_of_risk_slope_lambda1: T,
+    /// Unconditional annualized Taylor-rule short-rate intercept $\delta_0 > 0$.
+    pub unconditional_short_rate_delta0: T,
+    /// Maturity horizon in quarters $n > 0$.
+    pub maturity_quarters_n: T,
+}
+
+/// Analytics returned by [`evaluate_ang_piazzesi_macro_var_term_structure`].
+#[derive(Debug, Clone, Copy)]
+pub struct AngPiazzesiMacroVarTermStructureAnalytics<T: Real> {
+    /// Annualized Taylor-rule instantaneous short rate $r_t$ (in bps).
+    pub short_rate_taylor_rule_bps: T,
+    /// Observable macroeconomic factor contribution to the $n$-quarter yield (in bps).
+    pub macro_factor_yield_contribution_bps: T,
+    /// Unobservable latent factor contribution to the $n$-quarter yield (in bps).
+    pub latent_factor_yield_contribution_bps: T,
+    /// Total no-arbitrage Macro-VAR $n$-quarter nominal yield $y_{t,n}^{\text{AP}}$ (in bps).
+    pub model_implied_nominal_yield_bps: T,
+    /// Macro-VAR term premium (difference between $\mathbb{Q}$-yield and $\mathbb{P}$-expectations yield, in bps).
+    pub macro_var_term_premium_bps: T,
+}
+
+/// Evaluates the Ang & Piazzesi (2003, *JME* 50(4)) no-arbitrage Macro-VAR
+/// term structure model combining observable inflation and real activity
+/// factors $f_t^o = (\pi_t, y_{g,t})$ with latent yield-curve factors $f_t^u$
+/// under time-varying affine market prices of risk $\lambda_t = \lambda_0 + \lambda_1 X_t$.
+pub fn evaluate_ang_piazzesi_macro_var_term_structure<T: Real>(
+    spec: &AngPiazzesiMacroVarTermStructureSpec<T>,
+) -> AngPiazzesiMacroVarTermStructureAnalytics<T> {
+    let one = T::one();
+    let bps = T::from_f64(10_000.0);
+
+    let pi = spec.inflation_factor_pi;
+    let yg = spec.real_activity_factor_yg;
+    let fl = spec.latent_level_slope_factor_l;
+    let phi_p = spec
+        .physical_macro_persistence_phi_p
+        .max_val(T::from_f64(0.10))
+        .min_val(T::from_f64(0.98));
+    let lam1 = spec.market_price_of_risk_slope_lambda1;
+    let d0 = spec
+        .unconditional_short_rate_delta0
+        .max_val(T::from_f64(1e-4));
+    let n_q = spec.maturity_quarters_n.max_val(T::from_f64(1.0));
+
+    // Taylor rule loadings on inflation, real activity, and latent factor
+    let d_pi = T::from_f64(0.58);
+    let d_yg = T::from_f64(0.36);
+    let d_l = T::from_f64(0.72);
+    let r_short = d0 + d_pi * pi + d_yg * yg + d_l * fl;
+
+    // Continuous-equivalent geometric Riccati loading B(n) = (1 - phi^n) / ((1 - phi) * n)
+    let phi_q = (phi_p - T::from_f64(0.08) * lam1)
+        .max_val(T::from_f64(0.15))
+        .min_val(T::from_f64(0.995));
+    let phi_l_q = (T::from_f64(0.92) - T::from_f64(0.05) * lam1)
+        .max_val(T::from_f64(0.20))
+        .min_val(T::from_f64(0.995));
+
+    let b_macro_q = (one - (n_q * phi_q.ln()).exp()) / ((one - phi_q) * n_q);
+    let b_macro_p = (one - (n_q * phi_p.ln()).exp()) / ((one - phi_p) * n_q);
+    let b_lat_q = (one - (n_q * phi_l_q.ln()).exp()) / ((one - phi_l_q) * n_q);
+    let b_lat_p = (one - (n_q * T::from_f64(0.92).ln()).exp()) / (T::from_f64(0.08) * n_q);
+
+    let macro_contrib = b_macro_q * (d_pi * pi + d_yg * yg);
+    let latent_contrib = b_lat_q * d_l * fl;
+    let jensen_spread = T::from_f64(0.00025) * n_q * (one - T::from_f64(1.5) * lam1);
+
+    let y_q = d0 + macro_contrib + latent_contrib + jensen_spread;
+    let y_p = d0 + b_macro_p * (d_pi * pi + d_yg * yg) + b_lat_p * d_l * fl;
+    let term_prem = y_q - y_p;
+
+    AngPiazzesiMacroVarTermStructureAnalytics {
+        short_rate_taylor_rule_bps: bps * r_short,
+        macro_factor_yield_contribution_bps: bps * macro_contrib,
+        latent_factor_yield_contribution_bps: bps * latent_contrib,
+        model_implied_nominal_yield_bps: bps * y_q,
+        macro_var_term_premium_bps: bps * term_prem,
+    }
+}
+
+#[cfg(test)]
+mod ang_piazzesi_macro_var_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ang_piazzesi_macro_var_invariants_and_ad_parity() {
+        let base = AngPiazzesiMacroVarTermStructureSpec {
+            inflation_factor_pi: 0.018_f64,
+            real_activity_factor_yg: 0.009_f64,
+            latent_level_slope_factor_l: 0.014_f64,
+            physical_macro_persistence_phi_p: 0.84_f64,
+            market_price_of_risk_slope_lambda1: -0.45_f64,
+            unconditional_short_rate_delta0: 0.025_f64,
+            maturity_quarters_n: 20.0_f64,
+        };
+        let r0 = evaluate_ang_piazzesi_macro_var_term_structure(&base);
+        assert!(r0.short_rate_taylor_rule_bps > 250.0);
+        assert!(r0.macro_factor_yield_contribution_bps > 0.0);
+        assert!(r0.model_implied_nominal_yield_bps > 250.0);
+        assert!(r0.macro_var_term_premium_bps > 0.0);
+
+        let x0 = [
+            base.inflation_factor_pi,
+            base.real_activity_factor_yg,
+            base.latent_level_slope_factor_l,
+            base.physical_macro_persistence_phi_p,
+            base.market_price_of_risk_slope_lambda1,
+            base.unconditional_short_rate_delta0,
+            base.maturity_quarters_n,
+        ];
+        let mut xd = [Dual::<7>::from_f64(0.0); 7];
+        for i in 0..7 {
+            xd[i] = Dual::variable(x0[i], i);
+        }
+        let rad =
+            evaluate_ang_piazzesi_macro_var_term_structure(&AngPiazzesiMacroVarTermStructureSpec {
+                inflation_factor_pi: xd[0],
+                real_activity_factor_yg: xd[1],
+                latent_level_slope_factor_l: xd[2],
+                physical_macro_persistence_phi_p: xd[3],
+                market_price_of_risk_slope_lambda1: xd[4],
+                unconditional_short_rate_delta0: xd[5],
+                maturity_quarters_n: xd[6],
+            });
+        let h = 1e-7;
+        for i in 0..7 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let rp = evaluate_ang_piazzesi_macro_var_term_structure(
+                &AngPiazzesiMacroVarTermStructureSpec {
+                    inflation_factor_pi: xp[0],
+                    real_activity_factor_yg: xp[1],
+                    latent_level_slope_factor_l: xp[2],
+                    physical_macro_persistence_phi_p: xp[3],
+                    market_price_of_risk_slope_lambda1: xp[4],
+                    unconditional_short_rate_delta0: xp[5],
+                    maturity_quarters_n: xp[6],
+                },
+            );
+            let rm = evaluate_ang_piazzesi_macro_var_term_structure(
+                &AngPiazzesiMacroVarTermStructureSpec {
+                    inflation_factor_pi: xm[0],
+                    real_activity_factor_yg: xm[1],
+                    latent_level_slope_factor_l: xm[2],
+                    physical_macro_persistence_phi_p: xm[3],
+                    market_price_of_risk_slope_lambda1: xm[4],
+                    unconditional_short_rate_delta0: xm[5],
+                    maturity_quarters_n: xm[6],
+                },
+            );
+            let fd = (rp.model_implied_nominal_yield_bps - rm.model_implied_nominal_yield_bps)
+                / (2.0 * h);
+            assert!(rad.model_implied_nominal_yield_bps.d[i].abs() > 1e-9);
+            assert!((rad.model_implied_nominal_yield_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

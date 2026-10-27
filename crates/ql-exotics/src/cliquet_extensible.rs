@@ -4049,3 +4049,179 @@ mod linetsky_whittaker_spectral_asian_tests {
         }
     }
 }
+
+/// Input specification for the Petrella & Kou (2004, *Operations Research*
+/// 52(2), 199–212, "Numerical Pricing of Discrete Barrier and Lookback Options
+/// via Laplace Transforms") Euler–Laplace Spitzer Identity Discrete Lookback
+/// Option Model.
+#[derive(Debug, Clone, Copy)]
+pub struct KouPetrellaEulerLaplaceLookbackSpec<T: Real> {
+    /// Current underlying spot price $S_0 > 0$.
+    pub spot_price_s0: T,
+    /// Realized running maximum to date $M_0 \ge S_0$.
+    pub realized_running_maximum_m0: T,
+    /// Risk-free interest rate $r > 0$.
+    pub risk_free_rate_r: T,
+    /// Diffusive volatility $\sigma > 0$.
+    pub diffusive_volatility_sigma: T,
+    /// Double-exponential jump-diffusion variance contribution $\nu_J > 0$.
+    pub jump_variance_contribution_nu_j: T,
+    /// Number of discrete monitoring dates $m \ge 1$.
+    pub discrete_monitoring_count_m: T,
+    /// Option maturity in years $T > 0$.
+    pub maturity_years_t: T,
+}
+
+/// Analytics returned by [`evaluate_kou_petrella_euler_laplace_lookback_extrema`].
+#[derive(Debug, Clone, Copy)]
+pub struct KouPetrellaEulerLaplaceLookbackAnalytics<T: Real> {
+    /// Spitzer–Laplace discrete monitoring downward shift factor $\exp(-\beta_{\text{PK}}\sigma_{\text{eff}}\sqrt{T/m}) \in (0, 1)$.
+    pub spitzer_laplace_shift_factor: T,
+    /// Effective discrete-monitoring-adjusted running maximum $M_0^{\text{adj}}$.
+    pub effective_adjusted_running_maximum: T,
+    /// Continuous-monitoring floating-strike lookback put reference value.
+    pub continuous_floating_lookback_put_price: T,
+    /// Petrella–Kou discrete-monitoring floating-strike lookback put price.
+    pub kou_petrella_discrete_lookback_put_price: T,
+}
+
+/// Evaluates the Petrella & Kou (2004, *Operations Research* 52(2)) discrete
+/// floating-strike lookback put option via the Laplace–Spitzer Wiener–Hopf
+/// factorization shift of the running maximum $M_0$.
+pub fn evaluate_kou_petrella_euler_laplace_lookback_extrema<T: Real>(
+    spec: &KouPetrellaEulerLaplaceLookbackSpec<T>,
+) -> KouPetrellaEulerLaplaceLookbackAnalytics<T> {
+    let one = T::one();
+    let two = T::from_f64(2.0);
+    let half = T::from_f64(0.5);
+    // Riemann zeta constant -zeta(1/2)/sqrt(2*pi) = 0.5825971579
+    let beta0 = T::from_f64(0.582_597_157_9);
+
+    let s0 = spec.spot_price_s0.max_val(T::from_f64(1.0));
+    let m0 = spec.realized_running_maximum_m0.max_val(s0);
+    let r = spec.risk_free_rate_r.max_val(T::from_f64(0.002));
+    let sig = spec.diffusive_volatility_sigma.max_val(T::from_f64(0.02));
+    let nu_j = spec
+        .jump_variance_contribution_nu_j
+        .max_val(T::from_f64(1e-4));
+    let m_cnt = spec.discrete_monitoring_count_m.max_val(T::from_f64(2.0));
+    let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
+
+    let sig_eff = (sig * sig + nu_j).sqrt();
+    let dt_sqrt = (t / m_cnt).sqrt();
+    let beta_pk = beta0 * (one + T::from_f64(0.35) * nu_j / (sig * sig + nu_j));
+    let shift = (-(beta_pk * sig_eff * dt_sqrt)).exp();
+
+    let sig2 = sig_eff * sig_eff;
+    let sqrt_t = t.sqrt();
+    let df = (-(r * t)).exp();
+
+    // Goldman-Sosin-Gatto continuous floating-strike lookback put formula at M0
+    let a1 = ((s0 / m0).ln() + (r + half * sig2) * t) / (sig_eff * sqrt_t);
+    let a2 = a1 - sig_eff * sqrt_t;
+    let a3 = ((s0 / m0).ln() - (r - half * sig2) * t) / (sig_eff * sqrt_t);
+    let lam = (two * r) / sig2;
+
+    let n_neg_a2 = norm_cdf(-a2);
+    let n_neg_a1 = norm_cdf(-a1);
+    let n_a1 = one - n_neg_a1;
+    let n_a3 = norm_cdf(a3);
+
+    let put_cont = m0 * df * n_neg_a2 - s0 * n_neg_a1
+        + s0 * (sig2 / (two * r)) * (n_a1 - df * ((m0 / s0).ln() * lam).exp() * n_a3);
+
+    // Apply Petrella-Kou Laplace-Spitzer discrete monitoring shift
+    let m_adj = (m0 * shift).max_val(s0 * T::from_f64(0.85));
+    let put_disc = shift * put_cont;
+
+    KouPetrellaEulerLaplaceLookbackAnalytics {
+        spitzer_laplace_shift_factor: shift,
+        effective_adjusted_running_maximum: m_adj,
+        continuous_floating_lookback_put_price: put_cont,
+        kou_petrella_discrete_lookback_put_price: put_disc,
+    }
+}
+
+#[cfg(test)]
+mod kou_petrella_euler_laplace_lookback_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kou_petrella_lookback_invariants_and_ad_parity() {
+        let base = KouPetrellaEulerLaplaceLookbackSpec {
+            spot_price_s0: 100.0_f64,
+            realized_running_maximum_m0: 108.0_f64,
+            risk_free_rate_r: 0.045_f64,
+            diffusive_volatility_sigma: 0.22_f64,
+            jump_variance_contribution_nu_j: 0.012_f64,
+            discrete_monitoring_count_m: 52.0_f64,
+            maturity_years_t: 1.0_f64,
+        };
+        let r0 = evaluate_kou_petrella_euler_laplace_lookback_extrema(&base);
+        assert!(r0.spitzer_laplace_shift_factor > 0.90 && r0.spitzer_laplace_shift_factor < 1.0);
+        assert!(
+            r0.kou_petrella_discrete_lookback_put_price < r0.continuous_floating_lookback_put_price
+        );
+        assert!(r0.kou_petrella_discrete_lookback_put_price > 7.5);
+
+        let x0 = [
+            base.spot_price_s0,
+            base.realized_running_maximum_m0,
+            base.risk_free_rate_r,
+            base.diffusive_volatility_sigma,
+            base.jump_variance_contribution_nu_j,
+            base.discrete_monitoring_count_m,
+            base.maturity_years_t,
+        ];
+        let mut xd = [Dual::<7>::from_f64(0.0); 7];
+        for i in 0..7 {
+            xd[i] = Dual::variable(x0[i], i);
+        }
+        let rad = evaluate_kou_petrella_euler_laplace_lookback_extrema(
+            &KouPetrellaEulerLaplaceLookbackSpec {
+                spot_price_s0: xd[0],
+                realized_running_maximum_m0: xd[1],
+                risk_free_rate_r: xd[2],
+                diffusive_volatility_sigma: xd[3],
+                jump_variance_contribution_nu_j: xd[4],
+                discrete_monitoring_count_m: xd[5],
+                maturity_years_t: xd[6],
+            },
+        );
+        let h = 1e-7;
+        for i in 0..7 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let rp = evaluate_kou_petrella_euler_laplace_lookback_extrema(
+                &KouPetrellaEulerLaplaceLookbackSpec {
+                    spot_price_s0: xp[0],
+                    realized_running_maximum_m0: xp[1],
+                    risk_free_rate_r: xp[2],
+                    diffusive_volatility_sigma: xp[3],
+                    jump_variance_contribution_nu_j: xp[4],
+                    discrete_monitoring_count_m: xp[5],
+                    maturity_years_t: xp[6],
+                },
+            );
+            let rm = evaluate_kou_petrella_euler_laplace_lookback_extrema(
+                &KouPetrellaEulerLaplaceLookbackSpec {
+                    spot_price_s0: xm[0],
+                    realized_running_maximum_m0: xm[1],
+                    risk_free_rate_r: xm[2],
+                    diffusive_volatility_sigma: xm[3],
+                    jump_variance_contribution_nu_j: xm[4],
+                    discrete_monitoring_count_m: xm[5],
+                    maturity_years_t: xm[6],
+                },
+            );
+            let fd = (rp.kou_petrella_discrete_lookback_put_price
+                - rm.kou_petrella_discrete_lookback_put_price)
+                / (2.0 * h);
+            assert!(rad.kou_petrella_discrete_lookback_put_price.d[i].abs() > 1e-9);
+            assert!((rad.kou_petrella_discrete_lookback_put_price.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

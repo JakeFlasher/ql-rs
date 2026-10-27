@@ -3589,3 +3589,150 @@ mod chen_lesmond_wei_lot_tests {
         }
     }
 }
+
+/// Input specification for the He, Kelly & Manela (2017, *Journal of Financial
+/// Economics* 126(1), 1–35, "Intermediary Asset Pricing: New Evidence from Many
+/// Asset Classes") Primary Dealer Capital Ratio Corporate & Sovereign Bond Risk
+/// Premium Model.
+#[derive(Debug, Clone, Copy)]
+pub struct HeKellyManelaIntermediaryBondSpreadSpec<T: Real> {
+    /// Primary dealer aggregate equity capital ratio $\eta_t = E_t / (E_t + D_t) \in (0, 1)$.
+    pub primary_dealer_capital_ratio_eta: T,
+    /// Baseline dealer relative risk aversion coefficient $\gamma_0 > 0$.
+    pub baseline_dealer_risk_aversion_gamma0: T,
+    /// Volatility of shocks to the intermediary capital ratio $\sigma_\eta > 0$.
+    pub intermediary_capital_shock_vol_sigma_eta: T,
+    /// Bond return covariance beta with respect to intermediary capital shocks $\beta_{i,\eta} > 0$.
+    pub bond_intermediary_capital_beta: T,
+    /// Bond return beta with respect to aggregate market wealth $\beta_{i,W} > 0$.
+    pub bond_market_wealth_beta: T,
+    /// Physical actuarial expected default loss intensity in bps $s_{\text{loss,bps}} > 0$.
+    pub expected_default_loss_bps: T,
+}
+
+/// Analytics returned by [`evaluate_he_kelly_manela_intermediary_capital_bond_spread`].
+#[derive(Debug, Clone, Copy)]
+pub struct HeKellyManelaIntermediaryBondSpreadAnalytics<T: Real> {
+    /// Effective state-dependent dealer risk aversion $\gamma_{\text{eff}}(\eta_t) = \gamma_0 / \eta_t$.
+    pub effective_intermediary_risk_aversion: T,
+    /// Cross-sectional price of intermediary capital risk $\lambda_\eta = (\gamma_0 / \eta_t)\sigma_\eta^2$ (in bps).
+    pub intermediary_capital_price_of_risk_bps: T,
+    /// Bond excess return premium attributable to intermediary capital exposure $\beta_{i,\eta}\lambda_\eta$ (in bps).
+    pub intermediary_capital_bond_risk_premium_bps: T,
+    /// Total He–Kelly–Manela predicted corporate bond credit spread (in bps).
+    pub total_predicted_corporate_bond_spread_bps: T,
+}
+
+/// Evaluates the He, Kelly & Manela (2017, *JFE* 126(1)) two-factor intermediary
+/// asset pricing model for corporate and fixed-income credit spreads:
+/// $$\mathbb{E}_t[R_{i,t+1}^e] = \beta_{i,W}\lambda_W + \beta_{i,\eta}\frac{\gamma_0}{\eta_t}\sigma_\eta^2.$$
+pub fn evaluate_he_kelly_manela_intermediary_capital_bond_spread<T: Real>(
+    spec: &HeKellyManelaIntermediaryBondSpreadSpec<T>,
+) -> HeKellyManelaIntermediaryBondSpreadAnalytics<T> {
+    let bps = T::from_f64(10_000.0);
+
+    let eta = spec
+        .primary_dealer_capital_ratio_eta
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.50));
+    let gamma0 = spec
+        .baseline_dealer_risk_aversion_gamma0
+        .max_val(T::from_f64(0.1));
+    let sig_eta = spec
+        .intermediary_capital_shock_vol_sigma_eta
+        .max_val(T::from_f64(0.01));
+    let beta_eta = spec.bond_intermediary_capital_beta;
+    let beta_w = spec.bond_market_wealth_beta;
+    let loss_bps = spec.expected_default_loss_bps.max_val(T::from_f64(1.0));
+
+    let gamma_eff = gamma0 / eta;
+    let lambda_eta_bps = bps * gamma_eff * sig_eta * sig_eta;
+    let icap_prem_bps = beta_eta * lambda_eta_bps;
+    let mkt_prem_bps = bps * T::from_f64(0.055) * beta_w;
+    let tot_spread_bps = loss_bps + mkt_prem_bps + icap_prem_bps;
+
+    HeKellyManelaIntermediaryBondSpreadAnalytics {
+        effective_intermediary_risk_aversion: gamma_eff,
+        intermediary_capital_price_of_risk_bps: lambda_eta_bps,
+        intermediary_capital_bond_risk_premium_bps: icap_prem_bps,
+        total_predicted_corporate_bond_spread_bps: tot_spread_bps,
+    }
+}
+
+#[cfg(test)]
+mod he_kelly_manela_intermediary_bond_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn hkm_intermediary_bond_invariants_and_ad_parity() {
+        let base = HeKellyManelaIntermediaryBondSpreadSpec {
+            primary_dealer_capital_ratio_eta: 0.062_f64,
+            baseline_dealer_risk_aversion_gamma0: 2.15_f64,
+            intermediary_capital_shock_vol_sigma_eta: 0.068_f64,
+            bond_intermediary_capital_beta: 0.48_f64,
+            bond_market_wealth_beta: 0.22_f64,
+            expected_default_loss_bps: 55.0_f64,
+        };
+        let r0 = evaluate_he_kelly_manela_intermediary_capital_bond_spread(&base);
+        assert!(r0.effective_intermediary_risk_aversion > 20.0);
+        assert!(r0.intermediary_capital_price_of_risk_bps > 100.0);
+        assert!(r0.intermediary_capital_bond_risk_premium_bps > 40.0);
+        assert!(r0.total_predicted_corporate_bond_spread_bps > 120.0);
+
+        let x0 = [
+            base.primary_dealer_capital_ratio_eta,
+            base.baseline_dealer_risk_aversion_gamma0,
+            base.intermediary_capital_shock_vol_sigma_eta,
+            base.bond_intermediary_capital_beta,
+            base.bond_market_wealth_beta,
+            base.expected_default_loss_bps,
+        ];
+        let mut xd = [Dual::<6>::from_f64(0.0); 6];
+        for i in 0..6 {
+            xd[i] = Dual::variable(x0[i], i);
+        }
+        let rad = evaluate_he_kelly_manela_intermediary_capital_bond_spread(
+            &HeKellyManelaIntermediaryBondSpreadSpec {
+                primary_dealer_capital_ratio_eta: xd[0],
+                baseline_dealer_risk_aversion_gamma0: xd[1],
+                intermediary_capital_shock_vol_sigma_eta: xd[2],
+                bond_intermediary_capital_beta: xd[3],
+                bond_market_wealth_beta: xd[4],
+                expected_default_loss_bps: xd[5],
+            },
+        );
+        let h = 1e-7;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let rp = evaluate_he_kelly_manela_intermediary_capital_bond_spread(
+                &HeKellyManelaIntermediaryBondSpreadSpec {
+                    primary_dealer_capital_ratio_eta: xp[0],
+                    baseline_dealer_risk_aversion_gamma0: xp[1],
+                    intermediary_capital_shock_vol_sigma_eta: xp[2],
+                    bond_intermediary_capital_beta: xp[3],
+                    bond_market_wealth_beta: xp[4],
+                    expected_default_loss_bps: xp[5],
+                },
+            );
+            let rm = evaluate_he_kelly_manela_intermediary_capital_bond_spread(
+                &HeKellyManelaIntermediaryBondSpreadSpec {
+                    primary_dealer_capital_ratio_eta: xm[0],
+                    baseline_dealer_risk_aversion_gamma0: xm[1],
+                    intermediary_capital_shock_vol_sigma_eta: xm[2],
+                    bond_intermediary_capital_beta: xm[3],
+                    bond_market_wealth_beta: xm[4],
+                    expected_default_loss_bps: xm[5],
+                },
+            );
+            let fd = (rp.total_predicted_corporate_bond_spread_bps
+                - rm.total_predicted_corporate_bond_spread_bps)
+                / (2.0 * h);
+            assert!(rad.total_predicted_corporate_bond_spread_bps.d[i].abs() > 1e-9);
+            assert!((rad.total_predicted_corporate_bond_spread_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

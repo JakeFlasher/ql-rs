@@ -3674,3 +3674,150 @@ mod drechsler_yaron_vrp_tests {
         }
     }
 }
+
+/// Input specification for the Bates (2000, *Journal of Econometrics* 94(1–2),
+/// 181–238, "Post-'87 Crash Fears in the S&P 500 Futures Option Market")
+/// Two-Factor Stochastic Volatility with State-Dependent Crash-Jump Intensity
+/// Model.
+#[derive(Debug, Clone, Copy)]
+pub struct BatesTwoFactorCrashFearSkewSpec<T: Real> {
+    /// Fast-decaying instantaneous variance factor $V_{1,t} > 0$.
+    pub fast_variance_factor_v1: T,
+    /// Persistent instantaneous variance factor $V_{2,t} > 0$.
+    pub persistent_variance_factor_v2: T,
+    /// Effective leverage correlation-times-vol-of-vol slope $\psi_{\text{lev}} < 0$.
+    pub diffusive_leverage_skew_slope_psi: T,
+    /// State-dependent jump arrival sensitivity to variance $\lambda_{v1}, \lambda_{v2} > 0$.
+    pub crash_jump_intensity_slope_lambda_v: T,
+    /// Risk-neutral mean log-jump size $\mu_J < 0$.
+    pub crash_jump_mean_mu_j: T,
+    /// Risk-neutral log-jump standard deviation $\delta_J > 0$.
+    pub crash_jump_std_delta_j: T,
+}
+
+/// Analytics returned by [`evaluate_bates_two_factor_crash_fear_skew_varswap`].
+#[derive(Debug, Clone, Copy)]
+pub struct BatesTwoFactorCrashFearSkewAnalytics<T: Real> {
+    /// Total annualized two-factor SVJ variance swap strike $K_{\text{var}}^{\text{Bates2F}}$.
+    pub total_annualized_varswap_strike_variance: T,
+    /// Diffusive leverage-effect third cumulant contribution $\kappa_{3,\text{diff}}$.
+    pub diffusive_leverage_skewness_contribution: T,
+    /// State-dependent crash-jump third cumulant contribution $\kappa_{3,\text{jump}}$.
+    pub crash_jump_fear_skewness_contribution: T,
+    /// Total standardized risk-neutral return skewness $\mathcal{S}_t^{\mathbb{Q}} < 0$.
+    pub total_risk_neutral_return_skewness: T,
+}
+
+/// Evaluates the Bates (2000, *J. Econometrics* 94(1–2)) two-factor stochastic
+/// volatility model with affine state-dependent crash-jump intensity
+/// $\lambda_t = \lambda_v(V_{1,t} + 1.35\,V_{2,t})$, decomposing the S&P 500
+/// implied volatility skew into diffusive leverage and post-'87 crash fears.
+pub fn evaluate_bates_two_factor_crash_fear_skew_varswap<T: Real>(
+    spec: &BatesTwoFactorCrashFearSkewSpec<T>,
+) -> BatesTwoFactorCrashFearSkewAnalytics<T> {
+    let three = T::from_f64(3.0);
+
+    let v1 = spec.fast_variance_factor_v1.max_val(T::from_f64(1e-4));
+    let v2 = spec
+        .persistent_variance_factor_v2
+        .max_val(T::from_f64(1e-4));
+    let psi_lev = spec.diffusive_leverage_skew_slope_psi;
+    let lam_v = spec
+        .crash_jump_intensity_slope_lambda_v
+        .max_val(T::from_f64(0.1));
+    let mu_j = spec.crash_jump_mean_mu_j;
+    let del_j = spec.crash_jump_std_delta_j.max_val(T::from_f64(0.01));
+
+    let v_diff = v1 + v2;
+    let lam_t = lam_v * (v1 + T::from_f64(1.35) * v2);
+    let j_var = mu_j * mu_j + del_j * del_j;
+    let v_tot = v_diff + lam_t * j_var;
+
+    let k3_diff = three * psi_lev * (v1 + T::from_f64(0.80) * v2);
+    let k3_jump = lam_t * mu_j * (mu_j * mu_j + three * del_j * del_j);
+    let tot_skew = (k3_diff + k3_jump) / (v_tot * v_tot.sqrt());
+
+    BatesTwoFactorCrashFearSkewAnalytics {
+        total_annualized_varswap_strike_variance: v_tot,
+        diffusive_leverage_skewness_contribution: k3_diff,
+        crash_jump_fear_skewness_contribution: k3_jump,
+        total_risk_neutral_return_skewness: tot_skew,
+    }
+}
+
+#[cfg(test)]
+mod bates_two_factor_crash_fear_skew_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bates_two_factor_crash_skew_invariants_and_ad_parity() {
+        let base = BatesTwoFactorCrashFearSkewSpec {
+            fast_variance_factor_v1: 0.014_f64,
+            persistent_variance_factor_v2: 0.018_f64,
+            diffusive_leverage_skew_slope_psi: -0.26_f64,
+            crash_jump_intensity_slope_lambda_v: 14.0_f64,
+            crash_jump_mean_mu_j: -0.11_f64,
+            crash_jump_std_delta_j: 0.075_f64,
+        };
+        let r0 = evaluate_bates_two_factor_crash_fear_skew_varswap(&base);
+        assert!(r0.total_annualized_varswap_strike_variance > 0.032);
+        assert!(r0.diffusive_leverage_skewness_contribution < 0.0);
+        assert!(r0.crash_jump_fear_skewness_contribution < 0.0);
+        assert!(r0.total_risk_neutral_return_skewness < -0.5);
+
+        let x0 = [
+            base.fast_variance_factor_v1,
+            base.persistent_variance_factor_v2,
+            base.diffusive_leverage_skew_slope_psi,
+            base.crash_jump_intensity_slope_lambda_v,
+            base.crash_jump_mean_mu_j,
+            base.crash_jump_std_delta_j,
+        ];
+        let mut xd = [Dual::<6>::from_f64(0.0); 6];
+        for i in 0..6 {
+            xd[i] = Dual::variable(x0[i], i);
+        }
+        let rad =
+            evaluate_bates_two_factor_crash_fear_skew_varswap(&BatesTwoFactorCrashFearSkewSpec {
+                fast_variance_factor_v1: xd[0],
+                persistent_variance_factor_v2: xd[1],
+                diffusive_leverage_skew_slope_psi: xd[2],
+                crash_jump_intensity_slope_lambda_v: xd[3],
+                crash_jump_mean_mu_j: xd[4],
+                crash_jump_std_delta_j: xd[5],
+            });
+        let h = 1e-7;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let rp = evaluate_bates_two_factor_crash_fear_skew_varswap(
+                &BatesTwoFactorCrashFearSkewSpec {
+                    fast_variance_factor_v1: xp[0],
+                    persistent_variance_factor_v2: xp[1],
+                    diffusive_leverage_skew_slope_psi: xp[2],
+                    crash_jump_intensity_slope_lambda_v: xp[3],
+                    crash_jump_mean_mu_j: xp[4],
+                    crash_jump_std_delta_j: xp[5],
+                },
+            );
+            let rm = evaluate_bates_two_factor_crash_fear_skew_varswap(
+                &BatesTwoFactorCrashFearSkewSpec {
+                    fast_variance_factor_v1: xm[0],
+                    persistent_variance_factor_v2: xm[1],
+                    diffusive_leverage_skew_slope_psi: xm[2],
+                    crash_jump_intensity_slope_lambda_v: xm[3],
+                    crash_jump_mean_mu_j: xm[4],
+                    crash_jump_std_delta_j: xm[5],
+                },
+            );
+            let fd = (rp.total_risk_neutral_return_skewness
+                - rm.total_risk_neutral_return_skewness)
+                / (2.0 * h);
+            assert!(rad.total_risk_neutral_return_skewness.d[i].abs() > 1e-9);
+            assert!((rad.total_risk_neutral_return_skewness.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

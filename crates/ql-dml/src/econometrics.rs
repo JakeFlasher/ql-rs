@@ -5522,3 +5522,154 @@ mod barndorff_nielsen_multipower_clt_tests {
         }
     }
 }
+
+/// Input specification for the Andersen, Dobrev & Schaumburg (2012, *Journal of
+/// Econometrics* 169(1), 75–93, "Jump-Robust Volatility Estimation using
+/// Nearest Neighbor Truncation") `MedRV` and `MinRV` Nearest-Neighbor Realized
+/// Volatility Model.
+#[derive(Debug, Clone, Copy)]
+pub struct AndersenDobrevSchaumburgMedRvSpec<T: Real> {
+    /// Unscaled sum of squared 3-return medians $\sum_{i=2}^{N-1} \text{med}(|r_{i-1}|, |r_i|, |r_{i+1}|)^2 > 0$.
+    pub unscaled_median_squared_return_sum: T,
+    /// Unscaled sum of squared 2-return minima $\sum_{i=1}^{N-1} \min(|r_i|, |r_{i+1}|)^2 > 0$.
+    pub unscaled_minimum_squared_return_sum: T,
+    /// Unscaled sum of 4th-power 3-return medians $N \sum_{i=2}^{N-1} \text{med}(|r_{i-1}|, |r_i|, |r_{i+1}|)^4 > 0$.
+    pub unscaled_median_quarticity_sum: T,
+    /// Total untruncated realized variance $\text{RV}_N = \sum_{i=1}^N r_i^2 > 0$.
+    pub total_realized_variance_rv: T,
+    /// Intraday high-frequency return count $N > 10$.
+    pub intraday_return_count_n: T,
+}
+
+/// Analytics returned by [`evaluate_andersen_dobrev_schaumburg_medrv_minrv`].
+#[derive(Debug, Clone, Copy)]
+pub struct AndersenDobrevSchaumburgMedRvAnalytics<T: Real> {
+    /// Bias-corrected and finite-sample-scaled `MedRV` estimator.
+    pub scaled_median_realized_variance_medrv: T,
+    /// Bias-corrected and finite-sample-scaled `MinRV` estimator.
+    pub scaled_minimum_realized_variance_minrv: T,
+    /// Bias-corrected and finite-sample-scaled `MedRQ` integrated quarticity estimator.
+    pub scaled_median_realized_quarticity_medrq: T,
+    /// Jump-robust nearest-neighbor `MedRV` $Z$-statistic for intraday jumps.
+    pub nearest_neighbor_jump_test_z_statistic: T,
+}
+
+/// Evaluates the Andersen, Dobrev & Schaumburg (2012, *J. Econometrics* 169(1))
+/// nearest-neighbor truncation estimators:
+/// $$\text{MedRV}_N = \frac{\pi}{6 - 4\sqrt{3} + \pi}\left(\frac{N}{N - 2}\right)\sum_{i=2}^{N-1}\text{med}(|r_{i-1}|, |r_i|, |r_{i+1}|)^2,$$
+/// $$\text{MinRV}_N = \frac{\pi}{\pi - 2}\left(\frac{N}{N - 1}\right)\sum_{i=1}^{N-1}\min(|r_i|, |r_{i+1}|)^2.$$
+pub fn evaluate_andersen_dobrev_schaumburg_medrv_minrv<T: Real>(
+    spec: &AndersenDobrevSchaumburgMedRvSpec<T>,
+) -> AndersenDobrevSchaumburgMedRvAnalytics<T> {
+    // pi / (6 - 4*sqrt(3) + pi) = 1.41936386557
+    let c_medrv = T::from_f64(1.419_363_865_57);
+    // pi / (pi - 2) = 2.75193839388
+    let c_minrv = T::from_f64(2.751_938_393_88);
+    // 3*pi / (9*pi + 72 - 52*sqrt(3)) = 0.917168889
+    let c_medrq = T::from_f64(0.917_168_889_0);
+    // Asymptotic variance factor for RV - MedRV difference: theta_MedRV - 2 = 2.96 - 2.0 = 0.96
+    let v_diff = T::from_f64(0.96);
+
+    let sum_med2 = spec
+        .unscaled_median_squared_return_sum
+        .max_val(T::from_f64(1e-8));
+    let sum_min2 = spec
+        .unscaled_minimum_squared_return_sum
+        .max_val(T::from_f64(1e-8));
+    let sum_med4 = spec
+        .unscaled_median_quarticity_sum
+        .max_val(T::from_f64(1e-12));
+    let rv = spec.total_realized_variance_rv.max_val(T::from_f64(1e-8));
+    let n = spec.intraday_return_count_n.max_val(T::from_f64(10.0));
+
+    let med_rv = c_medrv * (n / (n - T::from_f64(2.0))) * sum_med2;
+    let min_rv = c_minrv * (n / (n - T::one())) * sum_min2;
+    let med_rq = c_medrq * (n / (n - T::from_f64(2.0))) * sum_med4;
+
+    let cv_hat = T::from_f64(0.75) * med_rv + T::from_f64(0.25) * min_rv;
+    let rel_jump = (rv - cv_hat) / rv;
+    let asymp_se = ((v_diff / n) * (med_rq / (cv_hat * cv_hat)).max_val(T::from_f64(0.1))).sqrt();
+    let z_ads = rel_jump / asymp_se;
+
+    AndersenDobrevSchaumburgMedRvAnalytics {
+        scaled_median_realized_variance_medrv: med_rv,
+        scaled_minimum_realized_variance_minrv: min_rv,
+        scaled_median_realized_quarticity_medrq: med_rq,
+        nearest_neighbor_jump_test_z_statistic: z_ads,
+    }
+}
+
+#[cfg(test)]
+mod andersen_dobrev_schaumburg_medrv_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ads_medrv_minrv_invariants_and_ad_parity() {
+        let base = AndersenDobrevSchaumburgMedRvSpec {
+            unscaled_median_squared_return_sum: 0.000125_f64,
+            unscaled_minimum_squared_return_sum: 0.000066_f64,
+            unscaled_median_quarticity_sum: 0.000000052_f64,
+            total_realized_variance_rv: 0.000248_f64,
+            intraday_return_count_n: 78.0_f64,
+        };
+        let r0 = evaluate_andersen_dobrev_schaumburg_medrv_minrv(&base);
+        assert!(r0.scaled_median_realized_variance_medrv > 0.00015);
+        assert!(r0.scaled_minimum_realized_variance_minrv > 0.00015);
+        assert!(r0.scaled_median_realized_variance_medrv < base.total_realized_variance_rv);
+        assert!(r0.nearest_neighbor_jump_test_z_statistic > 1.5);
+
+        let x0 = [
+            base.unscaled_median_squared_return_sum,
+            base.unscaled_minimum_squared_return_sum,
+            base.unscaled_median_quarticity_sum,
+            base.total_realized_variance_rv,
+            base.intraday_return_count_n,
+        ];
+        let mut xd = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            xd[i] = Dual::variable(x0[i], i);
+        }
+        let rad =
+            evaluate_andersen_dobrev_schaumburg_medrv_minrv(&AndersenDobrevSchaumburgMedRvSpec {
+                unscaled_median_squared_return_sum: xd[0],
+                unscaled_minimum_squared_return_sum: xd[1],
+                unscaled_median_quarticity_sum: xd[2],
+                total_realized_variance_rv: xd[3],
+                intraday_return_count_n: xd[4],
+            });
+        for i in 0..5 {
+            let h = (x0[i].abs() * 1e-6).max(1e-13);
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let rp = evaluate_andersen_dobrev_schaumburg_medrv_minrv(
+                &AndersenDobrevSchaumburgMedRvSpec {
+                    unscaled_median_squared_return_sum: xp[0],
+                    unscaled_minimum_squared_return_sum: xp[1],
+                    unscaled_median_quarticity_sum: xp[2],
+                    total_realized_variance_rv: xp[3],
+                    intraday_return_count_n: xp[4],
+                },
+            );
+            let rm = evaluate_andersen_dobrev_schaumburg_medrv_minrv(
+                &AndersenDobrevSchaumburgMedRvSpec {
+                    unscaled_median_squared_return_sum: xm[0],
+                    unscaled_minimum_squared_return_sum: xm[1],
+                    unscaled_median_quarticity_sum: xm[2],
+                    total_realized_variance_rv: xm[3],
+                    intraday_return_count_n: xm[4],
+                },
+            );
+            let fd = (rp.nearest_neighbor_jump_test_z_statistic
+                - rm.nearest_neighbor_jump_test_z_statistic)
+                / (2.0 * h);
+            assert!(rad.nearest_neighbor_jump_test_z_statistic.d[i].abs() > 1e-9);
+            assert!(
+                (rad.nearest_neighbor_jump_test_z_statistic.d[i] - fd).abs() / fd.abs().max(1.0)
+                    < 1e-4
+            );
+        }
+    }
+}

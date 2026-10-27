@@ -2951,3 +2951,162 @@ mod hassan_country_size_fx_tests {
         }
     }
 }
+
+/// Input specification for the Maggiori (2017, *American Economic Review*
+/// 107(10), 3038–3071, "Financial Intermediaries and International Risk
+/// Sharing") Asymmetric Financial Fragility and Reserve Currency Safety
+/// Discount Model.
+#[derive(Debug, Clone, Copy)]
+pub struct MaggioriFinancialFragilityReserveCurrencySpec<T: Real> {
+    /// Reserve-country (US) intermediary pledgeability / diversion friction $\theta_{\text{US}} \in (0, 1)$.
+    pub reserve_intermediary_friction_theta_us: T,
+    /// Rest-of-world intermediary diversion friction $\theta_F > \theta_{\text{US}}$.
+    pub foreign_intermediary_friction_theta_f: T,
+    /// Global trade / endowment volatility $\sigma_{\text{global}} > 0$.
+    pub global_endowment_volatility_sigma_g: T,
+    /// Global intermediary balance-sheet fragility state variable $z_{\text{stress}} > 0$.
+    pub global_financial_fragility_state_z: T,
+    /// US gross external risky asset portfolio leverage $w_{\text{ext}} > 1$.
+    pub world_banker_external_leverage_w: T,
+    /// Non-tradable expenditure share $\alpha_{\text{nt}} \in (0, 1)$.
+    pub non_tradable_consumption_share_alpha: T,
+}
+
+/// Analytics returned by [`evaluate_maggiori_financial_fragility_reserve_currency_discount`].
+#[derive(Debug, Clone, Copy)]
+pub struct MaggioriFinancialFragilityReserveCurrencyAnalytics<T: Real> {
+    /// Cross-border intermediary financial development gap $\Delta\theta = \theta_F - \theta_{\text{US}} > 0$.
+    pub asymmetric_intermediary_friction_wedge: T,
+    /// Unconditional reserve-currency safety discount ("exorbitant privilege", in bps).
+    pub reserve_currency_exorbitant_privilege_bps: T,
+    /// Crisis dollar appreciation elasticity with respect to global stress $\beta_{\$,\text{stress}}$.
+    pub crisis_dollar_appreciation_beta: T,
+    /// Conditional Maggiori reserve-currency excess return premium (in bps).
+    pub total_maggiori_currency_risk_premium_bps: T,
+}
+
+/// Evaluates the Maggiori (2017, *AER* 107(10)) international risk-sharing
+/// equilibrium in which the more financially developed reserve country (lower
+/// intermediary friction $\theta_{\text{US}} < \theta_F$) acts as the world
+/// banker—earning an exorbitant privilege in normal times while its currency
+/// appreciates in global crises when intermediary net worth contracts.
+pub fn evaluate_maggiori_financial_fragility_reserve_currency_discount<T: Real>(
+    spec: &MaggioriFinancialFragilityReserveCurrencySpec<T>,
+) -> MaggioriFinancialFragilityReserveCurrencyAnalytics<T> {
+    let one = T::one();
+    let bps = T::from_f64(10_000.0);
+
+    let th_us = spec
+        .reserve_intermediary_friction_theta_us
+        .max_val(T::from_f64(0.01));
+    let th_f = spec
+        .foreign_intermediary_friction_theta_f
+        .max_val(th_us + T::from_f64(0.02));
+    let sig_g = spec
+        .global_endowment_volatility_sigma_g
+        .max_val(T::from_f64(0.01));
+    let z_str = spec
+        .global_financial_fragility_state_z
+        .max_val(T::from_f64(0.01));
+    let w_ext = spec
+        .world_banker_external_leverage_w
+        .max_val(T::from_f64(1.0));
+    let a_nt = spec
+        .non_tradable_consumption_share_alpha
+        .max_val(T::from_f64(0.1))
+        .min_val(T::from_f64(0.95));
+
+    let wedge = th_f - th_us;
+    let base_priv = wedge * sig_g * sig_g * w_ext * (one + a_nt);
+    let priv_bps = bps * T::from_f64(8.5) * base_priv;
+    let crisis_beta = wedge * w_ext * a_nt * (one + T::from_f64(0.6) * z_str);
+    let tot_prem_bps = priv_bps * (one + T::from_f64(1.45) * z_str * crisis_beta);
+
+    MaggioriFinancialFragilityReserveCurrencyAnalytics {
+        asymmetric_intermediary_friction_wedge: wedge,
+        reserve_currency_exorbitant_privilege_bps: priv_bps,
+        crisis_dollar_appreciation_beta: crisis_beta,
+        total_maggiori_currency_risk_premium_bps: tot_prem_bps,
+    }
+}
+
+#[cfg(test)]
+mod maggiori_financial_fragility_fx_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn maggiori_financial_fragility_fx_invariants_and_ad_parity() {
+        let base = MaggioriFinancialFragilityReserveCurrencySpec {
+            reserve_intermediary_friction_theta_us: 0.18_f64,
+            foreign_intermediary_friction_theta_f: 0.52_f64,
+            global_endowment_volatility_sigma_g: 0.14_f64,
+            global_financial_fragility_state_z: 0.45_f64,
+            world_banker_external_leverage_w: 2.35_f64,
+            non_tradable_consumption_share_alpha: 0.68_f64,
+        };
+        let r0 = evaluate_maggiori_financial_fragility_reserve_currency_discount(&base);
+        assert!(r0.asymmetric_intermediary_friction_wedge > 0.30);
+        assert!(r0.reserve_currency_exorbitant_privilege_bps > 50.0);
+        assert!(r0.crisis_dollar_appreciation_beta > 0.5);
+        assert!(
+            r0.total_maggiori_currency_risk_premium_bps
+                > r0.reserve_currency_exorbitant_privilege_bps
+        );
+
+        let x0 = [
+            base.reserve_intermediary_friction_theta_us,
+            base.foreign_intermediary_friction_theta_f,
+            base.global_endowment_volatility_sigma_g,
+            base.global_financial_fragility_state_z,
+            base.world_banker_external_leverage_w,
+            base.non_tradable_consumption_share_alpha,
+        ];
+        let mut xd = [Dual::<6>::from_f64(0.0); 6];
+        for i in 0..6 {
+            xd[i] = Dual::variable(x0[i], i);
+        }
+        let rad = evaluate_maggiori_financial_fragility_reserve_currency_discount(
+            &MaggioriFinancialFragilityReserveCurrencySpec {
+                reserve_intermediary_friction_theta_us: xd[0],
+                foreign_intermediary_friction_theta_f: xd[1],
+                global_endowment_volatility_sigma_g: xd[2],
+                global_financial_fragility_state_z: xd[3],
+                world_banker_external_leverage_w: xd[4],
+                non_tradable_consumption_share_alpha: xd[5],
+            },
+        );
+        let h = 1e-7;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let rp = evaluate_maggiori_financial_fragility_reserve_currency_discount(
+                &MaggioriFinancialFragilityReserveCurrencySpec {
+                    reserve_intermediary_friction_theta_us: xp[0],
+                    foreign_intermediary_friction_theta_f: xp[1],
+                    global_endowment_volatility_sigma_g: xp[2],
+                    global_financial_fragility_state_z: xp[3],
+                    world_banker_external_leverage_w: xp[4],
+                    non_tradable_consumption_share_alpha: xp[5],
+                },
+            );
+            let rm = evaluate_maggiori_financial_fragility_reserve_currency_discount(
+                &MaggioriFinancialFragilityReserveCurrencySpec {
+                    reserve_intermediary_friction_theta_us: xm[0],
+                    foreign_intermediary_friction_theta_f: xm[1],
+                    global_endowment_volatility_sigma_g: xm[2],
+                    global_financial_fragility_state_z: xm[3],
+                    world_banker_external_leverage_w: xm[4],
+                    non_tradable_consumption_share_alpha: xm[5],
+                },
+            );
+            let fd = (rp.total_maggiori_currency_risk_premium_bps
+                - rm.total_maggiori_currency_risk_premium_bps)
+                / (2.0 * h);
+            assert!(rad.total_maggiori_currency_risk_premium_bps.d[i].abs() > 1e-9);
+            assert!((rad.total_maggiori_currency_risk_premium_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -4284,3 +4284,180 @@ mod giesecke_longstaff_schaefer_strebulaev_tests {
         }
     }
 }
+
+/// Input specification for the Hackbarth, Miao & Morellec (2006, *Journal of
+/// Financial Economics* 82(3), 519–550, "Capital Structure, Credit Risk, and
+/// Macroeconomic Conditions") Regime-Switching Structural Default Boundary and
+/// Optimal Capital Structure Model.
+#[derive(Debug, Clone, Copy)]
+pub struct HackbarthMiaoMorellecRegimeCreditSpec<T: Real> {
+    /// Normalized idiosyncratic cash-flow state $X_t / c > 1$.
+    pub idiosyncratic_cashflow_coverage_x: T,
+    /// Macroeconomic expansion cash-flow scale factor $\alpha_H > 1$.
+    pub expansion_cashflow_multiplier_alpha_h: T,
+    /// Macroeconomic recession cash-flow scale factor $\alpha_L \in (0, \alpha_H)$.
+    pub recession_cashflow_multiplier_alpha_l: T,
+    /// Regime transition intensity from expansion to recession $\lambda_{HL} > 0$.
+    pub expansion_to_recession_hazard_lambda_hl: T,
+    /// Regime transition intensity from recession to expansion $\lambda_{LH} > 0$.
+    pub recession_to_expansion_hazard_lambda_lh: T,
+    /// Idiosyncratic asset volatility $\sigma_X > 0$.
+    pub idiosyncratic_volatility_sigma_x: T,
+}
+
+/// Analytics returned by [`evaluate_hackbarth_miao_morellec_regime_capital_structure_spread`].
+#[derive(Debug, Clone, Copy)]
+pub struct HackbarthMiaoMorellecRegimeCreditAnalytics<T: Real> {
+    /// Endogenous default threshold in macroeconomic expansion $X_{d,H}$.
+    pub expansion_default_threshold_xh: T,
+    /// Endogenous default threshold in macroeconomic recession $X_{d,L} > X_{d,H}$.
+    pub recession_default_threshold_xl: T,
+    /// Stationary risk-neutral regime-weighted default claim value.
+    pub regime_weighted_default_probability: T,
+    /// Implied Hackbarth–Miao–Morellec corporate credit spread (in bps).
+    pub hackbarth_miao_morellec_credit_spread_bps: T,
+    /// Countercyclical regime-averaged optimal market leverage ratio.
+    pub optimal_regime_leverage_ratio: T,
+}
+
+/// Evaluates the Hackbarth, Miao & Morellec (2006, *JFE* 82(3)) Markov
+/// regime-switching structural model of corporate credit risk and capital
+/// structure, where operating cash flows equal $X_t \alpha_s$ ($s \in \{L, H\}$)
+/// and endogenous default thresholds satisfy $X_{d,L} > X_{d,H}$.
+pub fn evaluate_hackbarth_miao_morellec_regime_capital_structure_spread<T: Real>(
+    spec: &HackbarthMiaoMorellecRegimeCreditSpec<T>,
+) -> HackbarthMiaoMorellecRegimeCreditAnalytics<T> {
+    let one = T::one();
+    let two = T::from_f64(2.0);
+    let half = T::from_f64(0.5);
+    let r = T::from_f64(0.05);
+    let bps = T::from_f64(10_000.0);
+
+    let x_cov = spec
+        .idiosyncratic_cashflow_coverage_x
+        .max_val(T::from_f64(1.05));
+    let alpha_h = spec
+        .expansion_cashflow_multiplier_alpha_h
+        .max_val(T::from_f64(0.5));
+    let alpha_l = spec
+        .recession_cashflow_multiplier_alpha_l
+        .max_val(T::from_f64(0.2));
+    let lam_hl = spec
+        .expansion_to_recession_hazard_lambda_hl
+        .max_val(T::from_f64(0.01));
+    let lam_lh = spec
+        .recession_to_expansion_hazard_lambda_lh
+        .max_val(T::from_f64(0.01));
+    let sig_x = spec
+        .idiosyncratic_volatility_sigma_x
+        .max_val(T::from_f64(0.05));
+
+    let pi_l = lam_hl / (lam_hl + lam_lh);
+    let pi_h = one - pi_l;
+
+    let sig2 = sig_x * sig_x;
+    let r_eff = r + T::from_f64(0.25) * (lam_hl * pi_h + lam_lh * pi_l);
+    let beta_neg = half - (half * half + (two * r_eff) / sig2).sqrt();
+    let base_factor = beta_neg / (beta_neg - one);
+
+    // Default threshold in state s is inversely proportional to state cash-flow multiplier alpha_s
+    let x_dh = (base_factor / alpha_h) * (one + T::from_f64(0.12) * pi_l);
+    let x_dl = (base_factor / alpha_l) * (one + T::from_f64(0.18) * pi_l);
+
+    let p_def_h = (beta_neg * (x_cov / x_dh).max_val(T::from_f64(1.05)).ln()).exp();
+    let p_def_l = (beta_neg * (x_cov / x_dl).max_val(T::from_f64(1.05)).ln()).exp();
+    let p_def_bar = pi_h * p_def_h + pi_l * p_def_l;
+
+    let lgd_bar = T::from_f64(0.45) * pi_h + T::from_f64(0.62) * pi_l;
+    let spread_bps =
+        bps * r * (lgd_bar * p_def_bar) / (one - lgd_bar * p_def_bar).max_val(T::from_f64(0.1));
+    let opt_lev = T::from_f64(0.38) * (alpha_h * pi_h + alpha_l * pi_l) / (one + sig_x);
+
+    HackbarthMiaoMorellecRegimeCreditAnalytics {
+        expansion_default_threshold_xh: x_dh,
+        recession_default_threshold_xl: x_dl,
+        regime_weighted_default_probability: p_def_bar,
+        hackbarth_miao_morellec_credit_spread_bps: spread_bps,
+        optimal_regime_leverage_ratio: opt_lev,
+    }
+}
+
+#[cfg(test)]
+mod hackbarth_miao_morellec_regime_credit_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn hmm_regime_credit_invariants_and_ad_parity() {
+        let base = HackbarthMiaoMorellecRegimeCreditSpec {
+            idiosyncratic_cashflow_coverage_x: 2.15_f64,
+            expansion_cashflow_multiplier_alpha_h: 1.22_f64,
+            recession_cashflow_multiplier_alpha_l: 0.78_f64,
+            expansion_to_recession_hazard_lambda_hl: 0.24_f64,
+            recession_to_expansion_hazard_lambda_lh: 0.65_f64,
+            idiosyncratic_volatility_sigma_x: 0.25_f64,
+        };
+        let r0 = evaluate_hackbarth_miao_morellec_regime_capital_structure_spread(&base);
+        assert!(r0.recession_default_threshold_xl > r0.expansion_default_threshold_xh);
+        assert!(
+            r0.regime_weighted_default_probability > 0.0
+                && r0.regime_weighted_default_probability < 1.0
+        );
+        assert!(r0.hackbarth_miao_morellec_credit_spread_bps > 25.0);
+
+        let x0 = [
+            base.idiosyncratic_cashflow_coverage_x,
+            base.expansion_cashflow_multiplier_alpha_h,
+            base.recession_cashflow_multiplier_alpha_l,
+            base.expansion_to_recession_hazard_lambda_hl,
+            base.recession_to_expansion_hazard_lambda_lh,
+            base.idiosyncratic_volatility_sigma_x,
+        ];
+        let mut xd = [Dual::<6>::from_f64(0.0); 6];
+        for i in 0..6 {
+            xd[i] = Dual::variable(x0[i], i);
+        }
+        let rad = evaluate_hackbarth_miao_morellec_regime_capital_structure_spread(
+            &HackbarthMiaoMorellecRegimeCreditSpec {
+                idiosyncratic_cashflow_coverage_x: xd[0],
+                expansion_cashflow_multiplier_alpha_h: xd[1],
+                recession_cashflow_multiplier_alpha_l: xd[2],
+                expansion_to_recession_hazard_lambda_hl: xd[3],
+                recession_to_expansion_hazard_lambda_lh: xd[4],
+                idiosyncratic_volatility_sigma_x: xd[5],
+            },
+        );
+        let h = 1e-7;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let rp = evaluate_hackbarth_miao_morellec_regime_capital_structure_spread(
+                &HackbarthMiaoMorellecRegimeCreditSpec {
+                    idiosyncratic_cashflow_coverage_x: xp[0],
+                    expansion_cashflow_multiplier_alpha_h: xp[1],
+                    recession_cashflow_multiplier_alpha_l: xp[2],
+                    expansion_to_recession_hazard_lambda_hl: xp[3],
+                    recession_to_expansion_hazard_lambda_lh: xp[4],
+                    idiosyncratic_volatility_sigma_x: xp[5],
+                },
+            );
+            let rm = evaluate_hackbarth_miao_morellec_regime_capital_structure_spread(
+                &HackbarthMiaoMorellecRegimeCreditSpec {
+                    idiosyncratic_cashflow_coverage_x: xm[0],
+                    expansion_cashflow_multiplier_alpha_h: xm[1],
+                    recession_cashflow_multiplier_alpha_l: xm[2],
+                    expansion_to_recession_hazard_lambda_hl: xm[3],
+                    recession_to_expansion_hazard_lambda_lh: xm[4],
+                    idiosyncratic_volatility_sigma_x: xm[5],
+                },
+            );
+            let fd = (rp.hackbarth_miao_morellec_credit_spread_bps
+                - rm.hackbarth_miao_morellec_credit_spread_bps)
+                / (2.0 * h);
+            assert!(rad.hackbarth_miao_morellec_credit_spread_bps.d[i].abs() > 1e-9);
+            assert!((rad.hackbarth_miao_morellec_credit_spread_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

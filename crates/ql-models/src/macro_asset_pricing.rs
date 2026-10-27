@@ -5638,3 +5638,150 @@ mod kogan_papanikolaou_ist_sdf_tests {
         }
     }
 }
+
+/// Input specification for the Barro (2006, *Quarterly Journal of Economics*
+/// 121(3), 823–866, "Rare Disasters and Asset Markets in the Twentieth
+/// Century") & Rietz (1988) Rare Macroeconomic Disaster SDF with Partial
+/// Sovereign Default.
+#[derive(Debug, Clone, Copy)]
+pub struct BarroRietzRareDisasterSdfSpec<T: Real> {
+    /// Annual macroeconomic disaster arrival probability $p > 0$.
+    pub disaster_probability_p: T,
+    /// Fractional GDP / consumption contraction during a disaster $b \in (0, 1)$.
+    pub disaster_contraction_fraction_b: T,
+    /// Expected government bill partial default loss in a disaster $q_d d \in (0, b)$.
+    pub sovereign_partial_default_loss_qd: T,
+    /// Coefficient of relative risk aversion $\gamma > 1$.
+    pub relative_risk_aversion_gamma: T,
+    /// Normal-times annual consumption growth volatility $\sigma_c > 0$.
+    pub normal_consumption_volatility_sigma_c: T,
+    /// Corporate debt-to-equity leverage multiplier $\ell_{\text{lev}} > 0$.
+    pub corporate_leverage_ratio_l: T,
+}
+
+/// Analytics returned by [`evaluate_barro_rietz_rare_macro_disaster_partial_default_sdf`].
+#[derive(Debug, Clone, Copy)]
+pub struct BarroRietzRareDisasterSdfAnalytics<T: Real> {
+    /// Disaster-state marginal utility jump multiplier $(1 - b)^{-\gamma} > 1$.
+    pub disaster_marginal_utility_multiplier: T,
+    /// Unlevered Barro (2006, Eq. 11) equity risk premium $r^e - r^f$.
+    pub unlevered_barro_equity_risk_premium: T,
+    /// Levered equity risk premium $(1 + \ell_{\text{lev}})(r^e - r^f)$.
+    pub levered_barro_equity_risk_premium: T,
+    /// Disaster-induced downward shift in the real government bill rate (in bps).
+    pub disaster_safe_rate_precautionary_depression_bps: T,
+}
+
+/// Evaluates the Barro (2006, *QJE* 121(3), Eq. 11) rare-disaster asset pricing
+/// model with partial government bill default loss $q_d d$ during disasters:
+/// $$r^e - r^f = \gamma\sigma_c^2 + p\,(b - q_d d)\left[(1 - b)^{-\gamma} - 1\right].$$
+pub fn evaluate_barro_rietz_rare_macro_disaster_partial_default_sdf<T: Real>(
+    spec: &BarroRietzRareDisasterSdfSpec<T>,
+) -> BarroRietzRareDisasterSdfAnalytics<T> {
+    let one = T::one();
+    let bps = T::from_f64(10_000.0);
+
+    let p = spec.disaster_probability_p.max_val(T::from_f64(1e-4));
+    let b = spec
+        .disaster_contraction_fraction_b
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.85));
+    let qd = spec
+        .sovereign_partial_default_loss_qd
+        .max_val(T::from_f64(0.001))
+        .min_val(b - T::from_f64(0.01));
+    let gamma = spec.relative_risk_aversion_gamma.max_val(T::from_f64(1.0));
+    let sig_c = spec
+        .normal_consumption_volatility_sigma_c
+        .max_val(T::from_f64(0.005));
+    let l_lev = spec.corporate_leverage_ratio_l.max_val(T::from_f64(0.0));
+
+    let sdf_jump = (-(gamma * (one - b).ln())).exp();
+    let unlev_erp = gamma * sig_c * sig_c + p * (b - qd) * (sdf_jump - one);
+    let lev_erp = (one + l_lev) * unlev_erp;
+    let safe_dep_bps = bps * p * (sdf_jump * (one - qd) - one + qd);
+
+    BarroRietzRareDisasterSdfAnalytics {
+        disaster_marginal_utility_multiplier: sdf_jump,
+        unlevered_barro_equity_risk_premium: unlev_erp,
+        levered_barro_equity_risk_premium: lev_erp,
+        disaster_safe_rate_precautionary_depression_bps: safe_dep_bps,
+    }
+}
+
+#[cfg(test)]
+mod barro_rietz_rare_disaster_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn barro_rietz_rare_disaster_invariants_and_ad_parity() {
+        let base = BarroRietzRareDisasterSdfSpec {
+            disaster_probability_p: 0.017_f64,
+            disaster_contraction_fraction_b: 0.29_f64,
+            sovereign_partial_default_loss_qd: 0.06_f64,
+            relative_risk_aversion_gamma: 4.0_f64,
+            normal_consumption_volatility_sigma_c: 0.02_f64,
+            corporate_leverage_ratio_l: 0.50_f64,
+        };
+        let r0 = evaluate_barro_rietz_rare_macro_disaster_partial_default_sdf(&base);
+        assert!(r0.disaster_marginal_utility_multiplier > 3.5);
+        assert!(r0.unlevered_barro_equity_risk_premium > 0.01);
+        assert!(r0.levered_barro_equity_risk_premium > r0.unlevered_barro_equity_risk_premium);
+        assert!(r0.disaster_safe_rate_precautionary_depression_bps > 200.0);
+
+        let x0 = [
+            base.disaster_probability_p,
+            base.disaster_contraction_fraction_b,
+            base.sovereign_partial_default_loss_qd,
+            base.relative_risk_aversion_gamma,
+            base.normal_consumption_volatility_sigma_c,
+            base.corporate_leverage_ratio_l,
+        ];
+        let mut xd = [Dual::<6>::from_f64(0.0); 6];
+        for i in 0..6 {
+            xd[i] = Dual::variable(x0[i], i);
+        }
+        let rad = evaluate_barro_rietz_rare_macro_disaster_partial_default_sdf(
+            &BarroRietzRareDisasterSdfSpec {
+                disaster_probability_p: xd[0],
+                disaster_contraction_fraction_b: xd[1],
+                sovereign_partial_default_loss_qd: xd[2],
+                relative_risk_aversion_gamma: xd[3],
+                normal_consumption_volatility_sigma_c: xd[4],
+                corporate_leverage_ratio_l: xd[5],
+            },
+        );
+        let h = 1e-7;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let rp = evaluate_barro_rietz_rare_macro_disaster_partial_default_sdf(
+                &BarroRietzRareDisasterSdfSpec {
+                    disaster_probability_p: xp[0],
+                    disaster_contraction_fraction_b: xp[1],
+                    sovereign_partial_default_loss_qd: xp[2],
+                    relative_risk_aversion_gamma: xp[3],
+                    normal_consumption_volatility_sigma_c: xp[4],
+                    corporate_leverage_ratio_l: xp[5],
+                },
+            );
+            let rm = evaluate_barro_rietz_rare_macro_disaster_partial_default_sdf(
+                &BarroRietzRareDisasterSdfSpec {
+                    disaster_probability_p: xm[0],
+                    disaster_contraction_fraction_b: xm[1],
+                    sovereign_partial_default_loss_qd: xm[2],
+                    relative_risk_aversion_gamma: xm[3],
+                    normal_consumption_volatility_sigma_c: xm[4],
+                    corporate_leverage_ratio_l: xm[5],
+                },
+            );
+            let fd = (rp.levered_barro_equity_risk_premium - rm.levered_barro_equity_risk_premium)
+                / (2.0 * h);
+            assert!(rad.levered_barro_equity_risk_premium.d[i].abs() > 1e-9);
+            assert!((rad.levered_barro_equity_risk_premium.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

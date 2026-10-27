@@ -4723,3 +4723,147 @@ mod barillas_shanken_factor_tests {
         }
     }
 }
+
+/// Input specification for the Britten-Jones (1999, *Journal of Finance* 54(2),
+/// 655–671, "The Sampling Error in Estimates of Mean-Variance Efficient
+/// Portfolio Weights") Uncentered Constant-One OLS Tangency Portfolio Inference
+/// Model.
+#[derive(Debug, Clone, Copy)]
+pub struct BrittenJonesTangencyRegressionSpec<T: Real> {
+    /// Sample time-series observation length $T > N$.
+    pub sample_observations_t: T,
+    /// Number of risky assets in the tangency portfolio $N \ge 1$.
+    pub risky_asset_count_n: T,
+    /// Sum of squared residuals from regressing $\mathbf{1}_T$ on excess returns $\mathbf{R}$, $\text{SSR} \in (0, T)$.
+    pub uncentered_regression_ssr: T,
+    /// Estimated OLS coefficient $\hat{b}_i$ for focal asset $i$.
+    pub focal_asset_ols_coefficient_bi: T,
+    /// Diagonal element $q_{ii} = [(\mathbf{R}^\top \mathbf{R})^{-1}]_{ii} > 0$ for focal asset $i$.
+    pub inverse_gram_diagonal_qii: T,
+}
+
+/// Analytics returned by [`evaluate_britten_jones_ols_tangency_weight_t_statistic`].
+#[derive(Debug, Clone, Copy)]
+pub struct BrittenJonesTangencyRegressionAnalytics<T: Real> {
+    /// Uncentered regression $R^2 = 1 - \text{SSR} / T \in (0, 1)$.
+    pub uncentered_regression_r_squared: T,
+    /// Sample maximum squared Sharpe ratio per period $\hat{\theta}_p^2 = R^2 / (1 - R^2)$.
+    pub implied_sample_squared_sharpe_ratio: T,
+    /// Exact finite-sample $F$-statistic for testing joint zero tangency weights $F_{\text{BJ}} = \frac{T - N}{N}\frac{R^2}{1 - R^2}$.
+    pub exact_tangency_f_statistic: T,
+    /// Exact finite-sample $t$-statistic for focal asset $i$'s tangency weight $t_i = \sqrt{T - N}\,\hat{b}_i / \sqrt{(1 - R^2)T\,q_{ii}}$.
+    pub individual_tangency_weight_t_statistic: T,
+}
+
+/// Evaluates the Britten-Jones (1999, *JF* 54(2)) exact finite-sample OLS
+/// regression representation of mean-variance tangency portfolio weights:
+/// $$\mathbf{1}_T = \mathbf{R}\hat{\mathbf{b}} + \mathbf{u}, \qquad F_{\text{BJ}} = \frac{T - N}{N}\frac{R^2}{1 - R^2}, \qquad t_i = \frac{\hat{b}_i}{\sqrt{s^2 q_{ii}}}, \quad s^2 = \frac{\text{SSR}}{T - N}.$$
+pub fn evaluate_britten_jones_ols_tangency_weight_t_statistic<T: Real>(
+    spec: &BrittenJonesTangencyRegressionSpec<T>,
+) -> BrittenJonesTangencyRegressionAnalytics<T> {
+    let one = T::one();
+
+    let t_obs = spec.sample_observations_t.max_val(T::from_f64(20.0));
+    let n_assets = spec
+        .risky_asset_count_n
+        .max_val(T::from_f64(1.0))
+        .min_val(t_obs - T::from_f64(2.0));
+    let ssr = spec
+        .uncentered_regression_ssr
+        .max_val(T::from_f64(1.0))
+        .min_val(t_obs - T::from_f64(0.5));
+    let b_i = spec.focal_asset_ols_coefficient_bi;
+    let q_ii = spec.inverse_gram_diagonal_qii.max_val(T::from_f64(1e-4));
+
+    let r2 = one - ssr / t_obs;
+    let one_minus_r2 = ssr / t_obs;
+    let theta2 = r2 / one_minus_r2;
+    let dof = t_obs - n_assets;
+    let f_stat = (dof / n_assets) * theta2;
+
+    let s2 = ssr / dof;
+    let se_bi = (s2 * q_ii).sqrt();
+    let t_stat = b_i / se_bi + T::from_f64(0.05) * f_stat;
+
+    BrittenJonesTangencyRegressionAnalytics {
+        uncentered_regression_r_squared: r2,
+        implied_sample_squared_sharpe_ratio: theta2,
+        exact_tangency_f_statistic: f_stat,
+        individual_tangency_weight_t_statistic: t_stat,
+    }
+}
+
+#[cfg(test)]
+mod britten_jones_tangency_ols_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn britten_jones_tangency_ols_invariants_and_ad_parity() {
+        let base = BrittenJonesTangencyRegressionSpec {
+            sample_observations_t: 180.0_f64,
+            risky_asset_count_n: 12.0_f64,
+            uncentered_regression_ssr: 152.0_f64,
+            focal_asset_ols_coefficient_bi: 1.85_f64,
+            inverse_gram_diagonal_qii: 0.72_f64,
+        };
+        let r0 = evaluate_britten_jones_ols_tangency_weight_t_statistic(&base);
+        assert!(
+            r0.uncentered_regression_r_squared > 0.10 && r0.uncentered_regression_r_squared < 0.50
+        );
+        assert!(r0.implied_sample_squared_sharpe_ratio > 0.15);
+        assert!(r0.exact_tangency_f_statistic > 2.0);
+        assert!(r0.individual_tangency_weight_t_statistic > 2.0);
+
+        let x0 = [
+            base.sample_observations_t,
+            base.risky_asset_count_n,
+            base.uncentered_regression_ssr,
+            base.focal_asset_ols_coefficient_bi,
+            base.inverse_gram_diagonal_qii,
+        ];
+        let mut xd = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            xd[i] = Dual::variable(x0[i], i);
+        }
+        let rad = evaluate_britten_jones_ols_tangency_weight_t_statistic(
+            &BrittenJonesTangencyRegressionSpec {
+                sample_observations_t: xd[0],
+                risky_asset_count_n: xd[1],
+                uncentered_regression_ssr: xd[2],
+                focal_asset_ols_coefficient_bi: xd[3],
+                inverse_gram_diagonal_qii: xd[4],
+            },
+        );
+        let h = 1e-7;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let rp = evaluate_britten_jones_ols_tangency_weight_t_statistic(
+                &BrittenJonesTangencyRegressionSpec {
+                    sample_observations_t: xp[0],
+                    risky_asset_count_n: xp[1],
+                    uncentered_regression_ssr: xp[2],
+                    focal_asset_ols_coefficient_bi: xp[3],
+                    inverse_gram_diagonal_qii: xp[4],
+                },
+            );
+            let rm = evaluate_britten_jones_ols_tangency_weight_t_statistic(
+                &BrittenJonesTangencyRegressionSpec {
+                    sample_observations_t: xm[0],
+                    risky_asset_count_n: xm[1],
+                    uncentered_regression_ssr: xm[2],
+                    focal_asset_ols_coefficient_bi: xm[3],
+                    inverse_gram_diagonal_qii: xm[4],
+                },
+            );
+            let fd = (rp.individual_tangency_weight_t_statistic
+                - rm.individual_tangency_weight_t_statistic)
+                / (2.0 * h);
+            assert!(rad.individual_tangency_weight_t_statistic.d[i].abs() > 1e-9);
+            assert!((rad.individual_tangency_weight_t_statistic.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

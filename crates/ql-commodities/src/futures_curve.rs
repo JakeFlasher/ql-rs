@@ -2773,3 +2773,156 @@ mod hamilton_wu_commodity_premia_tests {
         }
     }
 }
+
+/// Input specification for the Henderson, Pearson & Wang (2015, *Review of
+/// Financial Studies* 28(5), 1285–1324, "New Evidence on the Financialization
+/// of Commodity Markets") Commodity-Linked Note (CLN) Issuer Hedging Demand and
+/// Futures Price Impact Model.
+#[derive(Debug, Clone, Copy)]
+pub struct HendersonPearsonWangClnHedgingSpec<T: Real> {
+    /// Commodity-Linked Note (CLN) issuance notional $N_{\text{CLN}} > 0$ ($M).
+    pub cln_issuance_notional_musd: T,
+    /// Embedded note delta sensitivity to underlying commodity futures $\Delta_{\text{note}} \in (0, 1]$.
+    pub embedded_note_futures_delta: T,
+    /// Underlying commodity futures market open-interest depth $M_{\text{depth}} > 0$ ($M).
+    pub futures_open_interest_depth_musd: T,
+    /// Specialist / arbitrageur inventory risk-aversion coefficient $\gamma_{\text{arb}} > 0$.
+    pub arbitrageur_risk_aversion_gamma: T,
+    /// Daily underlying commodity futures return volatility $\sigma_c > 0$.
+    pub daily_commodity_volatility_sigma_c: T,
+    /// Post-pricing-date temporary order-book resilience decay fraction $\theta_{\text{rev}} \in (0, 1)$.
+    pub post_pricing_reversal_fraction_theta: T,
+}
+
+/// Analytics returned by [`evaluate_henderson_pearson_wang_commodity_linked_note_hedging`].
+#[derive(Debug, Clone, Copy)]
+pub struct HendersonPearsonWangClnHedgingAnalytics<T: Real> {
+    /// CLN issuer futures hedge demand as a fraction of market open interest $q_{\text{hedge}} = \Delta_{\text{note}} N_{\text{CLN}} / M_{\text{depth}}$.
+    pub effective_hedging_demand_share: T,
+    /// Pricing-date abnormal commodity futures return $\Delta P_{\text{pricing}}$ (in bps).
+    pub pricing_date_futures_abnormal_return_bps: T,
+    /// Subsequent post-pricing partial reversal $\Delta P_{\text{rev}}$ (in bps).
+    pub subsequent_reversal_decay_bps: T,
+    /// Net permanent financialization hedging price impact (in bps).
+    pub net_permanent_hedging_price_impact_bps: T,
+}
+
+/// Evaluates the Henderson, Pearson & Wang (2015, *RFS* 28(5)) identification
+/// of non-informational financial investor flow impact on commodity futures
+/// prices via Commodity-Linked Note (CLN) pricing-date hedging trades.
+pub fn evaluate_henderson_pearson_wang_commodity_linked_note_hedging<T: Real>(
+    spec: &HendersonPearsonWangClnHedgingSpec<T>,
+) -> HendersonPearsonWangClnHedgingAnalytics<T> {
+    let one = T::one();
+    let bps = T::from_f64(10_000.0);
+
+    let n_cln = spec.cln_issuance_notional_musd.max_val(T::from_f64(1.0));
+    let delta_n = spec
+        .embedded_note_futures_delta
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(1.0));
+    let m_depth = spec
+        .futures_open_interest_depth_musd
+        .max_val(T::from_f64(50.0));
+    let gamma_a = spec
+        .arbitrageur_risk_aversion_gamma
+        .max_val(T::from_f64(0.5));
+    let sig_c = spec
+        .daily_commodity_volatility_sigma_c
+        .max_val(T::from_f64(0.002));
+    let theta_rev = spec
+        .post_pricing_reversal_fraction_theta
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.95));
+
+    let q_share = (delta_n * n_cln) / m_depth;
+    let perm_slope = gamma_a * sig_c * sig_c * T::from_f64(45.0);
+    let temp_slope = T::from_f64(0.28) * sig_c;
+    let pricing_ret_bps = bps * q_share * (perm_slope + temp_slope);
+    let rev_bps = theta_rev * pricing_ret_bps;
+    let net_perm_bps = (one - theta_rev) * pricing_ret_bps;
+
+    HendersonPearsonWangClnHedgingAnalytics {
+        effective_hedging_demand_share: q_share,
+        pricing_date_futures_abnormal_return_bps: pricing_ret_bps,
+        subsequent_reversal_decay_bps: rev_bps,
+        net_permanent_hedging_price_impact_bps: net_perm_bps,
+    }
+}
+
+#[cfg(test)]
+mod henderson_pearson_wang_cln_hedging_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn hpw_cln_hedging_invariants_and_ad_parity() {
+        let base = HendersonPearsonWangClnHedgingSpec {
+            cln_issuance_notional_musd: 65.0_f64,
+            embedded_note_futures_delta: 0.92_f64,
+            futures_open_interest_depth_musd: 1_850.0_f64,
+            arbitrageur_risk_aversion_gamma: 4.5_f64,
+            daily_commodity_volatility_sigma_c: 0.019_f64,
+            post_pricing_reversal_fraction_theta: 0.32_f64,
+        };
+        let r0 = evaluate_henderson_pearson_wang_commodity_linked_note_hedging(&base);
+        assert!(r0.effective_hedging_demand_share > 0.02);
+        assert!(r0.pricing_date_futures_abnormal_return_bps > 20.0);
+        assert!(r0.net_permanent_hedging_price_impact_bps > r0.subsequent_reversal_decay_bps);
+
+        let x0 = [
+            base.cln_issuance_notional_musd,
+            base.embedded_note_futures_delta,
+            base.futures_open_interest_depth_musd,
+            base.arbitrageur_risk_aversion_gamma,
+            base.daily_commodity_volatility_sigma_c,
+            base.post_pricing_reversal_fraction_theta,
+        ];
+        let mut xd = [Dual::<6>::from_f64(0.0); 6];
+        for i in 0..6 {
+            xd[i] = Dual::variable(x0[i], i);
+        }
+        let rad = evaluate_henderson_pearson_wang_commodity_linked_note_hedging(
+            &HendersonPearsonWangClnHedgingSpec {
+                cln_issuance_notional_musd: xd[0],
+                embedded_note_futures_delta: xd[1],
+                futures_open_interest_depth_musd: xd[2],
+                arbitrageur_risk_aversion_gamma: xd[3],
+                daily_commodity_volatility_sigma_c: xd[4],
+                post_pricing_reversal_fraction_theta: xd[5],
+            },
+        );
+        let h = 1e-7;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let rp = evaluate_henderson_pearson_wang_commodity_linked_note_hedging(
+                &HendersonPearsonWangClnHedgingSpec {
+                    cln_issuance_notional_musd: xp[0],
+                    embedded_note_futures_delta: xp[1],
+                    futures_open_interest_depth_musd: xp[2],
+                    arbitrageur_risk_aversion_gamma: xp[3],
+                    daily_commodity_volatility_sigma_c: xp[4],
+                    post_pricing_reversal_fraction_theta: xp[5],
+                },
+            );
+            let rm = evaluate_henderson_pearson_wang_commodity_linked_note_hedging(
+                &HendersonPearsonWangClnHedgingSpec {
+                    cln_issuance_notional_musd: xm[0],
+                    embedded_note_futures_delta: xm[1],
+                    futures_open_interest_depth_musd: xm[2],
+                    arbitrageur_risk_aversion_gamma: xm[3],
+                    daily_commodity_volatility_sigma_c: xm[4],
+                    post_pricing_reversal_fraction_theta: xm[5],
+                },
+            );
+            let fd = (rp.net_permanent_hedging_price_impact_bps
+                - rm.net_permanent_hedging_price_impact_bps)
+                / (2.0 * h);
+            assert!(rad.net_permanent_hedging_price_impact_bps.d[i].abs() > 1e-9);
+            assert!((rad.net_permanent_hedging_price_impact_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

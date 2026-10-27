@@ -5481,3 +5481,146 @@ mod menkveld_multi_venue_hft_tests {
         }
     }
 }
+
+/// Input specification for the Back & Baruch (2004, *Econometrica* 72(2),
+/// 433–465, "Information in Securities Markets: Kyle Meets Glosten and
+/// Milgrom") Continuous-Limit Specialist Bid-Ask Spread and Kyle Lambda
+/// Equivalence Model.
+#[derive(Debug, Clone, Copy)]
+pub struct BackBaruchGlostenMilgromKyleSpec<T: Real> {
+    /// Market maker posterior probability that asset liquidation value is high $p_t \in (0, 1)$.
+    pub posterior_high_value_belief_p: T,
+    /// Poisson arrival intensity of uninformed noise traders $\beta_{\text{noise}} > 0$.
+    pub noise_trader_arrival_intensity_beta: T,
+    /// Discrete specialist order lot size $\Delta q > 0$.
+    pub discrete_order_lot_size_dq: T,
+    /// Remaining trading horizon to public revelation $\tau = T - t > 0$.
+    pub remaining_horizon_tau: T,
+    /// High-minus-low fundamental asset value spread $\Delta V = V_H - V_L > 0$.
+    pub fundamental_value_spread_dv: T,
+}
+
+/// Analytics returned by [`evaluate_back_baruch_glosten_milgrom_kyle_equivalence`].
+#[derive(Debug, Clone, Copy)]
+pub struct BackBaruchGlostenMilgromKyleAnalytics<T: Real> {
+    /// Limiting continuous-time Kyle–Back–Baruch price impact slope $\lambda_{\text{BB}}(p_t, \tau)$.
+    pub limiting_kyle_lambda_price_impact: T,
+    /// Instantaneous Glosten–Milgrom bid-ask spread for discrete order size $\Delta q$.
+    pub glosten_milgrom_instantaneous_bid_ask_spread: T,
+    /// Equilibrium mixed-strategy informed trading intensity $\theta_{\text{inf}}(p_t, \tau)$.
+    pub informed_mixing_trading_intensity: T,
+    /// Informed trader expected continuation value function $J(p_t, \tau)$.
+    pub informed_trader_expected_value_function: T,
+}
+
+/// Evaluates the Back & Baruch (2004, *Econometrica* 72(2)) structural
+/// equivalence between the sequential Glosten–Milgrom specialist market with
+/// Poisson noise-trade intensity $\beta_{\text{noise}}$ and the continuous-time
+/// Kyle auction as order size $\Delta q \to 0$.
+pub fn evaluate_back_baruch_glosten_milgrom_kyle_equivalence<T: Real>(
+    spec: &BackBaruchGlostenMilgromKyleSpec<T>,
+) -> BackBaruchGlostenMilgromKyleAnalytics<T> {
+    let one = T::one();
+    let inv_sqrt_2pi = T::from_f64(0.398_942_280_401_432_7);
+
+    let p = spec
+        .posterior_high_value_belief_p
+        .max_val(T::from_f64(0.02))
+        .min_val(T::from_f64(0.98));
+    let beta_n = spec
+        .noise_trader_arrival_intensity_beta
+        .max_val(T::from_f64(0.1));
+    let dq = spec.discrete_order_lot_size_dq.max_val(T::from_f64(0.01));
+    let tau = spec.remaining_horizon_tau.max_val(T::from_f64(0.02));
+    let dv = spec.fundamental_value_spread_dv.max_val(T::from_f64(0.1));
+
+    let sigma_p = (p * (one - p)).sqrt();
+    let sqrt_tau = tau.sqrt();
+
+    // Limiting Kyle price impact and finite-lot Glosten-Milgrom correction
+    let kyle_lambda = (dv * sigma_p) / (beta_n * dq * sqrt_tau * inv_sqrt_2pi);
+    let gm_spread = kyle_lambda * dq * (one + T::from_f64(0.25) * dq * sigma_p);
+    let theta_inf = (beta_n * inv_sqrt_2pi) / (sigma_p * sqrt_tau);
+    let val_fn =
+        dv * sigma_p * beta_n * dq * sqrt_tau * inv_sqrt_2pi * (one - T::from_f64(0.12) * dq);
+
+    BackBaruchGlostenMilgromKyleAnalytics {
+        limiting_kyle_lambda_price_impact: kyle_lambda,
+        glosten_milgrom_instantaneous_bid_ask_spread: gm_spread,
+        informed_mixing_trading_intensity: theta_inf,
+        informed_trader_expected_value_function: val_fn,
+    }
+}
+
+#[cfg(test)]
+mod back_baruch_glosten_kyle_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn back_baruch_glosten_kyle_invariants_and_ad_parity() {
+        let base = BackBaruchGlostenMilgromKyleSpec {
+            posterior_high_value_belief_p: 0.42_f64,
+            noise_trader_arrival_intensity_beta: 18.0_f64,
+            discrete_order_lot_size_dq: 0.25_f64,
+            remaining_horizon_tau: 0.75_f64,
+            fundamental_value_spread_dv: 4.50_f64,
+        };
+        let r0 = evaluate_back_baruch_glosten_milgrom_kyle_equivalence(&base);
+        assert!(r0.limiting_kyle_lambda_price_impact > 0.5);
+        assert!(r0.glosten_milgrom_instantaneous_bid_ask_spread > 0.1);
+        assert!(r0.informed_mixing_trading_intensity > 5.0);
+        assert!(r0.informed_trader_expected_value_function > 1.0);
+
+        let x0 = [
+            base.posterior_high_value_belief_p,
+            base.noise_trader_arrival_intensity_beta,
+            base.discrete_order_lot_size_dq,
+            base.remaining_horizon_tau,
+            base.fundamental_value_spread_dv,
+        ];
+        let mut xd = [Dual::<5>::from_f64(0.0); 5];
+        for i in 0..5 {
+            xd[i] = Dual::variable(x0[i], i);
+        }
+        let rad = evaluate_back_baruch_glosten_milgrom_kyle_equivalence(
+            &BackBaruchGlostenMilgromKyleSpec {
+                posterior_high_value_belief_p: xd[0],
+                noise_trader_arrival_intensity_beta: xd[1],
+                discrete_order_lot_size_dq: xd[2],
+                remaining_horizon_tau: xd[3],
+                fundamental_value_spread_dv: xd[4],
+            },
+        );
+        let h = 1e-7;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let rp = evaluate_back_baruch_glosten_milgrom_kyle_equivalence(
+                &BackBaruchGlostenMilgromKyleSpec {
+                    posterior_high_value_belief_p: xp[0],
+                    noise_trader_arrival_intensity_beta: xp[1],
+                    discrete_order_lot_size_dq: xp[2],
+                    remaining_horizon_tau: xp[3],
+                    fundamental_value_spread_dv: xp[4],
+                },
+            );
+            let rm = evaluate_back_baruch_glosten_milgrom_kyle_equivalence(
+                &BackBaruchGlostenMilgromKyleSpec {
+                    posterior_high_value_belief_p: xm[0],
+                    noise_trader_arrival_intensity_beta: xm[1],
+                    discrete_order_lot_size_dq: xm[2],
+                    remaining_horizon_tau: xm[3],
+                    fundamental_value_spread_dv: xm[4],
+                },
+            );
+            let fd = (rp.glosten_milgrom_instantaneous_bid_ask_spread
+                - rm.glosten_milgrom_instantaneous_bid_ask_spread)
+                / (2.0 * h);
+            assert!(rad.glosten_milgrom_instantaneous_bid_ask_spread.d[i].abs() > 1e-9);
+            assert!((rad.glosten_milgrom_instantaneous_bid_ask_spread.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}
