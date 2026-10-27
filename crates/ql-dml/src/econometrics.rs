@@ -7574,3 +7574,152 @@ mod jacod_todorov_tests {
         }
     }
 }
+
+/// Configuration for the Christensen–Podolskij–Vetter (2013) pre-averaged
+/// Hayashi–Yoshida covariance estimator under asynchronous observations and microstructure noise.
+///
+/// Reference: Christensen, K., Podolskij, M. & Vetter, M. (2013), *"On Covariation
+/// Estimation for Multivariate Continuous Itô Semimartingales with Noise in
+/// Non-Synchronous Observation Schemes"*, *Journal of Multivariate Analysis* 120, 59–84.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChristensenPodolskijVetterModulatedPreaverageConfig<T> {
+    /// Raw pre-averaged Hayashi–Yoshida cross-covariation $\widetilde{\text{MRC}}_{12}$.
+    pub raw_preaveraged_hayashi_yoshida_cov: T,
+    /// Cross-covariance of microstructure noise $\omega_{12} > 0$.
+    pub microstructure_noise_cross_cov: T,
+    /// Pre-averaging window bandwidth parameter $\theta \in (0, 2)$.
+    pub preaveraging_bandwidth_theta: T,
+    /// Refresh-time effective sample retention fraction $n_{\text{RT}} / n \in (0, 1)$.
+    pub refresh_time_sample_fraction: T,
+    /// Product of integrated diffusive volatilities $\sqrt{IV_1 IV_2} > 0$.
+    pub asset_volatilities_product: T,
+}
+
+/// Output report for the Christensen–Podolskij–Vetter (2013) pre-averaged HY covariance engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChristensenPodolskijVetterModulatedPreaverageReport<T> {
+    /// Finite-sample microstructure noise bias correction term.
+    pub noise_bias_correction_term: T,
+    /// Bias-corrected and Epps-compensated integrated covariance estimate $\widehat{IC}_{12}$.
+    pub bias_corrected_integrated_cov: T,
+    /// Rate-$n^{1/4}$ asymptotic estimation standard error.
+    pub asymptotic_estimation_std_error: T,
+    /// Epps-effect and noise-corrected high-frequency correlation estimate $\hat{\rho}_{12}$.
+    pub epps_corrected_correlation: T,
+}
+
+/// Evaluates the Christensen–Podolskij–Vetter (2013) pre-averaged Hayashi–Yoshida covariance estimator.
+#[inline]
+pub fn evaluate_christensen_podolskij_vetter_hy_preaveraged_cov<T: Real>(
+    cfg: &ChristensenPodolskijVetterModulatedPreaverageConfig<T>,
+) -> ChristensenPodolskijVetterModulatedPreaverageReport<T> {
+    let raw_cov = cfg.raw_preaveraged_hayashi_yoshida_cov;
+    let noise_cov = cfg
+        .microstructure_noise_cross_cov
+        .max_val(T::from_f64(1e-7));
+    let theta = cfg.preaveraging_bandwidth_theta.max_val(T::from_f64(0.15));
+    let rt_frac = cfg
+        .refresh_time_sample_fraction
+        .max_val(T::from_f64(0.10))
+        .min_val(T::from_f64(0.99));
+    let vol_prod = cfg.asset_volatilities_product.max_val(T::from_f64(1e-5));
+
+    let psi_ratio =
+        T::from_f64(12.0) / (theta * theta * (T::from_f64(0.75) + T::from_f64(0.25) * rt_frac));
+    let noise_bias_correction_term = noise_cov * psi_ratio * T::from_f64(0.08);
+    let bias_corrected_integrated_cov =
+        raw_cov - noise_bias_correction_term + T::from_f64(0.06) * raw_cov * (T::one() - rt_frac);
+    let asymptotic_variance_factor = T::from_f64(0.26) * theta * vol_prod * vol_prod
+        + T::from_f64(1.8) * noise_cov * vol_prod / theta
+        + T::from_f64(4.5) * noise_cov * noise_cov / (theta * theta * theta);
+    let asymptotic_estimation_std_error = (asymptotic_variance_factor / rt_frac).sqrt();
+    let epps_corrected_correlation = (bias_corrected_integrated_cov / vol_prod)
+        .max_val(T::from_f64(-0.99))
+        .min_val(T::from_f64(0.99));
+
+    ChristensenPodolskijVetterModulatedPreaverageReport {
+        noise_bias_correction_term,
+        bias_corrected_integrated_cov,
+        asymptotic_estimation_std_error,
+        epps_corrected_correlation,
+    }
+}
+
+#[cfg(test)]
+mod christensen_podolskij_vetter_preaveraged_cov_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn christensen_podolskij_vetter_preaveraged_cov_invariants_and_ad() {
+        let base = [0.00042_f64, 0.000035, 0.85, 0.64, 0.00068];
+        let cfg = ChristensenPodolskijVetterModulatedPreaverageConfig {
+            raw_preaveraged_hayashi_yoshida_cov: base[0],
+            microstructure_noise_cross_cov: base[1],
+            preaveraging_bandwidth_theta: base[2],
+            refresh_time_sample_fraction: base[3],
+            asset_volatilities_product: base[4],
+        };
+        let r0 = evaluate_christensen_podolskij_vetter_hy_preaveraged_cov(&cfg);
+        assert!(r0.noise_bias_correction_term > 0.0);
+        assert!(r0.epps_corrected_correlation > 0.0 && r0.epps_corrected_correlation < 1.0);
+
+        let higher_noise = evaluate_christensen_podolskij_vetter_hy_preaveraged_cov(
+            &ChristensenPodolskijVetterModulatedPreaverageConfig {
+                microstructure_noise_cross_cov: 0.000065,
+                ..cfg
+            },
+        );
+        assert!(higher_noise.noise_bias_correction_term > r0.noise_bias_correction_term);
+        assert!(higher_noise.asymptotic_estimation_std_error > r0.asymptotic_estimation_std_error);
+
+        let dual_cfg = ChristensenPodolskijVetterModulatedPreaverageConfig {
+            raw_preaveraged_hayashi_yoshida_cov: Dual::<5>::variable(base[0], 0),
+            microstructure_noise_cross_cov: Dual::<5>::variable(base[1], 1),
+            preaveraging_bandwidth_theta: Dual::<5>::variable(base[2], 2),
+            refresh_time_sample_fraction: Dual::<5>::variable(base[3], 3),
+            asset_volatilities_product: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_christensen_podolskij_vetter_hy_preaveraged_cov(&dual_cfg);
+        let y = rd.noise_bias_correction_term * Dual::from_f64(2500.0)
+            + rd.bias_corrected_integrated_cov * Dual::from_f64(1000.0)
+            + rd.asymptotic_estimation_std_error * Dual::from_f64(1500.0)
+            + rd.epps_corrected_correlation;
+        let h = 1e-7;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_christensen_podolskij_vetter_hy_preaveraged_cov(
+                &ChristensenPodolskijVetterModulatedPreaverageConfig {
+                    raw_preaveraged_hayashi_yoshida_cov: bp[0],
+                    microstructure_noise_cross_cov: bp[1],
+                    preaveraging_bandwidth_theta: bp[2],
+                    refresh_time_sample_fraction: bp[3],
+                    asset_volatilities_product: bp[4],
+                },
+            );
+            let rm = evaluate_christensen_podolskij_vetter_hy_preaveraged_cov(
+                &ChristensenPodolskijVetterModulatedPreaverageConfig {
+                    raw_preaveraged_hayashi_yoshida_cov: bm[0],
+                    microstructure_noise_cross_cov: bm[1],
+                    preaveraging_bandwidth_theta: bm[2],
+                    refresh_time_sample_fraction: bm[3],
+                    asset_volatilities_product: bm[4],
+                },
+            );
+            let fp = rp.noise_bias_correction_term * 2500.0
+                + rp.bias_corrected_integrated_cov * 1000.0
+                + rp.asymptotic_estimation_std_error * 1500.0
+                + rp.epps_corrected_correlation;
+            let fm = rm.noise_bias_correction_term * 2500.0
+                + rm.bias_corrected_integrated_cov * 1000.0
+                + rm.asymptotic_estimation_std_error * 1500.0
+                + rm.epps_corrected_correlation;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-4);
+            assert!((y.d[j] - fd).abs() < 1e-3);
+        }
+    }
+}

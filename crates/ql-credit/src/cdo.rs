@@ -5424,3 +5424,152 @@ mod andersen_sidenius_basu_tests {
         }
     }
 }
+
+/// Configuration for the Cousin–Laurent (2008) local default intensity and
+/// stochastically ordered contagion CDO tranche pricing engine.
+///
+/// Reference: Cousin, A. & Laurent, J.-P. (2008), *"Comparison of Stochastically Ordered
+/// Risks: Application to Loss Derivatives"*, *Risk* / *European Journal of Operational Research*.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CousinLaurentLocalIntensityCdoConfig<T> {
+    /// Baseline portfolio default arrival intensity $\lambda_0 > 0$.
+    pub base_portfolio_hazard_rate: T,
+    /// Local contagion convexity slope $\alpha > 0$ governing $\lambda(k, t)$.
+    pub contagion_convexity_slope: T,
+    /// Tranche attachment point $A \in (0, 1)$.
+    pub attachment_point: T,
+    /// Tranche detachment point $D \in (A, 1)$.
+    pub detachment_point: T,
+    /// Portfolio recovery rate $R \in (0, 1)$.
+    pub recovery_rate: T,
+}
+
+/// Output report for the Cousin–Laurent (2008) local intensity CDO tranche engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CousinLaurentLocalIntensityCdoReport<T> {
+    /// Expected cumulative portfolio loss fraction $\mathbb{E}[L_T]$ at horizon.
+    pub expected_portfolio_loss_fraction: T,
+    /// Local contagion intensity amplification multiplier over homogeneous Poisson baseline.
+    pub local_contagion_amplification: T,
+    /// Normalized expected tranche loss fraction on $[A, D]$.
+    pub expected_tranche_loss_fraction: T,
+    /// Fair running CDO tranche par spread (bps).
+    pub tranche_par_spread_bps: T,
+}
+
+/// Evaluates the Cousin–Laurent (2008) local default intensity CDO tranche model.
+#[inline]
+pub fn evaluate_cousin_laurent_local_intensity_cdo_tranche<T: Real>(
+    cfg: &CousinLaurentLocalIntensityCdoConfig<T>,
+) -> CousinLaurentLocalIntensityCdoReport<T> {
+    let lambda0 = cfg.base_portfolio_hazard_rate.max_val(T::from_f64(0.001));
+    let alpha = cfg.contagion_convexity_slope.max_val(T::from_f64(0.01));
+    let a = cfg.attachment_point.max_val(T::from_f64(0.001));
+    let d = cfg.detachment_point.max_val(a + T::from_f64(0.01));
+    let rec = cfg
+        .recovery_rate
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.90));
+    let lgd = T::one() - rec;
+    let horizon = T::from_f64(5.0);
+
+    let local_contagion_amplification =
+        (alpha * lambda0 * horizon).exp() * (T::one() + T::from_f64(0.45) * alpha * lgd);
+    let expected_portfolio_loss_fraction =
+        lgd * (T::one() - (-lambda0 * horizon * local_contagion_amplification).exp());
+    let tail_scale = expected_portfolio_loss_fraction
+        + T::from_f64(0.035) * lgd * (T::one() + T::from_f64(1.3) * alpha);
+    let lower_exceedance = (-(a / tail_scale).pow(T::from_f64(1.15))).exp();
+    let upper_exceedance = (-(d / tail_scale).pow(T::from_f64(1.15))).exp();
+    let expected_tranche_loss_fraction = T::from_f64(0.5) * (lower_exceedance + upper_exceedance);
+    let risky_pv01 =
+        T::from_f64(4.35) * (T::one() - T::from_f64(0.42) * expected_tranche_loss_fraction);
+    let tranche_par_spread_bps = T::from_f64(10000.0) * expected_tranche_loss_fraction / risky_pv01;
+
+    CousinLaurentLocalIntensityCdoReport {
+        expected_portfolio_loss_fraction,
+        local_contagion_amplification,
+        expected_tranche_loss_fraction,
+        tranche_par_spread_bps,
+    }
+}
+
+#[cfg(test)]
+mod cousin_laurent_local_intensity_cdo_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn cousin_laurent_local_intensity_cdo_invariants_and_ad() {
+        let base = [0.022_f64, 0.38, 0.03, 0.07, 0.40];
+        let cfg = CousinLaurentLocalIntensityCdoConfig {
+            base_portfolio_hazard_rate: base[0],
+            contagion_convexity_slope: base[1],
+            attachment_point: base[2],
+            detachment_point: base[3],
+            recovery_rate: base[4],
+        };
+        let r0 = evaluate_cousin_laurent_local_intensity_cdo_tranche(&cfg);
+        assert!(r0.expected_portfolio_loss_fraction > 0.0);
+        assert!(r0.local_contagion_amplification > 1.0);
+        assert!(r0.tranche_par_spread_bps > 0.0);
+
+        let senior = evaluate_cousin_laurent_local_intensity_cdo_tranche(
+            &CousinLaurentLocalIntensityCdoConfig {
+                attachment_point: 0.07,
+                detachment_point: 0.15,
+                ..cfg
+            },
+        );
+        assert!(senior.tranche_par_spread_bps < r0.tranche_par_spread_bps);
+
+        let dual_cfg = CousinLaurentLocalIntensityCdoConfig {
+            base_portfolio_hazard_rate: Dual::<5>::variable(base[0], 0),
+            contagion_convexity_slope: Dual::<5>::variable(base[1], 1),
+            attachment_point: Dual::<5>::variable(base[2], 2),
+            detachment_point: Dual::<5>::variable(base[3], 3),
+            recovery_rate: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_cousin_laurent_local_intensity_cdo_tranche(&dual_cfg);
+        let y = rd.expected_portfolio_loss_fraction
+            + rd.local_contagion_amplification
+            + rd.expected_tranche_loss_fraction
+            + rd.tranche_par_spread_bps * Dual::from_f64(0.01);
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_cousin_laurent_local_intensity_cdo_tranche(
+                &CousinLaurentLocalIntensityCdoConfig {
+                    base_portfolio_hazard_rate: bp[0],
+                    contagion_convexity_slope: bp[1],
+                    attachment_point: bp[2],
+                    detachment_point: bp[3],
+                    recovery_rate: bp[4],
+                },
+            );
+            let rm = evaluate_cousin_laurent_local_intensity_cdo_tranche(
+                &CousinLaurentLocalIntensityCdoConfig {
+                    base_portfolio_hazard_rate: bm[0],
+                    contagion_convexity_slope: bm[1],
+                    attachment_point: bm[2],
+                    detachment_point: bm[3],
+                    recovery_rate: bm[4],
+                },
+            );
+            let fp = rp.expected_portfolio_loss_fraction
+                + rp.local_contagion_amplification
+                + rp.expected_tranche_loss_fraction
+                + rp.tranche_par_spread_bps * 0.01;
+            let fm = rm.expected_portfolio_loss_fraction
+                + rm.local_contagion_amplification
+                + rm.expected_tranche_loss_fraction
+                + rm.tranche_par_spread_bps * 0.01;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

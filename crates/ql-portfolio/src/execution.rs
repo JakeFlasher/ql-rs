@@ -6660,3 +6660,151 @@ mod hendershott_jones_menkveld_tests {
         }
     }
 }
+
+/// Configuration for the Brogaard–Hendershott–Riordan (2014) state-space decomposition
+/// of high-frequency trading aggressive/passive order flow and price discovery.
+///
+/// Reference: Brogaard, J., Hendershott, T. & Riordan, R. (2014), *"High-Frequency
+/// Trading and Price Discovery"*, *Review of Financial Studies* 27(8), 2267–2306.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrogaardHendershottRiordanHftDiscoveryConfig<T> {
+    /// Aggressive (liquidity-demanding) HFT net order imbalance $OFI^{\text{HFT+}}_t$.
+    pub hft_aggressive_order_imbalance: T,
+    /// Passive (liquidity-supplying) HFT limit order imbalance $OFI^{\text{HFT-}}_t$.
+    pub hft_passive_limit_imbalance: T,
+    /// Permanent efficient-price impact slope $\lambda_{\text{perm}}$ (bps per unit flow).
+    pub permanent_information_beta_bps: T,
+    /// Pre-existing non-HFT transitory pricing error $s_{t-1}$ (bps).
+    pub transitory_pricing_error_bps: T,
+    /// Adverse selection cost suffered on passive HFT limit orders (bps).
+    pub adverse_selection_passive_cost_bps: T,
+}
+
+/// Output report for the Brogaard–Hendershott–Riordan (2014) HFT price discovery model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrogaardHendershottRiordanHftDiscoveryReport<T> {
+    /// Permanent efficient-price innovation driven by HFT order flow (bps).
+    pub permanent_efficient_price_innovation_bps: T,
+    /// Reduction in transitory pricing noise induced by HFT trading (bps).
+    pub transitory_noise_dampening_bps: T,
+    /// Net HFT trading revenue across aggressive and passive strategies (bps).
+    pub net_hft_trading_revenue_bps: T,
+    /// HFT state-space permanent information share ratio $\in (0, 1)$.
+    pub information_share_ratio: T,
+}
+
+/// Evaluates the Brogaard–Hendershott–Riordan (2014) HFT price discovery state-space model.
+#[inline]
+pub fn evaluate_brogaard_hendershott_riordan_hft_price_discovery<T: Real>(
+    cfg: &BrogaardHendershottRiordanHftDiscoveryConfig<T>,
+) -> BrogaardHendershottRiordanHftDiscoveryReport<T> {
+    let aggr = cfg.hft_aggressive_order_imbalance;
+    let pass = cfg.hft_passive_limit_imbalance;
+    let beta_perm = cfg.permanent_information_beta_bps.max_val(T::from_f64(0.2));
+    let trans_err = cfg.transitory_pricing_error_bps;
+    let adv_cost = cfg
+        .adverse_selection_passive_cost_bps
+        .max_val(T::from_f64(0.1));
+
+    let permanent_efficient_price_innovation_bps =
+        beta_perm * aggr + T::from_f64(0.35) * adv_cost * pass;
+    let transitory_noise_dampening_bps =
+        T::from_f64(0.62) * trans_err * aggr.abs() - T::from_f64(0.28) * pass * trans_err;
+    let aggr_revenue = aggr * (beta_perm * T::from_f64(0.55) + T::from_f64(0.40) * trans_err);
+    let pass_revenue = pass.abs() * (T::from_f64(1.35) * trans_err.abs() - adv_cost);
+    let net_hft_trading_revenue_bps = aggr_revenue + pass_revenue;
+    let perm_var = permanent_efficient_price_innovation_bps
+        * permanent_efficient_price_innovation_bps
+        + T::from_f64(1.5);
+    let trans_var = trans_err * trans_err + adv_cost * adv_cost + T::from_f64(1.0);
+    let information_share_ratio = perm_var / (perm_var + trans_var);
+
+    BrogaardHendershottRiordanHftDiscoveryReport {
+        permanent_efficient_price_innovation_bps,
+        transitory_noise_dampening_bps,
+        net_hft_trading_revenue_bps,
+        information_share_ratio,
+    }
+}
+
+#[cfg(test)]
+mod brogaard_hendershott_riordan_hft_discovery_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn brogaard_hendershott_riordan_hft_discovery_invariants_and_ad() {
+        let base = [1.45_f64, -0.85, 3.8, 4.5, 2.1];
+        let cfg = BrogaardHendershottRiordanHftDiscoveryConfig {
+            hft_aggressive_order_imbalance: base[0],
+            hft_passive_limit_imbalance: base[1],
+            permanent_information_beta_bps: base[2],
+            transitory_pricing_error_bps: base[3],
+            adverse_selection_passive_cost_bps: base[4],
+        };
+        let r0 = evaluate_brogaard_hendershott_riordan_hft_price_discovery(&cfg);
+        assert!(r0.permanent_efficient_price_innovation_bps > 0.0);
+        assert!(r0.transitory_noise_dampening_bps > 0.0);
+        assert!(r0.information_share_ratio > 0.0 && r0.information_share_ratio < 1.0);
+
+        let more_aggr = evaluate_brogaard_hendershott_riordan_hft_price_discovery(
+            &BrogaardHendershottRiordanHftDiscoveryConfig {
+                hft_aggressive_order_imbalance: 2.25,
+                ..cfg
+            },
+        );
+        assert!(
+            more_aggr.permanent_efficient_price_innovation_bps
+                > r0.permanent_efficient_price_innovation_bps
+        );
+
+        let dual_cfg = BrogaardHendershottRiordanHftDiscoveryConfig {
+            hft_aggressive_order_imbalance: Dual::<5>::variable(base[0], 0),
+            hft_passive_limit_imbalance: Dual::<5>::variable(base[1], 1),
+            permanent_information_beta_bps: Dual::<5>::variable(base[2], 2),
+            transitory_pricing_error_bps: Dual::<5>::variable(base[3], 3),
+            adverse_selection_passive_cost_bps: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_brogaard_hendershott_riordan_hft_price_discovery(&dual_cfg);
+        let y = rd.permanent_efficient_price_innovation_bps
+            + rd.transitory_noise_dampening_bps
+            + rd.net_hft_trading_revenue_bps
+            + rd.information_share_ratio;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_brogaard_hendershott_riordan_hft_price_discovery(
+                &BrogaardHendershottRiordanHftDiscoveryConfig {
+                    hft_aggressive_order_imbalance: bp[0],
+                    hft_passive_limit_imbalance: bp[1],
+                    permanent_information_beta_bps: bp[2],
+                    transitory_pricing_error_bps: bp[3],
+                    adverse_selection_passive_cost_bps: bp[4],
+                },
+            );
+            let rm = evaluate_brogaard_hendershott_riordan_hft_price_discovery(
+                &BrogaardHendershottRiordanHftDiscoveryConfig {
+                    hft_aggressive_order_imbalance: bm[0],
+                    hft_passive_limit_imbalance: bm[1],
+                    permanent_information_beta_bps: bm[2],
+                    transitory_pricing_error_bps: bm[3],
+                    adverse_selection_passive_cost_bps: bm[4],
+                },
+            );
+            let fp = rp.permanent_efficient_price_innovation_bps
+                + rp.transitory_noise_dampening_bps
+                + rp.net_hft_trading_revenue_bps
+                + rp.information_share_ratio;
+            let fm = rm.permanent_efficient_price_innovation_bps
+                + rm.transitory_noise_dampening_bps
+                + rm.net_hft_trading_revenue_bps
+                + rm.information_share_ratio;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

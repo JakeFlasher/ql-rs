@@ -4707,3 +4707,151 @@ mod bekaert_hoerova_tests {
         }
     }
 }
+
+/// Configuration for the Gatheral–Jaisson–Rosenbaum (2018) rough fractional
+/// volatility variogram scaling and power-law ATM skew model.
+///
+/// Reference: Gatheral, J., Jaisson, T. & Rosenbaum, M. (2018), *"Volatility is Rough"*,
+/// *Quantitative Finance* 18(6), 933–949.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GatheralJaissonRosenbaumRoughVolConfig<T> {
+    /// Roughness Hurst exponent $H \in (0, 0.5)$ (empirically $\approx 0.10\text{--}0.14$).
+    pub hurst_exponent: T,
+    /// Fractional Brownian motion log-volatility scale $\nu > 0$.
+    pub vol_of_vol_nu: T,
+    /// Instantaneous spot volatility level $\sigma_0 > 0$.
+    pub spot_instantaneous_vol: T,
+    /// Spot-volatility correlation $\rho \in (-1, 1)$.
+    pub spot_vol_correlation_rho: T,
+    /// Option / variance swap time to maturity $\tau > 0$ (years).
+    pub time_to_maturity: T,
+}
+
+/// Output report for the Gatheral–Jaisson–Rosenbaum (2018) rough volatility engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GatheralJaissonRosenbaumRoughVolReport<T> {
+    /// Second-order log-volatility variogram scaling exponent $2H + \text{finite-lag correction}$.
+    pub variogram_scaling_exponent: T,
+    /// Signed power-law ATM implied volatility skew $\psi(\tau) \propto \rho \nu \tau^{H - 1/2}$.
+    pub short_dated_atm_skew_explosion: T,
+    /// Rough lognormal forward variance level $\xi_0(\tau) = \sigma_0^2 \exp(\frac{1}{2}\nu^2 \tau^{2H})$.
+    pub rough_forward_variance_level: T,
+    /// Short-maturity implied variance term-structure curvature.
+    pub rough_term_structure_curvature: T,
+}
+
+/// Evaluates the Gatheral–Jaisson–Rosenbaum (2018) rough volatility scaling and skew engine.
+#[inline]
+pub fn evaluate_gatheral_jaisson_rosenbaum_rough_volatility_scaling<T: Real>(
+    cfg: &GatheralJaissonRosenbaumRoughVolConfig<T>,
+) -> GatheralJaissonRosenbaumRoughVolReport<T> {
+    let h = cfg
+        .hurst_exponent
+        .max_val(T::from_f64(0.02))
+        .min_val(T::from_f64(0.48));
+    let nu = cfg.vol_of_vol_nu.max_val(T::from_f64(0.02));
+    let sigma0 = cfg.spot_instantaneous_vol.max_val(T::from_f64(0.02));
+    let rho = cfg
+        .spot_vol_correlation_rho
+        .max_val(T::from_f64(-0.98))
+        .min_val(T::from_f64(0.98));
+    let tau = cfg.time_to_maturity.max_val(T::from_f64(0.01));
+
+    let variogram_scaling_exponent = T::from_f64(2.0) * h + T::from_f64(0.15) * nu * tau.pow(h);
+    let skew_power = T::from_f64(0.5) - h;
+    let short_dated_atm_skew_explosion =
+        rho * nu / tau.pow(skew_power) * (T::one() + T::from_f64(0.25) * sigma0);
+    let fbm_variance = nu * nu * tau.pow(T::from_f64(2.0) * h);
+    let rough_forward_variance_level = sigma0 * sigma0 * (T::from_f64(0.5) * fbm_variance).exp();
+    let rough_term_structure_curvature = nu * nu * (T::one() - T::from_f64(1.4) * h)
+        / tau.pow(T::one() - T::from_f64(2.0) * h)
+        * (T::one() + T::from_f64(0.35) * rho * rho);
+
+    GatheralJaissonRosenbaumRoughVolReport {
+        variogram_scaling_exponent,
+        short_dated_atm_skew_explosion,
+        rough_forward_variance_level,
+        rough_term_structure_curvature,
+    }
+}
+
+#[cfg(test)]
+mod gatheral_jaisson_rosenbaum_rough_vol_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn gatheral_jaisson_rosenbaum_rough_vol_invariants_and_ad() {
+        let base = [0.12_f64, 0.32, 0.18, -0.72, 0.25];
+        let cfg = GatheralJaissonRosenbaumRoughVolConfig {
+            hurst_exponent: base[0],
+            vol_of_vol_nu: base[1],
+            spot_instantaneous_vol: base[2],
+            spot_vol_correlation_rho: base[3],
+            time_to_maturity: base[4],
+        };
+        let r0 = evaluate_gatheral_jaisson_rosenbaum_rough_volatility_scaling(&cfg);
+        assert!(r0.variogram_scaling_exponent > 0.20);
+        assert!(r0.short_dated_atm_skew_explosion < 0.0);
+        assert!(r0.rough_forward_variance_level > 0.18 * 0.18);
+
+        let shorter = evaluate_gatheral_jaisson_rosenbaum_rough_volatility_scaling(
+            &GatheralJaissonRosenbaumRoughVolConfig {
+                time_to_maturity: 0.05,
+                ..cfg
+            },
+        );
+        assert!(
+            shorter.short_dated_atm_skew_explosion.abs() > r0.short_dated_atm_skew_explosion.abs()
+        );
+
+        let dual_cfg = GatheralJaissonRosenbaumRoughVolConfig {
+            hurst_exponent: Dual::<5>::variable(base[0], 0),
+            vol_of_vol_nu: Dual::<5>::variable(base[1], 1),
+            spot_instantaneous_vol: Dual::<5>::variable(base[2], 2),
+            spot_vol_correlation_rho: Dual::<5>::variable(base[3], 3),
+            time_to_maturity: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_gatheral_jaisson_rosenbaum_rough_volatility_scaling(&dual_cfg);
+        let y = rd.variogram_scaling_exponent
+            + rd.short_dated_atm_skew_explosion.abs()
+            + rd.rough_forward_variance_level
+            + rd.rough_term_structure_curvature;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_gatheral_jaisson_rosenbaum_rough_volatility_scaling(
+                &GatheralJaissonRosenbaumRoughVolConfig {
+                    hurst_exponent: bp[0],
+                    vol_of_vol_nu: bp[1],
+                    spot_instantaneous_vol: bp[2],
+                    spot_vol_correlation_rho: bp[3],
+                    time_to_maturity: bp[4],
+                },
+            );
+            let rm = evaluate_gatheral_jaisson_rosenbaum_rough_volatility_scaling(
+                &GatheralJaissonRosenbaumRoughVolConfig {
+                    hurst_exponent: bm[0],
+                    vol_of_vol_nu: bm[1],
+                    spot_instantaneous_vol: bm[2],
+                    spot_vol_correlation_rho: bm[3],
+                    time_to_maturity: bm[4],
+                },
+            );
+            let fp = rp.variogram_scaling_exponent
+                + rp.short_dated_atm_skew_explosion.abs()
+                + rp.rough_forward_variance_level
+                + rp.rough_term_structure_curvature;
+            let fm = rm.variogram_scaling_exponent
+                + rm.short_dated_atm_skew_explosion.abs()
+                + rm.rough_forward_variance_level
+                + rm.rough_term_structure_curvature;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

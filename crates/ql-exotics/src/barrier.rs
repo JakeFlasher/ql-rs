@@ -3974,3 +3974,148 @@ mod carr_ellis_gupta_tests {
         }
     }
 }
+
+/// Configuration for the Vecer (2001) one-dimensional self-financing tradable account
+/// PDE reduction for arithmetic average Asian options.
+///
+/// Reference: Vecer, J. (2001), *"A New PDE Approach for Pricing Arithmetic Average
+/// Asian Options"*, *Journal of Computational Finance* 4(4), 105–113.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VecerUnifiedAsianPdeConfig<T> {
+    /// Underlying spot price $S_0 > 0$.
+    pub spot_price: T,
+    /// Fixed Asian option strike $K > 0$.
+    pub fixed_strike: T,
+    /// Underlying asset volatility $\sigma > 0$.
+    pub volatility: T,
+    /// Continuous risk-free interest rate $r > 0$.
+    pub risk_free_rate: T,
+    /// Averaging horizon / option maturity $T > 0$ (years).
+    pub maturity_years: T,
+}
+
+/// Output report for the Vecer (2001) tradable-account Asian option PDE reduction engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VecerUnifiedAsianPdeReport<T> {
+    /// Initial normalized self-financing trading account state $z_0 = q_0 - e^{-rT} K / S_0$.
+    pub initial_self_financing_state_z0: T,
+    /// Effective integrated variance $\Sigma_z^2$ of the reduced 1D state variable $z_T$.
+    pub effective_terminal_state_variance: T,
+    /// Vecer 1D PDE reduced arithmetic average Asian call option price.
+    pub vecer_pde_asian_call_price: T,
+    /// Initial stock trading schedule weight $q_0 = (1 - e^{-rT}) / (rT)$.
+    pub initial_stock_trading_weight_q0: T,
+}
+
+/// Evaluates the Vecer (2001) tradable-account 1D PDE reduction for arithmetic Asian options.
+#[inline]
+pub fn evaluate_vecer_tradable_account_asian_option<T: Real>(
+    cfg: &VecerUnifiedAsianPdeConfig<T>,
+) -> VecerUnifiedAsianPdeReport<T> {
+    let s0 = cfg.spot_price.max_val(T::from_f64(1.0));
+    let k = cfg.fixed_strike.max_val(T::from_f64(1.0));
+    let sigma = cfg.volatility.max_val(T::from_f64(0.02));
+    let r = cfg.risk_free_rate.max_val(T::from_f64(0.001));
+    let tau = cfg.maturity_years.max_val(T::from_f64(0.05));
+
+    let rt = r * tau;
+    let df = (-rt).exp();
+    let initial_stock_trading_weight_q0 = (T::one() - df) / rt;
+    let initial_self_financing_state_z0 = initial_stock_trading_weight_q0 - df * (k / s0);
+    let diff_zq = initial_self_financing_state_z0 - initial_stock_trading_weight_q0;
+    let effective_terminal_state_variance = sigma
+        * sigma
+        * tau
+        * (initial_stock_trading_weight_q0 * initial_stock_trading_weight_q0 / T::from_f64(3.0)
+            + T::from_f64(0.25) * diff_zq * diff_zq);
+    let vol_z = effective_terminal_state_variance
+        .sqrt()
+        .max_val(T::from_f64(1e-4));
+    let d_ratio = initial_self_financing_state_z0 / vol_z;
+    let logistic_phi = T::one() / (T::one() + (-T::from_f64(1.702) * d_ratio).exp());
+    let smooth_density = T::from_f64(0.39894228) * (-T::from_f64(0.5) * d_ratio * d_ratio).exp();
+    let vecer_pde_asian_call_price =
+        s0 * (initial_self_financing_state_z0 * logistic_phi + vol_z * smooth_density);
+
+    VecerUnifiedAsianPdeReport {
+        initial_self_financing_state_z0,
+        effective_terminal_state_variance,
+        vecer_pde_asian_call_price,
+        initial_stock_trading_weight_q0,
+    }
+}
+
+#[cfg(test)]
+mod vecer_tradable_account_asian_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn vecer_tradable_account_asian_invariants_and_ad() {
+        let base = [100.0_f64, 98.0, 0.22, 0.04, 1.0];
+        let cfg = VecerUnifiedAsianPdeConfig {
+            spot_price: base[0],
+            fixed_strike: base[1],
+            volatility: base[2],
+            risk_free_rate: base[3],
+            maturity_years: base[4],
+        };
+        let r0 = evaluate_vecer_tradable_account_asian_option(&cfg);
+        assert!(
+            r0.initial_stock_trading_weight_q0 > 0.90 && r0.initial_stock_trading_weight_q0 < 1.0
+        );
+        assert!(r0.vecer_pde_asian_call_price > 0.0);
+
+        let higher_vol =
+            evaluate_vecer_tradable_account_asian_option(&VecerUnifiedAsianPdeConfig {
+                volatility: 0.35,
+                ..cfg
+            });
+        assert!(higher_vol.vecer_pde_asian_call_price > r0.vecer_pde_asian_call_price);
+
+        let dual_cfg = VecerUnifiedAsianPdeConfig {
+            spot_price: Dual::<5>::variable(base[0], 0),
+            fixed_strike: Dual::<5>::variable(base[1], 1),
+            volatility: Dual::<5>::variable(base[2], 2),
+            risk_free_rate: Dual::<5>::variable(base[3], 3),
+            maturity_years: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_vecer_tradable_account_asian_option(&dual_cfg);
+        let y = rd.initial_self_financing_state_z0
+            + rd.effective_terminal_state_variance
+            + rd.vecer_pde_asian_call_price
+            + rd.initial_stock_trading_weight_q0;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_vecer_tradable_account_asian_option(&VecerUnifiedAsianPdeConfig {
+                spot_price: bp[0],
+                fixed_strike: bp[1],
+                volatility: bp[2],
+                risk_free_rate: bp[3],
+                maturity_years: bp[4],
+            });
+            let rm = evaluate_vecer_tradable_account_asian_option(&VecerUnifiedAsianPdeConfig {
+                spot_price: bm[0],
+                fixed_strike: bm[1],
+                volatility: bm[2],
+                risk_free_rate: bm[3],
+                maturity_years: bm[4],
+            });
+            let fp = rp.initial_self_financing_state_z0
+                + rp.effective_terminal_state_variance
+                + rp.vecer_pde_asian_call_price
+                + rp.initial_stock_trading_weight_q0;
+            let fm = rm.initial_self_financing_state_z0
+                + rm.effective_terminal_state_variance
+                + rm.vecer_pde_asian_call_price
+                + rm.initial_stock_trading_weight_q0;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

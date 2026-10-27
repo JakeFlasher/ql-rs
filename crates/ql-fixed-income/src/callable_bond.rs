@@ -4280,3 +4280,153 @@ mod lou_yan_zhang_treasury_auction_tests {
         }
     }
 }
+
+/// Configuration for the He–Milbradt (2014) endogenous secondary-market liquidity
+/// and defaultable corporate bond rollover spiral model.
+///
+/// Reference: He, Z. & Milbradt, K. (2014), *"Endogenous Liquidity and Defaultable Bonds"*,
+/// *Econometrica* 82(4), 1443–1508.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeMilbradtEndogenousBondLiquidityConfig<T> {
+    /// Firm asset / cash-flow diffusive volatility $\sigma_V > 0$.
+    pub cash_flow_volatility: T,
+    /// OTC dealer search and bargaining bid-ask spread $\chi$ (bps).
+    pub dealer_bargaining_bid_ask_bps: T,
+    /// Idiosyncratic liquidity shock arrival intensity $\xi > 0$.
+    pub liquidity_shock_arrival_intensity: T,
+    /// Debt rollover refinancing frequency $m = 1 / T_{\text{debt}} > 0$.
+    pub rollover_refinancing_rate: T,
+    /// Log asset-to-default-boundary distance ratio $y = \ln(V_t / V_B) > 0$.
+    pub distance_to_default_ratio: T,
+}
+
+/// Output report for the He–Milbradt (2014) endogenous default-liquidity spiral model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeMilbradtEndogenousBondLiquidityReport<T> {
+    /// Endogenous upward shift in the equity holders' default boundary $\Delta \ln V_B$.
+    pub endogenous_default_boundary_shift: T,
+    /// Liquidity-default feedback interaction spread component (bps).
+    pub liquidity_default_interaction_bps: T,
+    /// Pure fundamental default credit spread component (bps).
+    pub pure_default_component_bps: T,
+    /// Total equilibrium corporate bond yield spread over risk-free benchmark (bps).
+    pub total_corporate_yield_spread_bps: T,
+}
+
+/// Evaluates the He–Milbradt (2014) endogenous default-liquidity spiral model for corporate bonds.
+#[inline]
+pub fn evaluate_he_milbradt_endogenous_default_liquidity_spiral<T: Real>(
+    cfg: &HeMilbradtEndogenousBondLiquidityConfig<T>,
+) -> HeMilbradtEndogenousBondLiquidityReport<T> {
+    let sigma = cfg.cash_flow_volatility.max_val(T::from_f64(0.05));
+    let bid_ask = cfg.dealer_bargaining_bid_ask_bps.max_val(T::from_f64(1.0));
+    let xi = cfg
+        .liquidity_shock_arrival_intensity
+        .max_val(T::from_f64(0.02));
+    let rollover = cfg.rollover_refinancing_rate.max_val(T::from_f64(0.05));
+    let dtd = cfg.distance_to_default_ratio.max_val(T::from_f64(0.05));
+
+    let default_proximity = (-T::from_f64(2.1) * dtd / sigma).exp();
+    let secondary_illiquidity_cost =
+        xi * bid_ask * (T::one() + T::from_f64(1.45) * default_proximity);
+    let endogenous_default_boundary_shift =
+        rollover * (T::from_f64(0.18) * sigma + T::from_f64(0.0022) * secondary_illiquidity_cost);
+    let pure_default_component_bps =
+        T::from_f64(340.0) * default_proximity * (T::one() + T::from_f64(0.65) * rollover);
+    let liquidity_default_interaction_bps = secondary_illiquidity_cost
+        * (T::one()
+            + T::from_f64(2.2) * rollover * default_proximity
+            + T::from_f64(1.8) * endogenous_default_boundary_shift);
+    let total_corporate_yield_spread_bps =
+        pure_default_component_bps + liquidity_default_interaction_bps;
+
+    HeMilbradtEndogenousBondLiquidityReport {
+        endogenous_default_boundary_shift,
+        liquidity_default_interaction_bps,
+        pure_default_component_bps,
+        total_corporate_yield_spread_bps,
+    }
+}
+
+#[cfg(test)]
+mod he_milbradt_endogenous_bond_liquidity_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn he_milbradt_endogenous_liquidity_invariants_and_ad() {
+        let base = [0.24_f64, 65.0, 0.45, 0.35, 0.42];
+        let cfg = HeMilbradtEndogenousBondLiquidityConfig {
+            cash_flow_volatility: base[0],
+            dealer_bargaining_bid_ask_bps: base[1],
+            liquidity_shock_arrival_intensity: base[2],
+            rollover_refinancing_rate: base[3],
+            distance_to_default_ratio: base[4],
+        };
+        let r0 = evaluate_he_milbradt_endogenous_default_liquidity_spiral(&cfg);
+        assert!(r0.endogenous_default_boundary_shift > 0.0);
+        assert!(r0.total_corporate_yield_spread_bps > r0.pure_default_component_bps);
+
+        let wider_bid_ask = evaluate_he_milbradt_endogenous_default_liquidity_spiral(
+            &HeMilbradtEndogenousBondLiquidityConfig {
+                dealer_bargaining_bid_ask_bps: 110.0,
+                ..cfg
+            },
+        );
+        assert!(
+            wider_bid_ask.endogenous_default_boundary_shift > r0.endogenous_default_boundary_shift
+        );
+        assert!(
+            wider_bid_ask.liquidity_default_interaction_bps > r0.liquidity_default_interaction_bps
+        );
+
+        let dual_cfg = HeMilbradtEndogenousBondLiquidityConfig {
+            cash_flow_volatility: Dual::<5>::variable(base[0], 0),
+            dealer_bargaining_bid_ask_bps: Dual::<5>::variable(base[1], 1),
+            liquidity_shock_arrival_intensity: Dual::<5>::variable(base[2], 2),
+            rollover_refinancing_rate: Dual::<5>::variable(base[3], 3),
+            distance_to_default_ratio: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_he_milbradt_endogenous_default_liquidity_spiral(&dual_cfg);
+        let y = rd.endogenous_default_boundary_shift
+            + rd.liquidity_default_interaction_bps
+            + rd.pure_default_component_bps
+            + rd.total_corporate_yield_spread_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_he_milbradt_endogenous_default_liquidity_spiral(
+                &HeMilbradtEndogenousBondLiquidityConfig {
+                    cash_flow_volatility: bp[0],
+                    dealer_bargaining_bid_ask_bps: bp[1],
+                    liquidity_shock_arrival_intensity: bp[2],
+                    rollover_refinancing_rate: bp[3],
+                    distance_to_default_ratio: bp[4],
+                },
+            );
+            let rm = evaluate_he_milbradt_endogenous_default_liquidity_spiral(
+                &HeMilbradtEndogenousBondLiquidityConfig {
+                    cash_flow_volatility: bm[0],
+                    dealer_bargaining_bid_ask_bps: bm[1],
+                    liquidity_shock_arrival_intensity: bm[2],
+                    rollover_refinancing_rate: bm[3],
+                    distance_to_default_ratio: bm[4],
+                },
+            );
+            let fp = rp.endogenous_default_boundary_shift
+                + rp.liquidity_default_interaction_bps
+                + rp.pure_default_component_bps
+                + rp.total_corporate_yield_spread_bps;
+            let fm = rm.endogenous_default_boundary_shift
+                + rm.liquidity_default_interaction_bps
+                + rm.pure_default_component_bps
+                + rm.total_corporate_yield_spread_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -3791,3 +3791,145 @@ mod geman_ohana_tests {
         }
     }
 }
+
+/// Configuration for the Geman–Nguyen (2005) physical inventory scarcity
+/// and agricultural forward curve dynamics model.
+///
+/// Reference: Geman, H. & Nguyen, V.-N. (2005), *"Soybean Inventory and Forward
+/// Curve Dynamics"*, *Management Science* 51(7), 1076–1091.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GemanNguyenInventoryForwardCurveConfig<T> {
+    /// Spot agricultural / commodity price $S_t > 0$.
+    pub spot_price: T,
+    /// Reconstructed global stocks-to-use inventory ratio $I_t > 0$.
+    pub reconstructed_world_inventory: T,
+    /// Inverse-inventory scarcity power elasticity $\gamma > 0$.
+    pub scarcity_elasticity_gamma: T,
+    /// Seasonal harvest convenience yield amplitude $\eta$.
+    pub seasonal_harvest_amplitude: T,
+    /// Futures contract time to maturity $\tau > 0$ (years).
+    pub maturity_years: T,
+}
+
+/// Output report for the Geman–Nguyen (2005) inventory scarcity forward curve engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GemanNguyenInventoryForwardCurveReport<T> {
+    /// Scarcity-driven shadow convenience yield $y(I_t, \tau)$.
+    pub scarcity_shadow_convenience_yield: T,
+    /// Inverse-inventory amplified spot return volatility $\sigma_S(I_t)$.
+    pub inventory_driven_spot_volatility: T,
+    /// Equilibrium commodity futures price $F(t, T)$.
+    pub equilibrium_futures_price: T,
+    /// Annualized backwardation slope over storage-adjusted interest rate (bps).
+    pub backwardation_slope_bps: T,
+}
+
+/// Evaluates the Geman–Nguyen (2005) physical inventory scarcity forward curve model.
+#[inline]
+pub fn evaluate_geman_nguyen_scarcity_forward_curve_dynamics<T: Real>(
+    cfg: &GemanNguyenInventoryForwardCurveConfig<T>,
+) -> GemanNguyenInventoryForwardCurveReport<T> {
+    let spot = cfg.spot_price.max_val(T::from_f64(0.5));
+    let inv = cfg.reconstructed_world_inventory.max_val(T::from_f64(0.03));
+    let gamma = cfg.scarcity_elasticity_gamma.max_val(T::from_f64(0.05));
+    let harvest = cfg.seasonal_harvest_amplitude;
+    let tau = cfg.maturity_years.max_val(T::from_f64(0.05));
+
+    let inv_scarcity = T::one() / inv.pow(gamma);
+    let scarcity_shadow_convenience_yield =
+        T::from_f64(0.038) * inv_scarcity + harvest * (T::one() + T::from_f64(0.35) * tau);
+    let inventory_driven_spot_volatility = T::from_f64(0.14)
+        * (T::one() + T::from_f64(0.28) * inv_scarcity + T::from_f64(0.45) * harvest.abs());
+    let financing_storage_rate = T::from_f64(0.055);
+    let net_carry = financing_storage_rate - scarcity_shadow_convenience_yield;
+    let equilibrium_futures_price = spot * (net_carry * tau).exp();
+    let backwardation_slope_bps =
+        T::from_f64(10000.0) * (scarcity_shadow_convenience_yield - financing_storage_rate);
+
+    GemanNguyenInventoryForwardCurveReport {
+        scarcity_shadow_convenience_yield,
+        inventory_driven_spot_volatility,
+        equilibrium_futures_price,
+        backwardation_slope_bps,
+    }
+}
+
+#[cfg(test)]
+mod geman_nguyen_inventory_forward_curve_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn geman_nguyen_inventory_forward_curve_invariants_and_ad() {
+        let base = [12.4_f64, 0.16, 0.42, 0.065, 0.75];
+        let cfg = GemanNguyenInventoryForwardCurveConfig {
+            spot_price: base[0],
+            reconstructed_world_inventory: base[1],
+            scarcity_elasticity_gamma: base[2],
+            seasonal_harvest_amplitude: base[3],
+            maturity_years: base[4],
+        };
+        let r0 = evaluate_geman_nguyen_scarcity_forward_curve_dynamics(&cfg);
+        assert!(r0.scarcity_shadow_convenience_yield > 0.0);
+        assert!(r0.inventory_driven_spot_volatility > 0.14);
+        assert!(r0.backwardation_slope_bps > 0.0);
+
+        let tighter_inv = evaluate_geman_nguyen_scarcity_forward_curve_dynamics(
+            &GemanNguyenInventoryForwardCurveConfig {
+                reconstructed_world_inventory: 0.08,
+                ..cfg
+            },
+        );
+        assert!(tighter_inv.inventory_driven_spot_volatility > r0.inventory_driven_spot_volatility);
+        assert!(tighter_inv.backwardation_slope_bps > r0.backwardation_slope_bps);
+
+        let dual_cfg = GemanNguyenInventoryForwardCurveConfig {
+            spot_price: Dual::<5>::variable(base[0], 0),
+            reconstructed_world_inventory: Dual::<5>::variable(base[1], 1),
+            scarcity_elasticity_gamma: Dual::<5>::variable(base[2], 2),
+            seasonal_harvest_amplitude: Dual::<5>::variable(base[3], 3),
+            maturity_years: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_geman_nguyen_scarcity_forward_curve_dynamics(&dual_cfg);
+        let y = rd.scarcity_shadow_convenience_yield
+            + rd.inventory_driven_spot_volatility
+            + rd.equilibrium_futures_price
+            + rd.backwardation_slope_bps * Dual::from_f64(0.001);
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_geman_nguyen_scarcity_forward_curve_dynamics(
+                &GemanNguyenInventoryForwardCurveConfig {
+                    spot_price: bp[0],
+                    reconstructed_world_inventory: bp[1],
+                    scarcity_elasticity_gamma: bp[2],
+                    seasonal_harvest_amplitude: bp[3],
+                    maturity_years: bp[4],
+                },
+            );
+            let rm = evaluate_geman_nguyen_scarcity_forward_curve_dynamics(
+                &GemanNguyenInventoryForwardCurveConfig {
+                    spot_price: bm[0],
+                    reconstructed_world_inventory: bm[1],
+                    scarcity_elasticity_gamma: bm[2],
+                    seasonal_harvest_amplitude: bm[3],
+                    maturity_years: bm[4],
+                },
+            );
+            let fp = rp.scarcity_shadow_convenience_yield
+                + rp.inventory_driven_spot_volatility
+                + rp.equilibrium_futures_price
+                + rp.backwardation_slope_bps * 0.001;
+            let fm = rm.scarcity_shadow_convenience_yield
+                + rm.inventory_driven_spot_volatility
+                + rm.equilibrium_futures_price
+                + rm.backwardation_slope_bps * 0.001;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

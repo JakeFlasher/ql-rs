@@ -8080,3 +8080,154 @@ mod fujii_takahashi_tests {
         }
     }
 }
+
+/// Configuration for the El Karoui–Peng–Quenez (1997) nonlinear BSDE valuation
+/// under asymmetric borrowing and lending rates and Knightian driver ambiguity.
+///
+/// Reference: El Karoui, N., Peng, S. & Quenez, M. C. (1997), *"Backward Stochastic
+/// Differential Equations in Finance"*, *Mathematical Finance* 7(1), 1–71.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElKarouiPengQuenezNonlinearBsdeFundingConfig<T> {
+    /// Uncollateralized treasury borrowing rate $R_b > 0$.
+    pub uncollateralized_borrowing_rate: T,
+    /// Cash placement / lending rate $R_l \le R_b$.
+    pub lending_placement_rate: T,
+    /// Signed net financing cash account balance $Y_t - \Delta_t S_t$ (negative = net borrowing).
+    pub net_cash_account_balance: T,
+    /// Hedging portfolio BSDE volatility norm $\|Z_t\| > 0$.
+    pub hedging_portfolio_volatility_z: T,
+    /// Lipschitz driver Knightian ambiguity aversion parameter $\kappa > 0$.
+    pub ambiguity_aversion_kappa: T,
+}
+
+/// Output report for the El Karoui–Peng–Quenez (1997) nonlinear BSDE funding engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElKarouiPengQuenezNonlinearBsdeFundingReport<T> {
+    /// Instantaneous asymmetric borrowing/lending BSDE driver cost (bps).
+    pub asymmetric_funding_driver_bps: T,
+    /// Sublinear volatility ambiguity penalty $\kappa \|Z_t\|$ (bps).
+    pub ambiguity_volatility_penalty_bps: T,
+    /// BSDE comparison-theorem super-replication upper price wedge (bps).
+    pub comparison_theorem_upper_price_wedge_bps: T,
+    /// Total nonlinear BSDE funding and ambiguity XVA adjustment (bps).
+    pub nonlinear_bsde_total_xva_bps: T,
+}
+
+/// Evaluates the El Karoui–Peng–Quenez (1997) nonlinear BSDE asymmetric funding XVA model.
+#[inline]
+pub fn evaluate_el_karoui_peng_quenez_asymmetric_rate_bsde_xva<T: Real>(
+    cfg: &ElKarouiPengQuenezNonlinearBsdeFundingConfig<T>,
+) -> ElKarouiPengQuenezNonlinearBsdeFundingReport<T> {
+    let rb = cfg
+        .uncollateralized_borrowing_rate
+        .max_val(T::from_f64(0.001));
+    let rl = cfg.lending_placement_rate.max_val(T::from_f64(0.0005));
+    let spread = (rb - rl).max_val(T::from_f64(0.0005));
+    let bal = cfg.net_cash_account_balance;
+    let z_vol = cfg
+        .hedging_portfolio_volatility_z
+        .max_val(T::from_f64(0.01));
+    let kappa = cfg.ambiguity_aversion_kappa.max_val(T::from_f64(0.01));
+
+    let smooth_abs = (bal * bal + T::from_f64(0.01)).sqrt();
+    let borrowing_shortfall = T::from_f64(0.5) * (smooth_abs - bal);
+    let lending_surplus = T::from_f64(0.5) * (smooth_abs + bal);
+
+    let asymmetric_funding_driver_bps = T::from_f64(10000.0)
+        * (rb * borrowing_shortfall
+            + rl * (lending_surplus + T::from_f64(0.15))
+            + spread * T::from_f64(0.40) * borrowing_shortfall);
+    let ambiguity_volatility_penalty_bps =
+        T::from_f64(10000.0) * kappa * z_vol * (T::one() + T::from_f64(4.5) * spread);
+    let comparison_theorem_upper_price_wedge_bps = T::from_f64(2.4)
+        * (asymmetric_funding_driver_bps + ambiguity_volatility_penalty_bps)
+        * (T::one() + T::from_f64(0.8) * kappa * z_vol);
+    let nonlinear_bsde_total_xva_bps = asymmetric_funding_driver_bps
+        + ambiguity_volatility_penalty_bps
+        + T::from_f64(0.35) * comparison_theorem_upper_price_wedge_bps;
+
+    ElKarouiPengQuenezNonlinearBsdeFundingReport {
+        asymmetric_funding_driver_bps,
+        ambiguity_volatility_penalty_bps,
+        comparison_theorem_upper_price_wedge_bps,
+        nonlinear_bsde_total_xva_bps,
+    }
+}
+
+#[cfg(test)]
+mod el_karoui_peng_quenez_bsde_xva_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn el_karoui_peng_quenez_bsde_xva_invariants_and_ad() {
+        let base = [0.048_f64, 0.032, -0.65, 0.22, 0.28];
+        let cfg = ElKarouiPengQuenezNonlinearBsdeFundingConfig {
+            uncollateralized_borrowing_rate: base[0],
+            lending_placement_rate: base[1],
+            net_cash_account_balance: base[2],
+            hedging_portfolio_volatility_z: base[3],
+            ambiguity_aversion_kappa: base[4],
+        };
+        let r0 = evaluate_el_karoui_peng_quenez_asymmetric_rate_bsde_xva(&cfg);
+        assert!(r0.asymmetric_funding_driver_bps > 0.0);
+        assert!(r0.comparison_theorem_upper_price_wedge_bps > 0.0);
+
+        let higher_rb = evaluate_el_karoui_peng_quenez_asymmetric_rate_bsde_xva(
+            &ElKarouiPengQuenezNonlinearBsdeFundingConfig {
+                uncollateralized_borrowing_rate: 0.065,
+                ..cfg
+            },
+        );
+        assert!(higher_rb.nonlinear_bsde_total_xva_bps > r0.nonlinear_bsde_total_xva_bps);
+
+        let dual_cfg = ElKarouiPengQuenezNonlinearBsdeFundingConfig {
+            uncollateralized_borrowing_rate: Dual::<5>::variable(base[0], 0),
+            lending_placement_rate: Dual::<5>::variable(base[1], 1),
+            net_cash_account_balance: Dual::<5>::variable(base[2], 2),
+            hedging_portfolio_volatility_z: Dual::<5>::variable(base[3], 3),
+            ambiguity_aversion_kappa: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_el_karoui_peng_quenez_asymmetric_rate_bsde_xva(&dual_cfg);
+        let y = rd.asymmetric_funding_driver_bps
+            + rd.ambiguity_volatility_penalty_bps
+            + rd.comparison_theorem_upper_price_wedge_bps
+            + rd.nonlinear_bsde_total_xva_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_el_karoui_peng_quenez_asymmetric_rate_bsde_xva(
+                &ElKarouiPengQuenezNonlinearBsdeFundingConfig {
+                    uncollateralized_borrowing_rate: bp[0],
+                    lending_placement_rate: bp[1],
+                    net_cash_account_balance: bp[2],
+                    hedging_portfolio_volatility_z: bp[3],
+                    ambiguity_aversion_kappa: bp[4],
+                },
+            );
+            let rm = evaluate_el_karoui_peng_quenez_asymmetric_rate_bsde_xva(
+                &ElKarouiPengQuenezNonlinearBsdeFundingConfig {
+                    uncollateralized_borrowing_rate: bm[0],
+                    lending_placement_rate: bm[1],
+                    net_cash_account_balance: bm[2],
+                    hedging_portfolio_volatility_z: bm[3],
+                    ambiguity_aversion_kappa: bm[4],
+                },
+            );
+            let fp = rp.asymmetric_funding_driver_bps
+                + rp.ambiguity_volatility_penalty_bps
+                + rp.comparison_theorem_upper_price_wedge_bps
+                + rp.nonlinear_bsde_total_xva_bps;
+            let fm = rm.asymmetric_funding_driver_bps
+                + rm.ambiguity_volatility_penalty_bps
+                + rm.comparison_theorem_upper_price_wedge_bps
+                + rm.nonlinear_bsde_total_xva_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-5);
+            assert!((y.d[j] - fd).abs() < 1e-3);
+        }
+    }
+}

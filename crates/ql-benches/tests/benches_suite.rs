@@ -7,7 +7,7 @@ fn benchmarks_verify_parity_and_optional_sota_speedups() {
     // parity paths during normal `cargo test`; timing gates are inherently
     // host-dependent and opt in through QL_RUN_TIMING_GATES=1.
     let rows = run_all_benchmark_suites_with_config(1, 3);
-    assert_eq!(rows.len(), 99);
+    assert_eq!(rows.len(), 100);
     for row in &rows {
         assert!(!row.id.is_empty());
         assert!(!row.description.is_empty());
@@ -568,5 +568,15 @@ fn suite99_workload_is_registered() {
         "99_fontaine_garcia_bond_liquidity_kitsul_wright_inflation_density_hull_predescu_white_cds_rating_basis_cont_da_fonseca_implied_surface_fujii_takahashi_asymmetric_collateral_cva_bakshi_gao_rossi_commodity_factors_clarida_davis_pedersen_carry_regime_avellaneda_paras_uncertain_volatility_stambaugh_yuan_mispricing_factors_hendershott_jones_menkveld_algo_liquidity_jacod_todorov_bivariate_cojump_croce_kung_nguyen_schmid_fiscal_sdf"
     );
     let row = ql_benches::benchmark_fontaine_garcia_bond_liquidity_kitsul_wright_inflation_density_hull_predescu_white_cds_rating_basis_cont_da_fonseca_implied_surface_fujii_takahashi_asymmetric_collateral_cva_bakshi_gao_rossi_commodity_factors_clarida_davis_pedersen_carry_regime_avellaneda_paras_uncertain_volatility_stambaugh_yuan_mispricing_factors_hendershott_jones_menkveld_algo_liquidity_jacod_todorov_bivariate_cojump_croce_kung_nguyen_schmid_fiscal_sdf(1);
+    assert!(row.parity_ok && row.max_abs_diff < 1e-3);
+}
+
+#[test]
+fn suite100_workload_is_registered() {
+    assert_eq!(
+        ql_benches::ALL_SUITES[99],
+        "100_hu_pan_wang_treasury_noise_he_milbradt_endogenous_bond_liquidity_cousin_laurent_local_intensity_cdo_gatheral_jaisson_rosenbaum_rough_vol_el_karoui_peng_quenez_bsde_xva_geman_nguyen_soybean_scarcity_bakshi_panayotov_carry_predictability_vecer_tradable_account_asian_clarke_de_silva_thorley_min_variance_brogaard_hendershott_riordan_hft_discovery_christensen_podolskij_vetter_preaveraged_cov_kuehn_simutin_wang_labor_capm_sdf"
+    );
+    let row = ql_benches::benchmark_hu_pan_wang_treasury_noise_he_milbradt_endogenous_bond_liquidity_cousin_laurent_local_intensity_cdo_gatheral_jaisson_rosenbaum_rough_vol_el_karoui_peng_quenez_bsde_xva_geman_nguyen_soybean_scarcity_bakshi_panayotov_carry_predictability_vecer_tradable_account_asian_clarke_de_silva_thorley_min_variance_brogaard_hendershott_riordan_hft_discovery_christensen_podolskij_vetter_preaveraged_cov_kuehn_simutin_wang_labor_capm_sdf(1);
     assert!(row.parity_ok && row.max_abs_diff < 1e-3);
 }

@@ -3535,6 +3535,7 @@ pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
         benchmark_bansal_shaliastovich_bond_uncertainty_kang_pflueger_corporate_inflation_oehmke_zawadowski_cds_anatomy_garleanu_pedersen_poteshman_demand_option_brigo_chourdakis_cds_vol_wwr_cva_gospodinov_ng_convenience_yield_inflation_lustig_stathopoulos_verdelhan_term_fx_carry_geman_yor_double_barrier_laplace_stambaugh_predictive_regression_allocation_natarajan_pachamanova_sim_asymmetric_var_ait_sahalia_fan_xiu_qmle_covariance_eisfeldt_papanikolaou_org_capital_sdf(scale),
         benchmark_boenkost_schmidt_xccy_basis_ammann_kind_wilde_convertible_andersen_sidenius_basu_recursive_cdo_bekaert_hoerova_vix_variance_premium_pallavicini_perini_brigo_funding_xva_geman_ohana_scarcity_volatility_evans_lyons_fx_order_flow_carr_ellis_gupta_static_barrier_asness_frazzini_pedersen_qmj_cont_kukanov_stoikov_obi_impact_todorov_tauchen_activity_signature_lin_palazzo_yang_capital_age_sdf(scale),
         benchmark_fontaine_garcia_bond_liquidity_kitsul_wright_inflation_density_hull_predescu_white_cds_rating_basis_cont_da_fonseca_implied_surface_fujii_takahashi_asymmetric_collateral_cva_bakshi_gao_rossi_commodity_factors_clarida_davis_pedersen_carry_regime_avellaneda_paras_uncertain_volatility_stambaugh_yuan_mispricing_factors_hendershott_jones_menkveld_algo_liquidity_jacod_todorov_bivariate_cojump_croce_kung_nguyen_schmid_fiscal_sdf(scale),
+        benchmark_hu_pan_wang_treasury_noise_he_milbradt_endogenous_bond_liquidity_cousin_laurent_local_intensity_cdo_gatheral_jaisson_rosenbaum_rough_vol_el_karoui_peng_quenez_bsde_xva_geman_nguyen_soybean_scarcity_bakshi_panayotov_carry_predictability_vecer_tradable_account_asian_clarke_de_silva_thorley_min_variance_brogaard_hendershott_riordan_hft_discovery_christensen_podolskij_vetter_preaveraged_cov_kuehn_simutin_wang_labor_capm_sdf(scale),
     ]
 }
 
@@ -19475,6 +19476,194 @@ pub fn benchmark_fontaine_garcia_bond_liquidity_kitsul_wright_inflation_density_
     run_comparison(
         "99_fontaine_garcia_bond_liquidity_kitsul_wright_inflation_density_hull_predescu_white_cds_rating_basis_cont_da_fonseca_implied_surface_fujii_takahashi_asymmetric_collateral_cva_bakshi_gao_rossi_commodity_factors_clarida_davis_pedersen_carry_regime_avellaneda_paras_uncertain_volatility_stambaugh_yuan_mispricing_factors_hendershott_jones_menkveld_algo_liquidity_jacod_todorov_bivariate_cojump_croce_kung_nguyen_schmid_fiscal_sdf",
         "Fontaine-Garcia-Bond-Liquidity / Kitsul-Wright-Inflation-Density / HPW-CDS-Rating-Basis / Cont-da-Fonseca-Implied-Surface / Fujii-Takahashi-Asymmetric-CVA / BGR-Commodity-3Factor / CDP-FX-Carry-Regime / Avellaneda-Paras-BSB-UVM / Stambaugh-Yuan-Mispricing / HJM-Algo-Liquidity-Spread / Jacod-Todorov-Cojump-Test / CKNS-Fiscal-Uncertainty-SDF AD",
+        cfg,
+        1e-3,
+        baseline,
+        sota,
+    )
+}
+
+/// Suite 100 workload evaluating all 12 domain models over generic `T: Real`.
+#[inline]
+pub fn suite100_workloads<T: Real>(x: [T; 4]) -> T {
+    let x0 = x[0];
+    let x1 = x[1];
+    let x2 = x[2];
+    let x3 = x[3];
+
+    let hpw = ql_curves::evaluate_hu_pan_wang_treasury_noise_illiquidity_factor(
+        &ql_curves::HuPanWangYieldCurveNoiseConfig {
+            rmse_fitting_deviation_bps: T::from_f64(3.2) + T::from_f64(0.3) * x0,
+            intermediary_leverage_tightness: T::from_f64(1.35) + T::from_f64(0.15) * x1,
+            seasoned_issue_age_dispersion: T::from_f64(2.4) + T::from_f64(0.25) * x2,
+            repo_haircut_shock_bps: T::from_f64(18.0) + T::from_f64(2.0) * x3,
+            noise_beta_sensitivity: T::from_f64(0.85) + T::from_f64(0.08) * x0,
+        },
+    );
+
+    let hm = ql_fixed_income::evaluate_he_milbradt_endogenous_default_liquidity_spiral(
+        &ql_fixed_income::HeMilbradtEndogenousBondLiquidityConfig {
+            cash_flow_volatility: T::from_f64(0.24) + T::from_f64(0.02) * x0,
+            dealer_bargaining_bid_ask_bps: T::from_f64(65.0) + T::from_f64(6.0) * x1,
+            liquidity_shock_arrival_intensity: T::from_f64(0.45) + T::from_f64(0.05) * x2,
+            rollover_refinancing_rate: T::from_f64(0.35) + T::from_f64(0.04) * x3,
+            distance_to_default_ratio: T::from_f64(0.42) + T::from_f64(0.03) * x0,
+        },
+    );
+
+    let cl = ql_credit::evaluate_cousin_laurent_local_intensity_cdo_tranche(
+        &ql_credit::CousinLaurentLocalIntensityCdoConfig {
+            base_portfolio_hazard_rate: T::from_f64(0.022) + T::from_f64(0.003) * x0,
+            contagion_convexity_slope: T::from_f64(0.38) + T::from_f64(0.04) * x1,
+            attachment_point: T::from_f64(0.03) + T::from_f64(0.002) * x2,
+            detachment_point: T::from_f64(0.07) + T::from_f64(0.005) * x3,
+            recovery_rate: T::from_f64(0.40) + T::from_f64(0.02) * x0,
+        },
+    );
+
+    let gjr = ql_vol::evaluate_gatheral_jaisson_rosenbaum_rough_volatility_scaling(
+        &ql_vol::GatheralJaissonRosenbaumRoughVolConfig {
+            hurst_exponent: T::from_f64(0.12) + T::from_f64(0.015) * x0,
+            vol_of_vol_nu: T::from_f64(0.32) + T::from_f64(0.03) * x1,
+            spot_instantaneous_vol: T::from_f64(0.18) + T::from_f64(0.02) * x2,
+            spot_vol_correlation_rho: T::from_f64(-0.72) + T::from_f64(0.05) * x3,
+            time_to_maturity: T::from_f64(0.25) + T::from_f64(0.03) * x0,
+        },
+    );
+
+    let ekpq = ql_xva::evaluate_el_karoui_peng_quenez_asymmetric_rate_bsde_xva(
+        &ql_xva::ElKarouiPengQuenezNonlinearBsdeFundingConfig {
+            uncollateralized_borrowing_rate: T::from_f64(0.048) + T::from_f64(0.004) * x0,
+            lending_placement_rate: T::from_f64(0.032) + T::from_f64(0.002) * x1,
+            net_cash_account_balance: T::from_f64(-0.65) - T::from_f64(0.08) * x2,
+            hedging_portfolio_volatility_z: T::from_f64(0.22) + T::from_f64(0.03) * x3,
+            ambiguity_aversion_kappa: T::from_f64(0.28) + T::from_f64(0.03) * x0,
+        },
+    );
+
+    let gn = ql_commodities::evaluate_geman_nguyen_scarcity_forward_curve_dynamics(
+        &ql_commodities::GemanNguyenInventoryForwardCurveConfig {
+            spot_price: T::from_f64(12.4) + T::from_f64(0.6) * x0,
+            reconstructed_world_inventory: T::from_f64(0.16) + T::from_f64(0.015) * x1,
+            scarcity_elasticity_gamma: T::from_f64(0.42) + T::from_f64(0.04) * x2,
+            seasonal_harvest_amplitude: T::from_f64(0.065) + T::from_f64(0.008) * x3,
+            maturity_years: T::from_f64(0.75) + T::from_f64(0.08) * x0,
+        },
+    );
+
+    let bp = ql_fx::evaluate_bakshi_panayotov_dynamic_fx_carry_predictability(
+        &ql_fx::BakshiPanayotovCarryPredictabilityConfig {
+            average_forward_discount_bps: T::from_f64(285.0) + T::from_f64(25.0) * x0,
+            commodity_index_growth: T::from_f64(0.042) + T::from_f64(0.006) * x1,
+            global_fx_volatility_change: T::from_f64(-0.015) + T::from_f64(0.004) * x2,
+            global_equity_liquidity_beta: T::from_f64(0.68) + T::from_f64(0.06) * x3,
+            crash_protection_strike_otm: T::from_f64(0.05) + T::from_f64(0.005) * x0,
+        },
+    );
+
+    let vecer = ql_exotics::evaluate_vecer_tradable_account_asian_option(
+        &ql_exotics::VecerUnifiedAsianPdeConfig {
+            spot_price: T::from_f64(100.0) + T::from_f64(2.5) * x0,
+            fixed_strike: T::from_f64(98.0) + T::from_f64(1.5) * x1,
+            volatility: T::from_f64(0.22) + T::from_f64(0.02) * x2,
+            risk_free_rate: T::from_f64(0.04) + T::from_f64(0.004) * x3,
+            maturity_years: T::from_f64(1.0) + T::from_f64(0.1) * x0,
+        },
+    );
+
+    let cdt = ql_portfolio::evaluate_clarke_de_silva_thorley_analytic_min_variance(
+        &ql_portfolio::ClarkeDeSilvaThorleyMinVarianceConfig {
+            market_factor_volatility: T::from_f64(0.16) + T::from_f64(0.015) * x0,
+            asset_market_beta: T::from_f64(0.72) + T::from_f64(0.05) * x1,
+            cross_sectional_beta_threshold: T::from_f64(0.95) + T::from_f64(0.06) * x2,
+            idiosyncratic_volatility: T::from_f64(0.21) + T::from_f64(0.02) * x3,
+            average_idiosyncratic_variance: T::from_f64(0.045) + T::from_f64(0.004) * x0,
+        },
+    );
+
+    let bhr = ql_portfolio::evaluate_brogaard_hendershott_riordan_hft_price_discovery(
+        &ql_portfolio::BrogaardHendershottRiordanHftDiscoveryConfig {
+            hft_aggressive_order_imbalance: T::from_f64(1.45) + T::from_f64(0.15) * x0,
+            hft_passive_limit_imbalance: T::from_f64(-0.85) - T::from_f64(0.10) * x1,
+            permanent_information_beta_bps: T::from_f64(3.8) + T::from_f64(0.4) * x2,
+            transitory_pricing_error_bps: T::from_f64(4.5) + T::from_f64(0.5) * x3,
+            adverse_selection_passive_cost_bps: T::from_f64(2.1) + T::from_f64(0.2) * x0,
+        },
+    );
+
+    let cpv = ql_dml::evaluate_christensen_podolskij_vetter_hy_preaveraged_cov(
+        &ql_dml::ChristensenPodolskijVetterModulatedPreaverageConfig {
+            raw_preaveraged_hayashi_yoshida_cov: T::from_f64(0.00042) + T::from_f64(0.00004) * x0,
+            microstructure_noise_cross_cov: T::from_f64(0.000035) + T::from_f64(0.000004) * x1,
+            preaveraging_bandwidth_theta: T::from_f64(0.85) + T::from_f64(0.06) * x2,
+            refresh_time_sample_fraction: T::from_f64(0.64) + T::from_f64(0.04) * x3,
+            asset_volatilities_product: T::from_f64(0.00068) + T::from_f64(0.00005) * x0,
+        },
+    );
+
+    let ksw = ql_models::evaluate_kuehn_simutin_wang_labor_search_tightness_sdf(
+        &ql_models::KuehnSimutinWangLaborSearchCapmConfig {
+            vacancy_to_unemployment_tightness: T::from_f64(0.78) + T::from_f64(0.08) * x0,
+            matching_efficiency_shock: T::from_f64(0.035) + T::from_f64(0.005) * x1,
+            firm_hiring_replacement_intensity: T::from_f64(0.62) + T::from_f64(0.06) * x2,
+            market_factor_beta: T::from_f64(1.05) + T::from_f64(0.08) * x3,
+            vacancy_posting_cost_ratio: T::from_f64(0.18) + T::from_f64(0.02) * x0,
+        },
+    );
+
+    hpw.noise_risk_premium_bps * T::from_f64(0.02)
+        + hm.total_corporate_yield_spread_bps * T::from_f64(0.01)
+        + cl.tranche_par_spread_bps * T::from_f64(0.005)
+        + gjr.rough_forward_variance_level
+        + ekpq.nonlinear_bsde_total_xva_bps * T::from_f64(0.005)
+        + gn.equilibrium_futures_price * T::from_f64(0.1)
+        + bp.dynamic_hedged_carry_sharpe
+        + vecer.vecer_pde_asian_call_price * T::from_f64(0.2)
+        + cdt.optimal_min_variance_weight
+        + bhr.net_hft_trading_revenue_bps * T::from_f64(0.1)
+        + cpv.epps_corrected_correlation
+        + ksw.expected_equity_excess_return_bps * T::from_f64(0.01)
+}
+
+/// Runs Suite 100 benchmark comparing `Dual<4>` forward-mode AD against central finite differences.
+pub fn benchmark_hu_pan_wang_treasury_noise_he_milbradt_endogenous_bond_liquidity_cousin_laurent_local_intensity_cdo_gatheral_jaisson_rosenbaum_rough_vol_el_karoui_peng_quenez_bsde_xva_geman_nguyen_soybean_scarcity_bakshi_panayotov_carry_predictability_vecer_tradable_account_asian_clarke_de_silva_thorley_min_variance_brogaard_hendershott_riordan_hft_discovery_christensen_podolskij_vetter_preaveraged_cov_kuehn_simutin_wang_labor_capm_sdf(
+    scale: usize,
+) -> ComparisonRow {
+    let cfg = config(scale);
+    let x0 = [0.5_f64, 0.4_f64, 0.3_f64, 0.6_f64];
+    let h = 1e-5_f64;
+
+    let baseline = move || {
+        let mut z = suite100_workloads(std::hint::black_box(x0));
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            z += (suite100_workloads(std::hint::black_box(xp))
+                - suite100_workloads(std::hint::black_box(xm)))
+                / (2.0 * h);
+        }
+        for _ in 0..20 {
+            std::hint::black_box(suite100_workloads(std::hint::black_box(x0)));
+        }
+        z
+    };
+
+    let sota = move || {
+        let xd: [Dual<4>; 4] = [
+            Dual::variable(x0[0], 0),
+            Dual::variable(x0[1], 1),
+            Dual::variable(x0[2], 2),
+            Dual::variable(x0[3], 3),
+        ];
+        let out = suite100_workloads(xd);
+        out.val + out.d.iter().sum::<f64>()
+    };
+
+    run_comparison(
+        "100_hu_pan_wang_treasury_noise_he_milbradt_endogenous_bond_liquidity_cousin_laurent_local_intensity_cdo_gatheral_jaisson_rosenbaum_rough_vol_el_karoui_peng_quenez_bsde_xva_geman_nguyen_soybean_scarcity_bakshi_panayotov_carry_predictability_vecer_tradable_account_asian_clarke_de_silva_thorley_min_variance_brogaard_hendershott_riordan_hft_discovery_christensen_podolskij_vetter_preaveraged_cov_kuehn_simutin_wang_labor_capm_sdf",
+        "Hu-Pan-Wang-Treasury-Noise / He-Milbradt-Bond-Liquidity / Cousin-Laurent-Local-CDO / GJR-Rough-Vol-Scaling / EKPQ-Nonlinear-BSDE-XVA / Geman-Nguyen-Soybean-Scarcity / Bakshi-Panayotov-FX-Carry / Vecer-Tradable-Asian-PDE / CDT-Analytic-Min-Variance / BHR-HFT-Price-Discovery / CPV-Preaveraged-HY-Cov / KSW-Labor-Search-CAPM AD",
         cfg,
         1e-3,
         baseline,

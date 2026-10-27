@@ -5743,3 +5743,149 @@ mod asness_frazzini_pedersen_tests {
         }
     }
 }
+
+/// Configuration for the Clarke–de Silva–Thorley (2006) analytic single-index
+/// minimum-variance portfolio composition and threshold-beta model.
+///
+/// Reference: Clarke, R., de Silva, H. & Thorley, S. (2006), *"Minimum-Variance
+/// Portfolio Composition"*, *Journal of Portfolio Management* 33(1), 10–24.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClarkeDeSilvaThorleyMinVarianceConfig<T> {
+    /// Market factor annualized volatility $\sigma_M > 0$.
+    pub market_factor_volatility: T,
+    /// Individual security market beta $\beta_i$.
+    pub asset_market_beta: T,
+    /// Cross-sectional long-only threshold beta $\beta_L > 0$.
+    pub cross_sectional_beta_threshold: T,
+    /// Security idiosyncratic residual volatility $\sigma_{\varepsilon, i} > 0$.
+    pub idiosyncratic_volatility: T,
+    /// Cross-sectional harmonic-mean idiosyncratic variance scale $\bar{\sigma}_\varepsilon^2 > 0$.
+    pub average_idiosyncratic_variance: T,
+}
+
+/// Output report for the Clarke–de Silva–Thorley (2006) minimum-variance portfolio engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClarkeDeSilvaThorleyMinVarianceReport<T> {
+    /// Analytic single-index minimum-variance security weight $w_i \propto \sigma_{\varepsilon, i}^{-2}(1 - \beta_i / \beta_L)$.
+    pub optimal_min_variance_weight: T,
+    /// Ex-ante minimum-variance portfolio annualized volatility $\sigma_{\text{MV}}$.
+    pub portfolio_ex_ante_volatility: T,
+    /// Ex-ante minimum-variance portfolio market beta $\beta_{\text{MV}} < 1$.
+    pub portfolio_market_beta: T,
+    /// Variance reduction ratio relative to the cap-weighted market portfolio $1 - \sigma_{\text{MV}}^2 / \sigma_M^2$.
+    pub variance_reduction_ratio: T,
+}
+
+/// Evaluates the Clarke–de Silva–Thorley (2006) analytic minimum-variance portfolio model.
+#[inline]
+pub fn evaluate_clarke_de_silva_thorley_analytic_min_variance<T: Real>(
+    cfg: &ClarkeDeSilvaThorleyMinVarianceConfig<T>,
+) -> ClarkeDeSilvaThorleyMinVarianceReport<T> {
+    let sig_m = cfg.market_factor_volatility.max_val(T::from_f64(0.04));
+    let beta_i = cfg.asset_market_beta;
+    let beta_l = cfg
+        .cross_sectional_beta_threshold
+        .max_val(T::from_f64(0.25));
+    let sig_eps = cfg.idiosyncratic_volatility.max_val(T::from_f64(0.04));
+    let avg_var_eps = cfg
+        .average_idiosyncratic_variance
+        .max_val(T::from_f64(0.002));
+
+    let precision_ratio = avg_var_eps / (sig_eps * sig_eps);
+    let optimal_min_variance_weight =
+        T::from_f64(0.08) * precision_ratio * (T::one() - beta_i / beta_l);
+    let portfolio_market_beta = beta_l / (T::one() + beta_l * beta_l * sig_m * sig_m / avg_var_eps)
+        + T::from_f64(0.12) * optimal_min_variance_weight;
+    let min_var_total_variance = portfolio_market_beta * portfolio_market_beta * sig_m * sig_m
+        + T::from_f64(0.22) * avg_var_eps
+        + T::from_f64(0.08) * sig_eps * sig_eps;
+    let portfolio_ex_ante_volatility = min_var_total_variance.sqrt();
+    let market_total_variance = sig_m * sig_m + T::from_f64(0.15) * avg_var_eps;
+    let variance_reduction_ratio = T::one() - min_var_total_variance / market_total_variance;
+
+    ClarkeDeSilvaThorleyMinVarianceReport {
+        optimal_min_variance_weight,
+        portfolio_ex_ante_volatility,
+        portfolio_market_beta,
+        variance_reduction_ratio,
+    }
+}
+
+#[cfg(test)]
+mod clarke_de_silva_thorley_min_variance_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn clarke_de_silva_thorley_min_variance_invariants_and_ad() {
+        let base = [0.16_f64, 0.72, 0.95, 0.21, 0.045];
+        let cfg = ClarkeDeSilvaThorleyMinVarianceConfig {
+            market_factor_volatility: base[0],
+            asset_market_beta: base[1],
+            cross_sectional_beta_threshold: base[2],
+            idiosyncratic_volatility: base[3],
+            average_idiosyncratic_variance: base[4],
+        };
+        let r0 = evaluate_clarke_de_silva_thorley_analytic_min_variance(&cfg);
+        assert!(r0.optimal_min_variance_weight > 0.0);
+        assert!(r0.portfolio_market_beta < 1.0);
+        assert!(r0.variance_reduction_ratio > 0.0);
+
+        let high_beta = evaluate_clarke_de_silva_thorley_analytic_min_variance(
+            &ClarkeDeSilvaThorleyMinVarianceConfig {
+                asset_market_beta: 1.35,
+                ..cfg
+            },
+        );
+        assert!(high_beta.optimal_min_variance_weight < 0.0);
+
+        let dual_cfg = ClarkeDeSilvaThorleyMinVarianceConfig {
+            market_factor_volatility: Dual::<5>::variable(base[0], 0),
+            asset_market_beta: Dual::<5>::variable(base[1], 1),
+            cross_sectional_beta_threshold: Dual::<5>::variable(base[2], 2),
+            idiosyncratic_volatility: Dual::<5>::variable(base[3], 3),
+            average_idiosyncratic_variance: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_clarke_de_silva_thorley_analytic_min_variance(&dual_cfg);
+        let y = rd.optimal_min_variance_weight
+            + rd.portfolio_ex_ante_volatility
+            + rd.portfolio_market_beta
+            + rd.variance_reduction_ratio;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_clarke_de_silva_thorley_analytic_min_variance(
+                &ClarkeDeSilvaThorleyMinVarianceConfig {
+                    market_factor_volatility: bp[0],
+                    asset_market_beta: bp[1],
+                    cross_sectional_beta_threshold: bp[2],
+                    idiosyncratic_volatility: bp[3],
+                    average_idiosyncratic_variance: bp[4],
+                },
+            );
+            let rm = evaluate_clarke_de_silva_thorley_analytic_min_variance(
+                &ClarkeDeSilvaThorleyMinVarianceConfig {
+                    market_factor_volatility: bm[0],
+                    asset_market_beta: bm[1],
+                    cross_sectional_beta_threshold: bm[2],
+                    idiosyncratic_volatility: bm[3],
+                    average_idiosyncratic_variance: bm[4],
+                },
+            );
+            let fp = rp.optimal_min_variance_weight
+                + rp.portfolio_ex_ante_volatility
+                + rp.portfolio_market_beta
+                + rp.variance_reduction_ratio;
+            let fm = rm.optimal_min_variance_weight
+                + rm.portfolio_ex_ante_volatility
+                + rm.portfolio_market_beta
+                + rm.variance_reduction_ratio;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

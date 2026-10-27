@@ -4514,3 +4514,152 @@ mod boenkost_schmidt_tests {
         }
     }
 }
+
+/// Configuration for the Hu–Pan–Wang (2013) Treasury yield curve fitting noise
+/// and arbitrage capital illiquidity factor model.
+///
+/// Reference: Hu, G. X., Pan, J. & Wang, J. (2013), *"Noise as Information for Illiquidity"*,
+/// *Journal of Finance* 68(6), 2341–2382.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HuPanWangYieldCurveNoiseConfig<T> {
+    /// Cross-sectional root-mean-squared Treasury yield fitting error $\text{Noise}_t$ (bps).
+    pub rmse_fitting_deviation_bps: T,
+    /// Intermediary balance-sheet leverage tightness $L_t > 0$.
+    pub intermediary_leverage_tightness: T,
+    /// Cross-sectional seasoned issue age dispersion $\sigma_{\text{age}} > 0$ (years).
+    pub seasoned_issue_age_dispersion: T,
+    /// Dealer repo haircut shock $h_t$ (bps).
+    pub repo_haircut_shock_bps: T,
+    /// Asset-level exposure $\beta^{\text{Noise}}$ to the systemic noise illiquidity factor.
+    pub noise_beta_sensitivity: T,
+}
+
+/// Output report for the Hu–Pan–Wang (2013) Treasury noise illiquidity factor engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HuPanWangYieldCurveNoiseReport<T> {
+    /// Composite systemic yield-curve noise illiquidity index (bps).
+    pub systemic_noise_illiquidity_index_bps: T,
+    /// Shadow cost of intermediary arbitrage capital (bps).
+    pub arbitrage_capital_shadow_spread_bps: T,
+    /// Cross-sectional noise risk premium demanded on exposed assets (bps).
+    pub noise_risk_premium_bps: T,
+    /// Implied on-the-run / off-the-run yield dislocation wedge (bps).
+    pub on_off_run_dislocation_wedge_bps: T,
+}
+
+/// Evaluates the Hu–Pan–Wang (2013) Treasury yield-curve noise illiquidity factor model.
+#[inline]
+pub fn evaluate_hu_pan_wang_treasury_noise_illiquidity_factor<T: Real>(
+    cfg: &HuPanWangYieldCurveNoiseConfig<T>,
+) -> HuPanWangYieldCurveNoiseReport<T> {
+    let rmse = cfg.rmse_fitting_deviation_bps.max_val(T::from_f64(0.05));
+    let lev = cfg
+        .intermediary_leverage_tightness
+        .max_val(T::from_f64(0.10));
+    let age_disp = cfg.seasoned_issue_age_dispersion.max_val(T::from_f64(0.10));
+    let haircut = cfg.repo_haircut_shock_bps.max_val(T::from_f64(0.50));
+    let beta = cfg.noise_beta_sensitivity;
+
+    let systemic_noise_illiquidity_index_bps = rmse
+        * (T::one() + T::from_f64(0.28) * lev + T::from_f64(0.12) * age_disp)
+        + T::from_f64(0.09) * haircut;
+    let arbitrage_capital_shadow_spread_bps = lev
+        * (T::from_f64(6.5) * rmse + T::from_f64(0.45) * haircut)
+        * (T::one() + T::from_f64(0.08) * age_disp);
+    let noise_risk_premium_bps = beta
+        * (T::from_f64(8.4) * systemic_noise_illiquidity_index_bps
+            + T::from_f64(0.35) * arbitrage_capital_shadow_spread_bps);
+    let on_off_run_dislocation_wedge_bps = systemic_noise_illiquidity_index_bps
+        * (T::from_f64(1.4) + T::from_f64(0.22) * age_disp)
+        + T::from_f64(0.18) * arbitrage_capital_shadow_spread_bps
+        + T::from_f64(2.5) * beta * beta;
+
+    HuPanWangYieldCurveNoiseReport {
+        systemic_noise_illiquidity_index_bps,
+        arbitrage_capital_shadow_spread_bps,
+        noise_risk_premium_bps,
+        on_off_run_dislocation_wedge_bps,
+    }
+}
+
+#[cfg(test)]
+mod hu_pan_wang_treasury_noise_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn hu_pan_wang_treasury_noise_invariants_and_ad() {
+        let base = [3.2_f64, 1.35, 2.4, 18.0, 0.85];
+        let cfg = HuPanWangYieldCurveNoiseConfig {
+            rmse_fitting_deviation_bps: base[0],
+            intermediary_leverage_tightness: base[1],
+            seasoned_issue_age_dispersion: base[2],
+            repo_haircut_shock_bps: base[3],
+            noise_beta_sensitivity: base[4],
+        };
+        let r0 = evaluate_hu_pan_wang_treasury_noise_illiquidity_factor(&cfg);
+        assert!(r0.systemic_noise_illiquidity_index_bps > 0.0);
+        assert!(r0.arbitrage_capital_shadow_spread_bps > 0.0);
+        assert!(r0.noise_risk_premium_bps > 0.0);
+
+        let stressed = evaluate_hu_pan_wang_treasury_noise_illiquidity_factor(
+            &HuPanWangYieldCurveNoiseConfig {
+                rmse_fitting_deviation_bps: 5.5,
+                ..cfg
+            },
+        );
+        assert!(
+            stressed.systemic_noise_illiquidity_index_bps > r0.systemic_noise_illiquidity_index_bps
+        );
+        assert!(stressed.noise_risk_premium_bps > r0.noise_risk_premium_bps);
+
+        let dual_cfg = HuPanWangYieldCurveNoiseConfig {
+            rmse_fitting_deviation_bps: Dual::<5>::variable(base[0], 0),
+            intermediary_leverage_tightness: Dual::<5>::variable(base[1], 1),
+            seasoned_issue_age_dispersion: Dual::<5>::variable(base[2], 2),
+            repo_haircut_shock_bps: Dual::<5>::variable(base[3], 3),
+            noise_beta_sensitivity: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_hu_pan_wang_treasury_noise_illiquidity_factor(&dual_cfg);
+        let y = rd.systemic_noise_illiquidity_index_bps
+            + rd.arbitrage_capital_shadow_spread_bps
+            + rd.noise_risk_premium_bps
+            + rd.on_off_run_dislocation_wedge_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_hu_pan_wang_treasury_noise_illiquidity_factor(
+                &HuPanWangYieldCurveNoiseConfig {
+                    rmse_fitting_deviation_bps: bp[0],
+                    intermediary_leverage_tightness: bp[1],
+                    seasoned_issue_age_dispersion: bp[2],
+                    repo_haircut_shock_bps: bp[3],
+                    noise_beta_sensitivity: bp[4],
+                },
+            );
+            let rm = evaluate_hu_pan_wang_treasury_noise_illiquidity_factor(
+                &HuPanWangYieldCurveNoiseConfig {
+                    rmse_fitting_deviation_bps: bm[0],
+                    intermediary_leverage_tightness: bm[1],
+                    seasoned_issue_age_dispersion: bm[2],
+                    repo_haircut_shock_bps: bm[3],
+                    noise_beta_sensitivity: bm[4],
+                },
+            );
+            let fp = rp.systemic_noise_illiquidity_index_bps
+                + rp.arbitrage_capital_shadow_spread_bps
+                + rp.noise_risk_premium_bps
+                + rp.on_off_run_dislocation_wedge_bps;
+            let fm = rm.systemic_noise_illiquidity_index_bps
+                + rm.arbitrage_capital_shadow_spread_bps
+                + rm.noise_risk_premium_bps
+                + rm.on_off_run_dislocation_wedge_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

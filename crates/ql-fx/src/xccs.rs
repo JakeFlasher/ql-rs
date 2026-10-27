@@ -3980,3 +3980,151 @@ mod evans_lyons_tests {
         }
     }
 }
+
+/// Configuration for the Bakshi–Panayotov (2013) currency carry trade predictability,
+/// commodity & FX volatility predictors, and crash-hedged SDF pricing kernel model.
+///
+/// Reference: Bakshi, G. & Panayotov, G. (2013), *"Predictability of Currency Carry Trades
+/// and Asset Pricing Implications"*, *Journal of Financial Economics* 110(1), 139–163.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BakshiPanayotovCarryPredictabilityConfig<T> {
+    /// Cross-sectional G10 average forward discount $\text{AFD}_t$ (bps).
+    pub average_forward_discount_bps: T,
+    /// Log growth rate of raw industrial commodity index $\Delta \text{CRB}_t$.
+    pub commodity_index_growth: T,
+    /// Innovation in global FX volatility $\Delta \sigma^{\text{FX}}_t$.
+    pub global_fx_volatility_change: T,
+    /// Down-market global equity liquidity beta $\beta_{\text{liq}} > 0$.
+    pub global_equity_liquidity_beta: T,
+    /// Out-of-the-money currency put protection moneyness strike $\kappa_{\text{put}} > 0$.
+    pub crash_protection_strike_otm: T,
+}
+
+/// Output report for the Bakshi–Panayotov (2013) dynamic FX carry predictability engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BakshiPanayotovCarryPredictabilityReport<T> {
+    /// Composite time-series carry predictability signal $Z_t$.
+    pub composite_predictability_signal: T,
+    /// Predicted annualized currency carry excess return net of crash protection (bps).
+    pub predicted_carry_excess_return_bps: T,
+    /// Dynamic conditioned & crash-hedged carry Sharpe ratio.
+    pub dynamic_hedged_carry_sharpe: T,
+    /// Implied downside SDF pricing kernel variance bound $\text{Var}(M_{t+1})$.
+    pub sdf_downside_pricing_kernel_variance: T,
+}
+
+/// Evaluates the Bakshi–Panayotov (2013) dynamic FX carry predictability model.
+#[inline]
+pub fn evaluate_bakshi_panayotov_dynamic_fx_carry_predictability<T: Real>(
+    cfg: &BakshiPanayotovCarryPredictabilityConfig<T>,
+) -> BakshiPanayotovCarryPredictabilityReport<T> {
+    let afd = cfg.average_forward_discount_bps;
+    let comm = cfg.commodity_index_growth;
+    let dvol = cfg.global_fx_volatility_change;
+    let liq_beta = cfg.global_equity_liquidity_beta.max_val(T::from_f64(0.05));
+    let strike = cfg.crash_protection_strike_otm.max_val(T::from_f64(0.01));
+
+    let composite_predictability_signal =
+        T::from_f64(0.0025) * afd + T::from_f64(4.8) * comm - T::from_f64(6.5) * dvol;
+    let put_overlay_drag_bps = T::from_f64(420.0)
+        * (-T::from_f64(14.0) * strike).exp()
+        * (T::one() + T::from_f64(0.8) * dvol);
+    let predicted_carry_excess_return_bps = afd
+        * (T::from_f64(0.65) + T::from_f64(0.32) * composite_predictability_signal)
+        - T::from_f64(85.0) * liq_beta
+        - put_overlay_drag_bps;
+    let effective_vol_bps = T::from_f64(780.0)
+        * (T::one() + T::from_f64(2.2) * dvol + T::from_f64(0.25) * liq_beta)
+        * (T::one() - T::from_f64(1.8) * strike);
+    let dynamic_hedged_carry_sharpe =
+        predicted_carry_excess_return_bps / effective_vol_bps.max_val(T::from_f64(100.0));
+    let sdf_downside_pricing_kernel_variance = T::from_f64(0.18)
+        * (T::one() + composite_predictability_signal * composite_predictability_signal)
+        * (T::one() + T::from_f64(0.65) * liq_beta);
+
+    BakshiPanayotovCarryPredictabilityReport {
+        composite_predictability_signal,
+        predicted_carry_excess_return_bps,
+        dynamic_hedged_carry_sharpe,
+        sdf_downside_pricing_kernel_variance,
+    }
+}
+
+#[cfg(test)]
+mod bakshi_panayotov_carry_predictability_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bakshi_panayotov_carry_predictability_invariants_and_ad() {
+        let base = [285.0_f64, 0.042, -0.015, 0.68, 0.05];
+        let cfg = BakshiPanayotovCarryPredictabilityConfig {
+            average_forward_discount_bps: base[0],
+            commodity_index_growth: base[1],
+            global_fx_volatility_change: base[2],
+            global_equity_liquidity_beta: base[3],
+            crash_protection_strike_otm: base[4],
+        };
+        let r0 = evaluate_bakshi_panayotov_dynamic_fx_carry_predictability(&cfg);
+        assert!(r0.composite_predictability_signal > 0.0);
+        assert!(r0.predicted_carry_excess_return_bps > 0.0);
+        assert!(r0.dynamic_hedged_carry_sharpe > 0.0);
+
+        let vol_spike = evaluate_bakshi_panayotov_dynamic_fx_carry_predictability(
+            &BakshiPanayotovCarryPredictabilityConfig {
+                global_fx_volatility_change: 0.045,
+                ..cfg
+            },
+        );
+        assert!(vol_spike.predicted_carry_excess_return_bps < r0.predicted_carry_excess_return_bps);
+
+        let dual_cfg = BakshiPanayotovCarryPredictabilityConfig {
+            average_forward_discount_bps: Dual::<5>::variable(base[0], 0),
+            commodity_index_growth: Dual::<5>::variable(base[1], 1),
+            global_fx_volatility_change: Dual::<5>::variable(base[2], 2),
+            global_equity_liquidity_beta: Dual::<5>::variable(base[3], 3),
+            crash_protection_strike_otm: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_bakshi_panayotov_dynamic_fx_carry_predictability(&dual_cfg);
+        let y = rd.composite_predictability_signal
+            + rd.predicted_carry_excess_return_bps * Dual::from_f64(0.01)
+            + rd.dynamic_hedged_carry_sharpe
+            + rd.sdf_downside_pricing_kernel_variance;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_bakshi_panayotov_dynamic_fx_carry_predictability(
+                &BakshiPanayotovCarryPredictabilityConfig {
+                    average_forward_discount_bps: bp[0],
+                    commodity_index_growth: bp[1],
+                    global_fx_volatility_change: bp[2],
+                    global_equity_liquidity_beta: bp[3],
+                    crash_protection_strike_otm: bp[4],
+                },
+            );
+            let rm = evaluate_bakshi_panayotov_dynamic_fx_carry_predictability(
+                &BakshiPanayotovCarryPredictabilityConfig {
+                    average_forward_discount_bps: bm[0],
+                    commodity_index_growth: bm[1],
+                    global_fx_volatility_change: bm[2],
+                    global_equity_liquidity_beta: bm[3],
+                    crash_protection_strike_otm: bm[4],
+                },
+            );
+            let fp = rp.composite_predictability_signal
+                + rp.predicted_carry_excess_return_bps * 0.01
+                + rp.dynamic_hedged_carry_sharpe
+                + rp.sdf_downside_pricing_kernel_variance;
+            let fm = rm.composite_predictability_signal
+                + rm.predicted_carry_excess_return_bps * 0.01
+                + rm.dynamic_hedged_carry_sharpe
+                + rm.sdf_downside_pricing_kernel_variance;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-5);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

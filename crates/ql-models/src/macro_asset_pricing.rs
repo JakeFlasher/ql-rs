@@ -7719,3 +7719,154 @@ mod croce_kung_nguyen_schmid_tests {
         }
     }
 }
+
+/// Configuration for the Kuehn–Simutin–Wang (2017) Diamond–Mortensen–Pissarides
+/// labor search tightness and matching efficiency Capital Asset Pricing Model (Labor CAPM).
+///
+/// Reference: Kuehn, L.-A., Simutin, M. & Wang, J. J. (2017), *"A Labor Capital
+/// Asset Pricing Model"*, *Journal of Finance* 72(5), 2131–2178.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KuehnSimutinWangLaborSearchCapmConfig<T> {
+    /// Aggregate vacancy-to-unemployment labor market tightness $\theta_t = V_t / U_t > 0$.
+    pub vacancy_to_unemployment_tightness: T,
+    /// Aggregate Diamond–Mortensen–Pissarides matching efficiency innovation $\Delta \ln \mu_t$.
+    pub matching_efficiency_shock: T,
+    /// Firm hiring replacement and search cost intensity $\eta_i > 0$.
+    pub firm_hiring_replacement_intensity: T,
+    /// Standard CAPM market portfolio beta $\beta_{i, M}$.
+    pub market_factor_beta: T,
+    /// Vacancy posting cost as a fraction of wage bill $\kappa_V > 0$.
+    pub vacancy_posting_cost_ratio: T,
+}
+
+/// Output report for the Kuehn–Simutin–Wang (2017) Labor Search CAPM engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KuehnSimutinWangLaborSearchCapmReport<T> {
+    /// Equilibrium worker job-finding rate $f(\theta_t) = \mu_t \theta_t^{1/2}$.
+    pub job_finding_rate: T,
+    /// Firm return sensitivity (negative loading) to labor market tightness shocks $\beta_{i, \theta}$.
+    pub labor_tightness_beta: T,
+    /// Risk premium component from aggregate matching efficiency shocks (bps).
+    pub matching_efficiency_risk_premium_bps: T,
+    /// Total Labor-CAPM expected equity excess return (bps).
+    pub expected_equity_excess_return_bps: T,
+}
+
+/// Evaluates the Kuehn–Simutin–Wang (2017) labor search tightness SDF and Labor CAPM model.
+#[inline]
+pub fn evaluate_kuehn_simutin_wang_labor_search_tightness_sdf<T: Real>(
+    cfg: &KuehnSimutinWangLaborSearchCapmConfig<T>,
+) -> KuehnSimutinWangLaborSearchCapmReport<T> {
+    let theta = cfg
+        .vacancy_to_unemployment_tightness
+        .max_val(T::from_f64(0.05));
+    let dm = cfg.matching_efficiency_shock;
+    let hire_int = cfg
+        .firm_hiring_replacement_intensity
+        .max_val(T::from_f64(0.05));
+    let beta_m = cfg.market_factor_beta;
+    let kappa_v = cfg.vacancy_posting_cost_ratio.max_val(T::from_f64(0.02));
+
+    let job_finding_rate = T::from_f64(0.45) * dm.exp() * theta.sqrt();
+    let vacancy_filling_rate = job_finding_rate / theta;
+    let marginal_hiring_cost = kappa_v / vacancy_filling_rate;
+    let labor_tightness_beta =
+        -hire_int * marginal_hiring_cost * (T::one() + T::from_f64(0.35) * theta);
+    let matching_efficiency_risk_premium_bps = T::from_f64(185.0)
+        * hire_int
+        * (T::one() - T::from_f64(2.2) * dm)
+        * (T::one() + T::from_f64(0.6) * kappa_v);
+    let tightness_factor_price_bps = T::from_f64(-240.0) * (T::one() + T::from_f64(0.25) * theta);
+    let expected_equity_excess_return_bps = T::from_f64(520.0) * beta_m
+        + labor_tightness_beta * tightness_factor_price_bps
+        + matching_efficiency_risk_premium_bps;
+
+    KuehnSimutinWangLaborSearchCapmReport {
+        job_finding_rate,
+        labor_tightness_beta,
+        matching_efficiency_risk_premium_bps,
+        expected_equity_excess_return_bps,
+    }
+}
+
+#[cfg(test)]
+mod kuehn_simutin_wang_labor_capm_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kuehn_simutin_wang_labor_capm_invariants_and_ad() {
+        let base = [0.78_f64, 0.035, 0.62, 1.05, 0.18];
+        let cfg = KuehnSimutinWangLaborSearchCapmConfig {
+            vacancy_to_unemployment_tightness: base[0],
+            matching_efficiency_shock: base[1],
+            firm_hiring_replacement_intensity: base[2],
+            market_factor_beta: base[3],
+            vacancy_posting_cost_ratio: base[4],
+        };
+        let r0 = evaluate_kuehn_simutin_wang_labor_search_tightness_sdf(&cfg);
+        assert!(r0.job_finding_rate > 0.0);
+        assert!(r0.labor_tightness_beta < 0.0);
+        assert!(r0.expected_equity_excess_return_bps > 500.0);
+
+        let tighter_labor = evaluate_kuehn_simutin_wang_labor_search_tightness_sdf(
+            &KuehnSimutinWangLaborSearchCapmConfig {
+                vacancy_to_unemployment_tightness: 1.25,
+                ..cfg
+            },
+        );
+        assert!(tighter_labor.labor_tightness_beta < r0.labor_tightness_beta);
+        assert!(
+            tighter_labor.expected_equity_excess_return_bps > r0.expected_equity_excess_return_bps
+        );
+
+        let dual_cfg = KuehnSimutinWangLaborSearchCapmConfig {
+            vacancy_to_unemployment_tightness: Dual::<5>::variable(base[0], 0),
+            matching_efficiency_shock: Dual::<5>::variable(base[1], 1),
+            firm_hiring_replacement_intensity: Dual::<5>::variable(base[2], 2),
+            market_factor_beta: Dual::<5>::variable(base[3], 3),
+            vacancy_posting_cost_ratio: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_kuehn_simutin_wang_labor_search_tightness_sdf(&dual_cfg);
+        let y = rd.job_finding_rate
+            + rd.labor_tightness_beta
+            + rd.matching_efficiency_risk_premium_bps * Dual::from_f64(0.01)
+            + rd.expected_equity_excess_return_bps * Dual::from_f64(0.01);
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut bp = base;
+            let mut bm = base;
+            bp[j] += h;
+            bm[j] -= h;
+            let rp = evaluate_kuehn_simutin_wang_labor_search_tightness_sdf(
+                &KuehnSimutinWangLaborSearchCapmConfig {
+                    vacancy_to_unemployment_tightness: bp[0],
+                    matching_efficiency_shock: bp[1],
+                    firm_hiring_replacement_intensity: bp[2],
+                    market_factor_beta: bp[3],
+                    vacancy_posting_cost_ratio: bp[4],
+                },
+            );
+            let rm = evaluate_kuehn_simutin_wang_labor_search_tightness_sdf(
+                &KuehnSimutinWangLaborSearchCapmConfig {
+                    vacancy_to_unemployment_tightness: bm[0],
+                    matching_efficiency_shock: bm[1],
+                    firm_hiring_replacement_intensity: bm[2],
+                    market_factor_beta: bm[3],
+                    vacancy_posting_cost_ratio: bm[4],
+                },
+            );
+            let fp = rp.job_finding_rate
+                + rp.labor_tightness_beta
+                + rp.matching_efficiency_risk_premium_bps * 0.01
+                + rp.expected_equity_excess_return_bps * 0.01;
+            let fm = rm.job_finding_rate
+                + rm.labor_tightness_beta
+                + rm.matching_efficiency_risk_premium_bps * 0.01
+                + rm.expected_equity_excess_return_bps * 0.01;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}
