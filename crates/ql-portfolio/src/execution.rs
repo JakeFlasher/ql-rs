@@ -6953,3 +6953,113 @@ mod foucault_kadan_kandel_lob_resiliency_tests {
         }
     }
 }
+
+/// Configuration for the Roşu (2009, *Review of Financial Studies* 22(11), 4601-4641)
+/// continuous-time Markov waiting-cost dynamic limit order book equilibrium model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RosuDynamicLimitOrderBookSpec<S> {
+    /// Patient limit-order trader arrival rate $\lambda_L > 0$ (e.g. 6.2).
+    pub limit_trader_arrival_rate: S,
+    /// Impatient market-order arrival rate $\mu_M > 0$ (e.g. 2.8).
+    pub market_order_arrival_rate: S,
+    /// Limit-order waiting cost rate $r_w > 0$ (in bps/sec, e.g. 0.42).
+    pub waiting_cost_rate_bps: S,
+    /// Active book queue depth $N_{\text{book}} \ge 1$ (e.g. 5.0).
+    pub book_liquidity_depth_n: S,
+    /// Fundamental volatility / adverse selection intensity $\sigma_v$ (e.g. 1.25).
+    pub fundamental_volatility_intensity: S,
+}
+
+/// Output report for [`evaluate_rosu_dynamic_waiting_cost_limit_order_book`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RosuDynamicLimitOrderBookReport<S> {
+    /// Liquidity competition ratio $\gamma_{\text{comp}} = \lambda_L / \mu_M$.
+    pub liquidity_competition_ratio: S,
+    /// Equilibrium Markov bid-ask spread $S^*(N)$ (in bps).
+    pub equilibrium_bid_ask_spread_bps: S,
+    /// Immediate market-order price impact (in bps).
+    pub immediate_market_order_impact_bps: S,
+    /// Overshoot-and-reversion hump price impact ratio $> 1$.
+    pub dynamic_hump_impact_ratio: S,
+}
+
+/// Evaluates the Roşu (2009) continuous-time dynamic limit order book equilibrium model.
+#[inline]
+pub fn evaluate_rosu_dynamic_waiting_cost_limit_order_book<S: Real>(
+    cfg: &RosuDynamicLimitOrderBookSpec<S>,
+) -> RosuDynamicLimitOrderBookReport<S> {
+    let lam_l = cfg.limit_trader_arrival_rate.max_val(S::from_f64(0.2));
+    let mu_m = cfg.market_order_arrival_rate.max_val(S::from_f64(0.1));
+    let r_w = cfg.waiting_cost_rate_bps.max_val(S::from_f64(0.02));
+    let n_depth = cfg.book_liquidity_depth_n.max_val(S::from_f64(1.0));
+    let sig_v = cfg
+        .fundamental_volatility_intensity
+        .max_val(S::from_f64(0.1));
+
+    let comp = lam_l / mu_m;
+    // Equilibrium spread decreases with limit-trader competition and book depth, increases with waiting cost
+    let eq_spread_bps = (S::from_f64(6.5) * r_w * sig_v)
+        / ((S::one() + S::from_f64(0.45) * comp) * (S::one() + S::from_f64(0.22) * n_depth));
+    let imm_impact_bps = eq_spread_bps * (S::from_f64(0.42) + S::from_f64(0.65) / n_depth);
+    let hump_ratio = S::one() + S::from_f64(0.35) / (S::one() + S::from_f64(0.30) * comp);
+
+    RosuDynamicLimitOrderBookReport {
+        liquidity_competition_ratio: comp,
+        equilibrium_bid_ask_spread_bps: eq_spread_bps,
+        immediate_market_order_impact_bps: imm_impact_bps,
+        dynamic_hump_impact_ratio: hump_ratio,
+    }
+}
+
+#[cfg(test)]
+mod rosu_dynamic_waiting_cost_lob_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn rosu_dynamic_waiting_cost_lob_invariants_and_ad() {
+        let base = [6.2_f64, 2.8, 0.42, 5.0, 1.25];
+        let mk = |v: [f64; 5]| RosuDynamicLimitOrderBookSpec {
+            limit_trader_arrival_rate: v[0],
+            market_order_arrival_rate: v[1],
+            waiting_cost_rate_bps: v[2],
+            book_liquidity_depth_n: v[3],
+            fundamental_volatility_intensity: v[4],
+        };
+        let r0 = evaluate_rosu_dynamic_waiting_cost_limit_order_book(&mk(base));
+        assert!(r0.liquidity_competition_ratio > 2.0);
+        assert!(r0.equilibrium_bid_ask_spread_bps > 0.0);
+        assert!(r0.immediate_market_order_impact_bps > 0.0);
+        assert!(r0.dynamic_hump_impact_ratio > 1.0);
+
+        // Higher limit-order arrival rate increases competition and narrows equilibrium spread
+        let mut hi_l = base;
+        hi_l[0] += 2.0;
+        let r_hi = evaluate_rosu_dynamic_waiting_cost_limit_order_book(&mk(hi_l));
+        assert!(r_hi.equilibrium_bid_ask_spread_bps < r0.equilibrium_bid_ask_spread_bps);
+
+        let d_cfg = RosuDynamicLimitOrderBookSpec {
+            limit_trader_arrival_rate: Dual::<5>::variable(base[0], 0),
+            market_order_arrival_rate: Dual::<5>::variable(base[1], 1),
+            waiting_cost_rate_bps: Dual::<5>::variable(base[2], 2),
+            book_liquidity_depth_n: Dual::<5>::variable(base[3], 3),
+            fundamental_volatility_intensity: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_rosu_dynamic_waiting_cost_limit_order_book(&d_cfg)
+            .equilibrium_bid_ask_spread_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_rosu_dynamic_waiting_cost_limit_order_book(&mk(vp))
+                .equilibrium_bid_ask_spread_bps;
+            let fm = evaluate_rosu_dynamic_waiting_cost_limit_order_book(&mk(vm))
+                .equilibrium_bid_ask_spread_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

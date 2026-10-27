@@ -4810,3 +4810,118 @@ mod filipovic_trolle_interbank_risk_tests {
         }
     }
 }
+
+/// Configuration for the Schrimpf & Sushko (2019, *BIS Quarterly Review* March 2019, 29-52)
+/// RFR compounded-in-arrears versus wholesale bank credit-sensitive term spread model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SchrimpfSushkoRfrCreditBasisSpec<S> {
+    /// Overnight Treasury repo / SOFR rate $r_{\text{RFR}}$ (e.g. 0.045 for 4.5%).
+    pub overnight_rfr_rate: S,
+    /// Wholesale bank CP/CD credit-funding spread $\lambda_{\text{bank}}$ (in bps, e.g. 28.0).
+    pub bank_wholesale_funding_spread_bps: S,
+    /// Treasury collateral scarcity / repo specialness wedge (in bps, e.g. 9.5).
+    pub treasury_collateral_scarcity_bps: S,
+    /// Expected monetary policy rate hike slope over term (in bps/yr, e.g. 35.0).
+    pub expected_policy_rate_slope_bps: S,
+    /// Benchmark tenor $\tau$ in years (e.g. 0.25 for 3M).
+    pub benchmark_tenor_years: S,
+}
+
+/// Output report for [`evaluate_schrimpf_sushko_rfr_term_credit_sensitive_spread`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SchrimpfSushkoRfrCreditBasisReport<S> {
+    /// Forward-looking vs. backward-looking RFR policy convexity wedge (in bps).
+    pub forward_vs_arrears_policy_wedge_bps: S,
+    /// Credit-sensitive bank marginal funding premium over RFR (in bps).
+    pub bank_credit_sensitivity_add_on_bps: S,
+    /// Total credit-sensitive term rate minus RFR-in-arrears basis (in bps).
+    pub total_credit_sensitive_rfr_basis_bps: S,
+    /// All-in wholesale credit-sensitive term benchmark yield (in bps).
+    pub wholesale_term_benchmark_rate_bps: S,
+}
+
+/// Evaluates the Schrimpf & Sushko (2019) RFR vs. credit-sensitive term benchmark spread model.
+#[inline]
+pub fn evaluate_schrimpf_sushko_rfr_term_credit_sensitive_spread<S: Real>(
+    cfg: &SchrimpfSushkoRfrCreditBasisSpec<S>,
+) -> SchrimpfSushkoRfrCreditBasisReport<S> {
+    let r_rfr = cfg.overnight_rfr_rate.max_val(S::from_f64(0.0005));
+    let bank_cp = cfg
+        .bank_wholesale_funding_spread_bps
+        .max_val(S::from_f64(0.5));
+    let repo_scarcity = cfg
+        .treasury_collateral_scarcity_bps
+        .max_val(S::from_f64(0.1));
+    let pol_slope = cfg.expected_policy_rate_slope_bps;
+    let tau = cfg.benchmark_tenor_years.max_val(S::from_f64(0.02));
+
+    // Forward-looking term RFR vs backward-looking in-arrears policy expectation wedge
+    let fwd_arrears_wedge =
+        S::from_f64(0.5) * pol_slope * tau * (S::one() + S::from_f64(2.0) * r_rfr);
+    // Bank credit-sensitive add-on widens with tenor and collateral scarcity (which pushes SOFR down relative to unsecured CP)
+    let credit_addon =
+        bank_cp * (S::one() + S::from_f64(0.45) * tau) + S::from_f64(0.85) * repo_scarcity;
+    let total_basis = credit_addon + fwd_arrears_wedge;
+    let all_in_rate_bps = S::from_f64(10_000.0) * r_rfr + total_basis;
+
+    SchrimpfSushkoRfrCreditBasisReport {
+        forward_vs_arrears_policy_wedge_bps: fwd_arrears_wedge,
+        bank_credit_sensitivity_add_on_bps: credit_addon,
+        total_credit_sensitive_rfr_basis_bps: total_basis,
+        wholesale_term_benchmark_rate_bps: all_in_rate_bps,
+    }
+}
+
+#[cfg(test)]
+mod schrimpf_sushko_rfr_credit_spread_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn schrimpf_sushko_rfr_credit_spread_invariants_and_ad() {
+        let base = [0.045_f64, 28.0, 9.5, 35.0, 0.25];
+        let mk = |v: [f64; 5]| SchrimpfSushkoRfrCreditBasisSpec {
+            overnight_rfr_rate: v[0],
+            bank_wholesale_funding_spread_bps: v[1],
+            treasury_collateral_scarcity_bps: v[2],
+            expected_policy_rate_slope_bps: v[3],
+            benchmark_tenor_years: v[4],
+        };
+        let r0 = evaluate_schrimpf_sushko_rfr_term_credit_sensitive_spread(&mk(base));
+        assert!(r0.bank_credit_sensitivity_add_on_bps > 28.0);
+        assert!(r0.total_credit_sensitive_rfr_basis_bps > 0.0);
+        assert!(r0.wholesale_term_benchmark_rate_bps > 450.0);
+
+        // Higher Treasury collateral scarcity widens the credit-sensitive vs. secured SOFR basis
+        let mut hi_sc = base;
+        hi_sc[2] += 5.0;
+        let r_hi = evaluate_schrimpf_sushko_rfr_term_credit_sensitive_spread(&mk(hi_sc));
+        assert!(
+            r_hi.total_credit_sensitive_rfr_basis_bps > r0.total_credit_sensitive_rfr_basis_bps
+        );
+
+        let d_cfg = SchrimpfSushkoRfrCreditBasisSpec {
+            overnight_rfr_rate: Dual::<5>::variable(base[0], 0),
+            bank_wholesale_funding_spread_bps: Dual::<5>::variable(base[1], 1),
+            treasury_collateral_scarcity_bps: Dual::<5>::variable(base[2], 2),
+            expected_policy_rate_slope_bps: Dual::<5>::variable(base[3], 3),
+            benchmark_tenor_years: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_schrimpf_sushko_rfr_term_credit_sensitive_spread(&d_cfg)
+            .wholesale_term_benchmark_rate_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_schrimpf_sushko_rfr_term_credit_sensitive_spread(&mk(vp))
+                .wholesale_term_benchmark_rate_bps;
+            let fm = evaluate_schrimpf_sushko_rfr_term_credit_sensitive_spread(&mk(vm))
+                .wholesale_term_benchmark_rate_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

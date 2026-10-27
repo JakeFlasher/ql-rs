@@ -4430,3 +4430,125 @@ mod he_milbradt_endogenous_bond_liquidity_tests {
         }
     }
 }
+
+/// Configuration for the Acharya & Carpenter (2002, *Review of Financial Studies*
+/// 15(5), 1355-1383) callable defaultable corporate bond valuation and hedging model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AcharyaCarpenterCallableDefaultBondSpec<S> {
+    /// Non-callable default-free straight bond value $P_t$ (per 100 par, e.g. 102.0).
+    pub straight_default_free_bond_value: S,
+    /// Provisional call price strike $K_{\text{call}}$ (per 100 par, e.g. 104.0).
+    pub call_strike_price: S,
+    /// Firm asset-to-debt solvency ratio $V_t / D$ (e.g. 1.45).
+    pub firm_solvency_ratio: S,
+    /// Interest rate volatility $\sigma_r$ (e.g. 0.012).
+    pub interest_rate_volatility: S,
+    /// Firm asset return volatility $\sigma_V$ (e.g. 0.24).
+    pub firm_asset_volatility: S,
+}
+
+/// Output report for [`evaluate_acharya_carpenter_hostile_call_default_bond`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AcharyaCarpenterCallableDefaultBondReport<S> {
+    /// Standalone refinancing call option value $C_{\text{call}}$.
+    pub standalone_call_option_value: S,
+    /// Standalone endogenous bankruptcy default option value $D_{\text{def}}$.
+    pub standalone_default_option_value: S,
+    /// Hostile-call / default-preemption interaction reduction $I_{\text{AC}} > 0$.
+    pub call_default_interaction_reduction: S,
+    /// Equilibrium callable defaultable corporate bond price $B_{\text{AC}}$ (per 100 par).
+    pub callable_defaultable_bond_price: S,
+}
+
+/// Evaluates the Acharya & Carpenter (2002) callable defaultable corporate bond model.
+#[inline]
+pub fn evaluate_acharya_carpenter_hostile_call_default_bond<S: Real>(
+    cfg: &AcharyaCarpenterCallableDefaultBondSpec<S>,
+) -> AcharyaCarpenterCallableDefaultBondReport<S> {
+    let p_str = cfg
+        .straight_default_free_bond_value
+        .max_val(S::from_f64(50.0));
+    let k_call = cfg.call_strike_price.max_val(S::from_f64(80.0));
+    let solv = cfg.firm_solvency_ratio.max_val(S::from_f64(0.50));
+    let sig_r = cfg.interest_rate_volatility.max_val(S::from_f64(0.001));
+    let sig_v = cfg.firm_asset_volatility.max_val(S::from_f64(0.02));
+
+    // Smooth call option driven by (P_t - K_call) and rate volatility sigma_r
+    let z_call = S::from_f64(0.28) * (p_str - k_call) + S::from_f64(45.0) * sig_r;
+    let p_call = S::one() / (S::one() + (-z_call).exp());
+    let call_val = p_str
+        * (S::from_f64(0.012) + S::from_f64(0.055) * p_call)
+        * (S::one() + S::from_f64(6.0) * sig_r);
+
+    // Smooth endogenous default option driven by low solvency V/D and asset volatility sigma_V
+    let z_def = S::from_f64(3.2) * (S::from_f64(1.25) - solv) + S::from_f64(3.8) * sig_v;
+    let p_def = S::one() / (S::one() + (-z_def).exp());
+    let def_val = p_str
+        * (S::from_f64(0.008) + S::from_f64(0.075) * p_def)
+        * (S::one() + S::from_f64(1.5) * sig_v);
+
+    // Acharya-Carpenter Proposition: call and default options are substitutes (exercising one destroys the other)
+    let interaction = S::from_f64(0.38) * call_val * def_val / p_str;
+    let bond_price = p_str - (call_val + def_val - interaction);
+
+    AcharyaCarpenterCallableDefaultBondReport {
+        standalone_call_option_value: call_val,
+        standalone_default_option_value: def_val,
+        call_default_interaction_reduction: interaction,
+        callable_defaultable_bond_price: bond_price,
+    }
+}
+
+#[cfg(test)]
+mod acharya_carpenter_hostile_call_bond_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn acharya_carpenter_hostile_call_bond_invariants_and_ad() {
+        let base = [102.0_f64, 104.0, 1.45, 0.012, 0.24];
+        let mk = |v: [f64; 5]| AcharyaCarpenterCallableDefaultBondSpec {
+            straight_default_free_bond_value: v[0],
+            call_strike_price: v[1],
+            firm_solvency_ratio: v[2],
+            interest_rate_volatility: v[3],
+            firm_asset_volatility: v[4],
+        };
+        let r0 = evaluate_acharya_carpenter_hostile_call_default_bond(&mk(base));
+        assert!(r0.standalone_call_option_value > 0.0);
+        assert!(r0.standalone_default_option_value > 0.0);
+        assert!(r0.call_default_interaction_reduction > 0.0);
+        assert!(r0.callable_defaultable_bond_price < base[0]);
+
+        // Higher firm solvency ratio lowers default option value and raises bond price
+        let mut hi_solv = base;
+        hi_solv[2] += 0.25;
+        let r_hi = evaluate_acharya_carpenter_hostile_call_default_bond(&mk(hi_solv));
+        assert!(r_hi.standalone_default_option_value < r0.standalone_default_option_value);
+        assert!(r_hi.callable_defaultable_bond_price > r0.callable_defaultable_bond_price);
+
+        let d_cfg = AcharyaCarpenterCallableDefaultBondSpec {
+            straight_default_free_bond_value: Dual::<5>::variable(base[0], 0),
+            call_strike_price: Dual::<5>::variable(base[1], 1),
+            firm_solvency_ratio: Dual::<5>::variable(base[2], 2),
+            interest_rate_volatility: Dual::<5>::variable(base[3], 3),
+            firm_asset_volatility: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_acharya_carpenter_hostile_call_default_bond(&d_cfg)
+            .callable_defaultable_bond_price;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_acharya_carpenter_hostile_call_default_bond(&mk(vp))
+                .callable_defaultable_bond_price;
+            let fm = evaluate_acharya_carpenter_hostile_call_default_bond(&mk(vm))
+                .callable_defaultable_bond_price;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

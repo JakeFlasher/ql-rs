@@ -8285,3 +8285,119 @@ mod garlappi_song_capital_utilization_sdf_tests {
         }
     }
 }
+
+/// Configuration for the Kogan, Papanikolaou, Seru & Stoffman (2017, *Quarterly Journal
+/// of Economics* 132(2), 665-712) patent innovation value & creative-destruction SDF model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KoganPapanikolaouSeruStoffmanPatentSdfConfig<S> {
+    /// Own-firm patent economic value scaled by assets $\xi_{f,t} / K_{f,t}$ (e.g. 0.14).
+    pub own_patent_innovation_intensity: S,
+    /// Competitor / industry-rival patent innovation intensity $\Xi_{-f,t}$ (e.g. 0.19).
+    pub rival_patent_creative_destruction: S,
+    /// Creative-destruction profit erosion sensitivity $\theta_{\text{CD}} > 0$ (e.g. 0.58).
+    pub creative_destruction_erosion_theta: S,
+    /// Aggregate technological innovation volatility $\sigma_\Xi$ (e.g. 0.12).
+    pub aggregate_innovation_volatility: S,
+    /// Displacement risk price $\gamma_{\text{disp}} > 0$ (e.g. 2.8).
+    pub displacement_sdf_risk_price: S,
+}
+
+/// Output report for [`evaluate_kogan_papanikolaou_seru_stoffman_patent_innovation_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KoganPapanikolaouSeruStoffmanPatentSdfReport<S> {
+    /// Expected firm real output growth boost from own minus rival innovation (in bps/yr).
+    pub net_creative_destruction_growth_bps: S,
+    /// Creative-destruction displacement beta $\beta_{\text{CD}}$.
+    pub creative_destruction_sdf_beta: S,
+    /// Innovation-adjusted expected equity risk premium (in bps/yr).
+    pub patent_innovation_equity_premium_bps: S,
+    /// Implied Tobin's $Q$ valuation ratio from patent monopoly rents.
+    pub patent_monopoly_tobin_q: S,
+}
+
+/// Evaluates the Kogan, Papanikolaou, Seru & Stoffman (2017) patent innovation & creative destruction SDF.
+#[inline]
+pub fn evaluate_kogan_papanikolaou_seru_stoffman_patent_innovation_sdf<S: Real>(
+    cfg: &KoganPapanikolaouSeruStoffmanPatentSdfConfig<S>,
+) -> KoganPapanikolaouSeruStoffmanPatentSdfReport<S> {
+    let xi_own = cfg
+        .own_patent_innovation_intensity
+        .max_val(S::from_f64(0.005));
+    let xi_riv = cfg
+        .rival_patent_creative_destruction
+        .max_val(S::from_f64(0.005));
+    let theta_cd = cfg
+        .creative_destruction_erosion_theta
+        .max_val(S::from_f64(0.05));
+    let sig_xi = cfg
+        .aggregate_innovation_volatility
+        .max_val(S::from_f64(0.01));
+    let gam_d = cfg.displacement_sdf_risk_price.max_val(S::from_f64(0.1));
+
+    // Own patents boost firm growth; rival patents displace incumbent market share
+    let net_growth_bps = S::from_f64(10_000.0) * (S::from_f64(0.62) * xi_own - theta_cd * xi_riv);
+    // Displacement risk loading: firms exposed to rival creative destruction have negative beta to aggregate innovation
+    let cd_beta = S::from_f64(0.85) * xi_own - S::from_f64(1.35) * theta_cd * xi_riv;
+    let erp_bps = S::from_f64(10_000.0)
+        * (S::from_f64(0.048) + gam_d * sig_xi * (S::from_f64(0.45) - S::from_f64(0.5) * cd_beta));
+    let tobin_q = S::one() + S::from_f64(2.4) * xi_own / (S::one() + theta_cd * xi_riv);
+
+    KoganPapanikolaouSeruStoffmanPatentSdfReport {
+        net_creative_destruction_growth_bps: net_growth_bps,
+        creative_destruction_sdf_beta: cd_beta,
+        patent_innovation_equity_premium_bps: erp_bps,
+        patent_monopoly_tobin_q: tobin_q,
+    }
+}
+
+#[cfg(test)]
+mod kogan_papanikolaou_seru_stoffman_patent_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kogan_papanikolaou_seru_stoffman_patent_sdf_invariants_and_ad() {
+        let base = [0.14_f64, 0.19, 0.58, 0.12, 2.8];
+        let mk = |v: [f64; 5]| KoganPapanikolaouSeruStoffmanPatentSdfConfig {
+            own_patent_innovation_intensity: v[0],
+            rival_patent_creative_destruction: v[1],
+            creative_destruction_erosion_theta: v[2],
+            aggregate_innovation_volatility: v[3],
+            displacement_sdf_risk_price: v[4],
+        };
+        let r0 = evaluate_kogan_papanikolaou_seru_stoffman_patent_innovation_sdf(&mk(base));
+        assert!(r0.patent_monopoly_tobin_q > 1.0);
+        assert!(r0.patent_innovation_equity_premium_bps > 0.0);
+
+        // Higher rival patent creative destruction reduces net firm growth and Tobin's Q
+        let mut hi_riv = base;
+        hi_riv[1] += 0.08;
+        let r_riv = evaluate_kogan_papanikolaou_seru_stoffman_patent_innovation_sdf(&mk(hi_riv));
+        assert!(r_riv.net_creative_destruction_growth_bps < r0.net_creative_destruction_growth_bps);
+        assert!(r_riv.patent_monopoly_tobin_q < r0.patent_monopoly_tobin_q);
+
+        let d_cfg = KoganPapanikolaouSeruStoffmanPatentSdfConfig {
+            own_patent_innovation_intensity: Dual::<5>::variable(base[0], 0),
+            rival_patent_creative_destruction: Dual::<5>::variable(base[1], 1),
+            creative_destruction_erosion_theta: Dual::<5>::variable(base[2], 2),
+            aggregate_innovation_volatility: Dual::<5>::variable(base[3], 3),
+            displacement_sdf_risk_price: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_kogan_papanikolaou_seru_stoffman_patent_innovation_sdf(&d_cfg)
+            .patent_innovation_equity_premium_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_kogan_papanikolaou_seru_stoffman_patent_innovation_sdf(&mk(vp))
+                .patent_innovation_equity_premium_bps;
+            let fm = evaluate_kogan_papanikolaou_seru_stoffman_patent_innovation_sdf(&mk(vm))
+                .patent_innovation_equity_premium_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

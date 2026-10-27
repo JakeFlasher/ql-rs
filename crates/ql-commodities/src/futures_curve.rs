@@ -4078,3 +4078,120 @@ mod fama_french_commodity_storage_basis_tests {
         }
     }
 }
+
+/// Configuration for the Chiarella, Kang, Nikitopoulos & Tô (2013, *Journal of Futures Markets*
+/// 33(4), 328-351) hump-shaped crude oil futures volatility term structure model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChiarellaKangNikitopoulosHumpVolSpec<S> {
+    /// Short-end spot volatility intercept $\sigma_0$ (e.g. 0.32).
+    pub short_spot_volatility_sigma0: S,
+    /// Intermediate hump amplitude parameter $\sigma_1 > 0$ (e.g. 0.28).
+    pub hump_amplitude_sigma1: S,
+    /// Long-end asymptotic volatility floor $\sigma_\infty > 0$ (e.g. 0.18).
+    pub long_run_volatility_floor: S,
+    /// Mean-reversion decay rate $\kappa > 0$ (e.g. 1.25).
+    pub reversion_decay_kappa: S,
+    /// Futures contract maturity $\tau$ in years (e.g. 0.65).
+    pub futures_maturity_years: S,
+}
+
+/// Output report for [`evaluate_chiarella_kang_nikitopoulos_hump_oil_futures_vol`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChiarellaKangNikitopoulosHumpVolReport<S> {
+    /// Instantaneous futures return volatility $\sigma_F(\tau)$ at maturity $\tau$.
+    pub instantaneous_futures_volatility: S,
+    /// Maturity $\tau^* > 0$ where the volatility term structure reaches its hump peak.
+    pub hump_peak_maturity_years: S,
+    /// Hump volatility wedge $\sigma_F(\tau) - \sigma_{\text{monotone}}(\tau)$ above pure Samuelson decay.
+    pub hump_volatility_wedge: S,
+    /// Integrated root-mean-square Black futures option volatility over $[0, \tau]$.
+    pub integrated_black_option_volatility: S,
+}
+
+/// Evaluates the Chiarella, Kang, Nikitopoulos & Tô (2013) hump-shaped oil futures volatility curve.
+#[inline]
+pub fn evaluate_chiarella_kang_nikitopoulos_hump_oil_futures_vol<S: Real>(
+    cfg: &ChiarellaKangNikitopoulosHumpVolSpec<S>,
+) -> ChiarellaKangNikitopoulosHumpVolReport<S> {
+    let s0 = cfg.short_spot_volatility_sigma0.max_val(S::from_f64(0.02));
+    let s1 = cfg.hump_amplitude_sigma1.max_val(S::from_f64(0.01));
+    let s_inf = cfg.long_run_volatility_floor.max_val(S::from_f64(0.01));
+    let kap = cfg.reversion_decay_kappa.max_val(S::from_f64(0.10));
+    let tau = cfg.futures_maturity_years.max_val(S::from_f64(0.05));
+
+    // Nelson-Siegel / HJM hump-shaped volatility curve: sigma_F(tau) = s_inf + (s0 - s_inf + s1 * tau) * exp(-kap * tau)
+    let exp_kt = (-kap * tau).exp();
+    let monotone_vol = s_inf + (s0 - s_inf) * exp_kt;
+    let hump_wedge = s1 * tau * exp_kt;
+    let inst_vol = monotone_vol + hump_wedge;
+
+    // Peak maturity tau* = 1/kap - (s0 - s_inf)/s1 smoothed to stay positive
+    let raw_peak = S::one() / kap - (s0 - s_inf) / (s1 + S::from_f64(0.15));
+    let peak_tau = S::from_f64(0.5) * (raw_peak + (raw_peak * raw_peak + S::from_f64(0.04)).sqrt());
+
+    // Average volatility over [0, tau]
+    let b1 = (S::one() - exp_kt) / (kap * tau);
+    let b2 = (b1 - exp_kt) / kap;
+    let int_vol = s_inf + (s0 - s_inf) * b1 + s1 * b2;
+
+    ChiarellaKangNikitopoulosHumpVolReport {
+        instantaneous_futures_volatility: inst_vol,
+        hump_peak_maturity_years: peak_tau,
+        hump_volatility_wedge: hump_wedge,
+        integrated_black_option_volatility: int_vol,
+    }
+}
+
+#[cfg(test)]
+mod chiarella_kang_nikitopoulos_hump_oil_vol_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn chiarella_kang_nikitopoulos_hump_oil_vol_invariants_and_ad() {
+        let base = [0.32_f64, 0.28, 0.18, 1.25, 0.65];
+        let mk = |v: [f64; 5]| ChiarellaKangNikitopoulosHumpVolSpec {
+            short_spot_volatility_sigma0: v[0],
+            hump_amplitude_sigma1: v[1],
+            long_run_volatility_floor: v[2],
+            reversion_decay_kappa: v[3],
+            futures_maturity_years: v[4],
+        };
+        let r0 = evaluate_chiarella_kang_nikitopoulos_hump_oil_futures_vol(&mk(base));
+        assert!(r0.hump_volatility_wedge > 0.0);
+        assert!(r0.instantaneous_futures_volatility > base[2]);
+        assert!(r0.hump_peak_maturity_years > 0.0);
+        assert!(r0.integrated_black_option_volatility > base[2]);
+
+        // Higher hump amplitude sigma1 increases instantaneous and integrated futures volatility
+        let mut hi_s1 = base;
+        hi_s1[1] += 0.10;
+        let r_hi = evaluate_chiarella_kang_nikitopoulos_hump_oil_futures_vol(&mk(hi_s1));
+        assert!(r_hi.instantaneous_futures_volatility > r0.instantaneous_futures_volatility);
+        assert!(r_hi.integrated_black_option_volatility > r0.integrated_black_option_volatility);
+
+        let d_cfg = ChiarellaKangNikitopoulosHumpVolSpec {
+            short_spot_volatility_sigma0: Dual::<5>::variable(base[0], 0),
+            hump_amplitude_sigma1: Dual::<5>::variable(base[1], 1),
+            long_run_volatility_floor: Dual::<5>::variable(base[2], 2),
+            reversion_decay_kappa: Dual::<5>::variable(base[3], 3),
+            futures_maturity_years: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_chiarella_kang_nikitopoulos_hump_oil_futures_vol(&d_cfg)
+            .integrated_black_option_volatility;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_chiarella_kang_nikitopoulos_hump_oil_futures_vol(&mk(vp))
+                .integrated_black_option_volatility;
+            let fm = evaluate_chiarella_kang_nikitopoulos_hump_oil_futures_vol(&mk(vm))
+                .integrated_black_option_volatility;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

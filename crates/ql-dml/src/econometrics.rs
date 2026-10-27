@@ -8126,3 +8126,140 @@ mod boudt_croux_laurent_outlyingness_cov_tests {
         }
     }
 }
+
+/// Configuration for the Mancini & Renò (2011, *Journal of Econometrics* 160(1), 77-92)
+/// threshold-filtered jump-diffusion local volatility and nonlinear drift estimator.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ManciniRenoThresholdJumpDriftSpec<S> {
+    /// Short-rate state level $x_t$ (e.g. 0.068 for 6.8%).
+    pub state_rate_level_x: S,
+    /// Long-run stationary rate mean $\bar{x}$ (e.g. 0.042 for 4.2%).
+    pub stationary_mean_level: S,
+    /// Unfiltered raw quadratic variation $\text{QV}_{\text{raw}}$ (e.g. 0.00028).
+    pub raw_quadratic_variation: S,
+    /// Extreme rate increment squared $(\Delta X_i)^2$ (e.g. 0.00011).
+    pub extreme_increment_squared: S,
+    /// Jump truncation threshold $r_h(\Delta t) = c_\theta \Delta t^{0.49}$ (e.g. 0.000075).
+    pub jump_truncation_threshold: S,
+}
+
+/// Output report for [`evaluate_mancini_reno_threshold_jump_drift`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ManciniRenoThresholdJumpDriftReport<S> {
+    /// Smooth threshold survival weight $\psi_{\text{trunc}} \in (0, 1)$ on the extreme increment.
+    pub smooth_threshold_survival_weight: S,
+    /// Threshold-filtered local diffusion variance $\hat{\sigma}^2(x_t)$.
+    pub threshold_local_diffusion_variance: S,
+    /// Detected jump variation component $\hat{J}_t = \text{QV}_{\text{raw}} - \hat{\sigma}^2(x_t)$.
+    pub detected_jump_variation: S,
+    /// Nonlinear cubic mean-reversion drift pull $\hat{\mu}(x_t)$ (in bps/yr).
+    pub nonlinear_mean_reversion_drift_bps: S,
+}
+
+/// Evaluates the Mancini & Renò (2011) threshold-filtered local volatility & nonlinear drift estimator.
+#[inline]
+pub fn evaluate_mancini_reno_threshold_jump_drift<S: Real>(
+    cfg: &ManciniRenoThresholdJumpDriftSpec<S>,
+) -> ManciniRenoThresholdJumpDriftReport<S> {
+    let x = cfg.state_rate_level_x;
+    let x_bar = cfg.stationary_mean_level;
+    let qv_raw = cfg.raw_quadratic_variation.max_val(S::from_f64(1e-6));
+    let dx2 = cfg.extreme_increment_squared.max_val(S::from_f64(1e-7));
+    let r_h = cfg.jump_truncation_threshold.max_val(S::from_f64(1e-7));
+
+    // Smooth threshold attenuation of jumps exceeding r_h(dt) and level-dependent local diffusion variance
+    let dev = x - x_bar;
+    let ratio = dx2 / r_h;
+    let w_surv = S::one() / (S::one() + ratio * ratio);
+    let jump_var = (S::one() - w_surv) * dx2;
+    let diff_var = ((qv_raw - jump_var).max_val(S::from_f64(1e-6)))
+        * (S::one() + S::from_f64(0.5) * dev * dev + S::from_f64(0.25) * x);
+
+    // Nonlinear high-rate mean reversion drift (Ait-Sahalia / Mancini-Reno cubic pullback)
+    let drift_bps = S::from_f64(10_000.0)
+        * (-(S::from_f64(0.35) + S::from_f64(18.0) * diff_var) * dev
+            - S::from_f64(42.0) * dev * dev * dev);
+
+    ManciniRenoThresholdJumpDriftReport {
+        smooth_threshold_survival_weight: w_surv,
+        threshold_local_diffusion_variance: diff_var,
+        detected_jump_variation: jump_var,
+        nonlinear_mean_reversion_drift_bps: drift_bps,
+    }
+}
+
+#[cfg(test)]
+mod mancini_reno_threshold_jump_drift_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn mancini_reno_threshold_jump_drift_invariants_and_ad() {
+        let base = [0.068_f64, 0.042, 0.00028, 0.00011, 0.000075];
+        let mk = |v: [f64; 5]| ManciniRenoThresholdJumpDriftSpec {
+            state_rate_level_x: v[0],
+            stationary_mean_level: v[1],
+            raw_quadratic_variation: v[2],
+            extreme_increment_squared: v[3],
+            jump_truncation_threshold: v[4],
+        };
+        let r0 = evaluate_mancini_reno_threshold_jump_drift(&mk(base));
+        assert!(
+            r0.smooth_threshold_survival_weight > 0.0 && r0.smooth_threshold_survival_weight < 0.5
+        );
+        assert!(
+            r0.threshold_local_diffusion_variance > 0.0
+                && r0.threshold_local_diffusion_variance < base[2]
+        );
+        assert!(r0.detected_jump_variation > 0.0);
+        assert!(r0.nonlinear_mean_reversion_drift_bps < 0.0);
+
+        // Tighter jump truncation threshold increases detected jump variation
+        let mut lo_th = base;
+        lo_th[4] = 0.000045;
+        let r_lo = evaluate_mancini_reno_threshold_jump_drift(&mk(lo_th));
+        assert!(r_lo.detected_jump_variation > r0.detected_jump_variation);
+
+        let d_cfg = ManciniRenoThresholdJumpDriftSpec {
+            state_rate_level_x: Dual::<5>::variable(base[0], 0),
+            stationary_mean_level: Dual::<5>::variable(base[1], 1),
+            raw_quadratic_variation: Dual::<5>::variable(base[2], 2),
+            extreme_increment_squared: Dual::<5>::variable(base[3], 3),
+            jump_truncation_threshold: Dual::<5>::variable(base[4], 4),
+        };
+        let y =
+            evaluate_mancini_reno_threshold_jump_drift(&d_cfg).threshold_local_diffusion_variance;
+        let h = 1e-7;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_mancini_reno_threshold_jump_drift(&mk(vp))
+                .threshold_local_diffusion_variance;
+            let fm = evaluate_mancini_reno_threshold_jump_drift(&mk(vm))
+                .threshold_local_diffusion_variance;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-8);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+        let y_drift =
+            evaluate_mancini_reno_threshold_jump_drift(&d_cfg).nonlinear_mean_reversion_drift_bps;
+        // Use a smaller step for the bps-scaled drift: the central difference
+        // otherwise loses precision in the large (roughly 3,000--5,000) slopes.
+        let h_drift = 5e-8;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h_drift;
+            vm[j] -= h_drift;
+            let fp = evaluate_mancini_reno_threshold_jump_drift(&mk(vp))
+                .nonlinear_mean_reversion_drift_bps;
+            let fm = evaluate_mancini_reno_threshold_jump_drift(&mk(vm))
+                .nonlinear_mean_reversion_drift_bps;
+            let fd = (fp - fm) / (2.0 * h_drift);
+            assert!(y_drift.d[j].abs() > 1e-5);
+            assert!((y_drift.d[j] - fd).abs() < 1e-3);
+        }
+    }
+}

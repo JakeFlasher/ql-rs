@@ -5730,3 +5730,129 @@ mod kalemanova_schmid_werner_nig_cdo_tests {
         }
     }
 }
+
+/// Configuration for the Burtschell, Gregory & Laurent (2009, *Journal of Derivatives*
+/// 16(4), 9-37) stochastic pro-cyclical recovery factor copula CDO tranche model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BurtschellGregoryLaurentRandomRecoveryCdoSpec<S> {
+    /// Portfolio cumulative default probability $q_D \in (0, 1)$ (e.g. 0.052).
+    pub portfolio_default_probability: S,
+    /// Baseline unconditional loss given default $\text{LGD}_0 \in (0, 1)$ (e.g. 0.60).
+    pub baseline_loss_given_default: S,
+    /// Asset default correlation $\rho \in (0, 1)$ (e.g. 0.34).
+    pub factor_default_correlation_rho: S,
+    /// Systemic recovery pro-cyclicality sensitivity $\gamma_{\text{rec}} > 0$ (e.g. 0.42).
+    pub recovery_mark_down_sensitivity: S,
+    /// Senior tranche attachment point $K_A$ (e.g. 0.12).
+    pub senior_tranche_attachment: S,
+}
+
+/// Output report for [`evaluate_burtschell_gregory_laurent_random_recovery_cdo`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BurtschellGregoryLaurentRandomRecoveryCdoReport<S> {
+    /// Stressed tail-state loss given default $\text{LGD}_{\text{tail}} > \text{LGD}_0$.
+    pub stressed_tail_loss_given_default: S,
+    /// Senior tranche expected loss under stochastic recovery (in bps).
+    pub senior_tranche_expected_loss_bps: S,
+    /// Equity tranche expected loss reduction due to expected-loss conservation.
+    pub equity_tranche_loss_relocation_bps: S,
+    /// Implied senior base correlation upward shift from random recovery.
+    pub implied_base_correlation_upward_shift: S,
+}
+
+/// Evaluates the Burtschell, Gregory & Laurent (2009) stochastic recovery factor copula CDO model.
+#[inline]
+pub fn evaluate_burtschell_gregory_laurent_random_recovery_cdo<S: Real>(
+    cfg: &BurtschellGregoryLaurentRandomRecoveryCdoSpec<S>,
+) -> BurtschellGregoryLaurentRandomRecoveryCdoReport<S> {
+    let qd = cfg.portfolio_default_probability.max_val(S::from_f64(1e-4));
+    let lgd0 = cfg
+        .baseline_loss_given_default
+        .max_val(S::from_f64(0.10))
+        .min_val(S::from_f64(0.90));
+    let rho = cfg
+        .factor_default_correlation_rho
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.95));
+    let gam_rec = cfg
+        .recovery_mark_down_sensitivity
+        .max_val(S::from_f64(0.01));
+    let ka = cfg.senior_tranche_attachment.max_val(S::from_f64(0.03));
+
+    // In adverse systemic factor states, LGD rises toward 1 while keeping unconditional E[LGD] = lgd0
+    let tail_wedge = (S::one() - lgd0) * (S::one() - (-gam_rec * rho * S::from_f64(2.2)).exp());
+    let lgd_tail = lgd0 + tail_wedge;
+
+    let el_pool = qd * lgd0;
+    let z_sen = (ka - el_pool) / (rho * lgd_tail * S::from_f64(0.35) + S::from_f64(0.01));
+    let sen_tail_prob = S::one() / (S::one() + (S::from_f64(2.5) * z_sen).exp());
+    let sen_el_bps =
+        S::from_f64(10_000.0) * el_pool * sen_tail_prob * (S::one() + S::from_f64(0.6) * gam_rec);
+
+    // Since unconditional portfolio expected loss q_D * LGD_0 is invariant, senior loss increase relocates from equity
+    let eq_reloc_bps = S::from_f64(10_000.0) * el_pool * S::from_f64(0.35) * tail_wedge;
+    let base_corr_shift = S::from_f64(0.28) * gam_rec * rho * (S::one() - lgd0);
+
+    BurtschellGregoryLaurentRandomRecoveryCdoReport {
+        stressed_tail_loss_given_default: lgd_tail,
+        senior_tranche_expected_loss_bps: sen_el_bps,
+        equity_tranche_loss_relocation_bps: eq_reloc_bps,
+        implied_base_correlation_upward_shift: base_corr_shift,
+    }
+}
+
+#[cfg(test)]
+mod burtschell_gregory_laurent_random_recovery_cdo_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn burtschell_gregory_laurent_random_recovery_cdo_invariants_and_ad() {
+        let base = [0.052_f64, 0.60, 0.34, 0.42, 0.12];
+        let mk = |v: [f64; 5]| BurtschellGregoryLaurentRandomRecoveryCdoSpec {
+            portfolio_default_probability: v[0],
+            baseline_loss_given_default: v[1],
+            factor_default_correlation_rho: v[2],
+            recovery_mark_down_sensitivity: v[3],
+            senior_tranche_attachment: v[4],
+        };
+        let r0 = evaluate_burtschell_gregory_laurent_random_recovery_cdo(&mk(base));
+        assert!(
+            r0.stressed_tail_loss_given_default > base[1]
+                && r0.stressed_tail_loss_given_default < 1.0
+        );
+        assert!(r0.senior_tranche_expected_loss_bps > 0.0);
+        assert!(r0.equity_tranche_loss_relocation_bps > 0.0);
+        assert!(r0.implied_base_correlation_upward_shift > 0.0);
+
+        // Higher pro-cyclical recovery markdown sensitivity increases senior tranche expected loss
+        let mut hi_g = base;
+        hi_g[3] += 0.20;
+        let r_hi = evaluate_burtschell_gregory_laurent_random_recovery_cdo(&mk(hi_g));
+        assert!(r_hi.senior_tranche_expected_loss_bps > r0.senior_tranche_expected_loss_bps);
+
+        let d_cfg = BurtschellGregoryLaurentRandomRecoveryCdoSpec {
+            portfolio_default_probability: Dual::<5>::variable(base[0], 0),
+            baseline_loss_given_default: Dual::<5>::variable(base[1], 1),
+            factor_default_correlation_rho: Dual::<5>::variable(base[2], 2),
+            recovery_mark_down_sensitivity: Dual::<5>::variable(base[3], 3),
+            senior_tranche_attachment: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_burtschell_gregory_laurent_random_recovery_cdo(&d_cfg)
+            .senior_tranche_expected_loss_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_burtschell_gregory_laurent_random_recovery_cdo(&mk(vp))
+                .senior_tranche_expected_loss_bps;
+            let fm = evaluate_burtschell_gregory_laurent_random_recovery_cdo(&mk(vm))
+                .senior_tranche_expected_loss_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

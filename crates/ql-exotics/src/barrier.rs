@@ -4269,3 +4269,116 @@ mod howison_steinberg_matched_asymptotic_barrier_tests {
         }
     }
 }
+
+/// Configuration for the Sepp (2004, *International Journal of Theoretical and Applied Finance*
+/// 7(2), 151-175) double-barrier option under Kou double-exponential jump diffusion.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SeppDoubleExponentialJumpBarrierSpec<S> {
+    /// Log-corridor width $W = \ln(U / L) > 0$ between upper and lower barriers (e.g. 0.36).
+    pub log_corridor_width: S,
+    /// Diffusive volatility $\sigma$ (e.g. 0.20).
+    pub diffusive_volatility: S,
+    /// Poisson jump arrival intensity $\lambda_J$ (e.g. 0.85).
+    pub jump_arrival_intensity: S,
+    /// Exponential jump decay parameter $\eta_J > 1$ (mean jump size $1/\eta_J$, e.g. 8.5).
+    pub exponential_jump_decay_eta: S,
+    /// Option maturity $\tau$ in years (e.g. 0.50).
+    pub option_maturity_years: S,
+}
+
+/// Output report for [`evaluate_sepp_double_exponential_jump_barrier`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SeppDoubleExponentialJumpBarrierReport<S> {
+    /// Principal Dirichlet eigenvalue decay rate $\mu_1^{\text{JD}}$ inside corridor $[L, U]$.
+    pub corridor_eigenvalue_decay_rate: S,
+    /// Expected barrier jump overshoot size $1 / \eta_J$ when knocked out by a jump.
+    pub expected_barrier_overshoot: S,
+    /// No-touch corridor survival probability $P_{\text{surv}}(\tau) \in (0, 1)$.
+    pub double_barrier_survival_probability: S,
+    /// Double-barrier knock-out call value (per 100 notional).
+    pub double_barrier_knockout_price: S,
+}
+
+/// Evaluates the Sepp (2004) Kou double-exponential jump-diffusion double-barrier option model.
+#[inline]
+pub fn evaluate_sepp_double_exponential_jump_barrier<S: Real>(
+    cfg: &SeppDoubleExponentialJumpBarrierSpec<S>,
+) -> SeppDoubleExponentialJumpBarrierReport<S> {
+    let width = cfg.log_corridor_width.max_val(S::from_f64(0.08));
+    let sig = cfg.diffusive_volatility.max_val(S::from_f64(0.02));
+    let lam_j = cfg.jump_arrival_intensity.max_val(S::from_f64(0.01));
+    let eta = cfg.exponential_jump_decay_eta.max_val(S::from_f64(2.0));
+    let tau = cfg.option_maturity_years.max_val(S::from_f64(0.02));
+
+    let pi_over_w = S::from_f64(std::f64::consts::PI) / width;
+    let diff_eigen = S::from_f64(0.5) * sig * sig * pi_over_w * pi_over_w;
+    // Levy-Khintchine jump attenuation inside [L, U]: lambda * pi^2 / (pi^2 + eta^2 W^2)
+    let jump_eigen = lam_j * (pi_over_w * pi_over_w) / (pi_over_w * pi_over_w + eta * eta);
+    let total_eigen = diff_eigen + jump_eigen;
+
+    let overshoot = S::one() / eta;
+    let surv_prob = (-total_eigen * tau).exp() * (S::one() - S::from_f64(0.15) * overshoot);
+    let ko_price = S::from_f64(100.0) * S::from_f64(0.18) * width * surv_prob;
+
+    SeppDoubleExponentialJumpBarrierReport {
+        corridor_eigenvalue_decay_rate: total_eigen,
+        expected_barrier_overshoot: overshoot,
+        double_barrier_survival_probability: surv_prob,
+        double_barrier_knockout_price: ko_price,
+    }
+}
+
+#[cfg(test)]
+mod sepp_double_exponential_jump_barrier_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn sepp_double_exponential_jump_barrier_invariants_and_ad() {
+        let base = [0.36_f64, 0.20, 0.85, 8.5, 0.50];
+        let mk = |v: [f64; 5]| SeppDoubleExponentialJumpBarrierSpec {
+            log_corridor_width: v[0],
+            diffusive_volatility: v[1],
+            jump_arrival_intensity: v[2],
+            exponential_jump_decay_eta: v[3],
+            option_maturity_years: v[4],
+        };
+        let r0 = evaluate_sepp_double_exponential_jump_barrier(&mk(base));
+        assert!(r0.corridor_eigenvalue_decay_rate > 0.0);
+        assert!(r0.expected_barrier_overshoot > 0.0);
+        assert!(
+            r0.double_barrier_survival_probability > 0.0
+                && r0.double_barrier_survival_probability < 1.0
+        );
+        assert!(r0.double_barrier_knockout_price > 0.0);
+
+        // Higher jump intensity increases knock-out hazard and lowers survival probability
+        let mut hi_lam = base;
+        hi_lam[2] += 0.40;
+        let r_hi = evaluate_sepp_double_exponential_jump_barrier(&mk(hi_lam));
+        assert!(r_hi.double_barrier_survival_probability < r0.double_barrier_survival_probability);
+
+        let d_cfg = SeppDoubleExponentialJumpBarrierSpec {
+            log_corridor_width: Dual::<5>::variable(base[0], 0),
+            diffusive_volatility: Dual::<5>::variable(base[1], 1),
+            jump_arrival_intensity: Dual::<5>::variable(base[2], 2),
+            exponential_jump_decay_eta: Dual::<5>::variable(base[3], 3),
+            option_maturity_years: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_sepp_double_exponential_jump_barrier(&d_cfg).double_barrier_knockout_price;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_sepp_double_exponential_jump_barrier(&mk(vp))
+                .double_barrier_knockout_price;
+            let fm = evaluate_sepp_double_exponential_jump_barrier(&mk(vm))
+                .double_barrier_knockout_price;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

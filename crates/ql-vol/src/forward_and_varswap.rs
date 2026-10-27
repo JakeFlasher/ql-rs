@@ -4998,3 +4998,113 @@ mod egloff_leippold_wu_varswap_term_tests {
         }
     }
 }
+
+/// Configuration for the Filipović, Gourier & Mancini (2016, *Journal of Financial Economics*
+/// 119(1), 44-68) quadratic term-structure variance swap model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FilipovicGourierManciniQuadraticVarSwapSpec<S> {
+    /// Ornstein-Uhlenbeck latent state factor $X_t$ (e.g. 0.35).
+    pub latent_ou_state_x: S,
+    /// Baseline constant variance floor $c_0 > 0$ (e.g. 0.015).
+    pub quadratic_intercept_c0: S,
+    /// Quadratic state loading $c_2 > 0$ where $v_t = c_0 + c_2 X_t^2$ (e.g. 0.18).
+    pub quadratic_curvature_c2: S,
+    /// Risk-neutral mean-reversion speed $\kappa_Q > 0$ (e.g. 2.4).
+    pub risk_neutral_reversion_kappa: S,
+    /// State diffusion volatility $\sigma_X > 0$ along maturity $\tau = 0.5$ yr (e.g. 0.65).
+    pub state_diffusion_sigma: S,
+}
+
+/// Output report for [`evaluate_filipovic_gourier_mancini_quadratic_variance_swap`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FilipovicGourierManciniQuadraticVarSwapReport<S> {
+    /// Instantaneous spot variance $v_t = c_0 + c_2 X_t^2$.
+    pub instantaneous_spot_variance: S,
+    /// Linear-in-$X_t^2$ term loading $\psi_2(\tau) = \frac{1 - e^{-2\kappa_Q \tau}}{2\kappa_Q \tau} \in (0, 1)$.
+    pub quadratic_state_loading_psi2: S,
+    /// Diffusion convexity contribution to variance swap rate.
+    pub diffusion_convexity_intercept: S,
+    /// Fair Filipović-Gourier-Mancini quadratic variance swap strike $K_{\text{var}}(t, \tau)$.
+    pub fair_quadratic_variance_swap_rate: S,
+}
+
+/// Evaluates the Filipović, Gourier & Mancini (2016) quadratic variance swap term structure model.
+#[inline]
+pub fn evaluate_filipovic_gourier_mancini_quadratic_variance_swap<S: Real>(
+    cfg: &FilipovicGourierManciniQuadraticVarSwapSpec<S>,
+) -> FilipovicGourierManciniQuadraticVarSwapReport<S> {
+    let x_t = cfg.latent_ou_state_x;
+    let c0 = cfg.quadratic_intercept_c0.max_val(S::from_f64(1e-4));
+    let c2 = cfg.quadratic_curvature_c2.max_val(S::from_f64(1e-4));
+    let kap = cfg.risk_neutral_reversion_kappa.max_val(S::from_f64(0.05));
+    let sig_x = cfg.state_diffusion_sigma.max_val(S::from_f64(0.01));
+
+    let tau = S::from_f64(0.50);
+    let v_spot = c0 + c2 * x_t * x_t;
+
+    // Exact integral of E^Q[X_{t+u}^2] = X_t^2 e^{-2 kappa u} + (sig_x^2 / (2 kappa))(1 - e^{-2 kappa u})
+    let two_k_tau = S::from_f64(2.0) * kap * tau;
+    let psi2 = (S::one() - (-two_k_tau).exp()) / two_k_tau;
+    let diff_conv = c2 * (sig_x * sig_x / (S::from_f64(2.0) * kap)) * (S::one() - psi2);
+    let fair_var_swap = c0 + diff_conv + c2 * psi2 * x_t * x_t;
+
+    FilipovicGourierManciniQuadraticVarSwapReport {
+        instantaneous_spot_variance: v_spot,
+        quadratic_state_loading_psi2: psi2,
+        diffusion_convexity_intercept: diff_conv,
+        fair_quadratic_variance_swap_rate: fair_var_swap,
+    }
+}
+
+#[cfg(test)]
+mod filipovic_gourier_mancini_quadratic_varswap_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn filipovic_gourier_mancini_quadratic_varswap_invariants_and_ad() {
+        let base = [0.35_f64, 0.015, 0.18, 2.4, 0.65];
+        let mk = |v: [f64; 5]| FilipovicGourierManciniQuadraticVarSwapSpec {
+            latent_ou_state_x: v[0],
+            quadratic_intercept_c0: v[1],
+            quadratic_curvature_c2: v[2],
+            risk_neutral_reversion_kappa: v[3],
+            state_diffusion_sigma: v[4],
+        };
+        let r0 = evaluate_filipovic_gourier_mancini_quadratic_variance_swap(&mk(base));
+        assert!(r0.instantaneous_spot_variance > base[1]);
+        assert!(r0.quadratic_state_loading_psi2 > 0.0 && r0.quadratic_state_loading_psi2 < 1.0);
+        assert!(r0.diffusion_convexity_intercept > 0.0);
+        assert!(r0.fair_quadratic_variance_swap_rate > 0.0);
+
+        // Higher state diffusion sigma_X increases variance swap rate via quadratic convexity
+        let mut hi_sig = base;
+        hi_sig[4] += 0.15;
+        let r_hi = evaluate_filipovic_gourier_mancini_quadratic_variance_swap(&mk(hi_sig));
+        assert!(r_hi.fair_quadratic_variance_swap_rate > r0.fair_quadratic_variance_swap_rate);
+
+        let d_cfg = FilipovicGourierManciniQuadraticVarSwapSpec {
+            latent_ou_state_x: Dual::<5>::variable(base[0], 0),
+            quadratic_intercept_c0: Dual::<5>::variable(base[1], 1),
+            quadratic_curvature_c2: Dual::<5>::variable(base[2], 2),
+            risk_neutral_reversion_kappa: Dual::<5>::variable(base[3], 3),
+            state_diffusion_sigma: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_filipovic_gourier_mancini_quadratic_variance_swap(&d_cfg)
+            .fair_quadratic_variance_swap_rate;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_filipovic_gourier_mancini_quadratic_variance_swap(&mk(vp))
+                .fair_quadratic_variance_swap_rate;
+            let fm = evaluate_filipovic_gourier_mancini_quadratic_variance_swap(&mk(vm))
+                .fair_quadratic_variance_swap_rate;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

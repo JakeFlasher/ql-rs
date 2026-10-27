@@ -4271,3 +4271,119 @@ mod colacito_riddiough_sarno_business_cycle_fx_tests {
         }
     }
 }
+
+/// Configuration for the Ranaldo & Söderlind (2010, *Review of Finance* 14(3), 385-407)
+/// nonlinear safe-haven currency appreciation and tail-hedging model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RanaldoSoderlindSafeHavenFxSpec<S> {
+    /// Global equity market drawdown shock $-R_{\text{eq}}^-$ (e.g. 0.045 for a 4.5% equity drop).
+    pub global_equity_drawdown_shock: S,
+    /// FX implied volatility surge $\Delta \text{VIX}_{\text{FX}}$ (e.g. 0.038).
+    pub fx_volatility_surge_shock: S,
+    /// Safe-haven crisis appreciation beta $\beta_{\text{SH}} > 0$ (e.g. 1.35 for CHF/JPY).
+    pub safe_haven_crisis_beta: S,
+    /// Normal-times negative interest rate carry cost $i_{\text{SH}} - i_{\text{foreign}}$ (in bps, e.g. -185.0).
+    pub safe_haven_funding_carry_bps: S,
+    /// Investor tail-risk aversion weight $\lambda_{\text{tail}} > 0$ (e.g. 2.6).
+    pub tail_hedge_valuation_multiplier: S,
+}
+
+/// Output report for [`evaluate_ranaldo_soderlind_safe_haven_currency_hedging`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RanaldoSoderlindSafeHavenFxReport<S> {
+    /// Crisis-state safe-haven spot appreciation (in bps).
+    pub crisis_spot_appreciation_bps: S,
+    /// Implied safe-haven insurance convenience yield discount (in bps/yr).
+    pub safe_haven_insurance_yield_bps: S,
+    /// Net crisis-hedged currency excess return (in bps).
+    pub net_safe_haven_excess_return_bps: S,
+    /// Portfolio tail-risk reduction ratio $\in (0, 1)$.
+    pub portfolio_tail_risk_reduction_ratio: S,
+}
+
+/// Evaluates the Ranaldo & Söderlind (2010) safe-haven currency appreciation & hedging model.
+#[inline]
+pub fn evaluate_ranaldo_soderlind_safe_haven_currency_hedging<S: Real>(
+    cfg: &RanaldoSoderlindSafeHavenFxSpec<S>,
+) -> RanaldoSoderlindSafeHavenFxReport<S> {
+    let eq_drop = cfg.global_equity_drawdown_shock.max_val(S::from_f64(0.001));
+    let fx_vix = cfg.fx_volatility_surge_shock.max_val(S::from_f64(0.001));
+    let beta_sh = cfg.safe_haven_crisis_beta.max_val(S::from_f64(0.05));
+    let carry_bps = cfg.safe_haven_funding_carry_bps;
+    let lam_tail = cfg
+        .tail_hedge_valuation_multiplier
+        .max_val(S::from_f64(0.1));
+
+    // Nonlinear safe-haven appreciation during joint equity drawdown + FX vol spike
+    let crisis_app_bps = S::from_f64(10_000.0)
+        * beta_sh
+        * (S::from_f64(0.45) * eq_drop
+            + S::from_f64(0.65) * fx_vix
+            + S::from_f64(2.5) * eq_drop * fx_vix);
+    let ins_yield_bps = S::from_f64(0.35) * lam_tail * crisis_app_bps;
+    let net_ret_bps = carry_bps + crisis_app_bps + S::from_f64(0.25) * ins_yield_bps;
+    let tail_red = S::one()
+        - S::one() / (S::one() + beta_sh * lam_tail * (eq_drop + fx_vix) * S::from_f64(3.0));
+
+    RanaldoSoderlindSafeHavenFxReport {
+        crisis_spot_appreciation_bps: crisis_app_bps,
+        safe_haven_insurance_yield_bps: ins_yield_bps,
+        net_safe_haven_excess_return_bps: net_ret_bps,
+        portfolio_tail_risk_reduction_ratio: tail_red,
+    }
+}
+
+#[cfg(test)]
+mod ranaldo_soderlind_safe_haven_fx_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ranaldo_soderlind_safe_haven_fx_invariants_and_ad() {
+        let base = [0.045_f64, 0.038, 1.35, -185.0, 2.6];
+        let mk = |v: [f64; 5]| RanaldoSoderlindSafeHavenFxSpec {
+            global_equity_drawdown_shock: v[0],
+            fx_volatility_surge_shock: v[1],
+            safe_haven_crisis_beta: v[2],
+            safe_haven_funding_carry_bps: v[3],
+            tail_hedge_valuation_multiplier: v[4],
+        };
+        let r0 = evaluate_ranaldo_soderlind_safe_haven_currency_hedging(&mk(base));
+        assert!(r0.crisis_spot_appreciation_bps > 0.0);
+        assert!(r0.safe_haven_insurance_yield_bps > 0.0);
+        assert!(
+            r0.portfolio_tail_risk_reduction_ratio > 0.0
+                && r0.portfolio_tail_risk_reduction_ratio < 1.0
+        );
+
+        // Larger FX volatility surge increases safe-haven appreciation
+        let mut hi_vix = base;
+        hi_vix[1] += 0.020;
+        let r_hi = evaluate_ranaldo_soderlind_safe_haven_currency_hedging(&mk(hi_vix));
+        assert!(r_hi.crisis_spot_appreciation_bps > r0.crisis_spot_appreciation_bps);
+
+        let d_cfg = RanaldoSoderlindSafeHavenFxSpec {
+            global_equity_drawdown_shock: Dual::<5>::variable(base[0], 0),
+            fx_volatility_surge_shock: Dual::<5>::variable(base[1], 1),
+            safe_haven_crisis_beta: Dual::<5>::variable(base[2], 2),
+            safe_haven_funding_carry_bps: Dual::<5>::variable(base[3], 3),
+            tail_hedge_valuation_multiplier: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_ranaldo_soderlind_safe_haven_currency_hedging(&d_cfg)
+            .net_safe_haven_excess_return_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_ranaldo_soderlind_safe_haven_currency_hedging(&mk(vp))
+                .net_safe_haven_excess_return_bps;
+            let fm = evaluate_ranaldo_soderlind_safe_haven_currency_hedging(&mk(vm))
+                .net_safe_haven_excess_return_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

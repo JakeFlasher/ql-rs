@@ -8649,3 +8649,113 @@ mod rosen_saunders_copula_wwr_cva_tests {
         }
     }
 }
+
+/// Configuration for the Kenyon & Stamm (2012, *Discounting, Libor, CVA and Funding*,
+/// Palgrave Macmillan) partial/double CSA collateralization and treasury funding XVA model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KenyonStammDoubleCollateralXvaSpec<S> {
+    /// Uncollateralized expected positive exposure $\text{EPE}_0$ (as fraction of notional, e.g. 0.055).
+    pub uncollateralized_epe: S,
+    /// CSA collateralization coverage fraction $\alpha_{\text{CSA}} \in (0, 1)$ (e.g. 0.65).
+    pub csa_collateral_coverage_fraction: S,
+    /// Counterparty credit spread $s_C$ (in bps, e.g. 145.0).
+    pub counterparty_credit_spread_bps: S,
+    /// Bank treasury unsecured funding spread over OIS $s_F$ (in bps, e.g. 65.0).
+    pub treasury_funding_spread_bps: S,
+    /// posted collateral currency basis / cheapest-to-deliver spread $s_{\text{CTD}}$ (in bps, e.g. 14.0).
+    pub collateral_ctd_spread_bps: S,
+}
+
+/// Output report for [`evaluate_kenyon_stamm_double_collateral_funding_xva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KenyonStammDoubleCollateralXvaReport<S> {
+    /// Residual uncollateralized CVA charge (in bps of notional).
+    pub residual_uncollateralized_cva_bps: S,
+    /// Residual uncollateralized treasury funding FVA charge (in bps of notional).
+    pub residual_treasury_fva_bps: S,
+    /// Collateralized leg CTD / CSA discounting benefit (in bps of notional).
+    pub collateral_csa_discount_benefit_bps: S,
+    /// Total Kenyon-Stamm net XVA charge (CVA + FVA - CSA CTD benefit, in bps).
+    pub net_double_collateral_xva_bps: S,
+}
+
+/// Evaluates the Kenyon & Stamm (2012) partial CSA collateralization & funding XVA decomposition.
+#[inline]
+pub fn evaluate_kenyon_stamm_double_collateral_funding_xva<S: Real>(
+    cfg: &KenyonStammDoubleCollateralXvaSpec<S>,
+) -> KenyonStammDoubleCollateralXvaReport<S> {
+    let epe = cfg.uncollateralized_epe.max_val(S::from_f64(1e-4));
+    let alpha = cfg
+        .csa_collateral_coverage_fraction
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+    let s_c = cfg.counterparty_credit_spread_bps.max_val(S::from_f64(1.0));
+    let s_f = cfg.treasury_funding_spread_bps.max_val(S::from_f64(1.0));
+    let s_ctd = cfg.collateral_ctd_spread_bps;
+
+    let uncoll_share = S::one() - alpha;
+    let res_cva = epe * uncoll_share * s_c;
+    let res_fva = epe * uncoll_share * s_f;
+    let csa_benefit = epe * alpha * s_ctd;
+    let net_xva = res_cva + res_fva - csa_benefit;
+
+    KenyonStammDoubleCollateralXvaReport {
+        residual_uncollateralized_cva_bps: res_cva,
+        residual_treasury_fva_bps: res_fva,
+        collateral_csa_discount_benefit_bps: csa_benefit,
+        net_double_collateral_xva_bps: net_xva,
+    }
+}
+
+#[cfg(test)]
+mod kenyon_stamm_double_collateral_xva_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kenyon_stamm_double_collateral_xva_invariants_and_ad() {
+        let base = [0.055_f64, 0.65, 145.0, 65.0, 14.0];
+        let mk = |v: [f64; 5]| KenyonStammDoubleCollateralXvaSpec {
+            uncollateralized_epe: v[0],
+            csa_collateral_coverage_fraction: v[1],
+            counterparty_credit_spread_bps: v[2],
+            treasury_funding_spread_bps: v[3],
+            collateral_ctd_spread_bps: v[4],
+        };
+        let r0 = evaluate_kenyon_stamm_double_collateral_funding_xva(&mk(base));
+        assert!(r0.residual_uncollateralized_cva_bps > 0.0);
+        assert!(r0.residual_treasury_fva_bps > 0.0);
+        assert!(r0.collateral_csa_discount_benefit_bps > 0.0);
+        assert!(r0.net_double_collateral_xva_bps > 0.0);
+
+        // Higher CSA collateral coverage fraction lowers net XVA charge
+        let mut hi_a = base;
+        hi_a[1] += 0.15;
+        let r_hi = evaluate_kenyon_stamm_double_collateral_funding_xva(&mk(hi_a));
+        assert!(r_hi.net_double_collateral_xva_bps < r0.net_double_collateral_xva_bps);
+
+        let d_cfg = KenyonStammDoubleCollateralXvaSpec {
+            uncollateralized_epe: Dual::<5>::variable(base[0], 0),
+            csa_collateral_coverage_fraction: Dual::<5>::variable(base[1], 1),
+            counterparty_credit_spread_bps: Dual::<5>::variable(base[2], 2),
+            treasury_funding_spread_bps: Dual::<5>::variable(base[3], 3),
+            collateral_ctd_spread_bps: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_kenyon_stamm_double_collateral_funding_xva(&d_cfg)
+            .net_double_collateral_xva_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_kenyon_stamm_double_collateral_funding_xva(&mk(vp))
+                .net_double_collateral_xva_bps;
+            let fm = evaluate_kenyon_stamm_double_collateral_funding_xva(&mk(vm))
+                .net_double_collateral_xva_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

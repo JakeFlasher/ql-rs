@@ -6030,3 +6030,113 @@ mod hou_xue_zhang_q_factor_tests {
         }
     }
 }
+
+/// Configuration for the Novy-Marx (2013, *Journal of Financial Economics* 108(1), 1-28)
+/// gross profitability ($\text{GP}/A$) and value ($\text{BM}$) joint quality-value hedge model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NovyMarxGrossProfitabilitySpec<S> {
+    /// Gross profits-to-assets ratio $\text{GP}_t / A_t$ (e.g. 0.34).
+    pub gross_profits_to_assets: S,
+    /// Book-to-market ratio $\text{BM}_t$ (e.g. 0.72).
+    pub book_to_market_ratio: S,
+    /// Negative correlation between profitability and value $\rho_{\text{GP,BM}} < 0$ (e.g. -0.36).
+    pub profitability_value_correlation: S,
+    /// Standalone factor volatility $\sigma_F$ (e.g. 0.11).
+    pub standalone_factor_volatility: S,
+    /// Asset turnover efficiency multiplier (e.g. 1.18).
+    pub asset_turnover_efficiency: S,
+}
+
+/// Output report for [`evaluate_novy_marx_gross_profitability_value_hedge`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NovyMarxGrossProfitabilityReport<S> {
+    /// Expected gross profitability premium (in bps/yr).
+    pub gross_profitability_premium_bps: S,
+    /// Expected book-to-market value premium (in bps/yr).
+    pub book_to_market_value_premium_bps: S,
+    /// Diversified 50/50 quality-value portfolio volatility $\sigma_{\text{QV}} < \sigma_F$.
+    pub combined_quality_value_volatility: S,
+    /// Combined Novy-Marx quality-value annualized Sharpe ratio.
+    pub combined_quality_value_sharpe_ratio: S,
+}
+
+/// Evaluates the Novy-Marx (2013) gross profitability & value diversification model.
+#[inline]
+pub fn evaluate_novy_marx_gross_profitability_value_hedge<S: Real>(
+    cfg: &NovyMarxGrossProfitabilitySpec<S>,
+) -> NovyMarxGrossProfitabilityReport<S> {
+    let gpa = cfg.gross_profits_to_assets.max_val(S::from_f64(0.01));
+    let bm = cfg.book_to_market_ratio.max_val(S::from_f64(0.05));
+    let rho = cfg
+        .profitability_value_correlation
+        .max_val(S::from_f64(-0.90))
+        .min_val(S::from_f64(0.90));
+    let sig_f = cfg.standalone_factor_volatility.max_val(S::from_f64(0.02));
+    let turn = cfg.asset_turnover_efficiency.max_val(S::from_f64(0.20));
+
+    let gp_prem_bps = S::from_f64(10_000.0) * S::from_f64(0.115) * gpa * turn;
+    let bm_prem_bps = S::from_f64(10_000.0) * S::from_f64(0.052) * bm;
+    let comb_vol = sig_f * (S::from_f64(0.5) * (S::one() + rho)).sqrt();
+    let comb_ret = S::from_f64(0.5) * (gp_prem_bps + bm_prem_bps) / S::from_f64(10_000.0);
+    let sharpe = comb_ret / comb_vol;
+
+    NovyMarxGrossProfitabilityReport {
+        gross_profitability_premium_bps: gp_prem_bps,
+        book_to_market_value_premium_bps: bm_prem_bps,
+        combined_quality_value_volatility: comb_vol,
+        combined_quality_value_sharpe_ratio: sharpe,
+    }
+}
+
+#[cfg(test)]
+mod novy_marx_gross_profitability_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn novy_marx_gross_profitability_invariants_and_ad() {
+        let base = [0.34_f64, 0.72, -0.36, 0.11, 1.18];
+        let mk = |v: [f64; 5]| NovyMarxGrossProfitabilitySpec {
+            gross_profits_to_assets: v[0],
+            book_to_market_ratio: v[1],
+            profitability_value_correlation: v[2],
+            standalone_factor_volatility: v[3],
+            asset_turnover_efficiency: v[4],
+        };
+        let r0 = evaluate_novy_marx_gross_profitability_value_hedge(&mk(base));
+        assert!(r0.gross_profitability_premium_bps > 0.0);
+        assert!(r0.book_to_market_value_premium_bps > 0.0);
+        assert!(r0.combined_quality_value_volatility < base[3]);
+        assert!(r0.combined_quality_value_sharpe_ratio > 0.5);
+
+        // Higher gross profitability increases expected quality-value Sharpe ratio
+        let mut hi_gp = base;
+        hi_gp[0] += 0.08;
+        let r_hi = evaluate_novy_marx_gross_profitability_value_hedge(&mk(hi_gp));
+        assert!(r_hi.combined_quality_value_sharpe_ratio > r0.combined_quality_value_sharpe_ratio);
+
+        let d_cfg = NovyMarxGrossProfitabilitySpec {
+            gross_profits_to_assets: Dual::<5>::variable(base[0], 0),
+            book_to_market_ratio: Dual::<5>::variable(base[1], 1),
+            profitability_value_correlation: Dual::<5>::variable(base[2], 2),
+            standalone_factor_volatility: Dual::<5>::variable(base[3], 3),
+            asset_turnover_efficiency: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_novy_marx_gross_profitability_value_hedge(&d_cfg)
+            .combined_quality_value_sharpe_ratio;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_novy_marx_gross_profitability_value_hedge(&mk(vp))
+                .combined_quality_value_sharpe_ratio;
+            let fm = evaluate_novy_marx_gross_profitability_value_hedge(&mk(vm))
+                .combined_quality_value_sharpe_ratio;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}
