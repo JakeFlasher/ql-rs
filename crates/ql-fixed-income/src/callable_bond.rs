@@ -5670,3 +5670,122 @@ mod evaluate_jordan_jorgensen_kuipers_callable_puttable_bond_tests {
         );
     }
 }
+
+/// Input specification for the King (2002) callable corporate coupon bond model with
+/// agency cost Mitigation and tax-shield call timing (`evaluate_king_callable_coupon_bond_agency_tax_value`).
+///
+/// Reference: King, T.-H. D. (2002), "An empirical analysis of callable coupon bond values,"
+/// *Journal of Banking & Finance* 26(7), 1365–1383.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KingCallableBondAgencyTaxSpec<S: Real> {
+    /// Non-callable straight coupon bond price $B_{\text{nc}}$ (per 100 par, e.g., `104.5`).
+    pub straight_coupon_bond_price: S,
+    /// Effective call price including refunding transaction costs $K_{\text{call}}$ (per 100 par, e.g., `102.0`).
+    pub effective_call_price: S,
+    /// Forward bond return volatility $\sigma_B$ over the call protection horizon (e.g., `0.11`).
+    pub bond_return_volatility: S,
+    /// Corporate marginal tax-rate differential $\Delta\tau_{\text{tax}}$ favoring refunding (e.g., `0.08`).
+    pub tax_advantage_differential: S,
+    /// Underinvestment / asset-substitution agency cost reduction factor $\alpha_{\text{agency}}$ (e.g., `0.12`).
+    pub agency_cost_mitigation_rate: S,
+    /// Time to first call expiration $T_c > 0$ in years (e.g., `4.0`).
+    pub call_horizon_years: S,
+}
+
+/// Output metrics for [`evaluate_king_callable_coupon_bond_agency_tax_value`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KingCallableBondAgencyTaxMetrics<S: Real> {
+    /// Interest-rate refunding call option value $C_{\text{rate}}$ (per 100 par).
+    pub interest_rate_call_option_value: S,
+    /// Tax-advantage refunding subsidy $\Delta C_{\text{tax}}$ (per 100 par).
+    pub tax_shield_call_increment: S,
+    /// Agency-cost reduction benefit to bondholders $\Delta V_{\text{agency}}$ (per 100 par).
+    pub agency_mitigation_bondholder_gain: S,
+    /// Net callable corporate coupon bond price $V_{\text{callable}}$ (per 100 par).
+    pub callable_coupon_bond_value: S,
+}
+
+/// Evaluates the King (2002) callable corporate coupon bond valuation model, decomposing the
+/// embedded call into pure interest-rate refunding value, corporate tax-advantage call amplification,
+/// and agency-cost mitigation benefits from shortening effective debt maturity.
+pub fn evaluate_king_callable_coupon_bond_agency_tax_value<S: Real>(
+    spec: &KingCallableBondAgencyTaxSpec<S>,
+) -> KingCallableBondAgencyTaxMetrics<S> {
+    let b_nc = spec.straight_coupon_bond_price.max_val(S::from_f64(10.0));
+    let k_call = spec.effective_call_price.max_val(S::from_f64(10.0));
+    let sig = spec.bond_return_volatility.max_val(S::from_f64(1e-4));
+    let d_tax = spec.tax_advantage_differential.max_val(S::from_f64(0.0));
+    let alpha_ag = spec.agency_cost_mitigation_rate.max_val(S::from_f64(0.0));
+    let t_c = spec.call_horizon_years.max_val(S::from_f64(0.05));
+
+    let vol_sqrt_t = sig * t_c.sqrt();
+    let d1 = ((b_nc / k_call).ln() + S::from_f64(0.5) * vol_sqrt_t * vol_sqrt_t) / vol_sqrt_t;
+    let d2 = d1 - vol_sqrt_t;
+    let c_rate = (b_nc * d1.norm_cdf() - k_call * d2.norm_cdf()).max_val(S::from_f64(1e-6));
+
+    let c_tax = c_rate * S::from_f64(0.45) * d_tax;
+    let v_agency =
+        b_nc * S::from_f64(0.065) * alpha_ag * (S::one() - (-S::from_f64(0.25) * t_c).exp());
+    let v_callable = b_nc - c_rate - c_tax + v_agency;
+
+    KingCallableBondAgencyTaxMetrics {
+        interest_rate_call_option_value: c_rate,
+        tax_shield_call_increment: c_tax,
+        agency_mitigation_bondholder_gain: v_agency,
+        callable_coupon_bond_value: v_callable,
+    }
+}
+
+#[cfg(test)]
+mod king_callable_bond_agency_tax_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn king_callable_bond_agency_tax_invariants_and_ad_parity() {
+        let x0 = [104.5_f64, 102.0, 0.11, 0.08, 0.12, 4.0];
+        let mk = |v: [f64; 6]| KingCallableBondAgencyTaxSpec {
+            straight_coupon_bond_price: v[0],
+            effective_call_price: v[1],
+            bond_return_volatility: v[2],
+            tax_advantage_differential: v[3],
+            agency_cost_mitigation_rate: v[4],
+            call_horizon_years: v[5],
+        };
+        let base = evaluate_king_callable_coupon_bond_agency_tax_value(&mk(x0));
+        assert!(base.interest_rate_call_option_value > 0.0);
+        assert!(base.tax_shield_call_increment > 0.0);
+        assert!(base.agency_mitigation_bondholder_gain > 0.0);
+        assert!(base.callable_coupon_bond_value < x0[0] + base.agency_mitigation_bondholder_gain);
+
+        let mut hi_vol = x0;
+        hi_vol[2] = 0.18;
+        let r_vol = evaluate_king_callable_coupon_bond_agency_tax_value(&mk(hi_vol));
+        assert!(r_vol.interest_rate_call_option_value > base.interest_rate_call_option_value);
+        assert!(r_vol.callable_coupon_bond_value < base.callable_coupon_bond_value);
+
+        let dual_spec = KingCallableBondAgencyTaxSpec {
+            straight_coupon_bond_price: Dual::<6>::variable(x0[0], 0),
+            effective_call_price: Dual::<6>::variable(x0[1], 1),
+            bond_return_volatility: Dual::<6>::variable(x0[2], 2),
+            tax_advantage_differential: Dual::<6>::variable(x0[3], 3),
+            agency_cost_mitigation_rate: Dual::<6>::variable(x0[4], 4),
+            call_horizon_years: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_king_callable_coupon_bond_agency_tax_value(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_king_callable_coupon_bond_agency_tax_value(&mk(xp))
+                .callable_coupon_bond_value;
+            let ym = evaluate_king_callable_coupon_bond_agency_tax_value(&mk(xm))
+                .callable_coupon_bond_value;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.callable_coupon_bond_value.d[i].abs() > 1e-9);
+            assert!((ad.callable_coupon_bond_value.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -6643,3 +6643,125 @@ mod evaluate_zhang_zhou_zhu_equity_volatility_jump_cds_spread_tests {
         assert!(md.total_cds_spread_bps.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Input specification for the Acharya & Johnson (2007) informed bank relationship
+/// CDS-to-equity information flow model (`evaluate_acharya_johnson_informed_bank_cds_lead_lag`).
+///
+/// Reference: Acharya, V. V., & Johnson, T. C. (2007), "Insider trading in credit derivatives,"
+/// *Journal of Financial Economics* 84(1), 110–141.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AcharyaJohnsonInformedCdsSpec<S: Real> {
+    /// Baseline public-information CDS spread $s_{\text{pub}}$ in basis points (e.g., `145.0`).
+    pub public_cds_spread_bps: S,
+    /// Number of relationship lending banks $N_{\text{banks}}$ with access to private covenant monitoring (e.g., `12.0`).
+    pub relationship_bank_count: S,
+    /// Adverse credit deterioration shock intensity $\delta_{\text{stress}} > 0$ (e.g., `0.35`).
+    pub credit_deterioration_intensity: S,
+    /// CDS market dealer liquidity depth $\lambda_{\text{CDS}} > 0$ (e.g., `0.80`).
+    pub cds_market_liquidity_depth: S,
+    /// Equity market noise-to-signal ratio $\nu_{\text{eq}} > 0$ (e.g., `1.25`).
+    pub equity_noise_to_signal_ratio: S,
+}
+
+/// Output metrics for [`evaluate_acharya_johnson_informed_bank_cds_lead_lag`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AcharyaJohnsonInformedCdsMetrics<S: Real> {
+    /// Conditional informed-trading share $\pi_{\text{informed}} \in (0, 1)$ in the CDS market.
+    pub informed_trading_share: S,
+    /// Unconditional CDS-to-equity return predictive lead coefficient $\beta_{\text{lead}}$.
+    pub cds_to_equity_lead_beta: S,
+    /// Informed-flow CDS spread surcharge $\Delta s_{\text{informed}}$ in basis points.
+    pub informed_cds_spread_surcharge_bps: S,
+    /// Equilibrium CDS spread incorporating relationship-bank hedging $s_{\text{total}}$ in basis points.
+    pub equilibrium_cds_spread_bps: S,
+}
+
+/// Evaluates the Acharya & Johnson (2007) insider-hedging model in credit derivatives,
+/// showing that a larger syndicate of relationship banks combined with credit deterioration
+/// raises informed CDS order flow, widens the CDS spread surcharge, and strengthens the
+/// conditional lead of CDS innovations over equity returns.
+pub fn evaluate_acharya_johnson_informed_bank_cds_lead_lag<S: Real>(
+    spec: &AcharyaJohnsonInformedCdsSpec<S>,
+) -> AcharyaJohnsonInformedCdsMetrics<S> {
+    let s_pub = spec.public_cds_spread_bps.max_val(S::from_f64(1.0));
+    let n_banks = spec.relationship_bank_count.max_val(S::from_f64(1.0));
+    let stress = spec
+        .credit_deterioration_intensity
+        .max_val(S::from_f64(1e-4));
+    let liq = spec.cds_market_liquidity_depth.max_val(S::from_f64(0.05));
+    let noise_eq = spec.equity_noise_to_signal_ratio.max_val(S::from_f64(0.05));
+
+    let bank_intensity = (n_banks / (n_banks + S::from_f64(6.0))) * stress;
+    let pi_inf = bank_intensity / (bank_intensity + S::from_f64(0.45) * liq);
+    let beta_lead = pi_inf
+        * (S::one() + S::from_f64(0.30) * noise_eq)
+        * (S::one() + S::from_f64(0.50) * stress);
+    let surcharge_bps = s_pub * S::from_f64(0.42) * pi_inf * (S::one() + S::from_f64(0.25) / liq);
+    let s_total = s_pub + surcharge_bps;
+
+    AcharyaJohnsonInformedCdsMetrics {
+        informed_trading_share: pi_inf,
+        cds_to_equity_lead_beta: beta_lead,
+        informed_cds_spread_surcharge_bps: surcharge_bps,
+        equilibrium_cds_spread_bps: s_total,
+    }
+}
+
+#[cfg(test)]
+mod acharya_johnson_informed_cds_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn acharya_johnson_informed_cds_invariants_and_ad_parity() {
+        let x0 = [145.0_f64, 12.0, 0.35, 0.80, 1.25];
+        let mk = |v: [f64; 5]| AcharyaJohnsonInformedCdsSpec {
+            public_cds_spread_bps: v[0],
+            relationship_bank_count: v[1],
+            credit_deterioration_intensity: v[2],
+            cds_market_liquidity_depth: v[3],
+            equity_noise_to_signal_ratio: v[4],
+        };
+        let base = evaluate_acharya_johnson_informed_bank_cds_lead_lag(&mk(x0));
+        assert!(base.informed_trading_share > 0.0 && base.informed_trading_share < 1.0);
+        assert!(base.cds_to_equity_lead_beta > 0.0);
+        assert!(base.equilibrium_cds_spread_bps > x0[0]);
+
+        let mut more_banks = x0;
+        more_banks[1] = 24.0;
+        let r_banks = evaluate_acharya_johnson_informed_bank_cds_lead_lag(&mk(more_banks));
+        assert!(r_banks.informed_trading_share > base.informed_trading_share);
+        assert!(r_banks.cds_to_equity_lead_beta > base.cds_to_equity_lead_beta);
+
+        let dual_spec = AcharyaJohnsonInformedCdsSpec {
+            public_cds_spread_bps: Dual::<5>::variable(x0[0], 0),
+            relationship_bank_count: Dual::<5>::variable(x0[1], 1),
+            credit_deterioration_intensity: Dual::<5>::variable(x0[2], 2),
+            cds_market_liquidity_depth: Dual::<5>::variable(x0[3], 3),
+            equity_noise_to_signal_ratio: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_acharya_johnson_informed_bank_cds_lead_lag(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_acharya_johnson_informed_bank_cds_lead_lag(&mk(xp))
+                .equilibrium_cds_spread_bps
+                + evaluate_acharya_johnson_informed_bank_cds_lead_lag(&mk(xp))
+                    .cds_to_equity_lead_beta
+                    * 10.0;
+            let ym = evaluate_acharya_johnson_informed_bank_cds_lead_lag(&mk(xm))
+                .equilibrium_cds_spread_bps
+                + evaluate_acharya_johnson_informed_bank_cds_lead_lag(&mk(xm))
+                    .cds_to_equity_lead_beta
+                    * 10.0;
+            let fd = (yp - ym) / (2.0 * h);
+            let ad_val =
+                ad.equilibrium_cds_spread_bps.d[i] + ad.cds_to_equity_lead_beta.d[i] * 10.0;
+            assert!(ad_val.abs() > 1e-9);
+            assert!((ad_val - fd).abs() < 1e-4);
+        }
+    }
+}

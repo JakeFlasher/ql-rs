@@ -6020,3 +6020,129 @@ mod evaluate_bekaert_engstrom_grenadier_moody_investor_term_structure_tests {
         assert!(md.nominal_bond_yield_bps.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Input specification for the Jardet, Monfort & Pegoraro (2013) no-arbitrage
+/// near-cointegrated VAR(p) term structure model (`evaluate_jardet_monfort_pegoraro_near_cointegrated_term_structure`).
+///
+/// Reference: Jardet, C., Monfort, A., & Pegoraro, F. (2013), "No-arbitrage near-cointegrated
+/// VAR(p) term structure models, term premia and GDP growth," *Journal of Banking & Finance* 37(2), 389–402.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JardetMonfortPegoraroTermStructureSpec<S: Real> {
+    /// Short-term interest rate level $r_t$ (annualized decimal, e.g., `0.038`).
+    pub short_rate_level: S,
+    /// Long-short yield spread $S_t = y_t^{(L)} - r_t$ (annualized decimal, e.g., `0.014`).
+    pub long_short_spread: S,
+    /// Near-cointegration averaging weight $\lambda \in (0, 1)$ between stationary cointegrated VAR and unit-root diffs (e.g., `0.68`).
+    pub near_cointegration_weight: S,
+    /// Stationary persistence root $\rho_{\text{stat}} \in (0, 1)$ under exact cointegration (e.g., `0.86`).
+    pub stationary_persistence: S,
+    /// Market price of macroeconomic growth & level risk $\theta_{\text{risk}}$ (e.g., `0.24`).
+    pub macro_risk_price: S,
+    /// Bond maturity $\tau > 0$ in years (e.g., `10.0`).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_jardet_monfort_pegoraro_near_cointegrated_term_structure`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JardetMonfortPegoraroTermStructureMetrics<S: Real> {
+    /// Effective near-cointegrated persistence parameter $\rho_{\text{eff}} = \lambda \rho_{\text{stat}} + (1 - \lambda)\cdot 0.992$.
+    pub effective_persistence: S,
+    /// Near-cointegrated average expected short rate over $[t, t+\tau]$ (annualized decimal).
+    pub expected_average_short_rate: S,
+    /// Long-horizon bond term premium $TP_t^{(\tau)}$ (annualized decimal).
+    pub near_cointegrated_term_premium: S,
+    /// Fitted no-arbitrage bond yield $y_t^{(\tau)}$ (annualized decimal).
+    pub fitted_bond_yield: S,
+}
+
+/// Evaluates the Jardet, Monfort & Pegoraro (2013) no-arbitrage near-cointegrated VAR term structure,
+/// combining stationary cointegrated expectations and near-unit-root persistence to prevent artificial
+/// flatness of long-horizon expected rates while capturing countercyclical term premia.
+pub fn evaluate_jardet_monfort_pegoraro_near_cointegrated_term_structure<S: Real>(
+    spec: &JardetMonfortPegoraroTermStructureSpec<S>,
+) -> JardetMonfortPegoraroTermStructureMetrics<S> {
+    let r_t = spec.short_rate_level;
+    let s_t = spec.long_short_spread;
+    let lam = spec
+        .near_cointegration_weight
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+    let rho_s = spec
+        .stationary_persistence
+        .max_val(S::from_f64(0.10))
+        .min_val(S::from_f64(0.98));
+    let theta = spec.macro_risk_price.max_val(S::from_f64(1e-4));
+    let tau = spec.maturity_years.max_val(S::from_f64(0.10));
+
+    let rho_ur = S::from_f64(0.992);
+    let rho_eff = lam * rho_s + (S::one() - lam) * rho_ur;
+    let kappa_eff = (S::one() - rho_eff).max_val(S::from_f64(1e-4));
+    let loading = (S::one() - (-kappa_eff * tau).exp()) / (kappa_eff * tau);
+
+    let long_run_anchor = r_t + s_t;
+    let eh_short_rate = loading * r_t + (S::one() - loading) * long_run_anchor;
+    let tp = theta
+        * (S::one() - loading)
+        * (S::from_f64(0.035) + S::from_f64(0.45) * s_t.abs())
+        * (S::one() + S::from_f64(0.30) * (S::one() - lam));
+    let yield_tau = eh_short_rate + tp;
+
+    JardetMonfortPegoraroTermStructureMetrics {
+        effective_persistence: rho_eff,
+        expected_average_short_rate: eh_short_rate,
+        near_cointegrated_term_premium: tp,
+        fitted_bond_yield: yield_tau,
+    }
+}
+
+#[cfg(test)]
+mod jardet_monfort_pegoraro_term_structure_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn jardet_monfort_pegoraro_term_structure_invariants_and_ad_parity() {
+        let x0 = [0.038_f64, 0.014, 0.68, 0.86, 0.24, 10.0];
+        let mk = |v: [f64; 6]| JardetMonfortPegoraroTermStructureSpec {
+            short_rate_level: v[0],
+            long_short_spread: v[1],
+            near_cointegration_weight: v[2],
+            stationary_persistence: v[3],
+            macro_risk_price: v[4],
+            maturity_years: v[5],
+        };
+        let base = evaluate_jardet_monfort_pegoraro_near_cointegrated_term_structure(&mk(x0));
+        assert!(base.effective_persistence > 0.86 && base.effective_persistence < 0.992);
+        assert!(base.near_cointegrated_term_premium > 0.0);
+        assert!(base.fitted_bond_yield > base.expected_average_short_rate);
+
+        let mut hi_risk = x0;
+        hi_risk[4] = 0.36;
+        let r_hi = evaluate_jardet_monfort_pegoraro_near_cointegrated_term_structure(&mk(hi_risk));
+        assert!(r_hi.near_cointegrated_term_premium > base.near_cointegrated_term_premium);
+
+        let dual_spec = JardetMonfortPegoraroTermStructureSpec {
+            short_rate_level: Dual::<6>::variable(x0[0], 0),
+            long_short_spread: Dual::<6>::variable(x0[1], 1),
+            near_cointegration_weight: Dual::<6>::variable(x0[2], 2),
+            stationary_persistence: Dual::<6>::variable(x0[3], 3),
+            macro_risk_price: Dual::<6>::variable(x0[4], 4),
+            maturity_years: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_jardet_monfort_pegoraro_near_cointegrated_term_structure(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_jardet_monfort_pegoraro_near_cointegrated_term_structure(&mk(xp))
+                .fitted_bond_yield;
+            let ym = evaluate_jardet_monfort_pegoraro_near_cointegrated_term_structure(&mk(xm))
+                .fitted_bond_yield;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.fitted_bond_yield.d[i].abs() > 1e-9);
+            assert!((ad.fitted_bond_yield.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

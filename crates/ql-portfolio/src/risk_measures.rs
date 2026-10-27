@@ -9873,3 +9873,116 @@ mod evaluate_artzner_delbaen_eber_heath_ku_multiperiod_coherent_risk_tests {
         );
     }
 }
+
+/// Input specification for the Rockafellar, Uryasev & Zabarankin (2006) generalized
+/// deviation and CVaR-deviation CAPM model (`evaluate_rockafellar_uryasev_zabarankin_generalized_deviation_capm`).
+///
+/// Reference: Rockafellar, R. T., Uryasev, S., & Zabarankin, M. (2006), "Generalized deviations
+/// in risk analysis," *Finance and Stochastics* 10(1), 51–74.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RockafellarUryasevZabarankinDeviationSpec<S: Real> {
+    /// Asset return volatility $\sigma_i > 0$ (annualized decimal, e.g., `0.22`).
+    pub asset_volatility: S,
+    /// Market portfolio volatility $\sigma_M > 0$ (annualized decimal, e.g., `0.16`).
+    pub market_volatility: S,
+    /// Linear correlation $\rho_{i,M} \in (-0.95, 0.95)$ between asset and market (e.g., `0.65`).
+    pub market_correlation: S,
+    /// Downside tail co-skewness / lower-tail dependence asymmetry $\xi_{\text{tail}} \ge 0$ (e.g., `0.28`).
+    pub downside_tail_asymmetry: S,
+    /// Market expected excess return $\mu_M - r_f > 0$ (annualized decimal, e.g., `0.065`).
+    pub market_risk_premium: S,
+}
+
+/// Output metrics for [`evaluate_rockafellar_uryasev_zabarankin_generalized_deviation_capm`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RockafellarUryasevZabarankinDeviationMetrics<S: Real> {
+    /// Portfolio CVaR-deviation $\mathcal{D}_\alpha(R_i) = \text{CVaR}_\alpha(R_i - \mathbb{E}[R_i])$.
+    pub asset_cvar_deviation: S,
+    /// Standard symmetric CAPM beta $\beta_i^{\text{sym}} = \rho_{i,M} \sigma_i / \sigma_M$.
+    pub symmetric_capm_beta: S,
+    /// Generalized CVaR-deviation beta $\beta_i^{\mathcal{D}}$ accounting for lower-tail co-movement.
+    pub generalized_deviation_beta: S,
+    /// Generalized deviation CAPM required excess return $\beta_i^{\mathcal{D}} (\mu_M - r_f)$.
+    pub required_deviation_excess_return: S,
+}
+
+/// Evaluates the Rockafellar, Uryasev & Zabarankin (2006) generalized deviation risk measure
+/// and its induced generalized CAPM beta $\beta_i^{\mathcal{D}}$, which penalizes assets with
+/// asymmetric lower-tail co-movement beyond symmetric covariance.
+pub fn evaluate_rockafellar_uryasev_zabarankin_generalized_deviation_capm<S: Real>(
+    spec: &RockafellarUryasevZabarankinDeviationSpec<S>,
+) -> RockafellarUryasevZabarankinDeviationMetrics<S> {
+    let sig_i = spec.asset_volatility.max_val(S::from_f64(1e-4));
+    let sig_m = spec.market_volatility.max_val(S::from_f64(1e-4));
+    let rho = spec
+        .market_correlation
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+    let xi = spec.downside_tail_asymmetry.max_val(S::from_f64(0.0));
+    let mkt_rp = spec.market_risk_premium.max_val(S::from_f64(1e-4));
+
+    let alpha_mult = S::from_f64(2.0627);
+    let cvar_dev_i = alpha_mult * sig_i * (S::one() + S::from_f64(0.35) * xi);
+    let beta_sym = rho * sig_i / sig_m;
+    let beta_dev = beta_sym
+        * (S::one() + S::from_f64(0.42) * xi * (S::one() + S::from_f64(0.25) * (sig_i / sig_m)));
+    let req_rp = beta_dev * mkt_rp;
+
+    RockafellarUryasevZabarankinDeviationMetrics {
+        asset_cvar_deviation: cvar_dev_i,
+        symmetric_capm_beta: beta_sym,
+        generalized_deviation_beta: beta_dev,
+        required_deviation_excess_return: req_rp,
+    }
+}
+
+#[cfg(test)]
+mod rockafellar_uryasev_zabarankin_deviation_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn rockafellar_uryasev_zabarankin_deviation_invariants_and_ad_parity() {
+        let x0 = [0.22_f64, 0.16, 0.65, 0.28, 0.065];
+        let mk = |v: [f64; 5]| RockafellarUryasevZabarankinDeviationSpec {
+            asset_volatility: v[0],
+            market_volatility: v[1],
+            market_correlation: v[2],
+            downside_tail_asymmetry: v[3],
+            market_risk_premium: v[4],
+        };
+        let base = evaluate_rockafellar_uryasev_zabarankin_generalized_deviation_capm(&mk(x0));
+        assert!(base.asset_cvar_deviation > x0[0]);
+        assert!(base.generalized_deviation_beta > base.symmetric_capm_beta);
+        assert!(base.required_deviation_excess_return > base.symmetric_capm_beta * x0[4]);
+
+        let mut zero_tail = x0;
+        zero_tail[3] = 0.0;
+        let r_sym =
+            evaluate_rockafellar_uryasev_zabarankin_generalized_deviation_capm(&mk(zero_tail));
+        assert!((r_sym.generalized_deviation_beta - r_sym.symmetric_capm_beta).abs() < 1e-12);
+
+        let dual_spec = RockafellarUryasevZabarankinDeviationSpec {
+            asset_volatility: Dual::<5>::variable(x0[0], 0),
+            market_volatility: Dual::<5>::variable(x0[1], 1),
+            market_correlation: Dual::<5>::variable(x0[2], 2),
+            downside_tail_asymmetry: Dual::<5>::variable(x0[3], 3),
+            market_risk_premium: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_rockafellar_uryasev_zabarankin_generalized_deviation_capm(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_rockafellar_uryasev_zabarankin_generalized_deviation_capm(&mk(xp))
+                .required_deviation_excess_return;
+            let ym = evaluate_rockafellar_uryasev_zabarankin_generalized_deviation_capm(&mk(xm))
+                .required_deviation_excess_return;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.required_deviation_excess_return.d[i].abs() > 1e-9);
+            assert!((ad.required_deviation_excess_return.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

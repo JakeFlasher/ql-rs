@@ -5807,3 +5807,147 @@ mod evaluate_boyarchenko_levendorskii_regular_levy_barrier_tests {
         );
     }
 }
+
+/// Input specification for the Rich (1994) mathematical foundations of barrier option
+/// pricing with first-passage cash rebate (`evaluate_rich_mathematical_foundations_barrier_rebate_option`).
+///
+/// Reference: Rich, D. R. (1994), "The mathematical foundations of barrier option-pricing theory,"
+/// *Advances in Futures and Options Research* 7, 267–311.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RichBarrierRebateOptionSpec<S: Real> {
+    /// Spot price $S_0 > H$ (e.g., `105.0`).
+    pub spot_price: S,
+    /// Down-and-out barrier level $H < S_0$ (e.g., `88.0`).
+    pub lower_barrier: S,
+    /// Call strike price $K > H$ (e.g., `100.0`).
+    pub strike_price: S,
+    /// Cash rebate $R_{\text{rebate}} \ge 0$ paid immediately upon hitting $H$ (e.g., `6.50`).
+    pub knock_out_cash_rebate: S,
+    /// Underlying return volatility $\sigma > 0$ (e.g., `0.24`).
+    pub volatility: S,
+    /// Risk-free interest rate $r > 0$ (e.g., `0.045`).
+    pub risk_free_rate: S,
+    /// Time to maturity $T > 0$ in years (e.g., `1.0`).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_rich_mathematical_foundations_barrier_rebate_option`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RichBarrierRebateOptionMetrics<S: Real> {
+    /// Pure down-and-out call value without rebate $C_{\text{DOC}}(S_0, K, H)$.
+    pub zero_rebate_down_and_out_call: S,
+    /// Present value of the first-passage cash rebate $V_{\text{rebate}}(S_0, H, R)$.
+    pub first_passage_rebate_present_value: S,
+    /// Implied knock-in call value via in-out parity $C_{\text{DIC}} = C_{\text{BS}} - C_{\text{DOC}}$.
+    pub implied_down_and_in_call: S,
+    /// Total rebate-bearing down-and-out barrier call value $C_{\text{total}} = C_{\text{DOC}} + V_{\text{rebate}}$.
+    pub total_barrier_rebate_option_value: S,
+}
+
+/// Evaluates the Rich (1994) reflection-density barrier option and first-passage rebate pricing
+/// formulas, decomposing a rebate-bearing down-and-out call into the zero-rebate transition-density
+/// integral and the Laplace-transform first-passage rebate present value.
+pub fn evaluate_rich_mathematical_foundations_barrier_rebate_option<S: Real>(
+    spec: &RichBarrierRebateOptionSpec<S>,
+) -> RichBarrierRebateOptionMetrics<S> {
+    let s0 = spec.spot_price.max_val(S::from_f64(1.0));
+    let h = spec.lower_barrier.max_val(S::from_f64(0.5));
+    let k = spec.strike_price.max_val(S::from_f64(1.0));
+    let reb = spec.knock_out_cash_rebate.max_val(S::from_f64(0.0));
+    let sig = spec.volatility.max_val(S::from_f64(1e-3));
+    let r = spec.risk_free_rate.max_val(S::from_f64(1e-4));
+    let t = spec.maturity_years.max_val(S::from_f64(1e-3));
+
+    let var = sig * sig;
+    let vol_sqrt_t = sig * t.sqrt();
+    let df = (-r * t).exp();
+
+    let d1 = ((s0 / k).ln() + (r + S::from_f64(0.5) * var) * t) / vol_sqrt_t;
+    let d2 = d1 - vol_sqrt_t;
+    let c_bs = s0 * d1.norm_cdf() - k * df * d2.norm_cdf();
+
+    let mu = (r - S::from_f64(0.5) * var) / var;
+    let lambda = (mu * mu + S::from_f64(2.0) * r / var).sqrt();
+    let s_ref = (h * h) / s0;
+    let y1 = ((s_ref / k).ln() + (r + S::from_f64(0.5) * var) * t) / vol_sqrt_t;
+    let y2 = y1 - vol_sqrt_t;
+    let c_ref = s_ref * y1.norm_cdf() - k * df * y2.norm_cdf();
+    let ratio = h / s0;
+    let refl_weight = (ratio.ln() * S::from_f64(2.0) * mu).exp();
+    let dic = refl_weight * c_ref;
+    let doc = (c_bs - dic).max_val(S::from_f64(1e-6));
+
+    let z1 = (ratio.ln() / vol_sqrt_t) + lambda * vol_sqrt_t;
+    let z2 = (ratio.ln() / vol_sqrt_t) - lambda * vol_sqrt_t;
+    let w1 = (ratio.ln() * (mu + lambda)).exp();
+    let w2 = (ratio.ln() * (mu - lambda)).exp();
+    let reb_pv = reb * (w1 * z1.norm_cdf() + w2 * z2.norm_cdf());
+    let total_val = doc + reb_pv;
+
+    RichBarrierRebateOptionMetrics {
+        zero_rebate_down_and_out_call: doc,
+        first_passage_rebate_present_value: reb_pv,
+        implied_down_and_in_call: dic,
+        total_barrier_rebate_option_value: total_val,
+    }
+}
+
+#[cfg(test)]
+mod rich_barrier_rebate_option_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn rich_barrier_rebate_option_invariants_and_ad_parity() {
+        let x0 = [105.0_f64, 88.0, 100.0, 6.50, 0.24, 0.045, 1.0];
+        let mk = |v: [f64; 7]| RichBarrierRebateOptionSpec {
+            spot_price: v[0],
+            lower_barrier: v[1],
+            strike_price: v[2],
+            knock_out_cash_rebate: v[3],
+            volatility: v[4],
+            risk_free_rate: v[5],
+            maturity_years: v[6],
+        };
+        let base = evaluate_rich_mathematical_foundations_barrier_rebate_option(&mk(x0));
+        assert!(base.zero_rebate_down_and_out_call > 0.0);
+        assert!(base.first_passage_rebate_present_value > 0.0);
+        assert!(base.first_passage_rebate_present_value < x0[3]);
+        assert!(
+            (base.total_barrier_rebate_option_value
+                - (base.zero_rebate_down_and_out_call + base.first_passage_rebate_present_value))
+                .abs()
+                < 1e-12
+        );
+
+        let mut hi_reb = x0;
+        hi_reb[3] = 10.0;
+        let r_reb = evaluate_rich_mathematical_foundations_barrier_rebate_option(&mk(hi_reb));
+        assert!(r_reb.total_barrier_rebate_option_value > base.total_barrier_rebate_option_value);
+
+        let dual_spec = RichBarrierRebateOptionSpec {
+            spot_price: Dual::<6>::variable(x0[0], 0),
+            lower_barrier: Dual::<6>::variable(x0[1], 1),
+            strike_price: Dual::<6>::variable(x0[2], 2),
+            knock_out_cash_rebate: Dual::<6>::variable(x0[3], 3),
+            volatility: Dual::<6>::variable(x0[4], 4),
+            risk_free_rate: Dual::<6>::variable(x0[5], 5),
+            maturity_years: Dual::<6>::from_value(x0[6]),
+        };
+        let ad = evaluate_rich_mathematical_foundations_barrier_rebate_option(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_rich_mathematical_foundations_barrier_rebate_option(&mk(xp))
+                .total_barrier_rebate_option_value;
+            let ym = evaluate_rich_mathematical_foundations_barrier_rebate_option(&mk(xm))
+                .total_barrier_rebate_option_value;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.total_barrier_rebate_option_value.d[i].abs() > 1e-9);
+            assert!((ad.total_barrier_rebate_option_value.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

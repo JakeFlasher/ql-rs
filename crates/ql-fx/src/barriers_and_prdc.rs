@@ -5721,3 +5721,113 @@ mod evaluate_chernov_graveline_zviadadze_fx_crash_jump_intensity_tests {
         );
     }
 }
+
+/// Input specification for the Pasquariello (2007) central bank FX intervention
+/// signaling vs microstructure noise model (`evaluate_pasquariello_central_bank_intervention_microstructure_fx`).
+///
+/// Reference: Pasquariello, P. (2007), "Informative trading or just costly noise? An analysis of
+/// Central Bank interventions," *Journal of Financial Markets* 10(2), 107–143.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PasquarielloCentralBankFxSpec<S: Real> {
+    /// Central bank intervention trade size $I_{\text{CB}}$ (in $ billions, e.g., `1.50`).
+    pub intervention_order_size: S,
+    /// Fundamental macro-policy signal precision $\tau_{\text{signal}} > 0$ of the intervention (e.g., `0.65`).
+    pub policy_signal_precision: S,
+    /// Number of competing informed FX dealers $M_{\text{dealers}} \ge 1$ (e.g., `8.0`).
+    pub competing_informed_dealers: S,
+    /// Uninformed liquidity order flow volatility $\sigma_u > 0$ (e.g., `2.20`).
+    pub liquidity_flow_volatility: S,
+    /// Dealer inventory holding cost parameter $\gamma_{\text{inv}} > 0$ (e.g., `0.18`).
+    pub dealer_inventory_aversion: S,
+}
+
+/// Output metrics for [`evaluate_pasquariello_central_bank_intervention_microstructure_fx`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PasquarielloCentralBankFxMetrics<S: Real> {
+    /// Permanent signaling price impact $\Delta S_{\text{signal}}$ (in basis points).
+    pub permanent_signaling_impact_bps: S,
+    /// Transitory inventory/microstructure spread widening $\Delta \text{Spread}_{\text{CB}}$ (in basis points).
+    pub transitory_spread_widening_bps: S,
+    /// Kyle-type aggregate FX order-flow price impact slope $\lambda_{\text{FX}}$ (bps per $B).
+    pub equilibrium_kyle_lambda_bps: S,
+    /// Total immediate exchange rate move $\Delta S_{\text{total}}$ (in basis points).
+    pub total_intervention_fx_move_bps: S,
+}
+
+/// Evaluates the Pasquariello (2007) microstructure model of central bank FX interventions,
+/// separating permanent policy-signaling exchange rate adjustments from transitory dealer
+/// inventory-driven bid-ask spread widening.
+pub fn evaluate_pasquariello_central_bank_intervention_microstructure_fx<S: Real>(
+    spec: &PasquarielloCentralBankFxSpec<S>,
+) -> PasquarielloCentralBankFxMetrics<S> {
+    let i_cb = spec.intervention_order_size;
+    let tau_s = spec.policy_signal_precision.max_val(S::from_f64(1e-3));
+    let m_deal = spec.competing_informed_dealers.max_val(S::from_f64(1.0));
+    let sig_u = spec.liquidity_flow_volatility.max_val(S::from_f64(0.10));
+    let gam_inv = spec.dealer_inventory_aversion.max_val(S::from_f64(1e-3));
+
+    let kyle_lambda = S::from_f64(38.0) * (m_deal * tau_s).sqrt() / ((m_deal + S::one()) * sig_u);
+    let perm_impact_bps = kyle_lambda * i_cb * (S::one() + S::from_f64(0.45) * tau_s);
+    let spread_widening_bps =
+        S::from_f64(12.0) * gam_inv * (i_cb * i_cb + S::from_f64(0.25) * sig_u * sig_u).sqrt()
+            / (S::one() + S::from_f64(0.35) * tau_s);
+    let total_move_bps = perm_impact_bps + S::from_f64(0.5) * spread_widening_bps;
+
+    PasquarielloCentralBankFxMetrics {
+        permanent_signaling_impact_bps: perm_impact_bps,
+        transitory_spread_widening_bps: spread_widening_bps,
+        equilibrium_kyle_lambda_bps: kyle_lambda,
+        total_intervention_fx_move_bps: total_move_bps,
+    }
+}
+
+#[cfg(test)]
+mod pasquariello_central_bank_fx_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn pasquariello_central_bank_fx_invariants_and_ad_parity() {
+        let x0 = [1.50_f64, 0.65, 8.0, 2.20, 0.18];
+        let mk = |v: [f64; 5]| PasquarielloCentralBankFxSpec {
+            intervention_order_size: v[0],
+            policy_signal_precision: v[1],
+            competing_informed_dealers: v[2],
+            liquidity_flow_volatility: v[3],
+            dealer_inventory_aversion: v[4],
+        };
+        let base = evaluate_pasquariello_central_bank_intervention_microstructure_fx(&mk(x0));
+        assert!(base.permanent_signaling_impact_bps > 0.0);
+        assert!(base.transitory_spread_widening_bps > 0.0);
+        assert!(base.total_intervention_fx_move_bps > base.permanent_signaling_impact_bps);
+
+        let mut hi_sig = x0;
+        hi_sig[1] = 1.10;
+        let r_sig = evaluate_pasquariello_central_bank_intervention_microstructure_fx(&mk(hi_sig));
+        assert!(r_sig.permanent_signaling_impact_bps > base.permanent_signaling_impact_bps);
+        assert!(r_sig.transitory_spread_widening_bps < base.transitory_spread_widening_bps);
+
+        let dual_spec = PasquarielloCentralBankFxSpec {
+            intervention_order_size: Dual::<5>::variable(x0[0], 0),
+            policy_signal_precision: Dual::<5>::variable(x0[1], 1),
+            competing_informed_dealers: Dual::<5>::variable(x0[2], 2),
+            liquidity_flow_volatility: Dual::<5>::variable(x0[3], 3),
+            dealer_inventory_aversion: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_pasquariello_central_bank_intervention_microstructure_fx(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_pasquariello_central_bank_intervention_microstructure_fx(&mk(xp))
+                .total_intervention_fx_move_bps;
+            let ym = evaluate_pasquariello_central_bank_intervention_microstructure_fx(&mk(xm))
+                .total_intervention_fx_move_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.total_intervention_fx_move_bps.d[i].abs() > 1e-9);
+            assert!((ad.total_intervention_fx_move_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

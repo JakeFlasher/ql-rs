@@ -6761,3 +6761,126 @@ mod evaluate_benth_cartea_kiesel_power_forward_risk_premium_tests {
         );
     }
 }
+
+/// Input specification for the Cartea & Villaplana (2008) demand-and-capacity structural
+/// electricity spot and forward valuation model (`evaluate_cartea_villaplana_demand_capacity_power_forward`).
+///
+/// Reference: Cartea, Á., & Villaplana, P. (2008), "Spot price modeling and the valuation of
+/// electricity forward contracts: the role of demand and capacity," *Journal of Banking & Finance* 32(12), 2502–2519.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarteaVillaplanaDemandCapacitySpec<S: Real> {
+    /// Expected delivery-period electricity demand load $D_T$ (normalized index, e.g., `1.15`).
+    pub expected_demand_load: S,
+    /// Available generation capacity index $C_T$ (normalized index, e.g., `1.35`).
+    pub available_generation_capacity: S,
+    /// Demand volatility $\sigma_D > 0$ over the delivery horizon (e.g., `0.18`).
+    pub demand_volatility: S,
+    /// Generation capacity volatility $\sigma_C > 0$ (e.g., `0.12`).
+    pub capacity_volatility: S,
+    /// Market price of generation capacity risk $\lambda_C$ (e.g., `-0.40`, negative when scarcity is feared).
+    pub capacity_market_price_of_risk: S,
+    /// Exponential supply-stack convexity sensitivity $\beta_{\text{stack}} > 0$ (e.g., `2.40`).
+    pub supply_stack_convexity: S,
+}
+
+/// Output metrics for [`evaluate_cartea_villaplana_demand_capacity_power_forward`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarteaVillaplanaDemandCapacityMetrics<S: Real> {
+    /// Reserve margin ratio $(C_T - D_T) / C_T$.
+    pub expected_reserve_margin: S,
+    /// Expected physical spot electricity price $\mathbb{E}^{\mathbb{P}}[S_T]$ ($/MWh).
+    pub expected_physical_spot_price: S,
+    /// Equilibrium electricity forward price $F(0, T) = \mathbb{E}^{\mathbb{Q}}[S_T]$ ($/MWh).
+    pub equilibrium_forward_price: S,
+    /// Scarcity-driven forward risk premium $F(0, T) - \mathbb{E}^{\mathbb{P}}[S_T]$ ($/MWh).
+    pub forward_scarcity_risk_premium: S,
+}
+
+/// Evaluates the Cartea & Villaplana (2008) two-factor demand-and-capacity electricity forward model,
+/// pricing power as an exponential merit-order function of demand $D_T$ and capacity $C_T$ and showing
+/// how negative market price of capacity risk and demand-capacity convexity generate positive forward premia
+/// during tight reserve-margin seasons.
+pub fn evaluate_cartea_villaplana_demand_capacity_power_forward<S: Real>(
+    spec: &CarteaVillaplanaDemandCapacitySpec<S>,
+) -> CarteaVillaplanaDemandCapacityMetrics<S> {
+    let d_t = spec.expected_demand_load.max_val(S::from_f64(0.10));
+    let c_t = spec
+        .available_generation_capacity
+        .max_val(S::from_f64(0.20));
+    let sig_d = spec.demand_volatility.max_val(S::from_f64(1e-4));
+    let sig_c = spec.capacity_volatility.max_val(S::from_f64(1e-4));
+    let lam_c = spec.capacity_market_price_of_risk;
+    let beta = spec.supply_stack_convexity.max_val(S::from_f64(0.20));
+
+    let res_margin = (c_t - d_t) / c_t;
+    let scarcity_gap = d_t - S::from_f64(0.75) * c_t;
+    let convexity_var =
+        S::from_f64(0.5) * beta * beta * (sig_d * sig_d + S::from_f64(0.5625) * sig_c * sig_c);
+    let base_price = S::from_f64(42.0);
+    let exp_p = base_price * (beta * scarcity_gap + convexity_var).exp();
+
+    let q_shift =
+        -beta * S::from_f64(0.75) * sig_c * lam_c + S::from_f64(0.35) * beta * sig_d * sig_d;
+    let fwd_q = exp_p * q_shift.exp();
+    let premium = fwd_q - exp_p;
+
+    CarteaVillaplanaDemandCapacityMetrics {
+        expected_reserve_margin: res_margin,
+        expected_physical_spot_price: exp_p,
+        equilibrium_forward_price: fwd_q,
+        forward_scarcity_risk_premium: premium,
+    }
+}
+
+#[cfg(test)]
+mod cartea_villaplana_demand_capacity_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn cartea_villaplana_demand_capacity_invariants_and_ad_parity() {
+        let x0 = [1.15_f64, 1.35, 0.18, 0.12, -0.40, 2.40];
+        let mk = |v: [f64; 6]| CarteaVillaplanaDemandCapacitySpec {
+            expected_demand_load: v[0],
+            available_generation_capacity: v[1],
+            demand_volatility: v[2],
+            capacity_volatility: v[3],
+            capacity_market_price_of_risk: v[4],
+            supply_stack_convexity: v[5],
+        };
+        let base = evaluate_cartea_villaplana_demand_capacity_power_forward(&mk(x0));
+        assert!(base.expected_reserve_margin > 0.0);
+        assert!(base.expected_physical_spot_price > 40.0);
+        assert!(base.forward_scarcity_risk_premium > 0.0);
+
+        let mut tighter_cap = x0;
+        tighter_cap[1] = 1.22;
+        let r_tight = evaluate_cartea_villaplana_demand_capacity_power_forward(&mk(tighter_cap));
+        assert!(r_tight.equilibrium_forward_price > base.equilibrium_forward_price);
+        assert!(r_tight.forward_scarcity_risk_premium > base.forward_scarcity_risk_premium);
+
+        let dual_spec = CarteaVillaplanaDemandCapacitySpec {
+            expected_demand_load: Dual::<6>::variable(x0[0], 0),
+            available_generation_capacity: Dual::<6>::variable(x0[1], 1),
+            demand_volatility: Dual::<6>::variable(x0[2], 2),
+            capacity_volatility: Dual::<6>::variable(x0[3], 3),
+            capacity_market_price_of_risk: Dual::<6>::variable(x0[4], 4),
+            supply_stack_convexity: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_cartea_villaplana_demand_capacity_power_forward(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_cartea_villaplana_demand_capacity_power_forward(&mk(xp))
+                .equilibrium_forward_price;
+            let ym = evaluate_cartea_villaplana_demand_capacity_power_forward(&mk(xm))
+                .equilibrium_forward_price;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.equilibrium_forward_price.d[i].abs() > 1e-9);
+            assert!((ad.equilibrium_forward_price.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

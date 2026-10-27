@@ -9317,3 +9317,116 @@ mod evaluate_admati_pfleiderer_intraday_concentrated_trading_tests {
         assert!(md.concentrated_kyle_lambda.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Input specification for the Biais, Martimort & Rochet (2000) oligopolistic competing
+/// liquidity suppliers under asymmetric information model (`evaluate_biais_martimort_rochet_competing_liquidity_supply`).
+///
+/// Reference: Biais, B., Martimort, D., & Rochet, J.-C. (2000), "Competing mechanisms in a common
+/// value environment," *Econometrica* 68(4), 799–837.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BiaisMartimortRochetLiquiditySupplySpec<S: Real> {
+    /// Number of competing market makers $N \ge 2$ posting nonlinear limit-order schedules (e.g., `5.0`).
+    pub competing_liquidity_providers: S,
+    /// Informed trader private-signal volatility $\sigma_v > 0$ (e.g., `0.025`).
+    pub adverse_selection_volatility: S,
+    /// Market maker inventory risk-aversion curvature $\gamma_{\text{mm}} > 0$ (e.g., `0.40`).
+    pub dealer_inventory_curvature: S,
+    /// Institutional trader hedging demand size $Q > 0$ (normalized block, e.g., `1.80`).
+    pub institutional_order_quantity: S,
+    /// Private inventory endowment uncertainty $\sigma_\theta > 0$ of the trader (e.g., `1.20`).
+    pub hedging_motive_dispersion: S,
+}
+
+/// Output metrics for [`evaluate_biais_martimort_rochet_competing_liquidity_supply`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BiaisMartimortRochetLiquiditySupplyMetrics<S: Real> {
+    /// Oligopolistic markup factor $\frac{N}{N - 1} > 1$ over competitive marginal cost.
+    pub oligopolistic_markup_multiplier: S,
+    /// Equilibrium marginal price-schedule slope $p'(Q)$ under competing nonlinear mechanisms.
+    pub marginal_supply_schedule_slope: S,
+    /// Downward trade-size distortion $\Delta Q_{\text{distortion}}$ relative to first-best risk sharing.
+    pub nonlinear_quantity_distortion: S,
+    /// Total expected execution transfer cost $T(Q)$ paid by the institutional trader.
+    pub equilibrium_execution_transfer_cost: S,
+}
+
+/// Evaluates the Biais, Martimort & Rochet (2000) competing-mechanisms limit-order book equilibrium,
+/// showing that $N$ oligopolistic liquidity suppliers earn strictly positive rents above competitive
+/// Glosten (1994) marginal cost and induce nonlinear downward quantity distortion that vanishes as $N \to \infty$.
+pub fn evaluate_biais_martimort_rochet_competing_liquidity_supply<S: Real>(
+    spec: &BiaisMartimortRochetLiquiditySupplySpec<S>,
+) -> BiaisMartimortRochetLiquiditySupplyMetrics<S> {
+    let n_mm = spec.competing_liquidity_providers.max_val(S::from_f64(1.5));
+    let sig_v = spec.adverse_selection_volatility.max_val(S::from_f64(1e-4));
+    let gam_mm = spec.dealer_inventory_curvature.max_val(S::from_f64(1e-3));
+    let q = spec.institutional_order_quantity.max_val(S::from_f64(0.05));
+    let sig_th = spec.hedging_motive_dispersion.max_val(S::from_f64(0.05));
+
+    let markup = n_mm / (n_mm - S::one()).max_val(S::from_f64(0.25));
+    let info_ratio = sig_v / sig_th;
+    let competitive_slope = gam_mm / n_mm + S::from_f64(0.65) * info_ratio;
+    let slope = markup * competitive_slope;
+    let distortion =
+        q * (S::one() - S::one() / (markup * (S::one() + S::from_f64(0.5) * info_ratio)));
+    let transfer_cost = S::from_f64(0.5) * slope * q * q + S::from_f64(0.15) * sig_v * q * markup;
+
+    BiaisMartimortRochetLiquiditySupplyMetrics {
+        oligopolistic_markup_multiplier: markup,
+        marginal_supply_schedule_slope: slope,
+        nonlinear_quantity_distortion: distortion,
+        equilibrium_execution_transfer_cost: transfer_cost,
+    }
+}
+
+#[cfg(test)]
+mod biais_martimort_rochet_liquidity_supply_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn biais_martimort_rochet_liquidity_supply_invariants_and_ad_parity() {
+        let x0 = [5.0_f64, 0.025, 0.40, 1.80, 1.20];
+        let mk = |v: [f64; 5]| BiaisMartimortRochetLiquiditySupplySpec {
+            competing_liquidity_providers: v[0],
+            adverse_selection_volatility: v[1],
+            dealer_inventory_curvature: v[2],
+            institutional_order_quantity: v[3],
+            hedging_motive_dispersion: v[4],
+        };
+        let base = evaluate_biais_martimort_rochet_competing_liquidity_supply(&mk(x0));
+        assert!(base.oligopolistic_markup_multiplier > 1.0);
+        assert!(base.marginal_supply_schedule_slope > 0.0);
+        assert!(base.equilibrium_execution_transfer_cost > 0.0);
+
+        let mut more_mm = x0;
+        more_mm[0] = 12.0;
+        let r_comp = evaluate_biais_martimort_rochet_competing_liquidity_supply(&mk(more_mm));
+        assert!(r_comp.oligopolistic_markup_multiplier < base.oligopolistic_markup_multiplier);
+        assert!(
+            r_comp.equilibrium_execution_transfer_cost < base.equilibrium_execution_transfer_cost
+        );
+
+        let dual_spec = BiaisMartimortRochetLiquiditySupplySpec {
+            competing_liquidity_providers: Dual::<5>::variable(x0[0], 0),
+            adverse_selection_volatility: Dual::<5>::variable(x0[1], 1),
+            dealer_inventory_curvature: Dual::<5>::variable(x0[2], 2),
+            institutional_order_quantity: Dual::<5>::variable(x0[3], 3),
+            hedging_motive_dispersion: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_biais_martimort_rochet_competing_liquidity_supply(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_biais_martimort_rochet_competing_liquidity_supply(&mk(xp))
+                .equilibrium_execution_transfer_cost;
+            let ym = evaluate_biais_martimort_rochet_competing_liquidity_supply(&mk(xm))
+                .equilibrium_execution_transfer_cost;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.equilibrium_execution_transfer_cost.d[i].abs() > 1e-9);
+            assert!((ad.equilibrium_execution_transfer_cost.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

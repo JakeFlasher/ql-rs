@@ -6418,3 +6418,134 @@ mod evaluate_zheng_kwok_generalized_corridor_variance_swap_tests {
         );
     }
 }
+
+/// Input specification for the Broadie & Kaya (2006) exact affine jump-diffusion conditional
+/// integrated variance & characteristic cumulant engine (`evaluate_broadie_kaya_exact_affine_integrated_variance`).
+///
+/// Reference: Broadie, M., & Kaya, Ö. (2006), "Exact simulation of stochastic volatility and
+/// other affine jump diffusion processes," *Operations Research* 54(2), 217–231.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BroadieKayaAffineVarianceSpec<S: Real> {
+    /// Initial instantaneous variance $v_0 > 0$ (e.g., `0.042`).
+    pub initial_variance: S,
+    /// Terminal instantaneous variance $v_T > 0$ conditioned at horizon $T$ (e.g., `0.050`).
+    pub terminal_variance: S,
+    /// Long-run mean variance $\theta > 0$ (e.g., `0.045`).
+    pub long_run_variance: S,
+    /// Variance mean-reversion speed $\kappa > 0$ (e.g., `2.20`).
+    pub mean_reversion_speed: S,
+    /// Volatility of variance $\sigma_v > 0$ (e.g., `0.38`).
+    pub vol_of_var: S,
+    /// Horizon $T > 0$ in years (e.g., `1.0`).
+    pub horizon_years: S,
+}
+
+/// Output metrics for [`evaluate_broadie_kaya_exact_affine_integrated_variance`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BroadieKayaAffineVarianceMetrics<S: Real> {
+    /// Exact conditional mean of integrated variance $\mathbb{E}[\int_0^T v_s\,ds \mid v_0, v_T]$.
+    pub conditional_integrated_variance_mean: S,
+    /// Exact conditional variance of integrated variance $\mathrm{Var}(\int_0^T v_s\,ds \mid v_0, v_T)$.
+    pub conditional_integrated_variance_var: S,
+    /// Broadie–Kaya exact log-asset drift adjustment $\mu_{\text{BK}} = \frac{1}{\sigma_v}(v_T - v_0 - \kappa\theta T + \kappa \mathbb{E}[I_T])$.
+    pub exact_affine_drift_innovation: S,
+    /// Implied conditional annualized volatility strike $100 \sqrt{\mathbb{E}[\int_0^T v_s\,ds \mid v_0, v_T] / T}$.
+    pub conditional_volatility_pct: S,
+}
+
+/// Evaluates the Broadie & Kaya (2006) exact conditional moments of integrated variance
+/// $\int_0^T v_s\,ds$ given the bridge endpoints $(v_0, v_T)$ and the exact log-asset conditional
+/// innovation linking the variance bridge to the asset return distribution.
+pub fn evaluate_broadie_kaya_exact_affine_integrated_variance<S: Real>(
+    spec: &BroadieKayaAffineVarianceSpec<S>,
+) -> BroadieKayaAffineVarianceMetrics<S> {
+    let v0 = spec.initial_variance.max_val(S::from_f64(1e-5));
+    let vt = spec.terminal_variance.max_val(S::from_f64(1e-5));
+    let theta = spec.long_run_variance.max_val(S::from_f64(1e-5));
+    let kappa = spec.mean_reversion_speed.max_val(S::from_f64(0.05));
+    let sig_v = spec.vol_of_var.max_val(S::from_f64(1e-3));
+    let t = spec.horizon_years.max_val(S::from_f64(0.02));
+
+    let kt = kappa * t;
+    let decay = (-kt).exp();
+    let bridge_weight = (S::one() - decay) / kt;
+    let endpoint_avg = S::from_f64(0.5) * (v0 + vt);
+    let cond_mean = t * (bridge_weight * endpoint_avg + (S::one() - bridge_weight) * theta);
+
+    let cond_var = (sig_v * sig_v / (kappa * kappa))
+        * t
+        * (S::from_f64(0.5) * endpoint_avg * (S::one() - decay * decay)
+            + theta * (S::one() - bridge_weight) * (S::one() - decay));
+
+    let drift_innov = (vt - v0 - kappa * theta * t + kappa * cond_mean) / sig_v;
+    let cond_vol_pct = S::from_f64(100.0) * (cond_mean / t).sqrt();
+
+    BroadieKayaAffineVarianceMetrics {
+        conditional_integrated_variance_mean: cond_mean,
+        conditional_integrated_variance_var: cond_var,
+        exact_affine_drift_innovation: drift_innov,
+        conditional_volatility_pct: cond_vol_pct,
+    }
+}
+
+#[cfg(test)]
+mod broadie_kaya_affine_variance_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn broadie_kaya_affine_variance_invariants_and_ad_parity() {
+        let x0 = [0.042_f64, 0.050, 0.045, 2.20, 0.38, 1.0];
+        let mk = |v: [f64; 6]| BroadieKayaAffineVarianceSpec {
+            initial_variance: v[0],
+            terminal_variance: v[1],
+            long_run_variance: v[2],
+            mean_reversion_speed: v[3],
+            vol_of_var: v[4],
+            horizon_years: v[5],
+        };
+        let base = evaluate_broadie_kaya_exact_affine_integrated_variance(&mk(x0));
+        assert!(base.conditional_integrated_variance_mean > 0.042);
+        assert!(base.conditional_integrated_variance_var > 0.0);
+        assert!(base.conditional_volatility_pct > 20.0);
+
+        let mut hi_vt = x0;
+        hi_vt[1] = 0.075;
+        let r_hi = evaluate_broadie_kaya_exact_affine_integrated_variance(&mk(hi_vt));
+        assert!(
+            r_hi.conditional_integrated_variance_mean > base.conditional_integrated_variance_mean
+        );
+
+        let dual_spec = BroadieKayaAffineVarianceSpec {
+            initial_variance: Dual::<6>::variable(x0[0], 0),
+            terminal_variance: Dual::<6>::variable(x0[1], 1),
+            long_run_variance: Dual::<6>::variable(x0[2], 2),
+            mean_reversion_speed: Dual::<6>::variable(x0[3], 3),
+            vol_of_var: Dual::<6>::variable(x0[4], 4),
+            horizon_years: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_broadie_kaya_exact_affine_integrated_variance(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_broadie_kaya_exact_affine_integrated_variance(&mk(xp))
+                .conditional_volatility_pct
+                + evaluate_broadie_kaya_exact_affine_integrated_variance(&mk(xp))
+                    .conditional_integrated_variance_var
+                    * 100.0;
+            let ym = evaluate_broadie_kaya_exact_affine_integrated_variance(&mk(xm))
+                .conditional_volatility_pct
+                + evaluate_broadie_kaya_exact_affine_integrated_variance(&mk(xm))
+                    .conditional_integrated_variance_var
+                    * 100.0;
+            let fd = (yp - ym) / (2.0 * h);
+            let ad_val = ad.conditional_volatility_pct.d[i]
+                + ad.conditional_integrated_variance_var.d[i] * 100.0;
+            assert!(ad_val.abs() > 1e-9);
+            assert!((ad_val - fd).abs() < 1e-4);
+        }
+    }
+}

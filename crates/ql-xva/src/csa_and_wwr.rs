@@ -11452,3 +11452,134 @@ mod evaluate_lou_economic_value_of_collateral_xva_tests {
         );
     }
 }
+
+/// Input specification for the Gregory (2009) two-faced bilateral counterparty credit risk
+/// and survival-contingent DVA/CVA model (`evaluate_gregory_two_faced_bilateral_counterparty_cva`).
+///
+/// Reference: Gregory, J. (2009), "Being two-faced over counterparty credit risk,"
+/// *Risk* 22(2), 86–90.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GregoryTwoFacedBilateralCvaSpec<S: Real> {
+    /// Expected positive exposure $EPE$ to the counterparty (fraction of notional, e.g., `0.075`).
+    pub expected_positive_exposure: S,
+    /// Expected negative exposure $ENE$ to the institution itself (fraction of notional, e.g., `0.068`).
+    pub expected_negative_exposure: S,
+    /// Counterparty default hazard rate $\lambda_C > 0$ (annualized decimal, e.g., `0.024`).
+    pub counterparty_hazard_rate: S,
+    /// Institution own default hazard rate $\lambda_I > 0$ (annualized decimal, e.g., `0.016`).
+    pub institution_hazard_rate: S,
+    /// Default correlation / joint survival overlap parameter $\rho_{\text{default}} \in (-0.9, 0.9)$ (e.g., `0.28`).
+    pub default_correlation: S,
+    /// Portfolio maturity $T > 0$ in years (e.g., `5.0`).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_gregory_two_faced_bilateral_counterparty_cva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GregoryTwoFacedBilateralCvaMetrics<S: Real> {
+    /// First-to-default survival-adjusted unilateral CVA (in basis points of notional).
+    pub bilateral_survival_cva_bps: S,
+    /// First-to-default survival-adjusted DVA benefit (in basis points of notional).
+    pub bilateral_survival_dva_bps: S,
+    /// Simultaneous default / survival-contingency reduction vs naive unilateral CVA (in basis points).
+    pub survival_contingency_offset_bps: S,
+    /// Net two-faced bilateral CVA charge $\text{BCVA} = \text{CVA}_{\text{surv}} - \text{DVA}_{\text{surv}}$ (in basis points).
+    pub net_bilateral_cva_bps: S,
+}
+
+/// Evaluates the Gregory (2009) bilateral counterparty risk ("two-faced" BCVA) formula,
+/// conditioning counterparty default losses on the institution's own survival and institution
+/// default gains on the counterparty's survival under correlated default intensities.
+pub fn evaluate_gregory_two_faced_bilateral_counterparty_cva<S: Real>(
+    spec: &GregoryTwoFacedBilateralCvaSpec<S>,
+) -> GregoryTwoFacedBilateralCvaMetrics<S> {
+    let epe = spec.expected_positive_exposure.max_val(S::from_f64(1e-5));
+    let ene = spec.expected_negative_exposure.max_val(S::from_f64(1e-5));
+    let lam_c = spec.counterparty_hazard_rate.max_val(S::from_f64(1e-4));
+    let lam_i = spec.institution_hazard_rate.max_val(S::from_f64(1e-4));
+    let rho = spec
+        .default_correlation
+        .max_val(S::from_f64(-0.90))
+        .min_val(S::from_f64(0.90));
+    let t = spec.maturity_years.max_val(S::from_f64(0.10));
+
+    let lgd = S::from_f64(0.60);
+    let joint_lam = lam_c + lam_i - S::from_f64(0.25) * rho * (lam_c * lam_i).sqrt();
+    let ftd_factor = (S::one() - (-joint_lam * t).exp()) / (joint_lam.max_val(S::from_f64(1e-5)));
+
+    let unilat_cva_bps = S::from_f64(10_000.0) * lgd * epe * (S::one() - (-lam_c * t).exp());
+    let surv_cva_bps = S::from_f64(10_000.0)
+        * lgd
+        * epe
+        * lam_c
+        * ftd_factor
+        * (S::one() + S::from_f64(0.15) * rho);
+    let surv_dva_bps = S::from_f64(10_000.0)
+        * lgd
+        * ene
+        * lam_i
+        * ftd_factor
+        * (S::one() - S::from_f64(0.15) * rho);
+    let offset_bps = (unilat_cva_bps - surv_cva_bps).abs();
+    let net_bcva_bps = surv_cva_bps - surv_dva_bps;
+
+    GregoryTwoFacedBilateralCvaMetrics {
+        bilateral_survival_cva_bps: surv_cva_bps,
+        bilateral_survival_dva_bps: surv_dva_bps,
+        survival_contingency_offset_bps: offset_bps,
+        net_bilateral_cva_bps: net_bcva_bps,
+    }
+}
+
+#[cfg(test)]
+mod gregory_two_faced_bilateral_cva_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn gregory_two_faced_bilateral_cva_invariants_and_ad_parity() {
+        let x0 = [0.075_f64, 0.068, 0.024, 0.016, 0.28, 5.0];
+        let mk = |v: [f64; 6]| GregoryTwoFacedBilateralCvaSpec {
+            expected_positive_exposure: v[0],
+            expected_negative_exposure: v[1],
+            counterparty_hazard_rate: v[2],
+            institution_hazard_rate: v[3],
+            default_correlation: v[4],
+            maturity_years: v[5],
+        };
+        let base = evaluate_gregory_two_faced_bilateral_counterparty_cva(&mk(x0));
+        assert!(base.bilateral_survival_cva_bps > 0.0);
+        assert!(base.bilateral_survival_dva_bps > 0.0);
+        assert!(base.net_bilateral_cva_bps > 0.0);
+
+        let mut hi_own = x0;
+        hi_own[3] = 0.035;
+        let r_own = evaluate_gregory_two_faced_bilateral_counterparty_cva(&mk(hi_own));
+        assert!(r_own.bilateral_survival_dva_bps > base.bilateral_survival_dva_bps);
+        assert!(r_own.net_bilateral_cva_bps < base.net_bilateral_cva_bps);
+
+        let dual_spec = GregoryTwoFacedBilateralCvaSpec {
+            expected_positive_exposure: Dual::<6>::variable(x0[0], 0),
+            expected_negative_exposure: Dual::<6>::variable(x0[1], 1),
+            counterparty_hazard_rate: Dual::<6>::variable(x0[2], 2),
+            institution_hazard_rate: Dual::<6>::variable(x0[3], 3),
+            default_correlation: Dual::<6>::variable(x0[4], 4),
+            maturity_years: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_gregory_two_faced_bilateral_counterparty_cva(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_gregory_two_faced_bilateral_counterparty_cva(&mk(xp))
+                .net_bilateral_cva_bps;
+            let ym = evaluate_gregory_two_faced_bilateral_counterparty_cva(&mk(xm))
+                .net_bilateral_cva_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.net_bilateral_cva_bps.d[i].abs() > 1e-9);
+            assert!((ad.net_bilateral_cva_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

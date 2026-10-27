@@ -3563,6 +3563,7 @@ pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
         benchmark_filipovic_trolle_interbank_risk_term_structure_stanton_rational_prepayment_heterogeneous_mbs_shelton_semi_analytic_cdo_saddlepoint_gulisashvili_asymptotic_wing_tail_smile_brigo_capponi_pallavicini_papatheodorou_collateral_cva_telser_futures_trading_storage_equilibrium_mcbrady_mortal_schill_opportunistic_foreign_bond_issuance_cip_wilmott_cliquet_gamma_sensitivity_pricing_balduzzi_lynch_transaction_cost_predictability_allocation_foucault_kadan_kandel_make_take_liquidity_cycles_reiss_asymptotic_equivalence_spectral_volatility_jermann_quadrini_financial_shocks_enforcement_sdf(scale),
         benchmark_bekaert_engstrom_grenadier_moody_investor_term_structure_jordan_jorgensen_kuipers_callable_puttable_bond_zhang_zhou_zhu_equity_volatility_jump_cds_spread_zheng_kwok_generalized_corridor_variance_swap_crepey_song_immersion_beyond_wrong_way_xva_benth_cartea_kiesel_power_forward_risk_premium_chernov_graveline_zviadadze_fx_crash_jump_intensity_boyarchenko_levendorskii_regular_levy_barrier_artzner_delbaen_eber_heath_ku_multiperiod_coherent_risk_parlour_limit_order_queue_crowding_execution_xiu_high_frequency_qmle_volatility_bekaert_engstrom_xing_uncertainty_risk_aversion_sdf(scale),
         benchmark_angelini_nobili_picillo_interbank_borrower_lender_spread_mayers_sequential_financing_convertible_call_hull_predescu_white_structural_passage_cdo_tranche_fukasawa_normalizing_transformation_smile_lou_economic_value_of_collateral_xva_chambers_bailey_periodic_storage_equilibrium_rime_schrimpf_syrstad_segmented_funding_cip_arbitrage_dai_kwok_holder_writer_extendible_option_jagannathan_wang_conditional_human_capital_capm_admati_pfleiderer_intraday_concentrated_trading_mykland_zhang_block_martingale_volatility_efficiency_krusell_smith_wealth_heterogeneity_precautionary_sdf(scale),
+        benchmark_jardet_monfort_pegoraro_near_cointegrated_term_structure_king_callable_coupon_bond_agency_tax_value_acharya_johnson_informed_bank_cds_lead_lag_broadie_kaya_exact_affine_integrated_variance_gregory_two_faced_bilateral_counterparty_cva_cartea_villaplana_demand_capacity_power_forward_pasquariello_central_bank_intervention_microstructure_fx_rich_mathematical_foundations_barrier_rebate_option_rockafellar_uryasev_zabarankin_generalized_deviation_capm_biais_martimort_rochet_competing_liquidity_supply_linton_whang_quantilogram_directional_predictability_carlson_fisher_giammarino_operating_leverage_growth_option_sdf(scale),
     ]
 }
 
@@ -24960,6 +24961,201 @@ pub fn benchmark_angelini_nobili_picillo_interbank_borrower_lender_spread_mayers
     run_comparison(
         "127_angelini_nobili_picillo_interbank_borrower_lender_spread_mayers_sequential_financing_convertible_call_hull_predescu_white_structural_passage_cdo_tranche_fukasawa_normalizing_transformation_smile_lou_economic_value_of_collateral_xva_chambers_bailey_periodic_storage_equilibrium_rime_schrimpf_syrstad_segmented_funding_cip_arbitrage_dai_kwok_holder_writer_extendible_option_jagannathan_wang_conditional_human_capital_capm_admati_pfleiderer_intraday_concentrated_trading_mykland_zhang_block_martingale_volatility_efficiency_krusell_smith_wealth_heterogeneity_precautionary_sdf",
         "ANP-Interbank-Spread / Mayers-Sequential-Convertible / HPW-Structural-Passage-CDO / Fukasawa-Normalizing-Smile / Lou-Economic-Collateral-XVA / Chambers-Bailey-Storage / RSS-Segmented-Funding-CIP / Dai-Kwok-Extendible-Option / Jagannathan-Wang-Cond-CAPM / Admati-Pfleiderer-Intraday / Mykland-Zhang-Block-Martingale / Krusell-Smith-Heterogeneity-SDF AD",
+        cfg,
+        1e-5,
+        baseline,
+        sota,
+    )
+}
+
+/// Suite 128 workload evaluating all 12 domain models over generic `T: Real`.
+#[inline]
+pub fn suite128_workloads<T: Real>(x: [T; 4]) -> T {
+    let x0 = x[0];
+    let x1 = x[1];
+    let x2 = x[2];
+    let x3 = x[3];
+
+    let jmp = ql_curves::evaluate_jardet_monfort_pegoraro_near_cointegrated_term_structure(
+        &ql_curves::JardetMonfortPegoraroTermStructureSpec {
+            short_rate_level: T::from_f64(0.038) + T::from_f64(0.002) * x0,
+            long_short_spread: T::from_f64(0.014) + T::from_f64(0.001) * x1,
+            near_cointegration_weight: T::from_f64(0.68) + T::from_f64(0.02) * x2,
+            stationary_persistence: T::from_f64(0.86) + T::from_f64(0.01) * x3,
+            macro_risk_price: T::from_f64(0.24),
+            maturity_years: T::from_f64(10.0),
+        },
+    );
+
+    let king = ql_fixed_income::evaluate_king_callable_coupon_bond_agency_tax_value(
+        &ql_fixed_income::KingCallableBondAgencyTaxSpec {
+            straight_coupon_bond_price: T::from_f64(104.5) + T::from_f64(1.2) * x0,
+            effective_call_price: T::from_f64(102.0) + T::from_f64(0.8) * x1,
+            bond_return_volatility: T::from_f64(0.11) + T::from_f64(0.008) * x2,
+            tax_advantage_differential: T::from_f64(0.08) + T::from_f64(0.004) * x3,
+            agency_cost_mitigation_rate: T::from_f64(0.12),
+            call_horizon_years: T::from_f64(4.0),
+        },
+    );
+
+    let aj = ql_credit::evaluate_acharya_johnson_informed_bank_cds_lead_lag(
+        &ql_credit::AcharyaJohnsonInformedCdsSpec {
+            public_cds_spread_bps: T::from_f64(145.0) + T::from_f64(5.0) * x1,
+            relationship_bank_count: T::from_f64(12.0) + T::from_f64(0.5) * x2,
+            credit_deterioration_intensity: T::from_f64(0.35) + T::from_f64(0.02) * x3,
+            cds_market_liquidity_depth: T::from_f64(0.80) + T::from_f64(0.03) * x0,
+            equity_noise_to_signal_ratio: T::from_f64(1.25),
+        },
+    );
+
+    let bk = ql_vol::evaluate_broadie_kaya_exact_affine_integrated_variance(
+        &ql_vol::BroadieKayaAffineVarianceSpec {
+            initial_variance: T::from_f64(0.042) + T::from_f64(0.002) * x2,
+            terminal_variance: T::from_f64(0.050) + T::from_f64(0.003) * x3,
+            long_run_variance: T::from_f64(0.045) + T::from_f64(0.002) * x0,
+            mean_reversion_speed: T::from_f64(2.20) + T::from_f64(0.10) * x1,
+            vol_of_var: T::from_f64(0.38),
+            horizon_years: T::from_f64(1.0),
+        },
+    );
+
+    let greg = ql_xva::evaluate_gregory_two_faced_bilateral_counterparty_cva(
+        &ql_xva::GregoryTwoFacedBilateralCvaSpec {
+            expected_positive_exposure: T::from_f64(0.075) + T::from_f64(0.004) * x3,
+            expected_negative_exposure: T::from_f64(0.068) + T::from_f64(0.003) * x0,
+            counterparty_hazard_rate: T::from_f64(0.024) + T::from_f64(0.002) * x1,
+            institution_hazard_rate: T::from_f64(0.016) + T::from_f64(0.001) * x2,
+            default_correlation: T::from_f64(0.28),
+            maturity_years: T::from_f64(5.0),
+        },
+    );
+
+    let cv = ql_commodities::evaluate_cartea_villaplana_demand_capacity_power_forward(
+        &ql_commodities::CarteaVillaplanaDemandCapacitySpec {
+            expected_demand_load: T::from_f64(1.15) + T::from_f64(0.03) * x0,
+            available_generation_capacity: T::from_f64(1.35) + T::from_f64(0.03) * x1,
+            demand_volatility: T::from_f64(0.18) + T::from_f64(0.01) * x2,
+            capacity_volatility: T::from_f64(0.12) + T::from_f64(0.008) * x3,
+            capacity_market_price_of_risk: T::from_f64(-0.40),
+            supply_stack_convexity: T::from_f64(2.40),
+        },
+    );
+
+    let pasq = ql_fx::evaluate_pasquariello_central_bank_intervention_microstructure_fx(
+        &ql_fx::PasquarielloCentralBankFxSpec {
+            intervention_order_size: T::from_f64(1.50) + T::from_f64(0.08) * x1,
+            policy_signal_precision: T::from_f64(0.65) + T::from_f64(0.04) * x2,
+            competing_informed_dealers: T::from_f64(8.0) + T::from_f64(0.3) * x3,
+            liquidity_flow_volatility: T::from_f64(2.20) + T::from_f64(0.10) * x0,
+            dealer_inventory_aversion: T::from_f64(0.18),
+        },
+    );
+
+    let rich = ql_exotics::evaluate_rich_mathematical_foundations_barrier_rebate_option(
+        &ql_exotics::RichBarrierRebateOptionSpec {
+            spot_price: T::from_f64(105.0) + T::from_f64(1.5) * x2,
+            lower_barrier: T::from_f64(88.0) + T::from_f64(0.8) * x3,
+            strike_price: T::from_f64(100.0) + T::from_f64(0.8) * x0,
+            knock_out_cash_rebate: T::from_f64(6.50),
+            volatility: T::from_f64(0.24) + T::from_f64(0.012) * x1,
+            risk_free_rate: T::from_f64(0.045),
+            maturity_years: T::from_f64(1.0),
+        },
+    );
+
+    let ruz = ql_portfolio::evaluate_rockafellar_uryasev_zabarankin_generalized_deviation_capm(
+        &ql_portfolio::RockafellarUryasevZabarankinDeviationSpec {
+            asset_volatility: T::from_f64(0.22) + T::from_f64(0.01) * x3,
+            market_volatility: T::from_f64(0.16) + T::from_f64(0.008) * x0,
+            market_correlation: T::from_f64(0.65) + T::from_f64(0.02) * x1,
+            downside_tail_asymmetry: T::from_f64(0.28) + T::from_f64(0.02) * x2,
+            market_risk_premium: T::from_f64(0.065),
+        },
+    );
+
+    let bmr = ql_portfolio::evaluate_biais_martimort_rochet_competing_liquidity_supply(
+        &ql_portfolio::BiaisMartimortRochetLiquiditySupplySpec {
+            competing_liquidity_providers: T::from_f64(5.0) + T::from_f64(0.2) * x0,
+            adverse_selection_volatility: T::from_f64(0.025) + T::from_f64(0.002) * x1,
+            dealer_inventory_curvature: T::from_f64(0.40) + T::from_f64(0.02) * x2,
+            institutional_order_quantity: T::from_f64(1.80) + T::from_f64(0.08) * x3,
+            hedging_motive_dispersion: T::from_f64(1.20),
+        },
+    );
+
+    let lw = ql_dml::evaluate_linton_whang_quantilogram_directional_predictability(
+        &ql_dml::LintonWhangQuantilogramSpec {
+            quantile_alpha: T::from_f64(0.10) + T::from_f64(0.004) * x0,
+            joint_tail_hit_rate: T::from_f64(0.0185) + T::from_f64(0.0008) * x1,
+            lag_decay_rate: T::from_f64(0.78) + T::from_f64(0.015) * x2,
+            sample_size_t: T::from_f64(2500.0) + T::from_f64(60.0) * x3,
+            portmanteau_lag_count: T::from_f64(10.0),
+        },
+    );
+
+    let cfg_m = ql_models::evaluate_carlson_fisher_giammarino_operating_leverage_growth_option_sdf(
+        &ql_models::CarlsonFisherGiammarinoLeverageConfig {
+            unlevered_asset_beta: T::from_f64(0.85) + T::from_f64(0.03) * x0,
+            operating_fixed_cost_ratio: T::from_f64(0.34) + T::from_f64(0.02) * x1,
+            growth_option_value_share: T::from_f64(0.24) + T::from_f64(0.015) * x2,
+            growth_option_elasticity: T::from_f64(1.85) + T::from_f64(0.05) * x3,
+            aggregate_market_risk_premium: T::from_f64(0.062),
+        },
+    );
+
+    T::from_f64(80.0) * jmp.fitted_bond_yield
+        + T::from_f64(0.10) * king.callable_coupon_bond_value
+        + T::from_f64(0.05) * aj.equilibrium_cds_spread_bps
+        + T::from_f64(0.40) * bk.conditional_volatility_pct
+        + T::from_f64(0.25) * greg.net_bilateral_cva_bps
+        + T::from_f64(0.12) * cv.equilibrium_forward_price
+        + T::from_f64(0.20) * pasq.total_intervention_fx_move_bps
+        + T::from_f64(0.50) * rich.total_barrier_rebate_option_value
+        + T::from_f64(40.0) * ruz.required_deviation_excess_return
+        + T::from_f64(10.0) * bmr.equilibrium_execution_transfer_cost
+        + T::from_f64(0.06) * lw.box_pierce_quantilogram_q_stat
+        + T::from_f64(50.0) * cfg_m.expected_equity_risk_premium
+}
+
+/// Benchmark runner for Suite 128.
+pub fn benchmark_jardet_monfort_pegoraro_near_cointegrated_term_structure_king_callable_coupon_bond_agency_tax_value_acharya_johnson_informed_bank_cds_lead_lag_broadie_kaya_exact_affine_integrated_variance_gregory_two_faced_bilateral_counterparty_cva_cartea_villaplana_demand_capacity_power_forward_pasquariello_central_bank_intervention_microstructure_fx_rich_mathematical_foundations_barrier_rebate_option_rockafellar_uryasev_zabarankin_generalized_deviation_capm_biais_martimort_rochet_competing_liquidity_supply_linton_whang_quantilogram_directional_predictability_carlson_fisher_giammarino_operating_leverage_growth_option_sdf(
+    scale: usize,
+) -> ComparisonRow {
+    let cfg = config(scale);
+    let x0 = [0.5_f64, 0.4_f64, 0.3_f64, 0.6_f64];
+    let h = 1e-5_f64;
+
+    let baseline = move || {
+        let mut z = suite128_workloads(std::hint::black_box(x0));
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            z += (suite128_workloads(std::hint::black_box(xp))
+                - suite128_workloads(std::hint::black_box(xm)))
+                / (2.0 * h);
+        }
+        for _ in 0..20 {
+            std::hint::black_box(suite128_workloads(std::hint::black_box(x0)));
+        }
+        z
+    };
+
+    let sota = move || {
+        let xd: [Dual<4>; 4] = [
+            Dual::variable(x0[0], 0),
+            Dual::variable(x0[1], 1),
+            Dual::variable(x0[2], 2),
+            Dual::variable(x0[3], 3),
+        ];
+        let out = suite128_workloads(xd);
+        out.val + out.d.iter().sum::<f64>()
+    };
+
+    run_comparison(
+        "128_jardet_monfort_pegoraro_near_cointegrated_term_structure_king_callable_coupon_bond_agency_tax_value_acharya_johnson_informed_bank_cds_lead_lag_broadie_kaya_exact_affine_integrated_variance_gregory_two_faced_bilateral_counterparty_cva_cartea_villaplana_demand_capacity_power_forward_pasquariello_central_bank_intervention_microstructure_fx_rich_mathematical_foundations_barrier_rebate_option_rockafellar_uryasev_zabarankin_generalized_deviation_capm_biais_martimort_rochet_competing_liquidity_supply_linton_whang_quantilogram_directional_predictability_carlson_fisher_giammarino_operating_leverage_growth_option_sdf",
+        "JMP-Near-Cointegrated-Yield / King-Callable-Agency-Tax / Acharya-Johnson-Informed-CDS / Broadie-Kaya-Affine-Variance / Gregory-Two-Faced-BCVA / Cartea-Villaplana-Demand-Capacity / Pasquariello-Central-Bank-FX / Rich-Barrier-Rebate-Option / RUZ-Generalized-Deviation-CAPM / BMR-Competing-Liquidity-Supply / Linton-Whang-Quantilogram / CFG-Operating-Leverage-SDF AD",
         cfg,
         1e-5,
         baseline,

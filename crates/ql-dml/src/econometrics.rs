@@ -10879,3 +10879,120 @@ mod evaluate_mykland_zhang_block_martingale_volatility_efficiency_tests {
         );
     }
 }
+
+/// Input specification for the Linton & Whang (2007) quantilogram directional
+/// predictability and Box–Pierce portmanteau statistic (`evaluate_linton_whang_quantilogram_directional_predictability`).
+///
+/// Reference: Linton, O., & Whang, Y.-J. (2007), "The quantilogram: With an application to
+/// evaluating directional predictability," *Journal of Econometrics* 141(1), 250–282.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LintonWhangQuantilogramSpec<S: Real> {
+    /// Quantile level $\alpha \in (0.01, 0.50)$ defining the indicator hit $\psi_\alpha(y_t - \hat{\mu}_\alpha)$ (e.g., `0.10`).
+    pub quantile_alpha: S,
+    /// Empirical joint hit rate $\hat{p}_{11}(k) = \frac{1}{T}\sum \mathbf{1}(y_t < q_\alpha, y_{t-k} < q_\alpha)$ (e.g., `0.0185`).
+    pub joint_tail_hit_rate: S,
+    /// Autoregressive decay rate $\gamma_{\text{lag}} \in (0, 1)$ across $K$ lags in the portmanteau sum (e.g., `0.78`).
+    pub lag_decay_rate: S,
+    /// Effective sample size $T_{\text{obs}} > 50$ (e.g., `2500.0`).
+    pub sample_size_t: S,
+    /// Number of portmanteau lags $K \ge 1$ (e.g., `10.0`).
+    pub portmanteau_lag_count: S,
+}
+
+/// Output metrics for [`evaluate_linton_whang_quantilogram_directional_predictability`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LintonWhangQuantilogramMetrics<S: Real> {
+    /// First-lag sample quantilogram $\hat{\rho}_\alpha(1) = \frac{\hat{p}_{11}(1) - \alpha^2}{\alpha(1 - \alpha)}$.
+    pub first_lag_quantilogram: S,
+    /// Asymptotic standard error $1 / \sqrt{T_{\text{obs}}}$ under the directional unpredictability null.
+    pub null_asymptotic_se: S,
+    /// Multi-lag Box–Pierce quantilogram portmanteau test statistic $Q_\alpha(K) = T \sum_{k=1}^K \hat{\rho}_\alpha(k)^2$.
+    pub box_pierce_quantilogram_q_stat: S,
+    /// Standardized directional predictability z-score $\sqrt{T_{\text{obs}}}\,\hat{\rho}_\alpha(1)$.
+    pub directional_predictability_z_score: S,
+}
+
+/// Evaluates the Linton & Whang (2007) quantilogram $\hat{\rho}_\alpha(k)$ and its multi-lag
+/// Box–Pierce portmanteau statistic $Q_\alpha(K)$ for testing directional predictability in
+/// heavy-tailed financial return series without moment assumptions.
+pub fn evaluate_linton_whang_quantilogram_directional_predictability<S: Real>(
+    spec: &LintonWhangQuantilogramSpec<S>,
+) -> LintonWhangQuantilogramMetrics<S> {
+    let alpha = spec
+        .quantile_alpha
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.49));
+    let p11 = spec.joint_tail_hit_rate.max_val(S::from_f64(1e-5));
+    let gam = spec
+        .lag_decay_rate
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.98));
+    let t_obs = spec.sample_size_t.max_val(S::from_f64(50.0));
+    let k_lags = spec.portmanteau_lag_count.max_val(S::from_f64(1.0));
+
+    let denom = alpha * (S::one() - alpha);
+    let rho1 = (p11 - alpha * alpha) / denom;
+    let gam_sq = gam * gam;
+    let geom_sum =
+        (S::one() - (gam_sq.ln() * k_lags).exp()) / (S::one() - gam_sq).max_val(S::from_f64(1e-4));
+    let q_stat = t_obs * rho1 * rho1 * geom_sum;
+    let null_se = S::one() / t_obs.sqrt();
+    let z_score = rho1 / null_se;
+
+    LintonWhangQuantilogramMetrics {
+        first_lag_quantilogram: rho1,
+        null_asymptotic_se: null_se,
+        box_pierce_quantilogram_q_stat: q_stat,
+        directional_predictability_z_score: z_score,
+    }
+}
+
+#[cfg(test)]
+mod linton_whang_quantilogram_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn linton_whang_quantilogram_invariants_and_ad_parity() {
+        let x0 = [0.10_f64, 0.0185, 0.78, 2500.0, 10.0];
+        let mk = |v: [f64; 5]| LintonWhangQuantilogramSpec {
+            quantile_alpha: v[0],
+            joint_tail_hit_rate: v[1],
+            lag_decay_rate: v[2],
+            sample_size_t: v[3],
+            portmanteau_lag_count: v[4],
+        };
+        let base = evaluate_linton_whang_quantilogram_directional_predictability(&mk(x0));
+        assert!(base.first_lag_quantilogram > 0.0);
+        assert!(base.box_pierce_quantilogram_q_stat > 0.0);
+        assert!(base.directional_predictability_z_score > 1.96);
+
+        let mut null_case = x0;
+        null_case[1] = 0.010;
+        let r_null = evaluate_linton_whang_quantilogram_directional_predictability(&mk(null_case));
+        assert!(r_null.first_lag_quantilogram.abs() < 1e-12);
+
+        let dual_spec = LintonWhangQuantilogramSpec {
+            quantile_alpha: Dual::<5>::variable(x0[0], 0),
+            joint_tail_hit_rate: Dual::<5>::variable(x0[1], 1),
+            lag_decay_rate: Dual::<5>::variable(x0[2], 2),
+            sample_size_t: Dual::<5>::variable(x0[3], 3),
+            portmanteau_lag_count: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_linton_whang_quantilogram_directional_predictability(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_linton_whang_quantilogram_directional_predictability(&mk(xp))
+                .box_pierce_quantilogram_q_stat;
+            let ym = evaluate_linton_whang_quantilogram_directional_predictability(&mk(xm))
+                .box_pierce_quantilogram_q_stat;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.box_pierce_quantilogram_q_stat.d[i].abs() > 1e-9);
+            assert!((ad.box_pierce_quantilogram_q_stat.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

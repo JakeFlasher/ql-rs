@@ -11179,3 +11179,124 @@ mod evaluate_krusell_smith_wealth_heterogeneity_precautionary_sdf_tests {
         );
     }
 }
+
+/// Input configuration for the Carlson, Fisher & Giammarino (2004) real-options
+/// operating leverage and book-to-market cross-sectional SDF model (`evaluate_carlson_fisher_giammarino_operating_leverage_growth_option_sdf`).
+///
+/// Reference: Carlson, M., Fisher, A., & Giammarino, R. (2004), "Corporate investment and
+/// asset price dynamics: Implications for the cross-section of returns," *Journal of Finance* 59(6), 2577–2603.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarlsonFisherGiammarinoLeverageConfig<S: Real> {
+    /// Unlevered underlying asset beta $\beta_A > 0$ (e.g., `0.85`).
+    pub unlevered_asset_beta: S,
+    /// Present value of fixed operating costs relative to assets-in-place $F_{\text{op}} / V_{\text{AIP}} \in (0, 0.85)$ (e.g., `0.34`).
+    pub operating_fixed_cost_ratio: S,
+    /// Present value of irreversible expansion growth options relative to firm value $V_{\text{GO}} / V_{\text{firm}} \in (0, 0.70)$ (e.g., `0.24`).
+    pub growth_option_value_share: S,
+    /// Expansion option elasticity $\eta_{\text{GO}} > 1$ to aggregate demand shocks (e.g., `1.85`).
+    pub growth_option_elasticity: S,
+    /// Aggregate market risk premium $\lambda_M > 0$ (annualized decimal, e.g., `0.062`).
+    pub aggregate_market_risk_premium: S,
+}
+
+/// Output report for [`evaluate_carlson_fisher_giammarino_operating_leverage_growth_option_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarlsonFisherGiammarinoLeverageReport<S: Real> {
+    /// Assets-in-place operating-levered beta $\beta_{\text{AIP}} = \beta_A (1 + \frac{F_{\text{op}}}{V_{\text{AIP}} - F_{\text{op}}})$.
+    pub operating_levered_aip_beta: S,
+    /// Implied book-to-market ratio $B / M \propto (1 - V_{\text{GO}}/V_{\text{firm}}) / (1 - F_{\text{op}}/V_{\text{AIP}})$.
+    pub implied_book_to_market_ratio: S,
+    /// Total conditional firm equity beta $\beta_E$ combining operating leverage and growth options.
+    pub conditional_equity_beta: S,
+    /// Equilibrium expected equity excess return $\mathbb{E}_t[R_e - r_f]$ (annualized decimal).
+    pub expected_equity_risk_premium: S,
+}
+
+/// Evaluates the Carlson, Fisher & Giammarino (2004) real-options asset pricing model,
+/// showing how irreversible capacity expansion converts high-elasticity growth options into
+/// fixed-cost assets-in-place, generating the empirical book-to-market value premium via
+/// endogenous operating leverage.
+pub fn evaluate_carlson_fisher_giammarino_operating_leverage_growth_option_sdf<S: Real>(
+    cfg: &CarlsonFisherGiammarinoLeverageConfig<S>,
+) -> CarlsonFisherGiammarinoLeverageReport<S> {
+    let beta_a = cfg.unlevered_asset_beta.max_val(S::from_f64(0.05));
+    let f_ratio = cfg
+        .operating_fixed_cost_ratio
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.85));
+    let go_share = cfg
+        .growth_option_value_share
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.75));
+    let eta_go = cfg.growth_option_elasticity.max_val(S::from_f64(1.01));
+    let lam_m = cfg.aggregate_market_risk_premium.max_val(S::from_f64(1e-4));
+
+    let op_lev_mult = S::one() / (S::one() - f_ratio);
+    let beta_aip = beta_a * op_lev_mult;
+    let beta_go = beta_a * eta_go;
+    let aip_share = S::one() - go_share;
+    let beta_e = aip_share * beta_aip + go_share * beta_go;
+    let bm_ratio = aip_share * op_lev_mult * S::from_f64(0.72);
+    let erp = beta_e * lam_m;
+
+    CarlsonFisherGiammarinoLeverageReport {
+        operating_levered_aip_beta: beta_aip,
+        implied_book_to_market_ratio: bm_ratio,
+        conditional_equity_beta: beta_e,
+        expected_equity_risk_premium: erp,
+    }
+}
+
+#[cfg(test)]
+mod carlson_fisher_giammarino_leverage_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn carlson_fisher_giammarino_leverage_invariants_and_ad_parity() {
+        let x0 = [0.85_f64, 0.34, 0.24, 1.85, 0.062];
+        let mk = |v: [f64; 5]| CarlsonFisherGiammarinoLeverageConfig {
+            unlevered_asset_beta: v[0],
+            operating_fixed_cost_ratio: v[1],
+            growth_option_value_share: v[2],
+            growth_option_elasticity: v[3],
+            aggregate_market_risk_premium: v[4],
+        };
+        let base = evaluate_carlson_fisher_giammarino_operating_leverage_growth_option_sdf(&mk(x0));
+        assert!(base.operating_levered_aip_beta > x0[0]);
+        assert!(base.conditional_equity_beta > x0[0]);
+        assert!(base.expected_equity_risk_premium > 0.0);
+
+        let mut hi_op_lev = x0;
+        hi_op_lev[1] = 0.52;
+        let r_val =
+            evaluate_carlson_fisher_giammarino_operating_leverage_growth_option_sdf(&mk(hi_op_lev));
+        assert!(r_val.implied_book_to_market_ratio > base.implied_book_to_market_ratio);
+        assert!(r_val.expected_equity_risk_premium > base.expected_equity_risk_premium);
+
+        let dual_cfg = CarlsonFisherGiammarinoLeverageConfig {
+            unlevered_asset_beta: Dual::<5>::variable(x0[0], 0),
+            operating_fixed_cost_ratio: Dual::<5>::variable(x0[1], 1),
+            growth_option_value_share: Dual::<5>::variable(x0[2], 2),
+            growth_option_elasticity: Dual::<5>::variable(x0[3], 3),
+            aggregate_market_risk_premium: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_carlson_fisher_giammarino_operating_leverage_growth_option_sdf(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp =
+                evaluate_carlson_fisher_giammarino_operating_leverage_growth_option_sdf(&mk(xp))
+                    .expected_equity_risk_premium;
+            let ym =
+                evaluate_carlson_fisher_giammarino_operating_leverage_growth_option_sdf(&mk(xm))
+                    .expected_equity_risk_premium;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.expected_equity_risk_premium.d[i].abs() > 1e-9);
+            assert!((ad.expected_equity_risk_premium.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}
