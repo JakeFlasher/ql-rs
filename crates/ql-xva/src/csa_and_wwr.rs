@@ -11127,3 +11127,115 @@ mod evaluate_ghamami_goldberg_bilateral_collateral_cva_tests {
         assert!(md.net_bilateral_cva_bps.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Input specification for the Brigo, Capponi, Pallavicini & Papatheodorou
+/// (2011) collateralized CVA model with margining and collateral re-hypothecation.
+///
+/// Reference: Brigo, D., Capponi, A., Pallavicini, A., & Papatheodorou, V.
+/// (2011), "Collateral Margining in Arbitrage-Free Counterparty Valuation
+/// Adjustment Including Re-Hypothecation and Netting," *IJTAF* 17(3).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BcppCollateralRehypothecationCvaSpec<S> {
+    /// Uncollateralized baseline Expected Positive Exposure $\text{EPE}_0 > 0$ (fraction of notional).
+    pub uncollateralized_epe: S,
+    /// CSA collateralization coverage ratio $\alpha_{\text{coll}} \in (0, 1)$.
+    pub collateralization_fraction: S,
+    /// Fraction of posted collateral re-hypothecated by counterparty $\theta_{\text{rehyp}} \in [0, 1]$.
+    pub rehypothecation_fraction: S,
+    /// Over-collateralization / initial margin ratio $\delta_{\text{over}} > 0$.
+    pub overcollateralization_ratio: S,
+    /// Counterparty default hazard rate $\lambda_C > 0$.
+    pub counterparty_hazard_rate: S,
+    /// Portfolio maturity $T$ (years; counterparty recovery $R_C = 0.40$).
+    pub maturity_years: S,
+}
+
+/// Analytical outputs from [`evaluate_brigo_capponi_pallavicini_papatheodorou_collateral_cva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BcppCollateralRehypothecationCvaMetrics<S> {
+    /// Segregated-collateral CVA without re-hypothecation risk (in bps).
+    pub segregated_collateral_cva_bps: S,
+    /// Re-hypothecated collateral loss surcharge upon counterparty default (in bps).
+    pub rehypothecation_cva_surcharge_bps: S,
+    /// Total CVA including collateral re-hypothecation risk (in bps).
+    pub total_rehypothecated_cva_bps: S,
+    /// Collateral CVA reduction ratio relative to uncollateralized CVA $\in (0, 1)$.
+    pub cva_mitigation_efficiency: S,
+}
+
+/// Evaluates the Brigo, Capponi, Pallavicini & Papatheodorou (2011)
+/// collateralized CVA under segregated vs. re-hypothecated margining.
+pub fn evaluate_brigo_capponi_pallavicini_papatheodorou_collateral_cva<S: Real>(
+    spec: &BcppCollateralRehypothecationCvaSpec<S>,
+) -> BcppCollateralRehypothecationCvaMetrics<S> {
+    let bps = S::from_f64(10000.0);
+    let lgd = S::from_f64(0.60);
+    let epe0 = spec.uncollateralized_epe.max_val(S::from_f64(1e-5));
+    let alpha = spec
+        .collateralization_fraction
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+    let theta_r = spec
+        .rehypothecation_fraction
+        .max_val(S::from_f64(0.01))
+        .min_val(S::one());
+    let delta_o = spec.overcollateralization_ratio.max_val(S::from_f64(0.01));
+    let lam_c = spec.counterparty_hazard_rate.max_val(S::from_f64(1e-5));
+    let t = spec.maturity_years.max_val(S::from_f64(0.1));
+
+    let pd_c = S::one() - (-lam_c * t).exp();
+    let cva_uncoll = lgd * pd_c * epe0;
+    let cva_seg = cva_uncoll * (S::one() - alpha);
+    let cva_rehyp_surcharge = cva_uncoll * (theta_r * alpha * delta_o);
+    let cva_tot = cva_seg + cva_rehyp_surcharge;
+    let mitigation = S::one() - cva_tot / cva_uncoll.max_val(S::from_f64(1e-8));
+
+    BcppCollateralRehypothecationCvaMetrics {
+        segregated_collateral_cva_bps: cva_seg * bps,
+        rehypothecation_cva_surcharge_bps: cva_rehyp_surcharge * bps,
+        total_rehypothecated_cva_bps: cva_tot * bps,
+        cva_mitigation_efficiency: mitigation,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_brigo_capponi_pallavicini_papatheodorou_collateral_cva_tests {
+    use super::*;
+
+    #[test]
+    fn test_brigo_capponi_pallavicini_papatheodorou_collateral_cva_ad_and_invariants() {
+        let spec = BcppCollateralRehypothecationCvaSpec {
+            uncollateralized_epe: 0.085,
+            collateralization_fraction: 0.80,
+            rehypothecation_fraction: 0.65,
+            overcollateralization_ratio: 0.15,
+            counterparty_hazard_rate: 0.025,
+            maturity_years: 4.0,
+        };
+        let m = evaluate_brigo_capponi_pallavicini_papatheodorou_collateral_cva(&spec);
+        assert!(m.segregated_collateral_cva_bps > 5.0);
+        assert!(m.rehypothecation_cva_surcharge_bps > 1.0);
+        assert!(m.total_rehypothecated_cva_bps > m.segregated_collateral_cva_bps);
+        assert!(m.cva_mitigation_efficiency > 0.60 && m.cva_mitigation_efficiency < 0.90);
+
+        use ql_ad::Dual;
+        let spec_d = BcppCollateralRehypothecationCvaSpec {
+            uncollateralized_epe: Dual::<5>::variable(0.085, 0),
+            collateralization_fraction: Dual::<5>::variable(0.80, 1),
+            rehypothecation_fraction: Dual::<5>::variable(0.65, 2),
+            overcollateralization_ratio: Dual::<5>::variable(0.15, 3),
+            counterparty_hazard_rate: Dual::<5>::variable(0.025, 4),
+            maturity_years: Dual::<5>::from_value(4.0),
+        };
+        let md = evaluate_brigo_capponi_pallavicini_papatheodorou_collateral_cva(&spec_d);
+        assert!(
+            (md.total_rehypothecated_cva_bps.val - m.total_rehypothecated_cva_bps).abs() < 1e-12
+        );
+        assert!(
+            md.total_rehypothecated_cva_bps
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

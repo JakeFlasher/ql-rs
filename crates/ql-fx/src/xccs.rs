@@ -5555,3 +5555,103 @@ mod evaluate_frenkel_levich_covered_interest_arbitrage_neutral_band_tests {
         );
     }
 }
+
+/// Input specification for the McBrady, Mortal & Schill (2010) opportunistic
+/// corporate foreign-currency bond issuance model under covered and uncovered
+/// interest rate differentials.
+///
+/// Reference: McBrady, M. R., Mortal, S., & Schill, M. J. (2010), "Do Firms
+/// Believe in Interest Rate Parity?," *Review of Finance* 14(4), 695-726.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct McBradyMortalSchillCipIssuanceSpec<S> {
+    /// Domestic corporate credit spread $s_d$ (decimal).
+    pub domestic_credit_spread: S,
+    /// Foreign corporate credit spread $s_f$ (decimal).
+    pub foreign_credit_spread: S,
+    /// Cross-currency basis swap spread $b_{\text{XCCY}}$ (decimal).
+    pub xccy_basis_swap_spread: S,
+    /// Domestic minus foreign nominal risk-free yield differential $r_d - r_f$ (decimal).
+    pub nominal_rate_differential: S,
+    /// Cross-currency swap execution transaction cost $c_{\text{swap}}$ (decimal).
+    pub swap_execution_cost: S,
+}
+
+/// Analytical outputs from [`evaluate_mcbrady_mortal_schill_opportunistic_foreign_bond_issuance_cip`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct McBradyMortalSchillCipIssuanceMetrics<S> {
+    /// Covered swapped foreign issuance cost saving $\Delta y_{\text{covered}}$ (in bps).
+    pub covered_issuance_saving_bps: S,
+    /// Uncovered nominal foreign issuance yield saving $\Delta y_{\text{uncovered}}$ (in bps).
+    pub uncovered_yield_saving_bps: S,
+    /// Composite opportunistic foreign issuance incentive score.
+    pub opportunistic_issuance_incentive: S,
+    /// Predicted foreign-currency bond issuance probability share $P_{\text{foreign}} \in (0, 1)$.
+    pub foreign_issuance_probability: S,
+}
+
+/// Evaluates the McBrady, Mortal & Schill (2010) covered and uncovered
+/// corporate foreign-currency bond issuance savings and probability.
+pub fn evaluate_mcbrady_mortal_schill_opportunistic_foreign_bond_issuance_cip<S: Real>(
+    spec: &McBradyMortalSchillCipIssuanceSpec<S>,
+) -> McBradyMortalSchillCipIssuanceMetrics<S> {
+    let bps = S::from_f64(10000.0);
+    let sd = spec.domestic_credit_spread;
+    let sf = spec.foreign_credit_spread;
+    let b_xccy = spec.xccy_basis_swap_spread;
+    let r_diff = spec.nominal_rate_differential;
+    let c_swap = spec.swap_execution_cost.max_val(S::from_f64(0.0));
+
+    let cov_saving = sd - sf - b_xccy - c_swap;
+    let uncov_saving = r_diff + (sd - sf);
+
+    let beta_cov = S::from_f64(120.0);
+    let beta_uncov = S::from_f64(45.0);
+    let score = beta_cov * cov_saving + beta_uncov * uncov_saving;
+    let prob = S::one() / (S::one() + (-score).exp());
+
+    McBradyMortalSchillCipIssuanceMetrics {
+        covered_issuance_saving_bps: cov_saving * bps,
+        uncovered_yield_saving_bps: uncov_saving * bps,
+        opportunistic_issuance_incentive: score,
+        foreign_issuance_probability: prob,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_mcbrady_mortal_schill_opportunistic_foreign_bond_issuance_cip_tests {
+    use super::*;
+
+    #[test]
+    fn test_mcbrady_mortal_schill_opportunistic_foreign_bond_issuance_cip_ad_and_invariants() {
+        let spec = McBradyMortalSchillCipIssuanceSpec {
+            domestic_credit_spread: 0.0165,
+            foreign_credit_spread: 0.0120,
+            xccy_basis_swap_spread: -0.0020,
+            nominal_rate_differential: 0.0150,
+            swap_execution_cost: 0.0008,
+        };
+        let m = evaluate_mcbrady_mortal_schill_opportunistic_foreign_bond_issuance_cip(&spec);
+        assert!(m.covered_issuance_saving_bps > 50.0);
+        assert!(m.uncovered_yield_saving_bps > 180.0);
+        assert!(m.foreign_issuance_probability > 0.70 && m.foreign_issuance_probability < 1.0);
+
+        use ql_ad::Dual;
+        let spec_d = McBradyMortalSchillCipIssuanceSpec {
+            domestic_credit_spread: Dual::<5>::variable(0.0165, 0),
+            foreign_credit_spread: Dual::<5>::variable(0.0120, 1),
+            xccy_basis_swap_spread: Dual::<5>::variable(-0.0020, 2),
+            nominal_rate_differential: Dual::<5>::variable(0.0150, 3),
+            swap_execution_cost: Dual::<5>::variable(0.0008, 4),
+        };
+        let md = evaluate_mcbrady_mortal_schill_opportunistic_foreign_bond_issuance_cip(&spec_d);
+        assert!(
+            (md.foreign_issuance_probability.val - m.foreign_issuance_probability).abs() < 1e-12
+        );
+        assert!(
+            md.foreign_issuance_probability
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

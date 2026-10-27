@@ -9024,3 +9024,96 @@ mod evaluate_sadka_illiquidity_permanent_variable_impact_tests {
         );
     }
 }
+
+/// Input specification for the Foucault, Kadan & Kandel (2013) electronic
+/// limit-order book liquidity cycles and make/take fee equilibrium model.
+///
+/// Reference: Foucault, T., Kadan, O., & Kandel, E. (2013), "Liquidity Cycles
+/// and Make/Take Fees in Electronic Markets," *Journal of Finance* 68(1), 299-341.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FoucaultKadanKandelMakeTakeSpec<S> {
+    /// Quoted tick half-spread $h_{\text{tick}} = s_{\text{tick}} / 2 > 0$.
+    pub tick_half_spread: S,
+    /// Exchange maker rebate per share $r_{\text{make}} \ge 0$.
+    pub maker_rebate: S,
+    /// Exchange taker fee per share $f_{\text{take}} \ge r_{\text{make}}$.
+    pub taker_fee: S,
+    /// Liquidity taker private valuation gain $v_{\text{gain}} > h_{\text{tick}} + f_{\text{take}}$.
+    pub taker_valuation_gain: S,
+    /// Maker monitoring cost parameter $c_{\text{make}} > 0$ (taker cost $c_{\text{take}} = 1.2 c_{\text{make}}$).
+    pub maker_monitoring_cost: S,
+}
+
+/// Analytical outputs from [`evaluate_foucault_kadan_kandel_make_take_liquidity_cycles`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FoucaultKadanKandelMakeTakeMetrics<S> {
+    /// Equilibrium liquidity-maker quote-posting intensity $\mu_M^*$.
+    pub maker_posting_intensity: S,
+    /// Equilibrium liquidity-taker market-order intensity $\mu_T^*$.
+    pub taker_taking_intensity: S,
+    /// Expected liquidity cycle duration $D_{\text{cycle}} = 1/\mu_M^* + 1/\mu_T^*$.
+    pub expected_liquidity_cycle_duration: S,
+    /// Equilibrium market trading rate $\text{TradeRate}^* = 1 / D_{\text{cycle}}$.
+    pub equilibrium_trading_rate: S,
+}
+
+/// Evaluates the Foucault, Kadan & Kandel (2013) make/take fee liquidity-cycle
+/// intensities and equilibrium trading rate.
+pub fn evaluate_foucault_kadan_kandel_make_take_liquidity_cycles<S: Real>(
+    spec: &FoucaultKadanKandelMakeTakeSpec<S>,
+) -> FoucaultKadanKandelMakeTakeMetrics<S> {
+    let h = spec.tick_half_spread.max_val(S::from_f64(1e-4));
+    let r_make = spec.maker_rebate;
+    let f_take = spec.taker_fee;
+    let v_gain = spec.taker_valuation_gain;
+    let c_m = spec.maker_monitoring_cost.max_val(S::from_f64(1e-4));
+    let c_t = S::from_f64(1.20) * c_m;
+
+    let pi_m = (h + r_make).max_val(S::from_f64(1e-4));
+    let pi_t = (v_gain - h - f_take).max_val(S::from_f64(1e-4));
+
+    let mu_m = pi_m / c_m;
+    let mu_t = pi_t / c_t;
+    let dur = S::one() / mu_m + S::one() / mu_t;
+    let trade_rate = S::one() / dur;
+
+    FoucaultKadanKandelMakeTakeMetrics {
+        maker_posting_intensity: mu_m,
+        taker_taking_intensity: mu_t,
+        expected_liquidity_cycle_duration: dur,
+        equilibrium_trading_rate: trade_rate,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_foucault_kadan_kandel_make_take_liquidity_cycles_tests {
+    use super::*;
+
+    #[test]
+    fn test_foucault_kadan_kandel_make_take_liquidity_cycles_ad_and_invariants() {
+        let spec = FoucaultKadanKandelMakeTakeSpec {
+            tick_half_spread: 0.0050,
+            maker_rebate: 0.0025,
+            taker_fee: 0.0030,
+            taker_valuation_gain: 0.0150,
+            maker_monitoring_cost: 0.0012,
+        };
+        let m = evaluate_foucault_kadan_kandel_make_take_liquidity_cycles(&spec);
+        assert!(m.maker_posting_intensity > 4.0);
+        assert!(m.taker_taking_intensity > 3.0);
+        assert!(m.expected_liquidity_cycle_duration > 0.2);
+        assert!(m.equilibrium_trading_rate > 2.0);
+
+        use ql_ad::Dual;
+        let spec_d = FoucaultKadanKandelMakeTakeSpec {
+            tick_half_spread: Dual::<5>::variable(0.0050, 0),
+            maker_rebate: Dual::<5>::variable(0.0025, 1),
+            taker_fee: Dual::<5>::variable(0.0030, 2),
+            taker_valuation_gain: Dual::<5>::variable(0.0150, 3),
+            maker_monitoring_cost: Dual::<5>::variable(0.0012, 4),
+        };
+        let md = evaluate_foucault_kadan_kandel_make_take_liquidity_cycles(&spec_d);
+        assert!((md.equilibrium_trading_rate.val - m.equilibrium_trading_rate).abs() < 1e-12);
+        assert!(md.equilibrium_trading_rate.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

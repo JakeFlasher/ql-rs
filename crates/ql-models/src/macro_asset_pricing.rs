@@ -10846,3 +10846,110 @@ mod evaluate_guvenen_limited_stock_market_participation_sdf_tests {
         );
     }
 }
+
+/// Input configuration for the Jermann & Quadrini (2012) macroeconomic
+/// asset-pricing model with financial enforcement shocks and equity payout
+/// rigidity.
+///
+/// Reference: Jermann, U., & Quadrini, V. (2012), "Macroeconomic Effects of
+/// Financial Shocks," *American Economic Review* 102(1), 238-271.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JermannQuadriniFinancialShocksConfig<S> {
+    /// Credit enforcement capacity index $\xi_t \in (0.1, 1.0)$ (lower means tighter credit).
+    pub enforcement_capacity_xi: S,
+    /// Equity payout adjustment cost curvature $\kappa_d > 0$.
+    pub equity_payout_adjustment_cost: S,
+    /// Aggregate TFP shock volatility $\sigma_z > 0$.
+    pub tfp_shock_volatility: S,
+    /// Financial enforcement shock volatility $\sigma_\xi > 0$.
+    pub financial_shock_volatility: S,
+    /// Household relative risk aversion $\gamma_{\text{ra}} > 0$.
+    pub risk_aversion_gamma: S,
+}
+
+/// Analytical report from [`evaluate_jermann_quadrini_financial_shocks_enforcement_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JermannQuadriniFinancialShocksReport<S> {
+    /// Shadow multiplier on the financial enforcement constraint $\mu_{\text{enf}}$.
+    pub enforcement_shadow_multiplier: S,
+    /// Endogenous labor-demand wedge induced by financial frictions $\tau_{\text{labor}} \in (0, 1)$.
+    pub financial_labor_wedge: S,
+    /// Amplified equity return volatility $\sigma_E$.
+    pub amplified_equity_volatility: S,
+    /// Equilibrium financial-shock SDF equity risk premium (in bps).
+    pub financial_shock_equity_premium_bps: S,
+}
+
+/// Evaluates the Jermann & Quadrini (2012) financial enforcement multiplier,
+/// endogenous labor wedge, and SDF equity risk premium.
+pub fn evaluate_jermann_quadrini_financial_shocks_enforcement_sdf<S: Real>(
+    cfg: &JermannQuadriniFinancialShocksConfig<S>,
+) -> JermannQuadriniFinancialShocksReport<S> {
+    let bps = S::from_f64(10000.0);
+    let xi = cfg
+        .enforcement_capacity_xi
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.99));
+    let kappa_d = cfg.equity_payout_adjustment_cost.max_val(S::from_f64(0.01));
+    let sig_z = cfg.tfp_shock_volatility.max_val(S::from_f64(1e-4));
+    let sig_xi = cfg.financial_shock_volatility.max_val(S::from_f64(1e-4));
+    let gamma = cfg.risk_aversion_gamma.max_val(S::from_f64(0.5));
+
+    let tax_shield = S::from_f64(0.18);
+    let mu_enf = tax_shield / (xi * (S::one() - kappa_d * sig_xi).max_val(S::from_f64(0.20)));
+    let labor_wedge = mu_enf / (S::one() + mu_enf);
+
+    let fin_vol = S::from_f64(2.0) * kappa_d * sig_xi;
+    let sig_e = (sig_z * sig_z + fin_vol * fin_vol).sqrt() * (S::one() + mu_enf);
+    let sig_c = S::from_f64(0.65) * sig_z + S::from_f64(0.45) * sig_xi * labor_wedge;
+    let erp = gamma * sig_c * sig_e;
+
+    JermannQuadriniFinancialShocksReport {
+        enforcement_shadow_multiplier: mu_enf,
+        financial_labor_wedge: labor_wedge,
+        amplified_equity_volatility: sig_e,
+        financial_shock_equity_premium_bps: erp * bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_jermann_quadrini_financial_shocks_enforcement_sdf_tests {
+    use super::*;
+
+    #[test]
+    fn test_jermann_quadrini_financial_shocks_enforcement_sdf_ad_and_invariants() {
+        let cfg = JermannQuadriniFinancialShocksConfig {
+            enforcement_capacity_xi: 0.42,
+            equity_payout_adjustment_cost: 1.85,
+            tfp_shock_volatility: 0.018,
+            financial_shock_volatility: 0.045,
+            risk_aversion_gamma: 8.5,
+        };
+        let r = evaluate_jermann_quadrini_financial_shocks_enforcement_sdf(&cfg);
+        assert!(r.enforcement_shadow_multiplier > 0.30);
+        assert!(r.financial_labor_wedge > 0.20 && r.financial_labor_wedge < 0.80);
+        assert!(r.amplified_equity_volatility > 0.15);
+        assert!(r.financial_shock_equity_premium_bps > 25.0);
+
+        use ql_ad::Dual;
+        let cfg_d = JermannQuadriniFinancialShocksConfig {
+            enforcement_capacity_xi: Dual::<5>::variable(0.42, 0),
+            equity_payout_adjustment_cost: Dual::<5>::variable(1.85, 1),
+            tfp_shock_volatility: Dual::<5>::variable(0.018, 2),
+            financial_shock_volatility: Dual::<5>::variable(0.045, 3),
+            risk_aversion_gamma: Dual::<5>::variable(8.5, 4),
+        };
+        let rd = evaluate_jermann_quadrini_financial_shocks_enforcement_sdf(&cfg_d);
+        assert!(
+            (rd.financial_shock_equity_premium_bps.val - r.financial_shock_equity_premium_bps)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            rd.financial_shock_equity_premium_bps
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

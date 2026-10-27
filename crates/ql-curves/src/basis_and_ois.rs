@@ -6120,3 +6120,120 @@ mod evaluate_kijima_tanaka_linear_basis_multi_curve_swap_tests {
         );
     }
 }
+
+/// Input specification for the Filipović & Trolle (2013) term structure of
+/// interbank risk decomposing LIBOR-OIS spreads into default and liquidity components.
+///
+/// Reference: Filipović, D., & Trolle, A. B. (2013), "The Term Structure of
+/// Interbank Risk," *Journal of Financial Economics* 109(3), 707-733.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FilipovicTrolleInterbankSpec<S> {
+    /// Current interbank default arrival intensity $\lambda_{\text{def},0} > 0$.
+    pub initial_default_intensity: S,
+    /// Long-run interbank default intensity $\bar{\lambda}_{\text{def}} > 0$.
+    pub long_run_default_intensity: S,
+    /// Default intensity mean-reversion speed $\kappa_{\text{def}} > 0$.
+    pub default_mean_reversion: S,
+    /// Current non-default liquidity funding spread $\phi_{\text{liq},0} > 0$.
+    pub initial_liquidity_spread: S,
+    /// Long-run liquidity funding spread $\bar{\phi}_{\text{liq}} > 0$.
+    pub long_run_liquidity_spread: S,
+    /// Liquidity factor mean-reversion speed $\kappa_{\text{liq}} > 0$.
+    pub liquidity_mean_reversion: S,
+    /// Interbank loss given default $\text{LGD} \in (0, 1]$ and tenor $\tau$ (years).
+    pub tenor_years: S,
+}
+
+/// Analytical outputs from [`evaluate_filipovic_trolle_interbank_risk_term_structure`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FilipovicTrolleInterbankMetrics<S> {
+    /// Panel-refreshment-attenuated interbank default spread component (in bps).
+    pub default_spread_component_bps: S,
+    /// Non-default interbank liquidity spread component (in bps).
+    pub liquidity_spread_component_bps: S,
+    /// Total interbank LIBOR-OIS spread at tenor $\tau$ (in bps).
+    pub total_interbank_spread_bps: S,
+    /// Share of interbank spread attributable to credit default risk $\in (0, 1)$.
+    pub default_risk_share: S,
+}
+
+/// Evaluates the Filipović & Trolle (2013) term structure of interbank
+/// default and liquidity risk.
+pub fn evaluate_filipovic_trolle_interbank_risk_term_structure<S: Real>(
+    spec: &FilipovicTrolleInterbankSpec<S>,
+) -> FilipovicTrolleInterbankMetrics<S> {
+    let bps = S::from_f64(10000.0);
+    let lgd = S::from_f64(0.60);
+    let delta_panel = S::from_f64(0.25);
+
+    let lam0 = spec.initial_default_intensity.max_val(S::from_f64(1e-5));
+    let lam_bar = spec.long_run_default_intensity.max_val(S::from_f64(1e-5));
+    let k_def = spec.default_mean_reversion.max_val(S::from_f64(1e-4));
+    let phi0 = spec.initial_liquidity_spread.max_val(S::from_f64(1e-5));
+    let phi_bar = spec.long_run_liquidity_spread.max_val(S::from_f64(1e-5));
+    let k_liq = spec.liquidity_mean_reversion.max_val(S::from_f64(1e-4));
+    let tau = spec.tenor_years.max_val(S::from_f64(1e-4));
+
+    let b_def = (S::one() - (-k_def * tau).exp()) / (k_def * tau);
+    let b_liq = (S::one() - (-k_liq * tau).exp()) / (k_liq * tau);
+    let psi_panel = (S::one() - (-k_def * delta_panel).exp()) / (k_def * delta_panel);
+
+    let def_rate = lgd * psi_panel * (lam_bar + (lam0 - lam_bar) * b_def);
+    let liq_rate = phi_bar + (phi0 - phi_bar) * b_liq;
+    let tot_rate = def_rate + liq_rate;
+    let def_share = def_rate / tot_rate.max_val(S::from_f64(1e-8));
+
+    FilipovicTrolleInterbankMetrics {
+        default_spread_component_bps: def_rate * bps,
+        liquidity_spread_component_bps: liq_rate * bps,
+        total_interbank_spread_bps: tot_rate * bps,
+        default_risk_share: def_share,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_filipovic_trolle_interbank_risk_term_structure_tests {
+    use super::*;
+
+    #[test]
+    fn test_filipovic_trolle_interbank_risk_term_structure_ad_and_invariants() {
+        let spec = FilipovicTrolleInterbankSpec {
+            initial_default_intensity: 0.0045,
+            long_run_default_intensity: 0.0030,
+            default_mean_reversion: 0.65,
+            initial_liquidity_spread: 0.0022,
+            long_run_liquidity_spread: 0.0015,
+            liquidity_mean_reversion: 1.20,
+            tenor_years: 1.0,
+        };
+        let m = evaluate_filipovic_trolle_interbank_risk_term_structure(&spec);
+        assert!(m.default_spread_component_bps > 10.0);
+        assert!(m.liquidity_spread_component_bps > 10.0);
+        assert!(
+            (m.total_interbank_spread_bps
+                - (m.default_spread_component_bps + m.liquidity_spread_component_bps))
+                .abs()
+                < 1e-12
+        );
+        assert!(m.default_risk_share > 0.2 && m.default_risk_share < 0.8);
+
+        use ql_ad::Dual;
+        let spec_d = FilipovicTrolleInterbankSpec {
+            initial_default_intensity: Dual::<5>::variable(0.0045, 0),
+            long_run_default_intensity: Dual::<5>::variable(0.0030, 1),
+            default_mean_reversion: Dual::<5>::variable(0.65, 2),
+            initial_liquidity_spread: Dual::<5>::variable(0.0022, 3),
+            long_run_liquidity_spread: Dual::<5>::variable(0.0015, 4),
+            liquidity_mean_reversion: Dual::<5>::from_value(1.20),
+            tenor_years: Dual::<5>::from_value(1.0),
+        };
+        let md = evaluate_filipovic_trolle_interbank_risk_term_structure(&spec_d);
+        assert!((md.total_interbank_spread_bps.val - m.total_interbank_spread_bps).abs() < 1e-12);
+        assert!(
+            md.total_interbank_spread_bps
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

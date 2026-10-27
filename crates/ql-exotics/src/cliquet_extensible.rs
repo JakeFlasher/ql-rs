@@ -6794,3 +6794,121 @@ mod evaluate_shepp_shiryaev_russian_perpetual_lookback_tests {
         assert!(md.russian_option_value.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Input specification for the Wilmott (2002) periodic-reset cliquet option
+/// under forward volatility skew and Gamma sign-changing sensitivity.
+///
+/// Reference: Wilmott, P. (2002), "Cliquet Options and Volatility Models,"
+/// *Wilmott Magazine* 1(1), 78-83.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WilmottCliquetGammaSpec<S> {
+    /// Contract notional $N_0 > 0$.
+    pub notional: S,
+    /// Local period cap $c_{\text{cap}} > 0$ (local floor $= 0$).
+    pub local_period_cap: S,
+    /// Forward-starting ATM volatility $\sigma_{\text{ATM}} > 0$.
+    pub forward_atm_volatility: S,
+    /// Forward smile skew slope $\beta_{\text{skew}}$ at the local cap strike.
+    pub forward_skew_slope: S,
+    /// Risk-free rate $r$ (with dividend yield $q = 0.015$).
+    pub risk_free_rate: S,
+    /// Reset period length $\Delta T$ (years; total resets $N_{\text{resets}} = 4$).
+    pub reset_period_years: S,
+}
+
+/// Analytical outputs from [`evaluate_wilmott_cliquet_gamma_sensitivity_pricing`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WilmottCliquetGammaMetrics<S> {
+    /// Effective implied volatility at the local cap strike $\sigma_{\text{cap}}$.
+    pub cap_strike_implied_volatility: S,
+    /// Single-period locally capped cliquet coupon rate $V_{\text{period}}$.
+    pub single_period_cliquet_rate: S,
+    /// Skew-induced cliquet overpricing/underpricing adjustment relative to flat vol.
+    pub forward_skew_valuation_impact: S,
+    /// Total multi-period cliquet option value across $4$ resets.
+    pub total_cliquet_value: S,
+}
+
+/// Evaluates the Wilmott (2002) locally capped cliquet option value and
+/// forward-skew sensitivity.
+pub fn evaluate_wilmott_cliquet_gamma_sensitivity_pricing<S: Real>(
+    spec: &WilmottCliquetGammaSpec<S>,
+) -> WilmottCliquetGammaMetrics<S> {
+    let half = S::from_f64(0.5);
+    let n_resets = S::from_f64(4.0);
+    let q = S::from_f64(0.015);
+
+    let notl = spec.notional.max_val(S::from_f64(1.0));
+    let cap = spec.local_period_cap.max_val(S::from_f64(0.005));
+    let sig_atm = spec.forward_atm_volatility.max_val(S::from_f64(1e-4));
+    let skew = spec.forward_skew_slope;
+    let r = spec.risk_free_rate;
+    let dt = spec.reset_period_years.max_val(S::from_f64(0.05));
+    let sqrt_dt = dt.sqrt();
+
+    let df_q = (-q * dt).exp();
+    let df_r = (-r * dt).exp();
+    let k_cap = S::one() + cap;
+    let ln_k = k_cap.ln();
+
+    let sig_cap = (sig_atm + skew * ln_k).max_val(S::from_f64(1e-4));
+
+    let d1_0 = ((r - q + half * sig_atm * sig_atm) * dt) / (sig_atm * sqrt_dt);
+    let d2_0 = d1_0 - sig_atm * sqrt_dt;
+    let c0 = df_q * d1_0.norm_cdf() - df_r * d2_0.norm_cdf();
+
+    let d1_1_flat = (-ln_k + (r - q + half * sig_atm * sig_atm) * dt) / (sig_atm * sqrt_dt);
+    let d2_1_flat = d1_1_flat - sig_atm * sqrt_dt;
+    let c1_flat = df_q * d1_1_flat.norm_cdf() - k_cap * df_r * d2_1_flat.norm_cdf();
+
+    let d1_1_skew = (-ln_k + (r - q + half * sig_cap * sig_cap) * dt) / (sig_cap * sqrt_dt);
+    let d2_1_skew = d1_1_skew - sig_cap * sqrt_dt;
+    let c1_skew = df_q * d1_1_skew.norm_cdf() - k_cap * df_r * d2_1_skew.norm_cdf();
+
+    let v_period_flat = c0 - c1_flat;
+    let v_period_skew = c0 - c1_skew;
+    let skew_impact = notl * n_resets * (v_period_skew - v_period_flat);
+    let tot_val = notl * n_resets * v_period_skew;
+
+    WilmottCliquetGammaMetrics {
+        cap_strike_implied_volatility: sig_cap,
+        single_period_cliquet_rate: v_period_skew,
+        forward_skew_valuation_impact: skew_impact,
+        total_cliquet_value: tot_val,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_wilmott_cliquet_gamma_sensitivity_pricing_tests {
+    use super::*;
+
+    #[test]
+    fn test_wilmott_cliquet_gamma_sensitivity_pricing_ad_and_invariants() {
+        let spec = WilmottCliquetGammaSpec {
+            notional: 100.0,
+            local_period_cap: 0.08,
+            forward_atm_volatility: 0.22,
+            forward_skew_slope: -0.45,
+            risk_free_rate: 0.04,
+            reset_period_years: 0.50,
+        };
+        let m = evaluate_wilmott_cliquet_gamma_sensitivity_pricing(&spec);
+        assert!(m.cap_strike_implied_volatility < spec.forward_atm_volatility);
+        assert!(m.single_period_cliquet_rate > 0.01 && m.single_period_cliquet_rate < 0.08);
+        assert!(m.forward_skew_valuation_impact > 0.0);
+        assert!(m.total_cliquet_value > 10.0);
+
+        use ql_ad::Dual;
+        let spec_d = WilmottCliquetGammaSpec {
+            notional: Dual::<5>::variable(100.0, 0),
+            local_period_cap: Dual::<5>::variable(0.08, 1),
+            forward_atm_volatility: Dual::<5>::variable(0.22, 2),
+            forward_skew_slope: Dual::<5>::variable(-0.45, 3),
+            risk_free_rate: Dual::<5>::variable(0.04, 4),
+            reset_period_years: Dual::<5>::from_value(0.50),
+        };
+        let md = evaluate_wilmott_cliquet_gamma_sensitivity_pricing(&spec_d);
+        assert!((md.total_cliquet_value.val - m.total_cliquet_value).abs() < 1e-12);
+        assert!(md.total_cliquet_value.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

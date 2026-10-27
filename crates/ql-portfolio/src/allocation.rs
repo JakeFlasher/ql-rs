@@ -8892,3 +8892,120 @@ mod evaluate_detemple_zapatero_habit_formation_portfolio_hedging_tests {
         );
     }
 }
+
+/// Input specification for the Balduzzi & Lynch (1999) multi-period portfolio
+/// allocation model with return predictability and proportional transaction costs.
+///
+/// Reference: Balduzzi, P., & Lynch, A. W. (1999), "Transaction Costs and
+/// Predictability: Some Utility Cost Calculations," *Journal of Financial
+/// Economics* 52(1), 47-78.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BalduzziLynchTransactionAllocationSpec<S> {
+    /// Unconditional mean excess equity return $\mu_0$ (decimal).
+    pub baseline_excess_return: S,
+    /// Predictive dividend-yield slope $\beta_z > 0$.
+    pub predictor_return_slope: S,
+    /// Current standardized predictor realization $z_t$.
+    pub current_predictor_z: S,
+    /// Asset return volatility $\sigma > 0$.
+    pub return_volatility: S,
+    /// Proportional transaction cost rate $\kappa_{\text{tc}} > 0$.
+    pub proportional_transaction_cost: S,
+    /// Relative risk aversion $\gamma > 0$.
+    pub risk_aversion_gamma: S,
+}
+
+/// Analytical outputs from [`evaluate_balduzzi_lynch_transaction_cost_predictability_allocation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BalduzziLynchTransactionAllocationMetrics<S> {
+    /// Frictionless conditional target equity weight $w_t^* = (\mu_0 + \beta_z z_t) / (\gamma \sigma^2)$.
+    pub frictionless_target_weight: S,
+    /// Cube-root no-trade region half-width $\delta_{\text{NT}} = (3 \kappa_{\text{tc}} \sigma^2 / (2\gamma))^{1/3}$.
+    pub no_trade_band_half_width: S,
+    /// Optimal transaction-cost-damped portfolio weight $w_{\text{TC},t}$.
+    pub transaction_adjusted_weight: S,
+    /// Net certainty-equivalent utility gain from predictability (in bps p.a.).
+    pub predictability_utility_gain_bps: S,
+}
+
+/// Evaluates the Balduzzi & Lynch (1999) no-trade region, transaction-adjusted
+/// portfolio weight, and predictability utility gain.
+pub fn evaluate_balduzzi_lynch_transaction_cost_predictability_allocation<S: Real>(
+    spec: &BalduzziLynchTransactionAllocationSpec<S>,
+) -> BalduzziLynchTransactionAllocationMetrics<S> {
+    let half = S::from_f64(0.5);
+    let one_third = S::from_f64(1.0 / 3.0);
+    let bps = S::from_f64(10000.0);
+
+    let mu0 = spec.baseline_excess_return;
+    let beta_z = spec.predictor_return_slope.max_val(S::from_f64(1e-4));
+    let z_t = spec.current_predictor_z;
+    let sig = spec.return_volatility.max_val(S::from_f64(1e-4));
+    let kappa_tc = spec
+        .proportional_transaction_cost
+        .max_val(S::from_f64(1e-6));
+    let gamma = spec.risk_aversion_gamma.max_val(S::from_f64(0.5));
+
+    let sig2 = sig * sig;
+    let mu_t = mu0 + beta_z * z_t;
+    let w_star = mu_t / (gamma * sig2);
+
+    let cube_arg = (S::from_f64(1.5) * kappa_tc * sig2 / gamma).max_val(S::from_f64(1e-12));
+    let delta_nt = (one_third * cube_arg.ln()).exp();
+
+    let w_uncond = mu0 / (gamma * sig2);
+    let active_tilt = (beta_z * z_t) / (gamma * sig2);
+    let attenuation = S::one() / (S::one() + delta_nt);
+    let w_tc = w_uncond + attenuation * active_tilt;
+
+    let gross_ce = (beta_z * beta_z) / (S::from_f64(2.0) * gamma * sig2);
+    let tc_drag = kappa_tc * (beta_z / (gamma * sig2)) * (-half * delta_nt).exp();
+    let net_ce_bps = bps * (gross_ce - tc_drag);
+
+    BalduzziLynchTransactionAllocationMetrics {
+        frictionless_target_weight: w_star,
+        no_trade_band_half_width: delta_nt,
+        transaction_adjusted_weight: w_tc,
+        predictability_utility_gain_bps: net_ce_bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_balduzzi_lynch_transaction_cost_predictability_allocation_tests {
+    use super::*;
+
+    #[test]
+    fn test_balduzzi_lynch_transaction_cost_predictability_allocation_ad_and_invariants() {
+        let spec = BalduzziLynchTransactionAllocationSpec {
+            baseline_excess_return: 0.06,
+            predictor_return_slope: 0.025,
+            current_predictor_z: 0.80,
+            return_volatility: 0.16,
+            proportional_transaction_cost: 0.005,
+            risk_aversion_gamma: 4.0,
+        };
+        let m = evaluate_balduzzi_lynch_transaction_cost_predictability_allocation(&spec);
+        assert!(m.frictionless_target_weight > 0.70);
+        assert!(m.no_trade_band_half_width > 0.01 && m.no_trade_band_half_width < 0.20);
+        assert!(m.transaction_adjusted_weight < m.frictionless_target_weight);
+        assert!(m.predictability_utility_gain_bps > 10.0);
+
+        use ql_ad::Dual;
+        let spec_d = BalduzziLynchTransactionAllocationSpec {
+            baseline_excess_return: Dual::<5>::variable(0.06, 0),
+            predictor_return_slope: Dual::<5>::variable(0.025, 1),
+            current_predictor_z: Dual::<5>::variable(0.80, 2),
+            return_volatility: Dual::<5>::variable(0.16, 3),
+            proportional_transaction_cost: Dual::<5>::variable(0.005, 4),
+            risk_aversion_gamma: Dual::<5>::from_value(4.0),
+        };
+        let md = evaluate_balduzzi_lynch_transaction_cost_predictability_allocation(&spec_d);
+        assert!((md.transaction_adjusted_weight.val - m.transaction_adjusted_weight).abs() < 1e-12);
+        assert!(
+            md.transaction_adjusted_weight
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

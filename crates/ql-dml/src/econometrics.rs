@@ -10578,3 +10578,108 @@ mod evaluate_tauchen_todorov_realized_laplace_transform_volatility_tests {
         );
     }
 }
+
+/// Input specification for the Reiß (2011) asymptotic-equivalence spectral
+/// volatility estimator from noisy high-frequency observations.
+///
+/// Reference: Reiß, M. (2011), "Asymptotic equivalence for inference on the
+/// volatility from noisy observations," *Annals of Statistics* 39(2), 772-802.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReissSpectralVolatilitySpec<S> {
+    /// First-order local cosine spectral squared coefficient $s_1^2 > 0$.
+    pub spectral_first_mode_sq: S,
+    /// Second-order local cosine spectral squared coefficient $s_2^2 > 0$.
+    pub spectral_second_mode_sq: S,
+    /// Microstructure noise variance $\eta^2 > 0$.
+    pub noise_variance: S,
+    /// Number of local spectral blocks $K_n > 10$.
+    pub local_block_count: S,
+    /// Total high-frequency observation count $n > 100$.
+    pub sample_size: S,
+}
+
+/// Analytical outputs from [`evaluate_reiss_asymptotic_equivalence_spectral_volatility`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReissSpectralVolatilityMetrics<S> {
+    /// Bias-corrected first-mode integrated variance estimate $\widehat{IV}_1$.
+    pub bias_corrected_first_mode_iv: S,
+    /// Optimal inverse-variance spectral weight $w_1 \in (0, 1)$ on the first cosine mode.
+    pub optimal_first_mode_weight: S,
+    /// Asymptotically efficient two-mode spectral integrated variance $\widehat{IV}_{\text{spec}}$.
+    pub spectral_integrated_variance: S,
+    /// Minimax asymptotic standard error $n^{-1/4} \sqrt{8 \eta \widehat{IV}_{\text{spec}}^{3/2}}$.
+    pub minimax_asymptotic_se: S,
+}
+
+/// Evaluates the Reiß (2011) asymptotic-equivalence spectral volatility estimator
+/// and minimax $n^{-1/4}$ standard error.
+pub fn evaluate_reiss_asymptotic_equivalence_spectral_volatility<S: Real>(
+    spec: &ReissSpectralVolatilitySpec<S>,
+) -> ReissSpectralVolatilityMetrics<S> {
+    let pi2 = S::from_f64(std::f64::consts::PI * std::f64::consts::PI);
+    let s1_sq = spec.spectral_first_mode_sq.max_val(S::from_f64(1e-6));
+    let s2_sq = spec.spectral_second_mode_sq.max_val(S::from_f64(1e-6));
+    let eta2 = spec.noise_variance.max_val(S::from_f64(1e-8));
+    let k_n = spec.local_block_count.max_val(S::from_f64(10.0));
+    let n = spec.sample_size.max_val(S::from_f64(100.0));
+
+    let noise_penalty_1 = pi2 * k_n * k_n * eta2 / n;
+    let noise_penalty_2 = S::from_f64(4.0) * noise_penalty_1;
+
+    let iv_1 = (s1_sq - noise_penalty_1).max_val(S::from_f64(1e-6));
+    let iv_2 = (s2_sq - noise_penalty_2).max_val(S::from_f64(1e-6));
+
+    let var_1 = S::from_f64(2.0) * (iv_1 + noise_penalty_1) * (iv_1 + noise_penalty_1) / k_n;
+    let var_2 = S::from_f64(2.0) * (iv_2 + noise_penalty_2) * (iv_2 + noise_penalty_2) / k_n;
+    let w_1 = var_2 / (var_1 + var_2 + S::from_f64(1e-12));
+    let iv_spec = w_1 * iv_1 + (S::one() - w_1) * iv_2;
+    let minimax_se =
+        (S::from_f64(8.0) * eta2.sqrt() * iv_spec * iv_spec.sqrt()).sqrt() / n.sqrt().sqrt();
+
+    ReissSpectralVolatilityMetrics {
+        bias_corrected_first_mode_iv: iv_1,
+        optimal_first_mode_weight: w_1,
+        spectral_integrated_variance: iv_spec,
+        minimax_asymptotic_se: minimax_se,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_reiss_asymptotic_equivalence_spectral_volatility_tests {
+    use super::*;
+
+    #[test]
+    fn test_reiss_asymptotic_equivalence_spectral_volatility_ad_and_invariants() {
+        let spec = ReissSpectralVolatilitySpec {
+            spectral_first_mode_sq: 0.032,
+            spectral_second_mode_sq: 0.038,
+            noise_variance: 0.0001,
+            local_block_count: 100.0,
+            sample_size: 10000.0,
+        };
+        let m = evaluate_reiss_asymptotic_equivalence_spectral_volatility(&spec);
+        assert!(m.bias_corrected_first_mode_iv > 0.02);
+        assert!(m.optimal_first_mode_weight > 0.5 && m.optimal_first_mode_weight < 1.0);
+        assert!(m.spectral_integrated_variance > 0.01);
+        assert!(m.minimax_asymptotic_se > 0.0);
+
+        use ql_ad::Dual;
+        let spec_d = ReissSpectralVolatilitySpec {
+            spectral_first_mode_sq: Dual::<5>::variable(0.032, 0),
+            spectral_second_mode_sq: Dual::<5>::variable(0.038, 1),
+            noise_variance: Dual::<5>::variable(0.0001, 2),
+            local_block_count: Dual::<5>::variable(100.0, 3),
+            sample_size: Dual::<5>::variable(10000.0, 4),
+        };
+        let md = evaluate_reiss_asymptotic_equivalence_spectral_volatility(&spec_d);
+        assert!(
+            (md.spectral_integrated_variance.val - m.spectral_integrated_variance).abs() < 1e-12
+        );
+        assert!(
+            md.spectral_integrated_variance
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-8)
+        );
+    }
+}

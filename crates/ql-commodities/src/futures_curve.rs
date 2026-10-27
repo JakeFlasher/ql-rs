@@ -5394,3 +5394,109 @@ mod evaluate_brennan_supply_of_storage_convenience_yield_tests {
         );
     }
 }
+
+/// Input specification for the Telser (1958) futures trading and commercial
+/// inventory storage equilibrium model.
+///
+/// Reference: Telser, L. G. (1958), "Futures Trading and the Storage of Cotton
+/// and Wheat," *Journal of Political Economy* 66(3), 233-255.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TelserStorageFuturesEquilibriumSpec<S> {
+    /// Spot commodity price $S_0 > 0$.
+    pub spot_price: S,
+    /// Commercial inventory stock level $I > 0$.
+    pub commercial_inventory: S,
+    /// Marginal convenience-yield scale parameter $\alpha_{\text{conv}} > 0$.
+    pub convenience_scale_alpha: S,
+    /// Marginal physical storage cost slope $c_1 > 0$ (with fixed cost $c_0 = 0.02$).
+    pub storage_cost_slope: S,
+    /// Speculator risk-bearing aversion $\gamma_{\text{spec}} > 0$ on unhedged stocks.
+    pub speculator_risk_aversion: S,
+    /// Spot price volatility $\sigma_S > 0$.
+    pub spot_volatility: S,
+    /// Futures maturity $T$ (years; risk-free rate $r_f = 0.035$).
+    pub maturity_years: S,
+}
+
+/// Analytical outputs from [`evaluate_telser_futures_trading_storage_equilibrium`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TelserStorageFuturesEquilibriumMetrics<S> {
+    /// Marginal convenience yield of stocks $y_{\text{conv}}(I) = \alpha_{\text{conv}} / (I + 0.25)$.
+    pub marginal_convenience_yield: S,
+    /// Speculative hedging-pressure risk premium $\pi_{\text{spec}}(I)$.
+    pub speculative_hedging_premium: S,
+    /// Equilibrium annualized futures-spot basis rate $b_{\text{Telser}}(I)$.
+    pub equilibrium_basis_rate: S,
+    /// Equilibrium futures contract price $F(0, T) = S_0 e^{b_{\text{Telser}}(I) T}$.
+    pub equilibrium_futures_price: S,
+}
+
+/// Evaluates the Telser (1958) commercial storage and futures hedging
+/// equilibrium.
+pub fn evaluate_telser_futures_trading_storage_equilibrium<S: Real>(
+    spec: &TelserStorageFuturesEquilibriumSpec<S>,
+) -> TelserStorageFuturesEquilibriumMetrics<S> {
+    let s0 = spec.spot_price.max_val(S::from_f64(1e-2));
+    let inv = spec.commercial_inventory.max_val(S::from_f64(1e-3));
+    let alpha_c = spec.convenience_scale_alpha.max_val(S::from_f64(1e-4));
+    let c1 = spec.storage_cost_slope.max_val(S::from_f64(1e-4));
+    let gamma_s = spec.speculator_risk_aversion.max_val(S::from_f64(1e-4));
+    let sig = spec.spot_volatility.max_val(S::from_f64(1e-4));
+    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
+
+    let rf = S::from_f64(0.035);
+    let c0 = S::from_f64(0.02);
+    let c_phys = c0 + c1 * inv;
+    let y_conv = alpha_c / (inv + S::from_f64(0.25));
+    let pi_spec = gamma_s * sig * sig * S::from_f64(0.35) * inv;
+    let basis_rate = rf + c_phys - y_conv - pi_spec;
+    let f_eq = s0 * (basis_rate * t).exp();
+
+    TelserStorageFuturesEquilibriumMetrics {
+        marginal_convenience_yield: y_conv,
+        speculative_hedging_premium: pi_spec,
+        equilibrium_basis_rate: basis_rate,
+        equilibrium_futures_price: f_eq,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_telser_futures_trading_storage_equilibrium_tests {
+    use super::*;
+
+    #[test]
+    fn test_telser_futures_trading_storage_equilibrium_ad_and_invariants() {
+        let spec = TelserStorageFuturesEquilibriumSpec {
+            spot_price: 78.0,
+            commercial_inventory: 0.60,
+            convenience_scale_alpha: 0.085,
+            storage_cost_slope: 0.045,
+            speculator_risk_aversion: 0.55,
+            spot_volatility: 0.26,
+            maturity_years: 0.75,
+        };
+        let m = evaluate_telser_futures_trading_storage_equilibrium(&spec);
+        assert!(m.marginal_convenience_yield > 0.05);
+        assert!(m.speculative_hedging_premium > 0.0);
+        assert!(m.equilibrium_futures_price > 65.0 && m.equilibrium_futures_price < 90.0);
+
+        use ql_ad::Dual;
+        let spec_d = TelserStorageFuturesEquilibriumSpec {
+            spot_price: Dual::<5>::variable(78.0, 0),
+            commercial_inventory: Dual::<5>::variable(0.60, 1),
+            convenience_scale_alpha: Dual::<5>::variable(0.085, 2),
+            storage_cost_slope: Dual::<5>::variable(0.045, 3),
+            speculator_risk_aversion: Dual::<5>::variable(0.55, 4),
+            spot_volatility: Dual::<5>::from_value(0.26),
+            maturity_years: Dual::<5>::from_value(0.75),
+        };
+        let md = evaluate_telser_futures_trading_storage_equilibrium(&spec_d);
+        assert!((md.equilibrium_futures_price.val - m.equilibrium_futures_price).abs() < 1e-12);
+        assert!(
+            md.equilibrium_futures_price
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

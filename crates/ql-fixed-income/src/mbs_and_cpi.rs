@@ -6900,3 +6900,107 @@ mod evaluate_boudoukh_richardson_smith_whitelaw_mbs_convexity_density_tests {
         assert!(md.mbs_passthrough_price.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
+
+/// Input specification for the Stanton (1995) rational mortgage prepayment
+/// model with heterogeneous borrower transaction costs and discrete decision hazards.
+///
+/// Reference: Stanton, R. (1995), "Rational Prepayment and the Valuation of
+/// Mortgage-Backed Securities," *Review of Financial Studies* 8(3), 677-708.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StantonRationalPrepaymentMbsSpec<S> {
+    /// Underlying mortgage pool coupon rate $c_M > 0$ (decimal).
+    pub mortgage_coupon_rate: S,
+    /// Current prevailing market refinancing rate $r_{\text{refi}} > 0$ (decimal).
+    pub current_refinancing_rate: S,
+    /// Mean borrower proportional transaction cost $\bar{x}_c > 0$.
+    pub mean_transaction_cost: S,
+    /// Cross-sectional transaction cost dispersion $\sigma_x > 0$.
+    pub transaction_cost_dispersion: S,
+    /// Borrower refinancing decision attention hazard rate $\rho_{\text{dec}} > 0$.
+    pub decision_attention_hazard: S,
+    /// Remaining mortgage maturity $T$ (years; exogenous turnover $\lambda_{\text{turn}} = 0.06$).
+    pub remaining_maturity_years: S,
+}
+
+/// Analytical outputs from [`evaluate_stanton_rational_prepayment_heterogeneous_mbs`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StantonRationalPrepaymentMbsMetrics<S> {
+    /// Present-value refinancing incentive per dollar of principal $g_{\text{refi}}$.
+    pub refinancing_incentive_ratio: S,
+    /// Fraction of borrowers for whom refinancing exceeds transaction costs $p_{\text{opt}} \in (0, 1)$.
+    pub optimal_refinancing_pool_fraction: S,
+    /// Annualized Conditional Prepayment Rate $\text{CPR} \in (0, 1)$.
+    pub annualized_cpr: S,
+    /// Equilibrium MBS pool price per $100$ par.
+    pub equilibrium_mbs_price: S,
+}
+
+/// Evaluates the Stanton (1995) heterogeneous transaction-cost rational
+/// prepayment rate and MBS pool valuation.
+pub fn evaluate_stanton_rational_prepayment_heterogeneous_mbs<S: Real>(
+    spec: &StantonRationalPrepaymentMbsSpec<S>,
+) -> StantonRationalPrepaymentMbsMetrics<S> {
+    let par = S::from_f64(100.0);
+    let lam_turn = S::from_f64(0.06);
+    let cm = spec.mortgage_coupon_rate.max_val(S::from_f64(1e-4));
+    let r_refi = spec.current_refinancing_rate.max_val(S::from_f64(1e-4));
+    let x_bar = spec.mean_transaction_cost.max_val(S::from_f64(1e-4));
+    let sig_x = spec.transaction_cost_dispersion.max_val(S::from_f64(1e-4));
+    let rho_dec = spec.decision_attention_hazard.max_val(S::from_f64(1e-4));
+    let t = spec.remaining_maturity_years.max_val(S::from_f64(0.5));
+
+    let annuity = (S::one() - (-r_refi * t).exp()) / r_refi;
+    let g_refi = (cm - r_refi) * annuity;
+    let z = (g_refi - x_bar) / sig_x;
+    let p_opt = z.norm_cdf();
+
+    let h_prep = lam_turn + rho_dec * p_opt;
+    let cpr = S::one() - (-h_prep).exp();
+    let eff_disc = r_refi + h_prep;
+    let mbs_price =
+        par * (S::one() + ((cm - r_refi) / eff_disc) * (S::one() - (-eff_disc * t).exp()));
+
+    StantonRationalPrepaymentMbsMetrics {
+        refinancing_incentive_ratio: g_refi,
+        optimal_refinancing_pool_fraction: p_opt,
+        annualized_cpr: cpr,
+        equilibrium_mbs_price: mbs_price,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_stanton_rational_prepayment_heterogeneous_mbs_tests {
+    use super::*;
+
+    #[test]
+    fn test_stanton_rational_prepayment_heterogeneous_mbs_ad_and_invariants() {
+        let spec = StantonRationalPrepaymentMbsSpec {
+            mortgage_coupon_rate: 0.065,
+            current_refinancing_rate: 0.048,
+            mean_transaction_cost: 0.045,
+            transaction_cost_dispersion: 0.030,
+            decision_attention_hazard: 0.45,
+            remaining_maturity_years: 10.0,
+        };
+        let m = evaluate_stanton_rational_prepayment_heterogeneous_mbs(&spec);
+        assert!(m.refinancing_incentive_ratio > 0.10);
+        assert!(
+            m.optimal_refinancing_pool_fraction > 0.50 && m.optimal_refinancing_pool_fraction < 1.0
+        );
+        assert!(m.annualized_cpr > 0.20 && m.annualized_cpr < 0.80);
+        assert!(m.equilibrium_mbs_price > 100.0 && m.equilibrium_mbs_price < 110.0);
+
+        use ql_ad::Dual;
+        let spec_d = StantonRationalPrepaymentMbsSpec {
+            mortgage_coupon_rate: Dual::<5>::variable(0.065, 0),
+            current_refinancing_rate: Dual::<5>::variable(0.048, 1),
+            mean_transaction_cost: Dual::<5>::variable(0.045, 2),
+            transaction_cost_dispersion: Dual::<5>::variable(0.030, 3),
+            decision_attention_hazard: Dual::<5>::variable(0.45, 4),
+            remaining_maturity_years: Dual::<5>::from_value(10.0),
+        };
+        let md = evaluate_stanton_rational_prepayment_heterogeneous_mbs(&spec_d);
+        assert!((md.equilibrium_mbs_price.val - m.equilibrium_mbs_price).abs() < 1e-12);
+        assert!(md.equilibrium_mbs_price.d.iter().all(|v| v.abs() > 1e-6));
+    }
+}

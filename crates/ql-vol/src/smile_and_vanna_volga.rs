@@ -5187,3 +5187,111 @@ mod evaluate_lorig_pagliarani_pascucci_explicit_implied_vols_tests {
         );
     }
 }
+
+/// Input specification for the Gulisashvili (2010) two-term extreme-strike
+/// implied volatility asymptotic expansion with sub-leading logarithmic correction.
+///
+/// Reference: Gulisashvili, A. (2010), "Asymptotic Formulas with Error
+/// Estimates for Call Pricing Functions and the Implied Volatility at Extreme
+/// Strikes," *SIAM Journal on Financial Mathematics* 1(1), 66-94.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GulisashviliWingTailSmileSpec<S> {
+    /// Extreme positive log-moneyness $k = \ln(K / F_0) > 0.1$.
+    pub extreme_log_moneyness: S,
+    /// Upper tail critical moment exponent $\tilde{p} > 0$ ($\sup\{p : \mathbb{E}[S_T^{1+p}] < \infty\}$).
+    pub tail_critical_moment_p: S,
+    /// Tail power-law logarithmic prefactor exponent $\alpha_{\text{tail}}$.
+    pub tail_log_exponent_alpha: S,
+    /// Sub-leading tail scale constant $c_0$.
+    pub tail_scale_constant: S,
+    /// Option maturity $T$ (years).
+    pub maturity_years: S,
+}
+
+/// Analytical outputs from [`evaluate_gulisashvili_asymptotic_wing_tail_smile`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GulisashviliWingTailSmileMetrics<S> {
+    /// Leading Roger Lee wing slope coefficient $\psi(\tilde{p}) = \sqrt{2}(\sqrt{1+\tilde{p}} - \sqrt{\tilde{p}})$.
+    pub leading_lee_wing_slope: S,
+    /// Gulisashvili sub-leading coefficient $\beta_1(\tilde{p}) = \frac{1}{\sqrt{2}}(\tilde{p}^{-1/2} - (1+\tilde{p})^{-1/2})$.
+    pub subleading_tail_coefficient: S,
+    /// Sub-leading $\mathcal{O}(\ln k / \sqrt{k})$ volatility correction.
+    pub subleading_wing_correction: S,
+    /// Asymptotic extreme-strike annualized implied volatility $I(k)$.
+    pub asymptotic_wing_implied_volatility: S,
+}
+
+/// Evaluates the Gulisashvili (2010) refined extreme-strike implied volatility
+/// expansion.
+pub fn evaluate_gulisashvili_asymptotic_wing_tail_smile<S: Real>(
+    spec: &GulisashviliWingTailSmileSpec<S>,
+) -> GulisashviliWingTailSmileMetrics<S> {
+    let half = S::from_f64(0.5);
+    let sqrt2 = S::from_f64(std::f64::consts::SQRT_2);
+    let inv_sqrt2 = S::from_f64(std::f64::consts::FRAC_1_SQRT_2);
+
+    let k = spec.extreme_log_moneyness.max_val(S::from_f64(0.15));
+    let p = spec.tail_critical_moment_p.max_val(S::from_f64(0.10));
+    let alpha = spec.tail_log_exponent_alpha;
+    let c0 = spec.tail_scale_constant;
+    let t = spec.maturity_years.max_val(S::from_f64(1e-4));
+
+    let sqrt_p = p.sqrt();
+    let sqrt_1p = (S::one() + p).sqrt();
+    let psi = sqrt2 * (sqrt_1p - sqrt_p);
+    let beta1 = inv_sqrt2 * (S::one() / sqrt_p - S::one() / sqrt_1p);
+
+    let sqrt_k = k.sqrt();
+    let sqrt_t = t.sqrt();
+    let sub_corr = (beta1 / (sqrt_k * sqrt_t)) * ((alpha - half) * k.ln() + c0);
+    let lead_vol = (psi * sqrt_k) / sqrt_t;
+    let imp_vol = (lead_vol + sub_corr).max_val(S::from_f64(1e-4));
+
+    GulisashviliWingTailSmileMetrics {
+        leading_lee_wing_slope: psi,
+        subleading_tail_coefficient: beta1,
+        subleading_wing_correction: sub_corr,
+        asymptotic_wing_implied_volatility: imp_vol,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_gulisashvili_asymptotic_wing_tail_smile_tests {
+    use super::*;
+
+    #[test]
+    fn test_gulisashvili_asymptotic_wing_tail_smile_ad_and_invariants() {
+        let spec = GulisashviliWingTailSmileSpec {
+            extreme_log_moneyness: 0.65,
+            tail_critical_moment_p: 2.40,
+            tail_log_exponent_alpha: 1.20,
+            tail_scale_constant: 0.08,
+            maturity_years: 0.50,
+        };
+        let m = evaluate_gulisashvili_asymptotic_wing_tail_smile(&spec);
+        assert!(m.leading_lee_wing_slope > 0.20 && m.leading_lee_wing_slope < 1.0);
+        assert!(m.subleading_tail_coefficient > 0.0);
+        assert!(m.asymptotic_wing_implied_volatility > 0.25);
+
+        use ql_ad::Dual;
+        let spec_d = GulisashviliWingTailSmileSpec {
+            extreme_log_moneyness: Dual::<5>::variable(0.65, 0),
+            tail_critical_moment_p: Dual::<5>::variable(2.40, 1),
+            tail_log_exponent_alpha: Dual::<5>::variable(1.20, 2),
+            tail_scale_constant: Dual::<5>::variable(0.08, 3),
+            maturity_years: Dual::<5>::variable(0.50, 4),
+        };
+        let md = evaluate_gulisashvili_asymptotic_wing_tail_smile(&spec_d);
+        assert!(
+            (md.asymptotic_wing_implied_volatility.val - m.asymptotic_wing_implied_volatility)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            md.asymptotic_wing_implied_volatility
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}

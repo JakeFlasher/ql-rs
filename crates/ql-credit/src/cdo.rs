@@ -7180,3 +7180,126 @@ mod evaluate_schloegl_okane_distributional_tranche_loss_tests {
         );
     }
 }
+
+/// Input specification for the Shelton (2004) Lugannani-Rice saddlepoint and
+/// Cornish-Fisher approximation for synthetic CDO tranche losses.
+///
+/// Reference: Shelton, D. (2004), "Back to Normal: Cornish-Fisher and
+/// Saddlepoint Approximations for Synthetic CDO Tranches," *Citigroup
+/// Quantitative Credit Research*.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SheltonSaddlepointCdoSpec<S> {
+    /// Expected portfolio loss fraction $\mu_L \in (0, 1)$.
+    pub expected_portfolio_loss: S,
+    /// Portfolio loss standard deviation $\sigma_L > 0$.
+    pub portfolio_loss_volatility: S,
+    /// Portfolio loss skewness $\gamma_3 > 0$.
+    pub portfolio_loss_skewness: S,
+    /// Tranche attachment point $K_A > \mu_L$.
+    pub attachment_point: S,
+    /// Tranche detachment point $K_D > K_A$.
+    pub detachment_point: S,
+    /// Tranche maturity $T$ (years).
+    pub maturity_years: S,
+}
+
+/// Analytical outputs from [`evaluate_shelton_semi_analytic_cdo_saddlepoint`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SheltonSaddlepointCdoMetrics<S> {
+    /// Gaussian baseline expected tranche loss fraction $\text{ETL}_{\text{Gauss}}$.
+    pub gaussian_baseline_tranche_loss: S,
+    /// Saddlepoint / Cornish-Fisher skewness-adjusted expected tranche loss fraction $\text{ETL}_{\text{SP}}$.
+    pub saddlepoint_tranche_loss: S,
+    /// Skewness saddlepoint spread surcharge over Gaussian baseline (in bps).
+    pub saddlepoint_skew_surcharge_bps: S,
+    /// Fair annualized saddlepoint tranche par spread (in bps).
+    pub saddlepoint_tranche_spread_bps: S,
+}
+
+/// Evaluates the Shelton (2004) saddlepoint / Cornish-Fisher CDO tranche
+/// expected loss and fair par spread.
+pub fn evaluate_shelton_semi_analytic_cdo_saddlepoint<S: Real>(
+    spec: &SheltonSaddlepointCdoSpec<S>,
+) -> SheltonSaddlepointCdoMetrics<S> {
+    let half = S::from_f64(0.5);
+    let sixth = S::from_f64(1.0 / 6.0);
+    let bps = S::from_f64(10000.0);
+
+    let mu = spec.expected_portfolio_loss.max_val(S::from_f64(1e-4));
+    let sig = spec.portfolio_loss_volatility.max_val(S::from_f64(1e-4));
+    let g3 = spec
+        .portfolio_loss_skewness
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(2.50));
+    let ka = spec.attachment_point.max_val(mu + S::from_f64(0.005));
+    let kd = spec.detachment_point.max_val(ka + S::from_f64(0.01));
+    let width = kd - ka;
+    let t = spec.maturity_years.max_val(S::from_f64(0.25));
+
+    let za = (ka - mu) / sig;
+    let zd = (kd - mu) / sig;
+
+    let call_g_a = sig * (-za * (-za).norm_cdf() + za.norm_pdf());
+    let call_g_d = sig * (-zd * (-zd).norm_cdf() + zd.norm_pdf());
+    let etl_g = ((call_g_a - call_g_d) / width).max_val(S::from_f64(1e-6));
+
+    let call_sp_a = call_g_a + sig * sixth * g3 * za * za.norm_pdf();
+    let call_sp_d = call_g_d + sig * sixth * g3 * zd * zd.norm_pdf();
+    let etl_sp = ((call_sp_a - call_sp_d) / width)
+        .max_val(S::from_f64(1e-6))
+        .min_val(S::from_f64(0.99));
+
+    let surcharge_bps = bps * (etl_sp - etl_g) / t;
+    let risky_pv01 = t * (S::one() - half * etl_sp);
+    let spread_sp_bps = bps * etl_sp / risky_pv01;
+
+    SheltonSaddlepointCdoMetrics {
+        gaussian_baseline_tranche_loss: etl_g,
+        saddlepoint_tranche_loss: etl_sp,
+        saddlepoint_skew_surcharge_bps: surcharge_bps,
+        saddlepoint_tranche_spread_bps: spread_sp_bps,
+    }
+}
+
+#[cfg(test)]
+mod evaluate_shelton_semi_analytic_cdo_saddlepoint_tests {
+    use super::*;
+
+    #[test]
+    fn test_shelton_semi_analytic_cdo_saddlepoint_ad_and_invariants() {
+        let spec = SheltonSaddlepointCdoSpec {
+            expected_portfolio_loss: 0.030,
+            portfolio_loss_volatility: 0.035,
+            portfolio_loss_skewness: 0.85,
+            attachment_point: 0.060,
+            detachment_point: 0.100,
+            maturity_years: 5.0,
+        };
+        let m = evaluate_shelton_semi_analytic_cdo_saddlepoint(&spec);
+        assert!(m.gaussian_baseline_tranche_loss > 0.0);
+        assert!(m.saddlepoint_tranche_loss > m.gaussian_baseline_tranche_loss);
+        assert!(m.saddlepoint_skew_surcharge_bps > 0.0);
+        assert!(m.saddlepoint_tranche_spread_bps > m.saddlepoint_skew_surcharge_bps);
+
+        use ql_ad::Dual;
+        let spec_d = SheltonSaddlepointCdoSpec {
+            expected_portfolio_loss: Dual::<5>::variable(0.030, 0),
+            portfolio_loss_volatility: Dual::<5>::variable(0.035, 1),
+            portfolio_loss_skewness: Dual::<5>::variable(0.85, 2),
+            attachment_point: Dual::<5>::variable(0.060, 3),
+            detachment_point: Dual::<5>::variable(0.100, 4),
+            maturity_years: Dual::<5>::from_value(5.0),
+        };
+        let md = evaluate_shelton_semi_analytic_cdo_saddlepoint(&spec_d);
+        assert!(
+            (md.saddlepoint_tranche_spread_bps.val - m.saddlepoint_tranche_spread_bps).abs()
+                < 1e-12
+        );
+        assert!(
+            md.saddlepoint_tranche_spread_bps
+                .d
+                .iter()
+                .all(|v| v.abs() > 1e-6)
+        );
+    }
+}
