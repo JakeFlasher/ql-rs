@@ -3523,6 +3523,7 @@ pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
         benchmark_bikbov_chernov_macro_yield_krishnamurthy_vissing_jorgensen_treasury_convenience_bhamra_kuehn_strebulaev_credit_equity_pan_implicit_jump_fear_vrp_bo_capponi_contagion_bilateral_cva_singleton_commodity_investor_flows_verdelhan_habit_fx_premium_davydov_linetsky_cev_barrier_demiguel_garlappi_uppal_naive_diversification_engle_manganelli_asymmetric_caviar_barndorff_nielsen_multipower_variation_clt_kogan_papanikolaou_ist_shock_sdf(scale),
         benchmark_ang_piazzesi_macro_var_he_kelly_manela_intermediary_bond_hackbarth_miao_morellec_regime_credit_bates_two_factor_crash_skew_cont_minca_cds_network_xva_henderson_pearson_wang_cln_hedging_maggiori_financial_fragility_fx_kou_petrella_laplace_lookback_britten_jones_tangency_ols_back_baruch_glosten_kyle_andersen_dobrev_schaumburg_medrv_barro_rietz_rare_disaster_sdf(scale),
         benchmark_ludvigson_ng_macro_pca_bond_gurkaynak_sack_wright_tips_breakeven_eom_helwege_huang_structural_spread_bakshi_cao_chen_svj_rate_smile_crepey_sabbagh_song_capital_xva_gorton_rouwenhorst_commodity_rebalancing_burnside_eichenbaum_rebelo_peso_carry_baldi_caramellino_iabichino_ld_barrier_jorion_bayes_stein_shrinkage_artzner_delbaen_kusuoka_coherent_risk_corsi_pirino_reno_threshold_bipower_har_gomes_kogan_zhang_production_sdf(scale),
+        benchmark_dai_singleton_yang_regime_term_structure_bongaerts_de_jong_driessen_bond_liquidity_chen_collin_dufresne_goldstein_habit_credit_neuberger_realized_skewness_swap_glasserman_young_network_contagion_xva_deaton_laroque_competitive_storage_colacito_croce_long_run_fx_linetsky_spectral_lookback_giglio_xiu_three_pass_pca_predoiu_shaikhet_shreve_lob_execution_bandi_russell_microstructure_sampling_ai_kiku_growth_to_value_sdf(scale),
     ]
 }
 
@@ -17147,6 +17148,199 @@ pub fn benchmark_ludvigson_ng_macro_pca_bond_gurkaynak_sack_wright_tips_breakeve
     run_comparison(
         "87_ludvigson_ng_macro_pca_bond_gurkaynak_sack_wright_tips_breakeven_eom_helwege_huang_structural_spread_bakshi_cao_chen_svj_rate_smile_crepey_sabbagh_song_capital_xva_gorton_rouwenhorst_commodity_rebalancing_burnside_eichenbaum_rebelo_peso_carry_baldi_caramellino_iabichino_ld_barrier_jorion_bayes_stein_shrinkage_artzner_delbaen_kusuoka_coherent_risk_corsi_pirino_reno_threshold_bipower_har_gomes_kogan_zhang_production_sdf",
         "Ludvigson-Ng-Macro-PCA-Bond / GSW-TIPS-Breakeven / Eom-Helwege-Huang-Structural-Spread / Bakshi-Cao-Chen-SVSI-J-Smile / Crepey-Sabbagh-Song-Capital-XVA / Gorton-Rouwenhorst-Commodity-Rebalancing / BEKR-Peso-Carry / BCI-Large-Deviations-Barrier / Jorion-Bayes-Stein-Shrinkage / Artzner-Delbaen-Kusuoka-Coherent-Risk / Corsi-Pirino-Reno-Threshold-Bipower-HAR / Gomes-Kogan-Zhang-Production-SDF AD",
+        cfg,
+        1e-3,
+        baseline,
+        sota,
+    )
+}
+
+/// Suite 88 workload evaluating all 12 domain models over generic `T: Real`.
+#[inline]
+pub fn suite88_workloads<T: Real>(x: [T; 4]) -> T {
+    let x0 = x[0];
+    let x1 = x[1];
+    let x2 = x[2];
+    let x3 = x[3];
+
+    let dsy = ql_curves::evaluate_dai_singleton_yang_regime_shift_term_structure(
+        &ql_curves::DaiSingletonYangRegimeShiftTermStructureSpec {
+            low_vol_regime_yield: T::from_f64(0.030) + T::from_f64(0.01) * x0,
+            high_vol_regime_yield: T::from_f64(0.052) + T::from_f64(0.01) * x1,
+            physical_transition_prob: T::from_f64(0.11) + T::from_f64(0.02) * x2,
+            regime_shift_risk_price: T::from_f64(0.60) + T::from_f64(0.10) * x3,
+            diffusive_risk_premium: T::from_f64(0.0032) + T::from_f64(0.001) * x0,
+            maturity_years: T::from_f64(9.5) + x1,
+        },
+    );
+
+    let bdd = ql_fixed_income::evaluate_bongaerts_de_jong_driessen_corporate_bond_liquidity_spread(
+        &ql_fixed_income::BongaertsDeJongDriessenBondLiquiditySpec {
+            transaction_cost_half_spread_bps: T::from_f64(40.0) + T::from_f64(5.0) * x0,
+            holding_horizon_years: T::from_f64(1.6) + T::from_f64(0.4) * x1,
+            systematic_liquidity_beta: T::from_f64(0.80) + T::from_f64(0.10) * x2,
+            liquidity_risk_price_bps: T::from_f64(36.0) + T::from_f64(4.0) * x3,
+            equity_market_beta: T::from_f64(0.25) + T::from_f64(0.05) * x0,
+            speculative_grade_amplification: T::from_f64(0.60) + T::from_f64(0.10) * x1,
+        },
+    );
+
+    let ccdg = ql_credit::evaluate_chen_collin_dufresne_goldstein_habit_credit_puzzle(
+        &ql_credit::ChenCollinDufresneGoldsteinHabitCreditSpec {
+            physical_distance_to_default: T::from_f64(2.5) + T::from_f64(0.3) * x0,
+            asset_consumption_correlation: T::from_f64(0.38) + T::from_f64(0.08) * x1,
+            habit_sharpe_ratio: T::from_f64(0.48) + T::from_f64(0.08) * x2,
+            countercyclical_boundary_shift: T::from_f64(0.35) + T::from_f64(0.06) * x3,
+            loss_given_default: T::from_f64(0.52) + T::from_f64(0.06) * x0,
+            horizon_years: T::from_f64(3.8) + T::from_f64(0.5) * x1,
+        },
+    );
+
+    let neuberger = ql_vol::evaluate_neuberger_realized_skewness_third_moment_swap(
+        &ql_vol::NeubergerRealizedSkewnessSwapSpec {
+            realized_return_cubed_sum: T::from_f64(-0.0014) + T::from_f64(0.0002) * x0,
+            variance_return_cov_sum: T::from_f64(-0.0030) + T::from_f64(0.0003) * x1,
+            implied_third_moment: T::from_f64(-0.0150) - T::from_f64(0.001) * x2,
+            realized_variance: T::from_f64(0.034) + T::from_f64(0.004) * x3,
+            implied_variance: T::from_f64(0.042) + T::from_f64(0.004) * x0,
+        },
+    );
+
+    let gy = ql_xva::evaluate_glasserman_young_network_contagion_cva_amplification(
+        &ql_xva::GlassermanYoungNetworkContagionXvaSpec {
+            financial_connectivity_beta: T::from_f64(0.58) + T::from_f64(0.08) * x0,
+            outside_leverage_gamma: T::from_f64(8.0) + x1,
+            relative_net_worth_ratio: T::from_f64(1.6) + T::from_f64(0.4) * x2,
+            deadweight_bankruptcy_loss: T::from_f64(0.20) + T::from_f64(0.04) * x3,
+            standalone_cva_bps: T::from_f64(32.0) + T::from_f64(4.0) * x0,
+            shock_tail_exponent: T::from_f64(2.2) + T::from_f64(0.4) * x1,
+        },
+    );
+
+    let dl = ql_commodities::evaluate_deaton_laroque_competitive_storage_stockout_kink(
+        &ql_commodities::DeatonLaroqueCompetitiveStorageSpec {
+            spot_price: T::from_f64(82.0) + T::from_f64(4.0) * x2,
+            expected_harvest_price: T::from_f64(78.0) + T::from_f64(4.0) * x3,
+            real_interest_rate: T::from_f64(0.032) + T::from_f64(0.006) * x0,
+            storage_depreciation_rate: T::from_f64(0.042) + T::from_f64(0.006) * x1,
+            normalized_inventory: T::from_f64(0.30) + T::from_f64(0.05) * x2,
+            harvest_volatility: T::from_f64(0.20) + T::from_f64(0.04) * x3,
+        },
+    );
+
+    let cc = ql_fx::evaluate_colacito_croce_long_run_risk_real_fx_corr(
+        &ql_fx::ColacitoCroceLongRunRiskFxSpec {
+            risk_aversion_gamma: T::from_f64(8.0) + x0,
+            inverse_eis: T::from_f64(0.60) + T::from_f64(0.10) * x1,
+            short_run_consumption_vol: T::from_f64(0.016) + T::from_f64(0.004) * x2,
+            short_run_cross_country_corr: T::from_f64(0.28) + T::from_f64(0.05) * x3,
+            long_run_growth_vol: T::from_f64(0.012) + T::from_f64(0.004) * x0,
+            long_run_cross_country_corr: T::from_f64(0.92) + T::from_f64(0.02) * x1,
+        },
+    );
+
+    let lin = ql_exotics::evaluate_linetsky_spectral_eigenfunction_lookback_option(
+        &ql_exotics::LinetskySpectralLookbackSpec {
+            spot: T::from_f64(102.0) + T::from_f64(4.0) * x0,
+            realized_minimum: T::from_f64(92.0) + T::from_f64(2.0) * x1,
+            risk_free_rate: T::from_f64(0.042) + T::from_f64(0.006) * x2,
+            dividend_yield: T::from_f64(0.012) + T::from_f64(0.004) * x3,
+            volatility: T::from_f64(0.22) + T::from_f64(0.04) * x0,
+            maturity: T::from_f64(0.80) + T::from_f64(0.10) * x1,
+        },
+    );
+
+    let gx = ql_portfolio::evaluate_giglio_xiu_three_pass_pca_omitted_factor_premium(
+        &ql_portfolio::GiglioXiuThreePassPcaFactorSpec {
+            latent_factor_1_premium_bps: T::from_f64(60.0) + T::from_f64(8.0) * x0,
+            latent_factor_2_premium_bps: T::from_f64(35.0) + T::from_f64(6.0) * x1,
+            projection_loading_1: T::from_f64(0.52) + T::from_f64(0.06) * x2,
+            projection_loading_2: T::from_f64(0.40) + T::from_f64(0.05) * x3,
+            factor_spanning_r2: T::from_f64(0.65) + T::from_f64(0.06) * x0,
+            omitted_factor_bias_bps: T::from_f64(17.0) + T::from_f64(3.0) * x1,
+        },
+    );
+
+    let pss = ql_portfolio::evaluate_predoiu_shaikhet_shreve_general_lob_execution(
+        &ql_portfolio::PredoiuShaikhetShreveOrderBookExecutionSpec {
+            order_size: T::from_f64(11.0) + T::from_f64(2.0) * x2,
+            horizon: T::from_f64(1.4) + T::from_f64(0.2) * x3,
+            lob_depth_slope: T::from_f64(0.42) + T::from_f64(0.06) * x0,
+            fast_resilience_rate: T::from_f64(4.0) + T::from_f64(0.4) * x1,
+            slow_resilience_rate: T::from_f64(0.80) + T::from_f64(0.10) * x2,
+            fast_resilience_weight: T::from_f64(0.58) + T::from_f64(0.05) * x3,
+        },
+    );
+
+    let br = ql_dml::evaluate_bandi_russell_microstructure_noise_optimal_sampling(
+        &ql_dml::BandiRussellMicrostructureNoiseSamplingSpec {
+            tick_realized_variance: T::from_f64(0.00045) + T::from_f64(0.00006) * x0,
+            tick_sample_count: T::from_f64(4600.0) + T::from_f64(400.0) * x1,
+            integrated_quarticity: T::from_f64(2.2e-8) + T::from_f64(0.4e-8) * x2,
+            sparse_realized_variance: T::from_f64(0.00016) + T::from_f64(0.00004) * x3,
+            trading_session_hours: T::from_f64(6.2) + T::from_f64(0.6) * x0,
+        },
+    );
+
+    let ak = ql_models::evaluate_ai_kiku_growth_to_value_option_exercise_sdf(
+        &ql_models::AiKikuGrowthToValueOptionExerciseSpec {
+            long_run_growth_state: T::from_f64(0.15) + T::from_f64(0.06) * x0,
+            assets_in_place_beta: T::from_f64(0.92) + T::from_f64(0.06) * x1,
+            growth_option_leverage_multiplier: T::from_f64(1.80) + T::from_f64(0.10) * x2,
+            exercise_attenuation_sensitivity: T::from_f64(1.40) + T::from_f64(0.10) * x3,
+            option_exercise_cost: T::from_f64(0.72) + T::from_f64(0.06) * x0,
+            aggregate_risk_premium_bps: T::from_f64(560.0) + T::from_f64(40.0) * x1,
+        },
+    );
+
+    dsy.regime_weighted_yield_bps * T::from_f64(0.01)
+        + bdd.total_non_default_liquidity_spread_bps * T::from_f64(0.01)
+        + ccdg.habit_risk_neutral_spread_bps * T::from_f64(0.01)
+        + neuberger.skewness_risk_premium
+        + gy.contagion_amplified_cva_bps * T::from_f64(0.01)
+        + dl.equilibrium_futures_price * T::from_f64(0.01)
+        + cc.real_exchange_rate_volatility
+        + lin.spectral_lookback_call_price * T::from_f64(0.01)
+        + gx.biased_two_pass_premium_bps * T::from_f64(0.01)
+        + pss.minimum_execution_cost * T::from_f64(0.1)
+        + br.bias_corrected_annualized_vol
+        + ak.value_minus_growth_spread_bps * T::from_f64(0.01)
+}
+
+/// Runs Suite 88 benchmark comparing finite-difference and forward-mode AD evaluations.
+pub fn benchmark_dai_singleton_yang_regime_term_structure_bongaerts_de_jong_driessen_bond_liquidity_chen_collin_dufresne_goldstein_habit_credit_neuberger_realized_skewness_swap_glasserman_young_network_contagion_xva_deaton_laroque_competitive_storage_colacito_croce_long_run_fx_linetsky_spectral_lookback_giglio_xiu_three_pass_pca_predoiu_shaikhet_shreve_lob_execution_bandi_russell_microstructure_sampling_ai_kiku_growth_to_value_sdf(
+    scale: usize,
+) -> ComparisonRow {
+    let cfg = config(scale);
+    let x0 = [0.5_f64, 0.4_f64, 0.3_f64, 0.6_f64];
+    let baseline = move || {
+        let f = |x: [f64; 4]| suite88_workloads(x);
+        let mut z = f(x0);
+        for i in 0..4 {
+            let mut u = x0;
+            let mut d = x0;
+            u[i] += 1e-5;
+            d[i] -= 1e-5;
+            z += (f(u) - f(d)) / (2e-5);
+        }
+        for _ in 0..20 {
+            std::hint::black_box(f(x0));
+        }
+        z
+    };
+    let sota = move || {
+        let x: [Dual<4>; 4] = [
+            Dual::variable(x0[0], 0),
+            Dual::variable(x0[1], 1),
+            Dual::variable(x0[2], 2),
+            Dual::variable(x0[3], 3),
+        ];
+        let out = suite88_workloads(x);
+        out.val + out.d.iter().sum::<f64>()
+    };
+    run_comparison(
+        "88_dai_singleton_yang_regime_term_structure_bongaerts_de_jong_driessen_bond_liquidity_chen_collin_dufresne_goldstein_habit_credit_neuberger_realized_skewness_swap_glasserman_young_network_contagion_xva_deaton_laroque_competitive_storage_colacito_croce_long_run_fx_linetsky_spectral_lookback_giglio_xiu_three_pass_pca_predoiu_shaikhet_shreve_lob_execution_bandi_russell_microstructure_sampling_ai_kiku_growth_to_value_sdf",
+        "Dai-Singleton-Yang-Regime-Yield / BDD-Bond-Liquidity / CCDG-Habit-Credit-Puzzle / Neuberger-Realized-Skewness / Glasserman-Young-Network-Contagion-XVA / Deaton-Laroque-Competitive-Storage / Colacito-Croce-Long-Run-FX / Linetsky-Spectral-Lookback / Giglio-Xiu-Three-Pass-PCA / PSS-General-LOB-Execution / Bandi-Russell-Microstructure-Sampling / Ai-Kiku-Growth-To-Value-SDF AD",
         cfg,
         1e-3,
         baseline,
