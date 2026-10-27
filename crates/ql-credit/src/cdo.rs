@@ -6485,3 +6485,143 @@ mod okane_livesey_base_correlation_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Schönbucher & Schubert (2001) — Copula-Dependent Default Intensity Jump
+// ---------------------------------------------------------------------------
+
+/// Specification for the Schönbucher & Schubert (2001) model of copula-implied
+/// survival-conditional hazard rate jumps upon contagious reference entity default.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SchonbucherSchubertCopulaJumpSpec<S> {
+    /// Pre-default baseline hazard rate of obligor `i` `lambda_i` (annualized, e.g. 0.022).
+    pub obligor_baseline_hazard: S,
+    /// Defaulted reference entity `j` cumulative survival probability `u_j = S_j(tau_j)` in (0.1, 0.98) (e.g. 0.88).
+    pub defaulted_entity_survival_u: S,
+    /// Surviving obligor `i` cumulative survival probability `u_i = S_i(tau_j)` in (0.1, 0.98) (e.g. 0.91).
+    pub surviving_obligor_survival_u: S,
+    /// Clayton copula lower-tail dependence parameter `theta_clayton > 0` (e.g. 0.65).
+    pub clayton_tail_dependence_theta: S,
+    /// Loss given default `LGD` in (0.2, 0.9) (e.g. 0.60).
+    pub loss_given_default: S,
+}
+
+/// Output metrics for [`evaluate_schonbucher_schubert_copula_intensity_jump`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SchonbucherSchubertCopulaJumpMetrics<S> {
+    /// Post-contagion hazard rate `lambda_i^+` of surviving obligor `i` (annualized).
+    pub post_default_hazard_rate: S,
+    /// Multiplicative hazard jump ratio `lambda_i^+ / lambda_i` (> 1 under positive dependence).
+    pub hazard_jump_multiplier: S,
+    /// Instantaneous CDS spread jump `Delta s_i` upon contagious default (bps).
+    pub cds_spread_jump_bps: S,
+    /// Conditional survival probability ratio after vs before default in (0, 1).
+    pub conditional_survival_drop_ratio: S,
+}
+
+/// Evaluates the Schönbucher & Schubert (2001) copula-dependent default intensity jump model.
+///
+/// Under a Clayton survival copula `C(u_i, u_j) = (u_i^{-theta} + u_j^{-theta} - 1)^{-1/theta}`,
+/// the default of obligor `j` at time `t` causes obligor `i`'s hazard rate to jump by the
+/// conditional copula density ratio `lambda_i^+ / lambda_i = (1 + theta) u_i^{-theta} / (u_i^{-theta} + u_j^{-theta} - 1)`.
+#[inline]
+pub fn evaluate_schonbucher_schubert_copula_intensity_jump<S: Real>(
+    spec: &SchonbucherSchubertCopulaJumpSpec<S>,
+) -> SchonbucherSchubertCopulaJumpMetrics<S> {
+    let lam_i = spec.obligor_baseline_hazard.max_val(S::from_f64(0.001));
+    let u_j = spec
+        .defaulted_entity_survival_u
+        .max_val(S::from_f64(0.10))
+        .min_val(S::from_f64(0.99));
+    let u_i = spec
+        .surviving_obligor_survival_u
+        .max_val(S::from_f64(0.10))
+        .min_val(S::from_f64(0.99));
+    let theta = spec
+        .clayton_tail_dependence_theta
+        .max_val(S::from_f64(0.05));
+    let lgd = spec
+        .loss_given_default
+        .max_val(S::from_f64(0.10))
+        .min_val(S::from_f64(0.95));
+
+    let ui_neg_theta = (-theta * u_i.ln()).exp();
+    let uj_neg_theta = (-theta * u_j.ln()).exp();
+    let denom = (ui_neg_theta + uj_neg_theta - S::one()).max_val(S::from_f64(0.10));
+
+    let hazard_jump_multiplier = (S::one() + theta) * ui_neg_theta / denom;
+    let post_default_hazard_rate = lam_i * hazard_jump_multiplier;
+
+    let cds_spread_jump_bps = S::from_f64(10_000.0) * lgd * (post_default_hazard_rate - lam_i);
+    let conditional_survival_drop_ratio = S::one() / hazard_jump_multiplier;
+
+    SchonbucherSchubertCopulaJumpMetrics {
+        post_default_hazard_rate,
+        hazard_jump_multiplier,
+        cds_spread_jump_bps,
+        conditional_survival_drop_ratio,
+    }
+}
+
+#[cfg(test)]
+mod schonbucher_schubert_copula_jump_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn schonbucher_schubert_copula_jump_invariants_and_ad() {
+        let base = [0.022, 0.88, 0.91, 0.65, 0.60];
+        let mk = |v: [f64; 5]| SchonbucherSchubertCopulaJumpSpec {
+            obligor_baseline_hazard: v[0],
+            defaulted_entity_survival_u: v[1],
+            surviving_obligor_survival_u: v[2],
+            clayton_tail_dependence_theta: v[3],
+            loss_given_default: v[4],
+        };
+        let m0 = evaluate_schonbucher_schubert_copula_intensity_jump(&mk(base));
+        let mut more_unexpected_default = base;
+        more_unexpected_default[1] = 0.94;
+        let m_more_unexpected =
+            evaluate_schonbucher_schubert_copula_intensity_jump(&mk(more_unexpected_default));
+        assert!(m_more_unexpected.hazard_jump_multiplier > m0.hazard_jump_multiplier);
+        assert!(m0.hazard_jump_multiplier > 1.2);
+        assert!(m0.post_default_hazard_rate > base[0]);
+        assert!(m0.cds_spread_jump_bps > 20.0);
+        assert!(
+            m0.conditional_survival_drop_ratio > 0.0 && m0.conditional_survival_drop_ratio < 1.0
+        );
+
+        let dual_spec = SchonbucherSchubertCopulaJumpSpec {
+            obligor_baseline_hazard: Dual::<5>::variable(base[0], 0),
+            defaulted_entity_survival_u: Dual::<5>::variable(base[1], 1),
+            surviving_obligor_survival_u: Dual::<5>::variable(base[2], 2),
+            clayton_tail_dependence_theta: Dual::<5>::variable(base[3], 3),
+            loss_given_default: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_schonbucher_schubert_copula_intensity_jump(&dual_spec);
+        let target = |m: &SchonbucherSchubertCopulaJumpMetrics<f64>| {
+            100.0 * m.post_default_hazard_rate
+                + 10.0 * m.hazard_jump_multiplier
+                + m.cds_spread_jump_bps
+                + 100.0 * m.conditional_survival_drop_ratio
+        };
+        let ad_val = Dual::<5>::from_f64(100.0) * md.post_default_hazard_rate
+            + Dual::<5>::from_f64(10.0) * md.hazard_jump_multiplier
+            + md.cds_spread_jump_bps
+            + Dual::<5>::from_f64(100.0) * md.conditional_survival_drop_ratio;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_schonbucher_schubert_copula_intensity_jump(&mk(
+                vp,
+            ))) - target(&evaluate_schonbucher_schubert_copula_intensity_jump(&mk(
+                vm,
+            )))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

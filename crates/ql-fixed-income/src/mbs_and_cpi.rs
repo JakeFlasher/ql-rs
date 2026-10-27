@@ -6651,3 +6651,142 @@ mod dunn_spatt_mortgage_contracting_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Fuster, Lo & Willen (2017) — Time-Varying Price of Mortgage Intermediation
+// ---------------------------------------------------------------------------
+
+/// Specification for the Fuster, Lo & Willen (2017, *FRBNY / NBER*) model of
+/// primary-secondary mortgage intermediation spreads, mortgage servicing right (MSR)
+/// valuation, and originator pipeline capacity constraints.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FusterLoWillenMortgageSpreadSpec<S> {
+    /// Secondary agency MBS current-coupon yield `y_mbs` (bps, e.g. 485.0).
+    pub secondary_mbs_yield_bps: S,
+    /// Mortgage application / refinancing pipeline volume ratio `v_pipe` (normalized, e.g. 1.35).
+    pub application_pipeline_utilization: S,
+    /// Base servicing fee strip `s_serv` (bps/yr, e.g. 25.0).
+    pub contractual_servicing_fee_bps: S,
+    /// Expected servicing life / inverse prepayment hazard `L_msr` (years, e.g. 5.4).
+    pub expected_msr_duration_years: S,
+    /// Originator capital & operational cost elasticity `gamma_cap` (e.g. 0.44).
+    pub originator_capacity_elasticity: S,
+}
+
+/// Output metrics for [`evaluate_fuster_lo_willen_intermediary_mortgage_spread`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FusterLoWillenMortgageSpreadMetrics<S> {
+    /// Primary-secondary mortgage rate spread (`r_primary - y_mbs`, bps).
+    pub primary_secondary_spread_bps: S,
+    /// Equilibrium primary retail mortgage rate (bps).
+    pub equilibrium_primary_mortgage_rate_bps: S,
+    /// Capitalized mortgage servicing right (MSR) valuation multiple (`MSR / s_serv`).
+    pub capitalized_msr_multiple: S,
+    /// Originator intermediation markup rent share of primary-secondary spread in (0, 1).
+    pub intermediation_markup_share: S,
+}
+
+/// Evaluates the Fuster, Lo & Willen (2017) mortgage intermediation spread model.
+#[inline]
+pub fn evaluate_fuster_lo_willen_intermediary_mortgage_spread<S: Real>(
+    spec: &FusterLoWillenMortgageSpreadSpec<S>,
+) -> FusterLoWillenMortgageSpreadMetrics<S> {
+    let y_mbs = spec.secondary_mbs_yield_bps.max_val(S::from_f64(100.0));
+    let v_pipe = spec
+        .application_pipeline_utilization
+        .max_val(S::from_f64(0.20));
+    let s_serv = spec.contractual_servicing_fee_bps.max_val(S::from_f64(5.0));
+    let l_msr = spec.expected_msr_duration_years.max_val(S::from_f64(1.0));
+    let g_cap = spec
+        .originator_capacity_elasticity
+        .max_val(S::from_f64(0.05));
+
+    // Capitalized MSR multiple discounted by MBS yield and servicing regulatory capital drag
+    let y_dec = y_mbs / S::from_f64(10_000.0);
+    let capitalized_msr_multiple = (S::one() - (-(y_dec + S::from_f64(0.035)) * l_msr).exp())
+        / (y_dec + S::from_f64(0.035))
+        * (S::one() - S::from_f64(0.14) * g_cap);
+
+    // Convex pipeline congestion rent + base origination/hedging cost - MSR value pass-through
+    let base_origination_cost_bps =
+        S::from_f64(42.0) + S::from_f64(18.0) * (S::from_f64(6.0) / l_msr);
+    let congestion_markup_bps =
+        S::from_f64(36.0) * g_cap * v_pipe * v_pipe + S::from_f64(0.04) * s_serv * v_pipe;
+    let msr_offset_bps = S::from_f64(0.12) * s_serv * capitalized_msr_multiple;
+
+    let primary_secondary_spread_bps = (base_origination_cost_bps + congestion_markup_bps
+        - msr_offset_bps)
+        .max_val(S::from_f64(25.0));
+    let equilibrium_primary_mortgage_rate_bps = y_mbs + primary_secondary_spread_bps;
+    let intermediation_markup_share =
+        congestion_markup_bps / (base_origination_cost_bps + congestion_markup_bps);
+
+    FusterLoWillenMortgageSpreadMetrics {
+        primary_secondary_spread_bps,
+        equilibrium_primary_mortgage_rate_bps,
+        capitalized_msr_multiple,
+        intermediation_markup_share,
+    }
+}
+
+#[cfg(test)]
+mod fuster_lo_willen_mortgage_spread_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn fuster_lo_willen_mortgage_spread_invariants_and_ad() {
+        let base = [485.0, 1.35, 25.0, 5.4, 0.44];
+        let mk = |v: [f64; 5]| FusterLoWillenMortgageSpreadSpec {
+            secondary_mbs_yield_bps: v[0],
+            application_pipeline_utilization: v[1],
+            contractual_servicing_fee_bps: v[2],
+            expected_msr_duration_years: v[3],
+            originator_capacity_elasticity: v[4],
+        };
+        let m0 = evaluate_fuster_lo_willen_intermediary_mortgage_spread(&mk(base));
+        assert!(m0.primary_secondary_spread_bps > 40.0);
+        assert!(m0.equilibrium_primary_mortgage_rate_bps > base[0]);
+        assert!(m0.capitalized_msr_multiple > 2.5 && m0.capitalized_msr_multiple < 6.0);
+        assert!(m0.intermediation_markup_share > 0.15 && m0.intermediation_markup_share < 0.85);
+
+        // Surge in refinancing pipeline utilization widens the primary-secondary spread
+        let mut surge = base;
+        surge[1] = 2.10;
+        let m_surge = evaluate_fuster_lo_willen_intermediary_mortgage_spread(&mk(surge));
+        assert!(m_surge.primary_secondary_spread_bps > m0.primary_secondary_spread_bps);
+
+        let dual_spec = FusterLoWillenMortgageSpreadSpec {
+            secondary_mbs_yield_bps: Dual::<5>::variable(base[0], 0),
+            application_pipeline_utilization: Dual::<5>::variable(base[1], 1),
+            contractual_servicing_fee_bps: Dual::<5>::variable(base[2], 2),
+            expected_msr_duration_years: Dual::<5>::variable(base[3], 3),
+            originator_capacity_elasticity: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_fuster_lo_willen_intermediary_mortgage_spread(&dual_spec);
+        let target = |m: &FusterLoWillenMortgageSpreadMetrics<f64>| {
+            m.primary_secondary_spread_bps
+                + m.equilibrium_primary_mortgage_rate_bps
+                + 10.0 * m.capitalized_msr_multiple
+                + 100.0 * m.intermediation_markup_share
+        };
+        let ad_val = md.primary_secondary_spread_bps
+            + md.equilibrium_primary_mortgage_rate_bps
+            + Dual::<5>::from_f64(10.0) * md.capitalized_msr_multiple
+            + Dual::<5>::from_f64(100.0) * md.intermediation_markup_share;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_fuster_lo_willen_intermediary_mortgage_spread(
+                &mk(vp),
+            )) - target(&evaluate_fuster_lo_willen_intermediary_mortgage_spread(
+                &mk(vm),
+            ))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

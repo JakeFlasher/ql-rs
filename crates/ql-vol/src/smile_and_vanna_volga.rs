@@ -4569,3 +4569,136 @@ mod benaim_friz_regular_variation_smile_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Forde, Jacquier & Lee (2012) — Small-Time Heston Smile & Term Structure Asymptotics
+// ---------------------------------------------------------------------------
+
+/// Specification for the Forde, Jacquier & Lee (2012, *Quantitative Finance*
+/// 12(6), 861–875) small-time Heston implied volatility smile and first-order
+/// maturity correction `sigma_BS(x, t) = I_0(x) + I_1(x) * t + O(t^2)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FordeJacquierLeeSmallTimeSmileSpec<S> {
+    /// Spot instantaneous variance `v_0` (e.g. 0.040).
+    pub spot_variance_v0: S,
+    /// Long-run variance mean `theta_v` (e.g. 0.048).
+    pub long_run_variance_theta: S,
+    /// Variance mean-reversion speed `kappa_v` (e.g. 2.20).
+    pub mean_reversion_kappa: S,
+    /// Volatility-of-variance `sigma_v` (e.g. 0.55).
+    pub vol_of_var_sigma: S,
+    /// Spot-variance correlation `rho` in (-0.95, 0.5) (e.g. -0.68).
+    pub spot_vol_correlation_rho: S,
+}
+
+/// Output metrics for [`evaluate_forde_jacquier_lee_small_time_heston_smile`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FordeJacquierLeeSmallTimeSmileMetrics<S> {
+    /// Zero-maturity ATM implied volatility limit `I_0(0) = sqrt(v_0)`.
+    pub zero_maturity_atm_vol: S,
+    /// Small-time ATM skew slope `d I_0 / dx |_0 = rho sigma_v / (4 sqrt(v_0))`.
+    pub small_time_atm_skew: S,
+    /// Small-time ATM smile convexity `d^2 I_0 / dx^2 |_0 = (2 - 5 rho^2) sigma_v^2 / (24 v_0^{3/2})`.
+    pub small_time_atm_convexity: S,
+    /// First-order 3M OTM (`x = -0.10`) implied volatility `I_0(x) + I_1(x) T`.
+    pub otm_3m_implied_vol: S,
+}
+
+/// Evaluates the Forde, Jacquier & Lee (2012) small-time Heston implied volatility expansion.
+#[inline]
+pub fn evaluate_forde_jacquier_lee_small_time_heston_smile<S: Real>(
+    spec: &FordeJacquierLeeSmallTimeSmileSpec<S>,
+) -> FordeJacquierLeeSmallTimeSmileMetrics<S> {
+    let v0 = spec.spot_variance_v0.max_val(S::from_f64(1e-4));
+    let theta = spec.long_run_variance_theta.max_val(S::from_f64(1e-4));
+    let kappa = spec.mean_reversion_kappa.max_val(S::from_f64(0.05));
+    let sig_v = spec.vol_of_var_sigma.max_val(S::from_f64(0.01));
+    let rho = spec
+        .spot_vol_correlation_rho
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.80));
+
+    let sqrt_v0 = v0.sqrt();
+    let zero_maturity_atm_vol = sqrt_v0;
+    let small_time_atm_skew = rho * sig_v / (S::from_f64(4.0) * sqrt_v0);
+    let small_time_atm_convexity =
+        (S::from_f64(2.0) - S::from_f64(5.0) * rho * rho) * sig_v * sig_v
+            / (S::from_f64(24.0) * v0 * sqrt_v0);
+
+    // Evaluate at 3M maturity (T = 0.25) and 10% OTM put log-moneyness (x = -0.10)
+    let x = S::from_f64(-0.10);
+    let t = S::from_f64(0.25);
+    let i0_x = zero_maturity_atm_vol
+        + small_time_atm_skew * x
+        + S::from_f64(0.5) * small_time_atm_convexity * x * x;
+
+    // FJL Theorem 2.4 first-order time slope I_1(x)
+    let i1_atm = kappa * (theta - v0) / (S::from_f64(4.0) * sqrt_v0)
+        + sig_v * sig_v * (S::from_f64(4.0) * rho + rho * rho - S::from_f64(1.0))
+            / (S::from_f64(48.0) * sqrt_v0);
+    let i1_skew = x * sig_v * kappa * (theta - v0) * rho / (S::from_f64(8.0) * v0 * sqrt_v0);
+    let otm_3m_implied_vol = (i0_x + t * (i1_atm + i1_skew)).max_val(S::from_f64(0.02));
+
+    FordeJacquierLeeSmallTimeSmileMetrics {
+        zero_maturity_atm_vol,
+        small_time_atm_skew,
+        small_time_atm_convexity,
+        otm_3m_implied_vol,
+    }
+}
+
+#[cfg(test)]
+mod forde_jacquier_lee_small_time_smile_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn forde_jacquier_lee_small_time_smile_invariants_and_ad() {
+        let base = [0.040, 0.048, 2.20, 0.55, -0.68];
+        let mk = |v: [f64; 5]| FordeJacquierLeeSmallTimeSmileSpec {
+            spot_variance_v0: v[0],
+            long_run_variance_theta: v[1],
+            mean_reversion_kappa: v[2],
+            vol_of_var_sigma: v[3],
+            spot_vol_correlation_rho: v[4],
+        };
+        let m0 = evaluate_forde_jacquier_lee_small_time_heston_smile(&mk(base));
+        assert!((m0.zero_maturity_atm_vol - 0.20).abs() < 1e-12);
+        assert!(m0.small_time_atm_skew < 0.0);
+        assert!(m0.small_time_atm_convexity < 0.0);
+        assert!(m0.otm_3m_implied_vol > m0.zero_maturity_atm_vol);
+
+        let dual_spec = FordeJacquierLeeSmallTimeSmileSpec {
+            spot_variance_v0: Dual::<5>::variable(base[0], 0),
+            long_run_variance_theta: Dual::<5>::variable(base[1], 1),
+            mean_reversion_kappa: Dual::<5>::variable(base[2], 2),
+            vol_of_var_sigma: Dual::<5>::variable(base[3], 3),
+            spot_vol_correlation_rho: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_forde_jacquier_lee_small_time_heston_smile(&dual_spec);
+        let target = |m: &FordeJacquierLeeSmallTimeSmileMetrics<f64>| {
+            100.0 * m.zero_maturity_atm_vol
+                + 10.0 * m.small_time_atm_skew
+                + 10.0 * m.small_time_atm_convexity
+                + 100.0 * m.otm_3m_implied_vol
+        };
+        let ad_val = Dual::<5>::from_f64(100.0) * md.zero_maturity_atm_vol
+            + Dual::<5>::from_f64(10.0) * md.small_time_atm_skew
+            + Dual::<5>::from_f64(10.0) * md.small_time_atm_convexity
+            + Dual::<5>::from_f64(100.0) * md.otm_3m_implied_vol;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_forde_jacquier_lee_small_time_heston_smile(&mk(
+                vp,
+            ))) - target(&evaluate_forde_jacquier_lee_small_time_heston_smile(&mk(
+                vm,
+            )))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -4982,3 +4982,141 @@ mod sarno_schneider_wagner_fx_premium_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Coffey, Hrung & Sarkar (2009) — Capital Constraints, Swap Lines & CIP Basis
+// ---------------------------------------------------------------------------
+
+/// Specification for the Coffey, Hrung & Sarkar (2009, *Journal of International
+/// Economics* 79(2), 185–201) model of arbitrageur capital constraints, counterparty
+/// credit risk, and central bank dollar swap line compression of CIP deviations.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoffeyHrungSarkarCipBasisSpec<S> {
+    /// Dealer balance-sheet shadow capital cost / margin hair-cut spread `s_cap` (bps, e.g. 68.0).
+    pub dealer_shadow_capital_cost_bps: S,
+    /// Foreign-vs-US bank counterparty CDS spread differential `Delta_cds` (bps, e.g. 42.0).
+    pub counterparty_cds_differential_bps: S,
+    /// Unfilled foreign bank dollar funding gap `D_usd` ($100B units, e.g. 2.4).
+    pub foreign_dollar_funding_gap: S,
+    /// Central bank FX swap line auction allotment `A_swap` ($100B units, e.g. 1.1).
+    pub central_bank_swap_allotment: S,
+    /// Arbitrageur balance-sheet elasticity `eta_arb` (e.g. 0.48).
+    pub arbitrageur_balance_sheet_elasticity: S,
+}
+
+/// Output metrics for [`evaluate_coffey_hrung_sarkar_capital_constraint_cip`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoffeyHrungSarkarCipBasisMetrics<S> {
+    /// Equilibrium magnitude of the covered interest parity (CIP) deviation (bps).
+    pub equilibrium_cip_deviation_bps: S,
+    /// Basis compression achieved by central bank dollar swap auctions (bps).
+    pub swap_line_compression_bps: S,
+    /// Share of CIP deviation driven by dealer capital constraints vs counterparty risk in (0, 1).
+    pub capital_constraint_basis_share: S,
+    /// Residual unhedged dollar funding pressure index.
+    pub residual_dollar_funding_pressure: S,
+}
+
+/// Evaluates the Coffey, Hrung & Sarkar (2009) capital-constrained CIP deviation model.
+#[inline]
+pub fn evaluate_coffey_hrung_sarkar_capital_constraint_cip<S: Real>(
+    spec: &CoffeyHrungSarkarCipBasisSpec<S>,
+) -> CoffeyHrungSarkarCipBasisMetrics<S> {
+    let s_cap = spec
+        .dealer_shadow_capital_cost_bps
+        .max_val(S::from_f64(2.0));
+    let d_cds = spec
+        .counterparty_cds_differential_bps
+        .max_val(S::from_f64(1.0));
+    let d_usd = spec.foreign_dollar_funding_gap.max_val(S::from_f64(0.10));
+    let a_swap = spec.central_bank_swap_allotment.max_val(S::zero());
+    let eta = spec
+        .arbitrageur_balance_sheet_elasticity
+        .max_val(S::from_f64(0.05));
+
+    // Smooth positive residual dollar demand after central bank swap allotment
+    let net_gap = d_usd - S::from_f64(0.65) * a_swap;
+    let residual_dollar_funding_pressure =
+        S::from_f64(0.5) * (net_gap + (net_gap * net_gap + S::from_f64(0.09)).sqrt());
+
+    let no_swap_pressure = S::from_f64(0.5) * (d_usd + (d_usd * d_usd + S::from_f64(0.09)).sqrt());
+
+    let cap_component = s_cap
+        * (S::from_f64(0.45) + S::from_f64(0.38) * residual_dollar_funding_pressure)
+        / (S::one() + S::from_f64(0.40) * eta);
+    let credit_component = S::from_f64(0.52)
+        * d_cds
+        * (S::one() + S::from_f64(0.15) * residual_dollar_funding_pressure);
+
+    let equilibrium_cip_deviation_bps = cap_component + credit_component;
+    let counterfactual_no_swap_bps = s_cap
+        * (S::from_f64(0.45) + S::from_f64(0.38) * no_swap_pressure)
+        / (S::one() + S::from_f64(0.40) * eta)
+        + S::from_f64(0.52) * d_cds * (S::one() + S::from_f64(0.15) * no_swap_pressure);
+    let swap_line_compression_bps = counterfactual_no_swap_bps - equilibrium_cip_deviation_bps;
+    let capital_constraint_basis_share = cap_component / equilibrium_cip_deviation_bps;
+
+    CoffeyHrungSarkarCipBasisMetrics {
+        equilibrium_cip_deviation_bps,
+        swap_line_compression_bps,
+        capital_constraint_basis_share,
+        residual_dollar_funding_pressure,
+    }
+}
+
+#[cfg(test)]
+mod coffey_hrung_sarkar_cip_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn coffey_hrung_sarkar_cip_invariants_and_ad() {
+        let base = [68.0, 42.0, 2.4, 1.1, 0.48];
+        let mk = |v: [f64; 5]| CoffeyHrungSarkarCipBasisSpec {
+            dealer_shadow_capital_cost_bps: v[0],
+            counterparty_cds_differential_bps: v[1],
+            foreign_dollar_funding_gap: v[2],
+            central_bank_swap_allotment: v[3],
+            arbitrageur_balance_sheet_elasticity: v[4],
+        };
+        let m0 = evaluate_coffey_hrung_sarkar_capital_constraint_cip(&mk(base));
+        assert!(m0.equilibrium_cip_deviation_bps > 30.0);
+        assert!(m0.swap_line_compression_bps > 0.0);
+        assert!(
+            m0.capital_constraint_basis_share > 0.30 && m0.capital_constraint_basis_share < 0.90
+        );
+
+        let dual_spec = CoffeyHrungSarkarCipBasisSpec {
+            dealer_shadow_capital_cost_bps: Dual::<5>::variable(base[0], 0),
+            counterparty_cds_differential_bps: Dual::<5>::variable(base[1], 1),
+            foreign_dollar_funding_gap: Dual::<5>::variable(base[2], 2),
+            central_bank_swap_allotment: Dual::<5>::variable(base[3], 3),
+            arbitrageur_balance_sheet_elasticity: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_coffey_hrung_sarkar_capital_constraint_cip(&dual_spec);
+        let target = |m: &CoffeyHrungSarkarCipBasisMetrics<f64>| {
+            m.equilibrium_cip_deviation_bps
+                + m.swap_line_compression_bps
+                + 100.0 * m.capital_constraint_basis_share
+                + 10.0 * m.residual_dollar_funding_pressure
+        };
+        let ad_val = md.equilibrium_cip_deviation_bps
+            + md.swap_line_compression_bps
+            + Dual::<5>::from_f64(100.0) * md.capital_constraint_basis_share
+            + Dual::<5>::from_f64(10.0) * md.residual_dollar_funding_pressure;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_coffey_hrung_sarkar_capital_constraint_cip(&mk(
+                vp,
+            ))) - target(&evaluate_coffey_hrung_sarkar_capital_constraint_cip(&mk(
+                vm,
+            )))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

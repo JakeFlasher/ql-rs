@@ -7923,3 +7923,139 @@ mod buti_rindi_werner_dark_pool_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// O'Hara (2015) — High-Frequency Market Microstructure & Phantom Liquidity Toxicity
+// ---------------------------------------------------------------------------
+
+/// Specification for the O'Hara (2015, *Journal of Financial Economics* 116(2),
+/// 257–270) high-frequency market microstructure model of sub-millisecond
+/// quote-to-trade ratios, phantom cancelation liquidity, and volume-clock toxicity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OHaraHighFrequencyToxicitySpec<S> {
+    /// Message-to-trade (quote-to-trade) ratio `QTR` (e.g. 24.0).
+    pub quote_to_trade_ratio: S,
+    /// Sub-millisecond limit order cancelation hazard fraction `phi_cancel` in (0.1, 0.98) (e.g. 0.78).
+    pub sub_millisecond_cancel_fraction: S,
+    /// Volume-synchronized order flow imbalance ratio `|V_B - V_S| / V` in (0, 1) (e.g. 0.34).
+    pub volume_clock_imbalance: S,
+    /// Cross-venue latency dispersion `delta_lat_us` (microseconds, e.g. 45.0).
+    pub cross_venue_latency_dispersion_us: S,
+    /// Displayed top-of-book depth `D_disp` (normalized lots, e.g. 12.0).
+    pub displayed_top_depth_lots: S,
+}
+
+/// Output metrics for [`evaluate_ohara_high_frequency_quote_to_trade_toxicity`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OHaraHighFrequencyToxicityMetrics<S> {
+    /// Accessible non-phantom liquidity depth (lots).
+    pub accessible_non_phantom_depth_lots: S,
+    /// Phantom liquidity fade fraction in (0, 1).
+    pub phantom_liquidity_fade_fraction: S,
+    /// Strategic HFT adverse selection / latency sniping cost (bps).
+    pub strategic_latency_toxicity_bps: S,
+    /// Effective institutional Sweep-to-Fill slippage (bps).
+    pub institutional_sweep_slippage_bps: S,
+}
+
+/// Evaluates the O'Hara (2015) high-frequency market microstructure model.
+#[inline]
+pub fn evaluate_ohara_high_frequency_quote_to_trade_toxicity<S: Real>(
+    spec: &OHaraHighFrequencyToxicitySpec<S>,
+) -> OHaraHighFrequencyToxicityMetrics<S> {
+    let qtr = spec.quote_to_trade_ratio.max_val(S::from_f64(1.0));
+    let phi_c = spec
+        .sub_millisecond_cancel_fraction
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.98));
+    let vpin = spec
+        .volume_clock_imbalance
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+    let d_lat = spec
+        .cross_venue_latency_dispersion_us
+        .max_val(S::from_f64(1.0));
+    let d_disp = spec.displayed_top_depth_lots.max_val(S::from_f64(0.5));
+
+    // Multi-venue latency dispersion allows HFT quotes to fade when institutional sweeps arrive
+    let latency_fade = d_lat / (d_lat + S::from_f64(35.0));
+    let qtr_intensity = qtr / (qtr + S::from_f64(15.0));
+    let phantom_liquidity_fade_fraction = (S::from_f64(0.55) * phi_c
+        + S::from_f64(0.45) * latency_fade * qtr_intensity)
+        .min_val(S::from_f64(0.95));
+
+    let accessible_non_phantom_depth_lots = d_disp * (S::one() - phantom_liquidity_fade_fraction);
+
+    let strategic_latency_toxicity_bps = S::from_f64(8.5)
+        * vpin
+        * (S::one() + S::from_f64(0.025) * qtr)
+        * (S::one() + S::from_f64(0.50) * latency_fade);
+
+    let institutional_sweep_slippage_bps = strategic_latency_toxicity_bps
+        + S::from_f64(14.0) / (accessible_non_phantom_depth_lots + S::from_f64(1.5));
+
+    OHaraHighFrequencyToxicityMetrics {
+        accessible_non_phantom_depth_lots,
+        phantom_liquidity_fade_fraction,
+        strategic_latency_toxicity_bps,
+        institutional_sweep_slippage_bps,
+    }
+}
+
+#[cfg(test)]
+mod ohara_high_frequency_toxicity_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ohara_high_frequency_toxicity_invariants_and_ad() {
+        let base = [24.0, 0.78, 0.34, 45.0, 12.0];
+        let mk = |v: [f64; 5]| OHaraHighFrequencyToxicitySpec {
+            quote_to_trade_ratio: v[0],
+            sub_millisecond_cancel_fraction: v[1],
+            volume_clock_imbalance: v[2],
+            cross_venue_latency_dispersion_us: v[3],
+            displayed_top_depth_lots: v[4],
+        };
+        let m0 = evaluate_ohara_high_frequency_quote_to_trade_toxicity(&mk(base));
+        assert!(m0.accessible_non_phantom_depth_lots < base[4]);
+        assert!(
+            m0.phantom_liquidity_fade_fraction > 0.40 && m0.phantom_liquidity_fade_fraction < 0.90
+        );
+        assert!(m0.strategic_latency_toxicity_bps > 0.0);
+        assert!(m0.institutional_sweep_slippage_bps > m0.strategic_latency_toxicity_bps);
+
+        let dual_spec = OHaraHighFrequencyToxicitySpec {
+            quote_to_trade_ratio: Dual::<5>::variable(base[0], 0),
+            sub_millisecond_cancel_fraction: Dual::<5>::variable(base[1], 1),
+            volume_clock_imbalance: Dual::<5>::variable(base[2], 2),
+            cross_venue_latency_dispersion_us: Dual::<5>::variable(base[3], 3),
+            displayed_top_depth_lots: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_ohara_high_frequency_quote_to_trade_toxicity(&dual_spec);
+        let target = |m: &OHaraHighFrequencyToxicityMetrics<f64>| {
+            m.accessible_non_phantom_depth_lots
+                + 100.0 * m.phantom_liquidity_fade_fraction
+                + m.strategic_latency_toxicity_bps
+                + m.institutional_sweep_slippage_bps
+        };
+        let ad_val = md.accessible_non_phantom_depth_lots
+            + Dual::<5>::from_f64(100.0) * md.phantom_liquidity_fade_fraction
+            + md.strategic_latency_toxicity_bps
+            + md.institutional_sweep_slippage_bps;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_ohara_high_frequency_quote_to_trade_toxicity(&mk(
+                vp,
+            ))) - target(&evaluate_ohara_high_frequency_quote_to_trade_toxicity(&mk(
+                vm,
+            )))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

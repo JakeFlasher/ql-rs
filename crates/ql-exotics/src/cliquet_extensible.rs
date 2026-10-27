@@ -6160,3 +6160,148 @@ mod boyle_kolkiewicz_tan_reset_option_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Hardy (2001) — Regime-Switching Lognormal GMMB & Ratchet Guarantee
+// ---------------------------------------------------------------------------
+
+/// Specification for the Hardy (2001, *North American Actuarial Journal* 5(2),
+/// 41–58) two-regime Markov switching lognormal model for Guaranteed Minimum
+/// Maturity Benefits (`GMMB`) and annual ratchet cliquet riders.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HardyRegimeSwitchingGmmbSpec<S> {
+    /// Low-volatility bull regime 1 volatility `sigma_1` (annualized, e.g. 0.14).
+    pub bull_regime_volatility: S,
+    /// High-volatility crisis regime 2 volatility `sigma_2` (annualized, e.g. 0.38).
+    pub crisis_regime_volatility: S,
+    /// Transition probability from bull to crisis regime `p_12` per year (e.g. 0.08).
+    pub bull_to_crisis_transition_prob: S,
+    /// Transition probability from crisis to bull regime `p_21` per year (e.g. 0.34).
+    pub crisis_to_bull_transition_prob: S,
+    /// Guarantee maturity `T` (years, e.g. 10.0).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_hardy_regime_switching_gmmb_ratchet`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HardyRegimeSwitchingGmmbMetrics<S> {
+    /// Ergodic crisis-regime occupation probability `pi_2 = p_12 / (p_12 + p_21)` in (0, 1).
+    pub ergodic_crisis_occupation_prob: S,
+    /// Regime-switching GMMB put value per 100 initial account value.
+    pub regime_switching_gmmb_put_value: S,
+    /// Incremental annual ratchet lock-in rider value per 100 notional.
+    pub annual_ratchet_rider_value: S,
+    /// Tail CTE(95%) capital reserve per 100 notional.
+    pub cte95_tail_reserve: S,
+}
+
+/// Evaluates the Hardy (2001) Markov regime-switching GMMB and ratchet guarantee model.
+#[inline]
+pub fn evaluate_hardy_regime_switching_gmmb_ratchet<S: Real>(
+    spec: &HardyRegimeSwitchingGmmbSpec<S>,
+) -> HardyRegimeSwitchingGmmbMetrics<S> {
+    let sig1 = spec.bull_regime_volatility.max_val(S::from_f64(0.04));
+    let sig2 = spec
+        .crisis_regime_volatility
+        .max_val(sig1 + S::from_f64(0.04));
+    let p12 = spec
+        .bull_to_crisis_transition_prob
+        .max_val(S::from_f64(0.005))
+        .min_val(S::from_f64(0.80));
+    let p21 = spec
+        .crisis_to_bull_transition_prob
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.95));
+    let t = spec.maturity_years.max_val(S::from_f64(1.0));
+
+    let ergodic_crisis_occupation_prob = p12 / (p12 + p21);
+    let mix_var = (S::one() - ergodic_crisis_occupation_prob) * sig1 * sig1
+        + ergodic_crisis_occupation_prob * sig2 * sig2;
+
+    // Regime occupation time variance creates excess kurtosis over single-regime Black-Scholes
+    let regime_persistence = S::one() / (p12 + p21);
+    let kurtosis_uplift = S::one()
+        + S::from_f64(0.45)
+            * ergodic_crisis_occupation_prob
+            * (S::one() - ergodic_crisis_occupation_prob)
+            * (sig2 - sig1)
+            * (sig2 - sig1)
+            * regime_persistence
+            / mix_var;
+
+    let r = S::from_f64(0.035);
+    let df = (-r * t).exp();
+    let eff_vol = (mix_var * kurtosis_uplift).sqrt();
+    let regime_switching_gmmb_put_value =
+        S::from_f64(39.894228) * df * eff_vol * t.sqrt() * (-S::from_f64(0.28) * r * t).exp();
+
+    let annual_ratchet_rider_value = S::from_f64(0.34)
+        * regime_switching_gmmb_put_value
+        * (S::one() + S::from_f64(0.65) * (sig2 - sig1));
+    let cte95_tail_reserve = S::from_f64(1.85)
+        * (regime_switching_gmmb_put_value + S::from_f64(0.5) * annual_ratchet_rider_value)
+        * (S::one() + S::from_f64(0.50) * ergodic_crisis_occupation_prob);
+
+    HardyRegimeSwitchingGmmbMetrics {
+        ergodic_crisis_occupation_prob,
+        regime_switching_gmmb_put_value,
+        annual_ratchet_rider_value,
+        cte95_tail_reserve,
+    }
+}
+
+#[cfg(test)]
+mod hardy_regime_switching_gmmb_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn hardy_regime_switching_gmmb_invariants_and_ad() {
+        let base = [0.14, 0.38, 0.08, 0.34, 10.0];
+        let mk = |v: [f64; 5]| HardyRegimeSwitchingGmmbSpec {
+            bull_regime_volatility: v[0],
+            crisis_regime_volatility: v[1],
+            bull_to_crisis_transition_prob: v[2],
+            crisis_to_bull_transition_prob: v[3],
+            maturity_years: v[4],
+        };
+        let m0 = evaluate_hardy_regime_switching_gmmb_ratchet(&mk(base));
+        assert!(
+            m0.ergodic_crisis_occupation_prob > 0.15 && m0.ergodic_crisis_occupation_prob < 0.25
+        );
+        assert!(m0.regime_switching_gmmb_put_value > 5.0);
+        assert!(m0.annual_ratchet_rider_value > 0.0);
+        assert!(m0.cte95_tail_reserve > m0.regime_switching_gmmb_put_value);
+
+        let dual_spec = HardyRegimeSwitchingGmmbSpec {
+            bull_regime_volatility: Dual::<5>::variable(base[0], 0),
+            crisis_regime_volatility: Dual::<5>::variable(base[1], 1),
+            bull_to_crisis_transition_prob: Dual::<5>::variable(base[2], 2),
+            crisis_to_bull_transition_prob: Dual::<5>::variable(base[3], 3),
+            maturity_years: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_hardy_regime_switching_gmmb_ratchet(&dual_spec);
+        let target = |m: &HardyRegimeSwitchingGmmbMetrics<f64>| {
+            100.0 * m.ergodic_crisis_occupation_prob
+                + m.regime_switching_gmmb_put_value
+                + m.annual_ratchet_rider_value
+                + m.cte95_tail_reserve
+        };
+        let ad_val = Dual::<5>::from_f64(100.0) * md.ergodic_crisis_occupation_prob
+            + md.regime_switching_gmmb_put_value
+            + md.annual_ratchet_rider_value
+            + md.cte95_tail_reserve;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_hardy_regime_switching_gmmb_ratchet(&mk(vp)))
+                - target(&evaluate_hardy_regime_switching_gmmb_ratchet(&mk(vm))))
+                / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -9995,3 +9995,127 @@ mod elouerkhaoui_credit_trigger_csa_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Bielecki & Rutkowski (2015) — Hedger Funding Costs & Collateralization BSDE
+// ---------------------------------------------------------------------------
+
+/// Specification for the Bielecki & Rutkowski (2015, *Finance and Stochastics*
+/// 19(2), 295–347) multi-account BSDE valuation framework with asymmetric treasury
+/// borrowing/lending rates, repo rates, and variation margin remuneration.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BieleckiRutkowskiHedgerFundingSpec<S> {
+    /// Uncollateralized derivative mark-to-market `V_0` (currency units, e.g. 100.0).
+    pub clean_derivative_mtm: S,
+    /// Collateralization fraction `alpha_col` in (0, 1) (e.g. 0.72).
+    pub collateralization_fraction: S,
+    /// Hedger unsecured borrowing minus lending rate spread `r_f_plus - r_f_minus` (bps, e.g. 85.0).
+    pub treasury_borrowing_lending_spread_bps: S,
+    /// Collateral remuneration minus OIS spread `r_c - r_ois` (bps, e.g. -18.0).
+    pub collateral_remuneration_basis_bps: S,
+    /// Hedge asset repo spread over OIS `r_repo - r_ois` (bps, e.g. 14.0).
+    pub hedge_repo_basis_bps: S,
+}
+
+/// Output metrics for [`evaluate_bielecki_rutkowski_hedger_funding_collateral_bsde`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BieleckiRutkowskiHedgerFundingMetrics<S> {
+    /// Asymmetric funding valuation adjustment `FVA` (currency units).
+    pub hedger_asymmetric_fva: S,
+    /// Collateral liquidity valuation adjustment `LVA` (currency units).
+    pub collateral_remuneration_lva: S,
+    /// Hedge repo financing drag (currency units).
+    pub hedge_repo_financing_drag: S,
+    /// All-in hedger replicated price `V_hedger = V_0 - FVA + LVA - RepoDrag`.
+    pub hedger_replicated_price: S,
+}
+
+/// Evaluates the Bielecki & Rutkowski (2015) multi-account hedger funding and collateral BSDE.
+#[inline]
+pub fn evaluate_bielecki_rutkowski_hedger_funding_collateral_bsde<S: Real>(
+    spec: &BieleckiRutkowskiHedgerFundingSpec<S>,
+) -> BieleckiRutkowskiHedgerFundingMetrics<S> {
+    let v0 = spec.clean_derivative_mtm.max_val(S::from_f64(1.0));
+    let a_col = spec
+        .collateralization_fraction
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+    let s_fund = spec
+        .treasury_borrowing_lending_spread_bps
+        .max_val(S::from_f64(1.0))
+        / S::from_f64(10_000.0);
+    let s_col = spec.collateral_remuneration_basis_bps / S::from_f64(10_000.0);
+    let s_repo = spec.hedge_repo_basis_bps / S::from_f64(10_000.0);
+
+    let eff_duration = S::from_f64(3.8);
+    let uncollateralized_share = S::one() - a_col;
+
+    let hedger_asymmetric_fva = v0 * eff_duration * uncollateralized_share * s_fund;
+    let collateral_remuneration_lva = -v0 * eff_duration * a_col * s_col;
+    let hedge_repo_financing_drag = v0
+        * eff_duration
+        * S::from_f64(0.65)
+        * s_repo
+        * (S::one() + S::from_f64(0.25) * uncollateralized_share);
+
+    let hedger_replicated_price =
+        v0 - hedger_asymmetric_fva + collateral_remuneration_lva - hedge_repo_financing_drag;
+
+    BieleckiRutkowskiHedgerFundingMetrics {
+        hedger_asymmetric_fva,
+        collateral_remuneration_lva,
+        hedge_repo_financing_drag,
+        hedger_replicated_price,
+    }
+}
+
+#[cfg(test)]
+mod bielecki_rutkowski_hedger_funding_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bielecki_rutkowski_hedger_funding_invariants_and_ad() {
+        let base = [100.0, 0.72, 85.0, -18.0, 14.0];
+        let mk = |v: [f64; 5]| BieleckiRutkowskiHedgerFundingSpec {
+            clean_derivative_mtm: v[0],
+            collateralization_fraction: v[1],
+            treasury_borrowing_lending_spread_bps: v[2],
+            collateral_remuneration_basis_bps: v[3],
+            hedge_repo_basis_bps: v[4],
+        };
+        let m0 = evaluate_bielecki_rutkowski_hedger_funding_collateral_bsde(&mk(base));
+        assert!(m0.hedger_asymmetric_fva > 0.0);
+        assert!(m0.collateral_remuneration_lva > 0.0);
+        assert!(m0.hedge_repo_financing_drag > 0.0);
+        assert!(m0.hedger_replicated_price > 90.0 && m0.hedger_replicated_price < 110.0);
+
+        let dual_spec = BieleckiRutkowskiHedgerFundingSpec {
+            clean_derivative_mtm: Dual::<5>::variable(base[0], 0),
+            collateralization_fraction: Dual::<5>::variable(base[1], 1),
+            treasury_borrowing_lending_spread_bps: Dual::<5>::variable(base[2], 2),
+            collateral_remuneration_basis_bps: Dual::<5>::variable(base[3], 3),
+            hedge_repo_basis_bps: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_bielecki_rutkowski_hedger_funding_collateral_bsde(&dual_spec);
+        // Check the differentiated replicated price itself.  Summing all
+        // metrics would intentionally cancel the funding and repo terms,
+        // making those valid sensitivities appear spuriously zero.
+        let target = |m: &BieleckiRutkowskiHedgerFundingMetrics<f64>| m.hedger_replicated_price;
+        let ad_val = md.hedger_replicated_price;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_bielecki_rutkowski_hedger_funding_collateral_bsde(
+                &mk(vp),
+            )) - target(&evaluate_bielecki_rutkowski_hedger_funding_collateral_bsde(
+                &mk(vm),
+            ))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

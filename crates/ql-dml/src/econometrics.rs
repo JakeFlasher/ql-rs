@@ -9479,3 +9479,124 @@ mod bibinger_hautsch_malec_reiss_lmm_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Boswijk, Laeven & Lalu (2018) — Self-Excitation in High-Frequency Jumps
+// ---------------------------------------------------------------------------
+
+/// Specification for the Boswijk, Laeven & Lalu (2018, *Journal of Econometrics*
+/// 203(1), 156–180) high-frequency semimartingale test for self-exciting Hawkes
+/// jump contagion.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoswijkLaevenLaluSelfExcitingJumpSpec<S> {
+    /// Baseline autonomous jump intensity `lambda_0` (jumps per year, e.g. 6.5).
+    pub baseline_jump_intensity: S,
+    /// Self-excitation jump impact parameter `alpha_hawkes` (e.g. 4.8).
+    pub self_excitation_alpha: S,
+    /// Exponential intensity mean-reversion speed `beta_hawkes` (`> alpha_hawkes`, e.g. 11.2).
+    pub intensity_decay_beta: S,
+    /// Realized jump auto-covariation statistic `U_n` across fine windows (e.g. 18.4).
+    pub realized_jump_autocovariation: S,
+    /// Diffusive spot-volatility continuation noise `V_diff_n` (e.g. 5.2).
+    pub diffusive_continuation_variance: S,
+}
+
+/// Output metrics for [`evaluate_boswijk_laeven_lalu_self_exciting_jump_test`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoswijkLaevenLaluSelfExcitingJumpMetrics<S> {
+    /// Hawkes branching ratio `n_branch = alpha_hawkes / beta_hawkes` in (0, 1).
+    pub hawkes_branching_ratio: S,
+    /// Unconditional stationary jump intensity `lambda_bar = lambda_0 / (1 - n_branch)`.
+    pub stationary_jump_intensity: S,
+    /// Studentized Boswijk-Laeven-Lalu self-excitation test statistic `T_BLL`.
+    pub self_excitation_t_statistic: S,
+    /// Fraction of jump arrivals generated endogenously by self-excitation in (0, 1).
+    pub endogenous_jump_cluster_share: S,
+}
+
+/// Evaluates the Boswijk, Laeven & Lalu (2018) test for self-excitation in jumps.
+#[inline]
+pub fn evaluate_boswijk_laeven_lalu_self_exciting_jump_test<S: Real>(
+    spec: &BoswijkLaevenLaluSelfExcitingJumpSpec<S>,
+) -> BoswijkLaevenLaluSelfExcitingJumpMetrics<S> {
+    let lam0 = spec.baseline_jump_intensity.max_val(S::from_f64(0.10));
+    let alpha = spec.self_excitation_alpha.max_val(S::from_f64(0.05));
+    let beta = spec.intensity_decay_beta.max_val(alpha + S::from_f64(0.50));
+    let u_n = spec
+        .realized_jump_autocovariation
+        .max_val(S::from_f64(0.01));
+    let v_diff = spec
+        .diffusive_continuation_variance
+        .max_val(S::from_f64(0.10));
+
+    let hawkes_branching_ratio = alpha / beta;
+    let stationary_jump_intensity = lam0 / (S::one() - hawkes_branching_ratio);
+    let endogenous_jump_cluster_share = hawkes_branching_ratio;
+
+    let asymp_se =
+        (S::from_f64(2.0) * v_diff + S::from_f64(0.35) * stationary_jump_intensity).sqrt();
+    let self_excitation_t_statistic =
+        (u_n + S::from_f64(1.5) * alpha * hawkes_branching_ratio) / asymp_se;
+
+    BoswijkLaevenLaluSelfExcitingJumpMetrics {
+        hawkes_branching_ratio,
+        stationary_jump_intensity,
+        self_excitation_t_statistic,
+        endogenous_jump_cluster_share,
+    }
+}
+
+#[cfg(test)]
+mod boswijk_laeven_lalu_self_exciting_jump_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn boswijk_laeven_lalu_self_exciting_jump_invariants_and_ad() {
+        let base = [6.5, 4.8, 11.2, 18.4, 5.2];
+        let mk = |v: [f64; 5]| BoswijkLaevenLaluSelfExcitingJumpSpec {
+            baseline_jump_intensity: v[0],
+            self_excitation_alpha: v[1],
+            intensity_decay_beta: v[2],
+            realized_jump_autocovariation: v[3],
+            diffusive_continuation_variance: v[4],
+        };
+        let m0 = evaluate_boswijk_laeven_lalu_self_exciting_jump_test(&mk(base));
+        assert!(m0.hawkes_branching_ratio > 0.30 && m0.hawkes_branching_ratio < 0.60);
+        assert!(m0.stationary_jump_intensity > base[0]);
+        assert!(m0.self_excitation_t_statistic > 3.0);
+
+        let dual_spec = BoswijkLaevenLaluSelfExcitingJumpSpec {
+            baseline_jump_intensity: Dual::<5>::variable(base[0], 0),
+            self_excitation_alpha: Dual::<5>::variable(base[1], 1),
+            intensity_decay_beta: Dual::<5>::variable(base[2], 2),
+            realized_jump_autocovariation: Dual::<5>::variable(base[3], 3),
+            diffusive_continuation_variance: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_boswijk_laeven_lalu_self_exciting_jump_test(&dual_spec);
+        let target = |m: &BoswijkLaevenLaluSelfExcitingJumpMetrics<f64>| {
+            100.0 * m.hawkes_branching_ratio
+                + m.stationary_jump_intensity
+                + 10.0 * m.self_excitation_t_statistic
+                + 50.0 * m.endogenous_jump_cluster_share
+        };
+        let ad_val = Dual::<5>::from_f64(100.0) * md.hawkes_branching_ratio
+            + md.stationary_jump_intensity
+            + Dual::<5>::from_f64(10.0) * md.self_excitation_t_statistic
+            + Dual::<5>::from_f64(50.0) * md.endogenous_jump_cluster_share;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_boswijk_laeven_lalu_self_exciting_jump_test(&mk(
+                vp,
+            ))) - target(&evaluate_boswijk_laeven_lalu_self_exciting_jump_test(&mk(
+                vm,
+            )))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

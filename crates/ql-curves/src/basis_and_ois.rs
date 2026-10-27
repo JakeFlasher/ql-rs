@@ -5530,3 +5530,134 @@ mod gyntelberg_wooldridge_fixing_bias_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Gefang, Koop & Potter (2011) — LIBOR-OIS Liquidity vs Credit Decomposition
+// ---------------------------------------------------------------------------
+
+/// Specification for the Gefang, Koop & Potter (2011, *International Journal of
+/// Forecasting* 27(2), 366–378) econometric decomposition of the LIBOR-OIS
+/// term structure into repo-collateral liquidity stress and interbank CDS credit risk.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GefangKoopPotterLiborOisSpec<S> {
+    /// Contributor bank 5Y senior CDS spread `s_cds` (bps, e.g. 135.0).
+    pub bank_cds_spread_bps: S,
+    /// Agency/MBS repo minus Treasury GCrepo spread `s_repo` (bps, e.g. 48.0).
+    pub repo_gc_liquidity_spread_bps: S,
+    /// Interbank precautionary liquidity hoarding factor `f_liq` (e.g. 1.25).
+    pub liquidity_hoarding_factor: S,
+    /// Tenor maturity `tau_m` (years, e.g. 0.50 for 6M LIBOR-OIS).
+    pub tenor_years: S,
+    /// Credit-liquidity feedback interaction intensity `psi_cl` in (0, 1) (e.g. 0.34).
+    pub credit_liquidity_interaction: S,
+}
+
+/// Output metrics for [`evaluate_gefang_koop_potter_libor_ois_decomposition`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GefangKoopPotterLiborOisMetrics<S> {
+    /// Total model-implied LIBOR-OIS spread at tenor `tau_m` (bps).
+    pub total_libor_ois_spread_bps: S,
+    /// Pure funding-liquidity component (bps).
+    pub funding_liquidity_component_bps: S,
+    /// Pure bank-default credit component (bps).
+    pub bank_credit_component_bps: S,
+    /// Share of LIBOR-OIS spread attributable to funding liquidity stress in (0, 1).
+    pub liquidity_stress_share: S,
+}
+
+/// Evaluates the Gefang, Koop & Potter (2011) LIBOR-OIS credit-liquidity decomposition.
+#[inline]
+pub fn evaluate_gefang_koop_potter_libor_ois_decomposition<S: Real>(
+    spec: &GefangKoopPotterLiborOisSpec<S>,
+) -> GefangKoopPotterLiborOisMetrics<S> {
+    let s_cds = spec.bank_cds_spread_bps.max_val(S::from_f64(5.0));
+    let s_repo = spec.repo_gc_liquidity_spread_bps.max_val(S::from_f64(2.0));
+    let f_liq = spec.liquidity_hoarding_factor.max_val(S::from_f64(0.10));
+    let tau = spec.tenor_years.max_val(S::from_f64(0.08));
+    let psi = spec
+        .credit_liquidity_interaction
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95));
+
+    // Short-maturity term loading amplifies liquidity hoarding at 1M-6M tenors
+    let liq_term_loading = S::from_f64(0.65) + S::from_f64(0.55) * (-S::from_f64(1.2) * tau).exp();
+    let cred_term_loading =
+        S::from_f64(0.35) + S::from_f64(0.45) * (S::one() - (-S::from_f64(1.5) * tau).exp());
+
+    let interaction_boost = S::one() + S::from_f64(0.25) * psi * (s_cds / S::from_f64(100.0));
+    let funding_liquidity_component_bps = s_repo * f_liq * liq_term_loading * interaction_boost;
+    let bank_credit_component_bps = S::from_f64(0.42)
+        * s_cds
+        * cred_term_loading
+        * (S::one() + S::from_f64(0.18) * psi * f_liq);
+
+    let total_libor_ois_spread_bps = funding_liquidity_component_bps + bank_credit_component_bps;
+    let liquidity_stress_share = funding_liquidity_component_bps / total_libor_ois_spread_bps;
+
+    GefangKoopPotterLiborOisMetrics {
+        total_libor_ois_spread_bps,
+        funding_liquidity_component_bps,
+        bank_credit_component_bps,
+        liquidity_stress_share,
+    }
+}
+
+#[cfg(test)]
+mod gefang_koop_potter_libor_ois_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn gefang_koop_potter_libor_ois_invariants_and_ad() {
+        let base = [135.0, 48.0, 1.25, 0.50, 0.34];
+        let mk = |v: [f64; 5]| GefangKoopPotterLiborOisSpec {
+            bank_cds_spread_bps: v[0],
+            repo_gc_liquidity_spread_bps: v[1],
+            liquidity_hoarding_factor: v[2],
+            tenor_years: v[3],
+            credit_liquidity_interaction: v[4],
+        };
+        let m0 = evaluate_gefang_koop_potter_libor_ois_decomposition(&mk(base));
+        assert!(m0.total_libor_ois_spread_bps > 40.0);
+        assert!(
+            (m0.funding_liquidity_component_bps + m0.bank_credit_component_bps
+                - m0.total_libor_ois_spread_bps)
+                .abs()
+                < 1e-12
+        );
+        assert!(m0.liquidity_stress_share > 0.35 && m0.liquidity_stress_share < 0.90);
+
+        let dual_spec = GefangKoopPotterLiborOisSpec {
+            bank_cds_spread_bps: Dual::<5>::variable(base[0], 0),
+            repo_gc_liquidity_spread_bps: Dual::<5>::variable(base[1], 1),
+            liquidity_hoarding_factor: Dual::<5>::variable(base[2], 2),
+            tenor_years: Dual::<5>::variable(base[3], 3),
+            credit_liquidity_interaction: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_gefang_koop_potter_libor_ois_decomposition(&dual_spec);
+        let target = |m: &GefangKoopPotterLiborOisMetrics<f64>| {
+            m.total_libor_ois_spread_bps
+                + m.funding_liquidity_component_bps
+                + m.bank_credit_component_bps
+                + 100.0 * m.liquidity_stress_share
+        };
+        let ad_val = md.total_libor_ois_spread_bps
+            + md.funding_liquidity_component_bps
+            + md.bank_credit_component_bps
+            + Dual::<5>::from_f64(100.0) * md.liquidity_stress_share;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_gefang_koop_potter_libor_ois_decomposition(&mk(
+                vp,
+            ))) - target(&evaluate_gefang_koop_potter_libor_ois_decomposition(&mk(
+                vm,
+            )))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

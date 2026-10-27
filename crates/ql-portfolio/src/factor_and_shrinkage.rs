@@ -6492,3 +6492,132 @@ mod novy_marx_velikov_anomaly_turnover_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Pukthuanthong, Roll & Subrahmanyam (2019) — Canonical Correlation Factor Protocol
+// ---------------------------------------------------------------------------
+
+/// Specification for the Pukthuanthong, Roll & Subrahmanyam (2019, *Review of
+/// Financial Studies* 32(4), 1573–1607) two-stage factor identification protocol
+/// combining Canonical Correlation Analysis (`CCA`) with cross-sectional risk premia.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PukthuanthongRollSubrahmanyamCcaSpec<S> {
+    /// Squared canonical correlation `rho_cca^2` between candidate factor and return PCs in (0.01, 0.95) (e.g. 0.38).
+    pub squared_canonical_correlation: S,
+    /// Cross-sectional Fama-MacBeth risk premium `t`-statistic on the canonical variate (e.g. 3.15).
+    pub canonical_variate_fmb_t_stat: S,
+    /// Number of return covariance principal components `K_pc` (e.g. 10.0).
+    pub principal_component_count: S,
+    /// Sample time-series observations `T_obs` (e.g. 240.0).
+    pub sample_observations: S,
+    /// Spurious weak-factor noise variance ratio `eta_weak` (e.g. 0.22).
+    pub weak_factor_noise_ratio: S,
+}
+
+/// Output metrics for [`evaluate_pukthuanthong_roll_subrahmanyam_cca_factor_protocol`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PukthuanthongRollSubrahmanyamCcaMetrics<S> {
+    /// Bartlett chi-square canonical correlation test statistic.
+    pub bartlett_cca_chi_square: S,
+    /// Effective shrunk factor Sharpe ratio after weak-factor attenuation.
+    pub shrunk_canonical_sharpe_ratio: S,
+    /// Probability that the candidate factor passes both Stage-1 (covariance) and Stage-2 (risk premium) hurdles in (0, 1).
+    pub genuine_factor_identification_prob: S,
+    /// Reduction in spurious pricing error variance (%).
+    pub spurious_variance_reduction_pct: S,
+}
+
+/// Evaluates the Pukthuanthong, Roll & Subrahmanyam (2019) CCA factor identification protocol.
+#[inline]
+pub fn evaluate_pukthuanthong_roll_subrahmanyam_cca_factor_protocol<S: Real>(
+    spec: &PukthuanthongRollSubrahmanyamCcaSpec<S>,
+) -> PukthuanthongRollSubrahmanyamCcaMetrics<S> {
+    let r2_cca = spec
+        .squared_canonical_correlation
+        .max_val(S::from_f64(0.005))
+        .min_val(S::from_f64(0.98));
+    let t_fmb = spec.canonical_variate_fmb_t_stat.max_val(S::from_f64(0.1));
+    let k_pc = spec.principal_component_count.max_val(S::from_f64(2.0));
+    let t_obs = spec.sample_observations.max_val(S::from_f64(36.0));
+    let eta = spec.weak_factor_noise_ratio.max_val(S::from_f64(0.01));
+
+    // Bartlett's approximation for canonical correlation significance
+    let bartlett_cca_chi_square =
+        -(t_obs - S::one() - S::from_f64(0.5) * (k_pc + S::from_f64(2.0)))
+            * (S::one() - r2_cca).ln();
+
+    let attenuation = r2_cca / (r2_cca + eta * (k_pc / t_obs).sqrt());
+    let raw_sharpe = t_fmb * (S::from_f64(12.0) / t_obs).sqrt();
+    let shrunk_canonical_sharpe_ratio = attenuation * raw_sharpe;
+
+    let hurdle_score = S::from_f64(0.04) * (bartlett_cca_chi_square - S::from_f64(18.0))
+        + S::from_f64(1.15) * (t_fmb - S::from_f64(2.0))
+        - S::from_f64(1.2) * eta;
+    let genuine_factor_identification_prob = S::one() / (S::one() + (-hurdle_score).exp());
+
+    let spurious_variance_reduction_pct = S::from_f64(100.0) * (S::one() - attenuation * r2_cca);
+
+    PukthuanthongRollSubrahmanyamCcaMetrics {
+        bartlett_cca_chi_square,
+        shrunk_canonical_sharpe_ratio,
+        genuine_factor_identification_prob,
+        spurious_variance_reduction_pct,
+    }
+}
+
+#[cfg(test)]
+mod pukthuanthong_roll_subrahmanyam_cca_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn pukthuanthong_roll_subrahmanyam_cca_invariants_and_ad() {
+        let base = [0.38, 3.15, 10.0, 240.0, 0.22];
+        let mk = |v: [f64; 5]| PukthuanthongRollSubrahmanyamCcaSpec {
+            squared_canonical_correlation: v[0],
+            canonical_variate_fmb_t_stat: v[1],
+            principal_component_count: v[2],
+            sample_observations: v[3],
+            weak_factor_noise_ratio: v[4],
+        };
+        let m0 = evaluate_pukthuanthong_roll_subrahmanyam_cca_factor_protocol(&mk(base));
+        assert!(m0.bartlett_cca_chi_square > 50.0);
+        assert!(m0.shrunk_canonical_sharpe_ratio > 0.20);
+        assert!(m0.genuine_factor_identification_prob > 0.70);
+        assert!(m0.spurious_variance_reduction_pct > 50.0);
+
+        let dual_spec = PukthuanthongRollSubrahmanyamCcaSpec {
+            squared_canonical_correlation: Dual::<5>::variable(base[0], 0),
+            canonical_variate_fmb_t_stat: Dual::<5>::variable(base[1], 1),
+            principal_component_count: Dual::<5>::variable(base[2], 2),
+            sample_observations: Dual::<5>::variable(base[3], 3),
+            weak_factor_noise_ratio: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_pukthuanthong_roll_subrahmanyam_cca_factor_protocol(&dual_spec);
+        let target = |m: &PukthuanthongRollSubrahmanyamCcaMetrics<f64>| {
+            m.bartlett_cca_chi_square
+                + 100.0 * m.shrunk_canonical_sharpe_ratio
+                + 100.0 * m.genuine_factor_identification_prob
+                + m.spurious_variance_reduction_pct
+        };
+        let ad_val = md.bartlett_cca_chi_square
+            + Dual::<5>::from_f64(100.0) * md.shrunk_canonical_sharpe_ratio
+            + Dual::<5>::from_f64(100.0) * md.genuine_factor_identification_prob
+            + md.spurious_variance_reduction_pct;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd =
+                (target(&evaluate_pukthuanthong_roll_subrahmanyam_cca_factor_protocol(&mk(vp)))
+                    - target(
+                        &evaluate_pukthuanthong_roll_subrahmanyam_cca_factor_protocol(&mk(vm)),
+                    ))
+                    / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

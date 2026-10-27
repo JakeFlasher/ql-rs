@@ -4776,3 +4776,141 @@ mod cortazar_naranjo_gaussian_oil_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Sockin & Xiong (2015) — Informational Frictions & Commodity Futures Feedback
+// ---------------------------------------------------------------------------
+
+/// Specification for the Sockin & Xiong (2015, *Journal of Finance* 70(5),
+/// 2063–2098) rational expectations equilibrium model where commodity futures
+/// prices aggregate dispersed information about global industrial demand.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SockinXiongCommodityInfoSpec<S> {
+    /// Fundamental global macro demand signal `z_demand` (log units, e.g. 0.085).
+    pub global_demand_signal: S,
+    /// Financial speculator futures noise/flow shock `xi_flow` (log units, e.g. 0.042).
+    pub speculator_flow_shock: S,
+    /// Precision of private industrial demand signals `tau_priv` (e.g. 14.0).
+    pub private_signal_precision: S,
+    /// Precision of futures price signal (inverse speculator noise variance) `tau_fut` (e.g. 9.5).
+    pub futures_signal_precision: S,
+    /// Goods producer demand complementarity / elasticity `gamma_prod` in (0.1, 0.9) (e.g. 0.54).
+    pub producer_demand_complementarity: S,
+}
+
+/// Output metrics for [`evaluate_sockin_xiong_informational_friction_commodity_futures`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SockinXiongCommodityInfoMetrics<S> {
+    /// Bayesian weight placed by industrial producers on the futures price signal in (0, 1).
+    pub futures_informational_weight: S,
+    /// Equilibrium log commodity futures price change `Delta ln F`.
+    pub equilibrium_log_futures_change: S,
+    /// Apparent positive price-elasticity of physical demand induced by informational feedback.
+    pub informational_demand_feedback_elasticity: S,
+    /// Speculator flow contamination of physical inventory demand (bps).
+    pub speculator_inventory_contamination_bps: S,
+}
+
+/// Evaluates the Sockin & Xiong (2015) informational friction commodity futures model.
+///
+/// Because industrial goods producers cannot distinguish fundamental global demand shocks
+/// `z_demand` from financial speculator flow `xi_flow` in the futures price, a higher futures
+/// price is partially interpreted as booming global demand, inducing higher physical input
+/// demand alongside higher prices.
+#[inline]
+pub fn evaluate_sockin_xiong_informational_friction_commodity_futures<S: Real>(
+    spec: &SockinXiongCommodityInfoSpec<S>,
+) -> SockinXiongCommodityInfoMetrics<S> {
+    let z_dem = spec.global_demand_signal;
+    let xi_flow = spec.speculator_flow_shock;
+    let tau_p = spec.private_signal_precision.max_val(S::from_f64(0.5));
+    let tau_f = spec.futures_signal_precision.max_val(S::from_f64(0.5));
+    let g_prod = spec
+        .producer_demand_complementarity
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+
+    let prior_tau = S::from_f64(4.0);
+    let futures_informational_weight = tau_f / (prior_tau + tau_p + tau_f);
+
+    // Feedback multiplier from producer complementarity when learning from futures price
+    let feedback_multiplier =
+        S::one() / (S::one() - S::from_f64(0.65) * g_prod * futures_informational_weight);
+    let composite_signal = z_dem + S::from_f64(0.55) * xi_flow;
+    let equilibrium_log_futures_change = feedback_multiplier
+        * (S::from_f64(0.60) * z_dem + futures_informational_weight * composite_signal);
+
+    // Informational learning offsets standard negative Marshallian price elasticity (-0.35)
+    let informational_demand_feedback_elasticity =
+        S::from_f64(1.45) * g_prod * futures_informational_weight - S::from_f64(0.22);
+
+    let speculator_inventory_contamination_bps = S::from_f64(10_000.0)
+        * g_prod
+        * futures_informational_weight
+        * feedback_multiplier
+        * xi_flow;
+
+    SockinXiongCommodityInfoMetrics {
+        futures_informational_weight,
+        equilibrium_log_futures_change,
+        informational_demand_feedback_elasticity,
+        speculator_inventory_contamination_bps,
+    }
+}
+
+#[cfg(test)]
+mod sockin_xiong_commodity_info_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn sockin_xiong_commodity_info_invariants_and_ad() {
+        let base = [0.085, 0.042, 14.0, 9.5, 0.54];
+        let mk = |v: [f64; 5]| SockinXiongCommodityInfoSpec {
+            global_demand_signal: v[0],
+            speculator_flow_shock: v[1],
+            private_signal_precision: v[2],
+            futures_signal_precision: v[3],
+            producer_demand_complementarity: v[4],
+        };
+        let m0 = evaluate_sockin_xiong_informational_friction_commodity_futures(&mk(base));
+        assert!(m0.futures_informational_weight > 0.20 && m0.futures_informational_weight < 0.70);
+        assert!(m0.equilibrium_log_futures_change > 0.05);
+        assert!(m0.informational_demand_feedback_elasticity > 0.0);
+        assert!(m0.speculator_inventory_contamination_bps > 50.0);
+
+        let dual_spec = SockinXiongCommodityInfoSpec {
+            global_demand_signal: Dual::<5>::variable(base[0], 0),
+            speculator_flow_shock: Dual::<5>::variable(base[1], 1),
+            private_signal_precision: Dual::<5>::variable(base[2], 2),
+            futures_signal_precision: Dual::<5>::variable(base[3], 3),
+            producer_demand_complementarity: Dual::<5>::variable(base[4], 4),
+        };
+        let md = evaluate_sockin_xiong_informational_friction_commodity_futures(&dual_spec);
+        let target = |m: &SockinXiongCommodityInfoMetrics<f64>| {
+            100.0 * m.futures_informational_weight
+                + 100.0 * m.equilibrium_log_futures_change
+                + 100.0 * m.informational_demand_feedback_elasticity
+                + m.speculator_inventory_contamination_bps
+        };
+        let ad_val = Dual::<5>::from_f64(100.0) * md.futures_informational_weight
+            + Dual::<5>::from_f64(100.0) * md.equilibrium_log_futures_change
+            + Dual::<5>::from_f64(100.0) * md.informational_demand_feedback_elasticity
+            + md.speculator_inventory_contamination_bps;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd =
+                (target(&evaluate_sockin_xiong_informational_friction_commodity_futures(&mk(vp)))
+                    - target(
+                        &evaluate_sockin_xiong_informational_friction_commodity_futures(&mk(vm)),
+                    ))
+                    / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

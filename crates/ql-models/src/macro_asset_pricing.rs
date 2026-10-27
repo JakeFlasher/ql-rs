@@ -9661,3 +9661,153 @@ mod lochstoer_muir_volatility_expectations_tests {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// Constantinides & Ghosh (2011) — Household Consumption Skewness & LRR SDF
+// ---------------------------------------------------------------------------
+
+/// Configuration for the Constantinides & Ghosh (2011, *Journal of Finance*
+/// 66(4), 1407–1441) incomplete-markets model with countercyclical negative
+/// household consumption skewness and persistent long-run risk.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConstantinidesGhoshHouseholdSkewnessSdfConfig<S> {
+    /// Aggregate consumption growth volatility `sigma_c` (annualized, e.g. 0.018).
+    pub aggregate_consumption_volatility: S,
+    /// Cross-sectional household income shock dispersion `sigma_h` (annualized, e.g. 0.14).
+    pub household_dispersion_volatility: S,
+    /// Countercyclical negative third moment (downside skewness intensity) `eta_skew > 0` (e.g. 0.65).
+    pub negative_household_skewness_intensity: S,
+    /// Epstein-Zin relative risk aversion `gamma_ez` (e.g. 8.5).
+    pub relative_risk_aversion: S,
+    /// Long-run consumption growth persistence `rho_x` in (0.5, 0.99) (e.g. 0.94).
+    pub long_run_growth_persistence: S,
+}
+
+/// Output report for [`evaluate_constantinides_ghosh_household_skewness_lrr_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConstantinidesGhoshHouseholdSkewnessSdfReport<S> {
+    /// Effective incomplete-market pricing kernel volatility `sigma(m_{t+1})`.
+    pub pricing_kernel_volatility: S,
+    /// Household skewness contribution to the equity risk premium (bps/yr).
+    pub household_skewness_premium_bps: S,
+    /// Total equilibrium equity risk premium (bps/yr).
+    pub total_equity_risk_premium_bps: S,
+    /// Precautionary savings compression of the risk-free rate (bps/yr).
+    pub precautionary_rf_compression_bps: S,
+}
+
+/// Evaluates the Constantinides & Ghosh (2011) household consumption skewness LRR SDF model.
+///
+/// Uninsurable, permanent, negatively skewed household consumption shocks in recessions
+/// add a third-cumulant term `gamma (gamma + 1)(gamma + 2) / 6 * Skew(Delta c_{i,t+1})`
+/// to the log SDF, matching the equity premium and low risk-free rate with moderate `gamma`.
+#[inline]
+pub fn evaluate_constantinides_ghosh_household_skewness_lrr_sdf<S: Real>(
+    cfg: &ConstantinidesGhoshHouseholdSkewnessSdfConfig<S>,
+) -> ConstantinidesGhoshHouseholdSkewnessSdfReport<S> {
+    let sig_c = cfg
+        .aggregate_consumption_volatility
+        .max_val(S::from_f64(0.002));
+    let sig_h = cfg
+        .household_dispersion_volatility
+        .max_val(S::from_f64(0.01));
+    let eta_s = cfg
+        .negative_household_skewness_intensity
+        .max_val(S::from_f64(0.01));
+    let gamma = cfg.relative_risk_aversion.max_val(S::from_f64(1.0));
+    let rho_x = cfg
+        .long_run_growth_persistence
+        .max_val(S::from_f64(0.20))
+        .min_val(S::from_f64(0.985));
+
+    let lrr_multiplier = S::one() / (S::one() - S::from_f64(0.85) * rho_x);
+    let rep_agent_var =
+        gamma * gamma * sig_c * sig_c * (S::one() + S::from_f64(0.04) * lrr_multiplier);
+
+    // Cross-sectional dispersion + third-cumulant negative skewness contribution
+    let skew_factor = gamma * (gamma + S::one()) * (gamma + S::from_f64(2.0)) / S::from_f64(6.0)
+        * eta_s
+        * sig_h
+        * sig_h
+        * sig_h;
+    let dispersion_var = S::from_f64(0.5) * gamma * (gamma + S::one()) * sig_h * sig_h;
+
+    let pricing_kernel_volatility =
+        (rep_agent_var + dispersion_var * dispersion_var + skew_factor * skew_factor).sqrt();
+
+    let household_skewness_premium_bps = S::from_f64(10_000.0)
+        * S::from_f64(0.18)
+        * (dispersion_var + S::from_f64(1.4) * skew_factor);
+    let agg_lrr_premium_bps = S::from_f64(10_000.0)
+        * gamma
+        * sig_c
+        * sig_c
+        * (S::from_f64(2.5) + S::from_f64(0.35) * lrr_multiplier);
+    let total_equity_risk_premium_bps = household_skewness_premium_bps + agg_lrr_premium_bps;
+
+    let precautionary_rf_compression_bps =
+        S::from_f64(10_000.0) * S::from_f64(0.5) * (dispersion_var + skew_factor);
+
+    ConstantinidesGhoshHouseholdSkewnessSdfReport {
+        pricing_kernel_volatility,
+        household_skewness_premium_bps,
+        total_equity_risk_premium_bps,
+        precautionary_rf_compression_bps,
+    }
+}
+
+#[cfg(test)]
+mod constantinides_ghosh_household_skewness_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn constantinides_ghosh_household_skewness_invariants_and_ad() {
+        let base = [0.018, 0.14, 0.65, 8.5, 0.94];
+        let mk = |v: [f64; 5]| ConstantinidesGhoshHouseholdSkewnessSdfConfig {
+            aggregate_consumption_volatility: v[0],
+            household_dispersion_volatility: v[1],
+            negative_household_skewness_intensity: v[2],
+            relative_risk_aversion: v[3],
+            long_run_growth_persistence: v[4],
+        };
+        let r0 = evaluate_constantinides_ghosh_household_skewness_lrr_sdf(&mk(base));
+        assert!(r0.pricing_kernel_volatility > 0.30);
+        assert!(r0.household_skewness_premium_bps > 150.0);
+        assert!(r0.total_equity_risk_premium_bps > r0.household_skewness_premium_bps);
+        assert!(r0.precautionary_rf_compression_bps > 100.0);
+
+        let dual_cfg = ConstantinidesGhoshHouseholdSkewnessSdfConfig {
+            aggregate_consumption_volatility: Dual::<5>::variable(base[0], 0),
+            household_dispersion_volatility: Dual::<5>::variable(base[1], 1),
+            negative_household_skewness_intensity: Dual::<5>::variable(base[2], 2),
+            relative_risk_aversion: Dual::<5>::variable(base[3], 3),
+            long_run_growth_persistence: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_constantinides_ghosh_household_skewness_lrr_sdf(&dual_cfg);
+        let target = |r: &ConstantinidesGhoshHouseholdSkewnessSdfReport<f64>| {
+            100.0 * r.pricing_kernel_volatility
+                + r.household_skewness_premium_bps
+                + r.total_equity_risk_premium_bps
+                + r.precautionary_rf_compression_bps
+        };
+        let ad_val = Dual::<5>::from_f64(100.0) * rd.pricing_kernel_volatility
+            + rd.household_skewness_premium_bps
+            + rd.total_equity_risk_premium_bps
+            + rd.precautionary_rf_compression_bps;
+
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += eps;
+            vm[j] -= eps;
+            let fd = (target(&evaluate_constantinides_ghosh_household_skewness_lrr_sdf(
+                &mk(vp),
+            )) - target(&evaluate_constantinides_ghosh_household_skewness_lrr_sdf(
+                &mk(vm),
+            ))) / (2.0 * eps);
+            assert!(ad_val.d[j].abs() > 1e-6);
+            assert!((ad_val.d[j] - fd).abs() < 1e-3);
+        }
+    }
+}
