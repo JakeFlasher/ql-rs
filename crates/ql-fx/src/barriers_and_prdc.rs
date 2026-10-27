@@ -4560,3 +4560,128 @@ mod menkhoff_sarno_schmeling_schrimpf_fx_momentum_tests {
         }
     }
 }
+
+/// Configuration for the Maggiori, Neiman & Schreger (2020, *Journal of Political Economy*
+/// 128(6), 2019-2066) home-currency bias & international bond capital allocation model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MaggioriNeimanSchregerCurrencyAllocSpec<S> {
+    /// Foreign investor home-currency denomination bias $\theta_{\text{curr}} \in (0, 1)$ (e.g. 0.78).
+    pub investor_home_currency_bias: S,
+    /// Issuer FX balance-sheet mismatch hedging cost $c_{\text{FX}}$ (in bps, e.g. 65.0).
+    pub issuer_fx_hedging_cost_bps: S,
+    /// Global dollar share of cross-border bond portfolios $s_{\text{USD}} \in (0, 1)$ (e.g. 0.64).
+    pub global_dollar_portfolio_share: S,
+    /// Firm size / fixed international issuance threshold proxy $Z_{\text{size}} > 0$ (e.g. 1.45).
+    pub firm_international_size_factor: S,
+    /// Local-currency sovereign yield spread over USD (in bps, e.g. 185.0).
+    pub local_currency_yield_spread_bps: S,
+}
+
+/// Output report for [`evaluate_maggiori_neiman_schreger_currency_capital_allocation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MaggioriNeimanSchregerCurrencyAllocReport<S> {
+    /// Borrowing cost wedge between local-currency and USD-denominated corporate bonds (in bps).
+    pub currency_denomination_yield_wedge_bps: S,
+    /// Foreign institutional investor portfolio allocation share $\omega_{\text{foreign}} \in (0, 1)$.
+    pub foreign_investor_allocation_share: S,
+    /// Reserve-currency exorbitant privilege financing discount for USD issuers (in bps).
+    pub dollar_international_financing_discount_bps: S,
+    /// Net cross-border capital allocation efficiency index.
+    pub capital_allocation_efficiency_index: S,
+}
+
+/// Evaluates the Maggiori, Neiman & Schreger (2020) currency-driven capital allocation model.
+#[inline]
+pub fn evaluate_maggiori_neiman_schreger_currency_capital_allocation<S: Real>(
+    cfg: &MaggioriNeimanSchregerCurrencyAllocSpec<S>,
+) -> MaggioriNeimanSchregerCurrencyAllocReport<S> {
+    let bias = cfg
+        .investor_home_currency_bias
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.98));
+    let c_fx = cfg.issuer_fx_hedging_cost_bps.max_val(S::from_f64(1.0));
+    let s_usd = cfg
+        .global_dollar_portfolio_share
+        .max_val(S::from_f64(0.10))
+        .min_val(S::from_f64(0.95));
+    let z_size = cfg
+        .firm_international_size_factor
+        .max_val(S::from_f64(0.10));
+    let loc_spr = cfg
+        .local_currency_yield_spread_bps
+        .max_val(S::from_f64(5.0));
+
+    // Home-currency bias forces small local-currency borrowers to pay a steep yield wedge to attract foreign capital
+    let global_dollar_demand = S::from_f64(0.8) + S::from_f64(0.2) * s_usd;
+    let denom_wedge_bps =
+        global_dollar_demand * bias * (S::from_f64(0.45) * loc_spr + S::from_f64(0.65) * c_fx)
+            / (S::from_f64(0.5) + z_size);
+    let foreign_share =
+        (S::one() - S::from_f64(0.65) * bias) * s_usd * z_size / (S::one() + z_size);
+    let usd_disc_bps = s_usd * bias * (S::from_f64(0.35) * c_fx + S::from_f64(0.15) * loc_spr);
+    let eff_idx = foreign_share * S::from_f64(100.0) - S::from_f64(0.12) * denom_wedge_bps;
+
+    MaggioriNeimanSchregerCurrencyAllocReport {
+        currency_denomination_yield_wedge_bps: denom_wedge_bps,
+        foreign_investor_allocation_share: foreign_share,
+        dollar_international_financing_discount_bps: usd_disc_bps,
+        capital_allocation_efficiency_index: eff_idx,
+    }
+}
+
+#[cfg(test)]
+mod maggiori_neiman_schreger_currency_alloc_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn maggiori_neiman_schreger_currency_alloc_invariants_and_ad() {
+        let base = [0.78_f64, 65.0, 0.64, 1.45, 185.0];
+        let mk = |v: [f64; 5]| MaggioriNeimanSchregerCurrencyAllocSpec {
+            investor_home_currency_bias: v[0],
+            issuer_fx_hedging_cost_bps: v[1],
+            global_dollar_portfolio_share: v[2],
+            firm_international_size_factor: v[3],
+            local_currency_yield_spread_bps: v[4],
+        };
+        let r0 = evaluate_maggiori_neiman_schreger_currency_capital_allocation(&mk(base));
+        assert!(r0.currency_denomination_yield_wedge_bps > 0.0);
+        assert!(
+            r0.foreign_investor_allocation_share > 0.0
+                && r0.foreign_investor_allocation_share < 1.0
+        );
+        assert!(r0.dollar_international_financing_discount_bps > 0.0);
+
+        // Stronger investor home-currency bias widens the currency denomination yield wedge
+        let mut hi_b = base;
+        hi_b[0] += 0.12;
+        let r_hi = evaluate_maggiori_neiman_schreger_currency_capital_allocation(&mk(hi_b));
+        assert!(
+            r_hi.currency_denomination_yield_wedge_bps > r0.currency_denomination_yield_wedge_bps
+        );
+
+        let d_cfg = MaggioriNeimanSchregerCurrencyAllocSpec {
+            investor_home_currency_bias: Dual::<5>::variable(base[0], 0),
+            issuer_fx_hedging_cost_bps: Dual::<5>::variable(base[1], 1),
+            global_dollar_portfolio_share: Dual::<5>::variable(base[2], 2),
+            firm_international_size_factor: Dual::<5>::variable(base[3], 3),
+            local_currency_yield_spread_bps: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_maggiori_neiman_schreger_currency_capital_allocation(&d_cfg)
+            .currency_denomination_yield_wedge_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_maggiori_neiman_schreger_currency_capital_allocation(&mk(vp))
+                .currency_denomination_yield_wedge_bps;
+            let fm = evaluate_maggiori_neiman_schreger_currency_capital_allocation(&mk(vm))
+                .currency_denomination_yield_wedge_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

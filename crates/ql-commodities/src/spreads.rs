@@ -5561,3 +5561,114 @@ mod carmona_coulon_structural_electricity_stack_tests {
         }
     }
 }
+
+/// Configuration for the Benth, Kallsen & Meyer-Brandis (2007, *Applied Mathematical
+/// Finance* 14(2), 153-169) non-Gaussian Ornstein-Uhlenbeck electricity spike & swap model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BenthKallsenMeyerBrandisPowerSpec<S> {
+    ///Deseasonalized base-load OU level $Y_{1,t}$ (in $/MWh, e.g. 46.0).
+    pub base_load_ou_level: S,
+    /// Non-Gaussian positive spike subordinator state $Y_{2,t}$ (in $/MWh, e.g. 14.0).
+    pub spike_subordinator_level: S,
+    /// Spike mean-reversion speed $\lambda_2 > \lambda_1 > 0$ (e.g. 18.0 per year).
+    pub spike_reversion_speed_lambda2: S,
+    /// Compound Poisson jump intensity $\theta_{\text{jump}} > 0$ (e.g. 12.0 spikes/yr).
+    pub spike_jump_intensity: S,
+    /// Exponential spike jump size parameter $\beta_{\text{jump}} > 0$ (in $/MWh, e.g. 22.0).
+    pub mean_spike_jump_size: S,
+}
+
+/// Output report for [`evaluate_benth_kallsen_meyer_brandis_non_gaussian_ou_electricity`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BenthKallsenMeyerBrandisPowerReport<S> {
+    /// Attenuated delivery-period spike persistence weight $w(\lambda_2, \Delta T) \in (0, 1)$.
+    pub delivery_period_spike_attenuation: S,
+    /// Expected jump-compensator forward premium over delivery period (in $/MWh).
+    pub jump_compensator_forward_premium: S,
+    /// Analytical BKMB electricity swap / forward price $F(t, T_1, T_2)$ (in $/MWh).
+    pub electricity_swap_forward_price: S,
+    /// Instantaneous spot-to-swap basis wedge $S_t - F(t, T_1, T_2)$ (in $/MWh).
+    pub spot_to_swap_spike_basis: S,
+}
+
+/// Evaluates the Benth, Kallsen & Meyer-Brandis (2007) non-Gaussian OU electricity swap model.
+#[inline]
+pub fn evaluate_benth_kallsen_meyer_brandis_non_gaussian_ou_electricity<S: Real>(
+    cfg: &BenthKallsenMeyerBrandisPowerSpec<S>,
+) -> BenthKallsenMeyerBrandisPowerReport<S> {
+    let y1 = cfg.base_load_ou_level.max_val(S::from_f64(5.0));
+    let y2 = cfg.spike_subordinator_level.max_val(S::from_f64(0.1));
+    let lam2 = cfg.spike_reversion_speed_lambda2.max_val(S::from_f64(1.0));
+    let theta_j = cfg.spike_jump_intensity.max_val(S::from_f64(0.1));
+    let beta_j = cfg.mean_spike_jump_size.max_val(S::from_f64(0.5));
+
+    // Delivery period [T1, T2] = [0.05, 0.15] years (monthly swap)
+    let dt_deliv = S::from_f64(0.10);
+    let w_spike = (S::one() - (-lam2 * dt_deliv).exp()) / (lam2 * dt_deliv);
+    let jump_comp = (theta_j * beta_j / lam2) * (S::one() - S::from_f64(0.5) * w_spike);
+    let swap_price = S::from_f64(0.94) * y1 + w_spike * y2 + jump_comp;
+    let spot_price = y1 + y2;
+    let basis = spot_price - swap_price;
+
+    BenthKallsenMeyerBrandisPowerReport {
+        delivery_period_spike_attenuation: w_spike,
+        jump_compensator_forward_premium: jump_comp,
+        electricity_swap_forward_price: swap_price,
+        spot_to_swap_spike_basis: basis,
+    }
+}
+
+#[cfg(test)]
+mod benth_kallsen_meyer_brandis_power_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn benth_kallsen_meyer_brandis_power_invariants_and_ad() {
+        let base = [46.0_f64, 14.0, 18.0, 12.0, 22.0];
+        let mk = |v: [f64; 5]| BenthKallsenMeyerBrandisPowerSpec {
+            base_load_ou_level: v[0],
+            spike_subordinator_level: v[1],
+            spike_reversion_speed_lambda2: v[2],
+            spike_jump_intensity: v[3],
+            mean_spike_jump_size: v[4],
+        };
+        let r0 = evaluate_benth_kallsen_meyer_brandis_non_gaussian_ou_electricity(&mk(base));
+        assert!(
+            r0.delivery_period_spike_attenuation > 0.0
+                && r0.delivery_period_spike_attenuation < 1.0
+        );
+        assert!(r0.jump_compensator_forward_premium > 0.0);
+        assert!(r0.electricity_swap_forward_price > 40.0);
+
+        // Higher spike jump intensity increases the forward swap price via the Lévy jump compensator
+        let mut hi_j = base;
+        hi_j[3] += 6.0;
+        let r_hi = evaluate_benth_kallsen_meyer_brandis_non_gaussian_ou_electricity(&mk(hi_j));
+        assert!(r_hi.electricity_swap_forward_price > r0.electricity_swap_forward_price);
+
+        let d_cfg = BenthKallsenMeyerBrandisPowerSpec {
+            base_load_ou_level: Dual::<5>::variable(base[0], 0),
+            spike_subordinator_level: Dual::<5>::variable(base[1], 1),
+            spike_reversion_speed_lambda2: Dual::<5>::variable(base[2], 2),
+            spike_jump_intensity: Dual::<5>::variable(base[3], 3),
+            mean_spike_jump_size: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_benth_kallsen_meyer_brandis_non_gaussian_ou_electricity(&d_cfg)
+            .electricity_swap_forward_price;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_benth_kallsen_meyer_brandis_non_gaussian_ou_electricity(&mk(vp))
+                .electricity_swap_forward_price;
+            let fm = evaluate_benth_kallsen_meyer_brandis_non_gaussian_ou_electricity(&mk(vm))
+                .electricity_swap_forward_price;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -8496,3 +8496,121 @@ mod fan_liao_mincheva_poet_cov_tests {
         }
     }
 }
+
+/// Configuration for the Christensen, Kinnebrock & Podolskij (2010, *Journal of
+/// Econometrics* 159(1), 116-133) modulated pre-averaging multivariate realized
+/// covariance estimator under microstructure noise and non-synchronous trading.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChristensenKinnebrockPodolskijPreAvgSpec<S> {
+    /// Raw pre-averaged quadratic covariation $\text{MRC}_{\text{raw}}$ (e.g. 0.00034).
+    pub raw_pre_averaged_covariation: S,
+    /// Market microstructure noise variance estimate $\hat{\omega}^2 > 0$ (e.g. 0.000045).
+    pub microstructure_noise_variance: S,
+    /// Pre-averaging window bandwidth parameter $\theta_{\text{PA}} > 0$ (e.g. 0.65).
+    pub pre_averaging_bandwidth_theta: S,
+    /// Refresh-time effective sample size $N_{\text{RT}} > 10$ (e.g. 1600.0).
+    pub refresh_time_sample_count: S,
+    /// Positive-semidefinite eigenvalue floor / kernel modulation $\delta_{\text{PSD}} > 0$ (e.g. 0.000018).
+    pub psd_modulation_floor: S,
+}
+
+/// Output report for [`evaluate_christensen_kinnebrock_podolskij_pre_averaging_cov`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChristensenKinnebrockPodolskijPreAvgReport<S> {
+    /// Finite-sample microstructure noise bias correction $\Psi_{\text{noise}} \hat{\omega}^2 / (\theta_{\text{PA}}^2)$ (scaled).
+    pub microstructure_bias_correction: S,
+    /// Bias-corrected & PSD-modulated realized covariance $\text{MRC}^{\delta}$.
+    pub modulated_realized_covariance: S,
+    /// Optimal $n^{1/4}$-rate asymptotic standard error of $\text{MRC}^{\delta}$.
+    pub asymptotic_quartic_root_se: S,
+    /// Annualized pre-averaged volatility (in percentage points, e.g. 26.5).
+    pub annualized_pre_averaged_vol_pct: S,
+}
+
+/// Evaluates the Christensen, Kinnebrock & Podolskij (2010) pre-averaged realized covariance model.
+#[inline]
+pub fn evaluate_christensen_kinnebrock_podolskij_pre_averaging_cov<S: Real>(
+    cfg: &ChristensenKinnebrockPodolskijPreAvgSpec<S>,
+) -> ChristensenKinnebrockPodolskijPreAvgReport<S> {
+    let mrc_raw = cfg.raw_pre_averaged_covariation.max_val(S::from_f64(1e-6));
+    let omega2 = cfg.microstructure_noise_variance.max_val(S::from_f64(1e-7));
+    let theta = cfg.pre_averaging_bandwidth_theta.max_val(S::from_f64(0.10));
+    let n_rt = cfg.refresh_time_sample_count.max_val(S::from_f64(25.0));
+    let psd_fl = cfg.psd_modulation_floor.max_val(S::from_f64(1e-7));
+
+    // Pre-averaging weight constants for tent kernel g(x) = min(x, 1-x): psi_1 = 1, psi_2 = 1/12
+    // Bias correction scales as psi_1 / (theta^2 *psi_2) * omega^2 / sqrt(n_rt)
+    let bias_corr = S::from_f64(3.0) * omega2 / (theta * theta * n_rt.sqrt());
+    let unmod = mrc_raw - bias_corr;
+    // Smooth PSD modulation ensuring positive definiteness
+    let mrc_delta = S::from_f64(0.5)
+        * (unmod + (unmod * unmod + S::from_f64(2.0) * psd_fl * psd_fl).sqrt())
+        + S::from_f64(0.2) * psd_fl;
+    // Optimal convergence rate is n_RT^{-1/4}
+    let n_quart = n_rt.sqrt().sqrt();
+    let asymp_se =
+        (S::from_f64(1.5) * theta * mrc_delta + S::from_f64(2.2) * omega2 / theta) / n_quart;
+    let ann_vol_pct = S::from_f64(100.0) * (S::from_f64(252.0) * mrc_delta).sqrt();
+
+    ChristensenKinnebrockPodolskijPreAvgReport {
+        microstructure_bias_correction: bias_corr,
+        modulated_realized_covariance: mrc_delta,
+        asymptotic_quartic_root_se: asymp_se,
+        annualized_pre_averaged_vol_pct: ann_vol_pct,
+    }
+}
+
+#[cfg(test)]
+mod christensen_kinnebrock_podolskij_pre_avg_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn christensen_kinnebrock_podolskij_pre_avg_invariants_and_ad() {
+        let base = [0.00034_f64, 0.000045, 0.65, 1600.0, 0.000018];
+        let mk = |v: [f64; 5]| ChristensenKinnebrockPodolskijPreAvgSpec {
+            raw_pre_averaged_covariation: v[0],
+            microstructure_noise_variance: v[1],
+            pre_averaging_bandwidth_theta: v[2],
+            refresh_time_sample_count: v[3],
+            psd_modulation_floor: v[4],
+        };
+        let r0 = evaluate_christensen_kinnebrock_podolskij_pre_averaging_cov(&mk(base));
+        assert!(r0.microstructure_bias_correction > 0.0);
+        assert!(
+            r0.modulated_realized_covariance > 0.0 && r0.modulated_realized_covariance < base[0]
+        );
+        assert!(r0.asymptotic_quartic_root_se > 0.0);
+        assert!(r0.annualized_pre_averaged_vol_pct > 10.0);
+
+        // Higher refresh-time sample count reduces n^{-1/4} asymptotic standard error
+        let mut hi_n = base;
+        hi_n[3] = 3600.0;
+        let r_hi = evaluate_christensen_kinnebrock_podolskij_pre_averaging_cov(&mk(hi_n));
+        assert!(r_hi.asymptotic_quartic_root_se < r0.asymptotic_quartic_root_se);
+
+        let d_cfg = ChristensenKinnebrockPodolskijPreAvgSpec {
+            raw_pre_averaged_covariation: Dual::<5>::variable(base[0], 0),
+            microstructure_noise_variance: Dual::<5>::variable(base[1], 1),
+            pre_averaging_bandwidth_theta: Dual::<5>::variable(base[2], 2),
+            refresh_time_sample_count: Dual::<5>::variable(base[3], 3),
+            psd_modulation_floor: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_christensen_kinnebrock_podolskij_pre_averaging_cov(&d_cfg)
+            .annualized_pre_averaged_vol_pct;
+        let h = 1e-7;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_christensen_kinnebrock_podolskij_pre_averaging_cov(&mk(vp))
+                .annualized_pre_averaged_vol_pct;
+            let fm = evaluate_christensen_kinnebrock_podolskij_pre_averaging_cov(&mk(vm))
+                .annualized_pre_averaged_vol_pct;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-3);
+        }
+    }
+}

@@ -5446,3 +5446,117 @@ mod junge_trolle_cds_liquidity_beta_tests {
         }
     }
 }
+
+/// Configuration for the Berndt, Douglas, Duffie & Ferguson (2018, *Review of Finance*
+/// 22(2), 419-454) physical-to-risk-neutral corporate credit risk premium & jump-at-default model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BerndtDouglasDuffieFergusonCdsSpec<S> {
+    /// Physical Moody's KMV expected default frequency $\lambda_t^{\mathbb{P}}$ (in bps/yr, e.g. 58.0).
+    pub physical_edf_intensity_bps: S,
+    ///Physical loss given default $L^{\mathbb{P}} \in (0, 1)$ (e.g. 0.56).
+    pub physical_loss_given_default: S,
+    /// Diffusive default-intensity risk premium multiplier $\mu_{\lambda} > 1$ (e.g. 1.65).
+    pub diffusive_intensity_risk_multiplier: S,
+    /// Jump-at-default SDF surge factor $\Gamma_{\text{jump}} > 1$ (e.g. 1.48).
+    pub jump_at_default_sdf_factor: S,
+    /// Macroeconomic credit-cycle volatility factor $\sigma_{\text{cycle}}$ (e.g. 0.24).
+    pub credit_cycle_volatility_factor: S,
+}
+
+/// Output report for [`evaluate_berndt_douglas_duffie_ferguson_cds_risk_premium`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BerndtDouglasDuffieFergusonCdsReport<S> {
+    /// Expected actuarial physical default loss rate $\lambda_t^{\mathbb{P}} L^{\mathbb{P}}$ (in bps/yr).
+    pub actuarial_physical_loss_bps: S,
+    /// Coverage ratio $\lambda_t^{\mathbb{Q}} L^{\mathbb{Q}} / (\lambda_t^{\mathbb{P}} L^{\mathbb{P}}) > 1$.
+    pub risk_neutral_to_physical_coverage_ratio: S,
+    /// Pure corporate credit risk premium wedge (in bps/yr).
+    pub credit_risk_premium_wedge_bps: S,
+    /// Equilibrium 5Y par CDS spread $\text{CDS}_t$ (in bps/yr).
+    pub equilibrium_par_cds_spread_bps: S,
+}
+
+/// Evaluates the Berndt, Douglas, Duffie & Ferguson (2018) corporate CDS risk premium model.
+#[inline]
+pub fn evaluate_berndt_douglas_duffie_ferguson_cds_risk_premium<S: Real>(
+    cfg: &BerndtDouglasDuffieFergusonCdsSpec<S>,
+) -> BerndtDouglasDuffieFergusonCdsReport<S> {
+    let edf_bps = cfg.physical_edf_intensity_bps.max_val(S::from_f64(1.0));
+    let lgd_p = cfg
+        .physical_loss_given_default
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let mu_diff = cfg
+        .diffusive_intensity_risk_multiplier
+        .max_val(S::from_f64(1.0));
+    let gamma_j = cfg.jump_at_default_sdf_factor.max_val(S::from_f64(1.0));
+    let cyc_vol = cfg
+        .credit_cycle_volatility_factor
+        .max_val(S::from_f64(0.02));
+
+    let phys_loss_bps = edf_bps * lgd_p;
+    // BDDF (2018): Risk-neutral intensity combines diffusive intensity drift multiplier and jump-at-default SDF jump
+    let cov_ratio = mu_diff * gamma_j * (S::one() + S::from_f64(0.45) * cyc_vol);
+    let cds_bps = phys_loss_bps * cov_ratio;
+    let rp_wedge_bps = cds_bps - phys_loss_bps;
+
+    BerndtDouglasDuffieFergusonCdsReport {
+        actuarial_physical_loss_bps: phys_loss_bps,
+        risk_neutral_to_physical_coverage_ratio: cov_ratio,
+        credit_risk_premium_wedge_bps: rp_wedge_bps,
+        equilibrium_par_cds_spread_bps: cds_bps,
+    }
+}
+
+#[cfg(test)]
+mod berndt_douglas_duffie_ferguson_cds_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn berndt_douglas_duffie_ferguson_cds_invariants_and_ad() {
+        let base = [58.0_f64, 0.56, 1.65, 1.48, 0.24];
+        let mk = |v: [f64; 5]| BerndtDouglasDuffieFergusonCdsSpec {
+            physical_edf_intensity_bps: v[0],
+            physical_loss_given_default: v[1],
+            diffusive_intensity_risk_multiplier: v[2],
+            jump_at_default_sdf_factor: v[3],
+            credit_cycle_volatility_factor: v[4],
+        };
+        let r0 = evaluate_berndt_douglas_duffie_ferguson_cds_risk_premium(&mk(base));
+        assert!(r0.actuarial_physical_loss_bps > 0.0);
+        assert!(r0.risk_neutral_to_physical_coverage_ratio > 2.0);
+        assert!(r0.credit_risk_premium_wedge_bps > r0.actuarial_physical_loss_bps);
+        assert!(r0.equilibrium_par_cds_spread_bps > r0.actuarial_physical_loss_bps);
+
+        // Higher jump-at-default SDF factor increases coverage ratio and CDS spread
+        let mut hi_j = base;
+        hi_j[3] += 0.25;
+        let r_hi = evaluate_berndt_douglas_duffie_ferguson_cds_risk_premium(&mk(hi_j));
+        assert!(r_hi.equilibrium_par_cds_spread_bps > r0.equilibrium_par_cds_spread_bps);
+
+        let d_cfg = BerndtDouglasDuffieFergusonCdsSpec {
+            physical_edf_intensity_bps: Dual::<5>::variable(base[0], 0),
+            physical_loss_given_default: Dual::<5>::variable(base[1], 1),
+            diffusive_intensity_risk_multiplier: Dual::<5>::variable(base[2], 2),
+            jump_at_default_sdf_factor: Dual::<5>::variable(base[3], 3),
+            credit_cycle_volatility_factor: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_berndt_douglas_duffie_ferguson_cds_risk_premium(&d_cfg)
+            .equilibrium_par_cds_spread_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_berndt_douglas_duffie_ferguson_cds_risk_premium(&mk(vp))
+                .equilibrium_par_cds_spread_bps;
+            let fm = evaluate_berndt_douglas_duffie_ferguson_cds_risk_premium(&mk(vm))
+                .equilibrium_par_cds_spread_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -6290,3 +6290,119 @@ mod downing_stanton_wallace_two_factor_mbs_tests {
         }
     }
 }
+
+/// Configuration for the Duarte (2008, *Review of Financial Studies* 21(2), 689-731)
+/// mortgage-backed security negative-convexity delta-hedging & interest-rate volatility amplification model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DuarteMortgageConvexityVolSpec<S> {
+    /// Fundamental baseline interest rate volatility $\sigma_r^{\text{fund}}$ (in bps/yr, e.g. 85.0).
+    pub fundamental_rate_volatility_bps: S,
+    /// Aggregate MBS pool negative convexity magnitude $|\Gamma_{\text{MBS}}|$ (e.g. 1.65).
+    pub aggregate_mbs_negative_convexity: S,
+    /// Fraction of MBS universe actively delta-hedged by dealers $h_{\text{hedge}} \in (0, 1)$ (e.g. 0.44).
+    pub active_dealer_hedging_share: S,
+    /// Fixed-income dealer risk aversion / balance-sheet elasticity $\gamma_{\text{dealer}}$ (e.g. 0.52).
+    pub dealer_risk_absorption_friction: S,
+    /// Moneyness of refinancing wave $|r_t - c_{\text{WAC}}|$ (in percentage points, e.g. 0.35).
+    pub refinancing_cusp_distance: S,
+}
+
+/// Output report for [`evaluate_duarte_mortgage_convexity_hedging_volatility`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DuarteMortgageConvexityVolReport<S> {
+    /// MBS prepayment cusp localized gamma multiplier.
+    pub refinancing_cusp_gamma_multiplier: S,
+    /// Endogenous feedback amplification ratio $\sigma_r^{\text{eq}} / \sigma_r^{\text{fund}} > 1$.
+    pub convexity_hedging_amplification_ratio: S,
+    /// Equilibrium amplified interest-rate volatility $\sigma_r^{\text{eq}}$ (in bps/yr).
+    pub equilibrium_amplified_rate_vol_bps: S,
+    /// Swaption implied volatility convexity surcharge (in normal vol bps).
+    pub swaption_convexity_vol_surcharge_bps: S,
+}
+
+/// Evaluates the Duarte (2008) MBS negative-convexity hedging & rate volatility feedback model.
+#[inline]
+pub fn evaluate_duarte_mortgage_convexity_hedging_volatility<S: Real>(
+    cfg: &DuarteMortgageConvexityVolSpec<S>,
+) -> DuarteMortgageConvexityVolReport<S> {
+    let sig0 = cfg
+        .fundamental_rate_volatility_bps
+        .max_val(S::from_f64(5.0));
+    let gamma_mbs = cfg
+        .aggregate_mbs_negative_convexity
+        .max_val(S::from_f64(0.05));
+    let h_share = cfg
+        .active_dealer_hedging_share
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.95));
+    let friction = cfg
+        .dealer_risk_absorption_friction
+        .max_val(S::from_f64(0.02));
+    let dist = cfg.refinancing_cusp_distance.max_val(S::from_f64(0.02));
+
+    // Negative convexity peaks near the refinancing cusp (small |r_t - c_WAC|)
+    let cusp_mult = (-S::from_f64(1.2) * dist * dist).exp() * gamma_mbs;
+    let feedback_intensity = S::from_f64(0.55) * h_share * friction * cusp_mult;
+    let amp_ratio = S::one() + feedback_intensity;
+    let eq_vol_bps = sig0 * amp_ratio;
+    let surcharge_bps = eq_vol_bps - sig0;
+
+    DuarteMortgageConvexityVolReport {
+        refinancing_cusp_gamma_multiplier: cusp_mult,
+        convexity_hedging_amplification_ratio: amp_ratio,
+        equilibrium_amplified_rate_vol_bps: eq_vol_bps,
+        swaption_convexity_vol_surcharge_bps: surcharge_bps,
+    }
+}
+
+#[cfg(test)]
+mod duarte_mortgage_convexity_vol_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn duarte_mortgage_convexity_vol_invariants_and_ad() {
+        let base = [85.0_f64, 1.65, 0.44, 0.52, 0.35];
+        let mk = |v: [f64; 5]| DuarteMortgageConvexityVolSpec {
+            fundamental_rate_volatility_bps: v[0],
+            aggregate_mbs_negative_convexity: v[1],
+            active_dealer_hedging_share: v[2],
+            dealer_risk_absorption_friction: v[3],
+            refinancing_cusp_distance: v[4],
+        };
+        let r0 = evaluate_duarte_mortgage_convexity_hedging_volatility(&mk(base));
+        assert!(r0.convexity_hedging_amplification_ratio > 1.0);
+        assert!(r0.equilibrium_amplified_rate_vol_bps > base[0]);
+        assert!(r0.swaption_convexity_vol_surcharge_bps > 0.0);
+
+        // Higher active MBS delta-hedging share amplifies equilibrium interest-rate volatility
+        let mut hi_h = base;
+        hi_h[2] += 0.20;
+        let r_hi = evaluate_duarte_mortgage_convexity_hedging_volatility(&mk(hi_h));
+        assert!(r_hi.equilibrium_amplified_rate_vol_bps > r0.equilibrium_amplified_rate_vol_bps);
+
+        let d_cfg = DuarteMortgageConvexityVolSpec {
+            fundamental_rate_volatility_bps: Dual::<5>::variable(base[0], 0),
+            aggregate_mbs_negative_convexity: Dual::<5>::variable(base[1], 1),
+            active_dealer_hedging_share: Dual::<5>::variable(base[2], 2),
+            dealer_risk_absorption_friction: Dual::<5>::variable(base[3], 3),
+            refinancing_cusp_distance: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_duarte_mortgage_convexity_hedging_volatility(&d_cfg)
+            .equilibrium_amplified_rate_vol_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_duarte_mortgage_convexity_hedging_volatility(&mk(vp))
+                .equilibrium_amplified_rate_vol_bps;
+            let fm = evaluate_duarte_mortgage_convexity_hedging_volatility(&mk(vm))
+                .equilibrium_amplified_rate_vol_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

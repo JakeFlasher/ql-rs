@@ -8691,3 +8691,122 @@ mod embrechts_puccetti_ruschendorf_var_bound_tests {
         }
     }
 }
+
+/// Configuration for the Basak & Shapiro (2001, *Review of Financial Studies*
+/// 14(2), 371-405) Value-at-Risk-constrained portfolio optimization & tail risk-shifting model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BasakShapiroVarRiskManagementSpec<S> {
+    /// Unconstrained Merton risky-asset allocation $\pi_t^{\text{Merton}}$ (e.g. 0.62).
+    pub unconstrained_merton_weight: S,
+    /// Regulatory Value-at-Risk loss floor tightness $\eta_{\text{VaR}} > 0$ (e.g. 0.35).
+    pub var_constraint_tightness: S,
+    /// Tail state-price density threshold probability $\alpha_{\text{VaR}} \in (0, 0.1)$ (e.g. 0.025).
+    pub var_exception_probability_alpha: S,
+    /// Risky asset return volatility $\sigma_S > 0$ (e.g. 0.19).
+    pub risky_asset_volatility: S,
+    /// Expected Shortfall / Limited Expected Loss regulatory penalty weight $\theta_{\text{LEL}} \ge 0$ (e.g. 0.42).
+    pub limited_expected_loss_weight: S,
+}
+
+/// Output report for [`evaluate_basak_shapiro_var_risk_management_horizon`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BasakShapiroVarRiskManagementReport<S> {
+    /// VaR-insured intermediate-state risky weight reduction.
+    pub intermediate_state_weight_reduction: S,
+    /// Basak-Shapiro uninsured tail exception loss severity amplification $> 1$.
+    pub var_tail_loss_amplification_ratio: S,
+    /// Expected Shortfall (LEL-constrained) tail loss dampening benefit.
+    pub lel_expected_shortfall_tail_dampening: S,
+    /// Optimal LEL-regularized risky portfolio weight $\pi_t^*$.
+    pub optimal_regulated_risky_weight: S,
+}
+
+/// Evaluates the Basak & Shapiro (2001) VaR vs Limited-Expected-Loss (LEL) risk management model.
+#[inline]
+pub fn evaluate_basak_shapiro_var_risk_management_horizon<S: Real>(
+    cfg: &BasakShapiroVarRiskManagementSpec<S>,
+) -> BasakShapiroVarRiskManagementReport<S> {
+    let pi_m = cfg.unconstrained_merton_weight.max_val(S::from_f64(0.05));
+    let eta_var = cfg.var_constraint_tightness.max_val(S::from_f64(0.01));
+    let alpha = cfg
+        .var_exception_probability_alpha
+        .max_val(S::from_f64(1e-3))
+        .min_val(S::from_f64(0.20));
+    let sig_s = cfg.risky_asset_volatility.max_val(S::from_f64(0.02));
+    let theta_lel = cfg.limited_expected_loss_weight.max_val(S::from_f64(0.01));
+
+    // Basak & Shapiro (2001, Prop. 1-3): Pure VaR constraint insures intermediate states
+    // but leaves worst alpha-tail states uninsured, causing larger losses in extreme states than Merton!
+    let inter_red = pi_m * eta_var * (S::one() - alpha) / (S::one() + eta_var + sig_s);
+    let var_tail_amp =
+        S::one() + eta_var * (S::from_f64(0.55) + S::from_f64(2.5) * alpha) * (S::one() + sig_s);
+    // Limited-Expected-Loss (LEL / Expected Shortfall) constraint penalizes the tail integral and eliminates tail risk-shifting
+    let lel_damp = theta_lel * (var_tail_amp - S::one()) / (S::one() + theta_lel);
+    let opt_weight = pi_m - inter_red - S::from_f64(0.18) * lel_damp * pi_m;
+
+    BasakShapiroVarRiskManagementReport {
+        intermediate_state_weight_reduction: inter_red,
+        var_tail_loss_amplification_ratio: var_tail_amp,
+        lel_expected_shortfall_tail_dampening: lel_damp,
+        optimal_regulated_risky_weight: opt_weight,
+    }
+}
+
+#[cfg(test)]
+mod basak_shapiro_var_risk_management_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn basak_shapiro_var_risk_management_invariants_and_ad() {
+        let base = [0.62_f64, 0.35, 0.025, 0.19, 0.42];
+        let mk = |v: [f64; 5]| BasakShapiroVarRiskManagementSpec {
+            unconstrained_merton_weight: v[0],
+            var_constraint_tightness: v[1],
+            var_exception_probability_alpha: v[2],
+            risky_asset_volatility: v[3],
+            limited_expected_loss_weight: v[4],
+        };
+        let r0 = evaluate_basak_shapiro_var_risk_management_horizon(&mk(base));
+        assert!(r0.intermediate_state_weight_reduction > 0.0);
+        // Famous Basak-Shapiro (2001) result: pure VaR amplifies worst-tail loss > 1
+        assert!(r0.var_tail_loss_amplification_ratio > 1.0);
+        assert!(r0.lel_expected_shortfall_tail_dampening > 0.0);
+        assert!(
+            r0.optimal_regulated_risky_weight < base[0] && r0.optimal_regulated_risky_weight > 0.0
+        );
+
+        // Higher Limited-Expected-Loss (ES) weight increases tail dampening and lowers risky weight
+        let mut hi_lel = base;
+        hi_lel[4] += 0.30;
+        let r_hi = evaluate_basak_shapiro_var_risk_management_horizon(&mk(hi_lel));
+        assert!(
+            r_hi.lel_expected_shortfall_tail_dampening > r0.lel_expected_shortfall_tail_dampening
+        );
+        assert!(r_hi.optimal_regulated_risky_weight < r0.optimal_regulated_risky_weight);
+
+        let d_cfg = BasakShapiroVarRiskManagementSpec {
+            unconstrained_merton_weight: Dual::<5>::variable(base[0], 0),
+            var_constraint_tightness: Dual::<5>::variable(base[1], 1),
+            var_exception_probability_alpha: Dual::<5>::variable(base[2], 2),
+            risky_asset_volatility: Dual::<5>::variable(base[3], 3),
+            limited_expected_loss_weight: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_basak_shapiro_var_risk_management_horizon(&d_cfg)
+            .optimal_regulated_risky_weight;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_basak_shapiro_var_risk_management_horizon(&mk(vp))
+                .optimal_regulated_risky_weight;
+            let fm = evaluate_basak_shapiro_var_risk_management_horizon(&mk(vm))
+                .optimal_regulated_risky_weight;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-5);
+        }
+    }
+}

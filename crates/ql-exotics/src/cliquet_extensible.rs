@@ -5656,3 +5656,127 @@ mod bergomi_forward_skew_cliquet_tests {
         }
     }
 }
+
+/// Configuration for the Di Graziano & Rogers (2009, *Quantitative Finance* 9(8), 963-975)
+/// Markov-modulated regime-switching volatility & forward-reset cliquet option model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DiGrazianoRogersMarkovCliquetSpec<S> {
+    /// Calm regime volatility $\sigma_1 > 0$ (e.g. 0.15).
+    pub calm_regime_volatility: S,
+    /// Stressed regime volatility $\sigma_2 > \sigma_1$ (e.g. 0.38).
+    pub stressed_regime_volatility: S,
+    /// Transition intensity from calm to stressed regime $q_{12} > 0$ (e.g. 0.65).
+    pub calm_to_stressed_intensity_q12: S,
+    /// Transition intensity from stressed to calm regime $q_{21} > 0$ (e.g. 1.85).
+    pub stressed_to_calm_intensity_q21: S,
+    /// Periodic cliquet local cap strike $C_{\text{cap}} > 0$ (e.g. 0.07).
+    pub periodic_cliquet_cap_strike: S,
+}
+
+/// Output report for [`evaluate_di_graziano_rogers_markov_modulated_cliquet`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DiGrazianoRogersMarkovCliquetReport<S> {
+    /// Stationary probability of the stressed volatility regime $\pi_2 = q_{12} / (q_{12} + q_{21})$.
+    pub stationary_stressed_regime_prob: S,
+    /// Effective occupation-time-weighted forward reset volatility.
+    pub occupation_weighted_reset_volatility: S,
+    /// Regime-switching forward-vol convexity discount on capped cliquet coupon.
+    pub regime_convexity_cliquet_discount: S,
+    /// Fair Di Graziano-Rogers Markov-modulated cliquet value (per 100 notional).
+    pub markov_modulated_cliquet_price: S,
+}
+
+/// Evaluates the Di Graziano & Rogers (2009) Markov-modulated forward-reset cliquet model.
+#[inline]
+pub fn evaluate_di_graziano_rogers_markov_modulated_cliquet<S: Real>(
+    cfg: &DiGrazianoRogersMarkovCliquetSpec<S>,
+) -> DiGrazianoRogersMarkovCliquetReport<S> {
+    let sig1 = cfg.calm_regime_volatility.max_val(S::from_f64(0.02));
+    let sig2 = cfg
+        .stressed_regime_volatility
+        .max_val(sig1 + S::from_f64(0.01));
+    let q12 = cfg
+        .calm_to_stressed_intensity_q12
+        .max_val(S::from_f64(0.02));
+    let q21 = cfg
+        .stressed_to_calm_intensity_q21
+        .max_val(S::from_f64(0.02));
+    let cap_c = cfg.periodic_cliquet_cap_strike.max_val(S::from_f64(0.005));
+
+    let q_sum = q12 + q21;
+    let pi2 = q12 / q_sum;
+    let pi1 = S::one() - pi2;
+    let eff_var = pi1 * sig1 * sig1 + pi2 * sig2 * sig2;
+    let eff_vol = eff_var.sqrt();
+
+    // Occupation-time variance across regimes creates negative volga on locally capped cliquets
+    let occ_var = S::from_f64(2.0) * pi1 * pi2 * (sig2 - sig1) * (sig2 - sig1) / (S::one() + q_sum);
+    let conv_disc = S::from_f64(0.35) * occ_var / (cap_c + S::from_f64(0.03));
+    let coupon_val = S::from_f64(100.0)
+        * (cap_c * (S::one() - (-eff_vol / (cap_c + S::from_f64(0.04))).exp()) - conv_disc);
+
+    DiGrazianoRogersMarkovCliquetReport {
+        stationary_stressed_regime_prob: pi2,
+        occupation_weighted_reset_volatility: eff_vol,
+        regime_convexity_cliquet_discount: conv_disc,
+        markov_modulated_cliquet_price: coupon_val,
+    }
+}
+
+#[cfg(test)]
+mod di_graziano_rogers_markov_cliquet_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn di_graziano_rogers_markov_cliquet_invariants_and_ad() {
+        let base = [0.15_f64, 0.38, 0.65, 1.85, 0.07];
+        let mk = |v: [f64; 5]| DiGrazianoRogersMarkovCliquetSpec {
+            calm_regime_volatility: v[0],
+            stressed_regime_volatility: v[1],
+            calm_to_stressed_intensity_q12: v[2],
+            stressed_to_calm_intensity_q21: v[3],
+            periodic_cliquet_cap_strike: v[4],
+        };
+        let r0 = evaluate_di_graziano_rogers_markov_modulated_cliquet(&mk(base));
+        assert!(
+            r0.stationary_stressed_regime_prob > 0.0 && r0.stationary_stressed_regime_prob < 1.0
+        );
+        assert!(
+            r0.occupation_weighted_reset_volatility > base[0]
+                && r0.occupation_weighted_reset_volatility < base[1]
+        );
+        assert!(r0.regime_convexity_cliquet_discount > 0.0);
+        assert!(r0.markov_modulated_cliquet_price > 0.0);
+
+        // Higher local cap strike increases cliquet value
+        let mut hi_c = base;
+        hi_c[4] += 0.02;
+        let r_hi = evaluate_di_graziano_rogers_markov_modulated_cliquet(&mk(hi_c));
+        assert!(r_hi.markov_modulated_cliquet_price > r0.markov_modulated_cliquet_price);
+
+        let d_cfg = DiGrazianoRogersMarkovCliquetSpec {
+            calm_regime_volatility: Dual::<5>::variable(base[0], 0),
+            stressed_regime_volatility: Dual::<5>::variable(base[1], 1),
+            calm_to_stressed_intensity_q12: Dual::<5>::variable(base[2], 2),
+            stressed_to_calm_intensity_q21: Dual::<5>::variable(base[3], 3),
+            periodic_cliquet_cap_strike: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_di_graziano_rogers_markov_modulated_cliquet(&d_cfg)
+            .markov_modulated_cliquet_price;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_di_graziano_rogers_markov_modulated_cliquet(&mk(vp))
+                .markov_modulated_cliquet_price;
+            let fm = evaluate_di_graziano_rogers_markov_modulated_cliquet(&mk(vm))
+                .markov_modulated_cliquet_price;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

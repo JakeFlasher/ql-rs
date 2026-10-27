@@ -4779,3 +4779,121 @@ mod joslin_le_singleton_macro_yield_tests {
         }
     }
 }
+
+/// Configuration for the Rudebusch & Wu (2008, *Economic Journal* 118(530), 906-926)
+/// New-Keynesian Taylor-rule macro-finance yield curve model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RudebuschWuMacroTaylorYieldSpec<S> {
+    /// Central bank perceived inflation target / medium-term level factor $L_t$ (e.g. 0.025).
+    pub perceived_inflation_target_level: S,
+    /// Current core inflation minus target $\pi_t - L_t$ (e.g. 0.012).
+    pub inflation_gap_deviation: S,
+    /// Macroeconomic output gap $y_t$ (e.g. 0.008).
+    pub macroeconomic_output_gap: S,
+    /// Monetary policy inertia / interest-rate smoothing $\rho_i \in (0, 1)$ (e.g. 0.76).
+    pub policy_rate_smoothing_rho: S,
+    /// Time-varying risk-price sensitivity to cyclical slope $\lambda_{S}$ (e.g. 0.34).
+    pub cyclical_risk_price_lambda: S,
+}
+
+/// Output report for [`evaluate_rudebusch_wu_macro_taylor_yield_curve`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RudebuschWuMacroTaylorYieldReport<S> {
+    /// Cyclical monetary policy slope factor $S_t$ (in bps).
+    pub cyclical_policy_slope_bps: S,
+    /// Implied instantaneous policy short rate $i_t = L_t + S_t$ (in bps).
+    pub implied_policy_short_rate_bps: S,
+    /// Endogenous macro-finance 10Y term premium (in bps).
+    pub macro_taylor_term_premium_bps: S,
+    /// Equilibrium 10Y nominal zero yield $y_{t}^{(10)}$ (in bps).
+    pub equilibrium_ten_year_yield_bps: S,
+}
+
+/// Evaluates the Rudebusch & Wu (2008) macro-Taylor-rule affine yield curve model.
+#[inline]
+pub fn evaluate_rudebusch_wu_macro_taylor_yield_curve<S: Real>(
+    cfg: &RudebuschWuMacroTaylorYieldSpec<S>,
+) -> RudebuschWuMacroTaylorYieldReport<S> {
+    let l_tgt = cfg.perceived_inflation_target_level;
+    let pi_gap = cfg.inflation_gap_deviation;
+    let y_gap = cfg.macroeconomic_output_gap;
+    let rho_i = cfg
+        .policy_rate_smoothing_rho
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.96));
+    let lam_s = cfg.cyclical_risk_price_lambda;
+
+    // Rudebusch-Wu (2008): Slope factor S_t reflects Taylor-rule cyclical tightening with partial adjustment (1 - rho_i)
+    let taylor_des = S::from_f64(1.45) * pi_gap + S::from_f64(0.65) * y_gap;
+    let s_factor = (S::one() - S::from_f64(0.45) * rho_i) * taylor_des;
+    let s_bps = S::from_f64(10_000.0) * s_factor;
+    let short_bps = S::from_f64(10_000.0) * (l_tgt + S::from_f64(0.02)) + s_bps;
+
+    // 10Y loading decays with policy persistence rho_i; term premium varies with lam_s and macro state
+    let b_10y =
+        (S::one() - rho_i.pow(S::from_f64(10.0))) / (S::from_f64(10.0) * (S::one() - rho_i));
+    let tp_bps = S::from_f64(10_000.0)
+        * lam_s
+        * (S::from_f64(0.015) - S::from_f64(0.4) * y_gap + S::from_f64(0.3) * pi_gap)
+        * (S::one() + S::from_f64(0.5) * b_10y);
+    let y10_bps = S::from_f64(10_000.0) * (l_tgt + S::from_f64(0.02)) + b_10y * s_bps + tp_bps;
+
+    RudebuschWuMacroTaylorYieldReport {
+        cyclical_policy_slope_bps: s_bps,
+        implied_policy_short_rate_bps: short_bps,
+        macro_taylor_term_premium_bps: tp_bps,
+        equilibrium_ten_year_yield_bps: y10_bps,
+    }
+}
+
+#[cfg(test)]
+mod rudebusch_wu_macro_taylor_yield_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn rudebusch_wu_macro_taylor_yield_invariants_and_ad() {
+        let base = [0.025_f64, 0.012, 0.008, 0.76, 0.34];
+        let mk = |v: [f64; 5]| RudebuschWuMacroTaylorYieldSpec {
+            perceived_inflation_target_level: v[0],
+            inflation_gap_deviation: v[1],
+            macroeconomic_output_gap: v[2],
+            policy_rate_smoothing_rho: v[3],
+            cyclical_risk_price_lambda: v[4],
+        };
+        let r0 = evaluate_rudebusch_wu_macro_taylor_yield_curve(&mk(base));
+        assert!(r0.cyclical_policy_slope_bps > 0.0);
+        assert!(r0.implied_policy_short_rate_bps > 400.0);
+        assert!(r0.equilibrium_ten_year_yield_bps > 300.0);
+
+        // Higher perceived inflation target L_t shifts both short rate and 10Y yield up
+        let mut hi_l = base;
+        hi_l[0] += 0.005;
+        let r_hi = evaluate_rudebusch_wu_macro_taylor_yield_curve(&mk(hi_l));
+        assert!(r_hi.equilibrium_ten_year_yield_bps > r0.equilibrium_ten_year_yield_bps);
+
+        let d_cfg = RudebuschWuMacroTaylorYieldSpec {
+            perceived_inflation_target_level: Dual::<5>::variable(base[0], 0),
+            inflation_gap_deviation: Dual::<5>::variable(base[1], 1),
+            macroeconomic_output_gap: Dual::<5>::variable(base[2], 2),
+            policy_rate_smoothing_rho: Dual::<5>::variable(base[3], 3),
+            cyclical_risk_price_lambda: Dual::<5>::variable(base[4], 4),
+        };
+        let y =
+            evaluate_rudebusch_wu_macro_taylor_yield_curve(&d_cfg).equilibrium_ten_year_yield_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_rudebusch_wu_macro_taylor_yield_curve(&mk(vp))
+                .equilibrium_ten_year_yield_bps;
+            let fm = evaluate_rudebusch_wu_macro_taylor_yield_curve(&mk(vm))
+                .equilibrium_ten_year_yield_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

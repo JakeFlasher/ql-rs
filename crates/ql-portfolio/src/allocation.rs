@@ -8159,3 +8159,118 @@ mod frahm_memmel_dominating_min_variance_tests {
         }
     }
 }
+
+/// Configuration for the Chopra & Ziemba (1993, *Journal of Portfolio Management*
+/// 19(2), 6-11) certainty-equivalent cash-equivalent loss from estimation errors in
+/// means, variances, and covariances.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChopraZiembaEstimationSensitivitySpec<S> {
+    /// Expected return estimation error standard deviation $\epsilon_{\mu}$ (e.g. 0.024).
+    pub mean_return_error_sigma: S,
+    /// Variance estimation error standard deviation $\epsilon_{\sigma^2}$ (e.g. 0.018).
+    pub variance_error_sigma: S,
+    /// Covariance estimation error standard deviation $\epsilon_{\rho}$ (e.g. 0.015).
+    pub covariance_error_sigma: S,
+    /// Investor relative risk aversion / risk tolerance inverse $\gamma > 0$ (e.g. 5.0).
+    pub investor_risk_aversion_gamma: S,
+    /// True oracle portfolio Sharpe ratio $\text{SR}^* > 0$ (e.g. 0.65).
+    pub oracle_portfolio_sharpe_ratio: S,
+}
+
+/// Output report for [`evaluate_chopra_ziemba_mean_variance_estimation_sensitivity`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChopraZiembaEstimationSensitivityReport<S> {
+    /// Cash-equivalent loss from mean return errors (in bps of wealth).
+    pub mean_error_cash_equivalent_loss_bps: S,
+    /// Cash-equivalent loss from variance & covariance errors (in bps of wealth).
+    pub second_moment_cash_equivalent_loss_bps: S,
+    /// Chopra-Ziemba relative importance ratio of mean errors to covariance errors ($\approx 10\text{--}20\times$).
+    pub mean_to_covariance_importance_ratio: S,
+    /// Net realized certainty-equivalent return after estimation error drag (in bps/yr).
+    pub net_certainty_equivalent_return_bps: S,
+}
+
+/// Evaluates the Chopra & Ziemba (1993) mean/variance/covariance estimation error loss hierarchy.
+#[inline]
+pub fn evaluate_chopra_ziemba_mean_variance_estimation_sensitivity<S: Real>(
+    cfg: &ChopraZiembaEstimationSensitivitySpec<S>,
+) -> ChopraZiembaEstimationSensitivityReport<S> {
+    let e_mu = cfg.mean_return_error_sigma.max_val(S::from_f64(1e-4));
+    let e_var = cfg.variance_error_sigma.max_val(S::from_f64(1e-4));
+    let e_cov = cfg.covariance_error_sigma.max_val(S::from_f64(1e-4));
+    let gamma = cfg.investor_risk_aversion_gamma.max_val(S::from_f64(0.5));
+    let sr_star = cfg.oracle_portfolio_sharpe_ratio.max_val(S::from_f64(0.05));
+
+    // Chopra & Ziemba (1993): Mean error loss scales inversely with risk aversion gamma and is ~10x variance error
+    // and ~20x covariance error loss at moderate risk aversion
+    let loss_mu_bps = S::from_f64(10_000.0)
+        * (S::from_f64(2.8) * e_mu * e_mu / gamma)
+        * (S::one() + S::from_f64(0.3) * sr_star);
+    let loss_var_bps = S::from_f64(10_000.0)
+        * S::from_f64(0.025)
+        * gamma
+        * (S::from_f64(2.0) * e_var * e_var + e_cov * e_cov);
+    let importance_ratio = loss_mu_bps / loss_var_bps.max_val(S::from_f64(1e-4));
+    let oracle_ce_bps = S::from_f64(10_000.0) * (S::from_f64(0.5) * sr_star * sr_star / gamma);
+    let net_ce_bps = oracle_ce_bps - loss_mu_bps - loss_var_bps;
+
+    ChopraZiembaEstimationSensitivityReport {
+        mean_error_cash_equivalent_loss_bps: loss_mu_bps,
+        second_moment_cash_equivalent_loss_bps: loss_var_bps,
+        mean_to_covariance_importance_ratio: importance_ratio,
+        net_certainty_equivalent_return_bps: net_ce_bps,
+    }
+}
+
+#[cfg(test)]
+mod chopra_ziemba_estimation_sensitivity_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn chopra_ziemba_estimation_sensitivity_invariants_and_ad() {
+        let base = [0.024_f64, 0.018, 0.015, 5.0, 0.65];
+        let mk = |v: [f64; 5]| ChopraZiembaEstimationSensitivitySpec {
+            mean_return_error_sigma: v[0],
+            variance_error_sigma: v[1],
+            covariance_error_sigma: v[2],
+            investor_risk_aversion_gamma: v[3],
+            oracle_portfolio_sharpe_ratio: v[4],
+        };
+        let r0 = evaluate_chopra_ziemba_mean_variance_estimation_sensitivity(&mk(base));
+        // Famous Chopra & Ziemba (1993) hierarchy: mean errors dominate variance/covariance errors
+        assert!(r0.mean_error_cash_equivalent_loss_bps > r0.second_moment_cash_equivalent_loss_bps);
+        assert!(r0.mean_to_covariance_importance_ratio > 3.0);
+        assert!(r0.net_certainty_equivalent_return_bps > 0.0);
+
+        // Higher mean estimation error reduces net certainty-equivalent return
+        let mut hi_m = base;
+        hi_m[0] += 0.010;
+        let r_hi = evaluate_chopra_ziemba_mean_variance_estimation_sensitivity(&mk(hi_m));
+        assert!(r_hi.net_certainty_equivalent_return_bps < r0.net_certainty_equivalent_return_bps);
+
+        let d_cfg = ChopraZiembaEstimationSensitivitySpec {
+            mean_return_error_sigma: Dual::<5>::variable(base[0], 0),
+            variance_error_sigma: Dual::<5>::variable(base[1], 1),
+            covariance_error_sigma: Dual::<5>::variable(base[2], 2),
+            investor_risk_aversion_gamma: Dual::<5>::variable(base[3], 3),
+            oracle_portfolio_sharpe_ratio: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_chopra_ziemba_mean_variance_estimation_sensitivity(&d_cfg)
+            .net_certainty_equivalent_return_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_chopra_ziemba_mean_variance_estimation_sensitivity(&mk(vp))
+                .net_certainty_equivalent_return_bps;
+            let fm = evaluate_chopra_ziemba_mean_variance_estimation_sensitivity(&mk(vm))
+                .net_certainty_equivalent_return_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -4102,3 +4102,116 @@ mod carr_wu_near_term_implied_vol_tests {
         }
     }
 }
+
+/// Configuration for the Alòs, León & Vives (2007, *Finance and Stochastics* 11(4), 571-589)
+/// Malliavin-calculus short-time implied volatility skew for rough/fractional & jump SV models.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlosLeonVivesShortTimeSkewSpec<S> {
+    /// Spot instantaneous volatility $\sigma_0 > 0$ (e.g. 0.20).
+    pub spot_instantaneous_volatility: S,
+    /// Malliavin derivative / vol-of-vol coefficient $\nu_0 \rho$ (e.g. -0.58).
+    pub malliavin_vol_of_vol_rho_nu: S,
+    /// Hurst regularity exponent $H \in (0.05, 0.95)$ (e.g. 0.14 for rough volatility).
+    pub hurst_regularity_exponent: S,
+    /// Compensated Lévy jump-skew intensity contribution $\mathcal{J}_{\text{jump}}$ (e.g. -0.18).
+    pub levy_jump_skew_contribution: S,
+    /// Short time to maturity $\tau = T - t > 0$ (in years, e.g. 0.04).
+    pub short_maturity_tau: S,
+}
+
+/// Output report for [`evaluate_alos_leon_vives_short_time_malliavin_skew`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlosLeonVivesShortTimeSkewReport<S> {
+    /// Diffusive Malliavin ATM skew component $\propto \tau^{H - 1/2}$.
+    pub malliavin_diffusive_atm_skew: S,
+    /// Jump-diffusion short-time ATM skew component $\propto 1/\sqrt{\tau}$ (regulated).
+    pub jump_diffusion_atm_skew: S,
+    /// Total Alòs-León-Vives short-time ATM implied volatility skew $\partial_k I(\tau, k)|_{k=0}$.
+    pub total_short_time_atm_skew: S,
+    /// Short-time OTM 5%-put implied volatility $I(\tau, k = -0.05)$.
+    pub short_time_otm_put_implied_vol: S,
+}
+
+/// Evaluates the Alòs, León & Vives (2007) Malliavin short-time implied volatility skew formula.
+#[inline]
+pub fn evaluate_alos_leon_vives_short_time_malliavin_skew<S: Real>(
+    cfg: &AlosLeonVivesShortTimeSkewSpec<S>,
+) -> AlosLeonVivesShortTimeSkewReport<S> {
+    let sig0 = cfg.spot_instantaneous_volatility.max_val(S::from_f64(0.02));
+    let rho_nu = cfg.malliavin_vol_of_vol_rho_nu;
+    let h_exp = cfg
+        .hurst_regularity_exponent
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let j_skew = cfg.levy_jump_skew_contribution;
+    let tau = cfg.short_maturity_tau.max_val(S::from_f64(1e-3));
+
+    // Alòs, León & Vives (2007, Theorem 4.2 & 5.2):
+    // Diffusive Malliavin skew scales as tau^{H - 0.5} / sigma_0
+    let diff_skew = S::from_f64(0.5) * (rho_nu / sig0) * tau.pow(h_exp - S::from_f64(0.5));
+    // Jump contribution to short-time ATM skew
+    let jump_skew = j_skew / (sig0 * (tau + S::from_f64(0.02)).sqrt());
+    let total_skew = diff_skew + jump_skew;
+    let k_put = S::from_f64(-0.05);
+    let put_iv = sig0 + total_skew * k_put;
+
+    AlosLeonVivesShortTimeSkewReport {
+        malliavin_diffusive_atm_skew: diff_skew,
+        jump_diffusion_atm_skew: jump_skew,
+        total_short_time_atm_skew: total_skew,
+        short_time_otm_put_implied_vol: put_iv,
+    }
+}
+
+#[cfg(test)]
+mod alos_leon_vives_short_time_skew_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn alos_leon_vives_short_time_skew_invariants_and_ad() {
+        let base = [0.20_f64, -0.58, 0.14, -0.18, 0.04];
+        let mk = |v: [f64; 5]| AlosLeonVivesShortTimeSkewSpec {
+            spot_instantaneous_volatility: v[0],
+            malliavin_vol_of_vol_rho_nu: v[1],
+            hurst_regularity_exponent: v[2],
+            levy_jump_skew_contribution: v[3],
+            short_maturity_tau: v[4],
+        };
+        let r0 = evaluate_alos_leon_vives_short_time_malliavin_skew(&mk(base));
+        assert!(r0.malliavin_diffusive_atm_skew < 0.0);
+        assert!(r0.total_short_time_atm_skew < 0.0);
+        assert!(r0.short_time_otm_put_implied_vol > base[0]);
+
+        // For rough Hurst exponent H < 0.5, shorter maturity tau explodes the negative ATM skew
+        let mut shorter_tau = base;
+        shorter_tau[4] = 0.015;
+        let r_short = evaluate_alos_leon_vives_short_time_malliavin_skew(&mk(shorter_tau));
+        assert!(r_short.malliavin_diffusive_atm_skew < r0.malliavin_diffusive_atm_skew);
+        assert!(r_short.short_time_otm_put_implied_vol > r0.short_time_otm_put_implied_vol);
+
+        let d_cfg = AlosLeonVivesShortTimeSkewSpec {
+            spot_instantaneous_volatility: Dual::<5>::variable(base[0], 0),
+            malliavin_vol_of_vol_rho_nu: Dual::<5>::variable(base[1], 1),
+            hurst_regularity_exponent: Dual::<5>::variable(base[2], 2),
+            levy_jump_skew_contribution: Dual::<5>::variable(base[3], 3),
+            short_maturity_tau: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_alos_leon_vives_short_time_malliavin_skew(&d_cfg)
+            .short_time_otm_put_implied_vol;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_alos_leon_vives_short_time_malliavin_skew(&mk(vp))
+                .short_time_otm_put_implied_vol;
+            let fm = evaluate_alos_leon_vives_short_time_malliavin_skew(&mk(vm))
+                .short_time_otm_put_implied_vol;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-4);
+        }
+    }
+}

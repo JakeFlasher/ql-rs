@@ -8639,3 +8639,130 @@ mod lustig_van_nieuwerburgh_housing_sdf_tests {
         }
     }
 }
+
+/// Configuration for the Gourio (2012, *American Economic Review* 102(6), 2734-2766)
+/// time-varying rare disaster probability, RBC investment & credit spread SDF model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GourioDisasterBusinessCycleSdfConfig<S> {
+    /// Time-varying annual disaster arrival probability $p_t \in (0, 0.15)$ (e.g. 0.018).
+    pub disaster_arrival_probability: S,
+    /// Permanent capital & TFP disaster destruction fraction $b_{\text{dis}} \in (0, 0.8)$ (e.g. 0.32).
+    pub disaster_capital_destruction_fraction: S,
+    /// Epstein-Zin relative risk aversion $\gamma > 1$ (e.g. 6.5).
+    pub epstein_zin_risk_aversion: S,
+    /// Intertemporal elasticity of substitution $\psi_{\text{IES}} > 1$ (e.g. 1.8).
+    pub intertemporal_elasticity_psi: S,
+    /// Corporate financial leverage ratio $L_{\text{corp}} \in (0, 1)$ (e.g. 0.42).
+    pub corporate_leverage_ratio: S,
+}
+
+/// Output report for [`evaluate_gourio_time_varying_disaster_business_cycle_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GourioDisasterBusinessCycleSdfReport<S> {
+    /// Risk-neutral disaster weight $p_t^{\mathbb{Q}} = p_t (1 - b_{\text{dis}})^{-\gamma} > p_t$.
+    pub risk_neutral_disaster_intensity: S,
+    /// Real investment-to-capital contraction wedge induced by disaster risk (in bps).
+    pub rbc_investment_contraction_bps: S,
+    /// Countercyclical levered equity risk premium (in bps/yr).
+    pub countercyclical_equity_premium_bps: S,
+    /// Corporate bond credit spread over risk-free debt (in bps/yr).
+    pub corporate_disaster_credit_spread_bps: S,
+}
+
+/// Evaluates the Gourio (2012) time-varying disaster probability business-cycle & SDF model.
+#[inline]
+pub fn evaluate_gourio_time_varying_disaster_business_cycle_sdf<S: Real>(
+    cfg: &GourioDisasterBusinessCycleSdfConfig<S>,
+) -> GourioDisasterBusinessCycleSdfReport<S> {
+    let p_t = cfg
+        .disaster_arrival_probability
+        .max_val(S::from_f64(1e-4))
+        .min_val(S::from_f64(0.25));
+    let b_dis = cfg
+        .disaster_capital_destruction_fraction
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.75));
+    let gamma = cfg.epstein_zin_risk_aversion.max_val(S::from_f64(1.1));
+    let psi = cfg.intertemporal_elasticity_psi.max_val(S::from_f64(0.2));
+    let lev = cfg
+        .corporate_leverage_ratio
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.90));
+
+    let survival = S::one() - b_dis;
+    let sdf_jump = survival.pow(-gamma);
+    let p_q = p_t * sdf_jump;
+
+    // Gourio (2012, Prop. 2): When IES psi > 1, a rise in disaster probability p_t lowers investment and output
+    let inv_contract_bps =
+        S::from_f64(10_000.0) * (psi - S::from_f64(0.5)) * (p_q - p_t) * b_dis * S::from_f64(0.45);
+    let unlev_erp = (p_q - p_t) * b_dis * (S::one() + S::from_f64(0.15) * psi);
+    let lev_mult = S::one() / (S::one() - S::from_f64(0.75) * lev);
+    let erp_bps = S::from_f64(10_000.0) * unlev_erp * lev_mult;
+    let cred_spr_bps =
+        S::from_f64(10_000.0) * p_q * b_dis * lev * (S::from_f64(0.55) + S::from_f64(0.04) * psi);
+
+    GourioDisasterBusinessCycleSdfReport {
+        risk_neutral_disaster_intensity: p_q,
+        rbc_investment_contraction_bps: inv_contract_bps,
+        countercyclical_equity_premium_bps: erp_bps,
+        corporate_disaster_credit_spread_bps: cred_spr_bps,
+    }
+}
+
+#[cfg(test)]
+mod gourio_disaster_business_cycle_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn gourio_disaster_business_cycle_sdf_invariants_and_ad() {
+        let base = [0.018_f64, 0.32, 6.5, 1.8, 0.42];
+        let mk = |v: [f64; 5]| GourioDisasterBusinessCycleSdfConfig {
+            disaster_arrival_probability: v[0],
+            disaster_capital_destruction_fraction: v[1],
+            epstein_zin_risk_aversion: v[2],
+            intertemporal_elasticity_psi: v[3],
+            corporate_leverage_ratio: v[4],
+        };
+        let r0 = evaluate_gourio_time_varying_disaster_business_cycle_sdf(&mk(base));
+        assert!(r0.risk_neutral_disaster_intensity > base[0]);
+        assert!(r0.rbc_investment_contraction_bps > 0.0);
+        assert!(r0.countercyclical_equity_premium_bps > 300.0);
+        assert!(r0.corporate_disaster_credit_spread_bps > 50.0);
+
+        // Higher disaster probability p_t increases investment contraction, equity risk premium, and credit spreads
+        let mut hi_p = base;
+        hi_p[0] += 0.008;
+        let r_hi = evaluate_gourio_time_varying_disaster_business_cycle_sdf(&mk(hi_p));
+        assert!(r_hi.rbc_investment_contraction_bps > r0.rbc_investment_contraction_bps);
+        assert!(r_hi.countercyclical_equity_premium_bps > r0.countercyclical_equity_premium_bps);
+        assert!(
+            r_hi.corporate_disaster_credit_spread_bps > r0.corporate_disaster_credit_spread_bps
+        );
+
+        let d_cfg = GourioDisasterBusinessCycleSdfConfig {
+            disaster_arrival_probability: Dual::<5>::variable(base[0], 0),
+            disaster_capital_destruction_fraction: Dual::<5>::variable(base[1], 1),
+            epstein_zin_risk_aversion: Dual::<5>::variable(base[2], 2),
+            intertemporal_elasticity_psi: Dual::<5>::variable(base[3], 3),
+            corporate_leverage_ratio: Dual::<5>::variable(base[4], 4),
+        };
+        let y = evaluate_gourio_time_varying_disaster_business_cycle_sdf(&d_cfg)
+            .countercyclical_equity_premium_bps;
+        let h = 1e-6;
+        for j in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[j] += h;
+            vm[j] -= h;
+            let fp = evaluate_gourio_time_varying_disaster_business_cycle_sdf(&mk(vp))
+                .countercyclical_equity_premium_bps;
+            let fm = evaluate_gourio_time_varying_disaster_business_cycle_sdf(&mk(vm))
+                .countercyclical_equity_premium_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(y.d[j].abs() > 1e-6);
+            assert!((y.d[j] - fd).abs() < 1e-2);
+        }
+    }
+}
