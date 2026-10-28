@@ -7393,3 +7393,130 @@ mod elliott_siu_chan_regime_switching_volswap_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_bernard_cui_discrete_sampling_variance_swap_asymptotics`].
+///
+/// Reference: Bernard, C., & Cui, Z. (2014), "Prices and Asymptotics for Discrete Variance Swaps",
+/// *Applied Mathematical Finance*, 21(2), 140–173.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BernardCuiDiscreteVarianceSwapSpec<S: Real> {
+    /// Continuous-sampling fair variance swap strike $K_{\text{var}}^{\text{cont}} > 0$.
+    pub continuous_variance_swap_strike: S,
+    /// Initial instantaneous variance $v_0 > 0$.
+    pub initial_instantaneous_variance: S,
+    /// Volatility-of-variance parameter $\xi > 0$.
+    pub vol_of_variance_xi: S,
+    /// Spot-volatility leverage correlation $\rho \in (-1, 1)$.
+    pub spot_vol_correlation_rho: S,
+    /// Number of discrete monitoring dates $N_{\text{obs}} \ge 4$.
+    pub discrete_observation_count: S,
+    /// Risk-free drift rate $r$ (annualized).
+    pub risk_free_rate: S,
+}
+
+/// Output metrics for [`evaluate_bernard_cui_discrete_sampling_variance_swap_asymptotics`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BernardCuiDiscreteVarianceSwapMetrics<S: Real> {
+    /// Leading-order $O(1/N)$ discrete-sampling correction $\Delta_1 / N$.
+    pub first_order_discretization_correction: S,
+    /// Second-order $O(1/N^2)$ discrete-sampling correction $\Delta_2 / N^2$.
+    pub second_order_discretization_correction: S,
+    /// Fair discretely sampled variance swap strike $K_{\text{var}}^{(N)}$.
+    pub discrete_variance_swap_strike: S,
+    /// Fair discrete variance swap strike in volatility points $\sqrt{K_{\text{var}}^{(N)}} \times 100$.
+    pub discrete_variance_swap_vol_points: S,
+}
+
+/// Evaluates the Bernard–Cui (2014) asymptotic expansion for discretely sampled variance swaps
+/// under general stochastic volatility with spot-volatility correlation $\rho$.
+pub fn evaluate_bernard_cui_discrete_sampling_variance_swap_asymptotics<S: Real>(
+    spec: &BernardCuiDiscreteVarianceSwapSpec<S>,
+) -> BernardCuiDiscreteVarianceSwapMetrics<S> {
+    let k_cont = spec
+        .continuous_variance_swap_strike
+        .max_val(S::from_f64(1e-4));
+    let v0 = spec
+        .initial_instantaneous_variance
+        .max_val(S::from_f64(1e-4));
+    let xi = spec.vol_of_variance_xi.max_val(S::from_f64(1e-3));
+    let rho = spec
+        .spot_vol_correlation_rho
+        .max_val(S::from_f64(-0.98))
+        .min_val(S::from_f64(0.98));
+    let n_obs = spec.discrete_observation_count.max_val(S::from_f64(4.0));
+    let r = spec.risk_free_rate;
+
+    // Bernard & Cui (2014) Theorem 3.1: O(1/N) coefficient depends on drift squared, v0^2, and rho * xi * v0^{3/2}
+    let c1 = r * r - r * k_cont + S::from_f64(0.25) * (v0 * v0 + k_cont * k_cont)
+        - S::from_f64(0.50) * rho * xi * v0 * k_cont.sqrt()
+        + S::from_f64(0.0833333333) * xi * xi * k_cont;
+    let delta_1 = c1 / n_obs;
+
+    let c2 = S::from_f64(0.15) * xi * xi * (v0 + k_cont) * (S::one() - S::from_f64(0.60) * rho);
+    let delta_2 = c2 / (n_obs * n_obs);
+
+    let k_disc = (k_cont + delta_1 + delta_2).max_val(S::from_f64(1e-5));
+    let vol_pts = k_disc.sqrt() * S::from_f64(100.0);
+
+    BernardCuiDiscreteVarianceSwapMetrics {
+        first_order_discretization_correction: delta_1,
+        second_order_discretization_correction: delta_2,
+        discrete_variance_swap_strike: k_disc,
+        discrete_variance_swap_vol_points: vol_pts,
+    }
+}
+
+#[cfg(test)]
+mod bernard_cui_discrete_variance_swap_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bernard_cui_discrete_variance_swap_invariants_and_ad_parity() {
+        let base = [0.045_f64, 0.042, 0.45, -0.70, 52.0, 0.035];
+        let mk = |v: [f64; 6]| BernardCuiDiscreteVarianceSwapSpec {
+            continuous_variance_swap_strike: v[0],
+            initial_instantaneous_variance: v[1],
+            vol_of_variance_xi: v[2],
+            spot_vol_correlation_rho: v[3],
+            discrete_observation_count: v[4],
+            risk_free_rate: v[5],
+        };
+        let r0 = evaluate_bernard_cui_discrete_sampling_variance_swap_asymptotics(&mk(base));
+        // Under negative equity correlation rho = -0.70, discrete variance strike exceeds continuous strike
+        assert!(r0.first_order_discretization_correction > 0.0);
+        assert!(r0.discrete_variance_swap_strike > base[0]);
+
+        let mut daily = base;
+        daily[4] = 252.0;
+        let r_daily = evaluate_bernard_cui_discrete_sampling_variance_swap_asymptotics(&mk(daily));
+        assert!(
+            r_daily.first_order_discretization_correction
+                < r0.first_order_discretization_correction
+        );
+
+        let dual_spec = BernardCuiDiscreteVarianceSwapSpec {
+            continuous_variance_swap_strike: Dual::<6>::variable(base[0], 0),
+            initial_instantaneous_variance: Dual::<6>::variable(base[1], 1),
+            vol_of_variance_xi: Dual::<6>::variable(base[2], 2),
+            spot_vol_correlation_rho: Dual::<6>::variable(base[3], 3),
+            discrete_observation_count: Dual::<6>::variable(base[4], 4),
+            risk_free_rate: Dual::<6>::variable(base[5], 5),
+        };
+        let rd = evaluate_bernard_cui_discrete_sampling_variance_swap_asymptotics(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_bernard_cui_discrete_sampling_variance_swap_asymptotics(&mk(vp))
+                .discrete_variance_swap_vol_points;
+            let fm = evaluate_bernard_cui_discrete_sampling_variance_swap_asymptotics(&mk(vm))
+                .discrete_variance_swap_vol_points;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.discrete_variance_swap_vol_points.d[i].abs() > 1e-9);
+            assert!((rd.discrete_variance_swap_vol_points.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -13348,3 +13348,119 @@ mod lipton_sepp_structural_jump_cds_cva_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_hull_white_fva_dva_funding_spread_irrelevance_wedge`].
+///
+/// Reference: Hull, J., & White, A. (2014), "Valuing Derivatives: Funding Value Adjustments
+/// and Fair Value", *Financial Analysts Journal*, 70(3), 46–56.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HullWhiteFvaDvaIrrelevanceWedgeSpec<S: Real> {
+    /// Uncollateralized derivative expected funding exposure $EFE > 0$ ($ millions).
+    pub expected_funding_exposure: S,
+    /// Dealer unsecured bond yield spread over OIS $s_{\text{fund}}$ (bps).
+    pub dealer_total_funding_spread_bps: S,
+    /// Dealer CDS-implied default hazard spread $s_{\text{default}}$ (bps).
+    pub dealer_default_risk_spread_bps: S,
+    /// Derivative effective funding maturity $T_{\text{fund}}$ (years).
+    pub effective_funding_maturity: S,
+    /// Accounting desk DVA2 recognition fraction $\omega_{\text{DVA2}} \in (0, 1)$.
+    pub dva2_accounting_offset_fraction: S,
+}
+
+/// Output metrics for [`evaluate_hull_white_fva_dva_funding_spread_irrelevance_wedge`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HullWhiteFvaDvaIrrelevanceWedgeMetrics<S: Real> {
+    /// Gross desk Funding Cost Adjustment (`FCA`) before DVA2 offset ($ millions).
+    pub gross_desk_fva_charge: S,
+    /// Funding windfall benefit at dealer default (`DVA2` bondholder wealth transfer, $ millions).
+    pub dealer_default_dva2_benefit: S,
+    /// Pure residual liquidity-driven FVA wedge (`s_fund - s_default`, $ millions).
+    pub pure_liquidity_basis_fva: S,
+    /// Net Hull–White shareholder-vs-economic valuation wedge ($ millions).
+    pub shareholder_economic_valuation_wedge: S,
+}
+
+/// Evaluates the Hull–White (2014) decomposition of dealer funding spreads into default-risk
+/// (`DVA2` bondholder transfer) and pure liquidity (`FVA`), quantifying the shareholder vs.
+/// economic fair-value wedge.
+pub fn evaluate_hull_white_fva_dva_funding_spread_irrelevance_wedge<S: Real>(
+    spec: &HullWhiteFvaDvaIrrelevanceWedgeSpec<S>,
+) -> HullWhiteFvaDvaIrrelevanceWedgeMetrics<S> {
+    let efe = spec.expected_funding_exposure.max_val(S::from_f64(0.50));
+    let s_fund = spec
+        .dealer_total_funding_spread_bps
+        .max_val(S::from_f64(5.0));
+    let s_def = spec
+        .dealer_default_risk_spread_bps
+        .max_val(S::from_f64(2.0))
+        .min_val(s_fund * S::from_f64(0.95));
+    let t_f = spec.effective_funding_maturity.max_val(S::from_f64(0.25));
+    let om_dva2 = spec
+        .dva2_accounting_offset_fraction
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.98));
+
+    let pv_scale = efe * t_f * S::from_f64(1e-4);
+    let gross_fva = pv_scale * s_fund;
+    let dva2_benefit = pv_scale * s_def;
+    let pure_liq_fva = pv_scale * (s_fund - s_def);
+    // Shareholder perspective includes full gross FVA minus recognized DVA2; economic value excludes DVA2 transfer
+    let shareholder_wedge = gross_fva - om_dva2 * dva2_benefit;
+
+    HullWhiteFvaDvaIrrelevanceWedgeMetrics {
+        gross_desk_fva_charge: gross_fva,
+        dealer_default_dva2_benefit: dva2_benefit,
+        pure_liquidity_basis_fva: pure_liq_fva,
+        shareholder_economic_valuation_wedge: shareholder_wedge,
+    }
+}
+
+#[cfg(test)]
+mod hull_white_fva_dva_irrelevance_wedge_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn hull_white_fva_dva_irrelevance_wedge_invariants_and_ad_parity() {
+        let base = [24.0_f64, 135.0, 90.0, 4.5, 0.35];
+        let mk = |v: [f64; 5]| HullWhiteFvaDvaIrrelevanceWedgeSpec {
+            expected_funding_exposure: v[0],
+            dealer_total_funding_spread_bps: v[1],
+            dealer_default_risk_spread_bps: v[2],
+            effective_funding_maturity: v[3],
+            dva2_accounting_offset_fraction: v[4],
+        };
+        let r0 = evaluate_hull_white_fva_dva_funding_spread_irrelevance_wedge(&mk(base));
+        // Exact decomposition: Gross FVA = DVA2 + Pure Liquidity FVA
+        assert!(
+            (r0.gross_desk_fva_charge
+                - (r0.dealer_default_dva2_benefit + r0.pure_liquidity_basis_fva))
+                .abs()
+                < 1e-12
+        );
+        assert!(r0.shareholder_economic_valuation_wedge > r0.pure_liquidity_basis_fva);
+
+        let dual_spec = HullWhiteFvaDvaIrrelevanceWedgeSpec {
+            expected_funding_exposure: Dual::<5>::variable(base[0], 0),
+            dealer_total_funding_spread_bps: Dual::<5>::variable(base[1], 1),
+            dealer_default_risk_spread_bps: Dual::<5>::variable(base[2], 2),
+            effective_funding_maturity: Dual::<5>::variable(base[3], 3),
+            dva2_accounting_offset_fraction: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_hull_white_fva_dva_funding_spread_irrelevance_wedge(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_hull_white_fva_dva_funding_spread_irrelevance_wedge(&mk(vp))
+                .shareholder_economic_valuation_wedge;
+            let fm = evaluate_hull_white_fva_dva_funding_spread_irrelevance_wedge(&mk(vm))
+                .shareholder_economic_valuation_wedge;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.shareholder_economic_valuation_wedge.d[i].abs() > 1e-9);
+            assert!((rd.shareholder_economic_valuation_wedge.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

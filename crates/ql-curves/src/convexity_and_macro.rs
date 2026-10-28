@@ -6975,3 +6975,117 @@ mod fleming_remolona_macro_announcement_yield_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_balduzzi_bertola_foresi_target_change_term_structure`].
+///
+/// Reference: Balduzzi, P., Bertola, G., & Foresi, S. (1997), "A Model of Target Changes
+/// and the Term Structure of Interest Rates", *Journal of Monetary Economics*, 39(2), 223–249.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BalduzziBertolaForesiTargetTermStructureSpec<S: Real> {
+    /// Current central bank overnight target rate $r_t^*$ (bps).
+    pub current_target_rate_bps: S,
+    /// Perceived target-change arrival hazard $\nu_{\text{target}} > 0$ (per year).
+    pub target_change_arrival_hazard: S,
+    /// Expected next discrete target step size $\Delta r^* > 0$ (bps).
+    pub expected_target_step_bps: S,
+    /// Persistence of market expectations errors on future policy moves $\rho_{\text{err}} \in (0, 1)$.
+    pub expectations_error_persistence: S,
+    /// Short-term yield maturity $\tau$ (years).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_balduzzi_bertola_foresi_target_change_term_structure`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BalduzziBertolaForesiTargetTermStructureMetrics<S: Real> {
+    /// Equilibrium yield $y_t(\tau)$ incorporating discrete target jump expectations (bps).
+    pub equilibrium_maturity_yield_bps: S,
+    /// Yield-minus-target spread $y_t(\tau) - r_t^*$ (bps).
+    pub yield_minus_target_spread_bps: S,
+    /// Biased expectations-hypothesis regression slope $\beta_{\text{EH}}(\tau) < 1$.
+    pub expectations_hypothesis_slope_beta: S,
+    /// Target-step anticipation variance contribution to yield volatility.
+    pub target_anticipation_yield_vol_bps: S,
+}
+
+/// Evaluates the Balduzzi–Bertola–Foresi (1997) infrequent discrete target-change term structure
+/// model explaining biased short-end expectations hypothesis regressions.
+pub fn evaluate_balduzzi_bertola_foresi_target_change_term_structure<S: Real>(
+    spec: &BalduzziBertolaForesiTargetTermStructureSpec<S>,
+) -> BalduzziBertolaForesiTargetTermStructureMetrics<S> {
+    let r_star = spec.current_target_rate_bps;
+    let nu = spec.target_change_arrival_hazard.max_val(S::from_f64(0.10));
+    let step = spec.expected_target_step_bps;
+    let rho_e = spec
+        .expectations_error_persistence
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let tau = spec.maturity_years.max_val(S::from_f64(0.08));
+
+    let eff_lambda = nu * (S::one() - S::from_f64(0.45) * rho_e);
+    let weight_jump = S::one() - (S::one() - (-eff_lambda * tau).exp()) / (eff_lambda * tau);
+    let spread_bps = step * weight_jump * (S::one() + S::from_f64(0.30) * rho_e);
+    let y_tau = r_star + spread_bps;
+
+    // Persistent expectations errors on discrete target timing bias the EH slope downward from 1.0
+    let eh_beta = S::one()
+        - rho_e / (S::one() + nu * tau) * (S::from_f64(0.65) + S::from_f64(0.25) * weight_jump);
+    let yield_vol = (step * step + S::from_f64(25.0)).sqrt()
+        * weight_jump
+        * (nu * tau / (S::one() + nu * tau)).sqrt();
+
+    BalduzziBertolaForesiTargetTermStructureMetrics {
+        equilibrium_maturity_yield_bps: y_tau,
+        yield_minus_target_spread_bps: spread_bps,
+        expectations_hypothesis_slope_beta: eh_beta,
+        target_anticipation_yield_vol_bps: yield_vol,
+    }
+}
+
+#[cfg(test)]
+mod balduzzi_bertola_foresi_target_term_structure_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn balduzzi_bertola_foresi_target_term_structure_invariants_and_ad_parity() {
+        let base = [425.0_f64, 2.40, 25.0, 0.58, 0.50];
+        let mk = |v: [f64; 5]| BalduzziBertolaForesiTargetTermStructureSpec {
+            current_target_rate_bps: v[0],
+            target_change_arrival_hazard: v[1],
+            expected_target_step_bps: v[2],
+            expectations_error_persistence: v[3],
+            maturity_years: v[4],
+        };
+        let r0 = evaluate_balduzzi_bertola_foresi_target_change_term_structure(&mk(base));
+        assert!(r0.yield_minus_target_spread_bps > 0.0);
+        assert!(r0.expectations_hypothesis_slope_beta < 1.0);
+
+        let mut hi_err = base;
+        hi_err[3] = 0.82;
+        let r_err = evaluate_balduzzi_bertola_foresi_target_change_term_structure(&mk(hi_err));
+        assert!(r_err.expectations_hypothesis_slope_beta < r0.expectations_hypothesis_slope_beta);
+
+        let dual_spec = BalduzziBertolaForesiTargetTermStructureSpec {
+            current_target_rate_bps: Dual::<5>::variable(base[0], 0),
+            target_change_arrival_hazard: Dual::<5>::variable(base[1], 1),
+            expected_target_step_bps: Dual::<5>::variable(base[2], 2),
+            expectations_error_persistence: Dual::<5>::variable(base[3], 3),
+            maturity_years: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_balduzzi_bertola_foresi_target_change_term_structure(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_balduzzi_bertola_foresi_target_change_term_structure(&mk(vp))
+                .equilibrium_maturity_yield_bps;
+            let fm = evaluate_balduzzi_bertola_foresi_target_change_term_structure(&mk(vm))
+                .equilibrium_maturity_yield_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.equilibrium_maturity_yield_bps.d[i].abs() > 1e-9);
+            assert!((rd.equilibrium_maturity_yield_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

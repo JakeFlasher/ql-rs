@@ -11111,3 +11111,110 @@ mod keim_madhavan_upstairs_block_leakage_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_jones_kaul_lipson_trade_frequency_versus_size_volatility`].
+///
+/// Reference: Jones, C. M., Kaul, G., & Lipson, M. L. (1994), "Transactions, Volume,
+/// and Volatility", *Review of Financial Studies*, 7(4), 631–651.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JonesKaulLipsonTradeFrequencyVolSpec<S: Real> {
+    /// Daily number of transactions $N_{\text{trades}}$ (in thousands).
+    pub daily_transaction_count_k: S,
+    /// Average trade size $\bar{q}$ (in hundreds of shares).
+    pub average_trade_size_hundreds: S,
+    /// Unconditional baseline return volatility $\sigma_0 > 0$ (bps/day).
+    pub baseline_return_volatility_bps: S,
+    /// Information content per transaction arrival $\alpha_N > 0$.
+    pub transaction_frequency_sensitivity: S,
+    /// Residual trade-size sensitivity when controlling for $N_{\text{trades}}$, $\alpha_q \ll \alpha_N$.
+    pub conditional_trade_size_sensitivity: S,
+}
+
+/// Output metrics for [`evaluate_jones_kaul_lipson_trade_frequency_versus_size_volatility`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JonesKaulLipsonTradeFrequencyVolMetrics<S: Real> {
+    /// Total daily return volatility $\sigma_{\text{total}}$ (bps/day).
+    pub total_daily_volatility_bps: S,
+    /// Volatility component explained by transaction frequency $N_{\text{trades}}$ (bps/day).
+    pub transaction_frequency_volatility_bps: S,
+    /// Share of volume-volatility relation explained by trade count $N_{\text{trades}}$ vs size $\bar{q}$.
+    pub frequency_explanatory_share: S,
+    /// Implied per-trade information price impact (bps).
+    pub per_trade_information_impact_bps: S,
+}
+
+/// Evaluates the Jones–Kaul–Lipson (1994) decomposition of the volume–volatility relationship
+/// showing that transaction frequency $N_{\text{trades}}$ dominates average trade size $\bar{q}$.
+pub fn evaluate_jones_kaul_lipson_trade_frequency_versus_size_volatility<S: Real>(
+    spec: &JonesKaulLipsonTradeFrequencyVolSpec<S>,
+) -> JonesKaulLipsonTradeFrequencyVolMetrics<S> {
+    let n_tr = spec.daily_transaction_count_k.max_val(S::from_f64(0.20));
+    let q_avg = spec.average_trade_size_hundreds.max_val(S::from_f64(0.50));
+    let sig0 = spec
+        .baseline_return_volatility_bps
+        .max_val(S::from_f64(10.0));
+    let a_n = spec
+        .transaction_frequency_sensitivity
+        .max_val(S::from_f64(1.0));
+    let a_q = spec
+        .conditional_trade_size_sensitivity
+        .max_val(S::from_f64(0.05));
+
+    let freq_comp = a_n * n_tr.sqrt() * (S::one() + S::from_f64(0.08) * q_avg.ln());
+    let size_comp = a_q * q_avg.sqrt();
+    let total_vol = sig0 + freq_comp + size_comp;
+    let freq_share = freq_comp / (freq_comp + size_comp);
+    let per_trade_impact = total_vol / ((S::from_f64(1000.0) * n_tr).sqrt());
+
+    JonesKaulLipsonTradeFrequencyVolMetrics {
+        total_daily_volatility_bps: total_vol,
+        transaction_frequency_volatility_bps: freq_comp,
+        frequency_explanatory_share: freq_share,
+        per_trade_information_impact_bps: per_trade_impact,
+    }
+}
+
+#[cfg(test)]
+mod jones_kaul_lipson_trade_frequency_vol_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn jones_kaul_lipson_trade_frequency_vol_invariants_and_ad_parity() {
+        let base = [4.2_f64, 5.5, 45.0, 38.0, 2.4];
+        let mk = |v: [f64; 5]| JonesKaulLipsonTradeFrequencyVolSpec {
+            daily_transaction_count_k: v[0],
+            average_trade_size_hundreds: v[1],
+            baseline_return_volatility_bps: v[2],
+            transaction_frequency_sensitivity: v[3],
+            conditional_trade_size_sensitivity: v[4],
+        };
+        let r0 = evaluate_jones_kaul_lipson_trade_frequency_versus_size_volatility(&mk(base));
+        // JKL (1994) central finding: transaction frequency accounts for the vast majority (> 85%) of volume-driven volatility
+        assert!(r0.frequency_explanatory_share > 0.85);
+        assert!(r0.total_daily_volatility_bps > base[2]);
+
+        let dual_spec = JonesKaulLipsonTradeFrequencyVolSpec {
+            daily_transaction_count_k: Dual::<5>::variable(base[0], 0),
+            average_trade_size_hundreds: Dual::<5>::variable(base[1], 1),
+            baseline_return_volatility_bps: Dual::<5>::variable(base[2], 2),
+            transaction_frequency_sensitivity: Dual::<5>::variable(base[3], 3),
+            conditional_trade_size_sensitivity: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_jones_kaul_lipson_trade_frequency_versus_size_volatility(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_jones_kaul_lipson_trade_frequency_versus_size_volatility(&mk(vp))
+                .total_daily_volatility_bps;
+            let fm = evaluate_jones_kaul_lipson_trade_frequency_versus_size_volatility(&mk(vm))
+                .total_daily_volatility_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.total_daily_volatility_bps.d[i].abs() > 1e-9);
+            assert!((rd.total_daily_volatility_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

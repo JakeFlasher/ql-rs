@@ -3579,6 +3579,7 @@ pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
         benchmark_bartolini_bertola_prati_day_to_day_monetary_policy_fed_funds_caplin_freeman_tracy_collateral_damage_regional_mbs_refinancing_mortensen_intensity_gamma_structural_cdo_tranche_castagna_mercurio_consistent_vanna_volga_fx_smile_picoult_calibrated_loan_equivalent_exposure_cva_wright_williams_welfare_effects_commodity_storage_taylor_peel_sarno_nonlinear_mean_reversion_real_exchange_rate_bacinello_millossovich_olivieri_pitacco_surrender_ratchet_cliquet_benzoni_collin_dufresne_goldstein_cointegrated_labor_income_portfolio_chordia_subrahmanyam_order_imbalance_autocorrelation_return_veraart_realized_multipower_variation_stochastic_volatility_backus_routledge_zin_exotic_preferences_ambiguity_sdf(scale),
         benchmark_fleming_remolona_macro_announcement_yield_curve_response_green_risk_shifting_convertible_warrant_debt_bai_wu_firm_fundamentals_anchored_cds_spread_elliott_siu_chan_regime_switching_heston_volatility_swap_cooper_mello_risky_swap_wealth_transfer_default_spread_routledge_seppi_spatt_equilibrium_spark_spread_storage_bekaert_hodrick_predictable_fx_forward_excess_return_figlewski_gao_adaptive_mesh_barrier_option_lehmann_modest_apt_factor_mimicking_portfolio_dufour_engle_waiting_time_duration_price_impact_lee_hannig_infinite_activity_levy_small_jump_test_weil_kreps_porteus_nonexpected_utility_risk_free_puzzle_sdf(scale),
         benchmark_ashcraft_mcandrews_skeie_precautionary_reserves_interbank_hendershott_van_order_contingent_claims_mortgage_refinancing_pykhtin_multi_factor_gaussian_copula_granularity_cdo_fouque_lorig_sircar_second_order_multiscale_vol_smile_lipton_sepp_structural_correlated_jump_cds_cva_working_supply_of_storage_negative_cost_carry_curve_dumas_spatially_separated_shipping_cost_real_fx_bauer_kling_russ_universal_variable_annuity_gmb_ratchet_wachter_exact_complete_market_mean_reverting_allocation_keim_madhavan_upstairs_block_information_leakage_impact_todorov_multipower_characteristic_jump_stochastic_vol_constantinides_internal_habit_persistence_equity_puzzle_sdf(scale),
+        benchmark_balduzzi_bertola_foresi_target_change_term_structure_vu_nonconvertible_bond_call_delay_wealth_transfer_qiu_yu_endogenous_dealer_depth_cds_liquidity_bernard_cui_discrete_sampling_variance_swap_asymptotics_hull_white_fva_dva_funding_spread_irrelevance_wedge_borovkova_geman_seasonal_forward_curve_commodity_spread_flood_rose_virtual_fundamentals_exchange_rate_regime_carr_protected_paris_corridor_barrier_extension_cherny_weighted_var_concave_distortion_capital_allocation_jones_kaul_lipson_trade_frequency_versus_size_volatility_zhang_multiscale_realized_volatility_efficient_estimator_labadie_stochastic_inflation_cash_in_advance_equity_premium_sdf(scale),
     ]
 }
 
@@ -27995,6 +27996,195 @@ pub fn benchmark_ashcraft_mcandrews_skeie_precautionary_reserves_interbank_hende
     run_comparison(
         "143_ashcraft_mcandrews_skeie_precautionary_reserves_interbank_hendershott_van_order_contingent_claims_mortgage_refinancing_pykhtin_multi_factor_gaussian_copula_granularity_cdo_fouque_lorig_sircar_second_order_multiscale_vol_smile_lipton_sepp_structural_correlated_jump_cds_cva_working_supply_of_storage_negative_cost_carry_curve_dumas_spatially_separated_shipping_cost_real_fx_bauer_kling_russ_universal_variable_annuity_gmb_ratchet_wachter_exact_complete_market_mean_reverting_allocation_keim_madhavan_upstairs_block_information_leakage_impact_todorov_multipower_characteristic_jump_stochastic_vol_constantinides_internal_habit_persistence_equity_puzzle_sdf",
         "AMS-Precautionary-Reserves / HVO-Contingent-Claims-Mortgage / Pykhtin-MultiFactor-CDO / FLS-SecondOrder-Multiscale-Smile / Lipton-Sepp-Structural-Jump-CVA / Working-Supply-Of-Storage / Dumas-Shipping-Cost-Real-FX / BKR-Universal-VA-GMB-Ratchet / Wachter-Mean-Reverting-Portfolio / Keim-Madhavan-Upstairs-Leakage / Todorov-Characteristic-Jump-SV / Constantinides-Internal-Habit-SDF AD",
+        cfg,
+        1e-5,
+        baseline,
+        sota,
+    )
+}
+
+/// Suite 144 workload evaluating all 12 domain models over generic `T: Real`.
+#[inline]
+pub fn suite144_workloads<T: Real>(x: [T; 4]) -> T {
+    let x0 = x[0];
+    let x1 = x[1];
+    let x2 = x[2];
+    let x3 = x[3];
+
+    let bbf = ql_curves::evaluate_balduzzi_bertola_foresi_target_change_term_structure(
+        &ql_curves::BalduzziBertolaForesiTargetTermStructureSpec {
+            current_target_rate_bps: T::from_f64(425.0) + T::from_f64(10.0) * x0,
+            target_change_arrival_hazard: T::from_f64(2.40) + T::from_f64(0.10) * x1,
+            expected_target_step_bps: T::from_f64(25.0) + T::from_f64(1.5) * x2,
+            expectations_error_persistence: T::from_f64(0.58) + T::from_f64(0.03) * x3,
+            maturity_years: T::from_f64(0.50),
+        },
+    );
+
+    let vu = ql_fixed_income::evaluate_vu_nonconvertible_bond_call_delay_wealth_transfer(
+        &ql_fixed_income::VuNonconvertibleBondCallDelaySpec {
+            straight_bond_value_pct: T::from_f64(108.5) + T::from_f64(1.0) * x0,
+            contractual_call_price_pct: T::from_f64(103.5) + T::from_f64(0.5) * x1,
+            refunding_transaction_cost_pct: T::from_f64(1.85) + T::from_f64(0.10) * x2,
+            covenant_relief_tax_gain_pct: T::from_f64(1.40) + T::from_f64(0.08) * x3,
+            interest_rate_volatility: T::from_f64(0.015),
+        },
+    );
+
+    let qy = ql_credit::evaluate_qiu_yu_endogenous_dealer_depth_cds_liquidity(
+        &ql_credit::QiuYuEndogenousCdsLiquiditySpec {
+            distinct_quoting_dealers: T::from_f64(6.5) + T::from_f64(0.4) * x0,
+            informed_hedger_share: T::from_f64(0.28) + T::from_f64(0.02) * x1,
+            fundamental_credit_spread_bps: T::from_f64(155.0) + T::from_f64(5.0) * x2,
+            dealer_entry_cost_bps: T::from_f64(18.0) + T::from_f64(1.0) * x3,
+            hedging_demand_volatility: T::from_f64(0.35),
+        },
+    );
+
+    let bc = ql_vol::evaluate_bernard_cui_discrete_sampling_variance_swap_asymptotics(
+        &ql_vol::BernardCuiDiscreteVarianceSwapSpec {
+            continuous_variance_swap_strike: T::from_f64(0.045) + T::from_f64(0.002) * x0,
+            initial_instantaneous_variance: T::from_f64(0.042) + T::from_f64(0.002) * x1,
+            vol_of_variance_xi: T::from_f64(0.45) + T::from_f64(0.02) * x2,
+            spot_vol_correlation_rho: T::from_f64(-0.70) + T::from_f64(0.02) * x3,
+            discrete_observation_count: T::from_f64(52.0),
+            risk_free_rate: T::from_f64(0.035),
+        },
+    );
+
+    let hw = ql_xva::evaluate_hull_white_fva_dva_funding_spread_irrelevance_wedge(
+        &ql_xva::HullWhiteFvaDvaIrrelevanceWedgeSpec {
+            expected_funding_exposure: T::from_f64(24.0) + T::from_f64(1.0) * x0,
+            dealer_total_funding_spread_bps: T::from_f64(135.0) + T::from_f64(5.0) * x1,
+            dealer_default_risk_spread_bps: T::from_f64(90.0) + T::from_f64(3.0) * x2,
+            effective_funding_maturity: T::from_f64(4.5) + T::from_f64(0.2) * x3,
+            dva2_accounting_offset_fraction: T::from_f64(0.35),
+        },
+    );
+
+    let bg = ql_commodities::evaluate_borovkova_geman_seasonal_forward_curve_commodity_spread(
+        &ql_commodities::BorovkovaGemanSeasonalForwardSpreadSpec {
+            geometric_average_forward_price: T::from_f64(4.20) + T::from_f64(0.15) * x0,
+            stochastic_convenience_spread: T::from_f64(0.08) + T::from_f64(0.01) * x1,
+            seasonal_amplitude: T::from_f64(0.18) + T::from_f64(0.01) * x2,
+            delivery_phase_radians: T::from_f64(0.35) + T::from_f64(0.05) * x3,
+            spread_mean_reversion_rate: T::from_f64(1.45),
+        },
+    );
+
+    let fr = ql_fx::evaluate_flood_rose_virtual_fundamentals_exchange_rate_regime(
+        &ql_fx::FloodRoseVirtualFundamentalsFxSpec {
+            traditional_fundamental_volatility: T::from_f64(0.032) + T::from_f64(0.002) * x0,
+            money_demand_interest_elasticity: T::from_f64(0.50) + T::from_f64(0.03) * x1,
+            floating_regime_portfolio_shift_vol: T::from_f64(0.115) + T::from_f64(0.005) * x2,
+            peg_commitment_intensity: T::from_f64(0.20) + T::from_f64(0.02) * x3,
+            interest_differential_volatility: T::from_f64(0.018),
+        },
+    );
+
+    let carr = ql_exotics::evaluate_carr_protected_paris_corridor_barrier_extension(
+        &ql_exotics::CarrProtectedBarrierExtensionSpec {
+            spot_price: T::from_f64(100.0) + T::from_f64(2.0) * x0,
+            knock_out_barrier: T::from_f64(86.0) + T::from_f64(1.0) * x1,
+            strike_price: T::from_f64(100.0) + T::from_f64(1.5) * x2,
+            volatility: T::from_f64(0.24) + T::from_f64(0.01) * x3,
+            protection_window_fraction: T::from_f64(0.25),
+        },
+    );
+
+    let ch = ql_portfolio::evaluate_cherny_weighted_var_concave_distortion_capital_allocation(
+        &ql_portfolio::ChernyWeightedVarAllocationSpec {
+            subportfolio_loss_volatility: T::from_f64(22.0) + T::from_f64(1.0) * x0,
+            aggregate_portfolio_volatility: T::from_f64(110.0) + T::from_f64(4.0) * x1,
+            tail_correlation_with_portfolio: T::from_f64(0.58) + T::from_f64(0.02) * x2,
+            distortion_concavity_gamma: T::from_f64(0.75) + T::from_f64(0.04) * x3,
+            base_tail_probability: T::from_f64(0.025),
+        },
+    );
+
+    let jkl = ql_portfolio::evaluate_jones_kaul_lipson_trade_frequency_versus_size_volatility(
+        &ql_portfolio::JonesKaulLipsonTradeFrequencyVolSpec {
+            daily_transaction_count_k: T::from_f64(4.2) + T::from_f64(0.2) * x0,
+            average_trade_size_hundreds: T::from_f64(5.5) + T::from_f64(0.3) * x1,
+            baseline_return_volatility_bps: T::from_f64(45.0) + T::from_f64(2.0) * x2,
+            transaction_frequency_sensitivity: T::from_f64(38.0) + T::from_f64(1.5) * x3,
+            conditional_trade_size_sensitivity: T::from_f64(2.4),
+        },
+    );
+
+    let zh = ql_dml::evaluate_zhang_multiscale_realized_volatility_efficient_estimator(
+        &ql_dml::ZhangMultiscaleRealizedVolSpec {
+            all_tick_realized_variance: T::from_f64(0.068) + T::from_f64(0.003) * x0,
+            coarse_subsampled_realized_variance: T::from_f64(0.036) + T::from_f64(0.002) * x1,
+            integrated_quarticity: T::from_f64(0.0016) + T::from_f64(0.0001) * x2,
+            total_tick_count: T::from_f64(4800.0) + T::from_f64(100.0) * x3,
+            multiscale_grid_count: T::from_f64(18.0),
+        },
+    );
+
+    let lab = ql_models::evaluate_labadie_stochastic_inflation_cash_in_advance_equity_premium_sdf(
+        &ql_models::LabadieStochasticInflationSdfSpec {
+            relative_risk_aversion_gamma: T::from_f64(4.5) + T::from_f64(0.2) * x0,
+            real_consumption_volatility: T::from_f64(0.020) + T::from_f64(0.001) * x1,
+            inflation_volatility: T::from_f64(0.018) + T::from_f64(0.001) * x2,
+            real_inflation_correlation: T::from_f64(-0.45) - T::from_f64(0.02) * x3,
+            expected_inflation_rate: T::from_f64(0.025),
+        },
+    );
+
+    T::from_f64(0.02) * bbf.equilibrium_maturity_yield_bps
+        + T::from_f64(0.45) * vu.bondholder_announcement_wealth_transfer_pct
+        + T::from_f64(0.04) * qy.total_equilibrium_cds_spread_bps
+        + T::from_f64(0.30) * bc.discrete_variance_swap_vol_points
+        + T::from_f64(2.50) * hw.shareholder_economic_valuation_wedge
+        + T::from_f64(1.20) * bg.seasonal_forward_price
+        + T::from_f64(15.0) * fr.virtual_fundamental_volatility
+        + T::from_f64(0.35) * carr.protected_barrier_option_price
+        + T::from_f64(0.10) * ch.cherny_allocated_capital
+        + T::from_f64(0.05) * jkl.total_daily_volatility_bps
+        + T::from_f64(50.0) * zh.msrv_asymptotic_standard_error
+        + T::from_f64(12.0) * lab.equilibrium_nominal_bond_yield
+}
+
+/// Benchmark runner for Suite 144.
+pub fn benchmark_balduzzi_bertola_foresi_target_change_term_structure_vu_nonconvertible_bond_call_delay_wealth_transfer_qiu_yu_endogenous_dealer_depth_cds_liquidity_bernard_cui_discrete_sampling_variance_swap_asymptotics_hull_white_fva_dva_funding_spread_irrelevance_wedge_borovkova_geman_seasonal_forward_curve_commodity_spread_flood_rose_virtual_fundamentals_exchange_rate_regime_carr_protected_paris_corridor_barrier_extension_cherny_weighted_var_concave_distortion_capital_allocation_jones_kaul_lipson_trade_frequency_versus_size_volatility_zhang_multiscale_realized_volatility_efficient_estimator_labadie_stochastic_inflation_cash_in_advance_equity_premium_sdf(
+    scale: usize,
+) -> ComparisonRow {
+    let cfg = config(scale);
+    let x0 = [0.5_f64, 0.4_f64, 0.3_f64, 0.6_f64];
+    let h = 1e-5_f64;
+
+    let baseline = move || {
+        let mut z = suite144_workloads(std::hint::black_box(x0));
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            z += (suite144_workloads(std::hint::black_box(xp))
+                - suite144_workloads(std::hint::black_box(xm)))
+                / (2.0 * h);
+        }
+        for _ in 0..20 {
+            std::hint::black_box(suite144_workloads(std::hint::black_box(x0)));
+        }
+        z
+    };
+
+    let sota = move || {
+        let xd: [Dual<4>; 4] = [
+            Dual::variable(x0[0], 0),
+            Dual::variable(x0[1], 1),
+            Dual::variable(x0[2], 2),
+            Dual::variable(x0[3], 3),
+        ];
+        let out = suite144_workloads(xd);
+        out.val + out.d.iter().sum::<f64>()
+    };
+
+    run_comparison(
+        "144_balduzzi_bertola_foresi_target_change_term_structure_vu_nonconvertible_bond_call_delay_wealth_transfer_qiu_yu_endogenous_dealer_depth_cds_liquidity_bernard_cui_discrete_sampling_variance_swap_asymptotics_hull_white_fva_dva_funding_spread_irrelevance_wedge_borovkova_geman_seasonal_forward_curve_commodity_spread_flood_rose_virtual_fundamentals_exchange_rate_regime_carr_protected_paris_corridor_barrier_extension_cherny_weighted_var_concave_distortion_capital_allocation_jones_kaul_lipson_trade_frequency_versus_size_volatility_zhang_multiscale_realized_volatility_efficient_estimator_labadie_stochastic_inflation_cash_in_advance_equity_premium_sdf",
+        "BBF-Target-Change-Yield / Vu-Bond-Call-Delay / Qiu-Yu-Endogenous-CDS-Depth / Bernard-Cui-Discrete-Varswap / Hull-White-FVA-DVA-Wedge / Borovkova-Geman-Seasonal-Spread / Flood-Rose-Virtual-FX / Carr-Protected-Barrier / Cherny-Weighted-VaR-Allocation / JKL-Trade-Frequency-Volatility / Zhang-Multiscale-RV / Labadie-Stochastic-Inflation-SDF AD",
         cfg,
         1e-5,
         baseline,

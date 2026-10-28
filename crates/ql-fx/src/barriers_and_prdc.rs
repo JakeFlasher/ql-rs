@@ -6612,3 +6612,125 @@ mod bekaert_hodrick_predictable_fx_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_flood_rose_virtual_fundamentals_exchange_rate_regime`].
+///
+/// Reference: Flood, R. P., & Rose, A. K. (1995), "Fixing Exchange Rates: A Virtual Quest
+/// for Fundamentals", *Journal of Monetary Economics*, 36(1), 3–37.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FloodRoseVirtualFundamentalsFxSpec<S: Real> {
+    /// Traditional macroeconomic money-output fundamental volatility $\sigma_{\text{TF}} > 0$.
+    pub traditional_fundamental_volatility: S,
+    /// Interest-rate semi-elasticity of money demand $\alpha_{\text{money}} > 0$.
+    pub money_demand_interest_elasticity: S,
+    /// Floating-regime microstructure / noise-trader portfolio shift volatility $\sigma_{\text{float}} > 0$.
+    pub floating_regime_portfolio_shift_vol: S,
+    /// Central bank exchange-rate peg commitment intensity $\theta_{\text{peg}} \in (0, 1)$.
+    pub peg_commitment_intensity: S,
+    /// Domestic-foreign interest differential volatility $\sigma_{\Delta i} > 0$.
+    pub interest_differential_volatility: S,
+}
+
+/// Output metrics for [`evaluate_flood_rose_virtual_fundamentals_exchange_rate_regime`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FloodRoseVirtualFundamentalsFxMetrics<S: Real> {
+    /// Flood–Rose "virtual fundamental" volatility $\sigma_{\text{VF}} = \sigma(s_t - \alpha(i_t - i_t^*))$.
+    pub virtual_fundamental_volatility: S,
+    /// Traditional macroeconomic fundamental volatility $\sigma_{\text{TF}}$.
+    pub traditional_macro_fundamental_volatility: S,
+    /// Regime-dependent exchange rate disconnect ratio $\sigma_{\text{VF}} / \sigma_{\text{TF}} > 1$.
+    pub exchange_rate_disconnect_ratio: S,
+    /// Implied exchange rate volatility under the current commitment regime.
+    pub realized_regime_fx_volatility: S,
+}
+
+/// Evaluates the Flood–Rose (1995) virtual vs. traditional fundamentals model demonstrating
+/// that floating exchange rate volatility surges without a corresponding surge in macro fundamentals.
+pub fn evaluate_flood_rose_virtual_fundamentals_exchange_rate_regime<S: Real>(
+    spec: &FloodRoseVirtualFundamentalsFxSpec<S>,
+) -> FloodRoseVirtualFundamentalsFxMetrics<S> {
+    let sig_tf = spec
+        .traditional_fundamental_volatility
+        .max_val(S::from_f64(0.005));
+    let alpha = spec
+        .money_demand_interest_elasticity
+        .max_val(S::from_f64(0.10));
+    let sig_fl = spec
+        .floating_regime_portfolio_shift_vol
+        .max_val(S::from_f64(0.01));
+    let th_peg = spec
+        .peg_commitment_intensity
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.98));
+    let sig_di = spec
+        .interest_differential_volatility
+        .max_val(S::from_f64(0.002));
+
+    // Under a peg (high th_peg), exchange rate volatility is suppressed while macro fundamentals stay invariant
+    let fx_vol =
+        (sig_tf * sig_tf + (S::one() - th_peg) * (S::one() - th_peg) * sig_fl * sig_fl).sqrt();
+    let vf_vol = (fx_vol * fx_vol + alpha * alpha * sig_di * sig_di).sqrt();
+    let disconnect_ratio = vf_vol / sig_tf;
+
+    FloodRoseVirtualFundamentalsFxMetrics {
+        virtual_fundamental_volatility: vf_vol,
+        traditional_macro_fundamental_volatility: sig_tf,
+        exchange_rate_disconnect_ratio: disconnect_ratio,
+        realized_regime_fx_volatility: fx_vol,
+    }
+}
+
+#[cfg(test)]
+mod flood_rose_virtual_fundamentals_fx_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn flood_rose_virtual_fundamentals_fx_invariants_and_ad_parity() {
+        let base = [0.032_f64, 0.50, 0.115, 0.20, 0.018];
+        let mk = |v: [f64; 5]| FloodRoseVirtualFundamentalsFxSpec {
+            traditional_fundamental_volatility: v[0],
+            money_demand_interest_elasticity: v[1],
+            floating_regime_portfolio_shift_vol: v[2],
+            peg_commitment_intensity: v[3],
+            interest_differential_volatility: v[4],
+        };
+        let r0 = evaluate_flood_rose_virtual_fundamentals_exchange_rate_regime(&mk(base));
+        assert!(r0.exchange_rate_disconnect_ratio > 1.5);
+
+        // Moving to a credible peg (high th_peg) sharply compresses virtual fundamental volatility while traditional macro vol is unchanged
+        let mut pegged = base;
+        pegged[3] = 0.90;
+        let r_peg = evaluate_flood_rose_virtual_fundamentals_exchange_rate_regime(&mk(pegged));
+        assert!(r_peg.virtual_fundamental_volatility < r0.virtual_fundamental_volatility);
+        assert!(
+            (r_peg.traditional_macro_fundamental_volatility
+                - r0.traditional_macro_fundamental_volatility)
+                .abs()
+                < 1e-12
+        );
+
+        let dual_spec = FloodRoseVirtualFundamentalsFxSpec {
+            traditional_fundamental_volatility: Dual::<5>::variable(base[0], 0),
+            money_demand_interest_elasticity: Dual::<5>::variable(base[1], 1),
+            floating_regime_portfolio_shift_vol: Dual::<5>::variable(base[2], 2),
+            peg_commitment_intensity: Dual::<5>::variable(base[3], 3),
+            interest_differential_volatility: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_flood_rose_virtual_fundamentals_exchange_rate_regime(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_flood_rose_virtual_fundamentals_exchange_rate_regime(&mk(vp))
+                .virtual_fundamental_volatility;
+            let fm = evaluate_flood_rose_virtual_fundamentals_exchange_rate_regime(&mk(vm))
+                .virtual_fundamental_volatility;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.virtual_fundamental_volatility.d[i].abs() > 1e-9);
+            assert!((rd.virtual_fundamental_volatility.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

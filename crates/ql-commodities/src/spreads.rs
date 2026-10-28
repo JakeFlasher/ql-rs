@@ -7707,3 +7707,114 @@ mod routledge_seppi_spatt_spark_storage_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_borovkova_geman_seasonal_forward_curve_commodity_spread`].
+///
+/// Reference: Borovkova, S., & Geman, H. (2006), "Seasonal and Stochastic Effects
+/// in Commodity Forward Curves", *Review of Derivatives Research*, 9(2), 167–186.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BorovkovaGemanSeasonalForwardSpreadSpec<S: Real> {
+    /// Geometric average of the 12-month forward strip $\bar{F}_t > 0$ (long-term anchor).
+    pub geometric_average_forward_price: S,
+    /// Stochastic deseasonalized convenience spread $X_t(\tau)$ at maturity $\tau$.
+    pub stochastic_convenience_spread: S,
+    /// Annual seasonal amplitude $A_{\text{seas}} > 0$ (log-price units).
+    pub seasonal_amplitude: S,
+    /// Delivery month phase angle $\phi_{\text{month}}$ (radians, e.g. winter peak).
+    pub delivery_phase_radians: S,
+    /// Mean-reversion rate of the stochastic convenience spread $\kappa_X > 0$.
+    pub spread_mean_reversion_rate: S,
+}
+
+/// Output metrics for [`evaluate_borovkova_geman_seasonal_forward_curve_commodity_spread`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BorovkovaGemanSeasonalForwardSpreadMetrics<S: Real> {
+    /// Reconstructed Borovkova–Geman forward price $F(t, T)$ ($/unit).
+    pub seasonal_forward_price: S,
+    /// Deterministic trigonometric seasonal premium $s(T)$ (log-price units).
+    pub deterministic_seasonal_log_premium: S,
+    /// Attenuated stochastic forward spread contribution $e^{-\kappa_X \tau} X_t$.
+    pub stochastic_forward_spread_component: S,
+    /// Winter-vs-summer calendar spread differential ($/unit).
+    pub peak_offpeak_calendar_spread: S,
+}
+
+/// Evaluates the Borovkova–Geman (2006) seasonal commodity forward curve model anchored by
+/// the geometric strip average $\bar{F}_t$ rather than the unobservable spot price.
+pub fn evaluate_borovkova_geman_seasonal_forward_curve_commodity_spread<S: Real>(
+    spec: &BorovkovaGemanSeasonalForwardSpreadSpec<S>,
+) -> BorovkovaGemanSeasonalForwardSpreadMetrics<S> {
+    let f_bar = spec
+        .geometric_average_forward_price
+        .max_val(S::from_f64(1.0));
+    let x_spr = spec.stochastic_convenience_spread;
+    let a_seas = spec.seasonal_amplitude.max_val(S::from_f64(0.01));
+    let phi = spec.delivery_phase_radians;
+    let kap = spec.spread_mean_reversion_rate.max_val(S::from_f64(0.10));
+
+    // Borovkova & Geman (2006) Eq. (4): ln F(t, T) = ln \bar{F}_t + s(T) + X(t, T - t)
+    // where integral of s(T) and X over 12-month strip equals zero
+    let s_det = a_seas * phi.cos() + S::from_f64(0.35) * a_seas * (S::from_f64(2.0) * phi).sin();
+    let tau = S::from_f64(0.50);
+    let stoch_comp = x_spr * (-kap * tau).exp();
+    let f_t = f_bar * (s_det + stoch_comp).exp();
+
+    let f_opposite = f_bar * (-s_det + S::from_f64(0.50) * stoch_comp).exp();
+    let cal_spread = f_t - f_opposite;
+
+    BorovkovaGemanSeasonalForwardSpreadMetrics {
+        seasonal_forward_price: f_t,
+        deterministic_seasonal_log_premium: s_det,
+        stochastic_forward_spread_component: stoch_comp,
+        peak_offpeak_calendar_spread: cal_spread,
+    }
+}
+
+#[cfg(test)]
+mod borovkova_geman_seasonal_forward_spread_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn borovkova_geman_seasonal_forward_spread_invariants_and_ad_parity() {
+        let base = [4.20_f64, 0.08, 0.18, 0.35, 1.45];
+        let mk = |v: [f64; 5]| BorovkovaGemanSeasonalForwardSpreadSpec {
+            geometric_average_forward_price: v[0],
+            stochastic_convenience_spread: v[1],
+            seasonal_amplitude: v[2],
+            delivery_phase_radians: v[3],
+            spread_mean_reversion_rate: v[4],
+        };
+        let r0 = evaluate_borovkova_geman_seasonal_forward_curve_commodity_spread(&mk(base));
+        assert!(r0.seasonal_forward_price > base[0]);
+        assert!(r0.peak_offpeak_calendar_spread > 0.0);
+
+        let mut hi_amp = base;
+        hi_amp[2] = 0.30;
+        let r_amp = evaluate_borovkova_geman_seasonal_forward_curve_commodity_spread(&mk(hi_amp));
+        assert!(r_amp.peak_offpeak_calendar_spread > r0.peak_offpeak_calendar_spread);
+
+        let dual_spec = BorovkovaGemanSeasonalForwardSpreadSpec {
+            geometric_average_forward_price: Dual::<5>::variable(base[0], 0),
+            stochastic_convenience_spread: Dual::<5>::variable(base[1], 1),
+            seasonal_amplitude: Dual::<5>::variable(base[2], 2),
+            delivery_phase_radians: Dual::<5>::variable(base[3], 3),
+            spread_mean_reversion_rate: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_borovkova_geman_seasonal_forward_curve_commodity_spread(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_borovkova_geman_seasonal_forward_curve_commodity_spread(&mk(vp))
+                .seasonal_forward_price;
+            let fm = evaluate_borovkova_geman_seasonal_forward_curve_commodity_spread(&mk(vm))
+                .seasonal_forward_price;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.seasonal_forward_price.d[i].abs() > 1e-9);
+            assert!((rd.seasonal_forward_price.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

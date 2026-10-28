@@ -6133,3 +6133,118 @@ mod bliss_ronn_callable_treasury_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_vu_nonconvertible_bond_call_delay_wealth_transfer`].
+///
+/// Reference: Vu, J. D. (1986), "An Empirical Investigation of Calls of Non-Convertible Bonds",
+/// *Journal of Financial Economics*, 16(2), 235–265.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VuNonconvertibleBondCallDelaySpec<S: Real> {
+    /// Non-callable straight bond market value $V_{\text{straight}}$ (% of par).
+    pub straight_bond_value_pct: S,
+    /// Contractual call price $K_{\text{call}}$ (% of par, e.g. 103.5).
+    pub contractual_call_price_pct: S,
+    /// Refunding flotation & underwriting transaction cost $C_{\text{refund}}$ (% of par).
+    pub refunding_transaction_cost_pct: S,
+    /// Corporate tax shield / restrictive covenant relief gain $G_{\text{covenant}}$ (% of par).
+    pub covenant_relief_tax_gain_pct: S,
+    /// Interest rate volatility $\sigma_r > 0$.
+    pub interest_rate_volatility: S,
+}
+
+/// Output metrics for [`evaluate_vu_nonconvertible_bond_call_delay_wealth_transfer`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VuNonconvertibleBondCallDelayMetrics<S: Real> {
+    /// Optimal call trigger threshold $V_{\text{trigger}} > K_{\text{call}}$ (% of par).
+    pub optimal_call_trigger_pct: S,
+    /// Call delay premium above contractual call price $V_{\text{trigger}} - K_{\text{call}}$.
+    pub call_delay_premium_pct: S,
+    /// Bondholder wealth change upon call announcement (% of par).
+    pub bondholder_announcement_wealth_transfer_pct: S,
+    /// Net shareholder refunding NPV at call execution (% of par).
+    pub net_shareholder_refunding_npv_pct: S,
+}
+
+/// Evaluates Vu's (1986) non-convertible callable corporate bond call-delay threshold and
+/// bondholder-shareholder announcement wealth transfer.
+pub fn evaluate_vu_nonconvertible_bond_call_delay_wealth_transfer<S: Real>(
+    spec: &VuNonconvertibleBondCallDelaySpec<S>,
+) -> VuNonconvertibleBondCallDelayMetrics<S> {
+    let v_str = spec.straight_bond_value_pct.max_val(S::from_f64(80.0));
+    let k_call = spec.contractual_call_price_pct.max_val(S::from_f64(100.0));
+    let c_ref = spec
+        .refunding_transaction_cost_pct
+        .max_val(S::from_f64(0.20));
+    let g_cov = spec.covenant_relief_tax_gain_pct.max_val(S::from_f64(0.05));
+    let sig_r = spec.interest_rate_volatility.max_val(S::from_f64(0.002));
+
+    // Transaction costs and waiting option raise the call trigger above K_call, mitigated by covenant relief
+    let option_wait_wedge = S::from_f64(145.0) * sig_r * (S::one() + S::from_f64(0.35) * c_ref);
+    let delay_prem =
+        (c_ref + option_wait_wedge - S::from_f64(0.45) * g_cov).max_val(S::from_f64(0.10));
+    let v_trig = k_call + delay_prem;
+
+    // Pre-announcement market price reflects call probability; calling when market price < K_call transfers wealth
+    let call_prob = ((v_str - v_trig) / (S::from_f64(80.0) * sig_r)).norm_cdf();
+    let pre_call_mkt_price =
+        v_str * (S::one() - call_prob) + (k_call + S::from_f64(0.35) * delay_prem) * call_prob;
+    let bondholder_transfer = k_call - pre_call_mkt_price + S::from_f64(0.20) * g_cov;
+    let shareholder_npv = v_str - k_call - c_ref + g_cov;
+
+    VuNonconvertibleBondCallDelayMetrics {
+        optimal_call_trigger_pct: v_trig,
+        call_delay_premium_pct: delay_prem,
+        bondholder_announcement_wealth_transfer_pct: bondholder_transfer,
+        net_shareholder_refunding_npv_pct: shareholder_npv,
+    }
+}
+
+#[cfg(test)]
+mod vu_nonconvertible_bond_call_delay_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn vu_nonconvertible_bond_call_delay_invariants_and_ad_parity() {
+        let base = [108.5_f64, 103.5, 1.85, 1.40, 0.015];
+        let mk = |v: [f64; 5]| VuNonconvertibleBondCallDelaySpec {
+            straight_bond_value_pct: v[0],
+            contractual_call_price_pct: v[1],
+            refunding_transaction_cost_pct: v[2],
+            covenant_relief_tax_gain_pct: v[3],
+            interest_rate_volatility: v[4],
+        };
+        let r0 = evaluate_vu_nonconvertible_bond_call_delay_wealth_transfer(&mk(base));
+        assert!(r0.optimal_call_trigger_pct > base[1]);
+        assert!(r0.call_delay_premium_pct > 0.0);
+        assert!(r0.net_shareholder_refunding_npv_pct > 0.0);
+
+        let mut hi_cost = base;
+        hi_cost[2] = 3.10;
+        let r_cost = evaluate_vu_nonconvertible_bond_call_delay_wealth_transfer(&mk(hi_cost));
+        assert!(r_cost.optimal_call_trigger_pct > r0.optimal_call_trigger_pct);
+
+        let dual_spec = VuNonconvertibleBondCallDelaySpec {
+            straight_bond_value_pct: Dual::<5>::variable(base[0], 0),
+            contractual_call_price_pct: Dual::<5>::variable(base[1], 1),
+            refunding_transaction_cost_pct: Dual::<5>::variable(base[2], 2),
+            covenant_relief_tax_gain_pct: Dual::<5>::variable(base[3], 3),
+            interest_rate_volatility: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_vu_nonconvertible_bond_call_delay_wealth_transfer(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_vu_nonconvertible_bond_call_delay_wealth_transfer(&mk(vp))
+                .bondholder_announcement_wealth_transfer_pct;
+            let fm = evaluate_vu_nonconvertible_bond_call_delay_wealth_transfer(&mk(vm))
+                .bondholder_announcement_wealth_transfer_pct;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.bondholder_announcement_wealth_transfer_pct.d[i].abs() > 1e-9);
+            assert!((rd.bondholder_announcement_wealth_transfer_pct.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

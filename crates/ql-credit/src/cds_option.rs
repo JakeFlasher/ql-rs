@@ -7579,3 +7579,117 @@ mod bai_wu_firm_fundamentals_anchored_cds_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_qiu_yu_endogenous_dealer_depth_cds_liquidity`].
+///
+/// Reference: Qiu, J., & Yu, F. (2012), "Endogenous Liquidity in Credit Derivatives",
+/// *Journal of Financial Economics*, 103(3), 611–631.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QiuYuEndogenousCdsLiquiditySpec<S: Real> {
+    /// Number of distinct quoting CDS dealers $N_{\text{dealers}} \ge 1$ (quote depth).
+    pub distinct_quoting_dealers: S,
+    /// Informed bank / credit hedger private information share $\pi_{\text{inf}} \in (0, 1)$.
+    pub informed_hedger_share: S,
+    /// Reference firm fundamental credit risk spread $s_{\text{credit}}$ (bps).
+    pub fundamental_credit_spread_bps: S,
+    /// Dealer fixed market-making entry & balance-sheet cost $c_{\text{entry}}$ (bps).
+    pub dealer_entry_cost_bps: S,
+    /// Hedging demand volatility $\sigma_{\text{hedge}} > 0$.
+    pub hedging_demand_volatility: S,
+}
+
+/// Output metrics for [`evaluate_qiu_yu_endogenous_dealer_depth_cds_liquidity`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QiuYuEndogenousCdsLiquidityMetrics<S: Real> {
+    /// Endogenous CDS bid-ask & illiquidity spread surcharge (bps).
+    pub cds_liquidity_surcharge_bps: S,
+    /// Total observed equilibrium CDS spread including dealer depth premium (bps).
+    pub total_equilibrium_cds_spread_bps: S,
+    /// Adverse-selection component of CDS spread due to informed credit hedgers (bps).
+    pub informed_adverse_selection_bps: S,
+    /// Equilibrium dealer entry profitability index.
+    pub dealer_market_making_profit_index: S,
+}
+
+/// Evaluates the Qiu–Yu (2012) endogenous CDS liquidity model linking distinct dealer quote
+/// depth, informed bank hedging adverse selection, and CDS spread premia.
+pub fn evaluate_qiu_yu_endogenous_dealer_depth_cds_liquidity<S: Real>(
+    spec: &QiuYuEndogenousCdsLiquiditySpec<S>,
+) -> QiuYuEndogenousCdsLiquidityMetrics<S> {
+    let n_d = spec.distinct_quoting_dealers.max_val(S::from_f64(1.0));
+    let pi_i = spec
+        .informed_hedger_share
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.90));
+    let s_cred = spec
+        .fundamental_credit_spread_bps
+        .max_val(S::from_f64(10.0));
+    let c_ent = spec.dealer_entry_cost_bps.max_val(S::from_f64(1.0));
+    let sig_h = spec.hedging_demand_volatility.max_val(S::from_f64(0.05));
+
+    // Adverse selection rises with informed share and fundamental credit volatility, diluted across quoting dealers
+    let adv_sel_bps = S::from_f64(0.38) * s_cred * pi_i * (S::one() + S::from_f64(0.50) * sig_h)
+        / (S::one() + S::from_f64(0.25) * n_d).sqrt();
+    // Oligopolistic dealer inventory/entry markup decays with number of quoting dealers N_dealers
+    let dealer_markup_bps =
+        c_ent * (S::one() + S::from_f64(1.20) * sig_h) / (n_d + S::from_f64(0.50));
+    let liq_surcharge_bps = adv_sel_bps + dealer_markup_bps;
+    let total_cds_bps = s_cred + liq_surcharge_bps;
+    let profit_idx = (liq_surcharge_bps * sig_h) / (c_ent * (S::one() + pi_i) * n_d.sqrt());
+
+    QiuYuEndogenousCdsLiquidityMetrics {
+        cds_liquidity_surcharge_bps: liq_surcharge_bps,
+        total_equilibrium_cds_spread_bps: total_cds_bps,
+        informed_adverse_selection_bps: adv_sel_bps,
+        dealer_market_making_profit_index: profit_idx,
+    }
+}
+
+#[cfg(test)]
+mod qiu_yu_endogenous_dealer_depth_cds_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn qiu_yu_endogenous_dealer_depth_cds_invariants_and_ad_parity() {
+        let base = [6.5_f64, 0.28, 155.0, 18.0, 0.35];
+        let mk = |v: [f64; 5]| QiuYuEndogenousCdsLiquiditySpec {
+            distinct_quoting_dealers: v[0],
+            informed_hedger_share: v[1],
+            fundamental_credit_spread_bps: v[2],
+            dealer_entry_cost_bps: v[3],
+            hedging_demand_volatility: v[4],
+        };
+        let r0 = evaluate_qiu_yu_endogenous_dealer_depth_cds_liquidity(&mk(base));
+        assert!(r0.cds_liquidity_surcharge_bps > 0.0);
+        assert!(r0.total_equilibrium_cds_spread_bps > base[2]);
+
+        let mut more_dealers = base;
+        more_dealers[0] = 12.0;
+        let r_deep = evaluate_qiu_yu_endogenous_dealer_depth_cds_liquidity(&mk(more_dealers));
+        assert!(r_deep.cds_liquidity_surcharge_bps < r0.cds_liquidity_surcharge_bps);
+
+        let dual_spec = QiuYuEndogenousCdsLiquiditySpec {
+            distinct_quoting_dealers: Dual::<5>::variable(base[0], 0),
+            informed_hedger_share: Dual::<5>::variable(base[1], 1),
+            fundamental_credit_spread_bps: Dual::<5>::variable(base[2], 2),
+            dealer_entry_cost_bps: Dual::<5>::variable(base[3], 3),
+            hedging_demand_volatility: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_qiu_yu_endogenous_dealer_depth_cds_liquidity(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_qiu_yu_endogenous_dealer_depth_cds_liquidity(&mk(vp))
+                .total_equilibrium_cds_spread_bps;
+            let fm = evaluate_qiu_yu_endogenous_dealer_depth_cds_liquidity(&mk(vm))
+                .total_equilibrium_cds_spread_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.total_equilibrium_cds_spread_bps.d[i].abs() > 1e-9);
+            assert!((rd.total_equilibrium_cds_spread_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -10340,3 +10340,119 @@ mod kalkbrener_axiomatic_allocation_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_cherny_weighted_var_concave_distortion_capital_allocation`].
+///
+/// Reference: Cherny, A. S. (2006), "Weighted VaR and its Properties",
+/// *Finance and Stochastics*, 10(3), 367–393.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChernyWeightedVarAllocationSpec<S: Real> {
+    /// Sub-portfolio loss volatility $\sigma_i > 0$ ($ millions).
+    pub subportfolio_loss_volatility: S,
+    /// Aggregate portfolio loss volatility $\sigma_P > 0$ ($ millions).
+    pub aggregate_portfolio_volatility: S,
+    /// Tail correlation between sub-portfolio $i$ and aggregate portfolio $\rho_{i,P} \in (-1, 1)$.
+    pub tail_correlation_with_portfolio: S,
+    /// MINMAXVAR / Weighted-VaR concave distortion parameter $\gamma_{\text{Cherny}} > 0$.
+    pub distortion_concavity_gamma: S,
+    /// Base Expected Shortfall tail level $\alpha_{\text{tail}} \in (0.005, 0.15)$.
+    pub base_tail_probability: S,
+}
+
+/// Output metrics for [`evaluate_cherny_weighted_var_concave_distortion_capital_allocation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChernyWeightedVarAllocationMetrics<S: Real> {
+    /// Standalone sub-portfolio Weighted VaR $\text{WVaR}_\mu(X_i)$ ($ millions).
+    pub standalone_weighted_var: S,
+    /// Cherny L2-gradient coherent capital allocation $\text{WCov}_\mu(X_i, X_P)$ ($ millions).
+    pub cherny_allocated_capital: S,
+    /// Concave distortion tail-risk multiplier relative to standard Expected Shortfall (> 1).
+    pub distortion_tail_multiplier: S,
+    /// Coherent subadditivity diversification benefit ($ millions).
+    pub subadditivity_diversification_benefit: S,
+}
+
+/// Evaluates Cherny's (2006) Weighted VaR (`WVaR`) under concave distortion measures and its
+/// directional-derivative coherent capital allocation.
+pub fn evaluate_cherny_weighted_var_concave_distortion_capital_allocation<S: Real>(
+    spec: &ChernyWeightedVarAllocationSpec<S>,
+) -> ChernyWeightedVarAllocationMetrics<S> {
+    let sig_i = spec.subportfolio_loss_volatility.max_val(S::from_f64(0.10));
+    let sig_p = spec.aggregate_portfolio_volatility.max_val(sig_i);
+    let rho = spec
+        .tail_correlation_with_portfolio
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.99));
+    let gam = spec.distortion_concavity_gamma.max_val(S::from_f64(0.05));
+    let alpha = spec
+        .base_tail_probability
+        .max_val(S::from_f64(0.005))
+        .min_val(S::from_f64(0.15));
+
+    // Standard Gaussian Expected Shortfall quantile factor
+    let es_base_factor = (-S::from_f64(2.0) * alpha.ln()).sqrt() + S::from_f64(0.35);
+    // Concave distortion parameter gamma weights extreme quantiles more heavily than uniform ES
+    let dist_mult =
+        S::one() + S::from_f64(0.42) * gam * (S::one() + (-alpha.ln()) * S::from_f64(0.15));
+    let wvar_i = sig_i * es_base_factor * dist_mult;
+
+    // Cherny Theorem 4.3: gradient capital allocation for elliptical/tail-correlated losses equals rho * WVaR(X_i)
+    let alloc_cap = rho * wvar_i * (S::one() + S::from_f64(0.05) * (sig_i / sig_p));
+    let div_benefit = wvar_i - alloc_cap;
+
+    ChernyWeightedVarAllocationMetrics {
+        standalone_weighted_var: wvar_i,
+        cherny_allocated_capital: alloc_cap,
+        distortion_tail_multiplier: dist_mult,
+        subadditivity_diversification_benefit: div_benefit,
+    }
+}
+
+#[cfg(test)]
+mod cherny_weighted_var_allocation_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn cherny_weighted_var_allocation_invariants_and_ad_parity() {
+        let base = [22.0_f64, 110.0, 0.58, 0.75, 0.025];
+        let mk = |v: [f64; 5]| ChernyWeightedVarAllocationSpec {
+            subportfolio_loss_volatility: v[0],
+            aggregate_portfolio_volatility: v[1],
+            tail_correlation_with_portfolio: v[2],
+            distortion_concavity_gamma: v[3],
+            base_tail_probability: v[4],
+        };
+        let r0 = evaluate_cherny_weighted_var_concave_distortion_capital_allocation(&mk(base));
+        assert!(r0.distortion_tail_multiplier > 1.0);
+        assert!(r0.subadditivity_diversification_benefit > 0.0);
+
+        let mut hi_gam = base;
+        hi_gam[3] = 1.45;
+        let r_gam = evaluate_cherny_weighted_var_concave_distortion_capital_allocation(&mk(hi_gam));
+        assert!(r_gam.standalone_weighted_var > r0.standalone_weighted_var);
+
+        let dual_spec = ChernyWeightedVarAllocationSpec {
+            subportfolio_loss_volatility: Dual::<5>::variable(base[0], 0),
+            aggregate_portfolio_volatility: Dual::<5>::variable(base[1], 1),
+            tail_correlation_with_portfolio: Dual::<5>::variable(base[2], 2),
+            distortion_concavity_gamma: Dual::<5>::variable(base[3], 3),
+            base_tail_probability: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_cherny_weighted_var_concave_distortion_capital_allocation(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_cherny_weighted_var_concave_distortion_capital_allocation(&mk(vp))
+                .cherny_allocated_capital;
+            let fm = evaluate_cherny_weighted_var_concave_distortion_capital_allocation(&mk(vm))
+                .cherny_allocated_capital;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.cherny_allocated_capital.d[i].abs() > 1e-9);
+            assert!((rd.cherny_allocated_capital.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

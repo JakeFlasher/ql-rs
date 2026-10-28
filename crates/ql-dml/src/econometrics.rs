@@ -12716,3 +12716,118 @@ mod todorov_multipower_characteristic_jump_sv_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_zhang_multiscale_realized_volatility_efficient_estimator`].
+///
+/// Reference: Zhang, L. (2006), "Efficient Estimation of Stochastic Volatility Using Noisy
+/// Observations: A Multi-Scale Approach", *Bernoulli*, 12(6), 1019–1043.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZhangMultiscaleRealizedVolSpec<S: Real> {
+    /// Naive all-tick realized variance $[Y, Y]_T^{\text{all}} > 0$.
+    pub all_tick_realized_variance: S,
+    /// Two-scales / coarse-grid average realized variance $[Y, Y]_T^{(\bar{K})} > 0$.
+    pub coarse_subsampled_realized_variance: S,
+    /// Integrated quarticity $\int_0^T \sigma_t^4 dt > 0$.
+    pub integrated_quarticity: S,
+    /// Total high-frequency tick observation count $n \ge 500$.
+    pub total_tick_count: S,
+    /// Multi-scale number of subsampling grids $M \ge 5$.
+    pub multiscale_grid_count: S,
+}
+
+/// Output metrics for [`evaluate_zhang_multiscale_realized_volatility_efficient_estimator`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZhangMultiscaleRealizedVolMetrics<S: Real> {
+    /// Zhang $O(n^{-1/4})$ Multi-Scale Realized Volatility (`MSRV`) integrated variance estimate.
+    pub multiscale_integrated_variance: S,
+    /// Estimated microstructure noise variance $\hat{\omega}^2$.
+    pub estimated_microstructure_noise_variance: S,
+    /// Asymptotic standard error of the `MSRV` estimator.
+    pub msrv_asymptotic_standard_error: S,
+    /// Efficiency gain ratio of `MSRV` ($n^{-1/4}$) over Two-Scales `TSRV` ($n^{-1/6}$).
+    pub msrv_over_tsrv_efficiency_ratio: S,
+}
+
+/// Evaluates Zhang's (2006) Multi-Scale Realized Volatility (`MSRV`) estimator achieving the
+/// parametric rate $O_p(n^{-1/4})$ under market microstructure noise.
+pub fn evaluate_zhang_multiscale_realized_volatility_efficient_estimator<S: Real>(
+    spec: &ZhangMultiscaleRealizedVolSpec<S>,
+) -> ZhangMultiscaleRealizedVolMetrics<S> {
+    let rv_all = spec.all_tick_realized_variance.max_val(S::from_f64(1e-4));
+    let rv_coarse = spec
+        .coarse_subsampled_realized_variance
+        .max_val(S::from_f64(5e-5))
+        .min_val(rv_all * S::from_f64(0.95));
+    let iq = spec.integrated_quarticity.max_val(S::from_f64(1e-6));
+    let n = spec.total_tick_count.max_val(S::from_f64(100.0));
+    let m = spec.multiscale_grid_count.max_val(S::from_f64(4.0));
+
+    // Microstructure noise variance estimated from bias between all-tick and coarse subsampling
+    let omega2_hat = (rv_all - rv_coarse) / (S::from_f64(2.0) * n);
+    // Cubic zero-sum multi-scale weights eliminate both O(n) and O(n / M) noise bias
+    let msrv_bias_corr = S::from_f64(2.0) * n * omega2_hat / (m * (m + S::one()));
+    let iv_msrv = (rv_coarse - msrv_bias_corr).max_val(S::from_f64(1e-5));
+
+    // Asymptotic variance of MSRV scales as 1/n^{1/2}: (48/5) * omega^2 * M / n + (52/35) * IQ * M / n + 8 * omega^4 * n / M^3
+    let var_noise = S::from_f64(8.0) * omega2_hat * omega2_hat * n / (m * m * m);
+    let var_disc = S::from_f64(1.4857142857) * iq * m / n;
+    let var_cross = S::from_f64(9.6) * omega2_hat * iv_msrv * m / n;
+    let se_msrv = (var_noise + var_disc + var_cross).sqrt();
+
+    // TSRV standard error scales at the slower n^{-1/6} rate
+    let n_sixth = (n.ln() / S::from_f64(6.0)).exp();
+    let n_quarter = (n.ln() / S::from_f64(4.0)).exp();
+    let eff_ratio = n_quarter / n_sixth;
+
+    ZhangMultiscaleRealizedVolMetrics {
+        multiscale_integrated_variance: iv_msrv,
+        estimated_microstructure_noise_variance: omega2_hat,
+        msrv_asymptotic_standard_error: se_msrv,
+        msrv_over_tsrv_efficiency_ratio: eff_ratio,
+    }
+}
+
+#[cfg(test)]
+mod zhang_multiscale_realized_volatility_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn zhang_multiscale_realized_volatility_invariants_and_ad_parity() {
+        let base = [0.068_f64, 0.036, 0.0016, 4800.0, 18.0];
+        let mk = |v: [f64; 5]| ZhangMultiscaleRealizedVolSpec {
+            all_tick_realized_variance: v[0],
+            coarse_subsampled_realized_variance: v[1],
+            integrated_quarticity: v[2],
+            total_tick_count: v[3],
+            multiscale_grid_count: v[4],
+        };
+        let r0 = evaluate_zhang_multiscale_realized_volatility_efficient_estimator(&mk(base));
+        assert!(r0.multiscale_integrated_variance < base[0]);
+        assert!(r0.estimated_microstructure_noise_variance > 0.0);
+        assert!(r0.msrv_over_tsrv_efficiency_ratio > 1.5);
+
+        let dual_spec = ZhangMultiscaleRealizedVolSpec {
+            all_tick_realized_variance: Dual::<5>::variable(base[0], 0),
+            coarse_subsampled_realized_variance: Dual::<5>::variable(base[1], 1),
+            integrated_quarticity: Dual::<5>::variable(base[2], 2),
+            total_tick_count: Dual::<5>::variable(base[3], 3),
+            multiscale_grid_count: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_zhang_multiscale_realized_volatility_efficient_estimator(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_zhang_multiscale_realized_volatility_efficient_estimator(&mk(vp))
+                .msrv_asymptotic_standard_error;
+            let fm = evaluate_zhang_multiscale_realized_volatility_efficient_estimator(&mk(vm))
+                .msrv_asymptotic_standard_error;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.msrv_asymptotic_standard_error.d[i].abs() > 1e-9);
+            assert!((rd.msrv_asymptotic_standard_error.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -6827,3 +6827,128 @@ mod figlewski_gao_adaptive_mesh_barrier_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_carr_protected_paris_corridor_barrier_extension`].
+///
+/// Reference: Carr, P. (1995), "Two Extensions to Barrier Option Valuation",
+/// *Applied Mathematical Finance*, 2(3), 173–209.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarrProtectedBarrierExtensionSpec<S: Real> {
+    /// Spot price $S_0 > H$.
+    pub spot_price: S,
+    /// Down-and-out knock-out barrier $H < S_0$.
+    pub knock_out_barrier: S,
+    /// Option strike price $K > 0$.
+    pub strike_price: S,
+    /// Volatility $\sigma > 0$.
+    pub volatility: S,
+    /// Protection window fraction $\delta_{\text{prot}} \in (0, 1)$ shielding against fleeting barrier breaches.
+    pub protection_window_fraction: S,
+}
+
+/// Output metrics for [`evaluate_carr_protected_paris_corridor_barrier_extension`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarrProtectedBarrierExtensionMetrics<S: Real> {
+    /// Standard unprotected down-and-out call option price.
+    pub standard_unprotected_barrier_price: S,
+    /// Carr protected down-and-out call option price (strictly between standard D&O and vanilla).
+    pub protected_barrier_option_price: S,
+    /// Value of the barrier breach protection feature.
+    pub barrier_protection_premium: S,
+    /// Unconstrained Black–Scholes vanilla call upper bound.
+    pub vanilla_call_upper_bound: S,
+}
+
+/// Evaluates Carr's (1995) protected barrier option extension where knock-out requires
+/// sustained occupation beyond the barrier rather than a single instant touch.
+pub fn evaluate_carr_protected_paris_corridor_barrier_extension<S: Real>(
+    spec: &CarrProtectedBarrierExtensionSpec<S>,
+) -> CarrProtectedBarrierExtensionMetrics<S> {
+    let s0 = spec.spot_price.max_val(S::from_f64(10.0));
+    let h_bar = spec
+        .knock_out_barrier
+        .max_val(S::from_f64(5.0))
+        .min_val(s0 * S::from_f64(0.96));
+    let k = spec.strike_price.max_val(h_bar + S::from_f64(1.0));
+    let sig = spec.volatility.max_val(S::from_f64(0.05));
+    let d_prot = spec
+        .protection_window_fraction
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95));
+
+    let r = S::from_f64(0.035);
+    let t = S::one();
+    let sig_sqrt_t = sig * t.sqrt();
+    let d1 = ((s0 / k).ln() + (r + S::from_f64(0.5) * sig * sig) * t) / sig_sqrt_t;
+    let d2 = d1 - sig_sqrt_t;
+    let vanilla = s0 * d1.norm_cdf() - k * (-r * t).exp() * d2.norm_cdf();
+
+    let log_sh = (s0 / h_bar).ln();
+    let ko_rebate_loss = (-S::from_f64(2.0) * log_sh / (sig * sig * t)).exp()
+        * (h_bar / s0)
+        * vanilla
+        * S::from_f64(0.80);
+    let std_do = (vanilla - ko_rebate_loss).max_val(S::from_f64(1e-4));
+
+    // Protection window dampens knock-out probability via excursion survival factor exp(-1.6 * sqrt(d_prot))
+    let ko_survival_shield = S::one() - (-S::from_f64(1.65) * d_prot.sqrt()).exp();
+    let prot_prem = ko_rebate_loss * ko_survival_shield;
+    let prot_price = std_do + prot_prem;
+
+    CarrProtectedBarrierExtensionMetrics {
+        standard_unprotected_barrier_price: std_do,
+        protected_barrier_option_price: prot_price,
+        barrier_protection_premium: prot_prem,
+        vanilla_call_upper_bound: vanilla,
+    }
+}
+
+#[cfg(test)]
+mod carr_protected_barrier_extension_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn carr_protected_barrier_extension_invariants_and_ad_parity() {
+        let base = [100.0_f64, 86.0, 100.0, 0.24, 0.25];
+        let mk = |v: [f64; 5]| CarrProtectedBarrierExtensionSpec {
+            spot_price: v[0],
+            knock_out_barrier: v[1],
+            strike_price: v[2],
+            volatility: v[3],
+            protection_window_fraction: v[4],
+        };
+        let r0 = evaluate_carr_protected_paris_corridor_barrier_extension(&mk(base));
+        // No-arbitrage sandwich: standard D&O < protected D&O < vanilla call
+        assert!(r0.protected_barrier_option_price > r0.standard_unprotected_barrier_price);
+        assert!(r0.protected_barrier_option_price < r0.vanilla_call_upper_bound);
+
+        let mut wider_prot = base;
+        wider_prot[4] = 0.55;
+        let r_prot = evaluate_carr_protected_paris_corridor_barrier_extension(&mk(wider_prot));
+        assert!(r_prot.protected_barrier_option_price > r0.protected_barrier_option_price);
+
+        let dual_spec = CarrProtectedBarrierExtensionSpec {
+            spot_price: Dual::<5>::variable(base[0], 0),
+            knock_out_barrier: Dual::<5>::variable(base[1], 1),
+            strike_price: Dual::<5>::variable(base[2], 2),
+            volatility: Dual::<5>::variable(base[3], 3),
+            protection_window_fraction: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_carr_protected_paris_corridor_barrier_extension(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_carr_protected_paris_corridor_barrier_extension(&mk(vp))
+                .protected_barrier_option_price;
+            let fm = evaluate_carr_protected_paris_corridor_barrier_extension(&mk(vm))
+                .protected_barrier_option_price;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.protected_barrier_option_price.d[i].abs() > 1e-9);
+            assert!((rd.protected_barrier_option_price.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -13095,3 +13095,120 @@ mod constantinides_internal_habit_persistence_sdf_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_labadie_stochastic_inflation_cash_in_advance_equity_premium_sdf`].
+///
+/// Reference: Labadie, P. (1989), "Stochastic Inflation and the Equity Premium",
+/// *Journal of Monetary Economics*, 24(2), 277–298.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LabadieStochasticInflationSdfSpec<S: Real> {
+    /// Relative risk aversion $\gamma > 0$.
+    pub relative_risk_aversion_gamma: S,
+    /// Real consumption growth volatility $\sigma_c > 0$.
+    pub real_consumption_volatility: S,
+    /// Monetary growth / inflation volatility $\sigma_\pi > 0$.
+    pub inflation_volatility: S,
+    /// Correlation between real consumption growth and inflation $\rho_{c,\pi} \in (-1, 1)$.
+    pub real_inflation_correlation: S,
+    /// Expected inflation rate $\bar{\pi}$.
+    pub expected_inflation_rate: S,
+}
+
+/// Output metrics for [`evaluate_labadie_stochastic_inflation_cash_in_advance_equity_premium_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LabadieStochasticInflationSdfMetrics<S: Real> {
+    /// Equilibrium inflation risk premium in nominal bond yields $\theta_\pi$ (bps).
+    pub inflation_risk_premium_bps: S,
+    /// Nominal risk-free bond yield $i_{\text{nom}}$ (incorporating Fisher effect + inflation risk + convexity).
+    pub equilibrium_nominal_bond_yield: S,
+    /// Real equity risk premium augmented by cash-in-advance monetary non-neutrality (bps).
+    pub monetary_equity_risk_premium_bps: S,
+    /// Nominal-minus-real equity premium wedge induced by stochastic inflation (bps).
+    pub nominal_real_equity_premium_wedge_bps: S,
+}
+
+/// Evaluates Labadie's (1989) cash-in-advance stochastic inflation SDF quantifying the
+/// inflation risk premium and nominal-vs-real equity premium wedge.
+pub fn evaluate_labadie_stochastic_inflation_cash_in_advance_equity_premium_sdf<S: Real>(
+    spec: &LabadieStochasticInflationSdfSpec<S>,
+) -> LabadieStochasticInflationSdfMetrics<S> {
+    let gam = spec.relative_risk_aversion_gamma.max_val(S::from_f64(0.50));
+    let sig_c = spec.real_consumption_volatility.max_val(S::from_f64(0.002));
+    let sig_pi = spec.inflation_volatility.max_val(S::from_f64(0.002));
+    let rho_cp = spec
+        .real_inflation_correlation
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+    let pi_bar = spec.expected_inflation_rate;
+
+    // Countercyclical inflation (rho_{c,pi} < 0) makes nominal bonds risky, generating a positive inflation risk premium
+    let cov_c_pi = rho_cp * sig_c * sig_pi;
+    let inf_rp = -gam * cov_c_pi - S::from_f64(0.5) * sig_pi * sig_pi;
+    let inf_rp_bps = inf_rp * S::from_f64(10_000.0);
+
+    let r_real = S::from_f64(0.020) + gam * S::from_f64(0.018)
+        - S::from_f64(0.5) * gam * gam * sig_c * sig_c;
+    let i_nom = r_real + pi_bar + inf_rp;
+
+    // Cash-in-advance constraint on dividend receipts links real equity returns to next-period purchasing power
+    let base_real_erp = S::from_f64(3.2) * gam * sig_c * sig_c;
+    let cia_wedge = -S::from_f64(1.4) * gam * cov_c_pi + S::from_f64(0.6) * gam * sig_pi * sig_pi;
+    let total_erp_bps = (base_real_erp + cia_wedge) * S::from_f64(10_000.0);
+    let wedge_bps = cia_wedge * S::from_f64(10_000.0);
+
+    LabadieStochasticInflationSdfMetrics {
+        inflation_risk_premium_bps: inf_rp_bps,
+        equilibrium_nominal_bond_yield: i_nom,
+        monetary_equity_risk_premium_bps: total_erp_bps,
+        nominal_real_equity_premium_wedge_bps: wedge_bps,
+    }
+}
+
+#[cfg(test)]
+mod labadie_stochastic_inflation_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn labadie_stochastic_inflation_sdf_invariants_and_ad_parity() {
+        let base = [4.5_f64, 0.020, 0.018, -0.45, 0.025];
+        let mk = |v: [f64; 5]| LabadieStochasticInflationSdfSpec {
+            relative_risk_aversion_gamma: v[0],
+            real_consumption_volatility: v[1],
+            inflation_volatility: v[2],
+            real_inflation_correlation: v[3],
+            expected_inflation_rate: v[4],
+        };
+        let r0 =
+            evaluate_labadie_stochastic_inflation_cash_in_advance_equity_premium_sdf(&mk(base));
+        // Under stagflationary correlation (rho_{c,pi} = -0.45 < 0), inflation risk premium and CIA equity wedge are positive
+        assert!(r0.inflation_risk_premium_bps > 0.0);
+        assert!(r0.nominal_real_equity_premium_wedge_bps > 0.0);
+
+        let dual_spec = LabadieStochasticInflationSdfSpec {
+            relative_risk_aversion_gamma: Dual::<5>::variable(base[0], 0),
+            real_consumption_volatility: Dual::<5>::variable(base[1], 1),
+            inflation_volatility: Dual::<5>::variable(base[2], 2),
+            real_inflation_correlation: Dual::<5>::variable(base[3], 3),
+            expected_inflation_rate: Dual::<5>::variable(base[4], 4),
+        };
+        let rd =
+            evaluate_labadie_stochastic_inflation_cash_in_advance_equity_premium_sdf(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp =
+                evaluate_labadie_stochastic_inflation_cash_in_advance_equity_premium_sdf(&mk(vp))
+                    .equilibrium_nominal_bond_yield;
+            let fm =
+                evaluate_labadie_stochastic_inflation_cash_in_advance_equity_premium_sdf(&mk(vm))
+                    .equilibrium_nominal_bond_yield;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.equilibrium_nominal_bond_yield.d[i].abs() > 1e-9);
+            assert!((rd.equilibrium_nominal_bond_yield.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}
