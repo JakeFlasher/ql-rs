@@ -60,6 +60,16 @@ def require_local_inputs() -> None:
                 f"{path.relative_to(ROOT)} is at {actual}, expected pinned commit {revision}; "
                 "run scripts/restore_local_dependencies.sh"
             )
+        dirty = subprocess.run(
+            ["git", "-C", str(path), "status", "--short", "--untracked-files=no"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        if dirty:
+            raise SystemExit(
+                f"{path.relative_to(ROOT)} has tracked modifications; restore the pinned checkout"
+            )
 
 
 def main() -> int:
