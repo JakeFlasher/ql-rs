@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Ross (1976) / Connor–Korajczyk (1986, 1988) Asymptotic Principal

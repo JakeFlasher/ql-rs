@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 #[derive(Clone, Debug)]
 pub struct OharaGlostenMilgromSequentialSpec<T: Real = f64> {

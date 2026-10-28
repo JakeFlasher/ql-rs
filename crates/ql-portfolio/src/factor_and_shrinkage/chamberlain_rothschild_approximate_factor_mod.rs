@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Chamberlain & Rothschild (1983, *Econometrica*

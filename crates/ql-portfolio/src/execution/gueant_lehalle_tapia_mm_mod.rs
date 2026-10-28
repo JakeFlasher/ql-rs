@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Guéant, Lehalle & Fernandez-Tapia (2012, *Mathematics and

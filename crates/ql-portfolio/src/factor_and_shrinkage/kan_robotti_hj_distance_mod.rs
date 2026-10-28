@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Kan & Robotti (2008, *J. Empirical Finance* 15(4); 2009, *RFS* 22(9))

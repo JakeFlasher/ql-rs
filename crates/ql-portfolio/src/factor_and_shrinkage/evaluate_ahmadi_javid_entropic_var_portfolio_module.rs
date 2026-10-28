@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 #[derive(Clone, Debug)]
 pub struct AhmadiJavidEntropicVarPortfolioSpec<T: Real = f64> {

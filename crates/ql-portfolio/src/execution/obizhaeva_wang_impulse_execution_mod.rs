@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Obizhaeva & Wang (2013, *J. Financial Markets* 16(1)) and

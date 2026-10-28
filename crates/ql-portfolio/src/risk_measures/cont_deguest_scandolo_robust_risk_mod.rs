@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Cont, Deguest & Scandolo (2010, *Mathematical Finance* 20(4))

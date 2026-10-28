@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Gatheral (2010, *Quantitative Finance* 10(7),

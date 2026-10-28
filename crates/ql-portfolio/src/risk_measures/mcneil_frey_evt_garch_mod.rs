@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the McNeil & Frey (2000, *Journal of Empirical Finance* 7(3),

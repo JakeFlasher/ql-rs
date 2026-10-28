@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the MacLean, Thorp & Ziemba (2010) / Grossman & Zhou (1993, *Math. Finance*)

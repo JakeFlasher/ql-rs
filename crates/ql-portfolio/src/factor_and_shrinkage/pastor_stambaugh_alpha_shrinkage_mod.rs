@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Pástor & Stambaugh (1999, *J. Finance* 54(1); 2000, *J. Finance* 55(1))

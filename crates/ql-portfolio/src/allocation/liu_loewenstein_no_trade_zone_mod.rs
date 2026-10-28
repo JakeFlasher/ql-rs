@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Liu & Loewenstein (2002, *Review of Financial

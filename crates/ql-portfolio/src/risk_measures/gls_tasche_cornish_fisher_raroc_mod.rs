@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Gouriéroux, Laurent & Scaillet (2000, *J. Empirical Finance*) /

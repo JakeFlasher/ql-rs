@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Cherny & Madan (2009, *Review of Financial Studies*

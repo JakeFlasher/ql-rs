@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 #[derive(Clone, Copy, Debug)]
 pub struct FoucaultKyleEkopPinSpec<T: Real = f64> {

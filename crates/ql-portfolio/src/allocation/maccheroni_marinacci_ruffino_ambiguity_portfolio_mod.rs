@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Maccheroni, Marinacci & Ruffino (2013, *Econometrica*

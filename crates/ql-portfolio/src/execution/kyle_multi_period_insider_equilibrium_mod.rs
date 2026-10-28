@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Kyle (1985, Econometrica 53(6), Theorem 2) / Back & Baruch (2004)

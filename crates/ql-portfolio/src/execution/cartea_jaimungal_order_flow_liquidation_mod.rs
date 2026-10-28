@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Cartea, Jaimungal & Penalva (2015, *Algorithmic and

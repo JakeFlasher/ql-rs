@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the He & Litterman (1999) / Meucci (2005, Ch. 9; 2010) institutional

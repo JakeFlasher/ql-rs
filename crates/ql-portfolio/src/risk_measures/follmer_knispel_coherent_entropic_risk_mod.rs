@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Föllmer & Knispel (2011, *Finance and Stochastics*

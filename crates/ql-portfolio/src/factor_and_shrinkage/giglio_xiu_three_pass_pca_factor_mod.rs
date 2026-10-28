@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Giglio & Xiu (2021, *Journal of Political Economy*

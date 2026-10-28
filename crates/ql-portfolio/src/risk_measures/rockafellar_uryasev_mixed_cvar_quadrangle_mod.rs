@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 use ql_math::norm_pdf;
 

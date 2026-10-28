@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Alfonsi–Fruth–Schied (2010) / Gatheral–Schied–Slynko (2012)

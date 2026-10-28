@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Lettau & Pelger (2020, *Review of Financial Studies*

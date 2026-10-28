@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Aumann & Serrano (2008, *Journal of Political

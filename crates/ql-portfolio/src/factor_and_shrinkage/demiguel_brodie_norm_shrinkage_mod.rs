@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the DeMiguel, Garlappi, Nogales & Uppal (2009, *Management Science*

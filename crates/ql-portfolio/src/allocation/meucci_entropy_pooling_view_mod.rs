@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Meucci (2008, *Risk* 21(9), *"Fully Flexible Views: Theory

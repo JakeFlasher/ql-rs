@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Schied & Schöneborn (2009, *Finance and Stochastics*

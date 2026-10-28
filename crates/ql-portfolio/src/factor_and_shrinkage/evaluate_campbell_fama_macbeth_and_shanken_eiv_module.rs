@@ -1,4 +1,3 @@
-
 #![allow(
     clippy::needless_range_loop,
     clippy::assign_op_pattern,
