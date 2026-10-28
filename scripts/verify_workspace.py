@@ -72,6 +72,29 @@ def require_local_inputs() -> None:
             )
 
 
+def require_no_duplicate_dependencies() -> None:
+    """Keep the lockfile's dependency graph free of duplicate normal crates.
+
+    This is intentionally separate from cargo-deny: cargo-deny reports the
+    policy view, while `cargo tree -d` is the direct graph invariant that
+    protects compile time and proc-macro consistency. Platform-specific
+    duplicates are outside the default workspace target and are not hidden by
+    this check.
+    """
+    result = subprocess.run(
+        ["cargo", "tree", "-d", "-e", "normal"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    if result.stdout.strip():
+        raise SystemExit(
+            "duplicate normal dependencies detected; inspect `cargo tree -d -e normal`\n"
+            + result.stdout
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -96,6 +119,7 @@ def main() -> int:
         ["cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"],
         quiet=True,
     )
+    require_no_duplicate_dependencies()
     run(["cargo", "fmt", "--all", "--", "--check"])
     run(["cargo", "check", "--workspace", "--all-targets"])
     run(["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"])

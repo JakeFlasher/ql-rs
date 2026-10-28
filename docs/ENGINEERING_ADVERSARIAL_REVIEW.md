@@ -373,6 +373,9 @@ future lockfile refresh from silently reintroducing the `syn` 3 split.
 The full release gate and benchmark synchronization were rerun after the
 dependency change; all 150 parity suites passed and the generated reports are
 committed at `c4c6f98`.
+The verification runner now also fails directly on non-empty
+`cargo tree -d -e normal`, preventing a later lockfile refresh from silently
+reintroducing duplicate normal dependencies.
 
 ## Owner-approved future work
 

@@ -127,3 +127,6 @@ Stage 9 is complete: exact workspace pins for `serde = 1.0.228` and
 duplicate dependency warning is gone from `cargo tree -d` and cargo-deny;
 release tests, benchmark parity, strict warning gates, and report
 synchronization remain green in commit `c4c6f98`.
+The verification runner now enforces `cargo tree -d -e normal` as a direct
+compile-graph invariant so future lockfile updates cannot silently regress
+this result.
