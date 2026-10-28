@@ -346,10 +346,10 @@ implementation naming now reflects that it is source-owned internal code, and
 strict typed adapters cover portfolio, scripts, reverse-mode tape,
 interpolation, and curve construction without changing numerical behavior.
 
-The only non-actionable dependency warning is the two-version `syn` graph
-(`syn` 2 via nalgebra macros and `syn` 3 via current serde/volsurf). It is
-external to ql-rs source and is retained as a cargo-deny warning rather than
-forcing a potentially incompatible dependency downgrade.
+The previously documented duplicate-`syn` warning is resolved: the workspace
+pins `serde = 1.0.228` and `thiserror = 2.0.18`, whose derive stacks share the
+`syn` 2 line used by nalgebra. `cargo tree -d` is now empty under the pinned
+lockfile, so no dependency warning remains in the current graph.
 
 ## Stage 8 closure — clean-tree reproducibility re-audit
 
@@ -359,8 +359,8 @@ The repository now ignores Python verification caches, and the same audit was
 rerun successfully with `scripts/verify_workspace.py --clean`. Registry IDs,
 report IDs, module ownership, script syntax, formatting, clippy, rustdoc,
 metadata, cargo-deny, and pinned dependency provenance are all clean. The
-cargo-deny duplicate-`syn` warning remains the documented external dependency
-exception described in Stage 7; it is not ql-rs source debt.
+duplicate-`syn` warning documented in Stage 7 is now resolved by the pinned
+derive-stack versions.
 
 ## Owner-approved future work
 

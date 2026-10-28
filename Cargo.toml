@@ -34,8 +34,8 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/JakeFlasher/ql-rs"
 
 [workspace.dependencies]
-thiserror = "2"
-serde = { version = "1", features = ["derive"] }
+thiserror = "=2.0.18"
+serde = { version = "=1.0.228", features = ["derive"] }
 smallvec = { version = "1", features = ["serde"] }
 nalgebra = "0.34"
 libm = "0.2.16"
