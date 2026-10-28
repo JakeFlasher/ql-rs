@@ -105,20 +105,21 @@ but it can turn invalid quotes into apparently valid downstream results. The
 fallback is acceptable for a demo-only display, not as a production valuation
 contract.
 
-**Safe action taken:** `MarketSnapshot::try_to_market_context` now exposes a
-strict method returning the calibration error, while the existing
+**Safe action taken:** `MarketSnapshot::try_to_market_context_typed` (with the
+legacy `String` adapter) exposes calibration errors, while the existing
 `to_market_context` method remains the explicitly documented best-effort UI
 adapter. Existing behavior is preserved and production callers have a strict
 path.
 
 ### F-05 — Generated monoliths are the dominant maintainability risk (high, mitigated)
 
-The largest tracked files are `ql-benches/src/suites.rs` (29,323 lines),
-`ql-terminal/src/lib.rs` (27,946), `ql-xva/src/csa_and_wwr.rs` (14,124),
-`ql-models/src/macro_asset_pricing.rs` (13,920), and
-`ql-dml/src/econometrics.rs` (13,483). The benchmark and terminal registries
-also require manual parallel edits. This increases merge conflicts, makes
-review diffs effectively unreadable, and lets stale counts/comments survive.
+The largest tracked implementation files are the intentionally internal
+`ql-benches/src/suites_generated.rs` (28,880 lines), focused terminal metric
+include files (each at most about 3,000 lines), and domain source files in the
+4,000--6,200 line range. The generated benchmark registry and long-form suite
+names still require validation rather than hand-editing. Without those checks,
+large generated diffs make review difficult and let stale counts/comments
+survive.
 
 **Safe action taken:** Suites 149 and 150 were mechanically extracted into
 `ql-benches/src/suite149.rs` and `suite150.rs`, the benchmark registry was
