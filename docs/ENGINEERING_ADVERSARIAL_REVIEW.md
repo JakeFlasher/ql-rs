@@ -19,8 +19,8 @@ reasonable for a performance-oriented numerical engine. The useful minimum is
 not “many tests”: it is a small number of deterministic checks that cover
 registry completeness, finite outputs, domain invariants, AD/FD parity,
 dependency reproducibility, and release-toolchain behavior. The existing tree
-currently contains approximately **304,791 source lines, 1,606 unit tests, and
-483 integration tests**; this review therefore treats test volume as a
+currently contains approximately **305,251 source lines, 1,606 unit tests, and
+250 integration tests**; this review therefore treats test volume as a
 maintainability cost and does not add broad generated test families.
 
 ## Evidence collected
@@ -45,7 +45,7 @@ regime.
 
 ## Findings
 
-### F-01 — Clean-clone reproducibility is incomplete (critical)
+### F-01 — Clean-clone reproducibility is incomplete (critical, mitigated)
 
 `Cargo.toml` declares `implied-vol = { path = "repos/implied-vol" }` and
 `volsurf = { path = "repos/volsurf" }`, while `.gitignore` ignores the entire
@@ -200,7 +200,7 @@ performance; crate-local typed errors remain the preferred design.
 ### F-12 — Test volume is high but the signal is uneven (medium, mitigated)
 
 The source tree contains about 1,606 unit tests and integration targets add
-about 483 more. Many generated tests repeat the same AD-vs-FD shape and large
+about 250 more. Many generated domain tests repeat the same AD-vs-FD shape and large
 benchmark integration tests rerun broad suites. This raises compile and review
 cost without proving coverage of malformed bytecode, cache invalidation,
 missing path dependencies, or CLI parsing.
