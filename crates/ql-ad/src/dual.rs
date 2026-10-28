@@ -52,6 +52,17 @@ impl<const N: usize> Dual<N> {
     pub fn seed(val: f64, index: usize) -> Self {
         Self::variable(val, index)
     }
+
+    /// Fallible variable seeding for callers whose lane index is dynamic.
+    ///
+    /// The legacy [`Self::variable`] constructor remains allocation-free and
+    /// preserves its compatibility behavior for out-of-range indices.
+    pub fn try_variable(val: f64, index: usize) -> Option<Self> {
+        (index < N).then(|| Self::variable(val, index))
+    }
+
+    /// Seed one derivative lane. An out-of-range index preserves the legacy
+    /// constant result; use [`Self::try_variable`] when the index is dynamic.
     pub fn variable(val: f64, index: usize) -> Self {
         let mut d = [0.0; N];
         if index < N {
