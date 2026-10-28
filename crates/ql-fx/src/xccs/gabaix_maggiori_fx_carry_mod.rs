@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Gabaix & Maggiori (2015, *QJE* 130(3)) imperfect international

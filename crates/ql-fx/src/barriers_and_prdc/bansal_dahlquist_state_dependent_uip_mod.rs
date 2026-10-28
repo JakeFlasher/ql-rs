@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Bansal & Dahlquist (2000, *Journal of Business*

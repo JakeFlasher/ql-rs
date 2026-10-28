@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Baba, Packer & Nagano (2008, *BIS*) and Du, Tepper & Verdelhan

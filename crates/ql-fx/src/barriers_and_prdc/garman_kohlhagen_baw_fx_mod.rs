@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Garman & Kohlhagen (1983, *JIMF* 2(3)), Biger & Hull (1983),

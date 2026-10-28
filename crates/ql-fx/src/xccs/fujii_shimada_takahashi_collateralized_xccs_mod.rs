@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Fujii, Shimada & Takahashi (2010) / Piterbarg (2012)

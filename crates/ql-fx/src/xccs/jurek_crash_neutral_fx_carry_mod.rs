@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Jurek (2014, *Journal of Finance* 69(3), 935–981)

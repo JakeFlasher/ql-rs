@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Wystup (2017, *FX Options and Structured Products*, 2nd ed.,

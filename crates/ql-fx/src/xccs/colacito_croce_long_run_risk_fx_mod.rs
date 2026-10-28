@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Colacito & Croce (2011, *Journal of Political

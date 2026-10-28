@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Backus, Foresi & Telmer (2001, *Journal of Finance*

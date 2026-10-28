@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Piterbarg (2006, *Risk* 19(5), *"Smiling Hybrids"*), Sippel &

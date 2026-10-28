@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Ready, Roussanov & Ward (2017, *Journal of

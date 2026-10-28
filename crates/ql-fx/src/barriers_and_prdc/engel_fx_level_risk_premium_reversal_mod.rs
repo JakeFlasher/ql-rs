@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Engel (2016, *American Economic Review* 106(2),

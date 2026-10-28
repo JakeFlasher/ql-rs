@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Lustig, Roussanov & Verdelhan (2011, *Review of Financial
