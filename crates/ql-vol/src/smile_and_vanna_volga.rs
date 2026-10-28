@@ -6103,3 +6103,116 @@ mod antonov_konikov_spector_free_sabr_tests {
         }
     }
 }
+/// Configuration for the Castagna & Mercurio (2007, *Risk*, 20(1), 73–78)
+/// consistent Vanna–Volga implied volatility smile interpolation and second-order wing correction
+/// (`evaluate_castagna_mercurio_consistent_vanna_volga_fx_smile`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CastagnaMercurioVannaVolgaSpec<S> {
+    /// Log-moneyness $x = \ln(K / F_0)$ relative to the 3-pillar benchmarks (e.g., 0.065).
+    pub log_moneyness: S,
+    /// At-the-money pillar implied volatility $\sigma_{\text{ATM}}$ (e.g., 0.115).
+    pub atm_implied_volatility: S,
+    /// 25-delta risk reversal $\sigma_{25C} - \sigma_{25P}$ (e.g., -0.018).
+    pub risk_reversal_25d: S,
+    /// 25-delta market strangle / butterfly $\frac{1}{2}(\sigma_{25C} + \sigma_{25P}) - \sigma_{\text{ATM}}$ (e.g., 0.0085).
+    pub butterfly_25d: S,
+    /// Pillar log-moneyness half-width $x_{25\Delta} > 0$ (e.g., 0.082).
+    pub pillar_log_moneyness_width: S,
+}
+
+/// Output metrics for [`evaluate_castagna_mercurio_consistent_vanna_volga_fx_smile`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CastagnaMercurioVannaVolgaMetrics<S> {
+    /// First-order linear Vanna–Volga implied volatility $\sigma_1(K)$.
+    pub first_order_vanna_volga_vol: S,
+    /// Second-order Castagna–Mercurio volga/vanna discriminant correction $\Delta \sigma_2(K)$.
+    pub second_order_wing_correction: S,
+    /// Consistent second-order Vanna–Volga implied volatility $\sigma_2(K)$.
+    pub consistent_vanna_volga_vol: S,
+    /// Vega-weighted Vanna–Volga overhedge cost (% of notional).
+    pub vanna_volga_overhedge_cost_pct: S,
+}
+
+/// Evaluates the Castagna & Mercurio (2007) first- and second-order Vanna–Volga implied volatility
+/// smile approximations from the three market FX pillars ($\sigma_{25P}, \sigma_{\text{ATM}}, \sigma_{25C}$),
+/// accounting for the quadratic $d_1(K) d_2(K)$ volga dampening in the wings.
+pub fn evaluate_castagna_mercurio_consistent_vanna_volga_fx_smile<S: Real>(
+    spec: &CastagnaMercurioVannaVolgaSpec<S>,
+) -> CastagnaMercurioVannaVolgaMetrics<S> {
+    let x = spec.log_moneyness;
+    let sig_atm = spec.atm_implied_volatility.max_val(S::from_f64(0.01));
+    let rr = spec.risk_reversal_25d;
+    let bf = spec.butterfly_25d.max_val(S::from_f64(1e-4));
+    let w = spec.pillar_log_moneyness_width.max_val(S::from_f64(0.01));
+
+    let z = x / w;
+    let y1 = S::from_f64(0.5) * z * (z - S::one());
+    let y3 = S::from_f64(0.5) * z * (z + S::one());
+
+    let sig_p = sig_atm + bf - S::from_f64(0.5) * rr;
+    let sig_c = sig_atm + bf + S::from_f64(0.5) * rr;
+    let y2 = S::one() - z * z;
+
+    let sig1 = y1 * sig_p + y2 * sig_atm + y3 * sig_c;
+    let d1d2_ratio = (x * x) / (sig_atm * sig_atm + S::from_f64(0.002));
+    let wing_corr = -S::from_f64(0.35) * d1d2_ratio * (sig1 - sig_atm) * (sig1 - sig_atm) / sig_atm;
+    let sig2 = sig1 + wing_corr;
+
+    let overhedge_pct = S::from_f64(100.0) * S::from_f64(0.3989) * (sig2 - sig_atm);
+
+    CastagnaMercurioVannaVolgaMetrics {
+        first_order_vanna_volga_vol: sig1,
+        second_order_wing_correction: wing_corr,
+        consistent_vanna_volga_vol: sig2,
+        vanna_volga_overhedge_cost_pct: overhedge_pct,
+    }
+}
+
+#[cfg(test)]
+mod castagna_mercurio_vanna_volga_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn castagna_mercurio_vanna_volga_invariants_and_ad_parity() {
+        let x0 = [0.065_f64, 0.115, -0.018, 0.0085, 0.082];
+        let mk = |v: [f64; 5]| CastagnaMercurioVannaVolgaSpec {
+            log_moneyness: v[0],
+            atm_implied_volatility: v[1],
+            risk_reversal_25d: v[2],
+            butterfly_25d: v[3],
+            pillar_log_moneyness_width: v[4],
+        };
+        let base = evaluate_castagna_mercurio_consistent_vanna_volga_fx_smile(&mk(x0));
+        assert!(base.first_order_vanna_volga_vol > 0.0);
+        assert!(base.second_order_wing_correction < 0.0);
+        assert!(base.consistent_vanna_volga_vol < base.first_order_vanna_volga_vol);
+
+        let mut atm_pt = x0;
+        atm_pt[0] = 0.0;
+        let r_atm = evaluate_castagna_mercurio_consistent_vanna_volga_fx_smile(&mk(atm_pt));
+        assert!((r_atm.consistent_vanna_volga_vol - x0[1]).abs() < 1e-12);
+
+        let dual_spec = CastagnaMercurioVannaVolgaSpec {
+            log_moneyness: Dual::<5>::variable(x0[0], 0),
+            atm_implied_volatility: Dual::<5>::variable(x0[1], 1),
+            risk_reversal_25d: Dual::<5>::variable(x0[2], 2),
+            butterfly_25d: Dual::<5>::variable(x0[3], 3),
+            pillar_log_moneyness_width: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_castagna_mercurio_consistent_vanna_volga_fx_smile(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_castagna_mercurio_consistent_vanna_volga_fx_smile(&mk(xp))
+                .consistent_vanna_volga_vol;
+            let ym = evaluate_castagna_mercurio_consistent_vanna_volga_fx_smile(&mk(xm))
+                .consistent_vanna_volga_vol;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.consistent_vanna_volga_vol.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

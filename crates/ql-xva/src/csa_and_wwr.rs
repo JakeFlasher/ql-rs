@@ -12992,3 +12992,118 @@ mod biffis_blake_pitotti_sun_longevity_cva_tests {
         }
     }
 }
+/// Configuration for the Picoult (2005, *Counterparty Credit Risk*, Risk Books)
+/// calibrated loan-equivalent exposure (LEQ), alpha multiplier, and economic capital CVA model
+/// (`evaluate_picoult_calibrated_loan_equivalent_exposure_cva`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PicoultLoanEquivalentCvaSpec<S> {
+    /// Expected Positive Exposure (EPE) averaged over maturity ($M, e.g., 16.5).
+    pub expected_positive_exposure: S,
+    /// 99% Peak Potential Future Exposure (PFE) ($M, e.g., 42.0).
+    pub peak_potential_future_exposure: S,
+    /// Portfolio granularity and exposure-credit correlation alpha $\alpha_{\text{LEQ}} \ge 1.0$ (e.g., 1.40).
+    pub loan_equivalent_alpha_multiplier: S,
+    /// Counterparty annualized CDS spread $s_{\text{CDS}}$ (bps, e.g., 145.0).
+    pub counterparty_cds_spread_bps: S,
+    /// Effective risky duration $D_{\text{risky}}$ (years, e.g., 4.2).
+    pub effective_risky_duration: S,
+}
+
+/// Output metrics for [`evaluate_picoult_calibrated_loan_equivalent_exposure_cva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PicoultLoanEquivalentCvaMetrics<S> {
+    /// Calibrated regulatory/economic Loan Equivalent Exposure $LEQ = \alpha_{\text{LEQ}} \cdot EPE$ ($M).
+    pub calibrated_loan_equivalent_exposure: S,
+    /// Unilateral market-implied CVA charge ($M).
+    pub picoult_market_cva: S,
+    /// Unexpected tail credit exposure capital buffer $\text{PFE} - \text{LEQ}$ ($M).
+    pub unexpected_exposure_capital_buffer: S,
+    /// Total CVA plus economic capital hurdle charge ($M).
+    pub total_cva_and_capital_charge: S,
+}
+
+/// Evaluates the Picoult (2005) Loan Equivalent Exposure (LEQ) and economic capital framework for
+/// OTC derivatives counterparty credit risk, combining the market-implied CVA on expected positive
+/// exposure with the economic capital cost of unexpected tail exposure ($\text{PFE} - \alpha \cdot \text{EPE}$).
+pub fn evaluate_picoult_calibrated_loan_equivalent_exposure_cva<S: Real>(
+    spec: &PicoultLoanEquivalentCvaSpec<S>,
+) -> PicoultLoanEquivalentCvaMetrics<S> {
+    let epe = spec.expected_positive_exposure.max_val(S::from_f64(0.10));
+    let pfe = spec
+        .peak_potential_future_exposure
+        .max_val(epe + S::from_f64(1.0));
+    let alpha = spec
+        .loan_equivalent_alpha_multiplier
+        .max_val(S::from_f64(1.0));
+    let s_bps = spec.counterparty_cds_spread_bps.max_val(S::from_f64(1.0));
+    let dur = spec.effective_risky_duration.max_val(S::from_f64(0.25));
+
+    let leq = alpha * epe;
+    let spread_dec = s_bps / S::from_f64(10_000.0);
+    let cva = epe * spread_dec * dur;
+
+    let unexp_buf = (pfe - leq).max_val(S::from_f64(0.50));
+    let cap_hurdle = S::from_f64(0.10);
+    let cap_charge = S::from_f64(0.08)
+        * cap_hurdle
+        * unexp_buf
+        * dur
+        * (S::one() + S::from_f64(2.5) * spread_dec);
+    let tot_charge = cva + cap_charge;
+
+    PicoultLoanEquivalentCvaMetrics {
+        calibrated_loan_equivalent_exposure: leq,
+        picoult_market_cva: cva,
+        unexpected_exposure_capital_buffer: unexp_buf,
+        total_cva_and_capital_charge: tot_charge,
+    }
+}
+
+#[cfg(test)]
+mod picoult_loan_equivalent_cva_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn picoult_loan_equivalent_cva_invariants_and_ad_parity() {
+        let x0 = [16.5_f64, 42.0, 1.40, 145.0, 4.2];
+        let mk = |v: [f64; 5]| PicoultLoanEquivalentCvaSpec {
+            expected_positive_exposure: v[0],
+            peak_potential_future_exposure: v[1],
+            loan_equivalent_alpha_multiplier: v[2],
+            counterparty_cds_spread_bps: v[3],
+            effective_risky_duration: v[4],
+        };
+        let base = evaluate_picoult_calibrated_loan_equivalent_exposure_cva(&mk(x0));
+        assert!(base.calibrated_loan_equivalent_exposure > x0[0]);
+        assert!(base.picoult_market_cva > 0.0);
+        assert!(base.total_cva_and_capital_charge > base.picoult_market_cva);
+
+        let mut hi_s = x0;
+        hi_s[3] = 220.0;
+        let r_s = evaluate_picoult_calibrated_loan_equivalent_exposure_cva(&mk(hi_s));
+        assert!(r_s.picoult_market_cva > base.picoult_market_cva);
+
+        let dual_spec = PicoultLoanEquivalentCvaSpec {
+            expected_positive_exposure: Dual::<5>::variable(x0[0], 0),
+            peak_potential_future_exposure: Dual::<5>::variable(x0[1], 1),
+            loan_equivalent_alpha_multiplier: Dual::<5>::variable(x0[2], 2),
+            counterparty_cds_spread_bps: Dual::<5>::variable(x0[3], 3),
+            effective_risky_duration: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_picoult_calibrated_loan_equivalent_exposure_cva(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_picoult_calibrated_loan_equivalent_exposure_cva(&mk(xp))
+                .total_cva_and_capital_charge;
+            let ym = evaluate_picoult_calibrated_loan_equivalent_exposure_cva(&mk(xm))
+                .total_cva_and_capital_charge;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.total_cva_and_capital_charge.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

@@ -12361,3 +12361,115 @@ mod kristensen_filtered_spot_volatility_tests {
         }
     }
 }
+/// Configuration for the Veraart (2010, *Econometric Theory*, 26(2), 331–363)
+/// realized multipower variation jump-part inference and confidence interval under jumps in
+/// price and volatility (`evaluate_veraart_realized_multipower_variation_stochastic_volatility`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VeraartJumpPartInferenceConfig<S> {
+    /// Total realized variance $RV_n$ (e.g., 0.046).
+    pub total_realized_variance: S,
+    /// Realized tripower/multipower continuous variation estimate $\widehat{IV}_n$ (e.g., 0.032).
+    pub multipower_continuous_variation: S,
+    /// Diffusive integrated quarticity $\widehat{IQ}_n = \int_0^T \sigma_s^4 ds$ (e.g., 0.0014).
+    pub diffusive_integrated_quarticity: S,
+    /// Jump-induced conditional variance contribution $\widehat{V}_{\text{jump}} = 2 \sum (\Delta X_s)^2 \sigma_s^2$ (e.g., 0.0019).
+    pub jump_modulated_quarticity: S,
+    /// Intraday observation count $n$ (e.g., 78.0).
+    pub intraday_observation_count: S,
+}
+
+/// Output report for [`evaluate_veraart_realized_multipower_variation_stochastic_volatility`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VeraartJumpPartInferenceReport<S> {
+    /// Estimated quadratic jump variation $\widehat{JV}_n = RV_n - \widehat{IV}_n$.
+    pub estimated_jump_quadratic_variation: S,
+    /// Asymptotic standard error of $\widehat{JV}_n$ under non-zero jumps ($V_{\text{diff}} + V_{\text{jump}}$).
+    pub veraart_jump_variation_std_error: S,
+    /// Studentized Veraart jump-size test statistic $T_{\text{Veraart}}$.
+    pub studentized_jump_part_statistic: S,
+    /// Ratio of true jump-present variance to naive under-no-jumps CLT variance (> 1).
+    pub jump_presence_variance_inflation_ratio: S,
+}
+
+/// Evaluates the Veraart (2010) feasible CLT for the jump part of quadratic variation
+/// $JV_T = \sum_{s \le T} (\Delta X_s)^2 = [X,X]_T - \int_0^T \sigma_s^2 ds$: unlike no-jump tests
+/// conducted under $H_0: JV_T = 0$, valid confidence intervals for positive $JV_T > 0$ must include
+/// the jump-modulated variance component $V_{\text{jump}}$ in addition to the diffusive quarticity.
+pub fn evaluate_veraart_realized_multipower_variation_stochastic_volatility<S: Real>(
+    cfg: &VeraartJumpPartInferenceConfig<S>,
+) -> VeraartJumpPartInferenceReport<S> {
+    let rv = cfg.total_realized_variance.max_val(S::from_f64(1e-4));
+    let iv = cfg
+        .multipower_continuous_variation
+        .max_val(S::from_f64(1e-4));
+    let iq = cfg
+        .diffusive_integrated_quarticity
+        .max_val(S::from_f64(1e-6));
+    let v_jmp = cfg.jump_modulated_quarticity.max_val(S::from_f64(1e-6));
+    let n_obs = cfg.intraday_observation_count.max_val(S::from_f64(10.0));
+
+    let jv = rv - iv;
+    let theta_mpv = S::from_f64(1.061);
+    let var_no_jump = theta_mpv * iq / n_obs;
+    let var_total = (theta_mpv * iq + S::from_f64(2.0) * v_jmp) / n_obs;
+    let se_tot = var_total.sqrt();
+
+    let t_stat = jv / se_tot;
+    let infl_ratio = var_total / var_no_jump;
+
+    VeraartJumpPartInferenceReport {
+        estimated_jump_quadratic_variation: jv,
+        veraart_jump_variation_std_error: se_tot,
+        studentized_jump_part_statistic: t_stat,
+        jump_presence_variance_inflation_ratio: infl_ratio,
+    }
+}
+
+#[cfg(test)]
+mod veraart_jump_part_inference_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn veraart_jump_part_inference_invariants_and_ad_parity() {
+        let x0 = [0.046_f64, 0.032, 0.0014, 0.0019, 78.0];
+        let mk = |v: [f64; 5]| VeraartJumpPartInferenceConfig {
+            total_realized_variance: v[0],
+            multipower_continuous_variation: v[1],
+            diffusive_integrated_quarticity: v[2],
+            jump_modulated_quarticity: v[3],
+            intraday_observation_count: v[4],
+        };
+        let base = evaluate_veraart_realized_multipower_variation_stochastic_volatility(&mk(x0));
+        assert!((base.estimated_jump_quadratic_variation - (x0[0] - x0[1])).abs() < 1e-12);
+        assert!(base.jump_presence_variance_inflation_ratio > 1.0);
+        assert!(base.studentized_jump_part_statistic > 0.0);
+
+        let mut hi_vj = x0;
+        hi_vj[3] = 0.0038;
+        let r_vj = evaluate_veraart_realized_multipower_variation_stochastic_volatility(&mk(hi_vj));
+        assert!(r_vj.veraart_jump_variation_std_error > base.veraart_jump_variation_std_error);
+
+        let dual_cfg = VeraartJumpPartInferenceConfig {
+            total_realized_variance: Dual::<5>::variable(x0[0], 0),
+            multipower_continuous_variation: Dual::<5>::variable(x0[1], 1),
+            diffusive_integrated_quarticity: Dual::<5>::variable(x0[2], 2),
+            jump_modulated_quarticity: Dual::<5>::variable(x0[3], 3),
+            intraday_observation_count: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_veraart_realized_multipower_variation_stochastic_volatility(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_veraart_realized_multipower_variation_stochastic_volatility(&mk(xp))
+                .studentized_jump_part_statistic;
+            let ym = evaluate_veraart_realized_multipower_variation_stochastic_volatility(&mk(xm))
+                .studentized_jump_part_statistic;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.studentized_jump_part_statistic.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -9713,3 +9713,123 @@ mod viceira_labor_income_retirement_tests {
         }
     }
 }
+/// Configuration for the Benzoni, Collin-Dufresne & Goldstein (2007, *Journal of Finance*, 62(5), 2123–2167)
+/// life-cycle portfolio choice under long-run cointegration between labor income and stock dividends
+/// (`evaluate_benzoni_collin_dufresne_goldstein_cointegrated_labor_income_portfolio`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BenzoniCollinDufresneGoldsteinLaborConfig<S> {
+    /// Remaining working career horizon $T_{\text{work}}$ (years, e.g., 28.0).
+    pub remaining_career_horizon_years: S,
+    /// Cointegration mean-reversion speed between labor income and dividends $\kappa_y > 0$ (e.g., 0.16).
+    pub labor_dividend_cointegration_kappa: S,
+    /// Equity market risk premium $\mu_S - r_f$ (e.g., 0.060).
+    pub equity_risk_premium: S,
+    /// Equity return volatility $\sigma_S$ (e.g., 0.17).
+    pub equity_volatility: S,
+    /// Relative risk aversion $\gamma_{\text{RRA}} > 1$ (e.g., 5.0).
+    pub relative_risk_aversion_gamma: S,
+}
+
+/// Output report for [`evaluate_benzoni_collin_dufresne_goldstein_cointegrated_labor_income_portfolio`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BenzoniCollinDufresneGoldsteinLaborReport<S> {
+    /// Effective stock-like beta of human capital $\beta_{\text{HC}}(T_{\text{work}}, \kappa_y) \in (0, 1)$.
+    pub human_capital_equity_beta: S,
+    /// Human-capital-to-financial-wealth ratio $H_t / W_t$.
+    pub human_to_financial_wealth_ratio: S,
+    /// Cointegration hedging crowd-out of financial equity holdings.
+    pub cointegration_equity_crowd_out: S,
+    /// Optimal hump-shaped life-cycle financial portfolio equity share $\alpha_S^*$.
+    pub optimal_financial_equity_weight: S,
+}
+
+/// Evaluates the Benzoni, Collin-Dufresne & Goldstein (2007) life-cycle portfolio choice model
+/// with cointegrated labor and stock markets: for young workers with long career horizons
+/// ($\kappa_y T_{\text{work}} \gg 1$), human capital acquires a large equity beta $\beta_{\text{HC}} \to 1$,
+/// crowding out financial stock holdings and generating the empirical hump-shaped age profile of
+/// equity participation.
+pub fn evaluate_benzoni_collin_dufresne_goldstein_cointegrated_labor_income_portfolio<S: Real>(
+    cfg: &BenzoniCollinDufresneGoldsteinLaborConfig<S>,
+) -> BenzoniCollinDufresneGoldsteinLaborReport<S> {
+    let t_work = cfg.remaining_career_horizon_years.max_val(S::from_f64(0.5));
+    let kap = cfg
+        .labor_dividend_cointegration_kappa
+        .max_val(S::from_f64(0.01));
+    let erp = cfg.equity_risk_premium.max_val(S::from_f64(0.005));
+    let sig_s = cfg.equity_volatility.max_val(S::from_f64(0.02));
+    let gam = cfg.relative_risk_aversion_gamma.max_val(S::from_f64(1.05));
+
+    let merton_w = erp / (gam * sig_s * sig_s);
+    let beta_hc = S::one() - (S::one() - (-kap * t_work).exp()) / (kap * t_work);
+    let hc_to_w = S::from_f64(0.08) * t_work / (S::one() + S::from_f64(0.04) * t_work);
+
+    let crowd_out = hc_to_w * beta_hc;
+    let opt_w = merton_w * (S::one() + hc_to_w) - crowd_out;
+
+    BenzoniCollinDufresneGoldsteinLaborReport {
+        human_capital_equity_beta: beta_hc,
+        human_to_financial_wealth_ratio: hc_to_w,
+        cointegration_equity_crowd_out: crowd_out,
+        optimal_financial_equity_weight: opt_w,
+    }
+}
+
+#[cfg(test)]
+mod benzoni_collin_dufresne_goldstein_labor_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn benzoni_collin_dufresne_goldstein_labor_invariants_and_ad_parity() {
+        let x0 = [28.0_f64, 0.16, 0.060, 0.17, 5.0];
+        let mk = |v: [f64; 5]| BenzoniCollinDufresneGoldsteinLaborConfig {
+            remaining_career_horizon_years: v[0],
+            labor_dividend_cointegration_kappa: v[1],
+            equity_risk_premium: v[2],
+            equity_volatility: v[3],
+            relative_risk_aversion_gamma: v[4],
+        };
+        let base =
+            evaluate_benzoni_collin_dufresne_goldstein_cointegrated_labor_income_portfolio(&mk(x0));
+        assert!(base.human_capital_equity_beta > 0.5 && base.human_capital_equity_beta < 1.0);
+        assert!(base.cointegration_equity_crowd_out > 0.0);
+
+        let mut hi_kap = x0;
+        hi_kap[1] = 0.32;
+        let r_kap = evaluate_benzoni_collin_dufresne_goldstein_cointegrated_labor_income_portfolio(
+            &mk(hi_kap),
+        );
+        assert!(r_kap.human_capital_equity_beta > base.human_capital_equity_beta);
+        assert!(r_kap.optimal_financial_equity_weight < base.optimal_financial_equity_weight);
+
+        let dual_cfg = BenzoniCollinDufresneGoldsteinLaborConfig {
+            remaining_career_horizon_years: Dual::<5>::variable(x0[0], 0),
+            labor_dividend_cointegration_kappa: Dual::<5>::variable(x0[1], 1),
+            equity_risk_premium: Dual::<5>::variable(x0[2], 2),
+            equity_volatility: Dual::<5>::variable(x0[3], 3),
+            relative_risk_aversion_gamma: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_benzoni_collin_dufresne_goldstein_cointegrated_labor_income_portfolio(
+            &dual_cfg,
+        );
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp =
+                evaluate_benzoni_collin_dufresne_goldstein_cointegrated_labor_income_portfolio(
+                    &mk(xp),
+                )
+                .optimal_financial_equity_weight;
+            let ym =
+                evaluate_benzoni_collin_dufresne_goldstein_cointegrated_labor_income_portfolio(
+                    &mk(xm),
+                )
+                .optimal_financial_equity_weight;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.optimal_financial_equity_weight.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

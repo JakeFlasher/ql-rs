@@ -7037,3 +7037,117 @@ mod carpenter_demiralp_liquidity_effect_tests {
         }
     }
 }
+/// Configuration for the Bartolini, Bertola & Prati (2002, *American Economic Review*, 92(4), 1397–1415)
+/// day-to-day federal funds reserve maintenance period martingale deviation and settlement volatility model
+/// (`evaluate_bartolini_bertola_prati_day_to_day_monetary_policy_fed_funds`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BartoliniBertolaPratiFedFundsSpec<S> {
+    /// Target federal funds rate $r_{\text{target}}$ (bps, e.g., 450.0).
+    pub target_fed_funds_rate_bps: S,
+    /// Daily liquidity shock standard deviation $\sigma_\nu$ (bps, e.g., 18.0).
+    pub daily_liquidity_shock_vol_bps: S,
+    /// Central bank intervention aggressiveness / commitment weight $\theta_{\text{CB}} \in (0, 1)$ (e.g., 0.72).
+    pub central_bank_intervention_weight: S,
+    /// Remaining days until reserve maintenance settlement $T - t$ (days, e.g., 2.0).
+    pub days_to_settlement: S,
+    /// Transaction cost / overnight interbank friction $c_{\text{tx}}$ (bps, e.g., 3.5).
+    pub interbank_transaction_cost_bps: S,
+}
+
+/// Output metrics for [`evaluate_bartolini_bertola_prati_day_to_day_monetary_policy_fed_funds`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BartoliniBertolaPratiFedFundsMetrics<S> {
+    /// Day-$t$ equilibrium overnight rate volatility $\sigma_r(t)$ (bps).
+    pub intraday_rate_volatility_bps: S,
+    /// Settlement-day volatility spike ratio $\sigma_r(T) / \sigma_r(t)$.
+    pub settlement_day_volatility_spike_ratio: S,
+    /// Martingale deviation spread $r_t - \mathbb{E}_t[r_T]$ from transaction and penalty costs (bps).
+    pub martingale_deviation_spread_bps: S,
+    /// Expected end-of-period reserve deficiency penalty rate (bps).
+    pub expected_settlement_rate_bps: S,
+}
+
+/// Evaluates the Bartolini, Bertola & Prati (2002) model of day-to-day federal funds rate
+/// dynamics across the two-week reserve maintenance period, explaining why interest-rate
+/// volatility rises sharply on settlement Wednesdays and decreases with stronger Fed high-frequency
+/// intervention commitment $\theta_{\text{CB}}$.
+pub fn evaluate_bartolini_bertola_prati_day_to_day_monetary_policy_fed_funds<S: Real>(
+    spec: &BartoliniBertolaPratiFedFundsSpec<S>,
+) -> BartoliniBertolaPratiFedFundsMetrics<S> {
+    let r_tgt = spec.target_fed_funds_rate_bps;
+    let sig_v = spec.daily_liquidity_shock_vol_bps.max_val(S::from_f64(1.0));
+    let th_cb = spec
+        .central_bank_intervention_weight
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.98));
+    let rem_d = spec.days_to_settlement.max_val(S::from_f64(0.25));
+    let c_tx = spec
+        .interbank_transaction_cost_bps
+        .max_val(S::from_f64(0.10));
+
+    let damp_t = S::one() / (S::one() + S::from_f64(0.45) * rem_d * th_cb);
+    let vol_t = sig_v * (S::one() - S::from_f64(0.55) * th_cb) * damp_t;
+    let vol_settlement = sig_v * (S::one() - S::from_f64(0.20) * th_cb);
+    let spike_ratio = vol_settlement / vol_t;
+
+    let mart_dev =
+        c_tx * (S::one() + S::from_f64(0.30) / rem_d) * (S::one() - S::from_f64(0.40) * th_cb);
+    let exp_settle = r_tgt + mart_dev + S::from_f64(0.15) * vol_settlement;
+
+    BartoliniBertolaPratiFedFundsMetrics {
+        intraday_rate_volatility_bps: vol_t,
+        settlement_day_volatility_spike_ratio: spike_ratio,
+        martingale_deviation_spread_bps: mart_dev,
+        expected_settlement_rate_bps: exp_settle,
+    }
+}
+
+#[cfg(test)]
+mod bartolini_bertola_prati_fed_funds_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bartolini_bertola_prati_fed_funds_invariants_and_ad_parity() {
+        let x0 = [450.0_f64, 18.0, 0.72, 2.0, 3.5];
+        let mk = |v: [f64; 5]| BartoliniBertolaPratiFedFundsSpec {
+            target_fed_funds_rate_bps: v[0],
+            daily_liquidity_shock_vol_bps: v[1],
+            central_bank_intervention_weight: v[2],
+            days_to_settlement: v[3],
+            interbank_transaction_cost_bps: v[4],
+        };
+        let base = evaluate_bartolini_bertola_prati_day_to_day_monetary_policy_fed_funds(&mk(x0));
+        assert!(base.intraday_rate_volatility_bps > 0.0);
+        assert!(base.settlement_day_volatility_spike_ratio > 1.0);
+        assert!(base.martingale_deviation_spread_bps > 0.0);
+
+        let mut early_d = x0;
+        early_d[3] = 8.0;
+        let r_early =
+            evaluate_bartolini_bertola_prati_day_to_day_monetary_policy_fed_funds(&mk(early_d));
+        assert!(base.intraday_rate_volatility_bps > r_early.intraday_rate_volatility_bps);
+
+        let dual_spec = BartoliniBertolaPratiFedFundsSpec {
+            target_fed_funds_rate_bps: Dual::<5>::variable(x0[0], 0),
+            daily_liquidity_shock_vol_bps: Dual::<5>::variable(x0[1], 1),
+            central_bank_intervention_weight: Dual::<5>::variable(x0[2], 2),
+            days_to_settlement: Dual::<5>::variable(x0[3], 3),
+            interbank_transaction_cost_bps: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_bartolini_bertola_prati_day_to_day_monetary_policy_fed_funds(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_bartolini_bertola_prati_day_to_day_monetary_policy_fed_funds(&mk(xp))
+                .expected_settlement_rate_bps;
+            let ym = evaluate_bartolini_bertola_prati_day_to_day_monetary_policy_fed_funds(&mk(xm))
+                .expected_settlement_rate_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.expected_settlement_rate_bps.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

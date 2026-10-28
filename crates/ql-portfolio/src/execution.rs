@@ -10770,3 +10770,112 @@ mod chan_lakonishok_trade_package_tests {
         }
     }
 }
+/// Configuration for the Chordia & Subrahmanyam (2004, *Journal of Financial Economics*, 72(3), 485–518)
+/// risk-averse market-maker inventory pressure, order-splitting autocorrelation, and lagged
+/// order-imbalance return reversal model (`evaluate_chordia_subrahmanyam_order_imbalance_autocorrelation_return`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChordiaSubrahmanyamOrderImbalanceConfig<S> {
+    /// Current day standardized order imbalance $OIB_t$ (e.g., 1.40).
+    pub current_order_imbalance: S,
+    /// Lagged day standardized order imbalance $OIB_{t-1}$ (e.g., 1.15).
+    pub lagged_order_imbalance: S,
+    /// Institutional order-splitting first-order autocorrelation $\rho_{\text{OIB}} \in (0, 0.9)$ (e.g., 0.36).
+    pub order_imbalance_autocorrelation: S,
+    /// Market-maker risk aversion and inventory holding cost $\gamma_{\text{MM}}$ (bps, e.g., 28.0).
+    pub market_maker_inventory_cost_bps: S,
+}
+
+/// Output report for [`evaluate_chordia_subrahmanyam_order_imbalance_autocorrelation_return`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChordiaSubrahmanyamOrderImbalanceReport<S> {
+    /// Contemporaneous positive return impact from current order imbalance $\beta_0 OIB_t$ (bps).
+    pub contemporaneous_imbalance_impact_bps: S,
+    /// Negative lagged order-imbalance coefficient $\beta_1 OIB_{t-1}$ after controlling for $OIB_t$ (bps).
+    pub conditional_lagged_imbalance_reversal_bps: S,
+    /// Unconditional predictive return from lagged order-splitting continuation (bps).
+    pub unconditional_order_splitting_drift_bps: S,
+    /// Net conditional expected stock return $\mathbb{E}[R_t \mid OIB_t, OIB_{t-1}]$ (bps).
+    pub net_conditional_return_bps: S,
+}
+
+/// Evaluates the Chordia & Subrahmanyam (2004) dynamic inventory and order-splitting equilibrium:
+/// because large traders split orders across days ($\rho_{\text{OIB}} > 0$), unconditional lagged
+/// order imbalance positively predicts returns, whereas in a multiple regression controlling for
+/// current $OIB_t$, lagged $OIB_{t-1}$ enters with a negative sign due to inventory price pressure
+/// reversal.
+pub fn evaluate_chordia_subrahmanyam_order_imbalance_autocorrelation_return<S: Real>(
+    cfg: &ChordiaSubrahmanyamOrderImbalanceConfig<S>,
+) -> ChordiaSubrahmanyamOrderImbalanceReport<S> {
+    let oib_t = cfg.current_order_imbalance;
+    let oib_lag = cfg.lagged_order_imbalance;
+    let rho = cfg
+        .order_imbalance_autocorrelation
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.90));
+    let gam_mm = cfg
+        .market_maker_inventory_cost_bps
+        .max_val(S::from_f64(1.0));
+
+    let beta0 = gam_mm * (S::one() + S::from_f64(0.45) * rho);
+    let beta1 = -S::from_f64(0.55) * gam_mm * (S::one() - S::from_f64(0.30) * rho);
+
+    let contemp_bps = beta0 * oib_t;
+    let lag_rev_bps = beta1 * oib_lag;
+    let net_ret_bps = contemp_bps + lag_rev_bps;
+    let uncond_drift_bps = (rho * beta0 + beta1) * oib_lag;
+
+    ChordiaSubrahmanyamOrderImbalanceReport {
+        contemporaneous_imbalance_impact_bps: contemp_bps,
+        conditional_lagged_imbalance_reversal_bps: lag_rev_bps,
+        unconditional_order_splitting_drift_bps: uncond_drift_bps,
+        net_conditional_return_bps: net_ret_bps,
+    }
+}
+
+#[cfg(test)]
+mod chordia_subrahmanyam_order_imbalance_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn chordia_subrahmanyam_order_imbalance_invariants_and_ad_parity() {
+        let x0 = [1.40_f64, 1.15, 0.36, 28.0];
+        let mk = |v: [f64; 4]| ChordiaSubrahmanyamOrderImbalanceConfig {
+            current_order_imbalance: v[0],
+            lagged_order_imbalance: v[1],
+            order_imbalance_autocorrelation: v[2],
+            market_maker_inventory_cost_bps: v[3],
+        };
+        let base = evaluate_chordia_subrahmanyam_order_imbalance_autocorrelation_return(&mk(x0));
+        assert!(base.contemporaneous_imbalance_impact_bps > 0.0);
+        assert!(base.conditional_lagged_imbalance_reversal_bps < 0.0);
+        assert!(base.net_conditional_return_bps > 0.0);
+
+        let mut hi_oib = x0;
+        hi_oib[0] = 2.10;
+        let r_oib =
+            evaluate_chordia_subrahmanyam_order_imbalance_autocorrelation_return(&mk(hi_oib));
+        assert!(r_oib.net_conditional_return_bps > base.net_conditional_return_bps);
+
+        let dual_cfg = ChordiaSubrahmanyamOrderImbalanceConfig {
+            current_order_imbalance: Dual::<4>::variable(x0[0], 0),
+            lagged_order_imbalance: Dual::<4>::variable(x0[1], 1),
+            order_imbalance_autocorrelation: Dual::<4>::variable(x0[2], 2),
+            market_maker_inventory_cost_bps: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_chordia_subrahmanyam_order_imbalance_autocorrelation_return(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_chordia_subrahmanyam_order_imbalance_autocorrelation_return(&mk(xp))
+                .net_conditional_return_bps;
+            let ym = evaluate_chordia_subrahmanyam_order_imbalance_autocorrelation_return(&mk(xm))
+                .net_conditional_return_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.net_conditional_return_bps.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

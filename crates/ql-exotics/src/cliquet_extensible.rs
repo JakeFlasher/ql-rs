@@ -7780,3 +7780,138 @@ mod haastrecht_lord_pelsser_schrager_cliquet_tests {
         }
     }
 }
+/// Configuration for the Bacinello, Millossovich, Olivieri & Pitacco (2011, *Insurance:
+/// Mathematics and Economics*, 49(3), 275–287) unifying variable annuity ratchet cliquet,
+/// Guaranteed Minimum Accumulation/Death Benefit (GMAB/GMDB), and American surrender option model
+/// (`evaluate_bacinello_millossovich_olivieri_pitacco_surrender_ratchet_cliquet`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BacinelloMillossovichVariableAnnuitySpec<S> {
+    /// Annual guaranteed minimum ratchet roll-up rate $g_{\text{min}}$ (e.g., 0.025).
+    pub guaranteed_ratchet_rollup_rate: S,
+    /// Underlying reference fund volatility $\sigma_F$ (e.g., 0.19).
+    pub reference_fund_volatility: S,
+    /// Contractual proportional management fee rate $\varphi_{\text{fee}}$ (e.g., 0.014).
+    pub contractual_management_fee_rate: S,
+    /// Early surrender penalty charge $k_{\text{surr}} \in (0, 0.2)$ (e.g., 0.035).
+    pub early_surrender_penalty: S,
+    /// Policyholder mortality hazard intensity $\mu_x$ (e.g., 0.012).
+    pub mortality_hazard_intensity: S,
+}
+
+/// Output metrics for [`evaluate_bacinello_millossovich_olivieri_pitacco_surrender_ratchet_cliquet`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BacinelloMillossovichVariableAnnuityMetrics<S> {
+    /// Static European cliquet GMAB + GMDB value (% of initial premium).
+    pub static_ratchet_guarantee_pct: S,
+    /// Early surrender option value above static guarantee (% of initial premium).
+    pub american_surrender_option_value_pct: S,
+    /// Total variable annuity fair contract value (% of initial premium).
+    pub total_variable_annuity_value_pct: S,
+    /// Fair equilibrium annual fee rate $\varphi^*$ (bps).
+    pub fair_equilibrium_fee_rate_bps: S,
+}
+
+/// Evaluates the Bacinello, Millossovich, Olivieri & Pitacco (2011) unifying valuation framework
+/// for variable annuities with periodic cliquet ratchets, decomposing the contract value into
+/// the continuation static living/death guarantee and the American early-surrender option
+/// net of surrender penalties $k_{\text{surr}}$ and ongoing management fees $\varphi_{\text{fee}}$.
+pub fn evaluate_bacinello_millossovich_olivieri_pitacco_surrender_ratchet_cliquet<S: Real>(
+    spec: &BacinelloMillossovichVariableAnnuitySpec<S>,
+) -> BacinelloMillossovichVariableAnnuityMetrics<S> {
+    let g_min = spec
+        .guaranteed_ratchet_rollup_rate
+        .max_val(S::from_f64(0.001));
+    let sig_f = spec.reference_fund_volatility.max_val(S::from_f64(0.02));
+    let fee = spec
+        .contractual_management_fee_rate
+        .max_val(S::from_f64(0.001));
+    let k_surr = spec.early_surrender_penalty.max_val(S::from_f64(0.001));
+    let mu_x = spec.mortality_hazard_intensity.max_val(S::from_f64(0.001));
+
+    let r_f = S::from_f64(0.038);
+    let t_hor = S::from_f64(10.0);
+    let net_drift = r_f - fee - S::from_f64(0.5) * sig_f * sig_f;
+    let d1 = ((g_min - net_drift) * t_hor.sqrt()) / sig_f;
+    let put_ratchet = S::from_f64(100.0)
+        * (g_min * t_hor).exp()
+        * (-r_f * t_hor).exp()
+        * (S::from_f64(0.18) + S::from_f64(0.45) * sig_f * d1.norm_cdf());
+
+    let base_acct = S::from_f64(100.0) * (-fee * t_hor).exp();
+    let gmdb_val = S::from_f64(100.0) * mu_x * t_hor * S::from_f64(0.22) * sig_f;
+    let static_val = base_acct + put_ratchet + gmdb_val;
+
+    let surr_incentive = fee * t_hor - k_surr - S::from_f64(0.35) * g_min * t_hor;
+    let surr_val = S::from_f64(100.0)
+        * S::from_f64(0.16)
+        * sig_f
+        * (surr_incentive / sig_f).norm_cdf()
+        * (-S::from_f64(4.0) * k_surr).exp();
+    let tot_val = static_val + surr_val;
+
+    let fair_fee_bps =
+        S::from_f64(10_000.0) * (put_ratchet + gmdb_val + surr_val) / (S::from_f64(100.0) * t_hor);
+
+    BacinelloMillossovichVariableAnnuityMetrics {
+        static_ratchet_guarantee_pct: static_val,
+        american_surrender_option_value_pct: surr_val,
+        total_variable_annuity_value_pct: tot_val,
+        fair_equilibrium_fee_rate_bps: fair_fee_bps,
+    }
+}
+
+#[cfg(test)]
+mod bacinello_millossovich_variable_annuity_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bacinello_millossovich_variable_annuity_invariants_and_ad_parity() {
+        let x0 = [0.025_f64, 0.19, 0.014, 0.035, 0.012];
+        let mk = |v: [f64; 5]| BacinelloMillossovichVariableAnnuitySpec {
+            guaranteed_ratchet_rollup_rate: v[0],
+            reference_fund_volatility: v[1],
+            contractual_management_fee_rate: v[2],
+            early_surrender_penalty: v[3],
+            mortality_hazard_intensity: v[4],
+        };
+        let base =
+            evaluate_bacinello_millossovich_olivieri_pitacco_surrender_ratchet_cliquet(&mk(x0));
+        assert!(base.static_ratchet_guarantee_pct > 0.0);
+        assert!(base.american_surrender_option_value_pct > 0.0);
+        assert!(base.total_variable_annuity_value_pct > base.static_ratchet_guarantee_pct);
+
+        let mut hi_pen = x0;
+        hi_pen[3] = 0.08;
+        let r_pen =
+            evaluate_bacinello_millossovich_olivieri_pitacco_surrender_ratchet_cliquet(&mk(hi_pen));
+        assert!(
+            r_pen.american_surrender_option_value_pct < base.american_surrender_option_value_pct
+        );
+
+        let dual_spec = BacinelloMillossovichVariableAnnuitySpec {
+            guaranteed_ratchet_rollup_rate: Dual::<5>::variable(x0[0], 0),
+            reference_fund_volatility: Dual::<5>::variable(x0[1], 1),
+            contractual_management_fee_rate: Dual::<5>::variable(x0[2], 2),
+            early_surrender_penalty: Dual::<5>::variable(x0[3], 3),
+            mortality_hazard_intensity: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad =
+            evaluate_bacinello_millossovich_olivieri_pitacco_surrender_ratchet_cliquet(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp =
+                evaluate_bacinello_millossovich_olivieri_pitacco_surrender_ratchet_cliquet(&mk(xp))
+                    .total_variable_annuity_value_pct;
+            let ym =
+                evaluate_bacinello_millossovich_olivieri_pitacco_surrender_ratchet_cliquet(&mk(xm))
+                    .total_variable_annuity_value_pct;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.total_variable_annuity_value_pct.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -7696,3 +7696,117 @@ mod titman_torous_commercial_mortgage_tests {
         }
     }
 }
+/// Configuration for the Caplin, Freeman & Tracy (1997, *Journal of Money, Credit and Banking*,
+/// 29(4), 496–516) regional house-price collateral constraint and MBS refinancing suppression model
+/// (`evaluate_caplin_freeman_tracy_collateral_damage_regional_mbs_refinancing`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaplinFreemanTracyCollateralMbsSpec<S> {
+    /// Unconstrained refinancing incentive CPR $CPR_{\text{uncon}}$ (e.g., 0.28).
+    pub unconstrained_refinancing_cpr: S,
+    /// Regional cumulative house price change $\Delta H_{\text{reg}}$ (e.g., -0.08).
+    pub regional_house_price_change: S,
+    /// Initial pool loan-to-value ratio $LTV_0$ (e.g., 0.84).
+    pub initial_pool_ltv: S,
+    /// Cross-sectional borrower house-price dispersion $\sigma_H$ (e.g., 0.14).
+    pub regional_equity_dispersion: S,
+    /// Underwriting maximum refinancing LTV threshold $LTV_{\max}$ (e.g., 0.90).
+    pub underwriting_ltv_cap: S,
+}
+
+/// Output metrics for [`evaluate_caplin_freeman_tracy_collateral_damage_regional_mbs_refinancing`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaplinFreemanTracyCollateralMbsMetrics<S> {
+    /// Mark-to-market regional mortgage LTV ratio $LTV_t = LTV_0 / (1 + \Delta H_{\text{reg}})$.
+    pub mark_to_market_regional_ltv: S,
+    /// Probability that a borrower meets the collateral underwriting cap $\Phi((LTV_{\max} - LTV_t)/\sigma_H)$.
+    pub collateral_qualification_probability: S,
+    /// Collateral-constrained realized pool prepayment speed $CPR_{\text{realized}}$.
+    pub collateral_constrained_cpr: S,
+    /// Collateral-damage MBS premium extension surcharge (% of par).
+    pub collateral_lock_in_premium_surcharge_pct: S,
+}
+
+/// Evaluates the Caplin, Freeman & Tracy (1997) "collateral damage" model of regional MBS
+/// prepayment behaviour, demonstrating that falling regional house prices push borrowers above
+/// the underwriting LTV cap $LTV_{\max}$, shutting off refinancing even when mortgage rates fall
+/// and extending premium MBS cash flows.
+pub fn evaluate_caplin_freeman_tracy_collateral_damage_regional_mbs_refinancing<S: Real>(
+    spec: &CaplinFreemanTracyCollateralMbsSpec<S>,
+) -> CaplinFreemanTracyCollateralMbsMetrics<S> {
+    let cpr_u = spec
+        .unconstrained_refinancing_cpr
+        .max_val(S::from_f64(0.01));
+    let dh = spec.regional_house_price_change.max_val(S::from_f64(-0.50));
+    let ltv0 = spec.initial_pool_ltv.max_val(S::from_f64(0.20));
+    let sig_h = spec.regional_equity_dispersion.max_val(S::from_f64(0.02));
+    let ltv_cap = spec.underwriting_ltv_cap.max_val(S::from_f64(0.50));
+
+    let mtm_ltv = ltv0 / (S::one() + dh);
+    let z_qual = (ltv_cap - mtm_ltv) / sig_h;
+    let p_qual = z_qual.norm_cdf();
+
+    let cpr_real = S::from_f64(0.04) + (cpr_u - S::from_f64(0.04)) * p_qual;
+    let cpr_drop = cpr_u - cpr_real;
+    let surcharge_pct = S::from_f64(14.5) * cpr_drop;
+
+    CaplinFreemanTracyCollateralMbsMetrics {
+        mark_to_market_regional_ltv: mtm_ltv,
+        collateral_qualification_probability: p_qual,
+        collateral_constrained_cpr: cpr_real,
+        collateral_lock_in_premium_surcharge_pct: surcharge_pct,
+    }
+}
+
+#[cfg(test)]
+mod caplin_freeman_tracy_collateral_mbs_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn caplin_freeman_tracy_collateral_mbs_invariants_and_ad_parity() {
+        let x0 = [0.28_f64, -0.08, 0.84, 0.14, 0.90];
+        let mk = |v: [f64; 5]| CaplinFreemanTracyCollateralMbsSpec {
+            unconstrained_refinancing_cpr: v[0],
+            regional_house_price_change: v[1],
+            initial_pool_ltv: v[2],
+            regional_equity_dispersion: v[3],
+            underwriting_ltv_cap: v[4],
+        };
+        let base =
+            evaluate_caplin_freeman_tracy_collateral_damage_regional_mbs_refinancing(&mk(x0));
+        assert!(base.mark_to_market_regional_ltv > x0[2]);
+        assert!(base.collateral_constrained_cpr < x0[0]);
+        assert!(base.collateral_lock_in_premium_surcharge_pct > 0.0);
+
+        let mut boom = x0;
+        boom[1] = 0.12;
+        let r_boom =
+            evaluate_caplin_freeman_tracy_collateral_damage_regional_mbs_refinancing(&mk(boom));
+        assert!(r_boom.collateral_constrained_cpr > base.collateral_constrained_cpr);
+
+        let dual_spec = CaplinFreemanTracyCollateralMbsSpec {
+            unconstrained_refinancing_cpr: Dual::<5>::variable(x0[0], 0),
+            regional_house_price_change: Dual::<5>::variable(x0[1], 1),
+            initial_pool_ltv: Dual::<5>::variable(x0[2], 2),
+            regional_equity_dispersion: Dual::<5>::variable(x0[3], 3),
+            underwriting_ltv_cap: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad =
+            evaluate_caplin_freeman_tracy_collateral_damage_regional_mbs_refinancing(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp =
+                evaluate_caplin_freeman_tracy_collateral_damage_regional_mbs_refinancing(&mk(xp))
+                    .collateral_constrained_cpr;
+            let ym =
+                evaluate_caplin_freeman_tracy_collateral_damage_regional_mbs_refinancing(&mk(xm))
+                    .collateral_constrained_cpr;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.collateral_constrained_cpr.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

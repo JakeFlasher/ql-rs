@@ -6256,3 +6256,118 @@ mod kolb_backwardation_test_tests {
         }
     }
 }
+/// Configuration for the Wright & Williams (1982, *Economic Journal*, 92(367), 596–614)
+/// competitive rational-expectations commodity storage, non-negativity kink smoothing, and
+/// price-variance stabilization model (`evaluate_wright_williams_welfare_effects_commodity_storage`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WrightWilliamsStorageEquilibriumSpec<S> {
+    /// Total available supply (harvest plus carry-in inventory) $A_t$ (e.g., 108.0).
+    pub available_commodity_supply: S,
+    /// Normal equilibrium consumption benchmark $Q_{\text{norm}}$ (e.g., 100.0).
+    pub normal_consumption_benchmark: S,
+    /// Inverse demand price elasticity $\eta_D > 0$ (e.g., 0.45).
+    pub inverse_demand_elasticity: S,
+    /// Harvest shock volatility $\sigma_h$ (e.g., 0.16).
+    pub harvest_supply_volatility: S,
+    /// Annualized physical storage plus interest cost rate $r + k_{\text{store}}$ (e.g., 0.08).
+    pub storage_carry_cost_rate: S,
+}
+
+/// Output metrics for [`evaluate_wright_williams_welfare_effects_commodity_storage`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WrightWilliamsStorageEquilibriumMetrics<S> {
+    /// Optimal competitive carry-out inventory $I_t^* \ge 0$.
+    pub optimal_carryout_inventory: S,
+    /// Equilibrium stabilized spot commodity price $P_t^*(A_t)$.
+    pub stabilized_spot_price: S,
+    /// Expected next-period futures price $F_{t,1}$.
+    pub expected_next_period_futures_price: S,
+    /// Price variance reduction ratio relative to zero-storage autarky.
+    pub storage_variance_reduction_ratio: S,
+}
+
+/// Evaluates the Wright & Williams (1982) competitive storage equilibrium model, where profit-maximizing
+/// storers accumulate carry-out inventory $I_t^*$ when available supply $A_t$ is abundant and
+/// draw down stocks during harvest shortfalls, buffering spot price volatility and generating
+/// skewness in commodity prices.
+pub fn evaluate_wright_williams_welfare_effects_commodity_storage<S: Real>(
+    spec: &WrightWilliamsStorageEquilibriumSpec<S>,
+) -> WrightWilliamsStorageEquilibriumMetrics<S> {
+    let a_t = spec.available_commodity_supply.max_val(S::from_f64(20.0));
+    let q0 = spec.normal_consumption_benchmark.max_val(S::from_f64(20.0));
+    let eta = spec.inverse_demand_elasticity.max_val(S::from_f64(0.05));
+    let sig_h = spec.harvest_supply_volatility.max_val(S::from_f64(0.01));
+    let cost = spec.storage_carry_cost_rate.max_val(S::from_f64(0.005));
+
+    let surplus = a_t - q0 * (S::one() - S::from_f64(0.4) * sig_h + S::from_f64(0.5) * cost);
+    let smooth_pos = S::from_f64(0.5) * (surplus + (surplus * surplus + S::from_f64(4.0)).sqrt());
+    let inv_star = S::from_f64(0.58) * smooth_pos / (S::one() + S::from_f64(2.0) * cost);
+
+    let cons_t = (a_t - inv_star).max_val(S::from_f64(10.0));
+    let p_spot = S::from_f64(100.0) * (-eta * (cons_t / q0).ln()).exp();
+
+    let scarcity_prem = S::from_f64(0.18) * sig_h * (-inv_star / (S::from_f64(0.15) * q0)).exp();
+    let f_next = p_spot * (cost - scarcity_prem).exp();
+
+    let var_red = (inv_star / (inv_star + S::from_f64(0.12) * q0)) * (S::one() / (S::one() + cost));
+
+    WrightWilliamsStorageEquilibriumMetrics {
+        optimal_carryout_inventory: inv_star,
+        stabilized_spot_price: p_spot,
+        expected_next_period_futures_price: f_next,
+        storage_variance_reduction_ratio: var_red,
+    }
+}
+
+#[cfg(test)]
+mod wright_williams_storage_equilibrium_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn wright_williams_storage_equilibrium_invariants_and_ad_parity() {
+        let x0 = [108.0_f64, 100.0, 0.45, 0.16, 0.08];
+        let mk = |v: [f64; 5]| WrightWilliamsStorageEquilibriumSpec {
+            available_commodity_supply: v[0],
+            normal_consumption_benchmark: v[1],
+            inverse_demand_elasticity: v[2],
+            harvest_supply_volatility: v[3],
+            storage_carry_cost_rate: v[4],
+        };
+        let base = evaluate_wright_williams_welfare_effects_commodity_storage(&mk(x0));
+        assert!(base.optimal_carryout_inventory > 0.0);
+        assert!(base.stabilized_spot_price > 0.0);
+        assert!(
+            base.storage_variance_reduction_ratio > 0.0
+                && base.storage_variance_reduction_ratio < 1.0
+        );
+
+        let mut abundant = x0;
+        abundant[0] = 118.0;
+        let r_ab = evaluate_wright_williams_welfare_effects_commodity_storage(&mk(abundant));
+        assert!(r_ab.optimal_carryout_inventory > base.optimal_carryout_inventory);
+        assert!(r_ab.stabilized_spot_price < base.stabilized_spot_price);
+
+        let dual_spec = WrightWilliamsStorageEquilibriumSpec {
+            available_commodity_supply: Dual::<5>::variable(x0[0], 0),
+            normal_consumption_benchmark: Dual::<5>::variable(x0[1], 1),
+            inverse_demand_elasticity: Dual::<5>::variable(x0[2], 2),
+            harvest_supply_volatility: Dual::<5>::variable(x0[3], 3),
+            storage_carry_cost_rate: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_wright_williams_welfare_effects_commodity_storage(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_wright_williams_welfare_effects_commodity_storage(&mk(xp))
+                .expected_next_period_futures_price;
+            let ym = evaluate_wright_williams_welfare_effects_commodity_storage(&mk(xm))
+                .expected_next_period_futures_price;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.expected_next_period_futures_price.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

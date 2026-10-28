@@ -6441,3 +6441,122 @@ mod mancini_griffoli_ranaldo_cip_tests {
         }
     }
 }
+/// Configuration for the Taylor, Peel & Sarno (2001, *International Economic Review*, 42(4), 1015–1042)
+/// exponential smooth-transition autoregressive (ESTAR) nonlinear real exchange rate mean-reversion model
+/// (`evaluate_taylor_peel_sarno_nonlinear_mean_reversion_real_exchange_rate`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TaylorPeelSarnoEstarFxSpec<S> {
+    /// Log real exchange rate PPP misalignment $q_t = s_t - p_t + p_t^*$ (e.g., 0.16).
+    pub real_exchange_rate_misalignment: S,
+    /// ESTAR smooth transition speed parameter $\gamma_{\text{ESTAR}} > 0$ (e.g., 14.5).
+    pub estar_transition_gamma: S,
+    /// Proportional goods-market arbitrage transaction cost band $c_{\text{band}} > 0$ (e.g., 0.04).
+    pub arbitrage_band_width: S,
+    /// Outer-regime maximum mean-reversion speed $\rho_{\max} \in (0, 1)$ (e.g., 0.45).
+    pub outer_regime_reversion_speed: S,
+    /// Real exchange rate shock volatility $\sigma_q$ (e.g., 0.085).
+    pub real_exchange_rate_volatility: S,
+}
+
+/// Output metrics for [`evaluate_taylor_peel_sarno_nonlinear_mean_reversion_real_exchange_rate`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TaylorPeelSarnoEstarFxMetrics<S> {
+    /// Exponential smooth transition weight $G(q_t; \gamma_{\text{ESTAR}}) = 1 - \exp(-\gamma_{\text{ESTAR}} q_{\text{eff}}^2) \in (0, 1)$.
+    pub estar_nonlinear_transition_weight: S,
+    /// Local state-dependent annualized mean-reversion speed $\lambda_{\text{eff}}(q_t)$.
+    pub local_mean_reversion_speed: S,
+    /// Nonlinear impulse-response half-life of the PPP shock (years).
+    pub nonlinear_ppp_half_life_years: S,
+    /// Expected 1-year real exchange rate correction (bps).
+    pub expected_real_fx_correction_bps: S,
+}
+
+/// Evaluates the Taylor, Peel & Sarno (2001) ESTAR model of real exchange rates, resolving Rogoff's
+/// (1996) Purchasing Power Parity puzzle by showing that small real exchange rate deviations inside
+/// the international goods-arbitrage transaction-cost band behave nearly as a unit root, whereas
+/// large misalignments mean-revert rapidly with half-lives well under 3 years.
+pub fn evaluate_taylor_peel_sarno_nonlinear_mean_reversion_real_exchange_rate<S: Real>(
+    spec: &TaylorPeelSarnoEstarFxSpec<S>,
+) -> TaylorPeelSarnoEstarFxMetrics<S> {
+    let q = spec.real_exchange_rate_misalignment;
+    let gam = spec.estar_transition_gamma.max_val(S::from_f64(0.5));
+    let c_band = spec.arbitrage_band_width.max_val(S::from_f64(0.005));
+    let rho_max = spec
+        .outer_regime_reversion_speed
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let sig_q = spec
+        .real_exchange_rate_volatility
+        .max_val(S::from_f64(0.01));
+
+    let q_sq = q * q / (S::one() + S::from_f64(4.0) * c_band);
+    let g_tr = S::one() - (-gam * q_sq).exp();
+    let lam_eff = S::from_f64(0.06)
+        + (rho_max - S::from_f64(0.06)) * g_tr * (S::one() + S::from_f64(0.5) * sig_q);
+
+    let ln2 = S::from_f64(std::f64::consts::LN_2);
+    let half_life = ln2 / lam_eff;
+    let corr_bps = -S::from_f64(10_000.0) * lam_eff * q;
+
+    TaylorPeelSarnoEstarFxMetrics {
+        estar_nonlinear_transition_weight: g_tr,
+        local_mean_reversion_speed: lam_eff,
+        nonlinear_ppp_half_life_years: half_life,
+        expected_real_fx_correction_bps: corr_bps,
+    }
+}
+
+#[cfg(test)]
+mod taylor_peel_sarno_estar_fx_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn taylor_peel_sarno_estar_fx_invariants_and_ad_parity() {
+        let x0 = [0.16_f64, 14.5, 0.04, 0.45, 0.085];
+        let mk = |v: [f64; 5]| TaylorPeelSarnoEstarFxSpec {
+            real_exchange_rate_misalignment: v[0],
+            estar_transition_gamma: v[1],
+            arbitrage_band_width: v[2],
+            outer_regime_reversion_speed: v[3],
+            real_exchange_rate_volatility: v[4],
+        };
+        let base = evaluate_taylor_peel_sarno_nonlinear_mean_reversion_real_exchange_rate(&mk(x0));
+        assert!(
+            base.estar_nonlinear_transition_weight > 0.0
+                && base.estar_nonlinear_transition_weight < 1.0
+        );
+        assert!(base.nonlinear_ppp_half_life_years > 0.0);
+
+        let mut large_q = x0;
+        large_q[0] = 0.32;
+        let r_large =
+            evaluate_taylor_peel_sarno_nonlinear_mean_reversion_real_exchange_rate(&mk(large_q));
+        assert!(r_large.local_mean_reversion_speed > base.local_mean_reversion_speed);
+        assert!(r_large.nonlinear_ppp_half_life_years < base.nonlinear_ppp_half_life_years);
+
+        let dual_spec = TaylorPeelSarnoEstarFxSpec {
+            real_exchange_rate_misalignment: Dual::<5>::variable(x0[0], 0),
+            estar_transition_gamma: Dual::<5>::variable(x0[1], 1),
+            arbitrage_band_width: Dual::<5>::variable(x0[2], 2),
+            outer_regime_reversion_speed: Dual::<5>::variable(x0[3], 3),
+            real_exchange_rate_volatility: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_taylor_peel_sarno_nonlinear_mean_reversion_real_exchange_rate(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp =
+                evaluate_taylor_peel_sarno_nonlinear_mean_reversion_real_exchange_rate(&mk(xp))
+                    .expected_real_fx_correction_bps;
+            let ym =
+                evaluate_taylor_peel_sarno_nonlinear_mean_reversion_real_exchange_rate(&mk(xm))
+                    .expected_real_fx_correction_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.expected_real_fx_correction_bps.d[i] - fd).abs() < 1e-3);
+        }
+    }
+}

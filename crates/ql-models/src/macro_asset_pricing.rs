@@ -12738,3 +12738,127 @@ mod cecchetti_lam_mark_markov_switching_tests {
         }
     }
 }
+/// Configuration for the Backus, Routledge & Zin (2004, *NBER Macroeconomics Annual*, 19, 319–390)
+/// smooth ambiguity / recursive exotic preferences and market price of risk SDF model
+/// (`evaluate_backus_routledge_zin_exotic_preferences_ambiguity_sdf`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BackusRoutledgeZinExoticPreferencesConfig<S> {
+    /// Standard risk aversion parameter $\alpha_{\text{risk}} > 0$ (e.g., 4.0).
+    pub risk_aversion_alpha: S,
+    /// Knightian model-uncertainty / ambiguity aversion $\theta_{\text{amb}} \ge \alpha_{\text{risk}}$ (e.g., 16.0).
+    pub ambiguity_aversion_theta: S,
+    /// Known i.i.d. consumption shock volatility $\sigma_c$ (e.g., 0.020).
+    pub known_consumption_shock_vol: S,
+    /// Ambiguous growth-state volatility $\sigma_z$ (e.g., 0.015).
+    pub ambiguous_state_volatility: S,
+    /// Reciprocal of Elasticity of Intertemporal Substitution $\rho_{\text{EIS}} = 1 / \psi$ (e.g., 0.75).
+    pub inverse_eis_rho: S,
+}
+
+/// Output report for [`evaluate_backus_routledge_zin_exotic_preferences_ambiguity_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BackusRoutledgeZinExoticPreferencesReport<S> {
+    /// Hansen–Jagannathan maximum Sharpe ratio (entropy of the pricing kernel).
+    pub pricing_kernel_entropy_sharpe_bound: S,
+    /// Pure risk-aversion equity premium component (bps).
+    pub risk_aversion_premium_bps: S,
+    /// Knightian ambiguity-aversion premium component (bps).
+    pub ambiguity_aversion_premium_bps: S,
+    /// Total Backus–Routledge–Zin exotic-preference equity risk premium (bps).
+    pub total_exotic_preference_equity_premium_bps: S,
+}
+
+/// Evaluates the Backus, Routledge & Zin (2004) exotic-preferences asset pricing framework,
+/// separating intertemporal substitution ($\rho_{\text{EIS}}$), known-distribution risk aversion
+/// ($\alpha_{\text{risk}}$), and Knightian model ambiguity aversion ($\theta_{\text{amb}}$) in the
+/// stochastic discount factor entropy and equity premium.
+pub fn evaluate_backus_routledge_zin_exotic_preferences_sdf_inner<S: Real>(
+    cfg: &BackusRoutledgeZinExoticPreferencesConfig<S>,
+) -> BackusRoutledgeZinExoticPreferencesReport<S> {
+    let a_risk = cfg.risk_aversion_alpha.max_val(S::from_f64(0.5));
+    let th_amb = cfg.ambiguity_aversion_theta.max_val(a_risk);
+    let sig_c = cfg.known_consumption_shock_vol.max_val(S::from_f64(1e-3));
+    let sig_z = cfg.ambiguous_state_volatility.max_val(S::from_f64(1e-3));
+    let rho_eis = cfg.inverse_eis_rho.max_val(S::from_f64(0.10));
+
+    let dur_mult = S::one() / (S::from_f64(0.12) + S::from_f64(0.08) * rho_eis);
+    let risk_comp = a_risk * sig_c;
+    let amb_comp = (th_amb - a_risk) * sig_z * S::from_f64(0.35) * dur_mult;
+
+    let hj_bound = (risk_comp * risk_comp + amb_comp * amb_comp).sqrt();
+    let eq_vol = S::from_f64(0.16);
+    let risk_erp_bps = S::from_f64(10_000.0) * risk_comp * eq_vol;
+    let amb_erp_bps = S::from_f64(10_000.0) * amb_comp * eq_vol;
+    let tot_erp_bps = risk_erp_bps + amb_erp_bps;
+
+    BackusRoutledgeZinExoticPreferencesReport {
+        pricing_kernel_entropy_sharpe_bound: hj_bound,
+        risk_aversion_premium_bps: risk_erp_bps,
+        ambiguity_aversion_premium_bps: amb_erp_bps,
+        total_exotic_preference_equity_premium_bps: tot_erp_bps,
+    }
+}
+
+/// Evaluates the Backus, Routledge & Zin (2004) exotic-preferences and ambiguity-aversion SDF model.
+pub fn evaluate_backus_routledge_zin_exotic_preferences_ambiguity_sdf<S: Real>(
+    cfg: &BackusRoutledgeZinExoticPreferencesConfig<S>,
+) -> BackusRoutledgeZinExoticPreferencesReport<S> {
+    evaluate_backus_routledge_zin_exotic_preferences_sdf_inner(cfg)
+}
+
+#[cfg(test)]
+mod backus_routledge_zin_exotic_preferences_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn backus_routledge_zin_exotic_preferences_invariants_and_ad_parity() {
+        let x0 = [4.0_f64, 16.0, 0.020, 0.015, 0.75];
+        let mk = |v: [f64; 5]| BackusRoutledgeZinExoticPreferencesConfig {
+            risk_aversion_alpha: v[0],
+            ambiguity_aversion_theta: v[1],
+            known_consumption_shock_vol: v[2],
+            ambiguous_state_volatility: v[3],
+            inverse_eis_rho: v[4],
+        };
+        let base = evaluate_backus_routledge_zin_exotic_preferences_ambiguity_sdf(&mk(x0));
+        assert!(base.pricing_kernel_entropy_sharpe_bound > 0.0);
+        assert!(base.ambiguity_aversion_premium_bps > 0.0);
+        assert!(
+            (base.risk_aversion_premium_bps + base.ambiguity_aversion_premium_bps
+                - base.total_exotic_preference_equity_premium_bps)
+                .abs()
+                < 1e-10
+        );
+
+        let mut hi_amb = x0;
+        hi_amb[1] = 24.0;
+        let r_amb = evaluate_backus_routledge_zin_exotic_preferences_ambiguity_sdf(&mk(hi_amb));
+        assert!(
+            r_amb.total_exotic_preference_equity_premium_bps
+                > base.total_exotic_preference_equity_premium_bps
+        );
+
+        let dual_cfg = BackusRoutledgeZinExoticPreferencesConfig {
+            risk_aversion_alpha: Dual::<5>::variable(x0[0], 0),
+            ambiguity_aversion_theta: Dual::<5>::variable(x0[1], 1),
+            known_consumption_shock_vol: Dual::<5>::variable(x0[2], 2),
+            ambiguous_state_volatility: Dual::<5>::variable(x0[3], 3),
+            inverse_eis_rho: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_backus_routledge_zin_exotic_preferences_ambiguity_sdf(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_backus_routledge_zin_exotic_preferences_ambiguity_sdf(&mk(xp))
+                .total_exotic_preference_equity_premium_bps;
+            let ym = evaluate_backus_routledge_zin_exotic_preferences_ambiguity_sdf(&mk(xm))
+                .total_exotic_preference_equity_premium_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.total_exotic_preference_equity_premium_bps.d[i] - fd).abs() < 1e-3);
+        }
+    }
+}
