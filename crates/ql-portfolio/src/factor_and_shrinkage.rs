@@ -7059,3 +7059,118 @@ mod huberman_kandel_spanning_tests {
         }
     }
 }
+
+/// Input specification for the Ferguson & Shockley (2003) omitted-debt market proxy
+/// error and spurious leverage/book-to-market anomaly model (`evaluate_ferguson_shockley_debt_proxy_beta_anomaly`).
+///
+/// Reference: Ferguson, M. F., & Shockley, R. L. (2003), "Equilibrium 'anomalies',"
+/// *Journal of Finance* 58(6), 2549–2580.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FergusonShockleyDebtProxySpec<S: Real> {
+    /// True firm asset beta $\beta_A > 0$ with respect to the total economy portfolio (e.g., `0.92`).
+    pub firm_asset_beta: S,
+    /// Firm debt-to-equity ratio $D_i / E_i > 0$ (e.g., `0.68`).
+    pub firm_debt_to_equity_ratio: S,
+    /// Aggregate economy corporate debt-to-total-wealth share $w_D \in (0.05, 0.60)$ omitted from equity proxy (e.g., `0.28`).
+    pub omitted_market_debt_weight: S,
+    /// Sensitivity of firm equity to omitted aggregate debt factor $\beta_{i,D} > 0$ (e.g., `0.35`).
+    pub omitted_debt_beta_loading: S,
+    /// True total-market risk premium $\mu_M - r_f > 0$ (annualized decimal, e.g., `0.065`).
+    pub true_market_risk_premium: S,
+}
+
+/// Output metrics for [`evaluate_ferguson_shockley_debt_proxy_beta_anomaly`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FergusonShockleyDebtProxyMetrics<S: Real> {
+    /// True levered equity beta $\beta_E^{\text{true}}$ with respect to the complete market portfolio.
+    pub true_levered_equity_beta: S,
+    /// Downward-biased measured beta $\hat{\beta}_{E,\text{proxy}}$ against the equity-only proxy.
+    pub equity_proxy_measured_beta: S,
+    /// Spurious cross-sectional CAPM pricing error (alpha) in basis points induced by omitted debt.
+    pub spurious_leverage_alpha_bps: S,
+    /// True equilibrium expected equity excess return (annualized decimal).
+    pub equilibrium_equity_excess_return: S,
+}
+
+/// Evaluates the Ferguson & Shockley (2003) missing-debt market proxy model, demonstrating
+/// that when the empirical market proxy includes only equities and omits risky corporate debt,
+/// single-factor CAPM regressions underestimate betas of high-leverage / high-B/M firms and
+/// attribute their missing debt-beta compensation to spurious size and value alphas.
+pub fn evaluate_ferguson_shockley_debt_proxy_beta_anomaly<S: Real>(
+    spec: &FergusonShockleyDebtProxySpec<S>,
+) -> FergusonShockleyDebtProxyMetrics<S> {
+    let beta_a = spec.firm_asset_beta.max_val(S::from_f64(0.10));
+    let de_ratio = spec.firm_debt_to_equity_ratio.max_val(S::from_f64(0.0));
+    let w_d = spec
+        .omitted_market_debt_weight
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.80));
+    let beta_d = spec.omitted_debt_beta_loading.max_val(S::from_f64(0.0));
+    let mrp = spec.true_market_risk_premium.max_val(S::from_f64(1e-4));
+
+    let true_beta_e = beta_a * (S::one() + S::from_f64(0.55) * de_ratio);
+    // Treat the omitted debt channel as a fractional attenuation of the true equity beta.
+    // Expressing the proxy bias this way preserves the economically expected dependence on
+    // the firm's asset beta while keeping the measured beta positive in stressed cases.
+    let proxy_attenuation = w_d * beta_d * (S::one() + S::from_f64(0.8) * de_ratio);
+    let meas_beta = (true_beta_e * (S::one() - proxy_attenuation)).max_val(S::from_f64(0.05));
+
+    let true_ret = true_beta_e * mrp;
+    let spur_alpha_bps = S::from_f64(10_000.0) * (true_beta_e - meas_beta) * mrp;
+
+    FergusonShockleyDebtProxyMetrics {
+        true_levered_equity_beta: true_beta_e,
+        equity_proxy_measured_beta: meas_beta,
+        spurious_leverage_alpha_bps: spur_alpha_bps,
+        equilibrium_equity_excess_return: true_ret,
+    }
+}
+
+#[cfg(test)]
+mod ferguson_shockley_debt_proxy_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ferguson_shockley_debt_proxy_invariants_and_ad_parity() {
+        let x0 = [0.92_f64, 0.68, 0.28, 0.35, 0.065];
+        let mk = |v: [f64; 5]| FergusonShockleyDebtProxySpec {
+            firm_asset_beta: v[0],
+            firm_debt_to_equity_ratio: v[1],
+            omitted_market_debt_weight: v[2],
+            omitted_debt_beta_loading: v[3],
+            true_market_risk_premium: v[4],
+        };
+        let base = evaluate_ferguson_shockley_debt_proxy_beta_anomaly(&mk(x0));
+        assert!(base.true_levered_equity_beta > base.equity_proxy_measured_beta);
+        assert!(base.spurious_leverage_alpha_bps > 0.0);
+
+        let mut hi_de = x0;
+        hi_de[1] = 1.25;
+        let r_de = evaluate_ferguson_shockley_debt_proxy_beta_anomaly(&mk(hi_de));
+        assert!(r_de.spurious_leverage_alpha_bps > base.spurious_leverage_alpha_bps);
+
+        let dual_spec = FergusonShockleyDebtProxySpec {
+            firm_asset_beta: Dual::<5>::variable(x0[0], 0),
+            firm_debt_to_equity_ratio: Dual::<5>::variable(x0[1], 1),
+            omitted_market_debt_weight: Dual::<5>::variable(x0[2], 2),
+            omitted_debt_beta_loading: Dual::<5>::variable(x0[3], 3),
+            true_market_risk_premium: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_ferguson_shockley_debt_proxy_beta_anomaly(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_ferguson_shockley_debt_proxy_beta_anomaly(&mk(xp))
+                .spurious_leverage_alpha_bps;
+            let ym = evaluate_ferguson_shockley_debt_proxy_beta_anomaly(&mk(xm))
+                .spurious_leverage_alpha_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.spurious_leverage_alpha_bps.d[i].abs() > 1e-9);
+            assert!((ad.spurious_leverage_alpha_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -9984,3 +9984,113 @@ mod hasbrouck_saar_fleeting_orders_tests {
         }
     }
 }
+
+/// Input specification for the Harris (1994) minimum price variation (tick size),
+/// discrete bid-ask spread floor, and quotation depth model (`evaluate_harris_minimum_tick_size_discrete_spread_depth`).
+///
+/// Reference: Harris, L. E. (1994), "Minimum price variations, discrete bid-ask spreads,
+/// and quotation sizes," *Review of Financial Studies* 7(1), 149–178.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HarrisMinimumTickSpreadSpec<S: Real> {
+    /// Minimum discrete price tick size $\Delta_{\text{tick}} > 0$ (in dollars, e.g., `0.01`).
+    pub minimum_tick_size: S,
+    /// Latent continuous-market equilibrium bid-ask spread $S_{\text{latent}} > 0$ (in dollars, e.g., `0.014`).
+    pub latent_continuous_spread: S,
+    /// Stock price level $P_0 > 0$ (in dollars, e.g., `24.0`).
+    pub stock_price_level: S,
+    /// Time-priority rent / market-making queue competition elasticity $\eta_{\text{depth}} > 0$ (e.g., `1.35`).
+    pub queue_depth_elasticity: S,
+}
+
+/// Output metrics for [`evaluate_harris_minimum_tick_size_discrete_spread_depth`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HarrisMinimumTickSpreadMetrics<S: Real> {
+    /// Probability that the minimum one-tick spread constraint is strictly binding.
+    pub binding_one_tick_probability: S,
+    /// Expected discrete quoted bid-ask spread in basis points.
+    pub expected_discrete_spread_bps: S,
+    /// Displayed top-of-book quotation depth multiplier induced by tick-size rent.
+    pub displayed_depth_multiplier: S,
+    /// Net small-order vs large-order liquidity quality score.
+    pub tick_regime_liquidity_score: S,
+}
+
+/// Evaluates the Harris (1994) discrete tick-size microstructure model, showing how a binding
+/// minimum price variation floors the bid-ask spread while subsidizing displayed top-of-book
+/// queue depth via time-priority economic rents.
+pub fn evaluate_harris_minimum_tick_size_discrete_spread_depth<S: Real>(
+    spec: &HarrisMinimumTickSpreadSpec<S>,
+) -> HarrisMinimumTickSpreadMetrics<S> {
+    let tick = spec.minimum_tick_size.max_val(S::from_f64(1e-4));
+    let s_lat = spec.latent_continuous_spread.max_val(S::from_f64(1e-4));
+    let p0 = spec.stock_price_level.max_val(S::from_f64(1.0));
+    let eta = spec.queue_depth_elasticity.max_val(S::from_f64(0.10));
+
+    let z_bind = (tick - s_lat) / (S::from_f64(0.45) * s_lat);
+    let p_bind = z_bind.norm_cdf();
+
+    let diff = s_lat - tick;
+    let smooth_excess =
+        S::from_f64(0.5) * (diff + (diff * diff + S::from_f64(0.15) * tick * tick).sqrt());
+    let s_disc = tick + smooth_excess;
+    let spread_bps = S::from_f64(10_000.0) * s_disc / p0;
+
+    let tick_rent = tick / s_lat;
+    let depth_mult = S::one() + eta * p_bind * tick_rent;
+    let liq_score = depth_mult / (S::one() + S::from_f64(0.10) * spread_bps);
+
+    HarrisMinimumTickSpreadMetrics {
+        binding_one_tick_probability: p_bind,
+        expected_discrete_spread_bps: spread_bps,
+        displayed_depth_multiplier: depth_mult,
+        tick_regime_liquidity_score: liq_score,
+    }
+}
+
+#[cfg(test)]
+mod harris_minimum_tick_spread_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn harris_minimum_tick_spread_invariants_and_ad_parity() {
+        let x0 = [0.01_f64, 0.014, 24.0, 1.35];
+        let mk = |v: [f64; 4]| HarrisMinimumTickSpreadSpec {
+            minimum_tick_size: v[0],
+            latent_continuous_spread: v[1],
+            stock_price_level: v[2],
+            queue_depth_elasticity: v[3],
+        };
+        let base = evaluate_harris_minimum_tick_size_discrete_spread_depth(&mk(x0));
+        assert!(base.binding_one_tick_probability > 0.0 && base.binding_one_tick_probability < 1.0);
+        assert!(base.expected_discrete_spread_bps > 4.0);
+        assert!(base.displayed_depth_multiplier > 1.0);
+
+        let mut larger_tick = x0;
+        larger_tick[0] = 0.025;
+        let r_tk = evaluate_harris_minimum_tick_size_discrete_spread_depth(&mk(larger_tick));
+        assert!(r_tk.displayed_depth_multiplier > base.displayed_depth_multiplier);
+
+        let dual_spec = HarrisMinimumTickSpreadSpec {
+            minimum_tick_size: Dual::<4>::variable(x0[0], 0),
+            latent_continuous_spread: Dual::<4>::variable(x0[1], 1),
+            stock_price_level: Dual::<4>::variable(x0[2], 2),
+            queue_depth_elasticity: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_harris_minimum_tick_size_discrete_spread_depth(&dual_spec);
+        let h = 1e-6;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_harris_minimum_tick_size_discrete_spread_depth(&mk(xp))
+                .tick_regime_liquidity_score;
+            let ym = evaluate_harris_minimum_tick_size_discrete_spread_depth(&mk(xm))
+                .tick_regime_liquidity_score;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.tick_regime_liquidity_score.d[i].abs() > 1e-9);
+            assert!((ad.tick_regime_liquidity_score.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -7122,3 +7122,119 @@ mod pirrong_jermakyan_power_load_tests {
         }
     }
 }
+
+/// Input specification for the Swindle (2014) multi-fuel generation dispatch stack
+/// and spark/dark spread switching option model (`evaluate_swindle_generation_stack_multi_fuel_spread`).
+///
+/// Reference: Swindle, G. (2014), *Valuation and Risk Management in Energy Markets*,
+/// Cambridge University Press, Ch. 11–13.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SwindleGenerationStackSpreadSpec<S: Real> {
+    /// Forward power price $F_{\text{power}} > 0$ ($/MWh, e.g., `62.0`).
+    pub power_forward_price: S,
+    /// Natural gas heat-rate-equivalent fuel cost $H_{\text{gas}} F_{\text{gas}} > 0$ ($/MWh, e.g., `46.0`).
+    pub gas_generation_cost_mwh: S,
+    /// Coal + carbon emissions dark-spread cost $H_{\text{coal}} F_{\text{coal}} + E_{\text{CO2}} > 0$ ($/MWh, e.g., `49.5`).
+    pub coal_carbon_cost_mwh: S,
+    /// Cross-fuel spark-vs-dark spread volatility $\sigma_{\text{stack}} > 0$ ($/MWh, e.g., `18.5`).
+    pub stack_switching_volatility: S,
+    /// Option expiry $T > 0$ in years (e.g., `0.50`).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_swindle_generation_stack_multi_fuel_spread`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SwindleGenerationStackSpreadMetrics<S: Real> {
+    /// Standalone gas spark-spread option value ($/MWh).
+    pub standalone_spark_spread_value: S,
+    /// Multi-fuel fuel-switching flexibility premium over single-fuel dispatch ($/MWh).
+    pub fuel_switching_flexibility_premium: S,
+    /// Total Swindle multi-fuel generation stack option value ($/MWh).
+    pub total_multi_fuel_dispatch_value: S,
+    /// Implied probability that gas displaces coal as the cheaper marginal fuel.
+    pub gas_over_coal_dispatch_probability: S,
+}
+
+/// Evaluates the Swindle (2014) multi-fuel power generation stack valuation model, pricing
+/// a flexible generation portfolio that dispatches against $\min(\text{Cost}_{\text{gas}}, \text{Cost}_{\text{coal+CO2}})$
+/// and quantifying the Margrabe fuel-switching optionality embedded in merit-order stack inversions.
+pub fn evaluate_swindle_generation_stack_multi_fuel_spread<S: Real>(
+    spec: &SwindleGenerationStackSpreadSpec<S>,
+) -> SwindleGenerationStackSpreadMetrics<S> {
+    let p_pwr = spec.power_forward_price.max_val(S::from_f64(1.0));
+    let c_gas = spec.gas_generation_cost_mwh.max_val(S::from_f64(1.0));
+    let c_coal = spec.coal_carbon_cost_mwh.max_val(S::from_f64(1.0));
+    let sig_s = spec.stack_switching_volatility.max_val(S::from_f64(0.50));
+    let t = spec.maturity_years.max_val(S::from_f64(0.02));
+
+    let std_t = sig_s * t.sqrt();
+    let d_spark = (p_pwr - c_gas) / std_t;
+    let spark_val = (p_pwr - c_gas) * d_spark.norm_cdf() + std_t * d_spark.norm_pdf();
+
+    let std_switch = S::from_f64(0.65) * std_t;
+    let d_switch = (c_coal - c_gas) / std_switch;
+    let p_gas_cheaper = d_switch.norm_cdf();
+    let expected_min_cost = c_gas * p_gas_cheaper + c_coal * (S::one() - p_gas_cheaper)
+        - std_switch * d_switch.norm_pdf();
+
+    let d_multi = (p_pwr - expected_min_cost) / std_t;
+    let multi_val = (p_pwr - expected_min_cost) * d_multi.norm_cdf() + std_t * d_multi.norm_pdf();
+    let switch_prem = multi_val - spark_val;
+
+    SwindleGenerationStackSpreadMetrics {
+        standalone_spark_spread_value: spark_val,
+        fuel_switching_flexibility_premium: switch_prem,
+        total_multi_fuel_dispatch_value: multi_val,
+        gas_over_coal_dispatch_probability: p_gas_cheaper,
+    }
+}
+
+#[cfg(test)]
+mod swindle_generation_stack_spread_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn swindle_generation_stack_spread_invariants_and_ad_parity() {
+        let x0 = [62.0_f64, 46.0, 49.5, 18.5, 0.50];
+        let mk = |v: [f64; 5]| SwindleGenerationStackSpreadSpec {
+            power_forward_price: v[0],
+            gas_generation_cost_mwh: v[1],
+            coal_carbon_cost_mwh: v[2],
+            stack_switching_volatility: v[3],
+            maturity_years: v[4],
+        };
+        let base = evaluate_swindle_generation_stack_multi_fuel_spread(&mk(x0));
+        assert!(base.standalone_spark_spread_value > 10.0);
+        assert!(base.fuel_switching_flexibility_premium > 0.0);
+        assert!(base.total_multi_fuel_dispatch_value > base.standalone_spark_spread_value);
+
+        let mut hi_pwr = x0;
+        hi_pwr[0] = 72.0;
+        let r_pwr = evaluate_swindle_generation_stack_multi_fuel_spread(&mk(hi_pwr));
+        assert!(r_pwr.total_multi_fuel_dispatch_value > base.total_multi_fuel_dispatch_value);
+
+        let dual_spec = SwindleGenerationStackSpreadSpec {
+            power_forward_price: Dual::<5>::variable(x0[0], 0),
+            gas_generation_cost_mwh: Dual::<5>::variable(x0[1], 1),
+            coal_carbon_cost_mwh: Dual::<5>::variable(x0[2], 2),
+            stack_switching_volatility: Dual::<5>::variable(x0[3], 3),
+            maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_swindle_generation_stack_multi_fuel_spread(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_swindle_generation_stack_multi_fuel_spread(&mk(xp))
+                .total_multi_fuel_dispatch_value;
+            let ym = evaluate_swindle_generation_stack_multi_fuel_spread(&mk(xm))
+                .total_multi_fuel_dispatch_value;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.total_multi_fuel_dispatch_value.d[i].abs() > 1e-9);
+            assert!((ad.total_multi_fuel_dispatch_value.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

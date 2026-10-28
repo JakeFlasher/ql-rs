@@ -11559,3 +11559,111 @@ mod corsi_mittnik_pigorsch_vov_tests {
         }
     }
 }
+
+/// Input specification for the Brandt & Diebold (2006) no-arbitrage triangular
+/// range-based covariance and correlation estimator (`evaluate_brandt_diebold_no_arbitrage_range_covariance`).
+///
+/// Reference: Brandt, M. W., & Diebold, F. X. (2006), "A no-arbitrage approach to
+/// range-based estimation of return covariances and correlations," *Journal of Business* 79(1), 61–74.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrandtDieboldRangeCovarianceSpec<S: Real> {
+    /// Asset 1 (e.g., EUR/USD) Parkinson log high-low range $rng_1 > 0$ (e.g., `0.0115`).
+    pub asset_1_high_low_range: S,
+    /// Asset 2 (e.g., GBP/USD) Parkinson log high-low range $rng_2 > 0$ (e.g., `0.0108`).
+    pub asset_2_high_low_range: S,
+    /// Cross-rate (e.g., EUR/GBP) log high-low range $rng_{\text{cross}} > 0$ (e.g., `0.0074`).
+    pub cross_rate_high_low_range: S,
+    /// Microstructure discrete-sampling bias correction factor $\lambda_{\text{bias}} > 1$ (e.g., `1.08`).
+    pub range_discretization_correction: S,
+}
+
+/// Output metrics for [`evaluate_brandt_diebold_no_arbitrage_range_covariance`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrandtDieboldRangeCovarianceMetrics<S: Real> {
+    /// Parkinson range-based variance of Asset 1 $\hat{\sigma}_1^2 = \frac{1}{4\ln 2} rng_1^2$.
+    pub range_variance_asset_1: S,
+    /// Parkinson range-based variance of Asset 2 $\hat{\sigma}_2^2 = \frac{1}{4\ln 2} rng_2^2$.
+    pub range_variance_asset_2: S,
+    /// No-arbitrage triangular range-based covariance $\widehat{\text{Cov}}_{1,2} = \frac{1}{2}(\hat{\sigma}_1^2 + \hat{\sigma}_2^2 - \hat{\sigma}_{\text{cross}}^2)$.
+    pub range_based_covariance: S,
+    /// Brandt–Diebold range-based correlation $\hat{\rho}_{1,2}^{\text{range}} \in (-1, 1)$.
+    pub range_based_correlation: S,
+}
+
+/// Evaluates the Brandt & Diebold (2006) no-arbitrage range-based covariance estimator,
+/// exploiting triangular parity ($\Delta s_{\text{cross}} = \Delta s_1 - \Delta s_2$) and Parkinson's
+/// $(4\ln 2)^{-1}$ range variance scaling to achieve $5\times$ higher efficiency than daily squared returns.
+pub fn evaluate_brandt_diebold_no_arbitrage_range_covariance<S: Real>(
+    spec: &BrandtDieboldRangeCovarianceSpec<S>,
+) -> BrandtDieboldRangeCovarianceMetrics<S> {
+    let r1 = spec.asset_1_high_low_range.max_val(S::from_f64(1e-4));
+    let r2 = spec.asset_2_high_low_range.max_val(S::from_f64(1e-4));
+    let rc = spec.cross_rate_high_low_range.max_val(S::from_f64(1e-4));
+    let corr_f = spec
+        .range_discretization_correction
+        .max_val(S::from_f64(0.80));
+
+    // Parkinson scaling 252 / (4 * ln(2)) = 90.8898
+    let park_scale = S::from_f64(90.8898) * corr_f;
+    let v1 = park_scale * r1 * r1;
+    let v2 = park_scale * r2 * r2;
+    let vc = park_scale * rc * rc;
+
+    let cov12 = S::from_f64(0.5) * (v1 + v2 - vc);
+    let rho12 = cov12 / (v1 * v2).max_val(S::from_f64(1e-8)).sqrt();
+
+    BrandtDieboldRangeCovarianceMetrics {
+        range_variance_asset_1: v1,
+        range_variance_asset_2: v2,
+        range_based_covariance: cov12,
+        range_based_correlation: rho12,
+    }
+}
+
+#[cfg(test)]
+mod brandt_diebold_range_covariance_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn brandt_diebold_range_covariance_invariants_and_ad_parity() {
+        let x0 = [0.0115_f64, 0.0108, 0.0074, 1.08];
+        let mk = |v: [f64; 4]| BrandtDieboldRangeCovarianceSpec {
+            asset_1_high_low_range: v[0],
+            asset_2_high_low_range: v[1],
+            cross_rate_high_low_range: v[2],
+            range_discretization_correction: v[3],
+        };
+        let base = evaluate_brandt_diebold_no_arbitrage_range_covariance(&mk(x0));
+        assert!(base.range_variance_asset_1 > 0.0);
+        assert!(base.range_based_covariance > 0.0);
+        assert!(base.range_based_correlation > 0.5 && base.range_based_correlation < 1.0);
+
+        let mut smaller_cross = x0;
+        smaller_cross[2] = 0.0050;
+        let r_sc = evaluate_brandt_diebold_no_arbitrage_range_covariance(&mk(smaller_cross));
+        assert!(r_sc.range_based_correlation > base.range_based_correlation);
+
+        let dual_spec = BrandtDieboldRangeCovarianceSpec {
+            asset_1_high_low_range: Dual::<4>::variable(x0[0], 0),
+            asset_2_high_low_range: Dual::<4>::variable(x0[1], 1),
+            cross_rate_high_low_range: Dual::<4>::variable(x0[2], 2),
+            range_discretization_correction: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_brandt_diebold_no_arbitrage_range_covariance(&dual_spec);
+        let h = 1e-6;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_brandt_diebold_no_arbitrage_range_covariance(&mk(xp))
+                .range_based_covariance;
+            let ym = evaluate_brandt_diebold_no_arbitrage_range_covariance(&mk(xm))
+                .range_based_covariance;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.range_based_covariance.d[i].abs() > 1e-9);
+            assert!((ad.range_based_covariance.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

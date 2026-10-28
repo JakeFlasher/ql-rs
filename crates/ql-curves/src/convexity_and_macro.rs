@@ -6389,3 +6389,121 @@ mod buraschi_jiltsov_monetary_habit_tests {
         }
     }
 }
+
+/// Input specification for the Monfort & Pegoraro (2007) regime-switching Gaussian
+/// VARMA(p,q) term structure model (`evaluate_monfort_pegoraro_switching_varma_term_structure`).
+///
+/// Reference: Monfort, A., & Pegoraro, F. (2007), "Switching VARMA term structure models,"
+/// *Journal of Financial Econometrics* 5(1), 105–153.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MonfortPegoraroSwitchingVarmaSpec<S: Real> {
+    /// Current short rate factor $r_t > 0$ (annualized decimal, e.g., `0.038`).
+    pub current_short_rate: S,
+    /// Lagged moving-average short-rate innovation $\varepsilon_{t-1}$ (annualized decimal, e.g., `0.0085`).
+    pub lagged_ma_innovation: S,
+    /// Moving-average persistence coefficient $\theta_{\text{MA}} \in (0.05, 0.85)$ (e.g., `0.42`).
+    pub moving_average_theta: S,
+    /// Regime-dependent Esscher market price of risk $\lambda_{\text{Esscher}} > 0$ (e.g., `0.36`).
+    pub esscher_regime_risk_price: S,
+    /// Bond maturity $\tau > 0$ in years (e.g., `5.0`).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_monfort_pegoraro_switching_varma_term_structure`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MonfortPegoraroSwitchingVarmaMetrics<S: Real> {
+    /// Multi-lag VARMA state loading $B_{\text{MA}}(\tau)$ capturing non-Markovian history dependence.
+    pub varma_lag_loading: S,
+    /// Esscher exponential-tilting regime risk premium in basis points.
+    pub esscher_regime_term_premium_bps: S,
+    /// Expectations-hypothesis multi-lag yield forecast (annualized decimal).
+    pub expectations_varma_yield: S,
+    /// Equilibrium Monfort–Pegoraro switching VARMA zero-coupon bond yield (annualized decimal).
+    pub switching_varma_bond_yield: S,
+}
+
+/// Evaluates the Monfort & Pegoraro (2007) switching VARMA term structure model, where bond
+/// yields depend on both current and lagged factor innovations through the recursive Laplace
+/// transform of a regime-switching Gaussian VARMA process priced via an Esscher transform.
+pub fn evaluate_monfort_pegoraro_switching_varma_term_structure<S: Real>(
+    spec: &MonfortPegoraroSwitchingVarmaSpec<S>,
+) -> MonfortPegoraroSwitchingVarmaMetrics<S> {
+    let r_t = spec.current_short_rate.max_val(S::from_f64(1e-4));
+    let eps_lag = spec.lagged_ma_innovation;
+    let th_ma = spec
+        .moving_average_theta
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95));
+    let lam_e = spec.esscher_regime_risk_price.max_val(S::from_f64(1e-4));
+    let tau = spec.maturity_years.max_val(S::from_f64(0.25));
+
+    let phi_ar = S::from_f64(0.82);
+    let b_ar = (S::one() - (-S::from_f64(0.35) * tau).exp()) / (S::from_f64(0.35) * tau);
+    let b_ma = th_ma * b_ar / (S::one() + S::from_f64(0.25) * (S::one() - phi_ar) * tau);
+    let r_bar = S::from_f64(0.042);
+
+    let y_eh = b_ar * r_t + (S::one() - b_ar) * r_bar + b_ma * eps_lag;
+    let tp_dec = S::from_f64(0.012)
+        * lam_e
+        * (S::one() + S::from_f64(0.5) * th_ma)
+        * (S::one() - S::from_f64(0.5) * b_ar);
+    let tp_bps = S::from_f64(10_000.0) * tp_dec;
+    let y_tot = y_eh + tp_dec;
+
+    MonfortPegoraroSwitchingVarmaMetrics {
+        varma_lag_loading: b_ma,
+        esscher_regime_term_premium_bps: tp_bps,
+        expectations_varma_yield: y_eh,
+        switching_varma_bond_yield: y_tot,
+    }
+}
+
+#[cfg(test)]
+mod monfort_pegoraro_switching_varma_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn monfort_pegoraro_switching_varma_invariants_and_ad_parity() {
+        let x0 = [0.038_f64, 0.0085, 0.42, 0.36, 5.0];
+        let mk = |v: [f64; 5]| MonfortPegoraroSwitchingVarmaSpec {
+            current_short_rate: v[0],
+            lagged_ma_innovation: v[1],
+            moving_average_theta: v[2],
+            esscher_regime_risk_price: v[3],
+            maturity_years: v[4],
+        };
+        let base = evaluate_monfort_pegoraro_switching_varma_term_structure(&mk(x0));
+        assert!(base.varma_lag_loading > 0.0);
+        assert!(base.esscher_regime_term_premium_bps > 0.0);
+        assert!(base.switching_varma_bond_yield > base.expectations_varma_yield);
+
+        let mut hi_lam = x0;
+        hi_lam[3] = 0.65;
+        let r_lam = evaluate_monfort_pegoraro_switching_varma_term_structure(&mk(hi_lam));
+        assert!(r_lam.switching_varma_bond_yield > base.switching_varma_bond_yield);
+
+        let dual_spec = MonfortPegoraroSwitchingVarmaSpec {
+            current_short_rate: Dual::<5>::variable(x0[0], 0),
+            lagged_ma_innovation: Dual::<5>::variable(x0[1], 1),
+            moving_average_theta: Dual::<5>::variable(x0[2], 2),
+            esscher_regime_risk_price: Dual::<5>::variable(x0[3], 3),
+            maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_monfort_pegoraro_switching_varma_term_structure(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_monfort_pegoraro_switching_varma_term_structure(&mk(xp))
+                .switching_varma_bond_yield;
+            let ym = evaluate_monfort_pegoraro_switching_varma_term_structure(&mk(xm))
+                .switching_varma_bond_yield;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.switching_varma_bond_yield.d[i].abs() > 1e-9);
+            assert!((ad.switching_varma_bond_yield.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

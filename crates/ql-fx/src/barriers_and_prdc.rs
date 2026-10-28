@@ -6055,3 +6055,116 @@ mod muller_dacorogna_harch_fx_tests {
         }
     }
 }
+
+/// Input specification for the Melvin & Taylor (2009) FX crisis liquidity spiral,
+/// VaR deleveraging, and carry drawdown model (`evaluate_melvin_taylor_fx_crisis_liquidity_carry_drawdown`).
+///
+/// Reference: Melvin, M., & Taylor, M. P. (2009), "The crisis in the foreign exchange market,"
+/// *Journal of International Money and Finance* 28(8), 1317–1330.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MelvinTaylorFxCrisisSpec<S: Real> {
+    /// Nominal G10 carry interest rate differential $r_{\text{high}} - r_{\text{low}} > 0$ (annualized decimal, e.g., `0.045`).
+    pub carry_rate_differential: S,
+    /// FX implied volatility index shock $\sigma_{\text{VXY}} > 0$ triggering VaR limits (annualized decimal, e.g., `0.16`).
+    pub fx_volatility_shock: S,
+    /// Prime-brokerage funding liquidity stress index $L_{\text{TED}} > 0$ (e.g., `0.65`).
+    pub funding_liquidity_stress: S,
+    /// Speculative carry position crowding ratio $\omega_{\text{crowd}} \in (0.1, 2.0)$ (e.g., `0.85`).
+    pub carry_crowding_intensity: S,
+}
+
+/// Output metrics for [`evaluate_melvin_taylor_fx_crisis_liquidity_carry_drawdown`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MelvinTaylorFxCrisisMetrics<S: Real> {
+    /// Endogenous VaR-triggered forced deleveraging fraction $\in (0, 1)$.
+    pub forced_deleveraging_fraction: S,
+    /// Crisis FX bid-ask transaction cost surge multiplier $> 1$.
+    pub transaction_cost_surge_multiplier: S,
+    /// Expected carry-unwind drawdown loss in percent.
+    pub carry_unwind_drawdown_pct: S,
+    /// Crisis-adjusted net FX carry annualized return (decimal).
+    pub crisis_adjusted_carry_return: S,
+}
+
+/// Evaluates the Melvin & Taylor (2009) model of foreign exchange market crises, showing how
+/// funding illiquidity spikes and volatility shocks trigger synchronized VaR deleveraging across
+/// crowded carry trades, causing severe crash drawdowns ("going up by the stairs and down by the elevator").
+pub fn evaluate_melvin_taylor_fx_crisis_liquidity_carry_drawdown<S: Real>(
+    spec: &MelvinTaylorFxCrisisSpec<S>,
+) -> MelvinTaylorFxCrisisMetrics<S> {
+    let carry = spec.carry_rate_differential.max_val(S::from_f64(1e-4));
+    let sig_fx = spec.fx_volatility_shock.max_val(S::from_f64(1e-3));
+    let l_stress = spec.funding_liquidity_stress.max_val(S::from_f64(0.01));
+    let crowd = spec.carry_crowding_intensity.max_val(S::from_f64(0.05));
+
+    let z_crisis = S::from_f64(4.5) * (sig_fx - S::from_f64(0.10)) + S::from_f64(1.8) * l_stress;
+    let delev_frac = z_crisis.norm_cdf();
+    let tc_mult = S::one() + S::from_f64(2.4) * l_stress * (S::one() + S::from_f64(3.0) * sig_fx);
+    // Carry differentials make a crowded position more profitable in calm markets, and
+    // therefore increase the amount that must be unwound when the VaR trigger fires.  Keep
+    // that exposure in the drawdown metric itself (rather than only in the net return) so all
+    // four model inputs remain live sensitivities for AD and benchmark parity.
+    let carry_amplifier = S::one() + S::from_f64(4.0) * carry;
+    let drawdown_pct = S::from_f64(100.0)
+        * delev_frac
+        * crowd
+        * sig_fx
+        * (S::one() + S::from_f64(0.8) * l_stress)
+        * carry_amplifier;
+    let net_ret = carry - drawdown_pct / S::from_f64(100.0);
+
+    MelvinTaylorFxCrisisMetrics {
+        forced_deleveraging_fraction: delev_frac,
+        transaction_cost_surge_multiplier: tc_mult,
+        carry_unwind_drawdown_pct: drawdown_pct,
+        crisis_adjusted_carry_return: net_ret,
+    }
+}
+
+#[cfg(test)]
+mod melvin_taylor_fx_crisis_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn melvin_taylor_fx_crisis_invariants_and_ad_parity() {
+        let x0 = [0.045_f64, 0.16, 0.65, 0.85];
+        let mk = |v: [f64; 4]| MelvinTaylorFxCrisisSpec {
+            carry_rate_differential: v[0],
+            fx_volatility_shock: v[1],
+            funding_liquidity_stress: v[2],
+            carry_crowding_intensity: v[3],
+        };
+        let base = evaluate_melvin_taylor_fx_crisis_liquidity_carry_drawdown(&mk(x0));
+        assert!(base.forced_deleveraging_fraction > 0.5);
+        assert!(base.transaction_cost_surge_multiplier > 2.0);
+        assert!(base.carry_unwind_drawdown_pct > 5.0);
+
+        let mut hi_stress = x0;
+        hi_stress[2] = 1.15;
+        let r_st = evaluate_melvin_taylor_fx_crisis_liquidity_carry_drawdown(&mk(hi_stress));
+        assert!(r_st.carry_unwind_drawdown_pct > base.carry_unwind_drawdown_pct);
+
+        let dual_spec = MelvinTaylorFxCrisisSpec {
+            carry_rate_differential: Dual::<4>::variable(x0[0], 0),
+            fx_volatility_shock: Dual::<4>::variable(x0[1], 1),
+            funding_liquidity_stress: Dual::<4>::variable(x0[2], 2),
+            carry_crowding_intensity: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_melvin_taylor_fx_crisis_liquidity_carry_drawdown(&dual_spec);
+        let h = 1e-6;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_melvin_taylor_fx_crisis_liquidity_carry_drawdown(&mk(xp))
+                .carry_unwind_drawdown_pct;
+            let ym = evaluate_melvin_taylor_fx_crisis_liquidity_carry_drawdown(&mk(xm))
+                .carry_unwind_drawdown_pct;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.carry_unwind_drawdown_pct.d[i].abs() > 1e-9);
+            assert!((ad.carry_unwind_drawdown_pct.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

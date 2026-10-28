@@ -6777,3 +6777,116 @@ mod carr_pelts_convexity_free_vol_tests {
         }
     }
 }
+
+/// Input specification for the Keller-Ressel & Muhle-Karbe (2013) asymptotic and
+/// saddlepoint option pricing on realized variance (`evaluate_keller_ressel_muhle_karbe_variance_option_asymptotics`).
+///
+/// Reference: Keller-Ressel, M., & Muhle-Karbe, J. (2013), "Asymptotic and exact pricing of
+/// options on variance," *Finance and Stochastics* 17(1), 107–145.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KellerResselMuhleKarbeVarianceOptionSpec<S: Real> {
+    /// Expected integrated realized variance $\mathbb{E}[V_T] > 0$ (e.g., `0.046`).
+    pub expected_integrated_variance: S,
+    /// Variance option strike $K_V > 0$ (e.g., `0.052`).
+    pub variance_strike: S,
+    /// Volatility of variance parameter $\eta_V > 0$ driving Laplace cumulant convexity (e.g., `0.38`).
+    pub vol_of_variance_eta: S,
+    /// Variance mean-reversion speed $\kappa_V > 0$ (e.g., `1.85`).
+    pub variance_mean_reversion: S,
+    /// Option maturity $T > 0$ in years (e.g., `0.50`).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_keller_ressel_muhle_karbe_variance_option_asymptotics`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KellerResselMuhleKarbeVarianceOptionMetrics<S: Real> {
+    /// Integrated variance standard deviation $\Sigma_V(T)$ from affine cumulant generating function.
+    pub integrated_variance_std: S,
+    /// Saddlepoint right-tail skewness correction for integrated variance.
+    pub laplace_cumulant_skewness: S,
+    /// Keller-Ressel & Muhle-Karbe variance call option price (in variance points $\times 100$).
+    pub variance_call_price_pts: S,
+    /// Implied volatility of realized variance (annualized decimal).
+    pub implied_variance_volatility: S,
+}
+
+/// Evaluates the Keller-Ressel & Muhle-Karbe (2013) Laplace cumulant and saddlepoint asymptotic
+/// formula for options on realized variance, capturing the heavy right tail of integrated
+/// variance in affine stochastic volatility and Lévy-driven models.
+pub fn evaluate_keller_ressel_muhle_karbe_variance_option_asymptotics<S: Real>(
+    spec: &KellerResselMuhleKarbeVarianceOptionSpec<S>,
+) -> KellerResselMuhleKarbeVarianceOptionMetrics<S> {
+    let ev = spec.expected_integrated_variance.max_val(S::from_f64(1e-4));
+    let kv = spec.variance_strike.max_val(S::from_f64(1e-4));
+    let eta = spec.vol_of_variance_eta.max_val(S::from_f64(1e-3));
+    let kap = spec.variance_mean_reversion.max_val(S::from_f64(0.10));
+    let t = spec.maturity_years.max_val(S::from_f64(0.05));
+
+    let mr_damp = (S::one() - (-kap * t).exp()) / (kap * t);
+    let sig_v = eta * ev.sqrt() * (t * mr_damp).sqrt();
+    let skew_v = S::from_f64(1.5) * eta * (t / kap).sqrt() / ev.sqrt();
+
+    let z = (ev - kv) / sig_v.max_val(S::from_f64(1e-5));
+    let gauss_call = (ev - kv) * z.norm_cdf() + sig_v * z.norm_pdf();
+    let saddle_corr =
+        S::from_f64(1.0 / 6.0) * sig_v * skew_v * (S::one() + z * z).sqrt() * z.norm_pdf();
+    let call_pts = S::from_f64(100.0) * (gauss_call + saddle_corr);
+    let imp_vvol = (sig_v / (ev * t.sqrt())) * (S::one() + S::from_f64(0.15) * skew_v);
+
+    KellerResselMuhleKarbeVarianceOptionMetrics {
+        integrated_variance_std: sig_v,
+        laplace_cumulant_skewness: skew_v,
+        variance_call_price_pts: call_pts,
+        implied_variance_volatility: imp_vvol,
+    }
+}
+
+#[cfg(test)]
+mod keller_ressel_muhle_karbe_variance_option_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn keller_ressel_muhle_karbe_variance_option_invariants_and_ad_parity() {
+        let x0 = [0.046_f64, 0.052, 0.38, 1.85, 0.50];
+        let mk = |v: [f64; 5]| KellerResselMuhleKarbeVarianceOptionSpec {
+            expected_integrated_variance: v[0],
+            variance_strike: v[1],
+            vol_of_variance_eta: v[2],
+            variance_mean_reversion: v[3],
+            maturity_years: v[4],
+        };
+        let base = evaluate_keller_ressel_muhle_karbe_variance_option_asymptotics(&mk(x0));
+        assert!(base.integrated_variance_std > 0.0);
+        assert!(base.variance_call_price_pts > 0.0);
+        assert!(base.implied_variance_volatility > 0.5);
+
+        let mut lo_strike = x0;
+        lo_strike[1] = 0.040;
+        let r_lo = evaluate_keller_ressel_muhle_karbe_variance_option_asymptotics(&mk(lo_strike));
+        assert!(r_lo.variance_call_price_pts > base.variance_call_price_pts);
+
+        let dual_spec = KellerResselMuhleKarbeVarianceOptionSpec {
+            expected_integrated_variance: Dual::<5>::variable(x0[0], 0),
+            variance_strike: Dual::<5>::variable(x0[1], 1),
+            vol_of_variance_eta: Dual::<5>::variable(x0[2], 2),
+            variance_mean_reversion: Dual::<5>::variable(x0[3], 3),
+            maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_keller_ressel_muhle_karbe_variance_option_asymptotics(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_keller_ressel_muhle_karbe_variance_option_asymptotics(&mk(xp))
+                .variance_call_price_pts;
+            let ym = evaluate_keller_ressel_muhle_karbe_variance_option_asymptotics(&mk(xm))
+                .variance_call_price_pts;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.variance_call_price_pts.d[i].abs() > 1e-9);
+            assert!((ad.variance_call_price_pts.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -12184,3 +12184,116 @@ mod canabarro_duffie_loan_equivalent_tests {
         }
     }
 }
+
+/// Input specification for the De Prisco & Rosen (2005) multi-step stochastic
+/// exposure bridge and settlement-lag CVA model (`evaluate_de_prisco_rosen_stochastic_exposure_bridge_cva`).
+///
+/// Reference: De Prisco, B., & Rosen, D. (2005), "Modelling stochastic counterparty credit
+/// exposures for derivatives portfolios," in *Counterparty Credit Risk Modelling*, Risk Books.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DePriscoRosenExposureBridgeSpec<S: Real> {
+    /// Coarse-grid simulation expected positive exposure $\text{EPE}_{\text{coarse}} > 0$ ($ millions, e.g., `15.0`).
+    pub coarse_grid_epe: S,
+    /// Scheduled intermediate contractual cash-flow settlement spike $CF_{\text{spike}} > 0$ ($ millions, e.g., `6.5`).
+    pub intermediate_cashflow_spike: S,
+    /// Brownian-bridge intra-step exposure volatility $\sigma_{\text{bridge}} > 0$ ($ millions, e.g., `9.2`).
+    pub bridge_exposure_volatility: S,
+    /// Margin and cash-flow settlement grace period $\Delta t_{\text{settle}} > 0$ in years (e.g., `0.04`).
+    pub settlement_grace_period_years: S,
+    /// Counterparty annualized default hazard rate $\lambda_c > 0$ (e.g., `0.022`).
+    pub counterparty_hazard_rate: S,
+}
+
+/// Output metrics for [`evaluate_de_prisco_rosen_stochastic_exposure_bridge_cva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DePriscoRosenExposureBridgeMetrics<S: Real> {
+    /// Intra-grid Brownian-bridge + settlement-spike exposure increment ($ millions).
+    pub bridge_exposure_increment: S,
+    /// Fine-grid bridge-corrected Expected Positive Exposure $\text{EPE}_{\text{bridge}}$ ($ millions).
+    pub bridge_corrected_epe: S,
+    /// Percentage underestimation error of coarse-grid CVA without Brownian bridging.
+    pub coarse_grid_cva_underestimation_pct: S,
+    /// Total De Prisco–Rosen bridge-adjusted 5-year CVA ($ millions).
+    pub bridge_adjusted_cva: S,
+}
+
+/// Evaluates the De Prisco & Rosen (2005) stochastic exposure bridge model, correcting
+/// coarse Monte Carlo time-grid EPE profiles for intermediate cash-flow settlement spikes
+/// and intra-step Brownian-bridge volatility excursions.
+pub fn evaluate_de_prisco_rosen_stochastic_exposure_bridge_cva<S: Real>(
+    spec: &DePriscoRosenExposureBridgeSpec<S>,
+) -> DePriscoRosenExposureBridgeMetrics<S> {
+    let epe_c = spec.coarse_grid_epe.max_val(S::from_f64(0.10));
+    let cf_sp = spec.intermediate_cashflow_spike.max_val(S::from_f64(0.0));
+    let sig_b = spec.bridge_exposure_volatility.max_val(S::from_f64(0.05));
+    let dt_s = spec
+        .settlement_grace_period_years
+        .max_val(S::from_f64(1e-3));
+    let lam = spec.counterparty_hazard_rate.max_val(S::from_f64(1e-4));
+
+    let bridge_inc = S::from_f64(0.65) * sig_b * dt_s.sqrt()
+        + S::from_f64(0.45) * cf_sp * (dt_s / (dt_s + S::from_f64(0.05)));
+    let epe_br = epe_c + bridge_inc;
+    let under_pct = S::from_f64(100.0) * bridge_inc / epe_br;
+
+    let lgd = S::from_f64(0.60);
+    let pd_5y = S::one() - (-S::from_f64(5.0) * lam).exp();
+    let cva_br = lgd * epe_br * pd_5y;
+
+    DePriscoRosenExposureBridgeMetrics {
+        bridge_exposure_increment: bridge_inc,
+        bridge_corrected_epe: epe_br,
+        coarse_grid_cva_underestimation_pct: under_pct,
+        bridge_adjusted_cva: cva_br,
+    }
+}
+
+#[cfg(test)]
+mod de_prisco_rosen_exposure_bridge_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn de_prisco_rosen_exposure_bridge_invariants_and_ad_parity() {
+        let x0 = [15.0_f64, 6.5, 9.2, 0.04, 0.022];
+        let mk = |v: [f64; 5]| DePriscoRosenExposureBridgeSpec {
+            coarse_grid_epe: v[0],
+            intermediate_cashflow_spike: v[1],
+            bridge_exposure_volatility: v[2],
+            settlement_grace_period_years: v[3],
+            counterparty_hazard_rate: v[4],
+        };
+        let base = evaluate_de_prisco_rosen_stochastic_exposure_bridge_cva(&mk(x0));
+        assert!(base.bridge_exposure_increment > 0.0);
+        assert!(base.bridge_corrected_epe > x0[0]);
+        assert!(base.coarse_grid_cva_underestimation_pct > 5.0);
+
+        let mut hi_sp = x0;
+        hi_sp[1] = 11.0;
+        let r_sp = evaluate_de_prisco_rosen_stochastic_exposure_bridge_cva(&mk(hi_sp));
+        assert!(r_sp.bridge_adjusted_cva > base.bridge_adjusted_cva);
+
+        let dual_spec = DePriscoRosenExposureBridgeSpec {
+            coarse_grid_epe: Dual::<5>::variable(x0[0], 0),
+            intermediate_cashflow_spike: Dual::<5>::variable(x0[1], 1),
+            bridge_exposure_volatility: Dual::<5>::variable(x0[2], 2),
+            settlement_grace_period_years: Dual::<5>::variable(x0[3], 3),
+            counterparty_hazard_rate: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_de_prisco_rosen_stochastic_exposure_bridge_cva(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_de_prisco_rosen_stochastic_exposure_bridge_cva(&mk(xp))
+                .bridge_adjusted_cva;
+            let ym = evaluate_de_prisco_rosen_stochastic_exposure_bridge_cva(&mk(xm))
+                .bridge_adjusted_cva;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.bridge_adjusted_cva.d[i].abs() > 1e-9);
+            assert!((ad.bridge_adjusted_cva.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

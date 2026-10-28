@@ -11902,3 +11902,117 @@ mod ai_information_quality_lrr_tests {
         }
     }
 }
+
+/// Input configuration for the Hall (2001) capital accumulation, adjustment costs,
+/// and intangible "e-capital" Tobin's $Q$ SDF model (`evaluate_hall_capital_accumulation_intangible_tobin_q_sdf`).
+///
+/// Reference: Hall, R. E. (2001), "The stock market and capital accumulation,"
+/// *American Economic Review* 91(5), 1185–1202.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HallCapitalAccumulationIntangibleConfig<S: Real> {
+    /// Net physical investment-to-capital rate $I_t / K_t - \delta_K$ (e.g., `0.045`).
+    pub net_physical_investment_rate: S,
+    /// Physical capital convex adjustment-cost parameter $\alpha_K > 0$ (e.g., `8.5`).
+    pub physical_adjustment_cost_alpha: S,
+    /// Intangible organizational / e-capital rent share $E_{\text{int}} / K_t > 0$ (e.g., `0.58`).
+    pub intangible_capital_ratio: S,
+    /// Intangible technological obsolescence hazard rate $\delta_{\text{int}} > 0$ (e.g., `0.15`).
+    pub intangible_obsolescence_rate: S,
+    /// Aggregate stochastic discount factor volatility $\sigma_M > 0$ (e.g., `0.35`).
+    pub sdf_pricing_kernel_volatility: S,
+}
+
+/// Output report for [`evaluate_hall_capital_accumulation_intangible_tobin_q_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HallCapitalAccumulationIntangibleReport<S: Real> {
+    /// Physical capital marginal Tobin's $q_{\text{phys}} = 1 + \alpha_K (I_t/K_t - \delta_K)$.
+    pub physical_marginal_tobin_q: S,
+    /// Measured equity-to-physical-capital average $Q_{\text{measured}} > q_{\text{phys}}$ inflated by unmeasured intangibles.
+    pub intangible_augmented_average_q: S,
+    /// Intangible capital valuation share of total corporate market value.
+    pub intangible_market_value_share: S,
+    /// Equilibrium Hall investment- and intangible-weighted equity risk premium in bps.
+    pub hall_equilibrium_equity_premium_bps: S,
+}
+
+/// Evaluates the Hall (2001) production and intangible capital asset pricing model,
+/// reconciling high measured equity market Tobin's $Q$ with moderate physical investment rates
+/// via unmeasured organizational/intangible e-capital rents and adjustment-cost convexity.
+pub fn evaluate_hall_capital_accumulation_intangible_tobin_q_sdf<S: Real>(
+    cfg: &HallCapitalAccumulationIntangibleConfig<S>,
+) -> HallCapitalAccumulationIntangibleReport<S> {
+    let g_k = cfg.net_physical_investment_rate;
+    let a_k = cfg
+        .physical_adjustment_cost_alpha
+        .max_val(S::from_f64(0.50));
+    let e_int = cfg.intangible_capital_ratio.max_val(S::from_f64(0.01));
+    let d_int = cfg.intangible_obsolescence_rate.max_val(S::from_f64(0.02));
+    let sig_m = cfg.sdf_pricing_kernel_volatility.max_val(S::from_f64(0.05));
+
+    let q_phys = S::one() + a_k * g_k;
+    let q_int = e_int / (d_int + S::from_f64(0.06) * sig_m);
+    let q_avg = q_phys + q_int;
+    let int_share = q_int / q_avg;
+
+    let erp_bps = S::from_f64(10_000.0)
+        * sig_m
+        * (S::from_f64(0.14) * (S::one() - int_share) * q_phys
+            + S::from_f64(0.26) * int_share * (S::one() + d_int));
+
+    HallCapitalAccumulationIntangibleReport {
+        physical_marginal_tobin_q: q_phys,
+        intangible_augmented_average_q: q_avg,
+        intangible_market_value_share: int_share,
+        hall_equilibrium_equity_premium_bps: erp_bps,
+    }
+}
+
+#[cfg(test)]
+mod hall_capital_accumulation_intangible_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn hall_capital_accumulation_intangible_invariants_and_ad_parity() {
+        let x0 = [0.045_f64, 8.5, 0.58, 0.15, 0.35];
+        let mk = |v: [f64; 5]| HallCapitalAccumulationIntangibleConfig {
+            net_physical_investment_rate: v[0],
+            physical_adjustment_cost_alpha: v[1],
+            intangible_capital_ratio: v[2],
+            intangible_obsolescence_rate: v[3],
+            sdf_pricing_kernel_volatility: v[4],
+        };
+        let base = evaluate_hall_capital_accumulation_intangible_tobin_q_sdf(&mk(x0));
+        assert!(base.physical_marginal_tobin_q > 1.0);
+        assert!(base.intangible_augmented_average_q > base.physical_marginal_tobin_q);
+        assert!(base.intangible_market_value_share > 0.3);
+
+        let mut hi_int = x0;
+        hi_int[2] = 0.90;
+        let r_int = evaluate_hall_capital_accumulation_intangible_tobin_q_sdf(&mk(hi_int));
+        assert!(r_int.intangible_augmented_average_q > base.intangible_augmented_average_q);
+
+        let dual_cfg = HallCapitalAccumulationIntangibleConfig {
+            net_physical_investment_rate: Dual::<5>::variable(x0[0], 0),
+            physical_adjustment_cost_alpha: Dual::<5>::variable(x0[1], 1),
+            intangible_capital_ratio: Dual::<5>::variable(x0[2], 2),
+            intangible_obsolescence_rate: Dual::<5>::variable(x0[3], 3),
+            sdf_pricing_kernel_volatility: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_hall_capital_accumulation_intangible_tobin_q_sdf(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_hall_capital_accumulation_intangible_tobin_q_sdf(&mk(xp))
+                .hall_equilibrium_equity_premium_bps;
+            let ym = evaluate_hall_capital_accumulation_intangible_tobin_q_sdf(&mk(xm))
+                .hall_equilibrium_equity_premium_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.hall_equilibrium_equity_premium_bps.d[i].abs() > 1e-9);
+            assert!((ad.hall_equilibrium_equity_premium_bps.d[i] - fd).abs() < 1e-3);
+        }
+    }
+}

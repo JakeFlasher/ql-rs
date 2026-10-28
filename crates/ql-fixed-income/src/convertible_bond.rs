@@ -4254,3 +4254,118 @@ mod asquith_mullins_convertible_call_tests {
         }
     }
 }
+
+/// Input specification for the Loncarski, ter Horst & Veld (2009) convertible bond
+/// arbitrage delta-hedging and credit-gamma return model (`evaluate_loncarski_ter_horst_veld_convertible_arbitrage_delta`).
+///
+/// Reference: Loncarski, I., ter Horst, J., & Veld, C. (2009), "The rise and demise of the
+/// convertible arbitrage strategy," *Financial Analysts Journal* 65(5), 35–50.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoncarskiTerHorstVeldConvertibleSpec<S: Real> {
+    /// Conversion value moneyness $S_t / K_{\text{conv}} > 0$ (e.g., `1.04`).
+    pub conversion_moneyness: S,
+    /// Underlying stock annualized volatility $\sigma_S > 0$ (e.g., `0.32`).
+    pub equity_volatility: S,
+    /// Issuer credit spread over risk-free rate $s_{\text{credit}} > 0$ (annualized decimal, e.g., `0.024`).
+    pub issuer_credit_spread: S,
+    /// Short-sale stock borrow fee rate $f_{\text{borrow}} > 0$ (annualized decimal, e.g., `0.0085`).
+    pub stock_borrow_fee_rate: S,
+    /// Remaining convertible maturity $T > 0$ in years (e.g., `3.5`).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_loncarski_ter_horst_veld_convertible_arbitrage_delta`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoncarskiTerHorstVeldConvertibleMetrics<S: Real> {
+    /// Equity sensitivity delta $\Delta_{\text{CB}} \in (0, 1)$ determining regime (busted vs hybrid vs equity-like).
+    pub convertible_equity_delta: S,
+    /// Convexity gamma scalar $\Gamma_{\text{CB}} > 0$ harvested by dynamic equity re-hedging.
+    pub convertible_gamma_convexity: S,
+    /// Credit-spread and stock-borrow drag in basis points.
+    pub credit_and_borrow_drag_bps: S,
+    /// Expected annualized delta-hedged convertible arbitrage excess return in basis points.
+    pub expected_arbitrage_excess_return_bps: S,
+}
+
+/// Evaluates the Loncarski, ter Horst & Veld (2009) convertible arbitrage model, quantifying
+/// how hedge funds profit from long convertible gamma and coupon carry while bearing short-stock
+/// borrow costs and asymmetric credit-spread widening risk.
+pub fn evaluate_loncarski_ter_horst_veld_convertible_arbitrage_delta<S: Real>(
+    spec: &LoncarskiTerHorstVeldConvertibleSpec<S>,
+) -> LoncarskiTerHorstVeldConvertibleMetrics<S> {
+    let m = spec.conversion_moneyness.max_val(S::from_f64(0.20));
+    let sig = spec.equity_volatility.max_val(S::from_f64(1e-3));
+    let s_cr = spec.issuer_credit_spread.max_val(S::from_f64(1e-4));
+    let f_bor = spec.stock_borrow_fee_rate.max_val(S::from_f64(0.0));
+    let t = spec.maturity_years.max_val(S::from_f64(0.25));
+
+    let std_t = sig * t.sqrt();
+    let d1 = (m.ln() + S::from_f64(0.5) * sig * sig * t) / std_t;
+    let delta_cb = d1.norm_cdf() * (-S::from_f64(0.35) * s_cr * t).exp();
+    let gamma_cb = d1.norm_pdf() / (m * std_t);
+
+    let gamma_carry = S::from_f64(0.5) * gamma_cb * m * m * sig * sig;
+    let drag_dec = delta_cb * f_bor + (S::one() - delta_cb) * S::from_f64(0.45) * s_cr;
+    let drag_bps = S::from_f64(10_000.0) * drag_dec;
+    let arb_ret_bps = S::from_f64(10_000.0)
+        * (gamma_carry + S::from_f64(0.018) * (S::one() - delta_cb) - drag_dec);
+
+    LoncarskiTerHorstVeldConvertibleMetrics {
+        convertible_equity_delta: delta_cb,
+        convertible_gamma_convexity: gamma_cb,
+        credit_and_borrow_drag_bps: drag_bps,
+        expected_arbitrage_excess_return_bps: arb_ret_bps,
+    }
+}
+
+#[cfg(test)]
+mod loncarski_ter_horst_veld_convertible_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn loncarski_ter_horst_veld_convertible_invariants_and_ad_parity() {
+        let x0 = [1.04_f64, 0.32, 0.024, 0.0085, 3.5];
+        let mk = |v: [f64; 5]| LoncarskiTerHorstVeldConvertibleSpec {
+            conversion_moneyness: v[0],
+            equity_volatility: v[1],
+            issuer_credit_spread: v[2],
+            stock_borrow_fee_rate: v[3],
+            maturity_years: v[4],
+        };
+        let base = evaluate_loncarski_ter_horst_veld_convertible_arbitrage_delta(&mk(x0));
+        assert!(base.convertible_equity_delta > 0.3 && base.convertible_equity_delta < 0.9);
+        assert!(base.convertible_gamma_convexity > 0.0);
+        assert!(base.expected_arbitrage_excess_return_bps > 0.0);
+
+        let mut hi_vol = x0;
+        hi_vol[1] = 0.45;
+        let r_vol = evaluate_loncarski_ter_horst_veld_convertible_arbitrage_delta(&mk(hi_vol));
+        assert!(
+            r_vol.expected_arbitrage_excess_return_bps > base.expected_arbitrage_excess_return_bps
+        );
+
+        let dual_spec = LoncarskiTerHorstVeldConvertibleSpec {
+            conversion_moneyness: Dual::<5>::variable(x0[0], 0),
+            equity_volatility: Dual::<5>::variable(x0[1], 1),
+            issuer_credit_spread: Dual::<5>::variable(x0[2], 2),
+            stock_borrow_fee_rate: Dual::<5>::variable(x0[3], 3),
+            maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_loncarski_ter_horst_veld_convertible_arbitrage_delta(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_loncarski_ter_horst_veld_convertible_arbitrage_delta(&mk(xp))
+                .expected_arbitrage_excess_return_bps;
+            let ym = evaluate_loncarski_ter_horst_veld_convertible_arbitrage_delta(&mk(xm))
+                .expected_arbitrage_excess_return_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.expected_arbitrage_excess_return_bps.d[i].abs() > 1e-9);
+            assert!((ad.expected_arbitrage_excess_return_bps.d[i] - fd).abs() < 1e-3);
+        }
+    }
+}

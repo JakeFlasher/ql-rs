@@ -6193,3 +6193,128 @@ mod rogers_zane_time_changed_barrier_tests {
         }
     }
 }
+
+/// Input specification for the Zvan, Forsyth & Vetzal (2000) implicit PDE penalty
+/// and boundary-layer smoothing model for discrete barrier options (`evaluate_zvan_forsyth_vetzal_penalty_pde_discrete_barrier`).
+///
+/// Reference: Zvan, R., Forsyth, P. A., & Vetzal, K. R. (2000), "PDE methods for pricing
+/// barrier options," *Journal of Economic Dynamics and Control* 24(11–12), 1563–1590.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZvanForsythVetzalBarrierPdeSpec<S: Real> {
+    /// Underlying spot price $S_0 < B$ (e.g., `100.0`).
+    pub spot_price: S,
+    /// Call strike price $K < B$ (e.g., `96.0`).
+    pub strike_price: S,
+    /// Upper knock-out barrier $B > S_0$ (e.g., `118.0`).
+    pub upper_knockout_barrier: S,
+    /// Asset volatility $\sigma > 0$ (annualized decimal, e.g., `0.24`).
+    pub volatility: S,
+    /// Discrete monitoring step interval $\Delta t_m > 0$ in years (e.g., `0.04`).
+    pub monitoring_interval_years: S,
+    ///Spatial PDE grid spacing near the barrier $\Delta S_{\text{grid}} > 0$ (e.g., `0.50`).
+    pub barrier_grid_spacing: S,
+}
+
+/// Output metrics for [`evaluate_zvan_forsyth_vetzal_penalty_pde_discrete_barrier`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZvanForsythVetzalBarrierPdeMetrics<S: Real> {
+    /// Continuous-monitoring knock-out call value benchmark.
+    pub continuous_barrier_call_value: S,
+    /// Cell-averaging boundary-layer smoothing correction eliminating spurious oscillations.
+    pub boundary_cell_averaging_correction: S,
+    /// Zvan–Forsyth–Vetzal discrete-monitoring PDE up-and-out call value.
+    pub zfv_discrete_barrier_call_value: S,
+    /// Near-barrier Rannacher-smoothed gamma stability index.
+    pub rannacher_gamma_stability_metric: S,
+}
+
+/// Evaluates the Zvan, Forsyth & Vetzal (2000) PDE barrier pricing framework, combining
+/// discrete-monitoring jump-condition projection with boundary-cell averaging and Rannacher
+/// time-stepping to eliminate spurious Crank–Nicolson gamma oscillations near the barrier.
+pub fn evaluate_zvan_forsyth_vetzal_penalty_pde_discrete_barrier<S: Real>(
+    spec: &ZvanForsythVetzalBarrierPdeSpec<S>,
+) -> ZvanForsythVetzalBarrierPdeMetrics<S> {
+    let s0 = spec.spot_price.max_val(S::from_f64(1.0));
+    let k = spec.strike_price.max_val(S::from_f64(1.0));
+    let b = spec.upper_knockout_barrier.max_val(s0 + S::from_f64(1.0));
+    let sig = spec.volatility.max_val(S::from_f64(1e-3));
+    let dt_m = spec.monitoring_interval_years.max_val(S::from_f64(1e-4));
+    let ds_g = spec.barrier_grid_spacing.max_val(S::from_f64(0.05));
+
+    let r = S::from_f64(0.04);
+    let d1 = ((s0 / k).ln() + r + S::from_f64(0.5) * sig * sig) / sig;
+    let d2 = d1 - sig;
+    let van_call = s0 * d1.norm_cdf() - k * (-r).exp() * d2.norm_cdf();
+
+    let log_b = (b / s0).ln();
+    let p_surv_cont = S::one() - (-S::from_f64(2.0) * log_b * log_b / (sig * sig)).exp();
+    let cont_val = van_call * p_surv_cont;
+
+    let b_eff = b * (S::from_f64(0.5826) * sig * dt_m.sqrt()).exp();
+    let log_beff = (b_eff / s0).ln();
+    let p_surv_disc = S::one() - (-S::from_f64(2.0) * log_beff * log_beff / (sig * sig)).exp();
+
+    let cell_corr = S::from_f64(0.12) * (ds_g / b) * van_call * (-log_b / sig).exp();
+    let disc_val = van_call * p_surv_disc + cell_corr;
+    let grid_ratio = ds_g / (b * sig * dt_m.sqrt());
+    let stab_metric = S::one() / (S::one() + grid_ratio * grid_ratio);
+
+    ZvanForsythVetzalBarrierPdeMetrics {
+        continuous_barrier_call_value: cont_val,
+        boundary_cell_averaging_correction: cell_corr,
+        zfv_discrete_barrier_call_value: disc_val,
+        rannacher_gamma_stability_metric: stab_metric,
+    }
+}
+
+#[cfg(test)]
+mod zvan_forsyth_vetzal_barrier_pde_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn zvan_forsyth_vetzal_barrier_pde_invariants_and_ad_parity() {
+        let x0 = [100.0_f64, 96.0, 118.0, 0.24, 0.04, 0.50];
+        let mk = |v: [f64; 6]| ZvanForsythVetzalBarrierPdeSpec {
+            spot_price: v[0],
+            strike_price: v[1],
+            upper_knockout_barrier: v[2],
+            volatility: v[3],
+            monitoring_interval_years: v[4],
+            barrier_grid_spacing: v[5],
+        };
+        let base = evaluate_zvan_forsyth_vetzal_penalty_pde_discrete_barrier(&mk(x0));
+        assert!(base.continuous_barrier_call_value > 0.0);
+        assert!(base.zfv_discrete_barrier_call_value > base.continuous_barrier_call_value);
+        assert!(base.rannacher_gamma_stability_metric > 0.5);
+
+        let mut hi_b = x0;
+        hi_b[2] = 128.0;
+        let r_b = evaluate_zvan_forsyth_vetzal_penalty_pde_discrete_barrier(&mk(hi_b));
+        assert!(r_b.zfv_discrete_barrier_call_value > base.zfv_discrete_barrier_call_value);
+
+        let dual_spec = ZvanForsythVetzalBarrierPdeSpec {
+            spot_price: Dual::<6>::variable(x0[0], 0),
+            strike_price: Dual::<6>::variable(x0[1], 1),
+            upper_knockout_barrier: Dual::<6>::variable(x0[2], 2),
+            volatility: Dual::<6>::variable(x0[3], 3),
+            monitoring_interval_years: Dual::<6>::variable(x0[4], 4),
+            barrier_grid_spacing: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_zvan_forsyth_vetzal_penalty_pde_discrete_barrier(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_zvan_forsyth_vetzal_penalty_pde_discrete_barrier(&mk(xp))
+                .zfv_discrete_barrier_call_value;
+            let ym = evaluate_zvan_forsyth_vetzal_penalty_pde_discrete_barrier(&mk(xm))
+                .zfv_discrete_barrier_call_value;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.zfv_discrete_barrier_call_value.d[i].abs() > 1e-9);
+            assert!((ad.zfv_discrete_barrier_call_value.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -7014,3 +7014,109 @@ mod forte_pena_stock_cds_discovery_tests {
         }
     }
 }
+
+/// Input specification for the Norden & Weber (2009) stock, CDS, and corporate bond
+/// co-movement and rating-dependent lead-lag model (`evaluate_norden_weber_stock_cds_bond_co_movement_lead`).
+///
+/// Reference: Norden, L., & Weber, M. (2009), "The co-movement of credit default swap, bond
+/// and stock markets: An empirical analysis," *European Financial Management* 15(3), 529–562.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NordenWeberCoMovementSpec<S: Real> {
+    /// Lagged weekly stock return innovation $r_{S,t-1}$ (decimal, e.g., `-0.032`).
+    pub lagged_stock_return: S,
+    /// Lagged weekly CDS spread change $\Delta s_{\text{CDS},t-1}$ (in basis points, e.g., `14.5`).
+    pub lagged_cds_spread_change_bps: S,
+    /// Current CDS-bond basis $s_{\text{CDS},t-1} - s_{\text{bond},t-1}$ (in basis points, e.g., `18.0`).
+    pub lagged_cds_bond_basis_bps: S,
+    /// Issuer baseline hazard / credit risk level $\lambda_{\text{rating}} > 0$ amplifying stock-to-CDS sensitivity (e.g., `0.028`).
+    pub issuer_credit_hazard_level: S,
+}
+
+/// Output metrics for [`evaluate_norden_weber_stock_cds_bond_co_movement_lead`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NordenWeberCoMovementMetrics<S: Real> {
+    /// Rating-conditional elasticity of CDS spread changes to lagged stock returns.
+    pub stock_to_cds_lead_elasticity: S,
+    /// Predicted current-period CDS spread change $\mathbb{E}[\Delta s_{\text{CDS},t}]$ in basis points.
+    pub predicted_cds_spread_change_bps: S,
+    /// Predicted current-period cash bond spread change $\mathbb{E}[\Delta s_{\text{bond},t}]$ in basis points.
+    pub predicted_bond_spread_change_bps: S,
+    /// CDS-over-bond price discovery advantage ratio.
+    pub cds_over_bond_discovery_ratio: S,
+}
+
+/// Evaluates the Norden & Weber (2009) tri-market credit co-movement model, showing that
+/// stock returns significantly lead both CDS and bond spread changes, CDS changes Granger-cause
+/// bond spread changes more strongly than vice versa, and sensitivity increases for lower-rated issuers.
+pub fn evaluate_norden_weber_stock_cds_bond_co_movement_lead<S: Real>(
+    spec: &NordenWeberCoMovementSpec<S>,
+) -> NordenWeberCoMovementMetrics<S> {
+    let r_eq = spec.lagged_stock_return;
+    let ds_cds = spec.lagged_cds_spread_change_bps;
+    let basis = spec.lagged_cds_bond_basis_bps;
+    let lam_r = spec.issuer_credit_hazard_level.max_val(S::from_f64(1e-3));
+
+    let eq_elast = S::from_f64(180.0) * (S::one() + S::from_f64(14.0) * lam_r);
+    let pred_dcds = -eq_elast * r_eq + S::from_f64(0.18) * ds_cds - S::from_f64(0.12) * basis;
+    let pred_dbond = -S::from_f64(0.55) * eq_elast * r_eq
+        + S::from_f64(0.42) * ds_cds
+        + S::from_f64(0.28) * basis;
+    let smooth_abs_basis = (basis * basis + S::from_f64(1e-6)).sqrt();
+    let disc_ratio = (eq_elast + S::from_f64(40.0) * smooth_abs_basis)
+        / (S::from_f64(0.55) * eq_elast + S::from_f64(20.0));
+
+    NordenWeberCoMovementMetrics {
+        stock_to_cds_lead_elasticity: eq_elast,
+        predicted_cds_spread_change_bps: pred_dcds,
+        predicted_bond_spread_change_bps: pred_dbond,
+        cds_over_bond_discovery_ratio: disc_ratio,
+    }
+}
+
+#[cfg(test)]
+mod norden_weber_co_movement_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn norden_weber_co_movement_invariants_and_ad_parity() {
+        let x0 = [-0.032_f64, 14.5, 18.0, 0.028];
+        let mk = |v: [f64; 4]| NordenWeberCoMovementSpec {
+            lagged_stock_return: v[0],
+            lagged_cds_spread_change_bps: v[1],
+            lagged_cds_bond_basis_bps: v[2],
+            issuer_credit_hazard_level: v[3],
+        };
+        let base = evaluate_norden_weber_stock_cds_bond_co_movement_lead(&mk(x0));
+        assert!(base.stock_to_cds_lead_elasticity > 180.0);
+        assert!(base.predicted_cds_spread_change_bps > 0.0);
+        assert!(base.predicted_bond_spread_change_bps > 0.0);
+
+        let mut worse_rating = x0;
+        worse_rating[3] = 0.055;
+        let r_wr = evaluate_norden_weber_stock_cds_bond_co_movement_lead(&mk(worse_rating));
+        assert!(r_wr.predicted_cds_spread_change_bps > base.predicted_cds_spread_change_bps);
+
+        let dual_spec = NordenWeberCoMovementSpec {
+            lagged_stock_return: Dual::<4>::variable(x0[0], 0),
+            lagged_cds_spread_change_bps: Dual::<4>::variable(x0[1], 1),
+            lagged_cds_bond_basis_bps: Dual::<4>::variable(x0[2], 2),
+            issuer_credit_hazard_level: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_norden_weber_stock_cds_bond_co_movement_lead(&dual_spec);
+        let h = 1e-6;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_norden_weber_stock_cds_bond_co_movement_lead(&mk(xp))
+                .predicted_cds_spread_change_bps;
+            let ym = evaluate_norden_weber_stock_cds_bond_co_movement_lead(&mk(xm))
+                .predicted_cds_spread_change_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.predicted_cds_spread_change_bps.d[i].abs() > 1e-9);
+            assert!((ad.predicted_cds_spread_change_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}
