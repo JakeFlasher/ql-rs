@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Hong & Yogo (2012, *Journal of Financial Economics*

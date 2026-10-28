@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Pindyck (2001, *The Energy Journal* 22(3), 1–29;

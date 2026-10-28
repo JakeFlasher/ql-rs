@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Boogert & de Jong (2008, *J. Energy Markets* 1(1)) /
