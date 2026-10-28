@@ -11,11 +11,13 @@ restore_repo() {
     local revision="$3"
     local path="$ROOT/repos/$name"
 
-    if [[ ! -e "$path" ]]; then
+    if [[ ! -e "$path/.git" ]] && git -C "$ROOT" config -f .gitmodules --get-regexp "^submodule\..*\.path$" 2>/dev/null | grep -q "[[:space:]]$path$"; then
+        git -C "$ROOT" submodule update --init --checkout -- "$path"
+    elif [[ ! -e "$path" ]]; then
         mkdir -p "$ROOT/repos"
         git clone --no-checkout "$url" "$path"
     fi
-    if [[ ! -d "$path/.git" ]]; then
+    if [[ ! -e "$path/.git" ]]; then
         echo "error: $path exists but is not a git checkout" >&2
         exit 1
     fi
