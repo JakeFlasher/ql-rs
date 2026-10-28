@@ -7361,3 +7361,113 @@ mod ambrose_buttimer_mortgage_options_tests {
         }
     }
 }
+
+/// Input specification for the LaCour-Little (2008) borrower credit migration and
+/// credit-cure mortgage prepayment model (`evaluate_lacour_little_borrower_credit_migration_prepayment`).
+///
+/// Reference: LaCour-Little, M. (2008), "Prepayment risk and the evolution of mortgage
+/// borrower credit," *Journal of Fixed Income* 18(2), 5–21.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LaCourLittleCreditMigrationMbsSpec<S: Real> {
+    /// Positive borrower FICO / credit-score upgrade change $\Delta C_t$ normalized in z-units (e.g., `0.55`).
+    pub credit_score_upgrade_z: S,
+    /// Interest-rate refinancing spread incentive $c_{\text{note}} - r_{\text{mkt}}$ (annualized decimal, e.g., `0.012`).
+    pub rate_refinancing_incentive: S,
+    /// Subprime / Alt-A initial credit spread premium Paid at origination $s_{\text{orig}} > 0$ (annualized decimal, e.g., `0.024`).
+    pub origination_credit_spread_premium: S,
+    /// Cumulative home price appreciation since origination $HPA_t > 0$ (decimal, e.g., `0.14`).
+    pub home_price_appreciation: S,
+}
+
+/// Output metrics for [`evaluate_lacour_little_borrower_credit_migration_prepayment`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LaCourLittleCreditMigrationMbsMetrics<S: Real> {
+    /// Pure interest-rate-driven refinancing hazard component (annualized CPR decimal).
+    pub rate_driven_refinancing_cpr: S,
+    /// Credit-cure refinancing hazard driven by positive credit migration and equity buildup (annualized CPR decimal).
+    pub credit_cure_prepayment_cpr: S,
+    /// Total LaCour-Little annualized conditional prepayment rate $\text{CPR}_{\text{total}} \in (0, 1)$.
+    pub total_credit_migration_cpr: S,
+    /// Credit-cure share of total prepayment speed.
+    pub credit_cure_prepayment_share: S,
+}
+
+/// Evaluates the LaCour-Little (2008) borrower credit evolution prepayment model, demonstrating
+/// that non-prime and near-prime borrowers who experience positive credit score migration ("credit cure")
+/// and home price appreciation prepay rapidly to refinance out of high-spread loans even when
+/// market benchmark rates have not fallen.
+pub fn evaluate_lacour_little_borrower_credit_migration_prepayment<S: Real>(
+    spec: &LaCourLittleCreditMigrationMbsSpec<S>,
+) -> LaCourLittleCreditMigrationMbsMetrics<S> {
+    let dz_cr = spec.credit_score_upgrade_z;
+    let inc_r = spec.rate_refinancing_incentive;
+    let s_orig = spec
+        .origination_credit_spread_premium
+        .max_val(S::from_f64(1e-4));
+    let hpa = spec.home_price_appreciation.max_val(S::from_f64(0.01));
+
+    let z_rate = S::from_f64(45.0) * inc_r - S::from_f64(0.35);
+    let cpr_rate = S::from_f64(0.06) + S::from_f64(0.28) * z_rate.norm_cdf();
+
+    let z_cure = S::from_f64(1.2) * dz_cr + S::from_f64(18.0) * s_orig + S::from_f64(2.5) * hpa
+        - S::from_f64(0.8);
+    let cpr_cure = S::from_f64(0.32) * z_cure.norm_cdf() * (S::one() + S::from_f64(8.0) * s_orig);
+
+    let cpr_tot = (cpr_rate + cpr_cure).min_val(S::from_f64(0.85));
+    let cure_share = cpr_cure / cpr_tot;
+
+    LaCourLittleCreditMigrationMbsMetrics {
+        rate_driven_refinancing_cpr: cpr_rate,
+        credit_cure_prepayment_cpr: cpr_cure,
+        total_credit_migration_cpr: cpr_tot,
+        credit_cure_prepayment_share: cure_share,
+    }
+}
+
+#[cfg(test)]
+mod lacour_little_credit_migration_mbs_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn lacour_little_credit_migration_mbs_invariants_and_ad_parity() {
+        let x0 = [0.55_f64, 0.012, 0.024, 0.14];
+        let mk = |v: [f64; 4]| LaCourLittleCreditMigrationMbsSpec {
+            credit_score_upgrade_z: v[0],
+            rate_refinancing_incentive: v[1],
+            origination_credit_spread_premium: v[2],
+            home_price_appreciation: v[3],
+        };
+        let base = evaluate_lacour_little_borrower_credit_migration_prepayment(&mk(x0));
+        assert!(base.rate_driven_refinancing_cpr > 0.05);
+        assert!(base.credit_cure_prepayment_cpr > 0.05);
+        assert!(base.total_credit_migration_cpr > base.rate_driven_refinancing_cpr);
+
+        let mut hi_upgrade = x0;
+        hi_upgrade[0] = 1.15;
+        let r_up = evaluate_lacour_little_borrower_credit_migration_prepayment(&mk(hi_upgrade));
+        assert!(r_up.total_credit_migration_cpr > base.total_credit_migration_cpr);
+
+        let dual_spec = LaCourLittleCreditMigrationMbsSpec {
+            credit_score_upgrade_z: Dual::<4>::variable(x0[0], 0),
+            rate_refinancing_incentive: Dual::<4>::variable(x0[1], 1),
+            origination_credit_spread_premium: Dual::<4>::variable(x0[2], 2),
+            home_price_appreciation: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_lacour_little_borrower_credit_migration_prepayment(&dual_spec);
+        let h = 1e-6;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_lacour_little_borrower_credit_migration_prepayment(&mk(xp))
+                .total_credit_migration_cpr;
+            let ym = evaluate_lacour_little_borrower_credit_migration_prepayment(&mk(xm))
+                .total_credit_migration_cpr;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.total_credit_migration_cpr.d[i].abs() > 1e-9);
+            assert!((ad.total_credit_migration_cpr.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

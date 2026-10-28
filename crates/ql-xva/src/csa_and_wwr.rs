@@ -12297,3 +12297,118 @@ mod de_prisco_rosen_exposure_bridge_tests {
         }
     }
 }
+
+/// Input specification for the Skoglund & Chen (2016) collateralized wrong-way risk
+/// and margin-period gap CVA model (`evaluate_skoglund_chen_collateralized_wrong_way_risk_cva`).
+///
+/// Reference: Skoglund, J., & Chen, W. (2016), "The role of wrong-way risk in credit
+/// valuation adjustment," *Journal of Risk* 18(4), 1–27.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkoglundChenCollateralWwrSpec<S: Real> {
+    /// Uncollateralized Expected Positive Exposure $\text{EPE}_{\text{uncoll}} > 0$ ($ millions, e.g., `24.0`).
+    pub uncollateralized_epe: S,
+    /// CSA margin threshold plus minimum transfer amount $H_{\text{CSA}} > 0$ ($ millions, e.g., `2.5`).
+    pub csa_threshold_and_mta: S,
+    /// Margin Period of Risk exposure volatility $\sigma_{\text{MPOR}} > 0$ ($ millions, e.g., `4.8`).
+    pub mpor_exposure_volatility: S,
+    /// Default-conditional jump / WWR correlation parameter $\rho_{\text{WWR}} \in (0, 0.95)$ (e.g., `0.52`).
+    pub wwr_default_exposure_coupling: S,
+    /// Counterparty 5-year cumulative default probability $PD_c \in (0.005, 0.40)$ (e.g., `0.065`).
+    pub counterparty_default_probability: S,
+}
+
+/// Output metrics for [`evaluate_skoglund_chen_collateralized_wrong_way_risk_cva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkoglundChenCollateralWwrMetrics<S: Real> {
+    /// Independent (zero-WWR) CSA-collateralized EPE ($ millions).
+    pub independent_collateralized_epe: S,
+    /// Default-conditional WWR collateralized EPE ($ millions).
+    pub wwr_collateralized_epe: S,
+    /// Relative WWR amplification ratio under CSA collateralization (exceeding uncollateralized WWR ratio).
+    pub collateralized_wwr_multiplier: S,
+    /// Total Skoglund–Chen collateralized WWR CVA charge ($ millions).
+    pub skoglund_chen_wwr_cva: S,
+}
+
+/// Evaluates the Skoglund & Chen (2016) collateralized wrong-way risk CVA model, showing
+/// that while CSA variation margin drastically lowers baseline independent CVA, it simultaneously
+/// makes the residual CVA far more sensitive (in relative multiplier terms) to wrong-way
+/// contagion jumps and MPOR gap risk at default.
+pub fn evaluate_skoglund_chen_collateralized_wrong_way_risk_cva<S: Real>(
+    spec: &SkoglundChenCollateralWwrSpec<S>,
+) -> SkoglundChenCollateralWwrMetrics<S> {
+    let epe_u = spec.uncollateralized_epe.max_val(S::from_f64(0.50));
+    let h_csa = spec.csa_threshold_and_mta.max_val(S::from_f64(0.05));
+    let sig_m = spec.mpor_exposure_volatility.max_val(S::from_f64(0.10));
+    let rho_w = spec
+        .wwr_default_exposure_coupling
+        .max_val(S::from_f64(0.0))
+        .min_val(S::from_f64(0.95));
+    let pd = spec
+        .counterparty_default_probability
+        .max_val(S::from_f64(1e-3))
+        .min_val(S::from_f64(0.80));
+
+    let epe_ind = h_csa + S::from_f64(0.3989) * sig_m + S::from_f64(0.04) * epe_u;
+    let wwr_jump = rho_w * (S::from_f64(1.45) * sig_m + S::from_f64(0.18) * epe_u);
+    let epe_wwr = epe_ind + wwr_jump;
+    let wwr_mult = epe_wwr / epe_ind;
+    let cva_wwr = S::from_f64(0.60) * pd * epe_wwr;
+
+    SkoglundChenCollateralWwrMetrics {
+        independent_collateralized_epe: epe_ind,
+        wwr_collateralized_epe: epe_wwr,
+        collateralized_wwr_multiplier: wwr_mult,
+        skoglund_chen_wwr_cva: cva_wwr,
+    }
+}
+
+#[cfg(test)]
+mod skoglund_chen_collateral_wwr_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn skoglund_chen_collateral_wwr_invariants_and_ad_parity() {
+        let x0 = [24.0_f64, 2.5, 4.8, 0.52, 0.065];
+        let mk = |v: [f64; 5]| SkoglundChenCollateralWwrSpec {
+            uncollateralized_epe: v[0],
+            csa_threshold_and_mta: v[1],
+            mpor_exposure_volatility: v[2],
+            wwr_default_exposure_coupling: v[3],
+            counterparty_default_probability: v[4],
+        };
+        let base = evaluate_skoglund_chen_collateralized_wrong_way_risk_cva(&mk(x0));
+        assert!(base.independent_collateralized_epe < x0[0]);
+        assert!(base.collateralized_wwr_multiplier > 1.5);
+        assert!(base.skoglund_chen_wwr_cva > 0.0);
+
+        let mut hi_wwr = x0;
+        hi_wwr[3] = 0.80;
+        let r_w = evaluate_skoglund_chen_collateralized_wrong_way_risk_cva(&mk(hi_wwr));
+        assert!(r_w.skoglund_chen_wwr_cva > base.skoglund_chen_wwr_cva);
+
+        let dual_spec = SkoglundChenCollateralWwrSpec {
+            uncollateralized_epe: Dual::<5>::variable(x0[0], 0),
+            csa_threshold_and_mta: Dual::<5>::variable(x0[1], 1),
+            mpor_exposure_volatility: Dual::<5>::variable(x0[2], 2),
+            wwr_default_exposure_coupling: Dual::<5>::variable(x0[3], 3),
+            counterparty_default_probability: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_skoglund_chen_collateralized_wrong_way_risk_cva(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_skoglund_chen_collateralized_wrong_way_risk_cva(&mk(xp))
+                .skoglund_chen_wwr_cva;
+            let ym = evaluate_skoglund_chen_collateralized_wrong_way_risk_cva(&mk(xm))
+                .skoglund_chen_wwr_cva;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.skoglund_chen_wwr_cva.d[i].abs() > 1e-9);
+            assert!((ad.skoglund_chen_wwr_cva.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

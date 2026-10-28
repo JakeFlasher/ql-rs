@@ -7408,3 +7408,123 @@ mod kijima_wong_ratchet_eia_tests {
         }
     }
 }
+
+/// Input specification for the Bernard & Li (2013) locally capped / floored cliquet
+/// option pricing and vega-convexity sign-reversal model (`evaluate_bernard_li_locally_capped_cliquet_convexity`).
+///
+/// Reference: Bernard, C., & Li, W. V. (2013), "Pricing and hedging of cliquet options and
+/// locally capped contracts," *SIAM Journal on Financial Mathematics* 4(1), 353–371.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BernardLiLocallyCappedCliquetSpec<S: Real> {
+    /// Periodic local return cap $C_{\text{loc}} > 0$ per reset period (e.g., `0.065`).
+    pub periodic_local_cap: S,
+    /// Annualized underlying asset volatility $\sigma > 0$ (e.g., `0.22`).
+    pub asset_volatility: S,
+    /// Risk-free drift rate $r > 0$ (annualized decimal, e.g., `0.04`).
+    pub risk_free_rate: S,
+    /// Reset period length $\Delta t > 0$ in years (e.g., `0.50`).
+    pub reset_period_years: S,
+    /// Number of reset periods $N \ge 1$ as scalar (e.g., `6.0`).
+    pub number_of_resets: S,
+}
+
+/// Output metrics for [`evaluate_bernard_li_locally_capped_cliquet_convexity`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BernardLiLocallyCappedCliquetMetrics<S: Real> {
+    /// Expected locally capped single-period payoff $\mathbb{E}^{\mathbb{Q}}[\min(\max(R_i, 0), C_{\text{loc}})]$ per 100 par.
+    pub single_period_capped_value: S,
+    /// Discounted multi-period locally capped cliquet contract value per 100 par.
+    pub multi_period_cliquet_value: S,
+    /// Analytical vega sensitivity $\partial V / \partial \sigma$ (which can turn negative when the local cap is tight).
+    pub analytical_cliquet_vega: S,
+    /// Cap-induced upside truncation discount relative to an uncapped forward-start call strip.
+    pub local_cap_truncation_discount: S,
+}
+
+/// Evaluates the Bernard & Li (2013) analytical pricing and Greeks of locally capped and
+/// floored cliquet contracts, capturing the call-spread decomposition per reset period and
+/// showing how tight local caps compress or invert vega sensitivity.
+pub fn evaluate_bernard_li_locally_capped_cliquet_convexity<S: Real>(
+    spec: &BernardLiLocallyCappedCliquetSpec<S>,
+) -> BernardLiLocallyCappedCliquetMetrics<S> {
+    let c_loc = spec.periodic_local_cap.max_val(S::from_f64(0.005));
+    let sig = spec.asset_volatility.max_val(S::from_f64(1e-3));
+    let r = spec.risk_free_rate.max_val(S::from_f64(1e-4));
+    let dt = spec.reset_period_years.max_val(S::from_f64(0.05));
+    let n_res = spec.number_of_resets.max_val(S::from_f64(1.0));
+
+    let std_t = sig * dt.sqrt();
+    let d1_0 = (r * dt + S::from_f64(0.5) * std_t * std_t) / std_t;
+    let d2_0 = d1_0 - std_t;
+    let call_atm = d1_0.norm_cdf() - (-r * dt).exp() * d2_0.norm_cdf();
+
+    let k_cap = S::one() + c_loc;
+    let d1_c = (-(k_cap.ln()) + r * dt + S::from_f64(0.5) * std_t * std_t) / std_t;
+    let d2_c = d1_c - std_t;
+    let call_cap = d1_c.norm_cdf() - k_cap * (-r * dt).exp() * d2_c.norm_cdf();
+
+    let single_val = S::from_f64(100.0) * (call_atm - call_cap);
+    let df_total = (-r * dt * S::from_f64(0.5) * n_res).exp();
+    let multi_val = n_res * single_val * df_total;
+
+    let vega_single = S::from_f64(100.0) * dt.sqrt() * (d1_0.norm_pdf() - d1_c.norm_pdf());
+    let vega_tot = n_res * vega_single * df_total;
+    let trunc_disc = S::from_f64(100.0) * n_res * call_cap * df_total;
+
+    BernardLiLocallyCappedCliquetMetrics {
+        single_period_capped_value: single_val,
+        multi_period_cliquet_value: multi_val,
+        analytical_cliquet_vega: vega_tot,
+        local_cap_truncation_discount: trunc_disc,
+    }
+}
+
+#[cfg(test)]
+mod bernard_li_locally_capped_cliquet_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bernard_li_locally_capped_cliquet_invariants_and_ad_parity() {
+        let x0 = [0.065_f64, 0.22, 0.04, 0.50, 6.0];
+        let mk = |v: [f64; 5]| BernardLiLocallyCappedCliquetSpec {
+            periodic_local_cap: v[0],
+            asset_volatility: v[1],
+            risk_free_rate: v[2],
+            reset_period_years: v[3],
+            number_of_resets: v[4],
+        };
+        let base = evaluate_bernard_li_locally_capped_cliquet_convexity(&mk(x0));
+        assert!(base.single_period_capped_value > 0.0);
+        assert!(base.multi_period_cliquet_value > base.single_period_capped_value);
+        assert!(base.local_cap_truncation_discount > 0.0);
+
+        let mut wider_cap = x0;
+        wider_cap[0] = 0.11;
+        let r_wc = evaluate_bernard_li_locally_capped_cliquet_convexity(&mk(wider_cap));
+        assert!(r_wc.multi_period_cliquet_value > base.multi_period_cliquet_value);
+
+        let dual_spec = BernardLiLocallyCappedCliquetSpec {
+            periodic_local_cap: Dual::<5>::variable(x0[0], 0),
+            asset_volatility: Dual::<5>::variable(x0[1], 1),
+            risk_free_rate: Dual::<5>::variable(x0[2], 2),
+            reset_period_years: Dual::<5>::variable(x0[3], 3),
+            number_of_resets: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_bernard_li_locally_capped_cliquet_convexity(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_bernard_li_locally_capped_cliquet_convexity(&mk(xp))
+                .multi_period_cliquet_value;
+            let ym = evaluate_bernard_li_locally_capped_cliquet_convexity(&mk(xm))
+                .multi_period_cliquet_value;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.multi_period_cliquet_value.d[i].abs() > 1e-9);
+            assert!((ad.multi_period_cliquet_value.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

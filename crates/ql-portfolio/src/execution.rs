@@ -10094,3 +10094,116 @@ mod harris_minimum_tick_spread_tests {
         }
     }
 }
+
+/// Input specification for the Chakravarty (2001) stealth-trading and medium-size
+/// institutional trade price impact model (`evaluate_chakravarty_medium_size_stealth_trading_price_impact`).
+///
+/// Reference: Chakravarty, S. (2001), "Stealth trading: Which traders' trades move stock prices?"
+/// *Journal of Financial Markets* 4(4), 317–338.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChakravartyStealthTradingSpec<S: Real> {
+    /// Trade order size in thousands of shares $Q_{\text{ksh}} > 0$ (sweet spot `[0.5, 9.9]`, e.g., `3.2`).
+    pub order_size_k_shares: S,
+    /// Institutional order-flow participation share $\theta_{\text{inst}} \in (0.05, 0.95)$ (e.g., `0.68`).
+    pub institutional_flow_share: S,
+    /// Stock fundamental information asymmetry volatility $\sigma_{\text{info}} > 0$ (e.g., `0.26`).
+    pub information_asymmetry_volatility: S,
+    /// Retail noise-trader liquidity depth $L_{\text{retail}} > 0$ (e.g., `1.45`).
+    pub retail_noise_liquidity_depth: S,
+}
+
+/// Output metrics for [`evaluate_chakravarty_medium_size_stealth_trading_price_impact`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChakravartyStealthTradingMetrics<S: Real> {
+    /// Probability weight that the trade falls in the Barclay–Warner / Chakravarty medium-size stealth bucket (500–9,999 shares).
+    pub stealth_medium_size_weight: S,
+    /// Cumulative permanent price impact share attributable to institutional medium-size trades.
+    pub cumulative_stealth_price_impact_share: S,
+    /// Per-trade permanent price impact in basis points.
+    pub permanent_stealth_impact_bps: S,
+    /// Optimal stealth child-order slicing size in thousands of shares.
+    pub optimal_stealth_slice_k_shares: S,
+}
+
+/// Evaluates the Chakravarty (2001) stealth-trading model, showing that informed institutions
+/// disproportionately fragment large parent orders into medium-size slices (500–9,999 shares)
+/// that account for the vast majority (~79%) of cumulative permanent stock price changes.
+pub fn evaluate_chakravarty_medium_size_stealth_trading_price_impact<S: Real>(
+    spec: &ChakravartyStealthTradingSpec<S>,
+) -> ChakravartyStealthTradingMetrics<S> {
+    let q_k = spec.order_size_k_shares.max_val(S::from_f64(0.10));
+    let th_inst = spec
+        .institutional_flow_share
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.98));
+    let sig_inf = spec
+        .information_asymmetry_volatility
+        .max_val(S::from_f64(0.02));
+    let l_ret = spec.retail_noise_liquidity_depth.max_val(S::from_f64(0.10));
+
+    let log_diff = (q_k / S::from_f64(3.0)).ln();
+    let stealth_w = (-S::from_f64(0.55) * log_diff * log_diff).exp();
+    let cum_share = S::from_f64(0.35) + S::from_f64(0.58) * th_inst * stealth_w;
+    let impact_bps = S::from_f64(28.0)
+        * (sig_inf / l_ret)
+        * th_inst
+        * (S::one() + S::from_f64(1.4) * stealth_w)
+        * q_k.sqrt();
+    let opt_slice =
+        S::from_f64(2.5) * (l_ret / sig_inf).sqrt() * (S::one() - S::from_f64(0.3) * th_inst);
+
+    ChakravartyStealthTradingMetrics {
+        stealth_medium_size_weight: stealth_w,
+        cumulative_stealth_price_impact_share: cum_share,
+        permanent_stealth_impact_bps: impact_bps,
+        optimal_stealth_slice_k_shares: opt_slice,
+    }
+}
+
+#[cfg(test)]
+mod chakravarty_stealth_trading_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn chakravarty_stealth_trading_invariants_and_ad_parity() {
+        let x0 = [3.2_f64, 0.68, 0.26, 1.45];
+        let mk = |v: [f64; 4]| ChakravartyStealthTradingSpec {
+            order_size_k_shares: v[0],
+            institutional_flow_share: v[1],
+            information_asymmetry_volatility: v[2],
+            retail_noise_liquidity_depth: v[3],
+        };
+        let base = evaluate_chakravarty_medium_size_stealth_trading_price_impact(&mk(x0));
+        assert!(base.stealth_medium_size_weight > 0.8);
+        assert!(base.cumulative_stealth_price_impact_share > 0.6);
+        assert!(base.permanent_stealth_impact_bps > 0.0);
+
+        let mut hi_inst = x0;
+        hi_inst[1] = 0.88;
+        let r_in = evaluate_chakravarty_medium_size_stealth_trading_price_impact(&mk(hi_inst));
+        assert!(r_in.permanent_stealth_impact_bps > base.permanent_stealth_impact_bps);
+
+        let dual_spec = ChakravartyStealthTradingSpec {
+            order_size_k_shares: Dual::<4>::variable(x0[0], 0),
+            institutional_flow_share: Dual::<4>::variable(x0[1], 1),
+            information_asymmetry_volatility: Dual::<4>::variable(x0[2], 2),
+            retail_noise_liquidity_depth: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_chakravarty_medium_size_stealth_trading_price_impact(&dual_spec);
+        let h = 1e-6;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_chakravarty_medium_size_stealth_trading_price_impact(&mk(xp))
+                .permanent_stealth_impact_bps;
+            let ym = evaluate_chakravarty_medium_size_stealth_trading_price_impact(&mk(xm))
+                .permanent_stealth_impact_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.permanent_stealth_impact_bps.d[i].abs() > 1e-9);
+            assert!((ad.permanent_stealth_impact_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

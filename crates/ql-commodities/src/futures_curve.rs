@@ -5930,3 +5930,120 @@ mod frechette_fackler_backwardation_tests {
         }
     }
 }
+
+/// Input specification for the Carter, Rausser & Schmitz (1983) two-factor commodity
+/// futures risk premium model combining CAPM systematic market beta and net hedging pressure (`evaluate_carter_rausser_schmitz_systematic_hedging_backwardation`).
+///
+/// Reference: Carter, C. A., Rausser, G. C., & Schmitz, A. (1983), "Efficient asset portfolios
+/// and the theory of normal backwardation," *American Journal of Agricultural Economics* 65(2), 263–270.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarterRausserSchmitzCommoditySpec<S: Real> {
+    /// Commodity futures beta with respect to the aggregate market portfolio $\beta_{i,M}$ (e.g., `0.42`).
+    pub systematic_market_beta: S,
+    /// Aggregate market portfolio excess return $\mu_M - r_f > 0$ (annualized decimal, e.g., `0.064`).
+    pub market_excess_return: S,
+    /// Net commercial short hedging pressure $HP_t \in (-0.5, 0.8)$ (e.g., `0.34`).
+    pub net_hedging_pressure: S,
+    /// Speculator residual risk-bearing capacity cost $\lambda_{\text{HP}} > 0$ (e.g., `0.095`).
+    pub hedging_pressure_price_of_risk: S,
+    /// Current spot commodity price $S_0 > 0$ (e.g., `520.0`).
+    pub spot_commodity_price: S,
+}
+
+/// Output metrics for [`evaluate_carter_rausser_schmitz_systematic_hedging_backwardation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarterRausserSchmitzCommodityMetrics<S: Real> {
+    /// Systematic CAPM market risk premium component in basis points.
+    pub systematic_capm_premium_bps: S,
+    /// Keynes–Hicks net hedging pressure backwardation premium in basis points.
+    pub hedging_pressure_premium_bps: S,
+    /// Total Carter–Rausser–Schmitz expected futures excess return in basis points.
+    pub total_expected_futures_return_bps: S,
+    /// Risk-adjusted 1-year futures price $F_{0,1}$ discounted by total risk premium.
+    pub equilibrium_futures_price: S,
+}
+
+/// Evaluates the Carter, Rausser & Schmitz (1983) synthesis of the Keynes–Hicks normal
+/// backwardation theory and the Dusak (1973) CAPM commodity pricing framework, showing that
+/// commodity futures expected returns depend jointly on systematic market beta (modulated by
+/// hedger net position) and Residual net hedging pressure.
+pub fn evaluate_carter_rausser_schmitz_systematic_hedging_backwardation<S: Real>(
+    spec: &CarterRausserSchmitzCommoditySpec<S>,
+) -> CarterRausserSchmitzCommodityMetrics<S> {
+    let beta_m = spec.systematic_market_beta;
+    let mrp = spec.market_excess_return.max_val(S::from_f64(1e-4));
+    let hp = spec.net_hedging_pressure;
+    let lam_hp = spec
+        .hedging_pressure_price_of_risk
+        .max_val(S::from_f64(1e-4));
+    let s0 = spec.spot_commodity_price.max_val(S::from_f64(1.0));
+
+    let capm_dec = beta_m * mrp * (S::one() + S::from_f64(0.35) * hp);
+    let hp_dec = lam_hp * hp;
+    let tot_dec = capm_dec + hp_dec;
+
+    let capm_bps = S::from_f64(10_000.0) * capm_dec;
+    let hp_bps = S::from_f64(10_000.0) * hp_dec;
+    let tot_bps = capm_bps + hp_bps;
+
+    let carry = S::from_f64(0.045);
+    let fut_1y = s0 * (carry - tot_dec).exp();
+
+    CarterRausserSchmitzCommodityMetrics {
+        systematic_capm_premium_bps: capm_bps,
+        hedging_pressure_premium_bps: hp_bps,
+        total_expected_futures_return_bps: tot_bps,
+        equilibrium_futures_price: fut_1y,
+    }
+}
+
+#[cfg(test)]
+mod carter_rausser_schmitz_commodity_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn carter_rausser_schmitz_commodity_invariants_and_ad_parity() {
+        let x0 = [0.42_f64, 0.064, 0.34, 0.095, 520.0];
+        let mk = |v: [f64; 5]| CarterRausserSchmitzCommoditySpec {
+            systematic_market_beta: v[0],
+            market_excess_return: v[1],
+            net_hedging_pressure: v[2],
+            hedging_pressure_price_of_risk: v[3],
+            spot_commodity_price: v[4],
+        };
+        let base = evaluate_carter_rausser_schmitz_systematic_hedging_backwardation(&mk(x0));
+        assert!(base.systematic_capm_premium_bps > 0.0);
+        assert!(base.hedging_pressure_premium_bps > 0.0);
+        assert!(base.total_expected_futures_return_bps > base.systematic_capm_premium_bps);
+
+        let mut hi_hp = x0;
+        hi_hp[2] = 0.55;
+        let r_hp = evaluate_carter_rausser_schmitz_systematic_hedging_backwardation(&mk(hi_hp));
+        assert!(r_hp.total_expected_futures_return_bps > base.total_expected_futures_return_bps);
+        assert!(r_hp.equilibrium_futures_price < base.equilibrium_futures_price);
+
+        let dual_spec = CarterRausserSchmitzCommoditySpec {
+            systematic_market_beta: Dual::<5>::variable(x0[0], 0),
+            market_excess_return: Dual::<5>::variable(x0[1], 1),
+            net_hedging_pressure: Dual::<5>::variable(x0[2], 2),
+            hedging_pressure_price_of_risk: Dual::<5>::variable(x0[3], 3),
+            spot_commodity_price: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_carter_rausser_schmitz_systematic_hedging_backwardation(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_carter_rausser_schmitz_systematic_hedging_backwardation(&mk(xp))
+                .equilibrium_futures_price;
+            let ym = evaluate_carter_rausser_schmitz_systematic_hedging_backwardation(&mk(xm))
+                .equilibrium_futures_price;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.equilibrium_futures_price.d[i].abs() > 1e-9);
+            assert!((ad.equilibrium_futures_price.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

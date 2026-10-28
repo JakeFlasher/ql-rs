@@ -7850,3 +7850,125 @@ mod krekel_stochastic_recovery_cdo_tests {
         }
     }
 }
+
+/// Input specification for the Tarashev & Zhu (2008) portfolio credit correlation
+/// specification and calibration error model (`evaluate_tarashev_zhu_correlation_misspecification_cdo_tranche`).
+///
+/// Reference: Tarashev, N., & Zhu, H. (2008), "Specification and calibration errors in
+/// measures of portfolio credit risk: The case of the CDO market," *Journal of Fixed Income* 18(2), 43–58.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TarashevZhuCdoMisspecificationSpec<S: Real> {
+    /// Portfolio average default probability $p_D \in (0.01, 0.25)$ (e.g., `0.045`).
+    pub portfolio_default_probability: S,
+    /// Equicorrelation baseline parameter $\bar{\rho} \in (0.05, 0.85)$ (e.g., `0.28`).
+    pub equicorrelation_parameter: S,
+    /// Cross-sector / pairwise correlation dispersion $\sigma_{\rho} > 0$ omitted under flat-correlation assumption (e.g., `0.14`).
+    pub correlation_heterogeneity_dispersion: S,
+    /// Heavy-tailed systemic factor excess kurtosis $\kappa_{\text{tail}} > 0$ omitted by Gaussian copula (e.g., `0.85`).
+    pub systemic_tail_kurtosis_excess: S,
+    /// Senior tranche attachment point $K_A \in (0.05, 0.40)$ (e.g., `0.12`).
+    pub senior_tranche_attachment: S,
+}
+
+/// Output metrics for [`evaluate_tarashev_zhu_correlation_misspecification_cdo_tranche`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TarashevZhuCdoMisspecificationMetrics<S: Real> {
+    /// Naive Gaussian equicorrelation senior tranche spread in basis points.
+    pub gaussian_equicorrelation_spread_bps: S,
+    /// Pairwise correlation-dispersion convexity correction in basis points.
+    pub correlation_dispersion_bias_bps: S,
+    /// Non-Gaussian tail-dependence specification error in basis points.
+    pub tail_specification_error_bps: S,
+    /// True Tarashev–Zhu specification-corrected senior tranche spread in basis points.
+    pub corrected_senior_tranche_spread_bps: S,
+}
+
+/// Evaluates the Tarashev & Zhu (2008) decomposition of CDO pricing errors into calibration
+/// error (assuming homogeneous pairwise equicorrelation instead of heterogeneous sector correlation)
+/// and copula specification error (ignoring heavy systemic tail dependence).
+pub fn evaluate_tarashev_zhu_correlation_misspecification_cdo_tranche<S: Real>(
+    spec: &TarashevZhuCdoMisspecificationSpec<S>,
+) -> TarashevZhuCdoMisspecificationMetrics<S> {
+    let pd = spec
+        .portfolio_default_probability
+        .max_val(S::from_f64(1e-3))
+        .min_val(S::from_f64(0.50));
+    let rho = spec
+        .equicorrelation_parameter
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.90));
+    let sig_rho = spec
+        .correlation_heterogeneity_dispersion
+        .max_val(S::from_f64(1e-3));
+    let kap_t = spec
+        .systemic_tail_kurtosis_excess
+        .max_val(S::from_f64(1e-3));
+    let ka = spec.senior_tranche_attachment.max_val(S::from_f64(0.03));
+
+    let z_sen = (pd - ka) / (rho.sqrt() * S::from_f64(0.18));
+    let gauss_bps = S::from_f64(10_000.0) * pd * S::from_f64(0.60) * z_sen.norm_cdf();
+    let disp_bias_bps = S::from_f64(420.0) * sig_rho * sig_rho * z_sen.norm_pdf() / ka;
+    let tail_err_bps = gauss_bps * S::from_f64(0.45) * kap_t * (S::one() + ka / pd);
+    let corr_bps = gauss_bps + disp_bias_bps + tail_err_bps;
+
+    TarashevZhuCdoMisspecificationMetrics {
+        gaussian_equicorrelation_spread_bps: gauss_bps,
+        correlation_dispersion_bias_bps: disp_bias_bps,
+        tail_specification_error_bps: tail_err_bps,
+        corrected_senior_tranche_spread_bps: corr_bps,
+    }
+}
+
+#[cfg(test)]
+mod tarashev_zhu_cdo_misspecification_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn tarashev_zhu_cdo_misspecification_invariants_and_ad_parity() {
+        let x0 = [0.045_f64, 0.28, 0.14, 0.85, 0.12];
+        let mk = |v: [f64; 5]| TarashevZhuCdoMisspecificationSpec {
+            portfolio_default_probability: v[0],
+            equicorrelation_parameter: v[1],
+            correlation_heterogeneity_dispersion: v[2],
+            systemic_tail_kurtosis_excess: v[3],
+            senior_tranche_attachment: v[4],
+        };
+        let base = evaluate_tarashev_zhu_correlation_misspecification_cdo_tranche(&mk(x0));
+        assert!(base.gaussian_equicorrelation_spread_bps > 0.0);
+        assert!(base.tail_specification_error_bps > 0.0);
+        assert!(
+            base.corrected_senior_tranche_spread_bps > base.gaussian_equicorrelation_spread_bps
+        );
+
+        let mut hi_tail = x0;
+        hi_tail[3] = 1.40;
+        let r_tl = evaluate_tarashev_zhu_correlation_misspecification_cdo_tranche(&mk(hi_tail));
+        assert!(
+            r_tl.corrected_senior_tranche_spread_bps > base.corrected_senior_tranche_spread_bps
+        );
+
+        let dual_spec = TarashevZhuCdoMisspecificationSpec {
+            portfolio_default_probability: Dual::<5>::variable(x0[0], 0),
+            equicorrelation_parameter: Dual::<5>::variable(x0[1], 1),
+            correlation_heterogeneity_dispersion: Dual::<5>::variable(x0[2], 2),
+            systemic_tail_kurtosis_excess: Dual::<5>::variable(x0[3], 3),
+            senior_tranche_attachment: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_tarashev_zhu_correlation_misspecification_cdo_tranche(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_tarashev_zhu_correlation_misspecification_cdo_tranche(&mk(xp))
+                .corrected_senior_tranche_spread_bps;
+            let ym = evaluate_tarashev_zhu_correlation_misspecification_cdo_tranche(&mk(xm))
+                .corrected_senior_tranche_spread_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.corrected_senior_tranche_spread_bps.d[i].abs() > 1e-9);
+            assert!((ad.corrected_senior_tranche_spread_bps.d[i] - fd).abs() < 1e-3);
+        }
+    }
+}

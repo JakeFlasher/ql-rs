@@ -6097,3 +6097,127 @@ mod borio_iqbal_mccauley_cip_basis_tests {
         }
     }
 }
+
+/// Input specification for the Frankel & Froot (1990) chartist–fundamentalist
+/// heterogeneous-expectations FX bubble and reversal model (`evaluate_frankel_froot_chartist_fundamentalist_fx_dynamics`).
+///
+/// Reference: Frankel, J. A., & Froot, K. A. (1990), "Chartists, fundamentalists, and
+/// trading in the foreign exchange market," *American Economic Review* 80(2), 181–185.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrankelFrootChartistFundamentalistSpec<S: Real> {
+    /// Current log exchange rate overvaluation above PPP fundamental $s_t - \bar{s} > 0$ (e.g., `0.14`).
+    pub fundamental_overvaluation_gap: S,
+    /// Recent trend-chasing FX appreciation momentum $\Delta s_{t-1}$ (e.g., `0.045`).
+    pub recent_trend_momentum: S,
+    /// Fundamentalist mean-reversion speed $\theta_F > 0$ (e.g., `0.38`).
+    pub fundamentalist_reversion_speed: S,
+    /// Chartist trend-extrapolation elasticity $\psi_C > 0$ (e.g., `0.62`).
+    pub chartist_extrapolation_psi: S,
+    /// Portfolio manager adaptive weight on chartists $\omega_t \in (0.05, 0.95)$ (e.g., `0.58`).
+    pub chartist_market_weight: S,
+}
+
+/// Output metrics for [`evaluate_frankel_froot_chartist_fundamentalist_fx_dynamics`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrankelFrootChartistFundamentalistMetrics<S: Real> {
+    /// Fundamentalist expected depreciation rate $-\theta_F (s_t - \bar{s})$ (decimal).
+    pub fundamentalist_expected_return: S,
+    /// Chartist momentum-extrapolated expected appreciation rate $+\psi_C \Delta s_{t-1}$ (decimal).
+    pub chartist_expected_return: S,
+    /// Aggregate market consensus expected exchange rate change $\mathbb{E}_t[\Delta s_{t+1}]$ (decimal).
+    pub aggregate_consensus_expected_change: S,
+    /// Endogenous bubble instability and crash-reversal hazard index.
+    pub bubble_reversal_hazard_index: S,
+}
+
+/// Evaluates the Frankel & Froot (1990) heterogeneous-agent exchange rate model, where
+/// portfolio managers dynamically shift weight between trend-extrapolating "chartists" and
+/// mean-reverting "fundamentalists," generating prolonged dollar overvaluation bubbles followed
+/// by sharp fundamentalist-driven reversals.
+pub fn evaluate_frankel_froot_chartist_fundamentalist_fx_dynamics<S: Real>(
+    spec: &FrankelFrootChartistFundamentalistSpec<S>,
+) -> FrankelFrootChartistFundamentalistMetrics<S> {
+    let gap = spec.fundamental_overvaluation_gap;
+    let mom = spec.recent_trend_momentum;
+    let th_f = spec
+        .fundamentalist_reversion_speed
+        .max_val(S::from_f64(0.05));
+    let psi_c = spec.chartist_extrapolation_psi.max_val(S::from_f64(0.05));
+    let w_c = spec
+        .chartist_market_weight
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.98));
+
+    let e_fund = -th_f * gap;
+    let e_chart = psi_c * mom;
+    let e_agg = w_c * e_chart + (S::one() - w_c) * e_fund;
+
+    let gap_mag = (gap * gap + S::from_f64(1e-6)).sqrt();
+    let rev_hazard = S::from_f64(10.0) * gap_mag * (w_c * psi_c / th_f);
+
+    FrankelFrootChartistFundamentalistMetrics {
+        fundamentalist_expected_return: e_fund,
+        chartist_expected_return: e_chart,
+        aggregate_consensus_expected_change: e_agg,
+        bubble_reversal_hazard_index: rev_hazard,
+    }
+}
+
+#[cfg(test)]
+mod frankel_froot_chartist_fundamentalist_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn frankel_froot_chartist_fundamentalist_invariants_and_ad_parity() {
+        let x0 = [0.14_f64, 0.045, 0.38, 0.62, 0.58];
+        let mk = |v: [f64; 5]| FrankelFrootChartistFundamentalistSpec {
+            fundamental_overvaluation_gap: v[0],
+            recent_trend_momentum: v[1],
+            fundamentalist_reversion_speed: v[2],
+            chartist_extrapolation_psi: v[3],
+            chartist_market_weight: v[4],
+        };
+        let base = evaluate_frankel_froot_chartist_fundamentalist_fx_dynamics(&mk(x0));
+        assert!(base.fundamentalist_expected_return < 0.0);
+        assert!(base.chartist_expected_return > 0.0);
+        assert!(base.bubble_reversal_hazard_index > 0.0);
+
+        let mut hi_wc = x0;
+        hi_wc[4] = 0.85;
+        let r_wc = evaluate_frankel_froot_chartist_fundamentalist_fx_dynamics(&mk(hi_wc));
+        assert!(
+            r_wc.aggregate_consensus_expected_change > base.aggregate_consensus_expected_change
+        );
+
+        let dual_spec = FrankelFrootChartistFundamentalistSpec {
+            fundamental_overvaluation_gap: Dual::<5>::variable(x0[0], 0),
+            recent_trend_momentum: Dual::<5>::variable(x0[1], 1),
+            fundamentalist_reversion_speed: Dual::<5>::variable(x0[2], 2),
+            chartist_extrapolation_psi: Dual::<5>::variable(x0[3], 3),
+            chartist_market_weight: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_frankel_froot_chartist_fundamentalist_fx_dynamics(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let obj = |m: FrankelFrootChartistFundamentalistMetrics<f64>| {
+                m.aggregate_consensus_expected_change + m.bubble_reversal_hazard_index
+            };
+            let yp = obj(evaluate_frankel_froot_chartist_fundamentalist_fx_dynamics(
+                &mk(xp),
+            ));
+            let ym = obj(evaluate_frankel_froot_chartist_fundamentalist_fx_dynamics(
+                &mk(xm),
+            ));
+            let fd = (yp - ym) / (2.0 * h);
+            let ad_d =
+                ad.aggregate_consensus_expected_change.d[i] + ad.bubble_reversal_hazard_index.d[i];
+            assert!(ad_d.abs() > 1e-9);
+            assert!((ad_d - fd).abs() < 1e-5);
+        }
+    }
+}

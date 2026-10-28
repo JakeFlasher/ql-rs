@@ -5734,3 +5734,130 @@ mod romano_touzi_correlated_stoch_vol_tests {
         }
     }
 }
+
+/// Input specification for the Durrleman (2010) implied-to-spot volatility dynamics
+/// inversion and ATM smile-slope relation (`evaluate_durrleman_spot_dynamics_local_implied_vol_surface`).
+///
+/// Reference: Durrleman, V. (2010), "From implied to spot volatilities,"
+/// *Finance and Stochastics* 14(2), 157–177.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DurrlemanImpliedToSpotVolSpec<S: Real> {
+    /// Short-maturity at-the-money implied volatility level $\Sigma_t(0,0) > 0$ (annualized decimal, e.g., `0.21`).
+    pub short_atm_implied_vol: S,
+    /// Short-maturity ATM log-moneyness skew $\partial_k \Sigma_t(0,0)$ (e.g., `-0.24`).
+    pub atm_implied_skew: S,
+    /// Short-maturity ATM log-moneyness convexity $\partial_{kk}^2 \Sigma_t(0,0) > 0$ (e.g., `0.42`).
+    pub atm_implied_convexity: S,
+    /// Short-maturity ATM term-structure slope $\partial_{\tau} \Sigma_t(0,0)$ (e.g., `0.035`).
+    pub atm_term_structure_slope: S,
+    /// Instantaneous spot-volatility correlation $\rho_{S,\sigma} \in (-0.99, 0.99)$ (e.g., `-0.72`).
+    pub spot_vol_correlation: S,
+}
+
+/// Output metrics for [`evaluate_durrleman_spot_dynamics_local_implied_vol_surface`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DurrlemanImpliedToSpotVolMetrics<S: Real> {
+    /// Inferred instantaneous volatility-of-volatility $\nu_t$ from Durrleman's skew-doubling identity $\partial_k \Sigma = \frac{\rho \nu}{2 \sigma_t}$.
+    pub inferred_spot_vol_of_vol: S,
+    /// Instantaneous variance drift $\mu_{V,t}$ recovered from ATM term slope and smile curvature.
+    pub inferred_spot_variance_drift: S,
+    /// Durrleman butterfly no-arbitrage density positivity margin $g(0) > 0$.
+    pub durrleman_butterfly_positivity_margin: S,
+    /// 3-month reconstructed implied volatility at $k = -0.10$.
+    pub reconstructed_otm_put_implied_vol: S,
+}
+
+/// Evaluates the Durrleman (2010) non-parametric inversion of spot volatility drift and
+/// volatility-of-volatility directly from the observable ATM derivatives of the implied
+/// volatility surface $(\Sigma, \partial_k \Sigma, \partial_{kk}^2 \Sigma, \partial_\tau \Sigma)$.
+pub fn evaluate_durrleman_spot_dynamics_local_implied_vol_surface<S: Real>(
+    spec: &DurrlemanImpliedToSpotVolSpec<S>,
+) -> DurrlemanImpliedToSpotVolMetrics<S> {
+    let sig0 = spec.short_atm_implied_vol.max_val(S::from_f64(1e-3));
+    let skew = spec.atm_implied_skew;
+    let conv = spec.atm_implied_convexity.max_val(S::from_f64(0.0));
+    let slope_t = spec.atm_term_structure_slope;
+    let rho = spec
+        .spot_vol_correlation
+        .max_val(S::from_f64(-0.98))
+        .min_val(S::from_f64(0.98));
+
+    let rho_mag = (rho * rho + S::from_f64(0.04)).sqrt();
+    let skew_mag = (skew * skew + S::from_f64(1e-6)).sqrt();
+    let nu_spot = S::from_f64(2.0) * sig0 * skew_mag / rho_mag;
+
+    let mu_var = S::from_f64(2.0)
+        * sig0
+        * (S::from_f64(2.0) * slope_t - S::from_f64(0.25) * sig0 * sig0 * conv);
+    let g_margin = (S::one() - S::from_f64(0.25) * sig0 * skew * skew
+        + S::from_f64(0.5) * sig0 * conv)
+        .max_val(S::from_f64(0.05));
+
+    let k_put = S::from_f64(-0.10);
+    let tau = S::from_f64(0.25);
+    let iv_put = sig0 + skew * k_put + S::from_f64(0.5) * conv * k_put * k_put + slope_t * tau;
+
+    DurrlemanImpliedToSpotVolMetrics {
+        inferred_spot_vol_of_vol: nu_spot,
+        inferred_spot_variance_drift: mu_var,
+        durrleman_butterfly_positivity_margin: g_margin,
+        reconstructed_otm_put_implied_vol: iv_put,
+    }
+}
+
+#[cfg(test)]
+mod durrleman_implied_to_spot_vol_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn durrleman_implied_to_spot_vol_invariants_and_ad_parity() {
+        let x0 = [0.21_f64, -0.24, 0.42, 0.035, -0.72];
+        let mk = |v: [f64; 5]| DurrlemanImpliedToSpotVolSpec {
+            short_atm_implied_vol: v[0],
+            atm_implied_skew: v[1],
+            atm_implied_convexity: v[2],
+            atm_term_structure_slope: v[3],
+            spot_vol_correlation: v[4],
+        };
+        let base = evaluate_durrleman_spot_dynamics_local_implied_vol_surface(&mk(x0));
+        assert!(base.inferred_spot_vol_of_vol > 0.10);
+        assert!(base.durrleman_butterfly_positivity_margin > 0.5);
+        assert!(base.reconstructed_otm_put_implied_vol > x0[0]);
+
+        let mut steeper_skew = x0;
+        steeper_skew[1] = -0.36;
+        let r_sk = evaluate_durrleman_spot_dynamics_local_implied_vol_surface(&mk(steeper_skew));
+        assert!(r_sk.inferred_spot_vol_of_vol > base.inferred_spot_vol_of_vol);
+        assert!(r_sk.reconstructed_otm_put_implied_vol > base.reconstructed_otm_put_implied_vol);
+
+        let dual_spec = DurrlemanImpliedToSpotVolSpec {
+            short_atm_implied_vol: Dual::<5>::variable(x0[0], 0),
+            atm_implied_skew: Dual::<5>::variable(x0[1], 1),
+            atm_implied_convexity: Dual::<5>::variable(x0[2], 2),
+            atm_term_structure_slope: Dual::<5>::variable(x0[3], 3),
+            spot_vol_correlation: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_durrleman_spot_dynamics_local_implied_vol_surface(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let obj = |m: DurrlemanImpliedToSpotVolMetrics<f64>| {
+                m.inferred_spot_vol_of_vol + m.reconstructed_otm_put_implied_vol
+            };
+            let yp = obj(evaluate_durrleman_spot_dynamics_local_implied_vol_surface(
+                &mk(xp),
+            ));
+            let ym = obj(evaluate_durrleman_spot_dynamics_local_implied_vol_surface(
+                &mk(xm),
+            ));
+            let fd = (yp - ym) / (2.0 * h);
+            let ad_d = ad.inferred_spot_vol_of_vol.d[i] + ad.reconstructed_otm_put_implied_vol.d[i];
+            assert!(ad_d.abs() > 1e-9);
+            assert!((ad_d - fd).abs() < 1e-5);
+        }
+    }
+}

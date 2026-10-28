@@ -9363,3 +9363,111 @@ mod bodie_merton_samuelson_labor_tests {
         }
     }
 }
+
+/// Input specification for the Cvitanić & Karatzas (1992) convex-duality shadow
+/// price and auxiliary market model for constrained portfolio optimization (`evaluate_cvitanic_karatzas_convex_duality_constrained_portfolio`).
+///
+/// Reference: Cvitanić, J., & Karatzas, I. (1992), "Convex duality in constrained
+/// portfolio optimization," *Annals of Applied Probability* 2(4), 767–818.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CvitanicKaratzasConstrainedPortfolioSpec<S: Real> {
+    /// Unconstrained risky asset excess return $\mu - r > 0$ (annualized decimal, e.g., `0.078`).
+    pub risky_excess_return: S,
+    /// Risky asset volatility $\sigma > 0$ (annualized decimal, e.g., `0.19`).
+    pub risky_volatility: S,
+    /// Relative risk aversion $\gamma > 0$ (e.g., `2.20`).
+    pub risk_aversion_gamma: S,
+    /// Convex constraint upper bound on portfolio weight $K_{\max} \in (0.20, 1.50)$ (e.g., `0.65`).
+    pub upper_weight_constraint_cap: S,
+}
+
+/// Output metrics for [`evaluate_cvitanic_karatzas_convex_duality_constrained_portfolio`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CvitanicKaratzasConstrainedPortfolioMetrics<S: Real> {
+    /// Unconstrained Merton risky portfolio weight $\pi_{\text{Merton}} = \frac{\mu - r}{\gamma \sigma^2}$.
+    pub unconstrained_merton_weight: S,
+    /// Optimal dual shadow drift adjustment $\nu^* \le 0$ in the Cvitanić–Karatzas auxiliary market.
+    pub dual_auxiliary_drift_adjustment: S,
+    /// Smoothly projected constrained optimal portfolio weight $\pi^* \le K_{\max}$.
+    pub constrained_optimal_weight: S,
+    /// Certainty-equivalent welfare loss in basis points caused by the binding convex constraint.
+    pub constraint_welfare_loss_bps: S,
+}
+
+/// Evaluates the Cvitanić & Karatzas (1992) convex-duality portfolio optimization solution,
+/// constructing the dual shadow drift $\nu^*$ in the fictitious auxiliary market $\mathcal{M}_{\nu^*}$
+/// that makes the unconstrained optimal policy automatically satisfy the convex weight constraint $K$.
+pub fn evaluate_cvitanic_karatzas_convex_duality_constrained_portfolio<S: Real>(
+    spec: &CvitanicKaratzasConstrainedPortfolioSpec<S>,
+) -> CvitanicKaratzasConstrainedPortfolioMetrics<S> {
+    let mu_ex = spec.risky_excess_return.max_val(S::from_f64(1e-4));
+    let sig = spec.risky_volatility.max_val(S::from_f64(1e-3));
+    let gam = spec.risk_aversion_gamma.max_val(S::from_f64(0.20));
+    let k_cap = spec.upper_weight_constraint_cap.max_val(S::from_f64(0.10));
+
+    let var = sig * sig;
+    let pi_merton = mu_ex / (gam * var);
+
+    let excess_w = pi_merton - k_cap;
+    let pos_excess =
+        S::from_f64(0.5) * (excess_w + (excess_w * excess_w + S::from_f64(1e-4)).sqrt());
+    let pi_opt = pi_merton - pos_excess;
+    let nu_dual = -gam * var * pos_excess;
+    let loss_bps = S::from_f64(10_000.0) * S::from_f64(0.5) * gam * var * pos_excess * pos_excess;
+
+    CvitanicKaratzasConstrainedPortfolioMetrics {
+        unconstrained_merton_weight: pi_merton,
+        dual_auxiliary_drift_adjustment: nu_dual,
+        constrained_optimal_weight: pi_opt,
+        constraint_welfare_loss_bps: loss_bps,
+    }
+}
+
+#[cfg(test)]
+mod cvitanic_karatzas_constrained_portfolio_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn cvitanic_karatzas_constrained_portfolio_invariants_and_ad_parity() {
+        let x0 = [0.078_f64, 0.19, 2.20, 0.65];
+        let mk = |v: [f64; 4]| CvitanicKaratzasConstrainedPortfolioSpec {
+            risky_excess_return: v[0],
+            risky_volatility: v[1],
+            risk_aversion_gamma: v[2],
+            upper_weight_constraint_cap: v[3],
+        };
+        let base = evaluate_cvitanic_karatzas_convex_duality_constrained_portfolio(&mk(x0));
+        assert!(base.unconstrained_merton_weight > x0[3]);
+        assert!(base.dual_auxiliary_drift_adjustment < 0.0);
+        assert!(base.constraint_welfare_loss_bps > 0.0);
+
+        let mut tighter_cap = x0;
+        tighter_cap[3] = 0.50;
+        let r_tc =
+            evaluate_cvitanic_karatzas_convex_duality_constrained_portfolio(&mk(tighter_cap));
+        assert!(r_tc.constraint_welfare_loss_bps > base.constraint_welfare_loss_bps);
+
+        let dual_spec = CvitanicKaratzasConstrainedPortfolioSpec {
+            risky_excess_return: Dual::<4>::variable(x0[0], 0),
+            risky_volatility: Dual::<4>::variable(x0[1], 1),
+            risk_aversion_gamma: Dual::<4>::variable(x0[2], 2),
+            upper_weight_constraint_cap: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_cvitanic_karatzas_convex_duality_constrained_portfolio(&dual_spec);
+        let h = 1e-6;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_cvitanic_karatzas_convex_duality_constrained_portfolio(&mk(xp))
+                .constraint_welfare_loss_bps;
+            let ym = evaluate_cvitanic_karatzas_convex_duality_constrained_portfolio(&mk(xm))
+                .constraint_welfare_loss_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.constraint_welfare_loss_bps.d[i].abs() > 1e-9);
+            assert!((ad.constraint_welfare_loss_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

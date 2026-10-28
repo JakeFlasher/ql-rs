@@ -12016,3 +12016,134 @@ mod hall_capital_accumulation_intangible_tests {
         }
     }
 }
+
+/// Input configuration for the Storesletten, Telmer & Yaron (2007) overlapping-generations
+/// (OLG) countercyclical idiosyncratic labor income risk SDF model (`evaluate_storesletten_telmer_yaron_countercyclical_idiosyncratic_olg_sdf`).
+///
+/// Reference: Storesletten, K., Telmer, C. I., & Yaron, A. (2007), "Asset pricing with
+/// idiosyncratic risk and overlapping generations," *American Economic Review* 97(1), 406–439.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StoreslettenTelmerYaronOlgConfig<S: Real> {
+    /// Aggregate macro consumption volatility $\sigma_C > 0$ (e.g., `0.022`).
+    pub aggregate_consumption_volatility: S,
+    /// Expansion-regime idiosyncratic labor income volatility $\sigma_{\eta,\text{exp}} > 0$ (e.g., `0.12`).
+    pub expansion_idiosyncratic_volatility: S,
+    /// Recession-regime idiosyncratic labor income volatility $\sigma_{\eta,\text{rec}} > \sigma_{\eta,\text{exp}}$ (e.g., `0.21`).
+    pub recession_idiosyncratic_volatility: S,
+    /// Persistent life-cycle income shock autocorrelation $\rho_{\eta} \in (0.5, 0.99)$ (e.g., `0.94`).
+    pub income_shock_persistence_rho: S,
+    /// Relative risk aversion $\gamma > 0$ (e.g., `7.5`).
+    pub risk_aversion_gamma: S,
+}
+
+/// Output report for [`evaluate_storesletten_telmer_yaron_countercyclical_idiosyncratic_olg_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StoreslettenTelmerYaronOlgReport<S: Real> {
+    /// Representative-agent Lucas/Mehra–Prescott equity premium in basis points.
+    pub representative_agent_premium_bps: S,
+    /// Countercyclical idiosyncratic variance dispersion wedge $\sigma_{\eta,\text{rec}}^2 - \sigma_{\eta,\text{exp}}^2$.
+    pub countercyclical_idiosyncratic_variance_wedge: S,
+    /// Incomplete-markets OLG precautionary equity premium amplification in basis points.
+    pub olg_idiosyncratic_risk_amplification_bps: S,
+    /// Total Storesletten–Telmer–Yaron equilibrium equity risk premium in basis points.
+    pub sty_equilibrium_equity_premium_bps: S,
+}
+
+/// Evaluates the Storesletten, Telmer & Yaron (2007) OLG incomplete-markets asset pricing
+/// model, showing that persistent life-cycle labor income shocks whose conditional variance
+/// rises sharply in recessions make middle-aged stockholders much more averse to aggregate
+/// equity declines than a complete-markets representative agent.
+pub fn evaluate_storesletten_telmer_yaron_countercyclical_idiosyncratic_olg_sdf<S: Real>(
+    cfg: &StoreslettenTelmerYaronOlgConfig<S>,
+) -> StoreslettenTelmerYaronOlgReport<S> {
+    let sig_c = cfg
+        .aggregate_consumption_volatility
+        .max_val(S::from_f64(1e-3));
+    let sig_e = cfg
+        .expansion_idiosyncratic_volatility
+        .max_val(S::from_f64(0.01));
+    let sig_r = cfg
+        .recession_idiosyncratic_volatility
+        .max_val(sig_e + S::from_f64(0.01));
+    let rho = cfg
+        .income_shock_persistence_rho
+        .max_val(S::from_f64(0.10))
+        .min_val(S::from_f64(0.99));
+    let gam = cfg.risk_aversion_gamma.max_val(S::from_f64(0.50));
+
+    let rep_bps = S::from_f64(10_000.0) * gam * sig_c * sig_c * S::from_f64(4.5);
+    let var_wedge = sig_r * sig_r - sig_e * sig_e;
+    let pers_mult = S::one() / (S::one() - S::from_f64(0.85) * rho);
+    let olg_amp_bps = S::from_f64(10_000.0)
+        * S::from_f64(0.5)
+        * gam
+        * (gam + S::one())
+        * sig_c
+        * var_wedge
+        * pers_mult;
+    let tot_bps = rep_bps + olg_amp_bps;
+
+    StoreslettenTelmerYaronOlgReport {
+        representative_agent_premium_bps: rep_bps,
+        countercyclical_idiosyncratic_variance_wedge: var_wedge,
+        olg_idiosyncratic_risk_amplification_bps: olg_amp_bps,
+        sty_equilibrium_equity_premium_bps: tot_bps,
+    }
+}
+
+#[cfg(test)]
+mod storesletten_telmer_yaron_olg_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn storesletten_telmer_yaron_olg_invariants_and_ad_parity() {
+        let x0 = [0.022_f64, 0.12, 0.21, 0.94, 7.5];
+        let mk = |v: [f64; 5]| StoreslettenTelmerYaronOlgConfig {
+            aggregate_consumption_volatility: v[0],
+            expansion_idiosyncratic_volatility: v[1],
+            recession_idiosyncratic_volatility: v[2],
+            income_shock_persistence_rho: v[3],
+            risk_aversion_gamma: v[4],
+        };
+        let base =
+            evaluate_storesletten_telmer_yaron_countercyclical_idiosyncratic_olg_sdf(&mk(x0));
+        assert!(base.countercyclical_idiosyncratic_variance_wedge > 0.0);
+        assert!(
+            base.olg_idiosyncratic_risk_amplification_bps > base.representative_agent_premium_bps
+        );
+        assert!(base.sty_equilibrium_equity_premium_bps > 200.0);
+
+        let mut hi_rec = x0;
+        hi_rec[2] = 0.26;
+        let r_rc =
+            evaluate_storesletten_telmer_yaron_countercyclical_idiosyncratic_olg_sdf(&mk(hi_rec));
+        assert!(r_rc.sty_equilibrium_equity_premium_bps > base.sty_equilibrium_equity_premium_bps);
+
+        let dual_cfg = StoreslettenTelmerYaronOlgConfig {
+            aggregate_consumption_volatility: Dual::<5>::variable(x0[0], 0),
+            expansion_idiosyncratic_volatility: Dual::<5>::variable(x0[1], 1),
+            recession_idiosyncratic_volatility: Dual::<5>::variable(x0[2], 2),
+            income_shock_persistence_rho: Dual::<5>::variable(x0[3], 3),
+            risk_aversion_gamma: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad =
+            evaluate_storesletten_telmer_yaron_countercyclical_idiosyncratic_olg_sdf(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp =
+                evaluate_storesletten_telmer_yaron_countercyclical_idiosyncratic_olg_sdf(&mk(xp))
+                    .sty_equilibrium_equity_premium_bps;
+            let ym =
+                evaluate_storesletten_telmer_yaron_countercyclical_idiosyncratic_olg_sdf(&mk(xm))
+                    .sty_equilibrium_equity_premium_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.sty_equilibrium_equity_premium_bps.d[i].abs() > 1e-9);
+            assert!((ad.sty_equilibrium_equity_premium_bps.d[i] - fd).abs() < 1e-2);
+        }
+    }
+}

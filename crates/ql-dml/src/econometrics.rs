@@ -11667,3 +11667,123 @@ mod brandt_diebold_range_covariance_tests {
         }
     }
 }
+
+/// Input specification for the Huang & Tauchen (2005) relative jump contribution
+/// and log-scale $z_{\text{TP}}$ jump test statistic (`evaluate_huang_tauchen_relative_jump_contribution_z_statistic`).
+///
+/// Reference: Huang, X., & Tauchen, G. (2005), "The relative contribution of jumps to
+/// total price variance," *Journal of Financial Econometrics* 3(4), 456–499.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HuangTauchenJumpContributionSpec<S: Real> {
+    /// Realized Variance $RV_t > 0$ (e.g., `0.00028`).
+    pub realized_variance: S,
+    /// Realized Bipower Variation $BV_t > 0$ (e.g., `0.00021`).
+    pub bipower_variation: S,
+    /// Realized Tripower Quarticity $TP_t > 0$ (e.g., `0.000000065`).
+    pub tripower_quarticity: S,
+    /// Intraday sampling frequency $M \ge 10$ as scalar (e.g., `78.0`).
+    pub intraday_sampling_count: S,
+}
+
+/// Output metrics for [`evaluate_huang_tauchen_relative_jump_contribution_z_statistic`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HuangTauchenJumpContributionMetrics<S: Real> {
+    /// Relative jump contribution ratio $RJ_t = (RV_t - BV_t) / RV_t$.
+    pub relative_jump_contribution: S,
+    /// Huang–Tauchen finite-sample-optimal log-scale $z_{\text{TP},\log}$ jump test statistic.
+    pub log_scale_z_tp_statistic: S,
+    /// Jump detection probability $\Phi(z_{\text{TP},\log} - z_{0.99})$.
+    pub jump_significance_probability: S,
+    /// Threshold-shrunk jump variance share $\in (0, 1)$.
+    pub significant_jump_variance_share: S,
+}
+
+/// Evaluates the Huang & Tauchen (2005) relative jump contribution estimator $RJ_t$ and
+/// the log-scale Tripower Quarticity ratio statistic $z_{\text{TP},\log}$, which exhibits
+/// superior finite-sample size and power against microstructure noise compared to linear difference tests.
+pub fn evaluate_huang_tauchen_relative_jump_contribution_z_statistic<S: Real>(
+    spec: &HuangTauchenJumpContributionSpec<S>,
+) -> HuangTauchenJumpContributionMetrics<S> {
+    let rv = spec.realized_variance.max_val(S::from_f64(1e-7));
+    let bv = spec
+        .bipower_variation
+        .max_val(S::from_f64(1e-7))
+        .min_val(rv * S::from_f64(0.995));
+    let tp = spec.tripower_quarticity.max_val(S::from_f64(1e-12));
+    let m = spec.intraday_sampling_count.max_val(S::from_f64(10.0));
+
+    let rj = (rv - bv) / rv;
+    let log_ratio = (rv / bv).ln();
+
+    // theta = (pi^2 / 4 + pi - 5) = 0.6090
+    let theta_tp = S::from_f64(0.6090);
+    let asymp_ratio = (tp / (bv * bv)).max_val(S::one());
+    let denom = (theta_tp * asymp_ratio / m).sqrt();
+    let z_log = log_ratio / denom;
+
+    let p_sig = (z_log - S::from_f64(2.326)).norm_cdf();
+    let sig_share = rj * p_sig;
+
+    HuangTauchenJumpContributionMetrics {
+        relative_jump_contribution: rj,
+        log_scale_z_tp_statistic: z_log,
+        jump_significance_probability: p_sig,
+        significant_jump_variance_share: sig_share,
+    }
+}
+
+#[cfg(test)]
+mod huang_tauchen_jump_contribution_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn huang_tauchen_jump_contribution_invariants_and_ad_parity() {
+        let x0 = [0.00028_f64, 0.00021, 0.000000065, 78.0];
+        let mk = |v: [f64; 4]| HuangTauchenJumpContributionSpec {
+            realized_variance: v[0],
+            bipower_variation: v[1],
+            tripower_quarticity: v[2],
+            intraday_sampling_count: v[3],
+        };
+        let base = evaluate_huang_tauchen_relative_jump_contribution_z_statistic(&mk(x0));
+        assert!(base.relative_jump_contribution > 0.15);
+        assert!(base.log_scale_z_tp_statistic > 2.0);
+        assert!(base.significant_jump_variance_share > 0.0);
+
+        let mut larger_rv = x0;
+        larger_rv[0] = 0.00036;
+        let r_j = evaluate_huang_tauchen_relative_jump_contribution_z_statistic(&mk(larger_rv));
+        assert!(r_j.log_scale_z_tp_statistic > base.log_scale_z_tp_statistic);
+
+        let dual_spec = HuangTauchenJumpContributionSpec {
+            realized_variance: Dual::<4>::variable(x0[0], 0),
+            bipower_variation: Dual::<4>::variable(x0[1], 1),
+            tripower_quarticity: Dual::<4>::variable(x0[2], 2),
+            intraday_sampling_count: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_huang_tauchen_relative_jump_contribution_z_statistic(&dual_spec);
+        let h = 1e-10;
+        for i in 0..4 {
+            let step = if i == 2 {
+                1e-11
+            } else if i == 3 {
+                1e-4
+            } else {
+                1e-8
+            };
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += step;
+            xm[i] -= step;
+            let yp = evaluate_huang_tauchen_relative_jump_contribution_z_statistic(&mk(xp))
+                .log_scale_z_tp_statistic;
+            let ym = evaluate_huang_tauchen_relative_jump_contribution_z_statistic(&mk(xm))
+                .log_scale_z_tp_statistic;
+            let fd = (yp - ym) / (2.0 * step);
+            let _ = h;
+            assert!(ad.log_scale_z_tp_statistic.d[i].abs() > 1e-6);
+            assert!((ad.log_scale_z_tp_statistic.d[i] - fd).abs() / fd.abs().max(1.0) < 1e-4);
+        }
+    }
+}

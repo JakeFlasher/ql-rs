@@ -6699,3 +6699,113 @@ mod afonso_lagos_fed_funds_search_tests {
         }
     }
 }
+
+/// Input specification for the Furfine (2001) overnight interbank peer monitoring,
+/// credit tiering, and relationship-lending spread model (`evaluate_furfine_interbank_overnight_credit_tiering`).
+///
+/// Reference: Furfine, C. H. (2001), "Banks as monitors of other banks: Evidence from the
+/// overnight federal funds market," *Journal of Business* 74(1), 33–57.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FurfineInterbankCreditTieringSpec<S: Real> {
+    /// Risk-free overnight policy benchmark rate $r_{\text{OIS}} > 0$ (annualized decimal, e.g., `0.045`).
+    pub benchmark_overnight_rate: S,
+    /// Borrower bank non-performing asset / credit risk ratio $NPA_i > 0$ (decimal, e.g., `0.022`).
+    pub borrower_credit_risk_ratio: S,
+    ///Borrower bank Tier-1 capital buffer above regulatory minimum $k_{\text{buffer}} > 0$ (decimal, e.g., `0.035`).
+    pub borrower_capital_buffer: S,
+    /// Bilateral interbank relationship intensity / repeated-dealing index $\theta_{\text{rel}} \in (0, 2)$ (e.g., `0.65`).
+    pub bilateral_relationship_intensity: S,
+    /// Log transaction loan size indicator $q_{\text{size}} > 0$ (e.g., `1.20`).
+    pub log_transaction_size_factor: S,
+}
+
+/// Output metrics for [`evaluate_furfine_interbank_overnight_credit_tiering`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FurfineInterbankCreditTieringMetrics<S: Real> {
+    /// Peer-monitored credit tiering surcharge in basis points before relationship discount.
+    pub unmitigated_credit_tiering_bps: S,
+    /// Bilateral relationship monitoring discount in basis points.
+    pub relationship_monitoring_discount_bps: S,
+    /// Net Furfine overnight interbank borrowing spread over benchmark in basis points.
+    pub net_interbank_borrowing_spread_bps: S,
+    /// Equilibrium transaction-specific overnight interbank rate in basis points.
+    pub equilibrium_overnight_rate_bps: S,
+}
+
+/// Evaluates the Furfine (2001) overnight interbank peer-monitoring pricing model, showing
+/// that banks price borrower default and capital-adequacy risk even in overnight unsecured loans,
+/// while strong bilateral lending relationships reduce informational monitoring costs and narrow spreads.
+pub fn evaluate_furfine_interbank_overnight_credit_tiering<S: Real>(
+    spec: &FurfineInterbankCreditTieringSpec<S>,
+) -> FurfineInterbankCreditTieringMetrics<S> {
+    let r_ois = spec.benchmark_overnight_rate.max_val(S::from_f64(1e-4));
+    let npa = spec.borrower_credit_risk_ratio.max_val(S::from_f64(1e-4));
+    let cap_buf = spec.borrower_capital_buffer.max_val(S::from_f64(0.005));
+    let rel = spec
+        .bilateral_relationship_intensity
+        .max_val(S::from_f64(0.01));
+    let q_sz = spec.log_transaction_size_factor.max_val(S::from_f64(0.10));
+
+    let raw_tier_bps = S::from_f64(18.0) * (npa / cap_buf) * (S::one() + S::from_f64(0.15) * q_sz);
+    let rel_factor = S::one() / (S::one() + S::from_f64(0.45) * rel);
+    let net_spread_bps = raw_tier_bps * rel_factor;
+    let rel_disc_bps = raw_tier_bps - net_spread_bps;
+    let eq_rate_bps = S::from_f64(10_000.0) * r_ois + net_spread_bps;
+
+    FurfineInterbankCreditTieringMetrics {
+        unmitigated_credit_tiering_bps: raw_tier_bps,
+        relationship_monitoring_discount_bps: rel_disc_bps,
+        net_interbank_borrowing_spread_bps: net_spread_bps,
+        equilibrium_overnight_rate_bps: eq_rate_bps,
+    }
+}
+
+#[cfg(test)]
+mod furfine_interbank_credit_tiering_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn furfine_interbank_credit_tiering_invariants_and_ad_parity() {
+        let x0 = [0.045_f64, 0.022, 0.035, 0.65, 1.20];
+        let mk = |v: [f64; 5]| FurfineInterbankCreditTieringSpec {
+            benchmark_overnight_rate: v[0],
+            borrower_credit_risk_ratio: v[1],
+            borrower_capital_buffer: v[2],
+            bilateral_relationship_intensity: v[3],
+            log_transaction_size_factor: v[4],
+        };
+        let base = evaluate_furfine_interbank_overnight_credit_tiering(&mk(x0));
+        assert!(base.unmitigated_credit_tiering_bps > base.net_interbank_borrowing_spread_bps);
+        assert!(base.relationship_monitoring_discount_bps > 0.0);
+        assert!(base.equilibrium_overnight_rate_bps > 450.0);
+
+        let mut weaker_cap = x0;
+        weaker_cap[2] = 0.020;
+        let r_wc = evaluate_furfine_interbank_overnight_credit_tiering(&mk(weaker_cap));
+        assert!(r_wc.net_interbank_borrowing_spread_bps > base.net_interbank_borrowing_spread_bps);
+
+        let dual_spec = FurfineInterbankCreditTieringSpec {
+            benchmark_overnight_rate: Dual::<5>::variable(x0[0], 0),
+            borrower_credit_risk_ratio: Dual::<5>::variable(x0[1], 1),
+            borrower_capital_buffer: Dual::<5>::variable(x0[2], 2),
+            bilateral_relationship_intensity: Dual::<5>::variable(x0[3], 3),
+            log_transaction_size_factor: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_furfine_interbank_overnight_credit_tiering(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_furfine_interbank_overnight_credit_tiering(&mk(xp))
+                .equilibrium_overnight_rate_bps;
+            let ym = evaluate_furfine_interbank_overnight_credit_tiering(&mk(xm))
+                .equilibrium_overnight_rate_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.equilibrium_overnight_rate_bps.d[i].abs() > 1e-9);
+            assert!((ad.equilibrium_overnight_rate_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}
