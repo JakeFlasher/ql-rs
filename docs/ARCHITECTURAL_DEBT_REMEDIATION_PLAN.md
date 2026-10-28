@@ -125,4 +125,5 @@ checks found no remaining ql-rs source debt.
 Stage 9 is complete: exact workspace pins for `serde = 1.0.228` and
 `thiserror = 2.0.18` unify all proc-macro dependencies on `syn` 2. The
 duplicate dependency warning is gone from `cargo tree -d` and cargo-deny;
-release tests, benchmark parity, and strict warning gates remain green.
+release tests, benchmark parity, strict warning gates, and report
+synchronization remain green in commit `c4c6f98`.
