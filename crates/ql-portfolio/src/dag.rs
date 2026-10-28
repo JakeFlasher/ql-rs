@@ -214,6 +214,22 @@ impl MarketSnapshot {
             .with_spot("EQ", self.eq_spot)
             .with_vol("EQ", self.eq_vol)
     }
+
+    /// Materialize the snapshot without the dashboard fallback path.
+    ///
+    /// Services that use the context for valuation should prefer this method:
+    /// malformed quotes or a failed curve calibration are returned instead of
+    /// being silently replaced by exponential discount curves. The existing
+    /// [`Self::to_market_context`] method remains the best-effort UI adapter.
+    pub fn try_to_market_context(&self) -> Result<MarketContext<f64>, String> {
+        let system = try_build_curve_system(self)?;
+        Ok(MarketContext::new()
+            .with_reference_date(self.ref_date)
+            .with_discount_curve(DiscountCurveId::USD_SOFR, system.curves[0].clone())
+            .with_forward_curve(ForwardIndexId::USD_SOFR, system.curves[1].clone())
+            .with_spot("EQ", self.eq_spot)
+            .with_vol("EQ", self.eq_vol))
+    }
 }
 #[derive(Clone, Debug)]
 pub enum PortfolioTrade {
