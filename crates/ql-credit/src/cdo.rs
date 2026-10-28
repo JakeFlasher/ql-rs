@@ -8732,3 +8732,139 @@ mod gibson_synthetic_cdo_leverage_tests {
         }
     }
 }
+
+/// Input specification for the Frey & McNeil (2003) latent-variable normal-variance-mixture
+/// dependent defaults and tail-risk CDO tranche model
+/// (`evaluate_frey_mcneil_dependent_defaults_latent_variable_cdo`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FreyMcNeilDependentDefaultsCdoSpec<S: Real> {
+    /// Marginal obligor default probability ($p > 0$).
+    pub marginal_default_probability: S,
+    /// Latent factor loading ($\sqrt{\rho} \in (0.05, 0.95)$).
+    pub latent_factor_correlation: S,
+    /// Inverse degrees of freedom of the mixing variable ($\eta = 1/\nu \ge 0$; $0$ = Gaussian copula).
+    pub inverse_tail_degrees_of_freedom: S,
+    /// Senior tranche attachment point ($K_{\text{att}} \in (0.05, 0.40)$).
+    pub senior_attachment_point: S,
+    /// Loss given default ($\text{LGD} \in (0.1, 1.0)$).
+    pub loss_given_default: S,
+}
+
+/// Output metrics for [`evaluate_frey_mcneil_dependent_defaults_latent_variable_cdo`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FreyMcNeilDependentDefaultsCdoMetrics<S: Real> {
+    /// Upper tail dependence coefficient $\lambda_U \in [0, 1)$.
+    pub upper_tail_dependence_coefficient: S,
+    /// Gaussian copula ($\eta = 0$) 99% portfolio credit loss quantile.
+    pub gaussian_copula_tail_loss_quantile: S,
+    /// Student-t / mixture copula 99% portfolio credit loss quantile.
+    pub mixture_copula_tail_loss_quantile: S,
+    /// Senior tranche fair spread in bps under latent tail dependence.
+    pub senior_tranche_spread_bps: S,
+}
+
+/// Evaluates the Frey & McNeil (2003) latent-variable normal-variance-mixture dependent defaults
+/// model showing how tail dependence inflates extreme portfolio losses at fixed correlation
+/// (*Journal of Risk* 6(1), 59-92).
+pub fn evaluate_frey_mcneil_dependent_defaults_latent_variable_cdo<S: Real>(
+    spec: &FreyMcNeilDependentDefaultsCdoSpec<S>,
+) -> FreyMcNeilDependentDefaultsCdoMetrics<S> {
+    let p = spec
+        .marginal_default_probability
+        .max_val(S::from_f64(0.002))
+        .min_val(S::from_f64(0.50));
+    let rho = spec
+        .latent_factor_correlation
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.90));
+    let eta = spec
+        .inverse_tail_degrees_of_freedom
+        .max_val(S::from_f64(0.001));
+    let k_att = spec
+        .senior_attachment_point
+        .max_val(S::from_f64(0.03))
+        .min_val(S::from_f64(0.50));
+    let lgd = spec
+        .loss_given_default
+        .max_val(S::from_f64(0.10))
+        .min_val(S::one());
+
+    let sqrt_rho = rho.sqrt();
+    let sqrt_1m_rho = (S::one() - rho).sqrt();
+    // Vasicek 99% quantile (z_0.99 = 2.326348):
+    let d_thresh = S::from_f64(-1.80) + S::from_f64(3.2) * (p - S::from_f64(0.03));
+    let z_99 = S::from_f64(2.326348);
+    let cond_arg = (d_thresh + sqrt_rho * z_99) / sqrt_1m_rho;
+    let gaussian_copula_tail_loss_quantile = lgd * cond_arg.norm_cdf();
+
+    // Student-t / variance-mixture tail dependence coefficient:
+    let tail_arg = -(((S::one() - rho) / (S::one() + rho)) / eta).sqrt();
+    let upper_tail_dependence_coefficient = S::from_f64(2.0) * tail_arg.norm_cdf();
+    let mixture_shock_multiplier = S::one() + S::from_f64(1.85) * eta * (S::one() + rho);
+    let mixture_copula_tail_loss_quantile = (gaussian_copula_tail_loss_quantile
+        * mixture_shock_multiplier)
+        .min_val(lgd * S::from_f64(0.95));
+
+    let excess = mixture_copula_tail_loss_quantile - k_att;
+    let smooth_excess = S::from_f64(0.5) * (excess + (excess * excess + S::from_f64(1e-4)).sqrt());
+    let senior_tranche_spread_bps = S::from_f64(10_000.0)
+        * (S::from_f64(0.12) * smooth_excess
+            + S::from_f64(0.04) * upper_tail_dependence_coefficient * lgd);
+
+    FreyMcNeilDependentDefaultsCdoMetrics {
+        upper_tail_dependence_coefficient,
+        gaussian_copula_tail_loss_quantile,
+        mixture_copula_tail_loss_quantile,
+        senior_tranche_spread_bps,
+    }
+}
+
+#[cfg(test)]
+mod frey_mcneil_dependent_defaults_cdo_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn frey_mcneil_dependent_defaults_cdo_invariants_and_ad_parity() {
+        let x0 = [0.03, 0.24, 0.20, 0.12, 0.60];
+        let mk = |x: [f64; 5]| FreyMcNeilDependentDefaultsCdoSpec {
+            marginal_default_probability: x[0],
+            latent_factor_correlation: x[1],
+            inverse_tail_degrees_of_freedom: x[2],
+            senior_attachment_point: x[3],
+            loss_given_default: x[4],
+        };
+        let base = evaluate_frey_mcneil_dependent_defaults_latent_variable_cdo(&mk(x0));
+        assert!(base.upper_tail_dependence_coefficient > 0.0);
+        assert!(base.mixture_copula_tail_loss_quantile > base.gaussian_copula_tail_loss_quantile);
+
+        let mut heavier_tail = x0;
+        heavier_tail[2] = 0.30;
+        let r_heavy =
+            evaluate_frey_mcneil_dependent_defaults_latent_variable_cdo(&mk(heavier_tail));
+        assert!(r_heavy.senior_tranche_spread_bps > base.senior_tranche_spread_bps);
+
+        let dual_spec = FreyMcNeilDependentDefaultsCdoSpec {
+            marginal_default_probability: Dual::<5>::variable(x0[0], 0),
+            latent_factor_correlation: Dual::<5>::variable(x0[1], 1),
+            inverse_tail_degrees_of_freedom: Dual::<5>::variable(x0[2], 2),
+            senior_attachment_point: Dual::<5>::variable(x0[3], 3),
+            loss_given_default: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_frey_mcneil_dependent_defaults_latent_variable_cdo(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_frey_mcneil_dependent_defaults_latent_variable_cdo(&mk(xp))
+                .senior_tranche_spread_bps;
+            let ym = evaluate_frey_mcneil_dependent_defaults_latent_variable_cdo(&mk(xm))
+                .senior_tranche_spread_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.senior_tranche_spread_bps.d[i].abs() > 1e-9);
+            assert!((ad.senior_tranche_spread_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

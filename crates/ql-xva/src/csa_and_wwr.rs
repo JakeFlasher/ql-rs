@@ -13909,3 +13909,113 @@ mod jarrow_turnbull_defaultable_cross_currency_swap_tests {
         }
     }
 }
+
+/// Input specification for the Titman (1992) asymmetric information corporate financing choice and
+/// defaultable interest-rate swap model
+/// (`evaluate_titman_asymmetric_information_defaultable_swap_choice`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TitmanAsymmetricInfoSwapChoiceSpec<S: Real> {
+    /// Pooling long-term fixed debt credit spread in bps ($s_{\text{pool}} > 0$).
+    pub pooling_long_term_credit_spread_bps: S,
+    /// True high-quality borrower short-term default spread in bps ($s_{\text{good}} < s_{\text{pool}}$).
+    pub good_borrower_short_spread_bps: S,
+    /// Financial distress / liquidation sensitivity to floating rate spikes ($c_{\text{distress}} > 0$).
+    pub floating_rate_distress_cost_bps: S,
+    /// Interest-rate volatility ($\sigma_r > 0$).
+    pub interest_rate_volatility: S,
+    /// Swap counterparty default probability over the horizon ($p_{\text{swap}} \in (0, 1)$).
+    pub swap_default_probability: S,
+}
+
+/// Output metrics for [`evaluate_titman_asymmetric_information_defaultable_swap_choice`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TitmanAsymmetricInfoSwapChoiceMetrics<S: Real> {
+    /// Unhedged short-term rolling debt expected financing + distress cost in bps.
+    pub unhedged_short_debt_total_cost_bps: S,
+    /// Short-term debt + pay-fixed swap total financing cost in bps.
+    pub swapped_short_debt_total_cost_bps: S,
+    /// Net separating cost savings of short-term debt + swap over long-term fixed debt in bps.
+    pub swap_financing_net_savings_bps: S,
+    /// Expected defaultable swap replacement cost surcharge in bps.
+    pub swap_default_replacement_surcharge_bps: S,
+}
+
+/// Evaluates the Titman (1992) asymmetric information model of why high-quality borrowers prefer
+/// short-term debt coupled with an interest-rate swap (*Journal of Finance* 47(4), 1503-1516).
+pub fn evaluate_titman_asymmetric_information_defaultable_swap_choice<S: Real>(
+    spec: &TitmanAsymmetricInfoSwapChoiceSpec<S>,
+) -> TitmanAsymmetricInfoSwapChoiceMetrics<S> {
+    let s_pool = spec
+        .pooling_long_term_credit_spread_bps
+        .max_val(S::from_f64(5.0));
+    let s_good = spec
+        .good_borrower_short_spread_bps
+        .max_val(S::from_f64(1.0));
+    let c_dist = spec
+        .floating_rate_distress_cost_bps
+        .max_val(S::from_f64(1.0));
+    let sig_r = spec.interest_rate_volatility.max_val(S::from_f64(0.001));
+    let p_swap = spec
+        .swap_default_probability
+        .max_val(S::from_f64(0.001))
+        .min_val(S::from_f64(0.50));
+
+    let unhedged_short_debt_total_cost_bps =
+        s_good + c_dist * (S::one() + S::from_f64(25.0) * sig_r);
+    let swap_default_replacement_surcharge_bps =
+        p_swap * S::from_f64(10_000.0) * S::from_f64(0.45) * sig_r
+            + S::from_f64(0.15) * p_swap * c_dist;
+    let swapped_short_debt_total_cost_bps = s_good + swap_default_replacement_surcharge_bps;
+    let swap_financing_net_savings_bps = s_pool - swapped_short_debt_total_cost_bps;
+
+    TitmanAsymmetricInfoSwapChoiceMetrics {
+        unhedged_short_debt_total_cost_bps,
+        swapped_short_debt_total_cost_bps,
+        swap_financing_net_savings_bps,
+        swap_default_replacement_surcharge_bps,
+    }
+}
+
+#[cfg(test)]
+mod titman_asymmetric_info_swap_choice_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn titman_asymmetric_info_swap_choice_invariants_and_ad_parity() {
+        let x0 = [165.0, 75.0, 55.0, 0.016, 0.04];
+        let mk = |x: [f64; 5]| TitmanAsymmetricInfoSwapChoiceSpec {
+            pooling_long_term_credit_spread_bps: x[0],
+            good_borrower_short_spread_bps: x[1],
+            floating_rate_distress_cost_bps: x[2],
+            interest_rate_volatility: x[3],
+            swap_default_probability: x[4],
+        };
+        let base = evaluate_titman_asymmetric_information_defaultable_swap_choice(&mk(x0));
+        assert!(base.swapped_short_debt_total_cost_bps < base.unhedged_short_debt_total_cost_bps);
+        assert!(base.swap_financing_net_savings_bps > 0.0);
+
+        let dual_spec = TitmanAsymmetricInfoSwapChoiceSpec {
+            pooling_long_term_credit_spread_bps: Dual::<5>::variable(x0[0], 0),
+            good_borrower_short_spread_bps: Dual::<5>::variable(x0[1], 1),
+            floating_rate_distress_cost_bps: Dual::<5>::variable(x0[2], 2),
+            interest_rate_volatility: Dual::<5>::variable(x0[3], 3),
+            swap_default_probability: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_titman_asymmetric_information_defaultable_swap_choice(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_titman_asymmetric_information_defaultable_swap_choice(&mk(xp))
+                .swap_financing_net_savings_bps;
+            let ym = evaluate_titman_asymmetric_information_defaultable_swap_choice(&mk(xm))
+                .swap_financing_net_savings_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.swap_financing_net_savings_bps.d[i].abs() > 1e-9);
+            assert!((ad.swap_financing_net_savings_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

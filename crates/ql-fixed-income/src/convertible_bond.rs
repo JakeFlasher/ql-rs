@@ -4732,3 +4732,113 @@ mod constantinides_competitive_block_warrant_tests {
         }
     }
 }
+
+/// Input specification for the Mikkelson (1981) convertible debt forced-conversion call and
+/// tax-shield / signaling stock return reaction model
+/// (`evaluate_mikkelson_convertible_debt_forced_conversion_signaling`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MikkelsonConvertibleForcedConversionSpec<S: Real> {
+    /// Current parity conversion value as percentage of par ($V_{\text{conv}} > 100$).
+    pub conversion_value_pct_par: S,
+    /// Effective call price including accrued interest as percentage of par ($K_{\text{call}}$).
+    pub call_price_pct_par: S,
+    /// Corporate marginal tax rate ($\tau_c \in (0, 0.6)$).
+    pub corporate_tax_rate: S,
+    /// Present value of annual interest tax shield lost upon forced conversion as $\%$ of firm equity.
+    pub lost_interest_shield_pct_equity: S,
+    /// Adverse cash-flow signaling intensity ($\psi_{\text{signal}} > 0$).
+    pub adverse_signaling_intensity: S,
+}
+
+/// Output metrics for [`evaluate_mikkelson_convertible_debt_forced_conversion_signaling`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MikkelsonConvertibleForcedConversionMetrics<S: Real> {
+    /// Forced-conversion call safety cushion $(V_{\text{conv}} - K_{\text{call}}) / K_{\text{call}}$ in percent.
+    pub forced_conversion_cushion_pct: S,
+    /// Predicted negative announcement stock return $\Delta S / S$ in percent (`< 0`).
+    pub announcement_abnormal_equity_return_pct: S,
+    /// Post-announcement equilibrium convertible bond value as percentage of par.
+    pub post_call_convertible_value_pct: S,
+    /// Probability of successful forced conversion without cash redemption ($\in (0, 1)$).
+    pub forced_conversion_success_probability: S,
+}
+
+/// Evaluates the Mikkelson (1981) convertible debt call forced-conversion and negative common stock
+/// announcement return model (*Journal of Financial Economics* 9(3), 237-265).
+pub fn evaluate_mikkelson_convertible_debt_forced_conversion_signaling<S: Real>(
+    spec: &MikkelsonConvertibleForcedConversionSpec<S>,
+) -> MikkelsonConvertibleForcedConversionMetrics<S> {
+    let v_conv = spec.conversion_value_pct_par.max_val(S::from_f64(50.0));
+    let k_call = spec.call_price_pct_par.max_val(S::from_f64(50.0));
+    let tau_c = spec
+        .corporate_tax_rate
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.60));
+    let shield_pct = spec
+        .lost_interest_shield_pct_equity
+        .max_val(S::from_f64(0.1));
+    let psi = spec.adverse_signaling_intensity.max_val(S::from_f64(0.05));
+
+    let forced_conversion_cushion_pct = (v_conv - k_call) / k_call * S::from_f64(100.0);
+    let forced_conversion_success_probability =
+        S::one() / (S::one() + (-S::from_f64(0.15) * forced_conversion_cushion_pct).exp());
+    // Mikkelson (1981) documents ~ -2.1% average common stock announcement return due to tax-shield loss + signaling:
+    let announcement_abnormal_equity_return_pct = -(tau_c * shield_pct
+        + psi * (S::one() + S::from_f64(0.02) * forced_conversion_cushion_pct.abs()))
+        * forced_conversion_success_probability;
+    let post_call_convertible_value_pct = v_conv
+        * (S::one() + announcement_abnormal_equity_return_pct * S::from_f64(0.01))
+        * forced_conversion_success_probability
+        + k_call * (S::one() - forced_conversion_success_probability);
+
+    MikkelsonConvertibleForcedConversionMetrics {
+        forced_conversion_cushion_pct,
+        announcement_abnormal_equity_return_pct,
+        post_call_convertible_value_pct,
+        forced_conversion_success_probability,
+    }
+}
+
+#[cfg(test)]
+mod mikkelson_convertible_forced_conversion_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn mikkelson_convertible_forced_conversion_invariants_and_ad_parity() {
+        let x0 = [124.0, 104.0, 0.28, 3.2, 1.15];
+        let mk = |x: [f64; 5]| MikkelsonConvertibleForcedConversionSpec {
+            conversion_value_pct_par: x[0],
+            call_price_pct_par: x[1],
+            corporate_tax_rate: x[2],
+            lost_interest_shield_pct_equity: x[3],
+            adverse_signaling_intensity: x[4],
+        };
+        let base = evaluate_mikkelson_convertible_debt_forced_conversion_signaling(&mk(x0));
+        assert!(base.announcement_abnormal_equity_return_pct < 0.0);
+        assert!(base.forced_conversion_success_probability > 0.8);
+
+        let dual_spec = MikkelsonConvertibleForcedConversionSpec {
+            conversion_value_pct_par: Dual::<5>::variable(x0[0], 0),
+            call_price_pct_par: Dual::<5>::variable(x0[1], 1),
+            corporate_tax_rate: Dual::<5>::variable(x0[2], 2),
+            lost_interest_shield_pct_equity: Dual::<5>::variable(x0[3], 3),
+            adverse_signaling_intensity: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_mikkelson_convertible_debt_forced_conversion_signaling(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_mikkelson_convertible_debt_forced_conversion_signaling(&mk(xp))
+                .post_call_convertible_value_pct;
+            let ym = evaluate_mikkelson_convertible_debt_forced_conversion_signaling(&mk(xm))
+                .post_call_convertible_value_pct;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.post_call_convertible_value_pct.d[i].abs() > 1e-9);
+            assert!((ad.post_call_convertible_value_pct.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

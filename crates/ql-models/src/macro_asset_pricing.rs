@@ -13689,3 +13689,128 @@ mod sundaresan_intertemporal_habit_smoothness_sdf_tests {
         }
     }
 }
+
+/// Input specification for the Mankiw (1986) ex-post concentration of aggregate shocks and
+/// incomplete-markets prudence equity premium model
+/// (`evaluate_mankiw_idiosyncratic_shock_concentration_equity_premium_sdf`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MankiwShockConcentrationEquityPremiumSdfSpec<S: Real> {
+    /// Representative-agent aggregate consumption volatility ($\sigma_c > 0$).
+    pub aggregate_consumption_volatility: S,
+    /// Aggregate recession consumption loss per capita ($\delta_c > 0$).
+    pub aggregate_recession_drop: S,
+    /// Fraction of population bearing the concentrated recession loss ($\lambda_{\text{conc}} \in (0.02, 1.0)$).
+    pub affected_population_fraction: S,
+    /// Relative risk aversion ($\gamma > 0$).
+    pub relative_risk_aversion: S,
+    /// Equity return covariance multiplier with recession state ($\beta_{\text{rec}} > 0$).
+    pub recession_equity_sensitivity: S,
+}
+
+/// Output metrics for [`evaluate_mankiw_idiosyncratic_shock_concentration_equity_premium_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MankiwShockConcentrationEquityPremiumSdfMetrics<S: Real> {
+    /// Complete-market representative-agent equity risk premium in percent.
+    pub complete_market_equity_premium_pct: S,
+    /// Prudence / third-moment concentration surcharge in percent (`> 0` when $u''' > 0$).
+    pub concentration_prudence_surcharge_pct: S,
+    /// Total Mankiw (1986) incomplete-markets equity risk premium in percent.
+    pub concentrated_shock_equity_premium_pct: S,
+    /// Marginal utility wedge between affected and unaffected consumers.
+    pub affected_marginal_utility_wedge: S,
+}
+
+/// Evaluates the Mankiw (1986) incomplete-markets asset pricing model with concentrated aggregate
+/// shocks and convex marginal utility $u'''(c) > 0$ (*Journal of Financial Economics* 17(1), 211-219).
+pub fn evaluate_mankiw_idiosyncratic_shock_concentration_equity_premium_sdf<S: Real>(
+    spec: &MankiwShockConcentrationEquityPremiumSdfSpec<S>,
+) -> MankiwShockConcentrationEquityPremiumSdfMetrics<S> {
+    let sig_c = spec
+        .aggregate_consumption_volatility
+        .max_val(S::from_f64(0.002));
+    let delta_c = spec.aggregate_recession_drop.max_val(S::from_f64(0.002));
+    let lam = spec
+        .affected_population_fraction
+        .max_val(S::from_f64(0.02))
+        .min_val(S::one());
+    let gam = spec.relative_risk_aversion.max_val(S::from_f64(0.2));
+    let beta_rec = spec.recession_equity_sensitivity.max_val(S::from_f64(0.1));
+
+    let complete_market_equity_premium_pct = gam * sig_c * sig_c * beta_rec * S::from_f64(100.0);
+    // Individual drop for the affected fraction lam is delta_c / lam; variance across agents is delta_c^2 * (1 - lam) / lam:
+    let cross_sectional_recession_variance = delta_c * delta_c * (S::one() - lam) / lam;
+    // Prudence coefficient for CRRA is gamma * (gamma + 1):
+    let concentration_prudence_surcharge_pct = S::from_f64(0.5)
+        * gam
+        * (gam + S::one())
+        * cross_sectional_recession_variance
+        * beta_rec
+        * S::from_f64(100.0);
+    let concentrated_shock_equity_premium_pct =
+        complete_market_equity_premium_pct + concentration_prudence_surcharge_pct;
+    let affected_drop = (delta_c / lam).min_val(S::from_f64(0.80));
+    let affected_marginal_utility_wedge = (S::one() - affected_drop).pow(-gam) - S::one();
+
+    MankiwShockConcentrationEquityPremiumSdfMetrics {
+        complete_market_equity_premium_pct,
+        concentration_prudence_surcharge_pct,
+        concentrated_shock_equity_premium_pct,
+        affected_marginal_utility_wedge,
+    }
+}
+
+#[cfg(test)]
+mod mankiw_shock_concentration_equity_premium_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn mankiw_shock_concentration_equity_premium_sdf_invariants_and_ad_parity() {
+        let x0 = [0.02, 0.035, 0.12, 3.0, 2.5];
+        let mk = |x: [f64; 5]| MankiwShockConcentrationEquityPremiumSdfSpec {
+            aggregate_consumption_volatility: x[0],
+            aggregate_recession_drop: x[1],
+            affected_population_fraction: x[2],
+            relative_risk_aversion: x[3],
+            recession_equity_sensitivity: x[4],
+        };
+        let base = evaluate_mankiw_idiosyncratic_shock_concentration_equity_premium_sdf(&mk(x0));
+        assert!(base.concentration_prudence_surcharge_pct > 0.0);
+        assert!(
+            base.concentrated_shock_equity_premium_pct > base.complete_market_equity_premium_pct
+        );
+
+        let mut more_concentrated = x0;
+        more_concentrated[2] = 0.06;
+        let r_conc = evaluate_mankiw_idiosyncratic_shock_concentration_equity_premium_sdf(&mk(
+            more_concentrated,
+        ));
+        assert!(
+            r_conc.concentrated_shock_equity_premium_pct
+                > base.concentrated_shock_equity_premium_pct
+        );
+
+        let dual_spec = MankiwShockConcentrationEquityPremiumSdfSpec {
+            aggregate_consumption_volatility: Dual::<5>::variable(x0[0], 0),
+            aggregate_recession_drop: Dual::<5>::variable(x0[1], 1),
+            affected_population_fraction: Dual::<5>::variable(x0[2], 2),
+            relative_risk_aversion: Dual::<5>::variable(x0[3], 3),
+            recession_equity_sensitivity: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_mankiw_idiosyncratic_shock_concentration_equity_premium_sdf(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_mankiw_idiosyncratic_shock_concentration_equity_premium_sdf(&mk(xp))
+                .concentrated_shock_equity_premium_pct;
+            let ym = evaluate_mankiw_idiosyncratic_shock_concentration_equity_premium_sdf(&mk(xm))
+                .concentrated_shock_equity_premium_pct;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.concentrated_shock_equity_premium_pct.d[i].abs() > 1e-9);
+            assert!((ad.concentrated_shock_equity_premium_pct.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

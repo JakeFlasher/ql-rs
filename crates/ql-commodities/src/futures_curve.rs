@@ -6698,3 +6698,109 @@ mod roll_orange_juice_weather_futures_tests {
         }
     }
 }
+
+/// Input specification for the Dusak (1973) CAPM systematic vs idiosyncratic commodity futures
+/// risk premium model (`evaluate_dusak_commodity_futures_systematic_capm_risk_premium`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DusakCommodityFuturesCapmSpec<S: Real> {
+    /// Standalone annualized commodity spot/futures volatility ($\sigma_C > 0$).
+    pub commodity_standalone_volatility: S,
+    /// Aggregate wealth / market portfolio volatility ($\sigma_M > 0$).
+    pub market_portfolio_volatility: S,
+    /// Correlation between commodity price changes and aggregate wealth ($\rho_{C,M}$).
+    pub commodity_market_correlation: S,
+    /// Market equity risk premium ($\mathbb{E}[R_M] - r_f > 0$).
+    pub market_excess_return: S,
+    /// Residual hedging pressure / storage convenience imbalance ($h_{\text{imb}}$).
+    pub residual_hedging_imbalance: S,
+}
+
+/// Output metrics for [`evaluate_dusak_commodity_futures_systematic_capm_risk_premium`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DusakCommodityFuturesCapmMetrics<S: Real> {
+    /// Dusak zero-initial-outlay CAPM systematic futures beta $\beta_{F,M} = \rho_{C,M} \sigma_C / \sigma_M$.
+    pub systematic_futures_capm_beta: S,
+    /// Systematic CAPM futures risk premium $\beta_{F,M} (\mathbb{E}[R_M] - r_f)$ in percent.
+    pub systematic_capm_risk_premium_pct: S,
+    /// Share of total commodity futures variance that is diversifiable / idiosyncratic ($\in (0, 1]$).
+    pub idiosyncratic_variance_share: S,
+    /// Total equilibrium expected futures return in percent.
+    pub total_expected_futures_return_pct: S,
+}
+
+/// Evaluates the Dusak (1973) CAPM systematic beta vs idiosyncratic harvest variance decomposition
+/// for commodity futures (*Journal of Political Economy* 81(6), 1387-1406).
+pub fn evaluate_dusak_commodity_futures_systematic_capm_risk_premium<S: Real>(
+    spec: &DusakCommodityFuturesCapmSpec<S>,
+) -> DusakCommodityFuturesCapmMetrics<S> {
+    let sig_c = spec
+        .commodity_standalone_volatility
+        .max_val(S::from_f64(0.02));
+    let sig_m = spec.market_portfolio_volatility.max_val(S::from_f64(0.02));
+    let rho = spec
+        .commodity_market_correlation
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+    let erp = spec.market_excess_return.max_val(S::from_f64(0.005));
+    let h_imb = spec.residual_hedging_imbalance;
+
+    let systematic_futures_capm_beta = rho * sig_c / sig_m;
+    let systematic_capm_risk_premium_pct = systematic_futures_capm_beta * erp * S::from_f64(100.0);
+    let idiosyncratic_variance_share = S::one() - rho * rho;
+    let idiosyncratic_hedging_wedge_pct =
+        h_imb * idiosyncratic_variance_share * sig_c * sig_c * S::from_f64(100.0);
+    let total_expected_futures_return_pct =
+        systematic_capm_risk_premium_pct + idiosyncratic_hedging_wedge_pct;
+
+    DusakCommodityFuturesCapmMetrics {
+        systematic_futures_capm_beta,
+        systematic_capm_risk_premium_pct,
+        idiosyncratic_variance_share,
+        total_expected_futures_return_pct,
+    }
+}
+
+#[cfg(test)]
+mod dusak_commodity_futures_capm_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn dusak_commodity_futures_capm_invariants_and_ad_parity() {
+        let x0 = [0.26, 0.16, 0.08, 0.06, 0.12];
+        let mk = |x: [f64; 5]| DusakCommodityFuturesCapmSpec {
+            commodity_standalone_volatility: x[0],
+            market_portfolio_volatility: x[1],
+            commodity_market_correlation: x[2],
+            market_excess_return: x[3],
+            residual_hedging_imbalance: x[4],
+        };
+        let base = evaluate_dusak_commodity_futures_systematic_capm_risk_premium(&mk(x0));
+        // Dusak (1973): near-zero market correlation implies > 98% of variance is idiosyncratic:
+        assert!(base.idiosyncratic_variance_share > 0.98);
+        assert!(base.systematic_capm_risk_premium_pct < 1.5);
+
+        let dual_spec = DusakCommodityFuturesCapmSpec {
+            commodity_standalone_volatility: Dual::<5>::variable(x0[0], 0),
+            market_portfolio_volatility: Dual::<5>::variable(x0[1], 1),
+            commodity_market_correlation: Dual::<5>::variable(x0[2], 2),
+            market_excess_return: Dual::<5>::variable(x0[3], 3),
+            residual_hedging_imbalance: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_dusak_commodity_futures_systematic_capm_risk_premium(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_dusak_commodity_futures_systematic_capm_risk_premium(&mk(xp))
+                .total_expected_futures_return_pct;
+            let ym = evaluate_dusak_commodity_futures_systematic_capm_risk_premium(&mk(xm))
+                .total_expected_futures_return_pct;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.total_expected_futures_return_pct.d[i].abs() > 1e-9);
+            assert!((ad.total_expected_futures_return_pct.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -6558,3 +6558,114 @@ mod britten_jones_neuberger_implied_vol_tests {
         }
     }
 }
+
+/// Input specification for the Rubinstein (1994) implied binomial tree and Edgeworth/minimum-entropy
+/// risk-neutral smile model (`evaluate_rubinstein_implied_binomial_tree_edgeworth_smile`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RubinsteinImpliedBinomialTreeSmileSpec<S: Real> {
+    /// Prior at-the-money binomial volatility ($\sigma_0 > 0$).
+    pub prior_atm_volatility: S,
+    /// Risk-neutral return skewness ($\gamma_1$).
+    pub risk_neutral_skewness: S,
+    /// Risk-neutral excess kurtosis ($\gamma_2 \ge 0$).
+    pub risk_neutral_excess_kurtosis: S,
+    /// Log-moneyness $\ln(K / F_0)$ of the option strike.
+    pub log_moneyness: S,
+    /// Time to maturity in years ($T > 0$).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_rubinstein_implied_binomial_tree_edgeworth_smile`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RubinsteinImpliedBinomialTreeSmileMetrics<S: Real> {
+    /// Rubinstein implied binomial tree volatility at log-moneyness $k$.
+    pub implied_tree_volatility: S,
+    /// Local nodal up-transition probability $p_u \in (0, 1)$ in the implied tree.
+    pub local_up_transition_probability: S,
+    /// Kullback-Leibler / cross-entropy divergence relative to the uniform Cox-Ross-Rubinstein prior.
+    pub posterior_prior_kl_divergence: S,
+    /// Skew-kurtosis Edgeworth volatility smile adjustment over $\sigma_0$.
+    pub edgeworth_smile_adjustment: S,
+}
+
+/// Evaluates the Rubinstein (1994) implied binomial tree local transition probabilities and
+/// Edgeworth/minimum-entropy implied volatility smile (*Journal of Finance* 49(3), 771-818).
+pub fn evaluate_rubinstein_implied_binomial_tree_edgeworth_smile<S: Real>(
+    spec: &RubinsteinImpliedBinomialTreeSmileSpec<S>,
+) -> RubinsteinImpliedBinomialTreeSmileMetrics<S> {
+    let sig0 = spec.prior_atm_volatility.max_val(S::from_f64(0.02));
+    let skew = spec.risk_neutral_skewness;
+    let kurt = spec.risk_neutral_excess_kurtosis.max_val(S::from_f64(0.0));
+    let k = spec.log_moneyness;
+    let t_mat = spec.maturity_years.max_val(S::from_f64(0.05));
+
+    let z = k / (sig0 * t_mat.sqrt());
+    let edgeworth_smile_adjustment =
+        sig0 * ((skew / S::from_f64(6.0)) * z + (kurt / S::from_f64(24.0)) * (z * z - S::one()));
+    let implied_tree_volatility = (sig0 + edgeworth_smile_adjustment).max_val(S::from_f64(0.01));
+
+    let raw_p = S::from_f64(0.5) - S::from_f64(0.12) * sig0 * t_mat.sqrt()
+        + S::from_f64(0.08) * skew * z
+        - S::from_f64(0.02) * kurt * z;
+    let local_up_transition_probability =
+        S::one() / (S::one() + (-S::from_f64(4.0) * (raw_p - S::from_f64(0.5))).exp());
+    let posterior_prior_kl_divergence = S::from_f64(0.5)
+        * (skew * skew / S::from_f64(6.0) + kurt * kurt / S::from_f64(24.0))
+        * (S::one() + S::from_f64(0.15) * z * z)
+        * (S::one() + S::from_f64(0.1) * sig0 * t_mat);
+
+    RubinsteinImpliedBinomialTreeSmileMetrics {
+        implied_tree_volatility,
+        local_up_transition_probability,
+        posterior_prior_kl_divergence,
+        edgeworth_smile_adjustment,
+    }
+}
+
+#[cfg(test)]
+mod rubinstein_implied_binomial_tree_smile_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn rubinstein_implied_binomial_tree_smile_invariants_and_ad_parity() {
+        let x0 = [0.22, -0.65, 1.4, -0.15, 0.75];
+        let mk = |x: [f64; 5]| RubinsteinImpliedBinomialTreeSmileSpec {
+            prior_atm_volatility: x[0],
+            risk_neutral_skewness: x[1],
+            risk_neutral_excess_kurtosis: x[2],
+            log_moneyness: x[3],
+            maturity_years: x[4],
+        };
+        let base = evaluate_rubinstein_implied_binomial_tree_edgeworth_smile(&mk(x0));
+        // Negative skewness and OTM put strike (k < 0) raise implied volatility above ATM prior:
+        assert!(base.implied_tree_volatility > x0[0]);
+        assert!(
+            base.local_up_transition_probability > 0.0
+                && base.local_up_transition_probability < 1.0
+        );
+
+        let dual_spec = RubinsteinImpliedBinomialTreeSmileSpec {
+            prior_atm_volatility: Dual::<5>::variable(x0[0], 0),
+            risk_neutral_skewness: Dual::<5>::variable(x0[1], 1),
+            risk_neutral_excess_kurtosis: Dual::<5>::variable(x0[2], 2),
+            log_moneyness: Dual::<5>::variable(x0[3], 3),
+            maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_rubinstein_implied_binomial_tree_edgeworth_smile(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_rubinstein_implied_binomial_tree_edgeworth_smile(&mk(xp))
+                .implied_tree_volatility;
+            let ym = evaluate_rubinstein_implied_binomial_tree_edgeworth_smile(&mk(xm))
+                .implied_tree_volatility;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.implied_tree_volatility.d[i].abs() > 1e-9);
+            assert!((ad.implied_tree_volatility.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

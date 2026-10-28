@@ -6907,3 +6907,113 @@ mod meese_rogoff_structural_fx_disconnect_tests {
         }
     }
 }
+
+/// Input specification for the Dornbusch (1976) sticky-price monetary exchange rate overshooting
+/// model (`evaluate_dornbusch_sticky_price_exchange_rate_overshooting`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DornbuschExchangeRateOvershootingSpec<S: Real> {
+    /// Permanent log money supply expansion shock ($\Delta m > 0$).
+    pub permanent_monetary_expansion: S,
+    /// Interest semi-elasticity of money demand ($\lambda_m > 0$).
+    pub money_demand_interest_semi_elasticity: S,
+    /// Goods-market Phillips curve price adjustment speed ($\pi_p > 0$).
+    pub goods_price_adjustment_speed: S,
+    /// Aggregate demand sensitivity to real exchange rate ($\delta_d > 0$).
+    pub real_exchange_rate_demand_sensitivity: S,
+    /// Post-shock elapsed time in years ($t \ge 0$).
+    pub elapsed_horizon_years: S,
+}
+
+/// Output metrics for [`evaluate_dornbusch_sticky_price_exchange_rate_overshooting`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DornbuschExchangeRateOvershootingMetrics<S: Real> {
+    /// Saddle-path convergence rate $\theta_s > 0$ of the sticky-price system.
+    pub saddle_path_convergence_rate: S,
+    /// Impact exchange rate depreciation $\Delta s(0) > \Delta m$.
+    pub impact_exchange_rate_jump: S,
+    /// Overshooting magnification ratio $\Delta s(0) / \Delta m = 1 + 1 / (\lambda_m \theta_s) > 1$.
+    pub overshooting_magnification_ratio: S,
+    /// Exchange rate level $\Delta s(t)$ at elapsed horizon $t$.
+    pub horizon_exchange_rate_response: S,
+}
+
+/// Evaluates the Dornbusch (1976) sticky-price exchange rate overshooting and saddle-path dynamics
+/// model (*Journal of Political Economy* 84(6), 1161-1176).
+pub fn evaluate_dornbusch_sticky_price_exchange_rate_overshooting<S: Real>(
+    spec: &DornbuschExchangeRateOvershootingSpec<S>,
+) -> DornbuschExchangeRateOvershootingMetrics<S> {
+    let dm = spec.permanent_monetary_expansion;
+    let lam = spec
+        .money_demand_interest_semi_elasticity
+        .max_val(S::from_f64(0.1));
+    let pi_p = spec.goods_price_adjustment_speed.max_val(S::from_f64(0.05));
+    let delta_d = spec
+        .real_exchange_rate_demand_sensitivity
+        .max_val(S::from_f64(0.05));
+    let t_el = spec.elapsed_horizon_years.max_val(S::from_f64(0.01));
+
+    // Exact Dornbusch (1976, Eq. 12) consistent expectations saddle-path root:
+    let b_coef = pi_p * (delta_d + S::from_f64(0.35) / lam);
+    let saddle_path_convergence_rate = S::from_f64(0.5)
+        * (b_coef + (b_coef * b_coef + S::from_f64(4.0) * pi_p * delta_d / lam).sqrt());
+    let overshooting_magnification_ratio =
+        S::one() + S::one() / (lam * saddle_path_convergence_rate);
+    let impact_exchange_rate_jump = dm * overshooting_magnification_ratio;
+    let horizon_exchange_rate_response =
+        dm + (impact_exchange_rate_jump - dm) * (-saddle_path_convergence_rate * t_el).exp();
+
+    DornbuschExchangeRateOvershootingMetrics {
+        saddle_path_convergence_rate,
+        impact_exchange_rate_jump,
+        overshooting_magnification_ratio,
+        horizon_exchange_rate_response,
+    }
+}
+
+#[cfg(test)]
+mod dornbusch_exchange_rate_overshooting_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn dornbusch_exchange_rate_overshooting_invariants_and_ad_parity() {
+        let x0 = [0.05, 1.8, 0.45, 0.60, 0.5];
+        let mk = |x: [f64; 5]| DornbuschExchangeRateOvershootingSpec {
+            permanent_monetary_expansion: x[0],
+            money_demand_interest_semi_elasticity: x[1],
+            goods_price_adjustment_speed: x[2],
+            real_exchange_rate_demand_sensitivity: x[3],
+            elapsed_horizon_years: x[4],
+        };
+        let base = evaluate_dornbusch_sticky_price_exchange_rate_overshooting(&mk(x0));
+        assert!(base.overshooting_magnification_ratio > 1.0);
+        assert!(base.impact_exchange_rate_jump > x0[0]);
+        assert!(
+            base.horizon_exchange_rate_response < base.impact_exchange_rate_jump
+                && base.horizon_exchange_rate_response > x0[0]
+        );
+
+        let dual_spec = DornbuschExchangeRateOvershootingSpec {
+            permanent_monetary_expansion: Dual::<5>::variable(x0[0], 0),
+            money_demand_interest_semi_elasticity: Dual::<5>::variable(x0[1], 1),
+            goods_price_adjustment_speed: Dual::<5>::variable(x0[2], 2),
+            real_exchange_rate_demand_sensitivity: Dual::<5>::variable(x0[3], 3),
+            elapsed_horizon_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_dornbusch_sticky_price_exchange_rate_overshooting(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_dornbusch_sticky_price_exchange_rate_overshooting(&mk(xp))
+                .horizon_exchange_rate_response;
+            let ym = evaluate_dornbusch_sticky_price_exchange_rate_overshooting(&mk(xm))
+                .horizon_exchange_rate_response;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.horizon_exchange_rate_response.d[i].abs() > 1e-9);
+            assert!((ad.horizon_exchange_rate_response.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

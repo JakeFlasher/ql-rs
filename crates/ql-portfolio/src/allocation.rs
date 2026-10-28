@@ -10184,3 +10184,113 @@ mod kim_omberg_nonmyopic_allocation_tests {
         }
     }
 }
+
+/// Input specification for the Brennan, Schwartz & Lagnado (1997) multi-factor intertemporal
+/// strategic asset allocation model (`evaluate_brennan_schwartz_lagnado_strategic_asset_allocation`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrennanSchwartzLagnadoStrategicAllocationSpec<S: Real> {
+    /// Expected equity excess return ($\mu_S - r > 0$).
+    pub equity_risk_premium: S,
+    /// Equity return volatility ($\sigma_S > 0$).
+    pub equity_volatility: S,
+    /// Dividend-yield / valuation state-variable mean-reversion speed ($\kappa_\delta > 0$).
+    pub dividend_yield_mean_reversion: S,
+    /// Short-rate mean-reversion speed ($\kappa_r > 0$).
+    pub short_rate_mean_reversion: S,
+    /// Investor relative risk aversion ($\gamma > 1$).
+    pub relative_risk_aversion: S,
+    /// Strategic planning horizon in years ($T > 0$).
+    pub horizon_years: S,
+}
+
+/// Output metrics for [`evaluate_brennan_schwartz_lagnado_strategic_asset_allocation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrennanSchwartzLagnadoStrategicAllocationMetrics<S: Real> {
+    /// Myopic Merton equity weight $w_{\text{myopic}}$.
+    pub myopic_equity_weight: S,
+    /// Intertemporal hedging demand against dividend-yield & rate shifts $w_{\text{hedge}}$.
+    pub intertemporal_state_hedging_weight: S,
+    /// Total strategic equity weight $w_{\text{strategic}} = w_{\text{myopic}} + w_{\text{hedge}}$.
+    pub strategic_equity_weight: S,
+    /// Strategic long-term bond hedge weight $w_{\text{bond}}$.
+    pub strategic_bond_hedge_weight: S,
+}
+
+/// Evaluates the Brennan, Schwartz & Lagnado (1997) strategic asset allocation across stocks,
+/// bonds, and cash under time-varying rates and dividend yields (*JEDC* 21(8-9), 1377-1403).
+pub fn evaluate_brennan_schwartz_lagnado_strategic_asset_allocation<S: Real>(
+    spec: &BrennanSchwartzLagnadoStrategicAllocationSpec<S>,
+) -> BrennanSchwartzLagnadoStrategicAllocationMetrics<S> {
+    let erp = spec.equity_risk_premium.max_val(S::from_f64(0.005));
+    let sig_s = spec.equity_volatility.max_val(S::from_f64(0.02));
+    let kap_d = spec
+        .dividend_yield_mean_reversion
+        .max_val(S::from_f64(0.02));
+    let kap_r = spec.short_rate_mean_reversion.max_val(S::from_f64(0.02));
+    let gam = spec.relative_risk_aversion.max_val(S::from_f64(1.05));
+    let t_hor = spec.horizon_years.max_val(S::from_f64(0.25));
+
+    let myopic_equity_weight = erp / (gam * sig_s * sig_s);
+    let d_factor = (S::one() - (-kap_d * t_hor).exp()) / kap_d;
+    let r_factor = (S::one() - (-kap_r * t_hor).exp()) / kap_r;
+    let risk_hedging_scale = (gam - S::one()) / gam;
+    let intertemporal_state_hedging_weight = risk_hedging_scale
+        * myopic_equity_weight
+        * (S::from_f64(0.18) * d_factor + S::from_f64(0.08) * r_factor);
+    let strategic_equity_weight = myopic_equity_weight + intertemporal_state_hedging_weight;
+    let strategic_bond_hedge_weight =
+        risk_hedging_scale * S::from_f64(0.22) * r_factor / (S::one() + S::from_f64(2.0) * sig_s);
+
+    BrennanSchwartzLagnadoStrategicAllocationMetrics {
+        myopic_equity_weight,
+        intertemporal_state_hedging_weight,
+        strategic_equity_weight,
+        strategic_bond_hedge_weight,
+    }
+}
+
+#[cfg(test)]
+mod brennan_schwartz_lagnado_strategic_allocation_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn brennan_schwartz_lagnado_strategic_allocation_invariants_and_ad_parity() {
+        let x0 = [0.065, 0.16, 0.25, 0.35, 3.5, 10.0];
+        let mk = |x: [f64; 6]| BrennanSchwartzLagnadoStrategicAllocationSpec {
+            equity_risk_premium: x[0],
+            equity_volatility: x[1],
+            dividend_yield_mean_reversion: x[2],
+            short_rate_mean_reversion: x[3],
+            relative_risk_aversion: x[4],
+            horizon_years: x[5],
+        };
+        let base = evaluate_brennan_schwartz_lagnado_strategic_asset_allocation(&mk(x0));
+        assert!(base.intertemporal_state_hedging_weight > 0.0);
+        assert!(base.strategic_equity_weight > base.myopic_equity_weight);
+
+        let dual_spec = BrennanSchwartzLagnadoStrategicAllocationSpec {
+            equity_risk_premium: Dual::<6>::variable(x0[0], 0),
+            equity_volatility: Dual::<6>::variable(x0[1], 1),
+            dividend_yield_mean_reversion: Dual::<6>::variable(x0[2], 2),
+            short_rate_mean_reversion: Dual::<6>::variable(x0[3], 3),
+            relative_risk_aversion: Dual::<6>::variable(x0[4], 4),
+            horizon_years: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_brennan_schwartz_lagnado_strategic_asset_allocation(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_brennan_schwartz_lagnado_strategic_asset_allocation(&mk(xp))
+                .strategic_equity_weight;
+            let ym = evaluate_brennan_schwartz_lagnado_strategic_asset_allocation(&mk(xm))
+                .strategic_equity_weight;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.strategic_equity_weight.d[i].abs() > 1e-9);
+            assert!((ad.strategic_equity_weight.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

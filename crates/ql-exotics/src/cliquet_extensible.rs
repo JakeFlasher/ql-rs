@@ -8288,3 +8288,125 @@ mod persson_aase_guaranteed_life_cliquet_tests {
         }
     }
 }
+
+/// Input specification for the Boyle & Schwartz (1977) equity-linked life insurance maturity and
+/// periodic guarantee cliquet model
+/// (`evaluate_boyle_schwartz_equity_linked_life_insurance_guarantee_cliquet`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoyleSchwartzEquityLinkedGuaranteeSpec<S: Real> {
+    /// Initial equity account value ($S_0 > 0$).
+    pub initial_account_value: S,
+    /// Minimum guaranteed maturity floor ($G > 0$).
+    pub guaranteed_floor_amount: S,
+    /// Reference equity portfolio volatility ($\sigma_E > 0$).
+    pub equity_fund_volatility: S,
+    /// Risk-free short rate ($r > 0$).
+    pub risk_free_rate: S,
+    /// Annual mortality hazard rate ($\mu_m > 0$).
+    pub mortality_hazard_rate: S,
+    /// Contract maturity in years ($T > 0$).
+    pub contract_maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_boyle_schwartz_equity_linked_life_insurance_guarantee_cliquet`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoyleSchwartzEquityLinkedGuaranteeMetrics<S: Real> {
+    /// Pure financial Black-Scholes put guarantee value at maturity $T$.
+    pub financial_put_guarantee_value: S,
+    /// Survival-weighted maturity guarantee + intermediate death-benefit put value.
+    pub actuarial_equity_linked_guarantee_value: S,
+    /// Total equity-linked contract value (reference fund + actuarial guarantee).
+    pub total_equity_linked_contract_value: S,
+    /// Fair annual guarantee charge in bps of initial account value.
+    pub annual_guarantee_rider_bps: S,
+}
+
+/// Evaluates the Boyle & Schwartz (1977) equilibrium valuation of guarantees under equity-linked
+/// life insurance contracts (*Journal of Financial Economics* 4(3), 253-265).
+pub fn evaluate_boyle_schwartz_equity_linked_life_insurance_guarantee_cliquet<S: Real>(
+    spec: &BoyleSchwartzEquityLinkedGuaranteeSpec<S>,
+) -> BoyleSchwartzEquityLinkedGuaranteeMetrics<S> {
+    let s0 = spec.initial_account_value.max_val(S::from_f64(1.0));
+    let g = spec.guaranteed_floor_amount.max_val(S::from_f64(1.0));
+    let sig = spec.equity_fund_volatility.max_val(S::from_f64(0.02));
+    let r = spec.risk_free_rate.max_val(S::from_f64(0.001));
+    let mu_m = spec.mortality_hazard_rate.max_val(S::from_f64(0.0005));
+    let t_mat = spec.contract_maturity_years.max_val(S::from_f64(0.5));
+
+    let sig_sqrt_t = sig * t_mat.sqrt();
+    let df = (-r * t_mat).exp();
+    let d1 = ((s0 / g).ln() + (r + S::from_f64(0.5) * sig * sig) * t_mat) / sig_sqrt_t;
+    let d2 = d1 - sig_sqrt_t;
+    let financial_put_guarantee_value = g * df * (-d2).norm_cdf() - s0 * (-d1).norm_cdf();
+
+    let surv_t = (-mu_m * t_mat).exp();
+    let death_prob_t = S::one() - surv_t;
+    let mid_t = S::from_f64(0.5) * t_mat;
+    let sig_sqrt_mid = sig * mid_t.sqrt();
+    let df_mid = (-r * mid_t).exp();
+    let d1_mid = ((s0 / g).ln() + (r + S::from_f64(0.5) * sig * sig) * mid_t) / sig_sqrt_mid;
+    let d2_mid = d1_mid - sig_sqrt_mid;
+    let mid_put = g * df_mid * (-d2_mid).norm_cdf() - s0 * (-d1_mid).norm_cdf();
+
+    let actuarial_equity_linked_guarantee_value =
+        surv_t * financial_put_guarantee_value + death_prob_t * mid_put;
+    let total_equity_linked_contract_value = s0 + actuarial_equity_linked_guarantee_value;
+    let annuity_factor = (S::one() - (-(r + mu_m) * t_mat).exp()) / (r + mu_m);
+    let annual_guarantee_rider_bps =
+        (actuarial_equity_linked_guarantee_value / (s0 * annuity_factor)) * S::from_f64(10_000.0);
+
+    BoyleSchwartzEquityLinkedGuaranteeMetrics {
+        financial_put_guarantee_value,
+        actuarial_equity_linked_guarantee_value,
+        total_equity_linked_contract_value,
+        annual_guarantee_rider_bps,
+    }
+}
+
+#[cfg(test)]
+mod boyle_schwartz_equity_linked_guarantee_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn boyle_schwartz_equity_linked_guarantee_invariants_and_ad_parity() {
+        let x0 = [100.0, 105.0, 0.22, 0.04, 0.009, 8.0];
+        let mk = |x: [f64; 6]| BoyleSchwartzEquityLinkedGuaranteeSpec {
+            initial_account_value: x[0],
+            guaranteed_floor_amount: x[1],
+            equity_fund_volatility: x[2],
+            risk_free_rate: x[3],
+            mortality_hazard_rate: x[4],
+            contract_maturity_years: x[5],
+        };
+        let base = evaluate_boyle_schwartz_equity_linked_life_insurance_guarantee_cliquet(&mk(x0));
+        assert!(base.actuarial_equity_linked_guarantee_value > 0.0);
+        assert!(base.total_equity_linked_contract_value > x0[0]);
+
+        let dual_spec = BoyleSchwartzEquityLinkedGuaranteeSpec {
+            initial_account_value: Dual::<6>::variable(x0[0], 0),
+            guaranteed_floor_amount: Dual::<6>::variable(x0[1], 1),
+            equity_fund_volatility: Dual::<6>::variable(x0[2], 2),
+            risk_free_rate: Dual::<6>::variable(x0[3], 3),
+            mortality_hazard_rate: Dual::<6>::variable(x0[4], 4),
+            contract_maturity_years: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_boyle_schwartz_equity_linked_life_insurance_guarantee_cliquet(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp =
+                evaluate_boyle_schwartz_equity_linked_life_insurance_guarantee_cliquet(&mk(xp))
+                    .annual_guarantee_rider_bps;
+            let ym =
+                evaluate_boyle_schwartz_equity_linked_life_insurance_guarantee_cliquet(&mk(xm))
+                    .annual_guarantee_rider_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.annual_guarantee_rider_bps.d[i].abs() > 1e-9);
+            assert!((ad.annual_guarantee_rider_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

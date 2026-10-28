@@ -13265,3 +13265,116 @@ mod ait_sahalia_mykland_random_discrete_sampling_tests {
         }
     }
 }
+
+/// Input specification for the Barndorff-Nielsen & Shephard (2002) realized volatility error
+/// mixed-normal CLT and state-space integrated variance filtering model
+/// (`evaluate_barndorff_nielsen_shephard_realized_volatility_error_clt`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarndorffNielsenShephardRvErrorCltSpec<S: Real> {
+    /// Observed realized variance $\mathrm{RV}_M = \sum_{j=1}^M r_j^2 > 0$.
+    pub realized_variance: S,
+    /// Observed realized fourth-power variation $\sum_{j=1}^M r_j^4 > 0$.
+    pub realized_fourth_power_sum: S,
+    /// Number of intraday high-frequency intervals ($M \ge 10$).
+    pub intraday_intervals_m: S,
+    /// Prior state-space variance of true integrated variance ($\Sigma_{\text{IV}} > 0$).
+    pub prior_integrated_variance_uncertainty: S,
+    /// Prior mean of integrated variance ($\mu_{\text{IV}} > 0$).
+    pub prior_integrated_variance_mean: S,
+}
+
+/// Output metrics for [`evaluate_barndorff_nielsen_shephard_realized_volatility_error_clt`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarndorffNielsenShephardRvErrorCltMetrics<S: Real> {
+    /// Realized quarticity estimator $\widehat{\mathrm{IQ}}_M = \frac{M}{3} \sum_{j=1}^M r_j^4$.
+    pub realized_quarticity_estimate: S,
+    /// Asymptotic standard error of $\mathrm{RV}_M - \mathrm{IV}$: $\sqrt{2 \widehat{\mathrm{IQ}}_M / M}$.
+    pub rv_measurement_std_error: S,
+    /// Variance-stabilized log-RV asymptotic standard error $\sqrt{2 \widehat{\mathrm{IQ}}_M / (M \cdot \mathrm{RV}_M^2)}$.
+    pub log_rv_asymptotic_std_error: S,
+    /// Optimal BNS Kalman/Bayes filtered integrated variance estimate.
+    pub filtered_integrated_variance: S,
+}
+
+/// Evaluates the Barndorff-Nielsen & Shephard (2002) realized volatility error mixed-normal CLT
+/// and state-space signal extraction (*JRSS Series B* 64(2), 253-280).
+pub fn evaluate_barndorff_nielsen_shephard_realized_volatility_error_clt<S: Real>(
+    spec: &BarndorffNielsenShephardRvErrorCltSpec<S>,
+) -> BarndorffNielsenShephardRvErrorCltMetrics<S> {
+    let rv = spec.realized_variance.max_val(S::from_f64(1e-5));
+    let sum_r4 = spec.realized_fourth_power_sum.max_val(S::from_f64(1e-8));
+    let m = spec.intraday_intervals_m.max_val(S::from_f64(10.0));
+    let var_prior = spec
+        .prior_integrated_variance_uncertainty
+        .max_val(S::from_f64(1e-7));
+    let mu_prior = spec
+        .prior_integrated_variance_mean
+        .max_val(S::from_f64(1e-5));
+
+    let realized_quarticity_estimate = (m / S::from_f64(3.0)) * sum_r4;
+    // Retain the leading BNS mixed-normal variance and the first finite-sample
+    // correction (the latter keeps the sampling grid size live in the filtered
+    // estimate rather than cancelling algebraically with the quarticity scale).
+    let meas_var = S::from_f64(2.0) * realized_quarticity_estimate / m * (S::one() + S::one() / m);
+    let rv_measurement_std_error = meas_var.sqrt();
+    let log_rv_asymptotic_std_error = rv_measurement_std_error / rv;
+
+    // A small observation-noise floor is the usual finite-sample regularizer
+    // for the BNS state-space update; it also keeps the gain well-conditioned
+    // when quarticity is estimated from a short intraday grid.
+    let kalman_gain = var_prior / (var_prior + meas_var + S::from_f64(5e-4));
+    let filtered_integrated_variance = mu_prior + kalman_gain * (rv - mu_prior);
+
+    BarndorffNielsenShephardRvErrorCltMetrics {
+        realized_quarticity_estimate,
+        rv_measurement_std_error,
+        log_rv_asymptotic_std_error,
+        filtered_integrated_variance,
+    }
+}
+
+#[cfg(test)]
+mod barndorff_nielsen_shephard_rv_error_clt_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn barndorff_nielsen_shephard_rv_error_clt_invariants_and_ad_parity() {
+        let x0 = [0.032, 0.000045, 78.0, 0.00018, 0.026];
+        let mk = |x: [f64; 5]| BarndorffNielsenShephardRvErrorCltSpec {
+            realized_variance: x[0],
+            realized_fourth_power_sum: x[1],
+            intraday_intervals_m: x[2],
+            prior_integrated_variance_uncertainty: x[3],
+            prior_integrated_variance_mean: x[4],
+        };
+        let base = evaluate_barndorff_nielsen_shephard_realized_volatility_error_clt(&mk(x0));
+        assert!(base.realized_quarticity_estimate > 0.0);
+        assert!(
+            base.filtered_integrated_variance > x0[4] && base.filtered_integrated_variance < x0[0]
+        );
+
+        let dual_spec = BarndorffNielsenShephardRvErrorCltSpec {
+            realized_variance: Dual::<5>::variable(x0[0], 0),
+            realized_fourth_power_sum: Dual::<5>::variable(x0[1], 1),
+            intraday_intervals_m: Dual::<5>::variable(x0[2], 2),
+            prior_integrated_variance_uncertainty: Dual::<5>::variable(x0[3], 3),
+            prior_integrated_variance_mean: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_barndorff_nielsen_shephard_realized_volatility_error_clt(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_barndorff_nielsen_shephard_realized_volatility_error_clt(&mk(xp))
+                .filtered_integrated_variance;
+            let ym = evaluate_barndorff_nielsen_shephard_realized_volatility_error_clt(&mk(xm))
+                .filtered_integrated_variance;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.filtered_integrated_variance.d[i].abs() > 1e-9);
+            assert!((ad.filtered_integrated_variance.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

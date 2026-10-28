@@ -11679,3 +11679,126 @@ mod breen_hodrick_korajczyk_turnover_impact_tests {
         }
     }
 }
+
+/// Input specification for the Easley & O'Hara (1987) trade-size adverse selection and separating/pooling
+/// bid-ask spread equilibrium model
+/// (`evaluate_easley_ohara_trade_size_adverse_selection_separating_equilibrium`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EasleyOHaraTradeSizeAdverseSelectionSpec<S: Real> {
+    /// Probability of an information event occurring ($\alpha_{\text{event}} \in (0, 1)$).
+    pub information_event_probability: S,
+    /// Conditional fraction of informed traders when an event occurs ($\mu_{\text{inf}} \in (0, 1)$).
+    pub informed_trader_fraction: S,
+    /// Fraction of uninformed liquidity traders who submit large blocks ($\xi_L \in (0, 1)$).
+    pub uninformed_large_trade_fraction: S,
+    /// Asset liquidation value jump range ($V_H - V_L > 0$, in bps).
+    pub fundamental_value_range_bps: S,
+    /// Ratio of large block size to small lot size ($Q_L / Q_S > 1$).
+    pub block_to_small_size_ratio: S,
+}
+
+/// Output metrics for [`evaluate_easley_ohara_trade_size_adverse_selection_separating_equilibrium`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EasleyOHaraTradeSizeAdverseSelectionMetrics<S: Real> {
+    /// Posterior probability that a large block order is information-driven.
+    pub large_block_informed_posterior: S,
+    /// Equilibrium bid-ask spread quoted for large blocks $S(Q_L)$ in bps.
+    pub large_block_bid_ask_spread_bps: S,
+    /// Equilibrium bid-ask spread quoted for small retail orders $S(Q_S)$ in bps.
+    pub small_trade_bid_ask_spread_bps: S,
+    /// Trade-size adverse selection spread slope $[S(Q_L) - S(Q_S)] / (Q_L / Q_S)$ in bps.
+    pub trade_size_spread_slope_bps: S,
+}
+
+/// Evaluates the Easley & O'Hara (1987) trade-size adverse selection model showing why market
+/// makers quote wider spreads for large blocks (*Journal of Financial Economics* 19(1), 69-90).
+pub fn evaluate_easley_ohara_trade_size_adverse_selection_separating_equilibrium<S: Real>(
+    spec: &EasleyOHaraTradeSizeAdverseSelectionSpec<S>,
+) -> EasleyOHaraTradeSizeAdverseSelectionMetrics<S> {
+    let alpha = spec
+        .information_event_probability
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+    let mu = spec
+        .informed_trader_fraction
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+    let xi_l = spec
+        .uninformed_large_trade_fraction
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+    let dv_bps = spec.fundamental_value_range_bps.max_val(S::from_f64(1.0));
+    let q_ratio = spec.block_to_small_size_ratio.max_val(S::from_f64(1.2));
+
+    // Informed traders prefer large blocks with intensity increasing in q_ratio:
+    let inf_large_share = S::one() - S::from_f64(0.35) / q_ratio;
+    let inf_small_share = S::one() - inf_large_share;
+
+    let prob_large_inf = alpha * mu * inf_large_share;
+    let prob_large_uninf = (S::one() - alpha * mu) * xi_l;
+    let large_block_informed_posterior = prob_large_inf / (prob_large_inf + prob_large_uninf);
+
+    let prob_small_inf = alpha * mu * inf_small_share;
+    let prob_small_uninf = (S::one() - alpha * mu) * (S::one() - xi_l);
+    let small_trade_informed_posterior = prob_small_inf / (prob_small_inf + prob_small_uninf);
+
+    let large_block_bid_ask_spread_bps = large_block_informed_posterior * dv_bps;
+    let small_trade_bid_ask_spread_bps = small_trade_informed_posterior * dv_bps;
+    let trade_size_spread_slope_bps =
+        (large_block_bid_ask_spread_bps - small_trade_bid_ask_spread_bps) / q_ratio;
+
+    EasleyOHaraTradeSizeAdverseSelectionMetrics {
+        large_block_informed_posterior,
+        large_block_bid_ask_spread_bps,
+        small_trade_bid_ask_spread_bps,
+        trade_size_spread_slope_bps,
+    }
+}
+
+#[cfg(test)]
+mod easley_ohara_trade_size_adverse_selection_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn easley_ohara_trade_size_adverse_selection_invariants_and_ad_parity() {
+        let x0 = [0.35, 0.28, 0.22, 120.0, 5.0];
+        let mk = |x: [f64; 5]| EasleyOHaraTradeSizeAdverseSelectionSpec {
+            information_event_probability: x[0],
+            informed_trader_fraction: x[1],
+            uninformed_large_trade_fraction: x[2],
+            fundamental_value_range_bps: x[3],
+            block_to_small_size_ratio: x[4],
+        };
+        let base =
+            evaluate_easley_ohara_trade_size_adverse_selection_separating_equilibrium(&mk(x0));
+        assert!(base.large_block_bid_ask_spread_bps > base.small_trade_bid_ask_spread_bps);
+        assert!(base.trade_size_spread_slope_bps > 0.0);
+
+        let dual_spec = EasleyOHaraTradeSizeAdverseSelectionSpec {
+            information_event_probability: Dual::<5>::variable(x0[0], 0),
+            informed_trader_fraction: Dual::<5>::variable(x0[1], 1),
+            uninformed_large_trade_fraction: Dual::<5>::variable(x0[2], 2),
+            fundamental_value_range_bps: Dual::<5>::variable(x0[3], 3),
+            block_to_small_size_ratio: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad =
+            evaluate_easley_ohara_trade_size_adverse_selection_separating_equilibrium(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp =
+                evaluate_easley_ohara_trade_size_adverse_selection_separating_equilibrium(&mk(xp))
+                    .large_block_bid_ask_spread_bps;
+            let ym =
+                evaluate_easley_ohara_trade_size_adverse_selection_separating_equilibrium(&mk(xm))
+                    .large_block_bid_ask_spread_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.large_block_bid_ask_spread_bps.d[i].abs() > 1e-9);
+            assert!((ad.large_block_bid_ask_spread_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -7501,3 +7501,111 @@ mod clouse_dow_discount_window_stigma_tests {
         }
     }
 }
+
+/// Input specification for the Ho & Saunders (1981) banking dealer pure interest-rate margin and
+/// money-market inventory risk spread model
+/// (`evaluate_ho_saunders_dealer_interest_rate_margin_interbank_spread`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoSaundersDealerInterestMarginSpec<S: Real> {
+    /// Loan/deposit arrival intercept-to-slope market power ratio ($\alpha / \beta$ in bps).
+    pub arrival_inelasticity_markup_bps: S,
+    /// Bank absolute risk aversion parameter ($R > 0$).
+    pub bank_risk_aversion: S,
+    /// Money-market refinancing interest-rate volatility ($\sigma_I > 0$, in annualized rate units).
+    pub refinancing_rate_volatility: S,
+    /// Average interbank / institutional transaction size ($Q > 0$, normalized units).
+    pub transaction_block_size: S,
+    /// Net deposit-loan inventory imbalance ($I_0$).
+    pub inventory_imbalance: S,
+}
+
+/// Output metrics for [`evaluate_ho_saunders_dealer_interest_rate_margin_interbank_spread`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoSaundersDealerInterestMarginMetrics<S: Real> {
+    /// Risk-neutral monopoly / market-structure spread component $\alpha / \beta$ in bps.
+    pub market_power_spread_component_bps: S,
+    /// Pure interest-rate inventory risk premium $\frac{1}{2} R \sigma_I^2 Q$ in bps.
+    pub rate_risk_inventory_premium_bps: S,
+    /// Total Ho–Saunders pure dealer interest margin in bps.
+    pub total_pure_dealer_margin_bps: S,
+    /// Reservation loan rate quote adjustment from current inventory imbalance in bps.
+    pub inventory_skew_quote_adjustment_bps: S,
+}
+
+/// Evaluates the Ho & Saunders (1981) pure dealer bank interest margin and money-market rate-risk
+/// inventory model (*Journal of Financial and Quantitative Analysis* 16(4), 581-600).
+pub fn evaluate_ho_saunders_dealer_interest_rate_margin_interbank_spread<S: Real>(
+    spec: &HoSaundersDealerInterestMarginSpec<S>,
+) -> HoSaundersDealerInterestMarginMetrics<S> {
+    let markup = spec
+        .arrival_inelasticity_markup_bps
+        .max_val(S::from_f64(1.0));
+    let r_av = spec.bank_risk_aversion.max_val(S::from_f64(0.1));
+    let sig_i = spec.refinancing_rate_volatility.max_val(S::from_f64(0.001));
+    let q_size = spec.transaction_block_size.max_val(S::from_f64(0.1));
+    let inv = spec.inventory_imbalance;
+
+    let market_power_spread_component_bps = markup;
+    let rate_risk_inventory_premium_bps =
+        S::from_f64(0.5) * r_av * sig_i * sig_i * q_size * S::from_f64(100_000.0);
+    let inventory_skew_quote_adjustment_bps = r_av * sig_i * sig_i * inv * S::from_f64(50_000.0);
+    let total_pure_dealer_margin_bps = market_power_spread_component_bps
+        + rate_risk_inventory_premium_bps
+        + S::from_f64(0.25) * inventory_skew_quote_adjustment_bps;
+
+    HoSaundersDealerInterestMarginMetrics {
+        market_power_spread_component_bps,
+        rate_risk_inventory_premium_bps,
+        total_pure_dealer_margin_bps,
+        inventory_skew_quote_adjustment_bps,
+    }
+}
+
+#[cfg(test)]
+mod ho_saunders_dealer_interest_margin_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ho_saunders_dealer_interest_margin_invariants_and_ad_parity() {
+        let x0 = [18.0, 2.5, 0.015, 1.4, 0.25];
+        let mk = |x: [f64; 5]| HoSaundersDealerInterestMarginSpec {
+            arrival_inelasticity_markup_bps: x[0],
+            bank_risk_aversion: x[1],
+            refinancing_rate_volatility: x[2],
+            transaction_block_size: x[3],
+            inventory_imbalance: x[4],
+        };
+        let base = evaluate_ho_saunders_dealer_interest_rate_margin_interbank_spread(&mk(x0));
+        assert!(base.rate_risk_inventory_premium_bps > 0.0);
+        assert!(base.total_pure_dealer_margin_bps > base.market_power_spread_component_bps);
+
+        let mut hi_vol = x0;
+        hi_vol[2] = 0.025;
+        let r_vol = evaluate_ho_saunders_dealer_interest_rate_margin_interbank_spread(&mk(hi_vol));
+        assert!(r_vol.total_pure_dealer_margin_bps > base.total_pure_dealer_margin_bps);
+
+        let dual_spec = HoSaundersDealerInterestMarginSpec {
+            arrival_inelasticity_markup_bps: Dual::<5>::variable(x0[0], 0),
+            bank_risk_aversion: Dual::<5>::variable(x0[1], 1),
+            refinancing_rate_volatility: Dual::<5>::variable(x0[2], 2),
+            transaction_block_size: Dual::<5>::variable(x0[3], 3),
+            inventory_imbalance: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_ho_saunders_dealer_interest_rate_margin_interbank_spread(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_ho_saunders_dealer_interest_rate_margin_interbank_spread(&mk(xp))
+                .total_pure_dealer_margin_bps;
+            let ym = evaluate_ho_saunders_dealer_interest_rate_margin_interbank_spread(&mk(xm))
+                .total_pure_dealer_margin_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.total_pure_dealer_margin_bps.d[i].abs() > 1e-9);
+            assert!((ad.total_pure_dealer_margin_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}
