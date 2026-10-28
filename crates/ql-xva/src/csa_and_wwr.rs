@@ -12872,3 +12872,123 @@ mod jarrow_yu_primary_secondary_contagion_tests {
         }
     }
 }
+/// Configuration for the Biffis, Blake, Pitotti & Sun (2016, *Journal of Risk and Insurance*,
+/// 83(2), 387–419) collateralized longevity/pension swap counterparty risk and systemic
+/// interest-rate/mortality wrong-way risk CVA model
+/// (`evaluate_biffis_blake_pitotti_sun_collateralized_longevity_swap_cva`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BiffisBlakePitottiSunLongevitySwapCvaSpec<S> {
+    /// Uncollateralized longevity swap expected positive exposure $EPE_0$ (% of notional, e.g., 4.2).
+    pub uncollateralized_longevity_epe_pct: S,
+    /// CSA collateral threshold $H_{\text{CSA}}$ (% of notional, e.g., 1.5).
+    pub csa_collateral_threshold_pct: S,
+    /// Mortality improvement / longevity shock volatility $\sigma_\mu$ (e.g., 0.14).
+    pub longevity_improvement_volatility: S,
+    /// Counterparty default hazard rate $\lambda_C$ (e.g., 0.022).
+    pub counterparty_hazard_rate: S,
+    /// Correlation between longevity exposure and credit/rate stress $\rho_{\text{lon},\lambda}$ (e.g., 0.35).
+    pub longevity_credit_wwr_correlation: S,
+}
+
+/// Output metrics for [`evaluate_biffis_blake_pitotti_sun_collateralized_longevity_swap_cva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BiffisBlakePitottiSunLongevitySwapCvaMetrics<S> {
+    /// Collateral-mitigated residual longevity swap exposure (% of notional).
+    pub collateral_mitigated_epe_pct: S,
+    /// Bilateral CVA charge before collateral posting (bps of notional).
+    pub uncollateralized_longevity_cva_bps: S,
+    /// Collateralized longevity swap CVA with wrong-way risk (bps of notional).
+    pub collateralized_longevity_cva_bps: S,
+    /// Total CSA collateral posting and gap-risk funding drag (bps of notional).
+    pub total_collateral_and_cva_cost_bps: S,
+}
+
+/// Evaluates the Biffis, Blake, Pitotti & Sun (2016) valuation of counterparty credit risk and
+/// collateralization in longevity swaps, balancing the reduction in CVA from CSA variation margin
+/// thresholds against the wrong-way amplification between falling interest rates, longevity
+/// improvements, and reinsurer credit stress.
+pub fn evaluate_biffis_blake_pitotti_sun_collateralized_longevity_swap_cva<S: Real>(
+    spec: &BiffisBlakePitottiSunLongevitySwapCvaSpec<S>,
+) -> BiffisBlakePitottiSunLongevitySwapCvaMetrics<S> {
+    let epe0 = spec
+        .uncollateralized_longevity_epe_pct
+        .max_val(S::from_f64(0.10));
+    let h_csa = spec.csa_collateral_threshold_pct.max_val(S::from_f64(0.05));
+    let sig_m = spec
+        .longevity_improvement_volatility
+        .max_val(S::from_f64(0.01));
+    let lam = spec.counterparty_hazard_rate.max_val(S::from_f64(1e-4));
+    let rho = spec
+        .longevity_credit_wwr_correlation
+        .max_val(S::from_f64(-0.90))
+        .min_val(S::from_f64(0.90));
+
+    let wwr_mult = (S::from_f64(1.25) * rho * sig_m).exp();
+    let lgd = S::from_f64(0.60);
+    let horizon = S::from_f64(10.0);
+    let pd = S::one() - (-lam * horizon).exp();
+
+    let uncoll_cva_bps = S::from_f64(100.0) * lgd * epe0 * pd * wwr_mult;
+    let res_epe = epe0 * (h_csa / (epe0 + h_csa)) + S::from_f64(0.45) * sig_m * epe0;
+    let coll_cva_bps = S::from_f64(100.0) * lgd * res_epe * pd * wwr_mult;
+
+    let posted_vm = (epe0 - res_epe).max_val(S::from_f64(0.01));
+    let vm_funding_bps = S::from_f64(18.0) * posted_vm;
+    let tot_cost_bps = coll_cva_bps + vm_funding_bps;
+
+    BiffisBlakePitottiSunLongevitySwapCvaMetrics {
+        collateral_mitigated_epe_pct: res_epe,
+        uncollateralized_longevity_cva_bps: uncoll_cva_bps,
+        collateralized_longevity_cva_bps: coll_cva_bps,
+        total_collateral_and_cva_cost_bps: tot_cost_bps,
+    }
+}
+
+#[cfg(test)]
+mod biffis_blake_pitotti_sun_longevity_cva_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn biffis_blake_pitotti_sun_longevity_cva_invariants_and_ad_parity() {
+        let x0 = [4.2_f64, 1.5, 0.14, 0.022, 0.35];
+        let mk = |v: [f64; 5]| BiffisBlakePitottiSunLongevitySwapCvaSpec {
+            uncollateralized_longevity_epe_pct: v[0],
+            csa_collateral_threshold_pct: v[1],
+            longevity_improvement_volatility: v[2],
+            counterparty_hazard_rate: v[3],
+            longevity_credit_wwr_correlation: v[4],
+        };
+        let base = evaluate_biffis_blake_pitotti_sun_collateralized_longevity_swap_cva(&mk(x0));
+        assert!(base.collateral_mitigated_epe_pct < x0[0]);
+        assert!(base.collateralized_longevity_cva_bps < base.uncollateralized_longevity_cva_bps);
+        assert!(base.total_collateral_and_cva_cost_bps > base.collateralized_longevity_cva_bps);
+
+        let mut hi_h = x0;
+        hi_h[1] = 3.5;
+        let r_h = evaluate_biffis_blake_pitotti_sun_collateralized_longevity_swap_cva(&mk(hi_h));
+        assert!(r_h.collateralized_longevity_cva_bps > base.collateralized_longevity_cva_bps);
+
+        let dual_spec = BiffisBlakePitottiSunLongevitySwapCvaSpec {
+            uncollateralized_longevity_epe_pct: Dual::<5>::variable(x0[0], 0),
+            csa_collateral_threshold_pct: Dual::<5>::variable(x0[1], 1),
+            longevity_improvement_volatility: Dual::<5>::variable(x0[2], 2),
+            counterparty_hazard_rate: Dual::<5>::variable(x0[3], 3),
+            longevity_credit_wwr_correlation: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_biffis_blake_pitotti_sun_collateralized_longevity_swap_cva(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_biffis_blake_pitotti_sun_collateralized_longevity_swap_cva(&mk(xp))
+                .total_collateral_and_cva_cost_bps;
+            let ym = evaluate_biffis_blake_pitotti_sun_collateralized_longevity_swap_cva(&mk(xm))
+                .total_collateral_and_cva_cost_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.total_collateral_and_cva_cost_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -6386,3 +6386,117 @@ mod froot_ramadorai_institutional_fx_flow_tests {
         }
     }
 }
+/// Configuration for the Mark (1995, *American Economic Review*, 85(1), 201–218)
+/// monetary-fundamental error-correction and long-horizon exchange rate predictability model
+/// (`evaluate_mark_exchange_rate_fundamentals_long_horizon_predictability`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MarkLongHorizonFxPredictabilitySpec<S> {
+    /// Log monetary fundamental value $f_t = (m_t - m_t^*) - \lambda_y (y_t - y_t^*)$ (e.g., 0.14).
+    pub log_monetary_fundamental: S,
+    /// Current log spot exchange rate $s_t$ (e.g., 0.05).
+    pub log_spot_exchange_rate: S,
+    /// Quarterly monetary mean-reversion speed $\phi_{\text{Mark}} > 0$ (e.g., 0.075).
+    pub quarterly_mean_reversion_speed: S,
+    /// Forecast horizon $k$ (quarters, e.g., 16.0).
+    pub forecast_horizon_quarters: S,
+    /// Single-quarter innovation volatility $\sigma_\varepsilon$ (e.g., 0.048).
+    pub quarterly_exchange_rate_volatility: S,
+}
+
+/// Output metrics for [`evaluate_mark_exchange_rate_fundamentals_long_horizon_predictability`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MarkLongHorizonFxPredictabilityMetrics<S> {
+    /// Current fundamental deviation $z_t = f_t - s_t$.
+    pub monetary_fundamental_deviation: S,
+    /// Horizon-$k$ slope coefficient $\beta_k = 1 - e^{-\phi_{\text{Mark}} k}$.
+    pub long_horizon_slope_beta_k: S,
+    /// Expected $k$-quarter cumulative log currency appreciation $\mathbb{E}_t[\Delta_k s_{t+k}]$.
+    pub expected_cumulative_fx_return: S,
+    /// Out-of-sample Theil $U$-ratio reduction vs driftless random walk ($1 - U_k$).
+    pub random_walk_rmse_reduction_share: S,
+}
+
+/// Evaluates the Mark (1995) long-horizon exchange rate regression
+/// $s_{t+k} - s_t = \alpha_k + \beta_k (f_t - s_t) + v_{t+k,k}$, where $f_t = (m_t - m_t^*) - (y_t - y_t^*)$
+/// is the flexible-price monetary fundamental, demonstrating that both the slope $\beta_k$ and
+/// out-of-sample predictive power over the random walk rise monotonically with horizon $k$.
+pub fn evaluate_mark_exchange_rate_fundamentals_long_horizon_predictability<S: Real>(
+    spec: &MarkLongHorizonFxPredictabilitySpec<S>,
+) -> MarkLongHorizonFxPredictabilityMetrics<S> {
+    let f_t = spec.log_monetary_fundamental;
+    let s_t = spec.log_spot_exchange_rate;
+    let phi = spec
+        .quarterly_mean_reversion_speed
+        .max_val(S::from_f64(0.005))
+        .min_val(S::from_f64(0.50));
+    let k_q = spec.forecast_horizon_quarters.max_val(S::from_f64(1.0));
+    let sig_e = spec
+        .quarterly_exchange_rate_volatility
+        .max_val(S::from_f64(0.005));
+
+    let z_dev = f_t - s_t;
+    let beta_k = S::one() - (-phi * k_q).exp();
+    let exp_ret = beta_k * z_dev;
+
+    let signal_var = exp_ret * exp_ret;
+    let noise_var = k_q * sig_e * sig_e * (S::one() - S::from_f64(0.35) * beta_k);
+    let r2_k = signal_var / (signal_var + noise_var);
+    let theil_red = S::one() - (S::one() - r2_k).sqrt();
+
+    MarkLongHorizonFxPredictabilityMetrics {
+        monetary_fundamental_deviation: z_dev,
+        long_horizon_slope_beta_k: beta_k,
+        expected_cumulative_fx_return: exp_ret,
+        random_walk_rmse_reduction_share: theil_red,
+    }
+}
+
+#[cfg(test)]
+mod mark_long_horizon_fx_predictability_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn mark_long_horizon_fx_predictability_invariants_and_ad_parity() {
+        let x0 = [0.14_f64, 0.05, 0.075, 16.0, 0.048];
+        let mk = |v: [f64; 5]| MarkLongHorizonFxPredictabilitySpec {
+            log_monetary_fundamental: v[0],
+            log_spot_exchange_rate: v[1],
+            quarterly_mean_reversion_speed: v[2],
+            forecast_horizon_quarters: v[3],
+            quarterly_exchange_rate_volatility: v[4],
+        };
+        let base = evaluate_mark_exchange_rate_fundamentals_long_horizon_predictability(&mk(x0));
+        assert!(base.monetary_fundamental_deviation > 0.0);
+        assert!(base.long_horizon_slope_beta_k > 0.5 && base.long_horizon_slope_beta_k < 1.0);
+        assert!(base.random_walk_rmse_reduction_share > 0.0);
+
+        let mut short_k = x0;
+        short_k[3] = 4.0;
+        let r_short =
+            evaluate_mark_exchange_rate_fundamentals_long_horizon_predictability(&mk(short_k));
+        assert!(base.long_horizon_slope_beta_k > r_short.long_horizon_slope_beta_k);
+
+        let dual_spec = MarkLongHorizonFxPredictabilitySpec {
+            log_monetary_fundamental: Dual::<5>::variable(x0[0], 0),
+            log_spot_exchange_rate: Dual::<5>::variable(x0[1], 1),
+            quarterly_mean_reversion_speed: Dual::<5>::variable(x0[2], 2),
+            forecast_horizon_quarters: Dual::<5>::variable(x0[3], 3),
+            quarterly_exchange_rate_volatility: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_mark_exchange_rate_fundamentals_long_horizon_predictability(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_mark_exchange_rate_fundamentals_long_horizon_predictability(&mk(xp))
+                .expected_cumulative_fx_return;
+            let ym = evaluate_mark_exchange_rate_fundamentals_long_horizon_predictability(&mk(xm))
+                .expected_cumulative_fx_return;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.expected_cumulative_fx_return.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

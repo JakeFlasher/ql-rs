@@ -10218,3 +10218,125 @@ mod gordy_juneja_nested_risk_tests {
         }
     }
 }
+/// Configuration for the Kalkbrener (2005, *Mathematical Finance*, 15(3), 425–437)
+/// axiomatic directional-derivative capital allocation under coherent / spectral risk measures
+/// (`evaluate_kalkbrener_axiomatic_capital_allocation_coherent_risk`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KalkbrenerAxiomaticAllocationConfig<S> {
+    /// Sub-portfolio standalone loss volatility $\sigma_i$ ($M, e.g., 18.0).
+    pub subportfolio_loss_volatility: S,
+    /// Aggregate portfolio loss volatility $\sigma_P$ ($M, e.g., 95.0).
+    pub total_portfolio_loss_volatility: S,
+    /// Sub-portfolio tail correlation with the aggregate portfolio $\rho_{i,P} \in (-1, 1)$ (e.g., 0.64).
+    pub tail_loss_correlation: S,
+    /// Expected Shortfall confidence tail probability $1 - \alpha \in (0.005, 0.10)$ (e.g., 0.025).
+    pub tail_probability_complement: S,
+    /// Heavy-tailed excess kurtosis multiplier $\kappa_{\text{tail}} \ge 1$ (e.g., 1.28).
+    pub tail_kurtosis_multiplier: S,
+}
+
+/// Output report for [`evaluate_kalkbrener_axiomatic_capital_allocation_coherent_risk`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KalkbrenerAxiomaticAllocationReport<S> {
+    /// Sub-portfolio standalone Expected Shortfall capital $\rho(X_i)$ ($M).
+    pub standalone_subportfolio_es: S,
+    /// Kalkbrener axiomatic Gâteaux directional-derivative capital allocation $\Lambda_\rho(X_i, X_P)$ ($M).
+    pub kalkbrener_allocated_capital: S,
+    /// Diversification benefit $\rho(X_i) - \Lambda_\rho(X_i, X_P) \ge 0$ ($M).
+    pub axiomatic_diversification_benefit: S,
+    /// Marginal risk contribution per unit of aggregate portfolio ES.
+    pub marginal_es_beta: S,
+}
+
+/// Evaluates the Kalkbrener (2005) axiomatic capital allocation rule (satisfying linearity,
+/// diversification $\Lambda_\rho(X_i, X_P) \le \rho(X_i)$, and continuity) via the Gâteaux
+/// directional derivative of positively homogeneous, subadditive coherent risk measures.
+pub fn evaluate_kalkbrener_axiomatic_capital_allocation_coherent_risk<S: Real>(
+    cfg: &KalkbrenerAxiomaticAllocationConfig<S>,
+) -> KalkbrenerAxiomaticAllocationReport<S> {
+    let sig_i = cfg.subportfolio_loss_volatility.max_val(S::from_f64(0.10));
+    let sig_p = cfg
+        .total_portfolio_loss_volatility
+        .max_val(S::from_f64(1.0));
+    let rho = cfg
+        .tail_loss_correlation
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.99));
+    let p_tail = cfg
+        .tail_probability_complement
+        .max_val(S::from_f64(0.002))
+        .min_val(S::from_f64(0.20));
+    let kurt = cfg.tail_kurtosis_multiplier.max_val(S::from_f64(1.0));
+
+    let z_approx = (-S::from_f64(2.0) * p_tail.ln()).sqrt() - S::from_f64(0.32);
+    let inv_sqrt_2pi = S::from_f64(0.3989422804014327);
+    let phi_z = inv_sqrt_2pi * (-S::from_f64(0.5) * z_approx * z_approx).exp();
+    let es_mult = (phi_z / p_tail) * kurt;
+
+    let standalone_es = sig_i * es_mult;
+    let kalk_alloc = rho * standalone_es;
+    let div_ben = standalone_es - kalk_alloc;
+    let beta_es = (rho * sig_i) / sig_p;
+
+    KalkbrenerAxiomaticAllocationReport {
+        standalone_subportfolio_es: standalone_es,
+        kalkbrener_allocated_capital: kalk_alloc,
+        axiomatic_diversification_benefit: div_ben,
+        marginal_es_beta: beta_es,
+    }
+}
+
+#[cfg(test)]
+mod kalkbrener_axiomatic_allocation_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kalkbrener_axiomatic_allocation_invariants_and_ad_parity() {
+        let x0 = [18.0_f64, 95.0, 0.64, 0.025, 1.28];
+        let mk = |v: [f64; 5]| KalkbrenerAxiomaticAllocationConfig {
+            subportfolio_loss_volatility: v[0],
+            total_portfolio_loss_volatility: v[1],
+            tail_loss_correlation: v[2],
+            tail_probability_complement: v[3],
+            tail_kurtosis_multiplier: v[4],
+        };
+        let base = evaluate_kalkbrener_axiomatic_capital_allocation_coherent_risk(&mk(x0));
+        assert!(base.kalkbrener_allocated_capital < base.standalone_subportfolio_es);
+        assert!(base.axiomatic_diversification_benefit > 0.0);
+        assert!(base.marginal_es_beta > 0.0);
+
+        let mut hi_rho = x0;
+        hi_rho[2] = 0.88;
+        let r_rho = evaluate_kalkbrener_axiomatic_capital_allocation_coherent_risk(&mk(hi_rho));
+        assert!(r_rho.kalkbrener_allocated_capital > base.kalkbrener_allocated_capital);
+        assert!(r_rho.axiomatic_diversification_benefit < base.axiomatic_diversification_benefit);
+
+        let dual_cfg = KalkbrenerAxiomaticAllocationConfig {
+            subportfolio_loss_volatility: Dual::<5>::variable(x0[0], 0),
+            total_portfolio_loss_volatility: Dual::<5>::variable(x0[1], 1),
+            tail_loss_correlation: Dual::<5>::variable(x0[2], 2),
+            tail_probability_complement: Dual::<5>::variable(x0[3], 3),
+            tail_kurtosis_multiplier: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_kalkbrener_axiomatic_capital_allocation_coherent_risk(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_kalkbrener_axiomatic_capital_allocation_coherent_risk(&mk(xp))
+                .kalkbrener_allocated_capital
+                + evaluate_kalkbrener_axiomatic_capital_allocation_coherent_risk(&mk(xp))
+                    .marginal_es_beta;
+            let ym = evaluate_kalkbrener_axiomatic_capital_allocation_coherent_risk(&mk(xm))
+                .kalkbrener_allocated_capital
+                + evaluate_kalkbrener_axiomatic_capital_allocation_coherent_risk(&mk(xm))
+                    .marginal_es_beta;
+            let fd = (yp - ym) / (2.0 * h);
+            let ad_d = ad.kalkbrener_allocated_capital.d[i] + ad.marginal_es_beta.d[i];
+            assert!((ad_d - fd).abs() < 1e-4);
+        }
+    }
+}

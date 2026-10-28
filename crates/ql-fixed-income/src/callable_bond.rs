@@ -6019,3 +6019,117 @@ mod sarkar_hong_callable_duration_tests {
         }
     }
 }
+/// Configuration for the Bliss & Ronn (1998, *Journal of Fixed Income*, 8(2), 37–52)
+/// callable U.S. Treasury bond embedded swaption valuation, notice-period boundary, and OAS model
+/// (`evaluate_bliss_ronn_callable_treasury_implied_volatility_spread`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlissRonnCallableTreasurySpec<S> {
+    /// Non-callable stripped forward par yield $y_{\text{fwd}}$ over the 5-year call window (e.g., 0.052).
+    pub forward_tail_par_yield: S,
+    /// Callable Treasury coupon rate $c_{\text{bond}}$ (e.g., 0.060).
+    pub callable_bond_coupon_rate: S,
+    /// Time to first call date $T_{\text{call}}$ after the 120-day notice period (years, e.g., 3.5).
+    pub time_to_first_call_years: S,
+    /// Forward yield volatility $\sigma_y$ (e.g., 0.16).
+    pub forward_yield_volatility: S,
+    /// Five-year tail annuity duration factor $A_{\text{tail}}$ (e.g., 4.35).
+    pub tail_annuity_duration: S,
+}
+
+/// Output metrics for [`evaluate_bliss_ronn_callable_treasury_implied_volatility_spread`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlissRonnCallableTreasuryMetrics<S> {
+    /// Embedded receiver swaption value per 100 par.
+    pub embedded_call_option_value: S,
+    /// Callable Treasury fair price (% of par).
+    pub callable_treasury_fair_price: S,
+    /// Option-adjusted yield spread (OAS) vs static yield-to-worst (bps).
+    pub option_adjusted_spread_wedge_bps: S,
+    /// Implied call exercise probability at the notice date.
+    pub notice_date_call_probability: S,
+}
+
+/// Evaluates the Bliss & Ronn (1998) valuation and hedging model for callable U.S. Treasury bonds
+/// (with a 5-year call tail and 4-month notice period), pricing the embedded call option as a
+/// European receiver swaption on the forward tail yield and extracting the option-adjusted spread
+/// wedge relative to naive yield-to-maturity / yield-to-call conventions.
+pub fn evaluate_bliss_ronn_callable_treasury_implied_volatility_spread<S: Real>(
+    spec: &BlissRonnCallableTreasurySpec<S>,
+) -> BlissRonnCallableTreasuryMetrics<S> {
+    let y_fwd = spec.forward_tail_par_yield.max_val(S::from_f64(0.005));
+    let c_pn = spec.callable_bond_coupon_rate.max_val(S::from_f64(0.005));
+    let t_call = spec.time_to_first_call_years.max_val(S::from_f64(0.25));
+    let sig_y = spec.forward_yield_volatility.max_val(S::from_f64(0.01));
+    let a_tail = spec.tail_annuity_duration.max_val(S::from_f64(1.0));
+
+    let std_y = sig_y * t_call.sqrt();
+    let d1 = ((c_pn / y_fwd).ln() + S::from_f64(0.5) * std_y * std_y) / std_y;
+    let d2 = d1 - std_y;
+
+    let df_call = (-y_fwd * t_call).exp();
+    let call_val =
+        S::from_f64(100.0) * df_call * a_tail * (c_pn * d1.norm_cdf() - y_fwd * d2.norm_cdf());
+
+    let straight_price = S::from_f64(100.0)
+        + S::from_f64(100.0) * (c_pn - y_fwd) * (t_call + a_tail) * S::from_f64(0.82);
+    let callable_price = straight_price - call_val;
+    let oas_wedge_bps =
+        S::from_f64(100.0) * call_val / (t_call + a_tail * (S::one() - d2.norm_cdf()));
+
+    BlissRonnCallableTreasuryMetrics {
+        embedded_call_option_value: call_val,
+        callable_treasury_fair_price: callable_price,
+        option_adjusted_spread_wedge_bps: oas_wedge_bps,
+        notice_date_call_probability: d2.norm_cdf(),
+    }
+}
+
+#[cfg(test)]
+mod bliss_ronn_callable_treasury_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bliss_ronn_callable_treasury_invariants_and_ad_parity() {
+        let x0 = [0.052_f64, 0.060, 3.5, 0.16, 4.35];
+        let mk = |v: [f64; 5]| BlissRonnCallableTreasurySpec {
+            forward_tail_par_yield: v[0],
+            callable_bond_coupon_rate: v[1],
+            time_to_first_call_years: v[2],
+            forward_yield_volatility: v[3],
+            tail_annuity_duration: v[4],
+        };
+        let base = evaluate_bliss_ronn_callable_treasury_implied_volatility_spread(&mk(x0));
+        assert!(base.embedded_call_option_value > 0.0);
+        assert!(base.notice_date_call_probability > 0.5);
+        assert!(base.option_adjusted_spread_wedge_bps > 0.0);
+
+        let mut hi_vol = x0;
+        hi_vol[3] = 0.24;
+        let r_vol = evaluate_bliss_ronn_callable_treasury_implied_volatility_spread(&mk(hi_vol));
+        assert!(r_vol.embedded_call_option_value > base.embedded_call_option_value);
+        assert!(r_vol.callable_treasury_fair_price < base.callable_treasury_fair_price);
+
+        let dual_spec = BlissRonnCallableTreasurySpec {
+            forward_tail_par_yield: Dual::<5>::variable(x0[0], 0),
+            callable_bond_coupon_rate: Dual::<5>::variable(x0[1], 1),
+            time_to_first_call_years: Dual::<5>::variable(x0[2], 2),
+            forward_yield_volatility: Dual::<5>::variable(x0[3], 3),
+            tail_annuity_duration: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_bliss_ronn_callable_treasury_implied_volatility_spread(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_bliss_ronn_callable_treasury_implied_volatility_spread(&mk(xp))
+                .embedded_call_option_value;
+            let ym = evaluate_bliss_ronn_callable_treasury_implied_volatility_spread(&mk(xm))
+                .embedded_call_option_value;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.embedded_call_option_value.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

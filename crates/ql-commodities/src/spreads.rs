@@ -7475,3 +7475,114 @@ mod caldana_fusai_spread_option_tests {
         }
     }
 }
+/// Configuration for the Alexander (1999, *Risk*, 12(4), 63–68)
+/// cointegration error-correction vs. minimum-variance correlation hedging commodity spread model
+/// (`evaluate_alexander_cointegration_tracking_commodity_spread`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlexanderCointegrationSpreadSpec<S> {
+    /// Log price of target commodity $y_t = \ln P_{1,t}$ (e.g., 4.35).
+    pub log_price_commodity_one: S,
+    /// Log price of cointegrated hedge commodity $x_t = \ln P_{2,t}$ (e.g., 4.18).
+    pub log_price_commodity_two: S,
+    /// Long-run Engle–Granger cointegrating hedge ratio $\beta_{\text{LR}}$ (e.g., 1.04).
+    pub long_run_cointegrating_beta: S,
+    /// Short-run return correlation hedge ratio $\beta_{\text{OLS}}$ (e.g., 0.82).
+    pub short_run_correlation_beta: S,
+    /// Error-correction speed $\alpha_{\text{ECM}} > 0$ (e.g., 0.36).
+    pub error_correction_speed_alpha: S,
+}
+
+/// Output metrics for [`evaluate_alexander_cointegration_tracking_commodity_spread`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlexanderCointegrationSpreadMetrics<S> {
+    /// Current cointegration equilibrium disequilibrium error $z_t = y_t - \beta_{\text{LR}} x_t$.
+    pub cointegration_disequilibrium_error: S,
+    /// Optimal ECM-adjusted multi-period hedge ratio $h_{\text{ECM}}^*$.
+    pub optimal_ecm_hedge_ratio: S,
+    /// Tracking error variance reduction relative to naive OLS correlation hedging.
+    pub tracking_variance_reduction_ratio: S,
+    /// Expected next-period spread convergence return (bps).
+    pub expected_error_correction_return_bps: S,
+}
+
+/// Evaluates the Alexander (1999) cointegration tracking and hedging framework, demonstrating
+/// that standard short-horizon return correlation hedging ($\beta_{\text{OLS}}$) omits the
+/// error-correction pull $\alpha_{\text{ECM}}(y_t - \beta_{\text{LR}} x_t)$ and drifts away from
+/// the long-run cointegrating relationship over multi-week horizons.
+pub fn evaluate_alexander_cointegration_tracking_commodity_spread<S: Real>(
+    spec: &AlexanderCointegrationSpreadSpec<S>,
+) -> AlexanderCointegrationSpreadMetrics<S> {
+    let y = spec.log_price_commodity_one;
+    let x = spec.log_price_commodity_two;
+    let b_lr = spec.long_run_cointegrating_beta.max_val(S::from_f64(0.10));
+    let b_ols = spec.short_run_correlation_beta.max_val(S::from_f64(0.10));
+    let alpha = spec
+        .error_correction_speed_alpha
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.95));
+
+    let z_err = y - b_lr * x;
+    let w_ecm = S::one() - (-S::from_f64(2.5) * alpha).exp();
+    let h_ecm = (S::one() - w_ecm) * b_ols + w_ecm * b_lr;
+
+    let beta_gap = b_lr - b_ols;
+    let var_red =
+        alpha * (S::from_f64(0.35) + S::from_f64(1.20) * beta_gap * beta_gap) / (S::one() + alpha);
+    let ecm_ret_bps = -S::from_f64(10_000.0) * alpha * z_err;
+
+    AlexanderCointegrationSpreadMetrics {
+        cointegration_disequilibrium_error: z_err,
+        optimal_ecm_hedge_ratio: h_ecm,
+        tracking_variance_reduction_ratio: var_red,
+        expected_error_correction_return_bps: ecm_ret_bps,
+    }
+}
+
+#[cfg(test)]
+mod alexander_cointegration_spread_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn alexander_cointegration_spread_invariants_and_ad_parity() {
+        let x0 = [4.35_f64, 4.18, 1.04, 0.82, 0.36];
+        let mk = |v: [f64; 5]| AlexanderCointegrationSpreadSpec {
+            log_price_commodity_one: v[0],
+            log_price_commodity_two: v[1],
+            long_run_cointegrating_beta: v[2],
+            short_run_correlation_beta: v[3],
+            error_correction_speed_alpha: v[4],
+        };
+        let base = evaluate_alexander_cointegration_tracking_commodity_spread(&mk(x0));
+        assert!(base.optimal_ecm_hedge_ratio > x0[3] && base.optimal_ecm_hedge_ratio < x0[2]);
+        assert!(base.tracking_variance_reduction_ratio > 0.0);
+
+        let mut fast_a = x0;
+        fast_a[4] = 0.65;
+        let r_fast = evaluate_alexander_cointegration_tracking_commodity_spread(&mk(fast_a));
+        assert!(r_fast.optimal_ecm_hedge_ratio > base.optimal_ecm_hedge_ratio);
+        assert!(r_fast.tracking_variance_reduction_ratio > base.tracking_variance_reduction_ratio);
+
+        let dual_spec = AlexanderCointegrationSpreadSpec {
+            log_price_commodity_one: Dual::<5>::variable(x0[0], 0),
+            log_price_commodity_two: Dual::<5>::variable(x0[1], 1),
+            long_run_cointegrating_beta: Dual::<5>::variable(x0[2], 2),
+            short_run_correlation_beta: Dual::<5>::variable(x0[3], 3),
+            error_correction_speed_alpha: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_alexander_cointegration_tracking_commodity_spread(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_alexander_cointegration_tracking_commodity_spread(&mk(xp))
+                .expected_error_correction_return_bps;
+            let ym = evaluate_alexander_cointegration_tracking_commodity_spread(&mk(xm))
+                .expected_error_correction_return_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.expected_error_correction_return_bps.d[i] - fd).abs() < 1e-3);
+        }
+    }
+}

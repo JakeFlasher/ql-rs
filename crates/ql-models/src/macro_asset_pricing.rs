@@ -12615,3 +12615,126 @@ mod gali_keeping_up_with_the_joneses_tests {
         }
     }
 }
+/// Configuration for the Cecchetti, Lam & Mark (1990, *American Economic Review*, 80(3), 398–418)
+/// Markov-switching endowment growth and equilibrium mean-reversion in asset prices model
+/// (`evaluate_cecchetti_lam_mark_markov_switching_dividend_sdf`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CecchettiLamMarkMarkovSwitchingConfig<S> {
+    /// Expansion-state mean growth rate $\mu_{\text{high}}$ (e.g., 0.028).
+    pub expansion_growth_rate: S,
+    /// Contraction-state mean growth rate $\mu_{\text{low}}$ (e.g., -0.035).
+    pub contraction_growth_rate: S,
+    /// Expansion persistence probability $p \in (0, 1)$ (e.g., 0.92).
+    pub expansion_persistence_prob: S,
+    /// Contraction persistence probability $q \in (0, 1)$ (e.g., 0.68).
+    pub contraction_persistence_prob: S,
+    /// Representative agent relative risk aversion $\gamma_{\text{RRA}} > 0$ (e.g., 4.2).
+    pub relative_risk_aversion_gamma: S,
+}
+
+/// Output report for [`evaluate_cecchetti_lam_mark_markov_switching_dividend_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CecchettiLamMarkMarkovSwitchingReport<S> {
+    /// Expansion-state price-dividend ratio $P_t / D_t(S_t = 1)$.
+    pub expansion_price_dividend_ratio: S,
+    /// Contraction-state price-dividend ratio $P_t / D_t(S_t = 0)$.
+    pub contraction_price_dividend_ratio: S,
+    /// Equilibrium multi-year stock return first-order autocorrelation $\rho_1^{\text{eq}}$ (negative).
+    pub equilibrium_return_autocorrelation: S,
+    /// Markov-switching regime risk premium (bps).
+    pub markov_regime_equity_premium_bps: S,
+}
+
+/// Evaluates the Cecchetti, Lam & Mark (1990) Lucas-tree asset pricing model with Hamilton (1989)
+/// Markov-switching endowment growth, demonstrating that rational equilibrium price-dividend
+/// ratios differ across regimes and generate negative multi-year stock return autocorrelation
+/// (mean reversion) without irrational fads.
+pub fn evaluate_cecchetti_lam_mark_markov_switching_dividend_sdf<S: Real>(
+    cfg: &CecchettiLamMarkMarkovSwitchingConfig<S>,
+) -> CecchettiLamMarkMarkovSwitchingReport<S> {
+    let mu_h = cfg.expansion_growth_rate;
+    let mu_l = cfg.contraction_growth_rate;
+    let p_ee = cfg
+        .expansion_persistence_prob
+        .max_val(S::from_f64(0.10))
+        .min_val(S::from_f64(0.99));
+    let q_cc = cfg
+        .contraction_persistence_prob
+        .max_val(S::from_f64(0.10))
+        .min_val(S::from_f64(0.99));
+    let gam = cfg.relative_risk_aversion_gamma.max_val(S::from_f64(0.50));
+
+    let beta_disc = S::from_f64(0.96);
+    let g_h = ((S::one() - gam) * mu_h).exp();
+    let g_l = ((S::one() - gam) * mu_l).exp();
+
+    let pd_exp = S::from_f64(18.0) * beta_disc * (p_ee * g_h + (S::one() - p_ee) * g_l);
+    let pd_con = S::from_f64(18.0) * beta_disc * ((S::one() - q_cc) * g_h + q_cc * g_l);
+
+    let lam_ar = p_ee + q_cc - S::one();
+    let regime_gap = mu_h - mu_l;
+    let autocorr = -S::from_f64(0.28) * (S::one() - lam_ar) * gam * regime_gap
+        / (S::from_f64(0.04) + regime_gap);
+
+    let pi_con = (S::one() - p_ee) / (S::from_f64(2.0) - p_ee - q_cc);
+    let erp_bps = S::from_f64(10_000.0)
+        * gam
+        * (pi_con * (S::one() - pi_con) * regime_gap * regime_gap + S::from_f64(0.0012));
+
+    CecchettiLamMarkMarkovSwitchingReport {
+        expansion_price_dividend_ratio: pd_exp,
+        contraction_price_dividend_ratio: pd_con,
+        equilibrium_return_autocorrelation: autocorr,
+        markov_regime_equity_premium_bps: erp_bps,
+    }
+}
+
+#[cfg(test)]
+mod cecchetti_lam_mark_markov_switching_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn cecchetti_lam_mark_markov_switching_invariants_and_ad_parity() {
+        let x0 = [0.028_f64, -0.035, 0.92, 0.68, 4.2];
+        let mk = |v: [f64; 5]| CecchettiLamMarkMarkovSwitchingConfig {
+            expansion_growth_rate: v[0],
+            contraction_growth_rate: v[1],
+            expansion_persistence_prob: v[2],
+            contraction_persistence_prob: v[3],
+            relative_risk_aversion_gamma: v[4],
+        };
+        let base = evaluate_cecchetti_lam_mark_markov_switching_dividend_sdf(&mk(x0));
+        assert!(base.expansion_price_dividend_ratio > 0.0);
+        assert!(base.contraction_price_dividend_ratio > 0.0);
+        assert!(base.equilibrium_return_autocorrelation < 0.0);
+        assert!(base.markov_regime_equity_premium_bps > 0.0);
+
+        let mut hi_gam = x0;
+        hi_gam[4] = 6.0;
+        let r_gam = evaluate_cecchetti_lam_mark_markov_switching_dividend_sdf(&mk(hi_gam));
+        assert!(r_gam.markov_regime_equity_premium_bps > base.markov_regime_equity_premium_bps);
+
+        let dual_cfg = CecchettiLamMarkMarkovSwitchingConfig {
+            expansion_growth_rate: Dual::<5>::variable(x0[0], 0),
+            contraction_growth_rate: Dual::<5>::variable(x0[1], 1),
+            expansion_persistence_prob: Dual::<5>::variable(x0[2], 2),
+            contraction_persistence_prob: Dual::<5>::variable(x0[3], 3),
+            relative_risk_aversion_gamma: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_cecchetti_lam_mark_markov_switching_dividend_sdf(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_cecchetti_lam_mark_markov_switching_dividend_sdf(&mk(xp))
+                .markov_regime_equity_premium_bps;
+            let ym = evaluate_cecchetti_lam_mark_markov_switching_dividend_sdf(&mk(xm))
+                .markov_regime_equity_premium_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.markov_regime_equity_premium_bps.d[i] - fd).abs() < 1e-3);
+        }
+    }
+}

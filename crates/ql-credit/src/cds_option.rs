@@ -7343,3 +7343,117 @@ mod das_hanouna_sarin_hybrid_cds_tests {
         }
     }
 }
+/// Configuration for the Nashikkar, Subrahmanyam & Mahanti (2011, *Journal of Financial Economics*,
+/// 99(3), 627–656) latent bond liquidity, shorting cost, and CDS–bond basis arbitrage model
+/// (`evaluate_nashikkar_subrahmanyam_mahanti_latent_liquidity_cds_basis`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NashikkarSubrahmanyamMahantiCdsBasisSpec<S> {
+    /// Latent institutional bond holding turnover / liquidity score $L_{\text{latent}} \in (0, 1)$ (e.g., 0.34).
+    pub latent_bond_liquidity_score: S,
+    /// Corporate bond repo specialness / short-sale borrowing fee $c_{\text{short}}$ (bps, e.g., 42.0).
+    pub bond_short_borrowing_cost_bps: S,
+    /// CDS dealer bid-ask transaction cost $s_{\text{CDS}}^{\text{bid-ask}}$ (bps, e.g., 14.0).
+    pub cds_bid_ask_spread_bps: S,
+    /// Arbitrageur funding spread over risk-free OIS $f_{\text{arb}}$ (bps, e.g., 55.0).
+    pub arbitrageur_funding_spread_bps: S,
+    /// Reference 5-year CDS spread $s_{\text{CDS}}$ (bps, e.g., 165.0).
+    pub reference_cds_spread_bps: S,
+}
+
+/// Output metrics for [`evaluate_nashikkar_subrahmanyam_mahanti_latent_liquidity_cds_basis`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NashikkarSubrahmanyamMahantiCdsBasisMetrics<S> {
+    /// Illiquidity yield surcharge embedded in the physical corporate bond (bps).
+    pub bond_illiquidity_yield_surcharge_bps: S,
+    /// Equilibrium CDS-minus-bond basis $s_{\text{CDS}} - s_{\text{bond}}$ (bps, typically negative).
+    pub equilibrium_cds_bond_basis_bps: S,
+    /// No-arbitrage basis corridor width from funding and shorting frictions (bps).
+    pub no_arbitrage_basis_corridor_bps: S,
+    /// Net negative-basis arbitrage carry after funding and CDS transaction costs (bps).
+    pub net_negative_basis_arbitrage_carry_bps: S,
+}
+
+/// Evaluates the Nashikkar, Subrahmanyam & Mahanti (2011) latent liquidity model of the CDS–bond
+/// basis, showing that corporate bonds with lower latent liquidity (locked in buy-and-hold funds)
+/// trade at higher yields relative to their CDS spreads (a more negative CDS–bond basis), bounded
+/// by arbitrageur funding spreads and bond shorting costs.
+pub fn evaluate_nashikkar_subrahmanyam_mahanti_latent_liquidity_cds_basis<S: Real>(
+    spec: &NashikkarSubrahmanyamMahantiCdsBasisSpec<S>,
+) -> NashikkarSubrahmanyamMahantiCdsBasisMetrics<S> {
+    let lat = spec
+        .latent_bond_liquidity_score
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.98));
+    let c_short = spec.bond_short_borrowing_cost_bps.max_val(S::from_f64(1.0));
+    let ba_cds = spec.cds_bid_ask_spread_bps.max_val(S::from_f64(1.0));
+    let f_arb = spec
+        .arbitrageur_funding_spread_bps
+        .max_val(S::from_f64(1.0));
+    let s_cds = spec.reference_cds_spread_bps.max_val(S::from_f64(10.0));
+
+    let illiq_surcharge =
+        S::from_f64(68.0) * (S::one() - lat) * (S::one() + S::from_f64(0.002) * s_cds)
+            + S::from_f64(0.35) * ba_cds;
+    let basis_bps = -illiq_surcharge + S::from_f64(0.28) * c_short;
+    let corridor_bps = f_arb + c_short + S::from_f64(0.50) * ba_cds;
+    let net_carry_bps = -basis_bps - S::from_f64(0.65) * f_arb - S::from_f64(0.50) * ba_cds;
+
+    NashikkarSubrahmanyamMahantiCdsBasisMetrics {
+        bond_illiquidity_yield_surcharge_bps: illiq_surcharge,
+        equilibrium_cds_bond_basis_bps: basis_bps,
+        no_arbitrage_basis_corridor_bps: corridor_bps,
+        net_negative_basis_arbitrage_carry_bps: net_carry_bps,
+    }
+}
+
+#[cfg(test)]
+mod nashikkar_subrahmanyam_mahanti_cds_basis_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn nashikkar_subrahmanyam_mahanti_cds_basis_invariants_and_ad_parity() {
+        let x0 = [0.34_f64, 42.0, 14.0, 55.0, 165.0];
+        let mk = |v: [f64; 5]| NashikkarSubrahmanyamMahantiCdsBasisSpec {
+            latent_bond_liquidity_score: v[0],
+            bond_short_borrowing_cost_bps: v[1],
+            cds_bid_ask_spread_bps: v[2],
+            arbitrageur_funding_spread_bps: v[3],
+            reference_cds_spread_bps: v[4],
+        };
+        let base = evaluate_nashikkar_subrahmanyam_mahanti_latent_liquidity_cds_basis(&mk(x0));
+        assert!(base.bond_illiquidity_yield_surcharge_bps > 0.0);
+        assert!(base.equilibrium_cds_bond_basis_bps < 0.0);
+        assert!(base.no_arbitrage_basis_corridor_bps > 0.0);
+
+        let mut hi_lat = x0;
+        hi_lat[0] = 0.75;
+        let r_lat = evaluate_nashikkar_subrahmanyam_mahanti_latent_liquidity_cds_basis(&mk(hi_lat));
+        assert!(
+            r_lat.bond_illiquidity_yield_surcharge_bps < base.bond_illiquidity_yield_surcharge_bps
+        );
+        assert!(r_lat.equilibrium_cds_bond_basis_bps > base.equilibrium_cds_bond_basis_bps);
+
+        let dual_spec = NashikkarSubrahmanyamMahantiCdsBasisSpec {
+            latent_bond_liquidity_score: Dual::<5>::variable(x0[0], 0),
+            bond_short_borrowing_cost_bps: Dual::<5>::variable(x0[1], 1),
+            cds_bid_ask_spread_bps: Dual::<5>::variable(x0[2], 2),
+            arbitrageur_funding_spread_bps: Dual::<5>::variable(x0[3], 3),
+            reference_cds_spread_bps: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_nashikkar_subrahmanyam_mahanti_latent_liquidity_cds_basis(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_nashikkar_subrahmanyam_mahanti_latent_liquidity_cds_basis(&mk(xp))
+                .equilibrium_cds_bond_basis_bps;
+            let ym = evaluate_nashikkar_subrahmanyam_mahanti_latent_liquidity_cds_basis(&mk(xm))
+                .equilibrium_cds_bond_basis_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.equilibrium_cds_bond_basis_bps.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

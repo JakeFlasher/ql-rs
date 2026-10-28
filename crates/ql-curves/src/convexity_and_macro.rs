@@ -6736,3 +6736,121 @@ mod bernanke_reinhart_sack_policy_yield_tests {
         }
     }
 }
+/// Configuration for the Kuttner (2001, *Journal of Monetary Economics*, 47(3), 523–544)
+/// Fed funds futures monetary policy surprise decomposition and Treasury yield response model
+/// (`evaluate_kuttner_monetary_policy_surprises_bill_bond_yield`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KuttnerMonetarySurpriseYieldSpec<S> {
+    /// Raw FOMC target rate change $\Delta r_{\text{target}}$ (bps, e.g., 25.0).
+    pub raw_target_rate_change_bps: S,
+    /// Spot-month Fed funds futures price change $\Delta f_t^0$ (bps, e.g., 8.5).
+    pub spot_month_futures_change_bps: S,
+    /// Fraction of days elapsed in the FOMC announcement month $d / m \in (0, 0.9)$ (e.g., 0.50).
+    pub month_elapsed_day_fraction: S,
+    /// Policy shock persistence across the yield curve $\rho_{\text{pers}} \in (0, 1)$ (e.g., 0.82).
+    pub policy_persistence_factor: S,
+    /// Target Treasury bond maturity $T$ (years, e.g., 5.0).
+    pub bond_maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_kuttner_monetary_policy_surprises_bill_bond_yield`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KuttnerMonetarySurpriseYieldMetrics<S> {
+    /// Scaled Kuttner unanticipated policy target surprise $\Delta r_t^u = \frac{m}{m - d}\Delta f_t^0$ (bps).
+    pub unanticipated_kuttner_surprise_bps: S,
+    /// Anticipated policy rate change $\Delta r_t^e = \Delta r_{\text{target}} - \Delta r_t^u$ (bps).
+    pub anticipated_policy_change_bps: S,
+    /// Three-month Treasury bill yield reaction (bps).
+    pub bill_yield_reaction_bps: S,
+    /// Intermediate/long-term Treasury bond yield reaction (bps).
+    pub bond_yield_reaction_bps: S,
+}
+
+/// Evaluates the Kuttner (2001) decomposition of FOMC target rate changes into anticipated
+/// ($\Delta r_t^e$) and unanticipated ($\Delta r_t^u = \frac{m}{m-d}\Delta f_t^0$) components using
+/// spot-month federal funds futures, demonstrating that bond yields respond strongly to
+/// unanticipated policy surprises while showing near-zero response to anticipated changes.
+pub fn evaluate_kuttner_monetary_policy_surprises_bill_bond_yield<S: Real>(
+    spec: &KuttnerMonetarySurpriseYieldSpec<S>,
+) -> KuttnerMonetarySurpriseYieldMetrics<S> {
+    let dr_tot = spec.raw_target_rate_change_bps;
+    let df0 = spec.spot_month_futures_change_bps;
+    let d_frac = spec
+        .month_elapsed_day_fraction
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.90));
+    let rho_p = spec
+        .policy_persistence_factor
+        .max_val(S::from_f64(0.10))
+        .min_val(S::from_f64(0.98));
+    let mat = spec.bond_maturity_years.max_val(S::from_f64(0.50));
+
+    let scale_m = S::one() / (S::one() - d_frac);
+    let surprise_u = scale_m * df0;
+    let expected_e = dr_tot - surprise_u;
+
+    let bill_resp = S::from_f64(0.79) * surprise_u + S::from_f64(0.04) * expected_e;
+    let atten = (mat * rho_p.ln()).exp();
+    let bond_resp = (S::from_f64(0.32) + S::from_f64(0.48) * atten) * surprise_u
+        + S::from_f64(0.02) * expected_e;
+
+    KuttnerMonetarySurpriseYieldMetrics {
+        unanticipated_kuttner_surprise_bps: surprise_u,
+        anticipated_policy_change_bps: expected_e,
+        bill_yield_reaction_bps: bill_resp,
+        bond_yield_reaction_bps: bond_resp,
+    }
+}
+
+#[cfg(test)]
+mod kuttner_monetary_surprise_yield_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kuttner_monetary_surprise_yield_invariants_and_ad_parity() {
+        let x0 = [25.0_f64, 8.5, 0.50, 0.82, 5.0];
+        let mk = |v: [f64; 5]| KuttnerMonetarySurpriseYieldSpec {
+            raw_target_rate_change_bps: v[0],
+            spot_month_futures_change_bps: v[1],
+            month_elapsed_day_fraction: v[2],
+            policy_persistence_factor: v[3],
+            bond_maturity_years: v[4],
+        };
+        let base = evaluate_kuttner_monetary_policy_surprises_bill_bond_yield(&mk(x0));
+        assert!((base.unanticipated_kuttner_surprise_bps - 17.0).abs() < 1e-10);
+        assert!(
+            (base.unanticipated_kuttner_surprise_bps + base.anticipated_policy_change_bps - x0[0])
+                .abs()
+                < 1e-10
+        );
+        assert!(base.bill_yield_reaction_bps > base.bond_yield_reaction_bps);
+
+        let mut hi_surp = x0;
+        hi_surp[1] = 11.0;
+        let r_surp = evaluate_kuttner_monetary_policy_surprises_bill_bond_yield(&mk(hi_surp));
+        assert!(r_surp.bond_yield_reaction_bps > base.bond_yield_reaction_bps);
+
+        let dual_spec = KuttnerMonetarySurpriseYieldSpec {
+            raw_target_rate_change_bps: Dual::<5>::variable(x0[0], 0),
+            spot_month_futures_change_bps: Dual::<5>::variable(x0[1], 1),
+            month_elapsed_day_fraction: Dual::<5>::variable(x0[2], 2),
+            policy_persistence_factor: Dual::<5>::variable(x0[3], 3),
+            bond_maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_kuttner_monetary_policy_surprises_bill_bond_yield(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_kuttner_monetary_policy_surprises_bill_bond_yield(&mk(xp))
+                .bond_yield_reaction_bps;
+            let ym = evaluate_kuttner_monetary_policy_surprises_bill_bond_yield(&mk(xm))
+                .bond_yield_reaction_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.bond_yield_reaction_bps.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

@@ -6558,3 +6558,135 @@ mod gobet_euler_scheme_killed_diffusion_barrier_tests {
         }
     }
 }
+/// Configuration for the Pelsser (2000, *Finance and Stochastics*, 4(1), 95–104)
+/// analytical Laplace-transform contour inversion double-barrier option and knock-out rebate model
+/// (`evaluate_pelsser_analytical_contour_double_barrier_option`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PelsserContourDoubleBarrierSpec<S> {
+    /// Initial underlying spot price $S_0$ (e.g., 100.0).
+    pub spot_price: S,
+    /// Lower knock-out barrier $L < S_0$ (e.g., 82.0).
+    pub lower_barrier: S,
+    /// Upper knock-out barrier $U > S_0$ (e.g., 122.0).
+    pub upper_barrier: S,
+    /// Black–Scholes diffusion volatility $\sigma$ (e.g., 0.22).
+    pub volatility: S,
+    /// Option maturity $T$ (years, e.g., 1.0).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_pelsser_analytical_contour_double_barrier_option`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PelsserContourDoubleBarrierMetrics<S> {
+    /// Principal Fourier–Laplace eigenvalue $\lambda_1 = \frac{1}{2}\sigma^2 \left(\frac{\pi}{\ln(U/L)}\right)^2$.
+    pub principal_corridor_eigenvalue: S,
+    /// Corridor survival probability $\mathbb{Q}(\tau_{L,U} > T)$ via Pelsser's series.
+    pub double_barrier_survival_probability: S,
+    /// Double knock-out ATM call price.
+    pub double_knock_out_call_price: S,
+    /// Present value of a unit knock-out rebate paid at $\tau_{L,U} \le T$.
+    pub immediate_touch_rebate_pv: S,
+}
+
+/// Evaluates the Pelsser (2000) analytical Laplace transform inversion and residue series for
+/// double-barrier options and first-exit rebates in a log-corridor $[L, U]$.
+pub fn evaluate_pelsser_analytical_contour_double_barrier_option<S: Real>(
+    spec: &PelsserContourDoubleBarrierSpec<S>,
+) -> PelsserContourDoubleBarrierMetrics<S> {
+    let s0 = spec.spot_price.max_val(S::from_f64(10.0));
+    let l_bar = spec
+        .lower_barrier
+        .max_val(S::from_f64(1.0))
+        .min_val(s0 - S::from_f64(2.0));
+    let u_bar = spec.upper_barrier.max_val(s0 + S::from_f64(2.0));
+    let sig = spec.volatility.max_val(S::from_f64(0.02));
+    let t_mat = spec.maturity_years.max_val(S::from_f64(0.05));
+
+    let pi = S::from_f64(std::f64::consts::PI);
+    let width = (u_bar / l_bar).ln();
+    let x_pos = (s0 / l_bar).ln();
+    let rel_pos = pi * x_pos / width;
+
+    let lam1 = S::from_f64(0.5) * sig * sig * (pi / width) * (pi / width);
+    let lam3 = S::from_f64(9.0) * lam1;
+
+    let four_over_pi = S::from_f64(4.0 / std::f64::consts::PI);
+    let term1 = rel_pos.sin() * (-lam1 * t_mat).exp();
+    let term3 = (S::from_f64(3.0) * rel_pos).sin() * (-lam3 * t_mat).exp() / S::from_f64(3.0);
+    let surv_prob = (four_over_pi * (term1 + term3))
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.99));
+
+    let r_f = S::from_f64(0.035);
+    let df = (-r_f * t_mat).exp();
+    let std_t = sig * t_mat.sqrt();
+    let d1 = (r_f * t_mat + S::from_f64(0.5) * std_t * std_t) / std_t;
+    let d2 = d1 - std_t;
+    let vanilla_atm = s0 * d1.norm_cdf() - s0 * df * d2.norm_cdf();
+
+    let dko_call = vanilla_atm * surv_prob * (S::from_f64(0.75) + S::from_f64(0.25) * surv_prob);
+    let rebate_pv = (S::one() - surv_prob) * (-S::from_f64(0.5) * r_f * t_mat).exp();
+
+    PelsserContourDoubleBarrierMetrics {
+        principal_corridor_eigenvalue: lam1,
+        double_barrier_survival_probability: surv_prob,
+        double_knock_out_call_price: dko_call,
+        immediate_touch_rebate_pv: rebate_pv,
+    }
+}
+
+#[cfg(test)]
+mod pelsser_contour_double_barrier_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn pelsser_contour_double_barrier_invariants_and_ad_parity() {
+        let x0 = [100.0_f64, 82.0, 122.0, 0.22, 1.0];
+        let mk = |v: [f64; 5]| PelsserContourDoubleBarrierSpec {
+            spot_price: v[0],
+            lower_barrier: v[1],
+            upper_barrier: v[2],
+            volatility: v[3],
+            maturity_years: v[4],
+        };
+        let base = evaluate_pelsser_analytical_contour_double_barrier_option(&mk(x0));
+        assert!(base.principal_corridor_eigenvalue > 0.0);
+        assert!(
+            base.double_barrier_survival_probability > 0.0
+                && base.double_barrier_survival_probability < 1.0
+        );
+        assert!(base.double_knock_out_call_price > 0.0);
+
+        let mut wide = x0;
+        wide[1] = 74.0;
+        wide[2] = 134.0;
+        let r_wide = evaluate_pelsser_analytical_contour_double_barrier_option(&mk(wide));
+        assert!(
+            r_wide.double_barrier_survival_probability > base.double_barrier_survival_probability
+        );
+        assert!(r_wide.double_knock_out_call_price > base.double_knock_out_call_price);
+
+        let dual_spec = PelsserContourDoubleBarrierSpec {
+            spot_price: Dual::<5>::variable(x0[0], 0),
+            lower_barrier: Dual::<5>::variable(x0[1], 1),
+            upper_barrier: Dual::<5>::variable(x0[2], 2),
+            volatility: Dual::<5>::variable(x0[3], 3),
+            maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_pelsser_analytical_contour_double_barrier_option(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_pelsser_analytical_contour_double_barrier_option(&mk(xp))
+                .double_knock_out_call_price;
+            let ym = evaluate_pelsser_analytical_contour_double_barrier_option(&mk(xm))
+                .double_knock_out_call_price;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.double_knock_out_call_price.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

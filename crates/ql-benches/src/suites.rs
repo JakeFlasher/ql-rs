@@ -3575,6 +3575,7 @@ pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
         benchmark_poole_whitesell_corridor_reserve_demand_green_shoven_interest_rate_lock_in_mortgage_duration_chapovsky_rennie_tavares_stochastic_intensity_cdo_ren_madan_qian_calibrated_local_stochastic_vol_sorensen_bollier_swap_default_replacement_cva_heinkel_howe_hughes_commodity_convenience_yield_jeanne_rose_noise_trader_exchange_rate_regime_ballotta_haberman_floating_ratchet_annuity_cliquet_heaton_lucas_background_income_risk_portfolio_choice_seppi_upstairs_block_market_equilibrium_price_impact_gobbi_mancini_semimartingale_jump_truncation_covariation_campbell_mankiw_rule_of_thumb_consumption_sdf(scale),
         benchmark_bernanke_reinhart_sack_monetary_policy_alternatives_yield_choi_getmansky_tookes_convertible_arbitrage_liquidity_das_hanouna_sarin_accounting_transparency_cds_spread_howison_rafailidis_rasmussen_volatility_derivatives_pde_li_mercurio_jumping_with_default_wrong_way_cva_caldana_fusai_characteristic_function_spread_option_froot_ramadorai_institutional_cross_border_fx_flow_gobet_euler_scheme_killed_diffusion_barrier_campbell_polk_vuolteenaho_growth_or_glamour_beta_barclay_warner_stealth_trading_medium_lot_concentration_barndorff_nielsen_shephard_winkel_levy_multipower_variation_abel_catching_up_with_the_joneses_habit_sdf(scale),
         benchmark_carpenter_demiralp_liquidity_effect_reserve_balances_titman_torous_commercial_mortgage_contingent_claims_finger_one_factor_creditmetrics_cdo_granularity_antonov_konikov_spector_free_boundary_sabr_smile_jarrow_yu_primary_secondary_contagion_counterparty_cva_kolb_is_normal_backwardation_normal_commodity_futures_mancini_griffoli_ranaldo_excess_liquidity_fx_swap_cip_haastrecht_lord_pelsser_schrager_stochastic_rate_vol_cliquet_viceira_labor_income_retirement_portfolio_choice_saar_institutional_order_flow_search_price_impact_mykland_zhang_econometrics_of_high_frequency_data_anova_gali_keeping_up_with_the_joneses_consumption_externalities_sdf(scale),
+        benchmark_kuttner_monetary_policy_surprises_bill_bond_yield_bliss_ronn_callable_treasury_implied_volatility_spread_nashikkar_subrahmanyam_mahanti_latent_liquidity_cds_basis_swishchuk_markov_modulated_stochastic_vol_variance_swap_biffis_blake_pitotti_sun_collateralized_longevity_swap_cva_alexander_cointegration_tracking_commodity_spread_mark_exchange_rate_fundamentals_long_horizon_predictability_pelsser_analytical_contour_double_barrier_option_kalkbrener_axiomatic_capital_allocation_coherent_risk_chan_lakonishok_institutional_trade_package_price_impact_kristensen_nonparametric_filtered_spot_volatility_cecchetti_lam_mark_markov_switching_dividend_sdf(scale),
     ]
 }
 
@@ -27233,6 +27234,194 @@ pub fn benchmark_carpenter_demiralp_liquidity_effect_reserve_balances_titman_tor
     run_comparison(
         "139_carpenter_demiralp_liquidity_effect_reserve_balances_titman_torous_commercial_mortgage_contingent_claims_finger_one_factor_creditmetrics_cdo_granularity_antonov_konikov_spector_free_boundary_sabr_smile_jarrow_yu_primary_secondary_contagion_counterparty_cva_kolb_is_normal_backwardation_normal_commodity_futures_mancini_griffoli_ranaldo_excess_liquidity_fx_swap_cip_haastrecht_lord_pelsser_schrager_stochastic_rate_vol_cliquet_viceira_labor_income_retirement_portfolio_choice_saar_institutional_order_flow_search_price_impact_mykland_zhang_econometrics_of_high_frequency_data_anova_gali_keeping_up_with_the_joneses_consumption_externalities_sdf",
         "Carpenter-Demiralp-Liquidity-Reserves / Titman-Torous-CMBS-Default / Finger-CreditMetrics-Granularity / AKS-Free-Boundary-SABR / Jarrow-Yu-Contagion-CVA / Kolb-Backwardation-Regime / MGR-FX-Swap-CIP-Liquidity / HLPS-SZHW-Ratchet-Cliquet / Viceira-Labor-Retirement-Portfolio / Saar-Block-Impact-Asymmetry / Mykland-Zhang-HFD-ANOVA / Gali-Keeping-Up-Joneses-SDF AD",
+        cfg,
+        1e-5,
+        baseline,
+        sota,
+    )
+}
+
+/// Suite 140 workload evaluating all 12 domain models over generic `T: Real`.
+#[inline]
+pub fn suite140_workloads<T: Real>(x: [T; 4]) -> T {
+    let x0 = x[0];
+    let x1 = x[1];
+    let x2 = x[2];
+    let x3 = x[3];
+
+    let kut = ql_curves::evaluate_kuttner_monetary_policy_surprises_bill_bond_yield(
+        &ql_curves::KuttnerMonetarySurpriseYieldSpec {
+            raw_target_rate_change_bps: T::from_f64(25.0) + T::from_f64(1.0) * x0,
+            spot_month_futures_change_bps: T::from_f64(8.5) + T::from_f64(0.5) * x1,
+            month_elapsed_day_fraction: T::from_f64(0.50) + T::from_f64(0.02) * x2,
+            policy_persistence_factor: T::from_f64(0.82) + T::from_f64(0.02) * x3,
+            bond_maturity_years: T::from_f64(5.0),
+        },
+    );
+
+    let br = ql_fixed_income::evaluate_bliss_ronn_callable_treasury_implied_volatility_spread(
+        &ql_fixed_income::BlissRonnCallableTreasurySpec {
+            forward_tail_par_yield: T::from_f64(0.052) + T::from_f64(0.002) * x0,
+            callable_bond_coupon_rate: T::from_f64(0.060) + T::from_f64(0.002) * x1,
+            time_to_first_call_years: T::from_f64(3.5) + T::from_f64(0.1) * x2,
+            forward_yield_volatility: T::from_f64(0.16) + T::from_f64(0.01) * x3,
+            tail_annuity_duration: T::from_f64(4.35),
+        },
+    );
+
+    let nsm = ql_credit::evaluate_nashikkar_subrahmanyam_mahanti_latent_liquidity_cds_basis(
+        &ql_credit::NashikkarSubrahmanyamMahantiCdsBasisSpec {
+            latent_bond_liquidity_score: T::from_f64(0.34) + T::from_f64(0.02) * x0,
+            bond_short_borrowing_cost_bps: T::from_f64(42.0) + T::from_f64(2.0) * x1,
+            cds_bid_ask_spread_bps: T::from_f64(14.0) + T::from_f64(0.8) * x2,
+            arbitrageur_funding_spread_bps: T::from_f64(55.0) + T::from_f64(2.5) * x3,
+            reference_cds_spread_bps: T::from_f64(165.0),
+        },
+    );
+
+    let swi = ql_vol::evaluate_swishchuk_markov_modulated_stochastic_vol_variance_swap(
+        &ql_vol::SwishchukMarkovModulatedVarswapSpec {
+            initial_instantaneous_variance: T::from_f64(0.042) + T::from_f64(0.002) * x0,
+            calm_regime_long_run_variance: T::from_f64(0.032) + T::from_f64(0.002) * x1,
+            stressed_regime_long_run_variance: T::from_f64(0.095) + T::from_f64(0.004) * x2,
+            calm_to_stressed_transition_rate: T::from_f64(0.85) + T::from_f64(0.04) * x3,
+            variance_mean_reversion_speed: T::from_f64(2.40),
+            vol_of_variance: T::from_f64(0.38),
+        },
+    );
+
+    let bbps = ql_xva::evaluate_biffis_blake_pitotti_sun_collateralized_longevity_swap_cva(
+        &ql_xva::BiffisBlakePitottiSunLongevitySwapCvaSpec {
+            uncollateralized_longevity_epe_pct: T::from_f64(4.2) + T::from_f64(0.2) * x0,
+            csa_collateral_threshold_pct: T::from_f64(1.5) + T::from_f64(0.1) * x1,
+            longevity_improvement_volatility: T::from_f64(0.14) + T::from_f64(0.01) * x2,
+            counterparty_hazard_rate: T::from_f64(0.022) + T::from_f64(0.001) * x3,
+            longevity_credit_wwr_correlation: T::from_f64(0.35),
+        },
+    );
+
+    let alex = ql_commodities::evaluate_alexander_cointegration_tracking_commodity_spread(
+        &ql_commodities::AlexanderCointegrationSpreadSpec {
+            log_price_commodity_one: T::from_f64(4.35) + T::from_f64(0.02) * x0,
+            log_price_commodity_two: T::from_f64(4.18) + T::from_f64(0.02) * x1,
+            long_run_cointegrating_beta: T::from_f64(1.04) + T::from_f64(0.01) * x2,
+            short_run_correlation_beta: T::from_f64(0.82) + T::from_f64(0.01) * x3,
+            error_correction_speed_alpha: T::from_f64(0.36),
+        },
+    );
+
+    let mark = ql_fx::evaluate_mark_exchange_rate_fundamentals_long_horizon_predictability(
+        &ql_fx::MarkLongHorizonFxPredictabilitySpec {
+            log_monetary_fundamental: T::from_f64(0.14) + T::from_f64(0.01) * x0,
+            log_spot_exchange_rate: T::from_f64(0.05) + T::from_f64(0.005) * x1,
+            quarterly_mean_reversion_speed: T::from_f64(0.075) + T::from_f64(0.004) * x2,
+            forecast_horizon_quarters: T::from_f64(16.0) + T::from_f64(0.5) * x3,
+            quarterly_exchange_rate_volatility: T::from_f64(0.048),
+        },
+    );
+
+    let pel = ql_exotics::evaluate_pelsser_analytical_contour_double_barrier_option(
+        &ql_exotics::PelsserContourDoubleBarrierSpec {
+            spot_price: T::from_f64(100.0) + T::from_f64(1.5) * x0,
+            lower_barrier: T::from_f64(82.0) + T::from_f64(0.8) * x1,
+            upper_barrier: T::from_f64(122.0) + T::from_f64(1.0) * x2,
+            volatility: T::from_f64(0.22) + T::from_f64(0.01) * x3,
+            maturity_years: T::from_f64(1.0),
+        },
+    );
+
+    let kalk = ql_portfolio::evaluate_kalkbrener_axiomatic_capital_allocation_coherent_risk(
+        &ql_portfolio::KalkbrenerAxiomaticAllocationConfig {
+            subportfolio_loss_volatility: T::from_f64(18.0) + T::from_f64(0.8) * x0,
+            total_portfolio_loss_volatility: T::from_f64(95.0) + T::from_f64(2.0) * x1,
+            tail_loss_correlation: T::from_f64(0.64) + T::from_f64(0.02) * x2,
+            tail_probability_complement: T::from_f64(0.025) + T::from_f64(0.001) * x3,
+            tail_kurtosis_multiplier: T::from_f64(1.28),
+        },
+    );
+
+    let cl = ql_portfolio::evaluate_chan_lakonishok_institutional_trade_package_price_impact(
+        &ql_portfolio::ChanLakonishokTradePackageConfig {
+            package_to_daily_volume_ratio: T::from_f64(0.35) + T::from_f64(0.02) * x0,
+            package_duration_days: T::from_f64(4.0) + T::from_f64(0.2) * x1,
+            manager_urgency_turnover_score: T::from_f64(0.68) + T::from_f64(0.03) * x2,
+            market_cap_liquidity_depth: T::from_f64(1.25) + T::from_f64(0.05) * x3,
+        },
+    );
+
+    let kris = ql_dml::evaluate_kristensen_nonparametric_filtered_spot_volatility(
+        &ql_dml::KristensenFilteredSpotVolatilityConfig {
+            local_squared_return_intensity: T::from_f64(0.038) + T::from_f64(0.002) * x0,
+            spot_variance_curvature: T::from_f64(0.14) + T::from_f64(0.01) * x1,
+            spot_variance_diffusion_vol: T::from_f64(0.35) + T::from_f64(0.02) * x2,
+            high_frequency_sample_size: T::from_f64(390.0) + T::from_f64(15.0) * x3,
+            kernel_roughness_l2_norm: T::from_f64(0.2821),
+        },
+    );
+
+    let clm = ql_models::evaluate_cecchetti_lam_mark_markov_switching_dividend_sdf(
+        &ql_models::CecchettiLamMarkMarkovSwitchingConfig {
+            expansion_growth_rate: T::from_f64(0.028) + T::from_f64(0.002) * x0,
+            contraction_growth_rate: T::from_f64(-0.035) - T::from_f64(0.002) * x1,
+            expansion_persistence_prob: T::from_f64(0.92) + T::from_f64(0.01) * x2,
+            contraction_persistence_prob: T::from_f64(0.68) + T::from_f64(0.02) * x3,
+            relative_risk_aversion_gamma: T::from_f64(4.2),
+        },
+    );
+
+    T::from_f64(0.45) * kut.bond_yield_reaction_bps
+        + T::from_f64(0.90) * br.embedded_call_option_value
+        + T::from_f64(0.15) * nsm.net_negative_basis_arbitrage_carry_bps
+        + T::from_f64(25.0) * swi.fair_volatility_swap_strike
+        + T::from_f64(0.35) * bbps.total_collateral_and_cva_cost_bps
+        + T::from_f64(8.00) * alex.optimal_ecm_hedge_ratio
+        + T::from_f64(30.0) * mark.expected_cumulative_fx_return
+        + T::from_f64(0.60) * pel.double_knock_out_call_price
+        + T::from_f64(0.20) * kalk.kalkbrener_allocated_capital
+        + T::from_f64(0.25) * cl.permanent_package_impact_bps
+        + T::from_f64(20.0) * kris.filtered_spot_volatility
+        + T::from_f64(0.05) * clm.markov_regime_equity_premium_bps
+}
+
+/// Benchmark runner for Suite 140.
+pub fn benchmark_kuttner_monetary_policy_surprises_bill_bond_yield_bliss_ronn_callable_treasury_implied_volatility_spread_nashikkar_subrahmanyam_mahanti_latent_liquidity_cds_basis_swishchuk_markov_modulated_stochastic_vol_variance_swap_biffis_blake_pitotti_sun_collateralized_longevity_swap_cva_alexander_cointegration_tracking_commodity_spread_mark_exchange_rate_fundamentals_long_horizon_predictability_pelsser_analytical_contour_double_barrier_option_kalkbrener_axiomatic_capital_allocation_coherent_risk_chan_lakonishok_institutional_trade_package_price_impact_kristensen_nonparametric_filtered_spot_volatility_cecchetti_lam_mark_markov_switching_dividend_sdf(
+    scale: usize,
+) -> ComparisonRow {
+    let cfg = config(scale);
+    let x0 = [0.5_f64, 0.4_f64, 0.3_f64, 0.6_f64];
+    let h = 1e-5_f64;
+
+    let baseline = move || {
+        let mut z = suite140_workloads(std::hint::black_box(x0));
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            z += (suite140_workloads(std::hint::black_box(xp))
+                - suite140_workloads(std::hint::black_box(xm)))
+                / (2.0 * h);
+        }
+        for _ in 0..20 {
+            std::hint::black_box(suite140_workloads(std::hint::black_box(x0)));
+        }
+        z
+    };
+
+    let sota = move || {
+        let xd: [Dual<4>; 4] = [
+            Dual::variable(x0[0], 0),
+            Dual::variable(x0[1], 1),
+            Dual::variable(x0[2], 2),
+            Dual::variable(x0[3], 3),
+        ];
+        let out = suite140_workloads(xd);
+        out.val + out.d.iter().sum::<f64>()
+    };
+
+    run_comparison(
+        "140_kuttner_monetary_policy_surprises_bill_bond_yield_bliss_ronn_callable_treasury_implied_volatility_spread_nashikkar_subrahmanyam_mahanti_latent_liquidity_cds_basis_swishchuk_markov_modulated_stochastic_vol_variance_swap_biffis_blake_pitotti_sun_collateralized_longevity_swap_cva_alexander_cointegration_tracking_commodity_spread_mark_exchange_rate_fundamentals_long_horizon_predictability_pelsser_analytical_contour_double_barrier_option_kalkbrener_axiomatic_capital_allocation_coherent_risk_chan_lakonishok_institutional_trade_package_price_impact_kristensen_nonparametric_filtered_spot_volatility_cecchetti_lam_mark_markov_switching_dividend_sdf",
+        "Kuttner-FOMC-Surprise-Yield / Bliss-Ronn-Callable-Treasury / NSM-Latent-Liquidity-CDS-Basis / Swishchuk-Markov-Modulated-Varswap / BBPS-Collateralized-Longevity-CVA / Alexander-Cointegration-Spread / Mark-Monetary-FX-Predictability / Pelsser-Contour-Double-Barrier / Kalkbrener-Axiomatic-Allocation / Chan-Lakonishok-Trade-Package / Kristensen-Kernel-Spot-Vol / CLM-Markov-Switching-Dividend-SDF AD",
         cfg,
         1e-5,
         baseline,

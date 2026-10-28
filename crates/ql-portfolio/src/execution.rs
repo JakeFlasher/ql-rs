@@ -10665,3 +10665,108 @@ mod saar_block_impact_asymmetry_tests {
         }
     }
 }
+/// Configuration for the Chan & Lakonishok (1995, *Journal of Finance*, 50(4), 1147–1174)
+/// multi-day institutional trade package price impact and principal-weighted implementation
+/// shortfall model (`evaluate_chan_lakonishok_institutional_trade_package_price_impact`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChanLakonishokTradePackageConfig<S> {
+    /// Package size relative to normal daily volume $Q_{\text{pkg}} / ADV$ (e.g., 0.35).
+    pub package_to_daily_volume_ratio: S,
+    /// Number of execution days over which the package is split $N_{\text{days}}$ (e.g., 4.0).
+    pub package_duration_days: S,
+    /// Investment manager urgency / momentum turnover score $\tau_{\text{urg}} > 0$ (e.g., 0.68).
+    pub manager_urgency_turnover_score: S,
+    /// Firm market-cap liquidity depth index $D_{\text{cap}} > 0$ (e.g., 1.25).
+    pub market_cap_liquidity_depth: S,
+}
+
+/// Output report for [`evaluate_chan_lakonishok_institutional_trade_package_price_impact`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChanLakonishokTradePackageReport<S> {
+    /// Total open-to-completion package price run-up (bps).
+    pub open_to_close_package_impact_bps: S,
+    /// Post-package temporary liquidity price reversal (bps).
+    pub post_package_liquidity_reversal_bps: S,
+    /// Permanent information impact retained after package completion (bps).
+    pub permanent_package_impact_bps: S,
+    /// Principal-weighted buy-minus-sell asymmetry wedge (bps).
+    pub buy_minus_sell_package_asymmetry_bps: S,
+}
+
+/// Evaluates the Chan & Lakonishok (1995) multi-day institutional trade package execution model,
+/// Recognizing that a single institutional decision is split into a multi-day "package" of trades
+/// whose true market impact must be measured from pre-package open to post-package completion.
+pub fn evaluate_chan_lakonishok_institutional_trade_package_price_impact<S: Real>(
+    cfg: &ChanLakonishokTradePackageConfig<S>,
+) -> ChanLakonishokTradePackageReport<S> {
+    let q_adv = cfg.package_to_daily_volume_ratio.max_val(S::from_f64(0.01));
+    let n_days = cfg.package_duration_days.max_val(S::from_f64(1.0));
+    let urg = cfg
+        .manager_urgency_turnover_score
+        .max_val(S::from_f64(0.05));
+    let depth = cfg.market_cap_liquidity_depth.max_val(S::from_f64(0.20));
+
+    let tot_imp = S::from_f64(64.0)
+        * q_adv.sqrt()
+        * (S::one() + S::from_f64(0.45) * urg)
+        * (S::one() + S::from_f64(0.12) * n_days.ln())
+        / depth;
+    let rev_share = S::from_f64(0.28) / (S::one() + S::from_f64(0.25) * n_days);
+    let rev_bps = tot_imp * rev_share;
+    let perm_bps = tot_imp - rev_bps;
+    let asym_bps = S::from_f64(0.38) * perm_bps * (S::one() + S::from_f64(0.30) * urg);
+
+    ChanLakonishokTradePackageReport {
+        open_to_close_package_impact_bps: tot_imp,
+        post_package_liquidity_reversal_bps: rev_bps,
+        permanent_package_impact_bps: perm_bps,
+        buy_minus_sell_package_asymmetry_bps: asym_bps,
+    }
+}
+
+#[cfg(test)]
+mod chan_lakonishok_trade_package_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn chan_lakonishok_trade_package_invariants_and_ad_parity() {
+        let x0 = [0.35_f64, 4.0, 0.68, 1.25];
+        let mk = |v: [f64; 4]| ChanLakonishokTradePackageConfig {
+            package_to_daily_volume_ratio: v[0],
+            package_duration_days: v[1],
+            manager_urgency_turnover_score: v[2],
+            market_cap_liquidity_depth: v[3],
+        };
+        let base = evaluate_chan_lakonishok_institutional_trade_package_price_impact(&mk(x0));
+        assert!(base.open_to_close_package_impact_bps > base.permanent_package_impact_bps);
+        assert!(base.post_package_liquidity_reversal_bps > 0.0);
+        assert!(base.buy_minus_sell_package_asymmetry_bps > 0.0);
+
+        let mut hi_urg = x0;
+        hi_urg[2] = 1.15;
+        let r_urg = evaluate_chan_lakonishok_institutional_trade_package_price_impact(&mk(hi_urg));
+        assert!(r_urg.open_to_close_package_impact_bps > base.open_to_close_package_impact_bps);
+
+        let dual_cfg = ChanLakonishokTradePackageConfig {
+            package_to_daily_volume_ratio: Dual::<4>::variable(x0[0], 0),
+            package_duration_days: Dual::<4>::variable(x0[1], 1),
+            manager_urgency_turnover_score: Dual::<4>::variable(x0[2], 2),
+            market_cap_liquidity_depth: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_chan_lakonishok_institutional_trade_package_price_impact(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_chan_lakonishok_institutional_trade_package_price_impact(&mk(xp))
+                .permanent_package_impact_bps;
+            let ym = evaluate_chan_lakonishok_institutional_trade_package_price_impact(&mk(xm))
+                .permanent_package_impact_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.permanent_package_impact_bps.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

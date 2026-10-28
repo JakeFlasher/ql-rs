@@ -7130,3 +7130,134 @@ mod howison_rafailidis_rasmussen_vol_deriv_tests {
         }
     }
 }
+/// Configuration for the Swishchuk (2004, *Stochastic Analysis and Applications*, 22(4), 853–873)
+/// Markov-modulated Heston stochastic volatility variance and volatility swap pricing model
+/// (`evaluate_swishchuk_markov_modulated_stochastic_vol_variance_swap`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SwishchukMarkovModulatedVarswapSpec<S> {
+    /// Initial instantaneous variance $V_0$ (e.g., 0.042).
+    pub initial_instantaneous_variance: S,
+    /// Calm-regime long-run variance $\theta_1$ (e.g., 0.032).
+    pub calm_regime_long_run_variance: S,
+    /// Stressed-regime long-run variance $\theta_2$ (e.g., 0.095).
+    pub stressed_regime_long_run_variance: S,
+    /// Markov generator transition rate from calm to stressed $\lambda_{12}$ (e.g., 0.85).
+    pub calm_to_stressed_transition_rate: S,
+    /// Variance mean-reversion speed $\kappa_V$ (e.g., 2.40).
+    pub variance_mean_reversion_speed: S,
+    /// Vol-of-variance parameter $\xi_V$ (e.g., 0.38).
+    pub vol_of_variance: S,
+}
+
+/// Output metrics for [`evaluate_swishchuk_markov_modulated_stochastic_vol_variance_swap`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SwishchukMarkovModulatedVarswapMetrics<S> {
+    /// Stationary Markov-modulated ergodic variance $\bar{\theta}_{\text{MM}}$.
+    pub stationary_ergodic_variance: S,
+    /// Fair 1-year Markov-modulated variance swap strike $K_{\text{var}}$.
+    pub fair_variance_swap_strike: S,
+    /// Brockhaus–Long–Swishchuk second-order volatility swap convexity correction.
+    pub volatility_swap_convexity_correction: S,
+    /// Fair 1-year Markov-modulated volatility swap strike $K_{\text{vol}}$.
+    pub fair_volatility_swap_strike: S,
+}
+
+/// Evaluates the Swishchuk (2004) inhomogeneous Markov-modulated stochastic volatility model for
+/// variance and volatility swaps, where the mean-reversion target $\theta(x_t)$ switches between
+/// calm and stressed macroeconomic regimes via a continuous-time Markov chain generator $Q$.
+pub fn evaluate_swishchuk_markov_modulated_stochastic_vol_variance_swap<S: Real>(
+    spec: &SwishchukMarkovModulatedVarswapSpec<S>,
+) -> SwishchukMarkovModulatedVarswapMetrics<S> {
+    let v0 = spec
+        .initial_instantaneous_variance
+        .max_val(S::from_f64(1e-4));
+    let th1 = spec
+        .calm_regime_long_run_variance
+        .max_val(S::from_f64(1e-4));
+    let th2 = spec
+        .stressed_regime_long_run_variance
+        .max_val(S::from_f64(1e-4));
+    let l12 = spec
+        .calm_to_stressed_transition_rate
+        .max_val(S::from_f64(0.05));
+    let kap = spec
+        .variance_mean_reversion_speed
+        .max_val(S::from_f64(0.10));
+    let xi = spec.vol_of_variance.max_val(S::from_f64(1e-3));
+
+    let l21 = S::from_f64(1.80);
+    let pi2 = l12 / (l12 + l21);
+    let pi1 = S::one() - pi2;
+    let th_erg = pi1 * th1 + pi2 * th2;
+
+    let decay = (S::one() - (-kap).exp()) / kap;
+    let k_var = v0 * decay + th_erg * (S::one() - decay);
+
+    let regime_disp_var = pi1 * pi2 * (th2 - th1) * (th2 - th1) / (S::one() + l12 + l21);
+    let diff_var = (xi * xi * k_var) / (S::from_f64(2.0) * kap) * (S::one() - decay);
+    let tot_var_of_v = diff_var + regime_disp_var;
+
+    let sqrt_kvar = k_var.sqrt();
+    let conv_corr = tot_var_of_v / (S::from_f64(8.0) * k_var * sqrt_kvar);
+    let k_vol = sqrt_kvar - conv_corr;
+
+    SwishchukMarkovModulatedVarswapMetrics {
+        stationary_ergodic_variance: th_erg,
+        fair_variance_swap_strike: k_var,
+        volatility_swap_convexity_correction: conv_corr,
+        fair_volatility_swap_strike: k_vol,
+    }
+}
+
+#[cfg(test)]
+mod swishchuk_markov_modulated_varswap_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn swishchuk_markov_modulated_varswap_invariants_and_ad_parity() {
+        let x0 = [0.042_f64, 0.032, 0.095, 0.85, 2.40, 0.38];
+        let mk = |v: [f64; 6]| SwishchukMarkovModulatedVarswapSpec {
+            initial_instantaneous_variance: v[0],
+            calm_regime_long_run_variance: v[1],
+            stressed_regime_long_run_variance: v[2],
+            calm_to_stressed_transition_rate: v[3],
+            variance_mean_reversion_speed: v[4],
+            vol_of_variance: v[5],
+        };
+        let base = evaluate_swishchuk_markov_modulated_stochastic_vol_variance_swap(&mk(x0));
+        assert!(
+            base.stationary_ergodic_variance > x0[1] && base.stationary_ergodic_variance < x0[2]
+        );
+        assert!(base.volatility_swap_convexity_correction > 0.0);
+        assert!(base.fair_volatility_swap_strike < base.fair_variance_swap_strike.sqrt());
+
+        let mut hi_l12 = x0;
+        hi_l12[3] = 1.60;
+        let r_l12 = evaluate_swishchuk_markov_modulated_stochastic_vol_variance_swap(&mk(hi_l12));
+        assert!(r_l12.fair_variance_swap_strike > base.fair_variance_swap_strike);
+
+        let dual_spec = SwishchukMarkovModulatedVarswapSpec {
+            initial_instantaneous_variance: Dual::<6>::variable(x0[0], 0),
+            calm_regime_long_run_variance: Dual::<6>::variable(x0[1], 1),
+            stressed_regime_long_run_variance: Dual::<6>::variable(x0[2], 2),
+            calm_to_stressed_transition_rate: Dual::<6>::variable(x0[3], 3),
+            variance_mean_reversion_speed: Dual::<6>::variable(x0[4], 4),
+            vol_of_variance: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_swishchuk_markov_modulated_stochastic_vol_variance_swap(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_swishchuk_markov_modulated_stochastic_vol_variance_swap(&mk(xp))
+                .fair_volatility_swap_strike;
+            let ym = evaluate_swishchuk_markov_modulated_stochastic_vol_variance_swap(&mk(xm))
+                .fair_volatility_swap_strike;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.fair_volatility_swap_strike.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

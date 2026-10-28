@@ -12249,3 +12249,115 @@ mod mykland_zhang_diffusion_anova_tests {
         }
     }
 }
+/// Configuration for the Kristensen (2010, *Econometric Theory*, 26(1), 60–93)
+/// kernel-based nonparametric filtered spot volatility and MSE-optimal bandwidth selector
+/// (`evaluate_kristensen_nonparametric_filtered_spot_volatility`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KristensenFilteredSpotVolatilityConfig<S> {
+    /// Local raw squared return intensity $\hat{\sigma}_{\text{local}}^2$ (e.g., 0.038).
+    pub local_squared_return_intensity: S,
+    /// Second time derivative curvature of spot variance $|\partial_{tt}^2 \sigma_\tau^2|$ (e.g., 0.14).
+    pub spot_variance_curvature: S,
+    /// Volatility of spot variance (quarticity driver) $\xi_\sigma$ (e.g., 0.35).
+    pub spot_variance_diffusion_vol: S,
+    /// High-frequency intraday sample size $n$ (e.g., 390.0).
+    pub high_frequency_sample_size: S,
+    /// Gaussian kernel roughness constant $\|K\|_2^2$ (e.g., 0.2821).
+    pub kernel_roughness_l2_norm: S,
+}
+
+/// Output report for [`evaluate_kristensen_nonparametric_filtered_spot_volatility`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KristensenFilteredSpotVolatilityReport<S> {
+    /// Asymptotically MSE-optimal kernel bandwidth $h_{\text{opt}} \propto n^{-1/5}$.
+    pub optimal_kernel_bandwidth: S,
+    /// Kernel smoothing squared bias $B^2(h_{\text{opt}})$.
+    pub kernel_smoothing_squared_bias: S,
+    /// Kernel estimator asymptotic variance $V(h_{\text{opt}})$.
+    pub kernel_estimator_variance: S,
+    /// Bias-corrected nonparametric spot volatility $\hat{\sigma}_\tau$.
+    pub filtered_spot_volatility: S,
+}
+
+/// Evaluates the Kristensen (2010) kernel-weighted nonparametric spot volatility estimator
+/// $\hat{\sigma}_\tau^2 = \sum_{i=1}^n K_h(t_i - \tau) (\Delta Y_{t_i})^2$, computing the exact
+/// $O(n^{-1/5})$ MSE-optimal bandwidth for smooth spot volatility trajectories and its resulting
+/// bias-variance trade-off.
+pub fn evaluate_kristensen_nonparametric_filtered_spot_volatility<S: Real>(
+    cfg: &KristensenFilteredSpotVolatilityConfig<S>,
+) -> KristensenFilteredSpotVolatilityReport<S> {
+    let v_loc = cfg
+        .local_squared_return_intensity
+        .max_val(S::from_f64(1e-4));
+    let curv = cfg.spot_variance_curvature.max_val(S::from_f64(1e-3));
+    let xi = cfg.spot_variance_diffusion_vol.max_val(S::from_f64(1e-3));
+    let n_obs = cfg.high_frequency_sample_size.max_val(S::from_f64(20.0));
+    let k_norm = cfg.kernel_roughness_l2_norm.max_val(S::from_f64(0.05));
+
+    let var_num =
+        S::from_f64(2.0) * k_norm * v_loc * v_loc * (S::one() + S::from_f64(0.5) * xi * xi);
+    let bias_den = curv * curv;
+    let h_opt = (S::from_f64(0.20) * (var_num / (n_obs * bias_den)).ln()).exp();
+
+    let sq_bias = S::from_f64(0.25) * bias_den * h_opt * h_opt * h_opt * h_opt;
+    let est_var = var_num / (n_obs * h_opt);
+    let v_filt = (v_loc - S::from_f64(0.5) * curv * h_opt * h_opt).max_val(S::from_f64(1e-4));
+    let sig_spot = v_filt.sqrt();
+
+    KristensenFilteredSpotVolatilityReport {
+        optimal_kernel_bandwidth: h_opt,
+        kernel_smoothing_squared_bias: sq_bias,
+        kernel_estimator_variance: est_var,
+        filtered_spot_volatility: sig_spot,
+    }
+}
+
+#[cfg(test)]
+mod kristensen_filtered_spot_volatility_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kristensen_filtered_spot_volatility_invariants_and_ad_parity() {
+        let x0 = [0.038_f64, 0.14, 0.35, 390.0, 0.2821];
+        let mk = |v: [f64; 5]| KristensenFilteredSpotVolatilityConfig {
+            local_squared_return_intensity: v[0],
+            spot_variance_curvature: v[1],
+            spot_variance_diffusion_vol: v[2],
+            high_frequency_sample_size: v[3],
+            kernel_roughness_l2_norm: v[4],
+        };
+        let base = evaluate_kristensen_nonparametric_filtered_spot_volatility(&mk(x0));
+        assert!(base.optimal_kernel_bandwidth > 0.0 && base.optimal_kernel_bandwidth < 1.0);
+        assert!(base.kernel_estimator_variance > 0.0);
+        assert!(base.filtered_spot_volatility > 0.0);
+
+        let mut dense_n = x0;
+        dense_n[3] = 1560.0;
+        let r_dense = evaluate_kristensen_nonparametric_filtered_spot_volatility(&mk(dense_n));
+        assert!(r_dense.optimal_kernel_bandwidth < base.optimal_kernel_bandwidth);
+        assert!(r_dense.kernel_estimator_variance < base.kernel_estimator_variance);
+
+        let dual_cfg = KristensenFilteredSpotVolatilityConfig {
+            local_squared_return_intensity: Dual::<5>::variable(x0[0], 0),
+            spot_variance_curvature: Dual::<5>::variable(x0[1], 1),
+            spot_variance_diffusion_vol: Dual::<5>::variable(x0[2], 2),
+            high_frequency_sample_size: Dual::<5>::variable(x0[3], 3),
+            kernel_roughness_l2_norm: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_kristensen_nonparametric_filtered_spot_volatility(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_kristensen_nonparametric_filtered_spot_volatility(&mk(xp))
+                .filtered_spot_volatility;
+            let ym = evaluate_kristensen_nonparametric_filtered_spot_volatility(&mk(xm))
+                .filtered_spot_volatility;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.filtered_spot_volatility.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}
