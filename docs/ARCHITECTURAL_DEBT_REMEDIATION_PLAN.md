@@ -126,7 +126,7 @@ Stage 9 is complete: exact workspace pins for `serde = 1.0.228` and
 `thiserror = 2.0.18` unify all proc-macro dependencies on `syn` 2. The
 duplicate dependency warning is gone from `cargo tree -d` and cargo-deny;
 release tests, benchmark parity, strict warning gates, and report
-synchronization remain green in commit `c4c6f98`.
+synchronization remain green in commit `0a8ee5f`.
 The verification runner now enforces `cargo tree -d -e normal` as a direct
 compile-graph invariant so future lockfile updates cannot silently regress
 this result. Typed service adapters now cover DML matrices, exotic

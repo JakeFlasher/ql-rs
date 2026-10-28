@@ -1,7 +1,7 @@
 # Engineering Adversarial Review
 
 **Review revision:** 2026-10-28  
-**Repository:** `JakeFlasher/ql-rs` (`c4c6f98`, Suite 150)  
+**Repository:** `JakeFlasher/ql-rs` (`0a8ee5f`, Suite 150)  
 **Review boundary:** software engineering, framework behavior, verification, maintainability, readability, reproducibility, and performance measurement. Numerical formulas and model implementations were treated as out of scope and were not changed.
 
 ## Executive verdict
@@ -373,8 +373,8 @@ commit `60d7e35`. The workspace now pins `serde = 1.0.228` and
 and the complete release test/parity suite passes. The exact pins prevent a
 future lockfile refresh from silently reintroducing the `syn` 3 split.
 The full release gate and benchmark synchronization were rerun after the
-dependency change; all 150 parity suites passed and the generated reports are
-committed at `c4c6f98`.
+dependency and typed-boundary changes; all 150 parity suites passed and the
+generated reports are committed at `0a8ee5f`.
 The verification runner now also fails directly on non-empty
 `cargo tree -d -e normal`, preventing a later lockfile refresh from silently
 reintroducing duplicate normal dependencies.
