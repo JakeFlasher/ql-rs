@@ -60,10 +60,10 @@ editing formulas.
 validate registries from one source, preserve public re-exports, and compare
 symbol inventories before and after each split.
 
-Stage 4 is complete for this safe pass with the mechanically extracted Suite 150 benchmark module
-(`ql-benches/src/suite150.rs`) and a preserved `pub use` surface. The complete
-benchmark suite remains a staged follow-up because each extraction must be
-compiled and parity-verified independently.
+Stage 4 is complete for this safe pass with mechanically extracted Suite 149
+and Suite 150 benchmark modules (`ql-benches/src/suite149.rs` and
+`suite150.rs`) and preserved `pub use` surfaces. The remaining domain/terminal
+splits require the same one-module-at-a-time treatment.
 
 ## Stage 5 — Verification signal and performance discipline
 
