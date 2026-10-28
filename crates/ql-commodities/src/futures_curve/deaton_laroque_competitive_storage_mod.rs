@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Deaton & Laroque (1992, *Review of Economic Studies*

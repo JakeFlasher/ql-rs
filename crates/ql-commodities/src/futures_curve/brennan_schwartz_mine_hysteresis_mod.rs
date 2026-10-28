@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Brennan & Schwartz (1985, *Journal of Business* 58(2)) &

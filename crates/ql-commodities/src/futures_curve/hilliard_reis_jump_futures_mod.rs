@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Hilliard & Reis (1998, *Journal of Finance* 53(1))

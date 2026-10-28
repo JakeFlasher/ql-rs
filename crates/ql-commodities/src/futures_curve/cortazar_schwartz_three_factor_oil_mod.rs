@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Cortazar & Schwartz (2003, Energy Economics) / Geman (2005, Ch. 3)
