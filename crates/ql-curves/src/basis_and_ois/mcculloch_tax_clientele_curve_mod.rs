@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the McCulloch (1975, *Journal of Finance* 30(3)) &

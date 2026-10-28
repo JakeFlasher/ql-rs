@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Lyashenko & Mercurio (2019, *Risk*, *"Looking Forward to

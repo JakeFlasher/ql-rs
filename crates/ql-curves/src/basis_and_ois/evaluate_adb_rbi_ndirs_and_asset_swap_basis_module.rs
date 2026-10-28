@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 #[derive(Clone, Debug)]
 pub struct AdbRbiNdirsAssetSwapSpec<T: Real = f64> {

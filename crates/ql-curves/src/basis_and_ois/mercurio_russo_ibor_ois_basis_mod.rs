@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Mercurio (2018, *Risk*) & Russo & Torricelli (2019,

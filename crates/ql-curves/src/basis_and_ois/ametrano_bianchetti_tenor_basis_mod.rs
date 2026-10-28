@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Ametrano & Bianchetti (2009; 2013, Ch. 2) / Henrard (2014, Ch. 2)

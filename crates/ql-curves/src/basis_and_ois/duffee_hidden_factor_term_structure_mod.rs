@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Duffee (2011, *Review of Financial Studies* 24(9),

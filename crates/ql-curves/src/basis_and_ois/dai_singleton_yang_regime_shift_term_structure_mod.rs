@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Dai, Singleton & Yang (2007, *Review of Financial Studies*
