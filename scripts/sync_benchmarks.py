@@ -74,6 +74,11 @@ a = source.index(header)
 table_end = source.index("\n\nSummary:", a)
 table = source[a:table_end]
 rows = [line for line in source.splitlines() if re.match(r"\| \d{2,}_", line)]
+suite_numbers = [int(line.split("|", 2)[1].strip().split("_", 1)[0]) for line in rows]
+if suite_numbers != list(range(1, len(rows) + 1)):
+    raise SystemExit(
+        "benchmark report suite IDs are not contiguous; regenerate the report before syncing"
+    )
 speedups = [float(line.split("|")[5].strip().rstrip("x")) for line in rows]
 parity_latest = rows[-1].split("|")[-2].strip()
 summary = (f"Summary: {len(rows)} benchmark suites; speedups range from **{min(speedups):.2f}x** to "
