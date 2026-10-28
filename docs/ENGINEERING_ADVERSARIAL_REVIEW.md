@@ -286,18 +286,19 @@ These sources support explicit failure contracts, reproducible workspace
 metadata, and warning-as-error gates; they do not justify changing a financial
 algorithm merely to satisfy a lint.
 
-## Exit criteria for a future algorithm-neutral hardening pass
+## Deferred hardening backlog
 
-The review can be considered fully closed only when the repository owner has
-made explicit decisions on F-01/F-02/F-04/F-08 and the following evidence is
-available from a clean clone:
+The safe, non-algorithmic review is complete. The following items remain
+explicitly documented for a future owner-approved hardening pass; they are not
+silently treated as fixed by this review:
 
-- local dependencies are restored by a pinned, documented mechanism;
-- strict and UI-best-effort valuation paths are separate;
-- cache invalidation is exact or collision-detected if hashing is retained;
-- the pinned toolchain/build image remains available in the release environment;
-- the registry check proves all benchmark and terminal IDs are aligned;
-- the full gate passes without generated-file drift.
+- decide whether to vendor/submodule the local dependencies (F-01);
+- replace or collision-check the default hash cache if audit policy requires it
+  (F-02; an uncached verification API is available now);
+- keep the strict/UI context split in downstream service integrations (F-04);
+- retain the pinned toolchain in release images (F-08);
+- mechanically split generated monoliths and unify error types only with an
+  approved API/performance plan (F-05/F-11).
 
 Until then this document deliberately remains an adversarial review, not a
 claim that the numerical engine is production-certified.
