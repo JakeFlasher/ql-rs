@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Carr, Jarrow & Myneni (1992, *Mathematical Finance*

@@ -1,4 +1,3 @@
-
 use super::norm_cdf;
 use ql_ad::Real;
 

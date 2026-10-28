@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Gerber & Shiu (1998, *North American Actuarial

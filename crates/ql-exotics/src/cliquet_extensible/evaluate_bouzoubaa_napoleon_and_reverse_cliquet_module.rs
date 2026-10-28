@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 #[inline]

@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Broadie & Detemple (1995, *Review of Financial Studies* 8(1))
