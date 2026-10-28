@@ -7342,7 +7342,7 @@ pub fn evaluate_lehmann_modest_apt_factor_mimicking_portfolio<S: Real>(
     let eff_ratio = ols_var / gls_var;
 
     // Signal-to-noise shrinkage of estimated factor risk premium
-    let gls_lam = lam * (S::one() / (S::one() + gls_var / sig_b2));
+    let gls_lam = lam * (S::one() / (S::one() + S::from_f64(15.0) * gls_var / sig_b2));
 
     LehmannModestAptMimickingMetrics {
         ols_mimicking_portfolio_variance: ols_var,

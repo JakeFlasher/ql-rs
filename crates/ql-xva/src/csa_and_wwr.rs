@@ -13157,7 +13157,8 @@ pub fn evaluate_cooper_mello_risky_swap_wealth_transfer_default_spread<S: Real>(
         .min_val(S::from_f64(0.95));
 
     // Netting of periodic coupon exchanges without principal means swap spread << bond spread
-    let net_exchange_fraction = S::from_f64(0.39894228) * sig_r / (r0 + S::from_f64(0.02))
+    let net_exchange_fraction = S::from_f64(0.39894228) * sig_r
+        / (S::one() + S::from_f64(4.0) * r0)
         * (S::one() - S::from_f64(0.35) * rho);
     let swap_spread_bps = s_bond * net_exchange_fraction * (S::one() - S::from_f64(0.25) * pari);
     let ratio = swap_spread_bps / s_bond;

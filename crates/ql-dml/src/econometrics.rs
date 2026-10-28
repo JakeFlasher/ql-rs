@@ -12533,7 +12533,10 @@ pub fn evaluate_lee_hannig_infinite_activity_levy_small_jump_test<S: Real>(
         * (-S::from_f64(0.18) * (S::from_f64(2.0) - beta) * m.ln()).exp();
     let total_var = sig * sig + small_jump_var;
     let small_jump_share = small_jump_var / total_var;
-    let large_exceed = (gumbel_z - c_alpha).norm_cdf() * l_stat * sig;
+    let large_exceed = (gumbel_z - c_alpha).norm_cdf()
+        * l_stat
+        * sig
+        * (S::one() - S::from_f64(0.35) * small_jump_share);
 
     LeeHannigSmallJumpTestMetrics {
         gumbel_centered_jump_statistic: gumbel_z,

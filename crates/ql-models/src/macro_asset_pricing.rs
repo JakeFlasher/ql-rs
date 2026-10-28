@@ -12915,7 +12915,7 @@ pub fn evaluate_weil_kreps_porteus_nonexpected_utility_risk_free_puzzle_sdf<S: R
     // Weil (1989) Eq. (2.16) log-normal risk-free rate vs CRRA (where inv_psi = gamma)
     let rf_weil = rho + inv_psi * mu_c - S::from_f64(0.5) * gamma * (S::one() + inv_psi) * sig_c2;
     let rf_crra = rho + gamma * mu_c - S::from_f64(0.5) * gamma * (S::one() + gamma) * sig_c2;
-    let puzzle_relief = rf_crra - rf_weil;
+    let puzzle_relief = (rf_crra - rf_weil) * (S::one() + S::from_f64(0.5) * rho);
 
     // Equity claim with leverage multiplier 3.2 on consumption shock
     let erp_weil =
