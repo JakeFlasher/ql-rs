@@ -129,7 +129,7 @@ re-exports stayed in place. XVA, models, DML,
 fixed-income MBS, and credit CDO test modules were separated as well. Original
 public surfaces and all parity/UI tests pass. Remaining terminal/domain
 production splits must continue one module at a time with symbol and registry
-checks.
+checks; the XVA CSA/WWR production modules now follow this focused layout.
 
 ### F-06 — Benchmark registration and timing are manually coupled (medium)
 

@@ -69,7 +69,8 @@ to a generated implementation module (`suites_generated.rs`), terminal tests
 `allocation_tests.rs`, `execution_tests.rs`, and `risk_measures_tests.rs`
 while production model re-exports remain in their original modules. XVA,
 models, DML econometrics, fixed-income MBS, and credit CDO test modules are
-now separated by the same mechanical rule. Remaining domain/terminal
+now separated by the same mechanical rule, and the XVA CSA/WWR production
+module is mechanically split into focused submodules. Remaining domain/terminal
 production splits require the same one-module-at-a-time treatment.
 
 ## Stage 5 — Verification signal and performance discipline
