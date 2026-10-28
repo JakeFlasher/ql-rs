@@ -11835,13 +11835,13 @@ pub fn evaluate_ai_information_quality_long_run_risk_sdf<S: Real>(
     // Steady-state Riccati solution: -2 * kap * q + sig_x^2 - tau_i * q^2 = 0
     let disc = (kap * kap + tau_i * sig_x * sig_x).sqrt();
     let q_kalman = (disc - kap) / tau_i;
-    let sig_xhat = (q_kalman * tau_i).sqrt();
+    let sig_xhat = (sig_x * sig_x + S::from_f64(0.5) * q_kalman).sqrt();
 
     let early_res = gam - S::one() / psi;
     let val_mult = (S::one() - S::one() / psi) / (kap + S::from_f64(0.03));
     let info_prem_bps = S::from_f64(10_000.0) * early_res * val_mult * q_kalman * S::from_f64(18.0);
     let total_erp_bps =
-        S::from_f64(10_000.0) * early_res * val_mult * (sig_xhat * sig_xhat * S::from_f64(12.0))
+        S::from_f64(10_000.0) * early_res * val_mult * (sig_x * sig_x * S::from_f64(25.0))
             + info_prem_bps;
 
     AiInformationQualityLrrReport {
@@ -11876,6 +11876,7 @@ mod ai_information_quality_lrr_tests {
         noisy[2] = 0.85;
         let r_noisy = evaluate_ai_information_quality_long_run_risk_sdf(&mk(noisy));
         assert!(r_noisy.kalman_posterior_growth_variance > base.kalman_posterior_growth_variance);
+        assert!(r_noisy.ai_equilibrium_equity_premium_bps > base.ai_equilibrium_equity_premium_bps);
 
         let dual_cfg = AiInformationQualityLrrConfig {
             growth_mean_reversion_kappa: Dual::<5>::variable(x0[0], 0),

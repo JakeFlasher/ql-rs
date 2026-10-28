@@ -7336,7 +7336,7 @@ pub fn evaluate_kijima_wong_stochastic_rate_ratchet_eia_cliquet<S: Real>(
     let call_val = |k_ret: S, vol: S| -> S {
         let d1 = (r0 - k_ret + S::from_f64(0.5) * vol * vol) / vol;
         let d2 = d1 - vol;
-        (r0 + S::from_f64(0.5) * vol * vol).exp() * d1.norm_cdf() - k_ret.exp() * d2.norm_cdf()
+        r0.exp() * d1.norm_cdf() - k_ret.exp() * d2.norm_cdf()
     };
 
     let k_cap = (S::one() + cap / alpha).ln();

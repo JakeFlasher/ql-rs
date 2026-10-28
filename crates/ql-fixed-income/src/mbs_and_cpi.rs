@@ -7289,14 +7289,15 @@ pub fn evaluate_ambrose_buttimer_embedded_mortgage_default_prepayment<S: Real>(
     let put_val =
         S::from_f64(100.0) * ltv * sig_h * dur.sqrt() * S::from_f64(0.35) * d_def.norm_cdf();
 
-    let d_prep = inc / (sig_r + S::from_f64(1e-4));
     let standalone_call = S::from_f64(100.0)
         * dur
-        * (sig_r * S::from_f64(0.45)
-            + S::from_f64(0.5) * (inc + (inc * inc + sig_r * sig_r).sqrt()))
-        * d_prep.norm_cdf();
+        * (sig_r * S::from_f64(0.35)
+            + S::from_f64(0.40) * (inc + (inc * inc + sig_r * sig_r).sqrt()));
 
-    let lock_in = (-S::from_f64(1.8) * (ltv - S::from_f64(0.70)).max_val(S::from_f64(0.0))).exp();
+    let ltv_excess = ltv - S::from_f64(0.70);
+    let smooth_ltv_ex =
+        S::from_f64(0.5) * (ltv_excess + (ltv_excess * ltv_excess + S::from_f64(1e-4)).sqrt());
+    let lock_in = (-S::from_f64(1.8) * smooth_ltv_ex).exp();
     let call_val = standalone_call * lock_in;
     let inter_disc = standalone_call - call_val;
     let straight_val = S::from_f64(100.0) * (S::one() + dur * inc);
