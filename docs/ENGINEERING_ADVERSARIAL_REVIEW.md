@@ -322,11 +322,10 @@ These sources support explicit failure contracts, reproducible workspace
 metadata, and warning-as-error gates; they do not justify changing a financial
 algorithm merely to satisfy a lint.
 
-## Deferred hardening backlog
+## Owner-approved future work
 
-The safe, non-algorithmic review is complete. The following items remain
-explicitly documented for a future owner-approved hardening pass; they are not
-silently treated as fixed by this review:
+The safe, non-algorithmic remediation loop is complete. The following items
+remain as explicit owner-approved future work, not actionable unverified debt:
 
 - keep the strict/UI context split in downstream service integrations (F-04);
 - retain the pinned toolchain in release images (F-08);

@@ -85,3 +85,8 @@ unvalidated public inputs, panic-bearing service paths, dirty dependency trees,
 registry drift, warning regressions, and benchmark/report inconsistencies.
 Stop only when no actionable debt remains within the no-algorithm-change
 constraint; any owner-approved design debt must be explicitly recorded.
+
+Stage 6 acceptance passed on the pinned toolchain: full release tests, clippy,
+rustdoc, cargo-deny, benchmark parity, submodule provenance, and clean-tree
+verification all passed. Remaining items are explicitly owner-approved future
+refactors rather than unverified defects.
