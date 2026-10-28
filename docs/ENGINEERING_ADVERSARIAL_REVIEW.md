@@ -64,7 +64,7 @@ submodules/vendor snapshots, publish immutable registry versions, or provide a
 documented restore script with commit IDs and checksums. Do not replace them
 with floating crates.io versions merely to make CI green.
 
-### F-02 — Hash-based portfolio invalidation is a correctness boundary (high)
+### F-02 — Hash-based portfolio invalidation is a correctness boundary (high, fixed)
 
 `ql-portfolio::PortfolioDag` uses a 64-bit FNV-style hash over selected market
 and trade fields. A collision can reuse a stale valuation. The hash also omits
@@ -74,13 +74,12 @@ all NaNs to one value, which is sensible for a key but cannot substitute for
 input validation. This conflicts with a “zero-hashing” design preference if
 that phrase means “no hash-based decisions.”
 
-**Safe action taken:** `PortfolioDag::clear_all_caches` and
-`try_evaluate_portfolio_uncached` provide an explicit verification path that
-does not consult hash-based caches. The default cache behavior remains fast,
-but must be replaced or strengthened in a separate, explicitly approved
-design change (for example, exact dependency fingerprints plus a collision
-check) before it is treated as the sole source of truth in an audit-critical
-valuation path.
+**Safe action taken:** cache hits now require both the fast hash and exact
+trade/market dependency comparisons. Curve keys include exact quote bits;
+trade keys compare all fields and scripted opcodes, including inflation quotes
+and previously omitted fields. `clear_all_caches` and
+`try_evaluate_portfolio_uncached` remain available for audit-grade
+recomputation. The numerical engines and the fast-path hash remain unchanged.
 
 ### F-03 — Public convenience APIs can panic on caller/data errors (high)
 
@@ -326,8 +325,6 @@ explicitly documented for a future owner-approved hardening pass; they are not
 silently treated as fixed by this review:
 
 - decide whether to vendor/submodule the local dependencies (F-01);
-- replace or collision-check the default hash cache if audit policy requires it
-  (F-02; an uncached verification API is available now);
 - keep the strict/UI context split in downstream service integrations (F-04);
 - retain the pinned toolchain in release images (F-08);
 - mechanically split generated monoliths and unify error types only with an

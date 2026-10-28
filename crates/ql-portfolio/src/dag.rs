@@ -94,6 +94,168 @@ fn hash_program(program: &BytecodeProgram) -> u64 {
     h
 }
 
+fn same_f64(a: f64, b: f64) -> bool {
+    canonical_f64_bits(a) == canonical_f64_bits(b)
+}
+
+fn same_opcode(a: &OpCode, b: &OpCode) -> bool {
+    match (a, b) {
+        (OpCode::BeginStep { step_idx: x }, OpCode::BeginStep { step_idx: y })
+        | (OpCode::LoadVar(x), OpCode::LoadVar(y))
+        | (OpCode::StoreVar(x), OpCode::StoreVar(y)) => x == y,
+        (OpCode::LoadConst(x), OpCode::LoadConst(y))
+        | (OpCode::SmoothStep(x), OpCode::SmoothStep(y)) => same_f64(*x, *y),
+        (OpCode::Pay { discount_time: x }, OpCode::Pay { discount_time: y }) => same_f64(*x, *y),
+        (
+            OpCode::Autocall {
+                barrier: ab,
+                half_width: ah,
+                discount_time: ad,
+            },
+            OpCode::Autocall {
+                barrier: bb,
+                half_width: bh,
+                discount_time: bd,
+            },
+        ) => same_f64(*ab, *bb) && same_f64(*ah, *bh) && same_f64(*ad, *bd),
+        (OpCode::LoadSpot, OpCode::LoadSpot)
+        | (OpCode::Add, OpCode::Add)
+        | (OpCode::Sub, OpCode::Sub)
+        | (OpCode::Mul, OpCode::Mul)
+        | (OpCode::Div, OpCode::Div)
+        | (OpCode::Max, OpCode::Max)
+        | (OpCode::Min, OpCode::Min) => true,
+        _ => false,
+    }
+}
+
+fn same_program(a: &BytecodeProgram, b: &BytecodeProgram) -> bool {
+    a.num_vars == b.num_vars
+        && a.times.len() == b.times.len()
+        && a.times.iter().zip(&b.times).all(|(x, y)| same_f64(*x, *y))
+        && a.ops.len() == b.ops.len()
+        && a.ops.iter().zip(&b.ops).all(|(x, y)| same_opcode(x, y))
+}
+
+fn same_curve_snapshot(a: &MarketSnapshot, b: &MarketSnapshot) -> bool {
+    a.ref_date.0 == b.ref_date.0
+        && a.ois_quotes
+            .iter()
+            .zip(b.ois_quotes)
+            .all(|(x, y)| same_f64(*x, y))
+        && a.fwd_quotes
+            .iter()
+            .zip(b.fwd_quotes)
+            .all(|(x, y)| same_f64(*x, y))
+}
+
+fn same_market_snapshot(a: &MarketSnapshot, b: &MarketSnapshot) -> bool {
+    same_curve_snapshot(a, b)
+        && a.inflation_quotes.len() == b.inflation_quotes.len()
+        && a.inflation_quotes
+            .iter()
+            .zip(&b.inflation_quotes)
+            .all(|((ak, av), (bk, bv))| ak == bk && same_f64(*av, *bv))
+        && same_f64(a.heston_params.v0, b.heston_params.v0)
+        && same_f64(a.heston_params.kappa, b.heston_params.kappa)
+        && same_f64(a.heston_params.theta, b.heston_params.theta)
+        && same_f64(a.heston_params.sigma_v, b.heston_params.sigma_v)
+        && same_f64(a.heston_params.rho, b.heston_params.rho)
+        && same_f64(a.eq_spot, b.eq_spot)
+        && same_f64(a.eq_vol, b.eq_vol)
+}
+
+fn same_market_for_trade(a: &MarketSnapshot, b: &MarketSnapshot, trade: &PortfolioTrade) -> bool {
+    if !same_curve_snapshot(a, b) {
+        return false;
+    }
+    match trade {
+        PortfolioTrade::IrsSwap { .. } | PortfolioTrade::BermudanSwaption { .. } => true,
+        PortfolioTrade::HestonEuropeanOption { .. } | PortfolioTrade::ScriptedNote { .. } => {
+            same_market_snapshot(a, b)
+        }
+    }
+}
+
+fn same_trade(a: &PortfolioTrade, b: &PortfolioTrade) -> bool {
+    match (a, b) {
+        (
+            PortfolioTrade::IrsSwap {
+                id: ai,
+                notional: an,
+                fixed_rate: ar,
+                maturity_years: am,
+            },
+            PortfolioTrade::IrsSwap {
+                id: bi,
+                notional: bn,
+                fixed_rate: br,
+                maturity_years: bm,
+            },
+        ) => ai == bi && same_f64(*an, *bn) && same_f64(*ar, *br) && am == bm,
+        (
+            PortfolioTrade::HestonEuropeanOption {
+                id: ai,
+                strike: ak,
+                expiry: ae,
+                is_call: ac,
+                notional: an,
+            },
+            PortfolioTrade::HestonEuropeanOption {
+                id: bi,
+                strike: bk,
+                expiry: be,
+                is_call: bc,
+                notional: bn,
+            },
+        ) => ai == bi && same_f64(*ak, *bk) && same_f64(*ae, *be) && ac == bc && same_f64(*an, *bn),
+        (
+            PortfolioTrade::ScriptedNote {
+                id: ai,
+                program: ap,
+                expiry: ae,
+            },
+            PortfolioTrade::ScriptedNote {
+                id: bi,
+                program: bp,
+                expiry: be,
+            },
+        ) => ai == bi && same_program(ap, bp) && same_f64(*ae, *be),
+        (
+            PortfolioTrade::BermudanSwaption {
+                id: ai,
+                notional: an,
+                fixed_rate: ar,
+                exercise_years: ax,
+                maturity_years: am,
+                is_payer: ap,
+                hw_a: aa,
+                hw_sigma: as_,
+            },
+            PortfolioTrade::BermudanSwaption {
+                id: bi,
+                notional: bn,
+                fixed_rate: br,
+                exercise_years: bx,
+                maturity_years: bm,
+                is_payer: bp,
+                hw_a: ba,
+                hw_sigma: bs_,
+            },
+        ) => {
+            ai == bi
+                && same_f64(*an, *bn)
+                && same_f64(*ar, *br)
+                && ax == bx
+                && am == bm
+                && ap == bp
+                && same_f64(*aa, *ba)
+                && same_f64(*as_, *bs_)
+        }
+        _ => false,
+    }
+}
+
 fn trade_dependency_hash(trade: &PortfolioTrade, curve_hash: u64, equity_hash: u64) -> u64 {
     let h = match trade {
         PortfolioTrade::IrsSwap {
@@ -165,6 +327,14 @@ pub struct MarketSnapshot {
     pub eq_vol: f64,
 }
 impl MarketSnapshot {
+    fn curve_fingerprint(&self) -> CurveCacheFingerprint {
+        CurveCacheFingerprint {
+            ref_date: self.ref_date.0,
+            ois_quotes: self.ois_quotes.map(canonical_f64_bits),
+            fwd_quotes: self.fwd_quotes.map(canonical_f64_bits),
+        }
+    }
+
     pub fn curve_hash(&self) -> u64 {
         hash_word(
             hash_f64_slice(&[self.ois_quotes.as_slice(), self.fwd_quotes.as_slice()].concat()),
@@ -331,11 +501,29 @@ pub fn try_build_curve_system(
         .map_err(|e| format!("curve calibration failed: {e:?}"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CurveCacheFingerprint {
+    ref_date: i32,
+    ois_quotes: [u64; 3],
+    fwd_quotes: [u64; 3],
+}
+
+struct CachedTradeValuation {
+    hash: u64,
+    trade: PortfolioTrade,
+    market: Arc<MarketSnapshot>,
+    valuation: TradeValuation,
+}
+
 #[derive(Default)]
 pub struct PortfolioDag {
-    cached_curves: Option<(u64, Arc<ql_curves::CalibratedCurveSystem>)>,
+    cached_curves: Option<(
+        u64,
+        CurveCacheFingerprint,
+        Arc<ql_curves::CalibratedCurveSystem>,
+    )>,
     curve_recomputes: usize,
-    cache: HashMap<usize, (u64, TradeValuation)>,
+    cache: HashMap<usize, CachedTradeValuation>,
     trade_recomputes: usize,
     /// Lifetime number of curve recalibrations.  Unlike `curve_recomputes`,
     /// this value is never reset and is suitable for service telemetry.
@@ -396,9 +584,12 @@ impl PortfolioDag {
         self.trade_recomputes = 0;
         self.curve_recomputes = 0;
         let ch = s.curve_hash();
-        if self.cached_curves.as_ref().map(|entry| entry.0) != Some(ch) {
+        let curve_fingerprint = s.curve_fingerprint();
+        if self.cached_curves.as_ref().map(|entry| (entry.0, entry.1))
+            != Some((ch, curve_fingerprint))
+        {
             let curves = try_build_curve_system(s)?;
-            self.cached_curves = Some((ch, curves));
+            self.cached_curves = Some((ch, curve_fingerprint, curves));
             self.curve_recomputes += 1;
             self.total_curve_recomputes += 1;
         }
@@ -406,7 +597,7 @@ impl PortfolioDag {
             .cached_curves
             .as_ref()
             .ok_or_else(|| "curve cache unavailable after calibration".to_string())?
-            .1
+            .2
             .clone();
         let dirty: Vec<_> = trades
             .iter()
@@ -418,7 +609,12 @@ impl PortfolioDag {
                     | PortfolioTrade::BermudanSwaption { id, .. } => *id,
                 };
                 let h = trade_market_hash(t, s);
-                (self.cache.get(&id).map(|x| x.0) != Some(h)).then_some((t, h))
+                let cache_valid = self.cache.get(&id).is_some_and(|entry| {
+                    entry.hash == h
+                        && same_trade(&entry.trade, t)
+                        && same_market_for_trade(&entry.market, s, t)
+                });
+                (!cache_valid).then_some((t, h))
             })
             .collect();
         self.trade_recomputes = dirty.len();
@@ -429,10 +625,23 @@ impl PortfolioDag {
         self.cache.retain(|id, _| ids.contains(id));
         let vals: Vec<_> = dirty
             .par_iter()
-            .map(|(t, h)| (*h, self.value_trade(t, s, &curves)))
+            .map(|(t, h)| (*h, (*t).clone(), self.value_trade(t, s, &curves)))
             .collect();
-        for (h, v) in vals {
-            self.cache.insert(v.id, (h, v));
+        let market_cache = (!vals.is_empty()).then(|| Arc::new(s.clone()));
+        for (h, trade, v) in vals {
+            self.cache.insert(
+                v.id,
+                CachedTradeValuation {
+                    hash: h,
+                    trade,
+                    market: Arc::clone(
+                        market_cache
+                            .as_ref()
+                            .expect("non-empty cache has a market fingerprint"),
+                    ),
+                    valuation: v,
+                },
+            );
         }
         let mut out = PortfolioRiskSummary {
             // The fallible API reports per-call counters.  The compatibility
@@ -452,13 +661,14 @@ impl PortfolioDag {
                 | PortfolioTrade::ScriptedNote { id, .. }
                 | PortfolioTrade::BermudanSwaption { id, .. } => *id,
             };
-            if let Some((_, v)) = self.cache.get(&id) {
-                out.total_npv += v.npv;
-                out.total_eq_delta += v.eq_delta;
-                if out.total_par_dv01.len() < v.par_dv01.len() {
-                    out.total_par_dv01.resize(v.par_dv01.len(), 0.);
+            if let Some(entry) = self.cache.get(&id) {
+                out.total_npv += entry.valuation.npv;
+                out.total_eq_delta += entry.valuation.eq_delta;
+                if out.total_par_dv01.len() < entry.valuation.par_dv01.len() {
+                    out.total_par_dv01
+                        .resize(entry.valuation.par_dv01.len(), 0.);
                 }
-                for (i, x) in v.par_dv01.iter().enumerate() {
+                for (i, x) in entry.valuation.par_dv01.iter().enumerate() {
                     out.total_par_dv01[i] += x;
                 }
             }

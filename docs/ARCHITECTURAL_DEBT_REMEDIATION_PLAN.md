@@ -21,6 +21,8 @@ and run the same warning/error gates used locally.
 **Acceptance evidence:** a clean CI checkout can execute the restore script,
 `cargo metadata --locked`, `cargo deny`, and `scripts/verify_workspace.py`.
 
+Stage 1 is complete in commit `c868b80`.
+
 ## Stage 2 — Cache correctness and verification policy
 
 **Objective:** remove ambiguity between fast hash-based caching and audit-grade
@@ -30,6 +32,11 @@ recomputation.
 policy in the API, and parity checks between cached and uncached paths. Preserve
 the current fast path unless an owner-approved performance review authorizes a
 behavioral change.
+
+Stage 2 implementation is complete: cache hits require exact dependency
+comparison in addition to the fast hash, and the uncached verification path is
+retained. Relevant portfolio tests and Suite 8 benchmark parity passed before
+replacing this goal with Stage 3.
 
 ## Stage 3 — Failure contracts and error taxonomy
 
