@@ -119,3 +119,10 @@ Stage 8 is complete: the Python verification cache artifact was made
 non-actionable via `.gitignore`, clean-tree verification passed, and registry,
 report, script, provenance, formatting, clippy, rustdoc, and dependency-policy
 checks found no remaining ql-rs source debt.
+
+## Stage 9 — Dependency graph and policy remediation
+
+Stage 9 is complete: exact workspace pins for `serde = 1.0.228` and
+`thiserror = 2.0.18` unify all proc-macro dependencies on `syn` 2. The
+duplicate dependency warning is gone from `cargo tree -d` and cargo-deny;
+release tests, benchmark parity, and strict warning gates remain green.

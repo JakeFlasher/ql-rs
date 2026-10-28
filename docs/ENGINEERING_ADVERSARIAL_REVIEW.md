@@ -1,7 +1,7 @@
 # Engineering Adversarial Review
 
 **Review revision:** 2026-10-28  
-**Repository:** `JakeFlasher/ql-rs` (`ee0a7f7`, Suite 150)  
+**Repository:** `JakeFlasher/ql-rs` (`60d7e35`, Suite 150)  
 **Review boundary:** software engineering, framework behavior, verification, maintainability, readability, reproducibility, and performance measurement. Numerical formulas and model implementations were treated as out of scope and were not changed.
 
 ## Executive verdict
@@ -361,6 +361,15 @@ report IDs, module ownership, script syntax, formatting, clippy, rustdoc,
 metadata, cargo-deny, and pinned dependency provenance are all clean. The
 duplicate-`syn` warning documented in Stage 7 is now resolved by the pinned
 derive-stack versions.
+
+## Stage 9 closure — dependency graph and policy remediation
+
+The remaining duplicate dependency warning was actionable and is resolved in
+commit `60d7e35`. The workspace now pins `serde = 1.0.228` and
+`thiserror = 2.0.18`, matching the `syn` 2 proc-macro line used by nalgebra;
+`cargo tree -d` is empty, `cargo deny` reports no duplicate-version warning,
+and the complete release test/parity suite passes. The exact pins prevent a
+future lockfile refresh from silently reintroducing the `syn` 3 split.
 
 ## Owner-approved future work
 
