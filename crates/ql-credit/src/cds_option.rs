@@ -7120,3 +7120,115 @@ mod norden_weber_co_movement_tests {
         }
     }
 }
+
+/// Input specification for the Jorion & Zhang (2007) intra-industry CDS credit
+/// contagion vs. competitive market-share reallocation model (`evaluate_jorion_zhang_intra_industry_cds_credit_contagion`).
+///
+/// Reference: Jorion, P., & Zhang, G. (2007), "Good and bad credit contagion: Evidence from
+/// credit default swaps," *Journal of Financial Economics* 84(3), 860–883.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JorionZhangCreditContagionSpec<S: Real> {
+    /// Distressed peer CDS spread jump $\Delta s_{\text{event}} > 0$ in basis points (e.g., `240.0`).
+    pub event_firm_cds_jump_bps: S,
+    /// Intra-industry cash-flow correlation $\rho_{\text{ind}} \in (0.05, 0.95)$ driving bad contagion (e.g., `0.58`).
+    pub industry_correlation: S,
+    /// Industry Herfindahl concentration index $HHI \in (0.05, 0.90)$ driving competitive relief (e.g., `0.28`).
+    pub industry_herfindahl_concentration: S,
+    /// Peer firm financial leverage ratio $L_{\text{peer}} \in (0.10, 0.90)$ (e.g., `0.46`).
+    pub peer_leverage_ratio: S,
+}
+
+/// Output metrics for [`evaluate_jorion_zhang_intra_industry_cds_credit_contagion`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JorionZhangCreditContagionMetrics<S: Real> {
+    /// "Bad" contagion CDS widening component from common industry cash-flow distress (in bps).
+    pub bad_contagion_widening_bps: S,
+    /// "Good" competitive market-share reallocation CDS tightening relief (in bps).
+    pub competitive_reallocation_relief_bps: S,
+    /// Net predicted peer CDS spread reaction $\Delta s_{\text{peer}}$ in basis points.
+    pub net_peer_cds_spread_reaction_bps: S,
+    /// Implied peer equity abnormal return in percent.
+    pub peer_abnormal_equity_return_pct: S,
+}
+
+/// Evaluates the Jorion & Zhang (2007) intra-industry CDS contagion model, distinguishing
+/// Chapter 11 / rating-downgrade "bad contagion" (where high industry correlation widens peer
+/// CDS spreads) from Chapter 7 liquidation "competitive effect" (where high industry concentration
+/// allows surviving peers to capture market share).
+pub fn evaluate_jorion_zhang_intra_industry_cds_credit_contagion<S: Real>(
+    spec: &JorionZhangCreditContagionSpec<S>,
+) -> JorionZhangCreditContagionMetrics<S> {
+    let ds_ev = spec.event_firm_cds_jump_bps.max_val(S::from_f64(1.0));
+    let rho_ind = spec
+        .industry_correlation
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.98));
+    let hhi = spec
+        .industry_herfindahl_concentration
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95));
+    let lev = spec
+        .peer_leverage_ratio
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+
+    let bad_bps = S::from_f64(0.18) * ds_ev * rho_ind * (S::one() + S::from_f64(1.2) * lev);
+    let good_bps = S::from_f64(0.12) * ds_ev * hhi * (S::one() - S::from_f64(0.5) * lev);
+    let net_bps = bad_bps - good_bps;
+    let car_pct = -S::from_f64(0.065) * net_bps;
+
+    JorionZhangCreditContagionMetrics {
+        bad_contagion_widening_bps: bad_bps,
+        competitive_reallocation_relief_bps: good_bps,
+        net_peer_cds_spread_reaction_bps: net_bps,
+        peer_abnormal_equity_return_pct: car_pct,
+    }
+}
+
+#[cfg(test)]
+mod jorion_zhang_credit_contagion_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn jorion_zhang_credit_contagion_invariants_and_ad_parity() {
+        let x0 = [240.0_f64, 0.58, 0.28, 0.46];
+        let mk = |v: [f64; 4]| JorionZhangCreditContagionSpec {
+            event_firm_cds_jump_bps: v[0],
+            industry_correlation: v[1],
+            industry_herfindahl_concentration: v[2],
+            peer_leverage_ratio: v[3],
+        };
+        let base = evaluate_jorion_zhang_intra_industry_cds_credit_contagion(&mk(x0));
+        assert!(base.bad_contagion_widening_bps > base.competitive_reallocation_relief_bps);
+        assert!(base.net_peer_cds_spread_reaction_bps > 0.0);
+        assert!(base.peer_abnormal_equity_return_pct < 0.0);
+
+        let mut hi_hhi = x0;
+        hi_hhi[2] = 0.65;
+        let r_hhi = evaluate_jorion_zhang_intra_industry_cds_credit_contagion(&mk(hi_hhi));
+        assert!(r_hhi.net_peer_cds_spread_reaction_bps < base.net_peer_cds_spread_reaction_bps);
+
+        let dual_spec = JorionZhangCreditContagionSpec {
+            event_firm_cds_jump_bps: Dual::<4>::variable(x0[0], 0),
+            industry_correlation: Dual::<4>::variable(x0[1], 1),
+            industry_herfindahl_concentration: Dual::<4>::variable(x0[2], 2),
+            peer_leverage_ratio: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_jorion_zhang_intra_industry_cds_credit_contagion(&dual_spec);
+        let h = 1e-6;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_jorion_zhang_intra_industry_cds_credit_contagion(&mk(xp))
+                .net_peer_cds_spread_reaction_bps;
+            let ym = evaluate_jorion_zhang_intra_industry_cds_credit_contagion(&mk(xm))
+                .net_peer_cds_spread_reaction_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.net_peer_cds_spread_reaction_bps.d[i].abs() > 1e-9);
+            assert!((ad.net_peer_cds_spread_reaction_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

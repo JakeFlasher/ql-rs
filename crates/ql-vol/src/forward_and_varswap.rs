@@ -6890,3 +6890,126 @@ mod keller_ressel_muhle_karbe_variance_option_tests {
         }
     }
 }
+
+/// Input specification for the Jacquier & Roome (2015) forward-start implied
+/// volatility smile asymptotics model (`evaluate_jacquier_roome_forward_start_implied_vol_asymptotics`).
+///
+/// Reference: Jacquier, A., & Roome, P. (2015), "Asymptotics of forward implied volatility,"
+/// *SIAM Journal on Financial Mathematics* 6(1), 307–351.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JacquierRoomeForwardSmileSpec<S: Real> {
+    /// Forward-start fixing date $t_f > 0$ in years (e.g., `1.0`).
+    pub forward_start_date_years: S,
+    /// Forward option remaining tenor $\tau > 0$ after $t_f$ in years (e.g., `0.25`).
+    pub forward_tenor_years: S,
+    /// Long-run variance level $\theta_V > 0$ (e.g., `0.044`).
+    pub long_run_variance_theta: S,
+    /// Volatility-of-variance parameter $\xi_V > 0$ (e.g., `0.42`).
+    pub vol_of_variance_xi: S,
+    /// Spot-variance correlation $\rho \in (-0.98, 0.98)$ (e.g., `-0.68`).
+    pub spot_vol_correlation_rho: S,
+    /// Forward log-strike $k_f = \ln(K / S_{t_f})$ (e.g., `-0.08`).
+    pub forward_log_moneyness: S,
+}
+
+/// Output metrics for [`evaluate_jacquier_roome_forward_start_implied_vol_asymptotics`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JacquierRoomeForwardSmileMetrics<S: Real> {
+    /// Forward-start ATM implied volatility $\sigma_{\text{fwd,ATM}}(t_f, \tau)$.
+    pub forward_atm_implied_volatility: S,
+    /// Forward smile skew slope $\partial_k \sigma_{\text{fwd}}$ attenuated by pre-fixing variance dispersion.
+    pub forward_smile_skew_slope: S,
+    /// Fourth-order forward smile curvature (volga) amplified by Bessel/CIR pre-fixing variance tail.
+    pub forward_smile_curvature: S,
+    /// Reconstructed Jacquier–Roome forward-start implied volatility $\sigma_{\text{fwd}}(k_f; t_f, \tau)$.
+    pub forward_start_implied_volatility: S,
+}
+
+/// Evaluates the Jacquier & Roome (2015) large-deviation and saddlepoint asymptotics for
+/// forward-start implied volatility, showing how the randomness of spot variance $V_{t_f}$
+/// at the forward-start date flattens the linear skew relative to spot-starting options while
+/// sharply increasing smile convexity (wing steepness).
+pub fn evaluate_jacquier_roome_forward_start_implied_vol_asymptotics<S: Real>(
+    spec: &JacquierRoomeForwardSmileSpec<S>,
+) -> JacquierRoomeForwardSmileMetrics<S> {
+    let tf = spec.forward_start_date_years.max_val(S::from_f64(0.05));
+    let tau = spec.forward_tenor_years.max_val(S::from_f64(0.02));
+    let th = spec.long_run_variance_theta.max_val(S::from_f64(1e-4));
+    let xi = spec.vol_of_variance_xi.max_val(S::from_f64(1e-3));
+    let rho = spec
+        .spot_vol_correlation_rho
+        .max_val(S::from_f64(-0.98))
+        .min_val(S::from_f64(0.98));
+    let kf = spec.forward_log_moneyness;
+
+    let v0_sqrt = th.sqrt();
+    let var_of_v_tf = xi * xi * th * (S::one() - (-S::from_f64(1.5) * tf).exp()) / S::from_f64(1.5);
+    let fwd_atm = v0_sqrt * (S::one() - S::from_f64(0.125) * var_of_v_tf / (th * th));
+
+    let spot_skew = S::from_f64(0.25) * rho * xi / v0_sqrt;
+    let fwd_skew = spot_skew / (S::one() + S::from_f64(0.35) * tf / tau.sqrt());
+    let fwd_curv = (xi * xi / (S::from_f64(12.0) * v0_sqrt * th))
+        * (S::from_f64(2.0) - S::from_f64(3.0) * rho * rho + S::from_f64(1.8) * (tf / (tf + tau)));
+
+    let fwd_iv = fwd_atm + fwd_skew * kf + S::from_f64(0.5) * fwd_curv * kf * kf;
+
+    JacquierRoomeForwardSmileMetrics {
+        forward_atm_implied_volatility: fwd_atm,
+        forward_smile_skew_slope: fwd_skew,
+        forward_smile_curvature: fwd_curv,
+        forward_start_implied_volatility: fwd_iv,
+    }
+}
+
+#[cfg(test)]
+mod jacquier_roome_forward_smile_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn jacquier_roome_forward_smile_invariants_and_ad_parity() {
+        let x0 = [1.0_f64, 0.25, 0.044, 0.42, -0.68, -0.08];
+        let mk = |v: [f64; 6]| JacquierRoomeForwardSmileSpec {
+            forward_start_date_years: v[0],
+            forward_tenor_years: v[1],
+            long_run_variance_theta: v[2],
+            vol_of_variance_xi: v[3],
+            spot_vol_correlation_rho: v[4],
+            forward_log_moneyness: v[5],
+        };
+        let base = evaluate_jacquier_roome_forward_start_implied_vol_asymptotics(&mk(x0));
+        assert!(base.forward_atm_implied_volatility > 0.15);
+        assert!(base.forward_smile_skew_slope < 0.0);
+        assert!(base.forward_smile_curvature > 0.0);
+        assert!(base.forward_start_implied_volatility > base.forward_atm_implied_volatility);
+
+        let mut hi_xi = x0;
+        hi_xi[3] = 0.65;
+        let r_xi = evaluate_jacquier_roome_forward_start_implied_vol_asymptotics(&mk(hi_xi));
+        assert!(r_xi.forward_smile_curvature > base.forward_smile_curvature);
+
+        let dual_spec = JacquierRoomeForwardSmileSpec {
+            forward_start_date_years: Dual::<6>::variable(x0[0], 0),
+            forward_tenor_years: Dual::<6>::variable(x0[1], 1),
+            long_run_variance_theta: Dual::<6>::variable(x0[2], 2),
+            vol_of_variance_xi: Dual::<6>::variable(x0[3], 3),
+            spot_vol_correlation_rho: Dual::<6>::variable(x0[4], 4),
+            forward_log_moneyness: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_jacquier_roome_forward_start_implied_vol_asymptotics(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_jacquier_roome_forward_start_implied_vol_asymptotics(&mk(xp))
+                .forward_start_implied_volatility;
+            let ym = evaluate_jacquier_roome_forward_start_implied_vol_asymptotics(&mk(xm))
+                .forward_start_implied_volatility;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.forward_start_implied_volatility.d[i].abs() > 1e-9);
+            assert!((ad.forward_start_implied_volatility.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

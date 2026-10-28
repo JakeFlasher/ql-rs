@@ -6507,3 +6507,117 @@ mod monfort_pegoraro_switching_varma_tests {
         }
     }
 }
+
+/// Input specification for the Ang, Piazzesi & Wei (2006) no-arbitrage dynamic
+/// macro-yield-curve GDP growth forecasting model (`evaluate_ang_piazzesi_wei_yield_curve_gdp_growth_forecast`).
+///
+/// Reference: Ang, A., Piazzesi, M., & Wei, M. (2006), "What does the yield curve tell
+/// us about GDP growth?" *Journal of Econometrics* 131(1–2), 359–403.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AngPiazzesiWeiGdpYieldSpec<S: Real> {
+    /// Annualized short rate level factor $r_{1,t} > 0$ (decimal, e.g., `0.042`).
+    pub short_rate_level: S,
+    /// Yield curve term spread $y_{20,t} - y_{1,t}$ (5y minus 1q in decimal, e.g., `0.0115`).
+    pub yield_curve_term_spread: S,
+    /// Current lagged real GDP growth rate $g_t$ (annualized decimal, e.g., `0.024`).
+    pub lagged_gdp_growth: S,
+    /// Market price of level/slope risk parameter $\lambda_{\text{macro}} > 0$ (e.g., `0.32`).
+    pub macro_risk_price_lambda: S,
+    /// Forecast horizon $k > 0$ in quarters (e.g., `4.0`).
+    pub forecast_horizon_quarters: S,
+}
+
+/// Output metrics for [`evaluate_ang_piazzesi_wei_yield_curve_gdp_growth_forecast`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AngPiazzesiWeiGdpYieldMetrics<S: Real> {
+    /// Risk-adjusted expectations-hypothesis slope component of the term spread.
+    pub expectations_slope_component: S,
+    /// Time-varying term premium wedge subtracted to isolate pure macro growth expectations.
+    pub affine_term_premium_wedge: S,
+    /// Short-rate level tightening drag on future GDP growth.
+    pub short_rate_monetary_drag: S,
+    /// No-arbitrage 4-quarter-ahead real GDP growth forecast (annualized decimal).
+    pub forecasted_real_gdp_growth: S,
+}
+
+/// Evaluates the Ang, Piazzesi & Wei (2006) arbitrage-free macro-finance term structure
+/// forecast of real GDP growth, showing that imposing cross-equation no-arbitrage restrictions
+/// and including both the short rate (level) and term spread (slope) outperforms unconstrained
+/// OLS regressions.
+pub fn evaluate_ang_piazzesi_wei_yield_curve_gdp_growth_forecast<S: Real>(
+    spec: &AngPiazzesiWeiGdpYieldSpec<S>,
+) -> AngPiazzesiWeiGdpYieldMetrics<S> {
+    let r_short = spec.short_rate_level.max_val(S::from_f64(1e-4));
+    let spread = spec.yield_curve_term_spread;
+    let g_lag = spec.lagged_gdp_growth;
+    let lam = spec.macro_risk_price_lambda.max_val(S::from_f64(1e-4));
+    let h_q = spec.forecast_horizon_quarters.max_val(S::from_f64(1.0));
+
+    let decay = (-S::from_f64(0.18) * h_q).exp();
+    let tp_wedge =
+        S::from_f64(0.012) * lam * (S::one() - decay) * (S::one() + S::from_f64(4.0) * r_short);
+    let eh_slope = spread - tp_wedge;
+    let r_neutral = S::from_f64(0.035);
+    let mon_drag = S::from_f64(0.38) * (r_short - r_neutral) * decay;
+
+    let g_bar = S::from_f64(0.025);
+    let g_hat = g_bar + S::from_f64(0.32) * (g_lag - g_bar) * decay + S::from_f64(0.65) * eh_slope
+        - mon_drag;
+
+    AngPiazzesiWeiGdpYieldMetrics {
+        expectations_slope_component: eh_slope,
+        affine_term_premium_wedge: tp_wedge,
+        short_rate_monetary_drag: mon_drag,
+        forecasted_real_gdp_growth: g_hat,
+    }
+}
+
+#[cfg(test)]
+mod ang_piazzesi_wei_gdp_yield_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ang_piazzesi_wei_gdp_yield_invariants_and_ad_parity() {
+        let x0 = [0.042_f64, 0.0115, 0.024, 0.32, 4.0];
+        let mk = |v: [f64; 5]| AngPiazzesiWeiGdpYieldSpec {
+            short_rate_level: v[0],
+            yield_curve_term_spread: v[1],
+            lagged_gdp_growth: v[2],
+            macro_risk_price_lambda: v[3],
+            forecast_horizon_quarters: v[4],
+        };
+        let base = evaluate_ang_piazzesi_wei_yield_curve_gdp_growth_forecast(&mk(x0));
+        assert!(base.affine_term_premium_wedge > 0.0);
+        assert!(base.short_rate_monetary_drag > 0.0);
+        assert!(base.forecasted_real_gdp_growth > 0.01);
+
+        let mut steeper_spread = x0;
+        steeper_spread[1] = 0.022;
+        let r_sp = evaluate_ang_piazzesi_wei_yield_curve_gdp_growth_forecast(&mk(steeper_spread));
+        assert!(r_sp.forecasted_real_gdp_growth > base.forecasted_real_gdp_growth);
+
+        let dual_spec = AngPiazzesiWeiGdpYieldSpec {
+            short_rate_level: Dual::<5>::variable(x0[0], 0),
+            yield_curve_term_spread: Dual::<5>::variable(x0[1], 1),
+            lagged_gdp_growth: Dual::<5>::variable(x0[2], 2),
+            macro_risk_price_lambda: Dual::<5>::variable(x0[3], 3),
+            forecast_horizon_quarters: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_ang_piazzesi_wei_yield_curve_gdp_growth_forecast(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_ang_piazzesi_wei_yield_curve_gdp_growth_forecast(&mk(xp))
+                .forecasted_real_gdp_growth;
+            let ym = evaluate_ang_piazzesi_wei_yield_curve_gdp_growth_forecast(&mk(xm))
+                .forecasted_real_gdp_growth;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.forecasted_real_gdp_growth.d[i].abs() > 1e-9);
+            assert!((ad.forecasted_real_gdp_growth.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

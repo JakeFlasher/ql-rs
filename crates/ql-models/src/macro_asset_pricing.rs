@@ -12147,3 +12147,121 @@ mod storesletten_telmer_yaron_olg_tests {
         }
     }
 }
+
+/// Input configuration for the Mankiw & Zeldes (1991) stockholder vs. non-stockholder
+/// consumption segmentation SDF model (`evaluate_mankiw_zeldes_stockholder_consumption_segmentation_sdf`).
+///
+/// Reference: Mankiw, N. G., & Zeldes, S. P. (1991), "The consumption of stockholders and
+/// nonstockholders," *Journal of Financial Economics* 29(1), 97–112.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MankiwZeldesStockholderConfig<S: Real> {
+    /// Aggregate per-capita consumption volatility $\sigma_{C,\text{agg}} > 0$ (e.g., `0.018`).
+    pub aggregate_consumption_volatility: S,
+    /// Stockholder consumption volatility ratio $\sigma_{C,\text{SH}} / \sigma_{C,\text{agg}} > 1$ (e.g., `1.85`).
+    pub stockholder_volatility_multiplier: S,
+    /// Correlation of stockholder consumption growth with excess equity returns $\rho_{C_{\text{SH}}, R_m} \in (0.1, 0.99)$ (e.g., `0.68`).
+    pub stockholder_return_correlation: S,
+    /// Aggregate equity market volatility $\sigma_M > 0$ (e.g., `0.17`).
+    pub equity_market_volatility: S,
+    /// Stockholder relative risk aversion $\gamma_{\text{SH}} > 0$ (e.g., `9.5`).
+    pub stockholder_risk_aversion: S,
+}
+
+/// Output report for [`evaluate_mankiw_zeldes_stockholder_consumption_segmentation_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MankiwZeldesStockholderReport<S: Real> {
+    /// Naive aggregate-consumption CCAPM equity premium in basis points.
+    pub aggregate_ccapm_equity_premium_bps: S,
+    /// Stockholder consumption covariance with equity returns (in $\text{bps}^2$ / decimal).
+    pub stockholder_return_covariance: S,
+    /// Segmentation equity premium amplification factor relative to aggregate CCAPM ($> 2.5$).
+    pub segmentation_amplification_ratio: S,
+    /// Equilibrium Mankiw–Zeldes stockholder-priced equity risk premium in basis points.
+    pub mankiw_zeldes_equity_premium_bps: S,
+}
+
+/// Evaluates the Mankiw & Zeldes (1991) limited-participation stockholder CCAPM SDF,
+/// demonstrating that because stockholders' consumption is both substantially more volatile
+/// and three times more correlated with equity returns than aggregate NIPA consumption,
+/// pricing equities off the Euler equation of actual market participants resolves a large
+/// fraction of the Mehra–Prescott equity premium puzzle.
+pub fn evaluate_mankiw_zeldes_stockholder_consumption_segmentation_sdf<S: Real>(
+    cfg: &MankiwZeldesStockholderConfig<S>,
+) -> MankiwZeldesStockholderReport<S> {
+    let sig_agg = cfg
+        .aggregate_consumption_volatility
+        .max_val(S::from_f64(1e-3));
+    let mult_sh = cfg
+        .stockholder_volatility_multiplier
+        .max_val(S::from_f64(1.05));
+    let rho_sh = cfg
+        .stockholder_return_correlation
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.99));
+    let sig_m = cfg.equity_market_volatility.max_val(S::from_f64(0.02));
+    let gam = cfg.stockholder_risk_aversion.max_val(S::from_f64(0.50));
+
+    let rho_agg = S::from_f64(0.35) * rho_sh;
+    let agg_bps = S::from_f64(10_000.0) * gam * sig_agg * sig_m * rho_agg;
+
+    let sig_sh = sig_agg * mult_sh;
+    let cov_sh = sig_sh * sig_m * rho_sh;
+    let mz_bps = S::from_f64(10_000.0) * gam * cov_sh;
+    let amp_ratio = mz_bps / agg_bps;
+
+    MankiwZeldesStockholderReport {
+        aggregate_ccapm_equity_premium_bps: agg_bps,
+        stockholder_return_covariance: cov_sh,
+        segmentation_amplification_ratio: amp_ratio,
+        mankiw_zeldes_equity_premium_bps: mz_bps,
+    }
+}
+
+#[cfg(test)]
+mod mankiw_zeldes_stockholder_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn mankiw_zeldes_stockholder_invariants_and_ad_parity() {
+        let x0 = [0.018_f64, 1.85, 0.68, 0.17, 9.5];
+        let mk = |v: [f64; 5]| MankiwZeldesStockholderConfig {
+            aggregate_consumption_volatility: v[0],
+            stockholder_volatility_multiplier: v[1],
+            stockholder_return_correlation: v[2],
+            equity_market_volatility: v[3],
+            stockholder_risk_aversion: v[4],
+        };
+        let base = evaluate_mankiw_zeldes_stockholder_consumption_segmentation_sdf(&mk(x0));
+        assert!(base.segmentation_amplification_ratio > 3.0);
+        assert!(base.mankiw_zeldes_equity_premium_bps > base.aggregate_ccapm_equity_premium_bps);
+
+        let mut hi_mult = x0;
+        hi_mult[1] = 2.25;
+        let r_m = evaluate_mankiw_zeldes_stockholder_consumption_segmentation_sdf(&mk(hi_mult));
+        assert!(r_m.mankiw_zeldes_equity_premium_bps > base.mankiw_zeldes_equity_premium_bps);
+
+        let dual_cfg = MankiwZeldesStockholderConfig {
+            aggregate_consumption_volatility: Dual::<5>::variable(x0[0], 0),
+            stockholder_volatility_multiplier: Dual::<5>::variable(x0[1], 1),
+            stockholder_return_correlation: Dual::<5>::variable(x0[2], 2),
+            equity_market_volatility: Dual::<5>::variable(x0[3], 3),
+            stockholder_risk_aversion: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_mankiw_zeldes_stockholder_consumption_segmentation_sdf(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_mankiw_zeldes_stockholder_consumption_segmentation_sdf(&mk(xp))
+                .mankiw_zeldes_equity_premium_bps;
+            let ym = evaluate_mankiw_zeldes_stockholder_consumption_segmentation_sdf(&mk(xm))
+                .mankiw_zeldes_equity_premium_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.mankiw_zeldes_equity_premium_bps.d[i].abs() > 1e-9);
+            assert!((ad.mankiw_zeldes_equity_premium_bps.d[i] - fd).abs() < 1e-3);
+        }
+    }
+}

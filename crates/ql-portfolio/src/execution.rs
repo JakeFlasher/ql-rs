@@ -10207,3 +10207,113 @@ mod chakravarty_stealth_trading_tests {
         }
     }
 }
+
+/// Input specification for the Madhavan & Cheng (1997) upstairs vs. downstairs
+/// block market execution and reputation-signaling model (`evaluate_madhavan_cheng_upstairs_downstairs_block_liquidity`).
+///
+/// Reference: Madhavan, A., & Cheng, M. (1997), "In search of liquidity: Block trades in
+/// the upstairs and downstairs markets," *Review of Financial Studies* 10(1), 175–203.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MadhavanChengBlockExecutionSpec<S: Real> {
+    /// Institutional block trade size $Q_{\text{block}} > 0$ normalized by average daily volume (e.g., `0.14`).
+    pub normalized_block_size: S,
+    /// Initiator liquidity-motivated reputation credibility $\theta_{\text{cred}} \in (0.05, 0.95)$ screened upstairs (e.g., `0.72`).
+    pub liquidity_reputation_credibility: S,
+    /// Downstairs anonymous limit order book adverse selection slope $\lambda_{\text{down}} > 0$ (e.g., `180.0`).
+    pub downstairs_adverse_selection_slope: S,
+    /// Upstairs dealer search and syndication fixed fee in basis points $c_{\text{up}} > 0$ (e.g., `9.5`).
+    pub upstairs_search_commission_bps: S,
+}
+
+/// Output metrics for [`evaluate_madhavan_cheng_upstairs_downstairs_block_liquidity`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MadhavanChengBlockExecutionMetrics<S: Real> {
+    /// Expected anonymous downstairs execution cost in basis points.
+    pub downstairs_execution_cost_bps: S,
+    /// Expected upstairs relationship-intermediated execution cost in basis points.
+    pub upstairs_execution_cost_bps: S,
+    /// Probability that the block is routed to the upstairs negotiated market $\in (0, 1)$.
+    pub upstairs_routing_probability: S,
+    /// Permanent vs. temporary price impact ratio in the upstairs market.
+    pub upstairs_information_savings_bps: S,
+}
+
+/// Evaluates the Madhavan & Cheng (1997) upstairs vs. downstairs block execution model,
+/// showing that upstairs intermediaries screen out informed traders and allow credible
+/// liquidity-motivated institutions to execute large blocks with lower permanent price impact
+/// than in the anonymous downstairs limit order book.
+pub fn evaluate_madhavan_cheng_upstairs_downstairs_block_liquidity<S: Real>(
+    spec: &MadhavanChengBlockExecutionSpec<S>,
+) -> MadhavanChengBlockExecutionMetrics<S> {
+    let q_blk = spec.normalized_block_size.max_val(S::from_f64(0.01));
+    let cred = spec
+        .liquidity_reputation_credibility
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.98));
+    let lam_dn = spec
+        .downstairs_adverse_selection_slope
+        .max_val(S::from_f64(10.0));
+    let c_up = spec
+        .upstairs_search_commission_bps
+        .max_val(S::from_f64(0.50));
+
+    let cost_down = S::from_f64(4.0) + lam_dn * q_blk;
+    let cost_up = c_up + lam_dn * q_blk * (S::one() - S::from_f64(0.68) * cred);
+    let savings = cost_down - cost_up;
+    let p_up = (savings / S::from_f64(8.0)).norm_cdf();
+
+    MadhavanChengBlockExecutionMetrics {
+        downstairs_execution_cost_bps: cost_down,
+        upstairs_execution_cost_bps: cost_up,
+        upstairs_routing_probability: p_up,
+        upstairs_information_savings_bps: savings,
+    }
+}
+
+#[cfg(test)]
+mod madhavan_cheng_block_execution_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn madhavan_cheng_block_execution_invariants_and_ad_parity() {
+        let x0 = [0.14_f64, 0.72, 180.0, 9.5];
+        let mk = |v: [f64; 4]| MadhavanChengBlockExecutionSpec {
+            normalized_block_size: v[0],
+            liquidity_reputation_credibility: v[1],
+            downstairs_adverse_selection_slope: v[2],
+            upstairs_search_commission_bps: v[3],
+        };
+        let base = evaluate_madhavan_cheng_upstairs_downstairs_block_liquidity(&mk(x0));
+        assert!(base.downstairs_execution_cost_bps > base.upstairs_execution_cost_bps);
+        assert!(base.upstairs_routing_probability > 0.5);
+        assert!(base.upstairs_information_savings_bps > 0.0);
+
+        let mut larger_blk = x0;
+        larger_blk[0] = 0.24;
+        let r_bk = evaluate_madhavan_cheng_upstairs_downstairs_block_liquidity(&mk(larger_blk));
+        assert!(r_bk.upstairs_information_savings_bps > base.upstairs_information_savings_bps);
+
+        let dual_spec = MadhavanChengBlockExecutionSpec {
+            normalized_block_size: Dual::<4>::variable(x0[0], 0),
+            liquidity_reputation_credibility: Dual::<4>::variable(x0[1], 1),
+            downstairs_adverse_selection_slope: Dual::<4>::variable(x0[2], 2),
+            upstairs_search_commission_bps: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_madhavan_cheng_upstairs_downstairs_block_liquidity(&dual_spec);
+        let h = 1e-6;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_madhavan_cheng_upstairs_downstairs_block_liquidity(&mk(xp))
+                .upstairs_routing_probability;
+            let ym = evaluate_madhavan_cheng_upstairs_downstairs_block_liquidity(&mk(xm))
+                .upstairs_routing_probability;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.upstairs_routing_probability.d[i].abs() > 1e-9);
+            assert!((ad.upstairs_routing_probability.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

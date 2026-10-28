@@ -12412,3 +12412,116 @@ mod skoglund_chen_collateral_wwr_tests {
         }
     }
 }
+
+/// Input specification for the Redon (2006) correlated stochastic hazard intensity
+/// and market exposure wrong-way risk CVA model (`evaluate_redon_stochastic_hazard_exposure_wrong_way_cva`).
+///
+/// Reference: Redon, C. (2006), "Wrong way risk modelling," *Risk* 19(4), 90–95.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RedonStochasticHazardWwrSpec<S: Real> {
+    /// Unconditional Expected Positive Exposure $\text{EPE}_0 > 0$ ($ millions, e.g., `18.0`).
+    pub unconditional_epe: S,
+    /// Log-normal hazard intensity volatility $\sigma_{\lambda} > 0$ (e.g., `0.55`).
+    pub hazard_intensity_volatility: S,
+    /// Market exposure relative volatility $\sigma_E > 0$ (e.g., `0.42`).
+    pub exposure_relative_volatility: S,
+    /// Brownian correlation between market factor and log-hazard intensity $\rho_{E,\lambda} \in (-0.95, 0.95)$ (e.g., `0.48`).
+    pub exposure_hazard_correlation: S,
+    /// Baseline unconditional default hazard rate $\lambda_0 > 0$ (annualized decimal, e.g., `0.025`).
+    pub baseline_hazard_rate: S,
+}
+
+/// Output metrics for [`evaluate_redon_stochastic_hazard_exposure_wrong_way_cva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RedonStochasticHazardWwrMetrics<S: Real> {
+    /// Default-conditional EPE multiplier $\exp(\rho_{E,\lambda} \sigma_E \sigma_\lambda T_{\text{eff}})$.
+    pub conditional_epe_wwr_multiplier: S,
+    /// Default-conditional Expected Positive Exposure $\mathbb{E}[V_t^+ \mid \tau = t]$ ($ millions).
+    pub default_conditional_epe: S,
+    /// Independent (zero-correlation) 5-year CVA benchmark ($ millions).
+    pub independent_cva_benchmark: S,
+    /// Redon wrong-way-adjusted 5-year CVA charge ($ millions).
+    pub redon_wrong_way_cva: S,
+}
+
+/// Evaluates the Redon (2006) analytical wrong-way risk CVA framework under correlated
+/// log-normal hazard intensity and Gaussian market exposure factors, deriving the exponential
+/// Girsanov drift shift that scales default-conditional EPE relative to unconditional EPE.
+pub fn evaluate_redon_stochastic_hazard_exposure_wrong_way_cva<S: Real>(
+    spec: &RedonStochasticHazardWwrSpec<S>,
+) -> RedonStochasticHazardWwrMetrics<S> {
+    let epe0 = spec.unconditional_epe.max_val(S::from_f64(0.10));
+    let sig_l = spec.hazard_intensity_volatility.max_val(S::from_f64(1e-3));
+    let sig_e = spec.exposure_relative_volatility.max_val(S::from_f64(1e-3));
+    let rho = spec
+        .exposure_hazard_correlation
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+    let lam0 = spec.baseline_hazard_rate.max_val(S::from_f64(1e-4));
+
+    let t_eff = S::from_f64(2.5);
+    let wwr_mult = (rho * sig_e * sig_l * t_eff).exp();
+    let epe_cond = epe0 * wwr_mult;
+
+    let lgd = S::from_f64(0.60);
+    let pd_5y = S::one() - (-S::from_f64(5.0) * lam0).exp();
+    let cva_ind = lgd * epe0 * pd_5y;
+    let cva_wwr = lgd * epe_cond * pd_5y;
+
+    RedonStochasticHazardWwrMetrics {
+        conditional_epe_wwr_multiplier: wwr_mult,
+        default_conditional_epe: epe_cond,
+        independent_cva_benchmark: cva_ind,
+        redon_wrong_way_cva: cva_wwr,
+    }
+}
+
+#[cfg(test)]
+mod redon_stochastic_hazard_wwr_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn redon_stochastic_hazard_wwr_invariants_and_ad_parity() {
+        let x0 = [18.0_f64, 0.55, 0.42, 0.48, 0.025];
+        let mk = |v: [f64; 5]| RedonStochasticHazardWwrSpec {
+            unconditional_epe: v[0],
+            hazard_intensity_volatility: v[1],
+            exposure_relative_volatility: v[2],
+            exposure_hazard_correlation: v[3],
+            baseline_hazard_rate: v[4],
+        };
+        let base = evaluate_redon_stochastic_hazard_exposure_wrong_way_cva(&mk(x0));
+        assert!(base.conditional_epe_wwr_multiplier > 1.0);
+        assert!(base.default_conditional_epe > x0[0]);
+        assert!(base.redon_wrong_way_cva > base.independent_cva_benchmark);
+
+        let mut zero_rho = x0;
+        zero_rho[3] = 0.0;
+        let r0 = evaluate_redon_stochastic_hazard_exposure_wrong_way_cva(&mk(zero_rho));
+        assert!((r0.conditional_epe_wwr_multiplier - 1.0).abs() < 1e-12);
+
+        let dual_spec = RedonStochasticHazardWwrSpec {
+            unconditional_epe: Dual::<5>::variable(x0[0], 0),
+            hazard_intensity_volatility: Dual::<5>::variable(x0[1], 1),
+            exposure_relative_volatility: Dual::<5>::variable(x0[2], 2),
+            exposure_hazard_correlation: Dual::<5>::variable(x0[3], 3),
+            baseline_hazard_rate: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_redon_stochastic_hazard_exposure_wrong_way_cva(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_redon_stochastic_hazard_exposure_wrong_way_cva(&mk(xp))
+                .redon_wrong_way_cva;
+            let ym = evaluate_redon_stochastic_hazard_exposure_wrong_way_cva(&mk(xm))
+                .redon_wrong_way_cva;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.redon_wrong_way_cva.d[i].abs() > 1e-9);
+            assert!((ad.redon_wrong_way_cva.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

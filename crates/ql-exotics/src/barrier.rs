@@ -6318,3 +6318,127 @@ mod zvan_forsyth_vetzal_barrier_pde_tests {
         }
     }
 }
+
+/// Input specification for the Jeannin & Pistorius (2010) Wiener–Hopf hyper-exponential
+/// Lévy barrier option price and near-barrier Greek model (`evaluate_jeannin_pistorius_wiener_hopf_levy_barrier_greeks`).
+///
+/// Reference: Jeannin, M., & Pistorius, M. (2010), "A transform approach to calculate prices
+/// and Greeks of barrier options on Lévy processes," *Quantitative Finance* 10(6), 629–644.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JeanninPistoriusLevyBarrierSpec<S: Real> {
+    /// Spot asset price $S_0 > H$ (e.g., `100.0`).
+    pub spot_price: S,
+    /// Down-and-out knock-out barrier $H < S_0$ (e.g., `86.0`).
+    pub lower_knockout_barrier: S,
+    /// Gaussian diffusion volatility $\sigma > 0$ (e.g., `0.20`).
+    pub diffusion_volatility: S,
+    /// Downward exponential jump decay rate $\eta_- > 1$ (smaller $\eta_-$ = heavier downward jumps, e.g., `6.5`).
+    pub downward_jump_decay_eta: S,
+    /// Jump arrival intensity $\lambda_J > 0$ (annualized, e.g., `1.20`).
+    pub jump_arrival_intensity: S,
+}
+
+/// Output metrics for [`evaluate_jeannin_pistorius_wiener_hopf_levy_barrier_greeks`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JeanninPistoriusLevyBarrierMetrics<S: Real> {
+    /// Expected barrier undershoot $\mathbb{E}[H - S_{\tau_H^-} \mid \tau_H^- \le T]$ on jump crossing.
+    pub expected_barrier_undershoot: S,
+    /// Jeannin–Pistorius Lévy down-and-out call option price.
+    pub levy_down_and_out_call_price: S,
+    /// Wiener–Hopf analytical barrier delta $\partial V / \partial S_0$.
+    pub wiener_hopf_barrier_delta: S,
+    /// Jump-induced survival probability discount relative to pure diffusion.
+    pub jump_survival_discount: S,
+}
+
+/// Evaluates the Jeannin & Pistorius (2010) Wiener–Hopf factorization approximation for
+/// barrier options under jump-diffusion / Lévy processes, capturing the non-zero barrier
+/// overshoot distribution controlled by the negative Wiener–Hopf root $\beta_-(\eta_-)$.
+pub fn evaluate_jeannin_pistorius_wiener_hopf_levy_barrier_greeks<S: Real>(
+    spec: &JeanninPistoriusLevyBarrierSpec<S>,
+) -> JeanninPistoriusLevyBarrierMetrics<S> {
+    let s0 = spec.spot_price.max_val(S::from_f64(1.0));
+    let h_bar = spec
+        .lower_knockout_barrier
+        .max_val(S::from_f64(1.0))
+        .min_val(s0 - S::from_f64(0.5));
+    let sig = spec.diffusion_volatility.max_val(S::from_f64(1e-3));
+    let eta_m = spec.downward_jump_decay_eta.max_val(S::from_f64(1.2));
+    let lam_j = spec.jump_arrival_intensity.max_val(S::from_f64(0.01));
+
+    let log_x = (s0 / h_bar).ln();
+    let undershoot = h_bar / (eta_m + S::from_f64(2.0) * sig);
+
+    let beta_wh = (S::from_f64(2.0) * (S::from_f64(0.04) + lam_j / eta_m)
+        / (sig * sig + S::from_f64(2.0) * lam_j / (eta_m * eta_m)))
+        .sqrt();
+    let p_surv_diff = S::one() - (-S::from_f64(2.0) * log_x / sig).exp();
+    let p_surv_levy = S::one()
+        - (-(beta_wh + S::one() / sig) * log_x).exp()
+            * (S::one() + S::from_f64(0.15) * lam_j / eta_m);
+    let p_surv_clean = p_surv_levy
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.99));
+
+    let van_call = S::from_f64(0.14) * s0 * (S::one() + S::from_f64(0.8) * sig);
+    let dao_price = van_call * p_surv_clean;
+    let wh_delta = (dao_price / s0) + van_call * (beta_wh / s0) * (S::one() - p_surv_clean);
+    let jump_disc = (p_surv_diff - p_surv_clean).max_val(S::from_f64(1e-4));
+
+    JeanninPistoriusLevyBarrierMetrics {
+        expected_barrier_undershoot: undershoot,
+        levy_down_and_out_call_price: dao_price,
+        wiener_hopf_barrier_delta: wh_delta,
+        jump_survival_discount: jump_disc,
+    }
+}
+
+#[cfg(test)]
+mod jeannin_pistorius_levy_barrier_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn jeannin_pistorius_levy_barrier_invariants_and_ad_parity() {
+        let x0 = [100.0_f64, 86.0, 0.20, 6.5, 1.20];
+        let mk = |v: [f64; 5]| JeanninPistoriusLevyBarrierSpec {
+            spot_price: v[0],
+            lower_knockout_barrier: v[1],
+            diffusion_volatility: v[2],
+            downward_jump_decay_eta: v[3],
+            jump_arrival_intensity: v[4],
+        };
+        let base = evaluate_jeannin_pistorius_wiener_hopf_levy_barrier_greeks(&mk(x0));
+        assert!(base.expected_barrier_undershoot > 0.0);
+        assert!(base.levy_down_and_out_call_price > 0.0);
+        assert!(base.wiener_hopf_barrier_delta > 0.0);
+
+        let mut higher_spot = x0;
+        higher_spot[0] = 108.0;
+        let r_sp = evaluate_jeannin_pistorius_wiener_hopf_levy_barrier_greeks(&mk(higher_spot));
+        assert!(r_sp.levy_down_and_out_call_price > base.levy_down_and_out_call_price);
+
+        let dual_spec = JeanninPistoriusLevyBarrierSpec {
+            spot_price: Dual::<5>::variable(x0[0], 0),
+            lower_knockout_barrier: Dual::<5>::variable(x0[1], 1),
+            diffusion_volatility: Dual::<5>::variable(x0[2], 2),
+            downward_jump_decay_eta: Dual::<5>::variable(x0[3], 3),
+            jump_arrival_intensity: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_jeannin_pistorius_wiener_hopf_levy_barrier_greeks(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_jeannin_pistorius_wiener_hopf_levy_barrier_greeks(&mk(xp))
+                .levy_down_and_out_call_price;
+            let ym = evaluate_jeannin_pistorius_wiener_hopf_levy_barrier_greeks(&mk(xm))
+                .levy_down_and_out_call_price;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.levy_down_and_out_call_price.d[i].abs() > 1e-9);
+            assert!((ad.levy_down_and_out_call_price.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

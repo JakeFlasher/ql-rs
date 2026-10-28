@@ -7238,3 +7238,120 @@ mod swindle_generation_stack_spread_tests {
         }
     }
 }
+
+/// Input specification for the Emery & Liu (2002) cointegrated electricity and
+/// natural gas futures spark-spread error-correction model (`evaluate_emery_liu_cointegrated_spark_spread_mean_reversion`).
+///
+/// Reference: Emery, G. W., & Liu, Q. (2002), "An analysis of the relationship between
+/// electricity and natural gas futures prices," *Journal of Futures Markets* 22(2), 95–116.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EmeryLiuCointegratedSparkSpec<S: Real> {
+    /// Current electricity futures price $F_{E,t} > 0$ ($/MWh, e.g., `58.0`).
+    pub electricity_futures_price: S,
+    /// Current natural gas futures price $F_{G,t} > 0$ ($/MMBtu, e.g., `4.80`).
+    pub natural_gas_futures_price: S,
+    /// Long-run cointegrating heat rate $\beta_{\text{HR}} > 0$ (MMBtu/MWh, e.g., `8.5`).
+    pub cointegrating_heat_rate: S,
+    /// Error-correction mean-reversion speed $\kappa_{\text{ECM}} > 0$ (annualized, e.g., `2.40`).
+    pub error_correction_speed: S,
+    /// Short-run spark-spread diffusion volatility $\sigma_{\text{spark}} > 0$ ($/MWh, e.g., `16.0`).
+    pub spark_spread_volatility: S,
+}
+
+/// Output metrics for [`evaluate_emery_liu_cointegrated_spark_spread_mean_reversion`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EmeryLiuCointegratedSparkMetrics<S: Real> {
+    /// Instantaneous spark-spread cointegration disequilibrium $z_t = F_{E,t} - \alpha_0 - \beta_{\text{HR}} F_{G,t}$ ($/MWh).
+    pub cointegration_disequilibrium_mwh: S,
+    /// 6-month error-corrected expected spark spread ($/MWh).
+    pub expected_spark_spread_6m: S,
+    /// Cointegration variance-reduction factor relative to non-cointegrated random walks.
+    pub cointegration_variance_dampening: S,
+    /// 6-month European spark-spread call option value ($/MWh).
+    pub cointegrated_spark_call_value: S,
+}
+
+/// Evaluates the Emery & Liu (2002) cointegrated electricity–natural gas spark-spread
+/// model, demonstrating that long-run marginal-generation cointegration pulls transient
+/// spark-spread excursions back toward equilibrium and compresses multi-month spread option variance.
+pub fn evaluate_emery_liu_cointegrated_spark_spread_mean_reversion<S: Real>(
+    spec: &EmeryLiuCointegratedSparkSpec<S>,
+) -> EmeryLiuCointegratedSparkMetrics<S> {
+    let f_e = spec.electricity_futures_price.max_val(S::from_f64(1.0));
+    let f_g = spec.natural_gas_futures_price.max_val(S::from_f64(0.20));
+    let hr = spec.cointegrating_heat_rate.max_val(S::from_f64(3.0));
+    let kap = spec.error_correction_speed.max_val(S::from_f64(0.10));
+    let sig_s = spec.spark_spread_volatility.max_val(S::from_f64(0.50));
+
+    let eq_margin = S::from_f64(12.0);
+    let sp_now = f_e - hr * f_g;
+    let diseq = sp_now - eq_margin;
+
+    let t = S::from_f64(0.50);
+    let decay = (-kap * t).exp();
+    let e_sp = eq_margin + diseq * decay;
+
+    let var_damp = (S::one() - (-S::from_f64(2.0) * kap * t).exp()) / (S::from_f64(2.0) * kap * t);
+    let std_t = sig_s * (t * var_damp).sqrt();
+
+    let strike_margin = S::from_f64(10.0);
+    let d = (e_sp - strike_margin) / std_t;
+    let call_val = (e_sp - strike_margin) * d.norm_cdf() + std_t * d.norm_pdf();
+
+    EmeryLiuCointegratedSparkMetrics {
+        cointegration_disequilibrium_mwh: diseq,
+        expected_spark_spread_6m: e_sp,
+        cointegration_variance_dampening: var_damp,
+        cointegrated_spark_call_value: call_val,
+    }
+}
+
+#[cfg(test)]
+mod emery_liu_cointegrated_spark_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn emery_liu_cointegrated_spark_invariants_and_ad_parity() {
+        let x0 = [58.0_f64, 4.80, 8.5, 2.40, 16.0];
+        let mk = |v: [f64; 5]| EmeryLiuCointegratedSparkSpec {
+            electricity_futures_price: v[0],
+            natural_gas_futures_price: v[1],
+            cointegrating_heat_rate: v[2],
+            error_correction_speed: v[3],
+            spark_spread_volatility: v[4],
+        };
+        let base = evaluate_emery_liu_cointegrated_spark_spread_mean_reversion(&mk(x0));
+        assert!(base.cointegration_disequilibrium_mwh > 0.0);
+        assert!(base.cointegration_variance_dampening < 1.0);
+        assert!(base.cointegrated_spark_call_value > 0.0);
+
+        let mut faster_ecm = x0;
+        faster_ecm[3] = 4.20;
+        let r_ec = evaluate_emery_liu_cointegrated_spark_spread_mean_reversion(&mk(faster_ecm));
+        assert!(r_ec.cointegration_variance_dampening < base.cointegration_variance_dampening);
+
+        let dual_spec = EmeryLiuCointegratedSparkSpec {
+            electricity_futures_price: Dual::<5>::variable(x0[0], 0),
+            natural_gas_futures_price: Dual::<5>::variable(x0[1], 1),
+            cointegrating_heat_rate: Dual::<5>::variable(x0[2], 2),
+            error_correction_speed: Dual::<5>::variable(x0[3], 3),
+            spark_spread_volatility: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_emery_liu_cointegrated_spark_spread_mean_reversion(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_emery_liu_cointegrated_spark_spread_mean_reversion(&mk(xp))
+                .cointegrated_spark_call_value;
+            let ym = evaluate_emery_liu_cointegrated_spark_spread_mean_reversion(&mk(xm))
+                .cointegrated_spark_call_value;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.cointegrated_spark_call_value.d[i].abs() > 1e-9);
+            assert!((ad.cointegrated_spark_call_value.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -11787,3 +11787,115 @@ mod huang_tauchen_jump_contribution_tests {
         }
     }
 }
+
+/// Input specification for the McAleer & Medeiros (2008) Multiple-Regime Smooth
+/// Transition Heterogeneous Autoregressive (HARST) realized volatility model (`evaluate_mcaleer_medeiros_multiple_regime_smooth_transition_har`).
+///
+/// Reference: McAleer, M., & Medeiros, M. C. (2008), "A multiple regime smooth transition
+/// Heterogeneous Autoregressive model for long memory and asymmetries," *Econometric Reviews* 27(1–3), 10–45.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct McAleerMedeirosHarstSpec<S: Real> {
+    /// Daily realized volatility $RV_{t}^{(d)} > 0$ (annualized decimal, e.g., `0.18`).
+    pub daily_realized_vol: S,
+    /// Weekly average realized volatility $RV_{t}^{(w)} > 0$ (annualized decimal, e.g., `0.165`).
+    pub weekly_realized_vol: S,
+    /// Monthly average realized volatility $RV_{t}^{(m)} > 0$ (annualized decimal, e.g., `0.155`).
+    pub monthly_realized_vol: S,
+    /// Standardized return transition variable $z_{t} = r_t / \sqrt{RV_t}$ (negative in crash regime, e.g., `-1.45`).
+    pub return_transition_z: S,
+    /// Logistic smooth-transition slope $\gamma_{\text{ST}} > 0$ (e.g., `2.20`).
+    pub smooth_transition_slope: S,
+}
+
+/// Output metrics for [`evaluate_mcaleer_medeiros_multiple_regime_smooth_transition_har`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct McAleerMedeirosHarstMetrics<S: Real> {
+    /// Baseline linear HAR realized volatility forecast.
+    pub linear_har_forecast: S,
+    /// Smooth logistic crash-regime transition weight $G(z_t; \gamma_{\text{ST}}, c) \in (0, 1)$.
+    pub crash_regime_transition_weight: S,
+    /// Asymmetric regime-persistence surcharge added during market downturns.
+    pub regime_asymmetry_surcharge: S,
+    /// Total McAleer–Medeiros HARST next-period realized volatility forecast.
+    pub harst_realized_vol_forecast: S,
+}
+
+/// Evaluates the McAleer & Medeiros (2008) HARST model, nesting Corsi's multi-horizon HAR
+/// cascade within a logistic smooth-transition architecture that increases short- and medium-horizon
+/// volatility persistence when standardized returns cross negative stress thresholds.
+pub fn evaluate_mcaleer_medeiros_multiple_regime_smooth_transition_har<S: Real>(
+    spec: &McAleerMedeirosHarstSpec<S>,
+) -> McAleerMedeirosHarstMetrics<S> {
+    let rv_d = spec.daily_realized_vol.max_val(S::from_f64(1e-3));
+    let rv_w = spec.weekly_realized_vol.max_val(S::from_f64(1e-3));
+    let rv_m = spec.monthly_realized_vol.max_val(S::from_f64(1e-3));
+    let z_ret = spec.return_transition_z;
+    let gam_st = spec.smooth_transition_slope.max_val(S::from_f64(0.10));
+
+    let lin_har = S::from_f64(0.015)
+        + S::from_f64(0.38) * rv_d
+        + S::from_f64(0.34) * rv_w
+        + S::from_f64(0.22) * rv_m;
+
+    let c_thresh = S::from_f64(-0.50);
+    let g_weight = S::one() / (S::one() + (gam_st * (z_ret - c_thresh)).exp());
+    let asym_surch = g_weight * (S::from_f64(0.24) * rv_d + S::from_f64(0.14) * rv_w);
+    let harst_fcst = lin_har + asym_surch;
+
+    McAleerMedeirosHarstMetrics {
+        linear_har_forecast: lin_har,
+        crash_regime_transition_weight: g_weight,
+        regime_asymmetry_surcharge: asym_surch,
+        harst_realized_vol_forecast: harst_fcst,
+    }
+}
+
+#[cfg(test)]
+mod mcaleer_medeiros_harst_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn mcaleer_medeiros_harst_invariants_and_ad_parity() {
+        let x0 = [0.18_f64, 0.165, 0.155, -1.45, 2.20];
+        let mk = |v: [f64; 5]| McAleerMedeirosHarstSpec {
+            daily_realized_vol: v[0],
+            weekly_realized_vol: v[1],
+            monthly_realized_vol: v[2],
+            return_transition_z: v[3],
+            smooth_transition_slope: v[4],
+        };
+        let base = evaluate_mcaleer_medeiros_multiple_regime_smooth_transition_har(&mk(x0));
+        assert!(base.crash_regime_transition_weight > 0.5);
+        assert!(base.regime_asymmetry_surcharge > 0.0);
+        assert!(base.harst_realized_vol_forecast > base.linear_har_forecast);
+
+        let mut pos_ret = x0;
+        pos_ret[3] = 1.20;
+        let r_pos = evaluate_mcaleer_medeiros_multiple_regime_smooth_transition_har(&mk(pos_ret));
+        assert!(r_pos.harst_realized_vol_forecast < base.harst_realized_vol_forecast);
+
+        let dual_spec = McAleerMedeirosHarstSpec {
+            daily_realized_vol: Dual::<5>::variable(x0[0], 0),
+            weekly_realized_vol: Dual::<5>::variable(x0[1], 1),
+            monthly_realized_vol: Dual::<5>::variable(x0[2], 2),
+            return_transition_z: Dual::<5>::variable(x0[3], 3),
+            smooth_transition_slope: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_mcaleer_medeiros_multiple_regime_smooth_transition_har(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_mcaleer_medeiros_multiple_regime_smooth_transition_har(&mk(xp))
+                .harst_realized_vol_forecast;
+            let ym = evaluate_mcaleer_medeiros_multiple_regime_smooth_transition_har(&mk(xm))
+                .harst_realized_vol_forecast;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.harst_realized_vol_forecast.d[i].abs() > 1e-9);
+            assert!((ad.harst_realized_vol_forecast.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

@@ -5906,3 +5906,116 @@ mod kish_livingston_callable_bond_tests {
         }
     }
 }
+
+/// Input specification for the Sarkar & Hong (2004) structural callable corporate
+/// bond effective duration model (`evaluate_sarkar_hong_callable_corporate_bond_effective_duration`).
+///
+/// Reference: Sarkar, S., & Hong, G. (2004), "Effective duration of callable corporate bonds:
+/// Theory and evidence," *Journal of Banking & Finance* 28(3), 499–521.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SarkarHongCallableDurationSpec<S: Real> {
+    /// Risk-free interest rate $r > 0$ (annualized decimal, e.g., `0.045`).
+    pub risk_free_rate: S,
+    /// Firm asset-to-debt coverage ratio $V_t / D > 1$ (e.g., `1.55`).
+    pub firm_coverage_ratio: S,
+    /// Interest rate volatility $\sigma_r > 0$ (annualized decimal, e.g., `0.016`).
+    pub interest_rate_volatility: S,
+    /// Firm asset value volatility $\sigma_V > 0$ (annualized decimal, e.g., `0.24`).
+    pub asset_value_volatility: S,
+    /// Straight non-callable Macaulay duration $D_{\text{straight}} > 0$ in years (e.g., `8.2`).
+    pub straight_bond_duration: S,
+}
+
+/// Output metrics for [`evaluate_sarkar_hong_callable_corporate_bond_effective_duration`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SarkarHongCallableDurationMetrics<S: Real> {
+    /// Default-risk duration shortening wedge $\Delta D_{\text{default}} > 0$ in years.
+    pub default_risk_duration_reduction: S,
+    /// Refunding call-option duration compression $\Delta D_{\text{call}} > 0$ in years.
+    pub call_option_duration_compression: S,
+    /// Net Sarkar–Hong callable corporate bond effective duration in years.
+    pub effective_callable_bond_duration: S,
+    /// Negative convexity index induced by the interaction of callability and default risk.
+    pub callable_negative_convexity_index: S,
+}
+
+/// Evaluates the Sarkar & Hong (2004) structural callable corporate bond effective duration
+/// model, decomposing duration shortening relative to a default-free straight bond into
+/// the default-boundary hedge effect and the optimal call-boundary compression effect.
+pub fn evaluate_sarkar_hong_callable_corporate_bond_effective_duration<S: Real>(
+    spec: &SarkarHongCallableDurationSpec<S>,
+) -> SarkarHongCallableDurationMetrics<S> {
+    let r = spec.risk_free_rate.max_val(S::from_f64(1e-4));
+    let v_d = spec.firm_coverage_ratio.max_val(S::from_f64(1.02));
+    let sig_r = spec.interest_rate_volatility.max_val(S::from_f64(1e-4));
+    let sig_v = spec.asset_value_volatility.max_val(S::from_f64(1e-3));
+    let d_str = spec.straight_bond_duration.max_val(S::from_f64(1.0));
+
+    let z_def = -(v_d.ln()) / sig_v;
+    let d_def_red = d_str * S::from_f64(0.35) * z_def.norm_cdf();
+
+    let z_call = (S::from_f64(0.065) - r) / sig_r + S::from_f64(0.45) * (v_d - S::one());
+    let p_call = z_call.norm_cdf();
+    let d_call_red = (d_str - d_def_red) * S::from_f64(0.48) * p_call;
+
+    let d_eff = (d_str - d_def_red - d_call_red).max_val(S::from_f64(0.50));
+    let neg_conv = d_str * z_call.norm_pdf() / (sig_r * S::from_f64(100.0));
+
+    SarkarHongCallableDurationMetrics {
+        default_risk_duration_reduction: d_def_red,
+        call_option_duration_compression: d_call_red,
+        effective_callable_bond_duration: d_eff,
+        callable_negative_convexity_index: neg_conv,
+    }
+}
+
+#[cfg(test)]
+mod sarkar_hong_callable_duration_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn sarkar_hong_callable_duration_invariants_and_ad_parity() {
+        let x0 = [0.045_f64, 1.55, 0.016, 0.24, 8.2];
+        let mk = |v: [f64; 5]| SarkarHongCallableDurationSpec {
+            risk_free_rate: v[0],
+            firm_coverage_ratio: v[1],
+            interest_rate_volatility: v[2],
+            asset_value_volatility: v[3],
+            straight_bond_duration: v[4],
+        };
+        let base = evaluate_sarkar_hong_callable_corporate_bond_effective_duration(&mk(x0));
+        assert!(base.default_risk_duration_reduction > 0.0);
+        assert!(base.call_option_duration_compression > 0.0);
+        assert!(base.effective_callable_bond_duration < x0[4]);
+
+        let mut lo_rate = x0;
+        lo_rate[0] = 0.032;
+        let r_lo = evaluate_sarkar_hong_callable_corporate_bond_effective_duration(&mk(lo_rate));
+        assert!(r_lo.call_option_duration_compression > base.call_option_duration_compression);
+        assert!(r_lo.effective_callable_bond_duration < base.effective_callable_bond_duration);
+
+        let dual_spec = SarkarHongCallableDurationSpec {
+            risk_free_rate: Dual::<5>::variable(x0[0], 0),
+            firm_coverage_ratio: Dual::<5>::variable(x0[1], 1),
+            interest_rate_volatility: Dual::<5>::variable(x0[2], 2),
+            asset_value_volatility: Dual::<5>::variable(x0[3], 3),
+            straight_bond_duration: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_sarkar_hong_callable_corporate_bond_effective_duration(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_sarkar_hong_callable_corporate_bond_effective_duration(&mk(xp))
+                .effective_callable_bond_duration;
+            let ym = evaluate_sarkar_hong_callable_corporate_bond_effective_duration(&mk(xm))
+                .effective_callable_bond_duration;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.effective_callable_bond_duration.d[i].abs() > 1e-9);
+            assert!((ad.effective_callable_bond_duration.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

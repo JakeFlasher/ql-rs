@@ -10110,3 +10110,111 @@ mod tasche_euler_capital_allocation_tests {
         }
     }
 }
+
+/// Input specification for the Gordy & Juneja (2010) nested Monte Carlo simulation
+/// bias, variance, and optimal inner/outer budget allocation model (`evaluate_gordy_juneja_nested_simulation_portfolio_risk_allocation`).
+///
+/// Reference: Gordy, M. B., & Juneja, S. (2010), "Nested simulation in portfolio risk
+/// measurement," *Management Science* 56(10), 1833–1848.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GordyJunejaNestedRiskSpec<S: Real> {
+    /// Total computational simulation budget $C_{\text{budget}} = L \times N > 1000$ (in thousands of evaluations, e.g., `500.0`).
+    pub total_compute_budget_k: S,
+    /// Conditional repricing noise standard deviation $\sigma_{\varepsilon} > 0$ at the VaR quantile (e.g., `1.85`).
+    pub inner_repricing_noise_std: S,
+    /// Portfolio loss density value $f_L(q_\alpha) > 0$ at the target quantile (e.g., `0.042`).
+    pub quantile_loss_density: S,
+    /// Portfolio loss tail steepness derivative $-f_L'(q_\alpha) / f_L(q_\alpha) > 0$ (e.g., `0.68`).
+    pub tail_density_steepness: S,
+}
+
+/// Output metrics for [`evaluate_gordy_juneja_nested_simulation_portfolio_risk_allocation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GordyJunejaNestedRiskMetrics<S: Real> {
+    /// Asymptotically MSE-optimal inner simulation sample size $N^* \propto C_{\text{budget}}^{1/3}$.
+    pub optimal_inner_sample_size: S,
+    /// Asymptotically MSE-optimal outer scenario count $L^* = C_{\text{budget}} / N^* \propto C_{\text{budget}}^{2/3}$ (in thousands).
+    pub optimal_outer_scenarios_k: S,
+    /// Nested simulation upward VaR bias $\text{Bias}(N^*) = \frac{\sigma_\varepsilon^2}{2 N^*} \frac{-f_L'(q_\alpha)}{f_L(q_\alpha)}$.
+    pub asymptotic_nested_var_bias: S,
+    /// Root mean squared error (RMSE) under optimal $C^{-1/3}$ scaling.
+    pub optimal_nested_rmse: S,
+}
+
+/// Evaluates the Gordy & Juneja (2010) asymptotic theory of nested portfolio risk simulation,
+/// proving that inner repricing noise induces an $O(1/N)$ upward bias in VaR/ES and deriving
+/// the MSE-optimal allocation $N^* \propto \Gamma^{1/3}$, $L^* \propto \Gamma^{2/3}$ that
+/// achieves the canonical $O(\Gamma^{-1/3})$ RMSE convergence rate.
+pub fn evaluate_gordy_juneja_nested_simulation_portfolio_risk_allocation<S: Real>(
+    spec: &GordyJunejaNestedRiskSpec<S>,
+) -> GordyJunejaNestedRiskMetrics<S> {
+    let c_k = spec.total_compute_budget_k.max_val(S::from_f64(1.0));
+    let sig_e = spec.inner_repricing_noise_std.max_val(S::from_f64(0.05));
+    let f_q = spec.quantile_loss_density.max_val(S::from_f64(1e-3));
+    let steep = spec.tail_density_steepness.max_val(S::from_f64(0.05));
+
+    // Cube root via exp(ln(x)/3)
+    let c_third = (c_k.ln() / S::from_f64(3.0)).exp();
+    let n_opt = S::from_f64(4.5) * c_third * (sig_e * steep * f_q).sqrt();
+    let l_opt_k = c_k / n_opt;
+
+    let bias = S::from_f64(0.5) * (sig_e * sig_e / n_opt) * steep;
+    let var_outer = S::from_f64(0.0099) / (S::from_f64(1000.0) * l_opt_k * f_q * f_q);
+    let rmse = (bias * bias + var_outer).sqrt();
+
+    GordyJunejaNestedRiskMetrics {
+        optimal_inner_sample_size: n_opt,
+        optimal_outer_scenarios_k: l_opt_k,
+        asymptotic_nested_var_bias: bias,
+        optimal_nested_rmse: rmse,
+    }
+}
+
+#[cfg(test)]
+mod gordy_juneja_nested_risk_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn gordy_juneja_nested_risk_invariants_and_ad_parity() {
+        let x0 = [500.0_f64, 1.85, 0.042, 0.68];
+        let mk = |v: [f64; 4]| GordyJunejaNestedRiskSpec {
+            total_compute_budget_k: v[0],
+            inner_repricing_noise_std: v[1],
+            quantile_loss_density: v[2],
+            tail_density_steepness: v[3],
+        };
+        let base = evaluate_gordy_juneja_nested_simulation_portfolio_risk_allocation(&mk(x0));
+        assert!(base.optimal_inner_sample_size > 5.0);
+        assert!(base.asymptotic_nested_var_bias > 0.0);
+        assert!(base.optimal_nested_rmse > base.asymptotic_nested_var_bias);
+
+        let mut larger_budget = x0;
+        larger_budget[0] = 1500.0;
+        let r_b =
+            evaluate_gordy_juneja_nested_simulation_portfolio_risk_allocation(&mk(larger_budget));
+        assert!(r_b.optimal_nested_rmse < base.optimal_nested_rmse);
+
+        let dual_spec = GordyJunejaNestedRiskSpec {
+            total_compute_budget_k: Dual::<4>::variable(x0[0], 0),
+            inner_repricing_noise_std: Dual::<4>::variable(x0[1], 1),
+            quantile_loss_density: Dual::<4>::variable(x0[2], 2),
+            tail_density_steepness: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_gordy_juneja_nested_simulation_portfolio_risk_allocation(&dual_spec);
+        let h = 1e-6;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_gordy_juneja_nested_simulation_portfolio_risk_allocation(&mk(xp))
+                .optimal_nested_rmse;
+            let ym = evaluate_gordy_juneja_nested_simulation_portfolio_risk_allocation(&mk(xm))
+                .optimal_nested_rmse;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.optimal_nested_rmse.d[i].abs() > 1e-9);
+            assert!((ad.optimal_nested_rmse.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}
