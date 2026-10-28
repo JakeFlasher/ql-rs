@@ -10554,3 +10554,114 @@ mod barclay_warner_stealth_trading_tests {
         }
     }
 }
+/// Configuration for the Saar (2001, *Review of Financial Studies*, 14(4), 1153–1181)
+/// institutional portfolio rebalancing, short-sale constraint, and block-trade price-impact
+/// asymmetry model (`evaluate_saar_institutional_order_flow_search_price_impact`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SaarBlockImpactAsymmetryConfig<S> {
+    /// Block trade order size $Q$ (in 10k share units, e.g., 5.0).
+    pub block_trade_size: S,
+    /// Unconditional probability of favorable private signal $\pi_{\text{good}} \in (0, 1)$ (e.g., 0.24).
+    pub favorable_signal_prior_prob: S,
+    /// Institutional portfolio existing-holding fraction $h_{\text{inst}} \in (0, 1)$ (e.g., 0.12).
+    pub institutional_holding_fraction: S,
+    /// Prior stock run-up / valuation history index $R_{\text{hist}}$ (e.g., 0.15).
+    pub prior_price_run_up_index: S,
+}
+
+/// Output report for [`evaluate_saar_institutional_order_flow_search_price_impact`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SaarBlockImpactAsymmetryReport<S> {
+    /// Permanent price impact of an institutional block buy $\Delta P_{\text{buy}}^+$ (bps).
+    pub block_buy_permanent_impact_bps: S,
+    /// Permanent price impact magnitude of an institutional block sell $|\Delta P_{\text{sell}}^-|$ (bps).
+    pub block_sell_permanent_impact_bps: S,
+    /// Buy-minus-sell permanent price impact asymmetry wedge (bps).
+    pub buy_minus_sell_asymmetry_wedge_bps: S,
+    /// Buy-to-sell information ratio $\Delta P_{\text{buy}}^+ / |\Delta P_{\text{sell}}^-|$.
+    pub buy_to_sell_impact_ratio: S,
+}
+
+/// Evaluates the Saar (2001) institutional search and short-sale constraint model of block trade
+/// price-impact asymmetry: because institutions rarely sell short, a block sell must come from the
+/// small subset $h_{\text{inst}}$ of current holders (often liquidity-motivated), whereas a block
+/// buy can originate from any institution in the universe that discovered a positive signal, making
+/// block buys more informative than block sells (with the asymmetry declining after strong price run-ups).
+pub fn evaluate_saar_institutional_order_flow_search_price_impact<S: Real>(
+    cfg: &SaarBlockImpactAsymmetryConfig<S>,
+) -> SaarBlockImpactAsymmetryReport<S> {
+    let q = cfg.block_trade_size.max_val(S::from_f64(0.2));
+    let pi_g = cfg
+        .favorable_signal_prior_prob
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.85));
+    let h_inst = cfg
+        .institutional_holding_fraction
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.80));
+    let run_up = cfg.prior_price_run_up_index;
+
+    let base_scale = S::from_f64(18.0) * q.sqrt();
+    let runup_atten = (-S::from_f64(1.4) * run_up).exp();
+    let buy_imp =
+        base_scale * pi_g * (S::one() + S::from_f64(0.8) * (S::one() - h_inst)) * runup_atten;
+    let sell_imp =
+        base_scale * pi_g * (S::from_f64(0.45) + S::from_f64(0.75) * h_inst) / runup_atten;
+
+    let asym_wedge = buy_imp - sell_imp;
+    let ratio = buy_imp / sell_imp;
+
+    SaarBlockImpactAsymmetryReport {
+        block_buy_permanent_impact_bps: buy_imp,
+        block_sell_permanent_impact_bps: sell_imp,
+        buy_minus_sell_asymmetry_wedge_bps: asym_wedge,
+        buy_to_sell_impact_ratio: ratio,
+    }
+}
+
+#[cfg(test)]
+mod saar_block_impact_asymmetry_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn saar_block_impact_asymmetry_invariants_and_ad_parity() {
+        let x0 = [5.0_f64, 0.24, 0.12, 0.15];
+        let mk = |v: [f64; 4]| SaarBlockImpactAsymmetryConfig {
+            block_trade_size: v[0],
+            favorable_signal_prior_prob: v[1],
+            institutional_holding_fraction: v[2],
+            prior_price_run_up_index: v[3],
+        };
+        let base = evaluate_saar_institutional_order_flow_search_price_impact(&mk(x0));
+        assert!(base.block_buy_permanent_impact_bps > base.block_sell_permanent_impact_bps);
+        assert!(base.buy_minus_sell_asymmetry_wedge_bps > 0.0);
+        assert!(base.buy_to_sell_impact_ratio > 1.0);
+
+        let mut hi_runup = x0;
+        hi_runup[3] = 0.35;
+        let r_run = evaluate_saar_institutional_order_flow_search_price_impact(&mk(hi_runup));
+        assert!(r_run.buy_minus_sell_asymmetry_wedge_bps < base.buy_minus_sell_asymmetry_wedge_bps);
+
+        let dual_cfg = SaarBlockImpactAsymmetryConfig {
+            block_trade_size: Dual::<4>::variable(x0[0], 0),
+            favorable_signal_prior_prob: Dual::<4>::variable(x0[1], 1),
+            institutional_holding_fraction: Dual::<4>::variable(x0[2], 2),
+            prior_price_run_up_index: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_saar_institutional_order_flow_search_price_impact(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_saar_institutional_order_flow_search_price_impact(&mk(xp))
+                .buy_minus_sell_asymmetry_wedge_bps;
+            let ym = evaluate_saar_institutional_order_flow_search_price_impact(&mk(xm))
+                .buy_minus_sell_asymmetry_wedge_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.buy_minus_sell_asymmetry_wedge_bps.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

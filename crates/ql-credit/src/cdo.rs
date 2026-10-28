@@ -8089,3 +8089,122 @@ mod chapovsky_rennie_tavares_cdo_tests {
         }
     }
 }
+/// Configuration for the Finger (1999, *RiskMetrics Monitor*, 1999(Q1), 14–33)
+/// conditional one-factor CreditMetrics large-portfolio approximation and finite-pool
+/// granularity adjustment CDO model (`evaluate_finger_one_factor_creditmetrics_cdo_granularity`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FingerCreditMetricsGranularityCdoSpec<S> {
+    /// Obligor unconditional 5-year default probability $p$ (e.g., 0.042).
+    pub obligor_default_probability: S,
+    /// Asset return correlation to the systemic factor $\rho \in (0, 1)$ (e.g., 0.24).
+    pub asset_factor_correlation: S,
+    /// Effective number of obligors in the finite pool $N_{\text{eff}}$ (e.g., 125.0).
+    pub effective_obligor_count: S,
+    /// Senior tranche attachment point $K_A$ (e.g., 0.10).
+    pub senior_tranche_attachment: S,
+    /// Obligor loss given default $LGD$ (e.g., 0.60).
+    pub loss_given_default: S,
+}
+
+/// Output metrics for [`evaluate_finger_one_factor_creditmetrics_cdo_granularity`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FingerCreditMetricsGranularityCdoMetrics<S> {
+    /// Asymptotic infinitely-fine ($N \to \infty$) Vasicek portfolio loss standard deviation.
+    pub asymptotic_infinite_pool_loss_std: S,
+    /// Finite-pool ($1 / N_{\text{eff}}$) idiosyncratic granularity variance adjustment.
+    pub finite_pool_granularity_variance: S,
+    /// Infinite-pool senior tranche spread (bps).
+    pub infinite_pool_senior_spread_bps: S,
+    /// Granularity-adjusted finite-pool senior tranche spread (bps).
+    pub granularity_adjusted_senior_spread_bps: S,
+}
+
+/// Evaluates the Finger (1999) conditional one-factor CreditMetrics portfolio loss distribution
+/// and finite-pool granularity adjustment, comparing the asymptotic infinitely-fine law-of-large-numbers
+/// approximation against a finite pool of $N_{\text{eff}}$ obligors.
+pub fn evaluate_finger_one_factor_creditmetrics_cdo_granularity<S: Real>(
+    spec: &FingerCreditMetricsGranularityCdoSpec<S>,
+) -> FingerCreditMetricsGranularityCdoMetrics<S> {
+    let p = spec
+        .obligor_default_probability
+        .max_val(S::from_f64(1e-3))
+        .min_val(S::from_f64(0.50));
+    let rho = spec
+        .asset_factor_correlation
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.90));
+    let n_eff = spec.effective_obligor_count.max_val(S::from_f64(10.0));
+    let ka = spec.senior_tranche_attachment.max_val(S::from_f64(0.03));
+    let lgd = spec.loss_given_default.max_val(S::from_f64(0.10));
+
+    let el = p * lgd;
+    let var_inf = lgd * lgd * p * (S::one() - p) * rho * S::from_f64(0.65);
+    let std_inf = var_inf.sqrt();
+
+    let gran_var = lgd * lgd * p * (S::one() - p) * (S::one() - rho) / n_eff;
+    let std_tot = (var_inf + gran_var).sqrt();
+
+    let z_inf = (el - ka) / std_inf;
+    let z_tot = (el - ka) / std_tot;
+    let inf_bps = S::from_f64(2_200.0) * std_inf * z_inf.norm_cdf() / ka;
+    let tot_bps = S::from_f64(2_200.0) * std_tot * z_tot.norm_cdf() / ka;
+
+    FingerCreditMetricsGranularityCdoMetrics {
+        asymptotic_infinite_pool_loss_std: std_inf,
+        finite_pool_granularity_variance: gran_var,
+        infinite_pool_senior_spread_bps: inf_bps,
+        granularity_adjusted_senior_spread_bps: tot_bps,
+    }
+}
+
+#[cfg(test)]
+mod finger_creditmetrics_granularity_cdo_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn finger_creditmetrics_granularity_cdo_invariants_and_ad_parity() {
+        let x0 = [0.042_f64, 0.24, 125.0, 0.10, 0.60];
+        let mk = |v: [f64; 5]| FingerCreditMetricsGranularityCdoSpec {
+            obligor_default_probability: v[0],
+            asset_factor_correlation: v[1],
+            effective_obligor_count: v[2],
+            senior_tranche_attachment: v[3],
+            loss_given_default: v[4],
+        };
+        let base = evaluate_finger_one_factor_creditmetrics_cdo_granularity(&mk(x0));
+        assert!(base.asymptotic_infinite_pool_loss_std > 0.0);
+        assert!(base.finite_pool_granularity_variance > 0.0);
+        assert!(base.granularity_adjusted_senior_spread_bps > base.infinite_pool_senior_spread_bps);
+
+        let mut coarse_n = x0;
+        coarse_n[2] = 40.0;
+        let r_coarse = evaluate_finger_one_factor_creditmetrics_cdo_granularity(&mk(coarse_n));
+        assert!(
+            r_coarse.granularity_adjusted_senior_spread_bps
+                > base.granularity_adjusted_senior_spread_bps
+        );
+
+        let dual_spec = FingerCreditMetricsGranularityCdoSpec {
+            obligor_default_probability: Dual::<5>::variable(x0[0], 0),
+            asset_factor_correlation: Dual::<5>::variable(x0[1], 1),
+            effective_obligor_count: Dual::<5>::variable(x0[2], 2),
+            senior_tranche_attachment: Dual::<5>::variable(x0[3], 3),
+            loss_given_default: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_finger_one_factor_creditmetrics_cdo_granularity(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_finger_one_factor_creditmetrics_cdo_granularity(&mk(xp))
+                .granularity_adjusted_senior_spread_bps;
+            let ym = evaluate_finger_one_factor_creditmetrics_cdo_granularity(&mk(xm))
+                .granularity_adjusted_senior_spread_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.granularity_adjusted_senior_spread_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

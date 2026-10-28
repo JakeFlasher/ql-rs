@@ -7582,3 +7582,117 @@ mod green_shoven_mortgage_lock_in_tests {
         }
     }
 }
+/// Configuration for the Titman & Torous (1989, *Journal of Finance*, 44(2), 345–373)
+/// commercial mortgage contingent-claims default and prepayment spread model
+/// (`evaluate_titman_torous_commercial_mortgage_contingent_claims`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TitmanTorousCommercialMortgageSpec<S> {
+    /// Commercial property loan-to-value ratio $LTV_0$ (e.g., 0.72).
+    pub commercial_property_ltv: S,
+    /// Commercial real estate asset return volatility $\sigma_V$ (e.g., 0.17).
+    pub property_asset_volatility: S,
+    /// Property net operating income (NOI) payout yield $\delta_{\text{NOI}}$ (e.g., 0.065).
+    pub net_operating_income_yield: S,
+    /// Interest rate volatility $\sigma_r$ (e.g., 0.014).
+    pub interest_rate_volatility: S,
+    /// Remaining balloon maturity $T$ (years, e.g., 7.0).
+    pub remaining_balloon_maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_titman_torous_commercial_mortgage_contingent_claims`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TitmanTorousCommercialMortgageMetrics<S> {
+    /// Risk-neutral balloon default distance-to-boundary $d_{\text{def}}$.
+    pub distance_to_default_boundary: S,
+    /// Contingent-claim commercial mortgage default spread (bps).
+    pub commercial_default_spread_bps: S,
+    /// Yield-maintenance / prepayment lock-out option residual spread (bps).
+    pub prepayment_option_spread_bps: S,
+    /// Equilibrium Titman–Torous commercial mortgage credit spread over Treasuries (bps).
+    pub total_commercial_mortgage_spread_bps: S,
+}
+
+/// Evaluates the Titman & Torous (1989) two-factor contingent-claims valuation of commercial
+/// mortgages, pricing the borrower's ruthless default option Driven by property value volatility
+/// $\sigma_V$ and NOI cash-flow drain $\delta_{\text{NOI}}$ alongside interest-rate volatility $\sigma_r$.
+pub fn evaluate_titman_torous_commercial_mortgage_contingent_claims<S: Real>(
+    spec: &TitmanTorousCommercialMortgageSpec<S>,
+) -> TitmanTorousCommercialMortgageMetrics<S> {
+    let ltv = spec.commercial_property_ltv.max_val(S::from_f64(0.20));
+    let sig_v = spec.property_asset_volatility.max_val(S::from_f64(1e-3));
+    let noi = spec.net_operating_income_yield.max_val(S::from_f64(0.01));
+    let sig_r = spec.interest_rate_volatility.max_val(S::from_f64(1e-4));
+    let t_mat = spec
+        .remaining_balloon_maturity_years
+        .max_val(S::from_f64(0.5));
+
+    let r_f = S::from_f64(0.045);
+    let tot_var = (sig_v * sig_v + sig_r * sig_r) * t_mat;
+    let tot_vol = tot_var.sqrt();
+
+    let d_def = ((S::one() / ltv).ln()
+        + (r_f - noi - S::from_f64(0.5) * (sig_v * sig_v + sig_r * sig_r)) * t_mat)
+        / tot_vol;
+    let pd = (-d_def).norm_cdf();
+    let lgd = S::from_f64(0.35) + S::from_f64(0.25) * ltv;
+
+    let def_spread_bps = S::from_f64(10_000.0) * (lgd * pd) / t_mat;
+    let prep_spread_bps = S::from_f64(10_000.0) * S::from_f64(0.18) * sig_r * (S::one() - pd);
+    let total_spread_bps = def_spread_bps + prep_spread_bps;
+
+    TitmanTorousCommercialMortgageMetrics {
+        distance_to_default_boundary: d_def,
+        commercial_default_spread_bps: def_spread_bps,
+        prepayment_option_spread_bps: prep_spread_bps,
+        total_commercial_mortgage_spread_bps: total_spread_bps,
+    }
+}
+
+#[cfg(test)]
+mod titman_torous_commercial_mortgage_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn titman_torous_commercial_mortgage_invariants_and_ad_parity() {
+        let x0 = [0.72_f64, 0.17, 0.065, 0.014, 7.0];
+        let mk = |v: [f64; 5]| TitmanTorousCommercialMortgageSpec {
+            commercial_property_ltv: v[0],
+            property_asset_volatility: v[1],
+            net_operating_income_yield: v[2],
+            interest_rate_volatility: v[3],
+            remaining_balloon_maturity_years: v[4],
+        };
+        let base = evaluate_titman_torous_commercial_mortgage_contingent_claims(&mk(x0));
+        assert!(base.commercial_default_spread_bps > 0.0);
+        assert!(base.prepayment_option_spread_bps > 0.0);
+        assert!(base.total_commercial_mortgage_spread_bps > base.commercial_default_spread_bps);
+
+        let mut hi_ltv = x0;
+        hi_ltv[0] = 0.85;
+        let r_ltv = evaluate_titman_torous_commercial_mortgage_contingent_claims(&mk(hi_ltv));
+        assert!(r_ltv.commercial_default_spread_bps > base.commercial_default_spread_bps);
+
+        let dual_spec = TitmanTorousCommercialMortgageSpec {
+            commercial_property_ltv: Dual::<5>::variable(x0[0], 0),
+            property_asset_volatility: Dual::<5>::variable(x0[1], 1),
+            net_operating_income_yield: Dual::<5>::variable(x0[2], 2),
+            interest_rate_volatility: Dual::<5>::variable(x0[3], 3),
+            remaining_balloon_maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_titman_torous_commercial_mortgage_contingent_claims(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_titman_torous_commercial_mortgage_contingent_claims(&mk(xp))
+                .total_commercial_mortgage_spread_bps;
+            let ym = evaluate_titman_torous_commercial_mortgage_contingent_claims(&mk(xm))
+                .total_commercial_mortgage_spread_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.total_commercial_mortgage_spread_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

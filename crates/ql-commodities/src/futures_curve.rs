@@ -6153,3 +6153,106 @@ mod heinkel_howe_hughes_convenience_tests {
         }
     }
 }
+/// Configuration for the Kolb (1992, *Journal of Futures Markets*, 12(1), 75–85)
+/// heterogeneous commodity storage-elasticity and backwardation vs. contango regime test model
+/// (`evaluate_kolb_is_normal_backwardation_normal_commodity_futures`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KolbBackwardationTestSpec<S> {
+    /// Commercial short-hedger minus long-hedger imbalance $\Delta H_{\text{net}}$ (e.g., 0.22).
+    pub net_short_hedging_imbalance: S,
+    /// Physical storage difficulty / perishability index $\psi_{\text{perish}} > 0$ (e.g., 0.65).
+    pub storage_difficulty_index: S,
+    /// Physical cost-of-carry rate $r + c_{\text{store}}$ (e.g., 0.068).
+    pub cost_of_carry_rate: S,
+    /// Cross-sectional futures return standard error $\sigma_{\bar{r}}$ (e.g., 0.025).
+    pub sample_return_standard_error: S,
+    /// Spot commodity price $S_0$ (e.g., 85.0).
+    pub spot_commodity_price: S,
+}
+
+/// Output metrics for [`evaluate_kolb_is_normal_backwardation_normal_commodity_futures`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KolbBackwardationTestMetrics<S> {
+    /// Expected annualized futures roll return $\mathbb{E}[r_{\text{futures}}]$.
+    pub expected_futures_roll_return: S,
+    /// Kolb t-statistic for positive normal backwardation risk premium.
+    pub kolb_backwardation_t_statistic: S,
+    /// Probability that the commodity exhibits normal backwardation (vs contango).
+    pub normal_backwardation_regime_probability: S,
+    /// Equilibrium 1-year futures price $F_{0,1}$.
+    pub equilibrium_futures_price: S,
+}
+
+/// Evaluates the Kolb (1992) cross-commodity empirical test of Keynes's normal backwardation
+/// hypothesis, showing that normal backwardation is not universal across commodities but depends
+/// on storage difficulty $\psi_{\text{perish}}$ and net commercial hedging imbalance $\Delta H_{\text{net}}$.
+pub fn evaluate_kolb_is_normal_backwardation_normal_commodity_futures<S: Real>(
+    spec: &KolbBackwardationTestSpec<S>,
+) -> KolbBackwardationTestMetrics<S> {
+    let dh = spec.net_short_hedging_imbalance;
+    let perish = spec.storage_difficulty_index.max_val(S::from_f64(0.05));
+    let carry = spec.cost_of_carry_rate.max_val(S::from_f64(1e-3));
+    let se = spec.sample_return_standard_error.max_val(S::from_f64(1e-3));
+    let s0 = spec.spot_commodity_price.max_val(S::from_f64(1.0));
+
+    let roll_ret = S::from_f64(0.14) * dh * perish
+        - S::from_f64(0.35) * carry * (S::one() / (S::one() + perish));
+    let t_stat = roll_ret / se;
+    let p_back = t_stat.norm_cdf();
+    let f1 = s0 * (carry - roll_ret - S::from_f64(0.04) * perish).exp();
+
+    KolbBackwardationTestMetrics {
+        expected_futures_roll_return: roll_ret,
+        kolb_backwardation_t_statistic: t_stat,
+        normal_backwardation_regime_probability: p_back,
+        equilibrium_futures_price: f1,
+    }
+}
+
+#[cfg(test)]
+mod kolb_backwardation_test_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kolb_backwardation_test_invariants_and_ad_parity() {
+        let x0 = [0.22_f64, 0.65, 0.068, 0.025, 85.0];
+        let mk = |v: [f64; 5]| KolbBackwardationTestSpec {
+            net_short_hedging_imbalance: v[0],
+            storage_difficulty_index: v[1],
+            cost_of_carry_rate: v[2],
+            sample_return_standard_error: v[3],
+            spot_commodity_price: v[4],
+        };
+        let base = evaluate_kolb_is_normal_backwardation_normal_commodity_futures(&mk(x0));
+        assert!(base.expected_futures_roll_return > 0.0);
+        assert!(base.normal_backwardation_regime_probability > 0.5);
+
+        let mut hi_dh = x0;
+        hi_dh[0] = 0.38;
+        let r_dh = evaluate_kolb_is_normal_backwardation_normal_commodity_futures(&mk(hi_dh));
+        assert!(r_dh.kolb_backwardation_t_statistic > base.kolb_backwardation_t_statistic);
+
+        let dual_spec = KolbBackwardationTestSpec {
+            net_short_hedging_imbalance: Dual::<5>::variable(x0[0], 0),
+            storage_difficulty_index: Dual::<5>::variable(x0[1], 1),
+            cost_of_carry_rate: Dual::<5>::variable(x0[2], 2),
+            sample_return_standard_error: Dual::<5>::variable(x0[3], 3),
+            spot_commodity_price: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_kolb_is_normal_backwardation_normal_commodity_futures(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_kolb_is_normal_backwardation_normal_commodity_futures(&mk(xp))
+                .equilibrium_futures_price;
+            let ym = evaluate_kolb_is_normal_backwardation_normal_commodity_futures(&mk(xm))
+                .equilibrium_futures_price;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.equilibrium_futures_price.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

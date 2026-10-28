@@ -9594,3 +9594,122 @@ mod heaton_lucas_background_risk_tests {
         }
     }
 }
+/// Configuration for the Viceira (2001, *Journal of Finance*, 56(2), 433–470)
+/// log-linearized dynamic portfolio choice with non-tradable labor income and retirement
+/// horizon model (`evaluate_viceira_labor_income_retirement_portfolio_choice`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViceiraLaborIncomeRetirementConfig<S> {
+    /// Expected equity excess return $\mu_s - r_f + \frac{1}{2}\sigma_s^2$ (e.g., 0.062).
+    pub equity_risk_premium: S,
+    /// Equity return volatility $\sigma_s$ (e.g., 0.18).
+    pub equity_volatility: S,
+    /// Permanent labor income shock volatility $\sigma_\varepsilon$ (e.g., 0.10).
+    pub labor_income_shock_volatility: S,
+    /// Correlation between permanent labor income shocks and stock returns $\rho_{y,s}$ (e.g., 0.25).
+    pub labor_stock_correlation: S,
+    /// Annual retirement transition hazard $\pi_{\text{ret}} = 1 / T_{\text{work}}$ (e.g., 0.04).
+    pub retirement_hazard_probability: S,
+}
+
+/// Output report for [`evaluate_viceira_labor_income_retirement_portfolio_choice`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViceiraLaborIncomeRetirementReport<S> {
+    /// Optimal equity portfolio share for a retired investor $\alpha_{\text{ret}}$.
+    pub retired_investor_equity_weight: S,
+    /// Human-capital bond-like wealth multiplier $1 / b_1(\pi_{\text{ret}})$.
+    pub human_capital_wealth_multiplier: S,
+    /// Labor-correlation hedging demand adjustment $\Delta \alpha_{\text{corr}}$.
+    pub labor_correlation_hedging_adjustment: S,
+    /// Optimal employed investor equity portfolio share $\alpha_{\text{emp}}$.
+    pub employed_investor_optimal_equity_weight: S,
+}
+
+/// Evaluates the Viceira (2001) life-cycle portfolio allocation model with non-tradable labor
+/// income and stochastic retirement rate $\pi_{\text{ret}}$, showing that employed investors hold
+/// a higher equity share than retirees when labor income is uncorrelated with stocks, but tilt
+/// downward when permanent labor income is positively correlated with equity returns.
+pub fn evaluate_viceira_labor_income_retirement_portfolio_choice<S: Real>(
+    cfg: &ViceiraLaborIncomeRetirementConfig<S>,
+) -> ViceiraLaborIncomeRetirementReport<S> {
+    let erp = cfg.equity_risk_premium.max_val(S::from_f64(1e-3));
+    let sig_s = cfg.equity_volatility.max_val(S::from_f64(1e-2));
+    let sig_y = cfg.labor_income_shock_volatility.max_val(S::from_f64(1e-3));
+    let rho = cfg
+        .labor_stock_correlation
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+    let pi_ret = cfg
+        .retirement_hazard_probability
+        .max_val(S::from_f64(0.005))
+        .min_val(S::from_f64(0.50));
+
+    let gamma = S::from_f64(4.0);
+    let alpha_ret = erp / (gamma * sig_s * sig_s);
+
+    let hc_share =
+        S::one() / (S::one() + S::from_f64(8.5) * pi_ret + S::from_f64(4.0) * sig_y * sig_y);
+    let hc_mult = S::one() + hc_share;
+
+    let beta_ys = rho * sig_y / sig_s;
+    let corr_adj = -hc_share * beta_ys;
+    let alpha_emp = alpha_ret * hc_mult + corr_adj;
+
+    ViceiraLaborIncomeRetirementReport {
+        retired_investor_equity_weight: alpha_ret,
+        human_capital_wealth_multiplier: hc_mult,
+        labor_correlation_hedging_adjustment: corr_adj,
+        employed_investor_optimal_equity_weight: alpha_emp,
+    }
+}
+
+#[cfg(test)]
+mod viceira_labor_income_retirement_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn viceira_labor_income_retirement_invariants_and_ad_parity() {
+        let x0 = [0.062_f64, 0.18, 0.10, 0.25, 0.04];
+        let mk = |v: [f64; 5]| ViceiraLaborIncomeRetirementConfig {
+            equity_risk_premium: v[0],
+            equity_volatility: v[1],
+            labor_income_shock_volatility: v[2],
+            labor_stock_correlation: v[3],
+            retirement_hazard_probability: v[4],
+        };
+        let base = evaluate_viceira_labor_income_retirement_portfolio_choice(&mk(x0));
+        assert!(base.retired_investor_equity_weight > 0.0);
+        assert!(base.human_capital_wealth_multiplier > 1.0);
+        assert!(base.employed_investor_optimal_equity_weight > base.retired_investor_equity_weight);
+
+        let mut near_ret = x0;
+        near_ret[4] = 0.20;
+        let r_ret = evaluate_viceira_labor_income_retirement_portfolio_choice(&mk(near_ret));
+        assert!(
+            r_ret.employed_investor_optimal_equity_weight
+                < base.employed_investor_optimal_equity_weight
+        );
+
+        let dual_cfg = ViceiraLaborIncomeRetirementConfig {
+            equity_risk_premium: Dual::<5>::variable(x0[0], 0),
+            equity_volatility: Dual::<5>::variable(x0[1], 1),
+            labor_income_shock_volatility: Dual::<5>::variable(x0[2], 2),
+            labor_stock_correlation: Dual::<5>::variable(x0[3], 3),
+            retirement_hazard_probability: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_viceira_labor_income_retirement_portfolio_choice(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_viceira_labor_income_retirement_portfolio_choice(&mk(xp))
+                .employed_investor_optimal_equity_weight;
+            let ym = evaluate_viceira_labor_income_retirement_portfolio_choice(&mk(xm))
+                .employed_investor_optimal_equity_weight;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.employed_investor_optimal_equity_weight.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

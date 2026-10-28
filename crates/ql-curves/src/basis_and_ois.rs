@@ -6924,3 +6924,116 @@ mod poole_whitesell_corridor_reserve_tests {
         }
     }
 }
+/// Configuration for the Carpenter & Demiralp (2006, *Journal of Monetary Economics*, 53(4), 925–944)
+/// non-linear daily open-market-operations liquidity effect and reserve maintenance cycle model
+/// (`evaluate_carpenter_demiralp_liquidity_effect_reserve_balances`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarpenterDemiralpLiquidityEffectSpec<S> {
+    /// Target federal funds rate $r_{\text{target}}$ (bps, e.g., 450.0).
+    pub target_fed_funds_rate_bps: S,
+    /// Unanticipated reserve supply shock $\Delta R_t$ ($B, e.g., -3.5).
+    pub unanticipated_reserve_shock: S,
+    /// Baseline aggregate reserve balance $R_0$ ($B, e.g., 22.0).
+    pub baseline_reserve_balance: S,
+    /// Maintenance period day convexity weight $\omega_{\text{maint}} \in (0, 2)$ (e.g., 1.35).
+    pub maintenance_period_day_weight: S,
+    /// Large-bank clearing concentration share $\theta_{\text{large}} \in (0, 1)$ (e.g., 0.62).
+    pub large_bank_clearing_share: S,
+}
+
+/// Output metrics for [`evaluate_carpenter_demiralp_liquidity_effect_reserve_balances`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarpenterDemiralpLiquidityEffectMetrics<S> {
+    /// Non-linear liquidity-effect fed funds rate deviation $\Delta r_{\text{FF}}$ (bps).
+    pub liquidity_effect_rate_deviation_bps: S,
+    /// Realized equilibrium federal funds rate (bps).
+    pub realized_fed_funds_rate_bps: S,
+    /// Marginal liquidity slope $-\partial r_{\text{FF}} / \partial \Delta R_t$ (bps per $B).
+    pub marginal_reserve_shock_slope_bps: S,
+    /// Large-bank distribution pressure index.
+    pub large_bank_distribution_pressure: S,
+}
+
+/// Evaluates the Carpenter & Demiralp (2006) daily open-market-operations liquidity effect model,
+/// capturing the non-linear inverse relationship between unanticipated reserve supply shocks
+/// $\Delta R_t$ and the federal funds–target spread across the reserve maintenance period.
+pub fn evaluate_carpenter_demiralp_liquidity_effect_reserve_balances<S: Real>(
+    spec: &CarpenterDemiralpLiquidityEffectSpec<S>,
+) -> CarpenterDemiralpLiquidityEffectMetrics<S> {
+    let r_tgt = spec.target_fed_funds_rate_bps;
+    let d_r = spec.unanticipated_reserve_shock;
+    let r0 = spec.baseline_reserve_balance.max_val(S::from_f64(2.0));
+    let w_m = spec
+        .maintenance_period_day_weight
+        .max_val(S::from_f64(0.10));
+    let th_l = spec
+        .large_bank_clearing_share
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+
+    let rel_shock = d_r / r0;
+    let nonlin_mult = S::one() + S::from_f64(1.8) * rel_shock * rel_shock;
+    let slope_bps = (S::from_f64(28.0) / r0)
+        * w_m
+        * (S::from_f64(0.70) + S::from_f64(0.60) * th_l)
+        * nonlin_mult;
+    let dev_bps = -d_r * slope_bps;
+    let r_ff = r_tgt + dev_bps;
+    let dist_press = th_l * w_m * (-rel_shock).exp();
+
+    CarpenterDemiralpLiquidityEffectMetrics {
+        liquidity_effect_rate_deviation_bps: dev_bps,
+        realized_fed_funds_rate_bps: r_ff,
+        marginal_reserve_shock_slope_bps: slope_bps,
+        large_bank_distribution_pressure: dist_press,
+    }
+}
+
+#[cfg(test)]
+mod carpenter_demiralp_liquidity_effect_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn carpenter_demiralp_liquidity_effect_invariants_and_ad_parity() {
+        let x0 = [450.0_f64, -3.5, 22.0, 1.35, 0.62];
+        let mk = |v: [f64; 5]| CarpenterDemiralpLiquidityEffectSpec {
+            target_fed_funds_rate_bps: v[0],
+            unanticipated_reserve_shock: v[1],
+            baseline_reserve_balance: v[2],
+            maintenance_period_day_weight: v[3],
+            large_bank_clearing_share: v[4],
+        };
+        let base = evaluate_carpenter_demiralp_liquidity_effect_reserve_balances(&mk(x0));
+        assert!(base.liquidity_effect_rate_deviation_bps > 0.0);
+        assert!(base.realized_fed_funds_rate_bps > x0[0]);
+        assert!(base.marginal_reserve_shock_slope_bps > 0.0);
+
+        let mut drain = x0;
+        drain[1] = -6.0;
+        let r_drain = evaluate_carpenter_demiralp_liquidity_effect_reserve_balances(&mk(drain));
+        assert!(r_drain.realized_fed_funds_rate_bps > base.realized_fed_funds_rate_bps);
+
+        let dual_spec = CarpenterDemiralpLiquidityEffectSpec {
+            target_fed_funds_rate_bps: Dual::<5>::variable(x0[0], 0),
+            unanticipated_reserve_shock: Dual::<5>::variable(x0[1], 1),
+            baseline_reserve_balance: Dual::<5>::variable(x0[2], 2),
+            maintenance_period_day_weight: Dual::<5>::variable(x0[3], 3),
+            large_bank_clearing_share: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_carpenter_demiralp_liquidity_effect_reserve_balances(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_carpenter_demiralp_liquidity_effect_reserve_balances(&mk(xp))
+                .realized_fed_funds_rate_bps;
+            let ym = evaluate_carpenter_demiralp_liquidity_effect_reserve_balances(&mk(xm))
+                .realized_fed_funds_rate_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.realized_fed_funds_rate_bps.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

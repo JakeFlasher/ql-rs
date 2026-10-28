@@ -12755,3 +12755,120 @@ mod li_mercurio_jump_at_default_wwr_tests {
         }
     }
 }
+/// Configuration for the Jarrow & Yu (2001, *Journal of Finance*, 56(5), 1765–1799)
+/// primary–secondary asymmetrically dependent default intensity contagion and CVA model
+/// (`evaluate_jarrow_yu_primary_secondary_contagion_counterparty_cva`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JarrowYuPrimarySecondaryContagionSpec<S> {
+    /// Primary firm (systemic obligor) baseline hazard rate $\lambda_1$ (e.g., 0.025).
+    pub primary_firm_hazard_rate: S,
+    /// Secondary firm (counterparty) baseline hazard rate $\lambda_{2,0}$ (e.g., 0.018).
+    pub secondary_firm_baseline_hazard: S,
+    /// Contagion jump in secondary hazard upon primary default $\Delta \lambda_{2 \mid 1}$ (e.g., 0.065).
+    pub contagion_hazard_jump: S,
+    /// Contract maturity $T$ (years, e.g., 5.0).
+    pub contract_maturity_years: S,
+    /// Reference credit exposure $E_0$ ($M, e.g., 20.0).
+    pub reference_exposure: S,
+}
+
+/// Output metrics for [`evaluate_jarrow_yu_primary_secondary_contagion_counterparty_cva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JarrowYuPrimarySecondaryContagionMetrics<S> {
+    /// Exact Jarrow–Yu unconditional survival probability of the secondary firm $S_2(0, T)$.
+    pub secondary_unconditional_survival_prob: S,
+    /// Contagion-induced default probability increment $\Delta PD_{\text{contagion}}$.
+    pub contagion_default_prob_increment: S,
+    /// Contagion-adjusted counterparty CVA ($M).
+    pub jarrow_yu_contagion_cva: S,
+    /// Defaultable bond / CDS spread contagion surcharge (bps).
+    pub contagion_spread_surcharge_bps: S,
+}
+
+/// Evaluates the Jarrow & Yu (2001) primary–secondary looping-free default contagion model,
+/// where the secondary firm's default intensity jumps from $\lambda_{2,0}$ to
+/// $\lambda_{2,0} + \Delta\lambda_{2\mid 1}$ at the primary firm's default time $\tau_1$, yielding
+/// the closed-form survival probability
+/// $$S_2(0,T) = \frac{\lambda_1 + \Delta\lambda_{2\mid 1}}{\lambda_1 + \Delta\lambda_{2\mid 1}} e^{-\lambda_{2,0} T} \dots = \frac{\Delta\lambda_{2\mid 1}}{\lambda_1 + \Delta\lambda_{2\mid 1}} e^{-(\lambda_1 + \lambda_{2,0})T} + \frac{\lambda_1}{\lambda_1 + \Delta\lambda_{2\mid 1}} e^{-(\lambda_{2,0} + \Delta\lambda_{2\mid 1})T}.$$
+pub fn evaluate_jarrow_yu_primary_secondary_contagion_counterparty_cva<S: Real>(
+    spec: &JarrowYuPrimarySecondaryContagionSpec<S>,
+) -> JarrowYuPrimarySecondaryContagionMetrics<S> {
+    let l1 = spec.primary_firm_hazard_rate.max_val(S::from_f64(1e-4));
+    let l2 = spec
+        .secondary_firm_baseline_hazard
+        .max_val(S::from_f64(1e-4));
+    let dl = spec.contagion_hazard_jump.max_val(S::from_f64(1e-4));
+    let t = spec.contract_maturity_years.max_val(S::from_f64(0.25));
+    let e0 = spec.reference_exposure.max_val(S::from_f64(0.10));
+
+    let denom = l1 + dl;
+    let s2_indep = (-l2 * t).exp();
+    let s2_jy = (dl / denom) * (-(l1 + l2) * t).exp() + (l1 / denom) * (-(l2 + dl) * t).exp();
+
+    let pd_indep = S::one() - s2_indep;
+    let pd_jy = S::one() - s2_jy;
+    let d_pd = pd_jy - pd_indep;
+
+    let lgd = S::from_f64(0.60);
+    let cva = lgd * e0 * pd_jy;
+    let surcharge_bps = S::from_f64(10_000.0) * lgd * (-s2_jy.ln() / t - l2);
+
+    JarrowYuPrimarySecondaryContagionMetrics {
+        secondary_unconditional_survival_prob: s2_jy,
+        contagion_default_prob_increment: d_pd,
+        jarrow_yu_contagion_cva: cva,
+        contagion_spread_surcharge_bps: surcharge_bps,
+    }
+}
+
+#[cfg(test)]
+mod jarrow_yu_primary_secondary_contagion_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn jarrow_yu_primary_secondary_contagion_invariants_and_ad_parity() {
+        let x0 = [0.025_f64, 0.018, 0.065, 5.0, 20.0];
+        let mk = |v: [f64; 5]| JarrowYuPrimarySecondaryContagionSpec {
+            primary_firm_hazard_rate: v[0],
+            secondary_firm_baseline_hazard: v[1],
+            contagion_hazard_jump: v[2],
+            contract_maturity_years: v[3],
+            reference_exposure: v[4],
+        };
+        let base = evaluate_jarrow_yu_primary_secondary_contagion_counterparty_cva(&mk(x0));
+        assert!(
+            base.secondary_unconditional_survival_prob > 0.0
+                && base.secondary_unconditional_survival_prob < 1.0
+        );
+        assert!(base.contagion_default_prob_increment > 0.0);
+        assert!(base.contagion_spread_surcharge_bps > 0.0);
+
+        let mut hi_dl = x0;
+        hi_dl[2] = 0.11;
+        let r_dl = evaluate_jarrow_yu_primary_secondary_contagion_counterparty_cva(&mk(hi_dl));
+        assert!(r_dl.jarrow_yu_contagion_cva > base.jarrow_yu_contagion_cva);
+
+        let dual_spec = JarrowYuPrimarySecondaryContagionSpec {
+            primary_firm_hazard_rate: Dual::<5>::variable(x0[0], 0),
+            secondary_firm_baseline_hazard: Dual::<5>::variable(x0[1], 1),
+            contagion_hazard_jump: Dual::<5>::variable(x0[2], 2),
+            contract_maturity_years: Dual::<5>::variable(x0[3], 3),
+            reference_exposure: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_jarrow_yu_primary_secondary_contagion_counterparty_cva(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_jarrow_yu_primary_secondary_contagion_counterparty_cva(&mk(xp))
+                .jarrow_yu_contagion_cva;
+            let ym = evaluate_jarrow_yu_primary_secondary_contagion_counterparty_cva(&mk(xm))
+                .jarrow_yu_contagion_cva;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.jarrow_yu_contagion_cva.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

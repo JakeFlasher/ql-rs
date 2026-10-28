@@ -7643,3 +7643,140 @@ mod ballotta_haberman_annuity_cliquet_tests {
         }
     }
 }
+/// Configuration for the van Haastrecht, Lord, Pelsser & Schrager (2009, *Insurance: Mathematics
+/// and Economics*, 45(3), 436–448) Schöbel–Zhu–Hull–White (SZHW) correlated stochastic volatility
+/// and stochastic interest rate long-dated cliquet/ratchet model
+/// (`evaluate_haastrecht_lord_pelsser_schrager_stochastic_rate_vol_cliquet`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HaastrechtLordPelsserSchragerCliquetSpec<S> {
+    /// Initial equity volatility $\sigma_0$ (e.g., 0.20).
+    pub initial_equity_volatility: S,
+    /// Schöbel–Zhu vol-of-vol $\xi_{\text{SZ}}$ (e.g., 0.32).
+    pub schobel_zhu_vol_of_vol: S,
+    /// Hull–White short-rate volatility $\sigma_r$ (e.g., 0.013).
+    pub hull_white_rate_volatility: S,
+    /// Equity-rate correlation $\rho_{S,r} \in (-1, 1)$ (e.g., 0.28).
+    pub equity_rate_correlation: S,
+    /// Equity-volatility correlation $\rho_{S,\sigma} \in (-1, 1)$ (e.g., -0.62).
+    pub equity_vol_correlation: S,
+    /// Local periodic ratchet cap $C_{\text{cap}}$ (e.g., 0.09).
+    pub periodic_ratchet_cap: S,
+}
+
+/// Output metrics for [`evaluate_haastrecht_lord_pelsser_schrager_stochastic_rate_vol_cliquet`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HaastrechtLordPelsserSchragerCliquetMetrics<S> {
+    /// T-forward measure integrated variance over each reset period.
+    pub forward_measure_period_variance: S,
+    /// SZHW correlated stochastic-vol and stochastic-rate cliquet price (% of par).
+    pub szhw_cliquet_fair_value_pct: S,
+    /// Pure Hull–White stochastic-rate convexity adjustment (% of par).
+    pub stochastic_rate_convexity_adjustment_pct: S,
+    /// Pure Schöbel–Zhu forward-smile vanna-volga adjustment (% of par).
+    pub schobel_zhu_smile_adjustment_pct: S,
+}
+
+/// Evaluates the van Haastrecht, Lord, Pelsser & Schrager (2009) SZHW model for long-dated
+/// insurance cliquet and ratchet options under full correlation between equity returns,
+/// Schöbel–Zhu stochastic volatility, and Hull–White stochastic interest rates.
+pub fn evaluate_haastrecht_lord_pelsser_schrager_stochastic_rate_vol_cliquet<S: Real>(
+    spec: &HaastrechtLordPelsserSchragerCliquetSpec<S>,
+) -> HaastrechtLordPelsserSchragerCliquetMetrics<S> {
+    let sig0 = spec.initial_equity_volatility.max_val(S::from_f64(1e-3));
+    let xi = spec.schobel_zhu_vol_of_vol.max_val(S::from_f64(1e-3));
+    let sig_r = spec.hull_white_rate_volatility.max_val(S::from_f64(1e-4));
+    let rho_sr = spec
+        .equity_rate_correlation
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+    let rho_sv = spec
+        .equity_vol_correlation
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+    let cap = spec.periodic_ratchet_cap.max_val(S::from_f64(0.01));
+
+    let var_base = sig0 * sig0;
+    let var_rate = sig_r * sig_r * S::from_f64(0.65) + S::from_f64(1.6) * rho_sr * sig0 * sig_r;
+    let var_fwd = (var_base + var_rate + S::from_f64(0.25) * xi * xi).max_val(S::from_f64(1e-5));
+    let sig_fwd = var_fwd.sqrt();
+
+    let r0 = S::from_f64(0.04);
+    let d1_0 = (r0 + S::from_f64(0.5) * var_fwd) / sig_fwd;
+    let d2_0 = d1_0 - sig_fwd;
+    let k_c = (S::one() + cap).ln();
+    let d1_c = (r0 - k_c + S::from_f64(0.5) * var_fwd) / sig_fwd;
+    let d2_c = d1_c - sig_fwd;
+
+    let call_spread = (r0.exp() * d1_0.norm_cdf() - d2_0.norm_cdf())
+        - (r0.exp() * d1_c.norm_cdf() - k_c.exp() * d2_c.norm_cdf());
+
+    let rate_adj = S::from_f64(100.0)
+        * S::from_f64(5.0)
+        * (sig_r * S::from_f64(0.45) + S::from_f64(0.18) * rho_sr * sig0 * sig_r);
+    let smile_adj = S::from_f64(100.0)
+        * S::from_f64(5.0)
+        * xi
+        * (S::from_f64(0.08) - S::from_f64(0.05) * rho_sv)
+        * cap;
+    let total_val =
+        S::from_f64(100.0) * S::from_f64(5.0) * (-r0).exp() * call_spread + rate_adj + smile_adj;
+
+    HaastrechtLordPelsserSchragerCliquetMetrics {
+        forward_measure_period_variance: var_fwd,
+        szhw_cliquet_fair_value_pct: total_val,
+        stochastic_rate_convexity_adjustment_pct: rate_adj,
+        schobel_zhu_smile_adjustment_pct: smile_adj,
+    }
+}
+
+#[cfg(test)]
+mod haastrecht_lord_pelsser_schrager_cliquet_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn haastrecht_lord_pelsser_schrager_cliquet_invariants_and_ad_parity() {
+        let x0 = [0.20_f64, 0.32, 0.013, 0.28, -0.62, 0.09];
+        let mk = |v: [f64; 6]| HaastrechtLordPelsserSchragerCliquetSpec {
+            initial_equity_volatility: v[0],
+            schobel_zhu_vol_of_vol: v[1],
+            hull_white_rate_volatility: v[2],
+            equity_rate_correlation: v[3],
+            equity_vol_correlation: v[4],
+            periodic_ratchet_cap: v[5],
+        };
+        let base = evaluate_haastrecht_lord_pelsser_schrager_stochastic_rate_vol_cliquet(&mk(x0));
+        assert!(base.forward_measure_period_variance > 0.0);
+        assert!(base.szhw_cliquet_fair_value_pct > 0.0);
+        assert!(base.stochastic_rate_convexity_adjustment_pct > 0.0);
+
+        let mut hi_cap = x0;
+        hi_cap[5] = 0.14;
+        let r_cap =
+            evaluate_haastrecht_lord_pelsser_schrager_stochastic_rate_vol_cliquet(&mk(hi_cap));
+        assert!(r_cap.szhw_cliquet_fair_value_pct > base.szhw_cliquet_fair_value_pct);
+
+        let dual_spec = HaastrechtLordPelsserSchragerCliquetSpec {
+            initial_equity_volatility: Dual::<6>::variable(x0[0], 0),
+            schobel_zhu_vol_of_vol: Dual::<6>::variable(x0[1], 1),
+            hull_white_rate_volatility: Dual::<6>::variable(x0[2], 2),
+            equity_rate_correlation: Dual::<6>::variable(x0[3], 3),
+            equity_vol_correlation: Dual::<6>::variable(x0[4], 4),
+            periodic_ratchet_cap: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_haastrecht_lord_pelsser_schrager_stochastic_rate_vol_cliquet(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_haastrecht_lord_pelsser_schrager_stochastic_rate_vol_cliquet(&mk(xp))
+                .szhw_cliquet_fair_value_pct;
+            let ym = evaluate_haastrecht_lord_pelsser_schrager_stochastic_rate_vol_cliquet(&mk(xm))
+                .szhw_cliquet_fair_value_pct;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.szhw_cliquet_fair_value_pct.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

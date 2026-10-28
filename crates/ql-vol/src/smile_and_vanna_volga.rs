@@ -5973,3 +5973,133 @@ mod ren_madan_qian_lsv_tests {
         }
     }
 }
+/// Configuration for the Antonov, Konikov & Spector (2015, *Risk*, 28(9), 108–113)
+/// Free-Boundary SABR ($dF_t = |F_t|^\beta \alpha_t dW_t$) negative-rate normal implied volatility
+/// smile model (`evaluate_antonov_konikov_spector_free_boundary_sabr_smile`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AntonovKonikovSpectorFreeSabrSpec<S> {
+    /// Forward swap/IBOR rate $F_0$ (can be near zero or negative, e.g., 0.008).
+    pub forward_rate: S,
+    /// Option strike rate $K$ (can be negative, e.g., -0.002).
+    pub strike_rate: S,
+    /// Initial SABR volatility $\alpha_0$ (e.g., 0.012).
+    pub initial_sabr_alpha: S,
+    /// CEV backbone exponent $\beta \in (0, 0.5)$ (e.g., 0.25).
+    pub cev_backbone_beta: S,
+    /// Vol-of-vol parameter $\nu > 0$ (e.g., 0.45).
+    pub vol_of_vol_nu: S,
+    /// Rate-vol correlation $\rho \in (-1, 1)$ (e.g., -0.35).
+    pub rate_vol_correlation_rho: S,
+}
+
+/// Output metrics for [`evaluate_antonov_konikov_spector_free_boundary_sabr_smile`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AntonovKonikovSpectorFreeSabrMetrics<S> {
+    /// Signed power distance variable $z_{\text{free}}(F_0, K)$.
+    pub free_boundary_signed_distance: S,
+    /// Bachelier (normal) implied volatility $\sigma_N(K)$ (bps).
+    pub bachelier_normal_implied_vol_bps: S,
+    /// Zero-strike local-time reflection dampener.
+    pub zero_strike_local_time_dampener: S,
+    /// Bachelier payer swaption/caplet price (bps).
+    pub bachelier_payer_option_price_bps: S,
+}
+
+/// Evaluates the Antonov, Konikov & Spector (2015) Free-Boundary SABR model
+/// $dF_t = |F_t|^\beta \alpha_t dW_t$, which naturally accommodates negative interest rates
+/// without an arbitrary shift parameter while preserving the CEV backbone.
+pub fn evaluate_antonov_konikov_spector_free_boundary_sabr_smile<S: Real>(
+    spec: &AntonovKonikovSpectorFreeSabrSpec<S>,
+) -> AntonovKonikovSpectorFreeSabrMetrics<S> {
+    let f0 = spec.forward_rate;
+    let k = spec.strike_rate;
+    let alpha = spec.initial_sabr_alpha.max_val(S::from_f64(1e-4));
+    let beta = spec
+        .cev_backbone_beta
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.48));
+    let nu = spec.vol_of_vol_nu.max_val(S::from_f64(1e-3));
+    let rho = spec
+        .rate_vol_correlation_rho
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+
+    let one_m_b = S::one() - beta;
+    let f_mag = (f0 * f0 + S::from_f64(1e-6)).sqrt();
+    let k_mag = (k * k + S::from_f64(1e-6)).sqrt();
+    let f_pow = f0 * (one_m_b * f_mag.ln()).exp() / f_mag;
+    let k_pow = k * (one_m_b * k_mag.ln()).exp() / k_mag;
+    let z_dist = (f_pow - k_pow) / one_m_b;
+
+    let avg_scale = (beta * (S::from_f64(0.5) * (f_mag + k_mag)).ln()).exp();
+    let dampener =
+        S::one() / (S::one() + S::from_f64(0.15) * beta / (f_mag + k_mag + S::from_f64(0.01)));
+    let xi = (nu / alpha) * z_dist;
+    let smile_mult = S::one() - S::from_f64(0.5) * rho * xi
+        + S::from_f64(0.18) * (S::from_f64(2.0) - S::from_f64(3.0) * rho * rho) * xi * xi;
+    let sig_n = alpha * avg_scale * dampener * smile_mult;
+    let sig_n_bps = S::from_f64(10_000.0) * sig_n;
+
+    let d_n = (f0 - k) / sig_n;
+    let inv_sqrt_2pi = S::from_f64(0.3989422804014327);
+    let phi_d = inv_sqrt_2pi * (-S::from_f64(0.5) * d_n * d_n).exp();
+    let price_bps = S::from_f64(10_000.0) * ((f0 - k) * d_n.norm_cdf() + sig_n * phi_d);
+
+    AntonovKonikovSpectorFreeSabrMetrics {
+        free_boundary_signed_distance: z_dist,
+        bachelier_normal_implied_vol_bps: sig_n_bps,
+        zero_strike_local_time_dampener: dampener,
+        bachelier_payer_option_price_bps: price_bps,
+    }
+}
+
+#[cfg(test)]
+mod antonov_konikov_spector_free_sabr_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn antonov_konikov_spector_free_sabr_invariants_and_ad_parity() {
+        let x0 = [0.008_f64, -0.002, 0.012, 0.25, 0.45, -0.35];
+        let mk = |v: [f64; 6]| AntonovKonikovSpectorFreeSabrSpec {
+            forward_rate: v[0],
+            strike_rate: v[1],
+            initial_sabr_alpha: v[2],
+            cev_backbone_beta: v[3],
+            vol_of_vol_nu: v[4],
+            rate_vol_correlation_rho: v[5],
+        };
+        let base = evaluate_antonov_konikov_spector_free_boundary_sabr_smile(&mk(x0));
+        assert!(base.free_boundary_signed_distance > 0.0);
+        assert!(base.bachelier_normal_implied_vol_bps > 0.0);
+        assert!(base.bachelier_payer_option_price_bps > 0.0);
+
+        let mut hi_alpha = x0;
+        hi_alpha[2] = 0.016;
+        let r_alpha = evaluate_antonov_konikov_spector_free_boundary_sabr_smile(&mk(hi_alpha));
+        assert!(r_alpha.bachelier_normal_implied_vol_bps > base.bachelier_normal_implied_vol_bps);
+
+        let dual_spec = AntonovKonikovSpectorFreeSabrSpec {
+            forward_rate: Dual::<6>::variable(x0[0], 0),
+            strike_rate: Dual::<6>::variable(x0[1], 1),
+            initial_sabr_alpha: Dual::<6>::variable(x0[2], 2),
+            cev_backbone_beta: Dual::<6>::variable(x0[3], 3),
+            vol_of_vol_nu: Dual::<6>::variable(x0[4], 4),
+            rate_vol_correlation_rho: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_antonov_konikov_spector_free_boundary_sabr_smile(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_antonov_konikov_spector_free_boundary_sabr_smile(&mk(xp))
+                .bachelier_payer_option_price_bps;
+            let ym = evaluate_antonov_konikov_spector_free_boundary_sabr_smile(&mk(xm))
+                .bachelier_payer_option_price_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.bachelier_payer_option_price_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

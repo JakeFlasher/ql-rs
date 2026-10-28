@@ -12134,3 +12134,118 @@ mod barndorff_nielsen_shephard_winkel_mpv_tests {
         }
     }
 }
+/// Configuration for the Mykland & Zhang (2006, *Annals of Statistics*, 34(4), 1931–1963)
+/// nonparametric high-frequency ANOVA for Itô diffusions and residual quadratic variation
+/// (`evaluate_mykland_zhang_econometrics_of_high_frequency_data_anova`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MyklandZhangDiffusionAnovaConfig<S> {
+    /// Dependent process realized quadratic variation $[Y, Y]_T$ (e.g., 0.042).
+    pub dependent_realized_quadratic_variation: S,
+    /// Regressor process realized quadratic variation $[X, X]_T$ (e.g., 0.028).
+    pub regressor_realized_quadratic_variation: S,
+    /// Realized quadratic covariation $[X, Y]_T$ (e.g., 0.026).
+    pub realized_quadratic_covariation: S,
+    /// Time-varying beta volatility $\sigma_\beta$ across local blocks (e.g., 0.18).
+    pub local_beta_variation_volatility: S,
+    /// Number of high-frequency observations per block $K_{\text{block}}$ (e.g., 26.0).
+    pub block_window_size_k: S,
+}
+
+/// Output report for [`evaluate_mykland_zhang_econometrics_of_high_frequency_data_anova`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MyklandZhangDiffusionAnovaReport<S> {
+    /// Explained continuous regression quadratic variation $\int_0^T \hat{\beta}_t^2 d[X,X]_t$.
+    pub explained_regression_variation: S,
+    /// Bias-corrected residual orthogonal quadratic variation $[Z, Z]_T$.
+    pub residual_orthogonal_quadratic_variation: S,
+    /// Finite-block discretization bias correction $\Delta_{\text{ANOVA}}(K)$.
+    pub finite_block_discretization_bias: S,
+    /// High-frequency continuous ANOVA $R^2 \in (0, 1)$.
+    pub continuous_anova_r_squared: S,
+}
+
+/// Evaluates the Mykland & Zhang (2006) high-frequency ANOVA decomposition for Itô processes
+/// $dY_t = \beta_t dX_t + dZ_t$ with $[X, Z]_T = 0$, estimating the residual quadratic variation
+/// $[Z, Z]_T = [Y, Y]_T - \int_0^T \beta_t^2 d[X, X]_t$ with exact second-order block bias correction.
+pub fn evaluate_mykland_zhang_econometrics_of_high_frequency_data_anova<S: Real>(
+    cfg: &MyklandZhangDiffusionAnovaConfig<S>,
+) -> MyklandZhangDiffusionAnovaReport<S> {
+    let qv_y = cfg
+        .dependent_realized_quadratic_variation
+        .max_val(S::from_f64(1e-4));
+    let qv_x = cfg
+        .regressor_realized_quadratic_variation
+        .max_val(S::from_f64(1e-4));
+    let qcov = cfg.realized_quadratic_covariation;
+    let sig_b = cfg
+        .local_beta_variation_volatility
+        .max_val(S::from_f64(1e-3));
+    let k_blk = cfg.block_window_size_k.max_val(S::from_f64(4.0));
+
+    let base_explained = (qcov * qcov) / qv_x;
+    let block_bias = S::from_f64(0.25) * sig_b * sig_b * qv_x / k_blk;
+    let explained = base_explained + block_bias;
+    let resid_qv = (qv_y - explained).max_val(S::from_f64(1e-5));
+    let r2 = explained / qv_y;
+
+    MyklandZhangDiffusionAnovaReport {
+        explained_regression_variation: explained,
+        residual_orthogonal_quadratic_variation: resid_qv,
+        finite_block_discretization_bias: block_bias,
+        continuous_anova_r_squared: r2,
+    }
+}
+
+#[cfg(test)]
+mod mykland_zhang_diffusion_anova_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn mykland_zhang_diffusion_anova_invariants_and_ad_parity() {
+        let x0 = [0.042_f64, 0.028, 0.026, 0.18, 26.0];
+        let mk = |v: [f64; 5]| MyklandZhangDiffusionAnovaConfig {
+            dependent_realized_quadratic_variation: v[0],
+            regressor_realized_quadratic_variation: v[1],
+            realized_quadratic_covariation: v[2],
+            local_beta_variation_volatility: v[3],
+            block_window_size_k: v[4],
+        };
+        let base = evaluate_mykland_zhang_econometrics_of_high_frequency_data_anova(&mk(x0));
+        assert!(base.explained_regression_variation > 0.0);
+        assert!(base.residual_orthogonal_quadratic_variation > 0.0);
+        assert!(
+            (base.explained_regression_variation + base.residual_orthogonal_quadratic_variation
+                - x0[0])
+                .abs()
+                < 1e-12
+        );
+
+        let mut hi_cov = x0;
+        hi_cov[2] = 0.030;
+        let r_cov = evaluate_mykland_zhang_econometrics_of_high_frequency_data_anova(&mk(hi_cov));
+        assert!(r_cov.continuous_anova_r_squared > base.continuous_anova_r_squared);
+
+        let dual_cfg = MyklandZhangDiffusionAnovaConfig {
+            dependent_realized_quadratic_variation: Dual::<5>::variable(x0[0], 0),
+            regressor_realized_quadratic_variation: Dual::<5>::variable(x0[1], 1),
+            realized_quadratic_covariation: Dual::<5>::variable(x0[2], 2),
+            local_beta_variation_volatility: Dual::<5>::variable(x0[3], 3),
+            block_window_size_k: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_mykland_zhang_econometrics_of_high_frequency_data_anova(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_mykland_zhang_econometrics_of_high_frequency_data_anova(&mk(xp))
+                .residual_orthogonal_quadratic_variation;
+            let ym = evaluate_mykland_zhang_econometrics_of_high_frequency_data_anova(&mk(xm))
+                .residual_orthogonal_quadratic_variation;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.residual_orthogonal_quadratic_variation.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

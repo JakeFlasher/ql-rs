@@ -3574,6 +3574,7 @@ pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
         benchmark_ang_piazzesi_wei_yield_curve_gdp_growth_forecast_sarkar_hong_callable_corporate_bond_effective_duration_jorion_zhang_intra_industry_cds_credit_contagion_jacquier_roome_forward_start_implied_vol_asymptotics_redon_stochastic_hazard_exposure_wrong_way_cva_emery_liu_cointegrated_spark_spread_mean_reversion_sarno_valente_time_varying_fundamentals_fx_selection_jeannin_pistorius_wiener_hopf_levy_barrier_greeks_gordy_juneja_nested_simulation_portfolio_risk_allocation_madhavan_cheng_upstairs_downstairs_block_liquidity_mcaleer_medeiros_multiple_regime_smooth_transition_har_mankiw_zeldes_stockholder_consumption_segmentation_sdf(scale),
         benchmark_poole_whitesell_corridor_reserve_demand_green_shoven_interest_rate_lock_in_mortgage_duration_chapovsky_rennie_tavares_stochastic_intensity_cdo_ren_madan_qian_calibrated_local_stochastic_vol_sorensen_bollier_swap_default_replacement_cva_heinkel_howe_hughes_commodity_convenience_yield_jeanne_rose_noise_trader_exchange_rate_regime_ballotta_haberman_floating_ratchet_annuity_cliquet_heaton_lucas_background_income_risk_portfolio_choice_seppi_upstairs_block_market_equilibrium_price_impact_gobbi_mancini_semimartingale_jump_truncation_covariation_campbell_mankiw_rule_of_thumb_consumption_sdf(scale),
         benchmark_bernanke_reinhart_sack_monetary_policy_alternatives_yield_choi_getmansky_tookes_convertible_arbitrage_liquidity_das_hanouna_sarin_accounting_transparency_cds_spread_howison_rafailidis_rasmussen_volatility_derivatives_pde_li_mercurio_jumping_with_default_wrong_way_cva_caldana_fusai_characteristic_function_spread_option_froot_ramadorai_institutional_cross_border_fx_flow_gobet_euler_scheme_killed_diffusion_barrier_campbell_polk_vuolteenaho_growth_or_glamour_beta_barclay_warner_stealth_trading_medium_lot_concentration_barndorff_nielsen_shephard_winkel_levy_multipower_variation_abel_catching_up_with_the_joneses_habit_sdf(scale),
+        benchmark_carpenter_demiralp_liquidity_effect_reserve_balances_titman_torous_commercial_mortgage_contingent_claims_finger_one_factor_creditmetrics_cdo_granularity_antonov_konikov_spector_free_boundary_sabr_smile_jarrow_yu_primary_secondary_contagion_counterparty_cva_kolb_is_normal_backwardation_normal_commodity_futures_mancini_griffoli_ranaldo_excess_liquidity_fx_swap_cip_haastrecht_lord_pelsser_schrager_stochastic_rate_vol_cliquet_viceira_labor_income_retirement_portfolio_choice_saar_institutional_order_flow_search_price_impact_mykland_zhang_econometrics_of_high_frequency_data_anova_gali_keeping_up_with_the_joneses_consumption_externalities_sdf(scale),
     ]
 }
 
@@ -27043,6 +27044,195 @@ pub fn benchmark_bernanke_reinhart_sack_monetary_policy_alternatives_yield_choi_
     run_comparison(
         "138_bernanke_reinhart_sack_monetary_policy_alternatives_yield_choi_getmansky_tookes_convertible_arbitrage_liquidity_das_hanouna_sarin_accounting_transparency_cds_spread_howison_rafailidis_rasmussen_volatility_derivatives_pde_li_mercurio_jumping_with_default_wrong_way_cva_caldana_fusai_characteristic_function_spread_option_froot_ramadorai_institutional_cross_border_fx_flow_gobet_euler_scheme_killed_diffusion_barrier_campbell_polk_vuolteenaho_growth_or_glamour_beta_barclay_warner_stealth_trading_medium_lot_concentration_barndorff_nielsen_shephard_winkel_levy_multipower_variation_abel_catching_up_with_the_joneses_habit_sdf",
         "BRS-Unconventional-Policy-Yield / CGT-Convertible-Arb-Liquidity / DHS-Accounting-Market-CDS / HRR-Volatility-Swap-PDE / Li-Mercurio-Jump-Default-CVA / Caldana-Fusai-Spread-Bound / Froot-Ramadorai-FX-Flows / Gobet-Euler-Killed-Barrier / CPV-Growth-Glamour-Beta / Barclay-Warner-Stealth-Lots / BNSW-Levy-Multipower-Variation / Abel-Catching-Up-Joneses-SDF AD",
+        cfg,
+        1e-5,
+        baseline,
+        sota,
+    )
+}
+
+/// Suite 139 workload evaluating all 12 domain models over generic `T: Real`.
+#[inline]
+pub fn suite139_workloads<T: Real>(x: [T; 4]) -> T {
+    let x0 = x[0];
+    let x1 = x[1];
+    let x2 = x[2];
+    let x3 = x[3];
+
+    let cd = ql_curves::evaluate_carpenter_demiralp_liquidity_effect_reserve_balances(
+        &ql_curves::CarpenterDemiralpLiquidityEffectSpec {
+            target_fed_funds_rate_bps: T::from_f64(450.0) + T::from_f64(10.0) * x0,
+            unanticipated_reserve_shock: T::from_f64(-3.5) - T::from_f64(0.4) * x1,
+            baseline_reserve_balance: T::from_f64(22.0) + T::from_f64(1.0) * x2,
+            maintenance_period_day_weight: T::from_f64(1.35) + T::from_f64(0.05) * x3,
+            large_bank_clearing_share: T::from_f64(0.62),
+        },
+    );
+
+    let tt = ql_fixed_income::evaluate_titman_torous_commercial_mortgage_contingent_claims(
+        &ql_fixed_income::TitmanTorousCommercialMortgageSpec {
+            commercial_property_ltv: T::from_f64(0.72) + T::from_f64(0.02) * x0,
+            property_asset_volatility: T::from_f64(0.17) + T::from_f64(0.01) * x1,
+            net_operating_income_yield: T::from_f64(0.065) + T::from_f64(0.002) * x2,
+            interest_rate_volatility: T::from_f64(0.014) + T::from_f64(0.001) * x3,
+            remaining_balloon_maturity_years: T::from_f64(7.0),
+        },
+    );
+
+    let fin = ql_credit::evaluate_finger_one_factor_creditmetrics_cdo_granularity(
+        &ql_credit::FingerCreditMetricsGranularityCdoSpec {
+            obligor_default_probability: T::from_f64(0.042) + T::from_f64(0.003) * x0,
+            asset_factor_correlation: T::from_f64(0.24) + T::from_f64(0.015) * x1,
+            effective_obligor_count: T::from_f64(125.0) + T::from_f64(5.0) * x2,
+            senior_tranche_attachment: T::from_f64(0.10) + T::from_f64(0.005) * x3,
+            loss_given_default: T::from_f64(0.60),
+        },
+    );
+
+    let aks = ql_vol::evaluate_antonov_konikov_spector_free_boundary_sabr_smile(
+        &ql_vol::AntonovKonikovSpectorFreeSabrSpec {
+            forward_rate: T::from_f64(0.008) + T::from_f64(0.001) * x0,
+            strike_rate: T::from_f64(-0.002) - T::from_f64(0.0005) * x1,
+            initial_sabr_alpha: T::from_f64(0.012) + T::from_f64(0.001) * x2,
+            cev_backbone_beta: T::from_f64(0.25) + T::from_f64(0.01) * x3,
+            vol_of_vol_nu: T::from_f64(0.45),
+            rate_vol_correlation_rho: T::from_f64(-0.35),
+        },
+    );
+
+    let jy = ql_xva::evaluate_jarrow_yu_primary_secondary_contagion_counterparty_cva(
+        &ql_xva::JarrowYuPrimarySecondaryContagionSpec {
+            primary_firm_hazard_rate: T::from_f64(0.025) + T::from_f64(0.002) * x0,
+            secondary_firm_baseline_hazard: T::from_f64(0.018) + T::from_f64(0.001) * x1,
+            contagion_hazard_jump: T::from_f64(0.065) + T::from_f64(0.004) * x2,
+            contract_maturity_years: T::from_f64(5.0) + T::from_f64(0.2) * x3,
+            reference_exposure: T::from_f64(20.0),
+        },
+    );
+
+    let kolb = ql_commodities::evaluate_kolb_is_normal_backwardation_normal_commodity_futures(
+        &ql_commodities::KolbBackwardationTestSpec {
+            net_short_hedging_imbalance: T::from_f64(0.22) + T::from_f64(0.02) * x0,
+            storage_difficulty_index: T::from_f64(0.65) + T::from_f64(0.03) * x1,
+            cost_of_carry_rate: T::from_f64(0.068) + T::from_f64(0.003) * x2,
+            sample_return_standard_error: T::from_f64(0.025) + T::from_f64(0.001) * x3,
+            spot_commodity_price: T::from_f64(85.0),
+        },
+    );
+
+    let mgr = ql_fx::evaluate_mancini_griffoli_ranaldo_excess_liquidity_fx_swap_cip(
+        &ql_fx::ManciniGriffoliRanaldoCipSpec {
+            usd_libor_ois_spread_bps: T::from_f64(45.0) + T::from_f64(2.0) * x0,
+            foreign_ibor_ois_spread_bps: T::from_f64(28.0) + T::from_f64(1.0) * x1,
+            repo_funding_scarcity_bps: T::from_f64(32.0) + T::from_f64(1.5) * x2,
+            central_bank_swap_line_relief: T::from_f64(0.35) + T::from_f64(0.02) * x3,
+            fx_spot_volatility: T::from_f64(0.14),
+        },
+    );
+
+    let hlps = ql_exotics::evaluate_haastrecht_lord_pelsser_schrager_stochastic_rate_vol_cliquet(
+        &ql_exotics::HaastrechtLordPelsserSchragerCliquetSpec {
+            initial_equity_volatility: T::from_f64(0.20) + T::from_f64(0.01) * x0,
+            schobel_zhu_vol_of_vol: T::from_f64(0.32) + T::from_f64(0.015) * x1,
+            hull_white_rate_volatility: T::from_f64(0.013) + T::from_f64(0.001) * x2,
+            equity_rate_correlation: T::from_f64(0.28) + T::from_f64(0.02) * x3,
+            equity_vol_correlation: T::from_f64(-0.62),
+            periodic_ratchet_cap: T::from_f64(0.09),
+        },
+    );
+
+    let vic = ql_portfolio::evaluate_viceira_labor_income_retirement_portfolio_choice(
+        &ql_portfolio::ViceiraLaborIncomeRetirementConfig {
+            equity_risk_premium: T::from_f64(0.062) + T::from_f64(0.002) * x0,
+            equity_volatility: T::from_f64(0.18) + T::from_f64(0.008) * x1,
+            labor_income_shock_volatility: T::from_f64(0.10) + T::from_f64(0.005) * x2,
+            labor_stock_correlation: T::from_f64(0.25) + T::from_f64(0.02) * x3,
+            retirement_hazard_probability: T::from_f64(0.04),
+        },
+    );
+
+    let saar = ql_portfolio::evaluate_saar_institutional_order_flow_search_price_impact(
+        &ql_portfolio::SaarBlockImpactAsymmetryConfig {
+            block_trade_size: T::from_f64(5.0) + T::from_f64(0.3) * x0,
+            favorable_signal_prior_prob: T::from_f64(0.24) + T::from_f64(0.01) * x1,
+            institutional_holding_fraction: T::from_f64(0.12) + T::from_f64(0.01) * x2,
+            prior_price_run_up_index: T::from_f64(0.15) + T::from_f64(0.01) * x3,
+        },
+    );
+
+    let mz = ql_dml::evaluate_mykland_zhang_econometrics_of_high_frequency_data_anova(
+        &ql_dml::MyklandZhangDiffusionAnovaConfig {
+            dependent_realized_quadratic_variation: T::from_f64(0.042) + T::from_f64(0.002) * x0,
+            regressor_realized_quadratic_variation: T::from_f64(0.028) + T::from_f64(0.001) * x1,
+            realized_quadratic_covariation: T::from_f64(0.026) + T::from_f64(0.001) * x2,
+            local_beta_variation_volatility: T::from_f64(0.18) + T::from_f64(0.01) * x3,
+            block_window_size_k: T::from_f64(26.0),
+        },
+    );
+
+    let gali = ql_models::evaluate_gali_keeping_up_with_the_joneses_consumption_externalities_sdf(
+        &ql_models::GaliKeepingUpWithTheJonesesConfig {
+            individual_risk_aversion_sigma: T::from_f64(5.5) + T::from_f64(0.2) * x0,
+            consumption_externality_gamma: T::from_f64(0.45) + T::from_f64(0.02) * x1,
+            mean_consumption_growth: T::from_f64(0.019) + T::from_f64(0.001) * x2,
+            consumption_growth_volatility: T::from_f64(0.022) + T::from_f64(0.001) * x3,
+            equity_dividend_volatility: T::from_f64(0.14),
+        },
+    );
+
+    T::from_f64(0.04) * cd.realized_fed_funds_rate_bps
+        + T::from_f64(0.08) * tt.total_commercial_mortgage_spread_bps
+        + T::from_f64(0.15) * fin.granularity_adjusted_senior_spread_bps
+        + T::from_f64(0.12) * aks.bachelier_payer_option_price_bps
+        + T::from_f64(2.50) * jy.jarrow_yu_contagion_cva
+        + T::from_f64(0.18) * kolb.equilibrium_futures_price
+        + T::from_f64(0.30) * mgr.total_libor_cip_deviation_bps
+        + T::from_f64(0.40) * hlps.szhw_cliquet_fair_value_pct
+        + T::from_f64(15.0) * vic.employed_investor_optimal_equity_weight
+        + T::from_f64(1.20) * saar.buy_minus_sell_asymmetry_wedge_bps
+        + T::from_f64(80.0) * mz.residual_orthogonal_quadratic_variation
+        + T::from_f64(0.04) * gali.equilibrium_risk_free_rate_bps
+}
+
+/// Benchmark runner for Suite 139.
+pub fn benchmark_carpenter_demiralp_liquidity_effect_reserve_balances_titman_torous_commercial_mortgage_contingent_claims_finger_one_factor_creditmetrics_cdo_granularity_antonov_konikov_spector_free_boundary_sabr_smile_jarrow_yu_primary_secondary_contagion_counterparty_cva_kolb_is_normal_backwardation_normal_commodity_futures_mancini_griffoli_ranaldo_excess_liquidity_fx_swap_cip_haastrecht_lord_pelsser_schrager_stochastic_rate_vol_cliquet_viceira_labor_income_retirement_portfolio_choice_saar_institutional_order_flow_search_price_impact_mykland_zhang_econometrics_of_high_frequency_data_anova_gali_keeping_up_with_the_joneses_consumption_externalities_sdf(
+    scale: usize,
+) -> ComparisonRow {
+    let cfg = config(scale);
+    let x0 = [0.5_f64, 0.4_f64, 0.3_f64, 0.6_f64];
+    let h = 1e-5_f64;
+
+    let baseline = move || {
+        let mut z = suite139_workloads(std::hint::black_box(x0));
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            z += (suite139_workloads(std::hint::black_box(xp))
+                - suite139_workloads(std::hint::black_box(xm)))
+                / (2.0 * h);
+        }
+        for _ in 0..20 {
+            std::hint::black_box(suite139_workloads(std::hint::black_box(x0)));
+        }
+        z
+    };
+
+    let sota = move || {
+        let xd: [Dual<4>; 4] = [
+            Dual::variable(x0[0], 0),
+            Dual::variable(x0[1], 1),
+            Dual::variable(x0[2], 2),
+            Dual::variable(x0[3], 3),
+        ];
+        let out = suite139_workloads(xd);
+        out.val + out.d.iter().sum::<f64>()
+    };
+
+    run_comparison(
+        "139_carpenter_demiralp_liquidity_effect_reserve_balances_titman_torous_commercial_mortgage_contingent_claims_finger_one_factor_creditmetrics_cdo_granularity_antonov_konikov_spector_free_boundary_sabr_smile_jarrow_yu_primary_secondary_contagion_counterparty_cva_kolb_is_normal_backwardation_normal_commodity_futures_mancini_griffoli_ranaldo_excess_liquidity_fx_swap_cip_haastrecht_lord_pelsser_schrager_stochastic_rate_vol_cliquet_viceira_labor_income_retirement_portfolio_choice_saar_institutional_order_flow_search_price_impact_mykland_zhang_econometrics_of_high_frequency_data_anova_gali_keeping_up_with_the_joneses_consumption_externalities_sdf",
+        "Carpenter-Demiralp-Liquidity-Reserves / Titman-Torous-CMBS-Default / Finger-CreditMetrics-Granularity / AKS-Free-Boundary-SABR / Jarrow-Yu-Contagion-CVA / Kolb-Backwardation-Regime / MGR-FX-Swap-CIP-Liquidity / HLPS-SZHW-Ratchet-Cliquet / Viceira-Labor-Retirement-Portfolio / Saar-Block-Impact-Asymmetry / Mykland-Zhang-HFD-ANOVA / Gali-Keeping-Up-Joneses-SDF AD",
         cfg,
         1e-5,
         baseline,

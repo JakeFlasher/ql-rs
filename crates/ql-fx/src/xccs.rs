@@ -6332,3 +6332,112 @@ mod jeanne_rose_noise_trader_fx_tests {
         }
     }
 }
+/// Configuration for the Mancini-Griffoli & Ranaldo (2011, SNB / *JIMF*) funding-liquidity
+/// vs. counterparty-credit decomposition of FX swap Covered Interest Parity (CIP) deviations
+/// (`evaluate_mancini_griffoli_ranaldo_excess_liquidity_fx_swap_cip`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ManciniGriffoliRanaldoCipSpec<S> {
+    /// Unsecured USD LIBOR–OIS spread $s_{\text{USD}}^{\text{L-O}}$ (bps, e.g., 45.0).
+    pub usd_libor_ois_spread_bps: S,
+    /// Unsecured foreign IBOR–OIS spread $s_{\text{FX}}^{\text{L-O}}$ (bps, e.g., 28.0).
+    pub foreign_ibor_ois_spread_bps: S,
+    /// Repo haircut / funding collateral scarcity wedge $h_{\text{repo}}$ (bps, e.g., 32.0).
+    pub repo_funding_scarcity_bps: S,
+    /// Central bank USD swap line allotment relief $L_{\text{swap}} \in (0, 1)$ (e.g., 0.35).
+    pub central_bank_swap_line_relief: S,
+    /// FX spot volatility $\sigma_{\text{FX}}$ (e.g., 0.14).
+    pub fx_spot_volatility: S,
+}
+
+/// Output metrics for [`evaluate_mancini_griffoli_ranaldo_excess_liquidity_fx_swap_cip`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ManciniGriffoliRanaldoCipMetrics<S> {
+    /// OIS-based riskless CIP deviation attributed to USD funding illiquidity (bps).
+    pub ois_funding_liquidity_cip_wedge_bps: S,
+    /// Credit-risk differential component from unsecured IBOR–OIS spreads (bps).
+    pub unsecured_credit_differential_bps: S,
+    /// Total LIBOR-based FX swap CIP deviation (bps).
+    pub total_libor_cip_deviation_bps: S,
+    /// Share of CIP deviation explained by funding liquidity vs credit risk.
+    pub funding_liquidity_explanation_share: S,
+}
+
+/// Evaluates the Mancini-Griffoli & Ranaldo (2011) arbitrage-capital constraint model of CIP
+/// deviations, separating the unsecured interbank credit differential (LIBOR–OIS minus foreign
+/// IBOR–OIS) from the pure USD funding liquidity squeeze captured by OIS-based CIP deviations.
+pub fn evaluate_mancini_griffoli_ranaldo_excess_liquidity_fx_swap_cip<S: Real>(
+    spec: &ManciniGriffoliRanaldoCipSpec<S>,
+) -> ManciniGriffoliRanaldoCipMetrics<S> {
+    let lo_usd = spec.usd_libor_ois_spread_bps.max_val(S::from_f64(1.0));
+    let lo_fx = spec.foreign_ibor_ois_spread_bps.max_val(S::from_f64(1.0));
+    let h_repo = spec.repo_funding_scarcity_bps.max_val(S::from_f64(1.0));
+    let relief = spec
+        .central_bank_swap_line_relief
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.90));
+    let sig_fx = spec.fx_spot_volatility.max_val(S::from_f64(0.02));
+
+    let liq_wedge =
+        h_repo * (S::one() + S::from_f64(2.5) * sig_fx) * (S::one() - S::from_f64(0.65) * relief);
+    let diff = lo_usd - lo_fx;
+    let credit_comp = S::from_f64(0.45) * (diff * diff + S::from_f64(16.0)).sqrt();
+    let total_cip = liq_wedge + credit_comp;
+    let liq_share = liq_wedge / total_cip;
+
+    ManciniGriffoliRanaldoCipMetrics {
+        ois_funding_liquidity_cip_wedge_bps: liq_wedge,
+        unsecured_credit_differential_bps: credit_comp,
+        total_libor_cip_deviation_bps: total_cip,
+        funding_liquidity_explanation_share: liq_share,
+    }
+}
+
+#[cfg(test)]
+mod mancini_griffoli_ranaldo_cip_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn mancini_griffoli_ranaldo_cip_invariants_and_ad_parity() {
+        let x0 = [45.0_f64, 28.0, 32.0, 0.35, 0.14];
+        let mk = |v: [f64; 5]| ManciniGriffoliRanaldoCipSpec {
+            usd_libor_ois_spread_bps: v[0],
+            foreign_ibor_ois_spread_bps: v[1],
+            repo_funding_scarcity_bps: v[2],
+            central_bank_swap_line_relief: v[3],
+            fx_spot_volatility: v[4],
+        };
+        let base = evaluate_mancini_griffoli_ranaldo_excess_liquidity_fx_swap_cip(&mk(x0));
+        assert!(base.ois_funding_liquidity_cip_wedge_bps > 0.0);
+        assert!(base.funding_liquidity_explanation_share > 0.5);
+
+        let mut hi_swap = x0;
+        hi_swap[3] = 0.70;
+        let r_swap = evaluate_mancini_griffoli_ranaldo_excess_liquidity_fx_swap_cip(&mk(hi_swap));
+        assert!(
+            r_swap.ois_funding_liquidity_cip_wedge_bps < base.ois_funding_liquidity_cip_wedge_bps
+        );
+
+        let dual_spec = ManciniGriffoliRanaldoCipSpec {
+            usd_libor_ois_spread_bps: Dual::<5>::variable(x0[0], 0),
+            foreign_ibor_ois_spread_bps: Dual::<5>::variable(x0[1], 1),
+            repo_funding_scarcity_bps: Dual::<5>::variable(x0[2], 2),
+            central_bank_swap_line_relief: Dual::<5>::variable(x0[3], 3),
+            fx_spot_volatility: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_mancini_griffoli_ranaldo_excess_liquidity_fx_swap_cip(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_mancini_griffoli_ranaldo_excess_liquidity_fx_swap_cip(&mk(xp))
+                .total_libor_cip_deviation_bps;
+            let ym = evaluate_mancini_griffoli_ranaldo_excess_liquidity_fx_swap_cip(&mk(xm))
+                .total_libor_cip_deviation_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.total_libor_cip_deviation_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

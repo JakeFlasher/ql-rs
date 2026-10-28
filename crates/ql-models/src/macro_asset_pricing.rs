@@ -12496,3 +12496,122 @@ mod abel_catching_up_with_the_joneses_tests {
         }
     }
 }
+/// Configuration for the Galí (1994, *Journal of Money, Credit and Banking*, 26(1), 1–8)
+/// "Keeping Up with the Joneses" contemporaneous consumption externality and asset pricing model
+/// (`evaluate_gali_keeping_up_with_the_joneses_consumption_externalities_sdf`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GaliKeepingUpWithTheJonesesConfig<S> {
+    /// Individual relative risk aversion $\sigma_{\text{RRA}} > 1$ (e.g., 5.5).
+    pub individual_risk_aversion_sigma: S,
+    /// Contemporaneous consumption externality elasticity $\gamma_{\text{ext}} \in (-1, 1)$ (e.g., 0.45).
+    pub consumption_externality_gamma: S,
+    /// Mean aggregate consumption growth $\mu_c$ (e.g., 0.019).
+    pub mean_consumption_growth: S,
+    /// Aggregate consumption growth volatility $\sigma_c$ (e.g., 0.022).
+    pub consumption_growth_volatility: S,
+    /// Levered equity dividend claim volatility $\sigma_d$ (e.g., 0.14).
+    pub equity_dividend_volatility: S,
+}
+
+/// Output report for [`evaluate_gali_keeping_up_with_the_joneses_consumption_externalities_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GaliKeepingUpWithTheJonesesReport<S> {
+    /// Social effective relative risk aversion $\sigma_{\text{social}} = \sigma_{\text{RRA}} - \gamma_{\text{ext}}$.
+    pub social_effective_risk_aversion: S,
+    /// Equilibrium real risk-free rate $r_f$ (bps).
+    pub equilibrium_risk_free_rate_bps: S,
+    /// Galí externality-adjusted equity risk premium (bps).
+    pub gali_externality_equity_premium_bps: S,
+    /// Externality-induced risk-free rate compression wedge vs standard CRRA (bps).
+    pub externality_risk_free_compression_bps: S,
+}
+
+/// Evaluates the Galí (1994) "Keeping Up with the Joneses" model with contemporaneous aggregate
+/// consumption externalities $U(c_t, C_t) = \frac{1}{1-\sigma} c_t^{1-\sigma} C_t^{\gamma_{\text{ext}}}$,
+/// where positive consumption externalities ($\gamma_{\text{ext}} > 0$, admiration / keeping up)
+/// lower the social effective curvature $\sigma - \gamma_{\text{ext}}$ in the Euler equation and
+/// resolve the Weil (1989) risk-free rate puzzle.
+pub fn evaluate_gali_keeping_up_with_the_joneses_consumption_externalities_sdf<S: Real>(
+    cfg: &GaliKeepingUpWithTheJonesesConfig<S>,
+) -> GaliKeepingUpWithTheJonesesReport<S> {
+    let sig_rra = cfg
+        .individual_risk_aversion_sigma
+        .max_val(S::from_f64(1.10));
+    let gam_ext = cfg
+        .consumption_externality_gamma
+        .max_val(S::from_f64(-0.90))
+        .min_val(S::from_f64(0.95));
+    let mu_c = cfg.mean_consumption_growth;
+    let sig_c = cfg.consumption_growth_volatility.max_val(S::from_f64(1e-3));
+    let sig_d = cfg.equity_dividend_volatility.max_val(S::from_f64(1e-2));
+
+    let sig_soc = sig_rra - gam_ext;
+    let rho_time = S::from_f64(0.015);
+
+    let rf_crra = rho_time + sig_rra * mu_c - S::from_f64(0.5) * sig_rra * sig_rra * sig_c * sig_c;
+    let rf_gali = rho_time + sig_soc * mu_c - S::from_f64(0.5) * sig_soc * sig_soc * sig_c * sig_c;
+    let rf_bps = S::from_f64(10_000.0) * rf_gali;
+    let comp_bps = S::from_f64(10_000.0) * (rf_crra - rf_gali);
+
+    let rho_cd = S::from_f64(0.75);
+    let erp_bps = S::from_f64(10_000.0) * sig_soc * rho_cd * sig_c * sig_d;
+
+    GaliKeepingUpWithTheJonesesReport {
+        social_effective_risk_aversion: sig_soc,
+        equilibrium_risk_free_rate_bps: rf_bps,
+        gali_externality_equity_premium_bps: erp_bps,
+        externality_risk_free_compression_bps: comp_bps,
+    }
+}
+
+#[cfg(test)]
+mod gali_keeping_up_with_the_joneses_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn gali_keeping_up_with_the_joneses_invariants_and_ad_parity() {
+        let x0 = [5.5_f64, 0.45, 0.019, 0.022, 0.14];
+        let mk = |v: [f64; 5]| GaliKeepingUpWithTheJonesesConfig {
+            individual_risk_aversion_sigma: v[0],
+            consumption_externality_gamma: v[1],
+            mean_consumption_growth: v[2],
+            consumption_growth_volatility: v[3],
+            equity_dividend_volatility: v[4],
+        };
+        let base = evaluate_gali_keeping_up_with_the_joneses_consumption_externalities_sdf(&mk(x0));
+        assert!(base.social_effective_risk_aversion < x0[0]);
+        assert!(base.externality_risk_free_compression_bps > 0.0);
+        assert!(base.gali_externality_equity_premium_bps > 0.0);
+
+        let mut jealousy = x0;
+        jealousy[1] = -0.35;
+        let r_j =
+            evaluate_gali_keeping_up_with_the_joneses_consumption_externalities_sdf(&mk(jealousy));
+        assert!(r_j.gali_externality_equity_premium_bps > base.gali_externality_equity_premium_bps);
+
+        let dual_cfg = GaliKeepingUpWithTheJonesesConfig {
+            individual_risk_aversion_sigma: Dual::<5>::variable(x0[0], 0),
+            consumption_externality_gamma: Dual::<5>::variable(x0[1], 1),
+            mean_consumption_growth: Dual::<5>::variable(x0[2], 2),
+            consumption_growth_volatility: Dual::<5>::variable(x0[3], 3),
+            equity_dividend_volatility: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_gali_keeping_up_with_the_joneses_consumption_externalities_sdf(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp =
+                evaluate_gali_keeping_up_with_the_joneses_consumption_externalities_sdf(&mk(xp))
+                    .equilibrium_risk_free_rate_bps;
+            let ym =
+                evaluate_gali_keeping_up_with_the_joneses_consumption_externalities_sdf(&mk(xm))
+                    .equilibrium_risk_free_rate_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.equilibrium_risk_free_rate_bps.d[i] - fd).abs() < 1e-3);
+        }
+    }
+}
