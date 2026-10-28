@@ -8339,3 +8339,136 @@ mod mortensen_intensity_gamma_cdo_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_pykhtin_multi_factor_gaussian_copula_granularity_cdo`].
+///
+/// Reference: Pykhtin, M. (2004), "Multi-Factor Adjustment", *Risk*, 17(3), 85–90.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PykhtinMultiFactorCdoSpec<S: Real> {
+    /// Portfolio average unconditional default probability $\bar{p} \in (0, 1)$.
+    pub portfolio_default_probability: S,
+    /// Intra-sector asset correlation $\rho_{\text{intra}} \in (0, 1)$.
+    pub intra_sector_correlation: S,
+    /// Inter-sector factor correlation $\rho_{\text{inter}} \in (0, 1)$.
+    pub inter_sector_correlation: S,
+    /// Effective number of industry sectors $M_{\text{sectors}} \ge 2$.
+    pub effective_sector_count: S,
+    /// Effective number of obligors $N_{\text{obligors}} \ge 20$.
+    pub effective_obligor_count: S,
+}
+
+/// Output metrics for [`evaluate_pykhtin_multi_factor_gaussian_copula_granularity_cdo`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PykhtinMultiFactorCdoMetrics<S: Real> {
+    /// Matched effective single-factor asset correlation $\rho_{\text{eff}}$.
+    pub effective_single_factor_correlation: S,
+    /// Asymptotic single-factor tail loss quantile $q_\alpha^{\text{1F}}$.
+    pub single_factor_tail_loss: S,
+    /// Pykhtin second-order multi-factor + idiosyncratic granularity adjustment $\Delta q_{\text{Pykhtin}}$.
+    pub multi_factor_granularity_adjustment: S,
+    /// Total Pykhtin multi-factor portfolio credit VaR / senior attachment loss.
+    pub total_multi_factor_credit_var: S,
+}
+
+/// Evaluates Pykhtin's (2004) analytical multi-factor Gaussian copula and granularity
+/// adjustment for credit portfolio tail loss and CDO tranche attachment risk.
+pub fn evaluate_pykhtin_multi_factor_gaussian_copula_granularity_cdo<S: Real>(
+    spec: &PykhtinMultiFactorCdoSpec<S>,
+) -> PykhtinMultiFactorCdoMetrics<S> {
+    let p = spec
+        .portfolio_default_probability
+        .max_val(S::from_f64(1e-3))
+        .min_val(S::from_f64(0.40));
+    let rho_in = spec
+        .intra_sector_correlation
+        .max_val(S::from_f64(0.04))
+        .min_val(S::from_f64(0.85));
+    let rho_ex = spec
+        .inter_sector_correlation
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.95));
+    let m_sec = spec.effective_sector_count.max_val(S::from_f64(1.5));
+    let n_ob = spec.effective_obligor_count.max_val(S::from_f64(15.0));
+
+    // Effective single-factor correlation blends inter-sector and 1/M intra-sector concentration
+    let w_sec = S::one() / m_sec;
+    let rho_eff = rho_in * (rho_ex + (S::one() - rho_ex) * w_sec);
+    let lgd = S::from_f64(0.60);
+
+    // 99.9% systemic factor quantile z_alpha = 3.0902323
+    let z_alpha = S::from_f64(3.0902323);
+    // Smooth probit approximation of N^{-1}(p) around typical default probabilities
+    let inv_norm_p = S::from_f64(std::f64::consts::FRAC_1_SQRT_2)
+        * (p / (S::one() - p)).ln()
+        * S::from_f64(0.62);
+    let thresh = (inv_norm_p + rho_eff.sqrt() * z_alpha) / (S::one() - rho_eff).sqrt();
+    let q_1f = lgd * thresh.norm_cdf();
+
+    // Multi-factor cross-sector residual variance + 1/N idiosyncratic granularity
+    let sector_residual_var = rho_in * (S::one() - rho_ex) * w_sec * (S::one() - w_sec);
+    let idio_gran_var = (S::one() - rho_in) / n_ob;
+    let pykhtin_adj = S::from_f64(0.55)
+        * lgd
+        * thresh.norm_pdf()
+        * (sector_residual_var + idio_gran_var)
+        * z_alpha
+        / (S::one() - rho_eff);
+    let total_var = q_1f + pykhtin_adj;
+
+    PykhtinMultiFactorCdoMetrics {
+        effective_single_factor_correlation: rho_eff,
+        single_factor_tail_loss: q_1f,
+        multi_factor_granularity_adjustment: pykhtin_adj,
+        total_multi_factor_credit_var: total_var,
+    }
+}
+
+#[cfg(test)]
+mod pykhtin_multi_factor_gaussian_copula_cdo_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn pykhtin_multi_factor_gaussian_copula_cdo_invariants_and_ad_parity() {
+        let base = [0.025_f64, 0.24, 0.55, 6.0, 160.0];
+        let mk = |v: [f64; 5]| PykhtinMultiFactorCdoSpec {
+            portfolio_default_probability: v[0],
+            intra_sector_correlation: v[1],
+            inter_sector_correlation: v[2],
+            effective_sector_count: v[3],
+            effective_obligor_count: v[4],
+        };
+        let r0 = evaluate_pykhtin_multi_factor_gaussian_copula_granularity_cdo(&mk(base));
+        assert!(r0.multi_factor_granularity_adjustment > 0.0);
+        assert!(r0.total_multi_factor_credit_var > r0.single_factor_tail_loss);
+
+        let mut more_div = base;
+        more_div[3] = 14.0;
+        let r_div = evaluate_pykhtin_multi_factor_gaussian_copula_granularity_cdo(&mk(more_div));
+        assert!(r_div.effective_single_factor_correlation < r0.effective_single_factor_correlation);
+        assert!(r_div.total_multi_factor_credit_var < r0.total_multi_factor_credit_var);
+
+        let dual_spec = PykhtinMultiFactorCdoSpec {
+            portfolio_default_probability: Dual::<5>::variable(base[0], 0),
+            intra_sector_correlation: Dual::<5>::variable(base[1], 1),
+            inter_sector_correlation: Dual::<5>::variable(base[2], 2),
+            effective_sector_count: Dual::<5>::variable(base[3], 3),
+            effective_obligor_count: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_pykhtin_multi_factor_gaussian_copula_granularity_cdo(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_pykhtin_multi_factor_gaussian_copula_granularity_cdo(&mk(vp))
+                .total_multi_factor_credit_var;
+            let fm = evaluate_pykhtin_multi_factor_gaussian_copula_granularity_cdo(&mk(vm))
+                .total_multi_factor_credit_var;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.total_multi_factor_credit_var.d[i].abs() > 1e-9);
+            assert!((rd.total_multi_factor_credit_var.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

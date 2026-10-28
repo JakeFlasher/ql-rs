@@ -6371,3 +6371,116 @@ mod wright_williams_storage_equilibrium_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_working_supply_of_storage_negative_cost_carry_curve`].
+///
+/// Reference: Working, H. (1949), "The Theory of Price of Storage",
+/// *American Economic Review*, 39(6), 1254–1262.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorkingSupplyOfStorageSpec<S: Real> {
+    /// Spot commodity price $S_0 > 0$.
+    pub spot_commodity_price: S,
+    /// Current commercial inventory-to-consumption ratio $I_t / C_t > 0$.
+    pub commercial_inventory_ratio: S,
+    /// Physical marginal storage + interest cost per period $c_{\text{full}} > 0$ (%/year).
+    pub full_physical_carry_rate: S,
+    /// Working convenience-yield scarcity curvature parameter $\alpha_{\text{Work}} > 0$.
+    pub working_scarcity_curvature: S,
+    /// Calendar spread horizon $\Delta T > 0$ (years).
+    pub calendar_spread_horizon_years: S,
+}
+
+/// Output metrics for [`evaluate_working_supply_of_storage_negative_cost_carry_curve`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorkingSupplyOfStorageMetrics<S: Real> {
+    /// Marginal convenience yield implied by the Working curve $y_{\text{conv}}(I_t/C_t)$.
+    pub marginal_convenience_yield: S,
+    /// Net Working price of storage $(F_{0,\Delta T} - S_0) / S_0$ (negative in backwardation).
+    pub working_price_of_storage_pct: S,
+    /// Equilibrium futures price $F_{0,\Delta T}$ along the Working storage curve.
+    pub equilibrium_futures_price: S,
+    /// Slope of the Working supply-of-storage curve $\partial(\text{Spread})/\partial(I_t/C_t) > 0$.
+    pub storage_supply_curve_slope: S,
+}
+
+/// Evaluates Working's (1949) supply-of-storage curve linking inter-delivery calendar spreads
+/// and inverse carrying charges to current commercial inventory ratios.
+pub fn evaluate_working_supply_of_storage_negative_cost_carry_curve<S: Real>(
+    spec: &WorkingSupplyOfStorageSpec<S>,
+) -> WorkingSupplyOfStorageMetrics<S> {
+    let s0 = spec.spot_commodity_price.max_val(S::from_f64(1.0));
+    let inv_ratio = spec.commercial_inventory_ratio.max_val(S::from_f64(0.03));
+    let c_full = spec.full_physical_carry_rate.max_val(S::from_f64(0.01));
+    let alpha_w = spec.working_scarcity_curvature.max_val(S::from_f64(0.02));
+    let dt = spec
+        .calendar_spread_horizon_years
+        .max_val(S::from_f64(0.10));
+
+    // Working (1949) hyperbolic/exponential scarcity convenience yield at low stocks
+    let conv_yield = alpha_w * (-S::from_f64(4.5) * inv_ratio).exp()
+        + S::from_f64(0.015) / (inv_ratio + S::from_f64(0.08));
+    let net_carry_rate = c_full - conv_yield;
+    let f_eq = s0 * (net_carry_rate * dt).exp();
+    let price_of_storage_pct = (f_eq - s0) / s0;
+    let curve_slope = dt
+        * (S::from_f64(4.5) * alpha_w * (-S::from_f64(4.5) * inv_ratio).exp()
+            + S::from_f64(0.015)
+                / ((inv_ratio + S::from_f64(0.08)) * (inv_ratio + S::from_f64(0.08))));
+
+    WorkingSupplyOfStorageMetrics {
+        marginal_convenience_yield: conv_yield,
+        working_price_of_storage_pct: price_of_storage_pct,
+        equilibrium_futures_price: f_eq,
+        storage_supply_curve_slope: curve_slope,
+    }
+}
+
+#[cfg(test)]
+mod working_supply_of_storage_curve_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn working_supply_of_storage_curve_invariants_and_ad_parity() {
+        let base = [76.0_f64, 0.14, 0.085, 0.28, 0.50];
+        let mk = |v: [f64; 5]| WorkingSupplyOfStorageSpec {
+            spot_commodity_price: v[0],
+            commercial_inventory_ratio: v[1],
+            full_physical_carry_rate: v[2],
+            working_scarcity_curvature: v[3],
+            calendar_spread_horizon_years: v[4],
+        };
+        let r0 = evaluate_working_supply_of_storage_negative_cost_carry_curve(&mk(base));
+        // At low inventory (0.14), convenience yield exceeds physical carry -> negative price of storage
+        assert!(r0.working_price_of_storage_pct < 0.0);
+        assert!(r0.storage_supply_curve_slope > 0.0);
+
+        let mut abundant_inv = base;
+        abundant_inv[1] = 0.55;
+        let r_hi = evaluate_working_supply_of_storage_negative_cost_carry_curve(&mk(abundant_inv));
+        assert!(r_hi.working_price_of_storage_pct > r0.working_price_of_storage_pct);
+
+        let dual_spec = WorkingSupplyOfStorageSpec {
+            spot_commodity_price: Dual::<5>::variable(base[0], 0),
+            commercial_inventory_ratio: Dual::<5>::variable(base[1], 1),
+            full_physical_carry_rate: Dual::<5>::variable(base[2], 2),
+            working_scarcity_curvature: Dual::<5>::variable(base[3], 3),
+            calendar_spread_horizon_years: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_working_supply_of_storage_negative_cost_carry_curve(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_working_supply_of_storage_negative_cost_carry_curve(&mk(vp))
+                .equilibrium_futures_price;
+            let fm = evaluate_working_supply_of_storage_negative_cost_carry_curve(&mk(vm))
+                .equilibrium_futures_price;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.equilibrium_futures_price.d[i].abs() > 1e-9);
+            assert!((rd.equilibrium_futures_price.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

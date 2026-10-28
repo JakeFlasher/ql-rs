@@ -7810,3 +7810,127 @@ mod caplin_freeman_tracy_collateral_mbs_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_hendershott_van_order_contingent_claims_mortgage_refinancing`].
+///
+/// Reference: Hendershott, P. H., & Van Order, R. (1987), "Pricing Mortgages:
+/// An Interpretation of the Models and Results",
+/// *Journal of Financial Services Research*, 1(1), 19–55.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HendershottVanOrderMortgageSpec<S: Real> {
+    /// Contract mortgage coupon rate $c_{\text{mtg}} > 0$.
+    pub contract_coupon_rate: S,
+    /// Current par market mortgage rate $r_{\text{mkt}} > 0$.
+    pub current_market_mortgage_rate: S,
+    /// Interest rate volatility $\sigma_r > 0$.
+    pub interest_rate_volatility: S,
+    /// Proportional refinancing transaction cost / points $k_{\text{refi}} \in (0, 0.10)$.
+    pub refinancing_transaction_cost_pct: S,
+    /// Exogenous suboptimal mobility/turnover rate $\lambda_{\text{turn}} > 0$.
+    pub exogenous_turnover_hazard: S,
+}
+
+/// Output metrics for [`evaluate_hendershott_van_order_contingent_claims_mortgage_refinancing`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HendershottVanOrderMortgageMetrics<S: Real> {
+    /// Non-callable straight amortizing mortgage value (% of par).
+    pub straight_noncallable_value_pct: S,
+    /// Embedded American prepayment call option value (% of par).
+    pub embedded_prepayment_call_value_pct: S,
+    /// Contingent-claims callable mortgage price (% of par).
+    pub callable_mortgage_price_pct: S,
+    /// Option-adjusted effective mortgage duration (years, can turn negative in low-rate regimes).
+    pub effective_option_adjusted_duration: S,
+}
+
+/// Evaluates the Hendershott–Van Order (1987) contingent-claims mortgage valuation model
+/// with refinancing transaction costs and negative convexity near the exercise boundary.
+pub fn evaluate_hendershott_van_order_contingent_claims_mortgage_refinancing<S: Real>(
+    spec: &HendershottVanOrderMortgageSpec<S>,
+) -> HendershottVanOrderMortgageMetrics<S> {
+    let c = spec.contract_coupon_rate.max_val(S::from_f64(0.01));
+    let r = spec
+        .current_market_mortgage_rate
+        .max_val(S::from_f64(0.005));
+    let sig_r = spec.interest_rate_volatility.max_val(S::from_f64(0.002));
+    let k_cost = spec
+        .refinancing_transaction_cost_pct
+        .max_val(S::from_f64(0.002))
+        .min_val(S::from_f64(0.10));
+    let turn = spec.exogenous_turnover_hazard.max_val(S::from_f64(0.01));
+
+    let eff_maturity = S::from_f64(8.5) / (S::one() + S::from_f64(3.5) * turn);
+    let annuity = (S::one() - (-(r + turn) * eff_maturity).exp()) / (r + turn);
+    let straight_pct = S::from_f64(100.0) * (S::one() + (c - r) * annuity);
+
+    // Refinancing incentive net of annualized transaction cost
+    let net_incentive = (c - r) * annuity - k_cost;
+    let vol_scale = sig_r * eff_maturity.sqrt() * annuity;
+    let d_refi = net_incentive / vol_scale.max_val(S::from_f64(1e-4));
+    let call_prob = d_refi.norm_cdf();
+    let call_val_pct = S::from_f64(100.0)
+        * (net_incentive * call_prob + vol_scale * d_refi.norm_pdf())
+        * (S::one() - S::from_f64(0.25) * turn);
+
+    let callable_pct = straight_pct - call_val_pct;
+    let eff_dur =
+        annuity * (S::one() - call_prob * (S::one() + S::from_f64(0.35) * sig_r / k_cost));
+
+    HendershottVanOrderMortgageMetrics {
+        straight_noncallable_value_pct: straight_pct,
+        embedded_prepayment_call_value_pct: call_val_pct,
+        callable_mortgage_price_pct: callable_pct,
+        effective_option_adjusted_duration: eff_dur,
+    }
+}
+
+#[cfg(test)]
+mod hendershott_van_order_contingent_claims_mortgage_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn hendershott_van_order_contingent_claims_mortgage_invariants_and_ad_parity() {
+        let base = [0.065_f64, 0.052, 0.014, 0.022, 0.06];
+        let mk = |v: [f64; 5]| HendershottVanOrderMortgageSpec {
+            contract_coupon_rate: v[0],
+            current_market_mortgage_rate: v[1],
+            interest_rate_volatility: v[2],
+            refinancing_transaction_cost_pct: v[3],
+            exogenous_turnover_hazard: v[4],
+        };
+        let r0 = evaluate_hendershott_van_order_contingent_claims_mortgage_refinancing(&mk(base));
+        assert!(r0.embedded_prepayment_call_value_pct > 0.0);
+        assert!(r0.callable_mortgage_price_pct < r0.straight_noncallable_value_pct);
+
+        let mut hi_vol = base;
+        hi_vol[2] = 0.024;
+        let r_vol =
+            evaluate_hendershott_van_order_contingent_claims_mortgage_refinancing(&mk(hi_vol));
+        assert!(r_vol.embedded_prepayment_call_value_pct > r0.embedded_prepayment_call_value_pct);
+        assert!(r_vol.callable_mortgage_price_pct < r0.callable_mortgage_price_pct);
+
+        let dual_spec = HendershottVanOrderMortgageSpec {
+            contract_coupon_rate: Dual::<5>::variable(base[0], 0),
+            current_market_mortgage_rate: Dual::<5>::variable(base[1], 1),
+            interest_rate_volatility: Dual::<5>::variable(base[2], 2),
+            refinancing_transaction_cost_pct: Dual::<5>::variable(base[3], 3),
+            exogenous_turnover_hazard: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_hendershott_van_order_contingent_claims_mortgage_refinancing(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_hendershott_van_order_contingent_claims_mortgage_refinancing(&mk(vp))
+                .callable_mortgage_price_pct;
+            let fm = evaluate_hendershott_van_order_contingent_claims_mortgage_refinancing(&mk(vm))
+                .callable_mortgage_price_pct;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.callable_mortgage_price_pct.d[i].abs() > 1e-9);
+            assert!((rd.callable_mortgage_price_pct.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

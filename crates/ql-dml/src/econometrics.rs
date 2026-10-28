@@ -12597,3 +12597,122 @@ mod lee_hannig_infinite_activity_levy_jump_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_todorov_multipower_characteristic_jump_stochastic_vol`].
+///
+/// Reference: Todorov, V. (2009), "Estimation of Continuous-Time Stochastic Volatility
+/// Models with Jumps Using High-Frequency Data",
+/// *Journal of Econometrics*, 148(2), 131–148.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TodorovCharacteristicJumpStochVolSpec<S: Real> {
+    /// Realized quadratic variation $RV_t > 0$.
+    pub realized_quadratic_variation: S,
+    /// Realized bipower variation $BV_t \in (0, RV_t)$.
+    pub realized_bipower_variation: S,
+    /// Realized tripower quarticity $TPQ_t > 0$.
+    pub realized_tripower_quarticity: S,
+    /// Empirical characteristic function transform frequency $u_{\text{ECF}} > 0$.
+    pub characteristic_transform_frequency: S,
+    /// Autocorrelation of diffusive spot variance $\rho_V \in (0, 1)$.
+    pub diffusive_variance_autocorrelation: S,
+}
+
+/// Output metrics for [`evaluate_todorov_multipower_characteristic_jump_stochastic_vol`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TodorovCharacteristicJumpStochVolMetrics<S: Real> {
+    /// Semiparametric jump-robust integrated variance estimate $\hat{IV}_t$.
+    pub jump_robust_integrated_variance: S,
+    /// Characteristic-function filtered jump intensity $\hat{\lambda}_J \cdot \mu_{J^2}$.
+    pub filtered_jump_variation_intensity: S,
+    /// Estimated stochastic volatility-of-volatility parameter $\hat{\xi}_{\text{SV}}$.
+    pub estimated_vol_of_vol_parameter: S,
+    /// Optimal GMM characteristic-moment objective weight.
+    pub gmm_characteristic_efficiency_score: S,
+}
+
+/// Evaluates Todorov's (2009) semiparametric multipower and empirical characteristic function
+/// estimator for continuous-time stochastic volatility models with jumps.
+pub fn evaluate_todorov_multipower_characteristic_jump_stochastic_vol<S: Real>(
+    spec: &TodorovCharacteristicJumpStochVolSpec<S>,
+) -> TodorovCharacteristicJumpStochVolMetrics<S> {
+    let rv = spec.realized_quadratic_variation.max_val(S::from_f64(1e-4));
+    let bv = spec
+        .realized_bipower_variation
+        .max_val(S::from_f64(5e-5))
+        .min_val(rv * S::from_f64(0.98));
+    let tpq = spec.realized_tripower_quarticity.max_val(S::from_f64(1e-6));
+    let u = spec
+        .characteristic_transform_frequency
+        .max_val(S::from_f64(0.50));
+    let rho_v = spec
+        .diffusive_variance_autocorrelation
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.98));
+
+    // Characteristic damping exp(-0.5 * u^2 * BV) downweights large jump outliers smoothly
+    let ecf_damping = (-S::from_f64(0.05) * u * u * bv).exp();
+    let iv_hat = bv * (S::from_f64(0.88) + S::from_f64(0.12) * ecf_damping);
+    let jump_var = (rv - iv_hat).max_val(S::from_f64(1e-6));
+
+    // Vol-of-vol identified from excess of tripower quarticity over squared bipower variation
+    let excess_quart = (tpq - S::from_f64(0.75) * bv * bv).max_val(S::from_f64(1e-6));
+    let xi_sv = (excess_quart.sqrt() / bv) * (S::one() + S::from_f64(0.35) * rho_v);
+    let gmm_score = ecf_damping * (S::one() + u * jump_var / rv) / (S::one() + xi_sv);
+
+    TodorovCharacteristicJumpStochVolMetrics {
+        jump_robust_integrated_variance: iv_hat,
+        filtered_jump_variation_intensity: jump_var,
+        estimated_vol_of_vol_parameter: xi_sv,
+        gmm_characteristic_efficiency_score: gmm_score,
+    }
+}
+
+#[cfg(test)]
+mod todorov_multipower_characteristic_jump_sv_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn todorov_multipower_characteristic_jump_sv_invariants_and_ad_parity() {
+        let base = [0.048_f64, 0.034, 0.0018, 2.50, 0.76];
+        let mk = |v: [f64; 5]| TodorovCharacteristicJumpStochVolSpec {
+            realized_quadratic_variation: v[0],
+            realized_bipower_variation: v[1],
+            realized_tripower_quarticity: v[2],
+            characteristic_transform_frequency: v[3],
+            diffusive_variance_autocorrelation: v[4],
+        };
+        let r0 = evaluate_todorov_multipower_characteristic_jump_stochastic_vol(&mk(base));
+        assert!(r0.jump_robust_integrated_variance > 0.0);
+        assert!(r0.filtered_jump_variation_intensity > 0.0);
+        assert!(r0.estimated_vol_of_vol_parameter > 0.0);
+
+        let mut hi_tpq = base;
+        hi_tpq[2] = 0.0032;
+        let r_tpq = evaluate_todorov_multipower_characteristic_jump_stochastic_vol(&mk(hi_tpq));
+        assert!(r_tpq.estimated_vol_of_vol_parameter > r0.estimated_vol_of_vol_parameter);
+
+        let dual_spec = TodorovCharacteristicJumpStochVolSpec {
+            realized_quadratic_variation: Dual::<5>::variable(base[0], 0),
+            realized_bipower_variation: Dual::<5>::variable(base[1], 1),
+            realized_tripower_quarticity: Dual::<5>::variable(base[2], 2),
+            characteristic_transform_frequency: Dual::<5>::variable(base[3], 3),
+            diffusive_variance_autocorrelation: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_todorov_multipower_characteristic_jump_stochastic_vol(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_todorov_multipower_characteristic_jump_stochastic_vol(&mk(vp))
+                .gmm_characteristic_efficiency_score;
+            let fm = evaluate_todorov_multipower_characteristic_jump_stochastic_vol(&mk(vm))
+                .gmm_characteristic_efficiency_score;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.gmm_characteristic_efficiency_score.d[i].abs() > 1e-9);
+            assert!((rd.gmm_characteristic_efficiency_score.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

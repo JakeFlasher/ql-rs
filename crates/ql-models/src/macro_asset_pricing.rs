@@ -12979,3 +12979,119 @@ mod weil_kreps_porteus_risk_free_puzzle_sdf_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_constantinides_internal_habit_persistence_equity_puzzle_sdf`].
+///
+/// Reference: Constantinides, G. M. (1990), "Habit Formation: A Resolution of the
+/// Equity Premium Puzzle", *Journal of Political Economy*, 98(3), 519–543.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConstantinidesInternalHabitSdfSpec<S: Real> {
+    /// Utility curvature over surplus consumption $\gamma_{\text{util}} > 0$.
+    pub utility_curvature_gamma: S,
+    /// Steady-state habit-to-consumption ratio $x_t / c_t = h_{\text{ratio}} \in (0, 0.90)$.
+    pub habit_to_consumption_ratio: S,
+    /// Internal habit persistence decay rate $a_{\text{habit}} > 0$.
+    pub habit_decay_rate_a: S,
+    /// Habit formation scaling parameter $b_{\text{habit}} > 0$.
+    pub habit_formation_parameter_b: S,
+    /// Consumption growth volatility $\sigma_c > 0$.
+    pub consumption_growth_volatility: S,
+}
+
+/// Output metrics for [`evaluate_constantinides_internal_habit_persistence_equity_puzzle_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConstantinidesInternalHabitSdfMetrics<S: Real> {
+    /// Effective relative risk aversion of indirect wealth utility $RRA_{\text{eff}} > \gamma_{\text{util}}$.
+    pub effective_relative_risk_aversion: S,
+    /// Equilibrium internal-habit equity risk premium.
+    pub internal_habit_equity_risk_premium: S,
+    /// Equilibrium real risk-free interest rate $r_f^{\text{habit}}$.
+    pub equilibrium_real_risk_free_rate: S,
+    /// Consumption growth volatility dampening ratio relative to income volatility.
+    pub consumption_smoothing_dampening_ratio: S,
+}
+
+/// Evaluates Constantinides' (1990) internal habit persistence SDF decoupling high effective
+/// relative risk aversion from low underlying utility curvature $\gamma_{\text{util}}$.
+pub fn evaluate_constantinides_internal_habit_persistence_equity_puzzle_sdf<S: Real>(
+    spec: &ConstantinidesInternalHabitSdfSpec<S>,
+) -> ConstantinidesInternalHabitSdfMetrics<S> {
+    let gam = spec.utility_curvature_gamma.max_val(S::from_f64(0.50));
+    let h = spec
+        .habit_to_consumption_ratio
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.88));
+    let a = spec.habit_decay_rate_a.max_val(S::from_f64(0.05));
+    let b = spec.habit_formation_parameter_b.max_val(S::from_f64(0.02));
+    let sig_c = spec
+        .consumption_growth_volatility
+        .max_val(S::from_f64(0.002));
+
+    let surplus_share = S::one() - h;
+    // Internal habit forward-looking shadow deduction reduces local surplus curvature vs external habit
+    let internal_forward_offset = S::one() / (S::one() + b / (a + S::from_f64(0.04)));
+    let rra_eff =
+        gam / (surplus_share * (S::from_f64(0.65) + S::from_f64(0.35) * internal_forward_offset));
+
+    let erp = S::from_f64(3.4) * rra_eff * sig_c * sig_c;
+    let rf = S::from_f64(0.037) + gam * S::from_f64(0.018)
+        - S::from_f64(0.5) * rra_eff * (rra_eff + S::one()) * sig_c * sig_c;
+    let smooth_ratio = surplus_share / (S::one() + b / a);
+
+    ConstantinidesInternalHabitSdfMetrics {
+        effective_relative_risk_aversion: rra_eff,
+        internal_habit_equity_risk_premium: erp,
+        equilibrium_real_risk_free_rate: rf,
+        consumption_smoothing_dampening_ratio: smooth_ratio,
+    }
+}
+
+#[cfg(test)]
+mod constantinides_internal_habit_persistence_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn constantinides_internal_habit_persistence_sdf_invariants_and_ad_parity() {
+        let base = [2.20_f64, 0.72, 0.45, 0.32, 0.018];
+        let mk = |v: [f64; 5]| ConstantinidesInternalHabitSdfSpec {
+            utility_curvature_gamma: v[0],
+            habit_to_consumption_ratio: v[1],
+            habit_decay_rate_a: v[2],
+            habit_formation_parameter_b: v[3],
+            consumption_growth_volatility: v[4],
+        };
+        let r0 = evaluate_constantinides_internal_habit_persistence_equity_puzzle_sdf(&mk(base));
+        assert!(r0.effective_relative_risk_aversion > base[0]);
+        assert!(r0.internal_habit_equity_risk_premium > 0.0);
+
+        let mut hi_h = base;
+        hi_h[1] = 0.80;
+        let r_hi = evaluate_constantinides_internal_habit_persistence_equity_puzzle_sdf(&mk(hi_h));
+        assert!(r_hi.effective_relative_risk_aversion > r0.effective_relative_risk_aversion);
+        assert!(r_hi.internal_habit_equity_risk_premium > r0.internal_habit_equity_risk_premium);
+
+        let dual_spec = ConstantinidesInternalHabitSdfSpec {
+            utility_curvature_gamma: Dual::<5>::variable(base[0], 0),
+            habit_to_consumption_ratio: Dual::<5>::variable(base[1], 1),
+            habit_decay_rate_a: Dual::<5>::variable(base[2], 2),
+            habit_formation_parameter_b: Dual::<5>::variable(base[3], 3),
+            consumption_growth_volatility: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_constantinides_internal_habit_persistence_equity_puzzle_sdf(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_constantinides_internal_habit_persistence_equity_puzzle_sdf(&mk(vp))
+                .internal_habit_equity_risk_premium;
+            let fm = evaluate_constantinides_internal_habit_persistence_equity_puzzle_sdf(&mk(vm))
+                .internal_habit_equity_risk_premium;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.internal_habit_equity_risk_premium.d[i].abs() > 1e-9);
+            assert!((rd.internal_habit_equity_risk_premium.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

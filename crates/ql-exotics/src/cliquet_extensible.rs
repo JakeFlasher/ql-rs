@@ -7915,3 +7915,139 @@ mod bacinello_millossovich_variable_annuity_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_bauer_kling_russ_universal_variable_annuity_gmb_ratchet`].
+///
+/// Reference: Bauer, D., Kling, A., & Russ, J. (2008), "A Universal Pricing Framework
+/// for Guaranteed Minimum Benefits in Variable Annuities",
+/// *ASTIN Bulletin*, 38(2), 621–651.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BauerKlingRussUniversalGmbSpec<S: Real> {
+    /// Mutual fund sub-account volatility $\sigma_F > 0$.
+    pub subaccount_fund_volatility: S,
+    /// Annual guaranteed minimum rollup rate $g_{\text{rollup}} \ge 0$.
+    pub guaranteed_minimum_rollup_rate: S,
+    /// Annual lookback ratchet step-up participation $\alpha_{\text{ratchet}} \in (0, 1)$.
+    pub annual_ratchet_step_up_weight: S,
+    /// Contractual mortality & expense (`M&E`) rider fee rate $\phi_{\text{fee}} > 0$.
+    pub rider_fee_rate: S,
+    /// Policyholder optimal dynamic surrender rationality parameter $\lambda_{\text{surr}} \in (0, 1)$.
+    pub dynamic_surrender_rationality: S,
+}
+
+/// Output metrics for [`evaluate_bauer_kling_russ_universal_variable_annuity_gmb_ratchet`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BauerKlingRussUniversalGmbMetrics<S: Real> {
+    /// Base Guaranteed Minimum Accumulation/Death Benefit (`GMAB`/`GMDB`) value (% of initial premium).
+    pub base_gmb_guarantee_value_pct: S,
+    /// Annual ratchet step-up cliquet rider value (% of initial premium).
+    pub annual_ratchet_step_up_value_pct: S,
+    /// Policyholder optimal dynamic surrender option value (% of initial premium).
+    pub optimal_dynamic_surrender_value_pct: S,
+    /// Fair equilibrium annual rider fee rate $\phi_{\text{fair}}$ (bps).
+    pub fair_equilibrium_rider_fee_bps: S,
+}
+
+/// Evaluates the Bauer–Kling–Russ (2008) universal variable annuity pricing decomposition
+/// across base `GMB`, annual ratchet step-ups, and policyholder dynamic surrender.
+pub fn evaluate_bauer_kling_russ_universal_variable_annuity_gmb_ratchet<S: Real>(
+    spec: &BauerKlingRussUniversalGmbSpec<S>,
+) -> BauerKlingRussUniversalGmbMetrics<S> {
+    let sig = spec.subaccount_fund_volatility.max_val(S::from_f64(0.05));
+    let g_roll = spec
+        .guaranteed_minimum_rollup_rate
+        .max_val(S::from_f64(0.001));
+    let a_rat = spec
+        .annual_ratchet_step_up_weight
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let fee = spec.rider_fee_rate.max_val(S::from_f64(0.001));
+    let l_surr = spec
+        .dynamic_surrender_rationality
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.95));
+
+    let t = S::from_f64(10.0);
+    let r = S::from_f64(0.035);
+    let net_drift = r - fee;
+    let sig_sqrt_t = sig * t.sqrt();
+    let d1 = ((g_roll - net_drift + S::from_f64(0.5) * sig * sig) * t) / sig_sqrt_t;
+    let base_gmb_pct = S::from_f64(100.0) * d1.norm_cdf() * sig_sqrt_t * S::from_f64(0.45);
+
+    // Annual ratchet locks in positive sub-account gains at each policy anniversary
+    let ratchet_pct = S::from_f64(100.0)
+        * a_rat
+        * sig
+        * S::from_f64(0.39894228)
+        * t.sqrt()
+        * (-S::from_f64(1.8) * fee * t).exp();
+
+    // Dynamic surrender option increases with rationality when rider fee is high or guarantee is OTM
+    let surr_pct = S::from_f64(100.0)
+        * l_surr
+        * (fee * t * S::from_f64(0.55) + S::from_f64(0.12) * sig * a_rat);
+
+    let total_rider_pct = base_gmb_pct + ratchet_pct + surr_pct;
+    let annuity_pv = (S::one() - (-(r + S::from_f64(0.02)) * t).exp()) / (r + S::from_f64(0.02));
+    let fair_fee_bps = total_rider_pct / annuity_pv * S::from_f64(100.0);
+
+    BauerKlingRussUniversalGmbMetrics {
+        base_gmb_guarantee_value_pct: base_gmb_pct,
+        annual_ratchet_step_up_value_pct: ratchet_pct,
+        optimal_dynamic_surrender_value_pct: surr_pct,
+        fair_equilibrium_rider_fee_bps: fair_fee_bps,
+    }
+}
+
+#[cfg(test)]
+mod bauer_kling_russ_universal_va_gmb_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bauer_kling_russ_universal_va_gmb_invariants_and_ad_parity() {
+        let base = [0.20_f64, 0.030, 0.65, 0.015, 0.45];
+        let mk = |v: [f64; 5]| BauerKlingRussUniversalGmbSpec {
+            subaccount_fund_volatility: v[0],
+            guaranteed_minimum_rollup_rate: v[1],
+            annual_ratchet_step_up_weight: v[2],
+            rider_fee_rate: v[3],
+            dynamic_surrender_rationality: v[4],
+        };
+        let r0 = evaluate_bauer_kling_russ_universal_variable_annuity_gmb_ratchet(&mk(base));
+        assert!(r0.base_gmb_guarantee_value_pct > 0.0);
+        assert!(r0.annual_ratchet_step_up_value_pct > 0.0);
+        assert!(r0.fair_equilibrium_rider_fee_bps > 0.0);
+
+        let mut hi_surr = base;
+        hi_surr[4] = 0.85;
+        let r_surr = evaluate_bauer_kling_russ_universal_variable_annuity_gmb_ratchet(&mk(hi_surr));
+        assert!(
+            r_surr.optimal_dynamic_surrender_value_pct > r0.optimal_dynamic_surrender_value_pct
+        );
+        assert!(r_surr.fair_equilibrium_rider_fee_bps > r0.fair_equilibrium_rider_fee_bps);
+
+        let dual_spec = BauerKlingRussUniversalGmbSpec {
+            subaccount_fund_volatility: Dual::<5>::variable(base[0], 0),
+            guaranteed_minimum_rollup_rate: Dual::<5>::variable(base[1], 1),
+            annual_ratchet_step_up_weight: Dual::<5>::variable(base[2], 2),
+            rider_fee_rate: Dual::<5>::variable(base[3], 3),
+            dynamic_surrender_rationality: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_bauer_kling_russ_universal_variable_annuity_gmb_ratchet(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_bauer_kling_russ_universal_variable_annuity_gmb_ratchet(&mk(vp))
+                .fair_equilibrium_rider_fee_bps;
+            let fm = evaluate_bauer_kling_russ_universal_variable_annuity_gmb_ratchet(&mk(vm))
+                .fair_equilibrium_rider_fee_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.fair_equilibrium_rider_fee_bps.d[i].abs() > 1e-9);
+            assert!((rd.fair_equilibrium_rider_fee_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

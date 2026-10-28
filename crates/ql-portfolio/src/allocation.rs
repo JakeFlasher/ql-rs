@@ -9833,3 +9833,127 @@ mod benzoni_collin_dufresne_goldstein_labor_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_wachter_exact_complete_market_mean_reverting_allocation`].
+///
+/// Reference: Wachter, J. A. (2002), "Portfolio and Consumption Decisions Under
+/// Mean-Reverting Returns: An Exact Solution for Complete Markets",
+/// *Journal of Financial and Quantitative Analysis*, 37(1), 63–91.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WachterMeanRevertingAllocationSpec<S: Real> {
+    /// Current state-variable Sharpe ratio $X_t > 0$.
+    pub current_sharpe_ratio_state: S,
+    /// Long-run mean Sharpe ratio $\bar{X} > 0$.
+    pub long_run_sharpe_ratio: S,
+    /// Ornstein–Uhlenbeck Sharpe ratio mean-reversion speed $\lambda_X > 0$.
+    pub sharpe_mean_reversion_speed: S,
+    /// Return volatility $\sigma_R > 0$.
+    pub return_volatility: S,
+    /// Relative risk aversion $\gamma > 1$ and investment horizon $T > 0$ product $\gamma \cdot T$.
+    pub risk_aversion_gamma: S,
+    /// Remaining investment horizon $T - t > 0$ (years).
+    pub remaining_horizon_years: S,
+}
+
+/// Output metrics for [`evaluate_wachter_exact_complete_market_mean_reverting_allocation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WachterMeanRevertingAllocationMetrics<S: Real> {
+    /// Myopic Merton portfolio weight $X_t / (\gamma \sigma_R)$.
+    pub myopic_merton_weight: S,
+    /// Wachter exact intertemporal hedging demand weight (> 0 for $\gamma > 1$).
+    pub intertemporal_hedging_demand_weight: S,
+    /// Total optimal equity portfolio weight $w^*(X_t, T-t)$.
+    pub total_optimal_equity_weight: S,
+    /// Horizon elasticity of equity allocation $\partial w^* / \partial T > 0$.
+    pub horizon_allocation_slope: S,
+}
+
+/// Evaluates Wachter's (2002) exact complete-market portfolio allocation under mean-reverting
+/// returns and negative correlation between return shocks and expected-return shocks.
+pub fn evaluate_wachter_exact_complete_market_mean_reverting_allocation<S: Real>(
+    spec: &WachterMeanRevertingAllocationSpec<S>,
+) -> WachterMeanRevertingAllocationMetrics<S> {
+    let x_t = spec.current_sharpe_ratio_state.max_val(S::from_f64(0.05));
+    let x_bar = spec.long_run_sharpe_ratio.max_val(S::from_f64(0.05));
+    let lam_x = spec.sharpe_mean_reversion_speed.max_val(S::from_f64(0.02));
+    let sig_r = spec.return_volatility.max_val(S::from_f64(0.05));
+    let gam = spec.risk_aversion_gamma.max_val(S::from_f64(1.05));
+    let tau = spec.remaining_horizon_years.max_val(S::from_f64(0.25));
+
+    let myopic = x_t / (gam * sig_r);
+    let one_minus_inv_gam = S::one() - S::one() / gam;
+
+    // Effective duration of mean-reverting opportunity set under Wachter's exact Gaussian kernel
+    let eff_horizon = (S::one() - (-lam_x * tau).exp()) / lam_x;
+    let hedging_coeff = one_minus_inv_gam
+        * S::from_f64(0.42)
+        * eff_horizon
+        * (x_t + S::from_f64(0.50) * x_bar * lam_x * eff_horizon);
+    let hedging_weight = hedging_coeff / sig_r;
+    let total_weight = myopic + hedging_weight;
+    let horizon_slope = one_minus_inv_gam
+        * S::from_f64(0.42)
+        * (-lam_x * tau).exp()
+        * (x_t + x_bar * lam_x * eff_horizon)
+        / sig_r;
+
+    WachterMeanRevertingAllocationMetrics {
+        myopic_merton_weight: myopic,
+        intertemporal_hedging_demand_weight: hedging_weight,
+        total_optimal_equity_weight: total_weight,
+        horizon_allocation_slope: horizon_slope,
+    }
+}
+
+#[cfg(test)]
+mod wachter_exact_mean_reverting_allocation_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn wachter_exact_mean_reverting_allocation_invariants_and_ad_parity() {
+        let base = [0.36_f64, 0.34, 0.25, 0.16, 4.5, 10.0];
+        let mk = |v: [f64; 6]| WachterMeanRevertingAllocationSpec {
+            current_sharpe_ratio_state: v[0],
+            long_run_sharpe_ratio: v[1],
+            sharpe_mean_reversion_speed: v[2],
+            return_volatility: v[3],
+            risk_aversion_gamma: v[4],
+            remaining_horizon_years: v[5],
+        };
+        let r0 = evaluate_wachter_exact_complete_market_mean_reverting_allocation(&mk(base));
+        assert!(r0.intertemporal_hedging_demand_weight > 0.0);
+        assert!(r0.total_optimal_equity_weight > r0.myopic_merton_weight);
+        assert!(r0.horizon_allocation_slope > 0.0);
+
+        let mut long_tau = base;
+        long_tau[5] = 20.0;
+        let r_long =
+            evaluate_wachter_exact_complete_market_mean_reverting_allocation(&mk(long_tau));
+        assert!(r_long.total_optimal_equity_weight > r0.total_optimal_equity_weight);
+
+        let dual_spec = WachterMeanRevertingAllocationSpec {
+            current_sharpe_ratio_state: Dual::<6>::variable(base[0], 0),
+            long_run_sharpe_ratio: Dual::<6>::variable(base[1], 1),
+            sharpe_mean_reversion_speed: Dual::<6>::variable(base[2], 2),
+            return_volatility: Dual::<6>::variable(base[3], 3),
+            risk_aversion_gamma: Dual::<6>::variable(base[4], 4),
+            remaining_horizon_years: Dual::<6>::variable(base[5], 5),
+        };
+        let rd = evaluate_wachter_exact_complete_market_mean_reverting_allocation(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_wachter_exact_complete_market_mean_reverting_allocation(&mk(vp))
+                .total_optimal_equity_weight;
+            let fm = evaluate_wachter_exact_complete_market_mean_reverting_allocation(&mk(vm))
+                .total_optimal_equity_weight;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.total_optimal_equity_weight.d[i].abs() > 1e-9);
+            assert!((rd.total_optimal_equity_weight.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -6560,3 +6560,126 @@ mod taylor_peel_sarno_estar_fx_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_dumas_spatially_separated_shipping_cost_real_fx`].
+///
+/// Reference: Dumas, B. (1992), "Dynamic Equilibrium and the Real Exchange Rate in a
+/// Spatially Separated World", *Review of Financial Studies*, 5(2), 153–180.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DumasSpatiallySeparatedRealFxSpec<S: Real> {
+    /// Log capital-stock imbalance between domestic and foreign economies $\omega_t = \ln(K_d / K_f)$.
+    pub log_capital_stock_imbalance: S,
+    /// Proportional iceberg international shipping cost $\tau_{\text{ship}} \in (0, 0.50)$.
+    pub iceberg_shipping_cost_rate: S,
+    /// Relative risk aversion / intertemporal curvature $\gamma_{\text{Dumas}} > 0$.
+    pub relative_risk_aversion: S,
+    /// Productivity shock volatility $\sigma_A > 0$.
+    pub productivity_shock_volatility: S,
+    /// Physical capital depreciation + productivity drift rate $\rho_{\text{cap}} > 0$.
+    pub capital_productivity_drift: S,
+}
+
+/// Output metrics for [`evaluate_dumas_spatially_separated_shipping_cost_real_fx`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DumasSpatiallySeparatedRealFxMetrics<S: Real> {
+    /// Equilibrium log real exchange rate deviation $q_t \in (-\tau_{\text{ship}}, \tau_{\text{ship}})$.
+    pub equilibrium_log_real_exchange_rate: S,
+    /// Instantaneous conditional real exchange rate volatility $\sigma_q(\omega_t)$.
+    pub conditional_real_fx_volatility: S,
+    /// Regulated local-time goods trade intensity near the shipping boundary.
+    pub boundary_trade_reflection_intensity: S,
+    /// Expected real interest rate differential $r_d - r_f$.
+    pub real_interest_rate_differential: S,
+}
+
+/// Evaluates the Dumas (1992) spatially separated two-country equilibrium real exchange rate
+/// with iceberg shipping costs, interior near-random-walk behavior, and boundary reflection.
+pub fn evaluate_dumas_spatially_separated_shipping_cost_real_fx<S: Real>(
+    spec: &DumasSpatiallySeparatedRealFxSpec<S>,
+) -> DumasSpatiallySeparatedRealFxMetrics<S> {
+    let om = spec.log_capital_stock_imbalance;
+    let tau_s = spec
+        .iceberg_shipping_cost_rate
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.45));
+    let gam = spec.relative_risk_aversion.max_val(S::from_f64(0.50));
+    let sig_a = spec
+        .productivity_shock_volatility
+        .max_val(S::from_f64(0.01));
+    let drift_k = spec.capital_productivity_drift.max_val(S::from_f64(0.01));
+
+    // Smooth hyperbolic tangent mapping capital imbalance into the shipping band [-tau_s, tau_s]
+    let scaled_om = S::from_f64(0.85)
+        * gam
+        * om
+        * (S::one() + S::from_f64(0.20) * sig_a + S::from_f64(0.15) * drift_k)
+        / tau_s;
+    let exp_2x = (S::from_f64(2.0) * scaled_om).exp();
+    let tanh_om = (exp_2x - S::one()) / (exp_2x + S::one());
+    let sech2_om = S::from_f64(4.0) * exp_2x / ((exp_2x + S::one()) * (exp_2x + S::one()));
+
+    let q_real = tau_s * tanh_om;
+    // Volatility is highest in the middle of the no-trade band and vanishes at the reflecting boundary
+    let cond_vol = S::from_f64(0.85) * gam * sig_a * sech2_om;
+    let trade_intensity = sig_a * sig_a * (S::one() - sech2_om) / tau_s;
+    let real_rate_diff = -drift_k * q_real * (S::one() + S::from_f64(0.40) * (S::one() - sech2_om));
+
+    DumasSpatiallySeparatedRealFxMetrics {
+        equilibrium_log_real_exchange_rate: q_real,
+        conditional_real_fx_volatility: cond_vol,
+        boundary_trade_reflection_intensity: trade_intensity,
+        real_interest_rate_differential: real_rate_diff,
+    }
+}
+
+#[cfg(test)]
+mod dumas_spatially_separated_shipping_cost_fx_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn dumas_spatially_separated_shipping_cost_fx_invariants_and_ad_parity() {
+        let base = [0.065_f64, 0.12, 2.20, 0.085, 0.075];
+        let mk = |v: [f64; 5]| DumasSpatiallySeparatedRealFxSpec {
+            log_capital_stock_imbalance: v[0],
+            iceberg_shipping_cost_rate: v[1],
+            relative_risk_aversion: v[2],
+            productivity_shock_volatility: v[3],
+            capital_productivity_drift: v[4],
+        };
+        let r0 = evaluate_dumas_spatially_separated_shipping_cost_real_fx(&mk(base));
+        // Real FX deviation stays strictly inside the iceberg shipping band
+        assert!(r0.equilibrium_log_real_exchange_rate.abs() < base[1]);
+        assert!(r0.conditional_real_fx_volatility > 0.0);
+
+        // Near the boundary (large capital imbalance), conditional volatility compresses and trade intensity rises
+        let mut near_bound = base;
+        near_bound[0] = 0.16;
+        let r_bnd = evaluate_dumas_spatially_separated_shipping_cost_real_fx(&mk(near_bound));
+        assert!(r_bnd.conditional_real_fx_volatility < r0.conditional_real_fx_volatility);
+        assert!(r_bnd.boundary_trade_reflection_intensity > r0.boundary_trade_reflection_intensity);
+
+        let dual_spec = DumasSpatiallySeparatedRealFxSpec {
+            log_capital_stock_imbalance: Dual::<5>::variable(base[0], 0),
+            iceberg_shipping_cost_rate: Dual::<5>::variable(base[1], 1),
+            relative_risk_aversion: Dual::<5>::variable(base[2], 2),
+            productivity_shock_volatility: Dual::<5>::variable(base[3], 3),
+            capital_productivity_drift: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_dumas_spatially_separated_shipping_cost_real_fx(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_dumas_spatially_separated_shipping_cost_real_fx(&mk(vp))
+                .equilibrium_log_real_exchange_rate;
+            let fm = evaluate_dumas_spatially_separated_shipping_cost_real_fx(&mk(vm))
+                .equilibrium_log_real_exchange_rate;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.equilibrium_log_real_exchange_rate.d[i].abs() > 1e-9);
+            assert!((rd.equilibrium_log_real_exchange_rate.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

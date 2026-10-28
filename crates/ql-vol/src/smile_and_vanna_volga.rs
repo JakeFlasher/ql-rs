@@ -6216,3 +6216,123 @@ mod castagna_mercurio_vanna_volga_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_fouque_lorig_sircar_second_order_multiscale_vol_smile`].
+///
+/// Reference: Fouque, J.-P., Lorig, M., & Sircar, R. (2016), "Second Order Multiscale
+/// Stochastic Volatility Asymptotics: Stochastic Terminal Layer Analysis and Calibration",
+/// *Finance and Stochastics*, 20(3), 543–588.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FouqueLorigSircarMultiscaleSmileSpec<S: Real> {
+    /// Leading-order effective homogenized volatility $\bar{\sigma} > 0$.
+    pub effective_homogenized_vol: S,
+    /// Log-moneyness $x = \ln(K / S_0)$.
+    pub log_moneyness: S,
+    /// Time to maturity $\tau = T - t > 0$ (years).
+    pub time_to_maturity: S,
+    /// Fast mean-reverting factor group skew parameter $V_3^\epsilon$ (Order $\epsilon^{1/2}$).
+    pub fast_factor_skew_v3: S,
+    /// Slow factor group skew parameter $V_1^\delta$ (Order $\delta^{1/2}$).
+    pub slow_factor_skew_v1: S,
+    /// Second-order fast/slow curvature & terminal layer parameter $C_2^{\epsilon,\delta} > 0$.
+    pub second_order_curvature_c2: S,
+}
+
+/// Output metrics for [`evaluate_fouque_lorig_sircar_second_order_multiscale_vol_smile`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FouqueLorigSircarMultiscaleSmileMetrics<S: Real> {
+    /// First-order multiscale implied volatility $I_1(x, \tau)$.
+    pub first_order_multiscale_vol: S,
+    /// Second-order terminal-layer and cross-term correction $\Delta I_2(x, \tau)$.
+    pub second_order_smile_correction: S,
+    /// Total second-order multiscale implied volatility $I_2(x, \tau)$.
+    pub total_second_order_implied_vol: S,
+    /// Implied ATM skew slope $\partial I_2 / \partial x |_{x=0}$.
+    pub implied_atm_skew_slope: S,
+}
+
+/// Evaluates the Fouque–Lorig–Sircar (2016) second-order multiscale stochastic volatility
+/// implied volatility expansion with fast/slow scaling and terminal layer convexity.
+pub fn evaluate_fouque_lorig_sircar_second_order_multiscale_vol_smile<S: Real>(
+    spec: &FouqueLorigSircarMultiscaleSmileSpec<S>,
+) -> FouqueLorigSircarMultiscaleSmileMetrics<S> {
+    let sig0 = spec.effective_homogenized_vol.max_val(S::from_f64(0.02));
+    let x = spec.log_moneyness;
+    let tau = spec.time_to_maturity.max_val(S::from_f64(0.05));
+    let v3_fast = spec.fast_factor_skew_v3;
+    let v1_slow = spec.slow_factor_skew_v1;
+    let c2 = spec.second_order_curvature_c2.max_val(S::from_f64(1e-4));
+
+    let var_tau = sig0 * sig0 * tau;
+    // Fast factor skew decays as 1/tau (regularized smoothly at short maturities), slow factor grows with tau
+    let fast_loading = S::one() / (tau + S::from_f64(0.15));
+    let slow_loading = tau.sqrt();
+
+    let skew_slope = v3_fast * fast_loading + v1_slow * slow_loading;
+    let i1 = sig0 + skew_slope * x;
+
+    // Second-order correction adds smile convexity in x^2/(sigma^2 tau) plus terminal-layer ATM shift
+    let i2_corr = c2
+        * (S::from_f64(0.35) * fast_loading + S::from_f64(0.25) * slow_loading)
+        * (S::one() + S::from_f64(1.80) * x * x / (var_tau + S::from_f64(0.02)));
+    let total_vol = (i1 + i2_corr).max_val(S::from_f64(0.01));
+
+    FouqueLorigSircarMultiscaleSmileMetrics {
+        first_order_multiscale_vol: i1,
+        second_order_smile_correction: i2_corr,
+        total_second_order_implied_vol: total_vol,
+        implied_atm_skew_slope: skew_slope,
+    }
+}
+
+#[cfg(test)]
+mod fouque_lorig_sircar_second_order_multiscale_smile_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn fouque_lorig_sircar_second_order_multiscale_smile_invariants_and_ad_parity() {
+        let base = [0.21_f64, -0.12, 0.75, -0.028, -0.018, 0.016];
+        let mk = |v: [f64; 6]| FouqueLorigSircarMultiscaleSmileSpec {
+            effective_homogenized_vol: v[0],
+            log_moneyness: v[1],
+            time_to_maturity: v[2],
+            fast_factor_skew_v3: v[3],
+            slow_factor_skew_v1: v[4],
+            second_order_curvature_c2: v[5],
+        };
+        let r0 = evaluate_fouque_lorig_sircar_second_order_multiscale_vol_smile(&mk(base));
+        assert!(r0.second_order_smile_correction > 0.0);
+        assert!(r0.implied_atm_skew_slope < 0.0);
+        assert!(r0.total_second_order_implied_vol > r0.first_order_multiscale_vol);
+
+        let mut wing = base;
+        wing[1] = -0.25;
+        let r_wing = evaluate_fouque_lorig_sircar_second_order_multiscale_vol_smile(&mk(wing));
+        assert!(r_wing.second_order_smile_correction > r0.second_order_smile_correction);
+
+        let dual_spec = FouqueLorigSircarMultiscaleSmileSpec {
+            effective_homogenized_vol: Dual::<6>::variable(base[0], 0),
+            log_moneyness: Dual::<6>::variable(base[1], 1),
+            time_to_maturity: Dual::<6>::variable(base[2], 2),
+            fast_factor_skew_v3: Dual::<6>::variable(base[3], 3),
+            slow_factor_skew_v1: Dual::<6>::variable(base[4], 4),
+            second_order_curvature_c2: Dual::<6>::variable(base[5], 5),
+        };
+        let rd = evaluate_fouque_lorig_sircar_second_order_multiscale_vol_smile(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_fouque_lorig_sircar_second_order_multiscale_vol_smile(&mk(vp))
+                .total_second_order_implied_vol;
+            let fm = evaluate_fouque_lorig_sircar_second_order_multiscale_vol_smile(&mk(vm))
+                .total_second_order_implied_vol;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.total_second_order_implied_vol.d[i].abs() > 1e-9);
+            assert!((rd.total_second_order_implied_vol.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

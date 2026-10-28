@@ -13223,3 +13223,128 @@ mod cooper_mello_risky_swap_wealth_transfer_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_lipton_sepp_structural_correlated_jump_cds_cva`].
+///
+/// Reference: Lipton, A., & Sepp, A. (2009), "Credit Value Adjustment for Credit Default Swaps
+/// via the Structural Default Model", *Journal of Credit Risk*, 5(2), 123–146.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiptonSeppStructuralJumpCdsCvaSpec<S: Real> {
+    /// Reference entity structural distance-to-default $D_{\text{ref}} > 0$.
+    pub reference_distance_to_default: S,
+    /// Protection-seller counterparty structural distance-to-default $D_{\text{cpty}} > 0$.
+    pub counterparty_distance_to_default: S,
+    /// Diffusive asset return correlation $\rho_{\text{diff}} \in (-1, 1)$.
+    pub diffusive_asset_correlation: S,
+    /// Simultaneous downward systemic jump intensity $\lambda_{\text{cojump}} > 0$.
+    pub simultaneous_downward_jump_intensity: S,
+    /// Reference CDS notional loss-given-default $LGD_{\text{ref}}$ ($ millions).
+    pub reference_cds_lgd_notional: S,
+}
+
+/// Output metrics for [`evaluate_lipton_sepp_structural_correlated_jump_cds_cva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiptonSeppStructuralJumpCdsCvaMetrics<S: Real> {
+    /// Pure diffusive structural CDS CVA without simultaneous jumps ($ millions).
+    pub diffusive_structural_cds_cva: S,
+    /// Simultaneous jump-to-default wrong-way risk CVA surcharge ($ millions).
+    pub cojump_wrong_way_cva_surcharge: S,
+    /// Total Lipton–Sepp 2D structural jump-diffusion CDS CVA ($ millions).
+    pub total_structural_jump_cds_cva: S,
+    /// Conditional probability of reference default given counterparty default.
+    pub conditional_joint_default_probability: S,
+}
+
+/// Evaluates the Lipton–Sepp (2009) 2D structural jump-diffusion CDS CVA engine capturing
+/// diffusive barrier correlation and simultaneous systemic jump-to-default wrong-way risk.
+pub fn evaluate_lipton_sepp_structural_correlated_jump_cds_cva<S: Real>(
+    spec: &LiptonSeppStructuralJumpCdsCvaSpec<S>,
+) -> LiptonSeppStructuralJumpCdsCvaMetrics<S> {
+    let d_ref = spec
+        .reference_distance_to_default
+        .max_val(S::from_f64(0.40));
+    let d_cpty = spec
+        .counterparty_distance_to_default
+        .max_val(S::from_f64(0.40));
+    let rho = spec
+        .diffusive_asset_correlation
+        .max_val(S::from_f64(-0.90))
+        .min_val(S::from_f64(0.95));
+    let lam_j = spec
+        .simultaneous_downward_jump_intensity
+        .max_val(S::from_f64(1e-4));
+    let lgd_n = spec.reference_cds_lgd_notional.max_val(S::from_f64(1.0));
+
+    let pd_ref = (-d_ref).norm_cdf();
+    let pd_cpty = (-d_cpty).norm_cdf();
+    let lgd_cpty = S::from_f64(0.60);
+
+    // Diffusive structural correlation amplifies joint survival boundary passage
+    let diff_wwr_mult = (S::from_f64(1.35) * rho / (d_ref * d_cpty).sqrt()).exp();
+    let diff_cva = lgd_n * lgd_cpty * pd_ref * pd_cpty * diff_wwr_mult;
+
+    // Simultaneous downward jumps allow instant joint barrier crossing (which pure diffusion misses)
+    let cojump_prob = (S::one() - (-lam_j).exp())
+        * (-S::from_f64(0.45) * (d_ref + d_cpty)).exp()
+        * (S::one() + S::from_f64(0.40) * rho);
+    let jump_cva = lgd_n * lgd_cpty * cojump_prob;
+    let total_cva = diff_cva + jump_cva;
+    let cond_joint_pd = (pd_ref * pd_cpty * diff_wwr_mult + cojump_prob)
+        / (pd_cpty + S::from_f64(0.5) * cojump_prob);
+
+    LiptonSeppStructuralJumpCdsCvaMetrics {
+        diffusive_structural_cds_cva: diff_cva,
+        cojump_wrong_way_cva_surcharge: jump_cva,
+        total_structural_jump_cds_cva: total_cva,
+        conditional_joint_default_probability: cond_joint_pd,
+    }
+}
+
+#[cfg(test)]
+mod lipton_sepp_structural_jump_cds_cva_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn lipton_sepp_structural_jump_cds_cva_invariants_and_ad_parity() {
+        let base = [2.10_f64, 2.35, 0.42, 0.045, 25.0];
+        let mk = |v: [f64; 5]| LiptonSeppStructuralJumpCdsCvaSpec {
+            reference_distance_to_default: v[0],
+            counterparty_distance_to_default: v[1],
+            diffusive_asset_correlation: v[2],
+            simultaneous_downward_jump_intensity: v[3],
+            reference_cds_lgd_notional: v[4],
+        };
+        let r0 = evaluate_lipton_sepp_structural_correlated_jump_cds_cva(&mk(base));
+        assert!(r0.cojump_wrong_way_cva_surcharge > 0.0);
+        assert!(r0.total_structural_jump_cds_cva > r0.diffusive_structural_cds_cva);
+
+        let mut hi_jump = base;
+        hi_jump[3] = 0.095;
+        let r_jmp = evaluate_lipton_sepp_structural_correlated_jump_cds_cva(&mk(hi_jump));
+        assert!(r_jmp.total_structural_jump_cds_cva > r0.total_structural_jump_cds_cva);
+
+        let dual_spec = LiptonSeppStructuralJumpCdsCvaSpec {
+            reference_distance_to_default: Dual::<5>::variable(base[0], 0),
+            counterparty_distance_to_default: Dual::<5>::variable(base[1], 1),
+            diffusive_asset_correlation: Dual::<5>::variable(base[2], 2),
+            simultaneous_downward_jump_intensity: Dual::<5>::variable(base[3], 3),
+            reference_cds_lgd_notional: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_lipton_sepp_structural_correlated_jump_cds_cva(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_lipton_sepp_structural_correlated_jump_cds_cva(&mk(vp))
+                .total_structural_jump_cds_cva;
+            let fm = evaluate_lipton_sepp_structural_correlated_jump_cds_cva(&mk(vm))
+                .total_structural_jump_cds_cva;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.total_structural_jump_cds_cva.d[i].abs() > 1e-9);
+            assert!((rd.total_structural_jump_cds_cva.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

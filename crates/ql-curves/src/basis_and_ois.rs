@@ -7151,3 +7151,123 @@ mod bartolini_bertola_prati_fed_funds_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_ashcraft_mcandrews_skeie_precautionary_reserves_interbank`].
+///
+/// Reference: Ashcraft, A., McAndrews, J., & Skeie, D. (2011), "Precautionary Reserves
+/// and the Interbank Market", *Journal of Money, Credit and Banking*, 43(s2), 311–348.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AshcraftMcAndrewsSkeiePrecautionaryReservesSpec<S: Real> {
+    /// Late-afternoon payment outflow shock volatility $\sigma_{\text{pay}}$ ($ billions).
+    pub payment_shock_volatility_bn: S,
+    /// Interbank credit-line Rationing / counterparty lending reluctance $\theta_{\text{credit}} \in (0, 1)$.
+    pub interbank_credit_reluctance: S,
+    /// Discount window stigma + penalty rate spread above target $s_{\text{DW}}$ (bps).
+    pub discount_window_stigma_bps: S,
+    /// Aggregate excess reserve supply in the banking system $R_{\text{excess}}$ ($ billions).
+    pub aggregate_excess_reserves_bn: S,
+    /// Morning vs. afternoon intraday settlement timing weight $\omega_{\text{AM}} \in (0, 1)$.
+    pub morning_hoarding_weight: S,
+}
+
+/// Output metrics for [`evaluate_ashcraft_mcandrews_skeie_precautionary_reserves_interbank`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AshcraftMcAndrewsSkeiePrecautionaryReservesMetrics<S: Real> {
+    /// Precautionary excess reserve demand hoarded by banks ($ billions).
+    pub precautionary_reserve_demand_bn: S,
+    /// Morning precautionary interbank borrowing premium above target (bps).
+    pub morning_precautionary_spread_bps: S,
+    /// Afternoon excess-reserve dumping discount below target (bps).
+    pub afternoon_dumping_discount_bps: S,
+    /// Intraday Fed funds rate volatility induced by precautionary hoarding (bps).
+    pub intraday_fed_funds_volatility_bps: S,
+}
+
+/// Evaluates the Ashcraft–McAndrews–Skeie (2011) precautionary reserve hoarding and intraday
+/// morning-hoarding / afternoon-dumping fed funds rate spread model.
+pub fn evaluate_ashcraft_mcandrews_skeie_precautionary_reserves_interbank<S: Real>(
+    spec: &AshcraftMcAndrewsSkeiePrecautionaryReservesSpec<S>,
+) -> AshcraftMcAndrewsSkeiePrecautionaryReservesMetrics<S> {
+    let sig_p = spec.payment_shock_volatility_bn.max_val(S::from_f64(0.50));
+    let th_c = spec
+        .interbank_credit_reluctance
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.95));
+    let s_dw = spec.discount_window_stigma_bps.max_val(S::from_f64(10.0));
+    let r_ex = spec.aggregate_excess_reserves_bn.max_val(S::from_f64(1.0));
+    let w_am = spec
+        .morning_hoarding_weight
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+
+    // Precautionary buffer rises with payment volatility, credit rationing, and discount window stigma
+    let prec_demand =
+        sig_p * (S::one() + S::from_f64(1.65) * th_c) * (S::one() + s_dw / S::from_f64(100.0)).ln();
+    let scarcity_ratio = prec_demand / r_ex;
+    let am_spread = s_dw * w_am * th_c * (S::one() - (-scarcity_ratio).exp());
+    // Hoarded reserves released in late afternoon depress late-day rates
+    let pm_discount =
+        S::from_f64(0.45) * s_dw * (S::one() - w_am) * (prec_demand / (r_ex + prec_demand));
+    let intraday_vol = (am_spread * am_spread + pm_discount * pm_discount + S::from_f64(4.0))
+        .sqrt()
+        * (S::one() + S::from_f64(0.30) * th_c);
+
+    AshcraftMcAndrewsSkeiePrecautionaryReservesMetrics {
+        precautionary_reserve_demand_bn: prec_demand,
+        morning_precautionary_spread_bps: am_spread,
+        afternoon_dumping_discount_bps: pm_discount,
+        intraday_fed_funds_volatility_bps: intraday_vol,
+    }
+}
+
+#[cfg(test)]
+mod ashcraft_mcandrews_skeie_precautionary_reserves_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ashcraft_mcandrews_skeie_precautionary_reserves_invariants_and_ad_parity() {
+        let base = [8.5_f64, 0.48, 85.0, 24.0, 0.62];
+        let mk = |v: [f64; 5]| AshcraftMcAndrewsSkeiePrecautionaryReservesSpec {
+            payment_shock_volatility_bn: v[0],
+            interbank_credit_reluctance: v[1],
+            discount_window_stigma_bps: v[2],
+            aggregate_excess_reserves_bn: v[3],
+            morning_hoarding_weight: v[4],
+        };
+        let r0 = evaluate_ashcraft_mcandrews_skeie_precautionary_reserves_interbank(&mk(base));
+        assert!(r0.precautionary_reserve_demand_bn > 0.0);
+        assert!(r0.morning_precautionary_spread_bps > 0.0);
+        assert!(r0.afternoon_dumping_discount_bps > 0.0);
+
+        let mut hi_credit = base;
+        hi_credit[1] = 0.78;
+        let r_stress =
+            evaluate_ashcraft_mcandrews_skeie_precautionary_reserves_interbank(&mk(hi_credit));
+        assert!(r_stress.precautionary_reserve_demand_bn > r0.precautionary_reserve_demand_bn);
+        assert!(r_stress.morning_precautionary_spread_bps > r0.morning_precautionary_spread_bps);
+
+        let dual_spec = AshcraftMcAndrewsSkeiePrecautionaryReservesSpec {
+            payment_shock_volatility_bn: Dual::<5>::variable(base[0], 0),
+            interbank_credit_reluctance: Dual::<5>::variable(base[1], 1),
+            discount_window_stigma_bps: Dual::<5>::variable(base[2], 2),
+            aggregate_excess_reserves_bn: Dual::<5>::variable(base[3], 3),
+            morning_hoarding_weight: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_ashcraft_mcandrews_skeie_precautionary_reserves_interbank(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_ashcraft_mcandrews_skeie_precautionary_reserves_interbank(&mk(vp))
+                .intraday_fed_funds_volatility_bps;
+            let fm = evaluate_ashcraft_mcandrews_skeie_precautionary_reserves_interbank(&mk(vm))
+                .intraday_fed_funds_volatility_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.intraday_fed_funds_volatility_bps.d[i].abs() > 1e-9);
+            assert!((rd.intraday_fed_funds_volatility_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

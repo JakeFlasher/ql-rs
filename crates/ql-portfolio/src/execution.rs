@@ -10995,3 +10995,119 @@ mod dufour_engle_waiting_time_duration_impact_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_keim_madhavan_upstairs_block_information_leakage_impact`].
+///
+/// Reference: Keim, D. B., & Madhavan, A. (1996), "The Upstairs Market for Large-Block
+/// Transactions: Analysis and Measurement of Price Effects",
+/// *Review of Financial Studies*, 9(1), 1–36.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeimMadhavanUpstairsBlockLeakageSpec<S: Real> {
+    /// Block size as a fraction of shares outstanding $Q_{\text{block}} / N_{\text{out}} > 0$.
+    pub block_fraction_shares_outstanding: S,
+    /// Pre-trade upstairs search duration $T_{\text{search}}$ (days of broker shopping).
+    pub upstairs_search_days: S,
+    /// Information leakage intensity per search day $\eta_{\text{leak}} > 0$.
+    pub information_leakage_intensity: S,
+    /// Target stock return volatility $\sigma_{\text{stock}} > 0$.
+    pub stock_return_volatility: S,
+    /// Upstairs dealer inventory risk aversion $\gamma_{\text{dealer}} > 0$.
+    pub dealer_inventory_risk_aversion: S,
+}
+
+/// Output metrics for [`evaluate_keim_madhavan_upstairs_block_information_leakage_impact`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeimMadhavanUpstairsBlockLeakageMetrics<S: Real> {
+    /// Pre-trade cumulative information leakage price run-up / movement (bps).
+    pub pre_trade_information_leakage_bps: S,
+    /// Temporary liquidity compensation discount at block print (bps, reversed post-trade).
+    pub temporary_liquidity_compensation_bps: S,
+    /// Permanent post-trade information price impact (bps).
+    pub permanent_information_impact_bps: S,
+    /// Total upstairs block execution cost from initiation to block trade print (bps).
+    pub total_initiation_to_trade_cost_bps: S,
+}
+
+/// Evaluates the Keim–Madhavan (1996) upstairs block transaction model separating pre-trade
+/// search leakage, temporary liquidity compensation, and permanent information price impact.
+pub fn evaluate_keim_madhavan_upstairs_block_information_leakage_impact<S: Real>(
+    spec: &KeimMadhavanUpstairsBlockLeakageSpec<S>,
+) -> KeimMadhavanUpstairsBlockLeakageMetrics<S> {
+    let q_frac = spec
+        .block_fraction_shares_outstanding
+        .max_val(S::from_f64(0.002));
+    let t_srch = spec.upstairs_search_days.max_val(S::from_f64(0.25));
+    let eta = spec
+        .information_leakage_intensity
+        .max_val(S::from_f64(0.05));
+    let sig = spec.stock_return_volatility.max_val(S::from_f64(0.05));
+    let gam_d = spec
+        .dealer_inventory_risk_aversion
+        .max_val(S::from_f64(0.10));
+
+    let size_scale = (q_frac * S::from_f64(100.0)).sqrt();
+    // Pre-trade broker shopping leaks order intention over search window
+    let leak_bps = S::from_f64(48.0) * size_scale * sig * (S::one() - (-eta * t_srch).exp());
+    // Upstairs counterparty demands temporary liquidity rebate proportional to variance * risk aversion
+    let temp_bps = S::from_f64(32.0) * gam_d * sig * sig * size_scale
+        / (S::one() + S::from_f64(0.20) * t_srch);
+    let perm_bps = leak_bps + S::from_f64(22.0) * size_scale * sig;
+    let total_cost_bps = perm_bps + temp_bps;
+
+    KeimMadhavanUpstairsBlockLeakageMetrics {
+        pre_trade_information_leakage_bps: leak_bps,
+        temporary_liquidity_compensation_bps: temp_bps,
+        permanent_information_impact_bps: perm_bps,
+        total_initiation_to_trade_cost_bps: total_cost_bps,
+    }
+}
+
+#[cfg(test)]
+mod keim_madhavan_upstairs_block_leakage_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn keim_madhavan_upstairs_block_leakage_invariants_and_ad_parity() {
+        let base = [0.035_f64, 2.5, 0.45, 0.28, 1.35];
+        let mk = |v: [f64; 5]| KeimMadhavanUpstairsBlockLeakageSpec {
+            block_fraction_shares_outstanding: v[0],
+            upstairs_search_days: v[1],
+            information_leakage_intensity: v[2],
+            stock_return_volatility: v[3],
+            dealer_inventory_risk_aversion: v[4],
+        };
+        let r0 = evaluate_keim_madhavan_upstairs_block_information_leakage_impact(&mk(base));
+        assert!(r0.pre_trade_information_leakage_bps > 0.0);
+        assert!(r0.permanent_information_impact_bps > r0.pre_trade_information_leakage_bps);
+        assert!(r0.total_initiation_to_trade_cost_bps > r0.permanent_information_impact_bps);
+
+        let mut hi_leak = base;
+        hi_leak[2] = 0.85;
+        let r_leak = evaluate_keim_madhavan_upstairs_block_information_leakage_impact(&mk(hi_leak));
+        assert!(r_leak.pre_trade_information_leakage_bps > r0.pre_trade_information_leakage_bps);
+
+        let dual_spec = KeimMadhavanUpstairsBlockLeakageSpec {
+            block_fraction_shares_outstanding: Dual::<5>::variable(base[0], 0),
+            upstairs_search_days: Dual::<5>::variable(base[1], 1),
+            information_leakage_intensity: Dual::<5>::variable(base[2], 2),
+            stock_return_volatility: Dual::<5>::variable(base[3], 3),
+            dealer_inventory_risk_aversion: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_keim_madhavan_upstairs_block_information_leakage_impact(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_keim_madhavan_upstairs_block_information_leakage_impact(&mk(vp))
+                .total_initiation_to_trade_cost_bps;
+            let fm = evaluate_keim_madhavan_upstairs_block_information_leakage_impact(&mk(vm))
+                .total_initiation_to_trade_cost_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.total_initiation_to_trade_cost_bps.d[i].abs() > 1e-9);
+            assert!((rd.total_initiation_to_trade_cost_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}
