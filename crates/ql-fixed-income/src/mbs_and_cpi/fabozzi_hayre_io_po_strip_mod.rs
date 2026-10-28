@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Fabozzi (2021, Ch. 25–26) / Hayre (2001, Ch. 4) Interest-Only (IO)

@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Fabozzi, Bhattacharya & Berliner (2011, Ch. 8-10) / Hayre (2001)

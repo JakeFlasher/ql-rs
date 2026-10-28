@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Dunn & McConnell (1981, *Journal of Finance* 36(3),

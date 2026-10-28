@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Deng, Quigley & Van Order (2000, *Econometrica*

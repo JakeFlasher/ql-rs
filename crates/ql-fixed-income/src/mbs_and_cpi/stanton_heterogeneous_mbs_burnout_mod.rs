@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Stanton (1995, *Review of Financial Studies* 8(3),

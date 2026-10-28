@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Jarrow & Yildirim (2003, *JFQA* 38(2)) &
