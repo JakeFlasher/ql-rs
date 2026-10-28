@@ -6809,3 +6809,118 @@ mod furfine_interbank_credit_tiering_tests {
         }
     }
 }
+/// Configuration for the Poole (1968, *Journal of Finance*, 23(5), 769–791) and
+/// Whitesell (2006, *Journal of Monetary Economics*, 53(6), 1177–1195) central bank
+/// standing-facility corridor and stochastic reserve-demand model (`evaluate_poole_whitesell_corridor_reserve_demand`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PooleWhitesellCorridorReserveSpec<S> {
+    /// Central bank overnight deposit facility floor rate $r_{\text{dep}}$ (bps, e.g., 425.0).
+    pub deposit_facility_rate_bps: S,
+    /// Central bank overnight marginal lending (Lombard / discount) ceiling rate $r_{\text{lomb}}$ (bps, e.g., 475.0).
+    pub lending_facility_rate_bps: S,
+    /// Aggregate banking system excess reserve buffer $R$ ($B, e.g., 18.0).
+    pub aggregate_reserve_buffer: S,
+    /// End-of-day clearing payment shock volatility $\sigma_u$ ($B, e.g., 25.0).
+    pub payment_shock_volatility: S,
+    /// OTC interbank search and transaction friction wedge $\delta_{\text{otc}}$ (bps, e.g., 6.0).
+    pub interbank_friction_wedge_bps: S,
+}
+
+/// Output metrics for [`evaluate_poole_whitesell_corridor_reserve_demand`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PooleWhitesellCorridorReserveMetrics<S> {
+    /// Probability of an end-of-day reserve deficiency $\Phi(-R / \sigma_u)$.
+    pub reserve_deficiency_probability: S,
+    /// Equilibrium overnight interbank rate $r_{\text{ON}}(R)$ (bps).
+    pub equilibrium_overnight_rate_bps: S,
+    /// Spread of the overnight rate above the deposit floor $r_{\text{ON}}(R) - r_{\text{dep}}$ (bps).
+    pub floor_to_overnight_spread_bps: S,
+    /// Marginal liquidity slope $-\partial r_{\text{ON}} / \partial R$ (bps per $B of reserves).
+    pub marginal_reserve_liquidity_slope_bps: S,
+}
+
+/// Evaluates the Poole (1968) and Whitesell (2006) stochastic reserve-management corridor model,
+/// where the overnight interbank rate equals the probability-weighted average of the standing
+/// deposit and lending facility rates under Gaussian end-of-day payment shocks $u \sim \mathcal{N}(0, \sigma_u^2)$:
+/// $$r_{\text{ON}}(R) = r_{\text{dep}} + (r_{\text{lomb}} - r_{\text{dep}})\Phi\!\left(-\frac{R}{\sigma_u}\right) + \delta_{\text{otc}} \cdot 4\Phi\!\left(-\frac{R}{\sigma_u}\right)\left(1 - \Phi\!\left(-\frac{R}{\sigma_u}\right)\right)$$
+pub fn evaluate_poole_whitesell_corridor_reserve_demand<S: Real>(
+    spec: &PooleWhitesellCorridorReserveSpec<S>,
+) -> PooleWhitesellCorridorReserveMetrics<S> {
+    let r_dep = spec.deposit_facility_rate_bps;
+    let r_lomb = spec.lending_facility_rate_bps;
+    let r_buf = spec.aggregate_reserve_buffer;
+    let sig_u = spec.payment_shock_volatility.max_val(S::from_f64(1e-3));
+    let d_otc = spec.interbank_friction_wedge_bps.max_val(S::from_f64(1e-4));
+
+    let width = (r_lomb - r_dep).max_val(S::from_f64(1.0));
+    let z = -r_buf / sig_u;
+    let p_def = z.norm_cdf();
+    let otc_bump = d_otc * S::from_f64(4.0) * p_def * (S::one() - p_def);
+    let spread_bps = width * p_def + otc_bump;
+    let r_on = r_dep + spread_bps;
+
+    let inv_sqrt_2pi = S::from_f64(0.3989422804014327);
+    let phi_z = inv_sqrt_2pi * (-S::from_f64(0.5) * z * z).exp();
+    let slope_bps = (width / sig_u) * phi_z;
+
+    PooleWhitesellCorridorReserveMetrics {
+        reserve_deficiency_probability: p_def,
+        equilibrium_overnight_rate_bps: r_on,
+        floor_to_overnight_spread_bps: spread_bps,
+        marginal_reserve_liquidity_slope_bps: slope_bps,
+    }
+}
+
+#[cfg(test)]
+mod poole_whitesell_corridor_reserve_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn poole_whitesell_corridor_reserve_invariants_and_ad_parity() {
+        let x0 = [425.0_f64, 475.0, 18.0, 25.0, 6.0];
+        let mk = |v: [f64; 5]| PooleWhitesellCorridorReserveSpec {
+            deposit_facility_rate_bps: v[0],
+            lending_facility_rate_bps: v[1],
+            aggregate_reserve_buffer: v[2],
+            payment_shock_volatility: v[3],
+            interbank_friction_wedge_bps: v[4],
+        };
+        let base = evaluate_poole_whitesell_corridor_reserve_demand(&mk(x0));
+        assert!(
+            base.reserve_deficiency_probability > 0.0 && base.reserve_deficiency_probability < 0.5
+        );
+        assert!(
+            base.equilibrium_overnight_rate_bps > 425.0
+                && base.equilibrium_overnight_rate_bps < 475.0
+        );
+        assert!(base.marginal_reserve_liquidity_slope_bps > 0.0);
+
+        let mut scarce = x0;
+        scarce[2] = 4.0;
+        let r_scarce = evaluate_poole_whitesell_corridor_reserve_demand(&mk(scarce));
+        assert!(r_scarce.equilibrium_overnight_rate_bps > base.equilibrium_overnight_rate_bps);
+
+        let dual_spec = PooleWhitesellCorridorReserveSpec {
+            deposit_facility_rate_bps: Dual::<5>::variable(x0[0], 0),
+            lending_facility_rate_bps: Dual::<5>::variable(x0[1], 1),
+            aggregate_reserve_buffer: Dual::<5>::variable(x0[2], 2),
+            payment_shock_volatility: Dual::<5>::variable(x0[3], 3),
+            interbank_friction_wedge_bps: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_poole_whitesell_corridor_reserve_demand(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_poole_whitesell_corridor_reserve_demand(&mk(xp))
+                .equilibrium_overnight_rate_bps;
+            let ym = evaluate_poole_whitesell_corridor_reserve_demand(&mk(xm))
+                .equilibrium_overnight_rate_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.equilibrium_overnight_rate_bps.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

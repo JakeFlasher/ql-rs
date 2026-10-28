@@ -6221,3 +6221,114 @@ mod frankel_froot_chartist_fundamentalist_tests {
         }
     }
 }
+/// Configuration for the Jeanne & Rose (2002, *Quarterly Journal of Economics*, 117(2), 537–569)
+/// noise-trader entry and multiple-equilibrium FX volatility regime model
+/// (`evaluate_jeanne_rose_noise_trader_exchange_rate_regime`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JeanneRoseNoiseTraderFxSpec<S> {
+    /// Fundamental macro-monetary exchange rate volatility $\sigma_{\text{fund}}$ (e.g., 0.055).
+    pub fundamental_macro_volatility: S,
+    /// Noise trader sentiment shock standard deviation $\sigma_\nu$ (e.g., 0.085).
+    pub noise_sentiment_volatility: S,
+    /// Noise trader market entry fixed cost $c_{\text{entry}}$ (e.g., 0.012).
+    pub noise_trader_entry_cost: S,
+    /// Informed arbitrageur risk aversion $\gamma_{\text{arb}}$ (e.g., 3.2).
+    pub arbitrageur_risk_aversion: S,
+    /// Interest rate differential $i_d - i_f$ (e.g., 0.022).
+    pub interest_rate_differential: S,
+}
+
+/// Output metrics for [`evaluate_jeanne_rose_noise_trader_exchange_rate_regime`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JeanneRoseNoiseTraderFxMetrics<S> {
+    /// Endogenous noise trader participation share $\mu_{\text{noise}} \in (0, 1)$.
+    pub noise_trader_participation_share: S,
+    /// Equilibrium total exchange rate volatility $\sigma_{\text{FX}}$.
+    pub equilibrium_fx_volatility: S,
+    /// Noise-induced excess UIP risk premium (bps).
+    pub noise_trader_uip_risk_premium_bps: S,
+    /// Excess volatility amplification ratio $\sigma_{\text{FX}} / \sigma_{\text{fund}}$.
+    pub excess_volatility_amplification_ratio: S,
+}
+
+/// Evaluates the Jeanne & Rose (2002) endogenous noise-trader FX regime model, showing how
+/// noise-trader entry creates excess exchange rate volatility and a disconnect between macro
+/// fundamentals and currency risk premia without altering fundamental macro variance.
+pub fn evaluate_jeanne_rose_noise_trader_exchange_rate_regime<S: Real>(
+    spec: &JeanneRoseNoiseTraderFxSpec<S>,
+) -> JeanneRoseNoiseTraderFxMetrics<S> {
+    let sig_f = spec.fundamental_macro_volatility.max_val(S::from_f64(1e-3));
+    let sig_n = spec.noise_sentiment_volatility.max_val(S::from_f64(1e-3));
+    let c_ent = spec.noise_trader_entry_cost.max_val(S::from_f64(1e-4));
+    let gam = spec.arbitrageur_risk_aversion.max_val(S::from_f64(0.2));
+    let ir_diff = spec.interest_rate_differential;
+
+    let net_surplus = gam * sig_n * sig_n - c_ent;
+    let mu_noise = (net_surplus / S::from_f64(0.015)).norm_cdf();
+    let var_fx =
+        sig_f * sig_f + (mu_noise * gam * sig_n) * (mu_noise * gam * sig_n) * S::from_f64(0.25);
+    let sig_fx = var_fx.sqrt();
+
+    let uip_prem_bps = S::from_f64(10_000.0)
+        * (gam * var_fx * mu_noise
+            + S::from_f64(0.35) * (ir_diff * ir_diff + S::from_f64(1e-6)).sqrt());
+    let amp_ratio = sig_fx / sig_f;
+
+    JeanneRoseNoiseTraderFxMetrics {
+        noise_trader_participation_share: mu_noise,
+        equilibrium_fx_volatility: sig_fx,
+        noise_trader_uip_risk_premium_bps: uip_prem_bps,
+        excess_volatility_amplification_ratio: amp_ratio,
+    }
+}
+
+#[cfg(test)]
+mod jeanne_rose_noise_trader_fx_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn jeanne_rose_noise_trader_fx_invariants_and_ad_parity() {
+        let x0 = [0.055_f64, 0.085, 0.012, 3.2, 0.022];
+        let mk = |v: [f64; 5]| JeanneRoseNoiseTraderFxSpec {
+            fundamental_macro_volatility: v[0],
+            noise_sentiment_volatility: v[1],
+            noise_trader_entry_cost: v[2],
+            arbitrageur_risk_aversion: v[3],
+            interest_rate_differential: v[4],
+        };
+        let base = evaluate_jeanne_rose_noise_trader_exchange_rate_regime(&mk(x0));
+        assert!(
+            base.noise_trader_participation_share > 0.0
+                && base.noise_trader_participation_share < 1.0
+        );
+        assert!(base.excess_volatility_amplification_ratio > 1.0);
+
+        let mut lo_cost = x0;
+        lo_cost[2] = 0.004;
+        let r_lo = evaluate_jeanne_rose_noise_trader_exchange_rate_regime(&mk(lo_cost));
+        assert!(r_lo.equilibrium_fx_volatility > base.equilibrium_fx_volatility);
+
+        let dual_spec = JeanneRoseNoiseTraderFxSpec {
+            fundamental_macro_volatility: Dual::<5>::variable(x0[0], 0),
+            noise_sentiment_volatility: Dual::<5>::variable(x0[1], 1),
+            noise_trader_entry_cost: Dual::<5>::variable(x0[2], 2),
+            arbitrageur_risk_aversion: Dual::<5>::variable(x0[3], 3),
+            interest_rate_differential: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_jeanne_rose_noise_trader_exchange_rate_regime(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_jeanne_rose_noise_trader_exchange_rate_regime(&mk(xp))
+                .noise_trader_uip_risk_premium_bps;
+            let ym = evaluate_jeanne_rose_noise_trader_exchange_rate_regime(&mk(xm))
+                .noise_trader_uip_risk_premium_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.noise_trader_uip_risk_premium_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

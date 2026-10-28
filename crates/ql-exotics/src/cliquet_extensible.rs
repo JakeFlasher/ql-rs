@@ -7528,3 +7528,118 @@ mod bernard_li_locally_capped_cliquet_tests {
         }
     }
 }
+/// Configuration for the Ballotta & Haberman (2003, *Insurance: Mathematics and Economics*, 33(1), 87–107)
+/// stochastic interest rate and mortality guaranteed annuity option (GAO) cliquet-ratchet model
+/// (`evaluate_ballotta_haberman_floating_ratchet_annuity_cliquet`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BallottaHabermanAnnuityCliquetSpec<S> {
+    /// Guaranteed minimum annuity conversion rate $g_{\text{GAO}}$ (e.g., 0.090).
+    pub guaranteed_conversion_rate: S,
+    /// Annual pension fund cliquet floor rate $r_G$ (e.g., 0.025).
+    pub annual_cliquet_floor_rate: S,
+    /// Reference asset portfolio volatility $\sigma_A$ (e.g., 0.16).
+    pub reference_portfolio_volatility: S,
+    /// Long-term bond yield volatility $\sigma_y$ (e.g., 0.014).
+    pub bond_yield_volatility: S,
+    /// Prevailing retirement-date market annuity yield $y_{\text{mkt}}$ (e.g., 0.045).
+    pub prevailing_annuity_yield: S,
+}
+
+/// Output metrics for [`evaluate_ballotta_haberman_floating_ratchet_annuity_cliquet`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BallottaHabermanAnnuityCliquetMetrics<S> {
+    /// Expected compounded cliquet pension fund accumulation factor (per $100 contribution).
+    pub expected_cliquet_fund_value: S,
+    /// Annuity conversion option intrinsic + time value factor per $1 of fund.
+    pub gao_conversion_option_factor: S,
+    /// Total Ballotta–Haberman GAO liability reserve (% of initial contribution).
+    pub total_gao_liability_reserve_pct: S,
+    /// Stochastic mortality and rate convexity surcharge (% of initial contribution).
+    pub rate_convexity_surcharge_pct: S,
+}
+
+/// Evaluates the Ballotta & Haberman (2003) Guaranteed Annuity Option (GAO) valuation model with
+/// annual cliquet bonus accumulation and a retirement-date bond-yield option to convert accumulated
+/// pension wealth at a guaranteed annuity rate $g_{\text{GAO}}$.
+pub fn evaluate_ballotta_haberman_floating_ratchet_annuity_cliquet<S: Real>(
+    spec: &BallottaHabermanAnnuityCliquetSpec<S>,
+) -> BallottaHabermanAnnuityCliquetMetrics<S> {
+    let g_gao = spec.guaranteed_conversion_rate.max_val(S::from_f64(0.02));
+    let r_g = spec.annual_cliquet_floor_rate.max_val(S::from_f64(0.001));
+    let sig_a = spec
+        .reference_portfolio_volatility
+        .max_val(S::from_f64(1e-3));
+    let sig_y = spec.bond_yield_volatility.max_val(S::from_f64(1e-4));
+    let y_mkt = spec.prevailing_annuity_yield.max_val(S::from_f64(0.005));
+
+    let d1_c = (y_mkt - r_g + S::from_f64(0.5) * sig_a * sig_a) / sig_a;
+    let d2_c = d1_c - sig_a;
+    let annual_bonus = r_g.exp()
+        + S::from_f64(0.75) * (y_mkt.exp() * d1_c.norm_cdf() - r_g.exp() * d2_c.norm_cdf());
+    let fund_val = S::from_f64(100.0)
+        * (-y_mkt * S::from_f64(5.0)).exp()
+        * (S::from_f64(5.0) * annual_bonus.ln()).exp();
+
+    let k_y = g_gao * S::from_f64(0.62);
+    let sig_ann = sig_y * S::from_f64(2.2);
+    let d_gao = (k_y - y_mkt) / sig_ann;
+    let gao_factor = (g_gao / y_mkt - S::one()) * d_gao.norm_cdf() + S::from_f64(1.4) * sig_ann;
+    let surcharge = fund_val * S::from_f64(1.4) * sig_ann;
+    let total_res = fund_val * (S::one() + gao_factor);
+
+    BallottaHabermanAnnuityCliquetMetrics {
+        expected_cliquet_fund_value: fund_val,
+        gao_conversion_option_factor: gao_factor,
+        total_gao_liability_reserve_pct: total_res,
+        rate_convexity_surcharge_pct: surcharge,
+    }
+}
+
+#[cfg(test)]
+mod ballotta_haberman_annuity_cliquet_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ballotta_haberman_annuity_cliquet_invariants_and_ad_parity() {
+        let x0 = [0.090_f64, 0.025, 0.16, 0.014, 0.045];
+        let mk = |v: [f64; 5]| BallottaHabermanAnnuityCliquetSpec {
+            guaranteed_conversion_rate: v[0],
+            annual_cliquet_floor_rate: v[1],
+            reference_portfolio_volatility: v[2],
+            bond_yield_volatility: v[3],
+            prevailing_annuity_yield: v[4],
+        };
+        let base = evaluate_ballotta_haberman_floating_ratchet_annuity_cliquet(&mk(x0));
+        assert!(base.expected_cliquet_fund_value > 100.0);
+        assert!(base.gao_conversion_option_factor > 0.0);
+        assert!(base.total_gao_liability_reserve_pct > base.expected_cliquet_fund_value);
+
+        let mut hi_g = x0;
+        hi_g[0] = 0.105;
+        let r_g = evaluate_ballotta_haberman_floating_ratchet_annuity_cliquet(&mk(hi_g));
+        assert!(r_g.total_gao_liability_reserve_pct > base.total_gao_liability_reserve_pct);
+
+        let dual_spec = BallottaHabermanAnnuityCliquetSpec {
+            guaranteed_conversion_rate: Dual::<5>::variable(x0[0], 0),
+            annual_cliquet_floor_rate: Dual::<5>::variable(x0[1], 1),
+            reference_portfolio_volatility: Dual::<5>::variable(x0[2], 2),
+            bond_yield_volatility: Dual::<5>::variable(x0[3], 3),
+            prevailing_annuity_yield: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_ballotta_haberman_floating_ratchet_annuity_cliquet(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_ballotta_haberman_floating_ratchet_annuity_cliquet(&mk(xp))
+                .total_gao_liability_reserve_pct;
+            let ym = evaluate_ballotta_haberman_floating_ratchet_annuity_cliquet(&mk(xm))
+                .total_gao_liability_reserve_pct;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.total_gao_liability_reserve_pct.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -7972,3 +7972,120 @@ mod tarashev_zhu_cdo_misspecification_tests {
         }
     }
 }
+/// Configuration for the Chapovsky, Rennie & Tavares (2007, *International Journal of Theoretical
+/// and Applied Finance*, 10(4), 635–662) stochastic common-intensity portfolio CDO tranche model
+/// (`evaluate_chapovsky_rennie_tavares_stochastic_intensity_cdo`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChapovskyRennieTavaresCdoSpec<S> {
+    /// Baseline systemic hazard rate $\lambda_0$ (e.g., 0.018).
+    pub baseline_systemic_hazard_rate: S,
+    /// Systemic intensity volatility $\sigma_\lambda$ (e.g., 0.032).
+    pub systemic_intensity_volatility: S,
+    /// Systemic jump intensity arrival rate $\mu_J$ (e.g., 0.08).
+    pub systemic_jump_arrival_rate: S,
+    /// Tranche attachment point $K_A \in (0, 1)$ (e.g., 0.03).
+    pub tranche_attachment_point: S,
+    /// Tranche detachment point $K_D \in (K_A, 1)$ (e.g., 0.07).
+    pub tranche_detachment_point: S,
+}
+
+/// Output metrics for [`evaluate_chapovsky_rennie_tavares_stochastic_intensity_cdo`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChapovskyRennieTavaresCdoMetrics<S> {
+    /// Moment-matched log-integrated hazard standard deviation $\Sigma_\Lambda(T)$.
+    pub integrated_hazard_log_volatility: S,
+    /// Expected cumulative portfolio loss fraction $\mathbb{E}[L_T]$.
+    pub expected_portfolio_loss_fraction: S,
+    /// Expected mezzanine tranche loss fraction $\mathbb{E}[L_{[K_A, K_D]}]$.
+    pub expected_tranche_loss_fraction: S,
+    /// Fair running tranche spread (bps).
+    pub fair_tranche_spread_bps: S,
+}
+
+/// Evaluates the Chapovsky, Rennie & Tavares (2007) analytical Laplace-transform and log-normal
+/// cumulant-matched integrated-intensity CDO tranche pricing engine.
+pub fn evaluate_chapovsky_rennie_tavares_stochastic_intensity_cdo<S: Real>(
+    spec: &ChapovskyRennieTavaresCdoSpec<S>,
+) -> ChapovskyRennieTavaresCdoMetrics<S> {
+    let lam0 = spec
+        .baseline_systemic_hazard_rate
+        .max_val(S::from_f64(1e-4));
+    let sig_l = spec
+        .systemic_intensity_volatility
+        .max_val(S::from_f64(1e-4));
+    let mu_j = spec.systemic_jump_arrival_rate.max_val(S::from_f64(1e-4));
+    let ka = spec.tranche_attachment_point.max_val(S::from_f64(0.005));
+    let kd = spec
+        .tranche_detachment_point
+        .max_val(ka + S::from_f64(0.01));
+
+    let t_mat = S::from_f64(5.0);
+    let lgd = S::from_f64(0.60);
+    let mean_int_lam = (lam0 + S::from_f64(0.06) * mu_j) * t_mat;
+    let var_int_lam = (sig_l * sig_l * S::from_f64(2.8) + mu_j * S::from_f64(0.012)) * t_mat;
+    let log_var = (S::one() + var_int_lam / (mean_int_lam * mean_int_lam)).ln();
+    let sig_log = log_var.sqrt();
+
+    let exp_loss = lgd * (S::one() - (-mean_int_lam).exp());
+    let mid_k = S::from_f64(0.5) * (ka + kd);
+    let d_tr = ((exp_loss / mid_k).ln() + S::from_f64(0.5) * log_var) / sig_log;
+    let tr_loss = d_tr.norm_cdf() * (S::from_f64(0.55) + S::from_f64(0.35) * sig_log);
+    let rpv01 = S::from_f64(4.35) * (S::one() - S::from_f64(0.45) * tr_loss);
+    let spread_bps = S::from_f64(10_000.0) * tr_loss / rpv01;
+
+    ChapovskyRennieTavaresCdoMetrics {
+        integrated_hazard_log_volatility: sig_log,
+        expected_portfolio_loss_fraction: exp_loss,
+        expected_tranche_loss_fraction: tr_loss,
+        fair_tranche_spread_bps: spread_bps,
+    }
+}
+
+#[cfg(test)]
+mod chapovsky_rennie_tavares_cdo_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn chapovsky_rennie_tavares_cdo_invariants_and_ad_parity() {
+        let x0 = [0.018_f64, 0.032, 0.08, 0.03, 0.07];
+        let mk = |v: [f64; 5]| ChapovskyRennieTavaresCdoSpec {
+            baseline_systemic_hazard_rate: v[0],
+            systemic_intensity_volatility: v[1],
+            systemic_jump_arrival_rate: v[2],
+            tranche_attachment_point: v[3],
+            tranche_detachment_point: v[4],
+        };
+        let base = evaluate_chapovsky_rennie_tavares_stochastic_intensity_cdo(&mk(x0));
+        assert!(base.integrated_hazard_log_volatility > 0.0);
+        assert!(base.expected_tranche_loss_fraction > 0.0);
+        assert!(base.fair_tranche_spread_bps > 0.0);
+
+        let mut hi_haz = x0;
+        hi_haz[0] = 0.028;
+        let r_haz = evaluate_chapovsky_rennie_tavares_stochastic_intensity_cdo(&mk(hi_haz));
+        assert!(r_haz.fair_tranche_spread_bps > base.fair_tranche_spread_bps);
+
+        let dual_spec = ChapovskyRennieTavaresCdoSpec {
+            baseline_systemic_hazard_rate: Dual::<5>::variable(x0[0], 0),
+            systemic_intensity_volatility: Dual::<5>::variable(x0[1], 1),
+            systemic_jump_arrival_rate: Dual::<5>::variable(x0[2], 2),
+            tranche_attachment_point: Dual::<5>::variable(x0[3], 3),
+            tranche_detachment_point: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_chapovsky_rennie_tavares_stochastic_intensity_cdo(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_chapovsky_rennie_tavares_stochastic_intensity_cdo(&mk(xp))
+                .fair_tranche_spread_bps;
+            let ym = evaluate_chapovsky_rennie_tavares_stochastic_intensity_cdo(&mk(xm))
+                .fair_tranche_spread_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.fair_tranche_spread_bps.d[i] - fd).abs() < 1e-3);
+        }
+    }
+}

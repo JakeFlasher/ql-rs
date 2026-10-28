@@ -12265,3 +12265,115 @@ mod mankiw_zeldes_stockholder_tests {
         }
     }
 }
+/// Configuration for the Campbell & Mankiw (1989, *NBER Macroeconomics Annual*, 4, 185–216)
+/// rule-of-thumb hand-to-mouth consumption and permanent-income asset pricing model
+/// (`evaluate_campbell_mankiw_rule_of_thumb_consumption_sdf`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CampbellMankiwRuleOfThumbConfig<S> {
+    /// Fraction of aggregate income accruing to rule-of-thumb hand-to-mouth consumers $\lambda_{\text{CM}} \in (0, 1)$ (e.g., 0.48).
+    pub rule_of_thumb_income_share_lambda: S,
+    /// Expected predictable disposable income growth $\mathbb{E}_t[\Delta y_{t+1}]$ (e.g., 0.022).
+    pub expected_income_growth: S,
+    /// Permanent-income optimizer intertemporal elasticity of substitution $\sigma_{\text{EIS}}$ (e.g., 0.45).
+    pub optimizer_intertemporal_elasticity: S,
+    /// Aggregate disposable income growth volatility $\sigma_y$ (e.g., 0.026).
+    pub disposable_income_volatility: S,
+    /// Optimizer relative risk aversion $\gamma_{\text{opt}}$ (e.g., 6.5).
+    pub optimizer_risk_aversion_gamma: S,
+}
+
+/// Output report for [`evaluate_campbell_mankiw_rule_of_thumb_consumption_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CampbellMankiwRuleOfThumbReport<S> {
+    /// Excess sensitivity of consumption to predictable income growth $\lambda_{\text{CM}}$.
+    pub excess_income_sensitivity_beta: S,
+    /// Equilibrium real interest rate $r_t^{\text{real}}$ (bps).
+    pub equilibrium_real_interest_rate_bps: S,
+    /// Optimizer consumption growth volatility $\sigma_{\Delta c,\text{opt}}$.
+    pub optimizer_consumption_volatility: S,
+    /// Equilibrium equity risk premium amplified by hand-to-mouth concentration (bps).
+    pub campbell_mankiw_equity_premium_bps: S,
+}
+
+/// Evaluates the Campbell & Mankiw (1989) two-agent consumption and asset pricing model:
+/// a fraction $\lambda_{\text{CM}}$ of aggregate income goes to hand-to-mouth rule-of-thumb
+/// households ($\Delta c_{1,t+1} = \Delta y_{t+1}$), while the remaining $1 - \lambda_{\text{CM}}$
+/// permanent-income optimizers satisfy the Euler equation $\Delta c_{2,t+1} = \sigma_{\text{EIS}} r_{t+1} + \varepsilon_{t+1}$,
+/// yielding aggregate consumption dynamics $\Delta c_{t+1} = \lambda_{\text{CM}} \Delta y_{t+1} + (1 - \lambda_{\text{CM}})\sigma_{\text{EIS}} r_{t+1}$.
+pub fn evaluate_campbell_mankiw_rule_of_thumb_consumption_sdf<S: Real>(
+    cfg: &CampbellMankiwRuleOfThumbConfig<S>,
+) -> CampbellMankiwRuleOfThumbReport<S> {
+    let lam = cfg
+        .rule_of_thumb_income_share_lambda
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.85));
+    let g_y = cfg.expected_income_growth;
+    let eis = cfg
+        .optimizer_intertemporal_elasticity
+        .max_val(S::from_f64(0.05));
+    let sig_y = cfg.disposable_income_volatility.max_val(S::from_f64(1e-3));
+    let gam = cfg.optimizer_risk_aversion_gamma.max_val(S::from_f64(0.5));
+
+    let opt_share = S::one() - lam;
+    let sig_c_opt = sig_y * (S::one() + S::from_f64(0.65) * lam / opt_share);
+    let r_real = S::from_f64(0.012) + g_y / eis - S::from_f64(0.5) * gam * sig_c_opt * sig_c_opt;
+    let r_real_bps = S::from_f64(10_000.0) * r_real;
+
+    let levered_div_vol = sig_y * S::from_f64(4.8);
+    let erp_bps = S::from_f64(10_000.0) * gam * sig_c_opt * levered_div_vol;
+
+    CampbellMankiwRuleOfThumbReport {
+        excess_income_sensitivity_beta: lam,
+        equilibrium_real_interest_rate_bps: r_real_bps,
+        optimizer_consumption_volatility: sig_c_opt,
+        campbell_mankiw_equity_premium_bps: erp_bps,
+    }
+}
+
+#[cfg(test)]
+mod campbell_mankiw_rule_of_thumb_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn campbell_mankiw_rule_of_thumb_invariants_and_ad_parity() {
+        let x0 = [0.48_f64, 0.022, 0.45, 0.026, 6.5];
+        let mk = |v: [f64; 5]| CampbellMankiwRuleOfThumbConfig {
+            rule_of_thumb_income_share_lambda: v[0],
+            expected_income_growth: v[1],
+            optimizer_intertemporal_elasticity: v[2],
+            disposable_income_volatility: v[3],
+            optimizer_risk_aversion_gamma: v[4],
+        };
+        let base = evaluate_campbell_mankiw_rule_of_thumb_consumption_sdf(&mk(x0));
+        assert!(base.optimizer_consumption_volatility > x0[3]);
+        assert!(base.campbell_mankiw_equity_premium_bps > 0.0);
+
+        let mut hi_lam = x0;
+        hi_lam[0] = 0.62;
+        let r_lam = evaluate_campbell_mankiw_rule_of_thumb_consumption_sdf(&mk(hi_lam));
+        assert!(r_lam.campbell_mankiw_equity_premium_bps > base.campbell_mankiw_equity_premium_bps);
+
+        let dual_cfg = CampbellMankiwRuleOfThumbConfig {
+            rule_of_thumb_income_share_lambda: Dual::<5>::variable(x0[0], 0),
+            expected_income_growth: Dual::<5>::variable(x0[1], 1),
+            optimizer_intertemporal_elasticity: Dual::<5>::variable(x0[2], 2),
+            disposable_income_volatility: Dual::<5>::variable(x0[3], 3),
+            optimizer_risk_aversion_gamma: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_campbell_mankiw_rule_of_thumb_consumption_sdf(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_campbell_mankiw_rule_of_thumb_consumption_sdf(&mk(xp))
+                .campbell_mankiw_equity_premium_bps;
+            let ym = evaluate_campbell_mankiw_rule_of_thumb_consumption_sdf(&mk(xm))
+                .campbell_mankiw_equity_premium_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.campbell_mankiw_equity_premium_bps.d[i] - fd).abs() < 1e-3);
+        }
+    }
+}

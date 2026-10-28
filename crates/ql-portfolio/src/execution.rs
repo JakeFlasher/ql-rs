@@ -10317,3 +10317,118 @@ mod madhavan_cheng_block_execution_tests {
         }
     }
 }
+/// Configuration for the Seppi (1990, *Review of Financial Studies*, 3(1), 113–157)
+/// upstairs block trading, dynamic reputation/repetition penalty, and asymmetric information
+/// price impact model (`evaluate_seppi_upstairs_block_market_equilibrium_price_impact`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SeppiUpstairsBlockEquilibriumConfig<S> {
+    /// Institutional block trade size $Q_{\text{block}}$ (in $10k lots, e.g., 12.0).
+    pub block_order_size_lots: S,
+    /// Asset fundamental payoff innovation volatility $\sigma_v$ (bps, e.g., 85.0).
+    pub fundamental_volatility_bps: S,
+    /// Upstairs dealer reputation / repeat-business penalty $R_{\text{rep}}$ (bps, e.g., 28.0).
+    pub upstairs_reputation_penalty_bps: S,
+    /// Upstairs dealer inventory risk-bearing cost parameter $\gamma_D$ (bps/lot, e.g., 1.8).
+    pub dealer_inventory_cost_bps_per_lot: S,
+    /// Downstairs anonymous Kyle lambda $\lambda_{\text{down}}$ (bps/lot, e.g., 4.2).
+    pub downstairs_kyle_lambda_bps_per_lot: S,
+}
+
+/// Output report for [`evaluate_seppi_upstairs_block_market_equilibrium_price_impact`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SeppiUpstairsBlockEquilibriumReport<S> {
+    /// Temporary inventory-compensation discount in the upstairs market (bps).
+    pub upstairs_temporary_inventory_discount_bps: S,
+    /// Permanent information revision in the upstairs market (bps).
+    pub upstairs_permanent_information_impact_bps: S,
+    /// Total upstairs block execution discount (bps).
+    pub total_upstairs_block_discount_bps: S,
+    /// Execution cost savings vs anonymous downstairs trading (bps).
+    pub upstairs_vs_downstairs_cost_savings_bps: S,
+}
+
+/// Evaluates the Seppi (1990) equilibrium model of upstairs vs. downstairs block trading,
+/// where non-anonymous upstairs negotiation allows institutional traders to credibly signal
+/// liquidity motives via repeat-dealing reputation penalties $R_{\text{rep}}$, lowering adverse
+/// selection relative to the anonymous downstairs market.
+pub fn evaluate_seppi_upstairs_block_market_equilibrium_price_impact<S: Real>(
+    cfg: &SeppiUpstairsBlockEquilibriumConfig<S>,
+) -> SeppiUpstairsBlockEquilibriumReport<S> {
+    let q = cfg.block_order_size_lots.max_val(S::from_f64(0.5));
+    let sig_v = cfg.fundamental_volatility_bps.max_val(S::from_f64(1.0));
+    let r_rep = cfg
+        .upstairs_reputation_penalty_bps
+        .max_val(S::from_f64(0.5));
+    let gam_d = cfg
+        .dealer_inventory_cost_bps_per_lot
+        .max_val(S::from_f64(0.05));
+    let lam_down = cfg
+        .downstairs_kyle_lambda_bps_per_lot
+        .max_val(S::from_f64(0.1));
+
+    let temp_disc = S::from_f64(0.5) * gam_d * q;
+    let screen_factor = (-r_rep / sig_v).exp();
+    let perm_up = S::from_f64(0.35) * lam_down * q * screen_factor;
+    let total_up = temp_disc + perm_up;
+    let down_cost = lam_down * q;
+    let savings = down_cost - total_up;
+
+    SeppiUpstairsBlockEquilibriumReport {
+        upstairs_temporary_inventory_discount_bps: temp_disc,
+        upstairs_permanent_information_impact_bps: perm_up,
+        total_upstairs_block_discount_bps: total_up,
+        upstairs_vs_downstairs_cost_savings_bps: savings,
+    }
+}
+
+#[cfg(test)]
+mod seppi_upstairs_block_equilibrium_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn seppi_upstairs_block_equilibrium_invariants_and_ad_parity() {
+        let x0 = [12.0_f64, 85.0, 28.0, 1.8, 4.2];
+        let mk = |v: [f64; 5]| SeppiUpstairsBlockEquilibriumConfig {
+            block_order_size_lots: v[0],
+            fundamental_volatility_bps: v[1],
+            upstairs_reputation_penalty_bps: v[2],
+            dealer_inventory_cost_bps_per_lot: v[3],
+            downstairs_kyle_lambda_bps_per_lot: v[4],
+        };
+        let base = evaluate_seppi_upstairs_block_market_equilibrium_price_impact(&mk(x0));
+        assert!(base.upstairs_temporary_inventory_discount_bps > 0.0);
+        assert!(base.upstairs_permanent_information_impact_bps > 0.0);
+        assert!(base.upstairs_vs_downstairs_cost_savings_bps > 0.0);
+
+        let mut hi_rep = x0;
+        hi_rep[2] = 45.0;
+        let r_rep = evaluate_seppi_upstairs_block_market_equilibrium_price_impact(&mk(hi_rep));
+        assert!(
+            r_rep.upstairs_permanent_information_impact_bps
+                < base.upstairs_permanent_information_impact_bps
+        );
+
+        let dual_cfg = SeppiUpstairsBlockEquilibriumConfig {
+            block_order_size_lots: Dual::<5>::variable(x0[0], 0),
+            fundamental_volatility_bps: Dual::<5>::variable(x0[1], 1),
+            upstairs_reputation_penalty_bps: Dual::<5>::variable(x0[2], 2),
+            dealer_inventory_cost_bps_per_lot: Dual::<5>::variable(x0[3], 3),
+            downstairs_kyle_lambda_bps_per_lot: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_seppi_upstairs_block_market_equilibrium_price_impact(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_seppi_upstairs_block_market_equilibrium_price_impact(&mk(xp))
+                .total_upstairs_block_discount_bps;
+            let ym = evaluate_seppi_upstairs_block_market_equilibrium_price_impact(&mk(xm))
+                .total_upstairs_block_discount_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.total_upstairs_block_discount_bps.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

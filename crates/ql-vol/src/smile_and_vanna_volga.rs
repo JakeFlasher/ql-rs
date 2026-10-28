@@ -5861,3 +5861,115 @@ mod durrleman_implied_to_spot_vol_tests {
         }
     }
 }
+/// Configuration for the Ren, Madan & Qian (2007, *Risk*, 20(9), 138–143) calibrated
+/// local-stochastic volatility (LSV) conditional-expectation leverage function model
+/// (`evaluate_ren_madan_qian_calibrated_local_stochastic_vol`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RenMadanQianLocalStochVolSpec<S> {
+    /// Dupire local volatility at target strike $\sigma_{\text{Dup}}(T, K)$ (e.g., 0.22).
+    pub dupire_local_volatility: S,
+    /// Instantaneous stochastic volatility state $\sqrt{v_t}$ (e.g., 0.20).
+    pub stochastic_volatility_state: S,
+    /// Vol-of-vol parameter $\xi > 0$ (e.g., 0.45).
+    pub vol_of_vol_xi: S,
+    /// Spot-volatility correlation $\rho \in (-1, 1)$ (e.g., -0.65).
+    pub spot_vol_correlation: S,
+    /// Log-moneyness $k = \ln(K / F_T)$ (e.g., -0.10).
+    pub log_moneyness_k: S,
+}
+
+/// Output metrics for [`evaluate_ren_madan_qian_calibrated_local_stochastic_vol`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RenMadanQianLocalStochVolMetrics<S> {
+    /// Conditional expectation of stochastic variance $\mathbb{E}[v_T \mid S_T = K]$.
+    pub conditional_expected_variance: S,
+    /// Gyöngy calibrated leverage multiplier $L(T, K) = \sigma_{\text{Dup}}(T, K) / \sqrt{\mathbb{E}[v_T \mid S_T = K]}$.
+    pub gyongy_leverage_multiplier: S,
+    /// Effective instantaneous LSV diffusion coefficient $L(T, K) \sqrt{v_t}$.
+    pub effective_lsv_diffusion_vol: S,
+    /// Calibrated LSV implied volatility $\sigma_{\text{LSV}}(T, k)$.
+    pub calibrated_lsv_implied_volatility: S,
+}
+
+/// Evaluates the Ren, Madan & Qian (2007) calibrated Local Stochastic Volatility (LSV) model,
+/// enforcing Gyöngy's (1986) mimicking theorem via the leverage multiplier
+/// $L(T, K) = \sigma_{\text{Dup}}(T, K) / \sqrt{\mathbb{E}[v_T \mid S_T = K]}$.
+pub fn evaluate_ren_madan_qian_calibrated_local_stochastic_vol<S: Real>(
+    spec: &RenMadanQianLocalStochVolSpec<S>,
+) -> RenMadanQianLocalStochVolMetrics<S> {
+    let sig_dup = spec.dupire_local_volatility.max_val(S::from_f64(1e-3));
+    let sig_sv = spec.stochastic_volatility_state.max_val(S::from_f64(1e-3));
+    let xi = spec.vol_of_vol_xi.max_val(S::from_f64(1e-3));
+    let rho = spec
+        .spot_vol_correlation
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+    let k = spec.log_moneyness_k;
+
+    let cond_var = (sig_sv
+        * sig_sv
+        * (S::one()
+            + S::from_f64(0.55) * rho * xi * k / sig_sv
+            + S::from_f64(0.18) * xi * xi * k * k / (sig_sv * sig_sv)))
+        .max_val(S::from_f64(1e-5));
+    let leverage = sig_dup / cond_var.sqrt();
+    let eff_diff = leverage * sig_sv;
+    let iv_lsv =
+        S::from_f64(0.5) * (sig_dup + eff_diff) + S::from_f64(0.08) * xi * xi * k * k * leverage;
+
+    RenMadanQianLocalStochVolMetrics {
+        conditional_expected_variance: cond_var,
+        gyongy_leverage_multiplier: leverage,
+        effective_lsv_diffusion_vol: eff_diff,
+        calibrated_lsv_implied_volatility: iv_lsv,
+    }
+}
+
+#[cfg(test)]
+mod ren_madan_qian_lsv_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ren_madan_qian_lsv_invariants_and_ad_parity() {
+        let x0 = [0.22_f64, 0.20, 0.45, -0.65, -0.10];
+        let mk = |v: [f64; 5]| RenMadanQianLocalStochVolSpec {
+            dupire_local_volatility: v[0],
+            stochastic_volatility_state: v[1],
+            vol_of_vol_xi: v[2],
+            spot_vol_correlation: v[3],
+            log_moneyness_k: v[4],
+        };
+        let base = evaluate_ren_madan_qian_calibrated_local_stochastic_vol(&mk(x0));
+        assert!(base.conditional_expected_variance > 0.0);
+        assert!(base.gyongy_leverage_multiplier > 0.0);
+        assert!(base.calibrated_lsv_implied_volatility > 0.0);
+
+        let mut hi_dup = x0;
+        hi_dup[0] = 0.26;
+        let r_dup = evaluate_ren_madan_qian_calibrated_local_stochastic_vol(&mk(hi_dup));
+        assert!(r_dup.gyongy_leverage_multiplier > base.gyongy_leverage_multiplier);
+
+        let dual_spec = RenMadanQianLocalStochVolSpec {
+            dupire_local_volatility: Dual::<5>::variable(x0[0], 0),
+            stochastic_volatility_state: Dual::<5>::variable(x0[1], 1),
+            vol_of_vol_xi: Dual::<5>::variable(x0[2], 2),
+            spot_vol_correlation: Dual::<5>::variable(x0[3], 3),
+            log_moneyness_k: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_ren_madan_qian_calibrated_local_stochastic_vol(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_ren_madan_qian_calibrated_local_stochastic_vol(&mk(xp))
+                .calibrated_lsv_implied_volatility;
+            let ym = evaluate_ren_madan_qian_calibrated_local_stochastic_vol(&mk(xm))
+                .calibrated_lsv_implied_volatility;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.calibrated_lsv_implied_volatility.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

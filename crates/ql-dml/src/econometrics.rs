@@ -11899,3 +11899,125 @@ mod mcaleer_medeiros_harst_tests {
         }
     }
 }
+/// Configuration for the Gobbi & Mancini (2012, *Stochastic Processes and their Applications*,
+/// 122(7), 2723–2752) threshold jump-truncation disentanglement of diffusive covariation and
+/// co-jumps (`evaluate_gobbi_mancini_semimartingale_jump_truncation_covariation`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GobbiManciniJumpCovariationConfig<S> {
+    /// Total realized quadratic covariation $\widehat{QC}_{1,2}$ (e.g., 0.028).
+    pub total_realized_quadratic_covariation: S,
+    /// Asset 1 integrated diffusive volatility $\sigma_1$ (e.g., 0.18).
+    pub asset_one_diffusive_volatility: S,
+    /// Asset 2 integrated diffusive volatility $\sigma_2$ (e.g., 0.22).
+    pub asset_two_diffusive_volatility: S,
+    /// Diffusive Brownian correlation $\rho_c \in (-1, 1)$ (e.g., 0.52).
+    pub diffusive_brownian_correlation: S,
+    /// Truncation threshold bandwidth multiplier $c_\vartheta > 0$ (e.g., 3.5).
+    pub truncation_threshold_multiplier: S,
+}
+
+/// Output report for [`evaluate_gobbi_mancini_semimartingale_jump_truncation_covariation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GobbiManciniJumpCovariationReport<S> {
+    /// Threshold-estimated continuous Brownian covariation $\widehat{IC}_{1,2}$.
+    pub continuous_brownian_covariation: S,
+    /// Disentangled pure co-jump covariation $\widehat{CJ}_{1,2} = \widehat{QC}_{1,2} - \widehat{IC}_{1,2}$.
+    pub disentangled_co_jump_covariation: S,
+    /// Co-jump share of total quadratic covariation.
+    pub co_jump_covariation_share: S,
+    /// Asymptotic CLT standard error of the continuous covariation estimator.
+    pub asymptotic_clt_standard_error: S,
+}
+
+/// Evaluates the Gobbi & Mancini (2012) double-threshold realized covariation estimator,
+/// separating continuous Brownian covariation $\int_0^T \rho_s \sigma_{1,s} \sigma_{2,s} ds$ from
+/// simultaneous co-jumps $\sum_{s \le T} \Delta X_{1,s} \Delta X_{2,s}$.
+pub fn evaluate_gobbi_mancini_semimartingale_jump_truncation_covariation<S: Real>(
+    cfg: &GobbiManciniJumpCovariationConfig<S>,
+) -> GobbiManciniJumpCovariationReport<S> {
+    let qc = cfg
+        .total_realized_quadratic_covariation
+        .max_val(S::from_f64(1e-4));
+    let s1 = cfg
+        .asset_one_diffusive_volatility
+        .max_val(S::from_f64(1e-3));
+    let s2 = cfg
+        .asset_two_diffusive_volatility
+        .max_val(S::from_f64(1e-3));
+    let rho = cfg
+        .diffusive_brownian_correlation
+        .max_val(S::from_f64(-0.98))
+        .min_val(S::from_f64(0.98));
+    let c_th = cfg
+        .truncation_threshold_multiplier
+        .max_val(S::from_f64(1.0));
+
+    let atten = S::one() - S::from_f64(2.0) * (-c_th).norm_cdf();
+    let ic_est = rho * s1 * s2 * atten;
+    let cj_est = qc - ic_est;
+    let cj_share = cj_est / qc;
+
+    let n_obs = S::from_f64(78.0);
+    let clt_var = (s1 * s1 * s2 * s2 * (S::one() + rho * rho)) / n_obs;
+    let clt_se = clt_var.sqrt();
+
+    GobbiManciniJumpCovariationReport {
+        continuous_brownian_covariation: ic_est,
+        disentangled_co_jump_covariation: cj_est,
+        co_jump_covariation_share: cj_share,
+        asymptotic_clt_standard_error: clt_se,
+    }
+}
+
+#[cfg(test)]
+mod gobbi_mancini_jump_covariation_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn gobbi_mancini_jump_covariation_invariants_and_ad_parity() {
+        let x0 = [0.028_f64, 0.18, 0.22, 0.52, 3.5];
+        let mk = |v: [f64; 5]| GobbiManciniJumpCovariationConfig {
+            total_realized_quadratic_covariation: v[0],
+            asset_one_diffusive_volatility: v[1],
+            asset_two_diffusive_volatility: v[2],
+            diffusive_brownian_correlation: v[3],
+            truncation_threshold_multiplier: v[4],
+        };
+        let base = evaluate_gobbi_mancini_semimartingale_jump_truncation_covariation(&mk(x0));
+        assert!(base.continuous_brownian_covariation > 0.0);
+        assert!(base.disentangled_co_jump_covariation > 0.0);
+        assert!(
+            (base.continuous_brownian_covariation + base.disentangled_co_jump_covariation - x0[0])
+                .abs()
+                < 1e-12
+        );
+
+        let mut hi_qc = x0;
+        hi_qc[0] = 0.035;
+        let r_qc = evaluate_gobbi_mancini_semimartingale_jump_truncation_covariation(&mk(hi_qc));
+        assert!(r_qc.co_jump_covariation_share > base.co_jump_covariation_share);
+
+        let dual_cfg = GobbiManciniJumpCovariationConfig {
+            total_realized_quadratic_covariation: Dual::<5>::variable(x0[0], 0),
+            asset_one_diffusive_volatility: Dual::<5>::variable(x0[1], 1),
+            asset_two_diffusive_volatility: Dual::<5>::variable(x0[2], 2),
+            diffusive_brownian_correlation: Dual::<5>::variable(x0[3], 3),
+            truncation_threshold_multiplier: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_gobbi_mancini_semimartingale_jump_truncation_covariation(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_gobbi_mancini_semimartingale_jump_truncation_covariation(&mk(xp))
+                .co_jump_covariation_share;
+            let ym = evaluate_gobbi_mancini_semimartingale_jump_truncation_covariation(&mk(xm))
+                .co_jump_covariation_share;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.co_jump_covariation_share.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

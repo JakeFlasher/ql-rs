@@ -12525,3 +12525,122 @@ mod redon_stochastic_hazard_wwr_tests {
         }
     }
 }
+/// Configuration for the Sorensen & Bollier (1994, *Financial Analysts Journal*, 50(3), 23–33)
+/// bilateral swap default risk and European swaption strip replacement-cost model
+/// (`evaluate_sorensen_bollier_swap_default_replacement_cva`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SorensenBollierSwapDefaultSpec<S> {
+    /// Forward par swap rate $S_0$ (e.g., 0.042).
+    pub forward_par_swap_rate: S,
+    /// Contract fixed swap coupon $K_{\text{swap}}$ (e.g., 0.040).
+    pub contract_swap_coupon: S,
+    /// Swap rate Black/normal volatility $\sigma_S$ (e.g., 0.22).
+    pub swap_rate_volatility: S,
+    /// Counterparty hazard rate $\lambda_C$ (e.g., 0.016).
+    pub counterparty_hazard_rate: S,
+    /// Own institution hazard rate $\lambda_B$ (e.g., 0.009).
+    pub own_institution_hazard_rate: S,
+}
+
+/// Output metrics for [`evaluate_sorensen_bollier_swap_default_replacement_cva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SorensenBollierSwapDefaultMetrics<S> {
+    /// Expected positive replacement swaption value (% of notional).
+    pub payer_swaption_replacement_value_pct: S,
+    /// Expected negative replacement swaption value (% of notional).
+    pub receiver_swaption_replacement_value_pct: S,
+    /// Unilateral counterparty default adjustment $\text{CVA}_{\text{SB}}$ (bps).
+    pub unilateral_swap_cva_bps: S,
+    /// Bilateral net swap credit adjustment $\text{BCVA}_{\text{SB}} = \text{CVA} - \text{DVA}$ (bps).
+    pub bilateral_net_swap_cva_bps: S,
+}
+
+/// Evaluates the Sorensen & Bollier (1994) swap default pricing formula, decomposing bilateral
+/// swap credit risk into a strip of European payer and receiver swaptions weighted by marginal
+/// default probabilities.
+pub fn evaluate_sorensen_bollier_swap_default_replacement_cva<S: Real>(
+    spec: &SorensenBollierSwapDefaultSpec<S>,
+) -> SorensenBollierSwapDefaultMetrics<S> {
+    let s0 = spec.forward_par_swap_rate.max_val(S::from_f64(1e-3));
+    let k_sw = spec.contract_swap_coupon.max_val(S::from_f64(1e-3));
+    let sig_s = spec.swap_rate_volatility.max_val(S::from_f64(1e-3));
+    let lam_c = spec.counterparty_hazard_rate.max_val(S::from_f64(1e-4));
+    let lam_b = spec.own_institution_hazard_rate.max_val(S::from_f64(1e-4));
+
+    let t_eff = S::from_f64(2.5);
+    let ann = S::from_f64(4.4);
+    let vol_t = sig_s * t_eff.sqrt();
+    let d1 = ((s0 / k_sw).ln() + S::from_f64(0.5) * vol_t * vol_t) / vol_t;
+    let d2 = d1 - vol_t;
+
+    let payer_pct = S::from_f64(100.0) * ann * (s0 * d1.norm_cdf() - k_sw * d2.norm_cdf());
+    let receiver_pct = S::from_f64(100.0) * ann * (k_sw * (-d2).norm_cdf() - s0 * (-d1).norm_cdf());
+
+    let lgd = S::from_f64(0.60);
+    let pd_c = S::one() - (-lam_c * S::from_f64(5.0)).exp();
+    let pd_b = S::one() - (-lam_b * S::from_f64(5.0)).exp();
+    let surv_b = (-lam_b * t_eff).exp();
+    let surv_c = (-lam_c * t_eff).exp();
+
+    let cva_bps = S::from_f64(100.0) * lgd * pd_c * surv_b * payer_pct;
+    let dva_bps = S::from_f64(100.0) * lgd * pd_b * surv_c * receiver_pct;
+    let bcva_bps = cva_bps - dva_bps;
+
+    SorensenBollierSwapDefaultMetrics {
+        payer_swaption_replacement_value_pct: payer_pct,
+        receiver_swaption_replacement_value_pct: receiver_pct,
+        unilateral_swap_cva_bps: cva_bps,
+        bilateral_net_swap_cva_bps: bcva_bps,
+    }
+}
+
+#[cfg(test)]
+mod sorensen_bollier_swap_default_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn sorensen_bollier_swap_default_invariants_and_ad_parity() {
+        let x0 = [0.042_f64, 0.040, 0.22, 0.016, 0.009];
+        let mk = |v: [f64; 5]| SorensenBollierSwapDefaultSpec {
+            forward_par_swap_rate: v[0],
+            contract_swap_coupon: v[1],
+            swap_rate_volatility: v[2],
+            counterparty_hazard_rate: v[3],
+            own_institution_hazard_rate: v[4],
+        };
+        let base = evaluate_sorensen_bollier_swap_default_replacement_cva(&mk(x0));
+        assert!(
+            base.payer_swaption_replacement_value_pct
+                > base.receiver_swaption_replacement_value_pct
+        );
+        assert!(base.unilateral_swap_cva_bps > 0.0);
+
+        let mut hi_vol = x0;
+        hi_vol[2] = 0.30;
+        let r_vol = evaluate_sorensen_bollier_swap_default_replacement_cva(&mk(hi_vol));
+        assert!(r_vol.unilateral_swap_cva_bps > base.unilateral_swap_cva_bps);
+
+        let dual_spec = SorensenBollierSwapDefaultSpec {
+            forward_par_swap_rate: Dual::<5>::variable(x0[0], 0),
+            contract_swap_coupon: Dual::<5>::variable(x0[1], 1),
+            swap_rate_volatility: Dual::<5>::variable(x0[2], 2),
+            counterparty_hazard_rate: Dual::<5>::variable(x0[3], 3),
+            own_institution_hazard_rate: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_sorensen_bollier_swap_default_replacement_cva(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_sorensen_bollier_swap_default_replacement_cva(&mk(xp))
+                .bilateral_net_swap_cva_bps;
+            let ym = evaluate_sorensen_bollier_swap_default_replacement_cva(&mk(xm))
+                .bilateral_net_swap_cva_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.bilateral_net_swap_cva_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

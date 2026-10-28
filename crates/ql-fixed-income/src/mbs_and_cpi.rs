@@ -7471,3 +7471,114 @@ mod lacour_little_credit_migration_mbs_tests {
         }
     }
 }
+/// Configuration for the Green & Shoven (1986, *Journal of Money, Credit and Banking*, 18(1), 41–55)
+/// interest-rate lock-in, housing turnover attenuation, and effective mortgage duration model
+/// (`evaluate_green_shoven_interest_rate_lock_in_mortgage_duration`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GreenShovenMortgageLockInSpec<S> {
+    /// Seasoned mortgage contract coupon rate $c_{\text{orig}}$ (e.g., 0.035).
+    pub contract_coupon_rate: S,
+    /// Current prevailing market mortgage rate $r_{\text{mkt}}$ (e.g., 0.068).
+    pub current_market_mortgage_rate: S,
+    /// Baseline structural housing mobility / turnover CPR $\text{CPR}_0$ (e.g., 0.11).
+    pub baseline_mobility_cpr: S,
+    /// Borrower lock-in sensitivity parameter $\beta_{\text{lock}} > 0$ (e.g., 28.0).
+    pub lock_in_sensitivity_beta: S,
+    /// Contractual remaining amortization horizon $T_{\text{rem}}$ (years, e.g., 22.0).
+    pub remaining_amortization_years: S,
+}
+
+/// Output metrics for [`evaluate_green_shoven_interest_rate_lock_in_mortgage_duration`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GreenShovenMortgageLockInMetrics<S> {
+    /// Borrower capital-gain lock-in advantage per $100 par (% of par).
+    pub borrower_lock_in_capital_gain_pct: S,
+    /// Attenuated conditional prepayment rate $\text{CPR}_{\text{lock}}$.
+    pub lock_in_attenuated_cpr: S,
+    /// Lock-in extended effective mortgage duration (years).
+    pub lock_in_effective_duration_years: S,
+    /// Fair market value of the seasoned mortgage pool (% of par).
+    pub seasoned_pool_fair_value_pct: S,
+}
+
+/// Evaluates the Green & Shoven (1986) due-on-sale interest-rate lock-in model, showing that when
+/// market mortgage rates $r_{\text{mkt}}$ rise above seasoned contract coupons $c_{\text{orig}}$,
+/// borrowers face an implicit capital loss upon moving and sharply curtail housing turnover,
+/// extending effective MBS duration.
+pub fn evaluate_green_shoven_interest_rate_lock_in_mortgage_duration<S: Real>(
+    spec: &GreenShovenMortgageLockInSpec<S>,
+) -> GreenShovenMortgageLockInMetrics<S> {
+    let c0 = spec.contract_coupon_rate.max_val(S::from_f64(0.005));
+    let r_m = spec
+        .current_market_mortgage_rate
+        .max_val(S::from_f64(0.005));
+    let cpr0 = spec.baseline_mobility_cpr.max_val(S::from_f64(0.005));
+    let beta = spec.lock_in_sensitivity_beta.max_val(S::from_f64(0.5));
+    let t_rem = spec.remaining_amortization_years.max_val(S::from_f64(1.0));
+
+    let rate_gap = r_m - c0;
+    let smooth_lock_gap =
+        S::from_f64(0.5) * (rate_gap + (rate_gap * rate_gap + S::from_f64(1e-6)).sqrt());
+    let cpr_lock = cpr0 * (-beta * rate_gap).exp();
+    let eff_hazard = r_m + cpr_lock + S::one() / t_rem;
+    let eff_dur = (S::one() - (-eff_hazard * t_rem).exp()) / eff_hazard;
+
+    let cap_gain_pct = S::from_f64(100.0) * smooth_lock_gap * eff_dur;
+    let pool_val_pct = S::from_f64(100.0) * (S::one() - rate_gap * eff_dur);
+
+    GreenShovenMortgageLockInMetrics {
+        borrower_lock_in_capital_gain_pct: cap_gain_pct,
+        lock_in_attenuated_cpr: cpr_lock,
+        lock_in_effective_duration_years: eff_dur,
+        seasoned_pool_fair_value_pct: pool_val_pct,
+    }
+}
+
+#[cfg(test)]
+mod green_shoven_mortgage_lock_in_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn green_shoven_mortgage_lock_in_invariants_and_ad_parity() {
+        let x0 = [0.035_f64, 0.068, 0.11, 28.0, 22.0];
+        let mk = |v: [f64; 5]| GreenShovenMortgageLockInSpec {
+            contract_coupon_rate: v[0],
+            current_market_mortgage_rate: v[1],
+            baseline_mobility_cpr: v[2],
+            lock_in_sensitivity_beta: v[3],
+            remaining_amortization_years: v[4],
+        };
+        let base = evaluate_green_shoven_interest_rate_lock_in_mortgage_duration(&mk(x0));
+        assert!(base.borrower_lock_in_capital_gain_pct > 0.0);
+        assert!(base.lock_in_attenuated_cpr < x0[2]);
+        assert!(base.lock_in_effective_duration_years > 0.0);
+
+        let mut hi_mkt = x0;
+        hi_mkt[1] = 0.080;
+        let r_hi = evaluate_green_shoven_interest_rate_lock_in_mortgage_duration(&mk(hi_mkt));
+        assert!(r_hi.lock_in_attenuated_cpr < base.lock_in_attenuated_cpr);
+
+        let dual_spec = GreenShovenMortgageLockInSpec {
+            contract_coupon_rate: Dual::<5>::variable(x0[0], 0),
+            current_market_mortgage_rate: Dual::<5>::variable(x0[1], 1),
+            baseline_mobility_cpr: Dual::<5>::variable(x0[2], 2),
+            lock_in_sensitivity_beta: Dual::<5>::variable(x0[3], 3),
+            remaining_amortization_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_green_shoven_interest_rate_lock_in_mortgage_duration(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_green_shoven_interest_rate_lock_in_mortgage_duration(&mk(xp))
+                .seasoned_pool_fair_value_pct;
+            let ym = evaluate_green_shoven_interest_rate_lock_in_mortgage_duration(&mk(xm))
+                .seasoned_pool_fair_value_pct;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.seasoned_pool_fair_value_pct.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

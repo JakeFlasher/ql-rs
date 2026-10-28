@@ -9471,3 +9471,126 @@ mod cvitanic_karatzas_constrained_portfolio_tests {
         }
     }
 }
+/// Configuration for the Heaton & Lucas (2000, *Journal of Finance*, 55(3), 1163–1198)
+/// uninsurable entrepreneurial and labor background risk portfolio allocation model
+/// (`evaluate_heaton_lucas_background_income_risk_portfolio_choice`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeatonLucasBackgroundRiskConfig<S> {
+    /// Equity market expected excess return $\mu_e - r_f$ (e.g., 0.065).
+    pub equity_excess_return: S,
+    /// Equity market return volatility $\sigma_e$ (e.g., 0.18).
+    pub equity_volatility: S,
+    /// Entrepreneurial / proprietary income volatility $\sigma_y$ (e.g., 0.24).
+    pub background_income_volatility: S,
+    /// Correlation between proprietary income and equity returns $\rho_{y,e}$ (e.g., 0.35).
+    pub income_equity_correlation: S,
+    /// Non-tradable income share of total household wealth $\theta_y \in (0, 1)$ (e.g., 0.45).
+    pub background_income_wealth_share: S,
+}
+
+/// Output report for [`evaluate_heaton_lucas_background_income_risk_portfolio_choice`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeatonLucasBackgroundRiskReport<S> {
+    /// Frictionless Merton risky equity weight $w_{\text{Merton}}$.
+    pub frictionless_merton_equity_weight: S,
+    /// Background-correlation hedging crowd-out $\Delta w_{\text{corr}}$.
+    pub correlation_hedging_crowd_out: S,
+    /// Temperance / effective risk-aversion crowd-out $\Delta w_{\text{temp}}$.
+    pub background_variance_temperance_crowd_out: S,
+    /// Optimal liquid portfolio equity weight $w^*_{\text{HL}}$.
+    pub optimal_heaton_lucas_equity_weight: S,
+}
+
+/// Evaluates the Heaton & Lucas (2000) portfolio choice model with uninsurable proprietary/labor
+/// background income risk, decomposing equity crowd-out into a direct correlation-hedging demand
+/// and a Kimball (1993) temperance effect that raises effective risk aversion on liquid wealth.
+pub fn evaluate_heaton_lucas_background_income_risk_portfolio_choice<S: Real>(
+    cfg: &HeatonLucasBackgroundRiskConfig<S>,
+) -> HeatonLucasBackgroundRiskReport<S> {
+    let mu_e = cfg.equity_excess_return.max_val(S::from_f64(1e-3));
+    let sig_e = cfg.equity_volatility.max_val(S::from_f64(1e-2));
+    let sig_y = cfg.background_income_volatility.max_val(S::from_f64(1e-3));
+    let rho = cfg
+        .income_equity_correlation
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+    let th_y = cfg
+        .background_income_wealth_share
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.90));
+
+    let gamma = S::from_f64(3.5);
+    let fin_share = S::one() - th_y;
+    let w_merton = mu_e / (gamma * sig_e * sig_e);
+
+    let gamma_eff = gamma
+        * (S::one()
+            + S::from_f64(0.5)
+                * gamma
+                * (gamma + S::one())
+                * th_y
+                * th_y
+                * sig_y
+                * sig_y
+                * (S::one() - rho * rho));
+    let w_temp_adj = mu_e / (gamma_eff * sig_e * sig_e);
+    let temp_crowd = w_merton - w_temp_adj;
+    let corr_crowd = (th_y / fin_share) * rho * (sig_y / sig_e);
+    let w_opt = w_temp_adj - corr_crowd;
+
+    HeatonLucasBackgroundRiskReport {
+        frictionless_merton_equity_weight: w_merton,
+        correlation_hedging_crowd_out: corr_crowd,
+        background_variance_temperance_crowd_out: temp_crowd,
+        optimal_heaton_lucas_equity_weight: w_opt,
+    }
+}
+
+#[cfg(test)]
+mod heaton_lucas_background_risk_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn heaton_lucas_background_risk_invariants_and_ad_parity() {
+        let x0 = [0.065_f64, 0.18, 0.24, 0.35, 0.45];
+        let mk = |v: [f64; 5]| HeatonLucasBackgroundRiskConfig {
+            equity_excess_return: v[0],
+            equity_volatility: v[1],
+            background_income_volatility: v[2],
+            income_equity_correlation: v[3],
+            background_income_wealth_share: v[4],
+        };
+        let base = evaluate_heaton_lucas_background_income_risk_portfolio_choice(&mk(x0));
+        assert!(base.correlation_hedging_crowd_out > 0.0);
+        assert!(base.background_variance_temperance_crowd_out > 0.0);
+        assert!(base.optimal_heaton_lucas_equity_weight < base.frictionless_merton_equity_weight);
+
+        let mut hi_rho = x0;
+        hi_rho[3] = 0.55;
+        let r_rho = evaluate_heaton_lucas_background_income_risk_portfolio_choice(&mk(hi_rho));
+        assert!(r_rho.optimal_heaton_lucas_equity_weight < base.optimal_heaton_lucas_equity_weight);
+
+        let dual_cfg = HeatonLucasBackgroundRiskConfig {
+            equity_excess_return: Dual::<5>::variable(x0[0], 0),
+            equity_volatility: Dual::<5>::variable(x0[1], 1),
+            background_income_volatility: Dual::<5>::variable(x0[2], 2),
+            income_equity_correlation: Dual::<5>::variable(x0[3], 3),
+            background_income_wealth_share: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_heaton_lucas_background_income_risk_portfolio_choice(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_heaton_lucas_background_income_risk_portfolio_choice(&mk(xp))
+                .optimal_heaton_lucas_equity_weight;
+            let ym = evaluate_heaton_lucas_background_income_risk_portfolio_choice(&mk(xm))
+                .optimal_heaton_lucas_equity_weight;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.optimal_heaton_lucas_equity_weight.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

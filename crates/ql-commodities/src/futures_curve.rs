@@ -6047,3 +6047,109 @@ mod carter_rausser_schmitz_commodity_tests {
         }
     }
 }
+/// Configuration for the Heinkel, Howe & Hughes (1990, *Journal of Futures Markets*, 10(5), 519–533)
+/// real-option profit model of commodity convenience yield (`evaluate_heinkel_howe_hughes_commodity_convenience_yield`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeinkelHoweHughesConvenienceSpec<S> {
+    /// Current spot commodity price $P_0$ ($/unit, e.g., 78.0).
+    pub spot_commodity_price: S,
+    /// Marginal production / processing threshold cost $C_{\text{prod}}$ ($/unit, e.g., 74.0).
+    pub marginal_production_cost: S,
+    /// Demand-driven spot price volatility $\sigma_P$ (e.g., 0.30).
+    pub demand_price_volatility: S,
+    /// Aggregate inventory-to-consumption ratio $I / Q$ (e.g., 0.16).
+    pub inventory_to_consumption_ratio: S,
+    /// Financing plus physical storage cost rate $r + c_{\text{store}}$ (e.g., 0.065).
+    pub financing_and_storage_rate: S,
+}
+
+/// Output metrics for [`evaluate_heinkel_howe_hughes_commodity_convenience_yield`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeinkelHoweHughesConvenienceMetrics<S> {
+    /// Embedded timing/stockout call option value per unit ($/unit).
+    pub embedded_inventory_option_value: S,
+    /// Option-implied annualized convenience yield $y_{\text{HHH}}$.
+    pub option_implied_convenience_yield: S,
+    /// Equilibrium 1-year futures price $F_{0,1}$ ($/unit).
+    pub equilibrium_one_year_futures_price: S,
+    /// Net backwardation spread $P_0 - F_{0,1}$ ($/unit).
+    pub net_backwardation_spread: S,
+}
+
+/// Evaluates the Heinkel, Howe & Hughes (1990) real-option convenience yield model, where the
+/// convenience yield of holding physical inventory equals the option profit from being able to
+/// meet high-price demand surges before new production can be delivered.
+pub fn evaluate_heinkel_howe_hughes_commodity_convenience_yield<S: Real>(
+    spec: &HeinkelHoweHughesConvenienceSpec<S>,
+) -> HeinkelHoweHughesConvenienceMetrics<S> {
+    let p0 = spec.spot_commodity_price.max_val(S::from_f64(1.0));
+    let c_prod = spec.marginal_production_cost.max_val(S::from_f64(1.0));
+    let sig = spec.demand_price_volatility.max_val(S::from_f64(1e-3));
+    let inv_ratio = spec
+        .inventory_to_consumption_ratio
+        .max_val(S::from_f64(0.01));
+    let carry = spec.financing_and_storage_rate.max_val(S::from_f64(1e-3));
+
+    let d1 = ((p0 / c_prod).ln() + S::from_f64(0.5) * sig * sig) / sig;
+    let d2 = d1 - sig;
+    let scarcity_mult = (-S::from_f64(4.5) * inv_ratio).exp();
+    let opt_val = scarcity_mult * (p0 * d1.norm_cdf() - c_prod * d2.norm_cdf());
+    let conv_yield = opt_val / p0;
+    let f1 = p0 * (carry - conv_yield).exp();
+    let back_spread = p0 - f1;
+
+    HeinkelHoweHughesConvenienceMetrics {
+        embedded_inventory_option_value: opt_val,
+        option_implied_convenience_yield: conv_yield,
+        equilibrium_one_year_futures_price: f1,
+        net_backwardation_spread: back_spread,
+    }
+}
+
+#[cfg(test)]
+mod heinkel_howe_hughes_convenience_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn heinkel_howe_hughes_convenience_invariants_and_ad_parity() {
+        let x0 = [78.0_f64, 74.0, 0.30, 0.16, 0.065];
+        let mk = |v: [f64; 5]| HeinkelHoweHughesConvenienceSpec {
+            spot_commodity_price: v[0],
+            marginal_production_cost: v[1],
+            demand_price_volatility: v[2],
+            inventory_to_consumption_ratio: v[3],
+            financing_and_storage_rate: v[4],
+        };
+        let base = evaluate_heinkel_howe_hughes_commodity_convenience_yield(&mk(x0));
+        assert!(base.embedded_inventory_option_value > 0.0);
+        assert!(base.option_implied_convenience_yield > 0.0);
+
+        let mut hi_vol = x0;
+        hi_vol[2] = 0.42;
+        let r_vol = evaluate_heinkel_howe_hughes_commodity_convenience_yield(&mk(hi_vol));
+        assert!(r_vol.option_implied_convenience_yield > base.option_implied_convenience_yield);
+
+        let dual_spec = HeinkelHoweHughesConvenienceSpec {
+            spot_commodity_price: Dual::<5>::variable(x0[0], 0),
+            marginal_production_cost: Dual::<5>::variable(x0[1], 1),
+            demand_price_volatility: Dual::<5>::variable(x0[2], 2),
+            inventory_to_consumption_ratio: Dual::<5>::variable(x0[3], 3),
+            financing_and_storage_rate: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_heinkel_howe_hughes_commodity_convenience_yield(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_heinkel_howe_hughes_commodity_convenience_yield(&mk(xp))
+                .equilibrium_one_year_futures_price;
+            let ym = evaluate_heinkel_howe_hughes_commodity_convenience_yield(&mk(xm))
+                .equilibrium_one_year_futures_price;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.equilibrium_one_year_futures_price.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}
