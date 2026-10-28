@@ -45,7 +45,7 @@ regime.
 
 ## Findings
 
-### F-01 — Clean-clone reproducibility is incomplete (critical, mitigated)
+### F-01 — Clean-clone reproducibility is incomplete (critical, fixed)
 
 `Cargo.toml` declares `implied-vol = { path = "repos/implied-vol" }` and
 `volsurf = { path = "repos/volsurf" }`, while `.gitignore` ignores the entire
@@ -54,10 +54,10 @@ artifacts. A fresh clone containing only tracked files therefore cannot run
 `cargo metadata` or compile. This is the most serious framework gap because a
 green local build is not transferable to CI, reviewers, or a release archive.
 
-**Safe action taken:** `scripts/restore_local_dependencies.sh` restores both
-repositories at their recorded commits, and `scripts/verify_workspace.py` now
-fails early with an actionable message when either local dependency is absent.
-The gap is not silently papered over by changing the dependency implementation.
+**Safe action taken:** both repositories are now tracked as pinned Git
+submodules, and `scripts/restore_local_dependencies.sh` initializes/verifies
+their exact commits. `scripts/verify_workspace.py` fails early on missing,
+dirty, or mismatched checkouts.
 
 **Required decision outside this review:** track the dependencies as pinned
 submodules/vendor snapshots, publish immutable registry versions, or provide a
@@ -328,7 +328,6 @@ The safe, non-algorithmic review is complete. The following items remain
 explicitly documented for a future owner-approved hardening pass; they are not
 silently treated as fixed by this review:
 
-- decide whether to vendor/submodule the local dependencies (F-01);
 - keep the strict/UI context split in downstream service integrations (F-04);
 - retain the pinned toolchain in release images (F-08);
 - mechanically split generated monoliths and unify error types only with an

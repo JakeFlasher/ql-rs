@@ -21,7 +21,7 @@ and run the same warning/error gates used locally.
 **Acceptance evidence:** a clean CI checkout can execute the restore script,
 `cargo metadata --locked`, `cargo deny`, and `scripts/verify_workspace.py`.
 
-Stage 1 is complete in commit `c868b80`.
+Stage 1 is complete in commits `c868b80`, `5a0f5ef`, and `5818a62`.
 
 ## Stage 2 — Cache correctness and verification policy
 
