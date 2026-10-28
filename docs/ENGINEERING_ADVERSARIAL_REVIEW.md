@@ -230,6 +230,17 @@ maintainer usability defect even though dependency license checks passed.
 **Safe action taken:** canonical MIT and Apache-2.0 texts are now tracked at
 the root; no source or dependency behavior changed.
 
+### F-15 — Dynamic AD lane seeding could silently become constant (medium, fixed)
+
+`Dual::variable` historically ignored an out-of-range dynamic lane index and
+returned a value with no derivative. That compatibility behavior is useful for
+fixed generated kernels but dangerous at integration boundaries because a
+caller can silently lose a Greek.
+
+**Safe action taken:** `Dual::try_variable` now returns `Option<Self>` for
+dynamic callers, while the allocation-free legacy constructor remains
+unchanged.
+
 ## Changes made in this review
 
 These changes are intentionally non-numerical:
