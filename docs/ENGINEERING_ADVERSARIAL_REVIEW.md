@@ -1,7 +1,7 @@
 # Engineering Adversarial Review
 
 **Review revision:** 2026-10-28  
-**Repository:** `JakeFlasher/ql-rs` (`7c12b6a`, Suite 150)  
+**Repository:** `JakeFlasher/ql-rs` (`ee0a7f7`, Suite 150)  
 **Review boundary:** software engineering, framework behavior, verification, maintainability, readability, reproducibility, and performance measurement. Numerical formulas and model implementations were treated as out of scope and were not changed.
 
 ## Executive verdict
@@ -350,6 +350,17 @@ The only non-actionable dependency warning is the two-version `syn` graph
 (`syn` 2 via nalgebra macros and `syn` 3 via current serde/volsurf). It is
 external to ql-rs source and is retained as a cargo-deny warning rather than
 forcing a potentially incompatible dependency downgrade.
+
+## Stage 8 closure — clean-tree reproducibility re-audit
+
+An independent clean-tree re-audit found one operational gap: running Python
+bytecode compilation created an untracked `scripts/__pycache__/` directory.
+The repository now ignores Python verification caches, and the same audit was
+rerun successfully with `scripts/verify_workspace.py --clean`. Registry IDs,
+report IDs, module ownership, script syntax, formatting, clippy, rustdoc,
+metadata, cargo-deny, and pinned dependency provenance are all clean. The
+cargo-deny duplicate-`syn` warning remains the documented external dependency
+exception described in Stage 7; it is not ql-rs source debt.
 
 ## Owner-approved future work
 

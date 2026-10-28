@@ -114,3 +114,10 @@ verification, benchmark synchronization, and clean-tree review. The remaining
 `syn` duplicate-version warning is an external dependency-graph cost retained
 as a documented cargo-deny warning; no ql-rs algorithm or pricing behavior
 was changed.
+
+## Stage 8 — Independent clean-tree re-audit
+
+Stage 8 is complete: the Python verification cache artifact was made
+non-actionable via `.gitignore`, clean-tree verification passed, and registry,
+report, script, provenance, formatting, clippy, rustdoc, and dependency-policy
+checks found no remaining ql-rs source debt.
