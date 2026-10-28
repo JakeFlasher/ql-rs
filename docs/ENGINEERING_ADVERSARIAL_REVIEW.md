@@ -121,9 +121,10 @@ also require manual parallel edits. This increases merge conflicts, makes
 review diffs effectively unreadable, and lets stale counts/comments survive.
 
 **Safe action taken:** Suites 149 and 150 were mechanically extracted into
-`ql-benches/src/suite149.rs` and `suite150.rs` with original public re-exports
-preserved; registry and parity tests pass. The remaining terminal/domain splits
-must continue one module at a time with symbol and registry checks.
+`ql-benches/src/suite149.rs` and `suite150.rs`, and the terminal test modules
+were moved to `ql-terminal/src/tests.rs`; original public surfaces and all
+parity/UI tests pass. Remaining terminal/domain production splits must continue
+one module at a time with symbol and registry checks.
 
 ### F-06 — Benchmark registration and timing are manually coupled (medium)
 
