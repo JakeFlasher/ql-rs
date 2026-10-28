@@ -2,6 +2,47 @@
 use ql_ad::Real;
 use ql_math::{Interpolator1D, MonotoneCubicInterpolator};
 use ql_time::{Date, DayCounter};
+use thiserror::Error;
+
+/// Structural input failures for public curve constructors.
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+pub enum CurveError {
+    #[error("curve node vectors must have equal lengths")]
+    LengthMismatch,
+    #[error("curve requires at least one node")]
+    Empty,
+    #[error("curve times must be finite and strictly positive")]
+    InvalidTime,
+    #[error("curve times must be strictly increasing")]
+    NonIncreasingTimes,
+    #[error("curve values must be finite")]
+    NonFiniteValue,
+    #[error("discount factors must be strictly positive")]
+    NonPositiveDiscount,
+    #[error("AD node vector length does not match curve nodes")]
+    AdNodeLengthMismatch,
+    #[error("curve interpolation failed: {0}")]
+    Interpolation(#[from] ql_math::InterpolationError),
+}
+
+fn validate_curve_nodes<T: Real>(times: &[f64], values: &[T]) -> Result<(), CurveError> {
+    if times.len() != values.len() {
+        return Err(CurveError::LengthMismatch);
+    }
+    if times.is_empty() {
+        return Err(CurveError::Empty);
+    }
+    if times.iter().any(|time| !time.is_finite() || *time <= 0.0) {
+        return Err(CurveError::InvalidTime);
+    }
+    if times.windows(2).any(|window| window[1] <= window[0]) {
+        return Err(CurveError::NonIncreasingTimes);
+    }
+    if values.iter().any(|value| !value.val().is_finite()) {
+        return Err(CurveError::NonFiniteValue);
+    }
+    Ok(())
+}
 
 /// RKHS tension-spline yield-curve calibration (Filipovic--Pelger--Ye).
 #[derive(Clone, Debug)]
@@ -373,16 +414,23 @@ pub struct DiscountCurve<T: Real = f64> {
 }
 impl<T: Real> DiscountCurve<T> {
     pub fn new(reference_date: Date, times: Vec<f64>, discounts: Vec<T>) -> Self {
-        assert_eq!(times.len(), discounts.len());
-        assert!(!times.is_empty());
-        assert!(times.iter().all(|t| *t > 0.0));
-        assert!(times.windows(2).all(|w| w[1] > w[0]));
-        assert!(discounts.iter().all(|d| d.val() > 0.0));
-        Self {
+        Self::try_new(reference_date, times, discounts).expect("valid discount curve nodes")
+    }
+
+    pub fn try_new(
+        reference_date: Date,
+        times: Vec<f64>,
+        discounts: Vec<T>,
+    ) -> Result<Self, CurveError> {
+        validate_curve_nodes(&times, &discounts)?;
+        if discounts.iter().any(|discount| discount.val() <= 0.0) {
+            return Err(CurveError::NonPositiveDiscount);
+        }
+        Ok(Self {
             reference_date,
             times,
             discounts,
-        }
+        })
     }
     pub fn from_nodes(reference_date: Date, times: Vec<f64>, discounts: Vec<T>) -> Self {
         Self::new(reference_date, times, discounts)
@@ -453,15 +501,20 @@ pub struct ZeroCurve<T: Real = f64> {
 }
 impl<T: Real> ZeroCurve<T> {
     pub fn new(reference_date: Date, times: Vec<f64>, zero_rates: Vec<T>) -> Self {
-        assert_eq!(times.len(), zero_rates.len());
-        assert!(!times.is_empty());
-        assert!(times.iter().all(|t| *t > 0.0));
-        assert!(times.windows(2).all(|w| w[1] > w[0]));
-        Self {
+        Self::try_new(reference_date, times, zero_rates).expect("valid zero curve nodes")
+    }
+
+    pub fn try_new(
+        reference_date: Date,
+        times: Vec<f64>,
+        zero_rates: Vec<T>,
+    ) -> Result<Self, CurveError> {
+        validate_curve_nodes(&times, &zero_rates)?;
+        Ok(Self {
             reference_date,
             times,
             zero_rates,
-        }
+        })
     }
     pub fn to_ad_curve<S: Real>(&self, node_vars: &[S]) -> ZeroCurve<S> {
         ZeroCurve::new(self.reference_date, self.times.clone(), node_vars.to_vec())
@@ -492,10 +545,18 @@ pub struct MonotoneCubicZeroCurve<T: Real = f64> {
 }
 impl<T: Real> MonotoneCubicZeroCurve<T> {
     pub fn new(reference_date: Date, times: Vec<f64>, zero_rates: Vec<T>) -> Self {
-        Self {
+        Self::try_new(reference_date, times, zero_rates).expect("valid cubic zero curve nodes")
+    }
+
+    pub fn try_new(
+        reference_date: Date,
+        times: Vec<f64>,
+        zero_rates: Vec<T>,
+    ) -> Result<Self, CurveError> {
+        Ok(Self {
             reference_date,
-            interpolator: MonotoneCubicInterpolator::new(times, zero_rates),
-        }
+            interpolator: MonotoneCubicInterpolator::try_new(times, zero_rates)?,
+        })
     }
     pub fn to_ad_curve<S: Real>(&self, node_vars: &[S]) -> MonotoneCubicZeroCurve<S> {
         MonotoneCubicZeroCurve {

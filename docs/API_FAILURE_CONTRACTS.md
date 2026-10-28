@@ -24,3 +24,5 @@ Crate-local typed errors are preferred over a workspace-wide error enum: this
 keeps dependencies and hot-path representations small while allowing callers
 to match operational failures. Financial algorithms and model implementations
 are unaffected by these contracts.
+
+| Curve/interpolator node construction | `ql_curves::{DiscountCurve, ZeroCurve, MonotoneCubicZeroCurve}::try_new` and `ql_math::*Interpolator::try_new` | Legacy `new` constructors preserve infallible notebook ergonomics and panic on malformed node vectors. |

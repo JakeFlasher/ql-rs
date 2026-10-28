@@ -5,6 +5,36 @@ pub trait Interpolator1D<T: Real>: Send + Sync {
     fn eval(&self, x: T) -> T;
     fn derivative(&self, x: T) -> T;
 }
+
+/// Input failures for interpolation nodes.  The infallible constructors remain
+/// as compatibility adapters, while `try_new` is the service-facing boundary.
+#[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
+pub enum InterpolationError {
+    #[error("interpolation requires at least two nodes")]
+    TooFewNodes,
+    #[error("interpolation x/y node lengths differ")]
+    LengthMismatch,
+    #[error("interpolation nodes must be finite")]
+    NonFiniteNode,
+    #[error("interpolation x nodes must be strictly increasing")]
+    NonIncreasingNodes,
+}
+
+fn validate_nodes<T: Real>(x: &[f64], y: &[T]) -> Result<(), InterpolationError> {
+    if x.len() < 2 {
+        return Err(InterpolationError::TooFewNodes);
+    }
+    if x.len() != y.len() {
+        return Err(InterpolationError::LengthMismatch);
+    }
+    if x.iter().any(|value| !value.is_finite()) || y.iter().any(|value| !value.val().is_finite()) {
+        return Err(InterpolationError::NonFiniteNode);
+    }
+    if x.windows(2).any(|window| window[1] <= window[0]) {
+        return Err(InterpolationError::NonIncreasingNodes);
+    }
+    Ok(())
+}
 fn locate(xs: &[f64], z: f64) -> usize {
     if xs.len() < 2 || z <= xs[0] {
         0
@@ -24,12 +54,16 @@ pub struct LinearInterpolator<T: Real> {
 }
 impl<T: Real> LinearInterpolator<T> {
     pub fn new(x: Vec<f64>, y: Vec<T>) -> Self {
-        assert!(x.len() >= 2 && x.len() == y.len());
-        Self {
+        Self::try_new(x, y).expect("valid interpolation nodes")
+    }
+
+    pub fn try_new(x: Vec<f64>, y: Vec<T>) -> Result<Self, InterpolationError> {
+        validate_nodes(&x, &y)?;
+        Ok(Self {
             x,
             y,
             flat_extrapolation: false,
-        }
+        })
     }
     pub fn with_flat_extrapolation(mut self, v: bool) -> Self {
         self.flat_extrapolation = v;
@@ -64,9 +98,14 @@ pub struct LogLinearInterpolator<T: Real> {
 }
 impl<T: Real> LogLinearInterpolator<T> {
     pub fn new(x: Vec<f64>, y: Vec<T>) -> Self {
-        Self {
-            inner: LinearInterpolator::new(x, y.into_iter().map(|v| v.ln()).collect()),
-        }
+        Self::try_new(x, y).expect("valid interpolation nodes")
+    }
+
+    pub fn try_new(x: Vec<f64>, y: Vec<T>) -> Result<Self, InterpolationError> {
+        let log_y: Vec<_> = y.into_iter().map(|value| value.ln()).collect();
+        Ok(Self {
+            inner: LinearInterpolator::try_new(x, log_y)?,
+        })
     }
 }
 impl<T: Real> Interpolator1D<T> for LogLinearInterpolator<T> {
@@ -85,10 +124,15 @@ pub struct FlatForwardInterpolator<T: Real> {
 }
 impl<T: Real> FlatForwardInterpolator<T> {
     pub fn new(x: Vec<f64>, y: Vec<T>) -> Self {
-        Self {
+        Self::try_new(x, y).expect("valid interpolation nodes")
+    }
+
+    pub fn try_new(x: Vec<f64>, y: Vec<T>) -> Result<Self, InterpolationError> {
+        validate_nodes(&x, &y)?;
+        Ok(Self {
             x,
-            log_y: y.into_iter().map(|v| v.ln()).collect(),
-        }
+            log_y: y.into_iter().map(|value| value.ln()).collect(),
+        })
     }
 }
 impl<T: Real> Interpolator1D<T> for FlatForwardInterpolator<T> {
@@ -111,8 +155,12 @@ pub struct MonotoneCubicInterpolator<T: Real> {
 }
 impl<T: Real> MonotoneCubicInterpolator<T> {
     pub fn new(x: Vec<f64>, y: Vec<T>) -> Self {
+        Self::try_new(x, y).expect("valid interpolation nodes")
+    }
+
+    pub fn try_new(x: Vec<f64>, y: Vec<T>) -> Result<Self, InterpolationError> {
+        validate_nodes(&x, &y)?;
         let n = x.len();
-        assert!(n >= 2 && n == y.len());
         let mut sec = Vec::with_capacity(n - 1);
         for i in 0..n - 1 {
             sec.push((y[i + 1] - y[i]) / (x[i + 1] - x[i]));
@@ -142,7 +190,7 @@ impl<T: Real> MonotoneCubicInterpolator<T> {
                 }
             }
         }
-        Self { x, y, slopes: m }
+        Ok(Self { x, y, slopes: m })
     }
 }
 impl<T: Real> Interpolator1D<T> for MonotoneCubicInterpolator<T> {
@@ -181,8 +229,12 @@ pub struct NaturalCubicSpline<T: Real> {
 }
 impl<T: Real> NaturalCubicSpline<T> {
     pub fn new(x: Vec<f64>, y: Vec<T>) -> Self {
+        Self::try_new(x, y).expect("valid interpolation nodes")
+    }
+
+    pub fn try_new(x: Vec<f64>, y: Vec<T>) -> Result<Self, InterpolationError> {
+        validate_nodes(&x, &y)?;
         let n = x.len();
-        assert!(n >= 2 && n == y.len());
         let mut second = vec![T::zero(); n];
         if n > 2 {
             let mut lo = vec![T::zero(); n - 2];
@@ -209,7 +261,7 @@ impl<T: Real> NaturalCubicSpline<T> {
                 second[j + 1] = v;
             }
         }
-        Self { x, y, second }
+        Ok(Self { x, y, second })
     }
 }
 impl<T: Real> Interpolator1D<T> for NaturalCubicSpline<T> {
@@ -233,5 +285,22 @@ impl<T: Real> Interpolator1D<T> for NaturalCubicSpline<T> {
                 + (T::from_f64(3.0) * b * b - T::one()) * self.second[i + 1])
                 * h
                 / 6.0
+    }
+}
+
+#[cfg(test)]
+mod interpolation_tests {
+    use super::*;
+
+    #[test]
+    fn try_new_rejects_malformed_nodes_without_panicking() {
+        assert!(matches!(
+            LinearInterpolator::<f64>::try_new(vec![1.0], vec![1.0]),
+            Err(InterpolationError::TooFewNodes)
+        ));
+        assert!(matches!(
+            MonotoneCubicInterpolator::<f64>::try_new(vec![1.0, 1.0], vec![1.0, 2.0]),
+            Err(InterpolationError::NonIncreasingNodes)
+        ));
     }
 }
