@@ -105,3 +105,12 @@ Stage 6 acceptance passed on the pinned toolchain: full release tests, clippy,
 rustdoc, cargo-deny, benchmark parity, submodule provenance, and clean-tree
 verification all passed. Remaining items are explicitly owner-approved future
 refactors rather than unverified defects.
+
+## Stage 7 — Final modular and failure-contract audit
+
+Stage 7 is complete after the modular workstation split, typed scripting/tape/
+interpolation/curve boundaries, benchmark implementation rename, full release
+verification, benchmark synchronization, and clean-tree review. The remaining
+`syn` duplicate-version warning is an external dependency-graph cost retained
+as a documented cargo-deny warning; no ql-rs algorithm or pricing behavior
+was changed.

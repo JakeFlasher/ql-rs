@@ -1,7 +1,7 @@
 # Engineering Adversarial Review
 
 **Review revision:** 2026-10-28  
-**Repository:** `JakeFlasher/ql-rs` (`4c130a5`, Suite 150)  
+**Repository:** `JakeFlasher/ql-rs` (`7c12b6a`, Suite 150)  
 **Review boundary:** software engineering, framework behavior, verification, maintainability, readability, reproducibility, and performance measurement. Numerical formulas and model implementations were treated as out of scope and were not changed.
 
 ## Executive verdict
@@ -123,7 +123,7 @@ survive.
 
 **Safe action taken:** Suites 149 and 150 were mechanically extracted into
 `ql-benches/src/suite149.rs` and `suite150.rs`, the benchmark registry was
-separated from generated implementations (`suites.rs` vs.
+separated from the benchmark implementation (`suites.rs` vs.
 `suites_impl.rs`), terminal tests were moved to `ql-terminal/src/tests.rs`,
 and portfolio test modules were mechanically separated while production model
 re-exports stayed in place. XVA, models, DML,
@@ -335,6 +335,22 @@ These sources support explicit failure contracts, reproducible workspace
 metadata, and warning-as-error gates; they do not justify changing a financial
 algorithm merely to satisfy a lint.
 
+## Stage 7 closure — final modular and failure-contract audit
+
+The post-refactor audit passed on commit `7c12b6a`: workspace formatting,
+strict/default/all-features clippy, warning-free rustdoc, release tests,
+benchmark parity/report synchronization, cargo-deny, pinned dependency
+provenance, and clean-tree checks all passed. The terminal workstation's live
+metric methods are mechanically split into 24 include modules, benchmark
+implementation naming now reflects that it is source-owned internal code, and
+strict typed adapters cover portfolio, scripts, reverse-mode tape,
+interpolation, and curve construction without changing numerical behavior.
+
+The only non-actionable dependency warning is the two-version `syn` graph
+(`syn` 2 via nalgebra macros and `syn` 3 via current serde/volsurf). It is
+external to ql-rs source and is retained as a cargo-deny warning rather than
+forcing a potentially incompatible dependency downgrade.
+
 ## Owner-approved future work
 
 The safe, non-algorithmic remediation loop is complete. The following items
@@ -344,8 +360,7 @@ remain as explicit owner-approved future work, not actionable unverified debt:
 - retain the pinned toolchain in release images (F-08);
 - unify remaining low-level textual adapters (rather than the strict typed
   service boundaries) only with an approved API/performance plan (F-11);
-  benchmark internals remain generated and hidden from public rustdoc
-  (F-05/F-13).
+  benchmark internals remain hidden from public rustdoc (F-05/F-13).
 
 Until then this document deliberately remains an adversarial review, not a
 claim that the numerical engine is production-certified.
