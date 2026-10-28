@@ -127,9 +127,12 @@ separated from generated implementations (`suites.rs` vs.
 and portfolio test modules were mechanically separated while production model
 re-exports stayed in place. XVA, models, DML,
 fixed-income MBS, and credit CDO test modules were separated as well. Original
-public surfaces and all parity/UI tests pass. Remaining terminal/domain
-production splits must continue one module at a time with symbol and registry
-checks; the XVA CSA/WWR production modules now follow this focused layout.
+public surfaces and all parity/UI tests pass. The remaining terminal/domain production splits were completed mechanically:
+models, DML, fixed-income, credit, volatility, curves, commodities, FX,
+exotics, portfolio, and terminal workstation implementation now use focused
+submodules with preserved re-exports. The benchmark implementation remains an
+internal generated module; registry, parity, and report checks are the source
+of truth for that delivery harness.
 
 ### F-06 — Benchmark registration and timing are manually coupled (medium)
 
@@ -199,9 +202,11 @@ integration convert errors to text early.
 
 **Safe action taken:** `PortfolioError` and
 `try_evaluate_portfolio_typed` provide a typed service boundary without
-breaking the existing `String` adapter. A workspace-wide error enum remains
-deferred because it would touch public APIs and could alter allocation or
-performance; crate-local typed errors remain the preferred design.
+breaking the existing `String` adapter. Typed variants now also cover curve
+calibration, strict market-context materialization, and uncached audit
+valuation. A workspace-wide error enum remains deferred because it would touch
+public APIs and could alter allocation or performance; crate-local typed errors
+remain the preferred design.
 
 ### F-12 — Test volume is high but the signal is uneven (medium, mitigated)
 
@@ -335,8 +340,9 @@ remain as explicit owner-approved future work, not actionable unverified debt:
 
 - keep the strict/UI context split in downstream service integrations (F-04);
 - retain the pinned toolchain in release images (F-08);
-- mechanically split generated monoliths and unify error types only with an
-  approved API/performance plan (F-05/F-11).
+- unify remaining crate-local error types only with an approved
+  API/performance plan (F-11); benchmark internals remain generated and hidden
+  from public rustdoc (F-05/F-13).
 
 Until then this document deliberately remains an adversarial review, not a
 claim that the numerical engine is production-certified.

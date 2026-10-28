@@ -47,9 +47,10 @@ breaking compatibility wrappers.
 validated bytecode/market inputs, and documented panic contracts.
 
 Stage 3 implementation is complete for the safe compatibility-preserving
-surface: `PortfolioError`, the typed portfolio evaluator, validated bytecode,
-strict market context, and `docs/API_FAILURE_CONTRACTS.md` are available. A
-future breaking-release pass may promote strict methods to the primary names.
+surface: `PortfolioError`, typed portfolio/context/curve and uncached evaluators,
+validated bytecode, strict market context, and `docs/API_FAILURE_CONTRACTS.md`
+are available. A future breaking-release pass may promote strict methods to the
+primary names.
 
 ## Stage 4 — Maintainability and registry simplification
 
@@ -70,8 +71,14 @@ to a generated implementation module (`suites_generated.rs`), terminal tests
 while production model re-exports remain in their original modules. XVA,
 models, DML econometrics, fixed-income MBS, and credit CDO test modules are
 now separated by the same mechanical rule, and the XVA CSA/WWR production
-module is mechanically split into focused submodules. Remaining domain/terminal
-production splits require the same one-module-at-a-time treatment.
+module is mechanically split into focused submodules. Production modules for
+models, DML econometrics, fixed-income MBS/callable/convertible books, credit
+CDO/CDS options, volatility variance/smile, curves, commodities, FX, exotics,
+and portfolio allocation/execution/risk/factor books are now split into focused
+submodules as well. The terminal workstation is split into tabs, canvas,
+scenario/frame data, live metrics, and workstation state modules. Remaining
+benchmark implementation code is intentionally generated/internal and is
+covered by registry/parity checks.
 
 ## Stage 5 — Verification signal and performance discipline
 

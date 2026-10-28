@@ -6,10 +6,10 @@ panic or use best-effort fallbacks by design.
 
 | Boundary | Strict API | Compatibility behavior |
 |---|---|---|
-| Curve calibration | `ql_portfolio::try_build_curve_system` | `build_curve_system` panics on calibration failure. |
-| Market context | `MarketSnapshot::try_to_market_context` | `to_market_context` falls back to exponential curves for UI continuity. |
+| Curve calibration | `ql_portfolio::try_build_curve_system_typed` (or the `String` adapter `try_build_curve_system`) | `build_curve_system` panics on calibration failure. |
+| Market context | `MarketSnapshot::try_to_market_context_typed` (or the `String` adapter `try_to_market_context`) | `to_market_context` falls back to exponential curves for UI continuity. |
 | Portfolio valuation | `PortfolioDag::try_evaluate_portfolio_typed` | `try_evaluate_portfolio` converts typed failures to `String`; `evaluate_portfolio` panics on failure. |
-| Audit-grade portfolio check | `try_evaluate_portfolio_uncached` | Incremental cached evaluation remains the fast default. |
+| Audit-grade portfolio check | `try_evaluate_portfolio_uncached_typed` (or the `String` adapter `try_evaluate_portfolio_uncached`) | Incremental cached evaluation remains the fast default. |
 | Script compilation | `BytecodeProgram::try_compile` / `validate` | `compile` preserves the low-friction AST-to-bytecode API; malformed programs must be validated before evaluation. |
 | AD lane seeding | `Dual::try_variable`, `Dual2::try_variable` | Legacy `variable` constructors preserve fixed-kernel compatibility behavior. |
 
