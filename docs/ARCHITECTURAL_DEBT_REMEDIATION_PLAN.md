@@ -65,9 +65,10 @@ and Suite 150 benchmark modules (`ql-benches/src/suite149.rs` and
 `suite150.rs`), terminal tests (`ql-terminal/src/tests.rs`), and preserved
 `pub use` surfaces. Portfolio test modules are mechanically separated into
 `allocation_tests.rs`, `execution_tests.rs`, and `risk_measures_tests.rs`
-while production model re-exports remain in their original modules. Remaining
-domain/terminal production splits require the same one-module-at-a-time
-treatment.
+while production model re-exports remain in their original modules. XVA,
+models, DML econometrics, fixed-income MBS, and credit CDO test modules are
+now separated by the same mechanical rule. Remaining domain/terminal
+production splits require the same one-module-at-a-time treatment.
 
 ## Stage 5 — Verification signal and performance discipline
 

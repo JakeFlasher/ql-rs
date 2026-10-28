@@ -123,9 +123,11 @@ review diffs effectively unreadable, and lets stale counts/comments survive.
 **Safe action taken:** Suites 149 and 150 were mechanically extracted into
 `ql-benches/src/suite149.rs` and `suite150.rs`, terminal tests were moved to
 `ql-terminal/src/tests.rs`, and portfolio test modules were mechanically
-separated while production model re-exports stayed in place. Original public
-surfaces and all parity/UI tests pass. Remaining terminal/domain production
-splits must continue one module at a time with symbol and registry checks.
+separated while production model re-exports stayed in place. XVA, models, DML,
+fixed-income MBS, and credit CDO test modules were separated as well. Original
+public surfaces and all parity/UI tests pass. Remaining terminal/domain
+production splits must continue one module at a time with symbol and registry
+checks.
 
 ### F-06 — Benchmark registration and timing are manually coupled (medium)
 
