@@ -1,4 +1,12 @@
 use ql_ad::{Real, smooth_min_slice};
+use thiserror::Error;
+
+/// Typed failures for the Monte Carlo autocallable service boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum AutocallableError {
+    #[error("invalid autocallable input: {0}")]
+    InvalidInput(String),
+}
 #[derive(Clone, Debug)]
 pub struct WorstOfAutocallableSpec<T: Real> {
     pub notional: T,
@@ -375,4 +383,21 @@ pub fn price_worst_of_autocallable_aad(
         corr_cega: c,
         corr_cega_stderr: c_err,
     })
+}
+
+pub fn price_worst_of_autocallable_typed<T: Real>(
+    s: &WorstOfAutocallableSpec<T>,
+    np: usize,
+    seed: u64,
+) -> Result<T, AutocallableError> {
+    price_worst_of_autocallable(s, np, seed).map_err(AutocallableError::InvalidInput)
+}
+
+pub fn price_worst_of_autocallable_aad_typed(
+    s: &WorstOfAutocallableSpec<f64>,
+    np: usize,
+    bins: usize,
+    seed: u64,
+) -> Result<AutocallableRiskReport, AutocallableError> {
+    price_worst_of_autocallable_aad(s, np, bins, seed).map_err(AutocallableError::InvalidInput)
 }

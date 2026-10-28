@@ -3,6 +3,13 @@
 use ql_ad::{Dual2, Real, TapeScope, ift_lift_1d};
 use ql_math::brent_solve;
 use ql_vol::black_scholes_price;
+use thiserror::Error;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum AmericanError {
+    #[error("American implied-volatility solve failed: {0}")]
+    Solve(String),
+}
 
 fn european<T: Real>(s: T, k: T, r: T, q: T, v: T, t: T, call: bool) -> T {
     black_scholes_price(s, k, v, t, r, q, call)
@@ -567,4 +574,17 @@ pub fn american_implied_vol<T: Real>(
         )) / (2.0 * h)
     };
     Ok(ift_lift_1d(root, residual, fx, jet.d2[0][0]))
+}
+
+pub fn american_implied_vol_typed<T: Real>(
+    target_price: T,
+    spot: T,
+    strike: T,
+    rate: T,
+    div: T,
+    expiry: T,
+    is_call: bool,
+) -> Result<T, AmericanError> {
+    american_implied_vol(target_price, spot, strike, rate, div, expiry, is_call)
+        .map_err(AmericanError::Solve)
 }

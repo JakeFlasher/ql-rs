@@ -1,5 +1,12 @@
 use ql_ad::Real;
 use ql_mc::PhiloxRng;
+use thiserror::Error;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CatBondError {
+    #[error("invalid catastrophe-bond input: {0}")]
+    InvalidInput(String),
+}
 #[derive(Copy, Clone, Debug)]
 pub enum NotionalRisk<T: Real> {
     Digital { threshold: T },
@@ -288,4 +295,8 @@ pub fn cat_bond_z_spread<T: Real>(s: &CatBondSpec<T>, market: T) -> Result<T, St
         200,
     )
     .map_err(|e| e.to_string())
+}
+
+pub fn cat_bond_z_spread_typed<T: Real>(s: &CatBondSpec<T>, market: T) -> Result<T, CatBondError> {
+    cat_bond_z_spread(s, market).map_err(CatBondError::InvalidInput)
 }

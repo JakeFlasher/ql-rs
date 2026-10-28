@@ -1,6 +1,13 @@
 use ql_ad::{Dual, Real, TapeScope, TapeVar};
 use ql_curves::{DiscountCurve, YieldTermStructure};
 use ql_math::brent_solve;
+use thiserror::Error;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RatesError {
+    #[error("invalid rates calibration input: {0}")]
+    InvalidInput(String),
+}
 
 #[derive(Clone, Debug)]
 pub struct CapFloorLet {
@@ -214,6 +221,14 @@ impl CalibratedCapletVolCurve {
             quotes: quotes.to_vec(),
         })
     }
+    pub fn bootstrap_bachelier_typed(
+        ois: &DiscountCurve<f64>,
+        fwd: &DiscountCurve<f64>,
+        quotes: &[(IborCapFloor, f64)],
+    ) -> Result<Self, RatesError> {
+        Self::bootstrap_bachelier(ois, fwd, quotes).map_err(RatesError::InvalidInput)
+    }
+
     pub fn value_and_par_cap_vega<F: FnOnce(&[TapeVar<f64>]) -> TapeVar<f64>>(
         &self,
         pricer: F,

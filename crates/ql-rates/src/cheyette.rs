@@ -3,6 +3,13 @@ use ql_curves::YieldTermStructure;
 use ql_mc::PhiloxRng;
 use ql_models::HullWhite1F;
 use ql_vol::bachelier_price;
+use thiserror::Error;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CheyetteError {
+    #[error("invalid Cheyette calibration input: {0}")]
+    InvalidInput(String),
+}
 
 #[derive(Clone, Debug)]
 pub struct PiterbargQuasiGaussianAmortizingSwaptionSpec<T: Real = f64> {
@@ -477,6 +484,16 @@ pub fn price_callable_range_accrual_hw1f<
     }
     let embedded = (non - callable).max_val(T::zero());
     (callable, non, embedded)
+}
+
+pub fn calibrate_cheyette_coterminal_ad_typed<T: Real, C: YieldTermStructure<T>>(
+    curve: &C,
+    mu: T,
+    swaptions: &[crate::EuropeanSwaption],
+    market_normal_vols: &[T],
+) -> Result<CalibratedCoterminalCascade<T>, CheyetteError> {
+    calibrate_cheyette_coterminal_ad(curve, mu, swaptions, market_normal_vols)
+        .map_err(CheyetteError::InvalidInput)
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ description = "Non-linear interest-rate derivatives and Gaussian rate models"
 keywords = ["finance", "interest-rates"]
 categories = ["finance"]
 [dependencies]
+thiserror.workspace = true
 ql-time.workspace = true
 ql-ad.workspace = true
 ql-math.workspace = true

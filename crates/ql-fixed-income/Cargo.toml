@@ -8,6 +8,7 @@ description = "Parametric curves, callable and convertible bonds"
 keywords = ["finance", "fixed-income"]
 categories = ["finance"]
 [dependencies]
+thiserror.workspace = true
 ql-ad.workspace = true
 ql-math.workspace = true
 ql-curves.workspace = true

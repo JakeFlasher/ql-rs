@@ -336,6 +336,7 @@ dependencies = [
  "ql-instruments",
  "ql-math",
  "ql-vol",
+ "thiserror",
 ]
 
 [[package]]
@@ -369,6 +370,7 @@ dependencies = [
  "ql-ad",
  "ql-math",
  "ql-mc",
+ "thiserror",
 ]
 
 [[package]]
@@ -381,6 +383,7 @@ dependencies = [
  "ql-mc",
  "ql-models",
  "ql-vol",
+ "thiserror",
 ]
 
 [[package]]
@@ -396,6 +399,7 @@ dependencies = [
  "ql-mc",
  "ql-time",
  "ql-vol",
+ "thiserror",
 ]
 
 [[package]]
@@ -527,6 +531,7 @@ dependencies = [
  "ql-models",
  "ql-time",
  "ql-vol",
+ "thiserror",
 ]
 
 [[package]]

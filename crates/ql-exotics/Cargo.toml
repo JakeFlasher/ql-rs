@@ -8,6 +8,7 @@ description = "Analytical exotic equity derivatives"
 keywords = ["finance", "derivatives"]
 categories = ["finance"]
 [dependencies]
+thiserror.workspace = true
 ql-ad.workspace = true
 ql-math.workspace = true
 ql-instruments.workspace = true

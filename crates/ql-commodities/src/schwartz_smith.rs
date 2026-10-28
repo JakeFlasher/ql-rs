@@ -1,6 +1,13 @@
 use ql_ad::Real;
 use ql_instruments::OptionType;
 use ql_vol::black76_price;
+use thiserror::Error;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SchwartzSmithError {
+    #[error("invalid Schwartz-Smith calibration input: {0}")]
+    InvalidInput(String),
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct SchwartzSmith2F<T: Real> {
@@ -150,6 +157,25 @@ impl CalibratedSchwartzSmith2F {
             market_variances: market_variances.to_vec(),
             sensitivity,
         })
+    }
+
+    pub fn calibrate_typed(
+        market_times: &[f64],
+        market_futures: &[f64],
+        option_times: &[f64],
+        option_maturities: &[f64],
+        market_variances: &[f64],
+        initial: SchwartzSmith2F<f64>,
+    ) -> Result<Self, SchwartzSmithError> {
+        Self::calibrate(
+            market_times,
+            market_futures,
+            option_times,
+            option_maturities,
+            market_variances,
+            initial,
+        )
+        .map_err(SchwartzSmithError::InvalidInput)
     }
     pub fn futures_price<T: Real>(&self, t: T) -> T {
         let m = SchwartzSmith2F {

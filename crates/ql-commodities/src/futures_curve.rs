@@ -1,5 +1,12 @@
 use ql_ad::{Dual, Real, TapeScope, TapeVar};
 use ql_math::norm_cdf;
+use thiserror::Error;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CommodityError {
+    #[error("invalid commodity input: {0}")]
+    InvalidInput(String),
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct SeasonalParams<T: Real> {
@@ -49,6 +56,10 @@ impl<T: Real> CommodityFuturesCurve<T> {
                 b2: T::zero(),
             },
         ))
+    }
+
+    pub fn new_typed(times: Vec<f64>, market_futures: Vec<T>) -> Result<Self, CommodityError> {
+        Self::new(times, market_futures).map_err(CommodityError::InvalidInput)
     }
 
     pub fn from_futures_pillars(

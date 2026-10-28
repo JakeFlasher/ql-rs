@@ -1,6 +1,14 @@
 #![allow(clippy::needless_range_loop)]
 use ql_ad::Real;
 use ql_mc::PhiloxRng;
+use thiserror::Error;
+
+/// Typed failures for matrix-factorization and correlation-risk service APIs.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum DmlError {
+    #[error("invalid DML input: {0}")]
+    InvalidInput(String),
+}
 #[derive(Clone, Copy, Debug)]
 pub struct GlassermanSavineHybridPwLrmSpec<T: Real = f64> {
     pub spot: T,
@@ -1420,4 +1428,58 @@ mod domain_suite_33_tests {
         assert!(r.checkpoint_vs_full_tape_max_error.val() < 1e-14);
         assert!(r.peak_memory_states_saved_ratio > 1.0);
     }
+}
+
+/// Typed adapters for callers that need matchable failures without changing
+/// the established textual compatibility APIs.
+pub fn cholesky_lower_generic_typed<T: Real>(c: &[Vec<T>]) -> Result<Vec<Vec<T>>, DmlError> {
+    cholesky_lower_generic(c).map_err(DmlError::InvalidInput)
+}
+
+pub fn cholesky_lower_typed(c: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, DmlError> {
+    cholesky_lower(c).map_err(DmlError::InvalidInput)
+}
+
+pub fn cholesky_adjoint_typed(
+    c: &[Vec<f64>],
+    inbar: &[Vec<f64>],
+) -> Result<Vec<Vec<f64>>, DmlError> {
+    cholesky_adjoint(c, inbar).map_err(DmlError::InvalidInput)
+}
+
+pub fn cholesky_corr_cega_adjoint_typed(
+    c: &[Vec<f64>],
+    l_bar: &[Vec<f64>],
+) -> Result<Vec<Vec<f64>>, DmlError> {
+    cholesky_corr_cega_adjoint(c, l_bar).map_err(DmlError::InvalidInput)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn price_correlated_basket_call_aad_typed(
+    spots: &[f64],
+    vols: &[f64],
+    weights: &[f64],
+    corr: &[Vec<f64>],
+    rate: f64,
+    expiry: f64,
+    strike: f64,
+    n_paths: usize,
+    n_bins: usize,
+    smoothing_eps: f64,
+    seed: u64,
+) -> Result<BasketCorrelationRiskReport, DmlError> {
+    price_correlated_basket_call_aad(
+        spots,
+        vols,
+        weights,
+        corr,
+        rate,
+        expiry,
+        strike,
+        n_paths,
+        n_bins,
+        smoothing_eps,
+        seed,
+    )
+    .map_err(DmlError::InvalidInput)
 }

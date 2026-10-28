@@ -8,6 +8,7 @@ description = "Commodity futures, equilibrium models, and spread options"
 keywords = ["finance", "commodities"]
 categories = ["finance"]
 [dependencies]
+thiserror.workspace = true
 ql-ad.workspace = true
 ql-math.workspace = true
 ql-instruments.workspace = true

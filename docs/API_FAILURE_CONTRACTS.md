@@ -30,3 +30,8 @@ are unaffected by these contracts.
 | Reverse-mode tape gradient | `ql_ad::TapeScope::try_gradient_from` / `ql_ad::try_gradient_from` | `gradient_from` retains the legacy panic contract when no tape is active. |
 
 | Script validation | `BytecodeProgram::try_compile_typed` / `validate_typed` | `try_compile` / `validate` retain the legacy textual error adapter. |
+| DML matrix/risk services | `ql_dml::*_typed` Cholesky, CEGA, and basket-risk adapters | Existing `String` results remain compatibility APIs. |
+| Exotic autocallable services | `price_worst_of_autocallable_typed` / `_aad_typed` | Existing autocallable pricing functions retain textual errors. |
+| Commodity calibration | `CommodityFuturesCurve::new_typed`, `CalibratedSchwartzSmith2F::calibrate_typed` | Existing constructors/calibrators retain textual errors. |
+| Rates calibration | `CalibratedCapletVolCurve::bootstrap_bachelier_typed`, `calibrate_cheyette_coterminal_ad_typed` | Existing calibration functions retain textual errors. |
+| Fixed-income/option solves | `cat_bond_z_spread_typed`, `american_implied_vol_typed` | Legacy `String` adapters preserve source compatibility. |
