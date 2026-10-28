@@ -197,7 +197,7 @@ breaking the existing `String` adapter. A workspace-wide error enum remains
 deferred because it would touch public APIs and could alter allocation or
 performance; crate-local typed errors remain the preferred design.
 
-### F-12 — Test volume is high but the signal is uneven (medium)
+### F-12 — Test volume is high but the signal is uneven (medium, mitigated)
 
 The source tree contains about 1,606 unit tests and integration targets add
 about 483 more. Many generated tests repeat the same AD-vs-FD shape and large
@@ -205,10 +205,11 @@ benchmark integration tests rerun broad suites. This raises compile and review
 cost without proving coverage of malformed bytecode, cache invalidation,
 missing path dependencies, or CLI parsing.
 
-**Policy:** do not add another generated test family. Prefer a compact set of
-high-signal contract checks and verification scripts. Removing or consolidating
-existing tests requires measuring release-gate coverage first; it is not done
-blindly in this review.
+**Safe action taken:** the benchmark integration surface now has three
+high-signal tests (complete parity/registry, opt-in timing gates, and latest
+suite AD liveness) instead of hundreds of generated duplicate registration and
+parity tests. Domain-model tests remain intact; no broad test family was
+added.
 
 ### F-13 — Documentation generation was not a release gate (medium, fixed)
 

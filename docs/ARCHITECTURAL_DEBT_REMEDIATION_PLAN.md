@@ -74,6 +74,10 @@ overhead.
 proven equivalent, separate parity from timing gates, and document benchmark
 noise/host assumptions.
 
+Stage 5 benchmark-test simplification is complete: generated duplicate harness
+tests were replaced by three high-signal checks while the full runner still
+executes all 150 parity workloads. Timing gates remain opt-in.
+
 ## Stage 6 — Final adversarial audit
 
 Run the full review again from a clean checkout. Search for stale counts,
