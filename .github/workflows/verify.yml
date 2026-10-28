@@ -1,0 +1,27 @@
+name: ql-rs verification
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install nightly-2026-10-20 --profile minimal --component rustfmt --component clippy
+
+      - name: Restore pinned local dependencies
+        run: bash scripts/restore_local_dependencies.sh
+
+      - name: Install dependency-policy checker
+        run: cargo install cargo-deny --version 0.19.9 --locked
+
+      - name: Run full verification gate
+        run: python3 scripts/verify_workspace.py --full

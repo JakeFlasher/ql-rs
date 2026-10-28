@@ -239,6 +239,7 @@ python3 scripts/verify_workspace.py
 - `knowledge_base/00_INDEX_AND_VERDICT.md` through `08_BENCHMARK_RESULTS.md` contain the permanent architecture, numerical-method, literature, and benchmark references.
 - `papers/01_*.pdf` through `papers/66_*.pdf` plus the supplementary catalog provide the academic and industry sources for the implemented formulas.
 - `docs/ENGINEERING_ADVERSARIAL_REVIEW.md` records the current software-engineering, reproducibility, and verification audit.
+- `docs/ARCHITECTURAL_DEBT_REMEDIATION_PLAN.md` tracks the staged hardening loop and acceptance evidence.
 - `crates/ql-terminal` re-exports the stack through `ql_terminal::prelude` and can render a headless dashboard with `--plain` or `--dump-frame`.
 
 ## License

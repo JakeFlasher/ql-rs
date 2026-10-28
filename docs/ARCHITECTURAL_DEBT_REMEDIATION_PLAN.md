@@ -1,0 +1,66 @@
+# Architectural Debt Remediation Plan
+
+This plan governs the post-review hardening loop. Each stage is independently
+committed and verified; a completed stage is replaced by the next active goal.
+Financial formulas, calibration algorithms, random streams, and model outputs
+are explicitly out of scope.
+
+## Stage 1 — Reproducibility and CI provenance
+
+**Objective:** make a clean clone reproducibly restore every non-registry input
+and run the same warning/error gates used locally.
+
+**Work:**
+
+- pin local dependency URLs and commits in one machine-readable manifest;
+- restore exact checkouts without overwriting tracked local edits;
+- add hosted CI with the pinned nightly, formatting, clippy, rustdoc, tests,
+  benchmark parity, and dependency-policy gates;
+- keep generated benchmark reports isolated from the clean-tree gate.
+
+**Acceptance evidence:** a clean CI checkout can execute the restore script,
+`cargo metadata --locked`, `cargo deny`, and `scripts/verify_workspace.py`.
+
+## Stage 2 — Cache correctness and verification policy
+
+**Objective:** remove ambiguity between fast hash-based caching and audit-grade
+recomputation.
+
+**Work:** exact dependency fingerprints or collision detection, explicit cache
+policy in the API, and parity checks between cached and uncached paths. Preserve
+the current fast path unless an owner-approved performance review authorizes a
+behavioral change.
+
+## Stage 3 — Failure contracts and error taxonomy
+
+**Objective:** make fallible APIs the default integration boundary without
+breaking compatibility wrappers.
+
+**Work:** crate-local typed errors, `try_*` promotion in service-facing docs,
+validated bytecode/market inputs, and documented panic contracts.
+
+## Stage 4 — Maintainability and registry simplification
+
+**Objective:** reduce generated monoliths and manual parallel registries without
+editing formulas.
+
+**Work:** mechanically split benchmark/domain/terminal modules, generate or
+validate registries from one source, preserve public re-exports, and compare
+symbol inventories before and after each split.
+
+## Stage 5 — Verification signal and performance discipline
+
+**Objective:** keep only high-signal checks while reducing compile and runtime
+overhead.
+
+**Work:** measure duplicate generated tests, consolidate only when coverage is
+proven equivalent, separate parity from timing gates, and document benchmark
+noise/host assumptions.
+
+## Stage 6 — Final adversarial audit
+
+Run the full review again from a clean checkout. Search for stale counts,
+unvalidated public inputs, panic-bearing service paths, dirty dependency trees,
+registry drift, warning regressions, and benchmark/report inconsistencies.
+Stop only when no actionable debt remains within the no-algorithm-change
+constraint; any owner-approved design debt must be explicitly recorded.
