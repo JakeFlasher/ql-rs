@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Synchronize the release benchmark scorecard across all published documents."""
 from pathlib import Path
+import math
 import re
 import subprocess
 import sys
@@ -79,7 +80,18 @@ if suite_numbers != list(range(1, len(rows) + 1)):
     raise SystemExit(
         "benchmark report suite IDs are not contiguous; regenerate the report before syncing"
     )
-speedups = [float(line.split("|")[5].strip().rstrip("x")) for line in rows]
+speedups = []
+parity_diffs = []
+for row in rows:
+    fields = row.split("|")
+    if len(fields) < 7:
+        raise SystemExit("benchmark report contains a malformed table row")
+    speedup = float(fields[5].strip().rstrip("x"))
+    parity_diff = float(fields[6].strip())
+    if not (math.isfinite(speedup) and speedup > 0.0 and math.isfinite(parity_diff)):
+        raise SystemExit("benchmark report contains a non-finite timing or parity value")
+    speedups.append(speedup)
+    parity_diffs.append(parity_diff)
 parity_latest = rows[-1].split("|")[-2].strip()
 summary = (f"Summary: {len(rows)} benchmark suites; speedups range from **{min(speedups):.2f}x** to "
            f"**{max(speedups):.2f}x** (median **{sorted(speedups)[len(speedups)//2]:.2f}x**, "
