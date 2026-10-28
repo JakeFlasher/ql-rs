@@ -92,6 +92,6 @@ pub use suite149::{
 #[path = "suite150.rs"]
 mod suite150;
 pub use suite150::{benchmark_suite150_sota_models, suite150_workloads};
-#[path = "suites_generated.rs"]
+#[path = "suites_impl.rs"]
 mod generated;
 pub use generated::*;

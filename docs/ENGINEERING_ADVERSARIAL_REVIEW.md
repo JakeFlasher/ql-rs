@@ -114,7 +114,7 @@ path.
 ### F-05 — Generated monoliths are the dominant maintainability risk (high, mitigated)
 
 The largest tracked implementation files are the intentionally internal
-`ql-benches/src/suites_generated.rs` (28,880 lines), focused terminal metric
+`ql-benches/src/suites_impl.rs` (28,880 lines), focused terminal metric
 include files (each at most about 3,000 lines), and domain source files in the
 4,000--6,200 line range. The generated benchmark registry and long-form suite
 names still require validation rather than hand-editing. Without those checks,
@@ -124,7 +124,7 @@ survive.
 **Safe action taken:** Suites 149 and 150 were mechanically extracted into
 `ql-benches/src/suite149.rs` and `suite150.rs`, the benchmark registry was
 separated from generated implementations (`suites.rs` vs.
-`suites_generated.rs`), terminal tests were moved to `ql-terminal/src/tests.rs`,
+`suites_impl.rs`), terminal tests were moved to `ql-terminal/src/tests.rs`,
 and portfolio test modules were mechanically separated while production model
 re-exports stayed in place. XVA, models, DML,
 fixed-income MBS, and credit CDO test modules were separated as well. Original
@@ -132,7 +132,7 @@ public surfaces and all parity/UI tests pass. The remaining terminal/domain prod
 models, DML, fixed-income, credit, volatility, curves, commodities, FX,
 exotics, portfolio, and terminal workstation implementation now use focused
 submodules with preserved re-exports. The benchmark implementation remains an
-internal generated module; registry, parity, and report checks are the source
+internal implementation module; registry, parity, and report checks are the source
 of truth for that delivery harness.
 
 ### F-06 — Benchmark registration and timing are manually coupled (medium)
