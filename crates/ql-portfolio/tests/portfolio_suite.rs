@@ -128,3 +128,29 @@ fn bermudan_swaption_is_curve_dirty_and_has_par_dv01() {
     let third = dag.evaluate_portfolio(&curve, std::slice::from_ref(&trade));
     assert!(third.last_trade_recomputes > 0);
 }
+
+#[test]
+fn strict_typed_errors_are_matchable() {
+    use ql_portfolio::PortfolioError;
+
+    let duplicate = vec![
+        PortfolioTrade::IrsSwap {
+            id: 7,
+            notional: 1.0,
+            fixed_rate: 0.02,
+            maturity_years: 1,
+        },
+        PortfolioTrade::IrsSwap {
+            id: 7,
+            notional: 2.0,
+            fixed_rate: 0.021,
+            maturity_years: 2,
+        },
+    ];
+    let mut dag = PortfolioDag::new();
+    assert!(matches!(
+        dag.try_evaluate_portfolio_typed(&duplicate, &snapshot()),
+        Err(PortfolioError::DuplicateTradeId(7))
+    ));
+    assert!(snapshot().try_to_market_context_typed().is_ok());
+}

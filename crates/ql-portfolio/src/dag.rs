@@ -403,7 +403,13 @@ impl MarketSnapshot {
     /// being silently replaced by exponential discount curves. The existing
     /// [`Self::to_market_context`] method remains the best-effort UI adapter.
     pub fn try_to_market_context(&self) -> Result<MarketContext<f64>, String> {
-        let system = try_build_curve_system(self)?;
+        self.try_to_market_context_typed()
+            .map_err(|error| error.to_string())
+    }
+
+    /// Strict typed variant of [`Self::try_to_market_context`].
+    pub fn try_to_market_context_typed(&self) -> Result<MarketContext<f64>, PortfolioError> {
+        let system = try_build_curve_system_typed(self)?;
         Ok(MarketContext::new()
             .with_reference_date(self.ref_date)
             .with_discount_curve(DiscountCurveId::USD_SOFR, system.curves[0].clone())
@@ -480,6 +486,16 @@ pub fn build_curve_system(s: &MarketSnapshot) -> Arc<ql_curves::CalibratedCurveS
 pub fn try_build_curve_system(
     s: &MarketSnapshot,
 ) -> Result<Arc<ql_curves::CalibratedCurveSystem>, String> {
+    try_build_curve_system_typed(s).map_err(|error| error.to_string())
+}
+
+/// Strict typed form of [`try_build_curve_system`].
+///
+/// The `String`-returning function remains as a compatibility adapter for
+/// callers that already expose textual diagnostics.
+pub fn try_build_curve_system_typed(
+    s: &MarketSnapshot,
+) -> Result<Arc<ql_curves::CalibratedCurveSystem>, PortfolioError> {
     let reference_date = s.ref_date;
     let mut ois = Vec::with_capacity(3);
     let mut fwd = Vec::with_capacity(3);
@@ -509,7 +525,7 @@ pub fn try_build_curve_system(
         .collect();
     ql_curves::CalibratedCurveSystem::from_multicurve_helpers(reference_date, &ois_refs, &fwd)
         .map(Arc::new)
-        .map_err(|e| format!("curve calibration failed: {e:?}"))
+        .map_err(|e| PortfolioError::CurveCalibration(format!("curve calibration failed: {e:?}")))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -734,8 +750,18 @@ impl PortfolioDag {
         trades: &[PortfolioTrade],
         s: &MarketSnapshot,
     ) -> Result<PortfolioRiskSummary, String> {
+        self.try_evaluate_portfolio_uncached_typed(trades, s)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Strict typed form of [`Self::try_evaluate_portfolio_uncached`].
+    pub fn try_evaluate_portfolio_uncached_typed(
+        &mut self,
+        trades: &[PortfolioTrade],
+        s: &MarketSnapshot,
+    ) -> Result<PortfolioRiskSummary, PortfolioError> {
         self.clear_all_caches();
-        self.try_evaluate_portfolio(trades, s)
+        self.try_evaluate_portfolio_typed(trades, s)
     }
 
     /// Number of currently cached (live) trade valuations.
