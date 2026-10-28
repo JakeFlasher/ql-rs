@@ -264,12 +264,14 @@ Release evidence (the benchmark sync intentionally updates generated reports):
 
 ```text
 python3 scripts/verify_workspace.py --full
-python3 scripts/verify_workspace.py --full --clean
+python3 scripts/verify_workspace.py --clean
 ```
 
 The full gate should be run in an environment where `repos/implied-vol` and
-`repos/volsurf` have been restored from known commits. `cargo-deny` is optional
-for the fast script but required for supply-chain sign-off.
+`repos/volsurf` have been restored from known commits. `--clean` is a separate
+non-mutating worktree gate because the full benchmark sync intentionally writes
+generated reports. `cargo-deny` is optional for the fast script but required
+for supply-chain sign-off.
 
 ## Research basis
 

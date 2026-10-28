@@ -75,6 +75,11 @@ def main() -> int:
         help="require a clean git worktree after all checks",
     )
     args = parser.parse_args()
+    if args.full and args.clean:
+        parser.error(
+            "--clean cannot be combined with --full: the full benchmark sync intentionally "
+            "updates generated reports"
+        )
 
     require_local_inputs()
     run(
