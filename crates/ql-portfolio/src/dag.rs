@@ -11,6 +11,17 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Structured failures returned by the strict portfolio evaluation API.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PortfolioError {
+    #[error("portfolio trade ids must be unique (duplicate id {0})")]
+    DuplicateTradeId(usize),
+    #[error("{0}")]
+    CurveCalibration(String),
+    #[error("curve cache unavailable after calibration")]
+    CacheUnavailable,
+}
+
 /// Return a stable representation of an IEEE-754 value for content hashes.
 ///
 /// Rust's `f64::to_bits` preserves the sign bit of zero and all NaN payloads,
@@ -564,6 +575,20 @@ impl PortfolioDag {
         trades: &[PortfolioTrade],
         s: &MarketSnapshot,
     ) -> Result<PortfolioRiskSummary, String> {
+        self.try_evaluate_portfolio_typed(trades, s)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Strict portfolio evaluation with a typed operational error contract.
+    ///
+    /// This is the preferred service-facing entry point. The legacy
+    /// [`Self::try_evaluate_portfolio`] adapter remains available for callers
+    /// that require its `String` error type.
+    pub fn try_evaluate_portfolio_typed(
+        &mut self,
+        trades: &[PortfolioTrade],
+        s: &MarketSnapshot,
+    ) -> Result<PortfolioRiskSummary, PortfolioError> {
         let mut ids = std::collections::HashSet::with_capacity(trades.len());
         for trade in trades {
             let id = match trade {
@@ -573,9 +598,7 @@ impl PortfolioDag {
                 | PortfolioTrade::BermudanSwaption { id, .. } => *id,
             };
             if !ids.insert(id) {
-                return Err(format!(
-                    "portfolio trade ids must be unique (duplicate id {id})"
-                ));
+                return Err(PortfolioError::DuplicateTradeId(id));
             }
         }
         // Per-call counters are deliberately separate from the cumulative
@@ -588,7 +611,7 @@ impl PortfolioDag {
         if self.cached_curves.as_ref().map(|entry| (entry.0, entry.1))
             != Some((ch, curve_fingerprint))
         {
-            let curves = try_build_curve_system(s)?;
+            let curves = try_build_curve_system(s).map_err(PortfolioError::CurveCalibration)?;
             self.cached_curves = Some((ch, curve_fingerprint, curves));
             self.curve_recomputes += 1;
             self.total_curve_recomputes += 1;
@@ -596,7 +619,7 @@ impl PortfolioDag {
         let curves = self
             .cached_curves
             .as_ref()
-            .ok_or_else(|| "curve cache unavailable after calibration".to_string())?
+            .ok_or(PortfolioError::CacheUnavailable)?
             .2
             .clone();
         let dirty: Vec<_> = trades

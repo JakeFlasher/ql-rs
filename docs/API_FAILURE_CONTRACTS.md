@@ -1,0 +1,26 @@
+# API Failure Contracts
+
+Service integrations should use strict, fallible boundaries. Compatibility
+wrappers remain available for notebooks and the terminal demo, but they may
+panic or use best-effort fallbacks by design.
+
+| Boundary | Strict API | Compatibility behavior |
+|---|---|---|
+| Curve calibration | `ql_portfolio::try_build_curve_system` | `build_curve_system` panics on calibration failure. |
+| Market context | `MarketSnapshot::try_to_market_context` | `to_market_context` falls back to exponential curves for UI continuity. |
+| Portfolio valuation | `PortfolioDag::try_evaluate_portfolio_typed` | `try_evaluate_portfolio` converts typed failures to `String`; `evaluate_portfolio` panics on failure. |
+| Audit-grade portfolio check | `try_evaluate_portfolio_uncached` | Incremental cached evaluation remains the fast default. |
+| Script compilation | `BytecodeProgram::try_compile` / `validate` | `compile` preserves the low-friction AST-to-bytecode API; malformed programs must be validated before evaluation. |
+| AD lane seeding | `Dual::try_variable`, `Dual2::try_variable` | Legacy `variable` constructors preserve fixed-kernel compatibility behavior. |
+
+## Integration rule
+
+Production/service code should propagate strict errors (`?`) and attach context
+at the orchestration boundary. UI/demo code may use compatibility wrappers, but
+must label fallback values and must not treat a successful render as proof that
+market calibration succeeded.
+
+Crate-local typed errors are preferred over a workspace-wide error enum: this
+keeps dependencies and hot-path representations small while allowing callers
+to match operational failures. Financial algorithms and model implementations
+are unaffected by these contracts.

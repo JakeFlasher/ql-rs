@@ -46,6 +46,11 @@ breaking compatibility wrappers.
 **Work:** crate-local typed errors, `try_*` promotion in service-facing docs,
 validated bytecode/market inputs, and documented panic contracts.
 
+Stage 3 implementation is complete for the safe compatibility-preserving
+surface: `PortfolioError`, the typed portfolio evaluator, validated bytecode,
+strict market context, and `docs/API_FAILURE_CONTRACTS.md` are available. A
+future breaking-release pass may promote strict methods to the primary names.
+
 ## Stage 4 — Maintainability and registry simplification
 
 **Objective:** reduce generated monoliths and manual parallel registries without
