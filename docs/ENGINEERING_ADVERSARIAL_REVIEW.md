@@ -96,7 +96,7 @@ because that is an API/behavior change. Future API work should make
 `Panics` sections in rustdoc, and reserve `expect` for proven internal
 invariants.
 
-### F-04 — Silent fallback can conceal calibration failure (high)
+### F-04 — Silent fallback can conceal calibration failure (high, mitigated)
 
 `MarketSnapshot::to_market_context` attempts calibration and silently falls
 back to exponential discount curves on failure. This keeps a dashboard alive,
@@ -104,9 +104,11 @@ but it can turn invalid quotes into apparently valid downstream results. The
 fallback is acceptable for a demo-only display, not as a production valuation
 contract.
 
-**Required separation:** expose an explicit “best effort for UI” method and a
-strict method returning the calibration error. This is intentionally deferred
-because changing the current method’s semantics would alter behavior.
+**Safe action taken:** `MarketSnapshot::try_to_market_context` now exposes a
+strict method returning the calibration error, while the existing
+`to_market_context` method remains the explicitly documented best-effort UI
+adapter. Existing behavior is preserved and production callers have a strict
+path.
 
 ### F-05 — Generated monoliths are the dominant maintainability risk (high)
 
