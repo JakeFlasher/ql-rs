@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Broadie & Jain (2008, *IJTAF* 11(8), *"The Effect of Jumps

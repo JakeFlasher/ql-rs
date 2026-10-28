@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Derman & Kani (1994, *Risk* 7(2); 1998, *IJTAF* 1(1))

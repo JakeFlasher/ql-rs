@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Santa-Clara & Yan (2010, *Review of Financial

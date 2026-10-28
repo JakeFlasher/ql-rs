@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Bayer, Friz & Gatheral (2016, *Quantitative Finance* 16(6))

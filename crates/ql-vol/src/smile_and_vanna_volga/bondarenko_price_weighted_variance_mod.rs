@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Bondarenko (2014, *Review of Financial Studies*
