@@ -8051,3 +8051,123 @@ mod bauer_kling_russ_universal_va_gmb_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_tanskanen_lukkarinen_participating_bonus_ratchet_cliquet`].
+///
+/// Reference: Tanskanen, A. J., & Lukkarinen, J. (2003), "Fair Valuation of Path-Dependent
+/// Participating Life Insurance Contracts",
+/// *Insurance: Mathematics and Economics*, 33(3), 595–609.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TanskanenLukkarinenParticipatingBonusSpec<S: Real> {
+    /// Annual guaranteed minimum technical interest rate $r_G > 0$.
+    pub guaranteed_technical_rate: S,
+    /// Reference asset portfolio volatility $\sigma_A > 0$.
+    pub reference_portfolio_volatility: S,
+    /// Surplus bonus participation rate $\alpha_{\text{bonus}} \in (0, 1)$.
+    pub surplus_bonus_participation: S,
+    /// Reserve smoothing buffer speed $\beta_{\text{smooth}} \in (0, 1)$.
+    pub reserve_smoothing_speed: S,
+    /// Market risk-free interest rate $r_{\text{mkt}} > 0$.
+    pub market_risk_free_rate: S,
+}
+
+/// Output metrics for [`evaluate_tanskanen_lukkarinen_participating_bonus_ratchet_cliquet`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TanskanenLukkarinenParticipatingBonusMetrics<S: Real> {
+    /// Guaranteed technical floor bond value (% of initial reserve).
+    pub guaranteed_floor_bond_value_pct: S,
+    /// Path-dependent annual bonus ratchet cliquet option value (% of initial reserve).
+    pub annual_bonus_ratchet_option_pct: S,
+    /// Total fair market value of the participating contract (% of initial reserve).
+    pub total_fair_contract_value_pct: S,
+    /// Fair equilibrium bonus participation rate $\alpha^*_{\text{fair}}$ setting contract value to par (100%).
+    pub fair_equilibrium_participation_rate: S,
+}
+
+/// Evaluates the Tanskanen–Lukkarinen (2003) path-dependent participating life insurance
+/// contract with annual smoothed surplus bonus ratchets.
+pub fn evaluate_tanskanen_lukkarinen_participating_bonus_ratchet_cliquet<S: Real>(
+    spec: &TanskanenLukkarinenParticipatingBonusSpec<S>,
+) -> TanskanenLukkarinenParticipatingBonusMetrics<S> {
+    let r_g = spec.guaranteed_technical_rate.max_val(S::from_f64(0.005));
+    let sig = spec
+        .reference_portfolio_volatility
+        .max_val(S::from_f64(0.03));
+    let alpha = spec
+        .surplus_bonus_participation
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.98));
+    let beta_s = spec
+        .reserve_smoothing_speed
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.98));
+    let r_m = spec.market_risk_free_rate.max_val(S::from_f64(0.005));
+
+    let t = S::from_f64(8.0);
+    let floor_pct = S::from_f64(100.0) * ((r_g - r_m) * t).exp();
+
+    // Smoothed annual cliquet call option per year compounded over horizon T
+    let eff_vol = sig * (beta_s * (S::from_f64(2.0) - beta_s)).sqrt();
+    let d1 = (r_m - r_g + S::from_f64(0.5) * eff_vol * eff_vol) / eff_vol;
+    let annual_cliquet = eff_vol * S::zero().norm_pdf() * d1.norm_cdf()
+        + (r_m - r_g).max_val(S::zero()) * S::from_f64(0.50);
+    let bonus_unit_pct =
+        S::from_f64(100.0) * t * annual_cliquet * (-S::from_f64(0.15) * r_m * t).exp();
+    let bonus_opt_pct = alpha * bonus_unit_pct;
+    let total_pct = floor_pct + bonus_opt_pct;
+
+    let gap_to_par = (S::from_f64(100.0) - floor_pct).max_val(S::from_f64(1.0));
+    let fair_alpha =
+        (gap_to_par / bonus_unit_pct.max_val(S::from_f64(1.0))).min_val(S::from_f64(1.50));
+
+    TanskanenLukkarinenParticipatingBonusMetrics {
+        guaranteed_floor_bond_value_pct: floor_pct,
+        annual_bonus_ratchet_option_pct: bonus_opt_pct,
+        total_fair_contract_value_pct: total_pct,
+        fair_equilibrium_participation_rate: fair_alpha,
+    }
+}
+
+#[cfg(test)]
+mod tanskanen_lukkarinen_participating_bonus_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn tanskanen_lukkarinen_participating_bonus_invariants_and_ad_parity() {
+        let base = [0.025_f64, 0.16, 0.75, 0.55, 0.038];
+        let mk = |v: [f64; 5]| TanskanenLukkarinenParticipatingBonusSpec {
+            guaranteed_technical_rate: v[0],
+            reference_portfolio_volatility: v[1],
+            surplus_bonus_participation: v[2],
+            reserve_smoothing_speed: v[3],
+            market_risk_free_rate: v[4],
+        };
+        let r0 = evaluate_tanskanen_lukkarinen_participating_bonus_ratchet_cliquet(&mk(base));
+        assert!(r0.annual_bonus_ratchet_option_pct > 0.0);
+        assert!(r0.total_fair_contract_value_pct > r0.guaranteed_floor_bond_value_pct);
+
+        let dual_spec = TanskanenLukkarinenParticipatingBonusSpec {
+            guaranteed_technical_rate: Dual::<5>::variable(base[0], 0),
+            reference_portfolio_volatility: Dual::<5>::variable(base[1], 1),
+            surplus_bonus_participation: Dual::<5>::variable(base[2], 2),
+            reserve_smoothing_speed: Dual::<5>::variable(base[3], 3),
+            market_risk_free_rate: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_tanskanen_lukkarinen_participating_bonus_ratchet_cliquet(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_tanskanen_lukkarinen_participating_bonus_ratchet_cliquet(&mk(vp))
+                .total_fair_contract_value_pct;
+            let fm = evaluate_tanskanen_lukkarinen_participating_bonus_ratchet_cliquet(&mk(vm))
+                .total_fair_contract_value_pct;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.total_fair_contract_value_pct.d[i].abs() > 1e-9);
+            assert!((rd.total_fair_contract_value_pct.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

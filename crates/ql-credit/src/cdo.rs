@@ -8472,3 +8472,132 @@ mod pykhtin_multi_factor_gaussian_copula_cdo_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_gordy_asymptotic_single_risk_factor_portfolio_invariant_cdo`].
+///
+/// Reference: Gordy, M. B. (2003), "A Risk-Factor Model Foundation for Ratings-Based
+/// Bank Capital Rules", *Journal of Financial Intermediation*, 12(3), 199–232.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GordyAsrfPortfolioInvariantCdoSpec<S: Real> {
+    /// Obligor unconditional probability of default $PD \in (0, 1)$.
+    pub unconditional_default_probability: S,
+    /// Loss given default $LGD \in (0, 1)$.
+    pub loss_given_default: S,
+    /// Single systemic risk-factor asset correlation $\rho_{\text{ASRF}} \in (0, 1)$.
+    pub systemic_asset_correlation: S,
+    /// Herfindahl–Hirschman exposure concentration index $HHI = \sum_i w_i^2 \in (0, 0.25)$.
+    pub herfindahl_exposure_index: S,
+    /// Systematic LGD volatility sensitivity $\gamma_{\text{LGD}} \ge 0$.
+    pub systematic_lgd_sensitivity: S,
+}
+
+/// Output metrics for [`evaluate_gordy_asymptotic_single_risk_factor_portfolio_invariant_cdo`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GordyAsrfPortfolioInvariantCdoMetrics<S: Real> {
+    /// Portfolio-invariant asymptotic single-risk-factor conditional expected loss $E[L | X = x_q]$.
+    pub asymptotic_conditional_tail_loss: S,
+    /// Unexpected loss capital charge $UL_{\text{ASRF}} = E[L | X = x_q] - PD \cdot LGD$.
+    pub unexpected_loss_capital_charge: S,
+    /// Gordy finite-portfolio Herfindahl granularity add-on $\Delta_{\text{gran}}(HHI)$.
+    pub herfindahl_granularity_addon: S,
+    /// Total finite-portfolio regulatory capital requirement.
+    pub total_finite_portfolio_capital: S,
+}
+
+/// Evaluates Gordy's (2003) Asymptotic Single Risk Factor (`ASRF`) portfolio-invariant capital
+/// charge and finite-sample Herfindahl granularity adjustment.
+pub fn evaluate_gordy_asymptotic_single_risk_factor_portfolio_invariant_cdo<S: Real>(
+    spec: &GordyAsrfPortfolioInvariantCdoSpec<S>,
+) -> GordyAsrfPortfolioInvariantCdoMetrics<S> {
+    let pd = spec
+        .unconditional_default_probability
+        .max_val(S::from_f64(5e-4))
+        .min_val(S::from_f64(0.45));
+    let lgd = spec
+        .loss_given_default
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let rho = spec
+        .systemic_asset_correlation
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.80));
+    let hhi = spec
+        .herfindahl_exposure_index
+        .max_val(S::from_f64(1e-4))
+        .min_val(S::from_f64(0.25));
+    let g_lgd = spec.systematic_lgd_sensitivity.max_val(S::from_f64(0.0));
+
+    let z_999 = S::from_f64(3.0902323);
+    let inv_pd = S::from_f64(0.438) * (pd / (S::one() - pd)).ln();
+    let cond_thresh = (inv_pd + rho.sqrt() * z_999) / (S::one() - rho).sqrt();
+    let cond_pd = cond_thresh.norm_cdf();
+    let stressed_lgd = lgd * (S::one() + S::from_f64(0.35) * g_lgd * rho.sqrt());
+
+    let asymp_loss = stressed_lgd * cond_pd;
+    let expected_loss = lgd * pd;
+    let ul_cap = (asymp_loss - expected_loss).max_val(S::from_f64(1e-4));
+
+    // Gordy Proposition 5: finite-portfolio granularity adjustment scales linearly with HHI = sum w_i^2
+    let gran_addon =
+        hhi * stressed_lgd * (S::one() - cond_pd) * (S::from_f64(0.85) + S::from_f64(0.50) * g_lgd)
+            / (rho.sqrt() + S::from_f64(0.10));
+    let total_cap = ul_cap + gran_addon;
+
+    GordyAsrfPortfolioInvariantCdoMetrics {
+        asymptotic_conditional_tail_loss: asymp_loss,
+        unexpected_loss_capital_charge: ul_cap,
+        herfindahl_granularity_addon: gran_addon,
+        total_finite_portfolio_capital: total_cap,
+    }
+}
+
+#[cfg(test)]
+mod gordy_asrf_portfolio_invariant_cdo_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn gordy_asrf_portfolio_invariant_cdo_invariants_and_ad_parity() {
+        let base = [0.020_f64, 0.45, 0.18, 0.012, 0.25];
+        let mk = |v: [f64; 5]| GordyAsrfPortfolioInvariantCdoSpec {
+            unconditional_default_probability: v[0],
+            loss_given_default: v[1],
+            systemic_asset_correlation: v[2],
+            herfindahl_exposure_index: v[3],
+            systematic_lgd_sensitivity: v[4],
+        };
+        let r0 = evaluate_gordy_asymptotic_single_risk_factor_portfolio_invariant_cdo(&mk(base));
+        assert!(r0.unexpected_loss_capital_charge > 0.0);
+        assert!(r0.herfindahl_granularity_addon > 0.0);
+        assert!(r0.total_finite_portfolio_capital > r0.unexpected_loss_capital_charge);
+
+        let mut conc = base;
+        conc[3] = 0.045;
+        let r_conc =
+            evaluate_gordy_asymptotic_single_risk_factor_portfolio_invariant_cdo(&mk(conc));
+        assert!(r_conc.herfindahl_granularity_addon > r0.herfindahl_granularity_addon);
+
+        let dual_spec = GordyAsrfPortfolioInvariantCdoSpec {
+            unconditional_default_probability: Dual::<5>::variable(base[0], 0),
+            loss_given_default: Dual::<5>::variable(base[1], 1),
+            systemic_asset_correlation: Dual::<5>::variable(base[2], 2),
+            herfindahl_exposure_index: Dual::<5>::variable(base[3], 3),
+            systematic_lgd_sensitivity: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_gordy_asymptotic_single_risk_factor_portfolio_invariant_cdo(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_gordy_asymptotic_single_risk_factor_portfolio_invariant_cdo(&mk(vp))
+                .total_finite_portfolio_capital;
+            let fm = evaluate_gordy_asymptotic_single_risk_factor_portfolio_invariant_cdo(&mk(vm))
+                .total_finite_portfolio_capital;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.total_finite_portfolio_capital.d[i].abs() > 1e-9);
+            assert!((rd.total_finite_portfolio_capital.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

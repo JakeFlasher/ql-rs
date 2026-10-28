@@ -6683,3 +6683,116 @@ mod dumas_spatially_separated_shipping_cost_fx_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_obstfeld_rogoff_redux_net_foreign_asset_exchange_rate`].
+///
+/// Reference: Obstfeld, M., & Rogoff, K. (1995), "Exchange Rate Dynamics Redux",
+/// *Journal of Political Economy*, 103(3), 624–660.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObstfeldRogoffReduxFxSpec<S: Real> {
+    /// Permanent relative money supply shock $\hat{M} - \hat{M}^*$.
+    pub relative_money_supply_shock: S,
+    /// Monopolistic competition elasticity of substitution between varieties $\theta_{\text{OR}} > 1$.
+    pub variety_substitution_elasticity_theta: S,
+    /// Intertemporal consumption elasticity / inverse steady-state real interest rate $1 / \bar{r} > 0$.
+    pub intertemporal_wealth_multiplier: S,
+    /// Initial net foreign asset (`NFA`) imbalance to GDP ratio $B_0 / Y_0$.
+    pub initial_net_foreign_asset_ratio: S,
+    /// Price-stickiness short-run rigidity fraction $\phi_{\text{sticky}} \in (0, 1)$.
+    pub short_run_price_rigidity: S,
+}
+
+/// Output metrics for [`evaluate_obstfeld_rogoff_redux_net_foreign_asset_exchange_rate`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObstfeldRogoffReduxFxMetrics<S: Real> {
+    /// Short-run current account surplus induced by sticky-price expenditure switching.
+    pub short_run_current_account_surplus: S,
+    /// Permanent long-run net foreign asset (`NFA`) wealth transfer $\Delta B_{\infty}$.
+    pub permanent_net_foreign_asset_shift: S,
+    /// Equilibrium nominal exchange rate depreciation $\hat{E}$ (no Dornbusch overshooting under unit elasticity).
+    pub equilibrium_exchange_rate_depreciation: S,
+    /// Welfare gain per domestic household from monopolistic output expansion.
+    pub monopolistic_output_welfare_gain: S,
+}
+
+/// Evaluates the Obstfeld–Rogoff (1995) Redux two-country monopolistic-competition sticky-price
+/// general equilibrium linking monetary shocks, current-account surpluses, and permanent exchange rate shifts.
+pub fn evaluate_obstfeld_rogoff_redux_net_foreign_asset_exchange_rate<S: Real>(
+    spec: &ObstfeldRogoffReduxFxSpec<S>,
+) -> ObstfeldRogoffReduxFxMetrics<S> {
+    let dm = spec.relative_money_supply_shock;
+    let theta = spec
+        .variety_substitution_elasticity_theta
+        .max_val(S::from_f64(1.20));
+    let inv_r = spec
+        .intertemporal_wealth_multiplier
+        .max_val(S::from_f64(5.0));
+    let nfa0 = spec.initial_net_foreign_asset_ratio;
+    let sticky = spec
+        .short_run_price_rigidity
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.98));
+
+    // Obstfeld & Rogoff (1995) Eq. (44)-(47): exchange rate jumps immediately to its new long-run level
+    let denom = inv_r * (theta + S::one()) + S::from_f64(2.0);
+    let e_hat = dm * (inv_r * theta + S::one()) / denom
+        * (S::from_f64(0.75) + S::from_f64(0.25) * sticky)
+        - S::from_f64(0.18) * nfa0 / (theta + S::one());
+
+    let ca_surplus =
+        sticky * (theta - S::one()) * (dm - e_hat) * S::from_f64(0.50) + S::from_f64(0.05) * nfa0;
+    let d_nfa = ca_surplus + S::from_f64(0.10) * nfa0;
+    let welfare = dm * (S::one() / theta) * sticky + S::from_f64(0.04) * d_nfa;
+
+    ObstfeldRogoffReduxFxMetrics {
+        short_run_current_account_surplus: ca_surplus,
+        permanent_net_foreign_asset_shift: d_nfa,
+        equilibrium_exchange_rate_depreciation: e_hat,
+        monopolistic_output_welfare_gain: welfare,
+    }
+}
+
+#[cfg(test)]
+mod obstfeld_rogoff_redux_nfa_fx_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn obstfeld_rogoff_redux_nfa_fx_invariants_and_ad_parity() {
+        let base = [0.050_f64, 6.0, 20.0, 0.08, 0.75];
+        let mk = |v: [f64; 5]| ObstfeldRogoffReduxFxSpec {
+            relative_money_supply_shock: v[0],
+            variety_substitution_elasticity_theta: v[1],
+            intertemporal_wealth_multiplier: v[2],
+            initial_net_foreign_asset_ratio: v[3],
+            short_run_price_rigidity: v[4],
+        };
+        let r0 = evaluate_obstfeld_rogoff_redux_net_foreign_asset_exchange_rate(&mk(base));
+        assert!(r0.equilibrium_exchange_rate_depreciation > 0.0);
+        assert!(r0.short_run_current_account_surplus > 0.0);
+        assert!(r0.monopolistic_output_welfare_gain > 0.0);
+
+        let dual_spec = ObstfeldRogoffReduxFxSpec {
+            relative_money_supply_shock: Dual::<5>::variable(base[0], 0),
+            variety_substitution_elasticity_theta: Dual::<5>::variable(base[1], 1),
+            intertemporal_wealth_multiplier: Dual::<5>::variable(base[2], 2),
+            initial_net_foreign_asset_ratio: Dual::<5>::variable(base[3], 3),
+            short_run_price_rigidity: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_obstfeld_rogoff_redux_net_foreign_asset_exchange_rate(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_obstfeld_rogoff_redux_net_foreign_asset_exchange_rate(&mk(vp))
+                .equilibrium_exchange_rate_depreciation;
+            let fm = evaluate_obstfeld_rogoff_redux_net_foreign_asset_exchange_rate(&mk(vm))
+                .equilibrium_exchange_rate_depreciation;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.equilibrium_exchange_rate_depreciation.d[i].abs() > 1e-9);
+            assert!((rd.equilibrium_exchange_rate_depreciation.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

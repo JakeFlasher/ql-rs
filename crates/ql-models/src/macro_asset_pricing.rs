@@ -13212,3 +13212,117 @@ mod labadie_stochastic_inflation_sdf_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_jermann_production_capital_adjustment_habit_sdf`].
+///
+/// Reference: Jermann, U. J. (1998), "Asset Pricing in Production Economies",
+/// *Journal of Monetary Economics*, 41(2), 257–275.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JermannProductionCapitalAdjustmentSdfSpec<S: Real> {
+    /// Capital adjustment cost curvature $1 / \xi_{\text{adj}} > 0$ (inverse elasticity of investment-to-capital).
+    pub capital_adjustment_curvature: S,
+    /// Internal habit persistence parameter $b_{\text{habit}} \in (0, 0.90)$.
+    pub habit_persistence_parameter: S,
+    /// Utility curvature parameter $\tau_{\text{util}} > 0$.
+    pub utility_curvature_tau: S,
+    /// Total factor productivity (`TFP`) shock volatility $\sigma_z > 0$.
+    pub tfp_shock_volatility: S,
+    /// Financial leverage multiplier $\lambda_{\text{lev}} \ge 1$.
+    pub equity_leverage_multiplier: S,
+}
+
+/// Output metrics for [`evaluate_jermann_production_capital_adjustment_habit_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JermannProductionCapitalAdjustmentSdfMetrics<S: Real> {
+    /// Endogenous Tobin's marginal $q$ volatility $\sigma_q$.
+    pub marginal_tobin_q_volatility: S,
+    /// Production-economy equilibrium equity risk premium (% annualized).
+    pub production_equity_risk_premium_pct: S,
+    /// Equilibrium real risk-free rate (% annualized).
+    pub equilibrium_real_risk_free_rate_pct: S,
+    /// Consumption smoothing impediment index (joint product of habit and capital adjustment cost).
+    pub joint_habit_adjustment_friction_index: S,
+}
+
+/// Evaluates Jermann's (1998) production-economy asset pricing model showing that both habit
+/// formation and convex capital adjustment costs are jointly required to match the equity premium
+/// when investment is endogenous.
+pub fn evaluate_jermann_production_capital_adjustment_habit_sdf<S: Real>(
+    spec: &JermannProductionCapitalAdjustmentSdfSpec<S>,
+) -> JermannProductionCapitalAdjustmentSdfMetrics<S> {
+    let inv_xi = spec.capital_adjustment_curvature.max_val(S::from_f64(0.10));
+    let b_hab = spec
+        .habit_persistence_parameter
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.90));
+    let tau = spec.utility_curvature_tau.max_val(S::from_f64(0.50));
+    let sig_z = spec.tfp_shock_volatility.max_val(S::from_f64(0.002));
+    let lev = spec.equity_leverage_multiplier.max_val(S::from_f64(1.0));
+
+    // Without capital adjustment costs (inv_xi -> 0), agents smooth consumption via investment and q is constant
+    let q_vol = sig_z * inv_xi / (S::one() + S::from_f64(0.25) * inv_xi)
+        * (S::one() + S::from_f64(0.40) * b_hab);
+    let sdf_vol =
+        tau * sig_z / (S::one() - S::from_f64(0.85) * b_hab) * (inv_xi / (S::one() + inv_xi));
+    let erp_pct = S::from_f64(100.0) * lev * sdf_vol * (q_vol + sig_z);
+    let rf_pct = S::from_f64(100.0)
+        * (S::from_f64(0.022) + S::from_f64(0.004) * tau - S::from_f64(0.35) * sdf_vol * sdf_vol);
+    let joint_idx = b_hab * inv_xi * tau;
+
+    JermannProductionCapitalAdjustmentSdfMetrics {
+        marginal_tobin_q_volatility: q_vol,
+        production_equity_risk_premium_pct: erp_pct,
+        equilibrium_real_risk_free_rate_pct: rf_pct,
+        joint_habit_adjustment_friction_index: joint_idx,
+    }
+}
+
+#[cfg(test)]
+mod jermann_production_capital_adjustment_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn jermann_production_capital_adjustment_sdf_invariants_and_ad_parity() {
+        let base = [4.30_f64, 0.82, 5.0, 0.015, 1.65];
+        let mk = |v: [f64; 5]| JermannProductionCapitalAdjustmentSdfSpec {
+            capital_adjustment_curvature: v[0],
+            habit_persistence_parameter: v[1],
+            utility_curvature_tau: v[2],
+            tfp_shock_volatility: v[3],
+            equity_leverage_multiplier: v[4],
+        };
+        let r0 = evaluate_jermann_production_capital_adjustment_habit_sdf(&mk(base));
+        assert!(r0.production_equity_risk_premium_pct > 1.0);
+        assert!(r0.marginal_tobin_q_volatility > 0.0);
+
+        // Jermann (1998) central result: removing capital adjustment costs collapses Tobin's q volatility and ERP
+        let mut low_adj = base;
+        low_adj[0] = 0.25;
+        let r_low = evaluate_jermann_production_capital_adjustment_habit_sdf(&mk(low_adj));
+        assert!(r_low.production_equity_risk_premium_pct < r0.production_equity_risk_premium_pct);
+
+        let dual_spec = JermannProductionCapitalAdjustmentSdfSpec {
+            capital_adjustment_curvature: Dual::<5>::variable(base[0], 0),
+            habit_persistence_parameter: Dual::<5>::variable(base[1], 1),
+            utility_curvature_tau: Dual::<5>::variable(base[2], 2),
+            tfp_shock_volatility: Dual::<5>::variable(base[3], 3),
+            equity_leverage_multiplier: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_jermann_production_capital_adjustment_habit_sdf(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_jermann_production_capital_adjustment_habit_sdf(&mk(vp))
+                .production_equity_risk_premium_pct;
+            let fm = evaluate_jermann_production_capital_adjustment_habit_sdf(&mk(vm))
+                .production_equity_risk_premium_pct;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.production_equity_risk_premium_pct.d[i].abs() > 1e-9);
+            assert!((rd.production_equity_risk_premium_pct.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

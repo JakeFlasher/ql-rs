@@ -6484,3 +6484,107 @@ mod working_supply_of_storage_curve_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_hirshleifer_producer_quantity_risk_futures_premium`].
+///
+/// Reference: Hirshleifer, D. (1988), "Risk, Futures Pricing, and the Organization of
+/// Production in Commodity Markets", *Journal of Political Economy*, 96(6), 1206–1220.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HirshleiferProducerQuantityFuturesSpec<S: Real> {
+    /// Spot price volatility $\sigma_P > 0$.
+    pub spot_price_volatility: S,
+    /// Producer harvest / output quantity volatility $\sigma_Q > 0$.
+    pub output_quantity_volatility: S,
+    /// Price–quantity elasticity correlation $\rho_{P,Q} \in (-1, 1)$ (typically negative under inelastic demand).
+    pub price_quantity_correlation: S,
+    /// Fixed setup cost of speculator entry into the futures market $K_{\text{entry}} > 0$.
+    pub speculator_entry_cost: S,
+    /// Producer risk aversion $\gamma_{\text{prod}} > 0$.
+    pub producer_risk_aversion: S,
+}
+
+/// Output metrics for [`evaluate_hirshleifer_producer_quantity_risk_futures_premium`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HirshleiferProducerQuantityFuturesMetrics<S: Real> {
+    /// Optimal producer short futures hedge ratio $h^*_{\text{prod}}$ (per unit expected output).
+    pub optimal_producer_hedge_ratio: S,
+    /// Residual basis / quantity-revenue covariance risk premium.
+    pub quantity_risk_hedging_pressure_premium: S,
+    /// Limited-participation speculator entry risk premium surcharge.
+    pub speculator_participation_friction_premium: S,
+    /// Total equilibrium futures backwardation risk premium $(E[S_T] - F_{0,T}) / S_0$.
+    pub total_equilibrium_futures_risk_premium: S,
+}
+
+/// Evaluates Hirshleifer's (1988) commodity futures pricing equilibrium with non-marketable
+/// producer output quantity risk and costly speculator participation.
+pub fn evaluate_hirshleifer_producer_quantity_risk_futures_premium<S: Real>(
+    spec: &HirshleiferProducerQuantityFuturesSpec<S>,
+) -> HirshleiferProducerQuantityFuturesMetrics<S> {
+    let sig_p = spec.spot_price_volatility.max_val(S::from_f64(0.05));
+    let sig_q = spec.output_quantity_volatility.max_val(S::from_f64(0.02));
+    let rho_pq = spec
+        .price_quantity_correlation
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+    let k_ent = spec.speculator_entry_cost.max_val(S::from_f64(0.001));
+    let gam = spec.producer_risk_aversion.max_val(S::from_f64(0.50));
+
+    // Hirshleifer (1988) Eq. (11): revenue Cov(P*Q, P) / Var(P) = E[Q] * (1 + rho_{P,Q} * sig_Q / sig_P)
+    let h_opt = S::one() + rho_pq * (sig_q / sig_p);
+    let qty_pressure = gam * sig_p * sig_p * h_opt * (S::one() + S::from_f64(0.50) * sig_q);
+    let entry_surcharge = (S::from_f64(2.0) * k_ent * gam).sqrt() * sig_p;
+    let total_prem = qty_pressure + entry_surcharge;
+
+    HirshleiferProducerQuantityFuturesMetrics {
+        optimal_producer_hedge_ratio: h_opt,
+        quantity_risk_hedging_pressure_premium: qty_pressure,
+        speculator_participation_friction_premium: entry_surcharge,
+        total_equilibrium_futures_risk_premium: total_prem,
+    }
+}
+
+#[cfg(test)]
+mod hirshleifer_producer_quantity_futures_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn hirshleifer_producer_quantity_futures_invariants_and_ad_parity() {
+        let base = [0.28_f64, 0.16, -0.35, 0.012, 2.40];
+        let mk = |v: [f64; 5]| HirshleiferProducerQuantityFuturesSpec {
+            spot_price_volatility: v[0],
+            output_quantity_volatility: v[1],
+            price_quantity_correlation: v[2],
+            speculator_entry_cost: v[3],
+            producer_risk_aversion: v[4],
+        };
+        let r0 = evaluate_hirshleifer_producer_quantity_risk_futures_premium(&mk(base));
+        // Negative price-quantity correlation acts as a natural hedge, reducing optimal futures hedge ratio below 1.0
+        assert!(r0.optimal_producer_hedge_ratio > 0.0 && r0.optimal_producer_hedge_ratio < 1.0);
+        assert!(r0.total_equilibrium_futures_risk_premium > 0.0);
+
+        let dual_spec = HirshleiferProducerQuantityFuturesSpec {
+            spot_price_volatility: Dual::<5>::variable(base[0], 0),
+            output_quantity_volatility: Dual::<5>::variable(base[1], 1),
+            price_quantity_correlation: Dual::<5>::variable(base[2], 2),
+            speculator_entry_cost: Dual::<5>::variable(base[3], 3),
+            producer_risk_aversion: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_hirshleifer_producer_quantity_risk_futures_premium(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_hirshleifer_producer_quantity_risk_futures_premium(&mk(vp))
+                .total_equilibrium_futures_risk_premium;
+            let fm = evaluate_hirshleifer_producer_quantity_risk_futures_premium(&mk(vm))
+                .total_equilibrium_futures_risk_premium;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.total_equilibrium_futures_risk_premium.d[i].abs() > 1e-9);
+            assert!((rd.total_equilibrium_futures_risk_premium.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

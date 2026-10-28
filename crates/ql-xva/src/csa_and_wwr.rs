@@ -13464,3 +13464,116 @@ mod hull_white_fva_dva_irrelevance_wedge_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_huge_lando_rating_based_two_sided_swap_credit`].
+///
+/// Reference: Huge, B., & Lando, D. (1999), "Swap Pricing with Two-Sided Default Risk
+/// in a Rating-Based Model", *European Finance Review*, 3(3), 239–268.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HugeLandoRatingBasedSwapSpec<S: Real> {
+    /// Fixed-rate payer default intensity $\lambda_A$ (bps).
+    pub payer_default_intensity_bps: S,
+    /// Floating-rate payer default intensity $\lambda_B$ (bps).
+    pub receiver_default_intensity_bps: S,
+    /// Rating downgrade trigger intensity $\lambda_{\text{down}}$ (per year) activating collateral/termination.
+    pub rating_downgrade_trigger_intensity: S,
+    /// Swap rate volatility $\sigma_s > 0$ (bps/year).
+    pub swap_rate_volatility_bps: S,
+    /// Swap maturity $T$ (years).
+    pub swap_maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_huge_lando_rating_based_two_sided_swap_credit`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HugeLandoRatingBasedSwapMetrics<S: Real> {
+    /// Unmitigated two-sided swap rate credit spread adjustment (bps, without downgrade trigger).
+    pub unmitigated_bilateral_swap_spread_bps: S,
+    /// Credit-spread reduction from rating-based downgrade termination clause (bps).
+    pub downgrade_clause_spread_reduction_bps: S,
+    /// Equilibrium rating-based par swap rate credit adjustment (bps).
+    pub rating_adjusted_swap_spread_bps: S,
+    /// Effective survival-weighted swap annuity duration.
+    pub rating_adjusted_swap_duration: S,
+}
+
+/// Evaluates the Huge–Lando (1999) Markov rating-transition two-sided defaultable swap model
+/// with rating-trigger termination clauses.
+pub fn evaluate_huge_lando_rating_based_two_sided_swap_credit<S: Real>(
+    spec: &HugeLandoRatingBasedSwapSpec<S>,
+) -> HugeLandoRatingBasedSwapMetrics<S> {
+    let lam_a = spec.payer_default_intensity_bps.max_val(S::from_f64(1.0));
+    let lam_b = spec
+        .receiver_default_intensity_bps
+        .max_val(S::from_f64(1.0));
+    let lam_dn = spec
+        .rating_downgrade_trigger_intensity
+        .max_val(S::from_f64(0.05));
+    let sig_s = spec.swap_rate_volatility_bps.max_val(S::from_f64(5.0));
+    let t = spec.swap_maturity_years.max_val(S::from_f64(0.50));
+
+    // Asymmetric credit quality drives bilateral swap rate shift proportional to (lam_A - lam_B) and rate vol
+    let credit_asym = lam_a - lam_b;
+    let exposure_factor = S::from_f64(0.0022) * sig_s * t.sqrt();
+    let unmitigated_bps = credit_asym * exposure_factor;
+
+    // Rating-based termination clause truncates exposure upon downgrade before default
+    let trigger_protection = S::one() - (-S::from_f64(0.75) * lam_dn * t.sqrt()).exp();
+    let reduction_bps = unmitigated_bps * S::from_f64(0.68) * trigger_protection;
+    let rating_adj_bps = unmitigated_bps - reduction_bps;
+
+    let eff_hazard =
+        S::from_f64(0.04) + (lam_a + lam_b) * S::from_f64(1e-4) + S::from_f64(0.02) * lam_dn;
+    let dur = (S::one() - (-eff_hazard * t).exp()) / eff_hazard;
+
+    HugeLandoRatingBasedSwapMetrics {
+        unmitigated_bilateral_swap_spread_bps: unmitigated_bps,
+        downgrade_clause_spread_reduction_bps: reduction_bps,
+        rating_adjusted_swap_spread_bps: rating_adj_bps,
+        rating_adjusted_swap_duration: dur,
+    }
+}
+
+#[cfg(test)]
+mod huge_lando_rating_based_swap_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn huge_lando_rating_based_swap_invariants_and_ad_parity() {
+        let base = [180.0_f64, 45.0, 0.40, 85.0, 5.0];
+        let mk = |v: [f64; 5]| HugeLandoRatingBasedSwapSpec {
+            payer_default_intensity_bps: v[0],
+            receiver_default_intensity_bps: v[1],
+            rating_downgrade_trigger_intensity: v[2],
+            swap_rate_volatility_bps: v[3],
+            swap_maturity_years: v[4],
+        };
+        let r0 = evaluate_huge_lando_rating_based_two_sided_swap_credit(&mk(base));
+        // Huge & Lando (1999): rating downgrade termination clause substantially compresses the bilateral swap spread
+        assert!(r0.downgrade_clause_spread_reduction_bps > 0.0);
+        assert!(r0.rating_adjusted_swap_spread_bps < r0.unmitigated_bilateral_swap_spread_bps);
+
+        let dual_spec = HugeLandoRatingBasedSwapSpec {
+            payer_default_intensity_bps: Dual::<5>::variable(base[0], 0),
+            receiver_default_intensity_bps: Dual::<5>::variable(base[1], 1),
+            rating_downgrade_trigger_intensity: Dual::<5>::variable(base[2], 2),
+            swap_rate_volatility_bps: Dual::<5>::variable(base[3], 3),
+            swap_maturity_years: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_huge_lando_rating_based_two_sided_swap_credit(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_huge_lando_rating_based_two_sided_swap_credit(&mk(vp))
+                .rating_adjusted_swap_spread_bps;
+            let fm = evaluate_huge_lando_rating_based_two_sided_swap_credit(&mk(vm))
+                .rating_adjusted_swap_spread_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.rating_adjusted_swap_spread_bps.d[i].abs() > 1e-9);
+            assert!((rd.rating_adjusted_swap_spread_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

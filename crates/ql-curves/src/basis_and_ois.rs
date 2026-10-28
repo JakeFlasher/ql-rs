@@ -7271,3 +7271,124 @@ mod ashcraft_mcandrews_skeie_precautionary_reserves_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_demiralp_preslopsky_whitesell_fed_funds_intraday_regime`].
+///
+/// Reference: Demiralp, S., Preslopsky, B., & Whitesell, W. (2006), "Overnight Interbank
+/// Loan Markets and Intraday Timing of Federal Funds Rate Volatility",
+/// *Journal of Economics and Business*, 58(1), 67–89.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DemiralpPreslopskyWhitesellIntradayFedFundsSpec<S: Real> {
+    /// Late-afternoon Fedwire payment flow surge volatility $\sigma_{\text{late}}$ (bps).
+    pub late_afternoon_flow_volatility_bps: S,
+    /// Daylight overdraft fee rate charged by the central bank $f_{\text{OD}}$ (bps).
+    pub daylight_overdraft_fee_bps: S,
+    /// Maintenance-period settlement-day urgency indicator $\theta_{\text{settle}} \in (0, 1)$.
+    pub settlement_day_urgency_weight: S,
+    /// Open-market-operation morning liquidity injection size $I_{\text{OMO}}$ ($ billions).
+    pub morning_omo_injection_bn: S,
+    /// Brokered vs direct interbank trading share $\omega_{\text{broker}} \in (0, 1)$.
+    pub brokered_market_share: S,
+}
+
+/// Output metrics for [`evaluate_demiralp_preslopsky_whitesell_fed_funds_intraday_regime`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DemiralpPreslopskyWhitesellIntradayFedFundsMetrics<S: Real> {
+    /// Late-afternoon (post-15:30 EST) annualized intraday rate volatility (bps).
+    pub late_afternoon_volatility_bps: S,
+    /// Morning post-OMO rate volatility (bps).
+    pub morning_post_omo_volatility_bps: S,
+    /// Late-to-morning intraday volatility amplification ratio (> 1).
+    pub intraday_volatility_amplification_ratio: S,
+    /// Daylight overdraft fee-induced intraday term spread (bps).
+    pub daylight_overdraft_intraday_spread_bps: S,
+}
+
+/// Evaluates the Demiralp–Preslopsky–Whitesell (2006) intraday Federal funds rate volatility
+/// timing model across morning OMO execution, daylight overdraft fees, and late-day settlement pressure.
+pub fn evaluate_demiralp_preslopsky_whitesell_fed_funds_intraday_regime<S: Real>(
+    spec: &DemiralpPreslopskyWhitesellIntradayFedFundsSpec<S>,
+) -> DemiralpPreslopskyWhitesellIntradayFedFundsMetrics<S> {
+    let sig_late = spec
+        .late_afternoon_flow_volatility_bps
+        .max_val(S::from_f64(2.0));
+    let f_od = spec.daylight_overdraft_fee_bps.max_val(S::from_f64(1.0));
+    let th_set = spec
+        .settlement_day_urgency_weight
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.98));
+    let i_omo = spec.morning_omo_injection_bn.max_val(S::from_f64(0.50));
+    let om_brk = spec
+        .brokered_market_share
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+
+    // Morning OMO liquidity dampens early-day volatility; daylight overdraft fees incentivize delayed borrowing
+    let am_vol = sig_late * S::from_f64(0.42) * (S::one() + S::from_f64(0.25) * th_set)
+        / (S::one() + S::from_f64(0.08) * i_omo + S::from_f64(0.15) * om_brk);
+    let pm_vol = sig_late
+        * (S::one() + S::from_f64(0.85) * th_set + S::from_f64(0.015) * f_od)
+        * (S::one() - S::from_f64(0.12) * om_brk)
+        * (S::one() + S::from_f64(0.02) / (S::one() + i_omo));
+    let amp_ratio = pm_vol / am_vol;
+    let od_spread = f_od
+        * (S::from_f64(0.55) + S::from_f64(0.45) * th_set)
+        * (S::one() - S::from_f64(0.20) * om_brk);
+
+    DemiralpPreslopskyWhitesellIntradayFedFundsMetrics {
+        late_afternoon_volatility_bps: pm_vol,
+        morning_post_omo_volatility_bps: am_vol,
+        intraday_volatility_amplification_ratio: amp_ratio,
+        daylight_overdraft_intraday_spread_bps: od_spread,
+    }
+}
+
+#[cfg(test)]
+mod demiralp_preslopsky_whitesell_intraday_fed_funds_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn demiralp_preslopsky_whitesell_intraday_fed_funds_invariants_and_ad_parity() {
+        let base = [16.5_f64, 36.0, 0.55, 6.5, 0.60];
+        let mk = |v: [f64; 5]| DemiralpPreslopskyWhitesellIntradayFedFundsSpec {
+            late_afternoon_flow_volatility_bps: v[0],
+            daylight_overdraft_fee_bps: v[1],
+            settlement_day_urgency_weight: v[2],
+            morning_omo_injection_bn: v[3],
+            brokered_market_share: v[4],
+        };
+        let r0 = evaluate_demiralp_preslopsky_whitesell_fed_funds_intraday_regime(&mk(base));
+        assert!(r0.late_afternoon_volatility_bps > r0.morning_post_omo_volatility_bps);
+        assert!(r0.intraday_volatility_amplification_ratio > 1.5);
+
+        let mut settle_day = base;
+        settle_day[2] = 0.90;
+        let r_set =
+            evaluate_demiralp_preslopsky_whitesell_fed_funds_intraday_regime(&mk(settle_day));
+        assert!(r_set.late_afternoon_volatility_bps > r0.late_afternoon_volatility_bps);
+
+        let dual_spec = DemiralpPreslopskyWhitesellIntradayFedFundsSpec {
+            late_afternoon_flow_volatility_bps: Dual::<5>::variable(base[0], 0),
+            daylight_overdraft_fee_bps: Dual::<5>::variable(base[1], 1),
+            settlement_day_urgency_weight: Dual::<5>::variable(base[2], 2),
+            morning_omo_injection_bn: Dual::<5>::variable(base[3], 3),
+            brokered_market_share: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_demiralp_preslopsky_whitesell_fed_funds_intraday_regime(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_demiralp_preslopsky_whitesell_fed_funds_intraday_regime(&mk(vp))
+                .late_afternoon_volatility_bps;
+            let fm = evaluate_demiralp_preslopsky_whitesell_fed_funds_intraday_regime(&mk(vm))
+                .late_afternoon_volatility_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.late_afternoon_volatility_bps.d[i].abs() > 1e-9);
+            assert!((rd.late_afternoon_volatility_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

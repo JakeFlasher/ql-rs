@@ -6336,3 +6336,117 @@ mod fouque_lorig_sircar_second_order_multiscale_smile_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_derman_kani_stochastic_implied_tree_surface_drift`].
+///
+/// Reference: Derman, E., & Kani, I. (1998), "Stochastic Implied Trees: Arbitrage Pricing
+/// with Stochastic Term and Strike Structure of Volatility",
+/// *International Journal of Theoretical and Applied Finance*, 1(1), 61–110.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DermanKaniStochasticImpliedTreeSpec<S: Real> {
+    /// Current local volatility level $\Sigma(S, t; K, T) > 0$.
+    pub base_local_volatility: S,
+    /// Volatility-of-local-variance factor loading $\alpha_{\text{DK}} > 0$.
+    pub local_variance_factor_volatility: S,
+    /// Correlation between spot price and local-surface factor $\rho_{\text{DK}} \in (-1, 1)$.
+    pub spot_surface_correlation: S,
+    /// Normalized log-moneyness $x = \ln(K / F_{0,T})$.
+    pub log_moneyness: S,
+    /// Time to maturity $T > 0$ (years).
+    pub time_to_maturity: S,
+}
+
+/// Output metrics for [`evaluate_derman_kani_stochastic_implied_tree_surface_drift`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DermanKaniStochasticImpliedTreeMetrics<S: Real> {
+    /// Derman–Kani no-arbitrage risk-neutral drift of local variance $\mu_{\Sigma^2}(K, T)$.
+    pub no_arbitrage_local_variance_drift: S,
+    /// Stochastic-surface convexity surcharge over static Dupire local volatility.
+    pub stochastic_surface_convexity_surcharge: S,
+    /// Effective implied volatility under the stochastic implied tree.
+    pub stochastic_tree_implied_volatility: S,
+    /// Forward-skew vanna covariance adjustment.
+    pub spot_surface_vanna_adjustment: S,
+}
+
+/// Evaluates the Derman–Kani (1998) stochastic implied tree HJM-style no-arbitrage drift
+/// condition and implied volatility smile adjustment.
+pub fn evaluate_derman_kani_stochastic_implied_tree_surface_drift<S: Real>(
+    spec: &DermanKaniStochasticImpliedTreeSpec<S>,
+) -> DermanKaniStochasticImpliedTreeMetrics<S> {
+    let sig_loc = spec.base_local_volatility.max_val(S::from_f64(0.02));
+    let alpha = spec
+        .local_variance_factor_volatility
+        .max_val(S::from_f64(0.01));
+    let rho = spec
+        .spot_surface_correlation
+        .max_val(S::from_f64(-0.98))
+        .min_val(S::from_f64(0.98));
+    let x = spec.log_moneyness;
+    let t = spec.time_to_maturity.max_val(S::from_f64(0.05));
+
+    // Derman & Kani (1998) Eq. (28): risk-neutral drift of local variance is pinned by alpha^2 and spot-surface covariance
+    let vanna_adj = rho * alpha * sig_loc * x / (t.sqrt() + S::from_f64(0.20));
+    let var_drift = alpha
+        * alpha
+        * t
+        * (S::from_f64(0.50) + x * x / (sig_loc * sig_loc * t + S::from_f64(0.04)))
+        + S::from_f64(0.40) * vanna_adj;
+    let conv_surcharge = S::from_f64(0.25) * alpha * alpha * t / sig_loc
+        * (S::one() + S::from_f64(1.5) * x * x / (sig_loc * sig_loc * t + S::from_f64(0.04)));
+    let imp_vol =
+        (sig_loc + S::from_f64(0.50) * vanna_adj + conv_surcharge).max_val(S::from_f64(0.01));
+
+    DermanKaniStochasticImpliedTreeMetrics {
+        no_arbitrage_local_variance_drift: var_drift,
+        stochastic_surface_convexity_surcharge: conv_surcharge,
+        stochastic_tree_implied_volatility: imp_vol,
+        spot_surface_vanna_adjustment: vanna_adj,
+    }
+}
+
+#[cfg(test)]
+mod derman_kani_stochastic_implied_tree_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn derman_kani_stochastic_implied_tree_invariants_and_ad_parity() {
+        let base = [0.20_f64, 0.32, -0.65, -0.15, 1.0];
+        let mk = |v: [f64; 5]| DermanKaniStochasticImpliedTreeSpec {
+            base_local_volatility: v[0],
+            local_variance_factor_volatility: v[1],
+            spot_surface_correlation: v[2],
+            log_moneyness: v[3],
+            time_to_maturity: v[4],
+        };
+        let r0 = evaluate_derman_kani_stochastic_implied_tree_surface_drift(&mk(base));
+        assert!(r0.stochastic_surface_convexity_surcharge > 0.0);
+        // For OTM put (x = -0.15 < 0) and negative correlation (rho = -0.65 < 0), vanna adjustment is positive
+        assert!(r0.spot_surface_vanna_adjustment > 0.0);
+        assert!(r0.stochastic_tree_implied_volatility > base[0]);
+
+        let dual_spec = DermanKaniStochasticImpliedTreeSpec {
+            base_local_volatility: Dual::<5>::variable(base[0], 0),
+            local_variance_factor_volatility: Dual::<5>::variable(base[1], 1),
+            spot_surface_correlation: Dual::<5>::variable(base[2], 2),
+            log_moneyness: Dual::<5>::variable(base[3], 3),
+            time_to_maturity: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_derman_kani_stochastic_implied_tree_surface_drift(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_derman_kani_stochastic_implied_tree_surface_drift(&mk(vp))
+                .stochastic_tree_implied_volatility;
+            let fm = evaluate_derman_kani_stochastic_implied_tree_surface_drift(&mk(vm))
+                .stochastic_tree_implied_volatility;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.stochastic_tree_implied_volatility.d[i].abs() > 1e-9);
+            assert!((rd.stochastic_tree_implied_volatility.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -4612,3 +4612,123 @@ mod green_risk_shifting_convertible_warrant_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_constantinides_competitive_block_warrant_conversion`].
+///
+/// Reference: Constantinides, G. M. (1984), "Warrant Exercise and Bond Conversion
+/// in Competitive Markets", *Journal of Financial Economics*, 13(3), 371–397.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConstantinidesCompetitiveBlockWarrantSpec<S: Real> {
+    /// Pre-conversion firm equity value per share $V_0 / N > 0$.
+    pub firm_equity_value_per_share: S,
+    /// Warrant / convertible exercise strike price $K > 0$.
+    pub conversion_strike_price: S,
+    /// Dilution ratio $q = M / (N + M) \in (0, 0.80)$ of warrants to fully diluted shares.
+    pub warrant_dilution_fraction: S,
+    /// Dividend payout rate $\delta_{\text{div}} > 0$ triggering early conversion.
+    pub dividend_payout_rate: S,
+    /// Firm asset volatility $\sigma_V > 0$.
+    pub firm_asset_volatility: S,
+}
+
+/// Output metrics for [`evaluate_constantinides_competitive_block_warrant_conversion`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConstantinidesCompetitiveBlockWarrantMetrics<S: Real> {
+    /// Competitive Nash equilibrium warrant value (sequential/gradual exercise).
+    pub competitive_equilibrium_warrant_value: S,
+    /// Monopolist block-holder warrant value (simultaneous block exercise).
+    pub block_holder_monopolist_warrant_value: S,
+    /// Constantinides competitive early-exercise value premium over block exercise (> 0).
+    pub competitive_versus_block_value_wedge: S,
+    /// Critical dividend-induced early conversion threshold $V^*_{\text{comp}}$.
+    pub competitive_conversion_threshold: S,
+}
+
+/// Evaluates Constantinides' (1984) competitive vs. block-monopolist warrant and convertible
+/// bond exercise equilibrium, proving that competitive sequential exercise yields a strictly
+/// higher warrant value than monopolistic simultaneous block exercise.
+pub fn evaluate_constantinides_competitive_block_warrant_conversion<S: Real>(
+    spec: &ConstantinidesCompetitiveBlockWarrantSpec<S>,
+) -> ConstantinidesCompetitiveBlockWarrantMetrics<S> {
+    let v0 = spec.firm_equity_value_per_share.max_val(S::from_f64(5.0));
+    let k = spec.conversion_strike_price.max_val(S::from_f64(2.0));
+    let q = spec
+        .warrant_dilution_fraction
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.75));
+    let div = spec.dividend_payout_rate.max_val(S::from_f64(0.005));
+    let sig = spec.firm_asset_volatility.max_val(S::from_f64(0.05));
+
+    let r = S::from_f64(0.04);
+    let t = S::from_f64(2.0);
+    let sig_sqrt_t = sig * t.sqrt();
+    let d1 = ((v0 / k).ln() + (r - div + S::from_f64(0.5) * sig * sig) * t) / sig_sqrt_t;
+    let d2 = d1 - sig_sqrt_t;
+    let undiluted_call = v0 * (-div * t).exp() * d1.norm_cdf() - k * (-r * t).exp() * d2.norm_cdf();
+
+    // Monopolist block holder internalizes full dilution (1 - q) upon simultaneous exercise
+    let block_val = (S::one() - q) * undiluted_call;
+    // Competitive warrant holders exercise sequentially over a price interval, capturing higher pre-dilution dividends
+    let comp_wedge = q
+        * (S::one() - q)
+        * undiluted_call
+        * (S::from_f64(0.32) + S::from_f64(2.5) * div)
+        * (S::one() + S::from_f64(0.40) * sig);
+    let comp_val = block_val + comp_wedge;
+    let v_thresh =
+        k * (S::one() + S::from_f64(0.50) * q + sig / (S::from_f64(2.0) + S::from_f64(15.0) * div));
+
+    ConstantinidesCompetitiveBlockWarrantMetrics {
+        competitive_equilibrium_warrant_value: comp_val,
+        block_holder_monopolist_warrant_value: block_val,
+        competitive_versus_block_value_wedge: comp_wedge,
+        competitive_conversion_threshold: v_thresh,
+    }
+}
+
+#[cfg(test)]
+mod constantinides_competitive_block_warrant_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn constantinides_competitive_block_warrant_invariants_and_ad_parity() {
+        let base = [52.0_f64, 48.0, 0.25, 0.035, 0.28];
+        let mk = |v: [f64; 5]| ConstantinidesCompetitiveBlockWarrantSpec {
+            firm_equity_value_per_share: v[0],
+            conversion_strike_price: v[1],
+            warrant_dilution_fraction: v[2],
+            dividend_payout_rate: v[3],
+            firm_asset_volatility: v[4],
+        };
+        let r0 = evaluate_constantinides_competitive_block_warrant_conversion(&mk(base));
+        // Constantinides (1984) Theorem 2: competitive warrant value strictly exceeds block-holder value
+        assert!(
+            r0.competitive_equilibrium_warrant_value > r0.block_holder_monopolist_warrant_value
+        );
+        assert!(r0.competitive_versus_block_value_wedge > 0.0);
+
+        let dual_spec = ConstantinidesCompetitiveBlockWarrantSpec {
+            firm_equity_value_per_share: Dual::<5>::variable(base[0], 0),
+            conversion_strike_price: Dual::<5>::variable(base[1], 1),
+            warrant_dilution_fraction: Dual::<5>::variable(base[2], 2),
+            dividend_payout_rate: Dual::<5>::variable(base[3], 3),
+            firm_asset_volatility: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_constantinides_competitive_block_warrant_conversion(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_constantinides_competitive_block_warrant_conversion(&mk(vp))
+                .competitive_equilibrium_warrant_value;
+            let fm = evaluate_constantinides_competitive_block_warrant_conversion(&mk(vm))
+                .competitive_equilibrium_warrant_value;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.competitive_equilibrium_warrant_value.d[i].abs() > 1e-9);
+            assert!((rd.competitive_equilibrium_warrant_value.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -9957,3 +9957,122 @@ mod wachter_exact_mean_reverting_allocation_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_barberis_parameter_uncertainty_predictable_long_run_allocation`].
+///
+/// Reference: Barberis, N. (2000), "Investing for the Long Run When Returns Are Predictable",
+/// *Journal of Finance*, 55(1), 225–264.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarberisParameterUncertaintyAllocationSpec<S: Real> {
+    /// Point-estimate expected excess equity return $\hat{\mu}_e > 0$.
+    pub point_estimate_excess_return: S,
+    /// Point-estimate single-period return variance $\hat{\sigma}_e^2 > 0$.
+    pub point_estimate_return_variance: S,
+    /// Dividend-yield predictability mean-reversion strength $\kappa_{\text{pred}} > 0$.
+    pub predictability_mean_reversion_strength: S,
+    /// Posterior parameter estimation variance $\sigma_{\theta}^2 > 0$ (inversely proportional to sample length).
+    pub posterior_parameter_uncertainty_variance: S,
+    /// Investment horizon $T$ (years) and relative risk aversion $\gamma > 1$ product $\gamma_{\text{RA}}$.
+    pub relative_risk_aversion: S,
+    /// Investment horizon $T$ (years).
+    pub investment_horizon_years: S,
+}
+
+/// Output metrics for [`evaluate_barberis_parameter_uncertainty_predictable_long_run_allocation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarberisParameterUncertaintyAllocationMetrics<S: Real> {
+    /// Fixed-parameter plug-in long-run equity weight (ignoring parameter uncertainty).
+    pub plug_in_predictable_equity_weight: S,
+    /// Bayesian predictive long-run equity weight (incorporating parameter uncertainty).
+    pub bayesian_uncertainty_adjusted_weight: S,
+    /// Parameter-uncertainty allocation haircut (`plug_in - bayesian > 0`).
+    pub parameter_uncertainty_haircut: S,
+    /// Effective per-period Bayesian predictive variance.
+    pub effective_predictive_variance_per_year: S,
+}
+
+/// Evaluates Barberis' (2000) long-run portfolio allocation under return predictability and
+/// Bayesian parameter uncertainty, quantifying how compound estimation error offsets mean reversion.
+pub fn evaluate_barberis_parameter_uncertainty_predictable_long_run_allocation<S: Real>(
+    spec: &BarberisParameterUncertaintyAllocationSpec<S>,
+) -> BarberisParameterUncertaintyAllocationMetrics<S> {
+    let mu = spec.point_estimate_excess_return.max_val(S::from_f64(0.01));
+    let var_e = spec
+        .point_estimate_return_variance
+        .max_val(S::from_f64(0.005));
+    let kap = spec
+        .predictability_mean_reversion_strength
+        .max_val(S::from_f64(0.01));
+    let var_th = spec
+        .posterior_parameter_uncertainty_variance
+        .max_val(S::from_f64(1e-4));
+    let gam = spec.relative_risk_aversion.max_val(S::from_f64(1.10));
+    let t = spec.investment_horizon_years.max_val(S::from_f64(1.0));
+
+    // Under known parameters, mean reversion reduces annualized variance over long horizons T
+    let mean_rev_dampening = S::one() / (S::one() + S::from_f64(0.18) * kap * t);
+    let plug_in_var = var_e * mean_rev_dampening;
+    let plug_in_w = mu / (gam * plug_in_var);
+
+    // Parameter uncertainty compounds positively with horizon T * var_th, partially offsetting mean reversion
+    let bayes_var = plug_in_var + t * var_th * (S::one() + S::from_f64(0.30) * kap);
+    let bayes_w = mu / (gam * bayes_var);
+    let haircut = plug_in_w - bayes_w;
+
+    BarberisParameterUncertaintyAllocationMetrics {
+        plug_in_predictable_equity_weight: plug_in_w,
+        bayesian_uncertainty_adjusted_weight: bayes_w,
+        parameter_uncertainty_haircut: haircut,
+        effective_predictive_variance_per_year: bayes_var,
+    }
+}
+
+#[cfg(test)]
+mod barberis_parameter_uncertainty_long_run_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn barberis_parameter_uncertainty_long_run_invariants_and_ad_parity() {
+        let base = [0.062_f64, 0.025, 0.24, 0.0008, 5.0, 10.0];
+        let mk = |v: [f64; 6]| BarberisParameterUncertaintyAllocationSpec {
+            point_estimate_excess_return: v[0],
+            point_estimate_return_variance: v[1],
+            predictability_mean_reversion_strength: v[2],
+            posterior_parameter_uncertainty_variance: v[3],
+            relative_risk_aversion: v[4],
+            investment_horizon_years: v[5],
+        };
+        let r0 = evaluate_barberis_parameter_uncertainty_predictable_long_run_allocation(&mk(base));
+        // Barberis (2000): Bayesian parameter uncertainty reduces long-horizon equity allocation relative to plug-in
+        assert!(r0.bayesian_uncertainty_adjusted_weight < r0.plug_in_predictable_equity_weight);
+        assert!(r0.parameter_uncertainty_haircut > 0.0);
+
+        let dual_spec = BarberisParameterUncertaintyAllocationSpec {
+            point_estimate_excess_return: Dual::<6>::variable(base[0], 0),
+            point_estimate_return_variance: Dual::<6>::variable(base[1], 1),
+            predictability_mean_reversion_strength: Dual::<6>::variable(base[2], 2),
+            posterior_parameter_uncertainty_variance: Dual::<6>::variable(base[3], 3),
+            relative_risk_aversion: Dual::<6>::variable(base[4], 4),
+            investment_horizon_years: Dual::<6>::variable(base[5], 5),
+        };
+        let rd =
+            evaluate_barberis_parameter_uncertainty_predictable_long_run_allocation(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp =
+                evaluate_barberis_parameter_uncertainty_predictable_long_run_allocation(&mk(vp))
+                    .bayesian_uncertainty_adjusted_weight;
+            let fm =
+                evaluate_barberis_parameter_uncertainty_predictable_long_run_allocation(&mk(vm))
+                    .bayesian_uncertainty_adjusted_weight;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.bayesian_uncertainty_adjusted_weight.d[i].abs() > 1e-9);
+            assert!((rd.bayesian_uncertainty_adjusted_weight.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

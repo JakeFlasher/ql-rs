@@ -11218,3 +11218,114 @@ mod jones_kaul_lipson_trade_frequency_vol_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_holthausen_leftwich_mayers_block_speed_permanent_temporary`].
+///
+/// Reference: Holthausen, R. W., Leftwich, R. W., & Mayers, D. (1990), "Large-Block
+/// Transactions, the Speed of Response, and Temporary and Permanent Stock-Price Effects",
+/// *Journal of Financial Economics*, 26(1), 71–95.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HolthausenLeftwichMayersBlockSpeedSpec<S: Real> {
+    /// Block volume as a percentage of normal daily volume $V_{\text{block}} / ADV > 0$.
+    pub block_to_adv_ratio: S,
+    /// Post-block number of elapsed trades $k_{\text{trades}} \ge 1$ for price recovery measurement.
+    pub post_block_elapsed_trades: S,
+    /// Specialist inventory recovery speed $\lambda_{\text{rec}} > 0$ (per trade).
+    pub specialist_recovery_speed: S,
+    /// Seller-initiated vs buyer-initiated asymmetry weight $\omega_{\text{sell}} \in (0, 1)$.
+    pub seller_initiated_asymmetry_weight: S,
+    /// Adverse-selection signal-to-noise ratio $\theta_{\text{info}} > 0$.
+    pub information_signal_ratio: S,
+}
+
+/// Output metrics for [`evaluate_holthausen_leftwich_mayers_block_speed_permanent_temporary`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HolthausenLeftwichMayersBlockSpeedMetrics<S: Real> {
+    /// Initial total block trade tick impact at trade print ($k = 0$, bps).
+    pub initial_block_print_impact_bps: S,
+    /// Permanent equilibrium information price impact (bps).
+    pub permanent_information_effect_bps: S,
+    /// Remaining unrecovered temporary liquidity effect after $k_{\text{trades}}$ trades (bps).
+    pub residual_temporary_effect_at_k_bps: S,
+    /// Cumulative price impact remaining after $k_{\text{trades}}$ trades (bps).
+    pub total_remaining_impact_at_k_bps: S,
+}
+
+/// Evaluates the Holthausen–Leftwich–Mayers (1990) large-block transaction model showing that
+/// temporary liquidity effects dissipate within the first few subsequent trades while permanent
+/// effects persist.
+pub fn evaluate_holthausen_leftwich_mayers_block_speed_permanent_temporary<S: Real>(
+    spec: &HolthausenLeftwichMayersBlockSpeedSpec<S>,
+) -> HolthausenLeftwichMayersBlockSpeedMetrics<S> {
+    let q_adv = spec.block_to_adv_ratio.max_val(S::from_f64(0.02));
+    let k_tr = spec.post_block_elapsed_trades.max_val(S::from_f64(0.50));
+    let lam_r = spec.specialist_recovery_speed.max_val(S::from_f64(0.10));
+    let om_sell = spec
+        .seller_initiated_asymmetry_weight
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let th_inf = spec.information_signal_ratio.max_val(S::from_f64(0.05));
+
+    let sqrt_q = q_adv.sqrt();
+    // Buyer-initiated blocks have larger permanent effect; seller-initiated blocks have larger temporary rebate
+    let perm_bps =
+        S::from_f64(42.0) * sqrt_q * th_inf * (S::one() + S::from_f64(0.45) * (S::one() - om_sell));
+    let temp_0_bps = S::from_f64(36.0) * sqrt_q * (S::from_f64(0.50) + om_sell)
+        / (S::one() + S::from_f64(0.25) * th_inf);
+    let init_bps = perm_bps + temp_0_bps;
+
+    // HLM (1990) finding: temporary price effect rebounds rapidly within 1-3 trades after the block
+    let residual_temp_bps = temp_0_bps * (-lam_r * k_tr).exp();
+    let remaining_bps = perm_bps + residual_temp_bps;
+
+    HolthausenLeftwichMayersBlockSpeedMetrics {
+        initial_block_print_impact_bps: init_bps,
+        permanent_information_effect_bps: perm_bps,
+        residual_temporary_effect_at_k_bps: residual_temp_bps,
+        total_remaining_impact_at_k_bps: remaining_bps,
+    }
+}
+
+#[cfg(test)]
+mod holthausen_leftwich_mayers_block_speed_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn holthausen_leftwich_mayers_block_speed_invariants_and_ad_parity() {
+        let base = [0.25_f64, 3.0, 0.85, 0.60, 0.70];
+        let mk = |v: [f64; 5]| HolthausenLeftwichMayersBlockSpeedSpec {
+            block_to_adv_ratio: v[0],
+            post_block_elapsed_trades: v[1],
+            specialist_recovery_speed: v[2],
+            seller_initiated_asymmetry_weight: v[3],
+            information_signal_ratio: v[4],
+        };
+        let r0 = evaluate_holthausen_leftwich_mayers_block_speed_permanent_temporary(&mk(base));
+        assert!(r0.initial_block_print_impact_bps > r0.total_remaining_impact_at_k_bps);
+        assert!(r0.total_remaining_impact_at_k_bps > r0.permanent_information_effect_bps);
+
+        let dual_spec = HolthausenLeftwichMayersBlockSpeedSpec {
+            block_to_adv_ratio: Dual::<5>::variable(base[0], 0),
+            post_block_elapsed_trades: Dual::<5>::variable(base[1], 1),
+            specialist_recovery_speed: Dual::<5>::variable(base[2], 2),
+            seller_initiated_asymmetry_weight: Dual::<5>::variable(base[3], 3),
+            information_signal_ratio: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_holthausen_leftwich_mayers_block_speed_permanent_temporary(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_holthausen_leftwich_mayers_block_speed_permanent_temporary(&mk(vp))
+                .total_remaining_impact_at_k_bps;
+            let fm = evaluate_holthausen_leftwich_mayers_block_speed_permanent_temporary(&mk(vm))
+                .total_remaining_impact_at_k_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.total_remaining_impact_at_k_bps.d[i].abs() > 1e-9);
+            assert!((rd.total_remaining_impact_at_k_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

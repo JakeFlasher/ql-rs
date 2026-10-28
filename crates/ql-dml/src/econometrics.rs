@@ -12831,3 +12831,109 @@ mod zhang_multiscale_realized_volatility_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_curci_corsi_discrete_sine_transform_realized_volatility`].
+///
+/// Reference: Curci, G., & Corsi, F. (2012), "Discrete Sine Transform for Multi-Scales
+/// Realized Volatility Measures", *Quantitative Finance*, 12(2), 263–279.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CurciCorsiDiscreteSineRealizedVolSpec<S: Real> {
+    /// Low-frequency orthogonal sine-mode energy $E_{\text{low}} > 0$ (signal-dominated).
+    pub low_frequency_sine_energy: S,
+    /// High-frequency orthogonal sine-mode energy $E_{\text{high}} > 0$ (noise-dominated).
+    pub high_frequency_sine_energy: S,
+    /// Number of retained discrete sine modes $K_{\text{modes}} \ge 10$.
+    pub retained_sine_mode_count: S,
+    /// Total high-frequency observation count $N_{\text{obs}} \ge 200$.
+    pub total_observation_count: S,
+    /// Optimal spectral shrinkage weight $\lambda_{\text{DST}} \in (0, 1)$.
+    pub spectral_shrinkage_weight: S,
+}
+
+/// Output metrics for [`evaluate_curci_corsi_discrete_sine_transform_realized_volatility`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CurciCorsiDiscreteSineRealizedVolMetrics<S: Real> {
+    /// Discrete Sine Transform (`DST`) multi-scale integrated variance estimate.
+    pub dst_integrated_variance_estimate: S,
+    /// Orthogonal high-frequency spectral noise variance estimate $\hat{\eta}_{\text{DST}}^2$.
+    pub spectral_noise_variance_estimate: S,
+    /// Positive-definite spectral shrinkage efficiency gain (> 1).
+    pub spectral_orthogonality_efficiency_gain: S,
+    /// Root-mean-squared estimation error of the `DST` estimator.
+    pub dst_asymptotic_rmse: S,
+}
+
+/// Evaluates the Curci–Corsi (2012) Discrete Sine Transform (`DST`) exact diagonalization of
+/// multi-scale realized volatility under market microstructure noise.
+pub fn evaluate_curci_corsi_discrete_sine_transform_realized_volatility<S: Real>(
+    spec: &CurciCorsiDiscreteSineRealizedVolSpec<S>,
+) -> CurciCorsiDiscreteSineRealizedVolMetrics<S> {
+    let e_low = spec.low_frequency_sine_energy.max_val(S::from_f64(1e-4));
+    let e_high = spec.high_frequency_sine_energy.max_val(S::from_f64(1e-5));
+    let k_m = spec.retained_sine_mode_count.max_val(S::from_f64(8.0));
+    let n_obs = spec.total_observation_count.max_val(S::from_f64(100.0));
+    let lam = spec
+        .spectral_shrinkage_weight
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+
+    // High-frequency sine eigenvalues scale as 2 * (1 - cos(pi * k / N)) * eta^2
+    let noise_var = e_high / (S::from_f64(2.0) * n_obs);
+    let noise_debias = lam * e_high * (k_m / n_obs);
+    let iv_dst = (e_low - noise_debias).max_val(S::from_f64(1e-5));
+
+    let eff_gain = S::one() + lam * (n_obs / k_m).sqrt() * S::from_f64(0.18) * (e_high / e_low);
+    let rmse = iv_dst * (S::from_f64(2.0) / k_m).sqrt()
+        + noise_var * (k_m / n_obs).sqrt() * (S::one() - S::from_f64(0.40) * lam);
+
+    CurciCorsiDiscreteSineRealizedVolMetrics {
+        dst_integrated_variance_estimate: iv_dst,
+        spectral_noise_variance_estimate: noise_var,
+        spectral_orthogonality_efficiency_gain: eff_gain,
+        dst_asymptotic_rmse: rmse,
+    }
+}
+
+#[cfg(test)]
+mod curci_corsi_discrete_sine_rv_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn curci_corsi_discrete_sine_rv_invariants_and_ad_parity() {
+        let base = [0.038_f64, 0.024, 45.0, 1800.0, 0.68];
+        let mk = |v: [f64; 5]| CurciCorsiDiscreteSineRealizedVolSpec {
+            low_frequency_sine_energy: v[0],
+            high_frequency_sine_energy: v[1],
+            retained_sine_mode_count: v[2],
+            total_observation_count: v[3],
+            spectral_shrinkage_weight: v[4],
+        };
+        let r0 = evaluate_curci_corsi_discrete_sine_transform_realized_volatility(&mk(base));
+        assert!(r0.dst_integrated_variance_estimate > 0.0);
+        assert!(r0.spectral_orthogonality_efficiency_gain > 1.0);
+
+        let dual_spec = CurciCorsiDiscreteSineRealizedVolSpec {
+            low_frequency_sine_energy: Dual::<5>::variable(base[0], 0),
+            high_frequency_sine_energy: Dual::<5>::variable(base[1], 1),
+            retained_sine_mode_count: Dual::<5>::variable(base[2], 2),
+            total_observation_count: Dual::<5>::variable(base[3], 3),
+            spectral_shrinkage_weight: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_curci_corsi_discrete_sine_transform_realized_volatility(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_curci_corsi_discrete_sine_transform_realized_volatility(&mk(vp))
+                .dst_integrated_variance_estimate;
+            let fm = evaluate_curci_corsi_discrete_sine_transform_realized_volatility(&mk(vm))
+                .dst_integrated_variance_estimate;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.dst_integrated_variance_estimate.d[i].abs() > 1e-9);
+            assert!((rd.dst_integrated_variance_estimate.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}
