@@ -241,6 +241,26 @@ caller can silently lose a Greek.
 return `Option<Self>` for dynamic callers, while the allocation-free legacy
 constructors remain unchanged.
 
+### F-16 — Full verification and clean-tree modes were contradictory (medium, fixed)
+
+The `--full` verification mode intentionally regenerates benchmark reports,
+while `--clean` requires no worktree changes. The documentation previously
+showed `--full --clean`, which could never succeed reliably.
+
+**Safe action taken:** the verifier now rejects that combination with an
+actionable message and documents `--clean` as a separate non-mutating gate.
+
+### F-17 — Generated-report writes were not crash-safe (medium, fixed)
+
+The benchmark generator and synchronization script wrote tracked Markdown files
+directly. An interrupted process could leave a partial report or, on systems
+with restrictive temporary-file permissions, replace a public document with a
+mode that was not readable by collaborators.
+
+**Safe action taken:** both writers now use same-directory atomic replacement;
+the Python path preserves the existing file mode. Benchmark report parsing also
+rejects non-contiguous suite IDs and non-finite timing/parity values.
+
 ## Changes made in this review
 
 These changes are intentionally non-numerical:
