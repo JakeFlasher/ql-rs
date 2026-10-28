@@ -3,7 +3,10 @@ name = "ql-fixed-income"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Parametric curves, callable and convertible bonds"
+keywords = ["finance", "fixed-income"]
+categories = ["finance"]
 [dependencies]
 ql-ad.workspace = true
 ql-math.workspace = true

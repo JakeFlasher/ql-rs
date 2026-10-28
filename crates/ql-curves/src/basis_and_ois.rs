@@ -7061,7 +7061,7 @@ pub struct BartoliniBertolaPratiFedFundsMetrics<S> {
     pub intraday_rate_volatility_bps: S,
     /// Settlement-day volatility spike ratio $\sigma_r(T) / \sigma_r(t)$.
     pub settlement_day_volatility_spike_ratio: S,
-    /// Martingale deviation spread $r_t - \mathbb{E}_t[r_T]$ from transaction and penalty costs (bps).
+    /// Martingale deviation spread $r_t - \mathbb{E}_t\[r_T\]$ from transaction and penalty costs (bps).
     pub martingale_deviation_spread_bps: S,
     /// Expected end-of-period reserve deficiency penalty rate (bps).
     pub expected_settlement_rate_bps: S,

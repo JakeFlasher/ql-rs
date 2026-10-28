@@ -1,0 +1,300 @@
+# Engineering Adversarial Review
+
+**Review revision:** 2026-10-28  
+**Repository:** `JakeFlasher/ql-rs` (`4398547`, Suite 150)  
+**Review boundary:** software engineering, framework behavior, verification, maintainability, readability, reproducibility, and performance measurement. Numerical formulas and model implementations were treated as out of scope and were not changed.
+
+## Executive verdict
+
+The workspace is buildable and numerically broad, but it is not yet a low-risk
+library release. The strongest engineering risks are reproducibility of the
+ignored local path dependencies, panic-bearing public convenience APIs, a
+collision-prone portfolio cache contract, and generated monoliths that make
+review and ownership difficult. The benchmark and terminal command paths also
+had silent argument handling and an ignored `--scale` option; those two defects
+are now fixed without changing a pricing formula.
+
+The project’s stated preference for verification over a large test suite is
+reasonable for a performance-oriented numerical engine. The useful minimum is
+not “many tests”: it is a small number of deterministic checks that cover
+registry completeness, finite outputs, domain invariants, AD/FD parity,
+dependency reproducibility, and release-toolchain behavior. The existing tree
+currently contains approximately **304,791 source lines, 1,606 unit tests, and
+483 integration tests**; this review therefore treats test volume as a
+maintainability cost and does not add broad generated test families.
+
+## Evidence collected
+
+| Check | Result | Interpretation |
+|---|---|---|
+| `cargo metadata --locked --format-version 1 --no-deps` | pass | Lockfile and manifests resolve in the current checkout. |
+| `cargo check --workspace --all-targets` | pass | Default targets compile. |
+| `cargo clippy --workspace --all-targets -- -D warnings` | pass after changes | The default warning gate is clean. |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | failed before review; pass after changes | The `ql-ad/enzyme` cfg requested the unused nightly `autodiff` feature. The cfg was removed; the compatibility feature remains explicitly documented as a no-op. |
+| `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps` | failed before review; pass after changes | Hidden the internal benchmark harness from generated API pages (avoiding filesystem-long function names) and escaped mathematical square brackets in rustdoc comments. |
+| `cargo test --workspace --release --no-fail-fast` | pass after changes | All workspace unit, integration, benchmark-parity, and doc-test targets pass. |
+| `cargo deny --workspace check all` | pass with `deny.toml` | Licenses and sources are checked; the transitive unmaintained `paste` advisory is recorded with a reason. |
+| `cargo tree -d` | two `syn` versions | `volsurf`/its macro stack prevents immediate unification; this is a tracked dependency cost, not a numerical change. |
+| `cargo fmt --all -- --check` | pass before review | Formatting remains a release gate. |
+| ignored path dependency audit | **action required** | `repos/implied-vol` and `repos/volsurf` are ignored by `.gitignore`; a clean clone cannot build without an out-of-band restore. |
+| CI/config inventory | **gap** | No tracked `.github/workflows`, `deny.toml`, or verification runner existed before this review. |
+
+The source census and command outputs above are intentionally reproducible;
+they are not claims that numerical algorithms are correct in every market
+regime.
+
+## Findings
+
+### F-01 — Clean-clone reproducibility is incomplete (critical)
+
+`Cargo.toml` declares `implied-vol = { path = "repos/implied-vol" }` and
+`volsurf = { path = "repos/volsurf" }`, while `.gitignore` ignores the entire
+`repos/` tree. `Cargo.lock` records these as path packages, not registry
+artifacts. A fresh clone containing only tracked files therefore cannot run
+`cargo metadata` or compile. This is the most serious framework gap because a
+green local build is not transferable to CI, reviewers, or a release archive.
+
+**Safe action taken:** `scripts/restore_local_dependencies.sh` restores both
+repositories at their recorded commits, and `scripts/verify_workspace.py` now
+fails early with an actionable message when either local dependency is absent.
+The gap is not silently papered over by changing the dependency implementation.
+
+**Required decision outside this review:** track the dependencies as pinned
+submodules/vendor snapshots, publish immutable registry versions, or provide a
+documented restore script with commit IDs and checksums. Do not replace them
+with floating crates.io versions merely to make CI green.
+
+### F-02 — Hash-based portfolio invalidation is a correctness boundary (high)
+
+`ql-portfolio::PortfolioDag` uses a 64-bit FNV-style hash over selected market
+and trade fields. A collision can reuse a stale valuation. The hash also omits
+`MarketSnapshot::inflation_quotes`; a future inflation-sensitive trade could
+change without invalidating the cache. `canonical_f64_bits` intentionally maps
+all NaNs to one value, which is sensible for a key but cannot substitute for
+input validation. This conflicts with a “zero-hashing” design preference if
+that phrase means “no hash-based decisions.”
+
+**No algorithm change was made.** The existing hash/cache behavior must be
+replaced or strengthened in a separate, explicitly approved design change
+(for example, exact dependency fingerprints plus a collision check). Until
+then, the cache is an optimization and must not be the sole source of truth in
+an audit-critical valuation path.
+
+### F-03 — Public convenience APIs can panic on caller/data errors (high)
+
+The production surface contains panic-bearing wrappers around fallible work:
+`build_curve_system`, `PortfolioDag::evaluate_portfolio`, many allocation and
+execution convenience functions, and the scripting VM’s `expect` calls for
+stack/variable/path invariants. The fallible portfolio and curve functions
+exist, but the safe path is not consistently the default. `BytecodeProgram`
+also exposes public fields and has no validation phase; a manually constructed
+malformed program can reach VM panics.
+
+**Review policy:** do not remove the fast infallible wrappers in this pass,
+because that is an API/behavior change. Future API work should make
+`try_*`/validated bytecode the primary integration path, document `Errors` and
+`Panics` sections in rustdoc, and reserve `expect` for proven internal
+invariants.
+
+### F-04 — Silent fallback can conceal calibration failure (high)
+
+`MarketSnapshot::to_market_context` attempts calibration and silently falls
+back to exponential discount curves on failure. This keeps a dashboard alive,
+but it can turn invalid quotes into apparently valid downstream results. The
+fallback is acceptable for a demo-only display, not as a production valuation
+contract.
+
+**Required separation:** expose an explicit “best effort for UI” method and a
+strict method returning the calibration error. This is intentionally deferred
+because changing the current method’s semantics would alter behavior.
+
+### F-05 — Generated monoliths are the dominant maintainability risk (high)
+
+The largest tracked files are `ql-benches/src/suites.rs` (29,323 lines),
+`ql-terminal/src/lib.rs` (27,946), `ql-xva/src/csa_and_wwr.rs` (14,124),
+`ql-models/src/macro_asset_pricing.rs` (13,920), and
+`ql-dml/src/econometrics.rs` (13,483). The benchmark and terminal registries
+also require manual parallel edits. This increases merge conflicts, makes
+review diffs effectively unreadable, and lets stale counts/comments survive.
+
+**Safe action taken:** CLI/verification behavior was changed without moving
+model code. Splitting by suite/domain is the highest-value future refactor,
+but must be mechanical (one file at a time, no formula edits) with a generated
+registry check before and after.
+
+### F-06 — Benchmark registration and timing are manually coupled (medium)
+
+`SUITE_NAMES`, the `run_all_benchmarks` vector, generated reports, and tests
+must all agree. Existing tests primarily assert the length and selected IDs;
+they do not prove that every name is in the same order as its implementation.
+`run_comparison` also reports timing and parity in one row, which encourages
+consumers to treat host-dependent speedups as correctness evidence.
+
+**Safe action taken:** the benchmark binary now uses `SUITE_COUNT` rather than
+another literal, `validate_suite_registry` compares the ordered ID list with
+`SUITE_NAMES`, and `--scale` is parsed and forwarded. Parity assertions remain
+independent from timing gates.
+
+### F-07 — CLI errors were silently ignored (medium, fixed)
+
+`ql-terminal` previously ignored unknown arguments and malformed `--frames`
+values. `scripts/sync_benchmarks.py` accepted `--scale` syntactically but did
+not use it, while `ql-benches` had a hard-coded scale of five. These behaviors
+make automation report success while running a different workload.
+
+**Safe action taken:** both binaries now reject unknown/malformed options with
+exit status 2, expose `--help`, and keep the prior defaults. The sync script
+validates `--scale`, invokes Cargo with `--locked`, and forwards the chosen
+scale.
+
+### F-08 — Feature and toolchain policy was implicit (medium, partly fixed)
+
+The workspace requires nightly `portable_simd`, but `rust-toolchain.toml` uses
+the floating `nightly` channel. The `enzyme` feature requested an unstable
+`autodiff` language feature without using it, so `--all-features -D warnings`
+failed. Floating nightly is a reproducibility risk and an accidental toolchain
+update can alter code generation or diagnostics.
+
+**Safe action taken:** the dead cfg was removed and the feature is marked as a
+reserved no-op. Pinning a dated nightly should be done once the project chooses
+its supported compiler image; it is not guessed here because the current local
+installation only exposes the moving alias.
+
+### F-09 — Supply-chain policy was absent (medium, fixed)
+
+Before this review there was no tracked `deny.toml`. `cargo-deny` found the
+unmaintained transitive `paste` crate and could not infer the MIT license from
+the ignored `implied-vol` path package. The new policy allows the project’s
+permissive licenses, clarifies the local MIT license by file hash, denies
+unknown registries/git sources, and records the single transitive advisory
+exception with a re-check condition. `workspace = true` dependency inheritance
+is explicitly allowed because cargo-deny 0.19 currently reports it as a
+wildcard; the locked root manifest remains the version/source authority.
+
+### F-10 — Documentation drift weakens verification (medium)
+
+The release tree had Suite 150/Tab 148, while several permanent knowledge
+documents still claimed 149/147 and the historical README described earlier
+benchmark counts. Counts are executable release metadata and should not be
+hand-maintained in multiple places.
+
+**Safe action taken:** this review updates current-scope counts and links the
+verification runner. Historical changelog entries remain historical. The
+benchmark report remains generated by `sync_benchmarks.py`.
+
+### F-11 — Error taxonomy is inconsistent (medium)
+
+Across crates, fallible APIs use `String`, `&'static str`, crate-local error
+enums, and `Result` values with different semantics. This prevents callers
+from matching operational failures reliably and makes terminal/portfolio
+integration convert errors to text early.
+
+**Deferred:** introducing a shared error hierarchy would touch public APIs and
+could alter allocation/performance. Prefer crate-local typed errors at solver
+boundaries, with `thiserror` conversion only at orchestration edges.
+
+### F-12 — Test volume is high but the signal is uneven (medium)
+
+The source tree contains about 1,606 unit tests and integration targets add
+about 483 more. Many generated tests repeat the same AD-vs-FD shape and large
+benchmark integration tests rerun broad suites. This raises compile and review
+cost without proving coverage of malformed bytecode, cache invalidation,
+missing path dependencies, or CLI parsing.
+
+**Policy:** do not add another generated test family. Prefer a compact set of
+high-signal contract checks and verification scripts. Removing or consolidating
+existing tests requires measuring release-gate coverage first; it is not done
+blindly in this review.
+
+### F-13 — Documentation generation was not a release gate (medium, fixed)
+
+The first full `cargo doc --workspace --no-deps` run emitted broken intra-doc
+links for mathematical interval notation and failed on filesystem-long HTML
+paths generated from the deliberately descriptive benchmark function names.
+The compiler and test gates did not catch either issue.
+
+**Safe action taken:** `ql-benches` is an internal delivery harness and is now
+hidden from generated public API pages; the mathematical comments escape their
+literal square brackets. A full workspace rustdoc build now completes with zero
+warnings. This changes no public pricing implementation.
+
+### F-14 — Declared dual license had no root texts (medium, fixed)
+
+The manifests declared `MIT OR Apache-2.0`, but the tracked repository root
+had no `LICENSE-MIT` or `LICENSE-APACHE` text. That is a distribution and
+maintainer usability defect even though dependency license checks passed.
+
+**Safe action taken:** canonical MIT and Apache-2.0 texts are now tracked at
+the root; no source or dependency behavior changed.
+
+## Changes made in this review
+
+These changes are intentionally non-numerical:
+
+1. Added `deny.toml` with license, source, duplicate-version, and advisory
+   policy.
+2. Added inherited repository metadata to all workspace packages.
+3. Removed the unused `enzyme -> feature(autodiff)` cfg and documented the
+   compatibility feature as a no-op.
+4. Added strict argument parsing/help/error handling to `ql-benches` and
+   `ql-terminal`.
+5. Made benchmark scale propagation real and locked the Cargo invocation in
+   `scripts/sync_benchmarks.py`.
+6. Added `scripts/verify_workspace.py` with fast and full verification modes,
+   early path-dependency checks, and an optional clean-tree gate.
+7. Added pinned local-dependency restoration and root license texts.
+8. Added the ordered benchmark registry check, corrected stale benchmark
+   comments/current release metadata, and made rustdoc a warning-free gate.
+
+No pricing formula, calibration iteration, AD rule, random-number stream,
+cache key, or model output was changed.
+
+## Minimal high-signal operating gate
+
+Fast local feedback:
+
+```text
+python3 scripts/verify_workspace.py
+```
+
+Release evidence (the benchmark sync intentionally updates generated reports):
+
+```text
+python3 scripts/verify_workspace.py --full
+python3 scripts/verify_workspace.py --full --clean
+```
+
+The full gate should be run in an environment where `repos/implied-vol` and
+`repos/volsurf` have been restored from known commits. `cargo-deny` is optional
+for the fast script but required for supply-chain sign-off.
+
+## Research basis
+
+The review follows the Rust project’s primary guidance rather than adding
+style for style’s sake:
+
+- [Cargo workspaces and inherited metadata/lints](https://doc.rust-lang.org/cargo/reference/workspaces.html)
+- [Cargo profiles and LTO/code-generation trade-offs](https://doc.rust-lang.org/cargo/reference/profiles.html)
+- [Clippy continuous-integration guidance](https://doc.rust-lang.org/clippy/continuous_integration/index.html)
+- [Clippy lint configuration and warning policy](https://doc.rust-lang.org/clippy/usage.html)
+- [Rust API Guidelines: documented errors and panics](https://rust-lang.github.io/api-guidelines/documentation.html)
+
+These sources support explicit failure contracts, reproducible workspace
+metadata, and warning-as-error gates; they do not justify changing a financial
+algorithm merely to satisfy a lint.
+
+## Exit criteria for a future algorithm-neutral hardening pass
+
+The review can be considered fully closed only when the repository owner has
+made explicit decisions on F-01/F-02/F-04/F-08 and the following evidence is
+available from a clean clone:
+
+- local dependencies are restored by a pinned, documented mechanism;
+- strict and UI-best-effort valuation paths are separate;
+- cache invalidation is exact or collision-detected if hashing is retained;
+- a dated toolchain/build image is pinned;
+- the registry check proves all benchmark and terminal IDs are aligned;
+- the full gate passes without generated-file drift.
+
+Until then this document deliberately remains an adversarial review, not a
+claim that the numerical engine is production-certified.

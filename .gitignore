@@ -1,2 +1,4 @@
 /target
+# High-performance local path dependencies; restore exact commits with
+# scripts/restore_local_dependencies.sh rather than committing generated clones.
 /repos

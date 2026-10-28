@@ -4411,7 +4411,7 @@ pub use brigo_capponi_pallavicini_cds_contagion_wwr_mod::{
 pub struct CrepeyBichuchCapponiNonlinearXvaBsdeSpec<T: Real> {
     /// Clean OIS-discounted mark-to-market value $V_0$.
     pub clean_derivative_mtm_v0: T,
-    /// CSA variation-margin collateralization fraction $\alpha_{\text{CSA}} \in [0,1]$.
+    /// CSA variation-margin collateralization fraction $\alpha_{\text{CSA}} \in \[0,1\]$.
     pub collateralization_fraction_alpha: T,
     /// Unsecured treasury borrowing spread over OIS $s_f^+ > 0$.
     pub unsecured_borrowing_spread_s_b: T,
@@ -4595,9 +4595,9 @@ pub struct AndersenDuffieSongShareholderFvaOverhangSpec<T: Real> {
     pub uncollateralized_funding_need_phi: T,
     /// Dealer unsecured credit spread $s_d > 0$.
     pub dealer_credit_spread_s_d: T,
-    /// Fraction of funding requirement financed via unsecured debt $q_{\text{debt}} \in [0,1]$.
+    /// Fraction of funding requirement financed via unsecured debt $q_{\text{debt}} \in \[0,1\]$.
     pub upfront_marginal_debt_issuance_share_q: T,
-    /// Recovery dilution share borne by legacy pari-passu creditors $\alpha_{\text{dil}} \in [0,1]$.
+    /// Recovery dilution share borne by legacy pari-passu creditors $\alpha_{\text{dil}} \in \[0,1\]$.
     pub existing_creditor_recovery_dilution_alpha: T,
     /// Normalized covariance between derivative payoff and dealer default $\beta_{V,D}$.
     pub asset_swap_covariance_beta_v: T,

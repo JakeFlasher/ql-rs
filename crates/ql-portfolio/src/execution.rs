@@ -8434,7 +8434,7 @@ mod parlour_queue_limit_order_tests {
 pub struct MadhavanSmidtInventoryQuoteSpec<S: Real> {
     /// Signed incoming order flow $q_t$ (positive = buyer-initiated).
     pub signed_order_flow: S,
-    /// Unexpected order-flow surprise $q_t - \mathbb{E}[q_t]$.
+    /// Unexpected order-flow surprise $q_t - \mathbb{E}\[q_t\]$.
     pub order_flow_surprise: S,
     /// Current specialist inventory deviation from target $I_t - I^*$.
     pub inventory_deviation: S,

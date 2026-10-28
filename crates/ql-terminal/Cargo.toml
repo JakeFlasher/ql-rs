@@ -3,6 +3,7 @@ name = "ql-terminal"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Pure-Rust quantitative risk workstation and unified SDK"
 keywords = ["finance", "risk", "terminal"]
 categories = ["finance"]

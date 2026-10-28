@@ -2803,7 +2803,7 @@ pub mod hull_white_implied_copula_cdo_mod {
     /// Analytical outputs for the Hull-White implied-copula CDO tranche engine.
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub struct HullWhiteImpliedCopulaCdoAnalytics<T: Real> {
-        /// Expected portfolio index loss at maturity $\mathbb{E}[L_T]$.
+        /// Expected portfolio index loss at maturity $\mathbb{E}\[L_T\]$.
         pub expected_portfolio_index_loss: T,
         /// Expected normalized $[K_1, K_2]$ tranche loss fraction at maturity $\mathbb{E}[\ell_{\text{tr}}(T)]$.
         pub expected_bespoke_tranche_loss_fraction: T,
@@ -3006,7 +3006,7 @@ mod schonbucher_clayton_cdo_mod {
 
     /// Evaluates a CDO tranche under the Schönbucher (2003, §10.4) Archimedean Clayton frailty
     /// copula with generator $\psi_\theta(s) = (1 + s)^{-1/\theta}$, where conditional default
-    /// probability given Gamma frailty $Y$ (with $\mathbb{E}[Y]=1, \operatorname{Var}(Y)=\theta$) is
+    /// probability given Gamma frailty $Y$ (with $\mathbb{E}\[Y\]=1, \operatorname{Var}(Y)=\theta$) is
     /// $p(Y) = 1 - \exp\left(-Y((1 - p_0)^{-\theta} - 1)\right)$.
     pub fn evaluate_schonbucher_archimedean_clayton_copula_cdo_tranche_loss<T: Real>(
         spec: &SchonbucherClaytonCopulaCdoSpec<T>,
@@ -3480,7 +3480,7 @@ pub struct ErraisGieseckeGoldbergHawkesCreditAnalytics<T: Real> {
     pub contagion_branching_ratio_eta: T,
     /// Expected terminal default intensity $\mathbb{E}[\lambda_T]$.
     pub expected_terminal_intensity_lambda_t: T,
-    /// Expected cumulative portfolio credit loss $\mathbb{E}[L_T]$.
+    /// Expected cumulative portfolio credit loss $\mathbb{E}\[L_T\]$.
     pub expected_cumulative_portfolio_loss: T,
     /// Contagion-amplified tranche risk charge $\Pi_{\text{tranche}}(K_d)$.
     pub contagion_adjusted_tranche_risk_charge: T,
@@ -5447,7 +5447,7 @@ pub struct CousinLaurentLocalIntensityCdoConfig<T> {
 /// Output report for the Cousin–Laurent (2008) local intensity CDO tranche engine.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CousinLaurentLocalIntensityCdoReport<T> {
-    /// Expected cumulative portfolio loss fraction $\mathbb{E}[L_T]$ at horizon.
+    /// Expected cumulative portfolio loss fraction $\mathbb{E}\[L_T\]$ at horizon.
     pub expected_portfolio_loss_fraction: T,
     /// Local contagion intensity amplification multiplier over homogeneous Poisson baseline.
     pub local_contagion_amplification: T,
@@ -6111,7 +6111,7 @@ pub struct BrigoPallaviciniTorresettiGplCdoSpec<S> {
 /// Output report for [`evaluate_brigo_pallavicini_torresetti_gpl_cdo`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BrigoPallaviciniTorresettiGplCdoReport<S> {
-    /// Expected annual portfolio loss rate $\mathbb{E}[L_t]$ (in bps/yr).
+    /// Expected annual portfolio loss rate $\mathbb{E}\[L_t\]$ (in bps/yr).
     pub expected_portfolio_loss_bps: S,
     /// Systemic + sector cluster share of total portfolio loss variance $\in (0, 1)$.
     pub cluster_loss_variance_share: S,
@@ -6794,7 +6794,7 @@ pub struct GrazianoRogersMarkovCdoSpec<S: Real> {
 /// Output metrics for the Graziano & Rogers (2009) Markov-modulated CDO tranche model.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GrazianoRogersMarkovCdoMetrics<S: Real> {
-    /// Expected regime-averaged cumulative portfolio loss $\mathbb{E}[L_T]$.
+    /// Expected regime-averaged cumulative portfolio loss $\mathbb{E}\[L_T\]$.
     pub expected_portfolio_loss: S,
     /// Expected tranche loss fraction $\mathbb{E}[\ell_{[K_A, K_D]}(T)]$.
     pub expected_tranche_loss_fraction: S,
@@ -7470,7 +7470,7 @@ pub struct HerbertssonMatrixContagionCdoSpec<S: Real> {
 pub struct HerbertssonMatrixContagionCdoMetrics<S: Real> {
     /// Contagion-amplified effective portfolio hazard rate $\lambda_{\text{eff}}$ over $[0, T]$.
     pub contagion_amplified_hazard_rate: S,
-    /// Expected portfolio loss fraction $\mathbb{E}[L_T]$ including Markov jump contagion.
+    /// Expected portfolio loss fraction $\mathbb{E}\[L_T\]$ including Markov jump contagion.
     pub expected_portfolio_loss_fraction: S,
     /// Expected normalized tranche loss fraction $\mathbb{E}[\ell_{\text{tranche}}(T)] \in (0, 1)$.
     pub expected_tranche_loss_fraction: S,
@@ -7994,7 +7994,7 @@ pub struct ChapovskyRennieTavaresCdoSpec<S> {
 pub struct ChapovskyRennieTavaresCdoMetrics<S> {
     /// Moment-matched log-integrated hazard standard deviation $\Sigma_\Lambda(T)$.
     pub integrated_hazard_log_volatility: S,
-    /// Expected cumulative portfolio loss fraction $\mathbb{E}[L_T]$.
+    /// Expected cumulative portfolio loss fraction $\mathbb{E}\[L_T\]$.
     pub expected_portfolio_loss_fraction: S,
     /// Expected mezzanine tranche loss fraction $\mathbb{E}[L_{[K_A, K_D]}]$.
     pub expected_tranche_loss_fraction: S,

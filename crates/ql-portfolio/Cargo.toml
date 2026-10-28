@@ -3,6 +3,7 @@ name = "ql-portfolio"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Incremental portfolio risk DAG"
 keywords=["finance","portfolio"]
 categories=["finance"]

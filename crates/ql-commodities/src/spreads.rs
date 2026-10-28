@@ -6651,7 +6651,7 @@ mod evaluate_ng_pirrong_fundamentals_metal_spread_tests {
 /// 2006-2021.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BenthCarteaKieselPowerForwardSpec<S> {
-    /// Expected spot electricity price at delivery $\mathbb{E}^{\mathbb{P}}[S_T] > 0$.
+    /// Expected spot electricity price at delivery $\mathbb{E}^{\mathbb{P}}\[S_T\] > 0$.
     pub expected_spot_power_price: S,
     /// Diffusive spot volatility $\sigma_S > 0$.
     pub diffusive_spot_volatility: S,
@@ -6674,7 +6674,7 @@ pub struct BenthCarteaKieselPowerForwardMetrics<S> {
     pub retailer_spike_risk_premium: S,
     /// Long-maturity generator diffusive hedging discount component.
     pub generator_hedging_discount: S,
-    /// Net market risk premium $F(0, T) - \mathbb{E}^{\mathbb{P}}[S_T]$.
+    /// Net market risk premium $F(0, T) - \mathbb{E}^{\mathbb{P}}\[S_T\]$.
     pub net_power_forward_risk_premium: S,
     /// Equilibrium electricity forward price $F(0, T)$.
     pub equilibrium_power_forward_price: S,
@@ -6788,11 +6788,11 @@ pub struct CarteaVillaplanaDemandCapacitySpec<S: Real> {
 pub struct CarteaVillaplanaDemandCapacityMetrics<S: Real> {
     /// Reserve margin ratio $(C_T - D_T) / C_T$.
     pub expected_reserve_margin: S,
-    /// Expected physical spot electricity price $\mathbb{E}^{\mathbb{P}}[S_T]$ ($/MWh).
+    /// Expected physical spot electricity price $\mathbb{E}^{\mathbb{P}}\[S_T\]$ ($/MWh).
     pub expected_physical_spot_price: S,
-    /// Equilibrium electricity forward price $F(0, T) = \mathbb{E}^{\mathbb{Q}}[S_T]$ ($/MWh).
+    /// Equilibrium electricity forward price $F(0, T) = \mathbb{E}^{\mathbb{Q}}\[S_T\]$ ($/MWh).
     pub equilibrium_forward_price: S,
-    /// Scarcity-driven forward risk premium $F(0, T) - \mathbb{E}^{\mathbb{P}}[S_T]$ ($/MWh).
+    /// Scarcity-driven forward risk premium $F(0, T) - \mathbb{E}^{\mathbb{P}}\[S_T\]$ ($/MWh).
     pub forward_scarcity_risk_premium: S,
 }
 
@@ -7029,9 +7029,9 @@ pub struct PirrongJermakyanPowerLoadSpec<S: Real> {
 /// Output metrics for [`evaluate_pirrong_jermakyan_power_load_weather_forward_skew`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PirrongJermakyanPowerLoadMetrics<S: Real> {
-    /// Expected physical spot electricity price $\mathbb{E}^{\mathbb{P}}[P_T]$ ($/MWh).
+    /// Expected physical spot electricity price $\mathbb{E}^{\mathbb{P}}\[P_T\]$ ($/MWh).
     pub physical_expected_power_price: S,
-    /// Risk-neutral weather/load risk premium $F_{0,T} - \mathbb{E}^{\mathbb{P}}[P_T]$ ($/MWh).
+    /// Risk-neutral weather/load risk premium $F_{0,T} - \mathbb{E}^{\mathbb{P}}\[P_T\]$ ($/MWh).
     pub endogenous_load_risk_premium: S,
     /// Equilibrium Pirrong–Jermakyan electricity forward price $F_{0,T}$ ($/MWh).
     pub equilibrium_power_forward_price: S,

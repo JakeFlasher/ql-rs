@@ -4989,7 +4989,7 @@ pub struct GobetMiriTimeDependentHestonSpec<S: Real> {
 /// Output metrics for the Gobet & Miri (2014) time-dependent Heston smile expansion.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GobetMiriTimeDependentHestonMetrics<S: Real> {
-    /// Integrated average deterministic variance $\bar{v}_T = \frac{1}{T}\int_0^T \mathbb{E}[v_t]\,dt$.
+    /// Integrated average deterministic variance $\bar{v}_T = \frac{1}{T}\int_0^T \mathbb{E}\[v_t\]\,dt$.
     pub integrated_average_variance: S,
     /// Time-weighted effective vol-of-vol $\bar{\xi}_T$.
     pub effective_time_weighted_vol_of_vol: S,
@@ -5324,7 +5324,7 @@ pub struct FukasawaNormalizingSmileMetrics<S> {
     pub normalizing_coordinate_d2: S,
     /// Local Jacobian $\partial d_2 / \partial k$ of the normalizing transformation.
     pub normalizing_jacobian: S,
-    /// Model-free integrated variance swap rate $\mathbb{E}^{\mathbb{Q}}[V_T]$ via Gauss-Hermite moments of $\sigma(z)^2$.
+    /// Model-free integrated variance swap rate $\mathbb{E}^{\mathbb{Q}}\[V_T\]$ via Gauss-Hermite moments of $\sigma(z)^2$.
     pub normalized_variance_swap_rate: S,
 }
 

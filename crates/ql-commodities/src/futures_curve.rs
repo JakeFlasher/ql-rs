@@ -6512,7 +6512,7 @@ pub struct HirshleiferProducerQuantityFuturesMetrics<S: Real> {
     pub quantity_risk_hedging_pressure_premium: S,
     /// Limited-participation speculator entry risk premium surcharge.
     pub speculator_participation_friction_premium: S,
-    /// Total equilibrium futures backwardation risk premium $(E[S_T] - F_{0,T}) / S_0$.
+    /// Total equilibrium futures backwardation risk premium $(E\[S_T\] - F_{0,T}) / S_0$.
     pub total_equilibrium_futures_risk_premium: S,
 }
 
@@ -6709,7 +6709,7 @@ pub struct DusakCommodityFuturesCapmSpec<S: Real> {
     pub market_portfolio_volatility: S,
     /// Correlation between commodity price changes and aggregate wealth ($\rho_{C,M}$).
     pub commodity_market_correlation: S,
-    /// Market equity risk premium ($\mathbb{E}[R_M] - r_f > 0$).
+    /// Market equity risk premium ($\mathbb{E}\[R_M\] - r_f > 0$).
     pub market_excess_return: S,
     /// Residual hedging pressure / storage convenience imbalance ($h_{\text{imb}}$).
     pub residual_hedging_imbalance: S,
@@ -6720,7 +6720,7 @@ pub struct DusakCommodityFuturesCapmSpec<S: Real> {
 pub struct DusakCommodityFuturesCapmMetrics<S: Real> {
     /// Dusak zero-initial-outlay CAPM systematic futures beta $\beta_{F,M} = \rho_{C,M} \sigma_C / \sigma_M$.
     pub systematic_futures_capm_beta: S,
-    /// Systematic CAPM futures risk premium $\beta_{F,M} (\mathbb{E}[R_M] - r_f)$ in percent.
+    /// Systematic CAPM futures risk premium $\beta_{F,M} (\mathbb{E}\[R_M\] - r_f)$ in percent.
     pub systematic_capm_risk_premium_pct: S,
     /// Share of total commodity futures variance that is diversifiable / idiosyncratic ($\in (0, 1]$).
     pub idiosyncratic_variance_share: S,

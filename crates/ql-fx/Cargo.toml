@@ -3,7 +3,10 @@ name = "ql-fx"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "FX Garman-Kohlhagen and Vanna-Volga analytics"
+keywords = ["finance", "foreign-exchange"]
+categories = ["finance"]
 [dependencies]
 thiserror.workspace = true
 nalgebra.workspace = true

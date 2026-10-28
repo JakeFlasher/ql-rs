@@ -1,5 +1,4 @@
 #![feature(portable_simd)]
-#![cfg_attr(feature = "enzyme", feature(autodiff))]
 pub mod dual;
 pub mod ift;
 pub mod scalar;

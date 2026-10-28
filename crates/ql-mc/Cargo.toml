@@ -3,6 +3,7 @@ name = "ql-mc"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Structure of arrays Monte Carlo engines"
 keywords=["finance","monte-carlo"]
 categories=["finance","mathematics"]

@@ -3,7 +3,10 @@ name = "ql-commodities"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Commodity futures, equilibrium models, and spread options"
+keywords = ["finance", "commodities"]
+categories = ["finance"]
 [dependencies]
 ql-ad.workspace = true
 ql-math.workspace = true

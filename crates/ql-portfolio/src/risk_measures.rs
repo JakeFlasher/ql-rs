@@ -5664,7 +5664,7 @@ pub mod rockafellar_uryasev_mixed_cvar_quadrangle_mod {
         pub moderate_tail_cvar_alpha1: T,
         /// Extreme tail Conditional Value-at-Risk $\text{CVaR}_{\alpha_2}(L)$.
         pub extreme_tail_cvar_alpha2: T,
-        /// Quadrangle Mixed-CVaR Deviation $\mathcal{D}(L) = \mathcal{R}(L - \mathbb{E}[L])$.
+        /// Quadrangle Mixed-CVaR Deviation $\mathcal{D}(L) = \mathcal{R}(L - \mathbb{E}\[L\])$.
         pub quadrangle_mixed_deviation: T,
         /// Coherent Mixed-CVaR Spectral Risk $\mathcal{R}(L) = \lambda_1 \text{CVaR}_{\alpha_1} + (1-\lambda_1)\text{CVaR}_{\alpha_2}$.
         pub quadrangle_mixed_cvar_risk: T,
@@ -9896,7 +9896,7 @@ pub struct RockafellarUryasevZabarankinDeviationSpec<S: Real> {
 /// Output metrics for [`evaluate_rockafellar_uryasev_zabarankin_generalized_deviation_capm`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RockafellarUryasevZabarankinDeviationMetrics<S: Real> {
-    /// Portfolio CVaR-deviation $\mathcal{D}_\alpha(R_i) = \text{CVaR}_\alpha(R_i - \mathbb{E}[R_i])$.
+    /// Portfolio CVaR-deviation $\mathcal{D}_\alpha(R_i) = \text{CVaR}_\alpha(R_i - \mathbb{E}\[R_i\])$.
     pub asset_cvar_deviation: S,
     /// Standard symmetric CAPM beta $\beta_i^{\text{sym}} = \rho_{i,M} \sigma_i / \sigma_M$.
     pub symmetric_capm_beta: S,

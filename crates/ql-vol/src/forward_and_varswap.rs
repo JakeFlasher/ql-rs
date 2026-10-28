@@ -2082,13 +2082,13 @@ pub mod carr_lee_volatility_swap_convexity_mod {
     /// Analytical outputs for the Carr-Lee volatility swap convexity engine.
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub struct CarrLeeVolatilitySwapAnalytics<T: Real> {
-        /// Fair variance swap volatility strike $K_{\text{var}} = \sqrt{\mathbb{E}[RV_{[0,T]}]}$.
+        /// Fair variance swap volatility strike $K_{\text{var}} = \sqrt{\mathbb{E}\[RV_{\[0,T\]}\]}$.
         pub variance_swap_fair_strike_k_var: T,
-        /// Exact integrated variance-of-variance $\text{Var}(RV_{[0,T]})$.
+        /// Exact integrated variance-of-variance $\text{Var}(RV_{\[0,T\]})$.
         pub integrated_variance_of_variance: T,
         /// Convexity correction wedge $K_{\text{var}} - K_{\text{vol}} > 0$.
         pub volatility_swap_convexity_wedge: T,
-        /// Fair volatility swap strike $K_{\text{vol}} = \mathbb{E}[\sqrt{RV_{[0,T]}}]$.
+        /// Fair volatility swap strike $K_{\text{vol}} = \mathbb{E}\[\sqrt{RV_{\[0,T\]}}\]$.
         pub volatility_swap_fair_strike_k_vol: T,
     }
 
@@ -5361,13 +5361,13 @@ pub struct JavaheriWilmottHaugGarchVolSwapSpec<S> {
 /// Output report for [`evaluate_javaheri_wilmott_haug_garch_volswap_convexity`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JavaheriWilmottHaugGarchVolSwapReport<S> {
-    /// Exact expected integrated variance swap strike $K_{\text{var}} = \mathbb{E}[V_{[0,T]}]$.
+    /// Exact expected integrated variance swap strike $K_{\text{var}} = \mathbb{E}\[V_{\[0,T\]}\]$.
     pub fair_variance_swap_strike: S,
-    /// Variance of realized integrated variance $\text{Var}(V_{[0,T]})$ under continuous GARCH(1,1).
+    /// Variance of realized integrated variance $\text{Var}(V_{\[0,T\]})$ under continuous GARCH(1,1).
     pub integrated_variance_variance: S,
-    /// Second-order Taylor/PDE volatility swap convexity deduction $\frac{\text{Var}(V_{[0,T]})}{8 K_{\text{var}}^{3/2}}$.
+    /// Second-order Taylor/PDE volatility swap convexity deduction $\frac{\text{Var}(V_{\[0,T\]})}{8 K_{\text{var}}^{3/2}}$.
     pub volswap_convexity_deduction: S,
-    /// Fair volatility swap strike $K_{\text{vol}} = \mathbb{E}[\sqrt{V_{[0,T]}}] < \sqrt{K_{\text{var}}}$.
+    /// Fair volatility swap strike $K_{\text{vol}} = \mathbb{E}\[\sqrt{V_{\[0,T\]}}\] < \sqrt{K_{\text{var}}}$.
     pub fair_volatility_swap_strike: S,
 }
 
@@ -6447,7 +6447,7 @@ pub struct BroadieKayaAffineVarianceMetrics<S: Real> {
     pub conditional_integrated_variance_mean: S,
     /// Exact conditional variance of integrated variance $\mathrm{Var}(\int_0^T v_s\,ds \mid v_0, v_T)$.
     pub conditional_integrated_variance_var: S,
-    /// Broadie–Kaya exact log-asset drift adjustment $\mu_{\text{BK}} = \frac{1}{\sigma_v}(v_T - v_0 - \kappa\theta T + \kappa \mathbb{E}[I_T])$.
+    /// Broadie–Kaya exact log-asset drift adjustment $\mu_{\text{BK}} = \frac{1}{\sigma_v}(v_T - v_0 - \kappa\theta T + \kappa \mathbb{E}\[I_T\])$.
     pub exact_affine_drift_innovation: S,
     /// Implied conditional annualized volatility strike $100 \sqrt{\mathbb{E}[\int_0^T v_s\,ds \mid v_0, v_T] / T}$.
     pub conditional_volatility_pct: S,
@@ -6785,7 +6785,7 @@ mod carr_pelts_convexity_free_vol_tests {
 /// options on variance," *Finance and Stochastics* 17(1), 107–145.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KellerResselMuhleKarbeVarianceOptionSpec<S: Real> {
-    /// Expected integrated realized variance $\mathbb{E}[V_T] > 0$ (e.g., `0.046`).
+    /// Expected integrated realized variance $\mathbb{E}\[V_T\] > 0$ (e.g., `0.046`).
     pub expected_integrated_variance: S,
     /// Variance option strike $K_V > 0$ (e.g., `0.052`).
     pub variance_strike: S,

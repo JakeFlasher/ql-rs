@@ -12397,7 +12397,7 @@ pub struct AbelCatchingUpWithTheJonesesConfig<S> {
 /// Output report for [`evaluate_abel_catching_up_with_the_joneses_habit_sdf`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AbelCatchingUpWithTheJonesesReport<S> {
-    /// Expected equilibrium risk-free rate $\mathbb{E}[r_f]$ (bps).
+    /// Expected equilibrium risk-free rate $\mathbb{E}\[r_f\]$ (bps).
     pub expected_risk_free_rate_bps: S,
     /// Volatility of the risk-free rate induced by lagged aggregate habit $\sigma(r_f)$ (bps).
     pub risk_free_rate_volatility_bps: S,

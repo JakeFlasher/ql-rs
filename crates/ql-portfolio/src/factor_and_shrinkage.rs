@@ -6765,7 +6765,7 @@ pub struct FersonHarveyConditionalBetaMetrics<S> {
     pub conditional_factor_beta: S,
     /// Conditional expected excess return $\mu_i(Z_t) = \beta_i(Z_t)\lambda(Z_t)$ (in bps).
     pub conditional_expected_return_bps: S,
-    /// Unconditional expected excess return $\mathbb{E}[R_i] = \beta_{i0}\lambda_0 + \beta_{i1}\lambda_1\sigma_Z^2$ (in bps).
+    /// Unconditional expected excess return $\mathbb{E}\[R_i\] = \beta_{i0}\lambda_0 + \beta_{i1}\lambda_1\sigma_Z^2$ (in bps).
     pub unconditional_expected_return_bps: S,
     /// Predictable return standard deviation from time-varying premia and betas (in bps).
     pub predictable_return_volatility_bps: S,

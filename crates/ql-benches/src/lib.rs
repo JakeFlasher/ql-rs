@@ -1,3 +1,6 @@
+//! Offline performance and parity harness used by the release tooling.
+#![doc(hidden)]
+
 pub mod harness;
 pub mod suites;
 /// Number of registered benchmark suites in the current release.
@@ -156,6 +159,28 @@ pub const SUITE_NAMES: [&str; SUITE_COUNT] = [
 ];
 /// Stable alias used by benchmark orchestration and documentation.
 pub const ALL_SUITES: [&str; SUITE_COUNT] = SUITE_NAMES;
+
+/// Verify that the generated runner and the published suite-name registry are
+/// aligned in both length and order.  Keeping this as a cheap runtime contract
+/// catches copy/paste registration drift before a report is written.
+pub fn validate_suite_registry(rows: &[ComparisonRow]) -> Result<(), String> {
+    if rows.len() != SUITE_COUNT {
+        return Err(format!(
+            "benchmark runner returned {} rows; expected {SUITE_COUNT}",
+            rows.len()
+        ));
+    }
+    for (index, (expected, row)) in SUITE_NAMES.iter().zip(rows).enumerate() {
+        if row.id != *expected {
+            return Err(format!(
+                "benchmark registry mismatch at index {index}: expected {expected}, got {}",
+                row.id
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub use harness::{BenchConfig, ComparisonRow, format_markdown_table, run_comparison};
 pub use suites::{
     benchmark_abrahams_adrian_crump_moench_yu_real_nominal_yield_stein_backdoor_equity_convertible_mortensen_correlated_affine_cdo_feunou_jahan_parvar_okou_downside_vrp_arora_gandhi_longstaff_dealer_cds_xva_ready_oil_demand_supply_futures_hassan_mano_multi_currency_forward_carry_windcliff_forsyth_vetzal_jump_cliquet_demiguel_martin_utrera_nogales_uppal_netting_foucault_hombert_rosu_news_speed_andersen_bollerslev_meddahi_rv_forecast_ai_croce_li_intangible_capital_sdf,

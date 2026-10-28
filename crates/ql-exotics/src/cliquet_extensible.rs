@@ -2118,7 +2118,7 @@ pub struct WilmottCarrCliquetSpec<T: Real> {
 /// Analytics returned by [`evaluate_wilmott_carr_globally_floored_locally_capped_cliquet`].
 #[derive(Debug, Clone, Copy)]
 pub struct WilmottCarrCliquetAnalytics<T: Real> {
-    /// Expected locally capped/floored single-period return $\mathbb{E}^{\mathbb{Q}}[Y_i]$.
+    /// Expected locally capped/floored single-period return $\mathbb{E}^{\mathbb{Q}}\[Y_i\]$.
     pub expected_single_period_collared_return: T,
     /// Discounted value of the global floor protection $\mathbb{E}^{\mathbb{Q}}[(F_{\text{glob}} - \sum Y_i)^+]$.
     pub embedded_global_floor_option_value: T,
@@ -3551,7 +3551,7 @@ pub struct MilevskyPosnerReciprocalGammaAsianSpec<T: Real> {
 /// Analytics returned by [`evaluate_milevsky_posner_reciprocal_gamma_asian_option`].
 #[derive(Debug, Clone, Copy)]
 pub struct MilevskyPosnerReciprocalGammaAsianAnalytics<T: Real> {
-    /// First raw moment $M_1 = \mathbb{E}[A_T]$ of the arithmetic average price.
+    /// First raw moment $M_1 = \mathbb{E}\[A_T\]$ of the arithmetic average price.
     pub first_moment_m1: T,
     /// Second raw moment $M_2 = \mathbb{E}[A_T^2]$ of the arithmetic average price.
     pub second_moment_m2: T,

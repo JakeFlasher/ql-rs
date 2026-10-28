@@ -2031,20 +2031,20 @@ mod lustig_roussanov_verdelhan_fx_carry_mod {
     /// Analytics returned by [`evaluate_lustig_roussanov_verdelhan_fx_carry_factor_pricing`].
     #[derive(Debug, Clone, Copy)]
     pub struct LustigRoussanovVerdelhanFxCarryFactorAnalytics<T: Real> {
-        /// Equilibrium expected currency excess return $\mathbb{E}[rx_i] = \beta_{\text{DOL}}\lambda_{\text{DOL}} + \beta_{\text{HML}}\lambda_{\text{HML}} + \beta_{\text{VOL}}\lambda_{\text{VOL}}$.
+        /// Equilibrium expected currency excess return $\mathbb{E}\[rx_i\] = \beta_{\text{DOL}}\lambda_{\text{DOL}} + \beta_{\text{HML}}\lambda_{\text{HML}} + \beta_{\text{VOL}}\lambda_{\text{VOL}}$.
         pub expected_currency_excess_return: T,
-        /// Implied expected exchange-rate appreciation $\mathbb{E}[\Delta s_i] = \mathbb{E}[rx_i] - (r_i - r_{\text{USD}})$.
+        /// Implied expected exchange-rate appreciation $\mathbb{E}\[\Delta s_i\] = \mathbb{E}\[rx_i\] - (r_i - r_{\text{USD}})$.
         pub implied_expected_fx_appreciation: T,
         /// Factor-implied currency return volatility $\sigma_{rx,i}$.
         pub factor_implied_currency_volatility: T,
-        /// Crash-adjusted currency carry Sharpe ratio $\text{SR}_i = \mathbb{E}[rx_i] / \sigma_{rx,i}$.
+        /// Crash-adjusted currency carry Sharpe ratio $\text{SR}_i = \mathbb{E}\[rx_i\] / \sigma_{rx,i}$.
         pub carry_factor_sharpe_ratio: T,
     }
 
     /// Evaluates the Lustig, Roussanov & Verdelhan (2011, Eqs. 8–16 & §3.2) & Menkhoff et al. (2012)
     /// cross-sectional FX asset pricing model with conditional carry loading
     /// $\beta_{i,\text{HML}}^{\text{cond}} = \beta_{i,\text{HML}} + \tfrac{1}{2}(r_i - r_{\text{USD}})$:
-    /// $$\mathbb{E}[rx_i] = \beta_{i,\text{DOL}}\lambda_{\text{DOL}} + \beta_{i,\text{HML}}^{\text{cond}}\lambda_{\text{HML}} + \beta_{i,\text{VOL}}\lambda_{\text{VOL}}, \qquad \text{SR}_i = \frac{\mathbb{E}[rx_i]}{\sigma_{rx,i}}.$$
+    /// $$\mathbb{E}\[rx_i\] = \beta_{i,\text{DOL}}\lambda_{\text{DOL}} + \beta_{i,\text{HML}}^{\text{cond}}\lambda_{\text{HML}} + \beta_{i,\text{VOL}}\lambda_{\text{VOL}}, \qquad \text{SR}_i = \frac{\mathbb{E}\[rx_i\]}{\sigma_{rx,i}}.$$
     pub fn evaluate_lustig_roussanov_verdelhan_fx_carry_factor_pricing<T: Real>(
         spec: &LustigRoussanovVerdelhanFxCarryFactorSpec<T>,
     ) -> LustigRoussanovVerdelhanFxCarryFactorAnalytics<T> {

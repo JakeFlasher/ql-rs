@@ -2508,7 +2508,7 @@ pub mod hansen_lunde_overnight_realized_variance_mod {
         pub unconditional_overnight_mean_mu1: T,
         /// Unconditional mean $\mu_2 = \mathbb{E}[RV_{\text{intra}}] > 0$ (including microstructure bias).
         pub unconditional_intraday_mean_mu2: T,
-        /// Unconditional target full-day integrated variance $\mu_0 = \mathbb{E}[IV] > 0$.
+        /// Unconditional target full-day integrated variance $\mu_0 = \mathbb{E}\[IV\] > 0$.
         pub unconditional_full_day_iv_mu0: T,
         /// Variance $\eta_1^2 = \text{Var}(r_{\text{on}}^2) > 0$ of overnight squared return.
         pub overnight_estimator_variance_eta1_sq: T,
@@ -4480,7 +4480,7 @@ pub struct AitSahaliaMyklandZhangTwoScalesRvSpec<T: Real> {
 /// Analytics returned by [`evaluate_ait_sahalia_mykland_zhang_two_scales_rv`].
 #[derive(Debug, Clone, Copy)]
 pub struct AitSahaliaMyklandZhangTwoScalesRvAnalytics<T: Real> {
-    /// Estimated market microstructure noise variance $\hat{\epsilon}^2 = \frac{[Y,Y]^{(\text{all})} - [Y,Y]^{(\text{avg})}}{2 n}$.
+    /// Estimated market microstructure noise variance $\hat{\epsilon}^2 = \frac{\[Y,Y\]^{(\text{all})} - \[Y,Y\]^{(\text{avg})}}{2 n}$.
     pub microstructure_noise_variance: T,
     /// Aït-Sahalia–Mykland–Zhang small-sample bias-adjusted Two-Scales Realized Variance $\widehat{\langle X, X \rangle}_T^{(\text{TSRV})}$.
     pub bias_adjusted_two_scales_rv: T,
@@ -12154,7 +12154,7 @@ pub struct MyklandZhangDiffusionAnovaConfig<S> {
 /// Output report for [`evaluate_mykland_zhang_econometrics_of_high_frequency_data_anova`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MyklandZhangDiffusionAnovaReport<S> {
-    /// Explained continuous regression quadratic variation $\int_0^T \hat{\beta}_t^2 d[X,X]_t$.
+    /// Explained continuous regression quadratic variation $\int_0^T \hat{\beta}_t^2 d\[X,X\]_t$.
     pub explained_regression_variation: S,
     /// Bias-corrected residual orthogonal quadratic variation $[Z, Z]_T$.
     pub residual_orthogonal_quadratic_variation: S,
@@ -12392,7 +12392,7 @@ pub struct VeraartJumpPartInferenceReport<S> {
 }
 
 /// Evaluates the Veraart (2010) feasible CLT for the jump part of quadratic variation
-/// $JV_T = \sum_{s \le T} (\Delta X_s)^2 = [X,X]_T - \int_0^T \sigma_s^2 ds$: unlike no-jump tests
+/// $JV_T = \sum_{s \le T} (\Delta X_s)^2 = \[X,X\]_T - \int_0^T \sigma_s^2 ds$: unlike no-jump tests
 /// conducted under $H_0: JV_T = 0$, valid confidence intervals for positive $JV_T > 0$ must include
 /// the jump-modulated variance component $V_{\text{jump}}$ in addition to the diffusive quarticity.
 pub fn evaluate_veraart_realized_multipower_variation_stochastic_volatility<S: Real>(

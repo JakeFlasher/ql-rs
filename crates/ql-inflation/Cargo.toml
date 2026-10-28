@@ -3,7 +3,10 @@ name = "ql-inflation"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Inflation curves and indexed swaps"
+keywords = ["finance", "inflation"]
+categories = ["finance"]
 [dependencies]
 thiserror.workspace = true
 nalgebra.workspace = true
