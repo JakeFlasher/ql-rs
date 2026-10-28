@@ -393,6 +393,14 @@ impl<const N: usize> Dual2<N> {
     pub fn seed(val: f64, index: usize) -> Self {
         Self::variable(val, index)
     }
+
+    /// Fallible second-order variable seeding for dynamic lane indices.
+    pub fn try_variable(val: f64, index: usize) -> Option<Self> {
+        (index < N).then(|| Self::variable(val, index))
+    }
+
+    /// Seed one first-order derivative lane. Out-of-range indices preserve
+    /// the legacy constant result; use [`Self::try_variable`] dynamically.
     pub fn variable(val: f64, index: usize) -> Self {
         let mut x = Self {
             val,

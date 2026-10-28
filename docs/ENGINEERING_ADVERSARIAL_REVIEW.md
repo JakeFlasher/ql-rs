@@ -237,9 +237,9 @@ returned a value with no derivative. That compatibility behavior is useful for
 fixed generated kernels but dangerous at integration boundaries because a
 caller can silently lose a Greek.
 
-**Safe action taken:** `Dual::try_variable` now returns `Option<Self>` for
-dynamic callers, while the allocation-free legacy constructor remains
-unchanged.
+**Safe action taken:** `Dual::try_variable` and `Dual2::try_variable` now
+return `Option<Self>` for dynamic callers, while the allocation-free legacy
+constructors remain unchanged.
 
 ## Changes made in this review
 
