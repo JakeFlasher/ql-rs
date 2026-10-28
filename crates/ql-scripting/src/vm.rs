@@ -1,5 +1,6 @@
 use crate::ast::*;
 use ql_ad::Real;
+use thiserror::Error;
 #[derive(Copy, Clone, Debug)]
 pub enum OpCode {
     BeginStep {
@@ -31,6 +32,13 @@ pub struct BytecodeProgram {
     pub times: Vec<f64>,
     pub num_vars: usize,
 }
+
+/// Typed validation failure for externally assembled scripted products.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ScriptError {
+    #[error("invalid bytecode program: {0}")]
+    InvalidProgram(String),
+}
 impl BytecodeProgram {
     pub fn compile(p: &ScriptedProduct) -> Self {
         let mut ops = Vec::new();
@@ -50,8 +58,13 @@ impl BytecodeProgram {
     /// Compile and validate a scripted product before it enters a pricing
     /// service. This is the preferred boundary for externally assembled ASTs.
     pub fn try_compile(p: &ScriptedProduct) -> Result<Self, String> {
+        Self::try_compile_typed(p).map_err(|error| error.to_string())
+    }
+
+    /// Typed service-facing variant of [`Self::try_compile`].
+    pub fn try_compile_typed(p: &ScriptedProduct) -> Result<Self, ScriptError> {
         let program = Self::compile(p);
-        program.validate().map(|()| program)
+        program.validate_typed().map(|()| program)
     }
 
     /// Validate stack balance, variable bounds, and event-step references.
@@ -60,6 +73,15 @@ impl BytecodeProgram {
     /// callers that deserialize or assemble opcodes should call this method
     /// before evaluation.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_string()
+    }
+
+    /// Typed service-facing variant of [`Self::validate`].
+    pub fn validate_typed(&self) -> Result<(), ScriptError> {
+        self.validate_string().map_err(ScriptError::InvalidProgram)
+    }
+
+    fn validate_string(&self) -> Result<(), String> {
         let mut previous_time = None;
         for (index, &time) in self.times.iter().enumerate() {
             if !time.is_finite() {

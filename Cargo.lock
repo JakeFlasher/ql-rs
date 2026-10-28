@@ -536,6 +536,7 @@ dependencies = [
  "ql-ad",
  "ql-mc",
  "ql-vol",
+ "thiserror",
 ]
 
 [[package]]

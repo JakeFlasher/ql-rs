@@ -8,6 +8,7 @@ description = "Declarative payoff scripting VM"
 keywords=["finance","scripting"]
 categories=["finance"]
 [dependencies]
+thiserror.workspace = true
 ql-ad.workspace = true
 ql-mc.workspace = true
 ql-vol.workspace = true
