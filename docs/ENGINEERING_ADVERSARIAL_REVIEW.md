@@ -92,11 +92,11 @@ exist, but the safe path is not consistently the default. `BytecodeProgram`
 also exposes public fields and has no validation phase; a manually constructed
 malformed program can reach VM panics.
 
-**Review policy:** do not remove the fast infallible wrappers in this pass,
-because that is an API/behavior change. Future API work should make
-`try_*`/validated bytecode the primary integration path, document `Errors` and
-`Panics` sections in rustdoc, and reserve `expect` for proven internal
-invariants.
+**Safe action taken:** `BytecodeProgram::validate` and `try_compile` now make
+the validated bytecode boundary explicit, and the VM documents its panic
+contract. The fast infallible wrappers remain for compatibility. Future API
+work should make `try_*`/validated paths primary and reserve `expect` for
+proven internal invariants.
 
 ### F-04 — Silent fallback can conceal calibration failure (high, mitigated)
 

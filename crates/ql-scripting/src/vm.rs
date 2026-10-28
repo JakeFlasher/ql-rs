@@ -40,12 +40,105 @@ impl BytecodeProgram {
                 compile_stmt(st, &mut ops);
             }
         }
-        Self {
+        let program = Self {
             ops,
             times: p.event_steps.iter().map(|x| x.time).collect(),
             num_vars: p.num_vars,
-        }
+        };
+        debug_assert!(program.validate().is_ok());
+        program
     }
+
+    /// Compile and validate a scripted product before it enters a pricing
+    /// service. This is the preferred boundary for externally assembled ASTs.
+    pub fn try_compile(p: &ScriptedProduct) -> Result<Self, String> {
+        let program = Self::compile(p);
+        program.validate().map(|()| program)
+    }
+
+    /// Validate stack balance, variable bounds, and event-step references.
+    ///
+    /// `BytecodeProgram` fields remain public for zero-copy construction, so
+    /// callers that deserialize or assemble opcodes should call this method
+    /// before evaluation.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut depth = 0usize;
+        for (pc, op) in self.ops.iter().enumerate() {
+            let need = |depth: usize, required: usize, opname: &str| {
+                if depth < required {
+                    Err(format!(
+                        "{opname} at pc {pc} needs {required} stack values, found {depth}"
+                    ))
+                } else {
+                    Ok(())
+                }
+            };
+            match *op {
+                OpCode::BeginStep { step_idx } => {
+                    if step_idx >= self.times.len() {
+                        return Err(format!(
+                            "BeginStep at pc {pc} references step {step_idx}, but times has length {}",
+                            self.times.len()
+                        ));
+                    }
+                }
+                OpCode::LoadConst(_) | OpCode::LoadSpot => depth += 1,
+                OpCode::LoadVar(index) => {
+                    if index >= self.num_vars {
+                        return Err(format!(
+                            "LoadVar at pc {pc} references variable {index}, but num_vars is {}",
+                            self.num_vars
+                        ));
+                    }
+                    depth += 1;
+                }
+                OpCode::StoreVar(index) => {
+                    if index >= self.num_vars {
+                        return Err(format!(
+                            "StoreVar at pc {pc} references variable {index}, but num_vars is {}",
+                            self.num_vars
+                        ));
+                    }
+                    need(depth, 1, "StoreVar")?;
+                    depth -= 1;
+                }
+                OpCode::Add
+                | OpCode::Sub
+                | OpCode::Mul
+                | OpCode::Div
+                | OpCode::Max
+                | OpCode::Min => {
+                    need(depth, 2, "binary operation")?;
+                    depth -= 1;
+                }
+                OpCode::SmoothStep(_) => {
+                    need(depth, 2, "SmoothStep")?;
+                    depth -= 1;
+                }
+                OpCode::Pay { .. } => {
+                    need(depth, 1, "Pay")?;
+                    depth -= 1;
+                }
+                OpCode::Autocall { .. } => {
+                    need(depth, 2, "Autocall")?;
+                    depth -= 2;
+                }
+            }
+        }
+        if depth != 0 {
+            return Err(format!("program leaves {depth} values on the stack"));
+        }
+        Ok(())
+    }
+
+    /// Evaluate one path. Call [`Self::validate`] first for programs assembled
+    /// from untrusted or serialized opcodes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the program is malformed, the path is shorter than its event
+    /// steps, or the supplied variable/stack buffers violate the program
+    /// contract.
     pub fn eval_path<T: Real>(
         &self,
         spots: &[T],
