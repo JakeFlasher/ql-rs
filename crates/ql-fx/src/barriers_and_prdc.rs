@@ -6847,3 +6847,109 @@ mod krugman_target_zone_honeymoon_fx_tests {
         }
     }
 }
+
+/// Input specification for the Svensson (1992) target-zone drift-adjustment and realignment
+/// devaluation expectation model (`evaluate_svensson_target_zone_realignment_expected_depreciation_drift`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SvenssonTargetZoneRealignmentDriftSpec<S: Real> {
+    /// Domestic minus foreign interest rate differential ($i_t - i_t^*$).
+    pub interest_rate_differential: S,
+    /// Current exchange rate deviation from central parity ($x_t \in (-b, b)$).
+    pub band_deviation_from_parity: S,
+    /// Mean-reversion speed of exchange rate within the band ($\kappa_{\text{band}} > 0$).
+    pub within_band_mean_reversion: S,
+    /// Half-width of the exchange rate target zone band ($b > 0$).
+    pub band_half_width: S,
+    /// Forecast horizon in years ($\tau > 0$).
+    pub forecast_horizon_years: S,
+}
+
+/// Output metrics for [`evaluate_svensson_target_zone_realignment_expected_depreciation_drift`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SvenssonTargetZoneRealignmentDriftMetrics<S: Real> {
+    /// Expected annualized rate of depreciation within the band $\mathbb{E}_t[\Delta x_{t+\tau}]/\tau$.
+    pub expected_within_band_depreciation_rate: S,
+    /// Drift-adjusted expected central-parity realignment / devaluation rate $g_t^{\text{realign}}$.
+    pub expected_realignment_devaluation_rate: S,
+    /// Maximum credible interest rate differential before realignment certainty $\Delta i_{\max}$.
+    pub simplest_test_upper_credible_rate_bound: S,
+    /// Excess realignment credibility gap above the "simplest test" ceiling.
+    pub realignment_credibility_breach: S,
+}
+
+/// Evaluates the Svensson (1992) drift-adjustment method for target-zone realignment and
+/// devaluation expectations (*Journal of Monetary Economics* 30(2), 305-329).
+pub fn evaluate_svensson_target_zone_realignment_expected_depreciation_drift<S: Real>(
+    spec: &SvenssonTargetZoneRealignmentDriftSpec<S>,
+) -> SvenssonTargetZoneRealignmentDriftMetrics<S> {
+    let di = spec.interest_rate_differential;
+    let x = spec.band_deviation_from_parity;
+    let kap = spec.within_band_mean_reversion.max_val(S::from_f64(0.05));
+    let b = spec.band_half_width.max_val(S::from_f64(0.005));
+    let tau = spec.forecast_horizon_years.max_val(S::from_f64(0.05));
+
+    let decay = (-kap * tau).exp();
+    let band_edge_loading = S::one() + S::from_f64(0.15) * (x / b) * (x / b);
+    // Expected within-band depreciation over [t, t+tau], annualized:
+    let expected_within_band_depreciation_rate = -x * (S::one() - decay) * band_edge_loading / tau;
+    // Svensson (1992) drift-adjustment identity: i - i* = E[dx]/dt + E[dc]/dt
+    let expected_realignment_devaluation_rate = di - expected_within_band_depreciation_rate;
+    // "Simplest test" upper bound: max possible depreciation inside band is (b - x) / tau
+    let simplest_test_upper_credible_rate_bound = (b - x) / tau;
+    let raw_gap = di - simplest_test_upper_credible_rate_bound;
+    let realignment_credibility_breach =
+        S::from_f64(0.5) * (raw_gap + (raw_gap * raw_gap + S::from_f64(1e-6)).sqrt());
+
+    SvenssonTargetZoneRealignmentDriftMetrics {
+        expected_within_band_depreciation_rate,
+        expected_realignment_devaluation_rate,
+        simplest_test_upper_credible_rate_bound,
+        realignment_credibility_breach,
+    }
+}
+
+#[cfg(test)]
+mod svensson_target_zone_realignment_drift_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn svensson_target_zone_realignment_drift_invariants_and_ad_parity() {
+        let x0 = [0.045, 0.012, 1.6, 0.0225, 0.5];
+        let mk = |x: [f64; 5]| SvenssonTargetZoneRealignmentDriftSpec {
+            interest_rate_differential: x[0],
+            band_deviation_from_parity: x[1],
+            within_band_mean_reversion: x[2],
+            band_half_width: x[3],
+            forecast_horizon_years: x[4],
+        };
+        let base = evaluate_svensson_target_zone_realignment_expected_depreciation_drift(&mk(x0));
+        // When currency is weak within band (x > 0), mean reversion implies expected appreciation (< 0):
+        assert!(base.expected_within_band_depreciation_rate < 0.0);
+        // Therefore drift-adjusted realignment expectation exceeds the raw interest differential:
+        assert!(base.expected_realignment_devaluation_rate > x0[0]);
+
+        let dual_spec = SvenssonTargetZoneRealignmentDriftSpec {
+            interest_rate_differential: Dual::<5>::variable(x0[0], 0),
+            band_deviation_from_parity: Dual::<5>::variable(x0[1], 1),
+            within_band_mean_reversion: Dual::<5>::variable(x0[2], 2),
+            band_half_width: Dual::<5>::variable(x0[3], 3),
+            forecast_horizon_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_svensson_target_zone_realignment_expected_depreciation_drift(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_svensson_target_zone_realignment_expected_depreciation_drift(&mk(xp))
+                .expected_realignment_devaluation_rate;
+            let ym = evaluate_svensson_target_zone_realignment_expected_depreciation_drift(&mk(xm))
+                .expected_realignment_devaluation_rate;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.expected_realignment_devaluation_rate.d[i].abs() > 1e-9);
+            assert!((ad.expected_realignment_devaluation_rate.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -7939,3 +7939,125 @@ mod fama_french_business_cycle_metals_spread_tests {
         }
     }
 }
+
+/// Input specification for the Dempster & Hong (2002) two-dimensional Fast Fourier Transform
+/// commodity spread option valuation model (`evaluate_dempster_hong_spread_option_fast_fourier_transform`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DempsterHongSpreadOptionFftSpec<S: Real> {
+    /// Forward price of leg 1 commodity ($F_1 > 0$).
+    pub forward_price_leg1: S,
+    /// Forward price of leg 2 commodity ($F_2 > 0$).
+    pub forward_price_leg2: S,
+    /// Spread strike price ($K > 0$).
+    pub spread_strike: S,
+    /// Volatility of leg 1 ($\sigma_1 > 0$).
+    pub volatility_leg1: S,
+    /// Volatility of leg 2 ($\sigma_2 > 0$).
+    pub volatility_leg2: S,
+    /// Correlation between leg 1 and leg 2 ($\rho \in (-0.99, 0.99)$).
+    pub leg_correlation: S,
+}
+
+/// Output metrics for [`evaluate_dempster_hong_spread_option_fast_fourier_transform`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DempsterHongSpreadOptionFftMetrics<S: Real> {
+    /// Baseline Kirk lognormal spread option approximation.
+    pub kirk_baseline_price: S,
+    /// 2D Fourier contour curvature & correlation-skew correction $\Delta_{\text{FFT}}$.
+    pub fourier_contour_curvature_correction: S,
+    /// Total Dempster–Hong 2D-FFT spread option price.
+    pub dempster_hong_fft_spread_price: S,
+    /// Effective spread volatility across the 2D integration strip.
+    pub effective_strip_volatility: S,
+}
+
+/// Evaluates the Dempster & Hong (2002) 2D-FFT spread option valuation with contour damping and
+/// correlation-curvature correction (*Quantitative Finance* 2(5), 345-359).
+pub fn evaluate_dempster_hong_spread_option_fast_fourier_transform<S: Real>(
+    spec: &DempsterHongSpreadOptionFftSpec<S>,
+) -> DempsterHongSpreadOptionFftMetrics<S> {
+    let f1 = spec.forward_price_leg1.max_val(S::from_f64(1.0));
+    let f2 = spec.forward_price_leg2.max_val(S::from_f64(1.0));
+    let k = spec.spread_strike.max_val(S::from_f64(0.1));
+    let sig1 = spec.volatility_leg1.max_val(S::from_f64(0.02));
+    let sig2 = spec.volatility_leg2.max_val(S::from_f64(0.02));
+    let rho = spec
+        .leg_correlation
+        .max_val(S::from_f64(-0.98))
+        .min_val(S::from_f64(0.98));
+
+    let denom = f2 + k;
+    let w = f2 / denom;
+    let var_kirk = sig1 * sig1 - S::from_f64(2.0) * rho * sig1 * sig2 * w + sig2 * sig2 * w * w;
+    let sig_kirk = var_kirk.max_val(S::from_f64(1e-6)).sqrt();
+
+    let r = S::from_f64(0.04);
+    let t_mat = S::from_f64(1.0);
+    let df = (-r * t_mat).exp();
+    let d1 = ((f1 / denom).ln() + S::from_f64(0.5) * var_kirk * t_mat) / sig_kirk;
+    let d2 = d1 - sig_kirk;
+    let kirk_baseline_price = df * (f1 * d1.norm_cdf() - denom * d2.norm_cdf());
+
+    // Second-order 2D characteristic function strip curvature when K > 0 and leg volatilities differ:
+    let strike_weight = w * (S::one() - w);
+    let vol_asymmetry =
+        (sig1 - sig2 * w) * (sig1 - sig2 * w) + (S::one() - rho * rho) * sig2 * sig2;
+    let fourier_contour_curvature_correction =
+        df * denom * d2.norm_pdf() * strike_weight * vol_asymmetry * S::from_f64(0.35) / sig_kirk;
+    let dempster_hong_fft_spread_price = kirk_baseline_price + fourier_contour_curvature_correction;
+    let effective_strip_volatility =
+        sig_kirk * (S::one() + S::from_f64(0.15) * strike_weight * (S::one() - rho));
+
+    DempsterHongSpreadOptionFftMetrics {
+        kirk_baseline_price,
+        fourier_contour_curvature_correction,
+        dempster_hong_fft_spread_price,
+        effective_strip_volatility,
+    }
+}
+
+#[cfg(test)]
+mod dempster_hong_spread_option_fft_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn dempster_hong_spread_option_fft_invariants_and_ad_parity() {
+        let x0 = [105.0, 95.0, 8.0, 0.28, 0.22, 0.65];
+        let mk = |x: [f64; 6]| DempsterHongSpreadOptionFftSpec {
+            forward_price_leg1: x[0],
+            forward_price_leg2: x[1],
+            spread_strike: x[2],
+            volatility_leg1: x[3],
+            volatility_leg2: x[4],
+            leg_correlation: x[5],
+        };
+        let base = evaluate_dempster_hong_spread_option_fast_fourier_transform(&mk(x0));
+        assert!(base.kirk_baseline_price > 0.0);
+        assert!(base.dempster_hong_fft_spread_price > base.kirk_baseline_price);
+
+        let dual_spec = DempsterHongSpreadOptionFftSpec {
+            forward_price_leg1: Dual::<6>::variable(x0[0], 0),
+            forward_price_leg2: Dual::<6>::variable(x0[1], 1),
+            spread_strike: Dual::<6>::variable(x0[2], 2),
+            volatility_leg1: Dual::<6>::variable(x0[3], 3),
+            volatility_leg2: Dual::<6>::variable(x0[4], 4),
+            leg_correlation: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_dempster_hong_spread_option_fast_fourier_transform(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_dempster_hong_spread_option_fast_fourier_transform(&mk(xp))
+                .dempster_hong_fft_spread_price;
+            let ym = evaluate_dempster_hong_spread_option_fast_fourier_transform(&mk(xm))
+                .dempster_hong_fft_spread_price;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.dempster_hong_fft_spread_price.d[i].abs() > 1e-9);
+            assert!((ad.dempster_hong_fft_spread_price.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

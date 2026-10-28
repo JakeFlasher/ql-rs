@@ -13794,3 +13794,118 @@ mod duffie_liu_floating_fixed_spread_tests {
         }
     }
 }
+
+/// Input specification for the Jarrow & Turnbull (1997) integrated credit and market risk model for
+/// interest-rate vs cross-currency defaultable swaps
+/// (`evaluate_jarrow_turnbull_defaultable_swap_cross_currency_credit`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JarrowTurnbullDefaultableCrossCurrencySwapSpec<S: Real> {
+    /// Counterparty default hazard intensity ($\lambda_C > 0$).
+    pub counterparty_hazard_rate: S,
+    /// Annualized domestic interest-rate volatility ($\sigma_r > 0$).
+    pub interest_rate_volatility: S,
+    /// Annualized spot FX rate volatility ($\sigma_{\text{FX}} > 0$).
+    pub fx_exchange_rate_volatility: S,
+    /// Correlation between FX rate and counterparty default hazard ($\rho_{\text{FX},\lambda} \in (-1, 1)$).
+    pub fx_hazard_wrong_way_correlation: S,
+    /// Swap maturity in years ($T > 0$).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_jarrow_turnbull_defaultable_swap_cross_currency_credit`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JarrowTurnbullDefaultableCrossCurrencySwapMetrics<S: Real> {
+    /// Vulnerable single-currency interest-rate swap CVA spread in bps.
+    pub single_currency_irs_cva_bps: S,
+    /// Vulnerable cross-currency swap (`XCCS`) CVA spread in bps (including notional principal exchange).
+    pub cross_currency_swap_cva_bps: S,
+    /// Ratio of XCCS CVA to single-currency IRS CVA ($> 1$ due to terminal notional exchange).
+    pub xccs_to_irs_cva_multiplier: S,
+    /// Wrong-way FX-credit correlation surcharge in bps.
+    pub wrong_way_fx_credit_surcharge_bps: S,
+}
+
+/// Evaluates the Jarrow & Turnbull (1997) integrated market-and-credit risk valuation of
+/// single-currency vs cross-currency swaps (*Journal of Banking & Finance* 21(11-12), 1609-1629).
+pub fn evaluate_jarrow_turnbull_defaultable_swap_cross_currency_credit<S: Real>(
+    spec: &JarrowTurnbullDefaultableCrossCurrencySwapSpec<S>,
+) -> JarrowTurnbullDefaultableCrossCurrencySwapMetrics<S> {
+    let lam = spec.counterparty_hazard_rate.max_val(S::from_f64(0.001));
+    let sig_r = spec.interest_rate_volatility.max_val(S::from_f64(0.002));
+    let sig_fx = spec.fx_exchange_rate_volatility.max_val(S::from_f64(0.01));
+    let rho_wwr = spec
+        .fx_hazard_wrong_way_correlation
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+    let t_mat = spec.maturity_years.max_val(S::from_f64(0.5));
+
+    let lgd = S::from_f64(0.60);
+    let pdf0 = S::zero().norm_pdf();
+    let irs_ee_fraction = S::from_f64(0.45) * pdf0 * sig_r * t_mat.powf(1.5);
+    let single_currency_irs_cva_bps = S::from_f64(10_000.0) * lgd * lam * irs_ee_fraction;
+
+    let fx_notional_ee_fraction = pdf0 * sig_fx * (S::from_f64(0.66) * t_mat).sqrt();
+    let wrong_way_fx_credit_surcharge_bps = S::from_f64(10_000.0)
+        * lgd
+        * lam
+        * fx_notional_ee_fraction
+        * S::from_f64(0.45)
+        * rho_wwr
+        * sig_fx
+        * t_mat.sqrt();
+    let cross_currency_swap_cva_bps = single_currency_irs_cva_bps
+        + S::from_f64(10_000.0) * lgd * lam * fx_notional_ee_fraction
+        + wrong_way_fx_credit_surcharge_bps;
+    let xccs_to_irs_cva_multiplier = cross_currency_swap_cva_bps / single_currency_irs_cva_bps;
+
+    JarrowTurnbullDefaultableCrossCurrencySwapMetrics {
+        single_currency_irs_cva_bps,
+        cross_currency_swap_cva_bps,
+        xccs_to_irs_cva_multiplier,
+        wrong_way_fx_credit_surcharge_bps,
+    }
+}
+
+#[cfg(test)]
+mod jarrow_turnbull_defaultable_cross_currency_swap_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn jarrow_turnbull_defaultable_cross_currency_swap_invariants_and_ad_parity() {
+        let x0 = [0.022, 0.012, 0.11, 0.35, 5.0];
+        let mk = |x: [f64; 5]| JarrowTurnbullDefaultableCrossCurrencySwapSpec {
+            counterparty_hazard_rate: x[0],
+            interest_rate_volatility: x[1],
+            fx_exchange_rate_volatility: x[2],
+            fx_hazard_wrong_way_correlation: x[3],
+            maturity_years: x[4],
+        };
+        let base = evaluate_jarrow_turnbull_defaultable_swap_cross_currency_credit(&mk(x0));
+        assert!(base.cross_currency_swap_cva_bps > base.single_currency_irs_cva_bps);
+        assert!(base.xccs_to_irs_cva_multiplier > 2.0);
+
+        let dual_spec = JarrowTurnbullDefaultableCrossCurrencySwapSpec {
+            counterparty_hazard_rate: Dual::<5>::variable(x0[0], 0),
+            interest_rate_volatility: Dual::<5>::variable(x0[1], 1),
+            fx_exchange_rate_volatility: Dual::<5>::variable(x0[2], 2),
+            fx_hazard_wrong_way_correlation: Dual::<5>::variable(x0[3], 3),
+            maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_jarrow_turnbull_defaultable_swap_cross_currency_credit(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_jarrow_turnbull_defaultable_swap_cross_currency_credit(&mk(xp))
+                .cross_currency_swap_cva_bps;
+            let ym = evaluate_jarrow_turnbull_defaultable_swap_cross_currency_credit(&mk(xm))
+                .cross_currency_swap_cva_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.cross_currency_swap_cva_bps.d[i].abs() > 1e-9);
+            assert!((ad.cross_currency_swap_cva_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

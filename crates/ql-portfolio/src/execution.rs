@@ -11564,3 +11564,118 @@ mod hasbrouck_var_trade_information_tests {
         }
     }
 }
+
+/// Input specification for the Breen, Hodrick & Korajczyk (2002) net share turnover and cross-sectional
+/// equity price impact prediction model (`evaluate_breen_hodrick_korajczyk_equity_turnover_net_order_flow_impact`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BreenHodrickKorajczykTurnoverImpactSpec<S: Real> {
+    /// Net buyer-initiated minus seller-initiated share turnover in percent of shares outstanding ($\text{NTO}_t$).
+    pub net_share_turnover_pct: S,
+    /// Log market capitalization proxy ($\ln(\text{MktCap}) > 0$).
+    pub log_market_capitalization: S,
+    /// Institutional ownership fraction ($I_{\text{inst}} \in (0, 1)$).
+    pub institutional_ownership_fraction: S,
+    /// Recent return volatility ($\sigma_{\text{ret}} > 0$).
+    pub recent_return_volatility: S,
+    /// Quoted proportional bid-ask spread in bps ($s_{\text{quoted}} > 0$).
+    pub quoted_spread_bps: S,
+}
+
+/// Output metrics for [`evaluate_breen_hodrick_korajczyk_equity_turnover_net_order_flow_impact`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BreenHodrickKorajczykTurnoverImpactMetrics<S: Real> {
+    /// Predicted BHK price-impact elasticity $\beta_{\text{BHK}}$ (bps per $0.1\%$ net turnover).
+    pub predicted_turnover_impact_slope: S,
+    /// Expected execution price impact in bps for the given net turnover block.
+    pub expected_price_impact_bps: S,
+    /// Maximum zero-threshold trade size (in $\%$ of shares outstanding) keeping impact below $25$ bps.
+    pub twenty_five_bps_capacity_turnover_pct: S,
+    /// Adverse selection share of total execution cost.
+    pub adverse_selection_cost_share: S,
+}
+
+/// Evaluates the Breen, Hodrick & Korajczyk (2002) cross-sectional equity net turnover and
+/// price impact prediction model (*Journal of Financial Markets* 5(2), 155-186).
+pub fn evaluate_breen_hodrick_korajczyk_equity_turnover_net_order_flow_impact<S: Real>(
+    spec: &BreenHodrickKorajczykTurnoverImpactSpec<S>,
+) -> BreenHodrickKorajczykTurnoverImpactMetrics<S> {
+    let nto = spec.net_share_turnover_pct.max_val(S::from_f64(0.005));
+    let ln_cap = spec.log_market_capitalization.max_val(S::from_f64(1.0));
+    let inst = spec
+        .institutional_ownership_fraction
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let sig = spec.recent_return_volatility.max_val(S::from_f64(0.02));
+    let q_spread = spec.quoted_spread_bps.max_val(S::from_f64(0.5));
+
+    // Larger market cap and higher institutional ownership deepen book resilience and reduce beta_BHK:
+    let predicted_turnover_impact_slope = (S::from_f64(145.0) * sig / ln_cap)
+        * (S::one() - S::from_f64(0.38) * inst)
+        + S::from_f64(0.45) * q_spread;
+    let expected_price_impact_bps =
+        S::from_f64(0.5) * q_spread + predicted_turnover_impact_slope * (nto * S::from_f64(10.0));
+    let twenty_five_bps_capacity_turnover_pct = (S::from_f64(25.0) - S::from_f64(0.5) * q_spread)
+        .max_val(S::from_f64(1.0))
+        / (predicted_turnover_impact_slope * S::from_f64(10.0));
+    let adverse_selection_cost_share =
+        (expected_price_impact_bps - S::from_f64(0.5) * q_spread) / expected_price_impact_bps;
+
+    BreenHodrickKorajczykTurnoverImpactMetrics {
+        predicted_turnover_impact_slope,
+        expected_price_impact_bps,
+        twenty_five_bps_capacity_turnover_pct,
+        adverse_selection_cost_share,
+    }
+}
+
+#[cfg(test)]
+mod breen_hodrick_korajczyk_turnover_impact_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn breen_hodrick_korajczyk_turnover_impact_invariants_and_ad_parity() {
+        let x0 = [0.25, 8.5, 0.68, 0.26, 6.0];
+        let mk = |x: [f64; 5]| BreenHodrickKorajczykTurnoverImpactSpec {
+            net_share_turnover_pct: x[0],
+            log_market_capitalization: x[1],
+            institutional_ownership_fraction: x[2],
+            recent_return_volatility: x[3],
+            quoted_spread_bps: x[4],
+        };
+        let base = evaluate_breen_hodrick_korajczyk_equity_turnover_net_order_flow_impact(&mk(x0));
+        assert!(base.predicted_turnover_impact_slope > 0.0);
+        assert!(base.adverse_selection_cost_share > 0.0 && base.adverse_selection_cost_share < 1.0);
+
+        let mut larger_cap = x0;
+        larger_cap[1] = 10.5;
+        let r_large =
+            evaluate_breen_hodrick_korajczyk_equity_turnover_net_order_flow_impact(&mk(larger_cap));
+        assert!(r_large.predicted_turnover_impact_slope < base.predicted_turnover_impact_slope);
+
+        let dual_spec = BreenHodrickKorajczykTurnoverImpactSpec {
+            net_share_turnover_pct: Dual::<5>::variable(x0[0], 0),
+            log_market_capitalization: Dual::<5>::variable(x0[1], 1),
+            institutional_ownership_fraction: Dual::<5>::variable(x0[2], 2),
+            recent_return_volatility: Dual::<5>::variable(x0[3], 3),
+            quoted_spread_bps: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_breen_hodrick_korajczyk_equity_turnover_net_order_flow_impact(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp =
+                evaluate_breen_hodrick_korajczyk_equity_turnover_net_order_flow_impact(&mk(xp))
+                    .expected_price_impact_bps;
+            let ym =
+                evaluate_breen_hodrick_korajczyk_equity_turnover_net_order_flow_impact(&mk(xm))
+                    .expected_price_impact_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.expected_price_impact_bps.d[i].abs() > 1e-9);
+            assert!((ad.expected_price_impact_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

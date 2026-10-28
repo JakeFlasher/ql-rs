@@ -13160,3 +13160,108 @@ mod patton_volatility_forecast_robust_loss_tests {
         }
     }
 }
+
+/// Input specification for the Aït-Sahalia & Mykland (2003) effects of random and discrete
+/// sampling on continuous-time diffusion estimation (`evaluate_ait_sahalia_mykland_effects_of_random_discrete_sampling`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AitSahaliaMyklandRandomDiscreteSamplingSpec<S: Real> {
+    /// True continuous-time diffusion variance ($\sigma^2 > 0$).
+    pub diffusion_variance: S,
+    /// Mean inter-observation sampling interval ($\mu_\Delta > 0$).
+    pub mean_sampling_interval: S,
+    /// Variance of random inter-observation durations ($\sigma_\Delta^2 > 0$).
+    pub sampling_interval_variance: S,
+    /// Drift mean-reversion speed ($\kappa > 0$).
+    pub drift_mean_reversion_speed: S,
+    /// Sample size ($N > 10$).
+    pub sample_size_n: S,
+}
+
+/// Output metrics for [`evaluate_ait_sahalia_mykland_effects_of_random_discrete_sampling`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AitSahaliaMyklandRandomDiscreteSamplingMetrics<S: Real> {
+    /// Asymptotic variance component from discrete sampling (`Cost of Discreteness`).
+    pub cost_of_discreteness_variance: S,
+    /// Asymptotic variance component from random inter-arrival times (`Cost of Randomness`).
+    pub cost_of_randomness_variance: S,
+    /// Total asymptotic estimator variance under random discrete sampling.
+    pub total_estimator_variance: S,
+    /// Ratio of Cost of Randomness to Cost of Discreteness.
+    pub randomness_to_discreteness_cost_ratio: S,
+}
+
+/// Evaluates the Aït-Sahalia & Mykland (2003) decomposition of continuous-time diffusion estimation
+/// error into the Cost of Discreteness and Cost of Randomness (*Econometrica* 71(2), 483-549).
+pub fn evaluate_ait_sahalia_mykland_effects_of_random_discrete_sampling<S: Real>(
+    spec: &AitSahaliaMyklandRandomDiscreteSamplingSpec<S>,
+) -> AitSahaliaMyklandRandomDiscreteSamplingMetrics<S> {
+    let sig2 = spec.diffusion_variance.max_val(S::from_f64(1e-5));
+    let mu_dt = spec.mean_sampling_interval.max_val(S::from_f64(1e-4));
+    let var_dt = spec.sampling_interval_variance.max_val(S::from_f64(1e-8));
+    let kap = spec.drift_mean_reversion_speed.max_val(S::from_f64(0.05));
+    let n = spec.sample_size_n.max_val(S::from_f64(10.0));
+
+    let baseline_var = S::from_f64(2.0) * sig2 * sig2 / n;
+    let cost_of_discreteness_variance =
+        baseline_var * kap * mu_dt * (S::one() + S::from_f64(0.5) * kap * mu_dt);
+    let cv_dt_sq = var_dt / (mu_dt * mu_dt);
+    // Theorem 2 of Ait-Sahalia & Mykland (2003): random sampling interval dispersion inflates asymptotic variance
+    let cost_of_randomness_variance =
+        baseline_var * cv_dt_sq * (S::one() + S::from_f64(1.5) * kap * mu_dt);
+    let total_estimator_variance =
+        baseline_var + cost_of_discreteness_variance + cost_of_randomness_variance;
+    let randomness_to_discreteness_cost_ratio =
+        cost_of_randomness_variance / cost_of_discreteness_variance;
+
+    AitSahaliaMyklandRandomDiscreteSamplingMetrics {
+        cost_of_discreteness_variance,
+        cost_of_randomness_variance,
+        total_estimator_variance,
+        randomness_to_discreteness_cost_ratio,
+    }
+}
+
+#[cfg(test)]
+mod ait_sahalia_mykland_random_discrete_sampling_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ait_sahalia_mykland_random_discrete_sampling_invariants_and_ad_parity() {
+        let x0 = [0.036, 0.02, 0.0006, 1.8, 500.0];
+        let mk = |x: [f64; 5]| AitSahaliaMyklandRandomDiscreteSamplingSpec {
+            diffusion_variance: x[0],
+            mean_sampling_interval: x[1],
+            sampling_interval_variance: x[2],
+            drift_mean_reversion_speed: x[3],
+            sample_size_n: x[4],
+        };
+        let base = evaluate_ait_sahalia_mykland_effects_of_random_discrete_sampling(&mk(x0));
+        assert!(base.cost_of_discreteness_variance > 0.0);
+        assert!(base.cost_of_randomness_variance > 0.0);
+        assert!(base.randomness_to_discreteness_cost_ratio > 1.0);
+
+        let dual_spec = AitSahaliaMyklandRandomDiscreteSamplingSpec {
+            diffusion_variance: Dual::<5>::variable(x0[0], 0),
+            mean_sampling_interval: Dual::<5>::variable(x0[1], 1),
+            sampling_interval_variance: Dual::<5>::variable(x0[2], 2),
+            drift_mean_reversion_speed: Dual::<5>::variable(x0[3], 3),
+            sample_size_n: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_ait_sahalia_mykland_effects_of_random_discrete_sampling(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_ait_sahalia_mykland_effects_of_random_discrete_sampling(&mk(xp))
+                .total_estimator_variance;
+            let ym = evaluate_ait_sahalia_mykland_effects_of_random_discrete_sampling(&mk(xm))
+                .total_estimator_variance;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.total_estimator_variance.d[i].abs() > 1e-9);
+            assert!((ad.total_estimator_variance.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

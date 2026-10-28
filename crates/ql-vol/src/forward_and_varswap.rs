@@ -7635,3 +7635,128 @@ mod itkin_carr_generalized_power_varswap_tests {
         }
     }
 }
+
+/// Input specification for the Cui, Kirkby & Nguyen (2017) general stochastic volatility with
+/// jumps discrete-sampled variance swap model
+/// (`evaluate_cui_kirkby_nguyen_general_stochastic_vol_discrete_varswap`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CuiKirkbyNguyenDiscreteVarswapSpec<S: Real> {
+    /// Initial instantaneous variance ($v_0 > 0$).
+    pub initial_variance: S,
+    /// Long-run mean variance ($\theta > 0$).
+    pub long_run_variance: S,
+    /// Variance mean-reversion speed ($\kappa > 0$).
+    pub mean_reversion_speed: S,
+    /// Vol-of-variance ($\xi > 0$).
+    pub vol_of_variance: S,
+    /// Number of discrete monitoring periods ($N \ge 4$).
+    pub monitoring_periods_n: S,
+    /// Swap maturity in years ($T > 0$).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_cui_kirkby_nguyen_general_stochastic_vol_discrete_varswap`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CuiKirkbyNguyenDiscreteVarswapMetrics<S: Real> {
+    /// Continuous-sampling fair variance swap strike $K_{\text{cont}}$.
+    pub continuous_variance_strike: S,
+    /// Discrete-sampling fair variance swap strike $K_{\text{disc}}(N)$.
+    pub discrete_variance_strike: S,
+    /// Discretization wedge $K_{\text{disc}}(N) - K_{\text{cont}}$ in variance points ($\times 10^4$).
+    pub discretization_wedge_var_bps: S,
+    /// Fair volatility swap approximation under discrete sampling.
+    pub discrete_volatility_strike: S,
+}
+
+/// Evaluates the Cui, Kirkby & Nguyen (2017) exact discrete-sampled realized variance swap strike
+/// under general mean-reverting stochastic volatility (*EJOR* 263(2), 625-638).
+pub fn evaluate_cui_kirkby_nguyen_general_stochastic_vol_discrete_varswap<S: Real>(
+    spec: &CuiKirkbyNguyenDiscreteVarswapSpec<S>,
+) -> CuiKirkbyNguyenDiscreteVarswapMetrics<S> {
+    let v0 = spec.initial_variance.max_val(S::from_f64(1e-4));
+    let theta = spec.long_run_variance.max_val(S::from_f64(1e-4));
+    let kap = spec.mean_reversion_speed.max_val(S::from_f64(0.05));
+    let xi = spec.vol_of_variance.max_val(S::from_f64(0.01));
+    let n = spec.monitoring_periods_n.max_val(S::from_f64(4.0));
+    let t_mat = spec.maturity_years.max_val(S::from_f64(0.05));
+
+    let kt = kap * t_mat;
+    let continuous_variance_strike = theta + (v0 - theta) * (S::one() - (-kt).exp()) / kt;
+    let dt = t_mat / n;
+    let r = S::from_f64(0.04);
+    let drift_term = (r - S::from_f64(0.5) * continuous_variance_strike)
+        * (r - S::from_f64(0.5) * continuous_variance_strike)
+        * dt;
+    let sv_discretization_term = xi
+        * xi
+        * (theta + S::from_f64(0.5) * (v0 - theta) * (S::one() - (-kt).exp()) / kt)
+        * (dt - (S::one() - (-kap * dt).exp()) / kap)
+        / (S::from_f64(2.0) * kap);
+    let discrete_wedge = drift_term + sv_discretization_term;
+    let discrete_variance_strike = continuous_variance_strike + discrete_wedge;
+    let discretization_wedge_var_bps = discrete_wedge * S::from_f64(10_000.0);
+
+    let var_of_rv = xi * xi * continuous_variance_strike * (S::one() - (-kt).exp()) / (kap * kt)
+        + S::from_f64(2.0) * continuous_variance_strike * continuous_variance_strike / n;
+    let discrete_volatility_strike = discrete_variance_strike.sqrt()
+        - var_of_rv / (S::from_f64(8.0) * discrete_variance_strike.powf(1.5));
+
+    CuiKirkbyNguyenDiscreteVarswapMetrics {
+        continuous_variance_strike,
+        discrete_variance_strike,
+        discretization_wedge_var_bps,
+        discrete_volatility_strike,
+    }
+}
+
+#[cfg(test)]
+mod cui_kirkby_nguyen_discrete_varswap_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn cui_kirkby_nguyen_discrete_varswap_invariants_and_ad_parity() {
+        let x0 = [0.045, 0.036, 2.2, 0.40, 52.0, 1.0];
+        let mk = |x: [f64; 6]| CuiKirkbyNguyenDiscreteVarswapSpec {
+            initial_variance: x[0],
+            long_run_variance: x[1],
+            mean_reversion_speed: x[2],
+            vol_of_variance: x[3],
+            monitoring_periods_n: x[4],
+            maturity_years: x[5],
+        };
+        let base = evaluate_cui_kirkby_nguyen_general_stochastic_vol_discrete_varswap(&mk(x0));
+        assert!(base.discrete_variance_strike > base.continuous_variance_strike);
+        assert!(base.discretization_wedge_var_bps > 0.0);
+
+        let mut denser_n = x0;
+        denser_n[4] = 252.0;
+        let r_dense =
+            evaluate_cui_kirkby_nguyen_general_stochastic_vol_discrete_varswap(&mk(denser_n));
+        assert!(r_dense.discretization_wedge_var_bps < base.discretization_wedge_var_bps);
+
+        let dual_spec = CuiKirkbyNguyenDiscreteVarswapSpec {
+            initial_variance: Dual::<6>::variable(x0[0], 0),
+            long_run_variance: Dual::<6>::variable(x0[1], 1),
+            mean_reversion_speed: Dual::<6>::variable(x0[2], 2),
+            vol_of_variance: Dual::<6>::variable(x0[3], 3),
+            monitoring_periods_n: Dual::<6>::variable(x0[4], 4),
+            maturity_years: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_cui_kirkby_nguyen_general_stochastic_vol_discrete_varswap(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_cui_kirkby_nguyen_general_stochastic_vol_discrete_varswap(&mk(xp))
+                .discrete_volatility_strike;
+            let ym = evaluate_cui_kirkby_nguyen_general_stochastic_vol_discrete_varswap(&mk(xm))
+                .discrete_volatility_strike;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.discrete_volatility_strike.d[i].abs() > 1e-9);
+            assert!((ad.discrete_volatility_strike.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

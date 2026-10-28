@@ -7195,3 +7195,122 @@ mod poole_rasche_thornton_policy_anticipation_tests {
         }
     }
 }
+
+/// Input specification for the Backus & Zin (1994) reverse-engineered ARMA pricing kernel yield
+/// curve and forward-volatility hump model (`evaluate_backus_zin_reverse_engineering_arma_yield_curve`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BackusZinArmaYieldCurveSpec<S: Real> {
+    /// Unconditional mean log pricing kernel drift ($\mu > 0$).
+    pub unconditional_kernel_drift: S,
+    /// Autoregressive persistence parameter of pricing kernel innovations ($\phi \in (0.05, 0.98)$).
+    pub kernel_ar_persistence_phi: S,
+    /// Moving-average innovation loading ($\theta_1$).
+    pub kernel_ma_loading_theta: S,
+    /// Pricing kernel innovation standard deviation ($\sigma_\varepsilon > 0$).
+    pub kernel_innovation_volatility: S,
+    /// Bond maturity horizon in years ($T > 0$).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_backus_zin_reverse_engineering_arma_yield_curve`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BackusZinArmaYieldCurveMetrics<S: Real> {
+    /// Cumulative moving-average pricing kernel loading $B(T)$ at maturity $T$.
+    pub cumulative_ma_kernel_loading: S,
+    /// Instantaneous / $T$-horizon forward rate $f(T)$.
+    pub arma_forward_rate: S,
+    /// Continuous-time / $T$-horizon zero-coupon bond yield $y(T)$.
+    pub arma_zero_coupon_yield: S,
+    /// Yield innovation volatility $\sigma_y(T)$ at maturity $T$.
+    pub maturity_yield_volatility: S,
+}
+
+/// Evaluates the Backus & Zin (1994) reverse-engineered Wold/ARMA(1,1) pricing kernel yield curve
+/// and forward volatility hump model (*Journal of Monetary Economics* 34(2), 205-226).
+pub fn evaluate_backus_zin_reverse_engineering_arma_yield_curve<S: Real>(
+    spec: &BackusZinArmaYieldCurveSpec<S>,
+) -> BackusZinArmaYieldCurveMetrics<S> {
+    let mu = spec.unconditional_kernel_drift.max_val(S::from_f64(0.005));
+    let phi = spec
+        .kernel_ar_persistence_phi
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.98));
+    let theta = spec.kernel_ma_loading_theta;
+    let sig = spec
+        .kernel_innovation_volatility
+        .max_val(S::from_f64(0.005));
+    let t_mat = spec.maturity_years.max_val(S::from_f64(0.25));
+
+    let b1 = phi + theta;
+    let phi_decay = (-(S::one() - phi) * t_mat).exp();
+    // Cumulative Wold loading B(T) = 1 + b1 * (1 - exp(-(1-phi)*T)) / (1 - phi)
+    let cumulative_ma_kernel_loading = S::one() + b1 * (S::one() - phi_decay) / (S::one() - phi);
+    let arma_forward_rate = mu
+        - S::from_f64(0.5)
+            * cumulative_ma_kernel_loading
+            * cumulative_ma_kernel_loading
+            * sig
+            * sig;
+
+    let avg_b = S::one()
+        + b1 * (S::one() - (S::one() - phi_decay) / ((S::one() - phi) * t_mat)) / (S::one() - phi);
+    let arma_zero_coupon_yield = mu - S::from_f64(0.5) * avg_b * avg_b * sig * sig;
+    let maturity_yield_volatility =
+        sig * (S::one() + b1.abs()) * (S::one() - phi_decay) / ((S::one() - phi) * t_mat);
+
+    BackusZinArmaYieldCurveMetrics {
+        cumulative_ma_kernel_loading,
+        arma_forward_rate,
+        arma_zero_coupon_yield,
+        maturity_yield_volatility,
+    }
+}
+
+#[cfg(test)]
+mod backus_zin_arma_yield_curve_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn backus_zin_arma_yield_curve_invariants_and_ad_parity() {
+        let x0 = [0.065, 0.82, 0.25, 0.085, 5.0];
+        let mk = |x: [f64; 5]| BackusZinArmaYieldCurveSpec {
+            unconditional_kernel_drift: x[0],
+            kernel_ar_persistence_phi: x[1],
+            kernel_ma_loading_theta: x[2],
+            kernel_innovation_volatility: x[3],
+            maturity_years: x[4],
+        };
+        let base = evaluate_backus_zin_reverse_engineering_arma_yield_curve(&mk(x0));
+        assert!(base.cumulative_ma_kernel_loading > 1.0);
+        assert!(base.arma_forward_rate < base.arma_zero_coupon_yield);
+
+        let mut longer_t = x0;
+        longer_t[4] = 10.0;
+        let r_long = evaluate_backus_zin_reverse_engineering_arma_yield_curve(&mk(longer_t));
+        assert!(r_long.maturity_yield_volatility < base.maturity_yield_volatility);
+
+        let dual_spec = BackusZinArmaYieldCurveSpec {
+            unconditional_kernel_drift: Dual::<5>::variable(x0[0], 0),
+            kernel_ar_persistence_phi: Dual::<5>::variable(x0[1], 1),
+            kernel_ma_loading_theta: Dual::<5>::variable(x0[2], 2),
+            kernel_innovation_volatility: Dual::<5>::variable(x0[3], 3),
+            maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_backus_zin_reverse_engineering_arma_yield_curve(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_backus_zin_reverse_engineering_arma_yield_curve(&mk(xp))
+                .arma_zero_coupon_yield;
+            let ym = evaluate_backus_zin_reverse_engineering_arma_yield_curve(&mk(xm))
+                .arma_zero_coupon_yield;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.arma_zero_coupon_yield.d[i].abs() > 1e-9);
+            assert!((ad.arma_zero_coupon_yield.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

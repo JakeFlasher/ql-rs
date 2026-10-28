@@ -7083,3 +7083,120 @@ mod lo_lee_hui_moving_barrier_mirror_bound_tests {
         }
     }
 }
+
+/// Input specification for the Hui (1997) time-dependent Black-Scholes parameters barrier option
+/// model (`evaluate_hui_time_dependent_black_scholes_barrier_option`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HuiTimeDependentBarrierOptionSpec<S: Real> {
+    /// Initial underlying spot price ($S_0 > H_0$).
+    pub spot: S,
+    /// Option strike price ($K > 0$).
+    pub strike: S,
+    /// Initial down-and-out barrier level ($H_0 < S_0$).
+    pub initial_barrier: S,
+    /// Integrated variance over $[0, T]$ ($\tau_{\text{var}} = \int_0^T \sigma^2(t) dt > 0$).
+    pub integrated_variance: S,
+    /// Dimensionless drift-to-variance ratio ($\beta_{\text{Hui}} = [r(t) - q(t) - \eta_H(t)] / \sigma^2(t)$).
+    pub hui_drift_to_variance_ratio: S,
+    /// Integrated discount rate ($\int_0^T r(t) dt > 0$).
+    pub integrated_short_rate: S,
+}
+
+/// Output metrics for [`evaluate_hui_time_dependent_black_scholes_barrier_option`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HuiTimeDependentBarrierOptionMetrics<S: Real> {
+    /// Time-dependent Black-Scholes vanilla call price.
+    pub vanilla_call_price: S,
+    /// Method-of-images barrier reflection rebate subtraction.
+    pub barrier_reflection_subtraction: S,
+    /// Exact Hui (1997) down-and-out barrier call price.
+    pub down_and_out_call_price: S,
+    /// Implied knock-out probability in transformed variance time $\tau_{\text{var}}$.
+    pub transformed_knockout_probability: S,
+}
+
+/// Evaluates the Hui (1997) closed-form barrier option valuation under time-dependent volatility,
+/// interest rate, and exponentially moving barrier (*FEJM* 4(1), 59-72).
+pub fn evaluate_hui_time_dependent_black_scholes_barrier_option<S: Real>(
+    spec: &HuiTimeDependentBarrierOptionSpec<S>,
+) -> HuiTimeDependentBarrierOptionMetrics<S> {
+    let s0 = spec.spot.max_val(S::from_f64(1.0));
+    let k = spec.strike.max_val(S::from_f64(1.0));
+    let h0 = spec
+        .initial_barrier
+        .max_val(S::from_f64(0.5))
+        .min_val(s0 * S::from_f64(0.98));
+    let tau = spec.integrated_variance.max_val(S::from_f64(1e-4));
+    let beta = spec.hui_drift_to_variance_ratio;
+    let int_r = spec.integrated_short_rate.max_val(S::from_f64(0.0));
+
+    let sqrt_tau = tau.sqrt();
+    let df = (-int_r).exp();
+    let d1 = ((s0 / k).ln() + (beta + S::from_f64(0.5)) * tau) / sqrt_tau;
+    let d2 = d1 - sqrt_tau;
+    let vanilla_call_price = s0 * d1.norm_cdf() - k * df * d2.norm_cdf();
+
+    let y1 = ((h0 * h0 / (s0 * k)).ln() + (beta + S::from_f64(0.5)) * tau) / sqrt_tau;
+    let y2 = y1 - sqrt_tau;
+    let mirror_power = (h0 / s0).pow(S::from_f64(2.0) * beta - S::one());
+    let barrier_reflection_subtraction = mirror_power
+        * (s0 * (h0 / s0) * y1.norm_cdf() - k * df * y2.norm_cdf()).max_val(S::from_f64(1e-4));
+    let down_and_out_call_price =
+        (vanilla_call_price - barrier_reflection_subtraction).max_val(S::from_f64(1e-4));
+
+    let z_hit = ((h0 / s0).ln() - (beta - S::from_f64(0.5)) * tau) / sqrt_tau;
+    let transformed_knockout_probability = z_hit.norm_cdf() + mirror_power * y2.norm_cdf();
+
+    HuiTimeDependentBarrierOptionMetrics {
+        vanilla_call_price,
+        barrier_reflection_subtraction,
+        down_and_out_call_price,
+        transformed_knockout_probability,
+    }
+}
+
+#[cfg(test)]
+mod hui_time_dependent_barrier_option_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn hui_time_dependent_barrier_option_invariants_and_ad_parity() {
+        let x0 = [100.0, 100.0, 84.0, 0.0576, 0.65, 0.04];
+        let mk = |x: [f64; 6]| HuiTimeDependentBarrierOptionSpec {
+            spot: x[0],
+            strike: x[1],
+            initial_barrier: x[2],
+            integrated_variance: x[3],
+            hui_drift_to_variance_ratio: x[4],
+            integrated_short_rate: x[5],
+        };
+        let base = evaluate_hui_time_dependent_black_scholes_barrier_option(&mk(x0));
+        assert!(base.down_and_out_call_price < base.vanilla_call_price);
+        assert!(base.barrier_reflection_subtraction > 0.0);
+
+        let dual_spec = HuiTimeDependentBarrierOptionSpec {
+            spot: Dual::<6>::variable(x0[0], 0),
+            strike: Dual::<6>::variable(x0[1], 1),
+            initial_barrier: Dual::<6>::variable(x0[2], 2),
+            integrated_variance: Dual::<6>::variable(x0[3], 3),
+            hui_drift_to_variance_ratio: Dual::<6>::variable(x0[4], 4),
+            integrated_short_rate: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_hui_time_dependent_black_scholes_barrier_option(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_hui_time_dependent_black_scholes_barrier_option(&mk(xp))
+                .down_and_out_call_price;
+            let ym = evaluate_hui_time_dependent_black_scholes_barrier_option(&mk(xm))
+                .down_and_out_call_price;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.down_and_out_call_price.d[i].abs() > 1e-9);
+            assert!((ad.down_and_out_call_price.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

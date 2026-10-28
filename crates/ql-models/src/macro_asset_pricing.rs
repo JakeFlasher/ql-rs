@@ -13570,3 +13570,122 @@ mod alvarez_jermann_endogenous_solvency_sdf_tests {
         }
     }
 }
+
+/// Input specification for the Sundaresan (1989) intertemporal internal habit formation and
+/// consumption smoothness asset pricing model
+/// (`evaluate_sundaresan_intertemporal_habit_formation_consumption_smoothness_sdf`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SundaresanIntertemporalHabitSmoothnessSdfSpec<S: Real> {
+    /// Wealth / portfolio return volatility ($\sigma_W > 0$).
+    pub wealth_return_volatility: S,
+    /// Habit stock-to-consumption ratio ($Z_t / c_t \in (0.05, 0.90)$).
+    pub habit_to_consumption_ratio: S,
+    /// Utility curvature parameter ($\gamma > 0$).
+    pub utility_curvature_gamma: S,
+    /// Habit exponentially weighted memory decay speed ($\alpha_h > 0$).
+    pub habit_memory_decay_speed: S,
+    /// Subjective time preference rate ($\rho > 0$).
+    pub subjective_discount_rate: S,
+}
+
+/// Output metrics for [`evaluate_sundaresan_intertemporal_habit_formation_consumption_smoothness_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SundaresanIntertemporalHabitSmoothnessSdfMetrics<S: Real> {
+    /// Optimal consumption growth volatility $\sigma_c < \sigma_W$ due to habit smoothing.
+    pub smoothed_consumption_volatility: S,
+    /// Consumption-to-wealth volatility smoothness ratio $\sigma_c / \sigma_W \in (0, 1)$.
+    pub consumption_to_wealth_smoothness_ratio: S,
+    /// Effective relative risk aversion over wealth $\gamma_{\text{eff}} > \gamma$.
+    pub effective_wealth_risk_aversion: S,
+    /// Equilibrium habit-amplified equity risk premium in percent.
+    pub habit_equity_premium_pct: S,
+}
+
+/// Evaluates the Sundaresan (1989) intertemporally dependent internal habit formation and
+/// consumption smoothness model (*Review of Financial Studies* 2(1), 73-89).
+pub fn evaluate_sundaresan_intertemporal_habit_formation_consumption_smoothness_sdf<S: Real>(
+    spec: &SundaresanIntertemporalHabitSmoothnessSdfSpec<S>,
+) -> SundaresanIntertemporalHabitSmoothnessSdfMetrics<S> {
+    let sig_w = spec.wealth_return_volatility.max_val(S::from_f64(0.01));
+    let h_ratio = spec
+        .habit_to_consumption_ratio
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.92));
+    let gam = spec.utility_curvature_gamma.max_val(S::from_f64(0.2));
+    let alpha_h = spec.habit_memory_decay_speed.max_val(S::from_f64(0.02));
+    let rho = spec.subjective_discount_rate.max_val(S::from_f64(0.005));
+
+    let surplus_ratio = S::one() - h_ratio;
+    let habit_multiplier = S::one() + alpha_h / (rho + alpha_h) * h_ratio;
+    let consumption_to_wealth_smoothness_ratio = surplus_ratio / habit_multiplier;
+    let smoothed_consumption_volatility = sig_w * consumption_to_wealth_smoothness_ratio;
+    let effective_wealth_risk_aversion = gam * habit_multiplier / surplus_ratio;
+    let habit_equity_premium_pct =
+        effective_wealth_risk_aversion * sig_w * sig_w * S::from_f64(100.0);
+
+    SundaresanIntertemporalHabitSmoothnessSdfMetrics {
+        smoothed_consumption_volatility,
+        consumption_to_wealth_smoothness_ratio,
+        effective_wealth_risk_aversion,
+        habit_equity_premium_pct,
+    }
+}
+
+#[cfg(test)]
+mod sundaresan_intertemporal_habit_smoothness_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn sundaresan_intertemporal_habit_smoothness_sdf_invariants_and_ad_parity() {
+        let x0 = [0.16, 0.58, 2.2, 0.35, 0.03];
+        let mk = |x: [f64; 5]| SundaresanIntertemporalHabitSmoothnessSdfSpec {
+            wealth_return_volatility: x[0],
+            habit_to_consumption_ratio: x[1],
+            utility_curvature_gamma: x[2],
+            habit_memory_decay_speed: x[3],
+            subjective_discount_rate: x[4],
+        };
+        let base =
+            evaluate_sundaresan_intertemporal_habit_formation_consumption_smoothness_sdf(&mk(x0));
+        assert!(base.smoothed_consumption_volatility < x0[0]);
+        assert!(base.effective_wealth_risk_aversion > x0[2]);
+
+        let mut stronger_habit = x0;
+        stronger_habit[1] = 0.72;
+        let r_hab = evaluate_sundaresan_intertemporal_habit_formation_consumption_smoothness_sdf(
+            &mk(stronger_habit),
+        );
+        assert!(r_hab.smoothed_consumption_volatility < base.smoothed_consumption_volatility);
+        assert!(r_hab.habit_equity_premium_pct > base.habit_equity_premium_pct);
+
+        let dual_spec = SundaresanIntertemporalHabitSmoothnessSdfSpec {
+            wealth_return_volatility: Dual::<5>::variable(x0[0], 0),
+            habit_to_consumption_ratio: Dual::<5>::variable(x0[1], 1),
+            utility_curvature_gamma: Dual::<5>::variable(x0[2], 2),
+            habit_memory_decay_speed: Dual::<5>::variable(x0[3], 3),
+            subjective_discount_rate: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_sundaresan_intertemporal_habit_formation_consumption_smoothness_sdf(
+            &dual_spec,
+        );
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_sundaresan_intertemporal_habit_formation_consumption_smoothness_sdf(
+                &mk(xp),
+            )
+            .habit_equity_premium_pct;
+            let ym = evaluate_sundaresan_intertemporal_habit_formation_consumption_smoothness_sdf(
+                &mk(xm),
+            )
+            .habit_equity_premium_pct;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.habit_equity_premium_pct.d[i].abs() > 1e-9);
+            assert!((ad.habit_equity_premium_pct.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

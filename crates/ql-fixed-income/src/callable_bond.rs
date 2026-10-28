@@ -6366,3 +6366,118 @@ mod ederington_stock_refunding_call_delay_tests {
         }
     }
 }
+
+/// Input specification for the Crabbe (1991) callable corporate bond interest-rate uncertainty and
+/// non-callable crowd-out model (`evaluate_crabbe_callable_corporate_bond_interest_rate_uncertainty`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CrabbeCallableCorporateBondUncertaintySpec<S: Real> {
+    /// Straight non-callable corporate bond par yield ($y_{\text{straight}} > 0$).
+    pub straight_bond_par_yield: S,
+    /// Annualized interest-rate volatility ($\sigma_r > 0$).
+    pub interest_rate_volatility: S,
+    /// Call protection lockout period in years ($T_{\text{lock}} > 0$).
+    pub call_protection_years: S,
+    /// Agency / hedging friction wedge between investor option charge and issuer value ($\delta_{\text{agency}} > 0$).
+    pub agency_hedging_friction_bps: S,
+    /// Remaining bond maturity in years ($T > T_{\text{lock}}$).
+    pub bond_maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_crabbe_callable_corporate_bond_interest_rate_uncertainty`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CrabbeCallableCorporateBondUncertaintyMetrics<S: Real> {
+    /// Investor-demanded callable bond yield spread over straight debt in bps.
+    pub callable_yield_surcharge_bps: S,
+    /// Issuer risk-adjusted refunding call value in bps of yield equivalent.
+    pub issuer_refunding_value_bps: S,
+    /// Net issuance advantage of non-callable debt over callable debt in bps.
+    pub noncallable_net_advantage_bps: S,
+    /// Equilibrium share of new corporate issuance choosing non-callable structure ($\in (0, 1)$).
+    pub noncallable_issuance_crowdout_share: S,
+}
+
+/// Evaluates the Crabbe (1991) callable corporate bond interest-rate uncertainty and non-callable
+/// substitution model (*Financial Analysts Journal* 47(4), 60-69).
+pub fn evaluate_crabbe_callable_corporate_bond_interest_rate_uncertainty<S: Real>(
+    spec: &CrabbeCallableCorporateBondUncertaintySpec<S>,
+) -> CrabbeCallableCorporateBondUncertaintyMetrics<S> {
+    let y0 = spec.straight_bond_par_yield.max_val(S::from_f64(0.005));
+    let sig_r = spec.interest_rate_volatility.max_val(S::from_f64(0.001));
+    let t_lock = spec.call_protection_years.max_val(S::from_f64(0.5));
+    let agency_bps = spec.agency_hedging_friction_bps.max_val(S::from_f64(1.0));
+    let t_mat = spec.bond_maturity_years.max_val(t_lock + S::from_f64(1.0));
+
+    let exercise_window = (t_mat - t_lock).max_val(S::from_f64(0.5));
+    let lock_discount = (-y0 * t_lock).exp();
+    let pdf0 = S::zero().norm_pdf();
+    let option_vega_bps = S::from_f64(10_000.0)
+        * pdf0
+        * sig_r
+        * t_lock.sqrt()
+        * (exercise_window / t_mat).sqrt()
+        * lock_discount;
+    let callable_yield_surcharge_bps = option_vega_bps + S::from_f64(0.65) * agency_bps;
+    let issuer_refunding_value_bps = option_vega_bps
+        * (S::one() - S::from_f64(0.18) * sig_r * S::from_f64(100.0))
+        - S::from_f64(0.35) * agency_bps;
+    let noncallable_net_advantage_bps = callable_yield_surcharge_bps - issuer_refunding_value_bps;
+    let noncallable_issuance_crowdout_share = S::one()
+        / (S::one()
+            + (-S::from_f64(0.06) * (noncallable_net_advantage_bps - S::from_f64(15.0))).exp());
+
+    CrabbeCallableCorporateBondUncertaintyMetrics {
+        callable_yield_surcharge_bps,
+        issuer_refunding_value_bps,
+        noncallable_net_advantage_bps,
+        noncallable_issuance_crowdout_share,
+    }
+}
+
+#[cfg(test)]
+mod crabbe_callable_corporate_bond_uncertainty_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn crabbe_callable_corporate_bond_uncertainty_invariants_and_ad_parity() {
+        let x0 = [0.068, 0.016, 3.0, 24.0, 10.0];
+        let mk = |x: [f64; 5]| CrabbeCallableCorporateBondUncertaintySpec {
+            straight_bond_par_yield: x[0],
+            interest_rate_volatility: x[1],
+            call_protection_years: x[2],
+            agency_hedging_friction_bps: x[3],
+            bond_maturity_years: x[4],
+        };
+        let base = evaluate_crabbe_callable_corporate_bond_interest_rate_uncertainty(&mk(x0));
+        assert!(base.callable_yield_surcharge_bps > base.issuer_refunding_value_bps);
+        assert!(base.noncallable_net_advantage_bps > 0.0);
+
+        let mut hi_vol = x0;
+        hi_vol[1] = 0.024;
+        let r_vol = evaluate_crabbe_callable_corporate_bond_interest_rate_uncertainty(&mk(hi_vol));
+        assert!(r_vol.callable_yield_surcharge_bps > base.callable_yield_surcharge_bps);
+
+        let dual_spec = CrabbeCallableCorporateBondUncertaintySpec {
+            straight_bond_par_yield: Dual::<5>::variable(x0[0], 0),
+            interest_rate_volatility: Dual::<5>::variable(x0[1], 1),
+            call_protection_years: Dual::<5>::variable(x0[2], 2),
+            agency_hedging_friction_bps: Dual::<5>::variable(x0[3], 3),
+            bond_maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_crabbe_callable_corporate_bond_interest_rate_uncertainty(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_crabbe_callable_corporate_bond_interest_rate_uncertainty(&mk(xp))
+                .callable_yield_surcharge_bps;
+            let ym = evaluate_crabbe_callable_corporate_bond_interest_rate_uncertainty(&mk(xm))
+                .callable_yield_surcharge_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.callable_yield_surcharge_bps.d[i].abs() > 1e-9);
+            assert!((ad.callable_yield_surcharge_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

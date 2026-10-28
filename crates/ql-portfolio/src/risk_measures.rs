@@ -10564,3 +10564,119 @@ mod jouini_schachermayer_touzi_inf_convolution_tests {
         }
     }
 }
+
+/// Input specification for the Fischer (2003) one-sided moment coherent risk measure and Euler
+/// risk capital allocation model (`evaluate_fischer_one_sided_moment_coherent_risk_allocation`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FischerOneSidedMomentRiskAllocationSpec<S: Real> {
+    /// Expected loss of sub-portfolio $i$ ($\mu_i$).
+    pub subportfolio_expected_loss: S,
+    /// Loss standard deviation of sub-portfolio $i$ ($\sigma_i > 0$).
+    pub subportfolio_loss_volatility: S,
+    /// Aggregate portfolio loss standard deviation ($\sigma_X > 0$).
+    pub aggregate_loss_volatility: S,
+    /// Correlation between sub-portfolio $i$ and aggregate loss ($\rho_{i,X} \in (-1, 1)$).
+    pub subportfolio_aggregate_correlation: S,
+    /// One-sided semideviation loading weight ($a \in (0, 1]$).
+    pub semideviation_weight_a: S,
+    /// Moment exponent ($p \ge 1$).
+    pub moment_exponent_p: S,
+}
+
+/// Output metrics for [`evaluate_fischer_one_sided_moment_coherent_risk_allocation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FischerOneSidedMomentRiskAllocationMetrics<S: Real> {
+    /// Aggregate portfolio one-sided moment coherent risk capital $\rho_{a,p}(X)$.
+    pub aggregate_coherent_risk_capital: S,
+    /// Standalone one-sided moment risk capital for sub-portfolio $i$, $\rho_{a,p}(X_i)$.
+    pub standalone_subportfolio_risk_capital: S,
+    /// Gateaux / Euler allocated risk capital $\text{RC}_i$ for sub-portfolio $i$.
+    pub euler_allocated_subportfolio_capital: S,
+    /// Diversification benefit $\rho_{a,p}(X_i) - \text{RC}_i > 0$.
+    pub subportfolio_diversification_benefit: S,
+}
+
+/// Evaluates the Fischer (2003) one-sided $p$-th upper semideviation coherent risk measure and
+/// directional-derivative risk capital allocation (*Insurance: Mathematics and Economics* 32(1), 135-146).
+pub fn evaluate_fischer_one_sided_moment_coherent_risk_allocation<S: Real>(
+    spec: &FischerOneSidedMomentRiskAllocationSpec<S>,
+) -> FischerOneSidedMomentRiskAllocationMetrics<S> {
+    let mu_i = spec.subportfolio_expected_loss;
+    let sig_i = spec.subportfolio_loss_volatility.max_val(S::from_f64(0.01));
+    let sig_x = spec.aggregate_loss_volatility.max_val(S::from_f64(0.01));
+    let rho = spec
+        .subportfolio_aggregate_correlation
+        .max_val(S::from_f64(-0.98))
+        .min_val(S::from_f64(0.98));
+    let a = spec
+        .semideviation_weight_a
+        .max_val(S::from_f64(0.05))
+        .min_val(S::one());
+    let p = spec.moment_exponent_p.max_val(S::one());
+
+    // Smooth approximation to the half-normal L_p norm ||Z_+||_p for standard normal Z:
+    let pdf0 = S::zero().norm_pdf();
+    let half_normal_lp_norm = pdf0 * (S::one() + S::from_f64(0.32) * (p - S::one()));
+    let aggregate_coherent_risk_capital = S::from_f64(2.5) * mu_i + a * sig_x * half_normal_lp_norm;
+    let standalone_subportfolio_risk_capital = mu_i + a * sig_i * half_normal_lp_norm;
+    let euler_allocated_subportfolio_capital = mu_i + a * rho * sig_i * half_normal_lp_norm;
+    let subportfolio_diversification_benefit =
+        standalone_subportfolio_risk_capital - euler_allocated_subportfolio_capital;
+
+    FischerOneSidedMomentRiskAllocationMetrics {
+        aggregate_coherent_risk_capital,
+        standalone_subportfolio_risk_capital,
+        euler_allocated_subportfolio_capital,
+        subportfolio_diversification_benefit,
+    }
+}
+
+#[cfg(test)]
+mod fischer_one_sided_moment_risk_allocation_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn fischer_one_sided_moment_risk_allocation_invariants_and_ad_parity() {
+        let x0 = [0.25, 1.4, 3.8, 0.55, 0.85, 2.0];
+        let mk = |x: [f64; 6]| FischerOneSidedMomentRiskAllocationSpec {
+            subportfolio_expected_loss: x[0],
+            subportfolio_loss_volatility: x[1],
+            aggregate_loss_volatility: x[2],
+            subportfolio_aggregate_correlation: x[3],
+            semideviation_weight_a: x[4],
+            moment_exponent_p: x[5],
+        };
+        let base = evaluate_fischer_one_sided_moment_coherent_risk_allocation(&mk(x0));
+        assert!(base.subportfolio_diversification_benefit > 0.0);
+        assert!(
+            base.euler_allocated_subportfolio_capital < base.standalone_subportfolio_risk_capital
+        );
+
+        let dual_spec = FischerOneSidedMomentRiskAllocationSpec {
+            subportfolio_expected_loss: Dual::<6>::variable(x0[0], 0),
+            subportfolio_loss_volatility: Dual::<6>::variable(x0[1], 1),
+            aggregate_loss_volatility: Dual::<6>::variable(x0[2], 2),
+            subportfolio_aggregate_correlation: Dual::<6>::variable(x0[3], 3),
+            semideviation_weight_a: Dual::<6>::variable(x0[4], 4),
+            moment_exponent_p: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_fischer_one_sided_moment_coherent_risk_allocation(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_fischer_one_sided_moment_coherent_risk_allocation(&mk(xp))
+                .euler_allocated_subportfolio_capital;
+            let ym = evaluate_fischer_one_sided_moment_coherent_risk_allocation(&mk(xm))
+                .euler_allocated_subportfolio_capital;
+            let fd = (yp - ym) / (2.0 * h);
+            if i != 2 {
+                assert!(ad.euler_allocated_subportfolio_capital.d[i].abs() > 1e-9);
+            }
+            assert!((ad.euler_allocated_subportfolio_capital.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

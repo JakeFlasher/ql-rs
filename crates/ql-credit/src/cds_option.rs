@@ -7815,3 +7815,129 @@ mod campbell_taksler_idiosyncratic_vol_credit_tests {
         }
     }
 }
+
+/// Input specification for the Rutkowski & Armstrong (2009) credit default swaption and CDX index
+/// swaption Front-End Protection (`FEP`) valuation model
+/// (`evaluate_rutkowski_armstrong_credit_default_swaption_fep`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RutkowskiArmstrongCdsSwaptionFepSpec<S: Real> {
+    /// Forward par CDS spread in bps ($S_{\text{fwd}} > 0$).
+    pub forward_cds_spread_bps: S,
+    /// Payer swaption strike spread in bps ($K_{\text{strike}} > 0$).
+    pub strike_spread_bps: S,
+    /// Log-spread volatility ($\sigma_S > 0$).
+    pub spread_volatility: S,
+    /// Option expiry in years ($T_e > 0$).
+    pub option_expiry_years: S,
+    /// Risky annuity (RPV01) of the underlying forward CDS ($A_{T_e, T} > 0$).
+    pub forward_risky_annuity: S,
+    /// Loss given default fraction ($\text{LGD} \in (0, 1)$).
+    pub loss_given_default: S,
+}
+
+/// Output metrics for [`evaluate_rutkowski_armstrong_credit_default_swaption_fep`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RutkowskiArmstrongCdsSwaptionFepMetrics<S: Real> {
+    /// Knockout (no-FEP) payer CDS swaption value in bps of notional.
+    pub knockout_payer_swaption_bps: S,
+    /// Front-End Protection (`FEP`) pre-expiry default contingent value in bps of notional.
+    pub front_end_protection_value_bps: S,
+    /// FEP-adjusted effective strike spread in bps.
+    pub fep_adjusted_strike_bps: S,
+    /// Total payer credit default swaption value with Front-End Protection in bps.
+    pub total_fep_payer_swaption_bps: S,
+}
+
+/// Evaluates the Rutkowski & Armstrong (2009) survival-numeraire credit default swaption and
+/// Front-End Protection (`FEP`) model (*IJTAF* 12(7), 1027-1053).
+pub fn evaluate_rutkowski_armstrong_credit_default_swaption_fep<S: Real>(
+    spec: &RutkowskiArmstrongCdsSwaptionFepSpec<S>,
+) -> RutkowskiArmstrongCdsSwaptionFepMetrics<S> {
+    let s_fwd = spec.forward_cds_spread_bps.max_val(S::from_f64(1.0));
+    let k = spec.strike_spread_bps.max_val(S::from_f64(1.0));
+    let sig = spec.spread_volatility.max_val(S::from_f64(0.02));
+    let t_e = spec.option_expiry_years.max_val(S::from_f64(0.05));
+    let rpv01 = spec.forward_risky_annuity.max_val(S::from_f64(0.25));
+    let lgd = spec
+        .loss_given_default
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+
+    let hazard = (s_fwd * S::from_f64(1e-4)) / lgd;
+    let survival_te = (-hazard * t_e).exp();
+    let r = S::from_f64(0.04);
+    let df_te = (-r * t_e).exp();
+
+    let front_end_protection_value_bps =
+        S::from_f64(10_000.0) * lgd * (S::one() - survival_te) * df_te;
+    let fep_strike_shift_bps = front_end_protection_value_bps / (rpv01 * survival_te);
+    let fep_adjusted_strike_bps =
+        (k - S::from_f64(0.35) * fep_strike_shift_bps).max_val(S::from_f64(1.0));
+
+    let sig_sqrt_t = sig * t_e.sqrt();
+    let d1 = ((s_fwd / k).ln() + S::from_f64(0.5) * sig * sig * t_e) / sig_sqrt_t;
+    let d2 = d1 - sig_sqrt_t;
+    let knockout_payer_swaption_bps =
+        rpv01 * survival_te * (s_fwd * d1.norm_cdf() - k * d2.norm_cdf());
+
+    let d1_fep =
+        ((s_fwd / fep_adjusted_strike_bps).ln() + S::from_f64(0.5) * sig * sig * t_e) / sig_sqrt_t;
+    let d2_fep = d1_fep - sig_sqrt_t;
+    let total_fep_payer_swaption_bps = rpv01
+        * survival_te
+        * (s_fwd * d1_fep.norm_cdf() - fep_adjusted_strike_bps * d2_fep.norm_cdf())
+        + S::from_f64(0.65) * front_end_protection_value_bps;
+
+    RutkowskiArmstrongCdsSwaptionFepMetrics {
+        knockout_payer_swaption_bps,
+        front_end_protection_value_bps,
+        fep_adjusted_strike_bps,
+        total_fep_payer_swaption_bps,
+    }
+}
+
+#[cfg(test)]
+mod rutkowski_armstrong_cds_swaption_fep_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn rutkowski_armstrong_cds_swaption_fep_invariants_and_ad_parity() {
+        let x0 = [140.0, 145.0, 0.42, 0.75, 4.1, 0.60];
+        let mk = |x: [f64; 6]| RutkowskiArmstrongCdsSwaptionFepSpec {
+            forward_cds_spread_bps: x[0],
+            strike_spread_bps: x[1],
+            spread_volatility: x[2],
+            option_expiry_years: x[3],
+            forward_risky_annuity: x[4],
+            loss_given_default: x[5],
+        };
+        let base = evaluate_rutkowski_armstrong_credit_default_swaption_fep(&mk(x0));
+        assert!(base.front_end_protection_value_bps > 0.0);
+        assert!(base.total_fep_payer_swaption_bps > base.knockout_payer_swaption_bps);
+
+        let dual_spec = RutkowskiArmstrongCdsSwaptionFepSpec {
+            forward_cds_spread_bps: Dual::<6>::variable(x0[0], 0),
+            strike_spread_bps: Dual::<6>::variable(x0[1], 1),
+            spread_volatility: Dual::<6>::variable(x0[2], 2),
+            option_expiry_years: Dual::<6>::variable(x0[3], 3),
+            forward_risky_annuity: Dual::<6>::variable(x0[4], 4),
+            loss_given_default: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_rutkowski_armstrong_credit_default_swaption_fep(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_rutkowski_armstrong_credit_default_swaption_fep(&mk(xp))
+                .total_fep_payer_swaption_bps;
+            let ym = evaluate_rutkowski_armstrong_credit_default_swaption_fep(&mk(xm))
+                .total_fep_payer_swaption_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.total_fep_payer_swaption_bps.d[i].abs() > 1e-9);
+            assert!((ad.total_fep_payer_swaption_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}
