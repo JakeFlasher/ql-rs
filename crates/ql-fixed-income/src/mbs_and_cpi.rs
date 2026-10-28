@@ -7934,3 +7934,118 @@ mod hendershott_van_order_contingent_claims_mortgage_tests {
         }
     }
 }
+
+/// Input specification for the McConnell & Singh (1994) rational prepayment and Collateralized
+/// Mortgage Obligation (`CMO`) PAC vs companion tranche valuation model
+/// (`evaluate_mcconnell_singh_rational_prepayment_cmo_tranche_valuation`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct McConnellSinghRationalCmoSpec<S: Real> {
+    /// Underlying mortgage pool WAC coupon rate ($c_{\text{WAC}} > 0$).
+    pub mortgage_pool_coupon_rate: S,
+    /// Current prevailing refinancing mortgage rate ($r_{\text{mtg}} > 0$).
+    pub prevailing_mortgage_rate: S,
+    /// Interest-rate volatility ($\sigma_r > 0$).
+    pub interest_rate_volatility: S,
+    /// Suboptimal background turnover/relocation prepayment rate ($\lambda_{\text{turn}} > 0$).
+    pub background_turnover_cpr: S,
+    /// Companion support tranche subordination share ($s_{\text{comp}} \in (0.05, 0.6)$).
+    pub companion_support_share: S,
+}
+
+/// Output metrics for [`evaluate_mcconnell_singh_rational_prepayment_cmo_tranche_valuation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct McConnellSinghRationalCmoMetrics<S: Real> {
+    /// Endogenous rational pool conditional prepayment rate (`CPR`).
+    pub rational_pool_cpr: S,
+    /// Option-adjusted spread (`OAS`) required on the PAC tranche in bps.
+    pub pac_tranche_oas_bps: S,
+    /// Option-adjusted spread (`OAS`) required on the companion support tranche in bps.
+    pub companion_tranche_oas_bps: S,
+    /// Companion-minus-PAC convexity risk premium spread in bps ($> 0$).
+    pub companion_convexity_surcharge_bps: S,
+}
+
+/// Evaluates the McConnell & Singh (1994) rational mortgage prepayment and CMO PAC/companion
+/// tranche valuation model (*Journal of Finance* 49(3), 891-921).
+pub fn evaluate_mcconnell_singh_rational_prepayment_cmo_tranche_valuation<S: Real>(
+    spec: &McConnellSinghRationalCmoSpec<S>,
+) -> McConnellSinghRationalCmoMetrics<S> {
+    let wac = spec.mortgage_pool_coupon_rate.max_val(S::from_f64(0.01));
+    let r_m = spec.prevailing_mortgage_rate.max_val(S::from_f64(0.01));
+    let sig_r = spec.interest_rate_volatility.max_val(S::from_f64(0.002));
+    let turn = spec.background_turnover_cpr.max_val(S::from_f64(0.01));
+    let s_comp = spec
+        .companion_support_share
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.60));
+
+    let refi_incentive = (wac - r_m - S::from_f64(0.5) * sig_r) / sig_r;
+    let refi_prob = refi_incentive.norm_cdf();
+    let rational_pool_cpr = turn + (S::from_f64(0.45) - turn) * refi_prob;
+    // PAC collar absorbs prepayment variability up to companion exhaustion:
+    let collar_protection = s_comp / (S::from_f64(0.15) + s_comp);
+    let pool_convexity_cost_bps =
+        S::from_f64(8500.0) * sig_r * rational_pool_cpr * (S::one() + S::from_f64(0.5) * refi_prob);
+    let pac_tranche_oas_bps =
+        pool_convexity_cost_bps * (S::one() - S::from_f64(0.75) * collar_protection);
+    let companion_tranche_oas_bps =
+        pool_convexity_cost_bps * (S::one() + S::from_f64(0.85) / s_comp);
+    let companion_convexity_surcharge_bps = companion_tranche_oas_bps - pac_tranche_oas_bps;
+
+    McConnellSinghRationalCmoMetrics {
+        rational_pool_cpr,
+        pac_tranche_oas_bps,
+        companion_tranche_oas_bps,
+        companion_convexity_surcharge_bps,
+    }
+}
+
+#[cfg(test)]
+mod mcconnell_singh_rational_cmo_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn mcconnell_singh_rational_cmo_invariants_and_ad_parity() {
+        let x0 = [0.068, 0.055, 0.014, 0.06, 0.22];
+        let mk = |x: [f64; 5]| McConnellSinghRationalCmoSpec {
+            mortgage_pool_coupon_rate: x[0],
+            prevailing_mortgage_rate: x[1],
+            interest_rate_volatility: x[2],
+            background_turnover_cpr: x[3],
+            companion_support_share: x[4],
+        };
+        let base = evaluate_mcconnell_singh_rational_prepayment_cmo_tranche_valuation(&mk(x0));
+        assert!(base.companion_tranche_oas_bps > base.pac_tranche_oas_bps);
+        assert!(base.companion_convexity_surcharge_bps > 0.0);
+
+        let mut larger_comp = x0;
+        larger_comp[4] = 0.35;
+        let r_comp =
+            evaluate_mcconnell_singh_rational_prepayment_cmo_tranche_valuation(&mk(larger_comp));
+        assert!(r_comp.pac_tranche_oas_bps < base.pac_tranche_oas_bps);
+
+        let dual_spec = McConnellSinghRationalCmoSpec {
+            mortgage_pool_coupon_rate: Dual::<5>::variable(x0[0], 0),
+            prevailing_mortgage_rate: Dual::<5>::variable(x0[1], 1),
+            interest_rate_volatility: Dual::<5>::variable(x0[2], 2),
+            background_turnover_cpr: Dual::<5>::variable(x0[3], 3),
+            companion_support_share: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_mcconnell_singh_rational_prepayment_cmo_tranche_valuation(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_mcconnell_singh_rational_prepayment_cmo_tranche_valuation(&mk(xp))
+                .companion_convexity_surcharge_bps;
+            let ym = evaluate_mcconnell_singh_rational_prepayment_cmo_tranche_valuation(&mk(xm))
+                .companion_convexity_surcharge_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.companion_convexity_surcharge_bps.d[i].abs() > 1e-9);
+            assert!((ad.companion_convexity_surcharge_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -11448,3 +11448,119 @@ mod subramanian_jarrow_liquidity_discount_tests {
         }
     }
 }
+
+/// Input specification for the Hasbrouck (1991) structural VAR trade-innovation permanent price
+/// impact and information share model (`evaluate_hasbrouck_var_trade_innovation_information_share`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HasbrouckVarTradeInformationSpec<S: Real> {
+    /// Immediate quote revision impact of a unit trade innovation in bps ($b_0 > 0$).
+    pub contemporaneous_trade_impact_bps: S,
+    /// Cumulative lagged quote-revision persistence multiplier ($\sum_{j=1}^\infty \psi_j > 0$).
+    pub lagged_var_impulse_multiplier: S,
+    /// Variance of unexpected signed trade innovations ($\sigma_v^2 > 0$).
+    pub trade_innovation_variance: S,
+    /// Variance of public-information quote innovations ($\sigma_\epsilon^2 > 0$).
+    pub public_quote_innovation_variance_bps2: S,
+    /// Inventory mean-reversion damping coefficient ($\phi_{\text{inv}} \in (0, 0.8)$).
+    pub inventory_reversal_damping: S,
+}
+
+/// Output metrics for [`evaluate_hasbrouck_var_trade_innovation_information_share`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HasbrouckVarTradeInformationMetrics<S: Real> {
+    /// Long-run cumulative permanent price impact $\theta_m(1)$ of a unit trade innovation in bps.
+    pub long_run_permanent_impact_bps: S,
+    /// Efficient random-walk variance contributed by trade innovations in $\text{bps}^2$.
+    pub trade_correlated_random_walk_variance_bps2: S,
+    /// Total efficient-price random-walk variance $\sigma_w^2$ in $\text{bps}^2$.
+    pub total_efficient_price_variance_bps2: S,
+    /// Hasbrouck trade information share $R_w^2 = \theta_m(1)^2 \sigma_v^2 / \sigma_w^2 \in (0, 1)$.
+    pub hasbrouck_trade_information_share_r2: S,
+}
+
+/// Evaluates the Hasbrouck (1991) structural VAR permanent trade impact and random-walk
+/// information share $R_w^2$ (*Journal of Finance* 46(1), 179-207).
+pub fn evaluate_hasbrouck_var_trade_innovation_information_share<S: Real>(
+    spec: &HasbrouckVarTradeInformationSpec<S>,
+) -> HasbrouckVarTradeInformationMetrics<S> {
+    let b0 = spec
+        .contemporaneous_trade_impact_bps
+        .max_val(S::from_f64(0.05));
+    let lag_mult = spec.lagged_var_impulse_multiplier.max_val(S::from_f64(0.1));
+    let var_v = spec.trade_innovation_variance.max_val(S::from_f64(0.01));
+    let var_eps = spec
+        .public_quote_innovation_variance_bps2
+        .max_val(S::from_f64(0.1));
+    let inv_damp = spec
+        .inventory_reversal_damping
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.85));
+
+    let long_run_permanent_impact_bps =
+        b0 * (S::one() + lag_mult) * (S::one() - S::from_f64(0.5) * inv_damp);
+    let trade_correlated_random_walk_variance_bps2 =
+        long_run_permanent_impact_bps * long_run_permanent_impact_bps * var_v;
+    let total_efficient_price_variance_bps2 = trade_correlated_random_walk_variance_bps2 + var_eps;
+    let hasbrouck_trade_information_share_r2 =
+        trade_correlated_random_walk_variance_bps2 / total_efficient_price_variance_bps2;
+
+    HasbrouckVarTradeInformationMetrics {
+        long_run_permanent_impact_bps,
+        trade_correlated_random_walk_variance_bps2,
+        total_efficient_price_variance_bps2,
+        hasbrouck_trade_information_share_r2,
+    }
+}
+
+#[cfg(test)]
+mod hasbrouck_var_trade_information_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn hasbrouck_var_trade_information_invariants_and_ad_parity() {
+        let x0 = [2.2, 0.65, 1.4, 8.5, 0.25];
+        let mk = |x: [f64; 5]| HasbrouckVarTradeInformationSpec {
+            contemporaneous_trade_impact_bps: x[0],
+            lagged_var_impulse_multiplier: x[1],
+            trade_innovation_variance: x[2],
+            public_quote_innovation_variance_bps2: x[3],
+            inventory_reversal_damping: x[4],
+        };
+        let base = evaluate_hasbrouck_var_trade_innovation_information_share(&mk(x0));
+        assert!(
+            base.hasbrouck_trade_information_share_r2 > 0.25
+                && base.hasbrouck_trade_information_share_r2 < 0.85
+        );
+
+        let mut hi_b0 = x0;
+        hi_b0[0] = 3.2;
+        let r_hi = evaluate_hasbrouck_var_trade_innovation_information_share(&mk(hi_b0));
+        assert!(
+            r_hi.hasbrouck_trade_information_share_r2 > base.hasbrouck_trade_information_share_r2
+        );
+
+        let dual_spec = HasbrouckVarTradeInformationSpec {
+            contemporaneous_trade_impact_bps: Dual::<5>::variable(x0[0], 0),
+            lagged_var_impulse_multiplier: Dual::<5>::variable(x0[1], 1),
+            trade_innovation_variance: Dual::<5>::variable(x0[2], 2),
+            public_quote_innovation_variance_bps2: Dual::<5>::variable(x0[3], 3),
+            inventory_reversal_damping: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_hasbrouck_var_trade_innovation_information_share(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_hasbrouck_var_trade_innovation_information_share(&mk(xp))
+                .hasbrouck_trade_information_share_r2;
+            let ym = evaluate_hasbrouck_var_trade_innovation_information_share(&mk(xm))
+                .hasbrouck_trade_information_share_r2;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.hasbrouck_trade_information_share_r2.d[i].abs() > 1e-9);
+            assert!((ad.hasbrouck_trade_information_share_r2.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

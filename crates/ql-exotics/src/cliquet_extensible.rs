@@ -8171,3 +8171,120 @@ mod tanskanen_lukkarinen_participating_bonus_tests {
         }
     }
 }
+
+/// Input specification for the Persson & Aase (1997) minimum guaranteed return life insurance
+/// multi-period cliquet option under stochastic interest rates and mortality
+/// (`evaluate_persson_aase_guaranteed_minimum_return_life_cliquet`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PerssonAaseGuaranteedLifeCliquetSpec<S: Real> {
+    /// Annual guaranteed minimum return rate ($g > 0$).
+    pub guaranteed_minimum_rate: S,
+    /// Reference asset portfolio volatility ($\sigma_S > 0$).
+    pub portfolio_volatility: S,
+    /// Short-rate Vasicek volatility ($\sigma_r > 0$).
+    pub interest_rate_volatility: S,
+    /// Initial market risk-free short rate ($r_0 > 0$).
+    pub market_short_rate: S,
+    /// Annual policyholder mortality hazard rate ($\mu_x > 0$).
+    pub mortality_hazard_rate: S,
+    /// Policy maturity in years ($T \ge 1$).
+    pub policy_horizon_years: S,
+}
+
+/// Output metrics for [`evaluate_persson_aase_guaranteed_minimum_return_life_cliquet`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PerssonAaseGuaranteedLifeCliquetMetrics<S: Real> {
+    /// Single-year embedded cliquet put guarantee value per 100 notional.
+    pub annual_reset_put_guarantee_pct: S,
+    /// Actuarial survival probability over policy horizon $e^{-\mu_x T}$.
+    pub actuarial_survival_probability: S,
+    /// Total mortality-adjusted multi-period cliquet guarantee value per 100 notional.
+    pub total_guaranteed_cliquet_value_pct: S,
+    /// Equivalent annual fair guarantee fee in bps.
+    pub fair_annual_guarantee_fee_bps: S,
+}
+
+/// Evaluates the Persson & Aase (1997) multi-period minimum guaranteed return life insurance
+/// cliquet option with stochastic rates and mortality (*Journal of Risk and Insurance* 64(4), 599-617).
+pub fn evaluate_persson_aase_guaranteed_minimum_return_life_cliquet<S: Real>(
+    spec: &PerssonAaseGuaranteedLifeCliquetSpec<S>,
+) -> PerssonAaseGuaranteedLifeCliquetMetrics<S> {
+    let g = spec.guaranteed_minimum_rate.max_val(S::from_f64(0.005));
+    let sig_s = spec.portfolio_volatility.max_val(S::from_f64(0.02));
+    let sig_r = spec.interest_rate_volatility.max_val(S::from_f64(0.001));
+    let r0 = spec.market_short_rate.max_val(S::from_f64(0.005));
+    let mu_x = spec.mortality_hazard_rate.max_val(S::from_f64(0.0005));
+    let t_yrs = spec.policy_horizon_years.max_val(S::one());
+
+    let eff_vol = (sig_s * sig_s + sig_r * sig_r + S::from_f64(0.3) * sig_s * sig_r).sqrt();
+    let d1 = (r0 - g + S::from_f64(0.5) * eff_vol * eff_vol) / eff_vol;
+    let d2 = d1 - eff_vol;
+    let exp_g_minus_r = (g - r0).exp();
+    let annual_reset_put_guarantee_pct = S::from_f64(100.0)
+        * (exp_g_minus_r * (-d2).norm_cdf() - (-d1).norm_cdf()).max_val(S::from_f64(0.01));
+    let actuarial_survival_probability = (-mu_x * t_yrs).exp();
+    let death_benefit_factor = S::one() - actuarial_survival_probability;
+    let total_guaranteed_cliquet_value_pct = annual_reset_put_guarantee_pct
+        * t_yrs
+        * (actuarial_survival_probability + S::from_f64(0.55) * death_benefit_factor);
+    let fair_annual_guarantee_fee_bps =
+        (total_guaranteed_cliquet_value_pct / t_yrs) * S::from_f64(100.0);
+
+    PerssonAaseGuaranteedLifeCliquetMetrics {
+        annual_reset_put_guarantee_pct,
+        actuarial_survival_probability,
+        total_guaranteed_cliquet_value_pct,
+        fair_annual_guarantee_fee_bps,
+    }
+}
+
+#[cfg(test)]
+mod persson_aase_guaranteed_life_cliquet_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn persson_aase_guaranteed_life_cliquet_invariants_and_ad_parity() {
+        let x0 = [0.035, 0.16, 0.015, 0.040, 0.008, 10.0];
+        let mk = |x: [f64; 6]| PerssonAaseGuaranteedLifeCliquetSpec {
+            guaranteed_minimum_rate: x[0],
+            portfolio_volatility: x[1],
+            interest_rate_volatility: x[2],
+            market_short_rate: x[3],
+            mortality_hazard_rate: x[4],
+            policy_horizon_years: x[5],
+        };
+        let base = evaluate_persson_aase_guaranteed_minimum_return_life_cliquet(&mk(x0));
+        assert!(base.annual_reset_put_guarantee_pct > 0.0);
+        assert!(base.total_guaranteed_cliquet_value_pct > base.annual_reset_put_guarantee_pct);
+
+        let mut hi_g = x0;
+        hi_g[0] = 0.048;
+        let r_g = evaluate_persson_aase_guaranteed_minimum_return_life_cliquet(&mk(hi_g));
+        assert!(r_g.total_guaranteed_cliquet_value_pct > base.total_guaranteed_cliquet_value_pct);
+
+        let dual_spec = PerssonAaseGuaranteedLifeCliquetSpec {
+            guaranteed_minimum_rate: Dual::<6>::variable(x0[0], 0),
+            portfolio_volatility: Dual::<6>::variable(x0[1], 1),
+            interest_rate_volatility: Dual::<6>::variable(x0[2], 2),
+            market_short_rate: Dual::<6>::variable(x0[3], 3),
+            mortality_hazard_rate: Dual::<6>::variable(x0[4], 4),
+            policy_horizon_years: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_persson_aase_guaranteed_minimum_return_life_cliquet(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_persson_aase_guaranteed_minimum_return_life_cliquet(&mk(xp))
+                .total_guaranteed_cliquet_value_pct;
+            let ym = evaluate_persson_aase_guaranteed_minimum_return_life_cliquet(&mk(xm))
+                .total_guaranteed_cliquet_value_pct;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.total_guaranteed_cliquet_value_pct.d[i].abs() > 1e-9);
+            assert!((ad.total_guaranteed_cliquet_value_pct.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -13449,3 +13449,124 @@ mod hansen_sargent_tallarini_robust_pricing_sdf_tests {
         }
     }
 }
+
+/// Input specification for the Alvarez & Jermann (2000) endogenous solvency constraints and
+/// limited risk-sharing asset pricing model
+/// (`evaluate_alvarez_jermann_endogenous_solvency_constraint_sdf`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlvarezJermannEndogenousSolvencySdfSpec<S: Real> {
+    /// Aggregate consumption growth volatility ($\sigma_c > 0$).
+    pub aggregate_consumption_volatility: S,
+    /// Cross-sectional income share dispersion in recessions ($\sigma_{\text{disp}} > 0$).
+    pub recession_income_dispersion: S,
+    /// Relative risk aversion coefficient ($\gamma > 0$).
+    pub relative_risk_aversion: S,
+    /// Outside autarky / default punishment tightness ($\phi_{\text{solv}} > 0$).
+    pub solvency_punishment_tightness: S,
+    /// Subjective time discount rate ($\rho > 0$).
+    pub subjective_discount_rate: S,
+}
+
+/// Output metrics for [`evaluate_alvarez_jermann_endogenous_solvency_constraint_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlvarezJermannEndogenousSolvencySdfMetrics<S: Real> {
+    /// Complete-markets representative-agent pricing kernel volatility ($\gamma \sigma_c$).
+    pub complete_market_sdf_volatility: S,
+    /// Alvarez-Jermann constrained maximum-IMRS pricing kernel volatility.
+    pub solvency_constrained_sdf_volatility: S,
+    /// Endogenous solvency-constrained equity risk premium in percentage points.
+    pub constrained_equity_premium_pct: S,
+    /// Equilibrium solvency-depressed real risk-free rate in percentage points.
+    pub constrained_risk_free_rate_pct: S,
+}
+
+/// Evaluates the Alvarez & Jermann (2000) endogenous solvency constraint ("not-too-tight" borrowing
+/// limit) pricing kernel (*Econometrica* 68(4), 775-797).
+pub fn evaluate_alvarez_jermann_endogenous_solvency_constraint_sdf<S: Real>(
+    spec: &AlvarezJermannEndogenousSolvencySdfSpec<S>,
+) -> AlvarezJermannEndogenousSdfMetrics<S> {
+    let sig_c = spec
+        .aggregate_consumption_volatility
+        .max_val(S::from_f64(0.002));
+    let sig_d = spec.recession_income_dispersion.max_val(S::from_f64(0.002));
+    let gam = spec.relative_risk_aversion.max_val(S::from_f64(0.5));
+    let phi_s = spec.solvency_punishment_tightness.max_val(S::from_f64(0.1));
+    let rho = spec.subjective_discount_rate.max_val(S::from_f64(0.001));
+
+    let complete_market_sdf_volatility = gam * sig_c;
+    // Tighter default punishment phi_s allows more risk sharing; weaker punishment causes binding
+    // solvency constraints so the unconstrained agent's consumption share jumps:
+    let binding_intensity = S::one() / (S::one() + S::from_f64(0.8) * phi_s);
+    let solvency_wedge_vol = gam * sig_d * binding_intensity;
+    let solvency_constrained_sdf_volatility = complete_market_sdf_volatility + solvency_wedge_vol;
+    let equity_return_vol = S::from_f64(0.17);
+    let constrained_equity_premium_pct =
+        solvency_constrained_sdf_volatility * equity_return_vol * S::from_f64(100.0);
+    let expected_growth = S::from_f64(0.02);
+    let constrained_risk_free_rate_pct = (rho + gam * expected_growth
+        - S::from_f64(0.5)
+            * solvency_constrained_sdf_volatility
+            * solvency_constrained_sdf_volatility)
+        * S::from_f64(100.0);
+
+    AlvarezJermannEndogenousSolvencySdfMetrics {
+        complete_market_sdf_volatility,
+        solvency_constrained_sdf_volatility,
+        constrained_equity_premium_pct,
+        constrained_risk_free_rate_pct,
+    }
+}
+
+type AlvarezJermannEndogenousSdfMetrics<S> = AlvarezJermannEndogenousSolvencySdfMetrics<S>;
+
+#[cfg(test)]
+mod alvarez_jermann_endogenous_solvency_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn alvarez_jermann_endogenous_solvency_sdf_invariants_and_ad_parity() {
+        let x0 = [0.018, 0.045, 3.5, 0.65, 0.025];
+        let mk = |x: [f64; 5]| AlvarezJermannEndogenousSolvencySdfSpec {
+            aggregate_consumption_volatility: x[0],
+            recession_income_dispersion: x[1],
+            relative_risk_aversion: x[2],
+            solvency_punishment_tightness: x[3],
+            subjective_discount_rate: x[4],
+        };
+        let base = evaluate_alvarez_jermann_endogenous_solvency_constraint_sdf(&mk(x0));
+        assert!(base.solvency_constrained_sdf_volatility > base.complete_market_sdf_volatility);
+        assert!(base.constrained_equity_premium_pct > 0.0);
+
+        let mut tighter_punishment = x0;
+        tighter_punishment[3] = 2.0;
+        let r_tight =
+            evaluate_alvarez_jermann_endogenous_solvency_constraint_sdf(&mk(tighter_punishment));
+        assert!(
+            r_tight.solvency_constrained_sdf_volatility < base.solvency_constrained_sdf_volatility
+        );
+
+        let dual_spec = AlvarezJermannEndogenousSolvencySdfSpec {
+            aggregate_consumption_volatility: Dual::<5>::variable(x0[0], 0),
+            recession_income_dispersion: Dual::<5>::variable(x0[1], 1),
+            relative_risk_aversion: Dual::<5>::variable(x0[2], 2),
+            solvency_punishment_tightness: Dual::<5>::variable(x0[3], 3),
+            subjective_discount_rate: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_alvarez_jermann_endogenous_solvency_constraint_sdf(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_alvarez_jermann_endogenous_solvency_constraint_sdf(&mk(xp))
+                .constrained_risk_free_rate_pct;
+            let ym = evaluate_alvarez_jermann_endogenous_solvency_constraint_sdf(&mk(xm))
+                .constrained_risk_free_rate_pct;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.constrained_risk_free_rate_pct.d[i].abs() > 1e-9);
+            assert!((ad.constrained_risk_free_rate_pct.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

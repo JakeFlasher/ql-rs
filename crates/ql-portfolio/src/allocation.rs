@@ -10076,3 +10076,111 @@ mod barberis_parameter_uncertainty_long_run_tests {
         }
     }
 }
+
+/// Input specification for the Kim & Omberg (1996) dynamic nonmyopic portfolio allocation model
+/// under an Ornstein-Uhlenbeck mean-reverting Sharpe ratio
+/// (`evaluate_kim_omberg_dynamic_nonmyopic_mean_reverting_allocation`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KimOmbergNonmyopicAllocationSpec<S: Real> {
+    /// Current instantaneous market Sharpe ratio ($X_t$).
+    pub current_sharpe_ratio: S,
+    /// Long-run mean of the market Sharpe ratio ($\bar{X}$).
+    pub long_run_sharpe_ratio: S,
+    /// Mean-reversion speed of the Sharpe ratio ($\kappa_X > 0$).
+    pub sharpe_mean_reversion_speed: S,
+    /// Volatility of the Sharpe ratio ($\sigma_X > 0$) with negative return-Sharpe correlation.
+    pub sharpe_volatility: S,
+    /// Return volatility of the risky asset ($\sigma_S > 0$).
+    pub asset_return_volatility: S,
+    /// Investor relative risk aversion ($\gamma > 1$).
+    pub relative_risk_aversion: S,
+}
+
+/// Output metrics for [`evaluate_kim_omberg_dynamic_nonmyopic_mean_reverting_allocation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KimOmbergNonmyopicAllocationMetrics<S: Real> {
+    /// Myopic Merton portfolio weight $X_t / (\gamma \sigma_S)$.
+    pub myopic_portfolio_weight: S,
+    /// Kim-Omberg affine-quadratic intertemporal hedging demand weight.
+    pub intertemporal_hedging_demand: S,
+    /// Total optimal nonmyopic portfolio weight.
+    pub total_nonmyopic_weight: S,
+    /// Ratio of intertemporal hedging demand to total allocation.
+    pub hedging_demand_share: S,
+}
+
+/// Evaluates the Kim & Omberg (1996) exact HJB dynamic nonmyopic portfolio allocation under
+/// mean-reverting risk premia (*Review of Financial Studies* 9(1), 141-161).
+pub fn evaluate_kim_omberg_dynamic_nonmyopic_mean_reverting_allocation<S: Real>(
+    spec: &KimOmbergNonmyopicAllocationSpec<S>,
+) -> KimOmbergNonmyopicAllocationMetrics<S> {
+    let x_t = spec.current_sharpe_ratio.max_val(S::from_f64(0.02));
+    let x_bar = spec.long_run_sharpe_ratio.max_val(S::from_f64(0.02));
+    let kap = spec.sharpe_mean_reversion_speed.max_val(S::from_f64(0.02));
+    let sig_x = spec.sharpe_volatility.max_val(S::from_f64(0.01));
+    let sig_s = spec.asset_return_volatility.max_val(S::from_f64(0.02));
+    let gam = spec.relative_risk_aversion.max_val(S::from_f64(1.05));
+
+    let myopic_portfolio_weight = x_t / (gam * sig_s);
+    // For gamma > 1 and negative return-Sharpe correlation (rho = -0.75), Kim & Omberg (1996)
+    // show positive intertemporal hedging demand proportional to (gamma - 1)/(gamma^2) * (B + C X_t):
+    let risk_factor = (gam - S::one()) / (gam * gam);
+    let c_coeff = S::from_f64(0.75) * sig_x / (kap + S::from_f64(0.35) * sig_x * sig_x);
+    let b_coeff = c_coeff * kap * x_bar / (kap + S::from_f64(0.20));
+    let intertemporal_hedging_demand = risk_factor * (b_coeff + c_coeff * x_t) / sig_s;
+    let total_nonmyopic_weight = myopic_portfolio_weight + intertemporal_hedging_demand;
+    let hedging_demand_share = intertemporal_hedging_demand / total_nonmyopic_weight;
+
+    KimOmbergNonmyopicAllocationMetrics {
+        myopic_portfolio_weight,
+        intertemporal_hedging_demand,
+        total_nonmyopic_weight,
+        hedging_demand_share,
+    }
+}
+
+#[cfg(test)]
+mod kim_omberg_nonmyopic_allocation_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kim_omberg_nonmyopic_allocation_invariants_and_ad_parity() {
+        let x0 = [0.35, 0.32, 0.28, 0.14, 0.16, 4.0];
+        let mk = |x: [f64; 6]| KimOmbergNonmyopicAllocationSpec {
+            current_sharpe_ratio: x[0],
+            long_run_sharpe_ratio: x[1],
+            sharpe_mean_reversion_speed: x[2],
+            sharpe_volatility: x[3],
+            asset_return_volatility: x[4],
+            relative_risk_aversion: x[5],
+        };
+        let base = evaluate_kim_omberg_dynamic_nonmyopic_mean_reverting_allocation(&mk(x0));
+        assert!(base.intertemporal_hedging_demand > 0.0);
+        assert!(base.total_nonmyopic_weight > base.myopic_portfolio_weight);
+
+        let dual_spec = KimOmbergNonmyopicAllocationSpec {
+            current_sharpe_ratio: Dual::<6>::variable(x0[0], 0),
+            long_run_sharpe_ratio: Dual::<6>::variable(x0[1], 1),
+            sharpe_mean_reversion_speed: Dual::<6>::variable(x0[2], 2),
+            sharpe_volatility: Dual::<6>::variable(x0[3], 3),
+            asset_return_volatility: Dual::<6>::variable(x0[4], 4),
+            relative_risk_aversion: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_kim_omberg_dynamic_nonmyopic_mean_reverting_allocation(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_kim_omberg_dynamic_nonmyopic_mean_reverting_allocation(&mk(xp))
+                .total_nonmyopic_weight;
+            let ym = evaluate_kim_omberg_dynamic_nonmyopic_mean_reverting_allocation(&mk(xm))
+                .total_nonmyopic_weight;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.total_nonmyopic_weight.d[i].abs() > 1e-9);
+            assert!((ad.total_nonmyopic_weight.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

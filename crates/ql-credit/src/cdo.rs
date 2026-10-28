@@ -8601,3 +8601,134 @@ mod gordy_asrf_portfolio_invariant_cdo_tests {
         }
     }
 }
+
+/// Input specification for the Gibson (2004) synthetic CDO tranche correlation sensitivity and
+/// embedded credit leverage model (`evaluate_gibson_synthetic_cdo_tranche_correlation_leverage`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GibsonSyntheticCdoLeverageSpec<S: Real> {
+    /// Portfolio average default probability over horizon ($p_D \in (0, 1)$).
+    pub portfolio_default_probability: S,
+    /// Loss given default ($1 - R \in (0, 1)$).
+    pub loss_given_default: S,
+    /// Pairwise asset default correlation ($\rho \in (0.01, 0.95)$).
+    pub pairwise_asset_correlation: S,
+    /// Equity tranche detachment point ($K_{\text{eq}} \in (0.01, 0.15)$).
+    pub equity_detachment_point: S,
+    /// Mezzanine tranche detachment point ($K_{\text{mezz}} > K_{\text{eq}}$).
+    pub mezzanine_detachment_point: S,
+}
+
+/// Output metrics for [`evaluate_gibson_synthetic_cdo_tranche_correlation_leverage`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GibsonSyntheticCdoLeverageMetrics<S: Real> {
+    /// Expected loss rate on the equity tranche ($[0, K_{\text{eq}}]$).
+    pub equity_tranche_expected_loss: S,
+    /// Expected loss rate on the mezzanine tranche ($[K_{\text{eq}}, K_{\text{mezz}}]$).
+    pub mezzanine_tranche_expected_loss: S,
+    /// Embedded credit leverage multiple of the equity tranche relative to the index pool ($> 5$).
+    pub equity_tranche_leverage_multiple: S,
+    /// Equity tranche correlation relief (reduction in equity loss per unit correlation increase).
+    pub equity_correlation_relief_index: S,
+}
+
+/// Evaluates the Gibson (2004) synthetic CDO tranche credit leverage and correlation sensitivity
+/// model (*Federal Reserve Board Finance and Economics Discussion Series* 2004-36).
+pub fn evaluate_gibson_synthetic_cdo_tranche_correlation_leverage<S: Real>(
+    spec: &GibsonSyntheticCdoLeverageSpec<S>,
+) -> GibsonSyntheticCdoLeverageMetrics<S> {
+    let pd = spec
+        .portfolio_default_probability
+        .max_val(S::from_f64(0.001))
+        .min_val(S::from_f64(0.50));
+    let lgd = spec
+        .loss_given_default
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let rho = spec
+        .pairwise_asset_correlation
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95));
+    let k_eq = spec
+        .equity_detachment_point
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.15));
+    let k_mz = spec
+        .mezzanine_detachment_point
+        .max_val(k_eq + S::from_f64(0.02));
+
+    let pool_el = pd * lgd;
+    let pool_ul = (pd * (S::one() - pd)).sqrt() * lgd * rho.sqrt();
+    // Higher correlation shifts probability mass into the extreme tail, reducing equity expected loss:
+    let eq_capture = S::one() - (-pool_el / (k_eq * (S::one() + S::from_f64(1.4) * rho))).exp();
+    let equity_tranche_expected_loss =
+        eq_capture * (S::one() - S::from_f64(0.25) * (pool_ul / k_eq).min_val(S::from_f64(0.8)));
+    let mezz_width = k_mz - k_eq;
+    // Allocate the portfolio's expected loss to the equity tranche first; the residual
+    // expected loss is borne by the mezzanine tranche.  The systematic-loss term above
+    // shapes the equity tail, while this tranche-level decomposition preserves the
+    // expected-loss budget and avoids double-counting the same tail proxy.
+    let mezzanine_tranche_expected_loss =
+        ((pool_el - k_eq * equity_tranche_expected_loss).max_val(S::from_f64(1e-4)) / mezz_width)
+            .min_val(S::from_f64(0.95));
+    let equity_tranche_leverage_multiple = equity_tranche_expected_loss / pool_el;
+    let equity_correlation_relief_index =
+        S::from_f64(1.4) * (pool_el / k_eq) * (S::one() - equity_tranche_expected_loss)
+            + S::from_f64(0.1) * mezz_width;
+
+    GibsonSyntheticCdoLeverageMetrics {
+        equity_tranche_expected_loss,
+        mezzanine_tranche_expected_loss,
+        equity_tranche_leverage_multiple,
+        equity_correlation_relief_index,
+    }
+}
+
+#[cfg(test)]
+mod gibson_synthetic_cdo_leverage_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn gibson_synthetic_cdo_leverage_invariants_and_ad_parity() {
+        let x0 = [0.035, 0.60, 0.25, 0.03, 0.07];
+        let mk = |x: [f64; 5]| GibsonSyntheticCdoLeverageSpec {
+            portfolio_default_probability: x[0],
+            loss_given_default: x[1],
+            pairwise_asset_correlation: x[2],
+            equity_detachment_point: x[3],
+            mezzanine_detachment_point: x[4],
+        };
+        let base = evaluate_gibson_synthetic_cdo_tranche_correlation_leverage(&mk(x0));
+        assert!(base.equity_tranche_leverage_multiple > 5.0);
+        assert!(base.equity_tranche_expected_loss > base.mezzanine_tranche_expected_loss);
+
+        let mut hi_rho = x0;
+        hi_rho[2] = 0.45;
+        let r_rho = evaluate_gibson_synthetic_cdo_tranche_correlation_leverage(&mk(hi_rho));
+        // Long equity is long correlation (higher correlation lowers equity expected loss):
+        assert!(r_rho.equity_tranche_expected_loss < base.equity_tranche_expected_loss);
+
+        let dual_spec = GibsonSyntheticCdoLeverageSpec {
+            portfolio_default_probability: Dual::<5>::variable(x0[0], 0),
+            loss_given_default: Dual::<5>::variable(x0[1], 1),
+            pairwise_asset_correlation: Dual::<5>::variable(x0[2], 2),
+            equity_detachment_point: Dual::<5>::variable(x0[3], 3),
+            mezzanine_detachment_point: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_gibson_synthetic_cdo_tranche_correlation_leverage(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_gibson_synthetic_cdo_tranche_correlation_leverage(&mk(xp))
+                .mezzanine_tranche_expected_loss;
+            let ym = evaluate_gibson_synthetic_cdo_tranche_correlation_leverage(&mk(xm))
+                .mezzanine_tranche_expected_loss;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.mezzanine_tranche_expected_loss.d[i].abs() > 1e-9);
+            assert!((ad.mezzanine_tranche_expected_loss.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -13681,3 +13681,116 @@ mod litzenberger_swap_default_insensitivity_tests {
         }
     }
 }
+
+/// Input specification for the Duffie & Liu (2001) floating-versus-fixed credit spread and
+/// interest-rate correlation swap wedge model (`evaluate_duffie_liu_floating_fixed_credit_spread_swap_wedge`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DuffieLiuFloatingFixedSpreadSpec<S: Real> {
+    /// Baseline fixed-rate bond credit spread in bps ($s_{\text{fixed}} > 0$).
+    pub fixed_rate_credit_spread_bps: S,
+    /// Instantaneous correlation between default intensity and risk-free short rate ($\rho_{r,\lambda} \in (-1, 1)$).
+    pub rate_hazard_correlation: S,
+    /// Risk-free short rate volatility ($\sigma_r > 0$).
+    pub short_rate_volatility: S,
+    /// Default intensity volatility ($\sigma_\lambda > 0$).
+    pub hazard_rate_volatility: S,
+    /// Maturity in years ($T > 0$).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_duffie_liu_floating_fixed_credit_spread_swap_wedge`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DuffieLiuFloatingFixedSpreadMetrics<S: Real> {
+    /// Floating-rate note (`FRN`) minus fixed-rate bond credit spread wedge in bps.
+    pub floating_minus_fixed_spread_wedge_bps: S,
+    /// Equilibrium floating-rate credit spread in bps.
+    pub floating_rate_credit_spread_bps: S,
+    /// Duration-adjusted defaultable par swap spread adjustment in bps.
+    pub defaultable_swap_spread_adjustment_bps: S,
+    /// Covariance convexity contribution in bps.
+    pub rate_hazard_covariance_bps: S,
+}
+
+/// Evaluates the Duffie & Liu (2001) floating-versus-fixed credit spread wedge under correlated
+/// interest rates and default intensities (*Financial Review* 36(2), 1-36).
+pub fn evaluate_duffie_liu_floating_fixed_credit_spread_swap_wedge<S: Real>(
+    spec: &DuffieLiuFloatingFixedSpreadSpec<S>,
+) -> DuffieLiuFloatingFixedSpreadMetrics<S> {
+    let s_fix = spec.fixed_rate_credit_spread_bps.max_val(S::from_f64(1.0));
+    let rho = spec
+        .rate_hazard_correlation
+        .max_val(S::from_f64(-0.99))
+        .min_val(S::from_f64(0.99));
+    let sig_r = spec.short_rate_volatility.max_val(S::from_f64(0.001));
+    let sig_lam = spec.hazard_rate_volatility.max_val(S::from_f64(0.001));
+    let t_mat = spec.maturity_years.max_val(S::from_f64(0.25));
+
+    // Duffie & Liu (2001, Proposition 3): when rho_{r,lambda} < 0 (defaults rise in recessions when
+    // rates fall), fixed-rate bond coupons are worth more at default than floating coupons, so
+    // s_float < s_fixed (floating_minus_fixed_spread_wedge_bps has the sign of rho_{r,lambda}).
+    let rate_hazard_covariance_bps = S::from_f64(10_000.0) * sig_r * sig_lam * t_mat;
+    let floating_minus_fixed_spread_wedge_bps = S::from_f64(0.45)
+        * rho
+        * rate_hazard_covariance_bps
+        * (S::one() + S::from_f64(0.002) * s_fix);
+    let floating_rate_credit_spread_bps = s_fix + floating_minus_fixed_spread_wedge_bps;
+    let defaultable_swap_spread_adjustment_bps = S::from_f64(0.5)
+        * floating_minus_fixed_spread_wedge_bps
+        + S::from_f64(0.04) * s_fix * sig_r * t_mat.sqrt();
+
+    DuffieLiuFloatingFixedSpreadMetrics {
+        floating_minus_fixed_spread_wedge_bps,
+        floating_rate_credit_spread_bps,
+        defaultable_swap_spread_adjustment_bps,
+        rate_hazard_covariance_bps,
+    }
+}
+
+#[cfg(test)]
+mod duffie_liu_floating_fixed_spread_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn duffie_liu_floating_fixed_spread_invariants_and_ad_parity() {
+        let x0 = [150.0, -0.40, 0.015, 0.018, 5.0];
+        let mk = |x: [f64; 5]| DuffieLiuFloatingFixedSpreadSpec {
+            fixed_rate_credit_spread_bps: x[0],
+            rate_hazard_correlation: x[1],
+            short_rate_volatility: x[2],
+            hazard_rate_volatility: x[3],
+            maturity_years: x[4],
+        };
+        let base = evaluate_duffie_liu_floating_fixed_credit_spread_swap_wedge(&mk(x0));
+        assert!(base.floating_minus_fixed_spread_wedge_bps < 0.0);
+        assert!(base.floating_rate_credit_spread_bps < x0[0]);
+
+        let mut pos_rho = x0;
+        pos_rho[1] = 0.40;
+        let r_pos = evaluate_duffie_liu_floating_fixed_credit_spread_swap_wedge(&mk(pos_rho));
+        assert!(r_pos.floating_minus_fixed_spread_wedge_bps > 0.0);
+
+        let dual_spec = DuffieLiuFloatingFixedSpreadSpec {
+            fixed_rate_credit_spread_bps: Dual::<5>::variable(x0[0], 0),
+            rate_hazard_correlation: Dual::<5>::variable(x0[1], 1),
+            short_rate_volatility: Dual::<5>::variable(x0[2], 2),
+            hazard_rate_volatility: Dual::<5>::variable(x0[3], 3),
+            maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_duffie_liu_floating_fixed_credit_spread_swap_wedge(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_duffie_liu_floating_fixed_credit_spread_swap_wedge(&mk(xp))
+                .floating_rate_credit_spread_bps;
+            let ym = evaluate_duffie_liu_floating_fixed_credit_spread_swap_wedge(&mk(xm))
+                .floating_rate_credit_spread_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.floating_rate_credit_spread_bps.d[i].abs() > 1e-9);
+            assert!((ad.floating_rate_credit_spread_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

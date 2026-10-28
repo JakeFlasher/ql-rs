@@ -7392,3 +7392,112 @@ mod demiralp_preslopsky_whitesell_intraday_fed_funds_tests {
         }
     }
 }
+
+/// Input specification for the Clouse & Dow (1999) discount window fixed cost / regulatory stigma
+/// and reserve settlement-day Federal funds rate spike model
+/// (`evaluate_clouse_dow_discount_window_stigma_fixed_cost_fed_funds`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClouseDowDiscountWindowStigmaSpec<S: Real> {
+    /// Statutory discount window rate in bps ($r_{\text{DW}} > 0$).
+    pub discount_window_rate_bps: S,
+    /// Non-pecuniary regulatory stigma and fixed administrative borrowing cost in bps ($c_{\text{fixed}} > 0$).
+    pub discount_window_stigma_bps: S,
+    /// Aggregate reserve deficiency relative to required reserves ($D_t > 0$).
+    pub reserve_deficiency_ratio: S,
+    /// Reserve shock volatility on settlement days ($\sigma_R > 0$).
+    pub reserve_shock_volatility: S,
+    /// Statutory overdraft penalty rate in bps ($p_{\text{pen}} > r_{\text{DW}}$).
+    pub overdraft_penalty_rate_bps: S,
+}
+
+/// Output metrics for [`evaluate_clouse_dow_discount_window_stigma_fixed_cost_fed_funds`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClouseDowDiscountWindowStigmaMetrics<S: Real> {
+    /// Effective discount window borrowing threshold rate in bps ($r_{\text{DW}} + c_{\text{fixed}}$).
+    pub effective_discount_window_ceiling_bps: S,
+    /// Probability of aggregate reserve deficiency forcing discount window usage.
+    pub discount_window_borrowing_probability: S,
+    /// Equilibrium settlement-day Federal funds rate in bps (can exceed $r_{\text{DW}}$ due to stigma).
+    pub equilibrium_fed_funds_rate_bps: S,
+    /// Spread of equilibrium Federal funds rate over the statutory discount rate in bps.
+    pub spread_over_discount_rate_bps: S,
+}
+
+/// Evaluates the Clouse & Dow (1999) fixed-cost / stigma discount window and Federal funds rate
+/// model (*Journal of Money, Credit and Banking* 31(4), 1015-1029).
+pub fn evaluate_clouse_dow_discount_window_stigma_fixed_cost_fed_funds<S: Real>(
+    spec: &ClouseDowDiscountWindowStigmaSpec<S>,
+) -> ClouseDowDiscountWindowStigmaMetrics<S> {
+    let r_dw = spec.discount_window_rate_bps.max_val(S::from_f64(10.0));
+    let stigma = spec.discount_window_stigma_bps.max_val(S::from_f64(1.0));
+    let def_ratio = spec.reserve_deficiency_ratio.max_val(S::from_f64(0.01));
+    let sig_r = spec.reserve_shock_volatility.max_val(S::from_f64(0.01));
+    let pen = spec
+        .overdraft_penalty_rate_bps
+        .max_val(r_dw + S::from_f64(50.0));
+
+    let effective_discount_window_ceiling_bps = r_dw + stigma;
+    let z = (def_ratio - S::from_f64(0.15)) / sig_r;
+    let discount_window_borrowing_probability = z.norm_cdf();
+    let tail_penalty_prob = (z - S::from_f64(1.2)).norm_cdf();
+    let equilibrium_fed_funds_rate_bps = r_dw * (S::one() - discount_window_borrowing_probability)
+        + effective_discount_window_ceiling_bps * discount_window_borrowing_probability
+        + S::from_f64(0.25) * (pen - r_dw) * tail_penalty_prob;
+    let spread_over_discount_rate_bps = equilibrium_fed_funds_rate_bps - r_dw;
+
+    ClouseDowDiscountWindowStigmaMetrics {
+        effective_discount_window_ceiling_bps,
+        discount_window_borrowing_probability,
+        equilibrium_fed_funds_rate_bps,
+        spread_over_discount_rate_bps,
+    }
+}
+
+#[cfg(test)]
+mod clouse_dow_discount_window_stigma_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn clouse_dow_discount_window_stigma_invariants_and_ad_parity() {
+        let x0 = [450.0, 65.0, 0.28, 0.12, 850.0];
+        let mk = |x: [f64; 5]| ClouseDowDiscountWindowStigmaSpec {
+            discount_window_rate_bps: x[0],
+            discount_window_stigma_bps: x[1],
+            reserve_deficiency_ratio: x[2],
+            reserve_shock_volatility: x[3],
+            overdraft_penalty_rate_bps: x[4],
+        };
+        let base = evaluate_clouse_dow_discount_window_stigma_fixed_cost_fed_funds(&mk(x0));
+        assert!(base.spread_over_discount_rate_bps > 0.0);
+        assert!(base.equilibrium_fed_funds_rate_bps > x0[0]);
+
+        let mut hi_stigma = x0;
+        hi_stigma[1] = 110.0;
+        let r_hi = evaluate_clouse_dow_discount_window_stigma_fixed_cost_fed_funds(&mk(hi_stigma));
+        assert!(r_hi.equilibrium_fed_funds_rate_bps > base.equilibrium_fed_funds_rate_bps);
+
+        let dual_spec = ClouseDowDiscountWindowStigmaSpec {
+            discount_window_rate_bps: Dual::<5>::variable(x0[0], 0),
+            discount_window_stigma_bps: Dual::<5>::variable(x0[1], 1),
+            reserve_deficiency_ratio: Dual::<5>::variable(x0[2], 2),
+            reserve_shock_volatility: Dual::<5>::variable(x0[3], 3),
+            overdraft_penalty_rate_bps: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_clouse_dow_discount_window_stigma_fixed_cost_fed_funds(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_clouse_dow_discount_window_stigma_fixed_cost_fed_funds(&mk(xp))
+                .equilibrium_fed_funds_rate_bps;
+            let ym = evaluate_clouse_dow_discount_window_stigma_fixed_cost_fed_funds(&mk(xm))
+                .equilibrium_fed_funds_rate_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.equilibrium_fed_funds_rate_bps.d[i].abs() > 1e-9);
+            assert!((ad.equilibrium_fed_funds_rate_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

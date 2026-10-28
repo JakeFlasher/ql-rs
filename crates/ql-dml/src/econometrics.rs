@@ -13048,3 +13048,115 @@ mod mykland_zhang_anova_diffusion_vol_tests {
         }
     }
 }
+
+/// Input specification for the Patton (2011) imperfect volatility proxy robust `QLIKE` vs `MSE`
+/// forecast evaluation loss function model (`evaluate_patton_volatility_forecast_robust_qlike_mse_loss`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PattonVolatilityForecastRobustLossSpec<S: Real> {
+    /// True conditional variance ($h_t > 0$).
+    pub true_conditional_variance: S,
+    /// Competing volatility forecast ($f_t > 0$).
+    pub candidate_variance_forecast: S,
+    /// Realized-variance proxy multiplicative noise variance ($\sigma_\eta^2 > 0$).
+    pub proxy_multiplicative_noise_variance: S,
+    /// Homogeneous Patton Bregman family parameter ($b$, where $b = -2$ is `QLIKE` and $b = 0$ is `MSE`).
+    pub patton_family_parameter_b: S,
+    /// Tail outlier leverage weight ($\omega_{\text{tail}} > 0$).
+    pub tail_outlier_weight: S,
+}
+
+/// Output metrics for [`evaluate_patton_volatility_forecast_robust_qlike_mse_loss`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PattonVolatilityForecastRobustLossMetrics<S: Real> {
+    /// Robust `QLIKE` loss $h_t / f_t - \ln(h_t / f_t) - 1 \ge 0$.
+    pub qlike_robust_loss: S,
+    /// Robust `MSE` loss $(h_t - f_t)^2$ scaled by $10^4$.
+    pub mse_robust_loss_scaled: S,
+    /// Non-robust log-squared loss proxy distortion induced by $\sigma_\eta^2$.
+    pub non_robust_proxy_ranking_bias: S,
+    /// Combined Patton Bregman loss score.
+    pub patton_bregman_composite_loss: S,
+}
+
+/// Evaluates the Patton (2011) proxy-noise-robust volatility forecast evaluation loss functions
+/// (*Journal of Econometrics* 160(1), 246-256).
+pub fn evaluate_patton_volatility_forecast_robust_qlike_mse_loss<S: Real>(
+    spec: &PattonVolatilityForecastRobustLossSpec<S>,
+) -> PattonVolatilityForecastRobustLossMetrics<S> {
+    let h = spec.true_conditional_variance.max_val(S::from_f64(1e-5));
+    let f = spec.candidate_variance_forecast.max_val(S::from_f64(1e-5));
+    let var_eta = spec
+        .proxy_multiplicative_noise_variance
+        .max_val(S::from_f64(1e-5));
+    let b_param = spec.patton_family_parameter_b;
+    let w_tail = spec.tail_outlier_weight.max_val(S::from_f64(0.05));
+
+    let ratio = h / f;
+    let qlike_robust_loss = ratio - ratio.ln() - S::one();
+    let diff = h - f;
+    let mse_robust_loss_scaled =
+        S::from_f64(10_000.0) * diff * diff * (S::one() + S::from_f64(0.2) * w_tail);
+    // Non-robust losses (such as (\ln \hat{\sigma}^2 - \ln f)^2) suffer proxy noise bias proportional to var_eta:
+    let non_robust_proxy_ranking_bias = S::from_f64(0.5)
+        * var_eta
+        * (S::one() + (b_param + S::from_f64(2.0)) * (b_param + S::from_f64(2.0)))
+        * w_tail;
+    let patton_bregman_composite_loss =
+        qlike_robust_loss + mse_robust_loss_scaled + non_robust_proxy_ranking_bias;
+
+    PattonVolatilityForecastRobustLossMetrics {
+        qlike_robust_loss,
+        mse_robust_loss_scaled,
+        non_robust_proxy_ranking_bias,
+        patton_bregman_composite_loss,
+    }
+}
+
+#[cfg(test)]
+mod patton_volatility_forecast_robust_loss_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn patton_volatility_forecast_robust_loss_invariants_and_ad_parity() {
+        let x0 = [0.036, 0.028, 0.14, -1.2, 0.45];
+        let mk = |x: [f64; 5]| PattonVolatilityForecastRobustLossSpec {
+            true_conditional_variance: x[0],
+            candidate_variance_forecast: x[1],
+            proxy_multiplicative_noise_variance: x[2],
+            patton_family_parameter_b: x[3],
+            tail_outlier_weight: x[4],
+        };
+        let base = evaluate_patton_volatility_forecast_robust_qlike_mse_loss(&mk(x0));
+        assert!(base.qlike_robust_loss > 0.0);
+        assert!(base.mse_robust_loss_scaled > 0.0);
+
+        let mut exact_f = x0;
+        exact_f[1] = x0[0];
+        let r_exact = evaluate_patton_volatility_forecast_robust_qlike_mse_loss(&mk(exact_f));
+        assert!(r_exact.qlike_robust_loss.abs() < 1e-12);
+
+        let dual_spec = PattonVolatilityForecastRobustLossSpec {
+            true_conditional_variance: Dual::<5>::variable(x0[0], 0),
+            candidate_variance_forecast: Dual::<5>::variable(x0[1], 1),
+            proxy_multiplicative_noise_variance: Dual::<5>::variable(x0[2], 2),
+            patton_family_parameter_b: Dual::<5>::variable(x0[3], 3),
+            tail_outlier_weight: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_patton_volatility_forecast_robust_qlike_mse_loss(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_patton_volatility_forecast_robust_qlike_mse_loss(&mk(xp))
+                .patton_bregman_composite_loss;
+            let ym = evaluate_patton_volatility_forecast_robust_qlike_mse_loss(&mk(xm))
+                .patton_bregman_composite_loss;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.patton_bregman_composite_loss.d[i].abs() > 1e-9);
+            assert!((ad.patton_bregman_composite_loss.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

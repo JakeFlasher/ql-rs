@@ -6796,3 +6796,114 @@ mod obstfeld_rogoff_redux_nfa_fx_tests {
         }
     }
 }
+
+/// Input specification for the Meese & Rogoff (1983) out-of-sample structural exchange rate
+/// forecast vs driftless random walk (`Theil's U`) disconnect model
+/// (`evaluate_meese_rogoff_out_of_sample_structural_fx_disconnect`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeeseRogoffStructuralFxDisconnectSpec<S: Real> {
+    /// Annualized random-walk exchange rate innovation volatility ($\sigma_{\text{RW}} > 0$).
+    pub random_walk_volatility: S,
+    /// Number of estimated structural parameters ($k_{\text{param}} \ge 1$).
+    pub structural_parameter_count: S,
+    /// Rolling estimation window length in months ($N_{\text{win}} > 12$).
+    pub rolling_estimation_window_months: S,
+    /// Money-demand structural instability variance ($\sigma_{\text{instab}}^2 > 0$).
+    pub money_demand_instability_variance: S,
+    /// Out-of-sample forecast horizon in months ($h_{\text{months}} \ge 1$).
+    pub forecast_horizon_months: S,
+}
+
+/// Output metrics for [`evaluate_meese_rogoff_out_of_sample_structural_fx_disconnect`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeeseRogoffStructuralFxDisconnectMetrics<S: Real> {
+    /// Out-of-sample RMSE of the driftless random walk benchmark.
+    pub random_walk_oos_rmse: S,
+    /// Out-of-sample RMSE of the estimated structural monetary model.
+    pub structural_model_oos_rmse: S,
+    /// Theil's U ratio ($\text{RMSE}_{\text{struct}} / \text{RMSE}_{\text{RW}} > 1.0$).
+    pub theil_u_rmse_ratio: S,
+    /// Share of excess structural forecast MSE attributable to parameter estimation & instability.
+    pub parameter_instability_mse_share: S,
+}
+
+/// Evaluates the Meese & Rogoff (1983) out-of-sample exchange rate forecasting puzzle and
+/// structural parameter estimation error decomposition (*Journal of International Economics* 14(1-2), 3-24).
+pub fn evaluate_meese_rogoff_out_of_sample_structural_fx_disconnect<S: Real>(
+    spec: &MeeseRogoffStructuralFxDisconnectSpec<S>,
+) -> MeeseRogoffStructuralFxDisconnectMetrics<S> {
+    let sig_rw = spec.random_walk_volatility.max_val(S::from_f64(0.01));
+    let k_par = spec.structural_parameter_count.max_val(S::one());
+    let n_win = spec
+        .rolling_estimation_window_months
+        .max_val(S::from_f64(12.0));
+    let var_inst = spec
+        .money_demand_instability_variance
+        .max_val(S::from_f64(1e-5));
+    let h_m = spec.forecast_horizon_months.max_val(S::one());
+
+    let h_years = h_m / S::from_f64(12.0);
+    let rw_mse = sig_rw * sig_rw * h_years;
+    let random_walk_oos_rmse = rw_mse.sqrt();
+    // In-sample fundamental fit reduces irreducible variance slightly, but OOS parameter estimation
+    // noise (k / N_win) and money-demand instability push structural OOS MSE above RW MSE:
+    let in_sample_r2_gain = S::from_f64(0.04) * rw_mse;
+    let param_estimation_mse = rw_mse * (k_par / n_win) * (S::one() + S::from_f64(0.15) * h_years);
+    let instability_mse = var_inst * h_years * (S::one() + S::from_f64(0.2) * k_par);
+    let struct_mse = rw_mse - in_sample_r2_gain + param_estimation_mse + instability_mse;
+    let structural_model_oos_rmse = struct_mse.sqrt();
+    let theil_u_rmse_ratio = structural_model_oos_rmse / random_walk_oos_rmse;
+    let parameter_instability_mse_share = (param_estimation_mse + instability_mse) / struct_mse;
+
+    MeeseRogoffStructuralFxDisconnectMetrics {
+        random_walk_oos_rmse,
+        structural_model_oos_rmse,
+        theil_u_rmse_ratio,
+        parameter_instability_mse_share,
+    }
+}
+
+#[cfg(test)]
+mod meese_rogoff_structural_fx_disconnect_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn meese_rogoff_structural_fx_disconnect_invariants_and_ad_parity() {
+        let x0 = [0.11, 6.0, 48.0, 0.0028, 6.0];
+        let mk = |x: [f64; 5]| MeeseRogoffStructuralFxDisconnectSpec {
+            random_walk_volatility: x[0],
+            structural_parameter_count: x[1],
+            rolling_estimation_window_months: x[2],
+            money_demand_instability_variance: x[3],
+            forecast_horizon_months: x[4],
+        };
+        let base = evaluate_meese_rogoff_out_of_sample_structural_fx_disconnect(&mk(x0));
+        // Meese & Rogoff (1983): structural OOS RMSE exceeds random-walk OOS RMSE (Theil's U > 1):
+        assert!(base.theil_u_rmse_ratio > 1.0);
+        assert!(base.structural_model_oos_rmse > base.random_walk_oos_rmse);
+
+        let dual_spec = MeeseRogoffStructuralFxDisconnectSpec {
+            random_walk_volatility: Dual::<5>::variable(x0[0], 0),
+            structural_parameter_count: Dual::<5>::variable(x0[1], 1),
+            rolling_estimation_window_months: Dual::<5>::variable(x0[2], 2),
+            money_demand_instability_variance: Dual::<5>::variable(x0[3], 3),
+            forecast_horizon_months: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_meese_rogoff_out_of_sample_structural_fx_disconnect(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_meese_rogoff_out_of_sample_structural_fx_disconnect(&mk(xp))
+                .theil_u_rmse_ratio;
+            let ym = evaluate_meese_rogoff_out_of_sample_structural_fx_disconnect(&mk(xm))
+                .theil_u_rmse_ratio;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.theil_u_rmse_ratio.d[i].abs() > 1e-9);
+            assert!((ad.theil_u_rmse_ratio.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

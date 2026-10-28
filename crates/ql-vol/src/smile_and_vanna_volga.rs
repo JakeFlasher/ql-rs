@@ -6450,3 +6450,111 @@ mod derman_kani_stochastic_implied_tree_tests {
         }
     }
 }
+
+/// Input specification for the Britten-Jones & Neuberger (2000) model-free option-implied
+/// integrated variance and stochastic-vs-local volatility smile forecast model
+/// (`evaluate_britten_jones_neuberger_option_implied_stochastic_vol`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrittenJonesNeubergerImpliedVolSpec<S: Real> {
+    /// Model-free option-implied integrated variance at $T_1$ ($V_{\text{MF}}(0, T_1) > 0$).
+    pub near_maturity_implied_variance: S,
+    /// Model-free option-implied integrated variance at $T_2 > T_1$ ($V_{\text{MF}}(0, T_2) > V_{\text{MF}}(0, T_1)$).
+    pub far_maturity_implied_variance: S,
+    /// Time separation between maturities ($\Delta T = T_2 - T_1 > 0$).
+    pub forward_horizon_years: S,
+    /// Volatility of stochastic variance ($\xi > 0$).
+    pub vol_of_variance: S,
+    /// Log-moneyness strike displacement ($k = \ln(K/F)$).
+    pub log_moneyness: S,
+}
+
+/// Output metrics for [`evaluate_britten_jones_neuberger_option_implied_stochastic_vol`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrittenJonesNeubergerImpliedVolMetrics<S: Real> {
+    /// Exact model-free forward annualized variance $\mathbb{E}[\int_{T_1}^{T_2} \sigma_t^2 dt] / \Delta T$.
+    pub model_free_forward_variance: S,
+    /// Markovian Dupire local-volatility forward smile implied volatility.
+    pub markovian_local_vol_forward_smile: S,
+    /// Stochastic-volatility excess kurtosis smile surcharge over Markovian local vol.
+    pub stochastic_vol_kurtosis_surcharge: S,
+    /// Total Britten-Jones & Neuberger stochastic-volatility forward implied volatility.
+    pub bjn_stochastic_forward_implied_vol: S,
+}
+
+/// Evaluates the Britten-Jones & Neuberger (2000) model-free option-implied integrated variance
+/// and stochastic-vs-Markovian volatility smile decomposition (*Journal of Finance* 55(2), 839-866).
+pub fn evaluate_britten_jones_neuberger_option_implied_stochastic_vol<S: Real>(
+    spec: &BrittenJonesNeubergerImpliedVolSpec<S>,
+) -> BrittenJonesNeubergerImpliedVolMetrics<S> {
+    let v1 = spec
+        .near_maturity_implied_variance
+        .max_val(S::from_f64(1e-4));
+    let v2 = spec
+        .far_maturity_implied_variance
+        .max_val(v1 + S::from_f64(1e-4));
+    let dt = spec.forward_horizon_years.max_val(S::from_f64(0.05));
+    let xi = spec.vol_of_variance.max_val(S::from_f64(0.01));
+    let k = spec.log_moneyness;
+
+    // Proposition 2: E[\int_{T_1}^{T_2} \sigma_t^2 dt] = 2 \int_0^\infty (C(T_2,K) - C(T_1,K))/K^2 dK = v2 - v1
+    let model_free_forward_variance = (v2 - v1) / dt;
+    let fwd_atm_vol = model_free_forward_variance.sqrt();
+    // Under pure Markovian local vol, forward smile flattens with V1:
+    let markovian_local_vol_forward_smile =
+        fwd_atm_vol * (S::one() + S::from_f64(0.18) * k * k / (S::one() + S::from_f64(4.0) * v1));
+    let stochastic_vol_kurtosis_surcharge =
+        S::from_f64(0.12) * xi * xi * dt / fwd_atm_vol * (S::from_f64(0.25) + k * k);
+    let bjn_stochastic_forward_implied_vol =
+        markovian_local_vol_forward_smile + stochastic_vol_kurtosis_surcharge;
+
+    BrittenJonesNeubergerImpliedVolMetrics {
+        model_free_forward_variance,
+        markovian_local_vol_forward_smile,
+        stochastic_vol_kurtosis_surcharge,
+        bjn_stochastic_forward_implied_vol,
+    }
+}
+
+#[cfg(test)]
+mod britten_jones_neuberger_implied_vol_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn britten_jones_neuberger_implied_vol_invariants_and_ad_parity() {
+        let x0 = [0.022, 0.052, 0.75, 0.35, -0.15];
+        let mk = |x: [f64; 5]| BrittenJonesNeubergerImpliedVolSpec {
+            near_maturity_implied_variance: x[0],
+            far_maturity_implied_variance: x[1],
+            forward_horizon_years: x[2],
+            vol_of_variance: x[3],
+            log_moneyness: x[4],
+        };
+        let base = evaluate_britten_jones_neuberger_option_implied_stochastic_vol(&mk(x0));
+        assert!((base.model_free_forward_variance - (0.052 - 0.022) / 0.75).abs() < 1e-12);
+        assert!(base.bjn_stochastic_forward_implied_vol > base.markovian_local_vol_forward_smile);
+
+        let dual_spec = BrittenJonesNeubergerImpliedVolSpec {
+            near_maturity_implied_variance: Dual::<5>::variable(x0[0], 0),
+            far_maturity_implied_variance: Dual::<5>::variable(x0[1], 1),
+            forward_horizon_years: Dual::<5>::variable(x0[2], 2),
+            vol_of_variance: Dual::<5>::variable(x0[3], 3),
+            log_moneyness: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_britten_jones_neuberger_option_implied_stochastic_vol(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_britten_jones_neuberger_option_implied_stochastic_vol(&mk(xp))
+                .bjn_stochastic_forward_implied_vol;
+            let ym = evaluate_britten_jones_neuberger_option_implied_stochastic_vol(&mk(xm))
+                .bjn_stochastic_forward_implied_vol;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.bjn_stochastic_forward_implied_vol.d[i].abs() > 1e-9);
+            assert!((ad.bjn_stochastic_forward_implied_vol.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

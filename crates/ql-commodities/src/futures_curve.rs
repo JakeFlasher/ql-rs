@@ -6588,3 +6588,113 @@ mod hirshleifer_producer_quantity_futures_tests {
         }
     }
 }
+
+/// Input specification for the Roll (1984) frozen concentrated orange juice (`FCOJ`) weather
+/// temperature surprise and unexplained futures volatility puzzle model
+/// (`evaluate_roll_orange_juice_weather_surprise_futures_efficiency`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RollOrangeJuiceWeatherFuturesSpec<S: Real> {
+    /// Forecast cold-temperature surprise below freezing threshold ($\Delta T_{\text{cold}}$, in degrees F).
+    pub cold_temperature_surprise_deg: S,
+    /// Forecast warm-temperature surprise ($\Delta T_{\text{warm}}$, in degrees F).
+    pub warm_temperature_surprise_deg: S,
+    /// Crop tree-damage sensitivity to freezing temperatures ($\beta_{\text{freeze}} > 0$).
+    pub freeze_damage_sensitivity: S,
+    /// Total observed daily futures return variance ($\sigma_{\text{total}}^2 > 0$).
+    pub total_daily_futures_variance: S,
+    /// Daily price-limit truncation damping parameter ($\theta_{\text{limit}} > 0$).
+    pub price_limit_damping: S,
+}
+
+/// Output metrics for [`evaluate_roll_orange_juice_weather_surprise_futures_efficiency`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RollOrangeJuiceWeatherFuturesMetrics<S: Real> {
+    /// Asymmetric weather-induced futures return in bps (dominated by cold-temperature surprises).
+    pub weather_induced_return_bps: S,
+    /// Variance of futures returns explained by meteorological surprises.
+    pub weather_explained_variance: S,
+    /// Roll's unexplained non-weather variance share ($1 - R_{\text{weather}}^2 > 0.80$).
+    pub unexplained_variance_puzzle_share: S,
+    /// Next-day spillover return from exchange daily price-limit truncation in bps.
+    pub limit_move_spillover_bps: S,
+}
+
+/// Evaluates the Roll (1984) orange juice futures weather information efficiency and unexplained
+/// return volatility decomposition (*American Economic Review* 74(5), 861-880).
+pub fn evaluate_roll_orange_juice_weather_surprise_futures_efficiency<S: Real>(
+    spec: &RollOrangeJuiceWeatherFuturesSpec<S>,
+) -> RollOrangeJuiceWeatherFuturesMetrics<S> {
+    let d_cold = spec
+        .cold_temperature_surprise_deg
+        .max_val(S::from_f64(0.05));
+    let d_warm = spec
+        .warm_temperature_surprise_deg
+        .max_val(S::from_f64(0.05));
+    let beta_f = spec.freeze_damage_sensitivity.max_val(S::from_f64(0.1));
+    let var_tot = spec.total_daily_futures_variance.max_val(S::from_f64(1e-5));
+    let lim = spec.price_limit_damping.max_val(S::from_f64(0.05));
+
+    // Cold surprises below freezing induce convex positive price jumps; warm surprises have tiny effect:
+    let cold_impact_bps = beta_f * d_cold * (S::from_f64(18.0) + S::from_f64(3.5) * d_cold);
+    let warm_impact_bps = -S::from_f64(1.5) * beta_f * d_warm;
+    let weather_induced_return_bps =
+        (cold_impact_bps + warm_impact_bps) / (S::one() + S::from_f64(0.25) * lim);
+    let weather_ret_dec = weather_induced_return_bps / S::from_f64(10_000.0);
+    let weather_explained_variance =
+        (weather_ret_dec * weather_ret_dec).min_val(var_tot * S::from_f64(0.35));
+    let unexplained_variance_puzzle_share = S::one() - weather_explained_variance / var_tot;
+    let limit_move_spillover_bps =
+        cold_impact_bps * S::from_f64(0.25) * lim / (S::one() + S::from_f64(0.25) * lim);
+
+    RollOrangeJuiceWeatherFuturesMetrics {
+        weather_induced_return_bps,
+        weather_explained_variance,
+        unexplained_variance_puzzle_share,
+        limit_move_spillover_bps,
+    }
+}
+
+#[cfg(test)]
+mod roll_orange_juice_weather_futures_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn roll_orange_juice_weather_futures_invariants_and_ad_parity() {
+        let x0 = [2.4, 1.5, 1.2, 0.00045, 0.35];
+        let mk = |x: [f64; 5]| RollOrangeJuiceWeatherFuturesSpec {
+            cold_temperature_surprise_deg: x[0],
+            warm_temperature_surprise_deg: x[1],
+            freeze_damage_sensitivity: x[2],
+            total_daily_futures_variance: x[3],
+            price_limit_damping: x[4],
+        };
+        let base = evaluate_roll_orange_juice_weather_surprise_futures_efficiency(&mk(x0));
+        assert!(base.weather_induced_return_bps > 0.0);
+        assert!(base.unexplained_variance_puzzle_share > 0.80);
+
+        let dual_spec = RollOrangeJuiceWeatherFuturesSpec {
+            cold_temperature_surprise_deg: Dual::<5>::variable(x0[0], 0),
+            warm_temperature_surprise_deg: Dual::<5>::variable(x0[1], 1),
+            freeze_damage_sensitivity: Dual::<5>::variable(x0[2], 2),
+            total_daily_futures_variance: Dual::<5>::variable(x0[3], 3),
+            price_limit_damping: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_roll_orange_juice_weather_surprise_futures_efficiency(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_roll_orange_juice_weather_surprise_futures_efficiency(&mk(xp))
+                .unexplained_variance_puzzle_share;
+            let ym = evaluate_roll_orange_juice_weather_surprise_futures_efficiency(&mk(xm))
+                .unexplained_variance_puzzle_share;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.unexplained_variance_puzzle_share.d[i].abs() > 1e-9);
+            let tolerance = 1e-4 * (1.0 + fd.abs());
+            assert!((ad.unexplained_variance_puzzle_share.d[i] - fd).abs() < tolerance);
+        }
+    }
+}
