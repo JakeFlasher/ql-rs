@@ -63,8 +63,9 @@ symbol inventories before and after each split.
 Stage 4 is complete for this safe pass with mechanically extracted Suite 149
 and Suite 150 benchmark modules (`ql-benches/src/suite149.rs` and
 `suite150.rs`), terminal tests (`ql-terminal/src/tests.rs`), and preserved
-`pub use` surfaces. Remaining domain/terminal production splits require the
-same one-module-at-a-time treatment.
+`pub use` surfaces. Portfolio test modules are also separated into
+`allocation_tests.rs`, `execution_tests.rs`, and `risk_measures_tests.rs`.
+Remaining domain/terminal production splits require the same one-module-at-a-time treatment.
 
 ## Stage 5 — Verification signal and performance discipline
 
