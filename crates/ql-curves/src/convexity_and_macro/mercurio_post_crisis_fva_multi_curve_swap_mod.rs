@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Mercurio (2010, 2013) / Henrard (2014) post-crisis multi-curve

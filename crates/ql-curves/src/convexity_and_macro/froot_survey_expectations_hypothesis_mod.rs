@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Froot (1989, *Quarterly Journal of Economics*

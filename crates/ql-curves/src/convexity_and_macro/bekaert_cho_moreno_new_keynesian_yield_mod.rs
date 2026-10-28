@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Bekaert, Cho & Moreno (2010, *Journal of Money,

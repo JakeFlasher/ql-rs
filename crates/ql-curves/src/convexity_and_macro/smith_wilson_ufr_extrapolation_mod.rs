@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Smith & Wilson (2001) / EIOPA (2015) Ultimate Forward Rate (UFR)

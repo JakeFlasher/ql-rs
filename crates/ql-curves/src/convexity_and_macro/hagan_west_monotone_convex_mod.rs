@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Hagan & West (2006, *Applied Mathematical Finance* 13(2);
