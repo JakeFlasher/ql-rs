@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Hull & White (2001, *J. Derivatives* 8(3)) and Brigo & Chourdakis

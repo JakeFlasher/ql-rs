@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 #[derive(Clone, Debug)]
 pub struct BrigoMoriniCmcdsCreditOptionSpec<T: Real = f64> {

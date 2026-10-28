@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Feldhütter & Schaefer (2018, *Review of Financial
