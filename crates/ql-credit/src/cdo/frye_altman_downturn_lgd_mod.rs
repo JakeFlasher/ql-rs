@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Frye (2000, *Risk* 13(11), *"Depressing Recoveries"*) &

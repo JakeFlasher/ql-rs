@@ -1,4 +1,3 @@
-
 #![allow(clippy::excessive_precision)]
 use ql_ad::Real;
 use ql_math::{inv_norm_cdf, norm_cdf};

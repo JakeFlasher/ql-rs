@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Cremers, Driessen, Maenhout & Weinbaum (2008, *JFQA*

@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Coval, Jurek & Stafford (2009, *American Economic

@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Duffie, Saita & Wang (2007, *Journal of Financial Economics*

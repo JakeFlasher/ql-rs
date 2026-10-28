@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Schönbucher (2003, Ch. 10, §10.4) / McNeil, Frey & Embrechts (2015)
