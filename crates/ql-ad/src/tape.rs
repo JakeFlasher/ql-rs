@@ -364,12 +364,13 @@ impl TapeScope {
         })
     }
     pub fn gradient_from(output: TapeVar<f64>) -> AdjointResult {
-        ACTIVE.with(|a| {
-            a.borrow()
-                .as_ref()
-                .expect("active tape")
-                .gradient_from(output)
-        })
+        Self::try_gradient_from(output).expect("active tape")
+    }
+
+    /// Fallible gradient extraction for service boundaries that cannot assume
+    /// a tape scope is active on the current thread.
+    pub fn try_gradient_from(output: TapeVar<f64>) -> Option<AdjointResult> {
+        ACTIVE.with(|a| a.borrow().as_ref().map(|tape| tape.gradient_from(output)))
     }
 }
 pub fn start_recording() {
@@ -386,6 +387,11 @@ pub fn rewind_to_mark() {
 }
 pub fn gradient_from(output: TapeVar<f64>) -> AdjointResult {
     TapeScope::gradient_from(output)
+}
+
+/// Fallible top-level adapter for [`TapeScope::try_gradient_from`].
+pub fn try_gradient_from(output: TapeVar<f64>) -> Option<AdjointResult> {
+    TapeScope::try_gradient_from(output)
 }
 
 fn active_binary(a: TapeVar<f64>, b: TapeVar<f64>, v: f64, wa: f64, wb: f64) -> TapeVar<f64> {

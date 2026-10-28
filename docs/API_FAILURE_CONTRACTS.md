@@ -26,3 +26,5 @@ to match operational failures. Financial algorithms and model implementations
 are unaffected by these contracts.
 
 | Curve/interpolator node construction | `ql_curves::{DiscountCurve, ZeroCurve, MonotoneCubicZeroCurve}::try_new` and `ql_math::*Interpolator::try_new` | Legacy `new` constructors preserve infallible notebook ergonomics and panic on malformed node vectors. |
+
+| Reverse-mode tape gradient | `ql_ad::TapeScope::try_gradient_from` / `ql_ad::try_gradient_from` | `gradient_from` retains the legacy panic contract when no tape is active. |
