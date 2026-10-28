@@ -19,6 +19,10 @@ restore_repo() {
         echo "error: $path exists but is not a git checkout" >&2
         exit 1
     fi
+    if [[ -n "$(git -C "$path" status --short --untracked-files=no)" ]]; then
+        echo "error: $path has tracked modifications; refusing to overwrite them" >&2
+        exit 1
+    fi
     if ! git -C "$path" cat-file -e "$revision^{commit}" 2>/dev/null; then
         git -C "$path" fetch --depth=1 origin "$revision"
     fi
