@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Black–Derman–Toy (1990) lognormal short-rate lattice callable bond pricer.

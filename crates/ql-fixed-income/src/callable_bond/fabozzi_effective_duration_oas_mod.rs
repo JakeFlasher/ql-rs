@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Fabozzi (2012, *The Handbook of Fixed Income Securities*,

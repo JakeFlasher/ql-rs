@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Duffie (1996, *Journal of Finance* 51(2), *"Special Repo Rates"*)

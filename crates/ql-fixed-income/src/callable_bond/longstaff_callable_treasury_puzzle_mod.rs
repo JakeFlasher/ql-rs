@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Longstaff (1992, *Journal of Financial Economics*

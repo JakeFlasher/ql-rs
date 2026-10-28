@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Kalotay, Williams & Fabozzi (1993, *FAJ*) lognormal

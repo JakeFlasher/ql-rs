@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Bongaerts, de Jong & Driessen (2017, *Review of
