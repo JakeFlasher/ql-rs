@@ -129,4 +129,7 @@ release tests, benchmark parity, strict warning gates, and report
 synchronization remain green in commit `c4c6f98`.
 The verification runner now enforces `cargo tree -d -e normal` as a direct
 compile-graph invariant so future lockfile updates cannot silently regress
-this result.
+this result. Typed service adapters now cover DML matrices, exotic
+autocallables, commodity/rates calibration, fixed-income spread solves, and
+American implied-volatility solves while preserving textual compatibility
+wrappers.

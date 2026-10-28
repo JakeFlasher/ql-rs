@@ -205,10 +205,12 @@ integration convert errors to text early.
 `try_evaluate_portfolio_typed` provide a typed service boundary without
 breaking the existing `String` adapter. Typed variants now also cover curve
 calibration, strict market-context materialization, uncached audit valuation,
-script validation, reverse-mode tape extraction, and interpolation/curve node
-construction. A workspace-wide error enum remains deferred because it would
-touch public APIs and could alter allocation or performance; crate-local typed
-errors remain the preferred design.
+script validation, reverse-mode tape extraction, interpolation/curve node
+construction, DML matrix/risk services, exotic autocallable pricing,
+commodity/rates calibration, fixed-income spread solves, and American
+implied-volatility solves. The textual functions remain explicit compatibility
+adapters; a workspace-wide error enum remains intentionally deferred because
+it would touch public APIs and could alter allocation or performance.
 
 ### F-12 — Test volume is high but the signal is uneven (medium, mitigated)
 
@@ -377,16 +379,15 @@ The verification runner now also fails directly on non-empty
 `cargo tree -d -e normal`, preventing a later lockfile refresh from silently
 reintroducing duplicate normal dependencies.
 
-## Owner-approved future work
+## Intentional non-debt design choices
 
-The safe, non-algorithmic remediation loop is complete. The following items
-remain as explicit owner-approved future work, not actionable unverified debt:
+The safe, non-algorithmic remediation loop is complete. The following are
+intentional compatibility/performance choices, not actionable unverified debt:
 
 - keep the strict/UI context split in downstream service integrations (F-04);
 - retain the pinned toolchain in release images (F-08);
-- unify remaining low-level textual adapters (rather than the strict typed
-  service boundaries) only with an approved API/performance plan (F-11);
-  benchmark internals remain hidden from public rustdoc (F-05/F-13).
+- retain textual compatibility adapters beside strict typed service APIs
+  (F-11); benchmark internals remain hidden from public rustdoc (F-05/F-13).
 
 Until then this document deliberately remains an adversarial review, not a
 claim that the numerical engine is production-certified.
