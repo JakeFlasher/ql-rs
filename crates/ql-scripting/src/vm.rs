@@ -40,13 +40,11 @@ impl BytecodeProgram {
                 compile_stmt(st, &mut ops);
             }
         }
-        let program = Self {
+        Self {
             ops,
             times: p.event_steps.iter().map(|x| x.time).collect(),
             num_vars: p.num_vars,
-        };
-        debug_assert!(program.validate().is_ok());
-        program
+        }
     }
 
     /// Compile and validate a scripted product before it enters a pricing
