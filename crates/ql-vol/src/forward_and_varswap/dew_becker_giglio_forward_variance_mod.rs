@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Dew-Becker, Giglio, Le & Rodriguez (2017, *Journal

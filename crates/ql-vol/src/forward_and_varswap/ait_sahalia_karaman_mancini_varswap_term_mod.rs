@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Aït-Sahalia, Karaman & Mancini (2020, *Journal of

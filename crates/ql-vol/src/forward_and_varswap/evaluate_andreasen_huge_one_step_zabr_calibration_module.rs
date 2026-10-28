@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 #[derive(Clone, Copy, Debug)]
 pub struct AndreasenHugeOneStepZabrSpec<T: Real = f64> {

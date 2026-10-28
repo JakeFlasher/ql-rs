@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Neuberger (2012, *Review of Financial Studies*

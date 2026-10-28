@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Carr & Madan (1998, *Towards a Theory of Volatility Trading*),

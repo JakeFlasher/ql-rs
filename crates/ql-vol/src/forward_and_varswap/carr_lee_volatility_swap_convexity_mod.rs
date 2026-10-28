@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Carr & Lee (2009, Annual Review of Financial Economics) /

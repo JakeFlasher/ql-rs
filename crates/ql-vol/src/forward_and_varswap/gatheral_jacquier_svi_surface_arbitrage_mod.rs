@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Gatheral & Jacquier (2014, *Quantitative Finance* 14(1))

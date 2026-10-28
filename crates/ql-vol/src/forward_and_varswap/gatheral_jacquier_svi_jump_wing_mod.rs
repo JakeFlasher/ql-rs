@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Gatheral (2006, Ch. 3) / Gatheral & Jacquier (2014, *QF* 14(1))

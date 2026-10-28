@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Buehler (2006, *Finance and Stochastics*) / Bergomi (2016)
