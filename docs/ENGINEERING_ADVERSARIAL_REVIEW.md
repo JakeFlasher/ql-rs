@@ -147,7 +147,7 @@ exit status 2, expose `--help`, and keep the prior defaults. The sync script
 validates `--scale`, invokes Cargo with `--locked`, and forwards the chosen
 scale.
 
-### F-08 — Feature and toolchain policy was implicit (medium, partly fixed)
+### F-08 — Feature and toolchain policy was implicit (medium, fixed)
 
 The workspace requires nightly `portable_simd`, but `rust-toolchain.toml` uses
 the floating `nightly` channel. The `enzyme` feature requested an unstable
@@ -155,10 +155,9 @@ the floating `nightly` channel. The `enzyme` feature requested an unstable
 failed. Floating nightly is a reproducibility risk and an accidental toolchain
 update can alter code generation or diagnostics.
 
-**Safe action taken:** the dead cfg was removed and the feature is marked as a
-reserved no-op. Pinning a dated nightly should be done once the project chooses
-its supported compiler image; it is not guessed here because the current local
-installation only exposes the moving alias.
+**Safe action taken:** the dead cfg was removed, the feature is marked as a
+reserved no-op, and `rust-toolchain.toml` pins the verified
+`nightly-2026-10-20` compiler image.
 
 ### F-09 — Supply-chain policy was absent (medium, fixed)
 
@@ -292,7 +291,7 @@ available from a clean clone:
 - local dependencies are restored by a pinned, documented mechanism;
 - strict and UI-best-effort valuation paths are separate;
 - cache invalidation is exact or collision-detected if hashing is retained;
-- a dated toolchain/build image is pinned;
+- the pinned toolchain/build image remains available in the release environment;
 - the registry check proves all benchmark and terminal IDs are aligned;
 - the full gate passes without generated-file drift.
 

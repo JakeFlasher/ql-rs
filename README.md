@@ -225,10 +225,10 @@ cargo run -p ql-terminal --release -- --frames 1
 For strict CI verification:
 
 ```bash
-cargo +nightly fmt --all -- --check
-cargo +nightly clippy --workspace --all-targets -- -D warnings
-RUSTDOCFLAGS='-D warnings' cargo +nightly doc --workspace --no-deps
-cargo +nightly test --workspace --release --no-fail-fast
+cargo +nightly-2026-10-20 fmt --all -- --check
+cargo +nightly-2026-10-20 clippy --workspace --all-targets -- -D warnings
+RUSTDOCFLAGS='-D warnings' cargo +nightly-2026-10-20 doc --workspace --no-deps
+cargo +nightly-2026-10-20 test --workspace --release --no-fail-fast
 cargo deny --workspace check all
 # High-signal local gate (use --full for the release workload)
 python3 scripts/verify_workspace.py
