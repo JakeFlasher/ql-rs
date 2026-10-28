@@ -121,9 +121,11 @@ also require manual parallel edits. This increases merge conflicts, makes
 review diffs effectively unreadable, and lets stale counts/comments survive.
 
 **Safe action taken:** Suites 149 and 150 were mechanically extracted into
-`ql-benches/src/suite149.rs` and `suite150.rs`, terminal tests were moved to
-`ql-terminal/src/tests.rs`, and portfolio test modules were mechanically
-separated while production model re-exports stayed in place. XVA, models, DML,
+`ql-benches/src/suite149.rs` and `suite150.rs`, the benchmark registry was
+separated from generated implementations (`suites.rs` vs.
+`suites_generated.rs`), terminal tests were moved to `ql-terminal/src/tests.rs`,
+and portfolio test modules were mechanically separated while production model
+re-exports stayed in place. XVA, models, DML,
 fixed-income MBS, and credit CDO test modules were separated as well. Original
 public surfaces and all parity/UI tests pass. Remaining terminal/domain
 production splits must continue one module at a time with symbol and registry

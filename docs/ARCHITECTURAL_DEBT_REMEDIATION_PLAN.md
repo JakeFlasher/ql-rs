@@ -62,7 +62,9 @@ symbol inventories before and after each split.
 
 Stage 4 is complete for this safe pass with mechanically extracted Suite 149
 and Suite 150 benchmark modules (`ql-benches/src/suite149.rs` and
-`suite150.rs`), terminal tests (`ql-terminal/src/tests.rs`), and preserved
+`suite150.rs`), the hand-written benchmark registry (`suites.rs`) now delegates
+to a generated implementation module (`suites_generated.rs`), terminal tests
+(`ql-terminal/src/tests.rs`), and preserved
 `pub use` surfaces. Portfolio test modules are mechanically separated into
 `allocation_tests.rs`, `execution_tests.rs`, and `risk_measures_tests.rs`
 while production model re-exports remain in their original modules. XVA,
