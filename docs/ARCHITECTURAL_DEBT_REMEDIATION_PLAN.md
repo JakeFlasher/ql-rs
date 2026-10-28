@@ -48,9 +48,9 @@ validated bytecode/market inputs, and documented panic contracts.
 
 Stage 3 implementation is complete for the safe compatibility-preserving
 surface: `PortfolioError`, typed portfolio/context/curve and uncached evaluators,
-validated bytecode, strict market context, and `docs/API_FAILURE_CONTRACTS.md`
-are available. A future breaking-release pass may promote strict methods to the
-primary names.
+validated bytecode, strict market context, typed script/interpolation/curve construction, and
+`docs/API_FAILURE_CONTRACTS.md` are available. A future breaking-release pass
+may promote strict methods to the primary names.
 
 ## Stage 4 — Maintainability and registry simplification
 

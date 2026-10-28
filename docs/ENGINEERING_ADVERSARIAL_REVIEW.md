@@ -1,7 +1,7 @@
 # Engineering Adversarial Review
 
 **Review revision:** 2026-10-28  
-**Repository:** `JakeFlasher/ql-rs` (`4398547`, Suite 150)  
+**Repository:** `JakeFlasher/ql-rs` (`4c130a5`, Suite 150)  
 **Review boundary:** software engineering, framework behavior, verification, maintainability, readability, reproducibility, and performance measurement. Numerical formulas and model implementations were treated as out of scope and were not changed.
 
 ## Executive verdict
@@ -19,8 +19,8 @@ reasonable for a performance-oriented numerical engine. The useful minimum is
 not “many tests”: it is a small number of deterministic checks that cover
 registry completeness, finite outputs, domain invariants, AD/FD parity,
 dependency reproducibility, and release-toolchain behavior. The existing tree
-currently contains approximately **305,251 source lines, 1,606 unit tests, and
-250 integration tests**; this review therefore treats test volume as a
+currently contains approximately **304,926 source lines, 1,607 unit tests, and
+251 integration tests**; this review therefore treats test volume as a
 maintainability cost and does not add broad generated test families.
 
 ## Evidence collected
@@ -203,15 +203,16 @@ integration convert errors to text early.
 **Safe action taken:** `PortfolioError` and
 `try_evaluate_portfolio_typed` provide a typed service boundary without
 breaking the existing `String` adapter. Typed variants now also cover curve
-calibration, strict market-context materialization, and uncached audit
-valuation. A workspace-wide error enum remains deferred because it would touch
-public APIs and could alter allocation or performance; crate-local typed errors
-remain the preferred design.
+calibration, strict market-context materialization, uncached audit valuation,
+script validation, reverse-mode tape extraction, and interpolation/curve node
+construction. A workspace-wide error enum remains deferred because it would
+touch public APIs and could alter allocation or performance; crate-local typed
+errors remain the preferred design.
 
 ### F-12 — Test volume is high but the signal is uneven (medium, mitigated)
 
-The source tree contains about 1,606 unit tests and integration targets add
-about 250 more. Many generated domain tests repeat the same AD-vs-FD shape and large
+The source tree contains about 1,607 unit tests and integration targets add
+about 251 more. Many generated domain tests repeat the same AD-vs-FD shape and large
 benchmark integration tests rerun broad suites. This raises compile and review
 cost without proving coverage of malformed bytecode, cache invalidation,
 missing path dependencies, or CLI parsing.
@@ -340,9 +341,10 @@ remain as explicit owner-approved future work, not actionable unverified debt:
 
 - keep the strict/UI context split in downstream service integrations (F-04);
 - retain the pinned toolchain in release images (F-08);
-- unify remaining crate-local error types only with an approved
-  API/performance plan (F-11); benchmark internals remain generated and hidden
-  from public rustdoc (F-05/F-13).
+- unify remaining low-level textual adapters (rather than the strict typed
+  service boundaries) only with an approved API/performance plan (F-11);
+  benchmark internals remain generated and hidden from public rustdoc
+  (F-05/F-13).
 
 Until then this document deliberately remains an adversarial review, not a
 claim that the numerical engine is production-certified.
