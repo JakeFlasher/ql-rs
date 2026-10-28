@@ -1,4 +1,3 @@
-#![allow(unused_imports)]
 //! A dependency-free terminal dashboard and umbrella SDK for ql-rs.
 
 pub mod prelude;
@@ -10,15 +9,14 @@ pub use canvas::*;
 mod scenario;
 pub use scenario::*;
 mod live_metrics;
-pub use live_metrics::*;
 mod workstation;
 pub use workstation::*;
 
-use ql_ad::Real;
-use ql_commodities::{
+pub(crate) use ql_ad::Real;
+pub(crate) use ql_commodities::{
     BessAnalyticalSdpDegradationStorageSpec, evaluate_bess_analytical_sdp_degradation_storage,
 };
-use ql_commodities::{
+pub(crate) use ql_commodities::{
     BessSpec, CleanSparkDarkSpreadSpec, ClewlowStricklandSwaptionSpec, CommodityFuturesCurve,
     DegreeDayKind, GasStorageSpec, SchwartzSmith2F, SwingOptionSpec, TakeOrPayContractSpec,
     WeatherDerivativeSpec, kirk_spread_option, price_bess_arbitrage_dp,
@@ -26,16 +24,16 @@ use ql_commodities::{
     price_swing_option, price_take_or_pay_contract, price_weather_hdd_cdd_option,
 };
 #[allow(unused_imports)]
-use ql_commodities::{
+pub(crate) use ql_commodities::{
     EydelandWolyniecRampOutageVtaReport, EydelandWolyniecRampOutageVtaSpec,
     evaluate_eydeland_wolyniec_ramp_outage_virtual_tolling,
 };
 #[allow(unused_imports)]
-use ql_commodities::{
+pub(crate) use ql_commodities::{
     WarinBaeuerleStorageRollingHedgeReport, WarinBaeuerleStorageRollingHedgeSpec,
     evaluate_warin_baeuerle_storage_rolling_hedge,
 };
-use ql_credit::{
+pub(crate) use ql_credit::{
     BaseCorrelationTrancheQuote, BlackCoxStructuralSpec, CalibratedCreditCurve, CdsQuote,
     CmCdsMarketModelSpec, CreditDefaultSwap, IsdaCdsEngine, JltRatingMigrationSpec,
     OKaneBespokeBaseCorrelationSpec, ProtectionSide, SurvivalProbabilityCurve,
@@ -43,38 +41,42 @@ use ql_credit::{
     evaluate_jlt_rating_migration_credit, price_cmcds_market_model,
     price_okane_bespoke_tranche_and_student_t_basket,
 };
-use ql_credit::{
+pub(crate) use ql_credit::{
     FedsDeSpiegeleerAt1CocoDualTriggerSpec, evaluate_feds_despiegeleer_at1_coco_dual_trigger,
 };
 #[allow(unused_imports)]
-use ql_credit::{
+pub(crate) use ql_credit::{
     LandoIsraelGeneratorLogarithmReport, LandoIsraelGeneratorLogarithmSpec,
     compute_lando_israel_generator_logarithm_and_migration,
 };
 #[allow(unused_imports)]
-use ql_credit::{
+pub(crate) use ql_credit::{
     SchonbucherDefaultableRangeAccrualCapReport, SchonbucherDefaultableRangeAccrualCapSpec,
     evaluate_schonbucher_defaultable_range_accrual_and_spread_cap,
 };
-use ql_curves::{BcbsD368SixScenarioIrrbbSpec, evaluate_bcbs_d368_six_scenario_irrbb};
-use ql_curves::{DiscountCurve, FlatForwardCurve, MonotoneConvexZeroCurve, YieldTermStructure};
+pub(crate) use ql_curves::{BcbsD368SixScenarioIrrbbSpec, evaluate_bcbs_d368_six_scenario_irrbb};
+pub(crate) use ql_curves::{
+    DiscountCurve, FlatForwardCurve, MonotoneConvexZeroCurve, YieldTermStructure,
+};
 #[allow(unused_imports)]
-use ql_dml::{
+pub(crate) use ql_dml::{
     AgrawalBoydDifferentiableQpReport, AgrawalBoydDifferentiableQpSpec,
     solve_agrawal_boyd_differentiable_qp_layer,
 };
 #[allow(unused_imports)]
-use ql_dml::{
+pub(crate) use ql_dml::{
     GilesCapriottiMultilevelMcAadReport, GilesCapriottiMultilevelMcAadSpec,
     evaluate_giles_capriotti_multilevel_mc_aad,
 };
 #[allow(unused_imports)]
-use ql_dml::{
+pub(crate) use ql_dml::{
     GlassermanSaddlepointIsStratifiedLhsReport, GlassermanSaddlepointIsStratifiedLhsSpec,
     evaluate_glasserman_saddlepoint_is_and_stratified_lhs_aad,
 };
-use ql_dml::{HugeSavineDifferentialPcaSpec, evaluate_huge_savine_differential_pca_and_twin_dml};
-use ql_exotics::{
+pub(crate) use ql_dml::{
+    HugeSavineDifferentialPcaSpec, evaluate_huge_savine_differential_pca_and_twin_dml,
+};
+pub(crate) use ql_exotics::{
     AtlasOptionSpec, BarrierOptionSpec, BarrierType as ExoticBarrierType, EverestOptionSpec,
     ExcursionClockKind, FiniteCapTimerOptionSpec, GammaSwapAndVarOptionSpec, MonitoringFrequency,
     ParisianBarrierOptionSpec, VarianceSwapStrikeQuote, WorstOfAutocallableSpec,
@@ -82,30 +84,30 @@ use ql_exotics::{
     price_everest_option_mc_ad, price_gamma_swap_and_variance_option, price_parisian_option_mc_ad,
     price_worst_of_autocallable,
 };
-use ql_exotics::{
+pub(crate) use ql_exotics::{
     ChoiLiDengMultiAssetSpreadBasketSpec, evaluate_choi_li_deng_multi_asset_spread_basket,
 };
 #[allow(unused_imports)]
-use ql_exotics::{
+pub(crate) use ql_exotics::{
     CurranRogersShiArithmeticAsianReport, CurranRogersShiArithmeticAsianSpec,
     price_curran_rogers_shi_arithmetic_asian,
 };
 #[allow(unused_imports)]
-use ql_exotics::{
+pub(crate) use ql_exotics::{
     HeynenKatPartialFractionalLookbackReport, HeynenKatPartialFractionalLookbackSpec,
     evaluate_heynen_kat_partial_fractional_lookback_and_extreme_spread,
 };
 #[allow(unused_imports)]
-use ql_exotics::{
+pub(crate) use ql_exotics::{
     SheppShiryaevShrevePerpetualRussianReport, SheppShiryaevShrevePerpetualRussianSpec,
     price_shepp_shiryaev_shreve_perpetual_russian_and_mckean,
 };
 #[allow(unused_imports)]
-use ql_fixed_income::{
+pub(crate) use ql_fixed_income::{
     AcharyaFedsBankRunAndCocoReport, AcharyaFedsBankRunAndCocoSpec,
     analyze_acharya_feds_bank_run_and_optimal_coco,
 };
-use ql_fixed_income::{
+pub(crate) use ql_fixed_income::{
     AfvConvertibleBondSpec, BondAssetSwapSpec, CallableBondOasSpec, CmoTrancheSpec,
     CmoWaterfallSpec, CocoBondSpec, CocoTriggerPayoff, ConvertibleBondSpec,
     DeSpiegeleerCoCoMandatoryConvSpec, MbsBurnoutOasSpec, NelsonSiegelSvensson,
@@ -117,19 +119,21 @@ use ql_fixed_income::{
     price_despiegeleer_coco_and_mandatory_convertible, price_specified_pool_mbs,
 };
 #[allow(unused_imports)]
-use ql_fixed_income::{
+pub(crate) use ql_fixed_income::{
     KoziolAsquithFasbStrategicConvertibleReport, KoziolAsquithFasbStrategicConvertibleSpec,
     VeronesiFabozziConvexityPrepaymentReport, VeronesiFabozziConvexityPrepaymentSpec,
     evaluate_koziol_asquith_fasb_strategic_convertible,
     evaluate_veronesi_fabozzi_futures_convexity_and_prepayment,
 };
 #[allow(unused_imports)]
-use ql_fixed_income::{
+pub(crate) use ql_fixed_income::{
     TuckmanBurghardtTreasuryWildcardBasisReport, TuckmanBurghardtTreasuryWildcardBasisSpec,
     evaluate_tuckman_burghardt_treasury_wildcard_and_ctd_switch,
 };
-use ql_fx::{BaranBianchettiMtmXccyBasisSpec, evaluate_baran_bianchetti_mtm_xccy_basis_swap};
-use ql_fx::{
+pub(crate) use ql_fx::{
+    BaranBianchettiMtmXccyBasisSpec, evaluate_baran_bianchetti_mtm_xccy_basis_swap,
+};
+pub(crate) use ql_fx::{
     ConstNotionalXccs, FxAccumulatorSpec, FxKikoOptionSpec, FxSmileQuote, FxTarfCapConvention,
     FxTarfSpec, FxVannaVolgaSmile, FxWindowBarrierSpec, MtmResettingXccs, PrdcNoteSpec,
     WystupFxStructuredProductSpec, evaluate_wystup_fx_accumulator_and_dcd,
@@ -138,38 +142,40 @@ use ql_fx::{
     price_prdc_note_hybrid,
 };
 #[allow(unused_imports)]
-use ql_fx::{
+pub(crate) use ql_fx::{
     CrossCurrencyConvertibleWarrantReport, CrossCurrencyConvertibleWarrantSpec,
     price_cross_currency_convertible_and_warrant_bond,
 };
 #[allow(unused_imports)]
-use ql_fx::{
+pub(crate) use ql_fx::{
     WystupPivotTarfCorridorReport, WystupPivotTarfCorridorSpec,
     evaluate_wystup_pivot_tarf_and_corridor_strip,
 };
-use ql_inflation::{
+pub(crate) use ql_inflation::{
     BrigoMercurioInflationMarketModelSpec, CalibratedInflationCurve, JarrowYildirimParams,
     MultiplicativeSeasonality, YoYInflationCapFloor, YoYInflationCapFloorType, ZciisCapFloorSpec,
     ZeroCouponInflationSwap, ZeroInflationCurve, price_brigo_mercurio_yoy_and_lpi_market_model,
     price_yoy_capfloor_jarrow_yildirim, price_zciis_capfloor_jarrow_yildirim,
 };
 #[allow(unused_imports)]
-use ql_inflation::{
+pub(crate) use ql_inflation::{
     CochraneFiscalTheoryPriceLevelReport, CochraneFiscalTheoryPriceLevelSpec,
     evaluate_cochrane_ftpl_and_maturity_inflation_smoothing,
 };
-use ql_instruments::{BaroneAdesiWhaleyEngine, OptionType, SwapType, VanillaSwapSpec};
-use ql_levy::{CgmyProcess, VarianceGamma, cos_levy_price, evaluate_cgmy_fractional_fft_and_pide};
+pub(crate) use ql_instruments::{BaroneAdesiWhaleyEngine, OptionType, SwapType, VanillaSwapSpec};
+pub(crate) use ql_levy::{
+    CgmyProcess, VarianceGamma, cos_levy_price, evaluate_cgmy_fractional_fft_and_pide,
+};
 #[allow(unused_imports)]
-use ql_levy::{
+pub(crate) use ql_levy::{
     ContTankovBatesSvjPideReport, ContTankovBatesSvjPideSpec,
     evaluate_cont_tankov_bates_svj_characteristic_and_pide,
 };
-use ql_models::rough::{
+pub(crate) use ql_models::rough::{
     QuadraticRoughHestonParams, RoughBergomiParams, qrh_implied_vol_expansion,
     rbergomi_hybrid_mc_price,
 };
-use ql_models::{
+pub(crate) use ql_models::{
     AndreasenHugeGridSpec, BatesParams, Bergomi2FParams, DoubleHestonParams, HestonParams,
     HullWhite1F, LiftedHestonParams, MixedRoughBergomiVixSpec, QuinticOuParams,
     bergomi_2f_implied_vol_bg, double_heston_cos_price, evaluate_mixed_rough_bergomi_vix,
@@ -180,19 +186,19 @@ use ql_models::{
     solve_andreasen_huge_step,
 };
 #[allow(unused_imports)]
-use ql_models::{
+pub(crate) use ql_models::{
     CarmonaDelarueMeanFieldSystemicReport, CarmonaDelarueMeanFieldSystemicSpec,
     solve_carmona_delarue_mean_field_systemic_interbank_game,
 };
 #[allow(unused_imports)]
-use ql_models::{
+pub(crate) use ql_models::{
     DoubleHestonKernelSlvReport, DoubleHestonKernelSlvSpec,
     evaluate_double_heston_cumulants_and_kernel_slv,
 };
-use ql_models::{
+pub(crate) use ql_models::{
     JacquierDeepRoughVolSurrogateSpec, evaluate_jacquier_chebyshev_rough_vol_surrogate,
 };
-use ql_portfolio::{
+pub(crate) use ql_portfolio::{
     AlfonsiFruthSchiedLobSpec, BoxConstrainedMarkowitzSpec, DarkLitRoutingSpec, EntropyPoolingSpec,
     ExpectileRiskAndPortfolioSpec, IdzorekBlackLittermanSpec, KellyAllocationSpec, MarketSnapshot,
     ObizhaevaWangSpec, PortfolioDag, PortfolioRiskSummary, PortfolioTrade, RobustMarkowitzSpec,
@@ -203,20 +209,20 @@ use ql_portfolio::{
     kelly_fractional_allocation, nested_clustered_optimization_weights, obizhaeva_wang_execution,
     optimal_dark_lit_execution, robust_markowitz_weights, solve_alfonsi_fruth_schied_lob_execution,
 };
-use ql_portfolio::{
+pub(crate) use ql_portfolio::{
     AvellanedaStoikovMmSpec, MeanCdarPortfolioSpec, SchurHrpSpec, conditional_drawdown_at_risk,
     entropic_value_at_risk, factor_risk_attribution, gaussian_expected_shortfall,
     oas_and_nonlinear_shrinkage_covariance, optimize_mean_cdar_portfolio, schur_complementary_hrp,
     solve_avellaneda_stoikov_market_making,
 };
 #[allow(unused_imports)]
-use ql_portfolio::{
+pub(crate) use ql_portfolio::{
     BussetiBoydRiskConstrainedKellyReport, BussetiBoydRiskConstrainedKellySpec,
     HarrisRollCorwinSchultzMicrostructureReport, HarrisRollCorwinSchultzMicrostructureSpec,
     analyze_harris_roll_corwin_schultz_microstructure, solve_busseti_boyd_risk_constrained_kelly,
 };
 #[allow(unused_imports)]
-use ql_portfolio::{
+pub(crate) use ql_portfolio::{
     CarteaJaimungalPenalvaLobFillHjbReport, CarteaJaimungalPenalvaLobFillHjbSpec,
     GrinoldQianChristophersonAlphaDecayReport, GrinoldQianChristophersonAlphaDecaySpec,
     MadhavanAbnerHillEtfApArbitrageReport, MadhavanAbnerHillEtfApArbitrageSpec,
@@ -225,7 +231,7 @@ use ql_portfolio::{
     solve_cartea_jaimungal_penalva_lob_fill_hjb,
 };
 #[allow(unused_imports)]
-use ql_portfolio::{
+pub(crate) use ql_portfolio::{
     EngleRussellAcdTradeDurationReport, EngleRussellAcdTradeDurationSpec,
     GrinoldKahnClarkeFundamentalLawReport, GrinoldKahnClarkeFundamentalLawSpec,
     HarveyLiuZhuMultipleTestingSharpeReport, HarveyLiuZhuMultipleTestingSharpeSpec,
@@ -233,12 +239,12 @@ use ql_portfolio::{
     evaluate_grinold_kahn_clarke_fundamental_law,
     evaluate_harvey_liu_zhu_multiple_testing_and_mintrl,
 };
-use ql_portfolio::{
+pub(crate) use ql_portfolio::{
     FollmerSchiedGennaioliDiagnosticRiskSpec, MitchellPedersenKratzDarkPoolSpiralSpec,
     evaluate_follmer_schied_convex_risk_and_diagnostic_expectations,
     evaluate_mitchell_pedersen_slow_capital_and_kratz_dark_pool,
 };
-use ql_rates::{
+pub(crate) use ql_rates::{
     BermudanSwaption, CheyetteSwaptionSpec, EuropeanSwaption, G2PlusPlus,
     HullWhiteBermudanTreeEngine, MarkovFunctionalSwaptionSpec, RfrCapletSpec, RfrRateType,
     SinhOuRfrCapletSpec, SwaptionSettlement, TenorBasisSwapSpec,
@@ -246,50 +252,50 @@ use ql_rates::{
     price_sinh_ou_rfr_caplet, price_tenor_basis_swap, willems_backward_sabr_caplet_price,
 };
 #[allow(unused_imports)]
-use ql_rates::{
+pub(crate) use ql_rates::{
     BrigoMercurioG2TwistSwaptionReport, BrigoMercurioG2TwistSwaptionSpec,
     price_brigo_mercurio_g2_twist_and_swaption,
 };
 #[allow(unused_imports)]
-use ql_rates::{
+pub(crate) use ql_rates::{
     HuntKennedyMarkovFunctionalReport, HuntKennedyMarkovFunctionalSpec,
     evaluate_hunt_kennedy_markov_functional_range_accrual,
 };
-use ql_rates::{
+pub(crate) use ql_rates::{
     TurfusWillemsRfrInArrearsSmileSpec, evaluate_turfus_willems_rfr_in_arrears_caplet_smile,
 };
-use ql_time::{BitsetCalendar, BusinessDayConvention, Date, DayCounter, Period};
+pub(crate) use ql_time::{BitsetCalendar, BusinessDayConvention, Date, DayCounter, Period};
 #[allow(unused_imports)]
-use ql_vol::{
+pub(crate) use ql_vol::{
     BergomiForwardStartNapoleonVolReport, BergomiForwardStartNapoleonVolSpec,
     evaluate_bergomi_forward_start_smile_and_napoleon_convexity,
 };
-use ql_vol::{
+pub(crate) use ql_vol::{
     BourgeyGatheralBergomiGuyonSmileSpec, evaluate_bourgey_gatheral_bergomi_guyon_expansion,
 };
-use ql_vol::{
+pub(crate) use ql_vol::{
     CalibratedSabrSmile, FreeBoundarySabrParams, SmileStrikeQuote, ThirdOrderSpeedVolExpansionSpec,
     evaluate_free_boundary_sabr, evaluate_third_order_speed_vol_expansion, implied_black_vol,
 };
 #[allow(unused_imports)]
-use ql_vol::{
+pub(crate) use ql_vol::{
     GatheralDemeterfiCorridorVarianceSkewReport, GatheralDemeterfiCorridorVarianceSkewSpec,
     evaluate_gatheral_demeterfi_corridor_variance_and_skew,
 };
 #[allow(unused_imports)]
-use ql_vol::{
+pub(crate) use ql_vol::{
     MingoneGlobalArbitrageFreeEssviReport, MingoneGlobalArbitrageFreeEssviSpec,
     evaluate_mingone_global_arbitrage_free_essvi,
 };
 #[allow(unused_imports)]
-use ql_xva::{
+pub(crate) use ql_xva::{
     AlbaneseCrepeyMporBalanceSheetReport, AlbaneseCrepeyMporBalanceSheetSpec,
     compute_albanese_crepey_mpor_and_balance_sheet_xva,
 };
-use ql_xva::{
+pub(crate) use ql_xva::{
     AlbaneseCrepeyZeronBalanceSheetXvaSpec, evaluate_albanese_crepey_zeron_balance_sheet_xva,
 };
-use ql_xva::{
+pub(crate) use ql_xva::{
     BaCvaCounterpartySpec, BaCvaPortfolioSpec, BaCvaSingleNameHedge, DynamicSimmMvaSpec,
     MultiCurrencyCsaSpec, NettingSetSwap, SaCcrAssetClass, SaCcrNettingSet, SaCcrTrade, SimmBucket,
     TurlakovWwrSpec, compute_ba_cva_capital, compute_dynamic_simm_mva_and_spike, compute_frtb_sa,
@@ -298,18 +304,18 @@ use ql_xva::{
     potential_future_exposure, simulate_hw1f_exposure_cube,
 };
 #[allow(unused_imports)]
-use ql_xva::{
+pub(crate) use ql_xva::{
     BcbsD424OutputFloorAndSmaOpRiskReport, BcbsD424OutputFloorAndSmaOpRiskSpec,
     evaluate_bcbs_d424_output_floor_and_sma_op_risk,
 };
 #[allow(unused_imports)]
-use ql_xva::{
+pub(crate) use ql_xva::{
     GreenFrtbCvaHedgeCapitalReport, GreenFrtbCvaHedgeCapitalSpec,
     evaluate_green_frtb_cva_hedge_relief_and_kva,
 };
-use std::fmt::Write as FmtWrite;
-use std::sync::Arc;
-use std::time::Instant;
+pub(crate) use std::fmt::Write as FmtWrite;
+pub(crate) use std::sync::Arc;
+pub(crate) use std::time::Instant;
 
 const BRAILLE_DOTS: [[u32; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
 
