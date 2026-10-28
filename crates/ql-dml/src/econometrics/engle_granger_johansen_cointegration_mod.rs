@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Engle & Granger (1987, *Econometrica* 55(2)), Johansen (1991,

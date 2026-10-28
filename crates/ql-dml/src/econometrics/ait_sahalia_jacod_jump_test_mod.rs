@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Aït-Sahalia & Jacod (2009, *Annals of Statistics* 37(1);

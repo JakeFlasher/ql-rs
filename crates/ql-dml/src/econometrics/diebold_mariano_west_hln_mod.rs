@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Diebold & Mariano (1995, *JBES* 13(3)), West (1996, *Econometrica*

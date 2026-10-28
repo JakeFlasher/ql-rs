@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Pesaran, Shin & Smith (2001, *Journal of Applied Econometrics*

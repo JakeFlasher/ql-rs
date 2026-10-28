@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Patton (2006, *International Economic Review* 47(2),

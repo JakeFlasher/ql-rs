@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Hansen & Lunde (2005, JBES 23(4)) / Andersen, Bollerslev, Diebold & Labys (2003)

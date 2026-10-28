@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Andrews (1993, *Econometrica* 61(4)), Andrews & Ploberger

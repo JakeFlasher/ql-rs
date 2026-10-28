@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Hansen (2005, *Journal of Business & Economic Statistics*

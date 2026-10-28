@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Hamilton (1989, 1994) two-state Markov-switching regime filter engine.

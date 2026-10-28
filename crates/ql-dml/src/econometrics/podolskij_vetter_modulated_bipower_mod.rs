@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Podolskij & Vetter (2009, *Bernoulli* 15(3),

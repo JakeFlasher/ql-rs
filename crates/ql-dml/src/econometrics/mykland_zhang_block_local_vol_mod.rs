@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Mykland & Zhang (2009, *Econometrica* 77(5),

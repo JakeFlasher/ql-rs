@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Corsi (2009, *Journal of Financial Econometrics* 7(2)) and

@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Aït-Sahalia & Xiu (2017, *Journal of Econometrics*

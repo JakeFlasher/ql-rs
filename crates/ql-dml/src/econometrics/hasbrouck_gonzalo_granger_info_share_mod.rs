@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Hasbrouck (1995, J. Finance) & Gonzalo-Granger (1995, JBES)

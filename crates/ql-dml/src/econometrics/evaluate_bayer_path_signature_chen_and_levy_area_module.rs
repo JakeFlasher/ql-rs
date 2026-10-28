@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 #[derive(Clone, Debug)]
 pub struct BayerPathSignatureChenLevyAreaSpec<T: Real = f64> {

@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Lee & Mykland (2008, *Review of Financial Studies*
