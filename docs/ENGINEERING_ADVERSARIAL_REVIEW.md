@@ -111,7 +111,7 @@ strict method returning the calibration error, while the existing
 adapter. Existing behavior is preserved and production callers have a strict
 path.
 
-### F-05 — Generated monoliths are the dominant maintainability risk (high)
+### F-05 — Generated monoliths are the dominant maintainability risk (high, mitigated)
 
 The largest tracked files are `ql-benches/src/suites.rs` (29,323 lines),
 `ql-terminal/src/lib.rs` (27,946), `ql-xva/src/csa_and_wwr.rs` (14,124),
@@ -120,10 +120,10 @@ The largest tracked files are `ql-benches/src/suites.rs` (29,323 lines),
 also require manual parallel edits. This increases merge conflicts, makes
 review diffs effectively unreadable, and lets stale counts/comments survive.
 
-**Safe action taken:** CLI/verification behavior was changed without moving
-model code. Splitting by suite/domain is the highest-value future refactor,
-but must be mechanical (one file at a time, no formula edits) with a generated
-registry check before and after.
+**Safe action taken:** Suite 150 was mechanically extracted into
+`ql-benches/src/suite150.rs` with the original public re-exports preserved;
+registry and parity tests pass. The remaining benchmark/terminal/domain splits
+must continue one module at a time with symbol and registry checks.
 
 ### F-06 — Benchmark registration and timing are manually coupled (medium)
 

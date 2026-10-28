@@ -60,6 +60,11 @@ editing formulas.
 validate registries from one source, preserve public re-exports, and compare
 symbol inventories before and after each split.
 
+Stage 4 has started with the mechanically extracted Suite 150 benchmark module
+(`ql-benches/src/suite150.rs`) and a preserved `pub use` surface. The complete
+benchmark suite remains a staged follow-up because each extraction must be
+compiled and parity-verified independently.
+
 ## Stage 5 — Verification signal and performance discipline
 
 **Objective:** keep only high-signal checks while reducing compile and runtime
