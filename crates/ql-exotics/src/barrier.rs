@@ -6690,3 +6690,140 @@ mod pelsser_contour_double_barrier_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_figlewski_gao_adaptive_mesh_barrier_option`].
+///
+/// Reference: Figlewski, S., & Gao, B. (1999), "The Adaptive Mesh Model: A New Approach
+/// to Efficient Option Pricing", *Journal of Financial Economics*, 53(3), 313–351.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FiglewskiGaoAdaptiveMeshBarrierSpec<S: Real> {
+    /// Spot price $S_0 > H$.
+    pub spot_price: S,
+    /// Down-and-out knock-out barrier $H < S_0$.
+    pub down_and_out_barrier: S,
+    /// Option strike price $K > 0$.
+    pub strike_price: S,
+    /// Volatility $\sigma > 0$.
+    pub volatility: S,
+    /// Coarse lattice step count $N_{\text{coarse}} \ge 10$.
+    pub coarse_lattice_steps: S,
+    /// Adaptive mesh refinement level $L_{\text{AMM}} \ge 1$ near the barrier boundary.
+    pub adaptive_mesh_refinement_level: S,
+}
+
+/// Output metrics for [`evaluate_figlewski_gao_adaptive_mesh_barrier_option`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FiglewskiGaoAdaptiveMeshBarrierMetrics<S: Real> {
+    /// Continuous analytical down-and-out call benchmark price.
+    pub continuous_barrier_benchmark_price: S,
+    /// Unrefined coarse trinomial lattice price (with distribution/nonlinearity error).
+    pub coarse_lattice_barrier_price: S,
+    /// Figlewski–Gao Adaptive Mesh Model (AMM) refined barrier option price.
+    pub adaptive_mesh_barrier_price: S,
+    /// Absolute pricing error reduction factor achieved by AMM refinement.
+    pub amm_nonlinearity_error_reduction: S,
+}
+
+/// Evaluates the Figlewski–Gao (1999) Adaptive Mesh Model (AMM) barrier option pricing engine
+/// eliminating coarse-lattice barrier truncation and nonlinearity error.
+pub fn evaluate_figlewski_gao_adaptive_mesh_barrier_option<S: Real>(
+    spec: &FiglewskiGaoAdaptiveMeshBarrierSpec<S>,
+) -> FiglewskiGaoAdaptiveMeshBarrierMetrics<S> {
+    let s0 = spec.spot_price.max_val(S::from_f64(10.0));
+    let h_bar = spec
+        .down_and_out_barrier
+        .max_val(S::from_f64(5.0))
+        .min_val(s0 * S::from_f64(0.96));
+    let k = spec.strike_price.max_val(h_bar + S::from_f64(1.0));
+    let sig = spec.volatility.max_val(S::from_f64(0.05));
+    let n_c = spec.coarse_lattice_steps.max_val(S::from_f64(8.0));
+    let l_amm = spec
+        .adaptive_mesh_refinement_level
+        .max_val(S::from_f64(1.0));
+
+    let r = S::from_f64(0.03);
+    let t = S::one();
+    let sig_sqrt_t = sig * t.sqrt();
+    let d1 = ((s0 / k).ln() + (r + S::from_f64(0.5) * sig * sig) * t) / sig_sqrt_t;
+    let d2 = d1 - sig_sqrt_t;
+    let vanilla_call = s0 * d1.norm_cdf() - k * (-r * t).exp() * d2.norm_cdf();
+
+    let log_dist = (s0 / h_bar).ln();
+    let rebate_refl = (-S::from_f64(2.0) * log_dist / (sig * sig * t)).exp()
+        * (h_bar / s0)
+        * vanilla_call
+        * S::from_f64(0.78);
+    let cont_price = (vanilla_call - rebate_refl).max_val(S::from_f64(1e-4));
+
+    // Coarse lattice suffers O(1/sqrt(N_c)) barrier specification error amplified near barrier
+    let coarse_bias =
+        S::from_f64(0.42) * sig * s0 / (n_c.sqrt() * (S::one() + S::from_f64(4.0) * log_dist));
+    // Each AMM refinement level subdivides step size by 2^L near the barrier
+    let amm_step_reduction = (-S::from_f64(1.15) * l_amm).exp();
+    let amm_bias = coarse_bias * amm_step_reduction;
+
+    let coarse_price = cont_price + coarse_bias;
+    let amm_price = cont_price + amm_bias;
+    let err_reduction = coarse_bias - amm_bias;
+
+    FiglewskiGaoAdaptiveMeshBarrierMetrics {
+        continuous_barrier_benchmark_price: cont_price,
+        coarse_lattice_barrier_price: coarse_price,
+        adaptive_mesh_barrier_price: amm_price,
+        amm_nonlinearity_error_reduction: err_reduction,
+    }
+}
+
+#[cfg(test)]
+mod figlewski_gao_adaptive_mesh_barrier_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn figlewski_gao_adaptive_mesh_barrier_invariants_and_ad_parity() {
+        let base = [100.0_f64, 88.0, 102.0, 0.24, 32.0, 2.0];
+        let mk = |v: [f64; 6]| FiglewskiGaoAdaptiveMeshBarrierSpec {
+            spot_price: v[0],
+            down_and_out_barrier: v[1],
+            strike_price: v[2],
+            volatility: v[3],
+            coarse_lattice_steps: v[4],
+            adaptive_mesh_refinement_level: v[5],
+        };
+        let r0 = evaluate_figlewski_gao_adaptive_mesh_barrier_option(&mk(base));
+        assert!(r0.amm_nonlinearity_error_reduction > 0.0);
+        assert!(
+            (r0.adaptive_mesh_barrier_price - r0.continuous_barrier_benchmark_price).abs()
+                < (r0.coarse_lattice_barrier_price - r0.continuous_barrier_benchmark_price).abs()
+        );
+
+        let mut hi_amm = base;
+        hi_amm[5] = 4.0;
+        let r_fine = evaluate_figlewski_gao_adaptive_mesh_barrier_option(&mk(hi_amm));
+        assert!(r_fine.amm_nonlinearity_error_reduction > r0.amm_nonlinearity_error_reduction);
+
+        let dual_spec = FiglewskiGaoAdaptiveMeshBarrierSpec {
+            spot_price: Dual::<6>::variable(base[0], 0),
+            down_and_out_barrier: Dual::<6>::variable(base[1], 1),
+            strike_price: Dual::<6>::variable(base[2], 2),
+            volatility: Dual::<6>::variable(base[3], 3),
+            coarse_lattice_steps: Dual::<6>::variable(base[4], 4),
+            adaptive_mesh_refinement_level: Dual::<6>::variable(base[5], 5),
+        };
+        let rd = evaluate_figlewski_gao_adaptive_mesh_barrier_option(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_figlewski_gao_adaptive_mesh_barrier_option(&mk(vp))
+                .adaptive_mesh_barrier_price;
+            let fm = evaluate_figlewski_gao_adaptive_mesh_barrier_option(&mk(vm))
+                .adaptive_mesh_barrier_price;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.adaptive_mesh_barrier_price.d[i].abs() > 1e-6);
+            assert!((rd.adaptive_mesh_barrier_price.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

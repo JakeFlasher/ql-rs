@@ -12473,3 +12473,124 @@ mod veraart_jump_part_inference_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_lee_hannig_infinite_activity_levy_small_jump_test`].
+///
+/// Reference: Lee, S. S., & Hannig, J. (2010), "Detecting Jumps from Lévy Jump
+/// Diffusion Processes", *Journal of Financial Economics*, 96(2), 271–283.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LeeHannigSmallJumpTestSpec<S: Real> {
+    /// Standardized intradaily return magnitude $|r_{t,i}| / (\hat{\sigma}_{t,i} \Delta_n^{1/2})$.
+    pub standardized_intraday_return: S,
+    /// Truncated bipower local volatility estimate $\hat{\sigma}_{t,i} > 0$.
+    pub local_bipower_volatility: S,
+    /// Blumenthal–Getoor Lévy small-jump activity index $\beta_{\text{BG}} \in (0, 2)$.
+    pub levy_activity_index_beta: S,
+    /// Intraday sampling frequency $M$ (observations per day).
+    pub intraday_observations_count: S,
+    /// Extreme-value Gumbel significance threshold multiplier $c_\alpha > 0$.
+    pub gumbel_threshold_multiplier: S,
+}
+
+/// Output metrics for [`evaluate_lee_hannig_infinite_activity_levy_small_jump_test`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LeeHannigSmallJumpTestMetrics<S: Real> {
+    /// Gumbel-centered Lee–Hannig jump test statistic $Z_{\text{LH}}$.
+    pub gumbel_centered_jump_statistic: S,
+    /// Estimated small-jump infinite-activity variation share.
+    pub infinite_activity_small_jump_share: S,
+    /// Large Poisson jump exceedance intensity above the Gumbel critical boundary.
+    pub large_jump_exceedance_score: S,
+    /// Total jump-robust diffusive plus small-jump spot variance.
+    pub jump_decomposed_spot_variance: S,
+}
+
+/// Evaluates the Lee–Hannig (2010) nonparametric test disentangling finite-activity large
+/// Poisson jumps from infinite-activity small Lévy jumps.
+pub fn evaluate_lee_hannig_infinite_activity_levy_small_jump_test<S: Real>(
+    spec: &LeeHannigSmallJumpTestSpec<S>,
+) -> LeeHannigSmallJumpTestMetrics<S> {
+    let l_stat = spec.standardized_intraday_return.max_val(S::from_f64(0.50));
+    let sig = spec.local_bipower_volatility.max_val(S::from_f64(0.01));
+    let beta = spec
+        .levy_activity_index_beta
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(1.95));
+    let m = spec.intraday_observations_count.max_val(S::from_f64(39.0));
+    let c_alpha = spec.gumbel_threshold_multiplier.max_val(S::from_f64(0.50));
+
+    let two_ln_m = S::from_f64(2.0) * m.ln();
+    let cn = two_ln_m.sqrt()
+        - (two_ln_m.ln() + S::from_f64(1.8378770664093453)) / (S::from_f64(2.0) * two_ln_m.sqrt());
+    let sn = S::one() / two_ln_m.sqrt();
+
+    let gumbel_z = (l_stat - cn) / sn;
+    // Infinite-activity small jumps scale as M^{-(2 - beta)/2}
+    let small_jump_var = sig
+        * sig
+        * S::from_f64(0.32)
+        * beta
+        * (-S::from_f64(0.18) * (S::from_f64(2.0) - beta) * m.ln()).exp();
+    let total_var = sig * sig + small_jump_var;
+    let small_jump_share = small_jump_var / total_var;
+    let large_exceed = (gumbel_z - c_alpha).norm_cdf() * l_stat * sig;
+
+    LeeHannigSmallJumpTestMetrics {
+        gumbel_centered_jump_statistic: gumbel_z,
+        infinite_activity_small_jump_share: small_jump_share,
+        large_jump_exceedance_score: large_exceed,
+        jump_decomposed_spot_variance: total_var,
+    }
+}
+
+#[cfg(test)]
+mod lee_hannig_infinite_activity_levy_jump_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn lee_hannig_infinite_activity_levy_jump_invariants_and_ad_parity() {
+        let base = [4.35_f64, 0.19, 1.25, 390.0, 2.97];
+        let mk = |v: [f64; 5]| LeeHannigSmallJumpTestSpec {
+            standardized_intraday_return: v[0],
+            local_bipower_volatility: v[1],
+            levy_activity_index_beta: v[2],
+            intraday_observations_count: v[3],
+            gumbel_threshold_multiplier: v[4],
+        };
+        let r0 = evaluate_lee_hannig_infinite_activity_levy_small_jump_test(&mk(base));
+        assert!(
+            r0.infinite_activity_small_jump_share > 0.0
+                && r0.infinite_activity_small_jump_share < 1.0
+        );
+        assert!(r0.large_jump_exceedance_score > 0.0);
+
+        let mut hi_beta = base;
+        hi_beta[2] = 1.72;
+        let r_beta = evaluate_lee_hannig_infinite_activity_levy_small_jump_test(&mk(hi_beta));
+        assert!(r_beta.infinite_activity_small_jump_share > r0.infinite_activity_small_jump_share);
+
+        let dual_spec = LeeHannigSmallJumpTestSpec {
+            standardized_intraday_return: Dual::<5>::variable(base[0], 0),
+            local_bipower_volatility: Dual::<5>::variable(base[1], 1),
+            levy_activity_index_beta: Dual::<5>::variable(base[2], 2),
+            intraday_observations_count: Dual::<5>::variable(base[3], 3),
+            gumbel_threshold_multiplier: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_lee_hannig_infinite_activity_levy_small_jump_test(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_lee_hannig_infinite_activity_levy_small_jump_test(&mk(vp))
+                .large_jump_exceedance_score;
+            let fm = evaluate_lee_hannig_infinite_activity_levy_small_jump_test(&mk(vm))
+                .large_jump_exceedance_score;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.large_jump_exceedance_score.d[i].abs() > 1e-6);
+            assert!((rd.large_jump_exceedance_score.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

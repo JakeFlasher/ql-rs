@@ -6854,3 +6854,124 @@ mod kuttner_monetary_surprise_yield_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_fleming_remolona_macro_announcement_yield_curve_response`].
+///
+/// Reference: Fleming, M. J., & Remolona, E. M. (1999), "Price Formation and Liquidity
+/// in the U.S. Treasury Market: The Response to Public Information",
+/// *Journal of Finance*, 54(5), 1901–1915.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlemingRemolonaMacroAnnouncementSpec<S: Real> {
+    /// Standardized scheduled macroeconomic announcement surprise $Z_{\text{macro}}$ (e.g. nonfarm payrolls SDs).
+    pub macro_surprise_z: S,
+    /// Stage-1 public-information instantaneous price-adjustment sensitivity $\beta_{\text{pub}}$ (bps per SD).
+    pub stage1_public_info_sensitivity_bps: S,
+    /// Stage-2 post-announcement order-flow learning sensitivity $\beta_{\text{flow}}$ (bps per SD).
+    pub stage2_order_flow_learning_bps: S,
+    /// Treasury maturity $T$ (years).
+    pub maturity_years: S,
+    /// Pre-announcement dealer inventory uncertainty / liquidity withdrawal factor $\theta_{\text{liq}} \in (0, 1)$.
+    pub dealer_liquidity_withdrawal_intensity: S,
+}
+
+/// Output metrics for [`evaluate_fleming_remolona_macro_announcement_yield_curve_response`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlemingRemolonaMacroAnnouncementMetrics<S: Real> {
+    /// Stage-1 instantaneous inventory-free yield jump $\Delta y_{\text{Stage 1}}$ (bps).
+    pub stage1_instantaneous_yield_jump_bps: S,
+    /// Stage-2 order-flow price-discovery yield adjustment $\Delta y_{\text{Stage 2}}$ (bps).
+    pub stage2_order_flow_yield_adjustment_bps: S,
+    /// Total hump-shaped announcement yield curve shift $\Delta y_{\text{total}}(T)$ (bps).
+    pub total_announcement_yield_shift_bps: S,
+    /// Stage-1 announcement bid-ask spread widening multiplier $M_{\text{spread}} > 1$.
+    pub stage1_bid_ask_widening_multiplier: S,
+}
+
+/// Evaluates the Fleming–Remolona (1999) two-stage U.S. Treasury yield curve and liquidity response
+/// to scheduled macroeconomic announcements.
+pub fn evaluate_fleming_remolona_macro_announcement_yield_curve_response<S: Real>(
+    spec: &FlemingRemolonaMacroAnnouncementSpec<S>,
+) -> FlemingRemolonaMacroAnnouncementMetrics<S> {
+    let z = spec.macro_surprise_z;
+    let b1 = spec
+        .stage1_public_info_sensitivity_bps
+        .max_val(S::from_f64(0.1));
+    let b2 = spec
+        .stage2_order_flow_learning_bps
+        .max_val(S::from_f64(0.1));
+    let t = spec.maturity_years.max_val(S::from_f64(0.25));
+    let th = spec
+        .dealer_liquidity_withdrawal_intensity
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95));
+
+    // Hump-shaped maturity loading peaking around intermediate maturities (2Y-5Y)
+    let tau_decay = (S::from_f64(-0.45) * t).exp();
+    let hump_loading = S::from_f64(0.45) * tau_decay
+        + S::from_f64(1.35) * t * tau_decay
+        + S::from_f64(0.25) * (S::from_f64(-0.10) * t).exp();
+
+    let stage1_jump = z * b1 * hump_loading;
+    let abs_z_smooth = (z * z + S::from_f64(0.04)).sqrt();
+    let stage2_flow = z * b2 * hump_loading * (S::one() + S::from_f64(0.35) * th * abs_z_smooth);
+    let total_shift = stage1_jump + stage2_flow;
+    let spread_mult = S::one() + th * (S::from_f64(1.20) + S::from_f64(0.85) * abs_z_smooth);
+
+    FlemingRemolonaMacroAnnouncementMetrics {
+        stage1_instantaneous_yield_jump_bps: stage1_jump,
+        stage2_order_flow_yield_adjustment_bps: stage2_flow,
+        total_announcement_yield_shift_bps: total_shift,
+        stage1_bid_ask_widening_multiplier: spread_mult,
+    }
+}
+
+#[cfg(test)]
+mod fleming_remolona_macro_announcement_yield_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn fleming_remolona_macro_announcement_yield_invariants_and_ad_parity() {
+        let base = [1.45_f64, 6.80, 3.20, 3.0, 0.55];
+        let mk = |v: [f64; 5]| FlemingRemolonaMacroAnnouncementSpec {
+            macro_surprise_z: v[0],
+            stage1_public_info_sensitivity_bps: v[1],
+            stage2_order_flow_learning_bps: v[2],
+            maturity_years: v[3],
+            dealer_liquidity_withdrawal_intensity: v[4],
+        };
+        let r0 = evaluate_fleming_remolona_macro_announcement_yield_curve_response(&mk(base));
+        assert!(r0.stage1_instantaneous_yield_jump_bps > 0.0);
+        assert!(r0.total_announcement_yield_shift_bps > r0.stage1_instantaneous_yield_jump_bps);
+        assert!(r0.stage1_bid_ask_widening_multiplier > 1.0);
+
+        let mut hi_z = base;
+        hi_z[0] = 2.20;
+        let r_hi = evaluate_fleming_remolona_macro_announcement_yield_curve_response(&mk(hi_z));
+        assert!(r_hi.total_announcement_yield_shift_bps > r0.total_announcement_yield_shift_bps);
+        assert!(r_hi.stage1_bid_ask_widening_multiplier > r0.stage1_bid_ask_widening_multiplier);
+
+        let dual_spec = FlemingRemolonaMacroAnnouncementSpec {
+            macro_surprise_z: Dual::<5>::variable(base[0], 0),
+            stage1_public_info_sensitivity_bps: Dual::<5>::variable(base[1], 1),
+            stage2_order_flow_learning_bps: Dual::<5>::variable(base[2], 2),
+            maturity_years: Dual::<5>::variable(base[3], 3),
+            dealer_liquidity_withdrawal_intensity: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_fleming_remolona_macro_announcement_yield_curve_response(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_fleming_remolona_macro_announcement_yield_curve_response(&mk(vp))
+                .total_announcement_yield_shift_bps;
+            let fm = evaluate_fleming_remolona_macro_announcement_yield_curve_response(&mk(vm))
+                .total_announcement_yield_shift_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.total_announcement_yield_shift_bps.d[i].abs() > 1e-6);
+            assert!((rd.total_announcement_yield_shift_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

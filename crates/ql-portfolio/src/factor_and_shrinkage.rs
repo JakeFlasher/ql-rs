@@ -7285,3 +7285,118 @@ mod campbell_polk_vuolteenaho_fundamental_beta_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_lehmann_modest_apt_factor_mimicking_portfolio`].
+///
+/// Reference: Lehmann, B. N., & Modest, D. M. (1988), "The Empirical Foundations
+/// of the Arbitrage Pricing Theory I: The Empirical Tests",
+/// *Journal of Financial Economics*, 21(2), 213–254.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LehmannModestAptMimickingSpec<S: Real> {
+    /// Cross-sectional factor loading dispersion $\sigma_\beta^2 > 0$.
+    pub cross_sectional_beta_dispersion: S,
+    /// Average idiosyncratic residual variance $\bar{\sigma}_\varepsilon^2 > 0$.
+    pub average_idiosyncratic_variance: S,
+    /// Cross-sectional heteroskedasticity dispersion of residual variances $\eta_{\text{het}} > 0$.
+    pub residual_heteroskedasticity_dispersion: S,
+    /// Number of assets in the factor-mimicking cross-section $N_{\text{assets}}$.
+    pub cross_section_asset_count: S,
+    /// True underlying factor risk premium $\lambda_k > 0$.
+    pub true_factor_risk_premium: S,
+}
+
+/// Output metrics for [`evaluate_lehmann_modest_apt_factor_mimicking_portfolio`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LehmannModestAptMimickingMetrics<S: Real> {
+    /// Unweighted OLS factor-mimicking portfolio tracking error variance.
+    pub ols_mimicking_portfolio_variance: S,
+    /// Residual-variance-weighted GLS factor-mimicking portfolio tracking error variance.
+    pub gls_mimicking_portfolio_variance: S,
+    /// GLS-over-OLS efficiency gain ratio (> 1 under heteroskedasticity).
+    pub gls_efficiency_gain_ratio: S,
+    /// Finite-sample GLS estimated APT factor risk premium $\hat{\lambda}_{\text{GLS}}$.
+    pub gls_estimated_factor_risk_premium: S,
+}
+
+/// Evaluates the Lehmann–Modest (1988) GLS vs. OLS factor-mimicking portfolio efficiency
+/// and APT pricing error attenuation.
+pub fn evaluate_lehmann_modest_apt_factor_mimicking_portfolio<S: Real>(
+    spec: &LehmannModestAptMimickingSpec<S>,
+) -> LehmannModestAptMimickingMetrics<S> {
+    let sig_b2 = spec
+        .cross_sectional_beta_dispersion
+        .max_val(S::from_f64(0.02));
+    let sig_e2 = spec
+        .average_idiosyncratic_variance
+        .max_val(S::from_f64(0.005));
+    let het = spec
+        .residual_heteroskedasticity_dispersion
+        .max_val(S::from_f64(0.05));
+    let n = spec.cross_section_asset_count.max_val(S::from_f64(25.0));
+    let lam = spec.true_factor_risk_premium.max_val(S::from_f64(0.005));
+
+    // OLS mimicking variance suffers from heteroskedastic tail inflation (1 + het^2)
+    let ols_var = sig_e2 * (S::one() + het * het) / (n * sig_b2);
+    // GLS weights inversely by sigma_i^2, achieving harmonic mean variance reduction
+    let gls_var = sig_e2 / (n * sig_b2 * (S::one() + S::from_f64(0.85) * het));
+    let eff_ratio = ols_var / gls_var;
+
+    // Signal-to-noise shrinkage of estimated factor risk premium
+    let gls_lam = lam * (S::one() / (S::one() + gls_var / sig_b2));
+
+    LehmannModestAptMimickingMetrics {
+        ols_mimicking_portfolio_variance: ols_var,
+        gls_mimicking_portfolio_variance: gls_var,
+        gls_efficiency_gain_ratio: eff_ratio,
+        gls_estimated_factor_risk_premium: gls_lam,
+    }
+}
+
+#[cfg(test)]
+mod lehmann_modest_apt_mimicking_portfolio_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn lehmann_modest_apt_mimicking_portfolio_invariants_and_ad_parity() {
+        let base = [0.22_f64, 0.045, 0.65, 250.0, 0.058];
+        let mk = |v: [f64; 5]| LehmannModestAptMimickingSpec {
+            cross_sectional_beta_dispersion: v[0],
+            average_idiosyncratic_variance: v[1],
+            residual_heteroskedasticity_dispersion: v[2],
+            cross_section_asset_count: v[3],
+            true_factor_risk_premium: v[4],
+        };
+        let r0 = evaluate_lehmann_modest_apt_factor_mimicking_portfolio(&mk(base));
+        assert!(r0.gls_mimicking_portfolio_variance < r0.ols_mimicking_portfolio_variance);
+        assert!(r0.gls_efficiency_gain_ratio > 1.0);
+
+        let mut hi_het = base;
+        hi_het[2] = 1.15;
+        let r_het = evaluate_lehmann_modest_apt_factor_mimicking_portfolio(&mk(hi_het));
+        assert!(r_het.gls_efficiency_gain_ratio > r0.gls_efficiency_gain_ratio);
+
+        let dual_spec = LehmannModestAptMimickingSpec {
+            cross_sectional_beta_dispersion: Dual::<5>::variable(base[0], 0),
+            average_idiosyncratic_variance: Dual::<5>::variable(base[1], 1),
+            residual_heteroskedasticity_dispersion: Dual::<5>::variable(base[2], 2),
+            cross_section_asset_count: Dual::<5>::variable(base[3], 3),
+            true_factor_risk_premium: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_lehmann_modest_apt_factor_mimicking_portfolio(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_lehmann_modest_apt_factor_mimicking_portfolio(&mk(vp))
+                .gls_estimated_factor_risk_premium;
+            let fm = evaluate_lehmann_modest_apt_factor_mimicking_portfolio(&mk(vm))
+                .gls_estimated_factor_risk_premium;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.gls_estimated_factor_risk_premium.d[i].abs() > 1e-6);
+            assert!((rd.gls_estimated_factor_risk_premium.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

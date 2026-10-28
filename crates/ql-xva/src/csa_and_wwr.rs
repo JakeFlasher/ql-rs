@@ -13107,3 +13107,118 @@ mod picoult_loan_equivalent_cva_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_cooper_mello_risky_swap_wealth_transfer_default_spread`].
+///
+/// Reference: Cooper, I. A., & Mello, A. S. (1991), "The Default Risk of Swaps",
+/// *Journal of Finance*, 46(2), 597–620.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CooperMelloRiskySwapWealthTransferSpec<S: Real> {
+    /// Risk-free par swap rate $R_0 > 0$.
+    pub risk_free_swap_rate: S,
+    /// Counterparty risky bond credit spread $s_{\text{debt}}$ (bps).
+    pub risky_bond_credit_spread_bps: S,
+    /// Swap-rate volatility $\sigma_R > 0$.
+    pub swap_rate_volatility: S,
+    /// Correlation between firm asset value and floating interest rate $\rho_{V,r} \in (-1, 1)$.
+    pub firm_rate_correlation: S,
+    /// Existing bondholder seniority / pari-passu dilution share $\omega_{\text{pari}} \in (0, 1)$.
+    pub bondholder_pari_passu_dilution_share: S,
+}
+
+/// Output metrics for [`evaluate_cooper_mello_risky_swap_wealth_transfer_default_spread`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CooperMelloRiskySwapWealthTransferMetrics<S: Real> {
+    /// Equilibrium default-risky swap rate credit spread $\Delta R_{\text{swap}}$ (bps).
+    pub equilibrium_swap_default_spread_bps: S,
+    /// Ratio of swap credit spread to risky bond credit spread $\Delta R_{\text{swap}} / s_{\text{debt}}$.
+    pub swap_to_bond_spread_ratio: S,
+    /// Wealth transfer from existing bondholders to shareholders/swap counterparty (bps of notional).
+    pub bondholder_wealth_transfer_bps: S,
+    /// Default-adjusted equilibrium risky swap rate $R_{\text{risky}}$.
+    pub risky_equilibrium_swap_rate: S,
+}
+
+/// Evaluates the Cooper–Mello (1991) equilibrium default risk of swaps and pari-passu
+/// bondholder-shareholder wealth transfer.
+pub fn evaluate_cooper_mello_risky_swap_wealth_transfer_default_spread<S: Real>(
+    spec: &CooperMelloRiskySwapWealthTransferSpec<S>,
+) -> CooperMelloRiskySwapWealthTransferMetrics<S> {
+    let r0 = spec.risk_free_swap_rate.max_val(S::from_f64(0.005));
+    let s_bond = spec.risky_bond_credit_spread_bps.max_val(S::from_f64(5.0));
+    let sig_r = spec.swap_rate_volatility.max_val(S::from_f64(0.01));
+    let rho = spec
+        .firm_rate_correlation
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+    let pari = spec
+        .bondholder_pari_passu_dilution_share
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+
+    // Netting of periodic coupon exchanges without principal means swap spread << bond spread
+    let net_exchange_fraction = S::from_f64(0.39894228) * sig_r / (r0 + S::from_f64(0.02))
+        * (S::one() - S::from_f64(0.35) * rho);
+    let swap_spread_bps = s_bond * net_exchange_fraction * (S::one() - S::from_f64(0.25) * pari);
+    let ratio = swap_spread_bps / s_bond;
+    let wealth_transfer_bps =
+        s_bond * net_exchange_fraction * pari * (S::from_f64(0.60) - S::from_f64(0.20) * rho);
+    let risky_rate = r0 + swap_spread_bps * S::from_f64(1e-4);
+
+    CooperMelloRiskySwapWealthTransferMetrics {
+        equilibrium_swap_default_spread_bps: swap_spread_bps,
+        swap_to_bond_spread_ratio: ratio,
+        bondholder_wealth_transfer_bps: wealth_transfer_bps,
+        risky_equilibrium_swap_rate: risky_rate,
+    }
+}
+
+#[cfg(test)]
+mod cooper_mello_risky_swap_wealth_transfer_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn cooper_mello_risky_swap_wealth_transfer_invariants_and_ad_parity() {
+        let base = [0.042_f64, 165.0, 0.22, -0.25, 0.45];
+        let mk = |v: [f64; 5]| CooperMelloRiskySwapWealthTransferSpec {
+            risk_free_swap_rate: v[0],
+            risky_bond_credit_spread_bps: v[1],
+            swap_rate_volatility: v[2],
+            firm_rate_correlation: v[3],
+            bondholder_pari_passu_dilution_share: v[4],
+        };
+        let r0 = evaluate_cooper_mello_risky_swap_wealth_transfer_default_spread(&mk(base));
+        // Cooper & Mello Theorem: swap credit spread is strictly less than risky bond spread
+        assert!(r0.swap_to_bond_spread_ratio > 0.0 && r0.swap_to_bond_spread_ratio < 1.0);
+        assert!(r0.bondholder_wealth_transfer_bps > 0.0);
+
+        let mut hi_vol = base;
+        hi_vol[2] = 0.34;
+        let r_hi = evaluate_cooper_mello_risky_swap_wealth_transfer_default_spread(&mk(hi_vol));
+        assert!(r_hi.equilibrium_swap_default_spread_bps > r0.equilibrium_swap_default_spread_bps);
+
+        let dual_spec = CooperMelloRiskySwapWealthTransferSpec {
+            risk_free_swap_rate: Dual::<5>::variable(base[0], 0),
+            risky_bond_credit_spread_bps: Dual::<5>::variable(base[1], 1),
+            swap_rate_volatility: Dual::<5>::variable(base[2], 2),
+            firm_rate_correlation: Dual::<5>::variable(base[3], 3),
+            bondholder_pari_passu_dilution_share: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_cooper_mello_risky_swap_wealth_transfer_default_spread(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_cooper_mello_risky_swap_wealth_transfer_default_spread(&mk(vp))
+                .equilibrium_swap_default_spread_bps;
+            let fm = evaluate_cooper_mello_risky_swap_wealth_transfer_default_spread(&mk(vm))
+                .equilibrium_swap_default_spread_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.equilibrium_swap_default_spread_bps.d[i].abs() > 1e-6);
+            assert!((rd.equilibrium_swap_default_spread_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

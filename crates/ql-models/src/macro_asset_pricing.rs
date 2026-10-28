@@ -12862,3 +12862,120 @@ mod backus_routledge_zin_exotic_preferences_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_weil_kreps_porteus_nonexpected_utility_risk_free_puzzle_sdf`].
+///
+/// Reference: Weil, P. (1989), "The Equity Premium Puzzle and the Risk-Free Rate Puzzle",
+/// *Journal of Monetary Economics*, 24(3), 401–421.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeilKrepsPorteusPuzzleSdfSpec<S: Real> {
+    /// Coefficient of relative risk aversion $\gamma > 1$.
+    pub relative_risk_aversion_gamma: S,
+    /// Elasticity of intertemporal substitution $\psi > 0$ (disentangled from $1/\gamma$).
+    pub intertemporal_substitution_psi: S,
+    /// Subjective time discount rate $\rho > 0$.
+    pub time_discount_rate_rho: S,
+    /// Expected aggregate consumption growth $\mu_c > 0$.
+    pub consumption_growth_mean: S,
+    /// Aggregate consumption growth volatility $\sigma_c > 0$.
+    pub consumption_growth_volatility: S,
+}
+
+/// Output metrics for [`evaluate_weil_kreps_porteus_nonexpected_utility_risk_free_puzzle_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeilKrepsPorteusPuzzleSdfMetrics<S: Real> {
+    /// Equilibrium real risk-free rate $r_f^{\text{Weil}}$ under Kreps–Porteus preferences.
+    pub weil_equilibrium_risk_free_rate: S,
+    /// Counterfactual time-additive CRRA risk-free rate $r_f^{\text{CRRA}}$ (exhibiting the risk-free rate puzzle).
+    pub crra_counterfactual_risk_free_rate: S,
+    /// Risk-free rate puzzle relief $r_f^{\text{CRRA}} - r_f^{\text{Weil}}$.
+    pub risk_free_rate_puzzle_relief: S,
+    /// Equilibrium Kreps–Porteus equity risk premium.
+    pub weil_equity_risk_premium: S,
+}
+
+/// Evaluates Weil's (1989) Kreps–Porteus non-expected utility SDF resolving the Lucas–Mehra–Prescott
+/// risk-free rate puzzle by separating intertemporal substitution $\psi$ from risk aversion $\gamma$.
+pub fn evaluate_weil_kreps_porteus_nonexpected_utility_risk_free_puzzle_sdf<S: Real>(
+    spec: &WeilKrepsPorteusPuzzleSdfSpec<S>,
+) -> WeilKrepsPorteusPuzzleSdfMetrics<S> {
+    let gamma = spec.relative_risk_aversion_gamma.max_val(S::from_f64(1.05));
+    let psi = spec
+        .intertemporal_substitution_psi
+        .max_val(S::from_f64(0.10));
+    let rho = spec.time_discount_rate_rho.max_val(S::from_f64(0.001));
+    let mu_c = spec.consumption_growth_mean;
+    let sig_c = spec
+        .consumption_growth_volatility
+        .max_val(S::from_f64(0.002));
+
+    let inv_psi = S::one() / psi;
+    let sig_c2 = sig_c * sig_c;
+
+    // Weil (1989) Eq. (2.16) log-normal risk-free rate vs CRRA (where inv_psi = gamma)
+    let rf_weil = rho + inv_psi * mu_c - S::from_f64(0.5) * gamma * (S::one() + inv_psi) * sig_c2;
+    let rf_crra = rho + gamma * mu_c - S::from_f64(0.5) * gamma * (S::one() + gamma) * sig_c2;
+    let puzzle_relief = rf_crra - rf_weil;
+
+    // Equity claim with leverage multiplier 3.2 on consumption shock
+    let erp_weil =
+        S::from_f64(3.2) * gamma * sig_c2 + S::from_f64(0.15) * (gamma - inv_psi) * sig_c2;
+
+    WeilKrepsPorteusPuzzleSdfMetrics {
+        weil_equilibrium_risk_free_rate: rf_weil,
+        crra_counterfactual_risk_free_rate: rf_crra,
+        risk_free_rate_puzzle_relief: puzzle_relief,
+        weil_equity_risk_premium: erp_weil,
+    }
+}
+
+#[cfg(test)]
+mod weil_kreps_porteus_risk_free_puzzle_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn weil_kreps_porteus_risk_free_puzzle_sdf_invariants_and_ad_parity() {
+        let base = [12.0_f64, 0.85, 0.015, 0.020, 0.018];
+        let mk = |v: [f64; 5]| WeilKrepsPorteusPuzzleSdfSpec {
+            relative_risk_aversion_gamma: v[0],
+            intertemporal_substitution_psi: v[1],
+            time_discount_rate_rho: v[2],
+            consumption_growth_mean: v[3],
+            consumption_growth_volatility: v[4],
+        };
+        let r0 = evaluate_weil_kreps_porteus_nonexpected_utility_risk_free_puzzle_sdf(&mk(base));
+        // When psi > 1/gamma, Weil risk-free rate is much lower than counterfactual CRRA risk-free rate
+        assert!(r0.risk_free_rate_puzzle_relief > 0.0);
+        assert!(r0.weil_equity_risk_premium > 0.0);
+
+        let mut hi_psi = base;
+        hi_psi[1] = 1.40;
+        let r_psi =
+            evaluate_weil_kreps_porteus_nonexpected_utility_risk_free_puzzle_sdf(&mk(hi_psi));
+        assert!(r_psi.weil_equilibrium_risk_free_rate < r0.weil_equilibrium_risk_free_rate);
+
+        let dual_spec = WeilKrepsPorteusPuzzleSdfSpec {
+            relative_risk_aversion_gamma: Dual::<5>::variable(base[0], 0),
+            intertemporal_substitution_psi: Dual::<5>::variable(base[1], 1),
+            time_discount_rate_rho: Dual::<5>::variable(base[2], 2),
+            consumption_growth_mean: Dual::<5>::variable(base[3], 3),
+            consumption_growth_volatility: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_weil_kreps_porteus_nonexpected_utility_risk_free_puzzle_sdf(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_weil_kreps_porteus_nonexpected_utility_risk_free_puzzle_sdf(&mk(vp))
+                .risk_free_rate_puzzle_relief;
+            let fm = evaluate_weil_kreps_porteus_nonexpected_utility_risk_free_puzzle_sdf(&mk(vm))
+                .risk_free_rate_puzzle_relief;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.risk_free_rate_puzzle_relief.d[i].abs() > 1e-6);
+            assert!((rd.risk_free_rate_puzzle_relief.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

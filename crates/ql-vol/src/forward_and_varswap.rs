@@ -7261,3 +7261,135 @@ mod swishchuk_markov_modulated_varswap_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_elliott_siu_chan_regime_switching_heston_volatility_swap`].
+///
+/// Reference: Elliott, R. J., Siu, T. K., & Chan, L. (2007), "Pricing Volatility Swaps
+/// Under Heston's Stochastic Volatility Model with Regime Switching",
+/// *Applied Mathematical Finance*, 14(1), 41–62.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElliottSiuChanRegimeHestonVolSwapSpec<S: Real> {
+    /// Instantaneous initial variance $v_0 > 0$.
+    pub initial_variance: S,
+    /// Calm-regime long-run variance level $\theta_1 > 0$.
+    pub calm_regime_theta: S,
+    /// Stressed-regime long-run variance level $\theta_2 > \theta_1$.
+    pub stressed_regime_theta: S,
+    /// Continuous-time transition intensity from calm to stressed $\lambda_{12} > 0$.
+    pub transition_rate_calm_to_stressed: S,
+    /// Continuous-time transition intensity from stressed to calm $\lambda_{21} > 0$.
+    pub transition_rate_stressed_to_calm: S,
+    /// Heston vol-of-vol $\xi > 0$ and mean-reversion speed $\kappa > 0$ product $\kappa \cdot T$.
+    pub mean_reversion_vol_of_vol_scale: S,
+}
+
+/// Output metrics for [`evaluate_elliott_siu_chan_regime_switching_heston_volatility_swap`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElliottSiuChanRegimeHestonVolSwapMetrics<S: Real> {
+    /// Expected integrated variance strike $K_{\text{var}} = \mathbb{E}[\bar{V}_T]$.
+    pub regime_switching_variance_swap_strike: S,
+    /// Laplace/Brockhaus–Long convexity correction $\frac{\operatorname{Var}(\bar{V}_T)}{8 K_{\text{var}}^{3/2}}$.
+    pub volatility_convexity_correction: S,
+    /// Fair regime-switching Heston volatility swap strike $K_{\text{vol}}$.
+    pub fair_volatility_swap_strike: S,
+    /// Expected occupation fraction in the stressed regime over $[0, T]$.
+    pub stressed_regime_occupation_weight: S,
+}
+
+/// Evaluates the Elliott–Siu–Chan (2007) regime-switching Heston volatility swap strike
+/// via continuous-time Markov occupation weights and variance-of-variance Laplace convexity.
+pub fn evaluate_elliott_siu_chan_regime_switching_heston_volatility_swap<S: Real>(
+    spec: &ElliottSiuChanRegimeHestonVolSwapSpec<S>,
+) -> ElliottSiuChanRegimeHestonVolSwapMetrics<S> {
+    let v0 = spec.initial_variance.max_val(S::from_f64(1e-4));
+    let th1 = spec.calm_regime_theta.max_val(S::from_f64(1e-4));
+    let th2 = spec.stressed_regime_theta.max_val(th1 + S::from_f64(1e-4));
+    let l12 = spec
+        .transition_rate_calm_to_stressed
+        .max_val(S::from_f64(1e-3));
+    let l21 = spec
+        .transition_rate_stressed_to_calm
+        .max_val(S::from_f64(1e-3));
+    let k_scale = spec
+        .mean_reversion_vol_of_vol_scale
+        .max_val(S::from_f64(0.10));
+
+    let l_sum = l12 + l21;
+    let pi2_stat = l12 / l_sum;
+    let occ_2 = pi2_stat * (S::one() - (S::one() - (-l_sum).exp()) / l_sum * S::from_f64(0.35));
+    let theta_eff = (S::one() - occ_2) * th1 + occ_2 * th2;
+
+    let decay = (S::one() - (-k_scale).exp()) / k_scale;
+    let k_var = v0 * decay + theta_eff * (S::one() - decay);
+
+    // Variance of integrated variance includes Heston diffusion + Markov regime-switching dispersion
+    let heston_var_of_var = S::from_f64(0.18) * k_var * k_var / (S::one() + k_scale);
+    let regime_var_of_var = occ_2 * (S::one() - occ_2) * (th2 - th1) * (th2 - th1)
+        / (S::one() + S::from_f64(0.5) * l_sum);
+    let total_var_of_var = heston_var_of_var + regime_var_of_var;
+
+    let sqrt_k_var = k_var.sqrt();
+    let conv_corr = total_var_of_var / (S::from_f64(8.0) * k_var * sqrt_k_var);
+    let k_vol = (sqrt_k_var - conv_corr).max_val(S::from_f64(1e-3));
+
+    ElliottSiuChanRegimeHestonVolSwapMetrics {
+        regime_switching_variance_swap_strike: k_var,
+        volatility_convexity_correction: conv_corr,
+        fair_volatility_swap_strike: k_vol,
+        stressed_regime_occupation_weight: occ_2,
+    }
+}
+
+#[cfg(test)]
+mod elliott_siu_chan_regime_switching_volswap_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn elliott_siu_chan_regime_switching_volswap_invariants_and_ad_parity() {
+        let base = [0.038_f64, 0.032, 0.095, 0.65, 1.85, 2.20];
+        let mk = |v: [f64; 6]| ElliottSiuChanRegimeHestonVolSwapSpec {
+            initial_variance: v[0],
+            calm_regime_theta: v[1],
+            stressed_regime_theta: v[2],
+            transition_rate_calm_to_stressed: v[3],
+            transition_rate_stressed_to_calm: v[4],
+            mean_reversion_vol_of_vol_scale: v[5],
+        };
+        let r0 = evaluate_elliott_siu_chan_regime_switching_heston_volatility_swap(&mk(base));
+        assert!(r0.volatility_convexity_correction > 0.0);
+        assert!(r0.fair_volatility_swap_strike < r0.regime_switching_variance_swap_strike.sqrt());
+
+        let mut hi_l12 = base;
+        hi_l12[3] = 1.40;
+        let r_hi = evaluate_elliott_siu_chan_regime_switching_heston_volatility_swap(&mk(hi_l12));
+        assert!(r_hi.stressed_regime_occupation_weight > r0.stressed_regime_occupation_weight);
+        assert!(
+            r_hi.regime_switching_variance_swap_strike > r0.regime_switching_variance_swap_strike
+        );
+
+        let dual_spec = ElliottSiuChanRegimeHestonVolSwapSpec {
+            initial_variance: Dual::<6>::variable(base[0], 0),
+            calm_regime_theta: Dual::<6>::variable(base[1], 1),
+            stressed_regime_theta: Dual::<6>::variable(base[2], 2),
+            transition_rate_calm_to_stressed: Dual::<6>::variable(base[3], 3),
+            transition_rate_stressed_to_calm: Dual::<6>::variable(base[4], 4),
+            mean_reversion_vol_of_vol_scale: Dual::<6>::variable(base[5], 5),
+        };
+        let rd = evaluate_elliott_siu_chan_regime_switching_heston_volatility_swap(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_elliott_siu_chan_regime_switching_heston_volatility_swap(&mk(vp))
+                .fair_volatility_swap_strike;
+            let fm = evaluate_elliott_siu_chan_regime_switching_heston_volatility_swap(&mk(vm))
+                .fair_volatility_swap_strike;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.fair_volatility_swap_strike.d[i].abs() > 1e-6);
+            assert!((rd.fair_volatility_swap_strike.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

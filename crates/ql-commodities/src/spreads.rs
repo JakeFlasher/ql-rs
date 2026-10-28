@@ -7586,3 +7586,124 @@ mod alexander_cointegration_spread_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_routledge_seppi_spatt_equilibrium_spark_spread_storage`].
+///
+/// Reference: Routledge, B. R., Seppi, D. J., & Spatt, C. S. (2001),
+/// "The 'Spark Spread': An Equilibrium Model of Cross-Commodity Price Relationships
+/// in Electricity", *Carnegie-Rochester / RFS Working Paper*.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoutledgeSeppiSpattSparkStorageSpec<S: Real> {
+    /// Spot natural gas price $G_t$ ($/MMBtu).
+    pub spot_natural_gas_price: S,
+    /// Normalized storable gas inventory level $I_t \in (0, 1)$.
+    pub normalized_gas_inventory: S,
+    /// Marginal thermal conversion heat rate $H_{\text{eff}}$ (MMBtu/MWh).
+    pub thermal_conversion_heat_rate: S,
+    /// Non-storable electricity peak load demand shock $D_t > 0$.
+    pub electricity_peak_load_shock: S,
+    /// Cross-commodity gas-to-power conversion capacity tightness $\nu_{\text{cap}} \in (0, 1)$.
+    pub generation_capacity_tightness: S,
+}
+
+/// Output metrics for [`evaluate_routledge_seppi_spatt_equilibrium_spark_spread_storage`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoutledgeSeppiSpattSparkStorageMetrics<S: Real> {
+    /// Equilibrium wholesale electricity price $P_e$ ($/MWh).
+    pub equilibrium_electricity_price: S,
+    /// Equilibrium spark spread $P_e - H_{\text{eff}} G_t$ ($/MWh).
+    pub equilibrium_spark_spread: S,
+    /// Endogenous gas-electricity correlation $\rho_{G,e}(I_t, D_t) \in (0, 1)$.
+    pub endogenous_gas_power_correlation: S,
+    /// Indirect gas storage buffer attenuation of electricity spike variance.
+    pub storage_spike_attenuation_factor: S,
+}
+
+/// Evaluates the Routledge–Seppi–Spatt (2001) competitive equilibrium spark spread linking
+/// storable natural gas inventory to non-storable electricity price spikes.
+pub fn evaluate_routledge_seppi_spatt_equilibrium_spark_spread_storage<S: Real>(
+    spec: &RoutledgeSeppiSpattSparkStorageSpec<S>,
+) -> RoutledgeSeppiSpattSparkStorageMetrics<S> {
+    let g = spec.spot_natural_gas_price.max_val(S::from_f64(0.50));
+    let inv = spec
+        .normalized_gas_inventory
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let hr = spec.thermal_conversion_heat_rate.max_val(S::from_f64(5.0));
+    let load = spec.electricity_peak_load_shock.max_val(S::from_f64(0.10));
+    let cap = spec
+        .generation_capacity_tightness
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+
+    let fuel_cost = hr * g;
+    // Low gas inventory amplifies scarcity rent; high load + tight capacity triggers convex power spike
+    let storage_attenuation = S::one() / (S::one() + S::from_f64(1.35) * inv);
+    let scarcity_spark = S::from_f64(14.0)
+        * load
+        * load
+        * (S::one() + S::from_f64(1.80) * cap)
+        * storage_attenuation
+        + S::from_f64(0.12) * fuel_cost * cap * storage_attenuation;
+    let p_elec = fuel_cost + scarcity_spark;
+    let corr = (S::from_f64(0.35) + S::from_f64(0.45) * cap * (S::one() - S::from_f64(0.50) * inv))
+        / (S::one() + S::from_f64(0.25) * load);
+
+    RoutledgeSeppiSpattSparkStorageMetrics {
+        equilibrium_electricity_price: p_elec,
+        equilibrium_spark_spread: scarcity_spark,
+        endogenous_gas_power_correlation: corr,
+        storage_spike_attenuation_factor: storage_attenuation,
+    }
+}
+
+#[cfg(test)]
+mod routledge_seppi_spatt_spark_storage_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn routledge_seppi_spatt_spark_storage_invariants_and_ad_parity() {
+        let base = [3.85_f64, 0.42, 7.60, 1.35, 0.58];
+        let mk = |v: [f64; 5]| RoutledgeSeppiSpattSparkStorageSpec {
+            spot_natural_gas_price: v[0],
+            normalized_gas_inventory: v[1],
+            thermal_conversion_heat_rate: v[2],
+            electricity_peak_load_shock: v[3],
+            generation_capacity_tightness: v[4],
+        };
+        let r0 = evaluate_routledge_seppi_spatt_equilibrium_spark_spread_storage(&mk(base));
+        assert!(r0.equilibrium_spark_spread > 0.0);
+        assert!(
+            r0.endogenous_gas_power_correlation > 0.0 && r0.endogenous_gas_power_correlation < 1.0
+        );
+
+        let mut hi_inv = base;
+        hi_inv[1] = 0.78;
+        let r_buf = evaluate_routledge_seppi_spatt_equilibrium_spark_spread_storage(&mk(hi_inv));
+        assert!(r_buf.equilibrium_spark_spread < r0.equilibrium_spark_spread);
+
+        let dual_spec = RoutledgeSeppiSpattSparkStorageSpec {
+            spot_natural_gas_price: Dual::<5>::variable(base[0], 0),
+            normalized_gas_inventory: Dual::<5>::variable(base[1], 1),
+            thermal_conversion_heat_rate: Dual::<5>::variable(base[2], 2),
+            electricity_peak_load_shock: Dual::<5>::variable(base[3], 3),
+            generation_capacity_tightness: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_routledge_seppi_spatt_equilibrium_spark_spread_storage(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_routledge_seppi_spatt_equilibrium_spark_spread_storage(&mk(vp))
+                .equilibrium_electricity_price;
+            let fm = evaluate_routledge_seppi_spatt_equilibrium_spark_spread_storage(&mk(vm))
+                .equilibrium_electricity_price;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.equilibrium_electricity_price.d[i].abs() > 1e-6);
+            assert!((rd.equilibrium_electricity_price.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

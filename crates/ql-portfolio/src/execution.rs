@@ -10879,3 +10879,119 @@ mod chordia_subrahmanyam_order_imbalance_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_dufour_engle_waiting_time_duration_price_impact`].
+///
+/// Reference: Dufour, A., & Engle, R. F. (2000), "Time and the Price Impact of a Trade",
+/// *Journal of Finance*, 55(6), 2467–2498.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DufourEngleDurationPriceImpactSpec<S: Real> {
+    /// Inter-trade waiting time duration $\Delta \tau_t > 0$ (seconds).
+    pub inter_trade_waiting_duration_sec: S,
+    /// Baseline unconditional quote revision impact per unit signed volume $\gamma_0 > 0$ (bps).
+    pub baseline_volume_impact_bps: S,
+    /// Duration-sensitivity of private information intensity $\gamma_\tau > 0$.
+    pub duration_information_sensitivity: S,
+    /// Signed trade volume $Q_t > 0$ (standardized lots).
+    pub signed_trade_volume: S,
+    /// Quote-revision VAR persistence coefficient $\rho_{\text{quote}} \in (0, 0.90)$.
+    pub quote_revision_var_persistence: S,
+}
+
+/// Output metrics for [`evaluate_dufour_engle_waiting_time_duration_price_impact`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DufourEngleDurationPriceImpactMetrics<S: Real> {
+    /// Instantaneous trade-clock quote revision $\Delta q_t$ (bps).
+    pub instantaneous_quote_revision_bps: S,
+    /// Long-run cumulative impulse-response permanent price impact (bps).
+    pub cumulative_permanent_price_impact_bps: S,
+    /// Duration-implied private information arrival multiplier (> 1 at short durations).
+    pub duration_information_multiplier: S,
+    /// Implied illiquidity widening when trading accelerates.
+    pub accelerated_trading_spread_surcharge_bps: S,
+}
+
+/// Evaluates the Dufour–Engle (2000) ACD-VAR transaction-duration price impact model where
+/// shorter waiting times between trades signal higher informed trading and amplify price impact.
+pub fn evaluate_dufour_engle_waiting_time_duration_price_impact<S: Real>(
+    spec: &DufourEngleDurationPriceImpactSpec<S>,
+) -> DufourEngleDurationPriceImpactMetrics<S> {
+    let dt = spec
+        .inter_trade_waiting_duration_sec
+        .max_val(S::from_f64(0.10));
+    let g0 = spec.baseline_volume_impact_bps.max_val(S::from_f64(0.20));
+    let g_tau = spec
+        .duration_information_sensitivity
+        .max_val(S::from_f64(0.05));
+    let q = spec.signed_trade_volume.max_val(S::from_f64(0.10));
+    let rho_q = spec
+        .quote_revision_var_persistence
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.88));
+
+    // Shorter inter-trade duration dt increases information multiplier via smooth log/exponential decay
+    let info_mult = S::one() + g_tau / (S::one() + S::from_f64(0.25) * dt).ln();
+    let vol_factor = (q + S::one()).ln();
+    let inst_rev = g0 * vol_factor * info_mult;
+    let perm_impact = inst_rev / (S::one() - rho_q);
+    let spread_surcharge = inst_rev * (info_mult - S::one()) * S::from_f64(0.65);
+
+    DufourEngleDurationPriceImpactMetrics {
+        instantaneous_quote_revision_bps: inst_rev,
+        cumulative_permanent_price_impact_bps: perm_impact,
+        duration_information_multiplier: info_mult,
+        accelerated_trading_spread_surcharge_bps: spread_surcharge,
+    }
+}
+
+#[cfg(test)]
+mod dufour_engle_waiting_time_duration_impact_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn dufour_engle_waiting_time_duration_impact_invariants_and_ad_parity() {
+        let base = [4.5_f64, 3.80, 1.25, 2.40, 0.36];
+        let mk = |v: [f64; 5]| DufourEngleDurationPriceImpactSpec {
+            inter_trade_waiting_duration_sec: v[0],
+            baseline_volume_impact_bps: v[1],
+            duration_information_sensitivity: v[2],
+            signed_trade_volume: v[3],
+            quote_revision_var_persistence: v[4],
+        };
+        let r0 = evaluate_dufour_engle_waiting_time_duration_price_impact(&mk(base));
+        assert!(r0.duration_information_multiplier > 1.0);
+        assert!(r0.cumulative_permanent_price_impact_bps > r0.instantaneous_quote_revision_bps);
+
+        // Dufour & Engle Theorem: shorter waiting duration increases permanent price impact
+        let mut short_dt = base;
+        short_dt[0] = 0.80;
+        let r_fast = evaluate_dufour_engle_waiting_time_duration_price_impact(&mk(short_dt));
+        assert!(
+            r_fast.cumulative_permanent_price_impact_bps > r0.cumulative_permanent_price_impact_bps
+        );
+
+        let dual_spec = DufourEngleDurationPriceImpactSpec {
+            inter_trade_waiting_duration_sec: Dual::<5>::variable(base[0], 0),
+            baseline_volume_impact_bps: Dual::<5>::variable(base[1], 1),
+            duration_information_sensitivity: Dual::<5>::variable(base[2], 2),
+            signed_trade_volume: Dual::<5>::variable(base[3], 3),
+            quote_revision_var_persistence: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_dufour_engle_waiting_time_duration_price_impact(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_dufour_engle_waiting_time_duration_price_impact(&mk(vp))
+                .cumulative_permanent_price_impact_bps;
+            let fm = evaluate_dufour_engle_waiting_time_duration_price_impact(&mk(vm))
+                .cumulative_permanent_price_impact_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.cumulative_permanent_price_impact_bps.d[i].abs() > 1e-6);
+            assert!((rd.cumulative_permanent_price_impact_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -6500,3 +6500,115 @@ mod mark_long_horizon_fx_predictability_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_bekaert_hodrick_predictable_fx_forward_excess_return`].
+///
+/// Reference: Bekaert, G., & Hodrick, R. J. (1992), "Characterizing Predictable Components
+/// in Excess Returns on Equity and Foreign Exchange Markets",
+/// *Journal of Finance*, 47(2), 467–509.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BekaertHodrickPredictableFxSpec<S: Real> {
+    /// Domestic-minus-foreign short interest rate differential (forward premium) $f_t - s_t$.
+    pub forward_interest_differential: S,
+    /// Domestic-minus-foreign equity dividend yield differential $dy_d - dy_f$.
+    pub dividend_yield_differential: S,
+    /// Lagged excess currency return $rx_{t-1}^{\text{FX}}$.
+    pub lagged_fx_excess_return: S,
+    /// Cross-market equity-currency conditional covariance risk loading $\beta_{\text{cov}} > 0$.
+    pub cross_market_covariance_beta: S,
+    /// Multi-step VAR forecasting horizon $H$ (months).
+    pub var_forecast_horizon_months: S,
+}
+
+/// Output metrics for [`evaluate_bekaert_hodrick_predictable_fx_forward_excess_return`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BekaertHodrickPredictableFxMetrics<S: Real> {
+    /// One-period VAR expected FX forward excess return $\mathbb{E}_t[rx_{t+1}^{\text{FX}}]$.
+    pub one_step_expected_fx_excess_return: S,
+    /// Implied Fama forward-premium slope coefficient $\beta_{\text{Fama}} < 0$.
+    pub implied_fama_forward_bias_slope: S,
+    /// Multi-step cumulative expected FX excess return over horizon $H$.
+    pub multi_step_cumulative_fx_excess_return: S,
+    /// Hansen–Jagannathan conditional Sharpe ratio bound from joint FX-equity predictability.
+    pub conditional_sharpe_ratio_bound: S,
+}
+
+/// Evaluates the Bekaert–Hodrick (1992) joint VAR characterization of predictable excess returns
+/// in foreign exchange and equity markets.
+pub fn evaluate_bekaert_hodrick_predictable_fx_forward_excess_return<S: Real>(
+    spec: &BekaertHodrickPredictableFxSpec<S>,
+) -> BekaertHodrickPredictableFxMetrics<S> {
+    let fp = spec.forward_interest_differential;
+    let dy_diff = spec.dividend_yield_differential;
+    let rx_lag = spec.lagged_fx_excess_return;
+    let beta_cov = spec.cross_market_covariance_beta.max_val(S::from_f64(0.05));
+    let h_m = spec.var_forecast_horizon_months.max_val(S::from_f64(1.0));
+
+    // Fama forward bias slope < -1 documented in Bekaert & Hodrick (1992)
+    let fama_slope = -(S::from_f64(1.65) + S::from_f64(0.45) * beta_cov);
+    let one_step_rx =
+        -fama_slope * fp + S::from_f64(0.55) * beta_cov * dy_diff + S::from_f64(0.18) * rx_lag;
+    let persistence = S::from_f64(0.86);
+    let h_scale = (S::one() - (-S::from_f64(0.15) * h_m).exp()) / (S::one() - persistence);
+    let multi_step_rx = one_step_rx * h_scale;
+
+    let rx_sq = one_step_rx * one_step_rx + S::from_f64(0.0004) * beta_cov * beta_cov;
+    let hj_sharpe = rx_sq.sqrt() / S::from_f64(0.105);
+
+    BekaertHodrickPredictableFxMetrics {
+        one_step_expected_fx_excess_return: one_step_rx,
+        implied_fama_forward_bias_slope: fama_slope,
+        multi_step_cumulative_fx_excess_return: multi_step_rx,
+        conditional_sharpe_ratio_bound: hj_sharpe,
+    }
+}
+
+#[cfg(test)]
+mod bekaert_hodrick_predictable_fx_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bekaert_hodrick_predictable_fx_invariants_and_ad_parity() {
+        let base = [0.024_f64, 0.015, 0.008, 0.65, 6.0];
+        let mk = |v: [f64; 5]| BekaertHodrickPredictableFxSpec {
+            forward_interest_differential: v[0],
+            dividend_yield_differential: v[1],
+            lagged_fx_excess_return: v[2],
+            cross_market_covariance_beta: v[3],
+            var_forecast_horizon_months: v[4],
+        };
+        let r0 = evaluate_bekaert_hodrick_predictable_fx_forward_excess_return(&mk(base));
+        assert!(r0.implied_fama_forward_bias_slope < -1.0);
+        assert!(r0.one_step_expected_fx_excess_return > 0.0);
+        assert!(r0.conditional_sharpe_ratio_bound > 0.0);
+
+        let mut hi_fp = base;
+        hi_fp[0] = 0.042;
+        let r_hi = evaluate_bekaert_hodrick_predictable_fx_forward_excess_return(&mk(hi_fp));
+        assert!(r_hi.one_step_expected_fx_excess_return > r0.one_step_expected_fx_excess_return);
+
+        let dual_spec = BekaertHodrickPredictableFxSpec {
+            forward_interest_differential: Dual::<5>::variable(base[0], 0),
+            dividend_yield_differential: Dual::<5>::variable(base[1], 1),
+            lagged_fx_excess_return: Dual::<5>::variable(base[2], 2),
+            cross_market_covariance_beta: Dual::<5>::variable(base[3], 3),
+            var_forecast_horizon_months: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_bekaert_hodrick_predictable_fx_forward_excess_return(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_bekaert_hodrick_predictable_fx_forward_excess_return(&mk(vp))
+                .multi_step_cumulative_fx_excess_return;
+            let fm = evaluate_bekaert_hodrick_predictable_fx_forward_excess_return(&mk(vm))
+                .multi_step_cumulative_fx_excess_return;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.multi_step_cumulative_fx_excess_return.d[i].abs() > 1e-6);
+            assert!((rd.multi_step_cumulative_fx_excess_return.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

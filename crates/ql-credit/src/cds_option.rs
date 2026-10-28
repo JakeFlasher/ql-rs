@@ -7457,3 +7457,125 @@ mod nashikkar_subrahmanyam_mahanti_cds_basis_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_bai_wu_firm_fundamentals_anchored_cds_spread`].
+///
+/// Reference: Bai, J., & Wu, L. (2016), "Anchoring Credit Default Swap Spreads
+/// to Firm Fundamentals", *Journal of Financial and Quantitative Analysis*, 51(5), 1521–1543.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BaiWuFundamentalsAnchoredCdsSpec<S: Real> {
+    /// Merton structural distance-to-default $DD > 0$.
+    pub merton_distance_to_default: S,
+    /// Return on assets / operating profitability ratio $\text{ROA}$.
+    pub operating_profitability_roa: S,
+    /// Balance-sheet asset tangibility ratio $\text{Tang} \in (0, 1)$.
+    pub asset_tangibility_ratio: S,
+    /// Option-implied risk-neutral negative skewness penalty $\text{Skew}_{\text{RN}} > 0$.
+    pub option_implied_downside_skew: S,
+    /// Observed market CDS spread $s_{\text{mkt}}$ (bps).
+    pub observed_market_cds_bps: S,
+}
+
+/// Output metrics for [`evaluate_bai_wu_firm_fundamentals_anchored_cds_spread`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BaiWuFundamentalsAnchoredCdsMetrics<S: Real> {
+    /// Baseline Merton structural CDS spread component (bps).
+    pub baseline_merton_cds_bps: S,
+    /// Fundamental-anchored fair CDS spread $s_{\text{fund}}$ (bps).
+    pub fundamental_anchored_cds_bps: S,
+    /// CDS valuation mispricing wedge $s_{\text{mkt}} - s_{\text{fund}}$ (bps).
+    pub cds_valuation_mispricing_bps: S,
+    /// Effective recovery rate implied by asset tangibility and profitability.
+    pub fundamental_implied_recovery_rate: S,
+}
+
+/// Evaluates the Bai–Wu (2016) firm-fundamentals-anchored CDS spread and cross-sectional
+/// valuation wedge.
+pub fn evaluate_bai_wu_firm_fundamentals_anchored_cds_spread<S: Real>(
+    spec: &BaiWuFundamentalsAnchoredCdsSpec<S>,
+) -> BaiWuFundamentalsAnchoredCdsMetrics<S> {
+    let dd = spec.merton_distance_to_default.max_val(S::from_f64(0.50));
+    let roa = spec.operating_profitability_roa;
+    let tang = spec
+        .asset_tangibility_ratio
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let skew = spec.option_implied_downside_skew.max_val(S::from_f64(0.01));
+    let s_mkt = spec.observed_market_cds_bps.max_val(S::from_f64(5.0));
+
+    let pd_merton = (-dd).norm_cdf();
+    let rec_fund = S::from_f64(0.25)
+        + S::from_f64(0.40) * tang
+        + S::from_f64(0.35)
+            * (S::one() / (S::one() + (S::from_f64(-8.0) * roa).exp()))
+            * S::from_f64(0.25);
+    let lgd_fund = S::one() - rec_fund;
+
+    let merton_bps = S::from_f64(10_000.0) * lgd_fund * pd_merton * S::from_f64(0.42);
+    let fundamental_multiplier = (S::from_f64(-2.40) * roa).exp()
+        * (S::one() + S::from_f64(0.75) * skew)
+        / (S::one() + S::from_f64(0.35) * tang);
+    let anchored_bps =
+        merton_bps * fundamental_multiplier + S::from_f64(18.0) * lgd_fund * skew / dd;
+    let mispricing_bps = s_mkt - anchored_bps;
+
+    BaiWuFundamentalsAnchoredCdsMetrics {
+        baseline_merton_cds_bps: merton_bps,
+        fundamental_anchored_cds_bps: anchored_bps,
+        cds_valuation_mispricing_bps: mispricing_bps,
+        fundamental_implied_recovery_rate: rec_fund,
+    }
+}
+
+#[cfg(test)]
+mod bai_wu_firm_fundamentals_anchored_cds_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bai_wu_firm_fundamentals_anchored_cds_invariants_and_ad_parity() {
+        let base = [2.35_f64, 0.065, 0.48, 0.42, 145.0];
+        let mk = |v: [f64; 5]| BaiWuFundamentalsAnchoredCdsSpec {
+            merton_distance_to_default: v[0],
+            operating_profitability_roa: v[1],
+            asset_tangibility_ratio: v[2],
+            option_implied_downside_skew: v[3],
+            observed_market_cds_bps: v[4],
+        };
+        let r0 = evaluate_bai_wu_firm_fundamentals_anchored_cds_spread(&mk(base));
+        assert!(r0.fundamental_anchored_cds_bps > 0.0);
+        assert!(
+            r0.fundamental_implied_recovery_rate > 0.25
+                && r0.fundamental_implied_recovery_rate < 0.90
+        );
+
+        let mut hi_roa = base;
+        hi_roa[1] = 0.14;
+        let r_prof = evaluate_bai_wu_firm_fundamentals_anchored_cds_spread(&mk(hi_roa));
+        assert!(r_prof.fundamental_anchored_cds_bps < r0.fundamental_anchored_cds_bps);
+        assert!(r_prof.fundamental_implied_recovery_rate > r0.fundamental_implied_recovery_rate);
+
+        let dual_spec = BaiWuFundamentalsAnchoredCdsSpec {
+            merton_distance_to_default: Dual::<5>::variable(base[0], 0),
+            operating_profitability_roa: Dual::<5>::variable(base[1], 1),
+            asset_tangibility_ratio: Dual::<5>::variable(base[2], 2),
+            option_implied_downside_skew: Dual::<5>::variable(base[3], 3),
+            observed_market_cds_bps: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_bai_wu_firm_fundamentals_anchored_cds_spread(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_bai_wu_firm_fundamentals_anchored_cds_spread(&mk(vp))
+                .cds_valuation_mispricing_bps;
+            let fm = evaluate_bai_wu_firm_fundamentals_anchored_cds_spread(&mk(vm))
+                .cds_valuation_mispricing_bps;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.cds_valuation_mispricing_bps.d[i].abs() > 1e-6);
+            assert!((rd.cds_valuation_mispricing_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

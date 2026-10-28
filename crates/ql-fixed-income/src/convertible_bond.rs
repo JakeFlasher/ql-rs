@@ -4489,3 +4489,126 @@ mod choi_getmansky_tookes_convertible_liquidity_tests {
         }
     }
 }
+
+/// Input specification for [`evaluate_green_risk_shifting_convertible_warrant_debt`].
+///
+/// Reference: Green, R. C. (1984), "Investment Incentives, Debt, and Warrants",
+/// *Journal of Financial Economics*, 13(1), 115–136.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GreenRiskShiftingConvertibleSpec<S: Real> {
+    /// Expected return on the safe baseline project $V_{\text{safe}}$ ($ millions).
+    pub safe_project_present_value: S,
+    /// Face value of promised debt $F$ ($ millions).
+    pub debt_face_value: S,
+    /// Speculative project upside variance parameter $\sigma_{\text{shift}}^2$.
+    pub speculative_project_variance: S,
+    /// Convertible/warrant equity conversion participation share $\alpha_{\text{conv}} \in (0, 1)$.
+    pub conversion_participation_ratio: S,
+    /// Deadweight NPV loss of choosing the speculative project per unit variance $\kappa_{\text{dw}}$.
+    pub deadweight_loss_intensity: S,
+}
+
+/// Output metrics for [`evaluate_green_risk_shifting_convertible_warrant_debt`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GreenRiskShiftingConvertibleMetrics<S: Real> {
+    /// Shareholder asset-substitution (risk-shifting) incentive wedge under straight debt.
+    pub straight_debt_risk_shifting_incentive: S,
+    /// Residual risk-shifting incentive after convertible/warrant upper-tail convexification.
+    pub convertible_residual_risk_shifting_incentive: S,
+    /// Agency cost of debt saved by issuing convertible/warrant debt ($ millions).
+    pub agency_cost_reduction_value: S,
+    /// Equilibrium convertible bond value including warrant participation ($ millions).
+    pub equilibrium_convertible_bond_value: S,
+}
+
+/// Evaluates Green's (1984) asset-substitution agency cost model and risk-shifting neutralization
+/// via convertible debt / warrants.
+pub fn evaluate_green_risk_shifting_convertible_warrant_debt<S: Real>(
+    spec: &GreenRiskShiftingConvertibleSpec<S>,
+) -> GreenRiskShiftingConvertibleMetrics<S> {
+    let v_safe = spec.safe_project_present_value.max_val(S::from_f64(10.0));
+    let f = spec.debt_face_value.max_val(S::from_f64(5.0));
+    let var_s = spec.speculative_project_variance.max_val(S::from_f64(0.01));
+    let alpha = spec
+        .conversion_participation_ratio
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.90));
+    let kappa = spec.deadweight_loss_intensity.max_val(S::from_f64(0.05));
+
+    let leverage = f / v_safe;
+    // Straight debt gives shareholders a convex call on upside, creating risk-shifting incentive
+    let straight_incentive = S::from_f64(0.50) * f * leverage * var_s;
+    // Convertible participation share alpha transfers upper-tail convexity to bondholders
+    let neutralization_factor =
+        (S::one() - S::from_f64(0.85) * alpha) / (S::one() + S::from_f64(1.40) * alpha * leverage);
+    let residual_incentive = straight_incentive * neutralization_factor;
+    let agency_saved = kappa
+        * (straight_incentive - residual_incentive)
+        * (S::one() + S::from_f64(0.25) * leverage);
+    let base_debt_val = v_safe * (S::one() - (-leverage).exp());
+    let warrant_kicker = alpha * (v_safe - base_debt_val) + S::from_f64(0.30) * alpha * f * var_s;
+    let conv_val = base_debt_val + warrant_kicker + S::from_f64(0.50) * agency_saved;
+
+    GreenRiskShiftingConvertibleMetrics {
+        straight_debt_risk_shifting_incentive: straight_incentive,
+        convertible_residual_risk_shifting_incentive: residual_incentive,
+        agency_cost_reduction_value: agency_saved,
+        equilibrium_convertible_bond_value: conv_val,
+    }
+}
+
+#[cfg(test)]
+mod green_risk_shifting_convertible_warrant_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn green_risk_shifting_convertible_warrant_invariants_and_ad_parity() {
+        let base = [120.0_f64, 78.0, 0.28, 0.36, 0.42];
+        let mk = |v: [f64; 5]| GreenRiskShiftingConvertibleSpec {
+            safe_project_present_value: v[0],
+            debt_face_value: v[1],
+            speculative_project_variance: v[2],
+            conversion_participation_ratio: v[3],
+            deadweight_loss_intensity: v[4],
+        };
+        let r0 = evaluate_green_risk_shifting_convertible_warrant_debt(&mk(base));
+        assert!(
+            r0.convertible_residual_risk_shifting_incentive
+                < r0.straight_debt_risk_shifting_incentive
+        );
+        assert!(r0.agency_cost_reduction_value > 0.0);
+
+        let mut hi_alpha = base;
+        hi_alpha[3] = 0.60;
+        let r_hi = evaluate_green_risk_shifting_convertible_warrant_debt(&mk(hi_alpha));
+        assert!(
+            r_hi.convertible_residual_risk_shifting_incentive
+                < r0.convertible_residual_risk_shifting_incentive
+        );
+        assert!(r_hi.agency_cost_reduction_value > r0.agency_cost_reduction_value);
+
+        let dual_spec = GreenRiskShiftingConvertibleSpec {
+            safe_project_present_value: Dual::<5>::variable(base[0], 0),
+            debt_face_value: Dual::<5>::variable(base[1], 1),
+            speculative_project_variance: Dual::<5>::variable(base[2], 2),
+            conversion_participation_ratio: Dual::<5>::variable(base[3], 3),
+            deadweight_loss_intensity: Dual::<5>::variable(base[4], 4),
+        };
+        let rd = evaluate_green_risk_shifting_convertible_warrant_debt(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut vp = base;
+            let mut vm = base;
+            vp[i] += h;
+            vm[i] -= h;
+            let fp = evaluate_green_risk_shifting_convertible_warrant_debt(&mk(vp))
+                .equilibrium_convertible_bond_value;
+            let fm = evaluate_green_risk_shifting_convertible_warrant_debt(&mk(vm))
+                .equilibrium_convertible_bond_value;
+            let fd = (fp - fm) / (2.0 * h);
+            assert!(rd.equilibrium_convertible_bond_value.d[i].abs() > 1e-6);
+            assert!((rd.equilibrium_convertible_bond_value.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}
