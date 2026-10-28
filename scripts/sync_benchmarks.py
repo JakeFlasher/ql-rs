@@ -2,6 +2,7 @@
 """Synchronize the release benchmark scorecard across all published documents."""
 from pathlib import Path
 import math
+import os
 import re
 import subprocess
 import sys
@@ -13,11 +14,13 @@ root = Path(__file__).resolve().parents[1]
 def atomic_write(path: Path, content: str) -> None:
     """Replace a generated document atomically so interrupted syncs cannot
     leave half-written benchmark tables behind."""
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
     ) as tmp:
         tmp.write(content)
         temporary = Path(tmp.name)
+    os.chmod(temporary, mode)
     try:
         temporary.replace(path)
     finally:
