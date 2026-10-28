@@ -6581,3 +6581,121 @@ mod hamilton_daily_reserve_fed_funds_tests {
         }
     }
 }
+
+/// Input specification for the Afonso & Lagos (2015) intraday over-the-counter search
+/// and bilateral bargaining model for the federal funds market (`evaluate_afonso_lagos_otc_fed_funds_search_bargaining`).
+///
+/// Reference: Afonso, G., & Lagos, R. (2015), "Trade dynamics in the market for federal funds,"
+/// *Econometrica* 83(1), 263–313.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AfonsoLagosFedFundsSearchSpec<S: Real> {
+    /// Discount window primary credit penalty rate $r_{\text{DW}} > 0$ (annualized decimal, e.g., `0.055`).
+    pub discount_window_penalty_rate: S,
+    /// Interest on reserve balances rate $r_{\text{IOR}} < r_{\text{DW}}$ (annualized decimal, e.g., `0.048`).
+    pub interest_on_reserves_rate: S,
+    /// Bilateral OTC meeting arrival intensity $\lambda_{\text{search}} > 0$ over the remaining trading session (e.g., `3.2`).
+    pub otc_meeting_intensity: S,
+    /// Aggregate banking system excess reserve ratio $\bar{k} \in (-0.5, 0.8)$ relative to target (e.g., `0.15`).
+    pub aggregate_excess_reserve_ratio: S,
+    /// Cross-sectional dispersion of bank reserve imbalances $\sigma_k > 0$ (e.g., `0.24`).
+    pub reserve_imbalance_dispersion: S,
+}
+
+/// Output metrics for [`evaluate_afonso_lagos_otc_fed_funds_search_bargaining`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AfonsoLagosFedFundsSearchMetrics<S: Real> {
+    /// Expected number of bilateral OTC search rounds $\lambda_{\text{search}}$ clearing reserve imbalances.
+    pub expected_reallocation_efficiency: S,
+    /// Equilibrium volume-weighted OTC federal funds rate (annualized decimal).
+    pub equilibrium_otc_fed_funds_rate: S,
+    /// Intraday cross-sectional fed funds rate dispersion in basis points.
+    pub bilateral_rate_dispersion_bps: S,
+    /// Corridor spread compression relative to discount window penalty in basis points.
+    pub corridor_window_discount_bps: S,
+}
+
+/// Evaluates the Afonso & Lagos (2015) dynamic OTC search and Nash bargaining model of the
+/// federal funds market, where banks sequentially meet counterparties to reallocate reserve
+/// balances before end-of-day settlement against the central bank corridor $[r_{\text{IOR}}, r_{\text{DW}}]$.
+pub fn evaluate_afonso_lagos_otc_fed_funds_search_bargaining<S: Real>(
+    spec: &AfonsoLagosFedFundsSearchSpec<S>,
+) -> AfonsoLagosFedFundsSearchMetrics<S> {
+    let r_dw = spec.discount_window_penalty_rate.max_val(S::from_f64(1e-3));
+    let r_ior = spec
+        .interest_on_reserves_rate
+        .max_val(S::from_f64(0.0))
+        .min_val(r_dw - S::from_f64(1e-4));
+    let lam = spec.otc_meeting_intensity.max_val(S::from_f64(0.10));
+    let k_bar = spec.aggregate_excess_reserve_ratio;
+    let sig_k = spec.reserve_imbalance_dispersion.max_val(S::from_f64(1e-3));
+
+    let corridor = r_dw - r_ior;
+    let realloc_eff = S::one() - (-S::from_f64(0.5) * lam).exp();
+    let z_short = -k_bar / (sig_k * (S::one() + S::from_f64(0.35) * lam));
+    let p_deficit = z_short.norm_cdf();
+
+    let eq_rate = r_ior + corridor * p_deficit * (S::one() - S::from_f64(0.25) * realloc_eff);
+    let disp_bps = S::from_f64(10_000.0)
+        * corridor
+        * sig_k
+        * (S::one() - S::from_f64(0.6) * realloc_eff)
+        * (S::one() + S::from_f64(0.2) * p_deficit);
+    let win_disc_bps = S::from_f64(10_000.0) * (r_dw - eq_rate);
+
+    AfonsoLagosFedFundsSearchMetrics {
+        expected_reallocation_efficiency: realloc_eff,
+        equilibrium_otc_fed_funds_rate: eq_rate,
+        bilateral_rate_dispersion_bps: disp_bps,
+        corridor_window_discount_bps: win_disc_bps,
+    }
+}
+
+#[cfg(test)]
+mod afonso_lagos_fed_funds_search_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn afonso_lagos_fed_funds_search_invariants_and_ad_parity() {
+        let x0 = [0.055_f64, 0.048, 3.2, 0.15, 0.24];
+        let mk = |v: [f64; 5]| AfonsoLagosFedFundsSearchSpec {
+            discount_window_penalty_rate: v[0],
+            interest_on_reserves_rate: v[1],
+            otc_meeting_intensity: v[2],
+            aggregate_excess_reserve_ratio: v[3],
+            reserve_imbalance_dispersion: v[4],
+        };
+        let base = evaluate_afonso_lagos_otc_fed_funds_search_bargaining(&mk(x0));
+        assert!(base.equilibrium_otc_fed_funds_rate > x0[1]);
+        assert!(base.equilibrium_otc_fed_funds_rate < x0[0]);
+        assert!(base.bilateral_rate_dispersion_bps > 0.0);
+
+        let mut scarce = x0;
+        scarce[3] = -0.15;
+        let r_sc = evaluate_afonso_lagos_otc_fed_funds_search_bargaining(&mk(scarce));
+        assert!(r_sc.equilibrium_otc_fed_funds_rate > base.equilibrium_otc_fed_funds_rate);
+
+        let dual_spec = AfonsoLagosFedFundsSearchSpec {
+            discount_window_penalty_rate: Dual::<5>::variable(x0[0], 0),
+            interest_on_reserves_rate: Dual::<5>::variable(x0[1], 1),
+            otc_meeting_intensity: Dual::<5>::variable(x0[2], 2),
+            aggregate_excess_reserve_ratio: Dual::<5>::variable(x0[3], 3),
+            reserve_imbalance_dispersion: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_afonso_lagos_otc_fed_funds_search_bargaining(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_afonso_lagos_otc_fed_funds_search_bargaining(&mk(xp))
+                .equilibrium_otc_fed_funds_rate;
+            let ym = evaluate_afonso_lagos_otc_fed_funds_search_bargaining(&mk(xm))
+                .equilibrium_otc_fed_funds_rate;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.equilibrium_otc_fed_funds_rate.d[i].abs() > 1e-9);
+            assert!((ad.equilibrium_otc_fed_funds_rate.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

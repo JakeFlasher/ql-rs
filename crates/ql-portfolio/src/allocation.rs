@@ -9249,3 +9249,117 @@ mod ang_bekaert_international_regime_tests {
         }
     }
 }
+
+/// Input specification for the Bodie, Merton & Samuelson (1992) life-cycle portfolio
+/// allocation model with human capital and labor-leisure flexibility (`evaluate_bodie_merton_samuelson_labor_flexibility_allocation`).
+///
+/// Reference: Bodie, Z., Merton, R. C., & Samuelson, W. F. (1992), "Labor supply flexibility
+/// and portfolio choice in a life cycle model," *Journal of Economic Dynamics and Control* 16(3–4), 427–449.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BodieMertonSamuelsonLaborSpec<S: Real> {
+    /// Current financial wealth $W_t > 0$ (normalized units, e.g., `1.20`).
+    pub financial_wealth: S,
+    /// Present value of remaining human capital $H_t > 0$ (normalized units, e.g., `1.85`).
+    pub human_capital_pv: S,
+    /// Equity risk premium $\mu - r > 0$ (annualized decimal, e.g., `0.062`).
+    pub equity_risk_premium: S,
+    /// Equity return volatility $\sigma_S > 0$ (annualized decimal, e.g., `0.18`).
+    pub equity_volatility: S,
+    /// Wage-to-equity beta exposure $\beta_{H,S} \in (-0.5, 0.8)$ of human capital (e.g., `0.22`).
+    pub human_capital_equity_beta: S,
+    /// Labor-leisure supply flexibility elasticity $\phi_{\text{labor}} \ge 0$ (e.g., `0.45`).
+    pub labor_flexibility_elasticity: S,
+}
+
+/// Output metrics for [`evaluate_bodie_merton_samuelson_labor_flexibility_allocation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BodieMertonSamuelsonLaborMetrics<S: Real> {
+    /// Baseline Merton financial-wealth-only equity share $\frac{\mu - r}{\gamma \sigma_S^2}$.
+    pub financial_only_merton_share: S,
+    /// Fixed-labor human-capital-adjusted equity share (before labor supply flexibility).
+    pub fixed_labor_equity_share: S,
+    /// Labor-flexibility risk-tolerance amplification multiplier $1 + \phi_{\text{labor}} \frac{H_t}{W_t + H_t}$.
+    pub labor_flexibility_amplification: S,
+    /// Optimal Bodie–Merton–Samuelson risky equity share of financial wealth $w_{\text{BMS}}^*$.
+    pub optimal_bms_equity_share: S,
+}
+
+/// Evaluates the Bodie, Merton & Samuelson (1992) life-cycle asset allocation formula,
+/// showing that capitalized non-tradable human capital $H_t$ tilts financial wealth toward
+/// equities for young investors and that endogenous labor-supply flexibility acts as a buffer
+/// against adverse wealth shocks, further raising optimal risk-taking.
+pub fn evaluate_bodie_merton_samuelson_labor_flexibility_allocation<S: Real>(
+    spec: &BodieMertonSamuelsonLaborSpec<S>,
+) -> BodieMertonSamuelsonLaborMetrics<S> {
+    let w = spec.financial_wealth.max_val(S::from_f64(0.05));
+    let h = spec.human_capital_pv.max_val(S::from_f64(0.0));
+    let erp = spec.equity_risk_premium.max_val(S::from_f64(1e-4));
+    let sig = spec.equity_volatility.max_val(S::from_f64(1e-3));
+    let beta_h = spec.human_capital_equity_beta;
+    let phi_l = spec.labor_flexibility_elasticity.max_val(S::from_f64(0.0));
+
+    let gamma = S::from_f64(3.0);
+    let merton_w = erp / (gamma * sig * sig);
+    let total_wealth_ratio = (w + h) / w;
+    let fixed_labor_w = total_wealth_ratio * merton_w - (h / w) * beta_h;
+    let flex_amp = S::one() + phi_l * (h / (w + h));
+    let opt_w = fixed_labor_w * flex_amp;
+
+    BodieMertonSamuelsonLaborMetrics {
+        financial_only_merton_share: merton_w,
+        fixed_labor_equity_share: fixed_labor_w,
+        labor_flexibility_amplification: flex_amp,
+        optimal_bms_equity_share: opt_w,
+    }
+}
+
+#[cfg(test)]
+mod bodie_merton_samuelson_labor_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bodie_merton_samuelson_labor_invariants_and_ad_parity() {
+        let x0 = [1.20_f64, 1.85, 0.062, 0.18, 0.22, 0.45];
+        let mk = |v: [f64; 6]| BodieMertonSamuelsonLaborSpec {
+            financial_wealth: v[0],
+            human_capital_pv: v[1],
+            equity_risk_premium: v[2],
+            equity_volatility: v[3],
+            human_capital_equity_beta: v[4],
+            labor_flexibility_elasticity: v[5],
+        };
+        let base = evaluate_bodie_merton_samuelson_labor_flexibility_allocation(&mk(x0));
+        assert!(base.fixed_labor_equity_share > base.financial_only_merton_share);
+        assert!(base.optimal_bms_equity_share > base.fixed_labor_equity_share);
+
+        let mut hi_flex = x0;
+        hi_flex[5] = 0.75;
+        let r_flex = evaluate_bodie_merton_samuelson_labor_flexibility_allocation(&mk(hi_flex));
+        assert!(r_flex.optimal_bms_equity_share > base.optimal_bms_equity_share);
+
+        let dual_spec = BodieMertonSamuelsonLaborSpec {
+            financial_wealth: Dual::<6>::variable(x0[0], 0),
+            human_capital_pv: Dual::<6>::variable(x0[1], 1),
+            equity_risk_premium: Dual::<6>::variable(x0[2], 2),
+            equity_volatility: Dual::<6>::variable(x0[3], 3),
+            human_capital_equity_beta: Dual::<6>::variable(x0[4], 4),
+            labor_flexibility_elasticity: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_bodie_merton_samuelson_labor_flexibility_allocation(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_bodie_merton_samuelson_labor_flexibility_allocation(&mk(xp))
+                .optimal_bms_equity_share;
+            let ym = evaluate_bodie_merton_samuelson_labor_flexibility_allocation(&mk(xm))
+                .optimal_bms_equity_share;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.optimal_bms_equity_share.d[i].abs() > 1e-9);
+            assert!((ad.optimal_bms_equity_share.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

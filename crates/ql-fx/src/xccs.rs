@@ -5991,3 +5991,109 @@ mod chaboud_chiquoine_hjalmarsson_vega_tests {
         }
     }
 }
+
+/// Input specification for the Borio, Iqbal, McCauley, McGuire & Sushko (2018)
+/// FX hedging demand and dealer balance-sheet cost model of CIP basis deviations (`evaluate_borio_iqbal_mccauley_fx_hedging_demand_cip_basis`).
+///
+/// Reference: Borio, C., Iqbal, M., McCauley, R., McGuire, P., & Sushko, V. (2018),
+/// "The failure of covered interest parity: FX hedging demand and costly balance sheets,"
+/// *Journal of International Money and Finance* 87, 30–49.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BorioIqbalMcCauleyCipBasisSpec<S: Real> {
+    /// Net non-US institutional USD asset hedging demand $D_{\text{hedge}} > 0$ (normalized $100B units, e.g., `1.85`).
+    pub net_usd_hedging_demand: S,
+    /// Global dealer regulatory leverage-ratio shadow cost $\lambda_{\text{SLR}} > 0$ (in bps, e.g., `18.0`).
+    pub dealer_balance_sheet_shadow_cost_bps: S,
+    /// Cross-currency FX volatility $\sigma_{\text{FX}} > 0$ tightening VaR intermediary limits (annualized decimal, e.g., `0.105`).
+    pub fx_volatility: S,
+    /// USD-foreign nominal interest rate differential $r_{\text{USD}} - r_{\text{for}} > 0$ (annualized decimal, e.g., `0.026`).
+    pub interest_rate_differential: S,
+}
+
+/// Output metrics for [`evaluate_borio_iqbal_mccauley_fx_hedging_demand_cip_basis`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BorioIqbalMcCauleyCipBasisMetrics<S: Real> {
+    /// Dealer balance-sheet supply slope $\Gamma_{\text{dealer}}$ (basis points per unit hedging demand).
+    pub intermediary_supply_inelasticity: S,
+    /// Equilibrium magnitude of cross-currency CIP basis deviation $|b_{\text{CIP}}|$ in basis points.
+    pub cip_basis_widening_bps: S,
+    /// Signed cross-currency basis swap spread $b_{\text{CIP}} < 0$ in basis points.
+    pub signed_cross_currency_basis_bps: S,
+    /// Synthetic FX-swapped USD funding rate $r_{\text{USD}}^{\text{synth}}$ (annualized decimal).
+    pub synthetic_usd_funding_rate: S,
+}
+
+/// Evaluates the Borio et al. (2018) structural supply-and-demand equilibrium for FX swaps
+/// and cross-currency basis swaps, where institutional USD hedging demand driven by cross-country
+/// interest rate differentials meets an upward-sloping dealer balance-sheet supply curve.
+pub fn evaluate_borio_iqbal_mccauley_fx_hedging_demand_cip_basis<S: Real>(
+    spec: &BorioIqbalMcCauleyCipBasisSpec<S>,
+) -> BorioIqbalMcCauleyCipBasisMetrics<S> {
+    let d_hdg = spec.net_usd_hedging_demand.max_val(S::from_f64(0.05));
+    let slr_bps = spec
+        .dealer_balance_sheet_shadow_cost_bps
+        .max_val(S::from_f64(1.0));
+    let sig_fx = spec.fx_volatility.max_val(S::from_f64(1e-3));
+    let dr = spec.interest_rate_differential.max_val(S::from_f64(1e-4));
+
+    let inelast = slr_bps * (S::one() + S::from_f64(4.5) * sig_fx);
+    let eff_demand = d_hdg * (S::one() + S::from_f64(8.0) * dr);
+    let width_bps = inelast * eff_demand * S::from_f64(0.55);
+    let signed_bps = -width_bps;
+    let r_synth = S::from_f64(0.03) + dr + width_bps / S::from_f64(10_000.0);
+
+    BorioIqbalMcCauleyCipBasisMetrics {
+        intermediary_supply_inelasticity: inelast,
+        cip_basis_widening_bps: width_bps,
+        signed_cross_currency_basis_bps: signed_bps,
+        synthetic_usd_funding_rate: r_synth,
+    }
+}
+
+#[cfg(test)]
+mod borio_iqbal_mccauley_cip_basis_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn borio_iqbal_mccauley_cip_basis_invariants_and_ad_parity() {
+        let x0 = [1.85_f64, 18.0, 0.105, 0.026];
+        let mk = |v: [f64; 4]| BorioIqbalMcCauleyCipBasisSpec {
+            net_usd_hedging_demand: v[0],
+            dealer_balance_sheet_shadow_cost_bps: v[1],
+            fx_volatility: v[2],
+            interest_rate_differential: v[3],
+        };
+        let base = evaluate_borio_iqbal_mccauley_fx_hedging_demand_cip_basis(&mk(x0));
+        assert!(base.cip_basis_widening_bps > 15.0);
+        assert!(base.signed_cross_currency_basis_bps < -15.0);
+        assert!(base.synthetic_usd_funding_rate > 0.05);
+
+        let mut hi_hdg = x0;
+        hi_hdg[0] = 2.60;
+        let r_hdg = evaluate_borio_iqbal_mccauley_fx_hedging_demand_cip_basis(&mk(hi_hdg));
+        assert!(r_hdg.cip_basis_widening_bps > base.cip_basis_widening_bps);
+
+        let dual_spec = BorioIqbalMcCauleyCipBasisSpec {
+            net_usd_hedging_demand: Dual::<4>::variable(x0[0], 0),
+            dealer_balance_sheet_shadow_cost_bps: Dual::<4>::variable(x0[1], 1),
+            fx_volatility: Dual::<4>::variable(x0[2], 2),
+            interest_rate_differential: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_borio_iqbal_mccauley_fx_hedging_demand_cip_basis(&dual_spec);
+        let h = 1e-6;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_borio_iqbal_mccauley_fx_hedging_demand_cip_basis(&mk(xp))
+                .cip_basis_widening_bps;
+            let ym = evaluate_borio_iqbal_mccauley_fx_hedging_demand_cip_basis(&mk(xm))
+                .cip_basis_widening_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.cip_basis_widening_bps.d[i].abs() > 1e-9);
+            assert!((ad.cip_basis_widening_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

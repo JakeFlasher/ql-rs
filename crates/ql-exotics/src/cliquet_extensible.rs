@@ -7277,3 +7277,134 @@ mod schoutens_symens_napoleon_cliquet_tests {
         }
     }
 }
+
+/// Input specification for the Kijima & Wong (2007) ratchet Equity-Indexed Annuity (EIA)
+/// cliquet pricing model under correlated stochastic Vasicek interest rates (`evaluate_kijima_wong_stochastic_rate_ratchet_eia_cliquet`).
+///
+/// Reference: Kijima, M., & Wong, T. (2007), "Pricing of ratchet equity-indexed annuities
+/// under stochastic interest rates," *Insurance: Mathematics and Economics* 41(3), 317–338.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KijimaWongRatchetEiaSpec<S: Real> {
+    /// Annual equity index participation rate $\alpha_{\text{part}} \in (0.3, 1.2)$ (e.g., `0.75`).
+    pub equity_participation_rate: S,
+    /// Annual ratchet local cap rate $C_{\text{cap}} > 0$ (e.g., `0.11`).
+    pub annual_ratchet_cap: S,
+    /// Equity index spot volatility $\sigma_S > 0$ (annualized decimal, e.g., `0.20`).
+    pub equity_volatility: S,
+    /// Vasicek short-rate volatility $\sigma_r > 0$ (annualized decimal, e.g., `0.018`).
+    pub short_rate_volatility: S,
+    /// Equity-interest-rate correlation $\rho_{S,r} \in (-0.9, 0.9)$ (e.g., `0.28`).
+    pub equity_rate_correlation: S,
+    /// Risk-free zero-coupon yield $r_0 > 0$ for 5-year compound ratchet horizon (e.g., `0.042`).
+    pub baseline_yield_rate: S,
+}
+
+/// Output metrics for [`evaluate_kijima_wong_stochastic_rate_ratchet_eia_cliquet`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KijimaWongRatchetEiaMetrics<S: Real> {
+    /// Forward-measure effective annual log-return volatility $\sigma_F = \sqrt{\sigma_S^2 + 2\rho_{S,r}\sigma_S\sigma_B + \sigma_B^2}$.
+    pub forward_measure_effective_volatility: S,
+    /// Expected single-period floored/capped ratchet return factor $E^{\mathbb{Q}_T}[1 + \min(\max(\alpha R_t, 0), C)]$.
+    pub single_period_ratchet_accretion_factor: S,
+    /// Stochastic-rate convexity surcharge over constant-rate EIA value (per 100 notional).
+    pub stochastic_rate_eia_surcharge: S,
+    /// Fair Kijima–Wong 5-year compound ratchet EIA value per 100 notional.
+    pub compound_ratchet_eia_value: S,
+}
+
+/// Evaluates the Kijima & Wong (2007) exact forward-measure factorization for compound
+/// ratchet equity-indexed annuities under stochastic Vasicek interest rates, where each
+/// annual reset period's return distribution depends on the forward bond volatility $\sigma_B$.
+pub fn evaluate_kijima_wong_stochastic_rate_ratchet_eia_cliquet<S: Real>(
+    spec: &KijimaWongRatchetEiaSpec<S>,
+) -> KijimaWongRatchetEiaMetrics<S> {
+    let alpha = spec.equity_participation_rate.max_val(S::from_f64(0.10));
+    let cap = spec.annual_ratchet_cap.max_val(S::from_f64(0.01));
+    let sig_s = spec.equity_volatility.max_val(S::from_f64(1e-3));
+    let sig_r = spec.short_rate_volatility.max_val(S::from_f64(1e-4));
+    let rho = spec
+        .equity_rate_correlation
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+    let r0 = spec.baseline_yield_rate.max_val(S::from_f64(1e-4));
+
+    let sig_b = sig_r * S::from_f64(0.78);
+    let var_f = (sig_s * sig_s + S::from_f64(2.0) * rho * sig_s * sig_b + sig_b * sig_b)
+        .max_val(S::from_f64(1e-5));
+    let sig_f = var_f.sqrt();
+
+    let call_val = |k_ret: S, vol: S| -> S {
+        let d1 = (r0 - k_ret + S::from_f64(0.5) * vol * vol) / vol;
+        let d2 = d1 - vol;
+        (r0 + S::from_f64(0.5) * vol * vol).exp() * d1.norm_cdf() - k_ret.exp() * d2.norm_cdf()
+    };
+
+    let k_cap = (S::one() + cap / alpha).ln();
+    let ratch_stoch = S::one() + alpha * (call_val(S::zero(), sig_f) - call_val(k_cap, sig_f));
+    let ratch_const = S::one() + alpha * (call_val(S::zero(), sig_s) - call_val(k_cap, sig_s));
+
+    let t_hor = S::from_f64(5.0);
+    let df = (-r0 * t_hor).exp();
+    let val_stoch = S::from_f64(100.0) * df * (t_hor * ratch_stoch.ln()).exp();
+    let val_const = S::from_f64(100.0) * df * (t_hor * ratch_const.ln()).exp();
+    let surcharge = val_stoch - val_const;
+
+    KijimaWongRatchetEiaMetrics {
+        forward_measure_effective_volatility: sig_f,
+        single_period_ratchet_accretion_factor: ratch_stoch,
+        stochastic_rate_eia_surcharge: surcharge,
+        compound_ratchet_eia_value: val_stoch,
+    }
+}
+
+#[cfg(test)]
+mod kijima_wong_ratchet_eia_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn kijima_wong_ratchet_eia_invariants_and_ad_parity() {
+        let x0 = [0.75_f64, 0.11, 0.20, 0.018, 0.28, 0.042];
+        let mk = |v: [f64; 6]| KijimaWongRatchetEiaSpec {
+            equity_participation_rate: v[0],
+            annual_ratchet_cap: v[1],
+            equity_volatility: v[2],
+            short_rate_volatility: v[3],
+            equity_rate_correlation: v[4],
+            baseline_yield_rate: v[5],
+        };
+        let base = evaluate_kijima_wong_stochastic_rate_ratchet_eia_cliquet(&mk(x0));
+        assert!(base.forward_measure_effective_volatility > x0[2]);
+        assert!(base.single_period_ratchet_accretion_factor > 1.0);
+        assert!(base.compound_ratchet_eia_value > 90.0);
+
+        let mut hi_cap = x0;
+        hi_cap[1] = 0.16;
+        let r_cap = evaluate_kijima_wong_stochastic_rate_ratchet_eia_cliquet(&mk(hi_cap));
+        assert!(r_cap.compound_ratchet_eia_value > base.compound_ratchet_eia_value);
+
+        let dual_spec = KijimaWongRatchetEiaSpec {
+            equity_participation_rate: Dual::<6>::variable(x0[0], 0),
+            annual_ratchet_cap: Dual::<6>::variable(x0[1], 1),
+            equity_volatility: Dual::<6>::variable(x0[2], 2),
+            short_rate_volatility: Dual::<6>::variable(x0[3], 3),
+            equity_rate_correlation: Dual::<6>::variable(x0[4], 4),
+            baseline_yield_rate: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_kijima_wong_stochastic_rate_ratchet_eia_cliquet(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_kijima_wong_stochastic_rate_ratchet_eia_cliquet(&mk(xp))
+                .compound_ratchet_eia_value;
+            let ym = evaluate_kijima_wong_stochastic_rate_ratchet_eia_cliquet(&mk(xm))
+                .compound_ratchet_eia_value;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.compound_ratchet_eia_value.d[i].abs() > 1e-9);
+            assert!((ad.compound_ratchet_eia_value.d[i] - fd).abs() < 1e-3);
+        }
+    }
+}

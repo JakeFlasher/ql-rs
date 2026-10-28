@@ -7240,3 +7240,123 @@ mod mattey_wallace_housing_mbs_tests {
         }
     }
 }
+
+/// Input specification for the Ambrose & Buttimer (2000) two-state competing-risk
+/// mortgage embedded prepayment call and default put valuation model (`evaluate_ambrose_buttimer_embedded_mortgage_default_prepayment`).
+///
+/// Reference: Ambrose, B. W., & Buttimer, R. J. (2000), "Embedded options in the mortgage
+/// contract," *Journal of Real Estate Finance and Economics* 20(1), 5–26.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AmbroseButtimerMortgageOptionsSpec<S: Real> {
+    /// Current loan-to-value ratio $\text{LTV}_t > 0$ (e.g., `0.86`).
+    pub current_loan_to_value: S,
+    /// Refinancing rate incentive $c_{\text{WAC}} - r_{\text{mkt}}$ (annualized decimal, e.g., `0.011`).
+    pub refinancing_rate_incentive: S,
+    /// House price return volatility $\sigma_H > 0$ (annualized decimal, e.g., `0.14`).
+    pub house_price_volatility: S,
+    /// Interest rate volatility $\sigma_r > 0$ (annualized decimal, e.g., `0.015`).
+    pub interest_rate_volatility: S,
+    /// Effective remaining mortgage duration $D_{\text{rem}} > 0$ in years (e.g., `6.0`).
+    pub remaining_duration_years: S,
+}
+
+/// Output metrics for [`evaluate_ambrose_buttimer_embedded_mortgage_default_prepayment`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AmbroseButtimerMortgageOptionsMetrics<S: Real> {
+    /// Embedded borrower prepayment call option value per 100 par.
+    pub embedded_prepayment_call_value: S,
+    /// Embedded borrower default put option value per 100 par.
+    pub embedded_default_put_value: S,
+    /// Competing-risk interaction attenuation (equity-lock-in reducing call value).
+    pub competing_risk_interaction_discount: S,
+    /// Equilibrium option-adjusted mortgage contract value per 100 par.
+    pub mortgage_contract_fair_value: S,
+}
+
+/// Evaluates the Ambrose & Buttimer (2000) joint two-factor (interest rate and house price)
+/// mortgage valuation model, where the borrower holds both a prepayment call and a default put
+/// that interact via negative-equity refinancing lock-in and default-driven call extinguishing.
+pub fn evaluate_ambrose_buttimer_embedded_mortgage_default_prepayment<S: Real>(
+    spec: &AmbroseButtimerMortgageOptionsSpec<S>,
+) -> AmbroseButtimerMortgageOptionsMetrics<S> {
+    let ltv = spec.current_loan_to_value.max_val(S::from_f64(0.20));
+    let inc = spec.refinancing_rate_incentive;
+    let sig_h = spec.house_price_volatility.max_val(S::from_f64(1e-3));
+    let sig_r = spec.interest_rate_volatility.max_val(S::from_f64(1e-4));
+    let dur = spec.remaining_duration_years.max_val(S::from_f64(0.50));
+
+    let d_def = (ltv - S::from_f64(1.05)) / (sig_h * dur.sqrt() * S::from_f64(0.5));
+    let put_val =
+        S::from_f64(100.0) * ltv * sig_h * dur.sqrt() * S::from_f64(0.35) * d_def.norm_cdf();
+
+    let d_prep = inc / (sig_r + S::from_f64(1e-4));
+    let standalone_call = S::from_f64(100.0)
+        * dur
+        * (sig_r * S::from_f64(0.45)
+            + S::from_f64(0.5) * (inc + (inc * inc + sig_r * sig_r).sqrt()))
+        * d_prep.norm_cdf();
+
+    let lock_in = (-S::from_f64(1.8) * (ltv - S::from_f64(0.70)).max_val(S::from_f64(0.0))).exp();
+    let call_val = standalone_call * lock_in;
+    let inter_disc = standalone_call - call_val;
+    let straight_val = S::from_f64(100.0) * (S::one() + dur * inc);
+    let contract_val = straight_val - call_val - S::from_f64(0.45) * put_val;
+
+    AmbroseButtimerMortgageOptionsMetrics {
+        embedded_prepayment_call_value: call_val,
+        embedded_default_put_value: put_val,
+        competing_risk_interaction_discount: inter_disc,
+        mortgage_contract_fair_value: contract_val,
+    }
+}
+
+#[cfg(test)]
+mod ambrose_buttimer_mortgage_options_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ambrose_buttimer_mortgage_options_invariants_and_ad_parity() {
+        let x0 = [0.86_f64, 0.011, 0.14, 0.015, 6.0];
+        let mk = |v: [f64; 5]| AmbroseButtimerMortgageOptionsSpec {
+            current_loan_to_value: v[0],
+            refinancing_rate_incentive: v[1],
+            house_price_volatility: v[2],
+            interest_rate_volatility: v[3],
+            remaining_duration_years: v[4],
+        };
+        let base = evaluate_ambrose_buttimer_embedded_mortgage_default_prepayment(&mk(x0));
+        assert!(base.embedded_prepayment_call_value > 0.0);
+        assert!(base.embedded_default_put_value > 0.0);
+        assert!(base.competing_risk_interaction_discount > 0.0);
+
+        let mut hi_ltv = x0;
+        hi_ltv[0] = 1.05;
+        let r_ltv = evaluate_ambrose_buttimer_embedded_mortgage_default_prepayment(&mk(hi_ltv));
+        assert!(r_ltv.embedded_default_put_value > base.embedded_default_put_value);
+        assert!(r_ltv.embedded_prepayment_call_value < base.embedded_prepayment_call_value);
+
+        let dual_spec = AmbroseButtimerMortgageOptionsSpec {
+            current_loan_to_value: Dual::<5>::variable(x0[0], 0),
+            refinancing_rate_incentive: Dual::<5>::variable(x0[1], 1),
+            house_price_volatility: Dual::<5>::variable(x0[2], 2),
+            interest_rate_volatility: Dual::<5>::variable(x0[3], 3),
+            remaining_duration_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_ambrose_buttimer_embedded_mortgage_default_prepayment(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_ambrose_buttimer_embedded_mortgage_default_prepayment(&mk(xp))
+                .mortgage_contract_fair_value;
+            let ym = evaluate_ambrose_buttimer_embedded_mortgage_default_prepayment(&mk(xm))
+                .mortgage_contract_fair_value;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.mortgage_contract_fair_value.d[i].abs() > 1e-9);
+            assert!((ad.mortgage_contract_fair_value.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

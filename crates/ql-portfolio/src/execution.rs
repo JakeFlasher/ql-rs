@@ -9878,3 +9878,109 @@ mod parlour_seppi_liquidity_competition_tests {
         }
     }
 }
+
+/// Input specification for the Hasbrouck & Saar (2009) low-latency "fleeting" limit
+/// orders and hidden-liquidity search model (`evaluate_hasbrouck_saar_fleeting_orders_low_latency_liquidity`).
+///
+/// Reference: Hasbrouck, J., & Saar, G. (2009), "Technology and liquidity provision:
+/// The blurring of traditional definitions," *Journal of Financial Markets* 12(2), 143–172.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HasbrouckSaarFleetingOrdersSpec<S: Real> {
+    /// Sub-second order cancellation hazard rate $\lambda_{\text{cancel}} > 0$ (per second, e.g., `4.8`).
+    pub fleeting_cancellation_rate: S,
+    /// Undisplayed reserve/midpoint liquidity arrival rate $\mu_{\text{hidden}} > 0$ (per second, e.g., `1.6`).
+    pub hidden_liquidity_discovery_rate: S,
+    /// Displayed limit-order book quoted half-spread $s_{\text{disp}} > 0$ (in bps, e.g., `6.5`).
+    pub displayed_half_spread_bps: S,
+    /// Algorithmic search urgency / opportunity cost parameter $\kappa_{\text{search}} > 0$ (e.g., `0.42`).
+    pub search_urgency_cost: S,
+}
+
+/// Output metrics for [`evaluate_hasbrouck_saar_fleeting_orders_low_latency_liquidity`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HasbrouckSaarFleetingOrdersMetrics<S: Real> {
+    /// Fleeting order share (probability that a posted limit order is cancelled within 2 seconds).
+    pub fleeting_order_share: S,
+    /// Probability of discovering and executing against midpoint hidden liquidity before cancellation.
+    pub hidden_liquidity_fill_probability: S,
+    /// Cancel-to-fill ratio $\lambda_{\text{cancel}} / \mu_{\text{hidden}}$.
+    pub cancel_to_fill_ratio: S,
+    /// Expected net execution cost in basis points after fleeting-order midpoint discovery.
+    pub net_fleeting_execution_cost_bps: S,
+}
+
+/// Evaluates the Hasbrouck & Saar (2009) microstructure model of low-latency "fleeting" orders,
+/// showing that rapid limit-order submissions and cancellations act as strategic probes searching
+/// for undisplayed liquidity inside the quoted spread rather than traditional patient market making.
+pub fn evaluate_hasbrouck_saar_fleeting_orders_low_latency_liquidity<S: Real>(
+    spec: &HasbrouckSaarFleetingOrdersSpec<S>,
+) -> HasbrouckSaarFleetingOrdersMetrics<S> {
+    let lam_c = spec.fleeting_cancellation_rate.max_val(S::from_f64(0.10));
+    let mu_h = spec
+        .hidden_liquidity_discovery_rate
+        .max_val(S::from_f64(0.05));
+    let s_disp = spec.displayed_half_spread_bps.max_val(S::from_f64(0.50));
+    let kap_s = spec.search_urgency_cost.max_val(S::from_f64(0.01));
+
+    let tot_rate = lam_c + mu_h;
+    let fleeting_sh = (lam_c / tot_rate) * (S::one() - (-S::from_f64(2.0) * tot_rate).exp());
+    let fill_prob = mu_h / tot_rate;
+    let c2f = lam_c / mu_h;
+    let net_cost_bps =
+        s_disp * (S::one() - S::from_f64(0.65) * fill_prob) + kap_s * c2f * S::from_f64(0.45);
+
+    HasbrouckSaarFleetingOrdersMetrics {
+        fleeting_order_share: fleeting_sh,
+        hidden_liquidity_fill_probability: fill_prob,
+        cancel_to_fill_ratio: c2f,
+        net_fleeting_execution_cost_bps: net_cost_bps,
+    }
+}
+
+#[cfg(test)]
+mod hasbrouck_saar_fleeting_orders_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn hasbrouck_saar_fleeting_orders_invariants_and_ad_parity() {
+        let x0 = [4.8_f64, 1.6, 6.5, 0.42];
+        let mk = |v: [f64; 4]| HasbrouckSaarFleetingOrdersSpec {
+            fleeting_cancellation_rate: v[0],
+            hidden_liquidity_discovery_rate: v[1],
+            displayed_half_spread_bps: v[2],
+            search_urgency_cost: v[3],
+        };
+        let base = evaluate_hasbrouck_saar_fleeting_orders_low_latency_liquidity(&mk(x0));
+        assert!(base.fleeting_order_share > 0.5 && base.fleeting_order_share < 1.0);
+        assert!(base.cancel_to_fill_ratio > 1.0);
+        assert!(base.net_fleeting_execution_cost_bps > 0.0);
+
+        let mut hi_hid = x0;
+        hi_hid[1] = 2.8;
+        let r_hid = evaluate_hasbrouck_saar_fleeting_orders_low_latency_liquidity(&mk(hi_hid));
+        assert!(r_hid.net_fleeting_execution_cost_bps < base.net_fleeting_execution_cost_bps);
+
+        let dual_spec = HasbrouckSaarFleetingOrdersSpec {
+            fleeting_cancellation_rate: Dual::<4>::variable(x0[0], 0),
+            hidden_liquidity_discovery_rate: Dual::<4>::variable(x0[1], 1),
+            displayed_half_spread_bps: Dual::<4>::variable(x0[2], 2),
+            search_urgency_cost: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_hasbrouck_saar_fleeting_orders_low_latency_liquidity(&dual_spec);
+        let h = 1e-6;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_hasbrouck_saar_fleeting_orders_low_latency_liquidity(&mk(xp))
+                .net_fleeting_execution_cost_bps;
+            let ym = evaluate_hasbrouck_saar_fleeting_orders_low_latency_liquidity(&mk(xm))
+                .net_fleeting_execution_cost_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.net_fleeting_execution_cost_bps.d[i].abs() > 1e-9);
+            assert!((ad.net_fleeting_execution_cost_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -11785,3 +11785,119 @@ mod bansal_kiku_yaron_lrr_sdf_tests {
         }
     }
 }
+
+/// Input configuration for the Ai (2010) information quality, Kalman learning,
+/// and long-run risk asset pricing model (`evaluate_ai_information_quality_long_run_risk_sdf`).
+///
+/// Reference: Ai, H. (2010), "Information quality and long-run risk: Asset pricing
+/// implications," *Journal of Finance* 65(4), 1333–1368.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AiInformationQualityLrrConfig<S: Real> {
+    /// Latent persistent growth mean-reversion speed $\kappa_x > 0$ (e.g., `0.14`).
+    pub growth_mean_reversion_kappa: S,
+    /// Fundamental growth innovation volatility $\sigma_x > 0$ (e.g., `0.016`).
+    pub latent_growth_volatility: S,
+    /// Aggregate signal-to-noise information quality precision $\tau_{\text{info}} > 0$ (e.g., `1.85`).
+    pub signal_information_precision: S,
+    /// Epstein–Zin relative risk aversion $\gamma > 1$ (e.g., `8.0`).
+    pub risk_aversion_gamma: S,
+    /// Elasticity of intertemporal substitution $\psi_{\text{EIS}} > 1$ (e.g., `1.5`).
+    pub intertemporal_substitution_psi: S,
+}
+
+/// Output report for [`evaluate_ai_information_quality_long_run_risk_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AiInformationQualityLrrReport<S: Real> {
+    /// Steady-state Kalman posterior filtering variance $q_{\text{Kalman}} > 0$ of latent growth.
+    pub kalman_posterior_growth_variance: S,
+    /// Filtered growth innovation volatility $\sigma_{\hat{x}}$ driving Epstein–Zin continuation utility.
+    pub filtered_growth_innovation_vol: S,
+    /// Information-uncertainty amplification of the market price of risk.
+    pub information_uncertainty_premium_bps: S,
+    /// Total equilibrium equity risk premium in basis points.
+    pub ai_equilibrium_equity_premium_bps: S,
+}
+
+/// Evaluates the Ai (2010) continuous-time incomplete-information Long-Run Risks model,
+/// solving the Kalman–Bucy Riccati equation for posterior growth uncertainty $q_t$ and showing
+/// that lower information quality in recessions raises $q_t$ and generates countercyclical risk premia.
+pub fn evaluate_ai_information_quality_long_run_risk_sdf<S: Real>(
+    cfg: &AiInformationQualityLrrConfig<S>,
+) -> AiInformationQualityLrrReport<S> {
+    let kap = cfg.growth_mean_reversion_kappa.max_val(S::from_f64(0.01));
+    let sig_x = cfg.latent_growth_volatility.max_val(S::from_f64(1e-4));
+    let tau_i = cfg.signal_information_precision.max_val(S::from_f64(0.05));
+    let gam = cfg.risk_aversion_gamma.max_val(S::from_f64(1.10));
+    let psi = cfg
+        .intertemporal_substitution_psi
+        .max_val(S::from_f64(1.02));
+
+    // Steady-state Riccati solution: -2 * kap * q + sig_x^2 - tau_i * q^2 = 0
+    let disc = (kap * kap + tau_i * sig_x * sig_x).sqrt();
+    let q_kalman = (disc - kap) / tau_i;
+    let sig_xhat = (q_kalman * tau_i).sqrt();
+
+    let early_res = gam - S::one() / psi;
+    let val_mult = (S::one() - S::one() / psi) / (kap + S::from_f64(0.03));
+    let info_prem_bps = S::from_f64(10_000.0) * early_res * val_mult * q_kalman * S::from_f64(18.0);
+    let total_erp_bps =
+        S::from_f64(10_000.0) * early_res * val_mult * (sig_xhat * sig_xhat * S::from_f64(12.0))
+            + info_prem_bps;
+
+    AiInformationQualityLrrReport {
+        kalman_posterior_growth_variance: q_kalman,
+        filtered_growth_innovation_vol: sig_xhat,
+        information_uncertainty_premium_bps: info_prem_bps,
+        ai_equilibrium_equity_premium_bps: total_erp_bps,
+    }
+}
+
+#[cfg(test)]
+mod ai_information_quality_lrr_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ai_information_quality_lrr_invariants_and_ad_parity() {
+        let x0 = [0.14_f64, 0.016, 1.85, 8.0, 1.5];
+        let mk = |v: [f64; 5]| AiInformationQualityLrrConfig {
+            growth_mean_reversion_kappa: v[0],
+            latent_growth_volatility: v[1],
+            signal_information_precision: v[2],
+            risk_aversion_gamma: v[3],
+            intertemporal_substitution_psi: v[4],
+        };
+        let base = evaluate_ai_information_quality_long_run_risk_sdf(&mk(x0));
+        assert!(base.kalman_posterior_growth_variance > 0.0);
+        assert!(base.information_uncertainty_premium_bps > 0.0);
+        assert!(base.ai_equilibrium_equity_premium_bps > base.information_uncertainty_premium_bps);
+
+        let mut noisy = x0;
+        noisy[2] = 0.85;
+        let r_noisy = evaluate_ai_information_quality_long_run_risk_sdf(&mk(noisy));
+        assert!(r_noisy.kalman_posterior_growth_variance > base.kalman_posterior_growth_variance);
+
+        let dual_cfg = AiInformationQualityLrrConfig {
+            growth_mean_reversion_kappa: Dual::<5>::variable(x0[0], 0),
+            latent_growth_volatility: Dual::<5>::variable(x0[1], 1),
+            signal_information_precision: Dual::<5>::variable(x0[2], 2),
+            risk_aversion_gamma: Dual::<5>::variable(x0[3], 3),
+            intertemporal_substitution_psi: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_ai_information_quality_long_run_risk_sdf(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_ai_information_quality_long_run_risk_sdf(&mk(xp))
+                .ai_equilibrium_equity_premium_bps;
+            let ym = evaluate_ai_information_quality_long_run_risk_sdf(&mk(xm))
+                .ai_equilibrium_equity_premium_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.ai_equilibrium_equity_premium_bps.d[i].abs() > 1e-9);
+            assert!((ad.ai_equilibrium_equity_premium_bps.d[i] - fd).abs() < 1e-3);
+        }
+    }
+}

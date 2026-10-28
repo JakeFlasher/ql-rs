@@ -5618,3 +5618,119 @@ mod backus_foresi_wu_gram_charlier_tests {
         }
     }
 }
+
+/// Input specification for the Romano & Touzi (1997) orthogonal conditioning
+/// formula for correlated stochastic volatility option pricing (`evaluate_romano_touzi_correlated_stochastic_vol_smile`).
+///
+/// Reference: Romano, M., & Touzi, N. (1997), "Contingent claims and market completeness in
+/// a stochastic volatility model," *Mathematical Finance* 7(4), 399–412.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RomanoTouziCorrelatedStochVolSpec<S: Real> {
+    /// Integrated average variance $\bar{V}_T = \frac{1}{T}\int_0^T \sigma_t^2 dt > 0$ (e.g., `0.044`).
+    pub integrated_average_variance: S,
+    /// Volatility of integrated volatility $\xi_V > 0$ (e.g., `0.36`).
+    pub vol_of_vol_xi: S,
+    /// Spot-volatility instantaneous correlation $\rho \in (-0.95, 0.95)$ (e.g., `-0.68`).
+    pub spot_vol_correlation_rho: S,
+    /// Option log-moneyness $k = \ln(K / F_T)$ (e.g., `-0.14`).
+    pub log_moneyness_k: S,
+    /// Option maturity $T > 0$ in years (e.g., `1.0`).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_romano_touzi_correlated_stochastic_vol_smile`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RomanoTouziCorrelatedStochVolMetrics<S: Real> {
+    /// Orthogonalized conditional Black–Scholes variance $(1 - \rho^2) \bar{V}_T$.
+    pub orthogonal_conditional_variance: S,
+    /// Correlated Brownian-bridge spot drift shift $\rho \xi_V \sqrt{T}$ inducing skew.
+    pub romano_touzi_skew_shift: S,
+    /// Symmetric Hull–White vol-of-vol smile curvature contribution.
+    pub orthogonal_volga_curvature: S,
+    /// Romano–Touzi implied volatility $\sigma_{\text{RT}}(k, T)$ (annualized decimal).
+    pub romano_touzi_implied_volatility: S,
+}
+
+/// Evaluates the Romano & Touzi (1997) representation theorem for correlated stochastic
+/// volatility models, conditioning on the volatility path $W^{(2)}$ so the spot price follows
+/// a Black–Scholes lognormal distribution with shifted forward $\exp(\rho \int \sigma_t dW_t^{(2)} - \frac{1}{2}\rho^2 \int \sigma_t^2 dt)$
+/// and orthogonalized variance $(1 - \rho^2) \int_0^T \sigma_t^2 dt$.
+pub fn evaluate_romano_touzi_correlated_stochastic_vol_smile<S: Real>(
+    spec: &RomanoTouziCorrelatedStochVolSpec<S>,
+) -> RomanoTouziCorrelatedStochVolMetrics<S> {
+    let v_bar = spec.integrated_average_variance.max_val(S::from_f64(1e-4));
+    let xi = spec.vol_of_vol_xi.max_val(S::from_f64(1e-3));
+    let rho = spec
+        .spot_vol_correlation_rho
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+    let k = spec.log_moneyness_k;
+    let t = spec.maturity_years.max_val(S::from_f64(0.02));
+
+    let sig0 = v_bar.sqrt();
+    let orth_var = (S::one() - rho * rho) * v_bar;
+    let skew_shift = S::from_f64(0.25) * rho * xi * k / (sig0 * t.sqrt());
+    let volga_curv = S::from_f64(1.0 / 24.0)
+        * (S::one() - S::from_f64(0.75) * rho * rho)
+        * xi
+        * xi
+        * (k * k / (v_bar * t) + S::from_f64(0.25) * v_bar * t);
+    let imp_vol = sig0 * (S::one() + skew_shift + volga_curv);
+
+    RomanoTouziCorrelatedStochVolMetrics {
+        orthogonal_conditional_variance: orth_var,
+        romano_touzi_skew_shift: skew_shift,
+        orthogonal_volga_curvature: volga_curv,
+        romano_touzi_implied_volatility: imp_vol,
+    }
+}
+
+#[cfg(test)]
+mod romano_touzi_correlated_stoch_vol_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn romano_touzi_correlated_stoch_vol_invariants_and_ad_parity() {
+        let x0 = [0.044_f64, 0.36, -0.68, -0.14, 1.0];
+        let mk = |v: [f64; 5]| RomanoTouziCorrelatedStochVolSpec {
+            integrated_average_variance: v[0],
+            vol_of_vol_xi: v[1],
+            spot_vol_correlation_rho: v[2],
+            log_moneyness_k: v[3],
+            maturity_years: v[4],
+        };
+        let base = evaluate_romano_touzi_correlated_stochastic_vol_smile(&mk(x0));
+        assert!(base.orthogonal_conditional_variance < x0[0]);
+        assert!(base.romano_touzi_skew_shift > 0.0);
+        assert!(base.romano_touzi_implied_volatility > x0[0].sqrt());
+
+        let mut pos_k = x0;
+        pos_k[3] = 0.14;
+        let r_pos = evaluate_romano_touzi_correlated_stochastic_vol_smile(&mk(pos_k));
+        assert!(base.romano_touzi_implied_volatility > r_pos.romano_touzi_implied_volatility);
+
+        let dual_spec = RomanoTouziCorrelatedStochVolSpec {
+            integrated_average_variance: Dual::<5>::variable(x0[0], 0),
+            vol_of_vol_xi: Dual::<5>::variable(x0[1], 1),
+            spot_vol_correlation_rho: Dual::<5>::variable(x0[2], 2),
+            log_moneyness_k: Dual::<5>::variable(x0[3], 3),
+            maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_romano_touzi_correlated_stochastic_vol_smile(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_romano_touzi_correlated_stochastic_vol_smile(&mk(xp))
+                .romano_touzi_implied_volatility;
+            let ym = evaluate_romano_touzi_correlated_stochastic_vol_smile(&mk(xm))
+                .romano_touzi_implied_volatility;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.romano_touzi_implied_volatility.d[i].abs() > 1e-9);
+            assert!((ad.romano_touzi_implied_volatility.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

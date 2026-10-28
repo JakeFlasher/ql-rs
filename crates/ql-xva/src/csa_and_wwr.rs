@@ -12067,3 +12067,120 @@ mod ruiz_xva_desk_wrong_way_tests {
         }
     }
 }
+
+/// Input specification for the Canabarro & Duffie (2003) loan-equivalent Expected Positive
+/// Exposure (EPE) and alpha-factor counterparty credit risk valuation model (`evaluate_canabarro_duffie_epe_alpha_loan_equivalent_cva`).
+///
+/// Reference: Canabarro, E., & Duffie, D. (2003), "Measuring and marking counterparty risk,"
+/// in *Asset/Liability Management of Financial Institutions*, Euromoney Books, Ch. 9.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CanabarroDuffieLoanEquivalentSpec<S: Real> {
+    /// Current mark-to-market netting-set replacement value $V_0 > 0$ ($ millions, e.g., `12.0`).
+    pub current_replacement_value: S,
+    /// Netting-set potential future exposure diffusion volatility $\sigma_{\text{PFE}} > 0$ ($ millions, e.g., `16.5`).
+    pub exposure_diffusion_volatility: S,
+    /// Portfolio granularity and market-credit correlation parameter $\rho_{\text{port}} \in (0.05, 0.85)$ (e.g., `0.32`).
+    pub portfolio_granularity_correlation: S,
+    /// Counterparty annualized credit spread $s_{\text{CDS}} > 0$ (decimal, e.g., `0.0185`).
+    pub counterparty_credit_spread: S,
+    /// Effective netting-set maturity $T > 0$ in years (e.g., `5.0`).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_canabarro_duffie_epe_alpha_loan_equivalent_cva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CanabarroDuffieLoanEquivalentMetrics<S: Real> {
+    /// Time-averaged Expected Positive Exposure $\text{EPE} = \frac{1}{T}\int_0^T \mathbb{E}[V_t^+] dt$ ($ millions).
+    pub time_averaged_epe: S,
+    /// Endogenous Canabarro–Duffie loan-equivalent alpha multiplier $\alpha_{\text{CD}} = \text{LEQ} / \text{EPE} > 1$.
+    pub canabarro_duffie_alpha_factor: S,
+    /// Economic loan-equivalent exposure $\text{LEQ} = \alpha_{\text{CD}} \cdot \text{EPE}$ ($ millions).
+    pub loan_equivalent_exposure: S,
+    /// Unilateral counterparty CVA charge ($ millions).
+    pub canabarro_duffie_cva_charge: S,
+}
+
+/// Evaluates the Canabarro & Duffie (2003) loan-equivalent counterparty credit exposure and CVA
+/// framework, deriving the analytical EPE profile of a netting set and the granularity/correlation
+/// multiplier $\alpha_{\text{CD}} \in [1.1, 1.6]$ that motivated the Basel II internal-models alpha factor.
+pub fn evaluate_canabarro_duffie_epe_alpha_loan_equivalent_cva<S: Real>(
+    spec: &CanabarroDuffieLoanEquivalentSpec<S>,
+) -> CanabarroDuffieLoanEquivalentMetrics<S> {
+    let v0 = spec.current_replacement_value.max_val(S::from_f64(0.10));
+    let sig_v = spec
+        .exposure_diffusion_volatility
+        .max_val(S::from_f64(0.10));
+    let rho_p = spec
+        .portfolio_granularity_correlation
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.95));
+    let s_cds = spec.counterparty_credit_spread.max_val(S::from_f64(1e-4));
+    let t = spec.maturity_years.max_val(S::from_f64(0.25));
+
+    let std_avg = sig_v * (t / S::from_f64(3.0)).sqrt();
+    let d0 = v0 / std_avg;
+    let epe = v0 * d0.norm_cdf() + std_avg * d0.norm_pdf();
+
+    let dispersion_ratio = std_avg / epe.max_val(S::from_f64(0.10));
+    let alpha_cd = S::one()
+        + S::from_f64(0.65) * rho_p * dispersion_ratio * (S::one() + S::from_f64(2.5) * s_cds);
+    let leq = alpha_cd * epe;
+    let cva = leq * (S::one() - (-s_cds * t).exp());
+
+    CanabarroDuffieLoanEquivalentMetrics {
+        time_averaged_epe: epe,
+        canabarro_duffie_alpha_factor: alpha_cd,
+        loan_equivalent_exposure: leq,
+        canabarro_duffie_cva_charge: cva,
+    }
+}
+
+#[cfg(test)]
+mod canabarro_duffie_loan_equivalent_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn canabarro_duffie_loan_equivalent_invariants_and_ad_parity() {
+        let x0 = [12.0_f64, 16.5, 0.32, 0.0185, 5.0];
+        let mk = |v: [f64; 5]| CanabarroDuffieLoanEquivalentSpec {
+            current_replacement_value: v[0],
+            exposure_diffusion_volatility: v[1],
+            portfolio_granularity_correlation: v[2],
+            counterparty_credit_spread: v[3],
+            maturity_years: v[4],
+        };
+        let base = evaluate_canabarro_duffie_epe_alpha_loan_equivalent_cva(&mk(x0));
+        assert!(base.time_averaged_epe > x0[0]);
+        assert!(base.canabarro_duffie_alpha_factor > 1.05);
+        assert!(base.canabarro_duffie_cva_charge > 0.0);
+
+        let mut hi_vol = x0;
+        hi_vol[1] = 24.0;
+        let r_vol = evaluate_canabarro_duffie_epe_alpha_loan_equivalent_cva(&mk(hi_vol));
+        assert!(r_vol.loan_equivalent_exposure > base.loan_equivalent_exposure);
+
+        let dual_spec = CanabarroDuffieLoanEquivalentSpec {
+            current_replacement_value: Dual::<5>::variable(x0[0], 0),
+            exposure_diffusion_volatility: Dual::<5>::variable(x0[1], 1),
+            portfolio_granularity_correlation: Dual::<5>::variable(x0[2], 2),
+            counterparty_credit_spread: Dual::<5>::variable(x0[3], 3),
+            maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_canabarro_duffie_epe_alpha_loan_equivalent_cva(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_canabarro_duffie_epe_alpha_loan_equivalent_cva(&mk(xp))
+                .canabarro_duffie_cva_charge;
+            let ym = evaluate_canabarro_duffie_epe_alpha_loan_equivalent_cva(&mk(xm))
+                .canabarro_duffie_cva_charge;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.canabarro_duffie_cva_charge.d[i].abs() > 1e-9);
+            assert!((ad.canabarro_duffie_cva_charge.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

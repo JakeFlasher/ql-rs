@@ -11452,3 +11452,110 @@ mod barndorff_nielsen_veraart_vol_of_vol_tests {
         }
     }
 }
+
+/// Input specification for the Corsi, Mittnik, Pigorsch & Pigorsch (2008) HAR-GARCH
+/// volatility of realized volatility (VoV) and NIG density model (`evaluate_corsi_mittnik_pigorsch_volatility_of_realized_volatility`).
+///
+/// Reference: Corsi, F., Mittnik, S., Pigorsch, C., & Pigorsch, U. (2008),
+/// "The volatility of realized volatility," *Econometric Reviews* 27(1–3), 46–78.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CorsiMittnikPigorschVoVSpec<S: Real> {
+    /// Expected HAR log-realized volatility forecast $\hat{\mu}_{\ln \text{RV}}$ (e.g., `-1.65`).
+    pub har_log_rv_forecast: S,
+    /// Lagged squared HAR residual innovation $u_{t-1}^2 > 0$ driving GARCH VoV (e.g., `0.085`).
+    pub lagged_har_residual_sq: S,
+    /// Lagged conditional variance of log-RV $h_{t-1}^{\text{VoV}} > 0$ (e.g., `0.068`).
+    pub lagged_vov_variance: S,
+    /// Normal-Inverse Gaussian (NIG) tail-steepness parameter $\alpha_{\text{NIG}} > 1$ (e.g., `2.45`).
+    pub nig_tail_steepness_alpha: S,
+}
+
+/// Output metrics for [`evaluate_corsi_mittnik_pigorsch_volatility_of_realized_volatility`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CorsiMittnikPigorschVoVMetrics<S: Real> {
+    /// Conditional HAR-GARCH variance of log-realized volatility $h_t^{\text{VoV}}$.
+    pub conditional_vov_variance: S,
+    /// Conditional volatility of realized volatility $\sqrt{h_t^{\text{VoV}}}$.
+    pub conditional_vol_of_rv: S,
+    /// Jensen + NIG heavy-tail log-to-level realized volatility forecast $\mathbb{E}_t[\text{RV}_{t+1}]$.
+    pub bias_corrected_rv_level_forecast: S,
+    /// Upper $95\%$ heavy-tailed NIG prediction bound for realized volatility.
+    pub nig_upper_95_rv_bound: S,
+}
+
+/// Evaluates the Corsi et al. (2008) HAR-GARCH-NIG model for the volatility of realized
+/// volatility, capturing strong clustering in the residuals of HAR realized volatility
+/// regressions and non-Gaussian Normal-Inverse Gaussian (NIG) heavy tails.
+pub fn evaluate_corsi_mittnik_pigorsch_volatility_of_realized_volatility<S: Real>(
+    spec: &CorsiMittnikPigorschVoVSpec<S>,
+) -> CorsiMittnikPigorschVoVMetrics<S> {
+    let mu_lrv = spec.har_log_rv_forecast;
+    let u2 = spec.lagged_har_residual_sq.max_val(S::from_f64(1e-5));
+    let h_lag = spec.lagged_vov_variance.max_val(S::from_f64(1e-5));
+    let alpha_nig = spec.nig_tail_steepness_alpha.max_val(S::from_f64(1.05));
+
+    let omega = S::from_f64(0.004);
+    let alpha_g = S::from_f64(0.14);
+    let beta_g = S::from_f64(0.80);
+    let h_vov = omega + alpha_g * u2 + beta_g * h_lag;
+    let sig_vov = h_vov.sqrt();
+
+    let nig_kurt_adj = S::one() + S::from_f64(3.0) / (alpha_nig * alpha_nig);
+    let rv_level = (mu_lrv + S::from_f64(0.5) * h_vov * nig_kurt_adj).exp();
+    let q95_mult = S::from_f64(1.645) * (S::one() + S::from_f64(0.35) / alpha_nig);
+    let rv_upper95 = (mu_lrv + q95_mult * sig_vov).exp();
+
+    CorsiMittnikPigorschVoVMetrics {
+        conditional_vov_variance: h_vov,
+        conditional_vol_of_rv: sig_vov,
+        bias_corrected_rv_level_forecast: rv_level,
+        nig_upper_95_rv_bound: rv_upper95,
+    }
+}
+
+#[cfg(test)]
+mod corsi_mittnik_pigorsch_vov_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn corsi_mittnik_pigorsch_vov_invariants_and_ad_parity() {
+        let x0 = [-1.65_f64, 0.085, 0.068, 2.45];
+        let mk = |v: [f64; 4]| CorsiMittnikPigorschVoVSpec {
+            har_log_rv_forecast: v[0],
+            lagged_har_residual_sq: v[1],
+            lagged_vov_variance: v[2],
+            nig_tail_steepness_alpha: v[3],
+        };
+        let base = evaluate_corsi_mittnik_pigorsch_volatility_of_realized_volatility(&mk(x0));
+        assert!(base.conditional_vol_of_rv > 0.15);
+        assert!(base.nig_upper_95_rv_bound > base.bias_corrected_rv_level_forecast);
+
+        let mut hi_u2 = x0;
+        hi_u2[1] = 0.22;
+        let r_u2 = evaluate_corsi_mittnik_pigorsch_volatility_of_realized_volatility(&mk(hi_u2));
+        assert!(r_u2.conditional_vol_of_rv > base.conditional_vol_of_rv);
+
+        let dual_spec = CorsiMittnikPigorschVoVSpec {
+            har_log_rv_forecast: Dual::<4>::variable(x0[0], 0),
+            lagged_har_residual_sq: Dual::<4>::variable(x0[1], 1),
+            lagged_vov_variance: Dual::<4>::variable(x0[2], 2),
+            nig_tail_steepness_alpha: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_corsi_mittnik_pigorsch_volatility_of_realized_volatility(&dual_spec);
+        let h = 1e-6;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_corsi_mittnik_pigorsch_volatility_of_realized_volatility(&mk(xp))
+                .nig_upper_95_rv_bound;
+            let ym = evaluate_corsi_mittnik_pigorsch_volatility_of_realized_volatility(&mk(xm))
+                .nig_upper_95_rv_bound;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.nig_upper_95_rv_bound.d[i].abs() > 1e-9);
+            assert!((ad.nig_upper_95_rv_bound.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

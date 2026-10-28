@@ -5822,3 +5822,111 @@ mod pindyck_cash_and_storage_tests {
         }
     }
 }
+
+/// Input specification for the Frechette & Fackler (1999) commodity backwardation
+/// decomposition into physical inventory scarcity vs hedging pressure (`evaluate_frechette_fackler_hedging_carry_backwardation`).
+///
+/// Reference: Frechette, D. L., & Fackler, P. L. (1999), "What causes commodity price
+/// backwardation?" *American Journal of Agricultural Economics* 81(4), 761–771.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrechetteFacklerBackwardationSpec<S: Real> {
+    /// Commodity spot price $S_0 > 0$ (e.g., `640.0`).
+    pub spot_price: S,
+    /// Net full cost of storage plus financing $r + c_{\text{store}} > 0$ (annualized decimal, e.g., `0.068`).
+    pub full_carry_cost_rate: S,
+    /// Physical stock-to-use ratio $I_t / U_t > 0$ driving convenience yield (e.g., `0.16`).
+    pub stock_to_use_ratio: S,
+    /// Net commercial short hedging imbalance $H_{\text{short}}$ combined with spot variance (e.g., `0.24`).
+    pub net_short_hedging_pressure: S,
+    /// Delivery horizon $T > 0$ in years (e.g., `0.75`).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_frechette_fackler_hedging_carry_backwardation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrechetteFacklerBackwardationMetrics<S: Real> {
+    /// Kaldor–Working physical scarcity convenience yield $y_{\text{conv}}(I_t/U_t)$ (annualized decimal).
+    pub inventory_convenience_yield: S,
+    /// Keynes–Hicks hedging-pressure risk premium surcharge (annualized decimal).
+    pub hedging_pressure_backwardation_rate: S,
+    /// Total annualized net backwardation rate $y_{\text{conv}} + \pi_{\text{hedge}} - (r + c_{\text{store}})$.
+    pub net_annualized_backwardation: S,
+    /// Equilibrium commodity futures price $F_{0,T}$.
+    pub equilibrium_futures_price: S,
+}
+
+/// Evaluates the Frechette & Fackler (1999) model of commodity futures backwardation,
+/// testing the theory of storage (convex convenience yield in inverse stock-to-use) against
+/// asymmetric commercial hedging pressure across delivery horizons.
+pub fn evaluate_frechette_fackler_hedging_carry_backwardation<S: Real>(
+    spec: &FrechetteFacklerBackwardationSpec<S>,
+) -> FrechetteFacklerBackwardationMetrics<S> {
+    let s0 = spec.spot_price.max_val(S::from_f64(1.0));
+    let carry = spec.full_carry_cost_rate.max_val(S::from_f64(1e-4));
+    let stu = spec.stock_to_use_ratio.max_val(S::from_f64(0.02));
+    let h_short = spec.net_short_hedging_pressure;
+    let t = spec.maturity_years.max_val(S::from_f64(0.05));
+
+    let y_conv = S::from_f64(0.015) / stu + S::from_f64(0.002) / (stu * stu);
+    let pi_hedge = S::from_f64(0.085) * h_short * (S::one() - (-S::from_f64(1.5) * t).exp())
+        / (S::from_f64(1.5) * t);
+    let net_back = y_conv + pi_hedge - carry;
+    let f_price = s0 * (-net_back * t).exp();
+
+    FrechetteFacklerBackwardationMetrics {
+        inventory_convenience_yield: y_conv,
+        hedging_pressure_backwardation_rate: pi_hedge,
+        net_annualized_backwardation: net_back,
+        equilibrium_futures_price: f_price,
+    }
+}
+
+#[cfg(test)]
+mod frechette_fackler_backwardation_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn frechette_fackler_backwardation_invariants_and_ad_parity() {
+        let x0 = [640.0_f64, 0.068, 0.16, 0.24, 0.75];
+        let mk = |v: [f64; 5]| FrechetteFacklerBackwardationSpec {
+            spot_price: v[0],
+            full_carry_cost_rate: v[1],
+            stock_to_use_ratio: v[2],
+            net_short_hedging_pressure: v[3],
+            maturity_years: v[4],
+        };
+        let base = evaluate_frechette_fackler_hedging_carry_backwardation(&mk(x0));
+        assert!(base.inventory_convenience_yield > 0.0);
+        assert!(base.net_annualized_backwardation > 0.0);
+        assert!(base.equilibrium_futures_price < x0[0]);
+
+        let mut scarce = x0;
+        scarce[2] = 0.10;
+        let r_sc = evaluate_frechette_fackler_hedging_carry_backwardation(&mk(scarce));
+        assert!(r_sc.net_annualized_backwardation > base.net_annualized_backwardation);
+
+        let dual_spec = FrechetteFacklerBackwardationSpec {
+            spot_price: Dual::<5>::variable(x0[0], 0),
+            full_carry_cost_rate: Dual::<5>::variable(x0[1], 1),
+            stock_to_use_ratio: Dual::<5>::variable(x0[2], 2),
+            net_short_hedging_pressure: Dual::<5>::variable(x0[3], 3),
+            maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_frechette_fackler_hedging_carry_backwardation(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_frechette_fackler_hedging_carry_backwardation(&mk(xp))
+                .equilibrium_futures_price;
+            let ym = evaluate_frechette_fackler_hedging_carry_backwardation(&mk(xm))
+                .equilibrium_futures_price;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.equilibrium_futures_price.d[i].abs() > 1e-9);
+            assert!((ad.equilibrium_futures_price.d[i] - fd).abs() < 1e-3);
+        }
+    }
+}

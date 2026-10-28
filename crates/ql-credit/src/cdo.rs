@@ -7712,3 +7712,141 @@ mod longstaff_rajan_three_factor_cdo_tests {
         }
     }
 }
+
+/// Input specification for the Krekel (2008) distressed synthetic CDO pricing model
+/// with factor-correlated stochastic recovery rates (`evaluate_krekel_distressed_stochastic_recovery_cdo_tranche`).
+///
+/// Reference: Krekel, M. (2008), "Pricing distressed CDOs with base correlation and
+/// stochastic recovery," *Risk*, July 2008, 92–96.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KrekelStochasticRecoveryCdoSpec<S: Real> {
+    /// Portfolio average risk-neutral default probability $p_d \in (0.01, 0.60)$ over horizon $T$ (e.g., `0.12`).
+    pub portfolio_default_probability: S,
+    /// Expected baseline recovery rate $\bar{R}_0 \in (0.10, 0.70)$ (e.g., `0.40`).
+    pub baseline_mean_recovery: S,
+    /// Systemic factor correlation $\rho_M \in (0.05, 0.90)$ driving default clustering (e.g., `0.38`).
+    pub asset_default_correlation: S,
+    /// Recovery-to-systemic-factor markdown sensitivity $\eta_R > 0$ (recovery drops in high-default states, e.g., `0.45`).
+    pub stochastic_recovery_markdown_beta: S,
+    /// Senior tranche attachment point $K_A \in (0.05, 0.40)$ (e.g., `0.15`).
+    pub senior_tranche_attachment: S,
+    /// Senior tranche detachment point $K_D > K_A$ (e.g., `0.30`).
+    pub senior_tranche_detachment: S,
+}
+
+/// Output metrics for [`evaluate_krekel_distressed_stochastic_recovery_cdo_tranche`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KrekelStochasticRecoveryCdoMetrics<S: Real> {
+    /// Tail-stressed conditional recovery rate $R_{\text{stress}} < \bar{R}_0$ in senior tranche states.
+    pub tail_stressed_recovery_rate: S,
+    /// Effective loss-given-default amplification $\text{LGD}_{\text{stress}} / (1 - \bar{R}_0) > 1$.
+    pub stochastic_lgd_amplification: S,
+    /// Expected senior tranche loss fraction under stochastic recovery.
+    pub senior_tranche_expected_loss: S,
+    /// Distressed senior CDO tranche spread in basis points.
+    pub krekel_senior_tranche_spread_bps: S,
+}
+
+/// Evaluates the Krekel (2008) stochastic-recovery CDO model, resolving the base-correlation
+/// breakdown for distressed senior and super-senior tranches where fixed $40\%$ recovery bounds
+/// maximum portfolio loss at $60\%$ whereas negative factor-recovery correlation pushes tail LGD toward $85\%$.
+pub fn evaluate_krekel_distressed_stochastic_recovery_cdo_tranche<S: Real>(
+    spec: &KrekelStochasticRecoveryCdoSpec<S>,
+) -> KrekelStochasticRecoveryCdoMetrics<S> {
+    let pd = spec
+        .portfolio_default_probability
+        .max_val(S::from_f64(1e-3))
+        .min_val(S::from_f64(0.80));
+    let r0 = spec
+        .baseline_mean_recovery
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.80));
+    let rho = spec
+        .asset_default_correlation
+        .max_val(S::from_f64(0.02))
+        .min_val(S::from_f64(0.95));
+    let eta_r = spec
+        .stochastic_recovery_markdown_beta
+        .max_val(S::from_f64(0.0));
+    let ka = spec.senior_tranche_attachment.max_val(S::from_f64(0.01));
+    let kd = spec
+        .senior_tranche_detachment
+        .max_val(ka + S::from_f64(0.02));
+
+    let r_stress = r0 * (-eta_r * rho * (S::one() + pd)).exp();
+    let lgd0 = S::one() - r0;
+    let lgd_stress = S::one() - r_stress;
+    let lgd_amp = lgd_stress / lgd0;
+
+    let mean_l = pd * lgd_stress;
+    let std_l = (pd * (S::one() - pd) * rho).sqrt() * lgd_stress;
+    let width = kd - ka;
+
+    let call_l = |k: S| -> S {
+        let z = (mean_l - k) / std_l.max_val(S::from_f64(1e-4));
+        (mean_l - k) * z.norm_cdf() + std_l * z.norm_pdf()
+    };
+    let tr_loss = ((call_l(ka) - call_l(kd)) / width)
+        .max_val(S::from_f64(1e-5))
+        .min_val(S::from_f64(0.99));
+    let spread_bps = S::from_f64(2_000.0) * tr_loss / (S::one() - S::from_f64(0.5) * tr_loss);
+
+    KrekelStochasticRecoveryCdoMetrics {
+        tail_stressed_recovery_rate: r_stress,
+        stochastic_lgd_amplification: lgd_amp,
+        senior_tranche_expected_loss: tr_loss,
+        krekel_senior_tranche_spread_bps: spread_bps,
+    }
+}
+
+#[cfg(test)]
+mod krekel_stochastic_recovery_cdo_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn krekel_stochastic_recovery_cdo_invariants_and_ad_parity() {
+        let x0 = [0.12_f64, 0.40, 0.38, 0.45, 0.15, 0.30];
+        let mk = |v: [f64; 6]| KrekelStochasticRecoveryCdoSpec {
+            portfolio_default_probability: v[0],
+            baseline_mean_recovery: v[1],
+            asset_default_correlation: v[2],
+            stochastic_recovery_markdown_beta: v[3],
+            senior_tranche_attachment: v[4],
+            senior_tranche_detachment: v[5],
+        };
+        let base = evaluate_krekel_distressed_stochastic_recovery_cdo_tranche(&mk(x0));
+        assert!(base.tail_stressed_recovery_rate < x0[1]);
+        assert!(base.stochastic_lgd_amplification > 1.0);
+        assert!(base.krekel_senior_tranche_spread_bps > 0.0);
+
+        let mut fixed_rec = x0;
+        fixed_rec[3] = 0.0;
+        let r_fix = evaluate_krekel_distressed_stochastic_recovery_cdo_tranche(&mk(fixed_rec));
+        assert!(base.krekel_senior_tranche_spread_bps > r_fix.krekel_senior_tranche_spread_bps);
+
+        let dual_spec = KrekelStochasticRecoveryCdoSpec {
+            portfolio_default_probability: Dual::<6>::variable(x0[0], 0),
+            baseline_mean_recovery: Dual::<6>::variable(x0[1], 1),
+            asset_default_correlation: Dual::<6>::variable(x0[2], 2),
+            stochastic_recovery_markdown_beta: Dual::<6>::variable(x0[3], 3),
+            senior_tranche_attachment: Dual::<6>::variable(x0[4], 4),
+            senior_tranche_detachment: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_krekel_distressed_stochastic_recovery_cdo_tranche(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_krekel_distressed_stochastic_recovery_cdo_tranche(&mk(xp))
+                .krekel_senior_tranche_spread_bps;
+            let ym = evaluate_krekel_distressed_stochastic_recovery_cdo_tranche(&mk(xm))
+                .krekel_senior_tranche_spread_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.krekel_senior_tranche_spread_bps.d[i].abs() > 1e-9);
+            assert!((ad.krekel_senior_tranche_spread_bps.d[i] - fd).abs() < 1e-3);
+        }
+    }
+}
