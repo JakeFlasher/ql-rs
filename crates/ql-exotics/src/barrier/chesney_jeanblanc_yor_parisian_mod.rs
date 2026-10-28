@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Chesney, Jeanblanc-Picqué & Yor (1997, *Advances in

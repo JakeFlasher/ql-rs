@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Input specification for the Hui (1996, *Applied Financial Economics* 6(4)) /

@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Beaglehole, Dybvig & Zhou (1997, *Financial Analysts

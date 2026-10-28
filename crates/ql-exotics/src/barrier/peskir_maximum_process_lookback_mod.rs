@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Peskir (2005, *Annals of Probability* 33(2),

@@ -1,4 +1,3 @@
-
 use ql_ad::Real;
 
 /// Specification for the Fusai, Abrahams & Sgarra (2006, *Finance and
