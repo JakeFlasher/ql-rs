@@ -12937,3 +12937,114 @@ mod curci_corsi_discrete_sine_rv_tests {
         }
     }
 }
+
+/// Input specification for the Mykland & Zhang (2006) pathwise ANOVA for diffusions and Itô
+/// processes discretization error model (`evaluate_mykland_zhang_anova_diffusion_discretization_volatility`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MyklandZhangAnovaDiffusionVolSpec<S: Real> {
+    /// Raw discrete regression residual sum of squares ($\text{RSS}_{\Delta t} > 0$).
+    pub raw_discrete_residual_ss: S,
+    /// Integrated quarticity of the state covariate ($\int_0^T \sigma_X^4 dt > 0$).
+    pub covariate_integrated_quarticity: S,
+    /// Squared slope curvature ($\int_0^T (\beta'(X_t))^2 \sigma_X^4 dt > 0$).
+    pub slope_curvature_variation: S,
+    /// Number of high-frequency observations ($n > 10$).
+    pub sample_size_n: S,
+    /// Horizon length in trading days ($T > 0$).
+    pub horizon_days: S,
+}
+
+/// Output metrics for [`evaluate_mykland_zhang_anova_diffusion_discretization_volatility`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MyklandZhangAnovaDiffusionVolMetrics<S: Real> {
+    /// Asymptotic discretization bias from time-varying regression slope ($\Delta_{\text{ANOVA}}$).
+    pub discretization_curvature_bias: S,
+    /// Bias-corrected continuous-time ANOVA residual quadratic variation.
+    pub bias_corrected_residual_qv: S,
+    /// Asymptotic standard error of the ANOVA residual variation estimator.
+    pub anova_estimator_std_error: S,
+    /// Fraction of raw residual variation explained by continuous-time curvature bias.
+    pub curvature_bias_share: S,
+}
+
+/// Evaluates the Mykland & Zhang (2006) ANOVA for diffusions and Itô processes with second-order
+/// discretization curvature correction (*Annals of Statistics* 34(4), 1931-1963).
+pub fn evaluate_mykland_zhang_anova_diffusion_discretization_volatility<S: Real>(
+    spec: &MyklandZhangAnovaDiffusionVolSpec<S>,
+) -> MyklandZhangAnovaDiffusionVolMetrics<S> {
+    let rss = spec.raw_discrete_residual_ss.max_val(S::from_f64(1e-6));
+    let iq_x = spec
+        .covariate_integrated_quarticity
+        .max_val(S::from_f64(1e-6));
+    let curv = spec.slope_curvature_variation.max_val(S::from_f64(1e-6));
+    let n = spec.sample_size_n.max_val(S::from_f64(10.0));
+    let t_days = spec.horizon_days.max_val(S::from_f64(0.1));
+
+    let dt = t_days / n;
+    // Mykland & Zhang (2006, Theorem 2) discretization bias in discrete ANOVA residuals:
+    let discretization_curvature_bias = S::from_f64(0.5) * dt * (curv + S::from_f64(0.25) * iq_x);
+    let bias_corrected_residual_qv =
+        (rss - discretization_curvature_bias).max_val(S::from_f64(1e-7));
+    let anova_estimator_std_error =
+        (S::from_f64(2.0) * dt * bias_corrected_residual_qv * bias_corrected_residual_qv
+            + S::from_f64(0.5) * dt * dt * iq_x * curv)
+            .sqrt();
+    let curvature_bias_share = discretization_curvature_bias / rss;
+
+    MyklandZhangAnovaDiffusionVolMetrics {
+        discretization_curvature_bias,
+        bias_corrected_residual_qv,
+        anova_estimator_std_error,
+        curvature_bias_share,
+    }
+}
+
+#[cfg(test)]
+mod mykland_zhang_anova_diffusion_vol_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn mykland_zhang_anova_diffusion_vol_invariants_and_ad_parity() {
+        let x0 = [0.024, 0.006, 0.18, 390.0, 5.0];
+        let mk = |x: [f64; 5]| MyklandZhangAnovaDiffusionVolSpec {
+            raw_discrete_residual_ss: x[0],
+            covariate_integrated_quarticity: x[1],
+            slope_curvature_variation: x[2],
+            sample_size_n: x[3],
+            horizon_days: x[4],
+        };
+        let base = evaluate_mykland_zhang_anova_diffusion_discretization_volatility(&mk(x0));
+        assert!(base.discretization_curvature_bias > 0.0);
+        assert!(base.bias_corrected_residual_qv < x0[0]);
+
+        let mut finer_n = x0;
+        finer_n[3] = 780.0;
+        let r_finer =
+            evaluate_mykland_zhang_anova_diffusion_discretization_volatility(&mk(finer_n));
+        assert!(r_finer.discretization_curvature_bias < base.discretization_curvature_bias);
+
+        let dual_spec = MyklandZhangAnovaDiffusionVolSpec {
+            raw_discrete_residual_ss: Dual::<5>::variable(x0[0], 0),
+            covariate_integrated_quarticity: Dual::<5>::variable(x0[1], 1),
+            slope_curvature_variation: Dual::<5>::variable(x0[2], 2),
+            sample_size_n: Dual::<5>::variable(x0[3], 3),
+            horizon_days: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_mykland_zhang_anova_diffusion_discretization_volatility(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_mykland_zhang_anova_diffusion_discretization_volatility(&mk(xp))
+                .bias_corrected_residual_qv;
+            let ym = evaluate_mykland_zhang_anova_diffusion_discretization_volatility(&mk(xm))
+                .bias_corrected_residual_qv;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.bias_corrected_residual_qv.d[i].abs() > 1e-9);
+            assert!((ad.bias_corrected_residual_qv.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

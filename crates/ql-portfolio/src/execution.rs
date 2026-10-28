@@ -11329,3 +11329,122 @@ mod holthausen_leftwich_mayers_block_speed_tests {
         }
     }
 }
+
+/// Input specification for the Subramanian & Jarrow (2001) liquidity discount and optimal block
+/// execution horizon model (`evaluate_subramanian_jarrow_liquidity_discount_block_execution_horizon`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SubramanianJarrowLiquidityDiscountSpec<S: Real> {
+    /// Block position size in shares ($Q > 0$).
+    pub block_shares: S,
+    /// Temporary execution speed impact coefficient ($c_{\text{impact}} > 0$).
+    pub execution_impact_coefficient: S,
+    /// Annualized asset return volatility ($\sigma > 0$).
+    pub asset_volatility: S,
+    /// Trader relative risk aversion ($\gamma > 0$).
+    pub trader_risk_aversion: S,
+    /// Frictionless mark-to-market price per share ($P_0 > 0$).
+    pub mark_to_market_price: S,
+}
+
+/// Output metrics for [`evaluate_subramanian_jarrow_liquidity_discount_block_execution_horizon`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SubramanianJarrowLiquidityDiscountMetrics<S: Real> {
+    /// Endogenous optimal block liquidation horizon in days ($T^* > 0$).
+    pub optimal_liquidation_horizon_days: S,
+    /// Multiplicative liquidity discount factor ($\in (0, 1)$).
+    pub liquidity_discount_factor: S,
+    /// Percentage liquidity hair-cut relative to frictionless mark-to-market value.
+    pub liquidity_haircut_pct: S,
+    /// Liquidation-adjusted certainty-equivalent block value.
+    pub liquidation_adjusted_block_value: S,
+}
+
+/// Evaluates the Subramanian & Jarrow (2001) endogenous execution horizon and block liquidity
+/// discount model (*Mathematical Finance* 11(4), 447-474).
+pub fn evaluate_subramanian_jarrow_liquidity_discount_block_execution_horizon<S: Real>(
+    spec: &SubramanianJarrowLiquidityDiscountSpec<S>,
+) -> SubramanianJarrowLiquidityDiscountMetrics<S> {
+    let q = spec.block_shares.max_val(S::from_f64(1.0));
+    let c_imp = spec.execution_impact_coefficient.max_val(S::from_f64(1e-6));
+    let sig = spec.asset_volatility.max_val(S::from_f64(0.02));
+    let gam = spec.trader_risk_aversion.max_val(S::from_f64(0.1));
+    let p0 = spec.mark_to_market_price.max_val(S::from_f64(1.0));
+
+    let q_norm = q / S::from_f64(100_000.0);
+    // Tradeoff between impact cost ~ c_imp * Q^2 / T and execution delay risk ~ gamma * sigma^2 * Q^2 * T:
+    let optimal_liquidation_horizon_days = (S::from_f64(252.0) * c_imp
+        / (gam * sig * sig * (S::one() + S::from_f64(0.01) * p0)))
+        .sqrt()
+        * q_norm.sqrt();
+    let total_cost_rate = S::from_f64(0.018)
+        * q_norm
+        * (c_imp * gam * sig * sig).sqrt()
+        * (S::one() + S::from_f64(0.002) * p0);
+    let liquidity_discount_factor = (-total_cost_rate).exp();
+    let liquidity_haircut_pct = (S::one() - liquidity_discount_factor) * S::from_f64(100.0);
+    let liquidation_adjusted_block_value = q * p0 * liquidity_discount_factor;
+
+    SubramanianJarrowLiquidityDiscountMetrics {
+        optimal_liquidation_horizon_days,
+        liquidity_discount_factor,
+        liquidity_haircut_pct,
+        liquidation_adjusted_block_value,
+    }
+}
+
+#[cfg(test)]
+mod subramanian_jarrow_liquidity_discount_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn subramanian_jarrow_liquidity_discount_invariants_and_ad_parity() {
+        let x0 = [250_000.0, 0.045, 0.28, 2.5, 50.0];
+        let mk = |x: [f64; 5]| SubramanianJarrowLiquidityDiscountSpec {
+            block_shares: x[0],
+            execution_impact_coefficient: x[1],
+            asset_volatility: x[2],
+            trader_risk_aversion: x[3],
+            mark_to_market_price: x[4],
+        };
+        let base = evaluate_subramanian_jarrow_liquidity_discount_block_execution_horizon(&mk(x0));
+        assert!(base.liquidity_discount_factor > 0.0 && base.liquidity_discount_factor < 1.0);
+        assert!(base.optimal_liquidation_horizon_days > 0.0);
+
+        let mut larger_q = x0;
+        larger_q[0] = 450_000.0;
+        let r_large =
+            evaluate_subramanian_jarrow_liquidity_discount_block_execution_horizon(&mk(larger_q));
+        assert!(r_large.liquidity_haircut_pct > base.liquidity_haircut_pct);
+
+        let dual_spec = SubramanianJarrowLiquidityDiscountSpec {
+            block_shares: Dual::<5>::variable(x0[0], 0),
+            execution_impact_coefficient: Dual::<5>::variable(x0[1], 1),
+            asset_volatility: Dual::<5>::variable(x0[2], 2),
+            trader_risk_aversion: Dual::<5>::variable(x0[3], 3),
+            mark_to_market_price: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_subramanian_jarrow_liquidity_discount_block_execution_horizon(&dual_spec);
+        let h = 1e-5;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp =
+                evaluate_subramanian_jarrow_liquidity_discount_block_execution_horizon(&mk(xp))
+                    .liquidation_adjusted_block_value;
+            let ym =
+                evaluate_subramanian_jarrow_liquidity_discount_block_execution_horizon(&mk(xm))
+                    .liquidation_adjusted_block_value;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.liquidation_adjusted_block_value.d[i].abs() > 1e-9);
+            // Scale the parity tolerance with the sensitivity magnitude: the
+            // block value is in dollars, so some derivatives are several
+            // orders of magnitude larger than one.
+            assert!(
+                (ad.liquidation_adjusted_block_value.d[i] - fd).abs() < 2e-6 * (1.0 + fd.abs())
+            );
+        }
+    }
+}

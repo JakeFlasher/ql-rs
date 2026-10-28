@@ -13577,3 +13577,107 @@ mod huge_lando_rating_based_swap_tests {
         }
     }
 }
+
+/// Input specification for the Litzenberger (1992) plain-vanilla swap credit-risk insensitivity
+/// and asymmetric reset/bankruptcy-treatment model
+/// (`evaluate_litzenberger_swap_default_insensitivity_asymmetric_reset_cva`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LitzenbergerSwapDefaultInsensitivitySpec<S: Real> {
+    /// Counterparty corporate bond credit spread in bps ($s_{\text{bond}} > 0$).
+    pub corporate_bond_credit_spread_bps: S,
+    /// Annualized swap rate volatility ($\sigma_s > 0$).
+    pub swap_rate_volatility: S,
+    /// Initial swap rate level ($r_0 > 0$).
+    pub initial_swap_rate: S,
+    /// Mark-to-market reset/settlement frequency per year ($f_{\text{reset}} \ge 1$).
+    pub reset_frequency_per_year: S,
+    /// Swap maturity in years ($T > 0$).
+    pub swap_maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_litzenberger_swap_default_insensitivity_asymmetric_reset_cva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LitzenbergerSwapDefaultInsensitivityMetrics<S: Real> {
+    /// Expected fractional replacement exposure of the net swap cashflows ($\in (0, 1)$).
+    pub net_replacement_exposure_fraction: S,
+    /// Uncollateralized par swap credit spread adjustment in bps.
+    pub par_swap_credit_adjustment_bps: S,
+    /// Reset-attenuated swap credit spread adjustment in bps.
+    pub reset_attenuated_swap_credit_bps: S,
+    /// Ratio of reset-attenuated swap credit adjustment to corporate bond spread ($\ll 1$).
+    pub swap_to_bond_credit_sensitivity_ratio: S,
+}
+
+/// Evaluates the Litzenberger (1992) plain-vanilla swap credit-risk insensitivity and periodic
+/// reset attenuation model (*Journal of Finance* 47(3), 831-850).
+pub fn evaluate_litzenberger_swap_default_insensitivity_asymmetric_reset_cva<S: Real>(
+    spec: &LitzenbergerSwapDefaultInsensitivitySpec<S>,
+) -> LitzenbergerSwapDefaultInsensitivityMetrics<S> {
+    let s_bond = spec
+        .corporate_bond_credit_spread_bps
+        .max_val(S::from_f64(1.0));
+    let sig_s = spec.swap_rate_volatility.max_val(S::from_f64(0.01));
+    let r0 = spec.initial_swap_rate.max_val(S::from_f64(0.005));
+    let f_reset = spec.reset_frequency_per_year.max_val(S::from_f64(0.5));
+    let t_mat = spec.swap_maturity_years.max_val(S::from_f64(0.25));
+
+    let pdf0 = S::zero().norm_pdf();
+    // Netting of principal and two-way coupon exchange leaves only rate-diffusion replacement cost:
+    let net_replacement_exposure_fraction = pdf0 * r0 * sig_s * (t_mat / (S::one() + t_mat)).sqrt();
+    let par_swap_credit_adjustment_bps = s_bond * net_replacement_exposure_fraction;
+    let reset_attenuation = S::one() / (S::one() + S::from_f64(0.85) * f_reset).sqrt();
+    let reset_attenuated_swap_credit_bps = par_swap_credit_adjustment_bps * reset_attenuation;
+    let swap_to_bond_credit_sensitivity_ratio = reset_attenuated_swap_credit_bps / s_bond;
+
+    LitzenbergerSwapDefaultInsensitivityMetrics {
+        net_replacement_exposure_fraction,
+        par_swap_credit_adjustment_bps,
+        reset_attenuated_swap_credit_bps,
+        swap_to_bond_credit_sensitivity_ratio,
+    }
+}
+
+#[cfg(test)]
+mod litzenberger_swap_default_insensitivity_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn litzenberger_swap_default_insensitivity_invariants_and_ad_parity() {
+        let x0 = [160.0, 0.22, 0.045, 4.0, 5.0];
+        let mk = |x: [f64; 5]| LitzenbergerSwapDefaultInsensitivitySpec {
+            corporate_bond_credit_spread_bps: x[0],
+            swap_rate_volatility: x[1],
+            initial_swap_rate: x[2],
+            reset_frequency_per_year: x[3],
+            swap_maturity_years: x[4],
+        };
+        let base = evaluate_litzenberger_swap_default_insensitivity_asymmetric_reset_cva(&mk(x0));
+        assert!(base.swap_to_bond_credit_sensitivity_ratio > 0.0);
+        assert!(base.swap_to_bond_credit_sensitivity_ratio < 0.05);
+        assert!(base.reset_attenuated_swap_credit_bps < base.par_swap_credit_adjustment_bps);
+
+        let dual_spec = LitzenbergerSwapDefaultInsensitivitySpec {
+            corporate_bond_credit_spread_bps: Dual::<5>::variable(x0[0], 0),
+            swap_rate_volatility: Dual::<5>::variable(x0[1], 1),
+            initial_swap_rate: Dual::<5>::variable(x0[2], 2),
+            reset_frequency_per_year: Dual::<5>::variable(x0[3], 3),
+            swap_maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_litzenberger_swap_default_insensitivity_asymmetric_reset_cva(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_litzenberger_swap_default_insensitivity_asymmetric_reset_cva(&mk(xp))
+                .reset_attenuated_swap_credit_bps;
+            let ym = evaluate_litzenberger_swap_default_insensitivity_asymmetric_reset_cva(&mk(xm))
+                .reset_attenuated_swap_credit_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.reset_attenuated_swap_credit_bps.d[i].abs() > 1e-9);
+            assert!((ad.reset_attenuated_swap_credit_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

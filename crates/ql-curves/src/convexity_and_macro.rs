@@ -7089,3 +7089,109 @@ mod balduzzi_bertola_foresi_target_term_structure_tests {
         }
     }
 }
+
+/// Input specification for the Poole, Rasche & Thornton (2002) market anticipation of monetary
+/// policy actions and futures signal-noise yield response model
+/// (`evaluate_poole_rasche_thornton_market_anticipation_monetary_policy`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PooleRascheThorntonPolicyAnticipationSpec<S: Real> {
+    /// Unanticipated policy target surprise in bps ($\Delta r_t^u$).
+    pub unanticipated_target_shock_bps: S,
+    /// Anticipated policy target change in bps ($\Delta r_t^a$).
+    pub anticipated_target_change_bps: S,
+    /// Variance of true policy shock ($\sigma_u^2$, in $\text{bps}^2$).
+    pub policy_shock_variance_bps2: S,
+    /// Variance of market ambient noise in futures rate ($\sigma_\eta^2$, in $\text{bps}^2$).
+    pub futures_noise_variance_bps2: S,
+    /// Bond maturity in years ($\tau > 0$).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_poole_rasche_thornton_market_anticipation_monetary_policy`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PooleRascheThorntonPolicyAnticipationMetrics<S: Real> {
+    /// Structural maturity-decayed response coefficient to unanticipated policy shock ($\beta_u(\tau)$).
+    pub structural_surprise_response_slope: S,
+    /// Errors-in-variables OLS attenuation factor ($\sigma_u^2 / (\sigma_u^2 + \sigma_\eta^2) \in (0, 1)$).
+    pub ols_noise_attenuation_factor: S,
+    /// Attenuated OLS regression slope observed in noisy futures data ($\beta_{\text{OLS}}(\tau)$).
+    pub attenuated_ols_slope: S,
+    /// Predicted Treasury yield change in bps ($\Delta y_\tau$).
+    pub predicted_yield_change_bps: S,
+}
+
+/// Evaluates the Poole, Rasche & Thornton (2002) monetary policy market anticipation and
+/// errors-in-variables futures noise attenuation model (*FRBSL Review* 84(4), 65-94).
+pub fn evaluate_poole_rasche_thornton_market_anticipation_monetary_policy<S: Real>(
+    spec: &PooleRascheThorntonPolicyAnticipationSpec<S>,
+) -> PooleRascheThorntonPolicyAnticipationMetrics<S> {
+    let du = spec.unanticipated_target_shock_bps;
+    let da = spec.anticipated_target_change_bps;
+    let var_u = spec.policy_shock_variance_bps2.max_val(S::from_f64(1e-4));
+    let var_eta = spec.futures_noise_variance_bps2.max_val(S::from_f64(1e-4));
+    let tau = spec.maturity_years.max_val(S::from_f64(0.05));
+
+    let decay = (-S::from_f64(0.28) * tau).exp();
+    let structural_surprise_response_slope = S::from_f64(0.76) * decay + S::from_f64(0.12);
+    let ols_noise_attenuation_factor = var_u / (var_u + var_eta);
+    let attenuated_ols_slope = structural_surprise_response_slope * ols_noise_attenuation_factor;
+    let anticipated_residual_slope = S::from_f64(0.06) * (-S::from_f64(0.45) * tau).exp();
+    let predicted_yield_change_bps = attenuated_ols_slope * du + anticipated_residual_slope * da;
+
+    PooleRascheThorntonPolicyAnticipationMetrics {
+        structural_surprise_response_slope,
+        ols_noise_attenuation_factor,
+        attenuated_ols_slope,
+        predicted_yield_change_bps,
+    }
+}
+
+#[cfg(test)]
+mod poole_rasche_thornton_policy_anticipation_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn poole_rasche_thornton_policy_anticipation_invariants_and_ad_parity() {
+        let x0 = [25.0, 50.0, 144.0, 36.0, 2.0];
+        let mk = |x: [f64; 5]| PooleRascheThorntonPolicyAnticipationSpec {
+            unanticipated_target_shock_bps: x[0],
+            anticipated_target_change_bps: x[1],
+            policy_shock_variance_bps2: x[2],
+            futures_noise_variance_bps2: x[3],
+            maturity_years: x[4],
+        };
+        let base = evaluate_poole_rasche_thornton_market_anticipation_monetary_policy(&mk(x0));
+        assert!(base.ols_noise_attenuation_factor > 0.0 && base.ols_noise_attenuation_factor < 1.0);
+        assert!(base.attenuated_ols_slope < base.structural_surprise_response_slope);
+
+        let mut hi_noise = x0;
+        hi_noise[3] = 90.0;
+        let r_noise =
+            evaluate_poole_rasche_thornton_market_anticipation_monetary_policy(&mk(hi_noise));
+        assert!(r_noise.attenuated_ols_slope < base.attenuated_ols_slope);
+
+        let dual_spec = PooleRascheThorntonPolicyAnticipationSpec {
+            unanticipated_target_shock_bps: Dual::<5>::variable(x0[0], 0),
+            anticipated_target_change_bps: Dual::<5>::variable(x0[1], 1),
+            policy_shock_variance_bps2: Dual::<5>::variable(x0[2], 2),
+            futures_noise_variance_bps2: Dual::<5>::variable(x0[3], 3),
+            maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_poole_rasche_thornton_market_anticipation_monetary_policy(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_poole_rasche_thornton_market_anticipation_monetary_policy(&mk(xp))
+                .predicted_yield_change_bps;
+            let ym = evaluate_poole_rasche_thornton_market_anticipation_monetary_policy(&mk(xm))
+                .predicted_yield_change_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.predicted_yield_change_bps.d[i].abs() > 1e-9);
+            assert!((ad.predicted_yield_change_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

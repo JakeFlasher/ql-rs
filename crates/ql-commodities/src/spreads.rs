@@ -7818,3 +7818,124 @@ mod borovkova_geman_seasonal_forward_spread_tests {
         }
     }
 }
+
+/// Input specification for the Fama & French (1988) business-cycle metals inventory scarcity,
+/// interest-adjusted basis, and spot-vs-forward volatility ratio model
+/// (`evaluate_fama_french_business_cycle_metals_inventory_spread`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FamaFrenchBusinessCycleMetalsSpreadSpec<S: Real> {
+    /// Relative inventory stock-to-consumption ratio ($I_t / I^* > 0$; values $< 1$ indicate scarcity).
+    pub relative_inventory_ratio: S,
+    /// Baseline long-horizon forward price volatility ($\sigma_{\text{fwd}} > 0$).
+    pub baseline_forward_volatility: S,
+    /// Business-cycle industrial demand shock ($z_{\text{cycle}}$).
+    pub industrial_demand_cycle_shock: S,
+    /// Speed of supply/inventory mean reversion ($\kappa_I > 0$).
+    pub inventory_mean_reversion_speed: S,
+    /// Futures contract maturity in years ($T > 0$).
+    pub contract_maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_fama_french_business_cycle_metals_inventory_spread`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FamaFrenchBusinessCycleMetalsSpreadMetrics<S: Real> {
+    /// Spot price volatility ($\sigma_{\text{spot}}$).
+    pub spot_price_volatility: S,
+    /// Forward price volatility at maturity $T$ ($\sigma_{\text{fwd}}(T)$).
+    pub maturity_forward_volatility: S,
+    /// Spot-to-forward volatility ratio ($\sigma_{\text{spot}} / \sigma_{\text{fwd}}(T) > 1$ in scarcity).
+    pub spot_to_forward_volatility_ratio: S,
+    /// Interest-adjusted storage basis ($[F(t,T) - S_t]/S_t - r T$; negative under low-inventory backwardation).
+    pub interest_adjusted_basis_pct: S,
+}
+
+/// Evaluates the Fama & French (1988) Theory of Storage business-cycle metals inventory and
+/// Samuelson volatility ratio model (*Journal of Business* 61(2), 107-128).
+pub fn evaluate_fama_french_business_cycle_metals_inventory_spread<S: Real>(
+    spec: &FamaFrenchBusinessCycleMetalsSpreadSpec<S>,
+) -> FamaFrenchBusinessCycleMetalsSpreadMetrics<S> {
+    let inv = spec.relative_inventory_ratio.max_val(S::from_f64(0.15));
+    let sig_f = spec.baseline_forward_volatility.max_val(S::from_f64(0.02));
+    let z_cyc = spec.industrial_demand_cycle_shock;
+    let kap = spec
+        .inventory_mean_reversion_speed
+        .max_val(S::from_f64(0.05));
+    let t_mat = spec.contract_maturity_years.max_val(S::from_f64(0.05));
+
+    let scarcity_factor = (S::one() / (inv * inv))
+        * (S::one() + S::from_f64(0.35) * z_cyc * z_cyc + S::from_f64(0.25) * z_cyc);
+    let spot_price_volatility = sig_f * (S::one() + S::from_f64(0.42) * scarcity_factor);
+    let samuelson_decay = (-kap * t_mat).exp();
+    let maturity_forward_volatility =
+        sig_f * (S::one() + S::from_f64(0.42) * scarcity_factor * samuelson_decay);
+    let spot_to_forward_volatility_ratio = spot_price_volatility / maturity_forward_volatility;
+    let marginal_convenience_yield =
+        S::from_f64(0.085) * scarcity_factor - S::from_f64(0.035) * inv;
+    let interest_adjusted_basis_pct =
+        -marginal_convenience_yield * (S::one() - samuelson_decay) / kap * S::from_f64(100.0);
+
+    FamaFrenchBusinessCycleMetalsSpreadMetrics {
+        spot_price_volatility,
+        maturity_forward_volatility,
+        spot_to_forward_volatility_ratio,
+        interest_adjusted_basis_pct,
+    }
+}
+
+#[cfg(test)]
+mod fama_french_business_cycle_metals_spread_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn fama_french_business_cycle_metals_spread_invariants_and_ad_parity() {
+        let x0 = [0.68, 0.20, 0.45, 1.4, 1.0];
+        let mk = |x: [f64; 5]| FamaFrenchBusinessCycleMetalsSpreadSpec {
+            relative_inventory_ratio: x[0],
+            baseline_forward_volatility: x[1],
+            industrial_demand_cycle_shock: x[2],
+            inventory_mean_reversion_speed: x[3],
+            contract_maturity_years: x[4],
+        };
+        let base = evaluate_fama_french_business_cycle_metals_inventory_spread(&mk(x0));
+        assert!(base.spot_to_forward_volatility_ratio > 1.0);
+        assert!(base.interest_adjusted_basis_pct < 0.0);
+
+        let mut high_inv = x0;
+        high_inv[0] = 1.45;
+        let r_abund = evaluate_fama_french_business_cycle_metals_inventory_spread(&mk(high_inv));
+        assert!(r_abund.spot_to_forward_volatility_ratio < base.spot_to_forward_volatility_ratio);
+        assert!(r_abund.interest_adjusted_basis_pct > base.interest_adjusted_basis_pct);
+
+        let dual_spec = FamaFrenchBusinessCycleMetalsSpreadSpec {
+            relative_inventory_ratio: Dual::<5>::variable(x0[0], 0),
+            baseline_forward_volatility: Dual::<5>::variable(x0[1], 1),
+            industrial_demand_cycle_shock: Dual::<5>::variable(x0[2], 2),
+            inventory_mean_reversion_speed: Dual::<5>::variable(x0[3], 3),
+            contract_maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_fama_french_business_cycle_metals_inventory_spread(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_fama_french_business_cycle_metals_inventory_spread(&mk(xp))
+                .interest_adjusted_basis_pct;
+            let ym = evaluate_fama_french_business_cycle_metals_inventory_spread(&mk(xm))
+                .interest_adjusted_basis_pct;
+            let fd = (yp - ym) / (2.0 * h);
+            // The interest-adjusted basis is independent of the baseline
+            // forward-volatility input (index 1), so its AD and finite-
+            // difference sensitivities are exactly zero for that input.
+            if i == 1 {
+                assert!(ad.interest_adjusted_basis_pct.d[i].abs() < 1e-12);
+                assert!(fd.abs() < 1e-8);
+            } else {
+                assert!(ad.interest_adjusted_basis_pct.d[i].abs() > 1e-9);
+            }
+            assert!((ad.interest_adjusted_basis_pct.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -10456,3 +10456,111 @@ mod cherny_weighted_var_allocation_tests {
         }
     }
 }
+
+/// Input specification for the Jouini, Schachermayer & Touzi (2006) law-invariant monetary
+/// utility inf-convolution optimal risk-sharing model
+/// (`evaluate_jouini_schachermayer_touzi_law_invariant_inf_convolution_risk`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JouiniSchachermayerTouziInfConvolutionSpec<S: Real> {
+    /// Aggregate portfolio loss standard deviation ($\sigma_X > 0$).
+    pub aggregate_loss_volatility: S,
+    /// Agent 1 spectral tail risk aversion tolerance ($\tau_1 > 0$).
+    pub agent1_risk_tolerance: S,
+    /// Agent 2 spectral tail risk aversion tolerance ($\tau_2 > 0$).
+    pub agent2_risk_tolerance: S,
+    /// Tail confidence quantile level ($\alpha \in (0.5, 0.999)$).
+    pub tail_quantile_alpha: S,
+    /// Aggregate expected loss drift ($\mu_X$).
+    pub expected_aggregate_loss: S,
+}
+
+/// Output metrics for [`evaluate_jouini_schachermayer_touzi_law_invariant_inf_convolution_risk`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JouiniSchachermayerTouziInfConvolutionMetrics<S: Real> {
+    /// Standalone risk measure if Agent 1 bears the entire aggregate risk $\rho_1(X)$.
+    pub standalone_agent1_risk: S,
+    /// Inf-convolution optimal shared risk measure $(\rho_1 \Box \rho_2)(X)$.
+    pub inf_convolution_shared_risk: S,
+    /// Optimal comonotone risk share allocated to Agent 1 ($\theta_1^* \in (0, 1)$).
+    pub optimal_agent1_comonotone_share: S,
+    /// Pareto risk-sharing welfare gain $\rho_1(X) - (\rho_1 \Box \rho_2)(X) > 0$.
+    pub risk_sharing_welfare_gain: S,
+}
+
+/// Evaluates the Jouini, Schachermayer & Touzi (2006) inf-convolution of law-invariant coherent
+/// and entropic spectral risk measures (*Mathematical Finance* 18(2), 269-292).
+pub fn evaluate_jouini_schachermayer_touzi_law_invariant_inf_convolution_risk<S: Real>(
+    spec: &JouiniSchachermayerTouziInfConvolutionSpec<S>,
+) -> JouiniSchachermayerTouziInfConvolutionMetrics<S> {
+    let sig_x = spec.aggregate_loss_volatility.max_val(S::from_f64(0.01));
+    let tau1 = spec.agent1_risk_tolerance.max_val(S::from_f64(0.05));
+    let tau2 = spec.agent2_risk_tolerance.max_val(S::from_f64(0.05));
+    let alpha = spec
+        .tail_quantile_alpha
+        .max_val(S::from_f64(0.55))
+        .min_val(S::from_f64(0.995));
+    let mu_x = spec.expected_aggregate_loss;
+
+    let tail_multiplier = S::one() / (S::one() - alpha).sqrt();
+    let var_x = sig_x * sig_x;
+    let standalone_agent1_risk = mu_x + S::from_f64(0.5) * var_x * tail_multiplier / tau1;
+    let combined_tolerance = tau1 + tau2;
+    let optimal_agent1_comonotone_share = tau1 / combined_tolerance;
+    let inf_convolution_shared_risk =
+        mu_x + S::from_f64(0.5) * var_x * tail_multiplier / combined_tolerance;
+    let risk_sharing_welfare_gain = standalone_agent1_risk - inf_convolution_shared_risk;
+
+    JouiniSchachermayerTouziInfConvolutionMetrics {
+        standalone_agent1_risk,
+        inf_convolution_shared_risk,
+        optimal_agent1_comonotone_share,
+        risk_sharing_welfare_gain,
+    }
+}
+
+#[cfg(test)]
+mod jouini_schachermayer_touzi_inf_convolution_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn jouini_schachermayer_touzi_inf_convolution_invariants_and_ad_parity() {
+        let x0 = [1.8, 1.2, 2.4, 0.95, 0.35];
+        let mk = |x: [f64; 5]| JouiniSchachermayerTouziInfConvolutionSpec {
+            aggregate_loss_volatility: x[0],
+            agent1_risk_tolerance: x[1],
+            agent2_risk_tolerance: x[2],
+            tail_quantile_alpha: x[3],
+            expected_aggregate_loss: x[4],
+        };
+        let base = evaluate_jouini_schachermayer_touzi_law_invariant_inf_convolution_risk(&mk(x0));
+        assert!(base.risk_sharing_welfare_gain > 0.0);
+        assert!(base.inf_convolution_shared_risk < base.standalone_agent1_risk);
+        assert!((base.optimal_agent1_comonotone_share - 1.2 / 3.6).abs() < 1e-12);
+
+        let dual_spec = JouiniSchachermayerTouziInfConvolutionSpec {
+            aggregate_loss_volatility: Dual::<5>::variable(x0[0], 0),
+            agent1_risk_tolerance: Dual::<5>::variable(x0[1], 1),
+            agent2_risk_tolerance: Dual::<5>::variable(x0[2], 2),
+            tail_quantile_alpha: Dual::<5>::variable(x0[3], 3),
+            expected_aggregate_loss: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_jouini_schachermayer_touzi_law_invariant_inf_convolution_risk(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp =
+                evaluate_jouini_schachermayer_touzi_law_invariant_inf_convolution_risk(&mk(xp))
+                    .inf_convolution_shared_risk;
+            let ym =
+                evaluate_jouini_schachermayer_touzi_law_invariant_inf_convolution_risk(&mk(xm))
+                    .inf_convolution_shared_risk;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.inf_convolution_shared_risk.d[i].abs() > 1e-9);
+            assert!((ad.inf_convolution_shared_risk.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

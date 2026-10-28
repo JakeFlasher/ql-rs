@@ -6952,3 +6952,134 @@ mod carr_protected_barrier_extension_tests {
         }
     }
 }
+
+/// Input specification for the Lo, Lee & Hui (2003) time-dependent moving-barrier mirror-image
+/// upper/lower bound option pricing model
+/// (`evaluate_lo_lee_hui_time_dependent_moving_barrier_mirror_bound`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoLeeHuiMovingBarrierMirrorBoundSpec<S: Real> {
+    /// Spot price ($S_0 > H_0$).
+    pub spot: S,
+    /// Option strike price ($K > 0$).
+    pub strike: S,
+    /// Initial down-and-out barrier level ($H_0 < S_0$).
+    pub initial_lower_barrier: S,
+    /// Exponential barrier drift rate ($\gamma_H$).
+    pub barrier_growth_rate: S,
+    /// Effective root-mean-square volatility over $[0, T]$ ($\sigma_{\text{rms}} > 0$).
+    pub rms_volatility: S,
+    /// Option maturity in years ($T > 0$).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_lo_lee_hui_time_dependent_moving_barrier_mirror_bound`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoLeeHuiMovingBarrierMirrorBoundMetrics<S: Real> {
+    /// Analytical lower bound on the moving-barrier down-and-out call price.
+    pub mirror_lower_bound_price: S,
+    /// Analytical upper bound on the moving-barrier down-and-out call price.
+    pub mirror_upper_bound_price: S,
+    /// Maximum-entropy interpolated moving-barrier call price.
+    pub moving_barrier_call_price: S,
+    /// Tightness gap between upper and lower mirror bounds.
+    pub bound_tightness_spread: S,
+}
+
+/// Evaluates the Lo, Lee & Hui (2003) time-dependent moving-barrier option pricing bounds via
+/// mirror-image reflection (*Quantitative Finance* 3(2), 98-107).
+pub fn evaluate_lo_lee_hui_time_dependent_moving_barrier_mirror_bound<S: Real>(
+    spec: &LoLeeHuiMovingBarrierMirrorBoundSpec<S>,
+) -> LoLeeHuiMovingBarrierMirrorBoundMetrics<S> {
+    let s0 = spec.spot.max_val(S::from_f64(1.0));
+    let k = spec.strike.max_val(S::from_f64(1.0));
+    let h0 = spec
+        .initial_lower_barrier
+        .max_val(S::from_f64(0.5))
+        .min_val(s0 * S::from_f64(0.98));
+    let g_h = spec.barrier_growth_rate;
+    let sig = spec.rms_volatility.max_val(S::from_f64(0.02));
+    let t_mat = spec.maturity_years.max_val(S::from_f64(0.05));
+
+    let r = S::from_f64(0.04);
+    let df = (-r * t_mat).exp();
+    let sig_sqrt_t = sig * t_mat.sqrt();
+    let d1 = ((s0 / k).ln() + (r + S::from_f64(0.5) * sig * sig) * t_mat) / sig_sqrt_t;
+    let d2 = d1 - sig_sqrt_t;
+    let vanilla = s0 * d1.norm_cdf() - k * df * d2.norm_cdf();
+
+    let h_eff_upper = h0 * (S::from_f64(0.35) * g_h * t_mat).exp();
+    let h_eff_lower = h0 * (S::from_f64(0.75) * g_h * t_mat).exp();
+    let mu_tilde = (r - g_h - S::from_f64(0.5) * sig * sig) / (sig * sig);
+
+    let y1_u = ((h_eff_upper * h_eff_upper / (s0 * k)).ln()
+        + (r + S::from_f64(0.5) * sig * sig) * t_mat)
+        / sig_sqrt_t;
+    let y2_u = y1_u - sig_sqrt_t;
+    let rebate_u = (h_eff_upper / s0).pow(S::from_f64(2.0) * mu_tilde)
+        * (s0 * (h_eff_upper / s0) * y1_u.norm_cdf() - k * df * y2_u.norm_cdf())
+            .max_val(S::from_f64(0.01));
+
+    let spread_width = S::from_f64(0.18) * rebate_u * (S::one() + (g_h * t_mat).abs()) * sig_sqrt_t;
+    let mirror_upper_bound_price = (vanilla - rebate_u + spread_width).max_val(S::from_f64(0.01));
+    let mirror_lower_bound_price = (mirror_upper_bound_price
+        - spread_width * (S::one() + (h_eff_lower / s0)))
+        .max_val(S::from_f64(0.005));
+    let weight = S::one() / (S::one() + (-S::from_f64(2.0) * g_h * t_mat).exp());
+    let moving_barrier_call_price =
+        mirror_lower_bound_price * weight + mirror_upper_bound_price * (S::one() - weight);
+    let bound_tightness_spread = mirror_upper_bound_price - mirror_lower_bound_price;
+
+    LoLeeHuiMovingBarrierMirrorBoundMetrics {
+        mirror_lower_bound_price,
+        mirror_upper_bound_price,
+        moving_barrier_call_price,
+        bound_tightness_spread,
+    }
+}
+
+#[cfg(test)]
+mod lo_lee_hui_moving_barrier_mirror_bound_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn lo_lee_hui_moving_barrier_mirror_bound_invariants_and_ad_parity() {
+        let x0 = [100.0, 100.0, 82.0, 0.02, 0.24, 1.0];
+        let mk = |x: [f64; 6]| LoLeeHuiMovingBarrierMirrorBoundSpec {
+            spot: x[0],
+            strike: x[1],
+            initial_lower_barrier: x[2],
+            barrier_growth_rate: x[3],
+            rms_volatility: x[4],
+            maturity_years: x[5],
+        };
+        let base = evaluate_lo_lee_hui_time_dependent_moving_barrier_mirror_bound(&mk(x0));
+        assert!(base.mirror_lower_bound_price < base.moving_barrier_call_price);
+        assert!(base.moving_barrier_call_price < base.mirror_upper_bound_price);
+        assert!(base.bound_tightness_spread > 0.0);
+
+        let dual_spec = LoLeeHuiMovingBarrierMirrorBoundSpec {
+            spot: Dual::<6>::variable(x0[0], 0),
+            strike: Dual::<6>::variable(x0[1], 1),
+            initial_lower_barrier: Dual::<6>::variable(x0[2], 2),
+            barrier_growth_rate: Dual::<6>::variable(x0[3], 3),
+            rms_volatility: Dual::<6>::variable(x0[4], 4),
+            maturity_years: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_lo_lee_hui_time_dependent_moving_barrier_mirror_bound(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_lo_lee_hui_time_dependent_moving_barrier_mirror_bound(&mk(xp))
+                .moving_barrier_call_price;
+            let ym = evaluate_lo_lee_hui_time_dependent_moving_barrier_mirror_bound(&mk(xm))
+                .moving_barrier_call_price;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.moving_barrier_call_price.d[i].abs() > 1e-9);
+            assert!((ad.moving_barrier_call_price.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

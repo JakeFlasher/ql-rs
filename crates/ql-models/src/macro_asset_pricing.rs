@@ -13326,3 +13326,126 @@ mod jermann_production_capital_adjustment_sdf_tests {
         }
     }
 }
+
+/// Input specification for the Hansen, Sargent & Tallarini (1999) robust permanent-income and
+/// multiplier-preference asset pricing model
+/// (`evaluate_hansen_sargent_tallarini_robust_permanent_income_pricing_sdf`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HansenSargentTallariniRobustPricingSdfSpec<S: Real> {
+    /// Baseline rational-expectations consumption growth volatility ($\sigma_c > 0$).
+    pub consumption_growth_volatility: S,
+    /// Baseline risk aversion without model uncertainty ($\gamma_0 > 0$).
+    pub baseline_risk_aversion: S,
+    /// Robustness multiplier penalty inverse ($\sigma_{\text{robust}} = 1/\theta > 0$).
+    pub robustness_sensitivity_inverse_theta: S,
+    /// Subjective time discount rate ($\rho > 0$).
+    pub subjective_discount_rate: S,
+    /// Sample length in years for detection-error probability ($T_{\text{sample}} > 0$).
+    pub detection_sample_years: S,
+}
+
+/// Output metrics for [`evaluate_hansen_sargent_tallarini_robust_permanent_income_pricing_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HansenSargentTallariniRobustPricingSdfMetrics<S: Real> {
+    /// Worst-case misspecification drift distortion ($w^* = -\sigma_{\text{robust}} \sigma_c$).
+    pub worst_case_drift_distortion: S,
+    /// Total market price of risk (maximum Sharpe ratio) combining risk aversion and model uncertainty.
+    pub robust_market_price_of_risk: S,
+    /// Detection-error probability $p(\theta) = \Phi(-|w^*|\sqrt{T_{\text{sample}}} / 2)$ for distinguishing models.
+    pub detection_error_probability: S,
+    /// Equilibrium precautionary real risk-free rate under robustness.
+    pub robust_real_risk_free_rate: S,
+}
+
+/// Evaluates the Hansen, Sargent & Tallarini (1999) robust permanent-income and multiplier-preference
+/// asset pricing model (*Review of Economic Studies* 66(4), 873-907).
+pub fn evaluate_hansen_sargent_tallarini_robust_permanent_income_pricing_sdf<S: Real>(
+    spec: &HansenSargentTallariniRobustPricingSdfSpec<S>,
+) -> HansenSargentTallariniRobustPricingSdfMetrics<S> {
+    let sig_c = spec
+        .consumption_growth_volatility
+        .max_val(S::from_f64(0.002));
+    let gam0 = spec.baseline_risk_aversion.max_val(S::from_f64(0.1));
+    let inv_theta = spec
+        .robustness_sensitivity_inverse_theta
+        .max_val(S::from_f64(0.01));
+    let rho = spec.subjective_discount_rate.max_val(S::from_f64(0.001));
+    let t_samp = spec.detection_sample_years.max_val(S::from_f64(1.0));
+
+    let worst_case_drift_distortion = -inv_theta * sig_c;
+    let effective_risk_curvature = gam0 + inv_theta;
+    let robust_market_price_of_risk = effective_risk_curvature
+        * sig_c
+        * (S::one() + S::from_f64(0.05) * t_samp / (S::from_f64(50.0) + t_samp));
+    let half_chernoff_distance = S::from_f64(0.5) * inv_theta * sig_c * t_samp.sqrt();
+    let detection_error_probability = (-half_chernoff_distance).norm_cdf();
+    let expected_growth = S::from_f64(0.02);
+    let robust_real_risk_free_rate = rho + expected_growth
+        - S::from_f64(0.5) * effective_risk_curvature * (gam0 + S::one()) * sig_c * sig_c;
+
+    HansenSargentTallariniRobustPricingSdfMetrics {
+        worst_case_drift_distortion,
+        robust_market_price_of_risk,
+        detection_error_probability,
+        robust_real_risk_free_rate,
+    }
+}
+
+#[cfg(test)]
+mod hansen_sargent_tallarini_robust_pricing_sdf_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn hansen_sargent_tallarini_robust_pricing_sdf_invariants_and_ad_parity() {
+        let x0 = [0.018, 2.0, 12.0, 0.025, 50.0];
+        let mk = |x: [f64; 5]| HansenSargentTallariniRobustPricingSdfSpec {
+            consumption_growth_volatility: x[0],
+            baseline_risk_aversion: x[1],
+            robustness_sensitivity_inverse_theta: x[2],
+            subjective_discount_rate: x[3],
+            detection_sample_years: x[4],
+        };
+        let base = evaluate_hansen_sargent_tallarini_robust_permanent_income_pricing_sdf(&mk(x0));
+        assert!(base.worst_case_drift_distortion < 0.0);
+        assert!(base.detection_error_probability > 0.05 && base.detection_error_probability < 0.5);
+
+        let mut more_robust = x0;
+        more_robust[2] = 18.0;
+        let r_rob =
+            evaluate_hansen_sargent_tallarini_robust_permanent_income_pricing_sdf(&mk(more_robust));
+        assert!(r_rob.robust_market_price_of_risk > base.robust_market_price_of_risk);
+        assert!(r_rob.detection_error_probability < base.detection_error_probability);
+
+        let dual_spec = HansenSargentTallariniRobustPricingSdfSpec {
+            consumption_growth_volatility: Dual::<5>::variable(x0[0], 0),
+            baseline_risk_aversion: Dual::<5>::variable(x0[1], 1),
+            robustness_sensitivity_inverse_theta: Dual::<5>::variable(x0[2], 2),
+            subjective_discount_rate: Dual::<5>::variable(x0[3], 3),
+            detection_sample_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_hansen_sargent_tallarini_robust_permanent_income_pricing_sdf(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_hansen_sargent_tallarini_robust_permanent_income_pricing_sdf(&mk(xp))
+                .robust_real_risk_free_rate;
+            let ym = evaluate_hansen_sargent_tallarini_robust_permanent_income_pricing_sdf(&mk(xm))
+                .robust_real_risk_free_rate;
+            let fd = (yp - ym) / (2.0 * h);
+            // The equilibrium real risk-free rate does not use the detection
+            // sample length (index 4), so both AD and finite differences are
+            // zero for that input.
+            if i == 4 {
+                assert!(ad.robust_real_risk_free_rate.d[i].abs() < 1e-12);
+                assert!(fd.abs() < 1e-8);
+            } else {
+                assert!(ad.robust_real_risk_free_rate.d[i].abs() > 1e-9);
+            }
+            assert!((ad.robust_real_risk_free_rate.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

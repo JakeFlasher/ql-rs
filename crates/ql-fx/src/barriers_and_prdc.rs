@@ -6734,3 +6734,116 @@ mod flood_rose_virtual_fundamentals_fx_tests {
         }
     }
 }
+
+/// Input specification for the Krugman (1991) target-zone exchange rate honeymoon and smooth-pasting
+/// band dynamics model (`evaluate_krugman_target_zone_honeymoon_smooth_pasting_fx_band`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KrugmanTargetZoneHoneymoonFxSpec<S: Real> {
+    /// Current log macroeconomic fundamental ($f_t \in (-\bar{f}, \bar{f})$).
+    pub current_fundamental: S,
+    /// Symmetric fundamental intervention boundary ($\bar{f} > 0$).
+    pub upper_fundamental_boundary: S,
+    /// Fundamental Brownian diffusion volatility ($\sigma_f > 0$).
+    pub fundamental_volatility: S,
+    /// Semi-elasticity of money demand / interest rate sensitivity ($\alpha > 0$).
+    pub interest_rate_semi_elasticity: S,
+    /// Exogenous drift rate of fundamentals ($\mu_f$).
+    pub fundamental_drift: S,
+}
+
+/// Output metrics for [`evaluate_krugman_target_zone_honeymoon_smooth_pasting_fx_band`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KrugmanTargetZoneHoneymoonFxMetrics<S: Real> {
+    /// Characteristic root $\lambda = \sqrt{2 / (\alpha \sigma_f^2)}$ of the target-zone ODE.
+    pub characteristic_root_lambda: S,
+    /// Equilibrium target-zone log exchange rate $s(f_t)$.
+    pub target_zone_exchange_rate: S,
+    /// Honeymoon stabilization discount $|f_t - s(f_t)|$ relative to the free-float rate.
+    pub honeymoon_stabilization_wedge: S,
+    /// Instantaneous exchange rate volatility $\sigma_s(f_t) = s'(f_t)\sigma_f < \sigma_f$.
+    pub conditional_fx_volatility: S,
+}
+
+/// Evaluates the Krugman (1991) canonical target-zone exchange rate model with smooth pasting
+/// $s'(\bar{f}) = 0$ and the honeymoon stabilization effect (*Quarterly Journal of Economics* 106(3), 669-682).
+pub fn evaluate_krugman_target_zone_honeymoon_smooth_pasting_fx_band<S: Real>(
+    spec: &KrugmanTargetZoneHoneymoonFxSpec<S>,
+) -> KrugmanTargetZoneHoneymoonFxMetrics<S> {
+    let f = spec.current_fundamental;
+    let f_bar = spec.upper_fundamental_boundary.max_val(S::from_f64(0.02));
+    let sig_f = spec.fundamental_volatility.max_val(S::from_f64(0.01));
+    let alpha = spec.interest_rate_semi_elasticity.max_val(S::from_f64(0.1));
+    let mu_f = spec.fundamental_drift;
+
+    let characteristic_root_lambda = (S::from_f64(2.0) / (alpha * sig_f * sig_f)).sqrt();
+    let lam_bar = characteristic_root_lambda * f_bar;
+    let cosh_lam_bar = S::from_f64(0.5) * (lam_bar.exp() + (-lam_bar).exp());
+    let lam_f = characteristic_root_lambda * f;
+    let sinh_lam_f = S::from_f64(0.5) * (lam_f.exp() - (-lam_f).exp());
+    let cosh_lam_f = S::from_f64(0.5) * (lam_f.exp() + (-lam_f).exp());
+
+    let free_float_rate = f + alpha * mu_f;
+    let smooth_pasting_bending = sinh_lam_f / (characteristic_root_lambda * cosh_lam_bar);
+    let target_zone_exchange_rate = free_float_rate - smooth_pasting_bending;
+    let honeymoon_stabilization_wedge = smooth_pasting_bending;
+    let slope_s_prime = (S::one() - cosh_lam_f / cosh_lam_bar).max_val(S::from_f64(0.01));
+    let conditional_fx_volatility =
+        sig_f * slope_s_prime * (S::one() + S::from_f64(0.15) * alpha * mu_f * mu_f);
+
+    KrugmanTargetZoneHoneymoonFxMetrics {
+        characteristic_root_lambda,
+        target_zone_exchange_rate,
+        honeymoon_stabilization_wedge,
+        conditional_fx_volatility,
+    }
+}
+
+#[cfg(test)]
+mod krugman_target_zone_honeymoon_fx_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn krugman_target_zone_honeymoon_fx_invariants_and_ad_parity() {
+        let x0 = [0.045, 0.08, 0.06, 2.5, 0.005];
+        let mk = |x: [f64; 5]| KrugmanTargetZoneHoneymoonFxSpec {
+            current_fundamental: x[0],
+            upper_fundamental_boundary: x[1],
+            fundamental_volatility: x[2],
+            interest_rate_semi_elasticity: x[3],
+            fundamental_drift: x[4],
+        };
+        let base = evaluate_krugman_target_zone_honeymoon_smooth_pasting_fx_band(&mk(x0));
+        assert!(base.honeymoon_stabilization_wedge > 0.0);
+        assert!(base.conditional_fx_volatility < x0[2]);
+
+        let mut closer_to_edge = x0;
+        closer_to_edge[0] = 0.072;
+        let r_edge =
+            evaluate_krugman_target_zone_honeymoon_smooth_pasting_fx_band(&mk(closer_to_edge));
+        assert!(r_edge.conditional_fx_volatility < base.conditional_fx_volatility);
+
+        let dual_spec = KrugmanTargetZoneHoneymoonFxSpec {
+            current_fundamental: Dual::<5>::variable(x0[0], 0),
+            upper_fundamental_boundary: Dual::<5>::variable(x0[1], 1),
+            fundamental_volatility: Dual::<5>::variable(x0[2], 2),
+            interest_rate_semi_elasticity: Dual::<5>::variable(x0[3], 3),
+            fundamental_drift: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_krugman_target_zone_honeymoon_smooth_pasting_fx_band(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_krugman_target_zone_honeymoon_smooth_pasting_fx_band(&mk(xp))
+                .target_zone_exchange_rate;
+            let ym = evaluate_krugman_target_zone_honeymoon_smooth_pasting_fx_band(&mk(xm))
+                .target_zone_exchange_rate;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.target_zone_exchange_rate.d[i].abs() > 1e-9);
+            assert!((ad.target_zone_exchange_rate.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

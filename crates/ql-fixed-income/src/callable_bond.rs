@@ -6248,3 +6248,121 @@ mod vu_nonconvertible_bond_call_delay_tests {
         }
     }
 }
+
+/// Input specification for the Ederington & Stock (2002) corporate callable bond optimal refunding
+/// delay and yield-to-call spread model (`evaluate_ederington_stock_refunding_call_optimal_delay_yield`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EderingtonStockRefundingCallDelaySpec<S: Real> {
+    /// Coupon rate of the callable bond ($c > 0$).
+    pub bond_coupon_rate: S,
+    /// Current prevailing refunding yield for par straight debt ($y_{\text{ref}} > 0$).
+    pub prevailing_refunding_yield: S,
+    /// Annualized interest-rate volatility ($\sigma_y > 0$).
+    pub interest_rate_volatility: S,
+    /// Call notice and refunding friction cost as a fraction of par ($k_{\text{notice}} > 0$).
+    pub notice_and_refunding_friction: S,
+    /// Remaining years to maturity ($T > 0$).
+    pub remaining_maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_ederington_stock_refunding_call_optimal_delay_yield`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EderingtonStockRefundingCallDelayMetrics<S: Real> {
+    /// Optimal call threshold yield spread below the coupon rate ($c - y^*$, in bps).
+    pub optimal_call_threshold_spread_bps: S,
+    /// Expected call delay option value as percentage of par.
+    pub call_delay_option_value_pct: S,
+    /// Effective callable bond price as percentage of par.
+    pub callable_bond_price_pct: S,
+    /// Yield-to-call minus straight-bond yield spread in bps.
+    pub yield_to_call_spread_bps: S,
+}
+
+/// Evaluates the Ederington & Stock (2002) corporate bond call-delay option and optimal refunding
+/// yield threshold model (*Journal of Fixed Income* 12(2), 19-30).
+pub fn evaluate_ederington_stock_refunding_call_optimal_delay_yield<S: Real>(
+    spec: &EderingtonStockRefundingCallDelaySpec<S>,
+) -> EderingtonStockRefundingCallDelayMetrics<S> {
+    let c = spec.bond_coupon_rate.max_val(S::from_f64(0.005));
+    let y_ref = spec.prevailing_refunding_yield.max_val(S::from_f64(0.005));
+    let sig_y = spec.interest_rate_volatility.max_val(S::from_f64(0.001));
+    let friction = spec
+        .notice_and_refunding_friction
+        .max_val(S::from_f64(0.001));
+    let t_mat = spec.remaining_maturity_years.max_val(S::from_f64(0.5));
+
+    let duration_proxy = (S::one() - (-y_ref * t_mat).exp()) / y_ref;
+    let friction_yield_wedge = friction / duration_proxy;
+    let vol_delay_wedge = S::from_f64(1.35) * sig_y * (t_mat / (S::one() + t_mat)).sqrt();
+    let optimal_call_threshold_spread_bps =
+        (friction_yield_wedge + vol_delay_wedge) * S::from_f64(10_000.0);
+
+    let straight_pv_pct = S::from_f64(100.0) * (S::one() + (c - y_ref) * duration_proxy);
+    let moneyness = (c - y_ref - friction_yield_wedge) / sig_y;
+    let call_prob = S::one() / (S::one() + (-S::from_f64(1.8) * moneyness).exp());
+    let call_delay_option_value_pct = S::from_f64(100.0)
+        * (vol_delay_wedge * duration_proxy * (S::one() - S::from_f64(0.35) * call_prob)
+            + S::from_f64(0.25) * friction * call_prob);
+    let intrinsic_call_cap =
+        S::from_f64(100.0) * (S::one() + friction) + call_delay_option_value_pct;
+    let callable_bond_price_pct = straight_pv_pct
+        - call_prob * (straight_pv_pct - intrinsic_call_cap).max_val(S::from_f64(0.5));
+    let yield_to_call_spread_bps = optimal_call_threshold_spread_bps * call_prob
+        + S::from_f64(18.0) * sig_y * S::from_f64(100.0);
+
+    EderingtonStockRefundingCallDelayMetrics {
+        optimal_call_threshold_spread_bps,
+        call_delay_option_value_pct,
+        callable_bond_price_pct,
+        yield_to_call_spread_bps,
+    }
+}
+
+#[cfg(test)]
+mod ederington_stock_refunding_call_delay_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn ederington_stock_refunding_call_delay_invariants_and_ad_parity() {
+        let x0 = [0.072, 0.052, 0.014, 0.022, 8.0];
+        let mk = |x: [f64; 5]| EderingtonStockRefundingCallDelaySpec {
+            bond_coupon_rate: x[0],
+            prevailing_refunding_yield: x[1],
+            interest_rate_volatility: x[2],
+            notice_and_refunding_friction: x[3],
+            remaining_maturity_years: x[4],
+        };
+        let base = evaluate_ederington_stock_refunding_call_optimal_delay_yield(&mk(x0));
+        assert!(base.optimal_call_threshold_spread_bps > 0.0);
+        assert!(base.call_delay_option_value_pct > 0.0);
+
+        let mut hi_vol = x0;
+        hi_vol[2] = 0.022;
+        let r_vol = evaluate_ederington_stock_refunding_call_optimal_delay_yield(&mk(hi_vol));
+        assert!(r_vol.optimal_call_threshold_spread_bps > base.optimal_call_threshold_spread_bps);
+
+        let dual_spec = EderingtonStockRefundingCallDelaySpec {
+            bond_coupon_rate: Dual::<5>::variable(x0[0], 0),
+            prevailing_refunding_yield: Dual::<5>::variable(x0[1], 1),
+            interest_rate_volatility: Dual::<5>::variable(x0[2], 2),
+            notice_and_refunding_friction: Dual::<5>::variable(x0[3], 3),
+            remaining_maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_ederington_stock_refunding_call_optimal_delay_yield(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_ederington_stock_refunding_call_optimal_delay_yield(&mk(xp))
+                .callable_bond_price_pct;
+            let ym = evaluate_ederington_stock_refunding_call_optimal_delay_yield(&mk(xm))
+                .callable_bond_price_pct;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.callable_bond_price_pct.d[i].abs() > 1e-9);
+            assert!((ad.callable_bond_price_pct.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -7520,3 +7520,118 @@ mod bernard_cui_discrete_variance_swap_tests {
         }
     }
 }
+
+/// Input specification for the Itkin & Carr (2010) generalized power quadratic-variation swap
+/// pricing model under Lévy processes (`evaluate_itkin_carr_generalized_power_levy_variance_swap`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ItkinCarrGeneralizedPowerVarswapSpec<S: Real> {
+    /// Continuous diffusive variance rate ($\sigma^2 > 0$).
+    pub diffusive_variance_rate: S,
+    /// Lévy jump arrival intensity ($\lambda_J > 0$).
+    pub jump_arrival_intensity: S,
+    /// Mean squared jump size ($\nu_2 = \mathbb{E}[J^2] > 0$).
+    pub mean_squared_jump_size: S,
+    /// Fourth jump moment ($\nu_4 = \mathbb{E}[J^4] > 0$).
+    pub fourth_jump_moment: S,
+    /// Power exponent applied to realized quadratic variation ($p > 0$, e.g., $p = 0.5$ for vol swap).
+    pub variation_power_exponent: S,
+    /// Swap maturity in years ($T > 0$).
+    pub maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_itkin_carr_generalized_power_levy_variance_swap`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ItkinCarrGeneralizedPowerVarswapMetrics<S: Real> {
+    /// Expected annualized quadratic variation ($\kappa_1 / T = \sigma^2 + \lambda_J \nu_2$).
+    pub expected_annualized_quadratic_variation: S,
+    /// Variance of realized quadratic variation over $[0, T]$ ($\kappa_2 = \lambda_J \nu_4 T$).
+    pub quadratic_variation_variance: S,
+    /// Fair strike of the generalized power-variation swap $\mathbb{E}[(\mathrm{QV}_T / T)^p]$.
+    pub fair_power_variation_strike: S,
+    /// Jensen / Lévy jump convexity adjustment $\mathbb{E}[(\mathrm{QV}_T / T)^p] - (\mathbb{E}[\mathrm{QV}_T / T])^p$.
+    pub power_convexity_adjustment: S,
+}
+
+/// Evaluates the Itkin & Carr (2010) generalized power quadratic-variation swap strike under
+/// Lévy jump processes via cumulant Taylor expansion (*Applied Mathematical Finance* 17(2), 167-196).
+pub fn evaluate_itkin_carr_generalized_power_levy_variance_swap<S: Real>(
+    spec: &ItkinCarrGeneralizedPowerVarswapSpec<S>,
+) -> ItkinCarrGeneralizedPowerVarswapMetrics<S> {
+    let sig2 = spec.diffusive_variance_rate.max_val(S::from_f64(1e-4));
+    let lam = spec.jump_arrival_intensity.max_val(S::from_f64(1e-4));
+    let nu2 = spec.mean_squared_jump_size.max_val(S::from_f64(1e-5));
+    let nu4 = spec.fourth_jump_moment.max_val(S::from_f64(1e-7));
+    let p = spec.variation_power_exponent.max_val(S::from_f64(0.1));
+    let t_mat = spec.maturity_years.max_val(S::from_f64(0.05));
+
+    let expected_annualized_quadratic_variation = sig2 + lam * nu2;
+    let quadratic_variation_variance = lam * nu4 * t_mat;
+    let annualized_qv_var = lam * nu4 / t_mat;
+    let base_power = expected_annualized_quadratic_variation.pow(p);
+    let rel_var = annualized_qv_var
+        / (expected_annualized_quadratic_variation * expected_annualized_quadratic_variation);
+    let power_convexity_adjustment = S::from_f64(0.5) * p * (p - S::one()) * base_power * rel_var;
+    let fair_power_variation_strike =
+        (base_power + power_convexity_adjustment).max_val(S::from_f64(1e-6));
+
+    ItkinCarrGeneralizedPowerVarswapMetrics {
+        expected_annualized_quadratic_variation,
+        quadratic_variation_variance,
+        fair_power_variation_strike,
+        power_convexity_adjustment,
+    }
+}
+
+#[cfg(test)]
+mod itkin_carr_generalized_power_varswap_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn itkin_carr_generalized_power_varswap_invariants_and_ad_parity() {
+        let x0 = [0.032, 1.8, 0.008, 0.00025, 0.5, 1.0];
+        let mk = |x: [f64; 6]| ItkinCarrGeneralizedPowerVarswapSpec {
+            diffusive_variance_rate: x[0],
+            jump_arrival_intensity: x[1],
+            mean_squared_jump_size: x[2],
+            fourth_jump_moment: x[3],
+            variation_power_exponent: x[4],
+            maturity_years: x[5],
+        };
+        let base = evaluate_itkin_carr_generalized_power_levy_variance_swap(&mk(x0));
+        // For p = 0.5 < 1 (volatility swap), concavity implies negative convexity adjustment:
+        assert!(base.power_convexity_adjustment < 0.0);
+        assert!(
+            base.fair_power_variation_strike < base.expected_annualized_quadratic_variation.sqrt()
+        );
+
+        let mut p_super = x0;
+        p_super[4] = 1.5;
+        let r_super = evaluate_itkin_carr_generalized_power_levy_variance_swap(&mk(p_super));
+        assert!(r_super.power_convexity_adjustment > 0.0);
+
+        let dual_spec = ItkinCarrGeneralizedPowerVarswapSpec {
+            diffusive_variance_rate: Dual::<6>::variable(x0[0], 0),
+            jump_arrival_intensity: Dual::<6>::variable(x0[1], 1),
+            mean_squared_jump_size: Dual::<6>::variable(x0[2], 2),
+            fourth_jump_moment: Dual::<6>::variable(x0[3], 3),
+            variation_power_exponent: Dual::<6>::variable(x0[4], 4),
+            maturity_years: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_itkin_carr_generalized_power_levy_variance_swap(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_itkin_carr_generalized_power_levy_variance_swap(&mk(xp))
+                .fair_power_variation_strike;
+            let ym = evaluate_itkin_carr_generalized_power_levy_variance_swap(&mk(xm))
+                .fair_power_variation_strike;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.fair_power_variation_strike.d[i].abs() > 1e-9);
+            assert!((ad.fair_power_variation_strike.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

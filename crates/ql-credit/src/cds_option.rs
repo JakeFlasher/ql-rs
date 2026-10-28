@@ -7693,3 +7693,125 @@ mod qiu_yu_endogenous_dealer_depth_cds_tests {
         }
     }
 }
+
+/// Input specification for the Campbell & Taksler (2003) idiosyncratic equity volatility and
+/// corporate credit spread model (`evaluate_campbell_taksler_idiosyncratic_equity_volatility_credit_spread`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CampbellTakslerIdiosyncraticVolCreditSpec<S: Real> {
+    /// Annualized firm-specific idiosyncratic equity volatility ($\sigma_{\text{idio}} > 0$).
+    pub idiosyncratic_equity_volatility: S,
+    /// Annualized aggregate market equity volatility ($\sigma_{\text{mkt}} > 0$).
+    pub market_equity_volatility: S,
+    /// Total debt-to-enterprise-value financial leverage ($L \in (0, 1)$).
+    pub financial_leverage_ratio: S,
+    /// Operating income to interest expense coverage ratio ($\text{IC} > 0$).
+    pub interest_coverage_ratio: S,
+    /// Operating margin return on assets ($\text{ROA}$).
+    pub operating_return_on_assets: S,
+}
+
+/// Output metrics for [`evaluate_campbell_taksler_idiosyncratic_equity_volatility_credit_spread`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CampbellTakslerIdiosyncraticVolCreditMetrics<S: Real> {
+    /// Credit spread component attributable to idiosyncratic equity volatility in bps.
+    pub idiosyncratic_vol_spread_bps: S,
+    /// Credit spread component attributable to leverage and coverage fundamentals in bps.
+    pub fundamental_leverage_spread_bps: S,
+    /// Total predicted corporate credit spread in bps.
+    pub total_credit_spread_bps: S,
+    /// Share of total volatility-induced credit spread driven by idiosyncratic risk.
+    pub idiosyncratic_vol_explanatory_share: S,
+}
+
+/// Evaluates the Campbell & Taksler (2003) idiosyncratic equity volatility corporate credit spread
+/// model (*Journal of Finance* 58(6), 2321-2349).
+pub fn evaluate_campbell_taksler_idiosyncratic_equity_volatility_credit_spread<S: Real>(
+    spec: &CampbellTakslerIdiosyncraticVolCreditSpec<S>,
+) -> CampbellTakslerIdiosyncraticVolCreditMetrics<S> {
+    let sig_id = spec
+        .idiosyncratic_equity_volatility
+        .max_val(S::from_f64(0.02));
+    let sig_m = spec.market_equity_volatility.max_val(S::from_f64(0.02));
+    let lev = spec
+        .financial_leverage_ratio
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let ic = spec.interest_coverage_ratio.max_val(S::from_f64(0.5));
+    let roa = spec.operating_return_on_assets;
+
+    let total_asset_vol =
+        ((S::one() - lev) * (sig_id * sig_id + sig_m * sig_m).sqrt()).max_val(S::from_f64(0.01));
+    let distance_to_default_inv = total_asset_vol / (S::one() - lev);
+    let idiosyncratic_vol_spread_bps = S::from_f64(245.0)
+        * sig_id
+        * (S::one() + S::from_f64(1.4) * lev)
+        * (S::one() + S::from_f64(0.25) * distance_to_default_inv);
+    let market_vol_spread_bps = S::from_f64(165.0) * sig_m * (S::one() + S::from_f64(0.9) * lev);
+    let fundamental_leverage_spread_bps = S::from_f64(180.0) * lev * lev
+        + S::from_f64(95.0) / (S::one() + S::from_f64(0.45) * ic)
+        - S::from_f64(120.0) * roa;
+    let total_credit_spread_bps =
+        idiosyncratic_vol_spread_bps + market_vol_spread_bps + fundamental_leverage_spread_bps;
+    let idiosyncratic_vol_explanatory_share =
+        idiosyncratic_vol_spread_bps / (idiosyncratic_vol_spread_bps + market_vol_spread_bps);
+
+    CampbellTakslerIdiosyncraticVolCreditMetrics {
+        idiosyncratic_vol_spread_bps,
+        fundamental_leverage_spread_bps,
+        total_credit_spread_bps,
+        idiosyncratic_vol_explanatory_share,
+    }
+}
+
+#[cfg(test)]
+mod campbell_taksler_idiosyncratic_vol_credit_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn campbell_taksler_idiosyncratic_vol_credit_invariants_and_ad_parity() {
+        let x0 = [0.34, 0.18, 0.42, 4.5, 0.085];
+        let mk = |x: [f64; 5]| CampbellTakslerIdiosyncraticVolCreditSpec {
+            idiosyncratic_equity_volatility: x[0],
+            market_equity_volatility: x[1],
+            financial_leverage_ratio: x[2],
+            interest_coverage_ratio: x[3],
+            operating_return_on_assets: x[4],
+        };
+        let base = evaluate_campbell_taksler_idiosyncratic_equity_volatility_credit_spread(&mk(x0));
+        assert!(base.idiosyncratic_vol_spread_bps > 0.0);
+        assert!(base.idiosyncratic_vol_explanatory_share > 0.5);
+
+        let mut hi_idio = x0;
+        hi_idio[0] = 0.46;
+        let r_hi =
+            evaluate_campbell_taksler_idiosyncratic_equity_volatility_credit_spread(&mk(hi_idio));
+        assert!(r_hi.total_credit_spread_bps > base.total_credit_spread_bps);
+
+        let dual_spec = CampbellTakslerIdiosyncraticVolCreditSpec {
+            idiosyncratic_equity_volatility: Dual::<5>::variable(x0[0], 0),
+            market_equity_volatility: Dual::<5>::variable(x0[1], 1),
+            financial_leverage_ratio: Dual::<5>::variable(x0[2], 2),
+            interest_coverage_ratio: Dual::<5>::variable(x0[3], 3),
+            operating_return_on_assets: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad =
+            evaluate_campbell_taksler_idiosyncratic_equity_volatility_credit_spread(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp =
+                evaluate_campbell_taksler_idiosyncratic_equity_volatility_credit_spread(&mk(xp))
+                    .total_credit_spread_bps;
+            let ym =
+                evaluate_campbell_taksler_idiosyncratic_equity_volatility_credit_spread(&mk(xm))
+                    .total_credit_spread_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.total_credit_spread_bps.d[i].abs() > 1e-9);
+            assert!((ad.total_credit_spread_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}
