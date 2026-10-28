@@ -60,6 +60,18 @@ impl BytecodeProgram {
     /// callers that deserialize or assemble opcodes should call this method
     /// before evaluation.
     pub fn validate(&self) -> Result<(), String> {
+        let mut previous_time = None;
+        for (index, &time) in self.times.iter().enumerate() {
+            if !time.is_finite() {
+                return Err(format!("event time {index} is not finite"));
+            }
+            if previous_time.is_some_and(|previous| time < previous) {
+                return Err(format!(
+                    "event time {index} is earlier than its predecessor"
+                ));
+            }
+            previous_time = Some(time);
+        }
         let mut depth = 0usize;
         for (pc, op) in self.ops.iter().enumerate() {
             let need = |depth: usize, required: usize, opname: &str| {
@@ -80,7 +92,13 @@ impl BytecodeProgram {
                         ));
                     }
                 }
-                OpCode::LoadConst(_) | OpCode::LoadSpot => depth += 1,
+                OpCode::LoadConst(value) => {
+                    if !value.is_finite() {
+                        return Err(format!("LoadConst at pc {pc} is not finite"));
+                    }
+                    depth += 1;
+                }
+                OpCode::LoadSpot => depth += 1,
                 OpCode::LoadVar(index) => {
                     if index >= self.num_vars {
                         return Err(format!(
@@ -109,15 +127,29 @@ impl BytecodeProgram {
                     need(depth, 2, "binary operation")?;
                     depth -= 1;
                 }
-                OpCode::SmoothStep(_) => {
+                OpCode::SmoothStep(width) => {
+                    if !width.is_finite() {
+                        return Err(format!("SmoothStep at pc {pc} has a non-finite width"));
+                    }
                     need(depth, 2, "SmoothStep")?;
                     depth -= 1;
                 }
-                OpCode::Pay { .. } => {
+                OpCode::Pay { discount_time } => {
+                    if !discount_time.is_finite() {
+                        return Err(format!("Pay at pc {pc} has a non-finite discount time"));
+                    }
                     need(depth, 1, "Pay")?;
                     depth -= 1;
                 }
-                OpCode::Autocall { .. } => {
+                OpCode::Autocall {
+                    barrier,
+                    half_width,
+                    discount_time,
+                } => {
+                    if !barrier.is_finite() || !half_width.is_finite() || !discount_time.is_finite()
+                    {
+                        return Err(format!("Autocall at pc {pc} has a non-finite parameter"));
+                    }
                     need(depth, 2, "Autocall")?;
                     depth -= 2;
                 }
