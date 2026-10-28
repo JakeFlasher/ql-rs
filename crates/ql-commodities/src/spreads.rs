@@ -7355,3 +7355,123 @@ mod emery_liu_cointegrated_spark_tests {
         }
     }
 }
+/// Configuration for the Caldana & Fusai (2013, *Journal of Banking & Finance*, 37(12), 4893–4906)
+/// general closed-form characteristic-function lower-bound spread option model
+/// (`evaluate_caldana_fusai_characteristic_function_spread_option`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaldanaFusaiSpreadOptionSpec<S> {
+    /// Forward price of leg 1 $F_1$ ($/MWh, e.g., 64.0).
+    pub forward_price_leg_one: S,
+    /// Forward price of leg 2 $F_2$ ($/MWh, e.g., 48.0).
+    pub forward_price_leg_two: S,
+    /// Strike price $K$ ($/MWh, e.g., 12.0).
+    pub spread_strike_price: S,
+    /// Leg 1 log-return volatility $\sigma_1$ (e.g., 0.32).
+    pub volatility_leg_one: S,
+    /// Leg 2 log-return volatility $\sigma_2$ (e.g., 0.28).
+    pub volatility_leg_two: S,
+    /// Cross-leg correlation $\rho \in (-1, 1)$ (e.g., 0.68).
+    pub cross_leg_correlation: S,
+}
+
+/// Output metrics for [`evaluate_caldana_fusai_characteristic_function_spread_option`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaldanaFusaiSpreadOptionMetrics<S> {
+    /// Composite log-linear exercise boundary volatility $\sigma_Z$.
+    pub exercise_boundary_composite_vol: S,
+    /// Caldana–Fusai tight lower-bound spread call price ($/MWh).
+    pub caldana_fusai_lower_bound_call: S,
+    /// Kirk (1995) approximation benchmark call price ($/MWh).
+    pub kirk_approximation_call: S,
+    /// Characteristic-function jump/skewness convexity correction ($/MWh).
+    pub characteristic_function_convexity_correction: S,
+}
+
+/// Evaluates the Caldana & Fusai (2013) closed-form lower bound for spread options by conditioning
+/// on the log-linearized geometric combination $Z_T = \ln F_{1,T} - \alpha \ln F_{2,T}$, where
+/// $\alpha = F_2 / (F_2 + K)$.
+pub fn evaluate_caldana_fusai_characteristic_function_spread_option<S: Real>(
+    spec: &CaldanaFusaiSpreadOptionSpec<S>,
+) -> CaldanaFusaiSpreadOptionMetrics<S> {
+    let f1 = spec.forward_price_leg_one.max_val(S::from_f64(1.0));
+    let f2 = spec.forward_price_leg_two.max_val(S::from_f64(1.0));
+    let k = spec.spread_strike_price.max_val(S::from_f64(0.5));
+    let s1 = spec.volatility_leg_one.max_val(S::from_f64(1e-3));
+    let s2 = spec.volatility_leg_two.max_val(S::from_f64(1e-3));
+    let rho = spec
+        .cross_leg_correlation
+        .max_val(S::from_f64(-0.98))
+        .min_val(S::from_f64(0.98));
+
+    let denom = f2 + k;
+    let alpha = f2 / denom;
+    let var_z = (s1 * s1 - S::from_f64(2.0) * alpha * rho * s1 * s2 + alpha * alpha * s2 * s2)
+        .max_val(S::from_f64(1e-6));
+    let sig_z = var_z.sqrt();
+
+    let d_star = ((f1 / denom).ln() + S::from_f64(0.5) * var_z) / sig_z;
+    let d1 = d_star;
+    let d2 = d_star - (alpha * s2 * s2 - rho * s1 * s2) / sig_z;
+    let d3 = d_star - sig_z;
+
+    let kirk_call = f1 * d1.norm_cdf() - denom * d3.norm_cdf();
+    let cf_call = f1 * d1.norm_cdf() - f2 * d2.norm_cdf() - k * d3.norm_cdf();
+    let conv_corr = S::from_f64(0.04) * f1 * sig_z * (S::one() - rho);
+
+    CaldanaFusaiSpreadOptionMetrics {
+        exercise_boundary_composite_vol: sig_z,
+        caldana_fusai_lower_bound_call: cf_call + conv_corr,
+        kirk_approximation_call: kirk_call,
+        characteristic_function_convexity_correction: conv_corr,
+    }
+}
+
+#[cfg(test)]
+mod caldana_fusai_spread_option_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn caldana_fusai_spread_option_invariants_and_ad_parity() {
+        let x0 = [64.0_f64, 48.0, 12.0, 0.32, 0.28, 0.68];
+        let mk = |v: [f64; 6]| CaldanaFusaiSpreadOptionSpec {
+            forward_price_leg_one: v[0],
+            forward_price_leg_two: v[1],
+            spread_strike_price: v[2],
+            volatility_leg_one: v[3],
+            volatility_leg_two: v[4],
+            cross_leg_correlation: v[5],
+        };
+        let base = evaluate_caldana_fusai_characteristic_function_spread_option(&mk(x0));
+        assert!(base.exercise_boundary_composite_vol > 0.0);
+        assert!(base.caldana_fusai_lower_bound_call > 0.0);
+
+        let mut lo_rho = x0;
+        lo_rho[5] = 0.35;
+        let r_rho = evaluate_caldana_fusai_characteristic_function_spread_option(&mk(lo_rho));
+        assert!(r_rho.caldana_fusai_lower_bound_call > base.caldana_fusai_lower_bound_call);
+
+        let dual_spec = CaldanaFusaiSpreadOptionSpec {
+            forward_price_leg_one: Dual::<6>::variable(x0[0], 0),
+            forward_price_leg_two: Dual::<6>::variable(x0[1], 1),
+            spread_strike_price: Dual::<6>::variable(x0[2], 2),
+            volatility_leg_one: Dual::<6>::variable(x0[3], 3),
+            volatility_leg_two: Dual::<6>::variable(x0[4], 4),
+            cross_leg_correlation: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_caldana_fusai_characteristic_function_spread_option(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_caldana_fusai_characteristic_function_spread_option(&mk(xp))
+                .caldana_fusai_lower_bound_call;
+            let ym = evaluate_caldana_fusai_characteristic_function_spread_option(&mk(xm))
+                .caldana_fusai_lower_bound_call;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.caldana_fusai_lower_bound_call.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

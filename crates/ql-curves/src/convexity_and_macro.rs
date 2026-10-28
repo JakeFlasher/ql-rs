@@ -6621,3 +6621,118 @@ mod ang_piazzesi_wei_gdp_yield_tests {
         }
     }
 }
+/// Configuration for the Bernanke, Reinhart & Sack (2004, *Brookings Papers on Economic Activity*,
+/// 2004(2), 1–100) unconventional monetary policy alternatives (forward guidance signaling and
+/// quantitative portfolio balance / Treasury supply duration extraction) yield curve model
+/// (`evaluate_bernanke_reinhart_sack_monetary_policy_alternatives_yield`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BernankeReinhartSackPolicyYieldSpec<S> {
+    /// Expected lower-bound policy hold horizon $T_{\text{ZLB}}$ (years, e.g., 2.2).
+    pub zlb_forward_guidance_horizon_years: S,
+    /// Unconstrained shadow / natural short rate $r_{\text{nat}}$ (e.g., 0.032).
+    pub unconstrained_natural_rate: S,
+    /// Central bank large-scale asset purchase share of duration supply $q_{\text{LSAP}} \in (0, 1)$ (e.g., 0.24).
+    pub lsap_duration_extraction_share: S,
+    /// Bond yield volatility $\sigma_y$ (e.g., 0.011).
+    pub bond_yield_volatility: S,
+    /// Target Treasury bond maturity $\tau$ (years, e.g., 10.0).
+    pub target_bond_maturity_years: S,
+}
+
+/// Output metrics for [`evaluate_bernanke_reinhart_sack_monetary_policy_alternatives_yield`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BernankeReinhartSackPolicyYieldMetrics<S> {
+    /// Expectations-channel forward guidance yield compression (bps).
+    pub forward_guidance_signaling_compression_bps: S,
+    /// Portfolio-balance duration-extraction term premium compression (bps).
+    pub portfolio_balance_lsap_compression_bps: S,
+    /// Total unconventional policy yield reduction (bps).
+    pub total_policy_yield_compression_bps: S,
+    /// Equilibrium 10-year Treasury yield under ZLB guidance and LSAPs.
+    pub equilibrium_policy_adjusted_yield: S,
+}
+
+/// Evaluates the Bernanke, Reinhart & Sack (2004) empirical and structural decomposition of
+/// monetary policy alternatives at the effective lower bound into a policy-expectations signaling
+/// channel (extending $T_{\text{ZLB}}$) and a portfolio-balance supply channel (extracting duration $q_{\text{LSAP}}$).
+pub fn evaluate_bernanke_reinhart_sack_monetary_policy_alternatives_yield<S: Real>(
+    spec: &BernankeReinhartSackPolicyYieldSpec<S>,
+) -> BernankeReinhartSackPolicyYieldMetrics<S> {
+    let t_zlb = spec
+        .zlb_forward_guidance_horizon_years
+        .max_val(S::from_f64(0.10));
+    let r_nat = spec.unconstrained_natural_rate.max_val(S::from_f64(0.002));
+    let q_lsap = spec
+        .lsap_duration_extraction_share
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(0.85));
+    let sig_y = spec.bond_yield_volatility.max_val(S::from_f64(1e-4));
+    let tau = spec.target_bond_maturity_years.max_val(S::from_f64(1.0));
+
+    let hold_weight = S::one() - (-t_zlb / tau).exp();
+    let fg_comp_bps = S::from_f64(10_000.0) * r_nat * hold_weight * S::from_f64(0.65);
+
+    let dur_risk = tau * sig_y;
+    let lsap_comp_bps = S::from_f64(10_000.0) * S::from_f64(0.28) * q_lsap * dur_risk;
+    let total_comp_bps = fg_comp_bps + lsap_comp_bps;
+
+    let base_tp = S::from_f64(0.38) * dur_risk;
+    let eq_yield = r_nat + base_tp - total_comp_bps / S::from_f64(10_000.0);
+
+    BernankeReinhartSackPolicyYieldMetrics {
+        forward_guidance_signaling_compression_bps: fg_comp_bps,
+        portfolio_balance_lsap_compression_bps: lsap_comp_bps,
+        total_policy_yield_compression_bps: total_comp_bps,
+        equilibrium_policy_adjusted_yield: eq_yield,
+    }
+}
+
+#[cfg(test)]
+mod bernanke_reinhart_sack_policy_yield_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn bernanke_reinhart_sack_policy_yield_invariants_and_ad_parity() {
+        let x0 = [2.2_f64, 0.032, 0.24, 0.011, 10.0];
+        let mk = |v: [f64; 5]| BernankeReinhartSackPolicyYieldSpec {
+            zlb_forward_guidance_horizon_years: v[0],
+            unconstrained_natural_rate: v[1],
+            lsap_duration_extraction_share: v[2],
+            bond_yield_volatility: v[3],
+            target_bond_maturity_years: v[4],
+        };
+        let base = evaluate_bernanke_reinhart_sack_monetary_policy_alternatives_yield(&mk(x0));
+        assert!(base.forward_guidance_signaling_compression_bps > 0.0);
+        assert!(base.portfolio_balance_lsap_compression_bps > 0.0);
+        assert!(base.equilibrium_policy_adjusted_yield > 0.0);
+
+        let mut hi_lsap = x0;
+        hi_lsap[2] = 0.40;
+        let r_lsap =
+            evaluate_bernanke_reinhart_sack_monetary_policy_alternatives_yield(&mk(hi_lsap));
+        assert!(r_lsap.equilibrium_policy_adjusted_yield < base.equilibrium_policy_adjusted_yield);
+
+        let dual_spec = BernankeReinhartSackPolicyYieldSpec {
+            zlb_forward_guidance_horizon_years: Dual::<5>::variable(x0[0], 0),
+            unconstrained_natural_rate: Dual::<5>::variable(x0[1], 1),
+            lsap_duration_extraction_share: Dual::<5>::variable(x0[2], 2),
+            bond_yield_volatility: Dual::<5>::variable(x0[3], 3),
+            target_bond_maturity_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_bernanke_reinhart_sack_monetary_policy_alternatives_yield(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_bernanke_reinhart_sack_monetary_policy_alternatives_yield(&mk(xp))
+                .total_policy_yield_compression_bps;
+            let ym = evaluate_bernanke_reinhart_sack_monetary_policy_alternatives_yield(&mk(xm))
+                .total_policy_yield_compression_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.total_policy_yield_compression_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

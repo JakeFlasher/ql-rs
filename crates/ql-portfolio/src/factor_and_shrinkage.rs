@@ -7174,3 +7174,114 @@ mod ferguson_shockley_debt_proxy_tests {
         }
     }
 }
+/// Configuration for the Campbell, Polk & Vuolteenaho (2010, *Review of Financial Studies*, 23(1), 305–344)
+/// "Growth or Glamour" firm-level cash-flow vs. discount-rate fundamental beta decomposition
+/// (`evaluate_campbell_polk_vuolteenaho_growth_or_glamour_beta`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CampbellPolkVuolteenahoFundamentalBetaConfig<S> {
+    /// Firm accounting profitability (ROE) sensitivity to aggregate cash-flow news $\beta_{\text{ROA,CF}}$ (e.g., 0.42).
+    pub firm_cash_flow_news_beta: S,
+    /// Firm valuation multiple sensitivity to aggregate discount-rate news $\beta_{\text{P/E,DR}}$ (e.g., 0.78).
+    pub firm_discount_rate_news_beta: S,
+    /// Firm book-to-market value characteristic $B / M$ (e.g., 0.85).
+    pub book_to_market_ratio: S,
+    /// Investor relative risk aversion coefficient $\gamma_{\text{ICAPM}}$ (e.g., 6.5).
+    pub icapm_risk_aversion_gamma: S,
+    /// Aggregate market variance $\sigma_M^2$ (e.g., 0.025).
+    pub aggregate_market_variance: S,
+}
+
+/// Output report for [`evaluate_campbell_polk_vuolteenaho_growth_or_glamour_beta`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CampbellPolkVuolteenahoFundamentalBetaReport<S> {
+    /// Fundamental cash-flow ("bad") beta $\beta_{i,\text{CF}}$.
+    pub fundamental_cash_flow_beta: S,
+    /// Fundamental discount-rate ("good") beta $\beta_{i,\text{DR}}$.
+    pub fundamental_discount_rate_beta: S,
+    /// Total CAPM market beta $\beta_i = \beta_{i,\text{CF}} + \beta_{i,\text{DR}}$.
+    pub total_capm_beta: S,
+    /// Two-beta ICAPM expected equity risk premium (bps).
+    pub two_beta_icapm_premium_bps: S,
+}
+
+/// Evaluates the Campbell, Polk & Vuolteenaho (2010) "Growth or Glamour" model, showing that
+/// value and growth stocks' cash-flow and discount-rate betas are determined by underlying firm
+/// fundamentals (accounting profitability co-movement) rather than irrational sentiment alone,
+/// with cash-flow beta commanding a $\gamma$-times higher price of risk than discount-rate beta.
+pub fn evaluate_campbell_polk_vuolteenaho_growth_or_glamour_beta<S: Real>(
+    cfg: &CampbellPolkVuolteenahoFundamentalBetaConfig<S>,
+) -> CampbellPolkVuolteenahoFundamentalBetaReport<S> {
+    let b_cf0 = cfg.firm_cash_flow_news_beta.max_val(S::from_f64(0.02));
+    let b_dr0 = cfg.firm_discount_rate_news_beta.max_val(S::from_f64(0.02));
+    let bm = cfg.book_to_market_ratio.max_val(S::from_f64(0.10));
+    let gam = cfg.icapm_risk_aversion_gamma.max_val(S::from_f64(1.2));
+    let var_m = cfg.aggregate_market_variance.max_val(S::from_f64(1e-4));
+
+    let beta_cf = b_cf0 * (S::from_f64(0.65) + S::from_f64(0.45) * bm);
+    let beta_dr = b_dr0 * (S::from_f64(1.25) - S::from_f64(0.25) * bm).max_val(S::from_f64(0.15));
+    let total_beta = beta_cf + beta_dr;
+
+    let erp_bps = S::from_f64(10_000.0) * var_m * (gam * beta_cf + beta_dr);
+
+    CampbellPolkVuolteenahoFundamentalBetaReport {
+        fundamental_cash_flow_beta: beta_cf,
+        fundamental_discount_rate_beta: beta_dr,
+        total_capm_beta: total_beta,
+        two_beta_icapm_premium_bps: erp_bps,
+    }
+}
+
+#[cfg(test)]
+mod campbell_polk_vuolteenaho_fundamental_beta_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn campbell_polk_vuolteenaho_fundamental_beta_invariants_and_ad_parity() {
+        let x0 = [0.42_f64, 0.78, 0.85, 6.5, 0.025];
+        let mk = |v: [f64; 5]| CampbellPolkVuolteenahoFundamentalBetaConfig {
+            firm_cash_flow_news_beta: v[0],
+            firm_discount_rate_news_beta: v[1],
+            book_to_market_ratio: v[2],
+            icapm_risk_aversion_gamma: v[3],
+            aggregate_market_variance: v[4],
+        };
+        let base = evaluate_campbell_polk_vuolteenaho_growth_or_glamour_beta(&mk(x0));
+        assert!(base.fundamental_cash_flow_beta > 0.0);
+        assert!(base.fundamental_discount_rate_beta > 0.0);
+        assert!(
+            (base.fundamental_cash_flow_beta + base.fundamental_discount_rate_beta
+                - base.total_capm_beta)
+                .abs()
+                < 1e-12
+        );
+
+        let mut hi_bm = x0;
+        hi_bm[2] = 1.25;
+        let r_bm = evaluate_campbell_polk_vuolteenaho_growth_or_glamour_beta(&mk(hi_bm));
+        assert!(r_bm.fundamental_cash_flow_beta > base.fundamental_cash_flow_beta);
+        assert!(r_bm.two_beta_icapm_premium_bps > base.two_beta_icapm_premium_bps);
+
+        let dual_cfg = CampbellPolkVuolteenahoFundamentalBetaConfig {
+            firm_cash_flow_news_beta: Dual::<5>::variable(x0[0], 0),
+            firm_discount_rate_news_beta: Dual::<5>::variable(x0[1], 1),
+            book_to_market_ratio: Dual::<5>::variable(x0[2], 2),
+            icapm_risk_aversion_gamma: Dual::<5>::variable(x0[3], 3),
+            aggregate_market_variance: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_campbell_polk_vuolteenaho_growth_or_glamour_beta(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_campbell_polk_vuolteenaho_growth_or_glamour_beta(&mk(xp))
+                .two_beta_icapm_premium_bps;
+            let ym = evaluate_campbell_polk_vuolteenaho_growth_or_glamour_beta(&mk(xm))
+                .two_beta_icapm_premium_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.two_beta_icapm_premium_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

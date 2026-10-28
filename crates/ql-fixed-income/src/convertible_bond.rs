@@ -4369,3 +4369,123 @@ mod loncarski_ter_horst_veld_convertible_tests {
         }
     }
 }
+/// Configuration for the Choi, Getmansky & Tookes (2009, *Review of Financial Studies*, 22(6), 2271–2310)
+/// convertible bond issuance, delta-hedging short-selling flow, and underlying equity liquidity
+/// externality model (`evaluate_choi_getmansky_tookes_convertible_arbitrage_liquidity`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChoiGetmanskyTookesConvertibleLiquiditySpec<S> {
+    /// Convertible bond issue size relative to equity market cap $I_{\text{CB}} / E$ (e.g., 0.08).
+    pub convertible_issue_to_equity_cap: S,
+    /// Convertible arbitrage fund participation share $\phi_{\text{arb}} \in (0, 1)$ (e.g., 0.72).
+    pub arbitrageur_participation_share: S,
+    /// Initial Black–Scholes conversion delta $\Delta_0 \in (0, 1)$ (e.g., 0.58).
+    pub initial_conversion_delta: S,
+    /// Underlying stock return volatility $\sigma_S$ (e.g., 0.34).
+    pub underlying_stock_volatility: S,
+    /// Pre-issuance baseline Amihud illiquidity bps $\Lambda_0$ (bps, e.g., 18.0).
+    pub baseline_stock_illiquidity_bps: S,
+}
+
+/// Output metrics for [`evaluate_choi_getmansky_tookes_convertible_arbitrage_liquidity`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChoiGetmanskyTookesConvertibleLiquidityMetrics<S> {
+    /// Issuance-date delta-hedge short-selling pressure (% of shares outstanding).
+    pub issuance_short_selling_flow_pct: S,
+    /// Issuance-date temporary stock price pressure discount (bps).
+    pub issuance_stock_price_pressure_bps: S,
+    /// Subsequent gamma-rebalancing liquidity improvement (% reduction in illiquidity).
+    pub gamma_rebalancing_liquidity_improvement_pct: S,
+    /// Post-issuance equilibrium stock illiquidity (bps).
+    pub post_issuance_stock_illiquidity_bps: S,
+}
+
+/// Evaluates the Choi, Getmansky & Tookes (2009) convertible arbitrage liquidity model, showing
+/// that initial delta-hedge short selling creates negative issuance-date stock price pressure,
+/// while subsequent contrarian dynamic gamma rebalancing by convertible arbitrageurs improves
+/// underlying equity market liquidity and lowers return volatility.
+pub fn evaluate_choi_getmansky_tookes_convertible_arbitrage_liquidity<S: Real>(
+    spec: &ChoiGetmanskyTookesConvertibleLiquiditySpec<S>,
+) -> ChoiGetmanskyTookesConvertibleLiquidityMetrics<S> {
+    let iss = spec
+        .convertible_issue_to_equity_cap
+        .max_val(S::from_f64(0.005));
+    let phi = spec
+        .arbitrageur_participation_share
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.98));
+    let delta0 = spec
+        .initial_conversion_delta
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+    let sig = spec.underlying_stock_volatility.max_val(S::from_f64(0.05));
+    let illiq0 = spec
+        .baseline_stock_illiquidity_bps
+        .max_val(S::from_f64(1.0));
+
+    let short_flow_pct = S::from_f64(100.0) * iss * phi * delta0;
+    let price_press_bps = S::from_f64(8.5) * short_flow_pct * (S::one() + sig);
+
+    let gamma_proxy = S::from_f64(4.0) * delta0 * (S::one() - delta0);
+    let liq_imp_frac =
+        S::from_f64(0.55) * phi * gamma_proxy * (S::one() - (-S::from_f64(8.0) * iss * sig).exp());
+    let liq_imp_pct = S::from_f64(100.0) * liq_imp_frac;
+    let post_illiq = illiq0 * (S::one() - liq_imp_frac);
+
+    ChoiGetmanskyTookesConvertibleLiquidityMetrics {
+        issuance_short_selling_flow_pct: short_flow_pct,
+        issuance_stock_price_pressure_bps: price_press_bps,
+        gamma_rebalancing_liquidity_improvement_pct: liq_imp_pct,
+        post_issuance_stock_illiquidity_bps: post_illiq,
+    }
+}
+
+#[cfg(test)]
+mod choi_getmansky_tookes_convertible_liquidity_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn choi_getmansky_tookes_convertible_liquidity_invariants_and_ad_parity() {
+        let x0 = [0.08_f64, 0.72, 0.58, 0.34, 18.0];
+        let mk = |v: [f64; 5]| ChoiGetmanskyTookesConvertibleLiquiditySpec {
+            convertible_issue_to_equity_cap: v[0],
+            arbitrageur_participation_share: v[1],
+            initial_conversion_delta: v[2],
+            underlying_stock_volatility: v[3],
+            baseline_stock_illiquidity_bps: v[4],
+        };
+        let base = evaluate_choi_getmansky_tookes_convertible_arbitrage_liquidity(&mk(x0));
+        assert!(base.issuance_short_selling_flow_pct > 0.0);
+        assert!(base.gamma_rebalancing_liquidity_improvement_pct > 0.0);
+        assert!(base.post_issuance_stock_illiquidity_bps < x0[4]);
+
+        let mut hi_phi = x0;
+        hi_phi[1] = 0.88;
+        let r_phi = evaluate_choi_getmansky_tookes_convertible_arbitrage_liquidity(&mk(hi_phi));
+        assert!(
+            r_phi.post_issuance_stock_illiquidity_bps < base.post_issuance_stock_illiquidity_bps
+        );
+
+        let dual_spec = ChoiGetmanskyTookesConvertibleLiquiditySpec {
+            convertible_issue_to_equity_cap: Dual::<5>::variable(x0[0], 0),
+            arbitrageur_participation_share: Dual::<5>::variable(x0[1], 1),
+            initial_conversion_delta: Dual::<5>::variable(x0[2], 2),
+            underlying_stock_volatility: Dual::<5>::variable(x0[3], 3),
+            baseline_stock_illiquidity_bps: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_choi_getmansky_tookes_convertible_arbitrage_liquidity(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_choi_getmansky_tookes_convertible_arbitrage_liquidity(&mk(xp))
+                .post_issuance_stock_illiquidity_bps;
+            let ym = evaluate_choi_getmansky_tookes_convertible_arbitrage_liquidity(&mk(xm))
+                .post_issuance_stock_illiquidity_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.post_issuance_stock_illiquidity_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

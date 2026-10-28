@@ -6281,3 +6281,108 @@ mod sarno_valente_evolving_fx_tests {
         }
     }
 }
+/// Configuration for the Froot & Ramadorai (2005, *Journal of Finance*, 60(3), 1535–1566)
+/// institutional cross-border portfolio flow, transitory price pressure, and Campbell–Shiller
+/// currency return decomposition model (`evaluate_froot_ramadorai_institutional_cross_border_fx_flow`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrootRamadoraiInstitutionalFxFlowSpec<S> {
+    /// Standardized cross-border institutional net purchase flow $f_t$ (z-score, e.g., 1.45).
+    pub standardized_institutional_flow: S,
+    /// Real interest rate differential innovation $\Delta(r_d - r_f)$ (e.g., 0.012).
+    pub real_interest_rate_differential_shock: S,
+    /// Flow price-pressure impact coefficient $\lambda_{\text{flow}}$ (bps per sd, e.g., 42.0).
+    pub flow_price_pressure_lambda_bps: S,
+    /// Transitory expected-return reversal decay speed $\phi_{\text{rev}}$ (e.g., 0.38).
+    pub expected_return_decay_speed: S,
+}
+
+/// Output metrics for [`evaluate_froot_ramadorai_institutional_cross_border_fx_flow`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrootRamadoraiInstitutionalFxFlowMetrics<S> {
+    /// Short-horizon contemporaneous flow-driven appreciation (bps).
+    pub short_horizon_flow_appreciation_bps: S,
+    /// Permanent intrinsic-value cash-flow/interest-rate news component (bps).
+    pub permanent_intrinsic_value_news_bps: S,
+    /// Transitory expected-excess-return discount-rate news component (bps).
+    pub transitory_expected_return_news_bps: S,
+    /// Long-horizon cumulative currency return after flow reversal (bps).
+    pub long_horizon_post_reversal_return_bps: S,
+}
+
+/// Evaluates the Froot & Ramadorai (2005) decomposition of currency returns into permanent
+/// intrinsic-value news (real interest-rate differentials) and transitory expected-return news
+/// driven by cross-border institutional investor flows.
+pub fn evaluate_froot_ramadorai_institutional_cross_border_fx_flow<S: Real>(
+    spec: &FrootRamadoraiInstitutionalFxFlowSpec<S>,
+) -> FrootRamadoraiInstitutionalFxFlowMetrics<S> {
+    let flow = spec.standardized_institutional_flow;
+    let ir_shock = spec.real_interest_rate_differential_shock;
+    let lam = spec
+        .flow_price_pressure_lambda_bps
+        .max_val(S::from_f64(1.0));
+    let phi_rev = spec
+        .expected_return_decay_speed
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.95));
+
+    let short_app_bps = lam * flow * (S::one() + S::from_f64(0.20) * (S::one() - phi_rev));
+    let perm_news_bps = S::from_f64(10_000.0) * ir_shock / (S::from_f64(0.15) + phi_rev);
+    let trans_news_bps = short_app_bps * (S::one() - S::from_f64(0.25) * phi_rev);
+    let long_ret_bps = perm_news_bps + short_app_bps - trans_news_bps;
+
+    FrootRamadoraiInstitutionalFxFlowMetrics {
+        short_horizon_flow_appreciation_bps: short_app_bps,
+        permanent_intrinsic_value_news_bps: perm_news_bps,
+        transitory_expected_return_news_bps: trans_news_bps,
+        long_horizon_post_reversal_return_bps: long_ret_bps,
+    }
+}
+
+#[cfg(test)]
+mod froot_ramadorai_institutional_fx_flow_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn froot_ramadorai_institutional_fx_flow_invariants_and_ad_parity() {
+        let x0 = [1.45_f64, 0.012, 42.0, 0.38];
+        let mk = |v: [f64; 4]| FrootRamadoraiInstitutionalFxFlowSpec {
+            standardized_institutional_flow: v[0],
+            real_interest_rate_differential_shock: v[1],
+            flow_price_pressure_lambda_bps: v[2],
+            expected_return_decay_speed: v[3],
+        };
+        let base = evaluate_froot_ramadorai_institutional_cross_border_fx_flow(&mk(x0));
+        assert!(base.short_horizon_flow_appreciation_bps > 0.0);
+        assert!(base.permanent_intrinsic_value_news_bps > 0.0);
+        assert!(base.transitory_expected_return_news_bps > 0.0);
+
+        let mut hi_flow = x0;
+        hi_flow[0] = 2.10;
+        let r_flow = evaluate_froot_ramadorai_institutional_cross_border_fx_flow(&mk(hi_flow));
+        assert!(
+            r_flow.short_horizon_flow_appreciation_bps > base.short_horizon_flow_appreciation_bps
+        );
+
+        let dual_spec = FrootRamadoraiInstitutionalFxFlowSpec {
+            standardized_institutional_flow: Dual::<4>::variable(x0[0], 0),
+            real_interest_rate_differential_shock: Dual::<4>::variable(x0[1], 1),
+            flow_price_pressure_lambda_bps: Dual::<4>::variable(x0[2], 2),
+            expected_return_decay_speed: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_froot_ramadorai_institutional_cross_border_fx_flow(&dual_spec);
+        let h = 1e-6;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_froot_ramadorai_institutional_cross_border_fx_flow(&mk(xp))
+                .long_horizon_post_reversal_return_bps;
+            let ym = evaluate_froot_ramadorai_institutional_cross_border_fx_flow(&mk(xm))
+                .long_horizon_post_reversal_return_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.long_horizon_post_reversal_return_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

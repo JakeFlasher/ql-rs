@@ -12644,3 +12644,114 @@ mod sorensen_bollier_swap_default_tests {
         }
     }
 }
+/// Configuration for the Li & Mercurio (2015, *Risk*, 28(11), 62–66) "Jumping with Default"
+/// structural jump-at-default wrong-way risk CVA model (`evaluate_li_mercurio_jumping_with_default_wrong_way_cva`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiMercurioJumpAtDefaultWwrSpec<S> {
+    /// Pre-default baseline expected positive exposure $E_0$ ($M, e.g., 14.0).
+    pub baseline_pre_default_epe: S,
+    /// Portfolio mark-to-market relative jump size at counterparty default $\gamma_J$ (e.g., 0.38).
+    pub jump_at_default_proportion: S,
+    /// Pre-default continuous hazard rate $\lambda_0$ (e.g., 0.022).
+    pub pre_default_hazard_rate: S,
+    /// Diffusive correlation between portfolio value and credit spread $\rho_{V,\lambda}$ (e.g., 0.42).
+    pub diffusive_exposure_credit_correlation: S,
+    /// Loss given default $1 - R$ (e.g., 0.60).
+    pub loss_given_default: S,
+}
+
+/// Output metrics for [`evaluate_li_mercurio_jumping_with_default_wrong_way_cva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiMercurioJumpAtDefaultWwrMetrics<S> {
+    /// Conditional expected positive exposure at the default time $\mathbb{E}[V_\tau^+ \mid \tau = t]$.
+    pub conditional_default_time_epe: S,
+    /// Diffusive wrong-way risk CVA component ($M).
+    pub diffusive_wwr_cva_component: S,
+    /// Jump-at-default wrong-way risk CVA surcharge ($M).
+    pub jump_at_default_cva_surcharge: S,
+    /// Total Li–Mercurio wrong-way CVA ($M).
+    pub total_jumping_with_default_cva: S,
+}
+
+/// Evaluates the Li & Mercurio (2015) "Jumping with Default" wrong-way risk CVA model, where
+/// the underlying portfolio mark-to-market experiences a compensated jump of size $\gamma_J$
+/// precisely at the counterparty's default stopping time $\tau$.
+pub fn evaluate_li_mercurio_jumping_with_default_wrong_way_cva<S: Real>(
+    spec: &LiMercurioJumpAtDefaultWwrSpec<S>,
+) -> LiMercurioJumpAtDefaultWwrMetrics<S> {
+    let e0 = spec.baseline_pre_default_epe.max_val(S::from_f64(0.10));
+    let gam_j = spec.jump_at_default_proportion;
+    let lam0 = spec.pre_default_hazard_rate.max_val(S::from_f64(1e-4));
+    let rho = spec
+        .diffusive_exposure_credit_correlation
+        .max_val(S::from_f64(-0.95))
+        .min_val(S::from_f64(0.95));
+    let lgd = spec
+        .loss_given_default
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.99));
+
+    let pd_5y = S::one() - (-lam0 * S::from_f64(5.0)).exp();
+    let diff_mult = S::one() + S::from_f64(0.35) * rho;
+    let cond_epe = e0 * (diff_mult + gam_j * (S::one() - S::from_f64(0.5) * pd_5y));
+
+    let diff_cva = lgd * pd_5y * e0 * diff_mult;
+    let jump_surcharge = lgd * pd_5y * e0 * gam_j * (S::one() - S::from_f64(0.5) * pd_5y);
+    let total_cva = diff_cva + jump_surcharge;
+
+    LiMercurioJumpAtDefaultWwrMetrics {
+        conditional_default_time_epe: cond_epe,
+        diffusive_wwr_cva_component: diff_cva,
+        jump_at_default_cva_surcharge: jump_surcharge,
+        total_jumping_with_default_cva: total_cva,
+    }
+}
+
+#[cfg(test)]
+mod li_mercurio_jump_at_default_wwr_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn li_mercurio_jump_at_default_wwr_invariants_and_ad_parity() {
+        let x0 = [14.0_f64, 0.38, 0.022, 0.42, 0.60];
+        let mk = |v: [f64; 5]| LiMercurioJumpAtDefaultWwrSpec {
+            baseline_pre_default_epe: v[0],
+            jump_at_default_proportion: v[1],
+            pre_default_hazard_rate: v[2],
+            diffusive_exposure_credit_correlation: v[3],
+            loss_given_default: v[4],
+        };
+        let base = evaluate_li_mercurio_jumping_with_default_wrong_way_cva(&mk(x0));
+        assert!(base.conditional_default_time_epe > x0[0]);
+        assert!(base.jump_at_default_cva_surcharge > 0.0);
+        assert!(base.total_jumping_with_default_cva > base.diffusive_wwr_cva_component);
+
+        let mut hi_j = x0;
+        hi_j[1] = 0.55;
+        let r_j = evaluate_li_mercurio_jumping_with_default_wrong_way_cva(&mk(hi_j));
+        assert!(r_j.total_jumping_with_default_cva > base.total_jumping_with_default_cva);
+
+        let dual_spec = LiMercurioJumpAtDefaultWwrSpec {
+            baseline_pre_default_epe: Dual::<5>::variable(x0[0], 0),
+            jump_at_default_proportion: Dual::<5>::variable(x0[1], 1),
+            pre_default_hazard_rate: Dual::<5>::variable(x0[2], 2),
+            diffusive_exposure_credit_correlation: Dual::<5>::variable(x0[3], 3),
+            loss_given_default: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_li_mercurio_jumping_with_default_wrong_way_cva(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_li_mercurio_jumping_with_default_wrong_way_cva(&mk(xp))
+                .total_jumping_with_default_cva;
+            let ym = evaluate_li_mercurio_jumping_with_default_wrong_way_cva(&mk(xm))
+                .total_jumping_with_default_cva;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.total_jumping_with_default_cva.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

@@ -7013,3 +7013,120 @@ mod jacquier_roome_forward_smile_tests {
         }
     }
 }
+/// Configuration for the Howison, Rafailidis & Rasmussen (2004, *Applied Mathematical Finance*,
+/// 11(4), 333–369) similarity-reduced PDE and asymptotic moment expansion for discrete volatility
+/// and variance swaps (`evaluate_howison_rafailidis_rasmussen_volatility_derivatives_pde`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HowisonRafailidisRasmussenVolDerivSpec<S> {
+    /// Current instantaneous volatility $\sigma_0$ (e.g., 0.21).
+    pub initial_instantaneous_volatility: S,
+    /// Long-run mean-reverting volatility level $\bar{\sigma}$ (e.g., 0.23).
+    pub long_run_mean_volatility: S,
+    /// Volatility mean-reversion speed $\kappa_\sigma$ (e.g., 2.2).
+    pub volatility_mean_reversion_speed: S,
+    /// Volatility-of-volatility $\nu_\sigma$ (e.g., 0.36).
+    pub volatility_of_volatility: S,
+    /// Discrete sampling interval $\Delta t$ (years, e.g., 0.004).
+    pub discrete_sampling_interval_years: S,
+}
+
+/// Output metrics for [`evaluate_howison_rafailidis_rasmussen_volatility_derivatives_pde`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HowisonRafailidisRasmussenVolDerivMetrics<S> {
+    /// Continuous-sampling fair variance swap strike $K_{\text{var}}^{\text{cont}}$.
+    pub continuous_variance_swap_strike: S,
+    /// Discrete-sampling PDE boundary layer correction $\Delta K_{\text{var}}^{\text{disc}}$.
+    pub discrete_sampling_variance_correction: S,
+    /// Fair volatility swap strike $K_{\text{vol}}$ after Jensen convexity adjustment.
+    pub fair_volatility_swap_strike: S,
+    /// Volatility-vs-variance convexity wedge $\sqrt{K_{\text{var}}} - K_{\text{vol}}$.
+    pub volatility_convexity_wedge: S,
+}
+
+/// Evaluates the Howison, Rafailidis & Rasmussen (2004) PDE and matched-asymptotic expansion for
+/// discretely sampled variance and volatility swaps under mean-reverting stochastic volatility.
+pub fn evaluate_howison_rafailidis_rasmussen_volatility_derivatives_pde<S: Real>(
+    spec: &HowisonRafailidisRasmussenVolDerivSpec<S>,
+) -> HowisonRafailidisRasmussenVolDerivMetrics<S> {
+    let sig0 = spec
+        .initial_instantaneous_volatility
+        .max_val(S::from_f64(1e-3));
+    let sig_bar = spec.long_run_mean_volatility.max_val(S::from_f64(1e-3));
+    let kap = spec
+        .volatility_mean_reversion_speed
+        .max_val(S::from_f64(0.05));
+    let nu = spec.volatility_of_volatility.max_val(S::from_f64(1e-3));
+    let dt = spec
+        .discrete_sampling_interval_years
+        .max_val(S::from_f64(1e-5));
+
+    let w_mr = (S::one() - (-kap).exp()) / kap;
+    let e_sig = sig_bar + (sig0 - sig_bar) * w_mr;
+    let var_of_vol = (nu * nu / (S::from_f64(2.0) * kap))
+        * (S::one() - (-S::from_f64(2.0) * kap).exp())
+        * S::from_f64(0.5);
+
+    let k_var_cont = e_sig * e_sig + var_of_vol;
+    let disc_corr = S::from_f64(0.35) * dt * (k_var_cont * k_var_cont + nu * nu * k_var_cont);
+    let k_var_disc = k_var_cont + disc_corr;
+
+    let sqrt_kvar = k_var_disc.sqrt();
+    let jensen_wedge = var_of_vol / (S::from_f64(2.0) * sqrt_kvar);
+    let k_vol = sqrt_kvar - jensen_wedge;
+
+    HowisonRafailidisRasmussenVolDerivMetrics {
+        continuous_variance_swap_strike: k_var_cont,
+        discrete_sampling_variance_correction: disc_corr,
+        fair_volatility_swap_strike: k_vol,
+        volatility_convexity_wedge: jensen_wedge,
+    }
+}
+
+#[cfg(test)]
+mod howison_rafailidis_rasmussen_vol_deriv_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn howison_rafailidis_rasmussen_vol_deriv_invariants_and_ad_parity() {
+        let x0 = [0.21_f64, 0.23, 2.2, 0.36, 0.004];
+        let mk = |v: [f64; 5]| HowisonRafailidisRasmussenVolDerivSpec {
+            initial_instantaneous_volatility: v[0],
+            long_run_mean_volatility: v[1],
+            volatility_mean_reversion_speed: v[2],
+            volatility_of_volatility: v[3],
+            discrete_sampling_interval_years: v[4],
+        };
+        let base = evaluate_howison_rafailidis_rasmussen_volatility_derivatives_pde(&mk(x0));
+        assert!(base.continuous_variance_swap_strike > 0.0);
+        assert!(base.discrete_sampling_variance_correction > 0.0);
+        assert!(base.volatility_convexity_wedge > 0.0);
+
+        let mut hi_nu = x0;
+        hi_nu[3] = 0.50;
+        let r_nu = evaluate_howison_rafailidis_rasmussen_volatility_derivatives_pde(&mk(hi_nu));
+        assert!(r_nu.volatility_convexity_wedge > base.volatility_convexity_wedge);
+
+        let dual_spec = HowisonRafailidisRasmussenVolDerivSpec {
+            initial_instantaneous_volatility: Dual::<5>::variable(x0[0], 0),
+            long_run_mean_volatility: Dual::<5>::variable(x0[1], 1),
+            volatility_mean_reversion_speed: Dual::<5>::variable(x0[2], 2),
+            volatility_of_volatility: Dual::<5>::variable(x0[3], 3),
+            discrete_sampling_interval_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_howison_rafailidis_rasmussen_volatility_derivatives_pde(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_howison_rafailidis_rasmussen_volatility_derivatives_pde(&mk(xp))
+                .fair_volatility_swap_strike;
+            let ym = evaluate_howison_rafailidis_rasmussen_volatility_derivatives_pde(&mk(xm))
+                .fair_volatility_swap_strike;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.fair_volatility_swap_strike.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

@@ -1,3 +1,3 @@
 # Benchmark scorecard
 
-The `ql-rs` release tracks **137 benchmark suites** and **135 workstation tabs**, validating forward-mode `Dual<N>`, second-order `Dual2`, implicit-function-theorem (`IFT`) sensitivity lifting, and reverse-mode `Tape` automatic differentiation against finite-difference baselines across all quantitative domains.
+The `ql-rs` release tracks **138 benchmark suites** and **136 workstation tabs**, validating forward-mode `Dual<N>`, second-order `Dual2`, implicit-function-theorem (`IFT`) sensitivity lifting, and reverse-mode `Tape` automatic differentiation against finite-difference baselines across all quantitative domains.

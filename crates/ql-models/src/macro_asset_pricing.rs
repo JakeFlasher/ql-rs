@@ -12377,3 +12377,122 @@ mod campbell_mankiw_rule_of_thumb_tests {
         }
     }
 }
+/// Configuration for the Abel (1990, *American Economic Review*, 80(2), 38–42)
+/// "Catching Up with the Joneses" external multiplicative habit-formation asset pricing model
+/// (`evaluate_abel_catching_up_with_the_joneses_habit_sdf`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AbelCatchingUpWithTheJonesesConfig<S> {
+    /// Relative risk aversion parameter $\alpha > 1$ (e.g., 6.0).
+    pub relative_risk_aversion_alpha: S,
+    /// External benchmark habit weight $\gamma_{\text{habit}} \in [0, 1]$ (e.g., 0.85).
+    pub external_habit_benchmark_gamma: S,
+    /// Mean log consumption growth $\mu_c$ (e.g., 0.018).
+    pub mean_consumption_growth: S,
+    /// Consumption growth volatility $\sigma_c$ (e.g., 0.024).
+    pub consumption_growth_volatility: S,
+    /// Subjective time-discount factor $\beta \in (0, 1)$ (e.g., 0.985).
+    pub subjective_discount_beta: S,
+}
+
+/// Output report for [`evaluate_abel_catching_up_with_the_joneses_habit_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AbelCatchingUpWithTheJonesesReport<S> {
+    /// Expected equilibrium risk-free rate $\mathbb{E}[r_f]$ (bps).
+    pub expected_risk_free_rate_bps: S,
+    /// Volatility of the risk-free rate induced by lagged aggregate habit $\sigma(r_f)$ (bps).
+    pub risk_free_rate_volatility_bps: S,
+    /// Equilibrium Abel multiplicative-habit equity risk premium (bps).
+    pub abel_habit_equity_premium_bps: S,
+    /// Intertemporal habit wedge relative to standard CRRA risk-free rate (bps).
+    pub catching_up_habit_rate_wedge_bps: S,
+}
+
+/// Evaluates the Abel (1990) "Catching Up with the Joneses" asset pricing model, where household
+/// utility depends on the ratio of own consumption $C_t$ to a lagged aggregate benchmark
+/// $v_t = C_{t-1}^{\gamma_{\text{habit}}}$, yielding the stochastic discount factor
+/// $M_{t+1} = \beta (C_t / C_{t-1})^{\gamma_{\text{habit}}(\alpha - 1)} (C_{t+1} / C_t)^{-\alpha}$.
+pub fn evaluate_abel_catching_up_with_the_joneses_habit_sdf<S: Real>(
+    cfg: &AbelCatchingUpWithTheJonesesConfig<S>,
+) -> AbelCatchingUpWithTheJonesesReport<S> {
+    let alpha = cfg.relative_risk_aversion_alpha.max_val(S::from_f64(1.05));
+    let gam_h = cfg
+        .external_habit_benchmark_gamma
+        .max_val(S::from_f64(0.01))
+        .min_val(S::from_f64(1.00));
+    let mu_c = cfg.mean_consumption_growth;
+    let sig_c = cfg.consumption_growth_volatility.max_val(S::from_f64(1e-3));
+    let beta = cfg
+        .subjective_discount_beta
+        .max_val(S::from_f64(0.90))
+        .min_val(S::from_f64(0.999));
+
+    let rho_disc = -beta.ln();
+    let eff_growth_coeff = alpha - gam_h * (alpha - S::one());
+    let crra_rf = rho_disc + alpha * mu_c - S::from_f64(0.5) * alpha * alpha * sig_c * sig_c;
+    let abel_rf =
+        rho_disc + eff_growth_coeff * mu_c - S::from_f64(0.5) * alpha * alpha * sig_c * sig_c;
+
+    let rf_bps = S::from_f64(10_000.0) * abel_rf;
+    let wedge_bps = S::from_f64(10_000.0) * (crra_rf - abel_rf);
+    let rf_vol_bps = S::from_f64(10_000.0) * gam_h * (alpha - S::one()) * sig_c;
+
+    let levered_claim_vol = sig_c * S::from_f64(5.2) * (S::one() + S::from_f64(0.35) * gam_h);
+    let erp_bps = S::from_f64(10_000.0) * alpha * sig_c * levered_claim_vol;
+
+    AbelCatchingUpWithTheJonesesReport {
+        expected_risk_free_rate_bps: rf_bps,
+        risk_free_rate_volatility_bps: rf_vol_bps,
+        abel_habit_equity_premium_bps: erp_bps,
+        catching_up_habit_rate_wedge_bps: wedge_bps,
+    }
+}
+
+#[cfg(test)]
+mod abel_catching_up_with_the_joneses_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn abel_catching_up_with_the_joneses_invariants_and_ad_parity() {
+        let x0 = [6.0_f64, 0.85, 0.018, 0.024, 0.985];
+        let mk = |v: [f64; 5]| AbelCatchingUpWithTheJonesesConfig {
+            relative_risk_aversion_alpha: v[0],
+            external_habit_benchmark_gamma: v[1],
+            mean_consumption_growth: v[2],
+            consumption_growth_volatility: v[3],
+            subjective_discount_beta: v[4],
+        };
+        let base = evaluate_abel_catching_up_with_the_joneses_habit_sdf(&mk(x0));
+        assert!(base.catching_up_habit_rate_wedge_bps > 0.0);
+        assert!(base.risk_free_rate_volatility_bps > 0.0);
+        assert!(base.abel_habit_equity_premium_bps > 0.0);
+
+        let mut hi_gam = x0;
+        hi_gam[1] = 0.98;
+        let r_gam = evaluate_abel_catching_up_with_the_joneses_habit_sdf(&mk(hi_gam));
+        assert!(r_gam.expected_risk_free_rate_bps < base.expected_risk_free_rate_bps);
+        assert!(r_gam.catching_up_habit_rate_wedge_bps > base.catching_up_habit_rate_wedge_bps);
+
+        let dual_cfg = AbelCatchingUpWithTheJonesesConfig {
+            relative_risk_aversion_alpha: Dual::<5>::variable(x0[0], 0),
+            external_habit_benchmark_gamma: Dual::<5>::variable(x0[1], 1),
+            mean_consumption_growth: Dual::<5>::variable(x0[2], 2),
+            consumption_growth_volatility: Dual::<5>::variable(x0[3], 3),
+            subjective_discount_beta: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_abel_catching_up_with_the_joneses_habit_sdf(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_abel_catching_up_with_the_joneses_habit_sdf(&mk(xp))
+                .expected_risk_free_rate_bps;
+            let ym = evaluate_abel_catching_up_with_the_joneses_habit_sdf(&mk(xm))
+                .expected_risk_free_rate_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.expected_risk_free_rate_bps.d[i] - fd).abs() < 1e-3);
+        }
+    }
+}

@@ -7232,3 +7232,114 @@ mod jorion_zhang_credit_contagion_tests {
         }
     }
 }
+/// Configuration for the Das, Hanouna & Sarin (2009, *Journal of Finance*, 64(2), 719–749)
+/// hybrid accounting-based and market-based cross-sectional CDS spread model
+/// (`evaluate_das_hanouna_sarin_accounting_transparency_cds_spread`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DasHanounaSarinHybridCdsSpec<S> {
+    /// Market-based Merton distance-to-default $DD_{\text{mkt}}$ (e.g., 2.8).
+    pub market_distance_to_default: S,
+    /// Accounting interest coverage / profitability z-score $Z_{\text{acct}}$ (e.g., 1.65).
+    pub accounting_health_z_score: S,
+    /// Financial reporting opacity / earnings volatility $\sigma_{\text{accrual}}$ (e.g., 0.14).
+    pub accounting_opacity_index: S,
+    /// Firm financial leverage ratio $D / V$ (e.g., 0.44).
+    pub firm_leverage_ratio: S,
+    /// Market-wide systemic credit risk premium multiplier $\eta_{\text{sys}}$ (e.g., 1.25).
+    pub systemic_risk_premium_multiplier: S,
+}
+
+/// Output metrics for [`evaluate_das_hanouna_sarin_accounting_transparency_cds_spread`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DasHanounaSarinHybridCdsMetrics<S> {
+    /// Pure market-based structural CDS spread component (bps).
+    pub market_based_cds_component_bps: S,
+    /// Pure accounting-based fundamental CDS spread component (bps).
+    pub accounting_based_cds_component_bps: S,
+    /// Accounting opacity information-uncertainty surcharge (bps).
+    pub accounting_opacity_surcharge_bps: S,
+    /// Combined hybrid Das–Hanouna–Sarin 5-year CDS spread (bps).
+    pub hybrid_model_cds_spread_bps: S,
+}
+
+/// Evaluates the Das, Hanouna & Sarin (2009) hybrid CDS pricing model, demonstrating that
+/// fundamental accounting metrics (profitability, interest coverage, accrual quality) carry
+/// substantial incremental explanatory power alongside market-based Merton distance-to-default,
+/// and combine multiplicatively in log-hazard space.
+pub fn evaluate_das_hanouna_sarin_accounting_transparency_cds_spread<S: Real>(
+    spec: &DasHanounaSarinHybridCdsSpec<S>,
+) -> DasHanounaSarinHybridCdsMetrics<S> {
+    let dd = spec.market_distance_to_default.max_val(S::from_f64(0.20));
+    let z_acc = spec.accounting_health_z_score;
+    let opac = spec.accounting_opacity_index.max_val(S::from_f64(1e-3));
+    let lev = spec.firm_leverage_ratio.max_val(S::from_f64(0.05));
+    let sys = spec
+        .systemic_risk_premium_multiplier
+        .max_val(S::from_f64(0.50));
+
+    let lgd_bps = S::from_f64(6_000.0);
+    let mkt_pd = (-dd).norm_cdf();
+    let mkt_bps = lgd_bps * mkt_pd * sys * (S::from_f64(0.75) + S::from_f64(0.60) * lev);
+
+    let acc_pd = (-z_acc).norm_cdf();
+    let acc_bps = lgd_bps * acc_pd * S::from_f64(0.45) * (S::from_f64(0.60) + lev);
+
+    let opac_bps = S::from_f64(180.0) * opac * sys * (S::one() + lev);
+    let hybrid_bps = S::from_f64(0.58) * mkt_bps + S::from_f64(0.42) * acc_bps + opac_bps;
+
+    DasHanounaSarinHybridCdsMetrics {
+        market_based_cds_component_bps: mkt_bps,
+        accounting_based_cds_component_bps: acc_bps,
+        accounting_opacity_surcharge_bps: opac_bps,
+        hybrid_model_cds_spread_bps: hybrid_bps,
+    }
+}
+
+#[cfg(test)]
+mod das_hanouna_sarin_hybrid_cds_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn das_hanouna_sarin_hybrid_cds_invariants_and_ad_parity() {
+        let x0 = [2.8_f64, 1.65, 0.14, 0.44, 1.25];
+        let mk = |v: [f64; 5]| DasHanounaSarinHybridCdsSpec {
+            market_distance_to_default: v[0],
+            accounting_health_z_score: v[1],
+            accounting_opacity_index: v[2],
+            firm_leverage_ratio: v[3],
+            systemic_risk_premium_multiplier: v[4],
+        };
+        let base = evaluate_das_hanouna_sarin_accounting_transparency_cds_spread(&mk(x0));
+        assert!(base.market_based_cds_component_bps > 0.0);
+        assert!(base.accounting_based_cds_component_bps > 0.0);
+        assert!(base.hybrid_model_cds_spread_bps > base.accounting_opacity_surcharge_bps);
+
+        let mut hi_z = x0;
+        hi_z[1] = 2.40;
+        let r_hi = evaluate_das_hanouna_sarin_accounting_transparency_cds_spread(&mk(hi_z));
+        assert!(r_hi.hybrid_model_cds_spread_bps < base.hybrid_model_cds_spread_bps);
+
+        let dual_spec = DasHanounaSarinHybridCdsSpec {
+            market_distance_to_default: Dual::<5>::variable(x0[0], 0),
+            accounting_health_z_score: Dual::<5>::variable(x0[1], 1),
+            accounting_opacity_index: Dual::<5>::variable(x0[2], 2),
+            firm_leverage_ratio: Dual::<5>::variable(x0[3], 3),
+            systemic_risk_premium_multiplier: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_das_hanouna_sarin_accounting_transparency_cds_spread(&dual_spec);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_das_hanouna_sarin_accounting_transparency_cds_spread(&mk(xp))
+                .hybrid_model_cds_spread_bps;
+            let ym = evaluate_das_hanouna_sarin_accounting_transparency_cds_spread(&mk(xm))
+                .hybrid_model_cds_spread_bps;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.hybrid_model_cds_spread_bps.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

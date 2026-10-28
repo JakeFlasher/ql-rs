@@ -12021,3 +12021,116 @@ mod gobbi_mancini_jump_covariation_tests {
         }
     }
 }
+/// Configuration for the Barndorff-Nielsen, Shephard & Winkel (2006, *Stochastic Processes and
+/// their Applications*, 116(5), 796–806) multipower variation limit theorem under Lévy and
+/// infinite-activity jumps (`evaluate_barndorff_nielsen_shephard_winkel_levy_multipower_variation`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarndorffNielsenShephardWinkelMpvConfig<S> {
+    /// Integrated diffusive variance $\int_0^T \sigma_s^2 ds$ (e.g., 0.032).
+    pub integrated_diffusive_variance: S,
+    /// Integrated quarticity $\int_0^T \sigma_s^4 ds$ (e.g., 0.0014).
+    pub integrated_quarticity: S,
+    /// Blumenthal–Getoor jump activity index $\beta_{\text{BG}} \in (0, 2)$ (e.g., 0.85).
+    pub blumenthal_getoor_jump_index: S,
+    /// Maximum adjacent power order $\max(r_1, \dots, r_m) \in (0, 1)$ (e.g., 0.50).
+    pub max_adjacent_power_order: S,
+    /// Intraday sampling frequency $M$ (e.g., 78.0).
+    pub intraday_sampling_frequency: S,
+}
+
+/// Output report for [`evaluate_barndorff_nielsen_shephard_winkel_levy_multipower_variation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarndorffNielsenShephardWinkelMpvReport<S> {
+    /// Jump-robust realized multipower variation estimate $\widehat{MPV}_M$.
+    pub realized_multipower_variation: S,
+    /// Finite-sample infinite-activity jump bias $\text{Bias}_{\text{BG}}(M)$.
+    pub finite_sample_jump_activity_bias: S,
+    /// Asymptotic CLT variance of the multipower variation estimator.
+    pub asymptotic_mpv_clt_variance: S,
+    /// CLT-robust condition margin $2 - \beta_{\text{BG}} / (2 - \max r_j)$.
+    pub clt_robustness_margin: S,
+}
+
+/// Evaluates the Barndorff-Nielsen, Shephard & Winkel (2006) limit theorem for realized multipower
+/// variation in the presence of jumps of Blumenthal–Getoor activity index $\beta_{\text{BG}}$,
+/// quantifying both the asymptotic Gaussian CLT variance when $\max r_j < 1$ and the finite-sample
+/// jump bias scaling as $M^{-(1 - \max r_j / 2)}$.
+pub fn evaluate_barndorff_nielsen_shephard_winkel_levy_multipower_variation<S: Real>(
+    cfg: &BarndorffNielsenShephardWinkelMpvConfig<S>,
+) -> BarndorffNielsenShephardWinkelMpvReport<S> {
+    let iv = cfg.integrated_diffusive_variance.max_val(S::from_f64(1e-4));
+    let iq = cfg.integrated_quarticity.max_val(S::from_f64(1e-6));
+    let beta_bg = cfg
+        .blumenthal_getoor_jump_index
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(1.85));
+    let r_max = cfg
+        .max_adjacent_power_order
+        .max_val(S::from_f64(0.10))
+        .min_val(S::from_f64(0.95));
+    let m_freq = cfg.intraday_sampling_frequency.max_val(S::from_f64(10.0));
+
+    let decay_exp = S::one() - S::from_f64(0.5) * r_max * beta_bg;
+    let jump_bias = S::from_f64(0.08) * iv * beta_bg * (-decay_exp * m_freq.ln()).exp();
+    let mpv_est = iv + jump_bias;
+
+    let theta_mpv = S::from_f64(2.609) + S::from_f64(0.45) * r_max * r_max;
+    let clt_var = theta_mpv * iq / m_freq;
+    let clt_margin = S::from_f64(2.0) - beta_bg / (S::from_f64(2.0) - r_max);
+
+    BarndorffNielsenShephardWinkelMpvReport {
+        realized_multipower_variation: mpv_est,
+        finite_sample_jump_activity_bias: jump_bias,
+        asymptotic_mpv_clt_variance: clt_var,
+        clt_robustness_margin: clt_margin,
+    }
+}
+
+#[cfg(test)]
+mod barndorff_nielsen_shephard_winkel_mpv_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn barndorff_nielsen_shephard_winkel_mpv_invariants_and_ad_parity() {
+        let x0 = [0.032_f64, 0.0014, 0.85, 0.50, 78.0];
+        let mk = |v: [f64; 5]| BarndorffNielsenShephardWinkelMpvConfig {
+            integrated_diffusive_variance: v[0],
+            integrated_quarticity: v[1],
+            blumenthal_getoor_jump_index: v[2],
+            max_adjacent_power_order: v[3],
+            intraday_sampling_frequency: v[4],
+        };
+        let base = evaluate_barndorff_nielsen_shephard_winkel_levy_multipower_variation(&mk(x0));
+        assert!(base.realized_multipower_variation > x0[0]);
+        assert!(base.finite_sample_jump_activity_bias > 0.0);
+        assert!(base.clt_robustness_margin > 0.0);
+
+        let mut hi_m = x0;
+        hi_m[4] = 390.0;
+        let r_m = evaluate_barndorff_nielsen_shephard_winkel_levy_multipower_variation(&mk(hi_m));
+        assert!(r_m.finite_sample_jump_activity_bias < base.finite_sample_jump_activity_bias);
+
+        let dual_cfg = BarndorffNielsenShephardWinkelMpvConfig {
+            integrated_diffusive_variance: Dual::<5>::variable(x0[0], 0),
+            integrated_quarticity: Dual::<5>::variable(x0[1], 1),
+            blumenthal_getoor_jump_index: Dual::<5>::variable(x0[2], 2),
+            max_adjacent_power_order: Dual::<5>::variable(x0[3], 3),
+            intraday_sampling_frequency: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_barndorff_nielsen_shephard_winkel_levy_multipower_variation(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_barndorff_nielsen_shephard_winkel_levy_multipower_variation(&mk(xp))
+                .realized_multipower_variation;
+            let ym = evaluate_barndorff_nielsen_shephard_winkel_levy_multipower_variation(&mk(xm))
+                .realized_multipower_variation;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.realized_multipower_variation.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

@@ -10432,3 +10432,125 @@ mod seppi_upstairs_block_equilibrium_tests {
         }
     }
 }
+/// Configuration for the Barclay & Warner (1993, *Journal of Financial Economics*, 34(3), 281–305)
+/// stealth-trading hypothesis and cumulative price-change concentration in medium-size trades
+/// (`evaluate_barclay_warner_stealth_trading_medium_lot_concentration`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarclayWarnerStealthTradingConfig<S> {
+    /// Private information advantage intensity $\theta_{\text{info}} > 0$ (e.g., 1.35).
+    pub private_information_intensity: S,
+    /// Small-lot fixed ticket/commission cost (bps, e.g., 14.0).
+    pub small_lot_fixed_ticket_cost_bps: S,
+    /// Large-block market maker detection penalty (bps, e.g., 32.0).
+    pub large_block_detection_penalty_bps: S,
+    /// Medium-size trade share of total trade count $p_{\text{med}} \in (0, 1)$ (e.g., 0.38).
+    pub medium_size_trade_count_share: S,
+}
+
+/// Output report for [`evaluate_barclay_warner_stealth_trading_medium_lot_concentration`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarclayWarnerStealthTradingReport<S> {
+    /// Fraction of cumulative stock price change occurring on medium-size trades.
+    pub medium_lot_cumulative_price_change_share: S,
+    /// Disproportionate price-impact ratio $\text{Share}(\Delta P_{\text{med}}) / p_{\text{med}}$.
+    pub medium_lot_disproportionate_impact_ratio: S,
+    /// Cumulative price-change share on small retail trades.
+    pub small_lot_price_change_share: S,
+    /// Cumulative price-change share on large block trades.
+    pub large_block_price_change_share: S,
+}
+
+/// Evaluates the Barclay & Warner (1993) stealth-trading hypothesis, where privately informed
+/// traders avoid both small trades (due to fixed ticket costs) and large blocks (which reveal
+/// order size to specialists), concentrating informed order flow and cumulative price discovery
+/// disproportionately in medium-size trades (500–9,900 shares).
+pub fn evaluate_barclay_warner_stealth_trading_medium_lot_concentration<S: Real>(
+    cfg: &BarclayWarnerStealthTradingConfig<S>,
+) -> BarclayWarnerStealthTradingReport<S> {
+    let th_info = cfg.private_information_intensity.max_val(S::from_f64(0.10));
+    let c_small = cfg
+        .small_lot_fixed_ticket_cost_bps
+        .max_val(S::from_f64(1.0));
+    let c_large = cfg
+        .large_block_detection_penalty_bps
+        .max_val(S::from_f64(1.0));
+    let p_med = cfg
+        .medium_size_trade_count_share
+        .max_val(S::from_f64(0.05))
+        .min_val(S::from_f64(0.85));
+
+    let w_med =
+        p_med * (S::from_f64(0.55) * th_info + S::from_f64(0.015) * (c_small + c_large)).exp();
+    let w_small = (S::one() - p_med) * S::from_f64(0.5) * (-c_small / S::from_f64(25.0)).exp();
+    let w_large = (S::one() - p_med) * S::from_f64(0.5) * (-c_large / S::from_f64(35.0)).exp();
+    let total_w = w_med + w_small + w_large;
+
+    let sh_med = w_med / total_w;
+    let sh_small = w_small / total_w;
+    let sh_large = w_large / total_w;
+    let disp_ratio = sh_med / p_med;
+
+    BarclayWarnerStealthTradingReport {
+        medium_lot_cumulative_price_change_share: sh_med,
+        medium_lot_disproportionate_impact_ratio: disp_ratio,
+        small_lot_price_change_share: sh_small,
+        large_block_price_change_share: sh_large,
+    }
+}
+
+#[cfg(test)]
+mod barclay_warner_stealth_trading_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn barclay_warner_stealth_trading_invariants_and_ad_parity() {
+        let x0 = [1.35_f64, 14.0, 32.0, 0.38];
+        let mk = |v: [f64; 4]| BarclayWarnerStealthTradingConfig {
+            private_information_intensity: v[0],
+            small_lot_fixed_ticket_cost_bps: v[1],
+            large_block_detection_penalty_bps: v[2],
+            medium_size_trade_count_share: v[3],
+        };
+        let base = evaluate_barclay_warner_stealth_trading_medium_lot_concentration(&mk(x0));
+        assert!(base.medium_lot_cumulative_price_change_share > x0[3]);
+        assert!(base.medium_lot_disproportionate_impact_ratio > 1.0);
+        assert!(
+            (base.medium_lot_cumulative_price_change_share
+                + base.small_lot_price_change_share
+                + base.large_block_price_change_share
+                - 1.0)
+                .abs()
+                < 1e-12
+        );
+
+        let mut hi_info = x0;
+        hi_info[0] = 1.90;
+        let r_info = evaluate_barclay_warner_stealth_trading_medium_lot_concentration(&mk(hi_info));
+        assert!(
+            r_info.medium_lot_cumulative_price_change_share
+                > base.medium_lot_cumulative_price_change_share
+        );
+
+        let dual_cfg = BarclayWarnerStealthTradingConfig {
+            private_information_intensity: Dual::<4>::variable(x0[0], 0),
+            small_lot_fixed_ticket_cost_bps: Dual::<4>::variable(x0[1], 1),
+            large_block_detection_penalty_bps: Dual::<4>::variable(x0[2], 2),
+            medium_size_trade_count_share: Dual::<4>::variable(x0[3], 3),
+        };
+        let ad = evaluate_barclay_warner_stealth_trading_medium_lot_concentration(&dual_cfg);
+        let h = 1e-6;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_barclay_warner_stealth_trading_medium_lot_concentration(&mk(xp))
+                .medium_lot_disproportionate_impact_ratio;
+            let ym = evaluate_barclay_warner_stealth_trading_medium_lot_concentration(&mk(xm))
+                .medium_lot_disproportionate_impact_ratio;
+            let fd = (yp - ym) / (2.0 * h);
+            assert!((ad.medium_lot_disproportionate_impact_ratio.d[i] - fd).abs() < 1e-5);
+        }
+    }
+}

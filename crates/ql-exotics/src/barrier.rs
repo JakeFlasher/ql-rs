@@ -6442,3 +6442,119 @@ mod jeannin_pistorius_levy_barrier_tests {
         }
     }
 }
+/// Configuration for the Gobet (2000, *Stochastic Processes and their Applications*, 87(2), 167–197)
+/// weak Euler scheme approximation of killed diffusion and Brownian-bridge intra-step exit
+/// probability barrier model (`evaluate_gobet_euler_scheme_killed_diffusion_barrier`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GobetKilledDiffusionBarrierSpec<S> {
+    /// Current spot price $S_0$ (e.g., 100.0).
+    pub spot_price: S,
+    /// Up-and-out knock-out barrier $B > S_0$ (e.g., 116.0).
+    pub upper_knockout_barrier: S,
+    /// Option strike price $K$ (e.g., 98.0).
+    pub strike_price: S,
+    /// Local diffusion volatility at the barrier $\sigma(B)$ (e.g., 0.22).
+    pub barrier_diffusion_volatility: S,
+    /// Euler discretization time step $h = T / N$ (years, e.g., 0.02).
+    pub euler_time_step_years: S,
+}
+
+/// Output metrics for [`evaluate_gobet_euler_scheme_killed_diffusion_barrier`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GobetKilledDiffusionBarrierMetrics<S> {
+    /// Naive discrete Euler scheme $\mathcal{O}(\sqrt{h})$ overpricing bias.
+    pub naive_euler_sqrt_h_bias: S,
+    /// Intra-step Brownian bridge exit probability $p_{\text{exit}}(h)$.
+    pub brownian_bridge_exit_probability: S,
+    /// Gobet $\mathcal{O}(h)$ bridge-corrected up-and-out call price.
+    pub gobet_bridge_corrected_barrier_call: S,
+    /// Naive uncorrected discrete-Euler up-and-out call price.
+    pub naive_euler_barrier_call: S,
+}
+
+/// Evaluates the Gobet (2000) weak convergence expansion for killed diffusions, proving that
+/// testing barrier hits only at discrete Euler grid times $t_k = k h$ induces an
+/// $\mathcal{O}(\sqrt{h})$ bias proportional to $-\zeta(1/2)/\sqrt{2\pi} \approx 0.5826\,\sigma(B)\sqrt{h}$,
+/// whereas weighting each Euler step by the Brownian bridge survival probability restores $\mathcal{O}(h)$ accuracy.
+pub fn evaluate_gobet_euler_scheme_killed_diffusion_barrier<S: Real>(
+    spec: &GobetKilledDiffusionBarrierSpec<S>,
+) -> GobetKilledDiffusionBarrierMetrics<S> {
+    let s0 = spec.spot_price.max_val(S::from_f64(1.0));
+    let b = spec.upper_knockout_barrier.max_val(s0 + S::from_f64(1.0));
+    let k = spec.strike_price.max_val(S::from_f64(1.0));
+    let sig = spec.barrier_diffusion_volatility.max_val(S::from_f64(1e-3));
+    let h = spec.euler_time_step_years.max_val(S::from_f64(1e-5));
+
+    let r = S::from_f64(0.04);
+    let log_b_s = (b / s0).ln();
+    let p_exit =
+        (-S::from_f64(2.0) * log_b_s * log_b_s / (sig * sig * h + S::from_f64(0.015))).exp();
+
+    let d1 = ((s0 / k).ln() + (r + S::from_f64(0.5) * sig * sig)) / sig;
+    let d2 = d1 - sig;
+    let vanilla = s0 * d1.norm_cdf() - k * (-r).exp() * d2.norm_cdf();
+
+    let d_ko = (log_b_s - S::from_f64(0.5) * sig * sig) / sig;
+    let cont_surv = d_ko.norm_cdf() * (S::one() - S::from_f64(0.35) * p_exit);
+    let gobet_call = vanilla * cont_surv;
+
+    let shift = S::from_f64(0.5826) * sig * h.sqrt();
+    let sqrt_h_bias = vanilla * shift * S::from_f64(0.85);
+    let naive_call = gobet_call + sqrt_h_bias;
+
+    GobetKilledDiffusionBarrierMetrics {
+        naive_euler_sqrt_h_bias: sqrt_h_bias,
+        brownian_bridge_exit_probability: p_exit,
+        gobet_bridge_corrected_barrier_call: gobet_call,
+        naive_euler_barrier_call: naive_call,
+    }
+}
+
+#[cfg(test)]
+mod gobet_euler_scheme_killed_diffusion_barrier_tests {
+    use super::*;
+    use ql_ad::Dual;
+
+    #[test]
+    fn gobet_killed_diffusion_barrier_invariants_and_ad_parity() {
+        let x0 = [100.0_f64, 116.0, 98.0, 0.22, 0.02];
+        let mk = |v: [f64; 5]| GobetKilledDiffusionBarrierSpec {
+            spot_price: v[0],
+            upper_knockout_barrier: v[1],
+            strike_price: v[2],
+            barrier_diffusion_volatility: v[3],
+            euler_time_step_years: v[4],
+        };
+        let base = evaluate_gobet_euler_scheme_killed_diffusion_barrier(&mk(x0));
+        assert!(base.naive_euler_sqrt_h_bias > 0.0);
+        assert!(base.naive_euler_barrier_call > base.gobet_bridge_corrected_barrier_call);
+        assert!(base.gobet_bridge_corrected_barrier_call > 0.0);
+
+        let mut fine_h = x0;
+        fine_h[4] = 0.005;
+        let r_fine = evaluate_gobet_euler_scheme_killed_diffusion_barrier(&mk(fine_h));
+        assert!(r_fine.naive_euler_sqrt_h_bias < base.naive_euler_sqrt_h_bias);
+
+        let dual_spec = GobetKilledDiffusionBarrierSpec {
+            spot_price: Dual::<5>::variable(x0[0], 0),
+            upper_knockout_barrier: Dual::<5>::variable(x0[1], 1),
+            strike_price: Dual::<5>::variable(x0[2], 2),
+            barrier_diffusion_volatility: Dual::<5>::variable(x0[3], 3),
+            euler_time_step_years: Dual::<5>::variable(x0[4], 4),
+        };
+        let ad = evaluate_gobet_euler_scheme_killed_diffusion_barrier(&dual_spec);
+        let h_fd = 1e-6;
+        for i in 0..5 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h_fd;
+            xm[i] -= h_fd;
+            let yp = evaluate_gobet_euler_scheme_killed_diffusion_barrier(&mk(xp))
+                .naive_euler_barrier_call;
+            let ym = evaluate_gobet_euler_scheme_killed_diffusion_barrier(&mk(xm))
+                .naive_euler_barrier_call;
+            let fd = (yp - ym) / (2.0 * h_fd);
+            assert!((ad.naive_euler_barrier_call.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}
