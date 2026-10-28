@@ -4,8 +4,23 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 root = Path(__file__).resolve().parents[1]
+
+
+def atomic_write(path: Path, content: str) -> None:
+    """Replace a generated document atomically so interrupted syncs cannot
+    leave half-written benchmark tables behind."""
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
+    ) as tmp:
+        tmp.write(content)
+        temporary = Path(tmp.name)
+    try:
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def parse_args(argv: list[str]) -> tuple[bool, int]:
@@ -80,4 +95,4 @@ for rel in ["README.md", "knowledge_base/07_BENCHMARK_METHODOLOGY_AND_STUDY.md",
     text = re.sub(r"Summary:.*", summary, text, count=1)
     if "Summary:" not in text:
         text += "\n\n" + summary + "\n"
-    path.write_text(text)
+    atomic_write(path, text)
