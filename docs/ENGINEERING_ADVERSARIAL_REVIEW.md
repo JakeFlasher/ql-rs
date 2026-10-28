@@ -74,11 +74,13 @@ all NaNs to one value, which is sensible for a key but cannot substitute for
 input validation. This conflicts with a “zero-hashing” design preference if
 that phrase means “no hash-based decisions.”
 
-**No algorithm change was made.** The existing hash/cache behavior must be
-replaced or strengthened in a separate, explicitly approved design change
-(for example, exact dependency fingerprints plus a collision check). Until
-then, the cache is an optimization and must not be the sole source of truth in
-an audit-critical valuation path.
+**Safe action taken:** `PortfolioDag::clear_all_caches` and
+`try_evaluate_portfolio_uncached` provide an explicit verification path that
+does not consult hash-based caches. The default cache behavior remains fast,
+but must be replaced or strengthened in a separate, explicitly approved
+design change (for example, exact dependency fingerprints plus a collision
+check) before it is treated as the sole source of truth in an audit-critical
+valuation path.
 
 ### F-03 — Public convenience APIs can panic on caller/data errors (high)
 
