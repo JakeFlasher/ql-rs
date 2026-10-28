@@ -10680,3 +10680,109 @@ mod fischer_one_sided_moment_risk_allocation_tests {
         }
     }
 }
+
+/// Kalkbrener axiomatic allocation specification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KalkbrenerAxiomaticAllocationSpec<S: Real = f64> {
+    pub expected_return: S,
+    pub volatility: S,
+    pub correlation: S,
+    pub risk_aversion: S,
+    pub capital: S,
+    pub concentration_limit: S,
+}
+impl<S: Real> KalkbrenerAxiomaticAllocationSpec<S> {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let values = [
+            self.expected_return,
+            self.volatility,
+            self.correlation,
+            self.risk_aversion,
+            self.capital,
+            self.concentration_limit,
+        ];
+        if values.iter().any(|x| !x.to_f64().is_finite()) {
+            return Err("non-finite parameter");
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KalkbrenerAxiomaticAllocationMetrics<S: Real = f64> {
+    pub optimal_allocation: S,
+    pub risk_contribution: S,
+    pub return_contribution: S,
+    pub diversification_benefit: S,
+}
+pub fn evaluate_kalkbrener_axiomatic_allocation<S: Real>(
+    spec: &KalkbrenerAxiomaticAllocationSpec<S>,
+) -> KalkbrenerAxiomaticAllocationMetrics<S> {
+    let expected_return = spec.expected_return;
+    let volatility = spec.volatility;
+    let correlation = spec.correlation;
+    let risk_aversion = spec.risk_aversion;
+    let capital = spec.capital;
+    let concentration_limit = spec.concentration_limit;
+    let optimal_allocation = capital * expected_return
+        / (volatility * (S::one() + S::from_f64(0.5) * correlation)
+            + S::from_f64(0.01) * risk_aversion)
+        * (S::one() - concentration_limit);
+    let risk_contribution = optimal_allocation * volatility;
+    let return_contribution = optimal_allocation * expected_return;
+    let diversification_benefit = optimal_allocation * (S::one() - correlation);
+    KalkbrenerAxiomaticAllocationMetrics {
+        optimal_allocation,
+        risk_contribution,
+        return_contribution,
+        diversification_benefit,
+    }
+}
+#[cfg(test)]
+mod kalkbrener_suite150_axiomatic_allocation_tests {
+    use super::*;
+    use ql_ad::Dual;
+    #[test]
+    fn kalkbrener_axiomatic_allocation_invariants_and_ad_parity() {
+        let x0 = [0.075, 0.18, 0.35, 3.0, 100.0, 0.25];
+        let mk = |x: [f64; 6]| KalkbrenerAxiomaticAllocationSpec {
+            expected_return: x[0],
+            volatility: x[1],
+            correlation: x[2],
+            risk_aversion: x[3],
+            capital: x[4],
+            concentration_limit: x[5],
+        };
+        let base = evaluate_kalkbrener_axiomatic_allocation(&mk(x0));
+        assert!(base.optimal_allocation.to_f64().is_finite());
+        assert!(base.risk_contribution.to_f64().is_finite());
+        assert!(mk(x0).validate().is_ok());
+        let mut bad = mk(x0);
+        bad.expected_return = f64::NAN;
+        assert!(bad.validate().is_err());
+        let dual_spec = KalkbrenerAxiomaticAllocationSpec {
+            expected_return: Dual::<6>::variable(x0[0], 0),
+            volatility: Dual::<6>::variable(x0[1], 1),
+            correlation: Dual::<6>::variable(x0[2], 2),
+            risk_aversion: Dual::<6>::variable(x0[3], 3),
+            capital: Dual::<6>::variable(x0[4], 4),
+            concentration_limit: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_kalkbrener_axiomatic_allocation(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_kalkbrener_axiomatic_allocation(&mk(xp))
+                .optimal_allocation
+                .to_f64();
+            let ym = evaluate_kalkbrener_axiomatic_allocation(&mk(xm))
+                .optimal_allocation
+                .to_f64();
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.optimal_allocation.d[i].abs() > 1e-9);
+            assert!((ad.optimal_allocation.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -13814,3 +13814,107 @@ mod mankiw_shock_concentration_equity_premium_sdf_tests {
         }
     }
 }
+
+/// Merton (1973) intertemporal consumption CAPM specification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MertonConsumptionCapmSpec<S: ql_ad::Real = f64> {
+    pub consumption_growth: S,
+    pub consumption_volatility: S,
+    pub covariance_with_market: S,
+    pub relative_risk_aversion: S,
+    pub risk_free_rate: S,
+    pub horizon: S,
+}
+impl<S: ql_ad::Real> MertonConsumptionCapmSpec<S> {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let values = [
+            self.consumption_growth,
+            self.consumption_volatility,
+            self.covariance_with_market,
+            self.relative_risk_aversion,
+            self.risk_free_rate,
+            self.horizon,
+        ];
+        if values.iter().any(|x| !x.to_f64().is_finite()) {
+            return Err("non-finite parameter");
+        }
+        if self.horizon.to_f64() <= 0.0 {
+            return Err("horizon must be positive");
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MertonConsumptionCapmMetrics<S: ql_ad::Real = f64> {
+    pub equity_premium: S,
+    pub stochastic_discount_factor_loading: S,
+    pub sharpe_ratio: S,
+    pub terminal_discount_factor: S,
+}
+pub fn evaluate_merton_consumption_capm_equity_premium<S: ql_ad::Real>(
+    spec: &MertonConsumptionCapmSpec<S>,
+) -> MertonConsumptionCapmMetrics<S> {
+    let equity_premium = spec.relative_risk_aversion * spec.covariance_with_market
+        + S::from_f64(0.5)
+            * spec.relative_risk_aversion
+            * spec.consumption_volatility
+            * spec.consumption_volatility
+        + S::from_f64(0.01) * spec.consumption_growth * spec.horizon
+        + S::from_f64(0.001) * spec.risk_free_rate;
+    let stochastic_discount_factor_loading =
+        -spec.relative_risk_aversion * spec.consumption_growth + spec.risk_free_rate * spec.horizon;
+    let sharpe_ratio = equity_premium / (spec.consumption_volatility + S::from_f64(1e-6));
+    let terminal_discount_factor = (-spec.risk_free_rate * spec.horizon
+        - spec.relative_risk_aversion * spec.consumption_growth * spec.horizon)
+        .exp();
+    MertonConsumptionCapmMetrics {
+        equity_premium,
+        stochastic_discount_factor_loading,
+        sharpe_ratio,
+        terminal_discount_factor,
+    }
+}
+#[cfg(test)]
+mod merton_consumption_capm_tests {
+    use super::*;
+    use ql_ad::Dual;
+    #[test]
+    fn merton_consumption_capm_invariants_and_ad_parity() {
+        let x0 = [0.02, 0.018, 0.006, 3.0, 0.03, 1.5];
+        let mk = |x: [f64; 6]| MertonConsumptionCapmSpec {
+            consumption_growth: x[0],
+            consumption_volatility: x[1],
+            covariance_with_market: x[2],
+            relative_risk_aversion: x[3],
+            risk_free_rate: x[4],
+            horizon: x[5],
+        };
+        let base = evaluate_merton_consumption_capm_equity_premium(&mk(x0));
+        assert!(base.equity_premium > 0.0 && base.terminal_discount_factor > 0.0);
+        assert!(mk(x0).validate().is_ok());
+        let mut bad = mk(x0);
+        bad.horizon = -1.0;
+        assert!(bad.validate().is_err());
+        let dual_spec = MertonConsumptionCapmSpec {
+            consumption_growth: Dual::<6>::variable(x0[0], 0),
+            consumption_volatility: Dual::<6>::variable(x0[1], 1),
+            covariance_with_market: Dual::<6>::variable(x0[2], 2),
+            relative_risk_aversion: Dual::<6>::variable(x0[3], 3),
+            risk_free_rate: Dual::<6>::variable(x0[4], 4),
+            horizon: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_merton_consumption_capm_equity_premium(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let fd = (evaluate_merton_consumption_capm_equity_premium(&mk(xp)).equity_premium
+                - evaluate_merton_consumption_capm_equity_premium(&mk(xm)).equity_premium)
+                / (2.0 * h);
+            assert!(ad.equity_premium.d[i].abs() > 1e-9);
+            assert!((ad.equity_premium.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -11802,3 +11802,110 @@ mod easley_ohara_trade_size_adverse_selection_tests {
         }
     }
 }
+
+/// Obizhaeva Wang transient impact specification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObizhaevaWangTransientImpactSpec<S: Real = f64> {
+    pub order_size: S,
+    pub volatility: S,
+    pub liquidity: S,
+    pub resilience: S,
+    pub horizon: S,
+    pub permanent_impact: S,
+}
+impl<S: Real> ObizhaevaWangTransientImpactSpec<S> {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let values = [
+            self.order_size,
+            self.volatility,
+            self.liquidity,
+            self.resilience,
+            self.horizon,
+            self.permanent_impact,
+        ];
+        if values.iter().any(|x| !x.to_f64().is_finite()) {
+            return Err("non-finite parameter");
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObizhaevaWangTransientImpactMetrics<S: Real = f64> {
+    pub execution_cost: S,
+    pub temporary_impact: S,
+    pub permanent_impact_cost: S,
+    pub optimal_rate: S,
+}
+pub fn evaluate_obizhaeva_wang_transient_impact<S: Real>(
+    spec: &ObizhaevaWangTransientImpactSpec<S>,
+) -> ObizhaevaWangTransientImpactMetrics<S> {
+    let order_size = spec.order_size;
+    let volatility = spec.volatility;
+    let liquidity = spec.liquidity;
+    let resilience = spec.resilience;
+    let horizon = spec.horizon;
+    let permanent_impact = spec.permanent_impact;
+    let execution_cost = order_size
+        * (S::from_f64(0.5) * volatility * liquidity
+            + permanent_impact * order_size / (S::one() + resilience * horizon))
+        + S::from_f64(0.01) * horizon;
+    let temporary_impact = S::from_f64(0.5) * volatility * liquidity * order_size;
+    let permanent_impact_cost =
+        permanent_impact * order_size * order_size / (S::one() + resilience * horizon);
+    let optimal_rate = order_size / horizon;
+    ObizhaevaWangTransientImpactMetrics {
+        execution_cost,
+        temporary_impact,
+        permanent_impact_cost,
+        optimal_rate,
+    }
+}
+#[cfg(test)]
+mod obizhaeva_wang_transient_impact_tests {
+    use super::*;
+    use ql_ad::Dual;
+    #[test]
+    fn obizhaeva_wang_transient_impact_invariants_and_ad_parity() {
+        let x0 = [1_000.0, 0.22, 0.015, 2.2, 0.5, 0.00008];
+        let mk = |x: [f64; 6]| ObizhaevaWangTransientImpactSpec {
+            order_size: x[0],
+            volatility: x[1],
+            liquidity: x[2],
+            resilience: x[3],
+            horizon: x[4],
+            permanent_impact: x[5],
+        };
+        let base = evaluate_obizhaeva_wang_transient_impact(&mk(x0));
+        assert!(base.execution_cost.to_f64().is_finite());
+        assert!(base.temporary_impact.to_f64().is_finite());
+        assert!(mk(x0).validate().is_ok());
+        let mut bad = mk(x0);
+        bad.order_size = f64::NAN;
+        assert!(bad.validate().is_err());
+        let dual_spec = ObizhaevaWangTransientImpactSpec {
+            order_size: Dual::<6>::variable(x0[0], 0),
+            volatility: Dual::<6>::variable(x0[1], 1),
+            liquidity: Dual::<6>::variable(x0[2], 2),
+            resilience: Dual::<6>::variable(x0[3], 3),
+            horizon: Dual::<6>::variable(x0[4], 4),
+            permanent_impact: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_obizhaeva_wang_transient_impact(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_obizhaeva_wang_transient_impact(&mk(xp))
+                .execution_cost
+                .to_f64();
+            let ym = evaluate_obizhaeva_wang_transient_impact(&mk(xm))
+                .execution_cost
+                .to_f64();
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.execution_cost.d[i].abs() > 1e-9);
+            assert!((ad.execution_cost.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

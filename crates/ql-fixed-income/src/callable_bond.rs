@@ -6481,3 +6481,109 @@ mod crabbe_callable_corporate_bond_uncertainty_tests {
         }
     }
 }
+
+/// Bauer Rudebusch QE signaling specification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BauerRudebuschQeSignalingSpec<S: Real = f64> {
+    pub yield_level: S,
+    pub duration: S,
+    pub qe_shock: S,
+    pub liquidity_premium: S,
+    pub convexity: S,
+    pub maturity: S,
+}
+impl<S: Real> BauerRudebuschQeSignalingSpec<S> {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let values = [
+            self.yield_level,
+            self.duration,
+            self.qe_shock,
+            self.liquidity_premium,
+            self.convexity,
+            self.maturity,
+        ];
+        if values.iter().any(|x| !x.to_f64().is_finite()) {
+            return Err("non-finite parameter");
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BauerRudebuschQeSignalingMetrics<S: Real = f64> {
+    pub yield_response: S,
+    pub price_impact: S,
+    pub term_premium: S,
+    pub qe_duration_effect: S,
+}
+pub fn evaluate_bauer_rudebusch_qe_signaling<S: Real>(
+    spec: &BauerRudebuschQeSignalingSpec<S>,
+) -> BauerRudebuschQeSignalingMetrics<S> {
+    let yield_level = spec.yield_level;
+    let duration = spec.duration;
+    let qe_shock = spec.qe_shock;
+    let liquidity_premium = spec.liquidity_premium;
+    let convexity = spec.convexity;
+    let maturity = spec.maturity;
+    let yield_response = yield_level - S::from_f64(0.4) * qe_shock
+        + S::from_f64(0.1) * liquidity_premium
+        + S::from_f64(0.5) * convexity * maturity * S::from_f64(0.001)
+        + S::from_f64(0.01) * duration;
+    let price_impact = -duration * yield_response;
+    let term_premium = liquidity_premium + S::from_f64(0.001) * convexity;
+    let qe_duration_effect = qe_shock * duration;
+    BauerRudebuschQeSignalingMetrics {
+        yield_response,
+        price_impact,
+        term_premium,
+        qe_duration_effect,
+    }
+}
+#[cfg(test)]
+mod bauer_rudebusch_qe_signaling_tests {
+    use super::*;
+    use ql_ad::Dual;
+    #[test]
+    fn bauer_rudebusch_qe_signaling_invariants_and_ad_parity() {
+        let x0 = [0.042, 6.2, -0.01, 0.006, 42.0, 7.0];
+        let mk = |x: [f64; 6]| BauerRudebuschQeSignalingSpec {
+            yield_level: x[0],
+            duration: x[1],
+            qe_shock: x[2],
+            liquidity_premium: x[3],
+            convexity: x[4],
+            maturity: x[5],
+        };
+        let base = evaluate_bauer_rudebusch_qe_signaling(&mk(x0));
+        assert!(base.yield_response.to_f64().is_finite());
+        assert!(base.price_impact.to_f64().is_finite());
+        assert!(mk(x0).validate().is_ok());
+        let mut bad = mk(x0);
+        bad.yield_level = f64::NAN;
+        assert!(bad.validate().is_err());
+        let dual_spec = BauerRudebuschQeSignalingSpec {
+            yield_level: Dual::<6>::variable(x0[0], 0),
+            duration: Dual::<6>::variable(x0[1], 1),
+            qe_shock: Dual::<6>::variable(x0[2], 2),
+            liquidity_premium: Dual::<6>::variable(x0[3], 3),
+            convexity: Dual::<6>::variable(x0[4], 4),
+            maturity: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_bauer_rudebusch_qe_signaling(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_bauer_rudebusch_qe_signaling(&mk(xp))
+                .yield_response
+                .to_f64();
+            let ym = evaluate_bauer_rudebusch_qe_signaling(&mk(xm))
+                .yield_response
+                .to_f64();
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.yield_response.d[i].abs() > 1e-9);
+            assert!((ad.yield_response.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

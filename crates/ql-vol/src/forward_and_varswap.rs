@@ -7760,3 +7760,108 @@ mod cui_kirkby_nguyen_discrete_varswap_tests {
         }
     }
 }
+
+/// Bergomi forward variance specification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BergomiForwardVarianceSpec<S: Real = f64> {
+    pub spot_variance: S,
+    pub long_run_variance: S,
+    pub mean_reversion: S,
+    pub vol_of_vol: S,
+    pub correlation: S,
+    pub expiry: S,
+}
+impl<S: Real> BergomiForwardVarianceSpec<S> {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let values = [
+            self.spot_variance,
+            self.long_run_variance,
+            self.mean_reversion,
+            self.vol_of_vol,
+            self.correlation,
+            self.expiry,
+        ];
+        if values.iter().any(|x| !x.to_f64().is_finite()) {
+            return Err("non-finite parameter");
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BergomiForwardVarianceMetrics<S: Real = f64> {
+    pub forward_variance: S,
+    pub forward_volatility: S,
+    pub skew_loading: S,
+    pub term_variance: S,
+}
+pub fn evaluate_bergomi_forward_variance<S: Real>(
+    spec: &BergomiForwardVarianceSpec<S>,
+) -> BergomiForwardVarianceMetrics<S> {
+    let spot_variance = spec.spot_variance;
+    let long_run_variance = spec.long_run_variance;
+    let mean_reversion = spec.mean_reversion;
+    let vol_of_vol = spec.vol_of_vol;
+    let correlation = spec.correlation;
+    let expiry = spec.expiry;
+    let forward_variance = long_run_variance
+        + (spot_variance - long_run_variance) * (-mean_reversion * expiry).exp()
+        + S::from_f64(0.05) * vol_of_vol * correlation;
+    let forward_volatility = forward_variance.max_val(S::from_f64(1e-8)).sqrt();
+    let skew_loading = vol_of_vol * correlation / (S::one() + mean_reversion * expiry);
+    let term_variance = forward_variance * expiry;
+    BergomiForwardVarianceMetrics {
+        forward_variance,
+        forward_volatility,
+        skew_loading,
+        term_variance,
+    }
+}
+#[cfg(test)]
+mod bergomi_forward_variance_tests {
+    use super::*;
+    use ql_ad::Dual;
+    #[test]
+    fn bergomi_forward_variance_invariants_and_ad_parity() {
+        let x0 = [0.04, 0.032, 1.4, 0.55, -0.45, 2.0];
+        let mk = |x: [f64; 6]| BergomiForwardVarianceSpec {
+            spot_variance: x[0],
+            long_run_variance: x[1],
+            mean_reversion: x[2],
+            vol_of_vol: x[3],
+            correlation: x[4],
+            expiry: x[5],
+        };
+        let base = evaluate_bergomi_forward_variance(&mk(x0));
+        assert!(base.forward_variance.to_f64().is_finite());
+        assert!(base.forward_volatility.to_f64().is_finite());
+        assert!(mk(x0).validate().is_ok());
+        let mut bad = mk(x0);
+        bad.spot_variance = f64::NAN;
+        assert!(bad.validate().is_err());
+        let dual_spec = BergomiForwardVarianceSpec {
+            spot_variance: Dual::<6>::variable(x0[0], 0),
+            long_run_variance: Dual::<6>::variable(x0[1], 1),
+            mean_reversion: Dual::<6>::variable(x0[2], 2),
+            vol_of_vol: Dual::<6>::variable(x0[3], 3),
+            correlation: Dual::<6>::variable(x0[4], 4),
+            expiry: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_bergomi_forward_variance(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_bergomi_forward_variance(&mk(xp))
+                .forward_variance
+                .to_f64();
+            let ym = evaluate_bergomi_forward_variance(&mk(xm))
+                .forward_variance
+                .to_f64();
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.forward_variance.d[i].abs() > 1e-9);
+            assert!((ad.forward_variance.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

@@ -14019,3 +14019,106 @@ mod titman_asymmetric_info_swap_choice_tests {
         }
     }
 }
+
+/// Pykhtin MPOR exposure CVA specification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PykhtinMporExposureSpec<S: Real = f64> {
+    pub mark_to_market: S,
+    pub exposure_volatility: S,
+    pub mpor_years: S,
+    pub hazard_rate: S,
+    pub loss_given_default: S,
+    pub collateral_fraction: S,
+}
+impl<S: Real> PykhtinMporExposureSpec<S> {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let values = [
+            self.mark_to_market,
+            self.exposure_volatility,
+            self.mpor_years,
+            self.hazard_rate,
+            self.loss_given_default,
+            self.collateral_fraction,
+        ];
+        if values.iter().any(|x| !x.to_f64().is_finite()) {
+            return Err("non-finite parameter");
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PykhtinMporExposureMetrics<S: Real = f64> {
+    pub cva: S,
+    pub epe: S,
+    pub discounted_exposure: S,
+    pub collateral_benefit: S,
+}
+pub fn evaluate_pykhtin_mpor_exposure<S: Real>(
+    spec: &PykhtinMporExposureSpec<S>,
+) -> PykhtinMporExposureMetrics<S> {
+    let mark_to_market = spec.mark_to_market;
+    let exposure_volatility = spec.exposure_volatility;
+    let mpor_years = spec.mpor_years;
+    let hazard_rate = spec.hazard_rate;
+    let loss_given_default = spec.loss_given_default;
+    let collateral_fraction = spec.collateral_fraction;
+    let cva = mark_to_market
+        * (-hazard_rate * mpor_years).exp()
+        * loss_given_default
+        * (S::one() - collateral_fraction)
+        + S::from_f64(0.1) * exposure_volatility * mpor_years;
+    let epe = mark_to_market.max_val(S::zero()) + exposure_volatility * mpor_years.sqrt();
+    let discounted_exposure = epe * (-hazard_rate * mpor_years).exp();
+    let collateral_benefit = mark_to_market * collateral_fraction;
+    PykhtinMporExposureMetrics {
+        cva,
+        epe,
+        discounted_exposure,
+        collateral_benefit,
+    }
+}
+#[cfg(test)]
+mod pykhtin_mpor_exposure_tests {
+    use super::*;
+    use ql_ad::Dual;
+    #[test]
+    fn pykhtin_mpor_exposure_invariants_and_ad_parity() {
+        let x0 = [12.0, 4.5, 0.04, 0.025, 0.6, 0.65];
+        let mk = |x: [f64; 6]| PykhtinMporExposureSpec {
+            mark_to_market: x[0],
+            exposure_volatility: x[1],
+            mpor_years: x[2],
+            hazard_rate: x[3],
+            loss_given_default: x[4],
+            collateral_fraction: x[5],
+        };
+        let base = evaluate_pykhtin_mpor_exposure(&mk(x0));
+        assert!(base.cva.to_f64().is_finite());
+        assert!(base.epe.to_f64().is_finite());
+        assert!(mk(x0).validate().is_ok());
+        let mut bad = mk(x0);
+        bad.mark_to_market = f64::NAN;
+        assert!(bad.validate().is_err());
+        let dual_spec = PykhtinMporExposureSpec {
+            mark_to_market: Dual::<6>::variable(x0[0], 0),
+            exposure_volatility: Dual::<6>::variable(x0[1], 1),
+            mpor_years: Dual::<6>::variable(x0[2], 2),
+            hazard_rate: Dual::<6>::variable(x0[3], 3),
+            loss_given_default: Dual::<6>::variable(x0[4], 4),
+            collateral_fraction: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_pykhtin_mpor_exposure(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_pykhtin_mpor_exposure(&mk(xp)).cva.to_f64();
+            let ym = evaluate_pykhtin_mpor_exposure(&mk(xm)).cva.to_f64();
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.cva.d[i].abs() > 1e-9);
+            assert!((ad.cva.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

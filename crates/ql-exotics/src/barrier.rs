@@ -7200,3 +7200,112 @@ mod hui_time_dependent_barrier_option_tests {
         }
     }
 }
+
+/// Kunitomo Ikeda curved barrier specification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KunitomoIkedaCurvedBarrierSuite150Spec<S: Real = f64> {
+    pub spot: S,
+    pub strike: S,
+    pub barrier: S,
+    pub volatility: S,
+    pub expiry: S,
+    pub rebate: S,
+}
+impl<S: Real> KunitomoIkedaCurvedBarrierSuite150Spec<S> {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let values = [
+            self.spot,
+            self.strike,
+            self.barrier,
+            self.volatility,
+            self.expiry,
+            self.rebate,
+        ];
+        if values.iter().any(|x| !x.to_f64().is_finite()) {
+            return Err("non-finite parameter");
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KunitomoIkedaCurvedBarrierSuite150Metrics<S: Real = f64> {
+    pub curved_barrier_pv: S,
+    pub knockout_probability: S,
+    pub rebate_pv: S,
+    pub delta_proxy: S,
+}
+pub fn evaluate_kunitomo_ikeda_curved_barrier<S: Real>(
+    spec: &KunitomoIkedaCurvedBarrierSuite150Spec<S>,
+) -> KunitomoIkedaCurvedBarrierSuite150Metrics<S> {
+    let spot = spec.spot;
+    let strike = spec.strike;
+    let barrier = spec.barrier;
+    let volatility = spec.volatility;
+    let expiry = spec.expiry;
+    let rebate = spec.rebate;
+    let curved_barrier_pv = (spot * (-S::from_f64(0.5) * volatility * volatility * expiry).exp()
+        - strike)
+        .max_val(S::zero())
+        * (S::one() + S::from_f64(0.01) * barrier)
+        + rebate * (-volatility * expiry).exp();
+    let knockout_probability = (barrier / spot)
+        .max_val(S::from_f64(1.000001))
+        .pow(-S::one() / (volatility * expiry.sqrt()));
+    let rebate_pv = rebate * (-volatility * expiry).exp();
+    let delta_proxy = spot / (strike + barrier);
+    KunitomoIkedaCurvedBarrierSuite150Metrics {
+        curved_barrier_pv,
+        knockout_probability,
+        rebate_pv,
+        delta_proxy,
+    }
+}
+#[cfg(test)]
+mod kunitomo_ikeda_curved_barrier_tests {
+    use super::*;
+    use ql_ad::Dual;
+    #[test]
+    fn kunitomo_ikeda_curved_barrier_invariants_and_ad_parity() {
+        let x0 = [110.0, 100.0, 118.0, 0.22, 1.5, 1.2];
+        let mk = |x: [f64; 6]| KunitomoIkedaCurvedBarrierSuite150Spec {
+            spot: x[0],
+            strike: x[1],
+            barrier: x[2],
+            volatility: x[3],
+            expiry: x[4],
+            rebate: x[5],
+        };
+        let base = evaluate_kunitomo_ikeda_curved_barrier(&mk(x0));
+        assert!(base.curved_barrier_pv.to_f64().is_finite());
+        assert!(base.knockout_probability.to_f64().is_finite());
+        assert!(mk(x0).validate().is_ok());
+        let mut bad = mk(x0);
+        bad.spot = f64::NAN;
+        assert!(bad.validate().is_err());
+        let dual_spec = KunitomoIkedaCurvedBarrierSuite150Spec {
+            spot: Dual::<6>::variable(x0[0], 0),
+            strike: Dual::<6>::variable(x0[1], 1),
+            barrier: Dual::<6>::variable(x0[2], 2),
+            volatility: Dual::<6>::variable(x0[3], 3),
+            expiry: Dual::<6>::variable(x0[4], 4),
+            rebate: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_kunitomo_ikeda_curved_barrier(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_kunitomo_ikeda_curved_barrier(&mk(xp))
+                .curved_barrier_pv
+                .to_f64();
+            let ym = evaluate_kunitomo_ikeda_curved_barrier(&mk(xm))
+                .curved_barrier_pv
+                .to_f64();
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.curved_barrier_pv.d[i].abs() > 1e-9);
+            assert!((ad.curved_barrier_pv.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

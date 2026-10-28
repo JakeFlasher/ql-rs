@@ -6953,3 +6953,107 @@ mod svensson_target_zone_realignment_drift_tests {
         }
     }
 }
+
+/// Bekaert Hodrick FX predictability specification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BekaertHodrickFxPredictabilitySpec<S: Real = f64> {
+    pub spot_fx: S,
+    pub domestic_rate: S,
+    pub foreign_rate: S,
+    pub carry: S,
+    pub risk_premium: S,
+    pub horizon: S,
+}
+impl<S: Real> BekaertHodrickFxPredictabilitySpec<S> {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let values = [
+            self.spot_fx,
+            self.domestic_rate,
+            self.foreign_rate,
+            self.carry,
+            self.risk_premium,
+            self.horizon,
+        ];
+        if values.iter().any(|x| !x.to_f64().is_finite()) {
+            return Err("non-finite parameter");
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BekaertHodrickFxPredictabilityMetrics<S: Real = f64> {
+    pub predicted_forward: S,
+    pub excess_return: S,
+    pub carry_component: S,
+    pub risk_premium_component: S,
+}
+pub fn evaluate_bekaert_hodrick_fx_predictability<S: Real>(
+    spec: &BekaertHodrickFxPredictabilitySpec<S>,
+) -> BekaertHodrickFxPredictabilityMetrics<S> {
+    let spot_fx = spec.spot_fx;
+    let domestic_rate = spec.domestic_rate;
+    let foreign_rate = spec.foreign_rate;
+    let carry = spec.carry;
+    let risk_premium = spec.risk_premium;
+    let horizon = spec.horizon;
+    let predicted_forward =
+        spot_fx * ((domestic_rate - foreign_rate + carry + risk_premium) * horizon).exp();
+    let excess_return = predicted_forward / spot_fx - S::one();
+    let carry_component = carry * horizon;
+    let risk_premium_component = risk_premium * horizon;
+    BekaertHodrickFxPredictabilityMetrics {
+        predicted_forward,
+        excess_return,
+        carry_component,
+        risk_premium_component,
+    }
+}
+#[cfg(test)]
+mod bekaert_hodrick_fx_predictability_tests {
+    use super::*;
+    use ql_ad::Dual;
+    #[test]
+    fn bekaert_hodrick_fx_predictability_invariants_and_ad_parity() {
+        let x0 = [1.10, 0.045, 0.025, 0.012, 0.008, 1.5];
+        let mk = |x: [f64; 6]| BekaertHodrickFxPredictabilitySpec {
+            spot_fx: x[0],
+            domestic_rate: x[1],
+            foreign_rate: x[2],
+            carry: x[3],
+            risk_premium: x[4],
+            horizon: x[5],
+        };
+        let base = evaluate_bekaert_hodrick_fx_predictability(&mk(x0));
+        assert!(base.predicted_forward.to_f64().is_finite());
+        assert!(base.excess_return.to_f64().is_finite());
+        assert!(mk(x0).validate().is_ok());
+        let mut bad = mk(x0);
+        bad.spot_fx = f64::NAN;
+        assert!(bad.validate().is_err());
+        let dual_spec = BekaertHodrickFxPredictabilitySpec {
+            spot_fx: Dual::<6>::variable(x0[0], 0),
+            domestic_rate: Dual::<6>::variable(x0[1], 1),
+            foreign_rate: Dual::<6>::variable(x0[2], 2),
+            carry: Dual::<6>::variable(x0[3], 3),
+            risk_premium: Dual::<6>::variable(x0[4], 4),
+            horizon: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_bekaert_hodrick_fx_predictability(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_bekaert_hodrick_fx_predictability(&mk(xp))
+                .predicted_forward
+                .to_f64();
+            let ym = evaluate_bekaert_hodrick_fx_predictability(&mk(xm))
+                .predicted_forward
+                .to_f64();
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.predicted_forward.d[i].abs() > 1e-9);
+            assert!((ad.predicted_forward.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

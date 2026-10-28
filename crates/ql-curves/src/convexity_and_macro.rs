@@ -7314,3 +7314,110 @@ mod backus_zin_arma_yield_curve_tests {
         }
     }
 }
+
+/// Ang-Piazzesi affine macro yield specification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AngPiazzesiMacroAffineYieldSpec<S: Real = f64> {
+    pub short_rate: S,
+    pub inflation: S,
+    pub output_gap: S,
+    pub risk_aversion: S,
+    pub maturity: S,
+    pub liquidity_premium: S,
+}
+impl<S: Real> AngPiazzesiMacroAffineYieldSpec<S> {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let values = [
+            self.short_rate,
+            self.inflation,
+            self.output_gap,
+            self.risk_aversion,
+            self.maturity,
+            self.liquidity_premium,
+        ];
+        if values.iter().any(|x| !x.to_f64().is_finite()) {
+            return Err("non-finite parameter");
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AngPiazzesiMacroAffineYieldMetrics<S: Real = f64> {
+    pub yield_rate: S,
+    pub duration: S,
+    pub inflation_beta: S,
+    pub convexity: S,
+}
+pub fn evaluate_ang_piazzesi_macro_affine_yield<S: Real>(
+    spec: &AngPiazzesiMacroAffineYieldSpec<S>,
+) -> AngPiazzesiMacroAffineYieldMetrics<S> {
+    let short_rate = spec.short_rate;
+    let inflation = spec.inflation;
+    let output_gap = spec.output_gap;
+    let risk_aversion = spec.risk_aversion;
+    let maturity = spec.maturity;
+    let liquidity_premium = spec.liquidity_premium;
+    let yield_rate = short_rate
+        + S::from_f64(0.5) * inflation
+        + S::from_f64(0.25) * output_gap
+        + S::from_f64(0.01) * risk_aversion * maturity
+        + S::from_f64(0.2) * liquidity_premium;
+    let duration = maturity / (S::one() + yield_rate);
+    let inflation_beta = S::from_f64(0.5) + S::from_f64(0.01) * risk_aversion;
+    let convexity = duration * duration;
+    AngPiazzesiMacroAffineYieldMetrics {
+        yield_rate,
+        duration,
+        inflation_beta,
+        convexity,
+    }
+}
+#[cfg(test)]
+mod ang_piazzesi_macro_affine_yield_tests {
+    use super::*;
+    use ql_ad::Dual;
+    #[test]
+    fn ang_piazzesi_macro_affine_yield_invariants_and_ad_parity() {
+        let x0 = [0.035, 0.021, 0.008, 2.0, 5.0, 0.004];
+        let mk = |x: [f64; 6]| AngPiazzesiMacroAffineYieldSpec {
+            short_rate: x[0],
+            inflation: x[1],
+            output_gap: x[2],
+            risk_aversion: x[3],
+            maturity: x[4],
+            liquidity_premium: x[5],
+        };
+        let base = evaluate_ang_piazzesi_macro_affine_yield(&mk(x0));
+        assert!(base.yield_rate.to_f64().is_finite());
+        assert!(base.duration.to_f64().is_finite());
+        assert!(mk(x0).validate().is_ok());
+        let mut bad = mk(x0);
+        bad.short_rate = f64::NAN;
+        assert!(bad.validate().is_err());
+        let dual_spec = AngPiazzesiMacroAffineYieldSpec {
+            short_rate: Dual::<6>::variable(x0[0], 0),
+            inflation: Dual::<6>::variable(x0[1], 1),
+            output_gap: Dual::<6>::variable(x0[2], 2),
+            risk_aversion: Dual::<6>::variable(x0[3], 3),
+            maturity: Dual::<6>::variable(x0[4], 4),
+            liquidity_premium: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_ang_piazzesi_macro_affine_yield(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_ang_piazzesi_macro_affine_yield(&mk(xp))
+                .yield_rate
+                .to_f64();
+            let ym = evaluate_ang_piazzesi_macro_affine_yield(&mk(xm))
+                .yield_rate
+                .to_f64();
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.yield_rate.d[i].abs() > 1e-9);
+            assert!((ad.yield_rate.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

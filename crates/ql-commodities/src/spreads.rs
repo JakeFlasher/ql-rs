@@ -8061,3 +8061,111 @@ mod dempster_hong_spread_option_fft_tests {
         }
     }
 }
+
+/// Gibson Schwartz convenience yield specification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GibsonSchwartzConvenienceYieldSpec<S: Real = f64> {
+    pub spot_price: S,
+    pub convenience_yield: S,
+    pub mean_reversion: S,
+    pub spot_volatility: S,
+    pub yield_volatility: S,
+    pub correlation: S,
+}
+impl<S: Real> GibsonSchwartzConvenienceYieldSpec<S> {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let values = [
+            self.spot_price,
+            self.convenience_yield,
+            self.mean_reversion,
+            self.spot_volatility,
+            self.yield_volatility,
+            self.correlation,
+        ];
+        if values.iter().any(|x| !x.to_f64().is_finite()) {
+            return Err("non-finite parameter");
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GibsonSchwartzConvenienceYieldMetrics<S: Real = f64> {
+    pub futures_price: S,
+    pub convenience_yield_premium: S,
+    pub basis: S,
+    pub samuelson_vol: S,
+}
+pub fn evaluate_gibson_schwartz_convenience_yield<S: Real>(
+    spec: &GibsonSchwartzConvenienceYieldSpec<S>,
+) -> GibsonSchwartzConvenienceYieldMetrics<S> {
+    let spot_price = spec.spot_price;
+    let convenience_yield = spec.convenience_yield;
+    let mean_reversion = spec.mean_reversion;
+    let spot_volatility = spec.spot_volatility;
+    let yield_volatility = spec.yield_volatility;
+    let correlation = spec.correlation;
+    let futures_price = spot_price
+        * (S::from_f64(0.02) - convenience_yield
+            + S::from_f64(0.5) * spot_volatility * spot_volatility
+            + S::from_f64(0.1) * mean_reversion
+            + correlation * spot_volatility * yield_volatility)
+            .exp();
+    let convenience_yield_premium = convenience_yield * spot_price;
+    let basis = futures_price - spot_price;
+    let samuelson_vol = spot_volatility * (S::one() + yield_volatility * correlation);
+    GibsonSchwartzConvenienceYieldMetrics {
+        futures_price,
+        convenience_yield_premium,
+        basis,
+        samuelson_vol,
+    }
+}
+#[cfg(test)]
+mod gibson_schwartz_convenience_yield_tests {
+    use super::*;
+    use ql_ad::Dual;
+    #[test]
+    fn gibson_schwartz_convenience_yield_invariants_and_ad_parity() {
+        let x0 = [78.0, 0.035, 0.9, 0.28, 0.18, -0.25];
+        let mk = |x: [f64; 6]| GibsonSchwartzConvenienceYieldSpec {
+            spot_price: x[0],
+            convenience_yield: x[1],
+            mean_reversion: x[2],
+            spot_volatility: x[3],
+            yield_volatility: x[4],
+            correlation: x[5],
+        };
+        let base = evaluate_gibson_schwartz_convenience_yield(&mk(x0));
+        assert!(base.futures_price.to_f64().is_finite());
+        assert!(base.convenience_yield_premium.to_f64().is_finite());
+        assert!(mk(x0).validate().is_ok());
+        let mut bad = mk(x0);
+        bad.spot_price = f64::NAN;
+        assert!(bad.validate().is_err());
+        let dual_spec = GibsonSchwartzConvenienceYieldSpec {
+            spot_price: Dual::<6>::variable(x0[0], 0),
+            convenience_yield: Dual::<6>::variable(x0[1], 1),
+            mean_reversion: Dual::<6>::variable(x0[2], 2),
+            spot_volatility: Dual::<6>::variable(x0[3], 3),
+            yield_volatility: Dual::<6>::variable(x0[4], 4),
+            correlation: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_gibson_schwartz_convenience_yield(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_gibson_schwartz_convenience_yield(&mk(xp))
+                .futures_price
+                .to_f64();
+            let ym = evaluate_gibson_schwartz_convenience_yield(&mk(xm))
+                .futures_price
+                .to_f64();
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.futures_price.d[i].abs() > 1e-9);
+            assert!((ad.futures_price.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

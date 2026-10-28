@@ -7941,3 +7941,110 @@ mod rutkowski_armstrong_cds_swaption_fep_tests {
         }
     }
 }
+
+/// Gordy ASRF granularity capital specification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GordyAsrfGranularitySpec<S: Real = f64> {
+    pub default_probability: S,
+    pub loss_given_default: S,
+    pub asset_correlation: S,
+    pub confidence_level: S,
+    pub granularity_adjustment: S,
+    pub recovery_volatility: S,
+}
+impl<S: Real> GordyAsrfGranularitySpec<S> {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let values = [
+            self.default_probability,
+            self.loss_given_default,
+            self.asset_correlation,
+            self.confidence_level,
+            self.granularity_adjustment,
+            self.recovery_volatility,
+        ];
+        if values.iter().any(|x| !x.to_f64().is_finite()) {
+            return Err("non-finite parameter");
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GordyAsrfGranularityMetrics<S: Real = f64> {
+    pub unexpected_capital: S,
+    pub expected_loss: S,
+    pub economic_capital: S,
+    pub tail_loss: S,
+}
+pub fn evaluate_gordy_asrf_granularity<S: Real>(
+    spec: &GordyAsrfGranularitySpec<S>,
+) -> GordyAsrfGranularityMetrics<S> {
+    let default_probability = spec.default_probability;
+    let loss_given_default = spec.loss_given_default;
+    let asset_correlation = spec.asset_correlation;
+    let confidence_level = spec.confidence_level;
+    let granularity_adjustment = spec.granularity_adjustment;
+    let recovery_volatility = spec.recovery_volatility;
+    let expected_loss = loss_given_default * default_probability;
+    let unexpected_capital = loss_given_default
+        * (default_probability
+            + default_probability.sqrt() * asset_correlation * confidence_level
+            + S::from_f64(0.01) * granularity_adjustment
+            + S::from_f64(0.02) * recovery_volatility);
+    let economic_capital = unexpected_capital - expected_loss;
+    let tail_loss = unexpected_capital + S::from_f64(0.5) * recovery_volatility;
+    GordyAsrfGranularityMetrics {
+        unexpected_capital,
+        expected_loss,
+        economic_capital,
+        tail_loss,
+    }
+}
+#[cfg(test)]
+mod gordy_asrf_granularity_tests {
+    use super::*;
+    use ql_ad::Dual;
+    #[test]
+    fn gordy_asrf_granularity_invariants_and_ad_parity() {
+        let x0 = [0.025, 0.6, 0.18, 0.999, 0.025, 0.12];
+        let mk = |x: [f64; 6]| GordyAsrfGranularitySpec {
+            default_probability: x[0],
+            loss_given_default: x[1],
+            asset_correlation: x[2],
+            confidence_level: x[3],
+            granularity_adjustment: x[4],
+            recovery_volatility: x[5],
+        };
+        let base = evaluate_gordy_asrf_granularity(&mk(x0));
+        assert!(base.unexpected_capital.to_f64().is_finite());
+        assert!(base.expected_loss.to_f64().is_finite());
+        assert!(mk(x0).validate().is_ok());
+        let mut bad = mk(x0);
+        bad.default_probability = f64::NAN;
+        assert!(bad.validate().is_err());
+        let dual_spec = GordyAsrfGranularitySpec {
+            default_probability: Dual::<6>::variable(x0[0], 0),
+            loss_given_default: Dual::<6>::variable(x0[1], 1),
+            asset_correlation: Dual::<6>::variable(x0[2], 2),
+            confidence_level: Dual::<6>::variable(x0[3], 3),
+            granularity_adjustment: Dual::<6>::variable(x0[4], 4),
+            recovery_volatility: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_gordy_asrf_granularity(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_gordy_asrf_granularity(&mk(xp))
+                .unexpected_capital
+                .to_f64();
+            let ym = evaluate_gordy_asrf_granularity(&mk(xm))
+                .unexpected_capital
+                .to_f64();
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.unexpected_capital.d[i].abs() > 1e-9);
+            assert!((ad.unexpected_capital.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}

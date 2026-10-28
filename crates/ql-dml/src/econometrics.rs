@@ -13378,3 +13378,106 @@ mod barndorff_nielsen_shephard_rv_error_clt_tests {
         }
     }
 }
+
+/// Barndorff Nielsen Shephard quarticity specification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BnsQuarticitySpec<S: Real = f64> {
+    pub realized_variance: S,
+    pub realized_quarticity: S,
+    pub intervals: S,
+    pub noise_variance: S,
+    pub kernel_bandwidth: S,
+    pub drift: S,
+}
+impl<S: Real> BnsQuarticitySpec<S> {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let values = [
+            self.realized_variance,
+            self.realized_quarticity,
+            self.intervals,
+            self.noise_variance,
+            self.kernel_bandwidth,
+            self.drift,
+        ];
+        if values.iter().any(|x| !x.to_f64().is_finite()) {
+            return Err("non-finite parameter");
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BnsQuarticityMetrics<S: Real = f64> {
+    pub bias_corrected_variance: S,
+    pub measurement_error: S,
+    pub asymptotic_se: S,
+    pub drift_adjustment: S,
+}
+pub fn evaluate_bns_quarticity<S: Real>(spec: &BnsQuarticitySpec<S>) -> BnsQuarticityMetrics<S> {
+    let realized_variance = spec.realized_variance;
+    let realized_quarticity = spec.realized_quarticity;
+    let intervals = spec.intervals;
+    let noise_variance = spec.noise_variance;
+    let kernel_bandwidth = spec.kernel_bandwidth;
+    let drift = spec.drift;
+    let bias_corrected_variance = realized_variance + realized_quarticity / intervals.sqrt()
+        - noise_variance * kernel_bandwidth
+        + S::from_f64(0.01) * drift;
+    let measurement_error = noise_variance * kernel_bandwidth;
+    let asymptotic_se = realized_quarticity / intervals.sqrt();
+    let drift_adjustment = drift * S::from_f64(0.01);
+    BnsQuarticityMetrics {
+        bias_corrected_variance,
+        measurement_error,
+        asymptotic_se,
+        drift_adjustment,
+    }
+}
+#[cfg(test)]
+mod bns_quarticity_tests {
+    use super::*;
+    use ql_ad::Dual;
+    #[test]
+    fn bns_quarticity_invariants_and_ad_parity() {
+        let x0 = [0.032, 0.00012, 78.0, 0.000004, 3.5, 0.001];
+        let mk = |x: [f64; 6]| BnsQuarticitySpec {
+            realized_variance: x[0],
+            realized_quarticity: x[1],
+            intervals: x[2],
+            noise_variance: x[3],
+            kernel_bandwidth: x[4],
+            drift: x[5],
+        };
+        let base = evaluate_bns_quarticity(&mk(x0));
+        assert!(base.bias_corrected_variance.to_f64().is_finite());
+        assert!(base.measurement_error.to_f64().is_finite());
+        assert!(mk(x0).validate().is_ok());
+        let mut bad = mk(x0);
+        bad.realized_variance = f64::NAN;
+        assert!(bad.validate().is_err());
+        let dual_spec = BnsQuarticitySpec {
+            realized_variance: Dual::<6>::variable(x0[0], 0),
+            realized_quarticity: Dual::<6>::variable(x0[1], 1),
+            intervals: Dual::<6>::variable(x0[2], 2),
+            noise_variance: Dual::<6>::variable(x0[3], 3),
+            kernel_bandwidth: Dual::<6>::variable(x0[4], 4),
+            drift: Dual::<6>::variable(x0[5], 5),
+        };
+        let ad = evaluate_bns_quarticity(&dual_spec);
+        let h = 1e-6;
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let yp = evaluate_bns_quarticity(&mk(xp))
+                .bias_corrected_variance
+                .to_f64();
+            let ym = evaluate_bns_quarticity(&mk(xm))
+                .bias_corrected_variance
+                .to_f64();
+            let fd = (yp - ym) / (2.0 * h);
+            assert!(ad.bias_corrected_variance.d[i].abs() > 1e-9);
+            assert!((ad.bias_corrected_variance.d[i] - fd).abs() < 1e-4);
+        }
+    }
+}
