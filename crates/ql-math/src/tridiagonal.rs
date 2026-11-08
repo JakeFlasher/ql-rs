@@ -29,7 +29,7 @@ pub fn solve_tridiagonal<T: Real>(
         out[i] -= scratch[i] * out[i + 1];
     }
 }
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SimdThomasSolver<const LANES: usize> {
     pub n: usize,
     _p: PhantomData<[f64; LANES]>,

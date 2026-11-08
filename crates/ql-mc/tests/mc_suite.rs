@@ -93,6 +93,23 @@ fn two_pass_amc_matches_1d_pde_american_put() {
 }
 
 #[test]
+fn amc_policy_pays_at_maturity_when_not_exercised_early() {
+    let amc = AmcEngine {
+        n_calibration_paths: 1,
+        n_valuation_paths: 1,
+        n_steps: 1,
+        basis_degree: 0,
+        seed: 7,
+    };
+    let policy = ExerciseBoundaryPolicy {
+        coeffs: vec![Vec::new()],
+        spot_scale: 100.0,
+    };
+    let (value, _) = amc.price_with_policy(&policy, 90.0, 100.0, 0.0, 0.01, 1.0, true);
+    assert!((value - (100.0 - 90.0 * (-0.01_f64).exp())).abs() < 1e-12);
+}
+
+#[test]
 fn burley_owen_points_are_stratified() {
     let g = BurleyOwenSobol::new(3, 17);
     let mut bins = vec![vec![0u32; 1024]; 3];
@@ -105,6 +122,9 @@ fn burley_owen_points_are_stratified() {
         }
     }
     assert!(bins.iter().all(|v| v.iter().all(|&x| x == 1)));
+    let mut oversized = [42.0; 8];
+    g.normal_point_at(0, &mut oversized);
+    assert_eq!(oversized[3..], [42.0; 5]);
 }
 
 #[test]

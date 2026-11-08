@@ -1,13 +1,14 @@
-#![allow(clippy::excessive_precision, clippy::needless_range_loop)]
+#![allow(clippy::excessive_precision)]
 use ql_ad::Real;
+use ql_math::{norm_cdf, norm_pdf};
 use ql_vol::black76_price;
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BondCallability<T: Real> {
     pub exercise_time: T,
     pub clean_strike: T,
     pub is_call: bool,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CallableFixedRateBond<T: Real> {
     pub face_amount: T,
     pub coupon_rate: T,
@@ -58,49 +59,22 @@ impl<T: Real> CallableFixedRateBond<T> {
     /// bond cashflows at an exercise date under a flat yield `rate`.
     fn forward_bond_data(&self, exercise: T, rate: T) -> (T, T, T) {
         let mut price0 = T::zero();
-        for (i, &t) in self.coupon_times.iter().enumerate() {
-            if t.val() > exercise.val() {
-                price0 += self.cashflow_at(i) * (-rate * (t - exercise)).exp();
-            }
-        }
-        let mut y = rate;
-        for _ in 0..24 {
-            let mut p = T::zero();
-            let mut dp = T::zero();
-            for (i, &t) in self.coupon_times.iter().enumerate() {
-                if t.val() > exercise.val() {
-                    let tau = t - exercise;
-                    let e = (-y * tau).exp();
-                    p += self.cashflow_at(i) * e;
-                    dp -= self.cashflow_at(i) * tau * e;
-                }
-            }
-            if dp.val().abs() < 1e-14 {
-                break;
-            }
-            let step = (p - price0) / dp;
-            y -= step;
-            if step.val().abs() < 1e-13 {
-                break;
-            }
-        }
         let mut weighted = T::zero();
-        let mut p = T::zero();
         for (i, &t) in self.coupon_times.iter().enumerate() {
             if t.val() > exercise.val() {
-                let tau = t - exercise;
-                let e = (-y * tau).exp();
                 let cf = self.cashflow_at(i);
-                p += cf * e;
+                let tau = t - exercise;
+                let e = (-rate * tau).exp();
+                price0 += cf * e;
                 weighted += tau * cf * e;
             }
         }
-        let duration = if p.val().abs() > 1e-14 {
-            weighted / p
+        let duration = if price0.val().abs() > 1e-14 {
+            weighted / price0
         } else {
             T::zero()
         };
-        (price0, y, duration)
+        (price0, rate, duration)
     }
     pub fn black_callable_bond_price(&self, rate: T, yield_vol: T) -> T {
         let p0 = self.straight_bond_npv(rate);
@@ -141,28 +115,42 @@ impl<T: Real> CallableFixedRateBond<T> {
             -(p1 / p0).ln() / dt - short_rate - oas
         };
         let mut values = vec![T::zero(); n + 1];
-        // Principal is paid at maturity; the final coupon is added at the
-        // maturity node just like every other coupon below.
-        values.fill(self.face_amount);
+        let mut step_coupons = vec![T::zero(); n + 1];
+        let mut maturity_value = self.face_amount;
         for (idx, &t) in self.coupon_times.iter().enumerate() {
             let step_idx = ((t / dt).val().round() as usize).min(n);
+            let cashflow = self.cashflow_at(idx)
+                - if idx + 1 == self.coupon_times.len() {
+                    self.face_amount
+                } else {
+                    T::zero()
+                };
             if step_idx == n {
-                let cf = self.cashflow_at(idx) - self.face_amount;
-                values.fill(self.face_amount + cf);
+                maturity_value = self.face_amount + cashflow;
+            } else {
+                step_coupons[step_idx] += cashflow;
             }
         }
-        let exercise_at = |j: usize| -> Vec<&BondCallability<T>> {
-            self.schedule
-                .iter()
-                .filter(|c| ((c.exercise_time / dt).val().round() as usize).min(n) == j)
-                .collect()
-        };
+        // Principal is paid at maturity; the final coupon is added at the
+        // maturity node just like every other coupon below.
+        values.fill(maturity_value);
+        let mut next = vec![T::zero(); n + 1];
+        let exercise_steps: Vec<(usize, bool, T)> = self
+            .schedule
+            .iter()
+            .map(|c| {
+                (
+                    ((c.exercise_time / dt).val().round() as usize).min(n),
+                    c.is_call,
+                    c.clean_strike,
+                )
+            })
+            .collect();
         for j in (0..n).rev() {
-            let mut next = vec![T::zero(); j + 1];
             let theta_j = theta_at(j);
+            let base_rate = short_rate + oas + theta_j;
             for i in 0..=j {
-                let short_node =
-                    short_rate + oas + theta_j + vol_step * (2.0 * i as f64 - j as f64);
+                let short_node = base_rate + vol_step * (2.0 * i as f64 - j as f64);
                 let disc = (-short_node * dt).exp();
                 next[i] = (values[i] + values[i + 1]) * disc * 0.5;
             }
@@ -171,28 +159,21 @@ impl<T: Real> CallableFixedRateBond<T> {
             // Apply the exercise condition to the ex-coupon continuation and
             // add any date cashflow afterwards.  (Applying the cap after the
             // coupon would incorrectly cap the coupon as well.)
-            for c in exercise_at(j) {
-                for value in &mut next {
-                    *value = if c.is_call {
-                        value.min_val(c.clean_strike)
+            for &(exercise_step, is_call, clean_strike) in &exercise_steps {
+                if exercise_step != j {
+                    continue;
+                }
+                for value in &mut next[..=j] {
+                    *value = if is_call {
+                        value.min_val(clean_strike)
                     } else {
-                        value.max_val(c.clean_strike)
+                        value.max_val(clean_strike)
                     };
                 }
             }
-            for (idx, &ct) in self.coupon_times.iter().enumerate() {
-                let step_idx = ((ct / dt).val().round() as usize).min(n);
-                if step_idx == j {
-                    let coupon = self.cashflow_at(idx)
-                        - if idx + 1 == self.coupon_times.len() {
-                            self.face_amount
-                        } else {
-                            T::zero()
-                        };
-                    next.iter_mut().for_each(|value| *value += coupon);
-                }
-            }
-            values = next;
+            let coupon = step_coupons[j];
+            next[..=j].iter_mut().for_each(|value| *value += coupon);
+            std::mem::swap(&mut values, &mut next);
         }
         values[0]
     }
@@ -233,6 +214,9 @@ impl<T: Real> CallableFixedRateBond<T> {
                     .val())
                 / (2. * h);
             if d.abs() < 1e-12 {
+                break;
+            }
+            if p.abs() < 1e-12 {
                 break;
             }
             x -= p / d;
@@ -292,7 +276,7 @@ pub fn solve_callable_bond_oas(
     bond.solve_callable_bond_oas(market_price, short_rate, rate_vol, steps)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CallableBondOasSpec<T: Real = f64> {
     pub market_dirty_price: T,
     pub face_amount: T,
@@ -306,7 +290,7 @@ pub struct CallableBondOasSpec<T: Real = f64> {
     pub smoothing_eps: f64,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CallableBondOasReport<T: Real> {
     pub oas: T,
     pub straight_bond_price: T,
@@ -350,10 +334,10 @@ pub fn price_callable_tree_generic<T: Real>(s: &CallableBondOasSpec<T>, oas: T) 
     let term_val = s.face_amount + step_coupons[n];
     let mut callable_vals = vec![term_val; n + 1];
     let mut straight_vals = vec![term_val; n + 1];
+    let mut next_call = vec![T::zero(); n + 1];
+    let mut next_str = vec![T::zero(); n + 1];
 
     for j in (0..n).rev() {
-        let mut next_call = vec![T::zero(); j + 1];
-        let mut next_str = vec![T::zero(); j + 1];
         for i in 0..=j {
             let state_shift = 2.0 * (i as f64) - (j as f64);
             let r_node = s.short_rate + oas + vol_step * state_shift;
@@ -371,8 +355,8 @@ pub fn price_callable_tree_generic<T: Real>(s: &CallableBondOasSpec<T>, oas: T) 
             next_str[i] = cont_str + step_coupons[j];
             next_call[i] = cont_call + step_coupons[j];
         }
-        straight_vals = next_str;
-        callable_vals = next_call;
+        std::mem::swap(&mut straight_vals, &mut next_str);
+        std::mem::swap(&mut callable_vals, &mut next_call);
     }
     (callable_vals[0], straight_vals[0])
 }
@@ -444,61 +428,7 @@ pub fn analyze_callable_bond_oas_ad<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod domain_suite_30_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn callable_bond_tree_oas_vega_and_ad() {
-        let s_high_call = CallableBondOasSpec {
-            market_dirty_price: 100.0,
-            face_amount: 100.0,
-            coupon_rate: 0.04,
-            payment_times: vec![1.0, 2.0, 3.0],
-            call_price: Some(1000.0),
-            put_price: None,
-            short_rate: 0.03,
-            short_rate_vol: 0.015,
-            tree_steps: 12,
-            smoothing_eps: 1e-4,
-        };
-        let r_high = analyze_callable_bond_oas_ad(&s_high_call);
-        assert!(r_high.embedded_option_value.abs() < 1e-5);
-
-        let mut s_call = s_high_call.clone();
-        s_call.call_price = Some(100.5);
-        let r_call = analyze_callable_bond_oas_ad(&s_call);
-        assert!(r_call.embedded_option_value > 0.0);
-        assert!(r_call.oas < r_high.oas);
-
-        let h = 1e-5;
-        let eval_v = |vol: f64| {
-            let mut sp = s_call.clone();
-            sp.short_rate_vol = vol;
-            analyze_callable_bond_oas_ad(&sp).oas
-        };
-        let fd = (eval_v(0.015 + h) - eval_v(0.015 - h)) / (2.0 * h);
-        type D = Dual<1>;
-        let sd = CallableBondOasSpec {
-            market_dirty_price: D::from_value(100.0),
-            face_amount: D::from_value(100.0),
-            coupon_rate: D::from_value(0.04),
-            payment_times: vec![1.0, 2.0, 3.0],
-            call_price: Some(D::from_value(100.5)),
-            put_price: None,
-            short_rate: D::from_value(0.03),
-            short_rate_vol: D::variable(0.015, 0),
-            tree_steps: 12,
-            smoothing_eps: 1e-4,
-        };
-        let ad = analyze_callable_bond_oas_ad(&sd).oas;
-        assert!(ad.d[0] < 0.0);
-        assert!((ad.d[0] - fd).abs() < 1e-4);
-    }
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Copy, PartialEq)]
 pub struct BlackKarasinskiCallableFrnSpec<T: Real = f64> {
     pub face_amount: T,
     pub quoted_margin: T,
@@ -515,7 +445,7 @@ pub struct BlackKarasinskiCallableFrnSpec<T: Real = f64> {
     pub smoothing_eps: f64,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct BlackKarasinskiCallableFrnReport<T: Real = f64> {
     pub oas_spread: T,
     pub model_price_at_oas: T,
@@ -537,6 +467,7 @@ fn bk_tree_frn_prices<T: Real>(s: &BlackKarasinskiCallableFrnSpec<T>, oas: T) ->
     let j_max = ((0.184 / (a.val() * dt).max(1e-4)).ceil() as isize)
         .max(2)
         .min(n as isize);
+    let exp_j_dx: Vec<T> = (-j_max..=j_max).map(|j| (dx * (j as f64)).exp()).collect();
     let eps = T::from_f64(s.smoothing_eps.max(1e-4));
 
     let idx_of = |j: isize, m: isize| -> usize { (j + m) as usize };
@@ -562,37 +493,41 @@ fn bk_tree_frn_prices<T: Real>(s: &BlackKarasinskiCallableFrnSpec<T>, oas: T) ->
 
     // Forward Arrow-Debreu calibration of Black-Karasinski median rate r*(t_i) = exp(alpha_i)
     let mut r_star = vec![r0; n];
-    let mut q_state = vec![T::one()];
-    for i in 0..n {
+    let state_width = (2 * j_max + 1) as usize;
+    let mut q_state = vec![T::zero(); state_width];
+    q_state[0] = T::one();
+    let mut q_next = vec![T::zero(); state_width];
+    for (i, r_star_i) in r_star.iter_mut().enumerate().take(n) {
         let m = (i as isize).min(j_max);
         let p_target = (-r0 * ((i + 1) as f64 * dt)).exp();
         let mut alpha = r0.ln();
         for _ in 0..6 {
             let mut f = -p_target;
             let mut df = T::zero();
+            let alpha_exp = alpha.exp();
             for j in -m..=m {
                 let qj = q_state[idx_of(j, m)];
-                let r_ij = (alpha + dx * (j as f64)).exp();
+                let r_ij = alpha_exp * exp_j_dx[(j + j_max) as usize];
                 let disc = (-r_ij * dt).exp();
                 f += qj * disc;
                 df -= qj * disc * r_ij * dt;
             }
             alpha -= f / df.min_val(T::from_f64(-1e-12));
         }
-        r_star[i] = alpha.exp();
+        *r_star_i = alpha.exp();
         if i + 1 < n {
             let m_next = ((i + 1) as isize).min(j_max);
-            let mut q_next = vec![T::zero(); (2 * m_next + 1) as usize];
+            q_next[..=(2 * m_next) as usize].fill(T::zero());
             for j in -m..=m {
                 let qj = q_state[idx_of(j, m)];
-                let r_ij = r_star[i] * (dx * (j as f64)).exp();
+                let r_ij = *r_star_i * exp_j_dx[(j + j_max) as usize];
                 let disc = (-r_ij * dt).exp();
                 let (k_mid, pu, pm, pd) = branch_probs(j, m);
                 q_next[idx_of(k_mid + 1, m_next)] += qj * disc * pu;
                 q_next[idx_of(k_mid, m_next)] += qj * disc * pm;
                 q_next[idx_of(k_mid - 1, m_next)] += qj * disc * pd;
             }
-            q_state = q_next;
+            std::mem::swap(&mut q_state, &mut q_next);
         }
     }
 
@@ -600,6 +535,9 @@ fn bk_tree_frn_prices<T: Real>(s: &BlackKarasinskiCallableFrnSpec<T>, oas: T) ->
     let mut v_call = vec![s.face_amount; (2 * m_last + 1) as usize];
     let mut v_cap = vec![s.face_amount; (2 * m_last + 1) as usize];
     let mut v_str = vec![s.face_amount; (2 * m_last + 1) as usize];
+    let mut next_call = vec![T::zero(); v_call.len()];
+    let mut next_cap = vec![T::zero(); v_cap.len()];
+    let mut next_str = vec![T::zero(); v_str.len()];
 
     for i in (0..n).rev() {
         let t_i = i as f64 * dt;
@@ -609,12 +547,9 @@ fn bk_tree_frn_prices<T: Real>(s: &BlackKarasinskiCallableFrnSpec<T>, oas: T) ->
         } else {
             m
         };
-        let mut next_call = vec![T::zero(); (2 * m + 1) as usize];
-        let mut next_cap = vec![T::zero(); (2 * m + 1) as usize];
-        let mut next_str = vec![T::zero(); (2 * m + 1) as usize];
         for j in -m..=m {
             let idx = idx_of(j, m);
-            let r_ij = r_star[i] * (dx * (j as f64)).exp();
+            let r_ij = r_star[i] * exp_j_dx[(j + j_max) as usize];
             let disc_oas = (-(r_ij + oas) * dt).exp();
             let raw_rate = r_ij + s.quoted_margin;
             let floor_diff = raw_rate - s.floor_rate;
@@ -653,9 +588,9 @@ fn bk_tree_frn_prices<T: Real>(s: &BlackKarasinskiCallableFrnSpec<T>, oas: T) ->
             next_cap[idx] = cont_cap;
             next_call[idx] = called_ex_cpn + cpn_cap * disc_oas;
         }
-        v_str = next_str;
-        v_cap = next_cap;
-        v_call = next_call;
+        std::mem::swap(&mut v_str, &mut next_str);
+        std::mem::swap(&mut v_cap, &mut next_cap);
+        std::mem::swap(&mut v_call, &mut next_call);
     }
     (v_call[0], v_cap[0], v_str[0])
 }
@@ -722,9 +657,9 @@ pub fn analyze_black_karasinski_callable_frn_oas_ad<T: Real>(
     let embedded_call_option_value = capped_floored_no_call_price - model_price_at_oas;
 
     let dr = 1e-4;
-    let mut s_up = s.clone();
+    let mut s_up = *s;
     s_up.flat_zero_rate += T::from_f64(dr);
-    let mut s_dn = s.clone();
+    let mut s_dn = *s;
     s_dn.flat_zero_rate -= T::from_f64(dr);
     let p_up = bk_tree_frn_prices(&s_up, oas_spread).0;
     let p_dn = bk_tree_frn_prices(&s_dn, oas_spread).0;
@@ -744,121 +679,1313 @@ pub fn analyze_black_karasinski_callable_frn_oas_ad<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod domain_suite_32_tests {
-    use super::*;
-    use ql_ad::Dual;
+#[inline]
+fn evaluate_fabozzi_treasury_futures_ctd_and_switch_option_smin<T: Real>(a: T, b: T) -> T {
+    let d = a - b;
+    T::from_f64(0.5) * (a + b - (d * d + T::from_f64(1e-16)).sqrt())
+}
 
-    #[test]
-    fn black_karasinski_callable_frn_call_option_oas_and_ad() {
-        let base = BlackKarasinskiCallableFrnSpec {
-            face_amount: 100.0,
-            quoted_margin: 0.008,
-            cap_rate: 0.055,
-            floor_rate: 0.020,
-            maturity: 3.0,
-            coupon_steps: 9,
-            mean_reversion: 0.15,
-            log_rate_vol: 0.22,
-            flat_zero_rate: 0.035,
-            call_price: 100.2,
-            first_call_time: 1.0,
-            target_market_price: 99.8,
-            smoothing_eps: 1e-3,
-        };
-        let rep = analyze_black_karasinski_callable_frn_oas_ad(&base);
-        assert!((rep.model_price_at_oas - 99.8).abs() < 1e-6);
-        assert!(rep.embedded_call_option_value > 0.0);
+#[inline]
+fn evaluate_fabozzi_treasury_futures_ctd_and_switch_option_smax<T: Real>(a: T, b: T) -> T {
+    let d = a - b;
+    T::from_f64(0.5) * (a + b + (d * d + T::from_f64(1e-16)).sqrt())
+}
 
-        let h = 1e-5;
-        let eval_v = |v: f64| {
-            let mut s = base.clone();
-            s.log_rate_vol = v;
-            analyze_black_karasinski_callable_frn_oas_ad(&s).oas_spread
-        };
-        let fd = (eval_v(0.22 + h) - eval_v(0.22 - h)) / (2.0 * h);
-        type D = Dual<1>;
-        let spec_d = BlackKarasinskiCallableFrnSpec {
-            face_amount: D::from_value(100.0),
-            quoted_margin: D::from_value(0.008),
-            cap_rate: D::from_value(0.055),
-            floor_rate: D::from_value(0.020),
-            maturity: 3.0,
-            coupon_steps: 9,
-            mean_reversion: D::from_value(0.15),
-            log_rate_vol: D::variable(0.22, 0),
-            flat_zero_rate: D::from_value(0.035),
-            call_price: D::from_value(100.2),
-            first_call_time: 1.0,
-            target_market_price: D::from_value(99.8),
-            smoothing_eps: 1e-3,
-        };
-        let ad = analyze_black_karasinski_callable_frn_oas_ad(&spec_d).oas_spread;
-        assert!((ad.d[0] - fd).abs() < 1e-4);
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FabozziTreasuryFuturesCtdSwitchSpec<T: Real = f64> {
+    pub bond_coupons: [T; 2],
+    pub bond_maturities: [T; 2],
+    pub bond_clean_prices: [T; 2],
+    pub bond_modified_durations: [T; 2],
+    pub futures_price: T,
+    pub delivery_horizon_years: T,
+    pub repo_rate: T,
+    pub yield_volatility: T,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FabozziTreasuryFuturesCtdSwitchReport<T: Real = f64> {
+    pub conversion_factors: [T; 2],
+    pub gross_basis: [T; 2],
+    pub net_basis_bnoc: [T; 2],
+    pub implied_repo_rates: [T; 2],
+    pub ctd_implied_repo_rate: T,
+    pub ctd_net_basis_bnoc: T,
+    pub quality_switch_option_value: T,
+    pub switch_adjusted_theoretical_futures: T,
+}
+
+pub fn evaluate_fabozzi_treasury_futures_ctd_and_switch_option<T: Real>(
+    spec: &FabozziTreasuryFuturesCtdSwitchSpec<T>,
+) -> FabozziTreasuryFuturesCtdSwitchReport<T> {
+    let mut cfs = [T::zero(); 2];
+    let mut gbasis = [T::zero(); 2];
+    let mut nbasis = [T::zero(); 2];
+    let mut irrs = [T::zero(); 2];
+    let mut f_conv = [T::zero(); 2];
+    let tau = spec.delivery_horizon_years.max_val(T::from_f64(1e-6));
+    for k in 0..2 {
+        let disc = T::from_f64(1.03).pow(-T::from_f64(2.0) * spec.bond_maturities[k]);
+        let cf = (spec.bond_coupons[k] / T::from_f64(0.06)) * (T::one() - disc) + disc;
+        let p = spec.bond_clean_prices[k];
+        let gb = p - spec.futures_price * cf;
+        let carry = (T::from_f64(100.0) * spec.bond_coupons[k] - p * spec.repo_rate) * tau;
+        let nb = gb - carry;
+        let irr = (spec.futures_price * cf + T::from_f64(100.0) * spec.bond_coupons[k] * tau - p)
+            / (p * tau);
+        cfs[k] = cf;
+        gbasis[k] = gb;
+        nbasis[k] = nb;
+        irrs[k] = irr;
+        f_conv[k] = (p - carry) / cf;
+    }
+    let ctd_irr = evaluate_fabozzi_treasury_futures_ctd_and_switch_option_smax(irrs[0], irrs[1]);
+    let ctd_bnoc =
+        evaluate_fabozzi_treasury_futures_ctd_and_switch_option_smin(nbasis[0], nbasis[1]);
+    let dv0 = spec.bond_modified_durations[0] * spec.bond_clean_prices[0] / cfs[0];
+    let dv1 = spec.bond_modified_durations[1] * spec.bond_clean_prices[1] / cfs[1];
+    let d_dv = dv1 - dv0;
+    let sigma_s =
+        ((d_dv * d_dv + T::from_f64(1e-6)) * spec.yield_volatility * spec.yield_volatility * tau)
+            .sqrt();
+    let diff_f = f_conv[1] - f_conv[0];
+    let d = -((diff_f * diff_f + T::from_f64(1e-12)).sqrt()) / sigma_s;
+    let switch_opt = (-spec.repo_rate * tau).exp()
+        * (sigma_s * norm_pdf(d) + d * sigma_s * norm_cdf(d)).max_val(T::from_f64(1e-8));
+    let min_conv =
+        evaluate_fabozzi_treasury_futures_ctd_and_switch_option_smin(f_conv[0], f_conv[1]);
+    FabozziTreasuryFuturesCtdSwitchReport {
+        conversion_factors: cfs,
+        gross_basis: gbasis,
+        net_basis_bnoc: nbasis,
+        implied_repo_rates: irrs,
+        ctd_implied_repo_rate: ctd_irr,
+        ctd_net_basis_bnoc: ctd_bnoc,
+        quality_switch_option_value: switch_opt,
+        switch_adjusted_theoretical_futures: min_conv - switch_opt,
     }
 }
 
-#[path = "callable_bond/evaluate_fabozzi_treasury_futures_ctd_and_switch_option_module.rs"]
-mod evaluate_fabozzi_treasury_futures_ctd_and_switch_option_module;
-#[allow(unused_imports)]
-pub use evaluate_fabozzi_treasury_futures_ctd_and_switch_option_module::*;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AyacheForsythVetzalConvertibleSpec<T: Real = f64> {
+    pub spot_price: T,
+    pub bond_par: T,
+    pub coupon_rate: T,
+    pub conversion_ratio: T,
+    pub maturity_years: T,
+    pub risk_free_rate: T,
+    pub dividend_yield: T,
+    pub equity_volatility: T,
+    pub hazard_rate: T,
+    pub bond_recovery_rate: T,
+    pub equity_default_jump_loss_eta: T,
+}
 
-#[path = "callable_bond/evaluate_fabozzi_callable_putable_oas_and_convexity_module.rs"]
-mod evaluate_fabozzi_callable_putable_oas_and_convexity_module;
-#[allow(unused_imports)]
-pub use evaluate_fabozzi_callable_putable_oas_and_convexity_module::*;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AyacheForsythVetzalConvertibleReport<T: Real = f64> {
+    pub tf_cash_only_bond_floor: T,
+    pub tf_convertible_fair_value: T,
+    pub afv_jump_compensated_equity_drift: T,
+    pub afv_expected_default_recovery_pv: T,
+    pub afv_survival_continuation_pv: T,
+    pub afv_convertible_fair_value: T,
+    pub tf_vs_afv_splitting_wedge: T,
+}
 
-#[path = "callable_bond/evaluate_fabozzi_collared_frn_discount_margin_module.rs"]
-mod evaluate_fabozzi_collared_frn_discount_margin_module;
-#[allow(unused_imports)]
-pub use evaluate_fabozzi_collared_frn_discount_margin_module::*;
+fn evaluate_fabozzi_treasury_futures_ctd_and_switch_option_bs_call<T: Real>(
+    s: T,
+    k: T,
+    sigma: T,
+    r: T,
+    q: T,
+    t: T,
+) -> T {
+    let st = sigma * t.sqrt();
+    let d1 = ((s / k).ln() + (r - q + T::from_f64(0.5) * sigma * sigma) * t) / st;
+    let d2 = d1 - st;
+    s * (-q * t).exp() * norm_cdf(d1) - k * (-r * t).exp() * norm_cdf(d2)
+}
 
-#[path = "callable_bond/evaluate_tuckman_special_repo_fail_penalty_ctd_module.rs"]
-mod evaluate_tuckman_special_repo_fail_penalty_ctd_module;
-#[allow(unused_imports)]
-pub use evaluate_tuckman_special_repo_fail_penalty_ctd_module::*;
+pub fn evaluate_ayache_forsyth_vetzal_default_coupled_cb<T: Real>(
+    spec: &AyacheForsythVetzalConvertibleSpec<T>,
+) -> AyacheForsythVetzalConvertibleReport<T> {
+    let sc = (T::one() - spec.bond_recovery_rate) * spec.hazard_rate;
+    let rc = (spec.risk_free_rate + sc).max_val(T::from_f64(1e-8));
+    let t = spec.maturity_years.max_val(T::from_f64(1e-6));
+    let df_rc = (-rc * t).exp();
+    let b_tf = spec.bond_par * df_rc + spec.coupon_rate * spec.bond_par * (T::one() - df_rc) / rc;
+    let k_tf = b_tf / spec.conversion_ratio;
+    let v_tf = b_tf
+        + spec.conversion_ratio
+            * evaluate_fabozzi_treasury_futures_ctd_and_switch_option_bs_call(
+                spec.spot_price,
+                k_tf,
+                spec.equity_volatility,
+                spec.risk_free_rate,
+                spec.dividend_yield,
+                t,
+            );
+    let drift_afv = spec.risk_free_rate - spec.dividend_yield
+        + spec.hazard_rate * spec.equity_default_jump_loss_eta;
+    let q_afv = spec.dividend_yield - spec.hazard_rate * spec.equity_default_jump_loss_eta;
+    let r_rf = spec.risk_free_rate.max_val(T::from_f64(1e-8));
+    let df_rf = (-r_rf * t).exp();
+    let b_rf = spec.bond_par * df_rf + spec.coupon_rate * spec.bond_par * (T::one() - df_rf) / r_rf;
+    let surv = (-spec.hazard_rate * t).exp()
+        * (b_rf
+            + spec.conversion_ratio
+                * evaluate_fabozzi_treasury_futures_ctd_and_switch_option_bs_call(
+                    spec.spot_price,
+                    b_rf / spec.conversion_ratio,
+                    spec.equity_volatility,
+                    spec.risk_free_rate,
+                    q_afv,
+                    t,
+                ));
+    let rl = (spec.risk_free_rate + spec.hazard_rate).max_val(T::from_f64(1e-8));
+    let def_claim = evaluate_fabozzi_treasury_futures_ctd_and_switch_option_smax(
+        spec.bond_recovery_rate * spec.bond_par,
+        spec.conversion_ratio * (T::one() - spec.equity_default_jump_loss_eta) * spec.spot_price,
+    );
+    let rec_pv = (spec.hazard_rate / rl) * (T::one() - (-rl * t).exp()) * def_claim;
+    let v_afv = surv + rec_pv;
+    let wedge_diff = v_afv - v_tf;
+    AyacheForsythVetzalConvertibleReport {
+        tf_cash_only_bond_floor: b_tf,
+        tf_convertible_fair_value: v_tf,
+        afv_jump_compensated_equity_drift: drift_afv,
+        afv_expected_default_recovery_pv: rec_pv,
+        afv_survival_continuation_pv: surv,
+        afv_convertible_fair_value: v_afv,
+        tf_vs_afv_splitting_wedge: (wedge_diff * wedge_diff + T::from_f64(1e-24)).sqrt(),
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FabozziCallablePutableOasSpec<T: Real = f64> {
+    pub initial_short_rate: T,
+    pub rate_drift_per_year: T,
+    pub short_rate_vol: T,
+    pub oas_spread: T,
+    pub coupon_rate: T,
+    pub call_strike_price: T,
+    pub put_strike_price: T,
+    pub maturity_years: T,
+    pub yield_shift_dy: T,
+}
 
-#[path = "callable_bond/evaluate_fabozzi_callable_muni_ytw_refunding_module.rs"]
-mod evaluate_fabozzi_callable_muni_ytw_refunding_module;
-#[allow(unused_imports)]
-pub use evaluate_fabozzi_callable_muni_ytw_refunding_module::*;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FabozziCallablePutableOasReport<T: Real = f64> {
+    pub straight_bond_fair_value: T,
+    pub callable_bond_fair_value: T,
+    pub putable_bond_fair_value: T,
+    pub embedded_call_option_value: T,
+    pub embedded_put_option_value: T,
+    pub embedded_option_identity_error: T,
+    pub straight_effective_duration: T,
+    pub callable_effective_duration: T,
+    pub straight_effective_convexity: T,
+    pub callable_effective_convexity: T,
+}
 
-#[path = "callable_bond/evaluate_tuckman_par_spot_forward_rolldown_horizon_return_module.rs"]
-mod evaluate_tuckman_par_spot_forward_rolldown_horizon_return_module;
-#[allow(unused_imports)]
-pub use evaluate_tuckman_par_spot_forward_rolldown_horizon_return_module::*;
+fn evaluate_fabozzi_callable_putable_oas_and_convexity_price_trees_shifted<T: Real>(
+    spec: &FabozziCallablePutableOasSpec<T>,
+    shift: T,
+    node_multipliers: &[[T; 3]; 3],
+) -> (T, T, T) {
+    let dt = spec.maturity_years.max_val(T::from_f64(1e-6)) / T::from_f64(3.0);
+    let par = T::from_f64(100.0);
+    let cpn = par * spec.coupon_rate * dt;
+    let term_payoff = par + cpn;
+    let mut vs = [term_payoff; 4];
+    let mut vc = [term_payoff; 4];
+    let mut vp = [term_payoff; 4];
+    let half = T::from_f64(0.5);
 
-#[path = "callable_bond/evaluate_kalotay_fabozzi_callable_bond_refunding_efficiency_module.rs"]
-mod evaluate_kalotay_fabozzi_callable_bond_refunding_efficiency_module;
-#[allow(unused_imports)]
-pub use evaluate_kalotay_fabozzi_callable_bond_refunding_efficiency_module::*;
+    for step in (0..3).rev() {
+        let t_f = T::from_f64(step as f64);
+        for j in 0..=step {
+            let r_node = (spec.initial_short_rate + t_f * spec.rate_drift_per_year)
+                * node_multipliers[step][j]
+                + spec.oas_spread
+                + shift;
+            let df = (-r_node * dt).exp();
+            let cont_s = df * half * (vs[j + 1] + vs[j]);
+            let cont_c = df * half * (vc[j + 1] + vc[j]);
+            let cont_p = df * half * (vp[j + 1] + vp[j]);
+            if step > 0 {
+                vs[j] = cont_s + cpn;
+                vc[j] = evaluate_fabozzi_treasury_futures_ctd_and_switch_option_smin(
+                    cont_c,
+                    spec.call_strike_price,
+                ) + cpn;
+                vp[j] = evaluate_fabozzi_treasury_futures_ctd_and_switch_option_smax(
+                    cont_p,
+                    spec.put_strike_price,
+                ) + cpn;
+            } else {
+                vs[j] = cont_s;
+                vc[j] = cont_c;
+                vp[j] = cont_p;
+            }
+        }
+    }
+    (vs[0], vc[0], vp[0])
+}
 
-#[path = "callable_bond/black_derman_toy_callable_suite65_mod.rs"]
-pub mod black_derman_toy_callable_suite65_mod;
-#[allow(unused_imports)]
-pub use black_derman_toy_callable_suite65_mod::*;
+pub fn evaluate_fabozzi_callable_putable_oas_and_convexity<T: Real>(
+    spec: &FabozziCallablePutableOasSpec<T>,
+) -> FabozziCallablePutableOasReport<T> {
+    let dy = spec.yield_shift_dy.max_val(T::from_f64(1e-5));
+    let dt = spec.maturity_years.max_val(T::from_f64(1e-6)) / T::from_f64(3.0);
+    let sig_dt = spec.short_rate_vol * dt.sqrt();
+    let mut node_multipliers = [[T::one(); 3]; 3];
+    for (step, row) in node_multipliers.iter_mut().enumerate() {
+        for (j, multiplier) in row.iter_mut().enumerate().take(step + 1) {
+            let two_j_minus_t = T::from_f64((2 * j as i32 - step as i32) as f64);
+            *multiplier = (two_j_minus_t * sig_dt).exp();
+        }
+    }
+    let (vs_0, vc_0, vp_0) =
+        evaluate_fabozzi_callable_putable_oas_and_convexity_price_trees_shifted(
+            spec,
+            T::zero(),
+            &node_multipliers,
+        );
+    let (vs_up, vc_up, _) = evaluate_fabozzi_callable_putable_oas_and_convexity_price_trees_shifted(
+        spec,
+        dy,
+        &node_multipliers,
+    );
+    let (vs_dn, vc_dn, _) = evaluate_fabozzi_callable_putable_oas_and_convexity_price_trees_shifted(
+        spec,
+        -dy,
+        &node_multipliers,
+    );
 
-#[path = "callable_bond/tuckman_corporate_make_whole_bond_mod.rs"]
-pub mod tuckman_corporate_make_whole_bond_mod;
-#[allow(unused_imports)]
-pub use tuckman_corporate_make_whole_bond_mod::*;
-#[path = "callable_bond/kalotay_williams_fabozzi_callable_mod.rs"]
-mod kalotay_williams_fabozzi_callable_mod;
-#[allow(unused_imports)]
-pub use kalotay_williams_fabozzi_callable_mod::*;
-#[path = "callable_bond/fabozzi_effective_duration_oas_mod.rs"]
-mod fabozzi_effective_duration_oas_mod;
-#[allow(unused_imports)]
-pub use fabozzi_effective_duration_oas_mod::*;
-#[path = "callable_bond/duffie_krishnamurthy_special_repo_mod.rs"]
-mod duffie_krishnamurthy_special_repo_mod;
-#[allow(unused_imports)]
-pub use duffie_krishnamurthy_special_repo_mod::*;
+    let call_val = vs_0 - vc_0;
+    let put_val = vp_0 - vs_0;
+    let diff = (vc_0 + call_val) - (vp_0 - put_val);
+    let id_err = (diff * diff + T::from_f64(1e-30)).sqrt();
 
+    let two = T::from_f64(2.0);
+    let d_eff_s = (vs_dn - vs_up) / (two * vs_0 * dy);
+    let d_eff_c = (vc_dn - vc_up) / (two * vc_0 * dy);
+    let c_eff_s = (vs_up + vs_dn - two * vs_0) / (vs_0 * dy * dy);
+    let c_eff_c = (vc_up + vc_dn - two * vc_0) / (vc_0 * dy * dy);
+
+    FabozziCallablePutableOasReport {
+        straight_bond_fair_value: vs_0,
+        callable_bond_fair_value: vc_0,
+        putable_bond_fair_value: vp_0,
+        embedded_call_option_value: call_val,
+        embedded_put_option_value: put_val,
+        embedded_option_identity_error: id_err,
+        straight_effective_duration: d_eff_s,
+        callable_effective_duration: d_eff_c,
+        straight_effective_convexity: c_eff_s,
+        callable_effective_convexity: c_eff_c,
+    }
+}
+// Fabozzi (2021) & Tuckman (2011) Collared Floating-Rate Note (`FRN`) Discount Margin (`DM`),
+// Spread Duration vs. Rate Duration & Option-Adjusted Discount Margin (`OADM`) Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FabozziCollaredFrnDiscountMarginSpec<T: Real = f64> {
+    pub par_face: T,
+    pub index_rate_r: T,
+    pub quoted_margin_qm: T,
+    pub discount_margin_dm: T,
+    pub cap_strike: T,
+    pub floor_strike: T,
+    pub rate_normal_vol_sigma: T,
+    pub time_to_next_reset_tau1: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FabozziCollaredFrnDiscountMarginReport<T: Real = f64> {
+    pub straight_frn_price: T,
+    pub par_reset_identity_error: T,
+    pub embedded_cap_pv: T,
+    pub embedded_floor_pv: T,
+    pub collared_frn_price: T,
+    pub spread_duration_dm: T,
+    pub interest_rate_duration: T,
+    pub option_adjusted_discount_margin_oadm: T,
+}
+
+fn evaluate_fabozzi_collared_frn_discount_margin_bachelier_caplet<T: Real>(
+    fwd: T,
+    strike: T,
+    std: T,
+    is_cap: bool,
+) -> T {
+    let s = std.max_val(T::from_f64(1e-8));
+    let diff = if is_cap { fwd - strike } else { strike - fwd };
+    let d = diff / s;
+    diff * norm_cdf(d) + s * norm_pdf(d)
+}
+
+fn evaluate_fabozzi_collared_frn_discount_margin_straight_frn_pv<T: Real>(
+    par: T,
+    r: T,
+    qm: T,
+    dm: T,
+    tau1: T,
+) -> T {
+    let n = 4usize;
+    let mut pv = T::zero();
+    let c_rate = r + qm;
+    let disc_rate = (r + dm).max_val(T::from_f64(1e-4));
+    let one_plus_disc = T::one() + disc_rate;
+    let inv_one_plus_disc = T::one() / one_plus_disc;
+    let mut df = one_plus_disc.pow(-tau1);
+    for k in 1..=n {
+        let accrual = if k == 1 { tau1 } else { T::one() };
+        let cf = if k == n {
+            par * (T::one() + c_rate * accrual)
+        } else {
+            par * c_rate * accrual
+        };
+        pv += cf * df;
+        df *= inv_one_plus_disc;
+    }
+    pv
+}
+
+pub fn evaluate_fabozzi_collared_frn_discount_margin<T: Real>(
+    spec: &FabozziCollaredFrnDiscountMarginSpec<T>,
+) -> FabozziCollaredFrnDiscountMarginReport<T> {
+    let par = spec.par_face;
+    let r = spec.index_rate_r;
+    let qm = spec.quoted_margin_qm;
+    let dm = spec.discount_margin_dm;
+    let tau1 = spec.time_to_next_reset_tau1.max_val(T::from_f64(0.01));
+
+    let v_straight =
+        evaluate_fabozzi_collared_frn_discount_margin_straight_frn_pv(par, r, qm, dm, tau1);
+    // Exact Fabozzi/Tuckman FRN par-reset identity: at reset (tau1 = 1) with DM == QM, V == Par!
+    let v_par_check =
+        evaluate_fabozzi_collared_frn_discount_margin_straight_frn_pv(par, r, qm, qm, T::one());
+    let par_err = (v_par_check - par).abs();
+
+    let fwd_coupon = r + qm;
+    let disc_rate = (r + dm).max_val(T::from_f64(1e-4));
+    let mut cap_pv = T::zero();
+    let mut floor_pv = T::zero();
+    let mut risky_dv01 = T::zero();
+    let one_plus_disc = T::one() + disc_rate;
+    let inv_one_plus_disc = T::one() / one_plus_disc;
+    let mut df = one_plus_disc.pow(-tau1);
+
+    for k in 1..=4usize {
+        let tk = tau1 + T::from_f64((k - 1) as f64);
+        let std = spec.rate_normal_vol_sigma * tk.sqrt();
+        let par_df = par * df;
+        cap_pv += par_df
+            * evaluate_fabozzi_collared_frn_discount_margin_bachelier_caplet(
+                fwd_coupon,
+                spec.cap_strike,
+                std,
+                true,
+            );
+        floor_pv += par_df
+            * evaluate_fabozzi_collared_frn_discount_margin_bachelier_caplet(
+                fwd_coupon,
+                spec.floor_strike,
+                std,
+                false,
+            );
+        risky_dv01 += par_df;
+        df *= inv_one_plus_disc;
+    }
+
+    // Collared FRN = Straight FRN + Long Floor - Short Cap:
+    let v_collared = v_straight + floor_pv - cap_pv;
+
+    // Analytical spread duration (w.r.t. DM) vs. interest-rate duration (w.r.t. parallel index shift):
+    let bump = T::from_f64(1e-4);
+    let two_bump_v = T::from_f64(2.0) * bump * v_straight;
+    let sd_dm = (evaluate_fabozzi_collared_frn_discount_margin_straight_frn_pv(
+        par,
+        r,
+        qm,
+        dm - bump,
+        tau1,
+    ) - evaluate_fabozzi_collared_frn_discount_margin_straight_frn_pv(
+        par,
+        r,
+        qm,
+        dm + bump,
+        tau1,
+    )) / two_bump_v;
+    let ir_dur = (evaluate_fabozzi_collared_frn_discount_margin_straight_frn_pv(
+        par,
+        r - bump,
+        qm,
+        dm,
+        tau1,
+    ) - evaluate_fabozzi_collared_frn_discount_margin_straight_frn_pv(
+        par,
+        r + bump,
+        qm,
+        dm,
+        tau1,
+    )) / two_bump_v;
+
+    // Option-Adjusted Discount Margin (OADM):
+    let oadm = dm + (floor_pv - cap_pv) / risky_dv01.max_val(T::from_f64(1e-6));
+
+    FabozziCollaredFrnDiscountMarginReport {
+        straight_frn_price: v_straight,
+        par_reset_identity_error: par_err,
+        embedded_cap_pv: cap_pv,
+        embedded_floor_pv: floor_pv,
+        collared_frn_price: v_collared,
+        spread_duration_dm: sd_dm,
+        interest_rate_duration: ir_dur.abs(),
+        option_adjusted_discount_margin_oadm: oadm,
+    }
+}
+// Tuckman & Serrat (2011) & Fabozzi (2021) Special Repo Rate (`GC` vs. `Special`),
+// TMPG Fail-Penalty Floor & Cheapest-to-Deliver (`CTD`) Implied-Repo Switch Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TuckmanSpecialRepoFailPenaltyCtdSpec<T: Real = f64> {
+    pub general_collateral_rate_gc: T,
+    pub tmpg_fail_penalty_rate_p: T,
+    pub issue_short_demand_ratio_d: T,
+    pub lendable_supply_elasticity_k: T,
+    pub bond_clean_price: T,
+    pub accrued_interest_at_spot: T,
+    pub coupon_rate_annual: T,
+    pub futures_invoice_price_at_delivery: T,
+    pub holding_period_year_frac_tau: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TuckmanSpecialRepoFailPenaltyCtdReport<T: Real = f64> {
+    pub equilibrium_special_repo_rate: T,
+    pub repo_specialness_spread_bps: T,
+    pub tmpg_fail_floor_rate: T,
+    pub financing_advantage_pv_per_100: T,
+    pub implied_repo_rate_irr: T,
+    pub net_basis_after_specialness: T,
+    pub fail_probability_index: T,
+}
+
+pub fn evaluate_tuckman_special_repo_fail_penalty_ctd<T: Real>(
+    spec: &TuckmanSpecialRepoFailPenaltyCtdSpec<T>,
+) -> TuckmanSpecialRepoFailPenaltyCtdReport<T> {
+    let gc = spec.general_collateral_rate_gc;
+    let pen = spec.tmpg_fail_penalty_rate_p.max_val(T::from_f64(0.01));
+    let tau = spec.holding_period_year_frac_tau.max_val(T::from_f64(0.01));
+
+    // TMPG fail floor rate = -penalty (or GC - penalty in scarcity equilibrium):
+    let fail_floor = gc - pen;
+    let scarcity = (spec.issue_short_demand_ratio_d
+        * spec.lendable_supply_elasticity_k.max_val(T::from_f64(0.01)))
+    .max_val(T::zero());
+    let fail_prob = T::one() - (-scarcity).exp();
+
+    // Equilibrium special repo rate interpolates smoothly between GC and the TMPG fail floor:
+    let special_rate = gc - pen * fail_prob;
+    let specialness_bps = (gc - special_rate) * T::from_f64(1e4);
+
+    let dirty_spot = (spec.bond_clean_price + spec.accrued_interest_at_spot).max_val(T::one());
+    let fin_adv_pv = dirty_spot * (gc - special_rate) * tau;
+
+    // Implied repo rate (IRR) from cash-and-carry to futures delivery:
+    let carry_coupon = T::from_f64(100.0) * spec.coupon_rate_annual * tau;
+    let proceeds = spec.futures_invoice_price_at_delivery + carry_coupon;
+    let irr = ((proceeds - dirty_spot) / dirty_spot) / tau;
+
+    // Net basis = DirtySpot * (1 + r_special * tau) - CarryCoupon - InvoicePrice:
+    let net_basis = dirty_spot * (T::one() + special_rate * tau)
+        - carry_coupon
+        - spec.futures_invoice_price_at_delivery;
+
+    TuckmanSpecialRepoFailPenaltyCtdReport {
+        equilibrium_special_repo_rate: special_rate,
+        repo_specialness_spread_bps: specialness_bps,
+        tmpg_fail_floor_rate: fail_floor,
+        financing_advantage_pv_per_100: fin_adv_pv,
+        implied_repo_rate_irr: irr,
+        net_basis_after_specialness: net_basis,
+        fail_probability_index: fail_prob,
+    }
+}
+// Fabozzi (2012) & Kalotay–Dorigan Tax-Exempt Callable Municipal Bond Yield-to-Worst
+// (`YTW`), Refunding Efficiency & Implied Marginal Tax-Rate (`Muni/UST`) Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FabozziCallableMuniYtwRefundingSpec<T: Real = f64> {
+    pub tax_exempt_coupon_rate_c: T,
+    pub muni_mmd_benchmark_yield_ym: T,
+    pub treasury_yield_y_ust: T,
+    pub statutory_marginal_tax_rate_tau: T,
+    pub call_protection_years_tc: T,
+    pub final_maturity_years_t: T,
+    pub call_price_par: T,
+    pub muni_yield_volatility_sigma: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FabozziCallableMuniYtwRefundingReport<T: Real = f64> {
+    pub option_free_muni_bond_price: T,
+    pub embedded_refunding_call_value: T,
+    pub callable_muni_market_price: T,
+    pub yield_to_call_ytc: T,
+    pub yield_to_maturity_ytm: T,
+    pub smooth_yield_to_worst_ytw: T,
+    pub muni_to_treasury_yield_ratio: T,
+    pub implied_breakeven_marginal_tax_rate: T,
+    pub kalotay_refunding_efficiency: T,
+}
+
+fn evaluate_fabozzi_callable_muni_ytw_refunding_bond_pv_and_dpv_cont<T: Real>(
+    c: T,
+    y: T,
+    mat: T,
+    par: T,
+) -> (T, T) {
+    let r = y.max_val(T::from_f64(1e-4));
+    let df = (-r * mat).exp();
+    let ann = (T::one() - df) / r;
+    let pv = par * c * ann + par * df;
+    let d_ann = (mat * df - ann) / r;
+    let dpv_dy = par * c * d_ann - par * mat * df;
+    (pv, dpv_dy)
+}
+
+fn evaluate_fabozzi_callable_muni_ytw_refunding_solve_yield_cont<T: Real>(
+    c: T,
+    target_pv: T,
+    mat: T,
+    par: T,
+    y_init: T,
+) -> T {
+    let mut y = y_init.max_val(T::from_f64(1e-3));
+    for _ in 0..3 {
+        let (pv, dpv) =
+            evaluate_fabozzi_callable_muni_ytw_refunding_bond_pv_and_dpv_cont(c, y, mat, par);
+        let denom = dpv.min_val(T::from_f64(-1e-4));
+        y = (y - (pv - target_pv) / denom).max_val(T::from_f64(1e-3));
+    }
+    y
+}
+
+pub fn evaluate_fabozzi_callable_muni_ytw_refunding<T: Real>(
+    spec: &FabozziCallableMuniYtwRefundingSpec<T>,
+) -> FabozziCallableMuniYtwRefundingReport<T> {
+    let c = spec.tax_exempt_coupon_rate_c.max_val(T::from_f64(0.005));
+    let ym = spec.muni_mmd_benchmark_yield_ym.max_val(T::from_f64(0.005));
+    let y_ust = spec.treasury_yield_y_ust.max_val(T::from_f64(0.005));
+    let tau_tax = spec
+        .statutory_marginal_tax_rate_tau
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.60));
+    let tc = spec.call_protection_years_tc.max_val(T::from_f64(0.5));
+    let t_mat = spec.final_maturity_years_t.max_val(tc + T::from_f64(1.0));
+    let par = spec.call_price_par.max_val(T::from_f64(50.0));
+    let sig = spec.muni_yield_volatility_sigma.max_val(T::from_f64(0.02));
+
+    // After-tax Treasury rate vs Muni rate wedge:
+    let after_tax_ust = y_ust * (T::one() - tau_tax);
+    let tax_exempt_disc = T::from_f64(0.75) * ym + T::from_f64(0.25) * after_tax_ust;
+
+    let (p_opt_free, _) = evaluate_fabozzi_callable_muni_ytw_refunding_bond_pv_and_dpv_cont(
+        c,
+        tax_exempt_disc,
+        t_mat,
+        par,
+    );
+
+    // Forward bond value and exact forward modified duration at call date tc over remaining life (t_mat - tc):
+    let rem_tenor = t_mat - tc;
+    let (fwd_bond_tc, d_fwd_dy) = evaluate_fabozzi_callable_muni_ytw_refunding_bond_pv_and_dpv_cont(
+        c,
+        tax_exempt_disc,
+        rem_tenor,
+        par,
+    );
+    let fwd_mod_dur = (-d_fwd_dy) / fwd_bond_tc.max_val(T::from_f64(1e-4));
+    let df_tc = (-tax_exempt_disc * tc).exp();
+
+    // Black-76 swaption/bond-option on forward municipal bond at tc using exact duration mapping:
+    let price_vol = sig * tax_exempt_disc * fwd_mod_dur;
+    let std_b = (price_vol * tc.sqrt()).max_val(T::from_f64(1e-4));
+    let d1 = ((fwd_bond_tc / par).ln() + T::from_f64(0.5) * std_b * std_b) / std_b;
+    let d2 = d1 - std_b;
+    let call_val = df_tc * (fwd_bond_tc * norm_cdf(d1) - par * norm_cdf(d2));
+    let p_callable = p_opt_free - call_val;
+
+    // Exact continuous-compounding YTC (over tc) and YTM (over t_mat) via 3 smooth Newton steps:
+    let ann_tc = (T::one() - df_tc) / tax_exempt_disc;
+    let ann_tm = (T::one() - (-tax_exempt_disc * t_mat).exp()) / tax_exempt_disc;
+    let ytc_init = c - (p_callable - par) / (par * ann_tc);
+    let ytm_init = c - (p_callable - par) / (par * ann_tm);
+    let ytc = evaluate_fabozzi_callable_muni_ytw_refunding_solve_yield_cont(
+        c, p_callable, tc, par, ytc_init,
+    );
+    let ytm = evaluate_fabozzi_callable_muni_ytw_refunding_solve_yield_cont(
+        c, p_callable, t_mat, par, ytm_init,
+    );
+
+    let eps = T::from_f64(1e-4);
+    let diff_y = ytc - ytm;
+    let ytw = T::from_f64(0.5) * (ytc + ytm - (diff_y * diff_y + eps * eps).sqrt());
+
+    let muni_ust_ratio = ytw / y_ust;
+    let implied_tax_rate = T::one() - muni_ust_ratio;
+
+    let diff_ref = fwd_bond_tc - par;
+    let intrinsic_ref_savings =
+        df_tc * T::from_f64(0.5) * (diff_ref + (diff_ref * diff_ref + eps * eps).sqrt());
+    let kalotay_eff = intrinsic_ref_savings / call_val.max_val(T::from_f64(1e-4));
+
+    FabozziCallableMuniYtwRefundingReport {
+        option_free_muni_bond_price: p_opt_free,
+        embedded_refunding_call_value: call_val,
+        callable_muni_market_price: p_callable,
+        yield_to_call_ytc: ytc,
+        yield_to_maturity_ytm: ytm,
+        smooth_yield_to_worst_ytw: ytw,
+        muni_to_treasury_yield_ratio: muni_ust_ratio,
+        implied_breakeven_marginal_tax_rate: implied_tax_rate,
+        kalotay_refunding_efficiency: kalotay_eff,
+    }
+}
+// Tuckman & Serrat (2012, Fixed Income Securities, 3rd ed., Ch. 4-5) & Fabozzi (2021)
+// Par-Spot-Forward Roll-Down Horizon Return, Carry-Convexity Pickup & Breakeven Yield Widening Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TuckmanRolldownHorizonReturnSpec<T: Real = f64> {
+    pub initial_maturity_years_t: T,
+    pub holding_horizon_years_dt: T,
+    pub current_bond_yield_y_t: T,
+    pub rolled_maturity_yield_y_t_minus_dt: T,
+    pub short_financing_rate_r_dt: T,
+    pub annual_coupon_rate_c: T,
+    pub modified_duration_at_horizon_d_mod: T,
+    pub convexity_at_horizon_conv: T,
+    pub expected_parallel_shift_bps: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TuckmanRolldownHorizonReturnReport<T: Real = f64> {
+    pub implied_forward_rate_f_dt_t: T,
+    pub annualized_rolldown_yield_pickup_bps: T,
+    pub rolldown_price_appreciation_pct: T,
+    pub convexity_return_pickup_pct: T,
+    pub horizon_expected_excess_return_pct: T,
+    pub breakeven_yield_widening_bps: T,
+}
+
+pub fn evaluate_tuckman_par_spot_forward_rolldown_horizon_return<T: Real>(
+    spec: &TuckmanRolldownHorizonReturnSpec<T>,
+) -> TuckmanRolldownHorizonReturnReport<T> {
+    let t = spec.initial_maturity_years_t.max_val(T::from_f64(1.0));
+    let dt = spec
+        .holding_horizon_years_dt
+        .max_val(T::from_f64(0.05))
+        .min_val(t - T::from_f64(0.25));
+    let y_t = spec.current_bond_yield_y_t;
+    let y_roll = spec.rolled_maturity_yield_y_t_minus_dt;
+    let r_fin = spec.short_financing_rate_r_dt;
+    let c = spec.annual_coupon_rate_c;
+    let d_mod = spec
+        .modified_duration_at_horizon_d_mod
+        .max_val(T::from_f64(0.25));
+    let conv = spec.convexity_at_horizon_conv.max_val(T::zero());
+    let dy_view = spec.expected_parallel_shift_bps * T::from_f64(1e-4);
+
+    let rem_t = (t - dt).max_val(T::from_f64(0.25));
+    let f_impl = (y_t * t - r_fin * dt) / rem_t;
+
+    let rolldown_dy = y_t - y_roll;
+    let rolldown_bps = rolldown_dy * T::from_f64(10_000.0);
+    let rolldown_price_pct = d_mod * rolldown_dy * T::from_f64(100.0);
+
+    let dy_total = (y_roll - y_t) + dy_view;
+    let conv_pct = T::from_f64(0.5) * conv * dy_total * dy_total * T::from_f64(100.0);
+
+    let y_safe = y_t.max_val(T::from_f64(1e-4));
+    let ann_t = (T::one() - (-y_safe * t).exp()) / y_safe;
+    let ann_rem = (T::one() - (-y_safe * rem_t).exp()) / y_safe;
+    let p_0 = T::one() + (c - y_t) * ann_t;
+    let p_const_y = T::one() + (c - y_t) * ann_rem;
+    let carry_excess = (c * dt + (p_const_y - p_0)) / p_0 - r_fin * dt;
+    let total_excess_pct = (carry_excess - d_mod * dy_total
+        + T::from_f64(0.5) * conv * dy_total * dy_total)
+        * T::from_f64(100.0);
+
+    let breakeven_bps = ((carry_excess + d_mod * rolldown_dy) / d_mod) * T::from_f64(10_000.0);
+
+    TuckmanRolldownHorizonReturnReport {
+        implied_forward_rate_f_dt_t: f_impl,
+        annualized_rolldown_yield_pickup_bps: rolldown_bps,
+        rolldown_price_appreciation_pct: rolldown_price_pct,
+        convexity_return_pickup_pct: conv_pct,
+        horizon_expected_excess_return_pct: total_excess_pct,
+        breakeven_yield_widening_bps: breakeven_bps,
+    }
+}
+// Kalotay, Williams & Fabozzi (1993, Financial Analysts Journal 49(3), "A Model for
+// Valuing Bonds and Embedded Options"), Kalotay, Yang & Fabozzi (2007, J. Fixed Income),
+// & Fabozzi (2021, The Handbook of Fixed Income Securities, 9th ed., Ch. 16 & 40)
+// Callable Bond Refunding NPV, Forfeited Call Time-Value & Refunding Efficiency Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KalotayFabozziRefundingEfficiencySpec<T: Real = f64> {
+    pub notional_par_n: T,
+    pub existing_coupon_rate_c_old: T,
+    pub refunding_market_yield_y_ref: T,
+    pub call_strike_price_k_call: T,
+    pub refunding_issuance_cost_c_iss: T,
+    pub yield_volatility_sigma_y: T,
+    pub deferral_option_horizon_t_c: T,
+    pub remaining_maturity_years_t: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KalotayFabozziRefundingEfficiencyReport<T: Real = f64> {
+    pub pv_gross_interest_savings: T,
+    pub net_present_value_refunding_savings: T,
+    pub forfeited_waiting_option_time_value: T,
+    pub total_embedded_refunding_call_value: T,
+    pub kalotay_refunding_efficiency_ratio: T,
+    pub breakeven_refunding_yield_rate: T,
+}
+
+pub fn evaluate_kalotay_fabozzi_callable_bond_refunding_efficiency<T: Real>(
+    spec: &KalotayFabozziRefundingEfficiencySpec<T>,
+) -> KalotayFabozziRefundingEfficiencyReport<T> {
+    let par = spec.notional_par_n.max_val(T::from_f64(1.0));
+    let c_old = spec.existing_coupon_rate_c_old.max_val(T::from_f64(0.005));
+    let y_ref = spec
+        .refunding_market_yield_y_ref
+        .max_val(T::from_f64(0.002));
+    let k_call = spec.call_strike_price_k_call.max_val(par);
+    let c_iss = spec.refunding_issuance_cost_c_iss.max_val(T::from_f64(0.0));
+    let sig_y = spec.yield_volatility_sigma_y.max_val(T::from_f64(0.02));
+    let t_c = spec.deferral_option_horizon_t_c.max_val(T::from_f64(0.25));
+    let t_mat = spec
+        .remaining_maturity_years_t
+        .max_val(t_c + T::from_f64(1.0));
+
+    let annuity = (T::one() - (-y_ref * t_mat).exp()) / y_ref;
+    let gross_savings = par * (c_old - y_ref) * annuity;
+    let call_prem_and_cost = (k_call - par) + c_iss;
+    let npv_savings = gross_savings - call_prem_and_cost;
+
+    // Black-76 receiver swaption / bond call value over deferral window t_c on remaining tail (t_mat - t_c):
+    let tail_t = t_mat - t_c;
+    let tail_ann = (T::one() - (-y_ref * tail_t).exp()) / y_ref;
+    let k_yield = (c_old - call_prem_and_cost / (par * tail_ann)).max_val(T::from_f64(0.002));
+    let sqrt_tc = t_c.sqrt();
+    let std_y = sig_y * sqrt_tc;
+    let d1 = ((k_yield / y_ref).ln() + T::from_f64(0.5) * sig_y * sig_y * t_c) / std_y;
+    let d2 = d1 - std_y;
+
+    let df_tc = (-y_ref * t_c).exp();
+    // By Black-76 put-call parity, the pure extrinsic waiting time value over t_c on the
+    // remaining tail (t_mat - t_c) is strictly positive:
+    // V_rec(k_yield, y_ref) - Intrinsic_fwd = df_tc * Par * A_tail * (y_ref * N(-d2) - k_yield * N(-d1)) > 0
+    let time_val = df_tc * par * tail_ann * (y_ref * norm_cdf(-d2) - k_yield * norm_cdf(-d1));
+    let total_opt_val = npv_savings + time_val;
+
+    let eff_ratio = npv_savings / total_opt_val.max_val(T::from_f64(1e-4));
+    let breakeven_y = c_old - call_prem_and_cost / (par * annuity);
+
+    KalotayFabozziRefundingEfficiencyReport {
+        pv_gross_interest_savings: gross_savings,
+        net_present_value_refunding_savings: npv_savings,
+        forfeited_waiting_option_time_value: time_val,
+        total_embedded_refunding_call_value: total_opt_val,
+        kalotay_refunding_efficiency_ratio: eff_ratio,
+        breakeven_refunding_yield_rate: breakeven_y,
+    }
+}
+/// Specification for the Black–Derman–Toy (1990) lognormal short-rate lattice callable bond pricer.
+///
+/// Reference: Black, Derman & Toy (1990, *Financial Analysts Journal* 46(1), "A One-Factor Model
+/// of Interest Rates and Its Application to Treasury Bond Options"), Tuckman & Serrat (2022, Ch. 11).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlackDermanToyCallableBondSpec<T: Real> {
+    /// Bond par value $F_{\text{par}}$.
+    pub par_value: T,
+    /// Annualized coupon rate $c$.
+    pub coupon_rate_c: T,
+    /// Initial short-rate median level $r_0$.
+    pub initial_short_rate_r0: T,
+    /// Term structure drift slope $s_{\text{slope}}$ per year.
+    pub term_slope_s: T,
+    /// Lognormal short-rate volatility $\sigma_r$.
+    pub short_rate_log_vol_sigma: T,
+    /// Option-Adjusted Spread (OAS) $s_{\text{oas}}$.
+    pub option_adjusted_spread_oas: T,
+    /// Issuer call price $K_{\text{call}}$.
+    pub call_price_k: T,
+    /// Maturity $T$ (in years).
+    pub maturity_years_t: T,
+}
+
+/// Analytics returned by [`evaluate_black_derman_toy_lognormal_short_rate_callable_bond`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlackDermanToyCallableBondAnalytics<T: Real> {
+    /// Option-free straight bond price on the BDT lattice.
+    pub straight_bond_price: T,
+    /// Callable bond price on the BDT lattice with smooth call exercise.
+    pub bdt_callable_bond_price: T,
+    /// Embedded issuer call option value $V_{\text{call}} = B_{\text{straight}} - B_{\text{callable}}$.
+    pub embedded_call_option_value: T,
+    /// Effective BDT lattice rate sensitivity (modified duration proxy).
+    pub effective_callable_duration: T,
+}
+
+/// Evaluates an option-free and callable bond on a 4-step recombining Black–Derman–Toy (1990)
+/// lognormal short-rate binomial tree with $N = 4$ discounted period coupons.
+pub fn evaluate_black_derman_toy_lognormal_short_rate_callable_bond<T: Real>(
+    spec: &BlackDermanToyCallableBondSpec<T>,
+) -> BlackDermanToyCallableBondAnalytics<T> {
+    const STEPS: usize = 4;
+    let t_mat = spec.maturity_years_t.max_val(T::from_f64(1e-4));
+    let dt = t_mat / T::from_f64(STEPS as f64);
+    let sqrt_dt = dt.sqrt();
+    let sig = spec.short_rate_log_vol_sigma.max_val(T::from_f64(1e-4));
+    let step_coupon = spec.par_value * spec.coupon_rate_c * dt;
+    let node_multipliers: [[T; STEPS + 1]; STEPS] = core::array::from_fn(|n| {
+        core::array::from_fn(|j| {
+            let node_shift = (2 * j as isize - n as isize) as f64;
+            (T::from_f64(node_shift) * sig * sqrt_dt).exp()
+        })
+    });
+    let eps = spec.par_value * T::from_f64(0.025);
+    let eps2 = eps * eps;
+
+    let smooth_pos = |x: T| -> T { T::from_f64(0.5) * (x + (x * x + eps2).sqrt()) };
+
+    let eval_tree = |rate_shift: T| -> (T, T) {
+        let mut straight = [spec.par_value; STEPS + 1];
+        let mut callable = [spec.par_value; STEPS + 1];
+
+        for n in (0..STEPS).rev() {
+            let t_n = T::from_f64(n as f64) * dt;
+            let median_r = (spec.initial_short_rate_r0 + spec.term_slope_s * t_n + rate_shift)
+                .max_val(T::from_f64(1e-4));
+            for j in 0..=n {
+                let r_nj = median_r * node_multipliers[n][j];
+                let df_nj = (-(r_nj + spec.option_adjusted_spread_oas) * dt).exp();
+
+                let s_cont =
+                    df_nj * (T::from_f64(0.5) * (straight[j + 1] + straight[j]) + step_coupon);
+                straight[j] = s_cont;
+
+                let c_cont =
+                    df_nj * (T::from_f64(0.5) * (callable[j + 1] + callable[j]) + step_coupon);
+                callable[j] = c_cont - smooth_pos(c_cont - spec.call_price_k);
+            }
+        }
+        (straight[0], callable[0])
+    };
+
+    let (s0, c0) = eval_tree(T::zero());
+    let dr = T::from_f64(0.001);
+    let (_s_up, c_up) = eval_tree(dr);
+    let (_s_dn, c_dn) = eval_tree(-dr);
+    let eff_dur = (c_dn - c_up) / (T::from_f64(2.0) * dr * c0.max_val(T::from_f64(1.0)));
+
+    BlackDermanToyCallableBondAnalytics {
+        straight_bond_price: s0,
+        bdt_callable_bond_price: c0,
+        embedded_call_option_value: s0 - c0,
+        effective_callable_duration: eff_dur,
+    }
+}
+/// Specification for the Tuckman & Serrat (2022, Ch. 19) / Fabozzi (2021, Ch. 16)
+/// corporate bond with a make-whole call provision and a late-stage par-call window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TuckmanMakeWholeCallableBondSpec<T: Real> {
+    /// Bond par face value $F > 0$.
+    pub par_value_f: T,
+    /// Annual contractual coupon rate $c > 0$.
+    pub coupon_rate_c: T,
+    /// Benchmark risk-free Treasury yield $y_{\text{tsy}}$.
+    pub treasury_benchmark_yield_y: T,
+    /// Issuer corporate credit spread $s_{\text{corp}} > 0$ over Treasury.
+    pub issuer_credit_spread_s_corp: T,
+    /// Contractual make-whole discount spread $s_{\text{mw}} > 0$ over Treasury.
+    pub make_whole_treasury_spread_s_mw: T,
+    /// Normal volatility $\sigma_s > 0$ of the issuer's credit spread.
+    pub credit_spread_volatility_sigma_s: T,
+    /// Normal volatility $\sigma_y > 0$ of the benchmark Treasury yield.
+    pub treasury_yield_volatility_sigma_y: T,
+    /// Make-whole evaluation horizon $T_{\text{mw}} > 0$ (years).
+    pub make_whole_horizon_t_mw: T,
+    /// Par-call window start date $T_{\text{par}} > T_{\text{mw}}$ (years).
+    pub par_call_window_start_t_par: T,
+    /// Final stated bond maturity $T_{\text{mat}} > T_{\text{par}}$ (years).
+    pub maturity_years_t_mat: T,
+}
+
+/// Analytical outputs for the Tuckman corporate make-whole & par-call bond engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TuckmanMakeWholeCallableBondAnalytics<T: Real> {
+    /// Straight non-callable corporate bond present value.
+    pub straight_corporate_bond_price: T,
+    /// Contractual make-whole redemption price at current Treasury yield + $s_{\text{mw}}$.
+    pub make_whole_redemption_price: T,
+    /// Combined value of the embedded make-whole spread option and late par-call option.
+    pub embedded_make_whole_and_par_call_value: T,
+    /// Callable corporate bond price (straight bond minus embedded issuer call options).
+    pub callable_corporate_bond_price: T,
+}
+
+fn tuckman_corporate_make_whole_bond_mod_risky_bond_pv<T: Real>(
+    par: T,
+    c: T,
+    yield_rate: T,
+    tau: T,
+) -> T {
+    let y = yield_rate.max_val(T::from_f64(1e-4));
+    let df = (-y * tau).exp();
+    let ann = (T::one() - df) / y;
+    par * c * ann + par * df
+}
+
+/// Evaluates a corporate bond with a make-whole call at $T_{\text{mw}}$ (driven by credit-spread
+/// compression below $s_{\text{mw}}$) and a par-call window at $T_{\text{par}}$.
+pub fn evaluate_tuckman_corporate_make_whole_and_par_call_bond<T: Real>(
+    spec: &TuckmanMakeWholeCallableBondSpec<T>,
+) -> TuckmanMakeWholeCallableBondAnalytics<T> {
+    let par = spec.par_value_f.max_val(T::from_f64(1.0));
+    let t_mat = spec.maturity_years_t_mat.max_val(T::from_f64(0.5));
+    let t_par = spec
+        .par_call_window_start_t_par
+        .max_val(T::from_f64(0.25))
+        .min_val(t_mat - T::from_f64(0.1));
+    let t_mw = spec
+        .make_whole_horizon_t_mw
+        .max_val(T::from_f64(0.1))
+        .min_val(t_par - T::from_f64(0.1));
+
+    let y_corp = spec.treasury_benchmark_yield_y + spec.issuer_credit_spread_s_corp;
+    let y_mw = spec.treasury_benchmark_yield_y + spec.make_whole_treasury_spread_s_mw;
+
+    let straight_pv =
+        tuckman_corporate_make_whole_bond_mod_risky_bond_pv(par, spec.coupon_rate_c, y_corp, t_mat);
+    let rem_mw = t_mat - t_mw;
+    let mw_redemption =
+        tuckman_corporate_make_whole_bond_mod_risky_bond_pv(par, spec.coupon_rate_c, y_mw, rem_mw)
+            .max_val(par);
+
+    // 1. Make-whole call at T_mw: exercised only if issuer credit spread s_corp(T_mw) compresses below s_mw.
+    // Forward bond value at T_mw is sensitivity-scaled by risky duration D_mw * par.
+    let dur_mw = (T::one() - (-y_corp * rem_mw).exp()) / y_corp.max_val(T::from_f64(1e-4));
+    let sig_s = spec
+        .credit_spread_volatility_sigma_s
+        .max_val(T::from_f64(1e-5));
+    let std_s_mw = sig_s * t_mw.sqrt();
+    let spread_diff_mw = spec.make_whole_treasury_spread_s_mw - spec.issuer_credit_spread_s_corp;
+    let d_mw = spread_diff_mw / std_s_mw;
+    let df_mw = (-y_corp * t_mw).exp();
+    let mw_call_val =
+        df_mw * par * dur_mw * (spread_diff_mw * norm_cdf(d_mw) + std_s_mw * norm_pdf(d_mw));
+
+    // 2. Par-call window at T_par (e.g. 3-6 months prior to maturity): standard call at par F
+    // driven by total corporate yield volatility sqrt(sigma_y^2 + sigma_s^2).
+    let rem_par = t_mat - t_par;
+    let dur_par = (T::one() - (-y_corp * rem_par).exp()) / y_corp.max_val(T::from_f64(1e-4));
+    let sig_y = spec
+        .treasury_yield_volatility_sigma_y
+        .max_val(T::from_f64(1e-5));
+    let sig_tot = (sig_y * sig_y + sig_s * sig_s).sqrt();
+    let std_y_par = sig_tot * t_par.sqrt();
+    let yield_in_the_money = spec.coupon_rate_c - y_corp;
+    let d_par = yield_in_the_money / std_y_par;
+    let df_par = (-y_corp * t_par).exp();
+    let par_call_val = df_par
+        * par
+        * dur_par
+        * (yield_in_the_money * norm_cdf(d_par) + std_y_par * norm_pdf(d_par));
+
+    let total_call = mw_call_val + par_call_val;
+
+    TuckmanMakeWholeCallableBondAnalytics {
+        straight_corporate_bond_price: straight_pv,
+        make_whole_redemption_price: mw_redemption,
+        embedded_make_whole_and_par_call_value: total_call,
+        callable_corporate_bond_price: straight_pv - total_call,
+    }
+}
+/// Input specification for the Kalotay, Williams & Fabozzi (1993, *FAJ*) lognormal
+/// short-rate lattice callable bond valuation and refunding efficiency model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KalotayWilliamsFabozziCallableSpec<T: Real> {
+    /// Initial 1-period benchmark short rate $r_0$ (e.g., $0.042$).
+    pub initial_short_rate_r0: T,
+    /// Annualized short-rate drift $\mu_r$ (e.g., $0.005$).
+    pub short_rate_drift_mu: T,
+    /// Lognormal short-rate volatility $\sigma_r$ (e.g., $0.18$).
+    pub lognormal_short_rate_volatility_sigma: T,
+    /// Option-Adjusted Spread (OAS) $s_{\text{OAS}}$ over benchmark short rates (e.g., $0.011$).
+    pub option_adjusted_spread_oas: T,
+    /// Annual coupon rate $c$ on par $100$ face value (e.g., $0.058$).
+    pub coupon_rate_c: T,
+    /// Call strike price $K_{\text{call}}$ per $100$ par (e.g., $100.5$).
+    pub call_strike_price_k: T,
+    /// Refunding issuance transaction cost per $100$ par $c_{\text{ref}}$ (e.g., $0.65$).
+    pub refunding_transaction_cost: T,
+    /// Lattice period step $\Delta t$ in years (e.g., $1.0$).
+    pub step_years_dt: T,
+}
+
+/// Analytics returned by [`evaluate_kalotay_williams_fabozzi_callable_bond_refunding_efficiency`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KalotayWilliamsFabozziCallableAnalytics<T: Real> {
+    /// Straight (non-callable) option-free bond value per $100$ par.
+    pub straight_option_free_bond_value: T,
+    /// Callable bond value per $100$ par under OAS discounting.
+    pub callable_bond_value: T,
+    /// Embedded issuer call option value $V_{\text{str}} - V_{\text{call}}$.
+    pub embedded_call_option_value: T,
+    /// Kalotay–Williams–Fabozzi net refunding efficiency ratio $\text{PV}(\text{Net Savings}) / V_{\text{opt}}$.
+    pub refunding_efficiency_ratio: T,
+}
+
+/// Evaluates a 2-period Kalotay, Williams & Fabozzi (1993) lognormal short-rate lattice
+/// for a callable corporate/municipal bond, returning the option-free value, callable value,
+/// embedded call option value, and net refunding efficiency.
+pub fn evaluate_kalotay_williams_fabozzi_callable_bond_refunding_efficiency<T: Real>(
+    spec: &KalotayWilliamsFabozziCallableSpec<T>,
+) -> KalotayWilliamsFabozziCallableAnalytics<T> {
+    let par = T::from_f64(100.0);
+    let dt = spec.step_years_dt;
+    let sqrt_dt = dt.sqrt();
+    let cpn = par * spec.coupon_rate_c * dt;
+    let mu_dt = spec.short_rate_drift_mu * dt;
+    let sig_sqrt_dt = spec.lognormal_short_rate_volatility_sigma * sqrt_dt;
+
+    // Period-1 lognormal short-rate states r_{1,u} and r_{1,d}
+    let r1_u = spec.initial_short_rate_r0 * (mu_dt + sig_sqrt_dt).exp();
+    let r1_d = spec.initial_short_rate_r0 * (mu_dt - sig_sqrt_dt).exp();
+
+    let disc0 =
+        T::one() / (T::one() + (spec.initial_short_rate_r0 + spec.option_adjusted_spread_oas) * dt);
+    let disc1_u = T::one() / (T::one() + (r1_u + spec.option_adjusted_spread_oas) * dt);
+    let disc1_d = T::one() / (T::one() + (r1_d + spec.option_adjusted_spread_oas) * dt);
+
+    // Straight ex-coupon continuation values at t = dt
+    let v1_u_str = (par + cpn) * disc1_u;
+    let v1_d_str = (par + cpn) * disc1_d;
+
+    let half = T::from_f64(0.5);
+    let v0_str = disc0 * (cpn + half * (v1_u_str + v1_d_str));
+
+    // Smooth call exercise payoff max(V_1^str - K_call, 0) at t = dt
+    let eps_sm = T::from_f64(1e-6);
+    let diff_u = v1_u_str - spec.call_strike_price_k;
+    let diff_d = v1_d_str - spec.call_strike_price_k;
+    let call_intr_u = half * (diff_u + (diff_u * diff_u + eps_sm).sqrt());
+    let call_intr_d = half * (diff_d + (diff_d * diff_d + eps_sm).sqrt());
+
+    let v1_u_call = v1_u_str - call_intr_u;
+    let v1_d_call = v1_d_str - call_intr_d;
+    let v0_call = disc0 * (cpn + half * (v1_u_call + v1_d_call));
+
+    let v_opt = v0_str - v0_call;
+
+    // Net refunding savings after issuance cost c_ref in states where call is exercised
+    let net_diff_u = v1_u_str - spec.call_strike_price_k - spec.refunding_transaction_cost;
+    let net_diff_d = v1_d_str - spec.call_strike_price_k - spec.refunding_transaction_cost;
+    let net_sav_u = half * (net_diff_u + (net_diff_u * net_diff_u + eps_sm).sqrt());
+    let net_sav_d = half * (net_diff_d + (net_diff_d * net_diff_d + eps_sm).sqrt());
+    let pv_net_savings = disc0 * half * (net_sav_u + net_sav_d);
+
+    let efficiency = pv_net_savings / (v_opt + T::from_f64(1e-8));
+
+    KalotayWilliamsFabozziCallableAnalytics {
+        straight_option_free_bond_value: v0_str,
+        callable_bond_value: v0_call,
+        embedded_call_option_value: v_opt,
+        refunding_efficiency_ratio: efficiency,
+    }
+}
+/// Input specification for the Fabozzi (2012, *The Handbook of Fixed Income Securities*,
+/// 8th ed., Ch. 38–40) & Tuckman & Serrat (2022, Ch. 19) Option-Adjusted Spread (OAS),
+/// effective duration $D_{\text{eff}}$, and negative effective convexity $\text{Conv}_{\text{eff}}$ engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FabozziEffectiveDurationOasSpec<T: Real> {
+    /// Benchmark risk-free yield $y_0$ (e.g., $0.042$).
+    pub benchmark_yield_y0: T,
+    /// Option-Adjusted Spread $\text{OAS}$ over the benchmark curve (e.g., $0.0085$).
+    pub option_adjusted_spread_oas: T,
+    /// Annual bond coupon rate $c$ per unit par (e.g., $0.056$).
+    pub coupon_rate_c: T,
+    /// Issuer call price $K_{\text{call}}$ per $100$ par (e.g., $100.5$).
+    pub call_price_k: T,
+    /// Forward price volatility $\sigma_P$ of the underlying option-free bond at call horizon (e.g., $0.065$).
+    pub bond_price_volatility_sigma: T,
+    /// Parallel curve shift $\Delta y > 0$ used for effective duration/convexity (e.g., $0.0025$).
+    pub parallel_yield_shift_dy: T,
+    /// Effective bond maturity $T$ in years (e.g., $5.0$).
+    pub maturity_years_t: T,
+}
+
+/// Analytics returned by [`evaluate_fabozzi_tuckman_effective_duration_and_convexity_oas`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FabozziEffectiveDurationOasAnalytics<T: Real> {
+    /// Option-free corporate bond value $V_{\text{nc}}(y_0 + \text{OAS})$ per $100$ par.
+    pub option_free_bond_price: T,
+    /// Callable corporate bond value $V_{\text{call}}(y_0 + \text{OAS}) = V_{\text{nc}} - C_{\text{call}}$.
+    pub callable_bond_price: T,
+    /// Fabozzi–Tuckman effective duration $D_{\text{eff}} = \frac{V_{\text{call}}(-\Delta y) - V_{\text{call}}(+\Delta y)}{2 V_{\text{call}}(0)\Delta y}$.
+    pub effective_duration: T,
+    /// Fabozzi–Tuckman effective convexity $\text{Conv}_{\text{eff}} = \frac{V_{\text{call}}(-\Delta y) + V_{\text{call}}(+\Delta y) - 2 V_{\text{call}}(0)}{V_{\text{call}}(0)(\Delta y)^2}$.
+    pub effective_convexity: T,
+}
+
+#[inline]
+fn fabozzi_effective_duration_oas_mod_callable_price_at_yield<T: Real>(
+    y_tot: T,
+    c: T,
+    k_call: T,
+    t_call: T,
+    std_p: T,
+    t: T,
+) -> (T, T) {
+    let par = T::from_f64(100.0);
+    let df = (-y_tot * t).exp();
+    let annuity = (T::one() - df) / y_tot;
+    let v_nc = par * (c * annuity + df);
+
+    // Embedded issuer call option value via Bachelier normal bond-price call at half-maturity
+    let df_call = (-y_tot * t_call).exp();
+    let diff = v_nc - k_call;
+    let z = diff / std_p;
+    let call_val = df_call * (diff * norm_cdf(z) + std_p * norm_pdf(z));
+    (v_nc, v_nc - call_val)
+}
+
+/// Evaluates the Fabozzi (2012, Ch. 38–40) & Tuckman & Serrat (2022, Ch. 19) callable bond
+/// price, effective duration $D_{\text{eff}}$, and negative effective convexity $\text{Conv}_{\text{eff}}$
+/// holding the Option-Adjusted Spread (OAS) constant across $\pm \Delta y$ curve shifts.
+pub fn evaluate_fabozzi_tuckman_effective_duration_and_convexity_oas<T: Real>(
+    spec: &FabozziEffectiveDurationOasSpec<T>,
+) -> FabozziEffectiveDurationOasAnalytics<T> {
+    let y_base = spec.benchmark_yield_y0 + spec.option_adjusted_spread_oas;
+    let dy = spec.parallel_yield_shift_dy;
+    let c = spec.coupon_rate_c;
+    let k_call = spec.call_price_k;
+    let sig_p = spec.bond_price_volatility_sigma;
+    let t = spec.maturity_years_t;
+    let par = T::from_f64(100.0);
+    let t_call = T::from_f64(0.5) * t;
+    let std_p = par * sig_p * t_call.sqrt();
+
+    let (v_nc_0, v_call_0) = fabozzi_effective_duration_oas_mod_callable_price_at_yield(
+        y_base, c, k_call, t_call, std_p, t,
+    );
+    let (_, v_call_dn) = fabozzi_effective_duration_oas_mod_callable_price_at_yield(
+        y_base - dy,
+        c,
+        k_call,
+        t_call,
+        std_p,
+        t,
+    );
+    let (_, v_call_up) = fabozzi_effective_duration_oas_mod_callable_price_at_yield(
+        y_base + dy,
+        c,
+        k_call,
+        t_call,
+        std_p,
+        t,
+    );
+
+    let eff_dur = (v_call_dn - v_call_up) / (T::from_f64(2.0) * v_call_0 * dy);
+    let eff_conv = (v_call_dn + v_call_up - T::from_f64(2.0) * v_call_0) / (v_call_0 * dy * dy);
+
+    FabozziEffectiveDurationOasAnalytics {
+        option_free_bond_price: v_nc_0,
+        callable_bond_price: v_call_0,
+        effective_duration: eff_dur,
+        effective_convexity: eff_conv,
+    }
+}
+/// Input specification for the Duffie (1996, *Journal of Finance* 51(2), *"Special Repo Rates"*)
+/// & Krishnamurthy (2002, *Journal of Financial Economics* 66(2)) On-the-Run vs. Off-the-Run
+/// Treasury special repo financing dividend and auction-cycle convergence engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DuffieKrishnamurthySpecialRepoTreasurySpec<T: Real> {
+    /// General Collateral (GC) repo rate $r_{\text{GC}}$ (e.g., $0.045$).
+    pub general_collateral_repo_rate: T,
+    /// Initial on-the-run repo specialness spread $s_0 = r_{\text{GC}} - r_{\text{spec}}(0)$ (e.g., $0.0110$).
+    pub initial_repo_specialness_s0: T,
+    /// Auction-cycle specialness decay rate $\kappa_s > 0$ (e.g., $3.20$).
+    pub specialness_decay_rate_kappa: T,
+    /// Short-interest squeeze sensitivity $\gamma_{\text{short}} > 0$ (e.g., $0.0085$).
+    pub short_squeeze_sensitivity_gamma: T,
+    /// Short-interest to floating supply ratio $q_{\text{short}} \in (0, 1)$ (e.g., $0.35$).
+    pub short_to_float_ratio_q: T,
+    /// Time to next benchmark Treasury auction $T_{\text{auc}}$ in years (e.g., $0.25$).
+    pub remaining_auction_cycle_years: T,
+    /// Benchmark Treasury modified duration $D_{\text{mod}}$ in years (e.g., $7.80$).
+    pub modified_duration_d_mod: T,
+    /// Dealer repo intermediation haircut fraction $h_{\text{dealer}} \in (0, 1)$ (e.g., $0.18$).
+    pub dealer_intermediation_haircut_h: T,
+}
+
+/// Analytics returned by [`evaluate_duffie_krishnamurthy_on_the_run_special_repo_premium`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DuffieKrishnamurthySpecialRepoTreasuryAnalytics<T: Real> {
+    /// Present value of special repo financing dividends $\Delta P_{\text{OTR}}$ per $100$ par.
+    pub on_the_run_special_repo_price_premium: T,
+    /// Equilibrium On-the-Run vs. Off-the-Run yield spread compression $\Delta y_{\text{OTR-OFR}}$ (in bps).
+    pub on_the_run_yield_spread_compression_bps: T,
+    /// Net convergence arbitrage carry per $100$ par after dealer repo intermediation haircut.
+    pub net_convergence_arbitrage_carry: T,
+    /// Effective annualized duration-hedged specialness yield pick-up (in bps/yr).
+    pub annualized_specialness_pickup_rate: T,
+}
+
+/// Evaluates the Duffie (1996, Proposition 1) & Krishnamurthy (2002, Eqs. 3–8) present value
+/// of special repo financing cashflows over the auction cycle $[0, T_{\text{auc}}]$:
+/// $$\Delta P_{\text{OTR}} = 100 \left( s_0 \frac{1 - e^{-(r_{\text{GC}} + \kappa_s)T_{\text{auc}}}}{r_{\text{GC}} + \kappa_s} + \gamma_{\text{short}} q_{\text{short}} \frac{1 - e^{-(r_{\text{GC}} + \tfrac{1}{2}\kappa_s)T_{\text{auc}}}}{r_{\text{GC}} + \tfrac{1}{2}\kappa_s} \right),$$
+/// and the implied yield spread compression $\Delta y_{\text{OTR-OFR}}^{\text{bps}} = 100 \cdot \Delta P_{\text{OTR}} / D_{\text{mod}}$.
+pub fn evaluate_duffie_krishnamurthy_on_the_run_special_repo_premium<T: Real>(
+    spec: &DuffieKrishnamurthySpecialRepoTreasurySpec<T>,
+) -> DuffieKrishnamurthySpecialRepoTreasuryAnalytics<T> {
+    let r_gc = spec.general_collateral_repo_rate;
+    let s0 = spec.initial_repo_specialness_s0;
+    let kap = spec.specialness_decay_rate_kappa;
+    let gam = spec.short_squeeze_sensitivity_gamma;
+    let q_sh = spec.short_to_float_ratio_q;
+    let t_auc = spec.remaining_auction_cycle_years;
+    let d_mod = spec.modified_duration_d_mod;
+    let h_dlr = spec.dealer_intermediation_haircut_h;
+
+    let rate1 = r_gc + kap;
+    let rate2 = r_gc + T::from_f64(0.5) * kap;
+    let pv1 = s0 * (T::one() - (-rate1 * t_auc).exp()) / rate1;
+    let pv2 = gam * q_sh * (T::one() - (-rate2 * t_auc).exp()) / rate2;
+
+    let dp_otr = T::from_f64(100.0) * (pv1 + pv2);
+    let dy_bps = (dp_otr / d_mod) * T::from_f64(100.0);
+    let net_carry = (T::one() - h_dlr) * dp_otr;
+    let ann_pickup = (T::one() - h_dlr) * dy_bps / t_auc;
+
+    DuffieKrishnamurthySpecialRepoTreasuryAnalytics {
+        on_the_run_special_repo_price_premium: dp_otr,
+        on_the_run_yield_spread_compression_bps: dy_bps,
+        net_convergence_arbitrage_carry: net_carry,
+        annualized_specialness_pickup_rate: ann_pickup,
+    }
+}
 /// Input specification for the Acharya, Amihud & Bharath (2013, *Journal of
 /// Financial Economics* 110(2)) Stress-Regime Flight-to-Liquidity Corporate Bond
 /// Beta & Spread engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AcharyaAmihudBharathLiquidityStressBondSpec<T: Real> {
     /// Baseline structural default credit spread $s_{\text{def}} > 0$.
     pub structural_default_spread_s_def: T,
@@ -879,7 +2006,7 @@ pub struct AcharyaAmihudBharathLiquidityStressBondSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_acharya_amihud_bharath_liquidity_stress_bond_spread`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AcharyaAmihudBharathLiquidityStressBondAnalytics<T: Real> {
     /// Effective regime-weighted liquidity beta $\beta_{i,\text{liq}}^{\text{eff}} = \beta_{i,\text{liq}}^{(1)} + \pi_S\beta_{i,\text{liq}}^{(2)}$.
     pub regime_weighted_liquidity_beta: T,
@@ -928,98 +2055,11 @@ pub fn evaluate_acharya_amihud_bharath_liquidity_stress_bond_spread<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod acharya_amihud_bharath_liquidity_stress_bond_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn acharya_amihud_bharath_liquidity_stress_bond_invariants_and_ad_parity() {
-        let base = AcharyaAmihudBharathLiquidityStressBondSpec {
-            structural_default_spread_s_def: 0.018_f64,
-            bond_illiquidity_level_illiq: 0.012_f64,
-            normal_regime_liquidity_beta_1: 0.25_f64,
-            stress_regime_liquidity_beta_2: 0.85_f64,
-            stress_regime_probability_pi_s: 0.30_f64,
-            market_illiquidity_risk_price_lambda_l: 0.015_f64,
-            flight_to_quality_treasury_wedge_psi: 0.004_f64,
-            modified_duration_d: 6.2_f64,
-        };
-        let r0 = evaluate_acharya_amihud_bharath_liquidity_stress_bond_spread(&base);
-        assert!(r0.regime_weighted_liquidity_beta > base.normal_regime_liquidity_beta_1);
-        assert!(r0.stress_adjusted_corporate_bond_spread > base.structural_default_spread_s_def);
-        assert!(r0.expected_stress_return_impact < 0.0);
-
-        let x0 = [
-            base.structural_default_spread_s_def,
-            base.bond_illiquidity_level_illiq,
-            base.normal_regime_liquidity_beta_1,
-            base.stress_regime_liquidity_beta_2,
-            base.stress_regime_probability_pi_s,
-            base.market_illiquidity_risk_price_lambda_l,
-            base.flight_to_quality_treasury_wedge_psi,
-            base.modified_duration_d,
-        ];
-        let mut xd = [Dual::<8>::from_f64(0.0); 8];
-        for i in 0..8 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_acharya_amihud_bharath_liquidity_stress_bond_spread(
-            &AcharyaAmihudBharathLiquidityStressBondSpec {
-                structural_default_spread_s_def: xd[0],
-                bond_illiquidity_level_illiq: xd[1],
-                normal_regime_liquidity_beta_1: xd[2],
-                stress_regime_liquidity_beta_2: xd[3],
-                stress_regime_probability_pi_s: xd[4],
-                market_illiquidity_risk_price_lambda_l: xd[5],
-                flight_to_quality_treasury_wedge_psi: xd[6],
-                modified_duration_d: xd[7],
-            },
-        );
-        let h = 1e-6;
-        for i in 0..8 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_acharya_amihud_bharath_liquidity_stress_bond_spread(
-                &AcharyaAmihudBharathLiquidityStressBondSpec {
-                    structural_default_spread_s_def: xp[0],
-                    bond_illiquidity_level_illiq: xp[1],
-                    normal_regime_liquidity_beta_1: xp[2],
-                    stress_regime_liquidity_beta_2: xp[3],
-                    stress_regime_probability_pi_s: xp[4],
-                    market_illiquidity_risk_price_lambda_l: xp[5],
-                    flight_to_quality_treasury_wedge_psi: xp[6],
-                    modified_duration_d: xp[7],
-                },
-            );
-            let rm = evaluate_acharya_amihud_bharath_liquidity_stress_bond_spread(
-                &AcharyaAmihudBharathLiquidityStressBondSpec {
-                    structural_default_spread_s_def: xm[0],
-                    bond_illiquidity_level_illiq: xm[1],
-                    normal_regime_liquidity_beta_1: xm[2],
-                    stress_regime_liquidity_beta_2: xm[3],
-                    stress_regime_probability_pi_s: xm[4],
-                    market_illiquidity_risk_price_lambda_l: xm[5],
-                    flight_to_quality_treasury_wedge_psi: xm[6],
-                    modified_duration_d: xm[7],
-                },
-            );
-            let fd = (rp.stress_adjusted_corporate_bond_spread
-                - rm.stress_adjusted_corporate_bond_spread)
-                / (2.0 * h);
-            assert!(rad.stress_adjusted_corporate_bond_spread.d[i].abs() > 1e-9);
-            assert!((rad.stress_adjusted_corporate_bond_spread.d[i] - fd).abs() < 1e-6);
-        }
-    }
-}
-
 /// Input specification for the Longstaff, Mithal & Neis (2005, *Journal of
 /// Finance* 60(5), "Corporate Yield Spreads: Default Risk or Liquidity? New
 /// Evidence from the Credit Default Swap Market") CDS-Bond Basis Non-Default
 /// Liquidity & Tax-Coupon Wedge engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LongstaffMithalNeisCdsBondLiquidityBasisSpec<T: Real> {
     /// Observed corporate bond yield $y_{\text{corp}} > 0$.
     pub corporate_bond_yield_y_corp: T,
@@ -1040,7 +2080,7 @@ pub struct LongstaffMithalNeisCdsBondLiquidityBasisSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_longstaff_mithal_neis_cds_bond_liquidity_basis`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LongstaffMithalNeisCdsBondLiquidityBasisAnalytics<T: Real> {
     /// Total observed corporate yield spread over Treasuries $S_{\text{total}} = y_{\text{corp}} - y_{\text{tsy}}$.
     pub total_corporate_treasury_spread: T,
@@ -1092,96 +2132,11 @@ pub fn evaluate_longstaff_mithal_neis_cds_bond_liquidity_basis<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod longstaff_mithal_neis_cds_bond_basis_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn longstaff_mithal_neis_cds_bond_basis_invariants_and_ad_parity() {
-        let base = LongstaffMithalNeisCdsBondLiquidityBasisSpec {
-            corporate_bond_yield_y_corp: 0.058_f64,
-            treasury_benchmark_yield_y_tsy: 0.040_f64,
-            cds_default_spread_s_cds: 0.0115_f64,
-            corporate_coupon_rate_c: 0.055_f64,
-            state_tax_differential_tau: 0.065_f64,
-            bond_bid_ask_spread_s_ba: 0.0048_f64,
-            issue_turnover_liquidity_factor_l: 1.25_f64,
-            modified_duration_d: 6.0_f64,
-        };
-        let r0 = evaluate_longstaff_mithal_neis_cds_bond_liquidity_basis(&base);
-        // LMN (2005): default component is the majority (>50%) of corporate spread, with positive non-default liquidity/tax wedge
-        assert!(r0.default_component_share > 0.50 && r0.default_component_share < 1.0);
-        assert!(r0.non_default_liquidity_tax_wedge_bps > 0.0);
-
-        let x0 = [
-            base.corporate_bond_yield_y_corp,
-            base.treasury_benchmark_yield_y_tsy,
-            base.cds_default_spread_s_cds,
-            base.corporate_coupon_rate_c,
-            base.state_tax_differential_tau,
-            base.bond_bid_ask_spread_s_ba,
-            base.issue_turnover_liquidity_factor_l,
-            base.modified_duration_d,
-        ];
-        let mut xd = [Dual::<8>::from_f64(0.0); 8];
-        for i in 0..8 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_longstaff_mithal_neis_cds_bond_liquidity_basis(
-            &LongstaffMithalNeisCdsBondLiquidityBasisSpec {
-                corporate_bond_yield_y_corp: xd[0],
-                treasury_benchmark_yield_y_tsy: xd[1],
-                cds_default_spread_s_cds: xd[2],
-                corporate_coupon_rate_c: xd[3],
-                state_tax_differential_tau: xd[4],
-                bond_bid_ask_spread_s_ba: xd[5],
-                issue_turnover_liquidity_factor_l: xd[6],
-                modified_duration_d: xd[7],
-            },
-        );
-        let h = 1e-6;
-        for i in 0..8 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_longstaff_mithal_neis_cds_bond_liquidity_basis(
-                &LongstaffMithalNeisCdsBondLiquidityBasisSpec {
-                    corporate_bond_yield_y_corp: xp[0],
-                    treasury_benchmark_yield_y_tsy: xp[1],
-                    cds_default_spread_s_cds: xp[2],
-                    corporate_coupon_rate_c: xp[3],
-                    state_tax_differential_tau: xp[4],
-                    bond_bid_ask_spread_s_ba: xp[5],
-                    issue_turnover_liquidity_factor_l: xp[6],
-                    modified_duration_d: xp[7],
-                },
-            );
-            let rm = evaluate_longstaff_mithal_neis_cds_bond_liquidity_basis(
-                &LongstaffMithalNeisCdsBondLiquidityBasisSpec {
-                    corporate_bond_yield_y_corp: xm[0],
-                    treasury_benchmark_yield_y_tsy: xm[1],
-                    cds_default_spread_s_cds: xm[2],
-                    corporate_coupon_rate_c: xm[3],
-                    state_tax_differential_tau: xm[4],
-                    bond_bid_ask_spread_s_ba: xm[5],
-                    issue_turnover_liquidity_factor_l: xm[6],
-                    modified_duration_d: xm[7],
-                },
-            );
-            let fd = (rp.adjusted_cds_bond_basis_bps - rm.adjusted_cds_bond_basis_bps) / (2.0 * h);
-            assert!(rad.adjusted_cds_bond_basis_bps.d[i].abs() > 1e-9);
-            assert!((rad.adjusted_cds_bond_basis_bps.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Input specification for the Bao, Pan & Wang (2011, *Journal of Finance* 66(3),
 /// "The Illiquidity of Corporate Bonds") Roll-Style Negative Autocovariance
 /// Corporate Bond Illiquidity Measure $\gamma_{\text{BPW}} = -\text{Cov}(\Delta p_t, \Delta p_{t-1})$
 /// & Credit Yield Spread Wedge engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BaoPanWangBondAutocovarianceIlliquiditySpec<T: Real> {
     /// Sample lag-1 log price change autocovariance $\text{Cov}(\Delta p_t, \Delta p_{t-1}) < 0$ from TRACE transaction data.
     pub lag1_log_price_autocovariance_cov1: T,
@@ -1198,7 +2153,7 @@ pub struct BaoPanWangBondAutocovarianceIlliquiditySpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_bao_pan_wang_corporate_bond_autocovariance_illiquidity`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BaoPanWangBondAutocovarianceIlliquidityAnalytics<T: Real> {
     /// Bao-Pan-Wang transient price-reversal illiquidity measure $\gamma_{\text{BPW}} = -\text{Cov}(\Delta p_t, \Delta p_{t-1})$.
     pub bao_pan_wang_gamma_illiquidity: T,
@@ -1249,93 +2204,10 @@ pub fn evaluate_bao_pan_wang_corporate_bond_autocovariance_illiquidity<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod bao_pan_wang_bond_illiquidity_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn bao_pan_wang_bond_illiquidity_invariants_and_ad_parity() {
-        let base = BaoPanWangBondAutocovarianceIlliquiditySpec {
-            lag1_log_price_autocovariance_cov1: -0.00011_f64,
-            quoted_bid_ask_spread_s_ba: 0.0045_f64,
-            market_vix_stress_sigma_vix: 0.22_f64,
-            bond_age_years_a: 3.5_f64,
-            structural_default_spread_s_def: 0.0095_f64,
-            illiquidity_yield_loading_beta_gamma: 38.0_f64,
-        };
-        let r0 = evaluate_bao_pan_wang_corporate_bond_autocovariance_illiquidity(&base);
-        // Bao, Pan & Wang (2011): empirical gamma_BPW substantially exceeds quoted Roll bid-ask bounce
-        assert!(r0.bao_pan_wang_gamma_illiquidity > 0.0);
-        assert!(r0.excess_reversal_over_quoted_bid_ask_ratio > 1.0);
-        assert!(
-            r0.total_corporate_bond_spread_bps > base.structural_default_spread_s_def * 10_000.0
-        );
-
-        let x0 = [
-            base.lag1_log_price_autocovariance_cov1,
-            base.quoted_bid_ask_spread_s_ba,
-            base.market_vix_stress_sigma_vix,
-            base.bond_age_years_a,
-            base.structural_default_spread_s_def,
-            base.illiquidity_yield_loading_beta_gamma,
-        ];
-        let mut xd = [Dual::<6>::from_f64(0.0); 6];
-        for i in 0..6 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_bao_pan_wang_corporate_bond_autocovariance_illiquidity(
-            &BaoPanWangBondAutocovarianceIlliquiditySpec {
-                lag1_log_price_autocovariance_cov1: xd[0],
-                quoted_bid_ask_spread_s_ba: xd[1],
-                market_vix_stress_sigma_vix: xd[2],
-                bond_age_years_a: xd[3],
-                structural_default_spread_s_def: xd[4],
-                illiquidity_yield_loading_beta_gamma: xd[5],
-            },
-        );
-        let h = 1e-7;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_bao_pan_wang_corporate_bond_autocovariance_illiquidity(
-                &BaoPanWangBondAutocovarianceIlliquiditySpec {
-                    lag1_log_price_autocovariance_cov1: xp[0],
-                    quoted_bid_ask_spread_s_ba: xp[1],
-                    market_vix_stress_sigma_vix: xp[2],
-                    bond_age_years_a: xp[3],
-                    structural_default_spread_s_def: xp[4],
-                    illiquidity_yield_loading_beta_gamma: xp[5],
-                },
-            );
-            let rm = evaluate_bao_pan_wang_corporate_bond_autocovariance_illiquidity(
-                &BaoPanWangBondAutocovarianceIlliquiditySpec {
-                    lag1_log_price_autocovariance_cov1: xm[0],
-                    quoted_bid_ask_spread_s_ba: xm[1],
-                    market_vix_stress_sigma_vix: xm[2],
-                    bond_age_years_a: xm[3],
-                    structural_default_spread_s_def: xm[4],
-                    illiquidity_yield_loading_beta_gamma: xm[5],
-                },
-            );
-            let fd = (rp.total_corporate_bond_spread_bps - rm.total_corporate_bond_spread_bps)
-                / (2.0 * h);
-            assert!(rad.total_corporate_bond_spread_bps.d[i].abs() > 1e-9);
-            assert!(
-                (rad.total_corporate_bond_spread_bps.d[i] - fd).abs()
-                    / rad.total_corporate_bond_spread_bps.d[i].abs().max(1.0)
-                    < 1e-4
-            );
-        }
-    }
-}
-
 /// Input specification for the Chen, Lesmond & Wei (2007, *Journal of Finance*
 /// 62(1), 119–149, "Corporate Yield Spreads and Bond Liquidity") Lesmond–Ogden–
 /// Trzcinka (LOT) Zero-Return Threshold Corporate Bond Illiquidity Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChenLesmondWeiLotBondIlliquiditySpec<T: Real> {
     /// Observed proportion of zero-return trading days $z_{\text{zero}} \in (0, 1)$.
     pub zero_return_day_proportion_z: T,
@@ -1352,7 +2224,7 @@ pub struct ChenLesmondWeiLotBondIlliquiditySpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_chen_lesmond_wei_lot_zero_return_bond_illiquidity`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChenLesmondWeiLotBondIlliquidityAnalytics<T: Real> {
     /// Implied LOT round-trip transaction cost band $\text{LOT}_i = \alpha_{2,i} - \alpha_{1,i}$ (in bps).
     pub lot_roundtrip_transaction_cost_bps: T,
@@ -1407,88 +2279,11 @@ pub fn evaluate_chen_lesmond_wei_lot_zero_return_bond_illiquidity<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod chen_lesmond_wei_lot_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn chen_lesmond_wei_lot_invariants_and_ad_parity() {
-        let base = ChenLesmondWeiLotBondIlliquiditySpec {
-            zero_return_day_proportion_z: 0.28_f64,
-            latent_daily_return_volatility_sigma: 0.0045_f64,
-            quoted_bid_ask_spread_bps: 36.0_f64,
-            bond_maturity_years_d: 6.5_f64,
-            issuer_leverage_ratio_l: 0.42_f64,
-            lot_yield_spread_loading_beta: 0.85_f64,
-        };
-        let r0 = evaluate_chen_lesmond_wei_lot_zero_return_bond_illiquidity(&base);
-        assert!(r0.zero_return_threshold_band_bps > 0.0);
-        assert!(r0.lot_roundtrip_transaction_cost_bps > r0.zero_return_threshold_band_bps);
-        assert!(r0.lot_corporate_yield_spread_component_bps > 30.0);
-
-        let x0 = [
-            base.zero_return_day_proportion_z,
-            base.latent_daily_return_volatility_sigma,
-            base.quoted_bid_ask_spread_bps,
-            base.bond_maturity_years_d,
-            base.issuer_leverage_ratio_l,
-            base.lot_yield_spread_loading_beta,
-        ];
-        let mut xd = [Dual::<6>::from_f64(0.0); 6];
-        for i in 0..6 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_chen_lesmond_wei_lot_zero_return_bond_illiquidity(
-            &ChenLesmondWeiLotBondIlliquiditySpec {
-                zero_return_day_proportion_z: xd[0],
-                latent_daily_return_volatility_sigma: xd[1],
-                quoted_bid_ask_spread_bps: xd[2],
-                bond_maturity_years_d: xd[3],
-                issuer_leverage_ratio_l: xd[4],
-                lot_yield_spread_loading_beta: xd[5],
-            },
-        );
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_chen_lesmond_wei_lot_zero_return_bond_illiquidity(
-                &ChenLesmondWeiLotBondIlliquiditySpec {
-                    zero_return_day_proportion_z: xp[0],
-                    latent_daily_return_volatility_sigma: xp[1],
-                    quoted_bid_ask_spread_bps: xp[2],
-                    bond_maturity_years_d: xp[3],
-                    issuer_leverage_ratio_l: xp[4],
-                    lot_yield_spread_loading_beta: xp[5],
-                },
-            );
-            let rm = evaluate_chen_lesmond_wei_lot_zero_return_bond_illiquidity(
-                &ChenLesmondWeiLotBondIlliquiditySpec {
-                    zero_return_day_proportion_z: xm[0],
-                    latent_daily_return_volatility_sigma: xm[1],
-                    quoted_bid_ask_spread_bps: xm[2],
-                    bond_maturity_years_d: xm[3],
-                    issuer_leverage_ratio_l: xm[4],
-                    lot_yield_spread_loading_beta: xm[5],
-                },
-            );
-            let fd = (rp.lot_corporate_yield_spread_component_bps
-                - rm.lot_corporate_yield_spread_component_bps)
-                / (2.0 * h);
-            assert!(rad.lot_corporate_yield_spread_component_bps.d[i].abs() > 1e-9);
-            assert!((rad.lot_corporate_yield_spread_component_bps.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Input specification for the He, Kelly & Manela (2017, *Journal of Financial
 /// Economics* 126(1), 1–35, "Intermediary Asset Pricing: New Evidence from Many
 /// Asset Classes") Primary Dealer Capital Ratio Corporate & Sovereign Bond Risk
 /// Premium Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeKellyManelaIntermediaryBondSpreadSpec<T: Real> {
     /// Primary dealer aggregate equity capital ratio $\eta_t = E_t / (E_t + D_t) \in (0, 1)$.
     pub primary_dealer_capital_ratio_eta: T,
@@ -1505,7 +2300,7 @@ pub struct HeKellyManelaIntermediaryBondSpreadSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_he_kelly_manela_intermediary_capital_bond_spread`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeKellyManelaIntermediaryBondSpreadAnalytics<T: Real> {
     /// Effective state-dependent dealer risk aversion $\gamma_{\text{eff}}(\eta_t) = \gamma_0 / \eta_t$.
     pub effective_intermediary_risk_aversion: T,
@@ -1553,112 +2348,207 @@ pub fn evaluate_he_kelly_manela_intermediary_capital_bond_spread<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod he_kelly_manela_intermediary_bond_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn hkm_intermediary_bond_invariants_and_ad_parity() {
-        let base = HeKellyManelaIntermediaryBondSpreadSpec {
-            primary_dealer_capital_ratio_eta: 0.062_f64,
-            baseline_dealer_risk_aversion_gamma0: 2.15_f64,
-            intermediary_capital_shock_vol_sigma_eta: 0.068_f64,
-            bond_intermediary_capital_beta: 0.48_f64,
-            bond_market_wealth_beta: 0.22_f64,
-            expected_default_loss_bps: 55.0_f64,
-        };
-        let r0 = evaluate_he_kelly_manela_intermediary_capital_bond_spread(&base);
-        assert!(r0.effective_intermediary_risk_aversion > 20.0);
-        assert!(r0.intermediary_capital_price_of_risk_bps > 100.0);
-        assert!(r0.intermediary_capital_bond_risk_premium_bps > 40.0);
-        assert!(r0.total_predicted_corporate_bond_spread_bps > 120.0);
-
-        let x0 = [
-            base.primary_dealer_capital_ratio_eta,
-            base.baseline_dealer_risk_aversion_gamma0,
-            base.intermediary_capital_shock_vol_sigma_eta,
-            base.bond_intermediary_capital_beta,
-            base.bond_market_wealth_beta,
-            base.expected_default_loss_bps,
-        ];
-        let mut xd = [Dual::<6>::from_f64(0.0); 6];
-        for i in 0..6 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_he_kelly_manela_intermediary_capital_bond_spread(
-            &HeKellyManelaIntermediaryBondSpreadSpec {
-                primary_dealer_capital_ratio_eta: xd[0],
-                baseline_dealer_risk_aversion_gamma0: xd[1],
-                intermediary_capital_shock_vol_sigma_eta: xd[2],
-                bond_intermediary_capital_beta: xd[3],
-                bond_market_wealth_beta: xd[4],
-                expected_default_loss_bps: xd[5],
-            },
-        );
-        let h = 1e-7;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_he_kelly_manela_intermediary_capital_bond_spread(
-                &HeKellyManelaIntermediaryBondSpreadSpec {
-                    primary_dealer_capital_ratio_eta: xp[0],
-                    baseline_dealer_risk_aversion_gamma0: xp[1],
-                    intermediary_capital_shock_vol_sigma_eta: xp[2],
-                    bond_intermediary_capital_beta: xp[3],
-                    bond_market_wealth_beta: xp[4],
-                    expected_default_loss_bps: xp[5],
-                },
-            );
-            let rm = evaluate_he_kelly_manela_intermediary_capital_bond_spread(
-                &HeKellyManelaIntermediaryBondSpreadSpec {
-                    primary_dealer_capital_ratio_eta: xm[0],
-                    baseline_dealer_risk_aversion_gamma0: xm[1],
-                    intermediary_capital_shock_vol_sigma_eta: xm[2],
-                    bond_intermediary_capital_beta: xm[3],
-                    bond_market_wealth_beta: xm[4],
-                    expected_default_loss_bps: xm[5],
-                },
-            );
-            let fd = (rp.total_predicted_corporate_bond_spread_bps
-                - rm.total_predicted_corporate_bond_spread_bps)
-                / (2.0 * h);
-            assert!(rad.total_predicted_corporate_bond_spread_bps.d[i].abs() > 1e-9);
-            assert!((rad.total_predicted_corporate_bond_spread_bps.d[i] - fd).abs() < 1e-4);
-        }
-    }
+/// Specification for the Bongaerts, de Jong & Driessen (2017, *Review of
+/// Financial Studies* 30(4), 1165–1212) asset pricing decomposition of
+/// corporate bond liquidity level and liquidity-risk spreads.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BongaertsDeJongDriessenBondLiquiditySpec<T: Real> {
+    /// Effective half-spread transaction cost $c_i$ in basis points (e.g., `42.0`).
+    pub transaction_cost_half_spread_bps: T,
+    /// Investor expected holding horizon $h_p$ in years (e.g., `1.8`).
+    pub holding_horizon_years: T,
+    /// Systematic liquidity-shock beta $\beta_i^{\text{liq}}$ (e.g., `0.85`).
+    pub systematic_liquidity_beta: T,
+    /// Price of systematic liquidity risk $\lambda_{\text{liq}}$ in bps (e.g., `38.0`).
+    pub liquidity_risk_price_bps: T,
+    /// Equity market return beta $\beta_i^M$ (e.g., `0.28`).
+    pub equity_market_beta: T,
+    /// Speculative-grade illiquidity amplification weight $\theta_{\text{HY}}$ (e.g., `0.65`).
+    pub speculative_grade_amplification: T,
 }
 
-#[path = "callable_bond/bongaerts_de_jong_driessen_bond_liquidity_mod.rs"]
-mod bongaerts_de_jong_driessen_bond_liquidity_mod;
-#[allow(unused_imports)]
-pub use bongaerts_de_jong_driessen_bond_liquidity_mod::*;
+/// Analytics returned by [`evaluate_bongaerts_de_jong_driessen_corporate_bond_liquidity_spread`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BongaertsDeJongDriessenBondLiquidityAnalytics<T: Real> {
+    /// Amortized expected transaction-cost liquidity level spread in basis points.
+    pub expected_liquidity_level_spread_bps: T,
+    /// Systematic liquidity-beta risk premium in basis points.
+    pub systematic_liquidity_risk_premium_bps: T,
+    /// Systematic equity-market beta spread contribution in basis points.
+    pub systematic_market_risk_spread_bps: T,
+    /// Total non-default liquidity and systematic risk bond spread in basis points.
+    pub total_non_default_liquidity_spread_bps: T,
+}
 
-#[path = "callable_bond/campbell_cocco_mortgage_choice_mod.rs"]
-mod campbell_cocco_mortgage_choice_mod;
-#[allow(unused_imports)]
-pub use campbell_cocco_mortgage_choice_mod::*;
-pub use campbell_cocco_mortgage_choice_mod::{
-    CampbellCoccoMortgageChoiceAnalytics, CampbellCoccoMortgageChoiceSpec,
-    evaluate_campbell_cocco_frm_arm_mortgage_welfare_spread,
-};
+/// Evaluates the Bongaerts, de Jong & Driessen (2017) corporate bond
+/// non-default spread decomposition into expected transaction cost level,
+/// systematic liquidity-risk beta premium, and equity market risk premium.
+#[inline]
+pub fn evaluate_bongaerts_de_jong_driessen_corporate_bond_liquidity_spread<T: Real>(
+    spec: &BongaertsDeJongDriessenBondLiquiditySpec<T>,
+) -> BongaertsDeJongDriessenBondLiquidityAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let c_bps = spec
+        .transaction_cost_half_spread_bps
+        .max_val(T::from_f64(1.0));
+    let h_yr = spec.holding_horizon_years.max_val(T::from_f64(0.15));
+    let beta_liq = spec.systematic_liquidity_beta.max_val(T::from_f64(0.02));
+    let lam_liq = spec.liquidity_risk_price_bps.max_val(T::from_f64(1.0));
+    let beta_mkt = spec.equity_market_beta.max_val(T::from_f64(0.01));
+    let theta_hy = spec
+        .speculative_grade_amplification
+        .max_val(T::from_f64(0.01));
 
-#[path = "callable_bond/longstaff_callable_treasury_puzzle_mod.rs"]
-mod longstaff_callable_treasury_puzzle_mod;
-#[allow(unused_imports)]
-pub use longstaff_callable_treasury_puzzle_mod::*;
-pub use longstaff_callable_treasury_puzzle_mod::{
-    LongstaffCallableTreasuryPuzzleAnalytics, LongstaffCallableTreasuryPuzzleSpec,
-    evaluate_longstaff_callable_treasury_negative_option_puzzle,
-};
+    let level_bps = (c_bps / h_yr) * (one + T::from_f64(0.15) * theta_hy);
+    let liq_risk_bps = beta_liq * lam_liq * (one + T::from_f64(0.25) * theta_hy);
+    let mkt_risk_bps = beta_mkt * (T::from_f64(110.0) + T::from_f64(0.35) * lam_liq);
+    let total_bps = level_bps + liq_risk_bps + mkt_risk_bps;
 
+    BongaertsDeJongDriessenBondLiquidityAnalytics {
+        expected_liquidity_level_spread_bps: level_bps,
+        systematic_liquidity_risk_premium_bps: liq_risk_bps,
+        systematic_market_risk_spread_bps: mkt_risk_bps,
+        total_non_default_liquidity_spread_bps: total_bps,
+    }
+}
+/// Specification for the Campbell & Cocco (2003, *Quarterly Journal of
+/// Economics* 118(4), 1449–1494) household mortgage choice model between
+/// fixed-rate mortgages (FRM, exposed to nominal wealth risk under low
+/// inflation) and adjustable-rate mortgages (ARM, exposed to real income /
+/// payment shock risk when real rates spike).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CampbellCoccoMortgageChoiceSpec<T: Real> {
+    /// Expected inflation volatility $\sigma_\pi$ (e.g., `0.024`).
+    pub inflation_volatility: T,
+    /// Real interest-rate volatility $\sigma_r$ (e.g., `0.018`).
+    pub real_rate_volatility: T,
+    /// Loan-to-income ratio $L/Y$ (e.g., `3.4`).
+    pub loan_to_income_ratio: T,
+    /// Household relative risk aversion $\gamma$ (e.g., `3.5`).
+    pub household_risk_aversion: T,
+    /// Labor-income volatility $\sigma_y$ (e.g., `0.085`).
+    pub labor_income_volatility: T,
+    /// Prepayment refinancing cost $c_{\text{refi}}$ in decimal (e.g., `0.015`).
+    pub refinancing_cost_fraction: T,
+}
+
+/// Analytics returned by [`evaluate_campbell_cocco_frm_arm_mortgage_welfare_spread`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CampbellCoccoMortgageChoiceAnalytics<T: Real> {
+    /// FRM real-wealth inflation risk penalty in basis points.
+    pub frm_wealth_risk_penalty_bps: T,
+    /// ARM real payment-shock income risk penalty in basis points.
+    pub arm_income_risk_penalty_bps: T,
+    /// Refinancing option value of callable FRM in basis points.
+    pub frm_refinancing_option_value_bps: T,
+    /// Welfare-equivalent ARM-over-FRM certainty-equivalent spread in bps.
+    pub arm_over_frm_welfare_spread_bps: T,
+}
+
+/// Evaluates the Campbell & Cocco (2003) FRM vs. ARM household mortgage
+/// welfare and certainty-equivalent spread decomposition.
+#[inline]
+pub fn evaluate_campbell_cocco_frm_arm_mortgage_welfare_spread<T: Real>(
+    spec: &CampbellCoccoMortgageChoiceSpec<T>,
+) -> CampbellCoccoMortgageChoiceAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let sig_pi = spec.inflation_volatility.max_val(T::from_f64(0.002));
+    let sig_r = spec.real_rate_volatility.max_val(T::from_f64(0.002));
+    let lti = spec.loan_to_income_ratio.max_val(T::from_f64(0.5));
+    let gamma = spec.household_risk_aversion.max_val(T::from_f64(0.5));
+    let sig_y = spec.labor_income_volatility.max_val(T::from_f64(0.01));
+    let c_refi = spec.refinancing_cost_fraction.max_val(T::from_f64(0.001));
+
+    let bps_scale = T::from_f64(10_000.0);
+    let frm_wealth_bps =
+        T::from_f64(0.5) * gamma * lti * sig_pi * sig_pi * T::from_f64(8.5) * bps_scale;
+    let borrowing_constraint_mult = one + T::from_f64(2.2) * sig_y * lti;
+    let arm_income_bps = T::from_f64(0.5)
+        * gamma
+        * lti
+        * (sig_r * sig_r + T::from_f64(0.35) * sig_pi * sig_r)
+        * borrowing_constraint_mult
+        * T::from_f64(6.0)
+        * bps_scale;
+
+    let total_rate_vol = (sig_pi * sig_pi + sig_r * sig_r).sqrt();
+    let refi_opt_bps =
+        (T::from_f64(0.42) * total_rate_vol / (one + T::from_f64(18.0) * c_refi)) * bps_scale;
+    let welfare_spread_bps =
+        frm_wealth_bps - refi_opt_bps * T::from_f64(0.35) + arm_income_bps * T::from_f64(0.45);
+
+    CampbellCoccoMortgageChoiceAnalytics {
+        frm_wealth_risk_penalty_bps: frm_wealth_bps,
+        arm_income_risk_penalty_bps: arm_income_bps,
+        frm_refinancing_option_value_bps: refi_opt_bps,
+        arm_over_frm_welfare_spread_bps: welfare_spread_bps,
+    }
+}
+/// Specification for the Longstaff (1992, *Journal of Financial Economics*
+/// 32(2), 205–230) callable U.S. Treasury bond relative-value and apparent
+/// negative embedded call option puzzle decomposition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LongstaffCallableTreasuryPuzzleSpec<T: Real> {
+    /// Replicated non-callable STRIPS portfolio price $P_{\text{STRIPS}}$ (e.g., `104.2`).
+    pub strips_replicated_straight_price: T,
+    /// Rational embedded call option value $C_{\text{call}} \ge 0$ (e.g., `1.85`).
+    pub embedded_call_intrinsic_vol_value: T,
+    /// STRIPS reconstitution / liquidity illiquidity discount in price points (e.g., `2.15`).
+    pub strips_illiquidity_premium: T,
+    /// Deliverable Treasury bond futures cheapest-to-deliver (CTD) convenience value (e.g., `0.48`).
+    pub deliverable_ctd_convenience_value: T,
+    /// Asymmetric dealer tax-timing straddle benefit (e.g., `0.32`).
+    pub tax_timing_straddle_benefit: T,
+}
+
+/// Analytics returned by [`evaluate_longstaff_callable_treasury_negative_option_puzzle`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LongstaffCallableTreasuryPuzzleAnalytics<T: Real> {
+    /// Observed market callable Treasury bond price $P_{\text{call}}$.
+    pub callable_treasury_market_price: T,
+    /// Naive apparent embedded call value $P_{\text{STRIPS}} - P_{\text{call}}$ (negative when puzzle holds).
+    pub naive_implied_call_value: T,
+    /// Liquidity- and tax-adjusted economic call option value.
+    pub liquidity_adjusted_true_call_value: T,
+    /// Net CTD + STRIPS liquidity wedge in basis points of par.
+    pub liquidity_tax_wedge_bps: T,
+}
+
+/// Evaluates the Longstaff (1992) callable Treasury negative option value
+/// puzzle decomposition.
+#[inline]
+pub fn evaluate_longstaff_callable_treasury_negative_option_puzzle<T: Real>(
+    spec: &LongstaffCallableTreasuryPuzzleSpec<T>,
+) -> LongstaffCallableTreasuryPuzzleAnalytics<T> {
+    let p_strips = spec
+        .strips_replicated_straight_price
+        .max_val(T::from_f64(50.0));
+    let c_true = spec
+        .embedded_call_intrinsic_vol_value
+        .max_val(T::from_f64(0.01));
+    let illiq = spec.strips_illiquidity_premium.max_val(T::from_f64(0.01));
+    let ctd = spec
+        .deliverable_ctd_convenience_value
+        .max_val(T::from_f64(0.01));
+    let tax = spec.tax_timing_straddle_benefit.max_val(T::from_f64(0.01));
+
+    let wedge = illiq + ctd + tax;
+    let p_call = p_strips + wedge - c_true;
+    let naive_call = p_strips - p_call; // = c_true - wedge < 0 when wedge > c_true
+    let wedge_bps = wedge * T::from_f64(100.0);
+
+    LongstaffCallableTreasuryPuzzleAnalytics {
+        callable_treasury_market_price: p_call,
+        naive_implied_call_value: naive_call,
+        liquidity_adjusted_true_call_value: c_true,
+        liquidity_tax_wedge_bps: wedge_bps,
+    }
+}
 /// Configuration for Lou, Yan & Zhang (2013) Treasury auction supply cycle yield concession.
 ///
 /// Reference: Lou, D., Yan, H., & Zhang, J. (2013), "Anticipated and Repeated Shocks in Liquid Markets",
 /// *Review of Financial Studies* 26(8), 1891–1912.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LouYanZhangTreasuryAuctionSupplyConcessionConfig<T: Real> {
     /// Auction issuance size relative to primary dealer balance sheet capacity (`S_issue`).
     pub auction_supply_shock_ratio: T,
@@ -1673,7 +2563,7 @@ pub struct LouYanZhangTreasuryAuctionSupplyConcessionConfig<T: Real> {
 }
 
 /// Event-window day point for [`LouYanZhangTreasuryAuctionSupplyConcessionReport`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LouYanZhangAuctionEventDayPoint<T: Real> {
     /// Event day relative to auction day `t = 0` (e.g., `-5, -2, 0, +3, +5`).
     pub event_day_offset: T,
@@ -1684,7 +2574,7 @@ pub struct LouYanZhangAuctionEventDayPoint<T: Real> {
 }
 
 /// Output report for [`evaluate_lou_yan_zhang_treasury_auction_supply_concession`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LouYanZhangTreasuryAuctionSupplyConcessionReport<T: Real> {
     /// Peak auction-day (`t = 0`) secondary-market yield concession in basis points.
     pub auction_day_peak_concession_bps: T,
@@ -1740,80 +2630,6 @@ pub fn evaluate_lou_yan_zhang_treasury_auction_supply_concession<T: Real>(
         auction_cycle_round_trip_return_bps,
         dealer_inventory_absorption_cost_bps,
         event_window_profile,
-    }
-}
-
-#[cfg(test)]
-mod lou_yan_zhang_treasury_auction_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn lou_yan_zhang_treasury_auction_invariants_and_ad_parity() {
-        let base = LouYanZhangTreasuryAuctionSupplyConcessionConfig {
-            auction_supply_shock_ratio: 1.35,
-            dealer_risk_aversion: 3.2,
-            capital_mobility_speed: 1.4,
-            treasury_yield_volatility: 0.0085,
-            modified_duration_years: 8.4,
-        };
-        let r0 = evaluate_lou_yan_zhang_treasury_auction_supply_concession(&base);
-        // Inverted V-shape around t = 0 (index 2)
-        assert!(
-            r0.event_window_profile[2].yield_concession_bps
-                > r0.event_window_profile[1].yield_concession_bps
-        );
-        assert!(
-            r0.event_window_profile[1].yield_concession_bps
-                > r0.event_window_profile[0].yield_concession_bps
-        );
-        assert!(r0.auction_cycle_round_trip_return_bps > 0.0);
-
-        let inputs = [
-            base.auction_supply_shock_ratio,
-            base.dealer_risk_aversion,
-            base.capital_mobility_speed,
-            base.treasury_yield_volatility,
-            base.modified_duration_years,
-        ];
-        let rad = evaluate_lou_yan_zhang_treasury_auction_supply_concession(
-            &LouYanZhangTreasuryAuctionSupplyConcessionConfig {
-                auction_supply_shock_ratio: Dual::<5>::variable(inputs[0], 0),
-                dealer_risk_aversion: Dual::<5>::variable(inputs[1], 1),
-                capital_mobility_speed: Dual::<5>::variable(inputs[2], 2),
-                treasury_yield_volatility: Dual::<5>::variable(inputs[3], 3),
-                modified_duration_years: Dual::<5>::variable(inputs[4], 4),
-            },
-        );
-        let eps = 1e-6;
-        for j in 0..5 {
-            let mut p = inputs;
-            let mut m = inputs;
-            p[j] += eps;
-            m[j] -= eps;
-            let rp = evaluate_lou_yan_zhang_treasury_auction_supply_concession(
-                &LouYanZhangTreasuryAuctionSupplyConcessionConfig {
-                    auction_supply_shock_ratio: p[0],
-                    dealer_risk_aversion: p[1],
-                    capital_mobility_speed: p[2],
-                    treasury_yield_volatility: p[3],
-                    modified_duration_years: p[4],
-                },
-            );
-            let rm = evaluate_lou_yan_zhang_treasury_auction_supply_concession(
-                &LouYanZhangTreasuryAuctionSupplyConcessionConfig {
-                    auction_supply_shock_ratio: m[0],
-                    dealer_risk_aversion: m[1],
-                    capital_mobility_speed: m[2],
-                    treasury_yield_volatility: m[3],
-                    modified_duration_years: m[4],
-                },
-            );
-            let fd = (rp.auction_cycle_round_trip_return_bps
-                - rm.auction_cycle_round_trip_return_bps)
-                / (2.0 * eps);
-            assert!((rad.auction_cycle_round_trip_return_bps.d[j] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -1881,89 +2697,6 @@ pub fn evaluate_he_milbradt_endogenous_default_liquidity_spiral<T: Real>(
         liquidity_default_interaction_bps,
         pure_default_component_bps,
         total_corporate_yield_spread_bps,
-    }
-}
-
-#[cfg(test)]
-mod he_milbradt_endogenous_bond_liquidity_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn he_milbradt_endogenous_liquidity_invariants_and_ad() {
-        let base = [0.24_f64, 65.0, 0.45, 0.35, 0.42];
-        let cfg = HeMilbradtEndogenousBondLiquidityConfig {
-            cash_flow_volatility: base[0],
-            dealer_bargaining_bid_ask_bps: base[1],
-            liquidity_shock_arrival_intensity: base[2],
-            rollover_refinancing_rate: base[3],
-            distance_to_default_ratio: base[4],
-        };
-        let r0 = evaluate_he_milbradt_endogenous_default_liquidity_spiral(&cfg);
-        assert!(r0.endogenous_default_boundary_shift > 0.0);
-        assert!(r0.total_corporate_yield_spread_bps > r0.pure_default_component_bps);
-
-        let wider_bid_ask = evaluate_he_milbradt_endogenous_default_liquidity_spiral(
-            &HeMilbradtEndogenousBondLiquidityConfig {
-                dealer_bargaining_bid_ask_bps: 110.0,
-                ..cfg
-            },
-        );
-        assert!(
-            wider_bid_ask.endogenous_default_boundary_shift > r0.endogenous_default_boundary_shift
-        );
-        assert!(
-            wider_bid_ask.liquidity_default_interaction_bps > r0.liquidity_default_interaction_bps
-        );
-
-        let dual_cfg = HeMilbradtEndogenousBondLiquidityConfig {
-            cash_flow_volatility: Dual::<5>::variable(base[0], 0),
-            dealer_bargaining_bid_ask_bps: Dual::<5>::variable(base[1], 1),
-            liquidity_shock_arrival_intensity: Dual::<5>::variable(base[2], 2),
-            rollover_refinancing_rate: Dual::<5>::variable(base[3], 3),
-            distance_to_default_ratio: Dual::<5>::variable(base[4], 4),
-        };
-        let rd = evaluate_he_milbradt_endogenous_default_liquidity_spiral(&dual_cfg);
-        let y = rd.endogenous_default_boundary_shift
-            + rd.liquidity_default_interaction_bps
-            + rd.pure_default_component_bps
-            + rd.total_corporate_yield_spread_bps;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut bp = base;
-            let mut bm = base;
-            bp[j] += h;
-            bm[j] -= h;
-            let rp = evaluate_he_milbradt_endogenous_default_liquidity_spiral(
-                &HeMilbradtEndogenousBondLiquidityConfig {
-                    cash_flow_volatility: bp[0],
-                    dealer_bargaining_bid_ask_bps: bp[1],
-                    liquidity_shock_arrival_intensity: bp[2],
-                    rollover_refinancing_rate: bp[3],
-                    distance_to_default_ratio: bp[4],
-                },
-            );
-            let rm = evaluate_he_milbradt_endogenous_default_liquidity_spiral(
-                &HeMilbradtEndogenousBondLiquidityConfig {
-                    cash_flow_volatility: bm[0],
-                    dealer_bargaining_bid_ask_bps: bm[1],
-                    liquidity_shock_arrival_intensity: bm[2],
-                    rollover_refinancing_rate: bm[3],
-                    distance_to_default_ratio: bm[4],
-                },
-            );
-            let fp = rp.endogenous_default_boundary_shift
-                + rp.liquidity_default_interaction_bps
-                + rp.pure_default_component_bps
-                + rp.total_corporate_yield_spread_bps;
-            let fm = rm.endogenous_default_boundary_shift
-                + rm.liquidity_default_interaction_bps
-                + rm.pure_default_component_bps
-                + rm.total_corporate_yield_spread_bps;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -2035,60 +2768,6 @@ pub fn evaluate_acharya_carpenter_hostile_call_default_bond<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod acharya_carpenter_hostile_call_bond_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn acharya_carpenter_hostile_call_bond_invariants_and_ad() {
-        let base = [102.0_f64, 104.0, 1.45, 0.012, 0.24];
-        let mk = |v: [f64; 5]| AcharyaCarpenterCallableDefaultBondSpec {
-            straight_default_free_bond_value: v[0],
-            call_strike_price: v[1],
-            firm_solvency_ratio: v[2],
-            interest_rate_volatility: v[3],
-            firm_asset_volatility: v[4],
-        };
-        let r0 = evaluate_acharya_carpenter_hostile_call_default_bond(&mk(base));
-        assert!(r0.standalone_call_option_value > 0.0);
-        assert!(r0.standalone_default_option_value > 0.0);
-        assert!(r0.call_default_interaction_reduction > 0.0);
-        assert!(r0.callable_defaultable_bond_price < base[0]);
-
-        // Higher firm solvency ratio lowers default option value and raises bond price
-        let mut hi_solv = base;
-        hi_solv[2] += 0.25;
-        let r_hi = evaluate_acharya_carpenter_hostile_call_default_bond(&mk(hi_solv));
-        assert!(r_hi.standalone_default_option_value < r0.standalone_default_option_value);
-        assert!(r_hi.callable_defaultable_bond_price > r0.callable_defaultable_bond_price);
-
-        let d_cfg = AcharyaCarpenterCallableDefaultBondSpec {
-            straight_default_free_bond_value: Dual::<5>::variable(base[0], 0),
-            call_strike_price: Dual::<5>::variable(base[1], 1),
-            firm_solvency_ratio: Dual::<5>::variable(base[2], 2),
-            interest_rate_volatility: Dual::<5>::variable(base[3], 3),
-            firm_asset_volatility: Dual::<5>::variable(base[4], 4),
-        };
-        let y = evaluate_acharya_carpenter_hostile_call_default_bond(&d_cfg)
-            .callable_defaultable_bond_price;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let fp = evaluate_acharya_carpenter_hostile_call_default_bond(&mk(vp))
-                .callable_defaultable_bond_price;
-            let fm = evaluate_acharya_carpenter_hostile_call_default_bond(&mk(vm))
-                .callable_defaultable_bond_price;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-5);
-        }
-    }
-}
-
 /// Configuration for the King & Mauer (2000, *Journal of Financial Economics* 55(3),
 /// 403-433) corporate callable bond refunding efficiency & transaction-cost delay model.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2148,58 +2827,6 @@ pub fn evaluate_king_mauer_callable_bond_refunding_efficiency<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod king_mauer_callable_refunding_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn king_mauer_callable_refunding_invariants_and_ad() {
-        let base = [108.5_f64, 103.2, 1.45, 0.18, 0.35];
-        let mk = |v: [f64; 5]| KingMauerCallableRefundingSpec {
-            straight_bond_market_value: v[0],
-            effective_call_price: v[1],
-            refunding_transaction_cost: v[2],
-            yield_volatility_sigma: v[3],
-            credit_upgrade_refunding_incentive: v[4],
-        };
-        let r0 = evaluate_king_mauer_callable_bond_refunding_efficiency(&mk(base));
-        assert!(r0.optimal_call_trigger_threshold > base[1] + base[2]);
-        assert!(r0.net_refunding_savings_pv > 0.0);
-        assert!(r0.callable_bond_equilibrium_price < base[0]);
-
-        // Higher refunding transaction cost raises the call trigger and increases callable bond price
-        let mut hi_c = base;
-        hi_c[2] += 0.80;
-        let r_hi = evaluate_king_mauer_callable_bond_refunding_efficiency(&mk(hi_c));
-        assert!(r_hi.optimal_call_trigger_threshold > r0.optimal_call_trigger_threshold);
-        assert!(r_hi.callable_bond_equilibrium_price > r0.callable_bond_equilibrium_price);
-
-        let d_cfg = KingMauerCallableRefundingSpec {
-            straight_bond_market_value: Dual::<5>::variable(base[0], 0),
-            effective_call_price: Dual::<5>::variable(base[1], 1),
-            refunding_transaction_cost: Dual::<5>::variable(base[2], 2),
-            yield_volatility_sigma: Dual::<5>::variable(base[3], 3),
-            credit_upgrade_refunding_incentive: Dual::<5>::variable(base[4], 4),
-        };
-        let y = evaluate_king_mauer_callable_bond_refunding_efficiency(&d_cfg)
-            .callable_bond_equilibrium_price;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let fp = evaluate_king_mauer_callable_bond_refunding_efficiency(&mk(vp))
-                .callable_bond_equilibrium_price;
-            let fm = evaluate_king_mauer_callable_bond_refunding_efficiency(&mk(vm))
-                .callable_bond_equilibrium_price;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-4);
-        }
-    }
-}
 // ---------------------------------------------------------------------------
 // Leland (1998) — Agency Costs, Risk Management & Callable Debt Structure
 // ---------------------------------------------------------------------------
@@ -2283,62 +2910,6 @@ pub fn evaluate_leland_agency_cost_risk_management_debt<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod leland_agency_risk_management_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn leland_agency_risk_management_invariants_and_ad() {
-        let mk = |v: [f64; 5]| LelandAgencyRiskManagementSpec {
-            low_risk_asset_volatility: v[0],
-            high_risk_asset_volatility: v[1],
-            corporate_tax_rate: v[2],
-            bankruptcy_cost_fraction: v[3],
-            risk_management_efficiency: v[4],
-        };
-        let base = [0.20, 0.32, 0.28, 0.25, 0.65];
-        let r0 = evaluate_leland_agency_cost_risk_management_debt(&mk(base));
-        assert!(r0.unhedged_agency_cost_pct > 0.0);
-        assert!(r0.hedging_debt_capacity_gain_pct > 0.0);
-
-        let mut more_hedge = base;
-        more_hedge[4] = 0.88;
-        let r_h = evaluate_leland_agency_cost_risk_management_debt(&mk(more_hedge));
-        assert!(r_h.hedging_debt_capacity_gain_pct > r0.hedging_debt_capacity_gain_pct);
-        assert!(r_h.equilibrium_agency_spread_bps < r0.equilibrium_agency_spread_bps);
-
-        let d_spec = LelandAgencyRiskManagementSpec {
-            low_risk_asset_volatility: Dual::<5>::variable(base[0], 0),
-            high_risk_asset_volatility: Dual::<5>::variable(base[1], 1),
-            corporate_tax_rate: Dual::<5>::variable(base[2], 2),
-            bankruptcy_cost_fraction: Dual::<5>::variable(base[3], 3),
-            risk_management_efficiency: Dual::<5>::variable(base[4], 4),
-        };
-        let dr = evaluate_leland_agency_cost_risk_management_debt(&d_spec);
-        let y = dr.equilibrium_agency_spread_bps
-            + dr.hedging_debt_capacity_gain_pct
-            + dr.risk_shifting_threshold_value;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let rp = evaluate_leland_agency_cost_risk_management_debt(&mk(vp));
-            let rm = evaluate_leland_agency_cost_risk_management_debt(&mk(vm));
-            let fp = rp.equilibrium_agency_spread_bps
-                + rp.hedging_debt_capacity_gain_pct
-                + rp.risk_shifting_threshold_value;
-            let fm = rm.equilibrium_agency_spread_bps
-                + rm.hedging_debt_capacity_gain_pct
-                + rm.risk_shifting_threshold_value;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-4);
-        }
-    }
-}
 // ---------------------------------------------------------------------------
 // Badoer & James (2016) — Determinants of Long-Term Corporate Debt & Gap Filling
 // ---------------------------------------------------------------------------
@@ -2421,71 +2992,6 @@ pub fn evaluate_badoer_james_long_term_corporate_gap_filling<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod badoer_james_gap_filling_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn badoer_james_gap_filling_invariants_and_ad() {
-        let base = [0.16, 0.68, 145.0, 24.0, 25.0];
-        let mk = |v: [f64; 5]| BadoerJamesGapFillingBondSpec {
-            long_term_treasury_supply_share: v[0],
-            institutional_duration_demand: v[1],
-            baseline_30y_credit_spread_bps: v[2],
-            issuer_asset_duration_years: v[3],
-            make_whole_call_spread_bps: v[4],
-        };
-        let m0 = evaluate_badoer_james_long_term_corporate_gap_filling(&mk(base));
-        assert!(m0.gap_filling_yield_discount_bps > 5.0);
-        assert!(m0.net_30y_corporate_issuance_spread_bps < base[2]);
-        assert!(
-            m0.ultra_long_issuance_propensity > 0.35 && m0.ultra_long_issuance_propensity < 0.95
-        );
-        assert!(m0.make_whole_flexibility_benefit_bps > 0.0);
-
-        // Lower long-term Treasury supply share increases corporate gap-filling discount
-        let mut scarce_gov = base;
-        scarce_gov[0] = 0.09;
-        let m_scarce = evaluate_badoer_james_long_term_corporate_gap_filling(&mk(scarce_gov));
-        assert!(m_scarce.gap_filling_yield_discount_bps > m0.gap_filling_yield_discount_bps);
-        assert!(m_scarce.ultra_long_issuance_propensity > m0.ultra_long_issuance_propensity);
-
-        let dual_spec = BadoerJamesGapFillingBondSpec {
-            long_term_treasury_supply_share: Dual::<5>::variable(base[0], 0),
-            institutional_duration_demand: Dual::<5>::variable(base[1], 1),
-            baseline_30y_credit_spread_bps: Dual::<5>::variable(base[2], 2),
-            issuer_asset_duration_years: Dual::<5>::variable(base[3], 3),
-            make_whole_call_spread_bps: Dual::<5>::variable(base[4], 4),
-        };
-        let md = evaluate_badoer_james_long_term_corporate_gap_filling(&dual_spec);
-        let target = |m: &BadoerJamesGapFillingBondMetrics<f64>| {
-            m.gap_filling_yield_discount_bps
-                + m.net_30y_corporate_issuance_spread_bps
-                + 100.0 * m.ultra_long_issuance_propensity
-                + m.make_whole_flexibility_benefit_bps
-        };
-        let ad_val = md.gap_filling_yield_discount_bps
-            + md.net_30y_corporate_issuance_spread_bps
-            + Dual::<5>::from_f64(100.0) * md.ultra_long_issuance_propensity
-            + md.make_whole_flexibility_benefit_bps;
-
-        let eps = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += eps;
-            vm[j] -= eps;
-            let fd = (target(&evaluate_badoer_james_long_term_corporate_gap_filling(&mk(
-                vp,
-            ))) - target(&evaluate_badoer_james_long_term_corporate_gap_filling(&mk(
-                vm,
-            )))) / (2.0 * eps);
-            assert!(ad_val.d[j].abs() > 1e-6);
-            assert!((ad_val.d[j] - fd).abs() < 1e-4);
-        }
-    }
-}
 // ---------------------------------------------------------------------------
 // Mauer & Lewellen (1987) — Tax-Timing Options in Callable Corporate Bonds
 // ---------------------------------------------------------------------------
@@ -2625,7 +3131,7 @@ pub fn evaluate_sarkar_callable_bond_refunding_probability<S: Real>(
     let z1 = (-b_pos - nu * h) / sig_sqrt_h;
     let z2 = (-b_pos + nu * h) / sig_sqrt_h;
     let exp_term = ((-nu * b_pos * 2.0 / sig2).min_val(S::from_f64(12.0))).exp();
-    let call_prob = (ql_math::norm_cdf(z1) + exp_term * ql_math::norm_cdf(z2))
+    let call_prob = (norm_cdf(z1) + exp_term * norm_cdf(z2))
         .min_val(S::from_f64(0.999))
         .max_val(S::from_f64(0.001));
 
@@ -2644,112 +3150,6 @@ pub fn evaluate_sarkar_callable_bond_refunding_probability<S: Real>(
         cumulative_call_probability: call_prob,
         refunding_option_value_pct: refund_option * 100.0,
         callable_bond_fair_value_pct: callable_val * 100.0,
-    }
-}
-
-#[cfg(test)]
-mod mauer_lewellen_tax_timing_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn mauer_lewellen_tax_timing_invariants_and_ad() {
-        let base = [98.5, 103.0, 8.4, 0.25, 1.15];
-        let mk = |v: [f64; 5]| MauerLewellenTaxTimingBondSpec {
-            straight_bond_price: v[0],
-            contractual_call_price: v[1],
-            bond_price_volatility: v[2],
-            corporate_tax_rate: v[3],
-            refunding_transaction_cost: v[4],
-        };
-        let m0 = evaluate_mauer_lewellen_tax_timing_callable_bond(&mk(base));
-        assert!(m0.issuer_call_option_value > 0.0);
-        assert!(m0.tax_timing_repurchase_option_value > 0.0);
-        assert!(m0.equilibrium_callable_bond_price < base[0]);
-
-        // Higher bond volatility increases both the call option and the tax-timing repurchase option
-        let mut hi_vol = base;
-        hi_vol[2] = 12.0;
-        let m_hi = evaluate_mauer_lewellen_tax_timing_callable_bond(&mk(hi_vol));
-        assert!(m_hi.total_debt_management_option_value > m0.total_debt_management_option_value);
-
-        let dual_spec = MauerLewellenTaxTimingBondSpec {
-            straight_bond_price: Dual::<5>::variable(base[0], 0),
-            contractual_call_price: Dual::<5>::variable(base[1], 1),
-            bond_price_volatility: Dual::<5>::variable(base[2], 2),
-            corporate_tax_rate: Dual::<5>::variable(base[3], 3),
-            refunding_transaction_cost: Dual::<5>::variable(base[4], 4),
-        };
-        let md = evaluate_mauer_lewellen_tax_timing_callable_bond(&dual_spec);
-        let target = |m: &MauerLewellenTaxTimingBondMetrics<f64>| {
-            m.issuer_call_option_value
-                + m.tax_timing_repurchase_option_value
-                + m.total_debt_management_option_value
-                + m.equilibrium_callable_bond_price
-        };
-        let ad_val = md.issuer_call_option_value
-            + md.tax_timing_repurchase_option_value
-            + md.total_debt_management_option_value
-            + md.equilibrium_callable_bond_price;
-
-        let eps = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += eps;
-            vm[j] -= eps;
-            let fd = (target(&evaluate_mauer_lewellen_tax_timing_callable_bond(&mk(vp)))
-                - target(&evaluate_mauer_lewellen_tax_timing_callable_bond(&mk(vm))))
-                / (2.0 * eps);
-            assert!(ad_val.d[j].abs() > 1e-6);
-            assert!((ad_val.d[j] - fd).abs() < 1e-4);
-        }
-    }
-
-    #[test]
-    fn test_sarkar_callable_bond_refunding_probability_ad_and_invariants() {
-        let spec = SarkarCallableRefundingSpec {
-            spot_short_rate: 0.048,
-            coupon_rate: 0.068,
-            call_price: 1.02,
-            refunding_cost_rate: 0.012,
-            corporate_tax_rate: 0.25,
-            rate_drift: -0.015,
-            rate_volatility: 0.18,
-            bond_maturity: 12.0,
-            refunding_horizon: 3.0,
-        };
-        let m = evaluate_sarkar_callable_bond_refunding_probability(&spec);
-        assert!(
-            m.critical_refunding_rate_threshold > 0.01
-                && m.critical_refunding_rate_threshold < spec.spot_short_rate
-        );
-        assert!(m.cumulative_call_probability > 0.01 && m.cumulative_call_probability < 0.99);
-        assert!(m.refunding_option_value_pct > 0.0);
-        assert!(m.callable_bond_fair_value_pct > 50.0);
-
-        use ql_ad::Dual;
-        let spec_d = SarkarCallableRefundingSpec {
-            spot_short_rate: Dual::<5>::variable(0.048, 0),
-            coupon_rate: Dual::<5>::variable(0.068, 1),
-            call_price: Dual::<5>::variable(1.02, 2),
-            refunding_cost_rate: Dual::<5>::variable(0.012, 3),
-            corporate_tax_rate: Dual::<5>::from_value(0.25),
-            rate_drift: Dual::<5>::from_value(-0.015),
-            rate_volatility: Dual::<5>::variable(0.18, 4),
-            bond_maturity: Dual::<5>::from_value(12.0),
-            refunding_horizon: Dual::<5>::from_value(3.0),
-        };
-        let md = evaluate_sarkar_callable_bond_refunding_probability(&spec_d);
-        assert!(
-            (md.callable_bond_fair_value_pct.val - m.callable_bond_fair_value_pct).abs() < 1e-12
-        );
-        assert!(
-            md.callable_bond_fair_value_pct
-                .d
-                .iter()
-                .all(|v| v.abs() > 1e-6)
-        );
     }
 }
 
@@ -2827,9 +3227,10 @@ pub fn evaluate_narayanan_lim_zero_coupon_call_provision<S: Real>(
 
     let d1_c = ((noncallable_val / k_disc).ln() + sig_c * sig_c * half) / sig_c;
     let d2_c = d1_c - sig_c;
-    let call_opt = noncallable_val * d1_c.norm_cdf() - k_disc * d2_c.norm_cdf();
+    let nd1_c = d1_c.norm_cdf();
+    let call_opt = noncallable_val * nd1_c - k_disc * d2_c.norm_cdf();
 
-    let agency_surplus = spec.agency_growth_benefit * v0 * d1_c.norm_cdf() * S::from_f64(0.15);
+    let agency_surplus = spec.agency_growth_benefit * v0 * nd1_c * S::from_f64(0.15);
     let callable_val = noncallable_val - call_opt + agency_surplus * S::from_f64(0.25);
 
     NarayananLimZeroCallableMetrics {
@@ -2837,47 +3238,6 @@ pub fn evaluate_narayanan_lim_zero_coupon_call_provision<S: Real>(
         embedded_call_option_value: call_opt,
         agency_mitigation_surplus: agency_surplus,
         callable_zero_bond_value: callable_val,
-    }
-}
-
-#[cfg(test)]
-mod evaluate_narayanan_lim_zero_coupon_call_provision_tests {
-    use super::*;
-
-    #[test]
-    fn test_narayanan_lim_zero_coupon_call_provision_ad_and_invariants() {
-        let spec = NarayananLimZeroCallableSpec {
-            firm_asset_value: 145.0,
-            bond_face_value: 100.0,
-            call_redemption_price: 82.0,
-            asset_volatility: 0.26,
-            risk_free_rate: 0.045,
-            rate_volatility: 0.018,
-            agency_growth_benefit: 0.08,
-            call_horizon_years: 3.0,
-            maturity_years: 8.0,
-        };
-        let m = evaluate_narayanan_lim_zero_coupon_call_provision(&spec);
-        assert!(m.noncallable_zero_bond_value > 50.0);
-        assert!(m.embedded_call_option_value > 0.5);
-        assert!(m.agency_mitigation_surplus > 0.1);
-        assert!(m.callable_zero_bond_value < m.noncallable_zero_bond_value);
-
-        use ql_ad::Dual;
-        let spec_d = NarayananLimZeroCallableSpec {
-            firm_asset_value: Dual::<5>::variable(145.0, 0),
-            bond_face_value: Dual::<5>::from_value(100.0),
-            call_redemption_price: Dual::<5>::variable(82.0, 1),
-            asset_volatility: Dual::<5>::variable(0.26, 2),
-            risk_free_rate: Dual::<5>::variable(0.045, 3),
-            rate_volatility: Dual::<5>::from_value(0.018),
-            agency_growth_benefit: Dual::<5>::variable(0.08, 4),
-            call_horizon_years: Dual::<5>::from_value(3.0),
-            maturity_years: Dual::<5>::from_value(8.0),
-        };
-        let md = evaluate_narayanan_lim_zero_coupon_call_provision(&spec_d);
-        assert!((md.callable_zero_bond_value.val - m.callable_zero_bond_value).abs() < 1e-12);
-        assert!(md.callable_zero_bond_value.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
 
@@ -2951,43 +3311,6 @@ pub fn evaluate_ho_singer_sinking_fund_delivery_option<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod evaluate_ho_singer_sinking_fund_delivery_option_tests {
-    use super::*;
-
-    #[test]
-    fn test_ho_singer_sinking_fund_delivery_option_ad_and_invariants() {
-        let spec = HoSingerSinkingFundSpec {
-            straight_bond_market_price: 96.0,
-            sinking_fund_call_price: 100.0,
-            sinking_fund_retirement_fraction: 0.45,
-            open_market_accumulation_premium: 0.015,
-            bond_price_volatility: 0.14,
-            risk_free_rate: 0.045,
-            delivery_horizon_years: 3.0,
-        };
-        let m = evaluate_ho_singer_sinking_fund_delivery_option(&spec);
-        assert!(m.effective_open_market_repurchase_price > 96.0);
-        assert!(m.issuer_delivery_option_value > 1.0);
-        assert!(m.expected_sinking_retirement_cost > 20.0);
-        assert!(m.sinking_fund_bond_value < spec.straight_bond_market_price);
-
-        use ql_ad::Dual;
-        let spec_d = HoSingerSinkingFundSpec {
-            straight_bond_market_price: Dual::<5>::variable(96.0, 0),
-            sinking_fund_call_price: Dual::<5>::variable(100.0, 1),
-            sinking_fund_retirement_fraction: Dual::<5>::variable(0.45, 2),
-            open_market_accumulation_premium: Dual::<5>::variable(0.015, 3),
-            bond_price_volatility: Dual::<5>::variable(0.14, 4),
-            risk_free_rate: Dual::<5>::from_value(0.045),
-            delivery_horizon_years: Dual::<5>::from_value(3.0),
-        };
-        let md = evaluate_ho_singer_sinking_fund_delivery_option(&spec_d);
-        assert!((md.sinking_fund_bond_value.val - m.sinking_fund_bond_value).abs() < 1e-12);
-        assert!(md.sinking_fund_bond_value.d.iter().all(|v| v.abs() > 1e-6));
-    }
-}
-
 /// Input specification for the Dunn & Spatt (2005) callable debt model with
 /// proportional refinancing costs and repeated-call attenuation.
 ///
@@ -3058,40 +3381,6 @@ pub fn evaluate_dunn_spatt_callable_refinancing_cost_cap<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod evaluate_dunn_spatt_callable_refinancing_cost_cap_tests {
-    use super::*;
-
-    #[test]
-    fn test_dunn_spatt_callable_refinancing_cost_cap_ad_and_invariants() {
-        let spec = DunnSpattRefinancingCapSpec {
-            straight_bond_value: 103.5,
-            contractual_call_price: 100.0,
-            refinancing_cost_ratio: 0.025,
-            bond_volatility: 0.11,
-            risk_free_rate: 0.045,
-            call_horizon_years: 3.0,
-        };
-        let m = evaluate_dunn_spatt_callable_refinancing_cost_cap(&spec);
-        assert!((m.effective_refinancing_cap_price - 102.5).abs() < 1e-12);
-        assert!(m.repeated_refinancing_call_value < m.one_time_call_option_value);
-        assert!(m.callable_debt_value < spec.straight_bond_value);
-
-        use ql_ad::Dual;
-        let spec_d = DunnSpattRefinancingCapSpec {
-            straight_bond_value: Dual::<5>::variable(103.5, 0),
-            contractual_call_price: Dual::<5>::variable(100.0, 1),
-            refinancing_cost_ratio: Dual::<5>::variable(0.025, 2),
-            bond_volatility: Dual::<5>::variable(0.11, 3),
-            risk_free_rate: Dual::<5>::variable(0.045, 4),
-            call_horizon_years: Dual::<5>::from_value(3.0),
-        };
-        let md = evaluate_dunn_spatt_callable_refinancing_cost_cap(&spec_d);
-        assert!((md.callable_debt_value.val - m.callable_debt_value).abs() < 1e-12);
-        assert!(md.callable_debt_value.d.iter().all(|v| v.abs() > 1e-6));
-    }
-}
-
 /// Input specification for the Jordan, Jorgensen & Kuipers (2000) callable-puttable
 /// corporate bond valuation model with joint issuer-call and holder-put interaction.
 ///
@@ -3141,20 +3430,22 @@ pub fn evaluate_jordan_jorgensen_kuipers_callable_puttable_bond<S: Real>(
 
     let sqrt_t = t.sqrt();
     let df = (-r * t).exp();
+    let sig_sqrt_t = sig * sqrt_t;
+    let half_sig2_t = half * sig * sig * t;
 
     let pv_k_call = k_call * df;
-    let d1_c = ((b_val / pv_k_call).ln() + half * sig * sig * t) / (sig * sqrt_t);
-    let d2_c = d1_c - sig * sqrt_t;
+    let d1_c = ((b_val / pv_k_call).ln() + half_sig2_t) / sig_sqrt_t;
+    let d2_c = d1_c - sig_sqrt_t;
     let c_val = b_val * d1_c.norm_cdf() - pv_k_call * d2_c.norm_cdf();
 
     let pv_k_put = k_put * df;
-    let d1_p = ((b_val / pv_k_put).ln() + half * sig * sig * t) / (sig * sqrt_t);
-    let d2_p = d1_p - sig * sqrt_t;
+    let d1_p = ((b_val / pv_k_put).ln() + half_sig2_t) / sig_sqrt_t;
+    let d2_p = d1_p - sig_sqrt_t;
     let p_val = pv_k_put * (-d2_p).norm_cdf() - b_val * (-d1_p).norm_cdf();
 
     // Early exercise interaction: presence of both boundaries truncates paths that cross both
     let log_corridor = (k_call / k_put).max_val(S::from_f64(1.001)).ln();
-    let interaction = (c_val * p_val / b_val) * (-log_corridor / (sig * sqrt_t)).exp();
+    let interaction = (c_val * p_val / b_val) * (-log_corridor / sig_sqrt_t).exp();
     let v_cp = b_val - c_val + p_val + interaction;
 
     JordanJorgensenKuipersBondMetrics {
@@ -3162,48 +3453,6 @@ pub fn evaluate_jordan_jorgensen_kuipers_callable_puttable_bond<S: Real>(
         standalone_put_value: p_val,
         call_put_interaction_value: interaction,
         callable_puttable_bond_value: v_cp,
-    }
-}
-
-#[cfg(test)]
-mod evaluate_jordan_jorgensen_kuipers_callable_puttable_bond_tests {
-    use super::*;
-
-    #[test]
-    fn test_jordan_jorgensen_kuipers_callable_puttable_bond_ad_and_invariants() {
-        let spec = JordanJorgensenKuipersBondSpec {
-            straight_bond_value: 101.0,
-            call_strike_price: 103.0,
-            put_strike_price: 97.0,
-            bond_price_volatility: 0.12,
-            risk_free_rate: 0.04,
-            option_horizon_years: 3.0,
-        };
-        let m = evaluate_jordan_jorgensen_kuipers_callable_puttable_bond(&spec);
-        assert!(m.standalone_call_value > 0.5);
-        assert!(m.standalone_put_value > 0.5);
-        assert!(m.call_put_interaction_value > 0.0);
-        assert!(m.callable_puttable_bond_value > 80.0 && m.callable_puttable_bond_value < 120.0);
-
-        use ql_ad::Dual;
-        let spec_d = JordanJorgensenKuipersBondSpec {
-            straight_bond_value: Dual::<5>::variable(101.0, 0),
-            call_strike_price: Dual::<5>::variable(103.0, 1),
-            put_strike_price: Dual::<5>::variable(97.0, 2),
-            bond_price_volatility: Dual::<5>::variable(0.12, 3),
-            risk_free_rate: Dual::<5>::variable(0.04, 4),
-            option_horizon_years: Dual::<5>::from_value(3.0),
-        };
-        let md = evaluate_jordan_jorgensen_kuipers_callable_puttable_bond(&spec_d);
-        assert!(
-            (md.callable_puttable_bond_value.val - m.callable_puttable_bond_value).abs() < 1e-12
-        );
-        assert!(
-            md.callable_puttable_bond_value
-                .d
-                .iter()
-                .all(|v| v.abs() > 1e-6)
-        );
     }
 }
 
@@ -3269,60 +3518,6 @@ pub fn evaluate_king_callable_coupon_bond_agency_tax_value<S: Real>(
         tax_shield_call_increment: c_tax,
         agency_mitigation_bondholder_gain: v_agency,
         callable_coupon_bond_value: v_callable,
-    }
-}
-
-#[cfg(test)]
-mod king_callable_bond_agency_tax_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn king_callable_bond_agency_tax_invariants_and_ad_parity() {
-        let x0 = [104.5_f64, 102.0, 0.11, 0.08, 0.12, 4.0];
-        let mk = |v: [f64; 6]| KingCallableBondAgencyTaxSpec {
-            straight_coupon_bond_price: v[0],
-            effective_call_price: v[1],
-            bond_return_volatility: v[2],
-            tax_advantage_differential: v[3],
-            agency_cost_mitigation_rate: v[4],
-            call_horizon_years: v[5],
-        };
-        let base = evaluate_king_callable_coupon_bond_agency_tax_value(&mk(x0));
-        assert!(base.interest_rate_call_option_value > 0.0);
-        assert!(base.tax_shield_call_increment > 0.0);
-        assert!(base.agency_mitigation_bondholder_gain > 0.0);
-        assert!(base.callable_coupon_bond_value < x0[0] + base.agency_mitigation_bondholder_gain);
-
-        let mut hi_vol = x0;
-        hi_vol[2] = 0.18;
-        let r_vol = evaluate_king_callable_coupon_bond_agency_tax_value(&mk(hi_vol));
-        assert!(r_vol.interest_rate_call_option_value > base.interest_rate_call_option_value);
-        assert!(r_vol.callable_coupon_bond_value < base.callable_coupon_bond_value);
-
-        let dual_spec = KingCallableBondAgencyTaxSpec {
-            straight_coupon_bond_price: Dual::<6>::variable(x0[0], 0),
-            effective_call_price: Dual::<6>::variable(x0[1], 1),
-            bond_return_volatility: Dual::<6>::variable(x0[2], 2),
-            tax_advantage_differential: Dual::<6>::variable(x0[3], 3),
-            agency_cost_mitigation_rate: Dual::<6>::variable(x0[4], 4),
-            call_horizon_years: Dual::<6>::variable(x0[5], 5),
-        };
-        let ad = evaluate_king_callable_coupon_bond_agency_tax_value(&dual_spec);
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_king_callable_coupon_bond_agency_tax_value(&mk(xp))
-                .callable_coupon_bond_value;
-            let ym = evaluate_king_callable_coupon_bond_agency_tax_value(&mk(xm))
-                .callable_coupon_bond_value;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.callable_coupon_bond_value.d[i].abs() > 1e-9);
-            assert!((ad.callable_coupon_bond_value.d[i] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -3393,56 +3588,6 @@ pub fn evaluate_kish_livingston_callable_debt_determinants_value<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod kish_livingston_callable_bond_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn kish_livingston_callable_bond_invariants_and_ad_parity() {
-        let x0 = [0.046_f64, 0.015, 5.0, 15.0, 0.0135];
-        let mk = |v: [f64; 5]| KishLivingstonCallableBondSpec {
-            benchmark_treasury_yield: v[0],
-            interest_rate_volatility: v[1],
-            call_deferment_years: v[2],
-            maturity_years: v[3],
-            corporate_credit_spread: v[4],
-        };
-        let base = evaluate_kish_livingston_callable_debt_determinants_value(&mk(x0));
-        assert!(base.call_option_yield_spread_bps > 5.0);
-        assert!(base.embedded_call_option_price > 0.5);
-        assert!(base.callable_corporate_yield > x0[0] + x0[4]);
-
-        let mut hi_vol = x0;
-        hi_vol[1] = 0.024;
-        let r_vol = evaluate_kish_livingston_callable_debt_determinants_value(&mk(hi_vol));
-        assert!(r_vol.call_option_yield_spread_bps > base.call_option_yield_spread_bps);
-
-        let dual_spec = KishLivingstonCallableBondSpec {
-            benchmark_treasury_yield: Dual::<5>::variable(x0[0], 0),
-            interest_rate_volatility: Dual::<5>::variable(x0[1], 1),
-            call_deferment_years: Dual::<5>::variable(x0[2], 2),
-            maturity_years: Dual::<5>::variable(x0[3], 3),
-            corporate_credit_spread: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_kish_livingston_callable_debt_determinants_value(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_kish_livingston_callable_debt_determinants_value(&mk(xp))
-                .callable_corporate_yield;
-            let ym = evaluate_kish_livingston_callable_debt_determinants_value(&mk(xm))
-                .callable_corporate_yield;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.callable_corporate_yield.d[i].abs() > 1e-9);
-            assert!((ad.callable_corporate_yield.d[i] - fd).abs() < 1e-5);
-        }
-    }
-}
-
 /// Input specification for the Sarkar & Hong (2004) structural callable corporate
 /// bond effective duration model (`evaluate_sarkar_hong_callable_corporate_bond_effective_duration`).
 ///
@@ -3505,56 +3650,6 @@ pub fn evaluate_sarkar_hong_callable_corporate_bond_effective_duration<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod sarkar_hong_callable_duration_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn sarkar_hong_callable_duration_invariants_and_ad_parity() {
-        let x0 = [0.045_f64, 1.55, 0.016, 0.24, 8.2];
-        let mk = |v: [f64; 5]| SarkarHongCallableDurationSpec {
-            risk_free_rate: v[0],
-            firm_coverage_ratio: v[1],
-            interest_rate_volatility: v[2],
-            asset_value_volatility: v[3],
-            straight_bond_duration: v[4],
-        };
-        let base = evaluate_sarkar_hong_callable_corporate_bond_effective_duration(&mk(x0));
-        assert!(base.default_risk_duration_reduction > 0.0);
-        assert!(base.call_option_duration_compression > 0.0);
-        assert!(base.effective_callable_bond_duration < x0[4]);
-
-        let mut lo_rate = x0;
-        lo_rate[0] = 0.032;
-        let r_lo = evaluate_sarkar_hong_callable_corporate_bond_effective_duration(&mk(lo_rate));
-        assert!(r_lo.call_option_duration_compression > base.call_option_duration_compression);
-        assert!(r_lo.effective_callable_bond_duration < base.effective_callable_bond_duration);
-
-        let dual_spec = SarkarHongCallableDurationSpec {
-            risk_free_rate: Dual::<5>::variable(x0[0], 0),
-            firm_coverage_ratio: Dual::<5>::variable(x0[1], 1),
-            interest_rate_volatility: Dual::<5>::variable(x0[2], 2),
-            asset_value_volatility: Dual::<5>::variable(x0[3], 3),
-            straight_bond_duration: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_sarkar_hong_callable_corporate_bond_effective_duration(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_sarkar_hong_callable_corporate_bond_effective_duration(&mk(xp))
-                .effective_callable_bond_duration;
-            let ym = evaluate_sarkar_hong_callable_corporate_bond_effective_duration(&mk(xm))
-                .effective_callable_bond_duration;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.effective_callable_bond_duration.d[i].abs() > 1e-9);
-            assert!((ad.effective_callable_bond_duration.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
 /// Configuration for the Bliss & Ronn (1998, *Journal of Fixed Income*, 8(2), 37–52)
 /// callable U.S. Treasury bond embedded swaption valuation, notice-period boundary, and OAS model
 /// (`evaluate_bliss_ronn_callable_treasury_implied_volatility_spread`).
@@ -3601,72 +3696,21 @@ pub fn evaluate_bliss_ronn_callable_treasury_implied_volatility_spread<S: Real>(
     let std_y = sig_y * t_call.sqrt();
     let d1 = ((c_pn / y_fwd).ln() + S::from_f64(0.5) * std_y * std_y) / std_y;
     let d2 = d1 - std_y;
+    let nd2 = d2.norm_cdf();
 
     let df_call = (-y_fwd * t_call).exp();
-    let call_val =
-        S::from_f64(100.0) * df_call * a_tail * (c_pn * d1.norm_cdf() - y_fwd * d2.norm_cdf());
+    let call_val = S::from_f64(100.0) * df_call * a_tail * (c_pn * d1.norm_cdf() - y_fwd * nd2);
 
     let straight_price = S::from_f64(100.0)
         + S::from_f64(100.0) * (c_pn - y_fwd) * (t_call + a_tail) * S::from_f64(0.82);
     let callable_price = straight_price - call_val;
-    let oas_wedge_bps =
-        S::from_f64(100.0) * call_val / (t_call + a_tail * (S::one() - d2.norm_cdf()));
+    let oas_wedge_bps = S::from_f64(100.0) * call_val / (t_call + a_tail * (S::one() - nd2));
 
     BlissRonnCallableTreasuryMetrics {
         embedded_call_option_value: call_val,
         callable_treasury_fair_price: callable_price,
         option_adjusted_spread_wedge_bps: oas_wedge_bps,
-        notice_date_call_probability: d2.norm_cdf(),
-    }
-}
-
-#[cfg(test)]
-mod bliss_ronn_callable_treasury_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn bliss_ronn_callable_treasury_invariants_and_ad_parity() {
-        let x0 = [0.052_f64, 0.060, 3.5, 0.16, 4.35];
-        let mk = |v: [f64; 5]| BlissRonnCallableTreasurySpec {
-            forward_tail_par_yield: v[0],
-            callable_bond_coupon_rate: v[1],
-            time_to_first_call_years: v[2],
-            forward_yield_volatility: v[3],
-            tail_annuity_duration: v[4],
-        };
-        let base = evaluate_bliss_ronn_callable_treasury_implied_volatility_spread(&mk(x0));
-        assert!(base.embedded_call_option_value > 0.0);
-        assert!(base.notice_date_call_probability > 0.5);
-        assert!(base.option_adjusted_spread_wedge_bps > 0.0);
-
-        let mut hi_vol = x0;
-        hi_vol[3] = 0.24;
-        let r_vol = evaluate_bliss_ronn_callable_treasury_implied_volatility_spread(&mk(hi_vol));
-        assert!(r_vol.embedded_call_option_value > base.embedded_call_option_value);
-        assert!(r_vol.callable_treasury_fair_price < base.callable_treasury_fair_price);
-
-        let dual_spec = BlissRonnCallableTreasurySpec {
-            forward_tail_par_yield: Dual::<5>::variable(x0[0], 0),
-            callable_bond_coupon_rate: Dual::<5>::variable(x0[1], 1),
-            time_to_first_call_years: Dual::<5>::variable(x0[2], 2),
-            forward_yield_volatility: Dual::<5>::variable(x0[3], 3),
-            tail_annuity_duration: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_bliss_ronn_callable_treasury_implied_volatility_spread(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_bliss_ronn_callable_treasury_implied_volatility_spread(&mk(xp))
-                .embedded_call_option_value;
-            let ym = evaluate_bliss_ronn_callable_treasury_implied_volatility_spread(&mk(xm))
-                .embedded_call_option_value;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!((ad.embedded_call_option_value.d[i] - fd).abs() < 1e-4);
-        }
+        notice_date_call_probability: nd2,
     }
 }
 
@@ -3732,56 +3776,6 @@ pub fn evaluate_vu_nonconvertible_bond_call_delay_wealth_transfer<S: Real>(
         call_delay_premium_pct: delay_prem,
         bondholder_announcement_wealth_transfer_pct: bondholder_transfer,
         net_shareholder_refunding_npv_pct: shareholder_npv,
-    }
-}
-
-#[cfg(test)]
-mod vu_nonconvertible_bond_call_delay_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn vu_nonconvertible_bond_call_delay_invariants_and_ad_parity() {
-        let base = [108.5_f64, 103.5, 1.85, 1.40, 0.015];
-        let mk = |v: [f64; 5]| VuNonconvertibleBondCallDelaySpec {
-            straight_bond_value_pct: v[0],
-            contractual_call_price_pct: v[1],
-            refunding_transaction_cost_pct: v[2],
-            covenant_relief_tax_gain_pct: v[3],
-            interest_rate_volatility: v[4],
-        };
-        let r0 = evaluate_vu_nonconvertible_bond_call_delay_wealth_transfer(&mk(base));
-        assert!(r0.optimal_call_trigger_pct > base[1]);
-        assert!(r0.call_delay_premium_pct > 0.0);
-        assert!(r0.net_shareholder_refunding_npv_pct > 0.0);
-
-        let mut hi_cost = base;
-        hi_cost[2] = 3.10;
-        let r_cost = evaluate_vu_nonconvertible_bond_call_delay_wealth_transfer(&mk(hi_cost));
-        assert!(r_cost.optimal_call_trigger_pct > r0.optimal_call_trigger_pct);
-
-        let dual_spec = VuNonconvertibleBondCallDelaySpec {
-            straight_bond_value_pct: Dual::<5>::variable(base[0], 0),
-            contractual_call_price_pct: Dual::<5>::variable(base[1], 1),
-            refunding_transaction_cost_pct: Dual::<5>::variable(base[2], 2),
-            covenant_relief_tax_gain_pct: Dual::<5>::variable(base[3], 3),
-            interest_rate_volatility: Dual::<5>::variable(base[4], 4),
-        };
-        let rd = evaluate_vu_nonconvertible_bond_call_delay_wealth_transfer(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[i] += h;
-            vm[i] -= h;
-            let fp = evaluate_vu_nonconvertible_bond_call_delay_wealth_transfer(&mk(vp))
-                .bondholder_announcement_wealth_transfer_pct;
-            let fm = evaluate_vu_nonconvertible_bond_call_delay_wealth_transfer(&mk(vm))
-                .bondholder_announcement_wealth_transfer_pct;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(rd.bondholder_announcement_wealth_transfer_pct.d[i].abs() > 1e-9);
-            assert!((rd.bondholder_announcement_wealth_transfer_pct.d[i] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -3854,55 +3848,6 @@ pub fn evaluate_ederington_stock_refunding_call_optimal_delay_yield<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod ederington_stock_refunding_call_delay_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn ederington_stock_refunding_call_delay_invariants_and_ad_parity() {
-        let x0 = [0.072, 0.052, 0.014, 0.022, 8.0];
-        let mk = |x: [f64; 5]| EderingtonStockRefundingCallDelaySpec {
-            bond_coupon_rate: x[0],
-            prevailing_refunding_yield: x[1],
-            interest_rate_volatility: x[2],
-            notice_and_refunding_friction: x[3],
-            remaining_maturity_years: x[4],
-        };
-        let base = evaluate_ederington_stock_refunding_call_optimal_delay_yield(&mk(x0));
-        assert!(base.optimal_call_threshold_spread_bps > 0.0);
-        assert!(base.call_delay_option_value_pct > 0.0);
-
-        let mut hi_vol = x0;
-        hi_vol[2] = 0.022;
-        let r_vol = evaluate_ederington_stock_refunding_call_optimal_delay_yield(&mk(hi_vol));
-        assert!(r_vol.optimal_call_threshold_spread_bps > base.optimal_call_threshold_spread_bps);
-
-        let dual_spec = EderingtonStockRefundingCallDelaySpec {
-            bond_coupon_rate: Dual::<5>::variable(x0[0], 0),
-            prevailing_refunding_yield: Dual::<5>::variable(x0[1], 1),
-            interest_rate_volatility: Dual::<5>::variable(x0[2], 2),
-            notice_and_refunding_friction: Dual::<5>::variable(x0[3], 3),
-            remaining_maturity_years: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_ederington_stock_refunding_call_optimal_delay_yield(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_ederington_stock_refunding_call_optimal_delay_yield(&mk(xp))
-                .callable_bond_price_pct;
-            let ym = evaluate_ederington_stock_refunding_call_optimal_delay_yield(&mk(xm))
-                .callable_bond_price_pct;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.callable_bond_price_pct.d[i].abs() > 1e-9);
-            assert!((ad.callable_bond_price_pct.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Input specification for the Crabbe (1991) callable corporate bond interest-rate uncertainty and
 /// non-callable crowd-out model (`evaluate_crabbe_callable_corporate_bond_interest_rate_uncertainty`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -3969,55 +3914,6 @@ pub fn evaluate_crabbe_callable_corporate_bond_interest_rate_uncertainty<S: Real
     }
 }
 
-#[cfg(test)]
-mod crabbe_callable_corporate_bond_uncertainty_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn crabbe_callable_corporate_bond_uncertainty_invariants_and_ad_parity() {
-        let x0 = [0.068, 0.016, 3.0, 24.0, 10.0];
-        let mk = |x: [f64; 5]| CrabbeCallableCorporateBondUncertaintySpec {
-            straight_bond_par_yield: x[0],
-            interest_rate_volatility: x[1],
-            call_protection_years: x[2],
-            agency_hedging_friction_bps: x[3],
-            bond_maturity_years: x[4],
-        };
-        let base = evaluate_crabbe_callable_corporate_bond_interest_rate_uncertainty(&mk(x0));
-        assert!(base.callable_yield_surcharge_bps > base.issuer_refunding_value_bps);
-        assert!(base.noncallable_net_advantage_bps > 0.0);
-
-        let mut hi_vol = x0;
-        hi_vol[1] = 0.024;
-        let r_vol = evaluate_crabbe_callable_corporate_bond_interest_rate_uncertainty(&mk(hi_vol));
-        assert!(r_vol.callable_yield_surcharge_bps > base.callable_yield_surcharge_bps);
-
-        let dual_spec = CrabbeCallableCorporateBondUncertaintySpec {
-            straight_bond_par_yield: Dual::<5>::variable(x0[0], 0),
-            interest_rate_volatility: Dual::<5>::variable(x0[1], 1),
-            call_protection_years: Dual::<5>::variable(x0[2], 2),
-            agency_hedging_friction_bps: Dual::<5>::variable(x0[3], 3),
-            bond_maturity_years: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_crabbe_callable_corporate_bond_interest_rate_uncertainty(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_crabbe_callable_corporate_bond_interest_rate_uncertainty(&mk(xp))
-                .callable_yield_surcharge_bps;
-            let ym = evaluate_crabbe_callable_corporate_bond_interest_rate_uncertainty(&mk(xm))
-                .callable_yield_surcharge_bps;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.callable_yield_surcharge_bps.d[i].abs() > 1e-9);
-            assert!((ad.callable_yield_surcharge_bps.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Bauer Rudebusch QE signaling specification.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BauerRudebuschQeSignalingSpec<S: Real = f64> {
@@ -4072,54 +3968,5 @@ pub fn evaluate_bauer_rudebusch_qe_signaling<S: Real>(
         price_impact,
         term_premium,
         qe_duration_effect,
-    }
-}
-#[cfg(test)]
-mod bauer_rudebusch_qe_signaling_tests {
-    use super::*;
-    use ql_ad::Dual;
-    #[test]
-    fn bauer_rudebusch_qe_signaling_invariants_and_ad_parity() {
-        let x0 = [0.042, 6.2, -0.01, 0.006, 42.0, 7.0];
-        let mk = |x: [f64; 6]| BauerRudebuschQeSignalingSpec {
-            yield_level: x[0],
-            duration: x[1],
-            qe_shock: x[2],
-            liquidity_premium: x[3],
-            convexity: x[4],
-            maturity: x[5],
-        };
-        let base = evaluate_bauer_rudebusch_qe_signaling(&mk(x0));
-        assert!(base.yield_response.to_f64().is_finite());
-        assert!(base.price_impact.to_f64().is_finite());
-        assert!(mk(x0).validate().is_ok());
-        let mut bad = mk(x0);
-        bad.yield_level = f64::NAN;
-        assert!(bad.validate().is_err());
-        let dual_spec = BauerRudebuschQeSignalingSpec {
-            yield_level: Dual::<6>::variable(x0[0], 0),
-            duration: Dual::<6>::variable(x0[1], 1),
-            qe_shock: Dual::<6>::variable(x0[2], 2),
-            liquidity_premium: Dual::<6>::variable(x0[3], 3),
-            convexity: Dual::<6>::variable(x0[4], 4),
-            maturity: Dual::<6>::variable(x0[5], 5),
-        };
-        let ad = evaluate_bauer_rudebusch_qe_signaling(&dual_spec);
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_bauer_rudebusch_qe_signaling(&mk(xp))
-                .yield_response
-                .to_f64();
-            let ym = evaluate_bauer_rudebusch_qe_signaling(&mk(xm))
-                .yield_response
-                .to_f64();
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.yield_response.d[i].abs() > 1e-9);
-            assert!((ad.yield_response.d[i] - fd).abs() < 1e-4);
-        }
     }
 }

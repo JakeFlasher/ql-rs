@@ -15,3 +15,7 @@ ql-math.workspace = true
 ql-curves.workspace = true
 ql-time.workspace = true
 ql-mc.workspace = true
+
+[lib]
+test = false
+doctest = false

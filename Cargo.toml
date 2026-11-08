@@ -22,6 +22,7 @@ members = [
     "crates/ql-commodities",
     "crates/ql-levy",
     "crates/ql-fixed-income",
+    "crates/ccb",
     "crates/ql-benches",
     "crates/ql-terminal",
 ]

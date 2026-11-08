@@ -2,7 +2,7 @@ use super::BRAILLE_DOTS;
 use std::fmt::Write as FmtWrite;
 
 /// A 2x4 sub-pixel canvas represented by Unicode Braille cells.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BrailleCanvas {
     pub cols: usize,
     pub rows: usize,
@@ -72,20 +72,29 @@ impl BrailleCanvas {
             || xs.len() != ys.len()
             || self.width == 0
             || self.height == 0
+            || !y_min.is_finite()
+            || !y_max.is_finite()
+            || xs.iter().any(|x| !x.is_finite())
+            || ys.iter().any(|y| !y.is_finite())
         {
             return;
         }
-        let x_min = xs.iter().copied().fold(f64::INFINITY, f64::min);
-        let x_max = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let (x_min, x_max) = xs
+            .iter()
+            .copied()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+                (lo.min(x), hi.max(x))
+            });
         let dx = (x_max - x_min).abs().max(f64::EPSILON);
         let dy = (y_max - y_min).abs().max(f64::EPSILON);
         let canvas_width = self.width;
         let canvas_height = self.height;
+        let max_x = canvas_width.saturating_sub(1) as f64;
+        let max_y = canvas_height.saturating_sub(1) as f64;
         let point = |i: usize| {
-            let x =
-                (((xs[i] - x_min) / dx) * (canvas_width.saturating_sub(1) as f64)).round() as isize;
+            let x = (((xs[i] - x_min) / dx) * max_x).round() as isize;
             let y_norm = ((ys[i] - y_min) / dy).clamp(0.0, 1.0);
-            let y = ((1.0 - y_norm) * canvas_height.saturating_sub(1) as f64).round() as isize;
+            let y = ((1.0 - y_norm) * max_y).round() as isize;
             (x, y)
         };
         let mut last = point(0);
@@ -99,7 +108,11 @@ impl BrailleCanvas {
     pub fn render_lines(&self, ansi_color: bool) -> Vec<String> {
         let mut lines = Vec::with_capacity(self.rows);
         for row in 0..self.rows {
-            let mut line = String::new();
+            let mut line = String::with_capacity(if ansi_color {
+                self.cols * 24
+            } else {
+                self.cols * 3
+            });
             for col in 0..self.cols {
                 let mut mask = 0u32;
                 let mut color = [0u8; 3];
@@ -138,18 +151,15 @@ pub fn render_sparkline(values: &[f64], width: usize) -> String {
         return String::new();
     }
     const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    let lo = values
+    let (lo, hi) = values
         .iter()
         .copied()
         .filter(|v| v.is_finite())
-        .fold(f64::INFINITY, f64::min);
-    let hi = values
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite())
-        .fold(f64::NEG_INFINITY, f64::max);
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+            (lo.min(v), hi.max(v))
+        });
     if !lo.is_finite() || !hi.is_finite() {
-        return LEVELS[0].to_string().repeat(width);
+        return std::iter::repeat_n(LEVELS[0], width).collect();
     }
     let span = (hi - lo).abs().max(f64::EPSILON);
     (0..width)
@@ -169,13 +179,13 @@ pub fn render_diverging_bar(
     half_width: usize,
     ansi_color: bool,
 ) -> String {
-    let n = if max_abs > 0.0 {
+    let n = if value.is_finite() && max_abs.is_finite() && max_abs > 0.0 {
         ((value.abs() / max_abs) * half_width as f64).round() as usize
     } else {
         0
     };
     let n = n.min(half_width);
-    let mut out = String::new();
+    let mut out = String::with_capacity(half_width * 6 + 32);
     let color = if value < 0.0 {
         [255, 90, 90]
     } else {
@@ -185,17 +195,17 @@ pub fn render_diverging_bar(
         let _ = write!(out, "\x1b[38;2;{};{};{}m", color[0], color[1], color[2]);
     }
     if value < 0.0 {
-        out.push_str(&" ".repeat(half_width - n));
-        out.push_str(&"━".repeat(n));
+        out.extend(std::iter::repeat_n(' ', half_width - n));
+        out.extend(std::iter::repeat_n('━', n));
     } else {
-        out.push_str(&" ".repeat(half_width));
+        out.extend(std::iter::repeat_n(' ', half_width));
     }
     out.push('│');
     if value >= 0.0 {
-        out.push_str(&"━".repeat(n));
-        out.push_str(&" ".repeat(half_width - n));
+        out.extend(std::iter::repeat_n('━', n));
+        out.extend(std::iter::repeat_n(' ', half_width - n));
     } else {
-        out.push_str(&" ".repeat(half_width));
+        out.extend(std::iter::repeat_n(' ', half_width));
     }
     if ansi_color {
         out.push_str("\x1b[0m");
@@ -227,7 +237,9 @@ pub(super) fn pad_visible(s: &str, width: usize) -> String {
     if visible >= width {
         return s.to_string();
     }
-    let mut out = s.to_string();
-    out.push_str(&" ".repeat(width - visible));
+    let pad = width - visible;
+    let mut out = String::with_capacity(s.len() + pad);
+    out.push_str(s);
+    out.extend(std::iter::repeat_n(' ', pad));
     out
 }

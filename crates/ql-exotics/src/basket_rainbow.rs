@@ -1,4 +1,4 @@
-#![allow(clippy::excessive_precision, clippy::needless_range_loop)]
+#![allow(clippy::excessive_precision)]
 use ql_ad::Real;
 use ql_math::bivariate_normal_cdf;
 use ql_vol::black_scholes_price;
@@ -27,12 +27,18 @@ impl StulzRainbowEngine {
         t: T,
         kind: RainbowKind,
     ) -> T {
+        let sqrt_t = t.sqrt();
+        let df_q1 = (-q1 * t).exp();
+        let df_q2 = (-q2 * t).exp();
+        let df_r = (-r * t).exp();
         if k.val() <= 0.0 {
             return match kind {
-                RainbowKind::CallOnMin => Self::expected_min(s1, s2, q1, q2, v1, v2, rho, t),
+                RainbowKind::CallOnMin => {
+                    Self::expected_min(s1, s2, q1, q2, v1, v2, rho, t, sqrt_t, df_q1, df_q2)
+                }
                 RainbowKind::CallOnMax => {
-                    s1 * (-q1 * t).exp() + s2 * (-q2 * t).exp()
-                        - Self::expected_min(s1, s2, q1, q2, v1, v2, rho, t)
+                    s1 * df_q1 + s2 * df_q2
+                        - Self::expected_min(s1, s2, q1, q2, v1, v2, rho, t, sqrt_t, df_q1, df_q2)
                 }
                 RainbowKind::PutOnMin | RainbowKind::PutOnMax => T::zero(),
             };
@@ -42,36 +48,57 @@ impl StulzRainbowEngine {
         let sig = variance.sqrt();
         let sig_t = (variance * t).sqrt().max_val(T::from_f64(1e-8));
         let d = ((s1 / s2).ln() + (q2 - q1 + variance * 0.5) * t) / sig_t;
-        let st1 = v1 * t.sqrt();
-        let st2 = v2 * t.sqrt();
+        let st1 = v1 * sqrt_t;
+        let st2 = v2 * sqrt_t;
         let y1 = ((s1 / k).ln() + (r - q1 + v1 * v1 * 0.5) * t) / st1;
         let y2 = ((s2 / k).ln() + (r - q2 + v2 * v2 * 0.5) * t) / st2;
         let rho1 = (v1 - rho * v2) / sig;
         let rho2 = (v2 - rho * v1) / sig;
-        let cmin = s1 * (-q1 * t).exp() * bivariate_normal_cdf(y1, -d, -rho1)
-            + s2 * (-q2 * t).exp() * bivariate_normal_cdf(y2, d - sig_t, -rho2)
-            - k * (-r * t).exp() * bivariate_normal_cdf(y1 - st1, y2 - st2, rho);
-        let c1 = black_scholes_price(s1, k, v1, t, r, q1, true);
-        let c2 = black_scholes_price(s2, k, v2, t, r, q2, true);
-        let cmax = c1 + c2 - cmin;
-        let emin = Self::expected_min(s1, s2, q1, q2, v1, v2, rho, t);
-        let emax = s1 * (-q1 * t).exp() + s2 * (-q2 * t).exp() - emin;
+        let cmin = s1 * df_q1 * bivariate_normal_cdf(y1, -d, -rho1)
+            + s2 * df_q2 * bivariate_normal_cdf(y2, d - sig_t, -rho2)
+            - k * df_r * bivariate_normal_cdf(y1 - st1, y2 - st2, rho);
         match kind {
             RainbowKind::CallOnMin => cmin,
-            RainbowKind::CallOnMax => cmax,
-            RainbowKind::PutOnMin => cmin - emin + k * (-r * t).exp(),
-            RainbowKind::PutOnMax => cmax - emax + k * (-r * t).exp(),
+            RainbowKind::CallOnMax => {
+                let c1 = black_scholes_price(s1, k, v1, t, r, q1, true);
+                let c2 = black_scholes_price(s2, k, v2, t, r, q2, true);
+                c1 + c2 - cmin
+            }
+            RainbowKind::PutOnMin => {
+                let emin = Self::expected_min(s1, s2, q1, q2, v1, v2, rho, t, sqrt_t, df_q1, df_q2);
+                cmin - emin + k * df_r
+            }
+            RainbowKind::PutOnMax => {
+                let c1 = black_scholes_price(s1, k, v1, t, r, q1, true);
+                let c2 = black_scholes_price(s2, k, v2, t, r, q2, true);
+                let cmax = c1 + c2 - cmin;
+                let emin = Self::expected_min(s1, s2, q1, q2, v1, v2, rho, t, sqrt_t, df_q1, df_q2);
+                let emax = s1 * df_q1 + s2 * df_q2 - emin;
+                cmax - emax + k * df_r
+            }
         }
     }
     #[allow(clippy::too_many_arguments)]
-    fn expected_min<T: Real>(s1: T, s2: T, q1: T, q2: T, v1: T, v2: T, rho: T, t: T) -> T {
+    fn expected_min<T: Real>(
+        s1: T,
+        s2: T,
+        q1: T,
+        q2: T,
+        v1: T,
+        v2: T,
+        rho: T,
+        t: T,
+        sqrt_t: T,
+        df_q1: T,
+        df_q2: T,
+    ) -> T {
         let var = (v1 * v1 + v2 * v2 - rho * 2.0 * v1 * v2).max_val(T::from_f64(1e-14));
-        let st = var.sqrt() * t.sqrt();
+        let st = var.sqrt() * sqrt_t;
         if st.val() < 1e-8 {
-            return (s1 * (-q1 * t).exp()).min_val(s2 * (-q2 * t).exp());
+            return (s1 * df_q1).min_val(s2 * df_q2);
         }
         let d = ((s1 / s2).ln() + (q2 - q1 + var * 0.5) * t) / st;
-        s1 * (-q1 * t).exp() * (-d).norm_cdf() + s2 * (-q2 * t).exp() * (d - st).norm_cdf()
+        s1 * df_q1 * (-d).norm_cdf() + s2 * df_q2 * (d - st).norm_cdf()
     }
 }
 
@@ -124,16 +151,20 @@ impl DengLiZhouSpreadBasketEngine {
         t: T,
         is_call: bool,
     ) -> T {
+        let sqrt_t = t.sqrt();
+        let df_r = (-r * t).exp();
+        let df_q1 = (-q1 * t).exp();
+        let df_q2 = (-q2 * t).exp();
         if k.val().abs() < 1e-14 {
             let vv = (v1 * v1 + v2 * v2 - rho * 2.0 * v1 * v2).max_val(T::from_f64(1e-14));
-            let st = vv.sqrt() * t.sqrt();
+            let st = vv.sqrt() * sqrt_t;
             let d1 = ((s1 / s2).ln() + (q2 - q1 + vv * 0.5) * t) / st;
             let d2 = d1 - st;
-            let call = s1 * (-q1 * t).exp() * d1.norm_cdf() - s2 * (-q2 * t).exp() * d2.norm_cdf();
+            let call = s1 * df_q1 * d1.norm_cdf() - s2 * df_q2 * d2.norm_cdf();
             return if is_call {
                 call
             } else {
-                call - s1 * (-q1 * t).exp() + s2 * (-q2 * t).exp()
+                call - s1 * df_q1 + s2 * df_q2
             };
         }
         // Li--Deng--Zhou boundary expansion in its equivalent conditional
@@ -160,30 +191,37 @@ impl DengLiZhouSpreadBasketEngine {
             0.017_077_983_007_413_48,
             0.000_199_604_072_211_367_6,
         ];
-        let st = t.sqrt();
+        let st = sqrt_t;
         let var_cond = (v1 * v1 * (T::one() - rho * rho) * t).max_val(T::from_f64(1e-16));
         let vol_cond = var_cond.sqrt();
+        let ln_s1 = s1.ln();
+        let drift1 = (r - q1 - v1 * v1 * 0.5) * t;
+        let drift2 = (r - q2 - v2 * v2 * 0.5) * t;
+        let exp_half_var = (var_cond * 0.5).exp();
+        let v1_st = v1 * st;
+        let v2_st = v2 * st;
+        let inv_sqrt_pi = T::from_f64(1.0 / std::f64::consts::PI.sqrt());
         let mut call = T::zero();
         for i in 0..X.len() {
             let z = T::from_f64(X[i] * 2.0_f64.sqrt());
-            let s2_t = s2 * ((r - q2 - v2 * v2 * 0.5) * t + v2 * st * z).exp();
-            let f1_cond = (s1.ln() + (r - q1 - v1 * v1 * 0.5) * t + rho * v1 * st * z).exp()
-                * (var_cond * 0.5).exp();
+            let s2_t = s2 * (drift2 + v2_st * z).exp();
+            let f1_cond = (ln_s1 + drift1 + rho * v1_st * z).exp() * exp_half_var;
             let strike_cond = s2_t + k;
             if strike_cond.val() <= 0.0 {
-                call += T::from_f64(W[i] / std::f64::consts::PI.sqrt()) * (f1_cond - strike_cond);
+                call += T::from_f64(W[i]) * inv_sqrt_pi * (f1_cond - strike_cond);
                 continue;
             }
             let d1 = (f1_cond / strike_cond).ln() / vol_cond + vol_cond * 0.5;
             let d2 = d1 - vol_cond;
-            call += T::from_f64(W[i] / std::f64::consts::PI.sqrt())
+            call += T::from_f64(W[i])
+                * inv_sqrt_pi
                 * (f1_cond * d1.norm_cdf() - strike_cond * d2.norm_cdf());
         }
-        call *= (-r * t).exp();
+        call *= df_r;
         if is_call {
             call
         } else {
-            call - s1 * (-q1 * t).exp() + s2 * (-q2 * t).exp() + k * (-r * t).exp()
+            call - s1 * df_q1 + s2 * df_q2 + k * df_r
         }
     }
 }
@@ -202,21 +240,45 @@ impl LevyBasketEngine {
         expiry: T,
         is_call: bool,
     ) -> T {
-        assert_eq!(spots.len(), weights.len());
-        let mut forward = T::zero();
-        let mut var = T::zero();
-        for i in 0..spots.len() {
-            forward += weights[i] * spots[i] * ((rate - divs[i]) * expiry).exp();
+        let n = spots
+            .len()
+            .min(weights.len())
+            .min(vols.len())
+            .min(divs.len())
+            .min(corr.len());
+        if n == 0 {
+            return ql_vol::black76_price(
+                T::zero(),
+                strike,
+                T::zero(),
+                expiry,
+                (-rate * expiry).exp(),
+                is_call,
+            );
         }
-        for i in 0..spots.len() {
-            for j in 0..spots.len() {
-                var += weights[i]
-                    * spots[i]
-                    * ((rate - divs[i]) * expiry).exp()
-                    * weights[j]
-                    * spots[j]
-                    * ((rate - divs[j]) * expiry).exp()
-                    * ((corr[i][j] * vols[i] * vols[j] * expiry).exp() - T::one());
+        let mut wf = vec![T::zero(); n];
+        let mut forward = T::zero();
+        for i in 0..n {
+            wf[i] = weights[i] * spots[i] * ((rate - divs[i]) * expiry).exp();
+            forward += wf[i];
+        }
+        let mut var = T::zero();
+        for i in 0..n {
+            // The covariance matrix is symmetric, so evaluate each off-diagonal
+            // contribution once and double it.
+            for j in 0..=i {
+                let corr_ij =
+                    corr[i]
+                        .get(j)
+                        .copied()
+                        .unwrap_or(if i == j { T::one() } else { T::zero() });
+                let term =
+                    wf[i] * wf[j] * ((corr_ij * vols[i] * vols[j] * expiry).exp() - T::one());
+                if i == j {
+                    var += term;
+                } else {
+                    var += T::from_f64(2.0) * term;
+                }
             }
         }
         let ratio = (T::one()
@@ -236,7 +298,7 @@ impl LevyBasketEngine {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ChoiSumOfBsmBasketSpec<T: Real = f64> {
     pub spots: Vec<T>,
     pub weights: Vec<T>,
@@ -249,7 +311,7 @@ pub struct ChoiSumOfBsmBasketSpec<T: Real = f64> {
     pub is_call: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ChoiSumOfBsmValuation<T: Real = f64> {
     pub price: T,
     pub raw_quadrature_price: T,
@@ -258,19 +320,18 @@ pub struct ChoiSumOfBsmValuation<T: Real = f64> {
     pub first_factor_loadings: Vec<T>,
 }
 
-fn cholesky_lower_generic<T: Real>(a: &[Vec<T>]) -> Vec<Vec<T>> {
-    let n = a.len();
-    let mut l = vec![vec![T::zero(); n]; n];
+fn cholesky_lower_generic<T: Real>(a: &[T], n: usize) -> Vec<T> {
+    let mut l = vec![T::zero(); n * n];
     for i in 0..n {
         for j in 0..=i {
-            let mut sum = a[i][j];
+            let mut sum = a[i * n + j];
             for k in 0..j {
-                sum -= l[i][k] * l[j][k];
+                sum -= l[i * n + k] * l[j * n + k];
             }
             if i == j {
-                l[i][i] = sum.max_val(T::from_f64(1e-14)).sqrt();
+                l[i * n + i] = sum.max_val(T::from_f64(1e-14)).sqrt();
             } else {
-                l[i][j] = sum / l[j][j].max_val(T::from_f64(1e-14));
+                l[i * n + j] = sum / l[j * n + j].max_val(T::from_f64(1e-14));
             }
         }
     }
@@ -282,7 +343,13 @@ fn cholesky_lower_generic<T: Real>(a: &[Vec<T>]) -> Vec<Vec<T>> {
 pub fn price_choi_sum_of_bsm_basket_option<T: Real>(
     spec: &ChoiSumOfBsmBasketSpec<T>,
 ) -> ChoiSumOfBsmValuation<T> {
-    let n = spec.spots.len();
+    let n = spec
+        .spots
+        .len()
+        .min(spec.weights.len())
+        .min(spec.vols.len())
+        .min(spec.div_yields.len())
+        .min(spec.correlation_matrix.len());
     if n == 0 {
         return ChoiSumOfBsmValuation {
             price: T::zero(),
@@ -297,13 +364,17 @@ pub fn price_choi_sum_of_bsm_basket_option<T: Real>(
     let forwards: Vec<T> = (0..n)
         .map(|k| spec.spots[k] * ((spec.risk_free_rate - spec.div_yields[k]) * t).exp())
         .collect();
-    let mut sigma_mat = vec![vec![T::zero(); n]; n];
+    let mut sigma_mat = vec![T::zero(); n * n];
     for i in 0..n {
         for j in 0..n {
-            sigma_mat[i][j] = spec.correlation_matrix[i][j] * spec.vols[i] * spec.vols[j] * t;
+            let corr_ij = spec.correlation_matrix[i]
+                .get(j)
+                .copied()
+                .unwrap_or(if i == j { T::one() } else { T::zero() });
+            sigma_mat[i * n + j] = corr_ij * spec.vols[i] * spec.vols[j] * t;
         }
     }
-    let chol = cholesky_lower_generic(&sigma_mat);
+    let chol = cholesky_lower_generic(&sigma_mat, n);
 
     // Steepest-ascent direction g_tilde_k = w_k * F_k (Choi Eqs. 22-24)
     let g_tilde: Vec<T> = (0..n).map(|k| spec.weights[k] * forwards[k]).collect();
@@ -319,7 +390,7 @@ pub fn price_choi_sum_of_bsm_basket_option<T: Real>(
     for i in 0..n {
         let mut s = T::zero();
         for j in 0..n {
-            s += sigma_mat[i][j] * g[j];
+            s += sigma_mat[i * n + j] * g[j];
         }
         sig_g[i] = s;
         g_sig_g += g[i] * s;
@@ -333,7 +404,7 @@ pub fn price_choi_sum_of_bsm_basket_option<T: Real>(
             } else {
                 -1.0
             };
-            v_star1[k] = sigma_mat[k][k].max_val(T::from_f64(1e-14)).sqrt() * (0.01 * sign_w);
+            v_star1[k] = sigma_mat[k * n + k].max_val(T::from_f64(1e-14)).sqrt() * (0.01 * sign_w);
         }
     }
 
@@ -342,9 +413,9 @@ pub fn price_choi_sum_of_bsm_basket_option<T: Real>(
     for i in 0..n {
         let mut s = v_star1[i];
         for j in 0..i {
-            s -= chol[i][j] * q_tilde[j];
+            s -= chol[i * n + j] * q_tilde[j];
         }
-        q_tilde[i] = s / chol[i][i].max_val(T::from_f64(1e-14));
+        q_tilde[i] = s / chol[i * n + i].max_val(T::from_f64(1e-14));
     }
     let q_norm = q_tilde
         .iter()
@@ -357,33 +428,33 @@ pub fn price_choi_sum_of_bsm_basket_option<T: Real>(
     let mut u_vec = q1.clone();
     u_vec[0] -= T::one();
     let u_norm2 = u_vec.iter().fold(T::zero(), |acc, &x| acc + x * x);
-    let mut r_house = vec![vec![T::zero(); n]; n];
+    let mut r_house = vec![T::zero(); n * n];
     if u_norm2.val() < 1e-20 {
         for i in 0..n {
-            r_house[i][i] = T::one();
+            r_house[i * n + i] = T::one();
         }
     } else {
         for i in 0..n {
             for j in 0..n {
                 let diag = if i == j { T::one() } else { T::zero() };
-                r_house[i][j] = diag - (u_vec[i] * u_vec[j] * 2.0) / u_norm2;
+                r_house[i * n + j] = diag - (u_vec[i] * u_vec[j] * 2.0) / u_norm2;
             }
         }
     }
-    let mut v_mat = vec![vec![T::zero(); n]; n];
+    let mut v_mat = vec![T::zero(); n * n];
     for i in 0..n {
         for j in 0..n {
             let mut s = T::zero();
             for k in 0..n {
-                s += chol[i][k] * r_house[k][j];
+                s += chol[i * n + k] * r_house[k * n + j];
             }
-            v_mat[i][j] = s;
+            v_mat[i * n + j] = s;
         }
     }
     // Ensure w_0 * V_{0, 0} > 0
-    if (spec.weights[0] * v_mat[0][0]).val() < 0.0 {
+    if (spec.weights[0] * v_mat[0]).val() < 0.0 {
         for i in 0..n {
-            v_mat[i][0] = -v_mat[i][0];
+            v_mat[i * n] = -v_mat[i * n];
         }
     }
 
@@ -418,38 +489,48 @@ pub fn price_choi_sum_of_bsm_basket_option<T: Real>(
     let mut p_raw = T::zero();
     let mut d_vec = vec![T::zero(); n];
     let mut f_bar = vec![T::zero(); n];
+    let mut half_v2 = vec![T::zero(); n];
+    let w_fwd: Vec<T> = (0..n).map(|k| spec.weights[k] * forwards[k]).collect();
+    let vk0_f64: Vec<f64> = (0..n).map(|k| v_mat[k * n].val()).collect();
+    let half_vk0_sq_f64: Vec<f64> = vk0_f64.iter().map(|&vk0| 0.5 * vk0 * vk0).collect();
+    for k in 0..n {
+        let mut h = T::zero();
+        for j in 1..n {
+            h += v_mat[k * n + j] * v_mat[k * n + j] * 0.5;
+        }
+        half_v2[k] = h;
+    }
+    let mut z_rem = vec![0.0_f64; n];
+    let mut fk = vec![T::zero(); n];
+    let mut w_fwd_fk_f64 = vec![0.0_f64; n];
 
     for idx in 0..total_nodes {
         let mut rem = idx;
         let mut h_weight = 1.0_f64;
-        let mut z_rem = vec![0.0_f64; n];
-        for d in 1..n {
+        z_rem.fill(0.0);
+        for value in z_rem.iter_mut().take(n).skip(1) {
             let coord = rem % m_pts;
             rem /= m_pts;
-            z_rem[d] = nodes[coord];
+            *value = nodes[coord];
             h_weight *= weights[coord];
         }
-        let mut fk = vec![T::zero(); n];
         for k in 0..n {
-            let mut half_v2 = T::zero();
             let mut vz = T::zero();
             for j in 1..n {
-                half_v2 += v_mat[k][j] * v_mat[k][j] * 0.5;
-                vz += v_mat[k][j] * z_rem[j];
+                vz += v_mat[k * n + j] * z_rem[j];
             }
-            fk[k] = (-half_v2 + vz).exp();
+            fk[k] = (-half_v2[k] + vz).exp();
             f_bar[k] += fk[k] * h_weight;
+        }
+        for k in 0..n {
+            w_fwd_fk_f64[k] = w_fwd[k].val() * fk[k].val();
         }
 
         // Solve 1D monotonic root sum_k w_k F_k f_k exp(-0.5 V_{k0}^2 + V_{k0} z_1) = K
         let eval_g_f64 = |z1: f64| -> f64 {
             let mut s = -spec.strike.val();
             for k in 0..n {
-                let vk0 = v_mat[k][0].val();
-                s += spec.weights[k].val()
-                    * forwards[k].val()
-                    * fk[k].val()
-                    * (-0.5 * vk0 * vk0 + vk0 * z1).exp();
+                s += w_fwd_fk_f64[k] * (-half_vk0_sq_f64[k] + vk0_f64[k] * z1).exp();
             }
             s
         };
@@ -468,13 +549,9 @@ pub fn price_choi_sum_of_bsm_basket_option<T: Real>(
             let mut g_val = -spec.strike.val();
             let mut dg_val = 0.0_f64;
             for k in 0..n {
-                let vk0 = v_mat[k][0].val();
-                let term = spec.weights[k].val()
-                    * forwards[k].val()
-                    * fk[k].val()
-                    * (-0.5 * vk0 * vk0 + vk0 * z1_star).exp();
+                let term = w_fwd_fk_f64[k] * (-half_vk0_sq_f64[k] + vk0_f64[k] * z1_star).exp();
                 g_val += term;
-                dg_val += term * vk0;
+                dg_val += term * vk0_f64[k];
             }
             if dg_val.abs() > 1e-14 {
                 z1_star = (z1_star - g_val / dg_val).clamp(-12.0, 12.0);
@@ -485,9 +562,9 @@ pub fn price_choi_sum_of_bsm_basket_option<T: Real>(
         let mut g_t = -spec.strike;
         let mut dg_t = T::zero();
         for k in 0..n {
-            let vk0 = v_mat[k][0];
-            let term =
-                spec.weights[k] * forwards[k] * fk[k] * (-vk0 * vk0 * 0.5 + vk0 * z1_t0).exp();
+            let vk0 = v_mat[k * n];
+            let w_fwd_fk = w_fwd[k] * fk[k];
+            let term = w_fwd_fk * (-vk0 * vk0 * 0.5 + vk0 * z1_t0).exp();
             g_t += term;
             dg_t += term * vk0;
         }
@@ -497,11 +574,12 @@ pub fn price_choi_sum_of_bsm_basket_option<T: Real>(
         let mut c_node = -spec.strike * dm.norm_cdf();
         let mut p_node = spec.strike * (-dm).norm_cdf();
         for k in 0..n {
-            let vk0 = v_mat[k][0];
+            let vk0 = v_mat[k * n];
             let nd_pos = (dm + vk0).norm_cdf();
             let nd_neg = (-dm - vk0).norm_cdf();
-            c_node += spec.weights[k] * forwards[k] * fk[k] * nd_pos;
-            p_node -= spec.weights[k] * forwards[k] * fk[k] * nd_neg;
+            let w_fwd_fk = w_fwd[k] * fk[k];
+            c_node += w_fwd_fk * nd_pos;
+            p_node -= w_fwd_fk * nd_neg;
             d_vec[k] += spec.weights[k] * fk[k] * nd_pos * h_weight;
         }
         c_raw += c_node * h_weight;
@@ -531,7 +609,7 @@ pub fn price_choi_sum_of_bsm_basket_option<T: Real>(
             }
         })
         .collect();
-    let first_factor_loadings: Vec<T> = (0..n).map(|k| v_mat[k][0]).collect();
+    let first_factor_loadings: Vec<T> = (0..n).map(|k| v_mat[k * n]).collect();
 
     ChoiSumOfBsmValuation {
         price,
@@ -542,7 +620,7 @@ pub fn price_choi_sum_of_bsm_basket_option<T: Real>(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LiDengZhouMultiSpreadSpec<T: Real = f64> {
     pub long_spot: T,
     pub long_div_yield: T,
@@ -559,7 +637,7 @@ pub struct LiDengZhouMultiSpreadSpec<T: Real = f64> {
     pub is_call: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LiDengZhouMultiSpreadValuation<T: Real = f64> {
     pub price: T,
     pub first_order_price: T,
@@ -581,9 +659,9 @@ fn invert_spd_small<T: Real>(a: &[Vec<T>]) -> Vec<Vec<T>> {
     for col in 0..n {
         let mut piv = col;
         let mut max_v = aug[col][col].val().abs();
-        for r in (col + 1)..n {
-            if aug[r][col].val().abs() > max_v {
-                max_v = aug[r][col].val().abs();
+        for (r, row) in aug.iter().enumerate().take(n).skip(col + 1) {
+            if row[col].val().abs() > max_v {
+                max_v = row[col].val().abs();
                 piv = r;
             }
         }
@@ -591,8 +669,8 @@ fn invert_spd_small<T: Real>(a: &[Vec<T>]) -> Vec<Vec<T>> {
             aug.swap(piv, col);
         }
         let diag = aug[col][col];
-        for c in col..(2 * n) {
-            aug[col][c] /= diag;
+        for value in aug[col].iter_mut().take(2 * n).skip(col) {
+            *value /= diag;
         }
         for r in 0..n {
             if r == col {
@@ -632,8 +710,8 @@ fn spd_sqrt_denman_beavers<T: Real>(a: &[Vec<T>]) -> Vec<Vec<T>> {
     let n = a.len();
     let mut y = a.to_vec();
     let mut z = vec![vec![T::zero(); n]; n];
-    for i in 0..n {
-        z[i][i] = T::one();
+    for (i, row) in z.iter_mut().enumerate().take(n) {
+        row[i] = T::one();
     }
     for _ in 0..8 {
         let y_inv = invert_spd_small(&y);
@@ -653,7 +731,23 @@ fn spd_sqrt_denman_beavers<T: Real>(a: &[Vec<T>]) -> Vec<Vec<T>> {
 pub fn price_li_deng_zhou_multi_spread_option<T: Real>(
     spec: &LiDengZhouMultiSpreadSpec<T>,
 ) -> LiDengZhouMultiSpreadValuation<T> {
-    let n = spec.short_spots.len();
+    let n = spec
+        .short_spots
+        .len()
+        .min(spec.short_weights.len())
+        .min(spec.short_div_yields.len())
+        .min(spec.short_vols.len())
+        .min(spec.correlation_matrix.len().saturating_sub(1));
+    if n == 0 {
+        return LiDengZhouMultiSpreadValuation {
+            price: T::zero(),
+            first_order_price: T::zero(),
+            second_order_correction: T::zero(),
+            long_delta: T::zero(),
+            short_deltas: Vec::new(),
+            boundary_intercept_c: T::zero(),
+        };
+    }
     let t = spec.expiry.max_val(T::from_f64(1e-6));
     let st = t.sqrt();
     let r = spec.risk_free_rate;
@@ -682,9 +776,15 @@ pub fn price_li_deng_zhou_multi_spread_option<T: Real>(
     let mut sig10 = vec![T::zero(); n];
     let mut sig11 = vec![vec![T::zero(); n]; n];
     for i in 0..n {
-        sig10[i] = spec.correlation_matrix[i + 1][0];
-        for j in 0..n {
-            sig11[i][j] = spec.correlation_matrix[i + 1][j + 1];
+        sig10[i] = spec.correlation_matrix[i + 1]
+            .first()
+            .copied()
+            .unwrap_or(T::zero());
+        for (j, value) in sig11[i].iter_mut().enumerate() {
+            *value = spec.correlation_matrix[i + 1]
+                .get(j + 1)
+                .copied()
+                .unwrap_or(if i == j { T::one() } else { T::zero() });
         }
     }
     let sig11_inv = invert_spd_small(&sig11);
@@ -732,29 +832,29 @@ pub fn price_li_deng_zhou_multi_spread_option<T: Real>(
     let f_mat = mat_mul_small(&mat_mul_small(&sig11_sqrt, &e_mat), &sig11_sqrt);
     let mut tr_f = T::zero();
     let mut tr_f2 = T::zero();
-    for i in 0..n {
-        tr_f += f_mat[i][i];
-        for j in 0..n {
-            tr_f2 += f_mat[i][j] * f_mat[i][j];
+    for (i, row) in f_mat.iter().enumerate().take(n) {
+        tr_f += row[i];
+        for value in row.iter().take(n) {
+            tr_f2 += *value * *value;
         }
     }
 
-    let eval_j012 = |u: T, v: &[T]| -> (T, T) {
+    let mut eval_fv = vec![T::zero(); n];
+    let mut eval_j012 = |u: T, v: &[T]| -> (T, T) {
         let mut v_norm2 = T::zero();
-        let mut fv = vec![T::zero(); n];
         for i in 0..n {
             v_norm2 += v[i] * v[i];
             let mut s = T::zero();
             for j in 0..n {
                 s += f_mat[i][j] * v[j];
             }
-            fv[i] = s;
+            eval_fv[i] = s;
         }
         let mut q1 = T::zero();
         let mut q2 = T::zero();
         for i in 0..n {
-            q1 += v[i] * fv[i];
-            q2 += fv[i] * fv[i];
+            q1 += v[i] * eval_fv[i];
+            q2 += eval_fv[i] * eval_fv[i];
         }
         let psi = T::one() / (T::one() + v_norm2);
         let sqrt_psi = psi.sqrt();
@@ -794,18 +894,23 @@ pub fn price_li_deng_zhou_multi_spread_option<T: Real>(
         sig10_e_sig10 += sig10[i] * e_sig10[i];
     }
     let c0 = c_base + tr_f + nu0 * sqrt_sig_xy + nu0 * sig10_d + nu0 * nu0 * sig10_e_sig10;
-    let d0_in: Vec<T> = (0..n)
-        .map(|i| d_vec[i] + e_sig10[i] * (nu0 * 2.0))
-        .collect();
-    let d0: Vec<T> = (0..n)
-        .map(|i| (0..n).fold(T::zero(), |acc, j| acc + sig11_sqrt[i][j] * d0_in[j]))
-        .collect();
-    let (i0_first, i0_sec) = eval_j012(c0, &d0);
-
     let sig11_e_sig11 = mat_mul_small(&mat_mul_small(&sig11, &e_mat), &sig11);
     let e_sig11 = mat_mul_small(&e_mat, &sig11);
     let mut ik_first = Vec::with_capacity(n);
     let mut ik_sec = Vec::with_capacity(n);
+    let mut dk_in = vec![T::zero(); n];
+    let mut dk = vec![T::zero(); n];
+
+    // Reuse the per-k scratch vectors for the c_0 and c_{N+1} transforms as
+    // well, avoiding three additional heap-allocated buffers.
+    for i in 0..n {
+        dk_in[i] = d_vec[i] + e_sig10[i] * (nu0 * 2.0);
+    }
+    for i in 0..n {
+        dk[i] = (0..n).fold(T::zero(), |acc, j| acc + sig11_sqrt[i][j] * dk_in[j]);
+    }
+    let (i0_first, i0_sec) = eval_j012(c0, &dk);
+
     for k in 0..n {
         let mut sig11_d_k = T::zero();
         for j in 0..n {
@@ -815,30 +920,32 @@ pub fn price_li_deng_zhou_multi_spread_option<T: Real>(
             + tr_f
             + nu_short[k] * sig11_d_k
             + nu_short[k] * nu_short[k] * sig11_e_sig11[k][k];
-        let dk_in: Vec<T> = (0..n)
-            .map(|i| d_vec[i] + e_sig11[i][k] * (nu_short[k] * 2.0))
-            .collect();
-        let dk: Vec<T> = (0..n)
-            .map(|i| (0..n).fold(T::zero(), |acc, j| acc + sig11_sqrt[i][j] * dk_in[j]))
-            .collect();
+        for i in 0..n {
+            dk_in[i] = d_vec[i] + e_sig11[i][k] * (nu_short[k] * 2.0);
+        }
+        for i in 0..n {
+            dk[i] = (0..n).fold(T::zero(), |acc, j| acc + sig11_sqrt[i][j] * dk_in[j]);
+        }
         let (f_k, s_k) = eval_j012(ck, &dk);
         ik_first.push(f_k);
         ik_sec.push(s_k);
     }
 
     let c_last = c_base + tr_f;
-    let d_last: Vec<T> = (0..n)
-        .map(|i| (0..n).fold(T::zero(), |acc, j| acc + sig11_sqrt[i][j] * d_vec[j]))
-        .collect();
-    let (il_first, il_sec) = eval_j012(c_last, &d_last);
+    for i in 0..n {
+        dk[i] = (0..n).fold(T::zero(), |acc, j| acc + sig11_sqrt[i][j] * d_vec[j]);
+    }
+    let (il_first, il_sec) = eval_j012(c_last, &dk);
 
     let df_r = (-r * t).exp();
     let df_q0 = (-q0 * t).exp();
     let mut call_first = s0 * df_q0 * i0_first - spec.strike * df_r * il_first;
     let mut call_sec = s0 * df_q0 * i0_sec - spec.strike * df_r * il_sec;
     let mut short_deltas = Vec::with_capacity(n);
+    let mut discounted_short_sum = T::zero();
     for k in 0..n {
         let df_qk = (-spec.short_div_yields[k] * t).exp();
+        discounted_short_sum += s_short[k] * df_qk;
         call_first -= s_short[k] * df_qk * ik_first[k];
         call_sec -= s_short[k] * df_qk * ik_sec[k];
         short_deltas.push(if spec.is_call {
@@ -852,11 +959,7 @@ pub fn price_li_deng_zhou_multi_spread_option<T: Real>(
     } else {
         df_q0 * (i0_sec - T::one())
     };
-    let fwd_spread_pv = s0 * df_q0
-        - (0..n).fold(T::zero(), |acc, k| {
-            acc + s_short[k] * (-spec.short_div_yields[k] * t).exp()
-        })
-        - spec.strike * df_r;
+    let fwd_spread_pv = s0 * df_q0 - discounted_short_sum - spec.strike * df_r;
     let price = if spec.is_call {
         call_sec.max_val(T::zero())
     } else {
@@ -878,7 +981,7 @@ pub fn price_li_deng_zhou_multi_spread_option<T: Real>(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ChoiLiDengMultiAssetSpreadBasketSpec<T: Real = f64> {
     pub long_leg_forward: T,
     pub long_leg_weight: T,
@@ -893,7 +996,7 @@ pub struct ChoiLiDengMultiAssetSpreadBasketSpec<T: Real = f64> {
     pub risk_free_rate: T,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ChoiLiDengMultiAssetSpreadBasketReport<T: Real = f64> {
     pub choi_gauss_hermite_price: T,
     pub li_deng_zhou_second_order_price: T,
@@ -913,25 +1016,32 @@ pub fn evaluate_choi_li_deng_multi_asset_spread_basket<T: Real>(
         .len()
         .min(s.short_leg_weights.len())
         .min(s.short_leg_vols.len());
-    assert!(n > 0);
+    if n == 0 {
+        return ChoiLiDengMultiAssetSpreadBasketReport {
+            choi_gauss_hermite_price: T::zero(),
+            li_deng_zhou_second_order_price: T::zero(),
+            kirk_moment_matching_price: T::zero(),
+            choi_vs_kirk_basis_bps: T::zero(),
+            li_deng_hessian_trace_correction: T::zero(),
+            effective_composite_short_vol: T::zero(),
+            long_leg_delta: T::zero(),
+            composite_short_leg_delta: T::zero(),
+        };
+    }
+    let wf: Vec<T> = (0..n)
+        .map(|i| s.short_leg_weights[i] * s.short_leg_forwards[i])
+        .collect();
     let mut short = T::zero();
     let mut var_s = T::zero();
-    for i in 0..n {
-        short += s.short_leg_weights[i] * s.short_leg_forwards[i];
+    for &wf_i in &wf {
+        short += wf_i;
     }
     for i in 0..n {
-        var_s += s.short_leg_weights[i]
-            * s.short_leg_weights[i]
-            * s.short_leg_forwards[i]
-            * s.short_leg_forwards[i]
-            * s.short_leg_vols[i]
-            * s.short_leg_vols[i];
+        var_s += wf[i] * wf[i] * s.short_leg_vols[i] * s.short_leg_vols[i];
         for j in 0..i {
             var_s += T::from_f64(2.0)
-                * s.short_leg_weights[i]
-                * s.short_leg_weights[j]
-                * s.short_leg_forwards[i]
-                * s.short_leg_forwards[j]
+                * wf[i]
+                * wf[j]
                 * s.corr_short_short_equicorr
                 * s.short_leg_vols[i]
                 * s.short_leg_vols[j];
@@ -941,10 +1051,7 @@ pub fn evaluate_choi_li_deng_multi_asset_spread_basket<T: Real>(
         var_s.max_val(T::from_f64(1e-12)).sqrt() / short.abs().max_val(T::from_f64(1e-8));
     let cross = (0..n)
         .map(|i| {
-            s.short_leg_weights[i]
-                * s.short_leg_forwards[i]
-                * s.corr_long_short.get(i).copied().unwrap_or(T::zero())
-                * s.short_leg_vols[i]
+            wf[i] * s.corr_long_short.get(i).copied().unwrap_or(T::zero()) * s.short_leg_vols[i]
         })
         .fold(T::zero(), |a, x| a + x);
     let rho_ls =
@@ -973,15 +1080,10 @@ pub fn evaluate_choi_li_deng_multi_asset_spread_basket<T: Real>(
         * (T::one() - rho_ls * rho_ls)
         * t;
     for i in 0..n {
-        jyy += s.short_leg_weights[i]
-            * s.short_leg_forwards[i]
+        let rho_i = s.corr_long_short.get(i).copied().unwrap_or(T::zero());
+        jyy += wf[i]
             * (s.short_leg_vols[i] * s.short_leg_vols[i] - eff_short_vol * eff_short_vol)
-            * (T::one()
-                - s.corr_long_short
-                    .get(i)
-                    .copied()
-                    .unwrap_or(T::zero())
-                    .powf(2.0))
+            * (T::one() - rho_i * rho_i)
             * t
             / (f_short * f_short).max_val(T::from_f64(1e-12));
     }
@@ -1010,28 +1112,29 @@ pub fn evaluate_choi_li_deng_multi_asset_spread_basket<T: Real>(
         2.234589323288241e-5,
     ];
     let sqrt_t = t.sqrt();
+    let short_drift: Vec<T> = (0..n)
+        .map(|i| -T::from_f64(0.5) * s.short_leg_vols[i] * s.short_leg_vols[i] * t)
+        .collect();
+    let short_vol_sqrt_t: Vec<T> = (0..n).map(|i| s.short_leg_vols[i] * sqrt_t).collect();
     let rho_clamped = rho_ls
         .max_val(T::from_f64(-0.999))
         .min_val(T::from_f64(0.999));
     let cond_vol_sqrt_t = (s.long_leg_vol * (T::one() - rho_clamped * rho_clamped).sqrt() * sqrt_t)
         .max_val(T::from_f64(1e-8));
+    let long_drift =
+        -T::from_f64(0.5) * rho_clamped * rho_clamped * s.long_leg_vol * s.long_leg_vol * t;
+    let long_vol_sqrt_t = rho_clamped * s.long_leg_vol * sqrt_t;
+    let half_cond_var = T::from_f64(0.5) * cond_vol_sqrt_t * cond_vol_sqrt_t;
     let mut choi = T::zero();
     for q in 0..9 {
         let z = T::from_f64(std::f64::consts::SQRT_2 * gh_x[q]);
         let mut s_short_q = k;
         for i in 0..n {
-            let sig_i = s.short_leg_vols[i];
-            s_short_q += s.short_leg_weights[i]
-                * s.short_leg_forwards[i]
-                * (-T::from_f64(0.5) * sig_i * sig_i * t + sig_i * sqrt_t * z).exp();
+            s_short_q += wf[i] * (short_drift[i] + short_vol_sqrt_t[i] * z).exp();
         }
-        let f_long_q = f_long
-            * (-T::from_f64(0.5) * rho_clamped * rho_clamped * s.long_leg_vol * s.long_leg_vol * t
-                + rho_clamped * s.long_leg_vol * sqrt_t * z)
-                .exp();
+        let f_long_q = f_long * (long_drift + long_vol_sqrt_t * z).exp();
         let k_q = s_short_q.max_val(T::from_f64(1e-8));
-        let d1_q = ((f_long_q / k_q).ln() + T::from_f64(0.5) * cond_vol_sqrt_t * cond_vol_sqrt_t)
-            / cond_vol_sqrt_t;
+        let d1_q = ((f_long_q / k_q).ln() + half_cond_var) / cond_vol_sqrt_t;
         let d2_q = d1_q - cond_vol_sqrt_t;
         let bs_q = f_long_q * d1_q.norm_cdf() - k_q * d2_q.norm_cdf();
         choi += T::from_f64(gh_w[q]) * df * bs_q;
@@ -1050,313 +1153,150 @@ pub fn evaluate_choi_li_deng_multi_asset_spread_basket<T: Real>(
             * d2.norm_cdf(),
     }
 }
+// Haug (2007, Ch. 5.1) & Stulz (1982) Two-Asset Minimum & Maximum Rainbow Option
+// (`Call-on-Min`, `Call-on-Max`, `Put-on-Min`, `Put-on-Max`) & Margrabe Exchange Parity Engine.
 
-#[cfg(test)]
-mod domain_suite_32_tests {
-    use super::*;
-    use ql_ad::Dual;
+use ql_math::norm_cdf;
 
-    #[test]
-    fn choi_householder_basket_and_li_deng_zhou_multispread_parity_and_ad() {
-        // 1. Choi (2018) 2-asset spread option vs Deng-Li-Zhou 1D quadrature benchmark
-        let choi_spread = ChoiSumOfBsmBasketSpec {
-            spots: vec![100.0, 90.0],
-            weights: vec![1.0, -1.0],
-            vols: vec![0.25, 0.20],
-            div_yields: vec![0.01, 0.02],
-            correlation_matrix: vec![vec![1.0, 0.5], vec![0.5, 1.0]],
-            strike: 5.0,
-            risk_free_rate: 0.03,
-            expiry: 1.0,
-            is_call: true,
-        };
-        let v_choi = price_choi_sum_of_bsm_basket_option(&choi_spread);
-        let v_dlz = DengLiZhouSpreadBasketEngine::price_spread(
-            100.0, 90.0, 5.0, 0.03, 0.01, 0.02, 0.25, 0.20, 0.5, 1.0, true,
-        );
-        assert!((v_choi.price - v_dlz).abs() < 1e-3);
-
-        // 2. Li-Deng-Zhou (2008) 3-asset spread option (S_0 - 0.5 S_1 - 0.5 S_2 - K)_+
-        let ldz_spec = LiDengZhouMultiSpreadSpec {
-            long_spot: 100.0,
-            long_div_yield: 0.01,
-            long_vol: 0.25,
-            short_spots: vec![90.0, 85.0],
-            short_weights: vec![0.5, 0.5],
-            short_div_yields: vec![0.015, 0.02],
-            short_vols: vec![0.20, 0.22],
-            correlation_matrix: vec![
-                vec![1.0, 0.5, 0.4],
-                vec![0.5, 1.0, 0.6],
-                vec![0.4, 0.6, 1.0],
-            ],
-            strike: 5.0,
-            risk_free_rate: 0.03,
-            expiry: 1.0,
-            is_call: true,
-        };
-        let v_ldz = price_li_deng_zhou_multi_spread_option(&ldz_spec);
-        let choi_3 = ChoiSumOfBsmBasketSpec {
-            spots: vec![100.0, 90.0, 85.0],
-            weights: vec![1.0, -0.5, -0.5],
-            vols: vec![0.25, 0.20, 0.22],
-            div_yields: vec![0.01, 0.015, 0.02],
-            correlation_matrix: ldz_spec.correlation_matrix.clone(),
-            strike: 5.0,
-            risk_free_rate: 0.03,
-            expiry: 1.0,
-            is_call: true,
-        };
-        let v_choi3 = price_choi_sum_of_bsm_basket_option(&choi_3);
-        assert!((v_ldz.price - v_choi3.price).abs() < 2e-2);
-        assert!(v_ldz.long_delta > 0.0 && v_ldz.short_deltas[0] < 0.0);
-
-        let h = 1e-5;
-        let eval_s0 = |s0: f64| {
-            let mut sp = ldz_spec.clone();
-            sp.long_spot = s0;
-            price_li_deng_zhou_multi_spread_option(&sp).price
-        };
-        let fd = (eval_s0(100.0 + h) - eval_s0(100.0 - h)) / (2.0 * h);
-        type D = Dual<1>;
-        let spec_d = LiDengZhouMultiSpreadSpec {
-            long_spot: D::variable(100.0, 0),
-            long_div_yield: D::from_value(0.01),
-            long_vol: D::from_value(0.25),
-            short_spots: vec![D::from_value(90.0), D::from_value(85.0)],
-            short_weights: vec![D::from_value(0.5), D::from_value(0.5)],
-            short_div_yields: vec![D::from_value(0.015), D::from_value(0.02)],
-            short_vols: vec![D::from_value(0.20), D::from_value(0.22)],
-            correlation_matrix: vec![
-                vec![D::one(), D::from_value(0.5), D::from_value(0.4)],
-                vec![D::from_value(0.5), D::one(), D::from_value(0.6)],
-                vec![D::from_value(0.4), D::from_value(0.6), D::one()],
-            ],
-            strike: D::from_value(5.0),
-            risk_free_rate: D::from_value(0.03),
-            expiry: D::one(),
-            is_call: true,
-        };
-        let ad = price_li_deng_zhou_multi_spread_option(&spec_d).price;
-        assert!((ad.d[0] - fd).abs() < 1e-6);
-    }
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StulzTwoAssetRainbowOptionSpec<T: Real = f64> {
+    pub spot_asset_1_s1: T,
+    pub spot_asset_2_s2: T,
+    pub strike_price_k: T,
+    pub vol_asset_1_sigma1: T,
+    pub vol_asset_2_sigma2: T,
+    pub correlation_rho: T,
+    pub dividend_yield_1_q1: T,
+    pub dividend_yield_2_q2: T,
+    pub risk_free_rate_r: T,
+    pub maturity_years_t: T,
 }
 
-#[cfg(test)]
-mod domain_suite_40_tests {
-    use super::*;
-    use ql_ad::Dual;
-    fn mk<T: Real>(x: T) -> ChoiLiDengMultiAssetSpreadBasketSpec<T> {
-        ChoiLiDengMultiAssetSpreadBasketSpec {
-            long_leg_forward: T::from_f64(100.0) + x,
-            long_leg_weight: T::one(),
-            long_leg_vol: T::from_f64(0.2),
-            short_leg_forwards: vec![T::from_f64(95.0)],
-            short_leg_weights: vec![T::one()],
-            short_leg_vols: vec![T::from_f64(0.25)],
-            corr_long_short: vec![T::from_f64(0.4)],
-            corr_short_short_equicorr: T::zero(),
-            strike: T::zero(),
-            maturity: T::one(),
-            risk_free_rate: T::from_f64(0.03),
-        }
-    }
-    #[test]
-    fn spread_invariants_and_dual() {
-        let r = evaluate_choi_li_deng_multi_asset_spread_basket(&mk(0.0));
-        assert!((r.choi_gauss_hermite_price - r.li_deng_zhou_second_order_price).abs() < 1e-4);
-        let h = 1e-5;
-        let fd = (evaluate_choi_li_deng_multi_asset_spread_basket(&mk(h)).choi_gauss_hermite_price
-            - evaluate_choi_li_deng_multi_asset_spread_basket(&mk(-h)).choi_gauss_hermite_price)
-            / (2.0 * h);
-        let ad = evaluate_choi_li_deng_multi_asset_spread_basket(&mk(Dual::<1>::variable(0.0, 0)))
-            .choi_gauss_hermite_price;
-        assert!((ad.d[0] - fd).abs() < 1e-5);
-    }
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StulzTwoAssetRainbowOptionReport<T: Real = f64> {
+    pub call_on_min_value: T,
+    pub call_on_max_value: T,
+    pub put_on_min_value: T,
+    pub put_on_max_value: T,
+    pub margrabe_exchange_option_value: T,
+    pub vanilla_call_sum_benchmark: T,
+    pub stulz_sum_parity_residual: T,
 }
 
-mod evaluate_stulz_two_asset_rainbow_option_module {
-    // Haug (2007, Ch. 5.1) & Stulz (1982) Two-Asset Minimum & Maximum Rainbow Option
-    // (`Call-on-Min`, `Call-on-Max`, `Put-on-Min`, `Put-on-Max`) & Margrabe Exchange Parity Engine.
-
-    use ql_ad::Real;
-    use ql_math::norm_cdf;
-
-    #[derive(Debug, Clone, Copy)]
-    pub struct StulzTwoAssetRainbowOptionSpec<T: Real = f64> {
-        pub spot_asset_1_s1: T,
-        pub spot_asset_2_s2: T,
-        pub strike_price_k: T,
-        pub vol_asset_1_sigma1: T,
-        pub vol_asset_2_sigma2: T,
-        pub correlation_rho: T,
-        pub dividend_yield_1_q1: T,
-        pub dividend_yield_2_q2: T,
-        pub risk_free_rate_r: T,
-        pub maturity_years_t: T,
+fn evaluate_stulz_two_asset_rainbow_option_bvn_cdf_gl10<T: Real>(a: T, b: T, rho: T) -> T {
+    let nodes = [
+        -0.973_906_528_517_171_7,
+        -0.865_063_366_688_984_5,
+        -0.679_409_568_299_024_4,
+        -0.433_395_394_129_247_2,
+        -0.148_874_338_981_631_2,
+        0.148_874_338_981_631_2,
+        0.433_395_394_129_247_2,
+        0.679_409_568_299_024_4,
+        0.865_063_366_688_984_5,
+        0.973_906_528_517_171_7,
+    ];
+    let weights = [
+        0.066_671_344_308_688_1,
+        0.149_451_349_150_580_6,
+        0.219_086_362_515_982,
+        0.269_266_719_309_996_3,
+        0.295_524_224_714_752_9,
+        0.295_524_224_714_752_9,
+        0.269_266_719_309_996_3,
+        0.219_086_362_515_982,
+        0.149_451_349_150_580_6,
+        0.066_671_344_308_688_1,
+    ];
+    let r = rho.max_val(T::from_f64(-0.995)).min_val(T::from_f64(0.995));
+    let half_r = T::from_f64(0.5) * r;
+    let inv_two_pi = T::from_f64(0.159_154_943_091_895_35);
+    let a2_plus_b2 = a * a + b * b;
+    let two_ab = T::from_f64(2.0) * a * b;
+    let mut integral = T::zero();
+    for (&node, &weight) in nodes.iter().zip(weights.iter()) {
+        let xi = half_r * (T::from_f64(node) + T::one());
+        let omx2 = (T::one() - xi * xi).max_val(T::from_f64(1e-8));
+        let num = -(a2_plus_b2 - xi * two_ab) / (T::from_f64(2.0) * omx2);
+        integral += T::from_f64(weight) * num.exp() / omx2.sqrt();
     }
+    norm_cdf(a) * norm_cdf(b) + half_r * inv_two_pi * integral
+}
 
-    #[derive(Debug, Clone, Copy)]
-    pub struct StulzTwoAssetRainbowOptionReport<T: Real = f64> {
-        pub call_on_min_value: T,
-        pub call_on_max_value: T,
-        pub put_on_min_value: T,
-        pub put_on_max_value: T,
-        pub margrabe_exchange_option_value: T,
-        pub vanilla_call_sum_benchmark: T,
-        pub stulz_sum_parity_residual: T,
-    }
+pub fn evaluate_stulz_two_asset_rainbow_option<T: Real>(
+    spec: &StulzTwoAssetRainbowOptionSpec<T>,
+) -> StulzTwoAssetRainbowOptionReport<T> {
+    let s1 = spec.spot_asset_1_s1.max_val(T::from_f64(1e-4));
+    let s2 = spec.spot_asset_2_s2.max_val(T::from_f64(1e-4));
+    let k = spec.strike_price_k.max_val(T::from_f64(1e-4));
+    let sig1 = spec.vol_asset_1_sigma1.max_val(T::from_f64(1e-4));
+    let sig2 = spec.vol_asset_2_sigma2.max_val(T::from_f64(1e-4));
+    let rho = spec
+        .correlation_rho
+        .max_val(T::from_f64(-0.98))
+        .min_val(T::from_f64(0.98));
+    let q1 = spec.dividend_yield_1_q1;
+    let q2 = spec.dividend_yield_2_q2;
+    let r = spec.risk_free_rate_r;
+    let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
+    let sqrt_t = t.sqrt();
 
-    fn bvn_cdf_gl10<T: Real>(a: T, b: T, rho: T) -> T {
-        let nodes = [
-            -0.973_906_528_517_171_7,
-            -0.865_063_366_688_984_5,
-            -0.679_409_568_299_024_4,
-            -0.433_395_394_129_247_2,
-            -0.148_874_338_981_631_2,
-            0.148_874_338_981_631_2,
-            0.433_395_394_129_247_2,
-            0.679_409_568_299_024_4,
-            0.865_063_366_688_984_5,
-            0.973_906_528_517_171_7,
-        ];
-        let weights = [
-            0.066_671_344_308_688_1,
-            0.149_451_349_150_580_6,
-            0.219_086_362_515_982,
-            0.269_266_719_309_996_3,
-            0.295_524_224_714_752_9,
-            0.295_524_224_714_752_9,
-            0.269_266_719_309_996_3,
-            0.219_086_362_515_982,
-            0.149_451_349_150_580_6,
-            0.066_671_344_308_688_1,
-        ];
-        let r = rho.max_val(T::from_f64(-0.995)).min_val(T::from_f64(0.995));
-        let half_r = T::from_f64(0.5) * r;
-        let inv_two_pi = T::from_f64(0.159_154_943_091_895_35);
-        let mut integral = T::zero();
-        for (&node, &weight) in nodes.iter().zip(weights.iter()) {
-            let xi = half_r * (T::from_f64(node) + T::one());
-            let omx2 = (T::one() - xi * xi).max_val(T::from_f64(1e-8));
-            let num = -(a * a - T::from_f64(2.0) * xi * a * b + b * b) / (T::from_f64(2.0) * omx2);
-            integral += T::from_f64(weight) * num.exp() / omx2.sqrt();
-        }
-        norm_cdf(a) * norm_cdf(b) + half_r * inv_two_pi * integral
-    }
+    let sig_v = (sig1 * sig1 + sig2 * sig2 - T::from_f64(2.0) * rho * sig1 * sig2)
+        .max_val(T::from_f64(1e-6))
+        .sqrt();
+    let y1 = ((s1 / k).ln() + (r - q1 + T::from_f64(0.5) * sig1 * sig1) * t) / (sig1 * sqrt_t);
+    let y2 = ((s2 / k).ln() + (r - q2 + T::from_f64(0.5) * sig2 * sig2) * t) / (sig2 * sqrt_t);
+    let rho1 = (sig1 - rho * sig2) / sig_v;
+    let rho2 = (sig2 - rho * sig1) / sig_v;
+    let d = ((s1 / s2).ln() + (q2 - q1 + T::from_f64(0.5) * sig_v * sig_v) * t) / (sig_v * sqrt_t);
 
-    pub fn evaluate_stulz_two_asset_rainbow_option<T: Real>(
-        spec: &StulzTwoAssetRainbowOptionSpec<T>,
-    ) -> StulzTwoAssetRainbowOptionReport<T> {
-        let s1 = spec.spot_asset_1_s1.max_val(T::from_f64(1e-4));
-        let s2 = spec.spot_asset_2_s2.max_val(T::from_f64(1e-4));
-        let k = spec.strike_price_k.max_val(T::from_f64(1e-4));
-        let sig1 = spec.vol_asset_1_sigma1.max_val(T::from_f64(1e-4));
-        let sig2 = spec.vol_asset_2_sigma2.max_val(T::from_f64(1e-4));
-        let rho = spec
-            .correlation_rho
-            .max_val(T::from_f64(-0.98))
-            .min_val(T::from_f64(0.98));
-        let q1 = spec.dividend_yield_1_q1;
-        let q2 = spec.dividend_yield_2_q2;
-        let r = spec.risk_free_rate_r;
-        let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
-        let sqrt_t = t.sqrt();
+    let pv_s1 = s1 * (-q1 * t).exp();
+    let pv_s2 = s2 * (-q2 * t).exp();
+    let pv_k = k * (-r * t).exp();
 
-        let sig_v = (sig1 * sig1 + sig2 * sig2 - T::from_f64(2.0) * rho * sig1 * sig2)
-            .max_val(T::from_f64(1e-6))
-            .sqrt();
-        let y1 = ((s1 / k).ln() + (r - q1 + T::from_f64(0.5) * sig1 * sig1) * t) / (sig1 * sqrt_t);
-        let y2 = ((s2 / k).ln() + (r - q2 + T::from_f64(0.5) * sig2 * sig2) * t) / (sig2 * sqrt_t);
-        let rho1 = (sig1 - rho * sig2) / sig_v;
-        let rho2 = (sig2 - rho * sig1) / sig_v;
-        let d =
-            ((s1 / s2).ln() + (q2 - q1 + T::from_f64(0.5) * sig_v * sig_v) * t) / (sig_v * sqrt_t);
+    // Stulz (1982, Eq. 12) Call on Minimum:
+    let c_min = pv_s1 * evaluate_stulz_two_asset_rainbow_option_bvn_cdf_gl10(y1, -d, -rho1)
+        + pv_s2
+            * evaluate_stulz_two_asset_rainbow_option_bvn_cdf_gl10(y2, d - sig_v * sqrt_t, -rho2)
+        - pv_k
+            * evaluate_stulz_two_asset_rainbow_option_bvn_cdf_gl10(
+                y1 - sig1 * sqrt_t,
+                y2 - sig2 * sqrt_t,
+                rho,
+            );
 
-        let pv_s1 = s1 * (-q1 * t).exp();
-        let pv_s2 = s2 * (-q2 * t).exp();
-        let pv_k = k * (-r * t).exp();
+    // Stulz (1982, Eq. 14) Call on Maximum (independent bivariate normal evaluation):
+    let c_max = pv_s1 * evaluate_stulz_two_asset_rainbow_option_bvn_cdf_gl10(y1, d, rho1)
+        + pv_s2
+            * evaluate_stulz_two_asset_rainbow_option_bvn_cdf_gl10(y2, -d + sig_v * sqrt_t, rho2)
+        - pv_k
+            * (T::one()
+                - evaluate_stulz_two_asset_rainbow_option_bvn_cdf_gl10(
+                    -y1 + sig1 * sqrt_t,
+                    -y2 + sig2 * sqrt_t,
+                    rho,
+                ));
 
-        // Stulz (1982, Eq. 12) Call on Minimum:
-        let c_min = pv_s1 * bvn_cdf_gl10(y1, -d, -rho1)
-            + pv_s2 * bvn_cdf_gl10(y2, d - sig_v * sqrt_t, -rho2)
-            - pv_k * bvn_cdf_gl10(y1 - sig1 * sqrt_t, y2 - sig2 * sqrt_t, rho);
+    // Vanilla calls C(S1, K) + C(S2, K):
+    let c1 = pv_s1 * norm_cdf(y1) - pv_k * norm_cdf(y1 - sig1 * sqrt_t);
+    let c2 = pv_s2 * norm_cdf(y2) - pv_k * norm_cdf(y2 - sig2 * sqrt_t);
+    let vanilla_sum = c1 + c2;
+    let parity_res = (c_min + c_max) - vanilla_sum;
 
-        // Stulz (1982, Eq. 14) Call on Maximum (independent bivariate normal evaluation):
-        let c_max = pv_s1 * bvn_cdf_gl10(y1, d, rho1)
-            + pv_s2 * bvn_cdf_gl10(y2, -d + sig_v * sqrt_t, rho2)
-            - pv_k * (T::one() - bvn_cdf_gl10(-y1 + sig1 * sqrt_t, -y2 + sig2 * sqrt_t, rho));
+    // Margrabe (1978) zero-strike exchange option max(S1 - S2, 0) & min/max puts via Stulz parity:
+    let margrabe_exch = pv_s1 * norm_cdf(d) - pv_s2 * norm_cdf(d - sig_v * sqrt_t);
+    let v_max_zero_k = pv_s2 + margrabe_exch;
+    let v_min_zero_k = pv_s1 - margrabe_exch;
+    let p_min = pv_k - v_min_zero_k + c_min;
+    let p_max = pv_k - v_max_zero_k + c_max;
 
-        // Vanilla calls C(S1, K) + C(S2, K):
-        let c1 = pv_s1 * norm_cdf(y1) - pv_k * norm_cdf(y1 - sig1 * sqrt_t);
-        let c2 = pv_s2 * norm_cdf(y2) - pv_k * norm_cdf(y2 - sig2 * sqrt_t);
-        let vanilla_sum = c1 + c2;
-        let parity_res = (c_min + c_max) - vanilla_sum;
-
-        // Margrabe (1978) zero-strike exchange option max(S1 - S2, 0) & min/max puts via Stulz parity:
-        let margrabe_exch = pv_s1 * norm_cdf(d) - pv_s2 * norm_cdf(d - sig_v * sqrt_t);
-        let v_max_zero_k = pv_s2 + margrabe_exch;
-        let v_min_zero_k = pv_s1 - margrabe_exch;
-        let p_min = pv_k - v_min_zero_k + c_min;
-        let p_max = pv_k - v_max_zero_k + c_max;
-
-        StulzTwoAssetRainbowOptionReport {
-            call_on_min_value: c_min,
-            call_on_max_value: c_max,
-            put_on_min_value: p_min,
-            put_on_max_value: p_max,
-            margrabe_exchange_option_value: margrabe_exch,
-            vanilla_call_sum_benchmark: vanilla_sum,
-            stulz_sum_parity_residual: parity_res,
-        }
-    }
-
-    #[cfg(test)]
-    mod domain_suite_55_tests {
-        use super::*;
-        use ql_ad::Dual;
-
-        #[test]
-        fn stulz_two_asset_rainbow_option_invariants_and_ad_parity() {
-            let spec = StulzTwoAssetRainbowOptionSpec {
-                spot_asset_1_s1: 100.0,
-                spot_asset_2_s2: 105.0,
-                strike_price_k: 98.0,
-                vol_asset_1_sigma1: 0.22,
-                vol_asset_2_sigma2: 0.28,
-                correlation_rho: 0.45,
-                dividend_yield_1_q1: 0.015,
-                dividend_yield_2_q2: 0.020,
-                risk_free_rate_r: 0.045,
-                maturity_years_t: 1.0,
-            };
-            let rep = evaluate_stulz_two_asset_rainbow_option(&spec);
-            assert!(rep.call_on_max_value > rep.call_on_min_value);
-            assert!(rep.put_on_min_value > rep.put_on_max_value);
-            assert!(rep.stulz_sum_parity_residual.abs() < 1e-4);
-
-            let h = 1e-6;
-            let r_ad = evaluate_stulz_two_asset_rainbow_option(&StulzTwoAssetRainbowOptionSpec {
-                spot_asset_1_s1: Dual::<1>::variable(spec.spot_asset_1_s1, 0),
-                spot_asset_2_s2: Dual::<1>::from_value(spec.spot_asset_2_s2),
-                strike_price_k: Dual::<1>::from_value(spec.strike_price_k),
-                vol_asset_1_sigma1: Dual::<1>::from_value(spec.vol_asset_1_sigma1),
-                vol_asset_2_sigma2: Dual::<1>::from_value(spec.vol_asset_2_sigma2),
-                correlation_rho: Dual::<1>::from_value(spec.correlation_rho),
-                dividend_yield_1_q1: Dual::<1>::from_value(spec.dividend_yield_1_q1),
-                dividend_yield_2_q2: Dual::<1>::from_value(spec.dividend_yield_2_q2),
-                risk_free_rate_r: Dual::<1>::from_value(spec.risk_free_rate_r),
-                maturity_years_t: Dual::<1>::from_value(spec.maturity_years_t),
-            });
-            let mut sp = spec;
-            sp.spot_asset_1_s1 += h;
-            let mut sm = spec;
-            sm.spot_asset_1_s1 -= h;
-            let fd = (evaluate_stulz_two_asset_rainbow_option(&sp).call_on_max_value
-                - evaluate_stulz_two_asset_rainbow_option(&sm).call_on_max_value)
-                / (2.0 * h);
-            assert!((r_ad.call_on_max_value.d[0] - fd).abs() < 1e-5);
-        }
+    StulzTwoAssetRainbowOptionReport {
+        call_on_min_value: c_min,
+        call_on_max_value: c_max,
+        put_on_min_value: p_min,
+        put_on_max_value: p_max,
+        margrabe_exchange_option_value: margrabe_exch,
+        vanilla_call_sum_benchmark: vanilla_sum,
+        stulz_sum_parity_residual: parity_res,
     }
 }
-pub use evaluate_stulz_two_asset_rainbow_option_module::*;

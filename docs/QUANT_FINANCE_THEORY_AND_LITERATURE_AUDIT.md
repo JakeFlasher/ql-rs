@@ -1,8 +1,8 @@
 # Quantitative Finance Theory and Literature Audit
 
-This audit records the analytical provenance of the sequential SOTA suites. Each implementation is a differentiable, dimensionally explicit approximation suitable for forward-mode automatic differentiation.
+This document records the analytical formulas and literature provenance for the cross-domain generic Real kernels. Each implementation is a differentiable, dimensionally explicit approximation suitable for forward-mode automatic differentiation.
 
-## Section 162 — Suite 150 Additions
+## Cross-Domain Analytical Kernels
 
 1. **Ang–Piazzesi (2003) macro-affine yield curve.** The affine policy/yield proxy is
    \[

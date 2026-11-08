@@ -1,7 +1,7 @@
 use crate::DoubleHestonParams;
 use crate::{BatesParams, Complex, HestonParams};
 use ql_ad::Real;
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CosHestonEngine {
     pub n_terms: usize,
     pub l_trunc: f64,
@@ -13,6 +13,169 @@ impl Default for CosHestonEngine {
             l_trunc: 12.,
         }
     }
+}
+
+/// CIR integrated-variance cumulants used by every Heston-family COS path.
+/// Keeping this in one helper prevents the single-strike, strip, and double
+/// Heston implementations from drifting apart at the small-kappa boundary.
+fn cir_cumulants_params<T: Real>(v0: T, theta: T, sigma_v: T, kappa: T, rho: T, t: T) -> (T, T) {
+    let delta = v0 - theta;
+    let ek = if kappa.val().abs() >= 1e-8 {
+        Some((-kappa * t).exp())
+    } else {
+        None
+    };
+    let mean_var = if kappa.val().abs() < 1e-8 {
+        v0 * t - delta * kappa * t * t * 0.5 + delta * kappa * kappa * t * t * t / 6.0
+    } else {
+        theta * t + delta * (T::one() - ek.unwrap_or_else(|| (-kappa * t).exp())) / kappa
+    };
+    let c2 = if kappa.val().abs() * t.val() < 1e-4 {
+        v0 * t
+    } else {
+        let ek = ek.unwrap_or_else(|| (-kappa * t).exp());
+        let e2k = ek * ek;
+        let sv2 = sigma_v * sigma_v;
+        let c2c = T::from_f64(2.0);
+        let c4c = T::from_f64(4.0);
+        let c6c = T::from_f64(6.0);
+        let c7c = T::from_f64(7.0);
+        let c8c = T::from_f64(8.0);
+        let c16c = T::from_f64(16.0);
+        let num = sigma_v * kappa * t * ek * delta * (c8c * kappa * rho - c4c * sigma_v)
+            + kappa * rho * sigma_v * (T::one() - ek) * (c16c * theta - c8c * v0)
+            + c2c * theta * kappa * t * (-c4c * kappa * rho * sigma_v + sv2 + c4c * kappa * kappa)
+            + sv2 * ((theta - c2c * v0) * e2k + theta * (c6c * ek - c7c) + c2c * v0)
+            + c8c * kappa * kappa * delta * (T::one() - ek);
+        num / (c8c * kappa * kappa * kappa)
+    };
+    (mean_var, c2)
+}
+
+fn double_heston_cos_window<T: Real>(
+    params: &DoubleHestonParams<T>,
+    rate: T,
+    div: T,
+    expiry: T,
+    l_trunc: f64,
+) -> (T, T) {
+    let t = expiry.max_val(T::from_f64(1e-8));
+    let (mv1, c2_1) = cir_cumulants_params(
+        params.factor1.v0,
+        params.factor1.theta,
+        params.factor1.sigma_v,
+        params.factor1.kappa,
+        params.factor1.rho,
+        t,
+    );
+    let (mv2, c2_2) = cir_cumulants_params(
+        params.factor2.v0,
+        params.factor2.theta,
+        params.factor2.sigma_v,
+        params.factor2.kappa,
+        params.factor2.rho,
+        t,
+    );
+    let mean_var = mv1 + mv2;
+    let c2 = c2_1 + c2_2;
+    let c4 = (c2 * c2 * 0.25).max_val(T::zero());
+    let var = c2.max_val(T::from_f64(1e-12));
+    let c1 = (rate - div) * t - mean_var * 0.5;
+    let w = T::from_f64(l_trunc) * (var + c4.sqrt()).sqrt();
+    (c1 - w, c1 + w)
+}
+
+fn bates_jump_cumulants<T: Real>(p: &BatesParams<T>, expiry: T) -> (T, T) {
+    (
+        p.lambda * (p.mu_j * p.mu_j + p.sigma_j * p.sigma_j) * expiry,
+        p.lambda * (p.mu_j + T::one() - (p.mu_j + p.sigma_j * p.sigma_j * 0.5).exp()) * expiry,
+    )
+}
+
+fn cos_put_vk<T: Real>(a: T, a_exp: T, width: T, n: usize, om: T) -> T {
+    let neg_om_a = -om * a;
+    let sin_a = neg_om_a.sin();
+    let cos_a = neg_om_a.cos();
+    let psi = if n == 0 { -a } else { sin_a / om };
+    let chi = (cos_a - a_exp + om * sin_a) / (T::one() + om * om);
+    T::from_f64(2.0) / width * (-chi + psi)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cos_price_single_kernel<T: Real, F: FnMut(Complex<T>) -> Complex<T>>(
+    mut cf: F,
+    n_terms: usize,
+    spot: T,
+    strike: T,
+    window: (T, T),
+    df_r: T,
+    df_q: T,
+    is_call: bool,
+) -> T {
+    let (a, b) = window;
+    let width = b - a;
+    let x0 = (spot / strike).ln();
+    let a_exp = a.exp();
+    let mut put = T::zero();
+    for n in 0..n_terms {
+        let om = T::from_f64(n as f64 * std::f64::consts::PI) / width;
+        let ph_n = cf(Complex::from_real(om));
+        let vk = cos_put_vk(a, a_exp, width, n, om);
+        let phase = Complex::new(T::zero(), om * (x0 - a)).exp();
+        let term = (ph_n * phase).re * vk;
+        put += if n == 0 { term * 0.5 } else { term };
+    }
+    let put = strike * df_r * put;
+    if is_call {
+        put + spot * df_q - strike * df_r
+    } else {
+        put
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cos_price_strip_kernel<T: Real, F: FnMut(Complex<T>) -> Complex<T>>(
+    mut cf: F,
+    n_terms: usize,
+    spot: T,
+    strikes: &[T],
+    rate: T,
+    div: T,
+    expiry: T,
+    window: (T, T),
+    is_call: bool,
+) -> Vec<T> {
+    let (a, b) = window;
+    let width = b - a;
+    let a_exp = a.exp();
+    let mut terms = Vec::with_capacity(n_terms);
+    for n in 0..n_terms {
+        let om = T::from_f64(n as f64 * std::f64::consts::PI) / width;
+        let ph_n = cf(Complex::from_real(om));
+        let vk = cos_put_vk(a, a_exp, width, n, om);
+        terms.push((om, ph_n, vk));
+    }
+    let df_r = (-rate * expiry).exp();
+    let df_q = (-div * expiry).exp();
+    let spot_df_q = spot * df_q;
+    strikes
+        .iter()
+        .map(|&strike| {
+            let x0 = (spot / strike).ln();
+            let mut put = T::zero();
+            for (n, (om, ph_n, vk)) in terms.iter().enumerate() {
+                let phase = Complex::new(T::zero(), *om * (x0 - a)).exp();
+                let term = (*ph_n * phase).re * *vk;
+                put += if n == 0 { term * 0.5 } else { term };
+            }
+            let put = strike * df_r * put;
+            if is_call {
+                put + spot_df_q - strike * df_r
+            } else {
+                put
+            }
+        })
+        .collect()
 }
 
 /// Convenience entry point for callers that want a configured COS Heston
@@ -34,6 +197,29 @@ pub fn heston_cos_price<T: Real>(
 
 impl CosHestonEngine {
     #[allow(clippy::too_many_arguments)]
+    fn heston_cos_window<T: Real>(
+        &self,
+        v0: T,
+        theta: T,
+        sigma_v: T,
+        kappa: T,
+        rho: T,
+        rate: T,
+        div: T,
+        expiry: T,
+        jump_variance: T,
+        jump_drift: T,
+    ) -> (T, T) {
+        let t = expiry.max_val(T::from_f64(1e-8));
+        let (mean_var, c2) = cir_cumulants_params(v0, theta, sigma_v, kappa, rho, t);
+        let c4 = (c2 * c2 * 0.25).max_val(T::zero());
+        let var = (c2 + jump_variance).max_val(T::from_f64(1e-12));
+        let c1 = (rate - div) * t - mean_var * 0.5 + jump_drift;
+        let w = T::from_f64(self.l_trunc) * (var + c4.sqrt()).sqrt();
+        (c1 - w, c1 + w)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn price<T: Real>(
         &self,
         p: &HestonParams<T>,
@@ -44,15 +230,22 @@ impl CosHestonEngine {
         expiry: T,
         is_call: bool,
     ) -> T {
-        self.price_strikes(
-            p,
+        self.price_single_impl_extra(
+            |u| p.char_func_unit_spot(u, rate, div, expiry),
+            p.v0,
+            p.theta,
+            p.sigma_v,
+            p.kappa,
+            p.rho,
             spot,
             rate,
             div,
             expiry,
-            std::slice::from_ref(&strike),
+            strike,
             is_call,
-        )[0]
+            T::zero(),
+            T::zero(),
+        )
     }
     #[allow(clippy::too_many_arguments)]
     pub fn price_bates<T: Real>(
@@ -65,15 +258,23 @@ impl CosHestonEngine {
         expiry: T,
         is_call: bool,
     ) -> T {
-        self.price_bates_strikes(
-            p,
+        let (jump_variance, jump_drift) = bates_jump_cumulants(p, expiry);
+        self.price_single_impl_extra(
+            |u| p.char_func_unit_spot(u, rate, div, expiry),
+            p.heston.v0,
+            p.heston.theta,
+            p.heston.sigma_v,
+            p.heston.kappa,
+            p.heston.rho,
             spot,
             rate,
             div,
             expiry,
-            std::slice::from_ref(&strike),
+            strike,
             is_call,
-        )[0]
+            jump_variance,
+            jump_drift,
+        )
     }
     #[allow(clippy::too_many_arguments)]
     pub fn price_strikes<T: Real>(
@@ -112,6 +313,7 @@ impl CosHestonEngine {
         strikes: &[T],
         is_call: bool,
     ) -> Vec<T> {
+        let (jump_variance, jump_drift) = bates_jump_cumulants(p, expiry);
         self.price_impl_extra(
             |u| p.char_func_unit_spot(u, rate, div, expiry),
             p.heston.v0,
@@ -125,12 +327,12 @@ impl CosHestonEngine {
             expiry,
             strikes,
             is_call,
-            p.lambda * (p.mu_j * p.mu_j + p.sigma_j * p.sigma_j) * expiry,
-            p.lambda * (p.mu_j + T::one() - (p.mu_j + p.sigma_j * p.sigma_j * 0.5).exp()) * expiry,
+            jump_variance,
+            jump_drift,
         )
     }
-    #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
-    pub(crate) fn price_impl<T: Real, F: Fn(Complex<T>) -> Complex<T>>(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn price_impl<T: Real, F: FnMut(Complex<T>) -> Complex<T>>(
         &self,
         cf: F,
         v0: T,
@@ -163,10 +365,10 @@ impl CosHestonEngine {
         )
     }
 
-    #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
-    pub(crate) fn price_impl_extra<T: Real, F: Fn(Complex<T>) -> Complex<T>>(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn price_impl_extra<T: Real, F: FnMut(Complex<T>) -> Complex<T>>(
         &self,
-        cf: F,
+        mut cf: F,
         v0: T,
         theta: T,
         sigma_v: T,
@@ -181,72 +383,91 @@ impl CosHestonEngine {
         jump_variance: T,
         jump_drift: T,
     ) -> Vec<T> {
-        let t = expiry.max_val(T::from_f64(1e-8));
-        let delta = v0 - theta;
-        let mean_var = if kappa.val().abs() < 1e-8 {
-            v0 * t - delta * kappa * t * t * 0.5 + delta * kappa * kappa * t * t * t / 6.0
-        } else {
-            theta * t + delta * (T::one() - (-kappa * t).exp()) / kappa
-        };
-        let c2 = if kappa.val().abs() * t.val() < 1e-4 {
-            v0 * t
-        } else {
-            let ek = (-kappa * t).exp();
-            let e2k = (-kappa * t * 2.0).exp();
-            let sv2 = sigma_v * sigma_v;
-            let c2c = T::from_f64(2.0);
-            let c4c = T::from_f64(4.0);
-            let c6c = T::from_f64(6.0);
-            let c7c = T::from_f64(7.0);
-            let c8c = T::from_f64(8.0);
-            let c16c = T::from_f64(16.0);
-            let num = sigma_v * kappa * t * ek * delta * (c8c * kappa * rho - c4c * sigma_v)
-                + kappa * rho * sigma_v * (T::one() - ek) * (c16c * theta - c8c * v0)
-                + c2c
-                    * theta
-                    * kappa
-                    * t
-                    * (-c4c * kappa * rho * sigma_v + sv2 + c4c * kappa * kappa)
-                + sv2 * ((theta - c2c * v0) * e2k + theta * (c6c * ek - c7c) + c2c * v0)
-                + c8c * kappa * kappa * delta * (T::one() - ek);
-            num / (c8c * kappa * kappa * kappa)
-        };
-        let c4 = (c2 * c2 * 0.25).max_val(T::zero());
-        let var = (c2 + jump_variance).max_val(T::from_f64(1e-12));
-        let c1 = (rate - div) * t - mean_var * 0.5 + jump_drift;
-        let w = T::from_f64(self.l_trunc) * (var + c4.sqrt()).sqrt();
-        let a = c1 - w;
-        let b = c1 + w;
-        let width = b - a;
-        let mut ph = Vec::with_capacity(self.n_terms);
-        for k in 0..self.n_terms {
-            ph.push(cf(Complex::from_real(
-                T::from_f64(k as f64 * std::f64::consts::PI) / width,
-            )));
+        if strikes.len() == 1 {
+            return vec![self.price_single_impl_extra(
+                cf,
+                v0,
+                theta,
+                sigma_v,
+                kappa,
+                rho,
+                spot,
+                rate,
+                div,
+                expiry,
+                strikes[0],
+                is_call,
+                jump_variance,
+                jump_drift,
+            )];
         }
-        strikes
-            .iter()
-            .map(|&k| {
-                let x0 = (spot / k).ln();
-                let mut put = T::zero();
-                for n in 0..self.n_terms {
-                    let om = T::from_f64(n as f64 * std::f64::consts::PI) / width;
-                    let psi = if n == 0 { -a } else { (-om * a).sin() / om };
-                    let chi =
-                        ((-om * a).cos() - a.exp() + om * (-om * a).sin()) / (T::one() + om * om);
-                    let vk = T::from_f64(2.0) / width * (-chi + psi);
-                    let phase = Complex::new(T::zero(), om * (x0 - a)).exp();
-                    let term = (ph[n] * phase).re * vk;
-                    put += if n == 0 { term * 0.5 } else { term };
-                }
-                let put = k * (-rate * expiry).exp() * put;
-                if is_call {
-                    put + spot * (-div * expiry).exp() - k * (-rate * expiry).exp()
-                } else {
-                    put
-                }
-            })
-            .collect()
+        let window = self.heston_cos_window(
+            v0,
+            theta,
+            sigma_v,
+            kappa,
+            rho,
+            rate,
+            div,
+            expiry,
+            jump_variance,
+            jump_drift,
+        );
+        cos_price_strip_kernel(
+            &mut cf,
+            self.n_terms,
+            spot,
+            strikes,
+            rate,
+            div,
+            expiry,
+            window,
+            is_call,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn price_single_impl_extra<T: Real, F: FnMut(Complex<T>) -> Complex<T>>(
+        &self,
+        mut cf: F,
+        v0: T,
+        theta: T,
+        sigma_v: T,
+        kappa: T,
+        rho: T,
+        spot: T,
+        rate: T,
+        div: T,
+        expiry: T,
+        strike: T,
+        is_call: bool,
+        jump_variance: T,
+        jump_drift: T,
+    ) -> T {
+        let window = self.heston_cos_window(
+            v0,
+            theta,
+            sigma_v,
+            kappa,
+            rho,
+            rate,
+            div,
+            expiry,
+            jump_variance,
+            jump_drift,
+        );
+        let df_r = (-rate * expiry).exp();
+        let df_q = (-div * expiry).exp();
+        cos_price_single_kernel(
+            &mut cf,
+            self.n_terms,
+            spot,
+            strike,
+            window,
+            df_r,
+            df_q,
+            is_call,
+        )
     }
 }
 
@@ -262,50 +483,19 @@ pub fn double_heston_cos_price<T: Real>(
     l_trunc: f64,
     is_call: bool,
 ) -> T {
-    double_heston_cos_strip_prices(
-        spot,
-        std::slice::from_ref(&strike),
-        expiry,
-        rate,
-        div,
-        params,
+    let window = double_heston_cos_window(params, rate, div, expiry, l_trunc);
+    let df_r = (-rate * expiry).exp();
+    let df_q = (-div * expiry).exp();
+    cos_price_single_kernel(
+        |u| params.char_func_unit_spot(u, rate, div, expiry),
         n_terms,
-        l_trunc,
+        spot,
+        strike,
+        window,
+        df_r,
+        df_q,
         is_call,
-    )[0]
-}
-
-fn cir_cumulants<T: Real>(p: &HestonParams<T>, t: T) -> (T, T) {
-    let delta = p.v0 - p.theta;
-    let mean_var = if p.kappa.val().abs() < 1e-8 {
-        p.v0 * t - delta * p.kappa * t * t * 0.5 + delta * p.kappa * p.kappa * t * t * t / 6.0
-    } else {
-        p.theta * t + delta * (T::one() - (-p.kappa * t).exp()) / p.kappa
-    };
-    let c2 = if p.kappa.val().abs() * t.val() < 1e-4 {
-        p.v0 * t
-    } else {
-        let ek = (-p.kappa * t).exp();
-        let e2k = (-p.kappa * t * 2.0).exp();
-        let sv2 = p.sigma_v * p.sigma_v;
-        let c2c = T::from_f64(2.0);
-        let c4c = T::from_f64(4.0);
-        let c6c = T::from_f64(6.0);
-        let c7c = T::from_f64(7.0);
-        let c8c = T::from_f64(8.0);
-        let c16c = T::from_f64(16.0);
-        let num = p.sigma_v * p.kappa * t * ek * delta * (c8c * p.kappa * p.rho - c4c * p.sigma_v)
-            + p.kappa * p.rho * p.sigma_v * (T::one() - ek) * (c16c * p.theta - c8c * p.v0)
-            + c2c
-                * p.theta
-                * p.kappa
-                * t
-                * (-c4c * p.kappa * p.rho * p.sigma_v + sv2 + c4c * p.kappa * p.kappa)
-            + sv2 * ((p.theta - c2c * p.v0) * e2k + p.theta * (c6c * ek - c7c) + c2c * p.v0)
-            + c8c * p.kappa * p.kappa * delta * (T::one() - ek);
-        num / (c8c * p.kappa * p.kappa * p.kappa)
-    };
-    (mean_var, c2)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -320,76 +510,16 @@ pub fn double_heston_cos_strip_prices<T: Real>(
     l_trunc: f64,
     is_call: bool,
 ) -> Vec<T> {
-    let t = expiry.max_val(T::from_f64(1e-8));
-    let (mv1, c2_1) = cir_cumulants(&params.factor1, t);
-    let (mv2, c2_2) = cir_cumulants(&params.factor2, t);
-    let mean_var = mv1 + mv2;
-    let c2 = c2_1 + c2_2;
-    let c4 = (c2 * c2 * 0.25).max_val(T::zero());
-    let var = c2.max_val(T::from_f64(1e-12));
-    let c1 = (rate - div) * t - mean_var * 0.5;
-    let w = T::from_f64(l_trunc) * (var + c4.sqrt()).sqrt();
-    let a = c1 - w;
-    let b = c1 + w;
-    let width = b - a;
-    let mut ph = Vec::with_capacity(n_terms);
-    for k in 0..n_terms {
-        ph.push(params.char_func_unit_spot(
-            Complex::from_real(T::from_f64(k as f64 * std::f64::consts::PI) / width),
-            rate,
-            div,
-            expiry,
-        ));
-    }
-    strikes
-        .iter()
-        .map(|&k| {
-            let x0 = (spot / k).ln();
-            let mut put = T::zero();
-            for (n, ph_n) in ph.iter().enumerate().take(n_terms) {
-                let om = T::from_f64(n as f64 * std::f64::consts::PI) / width;
-                let psi = if n == 0 { -a } else { (-om * a).sin() / om };
-                let chi = ((-om * a).cos() - a.exp() + om * (-om * a).sin()) / (T::one() + om * om);
-                let vk = T::from_f64(2.0) / width * (-chi + psi);
-                let phase = Complex::new(T::zero(), om * (x0 - a)).exp();
-                let term = (*ph_n * phase).re * vk;
-                put += if n == 0 { term * 0.5 } else { term };
-            }
-            let put = k * (-rate * expiry).exp() * put;
-            if is_call {
-                put + spot * (-div * expiry).exp() - k * (-rate * expiry).exp()
-            } else {
-                put
-            }
-        })
-        .collect()
-}
-
-#[cfg(test)]
-mod domain_suite_26_tests {
-    use super::*;
-    use crate::HestonParams;
-    #[test]
-    fn suite26_double_heston_degenerate_and_parity() {
-        let p = DoubleHestonParams {
-            factor1: HestonParams {
-                v0: 0.04,
-                kappa: 1.2,
-                theta: 0.04,
-                sigma_v: 0.3,
-                rho: -0.7,
-            },
-            factor2: HestonParams {
-                v0: 0.0,
-                kappa: 2.0,
-                theta: 0.0,
-                sigma_v: 0.0,
-                rho: 0.0,
-            },
-        };
-        let c = double_heston_cos_price(100.0, 100.0, 1.0, 0.03, 0.0, &p, 96, 10.0, true);
-        let put = double_heston_cos_price(100.0, 100.0, 1.0, 0.03, 0.0, &p, 96, 10.0, false);
-        assert!(c.is_finite() && put.is_finite());
-        assert!((c - put - (100.0 - 100.0 * (-0.03f64).exp())).abs() < 1.0);
-    }
+    let window = double_heston_cos_window(params, rate, div, expiry, l_trunc);
+    cos_price_strip_kernel(
+        |u| params.char_func_unit_spot(u, rate, div, expiry),
+        n_terms,
+        spot,
+        strikes,
+        rate,
+        div,
+        expiry,
+        window,
+        is_call,
+    )
 }

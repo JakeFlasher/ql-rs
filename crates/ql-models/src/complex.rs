@@ -41,10 +41,10 @@ impl<T: Real> Complex<T> {
         Self::new(r * self.im.cos(), r * self.im.sin())
     }
     pub fn sqrt(self) -> Self {
-        let r = self.abs();
         if self.re.val() == 0. && self.im.val() == 0. {
             return Self::zero();
         }
+        let r = self.abs();
         if self.re.val() >= 0. {
             let u = ((r + self.re) * 0.5).sqrt();
             Self::new(u, self.im / (u * 2.))
@@ -55,12 +55,15 @@ impl<T: Real> Complex<T> {
         }
     }
     pub fn arg(self) -> T {
-        if self.re.val() > 0. {
-            (self.im / self.re).atan()
-        } else if self.re.val() < 0. && self.im.val() >= 0. {
-            (self.im / self.re).atan() + std::f64::consts::PI
-        } else if self.re.val() < 0. {
-            (self.im / self.re).atan() - std::f64::consts::PI
+        if self.re.val() != 0. {
+            let atan_ratio = (self.im / self.re).atan();
+            if self.re.val() > 0. {
+                atan_ratio
+            } else if self.im.val() >= 0. {
+                atan_ratio + std::f64::consts::PI
+            } else {
+                atan_ratio - std::f64::consts::PI
+            }
         } else if self.im.val() > 0. {
             // Smooth atan2 limit on the imaginary axis.  `pi/2` by itself
             // drops the derivative with respect to a perturbation in Re.

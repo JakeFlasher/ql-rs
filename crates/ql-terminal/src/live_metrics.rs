@@ -1,25 +1,21 @@
 use super::*;
 
 pub(super) fn range2(a: &[f64], b: &[f64]) -> (f64, f64) {
-    let lo = a.iter().chain(b).copied().fold(f64::INFINITY, f64::min);
-    let hi = a.iter().chain(b).copied().fold(f64::NEG_INFINITY, f64::max);
-    let pad = ((hi - lo).abs() * 0.08).max(1e-6);
-    (lo - pad, hi + pad)
+    padded_finite_range(a.iter().chain(b).copied())
 }
 
 pub(super) fn range3(a: &[f64], b: &[f64], c: &[f64]) -> (f64, f64) {
-    let lo = a
-        .iter()
-        .chain(b)
-        .chain(c)
-        .copied()
-        .fold(f64::INFINITY, f64::min);
-    let hi = a
-        .iter()
-        .chain(b)
-        .chain(c)
-        .copied()
-        .fold(f64::NEG_INFINITY, f64::max);
+    padded_finite_range(a.iter().chain(b).chain(c).copied())
+}
+
+fn padded_finite_range(values: impl Iterator<Item = f64>) -> (f64, f64) {
+    let mut values = values.filter(|x| x.is_finite());
+    let Some(first) = values.next() else {
+        return (-1.0, 1.0);
+    };
+    let (lo, hi) = values.fold((first, first), |(lo, hi), value| {
+        (lo.min(value), hi.max(value))
+    });
     let pad = ((hi - lo).abs() * 0.08).max(1e-6);
     (lo - pad, hi + pad)
 }
@@ -232,7 +228,10 @@ pub(super) fn monotone_convex_clark_saccr_rvol_cartea_live_metric(
         + aad.call_price.val()
 }
 
-pub(super) fn suite150_live_metric(market: &MarketSnapshot, credit_bump: f64) -> f64 {
+pub(super) fn ang_piazzesi_bergomi_gordy_pykhtin_kunitomo_gibson_bauer_bekaert_kalkbrener_obizhaeva_bns_merton_live_metric(
+    market: &MarketSnapshot,
+    credit_bump: f64,
+) -> f64 {
     let x = |v: f64, b: f64| v + b * credit_bump;
     let ang = ql_curves::evaluate_ang_piazzesi_macro_affine_yield(
         &ql_curves::AngPiazzesiMacroAffineYieldSpec {
@@ -269,7 +268,7 @@ pub(super) fn suite150_live_metric(market: &MarketSnapshot, credit_bump: f64) ->
         collateral_fraction: 0.65,
     });
     let kun = ql_exotics::evaluate_kunitomo_ikeda_curved_barrier(
-        &ql_exotics::KunitomoIkedaCurvedBarrierSuite150Spec {
+        &ql_exotics::KunitomoIkedaCurvedBarrierRebateSpec {
             spot: market.eq_spot + 10.0,
             strike: 100.0,
             barrier: 118.0,

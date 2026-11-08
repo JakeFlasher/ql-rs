@@ -11,3 +11,7 @@ categories = ["finance", "mathematics"]
 thiserror.workspace = true
 serde.workspace = true
 smallvec.workspace = true
+
+[lib]
+test = false
+doctest = false

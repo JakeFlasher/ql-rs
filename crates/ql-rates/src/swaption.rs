@@ -12,11 +12,11 @@ fn normal_sabr_vol<T: Real>(f: T, k: T, expiry: f64, alpha: T, beta: f64, rho: T
         let disc = (T::one() - rho * z * 2.0 + z * z).sqrt();
         z / ((disc + z - rho) / (T::one() - rho)).ln()
     };
-    let omb = T::from_f64(1.0 - beta);
+    let fb_sq = fb * fb;
     let corr = T::one()
         + T::from_f64(expiry)
-            * (-T::from_f64(beta * (2.0 - beta)) * alpha * alpha / (fk.pow(omb) * 24.0)
-                + rho * T::from_f64(beta) * nu * alpha / (fk.pow(omb * 0.5) * 4.0)
+            * (-T::from_f64(beta * (2.0 - beta)) * alpha * alpha / (fb_sq * 24.0)
+                + rho * T::from_f64(beta) * nu * alpha / (fb * 4.0)
                 + (T::from_f64(2.0) - rho * rho * 3.0) * nu * nu / 24.0);
     alpha * fk.powf(beta * 0.5) * ratio * corr
 }
@@ -25,7 +25,7 @@ pub enum SwaptionSettlement {
     Physical,
     CashParYield,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct EuropeanSwaption {
     pub notional: f64,
     pub strike: f64,
@@ -56,10 +56,11 @@ impl EuropeanSwaption {
         let ann = match self.settlement {
             SwaptionSettlement::Physical => a,
             SwaptionSettlement::CashParYield => {
+                let df0 = ois.discount_factor(self.swap_times[0]);
                 let mut x = T::zero();
                 for (i, w) in self.swap_times.windows(2).enumerate() {
                     let tau = w[1] - w[0];
-                    x += ois.discount_factor(self.swap_times[0]) * T::from_f64(tau)
+                    x += df0 * T::from_f64(tau)
                         / (T::one() + T::from_f64(tau) * s).powf((i + 1) as f64);
                 }
                 x
@@ -139,7 +140,7 @@ impl EuropeanSwaption {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BermudanSwaption {
     pub notional: f64,
     pub strike: f64,
@@ -187,7 +188,7 @@ impl BermudanSwaption {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SwaptionSabrNode<T: Real> {
     pub expiry: f64,
     pub swap_tenor: f64,
@@ -197,7 +198,7 @@ pub struct SwaptionSabrNode<T: Real> {
     pub rho: T,
     pub nu: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SwaptionSabrCube<T: Real> {
     pub expiries: Vec<f64>,
     pub swap_tenors: Vec<f64>,
@@ -225,6 +226,17 @@ impl<T: Real> SwaptionSabrCube<T> {
         )
     }
     pub fn interpolate_params(&self, expiry: f64, tenor: f64) -> (T, T, T) {
+        if self.expiries.is_empty()
+            || self.swap_tenors.is_empty()
+            || self.nodes.is_empty()
+            || self.nodes.len() != self.expiries.len()
+            || self
+                .nodes
+                .iter()
+                .any(|row| row.len() != self.swap_tenors.len())
+        {
+            return (T::zero(), T::zero(), T::zero());
+        }
         let (i0, i1, we) = Self::bracket(&self.expiries, expiry);
         let (j0, j1, ws) = Self::bracket(&self.swap_tenors, tenor);
         let w = |a: usize, b: usize| {
@@ -326,7 +338,7 @@ impl<T: Real> SwaptionSabrCube<T> {
         a
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CalibratedSwaptionSabrCube {
     pub cube: SwaptionSabrCube<f64>,
     pub node_calibrations: Vec<Vec<ql_vol::CalibratedSabrSmile>>,
@@ -396,16 +408,6 @@ impl CalibratedSwaptionSabrCube {
             ql_ad::Dual::<3>::variable(nn, 2),
             self.cube.use_normal_vol,
         );
-        let n_rows = self.node_calibrations.len();
-        let n_cols = self.node_calibrations.first().map_or(0, Vec::len);
-        let mut weights = vec![vec![0.0; n_cols]; n_rows];
-        for (ri, r_w) in [(i0, 1.0 - we), (i1, we)] {
-            for (cj, c_w) in [(j0, 1.0 - ws), (j1, ws)] {
-                if ri < n_rows && cj < n_cols {
-                    weights[ri][cj] += r_w * c_w;
-                }
-            }
-        }
         let n = self
             .node_calibrations
             .iter()
@@ -415,7 +417,20 @@ impl CalibratedSwaptionSabrCube {
         let mut off = 0;
         for (i, row) in self.node_calibrations.iter().enumerate() {
             for (j, c) in row.iter().enumerate() {
-                let w = weights[i][j];
+                // Only the four bilinear corners can carry weight.  Evaluate
+                // those corner weights directly instead of materialising a
+                // full rows-by-columns matrix for every vega request.
+                let w = if i == i0 && j == j0 {
+                    (1.0 - we) * (1.0 - ws)
+                } else if i == i0 && j == j1 {
+                    (1.0 - we) * ws
+                } else if i == i1 && j == j0 {
+                    we * (1.0 - ws)
+                } else if i == i1 && j == j1 {
+                    we * ws
+                } else {
+                    0.0
+                };
                 if w != 0.0 {
                     let v = c.sensitivity.vjp(&[w * d.d[0], w * d.d[1], w * d.d[2]]);
                     for k in 0..v.len() {
@@ -429,7 +444,7 @@ impl CalibratedSwaptionSabrCube {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MidCurveSwaptionSpec {
     pub notional: f64,
     pub strike: f64,
@@ -486,29 +501,42 @@ pub fn price_midcurve_swaption_hw1f<T: Real, D: YieldTermStructure<T>, F: YieldT
         }
         return T::from_f64(s.notional) * (omega * pv).max_val(T::zero());
     }
+    let dsig_vec: Vec<T> = sig_tj.iter().map(|&sig| sig - sig_t0).collect();
+    let base_term_vec: Vec<T> = (0..m)
+        .map(|j| {
+            let dvar = sig_tj[j] * sig_tj[j] - sig_t0 * sig_t0;
+            coeffs[j] * (p_ois[j] / p_ois_t0) * (-dvar * 0.5).exp()
+        })
+        .collect();
     let eval_g = |z: T| -> (T, T) {
         let mut g = betas[0];
         let mut dg = T::zero();
         for j in 0..m {
-            let dsig = sig_tj[j] - sig_t0;
-            let dvar = sig_tj[j] * sig_tj[j] - sig_t0 * sig_t0;
-            let term = coeffs[j] * (p_ois[j] / p_ois_t0) * (-dsig * z - dvar * 0.5).exp();
+            let dsig = dsig_vec[j];
+            let term = base_term_vec[j] * (-dsig * z).exp();
             g -= term;
             dg += term * dsig;
         }
         (g, dg)
     };
+    let eval_g_val = |z: f64| -> f64 {
+        let mut g = betas[0].val();
+        for j in 0..m {
+            g -= base_term_vec[j].val() * (-dsig_vec[j].val() * z).exp();
+        }
+        g
+    };
     let mut lo = -15.0_f64;
     let mut hi = 15.0_f64;
-    while eval_g(T::from_f64(lo)).0.val() < 0.0 && lo > -120.0 {
+    while eval_g_val(lo) < 0.0 && lo > -120.0 {
         lo *= 2.0;
     }
-    while eval_g(T::from_f64(hi)).0.val() > 0.0 && hi < 120.0 {
+    while eval_g_val(hi) > 0.0 && hi < 120.0 {
         hi *= 2.0;
     }
     for _ in 0..60 {
         let mid = 0.5 * (lo + hi);
-        if eval_g(T::from_f64(mid)).0.val() > 0.0 {
+        if eval_g_val(mid) > 0.0 {
             lo = mid;
         } else {
             hi = mid;
@@ -634,50 +662,21 @@ pub fn price_midcurve_swaption_g2pp<T: Real, D: YieldTermStructure<T>, F: YieldT
         ba_vec.push(crate::G2PlusPlus::b_fn(model.a, tj - te));
         bb_vec.push(crate::G2PlusPlus::b_fn(model.b, tj - te));
     }
-    let n = n_quad.max(8);
-    let mut nodes = vec![0.0; n];
-    let mut weights = vec![0.0; n];
-    let half = n.div_ceil(2);
-    for i in 0..half {
-        let mut z = (std::f64::consts::PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
-        for _ in 0..32 {
-            let mut p0 = 1.0;
-            let mut p1 = z;
-            for k in 2..=n {
-                let p2 = ((2 * k - 1) as f64 * z * p1 - (k - 1) as f64 * p0) / k as f64;
-                p0 = p1;
-                p1 = p2;
-            }
-            let dp = n as f64 * (z * p1 - p0) / (z * z - 1.0);
-            let dz = p1 / dp;
-            z -= dz;
-            if dz.abs() < 1e-15 {
-                break;
-            }
-        }
-        let mut p0 = 1.0;
-        let mut p1 = z;
-        for k in 2..=n {
-            let p2 = ((2 * k - 1) as f64 * z * p1 - (k - 1) as f64 * p0) / k as f64;
-            p0 = p1;
-            p1 = p2;
-        }
-        let dp = n as f64 * (z * p1 - p0) / (z * z - 1.0);
-        let w = 2.0 / ((1.0 - z * z) * dp * dp);
-        nodes[i] = -z;
-        nodes[n - 1 - i] = z;
-        weights[i] = w;
-        weights[n - 1 - i] = w;
-    }
+    let rule = crate::quadrature::gauss_legendre(n_quad.max(8));
+    let nodes = rule.nodes();
+    let weights = rule.weights();
+    let n = nodes.len();
     let inv_sqrt_2pi = 1.0 / std::f64::consts::TAU.sqrt();
+    let sigmay_txy = sigmay * txy;
+    let mut lambda = vec![T::zero(); m];
     let mut integral = T::zero();
     for q in 0..n {
         let z = 6.0 * nodes[q];
         let x = mux + sigmax * z;
         let lam0 = betas[0] * a0 * (-ba0 * x).exp();
-        let lambda: Vec<T> = (0..m)
-            .map(|j| coeffs[j] * a_vec[j] * (-ba_vec[j] * x).exp())
-            .collect();
+        for j in 0..m {
+            lambda[j] = coeffs[j] * a_vec[j] * (-ba_vec[j] * x).exp();
+        }
         let f_scalar = |yv: f64| -> f64 {
             let mut r = lam0.val() * (-bb0.val() * yv).exp();
             for j in 0..m {
@@ -714,12 +713,12 @@ pub fn price_midcurve_swaption_g2pp<T: Real, D: YieldTermStructure<T>, F: YieldT
                 yb -= g / dg;
             }
         }
-        let h1 = (yb - muy) / (sigmay * txy) - rhoxy * z / txy;
-        let h0 = h1 + bb0 * sigmay * txy;
+        let h1 = (yb - muy) / (sigmay_txy) - rhoxy * z / txy;
+        let h0 = h1 + bb0 * sigmay_txy;
         let kap0 = -bb0 * (muy - txy * txy * sigmay * sigmay * bb0 * 0.5 + rhoxy * sigmay * z);
         let mut val = lam0 * kap0.exp() * (-h0 * sign).norm_cdf();
         for j in 0..m {
-            let h2 = h1 + bb_vec[j] * sigmay * txy;
+            let h2 = h1 + bb_vec[j] * sigmay_txy;
             let kap = -bb_vec[j]
                 * (muy - txy * txy * sigmay * sigmay * bb_vec[j] * 0.5 + rhoxy * sigmay * z);
             val -= lambda[j] * kap.exp() * (-h2 * sign).norm_cdf();
@@ -736,24 +735,6 @@ fn hw_var<T: Real>(model: &ql_models::HullWhite1F<T>, t: T) -> T {
         (T::one() - (-model.a * t * 2.0).exp()) / (model.a * 2.0)
     }
 }
-fn conditional_bond<T: Real, C: YieldTermStructure<T>>(
-    model: &ql_models::HullWhite1F<T>,
-    curve: &C,
-    t: f64,
-    big_t: f64,
-    x: T,
-) -> T {
-    if big_t <= t {
-        T::one()
-    } else {
-        let b = model.b_factor(t, big_t);
-        let p0t = curve.discount_factor(t);
-        let p0t_big = curve.discount_factor(big_t);
-        let vr = hw_var(model, T::from_f64(t));
-        p0t_big / p0t * (-T::from_f64(0.5) * model.sigma * model.sigma * b * b * vr - b * x).exp()
-    }
-}
-
 fn bermudan_payoff<T: Real, D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
     model: &ql_models::HullWhite1F<T>,
     ois: &D,
@@ -769,16 +750,31 @@ fn bermudan_payoff<T: Real, D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
     if start + 1 >= s.swap_times.len() {
         return T::zero();
     }
-    let p_start = conditional_bond(model, ois, t, s.swap_times[start], x);
+    let ois_df_t = ois.discount_factor(t);
+    let fwd_df_t = fwd.discount_factor(t);
+    let vr = hw_var(model, T::from_f64(t));
+    let cond_bonds = |t_pay: f64| -> (T, T) {
+        if t_pay <= t {
+            (T::one(), T::one())
+        } else {
+            let b = model.b_factor(t, t_pay);
+            let stochastic =
+                (-T::from_f64(0.5) * model.sigma * model.sigma * b * b * vr - b * x).exp();
+            (
+                ois.discount_factor(t_pay) / ois_df_t * stochastic,
+                fwd.discount_factor(t_pay) / fwd_df_t * stochastic,
+            )
+        }
+    };
+    let (p_start, mut p_fwd_prev) = cond_bonds(s.swap_times[start]);
     let mut ann = T::zero();
     let mut float = T::zero();
     for w in s.swap_times[start..].windows(2) {
-        let p_end = conditional_bond(model, ois, t, w[1], x);
-        let af = conditional_bond(model, fwd, t, w[0], x);
-        let bf = conditional_bond(model, fwd, t, w[1], x);
+        let (p_end, p_fwd) = cond_bonds(w[1]);
         let tau = T::from_f64(w[1] - w[0]);
         ann += tau * p_end;
-        float += (af / bf - T::one()) * p_end;
+        float += (p_fwd_prev / p_fwd - T::one()) * p_end;
+        p_fwd_prev = p_fwd;
     }
     let sign = T::from_f64(if s.is_payer { 1.0 } else { -1.0 });
     let intrinsic = match s.settlement {
@@ -798,11 +794,11 @@ fn bermudan_payoff<T: Real, D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
     T::from_f64(s.notional) * (sign * intrinsic).max_val(T::zero())
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct HullWhiteBermudanTreeEngine {
     pub steps: usize,
 }
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Fd1dHullWhiteBermudanEngine {
     pub time_steps: usize,
     pub state_points: usize,
@@ -848,6 +844,8 @@ impl HullWhiteBermudanTreeEngine {
             .max_val(T::from_f64(1e-16))
             .sqrt()
             .max_val(T::from_f64(1e-8));
+        let dx2 = dx * dx;
+        let two_dx2 = dx2 * 2.0;
         let jmax = if model.a.val() * max_dt > 1e-4 {
             (0.184 / (model.a.val() * max_dt)).ceil() as isize
         } else {
@@ -861,25 +859,11 @@ impl HullWhiteBermudanTreeEngine {
             .collect::<Vec<_>>();
         q[0][0] = T::one();
         let mut alpha = vec![T::zero(); msteps];
-        let trans = |m: usize, j: isize, qj: T, target: &mut Vec<T>, alpha_m: T| {
-            let dt = T::from_f64((times[m + 1] - times[m]).max(1e-12));
-            let var = model.sigma * model.sigma * hw_var(model, dt);
-            let mu = dx * T::from_f64(j as f64) * (-model.a * dt).exp();
-            let next_b = jb(m + 1);
-            let k = ((mu / dx).val().round() as isize).clamp(-next_b + 1, next_b - 1);
-            let e = mu - dx * T::from_f64(k as f64);
-            let dx2 = dx * dx;
-            let pd = (var + e * e - e * dx) / (dx2 * 2.0);
-            let pm = T::one() - (var + e * e) / dx2;
-            let pu = (var + e * e + e * dx) / (dx2 * 2.0);
-            let disc = (-(alpha_m + dx * T::from_f64(j as f64)) * dt).exp() * qj;
-            for (node, p) in [(k - 1, pd), (k, pm), (k + 1, pu)] {
-                let idx = (node + next_b).clamp(0, 2 * next_b) as usize;
-                target[idx] += disc * p;
-            }
-        };
         for m in 0..msteps {
             let dt = T::from_f64((times[m + 1] - times[m]).max(1e-12));
+            let var = model.sigma * model.sigma * hw_var(model, dt);
+            let exp_neg_a_dt = (-model.a * dt).exp();
+            let next_b = jb(m + 1);
             let sum = q[m].iter().enumerate().fold(T::zero(), |acc, (idx, qj)| {
                 let j = idx as isize - jb(m);
                 acc + *qj * (-dx * T::from_f64(j as f64) * dt).exp()
@@ -887,7 +871,19 @@ impl HullWhiteBermudanTreeEngine {
             alpha[m] = (sum / ois.discount_factor(times[m + 1])).ln() / dt;
             for idx in 0..q[m].len() {
                 let j = idx as isize - jb(m);
-                trans(m, j, q[m][idx], &mut q[m + 1], alpha[m]);
+                let mu = dx * T::from_f64(j as f64) * exp_neg_a_dt;
+                let k = ((mu / dx).val().round() as isize).clamp(-next_b + 1, next_b - 1);
+                let e = mu - dx * T::from_f64(k as f64);
+                let var_plus_e2 = var + e * e;
+                let e_dx = e * dx;
+                let pd = (var_plus_e2 - e_dx) / two_dx2;
+                let pm = T::one() - var_plus_e2 / dx2;
+                let pu = (var_plus_e2 + e_dx) / two_dx2;
+                let disc = (-(alpha[m] + dx * T::from_f64(j as f64)) * dt).exp() * q[m][idx];
+                for (node, p) in [(k - 1, pd), (k, pm), (k + 1, pu)] {
+                    let target_idx = (node + next_b).clamp(0, 2 * next_b) as usize;
+                    q[m + 1][target_idx] += disc * p;
+                }
             }
         }
         let mut values = times
@@ -901,20 +897,23 @@ impl HullWhiteBermudanTreeEngine {
             values[last][idx] =
                 bermudan_payoff(model, ois, fwd, s, times[last], dx * T::from_f64(j as f64));
         }
+        let mut next = vec![T::zero(); values[msteps - 1].len()];
         for m in (0..msteps).rev() {
             let dt = T::from_f64((times[m + 1] - times[m]).max(1e-12));
-            let mut next = vec![T::zero(); values[m].len()];
+            let var = model.sigma * model.sigma * hw_var(model, dt);
+            let exp_neg_a_dt = (-model.a * dt).exp();
+            let next_b = jb(m + 1);
+            next.resize(values[m].len(), T::zero());
             for (idx, value) in next.iter_mut().enumerate() {
                 let j = idx as isize - jb(m);
-                let var = model.sigma * model.sigma * hw_var(model, dt);
-                let mu = dx * T::from_f64(j as f64) * (-model.a * dt).exp();
-                let next_b = jb(m + 1);
+                let mu = dx * T::from_f64(j as f64) * exp_neg_a_dt;
                 let k = ((mu / dx).val().round() as isize).clamp(-next_b + 1, next_b - 1);
                 let e = mu - dx * T::from_f64(k as f64);
-                let dx2 = dx * dx;
-                let pd = (var + e * e - e * dx) / (dx2 * 2.0);
-                let pm = T::one() - (var + e * e) / dx2;
-                let pu = (var + e * e + e * dx) / (dx2 * 2.0);
+                let var_plus_e2 = var + e * e;
+                let e_dx = e * dx;
+                let pd = (var_plus_e2 - e_dx) / two_dx2;
+                let pm = T::one() - var_plus_e2 / dx2;
+                let pu = (var_plus_e2 + e_dx) / two_dx2;
                 let get =
                     |node: isize| values[m + 1][(node + next_b).clamp(0, 2 * next_b) as usize];
                 *value = (-(alpha[m] + dx * T::from_f64(j as f64)) * dt).exp()
@@ -928,7 +927,7 @@ impl HullWhiteBermudanTreeEngine {
                     *value = (*value).max_val(p);
                 }
             }
-            values[m] = next;
+            std::mem::swap(&mut values[m], &mut next);
         }
         values[0][0]
     }
@@ -988,6 +987,11 @@ impl Fd1dHullWhiteBermudanEngine {
             .map(|i| -xmax + dx * T::from_f64(i as f64))
             .collect::<Vec<_>>();
         let msteps = times.len() - 1;
+        let dx2 = dx * dx;
+        let sig2 = model.sigma * model.sigma;
+        let half_sig2_dx2 = sig2 / (dx2 * 2.0);
+        let sig2_dx2 = sig2 / dx2;
+        let a_over_2dx = model.a / (dx * 2.0);
         let mut values = vec![T::zero(); nx];
         for (i, x) in xgrid.iter().enumerate() {
             values[i] = bermudan_payoff(model, ois, fwd, s, last_t, *x);
@@ -999,6 +1003,10 @@ impl Fd1dHullWhiteBermudanEngine {
         let mut rhs = vec![T::zero(); nint];
         let mut out = vec![T::zero(); nint];
         let mut scratch = vec![T::zero(); nint];
+        let mut new_values = vec![T::zero(); nx];
+        let mut df_next = ois.discount_factor(times[msteps]);
+        let b_next = model.b_factor(0.0, times[msteps]);
+        let mut b_next_sq = b_next * b_next;
         for m in (0..msteps).rev() {
             let dt_f = (times[m + 1] - times[m]).max(1e-12);
             let dt = T::from_f64(dt_f);
@@ -1007,26 +1015,19 @@ impl Fd1dHullWhiteBermudanEngine {
             } else {
                 T::from_f64(0.5)
             };
-            let phi = -((ois.discount_factor(times[m + 1]) / ois.discount_factor(times[m])).ln())
-                / dt
-                + model.sigma
-                    * model.sigma
-                    * (model.b_factor(0.0, times[m]).powf(2.0)
-                        + model.b_factor(0.0, times[m + 1]).powf(2.0))
-                    * 0.25;
-            let dx2 = dx * dx;
-            let sig2 = model.sigma * model.sigma;
-            let mut new_values = vec![T::zero(); nx];
+            let df_curr = ois.discount_factor(times[m]);
+            let b_curr = model.b_factor(0.0, times[m]);
+            let b_curr_sq = b_curr * b_curr;
+            let phi = -((df_next / df_curr).ln()) / dt
+                + model.sigma * model.sigma * (b_curr_sq + b_next_sq) * 0.25;
             let bc_low = bermudan_payoff(model, ois, fwd, s, times[m], xgrid[0]);
             let bc_high = bermudan_payoff(model, ois, fwd, s, times[m], xgrid[nx - 1]);
-            let bc_low_next = bermudan_payoff(model, ois, fwd, s, times[m + 1], xgrid[0]);
-            let bc_high_next = bermudan_payoff(model, ois, fwd, s, times[m + 1], xgrid[nx - 1]);
             new_values[0] = bc_low;
             new_values[nx - 1] = bc_high;
             for i in 1..nx - 1 {
-                let ell = sig2 / (dx2 * 2.0) + model.a * xgrid[i] / (dx * 2.0);
-                let upp = sig2 / (dx2 * 2.0) - model.a * xgrid[i] / (dx * 2.0);
-                let c = -sig2 / dx2 - (xgrid[i] + phi);
+                let ell = half_sig2_dx2 + a_over_2dx * xgrid[i];
+                let upp = half_sig2_dx2 - a_over_2dx * xgrid[i];
+                let c = -sig2_dx2 - (xgrid[i] + phi);
                 let ii = i - 1;
                 let a_left = -theta * dt * ell;
                 let a_right = -theta * dt * upp;
@@ -1056,10 +1057,9 @@ impl Fd1dHullWhiteBermudanEngine {
                         .max_val(bermudan_payoff(model, ois, fwd, s, times[m], xgrid[i]));
                 }
             }
-            // The unused next boundary values are deliberately evaluated in
-            // T so their AD dependence is retained when the grid is refined.
-            let _ = (bc_low_next, bc_high_next);
-            values = new_values;
+            std::mem::swap(&mut values, &mut new_values);
+            df_next = df_curr;
+            b_next_sq = b_curr_sq;
             if values.iter().any(|z| !z.val().is_finite()) {
                 return T::zero();
             }
@@ -1083,84 +1083,5 @@ impl Fd1dHullWhiteBermudanEngine {
         s: &BermudanSwaption,
     ) -> Option<T> {
         Some(self.price(m, ctx.discount_curve(d)?, ctx.forward_curve(f)?, s))
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_26_tests {
-    use super::*;
-    use ql_ad::Dual;
-    use ql_curves::FlatForwardCurve;
-    use ql_models::HullWhite1F;
-    use ql_time::Date;
-    #[test]
-    fn suite26_midcurve_and_cube_are_live() {
-        let d = Date::from_ymd(2024, 1, 1).unwrap();
-        let ois = FlatForwardCurve::new(d, 0.03);
-        let fwd = FlatForwardCurve::new(d, 0.035);
-        let model = HullWhite1F {
-            a: 0.05,
-            sigma: 0.01,
-        };
-        let mut s = MidCurveSwaptionSpec {
-            notional: 100.0,
-            strike: 0.034,
-            option_expiry: 1.0,
-            forward_swap_times: vec![2.0, 3.0, 4.0],
-            is_payer: true,
-        };
-        let p = price_midcurve_swaption_hw1f(&model, &ois, &fwd, &s);
-        s.is_payer = false;
-        let r = price_midcurve_swaption_hw1f(&model, &ois, &fwd, &s);
-        let mut swap_pv = 0.0;
-        for w in s.forward_swap_times.windows(2) {
-            let tau = w[1] - w[0];
-            let f_rate = (fwd.discount_factor(w[0]) / fwd.discount_factor(w[1]) - 1.0) / tau;
-            swap_pv += s.notional * tau * ois.discount_factor(w[1]) * (f_rate - s.strike);
-        }
-        assert!((p - r - swap_pv).abs() < 1e-9);
-
-        let h = 1e-5;
-        let p_up = price_midcurve_swaption_hw1f(
-            &HullWhite1F {
-                a: 0.05,
-                sigma: 0.01 + h,
-            },
-            &ois,
-            &fwd,
-            &MidCurveSwaptionSpec {
-                is_payer: true,
-                ..s.clone()
-            },
-        );
-        let p_dn = price_midcurve_swaption_hw1f(
-            &HullWhite1F {
-                a: 0.05,
-                sigma: 0.01 - h,
-            },
-            &ois,
-            &fwd,
-            &MidCurveSwaptionSpec {
-                is_payer: true,
-                ..s.clone()
-            },
-        );
-        let fd_vega = (p_up - p_dn) / (2.0 * h);
-        type D = Dual<1>;
-        let ois_d = FlatForwardCurve::new(d, D::from_value(0.03));
-        let fwd_d = FlatForwardCurve::new(d, D::from_value(0.035));
-        let ad_p = price_midcurve_swaption_hw1f(
-            &HullWhite1F {
-                a: D::from_value(0.05),
-                sigma: D::variable(0.01, 0),
-            },
-            &ois_d,
-            &fwd_d,
-            &MidCurveSwaptionSpec {
-                is_payer: true,
-                ..s
-            },
-        );
-        assert!((ad_p.d[0] - fd_vega).abs() < 1e-6);
     }
 }

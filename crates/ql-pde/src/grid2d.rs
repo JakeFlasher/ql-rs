@@ -1,4 +1,4 @@
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SinhGrid1D {
     pub nodes: Vec<f64>,
     pub first_minus: Vec<f64>,
@@ -38,7 +38,7 @@ impl SinhGrid1D {
         x
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HestonGrid2D {
     pub x: SinhGrid1D,
     pub v: SinhGrid1D,

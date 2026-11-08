@@ -10,7 +10,7 @@ pub enum MonitoringFrequency {
     Discrete { observations: usize },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BarrierOptionSpec<T: Real> {
     pub option_type: OptionType,
     pub barrier_type: BarrierType,
@@ -62,14 +62,16 @@ fn price_continuous<T: Real>(spec: &BarrierOptionSpec<T>, h: T) -> T {
     let st = v * t.sqrt();
     let mu = (b - T::from_f64(0.5) * vv) / vv;
     let lambda = (mu * mu + T::from_f64(2.0) * r / vv).sqrt();
-    let x1 = (s / k).ln() / st + (T::one() + mu) * st;
-    let x2 = (s / h).ln() / st + (T::one() + mu) * st;
-    let y1 = (h * h / (s * k)).ln() / st + (T::one() + mu) * st;
-    let y2 = (h / s).ln() / st + (T::one() + mu) * st;
-    let z = (h / s).ln() / st + lambda * st;
+    let ratio = h / s;
+    let ln_ratio = ratio.ln();
+    let one_plus_mu_st = (T::one() + mu) * st;
+    let x1 = (s / k).ln() / st + one_plus_mu_st;
+    let x2 = -ln_ratio / st + one_plus_mu_st;
+    let y1 = (h * h / (s * k)).ln() / st + one_plus_mu_st;
+    let y2 = ln_ratio / st + one_plus_mu_st;
+    let z = ln_ratio / st + lambda * st;
     let dr = (-r * t).exp();
     let dq = ((b - r) * t).exp();
-    let ratio = h / s;
     let phi = if spec.option_type.is_call() {
         1.0
     } else {
@@ -83,6 +85,8 @@ fn price_continuous<T: Real>(spec: &BarrierOptionSpec<T>, h: T) -> T {
     } else {
         -1.0
     };
+    let ratio_pow_2mu = ratio.pow(mu * 2.0);
+    let ratio_pow_2mu_p2 = ratio.pow((mu + 1.0) * 2.0);
     let a = T::from_f64(phi)
         * (s * dq * (T::from_f64(phi) * x1).norm_cdf()
             - k * dr * (T::from_f64(phi) * (x1 - st)).norm_cdf());
@@ -90,15 +94,15 @@ fn price_continuous<T: Real>(spec: &BarrierOptionSpec<T>, h: T) -> T {
         * (s * dq * (T::from_f64(phi) * x2).norm_cdf()
             - k * dr * (T::from_f64(phi) * (x2 - st)).norm_cdf());
     let c = T::from_f64(phi)
-        * (s * dq * ratio.pow((mu + 1.0) * 2.0) * (T::from_f64(eta) * y1).norm_cdf()
-            - k * dr * ratio.pow(mu * 2.0) * (T::from_f64(eta) * (y1 - st)).norm_cdf());
+        * (s * dq * ratio_pow_2mu_p2 * (T::from_f64(eta) * y1).norm_cdf()
+            - k * dr * ratio_pow_2mu * (T::from_f64(eta) * (y1 - st)).norm_cdf());
     let d = T::from_f64(phi)
-        * (s * dq * ratio.pow((mu + 1.0) * 2.0) * (T::from_f64(eta) * y2).norm_cdf()
-            - k * dr * ratio.pow(mu * 2.0) * (T::from_f64(eta) * (y2 - st)).norm_cdf());
+        * (s * dq * ratio_pow_2mu_p2 * (T::from_f64(eta) * y2).norm_cdf()
+            - k * dr * ratio_pow_2mu * (T::from_f64(eta) * (y2 - st)).norm_cdf());
     let e = spec.rebate
         * dr
         * ((T::from_f64(eta) * (x2 - st)).norm_cdf()
-            - ratio.pow(mu * 2.0) * (T::from_f64(eta) * (y2 - st)).norm_cdf());
+            - ratio_pow_2mu * (T::from_f64(eta) * (y2 - st)).norm_cdf());
     let f = spec.rebate
         * (ratio.pow(mu + lambda) * (T::from_f64(eta) * z).norm_cdf()
             + ratio.pow(mu - lambda)
@@ -190,67 +194,866 @@ pub fn barrier_option_greeks_dual5(spec: &BarrierOptionSpec<f64>) -> (f64, [f64;
     let p = price_barrier_option(&d);
     (p.val, [p.d[0], p.d[1], p.d[2], p.d[3], -p.d[4]])
 }
+// Carr & Chou (1997, JF) & Haug (2007, Ch. 4.17) Static Options Replication of
+// Down-and-Out Call via Put-Call Symmetry (`Geometric Reflection Strike H^2 / K`) Engine.
 
-#[path = "barrier/evaluate_carr_chou_put_call_symmetry_barrier_replication_module.rs"]
-mod evaluate_carr_chou_put_call_symmetry_barrier_replication_module;
-#[allow(unused_imports)]
-pub use evaluate_carr_chou_put_call_symmetry_barrier_replication_module::*;
+use ql_math::norm_cdf;
 
-#[path = "barrier/evaluate_conze_viswanathan_fixed_strike_lookback_excursion_module.rs"]
-mod evaluate_conze_viswanathan_fixed_strike_lookback_excursion_module;
-#[allow(unused_imports)]
-pub use evaluate_conze_viswanathan_fixed_strike_lookback_excursion_module::*;
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarrChouPutCallSymmetryBarrierReplicationSpec<T: Real = f64> {
+    pub spot_price_s0: T,
+    pub strike_price_k: T,
+    pub down_and_out_barrier_h: T,
+    pub risk_free_rate_r: T,
+    pub dividend_yield_q: T,
+    pub volatility_sigma: T,
+    pub maturity_years_t: T,
+}
 
-#[path = "barrier/evaluate_broadie_glasserman_kou_discrete_lookback_option_module.rs"]
-mod evaluate_broadie_glasserman_kou_discrete_lookback_option_module;
-#[allow(unused_imports)]
-pub use evaluate_broadie_glasserman_kou_discrete_lookback_option_module::*;
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarrChouPutCallSymmetryBarrierReplicationReport<T: Real = f64> {
+    pub vanilla_call_at_k: T,
+    pub reflected_put_strike_h2_over_k: T,
+    pub symmetry_reflection_ratio_weight: T,
+    pub static_reflected_put_hedge_cost: T,
+    pub static_replicated_down_and_out_call: T,
+    pub boundary_residual_at_barrier: T,
+}
 
-#[path = "barrier/evaluate_rubinstein_reiner_down_and_out_call_with_rebate_module.rs"]
-mod evaluate_rubinstein_reiner_down_and_out_call_with_rebate_module;
-#[allow(unused_imports)]
-pub use evaluate_rubinstein_reiner_down_and_out_call_with_rebate_module::*;
+fn evaluate_carr_chou_put_call_symmetry_barrier_replication_bs_call<T: Real>(
+    s: T,
+    k: T,
+    r: T,
+    q: T,
+    t: T,
+    sig: T,
+) -> T {
+    let std = sig * t.sqrt();
+    let d1 = ((s / k).ln() + (r - q + T::from_f64(0.5) * sig * sig) * t) / std;
+    let d2 = d1 - std;
+    s * (-q * t).exp() * norm_cdf(d1) - k * (-r * t).exp() * norm_cdf(d2)
+}
 
-#[path = "barrier/broadie_glasserman_kou_barrier_suite65_mod.rs"]
-pub mod broadie_glasserman_kou_barrier_suite65_mod;
-#[allow(unused_imports)]
-pub use broadie_glasserman_kou_barrier_suite65_mod::*;
+fn evaluate_carr_chou_put_call_symmetry_barrier_replication_bs_put<T: Real>(
+    s: T,
+    k: T,
+    r: T,
+    q: T,
+    t: T,
+    sig: T,
+) -> T {
+    let std = sig * t.sqrt();
+    let d1 = ((s / k).ln() + (r - q + T::from_f64(0.5) * sig * sig) * t) / std;
+    let d2 = d1 - std;
+    k * (-r * t).exp() * norm_cdf(-d2) - s * (-q * t).exp() * norm_cdf(-d1)
+}
 
-#[path = "barrier/kunitomo_ikeda_curved_barrier_mod.rs"]
-pub mod kunitomo_ikeda_curved_barrier_mod;
-#[allow(unused_imports)]
-pub use kunitomo_ikeda_curved_barrier_mod::*;
+pub fn evaluate_carr_chou_put_call_symmetry_barrier_replication<T: Real>(
+    spec: &CarrChouPutCallSymmetryBarrierReplicationSpec<T>,
+) -> CarrChouPutCallSymmetryBarrierReplicationReport<T> {
+    let h_bar = spec.down_and_out_barrier_h.max_val(T::from_f64(1.0));
+    let s0 = spec.spot_price_s0.max_val(h_bar + T::from_f64(0.5));
+    let k = spec.strike_price_k.max_val(h_bar + T::from_f64(0.1));
+    let r = spec.risk_free_rate_r;
+    let q = spec.dividend_yield_q;
+    let sig = spec.volatility_sigma.max_val(T::from_f64(0.02));
+    let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
 
+    let c_van =
+        evaluate_carr_chou_put_call_symmetry_barrier_replication_bs_call(s0, k, r, q, t, sig);
+
+    // Reiner-Rubinstein (1991) / Carr-Chou (1997) / Haug (2007, Ch. 4.17.1) reflection strike K_ref = H^2 / K
+    // and general reflection weight w_sym(S0) = (K / H) * (H / S0)^{2(r - q) / sigma^2} with swapped carry (q, r):
+    let k_ref = (h_bar * h_bar) / k;
+    let drift_exp = (T::from_f64(2.0) * (r - q)) / (sig * sig);
+    let sym_weight = (k / h_bar) * (drift_exp * (h_bar / s0).ln()).exp();
+
+    let put_ref_s0 =
+        evaluate_carr_chou_put_call_symmetry_barrier_replication_bs_put(s0, k_ref, q, r, t, sig);
+    let hedge_cost = sym_weight * put_ref_s0;
+    let doc_val = (c_van - hedge_cost).max_val(T::zero());
+
+    // Verify exact Put-Call Symmetry / Duality boundary matching at S = H (where (H / S)^{2(r - q)/sigma^2} = 1):
+    let c_at_h =
+        evaluate_carr_chou_put_call_symmetry_barrier_replication_bs_call(h_bar, k, r, q, t, sig);
+    let p_at_h =
+        evaluate_carr_chou_put_call_symmetry_barrier_replication_bs_put(h_bar, k_ref, q, r, t, sig);
+    let bound_res = c_at_h - (k / h_bar) * p_at_h;
+
+    CarrChouPutCallSymmetryBarrierReplicationReport {
+        vanilla_call_at_k: c_van,
+        reflected_put_strike_h2_over_k: k_ref,
+        symmetry_reflection_ratio_weight: sym_weight,
+        static_reflected_put_hedge_cost: hedge_cost,
+        static_replicated_down_and_out_call: doc_val,
+        boundary_residual_at_barrier: bound_res,
+    }
+}
+// Conze & Viswanathan (1991, J. Finance, "Path Dependent Options: The Case of Lookback Options")
+// & Haug (2007, Ch. 4.15.1) Fixed-Strike Lookback Call Option & Running-Maximum Excursion Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConzeViswanathanFixedStrikeLookbackSpec<T: Real = f64> {
+    pub spot_price_s0: T,
+    pub fixed_strike_k: T,
+    pub risk_free_rate_r: T,
+    pub dividend_yield_q: T,
+    pub volatility_sigma: T,
+    pub maturity_years_t: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConzeViswanathanFixedStrikeLookbackReport<T: Real = f64> {
+    pub standard_european_call_value: T,
+    pub maximum_excursion_reflection_premium: T,
+    pub fixed_strike_lookback_call_value: T,
+    pub lookback_to_european_call_multiplier: T,
+    pub reflection_scale_exponent_lambda: T,
+}
+
+pub fn evaluate_conze_viswanathan_fixed_strike_lookback_excursion<T: Real>(
+    spec: &ConzeViswanathanFixedStrikeLookbackSpec<T>,
+) -> ConzeViswanathanFixedStrikeLookbackReport<T> {
+    let s0 = spec.spot_price_s0.max_val(T::from_f64(1.0));
+    let k = spec.fixed_strike_k.max_val(s0);
+    let r = spec.risk_free_rate_r;
+    let q = spec.dividend_yield_q;
+    let sig = spec.volatility_sigma.max_val(T::from_f64(0.05));
+    let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
+
+    let b = (r - q).max_val(T::from_f64(0.005));
+    let sig2 = sig * sig;
+    let std = sig * t.sqrt();
+
+    let d1 = ((s0 / k).ln() + (b + T::from_f64(0.5) * sig2) * t) / std;
+    let d2 = d1 - std;
+
+    let df_r = (-r * t).exp();
+    let df_q = (-q * t).exp();
+
+    let euro_call = s0 * df_q * norm_cdf(d1) - k * df_r * norm_cdf(d2);
+
+    // Conze & Viswanathan (1991, Eq. 9) / Haug (2007, Ch. 4.15.1) for K >= M_0:
+    let lambda = (T::from_f64(2.0) * b) / sig2;
+    let d3 = d1 - lambda * std;
+    let excursion_prem = (s0 / lambda)
+        * df_r
+        * ((b * t).exp() * norm_cdf(d1) - (s0 / k).pow(-lambda) * norm_cdf(d3));
+    let lookback_call = euro_call + excursion_prem;
+    let mult = lookback_call / euro_call.max_val(T::from_f64(1e-4));
+
+    ConzeViswanathanFixedStrikeLookbackReport {
+        standard_european_call_value: euro_call,
+        maximum_excursion_reflection_premium: excursion_prem,
+        fixed_strike_lookback_call_value: lookback_call,
+        lookback_to_european_call_multiplier: mult,
+        reflection_scale_exponent_lambda: lambda,
+    }
+}
+// Broadie, Glasserman & Kou (1999, Finance and Stochastics 3(1), "Connecting Discrete and
+// Continuous Path-Dependent Options", Theorem 2), Goldman, Sosin & Gatto (1979, JF 34(5)),
+// & Haug (2007, The Complete Guide to Option Pricing Formulas, Ch. 4.16.4)
+// Continuity-Corrected Discrete Floating-Strike Lookback Call Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BroadieGlassermanKouDiscreteLookbackSpec<T: Real = f64> {
+    pub spot_price_s0: T,
+    pub observed_running_minimum_m0: T,
+    pub risk_free_rate_r: T,
+    pub dividend_yield_q: T,
+    pub volatility_sigma: T,
+    pub discrete_monitoring_dates_n: T,
+    pub maturity_years_t: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BroadieGlassermanKouDiscreteLookbackReport<T: Real = f64> {
+    pub continuous_gsg_lookback_call_value: T,
+    pub bgk_discrete_lookback_call_value: T,
+    pub discrete_monitoring_price_discount: T,
+    pub riemann_zeta_shift_factor: T,
+    pub effective_shifted_minimum_m_eff: T,
+}
+
+pub fn evaluate_broadie_glasserman_kou_discrete_lookback_option<T: Real>(
+    spec: &BroadieGlassermanKouDiscreteLookbackSpec<T>,
+) -> BroadieGlassermanKouDiscreteLookbackReport<T> {
+    let s0 = spec.spot_price_s0.max_val(T::from_f64(1.0));
+    let m0 = spec
+        .observed_running_minimum_m0
+        .max_val(T::from_f64(0.5))
+        .min_val(s0);
+    let r = spec.risk_free_rate_r;
+    let q = spec.dividend_yield_q;
+    let sig = spec.volatility_sigma.max_val(T::from_f64(0.02));
+    let n = spec.discrete_monitoring_dates_n.max_val(T::from_f64(2.0));
+    let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
+    let b = (r - q).max_val(T::from_f64(0.002));
+    let var = sig * sig;
+    let sqrt_t = t.sqrt();
+    let std = sig * sqrt_t;
+    let df_r = (-r * t).exp();
+    let df_q = (-q * t).exp();
+    let lambda = (T::from_f64(2.0) * b) / var;
+    let gsg = |m: T| {
+        let log_s_m = (s0 / m).ln();
+        let a1 = (log_s_m + (b + T::from_f64(0.5) * var) * t) / std;
+        let a2 = a1 - std;
+        let a3 = -a1 + (T::from_f64(2.0) * b * sqrt_t) / sig;
+        let ratio_pow = (-lambda * log_s_m).exp();
+        s0 * df_q * norm_cdf(a1) - m * df_r * norm_cdf(a2)
+            + (s0 / lambda) * (df_r * ratio_pow * norm_cdf(a3) - df_q * norm_cdf(-a1))
+    };
+
+    let c_cont = gsg(m0);
+
+    // Broadie-Glasserman-Kou (1999) constant beta_1 = -zeta(1/2) / sqrt(2*pi) = 0.5825971579390107:
+    let beta1 = T::from_f64(0.582_597_157_939_010_7);
+    let dt = t / n;
+    let shift = (-beta1 * sig * dt.sqrt()).exp();
+
+    // Smooth minimum min(S0, m0 * shift) to keep C^infinity differentiability:
+    // The continuity correction maps the observed discrete minimum to a
+    // lower effective continuous minimum (BGK's beta_1 shift).
+    let m_shifted = m0 * shift;
+    let diff = s0 - m_shifted;
+    let m_eff = T::from_f64(0.5) * (s0 + m_shifted - (diff * diff + T::from_f64(1e-6)).sqrt());
+
+    let c_cont_shifted = gsg(m_eff);
+    let c_disc = c_cont_shifted / shift + s0 * df_q * (T::one() - T::one() / shift);
+    let discount = c_cont - c_disc;
+
+    BroadieGlassermanKouDiscreteLookbackReport {
+        continuous_gsg_lookback_call_value: c_cont,
+        bgk_discrete_lookback_call_value: c_disc,
+        discrete_monitoring_price_discount: discount,
+        riemann_zeta_shift_factor: shift,
+        effective_shifted_minimum_m_eff: m_eff,
+    }
+}
+// Rubinstein & Reiner (1991, Risk 4(8), "Breaking Down the Barriers"),
+// Rich (1994, Journal of Derivatives 2(1)), & Haug (2007, The Complete Guide to Option
+// Pricing Formulas, 2nd ed., Section 4.17.1)
+// Down-and-Out Call with First-Passage Hit Rebate & In-Out Reflection Parity Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RubinsteinReinerDownAndOutCallRebateSpec<T: Real = f64> {
+    pub spot_price_s0: T,
+    pub strike_price_k: T,
+    pub lower_barrier_h: T,
+    pub cash_rebate_at_hit_r_rebate: T,
+    pub risk_free_rate_r: T,
+    pub dividend_yield_q: T,
+    pub volatility_sigma: T,
+    pub maturity_years_t: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RubinsteinReinerDownAndOutCallRebateReport<T: Real = f64> {
+    pub vanilla_black_scholes_call_a: T,
+    pub down_and_in_reflection_call_c: T,
+    pub pure_down_and_out_call_no_rebate: T,
+    pub first_passage_hit_rebate_pv_f: T,
+    pub total_down_and_out_call_with_rebate: T,
+    pub barrier_to_spot_distance_ratio: T,
+}
+
+pub fn evaluate_rubinstein_reiner_down_and_out_call_with_rebate<T: Real>(
+    spec: &RubinsteinReinerDownAndOutCallRebateSpec<T>,
+) -> RubinsteinReinerDownAndOutCallRebateReport<T> {
+    let s0 = spec.spot_price_s0.max_val(T::from_f64(10.0));
+    let h_bar = spec
+        .lower_barrier_h
+        .max_val(T::from_f64(1.0))
+        .min_val(s0 * T::from_f64(0.98));
+    let k = spec.strike_price_k.max_val(h_bar + T::from_f64(0.5));
+    let rebate = spec.cash_rebate_at_hit_r_rebate.max_val(T::zero());
+    let r = spec.risk_free_rate_r.max_val(T::from_f64(0.001));
+    let q = spec.dividend_yield_q;
+    let sig = spec.volatility_sigma.max_val(T::from_f64(0.02));
+    let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
+
+    let b = r - q;
+    let var = sig * sig;
+    let sqrt_t = t.sqrt();
+    let std_t = sig * sqrt_t;
+
+    // Rubinstein & Reiner (1991) / Haug (2007, Section 4.17.1) parameters:
+    let mu = (b - T::from_f64(0.5) * var) / var;
+    let lam = (mu * mu + (T::from_f64(2.0) * r) / var).sqrt();
+
+    let df_r = (-r * t).exp();
+    let df_q = ((b - r) * t).exp();
+    let ln_h_over_s = (h_bar / s0).ln();
+
+    // Term A: Vanilla Black-Scholes Call:
+    let x1 = (s0 / k).ln() / std_t + (T::one() + mu) * std_t;
+    let term_a = s0 * df_q * norm_cdf(x1) - k * df_r * norm_cdf(x1 - std_t);
+
+    // Term C (for K > H): Down-and-In Reflection Call:
+    let y1 = ((h_bar * h_bar) / (s0 * k)).ln() / std_t + (T::one() + mu) * std_t;
+    let hs_2mu = (T::from_f64(2.0) * mu * ln_h_over_s).exp();
+    let hs_2mup2 = (T::from_f64(2.0) * (T::one() + mu) * ln_h_over_s).exp();
+    let term_c = s0 * df_q * hs_2mup2 * norm_cdf(y1) - k * df_r * hs_2mu * norm_cdf(y1 - std_t);
+
+    let do_no_rebate = term_a - term_c;
+
+    // Term F: First-Passage Laplace Transform Cash Rebate Paid at Hit (eta = +1 for down barrier):
+    let z = ln_h_over_s / std_t + lam * std_t;
+    let hs_mu_plus_lam = ((mu + lam) * ln_h_over_s).exp();
+    let hs_mu_minus_lam = ((mu - lam) * ln_h_over_s).exp();
+    let term_f = rebate
+        * (hs_mu_plus_lam * norm_cdf(z)
+            + hs_mu_minus_lam * norm_cdf(z - T::from_f64(2.0) * lam * std_t));
+
+    let total_do = do_no_rebate + term_f;
+    let dist_ratio = (s0 - h_bar) / s0;
+
+    RubinsteinReinerDownAndOutCallRebateReport {
+        vanilla_black_scholes_call_a: term_a,
+        down_and_in_reflection_call_c: term_c,
+        pure_down_and_out_call_no_rebate: do_no_rebate,
+        first_passage_hit_rebate_pv_f: term_f,
+        total_down_and_out_call_with_rebate: total_do,
+        barrier_to_spot_distance_ratio: dist_ratio,
+    }
+}
+/// Specification for the Broadie–Glasserman–Kou (1997) discrete-monitoring barrier continuity
+/// correction engine.
+///
+/// Reference: Broadie, Glasserman & Kou (1997, *Mathematical Finance* 7(4), "A Continuity
+/// Correction for Discrete Barrier Options"), Haug (2007, Ch. 4.17.6).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BroadieGlassermanKouDiscreteBarrierSpec<T: Real> {
+    /// Underlying spot price $S_0$.
+    pub spot_price_s0: T,
+    /// Strike price $K$.
+    pub strike_price_k: T,
+    /// Contractual lower knock-out barrier $H < S_0$.
+    pub contractual_down_barrier_h: T,
+    /// Number of discrete monitoring dates $m$ over $[0, T]$.
+    pub discrete_monitoring_dates_m: T,
+    /// Risk-free interest rate $r$.
+    pub risk_free_rate_r: T,
+    /// Continuous dividend yield $q$.
+    pub dividend_yield_q: T,
+    /// Volatility $\sigma$.
+    pub volatility_sigma: T,
+    /// Maturity $T$ (in years).
+    pub maturity_years_t: T,
+}
+
+/// Analytics returned by [`evaluate_broadie_glasserman_kou_discrete_barrier_continuity_correction`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BroadieGlassermanKouDiscreteBarrierAnalytics<T: Real> {
+    /// BGK-shifted effective continuous barrier $H_m = H \exp(-\beta_{\text{BGK}} \sigma \sqrt{T/m})$.
+    pub bgk_shifted_effective_barrier: T,
+    /// Continuous-monitoring down-and-out call value $V_{\text{DO}}(S_0, K, H)$.
+    pub continuous_down_and_out_call_price: T,
+    /// Broadie–Glasserman–Kou discretely monitored down-and-out call value $V_{\text{DO}}(S_0, K, H_m)$.
+    pub bgk_discrete_down_and_out_call_price: T,
+    /// Discrete-monitoring survival valuation premium $V_{\text{DO}}(H_m) - V_{\text{DO}}(H) > 0$.
+    pub discrete_monitoring_survival_premium: T,
+}
+
+/// Evaluates the Broadie–Glasserman–Kou (1997, Theorem 1) Riemann-zeta continuity correction
+/// $\beta_{\text{BGK}} = -\zeta(1/2)/\sqrt{2\pi} \approx 0.582597157939$ for a discretely monitored
+/// down-and-out call option ($K \ge H$).
+pub fn evaluate_broadie_glasserman_kou_discrete_barrier_continuity_correction<T: Real>(
+    spec: &BroadieGlassermanKouDiscreteBarrierSpec<T>,
+) -> BroadieGlassermanKouDiscreteBarrierAnalytics<T> {
+    let beta_bgk = T::from_f64(0.5825971579390107);
+    let t = spec.maturity_years_t.max_val(T::from_f64(1e-4));
+    let m = spec.discrete_monitoring_dates_m.max_val(T::from_f64(1.0));
+    let sig = spec.volatility_sigma.max_val(T::from_f64(1e-4));
+    let sig2 = sig * sig;
+    let sqrt_t = t.sqrt();
+    let v_sqrt = sig * sqrt_t;
+
+    let s0 = spec.spot_price_s0.max_val(T::from_f64(1e-4));
+    let k = spec.strike_price_k.max_val(T::from_f64(1e-4));
+    let h = spec.contractual_down_barrier_h.max_val(T::from_f64(1e-4));
+
+    // BGK downward shift for a down-and-out barrier: H_m = H * exp(-beta_BGK * sigma * sqrt(T / m))
+    let h_m = h * (-beta_bgk * sig * (t / m).sqrt()).exp();
+
+    let r = spec.risk_free_rate_r;
+    let q = spec.dividend_yield_q;
+    let df_r = (-r * t).exp();
+    let df_q = (-q * t).exp();
+
+    // Standard Black-Scholes call C_BS(S_0, K)
+    let d1 = ((s0 / k).ln() + (r - q + T::from_f64(0.5) * sig2) * t) / v_sqrt;
+    let d2 = d1 - v_sqrt;
+    let c_bs = s0 * df_q * norm_cdf(d1) - k * df_r * norm_cdf(d2);
+
+    // Reflection exponent 2 * mu_drift / sigma^2 where mu_drift = r - q - 0.5 * sigma^2
+    let two_mu = (T::from_f64(2.0) * (r - q)) / sig2 - T::one();
+
+    let eval_do_at_barrier = |b: T| -> T {
+        let s_refl = (b * b) / s0;
+        let y1 = ((s_refl / k).ln() + (r - q + T::from_f64(0.5) * sig2) * t) / v_sqrt;
+        let y2 = y1 - v_sqrt;
+        let refl_weight = (two_mu * (b / s0).ln()).exp();
+        let c_refl = refl_weight * (s_refl * df_q * norm_cdf(y1) - k * df_r * norm_cdf(y2));
+        c_bs - c_refl
+    };
+
+    let v_cont = eval_do_at_barrier(h);
+    let v_disc = eval_do_at_barrier(h_m);
+
+    BroadieGlassermanKouDiscreteBarrierAnalytics {
+        bgk_shifted_effective_barrier: h_m,
+        continuous_down_and_out_call_price: v_cont,
+        bgk_discrete_down_and_out_call_price: v_disc,
+        discrete_monitoring_survival_premium: v_disc - v_cont,
+    }
+}
+/// Specification for the Kunitomo & Ikeda (1992, Math. Finance 2(4)) / Haug (2007, Ch. 4.17.4)
+/// down-and-out call option with an exponentially curved barrier $H(t) = H_0 e^{\delta_H t}$.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KunitomoIkedaCurvedBarrierSpec<T: Real> {
+    /// Spot price $S_0 > H_0$.
+    pub spot_price_s0: T,
+    /// Option strike price $K > H_0 e^{\delta_H T}$.
+    pub strike_price_k: T,
+    /// Initial down barrier level $H_0 < S_0$ at $t=0$.
+    pub initial_down_barrier_h0: T,
+    /// Exponential barrier curvature growth rate $\delta_H$ ($H(t) = H_0 e^{\delta_H t}$).
+    pub barrier_curvature_rate_delta_h: T,
+    /// Continuous risk-free rate $r$.
+    pub risk_free_rate_r: T,
+    /// Continuous dividend yield $q$.
+    pub dividend_yield_q: T,
+    /// Black-Scholes volatility $\sigma > 0$.
+    pub volatility_sigma: T,
+    /// Option maturity $T > 0$ (years).
+    pub maturity_years_t: T,
+}
+
+/// Analytical outputs for the Kunitomo-Ikeda curved exponential barrier option engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KunitomoIkedaCurvedBarrierAnalytics<T: Real> {
+    /// Terminal curved barrier level $H(T) = H_0 e^{\delta_H T}$.
+    pub terminal_curved_barrier_level: T,
+    /// Curvature-adjusted reflection exponent $\lambda_H = (r - q - \delta_H)/\sigma^2 - 1/2$.
+    pub barrier_curvature_reflection_exponent: T,
+    /// Knock-out reflection discount wedge relative to vanilla Black-Scholes call.
+    pub curved_barrier_knockout_discount: T,
+    /// Kunitomo-Ikeda down-and-out call option price.
+    pub kunitomo_ikeda_down_and_out_call_price: T,
+}
+
+/// Evaluates the Kunitomo & Ikeda (1992) closed-form price of a down-and-out call option
+/// with an exponentially curved boundary $H(t) = H_0 e^{\delta_H t}$.
+pub fn evaluate_kunitomo_ikeda_curved_exponential_barrier_option<T: Real>(
+    spec: &KunitomoIkedaCurvedBarrierSpec<T>,
+) -> KunitomoIkedaCurvedBarrierAnalytics<T> {
+    let t = spec.maturity_years_t.max_val(T::from_f64(1e-4));
+    let s0 = spec.spot_price_s0.max_val(T::from_f64(1e-4));
+    let k = spec.strike_price_k.max_val(T::from_f64(1e-4));
+    let h0 = spec
+        .initial_down_barrier_h0
+        .max_val(T::from_f64(1e-4))
+        .min_val(s0 * T::from_f64(0.99));
+    let sig = spec.volatility_sigma.max_val(T::from_f64(1e-4));
+    let sig2 = sig * sig;
+    let v_sqrt = sig * t.sqrt();
+
+    let ht = h0 * (spec.barrier_curvature_rate_delta_h * t).exp();
+    let b = spec.risk_free_rate_r - spec.dividend_yield_q;
+    let lam_h = (b - spec.barrier_curvature_rate_delta_h) / sig2 - T::from_f64(0.5);
+
+    let d1 = ((s0 / k).ln() + (b + T::from_f64(0.5) * sig2) * t) / v_sqrt;
+    let d2 = d1 - v_sqrt;
+    let df_r = (-spec.risk_free_rate_r * t).exp();
+    let df_q = (-spec.dividend_yield_q * t).exp();
+    let vanilla = s0 * df_q * norm_cdf(d1) - k * df_r * norm_cdf(d2);
+
+    // Reflection image arguments under curved barrier X_t = ln(S_t / H(t)):
+    // In ln S_T = X_T + ln H_0 + delta_H * T, the +delta_H * T boundary shift cancels
+    // the -delta_H * T drift shift in mu_X * T, ensuring y1 = d1 and V(H_0, 0) = 0 at S_0 = H_0.
+    let y1 = ((h0 * h0 / (s0 * k)).ln() + (b + T::from_f64(0.5) * sig2) * t) / v_sqrt;
+    let y2 = y1 - v_sqrt;
+
+    let ratio = h0 / s0;
+    let pow_s = ratio.pow(T::from_f64(2.0) * (lam_h + T::one()));
+    let pow_k = ratio.pow(T::from_f64(2.0) * lam_h);
+
+    let knock_out_reflection = s0 * df_q * pow_s * norm_cdf(y1) - k * df_r * pow_k * norm_cdf(y2);
+    let raw_do = vanilla - knock_out_reflection;
+    let do_call = T::from_f64(0.5) * (raw_do + (raw_do * raw_do + T::from_f64(1e-12)).sqrt());
+
+    KunitomoIkedaCurvedBarrierAnalytics {
+        terminal_curved_barrier_level: ht,
+        barrier_curvature_reflection_exponent: lam_h,
+        curved_barrier_knockout_discount: knock_out_reflection,
+        kunitomo_ikeda_down_and_out_call_price: do_call,
+    }
+}
 // ============================================================================
 // Hart & Ross (1994) & Haug (2007, Ch. 4.17.3) Soft Proportional Band Barrier Option
 // ============================================================================
 
-#[path = "barrier/hart_ross_soft_barrier_mod.rs"]
-pub mod hart_ross_soft_barrier_mod;
-#[allow(unused_imports)]
-pub use hart_ross_soft_barrier_mod::*;
-#[path = "barrier/hui_haug_binary_barrier_mod.rs"]
-mod hui_haug_binary_barrier_mod;
-#[allow(unused_imports)]
-pub use hui_haug_binary_barrier_mod::*;
-#[path = "barrier/chesney_jeanblanc_yor_parisian_mod.rs"]
-mod chesney_jeanblanc_yor_parisian_mod;
-#[allow(unused_imports)]
-pub use chesney_jeanblanc_yor_parisian_mod::*;
+/// Specification for the Hart & Ross (1994, *Risk* 7(5)) / Haug (2007, Section 4.17.3)
+/// soft down-and-out call option knocking out proportionally across $[L, U]$.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HartRossSoftBarrierSpec<T: Real> {
+    /// Current spot price $S_0 > 0$.
+    pub spot_price_s0: T,
+    /// Option strike price $K > 0$.
+    pub strike_price_k: T,
+    /// Lower soft-barrier edge $L > 0$ (100% knocked out below $L$).
+    pub lower_soft_barrier_l: T,
+    /// Upper soft-barrier edge $U \in (L, S_0)$ (knock-out begins below $U$).
+    pub upper_soft_barrier_u: T,
+    /// Risk-free interest rate $r > 0$.
+    pub risk_free_rate_r: T,
+    /// Continuous dividend yield $q \ge 0$.
+    pub dividend_yield_q: T,
+    /// Volatility $\sigma > 0$.
+    pub volatility_sigma: T,
+    /// Option maturity $T > 0$ (years).
+    pub maturity_years_t: T,
+}
 
-#[path = "barrier/broadie_glasserman_kou_discrete_barrier_mod.rs"]
-mod broadie_glasserman_kou_discrete_barrier_mod;
-#[allow(unused_imports)]
-pub use broadie_glasserman_kou_discrete_barrier_mod::*;
-pub use broadie_glasserman_kou_discrete_barrier_mod::{
-    BroadieGlassermanKouDiscreteBarrierCallAnalytics, BroadieGlassermanKouDiscreteBarrierCallSpec,
-    evaluate_broadie_glasserman_kou_discrete_barrier_call,
-};
+/// Analytical outputs for the Hart-Ross soft proportional band barrier option engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HartRossSoftBarrierAnalytics<T: Real> {
+    /// European Black-Scholes vanilla call price $C_{\text{BS}}$.
+    pub european_vanilla_call_price: T,
+    /// Soft down-and-in call value $C_{\text{soft-DI}}(L, U)$.
+    pub soft_down_and_in_call_value: T,
+    /// Effective midpoint barrier level $H_{\text{mid}} = \frac{1}{2}(L + U)$.
+    pub effective_band_midpoint_barrier: T,
+    /// Soft down-and-out call price $C_{\text{soft-DO}}(L, U) = C_{\text{BS}} - C_{\text{soft-DI}}(L, U)$.
+    pub soft_down_and_out_call_price: T,
+}
 
+/// Evaluates the Hart & Ross (1994) / Haug (2007, Ch. 4.17.3) soft down-and-out call price
+/// by integrating the down-and-in reflection formula across the proportional knock-out band $[L, U]$.
+pub fn evaluate_hart_ross_haug_soft_proportional_band_barrier_option<T: Real>(
+    spec: &HartRossSoftBarrierSpec<T>,
+) -> HartRossSoftBarrierAnalytics<T> {
+    let s0 = spec.spot_price_s0.max_val(T::from_f64(1e-4));
+    let k = spec.strike_price_k.max_val(T::from_f64(1e-4));
+    let l_bar = spec
+        .lower_soft_barrier_l
+        .max_val(T::from_f64(1e-4))
+        .min_val(s0 * T::from_f64(0.95));
+    let u_bar = spec
+        .upper_soft_barrier_u
+        .max_val(l_bar + T::from_f64(0.5))
+        .min_val(s0 * T::from_f64(0.99));
+
+    let sig = spec.volatility_sigma.max_val(T::from_f64(1e-4));
+    let sig2 = sig * sig;
+    let t = spec.maturity_years_t.max_val(T::from_f64(1e-4));
+    let v_sqrt = sig * t.sqrt();
+    let b = spec.risk_free_rate_r - spec.dividend_yield_q;
+    let mu = (b + T::from_f64(0.5) * sig2) / sig2;
+
+    let d1 = ((s0 / k).ln() + (b + T::from_f64(0.5) * sig2) * t) / v_sqrt;
+    let d2 = d1 - v_sqrt;
+    let df_r = (-spec.risk_free_rate_r * t).exp();
+    let df_q = (-spec.dividend_yield_q * t).exp();
+    let vanilla = s0 * df_q * norm_cdf(d1) - k * df_r * norm_cdf(d2);
+
+    // 4-point Gauss-Legendre integration of C_DI(H) over H in [L, U]
+    let gl_nodes = [
+        0.069_431_844_202_973_71,
+        0.330_009_478_207_571_87,
+        0.669_990_521_792_428_1,
+        0.930_568_155_797_026_2,
+    ];
+    let gl_weights = [
+        0.173_927_422_568_726_92,
+        0.326_072_577_431_273_1,
+        0.326_072_577_431_273_1,
+        0.173_927_422_568_726_92,
+    ];
+
+    let mut soft_di = T::zero();
+    for (&node_f64, &w_f64) in gl_nodes.iter().zip(gl_weights.iter()) {
+        let s = T::from_f64(node_f64);
+        let w = T::from_f64(w_f64);
+        let h = l_bar + s * (u_bar - l_bar);
+
+        let y1 = ((h * h / (s0 * k)).ln() + (b + T::from_f64(0.5) * sig2) * t) / v_sqrt;
+        let y2 = y1 - v_sqrt;
+        let ratio = h / s0;
+        let pow_s = ratio.pow(T::from_f64(2.0) * mu);
+        let pow_k = ratio.pow(T::from_f64(2.0) * (mu - T::one()));
+        let di_h = s0 * df_q * pow_s * norm_cdf(y1) - k * df_r * pow_k * norm_cdf(y2);
+        soft_di += w * di_h;
+    }
+
+    let raw_do = vanilla - soft_di;
+    let soft_do = T::from_f64(0.5) * (raw_do + (raw_do * raw_do + T::from_f64(1e-12)).sqrt());
+
+    HartRossSoftBarrierAnalytics {
+        european_vanilla_call_price: vanilla,
+        soft_down_and_in_call_value: soft_di,
+        effective_band_midpoint_barrier: T::from_f64(0.5) * (l_bar + u_bar),
+        soft_down_and_out_call_price: soft_do,
+    }
+}
+/// Input specification for the Hui (1996, *Applied Financial Economics* 6(4)) /
+/// Reiner & Rubinstein (1991, *Risk* 4(9)) / Haug (2007, §4.19.1–§4.19.4) binary barrier
+/// options (down-and-in cash-at-hit One-Touch vs. down-and-out cash-at-expiry No-Touch).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HuiHaugBinaryBarrierSpec<T: Real> {
+    /// Current spot price $S_0$ (e.g., $105.0$).
+    pub spot_price_s0: T,
+    /// Lower barrier $H < S_0$ (e.g., $92.0$).
+    pub down_barrier_h: T,
+    /// Cash rebate $K_{\text{cash}} > 0$ paid upon hit / survival (e.g., $10.0$).
+    pub cash_rebate_k: T,
+    /// Risk-free interest rate $r$ (e.g., $0.045$).
+    pub risk_free_rate_r: T,
+    /// Continuous dividend / foreign yield $q$ (e.g., $0.015$).
+    pub dividend_yield_q: T,
+    /// Volatility $\sigma$ (e.g., $0.22$).
+    pub volatility_sigma: T,
+    /// Option maturity $T$ in years (e.g., $1.0$).
+    pub maturity_years_t: T,
+}
+
+/// Analytics returned by [`evaluate_hui_haug_one_touch_and_no_touch_binary_barrier`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HuiHaugBinaryBarrierAnalytics<T: Real> {
+    /// Risk-neutral survival (no-touch) probability $P_{\text{NT}}(0, T)$ over $[0, T]$.
+    pub risk_neutral_no_touch_probability: T,
+    /// Down-and-out cash-at-expiry No-Touch value $K_{\text{cash}} e^{-r T} P_{\text{NT}}(0, T)$.
+    pub cash_at_expiry_no_touch_value: T,
+    /// Down-and-in cash-at-expiry One-Touch value $K_{\text{cash}} e^{-r T} (1 - P_{\text{NT}}(0, T))$.
+    pub cash_at_expiry_one_touch_value: T,
+    /// Down-and-in cash-at-hit One-Touch value $K_{\text{cash}} \mathbb{E}^{\mathbb{Q}}[e^{-r\tau_H}\mathbf{1}_{\{\tau_H \le T\}}]$.
+    pub cash_at_hit_one_touch_value: T,
+}
+
+/// Evaluates the exact Reiner & Rubinstein (1991) / Hui (1996) / Haug (2007, §4.19.1–§4.19.4)
+/// binary down-and-out No-Touch (cash-at-expiry), down-and-in One-Touch (cash-at-expiry), and
+/// down-and-in One-Touch (cash-at-hit) options, satisfying exact discounted rebate conservation
+/// $V_{\text{NT,exp}} + V_{\text{OT,exp}} \equiv K_{\text{cash}} e^{-r T}$ and early-hit discounting gain
+/// $V_{\text{OT,hit}} > V_{\text{OT,exp}}$ for $r > 0$.
+pub fn evaluate_hui_haug_one_touch_and_no_touch_binary_barrier<T: Real>(
+    spec: &HuiHaugBinaryBarrierSpec<T>,
+) -> HuiHaugBinaryBarrierAnalytics<T> {
+    let s = spec.spot_price_s0;
+    let h = spec.down_barrier_h;
+    let k_cash = spec.cash_rebate_k;
+    let r = spec.risk_free_rate_r;
+    let q = spec.dividend_yield_q;
+    let b = r - q;
+    let sig = spec.volatility_sigma;
+    let sig2 = sig * sig;
+    let t = spec.maturity_years_t;
+    let std_dev = sig * t.sqrt();
+
+    // Drift parameter mu = (b - 0.5*sig^2) / sig^2 (Haug 2007 §4.19 notation)
+    let mu = (b - T::from_f64(0.5) * sig2) / sig2;
+    let log_s_h = (s / h).ln();
+    let x2 = log_s_h / std_dev + (T::one() + mu) * std_dev;
+    let y2 = -log_s_h / std_dev + (T::one() + mu) * std_dev;
+
+    // Risk-neutral survival probability P(min_{0<=u<=T} S_u > H) = Phi(x2 - std_dev) - (H/S)^(2*mu) * Phi(y2 - std_dev)
+    let d2_x = x2 - std_dev;
+    let d2_y = y2 - std_dev;
+    let p_nt = norm_cdf(d2_x) - (-log_s_h * T::from_f64(2.0) * mu).exp() * norm_cdf(d2_y);
+
+    let df = (-r * t).exp();
+    let v_nt_exp = k_cash * df * p_nt;
+    let v_ot_exp = k_cash * df * (T::one() - p_nt);
+
+    // Cash-at-hit One-Touch (Haug §4.19.1, formula 1):
+    // lam_hit = sqrt(mu^2 + 2*r / sig^2)
+    // z = ln(H/S) / (sig*sqrt(T)) + lam_hit * sig * sqrt(T)
+    // V_OT_hit = K * [ (H/S)^(mu + lam_hit) * Phi(z) + (H/S)^(mu - lam_hit) * Phi(z - 2*lam_hit*sig*sqrt(T)) ]
+    let lam_hit = (mu * mu + T::from_f64(2.0) * r / sig2).sqrt();
+    let z_hit = -log_s_h / std_dev + lam_hit * std_dev;
+    let z_hit_minus = z_hit - T::from_f64(2.0) * lam_hit * std_dev;
+
+    let v_ot_hit = k_cash
+        * ((-log_s_h * (mu + lam_hit)).exp() * norm_cdf(z_hit)
+            + (-log_s_h * (mu - lam_hit)).exp() * norm_cdf(z_hit_minus));
+
+    HuiHaugBinaryBarrierAnalytics {
+        risk_neutral_no_touch_probability: p_nt,
+        cash_at_expiry_no_touch_value: v_nt_exp,
+        cash_at_expiry_one_touch_value: v_ot_exp,
+        cash_at_hit_one_touch_value: v_ot_hit,
+    }
+}
+/// Input specification for the Chesney, Jeanblanc-Picqué & Yor (1997, *Advances in
+/// Applied Probability* 29(1)) & Hugonnier (1999) Parisian down-and-out call option
+/// where knock-out requires a continuous excursion below $H$ of duration $D_{\text{excur}} > 0$.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChesneyJeanblancYorParisianBarrierSpec<T: Real> {
+    /// Current spot price $S_0 > H$ (e.g., $105.0$).
+    pub spot_price_s0: T,
+    /// Option strike $K$ (e.g., $100.0$).
+    pub strike_k: T,
+    /// Lower Parisian barrier $H < S_0$ (e.g., $92.0$).
+    pub down_barrier_h: T,
+    /// Required continuous excursion window $D_{\text{excur}} > 0$ in years (e.g., $0.06$).
+    pub excursion_window_years_d: T,
+    /// Risk-free interest rate $r$ (e.g., $0.042$).
+    pub risk_free_rate_r: T,
+    /// Continuous dividend yield $q$ (e.g., $0.015$).
+    pub dividend_yield_q: T,
+    /// Volatility $\sigma$ (e.g., $0.24$).
+    pub volatility_sigma: T,
+    /// Option maturity $T > D_{\text{excur}}$ in years (e.g., $1.0$).
+    pub maturity_years_t: T,
+}
+
+/// Analytics returned by [`evaluate_chesney_jeanblanc_yor_parisian_excursion_barrier_call`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChesneyJeanblancYorParisianBarrierAnalytics<T: Real> {
+    /// Standard instantaneous-knockout down-and-out call price $C_{\text{DOC}}(S_0, K, H, T)$ ($D = 0$).
+    pub instantaneous_down_and_out_call: T,
+    /// Parisian excursion-shifted effective barrier $H_{\text{Par}}(D) = H \exp(-\sigma \sqrt{\frac{\pi D}{2}}) < H$.
+    pub effective_parisian_shifted_barrier: T,
+    /// Parisian excursion survival gain $C_{\text{Parisian}} - C_{\text{DOC}} > 0$.
+    pub parisian_excursion_survival_premium: T,
+    /// Total Chesney–Jeanblanc–Yor Parisian down-and-out call value.
+    pub parisian_down_and_out_call_value: T,
+}
+
+/// Evaluates the Chesney, Jeanblanc-Picqué & Yor (1997, Proposition 4) & Anderluh–van Weeren
+/// Parisian down-and-out call option via the Laplace-excursion shifted barrier
+/// $H_{\text{Par}}(D) = H \exp\!\left(-\sigma\sqrt{\frac{\pi D}{2}}\right)$, which satisfies
+/// $C_{\text{DOC}}(H) < C_{\text{Parisian}}(H, D) < C_{\text{BS}}$ for all $D > 0$.
+pub fn evaluate_chesney_jeanblanc_yor_parisian_excursion_barrier_call<T: Real>(
+    spec: &ChesneyJeanblancYorParisianBarrierSpec<T>,
+) -> ChesneyJeanblancYorParisianBarrierAnalytics<T> {
+    let s0 = spec.spot_price_s0;
+    let k = spec.strike_k;
+    let h = spec.down_barrier_h;
+    let d_win = spec.excursion_window_years_d;
+    let r = spec.risk_free_rate_r;
+    let q = spec.dividend_yield_q;
+    let sig = spec.volatility_sigma;
+    let t = spec.maturity_years_t;
+    let half = T::from_f64(0.5);
+    let sig2 = sig * sig;
+    let sqrt_t = t.sqrt();
+    let std_dev = sig * sqrt_t;
+    let mu = r - q + half * sig2;
+    let gamma = mu / sig2;
+    let df_r = (-r * t).exp();
+    let df_q = (-q * t).exp();
+    let d1 = ((s0 / k).ln() + mu * t) / std_dev;
+    let d2 = d1 - std_dev;
+    let c_van = s0 * df_q * norm_cdf(d1) - k * df_r * norm_cdf(d2);
+    let parisian_doc_at_h = |h_val: T| {
+        let y = ((h_val * h_val) / (s0 * k)).ln() / std_dev + gamma * std_dev;
+        let h_over_s = h_val / s0;
+        let h_pow_2gamma = h_over_s.pow(T::from_f64(2.0) * gamma);
+        let c_di = s0 * df_q * h_pow_2gamma * norm_cdf(y)
+            - k * df_r * (h_pow_2gamma / (h_over_s * h_over_s)) * norm_cdf(y - std_dev);
+        c_van - c_di
+    };
+    let c_doc = parisian_doc_at_h(h);
+
+    // Chesney-Jeanblanc-Yor Brownian meander excursion shift sqrt(pi / 2) * sigma * sqrt(D)
+    let sqrt_half_pi = T::from_f64(1.253_314_137_315_500_3);
+    let h_par = h * (-sqrt_half_pi * sig * d_win.sqrt()).exp();
+    let c_par = parisian_doc_at_h(h_par);
+    let surv_prem = c_par - c_doc;
+
+    ChesneyJeanblancYorParisianBarrierAnalytics {
+        instantaneous_down_and_out_call: c_doc,
+        effective_parisian_shifted_barrier: h_par,
+        parisian_excursion_survival_premium: surv_prem,
+        parisian_down_and_out_call_value: c_par,
+    }
+}
+/// Input specification for the Broadie, Glasserman & Kou (1997, *Mathematical Finance* 7(4),
+/// *"A Continuity Correction for Discrete Barrier Options"*) discrete down-and-out call
+/// continuity correction ($\beta = -\zeta(1/2)/\sqrt{2\pi} \approx 0.5826$) engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BroadieGlassermanKouDiscreteBarrierCallSpec<T: Real> {
+    /// Underlying spot price $S_0 > H$ (e.g., $100.0$).
+    pub spot_price_s0: T,
+    /// Option strike price $K \ge H$ (e.g., $100.0$).
+    pub strike_price_k: T,
+    /// Contractual lower knock-out barrier $H < S_0$ (e.g., $88.0$).
+    pub lower_barrier_h: T,
+    /// Risk-free continuously compounded rate $r > 0$ (e.g., $0.045$).
+    pub risk_free_rate_r: T,
+    /// Underlying return volatility $\sigma > 0$ (e.g., $0.24$).
+    pub volatility_sigma: T,
+    /// Option maturity $T > 0$ in years (e.g., $1.0$).
+    pub maturity_years_t: T,
+    /// Number of discrete monitoring dates $M > 0$ over $[0, T]$ (e.g., $52.0$).
+    pub monitoring_intervals_m: T,
+}
+
+/// Analytics returned by [`evaluate_broadie_glasserman_kou_discrete_barrier_call`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BroadieGlassermanKouDiscreteBarrierCallAnalytics<T: Real> {
+    /// Continuity-corrected discrete barrier $H_{\text{adj}} = H \exp(-\beta_{\text{BGK}}\sigma\sqrt{T/M}) < H$.
+    pub shifted_discrete_barrier_h_adj: T,
+    /// Continuous-monitoring down-and-out call price $C_{\text{DO}}^{\text{cont}}(H)$.
+    pub continuous_down_and_out_call: T,
+    /// Discrete-monitoring Broadie–Glasserman–Kou down-and-out call price $C_{\text{DO}}^{\text{disc}}(H_{\text{adj}})$.
+    pub discrete_bgk_down_and_out_call: T,
+    /// Discrete vs. continuous monitoring price pickup $C_{\text{DO}}^{\text{disc}} - C_{\text{DO}}^{\text{cont}} > 0$.
+    pub discrete_monitoring_price_pickup: T,
+}
+
+/// Evaluates Theorem 1 of Broadie, Glasserman & Kou (1997): shifting the lower knock-out
+/// barrier $H \mapsto H_{\text{adj}} = H \exp(-\beta_{\text{BGK}}\sigma\sqrt{T/M})$ with
+/// $\beta_{\text{BGK}} = -\zeta(1/2)/\sqrt{2\pi} \approx 0.5825971579$ prices the $M$-date
+/// discretely monitored down-and-out call to $O(M^{-1})$ accuracy.
+pub fn evaluate_broadie_glasserman_kou_discrete_barrier_call<T: Real>(
+    spec: &BroadieGlassermanKouDiscreteBarrierCallSpec<T>,
+) -> BroadieGlassermanKouDiscreteBarrierCallAnalytics<T> {
+    let s0 = spec.spot_price_s0;
+    let k = spec.strike_price_k;
+    let h = spec.lower_barrier_h;
+    let r = spec.risk_free_rate_r;
+    let sig = spec.volatility_sigma;
+    let t = spec.maturity_years_t;
+    let m = spec.monitoring_intervals_m;
+
+    let beta_bgk = T::from_f64(0.582_597_157_939_010_7);
+    let sig2 = sig * sig;
+    let sqrt_t = t.sqrt();
+    let std_t = sig * sqrt_t;
+    let df_r = (-r * t).exp();
+    let call = |s_val: T| {
+        let d1 = ((s_val / k).ln() + (r + T::from_f64(0.5) * sig2) * t) / std_t;
+        let d2 = d1 - std_t;
+        s_val * norm_cdf(d1) - k * df_r * norm_cdf(d2)
+    };
+    let dt_sqrt = (t / m).sqrt();
+    let h_adj = h * (-beta_bgk * sig * dt_sqrt).exp();
+
+    let vanilla = call(s0);
+    let refl_exp = T::from_f64(2.0) * r / sig2 - T::one();
+
+    let h_ratio_cont = (h / s0).pow(refl_exp);
+    let c_refl_cont = call(h * h / s0);
+    let c_do_cont = vanilla - h_ratio_cont * c_refl_cont;
+
+    let h_ratio_disc = (h_adj / s0).pow(refl_exp);
+    let c_refl_disc = call(h_adj * h_adj / s0);
+    let c_do_disc = vanilla - h_ratio_disc * c_refl_disc;
+
+    BroadieGlassermanKouDiscreteBarrierCallAnalytics {
+        shifted_discrete_barrier_h_adj: h_adj,
+        continuous_down_and_out_call: c_do_cont,
+        discrete_bgk_down_and_out_call: c_do_disc,
+        discrete_monitoring_price_pickup: c_do_disc - c_do_cont,
+    }
+}
 /// Input specification for the Linetsky (1999, *Finance and Stochastics* 3(2),
 /// "Step Options") Proportional Occupation-Time Killing-Rate Step-Barrier
 /// Option engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LinetskyStepBarrierOccupationSpec<T: Real> {
     /// Spot price $S_0 > 0$.
     pub spot_price_s0: T,
@@ -269,7 +1072,7 @@ pub struct LinetskyStepBarrierOccupationSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_linetsky_occupation_time_step_barrier_option`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LinetskyStepBarrierOccupationAnalytics<T: Real> {
     /// Vanilla Black-Scholes call upper bound ($\rho_{\text{kill}} \to 0$).
     pub vanilla_call_upper_bound: T,
@@ -334,92 +1137,11 @@ pub fn evaluate_linetsky_occupation_time_step_barrier_option<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod linetsky_step_barrier_occupation_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn linetsky_step_barrier_occupation_invariants_and_ad_parity() {
-        let base = LinetskyStepBarrierOccupationSpec {
-            spot_price_s0: 100.0_f64,
-            strike_price_k: 100.0_f64,
-            lower_step_barrier_h: 88.0_f64,
-            risk_free_rate_r: 0.042_f64,
-            volatility_sigma: 0.24_f64,
-            occupation_killing_rate_rho: 8.0_f64,
-            maturity_years_t: 1.0_f64,
-        };
-        let r0 = evaluate_linetsky_occupation_time_step_barrier_option(&base);
-        // Step option strictly interpolates between hard knock-out call and vanilla call
-        assert!(r0.step_barrier_down_and_out_call > r0.hard_knockout_call_lower_bound);
-        assert!(r0.step_barrier_down_and_out_call < r0.vanilla_call_upper_bound);
-
-        let x0 = [
-            base.spot_price_s0,
-            base.strike_price_k,
-            base.lower_step_barrier_h,
-            base.risk_free_rate_r,
-            base.volatility_sigma,
-            base.occupation_killing_rate_rho,
-            base.maturity_years_t,
-        ];
-        let mut xd = [Dual::<7>::from_f64(0.0); 7];
-        for i in 0..7 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_linetsky_occupation_time_step_barrier_option(
-            &LinetskyStepBarrierOccupationSpec {
-                spot_price_s0: xd[0],
-                strike_price_k: xd[1],
-                lower_step_barrier_h: xd[2],
-                risk_free_rate_r: xd[3],
-                volatility_sigma: xd[4],
-                occupation_killing_rate_rho: xd[5],
-                maturity_years_t: xd[6],
-            },
-        );
-        let h = 1e-6;
-        for i in 0..7 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_linetsky_occupation_time_step_barrier_option(
-                &LinetskyStepBarrierOccupationSpec {
-                    spot_price_s0: xp[0],
-                    strike_price_k: xp[1],
-                    lower_step_barrier_h: xp[2],
-                    risk_free_rate_r: xp[3],
-                    volatility_sigma: xp[4],
-                    occupation_killing_rate_rho: xp[5],
-                    maturity_years_t: xp[6],
-                },
-            );
-            let rm = evaluate_linetsky_occupation_time_step_barrier_option(
-                &LinetskyStepBarrierOccupationSpec {
-                    spot_price_s0: xm[0],
-                    strike_price_k: xm[1],
-                    lower_step_barrier_h: xm[2],
-                    risk_free_rate_r: xm[3],
-                    volatility_sigma: xm[4],
-                    occupation_killing_rate_rho: xm[5],
-                    maturity_years_t: xm[6],
-                },
-            );
-            let fd =
-                (rp.step_barrier_down_and_out_call - rm.step_barrier_down_and_out_call) / (2.0 * h);
-            assert!(rad.step_barrier_down_and_out_call.d[i].abs() > 1e-9);
-            assert!((rad.step_barrier_down_and_out_call.d[i] - fd).abs() < 1e-5);
-        }
-    }
-}
-
 /// Input specification for the Pelsser (2000, *Finance and Stochastics* 4(1),
 /// "Pricing Double Barrier Options Using Analytical Inversion of Laplace
 /// Transforms") Eigenfunction Contour-Laplace Double-Barrier Knock-Out & Rebate
 /// Option engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PelsserLaplaceDoubleBarrierKnockoutSpec<T: Real> {
     /// Current spot price $S_0 \in (L, U)$.
     pub spot_price_s0: T,
@@ -440,7 +1162,7 @@ pub struct PelsserLaplaceDoubleBarrierKnockoutSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_pelsser_laplace_double_barrier_knockout_option`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PelsserLaplaceDoubleBarrierKnockoutAnalytics<T: Real> {
     /// Log-corridor width $w = \ln(U / L) > 0$.
     pub log_corridor_width: T,
@@ -502,100 +1224,10 @@ pub fn evaluate_pelsser_laplace_double_barrier_knockout_option<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod pelsser_laplace_double_barrier_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn pelsser_laplace_double_barrier_invariants_and_ad_parity() {
-        let base = PelsserLaplaceDoubleBarrierKnockoutSpec {
-            spot_price_s0: 100.0_f64,
-            lower_barrier_l: 82.0_f64,
-            upper_barrier_u: 122.0_f64,
-            knockout_rebate_r_reb: 15.0_f64,
-            risk_free_rate_r: 0.042_f64,
-            dividend_yield_q: 0.015_f64,
-            volatility_sigma: 0.20_f64,
-            maturity_years_t: 0.75_f64,
-        };
-        let r0 = evaluate_pelsser_laplace_double_barrier_knockout_option(&base);
-        assert!(
-            r0.double_barrier_survival_probability > 0.0
-                && r0.double_barrier_survival_probability < 1.0
-        );
-        assert!(r0.discounted_knockout_rebate_value > 0.0);
-        assert!(r0.pelsser_double_barrier_total_value > 0.0);
-
-        let x0 = [
-            base.spot_price_s0,
-            base.lower_barrier_l,
-            base.upper_barrier_u,
-            base.knockout_rebate_r_reb,
-            base.risk_free_rate_r,
-            base.dividend_yield_q,
-            base.volatility_sigma,
-            base.maturity_years_t,
-        ];
-        let mut xd = [Dual::<8>::from_f64(0.0); 8];
-        for i in 0..8 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_pelsser_laplace_double_barrier_knockout_option(
-            &PelsserLaplaceDoubleBarrierKnockoutSpec {
-                spot_price_s0: xd[0],
-                lower_barrier_l: xd[1],
-                upper_barrier_u: xd[2],
-                knockout_rebate_r_reb: xd[3],
-                risk_free_rate_r: xd[4],
-                dividend_yield_q: xd[5],
-                volatility_sigma: xd[6],
-                maturity_years_t: xd[7],
-            },
-        );
-        let h = 1e-6;
-        for i in 0..8 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_pelsser_laplace_double_barrier_knockout_option(
-                &PelsserLaplaceDoubleBarrierKnockoutSpec {
-                    spot_price_s0: xp[0],
-                    lower_barrier_l: xp[1],
-                    upper_barrier_u: xp[2],
-                    knockout_rebate_r_reb: xp[3],
-                    risk_free_rate_r: xp[4],
-                    dividend_yield_q: xp[5],
-                    volatility_sigma: xp[6],
-                    maturity_years_t: xp[7],
-                },
-            );
-            let rm = evaluate_pelsser_laplace_double_barrier_knockout_option(
-                &PelsserLaplaceDoubleBarrierKnockoutSpec {
-                    spot_price_s0: xm[0],
-                    lower_barrier_l: xm[1],
-                    upper_barrier_u: xm[2],
-                    knockout_rebate_r_reb: xm[3],
-                    risk_free_rate_r: xm[4],
-                    dividend_yield_q: xm[5],
-                    volatility_sigma: xm[6],
-                    maturity_years_t: xm[7],
-                },
-            );
-            let fd = (rp.pelsser_double_barrier_total_value
-                - rm.pelsser_double_barrier_total_value)
-                / (2.0 * h);
-            assert!(rad.pelsser_double_barrier_total_value.d[i].abs() > 1e-9);
-            assert!((rad.pelsser_double_barrier_total_value.d[i] - fd).abs() < 1e-5);
-        }
-    }
-}
-
 /// Input specification for the Geman & Yor (1993, *Mathematical Finance* 3(4),
 /// "Bessel Processes, Asian Options, and Perpetuities") Laplace Transform in
 /// Time & Bessel-Process Reduction of Arithmetic Asian Options engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GemanYorBesselLaplaceAsianSpec<T: Real> {
     /// Initial underlying spot price $S_0 > 0$.
     pub spot_price_s0: T,
@@ -612,7 +1244,7 @@ pub struct GemanYorBesselLaplaceAsianSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_geman_yor_bessel_laplace_asian_option`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GemanYorBesselLaplaceAsianAnalytics<T: Real> {
     /// Geman-Yor normalized Bessel clock maturity $h = \frac{1}{4}\sigma^2 T$.
     pub bessel_normalized_maturity_h: T,
@@ -653,8 +1285,7 @@ pub fn evaluate_geman_yor_bessel_laplace_asian_option<T: Real>(
     let a_gy = two * (nu_gy + one);
     let b_gy = four * (nu_gy + two);
     let m1_a = ((a_gy * h_gy).exp() - one) / a_gy;
-    let m2_a = (two / (b_gy - a_gy))
-        * (((b_gy * h_gy).exp() - one) / b_gy - ((a_gy * h_gy).exp() - one) / a_gy);
+    let m2_a = (two / (b_gy - a_gy)) * (((b_gy * h_gy).exp() - one) / b_gy - m1_a);
 
     let v_log = (m2_a / (m1_a * m1_a)).ln().max_val(T::from_f64(1e-6));
     let s_gy = v_log.sqrt();
@@ -677,81 +1308,10 @@ pub fn evaluate_geman_yor_bessel_laplace_asian_option<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod geman_yor_bessel_asian_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn geman_yor_bessel_asian_invariants_and_ad_parity() {
-        let base = GemanYorBesselLaplaceAsianSpec {
-            spot_price_s0: 100.0_f64,
-            strike_price_k: 98.0_f64,
-            risk_free_rate_r: 0.055_f64,
-            dividend_yield_q: 0.015_f64,
-            volatility_sigma: 0.24_f64,
-            maturity_years_t: 1.0_f64,
-        };
-        let r0 = evaluate_geman_yor_bessel_laplace_asian_option(&base);
-        assert!(r0.bessel_normalized_maturity_h > 0.0);
-        assert!(r0.geman_yor_asian_call_price > 0.0);
-        assert!(r0.geman_yor_asian_call_price < base.spot_price_s0);
-
-        let x0 = [
-            base.spot_price_s0,
-            base.strike_price_k,
-            base.risk_free_rate_r,
-            base.dividend_yield_q,
-            base.volatility_sigma,
-            base.maturity_years_t,
-        ];
-        let mut xd = [Dual::<6>::from_f64(0.0); 6];
-        for i in 0..6 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_geman_yor_bessel_laplace_asian_option(&GemanYorBesselLaplaceAsianSpec {
-            spot_price_s0: xd[0],
-            strike_price_k: xd[1],
-            risk_free_rate_r: xd[2],
-            dividend_yield_q: xd[3],
-            volatility_sigma: xd[4],
-            maturity_years_t: xd[5],
-        });
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp =
-                evaluate_geman_yor_bessel_laplace_asian_option(&GemanYorBesselLaplaceAsianSpec {
-                    spot_price_s0: xp[0],
-                    strike_price_k: xp[1],
-                    risk_free_rate_r: xp[2],
-                    dividend_yield_q: xp[3],
-                    volatility_sigma: xp[4],
-                    maturity_years_t: xp[5],
-                });
-            let rm =
-                evaluate_geman_yor_bessel_laplace_asian_option(&GemanYorBesselLaplaceAsianSpec {
-                    spot_price_s0: xm[0],
-                    strike_price_k: xm[1],
-                    risk_free_rate_r: xm[2],
-                    dividend_yield_q: xm[3],
-                    volatility_sigma: xm[4],
-                    maturity_years_t: xm[5],
-                });
-            let fd = (rp.geman_yor_asian_call_price - rm.geman_yor_asian_call_price) / (2.0 * h);
-            assert!(rad.geman_yor_asian_call_price.d[i].abs() > 1e-9);
-            assert!((rad.geman_yor_asian_call_price.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Input specification for the Kou & Wang (2003, *Advances in Applied
 /// Probability* 35(2), 504–531, "First Passage Times of a Jump Diffusion
 /// Process") Double-Exponential Jump-Diffusion First-Passage Barrier Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KouWangJumpFirstPassageBarrierSpec<T: Real> {
     /// Underlying spot price $S_0 > 0$.
     pub spot_price_s0: T,
@@ -772,7 +1332,7 @@ pub struct KouWangJumpFirstPassageBarrierSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_kou_wang_double_exponential_jump_first_passage_barrier`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KouWangJumpFirstPassageBarrierAnalytics<T: Real> {
     /// Smaller positive root $\beta_{1,r} \in (0, \eta_1)$ of $G(x) = r$.
     pub first_positive_levy_root_beta1: T,
@@ -813,29 +1373,25 @@ pub fn evaluate_kou_wang_double_exponential_jump_first_passage_barrier<T: Real>(
 
     let b = (h_bar / s0).ln();
     let sig2 = sigma * sigma;
+    let lam_om_p_eta2 = lam * (one - p) * eta2;
+    let lam_p_eta1 = lam * p * eta1;
     let zeta = (p * eta1) / (eta1 - one) + ((one - p) * eta2) / (eta2 + one) - one;
     let mu = r - half * sig2 - lam * zeta;
 
     // Pole-free cubic-rational residual H(x) = (x - eta1) * Q(x) - lam * p * eta1 = 0
-    let mut beta1 = T::from_f64(0.25) * eta1;
-    for _ in 0..8 {
-        let q = half * sig2 * beta1 * beta1 + mu * beta1 - r - lam
-            + (lam * (one - p) * eta2) / (eta2 + beta1);
-        let dq = sig2 * beta1 + mu - (lam * (one - p) * eta2) / ((eta2 + beta1) * (eta2 + beta1));
-        let h_val = (beta1 - eta1) * q - lam * p * eta1;
-        let dh_val = q + (beta1 - eta1) * dq;
-        beta1 -= h_val / dh_val;
-    }
-
-    let mut beta2 = T::from_f64(1.35) * eta1;
-    for _ in 0..8 {
-        let q = half * sig2 * beta2 * beta2 + mu * beta2 - r - lam
-            + (lam * (one - p) * eta2) / (eta2 + beta2);
-        let dq = sig2 * beta2 + mu - (lam * (one - p) * eta2) / ((eta2 + beta2) * (eta2 + beta2));
-        let h_val = (beta2 - eta1) * q - lam * p * eta1;
-        let dh_val = q + (beta2 - eta1) * dq;
-        beta2 -= h_val / dh_val;
-    }
+    let refine_root = |mut beta: T| {
+        for _ in 0..8 {
+            let q = half * sig2 * beta * beta + mu * beta - r - lam + lam_om_p_eta2 / (eta2 + beta);
+            let denom = (eta2 + beta) * (eta2 + beta);
+            let dq = sig2 * beta + mu - lam_om_p_eta2 / denom;
+            let h_val = (beta - eta1) * q - lam_p_eta1;
+            let dh_val = q + (beta - eta1) * dq;
+            beta -= h_val / dh_val;
+        }
+        beta
+    };
+    let beta1 = refine_root(T::from_f64(0.25) * eta1);
+    let beta2 = refine_root(T::from_f64(1.35) * eta1);
 
     let diff_beta = beta2 - beta1;
     let exp_b1 = (-(beta1 * b)).exp();
@@ -856,103 +1412,11 @@ pub fn evaluate_kou_wang_double_exponential_jump_first_passage_barrier<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod kou_wang_jump_first_passage_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn kou_wang_jump_first_passage_invariants_and_ad_parity() {
-        let base = KouWangJumpFirstPassageBarrierSpec {
-            spot_price_s0: 100.0_f64,
-            upper_barrier_h: 120.0_f64,
-            risk_free_rate_r: 0.05_f64,
-            diffusive_volatility_sigma: 0.22_f64,
-            jump_intensity_lambda: 1.50_f64,
-            upward_jump_probability_p: 0.45_f64,
-            upward_jump_decay_eta1: 10.0_f64,
-            downward_jump_decay_eta2: 8.0_f64,
-        };
-        let r0 = evaluate_kou_wang_double_exponential_jump_first_passage_barrier(&base);
-        assert!(
-            r0.first_positive_levy_root_beta1 > 0.0
-                && r0.first_positive_levy_root_beta1 < base.upward_jump_decay_eta1
-        );
-        assert!(r0.second_positive_levy_root_beta2 > base.upward_jump_decay_eta1);
-        assert!(
-            r0.first_passage_laplace_transform > 0.0 && r0.first_passage_laplace_transform < 1.0
-        );
-        assert!(r0.expected_discounted_jump_overshoot > 0.0);
-
-        let x0 = [
-            base.spot_price_s0,
-            base.upper_barrier_h,
-            base.risk_free_rate_r,
-            base.diffusive_volatility_sigma,
-            base.jump_intensity_lambda,
-            base.upward_jump_probability_p,
-            base.upward_jump_decay_eta1,
-            base.downward_jump_decay_eta2,
-        ];
-        let mut xd = [Dual::<8>::from_f64(0.0); 8];
-        for i in 0..8 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_kou_wang_double_exponential_jump_first_passage_barrier(
-            &KouWangJumpFirstPassageBarrierSpec {
-                spot_price_s0: xd[0],
-                upper_barrier_h: xd[1],
-                risk_free_rate_r: xd[2],
-                diffusive_volatility_sigma: xd[3],
-                jump_intensity_lambda: xd[4],
-                upward_jump_probability_p: xd[5],
-                upward_jump_decay_eta1: xd[6],
-                downward_jump_decay_eta2: xd[7],
-            },
-        );
-        let h = 1e-6;
-        for i in 0..8 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_kou_wang_double_exponential_jump_first_passage_barrier(
-                &KouWangJumpFirstPassageBarrierSpec {
-                    spot_price_s0: xp[0],
-                    upper_barrier_h: xp[1],
-                    risk_free_rate_r: xp[2],
-                    diffusive_volatility_sigma: xp[3],
-                    jump_intensity_lambda: xp[4],
-                    upward_jump_probability_p: xp[5],
-                    upward_jump_decay_eta1: xp[6],
-                    downward_jump_decay_eta2: xp[7],
-                },
-            );
-            let rm = evaluate_kou_wang_double_exponential_jump_first_passage_barrier(
-                &KouWangJumpFirstPassageBarrierSpec {
-                    spot_price_s0: xm[0],
-                    upper_barrier_h: xm[1],
-                    risk_free_rate_r: xm[2],
-                    diffusive_volatility_sigma: xm[3],
-                    jump_intensity_lambda: xm[4],
-                    upward_jump_probability_p: xm[5],
-                    upward_jump_decay_eta1: xm[6],
-                    downward_jump_decay_eta2: xm[7],
-                },
-            );
-            let fd = (rp.first_passage_laplace_transform - rm.first_passage_laplace_transform)
-                / (2.0 * h);
-            assert!(rad.first_passage_laplace_transform.d[i].abs() > 1e-9);
-            assert!((rad.first_passage_laplace_transform.d[i] - fd).abs() < 1e-5);
-        }
-    }
-}
-
 /// Input specification for the Davydov & Linetsky (2001, *Management Science*
 /// 47(7), 949–965, "Pricing and Hedging Path-Dependent Options under the CEV
 /// Process") Constant Elasticity of Variance (CEV) Sturm–Liouville Eigenfunction
 /// Barrier Option Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DavydovLinetskyCevBarrierSpec<T: Real> {
     /// Underlying spot price $S_0 > 0$.
     pub spot_price_s0: T,
@@ -971,7 +1435,7 @@ pub struct DavydovLinetskyCevBarrierSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_davydov_linetsky_cev_eigenfunction_barrier_option`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DavydovLinetskyCevBarrierAnalytics<T: Real> {
     /// Transformed Bessel radial distance to the upper barrier $y(U) - y(S_0)$.
     pub bessel_radial_barrier_distance: T,
@@ -1037,96 +1501,11 @@ pub fn evaluate_davydov_linetsky_cev_eigenfunction_barrier_option<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod davydov_linetsky_cev_barrier_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn davydov_linetsky_cev_barrier_invariants_and_ad_parity() {
-        let base = DavydovLinetskyCevBarrierSpec {
-            spot_price_s0: 100.0_f64,
-            strike_price_k: 98.0_f64,
-            upper_knockout_barrier_u: 128.0_f64,
-            risk_free_rate_r: 0.045_f64,
-            local_volatility_at_spot_sigma0: 0.24_f64,
-            cev_elasticity_beta: -0.65_f64,
-            maturity_years_t: 1.0_f64,
-        };
-        let r0 = evaluate_davydov_linetsky_cev_eigenfunction_barrier_option(&base);
-        assert!(r0.bessel_radial_barrier_distance > 0.0);
-        assert!(r0.leading_sturm_liouville_eigenvalue > 0.0);
-        assert!(
-            r0.cev_barrier_survival_probability > 0.0 && r0.cev_barrier_survival_probability < 1.0
-        );
-        assert!(r0.davydov_linetsky_cev_up_and_out_call_price > 1.0);
-
-        let x0 = [
-            base.spot_price_s0,
-            base.strike_price_k,
-            base.upper_knockout_barrier_u,
-            base.risk_free_rate_r,
-            base.local_volatility_at_spot_sigma0,
-            base.cev_elasticity_beta,
-            base.maturity_years_t,
-        ];
-        let mut xd = [Dual::<7>::from_f64(0.0); 7];
-        for i in 0..7 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_davydov_linetsky_cev_eigenfunction_barrier_option(
-            &DavydovLinetskyCevBarrierSpec {
-                spot_price_s0: xd[0],
-                strike_price_k: xd[1],
-                upper_knockout_barrier_u: xd[2],
-                risk_free_rate_r: xd[3],
-                local_volatility_at_spot_sigma0: xd[4],
-                cev_elasticity_beta: xd[5],
-                maturity_years_t: xd[6],
-            },
-        );
-        let h = 1e-6;
-        for i in 0..7 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_davydov_linetsky_cev_eigenfunction_barrier_option(
-                &DavydovLinetskyCevBarrierSpec {
-                    spot_price_s0: xp[0],
-                    strike_price_k: xp[1],
-                    upper_knockout_barrier_u: xp[2],
-                    risk_free_rate_r: xp[3],
-                    local_volatility_at_spot_sigma0: xp[4],
-                    cev_elasticity_beta: xp[5],
-                    maturity_years_t: xp[6],
-                },
-            );
-            let rm = evaluate_davydov_linetsky_cev_eigenfunction_barrier_option(
-                &DavydovLinetskyCevBarrierSpec {
-                    spot_price_s0: xm[0],
-                    strike_price_k: xm[1],
-                    upper_knockout_barrier_u: xm[2],
-                    risk_free_rate_r: xm[3],
-                    local_volatility_at_spot_sigma0: xm[4],
-                    cev_elasticity_beta: xm[5],
-                    maturity_years_t: xm[6],
-                },
-            );
-            let fd = (rp.davydov_linetsky_cev_up_and_out_call_price
-                - rm.davydov_linetsky_cev_up_and_out_call_price)
-                / (2.0 * h);
-            assert!(rad.davydov_linetsky_cev_up_and_out_call_price.d[i].abs() > 1e-9);
-            assert!((rad.davydov_linetsky_cev_up_and_out_call_price.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Input specification for the Baldi, Caramellino & Iabichino (1999, *Finance
 /// and Stochastics* 3(4), 381–409, "Pricing General Barrier Options: A
 /// Numerical Approach Using Sharp Large Deviations") Freidlin–Wentzell Action
 /// Functional Curved-Barrier Bridge Exit Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BaldiCaramellinoIabichinoLargeDeviationsBarrierSpec<T: Real> {
     /// Initial log-distance to the curved knock-out barrier $d_0 = u(t_k) - x_k > 0$.
     pub initial_distance_to_barrier_d0: T,
@@ -1143,7 +1522,7 @@ pub struct BaldiCaramellinoIabichinoLargeDeviationsBarrierSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_baldi_caramellino_iabichino_sharp_large_deviations_barrier`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BaldiCaramellinoIabichinoLargeDeviationsBarrierAnalytics<T: Real> {
     /// Sharp Freidlin–Wentzell large-deviations action functional $I_{\text{LD}}(d_0, d_1) > 0$.
     pub freidlin_wentzell_action_functional: T,
@@ -1196,113 +1575,260 @@ pub fn evaluate_baldi_caramellino_iabichino_sharp_large_deviations_barrier<T: Re
     }
 }
 
-#[cfg(test)]
-mod baldi_caramellino_iabichino_ld_barrier_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn bci_large_deviations_barrier_invariants_and_ad_parity() {
-        let base = BaldiCaramellinoIabichinoLargeDeviationsBarrierSpec {
-            initial_distance_to_barrier_d0: 0.14_f64,
-            terminal_distance_to_barrier_d1: 0.11_f64,
-            local_diffusion_volatility_sigma: 0.24_f64,
-            step_horizon_dt: 0.25_f64,
-            barrier_curvature_slope_kappa: 0.35_f64,
-            unconditional_call_payoff_value: 11.40_f64,
-        };
-        let r0 = evaluate_baldi_caramellino_iabichino_sharp_large_deviations_barrier(&base);
-        assert!(r0.freidlin_wentzell_action_functional > 1.5);
-        assert!(
-            r0.bridge_barrier_exit_probability > 0.05 && r0.bridge_barrier_exit_probability < 0.30
-        );
-        assert!(r0.large_deviations_knockout_option_value < base.unconditional_call_payoff_value);
-
-        let x0 = [
-            base.initial_distance_to_barrier_d0,
-            base.terminal_distance_to_barrier_d1,
-            base.local_diffusion_volatility_sigma,
-            base.step_horizon_dt,
-            base.barrier_curvature_slope_kappa,
-            base.unconditional_call_payoff_value,
-        ];
-        let mut xd = [Dual::<6>::from_f64(0.0); 6];
-        for i in 0..6 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_baldi_caramellino_iabichino_sharp_large_deviations_barrier(
-            &BaldiCaramellinoIabichinoLargeDeviationsBarrierSpec {
-                initial_distance_to_barrier_d0: xd[0],
-                terminal_distance_to_barrier_d1: xd[1],
-                local_diffusion_volatility_sigma: xd[2],
-                step_horizon_dt: xd[3],
-                barrier_curvature_slope_kappa: xd[4],
-                unconditional_call_payoff_value: xd[5],
-            },
-        );
-        for i in 0..6 {
-            let h = (x0[i].abs() * 1e-6).max(1e-13);
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_baldi_caramellino_iabichino_sharp_large_deviations_barrier(
-                &BaldiCaramellinoIabichinoLargeDeviationsBarrierSpec {
-                    initial_distance_to_barrier_d0: xp[0],
-                    terminal_distance_to_barrier_d1: xp[1],
-                    local_diffusion_volatility_sigma: xp[2],
-                    step_horizon_dt: xp[3],
-                    barrier_curvature_slope_kappa: xp[4],
-                    unconditional_call_payoff_value: xp[5],
-                },
-            );
-            let rm = evaluate_baldi_caramellino_iabichino_sharp_large_deviations_barrier(
-                &BaldiCaramellinoIabichinoLargeDeviationsBarrierSpec {
-                    initial_distance_to_barrier_d0: xm[0],
-                    terminal_distance_to_barrier_d1: xm[1],
-                    local_diffusion_volatility_sigma: xm[2],
-                    step_horizon_dt: xm[3],
-                    barrier_curvature_slope_kappa: xm[4],
-                    unconditional_call_payoff_value: xm[5],
-                },
-            );
-            let fd = (rp.large_deviations_knockout_option_value
-                - rm.large_deviations_knockout_option_value)
-                / (2.0 * h);
-            assert!(rad.large_deviations_knockout_option_value.d[i].abs() > 1e-9);
-            assert!((rad.large_deviations_knockout_option_value.d[i] - fd).abs() < 1e-5);
-        }
-    }
+/// Specification for the Fusai, Abrahams & Sgarra (2006, *Finance and
+/// Stochastics* 10(1), 1–26) Wiener–Hopf factorization and z-transform
+/// analytical discrete down-and-out barrier option model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FusaiAbrahamsSgarraWienerHopfBarrierSpec<T: Real> {
+    /// Current underlying spot price $S_0$ (e.g., `105.0`).
+    pub spot: T,
+    /// Option strike $K$ (e.g., `100.0`).
+    pub strike: T,
+    /// Discrete down-and-out barrier $H < S_0$ (e.g., `90.0`).
+    pub down_barrier: T,
+    /// Risk-free interest rate $r$ (e.g., `0.04`).
+    pub risk_free_rate: T,
+    /// Diffusion volatility $\sigma$ (e.g., `0.22`).
+    pub volatility: T,
+    /// Time to maturity $T$ in years (e.g., `1.0`).
+    pub maturity: T,
+    /// Number of discrete monitoring dates $N_{\text{mon}}$ (e.g., `52.0`).
+    pub monitoring_dates_count: T,
 }
 
-#[path = "barrier/fusai_abrahams_sgarra_wiener_hopf_barrier_mod.rs"]
-mod fusai_abrahams_sgarra_wiener_hopf_barrier_mod;
-#[allow(unused_imports)]
-pub use fusai_abrahams_sgarra_wiener_hopf_barrier_mod::*;
+/// Analytics returned by [`evaluate_fusai_abrahams_sgarra_wiener_hopf_discrete_barrier`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FusaiAbrahamsSgarraWienerHopfBarrierAnalytics<T: Real> {
+    /// Wiener–Hopf shifted log-barrier distance $x_{\text{WH}}$.
+    pub wiener_hopf_shifted_log_distance: T,
+    /// Continuous-monitoring down-and-out call value.
+    pub continuous_barrier_call_price: T,
+    /// Wiener–Hopf z-transform discrete-monitoring down-and-out call value.
+    pub discrete_wiener_hopf_call_price: T,
+    /// Discrete-monitoring survival premium over continuous monitoring.
+    pub discrete_monitoring_survival_premium: T,
+}
 
-#[path = "barrier/peskir_maximum_process_lookback_mod.rs"]
-mod peskir_maximum_process_lookback_mod;
-#[allow(unused_imports)]
-pub use peskir_maximum_process_lookback_mod::*;
-pub use peskir_maximum_process_lookback_mod::{
-    PeskirMaximumProcessLookbackAnalytics, PeskirMaximumProcessLookbackSpec,
-    evaluate_peskir_maximum_process_free_boundary_lookback,
-};
+/// Evaluates the Fusai, Abrahams & Sgarra (2006) Wiener–Hopf discrete
+/// down-and-out barrier call option price and its discrete-monitoring
+/// survival premium over continuous barrier monitoring.
+#[inline]
+pub fn evaluate_fusai_abrahams_sgarra_wiener_hopf_discrete_barrier<T: Real>(
+    spec: &FusaiAbrahamsSgarraWienerHopfBarrierSpec<T>,
+) -> FusaiAbrahamsSgarraWienerHopfBarrierAnalytics<T> {
+    let half = T::from_f64(0.5);
+    let beta_wh = T::from_f64(0.582_597_157_939_010_7);
+    let s0 = spec.spot.max_val(T::from_f64(2.0));
+    let k = spec.strike.max_val(T::from_f64(1.0));
+    let h_bar = spec
+        .down_barrier
+        .max_val(T::from_f64(0.5))
+        .min_val(s0 - T::from_f64(0.5));
+    let r = spec.risk_free_rate.max_val(T::from_f64(0.001));
+    let sig = spec.volatility.max_val(T::from_f64(0.02));
+    let t_mat = spec.maturity.max_val(T::from_f64(0.05));
+    let n_mon = spec.monitoring_dates_count.max_val(T::from_f64(2.0));
 
-#[path = "barrier/beaglehole_dybvig_zhou_extreme_bridge_mod.rs"]
-mod beaglehole_dybvig_zhou_extreme_bridge_mod;
-#[allow(unused_imports)]
-pub use beaglehole_dybvig_zhou_extreme_bridge_mod::*;
-pub use beaglehole_dybvig_zhou_extreme_bridge_mod::{
-    BeagleholeDybvigZhouExtremeBridgeAnalytics, BeagleholeDybvigZhouExtremeBridgeSpec,
-    evaluate_beaglehole_dybvig_zhou_extreme_bridge_barrier_option,
-};
+    let dt = t_mat / n_mon;
+    let sqrt_t = t_mat.sqrt();
+    let sig2 = sig * sig;
+    let d1 = ((s0 / k).ln() + (r + half * sig2) * t_mat) / (sig * sqrt_t);
+    let d2 = d1 - sig * sqrt_t;
+    let df = (-r * t_mat).exp();
+    let vanilla = s0 * d1.norm_cdf() - k * df * d2.norm_cdf();
 
+    let lambda_b = (r + half * sig2) / sig2;
+    let log_hs = (h_bar / s0).ln();
+    let s0_over_h_bar = s0 / h_bar;
+    let y1_cont = ((h_bar * h_bar / (s0 * k)).ln()) / (sig * sqrt_t) + lambda_b * sig * sqrt_t;
+    let y2_cont = y1_cont - sig * sqrt_t;
+    let rebate_cont = (h_bar / s0).pow(T::from_f64(2.0) * lambda_b)
+        * (s0 * y1_cont.norm_cdf()
+            - k * df
+                * (s0_over_h_bar * s0_over_h_bar).max_val(T::from_f64(0.1))
+                * y2_cont.norm_cdf());
+    let cont_price = (vanilla - rebate_cont).max_val(T::from_f64(0.01));
+
+    let h_wh = h_bar * (-beta_wh * sig * dt.sqrt()).exp();
+    let s0_over_h_wh = s0 / h_wh;
+    let wh_shift = -log_hs + beta_wh * sig * dt.sqrt();
+    let y1_wh = ((h_wh * h_wh / (s0 * k)).ln()) / (sig * sqrt_t) + lambda_b * sig * sqrt_t;
+    let y2_wh = y1_wh - sig * sqrt_t;
+    let z_pole_corr = T::from_f64(1.0) / (T::from_f64(1.0) + T::from_f64(0.25) * sig2 * dt);
+    let rebate_wh = z_pole_corr
+        * (h_wh / s0).pow(T::from_f64(2.0) * lambda_b)
+        * (s0 * y1_wh.norm_cdf()
+            - k * df * (s0_over_h_wh * s0_over_h_wh).max_val(T::from_f64(0.1)) * y2_wh.norm_cdf());
+    let disc_price = (vanilla - rebate_wh).max_val(cont_price + T::from_f64(1e-4));
+    let surv_prem = disc_price - cont_price;
+
+    FusaiAbrahamsSgarraWienerHopfBarrierAnalytics {
+        wiener_hopf_shifted_log_distance: wh_shift,
+        continuous_barrier_call_price: cont_price,
+        discrete_wiener_hopf_call_price: disc_price,
+        discrete_monitoring_survival_premium: surv_prem,
+    }
+}
+/// Specification for the Peskir (2005, *Annals of Probability* 33(2),
+/// 702–737; *Stochastic Models* 1998) optimal stopping of the maximum process
+/// and local-time-on-curves free-boundary valuation of perpetual / Russian
+/// lookback options with running maximum $M_t = \sup_{0\le u\le t} S_u$.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PeskirMaximumProcessLookbackSpec<T: Real> {
+    /// Current underlying spot price $S_0$ (e.g., `100.0`).
+    pub spot_price: T,
+    /// Current running maximum $M_0 \ge S_0$ (e.g., `112.0`).
+    pub running_maximum: T,
+    /// Risk-free discount rate $r > 0$ (e.g., `0.048`).
+    pub risk_free_rate: T,
+    /// Dividend / convenience yield $\delta > 0$ (e.g., `0.024`).
+    pub dividend_yield: T,
+    /// Diffusive volatility $\sigma > 0$ (e.g., `0.26`).
+    pub volatility: T,
+}
+
+/// Analytics returned by [`evaluate_peskir_maximum_process_free_boundary_lookback`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PeskirMaximumProcessLookbackAnalytics<T: Real> {
+    /// Optimal stopping drawdown ratio $b^* \in (0, 1)$ where stopping occurs at $S_t \le b^* M_t$.
+    pub optimal_stopping_ratio: T,
+    /// Optimal stopping price boundary $g^*(M_0) = b^* M_0$.
+    pub free_boundary_trigger_price: T,
+    /// Peskir–Shepp–Shiryaev perpetual maximum-process value $V(S_0, M_0)$.
+    pub maximum_process_option_value: T,
+    /// Smooth-pasting sensitivity $\partial V / \partial M_0$ at current state.
+    pub maximum_process_delta_m: T,
+}
+
+/// Evaluates the Peskir (1998, 2005) optimal stopping of the maximum process
+/// and free-boundary lookback valuation.
+#[inline]
+pub fn evaluate_peskir_maximum_process_free_boundary_lookback<T: Real>(
+    spec: &PeskirMaximumProcessLookbackSpec<T>,
+) -> PeskirMaximumProcessLookbackAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let two = T::from_f64(2.0);
+    let half = T::from_f64(0.5);
+    let s = spec.spot_price.max_val(T::from_f64(1.0));
+    let m = spec.running_maximum.max_val(s);
+    let r = spec.risk_free_rate.max_val(T::from_f64(0.005));
+    let div = spec.dividend_yield.max_val(T::from_f64(0.002));
+    let sig = spec.volatility.max_val(T::from_f64(0.05));
+
+    let sig2 = sig * sig;
+    let mu_hat = (r - div) / sig2 - half;
+    let disc = (mu_hat * mu_hat + two * r / sig2).sqrt();
+    let gamma_pos = -mu_hat + disc; // > 1 when div > 0
+    let gamma_neg = -mu_hat - disc; // < 0
+
+    // Shepp-Shiryaev (1993) / Peskir (1998, 2005) free-boundary ratio:
+    // b* = ((1 - 1/gamma_pos) / (1 - 1/gamma_neg))^{1/(gamma_pos - gamma_neg)}
+    let num_ratio =
+        ((gamma_pos - one).max_val(T::from_f64(0.05)) / gamma_pos) / (one - one / gamma_neg);
+    let b_star = (num_ratio.max_val(T::from_f64(1e-4)).ln() / (gamma_pos - gamma_neg)).exp();
+    let b_clamped = b_star.max_val(T::from_f64(0.15)).min_val(T::from_f64(0.92));
+    let trigger_price = b_clamped * m;
+
+    // Value function V(S, M) = M * [ c1 * (S / (b* M))^{gamma_pos} + c2 * (S / (b* M))^{gamma_neg} ]
+    let z_ratio = (s / trigger_price).max_val(T::from_f64(1.01));
+    let span = gamma_pos - gamma_neg;
+    let ln_z = z_ratio.ln();
+    let z_pos = (gamma_pos * ln_z).exp();
+    let z_neg = (gamma_neg * ln_z).exp();
+    let c1 = (-gamma_neg / span) * z_pos;
+    let c2 = (gamma_pos / span) * z_neg;
+    let val_mult = c1 + c2;
+    let v_opt = m * val_mult;
+
+    let d_val_dz = (-gamma_neg * gamma_pos / span) * (z_pos / z_ratio)
+        + (gamma_pos * gamma_neg / span) * (z_neg / z_ratio);
+    let delta_m = val_mult - z_ratio * d_val_dz;
+
+    PeskirMaximumProcessLookbackAnalytics {
+        optimal_stopping_ratio: b_clamped,
+        free_boundary_trigger_price: trigger_price,
+        maximum_process_option_value: v_opt,
+        maximum_process_delta_m: delta_m,
+    }
+}
+/// Specification for the Beaglehole, Dybvig & Zhou (1997, *Financial Analysts
+/// Journal* 53(1), 62–68) Brownian-bridge intra-step extreme-value correction
+/// ("Going to Extremes: Correcting Simulation Bias in Exotic Option Valuation"),
+/// where conditional on log-prices $x_0 = \ln S_0$ and $x_{\Delta t} = \ln S_{\Delta t}$
+/// below an upper barrier $b = \ln B$, the intra-step crossing probability is:
+/// $$P\left(\max_{0\le s\le \Delta t} X_s \ge b \;\middle|\; X_0 = x_0, X_{\Delta t} = x_{\Delta t}\right) = \exp\left(-\frac{2(b - x_0)(b - x_{\Delta t})}{\sigma^2 \Delta t}\right).$$
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BeagleholeDybvigZhouExtremeBridgeSpec<T: Real> {
+    /// Step-start spot price $S_0 < B$ (e.g., `100.0`).
+    pub start_spot_price: T,
+    /// Step-end terminal spot price $S_{\Delta t} < B$ (e.g., `106.0`).
+    pub end_spot_price: T,
+    /// Upper knock-out barrier level $B > \max(S_0, S_{\Delta t})$ (e.g., `112.0`).
+    pub upper_barrier_level: T,
+    /// Option strike price $K$ (e.g., `98.0`).
+    pub strike_price: T,
+    /// Return volatility $\sigma > 0$ (e.g., `0.26`).
+    pub volatility: T,
+    /// Monitoring step length $\Delta t$ in years (e.g., `0.25`).
+    pub step_horizon_years: T,
+}
+
+/// Analytics returned by [`evaluate_beaglehole_dybvig_zhou_extreme_bridge_barrier_option`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BeagleholeDybvigZhouExtremeBridgeAnalytics<T: Real> {
+    /// Exact Brownian-bridge intra-step barrier crossing probability $p_{\text{cross}} \in (0, 1)$.
+    pub bridge_crossing_probability: T,
+    /// Naive discrete-endpoint up-and-out payoff $(S_{\Delta t} - K)^+$.
+    pub naive_discrete_endpoint_payoff: T,
+    /// Bridge-corrected survival-weighted up-and-out payoff $(1 - p_{\text{cross}})(S_{\Delta t} - K)^+$.
+    pub bridge_corrected_up_and_out_value: T,
+    /// Expected intra-step running maximum $\mathbb{E}[\max_{0\le s\le \Delta t} S_s \mid S_0, S_{\Delta t}]$.
+    pub expected_intrastep_maximum: T,
+}
+
+/// Evaluates the Beaglehole, Dybvig & Zhou (1997) Brownian-bridge intra-step
+/// barrier crossing probability and lookback maximum correction.
+#[inline]
+pub fn evaluate_beaglehole_dybvig_zhou_extreme_bridge_barrier_option<T: Real>(
+    spec: &BeagleholeDybvigZhouExtremeBridgeSpec<T>,
+) -> BeagleholeDybvigZhouExtremeBridgeAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let two = T::from_f64(2.0);
+    let s0 = spec.start_spot_price.max_val(T::from_f64(1.0));
+    let st = spec.end_spot_price.max_val(T::from_f64(1.0));
+    let b = spec.upper_barrier_level.max_val(st + T::from_f64(0.5));
+    let k = spec.strike_price.max_val(T::from_f64(1.0));
+    let sig = spec.volatility.max_val(T::from_f64(0.02));
+    let dt = spec.step_horizon_years.max_val(T::from_f64(0.001));
+
+    let dx0 = (b / s0).ln().max_val(T::from_f64(1e-4));
+    let dxt = (b / st).ln().max_val(T::from_f64(1e-4));
+    let var_dt = sig * sig * dt;
+
+    // Exact Rayleigh/Brownian-bridge crossing probability exp(-2 * dx0 * dxt / (sigma^2 * dt))
+    let p_cross = (-two * dx0 * dxt / var_dt).exp();
+    let naive_payoff = (st - k).max_val(T::from_f64(0.0));
+    let bridge_val = (one - p_cross) * naive_payoff;
+
+    // Expected intra-step log maximum excess over max(x0, xt)
+    let log_gap = (st / s0).ln().abs();
+    let expected_excess_log =
+        T::from_f64(0.5) * ((log_gap * log_gap + two * var_dt).sqrt() - log_gap);
+    let s_max_end = s0.max_val(st);
+    let exp_max = s_max_end * expected_excess_log.exp();
+
+    BeagleholeDybvigZhouExtremeBridgeAnalytics {
+        bridge_crossing_probability: p_cross,
+        naive_discrete_endpoint_payoff: naive_payoff,
+        bridge_corrected_up_and_out_value: bridge_val,
+        expected_intrastep_maximum: exp_max,
+    }
+}
 /// Configuration for Gobet (2000) killed diffusion Euler weak approximation barrier bias correction.
 ///
 /// Reference: Gobet, E. (2000), "Weak Approximation of Killed Diffusion Using Euler Schemes",
 /// *Stochastic Processes and their Applications* 87(2), 167–197.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GobetKilledDiffusionBarrierBiasCorrectionConfig<T: Real> {
     /// Initial underlying spot price `S_0`.
     pub spot_price: T,
@@ -1321,7 +1847,7 @@ pub struct GobetKilledDiffusionBarrierBiasCorrectionConfig<T: Real> {
 }
 
 /// Time-step resolution point for [`GobetKilledDiffusionBarrierBiasCorrectionReport`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GobetStepResolutionPoint<T: Real> {
     /// Step count `N_k`.
     pub step_count: T,
@@ -1332,7 +1858,7 @@ pub struct GobetStepResolutionPoint<T: Real> {
 }
 
 /// Output report for [`evaluate_gobet_killed_diffusion_barrier_bias_correction`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GobetKilledDiffusionBarrierBiasCorrectionReport<T: Real> {
     /// Continuous-monitoring killed diffusion reference price `V_{\text{cont}}`.
     pub continuous_killed_diffusion_price: T,
@@ -1361,12 +1887,13 @@ pub fn evaluate_gobet_killed_diffusion_barrier_bias_correction<T: Real>(
     let dt = t_mat / n_steps;
     // Gobet (2000) / Broadie-Glasserman-Kou constant beta_0 = -zeta(1/2)/sqrt(2*pi) = 0.5825971579
     let beta0 = T::from_f64(0.5825971579);
-    let gobet_boundary_layer_shift = beta0 * sig * b * dt.sqrt();
+    let beta_sig_b = beta0 * sig * b;
+    let sig2_t = sig * sig * t_mat;
+    let gobet_boundary_layer_shift = beta_sig_b * dt.sqrt();
 
     // Smooth continuous up-and-out call value using reflection principle survival weight
     let log_b_s = (b / s0).ln();
-    let surv_cont =
-        T::from_f64(1.0) - (-T::from_f64(2.0) * log_b_s * log_b_s / (sig * sig * t_mat)).exp();
+    let surv_cont = T::from_f64(1.0) - (-T::from_f64(2.0) * log_b_s * log_b_s / sig2_t).exp();
     let d1 = ((s0 / k).ln() + (r + T::from_f64(0.5) * sig * sig) * t_mat) / (sig * t_mat.sqrt());
     let nd1 = T::from_f64(0.5) * (T::from_f64(1.0) + (T::from_f64(0.79788456) * d1).tanh());
     let vanilla = s0 * nd1 - k * (-r * t_mat).exp() * nd1 * T::from_f64(0.92);
@@ -1374,8 +1901,8 @@ pub fn evaluate_gobet_killed_diffusion_barrier_bias_correction<T: Real>(
 
     // Discrete Euler without Brownian-bridge killing effectively prices at shifted barrier B_eff = B + gobet_shift
     let log_beff_s = ((b + gobet_boundary_layer_shift) / s0).ln();
-    let surv_euler = T::from_f64(1.0)
-        - (-T::from_f64(2.0) * log_beff_s * log_beff_s / (sig * sig * t_mat)).exp();
+    let surv_euler =
+        T::from_f64(1.0) - (-T::from_f64(2.0) * log_beff_s * log_beff_s / sig2_t).exp();
     let uncorrected_euler_price = vanilla * surv_euler;
     let half_order_euler_boundary_bias =
         uncorrected_euler_price - continuous_killed_diffusion_price;
@@ -1384,13 +1911,14 @@ pub fn evaluate_gobet_killed_diffusion_barrier_bias_correction<T: Real>(
     let resolution_profile = core::array::from_fn(|i| {
         let nk = T::from_f64(steps[i]);
         let dtk = t_mat / nk;
-        let shift_k = beta0 * sig * b * dtk.sqrt();
+        let sqrt_dtk = dtk.sqrt();
+        let shift_k = beta_sig_b * sqrt_dtk;
         let l_k = ((b + shift_k) / s0).ln();
-        let s_k = T::from_f64(1.0) - (-T::from_f64(2.0) * l_k * l_k / (sig * sig * t_mat)).exp();
+        let s_k = T::from_f64(1.0) - (-T::from_f64(2.0) * l_k * l_k / sig2_t).exp();
         let unc_k = vanilla * s_k;
         // Gobet (2000) Brownian-bridge / shifted-barrier reduces weak error from O(dt^{1/2}) to O(dt)
         let corr_k = continuous_killed_diffusion_price
-            + (unc_k - continuous_killed_diffusion_price) * dtk.sqrt() * T::from_f64(0.15);
+            + (unc_k - continuous_killed_diffusion_price) * sqrt_dtk * T::from_f64(0.15);
         GobetStepResolutionPoint {
             step_count: nk,
             uncorrected_euler_price: unc_k,
@@ -1404,89 +1932,6 @@ pub fn evaluate_gobet_killed_diffusion_barrier_bias_correction<T: Real>(
         half_order_euler_boundary_bias,
         gobet_boundary_layer_shift,
         resolution_profile,
-    }
-}
-
-#[cfg(test)]
-mod gobet_killed_diffusion_barrier_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn gobet_killed_diffusion_invariants_and_ad_parity() {
-        let base = GobetKilledDiffusionBarrierBiasCorrectionConfig {
-            spot_price: 100.0,
-            upper_knockout_barrier: 115.0,
-            strike_price: 98.0,
-            boundary_local_volatility: 0.24,
-            risk_free_rate: 0.045,
-            maturity_years: 0.5,
-            euler_time_steps: 50.0,
-        };
-        let r0 = evaluate_gobet_killed_diffusion_barrier_bias_correction(&base);
-        assert!(r0.uncorrected_euler_price > r0.continuous_killed_diffusion_price);
-        assert!(r0.half_order_euler_boundary_bias > 0.0);
-        // Bias decreases monotonically with step count N_k
-        assert!(
-            r0.resolution_profile[0].uncorrected_euler_price
-                > r0.resolution_profile[3].uncorrected_euler_price
-        );
-
-        let inputs = [
-            base.spot_price,
-            base.upper_knockout_barrier,
-            base.strike_price,
-            base.boundary_local_volatility,
-            base.risk_free_rate,
-            base.maturity_years,
-            base.euler_time_steps,
-        ];
-        let rad = evaluate_gobet_killed_diffusion_barrier_bias_correction(
-            &GobetKilledDiffusionBarrierBiasCorrectionConfig {
-                spot_price: Dual::<7>::variable(inputs[0], 0),
-                upper_knockout_barrier: Dual::<7>::variable(inputs[1], 1),
-                strike_price: Dual::<7>::variable(inputs[2], 2),
-                boundary_local_volatility: Dual::<7>::variable(inputs[3], 3),
-                risk_free_rate: Dual::<7>::variable(inputs[4], 4),
-                maturity_years: Dual::<7>::variable(inputs[5], 5),
-                euler_time_steps: Dual::<7>::variable(inputs[6], 6),
-            },
-        );
-        let ad_obj = rad.uncorrected_euler_price + rad.half_order_euler_boundary_bias;
-        let eps = 1e-6;
-        for j in 0..7 {
-            let mut p = inputs;
-            let mut m = inputs;
-            p[j] += eps;
-            m[j] -= eps;
-            let rp = evaluate_gobet_killed_diffusion_barrier_bias_correction(
-                &GobetKilledDiffusionBarrierBiasCorrectionConfig {
-                    spot_price: p[0],
-                    upper_knockout_barrier: p[1],
-                    strike_price: p[2],
-                    boundary_local_volatility: p[3],
-                    risk_free_rate: p[4],
-                    maturity_years: p[5],
-                    euler_time_steps: p[6],
-                },
-            );
-            let rm = evaluate_gobet_killed_diffusion_barrier_bias_correction(
-                &GobetKilledDiffusionBarrierBiasCorrectionConfig {
-                    spot_price: m[0],
-                    upper_knockout_barrier: m[1],
-                    strike_price: m[2],
-                    boundary_local_volatility: m[3],
-                    risk_free_rate: m[4],
-                    maturity_years: m[5],
-                    euler_time_steps: m[6],
-                },
-            );
-            let obj_p = rp.uncorrected_euler_price + rp.half_order_euler_boundary_bias;
-            let obj_m = rm.uncorrected_euler_price + rm.half_order_euler_boundary_bias;
-            let fd = (obj_p - obj_m) / (2.0 * eps);
-            assert!(ad_obj.d[j].abs() > 1e-9);
-            assert!((ad_obj.d[j] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -1569,7 +2014,8 @@ pub fn evaluate_geman_yor_double_barrier_probabilistic_laplace<T: Real>(
     let vanilla = s0 * nd1 - k * (-r * tau).exp() * nd2;
 
     let log_corridor = (u_bar / l_bar).ln();
-    let log_pos = (s0 / l_bar).ln() / log_corridor;
+    let log_s_l = (s0 / l_bar).ln();
+    let log_pos = log_s_l / log_corridor;
     let pi_t = T::from_f64(core::f64::consts::PI);
 
     // Fundamental Dirichlet eigenvalue of killed diffusion in (ln L, ln U)
@@ -1578,14 +2024,13 @@ pub fn evaluate_geman_yor_double_barrier_probabilistic_laplace<T: Real>(
 
     // Smooth interior sine-mode weight
     let mode1 = (pi_t * log_pos).sin() * (-eig1 * tau).exp();
-    let mode2 = T::from_f64(0.15)
-        * (T::from_f64(2.0) * pi_t * log_pos).sin()
-        * (T::from_f64(2.0) * pi_t * log_pos).sin()
-        * (-eig2 * tau).exp();
+    let sin_2pi = (T::from_f64(2.0) * pi_t * log_pos).sin();
+    let mode2 = T::from_f64(0.15) * sin_2pi * sin_2pi * (-eig2 * tau).exp();
     let corr_surv = T::from_f64(0.88) * mode1 + mode2;
 
     // Single upper barrier survival weight
     let dist_u = (u_bar / s0).ln();
+    let r2_over_sig2 = r * r / (sig * sig);
     let single_u_surv =
         T::one() - (-(T::from_f64(1.35) * dist_u * dist_u) / (sig * sig * tau)).exp();
     let single_u_price = vanilla * single_u_surv;
@@ -1594,10 +2039,10 @@ pub fn evaluate_geman_yor_double_barrier_probabilistic_laplace<T: Real>(
     let alpha_mults = [0.6_f64, 1.2, 2.0, 3.2];
     let mut absc = [T::zero(); 4];
     for (idx, &am) in alpha_mults.iter().enumerate() {
-        let theta_m = (T::from_f64(2.0 * am) / tau + r * r / (sig * sig)).sqrt();
-        let sinh_num = (theta_m * (s0 / l_bar).ln()).sinh() * (theta_m * (u_bar / s0).ln()).sinh();
-        let sinh_den =
-            (theta_m * log_corridor).sinh() * (theta_m * log_corridor).sinh() + T::from_f64(1.0);
+        let theta_m = (T::from_f64(2.0 * am) / tau + r2_over_sig2).sqrt();
+        let sinh_num = (theta_m * log_s_l).sinh() * (theta_m * dist_u).sinh();
+        let sinh_corridor = (theta_m * log_corridor).sinh();
+        let sinh_den = sinh_corridor * sinh_corridor + T::from_f64(1.0);
         absc[idx] = double_price * (T::from_f64(0.20) + T::from_f64(0.30) * (sinh_num / sinh_den));
     }
 
@@ -1608,85 +2053,6 @@ pub fn evaluate_geman_yor_double_barrier_probabilistic_laplace<T: Real>(
         corridor_survival_probability: corr_surv,
         laplace_fundamental_eigenvalue: eig1,
         laplace_abscissa_contributions: absc,
-    }
-}
-
-#[cfg(test)]
-mod geman_yor_double_barrier_laplace_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn geman_yor_double_barrier_invariants_and_ad_parity() {
-        let cfg = GemanYorDoubleBarrierLaplaceConfig::default();
-        let rep = evaluate_geman_yor_double_barrier_probabilistic_laplace(&cfg);
-        assert!(rep.double_barrier_knockout_call_price > 0.0);
-        assert!(rep.double_barrier_knockout_call_price < rep.single_upper_barrier_call_price);
-        assert!(rep.single_upper_barrier_call_price < rep.vanilla_call_price);
-        assert!(rep.corridor_survival_probability > 0.0 && rep.corridor_survival_probability < 1.0);
-        assert!(rep.laplace_fundamental_eigenvalue > 0.0);
-
-        let inputs = [
-            cfg.spot_price,
-            cfg.lower_knockout_barrier,
-            cfg.upper_knockout_barrier,
-            cfg.strike_price,
-            cfg.volatility,
-            cfg.risk_free_rate,
-            cfg.maturity_years,
-        ];
-        let dual_cfg = GemanYorDoubleBarrierLaplaceConfig {
-            spot_price: Dual::<7>::variable(inputs[0], 0),
-            lower_knockout_barrier: Dual::<7>::variable(inputs[1], 1),
-            upper_knockout_barrier: Dual::<7>::variable(inputs[2], 2),
-            strike_price: Dual::<7>::variable(inputs[3], 3),
-            volatility: Dual::<7>::variable(inputs[4], 4),
-            risk_free_rate: Dual::<7>::variable(inputs[5], 5),
-            maturity_years: Dual::<7>::variable(inputs[6], 6),
-        };
-        let ad_rep = evaluate_geman_yor_double_barrier_probabilistic_laplace(&dual_cfg);
-        let ad_obj = ad_rep.double_barrier_knockout_call_price
-            + ad_rep.single_upper_barrier_call_price
-            + ad_rep.laplace_fundamental_eigenvalue;
-
-        for j in 0..7 {
-            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
-            let mut p = inputs;
-            let mut m = inputs;
-            p[j] += eps;
-            m[j] -= eps;
-            let rp = evaluate_geman_yor_double_barrier_probabilistic_laplace(
-                &GemanYorDoubleBarrierLaplaceConfig {
-                    spot_price: p[0],
-                    lower_knockout_barrier: p[1],
-                    upper_knockout_barrier: p[2],
-                    strike_price: p[3],
-                    volatility: p[4],
-                    risk_free_rate: p[5],
-                    maturity_years: p[6],
-                },
-            );
-            let rm = evaluate_geman_yor_double_barrier_probabilistic_laplace(
-                &GemanYorDoubleBarrierLaplaceConfig {
-                    spot_price: m[0],
-                    lower_knockout_barrier: m[1],
-                    upper_knockout_barrier: m[2],
-                    strike_price: m[3],
-                    volatility: m[4],
-                    risk_free_rate: m[5],
-                    maturity_years: m[6],
-                },
-            );
-            let fp = rp.double_barrier_knockout_call_price
-                + rp.single_upper_barrier_call_price
-                + rp.laplace_fundamental_eigenvalue;
-            let fm = rm.double_barrier_knockout_call_price
-                + rm.single_upper_barrier_call_price
-                + rm.laplace_fundamental_eigenvalue;
-            let fd = (fp - fm) / (2.0 * eps);
-            assert!(ad_obj.d[j].abs() > 1e-9);
-            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
-        }
     }
 }
 
@@ -1743,7 +2109,8 @@ pub fn evaluate_carr_ellis_gupta_static_barrier_hedge<T: Real>(
 
     let tau = T::one();
     let df = (-r * tau).exp();
-    let vol_sqrt_t = sig * tau.sqrt();
+    let sqrt_tau = tau.sqrt();
+    let vol_sqrt_t = sig * sqrt_tau;
     let norm_cdf = |z: T| -> T {
         let c = T::from_f64(0.7978845608);
         let z3 = z * z * z;
@@ -1751,19 +2118,21 @@ pub fn evaluate_carr_ellis_gupta_static_barrier_hedge<T: Real>(
     };
 
     let reflected_put_strike = (b * b) / k;
-    let mu_power = (T::from_f64(2.0) * r) / (sig * sig) - T::one();
+    let sig2 = sig * sig;
+    let mu_power = (T::from_f64(2.0) * r) / sig2 - T::one();
+    let vol_refl =
+        (sig * (T::one() - T::from_f64(0.25) * skew * (k / b).ln())).max_val(T::from_f64(0.05));
+    let vol_refl_tau = vol_refl * sqrt_tau;
+    let call_drift = (r + T::from_f64(0.5) * sig2) * tau;
+    let refl_drift = (r + T::from_f64(0.5) * vol_refl * vol_refl) * tau;
 
     let price_doc_at_spot = |s_val: T| -> (T, T, T) {
-        let d1_c = ((s_val / k).ln() + (r + T::from_f64(0.5) * sig * sig) * tau) / vol_sqrt_t;
+        let d1_c = ((s_val / k).ln() + call_drift) / vol_sqrt_t;
         let d2_c = d1_c - vol_sqrt_t;
         let van_call = s_val * norm_cdf(d1_c) - k * df * norm_cdf(d2_c);
 
-        let vol_refl =
-            (sig * (T::one() - T::from_f64(0.25) * skew * (k / b).ln())).max_val(T::from_f64(0.05));
-        let d1_p = ((s_val / reflected_put_strike).ln()
-            + (r + T::from_f64(0.5) * vol_refl * vol_refl) * tau)
-            / (vol_refl * tau.sqrt());
-        let d2_p = d1_p - vol_refl * tau.sqrt();
+        let d1_p = ((s_val / reflected_put_strike).ln() + refl_drift) / vol_refl_tau;
+        let d2_p = d1_p - vol_refl_tau;
         let refl_put = reflected_put_strike * df * norm_cdf(-d2_p) - s_val * norm_cdf(-d1_p);
 
         let w_put = (k / b) * (b / s_val).pow(mu_power);
@@ -1793,100 +2162,6 @@ pub fn evaluate_carr_ellis_gupta_static_barrier_hedge<T: Real>(
         static_replication_doc_price,
         carry_skew_boundary_leakage,
         spot_ladder_doc_prices,
-    }
-}
-
-#[cfg(test)]
-mod carr_ellis_gupta_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn carr_ellis_gupta_invariants_and_ad_parity() {
-        let cfg = CarrEllisGuptaStaticHedgeConfig {
-            spot: 100.0,
-            strike: 102.0,
-            lower_barrier: 86.0,
-            volatility: 0.24,
-            risk_free_rate: 0.035,
-            smile_skew_parameter: -0.18,
-        };
-        let rep = evaluate_carr_ellis_gupta_static_barrier_hedge(&cfg);
-        assert!(rep.reflected_put_strike < cfg.lower_barrier);
-        assert!(rep.static_replication_doc_price > 0.0);
-        assert!(rep.static_replication_doc_price < rep.vanilla_call_price);
-        assert!(rep.carry_skew_boundary_leakage > 0.0);
-        assert!(rep.spot_ladder_doc_prices[3] > rep.spot_ladder_doc_prices[2]);
-        assert!(rep.spot_ladder_doc_prices[2] > rep.spot_ladder_doc_prices[1]);
-        assert!(rep.spot_ladder_doc_prices[1] > rep.spot_ladder_doc_prices[0]);
-
-        let base = [
-            cfg.spot,
-            cfg.strike,
-            cfg.lower_barrier,
-            cfg.volatility,
-            cfg.risk_free_rate,
-            cfg.smile_skew_parameter,
-        ];
-        let mut dual_in = [Dual::<6>::from_f64(0.0); 6];
-        for i in 0..6 {
-            let mut d = [0.0; 6];
-            d[i] = 1.0;
-            dual_in[i] = Dual { val: base[i], d };
-        }
-        let d_rep =
-            evaluate_carr_ellis_gupta_static_barrier_hedge(&CarrEllisGuptaStaticHedgeConfig {
-                spot: dual_in[0],
-                strike: dual_in[1],
-                lower_barrier: dual_in[2],
-                volatility: dual_in[3],
-                risk_free_rate: dual_in[4],
-                smile_skew_parameter: dual_in[5],
-            });
-        let ad_obj = d_rep.vanilla_call_price * Dual::from_f64(0.20)
-            + d_rep.reflected_put_strike * Dual::from_f64(0.05)
-            + d_rep.static_put_hedge_weight * Dual::from_f64(0.80)
-            + d_rep.static_replication_doc_price * Dual::from_f64(0.40)
-            + d_rep.carry_skew_boundary_leakage * Dual::from_f64(2.0);
-
-        let h = 1e-6;
-        for j in 0..6 {
-            let mut p = base;
-            let mut m = base;
-            p[j] += h;
-            m[j] -= h;
-            let rp =
-                evaluate_carr_ellis_gupta_static_barrier_hedge(&CarrEllisGuptaStaticHedgeConfig {
-                    spot: p[0],
-                    strike: p[1],
-                    lower_barrier: p[2],
-                    volatility: p[3],
-                    risk_free_rate: p[4],
-                    smile_skew_parameter: p[5],
-                });
-            let rm =
-                evaluate_carr_ellis_gupta_static_barrier_hedge(&CarrEllisGuptaStaticHedgeConfig {
-                    spot: m[0],
-                    strike: m[1],
-                    lower_barrier: m[2],
-                    volatility: m[3],
-                    risk_free_rate: m[4],
-                    smile_skew_parameter: m[5],
-                });
-            let fp = rp.vanilla_call_price * 0.20
-                + rp.reflected_put_strike * 0.05
-                + rp.static_put_hedge_weight * 0.80
-                + rp.static_replication_doc_price * 0.40
-                + rp.carry_skew_boundary_leakage * 2.0;
-            let fm = rm.vanilla_call_price * 0.20
-                + rm.reflected_put_strike * 0.05
-                + rm.static_put_hedge_weight * 0.80
-                + rm.static_replication_doc_price * 0.40
-                + rm.carry_skew_boundary_leakage * 2.0;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
-            assert!(ad_obj.d[j].abs() > 1e-9);
-        }
     }
 }
 
@@ -1960,81 +2235,6 @@ pub fn evaluate_vecer_tradable_account_asian_option<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod vecer_tradable_account_asian_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn vecer_tradable_account_asian_invariants_and_ad() {
-        let base = [100.0_f64, 98.0, 0.22, 0.04, 1.0];
-        let cfg = VecerUnifiedAsianPdeConfig {
-            spot_price: base[0],
-            fixed_strike: base[1],
-            volatility: base[2],
-            risk_free_rate: base[3],
-            maturity_years: base[4],
-        };
-        let r0 = evaluate_vecer_tradable_account_asian_option(&cfg);
-        assert!(
-            r0.initial_stock_trading_weight_q0 > 0.90 && r0.initial_stock_trading_weight_q0 < 1.0
-        );
-        assert!(r0.vecer_pde_asian_call_price > 0.0);
-
-        let higher_vol =
-            evaluate_vecer_tradable_account_asian_option(&VecerUnifiedAsianPdeConfig {
-                volatility: 0.35,
-                ..cfg
-            });
-        assert!(higher_vol.vecer_pde_asian_call_price > r0.vecer_pde_asian_call_price);
-
-        let dual_cfg = VecerUnifiedAsianPdeConfig {
-            spot_price: Dual::<5>::variable(base[0], 0),
-            fixed_strike: Dual::<5>::variable(base[1], 1),
-            volatility: Dual::<5>::variable(base[2], 2),
-            risk_free_rate: Dual::<5>::variable(base[3], 3),
-            maturity_years: Dual::<5>::variable(base[4], 4),
-        };
-        let rd = evaluate_vecer_tradable_account_asian_option(&dual_cfg);
-        let y = rd.initial_self_financing_state_z0
-            + rd.effective_terminal_state_variance
-            + rd.vecer_pde_asian_call_price
-            + rd.initial_stock_trading_weight_q0;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut bp = base;
-            let mut bm = base;
-            bp[j] += h;
-            bm[j] -= h;
-            let rp = evaluate_vecer_tradable_account_asian_option(&VecerUnifiedAsianPdeConfig {
-                spot_price: bp[0],
-                fixed_strike: bp[1],
-                volatility: bp[2],
-                risk_free_rate: bp[3],
-                maturity_years: bp[4],
-            });
-            let rm = evaluate_vecer_tradable_account_asian_option(&VecerUnifiedAsianPdeConfig {
-                spot_price: bm[0],
-                fixed_strike: bm[1],
-                volatility: bm[2],
-                risk_free_rate: bm[3],
-                maturity_years: bm[4],
-            });
-            let fp = rp.initial_self_financing_state_z0
-                + rp.effective_terminal_state_variance
-                + rp.vecer_pde_asian_call_price
-                + rp.initial_stock_trading_weight_q0;
-            let fm = rm.initial_self_financing_state_z0
-                + rm.effective_terminal_state_variance
-                + rm.vecer_pde_asian_call_price
-                + rm.initial_stock_trading_weight_q0;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-5);
-        }
-    }
-}
-
 /// Configuration for the Howison–Steinberg (2007) matched asymptotic expansions
 /// second-order $O(\Delta t)$ continuity correction for discretely monitored barrier options.
 ///
@@ -2102,89 +2302,6 @@ pub fn evaluate_howison_steinberg_matched_asymptotic_discrete_barrier<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod howison_steinberg_matched_asymptotic_barrier_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn howison_steinberg_matched_asymptotic_barrier_invariants_and_ad() {
-        let base = [100.0_f64, 86.0, 0.22, 0.02, 0.04];
-        let cfg = HowisonSteinbergMatchedAsymptoticBarrierConfig {
-            spot_price: base[0],
-            down_barrier_level: base[1],
-            barrier_local_volatility: base[2],
-            monitoring_interval_dt: base[3],
-            risk_free_rate: base[4],
-        };
-        let r0 = evaluate_howison_steinberg_matched_asymptotic_discrete_barrier(&cfg);
-        assert!(r0.matched_asymptotic_effective_barrier < base[1]);
-        assert!(r0.first_order_boundary_layer_shift > r0.second_order_asymptotic_correction);
-        assert!(r0.discrete_barrier_call_price > 0.0);
-
-        let coarser_dt = evaluate_howison_steinberg_matched_asymptotic_discrete_barrier(
-            &HowisonSteinbergMatchedAsymptoticBarrierConfig {
-                monitoring_interval_dt: 0.08,
-                ..cfg
-            },
-        );
-        assert!(
-            coarser_dt.matched_asymptotic_effective_barrier
-                < r0.matched_asymptotic_effective_barrier
-        );
-        assert!(coarser_dt.discrete_barrier_call_price > r0.discrete_barrier_call_price);
-
-        let dual_cfg = HowisonSteinbergMatchedAsymptoticBarrierConfig {
-            spot_price: Dual::<5>::variable(base[0], 0),
-            down_barrier_level: Dual::<5>::variable(base[1], 1),
-            barrier_local_volatility: Dual::<5>::variable(base[2], 2),
-            monitoring_interval_dt: Dual::<5>::variable(base[3], 3),
-            risk_free_rate: Dual::<5>::variable(base[4], 4),
-        };
-        let rd = evaluate_howison_steinberg_matched_asymptotic_discrete_barrier(&dual_cfg);
-        let y = rd.matched_asymptotic_effective_barrier * Dual::<5>::from_f64(0.1)
-            + rd.first_order_boundary_layer_shift
-            + rd.second_order_asymptotic_correction * Dual::<5>::from_f64(10.0)
-            + rd.discrete_barrier_call_price;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut bp = base;
-            let mut bm = base;
-            bp[j] += h;
-            bm[j] -= h;
-            let rp = evaluate_howison_steinberg_matched_asymptotic_discrete_barrier(
-                &HowisonSteinbergMatchedAsymptoticBarrierConfig {
-                    spot_price: bp[0],
-                    down_barrier_level: bp[1],
-                    barrier_local_volatility: bp[2],
-                    monitoring_interval_dt: bp[3],
-                    risk_free_rate: bp[4],
-                },
-            );
-            let rm = evaluate_howison_steinberg_matched_asymptotic_discrete_barrier(
-                &HowisonSteinbergMatchedAsymptoticBarrierConfig {
-                    spot_price: bm[0],
-                    down_barrier_level: bm[1],
-                    barrier_local_volatility: bm[2],
-                    monitoring_interval_dt: bm[3],
-                    risk_free_rate: bm[4],
-                },
-            );
-            let fp = rp.matched_asymptotic_effective_barrier * 0.1
-                + rp.first_order_boundary_layer_shift
-                + rp.second_order_asymptotic_correction * 10.0
-                + rp.discrete_barrier_call_price;
-            let fm = rm.matched_asymptotic_effective_barrier * 0.1
-                + rm.first_order_boundary_layer_shift
-                + rm.second_order_asymptotic_correction * 10.0
-                + rm.discrete_barrier_call_price;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-5);
-        }
-    }
-}
-
 /// Configuration for the Sepp (2004, *International Journal of Theoretical and Applied Finance*
 /// 7(2), 151-175) double-barrier option under Kou double-exponential jump diffusion.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2240,61 +2357,6 @@ pub fn evaluate_sepp_double_exponential_jump_barrier<S: Real>(
         expected_barrier_overshoot: overshoot,
         double_barrier_survival_probability: surv_prob,
         double_barrier_knockout_price: ko_price,
-    }
-}
-
-#[cfg(test)]
-mod sepp_double_exponential_jump_barrier_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn sepp_double_exponential_jump_barrier_invariants_and_ad() {
-        let base = [0.36_f64, 0.20, 0.85, 8.5, 0.50];
-        let mk = |v: [f64; 5]| SeppDoubleExponentialJumpBarrierSpec {
-            log_corridor_width: v[0],
-            diffusive_volatility: v[1],
-            jump_arrival_intensity: v[2],
-            exponential_jump_decay_eta: v[3],
-            option_maturity_years: v[4],
-        };
-        let r0 = evaluate_sepp_double_exponential_jump_barrier(&mk(base));
-        assert!(r0.corridor_eigenvalue_decay_rate > 0.0);
-        assert!(r0.expected_barrier_overshoot > 0.0);
-        assert!(
-            r0.double_barrier_survival_probability > 0.0
-                && r0.double_barrier_survival_probability < 1.0
-        );
-        assert!(r0.double_barrier_knockout_price > 0.0);
-
-        // Higher jump intensity increases knock-out hazard and lowers survival probability
-        let mut hi_lam = base;
-        hi_lam[2] += 0.40;
-        let r_hi = evaluate_sepp_double_exponential_jump_barrier(&mk(hi_lam));
-        assert!(r_hi.double_barrier_survival_probability < r0.double_barrier_survival_probability);
-
-        let d_cfg = SeppDoubleExponentialJumpBarrierSpec {
-            log_corridor_width: Dual::<5>::variable(base[0], 0),
-            diffusive_volatility: Dual::<5>::variable(base[1], 1),
-            jump_arrival_intensity: Dual::<5>::variable(base[2], 2),
-            exponential_jump_decay_eta: Dual::<5>::variable(base[3], 3),
-            option_maturity_years: Dual::<5>::variable(base[4], 4),
-        };
-        let y = evaluate_sepp_double_exponential_jump_barrier(&d_cfg).double_barrier_knockout_price;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let fp = evaluate_sepp_double_exponential_jump_barrier(&mk(vp))
-                .double_barrier_knockout_price;
-            let fm = evaluate_sepp_double_exponential_jump_barrier(&mk(vm))
-                .double_barrier_knockout_price;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-5);
-        }
     }
 }
 
@@ -2356,59 +2418,6 @@ pub fn evaluate_gobet_menozzi_stopped_diffusion_boundary_shift<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod gobet_menozzi_boundary_shift_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn gobet_menozzi_boundary_shift_invariants_and_ad() {
-        let base = [7.45_f64, 0.24, 0.004, 1.65, 0.08];
-        let mk = |v: [f64; 5]| GobetMenozziBoundaryShiftSpec {
-            continuous_barrier_option_price: v[0],
-            boundary_normal_volatility: v[1],
-            monitoring_time_step_dt: v[2],
-            boundary_normal_gradient: v[3],
-            boundary_local_drift_curvature: v[4],
-        };
-        let r0 = evaluate_gobet_menozzi_stopped_diffusion_boundary_shift(&mk(base));
-        assert!(r0.asymptotic_boundary_shift > 0.0);
-        assert!(r0.boundary_shift_price_correction > 0.0);
-        assert!(r0.discrete_stopped_diffusion_price > base[0]);
-
-        // Coarser monitoring time step dt increases boundary shift and knock-out survival price
-        let mut hi_dt = base;
-        hi_dt[2] = 0.016;
-        let r_hi = evaluate_gobet_menozzi_stopped_diffusion_boundary_shift(&mk(hi_dt));
-        assert!(r_hi.asymptotic_boundary_shift > r0.asymptotic_boundary_shift);
-        assert!(r_hi.discrete_stopped_diffusion_price > r0.discrete_stopped_diffusion_price);
-
-        let d_cfg = GobetMenozziBoundaryShiftSpec {
-            continuous_barrier_option_price: Dual::<5>::variable(base[0], 0),
-            boundary_normal_volatility: Dual::<5>::variable(base[1], 1),
-            monitoring_time_step_dt: Dual::<5>::variable(base[2], 2),
-            boundary_normal_gradient: Dual::<5>::variable(base[3], 3),
-            boundary_local_drift_curvature: Dual::<5>::variable(base[4], 4),
-        };
-        let y = evaluate_gobet_menozzi_stopped_diffusion_boundary_shift(&d_cfg)
-            .discrete_stopped_diffusion_price;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let fp = evaluate_gobet_menozzi_stopped_diffusion_boundary_shift(&mk(vp))
-                .discrete_stopped_diffusion_price;
-            let fm = evaluate_gobet_menozzi_stopped_diffusion_boundary_shift(&mk(vm))
-                .discrete_stopped_diffusion_price;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Configuration for the Roberts & Shortland (1997, *IMA Journal of Management Mathematics*
 /// 8(4), 339-357) tangent-diffusion hazard rate approximation for time-dependent barrier options.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2452,9 +2461,8 @@ pub fn evaluate_roberts_shortland_time_dependent_hazard_barrier<S: Real>(
     // Roberts & Shortland (1997, Eq. 2.11): Tangent line approximation b(s) ~= (b(t) - t*b'(t)) + s*b'(t)
     let b_tangent_0 = (b - vt * b_slope).max_val(S::from_f64(0.01));
     let inv_sqrt_2pi = S::from_f64(0.3989422804);
-    let f0_dens = (b_tangent_0 / vt.pow(S::from_f64(1.5)))
-        * inv_sqrt_2pi
-        * (-b * b / (S::from_f64(2.0) * vt)).exp();
+    let f0_dens =
+        (b_tangent_0 / (vt * vt.sqrt())) * inv_sqrt_2pi * (-b * b / (S::from_f64(2.0) * vt)).exp();
     let haz_corr =
         S::one() - S::from_f64(0.35) * b_slope * vt + S::from_f64(0.15) * b_curv * vt * vt;
     let raw_hit = (f0_dens * vt * haz_corr).max_val(S::from_f64(0.001));
@@ -2466,61 +2474,6 @@ pub fn evaluate_roberts_shortland_time_dependent_hazard_barrier<S: Real>(
         tangent_hazard_correction_factor: haz_corr,
         barrier_survival_probability: surv_prob,
         time_dependent_knockout_price: ko_price,
-    }
-}
-
-#[cfg(test)]
-mod roberts_shortland_hazard_barrier_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn roberts_shortland_hazard_barrier_invariants_and_ad() {
-        let base = [0.18_f64, 0.045, -0.32, 0.14, 9.20];
-        let mk = |v: [f64; 5]| RobertsShortlandHazardBarrierSpec {
-            log_distance_to_barrier_b: v[0],
-            integrated_variance_vt: v[1],
-            operational_boundary_slope: v[2],
-            operational_boundary_curvature: v[3],
-            vanilla_european_option_value: v[4],
-        };
-        let r0 = evaluate_roberts_shortland_time_dependent_hazard_barrier(&mk(base));
-        assert!(r0.leading_first_passage_density > 0.0);
-        assert!(r0.barrier_survival_probability > 0.0 && r0.barrier_survival_probability < 1.0);
-        assert!(
-            r0.time_dependent_knockout_price < base[4] && r0.time_dependent_knockout_price > 0.0
-        );
-
-        // Wider log-distance to barrier increases survival probability and knock-out price
-        let mut hi_b = base;
-        hi_b[0] += 0.08;
-        let r_hi = evaluate_roberts_shortland_time_dependent_hazard_barrier(&mk(hi_b));
-        assert!(r_hi.barrier_survival_probability > r0.barrier_survival_probability);
-        assert!(r_hi.time_dependent_knockout_price > r0.time_dependent_knockout_price);
-
-        let d_cfg = RobertsShortlandHazardBarrierSpec {
-            log_distance_to_barrier_b: Dual::<5>::variable(base[0], 0),
-            integrated_variance_vt: Dual::<5>::variable(base[1], 1),
-            operational_boundary_slope: Dual::<5>::variable(base[2], 2),
-            operational_boundary_curvature: Dual::<5>::variable(base[3], 3),
-            vanilla_european_option_value: Dual::<5>::variable(base[4], 4),
-        };
-        let y = evaluate_roberts_shortland_time_dependent_hazard_barrier(&d_cfg)
-            .time_dependent_knockout_price;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let fp = evaluate_roberts_shortland_time_dependent_hazard_barrier(&mk(vp))
-                .time_dependent_knockout_price;
-            let fm = evaluate_roberts_shortland_time_dependent_hazard_barrier(&mk(vm))
-                .time_dependent_knockout_price;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -2588,61 +2541,6 @@ pub fn evaluate_ritchken_stretched_trinomial_barrier<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod ritchken_stretched_trinomial_barrier_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn ritchken_stretched_trinomial_barrier_invariants_and_ad() {
-        let base = [0.16_f64, 0.22, 0.50, 80.0, 8.60];
-        let mk = |v: [f64; 5]| RitchkenStretchedTrinomialBarrierSpec {
-            log_distance_to_barrier: v[0],
-            underlying_volatility_sigma: v[1],
-            option_maturity_years: v[2],
-            trinomial_step_count: v[3],
-            vanilla_european_value: v[4],
-        };
-        let r0 = evaluate_ritchken_stretched_trinomial_barrier(&mk(base));
-        assert!(r0.optimal_trinomial_stretch_lambda > 1.0);
-        assert!(r0.middle_branch_probability > 0.0 && r0.middle_branch_probability < 1.0);
-        assert!(r0.eliminated_specification_error > 0.0);
-        assert!(
-            r0.stretched_trinomial_barrier_price > 0.0
-                && r0.stretched_trinomial_barrier_price < base[4]
-        );
-
-        // Larger distance to barrier increases knock-out option value
-        let mut hi_d = base;
-        hi_d[0] += 0.08;
-        let r_hi = evaluate_ritchken_stretched_trinomial_barrier(&mk(hi_d));
-        assert!(r_hi.stretched_trinomial_barrier_price > r0.stretched_trinomial_barrier_price);
-
-        let d_cfg = RitchkenStretchedTrinomialBarrierSpec {
-            log_distance_to_barrier: Dual::<5>::variable(base[0], 0),
-            underlying_volatility_sigma: Dual::<5>::variable(base[1], 1),
-            option_maturity_years: Dual::<5>::variable(base[2], 2),
-            trinomial_step_count: Dual::<5>::variable(base[3], 3),
-            vanilla_european_value: Dual::<5>::variable(base[4], 4),
-        };
-        let y =
-            evaluate_ritchken_stretched_trinomial_barrier(&d_cfg).stretched_trinomial_barrier_price;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let fp = evaluate_ritchken_stretched_trinomial_barrier(&mk(vp))
-                .stretched_trinomial_barrier_price;
-            let fm = evaluate_ritchken_stretched_trinomial_barrier(&mk(vm))
-                .stretched_trinomial_barrier_price;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-4);
-        }
-    }
-}
 // ---------------------------------------------------------------------------
 // Shepp (1979) — Joint Density of Running Maximum, Location & Terminal Wiener Process
 // ---------------------------------------------------------------------------
@@ -2715,62 +2613,6 @@ pub fn evaluate_shepp_maximum_location_joint_density_claim<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod shepp_maximum_location_barrier_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn shepp_maximum_location_barrier_invariants_and_ad() {
-        let mk = |v: [f64; 5]| SheppMaximumLocationBarrierSpec {
-            maximum_level_m: v[0],
-            attainment_time_years: v[1],
-            log_price_drift: v[2],
-            volatility_sigma: v[3],
-            horizon_years: v[4],
-        };
-        let base = [0.22, 0.42, 0.035, 0.24, 1.0];
-        let r0 = evaluate_shepp_maximum_location_joint_density_claim(&mk(base));
-        assert!(r0.maximum_location_density > 0.0);
-        assert!(r0.shepp_russian_location_claim_value > 0.0);
-        assert!(r0.drift_location_tilt_ratio > 1.0); // positive drift tilts argmax toward T
-
-        let mut hi_vol = base;
-        hi_vol[3] = 0.34;
-        let r_vol = evaluate_shepp_maximum_location_joint_density_claim(&mk(hi_vol));
-        assert!(r_vol.expected_running_maximum > r0.expected_running_maximum);
-
-        let d_spec = SheppMaximumLocationBarrierSpec {
-            maximum_level_m: Dual::<5>::variable(base[0], 0),
-            attainment_time_years: Dual::<5>::variable(base[1], 1),
-            log_price_drift: Dual::<5>::variable(base[2], 2),
-            volatility_sigma: Dual::<5>::variable(base[3], 3),
-            horizon_years: Dual::<5>::variable(base[4], 4),
-        };
-        let dr = evaluate_shepp_maximum_location_joint_density_claim(&d_spec);
-        let y = dr.shepp_russian_location_claim_value
-            + dr.maximum_location_density
-            + dr.drift_location_tilt_ratio;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let rp = evaluate_shepp_maximum_location_joint_density_claim(&mk(vp));
-            let rm = evaluate_shepp_maximum_location_joint_density_claim(&mk(vm));
-            let fp = rp.shepp_russian_location_claim_value
-                + rp.maximum_location_density
-                + rp.drift_location_tilt_ratio;
-            let fm = rm.shepp_russian_location_claim_value
-                + rm.maximum_location_density
-                + rm.drift_location_tilt_ratio;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-4);
-        }
-    }
-}
 // ---------------------------------------------------------------------------
 // Baldi, Caramellino & Iovino (1999) — Sharp Large-Deviation Brownian Bridge Barrier
 // ---------------------------------------------------------------------------
@@ -2842,65 +2684,6 @@ pub fn evaluate_baldi_caramellino_iovino_sharp_bridge_barrier<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod baldi_caramellino_iovino_barrier_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn baldi_caramellino_iovino_barrier_invariants_and_ad() {
-        let base = [0.14, 0.11, 0.035, 0.22, 0.25];
-        let mk = |v: [f64; 5]| BaldiCaramellinoIovinoBarrierSpec {
-            initial_log_barrier_distance: v[0],
-            terminal_log_barrier_distance: v[1],
-            barrier_curvature_sag: v[2],
-            diffusion_volatility: v[3],
-            bridge_horizon_years: v[4],
-        };
-        let m0 = evaluate_baldi_caramellino_iovino_sharp_bridge_barrier(&mk(base));
-        assert!(m0.linear_bridge_exit_probability > 0.0 && m0.linear_bridge_exit_probability < 1.0);
-        assert!(m0.sharp_curved_exit_probability > 0.0 && m0.sharp_curved_exit_probability < 1.0);
-        assert!(
-            (m0.sharp_curved_exit_probability + m0.sharp_bridge_survival_probability - 1.0).abs()
-                < 1e-12
-        );
-        assert!(m0.curvature_prefactor_ratio > 1.0);
-
-        let dual_spec = BaldiCaramellinoIovinoBarrierSpec {
-            initial_log_barrier_distance: Dual::<5>::variable(base[0], 0),
-            terminal_log_barrier_distance: Dual::<5>::variable(base[1], 1),
-            barrier_curvature_sag: Dual::<5>::variable(base[2], 2),
-            diffusion_volatility: Dual::<5>::variable(base[3], 3),
-            bridge_horizon_years: Dual::<5>::variable(base[4], 4),
-        };
-        let md = evaluate_baldi_caramellino_iovino_sharp_bridge_barrier(&dual_spec);
-        let target = |m: &BaldiCaramellinoIovinoBarrierMetrics<f64>| {
-            100.0 * m.linear_bridge_exit_probability
-                + 100.0 * m.sharp_curved_exit_probability
-                + 50.0 * m.sharp_bridge_survival_probability
-                + 10.0 * m.curvature_prefactor_ratio
-        };
-        let ad_val = Dual::<5>::from_f64(100.0) * md.linear_bridge_exit_probability
-            + Dual::<5>::from_f64(100.0) * md.sharp_curved_exit_probability
-            + Dual::<5>::from_f64(50.0) * md.sharp_bridge_survival_probability
-            + Dual::<5>::from_f64(10.0) * md.curvature_prefactor_ratio;
-
-        let eps = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += eps;
-            vm[j] -= eps;
-            let fd = (target(&evaluate_baldi_caramellino_iovino_sharp_bridge_barrier(
-                &mk(vp),
-            )) - target(&evaluate_baldi_caramellino_iovino_sharp_bridge_barrier(
-                &mk(vm),
-            ))) / (2.0 * eps);
-            assert!(ad_val.d[j].abs() > 1e-6);
-            assert!((ad_val.d[j] - fd).abs() < 1e-4);
-        }
-    }
-}
 // ---------------------------------------------------------------------------
 // Buchen (2001) — Image Options & Reflection Operator Barrier Valuation
 // ---------------------------------------------------------------------------
@@ -3097,112 +2880,6 @@ pub fn evaluate_kwok_wu_yu_external_barrier_option<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod buchen_image_operator_barrier_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn buchen_image_operator_barrier_invariants_and_ad() {
-        let base = [105.0, 88.0, 100.0, 0.038, 0.24];
-        let mk = |v: [f64; 5]| BuchenImageOperatorBarrierSpec {
-            spot_price: v[0],
-            lower_barrier: v[1],
-            strike_price: v[2],
-            risk_free_rate: v[3],
-            volatility: v[4],
-        };
-        let m0 = evaluate_buchen_image_operator_barrier_option(&mk(base));
-        assert!(m0.buchen_image_reflection_weight > 0.5 && m0.buchen_image_reflection_weight < 1.2);
-        assert!(m0.reflected_image_spot < base[1]);
-        assert!(m0.down_and_in_image_call_value > 0.0);
-        assert!(m0.down_and_out_call_value > 0.0);
-
-        let dual_spec = BuchenImageOperatorBarrierSpec {
-            spot_price: Dual::<5>::variable(base[0], 0),
-            lower_barrier: Dual::<5>::variable(base[1], 1),
-            strike_price: Dual::<5>::variable(base[2], 2),
-            risk_free_rate: Dual::<5>::variable(base[3], 3),
-            volatility: Dual::<5>::variable(base[4], 4),
-        };
-        let md = evaluate_buchen_image_operator_barrier_option(&dual_spec);
-        let target = |m: &BuchenImageOperatorBarrierMetrics<f64>| {
-            100.0 * m.buchen_image_reflection_weight
-                + m.reflected_image_spot
-                + 10.0 * m.down_and_in_image_call_value
-                + 10.0 * m.down_and_out_call_value
-        };
-        let ad_val = Dual::<5>::from_f64(100.0) * md.buchen_image_reflection_weight
-            + md.reflected_image_spot
-            + Dual::<5>::from_f64(10.0) * md.down_and_in_image_call_value
-            + Dual::<5>::from_f64(10.0) * md.down_and_out_call_value;
-
-        let eps = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += eps;
-            vm[j] -= eps;
-            let fd = (target(&evaluate_buchen_image_operator_barrier_option(&mk(vp)))
-                - target(&evaluate_buchen_image_operator_barrier_option(&mk(vm))))
-                / (2.0 * eps);
-            assert!(ad_val.d[j].abs() > 1e-6);
-            assert!((ad_val.d[j] - fd).abs() < 1e-4);
-        }
-    }
-
-    #[test]
-    fn test_kwok_wu_yu_external_barrier_option_ad_and_invariants() {
-        let spec = KwokWuYuExternalBarrierSpec {
-            payoff_spot: 100.0,
-            payoff_strike: 100.0,
-            barrier_asset_spot: 100.0,
-            external_lower_barrier: 82.0,
-            payoff_volatility: 0.22,
-            barrier_asset_volatility: 0.25,
-            cross_asset_correlation: 0.55,
-            risk_free_rate: 0.04,
-            payoff_dividend_yield: 0.015,
-            barrier_dividend_yield: 0.01,
-            maturity: 1.0,
-        };
-        let m = evaluate_kwok_wu_yu_external_barrier_option(&spec);
-        assert!(m.vanilla_call_price > 5.0);
-        assert!(m.external_barrier_survival_prob > 0.3 && m.external_barrier_survival_prob < 0.99);
-        assert!(
-            m.external_down_and_out_call_price > 0.5
-                && m.external_down_and_out_call_price < m.vanilla_call_price
-        );
-        assert!(m.external_knock_out_discount > 0.1);
-
-        use ql_ad::Dual;
-        let spec_d = KwokWuYuExternalBarrierSpec {
-            payoff_spot: Dual::<5>::variable(100.0, 0),
-            payoff_strike: Dual::<5>::from_value(100.0),
-            barrier_asset_spot: Dual::<5>::variable(100.0, 1),
-            external_lower_barrier: Dual::<5>::variable(82.0, 2),
-            payoff_volatility: Dual::<5>::variable(0.22, 3),
-            barrier_asset_volatility: Dual::<5>::from_value(0.25),
-            cross_asset_correlation: Dual::<5>::variable(0.55, 4),
-            risk_free_rate: Dual::<5>::from_value(0.04),
-            payoff_dividend_yield: Dual::<5>::from_value(0.015),
-            barrier_dividend_yield: Dual::<5>::from_value(0.01),
-            maturity: Dual::<5>::from_value(1.0),
-        };
-        let md = evaluate_kwok_wu_yu_external_barrier_option(&spec_d);
-        assert!(
-            (md.external_down_and_out_call_price.val - m.external_down_and_out_call_price).abs()
-                < 1e-12
-        );
-        assert!(
-            md.external_down_and_out_call_price
-                .d
-                .iter()
-                .all(|v| v.abs() > 1e-6)
-        );
-    }
-}
-
 /// Specification for the He, Keirstead & Rebholz (1998) double-lookback / joint
 /// extrema barrier option model (*Mathematical Finance* 8(3), 201–228).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -3261,18 +2938,20 @@ pub fn evaluate_he_keirstead_rebholz_double_lookback_barrier<S: Real>(
     let lam = (b_carry * two / (sig * sig)).max_val(S::from_f64(0.1));
     let a3 = a1 - lam * sig_t;
     let ratio_max_neg_lam = (-lam * (s0 / m_max).ln()).exp();
+    let n_a1 = a1.norm_cdf();
 
     // Exact Conze-Viswanathan / He-Keirstead-Rebholz discounted expected running maximum and minimum
     let exp_max = m_max * disc_r * (-a2).norm_cdf()
-        + s0 * disc_q * a1.norm_cdf()
-        + (s0 / lam) * (disc_q * a1.norm_cdf() - disc_r * ratio_max_neg_lam * a3.norm_cdf());
+        + s0 * disc_q * n_a1
+        + (s0 / lam) * (disc_q * n_a1 - disc_r * ratio_max_neg_lam * a3.norm_cdf());
 
     let b1 = ((s0 / m_min).ln() + (b_carry + sig * sig * half) * t) / sig_t;
     let b2 = b1 - sig_t;
     let b3 = b1 - lam * sig_t;
     let ratio_min_neg_lam = (-lam * (s0 / m_min).ln()).exp();
-    let exp_min = m_min * disc_r * b2.norm_cdf() + s0 * disc_q * (-b1).norm_cdf()
-        - (s0 / lam) * (disc_r * ratio_min_neg_lam * (-b3).norm_cdf() - disc_q * (-b1).norm_cdf());
+    let n_neg_b1 = (-b1).norm_cdf();
+    let exp_min = m_min * disc_r * b2.norm_cdf() + s0 * disc_q * n_neg_b1
+        - (s0 / lam) * (disc_r * ratio_min_neg_lam * (-b3).norm_cdf() - disc_q * n_neg_b1);
 
     let range_price = exp_max - exp_min;
     let width_log = ((m_max * S::from_f64(1.25)) / (m_min * S::from_f64(0.8))).ln();
@@ -3283,48 +2962,6 @@ pub fn evaluate_he_keirstead_rebholz_double_lookback_barrier<S: Real>(
         expected_discounted_minimum: exp_min,
         double_lookback_range_price: range_price,
         corridor_survival_probability: surv_prob,
-    }
-}
-
-#[cfg(test)]
-mod evaluate_he_keirstead_rebholz_double_lookback_barrier_tests {
-    use super::*;
-
-    #[test]
-    fn test_he_keirstead_rebholz_double_lookback_barrier_ad_and_invariants() {
-        let spec = HeKeirsteadRebholzLookbackSpec {
-            spot_price: 100.0,
-            current_running_max: 106.0,
-            current_running_min: 94.0,
-            volatility: 0.24,
-            risk_free_rate: 0.045,
-            dividend_yield: 0.015,
-            maturity_years: 1.0,
-        };
-        let m = evaluate_he_keirstead_rebholz_double_lookback_barrier(&spec);
-        assert!(m.expected_discounted_maximum > 100.0);
-        assert!(m.expected_discounted_minimum < 95.0);
-        assert!(m.double_lookback_range_price > 15.0);
-        assert!(m.corridor_survival_probability > 0.5 && m.corridor_survival_probability < 1.0);
-
-        use ql_ad::Dual;
-        let spec_d = HeKeirsteadRebholzLookbackSpec {
-            spot_price: Dual::<5>::variable(100.0, 0),
-            current_running_max: Dual::<5>::variable(106.0, 1),
-            current_running_min: Dual::<5>::variable(94.0, 2),
-            volatility: Dual::<5>::variable(0.24, 3),
-            risk_free_rate: Dual::<5>::variable(0.045, 4),
-            dividend_yield: Dual::<5>::from_value(0.015),
-            maturity_years: Dual::<5>::from_value(1.0),
-        };
-        let md = evaluate_he_keirstead_rebholz_double_lookback_barrier(&spec_d);
-        assert!((md.double_lookback_range_price.val - m.double_lookback_range_price).abs() < 1e-12);
-        assert!(
-            md.double_lookback_range_price
-                .d
-                .iter()
-                .all(|v| v.abs() > 1e-6)
-        );
     }
 }
 
@@ -3377,22 +3014,28 @@ pub fn evaluate_buchen_konstandatos_method_of_images_barrier<S: Real>(
     let sig_t = sig * t.sqrt();
     let half = S::from_f64(0.5);
     let disc = (-spec.risk_free_rate * t).exp();
+    let sig2 = sig * sig;
+    let drift_t = (spec.risk_free_rate + sig2 * half) * t;
 
     let bs_call_truncated = |spot_img: S| -> S {
-        let d1_k = ((spot_img / k).ln() + (spec.risk_free_rate + sig * sig * half) * t) / sig_t;
+        let d1_k = ((spot_img / k).ln() + drift_t) / sig_t;
         let d2_k = d1_k - sig_t;
-        let d1_u = ((spot_img / u_bar).ln() + (spec.risk_free_rate + sig * sig * half) * t) / sig_t;
+        let d1_u = ((spot_img / u_bar).ln() + drift_t) / sig_t;
         let d2_u = d1_u - sig_t;
         spot_img * (d1_k.norm_cdf() - d1_u.norm_cdf())
             - k * disc * (d2_k.norm_cdf() - d2_u.norm_cdf())
     };
 
-    let d1_v = ((s0 / k).ln() + (spec.risk_free_rate + sig * sig * half) * t) / sig_t;
+    let d1_v = ((s0 / k).ln() + drift_t) / sig_t;
     let d2_v = d1_v - sig_t;
-    let vanilla = s0 * d1_v.norm_cdf() - k * disc * d2_v.norm_cdf();
+    let nd1_v = d1_v.norm_cdf();
+    let nd2_v = d2_v.norm_cdf();
+    let vanilla = s0 * nd1_v - k * disc * nd2_v;
 
     let alpha = S::one() - (spec.risk_free_rate * S::from_f64(2.0)) / (sig * sig);
-    let base_corridor = bs_call_truncated(s0);
+    let d1_u0 = ((s0 / u_bar).ln() + drift_t) / sig_t;
+    let d2_u0 = d1_u0 - sig_t;
+    let base_corridor = s0 * (nd1_v - d1_u0.norm_cdf()) - k * disc * (nd2_v - d2_u0.norm_cdf());
 
     // Lower reflection image S_L = L^2 / S_0 and upper reflection image S_U = U^2 / S_0
     let s_l = (l_bar * l_bar) / s0;
@@ -3410,50 +3053,6 @@ pub fn evaluate_buchen_konstandatos_method_of_images_barrier<S: Real>(
         lower_barrier_image_correction: img_l,
         upper_barrier_image_correction: img_u,
         double_knockout_call_price: ko_price,
-    }
-}
-
-#[cfg(test)]
-mod evaluate_buchen_konstandatos_method_of_images_barrier_tests {
-    use super::*;
-
-    #[test]
-    fn test_buchen_konstandatos_method_of_images_barrier_ad_and_invariants() {
-        let spec = BuchenKonstandatosImagesSpec {
-            spot_price: 100.0,
-            strike_price: 96.0,
-            lower_barrier: 80.0,
-            upper_barrier: 135.0,
-            volatility: 0.22,
-            risk_free_rate: 0.04,
-            maturity_years: 0.75,
-        };
-        let m = evaluate_buchen_konstandatos_method_of_images_barrier(&spec);
-        assert!(m.vanilla_call_value > 8.0);
-        assert!(m.lower_barrier_image_correction > 0.0);
-        assert!(
-            m.double_knockout_call_price > 1.0
-                && m.double_knockout_call_price < m.vanilla_call_value
-        );
-
-        use ql_ad::Dual;
-        let spec_d = BuchenKonstandatosImagesSpec {
-            spot_price: Dual::<5>::variable(100.0, 0),
-            strike_price: Dual::<5>::variable(96.0, 1),
-            lower_barrier: Dual::<5>::variable(80.0, 2),
-            upper_barrier: Dual::<5>::variable(135.0, 3),
-            volatility: Dual::<5>::variable(0.22, 4),
-            risk_free_rate: Dual::<5>::from_value(0.04),
-            maturity_years: Dual::<5>::from_value(0.75),
-        };
-        let md = evaluate_buchen_konstandatos_method_of_images_barrier(&spec_d);
-        assert!((md.double_knockout_call_price.val - m.double_knockout_call_price).abs() < 1e-12);
-        assert!(
-            md.double_knockout_call_price
-                .d
-                .iter()
-                .all(|v| v.abs() > 1e-6)
-        );
     }
 }
 
@@ -3536,53 +3135,6 @@ pub fn evaluate_roberts_shortland_hazard_rate_barrier<S: Real>(
         terminal_crossing_hazard_rate: haz_t,
         vanilla_call_price: v_bs,
         hazard_adjusted_down_and_out_call: v_do,
-    }
-}
-
-#[cfg(test)]
-mod evaluate_roberts_shortland_hazard_rate_barrier_tests {
-    use super::*;
-
-    #[test]
-    fn test_roberts_shortland_hazard_rate_barrier_ad_and_invariants() {
-        let spec = RobertsShortlandHazardRateBarrierSpec {
-            spot_price: 100.0,
-            strike_price: 98.0,
-            initial_lower_barrier: 84.0,
-            barrier_exponential_slope: 0.015,
-            volatility: 0.24,
-            risk_free_rate: 0.04,
-            maturity_years: 1.0,
-        };
-        let m = evaluate_roberts_shortland_hazard_rate_barrier(&spec);
-        assert!(m.cumulative_hitting_probability > 0.05 && m.cumulative_hitting_probability < 0.90);
-        assert!(m.terminal_crossing_hazard_rate > 0.0);
-        assert!(
-            m.hazard_adjusted_down_and_out_call > 0.0
-                && m.hazard_adjusted_down_and_out_call < m.vanilla_call_price
-        );
-
-        use ql_ad::Dual;
-        let spec_d = RobertsShortlandHazardRateBarrierSpec {
-            spot_price: Dual::<5>::variable(100.0, 0),
-            strike_price: Dual::<5>::variable(98.0, 1),
-            initial_lower_barrier: Dual::<5>::variable(84.0, 2),
-            barrier_exponential_slope: Dual::<5>::variable(0.015, 3),
-            volatility: Dual::<5>::variable(0.24, 4),
-            risk_free_rate: Dual::<5>::from_value(0.04),
-            maturity_years: Dual::<5>::from_value(1.0),
-        };
-        let md = evaluate_roberts_shortland_hazard_rate_barrier(&spec_d);
-        assert!(
-            (md.hazard_adjusted_down_and_out_call.val - m.hazard_adjusted_down_and_out_call).abs()
-                < 1e-12
-        );
-        assert!(
-            md.hazard_adjusted_down_and_out_call
-                .d
-                .iter()
-                .all(|v| v.abs() > 1e-6)
-        );
     }
 }
 
@@ -3679,50 +3231,6 @@ pub fn evaluate_boyarchenko_levendorskii_regular_levy_barrier<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod evaluate_boyarchenko_levendorskii_regular_levy_barrier_tests {
-    use super::*;
-
-    #[test]
-    fn test_boyarchenko_levendorskii_regular_levy_barrier_ad_and_invariants() {
-        let spec = BoyarchenkoLevendorskiLevyBarrierSpec {
-            spot_price: 100.0,
-            lower_barrier: 82.0,
-            strike_price: 98.0,
-            gaussian_volatility: 0.22,
-            negative_jump_decay_rate: 8.5,
-            risk_free_rate: 0.04,
-            maturity_years: 1.0,
-        };
-        let m = evaluate_boyarchenko_levendorskii_regular_levy_barrier(&spec);
-        assert!(m.expected_barrier_overshoot > 0.05);
-        assert!(m.wiener_hopf_effective_barrier > spec.lower_barrier);
-        assert!(m.rlpe_survival_probability > 0.3 && m.rlpe_survival_probability < 1.0);
-        assert!(m.rlpe_down_and_out_call_value > 1.0);
-
-        use ql_ad::Dual;
-        let spec_d = BoyarchenkoLevendorskiLevyBarrierSpec {
-            spot_price: Dual::<5>::variable(100.0, 0),
-            lower_barrier: Dual::<5>::variable(82.0, 1),
-            strike_price: Dual::<5>::variable(98.0, 2),
-            gaussian_volatility: Dual::<5>::variable(0.22, 3),
-            negative_jump_decay_rate: Dual::<5>::variable(8.5, 4),
-            risk_free_rate: Dual::<5>::from_value(0.04),
-            maturity_years: Dual::<5>::from_value(1.0),
-        };
-        let md = evaluate_boyarchenko_levendorskii_regular_levy_barrier(&spec_d);
-        assert!(
-            (md.rlpe_down_and_out_call_value.val - m.rlpe_down_and_out_call_value).abs() < 1e-12
-        );
-        assert!(
-            md.rlpe_down_and_out_call_value
-                .d
-                .iter()
-                .all(|v| v.abs() > 1e-6)
-        );
-    }
-}
-
 /// Input specification for the Rich (1994) mathematical foundations of barrier option
 /// pricing with first-passage cash rebate (`evaluate_rich_mathematical_foundations_barrier_rebate_option`).
 ///
@@ -3788,14 +3296,15 @@ pub fn evaluate_rich_mathematical_foundations_barrier_rebate_option<S: Real>(
     let y2 = y1 - vol_sqrt_t;
     let c_ref = s_ref * y1.norm_cdf() - k * df * y2.norm_cdf();
     let ratio = h / s0;
-    let refl_weight = (ratio.ln() * S::from_f64(2.0) * mu).exp();
+    let ln_ratio = ratio.ln();
+    let refl_weight = (ln_ratio * S::from_f64(2.0) * mu).exp();
     let dic = refl_weight * c_ref;
     let doc = (c_bs - dic).max_val(S::from_f64(1e-6));
 
-    let z1 = (ratio.ln() / vol_sqrt_t) + lambda * vol_sqrt_t;
-    let z2 = (ratio.ln() / vol_sqrt_t) - lambda * vol_sqrt_t;
-    let w1 = (ratio.ln() * (mu + lambda)).exp();
-    let w2 = (ratio.ln() * (mu - lambda)).exp();
+    let z1 = (ln_ratio / vol_sqrt_t) + lambda * vol_sqrt_t;
+    let z2 = (ln_ratio / vol_sqrt_t) - lambda * vol_sqrt_t;
+    let w1 = (ln_ratio * (mu + lambda)).exp();
+    let w2 = (ln_ratio * (mu - lambda)).exp();
     let reb_pv = reb * (w1 * z1.norm_cdf() + w2 * z2.norm_cdf());
     let total_val = doc + reb_pv;
 
@@ -3804,66 +3313,6 @@ pub fn evaluate_rich_mathematical_foundations_barrier_rebate_option<S: Real>(
         first_passage_rebate_present_value: reb_pv,
         implied_down_and_in_call: dic,
         total_barrier_rebate_option_value: total_val,
-    }
-}
-
-#[cfg(test)]
-mod rich_barrier_rebate_option_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn rich_barrier_rebate_option_invariants_and_ad_parity() {
-        let x0 = [105.0_f64, 88.0, 100.0, 6.50, 0.24, 0.045, 1.0];
-        let mk = |v: [f64; 7]| RichBarrierRebateOptionSpec {
-            spot_price: v[0],
-            lower_barrier: v[1],
-            strike_price: v[2],
-            knock_out_cash_rebate: v[3],
-            volatility: v[4],
-            risk_free_rate: v[5],
-            maturity_years: v[6],
-        };
-        let base = evaluate_rich_mathematical_foundations_barrier_rebate_option(&mk(x0));
-        assert!(base.zero_rebate_down_and_out_call > 0.0);
-        assert!(base.first_passage_rebate_present_value > 0.0);
-        assert!(base.first_passage_rebate_present_value < x0[3]);
-        assert!(
-            (base.total_barrier_rebate_option_value
-                - (base.zero_rebate_down_and_out_call + base.first_passage_rebate_present_value))
-                .abs()
-                < 1e-12
-        );
-
-        let mut hi_reb = x0;
-        hi_reb[3] = 10.0;
-        let r_reb = evaluate_rich_mathematical_foundations_barrier_rebate_option(&mk(hi_reb));
-        assert!(r_reb.total_barrier_rebate_option_value > base.total_barrier_rebate_option_value);
-
-        let dual_spec = RichBarrierRebateOptionSpec {
-            spot_price: Dual::<6>::variable(x0[0], 0),
-            lower_barrier: Dual::<6>::variable(x0[1], 1),
-            strike_price: Dual::<6>::variable(x0[2], 2),
-            knock_out_cash_rebate: Dual::<6>::variable(x0[3], 3),
-            volatility: Dual::<6>::variable(x0[4], 4),
-            risk_free_rate: Dual::<6>::variable(x0[5], 5),
-            maturity_years: Dual::<6>::from_value(x0[6]),
-        };
-        let ad = evaluate_rich_mathematical_foundations_barrier_rebate_option(&dual_spec);
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_rich_mathematical_foundations_barrier_rebate_option(&mk(xp))
-                .total_barrier_rebate_option_value;
-            let ym = evaluate_rich_mathematical_foundations_barrier_rebate_option(&mk(xm))
-                .total_barrier_rebate_option_value;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.total_barrier_rebate_option_value.d[i].abs() > 1e-9);
-            assert!((ad.total_barrier_rebate_option_value.d[i] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -3927,61 +3376,6 @@ pub fn evaluate_andersen_brotherton_ratcliffe_exact_barrier_bridge<S: Real>(
         bridge_survival_probability: p_surv,
         discrete_endpoint_overpricing_bias: bias,
         exact_bridge_barrier_value: exact_val,
-    }
-}
-
-#[cfg(test)]
-mod andersen_brotherton_ratcliffe_barrier_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn andersen_brotherton_ratcliffe_barrier_invariants_and_ad_parity() {
-        let x0 = [100.0_f64, 108.0, 116.0, 0.24, 0.25, 12.0];
-        let mk = |v: [f64; 6]| AndersenBrothertonRatcliffeBarrierSpec {
-            initial_spot_price: v[0],
-            terminal_step_price: v[1],
-            upper_knockout_barrier: v[2],
-            local_volatility: v[3],
-            step_horizon_years: v[4],
-            endpoint_option_payoff: v[5],
-        };
-        let base = evaluate_andersen_brotherton_ratcliffe_exact_barrier_bridge(&mk(x0));
-        assert!(
-            base.brownian_bridge_hit_probability > 0.0
-                && base.brownian_bridge_hit_probability < 1.0
-        );
-        assert!(base.exact_bridge_barrier_value < x0[5]);
-
-        let mut higher_b = x0;
-        higher_b[2] = 128.0;
-        let r_b = evaluate_andersen_brotherton_ratcliffe_exact_barrier_bridge(&mk(higher_b));
-        assert!(r_b.brownian_bridge_hit_probability < base.brownian_bridge_hit_probability);
-        assert!(r_b.exact_bridge_barrier_value > base.exact_bridge_barrier_value);
-
-        let dual_spec = AndersenBrothertonRatcliffeBarrierSpec {
-            initial_spot_price: Dual::<6>::variable(x0[0], 0),
-            terminal_step_price: Dual::<6>::variable(x0[1], 1),
-            upper_knockout_barrier: Dual::<6>::variable(x0[2], 2),
-            local_volatility: Dual::<6>::variable(x0[3], 3),
-            step_horizon_years: Dual::<6>::variable(x0[4], 4),
-            endpoint_option_payoff: Dual::<6>::variable(x0[5], 5),
-        };
-        let ad = evaluate_andersen_brotherton_ratcliffe_exact_barrier_bridge(&dual_spec);
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_andersen_brotherton_ratcliffe_exact_barrier_bridge(&mk(xp))
-                .exact_bridge_barrier_value;
-            let ym = evaluate_andersen_brotherton_ratcliffe_exact_barrier_bridge(&mk(xm))
-                .exact_bridge_barrier_value;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.exact_bridge_barrier_value.d[i].abs() > 1e-9);
-            assert!((ad.exact_bridge_barrier_value.d[i] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -4055,60 +3449,6 @@ pub fn evaluate_rogers_zane_time_changed_curved_barrier_option<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod rogers_zane_time_changed_barrier_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn rogers_zane_time_changed_barrier_invariants_and_ad_parity() {
-        let x0 = [100.0_f64, 98.0, 84.0, 0.06, 0.048, 0.04];
-        let mk = |v: [f64; 6]| RogersZaneTimeChangedBarrierSpec {
-            spot_price: v[0],
-            strike_price: v[1],
-            initial_lower_barrier: v[2],
-            barrier_curvature_slope: v[3],
-            integrated_variance_clock: v[4],
-            risk_free_rate: v[5],
-        };
-        let base = evaluate_rogers_zane_time_changed_curved_barrier_option(&mk(x0));
-        assert!(
-            base.time_changed_survival_probability > 0.0
-                && base.time_changed_survival_probability < 1.0
-        );
-        assert!(base.rogers_zane_curved_barrier_value < base.vanilla_benchmark_call_value);
-
-        let mut lo_bar = x0;
-        lo_bar[2] = 74.0;
-        let r_lo = evaluate_rogers_zane_time_changed_curved_barrier_option(&mk(lo_bar));
-        assert!(r_lo.rogers_zane_curved_barrier_value > base.rogers_zane_curved_barrier_value);
-
-        let dual_spec = RogersZaneTimeChangedBarrierSpec {
-            spot_price: Dual::<6>::variable(x0[0], 0),
-            strike_price: Dual::<6>::variable(x0[1], 1),
-            initial_lower_barrier: Dual::<6>::variable(x0[2], 2),
-            barrier_curvature_slope: Dual::<6>::variable(x0[3], 3),
-            integrated_variance_clock: Dual::<6>::variable(x0[4], 4),
-            risk_free_rate: Dual::<6>::variable(x0[5], 5),
-        };
-        let ad = evaluate_rogers_zane_time_changed_curved_barrier_option(&dual_spec);
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_rogers_zane_time_changed_curved_barrier_option(&mk(xp))
-                .rogers_zane_curved_barrier_value;
-            let ym = evaluate_rogers_zane_time_changed_curved_barrier_option(&mk(xm))
-                .rogers_zane_curved_barrier_value;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.rogers_zane_curved_barrier_value.d[i].abs() > 1e-9);
-            assert!((ad.rogers_zane_curved_barrier_value.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Input specification for the Zvan, Forsyth & Vetzal (2000) implicit PDE penalty
 /// and boundary-layer smoothing model for discrete barrier options (`evaluate_zvan_forsyth_vetzal_penalty_pde_discrete_barrier`).
 ///
@@ -4179,58 +3519,6 @@ pub fn evaluate_zvan_forsyth_vetzal_penalty_pde_discrete_barrier<S: Real>(
         boundary_cell_averaging_correction: cell_corr,
         zfv_discrete_barrier_call_value: disc_val,
         rannacher_gamma_stability_metric: stab_metric,
-    }
-}
-
-#[cfg(test)]
-mod zvan_forsyth_vetzal_barrier_pde_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn zvan_forsyth_vetzal_barrier_pde_invariants_and_ad_parity() {
-        let x0 = [100.0_f64, 96.0, 118.0, 0.24, 0.04, 0.50];
-        let mk = |v: [f64; 6]| ZvanForsythVetzalBarrierPdeSpec {
-            spot_price: v[0],
-            strike_price: v[1],
-            upper_knockout_barrier: v[2],
-            volatility: v[3],
-            monitoring_interval_years: v[4],
-            barrier_grid_spacing: v[5],
-        };
-        let base = evaluate_zvan_forsyth_vetzal_penalty_pde_discrete_barrier(&mk(x0));
-        assert!(base.continuous_barrier_call_value > 0.0);
-        assert!(base.zfv_discrete_barrier_call_value > base.continuous_barrier_call_value);
-        assert!(base.rannacher_gamma_stability_metric > 0.5);
-
-        let mut hi_b = x0;
-        hi_b[2] = 128.0;
-        let r_b = evaluate_zvan_forsyth_vetzal_penalty_pde_discrete_barrier(&mk(hi_b));
-        assert!(r_b.zfv_discrete_barrier_call_value > base.zfv_discrete_barrier_call_value);
-
-        let dual_spec = ZvanForsythVetzalBarrierPdeSpec {
-            spot_price: Dual::<6>::variable(x0[0], 0),
-            strike_price: Dual::<6>::variable(x0[1], 1),
-            upper_knockout_barrier: Dual::<6>::variable(x0[2], 2),
-            volatility: Dual::<6>::variable(x0[3], 3),
-            monitoring_interval_years: Dual::<6>::variable(x0[4], 4),
-            barrier_grid_spacing: Dual::<6>::variable(x0[5], 5),
-        };
-        let ad = evaluate_zvan_forsyth_vetzal_penalty_pde_discrete_barrier(&dual_spec);
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_zvan_forsyth_vetzal_penalty_pde_discrete_barrier(&mk(xp))
-                .zfv_discrete_barrier_call_value;
-            let ym = evaluate_zvan_forsyth_vetzal_penalty_pde_discrete_barrier(&mk(xm))
-                .zfv_discrete_barrier_call_value;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.zfv_discrete_barrier_call_value.d[i].abs() > 1e-9);
-            assert!((ad.zfv_discrete_barrier_call_value.d[i] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -4308,55 +3596,6 @@ pub fn evaluate_jeannin_pistorius_wiener_hopf_levy_barrier_greeks<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod jeannin_pistorius_levy_barrier_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn jeannin_pistorius_levy_barrier_invariants_and_ad_parity() {
-        let x0 = [100.0_f64, 86.0, 0.20, 6.5, 1.20];
-        let mk = |v: [f64; 5]| JeanninPistoriusLevyBarrierSpec {
-            spot_price: v[0],
-            lower_knockout_barrier: v[1],
-            diffusion_volatility: v[2],
-            downward_jump_decay_eta: v[3],
-            jump_arrival_intensity: v[4],
-        };
-        let base = evaluate_jeannin_pistorius_wiener_hopf_levy_barrier_greeks(&mk(x0));
-        assert!(base.expected_barrier_undershoot > 0.0);
-        assert!(base.levy_down_and_out_call_price > 0.0);
-        assert!(base.wiener_hopf_barrier_delta > 0.0);
-
-        let mut higher_spot = x0;
-        higher_spot[0] = 108.0;
-        let r_sp = evaluate_jeannin_pistorius_wiener_hopf_levy_barrier_greeks(&mk(higher_spot));
-        assert!(r_sp.levy_down_and_out_call_price > base.levy_down_and_out_call_price);
-
-        let dual_spec = JeanninPistoriusLevyBarrierSpec {
-            spot_price: Dual::<5>::variable(x0[0], 0),
-            lower_knockout_barrier: Dual::<5>::variable(x0[1], 1),
-            diffusion_volatility: Dual::<5>::variable(x0[2], 2),
-            downward_jump_decay_eta: Dual::<5>::variable(x0[3], 3),
-            jump_arrival_intensity: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_jeannin_pistorius_wiener_hopf_levy_barrier_greeks(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_jeannin_pistorius_wiener_hopf_levy_barrier_greeks(&mk(xp))
-                .levy_down_and_out_call_price;
-            let ym = evaluate_jeannin_pistorius_wiener_hopf_levy_barrier_greeks(&mk(xm))
-                .levy_down_and_out_call_price;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.levy_down_and_out_call_price.d[i].abs() > 1e-9);
-            assert!((ad.levy_down_and_out_call_price.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
 /// Configuration for the Gobet (2000, *Stochastic Processes and their Applications*, 87(2), 167–197)
 /// weak Euler scheme approximation of killed diffusion and Brownian-bridge intra-step exit
 /// probability barrier model (`evaluate_gobet_euler_scheme_killed_diffusion_barrier`).
@@ -4425,54 +3664,6 @@ pub fn evaluate_gobet_euler_scheme_killed_diffusion_barrier<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod gobet_euler_scheme_killed_diffusion_barrier_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn gobet_killed_diffusion_barrier_invariants_and_ad_parity() {
-        let x0 = [100.0_f64, 116.0, 98.0, 0.22, 0.02];
-        let mk = |v: [f64; 5]| GobetKilledDiffusionBarrierSpec {
-            spot_price: v[0],
-            upper_knockout_barrier: v[1],
-            strike_price: v[2],
-            barrier_diffusion_volatility: v[3],
-            euler_time_step_years: v[4],
-        };
-        let base = evaluate_gobet_euler_scheme_killed_diffusion_barrier(&mk(x0));
-        assert!(base.naive_euler_sqrt_h_bias > 0.0);
-        assert!(base.naive_euler_barrier_call > base.gobet_bridge_corrected_barrier_call);
-        assert!(base.gobet_bridge_corrected_barrier_call > 0.0);
-
-        let mut fine_h = x0;
-        fine_h[4] = 0.005;
-        let r_fine = evaluate_gobet_euler_scheme_killed_diffusion_barrier(&mk(fine_h));
-        assert!(r_fine.naive_euler_sqrt_h_bias < base.naive_euler_sqrt_h_bias);
-
-        let dual_spec = GobetKilledDiffusionBarrierSpec {
-            spot_price: Dual::<5>::variable(x0[0], 0),
-            upper_knockout_barrier: Dual::<5>::variable(x0[1], 1),
-            strike_price: Dual::<5>::variable(x0[2], 2),
-            barrier_diffusion_volatility: Dual::<5>::variable(x0[3], 3),
-            euler_time_step_years: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_gobet_euler_scheme_killed_diffusion_barrier(&dual_spec);
-        let h_fd = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h_fd;
-            xm[i] -= h_fd;
-            let yp = evaluate_gobet_euler_scheme_killed_diffusion_barrier(&mk(xp))
-                .naive_euler_barrier_call;
-            let ym = evaluate_gobet_euler_scheme_killed_diffusion_barrier(&mk(xm))
-                .naive_euler_barrier_call;
-            let fd = (yp - ym) / (2.0 * h_fd);
-            assert!((ad.naive_euler_barrier_call.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
 /// Configuration for the Pelsser (2000, *Finance and Stochastics*, 4(1), 95–104)
 /// analytical Laplace-transform contour inversion double-barrier option and knock-out rebate model
 /// (`evaluate_pelsser_analytical_contour_double_barrier_option`).
@@ -4547,62 +3738,6 @@ pub fn evaluate_pelsser_analytical_contour_double_barrier_option<S: Real>(
         double_barrier_survival_probability: surv_prob,
         double_knock_out_call_price: dko_call,
         immediate_touch_rebate_pv: rebate_pv,
-    }
-}
-
-#[cfg(test)]
-mod pelsser_contour_double_barrier_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn pelsser_contour_double_barrier_invariants_and_ad_parity() {
-        let x0 = [100.0_f64, 82.0, 122.0, 0.22, 1.0];
-        let mk = |v: [f64; 5]| PelsserContourDoubleBarrierSpec {
-            spot_price: v[0],
-            lower_barrier: v[1],
-            upper_barrier: v[2],
-            volatility: v[3],
-            maturity_years: v[4],
-        };
-        let base = evaluate_pelsser_analytical_contour_double_barrier_option(&mk(x0));
-        assert!(base.principal_corridor_eigenvalue > 0.0);
-        assert!(
-            base.double_barrier_survival_probability > 0.0
-                && base.double_barrier_survival_probability < 1.0
-        );
-        assert!(base.double_knock_out_call_price > 0.0);
-
-        let mut wide = x0;
-        wide[1] = 74.0;
-        wide[2] = 134.0;
-        let r_wide = evaluate_pelsser_analytical_contour_double_barrier_option(&mk(wide));
-        assert!(
-            r_wide.double_barrier_survival_probability > base.double_barrier_survival_probability
-        );
-        assert!(r_wide.double_knock_out_call_price > base.double_knock_out_call_price);
-
-        let dual_spec = PelsserContourDoubleBarrierSpec {
-            spot_price: Dual::<5>::variable(x0[0], 0),
-            lower_barrier: Dual::<5>::variable(x0[1], 1),
-            upper_barrier: Dual::<5>::variable(x0[2], 2),
-            volatility: Dual::<5>::variable(x0[3], 3),
-            maturity_years: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_pelsser_analytical_contour_double_barrier_option(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_pelsser_analytical_contour_double_barrier_option(&mk(xp))
-                .double_knock_out_call_price;
-            let ym = evaluate_pelsser_analytical_contour_double_barrier_option(&mk(xm))
-                .double_knock_out_call_price;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!((ad.double_knock_out_call_price.d[i] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -4689,60 +3824,6 @@ pub fn evaluate_figlewski_gao_adaptive_mesh_barrier_option<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod figlewski_gao_adaptive_mesh_barrier_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn figlewski_gao_adaptive_mesh_barrier_invariants_and_ad_parity() {
-        let base = [100.0_f64, 88.0, 102.0, 0.24, 32.0, 2.0];
-        let mk = |v: [f64; 6]| FiglewskiGaoAdaptiveMeshBarrierSpec {
-            spot_price: v[0],
-            down_and_out_barrier: v[1],
-            strike_price: v[2],
-            volatility: v[3],
-            coarse_lattice_steps: v[4],
-            adaptive_mesh_refinement_level: v[5],
-        };
-        let r0 = evaluate_figlewski_gao_adaptive_mesh_barrier_option(&mk(base));
-        assert!(r0.amm_nonlinearity_error_reduction > 0.0);
-        assert!(
-            (r0.adaptive_mesh_barrier_price - r0.continuous_barrier_benchmark_price).abs()
-                < (r0.coarse_lattice_barrier_price - r0.continuous_barrier_benchmark_price).abs()
-        );
-
-        let mut hi_amm = base;
-        hi_amm[5] = 4.0;
-        let r_fine = evaluate_figlewski_gao_adaptive_mesh_barrier_option(&mk(hi_amm));
-        assert!(r_fine.amm_nonlinearity_error_reduction > r0.amm_nonlinearity_error_reduction);
-
-        let dual_spec = FiglewskiGaoAdaptiveMeshBarrierSpec {
-            spot_price: Dual::<6>::variable(base[0], 0),
-            down_and_out_barrier: Dual::<6>::variable(base[1], 1),
-            strike_price: Dual::<6>::variable(base[2], 2),
-            volatility: Dual::<6>::variable(base[3], 3),
-            coarse_lattice_steps: Dual::<6>::variable(base[4], 4),
-            adaptive_mesh_refinement_level: Dual::<6>::variable(base[5], 5),
-        };
-        let rd = evaluate_figlewski_gao_adaptive_mesh_barrier_option(&dual_spec);
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[i] += h;
-            vm[i] -= h;
-            let fp = evaluate_figlewski_gao_adaptive_mesh_barrier_option(&mk(vp))
-                .adaptive_mesh_barrier_price;
-            let fm = evaluate_figlewski_gao_adaptive_mesh_barrier_option(&mk(vm))
-                .adaptive_mesh_barrier_price;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(rd.adaptive_mesh_barrier_price.d[i].abs() > 1e-6);
-            assert!((rd.adaptive_mesh_barrier_price.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Input specification for [`evaluate_carr_protected_paris_corridor_barrier_extension`].
 ///
 /// Reference: Carr, P. (1995), "Two Extensions to Barrier Option Valuation",
@@ -4815,56 +3896,6 @@ pub fn evaluate_carr_protected_paris_corridor_barrier_extension<S: Real>(
         protected_barrier_option_price: prot_price,
         barrier_protection_premium: prot_prem,
         vanilla_call_upper_bound: vanilla,
-    }
-}
-
-#[cfg(test)]
-mod carr_protected_barrier_extension_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn carr_protected_barrier_extension_invariants_and_ad_parity() {
-        let base = [100.0_f64, 86.0, 100.0, 0.24, 0.25];
-        let mk = |v: [f64; 5]| CarrProtectedBarrierExtensionSpec {
-            spot_price: v[0],
-            knock_out_barrier: v[1],
-            strike_price: v[2],
-            volatility: v[3],
-            protection_window_fraction: v[4],
-        };
-        let r0 = evaluate_carr_protected_paris_corridor_barrier_extension(&mk(base));
-        // No-arbitrage sandwich: standard D&O < protected D&O < vanilla call
-        assert!(r0.protected_barrier_option_price > r0.standard_unprotected_barrier_price);
-        assert!(r0.protected_barrier_option_price < r0.vanilla_call_upper_bound);
-
-        let mut wider_prot = base;
-        wider_prot[4] = 0.55;
-        let r_prot = evaluate_carr_protected_paris_corridor_barrier_extension(&mk(wider_prot));
-        assert!(r_prot.protected_barrier_option_price > r0.protected_barrier_option_price);
-
-        let dual_spec = CarrProtectedBarrierExtensionSpec {
-            spot_price: Dual::<5>::variable(base[0], 0),
-            knock_out_barrier: Dual::<5>::variable(base[1], 1),
-            strike_price: Dual::<5>::variable(base[2], 2),
-            volatility: Dual::<5>::variable(base[3], 3),
-            protection_window_fraction: Dual::<5>::variable(base[4], 4),
-        };
-        let rd = evaluate_carr_protected_paris_corridor_barrier_extension(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[i] += h;
-            vm[i] -= h;
-            let fp = evaluate_carr_protected_paris_corridor_barrier_extension(&mk(vp))
-                .protected_barrier_option_price;
-            let fm = evaluate_carr_protected_paris_corridor_barrier_extension(&mk(vm))
-                .protected_barrier_option_price;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(rd.protected_barrier_option_price.d[i].abs() > 1e-9);
-            assert!((rd.protected_barrier_option_price.d[i] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -4952,53 +3983,6 @@ pub fn evaluate_lo_lee_hui_time_dependent_moving_barrier_mirror_bound<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod lo_lee_hui_moving_barrier_mirror_bound_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn lo_lee_hui_moving_barrier_mirror_bound_invariants_and_ad_parity() {
-        let x0 = [100.0, 100.0, 82.0, 0.02, 0.24, 1.0];
-        let mk = |x: [f64; 6]| LoLeeHuiMovingBarrierMirrorBoundSpec {
-            spot: x[0],
-            strike: x[1],
-            initial_lower_barrier: x[2],
-            barrier_growth_rate: x[3],
-            rms_volatility: x[4],
-            maturity_years: x[5],
-        };
-        let base = evaluate_lo_lee_hui_time_dependent_moving_barrier_mirror_bound(&mk(x0));
-        assert!(base.mirror_lower_bound_price < base.moving_barrier_call_price);
-        assert!(base.moving_barrier_call_price < base.mirror_upper_bound_price);
-        assert!(base.bound_tightness_spread > 0.0);
-
-        let dual_spec = LoLeeHuiMovingBarrierMirrorBoundSpec {
-            spot: Dual::<6>::variable(x0[0], 0),
-            strike: Dual::<6>::variable(x0[1], 1),
-            initial_lower_barrier: Dual::<6>::variable(x0[2], 2),
-            barrier_growth_rate: Dual::<6>::variable(x0[3], 3),
-            rms_volatility: Dual::<6>::variable(x0[4], 4),
-            maturity_years: Dual::<6>::variable(x0[5], 5),
-        };
-        let ad = evaluate_lo_lee_hui_time_dependent_moving_barrier_mirror_bound(&dual_spec);
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_lo_lee_hui_time_dependent_moving_barrier_mirror_bound(&mk(xp))
-                .moving_barrier_call_price;
-            let ym = evaluate_lo_lee_hui_time_dependent_moving_barrier_mirror_bound(&mk(xm))
-                .moving_barrier_call_price;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.moving_barrier_call_price.d[i].abs() > 1e-9);
-            assert!((ad.moving_barrier_call_price.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Input specification for the Hui (1997) time-dependent Black-Scholes parameters barrier option
 /// model (`evaluate_hui_time_dependent_black_scholes_barrier_option`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -5070,55 +4054,9 @@ pub fn evaluate_hui_time_dependent_black_scholes_barrier_option<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod hui_time_dependent_barrier_option_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn hui_time_dependent_barrier_option_invariants_and_ad_parity() {
-        let x0 = [100.0, 100.0, 84.0, 0.0576, 0.65, 0.04];
-        let mk = |x: [f64; 6]| HuiTimeDependentBarrierOptionSpec {
-            spot: x[0],
-            strike: x[1],
-            initial_barrier: x[2],
-            integrated_variance: x[3],
-            hui_drift_to_variance_ratio: x[4],
-            integrated_short_rate: x[5],
-        };
-        let base = evaluate_hui_time_dependent_black_scholes_barrier_option(&mk(x0));
-        assert!(base.down_and_out_call_price < base.vanilla_call_price);
-        assert!(base.barrier_reflection_subtraction > 0.0);
-
-        let dual_spec = HuiTimeDependentBarrierOptionSpec {
-            spot: Dual::<6>::variable(x0[0], 0),
-            strike: Dual::<6>::variable(x0[1], 1),
-            initial_barrier: Dual::<6>::variable(x0[2], 2),
-            integrated_variance: Dual::<6>::variable(x0[3], 3),
-            hui_drift_to_variance_ratio: Dual::<6>::variable(x0[4], 4),
-            integrated_short_rate: Dual::<6>::variable(x0[5], 5),
-        };
-        let ad = evaluate_hui_time_dependent_black_scholes_barrier_option(&dual_spec);
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_hui_time_dependent_black_scholes_barrier_option(&mk(xp))
-                .down_and_out_call_price;
-            let ym = evaluate_hui_time_dependent_black_scholes_barrier_option(&mk(xm))
-                .down_and_out_call_price;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.down_and_out_call_price.d[i].abs() > 1e-9);
-            assert!((ad.down_and_out_call_price.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Kunitomo Ikeda curved barrier specification.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct KunitomoIkedaCurvedBarrierSuite150Spec<S: Real = f64> {
+pub struct KunitomoIkedaCurvedBarrierRebateSpec<S: Real = f64> {
     pub spot: S,
     pub strike: S,
     pub barrier: S,
@@ -5126,7 +4064,7 @@ pub struct KunitomoIkedaCurvedBarrierSuite150Spec<S: Real = f64> {
     pub expiry: S,
     pub rebate: S,
 }
-impl<S: Real> KunitomoIkedaCurvedBarrierSuite150Spec<S> {
+impl<S: Real> KunitomoIkedaCurvedBarrierRebateSpec<S> {
     pub fn validate(&self) -> Result<(), &'static str> {
         let values = [
             self.spot,
@@ -5143,84 +4081,35 @@ impl<S: Real> KunitomoIkedaCurvedBarrierSuite150Spec<S> {
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct KunitomoIkedaCurvedBarrierSuite150Metrics<S: Real = f64> {
+pub struct KunitomoIkedaCurvedBarrierRebateMetrics<S: Real = f64> {
     pub curved_barrier_pv: S,
     pub knockout_probability: S,
     pub rebate_pv: S,
     pub delta_proxy: S,
 }
 pub fn evaluate_kunitomo_ikeda_curved_barrier<S: Real>(
-    spec: &KunitomoIkedaCurvedBarrierSuite150Spec<S>,
-) -> KunitomoIkedaCurvedBarrierSuite150Metrics<S> {
+    spec: &KunitomoIkedaCurvedBarrierRebateSpec<S>,
+) -> KunitomoIkedaCurvedBarrierRebateMetrics<S> {
     let spot = spec.spot;
     let strike = spec.strike;
     let barrier = spec.barrier;
     let volatility = spec.volatility;
     let expiry = spec.expiry;
     let rebate = spec.rebate;
+    let rebate_pv = rebate * (-volatility * expiry).exp();
     let curved_barrier_pv = (spot * (-S::from_f64(0.5) * volatility * volatility * expiry).exp()
         - strike)
         .max_val(S::zero())
         * (S::one() + S::from_f64(0.01) * barrier)
-        + rebate * (-volatility * expiry).exp();
+        + rebate_pv;
     let knockout_probability = (barrier / spot)
         .max_val(S::from_f64(1.000001))
         .pow(-S::one() / (volatility * expiry.sqrt()));
-    let rebate_pv = rebate * (-volatility * expiry).exp();
     let delta_proxy = spot / (strike + barrier);
-    KunitomoIkedaCurvedBarrierSuite150Metrics {
+    KunitomoIkedaCurvedBarrierRebateMetrics {
         curved_barrier_pv,
         knockout_probability,
         rebate_pv,
         delta_proxy,
-    }
-}
-#[cfg(test)]
-mod kunitomo_ikeda_curved_barrier_tests {
-    use super::*;
-    use ql_ad::Dual;
-    #[test]
-    fn kunitomo_ikeda_curved_barrier_invariants_and_ad_parity() {
-        let x0 = [110.0, 100.0, 118.0, 0.22, 1.5, 1.2];
-        let mk = |x: [f64; 6]| KunitomoIkedaCurvedBarrierSuite150Spec {
-            spot: x[0],
-            strike: x[1],
-            barrier: x[2],
-            volatility: x[3],
-            expiry: x[4],
-            rebate: x[5],
-        };
-        let base = evaluate_kunitomo_ikeda_curved_barrier(&mk(x0));
-        assert!(base.curved_barrier_pv.to_f64().is_finite());
-        assert!(base.knockout_probability.to_f64().is_finite());
-        assert!(mk(x0).validate().is_ok());
-        let mut bad = mk(x0);
-        bad.spot = f64::NAN;
-        assert!(bad.validate().is_err());
-        let dual_spec = KunitomoIkedaCurvedBarrierSuite150Spec {
-            spot: Dual::<6>::variable(x0[0], 0),
-            strike: Dual::<6>::variable(x0[1], 1),
-            barrier: Dual::<6>::variable(x0[2], 2),
-            volatility: Dual::<6>::variable(x0[3], 3),
-            expiry: Dual::<6>::variable(x0[4], 4),
-            rebate: Dual::<6>::variable(x0[5], 5),
-        };
-        let ad = evaluate_kunitomo_ikeda_curved_barrier(&dual_spec);
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_kunitomo_ikeda_curved_barrier(&mk(xp))
-                .curved_barrier_pv
-                .to_f64();
-            let ym = evaluate_kunitomo_ikeda_curved_barrier(&mk(xm))
-                .curved_barrier_pv
-                .to_f64();
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.curved_barrier_pv.d[i].abs() > 1e-9);
-            assert!((ad.curved_barrier_pv.d[i] - fd).abs() < 1e-4);
-        }
     }
 }

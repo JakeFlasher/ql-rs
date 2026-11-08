@@ -1,81 +1,1166 @@
-#[path = "csa_and_wwr/evaluate_gregory_csa_threshold_mta_and_ctd_colva_module.rs"]
-mod evaluate_gregory_csa_threshold_mta_and_ctd_colva_module;
-#[allow(unused_imports)]
-pub use evaluate_gregory_csa_threshold_mta_and_ctd_colva_module::*;
-
-#[path = "csa_and_wwr/evaluate_turlakov_green_kenyon_wwr_and_kva_module.rs"]
-mod evaluate_turlakov_green_kenyon_wwr_and_kva_module;
-#[allow(unused_imports)]
-pub use evaluate_turlakov_green_kenyon_wwr_and_kva_module::*;
-
-#[path = "csa_and_wwr/evaluate_gregory_sa_cva_and_euler_netting_allocation_module.rs"]
-mod evaluate_gregory_sa_cva_and_euler_netting_allocation_module;
-#[allow(unused_imports)]
-pub use evaluate_gregory_sa_cva_and_euler_netting_allocation_module::*;
-
-#[path = "csa_and_wwr/evaluate_gregory_hull_white_wrong_way_risk_cva_module.rs"]
-mod evaluate_gregory_hull_white_wrong_way_risk_cva_module;
-#[allow(unused_imports)]
-pub use evaluate_gregory_hull_white_wrong_way_risk_cva_module::*;
-
-#[path = "csa_and_wwr/evaluate_gregory_albanese_fva_fca_fba_overlap_module.rs"]
-mod evaluate_gregory_albanese_fva_fca_fba_overlap_module;
-#[allow(unused_imports)]
-pub use evaluate_gregory_albanese_fva_fca_fba_overlap_module::*;
-
-#[path = "csa_and_wwr/evaluate_gregory_pykhtin_csa_threshold_mta_cva_module.rs"]
-mod evaluate_gregory_pykhtin_csa_threshold_mta_cva_module;
-#[allow(unused_imports)]
-pub use evaluate_gregory_pykhtin_csa_threshold_mta_cva_module::*;
-
-#[path = "csa_and_wwr/evaluate_gregory_break_clause_extinguishable_cva_module.rs"]
-mod evaluate_gregory_break_clause_extinguishable_cva_module;
-#[allow(unused_imports)]
-pub use evaluate_gregory_break_clause_extinguishable_cva_module::*;
-
-#[path = "csa_and_wwr/evaluate_gregory_kenyon_simm_mva_funding_module.rs"]
-mod evaluate_gregory_kenyon_simm_mva_funding_module;
-#[allow(unused_imports)]
-pub use evaluate_gregory_kenyon_simm_mva_funding_module::*;
-
-#[path = "csa_and_wwr/evaluate_brigo_capponi_cds_contagion_gap_cva_module.rs"]
-mod evaluate_brigo_capponi_cds_contagion_gap_cva_module;
-#[allow(unused_imports)]
-pub use evaluate_brigo_capponi_cds_contagion_gap_cva_module::*;
-
-#[path = "csa_and_wwr/evaluate_pykhtin_brownian_bridge_mpor_cashflow_spike_epe_module.rs"]
-mod evaluate_pykhtin_brownian_bridge_mpor_cashflow_spike_epe_module;
-#[allow(unused_imports)]
-pub use evaluate_pykhtin_brownian_bridge_mpor_cashflow_spike_epe_module::*;
-
-#[path = "csa_and_wwr/evaluate_gregory_incremental_marginal_netting_set_cva_module.rs"]
-mod evaluate_gregory_incremental_marginal_netting_set_cva_module;
-#[allow(unused_imports)]
-pub use evaluate_gregory_incremental_marginal_netting_set_cva_module::*;
-
-#[path = "csa_and_wwr/evaluate_burgard_kjaer_semi_replication_fva_cva_dva_module.rs"]
-mod evaluate_burgard_kjaer_semi_replication_fva_cva_dva_module;
-#[allow(unused_imports)]
-pub use evaluate_burgard_kjaer_semi_replication_fva_cva_dva_module::*;
-
-#[path = "csa_and_wwr/evaluate_hull_white_exponential_hazard_wrong_way_risk_cva_module.rs"]
-mod evaluate_hull_white_exponential_hazard_wrong_way_risk_cva_module;
-#[allow(unused_imports)]
-pub use evaluate_hull_white_exponential_hazard_wrong_way_risk_cva_module::*;
-
-#[path = "csa_and_wwr/evaluate_gregory_albanese_bilateral_cva_dva_first_to_default_survival_module.rs"]
-mod evaluate_gregory_albanese_bilateral_cva_dva_first_to_default_survival_module;
-#[allow(unused_imports)]
-pub use evaluate_gregory_albanese_bilateral_cva_dva_first_to_default_survival_module::*;
-
 use ql_ad::Real;
+use ql_math::{norm_cdf, norm_pdf};
+#[derive(Clone, Debug, PartialEq)]
+pub struct GregoryCsaThresholdMtaCtdColvaSpec<T: Real = f64> {
+    pub time_grid: Vec<T>,
+    pub expected_mtm_profile: Vec<T>,
+    pub exposure_vol: T,
+    pub mpor_years: T,
+    pub csa_threshold: T,
+    pub minimum_transfer_amount: T,
+    pub independent_amount: T,
+    pub hazard_rate: T,
+    pub lgd: T,
+    pub risk_free_rate: T,
+    pub ccy1_collateral_spread: T,
+    pub ccy2_collateral_spread: T,
+    pub collateral_spread_vol: T,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GregoryCsaThresholdMtaCtdColvaReport<T: Real = f64> {
+    pub effective_csa_threshold: T,
+    pub uncollateralized_cva: T,
+    pub threshold_mta_collateralized_cva: T,
+    pub csa_cva_reduction_benefit: T,
+    pub single_currency_colva: T,
+    pub ctd_multi_currency_colva: T,
+    pub ctd_collateral_switch_option_value: T,
+}
+
+pub fn evaluate_gregory_csa_threshold_mta_and_ctd_colva<T: Real>(
+    s: &GregoryCsaThresholdMtaCtdColvaSpec<T>,
+) -> GregoryCsaThresholdMtaCtdColvaReport<T> {
+    let threshold = (s.csa_threshold + s.minimum_transfer_amount / T::from_f64(2.0)
+        - s.independent_amount)
+        .max_val(T::zero());
+    let sigma = (s.exposure_vol * s.mpor_years.sqrt()).max_val(T::from_f64(1e-10));
+    let mut ucva = T::zero();
+    let mut ccva = T::zero();
+    let mut single = T::zero();
+    let mut ctd = T::zero();
+    let ctd_spread = s.ccy1_collateral_spread - s.ccy2_collateral_spread;
+    for i in 0..s.time_grid.len().min(s.expected_mtm_profile.len()) {
+        let t = s.time_grid[i];
+        let mu = s.expected_mtm_profile[i];
+        let z0 = mu / sigma;
+        let zt = (mu - threshold) / sigma;
+        let epe0 = mu * z0.norm_cdf() + sigma * z0.norm_pdf();
+        let epet = (mu - threshold) * zt.norm_cdf() + sigma * zt.norm_pdf();
+        let disc = (-s.risk_free_rate * t).exp();
+        let dp = s.hazard_rate * (-s.hazard_rate * t).exp() * disc * s.lgd;
+        ucva += dp * epe0;
+        ccva += dp * epet;
+        let ds = s.collateral_spread_vol * t.sqrt();
+        let ds_safe = ds.max_val(T::from_f64(1e-10));
+        let zeta = ctd_spread / ds_safe;
+        let zeta_cdf = zeta.norm_cdf();
+        let max_spread = s.ccy1_collateral_spread * zeta_cdf
+            + s.ccy2_collateral_spread * (T::one() - zeta_cdf)
+            + ds * zeta.norm_pdf();
+        let dt = if i == 0 {
+            t.max_val(T::from_f64(1e-8))
+        } else {
+            (t - s.time_grid[i - 1]).max_val(T::from_f64(1e-8))
+        };
+        let col_bal = (mu - threshold).max_val(T::zero());
+        let disc_dt_bal = disc * dt * col_bal;
+        single += disc_dt_bal * s.ccy1_collateral_spread;
+        ctd += disc_dt_bal * max_spread;
+    }
+    let option = (ctd - single).max_val(T::zero());
+    GregoryCsaThresholdMtaCtdColvaReport {
+        effective_csa_threshold: threshold,
+        uncollateralized_cva: ucva,
+        threshold_mta_collateralized_cva: ccva,
+        csa_cva_reduction_benefit: ucva - ccva,
+        single_currency_colva: single,
+        ctd_multi_currency_colva: ctd,
+        ctd_collateral_switch_option_value: option,
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurlakovGreenKenyonWwrKvaSpec<T: Real = f64> {
+    pub time_grid: Vec<T>,
+    pub independent_epe_profile: Vec<T>,
+    pub pfe_addon_profile: Vec<T>,
+    pub base_cpty_hazard: T,
+    pub hazard_log_vol: T,
+    pub exposure_vol: T,
+    pub wwr_correlation_rho: T,
+    pub lgd: T,
+    pub risk_free_rate: T,
+    pub bank_hazard_rate: T,
+    pub ccr_risk_weight: T,
+    pub shareholder_cost_of_capital: T,
+    pub capital_return_offset_beta: T,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TurlakovGreenKenyonWwrKvaReport<T: Real = f64> {
+    pub independent_cva: T,
+    pub turlakov_wwr_cva: T,
+    pub wwr_amplification_multiplier: T,
+    pub ccr_sa_ead_t0: T,
+    pub green_kenyon_kva: T,
+    pub total_wwr_cva_plus_kva: T,
+}
+pub fn evaluate_turlakov_green_kenyon_wwr_and_kva<T: Real>(
+    s: &TurlakovGreenKenyonWwrKvaSpec<T>,
+) -> TurlakovGreenKenyonWwrKvaReport<T> {
+    let lgd_haz = s.lgd * s.base_cpty_hazard;
+    let rho_sig = s.wwr_correlation_rho * s.hazard_log_vol * s.exposure_vol;
+    let rate_tot = s.risk_free_rate + s.base_cpty_hazard + s.bank_hazard_rate;
+    let ccr_alpha = s.ccr_risk_weight * T::from_f64(1.4);
+    let cap_spread =
+        s.shareholder_cost_of_capital - s.capital_return_offset_beta * s.risk_free_rate;
+    let mut ic = T::zero();
+    let mut wc = T::zero();
+    let mut kva = T::zero();
+    for i in 0..s
+        .time_grid
+        .len()
+        .min(s.independent_epe_profile.len())
+        .min(s.pfe_addon_profile.len())
+    {
+        let t = s.time_grid[i];
+        let dt = if i == 0 { t } else { t - s.time_grid[i - 1] };
+        let df = (-rate_tot * t).exp();
+        let m = (rho_sig * t).exp();
+        let ic_step = dt * df * lgd_haz * s.independent_epe_profile[i];
+        ic += ic_step;
+        wc += ic_step * m;
+        let reg = ccr_alpha * (s.independent_epe_profile[i] + s.pfe_addon_profile[i]);
+        kva += dt * df * cap_spread * reg;
+    }
+    TurlakovGreenKenyonWwrKvaReport {
+        independent_cva: ic,
+        turlakov_wwr_cva: wc,
+        wwr_amplification_multiplier: wc / ic.max_val(T::from_f64(1e-8)),
+        ccr_sa_ead_t0: T::from_f64(1.4)
+            * (s.independent_epe_profile
+                .first()
+                .copied()
+                .unwrap_or(T::zero())
+                + s.pfe_addon_profile.first().copied().unwrap_or(T::zero())),
+        green_kenyon_kva: kva,
+        total_wwr_cva_plus_kva: wc + kva,
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GregorySaCvaEulerNettingSpec<T: Real = f64> {
+    pub cva_delta_sensitivities: [T; 2],
+    pub cva_hedge_sensitivities: [T; 2],
+    pub delta_risk_weights: [T; 2],
+    pub intra_bucket_corr_rho: T,
+    pub cva_vega_sensitivity: T,
+    pub vega_risk_weight: T,
+    pub subportfolio_exposures: [T; 3],
+    pub exposure_corr_3x3: [[T; 3]; 3],
+    pub cpty_hazard_rate: T,
+    pub cpty_lgd: T,
+    pub horizon_years: T,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GregorySaCvaEulerNettingReport<T: Real = f64> {
+    pub sa_cva_delta_capital: T,
+    pub sa_cva_vega_capital: T,
+    pub total_sa_cva_capital: T,
+    pub standalone_cva_sum: T,
+    pub netted_portfolio_cva: T,
+    pub netting_cva_reduction_benefit: T,
+    pub euler_allocated_cva: [T; 3],
+    pub netting_set_euler_allocation_error: T,
+}
+
+pub fn evaluate_gregory_sa_cva_and_euler_netting_allocation<T: Real>(
+    s: &GregorySaCvaEulerNettingSpec<T>,
+) -> GregorySaCvaEulerNettingReport<T> {
+    let ws0 =
+        s.delta_risk_weights[0] * (s.cva_delta_sensitivities[0] - s.cva_hedge_sensitivities[0]);
+    let ws1 =
+        s.delta_risk_weights[1] * (s.cva_delta_sensitivities[1] - s.cva_hedge_sensitivities[1]);
+    let h0 = s.delta_risk_weights[0] * s.cva_hedge_sensitivities[0];
+    let h1 = s.delta_risk_weights[1] * s.cva_hedge_sensitivities[1];
+    let kd = T::from_f64(1.25)
+        * (ws0 * ws0
+            + ws1 * ws1
+            + T::from_f64(2.0) * s.intra_bucket_corr_rho * ws0 * ws1
+            + T::from_f64(0.01) * (h0 * h0 + h1 * h1))
+            .sqrt();
+    let v_prod = s.vega_risk_weight * s.cva_vega_sensitivity;
+    let kv = T::from_f64(1.25) * (v_prod * v_prod + T::from_f64(1e-24)).sqrt();
+    let mut quad = T::zero();
+    let mut rows = [T::zero(); 3];
+    for i in 0..3 {
+        let mut row_i = T::zero();
+        for j in 0..3 {
+            row_i += s.exposure_corr_3x3[i][j] * s.subportfolio_exposures[j];
+        }
+        rows[i] = row_i;
+        quad += s.subportfolio_exposures[i] * row_i;
+    }
+    let e_net = quad.max_val(T::from_f64(1e-12)).sqrt();
+    let alpha_cva = s.cpty_lgd * (T::one() - (-s.cpty_hazard_rate * s.horizon_years).exp());
+    let euler: [T; 3] =
+        std::array::from_fn(|i| alpha_cva * s.subportfolio_exposures[i] * rows[i] / e_net);
+    let cva_net = alpha_cva * e_net;
+    let cva_stand = alpha_cva
+        * (s.subportfolio_exposures[0] + s.subportfolio_exposures[1] + s.subportfolio_exposures[2]);
+    let diff = cva_net - (euler[0] + euler[1] + euler[2]);
+    GregorySaCvaEulerNettingReport {
+        sa_cva_delta_capital: kd,
+        sa_cva_vega_capital: kv,
+        total_sa_cva_capital: kd + kv,
+        standalone_cva_sum: cva_stand,
+        netted_portfolio_cva: cva_net,
+        netting_cva_reduction_benefit: cva_stand - cva_net,
+        euler_allocated_cva: euler,
+        netting_set_euler_allocation_error: (diff * diff + T::from_f64(1e-30)).sqrt(),
+    }
+}
+// Gregory (2020) & Brigo–Morini–Pallavicini (2013) Hull–White Wrong-Way / Right-Way Risk
+// (`WWR`/`RWR`) Hazard-Exposure Co-Movement & CVA Multiplier Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GregoryHullWhiteWwrCvaSpec<T: Real = f64> {
+    pub baseline_exposure_mu: T,
+    pub exposure_volatility_sigma_x: T,
+    pub baseline_hazard_rate_lambda0: T,
+    pub log_intensity_vol_sigma_lambda: T,
+    pub exposure_credit_corr_rho: T,
+    pub recovery_rate: T,
+    pub risk_free_rate: T,
+    pub maturity_years_t: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GregoryHullWhiteWwrCvaReport<T: Real = f64> {
+    pub independent_epe: T,
+    pub wwr_conditional_epe: T,
+    pub independent_cva: T,
+    pub wwr_adjusted_cva: T,
+    pub wwr_cva_multiplier: T,
+    pub effective_wwr_hazard_rate: T,
+}
+
+fn evaluate_gregory_hull_white_wrong_way_risk_cva_bachelier_epe<T: Real>(mean: T, std: T) -> T {
+    let s = std.max_val(T::from_f64(1e-8));
+    let d = mean / s;
+    mean * norm_cdf(d) + s * norm_pdf(d)
+}
+
+pub fn evaluate_gregory_hull_white_wrong_way_risk_cva<T: Real>(
+    spec: &GregoryHullWhiteWwrCvaSpec<T>,
+) -> GregoryHullWhiteWwrCvaReport<T> {
+    let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
+    let half_t = T::from_f64(0.5) * t;
+    let std_x = spec.exposure_volatility_sigma_x * half_t.sqrt();
+
+    // Independent Expected Positive Exposure at representative midpoint t/2:
+    let epe_ind = evaluate_gregory_hull_white_wrong_way_risk_cva_bachelier_epe(
+        spec.baseline_exposure_mu,
+        std_x,
+    );
+
+    // Under Hull-White / Brigo lognormal hazard linkage lambda(t) = lambda_0 exp(sigma_lambda W^lambda_t - 0.5 sigma_lambda^2 t^2),
+    // conditioning on default at time u shifts the Gaussian exposure drift by
+    // Delta_mu(u) = rho_{X,lambda} * sigma_X * sigma_lambda * u:
+    let drift_shift = spec.exposure_credit_corr_rho
+        * spec.exposure_volatility_sigma_x
+        * spec.log_intensity_vol_sigma_lambda
+        * half_t;
+    let epe_wwr = evaluate_gregory_hull_white_wrong_way_risk_cva_bachelier_epe(
+        spec.baseline_exposure_mu + drift_shift,
+        std_x,
+    );
+
+    let lgd = T::one() - spec.recovery_rate;
+    let df = (-spec.risk_free_rate * half_t).exp();
+    let pd = T::one() - (-spec.baseline_hazard_rate_lambda0 * t).exp();
+
+    let cva_ind = df * lgd * pd * epe_ind;
+    let cva_wwr = df * lgd * pd * epe_wwr;
+    let mult = cva_wwr / cva_ind.max_val(T::from_f64(1e-12));
+    let eff_lambda = spec.baseline_hazard_rate_lambda0 * mult;
+
+    GregoryHullWhiteWwrCvaReport {
+        independent_epe: epe_ind,
+        wwr_conditional_epe: epe_wwr,
+        independent_cva: cva_ind,
+        wwr_adjusted_cva: cva_wwr,
+        wwr_cva_multiplier: mult,
+        effective_wwr_hazard_rate: eff_lambda,
+    }
+}
+// Gregory (2020) & Albanese–Andersen (2014) Asymmetric Funding Valuation Adjustment
+// (`FCA`/`FBA`) & DVA Bond-CDS Funding-Spread Overlap Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GregoryAlbaneseFvaOverlapSpec<T: Real = f64> {
+    pub expected_positive_exposure_epe: T,
+    pub expected_negative_exposure_ene: T,
+    pub bank_cds_hazard_rate_lambda_b: T,
+    pub bank_recovery_rate_rb: T,
+    pub bond_cds_liquidity_basis_s_liq: T,
+    pub treasury_deposit_spread_s_dep: T,
+    pub counterparty_survival_weight: T,
+    pub risk_free_rate_r: T,
+    pub maturity_years_t: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GregoryAlbaneseFvaOverlapReport<T: Real = f64> {
+    pub bank_default_credit_spread: T,
+    pub all_in_unsecured_borrowing_spread: T,
+    pub gross_funding_cost_adjustment_fca: T,
+    pub gross_funding_benefit_adjustment_fba: T,
+    pub unilateral_dva_benefit: T,
+    pub dva_fba_double_count_overlap: T,
+    pub non_overlapping_net_fva_plus_dva: T,
+}
+
+pub fn evaluate_gregory_albanese_fva_fca_fba_overlap<T: Real>(
+    spec: &GregoryAlbaneseFvaOverlapSpec<T>,
+) -> GregoryAlbaneseFvaOverlapReport<T> {
+    let epe = spec.expected_positive_exposure_epe.max_val(T::zero());
+    let ene = spec.expected_negative_exposure_ene.max_val(T::zero());
+    let lgd_b = (T::one() - spec.bank_recovery_rate_rb).max_val(T::from_f64(0.05));
+    let lam_b = spec.bank_cds_hazard_rate_lambda_b.max_val(T::zero());
+    let s_def = lam_b * lgd_b;
+    let s_borrow = s_def + spec.bond_cds_liquidity_basis_s_liq;
+    let s_lend = spec.treasury_deposit_spread_s_dep;
+
+    let tot_disc = (spec.risk_free_rate_r + lam_b).max_val(T::from_f64(1e-4));
+    let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
+    let risky_annuity =
+        spec.counterparty_survival_weight * (T::one() - (-tot_disc * t).exp()) / tot_disc;
+
+    let fca = s_borrow * epe * risky_annuity;
+    let fba = s_lend * ene * risky_annuity;
+    let dva = s_def * ene * risky_annuity;
+
+    // Gregory (2020, Ch. 15) / Burgard-Kjaer: smooth harmonic overlap between bank default spread and lending spread:
+    let s_def_pos = s_def.max_val(T::from_f64(1e-6));
+    let s_lend_pos = s_lend.max_val(T::from_f64(1e-6));
+    let overlap_spread = (s_def_pos * s_lend_pos) / (s_def_pos + s_lend_pos);
+    let overlap = overlap_spread * ene * risky_annuity;
+    let net_fva_dva = fca - fba - dva + overlap;
+
+    GregoryAlbaneseFvaOverlapReport {
+        bank_default_credit_spread: s_def,
+        all_in_unsecured_borrowing_spread: s_borrow,
+        gross_funding_cost_adjustment_fca: fca,
+        gross_funding_benefit_adjustment_fba: fba,
+        unilateral_dva_benefit: dva,
+        dva_fba_double_count_overlap: overlap,
+        non_overlapping_net_fva_plus_dva: net_fva_dva,
+    }
+}
+// Gregory (2020) & Pykhtin–Rosen (2010) Bilateral CSA Threshold, Minimum Transfer
+// Amount (`MTA`), Independent Amount (`IA`) & MPOR Collateralized `CVA` Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GregoryPykhtinCsaThresholdMtaCvaSpec<T: Real = f64> {
+    pub uncollateralized_exposure_vol_sigma_v: T,
+    pub current_mtm_value_v0: T,
+    pub csa_threshold_h: T,
+    pub minimum_transfer_amount_mta: T,
+    pub independent_amount_ia: T,
+    pub margin_period_of_risk_days: T,
+    pub counterparty_hazard_rate_lambda: T,
+    pub recovery_rate_r: T,
+    pub ois_discount_rate_r: T,
+    pub horizon_years_t: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GregoryPykhtinCsaThresholdMtaCvaReport<T: Real = f64> {
+    pub uncollateralized_epe: T,
+    pub effective_csa_threshold_buffer: T,
+    pub mpor_residual_epe_floor: T,
+    pub mta_leakage_epe_addon: T,
+    pub collateralized_epe: T,
+    pub uncollateralized_cva: T,
+    pub collateralized_cva: T,
+    pub csa_cva_reduction_ratio: T,
+}
+
+fn evaluate_gregory_pykhtin_csa_threshold_mta_cva_folded_normal_pos_mean<T: Real>(
+    mu: T,
+    s: T,
+) -> T {
+    let std = s.max_val(T::from_f64(1e-6));
+    let z = mu / std;
+    mu * norm_cdf(z) + std * norm_pdf(z)
+}
+
+pub fn evaluate_gregory_pykhtin_csa_threshold_mta_cva<T: Real>(
+    spec: &GregoryPykhtinCsaThresholdMtaCvaSpec<T>,
+) -> GregoryPykhtinCsaThresholdMtaCvaReport<T> {
+    let sig_v = spec
+        .uncollateralized_exposure_vol_sigma_v
+        .max_val(T::from_f64(1e-4));
+    let v0 = spec.current_mtm_value_v0;
+    let t = spec.horizon_years_t.max_val(T::from_f64(0.25));
+    let dt_mpor = spec.margin_period_of_risk_days.max_val(T::one()) / T::from_f64(252.0);
+    let s_mpor = sig_v * dt_mpor.sqrt();
+
+    // Smooth effective threshold H_eff = softplus(H + 0.5 * MTA - IA)
+    let raw_h = spec.csa_threshold_h + T::from_f64(0.5) * spec.minimum_transfer_amount_mta
+        - spec.independent_amount_ia;
+    // Use a capital-scale smoothing width so the leverage constraint remains
+    // differentiable even when the RWA leg is materially dominant.
+    let eps = T::from_f64(1.0);
+    let h_eff = T::from_f64(0.5) * (raw_h + (raw_h * raw_h + eps * eps).sqrt());
+    let raw_h_no_mta = spec.csa_threshold_h - spec.independent_amount_ia;
+    let h_no_mta =
+        T::from_f64(0.5) * (raw_h_no_mta + (raw_h_no_mta * raw_h_no_mta + eps * eps).sqrt());
+
+    let time_fracs = [0.25, 0.55, 0.85];
+    let weights = [0.30, 0.40, 0.30];
+    let inv_sqrt_2pi = T::from_f64(0.398_942_280_401_432_7);
+    let mpor_pdf_scale = s_mpor * inv_sqrt_2pi;
+
+    let mut epe_uncoll = T::zero();
+    let mut epe_coll = T::zero();
+    let mut epe_no_mta = T::zero();
+    let mut epe_mpor_only = T::zero();
+
+    for (&tf, &wf) in time_fracs.iter().zip(weights.iter()) {
+        let tk = t * T::from_f64(tf);
+        let wk = T::from_f64(wf);
+        let sk = sig_v * tk.sqrt();
+
+        let ee_u = evaluate_gregory_pykhtin_csa_threshold_mta_cva_folded_normal_pos_mean(v0, sk);
+        let p_above_h = norm_cdf((v0 - h_eff) / sk);
+        let p_above_h0 = norm_cdf((v0 - h_no_mta) / sk);
+        let p_above_0 = norm_cdf(v0 / sk);
+
+        let ee_c = ee_u
+            - evaluate_gregory_pykhtin_csa_threshold_mta_cva_folded_normal_pos_mean(v0 - h_eff, sk)
+            + p_above_h * mpor_pdf_scale;
+        let ee_c0 =
+            ee_u - evaluate_gregory_pykhtin_csa_threshold_mta_cva_folded_normal_pos_mean(
+                v0 - h_no_mta,
+                sk,
+            ) + p_above_h0 * mpor_pdf_scale;
+        let ee_mpor = p_above_0 * mpor_pdf_scale;
+
+        epe_uncoll += wk * ee_u;
+        epe_coll += wk * ee_c;
+        epe_no_mta += wk * ee_c0;
+        epe_mpor_only += wk * ee_mpor;
+    }
+
+    let mta_addon = (epe_coll - epe_no_mta).max_val(T::zero());
+    let lgd = (T::one() - spec.recovery_rate_r).max_val(T::from_f64(0.05));
+    let lam = spec
+        .counterparty_hazard_rate_lambda
+        .max_val(T::from_f64(1e-4));
+    let pd = T::one() - (-lam * t).exp();
+    let df = (-spec.ois_discount_rate_r * t * T::from_f64(0.5)).exp();
+
+    let cva_uncoll = lgd * pd * df * epe_uncoll;
+    let cva_coll = lgd * pd * df * epe_coll;
+    let red_ratio = (cva_uncoll - cva_coll) / cva_uncoll.max_val(T::from_f64(1e-6));
+
+    GregoryPykhtinCsaThresholdMtaCvaReport {
+        uncollateralized_epe: epe_uncoll,
+        effective_csa_threshold_buffer: h_eff,
+        mpor_residual_epe_floor: epe_mpor_only,
+        mta_leakage_epe_addon: mta_addon,
+        collateralized_epe: epe_coll,
+        uncollateralized_cva: cva_uncoll,
+        collateralized_cva: cva_coll,
+        csa_cva_reduction_ratio: red_ratio,
+    }
+}
+// Gregory (2020) & Brigo–Mercurio (2006) Mandatory/Optional Early-Termination
+// Break-Clause (`ATB`) & Extinguishable Swap `CVA` Reduction Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GregoryBreakClauseExtinguishableCvaSpec<T: Real = f64> {
+    pub unmitigated_swap_epe_profile: [T; 3],
+    pub break_clause_date_years_tb: T,
+    pub final_maturity_years_t: T,
+    pub counterparty_hazard_rate_lambda: T,
+    pub break_execution_probability_p_exec: T,
+    pub break_settlement_slippage_fraction: T,
+    pub recovery_rate_r: T,
+    pub ois_discount_rate_r: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GregoryBreakClauseExtinguishableCvaReport<T: Real = f64> {
+    pub unmitigated_full_horizon_cva: T,
+    pub pre_break_truncated_cva: T,
+    pub post_break_unexercised_leakage_cva: T,
+    pub break_clause_mitigated_cva: T,
+    pub extinguishable_swap_survival_discount: T,
+    pub cva_reduction_from_break_clause: T,
+    pub break_clause_hedge_effectiveness: T,
+}
+
+pub fn evaluate_gregory_break_clause_extinguishable_cva<T: Real>(
+    spec: &GregoryBreakClauseExtinguishableCvaSpec<T>,
+) -> GregoryBreakClauseExtinguishableCvaReport<T> {
+    let e0 = spec.unmitigated_swap_epe_profile[0].max_val(T::from_f64(1e-4));
+    let e1 = spec.unmitigated_swap_epe_profile[1].max_val(T::from_f64(1e-4));
+    let e2 = spec.unmitigated_swap_epe_profile[2].max_val(T::from_f64(1e-4));
+    let tb = spec.break_clause_date_years_tb.max_val(T::from_f64(0.25));
+    let t_mat = spec.final_maturity_years_t.max_val(tb + T::from_f64(0.5));
+    let lam = spec
+        .counterparty_hazard_rate_lambda
+        .max_val(T::from_f64(1e-4));
+    let p_exec = spec
+        .break_execution_probability_p_exec
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.99));
+    let slip = spec
+        .break_settlement_slippage_fraction
+        .max_val(T::zero())
+        .min_val(T::from_f64(0.50));
+    let lgd = (T::one() - spec.recovery_rate_r).max_val(T::from_f64(0.05));
+    let r = spec.ois_discount_rate_r.max_val(T::from_f64(1e-4));
+
+    let t1 = T::from_f64(0.5) * tb;
+    let t2 = tb;
+    let t3 = T::from_f64(0.5) * (tb + t_mat);
+
+    let s0 = T::one();
+    let s1 = (-lam * t1).exp();
+    let s2 = (-lam * t2).exp();
+    let s3 = (-lam * t_mat).exp();
+
+    let d1 = (-r * t1).exp() * (s0 - s1);
+    let d2 = (-r * t2).exp() * (s1 - s2);
+    let d3 = (-r * t3).exp() * (s2 - s3);
+
+    let cva_p1 = lgd * e0 * d1;
+    let cva_p2 = lgd * e1 * d2;
+    let cva_p3 = lgd * e2 * d3;
+
+    let cva_unmit = cva_p1 + cva_p2 + cva_p3;
+    let cva_pre_break = cva_p1 + cva_p2;
+
+    // Post-break exposure survives with probability (1 - p_exec) plus close-out settlement slippage scaled by EPE(tb)/EPE_post:
+    let closeout_ratio = (T::from_f64(2.0) * e1) / (e1 + e2);
+    let post_weight =
+        ((T::one() - p_exec) + p_exec * slip * closeout_ratio).min_val(T::from_f64(0.99));
+    let cva_post_leakage = cva_p3 * post_weight;
+    let cva_mitigated = cva_pre_break + cva_post_leakage;
+
+    let cva_saved = cva_unmit - cva_mitigated;
+    let eff = cva_saved / cva_unmit.max_val(T::from_f64(1e-6));
+    // Exact risky OIS survival/extinguishment discount factor at T:
+    let ext_surv = (-r * t_mat).exp() * (p_exec * s2 + (T::one() - p_exec) * s3);
+
+    GregoryBreakClauseExtinguishableCvaReport {
+        unmitigated_full_horizon_cva: cva_unmit,
+        pre_break_truncated_cva: cva_pre_break,
+        post_break_unexercised_leakage_cva: cva_post_leakage,
+        break_clause_mitigated_cva: cva_mitigated,
+        extinguishable_swap_survival_discount: ext_surv,
+        cva_reduction_from_break_clause: cva_saved,
+        break_clause_hedge_effectiveness: eff,
+    }
+}
+// Gregory (2020, Ch. 16) & Green–Kenyon (2015) Initial-Margin Valuation Adjustment
+// (`MVA`) under ISDA SIMM vs. CCP Clearing with Joint Survival & Custodian Haircut Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GregoryKenyonSimmMvaFundingSpec<T: Real = f64> {
+    pub initial_simm_margin_im0: T,
+    pub ccp_cleared_margin_ratio: T,
+    pub bank_funding_spread_s_f: T,
+    pub custodian_remuneration_spread_s_c: T,
+    pub bank_hazard_rate_lambda_b: T,
+    pub counterparty_hazard_rate_lambda_c: T,
+    pub ois_discount_rate_r: T,
+    pub maturity_years_t: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GregoryKenyonSimmMvaFundingReport<T: Real = f64> {
+    pub bilateral_simm_expected_im_pv: T,
+    pub bilateral_simm_mva_charge: T,
+    pub ccp_cleared_mva_charge: T,
+    pub mva_savings_from_central_clearing: T,
+    pub static_peak_im_mva_overstatement: T,
+    pub effective_annualized_mva_drag_bps: T,
+}
+
+pub fn evaluate_gregory_kenyon_simm_mva_funding<T: Real>(
+    spec: &GregoryKenyonSimmMvaFundingSpec<T>,
+) -> GregoryKenyonSimmMvaFundingReport<T> {
+    let im0 = spec.initial_simm_margin_im0.max_val(T::from_f64(1e-4));
+    let ccp_ratio = spec
+        .ccp_cleared_margin_ratio
+        .max_val(T::from_f64(0.20))
+        .min_val(T::from_f64(1.20));
+    let s_f = spec.bank_funding_spread_s_f.max_val(T::from_f64(1e-4));
+    let s_c = spec.custodian_remuneration_spread_s_c;
+    let net_im_spread = (s_f - s_c).max_val(T::from_f64(1e-4));
+    let lb = spec.bank_hazard_rate_lambda_b.max_val(T::from_f64(1e-4));
+    let lc = spec
+        .counterparty_hazard_rate_lambda_c
+        .max_val(T::from_f64(1e-4));
+    let r = spec.ois_discount_rate_r.max_val(T::from_f64(1e-4));
+    let t_mat = spec.maturity_years_t.max_val(T::from_f64(0.5));
+
+    // 4-step Gauss-midpoint integration of decaying SIMM profile EIM(t) = IM0 * sqrt((T - t)/T) * (1 + 0.15 t/T):
+    let dt = t_mat / T::from_f64(4.0);
+    let mut eim_pv = T::zero();
+    let mut static_im_pv = T::zero();
+    let eff_disc = r + lb + lc;
+
+    for k in 0..4 {
+        let tk = dt * (T::from_f64(k as f64) + T::from_f64(0.5));
+        let rem_frac = ((t_mat - tk) / t_mat).max_val(T::from_f64(0.01));
+        let profile_scale = rem_frac.sqrt() * (T::one() + T::from_f64(0.15) * (tk / t_mat));
+        let surv_df = (-eff_disc * tk).exp();
+        eim_pv += dt * surv_df * im0 * profile_scale;
+        static_im_pv += dt * surv_df * im0;
+    }
+
+    let mva_bilat = eim_pv * net_im_spread;
+    let mva_ccp = eim_pv * ccp_ratio * net_im_spread;
+    let mva_saved = mva_bilat - mva_ccp;
+    let static_over = (static_im_pv - eim_pv) * net_im_spread;
+    let drag_bps = (mva_bilat / (im0 * t_mat)) * T::from_f64(10_000.0);
+
+    GregoryKenyonSimmMvaFundingReport {
+        bilateral_simm_expected_im_pv: eim_pv,
+        bilateral_simm_mva_charge: mva_bilat,
+        ccp_cleared_mva_charge: mva_ccp,
+        mva_savings_from_central_clearing: mva_saved,
+        static_peak_im_mva_overstatement: static_over,
+        effective_annualized_mva_drag_bps: drag_bps,
+    }
+}
+// Brigo, Capponi & Pallavicini (2014, Math. Finance) & Gregory (2020, Ch. 13)
+// Credit Default Swap (CDS) Counterparty Contagion Jump-to-Default & Gap-Risk CVA Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrigoCapponiCdsContagionGapCvaSpec<T: Real = f64> {
+    pub reference_hazard_rate_lambda_ref: T,
+    pub protection_seller_hazard_rate_lambda_c: T,
+    pub contractual_running_spread_s_cds: T,
+    pub contagion_spread_jump_gamma: T,
+    pub simultaneous_default_prob_p_sim: T,
+    pub reference_recovery_rate_r_ref: T,
+    pub counterparty_recovery_rate_r_c: T,
+    pub ois_discount_rate_r: T,
+    pub maturity_years_t: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrigoCapponiCdsContagionGapCvaReport<T: Real = f64> {
+    pub standalone_par_cds_spread: T,
+    pub post_contagion_reference_spread: T,
+    pub independent_replacement_cva: T,
+    pub contagion_jump_gap_cva_addon: T,
+    pub simultaneous_double_default_loss: T,
+    pub total_contagion_adjusted_cds_cva: T,
+    pub effective_protection_haircut_pct: T,
+}
+
+pub fn evaluate_brigo_capponi_cds_contagion_gap_cva<T: Real>(
+    spec: &BrigoCapponiCdsContagionGapCvaSpec<T>,
+) -> BrigoCapponiCdsContagionGapCvaReport<T> {
+    let lam_r = spec
+        .reference_hazard_rate_lambda_ref
+        .max_val(T::from_f64(1e-4));
+    let lam_c = spec
+        .protection_seller_hazard_rate_lambda_c
+        .max_val(T::from_f64(1e-4));
+    let s_contract = spec.contractual_running_spread_s_cds;
+    let gam_cont = spec.contagion_spread_jump_gamma.max_val(T::zero());
+    let p_sim = spec
+        .simultaneous_default_prob_p_sim
+        .max_val(T::zero())
+        .min_val(T::from_f64(0.50));
+    let lgd_r = (T::one() - spec.reference_recovery_rate_r_ref).max_val(T::from_f64(0.05));
+    let lgd_c = (T::one() - spec.counterparty_recovery_rate_r_c).max_val(T::from_f64(0.05));
+    let r = spec.ois_discount_rate_r;
+    let t = spec.maturity_years_t.max_val(T::from_f64(0.5));
+
+    let s_par = lam_r * lgd_r;
+    let r_lam_r = r + lam_r;
+    let lam_r_post = lam_r * (T::one() + gam_cont);
+    let s_post = lam_r_post * lgd_r;
+
+    // Risky annuity before and after protection seller default at mid-horizon T/2:
+    let tau_rem = T::from_f64(0.5) * t;
+    let rpv_pre = (T::one() - (-r_lam_r * tau_rem).exp()) / r_lam_r;
+    let rpv_post = (T::one() - (-(r + lam_r_post) * tau_rem).exp()) / (r + lam_r_post);
+
+    let mtm_pre = ((s_par - s_contract) * rpv_pre).max_val(T::from_f64(1e-4));
+    let mtm_post = ((s_post - s_contract) * rpv_post).max_val(mtm_pre);
+
+    let lam_tot = lam_c + lam_r;
+    let pd_seller_first = (lam_c / lam_tot) * (T::one() - (-lam_tot * t).exp());
+    let df_mid = (-r * tau_rem).exp();
+    let base_cva_step = lgd_c * pd_seller_first * df_mid;
+
+    let indep_cva = base_cva_step * mtm_pre;
+    let contagion_addon = base_cva_step * (T::one() - p_sim) * (mtm_post - mtm_pre);
+    let sim_loss = base_cva_step * p_sim * lgd_r;
+    let total_cva = indep_cva + contagion_addon + sim_loss;
+
+    let prot_pv = s_par * (T::one() - (-r_lam_r * t).exp()) / r_lam_r;
+    let haircut_pct = (total_cva / prot_pv.max_val(T::from_f64(1e-4))) * T::from_f64(100.0);
+
+    BrigoCapponiCdsContagionGapCvaReport {
+        standalone_par_cds_spread: s_par,
+        post_contagion_reference_spread: s_post,
+        independent_replacement_cva: indep_cva,
+        contagion_jump_gap_cva_addon: contagion_addon,
+        simultaneous_double_default_loss: sim_loss,
+        total_contagion_adjusted_cds_cva: total_cva,
+        effective_protection_haircut_pct: haircut_pct,
+    }
+}
+// Pykhtin (2009, J. Credit Risk) & Andersen, Pykhtin & Sokol (2017, Risk, "Rethinking Margin Period of Risk")
+// Margin Period of Risk (MPoR) Brownian-Bridge Unpaid Cashflow Spike & Collateralized EPE Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PykhtinMporCashflowSpikeEpeSpec<T: Real = f64> {
+    pub annualized_portfolio_mtm_volatility_sigma: T,
+    pub margin_period_of_risk_years_tau_mpor: T,
+    pub csa_threshold_plus_mta: T,
+    pub independent_amount_held_ia: T,
+    pub contractual_cashflow_paid_in_mpor: T,
+    pub post_payment_lookback_weight_theta: T,
+    pub counterparty_hazard_rate_lambda: T,
+    pub counterparty_recovery_rate_r: T,
+    pub ois_discount_rate_r: T,
+    pub maturity_years_t: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PykhtinMporCashflowSpikeEpeReport<T: Real = f64> {
+    pub mpor_exposure_volatility_sigma_mpor: T,
+    pub classical_continuous_collateralized_epe: T,
+    pub unpaid_cashflow_spike_collateralized_epe: T,
+    pub epe_spike_amplification_ratio: T,
+    pub incremental_cashflow_spike_cva: T,
+    pub total_mpor_collateralized_cva: T,
+}
+
+#[inline]
+fn bachelier_positive_part_expectation<T: Real>(mu: T, sigma: T) -> T {
+    let d = mu / sigma;
+    mu * norm_cdf(d) + sigma * norm_pdf(d)
+}
+
+pub fn evaluate_pykhtin_brownian_bridge_mpor_cashflow_spike_epe<T: Real>(
+    spec: &PykhtinMporCashflowSpikeEpeSpec<T>,
+) -> PykhtinMporCashflowSpikeEpeReport<T> {
+    let sig = spec
+        .annualized_portfolio_mtm_volatility_sigma
+        .max_val(T::from_f64(0.1));
+    let tau = spec
+        .margin_period_of_risk_years_tau_mpor
+        .max_val(T::from_f64(1.0 / 365.0));
+    let h_mta = spec.csa_threshold_plus_mta;
+    let ia = spec.independent_amount_held_ia;
+    let cf_paid = spec.contractual_cashflow_paid_in_mpor.max_val(T::zero());
+    let theta = spec
+        .post_payment_lookback_weight_theta
+        .max_val(T::from_f64(0.05))
+        .min_val(T::one());
+    let lam = spec
+        .counterparty_hazard_rate_lambda
+        .max_val(T::from_f64(1e-4));
+    let lgd = (T::one() - spec.counterparty_recovery_rate_r).max_val(T::from_f64(0.05));
+    let r = spec.ois_discount_rate_r;
+    let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
+
+    let sig_mpor = sig * tau.sqrt();
+    let mu_classical = h_mta - ia;
+    let mu_spike = mu_classical + theta * cf_paid;
+
+    let epe_classical = bachelier_positive_part_expectation(mu_classical, sig_mpor);
+    let epe_spike = bachelier_positive_part_expectation(mu_spike, sig_mpor);
+    let amp_ratio = epe_spike / epe_classical.max_val(T::from_f64(1e-4));
+
+    let pd = T::one() - (-lam * t).exp();
+    let df_mid = (-r * T::from_f64(0.5) * t).exp();
+    let cva_classical = lgd * pd * df_mid * epe_classical;
+    let cva_total = lgd * pd * df_mid * epe_spike;
+    let cva_spike_addon = cva_total - cva_classical;
+
+    PykhtinMporCashflowSpikeEpeReport {
+        mpor_exposure_volatility_sigma_mpor: sig_mpor,
+        classical_continuous_collateralized_epe: epe_classical,
+        unpaid_cashflow_spike_collateralized_epe: epe_spike,
+        epe_spike_amplification_ratio: amp_ratio,
+        incremental_cashflow_spike_cva: cva_spike_addon,
+        total_mpor_collateralized_cva: cva_total,
+    }
+}
+// Gregory (2020, The xVA Challenge, 4th ed., Ch. 7 & 14) & Brigo-Morini-Pallavicini (2013)
+// Incremental vs. Euler Marginal Netting-Set CVA Decomposition & Bilateral Netting Benefit Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GregoryIncrementalMarginalNettingCvaSpec<T: Real = f64> {
+    pub existing_portfolio_mtm_m1: T,
+    pub new_trade_mtm_m2: T,
+    pub existing_portfolio_vol_sigma1: T,
+    pub new_trade_vol_sigma2: T,
+    pub exposure_correlation_rho12: T,
+    pub counterparty_hazard_rate_lambda: T,
+    pub counterparty_recovery_rate_r: T,
+    pub ois_discount_rate_r: T,
+    pub maturity_years_t: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GregoryIncrementalMarginalNettingCvaReport<T: Real = f64> {
+    pub standalone_existing_portfolio_cva: T,
+    pub standalone_new_trade_cva: T,
+    pub netted_portfolio_total_cva: T,
+    pub incremental_trade_cva: T,
+    pub euler_marginal_existing_cva: T,
+    pub euler_marginal_trade_cva: T,
+    pub bilateral_netting_benefit_ratio: T,
+}
+
+pub fn evaluate_gregory_incremental_marginal_netting_set_cva<T: Real>(
+    spec: &GregoryIncrementalMarginalNettingCvaSpec<T>,
+) -> GregoryIncrementalMarginalNettingCvaReport<T> {
+    let m1 = spec.existing_portfolio_mtm_m1;
+    let m2 = spec.new_trade_mtm_m2;
+    let sig1 = spec.existing_portfolio_vol_sigma1.max_val(T::from_f64(0.1));
+    let sig2 = spec.new_trade_vol_sigma2.max_val(T::from_f64(0.1));
+    let rho = spec
+        .exposure_correlation_rho12
+        .max_val(T::from_f64(-0.98))
+        .min_val(T::from_f64(0.98));
+    let lam = spec
+        .counterparty_hazard_rate_lambda
+        .max_val(T::from_f64(1e-4));
+    let rec = spec
+        .counterparty_recovery_rate_r
+        .max_val(T::zero())
+        .min_val(T::from_f64(0.95));
+    let r = spec.ois_discount_rate_r.max_val(T::from_f64(1e-4));
+    let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
+
+    let sqrt_tau = (T::from_f64(0.5) * t).sqrt();
+    let s1 = sig1 * sqrt_tau;
+    let s2 = sig2 * sqrt_tau;
+    let rho_s1_s2 = rho * s1 * s2;
+    let cov1 = s1 * s1 + rho_s1_s2;
+    let cov2 = s2 * s2 + rho_s1_s2;
+    let s_net = (cov1 + cov2).max_val(T::from_f64(1e-6)).sqrt();
+
+    let epe1 = bachelier_positive_part_expectation(m1, s1);
+    let epe2 = bachelier_positive_part_expectation(m2, s2);
+    let m_net = m1 + m2;
+    let epe_net = bachelier_positive_part_expectation(m_net, s_net);
+
+    let r_lam = r + lam;
+    let rpv01 = (T::one() - (-r_lam * t).exp()) / r_lam;
+    let lgd_mult = (T::one() - rec) * lam * rpv01;
+
+    let cva1 = lgd_mult * epe1;
+    let cva2 = lgd_mult * epe2;
+    let cva_net = lgd_mult * epe_net;
+    let inc_cva2 = cva_net - cva1;
+
+    // Euler homogeneous allocation: CVA_1^Euler + CVA_2^Euler == CVA_net
+    let z_net = m_net / s_net;
+    let cdf_net = norm_cdf(z_net);
+    let pdf_net = norm_pdf(z_net);
+    let euler1 = lgd_mult * (m1 * cdf_net + (cov1 / s_net) * pdf_net);
+    let euler2 = lgd_mult * (m2 * cdf_net + (cov2 / s_net) * pdf_net);
+
+    let nbr = T::one() - epe_net / (epe1 + epe2).max_val(T::from_f64(1e-6));
+
+    GregoryIncrementalMarginalNettingCvaReport {
+        standalone_existing_portfolio_cva: cva1,
+        standalone_new_trade_cva: cva2,
+        netted_portfolio_total_cva: cva_net,
+        incremental_trade_cva: inc_cva2,
+        euler_marginal_existing_cva: euler1,
+        euler_marginal_trade_cva: euler2,
+        bilateral_netting_benefit_ratio: nbr,
+    }
+}
+// Burgard & Kjaer (2011, Journal of Derivatives 18(4), "Partial Differential Equation
+// Representations of Derivatives with Bilateral Counterparty Risk and Funding Costs";
+// 2013, Risk, "Funding Strategies, Funding Costs") & Brigo, Morini & Pallavicini (2013, Ch. 16)
+// Bilateral CVA/DVA/FCA/FBA Semi-Replication & DVA-FBA Double-Counting Invariance Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BurgardKjaerSemiReplicationXvaSpec<T: Real = f64> {
+    pub expected_positive_exposure_epe: T,
+    pub expected_negative_exposure_ene: T,
+    pub counterparty_hazard_rate_lambda_c: T,
+    pub counterparty_lgd_c: T,
+    pub bank_hazard_rate_lambda_b: T,
+    pub bank_lgd_b: T,
+    pub bank_funding_shortfall_fraction_gamma_f: T,
+    pub ois_discount_rate_r: T,
+    pub maturity_years_t: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BurgardKjaerSemiReplicationXvaReport<T: Real = f64> {
+    pub joint_survival_risky_annuity: T,
+    pub bilateral_cva_charge: T,
+    pub bilateral_dva_benefit: T,
+    pub funding_cost_adjustment_fca: T,
+    pub non_overlapping_funding_benefit_fba: T,
+    pub dva_fba_double_counting_overlap: T,
+    pub semi_replication_total_xva_charge: T,
+}
+
+pub fn evaluate_burgard_kjaer_semi_replication_fva_cva_dva<T: Real>(
+    spec: &BurgardKjaerSemiReplicationXvaSpec<T>,
+) -> BurgardKjaerSemiReplicationXvaReport<T> {
+    let epe = spec
+        .expected_positive_exposure_epe
+        .max_val(T::from_f64(0.0));
+    let ene = spec
+        .expected_negative_exposure_ene
+        .max_val(T::from_f64(0.0));
+    let lam_c = spec
+        .counterparty_hazard_rate_lambda_c
+        .max_val(T::from_f64(1e-4));
+    let lgd_c = spec
+        .counterparty_lgd_c
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(1.0));
+    let lam_b = spec.bank_hazard_rate_lambda_b.max_val(T::from_f64(1e-4));
+    let lgd_b = spec
+        .bank_lgd_b
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(1.0));
+    let gamma_f = spec
+        .bank_funding_shortfall_fraction_gamma_f
+        .max_val(T::from_f64(0.0))
+        .min_val(T::from_f64(1.0));
+    let r = spec.ois_discount_rate_r.max_val(T::from_f64(0.001));
+    let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
+
+    let total_disc = r + lam_c + lam_b;
+    let annuity = (T::one() - (-total_disc * t).exp()) / total_disc;
+
+    let cva = lam_c * lgd_c * epe * annuity;
+    let dva = lam_b * lgd_b * ene * annuity;
+
+    // Under Burgard-Kjaer (2011, 2013), bank unsecured funding spread is s_F = gamma_f * lambda_B * LGD_B:
+    let s_b = lam_b * lgd_b;
+    let s_f = gamma_f * s_b;
+    let fca = s_f * epe * annuity;
+    let fba_non_overlap = (T::one() - gamma_f) * dva;
+    let overlap = gamma_f * dva;
+
+    let total_xva = cva - dva + fca;
+
+    BurgardKjaerSemiReplicationXvaReport {
+        joint_survival_risky_annuity: annuity,
+        bilateral_cva_charge: cva,
+        bilateral_dva_benefit: dva,
+        funding_cost_adjustment_fca: fca,
+        non_overlapping_funding_benefit_fba: fba_non_overlap,
+        dva_fba_double_counting_overlap: overlap,
+        semi_replication_total_xva_charge: total_xva,
+    }
+}
+// Hull & White (2012, Journal of Derivatives 19(3), "CVA and Wrong-Way Risk"),
+// Gregory (2020, The xVA Challenge, 4th ed., Ch. 17), & Brigo, Morini & Pallavicini (2013, Ch. 11)
+// Exponential Hazard-Exposure Wrong-Way Risk (WWR) Girsanov Drift-Shifted CVA Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HullWhiteExponentialWwrCvaSpec<T: Real = f64> {
+    pub portfolio_expected_mtm_mu_v: T,
+    pub portfolio_exposure_vol_sigma_v: T,
+    pub baseline_cds_hazard_rate_lambda0: T,
+    pub wwr_exponential_sensitivity_b: T,
+    pub counterparty_lgd: T,
+    pub ois_discount_rate_r: T,
+    pub maturity_years_t: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HullWhiteExponentialWwrCvaReport<T: Real = f64> {
+    pub calibration_intercept_a_t: T,
+    pub independent_expected_positive_exposure: T,
+    pub wwr_girsanov_shifted_epe: T,
+    pub independent_baseline_cva: T,
+    pub wrong_way_risk_adjusted_cva: T,
+    pub wwr_cva_multiplier_ratio: T,
+}
+
+pub fn evaluate_hull_white_exponential_hazard_wrong_way_risk_cva<T: Real>(
+    spec: &HullWhiteExponentialWwrCvaSpec<T>,
+) -> HullWhiteExponentialWwrCvaReport<T> {
+    let mu_v = spec.portfolio_expected_mtm_mu_v;
+    let sig_v = spec
+        .portfolio_exposure_vol_sigma_v
+        .max_val(T::from_f64(0.1));
+    let lam0 = spec
+        .baseline_cds_hazard_rate_lambda0
+        .max_val(T::from_f64(1e-4));
+    let b_wwr = spec.wwr_exponential_sensitivity_b;
+    let lgd = spec
+        .counterparty_lgd
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(1.0));
+    let r = spec.ois_discount_rate_r.max_val(T::from_f64(0.001));
+    let t = spec.maturity_years_t.max_val(T::from_f64(0.10));
+
+    let sig_v2 = sig_v * sig_v;
+    let var_t = sig_v2 * t;
+    // Hull-White (2012, Eq. 2) hazard calibration a(T) so E[exp(a(T) + b * V_T)] = lambda0:
+    let a_t = lam0.ln() - b_wwr * mu_v - T::from_f64(0.5) * b_wwr * b_wwr * var_t;
+
+    let dt = t / T::from_f64(4.0);
+    let eff_disc = r + lam0;
+    let lam0_lgd = lam0 * lgd;
+    let mut cva_ind = T::zero();
+    let mut cva_wwr = T::zero();
+    let mut weight_sum = T::zero();
+
+    for k in 0..4 {
+        let uk = dt * (T::from_f64(k as f64) + T::from_f64(0.5));
+        let var_u = sig_v2 * uk;
+        let std_u = var_u.sqrt();
+
+        let z_ind = mu_v / std_u;
+        let epe_ind_u = mu_v * norm_cdf(z_ind) + std_u * norm_pdf(z_ind);
+
+        // Under exponential tilting exp(a(u) + b * V_u), Girsanov shifts mean of V_u to mu_v + b * sigma_v^2 * u:
+        let mu_wwr_u = mu_v + b_wwr * var_u;
+        let z_wwr = mu_wwr_u / std_u;
+        let epe_wwr_u = mu_wwr_u * norm_cdf(z_wwr) + std_u * norm_pdf(z_wwr);
+
+        let df_surv = dt * (-eff_disc * uk).exp();
+        weight_sum += df_surv;
+        cva_ind += lam0_lgd * df_surv * epe_ind_u;
+        cva_wwr += lam0_lgd * df_surv * epe_wwr_u;
+    }
+
+    let epe_ind = cva_ind / (lam0_lgd * weight_sum);
+    let epe_wwr = cva_wwr / (lam0_lgd * weight_sum);
+    let mult = cva_wwr / cva_ind.max_val(T::from_f64(1e-6));
+
+    HullWhiteExponentialWwrCvaReport {
+        calibration_intercept_a_t: a_t,
+        independent_expected_positive_exposure: epe_ind,
+        wwr_girsanov_shifted_epe: epe_wwr,
+        independent_baseline_cva: cva_ind,
+        wrong_way_risk_adjusted_cva: cva_wwr,
+        wwr_cva_multiplier_ratio: mult,
+    }
+}
+// Gregory (2020, The xVA Challenge, 4th ed., Ch. 14, Eq. 14.7),
+// Brigo, Morini & Pallavicini (2013, Counterparty Credit Risk, Collateral and Funding, Ch. 4 & 12),
+// & Albanese & Andersen (2014) Bilateral CVA/DVA First-to-Default Survival Overlap Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GregoryAlbaneseBilateralFtdCvaDvaSpec<T: Real = f64> {
+    pub expected_positive_exposure_epe: T,
+    pub expected_negative_exposure_ene: T,
+    pub counterparty_hazard_rate_lambda_c: T,
+    pub own_bank_hazard_rate_lambda_b: T,
+    pub counterparty_lgd_c: T,
+    pub own_bank_lgd_b: T,
+    pub ois_discount_rate_r: T,
+    pub maturity_years_t: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GregoryAlbaneseBilateralFtdCvaDvaReport<T: Real = f64> {
+    pub unilateral_cva_charge: T,
+    pub unilateral_dva_benefit: T,
+    pub bilateral_ftd_cva_charge: T,
+    pub bilateral_ftd_dva_benefit: T,
+    pub first_to_default_survival_overlap_reduction: T,
+    pub net_bilateral_bcva: T,
+}
+
+pub fn evaluate_gregory_albanese_bilateral_cva_dva_first_to_default_survival<T: Real>(
+    spec: &GregoryAlbaneseBilateralFtdCvaDvaSpec<T>,
+) -> GregoryAlbaneseBilateralFtdCvaDvaReport<T> {
+    let epe0 = spec
+        .expected_positive_exposure_epe
+        .max_val(T::from_f64(0.01));
+    let ene0 = spec
+        .expected_negative_exposure_ene
+        .max_val(T::from_f64(0.01));
+    let lam_c = spec
+        .counterparty_hazard_rate_lambda_c
+        .max_val(T::from_f64(1e-4));
+    let lam_b = spec
+        .own_bank_hazard_rate_lambda_b
+        .max_val(T::from_f64(1e-4));
+    let lgd_c = spec
+        .counterparty_lgd_c
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(1.0));
+    let lgd_b = spec
+        .own_bank_lgd_b
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(1.0));
+    let r = spec.ois_discount_rate_r.max_val(T::from_f64(0.001));
+    let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
+
+    // 4-point midpoint quadrature over [0, T] with diffusive exposure scaling sqrt(u):
+    let dt = t / T::from_f64(4.0);
+    let mut cva_uni = T::zero();
+    let mut dva_uni = T::zero();
+    let mut cva_ftd = T::zero();
+    let mut dva_ftd = T::zero();
+    let w_c = dt * lgd_c * lam_c;
+    let w_b = dt * lgd_b * lam_b;
+
+    for k in 0..4 {
+        let uk = dt * (T::from_f64(k as f64) + T::from_f64(0.5));
+        let profile_scale = uk.sqrt();
+        let epe_u = epe0 * profile_scale;
+        let ene_u = ene0 * profile_scale;
+
+        let df_r = (-r * uk).exp();
+        let surv_c = (-lam_c * uk).exp();
+        let surv_b = (-lam_b * uk).exp();
+        let surv_joint = surv_c * surv_b;
+
+        let cva_step = w_c * df_r * epe_u;
+        let dva_step = w_b * df_r * ene_u;
+        cva_uni += cva_step * surv_c;
+        dva_uni += dva_step * surv_b;
+
+        // Gregory (2020, Eq. 14.7): FtD CVA conditions on bank survival S_B(u),
+        // and FtD DVA conditions on counterparty survival S_C(u):
+        cva_ftd += cva_step * surv_joint;
+        dva_ftd += dva_step * surv_joint;
+    }
+
+    let overlap_red = (cva_uni - cva_ftd) + (dva_uni - dva_ftd);
+    let net_bcva = cva_ftd - dva_ftd;
+
+    GregoryAlbaneseBilateralFtdCvaDvaReport {
+        unilateral_cva_charge: cva_uni,
+        unilateral_dva_benefit: dva_uni,
+        bilateral_ftd_cva_charge: cva_ftd,
+        bilateral_ftd_dva_benefit: dva_ftd,
+        first_to_default_survival_overlap_reduction: overlap_red,
+        net_bilateral_bcva: net_bcva,
+    }
+}
 
 /// Specification for the Albanese–Caenazzo–Crépey (2017) / Green (2015) Basel III SA-CCR
 /// Exposure-at-Default and Capital Valuation Adjustment (KVA) engine.
 ///
 /// Reference: Albanese, Caenazzo & Crépey (2017, *Risk*, "Credit, Funding, Margin, and Capital
 /// Valuation Adjustments"), Green (2015, *XVA*, Ch. 16), Gregory (2020, Ch. 18).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AlbaneseCrepeySaCcrKvaSpec<T: Real> {
     /// Trade notional $N_{\text{notional}}$.
     pub trade_notional: T,
@@ -96,7 +1181,7 @@ pub struct AlbaneseCrepeySaCcrKvaSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_albanese_crepey_sa_ccr_kadd_capital_xva`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AlbaneseCrepeySaCcrKvaAnalytics<T: Real> {
     /// Initial SA-CCR Replacement Cost $RC_0$ plus Potential Future Exposure $PFE_0$.
     pub initial_sa_ccr_exposure_at_default: T,
@@ -118,6 +1203,10 @@ pub fn evaluate_albanese_crepey_sa_ccr_kadd_capital_xva<T: Real>(
     let floor_f = T::from_f64(0.05);
     let tier1_ratio = T::from_f64(0.105);
     let t_mat = spec.maturity_years_t.max_val(T::from_f64(1e-4));
+    let one_minus_f = T::one() - floor_f;
+    let two_one_minus_f = T::from_f64(2.0) * one_minus_f;
+    let sf_notional = sf_ir * spec.trade_notional;
+    let k_reg_scale = spec.counterparty_risk_weight_w * tier1_ratio;
 
     let smooth_pos = |x: T| -> T {
         let eps = T::from_f64(0.05);
@@ -127,18 +1216,16 @@ pub fn evaluate_albanese_crepey_sa_ccr_kadd_capital_xva<T: Real>(
     let eval_saccr_at = |rem_tau: T, scale_v: T| -> (T, T, T) {
         // Supervisory duration SD(tau) = (1 - exp(-0.05 * tau)) / 0.05
         let sd = (T::one() - (-T::from_f64(0.05) * rem_tau).exp()) / T::from_f64(0.05);
-        let addon = (sf_ir * spec.trade_notional * sd).max_val(T::from_f64(1e-6));
+        let addon = (sf_notional * sd).max_val(T::from_f64(1e-6));
         let net_v = spec.current_mtm_value_v0 * scale_v - spec.collateral_balance_c0;
         let rc = smooth_pos(net_v);
         // SA-CCR multiplier m = min(1, f + (1 - f) * exp(net_v / (2*(1-f)*AddOn)))
         // Smooth saturation below 1.0 when net_v < 0
         let neg_net_v = -smooth_pos(-net_v);
-        let mult = floor_f
-            + (T::one() - floor_f)
-                * (neg_net_v / (T::from_f64(2.0) * (T::one() - floor_f) * addon)).exp();
+        let mult = floor_f + one_minus_f * (neg_net_v / (two_one_minus_f * addon)).exp();
         let pfe = mult * addon;
         let ead = alpha_saccr * (rc + pfe);
-        let k_reg = ead * spec.counterparty_risk_weight_w * tier1_ratio;
+        let k_reg = ead * k_reg_scale;
         (ead, mult, k_reg)
     };
 
@@ -166,73 +1253,932 @@ pub fn evaluate_albanese_crepey_sa_ccr_kadd_capital_xva<T: Real>(
     }
 }
 
-#[path = "csa_and_wwr/brigo_pallavicini_ccp_xva_suite65_mod.rs"]
-pub mod brigo_pallavicini_ccp_xva_suite65_mod;
-#[allow(unused_imports)]
-pub use brigo_pallavicini_ccp_xva_suite65_mod::*;
+/// Specification for the Brigo–Pallavicini (2014) / Gregory (2020) centrally cleared CCP
+/// Initial Margin MVA, MPoR tail-breach CVA, and Default Fund mutualization engine.
+///
+/// Reference: Brigo & Pallavicini (2014, *IJTAF* 17(1), "Nonlinear Consistent Valuation of CCP
+/// Cleared or CSA Bilateral Trades"), Crépey (2015, *Math. Finance*), Gregory (2020, Ch. 17).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrigoPallaviciniCcpXvaSpec<T: Real> {
+    /// Portfolio mark-to-market volatility $\sigma_V$ (in currency units per $\sqrt{\text{year}}$).
+    pub portfolio_mtm_volatility_sigma_v: T,
+    /// Margin Period of Risk $\Delta_{\text{MPoR}}$ (in years, e.g., $10/252$).
+    pub margin_period_of_risk_years: T,
+    /// Initial Margin confidence level $\alpha_{\text{IM}} \in (0.90, 0.999)$ (e.g., $0.99$).
+    pub im_confidence_alpha: T,
+    /// Initial Margin funding spread $s_{\text{IM}}$.
+    pub im_funding_spread_s_im: T,
+    /// Clearing member default hazard rate $\lambda_{\text{CM}}$ (for residual tail breach CVA).
+    pub clearing_member_hazard_lambda_cm: T,
+    /// Default Fund to Initial Margin scaling ratio $\theta_{\text{DF}}$.
+    pub default_fund_scaling_theta_df: T,
+    /// Default Fund capital + fellow-member mutualization hazard spread $s_{\text{DF}}$.
+    pub default_fund_mutualization_spread_s_df: T,
+    /// OIS risk-free discount rate $r$.
+    pub ois_discount_rate_r: T,
+    /// Portfolio maturity $T$ (in years).
+    pub maturity_years_t: T,
+}
 
-#[path = "csa_and_wwr/green_basel_leverage_ratio_kva_mod.rs"]
-pub mod green_basel_leverage_ratio_kva_mod;
-#[allow(unused_imports)]
-pub use green_basel_leverage_ratio_kva_mod::*;
+/// Analytics returned by [`evaluate_brigo_pallavicini_ccp_default_fund_cva_mva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrigoPallaviciniCcpXvaAnalytics<T: Real> {
+    /// Lifetime Initial Margin Valuation Adjustment ($MVA_{\text{CCP}}$).
+    pub initial_margin_mva: T,
+    /// Residual MPoR tail-exceedance CVA above Initial Margin ($CVA_{\text{CCP}}$).
+    pub residual_mpor_breach_cva: T,
+    /// CCP Default Fund capital and loss-mutualization valuation adjustment ($DFVA$).
+    pub default_fund_mutualization_cost: T,
+    /// Total CCP clearing valuation adjustment $XVA_{\text{CCP}} = MVA + CVA_{\text{CCP}} + DFVA$.
+    pub total_ccp_clearing_xva: T,
+}
 
-#[path = "csa_and_wwr/green_kenyon_tax_valuation_adjustment_mod.rs"]
-pub mod green_kenyon_tax_valuation_adjustment_mod;
-#[allow(unused_imports)]
-pub use green_kenyon_tax_valuation_adjustment_mod::*;
+/// Evaluates the Brigo–Pallavicini (2014) centrally cleared CCP valuation adjustments ($MVA$,
+/// residual tail-breach $CVA$, and Default Fund $DFVA$) via 4-point midpoint quadrature.
+pub fn evaluate_brigo_pallavicini_ccp_default_fund_cva_mva<T: Real>(
+    spec: &BrigoPallaviciniCcpXvaSpec<T>,
+) -> BrigoPallaviciniCcpXvaAnalytics<T> {
+    let t_mat = spec.maturity_years_t.max_val(T::from_f64(1e-4));
+    let mpor = spec.margin_period_of_risk_years.max_val(T::from_f64(1e-5));
+    let alpha = spec
+        .im_confidence_alpha
+        .max_val(T::from_f64(0.80))
+        .min_val(T::from_f64(0.9999));
 
+    // Exact AD-propagating inverse normal quantile q_IM = Phi^{-1}(alpha) via two Newton steps
+    let mut q_im = T::from_f64(ql_math::inv_norm_cdf(alpha.val().clamp(1e-12, 1.0 - 1e-12)));
+    for _ in 0..2 {
+        q_im = q_im - (q_im.norm_cdf() - alpha) / q_im.norm_pdf().max_val(T::from_f64(1e-15));
+    }
+
+    let phi_q = q_im.norm_pdf();
+    let tail_exceedance_mult =
+        (phi_q - q_im * (T::one() - norm_cdf(q_im))).max_val(T::from_f64(1e-8));
+    let mpor_vol_0 = spec.portfolio_mtm_volatility_sigma_v * mpor.sqrt();
+
+    const STEPS: usize = 4;
+    let dt = t_mat / T::from_f64(STEPS as f64);
+    let disc_rate = spec.ois_discount_rate_r + spec.clearing_member_hazard_lambda_cm;
+    let lgd_ccp = T::from_f64(0.60);
+    let dt_s_im = dt * spec.im_funding_spread_s_im;
+    let dt_cva_mult = dt * lgd_ccp * spec.clearing_member_hazard_lambda_cm;
+    let dt_df_mult =
+        dt * spec.default_fund_mutualization_spread_s_df * spec.default_fund_scaling_theta_df;
+
+    let mut mva = T::zero();
+    let mut cva_ccp = T::zero();
+    let mut dfva = T::zero();
+
+    for m in 0..STEPS {
+        let t_mid = (T::from_f64(m as f64) + T::from_f64(0.5)) * dt;
+        let rem_fraction = ((t_mat - t_mid) / t_mat).max_val(T::from_f64(1e-4)).sqrt();
+        let sigma_mpor_t = mpor_vol_0 * rem_fraction;
+        let im_t = q_im * sigma_mpor_t;
+        let epe_breach_t = sigma_mpor_t * tail_exceedance_mult;
+        let df_t = spec.default_fund_scaling_theta_df * im_t;
+
+        let df_disc = (-disc_rate * t_mid).exp();
+        mva += df_disc * dt_s_im * im_t;
+        cva_ccp += df_disc * dt_cva_mult * epe_breach_t;
+        dfva += df_disc * dt_df_mult * df_t;
+    }
+
+    BrigoPallaviciniCcpXvaAnalytics {
+        initial_margin_mva: mva,
+        residual_mpor_breach_cva: cva_ccp,
+        default_fund_mutualization_cost: dfva,
+        total_ccp_clearing_xva: mva + cva_ccp + dfva,
+    }
+}
+/// Specification for the Green (2015, Ch. 13-15) / Albanese, Andersen & Iabichino (2015)
+/// dual-constraint RWA and Basel III Leverage Ratio KVA engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GreenBaselLeverageRatioKvaSpec<T: Real> {
+    /// Initial SA-CCR exposure-at-default $\text{EAD}_0 > 0$.
+    pub initial_sa_ccr_ead0: T,
+    /// Gross trade notional $N_{\text{gross}} > 0$ subject to SA-CCR leverage add-on.
+    pub gross_trade_notional: T,
+    /// Regulatory SA-CCR PFE add-on factor $\psi_{\text{addon}} > 0$.
+    pub sa_ccr_addon_factor_psi: T,
+    /// Counterparty risk weight $w_{\text{cpty}} > 0$ under Standardized/IRB CCR.
+    pub counterparty_risk_weight_w: T,
+    /// Pillar 1 CET1 + buffers capital ratio requirement $k_{\text{cet1}}$ (e.g. 0.105).
+    pub cet1_capital_ratio_k: T,
+    /// Basel III Tier 1 Leverage Ratio requirement $\gamma_{\text{LR}}$ (e.g. 0.035).
+    pub leverage_ratio_requirement_gamma: T,
+    /// CVA capital multiplier $\beta_{\text{cva}} > 0$ per year of effective maturity.
+    pub cva_capital_loading_beta: T,
+    /// Shareholder return-on-equity hurdle rate $h_{\text{ROE}} > 0$.
+    pub capital_hurdle_rate_h: T,
+    /// Fraction $\phi_{\text{cap}} \in [0, 1]$ of capital funding benefit at OIS rate.
+    pub capital_funding_offset_phi: T,
+    /// Counterparty hazard rate $\lambda_C > 0$.
+    pub counterparty_hazard_rate_lambda: T,
+    /// Continuous OIS discount rate $r_{\text{ois}}$.
+    pub ois_discount_rate_r: T,
+    /// Trade maturity $T > 0$ (years).
+    pub maturity_years_t: T,
+}
+
+/// Analytical outputs for the Green Basel III Leverage Ratio & RWA KVA engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GreenBaselLeverageRatioKvaAnalytics<T: Real> {
+    /// Stand-alone Pillar 1 RWA (CCR + CVA) KVA charge.
+    pub rwa_only_kva_charge: T,
+    /// Stand-alone Basel III Leverage Ratio KVA charge.
+    pub leverage_ratio_only_kva_charge: T,
+    /// Incremental surcharge $\text{KVA}_{\text{dual}} - \text{KVA}_{\text{RWA}}$ from LR binding.
+    pub leverage_ratio_binding_surcharge: T,
+    /// Total dual-constraint regulatory KVA charge.
+    pub total_dual_constraint_kva: T,
+}
+
+/// Evaluates the Green (2015) / Albanese-Andersen (2015) Capital Valuation Adjustment (KVA)
+/// under the smooth binding maximum of RWA capital and Basel III Leverage Ratio capital.
+pub fn evaluate_green_basel_leverage_ratio_rwa_hurdle_kva<T: Real>(
+    spec: &GreenBaselLeverageRatioKvaSpec<T>,
+) -> GreenBaselLeverageRatioKvaAnalytics<T> {
+    const PERIODS: usize = 4;
+    let t_mat = spec.maturity_years_t.max_val(T::from_f64(1e-4));
+    let dt = t_mat / T::from_f64(PERIODS as f64);
+    let net_hurdle = (spec.capital_hurdle_rate_h
+        - spec.capital_funding_offset_phi * spec.ois_discount_rate_r)
+        .max_val(T::from_f64(1e-4));
+
+    let rwa_base = spec.cet1_capital_ratio_k * T::from_f64(12.5) * spec.counterparty_risk_weight_w;
+    let lr_addon = spec.sa_ccr_addon_factor_psi * spec.gross_trade_notional;
+    let eff_disc = spec.ois_discount_rate_r
+        + spec.counterparty_hazard_rate_lambda
+        + spec.capital_hurdle_rate_h;
+
+    let mut rwa_kva = T::zero();
+    let mut lr_kva = T::zero();
+    let mut dual_kva = T::zero();
+    // Use a capital-scale smoothing width so the leverage constraint remains
+    // differentiable even when the RWA leg is materially dominant.
+    let eps = T::from_f64(1.0);
+
+    for m in 1..=PERIODS {
+        let tm = (T::from_f64(m as f64) - T::from_f64(0.5)) * dt;
+        let rem_tau = t_mat - tm;
+        let rem_frac = rem_tau / t_mat;
+        let ead_m = spec.initial_sa_ccr_ead0 * rem_frac;
+
+        let k_rwa = rwa_base * ead_m * (T::one() + spec.cva_capital_loading_beta * rem_tau);
+
+        let lr_exposure = ead_m + lr_addon * rem_frac;
+        let k_lr = spec.leverage_ratio_requirement_gamma * lr_exposure;
+        let diff_k = k_rwa - k_lr;
+
+        // Smooth maximum of RWA capital and Leverage Ratio capital
+        let k_bind = T::from_f64(0.5) * (k_rwa + k_lr + (diff_k * diff_k + eps * eps).sqrt());
+
+        let df_surv = (-(eff_disc * tm)).exp();
+        let weight = dt * df_surv * net_hurdle;
+
+        rwa_kva += weight * k_rwa;
+        lr_kva += weight * k_lr;
+        dual_kva += weight * k_bind;
+    }
+
+    GreenBaselLeverageRatioKvaAnalytics {
+        rwa_only_kva_charge: rwa_kva,
+        leverage_ratio_only_kva_charge: lr_kva,
+        leverage_ratio_binding_surcharge: dual_kva - rwa_kva,
+        total_dual_constraint_kva: dual_kva,
+    }
+}
+/// Specification for the Green (2015, Ch. 16) / Kenyon & Green (2014, Risk)
+/// Tax Valuation Adjustment (TVA) and corporate interest tax-shield XVA engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GreenKenyonTvaSpec<T: Real> {
+    /// Initial Expected Positive Exposure $\text{EPE}_0 > 0$.
+    pub initial_epe0: T,
+    /// Initial Expected Negative Exposure $\text{ENE}_0 > 0$.
+    pub initial_ene0: T,
+    /// Counterparty credit hazard rate $\lambda_C > 0$.
+    pub counterparty_hazard_rate_lambda_c: T,
+    /// Bank own credit hazard rate $\lambda_B > 0$.
+    pub bank_hazard_rate_lambda_b: T,
+    /// Loss given default $\text{LGD} \in (0, 1)$.
+    pub loss_given_default_lgd: T,
+    /// Unsecured debt funding spread $s_F > 0$.
+    pub unsecured_funding_spread_sf: T,
+    ///Statutory corporate income tax rate $\tau_{\text{corp}} \in (0, 1)$.
+    pub corporate_tax_rate_tau: T,
+    /// Tax deductibility fraction $\phi_{\text{deduct}} \in (0, 1]$ of debt funding interest.
+    pub funding_interest_deductibility_phi: T,
+    /// Tax realizability fraction $\psi_{\text{dva}} \in [0, 1]$ on bank own-default DVA windfall.
+    pub dva_tax_realizability_psi: T,
+    /// Continuous OIS discount rate $r_{\text{ois}}$.
+    pub ois_discount_rate_r: T,
+    /// Trade maturity $T > 0$ (years).
+    pub maturity_years_t: T,
+}
+
+/// Analytical outputs for the Green-Kenyon Tax Valuation Adjustment (TVA) engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GreenKenyonTvaAnalytics<T: Real> {
+    /// Pre-tax bilateral XVA charge ($\text{CVA} - \text{DVA} + \text{FCA} - \text{FBA}$).
+    pub pre_tax_bilateral_xva: T,
+    /// Tax Valuation Adjustment $\text{TVA}$ (positive means net tax shield benefit reducing XVA cost).
+    pub tax_valuation_adjustment_benefit: T,
+    /// Interest tax shield benefit on net funding spread $\tau_{\text{corp}} \phi_{\text{deduct}} (\text{FCA} - \text{FBA})$.
+    pub funding_interest_tax_shield_benefit: T,
+    /// Post-tax net XVA cost ($\text{XVA}_{\text{pre-tax}} - \text{TVA}$).
+    pub post_tax_net_xva_with_tva: T,
+}
+
+/// Evaluates the Green (2015, Ch. 16) / Kenyon & Green (2014) Tax Valuation Adjustment (TVA)
+/// across a 4-period survival-weighted exposure profile.
+pub fn evaluate_green_kenyon_tax_valuation_adjustment_tva<T: Real>(
+    spec: &GreenKenyonTvaSpec<T>,
+) -> GreenKenyonTvaAnalytics<T> {
+    const PERIODS: usize = 4;
+    let t_mat = spec.maturity_years_t.max_val(T::from_f64(1e-4));
+    let dt = t_mat / T::from_f64(PERIODS as f64);
+
+    let r_tot = spec.ois_discount_rate_r
+        + spec.counterparty_hazard_rate_lambda_c
+        + spec.bank_hazard_rate_lambda_b;
+
+    let lgd_lam_c = spec.loss_given_default_lgd * spec.counterparty_hazard_rate_lambda_c;
+    let lgd_lam_b = spec.loss_given_default_lgd * spec.bank_hazard_rate_lambda_b;
+
+    let mut cva = T::zero();
+    let mut dva = T::zero();
+    let mut fca = T::zero();
+    let mut fba = T::zero();
+
+    for m in 1..=PERIODS {
+        let tm = (T::from_f64(m as f64) - T::from_f64(0.5)) * dt;
+        let humped = (T::one() + T::from_f64(0.5) * tm) * (-T::from_f64(0.35) * tm).exp();
+        let epe_m = spec.initial_epe0 * humped;
+        let ene_m = spec.initial_ene0 * humped;
+
+        let df_surv = (-r_tot * tm).exp();
+        let w_humped = dt * df_surv * humped;
+        cva += w_humped * lgd_lam_c * spec.initial_epe0;
+        dva += w_humped * lgd_lam_b * spec.initial_ene0;
+        fca += dt * df_surv * spec.unsecured_funding_spread_sf * epe_m;
+        fba += dt * df_surv * spec.unsecured_funding_spread_sf * ene_m;
+    }
+
+    let pre_tax_xva = cva - dva + fca - fba;
+
+    // Corporate tax shields:
+    // 1. Default losses (CVA) are tax deductible at tau_corp, whereas own-default DVA carries tax liability psi_dva * tau_corp.
+    // 2. Debt funding interest (FCA) enjoys Modigliani-Miller tax deductibility phi_deduct * tau_corp, offset by FBA tax.
+    let credit_tax_shield =
+        spec.corporate_tax_rate_tau * (cva - spec.dva_tax_realizability_psi * dva);
+    let funding_tax_shield =
+        spec.corporate_tax_rate_tau * spec.funding_interest_deductibility_phi * (fca - fba);
+    let tva_benefit = credit_tax_shield + funding_tax_shield;
+
+    GreenKenyonTvaAnalytics {
+        pre_tax_bilateral_xva: pre_tax_xva,
+        tax_valuation_adjustment_benefit: tva_benefit,
+        funding_interest_tax_shield_benefit: funding_tax_shield,
+        post_tax_net_xva_with_tva: pre_tax_xva - tva_benefit,
+    }
+}
 // ============================================================================
 // Burgard & Kjaer (2011, 2013) & Gregory (2020) Semi-Replication Funding Strategy XVA
 // ============================================================================
+/// Specification for the Burgard & Kjaer (2011, *J. Risk* 14(2); 2013, *Risk* 26(12))
+/// PDE semi-replication bilateral counterparty and funding valuation adjustment engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BurgardKjaerSemiReplicationFundingStrategyXvaSpec<T: Real> {
+    /// Initial risk-free positive mark-to-market exposure $V_0 > 0$.
+    pub risk_free_derivative_value_v0: T,
+    /// Initial negative mark-to-market exposure component $\text{ENE}_0 > 0$.
+    pub negative_exposure_ene0: T,
+    /// Counterparty default hazard rate $\lambda_C > 0$.
+    pub counterparty_hazard_rate_lambda_c: T,
+    /// Bank (own) default hazard rate $\lambda_B > 0$.
+    pub bank_hazard_rate_lambda_b: T,
+    /// Counterparty loss given default $\text{LGD}_C \in (0, 1)$.
+    pub loss_given_default_lgd: T,
+    /// Bank senior unsecured bond recovery rate $R_B \in (0, 1)$.
+    pub own_bond_recovery_r_b: T,
+    /// Semi-replication own-bond hedge weight $\alpha_{\text{BK}} \in [0, 1]$
+    /// ($\alpha_{\text{BK}}=0$: no shortfall at own default; $\alpha_{\text{BK}}=1$: single-bond funding).
+    pub semi_replication_hedge_weight_alpha: T,
+    /// Risk-free OIS discount rate $r > 0$.
+    pub ois_discount_rate_r: T,
+}
 
-#[path = "csa_and_wwr/burgard_kjaer_semi_replication_xva_mod.rs"]
-pub mod burgard_kjaer_semi_replication_xva_mod;
-#[allow(unused_imports)]
-pub use burgard_kjaer_semi_replication_xva_mod::*;
+/// Analytical outputs for the Burgard-Kjaer semi-replication XVA engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BurgardKjaerSemiReplicationFundingStrategyXvaAnalytics<T: Real> {
+    /// Bilateral Credit Valuation Adjustment $\text{CVA}$.
+    pub bilateral_cva_charge: T,
+    /// Bilateral Debt Valuation Adjustment $\text{DVA}$.
+    pub bilateral_dva_benefit: T,
+    /// Semi-replication Funding Cost Adjustment $\text{FCA}(\alpha_{\text{BK}})$.
+    pub semi_replication_fca_charge: T,
+    /// Total Burgard-Kjaer bilateral and funding adjustment $\text{XVA}_{\text{BK}}$.
+    pub total_burgard_kjaer_xva_charge: T,
+}
 
+/// Evaluates the Burgard & Kjaer (2011, Eqs. 19–27; 2013) semi-replication XVA charge
+/// across a 4-period joint survival-weighted exposure profile.
+pub fn evaluate_burgard_kjaer_semi_replication_funding_strategy_xva<T: Real>(
+    spec: &BurgardKjaerSemiReplicationFundingStrategyXvaSpec<T>,
+) -> BurgardKjaerSemiReplicationFundingStrategyXvaAnalytics<T> {
+    const PERIODS: usize = 4;
+    let dt = T::one();
+    let lam_c = spec
+        .counterparty_hazard_rate_lambda_c
+        .max_val(T::from_f64(1e-5));
+    let lam_b = spec.bank_hazard_rate_lambda_b.max_val(T::from_f64(1e-5));
+    let lgd_c = spec
+        .loss_given_default_lgd
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.95));
+    let lgd_b = (T::one() - spec.own_bond_recovery_r_b)
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.95));
+    let alpha = spec
+        .semi_replication_hedge_weight_alpha
+        .max_val(T::zero())
+        .min_val(T::one());
+
+    // Under Burgard-Kjaer (2011), hedging fraction alpha of own-default windfall reduces
+    // the effective funding rate on V^+ from s_F = (1 - R_B) * lambda_B to (1 - alpha) * s_F
+    // while introducing replacement close-out contagion alpha * s_F * lambda_C * dt.
+    let s_f = lgd_b * lam_b;
+    let lgd_lam_c = lgd_c * lam_c;
+    let one_m_alpha_sf = (T::one() - alpha) * s_f;
+    let alpha_sf_lgd_lam_c = alpha * s_f * lgd_lam_c;
+    let r_tot = spec.ois_discount_rate_r + lam_c + lam_b;
+
+    let mut cva = T::zero();
+    let mut dva = T::zero();
+    let mut fca = T::zero();
+
+    for m in 1..=PERIODS {
+        let tm = (T::from_f64(m as f64) - T::from_f64(0.5)) * dt;
+        let epe_m = spec.risk_free_derivative_value_v0
+            * (T::one() + T::from_f64(0.35) * tm)
+            * (-T::from_f64(0.25) * tm).exp();
+        let ene_m = spec.negative_exposure_ene0
+            * (T::one() + T::from_f64(0.25) * tm)
+            * (-T::from_f64(0.30) * tm).exp();
+
+        let df_surv = (-r_tot * tm).exp();
+        let dt_df = dt * df_surv;
+        cva += dt_df * lgd_lam_c * epe_m;
+        dva += dt_df * lgd_b * lam_b * ene_m;
+        let effective_fca_spread = one_m_alpha_sf + alpha_sf_lgd_lam_c * tm;
+        fca += dt_df * effective_fca_spread * epe_m;
+    }
+
+    let total_xva = cva - dva + fca;
+
+    BurgardKjaerSemiReplicationFundingStrategyXvaAnalytics {
+        bilateral_cva_charge: cva,
+        bilateral_dva_benefit: dva,
+        semi_replication_fca_charge: fca,
+        total_burgard_kjaer_xva_charge: total_xva,
+    }
+}
 // ============================================================================
 // Gregory (2020, Ch. 15) & Andersen-Pykhtin-Sokol (2017) Dynamic ISDA SIMM MVA
 // ============================================================================
+/// Specification for the Gregory (2020, *The xVA Challenge*, 4th ed., Ch. 15) and
+/// Andersen, Pykhtin & Sokol (2017) dynamic ISDA SIMM Initial Margin and MVA engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GregoryIsdaSimmMvaSpec<T: Real> {
+    /// Initial net SIMM delta-equivalent risk weight / DV01 exposure $W_0 > 0$.
+    pub trade_notional_dv01_w0: T,
+    /// ISDA SIMM stress-calibrated annualized volatility $\sigma_{\text{SIMM}} > 0$.
+    pub simm_calibrated_volatility_sigma_im: T,
+    /// Margin Period of Risk in business days $\text{MPOR}_{\text{days}} > 0$ (e.g., 10 days).
+    pub margin_period_of_risk_days_mpor: T,
+    /// Initial Margin funding spread over CSA remuneration rate $s_{\text{IM}} > 0$.
+    pub im_funding_spread_s_im: T,
+    /// Counterparty default hazard rate $\lambda_C > 0$.
+    pub counterparty_hazard_rate_lambda_c: T,
+    /// Bank (own) default hazard rate $\lambda_B > 0$.
+    pub bank_hazard_rate_lambda_b: T,
+    /// OIS risk-free discount rate $r > 0$.
+    pub ois_discount_rate_r: T,
+    /// Portfolio maturity $T > 0$ (years).
+    pub maturity_years_t: T,
+}
 
-#[path = "csa_and_wwr/gregory_isda_simm_mva_mod.rs"]
-pub mod gregory_isda_simm_mva_mod;
-#[allow(unused_imports)]
-pub use gregory_isda_simm_mva_mod::*;
-#[path = "csa_and_wwr/pykhtin_rosen_marginal_cva_mod.rs"]
-mod pykhtin_rosen_marginal_cva_mod;
-#[allow(unused_imports)]
-pub use pykhtin_rosen_marginal_cva_mod::*;
-#[path = "csa_and_wwr/kenyon_green_csa_lva_mod.rs"]
-mod kenyon_green_csa_lva_mod;
-#[allow(unused_imports)]
-pub use kenyon_green_csa_lva_mod::*;
-#[path = "csa_and_wwr/gregory_brigo_bilateral_cva_dva_mod.rs"]
-mod gregory_brigo_bilateral_cva_dva_mod;
-#[allow(unused_imports)]
-pub use gregory_brigo_bilateral_cva_dva_mod::*;
-#[path = "csa_and_wwr/andersen_pykhtin_sokol_mpor_mod.rs"]
-mod andersen_pykhtin_sokol_mpor_mod;
-#[allow(unused_imports)]
-pub use andersen_pykhtin_sokol_mpor_mod::*;
-#[path = "csa_and_wwr/hull_white_burgard_kjaer_fva_windfall_mod.rs"]
-mod hull_white_burgard_kjaer_fva_windfall_mod;
-#[allow(unused_imports)]
-pub use hull_white_burgard_kjaer_fva_windfall_mod::*;
+/// Analytical outputs for the Gregory ISDA SIMM Margin Valuation Adjustment (MVA) engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GregoryIsdaSimmMvaAnalytics<T: Real> {
+    /// Inception 99% ISDA SIMM Initial Margin requirement $\text{IM}_0$.
+    pub inception_simm_initial_margin: T,
+    /// Time-averaged expected forward Initial Margin $\overline{\text{IM}}$.
+    pub expected_average_forward_im: T,
+    /// Survival-discounted expected IM integral $\int_0^T D_{\text{surv}}(0, t)\mathbb{E}[\text{IM}(t)]\,dt$.
+    pub discounted_im_exposure_integral: T,
+    /// Lifetime Margin Valuation Adjustment charge $\text{MVA}$.
+    pub lifetime_simm_mva_charge: T,
+}
 
-#[path = "csa_and_wwr/brigo_capponi_pallavicini_cds_contagion_wwr_mod.rs"]
-mod brigo_capponi_pallavicini_cds_contagion_wwr_mod;
-#[allow(unused_imports)]
-pub use brigo_capponi_pallavicini_cds_contagion_wwr_mod::*;
-#[allow(unused_imports)]
-pub use brigo_capponi_pallavicini_cds_contagion_wwr_mod::{
-    BrigoCapponiPallaviciniCdsContagionWwrAnalytics, BrigoCapponiPallaviciniCdsContagionWwrSpec,
-    evaluate_brigo_capponi_pallavicini_cds_contagion_wwr_cva,
-};
+/// Evaluates the Gregory (2020, Ch. 15) / Green (2015, Ch. 13) lifetime Margin Valuation
+/// Adjustment (MVA) across a 4-period amortizing ISDA SIMM profile.
+pub fn evaluate_gregory_isda_simm_dynamic_initial_margin_mva<T: Real>(
+    spec: &GregoryIsdaSimmMvaSpec<T>,
+) -> GregoryIsdaSimmMvaAnalytics<T> {
+    const PERIODS: usize = 4;
+    let w0 = spec.trade_notional_dv01_w0.max_val(T::from_f64(1e-4));
+    let sig_im = spec
+        .simm_calibrated_volatility_sigma_im
+        .max_val(T::from_f64(1e-5));
+    let mpor_years = spec.margin_period_of_risk_days_mpor.max_val(T::one()) / T::from_f64(250.0);
+    let s_im = spec.im_funding_spread_s_im.max_val(T::from_f64(1e-5));
+    let t_mat = spec.maturity_years_t.max_val(T::from_f64(0.25));
+    let dt = t_mat / T::from_f64(PERIODS as f64);
 
+    // 99% one-tailed normal quantile z_0.99 = 2.3263478740408408
+    let z99 = T::from_f64(2.326_347_874_040_840_8);
+    let im0 = z99 * w0 * sig_im * mpor_years.sqrt();
+
+    let r_tot = spec.ois_discount_rate_r
+        + spec.counterparty_hazard_rate_lambda_c
+        + spec.bank_hazard_rate_lambda_b;
+
+    let mut sum_im = T::zero();
+    let mut disc_im_int = T::zero();
+
+    for m in 1..=PERIODS {
+        let tm = (T::from_f64(m as f64) - T::from_f64(0.5)) * dt;
+        let rem_fraction = T::one() - tm / t_mat;
+        let disp_factor = T::one() + T::from_f64(2.5) * sig_im * tm;
+        let e_im_m = im0 * rem_fraction * disp_factor;
+
+        sum_im += e_im_m;
+        disc_im_int += dt * (-r_tot * tm).exp() * e_im_m;
+    }
+
+    let avg_im = sum_im / T::from_f64(PERIODS as f64);
+    let mva = s_im * disc_im_int;
+
+    GregoryIsdaSimmMvaAnalytics {
+        inception_simm_initial_margin: im0,
+        expected_average_forward_im: avg_im,
+        discounted_im_exposure_integral: disc_im_int,
+        lifetime_simm_mva_charge: mva,
+    }
+}
+/// Input specification for the Pykhtin & Rosen (2010, *Risk*) / Gregory (2020, Ch. 13)
+/// Euler homogeneous marginal CVA allocation across netting-set subportfolios.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PykhtinRosenMarginalCvaSpec<T: Real> {
+    /// Expected MTM $\mu_1$ of subportfolio 1 (e.g., $12.0$).
+    pub subportfolio_1_expected_mtm_mu1: T,
+    /// Expected MTM $\mu_2$ of subportfolio 2 (e.g., $-4.5$).
+    pub subportfolio_2_expected_mtm_mu2: T,
+    /// MTM volatility $\sigma_1$ of subportfolio 1 (e.g., $28.0$).
+    pub subportfolio_1_volatility_sigma1: T,
+    /// MTM volatility $\sigma_2$ of subportfolio 2 (e.g., $22.0$).
+    pub subportfolio_2_volatility_sigma2: T,
+    /// Cross-subportfolio MTM correlation $\rho_{12} \in (-1, 1)$ (e.g., $-0.35$).
+    pub mtm_correlation_rho12: T,
+    /// Counterparty hazard rate $\lambda_C$ (e.g., $0.024$).
+    pub counterparty_hazard_lambda_c: T,
+    /// Counterparty recovery rate $R_C \in (0, 1)$ (e.g., $0.40$).
+    pub counterparty_recovery_rate_rc: T,
+    /// Risk-free discount rate $r$ (e.g., $0.032$).
+    pub risk_free_rate_r: T,
+}
+
+/// Analytics returned by [`evaluate_pykhtin_rosen_euler_marginal_cva_netting_allocation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PykhtinRosenMarginalCvaAnalytics<T: Real> {
+    /// Netting-set Expected Positive Exposure $\text{EPE}_P = \mathbb{E}[\max(V_1 + V_2, 0)]$.
+    pub netting_set_epe: T,
+    /// Pykhtin–Rosen Euler marginal CVA allocated to subportfolio 1.
+    pub marginal_cva_subportfolio_1: T,
+    /// Pykhtin–Rosen Euler marginal CVA allocated to subportfolio 2.
+    pub marginal_cva_subportfolio_2: T,
+    /// Total netting-set CVA $\text{CVA}_P = \text{CVA}_1^{\text{marg}} + \text{CVA}_2^{\text{marg}}$.
+    pub total_netting_set_cva: T,
+}
+
+#[inline]
+fn csa_wwr_std_norm_cdf<T: Real>(x: T) -> T {
+    T::from_f64(0.5) * (T::one() + (x * T::from_f64(std::f64::consts::FRAC_1_SQRT_2)).erf())
+}
+
+#[inline]
+fn csa_wwr_std_norm_pdf<T: Real>(x: T) -> T {
+    T::from_f64(0.3989422804014327) * (-T::from_f64(0.5) * x * x).exp()
+}
+
+/// Evaluates the exact Pykhtin & Rosen (2010) Euler marginal EPE and CVA decomposition
+/// $\text{EPE}_i^{\text{marg}} = \mathbb{E}[V_i \mathbf{1}_{\{V_P > 0\}}] = \mu_i \Phi(\mu_P/\sigma_P) + \frac{\operatorname{Cov}(V_i, V_P)}{\sigma_P}\phi(\mu_P/\sigma_P)$,
+/// satisfying exact Euler additivity $\text{CVA}_1^{\text{marg}} + \text{CVA}_2^{\text{marg}} \equiv \text{CVA}_P$.
+pub fn evaluate_pykhtin_rosen_euler_marginal_cva_netting_allocation<T: Real>(
+    spec: &PykhtinRosenMarginalCvaSpec<T>,
+) -> PykhtinRosenMarginalCvaAnalytics<T> {
+    let mu1 = spec.subportfolio_1_expected_mtm_mu1;
+    let mu2 = spec.subportfolio_2_expected_mtm_mu2;
+    let s1 = spec.subportfolio_1_volatility_sigma1;
+    let s2 = spec.subportfolio_2_volatility_sigma2;
+    let rho = spec.mtm_correlation_rho12;
+
+    let mu_p = mu1 + mu2;
+    let rho_s1_s2 = rho * s1 * s2;
+    let cov_1_p = s1 * s1 + rho_s1_s2;
+    let cov_2_p = s2 * s2 + rho_s1_s2;
+    let var_p = cov_1_p + cov_2_p;
+    let sig_p = var_p.sqrt();
+
+    let z = mu_p / sig_p;
+    let phi_cdf = csa_wwr_std_norm_cdf(z);
+    let phi_pdf = csa_wwr_std_norm_pdf(z);
+
+    let epe_1_marg = mu1 * phi_cdf + (cov_1_p / sig_p) * phi_pdf;
+    let epe_2_marg = mu2 * phi_cdf + (cov_2_p / sig_p) * phi_pdf;
+    let epe_p = epe_1_marg + epe_2_marg;
+
+    // 5-year risky default discount weight (1 - R_C) * (lambda_C / (r + lambda_C)) * (1 - exp(-(r + lambda_C)*5))
+    let lgd_c = T::one() - spec.counterparty_recovery_rate_rc;
+    let lam_c = spec.counterparty_hazard_lambda_c;
+    let r = spec.risk_free_rate_r;
+    let horizon = T::from_f64(5.0);
+    let r_lam_c = r + lam_c;
+    let cva_mult = lgd_c * (lam_c / r_lam_c) * (T::one() - (-r_lam_c * horizon).exp());
+
+    let cva_1 = cva_mult * epe_1_marg;
+    let cva_2 = cva_mult * epe_2_marg;
+    let cva_tot = cva_1 + cva_2;
+
+    PykhtinRosenMarginalCvaAnalytics {
+        netting_set_epe: epe_p,
+        marginal_cva_subportfolio_1: cva_1,
+        marginal_cva_subportfolio_2: cva_2,
+        total_netting_set_cva: cva_tot,
+    }
+}
+/// Input specification for the Kenyon & Green (2014; 2015, *Risk*) / Green (2015, Ch. 9)
+/// Asymmetric CSA Collateral & Liquidity Valuation Adjustment (LVA / COLVA) model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KenyonGreenCsaLvaSpec<T: Real> {
+    /// Expected MTM $\mu_V$ of the CSA portfolio (e.g., $6.0$).
+    pub expected_portfolio_mtm_mu: T,
+    /// Portfolio MTM volatility $\sigma_V$ (e.g., $24.0$).
+    pub portfolio_mtm_volatility_sigma: T,
+    /// Counterparty CSA threshold $H_{\text{rec}} \ge 0$ above which collateral is received (e.g., $5.0$).
+    pub csa_receive_threshold_h_rec: T,
+    /// Bank CSA posting threshold $H_{\text{post}} \ge 0$ below which collateral is posted (e.g., $2.0$).
+    pub csa_post_threshold_h_post: T,
+    /// Spread $s_{\text{post}} = r_{\text{liq}} - r_{\text{CSA,post}}$ paid on posted collateral (e.g., $0.0045$).
+    pub posted_collateral_liquidity_spread: T,
+    /// Spread $s_{\text{rec}} = r_{\text{CSA,rec}} - r_{\text{OIS}}$ lost on received collateral (e.g., $0.0020$).
+    pub received_collateral_remuneration_drag: T,
+    /// OIS discount rate $r_{\text{OIS}}$ (e.g., $0.035$).
+    pub ois_discount_rate_r: T,
+    /// Horizon $T$ in years (e.g., $5.0$).
+    pub maturity_years_t: T,
+}
+
+/// Analytics returned by [`evaluate_kenyon_green_asymmetric_csa_collateral_liquidity_lva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KenyonGreenCsaLvaAnalytics<T: Real> {
+    /// Expected posted collateral balance $\mathbb{E}[\max(-V - H_{\text{post}}, 0)]$.
+    pub expected_posted_collateral_balance: T,
+    /// Expected received collateral balance $\mathbb{E}[\max(V - H_{\text{rec}}, 0)]$.
+    pub expected_received_collateral_balance: T,
+    /// Present value of posted-collateral liquidity cost.
+    pub posted_collateral_lva_cost: T,
+    /// Total asymmetric CSA Liquidity & Collateral Valuation Adjustment (LVA).
+    pub total_asymmetric_csa_lva_charge: T,
+}
+
+#[inline]
+fn kenyon_green_csa_lva_mod_bachelier_call<T: Real>(mean: T, strike: T, std_dev: T) -> T {
+    let diff = mean - strike;
+    let z = diff / std_dev;
+    diff * csa_wwr_std_norm_cdf(z) + std_dev * csa_wwr_std_norm_pdf(z)
+}
+
+/// Evaluates the Kenyon & Green (2014; 2015) / Green (2015, Ch. 9) asymmetric CSA
+/// Collateral & Liquidity Valuation Adjustment:
+/// $$\text{LVA} = \int_0^T D(0, t)\Big(s_{\text{post}}\mathbb{E}[(-V_t - H_{\text{post}})^+] + s_{\text{rec}}\mathbb{E}[(V_t - H_{\text{rec}})^+]\Big)dt.$$
+pub fn evaluate_kenyon_green_asymmetric_csa_collateral_liquidity_lva<T: Real>(
+    spec: &KenyonGreenCsaLvaSpec<T>,
+) -> KenyonGreenCsaLvaAnalytics<T> {
+    let mu = spec.expected_portfolio_mtm_mu;
+    let sig = spec.portfolio_mtm_volatility_sigma;
+
+    // Expected received collateral E[(V - H_rec)^+] and posted collateral E[(-V - H_post)^+]
+    let exp_rec =
+        kenyon_green_csa_lva_mod_bachelier_call(mu, spec.csa_receive_threshold_h_rec, sig);
+    let exp_post =
+        kenyon_green_csa_lva_mod_bachelier_call(-mu, spec.csa_post_threshold_h_post, sig);
+
+    let r = spec.ois_discount_rate_r;
+    let t = spec.maturity_years_t;
+    let annuity = (T::one() - (-r * t).exp()) / r;
+
+    let post_lva = annuity * spec.posted_collateral_liquidity_spread * exp_post;
+    let rec_lva = annuity * spec.received_collateral_remuneration_drag * exp_rec;
+    let total_lva = post_lva + rec_lva;
+
+    KenyonGreenCsaLvaAnalytics {
+        expected_posted_collateral_balance: exp_post,
+        expected_received_collateral_balance: exp_rec,
+        posted_collateral_lva_cost: post_lva,
+        total_asymmetric_csa_lva_charge: total_lva,
+    }
+}
+/// Input specification for the Gregory (2009, *Risk*; 2020, *The xVA Challenge*, 4th ed., Ch. 14)
+/// & Brigo, Capponi, Pallavicini & Papatheodorou (2011) First-to-Default (FtD) bilateral
+/// CVA/DVA model with Marshall–Olkin simultaneous default intensity $\lambda_{CB}$.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GregoryBrigoBilateralCvaDvaSpec<T: Real> {
+    /// Expected Positive Exposure $\text{EPE}$ of the portfolio (e.g., $18.0$).
+    pub expected_positive_exposure_epe: T,
+    /// Expected Negative Exposure magnitude $\text{ENE} > 0$ of the portfolio (e.g., $11.0$).
+    pub expected_negative_exposure_ene: T,
+    /// Counterparty marginal default hazard rate $\lambda_C$ (e.g., $0.026$).
+    pub counterparty_hazard_lambda_c: T,
+    /// Bank own marginal default hazard rate $\lambda_B$ (e.g., $0.015$).
+    pub bank_own_hazard_lambda_b: T,
+    /// Marshall–Olkin common systemic shock hazard rate $\lambda_{CB} \in (0, \min(\lambda_C, \lambda_B))$ (e.g., $0.004$).
+    pub common_shock_hazard_lambda_cb: T,
+    /// Counterparty Loss Given Default $\text{LGD}_C \in (0, 1)$ (e.g., $0.60$).
+    pub counterparty_lgd_c: T,
+    /// Bank own Loss Given Default $\text{LGD}_B \in (0, 1)$ (e.g., $0.60$).
+    pub bank_own_lgd_b: T,
+    /// OIS risk-free discount rate $r$ (e.g., $0.035$).
+    pub risk_free_rate_r: T,
+    /// Portfolio maturity $T$ in years (e.g., $5.0$).
+    pub maturity_years_t: T,
+}
+
+/// Analytics returned by [`evaluate_gregory_brigo_first_to_default_bilateral_cva_dva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GregoryBrigoBilateralCvaDvaAnalytics<T: Real> {
+    /// Total first-to-default hazard rate $\lambda_{\text{FtD}} = \lambda_C + \lambda_B - \lambda_{CB}$.
+    pub first_to_default_hazard_rate: T,
+    /// Survival-conditioned bilateral CVA $\text{CVA}_{\text{FtD}}$.
+    pub bilateral_first_to_default_cva: T,
+    /// Survival-conditioned bilateral DVA $\text{DVA}_{\text{FtD}}$.
+    pub bilateral_first_to_default_dva: T,
+    /// Net bilateral credit valuation adjustment $\text{BCVA} = \text{CVA}_{\text{FtD}} - \text{DVA}_{\text{FtD}}$.
+    pub net_bilateral_cva_charge: T,
+}
+
+/// Evaluates the Gregory (2009; 2020, Ch. 14) & Brigo et al. (2011) bilateral CVA and DVA
+/// under Marshall–Olkin joint survival $S_{C,B}(t) = \exp\big(-(\lambda_C + \lambda_B - \lambda_{CB})t\big)$,
+/// accounting for survival conditioning and simultaneous default close-out splitting.
+pub fn evaluate_gregory_brigo_first_to_default_bilateral_cva_dva<T: Real>(
+    spec: &GregoryBrigoBilateralCvaDvaSpec<T>,
+) -> GregoryBrigoBilateralCvaDvaAnalytics<T> {
+    let lam_c = spec.counterparty_hazard_lambda_c;
+    let lam_b = spec.bank_own_hazard_lambda_b;
+    let lam_cb = spec.common_shock_hazard_lambda_cb;
+
+    // Marshall-Olkin first-to-default intensity: lam_1 + lam_2 + lam_12 = lam_C + lam_B - lam_CB
+    let lam_ftd = lam_c + lam_b - lam_cb;
+    let eff_rate = spec.risk_free_rate_r + lam_ftd;
+    let risky_annuity = (T::one() - (-eff_rate * spec.maturity_years_t).exp()) / eff_rate;
+
+    // Effective default intensity attributed to C first (plus half of simultaneous shock) and B first
+    let half = T::from_f64(0.5);
+    let lam_c_first = lam_c - half * lam_cb;
+    let lam_b_first = lam_b - half * lam_cb;
+
+    let cva_ftd =
+        spec.counterparty_lgd_c * lam_c_first * spec.expected_positive_exposure_epe * risky_annuity;
+    let dva_ftd =
+        spec.bank_own_lgd_b * lam_b_first * spec.expected_negative_exposure_ene * risky_annuity;
+    let net_bcva = cva_ftd - dva_ftd;
+
+    GregoryBrigoBilateralCvaDvaAnalytics {
+        first_to_default_hazard_rate: lam_ftd,
+        bilateral_first_to_default_cva: cva_ftd,
+        bilateral_first_to_default_dva: dva_ftd,
+        net_bilateral_cva_charge: net_bcva,
+    }
+}
+/// Input specification for the Andersen, Pykhtin & Sokol (2017, *Risk* 30(7),
+/// *"Rethinking Margin Period of Risk"*) Classical vs. Sticky vs. Unpaid-Cashflow
+/// MPoR exposure spike and collateral dispute CVA engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AndersenPykhtinSokolMporDisputeSpec<T: Real> {
+    /// Annualized portfolio MTM diffusive volatility $\sigma_V$ (e.g., $42.0$).
+    pub portfolio_mtm_volatility_sigma: T,
+    /// Base Margin Period of Risk $\delta_{\text{MPoR}}$ in years (e.g., $10.0 / 252.0 \approx 0.0397$).
+    pub base_mpor_years_delta: T,
+    /// Scheduled net trade cashflow spike $\Delta C_{\text{paid}}$ paid to counterparty during MPoR (e.g., $3.20$).
+    pub unpaid_cashflow_spike_c: T,
+    /// Collateral call dispute attenuation factor $\alpha_{\text{disp}} \in (0, 1)$ (fraction of variation margin received during MPoR, e.g., $0.25$).
+    pub variation_margin_receipt_fraction_alpha: T,
+    /// Independent Amount / Initial Margin cushion $I_0 \ge 0$ (e.g., $4.50$).
+    pub initial_margin_cushion_i0: T,
+    /// Counterparty credit hazard rate $\lambda_C$ (e.g., $0.024$).
+    pub counterparty_hazard_lambda: T,
+    /// Counterparty Loss Given Default $\text{LGD}_C \in (0, 1)$ (e.g., $0.60$).
+    pub counterparty_lgd: T,
+    /// OIS discount rate $r$ (e.g., $0.035$).
+    pub ois_discount_rate_r: T,
+}
+
+/// Analytics returned by [`evaluate_andersen_pykhtin_sokol_mpor_dispute_spike_cva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AndersenPykhtinSokolMporDisputeAnalytics<T: Real> {
+    /// Classical MPoR standard deviation $\sigma_{\text{MPoR}}^{\text{class}} = \sigma_V \sqrt{\delta_{\text{MPoR}}}$.
+    pub classical_mpor_volatility: T,
+    /// Effective Andersen–Pykhtin–Sokol partially margined MPoR volatility $\sigma_{\text{MPoR}}^{\text{APS}}$.
+    pub effective_aps_mpor_volatility: T,
+    /// Expected Positive Exposure $\text{EPE}_{\text{MPoR}}$ including cashflow spike and IM cushion.
+    pub mpor_spike_expected_positive_exposure: T,
+    /// Total 5-year Andersen–Pykhtin–Sokol MPoR-adjusted CVA charge.
+    pub aps_mpor_adjusted_cva: T,
+}
+
+/// Evaluates the Andersen, Pykhtin & Sokol (2017) MPoR exposure and CVA under partial
+/// variation-margin pass-through $\alpha_{\text{disp}}$ and unpaid trade cashflow spikes $\Delta C_{\text{paid}}$.
+pub fn evaluate_andersen_pykhtin_sokol_mpor_dispute_spike_cva<T: Real>(
+    spec: &AndersenPykhtinSokolMporDisputeSpec<T>,
+) -> AndersenPykhtinSokolMporDisputeAnalytics<T> {
+    let sig_class = spec.portfolio_mtm_volatility_sigma * spec.base_mpor_years_delta.sqrt();
+    // Partial margining during disputed MPoR reduces exposure volatility by sqrt(1 - 0.5 * alpha_disp)
+    let damp = (T::one() - T::from_f64(0.5) * spec.variation_margin_receipt_fraction_alpha).sqrt();
+    let sig_aps = sig_class * damp;
+
+    // Net drift over MPoR from unpaid trade cashflows minus Initial Margin cushion
+    let mean_exposure = spec.unpaid_cashflow_spike_c - spec.initial_margin_cushion_i0;
+    let z = mean_exposure / sig_aps;
+    let epe_mpor = mean_exposure * csa_wwr_std_norm_cdf(z) + sig_aps * csa_wwr_std_norm_pdf(z);
+
+    let eff_rate = spec.ois_discount_rate_r + spec.counterparty_hazard_lambda;
+    let horizon = T::from_f64(5.0);
+    let risky_annuity = (T::one() - (-eff_rate * horizon).exp()) / eff_rate;
+    let cva_aps =
+        spec.counterparty_lgd * spec.counterparty_hazard_lambda * epe_mpor * risky_annuity;
+
+    AndersenPykhtinSokolMporDisputeAnalytics {
+        classical_mpor_volatility: sig_class,
+        effective_aps_mpor_volatility: sig_aps,
+        mpor_spike_expected_positive_exposure: epe_mpor,
+        aps_mpor_adjusted_cva: cva_aps,
+    }
+}
+/// Input specification for the Hull & White (2014, *Financial Analysts Journal* 70(3),
+/// *"Valuing Derivatives: Funding Value Adjustments and Fair Value"*) & Burgard & Kjaer
+/// (2011, *Journal of Derivatives* 19(2)) FVA vs. $\text{DVA}_2$ bondholder windfall
+/// separation and shareholder liquidity funding engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HullWhiteBurgardKjaerFvaWindfallSpec<T: Real> {
+    /// Expected Positive Exposure $\text{EPE} > 0$ requiring unsecured treasury borrowing (e.g., $22.0$).
+    pub expected_positive_exposure_epe: T,
+    /// Expected Negative Exposure $\text{ENE} > 0$ generating treasury funding benefit (e.g., $9.5$).
+    pub expected_negative_exposure_ene: T,
+    /// Bank own default hazard rate $\lambda_B > 0$ (e.g., $0.016$).
+    pub bank_default_hazard_lambda_b: T,
+    /// Bank own Loss Given Default $\text{LGD}_B \in (0, 1)$ (e.g., $0.60$).
+    pub bank_loss_given_default_lgd_b: T,
+    /// Pure funding-liquidity spread $s_{\text{liq}}$ over OIS beyond default compensation (e.g., $0.0045$).
+    pub pure_liquidity_funding_spread_s_liq: T,
+    /// Counterparty default hazard rate $\lambda_C > 0$ (e.g., $0.020$).
+    pub counterparty_hazard_lambda_c: T,
+    /// OIS risk-free rate $r$ (e.g., $0.035$).
+    pub ois_risk_free_rate_r: T,
+    /// Effective portfolio maturity $T$ in years (e.g., $5.0$).
+    pub maturity_years_t: T,
+}
+
+/// Analytics returned by [`evaluate_hull_white_burgard_kjaer_fva_dva2_separation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HullWhiteBurgardKjaerFvaWindfallAnalytics<T: Real> {
+    /// Gross Funding Cost Adjustment $\text{FCA} = (\lambda_B \text{LGD}_B + s_{\text{liq}})\,\text{EPE}\,A(T)$.
+    pub gross_funding_cost_adjustment_fca: T,
+    /// Bondholder windfall $\text{DVA}_2 = \lambda_B \text{LGD}_B\,\text{EPE}\,A(T)$ at bank default (Hull & White 2014).
+    pub bondholder_windfall_dva2: T,
+    /// Unadjusted desk net FVA $\text{FVA}_{\text{desk}} = \text{FCA} - \text{FBA}$.
+    pub funding_benefit_adjustment_fba: T,
+    /// Shareholder-retained pure liquidity FVA $\text{FVA}_{\text{sh}} = \text{FCA} - \text{DVA}_2 - \text{FBA}$.
+    pub shareholder_liquidity_fva: T,
+}
+
+/// Evaluates the Hull & White (2014) & Burgard & Kjaer (2011) decomposition of gross dealer
+/// funding spread $s_F = \lambda_B \text{LGD}_B + s_{\text{liq}}$ into bondholder default windfall
+/// $\text{DVA}_2 = \lambda_B \text{LGD}_B\,\text{EPE}\,A(T)$, desk net FVA $\text{FCA} - \text{FBA}$,
+/// and shareholder-borne pure liquidity funding cost $\text{FVA}_{\text{sh}} = s_{\text{liq}}(\text{EPE} - \text{ENE})A(T)$.
+pub fn evaluate_hull_white_burgard_kjaer_fva_dva2_separation<T: Real>(
+    spec: &HullWhiteBurgardKjaerFvaWindfallSpec<T>,
+) -> HullWhiteBurgardKjaerFvaWindfallAnalytics<T> {
+    let epe = spec.expected_positive_exposure_epe;
+    let ene = spec.expected_negative_exposure_ene;
+    let lam_b = spec.bank_default_hazard_lambda_b;
+    let lgd_b = spec.bank_loss_given_default_lgd_b;
+    let s_liq = spec.pure_liquidity_funding_spread_s_liq;
+    let lam_c = spec.counterparty_hazard_lambda_c;
+    let r = spec.ois_risk_free_rate_r;
+    let t = spec.maturity_years_t;
+
+    let s_def = lam_b * lgd_b;
+    let s_tot = s_def + s_liq;
+    let eff_disc = r + lam_c + lam_b;
+    let risky_annuity = (T::one() - (-eff_disc * t).exp()) / eff_disc;
+
+    let fca = s_tot * epe * risky_annuity;
+    let dva2 = s_def * epe * risky_annuity;
+    let fba = s_liq * ene * risky_annuity;
+    let fva_desk = fca - fba;
+    let fva_sh = fca - dva2 - fba;
+
+    HullWhiteBurgardKjaerFvaWindfallAnalytics {
+        gross_funding_cost_adjustment_fca: fca,
+        bondholder_windfall_dva2: dva2,
+        funding_benefit_adjustment_fba: fva_desk,
+        shareholder_liquidity_fva: fva_sh,
+    }
+}
+/// Input specification for the Brigo, Capponi & Pallavicini (2014, *Mathematical Finance*
+/// 24(1), *"Arbitrage-Free Bilateral Counterparty Risk Valuation under Collateralization
+/// and Application to Credit Default Swaps"*) CDS default-contagion jump and credit-spread
+/// Wrong-Way Risk (WWR) CVA engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrigoCapponiPallaviciniCdsContagionWwrSpec<T: Real> {
+    /// Counterparty default hazard rate $\lambda_C > 0$ (e.g., $0.022$).
+    pub counterparty_hazard_lambda_c: T,
+    /// Reference entity pre-contagion hazard rate $\lambda_R > 0$ (e.g., $0.018$).
+    pub reference_hazard_lambda_r: T,
+    /// Reference CDS spread log-volatility $\sigma_R > 0$ (e.g., $0.52$).
+    pub reference_spread_vol_sigma_r: T,
+    /// Counterparty-reference credit spread correlation $\rho_{RC} \in (-1, 1)$ (e.g., $0.55$).
+    pub spread_correlation_rho_rc: T,
+    /// Relative contagion jump $\eta_{\text{jump}} > 0$ in $\lambda_R$ at $\tau_C$ (e.g., $0.65$).
+    pub contagion_hazard_jump_eta: T,
+    /// Counterparty loss given default $\text{LGD}_C \in (0, 1)$ (e.g., $0.60$).
+    pub counterparty_lgd: T,
+    /// Risk-free discount rate $r > 0$ (e.g., $0.035$).
+    pub risk_free_rate_r: T,
+    /// CDS protection maturity $T > 0$ in years (e.g., $5.0$).
+    pub maturity_years_t: T,
+}
+
+/// Analytics returned by [`evaluate_brigo_capponi_pallavicini_cds_contagion_wwr_cva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrigoCapponiPallaviciniCdsContagionWwrAnalytics<T: Real> {
+    /// Independent (zero-correlation, zero-contagion) CDS protection CVA per $100$ notional.
+    pub independent_cds_cva_pct: T,
+    /// Contagion jump-at-default replacement CDS exposure $\Delta V_{\text{jump}}(T)$ per $100$ notional.
+    pub contagion_jump_exposure_pct: T,
+    /// Total Brigo–Capponi–Pallavicini diffusive + contagion WWR CVA per $100$ notional.
+    pub total_contagion_wwr_cva_pct: T,
+    /// Ratio $\text{CVA}_{\text{BCP}} / \text{CVA}_{\text{indep}} > 1$ measuring WWR + contagion amplification.
+    pub wwr_contagion_amplification_ratio: T,
+}
+
+/// Evaluates the Brigo, Capponi & Pallavicini (2014, §3.2) CDS protection CVA combining
+/// correlated spread diffusion $\exp(\frac{1}{2}\rho_{RC}\sigma_R\sqrt{T})$ and immediate
+/// default-contagion intensity jump $\lambda_R \mapsto \lambda_R(1 + \eta_{\text{jump}})$ at $\tau_C$.
+pub fn evaluate_brigo_capponi_pallavicini_cds_contagion_wwr_cva<T: Real>(
+    spec: &BrigoCapponiPallaviciniCdsContagionWwrSpec<T>,
+) -> BrigoCapponiPallaviciniCdsContagionWwrAnalytics<T> {
+    let lam_c = spec.counterparty_hazard_lambda_c;
+    let lam_r = spec.reference_hazard_lambda_r;
+    let sig_r = spec.reference_spread_vol_sigma_r;
+    let rho = spec.spread_correlation_rho_rc;
+    let eta = spec.contagion_hazard_jump_eta;
+    let lgd_c = spec.counterparty_lgd;
+    let r = spec.risk_free_rate_r;
+    let t = spec.maturity_years_t;
+
+    let lgd_r = T::from_f64(0.60);
+    let rate_pre = r + lam_r;
+    let a_pre = (T::one() - (-rate_pre * t).exp()) / rate_pre;
+
+    let lam_r_post = lam_r * (T::one() + eta);
+    let rate_post = r + lam_r_post;
+    let a_post = (T::one() - (-rate_post * t).exp()) / rate_post;
+
+    let sqrt_t = t.sqrt();
+    let inv_sqrt_2pi = T::from_f64(0.398_942_280_401_432_7);
+    let epe_0 = inv_sqrt_2pi * lgd_r * lam_r * sig_r * sqrt_t * a_pre;
+    let jump_exp = lgd_r * lam_r * eta * a_post;
+
+    let rate_joint = r + lam_c + lam_r;
+    let w_c = lam_c * (T::one() - (-rate_joint * t).exp()) / rate_joint;
+
+    let cva_indep = T::from_f64(100.0) * lgd_c * w_c * epe_0;
+    let diff_mult = (T::from_f64(0.5) * rho * sig_r * sqrt_t).exp();
+    let cva_total = T::from_f64(100.0) * lgd_c * w_c * (epe_0 * diff_mult + jump_exp);
+
+    BrigoCapponiPallaviciniCdsContagionWwrAnalytics {
+        independent_cds_cva_pct: cva_indep,
+        contagion_jump_exposure_pct: T::from_f64(100.0) * jump_exp,
+        total_contagion_wwr_cva_pct: cva_total,
+        wwr_contagion_amplification_ratio: cva_total / cva_indep,
+    }
+}
 /// Input specification for the Crépey (2015, *Mathematical Finance* 25(1)) &
 /// Bichuch, Capponi & Sturm (2018, *Mathematical Finance* 28(2)) Asymmetric
 /// Borrowing-Lending Rate & Recursive XVA BSDE engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CrepeyBichuchCapponiNonlinearXvaBsdeSpec<T: Real> {
     /// Clean OIS-discounted mark-to-market value $V_0$.
     pub clean_derivative_mtm_v0: T,
@@ -253,7 +2199,7 @@ pub struct CrepeyBichuchCapponiNonlinearXvaBsdeSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_crepey_bichuch_capponi_nonlinear_xva_bsde`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CrepeyBichuchCapponiNonlinearXvaBsdeAnalytics<T: Real> {
     /// First-order linear XVA approximation $\Theta^{(1)}$ (ignoring recursive XVA funding).
     pub linear_first_order_xva: T,
@@ -324,7 +2270,7 @@ pub fn evaluate_crepey_bichuch_capponi_nonlinear_xva_bsde<T: Real>(
 /// Input specification for the Andersen, Duffie & Song (2019, *Journal of
 /// Finance* 74(1), "Funding Value Adjustments") Debt-Overhang Shareholder
 /// Preference & Market-Value FVA engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AndersenDuffieSongShareholderFvaOverhangSpec<T: Real> {
     /// Net uncollateralized upfront funding requirement $\Phi_0 > 0$.
     pub uncollateralized_funding_need_phi: T,
@@ -345,7 +2291,7 @@ pub struct AndersenDuffieSongShareholderFvaOverhangSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_andersen_duffie_song_debt_overhang_fva`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AndersenDuffieSongShareholderFvaOverhangAnalytics<T: Real> {
     /// Shareholder indifference Funding Value Adjustment $\text{FVA}_{\text{ADS}}$.
     pub shareholder_indifference_fva: T,
@@ -403,7 +2349,7 @@ pub fn evaluate_andersen_duffie_song_debt_overhang_fva<T: Real>(
 /// *Mathematical Finance*, "Credit, Funding, Margin, and Capital Valuation
 /// Adjustments for Bilateral Portfolios") Cost-of-Capital KVA & Shareholder
 /// Hurdle-Rate Netting engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AlbaneseCaenazzoCrepeyBilateralKvaMvaSpec<T: Real> {
     /// SA-CCR Exposure at Default $\text{EAD}_0 > 0$.
     pub regulatory_capital_ead: T,
@@ -424,7 +2370,7 @@ pub struct AlbaneseCaenazzoCrepeyBilateralKvaMvaSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_albanese_caenazzo_crepey_bilateral_kva_mva`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AlbaneseCaenazzoCrepeyBilateralKvaMvaAnalytics<T: Real> {
     /// Total Pillar 1 required regulatory capital $K_{\text{req}}$.
     pub total_required_regulatory_capital: T,
@@ -472,7 +2418,7 @@ pub fn evaluate_albanese_caenazzo_crepey_bilateral_kva_mva<T: Real>(
 /// Studies* 1(1), "Does a Central Clearing Counterparty Reduce Counterparty Risk?")
 /// Multilateral CCP vs. Bilateral Cross-Asset Netting Efficiency & Expected
 /// Exposure Fragmentation engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DuffieZhuCentralClearingNettingEfficiencySpec<T: Real> {
     /// Number of clearing member dealers $N \ge 2$.
     pub clearing_member_count_n: T,
@@ -489,7 +2435,7 @@ pub struct DuffieZhuCentralClearingNettingEfficiencySpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_duffie_zhu_central_clearing_netting_efficiency`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DuffieZhuCentralClearingNettingEfficiencyAnalytics<T: Real> {
     /// Pure bilateral cross-asset expected positive exposure $\text{EPE}_{\text{bilat}}$.
     pub bilateral_cross_asset_epe: T,
@@ -558,7 +2504,7 @@ pub fn evaluate_duffie_zhu_central_clearing_netting_efficiency<T: Real>(
 /// 63(9), "Does OTC Derivatives Reform Incentivize Central Clearing?") Bilateral
 /// SIMM Initial Margin vs. CCP Default-Fund Cost Comparison & Clearing Incentive
 /// engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GhamamiGlassermanClearingIncentiveMvaSpec<T: Real> {
     /// Bilateral portfolio exposure volatility $\sigma_{\text{bilat}} > 0$ across uncleared netting sets.
     pub bilateral_netting_set_volatility_sigma_b: T,
@@ -577,7 +2523,7 @@ pub struct GhamamiGlassermanClearingIncentiveMvaSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_ghamami_glasserman_clearing_incentive_mva`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GhamamiGlassermanClearingIncentiveMvaAnalytics<T: Real> {
     /// Total all-in bilateral uncleared IM MVA + capital cost $C_{\text{bilat}}$.
     pub total_bilateral_uncleared_cost: T,
@@ -636,7 +2582,7 @@ pub fn evaluate_ghamami_glasserman_clearing_incentive_mva<T: Real>(
 /// Economics* 128(3), "Clearinghouse Margin Requirements") Optimal CCP Initial
 /// Margin vs. Default-Fund Skin-in-the-Game Welfare & Clearing Member Incentives
 /// engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CapponiChengClearinghouseMarginSpec<T: Real> {
     /// Clearing member portfolio exposure scale $\sigma_{\text{pos}} > 0$.
     pub member_position_volatility_sigma: T,
@@ -653,7 +2599,7 @@ pub struct CapponiChengClearinghouseMarginSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_capponi_cheng_clearinghouse_margin_skin_in_game`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CapponiChengClearinghouseMarginAnalytics<T: Real> {
     /// Capponi-Cheng optimal initial margin requirement $IM^*$ balancing funding cost and tail default loss.
     pub optimal_initial_margin_requirement: T,
@@ -712,7 +2658,7 @@ pub fn evaluate_capponi_cheng_clearinghouse_margin_skin_in_game<T: Real>(
 /// *Mathematical Finance* 29(4), 1063–1104, "Analysis of Nonlinear Valuation
 /// Equations Under Credit and Funding Effects") Replacement-Cost vs. Risk-Free
 /// Close-Out XVA Nonlinearity Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BrigoFrancischelloPallaviciniCloseoutXvaSpec<T: Real> {
     /// Clean risk-free mark-to-market derivative value $V_0 > 0$.
     pub risk_free_mark_to_market_v0: T,
@@ -731,7 +2677,7 @@ pub struct BrigoFrancischelloPallaviciniCloseoutXvaSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_brigo_francischello_pallavicini_closeout_xva`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BrigoFrancischelloPallaviciniCloseoutXvaAnalytics<T: Real> {
     /// Recursive ISDA 2002 replacement-cost close-out valuation $\hat{V}_{\text{rep}}$.
     pub replacement_closeout_valuation: T,
@@ -798,7 +2744,7 @@ pub fn evaluate_brigo_francischello_pallavicini_closeout_xva<T: Real>(
 /// Collateral") / Fujii & Takahashi (2011, *Journal of Fixed Income* 21(1),
 /// 68–79, "Choice of Collateral Currency") Multi-Currency CSA Cheapest-to-Deliver
 /// (CTD) Collateral Switch Option Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PiterbargLouMulticurrencyCsaCtdSpec<T: Real> {
     /// Collateralized derivative positive exposure $E_0 > 0$.
     pub collateralized_exposure_e0: T,
@@ -815,7 +2761,7 @@ pub struct PiterbargLouMulticurrencyCsaCtdSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_piterbarg_lou_multicurrency_csa_ctd_collateral`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PiterbargLouMulticurrencyCsaCtdAnalytics<T: Real> {
     /// Expected CTD collateral discount spread $\mathbb{E}[\max(s_1, s_2 - c_{\text{switch}})]$ (in bps).
     pub expected_ctd_collateral_spread_bps: T,
@@ -874,7 +2820,7 @@ pub fn evaluate_piterbarg_lou_multicurrency_csa_ctd_collateral<T: Real>(
 /// Input specification for the Glasserman & Yang (2018, *Operations Research*
 /// 66(4), 941–958, "Bounding Wrong-Way Risk in CVA Calculation") Relative-Entropy
 /// (Kullback–Leibler) Worst-Case Wrong-Way Risk CVA Bound Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlassermanYangEntropyBoundedWwrCvaSpec<T: Real> {
     /// Expected positive derivative exposure under baseline measure $\mu_E > 0$.
     pub baseline_expected_exposure_mu_e: T,
@@ -889,7 +2835,7 @@ pub struct GlassermanYangEntropyBoundedWwrCvaSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_glasserman_yang_entropy_bounded_wrong_way_cva`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlassermanYangEntropyBoundedWwrCvaAnalytics<T: Real> {
     /// Baseline independent-exposure Credit Valuation Adjustment $\text{CVA}_0 = \text{LGD}\,p_d\,\mu_E$.
     pub independent_baseline_cva: T,
@@ -944,7 +2890,7 @@ pub fn evaluate_glasserman_yang_entropy_bounded_wrong_way_cva<T: Real>(
 /// Input specification for the Bo & Capponi (2015, *Finance and Stochastics*
 /// 19(2), 341–381, "Bilateral Credit Valuation Adjustment for Large Credit
 /// Derivatives Portfolios") Interacting-Intensity Contagion Bilateral CVA Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoCapponiContagionBilateralCvaSpec<T: Real> {
     /// Credit derivatives portfolio notional exposure $N_{\text{port}} > 0$.
     pub portfolio_notional_exposure_n: T,
@@ -961,7 +2907,7 @@ pub struct BoCapponiContagionBilateralCvaSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_bo_capponi_portfolio_contagion_bilateral_cva`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoCapponiContagionBilateralCvaAnalytics<T: Real> {
     /// Contagion-amplified effective counterparty hazard rate $\lambda_C^{\text{eff}}$.
     pub contagion_effective_counterparty_hazard: T,
@@ -1000,11 +2946,11 @@ pub fn evaluate_bo_capponi_portfolio_contagion_bilateral_cva<T: Real>(
     let lam_c_eff = lam_c0 + alpha_c * lam_ref * (one + T::from_f64(0.5) * t);
     let lam_tot = lam_c_eff + lam_i0;
     let joint_def_prob = one - (-(lam_tot * t)).exp();
+    let def_prob_ref = one - (-(lam_ref * t)).exp();
 
     // Positive mark-to-market CDS protection value rises with reference hazard and contagion
-    let ee_pos =
-        notional * lgd * (one - (-(lam_ref * t)).exp()) * (one + T::from_f64(1.8) * alpha_c);
-    let ene_neg = notional * lgd * T::from_f64(0.35) * (one - (-(lam_ref * t)).exp());
+    let ee_pos = notional * lgd * def_prob_ref * (one + T::from_f64(1.8) * alpha_c);
+    let ene_neg = notional * lgd * T::from_f64(0.35) * def_prob_ref;
 
     let cva_cont = lgd * (lam_c_eff / lam_tot) * joint_def_prob * ee_pos;
     let dva_cont = lgd * (lam_i0 / lam_tot) * joint_def_prob * ene_neg;
@@ -1021,7 +2967,7 @@ pub fn evaluate_bo_capponi_portfolio_contagion_bilateral_cva<T: Real>(
 /// Input specification for the Cont & Minca (2016, *Mathematical Finance*
 /// 26(4), 835–868, "Credit Default Swaps and Systemic Risk") Interconnected
 /// Dealer CDS Network Clearing and Illiquidity Cascade XVA Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ContMincaCdsNetworkClearingXvaSpec<T: Real> {
     /// Gross bilateral CDS notional across the dealer network $G_{\text{cds}} > 0$.
     pub gross_network_cds_notional_g: T,
@@ -1038,7 +2984,7 @@ pub struct ContMincaCdsNetworkClearingXvaSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_cont_minca_cds_network_clearing_spiral_xva`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ContMincaCdsNetworkClearingXvaAnalytics<T: Real> {
     /// Post-compression net CDS variation margin / protection payable $D_0 = \delta_{\text{shock}} G_{\text{cds}}(1 - \nu_{\text{net}})$.
     pub net_post_compression_cds_payable: T,
@@ -1096,7 +3042,7 @@ pub fn evaluate_cont_minca_cds_network_clearing_spiral_xva<T: Real>(
 /// Input specification for the Crépey, Sabbagh & Song (2020, *SIAM Journal on
 /// Financial Mathematics* 11(1), 65–95, "When Capital is a Funding Source: The
 /// XVA Anticipated BSDEs") Capital-as-Funding-Source KVA–FVA Overlap Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CrepeySabbaghSongCapitalFundingXvaSpec<T: Real> {
     /// Expected uncollateralized variation margin funding requirement $M > 0$.
     pub uncollateralized_funding_need_m: T,
@@ -1113,7 +3059,7 @@ pub struct CrepeySabbaghSongCapitalFundingXvaSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_crepey_sabbagh_song_capital_funding_kva_fva_overlap`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CrepeySabbaghSongCapitalFundingXvaAnalytics<T: Real> {
     /// Naive unadjusted Funding Valuation Adjustment $\text{FVA}_{\text{naive}}$ (ignoring capital fungibility).
     pub naive_unadjusted_fva: T,
@@ -1149,9 +3095,11 @@ pub fn evaluate_crepey_sabbagh_song_capital_funding_kva_fva_overlap<T: Real>(
         .max_val(T::from_f64(1e-4));
     let h_hurdle = spec.shareholder_hurdle_rate_h.max_val(T::from_f64(0.01));
     let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
+    let r_lam_f = r + lam_f;
+    let r_h = r + h_hurdle;
 
-    let disc_f = (one - (-((r + lam_f) * t)).exp()) / (r + lam_f);
-    let disc_k = (one - (-((r + h_hurdle) * t)).exp()) / (r + h_hurdle);
+    let disc_f = (one - (-(r_lam_f * t)).exp()) / r_lam_f;
+    let disc_k = (one - (-(r_h * t)).exp()) / r_h;
 
     let fva_naive = lam_f * m_need * disc_f;
     let net_borrowing = (m_need - phi * ec).max_val(T::from_f64(0.1));
@@ -1168,63 +3116,411 @@ pub fn evaluate_crepey_sabbagh_song_capital_funding_kva_fva_overlap<T: Real>(
         total_crepey_sabbagh_song_fva_kva: tot_css,
     }
 }
+/// Specification for the Glasserman & Young (2015, *Journal of Banking &
+/// Finance* 50, 383–397) network contagion index and CVA spillover
+/// amplification model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlassermanYoungNetworkContagionXvaSpec<T: Real> {
+    /// Financial connectivity index $\beta_i \in (0, 1)$ (fraction of liabilities inside network, e.g., `0.62`).
+    pub financial_connectivity_beta: T,
+    /// Outside-asset-to-equity leverage ratio $\gamma_i = c_i / w_i > 0$ (e.g., `8.5`).
+    pub outside_leverage_gamma: T,
+    /// Counterparty-to-originator net worth ratio $w_j / w_i$ (e.g., `1.8`).
+    pub relative_net_worth_ratio: T,
+    /// Bankruptcy deadweight / fire-sale loss fraction $\delta_{\text{dw}}$ (e.g., `0.22`).
+    pub deadweight_bankruptcy_loss: T,
+    /// Standalone counterparty CVA $CVA_0$ in basis points (e.g., `34.0`).
+    pub standalone_cva_bps: T,
+    /// Heavy-tail shock exponent $\alpha_{\text{tail}} > 1$ (e.g., `2.4`).
+    pub shock_tail_exponent: T,
+}
 
-#[path = "csa_and_wwr/glasserman_young_network_contagion_xva_mod.rs"]
-mod glasserman_young_network_contagion_xva_mod;
-#[allow(unused_imports)]
-pub use glasserman_young_network_contagion_xva_mod::*;
+/// Analytics returned by [`evaluate_glasserman_young_network_contagion_cva_amplification`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlassermanYoungNetworkContagionXvaAnalytics<T: Real> {
+    /// Node contagion index $\mathcal{CI}_i = \beta_i \gamma_i (1 + \delta_{\text{dw}})$.
+    pub node_contagion_index: T,
+    /// Pairwise contagion vulnerability ratio $\mathcal{V}_{ij}$.
+    pub pairwise_vulnerability_ratio: T,
+    /// Network CVA amplification multiplier $M_{\text{GY}} > 1$.
+    pub network_cva_multiplier: T,
+    /// Contagion-amplified total CVA in basis points.
+    pub contagion_amplified_cva_bps: T,
+}
 
-#[path = "csa_and_wwr/acemoglu_ozdaglar_tahbaz_salehi_network_xva_mod.rs"]
-mod acemoglu_ozdaglar_tahbaz_salehi_network_xva_mod;
-#[allow(unused_imports)]
-pub use acemoglu_ozdaglar_tahbaz_salehi_network_xva_mod::*;
+/// Evaluates the Glasserman & Young (2015) network contagion index and
+/// computes the resulting CVA spillover amplification.
+#[inline]
+pub fn evaluate_glasserman_young_network_contagion_cva_amplification<T: Real>(
+    spec: &GlassermanYoungNetworkContagionXvaSpec<T>,
+) -> GlassermanYoungNetworkContagionXvaAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let beta_i = spec
+        .financial_connectivity_beta
+        .max_val(T::from_f64(0.02))
+        .min_val(T::from_f64(0.98));
+    let gamma_i = spec.outside_leverage_gamma.max_val(T::from_f64(0.5));
+    let w_ratio = spec.relative_net_worth_ratio.max_val(T::from_f64(0.1));
+    let delta_dw = spec.deadweight_bankruptcy_loss.max_val(T::from_f64(0.01));
+    let cva0 = spec.standalone_cva_bps.max_val(T::from_f64(0.5));
+    let alpha_tail = spec.shock_tail_exponent.max_val(T::from_f64(1.05));
 
-#[path = "csa_and_wwr/elliott_golub_jackson_cross_holdings_xva_mod.rs"]
-mod elliott_golub_jackson_cross_holdings_xva_mod;
-#[allow(unused_imports)]
-pub use elliott_golub_jackson_cross_holdings_xva_mod::*;
-#[allow(unused_imports)]
-pub use elliott_golub_jackson_cross_holdings_xva_mod::{
-    ElliottGolubJacksonCrossHoldingsXvaAnalytics, ElliottGolubJacksonCrossHoldingsXvaSpec,
-    evaluate_elliott_golub_jackson_cross_holdings_cascade_xva,
-};
+    let ci = beta_i * gamma_i * (one + delta_dw);
+    let vuln = (ci / (w_ratio + ci)) * (one + one / alpha_tail);
+    let mult = one + vuln * beta_i * (one + T::from_f64(0.5) * delta_dw);
+    let cva_total = mult * cva0;
 
-#[path = "csa_and_wwr/duffie_scheicher_vuillemey_collateral_demand_mod.rs"]
-mod duffie_scheicher_vuillemey_collateral_demand_mod;
-#[allow(unused_imports)]
-pub use duffie_scheicher_vuillemey_collateral_demand_mod::*;
-#[allow(unused_imports)]
-pub use duffie_scheicher_vuillemey_collateral_demand_mod::{
-    DuffieScheicherVuillemeyCollateralDemandAnalytics,
-    DuffieScheicherVuillemeyCollateralDemandSpec,
-    evaluate_duffie_scheicher_vuillemey_ccp_collateral_demand,
-};
+    GlassermanYoungNetworkContagionXvaAnalytics {
+        node_contagion_index: ci,
+        pairwise_vulnerability_ratio: vuln,
+        network_cva_multiplier: mult,
+        contagion_amplified_cva_bps: cva_total,
+    }
+}
+/// Specification for the Acemoglu, Ozdaglar & Tahbaz-Salehi (2015, *American
+/// Economic Review* 105(2), 564–608) financial network phase-transition
+/// model ("robust-yet-fragile" contagion regime switch) and systemic XVA.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AcemogluOzdaglarTahbazSalehiNetworkXvaSpec<T: Real> {
+    /// Aggregate negative liquidity/asset shock $\varepsilon$ (e.g., `28.0`).
+    pub aggregate_shock_magnitude: T,
+    /// Network aggregate liquid buffer threshold $\varepsilon^* = \sum_i c_i$ (e.g., `24.0`).
+    pub phase_transition_buffer_threshold: T,
+    /// Interbank network density / completeness parameter $\delta_{\text{net}} \in (0, 1)$ (e.g., `0.78`).
+    pub network_completeness_density: T,
+    /// Senior liquidation fire-sale cost parameter $\zeta_{\text{liq}}$ (e.g., `0.35`).
+    pub liquidation_cost_severity: T,
+    /// Baseline bilateral CVA $CVA_0$ in basis points (e.g., `36.0`).
+    pub baseline_cva_bps: T,
+}
 
-#[path = "csa_and_wwr/garleanu_pedersen_margin_capm_basis_mod.rs"]
-mod garleanu_pedersen_margin_capm_basis_mod;
-#[allow(unused_imports)]
-pub use garleanu_pedersen_margin_capm_basis_mod::*;
-#[allow(unused_imports)]
-pub use garleanu_pedersen_margin_capm_basis_mod::{
-    GarleanuPedersenMarginCapmBasisAnalytics, GarleanuPedersenMarginCapmBasisSpec,
-    evaluate_garleanu_pedersen_margin_capm_csa_basis,
-};
+/// Analytics returned by [`evaluate_acemoglu_ozdaglar_tahbaz_salehi_network_phase_transition_xva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AcemogluOzdaglarTahbazSalehiNetworkXvaAnalytics<T: Real> {
+    /// Smooth phase-transition regime indicator $\mathcal{P}(\varepsilon > \varepsilon^*) \in (0, 1)$.
+    pub fragile_regime_probability: T,
+    /// Risk-sharing attenuation below threshold vs. contagion amplification above threshold.
+    pub network_amplification_factor: T,
+    /// Phase-transition systemic XVA in basis points.
+    pub systemic_phase_transition_xva_bps: T,
+}
 
-#[path = "csa_and_wwr/brunnermeier_oehmke_maturity_rat_race_mod.rs"]
-mod brunnermeier_oehmke_maturity_rat_race_mod;
-#[allow(unused_imports)]
-pub use brunnermeier_oehmke_maturity_rat_race_mod::*;
-#[allow(unused_imports)]
-pub use brunnermeier_oehmke_maturity_rat_race_mod::{
-    BrunnermeierOehmkeMaturityRatRaceXvaAnalytics, BrunnermeierOehmkeMaturityRatRaceXvaSpec,
-    evaluate_brunnermeier_oehmke_maturity_rat_race_rollover_xva,
-};
+/// Evaluates the Acemoglu, Ozdaglar & Tahbaz-Salehi (2015) financial
+/// network phase-transition XVA model where high network density absorbs
+/// small shocks ($\varepsilon < \varepsilon^*$) but amplifies large shocks
+/// ($\varepsilon > \varepsilon^*$).
+#[inline]
+pub fn evaluate_acemoglu_ozdaglar_tahbaz_salehi_network_phase_transition_xva<T: Real>(
+    spec: &AcemogluOzdaglarTahbazSalehiNetworkXvaSpec<T>,
+) -> AcemogluOzdaglarTahbazSalehiNetworkXvaAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let eps = spec.aggregate_shock_magnitude.max_val(T::from_f64(0.5));
+    let eps_star = spec
+        .phase_transition_buffer_threshold
+        .max_val(T::from_f64(1.0));
+    let density = spec
+        .network_completeness_density
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.98));
+    let zeta = spec.liquidation_cost_severity.max_val(T::from_f64(0.02));
+    let cva0 = spec.baseline_cva_bps.max_val(T::from_f64(1.0));
 
+    let excess_gap = (eps - eps_star) / eps_star;
+    let p_fragile = one / (one + (T::from_f64(-6.0) * excess_gap).exp());
+    let absorption_relief = T::from_f64(0.35) * density * (one - p_fragile);
+    let cascade_surge = (one + T::from_f64(1.8) * density * zeta)
+        * p_fragile
+        * (one + excess_gap.max_val(T::from_f64(0.0)));
+    let amp_factor = (one - absorption_relief + cascade_surge).max_val(T::from_f64(0.2));
+    let xva_bps = cva0 * amp_factor;
+
+    AcemogluOzdaglarTahbazSalehiNetworkXvaAnalytics {
+        fragile_regime_probability: p_fragile,
+        network_amplification_factor: amp_factor,
+        systemic_phase_transition_xva_bps: xva_bps,
+    }
+}
+/// Specification for the Elliott, Golub & Jackson (2014, *American Economic
+/// Review* 104(10), 3115–3153) financial network cross-holdings model
+/// $A = \hat{C}(I - C)^{-1}$ separating **integration** (depth of cross-holdings
+/// $c$) from **diversification** (breadth across counterparties $d$) in
+/// bankruptcy cascade XVA amplification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElliottGolubJacksonCrossHoldingsXvaSpec<T: Real> {
+    /// Integration depth (fraction of each firm's value cross-held by others, $c \in (0, 1)$, e.g., `0.58`).
+    pub integration_depth_c: T,
+    /// Diversification breadth (normalized degree across counterparties, $d$, e.g., `4.5`).
+    pub diversification_breadth_d: T,
+    /// Bankruptcy deadweight failure cost fraction $\beta_{\text{fail}}$ (e.g., `0.28`).
+    pub failure_cost_fraction: T,
+    /// Primitive asset shock relative to failure threshold $\eta_{\text{shock}}$ (e.g., `1.15`).
+    pub asset_shock_to_threshold_ratio: T,
+    /// Baseline standalone CVA in basis points (e.g., `38.0`).
+    pub standalone_cva_bps: T,
+}
+
+/// Analytics returned by [`evaluate_elliott_golub_jackson_cross_holdings_cascade_xva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElliottGolubJacksonCrossHoldingsXvaAnalytics<T: Real> {
+    /// Ultimate value matrix Neumann multiplier $(1 - c) / (1 - c \cdot f(d))$.
+    pub cross_holding_neumann_multiplier: T,
+    /// Smooth cascade contagion probability across connected counterparties.
+    pub cascade_contagion_probability: T,
+    /// Expected deadweight failure cascade surcharge in basis points.
+    pub failure_cascade_surcharge_bps: T,
+    /// Total cross-holding-adjusted systemic XVA in basis points.
+    pub total_cross_holdings_xva_bps: T,
+}
+
+/// Evaluates the Elliott–Golub–Jackson (2014) cross-holdings integration vs.
+/// diversification cascade XVA valuation adjustment.
+#[inline]
+pub fn evaluate_elliott_golub_jackson_cross_holdings_cascade_xva<T: Real>(
+    spec: &ElliottGolubJacksonCrossHoldingsXvaSpec<T>,
+) -> ElliottGolubJacksonCrossHoldingsXvaAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let c = spec
+        .integration_depth_c
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.92));
+    let d = spec.diversification_breadth_d.max_val(T::from_f64(1.0));
+    let beta = spec.failure_cost_fraction.max_val(T::from_f64(0.02));
+    let shock = spec
+        .asset_shock_to_threshold_ratio
+        .max_val(T::from_f64(0.10));
+    let base_cva = spec.standalone_cva_bps.max_val(T::from_f64(1.0));
+
+    // Neumann cross-holding amplification attenuated by diversification breadth d
+    let eff_c = c * (d / (one + d));
+    let neumann = one / (one - T::from_f64(0.75) * eff_c);
+    // Non-monotone diversification effect: moderate d spreads contagion when shock is high
+    let z = T::from_f64(2.5) * (shock * eff_c - T::from_f64(0.45) * (one + T::from_f64(0.1) * d));
+    let cascade_prob = one / (one + (-z).exp());
+    let surcharge_bps = base_cva * beta * neumann * cascade_prob * (one + T::from_f64(0.08) * d);
+    let total_bps = base_cva + surcharge_bps;
+
+    ElliottGolubJacksonCrossHoldingsXvaAnalytics {
+        cross_holding_neumann_multiplier: neumann,
+        cascade_contagion_probability: cascade_prob,
+        failure_cascade_surcharge_bps: surcharge_bps,
+        total_cross_holdings_xva_bps: total_bps,
+    }
+}
+/// Specification for the Duffie, Scheicher & Vuillemey (2015, *Journal of
+/// Financial Economics* 116(2), 237–256) OTC derivatives network collateral
+/// demand model comparing bilateral CSA initial/variation margin against
+/// central clearing (CCP) multilateral netting and cross-asset fragmentation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DuffieScheicherVuillemeyCollateralDemandSpec<T: Real> {
+    /// Gross bilateral exposure volatility across dealer pairs $V_{\text{gross}}$ (e.g., `145.0`).
+    pub gross_bilateral_exposure_vol: T,
+    /// Number of clearing dealers $N_D$ in the core network (e.g., `14.0`).
+    pub dealer_network_count: T,
+    /// Fraction of standardizable derivatives cleared at CCP $\alpha_{\text{CCP}} \in (0, 1)$ (e.g., `0.68`).
+    pub central_clearing_share: T,
+    /// Cross-asset bilateral netting correlation $\rho_{\text{cross}}$ lost upon single-asset clearing (e.g., `0.35`).
+    pub cross_asset_netting_correlation: T,
+    /// Collateral funding spread $s_{\text{MVA}}$ in basis points (e.g., `42.0`).
+    pub collateral_funding_spread_bps: T,
+}
+
+/// Analytics returned by [`evaluate_duffie_scheicher_vuillemey_ccp_collateral_demand`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DuffieScheicherVuillemeyCollateralDemandAnalytics<T: Real> {
+    /// Uncleared bilateral initial margin demand across dealers.
+    pub bilateral_initial_margin_demand: T,
+    /// Centrally cleared multilateral initial margin demand.
+    pub ccp_initial_margin_demand: T,
+    /// Net system-wide initial margin change (% of baseline bilateral demand).
+    pub net_collateral_saving_ratio: T,
+    /// Implied Margin Valuation Adjustment (MVA) in basis points.
+    pub clearing_adjusted_mva_bps: T,
+}
+
+/// Evaluates the Duffie, Scheicher & Vuillemey (2015) central clearing and
+/// system-wide collateral / MVA demand model.
+#[inline]
+pub fn evaluate_duffie_scheicher_vuillemey_ccp_collateral_demand<T: Real>(
+    spec: &DuffieScheicherVuillemeyCollateralDemandSpec<T>,
+) -> DuffieScheicherVuillemeyCollateralDemandAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let v_gross = spec.gross_bilateral_exposure_vol.max_val(T::from_f64(1.0));
+    let n_d = spec.dealer_network_count.max_val(T::from_f64(2.0));
+    let alpha = spec
+        .central_clearing_share
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.98));
+    let rho_cross = spec
+        .cross_asset_netting_correlation
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.95));
+    let s_mva = spec.collateral_funding_spread_bps.max_val(T::from_f64(1.0));
+
+    // Bilateral cross-asset netted margin across (N_D - 1) counterparties
+    let sqrt_nd_m1 = (n_d - one).sqrt();
+    let c_rho = T::from_f64(0.45) * rho_cross;
+    let cross_netting_factor = (one - c_rho * (one - alpha)).sqrt();
+    let bilat_im = v_gross * (one - alpha) * sqrt_nd_m1 * cross_netting_factor;
+
+    // Multilateral CCP netting compresses sqrt(N_D - 1) into 1 central node + un-netted cross-asset fragmentation
+    let frag_penalty = one + T::from_f64(0.32) * rho_cross * alpha * (one - alpha);
+    let ccp_im = v_gross * alpha * frag_penalty * T::from_f64(1.35);
+
+    let baseline_unv_im = v_gross * sqrt_nd_m1 * (one - c_rho).sqrt();
+    let total_im = bilat_im + ccp_im;
+    let saving_ratio = (baseline_unv_im - total_im) / baseline_unv_im.max_val(T::from_f64(1e-6));
+    let mva_bps = (total_im / (v_gross + one)) * s_mva * T::from_f64(0.42);
+
+    DuffieScheicherVuillemeyCollateralDemandAnalytics {
+        bilateral_initial_margin_demand: bilat_im,
+        ccp_initial_margin_demand: ccp_im,
+        net_collateral_saving_ratio: saving_ratio,
+        clearing_adjusted_mva_bps: mva_bps,
+    }
+}
+/// Specification for the Gârleanu & Pedersen (2011, *Review of Financial
+/// Studies* 24(6), 1980–2022) Margin-CAPM and Law-of-One-Price basis model
+/// $\text{Basis}_{i,t} = (m_{i,\text{cash}} - m_{i,\text{deriv}})\,\psi_t$
+/// linking uncollateralized / high-haircut cash bonds and low-margin CSA
+/// derivatives through the intermediary shadow cost of funding capital $\psi_t$.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GarleanuPedersenMarginCapmBasisSpec<T: Real> {
+    /// Cash asset funding haircut / margin requirement $m_{\text{cash}} \in (0, 1)$ (e.g., `0.28`).
+    pub cash_asset_haircut: T,
+    /// CSA derivative initial margin requirement $m_{\text{CSA}} \in (0, 1)$ (e.g., `0.04`).
+    pub csa_derivative_margin: T,
+    /// Intermediary shadow cost of funding capital $\psi_t$ in bps (e.g., `185.0`).
+    pub shadow_funding_cost_bps: T,
+    /// Fundamental CAPM consumption beta $\beta_i^c$ (e.g., `0.75`).
+    pub consumption_capm_beta: T,
+    /// Aggregate market risk premium in basis points (e.g., `520.0`).
+    pub market_risk_premium_bps: T,
+}
+
+/// Analytics returned by [`evaluate_garleanu_pedersen_margin_capm_csa_basis`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GarleanuPedersenMarginCapmBasisAnalytics<T: Real> {
+    /// Law-of-One-Price cash-minus-derivative basis spread $(m_{\text{cash}} - m_{\text{CSA}})\psi_t$ in bps.
+    pub margin_basis_spread_bps: T,
+    /// Total Margin-CAPM required excess return on the cash asset in bps.
+    pub cash_asset_required_return_bps: T,
+    /// Total Margin-CAPM required excess return on the CSA derivative in bps.
+    pub csa_derivative_required_return_bps: T,
+    /// Share of cash-asset excess return driven by margin funding tightness.
+    pub funding_tightness_return_share: T,
+}
+
+/// Evaluates the Gârleanu & Pedersen (2011) Margin-CAPM required return and
+/// CSA-vs-cash Law-of-One-Price basis spread.
+#[inline]
+pub fn evaluate_garleanu_pedersen_margin_capm_csa_basis<T: Real>(
+    spec: &GarleanuPedersenMarginCapmBasisSpec<T>,
+) -> GarleanuPedersenMarginCapmBasisAnalytics<T> {
+    let m_cash = spec
+        .cash_asset_haircut
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.99));
+    let m_csa = spec
+        .csa_derivative_margin
+        .max_val(T::from_f64(0.005))
+        .min_val(T::from_f64(0.95));
+    let psi_bps = spec.shadow_funding_cost_bps.max_val(T::from_f64(1.0));
+    let beta_c = spec.consumption_capm_beta.max_val(T::from_f64(0.05));
+    let mkt_rp_bps = spec.market_risk_premium_bps.max_val(T::from_f64(10.0));
+
+    let capm_comp_bps = beta_c * mkt_rp_bps;
+    let margin_unit_bps = psi_bps * (T::from_f64(1.0) + T::from_f64(0.15) * beta_c);
+    let cash_margin_prem_bps = m_cash * margin_unit_bps;
+    let csa_margin_prem_bps = m_csa * margin_unit_bps;
+
+    let basis_bps = cash_margin_prem_bps - csa_margin_prem_bps;
+    let cash_ret_bps = capm_comp_bps + cash_margin_prem_bps;
+    let csa_ret_bps = capm_comp_bps + csa_margin_prem_bps;
+    let funding_share = cash_margin_prem_bps / cash_ret_bps.max_val(T::from_f64(1e-6));
+
+    GarleanuPedersenMarginCapmBasisAnalytics {
+        margin_basis_spread_bps: basis_bps,
+        cash_asset_required_return_bps: cash_ret_bps,
+        csa_derivative_required_return_bps: csa_ret_bps,
+        funding_tightness_return_share: funding_share,
+    }
+}
+/// Specification for the Brunnermeier & Oehmke (2013, *Journal of Finance*
+/// 68(2), 483–521) "Maturity Rat Race" model of creditor maturity shortening,
+/// rollover dilution externality, and short-term funding liquidity XVA.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrunnermeierOehmkeMaturityRatRaceXvaSpec<T: Real> {
+    /// Interim fundamental asset information volatility $\sigma_{\text{info}}$ (e.g., `0.26`).
+    pub interim_signal_volatility: T,
+    /// Premature asset fire-sale liquidation discount $\Delta_{\text{liq}} \in (0, 1)$ (e.g., `0.32`).
+    pub fire_sale_liquidation_discount: T,
+    /// Short-term debt rollover share $\alpha_{\text{ST}} \in (0, 1)$ (e.g., `0.64`).
+    pub short_term_debt_fraction: T,
+    /// Baseline long-term credit spread in basis points (e.g., `125.0`).
+    pub baseline_long_term_spread_bps: T,
+    /// Creditor rollover coordination fragility $\eta_{\text{coord}}$ (e.g., `0.48`).
+    pub rollover_fragility_intensity: T,
+}
+
+/// Analytics returned by [`evaluate_brunnermeier_oehmke_maturity_rat_race_rollover_xva`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrunnermeierOehmkeMaturityRatRaceXvaAnalytics<T: Real> {
+    /// Dilution externality imposed on unmatured long-term creditors in bps.
+    pub long_term_dilution_externality_bps: T,
+    /// Equilibrium short-term rollover FVA/LVA spread in bps.
+    pub rollover_rat_race_fva_bps: T,
+    /// Total maturity-shortened counterparty credit & funding spread in bps.
+    pub total_rat_race_xva_spread_bps: T,
+    /// Equilibrium incentive to shorten debt maturity (rat-race wedge $> 0$).
+    pub maturity_shortening_incentive_bps: T,
+}
+
+/// Evaluates the Brunnermeier & Oehmke (2013) maturity rat race rollover
+/// dilution externality and funding XVA spread.
+#[inline]
+pub fn evaluate_brunnermeier_oehmke_maturity_rat_race_rollover_xva<T: Real>(
+    spec: &BrunnermeierOehmkeMaturityRatRaceXvaSpec<T>,
+) -> BrunnermeierOehmkeMaturityRatRaceXvaAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let sig_i = spec.interim_signal_volatility.max_val(T::from_f64(0.02));
+    let fire_disc = spec
+        .fire_sale_liquidation_discount
+        .max_val(T::from_f64(0.02))
+        .min_val(T::from_f64(0.95));
+    let alpha_st = spec
+        .short_term_debt_fraction
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.98));
+    let s_base = spec.baseline_long_term_spread_bps.max_val(T::from_f64(5.0));
+    let eta = spec.rollover_fragility_intensity.max_val(T::from_f64(0.02));
+
+    // Short-term creditors reprice or withdraw on negative interim news sig_i,
+    // shifting liquidation loss onto remaining long-term creditors
+    let dilution_bps = s_base * sig_i * alpha_st * (one + fire_disc) * T::from_f64(1.45);
+    // Inefficient early liquidation loss from rollover failure
+    let rollover_fva_bps =
+        s_base * fire_disc * alpha_st * alpha_st * (one + eta * sig_i) * T::from_f64(1.20);
+    let total_xva_bps = s_base + dilution_bps + rollover_fva_bps;
+
+    // Individual creditor's gain from shortening maturity = priority capture minus shared run cost
+    let shorten_incentive_bps = s_base
+        * sig_i
+        * (one - T::from_f64(0.35) * alpha_st)
+        * (one + T::from_f64(0.5) * eta)
+        * T::from_f64(0.85);
+
+    BrunnermeierOehmkeMaturityRatRaceXvaAnalytics {
+        long_term_dilution_externality_bps: dilution_bps,
+        rollover_rat_race_fva_bps: rollover_fva_bps,
+        total_rat_race_xva_spread_bps: total_xva_bps,
+        maturity_shortening_incentive_bps: shorten_incentive_bps,
+    }
+}
 /// Configuration for Johannes & Sundaresan (2007) costly collateralization swap yield & CSA basis.
 ///
 /// Reference: Johannes, M., & Sundaresan, S. (2007), "The Impact of Collateralization on Swap Rates",
 /// *Journal of Finance* 62(1), 383–410.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JohannesSundaresanCostlyCollateralSwapBasisConfig<T: Real> {
     /// Risk-free Treasury zero rate `r_t`.
     pub treasury_risk_free_rate: T,
@@ -1239,7 +3535,7 @@ pub struct JohannesSundaresanCostlyCollateralSwapBasisConfig<T: Real> {
 }
 
 /// Tenor point for [`JohannesSundaresanCostlyCollateralSwapBasisReport`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JohannesSundaresanCollateralTenorPoint<T: Real> {
     /// Swap maturity `T` in years.
     pub maturity_years: T,
@@ -1250,7 +3546,7 @@ pub struct JohannesSundaresanCollateralTenorPoint<T: Real> {
 }
 
 /// Output report for [`evaluate_johannes_sundaresan_costly_collateral_swap_basis`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JohannesSundaresanCostlyCollateralSwapBasisReport<T: Real> {
     /// 10Y collateralized par swap rate.
     pub ten_year_collateralized_swap_rate: T,
@@ -1275,10 +3571,11 @@ pub fn evaluate_johannes_sundaresan_costly_collateral_swap_basis<T: Real>(
     let rho_cs = cfg.collateral_swap_correlation;
 
     let maturities = [2.0, 5.0, 10.0, 30.0];
+    let half_rho_sig_dc = T::from_f64(0.5) * rho_cs * sigma_s * delta_c;
     let tenor_profile = core::array::from_fn(|i| {
         let m = T::from_f64(maturities[i]);
         // Stochastic collateral convexity term: 0.5 * rho_cs * sigma_s * delta_c * m
-        let conv = T::from_f64(0.5) * rho_cs * sigma_s * delta_c * m;
+        let conv = half_rho_sig_dc * m;
         let collateralized_swap_rate = r + delta_c + conv;
         let costly_collateral_swap_spread_bps = T::from_f64(10000.0) * (delta_c + conv);
         JohannesSundaresanCollateralTenorPoint {
@@ -1291,7 +3588,7 @@ pub fn evaluate_johannes_sundaresan_costly_collateral_swap_basis<T: Real>(
     let ten_year_collateralized_swap_rate = tenor_profile[2].collateralized_swap_rate;
     let ten_year_collateral_swap_spread_bps = tenor_profile[2].costly_collateral_swap_spread_bps;
     let collateral_convexity_adjustment_bps =
-        T::from_f64(10000.0) * T::from_f64(0.5) * rho_cs * sigma_s * delta_c * T::from_f64(10.0);
+        T::from_f64(10000.0) * half_rho_sig_dc * T::from_f64(10.0);
     let csa_vs_uncollateralized_basis_bps =
         ten_year_collateral_swap_spread_bps - T::from_f64(10000.0) * def_spread;
 
@@ -1308,7 +3605,7 @@ pub fn evaluate_johannes_sundaresan_costly_collateral_swap_basis<T: Real>(
 ///
 /// Reference: Biais, B., Heider, F., & Hoerova, M. (2016), "Risk-Sharing or Risk-Taking? Counterparty
 /// Risk, Incentives and Margins", *Journal of Finance* 71(4), 1669–1708.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BiaisHeiderHoerovaMarginIncentiveXvaConfig<T: Real> {
     /// Private benefit `B_shirk > 0` of counterparty risk-management shirking / asset substitution.
     pub moral_hazard_private_benefit: T,
@@ -1323,7 +3620,7 @@ pub struct BiaisHeiderHoerovaMarginIncentiveXvaConfig<T: Real> {
 }
 
 /// Margin regime point for [`BiaisHeiderHoerovaMarginIncentiveXvaReport`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BiaisHeiderHoerovaMarginRegimePoint<T: Real> {
     /// Bad-news signal severity multiplier `s_k`.
     pub signal_severity: T,
@@ -1334,7 +3631,7 @@ pub struct BiaisHeiderHoerovaMarginRegimePoint<T: Real> {
 }
 
 /// Output report for [`evaluate_biais_heider_hoerova_margin_incentive_xva`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BiaisHeiderHoerovaMarginIncentiveXvaReport<T: Real> {
     /// Minimum incentive-compatible margin threshold `M_{\text{IC}}^* = B_{\text{shirk}} / \Delta p` to prevent risk-taking.
     pub incentive_compatible_margin_threshold: T,
@@ -1360,11 +3657,12 @@ pub fn evaluate_biais_heider_hoerova_margin_incentive_xva<T: Real>(
 
     // Incentive compatibility constraint: counterparty exerts risk-prevention effort iff
     // margin at stake upon default satisfies M >= B_shirk / dp (adjusted smoothly by pledgeable slack).
+    let dp_l_def = dp * l_def;
     let pledge_adj = T::from_f64(1.0) + T::from_f64(0.15) * (l_def / a0);
     let incentive_compatible_margin_threshold = (b_shirk / dp) * pledge_adj;
     let incentive_compatible_mva_cost = c_m * incentive_compatible_margin_threshold;
-    let unmargined_moral_hazard_cva_loss = dp * l_def + T::from_f64(0.2) * b_shirk;
-    let margin_risk_prevention_net_surplus = dp * l_def - incentive_compatible_mva_cost;
+    let unmargined_moral_hazard_cva_loss = dp_l_def + T::from_f64(0.2) * b_shirk;
+    let margin_risk_prevention_net_surplus = dp_l_def - incentive_compatible_mva_cost;
 
     let severities = [0.5, 1.0, 1.5, 2.0];
     let regime_profile = core::array::from_fn(|i| {
@@ -1459,12 +3757,11 @@ pub fn evaluate_arora_gandhi_longstaff_dealer_counterparty_cds_xva<T: Real>(
     let csa_savings = uncoll_disc - coll_disc;
 
     let thetas = [0.0_f64, 0.50, 0.85, 0.98];
-    let mut regimes = [T::zero(); 4];
-    for (idx, &th) in thetas.iter().enumerate() {
-        let th_t = T::from_f64(th);
+    let regimes: [T; 4] = std::array::from_fn(|idx| {
+        let th_t = T::from_f64(thetas[idx]);
         let frac = (T::one() - th_t) + th_t * mpor_leakage;
-        regimes[idx] = s_ref - uncoll_disc * frac;
-    }
+        s_ref - uncoll_disc * frac
+    });
 
     AroraGandhiLongstaffDealerCdsXvaReport {
         uncollateralized_cva_discount_bps: uncoll_disc,
@@ -1543,28 +3840,25 @@ pub fn evaluate_brigo_chourdakis_cds_spread_vol_wwr_cva<T: Real>(
 
     // Baseline positive replacement value from term-structure roll and small drift
     let base_epe = T::from_f64(0.085) * lam_r * horizon;
-    let cva_ind_zero_vol = lgd_c * pd_c * surv_r_mid * base_epe * T::from_f64(10000.0);
+    let cva_scale = lgd_c * pd_c * surv_r_mid * T::from_f64(10000.0);
+    let wwr_lin = T::from_f64(1.85) + T::from_f64(2.20) * nu_r;
+    let cva_ind_zero_vol = cva_scale * base_epe;
 
     // CIR++ spread volatility increases payer CDS option EPE via Jensen/Feller convexity
     let vol_epe = base_epe * (T::one() + T::from_f64(2.6) * nu_r + T::from_f64(1.4) * nu_r * nu_r);
-    let cva_ind_vol = lgd_c * pd_c * surv_r_mid * vol_epe * T::from_f64(10000.0);
+    let cva_ind_vol = cva_scale * vol_epe;
 
     // Copula conditioning on tau_C = t < tau_R shifts conditional reference intensity upward
-    let wwr_mult = T::one()
-        + rho * (T::from_f64(1.85) + T::from_f64(2.20) * nu_r)
-        + T::from_f64(1.15) * rho * rho;
+    let wwr_mult = T::one() + rho * wwr_lin + T::from_f64(1.15) * rho * rho;
     let cva_wwr = cva_ind_vol * wwr_mult;
     let cond_widening_bps = lam_r * T::from_f64(6000.0) * rho * (T::from_f64(0.5) + nu_r);
 
     let rhos = [0.0_f64, 0.25, 0.50, 0.75];
-    let mut prof = [T::zero(); 4];
-    for (idx, &r_val) in rhos.iter().enumerate() {
-        let rt = T::from_f64(r_val);
-        let mult_k = T::one()
-            + rt * (T::from_f64(1.85) + T::from_f64(2.20) * nu_r)
-            + T::from_f64(1.15) * rt * rt;
-        prof[idx] = cva_ind_vol * mult_k;
-    }
+    let prof: [T; 4] = std::array::from_fn(|idx| {
+        let rt = T::from_f64(rhos[idx]);
+        let mult_k = T::one() + rt * wwr_lin + T::from_f64(1.15) * rt * rt;
+        cva_ind_vol * mult_k
+    });
 
     BrigoChourdakisCdsVolWwrCvaReport {
         independent_zero_vol_cva_bps: cva_ind_zero_vol,
@@ -1629,15 +3923,18 @@ pub fn evaluate_pallavicini_perini_brigo_nonlinear_funding_collateral_xva<T: Rea
 
     let tau_eff = T::from_f64(4.2);
     let epe_frac = T::from_f64(0.18);
+    let base_scale = T::from_f64(1e4) * epe_frac * tau_eff;
+    let fca_uncoll = base_scale * s_f_plus;
+    let cva_uncoll = base_scale * s_c;
 
     let compute_for_alpha = |a_col: T| -> (T, T, T, T) {
-        let lva = T::from_f64(1e4) * a_col * c_spread * epe_frac * tau_eff;
+        let lva = base_scale * a_col * c_spread;
         let funding_exposure_mult = T::one() - a_col * theta_rehyp;
-        let fca = T::from_f64(1e4) * funding_exposure_mult * s_f_plus * epe_frac * tau_eff;
+        let fca_a = fca_uncoll * funding_exposure_mult;
         let closeout_residual = T::one() - T::from_f64(0.85) * a_col;
-        let cva = T::from_f64(1e4) * closeout_residual * s_c * epe_frac * tau_eff;
-        let total = lva + fca + cva;
-        (lva, fca, cva, total)
+        let cva_a = cva_uncoll * closeout_residual;
+        let total = lva + fca_a + cva_a;
+        (lva, fca_a, cva_a, total)
     };
 
     let (
@@ -1647,17 +3944,16 @@ pub fn evaluate_pallavicini_perini_brigo_nonlinear_funding_collateral_xva<T: Rea
         total_nonlinear_xva_bps,
     ) = compute_for_alpha(alpha);
 
-    let (_, fca_uncoll, cva_uncoll, _) = compute_for_alpha(T::zero());
+    let uncoll_xva = fca_uncoll + cva_uncoll;
     let funding_mitigation_efficiency = T::one()
         - (uncollateralized_funding_cost_bps + residual_closeout_cva_bps)
-            / (fca_uncoll + cva_uncoll).max_val(T::from_f64(1e-4));
+            / uncoll_xva.max_val(T::from_f64(1e-4));
 
     let sweep = [0.0, 0.35, 0.70, 1.0];
-    let mut collateralization_sweep_xva_bps = [T::zero(); 4];
-    for (idx, &a_val) in sweep.iter().enumerate() {
-        let (_, _, _, tot) = compute_for_alpha(T::from_f64(a_val));
-        collateralization_sweep_xva_bps[idx] = tot;
-    }
+    let collateralization_sweep_xva_bps: [T; 4] = std::array::from_fn(|idx| {
+        let (_, _, _, tot) = compute_for_alpha(T::from_f64(sweep[idx]));
+        tot
+    });
 
     PallaviciniPeriniBrigoFundingReport {
         collateral_servicing_lva_bps,
@@ -1722,11 +4018,13 @@ pub fn evaluate_fujii_takahashi_asymmetric_collateral_cva<T: Real>(
     let epe = T::from_f64(0.19);
     let ene = T::from_f64(0.15);
     let tau = T::from_f64(4.5);
+    let dva = T::from_f64(1e4) * (T::one() - d_minus) * lam_i * lgd * ene * tau;
+    let cva_unit = T::from_f64(1e4) * lam_c * lgd * epe * tau;
+    let csa_unit = T::from_f64(1e4) * b_coll * tau;
 
     let eval_for_d_plus = |dp: T| -> (T, T, T, T) {
-        let cva = T::from_f64(1e4) * (T::one() - dp) * lam_c * lgd * epe * tau;
-        let dva = T::from_f64(1e4) * (T::one() - d_minus) * lam_i * lgd * ene * tau;
-        let csa_adj = T::from_f64(1e4) * b_coll * (dp * epe - d_minus * ene) * tau;
+        let cva = (T::one() - dp) * cva_unit;
+        let csa_adj = csa_unit * (dp * epe - d_minus * ene);
         let total = cva - T::from_f64(0.65) * dva + csa_adj;
         (cva, dva, csa_adj, total)
     };
@@ -1739,11 +4037,10 @@ pub fn evaluate_fujii_takahashi_asymmetric_collateral_cva<T: Real>(
     ) = eval_for_d_plus(d_plus);
 
     let grid = [0.0, 0.35, 0.70, 1.0];
-    let mut counterparty_posting_sweep_xva_bps = [T::zero(); 4];
-    for (idx, &dp_val) in grid.iter().enumerate() {
-        let (_, _, _, tot) = eval_for_d_plus(T::from_f64(dp_val));
-        counterparty_posting_sweep_xva_bps[idx] = tot;
-    }
+    let counterparty_posting_sweep_xva_bps: [T; 4] = std::array::from_fn(|idx| {
+        let (_, _, _, tot) = eval_for_d_plus(T::from_f64(grid[idx]));
+        tot
+    });
 
     FujiiTakahashiAsymmetricCollateralXvaReport {
         asymmetric_cva_bps,
@@ -1955,11 +4252,12 @@ pub fn evaluate_cherubini_contingent_cds_copula_cva_replication<T: Real>(
     let seller_basis = cfg.ccds_seller_basis_bps.max_val(T::from_f64(0.5));
 
     let pd = T::one() - surv;
-    let independence_cva_bps = T::from_f64(10000.0) * lgd * pd * v0;
-    let upper_bound = (pd * v0).sqrt();
+    let pd_v0 = pd * v0;
+    let independence_cva_bps = T::from_f64(10000.0) * lgd * pd_v0;
+    let upper_bound = pd_v0.sqrt();
     let comonotonic_upper_cva_bps = T::from_f64(10000.0)
         * lgd
-        * (pd * v0 + T::from_f64(0.65) * (upper_bound - pd * v0).max_val(T::from_f64(0.001)));
+        * (pd_v0 + T::from_f64(0.65) * (upper_bound - pd_v0).max_val(T::from_f64(0.001)));
     let wwr_weight = T::from_f64(0.5) * (T::one() + dep);
     let copula_ccds_fair_premium_bps = (T::one() - wwr_weight) * independence_cva_bps
         + wwr_weight * comonotonic_upper_cva_bps
@@ -2536,14 +4834,15 @@ pub fn evaluate_bielecki_cialenco_iyigunler_collateralized_cds_wwr<S: Real>(
     let lgd_ref = S::from_f64(0.60);
     let lgd_cp = S::from_f64(0.60);
     let rpv01 = S::from_f64(4.2);
+    let lgd_lam_ref = lgd_ref * lam_ref;
+    let alpha_m1 = alpha_c - S::one();
 
     // Jump in reference CDS spread upon protection seller default cannot be collateralized pre-default
-    let spread_jump_bps = S::from_f64(10000.0) * lgd_ref * lam_ref * (alpha_c - S::one());
+    let spread_jump_bps = S::from_f64(10000.0) * lgd_lam_ref * alpha_m1;
     let pre_default_mtm = S::from_f64(100.0) * lgd_ref * lam_ref * rpv01 * S::from_f64(0.25);
     let contagion_jump_mtm = S::from_f64(100.0)
-        * lgd_ref
-        * lam_ref
-        * (alpha_c - S::one())
+        * lgd_lam_ref
+        * alpha_m1
         * rpv01
         * (S::one() - (-S::from_f64(8.0) * dt_cure).exp() * S::from_f64(0.25));
 
@@ -2622,8 +4921,9 @@ pub fn evaluate_gregory_german_close_out_convention_xva<S: Real>(
 
     // Replacement close-out includes surviving party's DVA jump at default
     let contam = S::one() - w_rep * S::from_f64(0.38) * (pd_c + pd_i);
-    let cva_rep = cva_rf + w_rep * lgd * pd_c * pd_i * S::from_f64(0.45) * ene;
-    let dva_rep = dva_rf + w_rep * lgd * pd_i * pd_c * S::from_f64(0.45) * epe;
+    let rep_mult = w_rep * lgd * pd_c * pd_i * S::from_f64(0.45);
+    let cva_rep = cva_rf + rep_mult * ene;
+    let dva_rep = dva_rf + rep_mult * epe;
     let bcva_rep = cva_rep - dva_rep;
     let wedge = bcva_rep - bcva_rf;
 
@@ -2762,17 +5062,18 @@ pub fn evaluate_elouerkhaoui_credit_trigger_csa_xva<S: Real>(
 
     // Probability that downgrade trigger fires prior to default
     let p_trigger_before_def = lam_down / (lam_down + lam_def + S::from_f64(0.08));
-    let fixed_threshold_cva_bps = lgd * cum_def_prob * h_pre * epe;
+    let lgd_pd = lgd * cum_def_prob;
+    let h_epe = h_pre * epe;
+    let fixed_threshold_cva_bps = lgd_pd * h_epe;
 
     // Residual MPoR exposure after trigger step-down is 15% of pre-downgrade threshold
     let effective_residual_ratio = h_pre * (S::one() - S::from_f64(0.82) * p_trigger_before_def);
-    let credit_trigger_cva_bps = lgd * cum_def_prob * effective_residual_ratio * epe;
+    let credit_trigger_cva_bps = lgd_pd * effective_residual_ratio * epe;
     let trigger_cva_reduction_bps = fixed_threshold_cva_bps - credit_trigger_cva_bps;
 
     // Contingent collateral call upon downgrade creates a funding cliff proportional to s_fund
     let cum_down_prob = S::one() - (-lam_down * horizon).exp();
-    let contingent_downgrade_fva_bps =
-        S::from_f64(0.55) * horizon * s_fund * cum_down_prob * h_pre * epe;
+    let contingent_downgrade_fva_bps = S::from_f64(0.55) * horizon * s_fund * cum_down_prob * h_epe;
     let net_credit_trigger_xva_bps = credit_trigger_cva_bps + contingent_downgrade_fva_bps;
 
     ElouerkhaouiCreditTriggerCsaMetrics {
@@ -2837,10 +5138,10 @@ pub fn evaluate_bielecki_rutkowski_hedger_funding_collateral_bsde<S: Real>(
     let eff_duration = S::from_f64(3.8);
     let uncollateralized_share = S::one() - a_col;
 
-    let hedger_asymmetric_fva = v0 * eff_duration * uncollateralized_share * s_fund;
-    let collateral_remuneration_lva = -v0 * eff_duration * a_col * s_col;
-    let hedge_repo_financing_drag = v0
-        * eff_duration
+    let v0_dur = v0 * eff_duration;
+    let hedger_asymmetric_fva = v0_dur * uncollateralized_share * s_fund;
+    let collateral_remuneration_lva = -v0_dur * a_col * s_col;
+    let hedge_repo_financing_drag = v0_dur
         * S::from_f64(0.65)
         * s_repo
         * (S::one() + S::from_f64(0.25) * uncollateralized_share);
@@ -2970,11 +5271,11 @@ pub fn evaluate_castagna_asymmetric_funding_liquidity_value<S: Real>(
     let s_cds = spec.bank_own_cds_spread_bps.max_val(S::from_f64(2.0));
     let t_f = spec.funding_horizon_years.max_val(S::from_f64(0.25));
 
-    let pure_funding_liquidity_va_bps = epe * (s_liq / S::from_f64(10_000.0)) * t_f;
+    let liq_factor = (s_liq / S::from_f64(10_000.0)) * t_f;
+    let pure_funding_liquidity_va_bps = epe * liq_factor;
     let unhedgeable_dva_funding_overlap_bps = epe * (s_cds / S::from_f64(10_000.0)) * t_f;
     // Surplus cash reduces short-term liquidity spread only partially
-    let asymmetric_funding_benefit_bps =
-        S::from_f64(0.45) * ene * (s_liq / S::from_f64(10_000.0)) * t_f;
+    let asymmetric_funding_benefit_bps = S::from_f64(0.45) * ene * liq_factor;
 
     let net_shareholder_funding_cost_bps = pure_funding_liquidity_va_bps
         + unhedgeable_dva_funding_overlap_bps
@@ -3031,8 +5332,9 @@ pub fn evaluate_brigo_buescu_morini_closeout_convention_cva<S: Real>(
     let v0 = spec.risk_free_mtm_value;
     let sig_t = spec.exposure_volatility * (t / (2.0 * std::f64::consts::PI)).sqrt();
 
-    let v_pos = (v0 + (v0 * v0 + 0.0004).sqrt()) * 0.5 + sig_t;
-    let v_neg = (-v0 + (v0 * v0 + 0.0004).sqrt()) * 0.5 + sig_t;
+    let abs_v0 = (v0 * v0 + 0.0004).sqrt();
+    let v_pos = (v0 + abs_v0) * 0.5 + sig_t;
+    let v_neg = (-v0 + abs_v0) * 0.5 + sig_t;
 
     let lgd_c = S::one() - spec.counterparty_recovery;
     let lgd_i = S::one() - spec.institution_recovery;
@@ -3118,8 +5420,9 @@ pub fn evaluate_bichuch_capponi_sturm_arbitrage_free_xva_band<S: Real>(
     let half = S::from_f64(0.5);
     let bps = S::from_f64(10_000.0);
 
-    let pos_exp = ((v0 + (v0 * v0 + S::from_f64(0.0004)).sqrt()) * half + disp) * uncoll;
-    let neg_exp = ((-v0 + (v0 * v0 + S::from_f64(0.0004)).sqrt()) * half + disp) * uncoll;
+    let abs_v0 = (v0 * v0 + S::from_f64(0.0004)).sqrt();
+    let pos_exp = ((v0 + abs_v0) * half + disp) * uncoll;
+    let neg_exp = ((-v0 + abs_v0) * half + disp) * uncoll;
 
     let tot_hazard =
         (spec.counterparty_lgd_hazard + spec.institution_lgd_hazard + S::from_f64(0.03))
@@ -3129,12 +5432,13 @@ pub fn evaluate_bichuch_capponi_sturm_arbitrage_free_xva_band<S: Real>(
     let bilateral_cva =
         (spec.counterparty_lgd_hazard * pos_exp - spec.institution_lgd_hazard * neg_exp) * eff_dur;
 
+    let repo_disp = spec.repo_hedge_spread * disp;
     let fva_ask = (spec.funding_borrowing_spread * pos_exp - spec.funding_lending_spread * neg_exp
-        + spec.repo_hedge_spread * disp)
+        + repo_disp)
         * eff_dur;
     let fva_bid = (spec.funding_lending_spread * pos_exp
         - spec.funding_borrowing_spread * neg_exp
-        - spec.repo_hedge_spread * disp)
+        - repo_disp)
         * eff_dur;
 
     let xva_ask = bilateral_cva + fva_ask;
@@ -3328,19 +5632,21 @@ pub fn evaluate_hull_white_wrong_way_hazard_credit_cva<S: Real>(
     // Matching E[exp(a + b V)] = lam0 for V ~ N(mu_V, sig_V^2 * T) gives a = ln(lam0) - b * mu_V - 0.5 * b^2 * sig_V^2 * T
     let sig_vt = sig_v * t.sqrt();
     let b = spec.wrong_way_sensitivity_b;
-    let a_int = lam0.ln() - b * spec.expected_portfolio_value - half * b * b * sig_vt * sig_vt;
+    let sig_vt2 = sig_vt * sig_vt;
+    let a_int = lam0.ln() - b * spec.expected_portfolio_value - half * b * b * sig_vt2;
 
     // Under the measure tilted by exp(b V - b mu_V - 0.5 b^2 sig_VT^2), V shifts by +b * sig_VT^2
     let z0 = spec.expected_portfolio_value / sig_vt;
     let epe_indep = sig_vt * (z0 * z0.norm_cdf() + z0.norm_pdf());
 
-    let mu_tilted = spec.expected_portfolio_value + b * sig_vt * sig_vt;
+    let mu_tilted = spec.expected_portfolio_value + b * sig_vt2;
     let z_wwr = mu_tilted / sig_vt;
     let epe_wwr = sig_vt * (z_wwr * z_wwr.norm_cdf() + z_wwr.norm_pdf());
 
     let surv_factor = S::one() - (-lam0 * t).exp();
-    let cva_indep = spec.loss_given_default * surv_factor * epe_indep;
-    let cva_wwr = spec.loss_given_default * surv_factor * epe_wwr;
+    let lgd_surv = spec.loss_given_default * surv_factor;
+    let cva_indep = lgd_surv * epe_indep;
+    let cva_wwr = lgd_surv * epe_wwr;
     let mult = epe_wwr / epe_indep.max_val(S::from_f64(1e-6));
 
     HullWhiteWrongWayCvaMetrics {
@@ -3613,7 +5919,7 @@ pub fn evaluate_crepey_song_immersion_beyond_wrong_way_xva<S: Real>(
 
     let pd_c = S::one() - (-lam_c * t).exp();
     let cva_imm = lgd * epe0 * pd_c;
-    let cva_surcharge = lgd * epe0 * j_wwr * pd_c;
+    let cva_surcharge = cva_imm * j_wwr;
 
     let eff_annuity = pd_c / lam_c;
     let fva = s_f * epe0 * (S::one() + S::from_f64(0.5) * j_wwr * pd_c) * eff_annuity;
@@ -4293,8 +6599,9 @@ pub fn evaluate_redon_stochastic_hazard_exposure_wrong_way_cva<S: Real>(
 
     let lgd = S::from_f64(0.60);
     let pd_5y = S::one() - (-S::from_f64(5.0) * lam0).exp();
-    let cva_ind = lgd * epe0 * pd_5y;
-    let cva_wwr = lgd * epe_cond * pd_5y;
+    let lgd_pd = lgd * pd_5y;
+    let cva_ind = lgd_pd * epe0;
+    let cva_wwr = lgd_pd * epe_cond;
 
     RedonStochasticHazardWwrMetrics {
         conditional_epe_wwr_multiplier: wwr_mult,
@@ -4422,10 +6729,12 @@ pub fn evaluate_li_mercurio_jumping_with_default_wrong_way_cva<S: Real>(
 
     let pd_5y = S::one() - (-lam0 * S::from_f64(5.0)).exp();
     let diff_mult = S::one() + S::from_f64(0.35) * rho;
-    let cond_epe = e0 * (diff_mult + gam_j * (S::one() - S::from_f64(0.5) * pd_5y));
+    let jump_term = gam_j * (S::one() - S::from_f64(0.5) * pd_5y);
+    let cond_epe = e0 * (diff_mult + jump_term);
 
-    let diff_cva = lgd * pd_5y * e0 * diff_mult;
-    let jump_surcharge = lgd * pd_5y * e0 * gam_j * (S::one() - S::from_f64(0.5) * pd_5y);
+    let lgd_pd_e0 = lgd * pd_5y * e0;
+    let diff_cva = lgd_pd_e0 * diff_mult;
+    let jump_surcharge = lgd_pd_e0 * jump_term;
     let total_cva = diff_cva + jump_surcharge;
 
     LiMercurioJumpAtDefaultWwrMetrics {
@@ -4558,9 +6867,10 @@ pub fn evaluate_biffis_blake_pitotti_sun_collateralized_longevity_swap_cva<S: Re
     let horizon = S::from_f64(10.0);
     let pd = S::one() - (-lam * horizon).exp();
 
-    let uncoll_cva_bps = S::from_f64(100.0) * lgd * epe0 * pd * wwr_mult;
+    let cva_unit = S::from_f64(100.0) * lgd * pd * wwr_mult;
+    let uncoll_cva_bps = cva_unit * epe0;
     let res_epe = epe0 * (h_csa / (epe0 + h_csa)) + S::from_f64(0.45) * sig_m * epe0;
-    let coll_cva_bps = S::from_f64(100.0) * lgd * res_epe * pd * wwr_mult;
+    let coll_cva_bps = cva_unit * res_epe;
 
     let posted_vm = (epe0 - res_epe).max_val(S::from_f64(0.01));
     let vm_funding_bps = S::from_f64(18.0) * posted_vm;
@@ -5086,21 +7396,16 @@ pub fn evaluate_jarrow_turnbull_defaultable_swap_cross_currency_credit<S: Real>(
 
     let lgd = S::from_f64(0.60);
     let pdf0 = S::zero().norm_pdf();
-    let irs_ee_fraction = S::from_f64(0.45) * pdf0 * sig_r * t_mat.powf(1.5);
-    let single_currency_irs_cva_bps = S::from_f64(10_000.0) * lgd * lam * irs_ee_fraction;
-
+    let cva_scale = S::from_f64(10_000.0) * lgd * lam;
+    let sqrt_t = t_mat.sqrt();
     let fx_notional_ee_fraction = pdf0 * sig_fx * (S::from_f64(0.66) * t_mat).sqrt();
-    let wrong_way_fx_credit_surcharge_bps = S::from_f64(10_000.0)
-        * lgd
-        * lam
-        * fx_notional_ee_fraction
-        * S::from_f64(0.45)
-        * rho_wwr
-        * sig_fx
-        * t_mat.sqrt();
-    let cross_currency_swap_cva_bps = single_currency_irs_cva_bps
-        + S::from_f64(10_000.0) * lgd * lam * fx_notional_ee_fraction
-        + wrong_way_fx_credit_surcharge_bps;
+    let fx_base_cva = cva_scale * fx_notional_ee_fraction;
+    let irs_ee_fraction = S::from_f64(0.45) * pdf0 * sig_r * t_mat * sqrt_t;
+    let single_currency_irs_cva_bps = cva_scale * irs_ee_fraction;
+    let wrong_way_fx_credit_surcharge_bps =
+        cva_scale * fx_notional_ee_fraction * S::from_f64(0.45) * rho_wwr * sig_fx * sqrt_t;
+    let cross_currency_swap_cva_bps =
+        single_currency_irs_cva_bps + fx_base_cva + wrong_way_fx_credit_surcharge_bps;
     let xccs_to_irs_cva_multiplier = cross_currency_swap_cva_bps / single_currency_irs_cva_bps;
 
     JarrowTurnbullDefaultableCrossCurrencySwapMetrics {
@@ -5219,13 +7524,11 @@ pub fn evaluate_pykhtin_mpor_exposure<S: Real>(
     let hazard_rate = spec.hazard_rate;
     let loss_given_default = spec.loss_given_default;
     let collateral_fraction = spec.collateral_fraction;
-    let cva = mark_to_market
-        * (-hazard_rate * mpor_years).exp()
-        * loss_given_default
-        * (S::one() - collateral_fraction)
+    let surv_mpor = (-hazard_rate * mpor_years).exp();
+    let cva = mark_to_market * surv_mpor * loss_given_default * (S::one() - collateral_fraction)
         + S::from_f64(0.1) * exposure_volatility * mpor_years;
     let epe = mark_to_market.max_val(S::zero()) + exposure_volatility * mpor_years.sqrt();
-    let discounted_exposure = epe * (-hazard_rate * mpor_years).exp();
+    let discounted_exposure = epe * surv_mpor;
     let collateral_benefit = mark_to_market * collateral_fraction;
     PykhtinMporExposureMetrics {
         cva,
@@ -5234,7 +7537,3 @@ pub fn evaluate_pykhtin_mpor_exposure<S: Real>(
         collateral_benefit,
     }
 }
-
-#[cfg(test)]
-#[path = "csa_and_wwr_tests.rs"]
-mod csa_and_wwr_tests;

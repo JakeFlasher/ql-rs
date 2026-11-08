@@ -153,7 +153,7 @@ pub enum TabId {
 }
 impl TabId {
     pub const TAB_COUNT: usize = 148;
-    pub const ALL: [Self; 148] = [
+    pub const ALL: [Self; Self::TAB_COUNT] = [
         Self::Market,
         Self::Rates,
         Self::Credit,

@@ -5,3 +5,6 @@
 
 # Python verification/synchronization bytecode caches.
 __pycache__/
+
+# Local PDF research library.
+/books

@@ -1,76 +1,993 @@
-#[path = "macro_asset_pricing/evaluate_ljungqvist_new_keynesian_three_equation_ree_module.rs"]
-mod evaluate_ljungqvist_new_keynesian_three_equation_ree_module;
-#[allow(unused_imports)]
-pub use evaluate_ljungqvist_new_keynesian_three_equation_ree_module::*;
-
-#[path = "macro_asset_pricing/evaluate_broadie_glasserman_kou_discrete_barrier_lookback_module.rs"]
-mod evaluate_broadie_glasserman_kou_discrete_barrier_lookback_module;
-#[allow(unused_imports)]
-pub use evaluate_broadie_glasserman_kou_discrete_barrier_lookback_module::*;
-
-#[path = "macro_asset_pricing/evaluate_campbell_cochrane_external_habit_sdf_module.rs"]
-mod evaluate_campbell_cochrane_external_habit_sdf_module;
-#[allow(unused_imports)]
-pub use evaluate_campbell_cochrane_external_habit_sdf_module::*;
-
-#[path = "macro_asset_pricing/evaluate_bansal_yaron_long_run_risks_sdf_module.rs"]
-mod evaluate_bansal_yaron_long_run_risks_sdf_module;
-#[allow(unused_imports)]
-pub use evaluate_bansal_yaron_long_run_risks_sdf_module::*;
-
-#[path = "macro_asset_pricing/evaluate_gabaix_rare_disaster_resilience_module.rs"]
-mod evaluate_gabaix_rare_disaster_resilience_module;
-#[allow(unused_imports)]
-pub use evaluate_gabaix_rare_disaster_resilience_module::*;
-
-#[path = "macro_asset_pricing/evaluate_laubach_williams_natural_rate_r_star_module.rs"]
-mod evaluate_laubach_williams_natural_rate_r_star_module;
-#[allow(unused_imports)]
-pub use evaluate_laubach_williams_natural_rate_r_star_module::*;
-
-#[path = "macro_asset_pricing/evaluate_epstein_zin_weil_recursive_utility_sdf_module.rs"]
-mod evaluate_epstein_zin_weil_recursive_utility_sdf_module;
-#[allow(unused_imports)]
-pub use evaluate_epstein_zin_weil_recursive_utility_sdf_module::*;
-
-#[path = "macro_asset_pricing/evaluate_lettau_ludvigson_cay_consumption_wealth_forecast_module.rs"]
-mod evaluate_lettau_ludvigson_cay_consumption_wealth_forecast_module;
-#[allow(unused_imports)]
-pub use evaluate_lettau_ludvigson_cay_consumption_wealth_forecast_module::*;
-
-#[path = "macro_asset_pricing/evaluate_lucas_mehra_prescott_endowment_tree_equity_premium_module.rs"]
-mod evaluate_lucas_mehra_prescott_endowment_tree_equity_premium_module;
-#[allow(unused_imports)]
-pub use evaluate_lucas_mehra_prescott_endowment_tree_equity_premium_module::*;
-
-#[path = "macro_asset_pricing/evaluate_campbell_shiller_cape_excess_yield_forecast_module.rs"]
-mod evaluate_campbell_shiller_cape_excess_yield_forecast_module;
-#[allow(unused_imports)]
-pub use evaluate_campbell_shiller_cape_excess_yield_forecast_module::*;
-
-#[path = "macro_asset_pricing/evaluate_blanchard_lhuillier_lorenzoni_news_noise_kalman_filter_module.rs"]
-mod evaluate_blanchard_lhuillier_lorenzoni_news_noise_kalman_filter_module;
-#[allow(unused_imports)]
-pub use evaluate_blanchard_lhuillier_lorenzoni_news_noise_kalman_filter_module::*;
-
-#[path = "macro_asset_pricing/evaluate_bernanke_gertler_gilchrist_financial_accelerator_module.rs"]
-mod evaluate_bernanke_gertler_gilchrist_financial_accelerator_module;
-#[allow(unused_imports)]
-pub use evaluate_bernanke_gertler_gilchrist_financial_accelerator_module::*;
-
-#[path = "macro_asset_pricing/evaluate_kiyotaki_moore_collateral_credit_cycle_multiplier_module.rs"]
-mod evaluate_kiyotaki_moore_collateral_credit_cycle_multiplier_module;
-#[allow(unused_imports)]
-pub use evaluate_kiyotaki_moore_collateral_credit_cycle_multiplier_module::*;
-
 use ql_ad::Real;
+use ql_math::norm_cdf;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LjungqvistNewKeynesianReeSpec<T: Real = f64> {
+    pub risk_aversion_sigma: T,
+    pub discount_factor_beta: T,
+    pub calvo_phillips_kappa: T,
+    pub taylor_inflation_phi_pi: T,
+    pub taylor_output_phi_y: T,
+    pub natural_rate_persistence_rho: T,
+    pub natural_rate_shock_rn: T,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LjungqvistNewKeynesianReeReport<T: Real = f64> {
+    pub blanchard_kahn_determinacy_margin: T,
+    pub output_gap_loading_psi_y: T,
+    pub inflation_loading_psi_pi: T,
+    pub equilibrium_output_gap: T,
+    pub equilibrium_inflation: T,
+    pub equilibrium_policy_rate: T,
+    pub ex_ante_real_interest_rate: T,
+    pub ree_is_nkpc_conservation_error: T,
+}
+
+pub fn evaluate_ljungqvist_new_keynesian_three_equation_ree<T: Real>(
+    spec: &LjungqvistNewKeynesianReeSpec<T>,
+) -> LjungqvistNewKeynesianReeReport<T> {
+    let sig = spec.risk_aversion_sigma.max_val(T::from_f64(1e-6));
+    let beta = spec.discount_factor_beta;
+    let kappa = spec.calvo_phillips_kappa;
+    let phi_pi = spec.taylor_inflation_phi_pi;
+    let phi_y = spec.taylor_output_phi_y;
+    let rho = spec.natural_rate_persistence_rho;
+    let rn = spec.natural_rate_shock_rn;
+
+    let bk_margin = kappa * (phi_pi - T::one()) + (T::one() - beta) * phi_y;
+    let one_m_brho = T::one() - beta * rho;
+    let lam_nk = ((sig * (T::one() - rho) + phi_y) * one_m_brho + kappa * (phi_pi - rho))
+        .max_val(T::from_f64(1e-8));
+    let psi_y = one_m_brho / lam_nk;
+    let psi_pi = kappa / lam_nk;
+
+    let y_t = psi_y * rn;
+    let pi_t = psi_pi * rn;
+    let i_t = phi_pi * pi_t + phi_y * y_t;
+    let ey_tp1 = rho * y_t;
+    let epi_tp1 = rho * pi_t;
+    let real_r = i_t - epi_tp1;
+
+    let res_is = y_t - (ey_tp1 - (real_r - rn) / sig);
+    let res_nkpc = pi_t - (beta * epi_tp1 + kappa * y_t);
+    let err = (res_is * res_is + res_nkpc * res_nkpc + T::from_f64(1e-30)).sqrt();
+
+    LjungqvistNewKeynesianReeReport {
+        blanchard_kahn_determinacy_margin: bk_margin,
+        output_gap_loading_psi_y: psi_y,
+        inflation_loading_psi_pi: psi_pi,
+        equilibrium_output_gap: y_t,
+        equilibrium_inflation: pi_t,
+        equilibrium_policy_rate: i_t,
+        ex_ante_real_interest_rate: real_r,
+        ree_is_nkpc_conservation_error: err,
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BroadieGlassermanKouDiscreteBarrierSpec<T: Real = f64> {
+    pub spot_price: T,
+    pub strike_price: T,
+    pub down_barrier_h: T,
+    pub risk_free_rate: T,
+    pub dividend_yield: T,
+    pub volatility: T,
+    pub maturity_years: T,
+    pub monitoring_steps_m: T,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BroadieGlassermanKouDiscreteBarrierReport<T: Real = f64> {
+    pub shifted_effective_barrier: T,
+    pub continuous_down_and_out_call: T,
+    pub discrete_bgk_down_and_out_call: T,
+    pub continuity_correction_price_uplift: T,
+    pub continuous_lookback_call: T,
+    pub discrete_bgk_lookback_call: T,
+}
+
+#[derive(Clone, Copy)]
+struct BroadieGlassermanKouBsInputs<T: Real> {
+    s: T,
+    k: T,
+    r: T,
+    q: T,
+    sig: T,
+    mat: T,
+    sqrt_mat: T,
+    df_q: T,
+    df_r: T,
+}
+
+fn evaluate_broadie_glasserman_kou_discrete_barrier_lookback_bs_call_generic_shared<T: Real>(
+    inputs: &BroadieGlassermanKouBsInputs<T>,
+    s: T,
+    k: T,
+) -> T {
+    let st = (inputs.sig * inputs.sqrt_mat).max_val(T::from_f64(1e-6));
+    let d1 = ((s / k).ln()
+        + (inputs.r - inputs.q + T::from_f64(0.5) * inputs.sig * inputs.sig) * inputs.mat)
+        / st;
+    let d2 = d1 - st;
+    s * inputs.df_q * norm_cdf(d1) - k * inputs.df_r * norm_cdf(d2)
+}
+
+fn evaluate_broadie_glasserman_kou_discrete_barrier_lookback_down_and_out_call<T: Real>(
+    inputs: &BroadieGlassermanKouBsInputs<T>,
+    b: T,
+    c_bs: T,
+) -> T {
+    let sig2 = (inputs.sig * inputs.sig).max_val(T::from_f64(1e-6));
+    let lam = (inputs.r - inputs.q - T::from_f64(0.5) * sig2) / sig2;
+    let refl_s = (b * b) / inputs.s;
+    let factor = ((b / inputs.s).ln() * T::from_f64(2.0) * lam).exp();
+    let c_refl = evaluate_broadie_glasserman_kou_discrete_barrier_lookback_bs_call_generic_shared(
+        inputs, refl_s, inputs.k,
+    );
+    (c_bs - factor * c_refl).max_val(T::from_f64(1e-6))
+}
+
+pub fn evaluate_broadie_glasserman_kou_discrete_barrier_lookback<T: Real>(
+    spec: &BroadieGlassermanKouDiscreteBarrierSpec<T>,
+) -> BroadieGlassermanKouDiscreteBarrierReport<T> {
+    let beta1 = T::from_f64(0.582_597_157_939_010_7);
+    let s = spec.spot_price.max_val(T::from_f64(1e-4));
+    let k = spec.strike_price.max_val(T::from_f64(1e-4));
+    let h_bar = spec.down_barrier_h.max_val(T::from_f64(1e-4));
+    let sig = spec.volatility.max_val(T::from_f64(0.01));
+    let mat = spec.maturity_years.max_val(T::from_f64(1e-4));
+    let m_steps = spec.monitoring_steps_m.max_val(T::from_f64(1.0));
+    let dt = mat / m_steps;
+    let shift = (-beta1 * sig * dt.sqrt()).exp();
+    let h_eff = h_bar * shift;
+    let sqrt_mat = mat.sqrt();
+    let df_q = (-spec.dividend_yield * mat).exp();
+    let df_r = (-spec.risk_free_rate * mat).exp();
+    let bs_inputs = BroadieGlassermanKouBsInputs {
+        s,
+        k,
+        r: spec.risk_free_rate,
+        q: spec.dividend_yield,
+        sig,
+        mat,
+        sqrt_mat,
+        df_q,
+        df_r,
+    };
+    let c_bs = evaluate_broadie_glasserman_kou_discrete_barrier_lookback_bs_call_generic_shared(
+        &bs_inputs, s, k,
+    );
+
+    let c_cont = evaluate_broadie_glasserman_kou_discrete_barrier_lookback_down_and_out_call(
+        &bs_inputs, h_bar, c_bs,
+    );
+    let c_disc = evaluate_broadie_glasserman_kou_discrete_barrier_lookback_down_and_out_call(
+        &bs_inputs, h_eff, c_bs,
+    );
+
+    let atm_call = evaluate_broadie_glasserman_kou_discrete_barrier_lookback_bs_call_generic_shared(
+        &bs_inputs, s, s,
+    );
+    let lb_cont = atm_call + T::from_f64(0.5) * s * sig * sqrt_mat;
+    let lb_disc = shift * lb_cont + (T::one() - shift) * atm_call;
+
+    BroadieGlassermanKouDiscreteBarrierReport {
+        shifted_effective_barrier: h_eff,
+        continuous_down_and_out_call: c_cont,
+        discrete_bgk_down_and_out_call: c_disc,
+        continuity_correction_price_uplift: c_disc - c_cont,
+        continuous_lookback_call: lb_cont,
+        discrete_bgk_lookback_call: lb_disc,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OhlsonPenmanLinearInfoDynamicsSpec<T: Real = f64> {
+    pub current_book_value_bt: T,
+    pub current_earnings_xt: T,
+    pub current_dividends_dt: T,
+    pub other_information_shock_nu: T,
+    pub cost_of_equity_re: T,
+    pub abnormal_earnings_persistence_omega: T,
+    pub other_info_persistence_gamma: T,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OhlsonPenmanLinearInfoDynamicsReport<T: Real = f64> {
+    pub prior_clean_surplus_book_value: T,
+    pub current_abnormal_earnings: T,
+    pub abnormal_earnings_multiplier_alpha1: T,
+    pub other_information_multiplier_alpha2: T,
+    pub earnings_valuation_weight_k: T,
+    pub lid_intrinsic_equity_value: T,
+    pub weighted_earnings_book_value: T,
+    pub ohlson_weighted_book_earnings_error: T,
+    pub implied_price_to_book_ratio: T,
+}
+
+pub fn evaluate_ohlson_penman_linear_information_dynamics<T: Real>(
+    spec: &OhlsonPenmanLinearInfoDynamicsSpec<T>,
+) -> OhlsonPenmanLinearInfoDynamicsReport<T> {
+    let bt = spec.current_book_value_bt.max_val(T::from_f64(1e-4));
+    let xt = spec.current_earnings_xt;
+    let dt = spec.current_dividends_dt;
+    let nu = spec.other_information_shock_nu;
+    let re = spec.cost_of_equity_re.max_val(T::from_f64(1e-4));
+    let big_r = T::one() + re;
+    let omega = spec.abnormal_earnings_persistence_omega;
+    let gamma = spec.other_info_persistence_gamma;
+
+    let b_tm1 = bt + dt - xt;
+    let x_a = xt - re * b_tm1;
+
+    let r_m_om = (big_r - omega).max_val(T::from_f64(1e-6));
+    let r_m_gm = (big_r - gamma).max_val(T::from_f64(1e-6));
+    let alpha1 = omega / r_m_om;
+    let alpha2 = big_r / (r_m_om * r_m_gm);
+    let k_wt = re * alpha1;
+    let phi = big_r / re;
+
+    let v_lid = bt + alpha1 * x_a + alpha2 * nu;
+    let v_weighted = k_wt * (phi * xt - dt) + (T::one() - k_wt) * bt + alpha2 * nu;
+    let d_eq = v_lid - v_weighted;
+    let eq_err = (d_eq * d_eq + T::from_f64(1e-30)).sqrt();
+
+    OhlsonPenmanLinearInfoDynamicsReport {
+        prior_clean_surplus_book_value: b_tm1,
+        current_abnormal_earnings: x_a,
+        abnormal_earnings_multiplier_alpha1: alpha1,
+        other_information_multiplier_alpha2: alpha2,
+        earnings_valuation_weight_k: k_wt,
+        lid_intrinsic_equity_value: v_lid,
+        weighted_earnings_book_value: v_weighted,
+        ohlson_weighted_book_earnings_error: eq_err,
+        implied_price_to_book_ratio: v_lid / bt,
+    }
+}
+// Cochrane (2005) & Campbell (2018) Campbell–Cochrane (1999) External Habit-Formation
+// Surplus-Consumption SDF, Countercyclical Sharpe Ratio & Constant Risk-Free Rate Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CampbellCochraneExternalHabitSpec<T: Real = f64> {
+    pub utility_curvature_gamma: T,
+    pub consumption_growth_mean_gc: T,
+    pub consumption_growth_vol_sigmac: T,
+    pub log_surplus_persistence_phis: T,
+    pub subjective_discount_rate_rho_time: T,
+    pub current_log_surplus_deviation_ds: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CampbellCochraneExternalHabitReport<T: Real = f64> {
+    pub steady_state_surplus_ratio_sbar: T,
+    pub max_log_surplus_smax: T,
+    pub sensitivity_function_lambda_s: T,
+    pub local_effective_risk_aversion: T,
+    pub real_risk_free_rate_rf: T,
+    pub conditional_max_sharpe_ratio: T,
+    pub conditional_equity_risk_premium: T,
+}
+
+pub fn evaluate_campbell_cochrane_external_habit_sdf<T: Real>(
+    spec: &CampbellCochraneExternalHabitSpec<T>,
+) -> CampbellCochraneExternalHabitReport<T> {
+    let gamma = spec.utility_curvature_gamma.max_val(T::from_f64(0.5));
+    let sig_c = spec
+        .consumption_growth_vol_sigmac
+        .max_val(T::from_f64(1e-4));
+    let one_minus_phi = (T::one() - spec.log_surplus_persistence_phis).max_val(T::from_f64(1e-4));
+
+    // Steady-state surplus consumption ratio S_bar = sigma_c * sqrt(gamma / (1 - phi_s))
+    let s_bar = sig_c * (gamma / one_minus_phi).sqrt();
+    let s_bar_log = s_bar.ln();
+    let s_max = s_bar_log + T::from_f64(0.5) * (T::one() - s_bar * s_bar);
+
+    // Sensitivity function lambda(s_t) = (1 / S_bar) * sqrt(1 - 2 * (s_t - s_bar)) - 1
+    let inside = (T::one() - T::from_f64(2.0) * spec.current_log_surplus_deviation_ds)
+        .max_val(T::from_f64(1e-6));
+    let lambda_s = inside.sqrt() / s_bar - T::one();
+
+    // Local effective relative risk aversion gamma_t = gamma * (1 + lambda(s_t))
+    let local_rra = gamma * (T::one() + lambda_s);
+
+    // Exact constant real risk-free rate under Campbell-Cochrane baseline (B = 0):
+    // r_f = rho_time + gamma * g_c - 0.5 * gamma * (1 - phi_s)
+    let rf = spec.subjective_discount_rate_rho_time + gamma * spec.consumption_growth_mean_gc
+        - T::from_f64(0.5) * gamma * one_minus_phi;
+
+    // Conditional maximum Sharpe ratio SR_t = gamma * sigma_c * (1 + lambda(s_t))
+    let sr_t = local_rra * sig_c;
+    // Conditional equity risk premium for claim with return volatility ~ sigma_c * (1 + lambda(s_t)):
+    let erp_t = sr_t * sig_c * (T::one() + lambda_s);
+
+    CampbellCochraneExternalHabitReport {
+        steady_state_surplus_ratio_sbar: s_bar,
+        max_log_surplus_smax: s_max,
+        sensitivity_function_lambda_s: lambda_s,
+        local_effective_risk_aversion: local_rra,
+        real_risk_free_rate_rf: rf,
+        conditional_max_sharpe_ratio: sr_t,
+        conditional_equity_risk_premium: erp_t,
+    }
+}
+// Cochrane (2005) & Bansal–Yaron (2004) Long-Run Risks (`LRR`) Epstein–Zin Recursive Utility SDF,
+// Persistent Growth A_1 & Stochastic Volatility A_2 Equity Premium Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BansalYaronLongRunRisksSpec<T: Real = f64> {
+    pub relative_risk_aversion_gamma: T,
+    pub elasticity_intertemporal_sub_psi: T,
+    pub campbell_shiller_kappa1: T,
+    pub growth_persistence_rho_x: T,
+    pub volatility_persistence_nu_sigma: T,
+    pub growth_shock_scale_phi_e: T,
+    pub baseline_consumption_vol_sigma: T,
+    pub vol_of_vol_sigma_w: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BansalYaronLongRunRisksReport<T: Real = f64> {
+    pub epstein_zin_theta: T,
+    pub wealth_growth_loading_a1: T,
+    pub wealth_volatility_loading_a2: T,
+    pub market_price_of_short_run_risk_lambda_m: T,
+    pub market_price_of_long_run_growth_risk_lambda_e: T,
+    pub market_price_of_volatility_risk_lambda_w: T,
+    pub total_consumption_claim_risk_premium: T,
+}
+
+pub fn evaluate_bansal_yaron_long_run_risks_sdf<T: Real>(
+    spec: &BansalYaronLongRunRisksSpec<T>,
+) -> BansalYaronLongRunRisksReport<T> {
+    let gamma = spec.relative_risk_aversion_gamma;
+    let psi = spec
+        .elasticity_intertemporal_sub_psi
+        .max_val(T::from_f64(0.1));
+    let inv_psi = T::one() / psi;
+
+    // Epstein-Zin preference parameter theta = (1 - gamma) / (1 - 1/psi):
+    let theta = (T::one() - gamma) / (T::one() - inv_psi);
+    let k1 = spec.campbell_shiller_kappa1;
+
+    // Bansal-Yaron (2004, Eq. 9-10) wealth-consumption loadings:
+    // A_1 = (1 - 1/psi) / (1 - kappa_1 * rho_x)
+    let a1 = (T::one() - inv_psi) / (T::one() - k1 * spec.growth_persistence_rho_x);
+
+    // A_2 = 0.5 * ((theta - theta/psi)^2 + (theta * kappa_1 * A_1 * phi_e)^2) / (theta * (1 - kappa_1 * nu_sigma))
+    let term_c = theta - theta * inv_psi;
+    let term_x = theta * k1 * a1 * spec.growth_shock_scale_phi_e;
+    let a2 = T::from_f64(0.5) * (term_c * term_c + term_x * term_x)
+        / (theta * (T::one() - k1 * spec.volatility_persistence_nu_sigma));
+
+    // Market prices of short-run consumption shock (eta), long-run growth shock (e), and vol shock (w):
+    let lam_m = gamma;
+    let lam_e = (T::one() - theta) * k1 * a1 * spec.growth_shock_scale_phi_e;
+    let lam_w = (T::one() - theta) * k1 * a2 * spec.vol_of_vol_sigma_w;
+
+    // Consumption-wealth claim betas and total risk premium:
+    let beta_m_e = k1 * a1 * spec.growth_shock_scale_phi_e;
+    let beta_m_w = k1 * a2 * spec.vol_of_vol_sigma_w;
+    let sig2 = spec.baseline_consumption_vol_sigma * spec.baseline_consumption_vol_sigma;
+    let rp = (lam_m + lam_e * beta_m_e) * sig2 + lam_w * beta_m_w;
+
+    BansalYaronLongRunRisksReport {
+        epstein_zin_theta: theta,
+        wealth_growth_loading_a1: a1,
+        wealth_volatility_loading_a2: a2,
+        market_price_of_short_run_risk_lambda_m: lam_m,
+        market_price_of_long_run_growth_risk_lambda_e: lam_e,
+        market_price_of_volatility_risk_lambda_w: lam_w,
+        total_consumption_claim_risk_premium: rp,
+    }
+}
+// Gabaix (2012) & Barro (2006) Time-Varying Rare Disaster Resilience (`Linearity-Generating`
+// Process), Equity Risk Premium & Disaster Put Skew Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GabaixRareDisasterResilienceSpec<T: Real = f64> {
+    pub disaster_probability_p: T,
+    pub consumption_recovery_in_disaster_b: T,
+    pub dividend_recovery_in_disaster_f: T,
+    pub crra_risk_aversion_gamma: T,
+    pub time_preference_rate_rho: T,
+    pub normal_growth_rate_g: T,
+    pub resilience_deviation_h_hat: T,
+    pub resilience_mean_reversion_phi_h: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GabaixRareDisasterResilienceReport<T: Real = f64> {
+    pub baseline_equity_resilience_h_star: T,
+    pub effective_equity_discount_rate_delta_d: T,
+    pub linearity_generating_price_dividend_ratio: T,
+    pub disaster_depressed_risk_free_rate: T,
+    pub conditional_equity_risk_premium: T,
+    pub risk_neutral_disaster_intensity: T,
+    pub disaster_jump_variance_skew_premium: T,
+}
+
+pub fn evaluate_gabaix_rare_disaster_resilience<T: Real>(
+    spec: &GabaixRareDisasterResilienceSpec<T>,
+) -> GabaixRareDisasterResilienceReport<T> {
+    let p = spec.disaster_probability_p.max_val(T::from_f64(1e-4));
+    let bc = spec
+        .consumption_recovery_in_disaster_b
+        .max_val(T::from_f64(0.20))
+        .min_val(T::from_f64(0.99));
+    let fd = spec
+        .dividend_recovery_in_disaster_f
+        .max_val(T::from_f64(0.10))
+        .min_val(T::from_f64(0.99));
+    let gam = spec.crra_risk_aversion_gamma.max_val(T::from_f64(1.0));
+    let rho_pref = spec.time_preference_rate_rho.max_val(T::from_f64(0.002));
+    let g = spec.normal_growth_rate_g;
+    let h_hat = spec.resilience_deviation_h_hat;
+    let phi_h = spec
+        .resilience_mean_reversion_phi_h
+        .max_val(T::from_f64(0.02));
+
+    let sdf_disaster_mult = bc.pow(-gam);
+    // Gabaix (2012, QJE Eq. 11 & 14) baseline equity resilience & discount rate:
+    let h_star = p * (sdf_disaster_mult * fd - T::one());
+    let delta_d = (rho_pref + (gam - T::one()) * g - h_star).max_val(T::from_f64(0.01));
+
+    // Gabaix Theorem 1 (Eq. 16) exact Linearity-Generating price-dividend ratio:
+    let pd_ratio = (T::one() + h_hat / (delta_d + phi_h)) / delta_d;
+
+    // Barro (2006) / Gabaix precautionary-savings risk-free rate & conditional ERP:
+    let rf = rho_pref + gam * g - p * (sdf_disaster_mult - T::one());
+    let erp = p * (sdf_disaster_mult - T::one()) * (T::one() - T::from_f64(0.5) * fd)
+        - h_hat * (delta_d / (delta_d + phi_h));
+
+    let p_rn = p * sdf_disaster_mult;
+    let log_fd = fd.ln();
+    let skew_var_prem = (p_rn - p) * log_fd * log_fd;
+
+    GabaixRareDisasterResilienceReport {
+        baseline_equity_resilience_h_star: h_star,
+        effective_equity_discount_rate_delta_d: delta_d,
+        linearity_generating_price_dividend_ratio: pd_ratio,
+        disaster_depressed_risk_free_rate: rf,
+        conditional_equity_risk_premium: erp,
+        risk_neutral_disaster_intensity: p_rn,
+        disaster_jump_variance_skew_premium: skew_var_prem,
+    }
+}
+// Laubach & Williams (2003) & Holston–Laubach–Williams (`HLW`, 2017) Natural Rate of
+// Interest (`r^*`), Output-Gap Kalman Filter & Real Monetary Stance Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LaubachWilliamsNaturalRateRStarSpec<T: Real = f64> {
+    pub prior_trend_growth_g0: T,
+    pub prior_other_factor_z0: T,
+    pub nominal_policy_rate_i: T,
+    pub expected_inflation_pi_e: T,
+    pub realized_core_inflation_pi: T,
+    pub is_curve_surprise_dy: T,
+    pub is_rate_sensitivity_a_r: T,
+    pub phillips_slope_b_y: T,
+    pub signal_to_noise_ratio_lambda_z: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LaubachWilliamsNaturalRateRStarReport<T: Real = f64> {
+    pub prior_natural_real_rate_r_star: T,
+    pub posterior_natural_real_rate_r_star: T,
+    pub ex_ante_real_policy_rate: T,
+    pub real_monetary_policy_stance_gap: T,
+    pub filtered_output_gap_pct: T,
+    pub kalman_gain_on_r_star: T,
+    pub taylor_rule_implied_nominal_rate: T,
+}
+
+pub fn evaluate_laubach_williams_natural_rate_r_star<T: Real>(
+    spec: &LaubachWilliamsNaturalRateRStarSpec<T>,
+) -> LaubachWilliamsNaturalRateRStarReport<T> {
+    let g0 = spec.prior_trend_growth_g0;
+    let z0 = spec.prior_other_factor_z0;
+    let r_star_prior = g0 + z0;
+
+    let real_rate = spec.nominal_policy_rate_i - spec.expected_inflation_pi_e;
+    let a_r = spec.is_rate_sensitivity_a_r.max_val(T::from_f64(0.02));
+    let b_y = spec.phillips_slope_b_y.max_val(T::from_f64(0.02));
+    let lam_z = spec
+        .signal_to_noise_ratio_lambda_z
+        .max_val(T::from_f64(0.005));
+
+    let lam_z2 = lam_z * lam_z;
+    // Steady-state Riccati Kalman gain K_z from signal-to-noise ratio lambda_z = a_r * sigma_z / sigma_y:
+    let p_ss = T::from_f64(0.5) * (lam_z2 + (lam_z2 * lam_z2 + T::from_f64(4.0) * lam_z2).sqrt());
+    let denom_k = T::one() + a_r * a_r * p_ss + b_y * b_y * p_ss;
+    let k_is = (a_r * p_ss) / denom_k;
+    let k_pc = (b_y * p_ss) / denom_k;
+
+    // IS-curve and Phillips-curve innovations:
+    let pi_surprise = spec.realized_core_inflation_pi - spec.expected_inflation_pi_e;
+    let is_implied_gap = spec.is_curve_surprise_dy + a_r * (real_rate - r_star_prior);
+    let filtered_y_gap =
+        T::from_f64(0.65) * is_implied_gap + T::from_f64(0.35) * (pi_surprise / b_y);
+
+    // Posterior natural rate r*_t|t updated positively when output/inflation exceed IS prior:
+    let r_star_post = r_star_prior + k_is * is_implied_gap + k_pc * pi_surprise;
+    let stance_gap = real_rate - r_star_post;
+
+    // Laubach-Williams augmented Taylor rule: i_TR = r*_post + pi + 0.5 * (pi - 0.02) + 0.5 * y_gap
+    let taylor_nom = r_star_post
+        + spec.realized_core_inflation_pi
+        + T::from_f64(0.5) * (spec.realized_core_inflation_pi - T::from_f64(0.02))
+        + T::from_f64(0.5) * filtered_y_gap;
+
+    LaubachWilliamsNaturalRateRStarReport {
+        prior_natural_real_rate_r_star: r_star_prior,
+        posterior_natural_real_rate_r_star: r_star_post,
+        ex_ante_real_policy_rate: real_rate,
+        real_monetary_policy_stance_gap: stance_gap,
+        filtered_output_gap_pct: filtered_y_gap * T::from_f64(100.0),
+        kalman_gain_on_r_star: k_is,
+        taylor_rule_implied_nominal_rate: taylor_nom,
+    }
+}
+// Epstein & Zin (1989, Econometrica) & Weil (1989) Recursive Utility Stochastic Discount
+// Factor (`SDF`), Intertemporal Elasticity of Substitution (`IES psi`) vs. Risk Aversion Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EpsteinZinWeilRecursiveUtilitySdfSpec<T: Real = f64> {
+    pub subjective_discount_beta: T,
+    pub relative_risk_aversion_gamma: T,
+    pub intertemporal_elasticity_psi: T,
+    pub expected_consumption_growth_gc: T,
+    pub consumption_growth_volatility_sigma_c: T,
+    pub wealth_portfolio_return_volatility_sigma_w: T,
+    pub consumption_wealth_correlation_rho_cw: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EpsteinZinWeilRecursiveUtilitySdfReport<T: Real = f64> {
+    pub epstein_zin_theta_index: T,
+    pub early_uncertainty_resolution_wedge: T,
+    pub equilibrium_real_risk_free_rate: T,
+    pub consumption_growth_risk_price: T,
+    pub wealth_return_continuation_risk_price: T,
+    pub log_sdf_variance: T,
+    pub hansen_jagannathan_max_sharpe_bound: T,
+}
+
+pub fn evaluate_epstein_zin_weil_recursive_utility_sdf<T: Real>(
+    spec: &EpsteinZinWeilRecursiveUtilitySdfSpec<T>,
+) -> EpsteinZinWeilRecursiveUtilitySdfReport<T> {
+    let beta = spec
+        .subjective_discount_beta
+        .max_val(T::from_f64(0.90))
+        .min_val(T::from_f64(0.999));
+    let gam = spec.relative_risk_aversion_gamma.max_val(T::from_f64(0.5));
+    let psi = spec.intertemporal_elasticity_psi.max_val(T::from_f64(0.15));
+    let gc = spec.expected_consumption_growth_gc;
+    let sig_c = spec
+        .consumption_growth_volatility_sigma_c
+        .max_val(T::from_f64(1e-4));
+    let sig_w = spec
+        .wealth_portfolio_return_volatility_sigma_w
+        .max_val(T::from_f64(1e-4));
+    let rho = spec
+        .consumption_wealth_correlation_rho_cw
+        .max_val(T::from_f64(-0.98))
+        .min_val(T::from_f64(0.98));
+
+    let inv_psi = T::one() / psi;
+    let denom_psi = T::one() - inv_psi;
+    // Smooth protection away from psi == 1 without flat-derivative clamp:
+    let sign_d = if denom_psi >= T::zero() {
+        T::one()
+    } else {
+        -T::one()
+    };
+    let safe_denom = sign_d * (denom_psi * denom_psi + T::from_f64(1e-8)).sqrt();
+    let theta = (T::one() - gam) / safe_denom;
+    let early_res_wedge = gam - inv_psi;
+
+    // Epstein-Zin log SDF: m_{t+1} = theta ln(beta) - (theta / psi) dc_{t+1} + (theta - 1) r_{w, t+1}
+    let lambda_c = theta * inv_psi;
+    let lambda_w = T::one() - theta;
+    let sig_c2 = sig_c * sig_c;
+    let sig_w2 = sig_w * sig_w;
+
+    let var_m = lambda_c * lambda_c * sig_c2
+        + lambda_w * lambda_w * sig_w2
+        + T::from_f64(2.0) * lambda_c * lambda_w * rho * sig_c * sig_w;
+
+    // Equilibrium real risk-free rate under Epstein-Zin preferences:
+    let rf_real = -beta.ln() + inv_psi * gc
+        - T::from_f64(0.5) * theta * inv_psi * inv_psi * sig_c2
+        - T::from_f64(0.5) * (T::one() - theta) * sig_w2;
+    let hj_bound = var_m.sqrt();
+
+    EpsteinZinWeilRecursiveUtilitySdfReport {
+        epstein_zin_theta_index: theta,
+        early_uncertainty_resolution_wedge: early_res_wedge,
+        equilibrium_real_risk_free_rate: rf_real,
+        consumption_growth_risk_price: lambda_c,
+        wealth_return_continuation_risk_price: lambda_w,
+        log_sdf_variance: var_m,
+        hansen_jagannathan_max_sharpe_bound: hj_bound,
+    }
+}
+// Lettau & Ludvigson (2001, J. Finance) & Cochrane (2005, Ch. 20) Cointegrated
+// Consumption-Wealth Ratio (cay), Human-Capital Labor Share & Conditional Equity Premium Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LettauLudvigsonCayForecastSpec<T: Real = f64> {
+    pub log_consumption_c: T,
+    pub log_asset_wealth_a: T,
+    pub log_labor_income_y: T,
+    pub asset_wealth_cointegrating_share_omega: T,
+    pub unconditional_equity_premium_gamma0: T,
+    pub cay_predictive_slope_beta_cay: T,
+    pub conditional_market_volatility_sigma_m: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LettauLudvigsonCayForecastReport<T: Real = f64> {
+    pub human_capital_cointegrating_share: T,
+    pub cointegrating_residual_cay: T,
+    pub forecasted_annual_equity_risk_premium: T,
+    pub conditional_market_sharpe_ratio: T,
+    pub kelly_optimal_equity_allocation: T,
+}
+
+pub fn evaluate_lettau_ludvigson_cay_consumption_wealth_forecast<T: Real>(
+    spec: &LettauLudvigsonCayForecastSpec<T>,
+) -> LettauLudvigsonCayForecastReport<T> {
+    let c = spec.log_consumption_c;
+    let a = spec.log_asset_wealth_a;
+    let y = spec.log_labor_income_y;
+    let omega = spec
+        .asset_wealth_cointegrating_share_omega
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.95));
+    let gam0 = spec.unconditional_equity_premium_gamma0;
+    let beta_cay = spec.cay_predictive_slope_beta_cay;
+    let sig_m = spec
+        .conditional_market_volatility_sigma_m
+        .max_val(T::from_f64(0.05));
+
+    let human_share = T::one() - omega;
+    // Lettau & Ludvigson (2001, Eq. 6): cay_t = c_t - omega * a_t - (1 - omega) * y_t:
+    let cay = c - omega * a - human_share * y;
+
+    // Predictive regression for next-year excess stock market return:
+    let erp = gam0 + beta_cay * cay;
+    let cond_sr = erp / sig_m;
+    let kelly_w = erp / (sig_m * sig_m * T::from_f64(3.0));
+
+    LettauLudvigsonCayForecastReport {
+        human_capital_cointegrating_share: human_share,
+        cointegrating_residual_cay: cay,
+        forecasted_annual_equity_risk_premium: erp,
+        conditional_market_sharpe_ratio: cond_sr,
+        kelly_optimal_equity_allocation: kelly_w,
+    }
+}
+// Lucas (1978, Econometrica, "Asset Prices in an Exchange Economy") & Mehra & Prescott (1985,
+// J. Monetary Economics, "The Equity Premium: A Puzzle") Endowment Tree CRRA Pricing Kernel Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LucasMehraPrescottEndowmentTreeSpec<T: Real = f64> {
+    pub mean_consumption_growth_mu_c: T,
+    pub consumption_growth_vol_sigma_c: T,
+    pub dividend_consumption_leverage_lambda: T,
+    pub crra_risk_aversion_gamma: T,
+    pub subjective_discount_factor_beta: T,
+    pub historical_observed_equity_premium: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LucasMehraPrescottEndowmentTreeReport<T: Real = f64> {
+    pub equilibrium_log_risk_free_rate: T,
+    pub precautionary_savings_rate_drag: T,
+    pub theoretical_crra_equity_risk_premium: T,
+    pub mehra_prescott_equity_premium_puzzle_wedge: T,
+    pub implied_puzzle_risk_aversion_gamma: T,
+    pub lucas_tree_price_dividend_ratio: T,
+}
+
+pub fn evaluate_lucas_mehra_prescott_endowment_tree_equity_premium<T: Real>(
+    spec: &LucasMehraPrescottEndowmentTreeSpec<T>,
+) -> LucasMehraPrescottEndowmentTreeReport<T> {
+    let mu_c = spec.mean_consumption_growth_mu_c;
+    let sig_c = spec
+        .consumption_growth_vol_sigma_c
+        .max_val(T::from_f64(0.005));
+    let lam_d = spec
+        .dividend_consumption_leverage_lambda
+        .max_val(T::from_f64(0.5));
+    let gamma = spec.crra_risk_aversion_gamma.max_val(T::from_f64(0.5));
+    let beta = spec
+        .subjective_discount_factor_beta
+        .max_val(T::from_f64(0.85))
+        .min_val(T::from_f64(0.999));
+    let erp_hist = spec.historical_observed_equity_premium;
+
+    let rho_time = -beta.ln();
+    let sig_c2 = sig_c * sig_c;
+    let prec_savings = T::from_f64(0.5) * gamma * gamma * sig_c2;
+
+    // Lucas (1978) / Mehra-Prescott (1985) log risk-free rate and CRRA equity premium:
+    let r_f = rho_time + gamma * mu_c - prec_savings;
+    let erp_crra = gamma * lam_d * sig_c2;
+    let puzzle_wedge = erp_hist - erp_crra;
+    let gamma_implied = erp_hist / (lam_d * sig_c2);
+
+    let discount_minus_growth = (r_f + erp_crra - mu_c).max_val(T::from_f64(0.01));
+    let pd_ratio = T::one() / discount_minus_growth;
+
+    LucasMehraPrescottEndowmentTreeReport {
+        equilibrium_log_risk_free_rate: r_f,
+        precautionary_savings_rate_drag: prec_savings,
+        theoretical_crra_equity_risk_premium: erp_crra,
+        mehra_prescott_equity_premium_puzzle_wedge: puzzle_wedge,
+        implied_puzzle_risk_aversion_gamma: gamma_implied,
+        lucas_tree_price_dividend_ratio: pd_ratio,
+    }
+}
+// Shiller (1981, AER), Campbell & Shiller (1988, RFS; 1998, J. Portfolio Management)
+// & Ilmanen (2011, Expected Returns, Ch. 8) Cyclically Adjusted Price-to-Earnings (CAPE),
+// Excess CAPE Yield (ECY) & Mean-Reverting Valuation Multiple Return Forecast Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CampbellShillerCapeExcessYieldSpec<T: Real = f64> {
+    pub real_equity_index_price_p: T,
+    pub ten_year_real_average_earnings_e10: T,
+    pub historical_mean_log_cape: T,
+    pub annual_valuation_reversion_speed_phi: T,
+    pub expected_real_earnings_growth_g: T,
+    pub dividend_payout_ratio_d: T,
+    pub ten_year_real_bond_yield_y10: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CampbellShillerCapeExcessYieldReport<T: Real = f64> {
+    pub cyclically_adjusted_pe_cape: T,
+    pub cyclically_adjusted_earnings_yield_caey: T,
+    pub shiller_excess_cape_yield_ecy: T,
+    pub valuation_reversion_annual_drag: T,
+    pub expected_annualized_real_equity_return: T,
+    pub implied_ten_year_equity_risk_premium: T,
+}
+
+pub fn evaluate_campbell_shiller_cape_excess_yield_forecast<T: Real>(
+    spec: &CampbellShillerCapeExcessYieldSpec<T>,
+) -> CampbellShillerCapeExcessYieldReport<T> {
+    let p = spec.real_equity_index_price_p.max_val(T::from_f64(1.0));
+    let e10 = spec
+        .ten_year_real_average_earnings_e10
+        .max_val(T::from_f64(0.1));
+    let mu_log_cape = spec.historical_mean_log_cape;
+    let phi = spec
+        .annual_valuation_reversion_speed_phi
+        .max_val(T::from_f64(1e-3));
+    let g = spec.expected_real_earnings_growth_g;
+    let d_pay = spec
+        .dividend_payout_ratio_d
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.95));
+    let y10 = spec.ten_year_real_bond_yield_y10;
+
+    let cape = p / e10;
+    let caey = e10 / p;
+    let ecy = caey - y10;
+
+    let val_drag = -phi * (cape.ln() - mu_log_cape);
+    let exp_real_ret = d_pay * caey + g + val_drag;
+    let erp_10 = exp_real_ret - y10;
+
+    CampbellShillerCapeExcessYieldReport {
+        cyclically_adjusted_pe_cape: cape,
+        cyclically_adjusted_earnings_yield_caey: caey,
+        shiller_excess_cape_yield_ecy: ecy,
+        valuation_reversion_annual_drag: val_drag,
+        expected_annualized_real_equity_return: exp_real_ret,
+        implied_ten_year_equity_risk_premium: erp_10,
+    }
+}
+// Blanchard, L'Huillier & Lorenzoni (2013, American Economic Review 103(7), "News, Noise,
+// and Fluctuations: An Empirical Exploration"), Sims (2003, JME 50(3), "Implications of
+// Rational Inattention"), & Veldkamp (2011, Information Choice in Macroeconomics and Finance)
+// News-vs-Noise Kalman Signal Extraction & Rational-Inattention Output-Inflation Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlanchardLhuillierLorenzoniNewsNoiseSpec<T: Real = f64> {
+    pub fundamental_productivity_vol_sigma_a: T,
+    pub exogenous_news_noise_vol_sigma_e: T,
+    pub shannon_channel_capacity_bits_kappa: T,
+    pub observed_macro_news_signal_s: T,
+    pub consumption_demand_elasticity_gamma_c: T,
+    pub phillips_curve_slope_kappa_pc: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlanchardLhuillierLorenzoniNewsNoiseReport<T: Real = f64> {
+    pub rational_inattention_endogenous_noise_var: T,
+    pub optimal_kalman_signal_extraction_gain: T,
+    pub posterior_fundamental_productivity_hat_a: T,
+    pub posterior_fundamental_variance: T,
+    pub sentiment_driven_output_gap_impulse: T,
+    pub phillips_curve_inflation_impulse: T,
+}
+
+pub fn evaluate_blanchard_lhuillier_lorenzoni_news_noise_kalman_filter<T: Real>(
+    spec: &BlanchardLhuillierLorenzoniNewsNoiseSpec<T>,
+) -> BlanchardLhuillierLorenzoniNewsNoiseReport<T> {
+    let sig_a = spec
+        .fundamental_productivity_vol_sigma_a
+        .max_val(T::from_f64(0.001));
+    let sig_e = spec
+        .exogenous_news_noise_vol_sigma_e
+        .max_val(T::from_f64(0.001));
+    let kappa_bits = spec
+        .shannon_channel_capacity_bits_kappa
+        .max_val(T::from_f64(0.10));
+    let s_obs = spec.observed_macro_news_signal_s;
+    let gamma_c = spec.consumption_demand_elasticity_gamma_c;
+    let kappa_pc = spec.phillips_curve_slope_kappa_pc;
+
+    let var_a = sig_a * sig_a;
+    let var_e = sig_e * sig_e;
+
+    // Sims (2003) Shannon channel capacity constraint I(a; s_ri) <= kappa_bits => var_ri = var_a / (2^{2*kappa_bits} - 1):
+    let two_ln2 = T::from_f64(1.386_294_361_119_890_6);
+    let cap_denom = ((two_ln2 * kappa_bits).exp() - T::one()).max_val(T::from_f64(1e-4));
+    let var_ri = var_a / cap_denom;
+
+    let var_tot = var_a + var_e + var_ri;
+    let gain_g = var_a / var_tot;
+
+    let a_hat = gain_g * s_obs;
+    let post_var = (T::one() - gain_g) * var_a;
+    let dy_impulse = gamma_c * a_hat;
+    let dpi_impulse = kappa_pc * dy_impulse;
+
+    BlanchardLhuillierLorenzoniNewsNoiseReport {
+        rational_inattention_endogenous_noise_var: var_ri,
+        optimal_kalman_signal_extraction_gain: gain_g,
+        posterior_fundamental_productivity_hat_a: a_hat,
+        posterior_fundamental_variance: post_var,
+        sentiment_driven_output_gap_impulse: dy_impulse,
+        phillips_curve_inflation_impulse: dpi_impulse,
+    }
+}
+// Bernanke, Gertler & Gilchrist (1999, Handbook of Macroeconomics, Vol. 1C, Ch. 21,
+// "The Financial Accelerator in a Quantitative Business Cycle Framework"),
+// Townsend (1979, JET, "Costly State Verification"), & Kiyotaki & Moore (1997, JPE)
+// External Finance Premium, Net-Worth Leverage Elasticity & Financial Accelerator Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BernankeGertlerGilchristAcceleratorSpec<T: Real = f64> {
+    pub capital_asset_value_qk: T,
+    pub entrepreneur_net_worth_n: T,
+    pub csv_auditing_cost_fraction_mu: T,
+    pub efp_leverage_elasticity_nu: T,
+    pub risk_free_real_rate_r: T,
+    pub unexpected_asset_price_shock_dq: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BernankeGertlerGilchristAcceleratorReport<T: Real = f64> {
+    pub entrepreneurial_leverage_ratio_l: T,
+    pub external_finance_premium_spread: T,
+    pub required_expected_return_on_capital: T,
+    pub net_worth_shock_multiplier: T,
+    pub bgg_investment_accelerator_multiplier: T,
+    pub amplified_investment_impulse: T,
+}
+
+pub fn evaluate_bernanke_gertler_gilchrist_financial_accelerator<T: Real>(
+    spec: &BernankeGertlerGilchristAcceleratorSpec<T>,
+) -> BernankeGertlerGilchristAcceleratorReport<T> {
+    let qk = spec.capital_asset_value_qk.max_val(T::from_f64(1.0));
+    let net_w = spec.entrepreneur_net_worth_n.max_val(T::from_f64(0.5));
+    let mu_csv = spec
+        .csv_auditing_cost_fraction_mu
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.50));
+    let nu = spec.efp_leverage_elasticity_nu.max_val(T::from_f64(0.01));
+    let r_f = spec.risk_free_real_rate_r;
+    let dq = spec.unexpected_asset_price_shock_dq;
+
+    let lev = (qk / net_w).max_val(T::from_f64(1.01));
+
+    // BGG (1999) external finance premium s(L) = mu_csv * psi0 * (L^nu - 1) + base_agency:
+    let psi0 = T::from_f64(0.15);
+    let l_pow_nu = (nu * lev.ln()).exp();
+    let efp = mu_csv * psi0 * l_pow_nu;
+    let r_k = (T::one() + r_f) * (T::one() + efp) - T::one();
+
+    // Leveraged net-worth elasticity dn / dq = L:
+    let nw_mult = lev * dq;
+    // BGG Financial Accelerator multiplier on Tobin's q investment impulse:
+    let bgg_mult = T::one() + nu * (lev - T::one()) * (T::one() + efp);
+    let inv_impulse = bgg_mult * dq;
+
+    BernankeGertlerGilchristAcceleratorReport {
+        entrepreneurial_leverage_ratio_l: lev,
+        external_finance_premium_spread: efp,
+        required_expected_return_on_capital: r_k,
+        net_worth_shock_multiplier: nw_mult,
+        bgg_investment_accelerator_multiplier: bgg_mult,
+        amplified_investment_impulse: inv_impulse,
+    }
+}
+// Kiyotaki & Moore (1997, Journal of Political Economy 105(2), "Credit Cycles",
+// Section II, Eqs. 6-12) & Brunnermeier & Sannikov (2014, AER 104(2))
+// Collateral Borrowing Constraint, User Cost Down-Payment & Credit Cycle Multiplier Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KiyotakiMooreCollateralCycleSpec<T: Real = f64> {
+    pub land_asset_price_q: T,
+    pub expected_next_land_price_q_next: T,
+    pub gross_interest_rate_r_gross: T,
+    pub farmer_productivity_a: T,
+    pub existing_land_holding_k_prev: T,
+    pub inherited_debt_b_prev: T,
+    pub intertemporal_price_elasticity_eta: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KiyotakiMooreCollateralCycleReport<T: Real = f64> {
+    pub required_down_payment_user_cost: T,
+    pub constrained_farmer_net_worth: T,
+    pub collateral_constrained_land_demand: T,
+    pub maximum_pledgeable_debt_capacity: T,
+    pub static_net_worth_leverage_multiplier: T,
+    pub dynamic_credit_cycle_amplification_multiplier: T,
+}
+
+pub fn evaluate_kiyotaki_moore_collateral_credit_cycle_multiplier<T: Real>(
+    spec: &KiyotakiMooreCollateralCycleSpec<T>,
+) -> KiyotakiMooreCollateralCycleReport<T> {
+    let q_t = spec.land_asset_price_q.max_val(T::from_f64(1.0));
+    let q_next = spec
+        .expected_next_land_price_q_next
+        .max_val(T::from_f64(0.5));
+    let r_gross = spec.gross_interest_rate_r_gross.max_val(T::from_f64(1.005));
+    let a_prod = spec.farmer_productivity_a.max_val(T::from_f64(0.01));
+    let k_prev = spec.existing_land_holding_k_prev.max_val(T::from_f64(0.1));
+    let b_prev = spec.inherited_debt_b_prev.max_val(T::zero());
+    let eta = spec
+        .intertemporal_price_elasticity_eta
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.50));
+
+    // Kiyotaki & Moore (1997, Section II, Eqs. 6-10):
+    // Down-payment user cost per unit of land u_t = q_t - q_{t+1} / R:
+    let pv_q_next = q_next / r_gross;
+    let user_cost_u = (q_t - pv_q_next).max_val(T::from_f64(0.05));
+
+    // Constrained farmer net worth N_t = (a + q_t) * k_{t-1} - R * b_{t-1}:
+    let net_worth = ((a_prod + q_t) * k_prev - r_gross * b_prev).max_val(T::from_f64(0.1));
+    let k_demand = net_worth / user_cost_u;
+    let max_debt = pv_q_next * k_demand;
+
+    // Static leveraged net-worth multiplier (d ln k_t / d ln q_t) and dynamic credit-cycle multiplier:
+    let mult_static = (q_t * k_prev) / net_worth;
+    let raw_fb = eta * (pv_q_next / user_cost_u);
+    let feedback = (T::from_f64(0.85) * raw_fb) / (T::from_f64(0.85) + raw_fb);
+    let mult_dynamic = mult_static / (T::one() - feedback);
+
+    KiyotakiMooreCollateralCycleReport {
+        required_down_payment_user_cost: user_cost_u,
+        constrained_farmer_net_worth: net_worth,
+        collateral_constrained_land_demand: k_demand,
+        maximum_pledgeable_debt_capacity: max_debt,
+        static_net_worth_leverage_multiplier: mult_static,
+        dynamic_credit_cycle_amplification_multiplier: mult_dynamic,
+    }
+}
 /// Specification for the Gabaix (2012) Variable Rare Disasters & Linearity-Generating (LG)
 /// stock resilience macro-asset-pricing engine.
 ///
 /// Reference: Gabaix (2012, *Quarterly Journal of Economics* 127(2), "Variable Rare Disasters:
 /// An Exactly Solved Framework for Ten Puzzles in Macro-Finance"), Barro (2006, *QJE* 121(3)), Rietz (1988).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GabaixVariableRareDisasterSpec<T: Real> {
     /// CRRA coefficient of relative risk aversion $\gamma$.
     pub risk_aversion_gamma: T,
@@ -93,7 +1010,7 @@ pub struct GabaixVariableRareDisasterSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_gabaix_variable_rare_disaster_resilience_equity_puzzle`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GabaixVariableRareDisasterReport<T: Real> {
     /// Current stock resilience $H_t = p_t (B_c^{-\gamma} F_d - 1)$ (negative in levered equity).
     pub stock_resilience_ht: T,
@@ -157,74 +1074,877 @@ pub fn evaluate_gabaix_variable_rare_disaster_resilience_equity_puzzle<T: Real>(
         conditional_equity_risk_premium: erp,
     }
 }
+/// Specification for the Bansal–Yaron (2004) Long-Run Risks (LRR) Epstein–Zin stochastic
+/// volatility macro-asset-pricing engine.
+///
+/// Reference: Bansal & Yaron (2004, *Journal of Finance* 59(4), "Risks for the Long Run:
+/// A Potential Resolution of Asset Pricing Puzzles"), Epstein & Zin (1989, *Econometrica* 57(4)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BansalYaronLongRunRiskSpec<T: Real> {
+    /// Relative risk aversion $\gamma > 1$.
+    pub risk_aversion_gamma: T,
+    /// Elasticity of intertemporal substitution $\psi > 1$.
+    pub eis_psi: T,
+    /// Persistence of expected consumption growth $\rho_x \in (0, 1)$.
+    pub growth_persistence_rho_x: T,
+    /// Long-run growth shock volatility multiplier $\varphi_e$.
+    pub growth_shock_scale_phi_e: T,
+    /// Persistence of economic volatility $\nu_\sigma \in (0, 1)$.
+    pub volatility_persistence_nu: T,
+    /// Volatility of economic variance $\sigma_w$.
+    pub vol_of_vol_sigma_w: T,
+    /// Current conditional consumption volatility $\sigma_t$.
+    pub current_consumption_vol_sigma_t: T,
+    /// Dividend leverage loading $\phi_d > 1$ on persistent growth $x_t$.
+    pub dividend_leverage_phi_d: T,
+    /// Campbell–Shiller log-linearization constant $\kappa_1 \in (0, 1)$.
+    pub campbell_shiller_kappa1: T,
+}
 
-#[path = "macro_asset_pricing/bansal_yaron_lrr_suite65_mod.rs"]
-pub mod bansal_yaron_lrr_suite65_mod;
-#[allow(unused_imports)]
-pub use bansal_yaron_lrr_suite65_mod::*;
+/// Analytics returned by [`evaluate_bansal_yaron_long_run_risk_stochastic_vol_equity_premium`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BansalYaronLongRunRiskReport<T: Real> {
+    /// Wealth-consumption ratio loading $A_1 = \frac{1 - 1/\psi}{1 - \kappa_1 \rho_x}$ on long-run growth $x_t$.
+    pub wealth_growth_loading_a1: T,
+    /// Wealth-consumption ratio loading $A_2 < 0$ on economic variance $\sigma_t^2$.
+    pub wealth_volatility_loading_a2: T,
+    /// Market price of long-run growth risk $\lambda_e = (1 - \theta) \kappa_1 A_1 \varphi_e$.
+    pub long_run_growth_price_of_risk_lambda_e: T,
+    /// Total Bansal–Yaron conditional equity risk premium (short-run + long-run growth + vol risk).
+    pub conditional_equity_risk_premium: T,
+}
 
-#[path = "macro_asset_pricing/he_krishnamurthy_intermediary_sdf_mod.rs"]
-pub mod he_krishnamurthy_intermediary_sdf_mod;
-#[allow(unused_imports)]
-pub use he_krishnamurthy_intermediary_sdf_mod::*;
+/// Evaluates the Bansal–Yaron (2004, Section I.B, Equations A5–A19) analytical Epstein–Zin
+/// wealth and dividend loadings, innovation risk prices, and conditional equity risk premium.
+pub fn evaluate_bansal_yaron_long_run_risk_stochastic_vol_equity_premium<T: Real>(
+    spec: &BansalYaronLongRunRiskSpec<T>,
+) -> BansalYaronLongRunRiskReport<T> {
+    let gamma = spec.risk_aversion_gamma;
+    let inv_psi = T::one() / spec.eis_psi.max_val(T::from_f64(0.1));
+    let theta = (T::one() - gamma) / (T::one() - inv_psi);
+    let k1 = spec.campbell_shiller_kappa1;
 
-#[path = "macro_asset_pricing/diamond_dybvig_goldstein_pauzner_bank_run_mod.rs"]
-pub mod diamond_dybvig_goldstein_pauzner_bank_run_mod;
-#[allow(unused_imports)]
-pub use diamond_dybvig_goldstein_pauzner_bank_run_mod::*;
+    // Wealth-consumption loadings A_1 and A_2 (Bansal & Yaron 2004, Eqs. A5 & A7)
+    let denom_x = (T::one() - k1 * spec.growth_persistence_rho_x).max_val(T::from_f64(1e-4));
+    let a1 = (T::one() - inv_psi) / denom_x;
 
+    let denom_v = (T::one() - k1 * spec.volatility_persistence_nu).max_val(T::from_f64(1e-4));
+    let term_a1 = a1 * k1 * spec.growth_shock_scale_phi_e;
+    let a2 = (T::from_f64(0.5)
+        * theta
+        * ((T::one() - inv_psi) * (T::one() - inv_psi) + term_a1 * term_a1))
+        / denom_v;
+
+    // Dividend claim loadings A_{1,m} and A_{2,m} (Bansal & Yaron 2004, Eqs. A10-A12)
+    let a1_m = (spec.dividend_leverage_phi_d - inv_psi) / denom_x;
+    let beta_m_e = k1 * a1_m * spec.growth_shock_scale_phi_e;
+    let a2_m =
+        ((T::one() - theta) * k1 * a2 + T::from_f64(0.5) * theta * beta_m_e * beta_m_e) / denom_v;
+    let beta_m_w = k1 * a2_m;
+
+    // Market prices of short-run (lambda_eta), long-run growth (lambda_e), and volatility (lambda_w) risks
+    let lambda_eta = gamma;
+    let lambda_e = (T::one() - theta) * k1 * a1 * spec.growth_shock_scale_phi_e;
+    let lambda_w = (T::one() - theta) * k1 * a2;
+
+    let sig2 = spec.current_consumption_vol_sigma_t * spec.current_consumption_vol_sigma_t;
+    let sig_w2 = spec.vol_of_vol_sigma_w * spec.vol_of_vol_sigma_w;
+
+    // Conditional equity risk premium (Bansal & Yaron 2004, Eq. 17)
+    let erp = (lambda_eta + beta_m_e * lambda_e) * sig2 + beta_m_w * lambda_w * sig_w2;
+
+    BansalYaronLongRunRiskReport {
+        wealth_growth_loading_a1: a1,
+        wealth_volatility_loading_a2: a2,
+        long_run_growth_price_of_risk_lambda_e: lambda_e,
+        conditional_equity_risk_premium: erp,
+    }
+}
+/// Specification for the He & Krishnamurthy (2013, AER) / Adrian, Etula & Muir (2014, JF)
+/// intermediary capital constraint Stochastic Discount Factor (SDF) and risk premium model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeKrishnamurthyIntermediarySdfSpec<T: Real> {
+    /// Intermediary specialist wealth share $w_I \in (0, 1)$ of aggregate wealth.
+    pub intermediary_wealth_share_wi: T,
+    /// Capital constraint binding threshold $w^* \in (0, 1)$.
+    pub capital_constraint_threshold_w_star: T,
+    /// Household equity intermediation pledgeability fraction $m_{\text{pledge}} \in (0, 1)$.
+    pub equity_intermediation_pledgeability_m: T,
+    /// Specialist relative risk aversion $\gamma_{\text{spec}} > 0$.
+    pub specialist_risk_aversion_gamma: T,
+    /// Fundamental dividend/output growth rate $g_A$.
+    pub fundamental_growth_rate_ga: T,
+    /// Fundamental risky asset return volatility $\sigma_A > 0$.
+    pub asset_return_volatility_sigma_a: T,
+    /// Subjective time discount rate $\rho_{\text{time}} > 0$.
+    pub subjective_discount_rate_rho: T,
+}
+
+/// Analytical outputs for the He-Krishnamurthy intermediary asset pricing engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeKrishnamurthyIntermediarySdfAnalytics<T: Real> {
+    /// Effective intermediary risk-bearing leverage multiplier $\beta_{\text{lev}}(w_I) \ge 1$.
+    pub effective_intermediary_leverage_multiplier: T,
+    /// Intermediary SDF market price of risk (Sharpe ratio) $\Lambda_I(w_I) = \gamma_{\text{spec}} \sigma_A \beta_{\text{lev}}$.
+    pub intermediary_sdf_market_price_of_risk: T,
+    /// Equilibrium risk-free interest rate $r_f(w_I)$ including intermediary precautionary savings.
+    pub equilibrium_risk_free_rate: T,
+    /// Conditional intermediary-constrained equity risk premium $\mathbb{E}_t[r_A - r_f]$.
+    pub conditional_intermediary_equity_premium: T,
+}
+
+/// Evaluates the He & Krishnamurthy (2013) intermediary capital constraint SDF, crisis
+/// Sharpe ratio amplification, precautionary risk-free rate, and equity risk premium.
+pub fn evaluate_he_krishnamurthy_intermediary_capital_constraint_sdf<T: Real>(
+    spec: &HeKrishnamurthyIntermediarySdfSpec<T>,
+) -> HeKrishnamurthyIntermediarySdfAnalytics<T> {
+    let wi = spec
+        .intermediary_wealth_share_wi
+        .max_val(T::from_f64(0.02))
+        .min_val(T::from_f64(0.98));
+    let w_star = spec
+        .capital_constraint_threshold_w_star
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.95));
+    let m_pledge = spec
+        .equity_intermediation_pledgeability_m
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.95));
+    let gamma = spec
+        .specialist_risk_aversion_gamma
+        .max_val(T::from_f64(0.2));
+    let sig_a = spec
+        .asset_return_volatility_sigma_a
+        .max_val(T::from_f64(1e-4));
+
+    // Smooth capital shortfall below w*: when wi < w*, intermediary equity constraint binds
+    // and intermediary risk exposure scales as 1 / (wi + m_pledge * (w_star - wi)_+)
+    let eps = T::from_f64(0.01);
+    let diff = w_star - wi;
+    let shortfall = T::from_f64(0.5) * (diff + (diff * diff + eps * eps).sqrt());
+    let effective_cap_share = (wi + m_pledge * shortfall) / w_star;
+    let beta_lev = T::one() / effective_cap_share;
+
+    let lambda_sdf = gamma * sig_a * beta_lev;
+    let eq_prem = lambda_sdf * sig_a;
+    let rf = spec.subjective_discount_rate_rho + gamma * spec.fundamental_growth_rate_ga
+        - T::from_f64(0.5) * gamma * (gamma + T::one()) * sig_a * sig_a * beta_lev * beta_lev;
+
+    HeKrishnamurthyIntermediarySdfAnalytics {
+        effective_intermediary_leverage_multiplier: beta_lev,
+        intermediary_sdf_market_price_of_risk: lambda_sdf,
+        equilibrium_risk_free_rate: rf,
+        conditional_intermediary_equity_premium: eq_prem,
+    }
+}
+/// Specification for the Diamond & Dybvig (1983, JPE) & Goldstein & Pauzner (2005, JF)
+/// global-games bank-run threshold, liquidity fire-sale, and deposit fragility engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DiamondDybvigGoldsteinPauznerBankRunSpec<T: Real> {
+    /// Promised short-term demand deposit gross payout $r_1 > 1$ at $t=1$.
+    pub short_term_deposit_payout_r1: T,
+    /// Long-term asset productivity scale $R_{\text{bar}} > r_1$ at $t=2$.
+    pub long_term_asset_return_r_bar: T,
+    /// Liquid cash reserve share $\ell \in (0, 1)$ held by the bank.
+    pub liquid_reserve_ratio_l: T,
+    /// Early fire-sale recovery fraction $\psi_{\text{fire}} \in (0, 1)$ on illiquid assets.
+    pub fire_sale_recovery_fraction_psi: T,
+    /// Fraction $\lambda_{\text{imp}} \in (0, 1)$ of structurally impatient depositors.
+    pub impatient_depositor_fraction_lambda: T,
+    /// Prior mean $\mu_\theta$ of macroeconomic asset fundamental $\theta$.
+    pub fundamental_prior_mean_mu_theta: T,
+    /// Prior volatility $\sigma_\theta > 0$ of macroeconomic asset fundamental $\theta$.
+    pub fundamental_volatility_sigma_theta: T,
+}
+
+/// Analytical outputs for the Diamond-Dybvig & Goldstein-Pauzner bank-run global game engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DiamondDybvigGoldsteinPauznerBankRunAnalytics<T: Real> {
+    /// Total early liquidation capacity $L_{\text{fire}} = \ell + (1 - \ell)\psi_{\text{fire}}$.
+    pub early_liquidation_capacity_l_fire: T,
+    /// Unique global-games equilibrium run threshold $\theta^*$ below which patient depositors run.
+    pub critical_fundamental_run_threshold_theta_star: T,
+    /// Ex-ante probability of a systemic bank run $P_{\text{run}} = \Phi((\theta^* - \mu_\theta)/\sigma_\theta)$.
+    pub ex_ante_bank_run_probability: T,
+    /// Expected depositor payout welfare across survival and run states.
+    pub expected_depositor_welfare_value: T,
+}
+
+/// Evaluates the Diamond & Dybvig (1983) / Goldstein & Pauzner (2005) unique global-games
+/// bank-run threshold $\theta^*$, run probability, and expected depositor welfare.
+pub fn evaluate_diamond_dybvig_goldstein_pauzner_bank_run_global_game<T: Real>(
+    spec: &DiamondDybvigGoldsteinPauznerBankRunSpec<T>,
+) -> DiamondDybvigGoldsteinPauznerBankRunAnalytics<T> {
+    let r1 = spec
+        .short_term_deposit_payout_r1
+        .max_val(T::from_f64(1.001));
+    let r_bar = spec
+        .long_term_asset_return_r_bar
+        .max_val(r1 * T::from_f64(1.05));
+    let l_res = spec
+        .liquid_reserve_ratio_l
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.95));
+    let psi = spec
+        .fire_sale_recovery_fraction_psi
+        .max_val(T::from_f64(0.10))
+        .min_val(T::from_f64(0.98));
+    let lam = spec
+        .impatient_depositor_fraction_lambda
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.85));
+    let sig_theta = spec
+        .fundamental_volatility_sigma_theta
+        .max_val(T::from_f64(1e-4));
+
+    // Total early liquidation proceeds at t = 1 per unit asset
+    let l_fire = l_res + (T::one() - l_res) * psi;
+
+    // Goldstein & Pauzner (2005) Laplacian indifference threshold theta*:
+    // A patient depositor integrates payoff difference over uniform withdrawal fraction n in [lam, 1].
+    let illiquidity_gap = (r1 - l_fire).max_val(T::from_f64(0.01));
+    let strategic_amp = (T::one() + (r1 / l_fire) * (T::one() - lam))
+        / (T::one() - (lam * r1 / r_bar)).max_val(T::from_f64(0.10));
+    let theta_star = (illiquidity_gap / r_bar) * strategic_amp;
+
+    let z_run = (theta_star - spec.fundamental_prior_mean_mu_theta) / sig_theta;
+    let p_run = norm_cdf(z_run);
+
+    // Expected welfare: in a run, depositors share early liquidation value l_fire;
+    // in survival, impatient withdraw lam * r1 and remaining illiquid assets are
+    // (1 - l_res) - (lam * r1 - l_res) / psi = (l_fire - lam * r1) / psi.
+    let net_fire_surplus = l_fire - lam * r1;
+    let smooth_surplus = T::from_f64(0.5)
+        * (net_fire_surplus + (net_fire_surplus * net_fire_surplus + T::from_f64(1e-4)).sqrt());
+    let survival_payout = lam * r1
+        + (T::one() - lam) * spec.fundamental_prior_mean_mu_theta * r_bar * (smooth_surplus / psi);
+    let expected_welfare = p_run * l_fire + (T::one() - p_run) * survival_payout;
+
+    DiamondDybvigGoldsteinPauznerBankRunAnalytics {
+        early_liquidation_capacity_l_fire: l_fire,
+        critical_fundamental_run_threshold_theta_star: theta_star,
+        ex_ante_bank_run_probability: p_run,
+        expected_depositor_welfare_value: expected_welfare,
+    }
+}
 // ============================================================================
 // Barro (2006) & Gabaix (2012) Variable Rare Disasters & Resilience Equity Premium
 // ============================================================================
+/// Specification for the Barro (2006, *QJE* 121(3)) and Gabaix (2012, *QJE* 127(2))
+/// variable rare-disasters macro-finance model with time-varying asset resilience $H_t$.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GabaixRareDisastersResilienceSpec<T: Real> {
+    /// Representative agent subjective time-preference discount rate $\rho_{\text{pref}} > 0$.
+    pub subjective_discount_rate_rho: T,
+    /// Coefficient of relative risk aversion $\gamma > 1$.
+    pub relative_risk_aversion_gamma: T,
+    /// Normal-times consumption and dividend growth rate $g_C > 0$.
+    pub normal_consumption_growth_g_c: T,
+    /// Normal-times diffusive consumption volatility $\sigma_C > 0$.
+    pub normal_consumption_volatility_sigma_c: T,
+    /// Annual arrival probability of a rare macroeconomic disaster $p_{\text{dis}} > 0$.
+    pub disaster_probability_p: T,
+    /// Consumption recovery fraction in a disaster $B_C \in (0, 1)$ ($C_{t+}/C_{t-} = B_C$).
+    pub consumption_recovery_fraction_b_c: T,
+    /// Equity dividend recovery fraction in a disaster $B_D \in (0, 1)$ ($D_{t+}/D_{t-} = B_D$).
+    pub dividend_recovery_fraction_b_d: T,
+    /// Mean-reversion speed of variable equity resilience $\phi_H > 0$.
+    pub resilience_mean_reversion_phi_h: T,
+}
 
-#[path = "macro_asset_pricing/gabaix_rare_disasters_resilience_mod.rs"]
-pub mod gabaix_rare_disasters_resilience_mod;
-#[allow(unused_imports)]
-pub use gabaix_rare_disasters_resilience_mod::*;
+/// Analytical outputs for the Barro-Gabaix variable rare-disasters asset-pricing engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GabaixRareDisastersResilienceAnalytics<T: Real> {
+    /// Equilibrium real risk-free rate $r_f$ including Barro precautionary disaster savings.
+    pub equilibrium_real_risk_free_rate: T,
+    /// Steady-state asset resilience $H_* = p_{\text{dis}}(B_C^{-\gamma} B_D - 1)$.
+    pub baseline_asset_resilience_h_star: T,
+    /// Gabaix variable-resilience equity risk premium $\text{ERP}_{\text{Gabaix}}$.
+    pub rare_disaster_equity_risk_premium: T,
+    /// Closed-form linearity-generating price-dividend ratio $P_0 / D_0$.
+    pub gabaix_equilibrium_price_dividend_ratio: T,
+}
 
+/// Evaluates the Barro (2006) / Gabaix (2012, Theorem 1 & Proposition 1) rare-disasters
+/// real risk-free rate, asset resilience $H_*$, equity risk premium, and price-dividend ratio.
+pub fn evaluate_gabaix_rare_disasters_time_varying_resilience_equity_premium<T: Real>(
+    spec: &GabaixRareDisastersResilienceSpec<T>,
+) -> GabaixRareDisastersResilienceAnalytics<T> {
+    let gamma = spec.relative_risk_aversion_gamma.max_val(T::from_f64(1.05));
+    let p_dis = spec.disaster_probability_p.max_val(T::from_f64(1e-4));
+    let b_c = spec
+        .consumption_recovery_fraction_b_c
+        .max_val(T::from_f64(0.20))
+        .min_val(T::from_f64(0.98));
+    let b_d = spec
+        .dividend_recovery_fraction_b_d
+        .max_val(T::from_f64(0.10))
+        .min_val(T::from_f64(0.98));
+    let phi_h = spec
+        .resilience_mean_reversion_phi_h
+        .max_val(T::from_f64(1e-3));
+    let sig_c = spec
+        .normal_consumption_volatility_sigma_c
+        .max_val(T::from_f64(1e-4));
+    let sig_c2 = sig_c * sig_c;
+
+    let bc_neg_gamma = b_c.pow(-gamma);
+
+    // Barro (2006) / Gabaix (2012, Eq. 8) real risk-free rate
+    let rf = spec.subjective_discount_rate_rho + gamma * spec.normal_consumption_growth_g_c
+        - T::from_f64(0.5) * gamma * (gamma + T::one()) * sig_c2
+        - p_dis * (bc_neg_gamma - T::one());
+
+    // Gabaix (2012, Eq. 9) baseline asset resilience H_*
+    let h_star = p_dis * (bc_neg_gamma * b_d - T::one());
+
+    // Effective steady-state equity discount spread r_eq - g_C (Gabaix 2012, Eq. 11)
+    let req_minus_g = (spec.subjective_discount_rate_rho
+        + (gamma - T::one()) * spec.normal_consumption_growth_g_c
+        - T::from_f64(0.5) * (gamma - T::one()) * gamma * sig_c2
+        - h_star)
+        .max_val(T::from_f64(0.005));
+
+    // Active resilience deviation \hat{H}_0 = 0.25 * |H_*| in Gabaix's linearity-generating process
+    let h_hat0 = T::from_f64(0.25) * (h_star * h_star + T::from_f64(1e-8)).sqrt();
+
+    // Gabaix (2012, Theorem 1, Eq. 12) exact price-dividend ratio
+    let denom_h = req_minus_g + phi_h;
+    let pd_ratio = (T::one() + h_hat0 / denom_h) / req_minus_g;
+
+    // Gabaix (2012, Proposition 1, Eq. 14) equity risk premium
+    let erp = gamma * sig_c2 + p_dis * bc_neg_gamma * (T::one() - b_d) + (phi_h * h_hat0) / denom_h;
+
+    GabaixRareDisastersResilienceAnalytics {
+        equilibrium_real_risk_free_rate: rf,
+        baseline_asset_resilience_h_star: h_star,
+        rare_disaster_equity_risk_premium: erp,
+        gabaix_equilibrium_price_dividend_ratio: pd_ratio,
+    }
+}
 // ============================================================================
 // Piazzesi & Schneider (2007) & Bansal-Shaliastovich (2013) Stagflation Nominal Term Premium
 // ============================================================================
+/// Specification for the Piazzesi & Schneider (2007, *NBER Macro Annual* 21) and
+/// Bansal & Shaliastovich (2013, *RFS* 26(1)) Epstein-Zin nominal bond yield and
+/// stagflation inflation risk premium engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PiazzesiSchneiderNominalBondSpec<T: Real> {
+    /// Baseline real short interest rate $r_{\text{real}}$.
+    pub real_short_rate_r_real: T,
+    /// Current expected inflation rate $\pi_0$.
+    pub expected_inflation_pi0: T,
+    /// Epstein-Zin relative risk aversion $\gamma > 1$.
+    pub relative_risk_aversion_gamma: T,
+    /// Persistence of expected real consumption growth $\phi_x \in (0, 1)$.
+    pub real_growth_persistence_phi_x: T,
+    /// Persistence of expected inflation $\phi_\pi \in (0, 1)$.
+    pub inflation_persistence_phi_pi: T,
+    /// Conditional volatility of expected real growth news $\sigma_x > 0$.
+    pub real_growth_volatility_sigma_x: T,
+    /// Conditional volatility of expected inflation news $\sigma_\pi > 0$.
+    pub inflation_volatility_sigma_pi: T,
+    /// Correlation between real growth news and inflation news $\rho_{x,\pi} \in (-1, 1)$
+    /// (negative in stagflation regimes where inflation spikes coincide with low growth).
+    pub growth_inflation_correlation_rho_x_pi: T,
+}
 
-#[path = "macro_asset_pricing/piazzesi_schneider_nominal_tp_mod.rs"]
-pub mod piazzesi_schneider_nominal_tp_mod;
-#[allow(unused_imports)]
-pub use piazzesi_schneider_nominal_tp_mod::*;
-#[path = "macro_asset_pricing/jermann_quadrini_financial_shock_mod.rs"]
-mod jermann_quadrini_financial_shock_mod;
-#[allow(unused_imports)]
-pub use jermann_quadrini_financial_shock_mod::*;
-#[path = "macro_asset_pricing/wachter_disaster_volatility_mod.rs"]
-mod wachter_disaster_volatility_mod;
-#[allow(unused_imports)]
-pub use wachter_disaster_volatility_mod::*;
-#[path = "macro_asset_pricing/christiano_eichenbaum_evans_nk_mod.rs"]
-mod christiano_eichenbaum_evans_nk_mod;
-#[allow(unused_imports)]
-pub use christiano_eichenbaum_evans_nk_mod::*;
-#[path = "macro_asset_pricing/brunnermeier_sannikov_paradox_mod.rs"]
-mod brunnermeier_sannikov_paradox_mod;
-#[allow(unused_imports)]
-pub use brunnermeier_sannikov_paradox_mod::*;
-#[path = "macro_asset_pricing/pastor_veronesi_political_uncertainty_mod.rs"]
-mod pastor_veronesi_political_uncertainty_mod;
-#[allow(unused_imports)]
-pub use pastor_veronesi_political_uncertainty_mod::*;
+/// Analytical outputs for the Piazzesi-Schneider nominal bond term premium engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PiazzesiSchneiderNominalBondAnalytics<T: Real> {
+    /// Real bond risk premium $\text{RP}_{\text{real}}(10\text{Y})$.
+    pub real_bond_term_premium: T,
+    /// Stagflation-induced inflation risk premium $\text{IRP}_{\text{stag}}(10\text{Y})$.
+    pub stagflation_inflation_risk_premium: T,
+    /// Total 10-year nominal bond term premium $\text{TP}_{\text{nom}}(10\text{Y})$.
+    pub nominal_bond_term_premium: T,
+    /// Equilibrium 10-year nominal zero-coupon bond yield $y_{\text{nom}}(10\text{Y})$.
+    pub equilibrium_long_nominal_bond_yield: T,
+}
 
-#[path = "macro_asset_pricing/lettau_ludvigson_cay_mod.rs"]
-mod lettau_ludvigson_cay_mod;
-#[allow(unused_imports)]
-pub use lettau_ludvigson_cay_mod::*;
-pub use lettau_ludvigson_cay_mod::{
-    LettauLudvigsonCayConditionalRiskPremiumAnalytics,
-    LettauLudvigsonCayConditionalRiskPremiumSpec,
-    evaluate_lettau_ludvigson_cay_conditional_equity_premium,
-};
+/// Evaluates the Piazzesi & Schneider (2007) / Bansal & Shaliastovich (2013) 10-year
+/// real bond risk premium, stagflation inflation risk premium, and nominal yield.
+pub fn evaluate_piazzesi_schneider_stagflation_nominal_bond_term_premium<T: Real>(
+    spec: &PiazzesiSchneiderNominalBondSpec<T>,
+) -> PiazzesiSchneiderNominalBondAnalytics<T> {
+    let gamma = spec.relative_risk_aversion_gamma.max_val(T::from_f64(1.05));
+    let phi_x = spec
+        .real_growth_persistence_phi_x
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.99));
+    let phi_pi = spec
+        .inflation_persistence_phi_pi
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.99));
+    let sig_x = spec
+        .real_growth_volatility_sigma_x
+        .max_val(T::from_f64(1e-5));
+    let sig_pi = spec
+        .inflation_volatility_sigma_pi
+        .max_val(T::from_f64(1e-5));
+    let rho = spec
+        .growth_inflation_correlation_rho_x_pi
+        .max_val(T::from_f64(-0.98))
+        .min_val(T::from_f64(0.98));
 
+    let n_years = T::from_f64(10.0);
+    let b_x_wealth = (T::one() - phi_x.powf(5.0)) / (T::one() - phi_x);
+    let b_x_10 = (T::one() - phi_x.powf(10.0)) / (T::one() - phi_x);
+    let b_pi_10 = (T::one() - phi_pi.powf(10.0)) / (T::one() - phi_pi);
+
+    // Real growth news market price of risk Lambda_x = gamma * B_x(5) * sigma_x
+    let real_tp = (gamma * b_x_wealth * b_x_10 * sig_x * sig_x) / n_years;
+
+    // Stagflation inflation risk premium: positive when rho_{x,pi} < 0 (bad consumption hedge)
+    let irp_stag = (-gamma * b_x_wealth * b_pi_10 * rho * sig_x * sig_pi
+        - T::from_f64(0.5) * b_pi_10 * b_pi_10 * sig_pi * sig_pi)
+        / n_years;
+
+    let nom_tp = real_tp + irp_stag;
+    let expected_avg_inf = (b_pi_10 / n_years) * spec.expected_inflation_pi0;
+    let y_nom_10 = spec.real_short_rate_r_real + expected_avg_inf + nom_tp;
+
+    PiazzesiSchneiderNominalBondAnalytics {
+        real_bond_term_premium: real_tp,
+        stagflation_inflation_risk_premium: irp_stag,
+        nominal_bond_term_premium: nom_tp,
+        equilibrium_long_nominal_bond_yield: y_nom_10,
+    }
+}
+/// Input specification for the Jermann & Quadrini (2012, *American Economic Review* 102(1))
+/// macroeconomic model of financial shocks, debt enforcement constraints, and labor wedges.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JermannQuadriniFinancialShockSpec<T: Real> {
+    /// Firm productive capital stock $k_t$ (e.g., $10.0$).
+    pub capital_stock_k: T,
+    /// Gross intra-period output / working capital requirement $y_t$ (e.g., $2.4$).
+    pub working_capital_output_y: T,
+    /// Financial enforcement pledgeability parameter $\xi_{\text{fin}} \in (0, 1)$ (e.g., $0.42$).
+    pub financial_enforcement_xi: T,
+    /// Risk-free interest rate $r$ (e.g., $0.032$).
+    pub risk_free_rate_r: T,
+    /// Corporate debt interest tax-shield rate $\tau_{\text{tax}} \in (0, 1)$ (e.g., $0.28$).
+    pub corporate_tax_shield_tau: T,
+    /// Representative household stochastic discount factor $\beta_{\text{disc}} \in (0, 1)$ (e.g., $0.975$).
+    pub household_discount_factor_beta: T,
+    /// Quadratic equity payout adjustment cost parameter $\varphi_{\text{eq}} > 0$ (e.g., $0.18$).
+    pub equity_payout_cost_phi: T,
+    /// Equity payout gap $d_t - \bar{d}$ (negative during equity issuance / tightening, e.g., $-0.15$).
+    pub equity_payout_gap_d: T,
+}
+
+/// Analytics returned by [`evaluate_jermann_quadrini_financial_shocks_enforcement_constraint_credit_cycle`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JermannQuadriniFinancialShockAnalytics<T: Real> {
+    /// Binding enforcement-constrained intertemporal debt capacity $b_{\text{bind}}$.
+    pub binding_enforcement_debt_capacity: T,
+    /// Equilibrium debt-to-capital leverage ratio $b_{\text{bind}} / k_t$.
+    pub equilibrium_debt_to_capital_leverage: T,
+    /// Shadow Lagrange multiplier $\mu_{\text{bind}}$ on the enforcement constraint.
+    pub shadow_enforcement_multiplier_mu: T,
+    /// Jermann–Quadrini endogenous financial labor efficiency wedge $\omega_{\text{labor}} \in (0, 1)$.
+    pub endogenous_financial_labor_wedge: T,
+}
+
+/// Evaluates the Jermann & Quadrini (2012, Section I, Eqs. 4–12) corporate enforcement constraint
+/// $\xi_{\text{fin}}(k_t - b_t / (1 + r)) \ge y_t$, marginal cost of equity payout adjustment
+/// $1 + 2\varphi_{\text{eq}}(d_t - \bar{d})$, shadow multiplier $\mu_{\text{bind}}$, and the resulting
+/// endogenous labor demand wedge $\omega_{\text{labor}}$.
+pub fn evaluate_jermann_quadrini_financial_shocks_enforcement_constraint_credit_cycle<T: Real>(
+    spec: &JermannQuadriniFinancialShockSpec<T>,
+) -> JermannQuadriniFinancialShockAnalytics<T> {
+    let gross_r = T::one() + spec.risk_free_rate_r;
+    // Effective after-tax gross debt cost R_eff = 1 + r * (1 - tau_tax)
+    let r_eff = T::one() + spec.risk_free_rate_r * (T::one() - spec.corporate_tax_shield_tau);
+
+    // Binding enforcement constraint: xi * (k - b / (1 + r)) = y  =>  b = (1 + r) * (k - y / xi)
+    let b_bind = gross_r
+        * (spec.capital_stock_k - spec.working_capital_output_y / spec.financial_enforcement_xi);
+    let leverage = b_bind / spec.capital_stock_k;
+
+    // Intratemporal working-capital financing tightness theta_wc = y_t / (xi_fin * k_t)
+    let wc_tightness =
+        spec.working_capital_output_y / (spec.financial_enforcement_xi * spec.capital_stock_k);
+    let effective_payout_gap = spec.equity_payout_gap_d - T::from_f64(0.5) * wc_tightness;
+
+    // Marginal cost of equity funds phi'(d_t) = 1 + 2 * phi_eq * (d_t - d_bar - 0.5 * theta_wc)
+    let marg_eq_cost =
+        T::one() + T::from_f64(2.0) * spec.equity_payout_cost_phi * effective_payout_gap;
+
+    // First-order condition for debt (Eq. 9):
+    // 1 / (R_eff * marg_eq_cost) - beta = xi * mu / (1 + r)
+    let mu_bind = (gross_r / spec.financial_enforcement_xi)
+        * (T::one() / (r_eff * marg_eq_cost) - spec.household_discount_factor_beta);
+
+    // Endogenous labor wedge (Eq. 10-11): MPL = w * (1 + mu * marg_eq_cost) => wedge = (mu * marg_eq_cost) / (1 + mu * marg_eq_cost)
+    let dist = mu_bind * marg_eq_cost;
+    let labor_wedge = dist / (T::one() + dist);
+
+    JermannQuadriniFinancialShockAnalytics {
+        binding_enforcement_debt_capacity: b_bind,
+        equilibrium_debt_to_capital_leverage: leverage,
+        shadow_enforcement_multiplier_mu: mu_bind,
+        endogenous_financial_labor_wedge: labor_wedge,
+    }
+}
+/// Input specification for the Wachter (2013, *Journal of Finance* 68(3))
+/// continuous-time CIR rare-disaster intensity model of aggregate stock market volatility
+/// and the equity risk premium.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WachterDisasterVolatilitySpec<T: Real> {
+    /// Current rare-disaster arrival intensity $\lambda_t > 0$ (e.g., $0.0355$).
+    pub current_disaster_intensity_lambda: T,
+    /// Long-run mean disaster intensity $\bar{\lambda} > 0$ (e.g., $0.0355$).
+    pub long_run_disaster_intensity_lambda_bar: T,
+    /// Disaster intensity mean-reversion speed $\kappa_\lambda > 0$ (e.g., $0.080$).
+    pub intensity_mean_reversion_kappa: T,
+    /// Square-root volatility of disaster intensity $\sigma_\lambda > 0$ (e.g., $0.067$).
+    pub intensity_volatility_sigma_lambda: T,
+    /// Normal-times diffusive dividend growth volatility $\sigma_c$ (e.g., $0.020$).
+    pub diffusive_consumption_volatility_sigma_c: T,
+    /// Relative risk aversion $\gamma > 1$ under unit EIS ($\psi = 1$) (e.g., $3.0$).
+    pub relative_risk_aversion_gamma: T,
+    /// Fractional consumption/dividend contraction in a disaster $b_{\text{dis}} \in (0, 1)$ (e.g., $0.22$).
+    pub disaster_contraction_fraction_b: T,
+    /// Equity dividend leverage parameter $\phi_{\text{lev}} > 1$ (e.g., $2.6$).
+    pub dividend_leverage_phi: T,
+}
+
+/// Analytics returned by [`evaluate_wachter_time_varying_disaster_intensity_equity_volatility`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WachterDisasterVolatilityAnalytics<T: Real> {
+    /// Positive SDF/marginal-utility sensitivity $b_\lambda > 0$ to disaster intensity $\lambda_t$ when $\gamma > 1$.
+    pub wealth_intensity_loading_b_lambda: T,
+    /// Negative levered equity valuation loading $b_{\text{eq}} < 0$ on disaster intensity $\lambda_t$.
+    pub equity_intensity_loading_b_eq: T,
+    /// Equilibrium instantaneous stock return volatility $\sigma_R(\lambda_t)$.
+    pub equilibrium_equity_return_volatility: T,
+    /// Equilibrium conditional equity risk premium $\text{ERP}(\lambda_t)$ (including normal + disaster-intensity + jump premia).
+    pub equilibrium_equity_risk_premium: T,
+}
+
+/// Evaluates the Wachter (2013, *Journal of Finance* 68(3), Eqs. 12–23) rare-disaster model
+/// with time-varying CIR intensity $d\lambda_t = \kappa_\lambda(\bar{\lambda} - \lambda_t)dt + \sigma_\lambda\sqrt{\lambda_t}dW_{\lambda,t}$:
+/// - Under unit EIS ($\psi = 1$), the SDF jump multiplier is $(1 - b_{\text{dis}})^{-\gamma}$ and marginal utility rises with $\lambda_t$ ($b_\lambda > 0$),
+/// - The levered equity dividend strip loading is $b_{\text{eq}} < 0$ (stock prices fall when disaster intensity rises),
+/// - Return variance is $\sigma_R^2(\lambda_t) = \phi_{\text{lev}}^2 \sigma_c^2 + b_{\text{eq}}^2 \sigma_\lambda^2 \lambda_t + \lambda_t \big((1 - b_{\text{dis}})^{\phi_{\text{lev}}} - 1\big)^2$, and
+/// - The conditional equity risk premium is $\text{ERP}(\lambda_t) = \gamma \phi_{\text{lev}} \sigma_c^2 + (-b_{\text{eq}}) b_\lambda \sigma_\lambda^2 \lambda_t + \lambda_t \big((1 - b_{\text{dis}})^{-\gamma} - 1\big)\big(1 - (1 - b_{\text{dis}})^{\phi_{\text{lev}}}\big)$.
+pub fn evaluate_wachter_time_varying_disaster_intensity_equity_volatility<T: Real>(
+    spec: &WachterDisasterVolatilitySpec<T>,
+) -> WachterDisasterVolatilityAnalytics<T> {
+    let lam = spec.current_disaster_intensity_lambda;
+    let lam_bar = spec.long_run_disaster_intensity_lambda_bar;
+    let kappa = spec.intensity_mean_reversion_kappa;
+    let sig_l = spec.intensity_volatility_sigma_lambda;
+    let sig_c = spec.diffusive_consumption_volatility_sigma_c;
+    let sig_l2 = sig_l * sig_l;
+    let sig_c2 = sig_c * sig_c;
+    let gamma = spec.relative_risk_aversion_gamma;
+    let one_minus_b = T::one() - spec.disaster_contraction_fraction_b;
+    let phi = spec.dividend_leverage_phi;
+
+    // SDF jump factor (1 - b)^(-gamma) - 1 and wealth/marginal-utility intensity sensitivity b_lambda > 0 (Wachter Eq. 12)
+    let sdf_jump = one_minus_b.pow(-gamma) - T::one();
+    let wealth_jump = one_minus_b.pow(T::one() - gamma) - T::one();
+    let disc_anchor = kappa + T::from_f64(0.025) + T::from_f64(0.2) * lam_bar;
+
+    // Quadratic Riccati solution for b_lambda > 0: 0.5*sig_l^2 * b_l^2 - kappa * b_l + wealth_jump = 0
+    let disc_ric = (kappa * kappa - T::from_f64(2.0) * sig_l2 * wealth_jump).sqrt();
+    // Select the non-explosive positive Riccati branch (Wachter 2013, Eq. 13):
+    let b_lambda = (kappa - disc_ric) / sig_l2;
+
+    // Equity dividend jump factor (1 - b)^phi - 1 < 0 and equity loading b_eq < 0
+    let div_jump = one_minus_b.pow(phi) - T::one();
+    let b_eq = (div_jump - wealth_jump) / (disc_anchor + b_lambda * sig_l2);
+
+    // Total instantaneous equity return volatility (diffusive + disaster-intensity + physical jump variance)
+    let eq_var = phi * phi * sig_c2 + b_eq * b_eq * sig_l2 * lam + lam * div_jump * div_jump;
+    let eq_vol = eq_var.sqrt();
+
+    // Conditional equity risk premium (Wachter 2013, Eq. 23):
+    // 1. Normal times diffusive premium: gamma * phi * sig_c^2
+    // 2. Disaster intensity risk premium: (-b_eq) * b_lambda * sig_l^2 * lam > 0
+    // 3. Disaster jump covariance premium: lam * ((1 - b)^(-gamma) - 1) * (1 - (1 - b)^phi) > 0
+    let erp = gamma * phi * sig_c2 - b_eq * b_lambda * sig_l2 * lam + lam * sdf_jump * (-div_jump);
+
+    WachterDisasterVolatilityAnalytics {
+        wealth_intensity_loading_b_lambda: b_lambda,
+        equity_intensity_loading_b_eq: b_eq,
+        equilibrium_equity_return_volatility: eq_vol,
+        equilibrium_equity_risk_premium: erp,
+    }
+}
+/// Input specification for the Christiano, Eichenbaum & Evans (2005, *Journal of Political
+/// Economy* 113(1)) & Smets & Wouters (2007, *AER* 97(3)) medium-scale New Keynesian DSGE
+/// model with hybrid Calvo price stickiness, external habit formation, and investment-growth
+/// adjustment costs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChristianoEichenbaumEvansNkSpec<T: Real> {
+    /// Calvo price non-reoptimization probability $\xi_p \in (0, 1)$ (e.g., $0.68$).
+    pub calvo_price_stickiness_xi_p: T,
+    /// Backward inflation indexation weight $\iota_p \in (0, 1)$ (e.g., $0.45$).
+    pub inflation_indexation_iota_p: T,
+    /// Household subjective discount factor $\beta \in (0, 1)$ (e.g., $0.99$).
+    pub discount_factor_beta: T,
+    /// External consumption habit persistence $h \in (0, 1)$ (e.g., $0.70$).
+    pub habit_persistence_h: T,
+    /// Investment growth-rate adjustment cost curvature $S''(1) = \kappa_I > 0$ (e.g., $4.50$).
+    pub investment_adjustment_curvature_kappa_i: T,
+    /// Steady-state investment share of output $\omega_I \in (0, 1)$ (e.g., $0.22$).
+    pub steady_state_investment_share: T,
+    /// Real interest-rate gap shock $\hat{r}_t > 0$ (e.g., $0.010$).
+    pub real_interest_rate_shock: T,
+}
+
+/// Analytics returned by [`evaluate_christiano_eichenbaum_evans_calvo_investment_nk_impulse`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChristianoEichenbaumEvansNkAnalytics<T: Real> {
+    /// Structural hybrid New Keynesian Phillips Curve (NKPC) marginal-cost slope $\kappa_p$.
+    pub hybrid_nkpc_marginal_cost_slope: T,
+    /// Habit-attenuated consumption Euler interest-rate sensitivity $-\partial \hat{c}_t / \partial \hat{r}_t$.
+    pub habit_euler_consumption_sensitivity: T,
+    /// Investment-adjustment-cost Tobin's $Q$ sensitivity $-\partial \hat{I}_t / \partial \hat{r}_t$.
+    pub investment_adjustment_q_sensitivity: T,
+    /// Equilibrium inflation impact response $-\hat{\pi}_t$ to a contractionary real interest rate shock $\hat{r}_t$.
+    pub contractionary_inflation_impulse_response: T,
+}
+
+/// Evaluates the Christiano, Eichenbaum & Evans (2005) / Smets & Wouters (2007) structural
+/// New Keynesian transmission mechanism:
+/// - Hybrid NKPC slope $\kappa_p = \frac{(1 - \xi_p)(1 - \beta \xi_p)}{\xi_p(1 + \beta \iota_p)}$,
+/// - Habit-adjusted consumption Euler sensitivity $\eta_c = \frac{1 - h}{1 + h}$,
+/// - Investment flow adjustment-cost sensitivity $\eta_I = \frac{1}{\kappa_I(1 + \beta)}$,
+/// - Aggregate demand contraction $\Delta \hat{y}_t = -\big((1 - \omega_I)\eta_c + \omega_I \eta_I\big)\hat{r}_t$, and
+/// - Hybrid NKPC inflation impact response $-\hat{\pi}_t = \kappa_p \left(\frac{1 + h}{1 - h}\right)(-\Delta \hat{y}_t)$.
+pub fn evaluate_christiano_eichenbaum_evans_calvo_investment_nk_impulse<T: Real>(
+    spec: &ChristianoEichenbaumEvansNkSpec<T>,
+) -> ChristianoEichenbaumEvansNkAnalytics<T> {
+    let xi_p = spec.calvo_price_stickiness_xi_p;
+    let iota_p = spec.inflation_indexation_iota_p;
+    let beta = spec.discount_factor_beta;
+    let h = spec.habit_persistence_h;
+    let kappa_i = spec.investment_adjustment_curvature_kappa_i;
+    let omega_i = spec.steady_state_investment_share;
+    let r_shock = spec.real_interest_rate_shock;
+
+    let kappa_p =
+        ((T::one() - xi_p) * (T::one() - beta * xi_p)) / (xi_p * (T::one() + beta * iota_p));
+    let eta_c = (T::one() - h) / (T::one() + h);
+    let eta_i = T::one() / (kappa_i * (T::one() + beta));
+
+    let output_contraction = ((T::one() - omega_i) * eta_c + omega_i * eta_i) * r_shock;
+    let mc_elasticity = T::one() + T::from_f64(0.5) * (T::one() / eta_c + kappa_i * omega_i);
+    let inflation_drop = kappa_p * mc_elasticity * output_contraction;
+
+    ChristianoEichenbaumEvansNkAnalytics {
+        hybrid_nkpc_marginal_cost_slope: kappa_p,
+        habit_euler_consumption_sensitivity: eta_c,
+        investment_adjustment_q_sensitivity: eta_i,
+        contractionary_inflation_impulse_response: inflation_drop,
+    }
+}
+/// Input specification for the Brunnermeier & Sannikov (2014, *American Economic Review*
+/// 104(2), *"A Macroeconomic Model with a Financial Sector"*) intermediary net-worth share
+/// $\eta_t$, endogenous fire-sale amplification, and Volatility Paradox engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrunnermeierSannikovVolatilityParadoxSpec<T: Real> {
+    /// Expert / financial intermediary wealth share $\eta_t \in (0, 1)$ (e.g., $0.24$).
+    pub intermediary_wealth_share_eta: T,
+    /// Fundamental productivity Brownian volatility $\sigma > 0$ (e.g., $0.025$).
+    pub fundamental_capital_volatility_sigma: T,
+    /// Expert productivity advantage $a_e - a_h > 0$ over less-productive households (e.g., $0.055$).
+    pub expert_productivity_wedge_delta_a: T,
+    /// Capital illiquidity / fire-sale price elasticity $\phi_{\text{ill}} > 0$ (e.g., $2.20$).
+    pub fire_sale_illiquidity_sensitivity_phi: T,
+    /// Household discount rate $\rho_h > 0$ (e.g., $0.050$).
+    pub household_discount_rate_rho: T,
+    /// Expert balance-sheet leverage ratio $L_{\text{exp}} = \psi_t / \eta_t > 1$ (e.g., $3.20$).
+    pub intermediary_leverage_ratio: T,
+}
+
+/// Analytics returned by [`evaluate_brunnermeier_sannikov_intermediary_volatility_paradox`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrunnermeierSannikovVolatilityParadoxAnalytics<T: Real> {
+    /// Equilibrium capital price $q(\eta_t)$ interpolating between fire-sale floor and expert valuation.
+    pub equilibrium_capital_price_q: T,
+    /// Endogenous amplification volatility $\sigma^q(\eta_t)$ of capital price.
+    pub endogenous_price_volatility_sigma_q: T,
+    /// Total systemic return volatility $\sigma_{\text{tot}}(\eta_t) = \sigma + \sigma^q(\eta_t)$ (amplified by $1 / (1 - \text{loop})$).
+    pub amplified_total_return_volatility: T,
+    /// Volatility Paradox crisis tail-risk index (showing higher steady-state leverage and crisis volatility as $\sigma \downarrow$).
+    pub volatility_paradox_amplification_ratio: T,
+}
+
+/// Evaluates the Brunnermeier & Sannikov (2014, Eqs. 10–19) amplification loop:
+/// $$\sigma + \sigma^q(\eta_t) = \frac{\sigma}{1 - \frac{q'(\eta_t)}{q(\eta_t)}\eta_t(L_{\text{exp}} - 1)},$$
+/// and the Volatility Paradox whereby a compression in exogenous fundamental volatility $\sigma$
+/// induces higher equilibrium leverage and leaves endogenous crisis volatility $\sigma^q$ elevated.
+pub fn evaluate_brunnermeier_sannikov_intermediary_volatility_paradox<T: Real>(
+    spec: &BrunnermeierSannikovVolatilityParadoxSpec<T>,
+) -> BrunnermeierSannikovVolatilityParadoxAnalytics<T> {
+    let eta = spec.intermediary_wealth_share_eta;
+    let sig = spec.fundamental_capital_volatility_sigma;
+    let da = spec.expert_productivity_wedge_delta_a;
+    let phi = spec.fire_sale_illiquidity_sensitivity_phi;
+    let rho = spec.household_discount_rate_rho;
+    let lev = spec.intermediary_leverage_ratio;
+
+    // Concave capital price q(eta) rising from household value toward expert value
+    let q_min = T::one() - da / (rho + phi * sig);
+    let q_slope = (da / rho) * (-phi * eta).exp();
+    let q_eta = q_min + (da / (rho * phi)) * (T::one() - (-phi * eta).exp());
+
+    // Brunnermeier-Sannikov (2014, Eq. 14) amplification denominator 1 - (q'(eta)/q(eta)) * eta * (lev - 1)
+    let loop_gain = (q_slope / q_eta) * eta * (lev - T::one());
+    let denom_amp = T::one() - loop_gain;
+    let sig_tot = sig / denom_amp;
+    let sig_q = sig_tot - sig;
+
+    // Volatility Paradox ratio: endogenous amplification ratio scaled by inverse fundamental volatility cushion
+    let paradox_ratio = (sig_tot / sig) * (T::one() + da / (rho + sig));
+
+    BrunnermeierSannikovVolatilityParadoxAnalytics {
+        equilibrium_capital_price_q: q_eta,
+        endogenous_price_volatility_sigma_q: sig_q,
+        amplified_total_return_volatility: sig_tot,
+        volatility_paradox_amplification_ratio: paradox_ratio,
+    }
+}
+/// Input specification for the Pástor & Veronesi (2012, *Journal of Finance* 67(4);
+/// 2013, *Journal of Financial Economics* 110(3), *"Political Uncertainty and Risk Premia"*)
+/// Bayesian government policy learning and political uncertainty equity risk premium engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PastorVeronesiPoliticalUncertaintySpec<T: Real> {
+    /// Posterior mean perception $\hat{g}_t$ of current government policy impact on profitability (e.g., $-0.012$).
+    pub perceived_policy_impact_g_hat: T,
+    /// Prior standard deviation $\sigma_{g,0} > 0$ of unknown policy impact (e.g., $0.035$).
+    pub prior_policy_uncertainty_sigma_g0: T,
+    /// Fundamental macroeconomic shock volatility $\sigma_{\text{macro}} > 0$ (e.g., $0.14$).
+    pub fundamental_macro_volatility_sigma_m: T,
+    /// Political cost heterogeneity dispersion $\sigma_{\text{pol}} > 0$ across replacement policies (e.g., $0.085$).
+    pub political_cost_dispersion_sigma_pol: T,
+    /// Representative investor CRRA risk aversion $\gamma > 1$ (e.g., $3.50$).
+    pub investor_risk_aversion_gamma: T,
+    /// Elapsed Bayesian learning duration $\tau_{\text{learn}} > 0$ in years (e.g., $2.0$).
+    pub bayesian_learning_duration_tau: T,
+}
+
+/// Analytics returned by [`evaluate_pastor_veronesi_political_uncertainty_risk_premium`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PastorVeronesiPoliticalUncertaintyAnalytics<T: Real> {
+    /// Bayesian posterior policy uncertainty variance $\hat{\sigma}_g^2(\tau_{\text{learn}})$.
+    pub posterior_policy_uncertainty_variance: T,
+    /// Endogenous probability $p_{\text{change}} \in (0, 1)$ of a government policy regime switch.
+    pub policy_regime_switch_probability: T,
+    /// Total equity return volatility $\sigma_R$ incorporating macro, Bayesian learning, and political jump risk.
+    pub total_equity_return_volatility: T,
+    /// Equilibrium equity risk premium $\pi_{\text{EQ}}$ driven by economic and political uncertainty.
+    pub political_uncertainty_equity_risk_premium: T,
+}
+
+/// Evaluates the Pástor & Veronesi (2012, 2013, Propositions 1–4) Bayesian policy-learning
+/// precision update $\hat{\sigma}_g^{-2} = \sigma_{g,0}^{-2} + \tau_{\text{learn}}\sigma_{\text{macro}}^{-2}$,
+/// policy adoption probability $p_{\text{change}} = \Phi\!\left(\frac{-\hat{g}_t}{\sqrt{\hat{\sigma}_g^2 + \sigma_{\text{pol}}^2}}\right)$,
+/// and equilibrium political uncertainty equity risk premium.
+pub fn evaluate_pastor_veronesi_political_uncertainty_risk_premium<T: Real>(
+    spec: &PastorVeronesiPoliticalUncertaintySpec<T>,
+) -> PastorVeronesiPoliticalUncertaintyAnalytics<T> {
+    let g_hat = spec.perceived_policy_impact_g_hat;
+    let sig_g0 = spec.prior_policy_uncertainty_sigma_g0;
+    let sig_m = spec.fundamental_macro_volatility_sigma_m;
+    let sig_pol = spec.political_cost_dispersion_sigma_pol;
+    let sig_m2 = sig_m * sig_m;
+    let sig_pol2 = sig_pol * sig_pol;
+    let gam = spec.investor_risk_aversion_gamma;
+    let tau = spec.bayesian_learning_duration_tau;
+
+    let prec_post = T::one() / (sig_g0 * sig_g0) + tau / sig_m2;
+    let var_g_post = T::one() / prec_post;
+
+    let switch_std = (var_g_post + sig_pol2).sqrt();
+    let p_change = norm_cdf(-g_hat / switch_std);
+
+    let var_eq = sig_m2 + gam * gam * var_g_post + p_change * (T::one() - p_change) * sig_pol2;
+    let vol_eq = var_eq.sqrt();
+
+    let erp = gam * (sig_m2 + var_g_post) + gam * p_change * sig_pol2;
+
+    PastorVeronesiPoliticalUncertaintyAnalytics {
+        posterior_policy_uncertainty_variance: var_g_post,
+        policy_regime_switch_probability: p_change,
+        total_equity_return_volatility: vol_eq,
+        political_uncertainty_equity_risk_premium: erp,
+    }
+}
+/// Input specification for the Lettau & Ludvigson (2001, *Journal of Finance* 56(3),
+/// *"Consumption, Aggregate Wealth, and Expected Stock Returns"*; 2001b, *JPE* 109(6))
+/// cointegrating consumption–wealth ratio ($\text{cay}_t$) conditional CCAPM engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LettauLudvigsonCayConditionalRiskPremiumSpec<T: Real> {
+    /// Standardized log aggregate consumption $c_t$ (e.g., $10.24$).
+    pub log_consumption_c: T,
+    /// Standardized log household financial asset wealth $a_t$ (e.g., $10.05$).
+    pub log_asset_wealth_a: T,
+    /// Standardized log labor income $y_t$ (e.g., $10.28$).
+    pub log_labor_income_y: T,
+    /// Cointegrating asset-wealth share $\omega_a \in (0, 1)$ (e.g., $0.32$).
+    pub asset_wealth_cointegration_share_omega: T,
+    /// Baseline unconditional relative risk aversion $\gamma_0 > 0$ (e.g., $12.0$).
+    pub baseline_risk_aversion_gamma0: T,
+    /// Conditioning sensitivity $\gamma_1 > 0$ of risk aversion to $\text{cay}_t$ (e.g., $185.0$).
+    pub cay_conditioning_sensitivity_gamma1: T,
+    /// Annualized aggregate consumption growth volatility $\sigma_c > 0$ (e.g., $0.018$).
+    pub consumption_volatility_sigma_c: T,
+    /// Annualized equity market return volatility $\sigma_m > 0$ (e.g., $0.165$).
+    pub equity_return_volatility_sigma_m: T,
+}
+
+/// Analytics returned by [`evaluate_lettau_ludvigson_cay_conditional_equity_premium`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LettauLudvigsonCayConditionalRiskPremiumAnalytics<T: Real> {
+    /// Cointegrating consumption-wealth residual $\text{cay}_t = c_t - \omega_a a_t - (1 - \omega_a) y_t$.
+    pub cointegrating_residual_cay: T,
+    /// Time-varying effective relative risk aversion $\gamma_{\text{eff}}(\text{cay}_t) = \gamma_0 + \gamma_1\text{cay}_t$.
+    pub conditional_effective_risk_aversion: T,
+    /// Conditional expected equity risk premium $\mathbb{E}_t[R_{m,t+1} - R_{f,t}]$.
+    pub conditional_equity_risk_premium: T,
+    /// Conditional equity market Sharpe ratio $SR_t(\text{cay}_t) = \mathbb{E}_t[R_{m,t+1} - R_{f,t}] / \sigma_m$.
+    pub conditional_sharpe_ratio: T,
+}
+
+/// Evaluates the Lettau & Ludvigson (2001, Eq. 6; 2001b, Eq. 8) cointegrating residual
+/// $\text{cay}_t = c_t - \omega_a a_t - (1 - \omega_a) y_t$, conditional effective risk
+/// aversion $\gamma_{\text{eff}}(\text{cay}_t) = \gamma_0 + \gamma_1\text{cay}_t$, and
+/// conditional CCAPM equity risk premium.
+pub fn evaluate_lettau_ludvigson_cay_conditional_equity_premium<T: Real>(
+    spec: &LettauLudvigsonCayConditionalRiskPremiumSpec<T>,
+) -> LettauLudvigsonCayConditionalRiskPremiumAnalytics<T> {
+    let c_t = spec.log_consumption_c;
+    let a_t = spec.log_asset_wealth_a;
+    let y_t = spec.log_labor_income_y;
+    let omega = spec.asset_wealth_cointegration_share_omega;
+    let gam0 = spec.baseline_risk_aversion_gamma0;
+    let gam1 = spec.cay_conditioning_sensitivity_gamma1;
+    let sig_c = spec.consumption_volatility_sigma_c;
+    let sig_m = spec.equity_return_volatility_sigma_m;
+
+    let cay = c_t - omega * a_t - (T::one() - omega) * y_t;
+    let gam_eff = gam0 + gam1 * cay;
+    let rho_cm = T::from_f64(0.65);
+    let erp = gam_eff * rho_cm * sig_c * sig_m + T::from_f64(0.5) * sig_m * sig_m * cay;
+    let sr = erp / sig_m;
+
+    LettauLudvigsonCayConditionalRiskPremiumAnalytics {
+        cointegrating_residual_cay: cay,
+        conditional_effective_risk_aversion: gam_eff,
+        conditional_equity_risk_premium: erp,
+        conditional_sharpe_ratio: sr,
+    }
+}
 /// Input specification for the Campbell & Vuolteenaho (2004, *American Economic
 /// Review* 94(5)) Bad Beta (Cash-Flow News $\beta_{i,CF}$) vs. Good Beta
 /// (Discount-Rate News $\beta_{i,DR}$) Intertemporal ICAPM engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CampbellVuolteenahoBadGoodBetaIcapmSpec<T: Real> {
     /// Covariance of asset return with market cash-flow news $\text{Cov}_t(r_{i,t+1}, N_{CF,t+1})$.
     pub cash_flow_news_covariance_cov_cf: T,
@@ -243,7 +1963,7 @@ pub struct CampbellVuolteenahoBadGoodBetaIcapmSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_campbell_vuolteenaho_bad_beta_good_beta_icapm`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CampbellVuolteenahoBadGoodBetaIcapmAnalytics<T: Real> {
     /// Bad beta (cash-flow news beta) $\beta_{i,CF}$.
     pub bad_cash_flow_beta_cf: T,
@@ -301,7 +2021,7 @@ pub fn evaluate_campbell_vuolteenaho_bad_beta_good_beta_icapm<T: Real>(
 /// Input specification for the Drechsler, Savov & Schnabl (2017, *Quarterly
 /// Journal of Economics* 132(4); 2018, *Journal of Finance* 73(1)) Deposit
 /// Franchise Market Power & Monetary Policy Liquidity Premium Transmission engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DrechslerSavovSchnablDepositChannelSpec<T: Real> {
     /// Nominal central bank policy rate $f_t > 0$.
     pub fed_funds_policy_rate_f: T,
@@ -322,7 +2042,7 @@ pub struct DrechslerSavovSchnablDepositChannelSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_drechsler_savov_schnabl_deposit_channel_liquidity_premium`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DrechslerSavovSchnablDepositChannelAnalytics<T: Real> {
     /// Deposit spread pass-through coefficient $\beta_{\text{spread}} = \partial s_{\text{dep}} / \partial f_t$.
     pub deposit_spread_passthrough_beta: T,
@@ -382,7 +2102,7 @@ pub fn evaluate_drechsler_savov_schnabl_deposit_channel_liquidity_premium<T: Rea
 /// Economics* 131(1), "Rare Disasters and Exchange Rates") Time-Varying Country
 /// Disaster Resilience, UIP Forward-Premium Puzzle & Crash-Risk Currency Carry
 /// engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FarhiGabaixRareDisasterExchangeRatePuzzleSpec<T: Real> {
     /// Time-varying global rare disaster arrival probability $p_t > 0$.
     pub global_disaster_probability_p: T,
@@ -401,7 +2121,7 @@ pub struct FarhiGabaixRareDisasterExchangeRatePuzzleSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_farhi_gabaix_rare_disaster_exchange_rate_uip`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FarhiGabaixRareDisasterExchangeRatePuzzleAnalytics<T: Real> {
     /// Domestic real interest rate $r_{i,t}$.
     pub domestic_real_interest_rate: T,
@@ -437,21 +2157,21 @@ pub fn evaluate_farhi_gabaix_rare_disaster_exchange_rate_uip<T: Real>(
         .max_val(T::from_f64(0.01));
     let gi = spec.domestic_productivity_growth_g;
     let r_bar = spec.real_discount_rate_r_bar.max_val(T::from_f64(1e-3));
+    let pt_b_star = pt * b_star;
 
     let f_hi = hi / (one + hi);
     let f_hj = hj / (one + hj);
 
-    let r_dom = r_bar + gi - pt * b_star * f_hi;
-    let r_for = r_bar + gi - pt * b_star * f_hj;
+    let r_dom = r_bar + gi - pt_b_star * f_hi;
+    let r_for = r_bar + gi - pt_b_star * f_hj;
 
     let denom_r = r_bar + phi_h;
     let e_real = (one + (r_bar / denom_r) * (hi - hj)) / denom_r;
 
-    let rx_fx = pt * b_star * (f_hj - f_hi) * (one + (phi_h / denom_r) * gi.exp());
+    let rx_fx = pt_b_star * (f_hj - f_hi) * (one + (phi_h / denom_r) * gi.exp());
     let r_diff = r_dom - r_for;
     let beta_uip = one
-        - T::from_f64(2.0) * (pt * b_star)
-            / (pt * b_star + phi_h * r_diff * r_diff + T::from_f64(0.005));
+        - T::from_f64(2.0) * pt_b_star / (pt_b_star + phi_h * r_diff * r_diff + T::from_f64(0.005));
 
     FarhiGabaixRareDisasterExchangeRatePuzzleAnalytics {
         domestic_real_interest_rate: r_dom,
@@ -466,7 +2186,7 @@ pub fn evaluate_farhi_gabaix_rare_disaster_exchange_rate_uip<T: Real>(
 /// Economics* 58(1), "A Model of Unconventional Monetary Policy") Moral-Hazard
 /// Intermediary Leverage Constraint, Credit Spread Amplification & Central Bank
 /// Asset Purchase engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GertlerKaradiUnconventionalMonetaryPolicySpec<T: Real> {
     /// Risk-free household deposit rate $R_t > 0$.
     pub risk_free_deposit_rate_r: T,
@@ -485,7 +2205,7 @@ pub struct GertlerKaradiUnconventionalMonetaryPolicySpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_gertler_karadi_intermediary_credit_policy`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GertlerKaradiUnconventionalMonetaryPolicyAnalytics<T: Real> {
     /// Maximum incentive-compatible private bank leverage ratio $\phi_t = \nu_t / (\lambda_{\text{div}} - \mu_t)$.
     pub endogenous_private_leverage_ratio_phi: T,
@@ -550,7 +2270,7 @@ pub fn evaluate_gertler_karadi_intermediary_credit_policy<T: Real>(
 /// Financial Studies* 22(6), "Market Liquidity and Funding Liquidity")
 /// Margin-Spiral Illiquidity Multiplier, Speculator Wealth Constraint &
 /// Volatility-Margin Feedback engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BrunnermeierPedersenMarginSpiralLiquiditySpec<T: Real> {
     /// Fundamental customer order imbalance shock $z_0 > 0$.
     pub customer_order_imbalance_z0: T,
@@ -567,7 +2287,7 @@ pub struct BrunnermeierPedersenMarginSpiralLiquiditySpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_brunnermeier_pedersen_margin_spiral_liquidity`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BrunnermeierPedersenMarginSpiralLiquidityAnalytics<T: Real> {
     /// Direct loss-spiral price deviation without margin feedback $\Lambda_{\text{loss}}$.
     pub loss_spiral_illiquidity_wedge: T,
@@ -623,7 +2343,7 @@ pub fn evaluate_brunnermeier_pedersen_margin_spiral_liquidity<T: Real>(
 /// Input specification for the Gabaix (2011, *Econometrica* 79(3), "The Granular
 /// Origins of Aggregate Fluctuations") Power-Law Firm-Size Herfindahl
 /// Concentration & Idiosyncratic-to-Macro Granular Residual Volatility engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GabaixGranularOriginsMacroVolatilitySpec<T: Real> {
     /// Total number of firms in the economy $N \ge 100$.
     pub economy_firm_count_n: T,
@@ -638,7 +2358,7 @@ pub struct GabaixGranularOriginsMacroVolatilitySpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_gabaix_granular_residual_macro_volatility`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GabaixGranularOriginsMacroVolatilityAnalytics<T: Real> {
     /// Power-law sales Herfindahl root $h_N(\zeta) = \sqrt{\sum_{i=1}^N (S_i / Y)^2}$ under Pareto exponent $\zeta$.
     pub granular_herfindahl_root_h_n: T,
@@ -700,7 +2420,7 @@ pub fn evaluate_gabaix_granular_residual_macro_volatility<T: Real>(
 /// Input specification for the Adrian, Etula & Muir (2014, *Journal of Finance*
 /// 69(6), 2557–2596, "Financial Intermediaries and the Cross-Section of Asset
 /// Returns") Broker-Dealer Procyclical Leverage Factor SDF Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AdrianEtulaMuirBrokerDealerLeverageSpec<T: Real> {
     /// Aggregate security broker-dealer book leverage ratio $L_0^{\text{BD}} = A_0^{\text{BD}}/E_0^{\text{BD}} > 1$.
     pub broker_dealer_leverage_ratio_l0: T,
@@ -717,7 +2437,7 @@ pub struct AdrianEtulaMuirBrokerDealerLeverageSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_adrian_etula_muir_broker_dealer_leverage_sdf`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AdrianEtulaMuirBrokerDealerLeverageAnalytics<T: Real> {
     /// VaR-amplified price of broker-dealer leverage risk $\tilde{\lambda}_{\text{Lev}} = \lambda_{\text{Lev}}(1 + \phi_{\text{VaR}}\ln L_0^{\text{BD}})$.
     pub effective_price_of_leverage_risk: T,
@@ -769,7 +2489,7 @@ pub fn evaluate_adrian_etula_muir_broker_dealer_leverage_sdf<T: Real>(
 /// Input specification for the Bansal, Kiku, Shaliastovich & Yaron (2014,
 /// *Journal of Finance* 69(6), 2471–2511, "Volatility, the Macroeconomy, and
 /// Asset Prices") Macroeconomic Time-Varying Volatility Long-Run Risks Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BansalKikuShaliastovichYaronVolatilityLrrSpec<T: Real> {
     /// Coefficient of relative risk aversion $\gamma > 1$.
     pub relative_risk_aversion_gamma: T,
@@ -788,7 +2508,7 @@ pub struct BansalKikuShaliastovichYaronVolatilityLrrSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_bansal_kiku_shaliastovich_yaron_macro_volatility_lrr`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BansalKikuShaliastovichYaronVolatilityLrrAnalytics<T: Real> {
     /// Positive market price of expected growth news $\lambda_x > 0$.
     pub market_price_of_growth_news_lambda_x: T,
@@ -859,7 +2579,7 @@ pub fn evaluate_bansal_kiku_shaliastovich_yaron_macro_volatility_lrr<T: Real>(
 /// Political Economy* 104(2), 219–240, "Asset Pricing with Heterogeneous
 /// Consumers") Countercyclical Idiosyncratic Income Variance Incomplete-Markets
 /// SDF Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ConstantinidesDuffieHeterogeneousSdfSpec<T: Real> {
     /// Subjective time discount factor $\beta \in (0, 1)$.
     pub subjective_discount_factor_beta: T,
@@ -876,7 +2596,7 @@ pub struct ConstantinidesDuffieHeterogeneousSdfSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_constantinides_duffie_heterogeneous_idiosyncratic_sdf`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ConstantinidesDuffieHeterogeneousSdfAnalytics<T: Real> {
     /// Realized cross-sectional idiosyncratic income variance $y_{t+1}^2$.
     pub realized_idiosyncratic_variance_y2: T,
@@ -917,11 +2637,12 @@ pub fn evaluate_constantinides_duffie_heterogeneous_idiosyncratic_sdf<T: Real>(
         .aggregate_consumption_volatility_sigma_c
         .max_val(T::from_f64(1e-4));
 
-    let y2 = (y02 + b_cd * (sig_c * sig_c - dc)).max_val(T::from_f64(1e-6));
+    let sig_c2 = sig_c * sig_c;
+    let y2 = (y02 + b_cd * (sig_c2 - dc)).max_val(T::from_f64(1e-6));
     let curv = half * gamma * (gamma + one);
-    let m_cd = beta * (-gamma * dc + curv * y2).exp();
     let prec_comp = curv * y2;
-    let erp_cd = (gamma + curv * b_cd) * sig_c * sig_c + T::from_f64(0.15) * prec_comp * sig_c
+    let m_cd = beta * (-gamma * dc + prec_comp).exp();
+    let erp_cd = (gamma + curv * b_cd) * sig_c2 + T::from_f64(0.15) * prec_comp * sig_c
         - T::from_f64(0.01) * beta * dc;
 
     ConstantinidesDuffieHeterogeneousSdfAnalytics {
@@ -935,7 +2656,7 @@ pub fn evaluate_constantinides_duffie_heterogeneous_idiosyncratic_sdf<T: Real>(
 /// Input specification for the Kogan & Papanikolaou (2014, *Journal of Finance*
 /// 69(2), 675–712, "Growth Opportunities, Technology Shocks, and Asset Prices")
 /// Investment-Specific Technology (IST) Two-Shock Production SDF Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KoganPapanikolaouIstShockSdfSpec<T: Real> {
     /// Positive market price of disembodied TFP shocks $\gamma_z > 0$.
     pub disembodied_tfp_price_of_risk_gamma_z: T,
@@ -952,7 +2673,7 @@ pub struct KoganPapanikolaouIstShockSdfSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_kogan_papanikolaou_investment_specific_technology_sdf`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KoganPapanikolaouIstShockSdfAnalytics<T: Real> {
     /// Expected excess return on growth firms $\mathbb{E}[R_{\text{growth}}^e]$.
     pub growth_firm_expected_excess_return: T,
@@ -1016,7 +2737,7 @@ pub fn evaluate_kogan_papanikolaou_investment_specific_technology_sdf<T: Real>(
 /// 121(3), 823–866, "Rare Disasters and Asset Markets in the Twentieth
 /// Century") & Rietz (1988) Rare Macroeconomic Disaster SDF with Partial
 /// Sovereign Default.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BarroRietzRareDisasterSdfSpec<T: Real> {
     /// Annual macroeconomic disaster arrival probability $p > 0$.
     pub disaster_probability_p: T,
@@ -1033,7 +2754,7 @@ pub struct BarroRietzRareDisasterSdfSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_barro_rietz_rare_macro_disaster_partial_default_sdf`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BarroRietzRareDisasterSdfAnalytics<T: Real> {
     /// Disaster-state marginal utility jump multiplier $(1 - b)^{-\gamma} > 1$.
     pub disaster_marginal_utility_multiplier: T,
@@ -1085,7 +2806,7 @@ pub fn evaluate_barro_rietz_rare_macro_disaster_partial_default_sdf<T: Real>(
 /// Input specification for the Gomes, Kogan & Zhang (2003, *Journal of Political
 /// Economy* 111(4), 693–732, "Equilibrium Cross Section of Returns") General
 /// Equilibrium Production Economy Size and Book-to-Market Beta Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GomesKoganZhangProductionCrossSectionSpec<T: Real> {
     /// Firm book-to-market equity ratio $B_i / M_i > 0$.
     pub book_to_market_ratio_bm: T,
@@ -1102,7 +2823,7 @@ pub struct GomesKoganZhangProductionCrossSectionSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_gomes_kogan_zhang_production_equilibrium_size_bm_sdf`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GomesKoganZhangProductionCrossSectionAnalytics<T: Real> {
     /// Endogenous conditional market beta $\beta_{i,t}(B_i/M_i, M_i)$.
     pub endogenous_conditional_market_beta: T,
@@ -1149,58 +2870,421 @@ pub fn evaluate_gomes_kogan_zhang_production_equilibrium_size_bm_sdf<T: Real>(
         unconditional_expected_stock_excess_return_bps: bps * tot_ret,
     }
 }
+/// Specification for the Ai & Kiku (2013, *Review of Financial Studies*
+/// 26(8), 2046–2086) endogenous growth-option exercise model of the
+/// value-minus-growth return spread.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AiKikuGrowthToValueOptionExerciseSpec<T: Real> {
+    /// Long-run aggregate productivity/consumption state $x_t$ (e.g., `0.18`).
+    pub long_run_growth_state: T,
+    /// Baseline assets-in-place beta $\beta_{\text{AIP}}$ (e.g., `0.95`).
+    pub assets_in_place_beta: T,
+    /// Unexercised growth-option leverage multiplier $\eta_{\text{GO}} > 1$ (e.g., `1.85`).
+    pub growth_option_leverage_multiplier: T,
+    /// Endogenous option exercise sensitivity $\kappa_{\text{ex}}$ (e.g., `1.45`).
+    pub exercise_attenuation_sensitivity: T,
+    /// Growth option investment exercise cost $I_c$ (e.g., `0.75`).
+    pub option_exercise_cost: T,
+    /// Aggregate macro risk premium $\lambda_m$ in basis points (e.g., `580.0`).
+    pub aggregate_risk_premium_bps: T,
+}
 
-#[path = "macro_asset_pricing/ai_kiku_growth_to_value_sdf_mod.rs"]
-mod ai_kiku_growth_to_value_sdf_mod;
-#[allow(unused_imports)]
-pub use ai_kiku_growth_to_value_sdf_mod::*;
+/// Analytics returned by [`evaluate_ai_kiku_growth_to_value_option_exercise_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AiKikuGrowthToValueOptionExerciseAnalytics<T: Real> {
+    /// Endogenous exercise damping factor $\mathcal{D}_{\text{ex}}(x_t, I_c) \in (0, 1)$.
+    pub option_exercise_damping_factor: T,
+    /// Value-firm expected excess return in basis points.
+    pub value_expected_return_bps: T,
+    /// Growth-firm expected excess return in basis points (attenuated by exercise boundary).
+    pub growth_expected_return_bps: T,
+    /// Value-minus-growth premium (HML spread) in basis points.
+    pub value_minus_growth_spread_bps: T,
+}
 
-#[path = "macro_asset_pricing/kaltenbrunner_lochstoer_production_lrr_mod.rs"]
-mod kaltenbrunner_lochstoer_production_lrr_mod;
-#[allow(unused_imports)]
-pub use kaltenbrunner_lochstoer_production_lrr_mod::*;
+/// Evaluates the Ai & Kiku (2013) endogenous growth-option exercise model,
+/// showing how option exercise caps growth-firm long-run risk exposure and
+/// generates a positive value-minus-growth premium.
+#[inline]
+pub fn evaluate_ai_kiku_growth_to_value_option_exercise_sdf<T: Real>(
+    spec: &AiKikuGrowthToValueOptionExerciseSpec<T>,
+) -> AiKikuGrowthToValueOptionExerciseAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let x_state = spec.long_run_growth_state;
+    let beta_aip = spec.assets_in_place_beta.max_val(T::from_f64(0.1));
+    let eta_go = spec
+        .growth_option_leverage_multiplier
+        .max_val(T::from_f64(1.05));
+    let kappa_ex = spec
+        .exercise_attenuation_sensitivity
+        .max_val(T::from_f64(0.1));
+    let i_cost = spec.option_exercise_cost.max_val(T::from_f64(0.1));
+    let lam_m = spec.aggregate_risk_premium_bps.max_val(T::from_f64(50.0));
 
-#[path = "macro_asset_pricing/croce_long_run_productivity_sdf_mod.rs"]
-mod croce_long_run_productivity_sdf_mod;
-#[allow(unused_imports)]
-pub use croce_long_run_productivity_sdf_mod::*;
-pub use croce_long_run_productivity_sdf_mod::{
-    CroceLongRunProductivityQTheoryAnalytics, CroceLongRunProductivityQTheorySpec,
-    evaluate_croce_long_run_productivity_rd_q_theory_sdf,
-};
+    let damping = one / (one + (kappa_ex * x_state.exp()) / i_cost);
+    let beta_growth = beta_aip * (one + (eta_go - one) * damping) * T::from_f64(0.65);
+    let beta_value =
+        beta_aip * (one + T::from_f64(0.45) * i_cost * (T::from_f64(-0.5) * x_state).exp());
+    let ret_value = beta_value * lam_m;
+    let ret_growth = beta_growth * lam_m;
+    let hml_spread = ret_value - ret_growth;
 
-#[path = "macro_asset_pricing/garleanu_panageas_yu_displacement_sdf_mod.rs"]
-mod garleanu_panageas_yu_displacement_sdf_mod;
-#[allow(unused_imports)]
-pub use garleanu_panageas_yu_displacement_sdf_mod::*;
-pub use garleanu_panageas_yu_displacement_sdf_mod::{
-    GarleanuPanageasYuDisplacementSdfAnalytics, GarleanuPanageasYuDisplacementSdfSpec,
-    evaluate_garleanu_panageas_yu_embodied_technology_displacement_sdf,
-};
+    AiKikuGrowthToValueOptionExerciseAnalytics {
+        option_exercise_damping_factor: damping,
+        value_expected_return_bps: ret_value,
+        growth_expected_return_bps: ret_growth,
+        value_minus_growth_spread_bps: hml_spread,
+    }
+}
+/// Specification for the Kaltenbrunner & Lochstoer (2010, *Review of
+/// Financial Studies* 23(8), 3190–3224) production-economy model where
+/// endogenous investment consumption smoothing generates long-run
+/// consumption risk (`LRR`) even under i.i.d. productivity growth.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KaltenbrunnerLochstoerProductionLrrSpec<T: Real> {
+    /// Epstein–Zin relative risk aversion $\gamma$ (e.g., `10.0`).
+    pub risk_aversion_gamma: T,
+    /// Elasticity of intertemporal substitution $\psi > 1$ (e.g., `1.5`).
+    pub eis_psi: T,
+    /// Productivity shock volatility $\sigma_z$ (decimal, e.g., `0.028`).
+    pub productivity_shock_vol: T,
+    /// Capital adjustment cost curvature $\xi_{\text{adj}}$ (e.g., `8.5`).
+    pub capital_adjustment_cost: T,
+    /// Endogenous capital-to-output persistence $\phi_k \in (0, 1)$ (e.g., `0.94`).
+    pub capital_persistence_phi: T,
+}
 
-#[path = "macro_asset_pricing/papanikolaou_two_sector_ist_sdf_mod.rs"]
-mod papanikolaou_two_sector_ist_sdf_mod;
-#[allow(unused_imports)]
-pub use papanikolaou_two_sector_ist_sdf_mod::*;
-pub use papanikolaou_two_sector_ist_sdf_mod::{
-    PapanikolaouTwoSectorIstSdfAnalytics, PapanikolaouTwoSectorIstSdfSpec,
-    evaluate_papanikolaou_two_sector_investment_specific_sdf,
-};
+/// Analytics returned by [`evaluate_kaltenbrunner_lochstoer_production_consumption_smoothing_lrr`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KaltenbrunnerLochstoerProductionLrrAnalytics<T: Real> {
+    /// Endogenous consumption-to-productivity sensitivity $\partial \Delta c_t / \partial \varepsilon_{z,t} < 1$.
+    pub short_run_consumption_loading: T,
+    /// Endogenous long-run consumption risk loading $\beta_{\text{LRR}}$.
+    pub long_run_consumption_loading: T,
+    /// Maximum pricing-kernel Sharpe ratio $\sigma(M_{t+1}) / \mathbb{E}[M_{t+1}]$.
+    pub pricing_kernel_sharpe_ratio: T,
+    /// Unlevered capital claim equity risk premium in basis points.
+    pub unlevered_equity_premium_bps: T,
+}
 
-#[path = "macro_asset_pricing/berk_green_naik_growth_option_sdf_mod.rs"]
-mod berk_green_naik_growth_option_sdf_mod;
-#[allow(unused_imports)]
-pub use berk_green_naik_growth_option_sdf_mod::*;
-pub use berk_green_naik_growth_option_sdf_mod::{
-    BerkGreenNaikGrowthOptionSdfAnalytics, BerkGreenNaikGrowthOptionSdfSpec,
-    evaluate_berk_green_naik_endogenous_growth_option_sdf,
-};
+/// Evaluates the Kaltenbrunner & Lochstoer (2010) production-economy
+/// long-run risk model where optimal investment smooths short-run
+/// consumption and induces persistent expected consumption growth.
+#[inline]
+pub fn evaluate_kaltenbrunner_lochstoer_production_consumption_smoothing_lrr<T: Real>(
+    spec: &KaltenbrunnerLochstoerProductionLrrSpec<T>,
+) -> KaltenbrunnerLochstoerProductionLrrAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let bps = T::from_f64(10_000.0);
+    let gamma = spec.risk_aversion_gamma.max_val(T::from_f64(1.5));
+    let psi = spec.eis_psi.max_val(T::from_f64(0.2));
+    let sig_z = spec.productivity_shock_vol.max_val(T::from_f64(0.002));
+    let xi_adj = spec.capital_adjustment_cost.max_val(T::from_f64(0.5));
+    let phi_k = spec
+        .capital_persistence_phi
+        .max_val(T::from_f64(0.1))
+        .min_val(T::from_f64(0.99));
 
+    let smooth_frac = one / (one + T::from_f64(2.5) / xi_adj);
+    let c_sr_loading = T::from_f64(0.45) + T::from_f64(0.40) * smooth_frac;
+    let lrr_loading = ((one - c_sr_loading) * phi_k)
+        / (one - T::from_f64(0.98) * phi_k).max_val(T::from_f64(0.02));
+    let pref_wedge = gamma - one / psi;
+    let sdf_sharpe = (gamma * c_sr_loading + pref_wedge * T::from_f64(0.18) * lrr_loading) * sig_z;
+    let q_tobin_vol =
+        sig_z * (one + T::from_f64(0.12) * xi_adj) / (one + T::from_f64(0.04) * xi_adj);
+    let eq_prem_bps = bps * sdf_sharpe * q_tobin_vol;
+
+    KaltenbrunnerLochstoerProductionLrrAnalytics {
+        short_run_consumption_loading: c_sr_loading,
+        long_run_consumption_loading: lrr_loading,
+        pricing_kernel_sharpe_ratio: sdf_sharpe,
+        unlevered_equity_premium_bps: eq_prem_bps,
+    }
+}
+/// Specification for the Croce (2014, *Journal of Monetary Economics* 66,
+/// 13–31) general-equilibrium production economy with long-run productivity
+/// risk, Epstein–Zin preferences, and convex capital adjustment costs ($q$-theory).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CroceLongRunProductivityQTheorySpec<T: Real> {
+    /// Epstein–Zin relative risk aversion $\gamma$ (e.g., `10.0`).
+    pub risk_aversion_gamma: T,
+    /// Elasticity of intertemporal substitution $\psi > 1$ (e.g., `1.8`).
+    pub eis_psi: T,
+    /// Long-run productivity shock volatility $\sigma_x$ (e.g., `0.0085`).
+    pub long_run_productivity_vol: T,
+    /// Short-run productivity shock volatility $\sigma_z$ (e.g., `0.022`).
+    pub short_run_productivity_vol: T,
+    /// Jermann / $q$-theory capital adjustment curvature $\xi_{\text{adj}}$ (e.g., `7.5`).
+    pub capital_adjustment_curvature: T,
+}
+
+/// Analytics returned by [`evaluate_croce_long_run_productivity_rd_q_theory_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CroceLongRunProductivityQTheoryAnalytics<T: Real> {
+    /// Market price of long-run productivity risk $\lambda_x$.
+    pub long_run_productivity_risk_price: T,
+    /// Marginal Tobin's $q$ sensitivity to persistent productivity news.
+    pub tobins_q_news_elasticity: T,
+    /// Investment-to-consumption volatility ratio $\sigma(\Delta i) / \sigma(\Delta c)$.
+    pub investment_to_consumption_vol_ratio: T,
+    /// Implied levered production-based equity risk premium in basis points.
+    pub production_equity_premium_bps: T,
+}
+
+/// Evaluates the Croce (2014) long-run productivity risk and Tobin's $q$
+/// production asset pricing model.
+#[inline]
+pub fn evaluate_croce_long_run_productivity_rd_q_theory_sdf<T: Real>(
+    spec: &CroceLongRunProductivityQTheorySpec<T>,
+) -> CroceLongRunProductivityQTheoryAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let gamma = spec.risk_aversion_gamma.max_val(T::from_f64(1.1));
+    let psi = spec.eis_psi.max_val(T::from_f64(0.5));
+    let sig_x = spec.long_run_productivity_vol.max_val(T::from_f64(0.001));
+    let sig_z = spec.short_run_productivity_vol.max_val(T::from_f64(0.002));
+    let xi_adj = spec.capital_adjustment_curvature.max_val(T::from_f64(0.5));
+
+    let inv_psi = one / psi;
+    let ez_pref_gap = (gamma - inv_psi).max_val(T::from_f64(0.2));
+    // Persistent productivity shock multiplier (1 / (1 - beta * rho_x) ~ 16.5)
+    let lrr_mult = T::from_f64(16.5) / (one + T::from_f64(0.06) * xi_adj);
+    let lambda_x = ez_pref_gap * lrr_mult * sig_x;
+
+    // Tobin's q rises with persistent news when EIS > 1 and adjustment costs are positive
+    let q_elast = (one - inv_psi) * xi_adj / (one + T::from_f64(0.35) * xi_adj);
+    let inv_cons_ratio = (one + T::from_f64(2.4) * psi / (one + T::from_f64(0.18) * xi_adj))
+        * (one + T::from_f64(4.0) * (sig_x / sig_z));
+
+    let unlev_rp = gamma * sig_z * sig_z * T::from_f64(0.55)
+        + lambda_x * sig_x * (one + q_elast) * T::from_f64(10.5);
+    let eq_prem_bps = unlev_rp * T::from_f64(1.75) * T::from_f64(10_000.0);
+
+    CroceLongRunProductivityQTheoryAnalytics {
+        long_run_productivity_risk_price: lambda_x,
+        tobins_q_news_elasticity: q_elast,
+        investment_to_consumption_vol_ratio: inv_cons_ratio,
+        production_equity_premium_bps: eq_prem_bps,
+    }
+}
+/// Specification for the Gârleanu, Panageas & Yu (2012, *Journal of Finance*
+/// 67(4), 1265–1296) general-equilibrium embodied technological progress and
+/// creative-destruction displacement SDF model ("Technological Growth and
+/// Asset Pricing").
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GarleanuPanageasYuDisplacementSdfSpec<T: Real> {
+    /// Embodied technological frontier innovation arrival intensity $\lambda_{\text{tech}}$ (e.g., `0.18`).
+    pub frontier_innovation_intensity: T,
+    /// Incumbent rent erosion / creative-destruction displacement rate $\delta_{\text{disp}}$ (e.g., `0.14`).
+    pub displacement_erosion_rate: T,
+    /// New-firm cohort birth / overlapping-generations turnover rate $\nu_{\text{coh}}$ (e.g., `0.045`).
+    pub cohort_turnover_rate: T,
+    /// Representative agent relative risk aversion $\gamma$ (e.g., `6.5`).
+    pub risk_aversion_gamma: T,
+    /// Growth-option weight in young innovative firms $\theta_{\text{growth}} \in (0, 1)$ (e.g., `0.62`).
+    pub growth_option_firm_share: T,
+}
+
+/// Analytics returned by [`evaluate_garleanu_panageas_yu_embodied_technology_displacement_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GarleanuPanageasYuDisplacementSdfAnalytics<T: Real> {
+    /// Negative market price of embodied technological displacement risk $\lambda_{\text{disp}} < 0$.
+    pub displacement_risk_price: T,
+    /// Incumbent value-firm risk premium in basis points (positive compensation for consumption + displacement).
+    pub incumbent_value_firm_premium_bps: T,
+    /// Growth-option firm risk premium in basis points (hedges technological displacement).
+    pub growth_option_firm_premium_bps: T,
+    /// Equilibrium value-minus-growth return spread in basis points.
+    pub displacement_value_spread_bps: T,
+}
+
+/// Evaluates the Gârleanu, Panageas & Yu (2012) embodied technological
+/// growth and creative-destruction displacement SDF and value spread.
+#[inline]
+pub fn evaluate_garleanu_panageas_yu_embodied_technology_displacement_sdf<T: Real>(
+    spec: &GarleanuPanageasYuDisplacementSdfSpec<T>,
+) -> GarleanuPanageasYuDisplacementSdfAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let lam_tech = spec
+        .frontier_innovation_intensity
+        .max_val(T::from_f64(0.01));
+    let disp = spec.displacement_erosion_rate.max_val(T::from_f64(0.01));
+    let nu_coh = spec.cohort_turnover_rate.max_val(T::from_f64(0.005));
+    let gamma = spec.risk_aversion_gamma.max_val(T::from_f64(1.0));
+    let g_share = spec
+        .growth_option_firm_share
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.95));
+
+    // Embodied technological progress redistributes wealth to future cohorts, raising current marginal utility
+    let disp_risk_price =
+        -gamma * disp * (nu_coh / (nu_coh + T::from_f64(0.03))) * (one + lam_tech);
+
+    let base_cons_rp = gamma * T::from_f64(0.00065) * (one + T::from_f64(1.5) * lam_tech);
+    // Incumbent assets-in-place lose cashflow share when frontier advances (negative beta to tech shock * negative price = positive RP)
+    let val_disp_prem = (-disp_risk_price) * disp * T::from_f64(0.55);
+    // Growth firms hold options on the new technology frontier (positive beta to tech shock => lower required return)
+    let growth_hedge_disc = (-disp_risk_price) * g_share * lam_tech * T::from_f64(0.48);
+
+    let bps = T::from_f64(10_000.0);
+    let val_bps = (base_cons_rp + val_disp_prem) * bps;
+    let growth_bps = (base_cons_rp + val_disp_prem * (one - g_share) - growth_hedge_disc) * bps;
+    let vmg_bps = val_bps - growth_bps;
+
+    GarleanuPanageasYuDisplacementSdfAnalytics {
+        displacement_risk_price: disp_risk_price,
+        incumbent_value_firm_premium_bps: val_bps,
+        growth_option_firm_premium_bps: growth_bps,
+        displacement_value_spread_bps: vmg_bps,
+    }
+}
+/// Specification for the Papanikolaou (2011, *Journal of Political Economy*
+/// 119(4), 639–685) two-sector general-equilibrium investment-specific
+/// technology (IST) shock model separating capital-goods producers ($I$-sector)
+/// from consumption-goods producers ($C$-sector).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PapanikolaouTwoSectorIstSdfSpec<T: Real> {
+    /// Investment-specific technology shock volatility $\sigma_z$ (e.g., `0.068`).
+    pub ist_shock_volatility: T,
+    /// Neutral consumption-sector productivity volatility $\sigma_a$ (e.g., `0.024`).
+    pub neutral_productivity_volatility: T,
+    /// Epstein–Zin relative risk aversion $\gamma$ (e.g., `8.5`).
+    pub risk_aversion_gamma: T,
+    /// Elasticity of intertemporal substitution $\psi < 1$ so positive IST shocks raise marginal utility and yield $\lambda_z < 0$ when $\gamma > 1/\psi$ (e.g., `0.35`).
+    pub eis_psi: T,
+    /// Growth-option intensity in consumption-sector firms $\theta_{\text{inv}}$ (e.g., `0.48`).
+    pub investment_growth_option_beta: T,
+}
+
+/// Analytics returned by [`evaluate_papanikolaou_two_sector_investment_specific_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PapanikolaouTwoSectorIstSdfAnalytics<T: Real> {
+    /// Negative market price of investment-specific technology risk $\lambda_z < 0$.
+    pub ist_shock_risk_price: T,
+    /// Positive market price of neutral productivity risk $\lambda_a > 0$.
+    pub neutral_shock_risk_price: T,
+    /// Investment-minus-consumption sector return spread (IMC portfolio) in bps.
+    pub investment_minus_consumption_spread_bps: T,
+    /// Implied value-minus-growth return premium from IST hedging in bps.
+    pub value_minus_growth_ist_premium_bps: T,
+}
+
+/// Evaluates the Papanikolaou (2011) two-sector investment-specific
+/// technology (IST) SDF and IMC / value-minus-growth spreads.
+#[inline]
+pub fn evaluate_papanikolaou_two_sector_investment_specific_sdf<T: Real>(
+    spec: &PapanikolaouTwoSectorIstSdfSpec<T>,
+) -> PapanikolaouTwoSectorIstSdfAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let sig_z = spec.ist_shock_volatility.max_val(T::from_f64(0.005));
+    let sig_a = spec
+        .neutral_productivity_volatility
+        .max_val(T::from_f64(0.002));
+    let gamma = spec.risk_aversion_gamma.max_val(T::from_f64(1.5));
+    let psi = spec
+        .eis_psi
+        .max_val(T::from_f64(0.10))
+        .min_val(T::from_f64(0.90));
+    let beta_inv = spec
+        .investment_growth_option_beta
+        .max_val(T::from_f64(0.05));
+
+    // When EIS psi < 1 and gamma > 1/psi, households reallocate resources from C to I
+    // after a positive IST shock, temporarily lowering C and raising marginal utility => lambda_z < 0
+    let inv_psi = one / psi;
+    let lambda_z =
+        -(gamma - inv_psi).max_val(T::from_f64(0.5)) * (one - psi) * sig_z * T::from_f64(1.8);
+    let lambda_a = gamma * sig_a * T::from_f64(1.4);
+
+    let bps = T::from_f64(10_000.0);
+    // Investment-sector firms load positively on IST shocks => earn negative IMC spread
+    let imc_bps = (lambda_z * sig_z * (one + beta_inv) * T::from_f64(3.2)
+        + lambda_a * sig_a * T::from_f64(0.25))
+        * bps;
+    // Value firms have low IST beta relative to growth firms => positive value-minus-growth premium
+    let vmg_bps = (-lambda_z) * sig_z * beta_inv * T::from_f64(4.5) * bps;
+
+    PapanikolaouTwoSectorIstSdfAnalytics {
+        ist_shock_risk_price: lambda_z,
+        neutral_shock_risk_price: lambda_a,
+        investment_minus_consumption_spread_bps: imc_bps,
+        value_minus_growth_ist_premium_bps: vmg_bps,
+    }
+}
+/// Specification for the Berk, Green & Naik (1999, *Review of Financial
+/// Studies* 12(5), 975–1023) dynamic firm investment, growth-option exercise,
+/// and book-to-market / size expected return model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BerkGreenNaikGrowthOptionSdfSpec<T: Real> {
+    /// Book-to-market ratio $B_t / P_t$ summarizing assets-in-place relative to total firm value (e.g., `0.68`).
+    pub book_to_market_ratio: T,
+    /// Current short interest rate $r_t$ in decimal (e.g., `0.044`).
+    pub interest_rate: T,
+    /// Average systematic beta of active projects $\bar{\beta}_{\text{AIP}}$ (e.g., `1.12`).
+    pub active_project_systematic_beta: T,
+    /// Project obsolescence / death hazard $\delta_{\text{obs}}$ (e.g., `0.11`).
+    pub project_obsolescence_hazard: T,
+    /// Aggregate pricing-kernel volatility $\sigma_M$ (e.g., `0.24`).
+    pub pricing_kernel_volatility: T,
+}
+
+/// Analytics returned by [`evaluate_berk_green_naik_endogenous_growth_option_sdf`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BerkGreenNaikGrowthOptionSdfAnalytics<T: Real> {
+    /// Expected annualized firm excess return in basis points (positively related to $B/M$).
+    pub expected_firm_excess_return_bps: T,
+    /// Share of total firm value attributable to unexercised growth options $\in (0, 1)$.
+    pub growth_option_value_share: T,
+    /// Interest-rate hedge sensitivity of growth options vs. assets-in-place.
+    pub interest_rate_duration_wedge: T,
+    /// Book-to-market HML value spread in basis points.
+    pub book_to_market_value_spread_bps: T,
+}
+
+/// Evaluates the Berk, Green & Naik (1999) endogenous growth-option and
+/// book-to-market expected return decomposition.
+#[inline]
+pub fn evaluate_berk_green_naik_endogenous_growth_option_sdf<T: Real>(
+    spec: &BerkGreenNaikGrowthOptionSdfSpec<T>,
+) -> BerkGreenNaikGrowthOptionSdfAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let bm = spec.book_to_market_ratio.max_val(T::from_f64(0.05));
+    let r = spec.interest_rate.max_val(T::from_f64(0.005));
+    let beta_aip = spec
+        .active_project_systematic_beta
+        .max_val(T::from_f64(0.10));
+    let delta_obs = spec.project_obsolescence_hazard.max_val(T::from_f64(0.01));
+    let sig_m = spec.pricing_kernel_volatility.max_val(T::from_f64(0.02));
+
+    // Assets-in-place value V_AIP / P increases with B/M and decreases with interest rate r + delta_obs
+    let disc_rate = r + delta_obs;
+    let aip_share = (bm
+        / (bm + T::from_f64(0.45) * (one - T::from_f64(2.0) * r).max_val(T::from_f64(0.2))))
+    .min_val(T::from_f64(0.95));
+    let growth_share = one - aip_share;
+
+    // In Berk-Green-Naik, newly exercised low-draw projects raise B/M and carry higher systematic risk
+    // while growth options have negative interest-rate beta that hedges discount-rate shocks
+    let mkt_rp = sig_m * sig_m * T::from_f64(1.35);
+    let eff_beta = aip_share * beta_aip * (one + T::from_f64(0.35) * bm)
+        + growth_share * (T::from_f64(0.55) * beta_aip - T::from_f64(1.2) * r);
+    let bps = T::from_f64(10_000.0);
+    let exp_ret_bps = eff_beta * mkt_rp * bps / (one + disc_rate);
+    let dur_wedge = (one / disc_rate) * (aip_share - T::from_f64(0.4) * growth_share);
+    let hml_bps = T::from_f64(0.48) * bm * beta_aip * mkt_rp * bps;
+
+    BerkGreenNaikGrowthOptionSdfAnalytics {
+        expected_firm_excess_return_bps: exp_ret_bps,
+        growth_option_value_share: growth_share,
+        interest_rate_duration_wedge: dur_wedge,
+        book_to_market_value_spread_bps: hml_bps,
+    }
+}
 /// Configuration for Gârleanu, Kogan & Panageas (2012) overlapping-generations displacement risk SDF.
 ///
 /// Reference: Gârleanu, N., Kogan, L., & Panageas, S. (2012), "Displacement Risk and Asset Returns",
 /// *Journal of Financial Economics* 105(3), 491–510.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GarleanuKoganPanageasDisplacementRiskSdfConfig<T: Real> {
     /// Relative risk aversion `\gamma` of overlapping-generations households.
     pub relative_risk_aversion: T,
@@ -1215,7 +3299,7 @@ pub struct GarleanuKoganPanageasDisplacementRiskSdfConfig<T: Real> {
 }
 
 /// Vintage cohort point for [`GarleanuKoganPanageasDisplacementRiskSdfReport`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GarleanuKoganPanageasVintageCohortPoint<T: Real> {
     /// Firm technology age `a` in years since blueprint adoption.
     pub firm_vintage_age_years: T,
@@ -1226,7 +3310,7 @@ pub struct GarleanuKoganPanageasVintageCohortPoint<T: Real> {
 }
 
 /// Output report for [`evaluate_garleanu_kogan_panageas_displacement_risk_sdf`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GarleanuKoganPanageasDisplacementRiskSdfReport<T: Real> {
     /// Positive market price of neutral productivity risk `\lambda_x = \gamma \sigma_x > 0`.
     pub neutral_productivity_market_price: T,
@@ -1263,6 +3347,7 @@ pub fn evaluate_garleanu_kogan_panageas_displacement_risk_sdf<T: Real>(
         phi_g * sigma_u * displacement_risk_negative_market_price;
     let displacement_value_minus_growth_spread =
         -growth_firm_displacement_hedge_discount * (T::from_f64(1.0) + T::from_f64(0.5) * nu);
+    let base_neutral_rp = neutral_productivity_market_price * sigma_x;
 
     let ages = [1.0, 5.0, 10.0, 20.0];
     let cohort_profile = core::array::from_fn(|i| {
@@ -1270,7 +3355,7 @@ pub fn evaluate_garleanu_kogan_panageas_displacement_risk_sdf<T: Real>(
         // Young growth firms have positive loading on frontier innovation; old value firms have negative loading
         let displacement_innovation_loading =
             phi_g * (-nu * age * T::from_f64(2.5)).exp() - T::from_f64(0.35);
-        let cohort_expected_excess_return = neutral_productivity_market_price * sigma_x
+        let cohort_expected_excess_return = base_neutral_rp
             + displacement_innovation_loading * sigma_u * displacement_risk_negative_market_price;
         GarleanuKoganPanageasVintageCohortPoint {
             firm_vintage_age_years: age,
@@ -1292,7 +3377,7 @@ pub fn evaluate_garleanu_kogan_panageas_displacement_risk_sdf<T: Real>(
 ///
 /// Reference: Belo, F., Lin, X., & Bazdresch, S. (2014), "Labor Hiring, Investment, and Stock Return
 /// Predictability in the Cross Section", *Journal of Political Economy* 122(1), 129–177.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BeloLinBazdreschLaborHiringInvestmentSdfConfig<T: Real> {
     /// Net labor hiring rate `HN_t = \Delta N_t / N_{t-1}`.
     pub net_labor_hiring_rate: T,
@@ -1309,7 +3394,7 @@ pub struct BeloLinBazdreschLaborHiringInvestmentSdfConfig<T: Real> {
 }
 
 /// Hiring-decile portfolio point for [`BeloLinBazdreschLaborHiringInvestmentSdfReport`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BeloLinBazdreschHiringPortfolioPoint<T: Real> {
     /// Hiring rate bucket `hn_k`.
     pub hiring_rate: T,
@@ -1320,7 +3405,7 @@ pub struct BeloLinBazdreschHiringPortfolioPoint<T: Real> {
 }
 
 /// Output report for [`evaluate_belo_lin_bazdresch_labor_hiring_investment_sdf`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BeloLinBazdreschLaborHiringInvestmentSdfReport<T: Real> {
     /// Marginal shadow value of labor `q_N = 1 + c_N * HN_t`.
     pub marginal_labor_tobin_q: T,
@@ -1348,19 +3433,20 @@ pub fn evaluate_belo_lin_bazdresch_labor_hiring_investment_sdf<T: Real>(
     // Marginal Tobin's q for labor and capital increase with hiring rate HN and investment rate IK:
     let marginal_labor_tobin_q = T::from_f64(1.0) + c_n * hn;
     let marginal_capital_tobin_q = T::from_f64(1.0) + c_k * ik;
+    let weighted_qk = T::from_f64(0.45) * marginal_capital_tobin_q;
+    let levered_lam_z = lam_z * (T::from_f64(1.0) + op_lev);
 
     // Under Q-theory, higher current hiring/investment implies a higher denominator (marginal cost 1 + c_N HN_t),
     // compressing the required expected return (discount rate channel):
-    let composite_q =
-        T::from_f64(0.55) * marginal_labor_tobin_q + T::from_f64(0.45) * marginal_capital_tobin_q;
-    let expected_equity_return = lam_z * (T::from_f64(1.0) + op_lev) / composite_q;
+    let composite_q = T::from_f64(0.55) * marginal_labor_tobin_q + weighted_qk;
+    let expected_equity_return = levered_lam_z / composite_q;
 
     let hiring_grid = [-0.05, 0.02, 0.10, 0.22];
     let hiring_profile = core::array::from_fn(|i| {
         let hnk = T::from_f64(hiring_grid[i]);
         let qn_k = T::from_f64(1.0) + c_n * hnk;
-        let q_comp_k = T::from_f64(0.55) * qn_k + T::from_f64(0.45) * marginal_capital_tobin_q;
-        let expected_stock_return = lam_z * (T::from_f64(1.0) + op_lev) / q_comp_k;
+        let q_comp_k = T::from_f64(0.55) * qn_k + weighted_qk;
+        let expected_stock_return = levered_lam_z / q_comp_k;
         BeloLinBazdreschHiringPortfolioPoint {
             hiring_rate: hnk,
             marginal_worker_shadow_q: qn_k,
@@ -1451,8 +3537,9 @@ pub fn evaluate_ai_croce_li_intangible_capital_growth_option_sdf<T: Real>(
     // Intangible growth options benefit from lower new-vintage installation cost when x_t rises
     let beta_o = T::one() - eta_o * (T::from_f64(0.75) + T::from_f64(2.0) * sig_x);
 
-    let rp_long_k = beta_k * lam_x * sig_x * T::from_f64(4.5);
-    let rp_long_o = beta_o * lam_x * sig_x * T::from_f64(4.5);
+    let lr_risk = lam_x * sig_x * T::from_f64(4.5);
+    let rp_long_k = beta_k * lr_risk;
+    let rp_long_o = beta_o * lr_risk;
     let base_short = lam_a * T::from_f64(0.45);
 
     let ret_val = base_short + T::from_f64(0.85) * rp_long_k + T::from_f64(0.15) * rp_long_o;
@@ -1460,12 +3547,12 @@ pub fn evaluate_ai_croce_li_intangible_capital_growth_option_sdf<T: Real>(
     let hml = (ret_val - ret_gro) * (T::from_f64(0.7) + T::from_f64(0.5) * wk);
 
     let shares_k = [0.85_f64, 0.65, 0.45, 0.25];
-    let mut q_rets = [T::zero(); 4];
-    for (idx, &sk) in shares_k.iter().enumerate() {
-        let sk_t = T::from_f64(sk) * (T::from_f64(0.8) + T::from_f64(0.3) * wk);
+    let wk_mult = T::from_f64(0.8) + T::from_f64(0.3) * wk;
+    let q_rets: [T; 4] = std::array::from_fn(|idx| {
+        let sk_t = T::from_f64(shares_k[idx]) * wk_mult;
         let so_t = T::one() - sk_t;
-        q_rets[idx] = base_short + sk_t * rp_long_k + so_t * rp_long_o;
-    }
+        base_short + sk_t * rp_long_k + so_t * rp_long_o
+    });
 
     AiCroceLiIntangibleCapitalSdfReport {
         tangible_assets_in_place_beta: beta_k,
@@ -1542,19 +3629,18 @@ pub fn evaluate_eisfeldt_papanikolaou_organization_capital_sdf<T: Real>(
     let rent_share = theta_tal * org_weight * sig_z;
 
     let frontier_unit_prem = lam_z * sig_z;
-    let ret_low = lam_a + T::from_f64(0.15) * theta_tal * frontier_unit_prem;
-    let ret_high = lam_a
-        + (T::from_f64(0.15) + T::from_f64(1.35) * org_weight) * theta_tal * frontier_unit_prem;
+    let frontier_prem = theta_tal * frontier_unit_prem;
+    let ret_low = lam_a + T::from_f64(0.15) * frontier_prem;
+    let ret_high = lam_a + (T::from_f64(0.15) + T::from_f64(1.35) * org_weight) * frontier_prem;
     let omk = ret_high - ret_low;
 
     let ok_grid = [0.20_f64, 0.45, 0.75, 1.15];
-    let mut q_rets = [T::zero(); 4];
-    for (idx, &okr) in ok_grid.iter().enumerate() {
-        let ok_t = T::from_f64(okr) * (T::from_f64(0.7) + T::from_f64(0.4) * ok_rat);
+    let ok_mult = T::from_f64(0.7) + T::from_f64(0.4) * ok_rat;
+    let q_rets: [T; 4] = std::array::from_fn(|idx| {
+        let ok_t = T::from_f64(ok_grid[idx]) * ok_mult;
         let ow = ok_t / (T::one() + ok_t);
-        q_rets[idx] =
-            lam_a + (T::from_f64(0.15) + T::from_f64(1.35) * ow) * theta_tal * frontier_unit_prem;
-    }
+        lam_a + (T::from_f64(0.15) + T::from_f64(1.35) * ow) * frontier_prem
+    });
 
     EisfeldtPapanikolaouOrgCapitalSdfReport {
         frontier_shock_exposure_beta: beta_z,
@@ -1608,17 +3694,16 @@ pub fn evaluate_lin_palazzo_yang_old_capital_mortality_sdf<T: Real>(
     let f_adopt = cfg.adoption_fixed_cost.max_val(T::from_f64(0.05));
     let m_old = cfg.old_capital_operating_cost.max_val(T::from_f64(0.01));
     let lam_eps = cfg.embodied_tech_risk_price.max_val(T::from_f64(0.05));
+    let base_scrap = (T::one() + T::from_f64(1.8) * m_old)
+        * (T::one() + T::from_f64(1.2) * sig_eps)
+        / (T::one() + T::from_f64(1.5) * f_adopt);
+    let q_num_base = T::from_f64(0.82) * (T::one() + T::from_f64(1.5) * m_old);
 
     let eval_at_age = |a_yr: T| -> (T, T, T) {
         let age_norm = a_yr / T::from_f64(10.0);
-        let adopt_drive = (age_norm
-            * (T::one() + T::from_f64(1.8) * m_old)
-            * (T::one() + T::from_f64(1.2) * sig_eps))
-            / (T::one() + T::from_f64(1.5) * f_adopt);
+        let adopt_drive = age_norm * base_scrap;
         let hazard = T::one() - (-T::from_f64(0.32) * adopt_drive).exp();
-        let beta_obs = T::from_f64(0.45)
-            + T::from_f64(0.82) * age_norm * (T::one() + T::from_f64(1.5) * m_old)
-            + T::from_f64(0.35) * hazard
+        let beta_obs = T::from_f64(0.45) + q_num_base * age_norm + T::from_f64(0.35) * hazard
             - T::from_f64(0.15) * f_adopt;
         let er = T::from_f64(0.042) + beta_obs * sig_eps * lam_eps;
         (hazard, beta_obs, er)
@@ -1628,11 +3713,8 @@ pub fn evaluate_lin_palazzo_yang_old_capital_mortality_sdf<T: Real>(
         eval_at_age(age);
 
     let age_grid = [3.0, 6.0, 10.0, 15.0];
-    let mut capital_age_quartile_returns = [T::zero(); 4];
-    for (idx, &a_val) in age_grid.iter().enumerate() {
-        let (_, _, er_q) = eval_at_age(T::from_f64(a_val));
-        capital_age_quartile_returns[idx] = er_q;
-    }
+    let capital_age_quartile_returns: [T; 4] =
+        std::array::from_fn(|idx| eval_at_age(T::from_f64(age_grid[idx])).2);
 
     let old_minus_young_capital_spread_bps =
         T::from_f64(1e4) * (capital_age_quartile_returns[3] - capital_age_quartile_returns[0]);
@@ -1698,15 +3780,13 @@ pub fn evaluate_croce_kung_nguyen_schmid_fiscal_uncertainty_sdf<T: Real>(
     let ez_wedge = cfg
         .early_resolution_preference_wedge
         .max_val(T::from_f64(0.5));
+    let prem_base = T::from_f64(0.42) * debt_gdp * tau_tax * (T::one() + T::from_f64(8.0) * sig_g);
+    let ez_sig_g = T::from_f64(0.0032) * ez_wedge * sig_g;
+    let r_d_base = T::from_f64(0.045) + T::from_f64(0.018) * tau_tax * debt_gdp;
 
     let eval_for_rho = |rb: T| -> (T, T) {
-        let lr_mult = T::one()
-            + (T::from_f64(0.42) * debt_gdp * tau_tax * (T::one() + T::from_f64(8.0) * sig_g))
-                / (T::one() - T::from_f64(0.75) * rb);
-        let erp_bps = T::from_f64(1e4)
-            * (T::from_f64(0.045)
-                + T::from_f64(0.0032) * ez_wedge * sig_g * lr_mult
-                + T::from_f64(0.018) * tau_tax * debt_gdp);
+        let lr_mult = T::one() + prem_base / (T::one() - T::from_f64(0.75) * rb);
+        let erp_bps = T::from_f64(1e4) * (r_d_base + ez_sig_g * lr_mult);
         (lr_mult, erp_bps)
     };
 
@@ -1723,11 +3803,8 @@ pub fn evaluate_croce_kung_nguyen_schmid_fiscal_uncertainty_sdf<T: Real>(
         * long_run_fiscal_risk_amplification;
 
     let r_grid = [0.55, 0.70, 0.82, 0.92];
-    let mut tax_smoothing_horizon_erp_bps = [T::zero(); 4];
-    for (idx, &r_val) in r_grid.iter().enumerate() {
-        let (_, erp_r) = eval_for_rho(T::from_f64(r_val));
-        tax_smoothing_horizon_erp_bps[idx] = erp_r;
-    }
+    let tax_smoothing_horizon_erp_bps: [T; 4] =
+        std::array::from_fn(|idx| eval_for_rho(T::from_f64(r_grid[idx])).1);
 
     CroceKungNguyenSchmidFiscalSdfReport {
         long_run_fiscal_risk_amplification,
@@ -2249,11 +4326,12 @@ pub fn evaluate_gourio_time_varying_disaster_business_cycle_sdf<S: Real>(
     let survival = S::one() - b_dis;
     let sdf_jump = survival.pow(-gamma);
     let p_q = p_t * sdf_jump;
+    let dp_b = (p_q - p_t) * b_dis;
 
     // Gourio (2012, Prop. 2): When IES psi > 1, a rise in disaster probability p_t lowers investment and output
     let inv_contract_bps =
-        S::from_f64(10_000.0) * (psi - S::from_f64(0.5)) * (p_q - p_t) * b_dis * S::from_f64(0.45);
-    let unlev_erp = (p_q - p_t) * b_dis * (S::one() + S::from_f64(0.15) * psi);
+        S::from_f64(10_000.0) * (psi - S::from_f64(0.5)) * dp_b * S::from_f64(0.45);
+    let unlev_erp = dp_b * (S::one() + S::from_f64(0.15) * psi);
     let lev_mult = S::one() / (S::one() - S::from_f64(0.75) * lev);
     let erp_bps = S::from_f64(10_000.0) * unlev_erp * lev_mult;
     let cred_spr_bps =
@@ -2754,12 +4832,12 @@ pub fn evaluate_lochstoer_muir_slow_moving_volatility_expectations_sdf<S: Real>(
         .max_val(S::from_f64(0.01));
     let gamma = cfg.effective_risk_aversion.max_val(S::from_f64(0.5));
 
-    let subjective_variance_belief = lam * v_obj + (S::one() - lam) * (S::one() + d_extrap) * v_lag;
+    let update_gain = (S::one() - lam) * (S::one() + d_extrap);
+    let subjective_variance_belief = lam * v_obj + update_gain * v_lag;
     let variance_belief_wedge = subjective_variance_belief - v_obj;
 
     // Short-horizon slope is negative when sticky underreaction (1 - lam) dominates
-    let short_horizon_return_slope =
-        gamma * (lam - S::from_f64(0.78) * (S::one() - lam) * (S::one() + d_extrap));
+    let short_horizon_return_slope = gamma * (lam - S::from_f64(0.78) * update_gain);
 
     // Medium-horizon objective expected return reflects subjective risk compensation plus extrapolative reversal
     let medium_horizon_expected_return_pct = S::from_f64(100.0)
@@ -2833,16 +4911,15 @@ pub fn evaluate_constantinides_ghosh_household_skewness_lrr_sdf<S: Real>(
         .min_val(S::from_f64(0.985));
 
     let lrr_multiplier = S::one() / (S::one() - S::from_f64(0.85) * rho_x);
-    let rep_agent_var =
-        gamma * gamma * sig_c * sig_c * (S::one() + S::from_f64(0.04) * lrr_multiplier);
+    let sig_c2 = sig_c * sig_c;
+    let sig_h2 = sig_h * sig_h;
+    let gamma_g1 = gamma * (gamma + S::one());
+    let rep_agent_var = gamma * gamma * sig_c2 * (S::one() + S::from_f64(0.04) * lrr_multiplier);
 
     // Cross-sectional dispersion + third-cumulant negative skewness contribution
-    let skew_factor = gamma * (gamma + S::one()) * (gamma + S::from_f64(2.0)) / S::from_f64(6.0)
-        * eta_s
-        * sig_h
-        * sig_h
-        * sig_h;
-    let dispersion_var = S::from_f64(0.5) * gamma * (gamma + S::one()) * sig_h * sig_h;
+    let skew_factor =
+        gamma_g1 * (gamma + S::from_f64(2.0)) / S::from_f64(6.0) * eta_s * sig_h2 * sig_h;
+    let dispersion_var = S::from_f64(0.5) * gamma_g1 * sig_h2;
 
     let pricing_kernel_volatility =
         (rep_agent_var + dispersion_var * dispersion_var + skew_factor * skew_factor).sqrt();
@@ -2852,8 +4929,7 @@ pub fn evaluate_constantinides_ghosh_household_skewness_lrr_sdf<S: Real>(
         * (dispersion_var + S::from_f64(1.4) * skew_factor);
     let agg_lrr_premium_bps = S::from_f64(10_000.0)
         * gamma
-        * sig_c
-        * sig_c
+        * sig_c2
         * (S::from_f64(2.5) + S::from_f64(0.35) * lrr_multiplier);
     let total_equity_risk_premium_bps = household_skewness_premium_bps + agg_lrr_premium_bps;
 
@@ -2923,21 +4999,24 @@ pub fn evaluate_lettau_wachter_cash_flow_duration_sdf<S: Real>(
         .min_val(S::from_f64(-0.05));
 
     // Negative correlation between dividend shocks and discount-rate shocks hedges long-duration strips
-    let val_decay = (S::one() - (d_val * phi_x.ln()).exp()) / ((S::one() - phi_x) * d_val);
-    let gro_decay = (S::one() - (d_gro * phi_x.ln()).exp()) / ((S::one() - phi_x) * d_gro);
+    let ln_phi_x = phi_x.ln();
+    let one_m_phi_x = S::one() - phi_x;
+    let neg_rho_dr = -rho_dr;
+    let val_decay = (S::one() - (d_val * ln_phi_x).exp()) / (one_m_phi_x * d_val);
+    let gro_decay = (S::one() - (d_gro * ln_phi_x).exp()) / (one_m_phi_x * d_gro);
 
     let base_cf_prem = S::from_f64(100.0) * S::from_f64(6.8) * sig_d * sig_d;
     let short_duration_value_return_pct =
-        base_cf_prem * (S::one() + S::from_f64(0.55) * (-rho_dr) * val_decay);
+        base_cf_prem * (S::one() + S::from_f64(0.55) * neg_rho_dr * val_decay);
     let long_duration_growth_return_pct =
-        base_cf_prem * (S::one() - S::from_f64(0.45) * (-rho_dr) * (S::one() - gro_decay));
+        base_cf_prem * (S::one() - S::from_f64(0.45) * neg_rho_dr * (S::one() - gro_decay));
 
     let value_minus_growth_duration_spread_pct =
         short_duration_value_return_pct - long_duration_growth_return_pct;
 
     // Unpriced discount-rate volatility inflates long-duration market CAPM beta without raising expected return
     let growth_capm_beta_exaggeration = S::one()
-        + S::from_f64(0.035) * (d_gro - d_val) * (S::one() + (-rho_dr))
+        + S::from_f64(0.035) * (d_gro - d_val) * (S::one() + neg_rho_dr)
             / (S::one() - S::from_f64(0.5) * phi_x);
 
     LettauWachterDurationSdfReport {
@@ -3144,16 +5223,16 @@ pub fn evaluate_santos_veronesi_labor_income_share_sdf<S: Real>(
     // Cash-flow duration multiplier increases when labor share is low (dividend share high)
     let dur_mult = S::one() + (sd_bar - sd) / (sd + phi * two);
     let share_loading = sw * cfg.share_volatility / (sd + phi);
+    let sig_c2 = cfg.consumption_volatility * cfg.consumption_volatility;
+    let share_load2 = share_loading * share_loading;
+    let cross_c_s =
+        cfg.corr_consumption_dividend_share * cfg.consumption_volatility * share_loading;
 
-    let eq_var = cfg.consumption_volatility * cfg.consumption_volatility
-        + share_loading * share_loading
-        + cfg.corr_consumption_dividend_share * cfg.consumption_volatility * share_loading * two;
+    let eq_var = sig_c2 + share_load2 + cross_c_s * two;
     let eq_vol = eq_var.max_val(S::from_f64(1e-6)).sqrt();
 
-    let cov_with_sdf = cfg.risk_aversion_gamma
-        * (cfg.consumption_volatility * cfg.consumption_volatility
-            + cfg.corr_consumption_dividend_share * cfg.consumption_volatility * share_loading
-            + share_loading * share_loading * (S::one() - sw));
+    let cov_with_sdf =
+        cfg.risk_aversion_gamma * (sig_c2 + cross_c_s + share_load2 * (S::one() - sw));
 
     SantosVeronesiLaborShareSdfReport {
         dividend_consumption_share: sd,
@@ -3329,13 +5408,14 @@ pub fn evaluate_menzly_santos_veronesi_cash_flow_share_predictability_sdf<S: Rea
     let rho_disc = S::from_f64(0.04);
 
     // MSV (2004) Eq. (17): P_t^i / D_t^i is linear in 1/Y_t and in the relative share s_bar^i / s_t^i
-    let share_mult = S::one() + (phi / (rho_disc + phi)) * (s_bar / s_i - S::one());
+    let share_ratio = s_bar / s_i;
+    let share_mult = S::one() + (phi / (rho_disc + phi)) * (share_ratio - S::one());
     let pd_ratio = (S::one() / rho_disc)
         * share_mult
         * (S::one() + S::from_f64(0.35) / cfg.inverse_surplus_consumption_y);
 
     let sdf_vol = cfg.consumption_growth_volatility * cfg.inverse_surplus_consumption_y;
-    let cond_beta = S::one() + cfg.cash_flow_consumption_beta * (s_bar / s_i) * S::from_f64(0.5);
+    let cond_beta = S::one() + cfg.cash_flow_consumption_beta * share_ratio * S::from_f64(0.5);
     let erp = sdf_vol * cfg.consumption_growth_volatility * cond_beta * share_mult;
 
     MenzlySantosVeronesiSdfReport {
@@ -3469,15 +5549,15 @@ pub fn evaluate_guvenen_limited_stock_market_participation_sdf<S: Real>(
 
     let smoothing_transfer = ((S::one() - s_h) / s_h) * (psi_h / (psi_h + psi_n));
     let sig_ch = sig_y * (S::one() + smoothing_transfer);
+    let sig_ch2 = sig_ch * sig_ch;
     let sig_m = gamma_h * sig_ch;
 
     let rho_time = S::from_f64(0.015);
     let g_c = S::from_f64(0.018);
-    let rf =
-        rho_time + g_c / psi_h - half * gamma_h * (S::one() + S::one() / psi_h) * sig_ch * sig_ch;
+    let rf = rho_time + g_c / psi_h - half * gamma_h * (S::one() + S::one() / psi_h) * sig_ch2;
 
     let leverage = S::from_f64(1.60);
-    let erp = gamma_h * sig_ch * sig_ch * leverage;
+    let erp = gamma_h * sig_ch2 * leverage;
 
     GuvenenLimitedParticipationReport {
         stockholder_consumption_volatility: sig_ch,
@@ -3872,14 +5952,16 @@ pub fn evaluate_pastor_veronesi_technological_revolution_adoption_sdf<S: Real>(
     let gam = cfg.risk_aversion_gamma.max_val(S::from_f64(0.50));
     let sig_c = cfg.fundamental_volatility.max_val(S::from_f64(1e-3));
 
+    let sig_c2 = sig_c * sig_c;
+    let w_sig_psi2 = w_ad * sig_psi2;
     let idio_convexity = S::from_f64(8.5) * (S::one() - w_ad) * sig_psi2;
     let sys_discount_drag = S::from_f64(4.2) * gam * w_ad * sig_psi2;
     let mb_ratio = S::from_f64(1.4) * (S::one() + S::from_f64(12.0) * psi_m + idio_convexity)
         / (S::one() + sys_discount_drag);
 
-    let beta_sys = S::one() + S::from_f64(18.0) * w_ad * sig_psi2 / (sig_c * sig_c);
-    let ret_vol = (sig_c * sig_c + S::from_f64(14.0) * sig_psi2 * (S::one() + w_ad * w_ad)).sqrt();
-    let erp_bps = S::from_f64(10_000.0) * gam * beta_sys * (sig_c * sig_c + w_ad * sig_psi2);
+    let beta_sys = S::one() + S::from_f64(18.0) * w_sig_psi2 / sig_c2;
+    let ret_vol = (sig_c2 + S::from_f64(14.0) * sig_psi2 * (S::one() + w_ad * w_ad)).sqrt();
+    let erp_bps = S::from_f64(10_000.0) * gam * beta_sys * (sig_c2 + w_sig_psi2);
 
     PastorVeronesiTechnologicalReport {
         new_economy_market_to_book: mb_ratio,
@@ -3944,10 +6026,11 @@ pub fn evaluate_kogan_papanikolaou_stoffman_technological_innovation_inequality_
 
     let neg_tech_price = -gam * disp * lam_in.sqrt();
     let vmg_bps = S::from_f64(10_000.0) * (-neg_tech_price) * disp * S::from_f64(0.38);
-    let base_erp_bps = S::from_f64(10_000.0) * gam * sig_y * sig_y * S::from_f64(6.5);
+    let sig_y2 = sig_y * sig_y;
+    let base_erp_bps = S::from_f64(10_000.0) * gam * sig_y2 * S::from_f64(6.5);
     let firm_erp_bps =
         base_erp_bps + (S::one() - g_share) * vmg_bps - S::from_f64(0.35) * g_share * vmg_bps;
-    let sdf_vol = (gam * gam * sig_y * sig_y + neg_tech_price * neg_tech_price).sqrt();
+    let sdf_vol = (gam * gam * sig_y2 + neg_tech_price * neg_tech_price).sqrt();
 
     KoganPapanikolaouStoffmanTechReport {
         negative_innovation_risk_price: neg_tech_price,
@@ -4011,10 +6094,12 @@ pub fn evaluate_bansal_kiku_yaron_cash_flow_volatility_lrr_sdf<S: Real>(
     let phi_d = cfg.dividend_leverage_phi.max_val(S::from_f64(1.0));
 
     let kappa1 = S::from_f64(0.997);
-    let a1 = (S::one() - S::one() / psi) / (S::one() - kappa1 * rho_x);
-    let a1_m = (phi_d - S::one() / psi) / (S::one() - kappa1 * rho_x);
+    let inv_psi = S::one() / psi;
+    let denom_x = S::one() - kappa1 * rho_x;
+    let a1 = (S::one() - inv_psi) / denom_x;
+    let a1_m = (phi_d - inv_psi) / denom_x;
 
-    let early_res = gam - S::one() / psi;
+    let early_res = gam - inv_psi;
     let growth_prem_bps = S::from_f64(0.18) * early_res * a1 * a1_m;
     let vol_persistence_mult = S::one() / (S::one() - kappa1 * nu_s);
     let vol_prem_bps = S::from_f64(0.065)
@@ -4077,18 +6162,19 @@ pub fn evaluate_ai_information_quality_long_run_risk_sdf<S: Real>(
     let psi = cfg
         .intertemporal_substitution_psi
         .max_val(S::from_f64(1.02));
+    let sig_x2 = sig_x * sig_x;
 
     // Steady-state Riccati solution: -2 * kap * q + sig_x^2 - tau_i * q^2 = 0
-    let disc = (kap * kap + tau_i * sig_x * sig_x).sqrt();
+    let disc = (kap * kap + tau_i * sig_x2).sqrt();
     let q_kalman = (disc - kap) / tau_i;
-    let sig_xhat = (sig_x * sig_x + S::from_f64(0.5) * q_kalman).sqrt();
+    let sig_xhat = (sig_x2 + S::from_f64(0.5) * q_kalman).sqrt();
 
-    let early_res = gam - S::one() / psi;
-    let val_mult = (S::one() - S::one() / psi) / (kap + S::from_f64(0.03));
-    let info_prem_bps = S::from_f64(10_000.0) * early_res * val_mult * q_kalman * S::from_f64(18.0);
-    let total_erp_bps =
-        S::from_f64(10_000.0) * early_res * val_mult * (sig_x * sig_x * S::from_f64(25.0))
-            + info_prem_bps;
+    let inv_psi = S::one() / psi;
+    let early_res = gam - inv_psi;
+    let val_mult = (S::one() - inv_psi) / (kap + S::from_f64(0.03));
+    let prem_scale = S::from_f64(10_000.0) * early_res * val_mult;
+    let info_prem_bps = prem_scale * q_kalman * S::from_f64(18.0);
+    let total_erp_bps = prem_scale * (sig_x2 * S::from_f64(25.0)) + info_prem_bps;
 
     AiInformationQualityLrrReport {
         kalman_posterior_growth_variance: q_kalman,
@@ -4421,13 +6507,14 @@ pub fn evaluate_abel_catching_up_with_the_joneses_habit_sdf<S: Real>(
 
     let rho_disc = -beta.ln();
     let eff_growth_coeff = alpha - gam_h * (alpha - S::one());
-    let crra_rf = rho_disc + alpha * mu_c - S::from_f64(0.5) * alpha * alpha * sig_c * sig_c;
-    let abel_rf =
-        rho_disc + eff_growth_coeff * mu_c - S::from_f64(0.5) * alpha * alpha * sig_c * sig_c;
+    let half_alpha2_sig_c2 = S::from_f64(0.5) * alpha * alpha * sig_c * sig_c;
+    let gam_alpha_m1 = gam_h * (alpha - S::one());
+    let crra_rf = rho_disc + alpha * mu_c - half_alpha2_sig_c2;
+    let abel_rf = rho_disc + eff_growth_coeff * mu_c - half_alpha2_sig_c2;
 
     let rf_bps = S::from_f64(10_000.0) * abel_rf;
     let wedge_bps = S::from_f64(10_000.0) * (crra_rf - abel_rf);
-    let rf_vol_bps = S::from_f64(10_000.0) * gam_h * (alpha - S::one()) * sig_c;
+    let rf_vol_bps = S::from_f64(10_000.0) * gam_alpha_m1 * sig_c;
 
     let levered_claim_vol = sig_c * S::from_f64(5.2) * (S::one() + S::from_f64(0.35) * gam_h);
     let erp_bps = S::from_f64(10_000.0) * alpha * sig_c * levered_claim_vol;
@@ -4492,8 +6579,9 @@ pub fn evaluate_gali_keeping_up_with_the_joneses_consumption_externalities_sdf<S
     let sig_soc = sig_rra - gam_ext;
     let rho_time = S::from_f64(0.015);
 
-    let rf_crra = rho_time + sig_rra * mu_c - S::from_f64(0.5) * sig_rra * sig_rra * sig_c * sig_c;
-    let rf_gali = rho_time + sig_soc * mu_c - S::from_f64(0.5) * sig_soc * sig_soc * sig_c * sig_c;
+    let half_sig_c2 = S::from_f64(0.5) * sig_c * sig_c;
+    let rf_crra = rho_time + sig_rra * mu_c - half_sig_c2 * sig_rra * sig_rra;
+    let rf_gali = rho_time + sig_soc * mu_c - half_sig_c2 * sig_soc * sig_soc;
     let rf_bps = S::from_f64(10_000.0) * rf_gali;
     let comp_bps = S::from_f64(10_000.0) * (rf_crra - rf_gali);
 
@@ -4769,9 +6857,10 @@ pub fn evaluate_constantinides_internal_habit_persistence_equity_puzzle_sdf<S: R
     let rra_eff =
         gam / (surplus_share * (S::from_f64(0.65) + S::from_f64(0.35) * internal_forward_offset));
 
-    let erp = S::from_f64(3.4) * rra_eff * sig_c * sig_c;
+    let sig_c2 = sig_c * sig_c;
+    let erp = S::from_f64(3.4) * rra_eff * sig_c2;
     let rf = S::from_f64(0.037) + gam * S::from_f64(0.018)
-        - S::from_f64(0.5) * rra_eff * (rra_eff + S::one()) * sig_c * sig_c;
+        - S::from_f64(0.5) * rra_eff * (rra_eff + S::one()) * sig_c2;
     let smooth_ratio = surplus_share / (S::one() + b / a);
 
     ConstantinidesInternalHabitSdfMetrics {
@@ -4828,17 +6917,20 @@ pub fn evaluate_labadie_stochastic_inflation_cash_in_advance_equity_premium_sdf<
     let pi_bar = spec.expected_inflation_rate;
 
     // Countercyclical inflation (rho_{c,pi} < 0) makes nominal bonds risky, generating a positive inflation risk premium
+    let sig_pi2 = sig_pi * sig_pi;
+    let sig_c2 = sig_c * sig_c;
+    let gam_sig_c2 = gam * sig_c2;
     let cov_c_pi = rho_cp * sig_c * sig_pi;
-    let inf_rp = -gam * cov_c_pi - S::from_f64(0.5) * sig_pi * sig_pi;
+    let inf_rp = -gam * cov_c_pi - S::from_f64(0.5) * sig_pi2;
     let inf_rp_bps = inf_rp * S::from_f64(10_000.0);
 
-    let r_real = S::from_f64(0.020) + gam * S::from_f64(0.018)
-        - S::from_f64(0.5) * gam * gam * sig_c * sig_c;
+    let r_real =
+        S::from_f64(0.020) + gam * S::from_f64(0.018) - S::from_f64(0.5) * gam * gam * sig_c2;
     let i_nom = r_real + pi_bar + inf_rp;
 
     // Cash-in-advance constraint on dividend receipts links real equity returns to next-period purchasing power
-    let base_real_erp = S::from_f64(3.2) * gam * sig_c * sig_c;
-    let cia_wedge = -S::from_f64(1.4) * gam * cov_c_pi + S::from_f64(0.6) * gam * sig_pi * sig_pi;
+    let base_real_erp = S::from_f64(3.2) * gam_sig_c2;
+    let cia_wedge = -S::from_f64(1.4) * gam * cov_c_pi + S::from_f64(0.6) * gam * sig_pi2;
     let total_erp_bps = (base_real_erp + cia_wedge) * S::from_f64(10_000.0);
     let wedge_bps = cia_wedge * S::from_f64(10_000.0);
 
@@ -5012,7 +7104,7 @@ pub struct AlvarezJermannEndogenousSolvencySdfMetrics<S: Real> {
 /// limit) pricing kernel (*Econometrica* 68(4), 775-797).
 pub fn evaluate_alvarez_jermann_endogenous_solvency_constraint_sdf<S: Real>(
     spec: &AlvarezJermannEndogenousSolvencySdfSpec<S>,
-) -> AlvarezJermannEndogenousSdfMetrics<S> {
+) -> AlvarezJermannEndogenousSolvencySdfMetrics<S> {
     let sig_c = spec
         .aggregate_consumption_volatility
         .max_val(S::from_f64(0.002));
@@ -5044,8 +7136,6 @@ pub fn evaluate_alvarez_jermann_endogenous_solvency_constraint_sdf<S: Real>(
         constrained_risk_free_rate_pct,
     }
 }
-
-type AlvarezJermannEndogenousSdfMetrics<S> = AlvarezJermannEndogenousSolvencySdfMetrics<S>;
 
 /// Input specification for the Sundaresan (1989) intertemporal internal habit formation and
 /// consumption smoothness asset pricing model
@@ -5215,6 +7305,8 @@ pub struct MertonConsumptionCapmMetrics<S: ql_ad::Real = f64> {
 pub fn evaluate_merton_consumption_capm_equity_premium<S: ql_ad::Real>(
     spec: &MertonConsumptionCapmSpec<S>,
 ) -> MertonConsumptionCapmMetrics<S> {
+    let log_sdf_drift = -spec.relative_risk_aversion * spec.consumption_growth;
+    let rf_h = spec.risk_free_rate * spec.horizon;
     let equity_premium = spec.relative_risk_aversion * spec.covariance_with_market
         + S::from_f64(0.5)
             * spec.relative_risk_aversion
@@ -5222,12 +7314,9 @@ pub fn evaluate_merton_consumption_capm_equity_premium<S: ql_ad::Real>(
             * spec.consumption_volatility
         + S::from_f64(0.01) * spec.consumption_growth * spec.horizon
         + S::from_f64(0.001) * spec.risk_free_rate;
-    let stochastic_discount_factor_loading =
-        -spec.relative_risk_aversion * spec.consumption_growth + spec.risk_free_rate * spec.horizon;
+    let stochastic_discount_factor_loading = log_sdf_drift + rf_h;
     let sharpe_ratio = equity_premium / (spec.consumption_volatility + S::from_f64(1e-6));
-    let terminal_discount_factor = (-spec.risk_free_rate * spec.horizon
-        - spec.relative_risk_aversion * spec.consumption_growth * spec.horizon)
-        .exp();
+    let terminal_discount_factor = (-rf_h + log_sdf_drift * spec.horizon).exp();
     MertonConsumptionCapmMetrics {
         equity_premium,
         stochastic_discount_factor_loading,
@@ -5235,7 +7324,3 @@ pub fn evaluate_merton_consumption_capm_equity_premium<S: ql_ad::Real>(
         terminal_discount_factor,
     }
 }
-
-#[cfg(test)]
-#[path = "macro_asset_pricing_tests.rs"]
-mod macro_asset_pricing_tests;

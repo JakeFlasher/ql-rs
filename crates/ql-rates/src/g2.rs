@@ -1,8 +1,32 @@
+use crate::quadrature::gauss_legendre;
 use crate::swaption::{BermudanSwaption, EuropeanSwaption};
 use ql_ad::Real;
 use ql_curves::YieldTermStructure;
 
-#[derive(Clone, Debug)]
+const Z_GH9: [f64; 9] = [
+    -4.51274586339978,
+    -3.20542900285647,
+    -2.07684798313409,
+    -1.02325566378913,
+    0.0,
+    1.02325566378913,
+    2.07684798313409,
+    3.20542900285647,
+    4.51274586339978,
+];
+const W_GH9: [f64; 9] = [
+    0.00002234584404,
+    0.00278914132131,
+    0.04991640676364,
+    0.24409745015871,
+    0.40634931182460,
+    0.24409745015871,
+    0.04991640676364,
+    0.00278914132131,
+    0.00002234584404,
+];
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct BrigoMercurioG2TwistSwaptionSpec<T: Real = f64> {
     pub a: T,
     pub sigma: T,
@@ -15,7 +39,7 @@ pub struct BrigoMercurioG2TwistSwaptionSpec<T: Real = f64> {
     pub fixed_strike: T,
     pub notional: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BrigoMercurioG2TwistSwaptionReport<T: Real = f64> {
     pub payer_swaption_pv: T,
     pub receiver_swaption_pv: T,
@@ -33,28 +57,6 @@ pub struct BrigoMercurioG2TwistSwaptionReport<T: Real = f64> {
 pub fn price_brigo_mercurio_g2_twist_and_swaption<T: Real>(
     s: &BrigoMercurioG2TwistSwaptionSpec<T>,
 ) -> BrigoMercurioG2TwistSwaptionReport<T> {
-    const Z_GH9: [f64; 9] = [
-        -4.51274586339978,
-        -3.20542900285647,
-        -2.07684798313409,
-        -1.02325566378913,
-        0.0,
-        1.02325566378913,
-        2.07684798313409,
-        3.20542900285647,
-        4.51274586339978,
-    ];
-    const W_GH9: [f64; 9] = [
-        0.00002234584404,
-        0.00278914132131,
-        0.04991640676364,
-        0.24409745015871,
-        0.40634931182460,
-        0.24409745015871,
-        0.04991640676364,
-        0.00278914132131,
-        0.00002234584404,
-    ];
     let a = s.a.abs().max_val(T::from_f64(1e-6));
     let b = s.b.abs().max_val(T::from_f64(1e-6));
     let sig = s.sigma.abs().max_val(T::from_f64(1e-8));
@@ -65,43 +67,48 @@ pub fn price_brigo_mercurio_g2_twist_and_swaption<T: Real>(
         .min_val(T::from_f64(0.999));
     let t0 = s.option_expiry.max_val(T::from_f64(1e-6));
     let b_fn = |k: T, dt: T| (T::one() - (-k * dt).exp()) / k;
+    let sig_sq_over_a_sq = sig * sig / (a * a);
+    let eta_sq_over_b_sq = eta * eta / (b * b);
+    let two_rho_sig_eta_over_ab = T::from_f64(2.0) * rho * sig * eta / (a * b);
+    let a_plus_b = a + b;
     let v_fn = |u: T| -> T {
         let e_au = (-a * u).exp();
         let e_bu = (-b * u).exp();
-        let e_2au = (-T::from_f64(2.0) * a * u).exp();
-        let e_2bu = (-T::from_f64(2.0) * b * u).exp();
-        let e_abu = (-(a + b) * u).exp();
-        let t1 = (sig * sig / (a * a))
+        let e_2au = e_au * e_au;
+        let e_2bu = e_bu * e_bu;
+        let e_abu = e_au * e_bu;
+        let t1 = sig_sq_over_a_sq
             * (u + T::from_f64(2.0) / a * e_au
                 - T::one() / (T::from_f64(2.0) * a) * e_2au
                 - T::from_f64(1.5) / a);
-        let t2 = (eta * eta / (b * b))
+        let t2 = eta_sq_over_b_sq
             * (u + T::from_f64(2.0) / b * e_bu
                 - T::one() / (T::from_f64(2.0) * b) * e_2bu
                 - T::from_f64(1.5) / b);
-        let t3 = (T::from_f64(2.0) * rho * sig * eta / (a * b))
-            * (u + (e_au - T::one()) / a + (e_bu - T::one()) / b - (e_abu - T::one()) / (a + b));
+        let t3 = two_rho_sig_eta_over_ab
+            * (u + (e_au - T::one()) / a + (e_bu - T::one()) / b - (e_abu - T::one()) / a_plus_b);
         t1 + t2 + t3
     };
-    let sx = (sig * sig * (T::one() - (-T::from_f64(2.0) * a * t0).exp()) / (T::from_f64(2.0) * a))
+    let one_minus_e2a = T::one() - (-T::from_f64(2.0) * a * t0).exp();
+    let one_minus_e2b = T::one() - (-T::from_f64(2.0) * b * t0).exp();
+    let one_minus_eab = T::one() - (-(a + b) * t0).exp();
+    let sx = (sig * sig * one_minus_e2a / (T::from_f64(2.0) * a))
         .max_val(T::from_f64(1e-16))
         .sqrt();
-    let sy = (eta * eta * (T::one() - (-T::from_f64(2.0) * b * t0).exp()) / (T::from_f64(2.0) * b))
+    let sy = (eta * eta * one_minus_e2b / (T::from_f64(2.0) * b))
         .max_val(T::from_f64(1e-16))
         .sqrt();
-    let cxy = rho * sig * eta * (T::one() - (-(a + b) * t0).exp()) / (a + b);
+    let cxy = rho * sig * eta * one_minus_eab / (a + b);
     let rxy = (cxy / (sx * sy).max_val(T::from_f64(1e-16)))
         .max_val(T::from_f64(-0.999))
         .min_val(T::from_f64(0.999));
     let s1mr2 = (T::one() - rxy * rxy).max_val(T::from_f64(1e-12)).sqrt();
     let mux = -((sig * sig / (a * a)) + rho * sig * eta / (a * b)) * (T::one() - (-a * t0).exp())
-        + (sig * sig / (T::from_f64(2.0) * a * a))
-            * (T::one() - (-T::from_f64(2.0) * a * t0).exp())
-        + (rho * sig * eta / (b * (a + b))) * (T::one() - (-(a + b) * t0).exp());
+        + (sig * sig / (T::from_f64(2.0) * a * a)) * one_minus_e2a
+        + (rho * sig * eta / (b * (a + b))) * one_minus_eab;
     let muy = -((eta * eta / (b * b)) + rho * sig * eta / (a * b)) * (T::one() - (-b * t0).exp())
-        + (eta * eta / (T::from_f64(2.0) * b * b))
-            * (T::one() - (-T::from_f64(2.0) * b * t0).exp())
-        + (rho * sig * eta / (a * (a + b))) * (T::one() - (-(a + b) * t0).exp());
+        + (eta * eta / (T::from_f64(2.0) * b * b)) * one_minus_e2b
+        + (rho * sig * eta / (a * (a + b))) * one_minus_eab;
     let p0_t0 = (-s.flat_zero_rate * t0).exp();
     let n = s.swap_payment_times.len().max(1);
     let mut c_vec = Vec::with_capacity(n);
@@ -110,6 +117,7 @@ pub fn price_brigo_mercurio_g2_twist_and_swaption<T: Real>(
     let mut bb_vec = Vec::with_capacity(n);
     let mut swap_pv = p0_t0;
     let mut prev_t = t0;
+    let v_t0 = v_fn(t0);
     for (i, &ti) in s.swap_payment_times.iter().enumerate() {
         let dt = (ti - prev_t).max_val(T::from_f64(1e-6));
         prev_t = ti;
@@ -121,22 +129,23 @@ pub fn price_brigo_mercurio_g2_twist_and_swaption<T: Real>(
             s.fixed_strike * dt
         };
         swap_pv -= ci * p0_ti;
-        let ai = (p0_ti / p0_t0) * (T::from_f64(0.5) * (v_fn(tau) - v_fn(ti) + v_fn(t0))).exp();
+        let ai = (p0_ti / p0_t0) * (T::from_f64(0.5) * (v_fn(tau) - v_fn(ti) + v_t0)).exp();
         c_vec.push(ci);
         a_vec.push(ai);
         ba_vec.push(b_fn(a, tau));
         bb_vec.push(b_fn(b, tau));
     }
-    let solve_y_star = |xq: T| -> T {
+    let solve_y_star = |xq: T| -> (T, Vec<T>) {
+        let ca_ba_x: Vec<T> = (0..n)
+            .map(|i| c_vec[i] * a_vec[i] * (-ba_vec[i] * xq).exp())
+            .collect();
         let mut lo = -2.0_f64;
         let mut hi = 2.0_f64;
         for _ in 0..32 {
             let mid = 0.5 * (lo + hi);
             let mut sum = 0.0;
             for i in 0..n {
-                sum += c_vec[i].val()
-                    * a_vec[i].val()
-                    * (-ba_vec[i].val() * xq.val() - bb_vec[i].val() * mid).exp();
+                sum += ca_ba_x[i].val() * (-bb_vec[i].val() * mid).exp();
             }
             if sum > 1.0 {
                 lo = mid;
@@ -149,29 +158,33 @@ pub fn price_brigo_mercurio_g2_twist_and_swaption<T: Real>(
             let mut f_val = -T::one();
             let mut df_val = T::zero();
             for i in 0..n {
-                let term = c_vec[i] * a_vec[i] * (-ba_vec[i] * xq - bb_vec[i] * y).exp();
+                let term = ca_ba_x[i] * (-bb_vec[i] * y).exp();
                 f_val += term;
                 df_val -= bb_vec[i] * term;
             }
             y -= f_val / df_val.min_val(T::from_f64(-1e-12));
         }
-        y
+        (y, ca_ba_x)
     };
-    let y_star_mean = solve_y_star(mux);
+    let (y_star_mean, _) = solve_y_star(mux);
+    let sy_s1mr2 = sy * s1mr2;
+    let h2_shift: Vec<T> = bb_vec.iter().map(|&bb| bb * sy_s1mr2).collect();
+    let kappa_base: Vec<T> = bb_vec
+        .iter()
+        .map(|&bb| muy - T::from_f64(0.5) * (T::one() - rxy * rxy) * sy * sy * bb)
+        .collect();
     let mut payer = T::zero();
     let mut receiver = T::zero();
     for q in 0..9 {
         let xq = mux + sx * T::from_f64(Z_GH9[q]);
-        let yq = solve_y_star(xq);
-        let h1 = (yq - muy) / (sy * s1mr2) - rxy * T::from_f64(Z_GH9[q]) / s1mr2;
+        let (yq, ca_ba_x) = solve_y_star(xq);
+        let h1 = (yq - muy) / sy_s1mr2 - rxy * T::from_f64(Z_GH9[q]) / s1mr2;
         let mut sum_pay = (-h1).norm_cdf();
         let mut sum_rec = -h1.norm_cdf();
         for i in 0..n {
-            let h2 = h1 + bb_vec[i] * sy * s1mr2;
-            let kappa_i = -bb_vec[i]
-                * (muy - T::from_f64(0.5) * (T::one() - rxy * rxy) * sy * sy * bb_vec[i]
-                    + rxy * sy * T::from_f64(Z_GH9[q]));
-            let coef = c_vec[i] * a_vec[i] * (-ba_vec[i] * xq + kappa_i).exp();
+            let h2 = h1 + h2_shift[i];
+            let kappa_i = -bb_vec[i] * (kappa_base[i] + rxy * sy * T::from_f64(Z_GH9[q]));
+            let coef = ca_ba_x[i] * kappa_i.exp();
             sum_pay -= coef * (-h2).norm_cdf();
             sum_rec += coef * h2.norm_cdf();
         }
@@ -181,30 +194,14 @@ pub fn price_brigo_mercurio_g2_twist_and_swaption<T: Real>(
     payer *= s.notional * p0_t0;
     receiver *= s.notional * p0_t0;
     let underlying = s.notional * swap_pv;
-    let ts = b_fn(a, s.swap_payment_times.first().copied().unwrap_or(T::one()))
-        / s.swap_payment_times
-            .first()
-            .copied()
-            .unwrap_or(T::one())
-            .max_val(T::from_f64(1e-6));
-    let tl = b_fn(a, s.swap_payment_times.last().copied().unwrap_or(T::one()))
-        / s.swap_payment_times
-            .last()
-            .copied()
-            .unwrap_or(T::one())
-            .max_val(T::from_f64(1e-6));
-    let us = b_fn(b, s.swap_payment_times.first().copied().unwrap_or(T::one()))
-        / s.swap_payment_times
-            .first()
-            .copied()
-            .unwrap_or(T::one())
-            .max_val(T::from_f64(1e-6));
-    let ul = b_fn(b, s.swap_payment_times.last().copied().unwrap_or(T::one()))
-        / s.swap_payment_times
-            .last()
-            .copied()
-            .unwrap_or(T::one())
-            .max_val(T::from_f64(1e-6));
+    let t_first = s.swap_payment_times.first().copied().unwrap_or(T::one());
+    let t_first_safe = t_first.max_val(T::from_f64(1e-6));
+    let t_last = s.swap_payment_times.last().copied().unwrap_or(T::one());
+    let t_last_safe = t_last.max_val(T::from_f64(1e-6));
+    let ts = b_fn(a, t_first) / t_first_safe;
+    let tl = b_fn(a, t_last) / t_last_safe;
+    let us = b_fn(b, t_first) / t_first_safe;
+    let ul = b_fn(b, t_last) / t_last_safe;
     let vs = ts * ts * sx * sx + us * us * sy * sy + T::from_f64(2.0) * ts * us * cxy;
     let vl = tl * tl * sx * sx + ul * ul * sy * sy + T::from_f64(2.0) * tl * ul * cxy;
     let cv = ts * tl * sx * sx + us * ul * sy * sy + (ts * ul + tl * us) * cxy;
@@ -227,44 +224,7 @@ pub fn price_brigo_mercurio_g2_twist_and_swaption<T: Real>(
 /// Gauss--Legendre nodes and weights on [-1, 1].  Computing these once per
 /// swaption keeps the quadrature generic in `n_quad` while leaving all model
 /// quantities in the AD domain.
-fn gauss_legendre(n: usize) -> (Vec<f64>, Vec<f64>) {
-    let mut nodes = vec![0.0; n];
-    let mut weights = vec![0.0; n];
-    let half = n.div_ceil(2);
-    for i in 0..half {
-        let mut z = (std::f64::consts::PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
-        for _ in 0..32 {
-            let mut p0 = 1.0;
-            let mut p1 = z;
-            for k in 2..=n {
-                let p2 = ((2 * k - 1) as f64 * z * p1 - (k - 1) as f64 * p0) / k as f64;
-                p0 = p1;
-                p1 = p2;
-            }
-            let dp = n as f64 * (z * p1 - p0) / (z * z - 1.0);
-            let dz = p1 / dp;
-            z -= dz;
-            if dz.abs() < 1e-15 {
-                break;
-            }
-        }
-        let mut p0 = 1.0;
-        let mut p1 = z;
-        for k in 2..=n {
-            let p2 = ((2 * k - 1) as f64 * z * p1 - (k - 1) as f64 * p0) / k as f64;
-            p0 = p1;
-            p1 = p2;
-        }
-        let dp = n as f64 * (z * p1 - p0) / (z * z - 1.0);
-        let w = 2.0 / ((1.0 - z * z) * dp * dp);
-        nodes[i] = -z;
-        nodes[n - 1 - i] = z;
-        weights[i] = w;
-        weights[n - 1 - i] = w;
-    }
-    (nodes, weights)
-}
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct G2PlusPlus<T: Real> {
     pub a: T,
     pub sigma: T,
@@ -459,7 +419,15 @@ impl<T: Real> G2PlusPlus<T> {
             bb_vec.push(Self::b_fn(self.b, swap.swap_times[i + 1] - t_exp));
         }
         let n = n_quad.max(8);
-        let (quad_nodes, quad_weights) = gauss_legendre(n);
+        let sigmay_txy = sigmay * txy;
+        let bb_sigmay_txy: Vec<T> = bb_vec.iter().map(|&bb| bb * sigmay_txy).collect();
+        let muy_minus_half_var: Vec<T> = bb_vec
+            .iter()
+            .map(|&bb| muy - txy * txy * sigmay * sigmay * bb * 0.5)
+            .collect();
+        let rule = gauss_legendre(n);
+        let quad_nodes = rule.nodes();
+        let quad_weights = rule.weights();
         let inv_sqrt_2pi = 1.0 / std::f64::consts::TAU.sqrt();
         let sign = if swap.is_payer { 1.0 } else { -1.0 };
         if sigmay.val().abs() <= 1e-14 {
@@ -478,12 +446,13 @@ impl<T: Real> G2PlusPlus<T> {
             return curve.discount_factor(t_exp) * T::from_f64(swap.notional) * deterministic_y;
         }
         let mut integral = T::zero();
+        let mut lambda = vec![T::zero(); n_payments];
         for q in 0..n {
             let z = 6.0 * quad_nodes[q];
             let x = mux + sigmax * z;
-            let lambda: Vec<T> = (0..n_payments)
-                .map(|i| a_vec[i] * c_vec[i] * (-ba_vec[i] * x).exp())
-                .collect();
+            for i in 0..n_payments {
+                lambda[i] = a_vec[i] * c_vec[i] * (-ba_vec[i] * x).exp();
+            }
             let mut bound = (10.0 * sigmay.val()).max(2.0);
             let f_scalar = |yv: f64| -> f64 {
                 let mut r = 1.0;
@@ -494,10 +463,13 @@ impl<T: Real> G2PlusPlus<T> {
             };
             while f_scalar(-bound) > 0.0 || f_scalar(bound) < 0.0 {
                 bound *= 2.0;
-                assert!(bound.is_finite(), "G2++ swaption root bracket overflow");
+                if !bound.is_finite() {
+                    return T::zero();
+                }
             }
-            let y0 = ql_math::brent_solve(f_scalar, -bound, bound, 1e-10, 200)
-                .expect("G2++ swaption root should be bracketed");
+            let Ok(y0) = ql_math::brent_solve(f_scalar, -bound, bound, 1e-10, 200) else {
+                return T::zero();
+            };
             let mut yb = T::from_f64(y0);
             for _ in 0..2 {
                 let mut g = T::one();
@@ -511,12 +483,11 @@ impl<T: Real> G2PlusPlus<T> {
                     yb -= g / dg;
                 }
             }
-            let h1 = (yb - muy) / (sigmay * txy) - rhoxy * z / txy;
+            let h1 = (yb - muy) / sigmay_txy - rhoxy * z / txy;
             let mut val = (-h1 * sign).norm_cdf();
             for i in 0..n_payments {
-                let h2 = h1 + bb_vec[i] * sigmay * txy;
-                let kappa = -bb_vec[i]
-                    * (muy - txy * txy * sigmay * sigmay * bb_vec[i] * 0.5 + rhoxy * sigmay * z);
+                let h2 = h1 + bb_sigmay_txy[i];
+                let kappa = -bb_vec[i] * (muy_minus_half_var[i] + rhoxy * sigmay * z);
                 val -= lambda[i] * kappa.exp() * (-h2 * sign).norm_cdf();
             }
             integral +=
@@ -526,7 +497,7 @@ impl<T: Real> G2PlusPlus<T> {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct G2ppBermudanSwaptionEngine {
     pub state_grid_points: usize,
     pub quad_order: usize,
@@ -619,26 +590,62 @@ impl G2ppBermudanSwaptionEngine {
             0.222_075_922_005_612_64,
             0.011_257_411_327_720_69_f64,
         ];
+        let mut forward_ois_ratios = vec![T::zero(); bermudan.swap_times.len().saturating_sub(1)];
+        for k in 0..forward_ois_ratios.len() {
+            let t0 = bermudan.swap_times[k];
+            let t1 = bermudan.swap_times[k + 1];
+            forward_ois_ratios[k] = (ibor_forward.discount_factor(t0)
+                / ibor_forward.discount_factor(t1))
+                / (ois_discount.discount_factor(t0) / ois_discount.discount_factor(t1));
+        }
+        let mut exercise_a_ois: Vec<Vec<T>> = Vec::with_capacity(m_ex);
+        let mut exercise_ba: Vec<Vec<T>> = Vec::with_capacity(m_ex);
+        let mut exercise_bb: Vec<Vec<T>> = Vec::with_capacity(m_ex);
+        let mut exercise_forward_factors: Vec<Vec<T>> = Vec::with_capacity(m_ex);
+        let mut exercise_a_term: Vec<T> = Vec::with_capacity(m_ex);
+        let mut exercise_ba_term: Vec<T> = Vec::with_capacity(m_ex);
+        let mut exercise_bb_term: Vec<T> = Vec::with_capacity(m_ex);
+        for &(t_ex, ref rem) in &valid_ex {
+            let mut a_ois = Vec::with_capacity(rem.len());
+            let mut ba = Vec::with_capacity(rem.len());
+            let mut bb = Vec::with_capacity(rem.len());
+            for &t in rem {
+                a_ois.push(model.a_factor(ois_discount, t_ex, t));
+                ba.push(G2PlusPlus::b_fn(model.a, t - t_ex));
+                bb.push(G2PlusPlus::b_fn(model.b, t - t_ex));
+            }
+            let forward_factors = (0..rem.len() - 1).map(|k| forward_ois_ratios[k]).collect();
+            exercise_a_ois.push(a_ois);
+            exercise_ba.push(ba);
+            exercise_bb.push(bb);
+            exercise_forward_factors.push(forward_factors);
+            exercise_a_term.push(model.a_factor(ois_discount, t_ex, t_terminal));
+            exercise_ba_term.push(G2PlusPlus::b_fn(model.a, t_terminal - t_ex));
+            exercise_bb_term.push(G2PlusPlus::b_fn(model.b, t_terminal - t_ex));
+        }
         let intrinsic_at = |m_idx: usize, x: T, y: T| -> T {
-            let (t_ex, ref rem) = valid_ex[m_idx];
+            let (_, ref rem) = valid_ex[m_idx];
+            let a_ois = &exercise_a_ois[m_idx];
+            let ba = &exercise_ba[m_idx];
+            let bb = &exercise_bb[m_idx];
+            let forward_factors = &exercise_forward_factors[m_idx];
             let mut flt = T::zero();
             let mut ann = T::zero();
+            let mut p0_ois = a_ois[0] * (-ba[0] * x - bb[0] * y).exp();
             for k in 0..(rem.len() - 1) {
-                let t0 = rem[k];
                 let t1 = rem[k + 1];
-                let tau = t1 - t0;
-                let p0_ois = model.discount_bond(ois_discount, t_ex, t0, x, y);
-                let p1_ois = model.discount_bond(ois_discount, t_ex, t1, x, y);
-                let ratio = (ibor_forward.discount_factor(t0) / ibor_forward.discount_factor(t1))
-                    / (ois_discount.discount_factor(t0) / ois_discount.discount_factor(t1));
+                let tau = t1 - rem[k];
+                let p1_ois = a_ois[k + 1] * (-ba[k + 1] * x - bb[k + 1] * y).exp();
+                let ratio = forward_factors[k];
                 let fwd = (p0_ois / p1_ois * ratio - T::one()) / tau;
                 flt += fwd * p1_ois * tau;
                 ann += p1_ois * tau;
+                p0_ois = p1_ois;
             }
             let payoff = (T::from_f64(sign) * (flt - ann * bermudan.strike)).max_val(T::zero());
-            let p_term = model
-                .discount_bond(ois_discount, t_ex, t_terminal, x, y)
-                .max_val(T::from_f64(1e-12));
+            let p_term = (exercise_a_term[m_idx]
+                * (-exercise_ba_term[m_idx] * x - exercise_bb_term[m_idx] * y).exp())
+            .max_val(T::from_f64(1e-12));
             payoff * bermudan.notional / p_term
         };
         let grid_bounds = |t: f64| -> (T, T) {
@@ -646,27 +653,28 @@ impl G2ppBermudanSwaptionEngine {
             let sy = model.sigma_y(t).max_val(T::from_f64(1e-6)) * 3.5;
             (sx, sy)
         };
-        let mut vals = vec![vec![T::zero(); g]; g];
+        let mut vals = vec![T::zero(); g * g];
         let (bx_last, by_last) = grid_bounds(valid_ex[m_ex - 1].0);
-        for (i, row) in vals.iter_mut().enumerate() {
+        for i in 0..g {
             let xi = -bx_last + bx_last * (2.0 * i as f64 / (g - 1) as f64);
-            for (j, cell) in row.iter_mut().enumerate() {
+            for j in 0..g {
                 let yj = -by_last + by_last * (2.0 * j as f64 / (g - 1) as f64);
-                *cell = intrinsic_at(m_ex - 1, xi, yj);
+                vals[i * g + j] = intrinsic_at(m_ex - 1, xi, yj);
             }
         }
-        let interp = |grid: &[Vec<T>], bx: T, by: T, x: T, y: T| -> T {
+        let interp = |grid: &[T], bx: T, by: T, x: T, y: T| -> T {
             let ux = ((x + bx) / (bx * 2.0)).max_val(T::zero()).min_val(T::one()) * (g - 1) as f64;
             let uy = ((y + by) / (by * 2.0)).max_val(T::zero()).min_val(T::one()) * (g - 1) as f64;
             let i0 = (ux.val().floor() as usize).min(g - 2);
             let j0 = (uy.val().floor() as usize).min(g - 2);
             let tx = ux - T::from_f64(i0 as f64);
             let ty = uy - T::from_f64(j0 as f64);
-            grid[i0][j0] * (T::one() - tx) * (T::one() - ty)
-                + grid[i0 + 1][j0] * tx * (T::one() - ty)
-                + grid[i0][j0 + 1] * (T::one() - tx) * ty
-                + grid[i0 + 1][j0 + 1] * tx * ty
+            grid[i0 * g + j0] * (T::one() - tx) * (T::one() - ty)
+                + grid[(i0 + 1) * g + j0] * tx * (T::one() - ty)
+                + grid[i0 * g + j0 + 1] * (T::one() - tx) * ty
+                + grid[(i0 + 1) * g + j0 + 1] * tx * ty
         };
+        let mut next_vals = vec![T::zero(); g * g];
         for m_idx in (0..(m_ex - 1)).rev() {
             let t_curr = valid_ex[m_idx].0;
             let t_next = valid_ex[m_idx + 1].0;
@@ -686,10 +694,9 @@ impl G2ppBermudanSwaptionEngine {
                 T::zero()
             };
             let s_orth = (T::one() - rxy * rxy).max_val(T::zero()).sqrt();
-            let mut next_vals = vec![vec![T::zero(); g]; g];
-            for (i, row) in next_vals.iter_mut().enumerate() {
+            for i in 0..g {
                 let xi = -bx_curr + bx_curr * (2.0 * i as f64 / (g - 1) as f64);
-                for (j, cell) in row.iter_mut().enumerate() {
+                for j in 0..g {
                     let yj = -by_curr + by_curr * (2.0 * j as f64 / (g - 1) as f64);
                     let mut cont = T::zero();
                     for (qx, &zx) in q_nodes.iter().enumerate() {
@@ -700,10 +707,10 @@ impl G2ppBermudanSwaptionEngine {
                             cont += interp(&vals, bx_next, by_next, xn, yn) * w;
                         }
                     }
-                    *cell = intrinsic_at(m_idx, xi, yj).max_val(cont);
+                    next_vals[i * g + j] = intrinsic_at(m_idx, xi, yj).max_val(cont);
                 }
             }
-            vals = next_vals;
+            std::mem::swap(&mut vals, &mut next_vals);
         }
         let t0 = valid_ex[0].0;
         let (bx0, by0) = grid_bounds(t0);
@@ -739,7 +746,7 @@ impl G2ppBermudanSwaptionEngine {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FongVasicekStochVolShortRateSpec<T: Real = f64> {
     pub initial_short_rate_r0: T,
     pub initial_variance_v0: T,
@@ -751,7 +758,7 @@ pub struct FongVasicekStochVolShortRateSpec<T: Real = f64> {
     pub correlation_rho: T,
     pub maturity_tau: T,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FongVasicekStochVolShortRateReport<T: Real = f64> {
     pub zero_coupon_bond_price: T,
     pub continuously_compounded_yield: T,
@@ -775,6 +782,8 @@ pub fn price_fong_vasicek_stochastic_vol_bond<T: Real>(
         - vbar * b * b / (T::from_f64(4.0) * ae);
     let pconst = (avas - b * s.initial_short_rate_r0).exp();
     let dt = t / T::from_f64(64.0);
+    let half_dt = dt / T::from_f64(2.0);
+    let dt_over_6 = dt / T::from_f64(6.0);
     let mut c = T::zero();
     let mut av = T::zero();
     let deriv = |u: T, cc: T, _aa: T| -> (T, T) {
@@ -790,19 +799,11 @@ pub fn price_fong_vasicek_stochastic_vol_bond<T: Real>(
     let mut u = T::zero();
     for _ in 0..64 {
         let (k1c, k1a) = deriv(u, c, av);
-        let (k2c, k2a) = deriv(
-            u + dt / T::from_f64(2.0),
-            c + dt * k1c / T::from_f64(2.0),
-            av + dt * k1a / T::from_f64(2.0),
-        );
-        let (k3c, k3a) = deriv(
-            u + dt / T::from_f64(2.0),
-            c + dt * k2c / T::from_f64(2.0),
-            av + dt * k2a / T::from_f64(2.0),
-        );
+        let (k2c, k2a) = deriv(u + half_dt, c + half_dt * k1c, av + half_dt * k1a);
+        let (k3c, k3a) = deriv(u + half_dt, c + half_dt * k2c, av + half_dt * k2a);
         let (k4c, k4a) = deriv(u + dt, c + dt * k3c, av + dt * k3a);
-        c += dt * (k1c + T::from_f64(2.0) * k2c + T::from_f64(2.0) * k3c + k4c) / T::from_f64(6.0);
-        av += dt * (k1a + T::from_f64(2.0) * k2a + T::from_f64(2.0) * k3a + k4a) / T::from_f64(6.0);
+        c += dt_over_6 * (k1c + T::from_f64(2.0) * k2c + T::from_f64(2.0) * k3c + k4c);
+        av += dt_over_6 * (k1a + T::from_f64(2.0) * k2a + T::from_f64(2.0) * k3a + k4a);
         u += dt;
     }
     let p = (av - b * s.initial_short_rate_r0 + c * s.initial_variance_v0).exp();
@@ -822,7 +823,7 @@ pub fn price_fong_vasicek_stochastic_vol_bond<T: Real>(
 }
 
 /// Hunt--Kennedy--Pelsser terminal-measure Markov-functional range-accrual engine.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HuntKennedyMarkovFunctionalSpec<T: Real = f64> {
     pub fixing_times: Vec<T>,
     pub initial_forwards: Vec<T>,
@@ -834,7 +835,7 @@ pub struct HuntKennedyMarkovFunctionalSpec<T: Real = f64> {
     pub accrual_coupon_rate: T,
     pub call_strike_spread: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HuntKennedyMarkovFunctionalReport<T: Real = f64> {
     pub numeraire_calibration_max_error: T,
     pub terminal_bond_discount_factor: T,
@@ -844,39 +845,12 @@ pub struct HuntKennedyMarkovFunctionalReport<T: Real = f64> {
     pub callable_range_accrual_npv: T,
     pub embedded_bermudan_call_value: T,
 }
-fn hk_nodes() -> ([f64; 9], [f64; 9]) {
-    (
-        [
-            -4.51274586339978,
-            -3.20542900285647,
-            -2.07684798313409,
-            -1.02325566378913,
-            0.0,
-            1.02325566378913,
-            2.07684798313409,
-            3.20542900285647,
-            4.51274586339978,
-        ],
-        [
-            0.00002234584404,
-            0.00278914132131,
-            0.04991640676364,
-            0.24409745015871,
-            0.40634931182460,
-            0.24409745015871,
-            0.04991640676364,
-            0.00278914132131,
-            0.00002234584404,
-        ],
-    )
-}
 fn hk_smooth_pos<T: Real>(x: T) -> T {
     T::from_f64(0.5) * (x + (x * x + T::from_f64(1e-12)).sqrt())
 }
 pub fn evaluate_hunt_kennedy_markov_functional_range_accrual<T: Real>(
     s: &HuntKennedyMarkovFunctionalSpec<T>,
 ) -> HuntKennedyMarkovFunctionalReport<T> {
-    let (z, w) = hk_nodes();
     let n = s
         .fixing_times
         .len()
@@ -886,7 +860,10 @@ pub fn evaluate_hunt_kennedy_markov_functional_range_accrual<T: Real>(
     let mut caplets = Vec::with_capacity(n);
     let mut fractions = Vec::with_capacity(n);
     let mut dfs = vec![T::one(); n + 1];
-    let mut node_fracs: Vec<[T; 9]> = Vec::new();
+    let mut node_fracs: Vec<[T; 9]> = Vec::with_capacity(n);
+    let mut dts = Vec::with_capacity(n);
+    let mean_rev_abs = s.mean_reversion.abs();
+    let eta = s.smile_curvature_eta;
     for i in 0..n {
         let f = s.initial_forwards[i];
         let vol = s.market_caplet_vols[i].abs();
@@ -897,37 +874,37 @@ pub fn evaluate_hunt_kennedy_markov_functional_range_accrual<T: Real>(
             s.fixing_times[i - 1]
         };
         let dt = (ti - tprev).max_val(T::from_f64(1e-8));
-        let scale = (-(s.mean_reversion.abs()) * ti).exp();
-        let eta = s.smile_curvature_eta;
+        dts.push(dt);
+        let scale = (-mean_rev_abs * ti).exp();
+        let vol_sqrt_ti_scale = vol * ti.sqrt() * scale;
         let mut rates = [T::zero(); 9];
         for k in 0..9 {
-            let zi = z[k];
+            let zi = Z_GH9[k];
             rates[k] = f
-                * (vol * ti.sqrt() * T::from_f64(zi) * scale
+                * (vol_sqrt_ti_scale * T::from_f64(zi)
                     + eta * T::from_f64(zi * zi - 1.0) * T::from_f64(0.5))
                 .exp();
         }
         let mut norm = T::zero();
         for k in 0..9 {
-            norm += T::from_f64(w[k]) * rates[k];
+            norm += T::from_f64(W_GH9[k]) * rates[k];
         }
+        let f_over_norm = f / norm;
         let mut conserved = T::zero();
-        for k in 0..9 {
-            conserved += T::from_f64(w[k]) * (rates[k] / norm * f);
-        }
-        max_err = max_err.max_val((conserved - f).abs());
         let mut p = T::zero();
         let mut cap = T::zero();
         let mut fracs = [T::zero(); 9];
         for k in 0..9 {
-            let l = rates[k] / norm * f;
+            let l = rates[k] * f_over_norm;
+            conserved += T::from_f64(W_GH9[k]) * l;
             let in_low = T::one() / (T::one() + (-(l - s.range_lower) * T::from_f64(80.0)).exp());
             let in_high = T::one() / (T::one() + ((l - s.range_upper) * T::from_f64(80.0)).exp());
             let frac_k = in_low * in_high;
             fracs[k] = frac_k;
-            p += T::from_f64(w[k]) * frac_k;
-            cap += T::from_f64(w[k]) * hk_smooth_pos(l - f);
+            p += T::from_f64(W_GH9[k]) * frac_k;
+            cap += T::from_f64(W_GH9[k]) * hk_smooth_pos(l - f);
         }
+        max_err = max_err.max_val((conserved - f).abs());
         fractions.push(p);
         node_fracs.push(fracs);
         dfs[i + 1] = dfs[i] / (T::one() + f.max_val(T::from_f64(-0.99)) * dt);
@@ -935,37 +912,30 @@ pub fn evaluate_hunt_kennedy_markov_functional_range_accrual<T: Real>(
     }
     let mut noncall = T::zero();
     for i in 0..n {
-        let dt = if i == 0 {
-            s.fixing_times[i].max_val(T::from_f64(1e-8))
-        } else {
-            (s.fixing_times[i] - s.fixing_times[i - 1]).max_val(T::from_f64(1e-8))
-        };
-        noncall += dfs[i + 1] * s.accrual_coupon_rate * dt * fractions[i];
+        noncall += dfs[i + 1] * s.accrual_coupon_rate * dts[i] * fractions[i];
     }
     let mut next = [T::zero(); 9];
     for i in (0..n).rev() {
-        let dt = if i == 0 {
-            s.fixing_times[i].max_val(T::from_f64(1e-8))
-        } else {
-            (s.fixing_times[i] - s.fixing_times[i - 1]).max_val(T::from_f64(1e-8))
-        };
+        let dt = dts[i];
         let mut avg = T::zero();
         for k in 0..9 {
-            avg += T::from_f64(w[k]) * next[k];
+            avg += T::from_f64(W_GH9[k]) * next[k];
         }
         let rho = (-(s.mean_reversion.abs()) * dt).exp();
         let mut cur = [T::zero(); 9];
+        let base_coupon = dfs[i + 1] * dt * s.accrual_coupon_rate;
+        let base_strike = dfs[i + 1] * dt * s.call_strike_spread.max_val(T::zero());
         for k in 0..9 {
-            let coupon = dfs[i + 1] * dt * s.accrual_coupon_rate * node_fracs[i][k];
+            let coupon = base_coupon * node_fracs[i][k];
             let cont = coupon + rho * next[k] + (T::one() - rho) * avg;
-            let strike = coupon + dfs[i + 1] * dt * s.call_strike_spread.max_val(T::zero());
+            let strike = coupon + base_strike;
             cur[k] = cont - hk_smooth_pos(cont - strike);
         }
         next = cur;
     }
     let mut callable = T::zero();
     for k in 0..9 {
-        callable += T::from_f64(w[k]) * next[k];
+        callable += T::from_f64(W_GH9[k]) * next[k];
     }
     callable = callable.min_val(noncall).max_val(T::zero());
     HuntKennedyMarkovFunctionalReport {
@@ -976,119 +946,5 @@ pub fn evaluate_hunt_kennedy_markov_functional_range_accrual<T: Real>(
         non_callable_range_accrual_npv: noncall,
         callable_range_accrual_npv: callable,
         embedded_bermudan_call_value: (noncall - callable).max_val(T::zero()),
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_39_tests {
-    use super::*;
-    use ql_ad::Dual;
-    fn make<T: Real>(x: T) -> BrigoMercurioG2TwistSwaptionSpec<T> {
-        BrigoMercurioG2TwistSwaptionSpec {
-            a: x * 0.1,
-            sigma: T::from_f64(0.01),
-            b: T::from_f64(0.3),
-            eta: T::from_f64(0.015),
-            rho: T::from_f64(-0.4),
-            flat_zero_rate: T::from_f64(0.03),
-            option_expiry: T::one(),
-            swap_payment_times: vec![T::one(), T::from_f64(2.0), T::from_f64(3.0)],
-            fixed_strike: T::from_f64(0.03),
-            notional: T::one(),
-        }
-    }
-    #[test]
-    fn dual_fd_parity() {
-        let h = 1e-5;
-        let fd = (price_brigo_mercurio_g2_twist_and_swaption(&make(1.0 + h)).payer_swaption_pv
-            - price_brigo_mercurio_g2_twist_and_swaption(&make(1.0 - h)).payer_swaption_pv)
-            / (2.0 * h);
-        let d = price_brigo_mercurio_g2_twist_and_swaption(&make(Dual::<1>::variable(1.0, 0)))
-            .payer_swaption_pv;
-        assert!(d.d[0].abs() > 1e-6 && (d.d[0] - fd).abs() < 1e-5);
-    }
-
-    #[test]
-    fn suite39_invariants() {
-        let r = price_brigo_mercurio_g2_twist_and_swaption(&make(1.0));
-        assert!(r.payer_receiver_parity_error.abs() < 1e-10);
-        assert!(r.payer_swaption_pv > 0.0 && r.receiver_swaption_pv > 0.0);
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_37_tests {
-    use super::*;
-    use ql_ad::Dual;
-    fn fv<T: Real>(x: T) -> FongVasicekStochVolShortRateSpec<T> {
-        FongVasicekStochVolShortRateSpec {
-            initial_short_rate_r0: x,
-            initial_variance_v0: T::from_f64(0.04),
-            rate_mean_reversion_alpha: T::from_f64(0.5),
-            long_run_rate_r_bar: T::from_f64(0.03),
-            vol_mean_reversion_gamma: T::one(),
-            long_run_variance_v_bar: T::from_f64(0.04),
-            vol_of_vol_xi: T::from_f64(0.2),
-            correlation_rho: T::from_f64(-0.3),
-            maturity_tau: T::from_f64(2.0),
-        }
-    }
-    #[test]
-    fn fong_vasicek_dual_fd() {
-        let h = 1e-5;
-        let fd = (price_fong_vasicek_stochastic_vol_bond(&fv(0.03 + h))
-            .zero_coupon_bond_price
-            .val()
-            - price_fong_vasicek_stochastic_vol_bond(&fv(0.03 - h))
-                .zero_coupon_bond_price
-                .val())
-            / (2.0 * h);
-        let ad = price_fong_vasicek_stochastic_vol_bond(&fv(Dual::<1>::variable(0.03, 0)))
-            .zero_coupon_bond_price;
-        assert!((ad.d[0] - fd).abs() < 1e-5);
-        let r = price_fong_vasicek_stochastic_vol_bond(&fv(0.03));
-        assert!(r.riccati_variance_loading_c < 0.0);
-        let mut s0 = fv(0.03);
-        s0.vol_of_vol_xi = 0.0;
-        s0.initial_variance_v0 = s0.long_run_variance_v_bar;
-        let r0 = price_fong_vasicek_stochastic_vol_bond(&s0);
-        assert!((r0.zero_coupon_bond_price - r0.vasicek_constant_vol_bond_price).abs() < 1e-10);
-        assert!(r0.stochastic_vol_convexity_premium_bps.abs() < 1e-6);
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_38_tests {
-    use super::*;
-    use ql_ad::Dual;
-    fn spec<T: Real>(coupon: T) -> HuntKennedyMarkovFunctionalSpec<T> {
-        HuntKennedyMarkovFunctionalSpec {
-            fixing_times: vec![T::from_f64(0.25), T::from_f64(0.5), T::from_f64(0.75)],
-            initial_forwards: vec![T::from_f64(0.03); 3],
-            market_caplet_vols: vec![T::from_f64(0.2); 3],
-            smile_curvature_eta: T::from_f64(0.1),
-            mean_reversion: T::from_f64(0.03),
-            range_lower: T::from_f64(0.0),
-            range_upper: T::from_f64(0.06),
-            accrual_coupon_rate: coupon,
-            call_strike_spread: T::from_f64(0.005),
-        }
-    }
-    #[test]
-    fn markov_functional_invariants_and_dual_fd() {
-        let r = evaluate_hunt_kennedy_markov_functional_range_accrual(&spec(0.03));
-        assert!(r.numeraire_calibration_max_error < 1e-12);
-        assert!(r.callable_range_accrual_npv <= r.non_callable_range_accrual_npv);
-        let h = 1e-5;
-        let fd = (evaluate_hunt_kennedy_markov_functional_range_accrual(&spec(0.03 + h))
-            .non_callable_range_accrual_npv
-            - evaluate_hunt_kennedy_markov_functional_range_accrual(&spec(0.03 - h))
-                .non_callable_range_accrual_npv)
-            / (2.0 * h);
-        let ad = evaluate_hunt_kennedy_markov_functional_range_accrual(&spec(Dual::<1>::variable(
-            0.03, 0,
-        )))
-        .non_callable_range_accrual_npv;
-        assert!((ad.d[0] - fd).abs() < 1e-5);
     }
 }

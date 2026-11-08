@@ -6,7 +6,7 @@ fn clamp_unit<T: Real>(x: T) -> T {
         .min_val(T::from_f64(1.0 - 1e-14))
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct GaussianCopula<T: Real> {
     pub rho: T,
 }
@@ -33,7 +33,7 @@ impl<T: Real> GaussianCopula<T> {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ClaytonCopula<T: Real> {
     pub theta: T,
 }
@@ -58,7 +58,7 @@ impl<T: Real> ClaytonCopula<T> {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct FrankCopula<T: Real> {
     pub theta: T,
 }
@@ -76,11 +76,12 @@ impl<T: Real> FrankCopula<T> {
         let v = clamp_unit(v);
         let eu = (-self.theta * u).exp();
         let ev = (-self.theta * v).exp();
-        eu * (ev - 1.0) / ((-self.theta).exp() - 1.0 + (eu - 1.0) * (ev - 1.0))
+        let ev_m1 = ev - 1.0;
+        eu * ev_m1 / ((-self.theta).exp() - 1.0 + (eu - 1.0) * ev_m1)
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct GumbelCopula<T: Real> {
     pub theta: T,
 }
@@ -98,12 +99,13 @@ impl<T: Real> GumbelCopula<T> {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct FarlieGumbelMorgensternCopula<T: Real> {
     pub theta: T,
 }
 impl<T: Real> FarlieGumbelMorgensternCopula<T> {
     pub fn cdf(&self, u: T, v: T) -> T {
-        u * v + self.theta * u * v * (T::one() - u) * (T::one() - v)
+        let uv = u * v;
+        uv + self.theta * uv * (T::one() - u) * (T::one() - v)
     }
 }

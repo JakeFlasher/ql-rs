@@ -1,15 +1,16 @@
+use std::cell::Cell;
+use std::fmt::Write as FmtWrite;
 use std::hint::black_box;
-use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct BenchConfig {
     pub warmup_iters: usize,
     pub samples: usize,
     pub iters_per_sample: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ComparisonRow {
     pub id: &'static str,
     pub description: &'static str,
@@ -28,31 +29,32 @@ pub struct ComparisonRow {
     pub category: String,
 }
 
-static CONFIG_OVERRIDE: OnceLock<Mutex<Option<(usize, usize)>>> = OnceLock::new();
+thread_local! {
+    static CONFIG_OVERRIDE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
 
-fn config_override() -> &'static Mutex<Option<(usize, usize)>> {
-    CONFIG_OVERRIDE.get_or_init(|| Mutex::new(None))
+struct ConfigOverrideGuard {
+    previous: Option<(usize, usize)>,
+}
+
+impl Drop for ConfigOverrideGuard {
+    fn drop(&mut self) {
+        CONFIG_OVERRIDE.with(|slot| slot.set(self.previous));
+    }
 }
 
 /// Run a suite with a temporary warmup/sample configuration.  This keeps the
 /// default release benchmark thorough while allowing deterministic, fast
 /// parity checks during `cargo test`.
 pub fn with_config_override<R>(warmup_iters: usize, samples: usize, f: impl FnOnce() -> R) -> R {
-    let mutex = config_override();
-    let previous = {
-        let mut slot = mutex.lock().expect("benchmark config mutex poisoned");
-        slot.replace((warmup_iters, samples))
-    };
-    let result = f();
-    let mut slot = mutex.lock().expect("benchmark config mutex poisoned");
-    *slot = previous;
-    result
+    let previous = CONFIG_OVERRIDE.with(|slot| slot.replace(Some((warmup_iters, samples))));
+    let _guard = ConfigOverrideGuard { previous };
+    f()
 }
 
 pub(crate) fn configured_counts(default_warmup: usize, default_samples: usize) -> (usize, usize) {
-    let (warmup, samples) = config_override()
-        .lock()
-        .expect("benchmark config mutex poisoned")
+    let (warmup, samples) = CONFIG_OVERRIDE
+        .with(|slot| slot.get())
         .unwrap_or((default_warmup, default_samples));
 
     // Timing gates run alongside the workspace's release tests, so a three
@@ -131,12 +133,14 @@ where
 }
 
 pub fn format_markdown_table(rows: &[ComparisonRow]) -> String {
-    let mut out = String::from(
+    let mut out = String::with_capacity(256 + rows.len() * 160);
+    out.push_str(
         "| Benchmark ID | Architectural Comparison | Legacy Baseline (ns/op) | ql-rs SOTA (ns/op) | Speedup (x) | Parity Diff |\n|---|---|---:|---:|---:|---:|\n",
     );
     for row in rows {
-        out.push_str(&format!(
-            "| {} | {} | {:.2} (IQR {:.2}) | {:.2} (IQR {:.2}) | {:.2}x | {:.3e} |\n",
+        writeln!(
+            out,
+            "| {} | {} | {:.2} (IQR {:.2}) | {:.2} (IQR {:.2}) | {:.2}x | {:.3e} |",
             row.id,
             row.description,
             row.baseline_median_ns,
@@ -145,7 +149,8 @@ pub fn format_markdown_table(rows: &[ComparisonRow]) -> String {
             row.sota_iqr_ns,
             row.speedup,
             row.max_abs_diff,
-        ));
+        )
+        .expect("writing to String cannot fail");
     }
     out
 }

@@ -1,0 +1,932 @@
+use crate::contract::{
+    CorporateAction, MissingObservationPolicy, Timestamp, TriggerRule, ValidatedContractSpec,
+};
+use crate::errors::CbDataError;
+use crate::events::EventLedgerVersion;
+use ql_time::Date;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ObservationStatus {
+    Traded,
+    Suspended,
+    NoTrade,
+    Missing,
+    LimitHit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FutureTriggerMode {
+    ExactDiscreteState,
+    ImpliedBarrierApproximation,
+    FrozenTriggerStatus,
+    UnsupportedClause,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DailyClose {
+    pub date: Date,
+    pub close: Option<f64>,
+    pub observed_at: Timestamp,
+    pub status: ObservationStatus,
+    pub published_at: Option<Timestamp>,
+    pub effective_at: Option<Date>,
+    pub revision_of: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CbHistoricalState<'a> {
+    pub closes: &'a [DailyClose],
+    pub corporate_actions: &'a [CorporateAction],
+    pub observed_at: Timestamp,
+    pub missing_observation_policy: MissingObservationPolicy,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TriggerAuditEntry {
+    pub date: Date,
+    pub close: Option<f64>,
+    pub conversion_price: f64,
+    pub qualifying: bool,
+    pub status: ObservationStatus,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TriggerCounterState {
+    pub rule: TriggerRule,
+    pub qualifying_days: usize,
+    pub window_observations: usize,
+    pub active: bool,
+    /// Compact exact trajectory for the active rolling window.  Keeping one
+    /// byte per observation avoids retaining heap-owned audit explanations in
+    /// the numerical state key while still distinguishing every trajectory.
+    #[serde(default)]
+    pub window_qualifying_mask: Vec<u8>,
+    pub audit: Vec<TriggerAuditEntry>,
+}
+
+/// Bounded forward N-of-M trigger state for one lattice/PDE path.
+///
+/// The ring buffer is allocated once at construction and then updated in
+/// place, so trigger evolution does not allocate in a numerical time loop.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FutureTriggerPathState {
+    pub rule: TriggerRule,
+    observations: Vec<bool>,
+    cursor: usize,
+    qualifying_days: usize,
+    observations_seen: usize,
+}
+
+/// Compact bit-mask state space for exact bounded N-of-M trigger dynamics.
+/// A state stores the most recent `window_days` qualifying observations.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TriggerStateSpace {
+    pub rule: TriggerRule,
+    pub state_count: usize,
+}
+
+/// Probability mass over a bounded trigger state space. The vector is
+/// allocated once and reused for every observation/date transition.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TriggerStateDistribution {
+    pub space: TriggerStateSpace,
+    masses: Vec<f64>,
+    scratch: Vec<f64>,
+}
+
+impl TriggerStateDistribution {
+    pub fn new(space: TriggerStateSpace) -> Self {
+        let mut masses = vec![0.0; space.state_count];
+        if let Some(initial) = masses.first_mut() {
+            *initial = 1.0;
+        }
+        let scratch = vec![0.0; space.state_count];
+        Self {
+            space,
+            masses,
+            scratch,
+        }
+    }
+
+    /// Seed a bounded distribution from a historical counter when the
+    /// counter carries a compatible sliding-window mask.  The mask stores
+    /// one compact code per observation; only the qualifying bit is relevant
+    /// to the numerical state space.  An empty/incompatible mask deliberately
+    /// falls back to state zero so callers never invent prior observations.
+    pub fn from_counter(space: TriggerStateSpace, counter: Option<&TriggerCounterState>) -> Self {
+        let mut distribution = Self::new(space);
+        let Some(counter) = counter else {
+            return distribution;
+        };
+        if counter.rule != distribution.space.rule
+            || counter.window_qualifying_mask.len() > counter.rule.window_days
+            || counter.window_qualifying_mask.is_empty()
+        {
+            return distribution;
+        }
+        let mut state = 0usize;
+        for code in &counter.window_qualifying_mask {
+            state = distribution.space.transition(state, *code == 3);
+        }
+        if let Some(initial) = distribution.masses.first_mut() {
+            *initial = 0.0;
+        }
+        if let Some(mass) = distribution.masses.get_mut(state) {
+            *mass = 1.0;
+        }
+        distribution
+    }
+
+    pub fn advance(&mut self, qualifying_probability: f64) {
+        if self.space.state_count == 0
+            || self.masses.len() != self.space.state_count
+            || self.scratch.len() != self.space.state_count
+        {
+            return;
+        }
+        let probability = if qualifying_probability.is_finite() {
+            qualifying_probability.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.scratch.fill(0.0);
+        for (state, mass) in self.masses.iter().copied().enumerate() {
+            if mass == 0.0 {
+                continue;
+            }
+            let qualifying = self.space.transition(state, true);
+            let non_qualifying = self.space.transition(state, false);
+            self.scratch[qualifying] += mass * probability;
+            self.scratch[non_qualifying] += mass * (1.0 - probability);
+        }
+        std::mem::swap(&mut self.masses, &mut self.scratch);
+    }
+
+    pub fn active_probability(&self) -> f64 {
+        if self.space.state_count == 0 || self.masses.len() != self.space.state_count {
+            return 0.0;
+        }
+        self.masses
+            .iter()
+            .enumerate()
+            .filter(|(state, _)| self.space.active(*state))
+            .map(|(_, mass)| *mass)
+            .sum()
+    }
+
+    pub fn total_probability(&self) -> f64 {
+        if self.space.state_count == 0 || self.masses.len() != self.space.state_count {
+            return 0.0;
+        }
+        self.masses.iter().sum()
+    }
+}
+
+impl TriggerStateSpace {
+    pub fn new(rule: TriggerRule, max_states: usize) -> Result<Self, CbDataError> {
+        if !rule.threshold.is_finite()
+            || rule.threshold <= 0.0
+            || rule.window_days == 0
+            || rule.required_days == 0
+            || rule.required_days > rule.window_days
+            || rule.window_days >= usize::BITS as usize
+            || max_states == 0
+        {
+            return Err(CbDataError::InvalidTriggerRule);
+        }
+        // A state is represented by one bit per observation.  Silently
+        // truncating a window wider than the machine word would produce a
+        // plausible-looking but incorrect trigger process, so reject it.
+        let state_count = 1usize
+            .checked_shl(rule.window_days as u32)
+            .ok_or(CbDataError::InvalidTriggerRule)?;
+        // Keep callers from accidentally requesting an allocation that is
+        // technically representable by usize but unsafe for a numerical
+        // kernel.  The lattice/PDE defaults are far below this bound.
+        if state_count > max_states.min(1_048_576) {
+            return Err(CbDataError::InvalidTriggerRule);
+        }
+        Ok(Self { rule, state_count })
+    }
+
+    pub fn transition(&self, state: usize, qualifying: bool) -> usize {
+        if self.state_count == 0 {
+            return 0;
+        }
+        let mask = state & (self.state_count - 1);
+        let shifted = (mask << 1) | usize::from(qualifying);
+        shifted & (self.state_count - 1)
+    }
+
+    /// Alias used by conformance/audit callers when describing the DFA as a
+    /// state transition function.
+    #[inline]
+    pub fn next_state(&self, state: usize, qualifying: bool) -> usize {
+        self.transition(state, qualifying)
+    }
+
+    pub fn qualifying_days(&self, state: usize) -> usize {
+        if self.state_count == 0 {
+            return 0;
+        }
+        (state & (self.state_count - 1)).count_ones() as usize
+    }
+
+    pub fn active(&self, state: usize) -> bool {
+        self.qualifying_days(state) >= self.rule.required_days
+    }
+
+    /// Alias used by conformance/audit callers for the absorbing trigger test.
+    #[inline]
+    pub fn is_triggered(&self, state: usize) -> bool {
+        self.active(state)
+    }
+}
+
+impl FutureTriggerPathState {
+    pub fn new(rule: TriggerRule) -> Result<Self, CbDataError> {
+        if !rule.threshold.is_finite()
+            || rule.threshold <= 0.0
+            || rule.window_days == 0
+            || rule.window_days > 1_000_000
+            || rule.required_days == 0
+            || rule.required_days > rule.window_days
+        {
+            return Err(CbDataError::InvalidTriggerRule);
+        }
+        Ok(Self {
+            observations: vec![false; rule.window_days],
+            cursor: 0,
+            qualifying_days: 0,
+            observations_seen: 0,
+            rule,
+        })
+    }
+
+    /// Seed a path counter from the compact historical rolling-window mask.
+    ///
+    /// The resolver stores the most recent observations as codes (`3` means
+    /// qualifying, `0` means missing, and the other codes are
+    /// non-qualifying).  Replaying those observations here keeps a forward
+    /// simulation continuous at the valuation boundary instead of silently
+    /// restarting every trigger at zero.
+    pub fn seed_from_counter(&mut self, counter: &TriggerCounterState) {
+        if self.rule != counter.rule {
+            return;
+        }
+        self.reset();
+        for code in counter.window_qualifying_mask.iter().copied() {
+            if code == 0 && matches!(self.rule.missing_policy, MissingObservationPolicy::Skip) {
+                continue;
+            }
+            let qualifying = code == 3;
+            if self.observations_seen >= self.observations.len() && self.observations[self.cursor] {
+                self.qualifying_days = self.qualifying_days.saturating_sub(1);
+            }
+            self.observations[self.cursor] = qualifying;
+            if qualifying {
+                self.qualifying_days = self.qualifying_days.saturating_add(1);
+            }
+            self.cursor = (self.cursor + 1) % self.observations.len();
+            self.observations_seen = self.observations_seen.saturating_add(1);
+        }
+    }
+
+    pub fn observe(
+        &mut self,
+        close: Option<f64>,
+        conversion_price: f64,
+        status: ObservationStatus,
+    ) -> bool {
+        let qualifying = status == ObservationStatus::Traded
+            && close.is_some_and(|value| self.rule.qualifies(value, conversion_price));
+        if self.observations_seen >= self.observations.len() && self.observations[self.cursor] {
+            self.qualifying_days = self.qualifying_days.saturating_sub(1);
+        }
+        self.observations[self.cursor] = qualifying;
+        if qualifying {
+            self.qualifying_days += 1;
+        }
+        self.cursor = (self.cursor + 1) % self.observations.len();
+        self.observations_seen = self.observations_seen.saturating_add(1);
+        self.active()
+    }
+
+    pub fn active(&self) -> bool {
+        self.observations_seen >= self.rule.required_days
+            && self.qualifying_days >= self.rule.required_days
+    }
+
+    pub fn reset(&mut self) {
+        self.observations.fill(false);
+        self.cursor = 0;
+        self.qualifying_days = 0;
+        self.observations_seen = 0;
+    }
+
+    pub fn qualifying_days(&self) -> usize {
+        self.qualifying_days
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConvertibleState {
+    pub conversion_ratio: f64,
+    pub conversion_price: f64,
+    pub outstanding_principal: f64,
+    pub trigger_counters: Vec<TriggerCounterState>,
+    pub soft_call_active: bool,
+    #[serde(default)]
+    pub reset_active: bool,
+    #[serde(default)]
+    pub conditional_put_active: bool,
+    #[serde(default)]
+    pub in_call_waiver: bool,
+    pub event_version: EventLedgerVersion,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TriggerCounterKey {
+    pub qualifying_days: usize,
+    pub window_observations: usize,
+    pub active: bool,
+    pub required_days: usize,
+    pub window_days: usize,
+    pub threshold_bits: u64,
+    pub direction_code: u8,
+    pub missing_policy_code: u8,
+    pub window_qualifying_mask: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EventStateKey {
+    pub valuation_date: Date,
+    pub event_version: EventLedgerVersion,
+    pub calendar_version: String,
+    pub venue_code: String,
+    pub conversion_ratio_bits: u64,
+    pub conversion_price_bits: u64,
+    pub principal_bits: u64,
+    pub soft_call_active: bool,
+    #[serde(default)]
+    pub reset_active: bool,
+    #[serde(default)]
+    pub conditional_put_active: bool,
+    #[serde(default)]
+    pub in_call_waiver: bool,
+    pub trigger_counters: Vec<TriggerCounterKey>,
+}
+
+impl ConvertibleState {
+    pub fn initial(spec: &ValidatedContractSpec) -> Self {
+        Self {
+            conversion_ratio: spec.spec.conversion.initial_ratio,
+            conversion_price: spec.spec.conversion.initial_price,
+            outstanding_principal: spec.spec.face_per_unit,
+            trigger_counters: Vec::new(),
+            soft_call_active: false,
+            reset_active: false,
+            conditional_put_active: false,
+            in_call_waiver: false,
+            event_version: EventLedgerVersion("event-ledger-unresolved".into()),
+        }
+    }
+
+    pub fn key(
+        &self,
+        valuation_date: Date,
+        calendar_version: impl Into<String>,
+        venue_code: impl Into<String>,
+    ) -> EventStateKey {
+        EventStateKey {
+            valuation_date,
+            event_version: self.event_version.clone(),
+            calendar_version: calendar_version.into(),
+            venue_code: venue_code.into(),
+            conversion_ratio_bits: self.conversion_ratio.to_bits(),
+            conversion_price_bits: self.conversion_price.to_bits(),
+            principal_bits: self.outstanding_principal.to_bits(),
+            soft_call_active: self.soft_call_active,
+            reset_active: self.reset_active,
+            conditional_put_active: self.conditional_put_active,
+            in_call_waiver: self.in_call_waiver,
+            trigger_counters: self
+                .trigger_counters
+                .iter()
+                .map(TriggerCounterState::key)
+                .collect(),
+        }
+    }
+}
+
+impl TriggerCounterState {
+    fn key(&self) -> TriggerCounterKey {
+        TriggerCounterKey {
+            qualifying_days: self.qualifying_days,
+            window_observations: self.window_observations,
+            active: self.active,
+            required_days: self.rule.required_days,
+            window_days: self.rule.window_days,
+            threshold_bits: self.rule.threshold.to_bits(),
+            direction_code: self.rule.direction.code(),
+            missing_policy_code: self.rule.missing_policy.code(),
+            window_qualifying_mask: self.window_qualifying_mask.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HistoricalObservation {
+    date: Date,
+    close: Option<f64>,
+    conversion_price: f64,
+    status: ObservationStatus,
+}
+
+pub fn replay_historical(
+    spec: &ValidatedContractSpec,
+    input: &CbHistoricalState<'_>,
+    valuation_date: Date,
+) -> Result<(ConvertibleState, Vec<TriggerAuditEntry>), CbDataError> {
+    replay_historical_with_options(spec, input, valuation_date, true)
+}
+
+pub(crate) fn replay_historical_with_options(
+    spec: &ValidatedContractSpec,
+    input: &CbHistoricalState<'_>,
+    valuation_date: Date,
+    record_audit: bool,
+) -> Result<(ConvertibleState, Vec<TriggerAuditEntry>), CbDataError> {
+    input
+        .observed_at
+        .validate()
+        .map_err(|_| CbDataError::InvalidTimestamp)?;
+    let observed_cutoff = input
+        .observed_at
+        .to_utc_nanos()
+        .map_err(|_| CbDataError::InvalidTimestamp)?;
+    let mut state = ConvertibleState::initial(spec);
+    let mut corporate_actions = input.corporate_actions.iter().collect::<Vec<_>>();
+    corporate_actions.sort_by(|left, right| {
+        left.date()
+            .cmp(&right.date())
+            .then(left.canonical_rank().cmp(&right.canonical_rank()))
+            .then(left.source_id().cmp(right.source_id()))
+    });
+
+    let mut previous_date = None;
+    let mut action_idx = 0usize;
+    let mut observations = Vec::with_capacity(input.closes.len());
+    let mut audit = if record_audit {
+        Vec::with_capacity(input.closes.len())
+    } else {
+        Vec::new()
+    };
+    for close in input.closes {
+        if close.date < spec.spec.issue_date {
+            return Err(CbDataError::InvalidObservation { date: close.date });
+        }
+        close
+            .observed_at
+            .validate()
+            .map_err(|_| CbDataError::InvalidTimestamp)?;
+        let close_observed_at = close
+            .observed_at
+            .to_utc_nanos()
+            .map_err(|_| CbDataError::InvalidTimestamp)?;
+        if close.close.is_some_and(|value| !value.is_finite()) {
+            return Err(CbDataError::InvalidObservation { date: close.date });
+        }
+        if let Some(published_at) = &close.published_at {
+            published_at
+                .validate()
+                .map_err(|_| CbDataError::InvalidTimestamp)?;
+            let published_nanos = published_at
+                .to_utc_nanos()
+                .map_err(|_| CbDataError::InvalidTimestamp)?;
+            if published_nanos > observed_cutoff {
+                return Err(CbDataError::LookAhead);
+            }
+        }
+        if close.date > valuation_date {
+            return Err(CbDataError::LookAhead);
+        }
+        if previous_date.is_some_and(|previous| close.date == previous) {
+            return Err(CbDataError::ConflictingObservation { date: close.date });
+        }
+        if previous_date.is_some_and(|previous| close.date < previous) {
+            return Err(CbDataError::NonChronological);
+        }
+        if close_observed_at > observed_cutoff {
+            return Err(CbDataError::LookAhead);
+        }
+
+        // On the first close, actions at or before that close are all applied
+        // before evaluating its trigger observation.  Thereafter only actions
+        // strictly after the prior close and at or before this close are new.
+        while action_idx < corporate_actions.len()
+            && corporate_actions[action_idx].date() <= close.date
+        {
+            apply_action(&mut state, spec, corporate_actions[action_idx]);
+            action_idx += 1;
+        }
+        let observation = HistoricalObservation {
+            date: close.date,
+            close: close.close,
+            conversion_price: state.conversion_price,
+            status: close.status,
+        };
+        if (close.status == ObservationStatus::Missing || close.close.is_none())
+            && matches!(
+                input.missing_observation_policy,
+                MissingObservationPolicy::Fail
+            )
+        {
+            return Err(CbDataError::MissingObservation { date: close.date });
+        }
+        if record_audit {
+            let qualifying = close
+                .close
+                .is_some_and(|value| value >= state.conversion_price);
+            let reason = if close.status == ObservationStatus::Missing || close.close.is_none() {
+                match input.missing_observation_policy {
+                    MissingObservationPolicy::Skip => "missing skipped",
+                    MissingObservationPolicy::CountAsNonQualifying => "missing non-qualifying",
+                    MissingObservationPolicy::Fail => {
+                        unreachable!("missing observations fail above")
+                    }
+                }
+            } else if close.status != ObservationStatus::Traded {
+                "non-traded observation"
+            } else if qualifying {
+                "close at or above conversion price"
+            } else {
+                "close below conversion price"
+            };
+            audit.push(TriggerAuditEntry {
+                date: close.date,
+                close: close.close,
+                conversion_price: state.conversion_price,
+                qualifying: qualifying && close.status == ObservationStatus::Traded,
+                status: close.status,
+                reason: reason.to_owned(),
+            });
+        }
+        observations.push(observation);
+        previous_date = Some(close.date);
+    }
+
+    // A historical tape can legitimately stop before the valuation date. Any
+    // dated corporate actions between the last close and valuation still
+    // change the state used for pricing.
+    while action_idx < corporate_actions.len()
+        && corporate_actions[action_idx].date() <= valuation_date
+    {
+        apply_action(&mut state, spec, corporate_actions[action_idx]);
+        action_idx += 1;
+    }
+
+    let latest_reset = corporate_actions
+        .iter()
+        .filter_map(|action| match action {
+            CorporateAction::DownwardReset { effective_date, .. }
+                if *effective_date <= valuation_date =>
+            {
+                Some(*effective_date)
+            }
+            _ => None,
+        })
+        .max();
+    let latest_waiver_end = spec
+        .spec
+        .issuer_calls
+        .iter()
+        .flat_map(|call| call.call_waivers.iter().map(|window| window.end_date))
+        .filter(|date| *date < valuation_date)
+        .max();
+    let mut call_counters = spec
+        .spec
+        .issuer_calls
+        .iter()
+        .filter_map(|call| {
+            call.trigger
+                .map(|rule| (rule, call.start_date, call.end_date))
+        })
+        .map(|(rule, start, end)| {
+            build_counter(
+                rule,
+                &observations,
+                latest_waiver_end.map(|date| date.add_days(1)),
+                Some((start, end)),
+                record_audit,
+            )
+        })
+        .collect::<Vec<_>>();
+    let reset_counters = spec
+        .spec
+        .resets
+        .iter()
+        .filter_map(|reset| reset.trigger)
+        .map(|rule| build_counter(rule, &observations, latest_reset, None, record_audit))
+        .collect::<Vec<_>>();
+    let put_counters = spec
+        .spec
+        .holder_puts
+        .iter()
+        .filter_map(|put| put.trigger.map(|rule| (rule, put.start_date, put.end_date)))
+        .map(|(rule, start, end)| {
+            build_counter(rule, &observations, None, Some((start, end)), record_audit)
+        })
+        .collect::<Vec<_>>();
+
+    state.in_call_waiver = spec.spec.issuer_calls.iter().any(|call| {
+        call.call_waivers
+            .iter()
+            .any(|window| valuation_date >= window.start_date && valuation_date <= window.end_date)
+    });
+    if state.in_call_waiver {
+        for counter in &mut call_counters {
+            counter.qualifying_days = 0;
+            counter.window_observations = 0;
+            counter.active = false;
+            counter.window_qualifying_mask.clear();
+            counter.audit.clear();
+        }
+    }
+    state.soft_call_active =
+        !state.in_call_waiver && call_counters.iter().any(|counter| counter.active);
+    state.reset_active = reset_counters.iter().any(|counter| counter.active);
+    state.conditional_put_active = put_counters.iter().any(|counter| counter.active);
+    state.trigger_counters = call_counters;
+    state.trigger_counters.extend(reset_counters);
+    state.trigger_counters.extend(put_counters);
+    Ok((state, audit))
+}
+
+fn apply_action(
+    state: &mut ConvertibleState,
+    spec: &ValidatedContractSpec,
+    action: &CorporateAction,
+) {
+    match action {
+        CorporateAction::PartialRedemption { fraction, .. } => {
+            state.outstanding_principal *= 1.0 - fraction;
+        }
+        _ => apply_corporate_action_terms(
+            spec,
+            &mut state.conversion_price,
+            &mut state.conversion_ratio,
+            action,
+        ),
+    }
+}
+
+/// Apply the CSRC conversion-price/ratio transform for one corporate action.
+///
+/// This is shared by historical replay and both deterministic pricing
+/// backends so future conversion terms cannot drift between state and model
+/// implementations.
+pub(crate) fn apply_corporate_action_terms(
+    spec: &ValidatedContractSpec,
+    conversion_price: &mut f64,
+    conversion_ratio: &mut f64,
+    action: &CorporateAction,
+) {
+    let decimals = spec.spec.conversion_settlement.price_decimals;
+    let face = spec.spec.face_per_unit;
+    match action {
+        CorporateAction::PartialRedemption { .. } => {}
+        CorporateAction::BonusOrSplit { factor, .. } if factor.is_finite() && *factor > 0.0 => {
+            *conversion_ratio *= *factor;
+            *conversion_price = round_half_up_decimals(*conversion_price / *factor, decimals)
+                .max(f64::MIN_POSITIVE);
+        }
+        CorporateAction::CapitalReduction { factor, .. } if factor.is_finite() && *factor > 0.0 => {
+            *conversion_price = round_half_up_decimals(*conversion_price / *factor, decimals)
+                .max(f64::MIN_POSITIVE);
+            *conversion_ratio = face / *conversion_price;
+        }
+        CorporateAction::DownwardReset { new_price, .. }
+            if new_price.is_finite() && *new_price > 0.0 =>
+        {
+            *conversion_price = round_half_up_decimals(conversion_price.min(*new_price), decimals)
+                .max(statutory_floor_for(spec))
+                .max(f64::MIN_POSITIVE);
+            *conversion_ratio = face / *conversion_price;
+        }
+        CorporateAction::RightsIssue {
+            subscription_price,
+            rights_ratio,
+            ..
+        } if subscription_price.is_finite() && rights_ratio.is_finite() && *rights_ratio >= 0.0 => {
+            let denominator = 1.0 + *rights_ratio;
+            if denominator > 0.0 {
+                *conversion_price = round_half_up_decimals(
+                    (*conversion_price + *rights_ratio * *subscription_price) / denominator,
+                    decimals,
+                )
+                .max(f64::MIN_POSITIVE);
+                *conversion_ratio = face / *conversion_price;
+            }
+        }
+        CorporateAction::AdditionalIssue {
+            issue_price,
+            additional_ratio,
+            ..
+        } if issue_price.is_finite()
+            && additional_ratio.is_finite()
+            && *additional_ratio >= 0.0 =>
+        {
+            let denominator = 1.0 + *additional_ratio;
+            if denominator > 0.0 {
+                *conversion_price = round_half_up_decimals(
+                    (*conversion_price + *additional_ratio * *issue_price) / denominator,
+                    decimals,
+                )
+                .max(f64::MIN_POSITIVE);
+                *conversion_ratio = face / *conversion_price;
+            }
+        }
+        CorporateAction::Dividend {
+            amount_per_share, ..
+        } if amount_per_share.is_finite() => {
+            if matches!(
+                spec.spec.instrument_class,
+                crate::contract::InstrumentClass::Exchangeable
+            ) {
+                let s_ref = (*conversion_price)
+                    .max(spec.spec.conversion.initial_price)
+                    .max(1e-6);
+                let adjusted = ql_instruments::apply_corporate_action_conversion_price(
+                    *conversion_price,
+                    ql_instruments::EquityCorporateAction::CashDividend {
+                        cash_dividend_per_share: *amount_per_share,
+                        cum_dividend_spot: Some(s_ref),
+                        policy: ql_instruments::DividendAdjustmentPolicy::ProportionalSpot,
+                    },
+                    None,
+                );
+                *conversion_price = round_half_up_decimals(adjusted, decimals)
+                    .max(anti_dilution_floor(spec))
+                    .max(f64::MIN_POSITIVE);
+            } else {
+                *conversion_price =
+                    round_half_up_decimals(*conversion_price - *amount_per_share, decimals)
+                        .max(anti_dilution_floor(spec))
+                        .max(f64::MIN_POSITIVE);
+            }
+            *conversion_ratio = face / *conversion_price;
+        }
+        CorporateAction::EquityDistribution {
+            cash_dividend_per_share,
+            bonus_share_rate,
+            new_share_rate,
+            new_share_price,
+            ..
+        } if cash_dividend_per_share.is_finite()
+            && bonus_share_rate.is_finite()
+            && new_share_rate.is_finite()
+            && new_share_price.is_finite()
+            && *bonus_share_rate >= 0.0
+            && *new_share_rate >= 0.0 =>
+        {
+            let denominator = 1.0 + *bonus_share_rate + *new_share_rate;
+            if denominator > 0.0 {
+                *conversion_price = round_half_up_decimals(
+                    (*conversion_price + *new_share_price * *new_share_rate
+                        - *cash_dividend_per_share)
+                        / denominator,
+                    decimals,
+                )
+                .max(anti_dilution_floor(spec))
+                .max(f64::MIN_POSITIVE);
+                *conversion_ratio = face / *conversion_price;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_counter(
+    rule: TriggerRule,
+    observations: &[HistoricalObservation],
+    reset_after: Option<Date>,
+    eligible_window: Option<(Date, Date)>,
+    record_audit: bool,
+) -> TriggerCounterState {
+    let window = &observations[observations.len().saturating_sub(rule.window_days.max(1))..];
+    let start_cutoff = reset_after
+        .into_iter()
+        .chain(eligible_window.map(|(start, _)| start))
+        .max();
+    let end_cutoff = eligible_window.map(|(_, end)| end);
+
+    let mut qualifying_days = 0_usize;
+    let mut window_observations = 0_usize;
+    let mut window_qualifying_mask = Vec::with_capacity(window.len());
+    let mut audit = if record_audit {
+        Vec::with_capacity(window.len())
+    } else {
+        Vec::new()
+    };
+    for entry in window.iter().filter(|entry| {
+        start_cutoff.is_none_or(|date| entry.date >= date)
+            && end_cutoff.is_none_or(|date| entry.date <= date)
+    }) {
+        let missing = entry.status == ObservationStatus::Missing;
+        let missing_observation = missing || entry.close.is_none();
+        let qualifying = !missing
+            && entry.status == ObservationStatus::Traded
+            && entry
+                .close
+                .is_some_and(|close| rule.qualifies(close, entry.conversion_price));
+        let mask = if missing {
+            0
+        } else if entry.status != ObservationStatus::Traded {
+            1
+        } else if qualifying {
+            3
+        } else {
+            2
+        };
+        window_qualifying_mask.push(mask);
+        if match rule.missing_policy {
+            MissingObservationPolicy::Skip => entry.status != ObservationStatus::Missing,
+            MissingObservationPolicy::CountAsNonQualifying | MissingObservationPolicy::Fail => true,
+        } {
+            window_observations += 1;
+        }
+        if qualifying {
+            qualifying_days += 1;
+        }
+        if record_audit {
+            let reason = if missing_observation {
+                match rule.missing_policy {
+                    MissingObservationPolicy::Skip => "missing skipped",
+                    MissingObservationPolicy::CountAsNonQualifying => "missing non-qualifying",
+                    MissingObservationPolicy::Fail => "missing retained",
+                }
+            } else if entry.status != ObservationStatus::Traded {
+                "non-traded observation"
+            } else if entry
+                .close
+                .is_some_and(|close| close >= entry.conversion_price)
+            {
+                "close at or above conversion price"
+            } else {
+                "close below conversion price"
+            };
+            audit.push(TriggerAuditEntry {
+                date: entry.date,
+                close: entry.close,
+                conversion_price: entry.conversion_price,
+                qualifying,
+                status: entry.status,
+                reason: reason.to_owned(),
+            });
+        }
+    }
+    TriggerCounterState {
+        rule,
+        qualifying_days,
+        window_observations,
+        active: qualifying_days >= rule.required_days,
+        window_qualifying_mask,
+        audit,
+    }
+}
+
+pub fn round_half_up_decimals(value: f64, decimals: u8) -> f64 {
+    if !value.is_finite() {
+        return value;
+    }
+    let scale = 10_f64.powi(i32::from(decimals));
+    if !scale.is_finite() || scale == 0.0 {
+        return value;
+    }
+    let scaled = value * scale;
+    let magnitude = (scaled.abs() + 0.5 + 1e-12).floor();
+    magnitude.copysign(scaled) / scale
+}
+
+pub fn round_adjusted_conversion_price(value: f64, decimals: u8) -> f64 {
+    round_half_up_decimals(value, decimals)
+}
+
+fn statutory_floor_for(spec: &ValidatedContractSpec) -> f64 {
+    spec.spec
+        .resets
+        .iter()
+        .map(|reset| reset.effective_floor())
+        .fold(0.0, f64::max)
+}
+
+fn anti_dilution_floor(spec: &ValidatedContractSpec) -> f64 {
+    if spec.spec.conversion_settlement.price_decimals == 2 {
+        0.01
+    } else {
+        f64::MIN_POSITIVE
+    }
+}

@@ -7,7 +7,7 @@ pub enum AutocallableError {
     #[error("invalid autocallable input: {0}")]
     InvalidInput(String),
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WorstOfAutocallableSpec<T: Real> {
     pub notional: T,
     pub spots: Vec<T>,
@@ -27,7 +27,7 @@ pub struct WorstOfAutocallableSpec<T: Real> {
     pub smoothing_half_width: f64,
     pub smooth_min_temp: f64,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AutocallableRiskReport {
     pub price: f64,
     pub stderr: f64,
@@ -46,29 +46,52 @@ fn nrm(s: &mut u64) -> f64 {
     let v = ((*s >> 11) as f64 + 0.5) / 9007199254740992.;
     (-2. * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
 }
-fn chol<T: Real>(c: &[Vec<T>]) -> Result<Vec<Vec<T>>, String> {
+fn chol<T: Real>(c: &[Vec<T>]) -> Result<Vec<T>, String> {
     let n = c.len();
     if n == 0 || c.iter().any(|r| r.len() != n) {
         return Err("invalid correlation".into());
     }
-    let mut l = vec![vec![T::zero(); n]; n];
+    let mut l = vec![T::zero(); n * n];
     for i in 0..n {
         for j in 0..=i {
             let mut z = c[i][j];
             for k in 0..j {
-                z -= l[i][k] * l[j][k];
+                z -= l[i * n + k] * l[j * n + k];
             }
             if i == j {
                 if z.val() <= 0. {
                     return Err("non positive correlation".into());
                 }
-                l[i][j] = z.sqrt()
+                l[i * n + j] = z.sqrt()
             } else {
-                l[i][j] = z / l[j][j];
+                l[i * n + j] = z / l[j * n + j];
             }
         }
     }
     Ok(l)
+}
+fn chol_flat_into<T: Real>(c: &[T], n: usize, l: &mut [T]) -> Result<(), String> {
+    if n == 0 || c.len() != n * n || l.len() != n * n {
+        return Err("invalid correlation".into());
+    }
+    l.fill(T::zero());
+    for i in 0..n {
+        for j in 0..=i {
+            let mut z = c[i * n + j];
+            for k in 0..j {
+                z -= l[i * n + k] * l[j * n + k];
+            }
+            if i == j {
+                if z.val() <= 0. {
+                    return Err("non positive correlation".into());
+                }
+                l[i * n + j] = z.sqrt();
+            } else {
+                l[i * n + j] = z / l[j * n + j];
+            }
+        }
+    }
+    Ok(())
 }
 fn ref_spot(v: f64) -> f64 {
     let c = (v * 1e4).round() / 1e4;
@@ -84,7 +107,6 @@ pub fn price_worst_of_autocallable<T: Real>(
     np: usize,
     seed: u64,
 ) -> Result<T, String> {
-    let l = chol(&s.correlation)?;
     let n = s.spots.len();
     if s.observation_times.is_empty() {
         return Err("empty observation_times".into());
@@ -92,37 +114,69 @@ pub fn price_worst_of_autocallable<T: Real>(
     if n == 0 || s.vols.len() != n || s.divs.len() != n {
         return Err("dimension mismatch".into());
     }
+    if s.correlation.len() != n
+        || s.correlation.iter().any(|row| row.len() != n)
+        || s.autocall_barriers.is_empty()
+        || s.redemption_bonuses.is_empty()
+        || s.coupon_barriers.is_empty()
+        || s.coupon_rates.is_empty()
+    {
+        return Err("dimension mismatch".into());
+    }
+    let l = chol(&s.correlation)?;
+    let m = s.observation_times.len();
+    let mut drift_dt = vec![T::zero(); m * n];
+    let mut vol_sqrt_dt = vec![T::zero(); m * n];
+    let mut dfs = Vec::with_capacity(m);
+    let mut prev = 0.0;
+    for &time in &s.observation_times {
+        let dt = (time - prev).max(1e-12);
+        // Keep the per-asset drift and diffusion terms in the same operation
+        // order as the path loop while moving their invariant work outside it.
+        for i in 0..n {
+            drift_dt[dfs.len() * n + i] =
+                (s.rate - s.divs[i] - s.vols[i] * s.vols[i] * 0.5) * T::from_f64(dt);
+            vol_sqrt_dt[dfs.len() * n + i] = s.vols[i] * T::from_f64(dt.sqrt());
+        }
+        dfs.push((-s.rate * T::from_f64(time)).exp());
+        prev = time;
+    }
     let mut total = T::zero();
-    let refs: Vec<f64> = s.spots.iter().map(|z| ref_spot(z.val())).collect();
+    let inv_refs: Vec<T> = s
+        .spots
+        .iter()
+        .map(|z| T::from_f64(1.0 / ref_spot(z.val())))
+        .collect();
+    let mut x = s.spots.clone();
+    let mut uniforms = vec![0.0; n];
+    let mut z = vec![T::zero(); n];
+    let mut rel = vec![T::zero(); n];
     for p in 0..np.max(1) {
-        let mut x = s.spots.clone();
+        x.clone_from_slice(&s.spots);
         let mut alive = T::one();
         let mut mem = T::zero();
         let mut pv = T::zero();
         let mut ki = T::zero();
         let mut rng = seed.wrapping_add(p as u64);
-        let mut prev = 0.;
-        for (k, &time) in s.observation_times.iter().enumerate() {
-            let dt = (time - prev).max(1e-12);
-            prev = time;
-            let u = (0..n).map(|_| nrm(&mut rng)).collect::<Vec<_>>();
-            let mut z = vec![T::zero(); n];
+        let mut worst = T::zero();
+        for (k, _) in s.observation_times.iter().enumerate() {
+            for value in &mut uniforms {
+                *value = nrm(&mut rng);
+            }
+            z.fill(T::zero());
             for i in 0..n {
-                for (j, coeff) in l[i].iter().take(i + 1).enumerate() {
-                    z[i] += *coeff * T::from_f64(u[j]);
+                for j in 0..=i {
+                    z[i] += l[i * n + j] * T::from_f64(uniforms[j]);
                 }
             }
             for i in 0..n {
-                x[i] *= ((s.rate - s.divs[i] - s.vols[i] * s.vols[i] * 0.5) * dt
-                    + s.vols[i] * T::from_f64(dt.sqrt()) * z[i])
-                    .exp();
+                x[i] *= (drift_dt[k * n + i] + vol_sqrt_dt[k * n + i] * z[i]).exp();
             }
-            let rel: Vec<T> = x
-                .iter()
-                .zip(&refs)
-                .map(|(&xi, &ri)| xi / T::from_f64(ri))
-                .collect();
-            let w = smooth_min_slice(&rel, s.smooth_min_temp);
+            for (i, (slot, &xi)) in rel.iter_mut().zip(&x).enumerate() {
+                *slot = xi * inv_refs[i];
+            }
+            worst = smooth_min_slice(&rel, s.smooth_min_temp);
+            let w = worst;
             let call = w.smooth_heaviside_c2(
                 s.autocall_barriers[k.min(s.autocall_barriers.len() - 1)],
                 s.smoothing_half_width,
@@ -132,15 +186,14 @@ pub fn price_worst_of_autocallable<T: Real>(
                 s.smoothing_half_width,
             );
             let cpn = s.coupon_rates[k.min(s.coupon_rates.len() - 1)] + mem;
-            pv += alive * (-s.rate * T::from_f64(time)).exp() * s.notional * cp * cpn;
+            pv += alive * dfs[k] * cp * cpn;
             if s.memory_coupon {
                 mem = (T::one() - cp) * cpn;
             } else {
                 mem = T::zero();
             }
             pv += alive
-                * (-s.rate * T::from_f64(time)).exp()
-                * s.notional
+                * dfs[k]
                 * call
                 * (T::one() + s.redemption_bonuses[k.min(s.redemption_bonuses.len() - 1)]);
             alive *= T::one() - call;
@@ -153,17 +206,8 @@ pub fn price_worst_of_autocallable<T: Real>(
                 ki = hit;
             }
         }
-        let t = *s.observation_times.last().unwrap();
-        let rel: Vec<T> = x
-            .iter()
-            .zip(&refs)
-            .map(|(&xi, &ri)| xi / T::from_f64(ri))
-            .collect();
-        let w = smooth_min_slice(&rel, s.smooth_min_temp);
-        pv += alive
-            * (-s.rate * T::from_f64(t)).exp()
-            * s.notional
-            * (T::one() - ki * (s.put_strike - w).max_val(T::zero()));
+        pv += alive * dfs[m - 1] * (T::one() - ki * (s.put_strike - worst).max_val(T::zero()));
+        pv *= s.notional;
         total += pv;
     }
     Ok(total / np.max(1) as f64)
@@ -184,8 +228,21 @@ pub fn price_worst_of_autocallable_aad(
     if n == 0 || s.vols.len() != n || s.divs.len() != n {
         return Err("dimension mismatch".into());
     }
+    if s.correlation.len() != n
+        || s.correlation.iter().any(|row| row.len() != n)
+        || s.autocall_barriers.is_empty()
+        || s.redemption_bonuses.is_empty()
+        || s.coupon_barriers.is_empty()
+        || s.coupon_rates.is_empty()
+    {
+        return Err("dimension mismatch".into());
+    }
     let total_lanes = 2 * n + 1 + n * (n - 1) / 2;
-    let refs: Vec<f64> = s.spots.iter().map(|&v| ref_spot(v)).collect();
+    let inv_refs: Vec<D> = s
+        .spots
+        .iter()
+        .map(|&v| D::from_f64(1.0 / ref_spot(v)))
+        .collect();
     let n_paths = np.max(1);
     let n_bins = bins.clamp(1, n_paths);
     let t_last = *s.observation_times.last().unwrap();
@@ -194,8 +251,19 @@ pub fn price_worst_of_autocallable_aad(
     let mut stderr = 0.0;
     let mut call_probs = vec![0.0; m];
     let mut expected_life = 0.0;
-    let mut bin_cega = vec![vec![vec![0.0; n]; n]; n_bins];
+    let mut bin_cega = vec![0.0; n_bins * n * n];
     let mut bin_counts = vec![0usize; n_bins];
+    let mut spots = vec![D::from_f64(0.0); n];
+    let mut vols = vec![D::from_f64(0.0); n];
+    let mut corr = vec![D::from_f64(0.0); n * n];
+    let mut l = vec![D::from_f64(0.0); n * n];
+    let mut drift_dt = vec![D::from_f64(0.0); m * n];
+    let mut vol_sqrt_dt = vec![D::from_f64(0.0); m * n];
+    let mut dfs = vec![D::from_f64(0.0); m];
+    let mut x = vec![D::from_f64(0.0); n];
+    let mut uniforms = vec![0.0; n];
+    let mut z = vec![D::from_f64(0.0); n];
+    let mut rel = vec![D::from_f64(0.0); n];
     for chunk_base in (0..total_lanes).step_by(16) {
         let mk = |v: f64, g: Option<usize>| {
             let mut d = [0.0; 16];
@@ -207,66 +275,67 @@ pub fn price_worst_of_autocallable_aad(
             }
             D { val: v, d }
         };
-        let spots: Vec<D> = s
-            .spots
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| mk(v, Some(i)))
-            .collect();
-        let vols: Vec<D> = s
-            .vols
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| mk(v, Some(n + i)))
-            .collect();
+        for (i, &v) in s.spots.iter().enumerate() {
+            spots[i] = mk(v, Some(i));
+        }
+        for (i, &v) in s.vols.iter().enumerate() {
+            vols[i] = mk(v, Some(n + i));
+        }
         let rate = mk(s.rate, Some(2 * n));
-        let mut corr: Vec<Vec<D>> = s
-            .correlation
-            .iter()
-            .map(|r| r.iter().map(|&v| mk(v, None)).collect())
-            .collect();
+        for i in 0..n {
+            for j in 0..n {
+                corr[i * n + j] = mk(s.correlation[i][j], None);
+            }
+        }
         let mut g_idx = 2 * n + 1;
         for i in 0..n {
             for j in 0..i {
-                corr[i][j] = mk(s.correlation[i][j], Some(g_idx));
-                corr[j][i] = corr[i][j];
+                corr[i * n + j] = mk(s.correlation[i][j], Some(g_idx));
+                corr[j * n + i] = corr[i * n + j];
                 g_idx += 1;
             }
         }
-        let l = chol(&corr)?;
+        chol_flat_into(&corr, n, &mut l)?;
+        let mut prev = 0.0;
+        for (k, &time) in s.observation_times.iter().enumerate() {
+            let dt = (time - prev).max(1e-12);
+            for i in 0..n {
+                let div_i = D::from_f64(s.divs[i]);
+                drift_dt[k * n + i] = (rate - div_i - vols[i] * vols[i] * 0.5) * dt;
+                vol_sqrt_dt[k * n + i] = vols[i] * D::from_f64(dt.sqrt());
+            }
+            dfs[k] = (-rate * D::from_f64(time)).exp();
+            prev = time;
+        }
         let mut total = D::from_f64(0.0);
         let mut sum_sq = 0.0;
         let mut exp_life = 0.0;
         for p in 0..n_paths {
-            let mut x = spots.clone();
+            x.clone_from_slice(&spots);
             let mut alive = D::from_f64(1.0);
             let mut mem = D::from_f64(0.0);
             let mut pv = D::from_f64(0.0);
             let mut ki = D::from_f64(0.0);
             let mut rng = seed.wrapping_add(p as u64);
-            let mut prev = 0.0;
+            let mut worst = D::from_f64(0.0);
             for (k, &time) in s.observation_times.iter().enumerate() {
-                let dt = (time - prev).max(1e-12);
-                prev = time;
-                let u: Vec<f64> = (0..n).map(|_| nrm(&mut rng)).collect();
-                let mut z = vec![D::from_f64(0.0); n];
+                for value in &mut uniforms {
+                    *value = nrm(&mut rng);
+                }
+                z.fill(D::from_f64(0.0));
                 for i in 0..n {
-                    for (j, coeff) in l[i].iter().take(i + 1).enumerate() {
-                        z[i] += *coeff * D::from_f64(u[j]);
+                    for j in 0..=i {
+                        z[i] += l[i * n + j] * D::from_f64(uniforms[j]);
                     }
                 }
                 for i in 0..n {
-                    let div_i = D::from_f64(s.divs[i]);
-                    x[i] *= ((rate - div_i - vols[i] * vols[i] * 0.5) * dt
-                        + vols[i] * D::from_f64(dt.sqrt()) * z[i])
-                        .exp();
+                    x[i] *= (drift_dt[k * n + i] + vol_sqrt_dt[k * n + i] * z[i]).exp();
                 }
-                let rel: Vec<D> = x
-                    .iter()
-                    .zip(&refs)
-                    .map(|(&xi, &ri)| xi / D::from_f64(ri))
-                    .collect();
-                let w = smooth_min_slice(&rel, s.smooth_min_temp);
+                for (i, (slot, &xi)) in rel.iter_mut().zip(&x).enumerate() {
+                    *slot = xi * inv_refs[i];
+                }
+                worst = smooth_min_slice(&rel, s.smooth_min_temp);
+                let w = worst;
                 let call = w.smooth_heaviside_c2(
                     D::from_f64(s.autocall_barriers[k.min(s.autocall_barriers.len() - 1)]),
                     s.smoothing_half_width,
@@ -276,8 +345,8 @@ pub fn price_worst_of_autocallable_aad(
                     s.smoothing_half_width,
                 );
                 let cpn = D::from_f64(s.coupon_rates[k.min(s.coupon_rates.len() - 1)]) + mem;
-                let df = (-rate * D::from_f64(time)).exp();
-                pv += alive * df * D::from_f64(s.notional) * cp * cpn;
+                let df = dfs[k];
+                pv += alive * df * cp * cpn;
                 if s.memory_coupon {
                     mem = (D::from_f64(1.0) - cp) * cpn;
                 } else {
@@ -290,10 +359,9 @@ pub fn price_worst_of_autocallable_aad(
                 }
                 pv += alive
                     * df
-                    * D::from_f64(
-                        s.notional
-                            * (1.0 + s.redemption_bonuses[k.min(s.redemption_bonuses.len() - 1)]),
-                    )
+                    * (D::from_f64(
+                        1.0 + s.redemption_bonuses[k.min(s.redemption_bonuses.len() - 1)],
+                    ))
                     * call;
                 alive *= D::from_f64(1.0) - call;
                 let hit =
@@ -307,17 +375,11 @@ pub fn price_worst_of_autocallable_aad(
             if chunk_base == 0 {
                 exp_life += alive.val() * t_last;
             }
-            let rel: Vec<D> = x
-                .iter()
-                .zip(&refs)
-                .map(|(&xi, &ri)| xi / D::from_f64(ri))
-                .collect();
-            let w = smooth_min_slice(&rel, s.smooth_min_temp);
             pv += alive
-                * (-rate * D::from_f64(t_last)).exp()
-                * D::from_f64(s.notional)
+                * dfs[m - 1]
                 * (D::from_f64(1.0)
-                    - ki * (D::from_f64(s.put_strike) - w).max_val(D::from_f64(0.0)));
+                    - ki * (D::from_f64(s.put_strike) - worst).max_val(D::from_f64(0.0)));
+            pv *= D::from_f64(s.notional);
             total += pv;
             let b = p * n_bins / n_paths;
             if chunk_base == 0 {
@@ -329,8 +391,8 @@ pub fn price_worst_of_autocallable_aad(
                     let g_q = 2 * n + 1 + i * (i - 1) / 2 + j;
                     if g_q >= chunk_base && g_q < chunk_base + 16 {
                         let d_val = pv.d[g_q - chunk_base];
-                        bin_cega[b][i][j] += d_val;
-                        bin_cega[b][j][i] += d_val;
+                        bin_cega[(b * n + i) * n + j] += d_val;
+                        bin_cega[(b * n + j) * n + i] += d_val;
                     }
                 }
             }
@@ -362,7 +424,7 @@ pub fn price_worst_of_autocallable_aad(
             if n_bins > 1 {
                 let means: Vec<f64> = (0..n_bins)
                     .filter(|&b| bin_counts[b] > 0)
-                    .map(|b| bin_cega[b][i][j] / bin_counts[b] as f64)
+                    .map(|b| bin_cega[(b * n + i) * n + j] / bin_counts[b] as f64)
                     .collect();
                 let bm = means.iter().sum::<f64>() / means.len() as f64;
                 let bv = means.iter().map(|&x| (x - bm) * (x - bm)).sum::<f64>()

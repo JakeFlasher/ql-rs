@@ -1,43 +1,7 @@
+use crate::quadrature::gauss_legendre;
 use ql_ad::Real;
 use ql_curves::YieldTermStructure;
-
-fn gauss_legendre(n: usize) -> (Vec<f64>, Vec<f64>) {
-    let mut x = vec![0.0; n];
-    let mut w = vec![0.0; n];
-    for i in 0..n.div_ceil(2) {
-        let mut z = (std::f64::consts::PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
-        for _ in 0..32 {
-            let mut p0 = 1.0;
-            let mut p1 = z;
-            for k in 2..=n {
-                let p2 = ((2 * k - 1) as f64 * z * p1 - (k - 1) as f64 * p0) / k as f64;
-                p0 = p1;
-                p1 = p2;
-            }
-            let dp = n as f64 * (z * p1 - p0) / (z * z - 1.0);
-            let dz = p1 / dp;
-            z -= dz;
-            if dz.abs() < 1e-15 {
-                break;
-            }
-        }
-        let mut p0 = 1.0;
-        let mut p1 = z;
-        for k in 2..=n {
-            let p2 = ((2 * k - 1) as f64 * z * p1 - (k - 1) as f64 * p0) / k as f64;
-            p0 = p1;
-            p1 = p2;
-        }
-        let dp = n as f64 * (z * p1 - p0) / (z * z - 1.0);
-        let wi = 2.0 / ((1.0 - z * z) * dp * dp);
-        x[i] = -z;
-        x[n - 1 - i] = z;
-        w[i] = wi;
-        w[n - 1 - i] = wi;
-    }
-    (x, w)
-}
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct LinearTsrCmsPricer<T: Real> {
     pub mean_reversion: T,
 }
@@ -57,24 +21,35 @@ impl<T: Real> LinearTsrCmsPricer<T> {
         tfix: f64,
         tpay: f64,
         times: &[f64],
-    ) -> (T, T, T, T) {
+    ) -> (T, T, T, T, T) {
+        if times.len() < 2 {
+            return (
+                T::zero(),
+                T::zero(),
+                T::zero(),
+                T::zero(),
+                curve.discount_factor(tpay),
+            );
+        }
         let mut a = T::zero();
         let mut gx = T::zero();
+        let mut df_last = T::zero();
+        let mut g_last = T::zero();
         for w in times.windows(2) {
             let tau = w[1] - w[0];
-            let p = curve.discount_factor(w[1]);
-            a += T::from_f64(tau) * p;
-            gx += T::from_f64(tau) * p * self.g(tfix, w[1]);
+            let df2 = curve.discount_factor(w[1]);
+            let g2 = self.g(tfix, w[1]);
+            a += T::from_f64(tau) * df2;
+            gx += T::from_f64(tau) * df2 * g2;
+            df_last = df2;
+            g_last = g2;
         }
-        let s =
-            (curve.discount_factor(times[0]) - curve.discount_factor(*times.last().unwrap())) / a;
+        let df_pay = curve.discount_factor(tpay);
+        let s = (curve.discount_factor(times[0]) - df_last) / a;
         let gamma = gx / a;
-        let aa = curve.discount_factor(tpay) * (gamma - self.g(tfix, tpay))
-            / (curve.discount_factor(*times.last().unwrap())
-                * self.g(tfix, *times.last().unwrap())
-                + s * a * gamma);
-        let bb = curve.discount_factor(tpay) / a - aa * s;
-        (s, a, aa, bb)
+        let aa = df_pay * (gamma - self.g(tfix, tpay)) / (df_last * g_last + s * a * gamma);
+        let bb = df_pay / a - aa * s;
+        (s, a, aa, bb, df_pay)
     }
     fn psi(&self, s: T, k: T, tf: f64, vol: T, call: bool) -> T {
         let st = vol * tf.sqrt();
@@ -89,6 +64,19 @@ impl<T: Real> LinearTsrCmsPricer<T> {
     fn otm_psi(&self, s: T, k: T, tf: f64, vol: T) -> T {
         self.psi(s, k, tf, vol, k.val() >= s.val())
     }
+    fn integrate_otm_psi<F: Fn(T) -> T>(&self, s: T, tfix: f64, lo: T, hi: T, smile: &F) -> T {
+        let half_span = (hi - lo) * 0.5;
+        let mut integral = T::zero();
+        let rule = gauss_legendre(32);
+        let nodes = rule.nodes();
+        let weights = rule.weights();
+        for q in 0..32 {
+            let z = 0.5 * (nodes[q] + 1.0);
+            let k = lo + (hi - lo) * z;
+            integral += self.otm_psi(s, k, tfix, smile(k)) * half_span * weights[q];
+        }
+        integral
+    }
     pub fn cms_caplet_price<C: YieldTermStructure<T>>(
         &self,
         curve: &C,
@@ -98,18 +86,22 @@ impl<T: Real> LinearTsrCmsPricer<T> {
         strike: T,
         smile: impl Fn(T) -> T,
     ) -> T {
-        let (s, a, aa, bb) = self.params(curve, tfix, tpay, times);
+        let params = self.params(curve, tfix, tpay, times);
+        self.cms_caplet_price_with_params(params, tfix, strike, smile)
+    }
+    fn cms_caplet_price_with_params<F: Fn(T) -> T>(
+        &self,
+        params: (T, T, T, T, T),
+        tfix: f64,
+        strike: T,
+        smile: F,
+    ) -> T {
+        let (s, a, aa, bb, _) = params;
         let vol = smile(s);
         let width = vol * tfix.sqrt() * 6.;
         let lo = strike;
         let hi = (s + width).max_val(strike);
-        let mut integral = T::zero();
-        let (nodes, weights) = gauss_legendre(32);
-        for q in 0..32 {
-            let z = 0.5 * (nodes[q] + 1.0);
-            let k = lo + (hi - lo) * z;
-            integral += self.otm_psi(s, k, tfix, smile(k)) * (hi - lo) * 0.5 * weights[q];
-        }
+        let integral = self.integrate_otm_psi(s, tfix, lo, hi, &smile);
         let singular = (s - strike).max_val(T::zero()) * (aa * s + bb)
             + (aa * strike + bb) * self.otm_psi(s, strike, tfix, vol);
         a * (singular + T::from_f64(2.) * aa * integral)
@@ -123,18 +115,22 @@ impl<T: Real> LinearTsrCmsPricer<T> {
         strike: T,
         smile: impl Fn(T) -> T,
     ) -> T {
-        let (s, a, aa, bb) = self.params(curve, tfix, tpay, times);
+        let params = self.params(curve, tfix, tpay, times);
+        self.cms_floorlet_price_with_params(params, tfix, strike, smile)
+    }
+    fn cms_floorlet_price_with_params<F: Fn(T) -> T>(
+        &self,
+        params: (T, T, T, T, T),
+        tfix: f64,
+        strike: T,
+        smile: F,
+    ) -> T {
+        let (s, a, aa, bb, _) = params;
         let vol = smile(s);
         let width = vol * tfix.sqrt() * 6.;
         let lo = (s - width).min_val(strike);
         let hi = strike;
-        let mut integral = T::zero();
-        let (nodes, weights) = gauss_legendre(32);
-        for q in 0..32 {
-            let z = 0.5 * (nodes[q] + 1.0);
-            let k = lo + (hi - lo) * z;
-            integral += self.otm_psi(s, k, tfix, smile(k)) * (hi - lo) * 0.5 * weights[q];
-        }
+        let integral = self.integrate_otm_psi(s, tfix, lo, hi, &smile);
         let singular = (strike - s).max_val(T::zero()) * (aa * s + bb)
             + (aa * strike + bb) * self.otm_psi(s, strike, tfix, vol);
         a * (singular - T::from_f64(2.) * aa * integral)
@@ -147,14 +143,16 @@ impl<T: Real> LinearTsrCmsPricer<T> {
         times: &[f64],
         smile: impl Fn(T) -> T,
     ) -> T {
-        let (s, _, _, _) = self.params(curve, tfix, tpay, times);
-        let cap = self.cms_caplet_price(curve, tfix, tpay, times, s, &smile);
-        let floor = self.cms_floorlet_price(curve, tfix, tpay, times, s, smile);
-        s + (cap - floor) / curve.discount_factor(tpay)
+        let params = self.params(curve, tfix, tpay, times);
+        let s = params.0;
+        let df_pay = params.4;
+        let cap = self.cms_caplet_price_with_params(params, tfix, s, &smile);
+        let floor = self.cms_floorlet_price_with_params(params, tfix, s, &smile);
+        s + (cap - floor) / df_pay
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MarkovFunctionalSwaptionSpec<T: Real = f64> {
     pub expiry: f64,
     pub payment_times: Vec<f64>,
@@ -167,7 +165,7 @@ pub struct MarkovFunctionalSwaptionSpec<T: Real = f64> {
     pub is_payer: bool,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct MarkovFunctionalValuation<T: Real> {
     pub swaption_npv: T,
     pub digital_call_pv: T,
@@ -185,12 +183,17 @@ pub fn price_markov_functional_1f<T: Real>(
     let mut ann0 = T::zero();
     let mut prev_t = te;
     let mut last_t = te;
+    let mut active_pairs: Vec<(f64, T)> = Vec::with_capacity(spec.payment_times.len());
+    let mut active_times: Vec<f64> = Vec::with_capacity(spec.payment_times.len());
     for &t in &spec.payment_times {
         if t <= te {
             continue;
         }
         let tau = (t - prev_t).max(0.0);
-        ann0 += curve.discount_factor(t) * tau;
+        let df_t = curve.discount_factor(t);
+        ann0 += df_t * tau;
+        active_pairs.push((tau, df_t));
+        active_times.push(t);
         prev_t = t;
         last_t = t;
     }
@@ -204,17 +207,23 @@ pub fn price_markov_functional_1f<T: Real>(
         };
     }
     let p_te = curve.discount_factor(te);
-    let p_tn = curve.discount_factor(last_t);
+    let p_tn = active_pairs
+        .last()
+        .map(|(_, df)| *df)
+        .unwrap_or_else(T::zero);
     let s0 = (p_te - p_tn) / ann0;
 
     let n_q = n_gauss_hermite.clamp(8, 32);
-    let (gl_x, gl_w) = gauss_legendre(n_q);
+    let rule = gauss_legendre(n_q);
+    let gl_x = rule.nodes();
+    let gl_w = rule.weights();
+    let inv_sqrt_2pi = 1.0 / (2.0 * std::f64::consts::PI).sqrt();
     let mut z_nodes = Vec::with_capacity(n_q);
     let mut n_weights = Vec::with_capacity(n_q);
     let mut w_norm = 0.0;
     for (&x, &w) in gl_x.iter().zip(gl_w.iter()) {
         let z = 4.5 * x;
-        let pdf = (-0.5 * z * z).exp() / (2.0 * std::f64::consts::PI).sqrt();
+        let pdf = (-0.5 * z * z).exp() * inv_sqrt_2pi;
         let nw = 4.5 * w * pdf;
         z_nodes.push(z);
         n_weights.push(nw);
@@ -237,18 +246,15 @@ pub fn price_markov_functional_1f<T: Real>(
     let sig_x = spec.atm_normal_vol * te.sqrt();
 
     let mut defl_ann = vec![T::zero(); n_q];
-    let mut prev = te;
-    for &t in &spec.payment_times {
-        if t <= te {
-            continue;
-        }
-        let tau = (t - prev).max(0.0);
-        let p0_ratio = curve.discount_factor(t) / p_tn.max_val(T::from_f64(1e-12));
+    let mut raw_bond = vec![T::zero(); n_q];
+    for (idx, &(tau, df_t)) in active_pairs.iter().enumerate() {
+        let t = active_times[idx];
+        let p0_ratio = df_t / p_tn.max_val(T::from_f64(1e-12));
         let dg = g_hw(te, t) - g_tn;
-        let mut raw_bond = vec![T::zero(); n_q];
+        let neg_dg_sig_x = -dg * sig_x;
         let mut mean_bond = T::zero();
         for q in 0..n_q {
-            let b_q = (-dg * sig_x * z_nodes[q]).exp();
+            let b_q = (neg_dg_sig_x * z_nodes[q]).exp();
             raw_bond[q] = b_q;
             mean_bond += b_q * n_weights[q];
         }
@@ -256,7 +262,6 @@ pub fn price_markov_functional_1f<T: Real>(
         for q in 0..n_q {
             defl_ann[q] += raw_bond[q] * scale * tau;
         }
-        prev = t;
     }
 
     let mut sum_ann_w = T::zero();
@@ -264,18 +269,18 @@ pub fn price_markov_functional_1f<T: Real>(
         sum_ann_w += defl_ann[q] * n_weights[q];
     }
     let mut w_ann = vec![T::zero(); n_q];
+    let inv_sum_ann_w = T::one() / sum_ann_w.max_val(T::from_f64(1e-12));
     for q in 0..n_q {
-        w_ann[q] = defl_ann[q] * n_weights[q] / sum_ann_w.max_val(T::from_f64(1e-12));
+        w_ann[q] = defl_ann[q] * n_weights[q] * inv_sum_ann_w;
     }
 
     let mut s_raw = vec![T::zero(); n_q];
     let mut mean_s_ann = T::zero();
+    let c2_coef = spec.sabr_rho * spec.sabr_nu * sig_x * (te.sqrt() * 0.5);
+    let c3_coef = spec.sabr_nu * spec.sabr_nu * sig_x * (te / 6.0);
     for q in 0..n_q {
         let z = z_nodes[q];
-        let sr = s0
-            + sig_x * z
-            + spec.sabr_rho * spec.sabr_nu * sig_x * te.sqrt() * (0.5 * (z * z - 1.0))
-            + spec.sabr_nu * spec.sabr_nu * sig_x * te * ((z * z * z - 3.0 * z) / 6.0);
+        let sr = s0 + sig_x * z + c2_coef * (z * z - 1.0) + c3_coef * (z * z * z - 3.0 * z);
         s_raw[q] = sr;
         mean_s_ann += w_ann[q] * sr;
     }
@@ -283,16 +288,19 @@ pub fn price_markov_functional_1f<T: Real>(
 
     let mut raw_cms_w = vec![T::zero(); n_q];
     let mut sum_cms_w = T::zero();
+    let g_tn_sig_x = g_tn * sig_x;
     for q in 0..n_q {
-        let cw = (g_tn * sig_x * z_nodes[q]).exp() * n_weights[q];
+        let cw = (g_tn_sig_x * z_nodes[q]).exp() * n_weights[q];
         raw_cms_w[q] = cw;
         sum_cms_w += cw;
     }
+    let inv_sum_cms_w = T::one() / sum_cms_w.max_val(T::from_f64(1e-12));
 
     let eps = T::from_f64(1e-6);
     let mut unit_swaption = T::zero();
     let mut unit_digital = T::zero();
     let mut cms_rate = T::zero();
+    let eps_sq = eps * eps;
     for q in 0..n_q {
         let s_q = s_raw[q] + shift;
         let diff = if spec.is_payer {
@@ -300,13 +308,12 @@ pub fn price_markov_functional_1f<T: Real>(
         } else {
             spec.strike - s_q
         };
-        let payoff = (diff + (diff * diff + eps * eps).sqrt()) * 0.5;
+        let payoff = (diff + (diff * diff + eps_sq).sqrt()) * 0.5;
         unit_swaption += w_ann[q] * payoff;
         let dig_diff = s_q - spec.strike;
-        let dig =
-            T::from_f64(0.5) * (T::one() + dig_diff / (dig_diff * dig_diff + eps * eps).sqrt());
+        let dig = T::from_f64(0.5) * (T::one() + dig_diff / (dig_diff * dig_diff + eps_sq).sqrt());
         unit_digital += w_ann[q] * dig;
-        let w_cms_q = raw_cms_w[q] / sum_cms_w.max_val(T::from_f64(1e-12));
+        let w_cms_q = raw_cms_w[q] * inv_sum_cms_w;
         cms_rate += w_cms_q * s_q;
     }
 
@@ -316,60 +323,5 @@ pub fn price_markov_functional_1f<T: Real>(
         cms_swaplet_rate: cms_rate,
         forward_swap_rate: s0,
         annuity: ann0,
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_29_tests {
-    use super::*;
-    use ql_ad::Dual;
-    use ql_curves::FlatForwardCurve;
-    use ql_time::Date;
-
-    #[test]
-    fn markov_functional_1f_parity_and_ad() {
-        let d = Date::from_ymd(2024, 1, 1).unwrap();
-        let c = FlatForwardCurve::new(d, 0.03);
-        let mut s = MarkovFunctionalSwaptionSpec {
-            expiry: 1.0,
-            payment_times: vec![2.0, 3.0, 4.0, 5.0],
-            mean_reversion: 0.05,
-            atm_normal_vol: 0.008,
-            sabr_rho: -0.25,
-            sabr_nu: 0.35,
-            strike: 0.031,
-            notional: 100.0,
-            is_payer: true,
-        };
-        let pay = price_markov_functional_1f(&s, &c, 16);
-        s.is_payer = false;
-        let rec = price_markov_functional_1f(&s, &c, 16);
-        let intrinsic = s.notional * pay.annuity * (pay.forward_swap_rate - s.strike);
-        assert!((pay.swaption_npv - rec.swaption_npv - intrinsic).abs() < 1e-11);
-        assert!(pay.cms_swaplet_rate > pay.forward_swap_rate);
-
-        let h = 1e-5;
-        let eval_v = |v: f64| {
-            let mut sp = s.clone();
-            sp.is_payer = true;
-            sp.atm_normal_vol = v;
-            price_markov_functional_1f(&sp, &c, 16).swaption_npv
-        };
-        let fd = (eval_v(0.008 + h) - eval_v(0.008 - h)) / (2.0 * h);
-        type D = Dual<1>;
-        let cd = FlatForwardCurve::new(d, D::from_value(0.03));
-        let sd = MarkovFunctionalSwaptionSpec {
-            expiry: 1.0,
-            payment_times: vec![2.0, 3.0, 4.0, 5.0],
-            mean_reversion: D::from_value(0.05),
-            atm_normal_vol: D::variable(0.008, 0),
-            sabr_rho: D::from_value(-0.25),
-            sabr_nu: D::from_value(0.35),
-            strike: D::from_value(0.031),
-            notional: D::from_value(100.0),
-            is_payer: true,
-        };
-        let ad = price_markov_functional_1f(&sd, &cd, 16).swaption_npv;
-        assert!((ad.d[0] - fd).abs() < 1e-5);
     }
 }

@@ -2,13 +2,16 @@
 
 ## [0.2.0] — Institutional analytics
 
+- The 24-crate `ql-rs` workspace includes `ccb`: immutable Chinese convertible bond contracts, SSE/SZSE calendar snapshots, mandatory-time Tsiveriotis–Fernandes/CRR trees, AFV PDE, LSMC, and institutional analytics.
 - Remediated second-order IFT curvature, AD expiry jets, tail-safe normal tails, exact Heston calibration Hessians, portfolio rate DV01s, AMC envelope AD, commodity VJPs, Dupire jets, and differential-regression scaling.
 - Added analytical American option engines, hybrid Heston/Hull–White pricing, rainbow/spread/basket/cliquet APIs, CMS spread pricing, catastrophe bonds, and Black–Litterman/risk-parity allocation.
-- Expanded the statistical benchmark harness to 20 suites and the terminal SDK to 18 logical tabs; regenerated the 20-row benchmark reports.
+- The statistical harness covers 150 benchmark suites with parity assertions; the terminal SDK exposes 148 workstation tabs, including cross-domain analytical kernels.
+- Consolidated flat source modules and one integration-test binary per crate, with deterministic collections and strict API failure contracts.
+- Replaced historical project ledgers with concise workspace rules, dynamic registry checks, repository hygiene checks, and synchronized benchmark documentation.
 
 ## [0.1.0] — Release
 
-Initial release of the 23-crate `ql-rs` workspace.
+The foundation APIs below are maintained in the current 24-crate `ql-rs` workspace, including `ccb`. Counts in this document describe the current workspace rather than superseded release snapshots.
 
 ### Foundations and contracts
 
@@ -27,6 +30,7 @@ Initial release of the 23-crate `ql-rs` workspace.
 
 ### Asset classes and risk
 
+- `ccb`: Chinese convertible bond contract resolution, exchange calendars, tree/PDE/LSMC pricing, conformance fixtures, and analytics.
 - `ql-credit`: CDS, hazard curves, Vasicek LHP, ASB CDO recursion, and CDS options.
 - `ql-inflation`: seasonal zero-inflation curves and indexed swaps.
 - `ql-fx`: Garman–Kohlhagen and sticky-delta Vanna–Volga.
@@ -36,8 +40,8 @@ Initial release of the 23-crate `ql-rs` workspace.
 
 ### Delivery and verification
 
-- `ql-benches`: 18 offline benchmark suites with parity assertions and reproducible reports, including RFR SABR and XCCS IFT.
-- `ql-terminal`: unified SDK prelude and dependency-free ANSI/Braille multi-asset workstation.
+- `ql-benches`: 150 offline benchmark suites with parity assertions and reproducible reports across rates, credit, volatility, asset classes, and portfolio risk.
+- `ql-terminal`: unified SDK prelude and dependency-free ANSI/Braille multi-asset workstation with 148 tabs.
 
 ### Extended dependence and products
 

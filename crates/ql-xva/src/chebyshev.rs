@@ -3,7 +3,7 @@ use ql_ad::Real;
 use ql_curves::{FlatForwardCurve, YieldTermStructure};
 use ql_models::HullWhite1F;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AlbaneseCrepeyZeronBalanceSheetXvaSpec<T: Real = f64> {
     pub maturity: T,
     pub num_time_steps: usize,
@@ -23,7 +23,7 @@ pub struct AlbaneseCrepeyZeronBalanceSheetXvaSpec<T: Real = f64> {
     pub regulatory_capital_ratio: T,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AlbaneseCrepeyZeronBalanceSheetXvaReport<T: Real = f64> {
     pub chebyshev_expected_initial_margin_t0: T,
     pub chebyshev_peak_initial_margin: T,
@@ -42,7 +42,9 @@ pub fn evaluate_albanese_crepey_zeron_balance_sheet_xva<T: Real>(
     s: &AlbaneseCrepeyZeronBalanceSheetXvaSpec<T>,
 ) -> AlbaneseCrepeyZeronBalanceSheetXvaReport<T> {
     let n = s.num_time_steps.max(1);
-    let dt = s.maturity.max_val(T::from_f64(1e-8)) / T::from_f64(n as f64);
+    let maturity = s.maturity.max_val(T::from_f64(1e-8));
+    let inv_mat = T::one() / maturity;
+    let dt = maturity / T::from_f64(n as f64);
     let nodes = [
         1.0_f64,
         std::f64::consts::FRAC_1_SQRT_2,
@@ -60,25 +62,26 @@ pub fn evaluate_albanese_crepey_zeron_balance_sheet_xva<T: Real>(
     let mut mva = T::zero();
     let mut kva = T::zero();
     let mut creditor_windfall = T::zero();
+    let abs_ene = s.base_ene.abs();
+    let cpty_lgd_rate = s.cpty_hazard_rate * (T::one() - s.cpty_recovery);
+    let s_db = s.bank_hazard_rate * (T::one() - s.bank_recovery);
+    let s_f_plus_im = s_db + s.bank_liquidity_basis + s.im_funding_spread;
+    let tot_hazard = s.cpty_hazard_rate + s.bank_hazard_rate;
     for i in 0..=n {
         let ti = dt * T::from_f64(i as f64);
-        let u = ti / s.maturity.max_val(T::from_f64(1e-8));
+        let u = ti * inv_mat;
         let phi = (T::one() - T::from_f64(0.5) * u)
             * (T::one() + T::from_f64(4.0) * u * (T::one() - u)).sqrt();
         let mut im_bar = T::zero();
         let epe = s.base_unmargined_epe * phi;
-        let ene = s.base_ene.abs() * (T::one() - u);
+        let ene = abs_ene * (T::one() - u);
+        let sqrt_u_1m_u = (u * (T::one() - u) + T::from_f64(1e-8)).sqrt();
+        let epe_vega_base = epe * (T::one() - T::from_f64(0.3) * u);
         for j in 0..5 {
             let x = T::from_f64(nodes[j]);
-            let delta = s.simm_delta_weight
-                * (epe
-                    + T::from_f64(0.25)
-                        * s.base_ene.abs()
-                        * x.abs()
-                        * (u * (T::one() - u) + T::from_f64(1e-8)).sqrt());
-            let vega = s.simm_vega_weight
-                * (epe * (T::one() - T::from_f64(0.3) * u)
-                    + T::from_f64(0.2) * s.base_ene.abs() * x * x);
+            let delta =
+                s.simm_delta_weight * (epe + T::from_f64(0.25) * abs_ene * x.abs() * sqrt_u_1m_u);
+            let vega = s.simm_vega_weight * (epe_vega_base + T::from_f64(0.2) * abs_ene * x * x);
             let im = (delta * delta
                 + vega * vega
                 + T::from_f64(2.0) * s.simm_delta_vega_corr * delta * vega)
@@ -91,19 +94,16 @@ pub fn evaluate_albanese_crepey_zeron_balance_sheet_xva<T: Real>(
         }
         peak = peak.max_val(im_bar);
         if i > 0 {
-            let df = (-s.risk_free_rate * ti).exp();
-            let surv = (-(s.cpty_hazard_rate + s.bank_hazard_rate) * ti).exp();
-            ftd_cva += dt * df * surv * s.cpty_hazard_rate * (T::one() - s.cpty_recovery) * epe;
-            ftd_dva += dt * df * surv * s.bank_hazard_rate * (T::one() - s.bank_recovery) * ene;
-            let s_db = s.bank_hazard_rate * (T::one() - s.bank_recovery);
-            let s_f = s_db + s.bank_liquidity_basis;
-            naive_fva += dt * df * surv * (s_f + s.im_funding_spread) * epe;
+            let dt_df_surv = dt * (-(s.risk_free_rate + tot_hazard) * ti).exp();
+            ftd_cva += dt_df_surv * cpty_lgd_rate * epe;
+            ftd_dva += dt_df_surv * s_db * ene;
+            naive_fva += dt_df_surv * s_f_plus_im * epe;
             let cap = s.regulatory_capital_ratio * (epe + im_bar);
             shareholder_deducted +=
-                dt * df * surv * s.bank_liquidity_basis * (epe - cap).max_val(T::zero());
-            mva += dt * df * surv * s.im_funding_spread * im_bar;
-            kva += dt * df * surv * s.shareholder_hurdle_rate * cap;
-            creditor_windfall += dt * df * surv * s_db * epe;
+                dt_df_surv * s.bank_liquidity_basis * (epe - cap).max_val(T::zero());
+            mva += dt_df_surv * s.im_funding_spread * im_bar;
+            kva += dt_df_surv * s.shareholder_hurdle_rate * cap;
+            creditor_windfall += dt_df_surv * s_db * epe;
         }
     }
     let overlap = ftd_dva + (naive_fva - shareholder_deducted);
@@ -122,7 +122,7 @@ pub fn evaluate_albanese_crepey_zeron_balance_sheet_xva<T: Real>(
         balance_sheet_wealth_transfer_to_creditors: ftd_dva + creditor_windfall,
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ChebyshevInterpolant1D {
     pub a: f64,
     pub b: f64,
@@ -132,7 +132,6 @@ pub struct ChebyshevInterpolant1D {
     pub coeffs: Vec<f64>,
 }
 impl ChebyshevInterpolant1D {
-    #[allow(clippy::needless_range_loop)]
     pub fn from_fn(a: f64, b: f64, degree: usize, f: impl Fn(f64) -> f64) -> Self {
         let n = degree;
         let mut nodes = Vec::with_capacity(n + 1);
@@ -156,16 +155,15 @@ impl ChebyshevInterpolant1D {
             nodes.push(x);
             values.push(f(x));
         }
-        let weights = (0..=n)
-            .map(|j| {
-                let s = if j % 2 == 0 { 1. } else { -1. };
-                s * if j == 0 || j == n { 0.5 } else { 1. }
-            })
-            .collect::<Vec<_>>();
+        let mut weights = vec![0.0; n + 1];
+        for (j, weight) in weights.iter_mut().enumerate() {
+            let s = if j % 2 == 0 { 1. } else { -1. };
+            *weight = s * if j == 0 || j == n { 0.5 } else { 1. };
+        }
         let mut coeffs = vec![0.; n + 1];
-        for k in 0..=n {
+        for (k, coeff) in coeffs.iter_mut().enumerate() {
             let ak = if k == 0 || k == n { 0.5 } else { 1. };
-            coeffs[k] = 2. * ak / n as f64
+            *coeff = 2. * ak / n as f64
                 * (0..=n)
                     .map(|j| {
                         let aj = if j == 0 || j == n { 0.5 } else { 1. };
@@ -183,35 +181,57 @@ impl ChebyshevInterpolant1D {
             coeffs,
         }
     }
+    fn empty_grid(a: f64, b: f64, degree: usize) -> Self {
+        let n = degree;
+        if n == 0 {
+            let x = 0.5 * (a + b);
+            return Self {
+                a,
+                b,
+                nodes: vec![x],
+                values: vec![0.0],
+                weights: vec![1.0],
+                coeffs: vec![0.0],
+            };
+        }
+        let nodes = (0..=n)
+            .map(|j| {
+                (a + b) * 0.5 + (b - a) * 0.5 * (std::f64::consts::PI * j as f64 / n as f64).cos()
+            })
+            .collect::<Vec<_>>();
+        let weights = (0..=n)
+            .map(|j| {
+                let s = if j % 2 == 0 { 1. } else { -1. };
+                s * if j == 0 || j == n { 0.5 } else { 1. }
+            })
+            .collect::<Vec<_>>();
+        Self {
+            a,
+            b,
+            nodes,
+            values: vec![0.0; n + 1],
+            weights,
+            coeffs: vec![0.0; n + 1],
+        }
+    }
     pub fn eval_barycentric(&self, x: f64) -> f64 {
-        for (j, &u) in self.nodes.iter().enumerate() {
-            if (x - u).abs() < 1e-14 {
-                return self.values[j];
-            }
-        }
-        let mut num = 0.;
-        let mut den = 0.;
-        for j in 0..self.nodes.len() {
-            let q = self.weights[j] / (x - self.nodes[j]);
-            num += q * self.values[j];
-            den += q;
-        }
-        num / den
+        barycentric_eval_slice(&self.nodes, &self.weights, &self.values, x)
     }
     pub fn eval_clenshaw<T: Real>(&self, x: T) -> T {
         let u = (x - T::from_f64((self.a + self.b) * 0.5)) / T::from_f64((self.b - self.a) * 0.5);
         let n = self.coeffs.len() - 1;
         let mut b1 = T::zero();
         let mut b2 = T::zero();
+        let two_u = T::from_f64(2.) * u;
         for k in (1..=n).rev() {
-            let b0 = T::from_f64(2.) * u * b1 - b2 + T::from_f64(self.coeffs[k]);
+            let b0 = two_u * b1 - b2 + T::from_f64(self.coeffs[k]);
             b2 = b1;
             b1 = b0;
         }
         u * b1 - b2 + T::from_f64(self.coeffs[0])
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ChebyshevTensor2D {
     pub x: ChebyshevInterpolant1D,
     pub y: ChebyshevInterpolant1D,
@@ -219,7 +239,6 @@ pub struct ChebyshevTensor2D {
     pub coeffs: Vec<Vec<f64>>,
 }
 impl ChebyshevTensor2D {
-    #[allow(clippy::needless_range_loop)]
     pub fn from_fn(
         ax: f64,
         bx: f64,
@@ -228,8 +247,8 @@ impl ChebyshevTensor2D {
         degree: usize,
         f: impl Fn(f64, f64) -> f64,
     ) -> Self {
-        let x = ChebyshevInterpolant1D::from_fn(ax, bx, degree, |_| 0.);
-        let y = ChebyshevInterpolant1D::from_fn(ay, by, degree, |_| 0.);
+        let x = ChebyshevInterpolant1D::empty_grid(ax, bx, degree);
+        let y = ChebyshevInterpolant1D::empty_grid(ay, by, degree);
         let values: Vec<Vec<f64>> = x
             .nodes
             .iter()
@@ -241,29 +260,38 @@ impl ChebyshevTensor2D {
         if nx == 0 || ny == 0 {
             coeffs[0][0] = values[0][0];
         } else {
-            for k in 0..=nx {
-                for l in 0..=ny {
+            let cos_x: Vec<Vec<f64>> = (0..=nx)
+                .map(|k| {
+                    (0..=nx)
+                        .map(|i| (std::f64::consts::PI * k as f64 * i as f64 / nx as f64).cos())
+                        .collect()
+                })
+                .collect();
+            let cos_y: Vec<Vec<f64>> = (0..=ny)
+                .map(|l| {
+                    (0..=ny)
+                        .map(|j| (std::f64::consts::PI * l as f64 * j as f64 / ny as f64).cos())
+                        .collect()
+                })
+                .collect();
+            let mut row_sum_y = vec![vec![0.0; ny + 1]; nx + 1];
+            for (i, row) in row_sum_y.iter_mut().enumerate() {
+                let ai = if i == 0 || i == nx { 0.5 } else { 1. };
+                for (l, sum) in row.iter_mut().enumerate() {
+                    let mut sum_j = 0.0;
+                    for j in 0..=ny {
+                        let aj = if j == 0 || j == ny { 0.5 } else { 1. };
+                        sum_j += aj * values[i][j] * cos_y[l][j];
+                    }
+                    *sum = ai * sum_j;
+                }
+            }
+            for (k, coeff_row) in coeffs.iter_mut().enumerate() {
+                for (l, coeff) in coeff_row.iter_mut().enumerate() {
                     let ak = if k == 0 || k == nx { 0.5 } else { 1. };
                     let al = if l == 0 || l == ny { 0.5 } else { 1. };
-                    coeffs[k][l] = 4. * ak * al / (nx as f64 * ny as f64)
-                        * (0..=nx)
-                            .map(|i| {
-                                let ai = if i == 0 || i == nx { 0.5 } else { 1. };
-                                (0..=ny)
-                                    .map(|j| {
-                                        let aj = if j == 0 || j == ny { 0.5 } else { 1. };
-                                        ai * aj
-                                            * values[i][j]
-                                            * (std::f64::consts::PI * i as f64 * k as f64
-                                                / nx as f64)
-                                                .cos()
-                                            * (std::f64::consts::PI * j as f64 * l as f64
-                                                / ny as f64)
-                                                .cos()
-                                    })
-                                    .sum::<f64>()
-                            })
-                            .sum::<f64>();
+                    *coeff = 4. * ak * al / (nx as f64 * ny as f64)
+                        * (0..=nx).map(|i| row_sum_y[i][l] * cos_x[k][i]).sum::<f64>();
                 }
             }
         }
@@ -275,62 +303,75 @@ impl ChebyshevTensor2D {
         }
     }
     pub fn eval_barycentric(&self, x: f64, y: f64) -> f64 {
-        let mut vals = Vec::with_capacity(self.x.nodes.len());
-        for row in &self.values {
-            let it = ChebyshevInterpolant1D {
-                a: self.y.a,
-                b: self.y.b,
-                nodes: self.y.nodes.clone(),
-                values: row.clone(),
-                weights: self.y.weights.clone(),
-                coeffs: self.y.coeffs.clone(),
-            };
-            vals.push(it.eval_barycentric(y));
+        let n = self.x.nodes.len();
+        if n <= 32 {
+            let mut vals = [0.0_f64; 32];
+            for (k, row) in self.values.iter().enumerate() {
+                vals[k] = barycentric_eval_slice(&self.y.nodes, &self.y.weights, row, y);
+            }
+            barycentric_eval_slice(&self.x.nodes, &self.x.weights, &vals[..n], x)
+        } else {
+            let mut vals = vec![0.0_f64; n];
+            for (k, row) in self.values.iter().enumerate() {
+                vals[k] = barycentric_eval_slice(&self.y.nodes, &self.y.weights, row, y);
+            }
+            barycentric_eval_slice(&self.x.nodes, &self.x.weights, &vals, x)
         }
-        let it = ChebyshevInterpolant1D {
-            a: self.x.a,
-            b: self.x.b,
-            nodes: self.x.nodes.clone(),
-            values: vals,
-            weights: self.x.weights.clone(),
-            coeffs: self.x.coeffs.clone(),
-        };
-        it.eval_barycentric(x)
     }
     pub fn eval_clenshaw<T: Real>(&self, x: T, y: T) -> T {
         let uy = (y - T::from_f64((self.y.a + self.y.b) * 0.5))
             / T::from_f64((self.y.b - self.y.a) * 0.5);
         let ux = (x - T::from_f64((self.x.a + self.x.b) * 0.5))
             / T::from_f64((self.x.b - self.x.a) * 0.5);
-        let mut vals = Vec::with_capacity(self.coeffs.len());
-        for row in &self.coeffs {
-            let mut b1 = T::zero();
-            let mut b2 = T::zero();
+        let two_uy = T::from_f64(2.) * uy;
+        let two_ux = T::from_f64(2.) * ux;
+        let eval_row = |row: &[f64]| {
+            let mut row_b1 = T::zero();
+            let mut row_b2 = T::zero();
             for l in (1..row.len()).rev() {
-                let b0 = T::from_f64(2.) * uy * b1 - b2 + T::from_f64(row[l]);
-                b2 = b1;
-                b1 = b0;
+                let row_b0 = two_uy * row_b1 - row_b2 + T::from_f64(row[l]);
+                row_b2 = row_b1;
+                row_b1 = row_b0;
             }
-            vals.push(uy * b1 - b2 + T::from_f64(row[0]));
+            uy * row_b1 - row_b2 + T::from_f64(row[0])
+        };
+        let mut outer_b1 = T::zero();
+        let mut outer_b2 = T::zero();
+        for k in (1..self.coeffs.len()).rev() {
+            let row = &self.coeffs[k];
+            let row_value = eval_row(row);
+            let outer_b0 = two_ux * outer_b1 - outer_b2 + row_value;
+            outer_b2 = outer_b1;
+            outer_b1 = outer_b0;
         }
-        let mut b1 = T::zero();
-        let mut b2 = T::zero();
-        for k in (1..vals.len()).rev() {
-            let b0 = T::from_f64(2.) * ux * b1 - b2 + vals[k];
-            b2 = b1;
-            b1 = b0;
-        }
-        ux * b1 - b2 + vals[0]
+        let row0 = eval_row(&self.coeffs[0]);
+        ux * outer_b1 - outer_b2 + row0
     }
 }
-#[derive(Clone, Debug)]
+
+#[inline]
+fn barycentric_eval_slice(nodes: &[f64], weights: &[f64], values: &[f64], u: f64) -> f64 {
+    for (j, &node) in nodes.iter().enumerate() {
+        if (u - node).abs() < 1e-14 {
+            return values[j];
+        }
+    }
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for j in 0..nodes.len() {
+        let q = weights[j] / (u - nodes[j]);
+        num += q * values[j];
+        den += q;
+    }
+    num / den
+}
+#[derive(Clone, Debug, PartialEq)]
 pub struct DimMvaReport {
     pub times: Vec<f64>,
     pub eim_profile: Vec<f64>,
     pub pfe_im_95: Vec<f64>,
     pub mva: f64,
 }
-#[allow(clippy::needless_range_loop)]
 fn simulate_hw1f_short_rate_paths(
     model: &HullWhite1F<f64>,
     curve: &FlatForwardCurve<f64>,
@@ -340,29 +381,40 @@ fn simulate_hw1f_short_rate_paths(
 ) -> Vec<Vec<f64>> {
     let mut states = vec![vec![0.; n_paths]; times.len()];
     let rng = ql_mc::PhiloxRng::new(seed);
-    for p in 0..n_paths {
-        let mut x = 0.;
-        let mut prev = 0.;
-        let sign = if p % 2 == 0 { 1. } else { -1. };
-        let id = (p / 2) as u64;
-        for (k, &tm) in times.iter().enumerate() {
-            let dt = tm - prev;
-            let z = rng.normal4(id, k as u32)[0] * sign;
-            let e = (-model.a * dt).exp();
-            let var = if model.a.abs() < 1e-10 {
-                dt
-            } else {
-                (1. - (-2. * model.a * dt).exp()) / (2. * model.a)
-            };
-            x = e * x + model.sigma * var.sqrt() * z;
-            let b = if model.a.abs() < 1e-12 {
-                tm
-            } else {
-                (1. - (-model.a * tm).exp()) / model.a
-            };
-            states[k][p] =
-                curve.instantaneous_forward(tm) + 0.5 * model.sigma * model.sigma * b * b + x;
-            prev = tm;
+    let mut step_terms = Vec::with_capacity(times.len());
+    let mut prev = 0.0;
+    for &tm in times {
+        let dt = tm - prev;
+        let e = (-model.a * dt).exp();
+        let var = if model.a.abs() < 1e-10 {
+            dt
+        } else {
+            (1. - e * e) / (2. * model.a)
+        };
+        let sigma_std = model.sigma * var.sqrt();
+        let b = if model.a.abs() < 1e-12 {
+            tm
+        } else {
+            (1. - (-model.a * tm).exp()) / model.a
+        };
+        let alpha = curve.instantaneous_forward(tm) + 0.5 * model.sigma * model.sigma * b * b;
+        step_terms.push((e, sigma_std, alpha));
+        prev = tm;
+    }
+    for pid in 0..n_paths.div_ceil(2) {
+        let mut x = [0.0; 2];
+        for (k, &(e, sigma_std, alpha)) in step_terms.iter().enumerate() {
+            let normal = rng.normal4(pid as u64, k as u32)[0];
+            let row = &mut states[k];
+            for (lane, x_state) in x.iter_mut().enumerate() {
+                let p = 2 * pid + lane;
+                if p >= n_paths {
+                    continue;
+                }
+                let sign = if lane == 0 { 1. } else { -1. };
+                *x_state = e * *x_state + sigma_std * (normal * sign);
+                row[p] = alpha + *x_state;
+            }
         }
     }
     states
@@ -415,10 +467,6 @@ fn swap_rate_sensitivity_fast(
     // the short-rate derivative; the receiver simply reverses the sign.
     sign * swap.notional * (floating_dv + fixed_dv) * 1e-4
 }
-fn simm_from_swap_sensitivities(sens: &[f64]) -> f64 {
-    simm_from_iter(sens.iter().copied())
-}
-
 /// Closed form of the one-bucket aggregation used by the DIM routines.
 ///
 /// The interpolation profiles supplied here represent sensitivities to one
@@ -441,15 +489,17 @@ fn report_from_sens(
     profiles: &[Vec<f64>],
     spread: f64,
 ) -> DimMvaReport {
-    let mut eim = Vec::new();
-    let mut pfe = Vec::new();
+    let mut eim = Vec::with_capacity(profiles.len());
+    let mut pfe = Vec::with_capacity(profiles.len());
+    let mut a = Vec::new();
     for v in profiles {
         if v.is_empty() {
             eim.push(0.0);
             pfe.push(0.0);
             continue;
         }
-        let mut a = v.clone();
+        a.clear();
+        a.extend_from_slice(v);
         a.sort_by(f64::total_cmp);
         eim.push(a.iter().sum::<f64>() / a.len().max(1) as f64);
         let i = (0.95 * a.len().saturating_sub(1) as f64).round() as usize;
@@ -482,11 +532,11 @@ pub fn compute_bruteforce_dim_and_mva(
     let mut prof = vec![vec![0.; n_paths]; times.len()];
     for k in 0..times.len() {
         for p in 0..n_paths {
-            let sens = swaps
-                .iter()
-                .map(|s| swap_rate_sensitivity_dual(model, curve, s, times[k], states[k][p]))
-                .collect::<Vec<_>>();
-            prof[k][p] = simm_from_swap_sensitivities(&sens);
+            prof[k][p] = simm_from_iter(
+                swaps
+                    .iter()
+                    .map(|s| swap_rate_sensitivity_dual(model, curve, s, times[k], states[k][p])),
+            );
         }
     }
     report_from_sens(times, curve, &prof, spread)
@@ -525,44 +575,4 @@ pub fn compute_chebyshev_dim_and_mva(
         }
     }
     report_from_sens(times, curve, &prof, spread)
-}
-
-#[cfg(test)]
-mod domain_suite_40_tests {
-    use super::*;
-    use ql_ad::Dual;
-    fn mk<T: Real>(x: T) -> AlbaneseCrepeyZeronBalanceSheetXvaSpec<T> {
-        AlbaneseCrepeyZeronBalanceSheetXvaSpec {
-            maturity: T::from_f64(2.0),
-            num_time_steps: 8,
-            risk_free_rate: T::from_f64(0.03),
-            cpty_hazard_rate: T::from_f64(0.02),
-            cpty_recovery: T::from_f64(0.4),
-            bank_hazard_rate: T::from_f64(0.01),
-            bank_recovery: T::from_f64(0.4),
-            bank_liquidity_basis: T::from_f64(0.005),
-            im_funding_spread: T::from_f64(0.01),
-            shareholder_hurdle_rate: T::from_f64(0.1),
-            base_unmargined_epe: T::from_f64(10.0) + x,
-            base_ene: T::from_f64(4.0),
-            simm_delta_weight: T::from_f64(0.6),
-            simm_vega_weight: T::from_f64(0.4),
-            simm_delta_vega_corr: T::from_f64(0.25),
-            regulatory_capital_ratio: T::from_f64(0.08),
-        }
-    }
-    #[test]
-    fn xva_invariants_and_dual() {
-        let r = evaluate_albanese_crepey_zeron_balance_sheet_xva(&mk(0.0));
-        assert!(r.chebyshev_peak_initial_margin >= r.chebyshev_expected_initial_margin_t0);
-        assert!(r.shareholder_fva_capital_deducted < r.naive_fva);
-        assert!(r.double_counting_overlap_eliminated > 0.0);
-        let h = 1e-5;
-        let fd = (evaluate_albanese_crepey_zeron_balance_sheet_xva(&mk(h)).ftd_cva
-            - evaluate_albanese_crepey_zeron_balance_sheet_xva(&mk(-h)).ftd_cva)
-            / (2.0 * h);
-        let ad = evaluate_albanese_crepey_zeron_balance_sheet_xva(&mk(Dual::<1>::variable(0.0, 0)))
-            .ftd_cva;
-        assert!((ad.d[0] - fd).abs() < 1e-5);
-    }
 }

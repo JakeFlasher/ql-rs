@@ -1,7 +1,7 @@
 use implied_vol::{DefaultSpecialFn, ImpliedBlackVolatility};
 use ql_ad::{Dual2, Real, ift_lift_1d};
 use thiserror::Error;
-#[derive(Debug, Error, Clone)]
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub enum VolError {
     #[error("invalid option inputs")]
     InvalidInput,
@@ -10,12 +10,19 @@ pub enum VolError {
 }
 #[inline]
 pub fn black76_undiscounted<T: Real>(forward: T, strike: T, vol: T, expiry: T, is_call: bool) -> T {
+    if forward.val().is_nan()
+        || strike.val().is_nan()
+        || vol.val().is_nan()
+        || expiry.val().is_nan()
+    {
+        return T::from_f64(f64::NAN);
+    }
     let intrinsic = if is_call {
         (forward - strike).max_val(T::zero())
     } else {
         (strike - forward).max_val(T::zero())
     };
-    if expiry.val() <= 0.0 || vol.val() <= 0.0 {
+    if expiry.val() <= 0.0 || vol.val() <= 0.0 || forward.val() <= 0.0 || strike.val() <= 0.0 {
         return intrinsic;
     }
     let s = expiry.sqrt();
@@ -51,6 +58,49 @@ pub fn black_scholes_price<T: Real>(
     let f = spot * ((rate - dividend) * expiry).exp();
     let d = (-(rate) * expiry).exp();
     black76_price(f, strike, vol, expiry, d, is_call)
+}
+
+/// Black--Scholes spot delta with a continuous carry/dividend yield.
+///
+/// The boolean selects a call (`true`) or put (`false`).  Degenerate inputs
+/// use the same intrinsic-value convention as [`black_scholes_price`], while
+/// retaining the AD type of the inputs.
+pub fn black_scholes_delta<T: Real>(
+    spot: T,
+    strike: T,
+    vol: T,
+    expiry: T,
+    rate: T,
+    dividend: T,
+    is_call: bool,
+) -> T {
+    if expiry.val() <= 0.0 || vol.val() <= 0.0 || spot.val() <= 0.0 || strike.val() <= 0.0 {
+        let intrinsic_sign = if is_call {
+            if spot.val() > strike.val() {
+                1.0
+            } else if spot.val() < strike.val() {
+                0.0
+            } else {
+                0.5
+            }
+        } else if spot.val() < strike.val() {
+            -1.0
+        } else if spot.val() > strike.val() {
+            0.0
+        } else {
+            -0.5
+        };
+        return T::from_f64(intrinsic_sign);
+    }
+    let sqrt_t = expiry.sqrt();
+    let d1 = ((spot / strike).ln() + (rate - dividend + T::from_f64(0.5) * vol * vol) * expiry)
+        / (vol * sqrt_t);
+    let discount = (-dividend * expiry).exp();
+    if is_call {
+        discount * d1.norm_cdf()
+    } else {
+        discount * (d1.norm_cdf() - T::one())
+    }
 }
 pub fn implied_black_vol<T: Real>(
     forward: T,
@@ -97,19 +147,26 @@ pub fn black76_greeks<T: Real>(
     discount: T,
     is_call: bool,
 ) -> (T, T, T, T, T, T, T, T) {
-    let p = black76_price(forward, strike, vol, expiry, discount, is_call);
-    if expiry.val() <= 0.0 || vol.val() <= 0.0 {
-        let sign = if is_call { 1.0 } else { -1.0 };
-        let indicator = if forward.val() > strike.val() {
-            1.0
+    if expiry.val() <= 0.0 || vol.val() <= 0.0 || forward.val() <= 0.0 || strike.val() <= 0.0 {
+        let p = black76_price(forward, strike, vol, expiry, discount, is_call);
+        let delta_undisc = if is_call {
+            if forward.val() > strike.val() {
+                1.0
+            } else if forward.val() < strike.val() {
+                0.0
+            } else {
+                0.5
+            }
         } else if forward.val() < strike.val() {
+            -1.0
+        } else if forward.val() > strike.val() {
             0.0
         } else {
-            0.5
+            -0.5
         };
         return (
             p,
-            discount * T::from_f64(sign * indicator),
+            discount * T::from_f64(delta_undisc),
             T::zero(),
             T::zero(),
             T::zero(),
@@ -119,16 +176,25 @@ pub fn black76_greeks<T: Real>(
         );
     }
     let s = expiry.sqrt();
-    let d1 = ((forward / strike).ln() + T::from_f64(0.5) * vol * vol * expiry) / (vol * s);
-    let d2 = d1 - vol * s;
+    let vs = vol * s;
+    let d1 = ((forward / strike).ln() + T::from_f64(0.5) * vol * vol * expiry) / vs;
+    let d2 = d1 - vs;
     let pdf = d1.norm_pdf();
-    let c = T::from_f64(if is_call { 1.0 } else { -1.0 });
-    let delta = discount * c * d1.norm_cdf();
+    let (undiscounted, delta) = if is_call {
+        let n1 = d1.norm_cdf();
+        let n2 = d2.norm_cdf();
+        (forward * n1 - strike * n2, discount * n1)
+    } else {
+        let n1 = (-d1).norm_cdf();
+        let n2 = (-d2).norm_cdf();
+        (strike * n2 - forward * n1, -discount * n1)
+    };
+    let p = discount * undiscounted;
     let gamma = discount * pdf / (forward * vol * s);
     let vega = discount * forward * pdf * s;
     let theta = -(discount * forward * pdf * vol) / (T::from_f64(2.0) * s);
     let rho = -expiry * p;
-    let vanna = discount * pdf * s * (T::one() - d1 / (vol * s));
+    let vanna = discount * pdf * s * (T::one() - d1 / vs);
     let volga = vega * d1 * d2 / vol;
     (p, delta, gamma, vega, theta, rho, vanna, volga)
 }

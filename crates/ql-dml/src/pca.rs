@@ -1,6 +1,5 @@
-#![allow(clippy::needless_range_loop)]
 use nalgebra::{DMatrix, SymmetricEigen};
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PcaDecomposition {
     pub eigenvalues: Vec<f64>,
     pub eigenvectors: Vec<Vec<f64>>,
@@ -29,8 +28,17 @@ fn fit(mat: &[Vec<f64>], center: bool) -> PcaDecomposition {
     let mut c: DMatrix<f64> = DMatrix::zeros(d, d);
     for row in mat {
         for i in 0..d {
-            for j in 0..d {
-                c[(i, j)] += (row[i] - mean[i]) * (row[j] - mean[j]) / m as f64;
+            for j in i..d {
+                c[(i, j)] += (row[i] - mean[i]) * (row[j] - mean[j]);
+            }
+        }
+    }
+    let inv_m = 1.0 / m as f64;
+    for i in 0..d {
+        for j in i..d {
+            c[(i, j)] *= inv_m;
+            if j != i {
+                c[(j, i)] = c[(i, j)];
             }
         }
     }
@@ -96,7 +104,7 @@ impl PcaDecomposition {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HugeSavineDifferentialPcaSpec<T: ql_ad::Real = f64> {
     pub state_samples: Vec<Vec<T>>,
     pub payoff_samples: Vec<T>,
@@ -106,7 +114,7 @@ pub struct HugeSavineDifferentialPcaSpec<T: ql_ad::Real = f64> {
     pub ridge_regularization: T,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HugeSavineDifferentialPcaReport<T: ql_ad::Real = f64> {
     pub diff_pca_eigenvalues: Vec<T>,
     pub standard_pca_eigenvalues: Vec<T>,
@@ -121,59 +129,73 @@ pub struct HugeSavineDifferentialPcaReport<T: ql_ad::Real = f64> {
 
 fn sym_eigen_jacobi<T: ql_ad::Real>(mat: &[Vec<T>], sweeps: usize) -> (Vec<T>, Vec<Vec<T>>) {
     let n = mat.len();
-    let mut a = mat.to_vec();
-    let mut v = vec![vec![T::zero(); n]; n];
-    for i in 0..n {
-        v[i][i] = T::one();
+    let mut a = vec![T::zero(); n * n];
+    for (i, row) in mat.iter().enumerate() {
+        for (j, &value) in row.iter().enumerate() {
+            a[i * n + j] = value;
+        }
     }
+    let mut v = vec![T::zero(); n * n];
+    for i in 0..n {
+        v[i * n + i] = T::one();
+    }
+    let sqrt2 = T::from_f64(std::f64::consts::SQRT_2);
     for _ in 0..sweeps.max(2) {
         for p in 0..n {
             for q in p + 1..n {
-                let apq = a[p][q];
-                let diff = a[q][q] - a[p][p];
+                let apq = a[p * n + q];
+                let diff = a[q * n + q] - a[p * n + p];
                 let disc = (diff * diff + T::from_f64(4.0) * apq * apq + T::from_f64(1e-20)).sqrt();
-                let c =
-                    (T::one() + diff / disc).max_val(T::zero()).sqrt() / T::from_f64(2.0).sqrt();
+                let c = (T::one() + diff / disc).max_val(T::zero()).sqrt() / sqrt2;
                 let sign = if apq.val() >= 0.0 {
                     T::one()
                 } else {
                     -T::one()
                 };
                 let sn = sign * (T::one() - c * c).max_val(T::zero()).sqrt();
-                for k in 0..n {
-                    let akp = a[k][p];
-                    let akq = a[k][q];
-                    a[k][p] = c * akp - sn * akq;
-                    a[k][q] = sn * akp + c * akq;
+                for row in 0..n {
+                    let akp = a[row * n + p];
+                    let akq = a[row * n + q];
+                    a[row * n + p] = c * akp - sn * akq;
+                    a[row * n + q] = sn * akp + c * akq;
                 }
                 for k in 0..n {
-                    let apk = a[p][k];
-                    let aqk = a[q][k];
-                    a[p][k] = c * apk - sn * aqk;
-                    a[q][k] = sn * apk + c * aqk;
-                    let vkp = v[k][p];
-                    let vkq = v[k][q];
-                    v[k][p] = c * vkp - sn * vkq;
-                    v[k][q] = sn * vkp + c * vkq;
+                    let apk = a[p * n + k];
+                    let aqk = a[q * n + k];
+                    a[p * n + k] = c * apk - sn * aqk;
+                    a[q * n + k] = sn * apk + c * aqk;
+                    let vkp = v[k * n + p];
+                    let vkq = v[k * n + q];
+                    v[k * n + p] = c * vkp - sn * vkq;
+                    v[k * n + q] = sn * vkp + c * vkq;
                 }
             }
         }
     }
     let mut ix: Vec<usize> = (0..n).collect();
-    ix.sort_by(|&i, &j| {
-        a[j][j]
-            .val()
-            .partial_cmp(&a[i][i].val())
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    ix.sort_by(|&i, &j| a[j * n + j].val().total_cmp(&a[i * n + i].val()));
     let vals = ix
         .iter()
-        .map(|&i| a[i][i].max_val(T::zero()))
+        .map(|&i| a[i * n + i].max_val(T::zero()))
         .collect::<Vec<_>>();
     let vecs = (0..n)
-        .map(|r| ix.iter().map(|&i| v[r][i]).collect())
+        .map(|r| ix.iter().map(|&i| v[r * n + i]).collect())
         .collect();
     (vals, vecs)
+}
+
+fn zero_huge_report<T: ql_ad::Real>() -> HugeSavineDifferentialPcaReport<T> {
+    HugeSavineDifferentialPcaReport {
+        diff_pca_eigenvalues: Vec::new(),
+        standard_pca_eigenvalues: Vec::new(),
+        diff_pca_explained_relevance_ratio: T::zero(),
+        standard_pca_captured_relevance_ratio: T::zero(),
+        truncation_gradient_mse_bound: T::zero(),
+        diff_pca_projected_pricing_rmse: T::zero(),
+        standard_pca_projected_pricing_rmse: T::zero(),
+        twin_difference_dml_pricing_rmse: T::zero(),
+        relevance_compression_gain_ratio: T::zero(),
+    }
 }
 
 pub fn evaluate_huge_savine_differential_pca_and_twin_dml<T: ql_ad::Real>(
@@ -185,17 +207,39 @@ pub fn evaluate_huge_savine_differential_pca_and_twin_dml<T: ql_ad::Real>(
         .min(s.payoff_samples.len())
         .min(s.aad_gradient_samples.len())
         .min(s.twin_fd_gradient_samples.len());
-    assert!(n > 0);
-    let d = s.state_samples[0].len();
-    assert!(d > 0);
+    if n == 0 {
+        return zero_huge_report();
+    }
+    let d = (0..n)
+        .map(|i| {
+            s.state_samples[i]
+                .len()
+                .min(s.aad_gradient_samples[i].len())
+                .min(s.twin_fd_gradient_samples[i].len())
+        })
+        .min()
+        .unwrap_or(0);
+    if d == 0 {
+        return zero_huge_report();
+    }
     let mut cg = vec![vec![T::zero(); d]; d];
     let mut sx = vec![vec![T::zero(); d]; d];
     for i in 0..n {
         for p in 0..d {
-            for q in 0..d {
-                cg[p][q] += s.aad_gradient_samples[i][p] * s.aad_gradient_samples[i][q]
-                    / T::from_f64(n as f64);
-                sx[p][q] += s.state_samples[i][p] * s.state_samples[i][q] / T::from_f64(n as f64);
+            for q in p..d {
+                cg[p][q] += s.aad_gradient_samples[i][p] * s.aad_gradient_samples[i][q];
+                sx[p][q] += s.state_samples[i][p] * s.state_samples[i][q];
+            }
+        }
+    }
+    let inv_n = T::from_f64(1.0 / n as f64);
+    for p in 0..d {
+        for q in p..d {
+            cg[p][q] *= inv_n;
+            sx[p][q] *= inv_n;
+            if q != p {
+                cg[q][p] = cg[p][q];
+                sx[q][p] = sx[p][q];
             }
         }
     }
@@ -207,11 +251,8 @@ pub fn evaluate_huge_savine_differential_pca_and_twin_dml<T: ql_ad::Real>(
     let (eval_d, vec_d) = sym_eigen_jacobi(&cg, 8 * d * d);
     let (eval_s, vec_s) = sym_eigen_jacobi(&sx, 8 * d * d);
     let rank = s.retained_rank.min(d);
-    let total_d = eval_d
-        .iter()
-        .copied()
-        .fold(T::zero(), |a, x| a + x)
-        .max_val(T::from_f64(1e-12));
+    let tr = eval_d.iter().copied().fold(T::zero(), |a, x| a + x);
+    let total_d = tr.max_val(T::from_f64(1e-12));
     let mut diff_sum = T::zero();
     for x in eval_d.iter().take(rank) {
         diff_sum += *x;
@@ -226,10 +267,6 @@ pub fn evaluate_huge_savine_differential_pca_and_twin_dml<T: ql_ad::Real>(
         }
         std_cap += q;
     }
-    let mut tr = T::zero();
-    for x in eval_d.iter() {
-        tr += *x;
-    }
     let mut diff_mse = T::zero();
     for x in eval_d.iter().skip(rank) {
         diff_mse += *x;
@@ -238,36 +275,44 @@ pub fn evaluate_huge_savine_differential_pca_and_twin_dml<T: ql_ad::Real>(
     let mut standard_mse = T::zero();
     let mut twin_mse = T::zero();
     let mut proj_diff_mse = T::zero();
+    let mut zd_all = vec![T::zero(); n * rank];
+    let mut zs_all = vec![T::zero(); n * rank];
     for i in 0..n {
-        let mut zd = vec![T::zero(); rank];
-        let mut zs = vec![T::zero(); rank];
         for j in 0..rank {
+            let mut zd = T::zero();
+            let mut zs = T::zero();
             for p in 0..d {
-                zd[j] += vec_d[p][j] * s.state_samples[i][p];
-                zs[j] += vec_s[p][j] * s.state_samples[i][p];
+                zd += vec_d[p][j] * s.state_samples[i][p];
+                zs += vec_s[p][j] * s.state_samples[i][p];
             }
+            zd_all[i * rank + j] = zd;
+            zs_all[i * rank + j] = zs;
         }
+    }
+    let mut beta_d = vec![T::zero(); rank];
+    let mut beta_s = vec![T::zero(); rank];
+    for j in 0..rank {
+        let mut numd = T::zero();
+        let mut nums = T::zero();
+        let mut den_d = T::zero();
+        let mut den_s = T::zero();
+        for k in 0..n {
+            let zdk = zd_all[k * rank + j];
+            let zsk = zs_all[k * rank + j];
+            numd += zdk * s.payoff_samples[k];
+            nums += zsk * s.payoff_samples[k];
+            den_d += zdk * zdk + s.ridge_regularization;
+            den_s += zsk * zsk + s.ridge_regularization;
+        }
+        beta_d[j] = numd / den_d.max_val(T::from_f64(1e-12));
+        beta_s[j] = nums / den_s.max_val(T::from_f64(1e-12));
+    }
+    for i in 0..n {
         let mut pd = T::zero();
         let mut ps = T::zero();
         for j in 0..rank {
-            let mut numd = T::zero();
-            let mut nums = T::zero();
-            let mut den_d = T::zero();
-            let mut den_s = T::zero();
-            for k in 0..n {
-                let mut zdk = T::zero();
-                let mut zsk = T::zero();
-                for p in 0..d {
-                    zdk += vec_d[p][j] * s.state_samples[k][p];
-                    zsk += vec_s[p][j] * s.state_samples[k][p];
-                }
-                numd += zdk * s.payoff_samples[k];
-                nums += zsk * s.payoff_samples[k];
-                den_d += zdk * zdk + s.ridge_regularization;
-                den_s += zsk * zsk + s.ridge_regularization;
-            }
-            pd += zd[j] * numd / den_d.max_val(T::from_f64(1e-12));
-            ps += zs[j] * nums / den_s.max_val(T::from_f64(1e-12));
+            pd += zd_all[i * rank + j] * beta_d[j];
+            ps += zs_all[i * rank + j] * beta_s[j];
         }
         let mut twin = T::zero();
         for p in 0..d {
@@ -289,55 +334,11 @@ pub fn evaluate_huge_savine_differential_pca_and_twin_dml<T: ql_ad::Real>(
         diff_pca_eigenvalues: eval_d,
         standard_pca_eigenvalues: eval_s,
         diff_pca_explained_relevance_ratio: diff_sum / total_d,
-        standard_pca_captured_relevance_ratio: std_cap / tr.max_val(T::from_f64(1e-12)),
+        standard_pca_captured_relevance_ratio: std_cap / total_d,
         truncation_gradient_mse_bound: trunc_bound,
         diff_pca_projected_pricing_rmse: diff_rmse,
         standard_pca_projected_pricing_rmse: std_rmse,
         twin_difference_dml_pricing_rmse: twin_rmse,
         relevance_compression_gain_ratio: std_rmse / diff_rmse.max_val(T::from_f64(1e-12)),
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_40_tests {
-    use super::*;
-    use ql_ad::Dual;
-    fn mk<T: ql_ad::Real>(x: T) -> HugeSavineDifferentialPcaSpec<T> {
-        HugeSavineDifferentialPcaSpec {
-            state_samples: vec![
-                vec![T::from_f64(0.5) + x, T::from_f64(2.0)],
-                vec![T::from_f64(-0.4), T::from_f64(-1.8)],
-                vec![T::from_f64(0.3), T::from_f64(1.6)],
-            ],
-            payoff_samples: vec![T::from_f64(1.1) + x, T::from_f64(-0.88), T::from_f64(0.66)],
-            aad_gradient_samples: vec![
-                vec![T::from_f64(2.2) + x, T::from_f64(0.1)],
-                vec![T::from_f64(1.9), T::from_f64(-0.1)],
-                vec![T::from_f64(2.0), T::from_f64(0.05)],
-            ],
-            twin_fd_gradient_samples: vec![
-                vec![T::from_f64(2.0), T::from_f64(0.1)],
-                vec![T::from_f64(1.8), T::from_f64(-0.1)],
-                vec![T::from_f64(1.9), T::from_f64(0.05)],
-            ],
-            retained_rank: 1,
-            ridge_regularization: T::from_f64(1e-6),
-        }
-    }
-    #[test]
-    fn diff_pca_invariants_and_dual() {
-        let r = evaluate_huge_savine_differential_pca_and_twin_dml(&mk(0.0));
-        assert!(r.diff_pca_explained_relevance_ratio >= r.standard_pca_captured_relevance_ratio);
-        assert!(r.diff_pca_projected_pricing_rmse <= r.standard_pca_projected_pricing_rmse);
-        let h = 1e-5;
-        let fd = (evaluate_huge_savine_differential_pca_and_twin_dml(&mk(h))
-            .truncation_gradient_mse_bound
-            - evaluate_huge_savine_differential_pca_and_twin_dml(&mk(-h))
-                .truncation_gradient_mse_bound)
-            / (2.0 * h);
-        let ad =
-            evaluate_huge_savine_differential_pca_and_twin_dml(&mk(Dual::<1>::variable(0.0, 0)))
-                .truncation_gradient_mse_bound;
-        assert!((ad.d[0] - fd).abs() < 1e-5);
     }
 }

@@ -1,5 +1,6 @@
 use ql_ad::Real;
 use ql_mc::PhiloxRng;
+use std::sync::LazyLock;
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -7,12 +8,12 @@ pub enum CatBondError {
     #[error("invalid catastrophe-bond input: {0}")]
     InvalidInput(String),
 }
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub enum NotionalRisk<T: Real> {
     Digital { threshold: T },
     Proportional { attachment: T, exhaustion: T },
 }
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub enum CatPerilSpec<T: Real> {
     PoissonExponential {
         lambda: T,
@@ -24,7 +25,7 @@ pub enum CatPerilSpec<T: Real> {
         shape_alpha: T,
     },
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CatBondSpec<T: Real = f64> {
     pub face_amount: T,
     pub coupon_rate: T,
@@ -34,33 +35,34 @@ pub struct CatBondSpec<T: Real = f64> {
     pub risk: NotionalRisk<T>,
     pub peril: CatPerilSpec<T>,
 }
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CatBondValuation<T: Real> {
     pub price: T,
     pub attachment_prob: T,
     pub exhaustion_prob: T,
     pub expected_loss: T,
 }
-fn fact(n: usize) -> f64 {
-    (1..=n).map(|x| x as f64).product::<f64>().max(1.0)
-}
-fn poisson_weight<T: Real>(lambda: T, t: f64, n: usize) -> T {
-    let lt = lambda * T::from_f64(t);
-    (-lt).exp() * lt.powf(n as f64) / fact(n)
-}
-fn erlang_cdf<T: Real>(x: T, mu: T, n: usize) -> T {
-    if n == 0 {
-        return T::one();
+// The logarithms are only used for arguments above 500, where the direct
+// Poisson recurrence would otherwise underflow before the relevant tail terms
+// are reached.  Keeping the table in a `LazyLock` avoids rebuilding it for
+// every payment date while retaining a compact, immutable `[f64; 258]`.
+static LOG_FACTORIAL: LazyLock<[f64; 258]> = LazyLock::new(|| {
+    let mut table = [0.0; 258];
+    let mut n = 1;
+    while n < table.len() {
+        table[n] = table[n - 1] + (n as f64).ln();
+        n += 1;
     }
-    let y = (mu * x).max_val(T::zero());
-    T::one()
-        - (-y).exp()
-            * (0..n)
-                .map(|k| y.powf(k as f64) / fact(k))
-                .fold(T::zero(), |a, b| a + b)
-}
-fn erlang_tail<T: Real>(x: T, mu: T, n: usize) -> T {
-    T::one() - erlang_cdf(x, mu, n)
+    table
+});
+
+#[inline]
+fn poisson_term<T: Real>(x: T, log_x: Option<T>, n: usize) -> T {
+    match log_x {
+        Some(log_x) => (log_x * T::from_f64(n as f64) - x - T::from_f64(LOG_FACTORIAL[n])).exp(),
+        None if n == 0 => (-x).exp(),
+        None => unreachable!("direct Poisson terms are advanced by recurrence"),
+    }
 }
 impl<T: Real> CatBondSpec<T> {
     fn survival_exponential(&self, t: f64, lambda: T, mean_severity: T) -> (T, T, T) {
@@ -72,30 +74,74 @@ impl<T: Real> CatBondSpec<T> {
                 exhaustion,
             } => (attachment, exhaustion),
         };
+        let is_digital = matches!(self.risk, NotionalRisk::Digital { .. });
+        let lt = lambda * T::from_f64(t);
+        let y_at = (mu * at).max_val(T::zero());
+        let y_ex = (mu * ex).max_val(T::zero());
+        let lt_log = (lt.val() > 500.0).then(|| lt.ln());
+        let at_log = (y_at.val() > 500.0).then(|| y_at.ln());
+        let ex_log = (!is_digital && y_ex.val() > 500.0).then(|| y_ex.ln());
+
+        // `tail_*` is Erlang tail for the current n.  The term registers are
+        // Poisson probabilities for n and are advanced once at the end of the
+        // iteration, so every quantity is evaluated in one O(256) pass.
+        let mut term_p = poisson_term(lt, lt_log, 0);
+        let mut term_at = poisson_term(y_at, at_log, 0);
+        let mut term_ex = if is_digital {
+            T::zero()
+        } else {
+            poisson_term(y_ex, ex_log, 0)
+        };
+        let mut tail_at = T::zero();
+        let mut tail_ex = T::zero();
         let mut surv = T::zero();
         let mut ap = T::zero();
         let mut ep = T::zero();
         for n in 0..=256 {
-            let w = poisson_weight(lambda, t, n);
-            let pa = erlang_tail(at, mu, n);
-            let pe = erlang_tail(ex, mu, n);
+            if at_log.is_some() {
+                term_at = poisson_term(y_at, at_log, n);
+            }
+            if !is_digital && ex_log.is_some() {
+                term_ex = poisson_term(y_ex, ex_log, n);
+            }
+            let w = if lt_log.is_some() {
+                poisson_term(lt, lt_log, n)
+            } else {
+                term_p
+            };
+            let pa = tail_at;
+            let pe = if is_digital { pa } else { tail_ex };
+            let term_ex_current = if is_digital { term_at } else { term_ex };
             ap += w * pa;
             ep += w * pe;
             let rem = match self.risk {
-                NotionalRisk::Digital { threshold } => erlang_cdf(threshold, mu, n),
+                NotionalRisk::Digital { .. } => T::one() - pa,
                 NotionalRisk::Proportional { .. } => {
                     if n == 0 {
                         T::one()
                     } else {
-                        let ea =
-                            (T::from_f64(n as f64) / mu) * erlang_tail(at, mu, n + 1) - at * pa;
-                        let ee =
-                            (T::from_f64(n as f64) / mu) * erlang_tail(ex, mu, n + 1) - ex * pe;
+                        let ea = (T::from_f64(n as f64) / mu) * (pa + term_at) - at * pa;
+                        let ee = (T::from_f64(n as f64) / mu) * (pe + term_ex_current) - ex * pe;
                         T::one() - (ea - ee) / (ex - at).max_val(T::from_f64(1e-12))
                     }
                 }
             };
             surv += w * rem;
+            if n != 256 {
+                tail_at += term_at;
+                if !is_digital {
+                    tail_ex += term_ex;
+                }
+                if lt_log.is_none() {
+                    term_p *= lt / T::from_f64((n + 1) as f64);
+                }
+                if at_log.is_none() {
+                    term_at *= y_at / T::from_f64((n + 1) as f64);
+                }
+                if !is_digital && ex_log.is_none() {
+                    term_ex *= y_ex / T::from_f64((n + 1) as f64);
+                }
+            }
         }
         (surv, ap, ep)
     }
@@ -176,6 +222,29 @@ impl<T: Real> CatBondSpec<T> {
     pub fn price_mc(&self, n_paths: usize, seed: u64) -> CatBondValuation<T> {
         let np = n_paths.max(1);
         let rng = PhiloxRng::new(seed);
+        let (lambda, sev_kind, mean_severity, scale_xm, shape_alpha) = match self.peril {
+            CatPerilSpec::PoissonExponential {
+                lambda,
+                mean_severity,
+            } => (lambda, 0u8, mean_severity, T::zero(), T::one()),
+            CatPerilSpec::PoissonPareto {
+                lambda,
+                scale_xm,
+                shape_alpha,
+            } => (lambda, 1u8, T::zero(), scale_xm, shape_alpha),
+        };
+        let dfs: Vec<T> = self
+            .payment_times
+            .iter()
+            .map(|&t| (-self.discount_rate * T::from_f64(t)).exp())
+            .collect();
+        let inv_minus_alpha = -T::one() / shape_alpha.max_val(T::from_f64(1e-12));
+        let accrs: Vec<T> = self
+            .payment_times
+            .iter()
+            .enumerate()
+            .map(|(i, _)| T::from_f64(*self.accrual_fractions.get(i).unwrap_or(&1.0)))
+            .collect();
         let mut p = T::zero();
         let mut l = T::zero();
         let mut a_prob = T::zero();
@@ -192,10 +261,6 @@ impl<T: Real> CatBondSpec<T> {
                 };
                 let mut te = T::from_f64(prev_t);
                 loop {
-                    let (lambda, sev_kind) = match self.peril {
-                        CatPerilSpec::PoissonExponential { lambda, .. } => (lambda, 0),
-                        CatPerilSpec::PoissonPareto { lambda, .. } => (lambda, 1),
-                    };
                     if lambda.val() <= 0.0 {
                         break;
                     }
@@ -208,25 +273,9 @@ impl<T: Real> CatBondSpec<T> {
                     let u2 = rng.uniform4(path as u64, step)[1].clamp(1e-15, 1. - 1e-15);
                     step += 1;
                     sev += if sev_kind == 0 {
-                        match self.peril {
-                            CatPerilSpec::PoissonExponential { mean_severity, .. } => {
-                                mean_severity * T::from_f64(-u2.ln())
-                            }
-                            _ => T::zero(),
-                        }
+                        mean_severity * T::from_f64(-u2.ln())
                     } else {
-                        match self.peril {
-                            CatPerilSpec::PoissonPareto {
-                                scale_xm,
-                                shape_alpha,
-                                ..
-                            } => {
-                                scale_xm
-                                    * T::from_f64(u2)
-                                        .pow(-T::one() / shape_alpha.max_val(T::from_f64(1e-12)))
-                            }
-                            _ => T::zero(),
-                        }
+                        scale_xm * T::from_f64(u2).pow(inv_minus_alpha)
                     };
                 }
                 let (surv, at, ex) = match self.risk {
@@ -251,8 +300,8 @@ impl<T: Real> CatBondSpec<T> {
                         )
                     }
                 };
-                let df = (-self.discount_rate * T::from_f64(t)).exp();
-                let accr = T::from_f64(*self.accrual_fractions.get(i).unwrap_or(&1.));
+                let df = dfs[i];
+                let accr = accrs[i];
                 let red = if i + 1 == self.payment_times.len() {
                     surv
                 } else {
@@ -283,11 +332,11 @@ pub fn price_mc<T: Real>(s: &CatBondSpec<T>, n: usize, seed: u64) -> CatBondValu
     s.price_mc(n, seed)
 }
 pub fn cat_bond_z_spread<T: Real>(s: &CatBondSpec<T>, market: T) -> Result<T, String> {
+    let mut trial = s.clone();
     ql_math::brent_solve_ad(
         |z| {
-            let mut sx = s.clone();
-            sx.discount_rate = s.discount_rate + z;
-            sx.price_analytical().price - market
+            trial.discount_rate = s.discount_rate + z;
+            trial.price_analytical().price - market
         },
         -1.0,
         1.0,

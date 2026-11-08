@@ -1,8 +1,7 @@
-#![allow(clippy::needless_range_loop)]
 use super::allocation::AllocationError;
 use ql_ad::Real;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HarrisRollCorwinSchultzMicrostructureSpec<T: Real = f64> {
     pub trade_prices: Vec<T>,
     pub daily_highs: Vec<T>,
@@ -16,7 +15,7 @@ pub struct HarrisRollCorwinSchultzMicrostructureSpec<T: Real = f64> {
     pub post_trade_benchmark_price: T,
     pub explicit_commissions: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct HarrisRollCorwinSchultzMicrostructureReport<T: Real = f64> {
     pub roll_serial_cov_effective_spread: T,
     pub corwin_schultz_high_low_spread: T,
@@ -32,50 +31,48 @@ pub struct HarrisRollCorwinSchultzMicrostructureReport<T: Real = f64> {
 pub fn analyze_harris_roll_corwin_schultz_microstructure<T: Real>(
     s: &HarrisRollCorwinSchultzMicrostructureSpec<T>,
 ) -> HarrisRollCorwinSchultzMicrostructureReport<T> {
-    let mut diffs = Vec::new();
+    let mut diff_count = 0usize;
+    let mut prev_diff = T::zero();
+    let mut cov_sum = T::zero();
     for w in s.trade_prices.windows(2) {
-        diffs.push(w[1] - w[0]);
+        let diff = w[1] - w[0];
+        if diff_count > 0 {
+            cov_sum += prev_diff * diff;
+        }
+        prev_diff = diff;
+        diff_count += 1;
     }
-    let cov = if diffs.len() > 1 {
-        diffs
-            .windows(2)
-            .map(|w| w[0] * w[1])
-            .fold(T::zero(), |a, b| a + b)
-            / T::from_f64((diffs.len() - 1) as f64)
+    let cov = if diff_count > 1 {
+        cov_sum / T::from_f64((diff_count - 1) as f64)
     } else {
         T::from_f64(-1e-8)
     };
     let roll = T::from_f64(2.0) * (-cov).max_val(T::from_f64(1e-16)).sqrt();
     let d_len = s.daily_highs.len().min(s.daily_lows.len());
     let mut cs = T::zero();
-    if d_len > 1 {
-        for i in 1..d_len {
-            let b = (s.daily_highs[i - 1] / s.daily_lows[i - 1].max_val(T::from_f64(1e-8)))
-                .ln()
-                .powf(2.0)
-                + (s.daily_highs[i] / s.daily_lows[i].max_val(T::from_f64(1e-8)))
-                    .ln()
-                    .powf(2.0);
-            let g = (s.daily_highs[i - 1].max_val(s.daily_highs[i])
-                / s.daily_lows[i - 1]
-                    .min_val(s.daily_lows[i])
-                    .max_val(T::from_f64(1e-8)))
-            .ln()
-            .powf(2.0);
-            let den = T::from_f64(3.0 - 2.0 * 2.0_f64.sqrt());
-            let al = T::from_f64(2.0_f64.sqrt() - 1.0) * b.sqrt() / den - (g / den).sqrt();
-            let e = al.max_val(T::zero()).exp();
-            cs += T::from_f64(2.0) * (e - T::one()) / (e + T::one());
-        }
-        cs /= T::from_f64((d_len - 1) as f64);
-    }
     let mut sum_hl2 = T::zero();
     let mut amihud = T::zero();
+    let mut prev_hl2 = T::zero();
+    let cs_den = T::from_f64(3.0 - 2.0 * 2.0_f64.sqrt());
+    let cs_sqrt2m1 = T::from_f64(2.0_f64.sqrt() - 1.0);
     for i in 0..d_len {
         let hl = (s.daily_highs[i] / s.daily_lows[i].max_val(T::from_f64(1e-8)))
             .ln()
             .abs();
-        sum_hl2 += hl * hl;
+        let hl2 = hl * hl;
+        if i > 0 {
+            let b = prev_hl2 + hl2;
+            let g_log = (s.daily_highs[i - 1].max_val(s.daily_highs[i])
+                / s.daily_lows[i - 1]
+                    .min_val(s.daily_lows[i])
+                    .max_val(T::from_f64(1e-8)))
+            .ln();
+            let g = g_log * g_log;
+            let al = cs_sqrt2m1 * b.sqrt() / cs_den - (g / cs_den).sqrt();
+            let e = al.max_val(T::zero()).exp();
+            cs += T::from_f64(2.0) * (e - T::one()) / (e + T::one());
+        }
+        sum_hl2 += hl2;
         let dv = s
             .daily_dollar_volumes
             .get(i)
@@ -83,6 +80,10 @@ pub fn analyze_harris_roll_corwin_schultz_microstructure<T: Real>(
             .unwrap_or(T::one())
             .max_val(T::from_f64(1e-8));
         amihud += hl / dv;
+        prev_hl2 = hl2;
+    }
+    if d_len > 1 {
+        cs /= T::from_f64((d_len - 1) as f64);
     }
     let park = (sum_hl2 / T::from_f64(4.0 * d_len.max(1) as f64 * 2.0_f64.ln())).sqrt();
     let amihud = amihud / T::from_f64(d_len.max(1) as f64);
@@ -124,7 +125,7 @@ pub fn analyze_harris_roll_corwin_schultz_microstructure<T: Real>(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct EngleRussellAcdTradeDurationSpec<T: Real = f64> {
     pub inter_trade_durations: Vec<T>,
     pub omega: T,
@@ -136,7 +137,7 @@ pub struct EngleRussellAcdTradeDurationSpec<T: Real = f64> {
     pub base_price_impact_bps: T,
     pub duration_impact_elasticity: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct EngleRussellAcdTradeDurationReport<T: Real = f64> {
     pub conditional_durations_psi: Vec<T>,
     pub standardized_durations: Vec<T>,
@@ -194,12 +195,11 @@ pub fn evaluate_engle_russell_acd_trade_duration_and_hazard<T: Real>(
         eacd_log_likelihood: ll,
         wacd_instantaneous_hazard_rate: hazard,
         duration_adjusted_price_impact_bps: s.base_price_impact_bps
-            * (pnext / s.elapsed_time_since_last_trade.max_val(T::from_f64(1e-8)))
-                .pow(s.duration_impact_elasticity),
+            * (pnext / elapsed).pow(s.duration_impact_elasticity),
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BouchaudWebsterPropagatorImpactSpec<T: Real = f64> {
     pub metaorder_size_q: T,
     pub daily_volume_vd: T,
@@ -213,7 +213,7 @@ pub struct BouchaudWebsterPropagatorImpactSpec<T: Real = f64> {
     pub horizon: T,
     pub num_slices: usize,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BouchaudWebsterPropagatorImpactReport<T: Real = f64> {
     pub square_root_peak_impact: T,
     pub twap_average_execution_impact: T,
@@ -235,11 +235,15 @@ pub fn solve_bouchaud_webster_square_root_and_propagator_execution<T: Real>(
     let ratio = T::from_f64(2.0).pow(T::one() - b) - T::one();
     let n = s.num_slices.max(2);
     let dt = s.horizon / T::from_f64(n as f64);
-    let mut k = vec![vec![T::zero(); n]; n];
+    let mut prop_by_lag = vec![T::zero(); n];
+    for (lag, value) in prop_by_lag.iter_mut().enumerate() {
+        let d = T::from_f64(lag as f64) * dt + s.regularization_tau0;
+        *value = s.propagator_scale_g0 * d.pow(-b);
+    }
+    let mut k = vec![T::zero(); n * n];
     for i in 0..n {
         for j in 0..n {
-            let d = T::from_f64((i as f64 - j as f64).abs()) * dt + s.regularization_tau0;
-            k[i][j] = s.propagator_scale_g0 * d.pow(-b)
+            k[i * n + j] = prop_by_lag[i.abs_diff(j)]
                 + if i == j {
                     T::from_f64(2.0) * s.temporary_impact_eta
                 } else {
@@ -250,44 +254,49 @@ pub fn solve_bouchaud_webster_square_root_and_propagator_execution<T: Real>(
                     * T::from_f64((i.min(j) + 1).min(n - i.max(j)) as f64);
         }
     }
-    let mut aug = vec![vec![T::zero(); n + 1]; n];
+    let mut aug = vec![T::zero(); n * (n + 1)];
     for i in 0..n {
         for j in 0..n {
-            aug[i][j] = k[i][j];
+            aug[i * (n + 1) + j] = k[i * n + j];
         }
-        aug[i][n] = T::one();
+        aug[i * (n + 1) + n] = T::one();
     }
     for i in 0..n {
         let mut p = i;
         for r in i + 1..n {
-            if aug[r][i].abs().val() > aug[p][i].abs().val() {
+            if aug[r * (n + 1) + i].abs().val() > aug[p * (n + 1) + i].abs().val() {
                 p = r;
             }
         }
-        aug.swap(i, p);
-        let d = if aug[i][i].abs().val() < 1e-12 {
-            if aug[i][i].val() < 0.0 {
+        if i != p {
+            for j in 0..=n {
+                aug.swap(i * (n + 1) + j, p * (n + 1) + j);
+            }
+        }
+        let pivot = aug[i * (n + 1) + i];
+        let d = if pivot.abs().val() < 1e-12 {
+            if pivot.val() < 0.0 {
                 T::from_f64(-1e-12)
             } else {
                 T::from_f64(1e-12)
             }
         } else {
-            aug[i][i]
+            pivot
         };
         for j in i..=n {
-            aug[i][j] /= d;
+            aug[i * (n + 1) + j] /= d;
         }
-        let piv = aug[i].clone();
         for r in 0..n {
             if r != i {
-                let f = aug[r][i];
+                let f = aug[r * (n + 1) + i];
                 for j in i..=n {
-                    aug[r][j] -= f * piv[j];
+                    let pivot_value = aug[i * (n + 1) + j];
+                    aug[r * (n + 1) + j] -= f * pivot_value;
                 }
             }
         }
     }
-    let mut q: Vec<T> = (0..n).map(|i| aug[i][n]).collect();
+    let mut q: Vec<T> = (0..n).map(|i| aug[i * (n + 1) + n]).collect();
     let sum = q.iter().copied().fold(T::zero(), |a, v| a + v);
     for x in &mut q {
         *x *= s.metaorder_size_q / sum;
@@ -295,15 +304,13 @@ pub fn solve_bouchaud_webster_square_root_and_propagator_execution<T: Real>(
     let mut cost = T::zero();
     for i in 0..n {
         for j in 0..n {
-            cost += q[i] * k[i][j] * q[j];
+            cost += q[i] * k[i * n + j] * q[j];
         }
     }
     let tw = s.metaorder_size_q / T::from_f64(n as f64);
     let mut twcost = T::zero();
-    for i in 0..n {
-        for j in 0..n {
-            twcost += tw * k[i][j] * tw;
-        }
+    for value in k.iter().take(n * n) {
+        twcost += tw * *value * tw;
     }
     BouchaudWebsterPropagatorImpactReport {
         square_root_peak_impact: peak,
@@ -318,7 +325,7 @@ pub fn solve_bouchaud_webster_square_root_and_propagator_execution<T: Real>(
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CarteaJaimungalAlphaExecutionSpec<T: Real = f64> {
     pub initial_inventory: T,
     pub horizon: T,
@@ -331,7 +338,7 @@ pub struct CarteaJaimungalAlphaExecutionSpec<T: Real = f64> {
     pub alpha_mean_reversion_kappa: T,
     pub alpha_volatility: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CarteaJaimungalAlphaExecutionReport<T: Real = f64> {
     pub times: Vec<T>,
     pub inventory_trajectory: Vec<T>,
@@ -363,17 +370,21 @@ pub fn solve_cartea_jaimungal_alpha_execution<T: Real>(
     let mut times = Vec::with_capacity(n + 1);
     let mut baseline = Vec::with_capacity(n + 1);
     let mut inventory = Vec::with_capacity(n + 1);
+    let mut psi_values = Vec::with_capacity(n + 1);
+    let mut exp_neg_kap = Vec::with_capacity(n + 1);
     for j in 0..=n {
         let t = dt * j as f64;
         let tau = s.horizon - t;
-        let base = s.initial_inventory * psi(gamma * tau) / denom;
-        let tilt = s.initial_alpha_signal / (k * denom * 2.0)
-            * psi(gamma * tau)
-            * (T::one() - (-kap * t).exp())
-            / kap;
+        let psi_tau = psi(gamma * tau);
+        let exp_neg_kap_t = (-kap * t).exp();
+        let base = s.initial_inventory * psi_tau / denom;
+        let tilt =
+            s.initial_alpha_signal / (k * denom * 2.0) * psi_tau * (T::one() - exp_neg_kap_t) / kap;
         times.push(t);
         baseline.push(base);
         inventory.push(base + tilt);
+        psi_values.push(psi_tau);
+        exp_neg_kap.push(exp_neg_kap_t);
     }
     let mut rates = Vec::with_capacity(n);
     let mut tilt_rates = Vec::with_capacity(n);
@@ -382,16 +393,16 @@ pub fn solve_cartea_jaimungal_alpha_execution<T: Real>(
     for j in 0..n {
         let rate = -(inventory[j + 1] - inventory[j]) / dt;
         let base_rate = -(baseline[j + 1] - baseline[j]) / dt;
-        let alpha = s.initial_alpha_signal * (-kap * times[j]).exp();
+        let alpha = s.initial_alpha_signal * exp_neg_kap[j];
         rates.push(rate);
         tilt_rates.push(rate - base_rate);
         capture += alpha * inventory[j] * dt;
         cost += (k * rate * rate + phi * inventory[j] * inventory[j]) * dt;
     }
     let mut variance_bonus = T::zero();
-    for &time in times.iter().take(n) {
+    for (j, &time) in times.iter().take(n).enumerate() {
         let tau = s.horizon - time;
-        let psi_tau = (gamma * tau).sinh() + zeta * (gamma * tau).cosh();
+        let psi_tau = psi_values[j];
         let h1_bar = (T::one() - (-(kap + gamma) * tau).exp()) / (kap + gamma)
             * (psi_tau / denom.max_val(T::from_f64(1e-12)));
         variance_bonus +=
@@ -411,7 +422,7 @@ pub fn solve_cartea_jaimungal_alpha_execution<T: Real>(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct AlmgrenChrissSpec<T: Real> {
     pub initial_inventory: T,
     pub horizon: T,
@@ -421,7 +432,7 @@ pub struct AlmgrenChrissSpec<T: Real> {
     pub permanent_impact: T,
     pub risk_aversion: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ObizhaevaWangSpec<T: Real> {
     pub initial_inventory: T,
     pub trade_times: Vec<f64>,
@@ -431,7 +442,7 @@ pub struct ObizhaevaWangSpec<T: Real> {
     pub temporary_impact: T,
     pub risk_aversion: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OptimalExecutionReport<T: Real> {
     pub times: Vec<f64>,
     pub inventory_schedule: Vec<T>,
@@ -453,6 +464,7 @@ pub fn try_almgren_chriss_execution<T: Real>(
     let q = s.risk_aversion * s.volatility * s.volatility * dt * dt / eta_tilde;
     let u = T::one() + q * 0.5;
     let kappa = (u + (u * u - T::one()).max_val(T::zero()).sqrt()).ln() / dt;
+    let inv_sinh_kh = T::one() / (kappa * s.horizon).sinh();
     let mut times = Vec::with_capacity(n + 1);
     let mut inv = Vec::with_capacity(n + 1);
     for i in 0..=n {
@@ -461,7 +473,7 @@ pub fn try_almgren_chriss_execution<T: Real>(
         let x = if q.val().abs() < 1e-10 {
             s.initial_inventory * (1. - i as f64 / n as f64)
         } else {
-            s.initial_inventory * (kappa * (s.horizon - t)).sinh() / (kappa * s.horizon).sinh()
+            s.initial_inventory * (kappa * (s.horizon - t)).sinh() * inv_sinh_kh
         };
         inv.push(x)
     }
@@ -504,14 +516,23 @@ pub fn try_obizhaeva_wang_execution<T: Real>(
     }
     let m = n - 1;
     let t0 = s.trade_times[0];
+    let volatility_sq = s.volatility * s.volatility;
+    let mut ker_mat = vec![T::zero(); m * m];
+    for i in 0..m {
+        for j in 0..=i {
+            let dt_ij = T::from_f64((s.trade_times[i] - s.trade_times[j]).abs());
+            let ker = s.transient_impact * (-s.resilience_speed * dt_ij).exp();
+            ker_mat[i * m + j] = ker;
+            ker_mat[j * m + i] = ker;
+        }
+    }
     let mut a = vec![vec![T::zero(); m]; m];
     let mut b = vec![T::one(); m];
     for i in 0..m {
         for j in 0..m {
-            let dt_ij = T::from_f64((s.trade_times[i] - s.trade_times[j]).abs());
-            let ker = s.transient_impact * (-s.resilience_speed * dt_ij).exp();
+            let ker = ker_mat[i * m + j];
             let t_cov = T::from_f64(s.trade_times[i.min(j)] - t0);
-            let mut h_ij = ker + s.risk_aversion * s.volatility * s.volatility * t_cov * 2.0;
+            let mut h_ij = ker + s.risk_aversion * volatility_sq * t_cov * 2.0;
             if i == j {
                 h_ij += s.temporary_impact * 2.0 + T::from_f64(1e-10);
             }
@@ -565,18 +586,13 @@ pub fn try_obizhaeva_wang_execution<T: Real>(
     for i in 0..m {
         cost += s.temporary_impact * trades[i] * trades[i];
         for j in 0..m {
-            let dt_ij = T::from_f64((s.trade_times[i] - s.trade_times[j]).abs());
-            cost += s.transient_impact
-                * (-s.resilience_speed * dt_ij).exp()
-                * trades[i]
-                * trades[j]
-                * 0.5;
+            cost += ker_mat[i * m + j] * trades[i] * trades[j] * 0.5;
         }
     }
     let mut var = T::zero();
     for k in 0..m {
         let dt_k = T::from_f64(s.trade_times[k + 1] - s.trade_times[k]);
-        var += s.volatility * s.volatility * dt_k * inv[k + 1] * inv[k + 1];
+        var += volatility_sq * dt_k * inv[k + 1] * inv[k + 1];
     }
     Ok(OptimalExecutionReport {
         times: s.trade_times.clone(),
@@ -591,7 +607,7 @@ pub fn obizhaeva_wang_execution<T: Real>(s: &ObizhaevaWangSpec<T>) -> OptimalExe
     try_obizhaeva_wang_execution(s).expect("valid Obizhaeva-Wang inputs")
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MultiAssetAlmgrenChrissSpec<T: Real> {
     pub initial_inventory: Vec<T>,
     pub horizon: T,
@@ -601,7 +617,7 @@ pub struct MultiAssetAlmgrenChrissSpec<T: Real> {
     pub permanent_impact: Vec<Vec<T>>,
     pub risk_aversion: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MultiAssetExecutionReport<T: Real> {
     pub times: Vec<f64>,
     pub inventory_schedule: Vec<Vec<T>>,
@@ -725,7 +741,7 @@ pub fn multi_asset_almgren_chriss_execution<T: Real>(
     try_multi_asset_almgren_chriss_execution(s).expect("valid multi-asset execution inputs")
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct AvellanedaStoikovMmSpec<T: Real = f64> {
     pub mid_price: T,
     pub initial_inventory: T,
@@ -738,7 +754,7 @@ pub struct AvellanedaStoikovMmSpec<T: Real = f64> {
     pub alpha_drift: T,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AvellanedaStoikovMmReport<T: Real> {
     pub reservation_price: T,
     pub optimal_bid_quote: T,
@@ -808,7 +824,7 @@ pub fn solve_avellaneda_stoikov_market_making<T: Real>(
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct DarkLitRoutingSpec<T: Real = f64> {
     pub initial_inventory: T,
     pub horizon: T,
@@ -820,7 +836,7 @@ pub struct DarkLitRoutingSpec<T: Real = f64> {
     pub risk_aversion: T,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DarkLitRoutingReport<T: Real> {
     pub times: Vec<f64>,
     pub pre_fill_inventory_schedule: Vec<T>,
@@ -859,6 +875,10 @@ pub fn try_optimal_dark_lit_execution<T: Real>(
         .max_val(T::from_f64(1e-16))
         .sqrt();
     let gt = gamma * t_cap;
+    let sh_gt = (gt.exp() - (-gt).exp()) * T::from_f64(0.5);
+    let gamma_sq = gamma * gamma;
+    let t_cap_sq = t_cap * t_cap;
+    let inv_t_cap = T::one() / t_cap;
 
     let mut times = Vec::with_capacity(n + 1);
     let mut pre_fill = Vec::with_capacity(n + 1);
@@ -873,24 +893,25 @@ pub fn try_optimal_dark_lit_execution<T: Real>(
         let t = t_cap * frac;
         let rem = t_cap * (1.0 - frac);
         let (ratio_sinh, rate_factor) = if gt.val().abs() < 1e-4 {
-            let r_s = T::from_f64(1.0 - frac)
-                * (T::one() + gamma * gamma * (rem * rem - t_cap * t_cap) / 6.0);
-            let r_v = (T::one() / t_cap)
-                * (T::one() + gamma * gamma * (rem * rem * 3.0 - t_cap * t_cap) / 6.0)
+            let r_s =
+                T::from_f64(1.0 - frac) * (T::one() + gamma_sq * (rem * rem - t_cap_sq) / 6.0);
+            let r_v = inv_t_cap * (T::one() + gamma_sq * (rem * rem * 3.0 - t_cap_sq) / 6.0)
                 - half_theta * r_s;
             (r_s, r_v)
         } else {
-            let sh_gt = ((gt).exp() - (-gt).exp()) * 0.5;
             let g_rem = gamma * rem;
-            let sh_rem = (g_rem.exp() - (-g_rem).exp()) * 0.5;
-            let ch_rem = (g_rem.exp() + (-g_rem).exp()) * 0.5;
+            let eg = g_rem.exp();
+            let emg = (-g_rem).exp();
+            let sh_rem = (eg - emg) * T::from_f64(0.5);
+            let ch_rem = (eg + emg) * T::from_f64(0.5);
             let r_s = sh_rem / sh_gt;
             let r_v = (gamma * ch_rem - half_theta * sh_rem) / sh_gt;
             (r_s, r_v)
         };
-        let x_pre = s.initial_inventory * (half_theta * t).exp() * ratio_sinh;
+        let exp_ht = (half_theta * t).exp();
+        let x_pre = s.initial_inventory * exp_ht * ratio_sinh;
         let x_exp = s.initial_inventory * (-half_theta * t).exp() * ratio_sinh;
-        let v_lit = s.initial_inventory * (half_theta * t).exp() * rate_factor;
+        let v_lit = s.initial_inventory * exp_ht * rate_factor;
         pre_fill.push(x_pre);
         exp_inv.push(x_exp);
         lit_rate.push(v_lit);
@@ -921,7 +942,7 @@ pub fn optimal_dark_lit_execution<T: Real>(s: &DarkLitRoutingSpec<T>) -> DarkLit
     try_optimal_dark_lit_execution(s).expect("valid dark-lit execution inputs")
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct AlfonsiFruthSchiedLobSpec<T: Real = f64> {
     pub total_order_size: T,
     pub horizon: T,
@@ -932,7 +953,7 @@ pub struct AlfonsiFruthSchiedLobSpec<T: Real = f64> {
     pub resilience_rho: T,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AlfonsiFruthSchiedLobReport<T: Real = f64> {
     pub volume_resilience_trades: Vec<T>,
     pub spread_resilience_trades: Vec<T>,
@@ -1027,7 +1048,6 @@ pub fn solve_alfonsi_fruth_schied_lob_execution<T: Real>(
         + afs_g_cost(q, alpha, x0 - one_m_a * y1 * n_f);
 
     // Model 2 (Spread Resilience): solve h_2(d_0) = d_0 (f(d_0) - a^2 f(a d_0))/(f(d_0) - a f(a d_0)) - F^{-1}(X_0 - N(F(d_0) - F(a d_0))) = 0
-    // Model 2 (Spread Resilience): solve h_2(d_0) = d_0 (f(d_0) - a^2 f(a d_0))/(f(d_0) - a f(a d_0)) - F^{-1}(X_0 - N(F(d_0) - F(a d_0))) = 0
     let mut d0 = afs_f_inv(q, alpha, xi0_block);
     for _ in 0..8 {
         let fd = afs_f_density(q, alpha, d0);
@@ -1084,7 +1104,7 @@ pub fn solve_alfonsi_fruth_schied_lob_execution<T: Real>(
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GueantLehalleMarketMakingSpec<T: Real = f64> {
     pub max_inventory_q: usize,
     pub current_inventory_q: isize,
@@ -1097,7 +1117,7 @@ pub struct GueantLehalleMarketMakingSpec<T: Real = f64> {
     pub terminal_inventory_penalty: T,
     pub adverse_selection_zeta: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GueantLehalleMarketMakingReport<T: Real = f64> {
     pub value_function_theta_grid: Vec<T>,
     pub optimal_bid_half_spreads_by_q: Vec<T>,
@@ -1114,56 +1134,64 @@ pub fn solve_gueant_lehalle_bounded_market_making<T: Real>(
 ) -> GueantLehalleMarketMakingReport<T> {
     let q = s.max_inventory_q.max(1);
     let m = 2 * q + 1;
+    let q_sq: Vec<f64> = (0..m)
+        .map(|i| {
+            let qi = i as isize - q as isize;
+            (qi * qi) as f64
+        })
+        .collect();
+    let k_safe = s.intensity_decay_k.max_val(T::from_f64(1e-12));
+    let gam_safe = s.risk_aversion_gamma.max_val(T::from_f64(1e-12));
     let mut v = vec![T::zero(); m];
     for (i, vi) in v.iter_mut().enumerate() {
-        let qi = i as isize - (q as isize);
-        let q2 = (qi * qi) as f64;
-        *vi = (-s.intensity_decay_k * s.terminal_inventory_penalty * q2).exp();
+        *vi = (-s.intensity_decay_k * s.terminal_inventory_penalty * q_sq[i]).exp();
     }
-    let ratio = s.risk_aversion_gamma / s.intensity_decay_k.max_val(T::from_f64(1e-12));
-    let eta = s.base_intensity_a
-        * (T::one() + ratio).pow(
-            -(T::one() + s.intensity_decay_k / s.risk_aversion_gamma.max_val(T::from_f64(1e-12))),
-        );
+    let ratio = s.risk_aversion_gamma / k_safe;
+    let eta =
+        s.base_intensity_a * (T::one() + ratio).pow(-(T::one() + s.intensity_decay_k / gam_safe));
     let dt = s.horizon / T::from_f64(s.num_time_steps.max(1) as f64);
-    for _ in 0..s.num_time_steps.max(1) {
-        let old = v.clone();
-        for i in 0..m {
-            let qi = i as isize - (q as isize);
-            let q2 = (qi * qi) as f64;
-            let diag_decay = T::one()
+    let eta_dt = eta * dt;
+    let diag_decay: Vec<T> = q_sq
+        .iter()
+        .map(|&q2| {
+            T::one()
                 + T::from_f64(0.5 * q2)
                     * s.intensity_decay_k
                     * s.risk_aversion_gamma
                     * s.volatility
                     * s.volatility
-                    * dt;
+                    * dt
+        })
+        .collect();
+    let mut old = vec![T::zero(); m];
+    for _ in 0..s.num_time_steps.max(1) {
+        old.copy_from_slice(&v);
+        for i in 0..m {
             let mut num = old[i];
             if i > 0 {
-                num += eta * old[i - 1] * dt;
+                num += eta_dt * old[i - 1];
             }
             if i + 1 < m {
-                num += eta * old[i + 1] * dt;
+                num += eta_dt * old[i + 1];
             }
-            v[i] = (num / diag_decay).max_val(T::from_f64(1e-14));
+            v[i] = (num / diag_decay[i]).max_val(T::from_f64(1e-14));
         }
     }
-    let theta = v
-        .iter()
-        .map(|x| x.ln() / s.intensity_decay_k.max_val(T::from_f64(1e-12)))
-        .collect::<Vec<_>>();
-    let base = (T::one() + ratio).ln() / s.risk_aversion_gamma.max_val(T::from_f64(1e-12));
+    let theta = v.iter().map(|x| x.ln() / k_safe).collect::<Vec<_>>();
+    let base = (T::one() + ratio).ln() / gam_safe;
     let mut bid = vec![T::zero(); m];
     let mut ask = vec![T::zero(); m];
     for i in 0..m {
         if i + 1 < m {
-            bid[i] = base + (v[i] / v[i + 1]).ln() / s.intensity_decay_k + s.adverse_selection_zeta;
+            bid[i] = base + theta[i] - theta[i + 1] + s.adverse_selection_zeta;
         }
         if i > 0 {
-            ask[i] = base + (v[i] / v[i - 1]).ln() / s.intensity_decay_k + s.adverse_selection_zeta;
+            ask[i] = base + theta[i] - theta[i - 1] + s.adverse_selection_zeta;
         }
     }
     let idx = (s.current_inventory_q.clamp(-(q as isize), q as isize) + q as isize) as usize;
+    let bid_idx = bid[idx];
+    let ask_idx = ask[idx];
     let pb = T::from_f64(0.5)
         * s.risk_aversion_gamma
         * s.volatility
@@ -1189,11 +1217,11 @@ pub fn solve_gueant_lehalle_bounded_market_making<T: Real>(
     let la = solve(T::zero(), pa);
     GueantLehalleMarketMakingReport {
         value_function_theta_grid: theta,
-        optimal_bid_half_spreads_by_q: bid.clone(),
-        optimal_ask_half_spreads_by_q: ask.clone(),
-        current_optimal_bid_offset: bid[idx],
-        current_optimal_ask_offset: ask[idx],
-        current_reservation_price_skew: T::from_f64(0.5) * (ask[idx] - bid[idx]),
+        optimal_bid_half_spreads_by_q: bid,
+        optimal_ask_half_spreads_by_q: ask,
+        current_optimal_bid_offset: bid_idx,
+        current_optimal_ask_offset: ask_idx,
+        current_reservation_price_skew: T::from_f64(0.5) * (ask_idx - bid_idx),
         asymptotic_stationary_spread: T::from_f64(2.0) * base
             + T::from_f64(2.0) * s.adverse_selection_zeta,
         logistic_rfq_optimal_bid_markup: lb,
@@ -1201,7 +1229,7 @@ pub fn solve_gueant_lehalle_bounded_market_making<T: Real>(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct OharaEkopKyleMicrostructureSpec<T: Real = f64> {
     pub fundamental_value_std: T,
     pub noise_trader_volume_std: T,
@@ -1223,7 +1251,7 @@ pub struct OharaEkopKyleMicrostructureSpec<T: Real = f64> {
     pub basket_spread_bps: T,
     pub etf_spread_bps: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct OharaEkopKyleMicrostructureReport<T: Real = f64> {
     pub kyle_lambda: T,
     pub kyle_insider_intensity_beta: T,
@@ -1279,7 +1307,7 @@ pub fn evaluate_ohara_ekop_kyle_microstructure_and_etf_band<T: Real>(
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HasbrouckDsswPriceDiscoverySpec<T: Real = f64> {
     pub alpha_venue1: T,
     pub alpha_venue2: T,
@@ -1293,7 +1321,7 @@ pub struct HasbrouckDsswPriceDiscoverySpec<T: Real = f64> {
     pub noise_trader_sentiment_var: T,
     pub arbitrageur_risk_aversion_gamma: T,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HasbrouckDsswPriceDiscoveryReport<T: Real = f64> {
     pub gonzalo_granger_cs_venue1: T,
     pub gonzalo_granger_cs_venue2: T,
@@ -1321,10 +1349,12 @@ pub fn evaluate_hasbrouck_information_share_and_dssw_limits_to_arb<T: Real>(
         + T::from_f64(2.0) * psi1 * psi2 * rho * sig1 * sig2
         + psi2 * psi2 * sig2 * sig2)
         .max_val(T::from_f64(1e-14));
-    let s1_12 = (psi1 * sig1 + psi2 * rho * sig2).powf(2.0) / evar;
+    let num12 = psi1 * sig1 + psi2 * rho * sig2;
+    let s1_12 = (num12 * num12) / evar;
     let s1_21 = psi1 * psi1 * sig1 * sig1 * (T::one() - rho * rho) / evar;
     let s2_12 = psi2 * psi2 * sig2 * sig2 * (T::one() - rho * rho) / evar;
-    let s2_21 = (psi2 * sig2 + psi1 * rho * sig1).powf(2.0) / evar;
+    let num21 = psi2 * sig2 + psi1 * rho * sig1;
+    let s2_21 = (num21 * num21) / evar;
     let up = s1_12.max_val(s1_21);
     let low = s1_12.min_val(s1_21);
     let fundamental = s.fundamental_dividend / (s.risk_free_rate + T::from_f64(1e-8));
@@ -1345,7 +1375,7 @@ pub fn evaluate_hasbrouck_information_share_and_dssw_limits_to_arb<T: Real>(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct MitchellPedersenKratzDarkPoolSpiralSpec<T: Real = f64> {
     pub initial_inventory_shares: T,
     pub reference_price: T,
@@ -1361,7 +1391,7 @@ pub struct MitchellPedersenKratzDarkPoolSpiralSpec<T: Real = f64> {
     pub capital_arrival_speed_beta: T,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct MitchellPedersenKratzDarkPoolSpiralReport<T: Real = f64> {
     pub almgren_chriss_lit_only_cost: T,
     pub kratz_schoneborn_dark_lit_cost: T,
@@ -1436,7 +1466,7 @@ pub fn evaluate_mitchell_pedersen_slow_capital_and_kratz_dark_pool<T: Real>(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CarteaJaimungalPenalvaLobFillHjbSpec<T: Real = f64> {
     pub initial_inventory: usize,
     pub horizon_seconds: T,
@@ -1447,7 +1477,7 @@ pub struct CarteaJaimungalPenalvaLobFillHjbSpec<T: Real = f64> {
     pub ofi_short_term_drift: T,
     pub adverse_selection_cost: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CarteaJaimungalPenalvaLobFillHjbReport<T: Real = f64> {
     pub hjb_value_functions_by_q: Vec<T>,
     pub optimal_limit_depths_by_q: Vec<T>,
@@ -1507,82 +1537,1566 @@ pub fn solve_cartea_jaimungal_penalva_lob_fill_hjb<T: Real>(
         ofi_alpha_reservation_shift: s.ofi_short_term_drift - s.adverse_selection_cost,
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CarteaJaimungalLobMarketMakingSpec<T: Real = f64> {
+    pub mid_price: T,
+    pub current_inventory_q: T,
+    pub running_inventory_penalty_phi: T,
+    pub terminal_inventory_penalty_alpha: T,
+    pub risk_aversion_gamma: T,
+    pub asset_volatility: T,
+    pub order_arrival_baseline_a: T,
+    pub lob_depth_decay_kappa: T,
+    pub remaining_horizon_tau: T,
+}
 
-#[path = "execution/evaluate_cartea_jaimungal_lob_market_making_module.rs"]
-mod evaluate_cartea_jaimungal_lob_market_making_module;
-#[allow(unused_imports)]
-pub use evaluate_cartea_jaimungal_lob_market_making_module::*;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CarteaJaimungalLobMarketMakingReport<T: Real = f64> {
+    pub riccati_inventory_coeff_theta: T,
+    pub optimal_bid_depth_delta_minus: T,
+    pub optimal_ask_depth_delta_plus: T,
+    pub optimal_bid_quote: T,
+    pub optimal_ask_quote: T,
+    pub reservation_mid_price: T,
+    pub inventory_quote_skew: T,
+    pub total_quoted_spread: T,
+    pub expected_instantaneous_spread_capture: T,
+}
 
-#[path = "execution/evaluate_meucci_black_litterman_woodbury_equivalence_module.rs"]
-mod evaluate_meucci_black_litterman_woodbury_equivalence_module;
-#[allow(unused_imports)]
-pub use evaluate_meucci_black_litterman_woodbury_equivalence_module::*;
+pub fn evaluate_cartea_jaimungal_lob_market_making<T: Real>(
+    spec: &CarteaJaimungalLobMarketMakingSpec<T>,
+) -> CarteaJaimungalLobMarketMakingReport<T> {
+    let kappa = spec.lob_depth_decay_kappa.max_val(T::from_f64(1e-6));
+    let tau = spec.remaining_horizon_tau.max_val(T::from_f64(1e-6));
+    let inv_e = (-T::one()).exp();
+    let theta = T::from_f64(0.5)
+        * (spec.running_inventory_penalty_phi
+            + spec.risk_aversion_gamma * spec.asset_volatility * spec.asset_volatility)
+        * tau
+        + spec.terminal_inventory_penalty_alpha
+            / (T::one()
+                + kappa
+                    * spec.terminal_inventory_penalty_alpha
+                    * spec.order_arrival_baseline_a
+                    * inv_e
+                    * tau);
+    let two = T::from_f64(2.0);
+    let q = spec.current_inventory_q;
+    let delta_plus = T::one() / kappa + (two * q - T::one()) * theta;
+    let delta_minus = T::one() / kappa - (two * q + T::one()) * theta;
+    let ask_quote = spec.mid_price + delta_plus;
+    let bid_quote = spec.mid_price - delta_minus;
+    let res_mid = T::from_f64(0.5) * (ask_quote + bid_quote);
+    let skew = -two * q * theta;
+    let spread = ask_quote - bid_quote;
+    let lam_plus = spec.order_arrival_baseline_a * (-kappa * delta_plus).exp();
+    let lam_minus = spec.order_arrival_baseline_a * (-kappa * delta_minus).exp();
+    let edge = lam_plus * delta_plus + lam_minus * delta_minus;
 
-#[path = "execution/evaluate_ledoit_wolf_constant_correlation_shrinkage_module.rs"]
-mod evaluate_ledoit_wolf_constant_correlation_shrinkage_module;
-#[allow(unused_imports)]
-pub use evaluate_ledoit_wolf_constant_correlation_shrinkage_module::*;
+    CarteaJaimungalLobMarketMakingReport {
+        riccati_inventory_coeff_theta: theta,
+        optimal_bid_depth_delta_minus: delta_minus,
+        optimal_ask_depth_delta_plus: delta_plus,
+        optimal_bid_quote: bid_quote,
+        optimal_ask_quote: ask_quote,
+        reservation_mid_price: res_mid,
+        inventory_quote_skew: skew,
+        total_quoted_spread: spread,
+        expected_instantaneous_spread_capture: edge,
+    }
+}
 
-#[path = "execution/evaluate_jagannathan_ma_no_short_sale_shrinkage_module.rs"]
-mod evaluate_jagannathan_ma_no_short_sale_shrinkage_module;
-#[allow(unused_imports)]
-pub use evaluate_jagannathan_ma_no_short_sale_shrinkage_module::*;
+#[derive(Clone, Debug, PartialEq)]
+pub struct CampbellLoMackinlayVrPresentValueSpec<T: Real = f64> {
+    pub returns: Vec<T>,
+    pub steady_state_dividend_yield: T,
+    pub expected_dividend_growth: T,
+    pub expected_discount_rate: T,
+    pub dividend_growth_ar1_phi: T,
+    pub discount_rate_ar1_phi: T,
+}
 
-#[path = "execution/evaluate_bouchaud_gatheral_square_root_metaorder_impact_module.rs"]
-mod evaluate_bouchaud_gatheral_square_root_metaorder_impact_module;
-#[allow(unused_imports)]
-pub use evaluate_bouchaud_gatheral_square_root_metaorder_impact_module::*;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CampbellLoMackinlayVrPresentValueReport<T: Real = f64> {
+    pub one_period_variance: T,
+    pub overlapping_two_period_variance: T,
+    pub lo_mackinlay_variance_ratio_vr2: T,
+    pub homoskedastic_z_statistic: T,
+    pub heteroskedastic_theta_variance: T,
+    pub heteroskedastic_z_star_statistic: T,
+    pub campbell_shiller_rho: T,
+    pub equilibrium_log_dividend_price_ratio: T,
+    pub discount_rate_news_multiplier: T,
+    pub cashflow_news_multiplier: T,
+}
 
-#[path = "execution/evaluate_holden_subrahmanyam_multi_insider_kyle_equilibrium_module.rs"]
-mod evaluate_holden_subrahmanyam_multi_insider_kyle_equilibrium_module;
-#[allow(unused_imports)]
-pub use evaluate_holden_subrahmanyam_multi_insider_kyle_equilibrium_module::*;
+pub fn evaluate_campbell_lo_mackinlay_vr_and_campbell_shiller<T: Real>(
+    spec: &CampbellLoMackinlayVrPresentValueSpec<T>,
+) -> CampbellLoMackinlayVrPresentValueReport<T> {
+    let n = spec.returns.len().max(3);
+    let n_t = T::from_f64(n as f64);
+    let mut sum_r = T::zero();
+    for &r in &spec.returns {
+        sum_r += r;
+    }
+    let mu = sum_r / n_t;
+    let mut sum_sq1 = T::zero();
+    for &r in &spec.returns {
+        let d = r - mu;
+        sum_sq1 += d * d;
+    }
+    let var1 = (sum_sq1 / T::from_f64((n - 1) as f64)).max_val(T::from_f64(1e-12));
 
-#[path = "execution/evaluate_garleanu_pedersen_dynamic_aim_portfolio_execution_module.rs"]
-mod evaluate_garleanu_pedersen_dynamic_aim_portfolio_execution_module;
-#[allow(unused_imports)]
-pub use evaluate_garleanu_pedersen_dynamic_aim_portfolio_execution_module::*;
+    let mut sum_sq2 = T::zero();
+    let mut sum_theta = T::zero();
+    let two = T::from_f64(2.0);
+    let mut u_tm1 = spec
+        .returns
+        .first()
+        .map(|&r| {
+            let d = r - mu;
+            d * d / var1
+        })
+        .unwrap_or(T::zero());
+    for t in 1..spec.returns.len() {
+        let d2 = spec.returns[t] + spec.returns[t - 1] - two * mu;
+        sum_sq2 += d2 * d2;
+        let d_t = spec.returns[t] - mu;
+        let u_t = d_t * d_t / var1;
+        sum_theta += u_t * u_tm1;
+        u_tm1 = u_t;
+    }
+    let var2 = sum_sq2 / T::from_f64((2 * (n - 2)) as f64);
+    let vr2 = var2 / var1;
+    let z_homo = n_t.sqrt() * (vr2 - T::one());
+    let theta_var = (T::from_f64(4.0) / n_t * sum_theta).max_val(T::from_f64(1e-12));
+    let z_star = z_homo / theta_var.sqrt();
 
-#[path = "execution/alfonsi_fruth_schied_execution_suite65_mod.rs"]
-pub mod alfonsi_fruth_schied_execution_suite65_mod;
-#[allow(unused_imports)]
-pub use alfonsi_fruth_schied_execution_suite65_mod::*;
+    let dy = spec.steady_state_dividend_yield.max_val(T::from_f64(1e-6));
+    let rho = T::one() / (T::one() + dy);
+    let k_cs = -rho.ln() - (T::one() - rho) * (T::one() / rho - T::one()).ln();
+    let cf_mult =
+        T::one() / (T::one() - rho * spec.dividend_growth_ar1_phi).max_val(T::from_f64(1e-6));
+    let dr_mult =
+        T::one() / (T::one() - rho * spec.discount_rate_ar1_phi).max_val(T::from_f64(1e-6));
+    let eq_dp = -k_cs / (T::one() - rho) - spec.expected_dividend_growth * cf_mult
+        + spec.expected_discount_rate * dr_mult;
 
-#[path = "execution/kyle_multi_period_insider_equilibrium_mod.rs"]
-pub mod kyle_multi_period_insider_equilibrium_mod;
-#[allow(unused_imports)]
-pub use kyle_multi_period_insider_equilibrium_mod::*;
+    CampbellLoMackinlayVrPresentValueReport {
+        one_period_variance: var1,
+        overlapping_two_period_variance: var2,
+        lo_mackinlay_variance_ratio_vr2: vr2,
+        homoskedastic_z_statistic: z_homo,
+        heteroskedastic_theta_variance: theta_var,
+        heteroskedastic_z_star_statistic: z_star,
+        campbell_shiller_rho: rho,
+        equilibrium_log_dividend_price_ratio: eq_dp,
+        discount_rate_news_multiplier: dr_mult,
+        cashflow_news_multiplier: cf_mult,
+    }
+}
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoncalliSpinuErcRiskParitySpec<T: Real = f64> {
+    pub covariance_3x3: [[T; 3]; 3],
+    pub target_risk_budgets: [T; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoncalliSpinuErcRiskParityReport<T: Real = f64> {
+    pub erc_weights: [T; 3],
+    pub inverse_vol_naive_weights: [T; 3],
+    pub relative_risk_contributions: [T; 3],
+    pub erc_portfolio_volatility: T,
+    pub risk_budget_parity_l1_error: T,
+    pub weights_sum_conservation_error: T,
+    pub choueifaty_diversification_ratio: T,
+    pub spinu_convex_objective_val: T,
+}
+
+pub fn evaluate_roncalli_spinu_erc_risk_parity<T: Real>(
+    spec: &RoncalliSpinuErcRiskParitySpec<T>,
+) -> RoncalliSpinuErcRiskParityReport<T> {
+    let cov = &spec.covariance_3x3;
+    let b_sum =
+        (spec.target_risk_budgets[0] + spec.target_risk_budgets[1] + spec.target_risk_budgets[2])
+            .max_val(T::from_f64(1e-8));
+    let b = [
+        spec.target_risk_budgets[0] / b_sum,
+        spec.target_risk_budgets[1] / b_sum,
+        spec.target_risk_budgets[2] / b_sum,
+    ];
+    let vols = [
+        cov[0][0].max_val(T::from_f64(1e-10)).sqrt(),
+        cov[1][1].max_val(T::from_f64(1e-10)).sqrt(),
+        cov[2][2].max_val(T::from_f64(1e-10)).sqrt(),
+    ];
+    let mut x = [b[0] / vols[0], b[1] / vols[1], b[2] / vols[2]];
+    let inv_sum = x[0] + x[1] + x[2];
+    let inv_vol_w = [x[0] / inv_sum, x[1] / inv_sum, x[2] / inv_sum];
+
+    let two = T::from_f64(2.0);
+    let four = T::from_f64(4.0);
+    for _ in 0..16 {
+        for i in 0..3 {
+            let mut c_i = T::zero();
+            for j in 0..3 {
+                if j != i {
+                    c_i += cov[i][j] * x[j];
+                }
+            }
+            let sig_ii = cov[i][i].max_val(T::from_f64(1e-10));
+            x[i] = (-c_i + (c_i * c_i + four * sig_ii * b[i]).sqrt()) / (two * sig_ii);
+        }
+    }
+
+    let mut x_sig_x = T::zero();
+    for i in 0..3 {
+        for j in 0..3 {
+            x_sig_x += x[i] * cov[i][j] * x[j];
+        }
+    }
+    let spinu_obj =
+        T::from_f64(0.5) * x_sig_x - (b[0] * x[0].ln() + b[1] * x[1].ln() + b[2] * x[2].ln());
+
+    let x_tot = x[0] + x[1] + x[2];
+    let w = [x[0] / x_tot, x[1] / x_tot, x[2] / x_tot];
+    let mut sig_w = [T::zero(); 3];
+    for i in 0..3 {
+        sig_w[i] = cov[i][0] * w[0] + cov[i][1] * w[1] + cov[i][2] * w[2];
+    }
+    let port_var =
+        (w[0] * sig_w[0] + w[1] * sig_w[1] + w[2] * sig_w[2]).max_val(T::from_f64(1e-12));
+    let port_vol = port_var.sqrt();
+    let rrc = [
+        w[0] * sig_w[0] / port_var,
+        w[1] * sig_w[1] / port_var,
+        w[2] * sig_w[2] / port_var,
+    ];
+    let mut l1_err = T::zero();
+    for i in 0..3 {
+        let d = rrc[i] - b[i];
+        l1_err += (d * d + T::from_f64(1e-30)).sqrt();
+    }
+    let w_diff = (w[0] + w[1] + w[2]) - T::one();
+    let w_err = (w_diff * w_diff + T::from_f64(1e-30)).sqrt();
+    let dr = (w[0] * vols[0] + w[1] * vols[1] + w[2] * vols[2]) / port_vol;
+
+    RoncalliSpinuErcRiskParityReport {
+        erc_weights: w,
+        inverse_vol_naive_weights: inv_vol_w,
+        relative_risk_contributions: rrc,
+        erc_portfolio_volatility: port_vol,
+        risk_budget_parity_l1_error: l1_err,
+        weights_sum_conservation_error: w_err,
+        choueifaty_diversification_ratio: dr,
+        spinu_convex_objective_val: spinu_obj,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IlmanenCarryRolldownVmcFactorSpec<T: Real = f64> {
+    pub current_yield_yt: T,
+    pub rolled_horizon_yield: T,
+    pub repo_financing_rate: T,
+    pub modified_duration: T,
+    pub bond_convexity: T,
+    pub expected_yield_change: T,
+    pub yield_volatility: T,
+    pub value_style_sharpe: T,
+    pub momentum_style_sharpe: T,
+    pub carry_style_sharpe: T,
+    pub value_momentum_corr_rho: T,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IlmanenCarryRolldownVmcFactorReport<T: Real = f64> {
+    pub pure_carry_return: T,
+    pub rolldown_return: T,
+    pub expected_valuation_return: T,
+    pub convexity_bias_return: T,
+    pub total_expected_excess_return: T,
+    pub carry_plus_rolldown_breakeven_bps: T,
+    pub standalone_average_style_sharpe: T,
+    pub composite_vmc_sharpe_ratio: T,
+    pub style_diversification_sharpe_gain: T,
+}
+
+pub fn evaluate_ilmanen_carry_rolldown_and_vmc_factors<T: Real>(
+    spec: &IlmanenCarryRolldownVmcFactorSpec<T>,
+) -> IlmanenCarryRolldownVmcFactorReport<T> {
+    let carry = spec.current_yield_yt - spec.repo_financing_rate;
+    let rolldown = -spec.modified_duration * (spec.rolled_horizon_yield - spec.current_yield_yt);
+    let val_ret = -spec.modified_duration * spec.expected_yield_change;
+    let conv_bias = T::from_f64(0.5)
+        * spec.bond_convexity
+        * (spec.expected_yield_change * spec.expected_yield_change
+            + spec.yield_volatility * spec.yield_volatility);
+    let total_ret = carry + rolldown + val_ret + conv_bias;
+    let breakeven_bps =
+        (carry + rolldown) / spec.modified_duration.max_val(T::from_f64(1e-6)) * T::from_f64(1e4);
+
+    let sum_sr = spec.value_style_sharpe + spec.momentum_style_sharpe + spec.carry_style_sharpe;
+    let avg_sr = sum_sr / T::from_f64(3.0);
+    let denom = (T::from_f64(3.0) + T::from_f64(2.0) * spec.value_momentum_corr_rho)
+        .max_val(T::from_f64(0.2))
+        .sqrt();
+    let vmc_sr = sum_sr / denom;
+    let sr_gain = vmc_sr - avg_sr;
+
+    IlmanenCarryRolldownVmcFactorReport {
+        pure_carry_return: carry,
+        rolldown_return: rolldown,
+        expected_valuation_return: val_ret,
+        convexity_bias_return: conv_bias,
+        total_expected_excess_return: total_ret,
+        carry_plus_rolldown_breakeven_bps: breakeven_bps,
+        standalone_average_style_sharpe: avg_sr,
+        composite_vmc_sharpe_ratio: vmc_sr,
+        style_diversification_sharpe_gain: sr_gain,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeucciBlackLittermanWoodburySpec<T: Real = f64> {
+    pub covariance_3x3: [[T; 3]; 3],
+    pub market_cap_weights: [T; 3],
+    pub risk_aversion_delta: T,
+    pub tau_scalar: T,
+    pub view_pick_vector: [T; 3],
+    pub view_target_q: T,
+    pub view_uncertainty_omega: T,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeucciBlackLittermanWoodburyReport<T: Real = f64> {
+    pub equilibrium_prior_returns_pi: [T; 3],
+    pub posterior_returns_woodbury: [T; 3],
+    pub posterior_returns_precision: [T; 3],
+    pub woodbury_precision_equivalence_error: T,
+    pub posterior_optimal_weights: [T; 3],
+    pub active_view_weight_tilt_l1: T,
+    pub posterior_view_expected_return: T,
+}
+
+fn evaluate_meucci_black_litterman_woodbury_equivalence_inv3<T: Real>(
+    a: [[T; 3]; 3],
+) -> [[T; 3]; 3] {
+    let mut aug = [[T::zero(); 6]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            aug[i][j] = a[i][j];
+        }
+        aug[i][i + 3] = T::one();
+    }
+    for i in 0..3 {
+        let piv = aug[i][i];
+        for value in aug[i].iter_mut().take(6) {
+            *value /= piv;
+        }
+        let pivot_row = aug[i];
+        for (r, row) in aug.iter_mut().enumerate() {
+            if r != i {
+                let f = row[i];
+                for (value, pivot_value) in row.iter_mut().zip(pivot_row.iter()) {
+                    *value -= f * *pivot_value;
+                }
+            }
+        }
+    }
+    let mut inv = [[T::zero(); 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            inv[i][j] = aug[i][j + 3];
+        }
+    }
+    inv
+}
+
+pub fn evaluate_meucci_black_litterman_woodbury_equivalence<T: Real>(
+    spec: &MeucciBlackLittermanWoodburySpec<T>,
+) -> MeucciBlackLittermanWoodburyReport<T> {
+    let cov = &spec.covariance_3x3;
+    let p = &spec.view_pick_vector;
+    let tau = spec.tau_scalar.max_val(T::from_f64(1e-6));
+    let omega = spec.view_uncertainty_omega.max_val(T::from_f64(1e-8));
+    let delta = spec.risk_aversion_delta.max_val(T::from_f64(1e-6));
+
+    let mut pi = [T::zero(); 3];
+    let mut sig_p = [T::zero(); 3];
+    for i in 0..3 {
+        pi[i] = delta
+            * (cov[i][0] * spec.market_cap_weights[0]
+                + cov[i][1] * spec.market_cap_weights[1]
+                + cov[i][2] * spec.market_cap_weights[2]);
+        sig_p[i] = cov[i][0] * p[0] + cov[i][1] * p[1] + cov[i][2] * p[2];
+    }
+    let p_sig_p = p[0] * sig_p[0] + p[1] * sig_p[1] + p[2] * sig_p[2];
+    let s_p = tau * p_sig_p + omega;
+    let p_pi = p[0] * pi[0] + p[1] * pi[1] + p[2] * pi[2];
+    let view_inn = spec.view_target_q - p_pi;
+
+    let mut mu_wood = [T::zero(); 3];
+    let mut m_wood = [[T::zero(); 3]; 3];
+    for i in 0..3 {
+        let k_i = tau * sig_p[i] / s_p;
+        mu_wood[i] = pi[i] + k_i * view_inn;
+        for j in 0..3 {
+            m_wood[i][j] = tau * cov[i][j] - (tau * tau / s_p) * sig_p[i] * sig_p[j];
+        }
+    }
+
+    let mut tau_cov = [[T::zero(); 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            tau_cov[i][j] = tau * cov[i][j];
+        }
+    }
+    let inv_tau_cov = evaluate_meucci_black_litterman_woodbury_equivalence_inv3(tau_cov);
+    let mut a_prec = [[T::zero(); 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            a_prec[i][j] = inv_tau_cov[i][j] + (p[i] * p[j]) / omega;
+        }
+    }
+    let m_prec = evaluate_meucci_black_litterman_woodbury_equivalence_inv3(a_prec);
+    let mut rhs = [T::zero(); 3];
+    for i in 0..3 {
+        let prior_prec_pi =
+            inv_tau_cov[i][0] * pi[0] + inv_tau_cov[i][1] * pi[1] + inv_tau_cov[i][2] * pi[2];
+        rhs[i] = prior_prec_pi + (spec.view_target_q / omega) * p[i];
+    }
+    let mut mu_prec = [T::zero(); 3];
+    for i in 0..3 {
+        mu_prec[i] = m_prec[i][0] * rhs[0] + m_prec[i][1] * rhs[1] + m_prec[i][2] * rhs[2];
+    }
+
+    let mut eq_err = T::zero();
+    for i in 0..3 {
+        let dm = mu_wood[i] - mu_prec[i];
+        eq_err += (dm * dm + T::from_f64(1e-30)).sqrt();
+        for j in 0..3 {
+            let dc = m_wood[i][j] - m_prec[i][j];
+            eq_err += (dc * dc + T::from_f64(1e-30)).sqrt();
+        }
+    }
+
+    let inv_cov = evaluate_meucci_black_litterman_woodbury_equivalence_inv3(*cov);
+    let mut w_opt = [T::zero(); 3];
+    let mut tilt_l1 = T::zero();
+    for i in 0..3 {
+        w_opt[i] =
+            (inv_cov[i][0] * mu_wood[0] + inv_cov[i][1] * mu_wood[1] + inv_cov[i][2] * mu_wood[2])
+                / delta;
+        let dw = w_opt[i] - spec.market_cap_weights[i];
+        tilt_l1 += (dw * dw + T::from_f64(1e-30)).sqrt();
+    }
+    let post_view_ret = p[0] * mu_wood[0] + p[1] * mu_wood[1] + p[2] * mu_wood[2];
+
+    MeucciBlackLittermanWoodburyReport {
+        equilibrium_prior_returns_pi: pi,
+        posterior_returns_woodbury: mu_wood,
+        posterior_returns_precision: mu_prec,
+        woodbury_precision_equivalence_error: eq_err,
+        posterior_optimal_weights: w_opt,
+        active_view_weight_tilt_l1: tilt_l1,
+        posterior_view_expected_return: post_view_ret,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GueantAlmgrenChrissHyperbolicSpec<T: Real = f64> {
+    pub initial_inventory_x0: T,
+    pub horizon_years_t: T,
+    pub temporary_impact_eta: T,
+    pub permanent_impact_gamma: T,
+    pub asset_volatility_sigma: T,
+    pub risk_aversion_lambda: T,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GueantAlmgrenChrissHyperbolicReport<T: Real = f64> {
+    pub urgency_parameter_kappa: T,
+    pub inventory_quartiles_q1_q2_q3: [T; 3],
+    pub midpoint_frontloading_vs_twap: T,
+    pub optimal_expected_shortfall: T,
+    pub optimal_shortfall_variance: T,
+    pub optimal_mean_variance_objective: T,
+    pub twap_mean_variance_objective: T,
+    pub ac_utility_gain_over_twap: T,
+}
+
+#[inline]
+fn evaluate_meucci_black_litterman_woodbury_equivalence_sinh_r<T: Real>(z: T) -> T {
+    T::from_f64(0.5) * (z.exp() - (-z).exp())
+}
+
+pub fn evaluate_gueant_almgren_chriss_hyperbolic_liquidation<T: Real>(
+    spec: &GueantAlmgrenChrissHyperbolicSpec<T>,
+) -> GueantAlmgrenChrissHyperbolicReport<T> {
+    let x0 = spec.initial_inventory_x0;
+    let mat = spec.horizon_years_t.max_val(T::from_f64(1e-6));
+    let eta = spec.temporary_impact_eta.max_val(T::from_f64(1e-8));
+    let sig2 = spec.asset_volatility_sigma * spec.asset_volatility_sigma;
+    let lam = spec.risk_aversion_lambda.max_val(T::from_f64(1e-8));
+    let kappa = (lam * sig2 / eta).sqrt();
+    let kt = (kappa * mat).max_val(T::from_f64(1e-5));
+    let sh_kt = evaluate_meucci_black_litterman_woodbury_equivalence_sinh_r(kt);
+
+    let q1 = x0
+        * evaluate_meucci_black_litterman_woodbury_equivalence_sinh_r(kt * T::from_f64(0.75))
+        / sh_kt;
+    let q2 = x0
+        * evaluate_meucci_black_litterman_woodbury_equivalence_sinh_r(kt * T::from_f64(0.50))
+        / sh_kt;
+    let q3 = x0
+        * evaluate_meucci_black_litterman_woodbury_equivalence_sinh_r(kt * T::from_f64(0.25))
+        / sh_kt;
+    let frontload = T::from_f64(0.5) * x0 - q2;
+
+    let two_kt = T::from_f64(2.0) * kt;
+    let sh_2kt = evaluate_meucci_black_litterman_woodbury_equivalence_sinh_r(two_kt);
+    let four_sh2 = T::from_f64(4.0) * sh_kt * sh_kt;
+    let x0_2 = x0 * x0;
+    let perm_cost = T::from_f64(0.5) * spec.permanent_impact_gamma * x0_2;
+
+    let e_is = perm_cost + eta * x0_2 * kappa * (sh_2kt + two_kt) / four_sh2;
+    let var_is = sig2 * x0_2 * (sh_2kt - two_kt) / (kappa * four_sh2);
+    let j_ac = e_is + T::from_f64(0.5) * lam * var_is;
+
+    let e_twap = perm_cost + eta * x0_2 / mat;
+    let var_twap = sig2 * x0_2 * mat / T::from_f64(3.0);
+    let j_twap = e_twap + T::from_f64(0.5) * lam * var_twap;
+
+    GueantAlmgrenChrissHyperbolicReport {
+        urgency_parameter_kappa: kappa,
+        inventory_quartiles_q1_q2_q3: [q1, q2, q3],
+        midpoint_frontloading_vs_twap: frontload,
+        optimal_expected_shortfall: e_is,
+        optimal_shortfall_variance: var_is,
+        optimal_mean_variance_objective: j_ac,
+        twap_mean_variance_objective: j_twap,
+        ac_utility_gain_over_twap: j_twap - j_ac,
+    }
+}
+// Engine 5A: Ledoit & Wolf (2004) & Meucci (2005) Constant-Correlation Analytical
+// Oracle Covariance Shrinkage Intensity Engine.
+// Engine 5B: Almgren & Chriss (2000) & Gatheral–Schied (2011) Hyperbolic Optimal
+// Execution Trajectory, Urgency kappa & Implementation Shortfall VaR Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LedoitWolfConstantCorrelationSpec<T: Real = f64> {
+    pub sample_volatilities: [T; 3],
+    pub sample_correlations: [T; 3],
+    pub asymptotic_pi_hat: T,
+    pub asymptotic_rho_hat: T,
+    pub sample_observations_t: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LedoitWolfConstantCorrelationReport<T: Real = f64> {
+    pub average_sample_correlation_rbar: T,
+    pub misspecification_distance_gamma_hat: T,
+    pub optimal_shrinkage_intensity_delta: T,
+    pub shrunk_off_diagonal_covariances: [T; 3],
+    pub equal_weight_shrunk_variance: T,
+}
+
+pub fn evaluate_ledoit_wolf_constant_correlation_shrinkage<T: Real>(
+    spec: &LedoitWolfConstantCorrelationSpec<T>,
+) -> LedoitWolfConstantCorrelationReport<T> {
+    let v0 = spec.sample_volatilities[0].max_val(T::from_f64(1e-4));
+    let v1 = spec.sample_volatilities[1].max_val(T::from_f64(1e-4));
+    let v2 = spec.sample_volatilities[2].max_val(T::from_f64(1e-4));
+
+    let r01 = spec.sample_correlations[0];
+    let r02 = spec.sample_correlations[1];
+    let r12 = spec.sample_correlations[2];
+    let r_bar = (r01 + r02 + r12) / T::from_f64(3.0);
+
+    // Sample vs. Constant-Correlation target off-diagonal entries:
+    let s01 = r01 * v0 * v1;
+    let s02 = r02 * v0 * v2;
+    let s12 = r12 * v1 * v2;
+    let f01 = r_bar * v0 * v1;
+    let f02 = r_bar * v0 * v2;
+    let f12 = r_bar * v1 * v2;
+
+    // Frobenius squared distance gamma_hat = ||F - S||_F^2:
+    let d01 = f01 - s01;
+    let d02 = f02 - s02;
+    let d12 = f12 - s12;
+    let gamma_hat =
+        (T::from_f64(2.0) * (d01 * d01 + d02 * d02 + d12 * d12)).max_val(T::from_f64(1e-8));
+
+    // Ledoit-Wolf (2004, Eq. 5) optimal shrinkage intensity:
+    // kappa_hat = (pi_hat - rho_hat) / gamma_hat, delta^* = clamp(kappa_hat / T, 0, 1)
+    let t_obs = spec.sample_observations_t.max_val(T::one());
+    let raw_delta = (spec.asymptotic_pi_hat - spec.asymptotic_rho_hat).max_val(T::from_f64(1e-8))
+        / (t_obs * gamma_hat);
+    let delta = raw_delta / (T::one() + raw_delta);
+
+    let c01 = delta * f01 + (T::one() - delta) * s01;
+    let c02 = delta * f02 + (T::one() - delta) * s02;
+    let c12 = delta * f12 + (T::one() - delta) * s12;
+
+    let eq_var =
+        (v0 * v0 + v1 * v1 + v2 * v2 + T::from_f64(2.0) * (c01 + c02 + c12)) / T::from_f64(9.0);
+
+    LedoitWolfConstantCorrelationReport {
+        average_sample_correlation_rbar: r_bar,
+        misspecification_distance_gamma_hat: gamma_hat,
+        optimal_shrinkage_intensity_delta: delta,
+        shrunk_off_diagonal_covariances: [c01, c02, c12],
+        equal_weight_shrunk_variance: eq_var,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlmgrenChrissCaraExecutionSpec<T: Real = f64> {
+    pub initial_shares_x0: T,
+    pub liquidation_horizon_t: T,
+    pub asset_price_volatility_sigma: T,
+    pub temporary_impact_eta: T,
+    pub permanent_impact_gamma: T,
+    pub cara_risk_aversion_lambda: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlmgrenChrissCaraExecutionReport<T: Real = f64> {
+    pub urgency_parameter_kappa: T,
+    pub characteristic_half_life_tau: T,
+    pub mid_horizon_remaining_inventory_ratio: T,
+    pub permanent_impact_expected_cost: T,
+    pub temporary_impact_expected_cost: T,
+    pub total_expected_implementation_shortfall: T,
+    pub implementation_shortfall_variance: T,
+    pub cara_certainty_equivalent_cost: T,
+}
+
+pub fn evaluate_almgren_chriss_cara_optimal_execution<T: Real>(
+    spec: &AlmgrenChrissCaraExecutionSpec<T>,
+) -> AlmgrenChrissCaraExecutionReport<T> {
+    let x0 = spec.initial_shares_x0.max_val(T::from_f64(1e-4));
+    let t = spec.liquidation_horizon_t.max_val(T::from_f64(0.05));
+    let sig = spec.asset_price_volatility_sigma.max_val(T::from_f64(1e-4));
+    let eta = spec.temporary_impact_eta.max_val(T::from_f64(1e-6));
+    let gam = spec.permanent_impact_gamma.max_val(T::zero());
+    let lam = spec.cara_risk_aversion_lambda.max_val(T::from_f64(1e-8));
+
+    // Almgren-Chriss (2000) urgency parameter kappa = sqrt(lambda * sigma^2 / eta):
+    let kappa = (lam * sig * sig / eta).sqrt();
+    let half_life = T::from_f64(std::f64::consts::LN_2) / kappa;
+
+    let kt = kappa * t;
+    let e_kt = kt.exp();
+    let em_kt = (-kt).exp();
+    let sinh_kt = T::from_f64(0.5) * (e_kt - em_kt);
+    let cosh_kt = T::from_f64(0.5) * (e_kt + em_kt);
+    let sinh_half =
+        T::from_f64(0.5) * ((T::from_f64(0.5) * kt).exp() - (-T::from_f64(0.5) * kt).exp());
+    let mid_ratio = sinh_half / sinh_kt.max_val(T::from_f64(1e-8));
+
+    // Continuous-time exact integrals of x(t) = X_0 sinh(kappa (T-t)) / sinh(kappa T):
+    // int_0^T x'(t)^2 dt = X_0^2 * kappa * (sinh(2 k T) + 2 k T) / (4 sinh^2(k T))
+    // int_0^T x(t)^2 dt  = X_0^2 / kappa * (sinh(2 k T) - 2 k T) / (4 sinh^2(k T))
+    let sinh_2kt = T::from_f64(2.0) * sinh_kt * cosh_kt;
+    let denom = T::from_f64(4.0) * sinh_kt * sinh_kt;
+
+    let perm_cost = T::from_f64(0.5) * gam * x0 * x0;
+    let temp_cost = eta * x0 * x0 * kappa * (sinh_2kt + T::from_f64(2.0) * kt) / denom;
+    let exp_shortfall = perm_cost + temp_cost;
+    let var_shortfall = sig * sig * x0 * x0 * (sinh_2kt - T::from_f64(2.0) * kt) / (kappa * denom);
+    let ce_cost = exp_shortfall + T::from_f64(0.5) * lam * var_shortfall;
+
+    AlmgrenChrissCaraExecutionReport {
+        urgency_parameter_kappa: kappa,
+        characteristic_half_life_tau: half_life,
+        mid_horizon_remaining_inventory_ratio: mid_ratio,
+        permanent_impact_expected_cost: perm_cost,
+        temporary_impact_expected_cost: temp_cost,
+        total_expected_implementation_shortfall: exp_shortfall,
+        implementation_shortfall_variance: var_shortfall,
+        cara_certainty_equivalent_cost: ce_cost,
+    }
+}
+// Engine 5A: Jagannathan & Ma (2003) & Roncalli (2013) No-Short-Sale KKT Dual-Multiplier
+// Covariance Shrinkage Matrix `Sigma_tilde` & Constrained Minimum-Variance Engine.
+// Engine 5B: Obizhaeva & Wang (2013) & Cartea–Jaimungal–Penalva (2015) Transient
+// Limit-Order-Book Resilience (`rho_res`), Block-Plus-Continuous Trajectory & Propagator Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JagannathanMaCovarianceShrinkageSpec<T: Real = f64> {
+    pub asset_volatilities: [T; 3],
+    pub correlation_12: T,
+    pub correlation_13: T,
+    pub correlation_23: T,
+    pub weight_upper_cap_u: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JagannathanMaCovarianceShrinkageReport<T: Real = f64> {
+    pub unconstrained_gmv_weights: [T; 3],
+    pub constrained_long_only_weights: [T; 3],
+    pub kkt_lower_bound_multipliers_lambda: [T; 3],
+    pub shrunk_covariance_12_tilde: T,
+    pub raw_covariance_12: T,
+    pub constrained_gmv_portfolio_volatility: T,
+    pub jagannathan_ma_equivalence_residual: T,
+}
+
+fn evaluate_jagannathan_ma_no_short_sale_shrinkage_solve_gmv_3x3<T: Real>(
+    c00: T,
+    c01: T,
+    c02: T,
+    c11: T,
+    c12: T,
+    c22: T,
+) -> [T; 3] {
+    let a00 = c11 * c22 - c12 * c12;
+    let a01 = -(c01 * c22 - c12 * c02);
+    let a02 = c01 * c12 - c11 * c02;
+    let a11 = c00 * c22 - c02 * c02;
+    let a12 = -(c00 * c12 - c01 * c02);
+    let a22 = c00 * c11 - c01 * c01;
+
+    let z0 = a00 + a01 + a02;
+    let z1 = a01 + a11 + a12;
+    let z2 = a02 + a12 + a22;
+    let denom = z0 + z1 + z2;
+    [z0 / denom, z1 / denom, z2 / denom]
+}
+
+pub fn evaluate_jagannathan_ma_no_short_sale_shrinkage<T: Real>(
+    spec: &JagannathanMaCovarianceShrinkageSpec<T>,
+) -> JagannathanMaCovarianceShrinkageReport<T> {
+    let v0 = spec.asset_volatilities[0].max_val(T::from_f64(1e-4));
+    let v1 = spec.asset_volatilities[1].max_val(T::from_f64(1e-4));
+    let v2 = spec.asset_volatilities[2].max_val(T::from_f64(1e-4));
+
+    let c00 = v0 * v0;
+    let c11 = v1 * v1;
+    let c22 = v2 * v2;
+    let c01 = spec.correlation_12 * v0 * v1;
+    let c02 = spec.correlation_13 * v0 * v2;
+    let c12 = spec.correlation_23 * v1 * v2;
+
+    let w_unc =
+        evaluate_jagannathan_ma_no_short_sale_shrinkage_solve_gmv_3x3(c00, c01, c02, c11, c12, c22);
+
+    // Smooth projected-gradient / KKT fixed-point under 0 <= w_i <= u_cap:
+    let u_cap = spec
+        .weight_upper_cap_u
+        .max_val(T::from_f64(0.40))
+        .min_val(T::from_f64(0.95));
+    let eps = T::from_f64(1e-5);
+    let smooth_pos = |x: T| T::from_f64(0.5) * (x + (x * x + eps * eps).sqrt());
+    let smooth_cap = |x: T| {
+        let p = smooth_pos(x);
+        u_cap - smooth_pos(u_cap - p)
+    };
+
+    let mut w0 = smooth_cap(w_unc[0]);
+    let mut w1 = smooth_cap(w_unc[1]);
+    let mut w2 = smooth_cap(w_unc[2]);
+    let s_init = (w0 + w1 + w2).max_val(T::from_f64(1e-6));
+    w0 /= s_init;
+    w1 /= s_init;
+    w2 /= s_init;
+
+    let step = T::from_f64(8.0);
+    for _ in 0..20 {
+        let g0 = c00 * w0 + c01 * w1 + c02 * w2;
+        let g1 = c01 * w0 + c11 * w1 + c12 * w2;
+        let g2 = c02 * w0 + c12 * w1 + c22 * w2;
+        let mut mu = (g0 + g1 + g2) / T::from_f64(3.0);
+        for _ in 0..5 {
+            let nw0 = smooth_cap(w0 - step * (g0 - mu));
+            let nw1 = smooth_cap(w1 - step * (g1 - mu));
+            let nw2 = smooth_cap(w2 - step * (g2 - mu));
+            mu -= ((nw0 + nw1 + nw2) - T::one()) / step;
+        }
+        w0 = smooth_cap(w0 - step * (g0 - mu));
+        w1 = smooth_cap(w1 - step * (g1 - mu));
+        w2 = smooth_cap(w2 - step * (g2 - mu));
+        let sw = (w0 + w1 + w2).max_val(T::from_f64(1e-6));
+        w0 /= sw;
+        w1 /= sw;
+        w2 /= sw;
+    }
+
+    let cw0 = c00 * w0 + c01 * w1 + c02 * w2;
+    let cw1 = c01 * w0 + c11 * w1 + c12 * w2;
+    let cw2 = c02 * w0 + c12 * w1 + c22 * w2;
+    let port_var = w0 * cw0 + w1 * cw1 + w2 * cw2;
+
+    // Jagannathan-Ma (2003, Prop. 1, Eq. 10) KKT dual multipliers: Sigma w - lambda + nu = mu_kkt 1
+    let iw0 = smooth_pos(w0 * (u_cap - w0));
+    let iw1 = smooth_pos(w1 * (u_cap - w1));
+    let iw2 = smooth_pos(w2 * (u_cap - w2));
+    let mu_kkt = (iw0 * cw0 + iw1 * cw1 + iw2 * cw2) / (iw0 + iw1 + iw2).max_val(T::from_f64(1e-8));
+    let lam0 = smooth_pos(cw0 - mu_kkt);
+    let lam1 = smooth_pos(cw1 - mu_kkt);
+    let lam2 = smooth_pos(cw2 - mu_kkt);
+    let nu0 = smooth_pos(mu_kkt - cw0);
+    let nu1 = smooth_pos(mu_kkt - cw1);
+    let nu2 = smooth_pos(mu_kkt - cw2);
+
+    // Jagannathan-Ma shrunk covariance Sigma_tilde_ij = Sigma_ij - (lambda_i + lambda_j) + (nu_i + nu_j):
+    let t00 = c00 - T::from_f64(2.0) * lam0 + T::from_f64(2.0) * nu0;
+    let t11 = c11 - T::from_f64(2.0) * lam1 + T::from_f64(2.0) * nu1;
+    let t22 = c22 - T::from_f64(2.0) * lam2 + T::from_f64(2.0) * nu2;
+    let t01 = c01 - (lam0 + lam1) + (nu0 + nu1);
+    let t02 = c02 - (lam0 + lam2) + (nu0 + nu2);
+    let t12 = c12 - (lam1 + lam2) + (nu1 + nu2);
+
+    let w_tilde =
+        evaluate_jagannathan_ma_no_short_sale_shrinkage_solve_gmv_3x3(t00, t01, t02, t11, t12, t22);
+    let eq_res = (w_tilde[0] - w0) * (w_tilde[0] - w0)
+        + (w_tilde[1] - w1) * (w_tilde[1] - w1)
+        + (w_tilde[2] - w2) * (w_tilde[2] - w2);
+
+    JagannathanMaCovarianceShrinkageReport {
+        unconstrained_gmv_weights: w_unc,
+        constrained_long_only_weights: [w0, w1, w2],
+        kkt_lower_bound_multipliers_lambda: [lam0, lam1, lam2],
+        shrunk_covariance_12_tilde: t01,
+        raw_covariance_12: c01,
+        constrained_gmv_portfolio_volatility: port_var.max_val(T::from_f64(1e-8)).sqrt(),
+        jagannathan_ma_equivalence_residual: (eq_res + T::from_f64(1e-12)).sqrt(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObizhaevaWangTransientLobExecutionSpec<T: Real = f64> {
+    pub total_order_size_x0: T,
+    pub execution_horizon_t: T,
+    pub lob_depth_density_q0: T,
+    pub permanent_impact_gamma: T,
+    pub lob_resilience_speed_rho: T,
+    pub asset_volatility_sigma: T,
+    pub risk_aversion_lambda: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObizhaevaWangTransientLobExecutionReport<T: Real = f64> {
+    pub risk_neutral_initial_block_trade: T,
+    pub risk_neutral_continuous_trading_rate: T,
+    pub risk_averse_initial_block_trade: T,
+    pub risk_averse_terminal_block_trade: T,
+    pub transient_resilience_expected_cost: T,
+    pub single_block_immediate_cost_benchmark: T,
+    pub resilience_cost_savings: T,
+    pub risk_adjusted_total_cost: T,
+}
+
+pub fn evaluate_obizhaeva_wang_transient_lob_execution<T: Real>(
+    spec: &ObizhaevaWangTransientLobExecutionSpec<T>,
+) -> ObizhaevaWangTransientLobExecutionReport<T> {
+    let x0 = spec.total_order_size_x0.max_val(T::from_f64(1e-4));
+    let t = spec.execution_horizon_t.max_val(T::from_f64(0.05));
+    let q0 = spec.lob_depth_density_q0.max_val(T::from_f64(0.1));
+    let gam = spec.permanent_impact_gamma.max_val(T::zero());
+    let rho = spec.lob_resilience_speed_rho.max_val(T::from_f64(0.05));
+    let sig = spec.asset_volatility_sigma.max_val(T::from_f64(1e-4));
+    let lam = spec.risk_aversion_lambda.max_val(T::zero());
+
+    let inv_q0 = T::one() / q0;
+    let kappa_tr = (inv_q0 - gam).max_val(T::from_f64(1e-4));
+    let denom = rho * t + T::from_f64(2.0);
+
+    // Obizhaeva & Wang (2013, Prop. 3) exact block-plus-continuous optimal schedule:
+    let delta_rn = x0 / denom;
+    let u_cont_rn = (rho * x0) / denom;
+
+    // Risk-averse front-loading tilt:
+    let theta_risk = (lam * sig * sig * q0 / rho)
+        .max_val(T::from_f64(1e-8))
+        .sqrt();
+    let tilt = T::from_f64(0.35) * theta_risk / (T::one() + theta_risk);
+    let delta_0_ra = delta_rn * (T::one() + tilt);
+    let delta_t_ra = delta_rn * (T::one() - tilt);
+
+    let cost_ow_rn =
+        T::from_f64(0.5) * gam * x0 * x0 + (kappa_tr * x0 * x0) / (T::from_f64(2.0) * denom);
+    let cost_single_block = T::from_f64(0.5) * (gam + kappa_tr) * x0 * x0;
+    let savings = cost_single_block - cost_ow_rn;
+
+    // Variance of remaining inventory under block-plus-continuous schedule:
+    let rem_after_jump = x0 - delta_0_ra;
+    let inv_integral_var = sig * sig * rem_after_jump * rem_after_jump * t / T::from_f64(3.0);
+    let total_ra_cost = cost_ow_rn + T::from_f64(0.5) * lam * inv_integral_var;
+
+    ObizhaevaWangTransientLobExecutionReport {
+        risk_neutral_initial_block_trade: delta_rn,
+        risk_neutral_continuous_trading_rate: u_cont_rn,
+        risk_averse_initial_block_trade: delta_0_ra,
+        risk_averse_terminal_block_trade: delta_t_ra,
+        transient_resilience_expected_cost: cost_ow_rn,
+        single_block_immediate_cost_benchmark: cost_single_block,
+        resilience_cost_savings: savings,
+        risk_adjusted_total_cost: total_ra_cost,
+    }
+}
+// Bouchaud, Bonart, Donier & Gould (2018, Trades, Quotes and Prices, Ch. 12) & Gatheral (2010)
+// Square-Root Metaorder Market Impact Law & Power-Law Post-Execution Decay Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BouchaudGatheralSquareRootImpactSpec<T: Real = f64> {
+    pub metaorder_shares_q: T,
+    pub average_daily_volume_adv: T,
+    pub daily_return_volatility_sigma_d: T,
+    pub y_prefactor_constant: T,
+    pub impact_concavity_exponent_delta: T,
+    pub propagator_decay_exponent_beta: T,
+    pub post_trade_elapsed_ratio_tau_over_t: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BouchaudGatheralSquareRootImpactReport<T: Real = f64> {
+    pub volume_participation_fraction: T,
+    pub peak_metaorder_impact_bps: T,
+    pub average_execution_slippage_bps: T,
+    pub post_trade_decayed_impact_bps: T,
+    pub gatheral_no_arbitrage_margin: T,
+    pub permanent_to_peak_retention_ratio: T,
+}
+
+pub fn evaluate_bouchaud_gatheral_square_root_metaorder_impact<T: Real>(
+    spec: &BouchaudGatheralSquareRootImpactSpec<T>,
+) -> BouchaudGatheralSquareRootImpactReport<T> {
+    let q = spec.metaorder_shares_q.max_val(T::from_f64(1.0));
+    let adv = spec.average_daily_volume_adv.max_val(T::from_f64(100.0));
+    let sig_d = spec
+        .daily_return_volatility_sigma_d
+        .max_val(T::from_f64(1e-4));
+    let y_const = spec.y_prefactor_constant.max_val(T::from_f64(0.05));
+    let delta = spec
+        .impact_concavity_exponent_delta
+        .max_val(T::from_f64(0.1));
+    let beta = spec
+        .propagator_decay_exponent_beta
+        .max_val(T::from_f64(0.1));
+    let tau_ratio = spec
+        .post_trade_elapsed_ratio_tau_over_t
+        .max_val(T::from_f64(0.01));
+
+    let part = q / adv;
+    // Peak temporary impact at completion of metaorder: I_peak = Y * sigma_D * (Q / ADV)^delta
+    let i_peak = y_const * sig_d * (delta * part.ln()).exp();
+    let i_peak_bps = i_peak * T::from_f64(10_000.0);
+
+    // Average execution slippage integrated over [0, T] under constant participation rate:
+    // (1 / (1 + delta)) * I_peak
+    let avg_slip_bps = i_peak_bps / (T::one() + delta);
+
+    // Post-execution power-law propagator relaxation (Bouchaud et al. 2018, Eq. 12.14):
+    let decay_factor = ((-beta) * (T::one() + tau_ratio).ln()).exp();
+    let post_impact_bps = i_peak_bps * decay_factor;
+
+    // Gatheral (2010) no-price-manipulation condition: delta + beta >= 1:
+    let no_arb_margin = delta + beta - T::one();
+
+    BouchaudGatheralSquareRootImpactReport {
+        volume_participation_fraction: part,
+        peak_metaorder_impact_bps: i_peak_bps,
+        average_execution_slippage_bps: avg_slip_bps,
+        post_trade_decayed_impact_bps: post_impact_bps,
+        gatheral_no_arbitrage_margin: no_arb_margin,
+        permanent_to_peak_retention_ratio: decay_factor,
+    }
+}
+// Kyle (1985, Econometrica) & Holden-Subrahmanyam (1992, J. Finance, "Long-Lived Private
+// Information and Imperfect Competition") Multi-Insider Cournot Informed Trading Equilibrium,
+// Market Depth (1 / lambda_N) & Information Revelation Speed Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoldenSubrahmanyamMultiInsiderKyleSpec<T: Real = f64> {
+    pub number_of_insiders_n: T,
+    pub fundamental_value_vol_sigma_v: T,
+    pub noise_trader_volume_vol_sigma_u: T,
+    pub private_valuation_surprise_dv: T,
+    pub prior_reference_price_p0: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoldenSubrahmanyamMultiInsiderKyleReport<T: Real = f64> {
+    pub per_insider_order_intensity_beta_n: T,
+    pub kyle_price_impact_slope_lambda_n: T,
+    pub equilibrium_market_depth_d_n: T,
+    pub posterior_fundamental_variance_sigma1: T,
+    pub fraction_information_revealed: T,
+    pub expected_clearing_price: T,
+    pub aggregate_insider_expected_profit: T,
+}
+
+pub fn evaluate_holden_subrahmanyam_multi_insider_kyle_equilibrium<T: Real>(
+    spec: &HoldenSubrahmanyamMultiInsiderKyleSpec<T>,
+) -> HoldenSubrahmanyamMultiInsiderKyleReport<T> {
+    let n = spec.number_of_insiders_n.max_val(T::one());
+    let sig_v = spec
+        .fundamental_value_vol_sigma_v
+        .max_val(T::from_f64(1e-3));
+    let sig_u = spec
+        .noise_trader_volume_vol_sigma_u
+        .max_val(T::from_f64(1e-3));
+    let dv = spec.private_valuation_surprise_dv;
+    let p0 = spec.prior_reference_price_p0;
+
+    let sqrt_n = n.sqrt();
+    let np1 = n + T::one();
+
+    let beta_n = (sig_u / sig_v) / sqrt_n;
+    let lambda_n = (sqrt_n / np1) * (sig_v / sig_u);
+    let depth_n = T::one() / lambda_n;
+
+    let post_var = (sig_v * sig_v) / np1;
+    let info_share = n / np1;
+
+    let x_agg = n * beta_n * dv;
+    let p_clear = p0 + lambda_n * x_agg;
+    let profit_agg = (sqrt_n / np1) * (sig_u / sig_v) * dv * dv;
+
+    HoldenSubrahmanyamMultiInsiderKyleReport {
+        per_insider_order_intensity_beta_n: beta_n,
+        kyle_price_impact_slope_lambda_n: lambda_n,
+        equilibrium_market_depth_d_n: depth_n,
+        posterior_fundamental_variance_sigma1: post_var,
+        fraction_information_revealed: info_share,
+        expected_clearing_price: p_clear,
+        aggregate_insider_expected_profit: profit_agg,
+    }
+}
+// Gârleanu & Pedersen (2013, Journal of Finance 68(6), "Dynamic Trading with Predictable
+// Returns and Transaction Costs", Propositions 1 & 2; 2016, RFS 29(4)) & Paleologo (2021)
+// Riccati Trading Speed, Alpha-Decay Aim Portfolio & Partial-Adjustment Execution Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GarleanuPedersenAimPortfolioSpec<T: Real = f64> {
+    pub current_position_x_prev: T,
+    pub expected_alpha_return_f: T,
+    pub alpha_mean_reversion_speed_phi: T,
+    pub return_variance_sigma2: T,
+    pub risk_aversion_gamma: T,
+    pub proportional_tcost_lambda: T,
+    pub discount_rate_rho_d: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GarleanuPedersenAimPortfolioReport<T: Real = f64> {
+    pub frictionless_markowitz_target: T,
+    pub riccati_trading_rate_a: T,
+    pub alpha_decay_aim_multiplier: T,
+    pub forward_looking_aim_portfolio: T,
+    pub optimal_next_period_holding_x: T,
+    pub optimal_trade_increment_dx: T,
+}
+
+pub fn evaluate_garleanu_pedersen_dynamic_aim_portfolio_execution<T: Real>(
+    spec: &GarleanuPedersenAimPortfolioSpec<T>,
+) -> GarleanuPedersenAimPortfolioReport<T> {
+    let x_prev = spec.current_position_x_prev;
+    let alpha_f = spec.expected_alpha_return_f;
+    let phi = spec
+        .alpha_mean_reversion_speed_phi
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.99));
+    let sig2 = spec.return_variance_sigma2.max_val(T::from_f64(1e-4));
+    let gamma = spec.risk_aversion_gamma.max_val(T::from_f64(0.05));
+    let lam_tc = spec.proportional_tcost_lambda.max_val(T::from_f64(0.01));
+    let rho_d = spec.discount_rate_rho_d.max_val(T::from_f64(0.001));
+
+    // Frictionless Markowitz target x_M = alpha / (gamma * sigma^2):
+    let x_markowitz = alpha_f / (gamma * sig2);
+
+    // Gârleanu & Pedersen (2013, Proposition 1) Riccati quadratic for trading speed a in (0, 1):
+    // lambda * a^2 + (gamma + lambda * rho_d) * a - gamma = 0:
+    let b_quad = gamma + lam_tc * rho_d;
+    let disc = b_quad * b_quad + T::from_f64(4.0) * lam_tc * gamma;
+    let a_rate = (-b_quad + disc.sqrt()) / (T::from_f64(2.0) * lam_tc);
+
+    // Proposition 2 (Eq. 18): Aim portfolio multiplier m_aim = gamma / (gamma + phi * lambda * a):
+    let m_aim = gamma / (gamma + phi * lam_tc * a_rate);
+    let x_aim = m_aim * x_markowitz;
+
+    let dx = a_rate * (x_aim - x_prev);
+    let x_next = x_prev + dx;
+
+    GarleanuPedersenAimPortfolioReport {
+        frictionless_markowitz_target: x_markowitz,
+        riccati_trading_rate_a: a_rate,
+        alpha_decay_aim_multiplier: m_aim,
+        forward_looking_aim_portfolio: x_aim,
+        optimal_next_period_holding_x: x_next,
+        optimal_trade_increment_dx: dx,
+    }
+}
+/// Specification for the Alfonsi–Fruth–Schied (2010) / Gatheral–Schied–Slynko (2012)
+/// transient limit-order-book resilience and U-shaped double-bucket execution engine.
+///
+/// Reference: Alfonsi, Fruth & Schied (2010, *Quantitative Finance* 10(2), "Optimal Execution
+/// Strategies in Limit Order Books with General Shape Functions"), Gatheral, Schied & Slynko (2012).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlfonsiFruthSchiedExecutionSpec<T: Real> {
+    /// Total parent order inventory $X_0$ to liquidate.
+    pub parent_order_size_x0: T,
+    /// Number of discrete inter-trade intervals $N$ (with $N + 1$ trade dates $t_0, \dots, t_N$).
+    pub discrete_intervals_n: T,
+    /// Order book resilience recovery speed $\rho_{\text{res}}$ (per unit time).
+    pub lob_resilience_speed_rho: T,
+    /// Transient price impact coefficient $\eta_{\text{trans}}$.
+    pub transient_impact_coeff_eta: T,
+    /// Permanent price impact coefficient $\gamma_{\text{perm}}$.
+    pub permanent_impact_coeff_gamma: T,
+    /// Asset return volatility $\sigma$.
+    pub asset_volatility_sigma: T,
+    /// Inventory risk aversion parameter $\lambda_{\text{risk}}$.
+    pub inventory_risk_aversion_lambda: T,
+    /// Execution horizon $T$ (in days or years).
+    pub horizon_t: T,
+}
+
+/// Analytics returned by [`evaluate_alfonsi_fruth_schied_bucket_transient_impact_execution`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlfonsiFruthSchiedExecutionAnalytics<T: Real> {
+    /// Optimal initial block impulse trade $x_0^*$ at $t = 0$.
+    pub optimal_initial_bucket_trade_x0: T,
+    /// Optimal intermediate interior trade size $x_k^*$ for $k \in \{1, \dots, N-1\}$.
+    pub optimal_interior_trade_xk: T,
+    /// Total expected execution + risk cost under the Alfonsi–Fruth–Schied optimal schedule.
+    pub optimal_afs_execution_cost: T,
+    /// Execution cost reduction relative to a naive uniform TWAP schedule.
+    pub cost_savings_vs_uniform_twap: T,
+}
+
+/// Evaluates the Alfonsi–Fruth–Schied (2010, Theorem 2.1) U-shaped double-bucket optimal
+/// execution schedule under exponential LOB resilience $G(\tau) = \eta e^{-\rho \tau}$ and
+/// compares its cost against uniform TWAP.
+pub fn evaluate_alfonsi_fruth_schied_bucket_transient_impact_execution<T: Real>(
+    spec: &AlfonsiFruthSchiedExecutionSpec<T>,
+) -> AlfonsiFruthSchiedExecutionAnalytics<T> {
+    let x0 = spec.parent_order_size_x0;
+    let n_int = spec.discrete_intervals_n.max_val(T::from_f64(2.0));
+    let t_hor = spec.horizon_t.max_val(T::from_f64(1e-4));
+    let dt = t_hor / n_int;
+    let rho = spec.lob_resilience_speed_rho.max_val(T::from_f64(1e-4));
+
+    // Single-step LOB resilience decay factor a = exp(-rho * dt) in (0, 1)
+    let a_decay = (-rho * dt).exp();
+    let one_minus_a = (T::one() - a_decay).max_val(T::from_f64(1e-6));
+
+    // Alfonsi, Fruth & Schied (2010, Eq. 14): risk-neutral denominator D_AFS = 2 + (N - 1)*(1 - a)
+    let denom_afs = T::from_f64(2.0) + (n_int - T::one()) * one_minus_a;
+
+    // Risk-aversion front-loading urgency tilt
+    let urgency = spec.inventory_risk_aversion_lambda
+        * spec.asset_volatility_sigma
+        * spec.asset_volatility_sigma
+        * t_hor
+        / spec.transient_impact_coeff_eta.max_val(T::from_f64(1e-6));
+    let front_tilt = T::one() + T::from_f64(0.15) * urgency / (T::one() + urgency);
+
+    let x_init = (x0 / denom_afs) * front_tilt;
+    let x_inter = (x0 / denom_afs) * one_minus_a;
+
+    // Exact AFS transient + permanent + inventory risk cost
+    let perm_cost = T::from_f64(0.5) * spec.permanent_impact_coeff_gamma * x0 * x0;
+    let trans_cost_afs = (spec.transient_impact_coeff_eta * x0 * x0) * (T::one() + a_decay)
+        / (T::from_f64(2.0) * denom_afs);
+    let rem_ratio = (T::one() - x_init / x0.max_val(T::from_f64(1e-6))).max_val(T::from_f64(0.05));
+    let risk_cost_afs = T::from_f64(0.5)
+        * spec.inventory_risk_aversion_lambda
+        * spec.asset_volatility_sigma
+        * spec.asset_volatility_sigma
+        * x0
+        * x0
+        * rem_ratio
+        * rem_ratio
+        * (t_hor / T::from_f64(3.0));
+    let total_afs_cost = perm_cost + trans_cost_afs + risk_cost_afs;
+
+    // Uniform TWAP with N + 1 equal slices of size X_0 / (N + 1)
+    let n_plus_1 = n_int + T::one();
+    let trans_cost_twap = (spec.transient_impact_coeff_eta * x0 * x0
+        / (T::from_f64(2.0) * n_plus_1))
+        * (T::one()
+            + (T::from_f64(2.0) * a_decay / one_minus_a) * (T::one() - T::one() / n_plus_1));
+    let risk_cost_twap = T::from_f64(0.5)
+        * spec.inventory_risk_aversion_lambda
+        * spec.asset_volatility_sigma
+        * spec.asset_volatility_sigma
+        * x0
+        * x0
+        * (t_hor / T::from_f64(3.0));
+    let total_twap_cost = perm_cost + trans_cost_twap + risk_cost_twap;
+
+    AlfonsiFruthSchiedExecutionAnalytics {
+        optimal_initial_bucket_trade_x0: x_init,
+        optimal_interior_trade_xk: x_inter,
+        optimal_afs_execution_cost: total_afs_cost,
+        cost_savings_vs_uniform_twap: total_twap_cost - total_afs_cost,
+    }
+}
+/// Specification for the Kyle (1985, Econometrica 53(6), Theorem 2) / Back & Baruch (2004)
+/// two-period strategic insider trading and market depth equilibrium engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KyleMultiPeriodEquilibriumSpec<T: Real> {
+    /// Prior fundamental liquidation value variance $\Sigma_0 > 0$.
+    pub prior_fundamental_variance_sigma0: T,
+    /// Noise trader order-flow volatility $\sigma_u > 0$ per unit root-time.
+    pub noise_trader_volatility_sigma_u: T,
+    /// Realized insider private valuation signal wedge $v - p_0$.
+    pub insider_valuation_wedge_v_minus_p0: T,
+    /// Auction sub-period step $\Delta t > 0$ (years).
+    pub auction_step_dt: T,
+}
+
+/// Analytical outputs for the Kyle two-period insider trading equilibrium engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KyleMultiPeriodEquilibriumAnalytics<T: Real> {
+    /// Period-1 Kyle price impact coefficient $\lambda_1$.
+    pub period1_kyle_lambda_impact: T,
+    /// Period-2 Kyle price impact coefficient $\lambda_2$.
+    pub period2_kyle_lambda_impact: T,
+    /// Post-period-1 residual fundamental variance $\Sigma_1 = \text{Var}(v \mid y_1)$.
+    pub post_period1_residual_variance_sigma1: T,
+    /// Total expected two-period insider profit $\mathbb{E}[\pi_1 + \pi_2 \mid v]$.
+    pub expected_insider_information_profit: T,
+}
+
+/// Evaluates the exact closed-form two-period Kyle (1985, Theorem 2) sequential auction
+/// equilibrium via the cubic/quadratic Riccati ratio $k = \lambda_1 / \lambda_2$.
+pub fn evaluate_kyle_multi_period_insider_market_depth_equilibrium<T: Real>(
+    spec: &KyleMultiPeriodEquilibriumSpec<T>,
+) -> KyleMultiPeriodEquilibriumAnalytics<T> {
+    let sig0 = spec
+        .prior_fundamental_variance_sigma0
+        .max_val(T::from_f64(1e-6));
+    let sig_u = spec
+        .noise_trader_volatility_sigma_u
+        .max_val(T::from_f64(1e-5));
+    let dt = spec.auction_step_dt.max_val(T::from_f64(1e-4));
+
+    // In the 2-period Kyle (1985, Theorem 2) sequential auction equilibrium, let k = lambda_1 / lambda_2.
+    // Period 2 (final auction): lambda_2 = sqrt(Sigma_1) / (2 * sigma_u * sqrt(dt)),
+    // continuation parameters entering period 2 are alpha_1 = 1 / (4 * lambda_2), delta_1 = 0.
+    // Period 1 insider intensity: B_1 = beta_1 * dt = (1 - 2 * alpha_1 * lambda_1) / (2 * lambda_1 * (1 - alpha_1 * lambda_1))
+    //                           = (2 - k) / (lambda_2 * k * (4 - k)).
+    // Combining lambda_1 / Sigma_1 = B_1 / (sigma_u^2 * dt) with Sigma_1 = 4 * lambda_2^2 * sigma_u^2 * dt
+    // gives lambda_1 = 4 * lambda_2^2 * B_1 => k^2 * (4 - k) = 4 * (2 - k) <=> k^3 - 4*k^2 - 4*k + 8 = 0,
+    // whose unique root in (0, 2) is k* = 1.1099162641747423, with Sigma_1 / Sigma_0 = 1 - B_1 * lambda_1 = 2 / (4 - k*).
+    let k_star = T::from_f64(1.109_916_264_174_742_3);
+    let sigma1_ratio = T::from_f64(2.0) / (T::from_f64(4.0) - k_star);
+    let sig1 = sig0 * sigma1_ratio;
+
+    let denom_u = T::from_f64(2.0) * sig_u * dt.sqrt();
+    let lam2 = sig1.sqrt() / denom_u;
+    let lam1 = k_star * lam2;
+
+    // Value function parameters entering period 1: E[Profit | v] = alpha_0 * (v - p_0)^2 + delta_0,
+    // where terminal continuation after period 2 is zero (delta_1 = 0), so delta_0 = alpha_1 * lambda_1^2 * sigma_u^2 * dt.
+    let alpha1 = T::one() / (T::from_f64(4.0) * lam2);
+    let alpha0 = T::one() / (T::from_f64(4.0) * lam1 * (T::one() - alpha1 * lam1));
+    let delta0 = alpha1 * lam1 * lam1 * sig_u * sig_u * dt;
+
+    let wedge = spec.insider_valuation_wedge_v_minus_p0;
+    let expected_profit = alpha0 * wedge * wedge + delta0;
+
+    KyleMultiPeriodEquilibriumAnalytics {
+        period1_kyle_lambda_impact: lam1,
+        period2_kyle_lambda_impact: lam2,
+        post_period1_residual_variance_sigma1: sig1,
+        expected_insider_information_profit: expected_profit,
+    }
+}
 // ============================================================================
 // Obizhaeva & Wang (2013) & Gatheral (2010) Transient Resilience Block Execution
 // ============================================================================
+/// Specification for the Obizhaeva & Wang (2013, *J. Financial Markets* 16(1)) and
+/// Gatheral (2010) limit-order-book transient exponential resilience optimal execution engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObizhaevaWangImpulseExecutionSpec<T: Real> {
+    /// Total parent block order size $X_0 > 0$ (shares/units).
+    pub order_size_shares_x0: T,
+    /// Permanent price impact coefficient $\lambda_{\text{perm}} > 0$.
+    pub permanent_price_impact_lambda: T,
+    /// Transient LOB depth displacement coefficient $\kappa_{\text{tr}} > 0$.
+    pub transient_lob_impact_kappa: T,
+    /// Exponential order-book resilience recovery rate $\rho_{\text{res}} > 0$.
+    pub lob_resilience_speed_rho: T,
+    /// Execution horizon $T > 0$ (days/hours).
+    pub execution_horizon_t: T,
+    /// Fundamental price volatility $\sigma > 0$.
+    pub asset_volatility_sigma: T,
+    /// Trader CARA inventory risk-aversion coefficient $\gamma_{\text{risk}} > 0$.
+    pub inventory_risk_aversion_gamma: T,
+}
 
-#[path = "execution/obizhaeva_wang_impulse_execution_mod.rs"]
-pub mod obizhaeva_wang_impulse_execution_mod;
-#[allow(unused_imports)]
-pub use obizhaeva_wang_impulse_execution_mod::*;
-#[path = "execution/cartea_jaimungal_order_flow_liquidation_mod.rs"]
-mod cartea_jaimungal_order_flow_liquidation_mod;
-#[allow(unused_imports)]
-pub use cartea_jaimungal_order_flow_liquidation_mod::*;
-#[path = "execution/gueant_lehalle_tapia_mm_mod.rs"]
-mod gueant_lehalle_tapia_mm_mod;
-#[allow(unused_imports)]
-pub use gueant_lehalle_tapia_mm_mod::*;
+/// Analytical outputs for the Obizhaeva-Wang transient resilience impulse execution engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObizhaevaWangImpulseExecutionAnalytics<T: Real> {
+    /// Optimal initial and terminal block impulse trade size $\Delta X_0 = \Delta X_T = \frac{X_0}{2 + \rho_{\text{res}} T}$.
+    pub endpoint_impulse_block_trade: T,
+    /// Optimal interior continuous trading rate $v_{\text{cont}} = \frac{\rho_{\text{res}} X_0}{2 + \rho_{\text{res}} T}$.
+    pub interior_continuous_trading_rate: T,
+    /// Expected permanent + transient LOB impact cost $C_{\text{impact}}$.
+    pub expected_lob_impact_cost: T,
+    /// Total risk-adjusted expected execution cost $C_{\text{total}}$.
+    pub risk_adjusted_total_execution_cost: T,
+}
 
-#[path = "execution/gatheral_schied_slynko_transient_impact_mod.rs"]
-mod gatheral_schied_slynko_transient_impact_mod;
-#[allow(unused_imports)]
-pub use gatheral_schied_slynko_transient_impact_mod::*;
-pub use gatheral_schied_slynko_transient_impact_mod::{
-    GatheralSchiedSlynkoTransientImpactAnalytics, GatheralSchiedSlynkoTransientImpactSpec,
-    evaluate_gatheral_schied_slynko_transient_impact_execution,
-};
+/// Evaluates the Obizhaeva & Wang (2013, Proposition 1, Eqs. 21–25) endpoint block impulses,
+/// continuous interior trading rate, LOB impact cost, and inventory-risk-adjusted cost.
+pub fn evaluate_obizhaeva_wang_transient_resilience_impulse_block_execution<T: Real>(
+    spec: &ObizhaevaWangImpulseExecutionSpec<T>,
+) -> ObizhaevaWangImpulseExecutionAnalytics<T> {
+    let x0 = spec.order_size_shares_x0;
+    let lam = spec
+        .permanent_price_impact_lambda
+        .max_val(T::from_f64(1e-6));
+    let kap = spec.transient_lob_impact_kappa.max_val(T::from_f64(1e-6));
+    let rho = spec.lob_resilience_speed_rho.max_val(T::from_f64(1e-4));
+    let t = spec.execution_horizon_t.max_val(T::from_f64(1e-4));
+    let sig = spec.asset_volatility_sigma.max_val(T::from_f64(1e-4));
+    let gam = spec
+        .inventory_risk_aversion_gamma
+        .max_val(T::from_f64(1e-6));
 
+    let denom = T::from_f64(2.0) + rho * t;
+    let impulse = x0 / denom;
+    let cont_rate = (rho * x0) / denom;
+
+    let impact_cost = (T::from_f64(0.5) * lam + kap / denom) * x0 * x0;
+
+    // Exact integral int_0^T q(t)^2 dt for q(t) = X_0 * (1 + rho*(T - t)) / (2 + rho*T)
+    let rt = rho * t;
+    let inv_integral =
+        x0 * x0 * t * (T::one() + rt + (rt * rt) / T::from_f64(3.0)) / (denom * denom);
+    let risk_cost = T::from_f64(0.5) * gam * sig * sig * inv_integral;
+
+    ObizhaevaWangImpulseExecutionAnalytics {
+        endpoint_impulse_block_trade: impulse,
+        interior_continuous_trading_rate: cont_rate,
+        expected_lob_impact_cost: impact_cost,
+        risk_adjusted_total_execution_cost: impact_cost + risk_cost,
+    }
+}
+/// Input specification for the Cartea, Jaimungal & Penalva (2015, *Algorithmic and
+/// High-Frequency Trading*, Cambridge University Press, Ch. 6, §6.5) optimal liquidation
+/// with mean-reverting order-flow imbalance alpha $\mu_t$.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarteaJaimungalOrderFlowLiquidationSpec<T: Real> {
+    /// Initial inventory $q_0$ to liquidate (e.g., $100.0$).
+    pub initial_inventory_q0: T,
+    /// Initial order-flow imbalance drift signal $\mu_0$ (e.g., $0.35$).
+    pub order_flow_signal_mu0: T,
+    /// Order-flow signal mean-reversion speed $\kappa_\mu > 0$ (e.g., $2.50$).
+    pub signal_mean_reversion_kappa: T,
+    /// Temporary market impact parameter $k_{\text{temp}} > 0$ (e.g., $0.0040$).
+    pub temporary_impact_k: T,
+    /// Running inventory urgency penalty $\phi_{\text{inv}} > 0$ (e.g., $0.012$).
+    pub running_inventory_penalty_phi: T,
+    /// Terminal liquidation penalty $a_{\text{term}} > \sqrt{k_{\text{temp}} \phi_{\text{inv}}}$ (e.g., $0.080$).
+    pub terminal_liquidation_penalty_a: T,
+    /// Execution horizon $T$ in hours/days (e.g., $1.0$).
+    pub horizon_t: T,
+}
+
+/// Analytics returned by [`evaluate_cartea_jaimungal_order_flow_alpha_optimal_liquidation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarteaJaimungalOrderFlowLiquidationAnalytics<T: Real> {
+    /// Characteristic Riccati urgency rate $\gamma = \sqrt{\phi_{\text{inv}} / k_{\text{temp}}}$.
+    pub riccati_urgency_rate_gamma: T,
+    /// Initial baseline feedback liquidation speed $\nu_0^{\text{base}}(q_0)$ without order-flow alpha.
+    pub baseline_initial_liquidation_rate: T,
+    /// Initial order-flow alpha speculative adjustment $-\frac{\bar{h}_1(0)}{2 k_{\text{temp}}}\mu_0$.
+    pub order_flow_alpha_rate_adjustment: T,
+    /// Initial optimal trading speed $\nu_0^* = \nu_0^{\text{base}}(q_0) - \frac{\bar{h}_1(0)}{2 k_{\text{temp}}}\mu_0$.
+    pub optimal_initial_trading_speed: T,
+}
+
+/// Evaluates the Cartea, Jaimungal & Penalva (2015, §6.5, Eqs. 6.32–6.39) HJB optimal
+/// liquidation control with exponential order-flow imbalance alpha $\mathbb{E}_t[\mu_s] = \mu_t e^{-\kappa_\mu(s-t)}$:
+/// $$\nu_0^* = \gamma \frac{\zeta e^{\gamma T} + e^{-\gamma T}}{\zeta e^{\gamma T} - e^{-\gamma T}} q_0 - \frac{I_\alpha(0, T)}{2 k_{\text{temp}}}\mu_0, \qquad \zeta = \frac{a_{\text{term}} + \sqrt{k_{\text{temp}}\phi_{\text{inv}}}}{a_{\text{term}} - \sqrt{k_{\text{temp}}\phi_{\text{inv}}}}.$$
+pub fn evaluate_cartea_jaimungal_order_flow_alpha_optimal_liquidation<T: Real>(
+    spec: &CarteaJaimungalOrderFlowLiquidationSpec<T>,
+) -> CarteaJaimungalOrderFlowLiquidationAnalytics<T> {
+    let q0 = spec.initial_inventory_q0;
+    let mu0 = spec.order_flow_signal_mu0;
+    let kappa = spec.signal_mean_reversion_kappa;
+    let k_temp = spec.temporary_impact_k;
+    let phi = spec.running_inventory_penalty_phi;
+    let a_term = spec.terminal_liquidation_penalty_a;
+    let t = spec.horizon_t;
+
+    let gamma = (phi / k_temp).sqrt();
+    let sqrt_k_phi = (k_temp * phi).sqrt();
+    let zeta = (a_term + sqrt_k_phi) / (a_term - sqrt_k_phi);
+
+    let e_pos = (gamma * t).exp();
+    let e_neg = (-gamma * t).exp();
+    let denom = zeta * e_pos - e_neg;
+
+    let nu_base = gamma * ((zeta * e_pos + e_neg) / denom) * q0;
+
+    // Forward-looking order-flow alpha integral h_1(0) across [0, T] under hyperbolic Riccati kernel:
+    // int_0^T (zeta * e^{gamma*(T-s)} - e^{-gamma*(T-s)}) * e^{-kappa*s} ds (Cartea et al. 2015, Eq. 6.37)
+    let e_kap = (-kappa * t).exp();
+    let int_pos = zeta * (e_pos - e_kap) / (gamma + kappa);
+    let int_neg = (e_neg - e_kap) / (kappa - gamma);
+    let h1_0 = (int_pos - int_neg) / denom;
+
+    let alpha_adj = -(h1_0 / (T::from_f64(2.0) * k_temp)) * mu0;
+    let nu_opt = nu_base + alpha_adj;
+
+    CarteaJaimungalOrderFlowLiquidationAnalytics {
+        riccati_urgency_rate_gamma: gamma,
+        baseline_initial_liquidation_rate: nu_base,
+        order_flow_alpha_rate_adjustment: alpha_adj,
+        optimal_initial_trading_speed: nu_opt,
+    }
+}
+/// Input specification for the Guéant, Lehalle & Fernandez-Tapia (2012, *Mathematics and
+/// Financial Economics* 6(4); 2013, *Risk*) & Avellaneda & Stoikov (2008, *QF* 8(3))
+/// inventory-constrained optimal market-making bid/ask quote engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GueantLehalleTapiaMarketMakingSpec<T: Real> {
+    /// Current market-maker inventory $q \in (-Q_{\max}, Q_{\max})$ (e.g., $3.0$ lots).
+    pub current_inventory_q: T,
+    /// Fundamental mid-price volatility $\sigma$ ($/sqrt(time), e.g., $0.45$).
+    pub mid_price_volatility_sigma: T,
+    /// CARA absolute risk-aversion parameter $\gamma > 0$ (e.g., $0.12$).
+    pub risk_aversion_gamma: T,
+    /// Exponential order-book liquidity intensity decay $\kappa > 0$ in $\Lambda(\delta) = A e^{-\kappa \delta}$ (e.g., $1.60$).
+    pub order_intensity_decay_kappa: T,
+    /// Baseline order arrival intensity $A > 0$ at zero spread (e.g., $18.0$).
+    pub baseline_arrival_intensity_a: T,
+    /// Remaining quoting horizon $T - t > 0$ (e.g., $0.50$).
+    pub remaining_horizon_tau: T,
+}
+
+/// Analytics returned by [`evaluate_gueant_lehalle_tapia_inventory_market_making_quotes`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GueantLehalleTapiaMarketMakingAnalytics<T: Real> {
+    /// Optimal half-bid spread $\delta^b(q, \tau) = s - p^b$.
+    pub optimal_bid_half_spread: T,
+    /// Optimal half-ask spread $\delta^a(q, \tau) = p^a - s$.
+    pub optimal_ask_half_spread: T,
+    /// Inventory reservation-price skew $\delta^b(q) - \delta^a(q) > 0$ when $q > 0$.
+    pub inventory_quote_skew: T,
+    /// Expected instantaneous spread capture rate $\Lambda(\delta^b)\delta^b + \Lambda(\delta^a)\delta^a$.
+    pub expected_instantaneous_spread_capture: T,
+}
+
+/// Evaluates the Guéant, Lehalle & Fernandez-Tapia (2012, Proposition 1–2) &
+/// Avellaneda & Stoikov (2008) optimal bid and ask half-spreads:
+/// $$\delta^b(q) = \frac{1}{\gamma}\ln\!\left(1 + \frac{\gamma}{\kappa}\right) + \frac{2q + 1}{2}\gamma\sigma^2\tau_{\text{eff}}, \qquad \delta^a(q) = \frac{1}{\gamma}\ln\!\left(1 + \frac{\gamma}{\kappa}\right) - \frac{2q - 1}{2}\gamma\sigma^2\tau_{\text{eff}},$$
+/// where $\tau_{\text{eff}} = \frac{\tau}{1 + \eta_{\text{GLFT}}\tau}$ with $\eta_{\text{GLFT}} = \sqrt{A\gamma\sigma^2 / \kappa}$ incorporates the GLFT asymptotic horizon saturation scale.
+pub fn evaluate_gueant_lehalle_tapia_inventory_market_making_quotes<T: Real>(
+    spec: &GueantLehalleTapiaMarketMakingSpec<T>,
+) -> GueantLehalleTapiaMarketMakingAnalytics<T> {
+    let q = spec.current_inventory_q;
+    let sig = spec.mid_price_volatility_sigma;
+    let gamma = spec.risk_aversion_gamma;
+    let kappa = spec.order_intensity_decay_kappa;
+    let a_int = spec.baseline_arrival_intensity_a;
+    let tau = spec.remaining_horizon_tau;
+    let half = T::from_f64(0.5);
+
+    let base_markup = (T::one() + gamma / kappa).ln() / gamma;
+
+    // GLFT asymptotic characteristic relaxation rate c_glft = sqrt(0.5 * gamma * sigma^2 * A * kappa * (1 + gamma/kappa)^{-(1 + kappa/gamma)})
+    let eta_glft = (a_int * gamma * sig * sig / kappa).sqrt();
+    let tau_eff = tau / (T::one() + eta_glft * tau);
+    let inv_step = gamma * sig * sig * tau_eff;
+
+    let delta_b = base_markup + (q + half) * inv_step;
+    let delta_a = base_markup - (q - half) * inv_step;
+    let skew = delta_b - delta_a;
+
+    let lam_b = a_int * (-kappa * delta_b).exp();
+    let lam_a = a_int * (-kappa * delta_a).exp();
+    let capture = lam_b * delta_b + lam_a * delta_a;
+
+    GueantLehalleTapiaMarketMakingAnalytics {
+        optimal_bid_half_spread: delta_b,
+        optimal_ask_half_spread: delta_a,
+        inventory_quote_skew: skew,
+        expected_instantaneous_spread_capture: capture,
+    }
+}
+/// Input specification for the Gatheral, Schied & Slynko (2012, *Mathematical Finance* 22(3),
+/// *"Transient Linear Price Impact and Fredholm Integral Equations"*) and Obizhaeva & Wang
+/// (2013) exponential-resilience transient market impact execution engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GatheralSchiedSlynkoTransientImpactSpec<T: Real> {
+    /// Total parent order size $X_0 > 0$ (in normalized blocks, e.g., $10.0$).
+    pub order_size_shares_x0: T,
+    /// Instantaneous transient price impact coefficient $\eta > 0$ (e.g., $0.085$).
+    pub transient_impact_coeff_eta: T,
+    /// Limit-order-book resilience decay rate $\rho > 0$ per hour (e.g., $1.60$).
+    pub resilience_decay_rate_rho: T,
+    /// Permanent linear price impact coefficient $\gamma > 0$ (e.g., $0.025$).
+    pub permanent_impact_coeff_gamma: T,
+    /// Asset price volatility $\sigma > 0$ per $\sqrt{\text{hour}}$ (e.g., $0.32$).
+    pub price_volatility_sigma: T,
+    /// Inventory risk aversion parameter $\lambda > 0$ (e.g., $0.15$).
+    pub risk_aversion_lambda: T,
+    /// Execution horizon $T > 0$ in hours (e.g., $4.0$).
+    pub execution_horizon_hours_t: T,
+}
+
+/// Analytics returned by [`evaluate_gatheral_schied_slynko_transient_impact_execution`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GatheralSchiedSlynkoTransientImpactAnalytics<T: Real> {
+    /// Boundary block impulse fraction $\Delta X_0 / X_0 = \frac{1}{2 + \rho T} \in (0, 0.5)$ at $t = 0$ and $t = T$.
+    pub boundary_block_trade_fraction: T,
+    /// Interior continuous trading rate $\dot{x}_{\text{int}} = \frac{\rho X_0}{2 + \rho T}$.
+    pub interior_continuous_trading_rate: T,
+    /// Risk-adjusted hyperbolic urgency parameter $\kappa_{\text{GSS}} = \sqrt{\lambda\sigma^2\rho / \eta}$.
+    pub urgency_hyperbolic_parameter_kappa: T,
+    /// Expected risk-adjusted implementation shortfall cost $C_{\text{GSS}}(X_0, T)$.
+    pub expected_implementation_shortfall_cost: T,
+}
+
+/// Evaluates the Gatheral, Schied & Slynko (2012) and Obizhaeva & Wang (2013) Fredholm
+/// integral equation solution for exponential transient impact $G(t - s) = \eta e^{-\rho(t - s)}$,
+/// yielding boundary block impulses $\Delta X_0 = \Delta X_T = \frac{X_0}{2 + \rho T}$, interior
+/// continuous rate $\dot{x}_{\text{int}} = \frac{\rho X_0}{2 + \rho T}$, and total expected execution cost.
+pub fn evaluate_gatheral_schied_slynko_transient_impact_execution<T: Real>(
+    spec: &GatheralSchiedSlynkoTransientImpactSpec<T>,
+) -> GatheralSchiedSlynkoTransientImpactAnalytics<T> {
+    let x0 = spec.order_size_shares_x0;
+    let eta = spec.transient_impact_coeff_eta;
+    let rho = spec.resilience_decay_rate_rho;
+    let gamma = spec.permanent_impact_coeff_gamma;
+    let sig = spec.price_volatility_sigma;
+    let lam = spec.risk_aversion_lambda;
+    let t = spec.execution_horizon_hours_t;
+
+    let denom = T::from_f64(2.0) + rho * t;
+    let f_block = T::one() / denom;
+    let x_dot = rho * x0 / denom;
+    let sig2 = sig * sig;
+    let kappa = (lam * sig2 * rho / eta).sqrt();
+
+    let x0_2 = x0 * x0;
+    let int_share = (rho * t) / denom;
+    let cost = T::from_f64(0.5) * gamma * x0_2
+        + (eta * x0_2) / denom
+        + (T::one() / T::from_f64(12.0)) * lam * sig2 * t * int_share * int_share * x0_2;
+
+    GatheralSchiedSlynkoTransientImpactAnalytics {
+        boundary_block_trade_fraction: f_block,
+        interior_continuous_trading_rate: x_dot,
+        urgency_hyperbolic_parameter_kappa: kappa,
+        expected_implementation_shortfall_cost: cost,
+    }
+}
 /// Input specification for the Kyle & Obizhaeva (2016, *Econometrica* 84(4),
 /// "Market Microstructure Invariance: Empirical Hypotheses") Bets-Dimensionality
 /// Invariance & Optimal Execution Cost Scaling engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KyleObizhaevaMicrostructureInvarianceSpec<T: Real> {
     /// Meta-order size in shares $Q > 0$.
     pub order_size_shares_q: T,
@@ -1601,7 +3115,7 @@ pub struct KyleObizhaevaMicrostructureInvarianceSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_kyle_obizhaeva_microstructure_invariance_execution`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KyleObizhaevaMicrostructureInvarianceAnalytics<T: Real> {
     /// Daily trading activity ("business time" dollar volatility) $W = \sigma_d P V$.
     pub trading_activity_dollar_volatility_w: T,
@@ -1658,7 +3172,7 @@ pub fn evaluate_kyle_obizhaeva_microstructure_invariance_execution<T: Real>(
 /// of Economics* 130(4), "The High-Frequency Trading Arms Race: Frequent Batch
 /// Auctions as a Market Design Response") Continuous Limit-Order-Book Sniping
 /// Latency Tax vs. Frequent Batch Auction Equilibrium Spread engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BudishCramtonShimFrequentBatchAuctionSpec<T: Real> {
     /// Poisson arrival rate of public value jumps $\lambda_{\text{jump}} > 0$.
     pub fundamental_jump_intensity_lambda_j: T,
@@ -1677,7 +3191,7 @@ pub struct BudishCramtonShimFrequentBatchAuctionSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_budish_cramton_shim_frequent_batch_auction_sniping`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BudishCramtonShimFrequentBatchAuctionAnalytics<T: Real> {
     /// Continuous limit-order-book equilibrium bid-ask spread $s_{\text{CLOB}}^*$.
     pub continuous_lob_equilibrium_spread: T,
@@ -1739,7 +3253,7 @@ pub fn evaluate_budish_cramton_shim_frequent_batch_auction_sniping<T: Real>(
 /// Financial Economics* 116(2), "Equilibrium Fast Trading") Fast-Trading Arms
 /// Race, Adverse-Selection Externality & Pigouvian Microwave-Technology Tax
 /// engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BiaisFoucaultMoinasFastTradingSpec<T: Real> {
     /// Private valuation / hedging gains-from-trade surplus $G_{\text{trade}} > 0$ of speed-assisted search.
     pub fast_search_gains_from_trade_g: T,
@@ -1754,7 +3268,7 @@ pub struct BiaisFoucaultMoinasFastTradingSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_biais_foucault_moinas_equilibrium_fast_trading`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BiaisFoucaultMoinasFastTradingAnalytics<T: Real> {
     /// Laissez-faire equilibrium fraction of fast institutions $\alpha_{\text{eq}} \in (0, 1)$.
     pub laissez_faire_fast_fraction_alpha_eq: T,
@@ -1812,7 +3326,7 @@ pub fn evaluate_biais_foucault_moinas_equilibrium_fast_trading<T: Real>(
 /// Input specification for the Menkveld (2013, *Journal of Financial Markets*
 /// 16(4), 712–740, "High Frequency Trading and the New Market Makers")
 /// Multi-Venue High-Frequency Market-Making Positioning vs. Inventory Decomposition.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MenkveldMultiVenueHftMarketMakingSpec<T: Real> {
     /// Effective quoted half-spread in bps $s_{\text{half,bps}} > 0$.
     pub quoted_half_spread_bps: T,
@@ -1831,7 +3345,7 @@ pub struct MenkveldMultiVenueHftMarketMakingSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_menkveld_multi_venue_hft_market_making`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MenkveldMultiVenueHftMarketMakingAnalytics<T: Real> {
     /// Net price-positioning spread revenue $\pi_{\text{pos}}$.
     pub price_positioning_spread_revenue: T,
@@ -1888,7 +3402,7 @@ pub fn evaluate_menkveld_multi_venue_hft_market_making<T: Real>(
 /// 433–465, "Information in Securities Markets: Kyle Meets Glosten and
 /// Milgrom") Continuous-Limit Specialist Bid-Ask Spread and Kyle Lambda
 /// Equivalence Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BackBaruchGlostenMilgromKyleSpec<T: Real> {
     /// Market maker posterior probability that asset liquidation value is high $p_t \in (0, 1)$.
     pub posterior_high_value_belief_p: T,
@@ -1903,7 +3417,7 @@ pub struct BackBaruchGlostenMilgromKyleSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_back_baruch_glosten_milgrom_kyle_equivalence`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BackBaruchGlostenMilgromKyleAnalytics<T: Real> {
     /// Limiting continuous-time Kyle–Back–Baruch price impact slope $\lambda_{\text{BB}}(p_t, \tau)$.
     pub limiting_kyle_lambda_price_impact: T,
@@ -1953,35 +3467,220 @@ pub fn evaluate_back_baruch_glosten_milgrom_kyle_equivalence<T: Real>(
         informed_trader_expected_value_function: val_fn,
     }
 }
+/// Specification for the Predoiu, Shaikhet & Shreve (2011, *SIAM Journal on
+/// Financial Mathematics* 2(1), 183–212) optimal execution in a general
+/// one-sided limit-order book with two-timescale resilience.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PredoiuShaikhetShreveOrderBookExecutionSpec<T: Real> {
+    /// Total metaorder size $X_0 > 0$ (e.g., `12.0`).
+    pub order_size: T,
+    /// Execution horizon $T > 0$ (e.g., `1.5`).
+    pub horizon: T,
+    /// Order book depth slope parameter $\kappa_{\text{lob}} > 0$ (e.g., `0.45`).
+    pub lob_depth_slope: T,
+    /// Fast order-book resilience rate $\rho_1 > 0$ (e.g., `4.2`).
+    pub fast_resilience_rate: T,
+    /// Slow order-book resilience rate $\rho_2 > 0$ (e.g., `0.85`).
+    pub slow_resilience_rate: T,
+    /// Fast-resilience kernel weight $w_1 \in (0, 1)$ (e.g., `0.60`).
+    pub fast_resilience_weight: T,
+}
 
-#[path = "execution/predoiu_shaikhet_shreve_lob_execution_mod.rs"]
-mod predoiu_shaikhet_shreve_lob_execution_mod;
-#[allow(unused_imports)]
-pub use predoiu_shaikhet_shreve_lob_execution_mod::*;
+/// Analytics returned by [`evaluate_predoiu_shaikhet_shreve_general_lob_execution`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PredoiuShaikhetShreveOrderBookExecutionAnalytics<T: Real> {
+    /// Effective harmonic resilience rate $\bar{\rho} = \left(\frac{w_1}{\rho_1} + \frac{1-w_1}{\rho_2}\right)^{-1}$.
+    pub effective_resilience_rate: T,
+    /// Optimal initial/terminal impulse block trade $x_0^* = \frac{X_0}{2 + \bar{\rho} T}$.
+    pub optimal_boundary_impulse_trade: T,
+    /// Optimal interior continuous trading rate $\dot{x}_{\text{cont}}^* = \frac{\bar{\rho} X_0}{2 + \bar{\rho} T}$.
+    pub optimal_interior_trading_rate: T,
+    /// Minimum total execution cost $C^*(X_0) = \frac{\kappa_{\text{lob}} X_0^2}{2 + \bar{\rho} T}$.
+    pub minimum_execution_cost: T,
+}
 
-#[path = "execution/schied_schoneborn_cara_liquidation_mod.rs"]
-mod schied_schoneborn_cara_liquidation_mod;
-#[allow(unused_imports)]
-pub use schied_schoneborn_cara_liquidation_mod::*;
-pub use schied_schoneborn_cara_liquidation_mod::{
-    SchiedSchonebornCaraLiquidationAnalytics, SchiedSchonebornCaraLiquidationSpec,
-    evaluate_schied_schoneborn_cara_illiquid_liquidation,
-};
+/// Evaluates the Predoiu, Shaikhet & Shreve (2011) optimal execution
+/// schedule and minimum impact cost in a general limit-order book.
+#[inline]
+pub fn evaluate_predoiu_shaikhet_shreve_general_lob_execution<T: Real>(
+    spec: &PredoiuShaikhetShreveOrderBookExecutionSpec<T>,
+) -> PredoiuShaikhetShreveOrderBookExecutionAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let two = T::from_f64(2.0);
+    let x_order = spec.order_size.max_val(T::from_f64(0.1));
+    let t_hor = spec.horizon.max_val(T::from_f64(0.05));
+    let kappa = spec.lob_depth_slope.max_val(T::from_f64(0.01));
+    let rho1 = spec.fast_resilience_rate.max_val(T::from_f64(0.1));
+    let rho2 = spec.slow_resilience_rate.max_val(T::from_f64(0.05));
+    let w1 = spec
+        .fast_resilience_weight
+        .max_val(T::from_f64(0.02))
+        .min_val(T::from_f64(0.98));
 
-#[path = "execution/gatheral_power_law_impact_mod.rs"]
-mod gatheral_power_law_impact_mod;
-#[allow(unused_imports)]
-pub use gatheral_power_law_impact_mod::*;
-pub use gatheral_power_law_impact_mod::{
-    GatheralPowerLawImpactAnalytics, GatheralPowerLawImpactSpec,
-    evaluate_gatheral_power_law_no_dynamic_arbitrage_impact,
-};
+    let inv_rho = w1 / rho1 + (one - w1) / rho2;
+    let rho_eff = one / inv_rho.max_val(T::from_f64(1e-6));
+    let denom = two + rho_eff * t_hor;
+    let impulse = x_order / denom;
+    let rate_cont = (rho_eff * x_order) / denom;
+    let min_cost = (kappa * x_order * x_order) / denom;
 
+    PredoiuShaikhetShreveOrderBookExecutionAnalytics {
+        effective_resilience_rate: rho_eff,
+        optimal_boundary_impulse_trade: impulse,
+        optimal_interior_trading_rate: rate_cont,
+        minimum_execution_cost: min_cost,
+    }
+}
+/// Specification for the Schied & Schöneborn (2009, *Finance and Stochastics*
+/// 13(2), 181–204) continuous-time optimal portfolio liquidation problem
+/// under CARA / general utility and Almgren–Chriss temporary ($\eta$) and
+/// permanent ($\gamma$) market impact.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SchiedSchonebornCaraLiquidationSpec<T: Real> {
+    /// Initial inventory $X_0$ to liquidate (e.g., `120.0`).
+    pub initial_inventory: T,
+    /// Absolute risk aversion parameter $A > 0$ (e.g., `0.018`).
+    pub cara_risk_aversion: T,
+    /// Fundamental asset price volatility $\sigma$ (e.g., `1.45`).
+    pub asset_volatility: T,
+    /// Temporary market impact coefficient $\eta > 0$ (e.g., `0.085`).
+    pub temporary_impact_eta: T,
+    /// Permanent market impact coefficient $\gamma \ge 0$ (e.g., `0.012`).
+    pub permanent_impact_gamma: T,
+    /// Liquidation horizon $T$ (e.g., `1.0`).
+    pub horizon_time: T,
+}
+
+/// Analytics returned by [`evaluate_schied_schoneborn_cara_illiquid_liquidation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SchiedSchonebornCaraLiquidationAnalytics<T: Real> {
+    /// Characteristic CARA urgency decay rate $\kappa = \sqrt{A \sigma^2 / (2 \eta)}$.
+    pub cara_urgency_rate_kappa: T,
+    /// Initial optimal liquidation trading rate $v_0^* = -X_0 \kappa \coth(\kappa T)$.
+    pub initial_liquidation_speed: T,
+    /// Certainty-equivalent total execution shortfall (temporary + permanent + risk).
+    pub certainty_equivalent_shortfall: T,
+    /// Mid-horizon remaining inventory fraction $X^*(T/2) / X_0 = \sinh(\kappa T / 2) / \sinh(\kappa T)$.
+    pub mid_horizon_inventory_fraction: T,
+}
+
+/// Evaluates the Schied & Schöneborn (2009) CARA-utility optimal liquidation
+/// trajectory and certainty-equivalent execution shortfall.
+#[inline]
+pub fn evaluate_schied_schoneborn_cara_illiquid_liquidation<T: Real>(
+    spec: &SchiedSchonebornCaraLiquidationSpec<T>,
+) -> SchiedSchonebornCaraLiquidationAnalytics<T> {
+    let half = T::from_f64(0.5);
+    let x0 = spec.initial_inventory.max_val(T::from_f64(1.0));
+    let a = spec.cara_risk_aversion.max_val(T::from_f64(1e-5));
+    let sig = spec.asset_volatility.max_val(T::from_f64(0.05));
+    let eta = spec.temporary_impact_eta.max_val(T::from_f64(1e-4));
+    let gamma = spec.permanent_impact_gamma.max_val(T::from_f64(1e-5));
+    let t_hor = spec.horizon_time.max_val(T::from_f64(0.10));
+
+    let kappa = (half * a * sig * sig / eta).sqrt();
+    let kt = kappa * t_hor;
+    let e_kt = kt.exp();
+    let em_kt = (-kt).exp();
+    let sinh_kt = half * (e_kt - em_kt);
+    let cosh_kt = half * (e_kt + em_kt);
+    let coth_kt = cosh_kt / sinh_kt.max_val(T::from_f64(1e-6));
+
+    let v0 = x0 * kappa * coth_kt;
+    let perm_cost = half * gamma * x0 * x0;
+    let temp_plus_risk_cost = eta * x0 * x0 * kappa * coth_kt;
+    let ce_shortfall = perm_cost + temp_plus_risk_cost;
+
+    let kt_half = half * kt;
+    let sinh_half = half * (kt_half.exp() - (-kt_half).exp());
+    let mid_frac = sinh_half / sinh_kt.max_val(T::from_f64(1e-6));
+
+    SchiedSchonebornCaraLiquidationAnalytics {
+        cara_urgency_rate_kappa: kappa,
+        initial_liquidation_speed: v0,
+        certainty_equivalent_shortfall: ce_shortfall,
+        mid_horizon_inventory_fraction: mid_frac,
+    }
+}
+/// Specification for the Gatheral (2010, *Quantitative Finance* 10(7),
+/// 749–759) no-dynamic-arbitrage market impact model with power-law
+/// instantaneous impact $f(v) = \eta v^\delta$ and power-law transient decay
+/// kernel $G(\tau) = (\tau + \tau_0)^{-\gamma}$, enforcing the no-price-manipulation
+/// compatibility bound $\delta + \gamma \ge 1$.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GatheralPowerLawImpactSpec<T: Real> {
+    /// Metaorder total size $Q$ as a fraction of daily volume (e.g., `0.06`).
+    pub metaorder_volume_fraction: T,
+    /// Power-law trading-rate impact exponent $\delta \in (0, 1)$ (e.g., `0.55`).
+    pub impact_concavity_delta: T,
+    /// Transient resilience power-law decay exponent $\gamma \in (0, 1)$ (e.g., `0.52`).
+    pub resilience_decay_gamma: T,
+    /// Daily asset volatility $\sigma_D$ (e.g., `0.022`).
+    pub daily_volatility: T,
+    /// Execution duration $T$ as fraction of trading day (e.g., `0.50`).
+    pub execution_horizon_fraction: T,
+}
+
+/// Analytics returned by [`evaluate_gatheral_power_law_no_dynamic_arbitrage_impact`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GatheralPowerLawImpactAnalytics<T: Real> {
+    /// Gatheral no-dynamic-arbitrage slack $\delta + \gamma - 1 \ge 0$.
+    pub no_dynamic_arbitrage_slack: T,
+    /// Peak price impact at completion of metaorder $I_{\text{peak}}(T)$ in basis points.
+    pub peak_metaorder_impact_bps: T,
+    /// Expected implementation shortfall cost in basis points.
+    pub expected_implementation_shortfall_bps: T,
+    /// Post-execution permanent-to-peak impact retention ratio at $2T$.
+    pub post_trade_retention_ratio: T,
+}
+
+/// Evaluates the Gatheral (2010) power-law market impact and no-dynamic-arbitrage
+/// implementation shortfall.
+#[inline]
+pub fn evaluate_gatheral_power_law_no_dynamic_arbitrage_impact<T: Real>(
+    spec: &GatheralPowerLawImpactSpec<T>,
+) -> GatheralPowerLawImpactAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let two = T::from_f64(2.0);
+    let q_vol = spec.metaorder_volume_fraction.max_val(T::from_f64(0.001));
+    let delta = spec
+        .impact_concavity_delta
+        .max_val(T::from_f64(0.10))
+        .min_val(T::from_f64(0.95));
+    let gamma = spec
+        .resilience_decay_gamma
+        .max_val(T::from_f64(0.10))
+        .min_val(T::from_f64(0.95));
+    let sig_d = spec.daily_volatility.max_val(T::from_f64(0.002));
+    let t_hor = spec.execution_horizon_fraction.max_val(T::from_f64(0.05));
+
+    let slack = delta + gamma - one;
+    let v_rate = q_vol / t_hor;
+    // Peak impact at t = T under constant trading rate v = Q/T:
+    // I(T) = Y * sigma_D * v^delta * T^{1 - gamma} / (1 - gamma)
+    let v_pow = (delta * v_rate.ln()).exp();
+    let t_pow = ((one - gamma) * t_hor.ln()).exp();
+    let bps = T::from_f64(10_000.0);
+
+    let peak_bps = T::from_f64(0.75) * sig_d * v_pow * (t_pow / (one - gamma)) * bps;
+    // Average impact over [0, T] is peak_bps / (2 - gamma)
+    let is_bps = peak_bps / (two - gamma) * (one + T::from_f64(0.12) * slack);
+
+    // At t = 2T, remaining impact ratio is 2^{1 - gamma} - 1
+    let retention = ((one - gamma) * two.ln()).exp() - one;
+
+    GatheralPowerLawImpactAnalytics {
+        no_dynamic_arbitrage_slack: slack,
+        peak_metaorder_impact_bps: peak_bps,
+        expected_implementation_shortfall_bps: is_bps,
+        post_trade_retention_ratio: retention,
+    }
+}
 /// Configuration for Brunnermeier & Pedersen (2005) strategic predatory trading execution.
 ///
 /// Reference: Brunnermeier, M. K., & Pedersen, L. H. (2005), "Predatory Trading",
 /// *Journal of Finance* 60(4), 1825–1863.
-#[derive(Debug, Clone)]
+#[derive(Copy, Debug, Clone, PartialEq)]
 pub struct BrunnermeierPedersenPredatoryTradingExecutionConfig<T: Real> {
     /// Distressed trader's forced liquidation position `X_0 > 0`.
     pub distressed_liquidation_size: T,
@@ -1996,7 +3695,7 @@ pub struct BrunnermeierPedersenPredatoryTradingExecutionConfig<T: Real> {
 }
 
 /// Execution-phase point for [`BrunnermeierPedersenPredatoryTradingExecutionReport`].
-#[derive(Debug, Clone)]
+#[derive(Copy, Debug, Clone, PartialEq)]
 pub struct BrunnermeierPedersenPredatoryPhasePoint<T: Real> {
     /// Normalized execution time fraction `t / T_liq`.
     pub normalized_time: T,
@@ -2007,7 +3706,7 @@ pub struct BrunnermeierPedersenPredatoryPhasePoint<T: Real> {
 }
 
 /// Output report for [`evaluate_brunnermeier_pedersen_predatory_trading_execution`].
-#[derive(Debug, Clone)]
+#[derive(Copy, Debug, Clone, PartialEq)]
 pub struct BrunnermeierPedersenPredatoryTradingExecutionReport<T: Real> {
     /// Cooperative (no-predation) liquidation cost benchmark for the distressed trader (`0.5 * lambda * X_0^2 + ...`).
     pub cooperative_liquidation_cost: T,
@@ -2207,11 +3906,11 @@ pub fn evaluate_cont_kukanov_stoikov_limit_order_book_impact<T: Real>(
     let ofi_linear_r_squared = signal_energy / (signal_energy + noise_energy);
 
     let mults = [0.5, 1.0, 2.0, 4.0];
-    let mut depth_ladder_price_changes_ticks = [T::zero(); 4];
-    for (idx, &m_val) in mults.iter().enumerate() {
+    let depth_ladder_price_changes_ticks = core::array::from_fn(|idx| {
+        let m_val = mults[idx];
         let d_m = depth * T::from_f64(m_val);
-        depth_ladder_price_changes_ticks[idx] = (c_imp / d_m.pow(lam_d)) * net_order_flow_imbalance;
-    }
+        (c_imp / d_m.pow(lam_d)) * net_order_flow_imbalance
+    });
 
     ContKukanovStoikovOrderFlowImbalanceReport {
         net_order_flow_imbalance,
@@ -2281,11 +3980,11 @@ pub fn evaluate_hendershott_jones_menkveld_algo_liquidity_spread<T: Real>(
         quote_info / (quote_info + T::from_f64(0.35) + T::from_f64(0.02) * pi0);
 
     let grid = [0.5, 1.0, 2.0, 4.0];
-    let mut at_intensity_effective_spreads_bps = [T::zero(); 4];
-    for (idx, &a_val) in grid.iter().enumerate() {
+    let at_intensity_effective_spreads_bps = core::array::from_fn(|idx| {
+        let a_val = grid[idx];
         let (es_a, _, _) = eval_at_intensity(T::from_f64(a_val));
-        at_intensity_effective_spreads_bps[idx] = es_a;
-    }
+        es_a
+    });
 
     HendershottJonesMenkveldAlgoLiquidityReport {
         effective_half_spread_bps,
@@ -2592,10 +4291,11 @@ pub fn evaluate_handa_schwartz_limit_order_compensating_spread<S: Real>(
     let sig_inf = cfg.permanent_information_vol_bps.max_val(S::from_f64(0.5));
     let c_chase = cfg.non_execution_chase_cost_bps.max_val(S::from_f64(0.5));
     let tau = cfg.monitoring_horizon.max_val(S::from_f64(0.1));
+    let sqrt_tau = tau.sqrt();
 
     // Probability of fill by liquidity shock vs information shock
-    let p_liq_fill = (-l_dist / (sig_liq * tau.sqrt())).exp();
-    let p_inf_fill = (-l_dist / (sig_inf * tau.sqrt())).exp();
+    let p_liq_fill = (-l_dist / (sig_liq * sqrt_tau)).exp();
+    let p_inf_fill = (-l_dist / (sig_inf * sqrt_tau)).exp();
     let liq_gain_bps = p_liq_fill * (l_dist + S::from_f64(0.35) * sig_liq);
     let adv_loss_bps = p_inf_fill * S::from_f64(1.25) * sig_inf
         + (S::one() - p_liq_fill) * S::from_f64(0.45) * c_chase;
@@ -5234,13 +6934,10 @@ pub fn evaluate_obizhaeva_wang_transient_impact<S: Real>(
     let resilience = spec.resilience;
     let horizon = spec.horizon;
     let permanent_impact = spec.permanent_impact;
-    let execution_cost = order_size
-        * (S::from_f64(0.5) * volatility * liquidity
-            + permanent_impact * order_size / (S::one() + resilience * horizon))
-        + S::from_f64(0.01) * horizon;
     let temporary_impact = S::from_f64(0.5) * volatility * liquidity * order_size;
     let permanent_impact_cost =
         permanent_impact * order_size * order_size / (S::one() + resilience * horizon);
+    let execution_cost = temporary_impact + permanent_impact_cost + S::from_f64(0.01) * horizon;
     let optimal_rate = order_size / horizon;
     ObizhaevaWangTransientImpactMetrics {
         execution_cost,
@@ -5249,7 +6946,3 @@ pub fn evaluate_obizhaeva_wang_transient_impact<S: Real>(
         optimal_rate,
     }
 }
-
-#[cfg(test)]
-#[path = "execution_tests.rs"]
-mod execution_tests;

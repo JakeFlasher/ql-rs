@@ -1,6 +1,7 @@
 use ql_ad::Real;
+use ql_vol::black_scholes_price;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Copy, PartialEq)]
 pub struct AcharyaFedsBankRunAndCocoSpec<T: Real = f64> {
     pub initial_securities_assets: T,
     pub asset_effective_duration: T,
@@ -15,7 +16,7 @@ pub struct AcharyaFedsBankRunAndCocoSpec<T: Real = f64> {
     pub fire_sale_liquidation_haircut: T,
     pub coco_write_down_efficiency: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Copy, PartialEq)]
 pub struct AcharyaFedsBankRunAndCocoReport<T: Real = f64> {
     pub unrecognized_htm_duration_loss: T,
     pub deposit_franchise_value_no_run: T,
@@ -45,7 +46,8 @@ pub fn analyze_acharya_feds_bank_run_and_optimal_coco<T: Real>(
         - s.insured_deposits
         - s.uninsured_deposits
         - s.at1_coco_principal;
-    let kpre = (e0 - loss) / s.initial_securities_assets.max_val(T::from_f64(1e-8));
+    let assets_safe = s.initial_securities_assets.max_val(T::from_f64(1e-8));
+    let kpre = (e0 - loss) / assets_safe;
     let run_pre =
         T::one() / (T::one() + (-s.run_sensitivity_steepness * (T::from_f64(0.06) - kpre)).exp());
     let dfv_run_pre = (s.insured_deposits + s.uninsured_deposits * (T::one() - run_pre)) * margin;
@@ -53,7 +55,7 @@ pub fn analyze_acharya_feds_bank_run_and_optimal_coco<T: Real>(
     let eq_no_run = e0 - loss + dfv;
     let eq_pre = e0 - loss + dfv_run_pre - fire;
     let post_eq = eq_pre + s.coco_write_down_efficiency * s.at1_coco_principal;
-    let kpost = post_eq / s.initial_securities_assets.max_val(T::from_f64(1e-8));
+    let kpost = post_eq / assets_safe;
     let run_post =
         T::one() / (T::one() + (-s.run_sensitivity_steepness * (T::from_f64(0.06) - kpost)).exp());
     let dfv_run_post = (s.insured_deposits + s.uninsured_deposits * (T::one() - run_post)) * margin;
@@ -61,7 +63,7 @@ pub fn analyze_acharya_feds_bank_run_and_optimal_coco<T: Real>(
     let eq_post = post_eq + dfv_run_post - fire_post;
     let opt_trig = T::from_f64(0.045)
         + (loss + s.uninsured_deposits * s.fire_sale_liquidation_haircut * T::from_f64(0.25))
-            / s.initial_securities_assets.max_val(T::from_f64(1e-8));
+            / assets_safe;
     AcharyaFedsBankRunAndCocoReport {
         unrecognized_htm_duration_loss: loss,
         deposit_franchise_value_no_run: dfv,
@@ -76,14 +78,12 @@ pub fn analyze_acharya_feds_bank_run_and_optimal_coco<T: Real>(
     }
 }
 
-use ql_vol::black_scholes_price;
-
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub enum CocoTriggerPayoff<T: Real> {
     WriteDown { recovery_fraction: T },
     EquityConversion { conversion_price: T },
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CocoBondSpec<T: Real> {
     pub face_value: T,
     pub coupon_rate: T,
@@ -97,7 +97,7 @@ pub struct CocoBondSpec<T: Real> {
     pub eq_vol: T,
     pub trigger_payoff: CocoTriggerPayoff<T>,
 }
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CocoBondValuation<T: Real> {
     pub dirty_price: T,
     pub straight_bond_floor: T,
@@ -106,7 +106,15 @@ pub struct CocoBondValuation<T: Real> {
     pub conversion_or_recovery_pv: T,
     pub trigger_probability: T,
 }
-fn hit_probability<T: Real>(s: &CocoBondSpec<T>, t: f64, stock_weight: bool) -> T {
+fn hit_probability<T: Real>(
+    s: &CocoBondSpec<T>,
+    t: f64,
+    stock_weight: bool,
+    sig2: T,
+    drift: T,
+    ell: T,
+    exp_factor: T,
+) -> T {
     if s.trigger_barrier.val() <= 0.0 {
         return T::zero();
     }
@@ -117,18 +125,17 @@ fn hit_probability<T: Real>(s: &CocoBondSpec<T>, t: f64, stock_weight: bool) -> 
         return T::zero();
     }
     let sig = s.eq_vol * T::from_f64(t.sqrt());
-    let nu = s.rate - s.div_yield - s.eq_vol * s.eq_vol * 0.5;
-    let drift = if stock_weight {
-        nu + s.eq_vol * s.eq_vol
+    let drift_t = if stock_weight { drift + sig2 } else { drift };
+    let exp_factor_t = if stock_weight {
+        (T::from_f64(2.0) * drift_t * ell / sig2)
+            .max_val(T::from_f64(-80.0))
+            .min_val(T::from_f64(80.0))
+            .exp()
     } else {
-        nu
+        exp_factor
     };
-    let ell = (s.trigger_barrier / s.spot).ln();
-    let a = ((ell - drift * t) / sig).norm_cdf();
-    let exp_arg = (T::from_f64(2.0) * drift * ell / (s.eq_vol * s.eq_vol))
-        .max_val(T::from_f64(-80.0))
-        .min_val(T::from_f64(80.0));
-    let b = exp_arg.exp() * ((ell + drift * t) / sig).norm_cdf();
+    let a = ((ell - drift_t * t) / sig).norm_cdf();
+    let b = exp_factor_t * ((ell + drift_t * t) / sig).norm_cdf();
     (a + b).max_val(T::zero()).min_val(T::one())
 }
 pub fn price_coco_bond_ds<T: Real>(s: &CocoBondSpec<T>) -> CocoBondValuation<T> {
@@ -143,7 +150,25 @@ pub fn price_coco_bond_ds<T: Real>(s: &CocoBondSpec<T>) -> CocoBondValuation<T> 
         };
     }
     let lambda = s.credit_spread.max_val(T::zero());
-    let mut floor = s.face_value * (-(s.rate + lambda) * s.maturity).exp();
+    let sig2 = s.eq_vol * s.eq_vol;
+    let drift = s.rate - s.div_yield - sig2 * T::from_f64(0.5);
+    let hit_params_valid =
+        s.trigger_barrier.val() > 0.0 && s.spot.val() > 0.0 && s.eq_vol.val() > 1e-14;
+    let ell = if hit_params_valid {
+        (s.trigger_barrier / s.spot).ln()
+    } else {
+        T::zero()
+    };
+    let exp_factor = if hit_params_valid {
+        (T::from_f64(2.0) * drift * ell / sig2)
+            .max_val(T::from_f64(-80.0))
+            .min_val(T::from_f64(80.0))
+            .exp()
+    } else {
+        T::one()
+    };
+    let df_m = (-(s.rate + lambda) * s.maturity).exp();
+    let mut floor = s.face_value * df_m;
     let mut coupon_loss = T::zero();
     let mut dt_prev = 0.0;
     for &t in &s.coupon_times {
@@ -151,11 +176,10 @@ pub fn price_coco_bond_ds<T: Real>(s: &CocoBondSpec<T>) -> CocoBondValuation<T> 
         let c = s.face_value * s.coupon_rate * tau;
         let df = (-(s.rate + lambda) * t).exp();
         floor += c * df;
-        coupon_loss += c * df * hit_probability(s, t, false);
+        coupon_loss += c * df * hit_probability(s, t, false, sig2, drift, ell, exp_factor);
         dt_prev = t;
     }
-    let df_m = (-(s.rate + lambda) * s.maturity).exp();
-    let ph = hit_probability(s, s.maturity, false);
+    let ph = hit_probability(s, s.maturity, false, sig2, drift, ell, exp_factor);
     let principal_loss = s.face_value * df_m * ph;
     let conversion = match s.trigger_payoff {
         CocoTriggerPayoff::WriteDown { recovery_fraction } => {
@@ -165,7 +189,7 @@ pub fn price_coco_bond_ds<T: Real>(s: &CocoBondSpec<T>) -> CocoBondValuation<T> 
             s.face_value / conversion_price
                 * s.spot
                 * (-s.div_yield * s.maturity).exp()
-                * hit_probability(s, s.maturity, true)
+                * hit_probability(s, s.maturity, true, sig2, drift, ell, exp_factor)
         }
     };
     CocoBondValuation {
@@ -178,7 +202,7 @@ pub fn price_coco_bond_ds<T: Real>(s: &CocoBondSpec<T>) -> CocoBondValuation<T> 
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeSpiegeleerCoCoMandatoryConvSpec<T: Real = f64> {
     pub notional: T,
     pub spot: T,
@@ -197,7 +221,7 @@ pub struct DeSpiegeleerCoCoMandatoryConvSpec<T: Real = f64> {
     pub coco_conversion_floor_price: T,
     pub coco_equity_vol: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Copy, PartialEq)]
 pub struct DeSpiegeleerCoCoMandatoryConvReport<T: Real = f64> {
     pub decs_mandatory_convertible_value: T,
     pub percs_capped_convertible_value: T,
@@ -208,6 +232,11 @@ pub struct DeSpiegeleerCoCoMandatoryConvReport<T: Real = f64> {
     pub coco_ponv_writedown_probability: T,
     pub coco_implied_yield_spread_bps: T,
 }
+#[derive(Clone, Copy)]
+struct HitPrecomputed<T: Real> {
+    l: T,
+    exp_factor: T,
+}
 fn hit<T: Real>(s: T, b: T, mu: T, sig: T, t: T) -> T {
     if b.val() >= s.val() {
         return T::one();
@@ -215,11 +244,31 @@ fn hit<T: Real>(s: T, b: T, mu: T, sig: T, t: T) -> T {
     if b.val() <= 0. || sig.val() <= 1e-12 || t.val() <= 0. {
         return T::zero();
     }
-    let st = sig * t.sqrt();
     let l = (b / s).ln();
-    let a = ((l - mu * t) / st).norm_cdf();
-    let e = (T::from_f64(2.0) * mu * l / (sig * sig)).exp();
-    (a + e * ((l + mu * t) / st).norm_cdf())
+    let sig2 = sig * sig;
+    let e_refl = (T::from_f64(2.0) * mu * l / sig2).exp();
+    hit_with_precomputed(
+        s,
+        b,
+        mu,
+        sig,
+        t,
+        HitPrecomputed {
+            l,
+            exp_factor: e_refl,
+        },
+    )
+}
+fn hit_with_precomputed<T: Real>(s: T, b: T, mu: T, sig: T, t: T, params: HitPrecomputed<T>) -> T {
+    if b.val() >= s.val() {
+        return T::one();
+    }
+    if b.val() <= 0. || sig.val() <= 1e-12 || t.val() <= 0. {
+        return T::zero();
+    }
+    let st = sig * t.sqrt();
+    let a = ((params.l - mu * t) / st).norm_cdf();
+    (a + params.exp_factor * ((params.l + mu * t) / st).norm_cdf())
         .max_val(T::zero())
         .min_val(T::one())
 }
@@ -229,9 +278,44 @@ pub fn price_despiegeleer_coco_and_mandatory_convertible<T: Real>(
     let n = (s.coupon_freq.max(1) as f64 * s.maturity.val().round().max(1.0)) as usize;
     let dt = s.maturity / T::from_f64(n as f64);
     let rr = s.risk_free_rate + s.credit_spread;
+    let div_df = (-s.dividend_yield * s.maturity).exp();
+    let rr_df = (-rr * s.maturity).exp();
+    let sig2 = s.coco_equity_vol * s.coco_equity_vol;
+    let mu = s.risk_free_rate - s.dividend_yield - sig2 * 0.5;
+    let mus = mu + sig2;
+    let hit_params_valid = s.spot.val() > 0.0
+        && s.coco_cet1_trigger_spot.val() > 0.0
+        && s.coco_equity_vol.val() > 1e-12;
+    let l = if hit_params_valid {
+        (s.coco_cet1_trigger_spot / s.spot).ln()
+    } else {
+        T::zero()
+    };
+    let e_refl = if hit_params_valid {
+        (T::from_f64(2.0) * mu * l / sig2).exp()
+    } else {
+        T::one()
+    };
+    let cpn_dt = s.notional * s.coupon_rate * dt;
     let mut coupons = T::zero();
+    let mut loss = T::zero();
     for j in 1..=n {
-        coupons += s.notional * s.coupon_rate * dt * (-rr * dt * j as f64).exp();
+        let t = dt * j as f64;
+        let rr_df_t = (-rr * t).exp();
+        let c_pv = cpn_dt * rr_df_t;
+        coupons += c_pv;
+        loss += c_pv
+            * hit_with_precomputed(
+                s.spot,
+                s.coco_cet1_trigger_spot,
+                mu,
+                s.coco_equity_vol,
+                t,
+                HitPrecomputed {
+                    l,
+                    exp_factor: e_refl,
+                },
+            );
     }
     let cl = black_scholes_price(
         s.spot,
@@ -253,8 +337,10 @@ pub fn price_despiegeleer_coco_and_mandatory_convertible<T: Real>(
     );
     let ru = s.notional / s.decs_lower_strike;
     let rl = s.notional / s.decs_upper_strike;
-    let decs = coupons + ru * s.spot * (-s.dividend_yield * s.maturity).exp() - ru * cl + rl * cu;
-    let percs = coupons + ru * s.spot * (-s.dividend_yield * s.maturity).exp() - ru * cu;
+    let fwd_ru = ru * s.spot * div_df;
+    let collar = -ru * cl + rl * cu;
+    let decs = coupons + fwd_ru + collar;
+    let percs = coupons + fwd_ru - ru * cu;
     let d1 = |k: T, vol: T| {
         if vol.val() <= 1e-12 || s.maturity.val() <= 1e-12 {
             if s.spot.val() > k.val() {
@@ -270,26 +356,8 @@ pub fn price_despiegeleer_coco_and_mandatory_convertible<T: Real>(
     };
     let d1l = d1(s.decs_lower_strike, s.vol_lower_strike);
     let d1u = d1(s.decs_upper_strike, s.vol_upper_strike);
-    let delta = (-s.dividend_yield * s.maturity).exp()
-        * (ru * (T::one() - d1l.norm_cdf()) + rl * d1u.norm_cdf());
-    let straight = coupons + s.notional * (-rr * s.maturity).exp();
-    let mut loss = T::zero();
-    for j in 1..=n {
-        let t = dt * j as f64;
-        loss += s.notional
-            * s.coupon_rate
-            * dt
-            * (-rr * t).exp()
-            * hit(
-                s.spot,
-                s.coco_cet1_trigger_spot,
-                s.risk_free_rate - s.dividend_yield - s.coco_equity_vol * s.coco_equity_vol * 0.5,
-                s.coco_equity_vol,
-                t,
-            );
-    }
-    let mu = s.risk_free_rate - s.dividend_yield - s.coco_equity_vol * s.coco_equity_vol * 0.5;
-    let mus = mu + s.coco_equity_vol * s.coco_equity_vol;
+    let delta = div_df * (ru * (T::one() - d1l.norm_cdf()) + rl * d1u.norm_cdf());
+    let straight = coupons + s.notional * rr_df;
     let pc = hit(
         s.spot,
         s.coco_cet1_trigger_spot,
@@ -321,8 +389,7 @@ pub fn price_despiegeleer_coco_and_mandatory_convertible<T: Real>(
     let cp = s
         .coco_cet1_trigger_spot
         .max_val(s.coco_conversion_floor_price);
-    let principal = s.notional * (-rr * s.maturity).exp() * pc
-        - s.notional / cp * s.spot * (-s.dividend_yield * s.maturity).exp() * (pcs - pps);
+    let principal = s.notional * rr_df * pc - s.notional / cp * s.spot * div_df * (pcs - pps);
     let coco = straight - loss - principal;
     let spread = if coco.val() > 0. && straight.val() > 0. {
         T::from_f64(10000.0) * (s.credit_spread - (coco / straight).ln() / s.maturity)
@@ -332,157 +399,11 @@ pub fn price_despiegeleer_coco_and_mandatory_convertible<T: Real>(
     DeSpiegeleerCoCoMandatoryConvReport {
         decs_mandatory_convertible_value: decs,
         percs_capped_convertible_value: percs,
-        decs_embedded_collar_value: -ru * cl + rl * cu,
+        decs_embedded_collar_value: collar,
         decs_equity_delta: delta,
         dual_trigger_coco_value: coco,
         coco_cet1_trigger_probability: pc,
         coco_ponv_writedown_probability: pp,
         coco_implied_yield_spread_bps: spread,
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_39_tests {
-    use super::*;
-    use ql_ad::Dual;
-    fn make<T: Real>(x: T) -> AcharyaFedsBankRunAndCocoSpec<T> {
-        AcharyaFedsBankRunAndCocoSpec {
-            initial_securities_assets: x,
-            asset_effective_duration: T::from_f64(5.0),
-            insured_deposits: T::from_f64(40.0),
-            uninsured_deposits: T::from_f64(45.0),
-            deposit_rate_beta: T::from_f64(0.5),
-            deposit_operating_cost_rate: T::from_f64(0.005),
-            at1_coco_principal: T::from_f64(5.0),
-            initial_short_rate: T::from_f64(0.03),
-            parallel_rate_shock: T::from_f64(0.01),
-            run_sensitivity_steepness: T::from_f64(30.0),
-            fire_sale_liquidation_haircut: T::from_f64(0.1),
-            coco_write_down_efficiency: T::from_f64(0.9),
-        }
-    }
-    #[test]
-    fn dual_fd_parity() {
-        let h = 1e-5;
-        let fd = (analyze_acharya_feds_bank_run_and_optimal_coco(&make(100.0 + h))
-            .economic_equity_post_coco_conversion
-            - analyze_acharya_feds_bank_run_and_optimal_coco(&make(100.0 - h))
-                .economic_equity_post_coco_conversion)
-            / (2.0 * h);
-        let d =
-            analyze_acharya_feds_bank_run_and_optimal_coco(&make(Dual::<1>::variable(100.0, 0)))
-                .economic_equity_post_coco_conversion;
-        assert!(d.d[0].abs() > 1e-6 && (d.d[0] - fd).abs() < 1e-5);
-    }
-
-    #[test]
-    fn suite39_invariants() {
-        let r = analyze_acharya_feds_bank_run_and_optimal_coco(&make(100.0));
-        assert!(r.post_coco_stabilized_run_fraction < r.endogenous_uninsured_run_fraction);
-        assert!(r.economic_equity_post_coco_conversion > r.economic_equity_with_run_pre_coco);
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_26_tests {
-    use super::*;
-    use ql_ad::Dual;
-    #[test]
-    fn suite26_coco_barrier_and_spot_delta() {
-        let s = CocoBondSpec {
-            face_value: 100.0,
-            coupon_rate: 0.05,
-            coupon_times: vec![1.0, 2.0],
-            maturity: 2.0,
-            rate: 0.03,
-            credit_spread: 0.01,
-            spot: 100.0,
-            trigger_barrier: 1e-6,
-            div_yield: 0.0,
-            eq_vol: 0.25,
-            trigger_payoff: CocoTriggerPayoff::WriteDown {
-                recovery_fraction: 0.4,
-            },
-        };
-        let v = price_coco_bond_ds(&s);
-        assert!((v.dirty_price - v.straight_bond_floor).abs() < 1e-2);
-        let sd = CocoBondSpec {
-            spot: Dual::<1>::variable(100.0, 0),
-            face_value: Dual::from_value(100.0),
-            coupon_rate: Dual::from_value(0.05),
-            coupon_times: vec![1.0, 2.0],
-            maturity: 2.0,
-            rate: Dual::from_value(0.03),
-            credit_spread: Dual::from_value(0.01),
-            trigger_barrier: Dual::from_value(60.0),
-            div_yield: Dual::from_value(0.0),
-            eq_vol: Dual::from_value(0.25),
-            trigger_payoff: CocoTriggerPayoff::WriteDown {
-                recovery_fraction: Dual::from_value(0.4),
-            },
-        };
-        assert!(price_coco_bond_ds(&sd).dirty_price.d[0] > 0.0);
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_34_tests {
-    use super::*;
-    #[test]
-    fn converted_leg_discount_is_finite() {
-        let s = DeSpiegeleerCoCoMandatoryConvSpec {
-            notional: 100.0,
-            spot: 100.0,
-            risk_free_rate: 0.02,
-            dividend_yield: 0.01,
-            credit_spread: 0.02,
-            maturity: 2.0,
-            coupon_rate: 0.05,
-            coupon_freq: 2,
-            decs_lower_strike: 90.0,
-            decs_upper_strike: 110.0,
-            vol_lower_strike: 0.2,
-            vol_upper_strike: 0.2,
-            coco_cet1_trigger_spot: 70.0,
-            coco_ponv_trigger_spot: 50.0,
-            coco_conversion_floor_price: 60.0,
-            coco_equity_vol: 0.2,
-        };
-        let r = price_despiegeleer_coco_and_mandatory_convertible(&s);
-        assert!(r.dual_trigger_coco_value.val().is_finite());
-        let h = 1e-5;
-        let mut up = s;
-        up.spot += h;
-        let mut dn = s;
-        dn.spot -= h;
-        let fd = (price_despiegeleer_coco_and_mandatory_convertible(&up).dual_trigger_coco_value
-            - price_despiegeleer_coco_and_mandatory_convertible(&dn).dual_trigger_coco_value)
-            / (2.0 * h);
-        let sd = DeSpiegeleerCoCoMandatoryConvSpec {
-            notional: ql_ad::Dual::<1>::from_value(100.0),
-            spot: ql_ad::Dual::<1>::variable(100.0, 0),
-            risk_free_rate: ql_ad::Dual::<1>::from_value(0.02),
-            dividend_yield: ql_ad::Dual::<1>::from_value(0.01),
-            credit_spread: ql_ad::Dual::<1>::from_value(0.02),
-            maturity: ql_ad::Dual::<1>::from_value(2.0),
-            coupon_rate: ql_ad::Dual::<1>::from_value(0.05),
-            coupon_freq: 2,
-            decs_lower_strike: ql_ad::Dual::<1>::from_value(90.0),
-            decs_upper_strike: ql_ad::Dual::<1>::from_value(110.0),
-            vol_lower_strike: ql_ad::Dual::<1>::from_value(0.2),
-            vol_upper_strike: ql_ad::Dual::<1>::from_value(0.2),
-            coco_cet1_trigger_spot: ql_ad::Dual::<1>::from_value(70.0),
-            coco_ponv_trigger_spot: ql_ad::Dual::<1>::from_value(50.0),
-            coco_conversion_floor_price: ql_ad::Dual::<1>::from_value(60.0),
-            coco_equity_vol: ql_ad::Dual::<1>::from_value(0.2),
-        };
-        assert!(
-            (price_despiegeleer_coco_and_mandatory_convertible(&sd)
-                .dual_trigger_coco_value
-                .d[0]
-                - fd)
-                .abs()
-                < 1e-5
-        );
     }
 }

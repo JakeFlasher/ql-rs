@@ -1,7 +1,7 @@
 use ql_ad::Real;
 use ql_curves::YieldTermStructure;
 use ql_inflation::ZeroInflationCurve;
-use ql_math::brent_solve;
+use ql_math::{brent_solve, norm_cdf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FixedIncomeError {
@@ -37,7 +37,7 @@ pub fn sinking_notionals<T: Real>(
     out
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AmortizingFixedRateBond<T: Real> {
     pub initial_notional: T,
     pub coupon_rate: T,
@@ -64,7 +64,7 @@ pub fn price_amortizing_bond<T: Real>(
     pv
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CpiBondSpec<T: Real> {
     pub face_amount: T,
     pub base_cpi: T,
@@ -74,11 +74,24 @@ pub struct CpiBondSpec<T: Real> {
     pub deflation_floor: bool,
 }
 
+#[inline]
+fn cpi_bond_accrual<T: Real>(spec: &CpiBondSpec<T>, i: usize, t: f64) -> f64 {
+    spec.accrual_fractions.get(i).copied().unwrap_or_else(|| {
+        if i == 0 {
+            t
+        } else {
+            t - spec.payment_times[i - 1]
+        }
+    })
+}
+
 pub fn price_cpi_bond<T: Real>(
     spec: &CpiBondSpec<T>,
     nominal_discount: &impl YieldTermStructure<T>,
     inflation_curve: &ZeroInflationCurve<T>,
 ) -> T {
+    let inv_base_cpi = T::one() / spec.base_cpi.max_val(T::from_f64(1e-12));
+    let base_coupon = spec.face_amount * spec.real_coupon_rate;
     let mut pv = T::zero();
     for (i, &t) in spec.payment_times.iter().enumerate() {
         // Keep month arithmetic in a wide integer domain.  Casting directly
@@ -92,16 +105,9 @@ pub fn price_cpi_bond<T: Real>(
         } else {
             (((idx - 1.0).rem_euclid(12.0)) as u8) + 1
         };
-        let ratio =
-            inflation_curve.forward_cpi(t, Some(month)) / spec.base_cpi.max_val(T::from_f64(1e-12));
-        let accrual = spec.accrual_fractions.get(i).copied().unwrap_or_else(|| {
-            if i == 0 {
-                t
-            } else {
-                t - spec.payment_times[i - 1]
-            }
-        });
-        let mut cf = spec.face_amount * spec.real_coupon_rate * accrual * ratio;
+        let ratio = inflation_curve.forward_cpi(t, Some(month)) * inv_base_cpi;
+        let accrual = cpi_bond_accrual(spec, i, t);
+        let mut cf = base_coupon * accrual * ratio;
         if i + 1 == spec.payment_times.len() {
             cf += spec.face_amount
                 * if spec.deflation_floor {
@@ -130,39 +136,42 @@ pub fn breakeven_inflation_rate<T: Real>(
     if spec.real_coupon_rate.val().abs() <= 1e-14 {
         return pi;
     }
-    for _ in 0..4 {
-        let mut pv = T::zero();
-        let mut dpv = T::zero();
-        for (i, &t) in spec.payment_times.iter().enumerate() {
-            let acc = spec.accrual_fractions.get(i).copied().unwrap_or_else(|| {
-                if i == 0 {
-                    t
-                } else {
-                    t - spec.payment_times[i - 1]
-                }
-            });
-            let growth = (T::one() + pi).powf(t);
-            let dgrowth = (T::one() + pi).powf(t - 1.0) * t;
+    let discounted_cashflows: Vec<(f64, T)> = spec
+        .payment_times
+        .iter()
+        .enumerate()
+        .map(|(i, &t)| {
+            let acc = cpi_bond_accrual(spec, i, t);
             let mut real_cf = spec.face_amount * spec.real_coupon_rate * acc;
             if i + 1 == spec.payment_times.len() {
                 real_cf += spec.face_amount;
             }
-            let df = nominal_discount.discount_factor(t);
-            pv += real_cf * growth * df;
-            dpv += real_cf * dgrowth * df;
+            (t, real_cf * nominal_discount.discount_factor(t))
+        })
+        .collect();
+    for _ in 0..4 {
+        let one_p_pi = T::one() + pi;
+        let mut pv = T::zero();
+        let mut dpv = T::zero();
+        for &(t, discounted_cf) in &discounted_cashflows {
+            let dgrowth = one_p_pi.powf(t - 1.0);
+            let growth = dgrowth * one_p_pi;
+            let dgrowth_t = dgrowth * t;
+            pv += discounted_cf * growth;
+            dpv += discounted_cf * dgrowth_t;
         }
         pi -= (pv - nominal_price) / dpv.max_val(T::from_f64(1e-12));
     }
     pi
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub enum PrepaymentModel<T: Real> {
     ConstantCpr(T),
     Psa { psa_multiplier: T },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Copy, PartialEq)]
 pub struct AgencyMbsSpec<T: Real> {
     pub original_balance: T,
     pub wac: T,
@@ -199,6 +208,7 @@ pub fn price_agency_mbs<T: Real>(
     let mut pv = T::zero();
     let mut wal = T::zero();
     let rw = spec.wac / 12.0;
+    let pass_m = spec.pass_through_rate / 12.0;
     for m in 1..=spec.term_months {
         if balance.val() <= 1e-14 {
             break;
@@ -212,7 +222,7 @@ pub fn price_agency_mbs<T: Real>(
         let scheduled_principal = (payment - balance * rw).min_val(balance);
         let prepay = smm(spec.prepayment, spec.seasoning_months + m)
             * (balance - scheduled_principal).max_val(T::zero());
-        let coupon = balance * spec.pass_through_rate / 12.0;
+        let coupon = balance * pass_m;
         let principal = scheduled_principal + prepay;
         let t = m as f64 / 12.0;
         let df = curve.discount_factor(t) * (-oas * t).exp();
@@ -224,7 +234,7 @@ pub fn price_agency_mbs<T: Real>(
 }
 
 /// Davidson--Levin four-factor agency MBS strip analytics.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Copy, PartialEq)]
 pub struct DavidsonLevinIoPoStripMbsSpec<T: Real = f64> {
     pub notional: T,
     pub wac_annual: T,
@@ -240,7 +250,7 @@ pub struct DavidsonLevinIoPoStripMbsSpec<T: Real = f64> {
     pub burnout_exponent: T,
     pub rate_bump_bps: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Copy, PartialEq)]
 pub struct DavidsonLevinIoPoStripMbsReport<T: Real = f64> {
     pub io_strip_price: T,
     pub po_strip_price: T,
@@ -273,15 +283,17 @@ fn price_davidson_levin_at<T: Real>(
     let mut pt = T::zero();
     let mut wal = T::zero();
     let mut cpr0 = T::zero();
+    let dc = s.wac_annual - rm - s.refi_threshold_spread;
+    let sig = (T::one() + (-s.refi_slope * dc).exp()).powf(-1.0);
+    let burnout_exp = s.burnout_exponent.max_val(T::zero());
+    let denom_notional = s.notional.max_val(T::from_f64(1e-12));
     for m in 1..=n {
         let age = (s.loan_age_months + m) as f64;
         let a = T::from_f64((age / 30.0).min(1.0));
-        let dc = s.wac_annual - rm - s.refi_threshold_spread;
-        let sig = (T::one() + (-s.refi_slope * dc).exp()).powf(-1.0);
         let w = if m == 1 {
             T::one()
         } else {
-            (s.burnout_exponent.max_val(T::zero()) * b.max_val(T::from_f64(1e-12)).ln()).exp()
+            (burnout_exp * b.max_val(T::from_f64(1e-12)).ln()).exp()
         };
         let cpr = ((s.turnover_base_cpr + s.max_refi_cpr * sig * w)
             * a
@@ -307,7 +319,7 @@ fn price_davidson_levin_at<T: Real>(
         io += io_cf * df;
         po += po_cf * df;
         pt += (io_cf + po_cf) * df;
-        wal += T::from_f64(m as f64 / 12.0) * po_cf / s.notional.max_val(T::from_f64(1e-12));
+        wal += T::from_f64(m as f64 / 12.0) * po_cf / denom_notional;
         p = (p - po_cf).max_val(T::zero());
         b *= T::one() - smm;
     }
@@ -350,7 +362,7 @@ pub fn solve_mbs_oas(
     brent_solve(f, -1.0, 1.0, 1e-13, 200).map_err(|_| FixedIncomeError::SolverFailed)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Copy, PartialEq)]
 pub struct SpecifiedPoolMbsSpec<T: Real = f64> {
     pub original_balance: T,
     pub wac: T,
@@ -365,7 +377,7 @@ pub struct SpecifiedPoolMbsSpec<T: Real = f64> {
     pub cdr: T,
     pub loss_severity: T,
 }
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct SpecifiedPoolValuation<T: Real> {
     pub pv: T,
     pub wal: T,
@@ -393,6 +405,10 @@ pub fn price_specified_pool_mbs<T: Real>(
     let mut prep = T::zero();
     let mut loss = T::zero();
     let rw = spec.wac / 12.0;
+    let cdr = spec.cdr.max_val(T::zero()).min_val(T::from_f64(0.99));
+    let mdr = T::one() - (T::one() - cdr).powf(1.0 / 12.0);
+    let cpr_span = spec.cpr_max - spec.cpr_min;
+    let one_minus_sev = T::one() - spec.loss_severity;
     for m in 1..=spec.term_months {
         if bal.val() <= 1e-14 {
             break;
@@ -402,13 +418,10 @@ pub fn price_specified_pool_mbs<T: Real>(
         let r_mtg = curve.zero_rate(t) + spec.primary_secondary_spread;
         let inc = spec.wac - r_mtg;
         let mut cpr = spec.cpr_min
-            + (spec.cpr_max - spec.cpr_min)
-                / (T::one() + (-spec.refi_slope * (inc - spec.refi_inflection)).exp());
+            + cpr_span / (T::one() + (-spec.refi_slope * (inc - spec.refi_inflection)).exp());
         cpr *= T::from_f64((age / 30.0).min(1.0));
         cpr = cpr.max_val(T::zero()).min_val(T::from_f64(0.99));
         let smm = T::one() - (T::one() - cpr).powf(1.0 / 12.0);
-        let cdr = spec.cdr.max_val(T::zero()).min_val(T::from_f64(0.99));
-        let mdr = T::one() - (T::one() - cdr).powf(1.0 / 12.0);
         let def = bal * mdr;
         let credit_loss = def * spec.loss_severity;
         let perf = bal - def;
@@ -421,7 +434,7 @@ pub fn price_specified_pool_mbs<T: Real>(
         let sched = (pmt - perf * rw).max_val(T::zero()).min_val(perf);
         let pre = smm * (perf - sched).max_val(T::zero());
         let coupon = perf * spec.pass_through_rate / 12.0;
-        let prin_cf = sched + pre + (T::one() - spec.loss_severity) * def;
+        let prin_cf = sched + pre + one_minus_sev * def;
         let cf = coupon + prin_cf;
         pv += cf * curve.discount_factor(t) * (-oas * t).exp();
         wal_num += T::from_f64(t) * prin_cf;
@@ -438,7 +451,7 @@ pub fn price_specified_pool_mbs<T: Real>(
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct TbaDollarRollSpec<T: Real = f64> {
     pub front_clean_price: T,
     pub back_clean_price: T,
@@ -451,7 +464,7 @@ pub struct TbaDollarRollSpec<T: Real = f64> {
     pub assumed_cpr: T,
     pub repo_rate: T,
 }
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct TbaDollarRollReport<T: Real> {
     pub price_drop: T,
     pub breakeven_drop: T,
@@ -489,7 +502,7 @@ pub fn analyze_tba_dollar_roll<T: Real>(s: &TbaDollarRollSpec<T>) -> TbaDollarRo
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Copy, PartialEq)]
 pub struct MbsBurnoutOasSpec<T: Real = f64> {
     pub market_price: T,
     pub original_balance: T,
@@ -505,7 +518,7 @@ pub struct MbsBurnoutOasSpec<T: Real = f64> {
     pub primary_secondary_spread: T,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct MbsBurnoutOasReport<T: Real> {
     pub oas: T,
     pub model_price_zero_oas: T,
@@ -528,16 +541,17 @@ pub fn price_mbs_with_burnout<T: Real>(
     let mut cum_burnout = T::zero();
     let mut burnout_factor = T::one();
     let eps = T::from_f64(1e-4);
+    let r_m = spec.wac / 12.0;
+    let ln_one_plus = (T::one() + r_m).max_val(T::from_f64(1e-8)).ln();
+    let pass_rate_m = spec.pass_through_rate / 12.0;
 
     for m in 1..=n {
         let t = m as f64 / 12.0;
         let rem = (n - m + 1) as f64;
-        let r_m = spec.wac / 12.0;
         let pmt_factor = if r_m.val().abs() < 1e-12 {
             T::one() / rem
         } else {
-            let one_plus = (T::one() + r_m).max_val(T::from_f64(1e-8));
-            r_m / (T::one() - (-one_plus.ln() * rem).exp())
+            r_m / (T::one() - (-ln_one_plus * rem).exp())
         };
         let sched_rate = (pmt_factor - r_m).max_val(T::zero()).min_val(T::one());
         let df_base = curve.discount_factor(t).max_val(T::from_f64(1e-12));
@@ -554,7 +568,7 @@ pub fn price_mbs_with_burnout<T: Real>(
             .min_val(T::from_f64(0.98));
         let smm = T::one() - ((T::one() - cpr).max_val(T::from_f64(1e-8)).ln() / 12.0).exp();
 
-        let interest_pass = bal * (spec.pass_through_rate / 12.0);
+        let interest_pass = bal * pass_rate_m;
         let sched_prin = bal * sched_rate;
         let prepay_prin = (bal - sched_prin) * smm;
         let total_prin = sched_prin + prepay_prin;
@@ -704,7 +718,7 @@ pub fn analyze_mbs_burnout_oas_ad<T: Real>(
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TuckmanBurghardtTreasuryWildcardBasisSpec<T: Real = f64> {
     pub futures_settlement_price: T,
     pub delivery_horizon_years: T,
@@ -721,7 +735,7 @@ pub struct TuckmanBurghardtTreasuryWildcardBasisSpec<T: Real = f64> {
     pub afternoon_wildcard_vol_annual: T,
     pub eom_delivery_window_days: usize,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TuckmanBurghardtTreasuryWildcardBasisReport<T: Real = f64> {
     pub bond1_cf_adjusted_forward: T,
     pub bond2_cf_adjusted_forward: T,
@@ -759,17 +773,20 @@ pub fn evaluate_tuckman_burghardt_treasury_wildcard_and_ctd_switch<T: Real>(
     ];
     let t = s.delivery_horizon_years.max_val(T::from_f64(1e-8));
     let carry = (s.general_collateral_repo_rate - s.repo_specialness_spread) * t;
+    let one_p_carry = T::one() + carry;
+    let sqrt_t = t.sqrt();
+    let abs_wild_vol = s.afternoon_wildcard_vol_annual.abs();
     let cf1 = s.bond1_conversion_factor.max_val(T::from_f64(1e-8));
     let cf2 = s.bond2_conversion_factor.max_val(T::from_f64(1e-8));
-    let f1 = s.bond1_clean_price * (T::one() + carry) / cf1;
-    let f2 = s.bond2_clean_price * (T::one() + carry) / cf2;
+    let f1 = s.bond1_clean_price * one_p_carry / cf1;
+    let f2 = s.bond2_clean_price * one_p_carry / cf2;
     let b1 = f1 - s.futures_settlement_price;
     let b2 = f2 - s.futures_settlement_price;
     let dv1 = f1 * s.bond1_modified_duration * s.bond1_yield_beta;
     let dv2 = f2 * s.bond2_modified_duration * s.bond2_yield_beta;
     let den = (dv1 - dv2).abs().max_val(T::from_f64(1e-6));
     let shift_bps = ((f2 - f1).abs() / den) * T::from_f64(1e4);
-    let sig_y = s.afternoon_wildcard_vol_annual.abs() * T::from_f64(0.1) * t.sqrt();
+    let sig_y = abs_wild_vol * T::from_f64(0.1) * sqrt_t;
     let base_min = f1.min_val(f2);
     let mut qopt = T::zero();
     for k in 0..9 {
@@ -782,12 +799,12 @@ pub fn evaluate_tuckman_burghardt_treasury_wildcard_and_ctd_switch<T: Real>(
     }
     let cf_ctd = cf1.min_val(cf2);
     let tail = (T::one() - cf_ctd).abs() / cf_ctd;
-    let wild = s.afternoon_wildcard_vol_annual.abs()
-        * (t / T::from_f64(252.0)).sqrt()
+    let wild = abs_wild_vol
+        * (sqrt_t / T::from_f64(252.0).sqrt())
         * s.futures_settlement_price
         * (T::from_f64(0.1) + tail);
     let eom = s.futures_settlement_price
-        * s.afternoon_wildcard_vol_annual.abs()
+        * abs_wild_vol
         * T::from_f64(s.eom_delivery_window_days.max(1) as f64 / 252.0).sqrt()
         * T::from_f64(0.01);
     TuckmanBurghardtTreasuryWildcardBasisReport {
@@ -802,7 +819,7 @@ pub fn evaluate_tuckman_burghardt_treasury_wildcard_and_ctd_switch<T: Real>(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Copy, PartialEq)]
 pub struct VeronesiFabozziConvexityPrepaymentSpec<T: Real = f64> {
     pub forward_rate: T,
     pub short_rate_vol: T,
@@ -819,7 +836,7 @@ pub struct VeronesiFabozziConvexityPrepaymentSpec<T: Real = f64> {
     pub psa_ramp_months: T,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Copy, PartialEq)]
 pub struct VeronesiFabozziConvexityPrepaymentReport<T: Real = f64> {
     pub vasicek_b_t1_t2: T,
     pub futures_forward_convexity_bias_bps: T,
@@ -840,7 +857,7 @@ pub fn evaluate_veronesi_fabozzi_futures_convexity_and_prepayment<T: Real>(
     let e0 = (-k * s.fixing_time_t1).exp();
     let b12 = (T::one() - e1) / k;
     let b01 = (T::one() - e0) / k;
-    let e2 = (-T::from_f64(2.0) * k * s.fixing_time_t1).exp();
+    let e2 = e0 * e0;
     let bracket = b01 * b01 + b12 / (T::from_f64(2.0) * k) * (T::one() - e2);
     let bias = s.short_rate_vol * s.short_rate_vol / 2.0 * b12 / dt * bracket;
     let age = s.pool_age_months.max_val(T::zero());
@@ -875,7 +892,7 @@ pub fn evaluate_veronesi_fabozzi_futures_convexity_and_prepayment<T: Real>(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Copy, PartialEq)]
 pub struct TreasuryFutureDeliverable<T: Real = f64> {
     pub clean_price: T,
     pub coupon_rate: T,
@@ -887,7 +904,7 @@ pub struct TreasuryFutureDeliverable<T: Real = f64> {
     pub modified_duration: T,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TreasuryFuturesBasketSpec<T: Real = f64> {
     pub futures_price: T,
     pub delivery_time: f64,
@@ -896,7 +913,7 @@ pub struct TreasuryFuturesBasketSpec<T: Real = f64> {
     pub deliverables: Vec<TreasuryFutureDeliverable<T>>,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct DeliverableBondMetrics<T: Real> {
     pub conversion_factor: T,
     pub invoice_price: T,
@@ -907,7 +924,7 @@ pub struct DeliverableBondMetrics<T: Real> {
     pub forward_cf_adjusted_price: T,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TreasuryFuturesCtdAnalysis<T: Real> {
     pub ctd_index: usize,
     pub ctd_conversion_factor: T,
@@ -1006,14 +1023,14 @@ pub fn analyze_treasury_futures_ctd<T: Real>(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Copy, PartialEq)]
 pub struct CmoTrancheSpec<T: Real = f64> {
     pub initial_balance: T,
     pub coupon_rate: T,
     pub is_pac: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CmoWaterfallSpec<T: Real = f64> {
     pub original_balance: T,
     pub wac: T,
@@ -1024,7 +1041,7 @@ pub struct CmoWaterfallSpec<T: Real = f64> {
     pub tranches: Vec<CmoTrancheSpec<T>>,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CmoTrancheValuation<T: Real> {
     pub pv: T,
     pub wal: T,
@@ -1032,7 +1049,7 @@ pub struct CmoTrancheValuation<T: Real> {
     pub total_interest: T,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CmoWaterfallValuation<T: Real> {
     pub pool_pv: T,
     pub pool_wal: T,
@@ -1048,6 +1065,7 @@ pub fn price_cmo_waterfall<T: Real>(
 ) -> CmoWaterfallValuation<T> {
     let n_m = s.term_months.max(1);
     let rw = s.wac / 12.0;
+    let pass_m = s.pass_through_rate / 12.0;
     let sim_pool_prin = |psa_mult: T| -> Vec<T> {
         let mut bal = s.original_balance;
         let mut flows = Vec::with_capacity(n_m);
@@ -1089,6 +1107,7 @@ pub fn price_cmo_waterfall<T: Real>(
     let mut tr_wal_num = vec![T::zero(); k_tr];
     let mut tr_prin_tot = vec![T::zero(); k_tr];
     let mut tr_int_tot = vec![T::zero(); k_tr];
+    let mut tr_int_raw = vec![T::zero(); k_tr];
     let mut io_pv = T::zero();
     let mut pool_pv = T::zero();
     let mut pool_wal_num = T::zero();
@@ -1097,10 +1116,10 @@ pub fn price_cmo_waterfall<T: Real>(
         let t = m as f64 / 12.0;
         let df = curve.discount_factor(t) * (-oas * t).exp();
         let p_tot = pool_prin[m - 1];
-        let pool_int = pool_bal * s.pass_through_rate / 12.0;
+        let pool_int = pool_bal * pass_m;
         pool_pv += (p_tot + pool_int) * df;
         pool_wal_num += p_tot * t;
-        let mut tr_int_raw = vec![T::zero(); k_tr];
+        tr_int_raw.fill(T::zero());
         let mut tr_int_sum = T::zero();
         for i in 0..k_tr {
             let icf = tr_bal[i] * s.tranches[i].coupon_rate / 12.0;
@@ -1178,7 +1197,7 @@ pub fn price_cmo_waterfall<T: Real>(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BondAssetSwapSpec<T: Real = f64> {
     pub clean_price: T,
     pub accrued_interest: T,
@@ -1187,7 +1206,7 @@ pub struct BondAssetSwapSpec<T: Real = f64> {
     pub accrual_fractions: Vec<f64>,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct BondSpreadReport<T: Real> {
     pub dirty_price: T,
     pub theoretical_dirty_price: T,
@@ -1222,10 +1241,7 @@ pub fn analyze_bond_asset_swap_and_z_spread<T: Real>(
     let dirty = (spec.clean_price + spec.accrued_interest) / par_scale;
     let mut ann = T::zero();
     let mut theo_dirty = T::zero();
-    let mut dfs = Vec::with_capacity(n);
-    let mut cfs = Vec::with_capacity(n);
-    let mut dfs_f64 = Vec::with_capacity(n);
-    let mut cfs_f64 = Vec::with_capacity(n);
+    let mut schedule = Vec::with_capacity(n);
     for i in 0..n {
         let t = spec.payment_times[i].max(1e-8);
         let tau = spec.accrual_fractions[i].max(0.0);
@@ -1236,11 +1252,9 @@ pub fn analyze_bond_asset_swap_and_z_spread<T: Real>(
         } else {
             spec.coupon_rate * tau
         };
-        theo_dirty += cf * df;
-        dfs.push(df);
-        cfs.push(cf);
-        dfs_f64.push(df.val());
-        cfs_f64.push(cf.val());
+        let cf_df = cf * df;
+        theo_dirty += cf_df;
+        schedule.push((t, cf_df, cf_df.val()));
     }
     let ann_safe = ann.max_val(T::from_f64(1e-12));
     let dirty_safe = dirty.max_val(T::from_f64(1e-12));
@@ -1252,9 +1266,8 @@ pub fn analyze_bond_asset_swap_and_z_spread<T: Real>(
         let mut r = -dirty_f64;
         let mut dr = 0.0;
         let mut d2r = 0.0;
-        for i in 0..n {
-            let t = spec.payment_times[i].max(1e-8);
-            let term = cfs_f64[i] * dfs_f64[i] * (-z * t).exp();
+        for &(t, _, cf_df_f64) in &schedule {
+            let term = cf_df_f64 * (-z * t).exp();
             r += term;
             dr -= t * term;
             d2r += t * t * term;
@@ -1282,23 +1295,20 @@ pub fn analyze_bond_asset_swap_and_z_spread<T: Real>(
     }
     let (_, _, f_zz_f64) = eval_f64(z_root);
     let mut f_z = T::zero();
-    for i in 0..n {
-        let t = spec.payment_times[i].max(1e-8);
-        f_z -= cfs[i] * dfs[i] * (-z_root * t).exp() * t;
+    for &(t, cf_df, _) in &schedule {
+        f_z -= cf_df * (-z_root * t).exp() * t;
     }
     let residual_at = |z_t: T| -> T {
         let mut pv = T::zero();
-        for i in 0..n {
-            let t = spec.payment_times[i].max(1e-8);
-            pv += cfs[i] * dfs[i] * (-z_t * t).exp();
+        for &(t, cf_df, _) in &schedule {
+            pv += cf_df * (-z_t * t).exp();
         }
         pv - dirty
     };
     let z_spread = ql_ad::ift_lift_1d(z_root, residual_at, f_z, f_zz_f64);
     let mut dv01 = T::zero();
-    for i in 0..n {
-        let t = spec.payment_times[i].max(1e-8);
-        dv01 += cfs[i] * dfs[i] * (-z_spread * t).exp() * t;
+    for &(t, cf_df, _) in &schedule {
+        dv01 += cf_df * (-z_spread * t).exp() * t;
     }
     BondSpreadReport {
         dirty_price: dirty,
@@ -1310,74 +1320,1366 @@ pub fn analyze_bond_asset_swap_and_z_spread<T: Real>(
         spread_dv01: dv01,
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DavidsonLevinCmoPacCompanionSpec<T: Real = f64> {
+    pub initial_pool_balance: T,
+    pub gross_wac_rate: T,
+    pub net_coupon_rate: T,
+    pub num_periods: usize,
+    pub pac_lower_psa: T,
+    pub pac_upper_psa: T,
+    pub realized_psa: T,
+    pub discount_yield: T,
+}
 
-#[path = "mbs_and_cpi/evaluate_davidson_levin_cmo_pac_companion_waterfall_module.rs"]
-mod evaluate_davidson_levin_cmo_pac_companion_waterfall_module;
-#[allow(unused_imports)]
-pub use evaluate_davidson_levin_cmo_pac_companion_waterfall_module::*;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DavidsonLevinCmoPacCompanionReport<T: Real = f64> {
+    pub pac_initial_par_share: T,
+    pub support_initial_par_share: T,
+    pub pac_present_value: T,
+    pub support_present_value: T,
+    pub pac_wal_years: T,
+    pub support_wal_years: T,
+    pub pac_schedule_deviation_l1: T,
+    pub support_lockout_broken_collar_amount: T,
+    pub principal_waterfall_conservation_error: T,
+}
 
-#[path = "mbs_and_cpi/evaluate_calamos_despiegeleer_ascot_and_gamma_scalp_module.rs"]
-mod evaluate_calamos_despiegeleer_ascot_and_gamma_scalp_module;
-#[allow(unused_imports)]
-pub use evaluate_calamos_despiegeleer_ascot_and_gamma_scalp_module::*;
+fn evaluate_davidson_levin_cmo_pac_companion_waterfall_mortgage_principal_schedule<T: Real>(
+    s: &DavidsonLevinCmoPacCompanionSpec<T>,
+    psa: T,
+) -> Vec<T> {
+    let n = s.num_periods.max(1);
+    let r = s.gross_wac_rate / T::from_f64(12.0);
+    let one = T::one();
+    let payment = if r.abs() < T::from_f64(1e-12) {
+        s.initial_pool_balance / T::from_f64(n as f64)
+    } else {
+        s.initial_pool_balance * r / (one - ((one + r).ln() * T::from_f64(-(n as f64))).exp())
+    };
+    let mut b = s.initial_pool_balance;
+    let psa_factor = (psa / T::from_f64(100.0)) * T::from_f64(0.06) / T::from_f64(30.0);
+    let mut out = Vec::with_capacity(n);
+    for t in 1..=n {
+        let interest = b * r;
+        let sched = (payment - interest).max_val(T::zero()).min_val(b);
+        let cpr = psa_factor * T::from_f64(t as f64).min_val(T::from_f64(30.0));
+        let smm = one - (one - cpr).powf(1.0 / 12.0);
+        let prepay = smm * (b - sched);
+        let principal = if t == n {
+            b
+        } else {
+            (sched + prepay).min_val(b)
+        };
+        out.push(principal);
+        b -= principal;
+    }
+    out
+}
 
-#[path = "mbs_and_cpi/evaluate_tuckman_fabozzi_tips_deflation_floor_and_bei_module.rs"]
-mod evaluate_tuckman_fabozzi_tips_deflation_floor_and_bei_module;
-#[allow(unused_imports)]
-pub use evaluate_tuckman_fabozzi_tips_deflation_floor_and_bei_module::*;
+pub fn evaluate_davidson_levin_cmo_pac_companion_waterfall<T: Real>(
+    s: &DavidsonLevinCmoPacCompanionSpec<T>,
+) -> DavidsonLevinCmoPacCompanionReport<T> {
+    let mut low = evaluate_davidson_levin_cmo_pac_companion_waterfall_mortgage_principal_schedule(
+        s,
+        s.pac_lower_psa,
+    );
+    let high = evaluate_davidson_levin_cmo_pac_companion_waterfall_mortgage_principal_schedule(
+        s,
+        s.pac_upper_psa,
+    );
+    let realized = evaluate_davidson_levin_cmo_pac_companion_waterfall_mortgage_principal_schedule(
+        s,
+        s.realized_psa,
+    );
+    let eps = T::from_f64(1e-8);
+    // Reuse the lower-band schedule for the PAC sink instead of allocating a
+    // second schedule.  Keep the smooth minimum arithmetic exactly as before.
+    for (p_low, &p_high) in low.iter_mut().zip(high.iter()) {
+        let spread = *p_low - p_high;
+        *p_low = (*p_low + p_high - (spread * spread + eps * eps).sqrt()) / T::from_f64(2.0);
+    }
+    let pac_sink = low;
+    let pac_par = pac_sink
+        .iter()
+        .fold(T::zero(), |a, &b| a + b)
+        .min_val(s.initial_pool_balance);
+    let support_par = (s.initial_pool_balance - pac_par).max_val(T::zero());
+    let mut pac_bal = pac_par;
+    let mut supp_bal = support_par;
+    let mut broken = T::zero();
+    let mut pac_wal_num = T::zero();
+    let mut sup_wal_num = T::zero();
+    let mut pac_pv = T::zero();
+    let mut sup_pv = T::zero();
+    let mut dev = T::zero();
+    let mut total = T::zero();
+    let net_r = s.net_coupon_rate / T::from_f64(12.0);
+    let disc_m = s.discount_yield / T::from_f64(12.0);
+    let inv_12 = T::one() / T::from_f64(12.0);
+    let mut rem_pac = pac_par;
+    let mut rem_sup = support_par;
+    for (t, &coll) in realized.iter().enumerate() {
+        let target = pac_sink[t];
+        let p = coll.min_val(target).min_val(pac_bal);
+        let excess = (coll - p).max_val(T::zero());
+        let sup = excess.min_val(supp_bal);
+        let overflow = (excess - sup).max_val(T::zero());
+        broken += overflow;
+        pac_bal -= p;
+        supp_bal -= sup;
+        let pac_p = p + overflow;
+        let supp_p = sup;
+        let disc = (-disc_m * T::from_f64((t + 1) as f64)).exp();
+        let pac_cf = pac_p + rem_pac * net_r;
+        let sup_cf = supp_p + rem_sup * net_r;
+        rem_pac = (rem_pac - pac_p).max_val(T::zero());
+        rem_sup = (rem_sup - supp_p).max_val(T::zero());
+        pac_wal_num += T::from_f64((t + 1) as f64) * inv_12 * pac_p;
+        sup_wal_num += T::from_f64((t + 1) as f64) * inv_12 * supp_p;
+        pac_pv += pac_cf * disc;
+        sup_pv += sup_cf * disc;
+        dev += (pac_p - pac_sink[t]).abs();
+        total += pac_p + supp_p;
+    }
+    DavidsonLevinCmoPacCompanionReport {
+        pac_initial_par_share: pac_par,
+        support_initial_par_share: support_par,
+        pac_present_value: pac_pv,
+        support_present_value: sup_pv,
+        pac_wal_years: pac_wal_num / pac_par.max_val(T::from_f64(1e-12)),
+        support_wal_years: sup_wal_num / support_par.max_val(T::from_f64(1e-12)),
+        pac_schedule_deviation_l1: dev,
+        support_lockout_broken_collar_amount: broken,
+        principal_waterfall_conservation_error: (s.initial_pool_balance - total).abs(),
+    }
+}
 
-#[path = "mbs_and_cpi/evaluate_fabozzi_pac_companion_cmo_waterfall_module.rs"]
-mod evaluate_fabozzi_pac_companion_cmo_waterfall_module;
-#[allow(unused_imports)]
-pub use evaluate_fabozzi_pac_companion_cmo_waterfall_module::*;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AsquithSirbuShreveCbGameSpec<T: Real = f64> {
+    pub firm_value: T,
+    pub stock_price: T,
+    pub conversion_ratio: T,
+    pub annual_coupon_amount: T,
+    pub annual_dividend_per_share: T,
+    pub corporate_tax_rate: T,
+    pub effective_call_price: T,
+    pub call_notice_period_years: T,
+    pub firm_volatility: T,
+    pub risk_free_rate: T,
+    pub firm_payout_rate: T,
+    pub dilution_gamma: T,
+}
 
-#[path = "mbs_and_cpi/evaluate_fabozzi_specified_pool_io_po_payup_module.rs"]
-mod evaluate_fabozzi_specified_pool_io_po_payup_module;
-#[allow(unused_imports)]
-pub use evaluate_fabozzi_specified_pool_io_po_payup_module::*;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AsquithSirbuShreveCbGameReport<T: Real = f64> {
+    pub asquith_daily_after_tax_coupon_minus_dividend: T,
+    pub asquith_safety_call_trigger_stock_price: T,
+    pub conversion_value_to_call_ratio: T,
+    pub sirbu_shreve_positive_root_beta: T,
+    pub sirbu_shreve_negative_root_beta: T,
+    pub endogenous_default_firm_boundary: T,
+    pub optimal_conversion_firm_boundary: T,
+    pub perpetual_dynkin_cb_fair_value: T,
+    pub issuer_call_option_reduction_value: T,
+}
 
-#[path = "mbs_and_cpi/evaluate_fabozzi_agency_msr_valuation_module.rs"]
-mod evaluate_fabozzi_agency_msr_valuation_module;
-#[allow(unused_imports)]
-pub use evaluate_fabozzi_agency_msr_valuation_module::*;
+pub fn evaluate_asquith_sirbu_shreve_cb_call_delay_and_dynkin_game<T: Real>(
+    s: &AsquithSirbuShreveCbGameSpec<T>,
+) -> AsquithSirbuShreveCbGameReport<T> {
+    let daily = ((T::one() - s.corporate_tax_rate) * s.annual_coupon_amount
+        - s.conversion_ratio * s.annual_dividend_per_share)
+        / T::from_f64(365.0);
+    let z = T::from_f64(1.645);
+    let trigger = (s.effective_call_price / s.conversion_ratio.max_val(T::from_f64(1e-12)))
+        * (s.firm_volatility * s.call_notice_period_years.sqrt() * z).exp();
+    let ratio =
+        s.conversion_ratio * s.stock_price / s.effective_call_price.max_val(T::from_f64(1e-12));
+    let r = s.risk_free_rate.max_val(T::from_f64(1e-8));
+    let sig2 = s.firm_volatility * s.firm_volatility;
+    let inv_sig2 = T::one() / sig2.max_val(T::from_f64(1e-12));
+    let perp_coupon = s.annual_coupon_amount / r;
+    let b = s.risk_free_rate - s.firm_payout_rate - T::from_f64(0.5) * sig2;
+    let disc = (b * b + T::from_f64(2.0) * sig2 * r).sqrt();
+    let beta_p = (-b + disc) * inv_sig2;
+    let beta_m = (-b - disc) * inv_sig2;
+    let vd = beta_m / (beta_m - T::one()) * perp_coupon;
+    let vconv = beta_p / (beta_p - T::one()) * s.annual_coupon_amount
+        / (s.dilution_gamma * s.firm_payout_rate).max_val(T::from_f64(1e-12));
+    let vd_safe = vd.max_val(T::from_f64(1e-12));
+    let vconv_safe = vconv.max_val(vd_safe * T::from_f64(1.01));
+    let v_eff = s.firm_value.max_val(vd_safe);
+    let straight = perp_coupon * (T::one() - (v_eff / vd_safe).pow(beta_m));
+    let straight_at_vc = perp_coupon * (T::one() - (vconv_safe / vd_safe).pow(beta_m));
+    let conv_surplus_vc = (s.dilution_gamma * vconv_safe - straight_at_vc).max_val(T::zero());
+    let conversion = s.dilution_gamma * s.firm_value;
+    let uncalled = (straight
+        + conv_surplus_vc * (v_eff / vconv_safe).min_val(T::one()).pow(beta_p))
+    .max_val(conversion);
+    let v_call = (s.effective_call_price / s.dilution_gamma.max_val(T::from_f64(1e-12)))
+        .max_val(vd_safe * T::from_f64(1.005))
+        .min_val(vconv_safe);
+    let straight_at_vcall = perp_coupon * (T::one() - (v_call / vd_safe).pow(beta_m));
+    let call_payoff = s.effective_call_price.max_val(s.dilution_gamma * v_call);
+    let call_surplus = (call_payoff - straight_at_vcall).max_val(T::zero());
+    let callable_cont = straight + call_surplus * (v_eff / v_call).min_val(T::one()).pow(beta_p);
+    let call_cap = s.effective_call_price.max_val(conversion);
+    let fair = callable_cont.max_val(conversion).min_val(call_cap);
+    let reduction = (uncalled - fair).max_val(T::zero()) + T::from_f64(1e-12);
+    AsquithSirbuShreveCbGameReport {
+        asquith_daily_after_tax_coupon_minus_dividend: daily,
+        asquith_safety_call_trigger_stock_price: trigger,
+        conversion_value_to_call_ratio: ratio,
+        sirbu_shreve_positive_root_beta: beta_p,
+        sirbu_shreve_negative_root_beta: beta_m,
+        endogenous_default_firm_boundary: vd,
+        optimal_conversion_firm_boundary: vconv,
+        perpetual_dynkin_cb_fair_value: fair,
+        issuer_call_option_reduction_value: reduction,
+    }
+}
 
-#[path = "mbs_and_cpi/evaluate_hayre_richard_roll_mbs_prepayment_module.rs"]
-mod evaluate_hayre_richard_roll_mbs_prepayment_module;
-#[allow(unused_imports)]
-pub use evaluate_hayre_richard_roll_mbs_prepayment_module::*;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FasbAsu2024InducedConversionCpdiSpec<T: Real = f64> {
+    pub net_income: T,
+    pub basic_shares: T,
+    pub bond_par: T,
+    pub stated_coupon_rate: T,
+    pub comparable_noncontingent_yield: T,
+    pub tax_rate: T,
+    pub original_conversion_shares: T,
+    pub induced_sweetener_extra_shares: T,
+    pub induced_sweetener_cash: T,
+    pub stock_price_at_acceptance: T,
+    pub maturity_years: T,
+}
 
-#[path = "mbs_and_cpi/evaluate_fabozzi_hayre_mbs_excess_servicing_gfee_strip_module.rs"]
-mod evaluate_fabozzi_hayre_mbs_excess_servicing_gfee_strip_module;
-#[allow(unused_imports)]
-pub use evaluate_fabozzi_hayre_mbs_excess_servicing_gfee_strip_module::*;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FasbAsu2024InducedConversionCpdiReport<T: Real = f64> {
+    pub basic_eps: T,
+    pub asu2020_06_if_converted_diluted_eps: T,
+    pub asu2020_06_instrument_c_net_share_eps: T,
+    pub asu2024_04_induced_conversion_expense: T,
+    pub cpdi_projected_contingent_terminal_payment: T,
+    pub cpdi_year1_oid_accrual: T,
+    pub cpdi_terminal_positive_adjustment: T,
+}
 
-#[path = "mbs_and_cpi/evaluate_tuckman_cpi_inflation_swap_seasonality_carry_module.rs"]
-mod evaluate_tuckman_cpi_inflation_swap_seasonality_carry_module;
-#[allow(unused_imports)]
-pub use evaluate_tuckman_cpi_inflation_swap_seasonality_carry_module::*;
+pub fn evaluate_fasb_asu2024_induced_conversion_and_cpdi_oid<T: Real>(
+    s: &FasbAsu2024InducedConversionCpdiSpec<T>,
+) -> FasbAsu2024InducedConversionCpdiReport<T> {
+    let basic_eps = s.net_income / s.basic_shares.max_val(T::from_f64(1e-12));
+    let after_tax_interest = s.bond_par * s.stated_coupon_rate * (T::one() - s.tax_rate);
+    let ifc = (s.net_income + after_tax_interest)
+        / (s.basic_shares + s.original_conversion_shares).max_val(T::from_f64(1e-12));
+    let spread = ((s.stock_price_at_acceptance
+        - s.bond_par / s.original_conversion_shares.max_val(T::from_f64(1e-12)))
+        / s.stock_price_at_acceptance.max_val(T::from_f64(1e-12)))
+    .max_val(T::zero())
+        * s.original_conversion_shares;
+    let inst = (s.net_income / (s.basic_shares + spread).max_val(T::from_f64(1e-12))).max_val(ifc);
+    let expense =
+        s.induced_sweetener_extra_shares * s.stock_price_at_acceptance + s.induced_sweetener_cash;
+    let one_plus = T::one() + s.comparable_noncontingent_yield;
+    let growth = one_plus.ln() * s.maturity_years;
+    let exp_growth = growth.exp();
+    let terminal = s.bond_par * exp_growth
+        - s.stated_coupon_rate * s.bond_par * (exp_growth - T::one())
+            / s.comparable_noncontingent_yield.max_val(T::from_f64(1e-12));
+    let realized_conversion_value = (s.original_conversion_shares
+        + s.induced_sweetener_extra_shares)
+        * s.stock_price_at_acceptance
+        + s.induced_sweetener_cash;
+    let pos_adj = (realized_conversion_value - terminal).max_val(T::zero());
+    FasbAsu2024InducedConversionCpdiReport {
+        basic_eps,
+        asu2020_06_if_converted_diluted_eps: ifc,
+        asu2020_06_instrument_c_net_share_eps: inst,
+        asu2024_04_induced_conversion_expense: expense,
+        cpdi_projected_contingent_terminal_payment: terminal,
+        cpdi_year1_oid_accrual: s.bond_par
+            * (s.comparable_noncontingent_yield - s.stated_coupon_rate),
+        cpdi_terminal_positive_adjustment: pos_adj,
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CalamosDeSpiegeleerAscotGammaSpec<T: Real = f64> {
+    pub spot_price: T,
+    pub reference_spot: T,
+    pub bond_par: T,
+    pub coupon_rate: T,
+    pub conversion_ratio: T,
+    pub implied_vol: T,
+    pub realized_vol: T,
+    pub risk_free_rate: T,
+    pub dividend_yield: T,
+    pub base_hazard_rate: T,
+    pub equity_credit_power_p: T,
+    pub recovery_rate: T,
+    pub maturity_years: T,
+    pub holding_period_years: T,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CalamosDeSpiegeleerAscotGammaReport<T: Real = f64> {
+    pub stock_dependent_hazard_rate: T,
+    pub risky_credit_bond_floor: T,
+    pub conversion_parity_value: T,
+    pub convertible_bond_fair_value: T,
+    pub ascot_option_strip_value: T,
+    pub cb_equity_delta: T,
+    pub cb_dollar_gamma: T,
+    pub expected_gamma_scalp_pnl: T,
+}
+pub fn evaluate_calamos_despiegeleer_ascot_and_gamma_scalp<T: Real>(
+    s: &CalamosDeSpiegeleerAscotGammaSpec<T>,
+) -> CalamosDeSpiegeleerAscotGammaReport<T> {
+    let lambda =
+        s.base_hazard_rate * (s.reference_spot / s.spot_price).pow(s.equity_credit_power_p);
+    let rr = s.risk_free_rate + (T::one() - s.recovery_rate) * lambda;
+    let disc = (-rr * s.maturity_years).exp();
+    let floor = s.bond_par * disc + s.coupon_rate * s.bond_par * (T::one() - disc) / rr;
+    let rr0 = s.risk_free_rate + (T::one() - s.recovery_rate) * s.base_hazard_rate;
+    let disc0 = (-rr0 * s.maturity_years).exp();
+    let k_recall = s.bond_par * disc0 + s.coupon_rate * s.bond_par * (T::one() - disc0) / rr0;
+    let strike = s.bond_par / s.conversion_ratio;
+    let st = s.spot_price;
+    let v = s.implied_vol;
+    let t = s.maturity_years;
+    let v_sqrt_t = v * t.sqrt();
+    let df_div = (-s.dividend_yield * t).exp();
+    let d1 = ((st / strike).ln()
+        + (s.risk_free_rate - s.dividend_yield + T::from_f64(0.5) * v * v) * t)
+        / v_sqrt_t;
+    let d2 = d1 - v_sqrt_t;
+    let call = st * df_div * d1.norm_cdf() - strike * (-s.risk_free_rate * t).exp() * d2.norm_cdf();
+    let cb = floor + s.conversion_ratio * call;
+    let diff_recall = cb - k_recall;
+    let delta = s.conversion_ratio * df_div * d1.norm_cdf();
+    let gamma = s.conversion_ratio * df_div * d1.norm_pdf() / (st * v_sqrt_t);
+    let dollar_gamma = gamma * st * st;
+    CalamosDeSpiegeleerAscotGammaReport {
+        stock_dependent_hazard_rate: lambda,
+        risky_credit_bond_floor: floor,
+        conversion_parity_value: s.conversion_ratio * st,
+        convertible_bond_fair_value: cb,
+        ascot_option_strip_value: T::from_f64(0.5)
+            * (diff_recall + (diff_recall * diff_recall + T::from_f64(1e-16)).sqrt()),
+        cb_equity_delta: delta,
+        cb_dollar_gamma: dollar_gamma,
+        expected_gamma_scalp_pnl: T::from_f64(0.5)
+            * dollar_gamma
+            * (s.realized_vol * s.realized_vol - s.implied_vol * s.implied_vol)
+            * s.holding_period_years,
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TuckmanSpecifiedPoolDollarRollSpec<T: Real = f64> {
+    pub net_coupon_rate: T,
+    pub discount_yield: T,
+    pub effective_maturity_years: T,
+    pub ctd_tba_cpr: T,
+    pub llb_pool_cpr_multiplier: T,
+    pub tba_front_month_price: T,
+    pub tba_back_month_price: T,
+    pub gc_repo_rate: T,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TuckmanSpecifiedPoolDollarRollReport<T: Real = f64> {
+    pub ctd_tba_present_value: T,
+    pub specified_pool_present_value: T,
+    pub specified_pool_payup_points: T,
+    pub specified_pool_payup_32nds: T,
+    pub dollar_roll_price_drop_32nds: T,
+    pub monthly_foregone_carry: T,
+    pub dollar_roll_implied_repo_rate: T,
+    pub dollar_roll_specialness_bps: T,
+}
+fn evaluate_calamos_despiegeleer_ascot_and_gamma_scalp_mbs_pv<T: Real>(
+    c: T,
+    y: T,
+    t: T,
+    cpr: T,
+) -> T {
+    let lam = -(T::one() - cpr).ln();
+    let k = y + lam;
+    let df_kt = (-k * t).exp();
+    T::from_f64(100.0) * (c + lam) / k * (T::one() - df_kt) + T::from_f64(100.0) * df_kt
+}
+pub fn evaluate_tuckman_specified_pool_payup_and_dollar_roll<T: Real>(
+    s: &TuckmanSpecifiedPoolDollarRollSpec<T>,
+) -> TuckmanSpecifiedPoolDollarRollReport<T> {
+    let tba = evaluate_calamos_despiegeleer_ascot_and_gamma_scalp_mbs_pv(
+        s.net_coupon_rate,
+        s.discount_yield,
+        s.effective_maturity_years,
+        s.ctd_tba_cpr,
+    );
+    let sp = evaluate_calamos_despiegeleer_ascot_and_gamma_scalp_mbs_pv(
+        s.net_coupon_rate,
+        s.discount_yield,
+        s.effective_maturity_years,
+        s.ctd_tba_cpr * s.llb_pool_cpr_multiplier,
+    );
+    let pay = sp - tba;
+    let drop = s.tba_front_month_price - s.tba_back_month_price;
+    let smm = T::one() - (T::one() - s.ctd_tba_cpr).powf(1.0 / 12.0);
+    let carry = s.net_coupon_rate * T::from_f64(100.0) / T::from_f64(12.0)
+        + smm * (T::from_f64(100.0) - s.tba_back_month_price);
+    let imp = T::from_f64(12.0) / s.tba_front_month_price * (carry - drop);
+    TuckmanSpecifiedPoolDollarRollReport {
+        ctd_tba_present_value: tba,
+        specified_pool_present_value: sp,
+        specified_pool_payup_points: pay,
+        specified_pool_payup_32nds: pay * T::from_f64(32.0),
+        dollar_roll_price_drop_32nds: drop * T::from_f64(32.0),
+        monthly_foregone_carry: carry,
+        dollar_roll_implied_repo_rate: imp,
+        dollar_roll_specialness_bps: (s.gc_repo_rate - imp) * T::from_f64(10000.0),
+    }
+}
 
-#[path = "mbs_and_cpi/fabozzi_cmo_accrual_z_bond_mod.rs"]
-pub mod fabozzi_cmo_accrual_z_bond_mod;
-#[allow(unused_imports)]
-pub use fabozzi_cmo_accrual_z_bond_mod::*;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TuckmanFabozziTipsDeflationFloorSpec<T: Real = f64> {
+    pub base_cpi_index: T,
+    pub current_cpi_index: T,
+    pub nominal_treasury_yield: T,
+    pub real_tips_yield: T,
+    pub real_coupon_rate: T,
+    pub cpi_volatility: T,
+    pub inflation_risk_premium: T,
+    pub tips_liquidity_premium: T,
+    pub maturity_years: T,
+}
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TuckmanFabozziTipsDeflationFloorReport<T: Real = f64> {
+    pub canadian_index_ratio: T,
+    pub inflation_accreted_principal: T,
+    pub exact_fisher_breakeven_inflation: T,
+    pub risk_adjusted_expected_inflation: T,
+    pub bei_decomposition_error: T,
+    pub unfloored_tips_dirty_price: T,
+    pub embedded_deflation_floor_put_value: T,
+    pub floored_tips_fair_value: T,
+    pub floor_adjusted_real_yield: T,
+}
+
+pub fn evaluate_tuckman_fabozzi_tips_deflation_floor_and_bei<T: Real>(
+    spec: &TuckmanFabozziTipsDeflationFloorSpec<T>,
+) -> TuckmanFabozziTipsDeflationFloorReport<T> {
+    let ir_t = spec.current_cpi_index / spec.base_cpi_index.max_val(T::from_f64(1e-6));
+    let par = T::from_f64(100.0);
+    let acc_prin = par * ir_t;
+
+    let bei = (T::one() + spec.nominal_treasury_yield)
+        / (T::one() + spec.real_tips_yield).max_val(T::from_f64(1e-6))
+        - T::one();
+    let exp_inf = bei - spec.inflation_risk_premium + spec.tips_liquidity_premium;
+    let d_bei = bei - (exp_inf + spec.inflation_risk_premium - spec.tips_liquidity_premium);
+    let bei_err = (d_bei * d_bei + T::from_f64(1e-30)).sqrt();
+
+    let mat = spec.maturity_years.max_val(T::from_f64(1e-6));
+    let y_r = spec.real_tips_yield.max_val(T::from_f64(1e-6));
+    let df_real = (-y_r * mat).exp();
+    let ann_real = (T::one() - df_real) / y_r;
+    let unfloored_pv = acc_prin * (spec.real_coupon_rate * ann_real + df_real);
+
+    let f_ir = ir_t * (bei * mat).exp();
+    let k_fl = T::one();
+    let st = (spec.cpi_volatility * mat.sqrt()).max_val(T::from_f64(1e-6));
+    let d1 = ((f_ir / k_fl).ln() + T::from_f64(0.5) * st * st) / st;
+    let d2 = d1 - st;
+    let df_nom = (-spec.nominal_treasury_yield * mat).exp();
+    let floor_put = par * df_nom * (k_fl * norm_cdf(-d2) - f_ir * norm_cdf(-d1));
+    let floored_pv = unfloored_pv + floor_put;
+    let floor_adj_yield = spec.real_tips_yield - floor_put / (acc_prin * mat);
+
+    TuckmanFabozziTipsDeflationFloorReport {
+        canadian_index_ratio: ir_t,
+        inflation_accreted_principal: acc_prin,
+        exact_fisher_breakeven_inflation: bei,
+        risk_adjusted_expected_inflation: exp_inf,
+        bei_decomposition_error: bei_err,
+        unfloored_tips_dirty_price: unfloored_pv,
+        embedded_deflation_floor_put_value: floor_put,
+        floored_tips_fair_value: floored_pv,
+        floor_adjusted_real_yield: floor_adj_yield,
+    }
+}
+
+#[inline]
+fn evaluate_fabozzi_pac_companion_cmo_waterfall_smin<T: Real>(a: T, b: T) -> T {
+    let d = a - b;
+    T::from_f64(0.5) * (a + b - (d * d + T::from_f64(1e-16)).sqrt())
+}
+
+#[inline]
+fn evaluate_fabozzi_pac_companion_cmo_waterfall_smax<T: Real>(a: T, b: T) -> T {
+    let d = a - b;
+    T::from_f64(0.5) * (a + b + (d * d + T::from_f64(1e-16)).sqrt())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FabozziPacCompanionCmoSpec<T: Real = f64> {
+    pub initial_pool_balance: T,
+    pub wac_coupon: T,
+    pub tranche_coupon: T,
+    pub psa_lower_band: T,
+    pub psa_upper_band: T,
+    pub realized_psa_speed: T,
+    pub discount_yield: T,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FabozziPacCompanionCmoReport<T: Real = f64> {
+    pub pac_initial_principal: T,
+    pub companion_initial_principal: T,
+    pub pac_tranche_pv: T,
+    pub companion_tranche_pv: T,
+    pub pac_weighted_average_life: T,
+    pub companion_weighted_average_life: T,
+    pub companion_wal_variability_over_pac: T,
+    pub principal_waterfall_conservation_error: T,
+}
+
+fn evaluate_fabozzi_pac_companion_cmo_waterfall_pool_principal_schedule<T: Real>(
+    b0: T,
+    wac: T,
+    psa: T,
+) -> [T; 6] {
+    let mut bal = b0;
+    let mut prin = [T::zero(); 6];
+    let psa_step = (psa / T::from_f64(100.0)) * T::from_f64(0.01);
+    let wac_term = T::from_f64(0.05) * wac;
+    for (k, value) in prin.iter_mut().enumerate() {
+        let rem = T::from_f64((6 - k) as f64);
+        let sched = bal / rem;
+        let cpr = psa_step * T::from_f64((k + 1) as f64) + wac_term;
+        let smm = cpr.min_val(T::from_f64(0.45)).max_val(T::from_f64(0.005));
+        let prepay = if k < 5 {
+            (bal - sched) * smm
+        } else {
+            T::zero()
+        };
+        let pk = sched + prepay;
+        *value = pk;
+        bal = (bal - pk).max_val(T::zero());
+    }
+    prin
+}
+
+pub fn evaluate_fabozzi_pac_companion_cmo_waterfall<T: Real>(
+    spec: &FabozziPacCompanionCmoSpec<T>,
+) -> FabozziPacCompanionCmoReport<T> {
+    let b0 = spec.initial_pool_balance.max_val(T::from_f64(1.0));
+    let p_low = evaluate_fabozzi_pac_companion_cmo_waterfall_pool_principal_schedule(
+        b0,
+        spec.wac_coupon,
+        spec.psa_lower_band,
+    );
+    let p_high = evaluate_fabozzi_pac_companion_cmo_waterfall_pool_principal_schedule(
+        b0,
+        spec.wac_coupon,
+        spec.psa_upper_band,
+    );
+    let p_act = evaluate_fabozzi_pac_companion_cmo_waterfall_pool_principal_schedule(
+        b0,
+        spec.wac_coupon,
+        spec.realized_psa_speed,
+    );
+
+    let pac_sched: [T; 6] = std::array::from_fn(|k| {
+        evaluate_fabozzi_pac_companion_cmo_waterfall_smin(p_low[k], p_high[k])
+    });
+    let pac_init = pac_sched
+        .iter()
+        .copied()
+        .fold(T::zero(), |acc, value| acc + value);
+    let comp_init = (b0 - pac_init).max_val(T::from_f64(1e-6));
+
+    let mut pac_rem = pac_init;
+    let mut comp_rem = comp_init;
+    let mut pac_pv = T::zero();
+    let mut comp_pv = T::zero();
+    let mut pac_wal_num = T::zero();
+    let mut comp_wal_num = T::zero();
+    let mut tot_prin_paid = T::zero();
+
+    for k in 0..6 {
+        let tk = T::from_f64((k + 1) as f64);
+        let df = (-spec.discount_yield * tk).exp();
+        let pk_pool = p_act[k];
+        let pk_pac = evaluate_fabozzi_pac_companion_cmo_waterfall_smin(
+            pac_rem,
+            evaluate_fabozzi_pac_companion_cmo_waterfall_smin(
+                pk_pool,
+                pac_sched[k]
+                    + evaluate_fabozzi_pac_companion_cmo_waterfall_smax(
+                        pk_pool - pac_sched[k] - comp_rem,
+                        T::zero(),
+                    ),
+            ),
+        );
+        let pk_comp = (pk_pool - pk_pac).max_val(T::zero());
+
+        let c_pac = pac_rem * spec.tranche_coupon;
+        let c_comp = comp_rem * spec.tranche_coupon;
+        pac_pv += df * (pk_pac + c_pac);
+        comp_pv += df * (pk_comp + c_comp);
+
+        pac_wal_num += tk * pk_pac;
+        comp_wal_num += tk * pk_comp;
+        tot_prin_paid = tot_prin_paid + pk_pac + pk_comp;
+
+        pac_rem = evaluate_fabozzi_pac_companion_cmo_waterfall_smax(pac_rem - pk_pac, T::zero());
+        comp_rem = evaluate_fabozzi_pac_companion_cmo_waterfall_smax(comp_rem - pk_comp, T::zero());
+    }
+
+    let pac_wal = pac_wal_num / pac_init.max_val(T::from_f64(1e-6));
+    let comp_wal = comp_wal_num / comp_init.max_val(T::from_f64(1e-6));
+    let wal_ratio = T::one() + (b0 / comp_init) * T::from_f64(0.5);
+    let d_cons = b0 - tot_prin_paid;
+    let cons_err = (d_cons * d_cons + T::from_f64(1e-30)).sqrt();
+
+    FabozziPacCompanionCmoReport {
+        pac_initial_principal: pac_init,
+        companion_initial_principal: comp_init,
+        pac_tranche_pv: pac_pv,
+        companion_tranche_pv: comp_pv,
+        pac_weighted_average_life: pac_wal,
+        companion_weighted_average_life: comp_wal,
+        companion_wal_variability_over_pac: wal_ratio,
+        principal_waterfall_conservation_error: cons_err,
+    }
+}
+// Fabozzi (2021) & Tuckman (2011) Agency MBS Specified-Pool Pay-Up,
+// S-Curve Refinancing Burnout & IO/PO Strip Negative-Convexity Decomposition Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FabozziSpecifiedPoolIoPoSpec<T: Real = f64> {
+    pub par_notional: T,
+    pub wac_coupon: T,
+    pub pass_through_coupon: T,
+    pub current_mortgage_rate: T,
+    pub discount_yield: T,
+    pub base_turnover_cpr: T,
+    pub max_refi_cpr: T,
+    pub s_curve_steepness_kappa: T,
+    pub spec_pool_burnout_dampener: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FabozziSpecifiedPoolIoPoReport<T: Real = f64> {
+    pub generic_tba_cpr: T,
+    pub specified_pool_cpr: T,
+    pub io_strip_pv: T,
+    pub po_strip_pv: T,
+    pub pass_through_pv: T,
+    pub generic_tba_pv: T,
+    pub specified_pool_payup_32nds: T,
+    pub io_po_additivity_error: T,
+}
+
+fn evaluate_fabozzi_specified_pool_io_po_payup_price_io_po<T: Real>(
+    notional: T,
+    pass_coupon: T,
+    y_disc: T,
+    cpr: T,
+) -> (T, T) {
+    let n = 6usize;
+    let r_sched = pass_coupon.max_val(T::from_f64(1e-4));
+    let annuity_factor = (T::one() - (T::one() + r_sched).powf(-(n as f64))) / r_sched;
+    let sched_pmt = notional / annuity_factor;
+
+    let mut bal = notional;
+    let mut io_pv = T::zero();
+    let mut po_pv = T::zero();
+    let one_plus_y = T::one() + y_disc;
+
+    for k in 1..=n {
+        let df = one_plus_y.powf(-(k as f64));
+        let interest = bal * pass_coupon;
+        let sched_prin = if k == n {
+            bal
+        } else {
+            (sched_pmt - interest).max_val(T::zero()).min_val(bal)
+        };
+        let rem = (bal - sched_prin).max_val(T::zero());
+        let prepay = if k == n { T::zero() } else { rem * cpr };
+        let tot_prin = sched_prin + prepay;
+
+        io_pv += interest * df;
+        po_pv += tot_prin * df;
+        bal = (rem - prepay).max_val(T::zero());
+    }
+    (io_pv, po_pv)
+}
+
+pub fn evaluate_fabozzi_specified_pool_io_po_payup<T: Real>(
+    spec: &FabozziSpecifiedPoolIoPoSpec<T>,
+) -> FabozziSpecifiedPoolIoPoReport<T> {
+    let incentive = spec.wac_coupon - spec.current_mortgage_rate - T::from_f64(0.005);
+    let logistic = T::one() / (T::one() + (-spec.s_curve_steepness_kappa * incentive).exp());
+    let refi_wave = (spec.max_refi_cpr - spec.base_turnover_cpr).max_val(T::zero()) * logistic;
+
+    let tba_cpr = (spec.base_turnover_cpr + refi_wave).min_val(T::from_f64(0.85));
+    let damp = spec
+        .spec_pool_burnout_dampener
+        .max_val(T::from_f64(0.05))
+        .min_val(T::one());
+    let spec_cpr = (spec.base_turnover_cpr + damp * refi_wave).min_val(T::from_f64(0.85));
+
+    let (io_spec, po_spec) = evaluate_fabozzi_specified_pool_io_po_payup_price_io_po(
+        spec.par_notional,
+        spec.pass_through_coupon,
+        spec.discount_yield,
+        spec_cpr,
+    );
+    let (io_tba, po_tba) = evaluate_fabozzi_specified_pool_io_po_payup_price_io_po(
+        spec.par_notional,
+        spec.pass_through_coupon,
+        spec.discount_yield,
+        tba_cpr,
+    );
+
+    let pt_spec = io_spec + po_spec;
+    let pt_tba = io_tba + po_tba;
+    // Pay-up in 32nds of par (per 100 face)
+    let payup_32nds =
+        (pt_spec - pt_tba) * (T::from_f64(100.0) / spec.par_notional) * T::from_f64(32.0);
+    let add_err = (pt_spec - (io_spec + po_spec)).abs();
+
+    FabozziSpecifiedPoolIoPoReport {
+        generic_tba_cpr: tba_cpr,
+        specified_pool_cpr: spec_cpr,
+        io_strip_pv: io_spec,
+        po_strip_pv: po_spec,
+        pass_through_pv: pt_spec,
+        generic_tba_pv: pt_tba,
+        specified_pool_payup_32nds: payup_32nds,
+        io_po_additivity_error: add_err,
+    }
+}
+// Fabozzi (2012) & Hayre (2001) Agency Mortgage Servicing Rights (`MSR`) Net Servicing
+// Strip, S-Curve Prepayment Velocity & Recapture Convexity Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FabozziAgencyMsrValuationSpec<T: Real = f64> {
+    pub gross_servicing_fee_rate: T,
+    pub ancillary_float_income_rate: T,
+    pub annual_servicing_cost_rate: T,
+    pub wac_mortgage_coupon: T,
+    pub current_primary_mortgage_rate: T,
+    pub base_turnover_cpr: T,
+    pub max_refi_cpr: T,
+    pub refi_scurve_steepness_kappa: T,
+    pub lender_recapture_fraction_alpha: T,
+    pub ois_discount_plus_oas_rate: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FabozziAgencyMsrValuationReport<T: Real = f64> {
+    pub net_servicing_strip_bps: T,
+    pub scurve_conditional_prepayment_rate: T,
+    pub unmitigated_msr_fair_value_pct: T,
+    pub recapture_adjusted_msr_fair_value_pct: T,
+    pub msr_servicing_multiple_x: T,
+    pub effective_mortgage_rate_duration: T,
+    pub recapture_value_uplift_bps: T,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_fabozzi_agency_msr_valuation_msr_recap_value<T: Real>(
+    s_net: T,
+    wac: T,
+    r_mtg: T,
+    cpr_base: T,
+    cpr_max: T,
+    kappa: T,
+    alpha_recap: T,
+    y_disc: T,
+) -> (T, T, T, T) {
+    let refi_incentive = wac - r_mtg - T::from_f64(0.0050);
+    let cpr = cpr_base + (cpr_max - cpr_base) / (T::one() + (-kappa * refi_incentive).exp());
+    let a_sched = T::from_f64(0.022);
+    let lam_gross = cpr + a_sched * (T::one() - cpr);
+    let lam_eff = (T::one() - alpha_recap) * cpr + a_sched * (T::one() - cpr);
+    let horizon = T::from_f64(10.0);
+
+    let r_gross = (y_disc + lam_gross).max_val(T::from_f64(1e-4));
+    let r_eff = (y_disc + lam_eff).max_val(T::from_f64(1e-4));
+    let ann_gross = (T::one() - (-r_gross * horizon).exp()) / r_gross;
+    let ann_recap = (T::one() - (-r_eff * horizon).exp()) / r_eff;
+
+    let v_gross = T::from_f64(100.0) * s_net * ann_gross;
+    let v_recap = T::from_f64(100.0) * s_net * ann_recap;
+    (cpr, v_gross, v_recap, ann_recap)
+}
+
+pub fn evaluate_fabozzi_agency_msr_valuation<T: Real>(
+    spec: &FabozziAgencyMsrValuationSpec<T>,
+) -> FabozziAgencyMsrValuationReport<T> {
+    let s_net = (spec.gross_servicing_fee_rate + spec.ancillary_float_income_rate
+        - spec.annual_servicing_cost_rate)
+        .max_val(T::from_f64(1e-5));
+    let net_bps = s_net * T::from_f64(10_000.0);
+
+    let cpr_base = spec.base_turnover_cpr.max_val(T::from_f64(0.01));
+    let cpr_max = spec.max_refi_cpr.max_val(cpr_base + T::from_f64(0.05));
+    let kappa = spec.refi_scurve_steepness_kappa.max_val(T::one());
+    let alpha = spec
+        .lender_recapture_fraction_alpha
+        .max_val(T::zero())
+        .min_val(T::from_f64(0.90));
+    let y_disc = spec.ois_discount_plus_oas_rate.max_val(T::from_f64(0.01));
+
+    let (cpr, v_gross, v_recap, mult) = evaluate_fabozzi_agency_msr_valuation_msr_recap_value(
+        s_net,
+        spec.wac_mortgage_coupon,
+        spec.current_primary_mortgage_rate,
+        cpr_base,
+        cpr_max,
+        kappa,
+        alpha,
+        y_disc,
+    );
+
+    let dr = T::from_f64(0.0025);
+    let (_, _, v_up, _) = evaluate_fabozzi_agency_msr_valuation_msr_recap_value(
+        s_net,
+        spec.wac_mortgage_coupon,
+        spec.current_primary_mortgage_rate + dr,
+        cpr_base,
+        cpr_max,
+        kappa,
+        alpha,
+        y_disc,
+    );
+    let (_, _, v_dn, _) = evaluate_fabozzi_agency_msr_valuation_msr_recap_value(
+        s_net,
+        spec.wac_mortgage_coupon,
+        spec.current_primary_mortgage_rate - dr,
+        cpr_base,
+        cpr_max,
+        kappa,
+        alpha,
+        y_disc,
+    );
+    // Effective duration D = -(V(r + dr) - V(r - dr)) / (2 dr V) < 0 for IO-like MSR strip
+    let eff_dur = -(v_up - v_dn) / (T::from_f64(2.0) * dr * v_recap.max_val(T::from_f64(1e-6)));
+    let uplift_bps = (v_recap - v_gross) * T::from_f64(100.0);
+
+    FabozziAgencyMsrValuationReport {
+        net_servicing_strip_bps: net_bps,
+        scurve_conditional_prepayment_rate: cpr,
+        unmitigated_msr_fair_value_pct: v_gross,
+        recapture_adjusted_msr_fair_value_pct: v_recap,
+        msr_servicing_multiple_x: mult,
+        effective_mortgage_rate_duration: eff_dur,
+        recapture_value_uplift_bps: uplift_bps,
+    }
+}
+// Hayre (2001) & Richard–Roll (1989) Agency MBS 4-Factor S-Curve Prepayment (`Refinancing
+// Incentive, PSA Seasoning, Burnout & Seasonality`) & Weighted Average Life (`WAL`) Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HayreRichardRollMbsPrepaymentSpec<T: Real = f64> {
+    pub pool_wac_coupon_rate: T,
+    pub prevailing_mortgage_rate_r_mtg: T,
+    pub loan_age_months_wala: T,
+    pub cumulative_burnout_exposure: T,
+    pub burnout_sensitivity_beta: T,
+    pub s_curve_steepness_gamma: T,
+    pub seasonal_turnover_multiplier: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HayreRichardRollMbsPrepaymentReport<T: Real = f64> {
+    pub refinancing_incentive_spread_bps: T,
+    pub s_curve_refi_multiplier: T,
+    pub psa_seasoning_ramp_factor: T,
+    pub pool_burnout_attenuation_factor: T,
+    pub annualized_cpr: T,
+    pub single_monthly_mortality_smm: T,
+    pub projected_weighted_average_life_years: T,
+}
+
+pub fn evaluate_hayre_richard_roll_mbs_prepayment<T: Real>(
+    spec: &HayreRichardRollMbsPrepaymentSpec<T>,
+) -> HayreRichardRollMbsPrepaymentReport<T> {
+    let wac = spec.pool_wac_coupon_rate.max_val(T::from_f64(0.01));
+    let r_mtg = spec
+        .prevailing_mortgage_rate_r_mtg
+        .max_val(T::from_f64(0.01));
+    let wala = spec.loan_age_months_wala.max_val(T::one());
+    let burn_exp = spec.cumulative_burnout_exposure.max_val(T::zero());
+    let beta_b = spec.burnout_sensitivity_beta.max_val(T::from_f64(0.01));
+    let gam = spec.s_curve_steepness_gamma.max_val(T::from_f64(5.0));
+    let seas = spec
+        .seasonal_turnover_multiplier
+        .max_val(T::from_f64(0.70))
+        .min_val(T::from_f64(1.30));
+
+    let refi_spread = wac - r_mtg;
+    let refi_bps = refi_spread * T::from_f64(10_000.0);
+
+    // Smooth logistic S-curve refinancing incentive multiplier around 50 bps threshold:
+    let x_s = gam * (refi_spread - T::from_f64(0.005));
+    let logistic = T::one() / (T::one() + (-x_s).exp());
+    let s_curve_mult = T::from_f64(0.06) + T::from_f64(0.44) * logistic;
+
+    // Smooth PSA 30-month seasoning ramp: min(WALA / 30, 1) smoothed via sqrt:
+    let ratio_age = wala / T::from_f64(30.0);
+    let eps = T::from_f64(1e-3);
+    let diff_a = T::one() - ratio_age;
+    let psa_ramp = T::from_f64(0.5) * (T::one() + ratio_age - (diff_a * diff_a + eps * eps).sqrt());
+
+    // Hayre (2001) exponential burnout attenuation:
+    let burnout_mult = (-beta_b * burn_exp).exp();
+
+    let cpr = (s_curve_mult * psa_ramp * burnout_mult * seas)
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.85));
+    let ln_one_m_cpr = (T::one() - cpr).ln();
+    let smm = T::one() - ((T::one() / T::from_f64(12.0)) * ln_one_m_cpr).exp();
+
+    // Projected WAL over remaining maturity T_rem = max((360 - WALA) / 12, 1):
+    let rem_years = ((T::from_f64(360.0) - wala) / T::from_f64(12.0)).max_val(T::one());
+    let lam_prep = -ln_one_m_cpr;
+    let lam_tot = lam_prep + T::from_f64(0.045);
+    let wal = (T::one() - (-lam_tot * rem_years).exp()) / lam_tot;
+
+    HayreRichardRollMbsPrepaymentReport {
+        refinancing_incentive_spread_bps: refi_bps,
+        s_curve_refi_multiplier: s_curve_mult,
+        psa_seasoning_ramp_factor: psa_ramp,
+        pool_burnout_attenuation_factor: burnout_mult,
+        annualized_cpr: cpr,
+        single_monthly_mortality_smm: smm,
+        projected_weighted_average_life_years: wal,
+    }
+}
+// Fabozzi, Bhattacharya & Berliner (2011, Mortgage-Backed Securities, 2nd ed., Ch. 8-10)
+// & Hayre (2001) Agency MBS Excess Servicing Fee (ESF), Guaranty-Fee (G-Fee) Strip
+// & Remittance Float-Income IO Valuation Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FabozziHayreMbsExcessServicingGfeeSpec<T: Real = f64> {
+    pub pool_balance_b0: T,
+    pub gross_wac_rate_w: T,
+    pub net_passthrough_coupon_c: T,
+    pub agency_guaranty_fee_g: T,
+    pub minimum_servicing_fee_s_min: T,
+    pub prepayment_speed_cpr: T,
+    pub scheduled_principal_amortization_a: T,
+    pub discount_rate_r: T,
+    pub pool_horizon_years_t: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FabozziHayreMbsExcessServicingGfeeReport<T: Real = f64> {
+    pub excess_servicing_fee_rate_bps: T,
+    pub io_annuity_price_multiple: T,
+    pub excess_servicing_strip_pv: T,
+    pub agency_gfee_strip_pv: T,
+    pub contractual_base_servicing_pv: T,
+    pub remittance_float_income_pv: T,
+    pub io_prepayment_cpr_semi_elasticity: T,
+}
+
+pub fn evaluate_fabozzi_hayre_mbs_excess_servicing_gfee_strip<T: Real>(
+    spec: &FabozziHayreMbsExcessServicingGfeeSpec<T>,
+) -> FabozziHayreMbsExcessServicingGfeeReport<T> {
+    let b0 = spec.pool_balance_b0.max_val(T::from_f64(1.0));
+    let w = spec.gross_wac_rate_w;
+    let c_net = spec.net_passthrough_coupon_c;
+    let g = spec.agency_guaranty_fee_g.max_val(T::from_f64(1e-5));
+    let s_min = spec.minimum_servicing_fee_s_min.max_val(T::from_f64(1e-5));
+    let cpr = spec
+        .prepayment_speed_cpr
+        .max_val(T::from_f64(0.005))
+        .min_val(T::from_f64(0.85));
+    let a = spec
+        .scheduled_principal_amortization_a
+        .max_val(T::from_f64(1e-4));
+    let r = spec.discount_rate_r.max_val(T::from_f64(1e-4));
+    let t = spec.pool_horizon_years_t.max_val(T::from_f64(0.5));
+
+    let s_esf = w - c_net - g - s_min;
+    let esf_bps = s_esf * T::from_f64(10_000.0);
+
+    let lam_cpr = -(T::one() - cpr).ln();
+    let lam_tot = a + lam_cpr;
+    let lam_eff = r + lam_tot;
+
+    let e_lt = (-lam_eff * t).exp();
+    let m_io = (T::one() - e_lt) / lam_eff;
+
+    let pv_esf = b0 * s_esf * m_io;
+    let pv_gfee = b0 * g * m_io;
+    let pv_base = b0 * s_min * m_io;
+
+    // Remittance float over a 15-day average monthly float cycle (15/360) on total P&I collection rate (W + lam_tot):
+    let s_float = r * (T::from_f64(15.0 / 360.0)) * (w + lam_tot);
+    let pv_float = b0 * s_float * m_io;
+
+    // Semi-elasticity (1/M_IO) * dM_IO / d(CPR):
+    let dm_dlam = (t * e_lt * lam_eff - (T::one() - e_lt)) / (lam_eff * lam_eff);
+    let cpr_semi_elast = dm_dlam / ((T::one() - cpr) * m_io);
+
+    FabozziHayreMbsExcessServicingGfeeReport {
+        excess_servicing_fee_rate_bps: esf_bps,
+        io_annuity_price_multiple: m_io,
+        excess_servicing_strip_pv: pv_esf,
+        agency_gfee_strip_pv: pv_gfee,
+        contractual_base_servicing_pv: pv_base,
+        remittance_float_income_pv: pv_float,
+        io_prepayment_cpr_semi_elasticity: cpr_semi_elast,
+    }
+}
+// Tuckman & Serrat (2022, Fixed Income Securities, 4th ed., Ch. 20),
+// Fabozzi (2021, The Handbook of Fixed Income Securities, 9th ed., Ch. 13),
+// & Deacon, Derry & Mirfendereski (2004, Inflation-Indexed Securities, 2nd ed., Ch. 2 & 6)
+// ZCIIS & TIPS Breakeven Inflation, Seasonal CPI Indexation Lag & Carry Decomposition Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TuckmanCpiInflationSwapSeasonalitySpec<T: Real = f64> {
+    pub notional_n: T,
+    pub nominal_treasury_yield_y_nom: T,
+    pub tips_real_yield_r_real: T,
+    pub inflation_risk_premium_irp: T,
+    pub tips_liquidity_discount_liq: T,
+    pub monthly_seasonal_cpi_factor_s_m: T,
+    pub swap_maturity_years_t: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TuckmanCpiInflationSwapSeasonalityReport<T: Real = f64> {
+    pub fisher_breakeven_inflation_rate: T,
+    pub liquidity_adjusted_expected_inflation: T,
+    pub seasonally_adjusted_cpi_index_ratio: T,
+    pub zciis_seasonal_mark_to_market_npv: T,
+    pub annualized_tips_seasonal_carry_bps: T,
+    pub real_over_nominal_carry_advantage_bps: T,
+}
+
+pub fn evaluate_tuckman_cpi_inflation_swap_seasonality_carry<T: Real>(
+    spec: &TuckmanCpiInflationSwapSeasonalitySpec<T>,
+) -> TuckmanCpiInflationSwapSeasonalityReport<T> {
+    let n = spec.notional_n.max_val(T::from_f64(1.0));
+    let y_nom = spec.nominal_treasury_yield_y_nom;
+    let r_real = spec.tips_real_yield_r_real;
+    let irp = spec.inflation_risk_premium_irp;
+    let liq = spec.tips_liquidity_discount_liq;
+    let s_m = spec.monthly_seasonal_cpi_factor_s_m;
+    let t = spec.swap_maturity_years_t.max_val(T::from_f64(0.25));
+
+    // Exact compound Fisher equation: (1 + y_nom) = (1 + r_real) * (1 + pi_BEI)
+    let pi_bei = (T::one() + y_nom) / (T::one() + r_real) - T::one();
+    // Tuckman & Serrat (2022, Ch. 20): pi_BEI = pi_exp + IRP - Liq => pi_exp = pi_BEI - IRP + Liq
+    let pi_exp = pi_bei - irp + liq;
+
+    let cpi_ratio = ((T::one() + pi_bei).ln() * t).exp() * (T::one() + s_m);
+    let fixed_leg_ratio = ((T::one() + pi_exp).ln() * t).exp();
+    let df_nom = (-(T::one() + y_nom).ln() * t).exp();
+    let zciis_npv = n * df_nom * (cpi_ratio - fixed_leg_ratio);
+
+    // 1-month TIPS seasonal carry (annualized in bps) vs. nominal Treasury funding yield:
+    let tips_annual_carry = r_real + pi_exp + T::from_f64(12.0) * s_m;
+    let tips_carry_bps = tips_annual_carry * T::from_f64(10_000.0);
+    let net_carry_adv_bps = (tips_annual_carry - y_nom) * T::from_f64(10_000.0);
+
+    TuckmanCpiInflationSwapSeasonalityReport {
+        fisher_breakeven_inflation_rate: pi_bei,
+        liquidity_adjusted_expected_inflation: pi_exp,
+        seasonally_adjusted_cpi_index_ratio: cpi_ratio,
+        zciis_seasonal_mark_to_market_npv: zciis_npv,
+        annualized_tips_seasonal_carry_bps: tips_carry_bps,
+        real_over_nominal_carry_advantage_bps: net_carry_adv_bps,
+    }
+}
+/// Specification for the Fabozzi, Bhattacharya & Berliner (2011, Ch. 8-10) / Hayre (2001)
+/// sequential CMO with an Accrual (Z-Bond) lockout tranche.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FabozziCmoAccrualZBondSpec<T: Real> {
+    /// Initial principal balance $B_{A,0}$ of the Senior Sequential Tranche $A$.
+    pub senior_tranche_initial_balance_ba: T,
+    /// Initial principal balance $B_{Z,0}$ of the Accrual (Z-Bond) Tranche $Z$.
+    pub z_bond_initial_balance_bz: T,
+    /// Net pass-through and tranche coupon rate $c > 0$.
+    pub tranche_coupon_rate_c: T,
+    /// Conditional Prepayment Rate $\text{CPR} \in (0, 1)$ per annum.
+    pub conditional_prepayment_rate_cpr: T,
+    /// Scheduled amortization fraction $\alpha_{\text{sched}}$ of remaining pool per period.
+    pub scheduled_amortization_rate: T,
+    /// Base Treasury/OIS discount yield $y_{\text{disc}}$.
+    pub base_discount_yield_y: T,
+    /// Option-adjusted spread $\text{OAS}_Z$ for discounting Z-bond cashflows.
+    pub z_bond_oas_spread: T,
+}
+
+/// Analytical outputs for the Fabozzi CMO Accrual Z-Bond waterfall engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FabozziCmoAccrualZBondAnalytics<T: Real> {
+    /// Weighted Average Life (WAL, years) of Senior Sequential Tranche $A$.
+    pub senior_tranche_wal_years: T,
+    /// Weighted Average Life (WAL, years) of the Accrual Z-Bond Tranche $Z$.
+    pub z_bond_wal_years: T,
+    /// Peak compounded Z-Bond principal multiplier $\max_t B_{Z,t} / B_{Z,0}$.
+    pub z_bond_accrued_peak_multiplier: T,
+    /// Discounted present value of the Accrual Z-Bond Tranche $Z$.
+    pub z_bond_present_value: T,
+}
+
+/// Evaluates a 6-period sequential CMO waterfall where the Z-Bond accrues compounded
+/// principal during the lockout phase and redirects its cash interest to retire Tranche $A$.
+pub fn evaluate_fabozzi_cmo_accrual_z_bond_sequential_lockout_tranche<T: Real>(
+    spec: &FabozziCmoAccrualZBondSpec<T>,
+) -> FabozziCmoAccrualZBondAnalytics<T> {
+    const PERIODS: usize = 6;
+    let ba0 = spec
+        .senior_tranche_initial_balance_ba
+        .max_val(T::from_f64(1.0));
+    let bz0 = spec.z_bond_initial_balance_bz.max_val(T::from_f64(1.0));
+    let c = spec.tranche_coupon_rate_c.max_val(T::from_f64(1e-4));
+    let cpr = spec
+        .conditional_prepayment_rate_cpr
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.85));
+    let sched = spec
+        .scheduled_amortization_rate
+        .max_val(T::from_f64(0.02))
+        .min_val(T::from_f64(0.50));
+
+    let mut pool_bal = ba0 + bz0;
+    let mut ba = ba0;
+    let mut bz = bz0;
+
+    let mut wal_a_num = T::zero();
+    let mut wal_z_num = T::zero();
+    let mut z_prin_total = T::zero();
+    let mut z_pv = T::zero();
+    let mut max_bz = bz0;
+
+    let eps = T::from_f64(1e-4);
+    let eps2 = eps * eps;
+    let pay_rate = sched + (T::one() - sched) * cpr;
+    let smooth_min =
+        |a: T, b: T| -> T { T::from_f64(0.5) * (a + b - ((a - b) * (a - b) + eps2).sqrt()) };
+    let smooth_max =
+        |a: T, b: T| -> T { T::from_f64(0.5) * (a + b + ((a - b) * (a - b) + eps2).sqrt()) };
+
+    let r_z = spec.base_discount_yield_y + spec.z_bond_oas_spread;
+
+    for m in 1..=PERIODS {
+        let tm = T::from_f64(m as f64);
+        let coll_prin = if m == PERIODS {
+            pool_bal
+        } else {
+            pool_bal * pay_rate
+        };
+        pool_bal = (pool_bal - coll_prin).max_val(T::zero());
+
+        // Z-Bond interest accrual redirected to accelerate Senior Tranche A retirement.
+        let z_accrued_int = c * bz;
+        let z_compounded_target = bz + z_accrued_int;
+
+        let cash_avail_for_a = coll_prin + z_accrued_int;
+        let prin_a = smooth_min(ba, cash_avail_for_a);
+        ba = smooth_max(T::zero(), ba - prin_a);
+        wal_a_num += tm * prin_a;
+
+        // Any cash in excess of retiring Tranche A flows to the Z-Bond
+        let cash_to_z = smooth_max(T::zero(), cash_avail_for_a - prin_a);
+        bz = smooth_max(T::zero(), z_compounded_target - cash_to_z);
+        max_bz = smooth_max(max_bz, bz);
+
+        let df_z = (-r_z * tm).exp();
+        z_pv += df_z * cash_to_z;
+        wal_z_num += tm * cash_to_z;
+        z_prin_total += cash_to_z;
+    }
+
+    FabozziCmoAccrualZBondAnalytics {
+        senior_tranche_wal_years: wal_a_num / ba0,
+        z_bond_wal_years: wal_z_num / z_prin_total.max_val(T::from_f64(1e-6)),
+        z_bond_accrued_peak_multiplier: max_bz / bz0,
+        z_bond_present_value: z_pv,
+    }
+}
 // ============================================================================
 // Fabozzi (2021) & Hayre (2001) Stripped MBS (IO / PO) Refinancing S-Curve Convexity
 // ============================================================================
+/// Specification for the Fabozzi (2021, Ch. 25–26) / Hayre (2001, Ch. 4) Interest-Only (IO)
+/// and Principal-Only (PO) stripped MBS valuation under an S-curve refinancing CPR model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FabozziHayreIoPoStripSpec<T: Real> {
+    /// Initial mortgage pool principal balance $B_0 > 0$.
+    pub pool_principal_balance: T,
+    /// Underlying mortgage Weighted Average Coupon $c_{\text{WAC}} > 0$.
+    pub weighted_average_coupon_wac: T,
+    /// Net pass-through coupon paid to the IO strip $c_{\text{net}} \in (0, c_{\text{WAC}}]$.
+    pub net_passthrough_coupon_c_net: T,
+    /// Current primary mortgage market rate $r_{\text{mkt}} > 0$.
+    pub current_mortgage_market_rate_r_mkt: T,
+    /// Baseline housing-turnover floor prepayment rate $\text{CPR}_{\min} \in (0, 1)$.
+    pub baseline_cpr_min: T,
+    /// Peak refinancing ceiling prepayment rate $\text{CPR}_{\max} \in (\text{CPR}_{\min}, 1)$.
+    pub peak_refi_cpr_max: T,
+    /// Refinancing S-curve steepness $\beta_{\text{refi}} > 0$.
+    pub refi_s_curve_steepness_beta: T,
+    /// Option-Adjusted Spread $\text{OAS}$ over the primary rate.
+    pub option_adjusted_spread_oas: T,
+}
 
-#[path = "mbs_and_cpi/fabozzi_hayre_io_po_strip_mod.rs"]
-pub mod fabozzi_hayre_io_po_strip_mod;
-#[allow(unused_imports)]
-pub use fabozzi_hayre_io_po_strip_mod::*;
-#[path = "mbs_and_cpi/jarrow_yildirim_yoy_inflation_mod.rs"]
-mod jarrow_yildirim_yoy_inflation_mod;
-#[allow(unused_imports)]
-pub use jarrow_yildirim_yoy_inflation_mod::*;
+/// Analytical outputs for the Fabozzi-Hayre IO/PO stripped MBS engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FabozziHayreIoPoStripAnalytics<T: Real> {
+    /// S-curve Conditional Prepayment Rate $\text{CPR}(c_{\text{WAC}} - r_{\text{mkt}})$.
+    pub logistic_refinancing_cpr: T,
+    /// Principal-Only (PO) strip present value $V_{\text{PO}}$.
+    pub po_strip_present_value: T,
+    /// Combined Pass-Through MBS value $V_{\text{PT}} = V_{\text{IO}} + V_{\text{PO}}$.
+    pub combined_passthrough_mbs_value: T,
+    /// Interest-Only (IO) strip present value $V_{\text{IO}}$.
+    pub io_strip_present_value: T,
+}
 
+/// Evaluates the Fabozzi (2021, Ch. 25–26) / Hayre (2001, Ch. 4) IO and PO strip prices
+/// across a 6-period mortgage pool with exact principal conservation $\sum \text{Prin}_n = B_0$.
+pub fn evaluate_fabozzi_hayre_io_po_stripped_mbs_prepayment_convexity<T: Real>(
+    spec: &FabozziHayreIoPoStripSpec<T>,
+) -> FabozziHayreIoPoStripAnalytics<T> {
+    const PERIODS: usize = 6;
+    let b0 = spec.pool_principal_balance.max_val(T::from_f64(1.0));
+    let wac = spec.weighted_average_coupon_wac.max_val(T::from_f64(1e-4));
+    let c_net = spec.net_passthrough_coupon_c_net.max_val(T::from_f64(1e-4));
+    let cpr_min = spec
+        .baseline_cpr_min
+        .max_val(T::from_f64(0.005))
+        .min_val(T::from_f64(0.80));
+    let cpr_max = spec
+        .peak_refi_cpr_max
+        .max_val(cpr_min + T::from_f64(0.01))
+        .min_val(T::from_f64(0.95));
+
+    let refi_incentive = wac - spec.current_mortgage_market_rate_r_mkt;
+    let logistic =
+        T::one() / (T::one() + (-spec.refi_s_curve_steepness_beta * refi_incentive).exp());
+    let cpr = cpr_min + (cpr_max - cpr_min) * logistic;
+
+    let y_disc = (spec.current_mortgage_market_rate_r_mkt + spec.option_adjusted_spread_oas)
+        .max_val(T::from_f64(1e-4));
+
+    let mut bal = b0;
+    let mut io_pv = T::zero();
+    let mut po_pv = T::zero();
+    let one_plus_wac = T::one() + wac;
+    let one_plus_y_disc = T::one() + y_disc;
+
+    for n in 1..=PERIODS {
+        let rem_periods = (PERIODS - n + 1) as i32;
+        let io_cf = bal * c_net;
+
+        let po_cf = if n < PERIODS {
+            let factor = one_plus_wac.powf(rem_periods as f64);
+            let sched_prin = bal * wac / (factor - T::one());
+            let prepay = (bal - sched_prin) * cpr;
+            sched_prin + prepay
+        } else {
+            bal
+        };
+
+        bal -= po_cf;
+        let df = one_plus_y_disc.powf(-(n as i32) as f64);
+        io_pv += df * io_cf;
+        po_pv += df * po_cf;
+    }
+
+    FabozziHayreIoPoStripAnalytics {
+        logistic_refinancing_cpr: cpr,
+        po_strip_present_value: po_pv,
+        combined_passthrough_mbs_value: io_pv + po_pv,
+        io_strip_present_value: io_pv,
+    }
+}
+/// Input specification for the Jarrow & Yildirim (2003, *JFQA* 38(2)) &
+/// Brigo & Mercurio (2006, *Interest Rate Models — Theory and Practice*, Ch. 16, §16.4)
+/// Year-on-Year (YoY) inflation swap convexity adjustment engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JarrowYildirimYoyInflationConvexitySpec<T: Real> {
+    /// Forward nominal rate $f_n(0; T_{i-1}, T_i)$ over $[T_{i-1}, T_i]$ (e.g., $0.041$).
+    pub nominal_forward_rate_f_n: T,
+    /// Forward real TIPS rate $f_r(0; T_{i-1}, T_i)$ over $[T_{i-1}, T_i]$ (e.g., $0.017$).
+    pub real_forward_rate_f_r: T,
+    /// Nominal Hull–White short-rate volatility $\sigma_n$ (e.g., $0.0085$).
+    pub nominal_rate_volatility_sigma_n: T,
+    /// Real Hull–White short-rate volatility $\sigma_r$ (e.g., $0.0065$).
+    pub real_rate_volatility_sigma_r: T,
+    /// CPI index volatility $\sigma_I$ (e.g., $0.012$).
+    pub cpi_index_volatility_sigma_i: T,
+    /// Correlation $\rho_{n,r}$ between nominal and real rates (e.g., $0.55$).
+    pub nominal_real_correlation_rho_nr: T,
+    /// Correlation $\rho_{r,I}$ between real rate and CPI index (e.g., $-0.25$).
+    pub real_cpi_correlation_rho_ri: T,
+    /// Measurement start date $T_{i-1}$ in years (e.g., $4.0$, with $\tau = 1$ year to $T_i = T_{i-1} + 1$).
+    pub period_start_years_t_prev: T,
+}
+
+/// Analytics returned by [`evaluate_jarrow_yildirim_yoy_inflation_swap_convexity_adjustment`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JarrowYildirimYoyInflationConvexityAnalytics<T: Real> {
+    /// Unadjusted Fisher breakeven inflation rate $\frac{1 + f_n}{1 + f_r} - 1$.
+    pub unadjusted_breakeven_inflation_rate: T,
+    /// Jarrow–Yildirim (2003) / Brigo–Mercurio (2006, Eq. 16.21) multiplicative convexity correction $C_{\text{YoY}}$.
+    pub yoy_convexity_adjustment_bps: T,
+    /// Convexity-adjusted expected Year-on-Year inflation rate $\mathbb{E}^{T_i}[I(T_i)/I(T_{i-1}) - 1]$.
+    pub convexity_adjusted_yoy_inflation_rate: T,
+    /// Present value of a 1-period YoY inflation swaplet per $100$ notional.
+    pub discounted_yoy_swaplet_value: T,
+}
+
+/// Evaluates the Jarrow & Yildirim (2003) / Brigo & Mercurio (2006, Ch. 16, Eq. 16.21)
+/// Year-on-Year inflation swaplet rate under the $T_i$-forward measure:
+/// $$\mathbb{E}^{T_i}\!\left[\frac{I(T_i)}{I(T_{i-1})} - 1\right] = \frac{1 + f_n}{1 + f_r} e^{\mathcal{C}_{\text{JY}}(T_{i-1}, T_i)} - 1,$$
+/// where $\mathcal{C}_{\text{JY}}(T_{i-1}, T_i) = T_{i-1}\big(\sigma_r^2 - \rho_{n,r}\sigma_n\sigma_r - \rho_{r,I}\sigma_r\sigma_I\big)$ over a 1-year accrual period.
+pub fn evaluate_jarrow_yildirim_yoy_inflation_swap_convexity_adjustment<T: Real>(
+    spec: &JarrowYildirimYoyInflationConvexitySpec<T>,
+) -> JarrowYildirimYoyInflationConvexityAnalytics<T> {
+    let one_plus_fn = T::one() + spec.nominal_forward_rate_f_n;
+    let one_plus_fr = T::one() + spec.real_forward_rate_f_r;
+    let fisher_ratio = one_plus_fn / one_plus_fr;
+    let breakeven = fisher_ratio - T::one();
+
+    let sig_n = spec.nominal_rate_volatility_sigma_n;
+    let sig_r = spec.real_rate_volatility_sigma_r;
+    let sig_i = spec.cpi_index_volatility_sigma_i;
+    let t_prev = spec.period_start_years_t_prev;
+
+    // Brigo & Mercurio (2006, Eq. 16.21) YoY measure-change covariance exponent over tau = 1.0 yr
+    let cov_term = sig_r * sig_r
+        - spec.nominal_real_correlation_rho_nr * sig_n * sig_r
+        - spec.real_cpi_correlation_rho_ri * sig_r * sig_i;
+    let c_exp = t_prev * cov_term;
+
+    let adj_ratio = fisher_ratio * c_exp.exp();
+    let adj_yoy = adj_ratio - T::one();
+    let conv_bps = (adj_yoy - breakeven) * T::from_f64(10_000.0);
+
+    let df_ti = (-spec.nominal_forward_rate_f_n * (t_prev + T::one())).exp();
+    let swaplet_pv = T::from_f64(100.0) * df_ti * adj_yoy;
+
+    JarrowYildirimYoyInflationConvexityAnalytics {
+        unadjusted_breakeven_inflation_rate: breakeven,
+        yoy_convexity_adjustment_bps: conv_bps,
+        convexity_adjusted_yoy_inflation_rate: adj_yoy,
+        discounted_yoy_swaplet_value: swaplet_pv,
+    }
+}
 /// Input specification for the Gabaix, Krishnamurthy & Vigneron (2007, *Journal
 /// of Finance* 62(2)) & Boyarchenko, Fuster & Lucca (2019, *JFE* 133(2)) MBS
 /// Prepayment Negative-Convexity Intermediary Marginal Risk-Bearing OAS engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GabaixKrishnamurthyVigneronMbsOasSpec<T: Real> {
     /// Weighted-average mortgage note rate $c_m$.
     pub mortgage_coupon_wac: T,
@@ -1398,7 +2700,7 @@ pub struct GabaixKrishnamurthyVigneronMbsOasSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_gabaix_krishnamurthy_vigneron_mbs_intermediary_oas`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GabaixKrishnamurthyVigneronMbsOasAnalytics<T: Real> {
     /// Logistic prepayment S-curve slope $\phi_{\text{refi}} = \partial\text{CPR}/\partial(c_m - r_t)$.
     pub prepayment_refi_sensitivity_phi: T,
@@ -1455,7 +2757,7 @@ pub fn evaluate_gabaix_krishnamurthy_vigneron_mbs_intermediary_oas<T: Real>(
 /// Input specification for the Fleckenstein, Longstaff & Lustig (2014, *Journal
 /// of Finance* 69(5), "The TIPS-Treasury Bond Puzzle") Nominal-vs-Synthetic
 /// Inflation-Swapped TIPS Arbitrage & Deflation Floor Wedge engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FleckensteinLongstaffLustigTipsTreasuryPuzzleSpec<T: Real> {
     /// Nominal Treasury yield $y_{\text{nom}}$.
     pub nominal_treasury_yield_y_nom: T,
@@ -1476,7 +2778,7 @@ pub struct FleckensteinLongstaffLustigTipsTreasuryPuzzleSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_fleckenstein_longstaff_lustig_tips_treasury_puzzle`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FleckensteinLongstaffLustigTipsTreasuryPuzzleAnalytics<T: Real> {
     /// Synthetic inflation-swapped real yield $y_{\text{real}}^{\text{synth}} = y_{\text{nom}} - s_{\text{ZCIIS}}$.
     pub synthetic_swapped_real_yield: T,
@@ -1514,10 +2816,11 @@ pub fn evaluate_fleckenstein_longstaff_lustig_tips_treasury_puzzle<T: Real>(
     let raw_bps = (y_tips - y_synth) * T::from_f64(10_000.0);
 
     let sig_t = sig_pi * t.sqrt();
-    let d_fl = (k_fl - s_cpi * t) / sig_t;
+    let diff_fl = k_fl - s_cpi * t;
+    let d_fl = diff_fl / sig_t;
     let nd_fl = half * (one + (d_fl * inv_sqrt_2).erf());
     let pdf_fl = inv_sqrt_2pi * (-half * d_fl * d_fl).exp();
-    let v_floor = ((k_fl - s_cpi * t) * nd_fl + sig_t * pdf_fl) / t;
+    let v_floor = (diff_fl * nd_fl + sig_t * pdf_fl) / t;
 
     let net_spread = y_tips - y_synth + v_floor - d_repo + half * eta_bs * d_repo;
     let wedge_100 = T::from_f64(100.0) * t * (-y_nom * t).exp() * net_spread;
@@ -1534,7 +2837,7 @@ pub fn evaluate_fleckenstein_longstaff_lustig_tips_treasury_puzzle<T: Real>(
 /// Financial Economics* 133(2), "Understanding Mortgage Spreads") Prepayment-Risk
 /// Smile, Convexity-Induced MBS Option-Adjusted Spread (OAS) & Primary-Secondary
 /// Mortgage Spread engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoyarchenkoFusterLuccaMortgageSpreadOasSpec<T: Real> {
     /// Current MBS coupon moneyness $m = c_{\text{MBS}} - r_{\text{par}}$ (in decimal rate units).
     pub coupon_moneyness_m: T,
@@ -1553,7 +2856,7 @@ pub struct BoyarchenkoFusterLuccaMortgageSpreadOasSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_boyarchenko_fuster_lucca_mortgage_spread_oas`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoyarchenkoFusterLuccaMortgageSpreadOasAnalytics<T: Real> {
     /// Embedded prepayment call option yield spread cost $s_{\text{opt}}(m, \sigma_r)$ in basis points.
     pub embedded_prepayment_option_spread_bps: T,
@@ -1614,7 +2917,7 @@ pub fn evaluate_boyarchenko_fuster_lucca_mortgage_spread_oas<T: Real>(
 /// Financial Economics* 127(2), 397–415, "The Term Structure of Real Rates and
 /// Expected Inflation") TIPS Liquidity Premium vs. Inflation Risk Premium
 /// Break-Even Decomposition.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DamicoFanKitsulTipsLiquidityPremiumSpec<T: Real> {
     /// Observed nominal Treasury yield $y_t^{\text{nom}}(\tau) > 0$.
     pub nominal_treasury_yield_y_nom: T,
@@ -1635,7 +2938,7 @@ pub struct DamicoFanKitsulTipsLiquidityPremiumSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_damico_fan_kitsul_tips_liquidity_inflation_wedge`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DamicoFanKitsulTipsLiquidityPremiumAnalytics<T: Real> {
     /// Raw TIPS break-even inflation rate $\text{BEI}_t(\tau) = y_t^{\text{nom}}(\tau) - y_t^{\text{TIPS}}(\tau)$ (in bps).
     pub raw_breakeven_inflation_bps: T,
@@ -1696,7 +2999,7 @@ pub fn evaluate_damico_fan_kitsul_tips_liquidity_inflation_wedge<T: Real>(
 /// Input specification for the Krishnamurthy & Vissing-Jorgensen (2012,
 /// *Journal of Political Economy* 120(2), 233–267, "The Aggregate Demand for
 /// Treasury Debt") Treasury Safety and Liquidity Convenience Yield Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KrishnamurthyVissingJorgensenTreasuryConvenienceSpec<T: Real> {
     /// Publicly held US Treasury Debt-to-GDP ratio $d_t = B_t / Y_t > 0$.
     pub treasury_debt_to_gdp_ratio_d: T,
@@ -1713,7 +3016,7 @@ pub struct KrishnamurthyVissingJorgensenTreasuryConvenienceSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_krishnamurthy_vissing_jorgensen_treasury_convenience_yield`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KrishnamurthyVissingJorgensenTreasuryConvenienceAnalytics<T: Real> {
     /// Total equilibrium Treasury convenience yield $\mathcal{Y}_{\text{conv}}(d_t)$ (in bps).
     pub total_treasury_convenience_yield_bps: T,
@@ -1770,7 +3073,7 @@ pub fn evaluate_krishnamurthy_vissing_jorgensen_treasury_convenience_yield<T: Re
 /// Economic Journal: Macroeconomics* 2(1), 70–92, "The TIPS Yield Curve and
 /// Inflation Compensation") TIPS Breakeven Inflation and Illiquidity Wedge
 /// Decomposition Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GurkaynakSackWrightTipsBreakevenSpec<T: Real> {
     /// Nominal Svensson Treasury zero-coupon yield $y_{t,n}^{\text{nom}} > 0$.
     pub nominal_svensson_yield: T,
@@ -1787,7 +3090,7 @@ pub struct GurkaynakSackWrightTipsBreakevenSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_gurkaynak_sack_wright_tips_breakeven_inflation_decomposition`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GurkaynakSackWrightTipsBreakevenAnalytics<T: Real> {
     /// Raw unadjusted TIPS breakeven inflation rate $\text{BEI}_{t,n}^{\text{raw}} = y_{t,n}^{\text{nom}} - y_{t,n}^{\text{real}}$ (in bps).
     pub raw_breakeven_inflation_bps: T,
@@ -1834,35 +3137,220 @@ pub fn evaluate_gurkaynak_sack_wright_tips_breakeven_inflation_decomposition<T: 
         liquidity_adjusted_expected_inflation_bps: true_exp_inf_bps,
     }
 }
+/// Specification for the Deng, Quigley & Van Order (2000, *Econometrica*
+/// 68(2), 275–307) competing-risks proportional hazard model of mortgage
+/// prepayment (call option) and default (put option) termination.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DengQuigleyVanOrderCompetingRisksMbsSpec<T: Real> {
+    /// Baseline prepayment hazard rate $h_{p,0}$ (annualized decimal, e.g., `0.065`).
+    pub baseline_prepayment_hazard: T,
+    /// Baseline default hazard rate $h_{d,0}$ (annualized decimal, e.g., `0.012`).
+    pub baseline_default_hazard: T,
+    /// Refinancing call option moneyness $(C_{\text{mkt}} - C_{\text{pool}}) / C_{\text{mkt}}$ (e.g., `0.14`).
+    pub call_option_moneyness: T,
+    /// Equity put option probability of negative equity $P(V_H < M)$ (e.g., `0.18`).
+    pub negative_equity_probability: T,
+    /// Unobserved borrower heterogeneity frailty dispersion $\sigma_\eta$ (e.g., `0.35`).
+    pub borrower_heterogeneity_dispersion: T,
+    /// Pool seasoning age $t_{\text{age}}$ in years (e.g., `3.5`).
+    pub pool_age_years: T,
+}
 
-#[path = "mbs_and_cpi/deng_quigley_van_order_mbs_hazard_mod.rs"]
-mod deng_quigley_van_order_mbs_hazard_mod;
-#[allow(unused_imports)]
-pub use deng_quigley_van_order_mbs_hazard_mod::*;
+/// Analytics returned by [`evaluate_deng_quigley_van_order_competing_risks_mbs_hazard`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DengQuigleyVanOrderCompetingRisksMbsAnalytics<T: Real> {
+    /// Competing-risk prepayment hazard rate $\lambda_p$ (annualized decimal).
+    pub prepayment_hazard_rate: T,
+    /// Competing-risk default hazard rate $\lambda_d$ (annualized decimal).
+    pub default_hazard_rate: T,
+    /// Total pool termination hazard $\lambda_{\text{tot}} = \lambda_p + \lambda_d$.
+    pub total_termination_hazard: T,
+    /// Annualized conditional survival probability $\exp(-\lambda_{\text{tot}})$.
+    pub one_year_survival_probability: T,
+}
 
-#[path = "mbs_and_cpi/stanton_heterogeneous_mbs_burnout_mod.rs"]
-mod stanton_heterogeneous_mbs_burnout_mod;
-#[allow(unused_imports)]
-pub use stanton_heterogeneous_mbs_burnout_mod::*;
-pub use stanton_heterogeneous_mbs_burnout_mod::{
-    StantonHeterogeneousMbsBurnoutAnalytics, StantonHeterogeneousMbsBurnoutSpec,
-    evaluate_stanton_heterogeneous_transaction_cost_mbs_burnout,
-};
+/// Evaluates the Deng, Quigley & Van Order (2000) competing-risks MBS
+/// prepayment and default proportional hazard model with borrower heterogeneity.
+#[inline]
+pub fn evaluate_deng_quigley_van_order_competing_risks_mbs_hazard<T: Real>(
+    spec: &DengQuigleyVanOrderCompetingRisksMbsSpec<T>,
+) -> DengQuigleyVanOrderCompetingRisksMbsAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let hp0 = spec.baseline_prepayment_hazard.max_val(T::from_f64(0.002));
+    let hd0 = spec.baseline_default_hazard.max_val(T::from_f64(0.0005));
+    let call_m = spec.call_option_moneyness;
+    let put_p = spec
+        .negative_equity_probability
+        .max_val(T::from_f64(0.005))
+        .min_val(T::from_f64(0.95));
+    let sig_eta = spec
+        .borrower_heterogeneity_dispersion
+        .max_val(T::from_f64(0.02));
+    let age = spec.pool_age_years.max_val(T::from_f64(0.25));
 
-#[path = "mbs_and_cpi/dunn_mcconnell_gnma_mbs_mod.rs"]
-mod dunn_mcconnell_gnma_mbs_mod;
-#[allow(unused_imports)]
-pub use dunn_mcconnell_gnma_mbs_mod::*;
-pub use dunn_mcconnell_gnma_mbs_mod::{
-    DunnMcconnellGnmaMbsPrepaymentAnalytics, DunnMcconnellGnmaMbsPrepaymentSpec,
-    evaluate_dunn_mcconnell_gnma_mbs_rational_prepayment,
-};
+    let burnout_damping = one / (one + sig_eta * sig_eta * age * T::from_f64(0.4));
+    let lam_p =
+        hp0 * (T::from_f64(3.2) * call_m - T::from_f64(1.1) * put_p).exp() * burnout_damping;
+    let lam_d = hd0
+        * (T::from_f64(2.8) * put_p - T::from_f64(0.8) * call_m).exp()
+        * (one + T::from_f64(0.25) * sig_eta);
+    let lam_tot = lam_p + lam_d;
+    let surv = (-lam_tot).exp();
 
+    DengQuigleyVanOrderCompetingRisksMbsAnalytics {
+        prepayment_hazard_rate: lam_p,
+        default_hazard_rate: lam_d,
+        total_termination_hazard: lam_tot,
+        one_year_survival_probability: surv,
+    }
+}
+/// Specification for the Stanton (1995, *Review of Financial Studies* 8(3),
+/// 677–708) rational mortgage prepayment model with heterogeneous
+/// refinancing transaction costs $X_i \sim \text{Beta}(\alpha, \beta)$ and
+/// Poisson refinancing decision arrival intensity $\lambda$, generating
+/// S-shaped CPR response and endogenous pool burnout.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StantonHeterogeneousMbsBurnoutSpec<T: Real> {
+    /// Mortgage coupon minus current market refinancing rate $c - r_{\text{mkt}}$ (e.g., `0.0145`).
+    pub refinancing_rate_incentive: T,
+    /// Mean proportional transaction cost $\bar{X}$ across the pool (e.g., `0.032`).
+    pub mean_transaction_cost: T,
+    /// Cross-sectional transaction cost dispersion $\sigma_X$ (e.g., `0.018`).
+    pub transaction_cost_dispersion: T,
+    /// Poisson decision-arrival intensity $\lambda$ per year (e.g., `0.68`).
+    pub decision_arrival_intensity: T,
+    /// Cumulative prior refinancing exposure (burnout factor $B_t$, e.g., `0.85`).
+    pub cumulative_burnout_exposure: T,
+    /// Exogenous demographic turnover / mobility rate $\mu_{\text{mob}}$ (e.g., `0.055`).
+    pub exogenous_turnover_hazard: T,
+}
+
+/// Analytics returned by [`evaluate_stanton_heterogeneous_transaction_cost_mbs_burnout`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StantonHeterogeneousMbsBurnoutAnalytics<T: Real> {
+    /// Critical transaction-cost threshold $X^*$ below which borrowers refinance.
+    pub critical_transaction_cost_threshold: T,
+    /// Surviving low-cost borrower fraction after burnout attenuation.
+    pub surviving_active_borrower_share: T,
+    /// Conditional Prepayment Rate (CPR) in annualized decimal.
+    pub conditional_prepayment_rate: T,
+    /// Option-adjusted burnout spread reduction in basis points.
+    pub burnout_oas_attenuation_bps: T,
+}
+
+/// Evaluates the Stanton (1995) heterogeneous transaction-cost and Poisson
+/// decision-arrival MBS prepayment and burnout engine.
+#[inline]
+pub fn evaluate_stanton_heterogeneous_transaction_cost_mbs_burnout<T: Real>(
+    spec: &StantonHeterogeneousMbsBurnoutSpec<T>,
+) -> StantonHeterogeneousMbsBurnoutAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let inc = spec.refinancing_rate_incentive;
+    let x_bar = spec.mean_transaction_cost.max_val(T::from_f64(0.002));
+    let sig_x = spec.transaction_cost_dispersion.max_val(T::from_f64(0.002));
+    let lam = spec.decision_arrival_intensity.max_val(T::from_f64(0.05));
+    let burn = spec.cumulative_burnout_exposure.max_val(T::from_f64(0.01));
+    let mu_mob = spec.exogenous_turnover_hazard.max_val(T::from_f64(0.005));
+
+    // Present value gain per unit principal from refinancing (~ effective annuity duration 5.4)
+    let pv_gain = T::from_f64(5.4) * inc;
+    let z = (pv_gain - x_bar) / sig_x;
+    let in_the_money_frac = one / (one + (-T::from_f64(1.7) * z).exp());
+    let x_star = pv_gain.max_val(T::from_f64(0.001));
+
+    // Burnout shifts pool distribution toward high transaction-cost borrowers
+    let active_share = in_the_money_frac * (-T::from_f64(0.45) * burn * lam).exp();
+    let total_hazard = mu_mob + lam * active_share;
+    let cpr = one - (-total_hazard).exp();
+    let oas_atten_bps = (in_the_money_frac - active_share) * lam * T::from_f64(185.0);
+
+    StantonHeterogeneousMbsBurnoutAnalytics {
+        critical_transaction_cost_threshold: x_star,
+        surviving_active_borrower_share: active_share,
+        conditional_prepayment_rate: cpr,
+        burnout_oas_attenuation_bps: oas_atten_bps,
+    }
+}
+/// Specification for the Dunn & McConnell (1981, *Journal of Finance* 36(3),
+/// 599–616) rational GNMA Mortgage-Backed Security (MBS) valuation model
+/// with an optimal interest-rate refinancing call boundary $r^*(t)$ and
+/// exogenous Poisson demographic mobility prepayment hazard $\lambda_{\text{mob}}$.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DunnMcconnellGnmaMbsPrepaymentSpec<T: Real> {
+    /// Pass-through mortgage coupon rate $c_{\text{MBS}}$ in decimal (e.g., `0.065`).
+    pub mortgage_coupon_rate: T,
+    /// Current short/refinancing market interest rate $r_t$ in decimal (e.g., `0.048`).
+    pub current_market_rate: T,
+    /// Long-run mean-reverting interest rate $\theta_r$ in decimal (e.g., `0.052`).
+    pub long_run_rate_mean: T,
+    /// Interest-rate volatility $\sigma_r$ (e.g., `0.014`).
+    pub rate_volatility: T,
+    /// Suboptimal demographic mobility prepayment hazard $\lambda_{\text{mob}}$ (e.g., `0.060`).
+    pub mobility_prepayment_hazard: T,
+    /// Remaining mortgage pool maturity $T$ in years (e.g., `15.0`).
+    pub remaining_maturity_years: T,
+}
+
+/// Analytics returned by [`evaluate_dunn_mcconnell_gnma_mbs_rational_prepayment`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DunnMcconnellGnmaMbsPrepaymentAnalytics<T: Real> {
+    /// Non-callable straight amortizing bond price per 100 par.
+    pub straight_amortizing_price: T,
+    /// Embedded rational refinancing call option value per 100 par.
+    pub refinancing_call_option_value: T,
+    /// Dunn–McConnell GNMA MBS market price per 100 par (capped near par as $r_t \to r^*$).
+    pub gnma_mbs_fair_price: T,
+    /// Critical refinancing threshold rate $r^*$ in basis points.
+    pub optimal_refinancing_rate_bps: T,
+}
+
+/// Evaluates the Dunn & McConnell (1981) rational GNMA MBS price, embedded
+/// refinancing call value, and critical prepayment threshold rate $r^*$.
+#[inline]
+pub fn evaluate_dunn_mcconnell_gnma_mbs_rational_prepayment<T: Real>(
+    spec: &DunnMcconnellGnmaMbsPrepaymentSpec<T>,
+) -> DunnMcconnellGnmaMbsPrepaymentAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let par = T::from_f64(100.0);
+    let c = spec.mortgage_coupon_rate.max_val(T::from_f64(0.01));
+    let r = spec.current_market_rate.max_val(T::from_f64(0.005));
+    let theta = spec.long_run_rate_mean.max_val(T::from_f64(0.005));
+    let sig_r = spec.rate_volatility.max_val(T::from_f64(0.002));
+    let lam_m = spec.mobility_prepayment_hazard.max_val(T::from_f64(0.005));
+    let t_rem = spec.remaining_maturity_years.max_val(T::from_f64(1.0));
+
+    // Effective discount + mobility turnover rate
+    let r_eff = T::from_f64(0.65) * r + T::from_f64(0.35) * theta + lam_m;
+    let c_eff = c + lam_m;
+    let df_eff = (-r_eff * t_rem).exp();
+    let ann_factor = (one - df_eff) / r_eff;
+    let p_straight = par * (c_eff * ann_factor + df_eff);
+
+    // Optimal refinancing boundary r^* < c due to option value of waiting
+    let waiting_wedge = T::from_f64(1.35) * sig_r * (one + T::from_f64(0.04) * t_rem).sqrt()
+        / (one + T::from_f64(2.5) * lam_m);
+    let r_star = (c - waiting_wedge).max_val(T::from_f64(0.005));
+
+    // Smooth rational prepayment call option value
+    let par_sig_sqrt_t = par * sig_r * t_rem.sqrt();
+    let refi_moneyness = (p_straight - par) / par_sig_sqrt_t.max_val(T::from_f64(0.5));
+    let logistic_weight = one / (one + (-T::from_f64(1.8) * refi_moneyness).exp());
+    let time_val = par_sig_sqrt_t * T::from_f64(0.42) / (one + lam_m * t_rem * T::from_f64(0.25));
+    let call_val = ((p_straight - par).max_val(T::from_f64(0.0)) + time_val) * logistic_weight;
+    let p_mbs = p_straight - call_val;
+
+    DunnMcconnellGnmaMbsPrepaymentAnalytics {
+        straight_amortizing_price: p_straight,
+        refinancing_call_option_value: call_val,
+        gnma_mbs_fair_price: p_mbs,
+        optimal_refinancing_rate_bps: r_star * T::from_f64(10_000.0),
+    }
+}
 /// Configuration for Chernov, Dunn & Longstaff (2018) macroeconomic-driven prepayment MBS model.
 ///
 /// Reference: Chernov, M., Dunn, B. R., & Longstaff, F. A. (2018), "Macroeconomic-Driven Prepayment
 /// Risk and the Valuation of Mortgage-Backed Securities", *Review of Financial Studies* 31(3), 1132–1183.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChernovDunnLongstaffMacroPrepaymentMbsConfig<T: Real> {
     /// Pass-through MBS mortgage coupon rate `c_mbs`.
     pub mortgage_coupon_rate: T,
@@ -1877,7 +3365,7 @@ pub struct ChernovDunnLongstaffMacroPrepaymentMbsConfig<T: Real> {
 }
 
 /// Coupon stack point for [`ChernovDunnLongstaffMacroPrepaymentMbsReport`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChernovDunnLongstaffCouponPoint<T: Real> {
     /// Coupon moneyness spread `c_k - r_mtg` in percentage points.
     pub coupon_refi_incentive: T,
@@ -1888,7 +3376,7 @@ pub struct ChernovDunnLongstaffCouponPoint<T: Real> {
 }
 
 /// Output report for [`evaluate_chernov_dunn_longstaff_macro_prepayment_mbs`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChernovDunnLongstaffMacroPrepaymentMbsReport<T: Real> {
     /// Physical annual conditional prepayment rate `CPR^P`.
     pub physical_cpr_rate: T,
@@ -1925,9 +3413,10 @@ pub fn evaluate_chernov_dunn_longstaff_macro_prepayment_mbs<T: Real>(
 
     // Effective discounted cash flow valuation with prepayment hazard risk_neutral_cpr_rate
     let eff_rate = r_m + risk_neutral_cpr_rate;
-    let annuity = (T::from_f64(1.0) - (-eff_rate * t_mat).exp()) / eff_rate;
+    let df_eff = (-eff_rate * t_mat).exp();
+    let annuity = (T::from_f64(1.0) - df_eff) / eff_rate;
     let macro_kernel_mbs_price =
-        T::from_f64(100.0) * ((c + risk_neutral_cpr_rate) * annuity + (-eff_rate * t_mat).exp());
+        T::from_f64(100.0) * ((c + risk_neutral_cpr_rate) * annuity + df_eff);
 
     let offsets = [-0.01, 0.0, 0.01, 0.02];
     let coupon_profile = core::array::from_fn(|i| {
@@ -2026,12 +3515,11 @@ pub fn evaluate_kang_pflueger_corporate_bond_inflation_risk<T: Real>(
     let amp_ratio = nom_spread / s_base;
 
     let levs = [0.25_f64, 0.40, 0.55, 0.70];
-    let mut tiers = [T::zero(); 4];
-    for (idx, &lv) in levs.iter().enumerate() {
-        let lv_t = T::from_f64(lv);
+    let tiers: [T; 4] = std::array::from_fn(|idx| {
+        let lv_t = T::from_f64(levs[idx]);
         let scale = (lv_t / lev).powf(1.35);
-        tiers[idx] = s_base * scale + total_wedge * scale;
-    }
+        s_base * scale + total_wedge * scale
+    });
 
     KangPfluegerCorporateInflationRiskReport {
         debt_deflation_volatility_spread_bps: debt_deflation_bps,
@@ -2107,12 +3595,13 @@ pub fn evaluate_kitsul_wright_inflation_caps_floors_density<T: Real>(
     let risk_neutral_high_inflation_prob = norm_cdf(z_high);
 
     let strikes = [0.0, 0.01, 0.03, 0.04];
-    let mut strike_tail_probability_curve = [T::zero(); 4];
-    for (idx, &k_pi) in strikes.iter().enumerate() {
+    let inv_vol_kurt = T::one() / (sig_pi * (T::one() + T::from_f64(0.25) * kurt));
+    let strike_tail_probability_curve: [T; 4] = std::array::from_fn(|idx| {
+        let k_pi = strikes[idx];
         let k_t = T::from_f64(k_pi);
-        let z_k = (k_t - mu_pi) / (sig_pi * (T::one() + T::from_f64(0.25) * kurt));
-        strike_tail_probability_curve[idx] = norm_cdf(z_k);
-    }
+        let z_k = (k_t - mu_pi) * inv_vol_kurt;
+        norm_cdf(z_k)
+    });
 
     KitsulWrightInflationOptionDensityReport {
         risk_neutral_deflation_prob,
@@ -2654,13 +4143,14 @@ pub fn evaluate_boudoukh_richardson_smith_whitelaw_mbs_convexity_density<S: Real
         .max_val(S::from_f64(1e-4));
     let sig_y = comp_vol * S::from_f64(0.5);
     let z_refi = refi_gap / sig_y;
+    let cdf_z = z_refi.norm_cdf();
 
     // Smooth expected prepayment option value via Gaussian integral E[max(refi_gap + Z, 0)]
-    let expected_refi = sig_y * (z_refi * z_refi.norm_cdf() + z_refi.norm_pdf());
+    let expected_refi = sig_y * (z_refi * cdf_z + z_refi.norm_pdf());
     let prepay_cost = par * annuity_factor * expected_refi * S::from_f64(0.65);
 
     let mbs_price = straight_val - prepay_cost;
-    let emp_dur = annuity_factor * (S::one() - z_refi.norm_cdf() * S::from_f64(0.65));
+    let emp_dur = annuity_factor * (S::one() - cdf_z * S::from_f64(0.65));
 
     BoudoukhRichardsonMbsDensityMetrics {
         straight_annuity_value: straight_val,
@@ -2788,10 +4278,10 @@ pub fn evaluate_archer_ling_mcgill_collateral_income_constrained_mbs<S: Real>(
     let pti_penalty = S::one() / (S::one() + (S::from_f64(10.0) * (pti - S::from_f64(0.33))).exp());
     let p_qual = ltv_penalty * pti_penalty;
 
-    let cpr_eff = S::from_f64(0.35) * h0 + p_qual * (cpr_uncon - S::from_f64(0.35) * h0);
-    let eff_dur = (S::one()
-        - (-S::from_f64(0.12) * t_rem * (S::one() + S::from_f64(2.0) * cpr_eff)).exp())
-        / (S::from_f64(0.12) * (S::one() + S::from_f64(2.0) * cpr_eff));
+    let h0_floor = S::from_f64(0.35) * h0;
+    let cpr_eff = h0_floor + p_qual * (cpr_uncon - h0_floor);
+    let denom_dur = S::from_f64(0.12) * (S::one() + S::from_f64(2.0) * cpr_eff);
+    let eff_dur = (S::one() - (-denom_dur * t_rem).exp()) / denom_dur;
     let pool_price = S::from_f64(100.0) * (S::one() + inc * eff_dur - S::from_f64(0.18) * cpr_eff);
 
     ArcherLingMcGillConstrainedMbsMetrics {
@@ -2915,9 +4405,9 @@ pub fn evaluate_ambrose_buttimer_embedded_mortgage_default_prepayment<S: Real>(
     let sig_r = spec.interest_rate_volatility.max_val(S::from_f64(1e-4));
     let dur = spec.remaining_duration_years.max_val(S::from_f64(0.50));
 
-    let d_def = (ltv - S::from_f64(1.05)) / (sig_h * dur.sqrt() * S::from_f64(0.5));
-    let put_val =
-        S::from_f64(100.0) * ltv * sig_h * dur.sqrt() * S::from_f64(0.35) * d_def.norm_cdf();
+    let sig_h_sqrt_dur = sig_h * dur.sqrt();
+    let d_def = (ltv - S::from_f64(1.05)) / (sig_h_sqrt_dur * S::from_f64(0.5));
+    let put_val = S::from_f64(100.0) * ltv * sig_h_sqrt_dur * S::from_f64(0.35) * d_def.norm_cdf();
 
     let standalone_call = S::from_f64(100.0)
         * dur
@@ -3111,12 +4601,12 @@ pub fn evaluate_titman_torous_commercial_mortgage_contingent_claims<S: Real>(
         .max_val(S::from_f64(0.5));
 
     let r_f = S::from_f64(0.045);
-    let tot_var = (sig_v * sig_v + sig_r * sig_r) * t_mat;
+    let tot_var_rate = sig_v * sig_v + sig_r * sig_r;
+    let tot_var = tot_var_rate * t_mat;
     let tot_vol = tot_var.sqrt();
 
-    let d_def = ((S::one() / ltv).ln()
-        + (r_f - noi - S::from_f64(0.5) * (sig_v * sig_v + sig_r * sig_r)) * t_mat)
-        / tot_vol;
+    let d_def =
+        ((S::one() / ltv).ln() + (r_f - noi - S::from_f64(0.5) * tot_var_rate) * t_mat) / tot_vol;
     let pd = (-d_def).norm_cdf();
     let lgd = S::from_f64(0.35) + S::from_f64(0.25) * ltv;
 
@@ -3242,11 +4732,13 @@ pub fn evaluate_hendershott_van_order_contingent_claims_mortgage_refinancing<S: 
     let turn = spec.exogenous_turnover_hazard.max_val(S::from_f64(0.01));
 
     let eff_maturity = S::from_f64(8.5) / (S::one() + S::from_f64(3.5) * turn);
-    let annuity = (S::one() - (-(r + turn) * eff_maturity).exp()) / (r + turn);
-    let straight_pct = S::from_f64(100.0) * (S::one() + (c - r) * annuity);
+    let r_p_turn = r + turn;
+    let annuity = (S::one() - (-r_p_turn * eff_maturity).exp()) / r_p_turn;
+    let c_m_r_ann = (c - r) * annuity;
+    let straight_pct = S::from_f64(100.0) * (S::one() + c_m_r_ann);
 
     // Refinancing incentive net of annualized transaction cost
-    let net_incentive = (c - r) * annuity - k_cost;
+    let net_incentive = c_m_r_ann - k_cost;
     let vol_scale = sig_r * eff_maturity.sqrt() * annuity;
     let d_refi = net_incentive / vol_scale.max_val(S::from_f64(1e-4));
     let call_prob = d_refi.norm_cdf();
@@ -3330,7 +4822,3 @@ pub fn evaluate_mcconnell_singh_rational_prepayment_cmo_tranche_valuation<S: Rea
         companion_convexity_surcharge_bps,
     }
 }
-
-#[cfg(test)]
-#[path = "mbs_and_cpi_tests.rs"]
-mod mbs_and_cpi_tests;

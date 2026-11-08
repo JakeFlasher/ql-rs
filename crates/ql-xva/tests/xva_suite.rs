@@ -57,6 +57,27 @@ fn multi_netting_set_cube_keeps_legal_sets_separate() {
     assert_ne!(cube.get(0, 0, 0), cube.get(1, 0, 0));
 }
 
+#[test]
+fn hw1f_cubes_preserve_odd_antithetic_path_counts() {
+    let (curve, model, swap, _) = setup();
+    let cube = simulate_hw1f_exposure_cube(
+        &model,
+        &curve,
+        std::slice::from_ref(&swap),
+        &[1.0, 2.0],
+        3,
+        19,
+    );
+    assert_eq!(cube.n_paths, 3);
+    assert!(cube.data.iter().all(|value| value.is_finite()));
+
+    let multi =
+        simulate_hw1f_multi_netting_set_cube(&model, &curve, &[vec![swap]], &[1.0, 2.0], 3, 19);
+    assert_eq!(multi.n_paths, 3);
+    assert!(multi.data.iter().all(|value| value.is_finite()));
+    assert_eq!(cube.data, multi.data);
+}
+
 fn lift_cube(cube: &NpvCube<f64>) -> NpvCube<Dual<3>> {
     NpvCube {
         n_netting_sets: cube.n_netting_sets,
@@ -323,7 +344,7 @@ fn wwr_zero_preserves_ad_and_epe() {
 }
 
 #[test]
-fn suite24_frtb_sa_ima_and_bilateral_xva_invariants() {
+fn frtb_sa_ima_and_bilateral_xva_invariants() {
     let sa = ql_xva::compute_frtb_sa(&ql_xva::FrtbSaSpec {
         buckets: vec![ql_xva::FrtbSensitivityBucket {
             risk_class: ql_xva::FrtbRiskClass::Girr,
@@ -391,7 +412,7 @@ fn suite24_frtb_sa_ima_and_bilateral_xva_invariants() {
         collateral_rec_spread: 0.001,
         close_out: ql_xva::XvaCloseOutConvention::RiskFree,
     };
-    let mut spec_rep = spec_rf.clone();
+    let mut spec_rep = spec_rf;
     spec_rep.close_out = ql_xva::XvaCloseOutConvention::Replacement;
     let rf = ql_xva::compute_bilateral_xva(
         &cube,

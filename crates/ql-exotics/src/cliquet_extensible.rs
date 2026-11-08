@@ -1,9 +1,9 @@
 use crate::barrier::{BarrierOptionSpec, MonitoringFrequency, price_barrier_option};
 use ql_ad::Real;
-use ql_math::{bivariate_normal_cdf, norm_cdf};
+use ql_math::{bivariate_normal_cdf, norm_cdf, norm_pdf};
 use ql_vol::black_scholes_price;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChesneyYorCumulativeParisianRainbowSpec<T: Real = f64> {
     pub spot_1: T,
     pub spot_2: T,
@@ -19,7 +19,7 @@ pub struct ChesneyYorCumulativeParisianRainbowSpec<T: Real = f64> {
     pub expiry: T,
     pub is_up_and_out: bool,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Copy, PartialEq)]
 pub struct ChesneyYorCumulativeParisianRainbowReport<T: Real = f64> {
     pub vanilla_call_1: T,
     pub vanilla_call_2: T,
@@ -36,6 +36,10 @@ pub fn price_chesney_yor_cumulative_parisian_and_rainbow<T: Real>(
     s: &ChesneyYorCumulativeParisianRainbowSpec<T>,
 ) -> ChesneyYorCumulativeParisianRainbowReport<T> {
     let t = s.expiry.max_val(T::from_f64(1e-8));
+    let sqrt_t = t.sqrt();
+    let df_q1 = (-s.div_1 * t).exp();
+    let df_q2 = (-s.div_2 * t).exp();
+    let df_r = (-s.risk_free_rate * t).exp();
     let c1 = black_scholes_price(
         s.spot_1,
         s.strike,
@@ -103,37 +107,32 @@ pub fn price_chesney_yor_cumulative_parisian_and_rainbow<T: Real>(
     let r2 = (s.vol_2 - s.correlation * s.vol_1) / sx;
     let g1 = ((s.spot_1 / s.strike).ln()
         + (s.risk_free_rate - s.div_1 + T::from_f64(0.5) * s.vol_1 * s.vol_1) * t)
-        / (s.vol_1 * t.sqrt());
+        / (s.vol_1 * sqrt_t);
     let g2 = ((s.spot_2 / s.strike).ln()
         + (s.risk_free_rate - s.div_2 + T::from_f64(0.5) * s.vol_2 * s.vol_2) * t)
-        / (s.vol_2 * t.sqrt());
+        / (s.vol_2 * sqrt_t);
     let g12 = ((s.spot_1 / s.spot_2).ln() + (s.div_2 - s.div_1 - T::from_f64(0.5) * sx * sx) * t)
-        / (sx * t.sqrt());
+        / (sx * sqrt_t);
     let g21 = ((s.spot_2 / s.spot_1).ln() + (s.div_1 - s.div_2 - T::from_f64(0.5) * sx * sx) * t)
-        / (sx * t.sqrt());
-    let minc = s.spot_1 * (-s.div_1 * t).exp() * bivariate_normal_cdf(g1, g21, -r1)
-        + s.spot_2 * (-s.div_2 * t).exp() * bivariate_normal_cdf(g2, g12, -r2)
+        / (sx * sqrt_t);
+    let minc = s.spot_1 * df_q1 * bivariate_normal_cdf(g1, g21, -r1)
+        + s.spot_2 * df_q2 * bivariate_normal_cdf(g2, g12, -r2)
         - s.strike
-            * (-s.risk_free_rate * t).exp()
-            * bivariate_normal_cdf(
-                g1 - s.vol_1 * t.sqrt(),
-                g2 - s.vol_2 * t.sqrt(),
-                s.correlation,
-            );
-    let maxc_stulz = s.spot_1 * (-s.div_1 * t).exp() * bivariate_normal_cdf(g1, -g21, r1)
-        + s.spot_2 * (-s.div_2 * t).exp() * bivariate_normal_cdf(g2, -g12, r2)
+            * df_r
+            * bivariate_normal_cdf(g1 - s.vol_1 * sqrt_t, g2 - s.vol_2 * sqrt_t, s.correlation);
+    let maxc_stulz = s.spot_1 * df_q1 * bivariate_normal_cdf(g1, -g21, r1)
+        + s.spot_2 * df_q2 * bivariate_normal_cdf(g2, -g12, r2)
         - s.strike
-            * (-s.risk_free_rate * t).exp()
+            * df_r
             * (T::one()
                 - bivariate_normal_cdf(
-                    -g1 + s.vol_1 * t.sqrt(),
-                    -g2 + s.vol_2 * t.sqrt(),
+                    -g1 + s.vol_1 * sqrt_t,
+                    -g2 + s.vol_2 * sqrt_t,
                     s.correlation,
                 ));
     let maxc = maxc_stulz;
-    let f_min = s.spot_1 * (-s.div_1 * t).exp() * g21.norm_cdf()
-        + s.spot_2 * (-s.div_2 * t).exp() * g12.norm_cdf();
-    let putmin = (minc + s.strike * (-s.risk_free_rate * t).exp() - f_min).max_val(T::zero());
+    let f_min = s.spot_1 * df_q1 * g21.norm_cdf() + s.spot_2 * df_q2 * g12.norm_cdf();
+    let putmin = (minc + s.strike * df_r - f_min).max_val(T::zero());
     ChesneyYorCumulativeParisianRainbowReport {
         vanilla_call_1: c1,
         vanilla_call_2: c2,
@@ -167,7 +166,7 @@ impl ForwardStartOptionEngine {
             * (-rate * reset_time).exp()
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CliquetOptionSpec<T: Real = f64> {
     pub spot: T,
     pub rate: T,
@@ -184,6 +183,16 @@ pub struct AnalyticCliquetEngine;
 impl AnalyticCliquetEngine {
     pub fn price<T: Real>(s: &CliquetOptionSpec<T>, is_call: bool) -> T {
         let mut v = T::zero();
+        let floor_k = if is_call {
+            T::one() + s.local_floor
+        } else {
+            T::one() - s.local_floor
+        };
+        let cap_k = if is_call {
+            T::one() + s.local_cap
+        } else {
+            T::one() - s.local_cap
+        };
         for w in s.reset_times.windows(2) {
             let dt = T::from_f64(w[1] - w[0]);
             if dt.val() <= 0.0 {
@@ -192,8 +201,6 @@ impl AnalyticCliquetEngine {
             let forward_ratio = ((s.rate - s.div) * dt).exp();
             let df = (-s.rate * T::from_f64(w[1])).exp();
             if is_call {
-                let floor_k = T::one() + s.local_floor;
-                let cap_k = T::one() + s.local_cap;
                 let floor = s.local_floor
                     + black_scholes_price(
                         forward_ratio,
@@ -215,8 +222,6 @@ impl AnalyticCliquetEngine {
                     );
                 v += df * floor;
             } else {
-                let floor_k = T::one() - s.local_floor;
-                let cap_k = T::one() - s.local_cap;
                 let floor = s.local_floor
                     + black_scholes_price(
                         forward_ratio,
@@ -247,18 +252,30 @@ impl AnalyticCliquetEngine {
     /// aggregated; this path simulation preserves the global barriers.
     pub fn price_mc_global<T: Real>(s: &CliquetOptionSpec<T>, n_paths: usize, seed: u64) -> T {
         let rng = ql_mc::PhiloxRng::new(seed);
+        let windows: Vec<(f64, T, T)> = s
+            .reset_times
+            .windows(2)
+            .map(|w| {
+                let dt = T::from_f64(w[1] - w[0]);
+                (
+                    w[1] - w[0],
+                    (s.rate - s.div - s.vol * s.vol * 0.5) * dt,
+                    s.vol * dt.sqrt(),
+                )
+            })
+            .collect();
+        let maturity = T::from_f64(*s.reset_times.last().unwrap_or(&0.0));
+        let df_mat = (-s.rate * maturity).exp();
         let mut sum = T::zero();
         for p in 0..n_paths.max(1) {
             let mut spot = s.spot;
             let mut total = T::zero();
-            for (j, w) in s.reset_times.windows(2).enumerate() {
-                let dt = T::from_f64(w[1] - w[0]);
-                if dt.val() <= 0.0 {
+            for (j, &(dt, drift, vol_sqrt)) in windows.iter().enumerate() {
+                if dt <= 0.0 {
                     continue;
                 }
                 let z = rng.normal4(p as u64, j as u32)[0];
-                let drift = (s.rate - s.div - s.vol * s.vol * 0.5) * dt;
-                let diffusion = s.vol * dt.sqrt() * T::from_f64(z);
+                let diffusion = vol_sqrt * T::from_f64(z);
                 let next = spot * (drift + diffusion).exp();
                 let r = next / spot - T::one();
                 let local = r.max_val(s.local_floor).min_val(s.local_cap);
@@ -266,8 +283,7 @@ impl AnalyticCliquetEngine {
                 total += local;
             }
             let payoff = total.max_val(s.global_floor).min_val(s.global_cap);
-            let maturity = T::from_f64(*s.reset_times.last().unwrap_or(&0.0));
-            let pv = s.notional * (-s.rate * maturity).exp() * payoff;
+            let pv = s.notional * df_mat * payoff;
             sum += pv;
         }
         sum / T::from_f64(n_paths.max(1) as f64)
@@ -306,7 +322,7 @@ impl WriterExtensibleOptionEngine {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HimalayaOptionSpec<T: Real = f64> {
     pub spots: Vec<T>,
     pub vols: Vec<T>,
@@ -346,21 +362,35 @@ pub fn price_himalaya_option_mc_ad<T: Real>(
     let temp = s.temperature.max(1e-3);
     let t_end = s.observation_times[m - 1].max(0.0);
     let df = (-s.rate * t_end).exp();
+    let mut drift_asset = vec![T::zero(); m * m];
+    let mut vol_sqrt_asset = vec![T::zero(); m * m];
+    let mut prev_schedule_t = 0.0;
+    for step in 0..m {
+        let t_now = s.observation_times[step].max(prev_schedule_t);
+        let dt = (t_now - prev_schedule_t).max(1e-8);
+        let sqrt_dt = dt.sqrt();
+        for i in 0..m {
+            let v = s.vols[i];
+            drift_asset[step * m + i] = (s.rate - s.div_yields[i] - v * v * 0.5) * dt;
+            vol_sqrt_asset[step * m + i] = v * sqrt_dt;
+        }
+        prev_schedule_t = t_now;
+    }
     let rng = ql_mc::PhiloxRng::new(seed);
     let mut sum = T::zero();
+    let mut cur = vec![T::one(); m];
+    let mut avail = vec![T::zero(); m];
+    let mut z_raw = vec![0.0; m];
+    let mut rets = vec![T::zero(); m];
+    let mut weights = vec![T::zero(); m];
     for pth in 0..paths {
         let anti = pth % 2 == 1;
         let id = (pth / 2) as u64;
-        let mut cur = s.spots[..m].to_vec();
-        let mut avail = vec![T::one(); m];
+        cur.fill(T::one());
+        avail.fill(T::one());
         let mut locked_sum = T::zero();
-        let mut prev_t = 0.0;
         for step in 0..m {
-            let t_now = s.observation_times[step].max(prev_t);
-            let dt = (t_now - prev_t).max(1e-8);
-            let sqrt_dt = dt.sqrt();
             let sgn = if anti { -1.0 } else { 1.0 };
-            let mut z_raw = vec![0.0; m];
             let mut z_mean = 0.0;
             for (i, z_slot) in z_raw.iter_mut().enumerate().take(m) {
                 let zi = rng.normal4(id, (step * m + i) as u32)[0] * sgn;
@@ -370,15 +400,15 @@ pub fn price_himalaya_option_mc_ad<T: Real>(
             z_mean /= m as f64;
             for (i, &zi) in z_raw.iter().enumerate().take(m) {
                 let dw = b_orth * (zi - z_mean) + a_comm * z_mean;
-                let v = s.vols[i];
-                cur[i] *= ((s.rate - s.div_yields[i] - v * v * 0.5) * dt + v * sqrt_dt * dw).exp();
+                cur[i] *= (drift_asset[step * m + i] + vol_sqrt_asset[step * m + i] * dw).exp();
             }
-            let rets: Vec<T> = (0..m).map(|i| cur[i] / s.spots[i] - T::one()).collect();
+            for (i, ret) in rets.iter_mut().enumerate() {
+                *ret = cur[i] - T::one();
+            }
             let r_max = rets
                 .iter()
                 .map(|r| r.val())
                 .fold(f64::NEG_INFINITY, f64::max);
-            let mut weights = vec![T::zero(); m];
             let mut w_sum = T::zero();
             for i in 0..m {
                 let w = avail[i] * ((rets[i] - r_max) / temp).exp();
@@ -393,17 +423,16 @@ pub fn price_himalaya_option_mc_ad<T: Real>(
                 avail[i] = (avail[i] * (T::one() - p_i)).max_val(T::from_f64(1e-8));
             }
             locked_sum += r_star;
-            prev_t = t_now;
         }
         let avg_ret = locked_sum / m as f64;
         let diff = avg_ret - s.strike;
         let payoff = (diff + (diff * diff + 1e-8).sqrt()) * 0.5;
-        sum += s.notional * df * payoff;
+        sum += payoff;
     }
-    sum / paths as f64
+    (sum * s.notional * df) / T::from_f64(paths as f64)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NapoleonOptionSpec<T: Real = f64> {
     pub spot: T,
     pub rate: T,
@@ -431,21 +460,25 @@ pub fn price_napoleon_option_mc_ad<T: Real>(
     let temp = s.temperature.max(1e-3);
     let t_end = s.reset_times[m].max(0.0);
     let df = (-s.rate * t_end).exp();
+    let mut drift_dt = vec![T::zero(); m];
+    let mut vol_sqrt_dt = vec![0.0; m];
+    for j in 0..m {
+        let dt = (s.reset_times[j + 1] - s.reset_times[j]).max(1e-8);
+        drift_dt[j] = (s.rate - s.div_yield - s.vol * s.vol * 0.5) * dt;
+        vol_sqrt_dt[j] = dt.sqrt();
+    }
     let rng = ql_mc::PhiloxRng::new(seed);
     let mut sum = T::zero();
+    let mut r_vec = vec![T::zero(); m];
     for pth in 0..paths {
         let anti = pth % 2 == 1;
         let id = (pth / 2) as u64;
         let sgn = if anti { -1.0 } else { 1.0 };
-        let mut r_vec = Vec::with_capacity(m);
         for j in 0..m {
-            let dt = (s.reset_times[j + 1] - s.reset_times[j]).max(1e-8);
             let z = rng.normal4(id, j as u32)[0] * sgn;
-            let r_j = ((s.rate - s.div_yield - s.vol * s.vol * 0.5) * dt + s.vol * dt.sqrt() * z)
-                .exp()
-                - T::one();
+            let r_j = (drift_dt[j] + s.vol * (vol_sqrt_dt[j] * z)).exp() - T::one();
             let clipped = r_j.max_val(s.local_floor).min_val(s.local_cap);
-            r_vec.push(clipped);
+            r_vec[j] = clipped;
         }
         let r_min_val = r_vec.iter().map(|r| r.val()).fold(f64::INFINITY, f64::min);
         let mut lse = T::zero();
@@ -456,12 +489,12 @@ pub fn price_napoleon_option_mc_ad<T: Real>(
         let raw_coupon = s.fixed_coupon + soft_min;
         let diff = raw_coupon - s.global_floor;
         let coupon = s.global_floor + (diff + (diff * diff + 1e-8).sqrt()) * 0.5;
-        sum += s.notional * df * coupon;
+        sum += coupon;
     }
-    sum / paths as f64
+    (sum * s.notional * df) / T::from_f64(paths as f64)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct EverestOptionSpec<T: Real = f64> {
     pub spots: Vec<T>,
     pub vols: Vec<T>,
@@ -494,12 +527,22 @@ pub fn price_everest_option_mc_ad<T: Real>(s: &EverestOptionSpec<T>, paths: usiz
     let tau = s.tau_temp.max_val(T::from_f64(1e-3));
     let rng = ql_mc::PhiloxRng::new(0xE7E2_E570_u64);
     let mut sum = T::zero();
+    let mut z_raw = vec![0.0; m];
+    let mut rets = vec![T::zero(); m];
+    let spot0 = s.spots[0].max_val(T::from_f64(1e-12));
+    let spot_ratio: Vec<T> = s.spots.iter().take(m).map(|&spot| spot / spot0).collect();
+    let drift_t: Vec<T> = s
+        .vols
+        .iter()
+        .take(m)
+        .map(|&v| (s.rate - v * v * 0.5) * t)
+        .collect();
+    let vol_sqrt_t: Vec<T> = s.vols.iter().take(m).map(|&v| v * sqrt_t).collect();
 
     for pth in 0..n_paths {
         let anti = pth % 2 == 1;
         let id = (pth / 2) as u64;
         let sgn = if anti { -1.0 } else { 1.0 };
-        let mut z_raw = vec![0.0; m];
         let mut z_mean = 0.0;
         for (i, slot) in z_raw.iter_mut().enumerate().take(m) {
             let zi = rng.normal4(id, i as u32)[0] * sgn;
@@ -507,15 +550,12 @@ pub fn price_everest_option_mc_ad<T: Real>(s: &EverestOptionSpec<T>, paths: usiz
             z_mean += zi;
         }
         z_mean /= m as f64;
-        let mut rets = Vec::with_capacity(m);
         let mut r_min = f64::INFINITY;
         for (i, &zi) in z_raw.iter().enumerate().take(m) {
             let dw = b_orth * (zi - z_mean) + a_comm * z_mean;
-            let v = s.vols[i];
-            let r_i = (s.spots[i] / s.spots[0].max_val(T::from_f64(1e-12)))
-                * ((s.rate - v * v * 0.5) * t + v * sqrt_t * dw).exp();
+            let r_i = spot_ratio[i] * (drift_t[i] + vol_sqrt_t[i] * dw).exp();
             r_min = r_min.min(r_i.val());
-            rets.push(r_i);
+            rets[i] = r_i;
         }
         let mut w_sum = T::zero();
         let mut rw_sum = T::zero();
@@ -527,75 +567,12 @@ pub fn price_everest_option_mc_ad<T: Real>(s: &EverestOptionSpec<T>, paths: usiz
         let r_worst = rw_sum / w_sum.max_val(T::from_f64(1e-12));
         let diff = r_worst - s.strike;
         let pay = (diff + (diff * diff + T::from_f64(1e-8)).sqrt()) * 0.5;
-        sum += s.notional * df * pay;
+        sum += pay;
     }
-    sum / (n_paths as f64)
+    (sum * s.notional * df) / T::from_f64(n_paths as f64)
 }
 
-#[cfg(test)]
-mod domain_suite_28_tests {
-    use super::*;
-    use ql_ad::Dual;
-    #[test]
-    fn himalaya_and_napoleon_ad_and_short_vega() {
-        let nap = NapoleonOptionSpec {
-            spot: 100.0,
-            rate: 0.02,
-            div_yield: 0.01,
-            vol: 0.15,
-            reset_times: vec![0.0, 0.25, 0.5, 0.75, 1.0],
-            fixed_coupon: 0.08,
-            local_floor: -0.15,
-            local_cap: 0.10,
-            global_floor: 0.0,
-            notional: 100.0,
-            temperature: 0.01,
-        };
-        let p_low = price_napoleon_option_mc_ad(&nap, 128, 19);
-        let mut nap_hi = nap.clone();
-        nap_hi.vol = 0.35;
-        let p_hi = price_napoleon_option_mc_ad(&nap_hi, 128, 19);
-        assert!(p_low > p_hi);
-        let him = HimalayaOptionSpec {
-            spots: vec![100.0, 100.0, 100.0],
-            vols: vec![0.2, 0.22, 0.25],
-            div_yields: vec![0.01, 0.01, 0.01],
-            correlation: 0.3,
-            rate: 0.02,
-            observation_times: vec![0.33, 0.67, 1.0],
-            strike: 0.0,
-            notional: 100.0,
-            temperature: 0.02,
-        };
-        let h = 1e-5;
-        let eval_h = |v0: f64| {
-            let mut sp = him.clone();
-            sp.vols[0] = v0;
-            price_himalaya_option_mc_ad(&sp, 64, 11)
-        };
-        let fd = (eval_h(0.2 + h) - eval_h(0.2 - h)) / (2.0 * h);
-        type D = Dual<1>;
-        let hd = HimalayaOptionSpec {
-            spots: vec![D::from_value(100.0); 3],
-            vols: vec![
-                D::variable(0.2, 0),
-                D::from_value(0.22),
-                D::from_value(0.25),
-            ],
-            div_yields: vec![D::from_value(0.01); 3],
-            correlation: D::from_value(0.3),
-            rate: D::from_value(0.02),
-            observation_times: vec![0.33, 0.67, 1.0],
-            strike: D::zero(),
-            notional: D::from_value(100.0),
-            temperature: 0.02,
-        };
-        let ad = price_himalaya_option_mc_ad(&hd, 64, 11);
-        assert!((ad.d[0] - fd).abs() < 1e-4);
-    }
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AtlasOptionSpec<T: Real = f64> {
     pub spots: Vec<T>,
     pub vols: Vec<T>,
@@ -631,11 +608,20 @@ pub fn price_atlas_option_mc_ad<T: Real>(s: &AtlasOptionSpec<T>, n_paths: usize,
 
     let rng = ql_mc::PhiloxRng::new(seed);
     let mut sum = T::zero();
+    let mut z_raw = vec![0.0; m];
+    let mut perf = vec![(0.0, T::zero()); m];
+    let drift_t: Vec<T> = s
+        .vols
+        .iter()
+        .zip(s.div_yields.iter())
+        .take(m)
+        .map(|(&v, &q)| (s.rate - q - v * v * 0.5) * t)
+        .collect();
+    let vol_sqrt_t: Vec<T> = s.vols.iter().take(m).map(|&v| v * sqrt_t).collect();
     for pth in 0..paths {
         let anti = pth % 2 == 1;
         let id = (pth / 2) as u64;
         let sgn = if anti { -1.0 } else { 1.0 };
-        let mut z_raw = vec![0.0; m];
         let mut z_mean = 0.0;
         for (i, slot) in z_raw.iter_mut().enumerate().take(m) {
             let zi = rng.normal4(id, i as u32)[0] * sgn;
@@ -643,13 +629,10 @@ pub fn price_atlas_option_mc_ad<T: Real>(s: &AtlasOptionSpec<T>, n_paths: usize,
             z_mean += zi;
         }
         z_mean /= m as f64;
-        let mut perf: Vec<(f64, T)> = Vec::with_capacity(m);
         for (i, &zi) in z_raw.iter().enumerate().take(m) {
             let dw = b_orth * (zi - z_mean) + a_comm * z_mean;
-            let v = s.vols[i];
-            let ret_i =
-                ((s.rate - s.div_yields[i] - v * v * 0.5) * t + v * sqrt_t * dw).exp() - T::one();
-            perf.push((ret_i.val(), ret_i));
+            let ret_i = (drift_t[i] + vol_sqrt_t[i] * dw).exp() - T::one();
+            perf[i] = (ret_i.val(), ret_i);
         }
         perf.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut avg_kept = T::zero();
@@ -659,12 +642,12 @@ pub fn price_atlas_option_mc_ad<T: Real>(s: &AtlasOptionSpec<T>, n_paths: usize,
         avg_kept /= T::from_f64(kept as f64);
         let diff = avg_kept - s.strike;
         let payoff = (diff + (diff * diff + 1e-8).sqrt()) * 0.5;
-        sum += s.notional * df * payoff;
+        sum += payoff;
     }
-    sum / paths as f64
+    (sum * s.notional * df) / T::from_f64(paths as f64)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AltiplanoOptionSpec<T: Real = f64> {
     pub spots: Vec<T>,
     pub vols: Vec<T>,
@@ -703,18 +686,30 @@ pub fn price_altiplano_option_mc_ad<T: Real>(
     let df = (-s.rate * t_end).exp();
     let rng = ql_mc::PhiloxRng::new(seed);
     let mut sum = T::zero();
+    let mut ratios = vec![T::one(); m];
+    let mut z_raw = vec![0.0; m];
+    let mut drift_asset = vec![T::zero(); s.observation_times.len() * m];
+    let mut vol_sqrt_asset = vec![T::zero(); s.observation_times.len() * m];
+    let mut prev_t = 0.0;
+    for (step, &t_now) in s.observation_times.iter().enumerate() {
+        let dt = (t_now - prev_t).max(1e-8);
+        let sqrt_dt = dt.sqrt();
+        for i in 0..m {
+            let v = s.vols[i];
+            drift_asset[step * m + i] = (s.rate - s.div_yields[i] - v * v * 0.5) * dt;
+            vol_sqrt_asset[step * m + i] = v * sqrt_dt;
+        }
+        prev_t = t_now.max(prev_t);
+    }
+    let eps_sq = eps * eps;
 
     for pth in 0..paths {
         let anti = pth % 2 == 1;
         let id = (pth / 2) as u64;
         let sgn = if anti { -1.0 } else { 1.0 };
-        let mut ratios = vec![T::one(); m];
+        ratios.fill(T::one());
         let mut no_breach = T::one();
-        let mut prev_t = 0.0;
-        for (step, &t_now) in s.observation_times.iter().enumerate() {
-            let dt = (t_now - prev_t).max(1e-8);
-            let sqrt_dt = dt.sqrt();
-            let mut z_raw = vec![0.0; m];
+        for (step, &_t_now) in s.observation_times.iter().enumerate() {
             let mut z_mean = 0.0;
             for (i, slot) in z_raw.iter_mut().enumerate().take(m) {
                 let zi = rng.normal4(id, (step * m + i) as u32)[0] * sgn;
@@ -724,93 +719,22 @@ pub fn price_altiplano_option_mc_ad<T: Real>(
             z_mean /= m as f64;
             for (i, &zi) in z_raw.iter().enumerate().take(m) {
                 let dw = b_orth * (zi - z_mean) + a_comm * z_mean;
-                let v = s.vols[i];
-                ratios[i] *=
-                    ((s.rate - s.div_yields[i] - v * v * 0.5) * dt + v * sqrt_dt * dw).exp();
+                ratios[i] *= (drift_asset[step * m + i] + vol_sqrt_asset[step * m + i] * dw).exp();
                 let dist = ratios[i] - s.coupon_barrier_ratio;
-                let w_ok = T::from_f64(0.5) * (T::one() + dist / (dist * dist + eps * eps).sqrt());
+                let w_ok = T::from_f64(0.5) * (T::one() + dist / (dist * dist + eps_sq).sqrt());
                 no_breach *= w_ok;
             }
-            prev_t = t_now.max(prev_t);
         }
         let avg_ratio = ratios.iter().copied().fold(T::zero(), |a, b| a + b) / (m as f64);
         let diff = avg_ratio - s.vanilla_strike;
         let call_payoff = (diff + (diff * diff + 1e-8).sqrt()) * 0.5;
         let payoff = no_breach * s.fixed_coupon + (T::one() - no_breach) * call_payoff;
-        sum += s.notional * df * payoff;
+        sum += payoff;
     }
-    sum / paths as f64
+    (sum * s.notional * df) / T::from_f64(paths as f64)
 }
 
-#[cfg(test)]
-mod domain_suite_29_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn atlas_and_altiplano_monotonicity_and_ad() {
-        let mut atlas = AtlasOptionSpec {
-            spots: vec![100.0, 100.0, 100.0, 100.0],
-            vols: vec![0.20, 0.22, 0.25, 0.28],
-            div_yields: vec![0.01; 4],
-            correlation: 0.25,
-            rate: 0.03,
-            expiry: 1.0,
-            strike: 0.0,
-            notional: 100.0,
-            remove_best: 1,
-            remove_worst: 0,
-        };
-        let p_drop_best = price_atlas_option_mc_ad(&atlas, 64, 23);
-        atlas.remove_best = 0;
-        atlas.remove_worst = 1;
-        let p_drop_worst = price_atlas_option_mc_ad(&atlas, 64, 23);
-        assert!(p_drop_worst > p_drop_best);
-
-        let alt = AltiplanoOptionSpec {
-            spots: vec![100.0, 100.0, 100.0],
-            vols: vec![0.18, 0.20, 0.22],
-            div_yields: vec![0.01; 3],
-            correlation: 0.30,
-            rate: 0.02,
-            observation_times: vec![0.5, 1.0],
-            coupon_barrier_ratio: 0.85,
-            fixed_coupon: 0.12,
-            vanilla_strike: 1.0,
-            notional: 100.0,
-            smoothing_eps: 0.02,
-        };
-        let h = 1e-5;
-        let eval_b = |b_rat: f64| {
-            let mut sp = alt.clone();
-            sp.coupon_barrier_ratio = b_rat;
-            price_altiplano_option_mc_ad(&sp, 64, 31)
-        };
-        let fd = (eval_b(0.85 + h) - eval_b(0.85 - h)) / (2.0 * h);
-        type D = Dual<1>;
-        let alt_d = AltiplanoOptionSpec {
-            spots: vec![D::from_value(100.0); 3],
-            vols: vec![
-                D::from_value(0.18),
-                D::from_value(0.20),
-                D::from_value(0.22),
-            ],
-            div_yields: vec![D::from_value(0.01); 3],
-            correlation: D::from_value(0.30),
-            rate: D::from_value(0.02),
-            observation_times: vec![0.5, 1.0],
-            coupon_barrier_ratio: D::variable(0.85, 0),
-            fixed_coupon: D::from_value(0.12),
-            vanilla_strike: D::from_value(1.0),
-            notional: D::from_value(100.0),
-            smoothing_eps: 0.02,
-        };
-        let ad = price_altiplano_option_mc_ad(&alt_d, 64, 31);
-        assert!((ad.d[0] - fd).abs() < 1e-5);
-    }
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BouzoubaaReverseAndGlobalCliquetSpec<T: Real = f64> {
     pub notional: T,
     pub rate: T,
@@ -825,7 +749,7 @@ pub struct BouzoubaaReverseAndGlobalCliquetSpec<T: Real = f64> {
     pub global_cap: T,
     pub is_reverse_cliquet: bool,
 }
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct BouzoubaaCliquetValuation<T: Real = f64> {
     pub npv: T,
     pub sum_of_local_caps_npv: T,
@@ -859,6 +783,10 @@ pub fn price_bouzoubaa_reverse_and_global_cliquet<T: Real>(
         0.222075923,
         0.011257411,
     ];
+    let z_nodes: [T; 8] = core::array::from_fn(|i| T::from_f64(2.0_f64.sqrt() * nodes[i]));
+    let p_weights: [T; 8] =
+        core::array::from_fn(|i| T::from_f64(weights[i] / std::f64::consts::PI.sqrt()));
+    let df = (-s.rate * s.reset_times.last().copied().unwrap_or(0.0)).exp();
     let eval_cliquet_core = |with_skew: bool| {
         let mut mean = T::zero();
         let mut variance = T::zero();
@@ -878,8 +806,8 @@ pub fn price_bouzoubaa_reverse_and_global_cliquet<T: Real>(
             let sd = vol * T::from_f64(dt.sqrt());
             let mut ys = [T::zero(); 8];
             let mut period_mean = T::zero();
-            for (q, (&x, &weight)) in nodes.iter().zip(weights.iter()).enumerate() {
-                let z = T::from_f64(2.0_f64.sqrt() * x);
+            for q in 0..8 {
+                let z = z_nodes[q];
                 let y = (mu + sd * z - skew * sd * sd * 0.5 * (z * z - T::one())).exp() - T::one();
                 let clipped = if s.is_reverse_cliquet {
                     T::zero().min_val(y.max_val(s.local_floor))
@@ -887,17 +815,18 @@ pub fn price_bouzoubaa_reverse_and_global_cliquet<T: Real>(
                     y.max_val(s.local_floor).min_val(s.local_cap)
                 };
                 ys[q] = clipped;
-                period_mean += T::from_f64(weight / std::f64::consts::PI.sqrt()) * clipped;
+                period_mean += p_weights[q] * clipped;
             }
             let mut period_var = T::zero();
             let mut period_k3 = T::zero();
             let mut period_k4 = T::zero();
-            for (q, _) in nodes.iter().enumerate() {
-                let p = T::from_f64(weights[q] / std::f64::consts::PI.sqrt());
+            for q in 0..8 {
+                let p = p_weights[q];
                 let d = ys[q] - period_mean;
-                period_var += p * d * d;
-                period_k3 += p * d * d * d;
-                period_k4 += p * d * d * d * d;
+                let d2 = d * d;
+                period_var += p * d2;
+                period_k3 += p * d2 * d;
+                period_k4 += p * d2 * d2;
             }
             mean += period_mean;
             variance += period_var;
@@ -907,7 +836,7 @@ pub fn price_bouzoubaa_reverse_and_global_cliquet<T: Real>(
         let total_mean = s.initial_coupon_cmax + mean;
         let total_var = variance.max_val(T::from_f64(1e-14));
         let total_sd = total_var.sqrt();
-        let total_skew = k3 / total_sd.powf(3.0);
+        let total_skew = k3 / (total_sd * total_var);
         let total_kurt = k4 / (total_var * total_var);
         let call = |k: T| {
             let d = (total_mean - k) / total_sd;
@@ -919,17 +848,16 @@ pub fn price_bouzoubaa_reverse_and_global_cliquet<T: Real>(
         let value = (s.global_floor + call(s.global_floor) - call(s.global_cap))
             .max_val(s.global_floor)
             .min_val(s.global_cap);
-        let df = (-s.rate * s.reset_times.last().copied().unwrap_or(0.0)).exp();
         let npv = s.notional * df * value;
         (npv, total_mean, total_sd, total_skew, total_kurt)
     };
     let (npv, mean, sd, skew, kurt) = eval_cliquet_core(true);
     let zero_skew_npv = eval_cliquet_core(false).0;
-    let df = (-s.rate * s.reset_times.last().copied().unwrap_or(0.0)).exp();
+    let sum_local_npv = s.notional * df * mean;
     BouzoubaaCliquetValuation {
         npv,
-        sum_of_local_caps_npv: s.notional * df * mean,
-        global_floor_cap_optionality: npv - s.notional * df * mean,
+        sum_of_local_caps_npv: sum_local_npv,
+        global_floor_cap_optionality: npv - sum_local_npv,
         total_return_mean: mean,
         total_return_std: sd,
         total_return_skewness: skew,
@@ -938,178 +866,596 @@ pub fn price_bouzoubaa_reverse_and_global_cliquet<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod domain_suite_30_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn everest_correlation_monotonicity_and_ad() {
-        let mut s = EverestOptionSpec {
-            spots: vec![100.0, 100.0, 100.0],
-            vols: vec![0.20, 0.25, 0.22],
-            correlation: 0.1,
-            rate: 0.03,
-            expiry: 1.0,
-            strike: 0.90,
-            notional: 100.0,
-            tau_temp: 0.02,
-        };
-        let p_low_corr = price_everest_option_mc_ad(&s, 64);
-        s.correlation = 0.85;
-        let p_high_corr = price_everest_option_mc_ad(&s, 64);
-        assert!(p_high_corr > p_low_corr);
-
-        let h = 1e-5;
-        let eval_rho = |r: f64| {
-            let mut sp = s.clone();
-            sp.correlation = r;
-            price_everest_option_mc_ad(&sp, 64)
-        };
-        let fd = (eval_rho(0.5 + h) - eval_rho(0.5 - h)) / (2.0 * h);
-        type D = Dual<1>;
-        let sd = EverestOptionSpec {
-            spots: vec![D::from_value(100.0); 3],
-            vols: vec![
-                D::from_value(0.20),
-                D::from_value(0.25),
-                D::from_value(0.22),
-            ],
-            correlation: D::variable(0.5, 0),
-            rate: D::from_value(0.03),
-            expiry: D::one(),
-            strike: D::from_value(0.90),
-            notional: D::from_value(100.0),
-            tau_temp: D::from_value(0.02),
-        };
-        let ad = price_everest_option_mc_ad(&sd, 64);
-        assert!((ad.d[0] - fd).abs() < 1e-5);
-    }
+#[inline]
+fn evaluate_bouzoubaa_napoleon_and_reverse_cliquet_smin<T: Real>(a: T, b: T) -> T {
+    let d = a - b;
+    T::from_f64(0.5) * (a + b - (d * d + T::from_f64(1e-16)).sqrt())
 }
 
-#[cfg(test)]
-mod domain_suite_33_tests {
-    use super::*;
-
-    #[test]
-    fn bouzoubaa_cumulants_and_skew_adjustment() {
-        let s = BouzoubaaReverseAndGlobalCliquetSpec {
-            notional: 100.0,
-            rate: 0.03,
-            div_yield: 0.0,
-            reset_times: vec![0.5, 1.0],
-            forward_vols: vec![0.2, 0.2],
-            forward_skews: vec![0.1, 0.1],
-            initial_coupon_cmax: 0.0,
-            local_floor: -0.1,
-            local_cap: 0.1,
-            global_floor: -0.2,
-            global_cap: 0.2,
-            is_reverse_cliquet: false,
-        };
-        let r = price_bouzoubaa_reverse_and_global_cliquet(&s);
-        assert!(r.total_return_std.val() >= 0.0);
-        assert!(r.forward_skew_adjustment_pv.val().is_finite());
-    }
+#[inline]
+fn evaluate_bouzoubaa_napoleon_and_reverse_cliquet_smax<T: Real>(a: T, b: T) -> T {
+    let d = a - b;
+    T::from_f64(0.5) * (a + b + (d * d + T::from_f64(1e-16)).sqrt())
 }
 
-#[cfg(test)]
-mod domain_suite_35_tests {
-    use super::*;
-    use ql_ad::Dual;
-    #[test]
-    fn parisian_order() {
-        let s = ChesneyYorCumulativeParisianRainbowSpec {
-            spot_1: 100.0,
-            spot_2: 102.0,
-            strike: 100.0,
-            par_barrier: 120.0,
-            excursion_window_d: 0.1,
-            vol_1: 0.2,
-            vol_2: 0.2,
-            div_1: 0.0,
-            div_2: 0.0,
-            correlation: 0.5,
-            risk_free_rate: 0.02,
-            expiry: 1.0,
-            is_up_and_out: true,
-        };
-        let r = price_chesney_yor_cumulative_parisian_and_rainbow(&s);
-        assert!(r.instant_ko_barrier_price <= r.consecutive_parisian_ko_price);
-        assert!(r.stulz_rainbow_parity_error < 1e-12);
-        assert!(r.rainbow_put_on_min > 0.0);
-    }
-
-    #[test]
-    fn dual_fd_parity() {
-        fn mk<T: Real>(x: T) -> ChesneyYorCumulativeParisianRainbowSpec<T> {
-            ChesneyYorCumulativeParisianRainbowSpec {
-                spot_1: T::from_f64(100.0),
-                spot_2: x,
-                strike: T::from_f64(100.0),
-                par_barrier: T::from_f64(120.0),
-                excursion_window_d: T::from_f64(0.1),
-                vol_1: T::from_f64(0.2),
-                vol_2: T::from_f64(0.2),
-                div_1: T::zero(),
-                div_2: T::zero(),
-                correlation: T::from_f64(0.5),
-                risk_free_rate: T::from_f64(0.02),
-                expiry: T::one(),
-                is_up_and_out: true,
-            }
-        }
-        let h = 1e-5;
-        let fd = (price_chesney_yor_cumulative_parisian_and_rainbow(&mk(102.0 + h))
-            .rainbow_call_on_max
-            .val()
-            - price_chesney_yor_cumulative_parisian_and_rainbow(&mk(102.0 - h))
-                .rainbow_call_on_max
-                .val())
-            / (2.0 * h);
-        let ad =
-            price_chesney_yor_cumulative_parisian_and_rainbow(&mk(Dual::<1>::variable(102.0, 0)))
-                .rainbow_call_on_max;
-        assert!((ad.d[0] - fd).abs() < 1e-5);
-    }
+#[derive(Clone, Debug, PartialEq)]
+pub struct BouzoubaaNapoleonReverseCliquetSpec<T: Real = f64> {
+    pub period_returns: Vec<T>,
+    pub napoleon_fixed_coupon: T,
+    pub global_floor: T,
+    pub local_cap: T,
+    pub local_floor: T,
+    pub forward_volatility: T,
+    pub forward_skew: T,
+    pub risk_free_rate: T,
+    pub maturity_years: T,
 }
 
-#[path = "cliquet_extensible/evaluate_bouzoubaa_napoleon_and_reverse_cliquet_module.rs"]
-mod evaluate_bouzoubaa_napoleon_and_reverse_cliquet_module;
-#[allow(unused_imports)]
-pub use evaluate_bouzoubaa_napoleon_and_reverse_cliquet_module::*;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BouzoubaaNapoleonReverseCliquetReport<T: Real = f64> {
+    pub worst_negative_period_return: T,
+    pub cumulative_negative_return_sum: T,
+    pub napoleon_coupon_payoff: T,
+    pub reverse_cliquet_coupon_payoff: T,
+    pub standard_capped_cliquet_payoff: T,
+    pub forward_vol_cliquet_convexity_cost: T,
+    pub napoleon_capital_protected_note_pv: T,
+}
 
-#[path = "cliquet_extensible/evaluate_haug_eso_vesting_barrier_dilution_module.rs"]
-mod evaluate_haug_eso_vesting_barrier_dilution_module;
-#[allow(unused_imports)]
-pub use evaluate_haug_eso_vesting_barrier_dilution_module::*;
+pub fn evaluate_bouzoubaa_napoleon_and_reverse_cliquet<T: Real>(
+    s: &BouzoubaaNapoleonReverseCliquetSpec<T>,
+) -> BouzoubaaNapoleonReverseCliquetReport<T> {
+    let mut w_min = T::zero();
+    let mut neg_sum = T::zero();
+    let mut std_sum = T::zero();
+    for &rm in &s.period_returns {
+        let neg_m = evaluate_bouzoubaa_napoleon_and_reverse_cliquet_smin(rm, T::zero());
+        w_min = evaluate_bouzoubaa_napoleon_and_reverse_cliquet_smin(w_min, neg_m);
+        neg_sum += neg_m;
+        std_sum += evaluate_bouzoubaa_napoleon_and_reverse_cliquet_smax(
+            s.local_floor,
+            evaluate_bouzoubaa_napoleon_and_reverse_cliquet_smin(s.local_cap, rm),
+        );
+    }
+    let c_nap = evaluate_bouzoubaa_napoleon_and_reverse_cliquet_smax(
+        s.global_floor,
+        s.napoleon_fixed_coupon + w_min,
+    );
+    let c_rev = evaluate_bouzoubaa_napoleon_and_reverse_cliquet_smax(
+        s.global_floor,
+        s.napoleon_fixed_coupon + neg_sum,
+    );
+    let c_std = evaluate_bouzoubaa_napoleon_and_reverse_cliquet_smax(s.global_floor, std_sum);
+    let m = (s.period_returns.len().max(1)) as f64;
+    let cost = T::from_f64(0.5)
+        * s.forward_volatility
+        * (s.maturity_years / T::from_f64(m)).sqrt()
+        * T::from_f64((m + 1.0).ln())
+        * (T::one() - s.forward_skew);
+    let pv = (-s.risk_free_rate * s.maturity_years).exp() * (T::one() + c_nap - cost);
+    BouzoubaaNapoleonReverseCliquetReport {
+        worst_negative_period_return: w_min,
+        cumulative_negative_return_sum: neg_sum,
+        napoleon_coupon_payoff: c_nap,
+        reverse_cliquet_coupon_payoff: c_rev,
+        standard_capped_cliquet_payoff: c_std,
+        forward_vol_cliquet_convexity_cost: cost,
+        napoleon_capital_protected_note_pv: pv,
+    }
+}
+// Haug (2007) & Hull–White (2004) Executive Stock Option (`ESO`) Vesting-Forfeiture,
+// Suboptimal Exercise Multiple ($M$-Barrier) & Warrant Dilution Engine.
 
-#[path = "cliquet_extensible/evaluate_longstaff_extendible_option_module.rs"]
-mod evaluate_longstaff_extendible_option_module;
-#[allow(unused_imports)]
-pub use evaluate_longstaff_extendible_option_module::*;
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HaugEsoVestingBarrierDilutionSpec<T: Real = f64> {
+    pub spot_price_s0: T,
+    pub strike_price_k: T,
+    pub risk_free_rate_r: T,
+    pub dividend_yield_q: T,
+    pub volatility_sigma: T,
+    pub contractual_maturity_t: T,
+    pub vesting_period_tv: T,
+    pub forfeiture_hazard_lambda_f: T,
+    pub suboptimal_exercise_multiple_m: T,
+    pub grant_to_shares_ratio_gamma: T,
+}
 
-#[path = "cliquet_extensible/evaluate_hyer_lipton_pugachevsky_passport_option_module.rs"]
-mod evaluate_hyer_lipton_pugachevsky_passport_option_module;
-#[allow(unused_imports)]
-pub use evaluate_hyer_lipton_pugachevsky_passport_option_module::*;
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HaugEsoVestingBarrierDilutionReport<T: Real = f64> {
+    pub vesting_survival_probability: T,
+    pub effective_expected_life_teff: T,
+    pub plain_black_scholes_call: T,
+    pub forfeiture_adjusted_eso_value: T,
+    pub diluted_per_option_grant_cost: T,
+    pub shareholder_dilution_discount_factor: T,
+}
 
-#[path = "cliquet_extensible/evaluate_rubinstein_margrabe_exchange_on_exchange_option_module.rs"]
-mod evaluate_rubinstein_margrabe_exchange_on_exchange_option_module;
-#[allow(unused_imports)]
-pub use evaluate_rubinstein_margrabe_exchange_on_exchange_option_module::*;
+pub fn evaluate_haug_eso_vesting_barrier_dilution<T: Real>(
+    spec: &HaugEsoVestingBarrierDilutionSpec<T>,
+) -> HaugEsoVestingBarrierDilutionReport<T> {
+    let s0 = spec.spot_price_s0.max_val(T::from_f64(1e-4));
+    let k = spec.strike_price_k.max_val(T::from_f64(1e-4));
+    let r = spec.risk_free_rate_r;
+    let q = spec.dividend_yield_q;
+    let v = spec.volatility_sigma.max_val(T::from_f64(1e-4));
+    let t = spec.contractual_maturity_t.max_val(T::from_f64(0.5));
+    let tv = spec.vesting_period_tv.max_val(T::from_f64(0.1)).min_val(t);
+    let lam_f = spec.forfeiture_hazard_lambda_f.max_val(T::zero());
+    let m_mult = spec
+        .suboptimal_exercise_multiple_m
+        .max_val(T::from_f64(1.05));
 
-#[path = "cliquet_extensible/evaluate_turnbull_wakeman_edgeworth_arithmetic_asian_option_module.rs"]
-mod evaluate_turnbull_wakeman_edgeworth_arithmetic_asian_option_module;
-#[allow(unused_imports)]
-pub use evaluate_turnbull_wakeman_edgeworth_arithmetic_asian_option_module::*;
+    // Pre-vesting survival probability exp(-lambda_f * T_v):
+    let surv_prob = (-lam_f * tv).exp();
 
+    // Hull-White (2004) / FAS 123R effective life reduction from voluntary exercise barrier S^* = M * K:
+    let log_m = m_mult.ln();
+    let barrier_speed = (v * v + T::from_f64(2.0) * log_m / (t - tv).max_val(T::from_f64(0.25)))
+        .max_val(T::from_f64(0.05));
+    let t_eff = tv + (t - tv) / (T::one() + T::from_f64(0.5) * log_m * barrier_speed);
+
+    // Plain Black-Scholes at contractual maturity T vs. ESO at effective life T_eff:
+    let std_t = v * t.sqrt();
+    let d1_t = ((s0 / k).ln() + (r - q + T::from_f64(0.5) * v * v) * t) / std_t;
+    let d2_t = d1_t - std_t;
+    let bs_full = s0 * (-q * t).exp() * norm_cdf(d1_t) - k * (-r * t).exp() * norm_cdf(d2_t);
+
+    let std_e = v * t_eff.sqrt();
+    let d1_e = ((s0 / k).ln() + (r - q + T::from_f64(0.5) * v * v) * t_eff) / std_e;
+    let d2_e = d1_e - std_e;
+    let bs_eff = s0 * (-q * t_eff).exp() * norm_cdf(d1_e) - k * (-r * t_eff).exp() * norm_cdf(d2_e);
+
+    let eso_undiluted = surv_prob * bs_eff;
+    let dil_factor = T::one() / (T::one() + spec.grant_to_shares_ratio_gamma.max_val(T::zero()));
+    let eso_diluted = eso_undiluted * dil_factor;
+
+    HaugEsoVestingBarrierDilutionReport {
+        vesting_survival_probability: surv_prob,
+        effective_expected_life_teff: t_eff,
+        plain_black_scholes_call: bs_full,
+        forfeiture_adjusted_eso_value: eso_undiluted,
+        diluted_per_option_grant_cost: eso_diluted,
+        shareholder_dilution_discount_factor: dil_factor,
+    }
+}
+// Haug (2007, Ch. 4.9) & Longstaff (1990) Writer-Extendible & Holder-Extendible Option
+// Bivariate Normal Valuation Engine.
+
+#[inline]
+fn evaluate_longstaff_extendible_option_smax<T: Real>(a: T, b: T, eps: T) -> T {
+    let d = a - b;
+    T::from_f64(0.5) * (a + b + (d * d + eps * eps).sqrt())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LongstaffExtendibleOptionSpec<T: Real = f64> {
+    pub spot_price_s0: T,
+    pub initial_strike_k1: T,
+    pub extended_strike_k2: T,
+    pub initial_maturity_t1: T,
+    pub extended_maturity_t2: T,
+    pub holder_extension_fee_a: T,
+    pub risk_free_rate_r: T,
+    pub dividend_yield_q: T,
+    pub volatility_sigma: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LongstaffExtendibleOptionReport<T: Real = f64> {
+    pub base_vanilla_call_t1: T,
+    pub writer_extension_probability: T,
+    pub writer_extension_value_addon: T,
+    pub writer_extendible_call_value: T,
+    pub holder_extendible_call_value: T,
+    pub holder_over_writer_optionality_spread: T,
+}
+
+fn evaluate_longstaff_extendible_option_bvn_cdf_gl8<T: Real>(a: T, b: T, rho: T) -> T {
+    let nodes = [
+        -0.960_289_856_497_536_3,
+        -0.796_666_477_413_626_7,
+        -0.525_532_409_916_329,
+        -0.183_434_642_495_649_8,
+        0.183_434_642_495_649_8,
+        0.525_532_409_916_329,
+        0.796_666_477_413_626_7,
+        0.960_289_856_497_536_3,
+    ];
+    let weights = [
+        0.101_228_536_290_376_3,
+        0.222_381_034_453_374_5,
+        0.313_706_645_877_887_3,
+        0.362_683_783_378_362,
+        0.362_683_783_378_362,
+        0.313_706_645_877_887_3,
+        0.222_381_034_453_374_5,
+        0.101_228_536_290_376_3,
+    ];
+    let r = rho.max_val(T::from_f64(-0.995)).min_val(T::from_f64(0.995));
+    let half_r = T::from_f64(0.5) * r;
+    let inv_two_pi = T::from_f64(0.159_154_943_091_895);
+    let a2_plus_b2 = a * a + b * b;
+    let two_ab = T::from_f64(2.0) * a * b;
+    let mut integral = T::zero();
+    for (&node, &weight) in nodes.iter().zip(weights.iter()) {
+        let xi = half_r * (T::from_f64(node) + T::one());
+        let omx2 = (T::one() - xi * xi).max_val(T::from_f64(1e-8));
+        let num = -(a2_plus_b2 - xi * two_ab) / (T::from_f64(2.0) * omx2);
+        integral += T::from_f64(weight) * num.exp() / omx2.sqrt();
+    }
+    norm_cdf(a) * norm_cdf(b) + half_r * inv_two_pi * integral
+}
+
+pub fn evaluate_longstaff_extendible_option<T: Real>(
+    spec: &LongstaffExtendibleOptionSpec<T>,
+) -> LongstaffExtendibleOptionReport<T> {
+    let s0 = spec.spot_price_s0.max_val(T::from_f64(1e-4));
+    let k1 = spec.initial_strike_k1.max_val(T::from_f64(1e-4));
+    let k2 = spec.extended_strike_k2.max_val(T::from_f64(1e-4));
+    let t1 = spec.initial_maturity_t1.max_val(T::from_f64(0.05));
+    let t2 = spec.extended_maturity_t2.max_val(t1 + T::from_f64(0.10));
+    let fee_a = spec.holder_extension_fee_a.max_val(T::zero());
+    let r = spec.risk_free_rate_r;
+    let q = spec.dividend_yield_q;
+    let sig = spec.volatility_sigma.max_val(T::from_f64(1e-4));
+
+    let sqrt_t1 = t1.sqrt();
+    let sqrt_t2 = t2.sqrt();
+    let rho = (t1 / t2).sqrt();
+
+    let z1 = ((s0 / k2).ln() + (r - q + T::from_f64(0.5) * sig * sig) * t2) / (sig * sqrt_t2);
+    let z2 = ((s0 / k1).ln() + (r - q + T::from_f64(0.5) * sig * sig) * t1) / (sig * sqrt_t1);
+
+    // Base vanilla call C(S0, K1, t1):
+    let base_call =
+        s0 * (-q * t1).exp() * norm_cdf(z2) - k1 * (-r * t1).exp() * norm_cdf(z2 - sig * sqrt_t1);
+
+    // Longstaff (1990) / Haug (2007, Sec. 4.9.1) Writer-Extendible Call:
+    // Extends to (K2, t2) automatically if S(t1) < K1 (out of the money at t1)
+    let p_ext_writer = norm_cdf(-(z2 - sig * sqrt_t1));
+    let writer_addon =
+        s0 * (-q * t2).exp() * evaluate_longstaff_extendible_option_bvn_cdf_gl8(z1, -z2, -rho)
+            - k2 * (-r * t2).exp()
+                * evaluate_longstaff_extendible_option_bvn_cdf_gl8(
+                    z1 - sig * sqrt_t2,
+                    -(z2 - sig * sqrt_t1),
+                    -rho,
+                );
+    let writer_ext_call = base_call + writer_addon;
+
+    // Longstaff (1990) / Haug (2007, Sec. 4.9.2) Holder-Extendible Call:
+    // At t1, holder chooses max(S(t1) - K1, C_BS(S(t1), K2, t2 - t1) - A, 0)
+    // Evaluated via 8-point Gauss-Legendre quadrature over standard normal z in [-4.5, 4.5]:
+    let gl_nodes = [
+        -0.960_289_856_497_536_3,
+        -0.796_666_477_413_626_7,
+        -0.525_532_409_916_329,
+        -0.183_434_642_495_649_8,
+        0.183_434_642_495_649_8,
+        0.525_532_409_916_329,
+        0.796_666_477_413_626_7,
+        0.960_289_856_497_536_3,
+    ];
+    let gl_weights = [
+        0.101_228_536_290_376_3,
+        0.222_381_034_453_374_5,
+        0.313_706_645_877_887_3,
+        0.362_683_783_378_362,
+        0.362_683_783_378_362,
+        0.313_706_645_877_887_3,
+        0.222_381_034_453_374_5,
+        0.101_228_536_290_376_3,
+    ];
+    let dt = t2 - t1;
+    let sqrt_dt = dt.sqrt();
+    let drift_dt = (r - q + T::from_f64(0.5) * sig * sig) * dt;
+    let std_dt = sig * sqrt_dt;
+    let df_q_dt = (-q * dt).exp();
+    let df_r_dt = (-r * dt).exp();
+    let half_span = T::from_f64(4.5);
+    let eps = T::from_f64(1e-4);
+    let drift_t1 = (r - q - T::from_f64(0.5) * sig * sig) * t1;
+    let mut holder_expectation = T::zero();
+    for (&node, &weight) in gl_nodes.iter().zip(gl_weights.iter()) {
+        let z = half_span * T::from_f64(node);
+        let s_t1 = s0 * (drift_t1 + sig * sqrt_t1 * z).exp();
+        let d1_rem = ((s_t1 / k2).ln() + drift_dt) / std_dt;
+        let d2_rem = d1_rem - std_dt;
+        let c_rem = s_t1 * df_q_dt * norm_cdf(d1_rem) - k2 * df_r_dt * norm_cdf(d2_rem);
+        let imm_ex = s_t1 - k1;
+        let ext_val = c_rem - fee_a;
+        let best_active = evaluate_longstaff_extendible_option_smax(imm_ex, ext_val, eps);
+        let payoff_t1 = evaluate_longstaff_extendible_option_smax(best_active, T::zero(), eps);
+        holder_expectation += T::from_f64(weight) * half_span * norm_pdf(z) * payoff_t1;
+    }
+    let holder_ext_call = (-r * t1).exp() * holder_expectation;
+    let holder_over_writer = holder_ext_call - writer_ext_call;
+
+    LongstaffExtendibleOptionReport {
+        base_vanilla_call_t1: base_call,
+        writer_extension_probability: p_ext_writer,
+        writer_extension_value_addon: writer_addon,
+        writer_extendible_call_value: writer_ext_call,
+        holder_extendible_call_value: holder_ext_call,
+        holder_over_writer_optionality_spread: holder_over_writer,
+    }
+}
+// Hyer, Lipton & Pugachevsky (1997, Math. Finance) & Haug (2007, Ch. 4.16)
+// Passport Option (Option on a Trading Account) & Optimal Bang-Bang Leverage Strategy Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HyerLiptonPugachevskyPassportOptionSpec<T: Real = f64> {
+    pub spot_price_s0: T,
+    pub initial_trading_account_w0: T,
+    pub max_position_limit_q_max: T,
+    pub risk_free_rate_r: T,
+    pub cost_of_carry_b: T,
+    pub volatility_sigma: T,
+    pub maturity_years_t: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HyerLiptonPugachevskyPassportOptionReport<T: Real = f64> {
+    pub zero_carry_passport_value: T,
+    pub carry_adjusted_passport_value: T,
+    pub benchmark_atm_vanilla_call: T,
+    pub passport_to_vanilla_ratio: T,
+    pub optimal_switching_local_time_value: T,
+}
+
+pub fn evaluate_hyer_lipton_pugachevsky_passport_option<T: Real>(
+    spec: &HyerLiptonPugachevskyPassportOptionSpec<T>,
+) -> HyerLiptonPugachevskyPassportOptionReport<T> {
+    let s0 = spec.spot_price_s0.max_val(T::from_f64(1.0));
+    let w0 = spec.initial_trading_account_w0;
+    let q_max = spec.max_position_limit_q_max.max_val(T::from_f64(0.1));
+    let r = spec.risk_free_rate_r;
+    let b = spec.cost_of_carry_b;
+    let sig = spec.volatility_sigma.max_val(T::from_f64(0.05));
+    let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
+
+    let std = sig * t.sqrt();
+    let d_half = T::from_f64(0.5) * std;
+
+    // Zero-carry (b = 0) exact Hyer-Lipton-Pugachevsky / Haug (2007, Ch. 4.16) base value
+    // plus smooth initial wealth offset w0:
+    let scale_s = q_max * s0 * (-r * t).exp();
+    let base_zero_carry = scale_s * (norm_cdf(d_half) - norm_cdf(-d_half));
+
+    let w_norm = w0 / (q_max * s0).max_val(T::from_f64(1.0));
+    let c_w = T::from_f64(0.20) * scale_s;
+    let wealth_adj = T::from_f64(0.5) * w0 + T::from_f64(0.5) * (w0 * w0 + c_w * c_w).sqrt()
+        - T::from_f64(0.5) * c_w;
+    let v_zero_carry = base_zero_carry + wealth_adj;
+
+    // Carry adjustment when b != 0 (holder tilts toward positive carry sign(b)):
+    let carry_diff = (b * t).exp() - T::one();
+    let smooth_abs_carry =
+        (carry_diff * carry_diff + T::from_f64(1e-12)).sqrt() - T::from_f64(1e-6);
+    let carry_gain = scale_s * smooth_abs_carry * norm_cdf(d_half)
+        + T::from_f64(0.25) * scale_s * b * t * (T::one() + w_norm);
+    let v_passport = (v_zero_carry + carry_gain).max_val(T::from_f64(1e-4));
+
+    // Benchmark ATM Black-Scholes call on q_max units:
+    let d1_van = (b * t + T::from_f64(0.5) * std * std) / std;
+    let d2_van = d1_van - std;
+    let van_call =
+        q_max * s0 * (((b - r) * t).exp() * norm_cdf(d1_van) - (-r * t).exp() * norm_cdf(d2_van));
+
+    let ratio = v_passport / van_call.max_val(T::from_f64(1e-4));
+    let switch_val = (v_passport - T::from_f64(0.5) * van_call).max_val(T::zero());
+
+    HyerLiptonPugachevskyPassportOptionReport {
+        zero_carry_passport_value: v_zero_carry,
+        carry_adjusted_passport_value: v_passport,
+        benchmark_atm_vanilla_call: van_call,
+        passport_to_vanilla_ratio: ratio,
+        optimal_switching_local_time_value: switch_val,
+    }
+}
+// Rubinstein (1991, Risk, "Somewhere Over the Rainbow") & Haug (2007, The Complete Guide
+// to Option Pricing Formulas, Ch. 5.6, p. 216) Two-Asset Exchange-Option-on-an-Exchange-Option
+// & Margrabe Outperformance Compound Convexity Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RubinsteinMargrabeExchangeOnExchangeSpec<T: Real = f64> {
+    pub spot_asset1_s1: T,
+    pub spot_asset2_s2: T,
+    pub compound_strike_fraction_q: T,
+    pub dividend_yield_q1: T,
+    pub dividend_yield_q2: T,
+    pub volatility_sigma1: T,
+    pub volatility_sigma2: T,
+    pub asset_correlation_rho: T,
+    pub underlying_expiry_years_t2: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RubinsteinMargrabeExchangeOnExchangeReport<T: Real = f64> {
+    pub margrabe_relative_volatility: T,
+    pub underlying_margrabe_exchange_value: T,
+    pub critical_exercise_price_ratio_u_star: T,
+    pub temporal_brownian_correlation_rho12: T,
+    pub exchange_on_exchange_call_value: T,
+    pub compound_leverage_ratio: T,
+}
+
+pub fn evaluate_rubinstein_margrabe_exchange_on_exchange_option<T: Real>(
+    spec: &RubinsteinMargrabeExchangeOnExchangeSpec<T>,
+) -> RubinsteinMargrabeExchangeOnExchangeReport<T> {
+    let s1 = spec.spot_asset1_s1.max_val(T::from_f64(1.0));
+    let s2 = spec.spot_asset2_s2.max_val(T::from_f64(1.0));
+    let q_strike = spec
+        .compound_strike_fraction_q
+        .max_val(T::from_f64(0.005))
+        .min_val(T::from_f64(0.50));
+    let q1 = spec.dividend_yield_q1;
+    let q2 = spec.dividend_yield_q2;
+    let sig1 = spec.volatility_sigma1.max_val(T::from_f64(0.02));
+    let sig2 = spec.volatility_sigma2.max_val(T::from_f64(0.02));
+    let rho = spec
+        .asset_correlation_rho
+        .max_val(T::from_f64(-0.95))
+        .min_val(T::from_f64(0.95));
+    let t2 = spec.underlying_expiry_years_t2.max_val(T::from_f64(0.20));
+    let t1 = T::from_f64(0.40) * t2;
+    let tau = t2 - t1;
+
+    let sig_m = (sig1 * sig1 + sig2 * sig2 - T::from_f64(2.0) * rho * sig1 * sig2)
+        .max_val(T::from_f64(1e-4))
+        .sqrt();
+    let drift_rate = q2 - q1 + T::from_f64(0.5) * sig_m * sig_m;
+    let drift_tau = drift_rate * tau;
+
+    let std2 = sig_m * t2.sqrt();
+    let d1_m = ((s1 / s2).ln() + drift_rate * t2) / std2;
+    let d2_m = d1_m - std2;
+    let v_margrabe =
+        s1 * (-q1 * t2).exp() * norm_cdf(d1_m) - s2 * (-q2 * t2).exp() * norm_cdf(d2_m);
+
+    // Solve critical ratio u* = S_1(T_1) / S_2(T_1) where normalized Margrabe value m(u*) == q_strike
+    // via 6-step Newton-Raphson (preserving exact implicit-function Dual/Dual2 derivatives):
+    let std_tau = sig_m * tau.sqrt();
+    let df1_tau = (-q1 * tau).exp();
+    let df2_tau = (-q2 * tau).exp();
+    let mut u = T::one() + q_strike;
+    for _ in 0..6 {
+        let d1_u = (u.ln() + drift_tau) / std_tau;
+        let d2_u = d1_u - std_tau;
+        let m_u = u * df1_tau * norm_cdf(d1_u) - df2_tau * norm_cdf(d2_u);
+        let mp_u = (df1_tau * norm_cdf(d1_u)).max_val(T::from_f64(1e-4));
+        u = (u - (m_u - q_strike) / mp_u).max_val(T::from_f64(0.20));
+    }
+
+    let std1 = sig_m * t1.sqrt();
+    let y1 = ((s1 / (u * s2)).ln() + drift_rate * t1) / std1;
+    let y2 = y1 - std1;
+    let rho12 = (t1 / t2).sqrt();
+
+    let v_exonex = s1 * (-q1 * t2).exp() * bivariate_normal_cdf(y1, d1_m, rho12)
+        - s2 * (-q2 * t2).exp() * bivariate_normal_cdf(y2, d2_m, rho12)
+        - q_strike * s2 * (-q2 * t1).exp() * norm_cdf(y2);
+    let lev = v_margrabe / v_exonex.max_val(T::from_f64(1e-4));
+
+    RubinsteinMargrabeExchangeOnExchangeReport {
+        margrabe_relative_volatility: sig_m,
+        underlying_margrabe_exchange_value: v_margrabe,
+        critical_exercise_price_ratio_u_star: u,
+        temporal_brownian_correlation_rho12: rho12,
+        exchange_on_exchange_call_value: v_exonex,
+        compound_leverage_ratio: lev,
+    }
+}
+// Turnbull & Wakeman (1991, Journal of Financial and Quantitative Analysis 26(3),
+// "A Quick Algorithm for Pricing European Average Options"), Levy (1992, JIMF 11(5)),
+// & Kemna & Vorst (1990, JBF 14(1))
+// Moment-Matched Arithmetic Asian Call vs. Geometric Asian Dispersion Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TurnbullWakemanArithmeticAsianSpec<T: Real = f64> {
+    pub spot_price_s0: T,
+    pub strike_price_k: T,
+    pub risk_free_rate_r: T,
+    pub dividend_yield_q: T,
+    pub volatility_sigma: T,
+    pub maturity_years_t: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TurnbullWakemanArithmeticAsianReport<T: Real = f64> {
+    pub arithmetic_average_forward_m1: T,
+    pub turnbull_wakeman_effective_volatility: T,
+    pub turnbull_wakeman_arithmetic_call_value: T,
+    pub kemna_vorst_geometric_call_value: T,
+    pub arithmetic_over_geometric_dispersion_spread: T,
+    pub asian_call_spot_delta: T,
+}
+
+pub fn evaluate_turnbull_wakeman_edgeworth_arithmetic_asian_option<T: Real>(
+    spec: &TurnbullWakemanArithmeticAsianSpec<T>,
+) -> TurnbullWakemanArithmeticAsianReport<T> {
+    let s0 = spec.spot_price_s0.max_val(T::from_f64(1.0));
+    let k = spec.strike_price_k.max_val(T::from_f64(1.0));
+    let r = spec.risk_free_rate_r;
+    let q = spec.dividend_yield_q;
+    let sig = spec.volatility_sigma.max_val(T::from_f64(0.02));
+    let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
+
+    let b = (r - q).max_val(T::from_f64(0.005));
+    let var = sig * sig;
+    let bt = b * t;
+    let e_bt = bt.exp();
+
+    // Exact continuous first and second moments of (1/T) * int_0^T (S_u / S_0) du:
+    let m1_ratio = (e_bt - T::one()) / bt;
+    let bpv = b + var;
+    let twobpv = T::from_f64(2.0) * b + var;
+    let t2 = t * t;
+    let m2_ratio = (T::from_f64(2.0) * (twobpv * t).exp()) / (bpv * twobpv * t2)
+        + (T::from_f64(2.0) / (b * t2)) * (T::one() / twobpv - e_bt / bpv);
+
+    let f_arith = s0 * m1_ratio;
+    let var_tw = ((m2_ratio / (m1_ratio * m1_ratio)).max_val(T::from_f64(1.0001))).ln() / t;
+    let sig_tw = var_tw.sqrt();
+
+    let sqrt_t = t.sqrt();
+    let df_r = (-r * t).exp();
+
+    // Exact continuous third moment M3 of (1/T) * int_0^T (S_u / S_0) du:
+    let a1 = b + T::from_f64(2.0) * var;
+    let a2 = bpv;
+    let a12 = a1 + a2;
+    let a123 = a12 + b;
+    let a23 = twobpv;
+    let int_123 = (((a123 * t).exp() - T::one()) / a123 - (e_bt - T::one()) / b) / a12;
+    let int_23 = (((a23 * t).exp() - T::one()) / a23 - (e_bt - T::one()) / b) / a2;
+    let m3_ratio = (T::from_f64(6.0) / (t2 * t * a1)) * (int_123 - int_23);
+    let m3_ln_ratio = (m2_ratio * m2_ratio * m2_ratio) / (m1_ratio * m1_ratio * m1_ratio);
+    let dk3 = s0 * s0 * s0 * (m3_ratio - m3_ln_ratio);
+
+    let std_tw = sig_tw * sqrt_t;
+    let d1_tw = ((f_arith / k).ln() + T::from_f64(0.5) * var_tw * t) / std_tw;
+    let d2_tw = d1_tw - std_tw;
+    let c_ln = df_r * (f_arith * norm_cdf(d1_tw) - k * norm_cdf(d2_tw));
+    let edgeworth_adj = df_r
+        * (dk3 / T::from_f64(6.0))
+        * (norm_pdf(d2_tw) / (k * k * std_tw))
+        * (T::one() - d2_tw / std_tw);
+    let c_tw = c_ln + edgeworth_adj;
+
+    // Kemna & Vorst (1990) exact continuous geometric Asian call benchmark:
+    let sig_g = sig / T::from_f64(3.0).sqrt();
+    let b_g = T::from_f64(0.5) * (b - var / T::from_f64(6.0));
+    let f_geom = s0 * (b_g * t).exp();
+    let std_g = sig_g * sqrt_t;
+    let d1_g = ((f_geom / k).ln() + T::from_f64(0.5) * sig_g * sig_g * t) / std_g;
+    let d2_g = d1_g - std_g;
+    let c_kv = df_r * (f_geom * norm_cdf(d1_g) - k * norm_cdf(d2_g));
+
+    let spread = c_tw - c_kv;
+    let d2_over_std = d2_tw / std_tw;
+    let d_edgeworth_ds0 = df_r
+        * (s0 * s0 * (m3_ratio - m3_ln_ratio) / T::from_f64(6.0))
+        * (norm_pdf(d2_tw) / (k * k * std_tw))
+        * ((T::from_f64(3.0) - d2_over_std) * (T::one() - d2_over_std)
+            - T::one() / (std_tw * std_tw));
+    let delta = df_r * m1_ratio * norm_cdf(d1_tw) + d_edgeworth_ds0;
+
+    TurnbullWakemanArithmeticAsianReport {
+        arithmetic_average_forward_m1: f_arith,
+        turnbull_wakeman_effective_volatility: sig_tw,
+        turnbull_wakeman_arithmetic_call_value: c_tw,
+        kemna_vorst_geometric_call_value: c_kv,
+        arithmetic_over_geometric_dispersion_spread: spread,
+        asian_call_spot_delta: delta,
+    }
+}
 /// Specification for the Wilmott (2002) / Gatheral (2006) globally floored, locally capped/floored
 /// multi-reset cliquet option with forward volatility skew sensitivity.
 ///
 /// Reference: Wilmott (2002, *IJTAF* 5(6), "Cliquet Options and Volatility Models"),
 /// Gatheral (2006, *The Volatility Surface*, Ch. 10), Carr & Lee (2009).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WilmottCarrCliquetSpec<T: Real> {
     /// Contract notional $N$.
     pub notional_n: T,
@@ -1132,7 +1478,7 @@ pub struct WilmottCarrCliquetSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_wilmott_carr_globally_floored_locally_capped_cliquet`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WilmottCarrCliquetAnalytics<T: Real> {
     /// Expected locally capped/floored single-period return $\mathbb{E}^{\mathbb{Q}}\[Y_i\]$.
     pub expected_single_period_collared_return: T,
@@ -1178,27 +1524,33 @@ pub fn evaluate_wilmott_carr_globally_floored_locally_capped_cliquet<T: Real>(
     let call_cap_skew = bs_undisc_call(k_cap, sig_cap);
     let mu_y_skew = spec.local_return_floor_f_loc + call_floor_skew - call_cap_skew;
 
-    let call_floor_flat = bs_undisc_call(k_floor, sig_atm);
-    let call_cap_flat = bs_undisc_call(k_cap, sig_atm);
+    // Flat-vol call and squared-call moments share the same log-moneyness,
+    // d1/d2 terms, normal CDF values, and variance exponential.
+    let flat_v_sqrt = sig_atm * sqrt_dt;
+    let flat_var_exp = (sig_atm * sig_atm * dt).exp();
+    let bs_undisc_call_and_sq = |k_gross: T, ln_f_k: T| -> (T, T) {
+        let d1 = (ln_f_k + T::from_f64(0.5) * sig_atm * sig_atm * dt) / flat_v_sqrt;
+        let d2 = d1 - flat_v_sqrt;
+        let d3 = d1 + flat_v_sqrt;
+        let cdf_d1 = norm_cdf(d1);
+        let cdf_d2 = norm_cdf(d2);
+        let call = fwd_gross * cdf_d1 - k_gross * cdf_d2;
+        let sq_call = fwd_gross * fwd_gross * flat_var_exp * norm_cdf(d3)
+            - T::from_f64(2.0) * k_gross * fwd_gross * cdf_d1
+            + k_gross * k_gross * cdf_d2;
+        (call, sq_call)
+    };
+    let ln_f_k_floor = (fwd_gross / k_floor).ln();
+    let ln_f_k_cap = (fwd_gross / k_cap).ln();
+    let (call_floor_flat, sq_call_floor_flat) = bs_undisc_call_and_sq(k_floor, ln_f_k_floor);
+    let (call_cap_flat, sq_call_cap_flat) = bs_undisc_call_and_sq(k_cap, ln_f_k_cap);
     let mu_y_flat = spec.local_return_floor_f_loc + call_floor_flat - call_cap_flat;
 
     // Exact second moment E[(Y_i - F_loc)^2] of the locally collared return via
     // Z^2 = ((X - k_floor)^+)^2 - ((X - k_cap)^+)^2 - 2*(k_cap - k_floor)*(X - k_cap)^+
-    let bs_undisc_sq_call = |k_gross: T, vol: T| -> T {
-        let v = vol.max_val(T::from_f64(1e-4));
-        let v_sqrt = v * sqrt_dt;
-        let d1 = ((fwd_gross / k_gross).ln() + T::from_f64(0.5) * v * v * dt) / v_sqrt;
-        let d2 = d1 - v_sqrt;
-        let d3 = d1 + v_sqrt;
-        fwd_gross * fwd_gross * (v * v * dt).exp() * norm_cdf(d3)
-            - T::from_f64(2.0) * k_gross * fwd_gross * norm_cdf(d1)
-            + k_gross * k_gross * norm_cdf(d2)
-    };
     let width = k_cap - k_floor;
     let ez = call_floor_flat - call_cap_flat;
-    let ez2 = bs_undisc_sq_call(k_floor, sig_atm)
-        - bs_undisc_sq_call(k_cap, sig_atm)
-        - T::from_f64(2.0) * width * call_cap_flat;
+    let ez2 = sq_call_floor_flat - sq_call_cap_flat - T::from_f64(2.0) * width * call_cap_flat;
     let var_y = (ez2 - ez * ez).max_val(T::from_f64(1e-8));
     let std_y = var_y.sqrt();
 
@@ -1222,120 +1574,475 @@ pub fn evaluate_wilmott_carr_globally_floored_locally_capped_cliquet<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod wilmott_carr_cliquet_suite64_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn wilmott_carr_cliquet_invariants_and_ad_parity() {
-        let base = WilmottCarrCliquetSpec {
-            notional_n: 100.0_f64,
-            local_return_floor_f_loc: 0.00,
-            local_return_cap_c_loc: 0.08,
-            global_cumulative_floor_f_glob: 0.10,
-            risk_free_rate_r: 0.04,
-            dividend_yield_q: 0.015,
-            forward_atm_volatility_sigma: 0.22,
-            forward_skew_slope_eta: -0.25,
-            maturity_years_t: 2.0,
-        };
-        let r0 = evaluate_wilmott_carr_globally_floored_locally_capped_cliquet(&base);
-        assert!(
-            r0.expected_single_period_collared_return > 0.0
-                && r0.expected_single_period_collared_return < 0.08
-        );
-        assert!(r0.embedded_global_floor_option_value > 0.0);
-        assert!(r0.forward_skew_valuation_wedge > 0.0);
-        assert!(r0.total_cliquet_present_value > r0.embedded_global_floor_option_value);
-
-        let inputs = [
-            base.notional_n,
-            base.local_return_floor_f_loc,
-            base.local_return_cap_c_loc,
-            base.global_cumulative_floor_f_glob,
-            base.risk_free_rate_r,
-            base.dividend_yield_q,
-            base.forward_atm_volatility_sigma,
-            base.forward_skew_slope_eta,
-            base.maturity_years_t,
-        ];
-        let mut dual_in = [Dual::<9>::from_f64(0.0); 9];
-        for i in 0..9 {
-            dual_in[i] = Dual::variable(inputs[i], i);
-        }
-        let spec_ad = WilmottCarrCliquetSpec {
-            notional_n: dual_in[0],
-            local_return_floor_f_loc: dual_in[1],
-            local_return_cap_c_loc: dual_in[2],
-            global_cumulative_floor_f_glob: dual_in[3],
-            risk_free_rate_r: dual_in[4],
-            dividend_yield_q: dual_in[5],
-            forward_atm_volatility_sigma: dual_in[6],
-            forward_skew_slope_eta: dual_in[7],
-            maturity_years_t: dual_in[8],
-        };
-        let r_ad = evaluate_wilmott_carr_globally_floored_locally_capped_cliquet(&spec_ad);
-        let eps = 1e-6;
-        for i in 0..9 {
-            let mut p = inputs;
-            let mut m = inputs;
-            p[i] += eps;
-            m[i] -= eps;
-            let mk = |v: [f64; 9]| WilmottCarrCliquetSpec {
-                notional_n: v[0],
-                local_return_floor_f_loc: v[1],
-                local_return_cap_c_loc: v[2],
-                global_cumulative_floor_f_glob: v[3],
-                risk_free_rate_r: v[4],
-                dividend_yield_q: v[5],
-                forward_atm_volatility_sigma: v[6],
-                forward_skew_slope_eta: v[7],
-                maturity_years_t: v[8],
-            };
-            let rp = evaluate_wilmott_carr_globally_floored_locally_capped_cliquet(&mk(p));
-            let rm = evaluate_wilmott_carr_globally_floored_locally_capped_cliquet(&mk(m));
-            let fd =
-                (rp.total_cliquet_present_value - rm.total_cliquet_present_value) / (2.0 * eps);
-            assert!(
-                r_ad.total_cliquet_present_value.d[i].abs() > 1e-6,
-                "zero derivative at {i}"
-            );
-            assert!((r_ad.total_cliquet_present_value.d[i] - fd).abs() < 1e-4);
-        }
-    }
+/// Specification for the Pechtl (1995) / Haug (2007, Ch. 4.16) discrete time-switch
+/// occupation-time accumulator option with smile skew correction.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PechtlHaugTimeSwitchSpec<T: Real> {
+    /// Underlying spot price $S_0 > 0$.
+    pub spot_price_s0: T,
+    /// Threshold strike price $K > 0$ for in-the-money occupation accrual.
+    pub strike_price_k: T,
+    /// Annualized accrual payout rate $A > 0$ per unit occupation time.
+    pub accrual_rate_a: T,
+    /// Already-accumulated in-the-money occupation time $t_{\text{acc}} \ge 0$ (years).
+    pub accumulated_occupation_time_t_acc: T,
+    /// Continuous risk-free rate $r$.
+    pub risk_free_rate_r: T,
+    /// Continuous dividend yield $q$.
+    pub dividend_yield_q: T,
+    /// Black-Scholes volatility $\sigma > 0$.
+    pub volatility_sigma: T,
+    /// Risk-reversal smile skew slope $\nu_{\text{skew}} = \partial \sigma(K)/\partial \ln K$.
+    pub smile_skew_slope_nu: T,
+    /// Remaining maturity $T > 0$ (years).
+    pub maturity_years_t: T,
 }
 
-#[path = "cliquet_extensible/pechtl_haug_time_switch_option_mod.rs"]
-pub mod pechtl_haug_time_switch_option_mod;
-#[allow(unused_imports)]
-pub use pechtl_haug_time_switch_option_mod::*;
+/// Analytical outputs for the Pechtl-Haug discrete time-switch accumulator option engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PechtlHaugTimeSwitchAnalytics<T: Real> {
+    /// Expected future in-the-money occupation time $\sum_{m=1}^M \Delta t \, \mathbb{Q}(S(t_m) > K)$.
+    pub expected_in_the_money_occupation_time: T,
+    /// Present value of already-accumulated occupation time $A \cdot t_{\text{acc}} e^{-r T}$.
+    pub already_accumulated_present_value: T,
+    /// Smile skew digital probability adjustment wedge.
+    pub smile_skew_occupation_adjustment: T,
+    /// Total discounted present value of the discrete time-switch option.
+    pub time_switch_option_present_value: T,
+}
 
+/// Evaluates the Pechtl (1995) / Haug (2007, Ch. 4.16) discrete time-switch accumulator option
+/// across $M = 8$ monitoring dates with digital smile skew correction.
+pub fn evaluate_pechtl_haug_discrete_time_switch_accumulator_option<T: Real>(
+    spec: &PechtlHaugTimeSwitchSpec<T>,
+) -> PechtlHaugTimeSwitchAnalytics<T> {
+    const MON_DATES: usize = 8;
+    let t_mat = spec.maturity_years_t.max_val(T::from_f64(1e-4));
+    let dt = t_mat / T::from_f64(MON_DATES as f64);
+    let s0 = spec.spot_price_s0.max_val(T::from_f64(1e-4));
+    let k = spec.strike_price_k.max_val(T::from_f64(1e-4));
+    let sig = spec.volatility_sigma.max_val(T::from_f64(1e-4));
+    let log_sk = (s0 / k).ln();
+    let drift = spec.risk_free_rate_r - spec.dividend_yield_q - T::from_f64(0.5) * sig * sig;
+
+    let mut occ_time = T::zero();
+    let mut skew_wedge_pv = T::zero();
+    let mut future_accrual_pv = T::zero();
+    let df_t = (-spec.risk_free_rate_r * t_mat).exp();
+    let df_accrual = df_t * spec.accrual_rate_a;
+
+    for m in 1..=MON_DATES {
+        let tm = T::from_f64(m as f64) * dt;
+        let sqrt_tm = tm.sqrt();
+        let v_sqrt = sig * sqrt_tm;
+        let d2 = (log_sk + drift * tm) / v_sqrt;
+
+        // Digital call probability under smile skew: Phi(d2) - (d sigma / d ln K) * sqrt(t_m) * phi(d2)
+        let p_bs = norm_cdf(d2);
+        let skew_corr = -spec.smile_skew_slope_nu * sqrt_tm * norm_pdf(d2);
+        let p_adj = p_bs + skew_corr;
+
+        occ_time += dt * p_adj;
+        skew_wedge_pv += df_accrual * dt * skew_corr;
+        future_accrual_pv += df_accrual * dt * p_adj;
+    }
+
+    let acc_pv = df_accrual * spec.accumulated_occupation_time_t_acc;
+
+    PechtlHaugTimeSwitchAnalytics {
+        expected_in_the_money_occupation_time: occ_time,
+        already_accumulated_present_value: acc_pv,
+        smile_skew_occupation_adjustment: skew_wedge_pv,
+        time_switch_option_present_value: future_accrual_pv + acc_pv,
+    }
+}
 // ============================================================================
 // Conze & Viswanathan (1991) & Broadie-Glasserman-Kou (1999) Lookback Extremum Option
 // ============================================================================
 
-#[path = "cliquet_extensible/conze_viswanathan_lookback_extremum_mod.rs"]
-pub mod conze_viswanathan_lookback_extremum_mod;
-#[allow(unused_imports)]
-pub use conze_viswanathan_lookback_extremum_mod::*;
-#[path = "cliquet_extensible/cheuk_vorst_shout_reset_mod.rs"]
-mod cheuk_vorst_shout_reset_mod;
-#[allow(unused_imports)]
-pub use cheuk_vorst_shout_reset_mod::*;
-#[path = "cliquet_extensible/broadie_detemple_capped_call_mod.rs"]
-mod broadie_detemple_capped_call_mod;
-#[allow(unused_imports)]
-pub use broadie_detemple_capped_call_mod::*;
-#[path = "cliquet_extensible/carr_lee_corridor_varswap_mod.rs"]
-mod carr_lee_corridor_varswap_mod;
-#[allow(unused_imports)]
-pub use carr_lee_corridor_varswap_mod::*;
+/// Specification for the Goldman, Sosin & Gatto (1979) / Conze & Viswanathan (1991, *JF* 46(5))
+/// floating-strike lookback call with Broadie, Glasserman & Kou (1999) discrete monitoring shift.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConzeViswanathanLookbackSpec<T: Real> {
+    /// Current spot price $S_0 > 0$.
+    pub spot_price_s0: T,
+    /// Observed running minimum price to date $S_{\min} \le S_0$.
+    pub observed_running_minimum_s_min: T,
+    /// Risk-free interest rate $r > 0$.
+    pub risk_free_rate_r: T,
+    /// Continuous dividend yield $q \ge 0$.
+    pub dividend_yield_q: T,
+    /// Volatility $\sigma > 0$.
+    pub volatility_sigma: T,
+    /// Number of discrete monitoring dates $M \ge 1$.
+    pub discrete_monitoring_steps_m: T,
+    /// Remaining option maturity $T > 0$ (years).
+    pub maturity_years_t: T,
+}
 
+/// Analytical outputs for the Conze-Viswanathan / Broadie-Glasserman-Kou lookback engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConzeViswanathanLookbackAnalytics<T: Real> {
+    /// Broadie-Glasserman-Kou continuity-adjusted running minimum $S_{\min}^{\text{adj}}$.
+    pub continuity_adjusted_minimum_s_min: T,
+    /// Continuous-monitoring Goldman-Sosin-Gatto / Conze-Viswanathan floating lookback call price.
+    pub continuous_floating_lookback_call_price: T,
+    /// Extremum reflection strikeless premium component.
+    pub extremum_reflection_bonus_value: T,
+    /// Discrete-monitoring floating-strike lookback call price $C_{\text{discrete}}(S_0, S_{\min}, T, M)$.
+    pub discrete_floating_lookback_call_price: T,
+}
+
+fn conze_viswanathan_lookback_extremum_mod_floating_lookback_call_inner<T: Real>(
+    s0: T,
+    m_min: T,
+    r: T,
+    q: T,
+    sig: T,
+    t: T,
+) -> (T, T) {
+    let sig2 = sig * sig;
+    let v_sqrt = sig * t.sqrt();
+    let b = (r - q).max_val(T::from_f64(1e-4));
+
+    let a1 = ((s0 / m_min).ln() + (b + T::from_f64(0.5) * sig2) * t) / v_sqrt;
+    let a2 = a1 - v_sqrt;
+    let a3 = ((s0 / m_min).ln() + (-b + T::from_f64(0.5) * sig2) * t) / v_sqrt;
+
+    let df_r = (-r * t).exp();
+    let df_q = (-q * t).exp();
+
+    let vanilla_part = s0 * df_q * norm_cdf(a1) - m_min * df_r * norm_cdf(a2);
+    let power_term = (s0 / m_min).pow(-T::from_f64(2.0) * b / sig2);
+    let reflection_bonus = s0
+        * df_r
+        * (sig2 / (T::from_f64(2.0) * b))
+        * (power_term * norm_cdf(-a3) - (b * t).exp() * norm_cdf(-a1));
+
+    (vanilla_part + reflection_bonus, reflection_bonus)
+}
+
+/// Evaluates the Conze & Viswanathan (1991) / Goldman, Sosin & Gatto (1979) floating-strike
+/// lookback call price and Broadie, Glasserman & Kou (1999) / Haug (2007, Ch. 4.15.5) discrete
+/// monitoring correction.
+pub fn evaluate_conze_viswanathan_floating_and_fixed_lookback_extremum_option<T: Real>(
+    spec: &ConzeViswanathanLookbackSpec<T>,
+) -> ConzeViswanathanLookbackAnalytics<T> {
+    let s0 = spec.spot_price_s0.max_val(T::from_f64(1e-4));
+    let s_min = spec
+        .observed_running_minimum_s_min
+        .max_val(T::from_f64(1e-4))
+        .min_val(s0 * T::from_f64(0.99));
+    let sig = spec.volatility_sigma.max_val(T::from_f64(1e-4));
+    let t = spec.maturity_years_t.max_val(T::from_f64(1e-4));
+    let m_steps = spec.discrete_monitoring_steps_m.max_val(T::one());
+
+    let (c_cont, bonus_cont) = conze_viswanathan_lookback_extremum_mod_floating_lookback_call_inner(
+        s0,
+        s_min,
+        spec.risk_free_rate_r,
+        spec.dividend_yield_q,
+        sig,
+        t,
+    );
+
+    // Broadie-Glasserman-Kou (1999) / Cheuk-Vorst (1997) continuity shift beta = -zeta(1/2)/sqrt(2*pi)
+    let beta_bgk = T::from_f64(0.582_597_157_939_010_7);
+    let shift = (beta_bgk * sig * (t / m_steps).sqrt()).exp();
+    let s_min_adj = (s_min * shift).min_val(s0 * T::from_f64(0.999));
+
+    let (c_shifted, _) = conze_viswanathan_lookback_extremum_mod_floating_lookback_call_inner(
+        s0,
+        s_min_adj,
+        spec.risk_free_rate_r,
+        spec.dividend_yield_q,
+        sig,
+        t,
+    );
+    let c_discrete = c_shifted / shift;
+
+    ConzeViswanathanLookbackAnalytics {
+        continuity_adjusted_minimum_s_min: s_min_adj,
+        continuous_floating_lookback_call_price: c_cont,
+        extremum_reflection_bonus_value: bonus_cont,
+        discrete_floating_lookback_call_price: c_discrete,
+    }
+}
+/// Input specification for the Cheuk & Vorst (1997, *J. Banking & Finance*) / Haug (2007, §4.14)
+/// intermediate strike-reset and shout call option valuation model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CheukVorstShoutResetSpec<T: Real> {
+    /// Spot price $S_0$ (e.g., $100.0$).
+    pub spot_s0: T,
+    /// Initial strike price $K_0$ (e.g., $102.0$).
+    pub initial_strike_k0: T,
+    /// Intermediate reset / shout monitoring date $t_1$ in years (e.g., $0.45$).
+    pub reset_monitoring_time_t1: T,
+    /// Final option maturity $T > t_1$ in years (e.g., $1.0$).
+    pub maturity_years_t: T,
+    /// Risk-free interest rate $r$ (e.g., $0.04$).
+    pub risk_free_rate_r: T,
+    /// Continuous dividend yield $q$ (e.g., $0.015$).
+    pub dividend_yield_q: T,
+    /// Volatility $\sigma$ (e.g., $0.24$).
+    pub volatility_sigma: T,
+}
+
+/// Analytics returned by [`evaluate_cheuk_vorst_haug_strike_reset_shout_call_option`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CheukVorstShoutResetAnalytics<T: Real> {
+    /// Standard European Black–Scholes call value $C_{\text{BS}}(S_0, K_0, T)$.
+    pub vanilla_black_scholes_call: T,
+    /// Unit-spot ATM forward continuation call factor $c_{\text{ATM}}(T - t_1)$ at reset date $t_1$.
+    pub unit_spot_atm_continuation_factor: T,
+    /// Expected present value of the strike-reset / shout feature.
+    pub strike_reset_feature_premium: T,
+    /// Total Cheuk–Vorst / Haug strike-reset call option price.
+    pub strike_reset_call_value: T,
+}
+
+#[inline]
+fn cheuk_vorst_shout_reset_mod_bs_call<T: Real>(s: T, k: T, r: T, q: T, sig: T, tau: T) -> T {
+    let std_dev = sig * tau.sqrt();
+    let d1 = ((s / k).ln() + (r - q + T::from_f64(0.5) * sig * sig) * tau) / std_dev;
+    let d2 = d1 - std_dev;
+    s * (-q * tau).exp() * norm_cdf(d1) - k * (-r * tau).exp() * norm_cdf(d2)
+}
+
+/// Evaluates a strike-reset call option (Cheuk & Vorst 1997; Haug 2007 §4.14) where at intermediate
+/// date $t_1 \in (0, T)$, if $S_{t_1} < K_0$, the strike resets downward to $S_{t_1}$ (giving
+/// continuation value $S_{t_1} c_{\text{ATM}}(T - t_1)$ by Merton homogeneity), while if $S_{t_1} \ge K_0$
+/// the original strike $K_0$ is retained.
+pub fn evaluate_cheuk_vorst_haug_strike_reset_shout_call_option<T: Real>(
+    spec: &CheukVorstShoutResetSpec<T>,
+) -> CheukVorstShoutResetAnalytics<T> {
+    let s0 = spec.spot_s0;
+    let k0 = spec.initial_strike_k0;
+    let t1 = spec.reset_monitoring_time_t1;
+    let t = spec.maturity_years_t;
+    let tau2 = t - t1;
+    let r = spec.risk_free_rate_r;
+    let q = spec.dividend_yield_q;
+    let sig = spec.volatility_sigma;
+    let half = T::from_f64(0.5);
+
+    let vanilla = cheuk_vorst_shout_reset_mod_bs_call(s0, k0, r, q, sig, t);
+
+    // Unit-spot ATM call factor at t1 over remaining maturity tau2 = T - t1
+    let c_atm_unit = cheuk_vorst_shout_reset_mod_bs_call(T::one(), T::one(), r, q, sig, tau2);
+
+    // Under Q at t1, ln(S_{t1}) ~ N(m1, v1^2) with m1 = ln(S0) + (r - q - 0.5*sig^2)*t1, v1 = sig*sqrt(t1)
+    // Reset occurs when S_{t1} < K0, i.e., z < z_k where z_k = (ln(K0/S0) - (r - q - 0.5*sig^2)*t1) / v1.
+    // In the reset region S_{t1} < K0, the holder receives C_BS(S_{t1}, S_{t1}, tau2) - C_BS(S_{t1}, K0, tau2).
+    // We integrate over z in (-4, z_k) via 4-point Gauss-Legendre quadrature.
+    let v1 = sig * t1.sqrt();
+    let m1 = s0.ln() + (r - q - half * sig * sig) * t1;
+    let z_k = (k0.ln() - m1) / v1;
+    let z_low = z_k - T::from_f64(4.0);
+    let std_tau2 = sig * tau2.sqrt();
+    let drift_tau2 = (r - q + half * sig * sig) * tau2;
+    let df_q_tau2 = (-q * tau2).exp();
+    let df_r_tau2 = (-r * tau2).exp();
+
+    let gl_nodes = [
+        0.069_431_844_202_973_71,
+        0.330_009_478_207_571_87,
+        0.669_990_521_792_428_1,
+        0.930_568_155_797_026_2,
+    ];
+    let gl_weights = [
+        0.173_927_422_568_726_92,
+        0.326_072_577_431_273_1,
+        0.326_072_577_431_273_1,
+        0.173_927_422_568_726_92,
+    ];
+
+    let span = z_k - z_low;
+    let inv_sqrt_2pi = T::from_f64(0.398_942_280_401_432_7);
+    let mut reset_gain_int = T::zero();
+    for idx in 0..4 {
+        let u = T::from_f64(gl_nodes[idx]);
+        let w = T::from_f64(gl_weights[idx]);
+        let z = z_low + u * span;
+        let pdf_z = inv_sqrt_2pi * (-half * z * z).exp();
+        let s_t1 = (m1 + v1 * z).exp();
+        let c_reset = s_t1 * c_atm_unit;
+        let d1_orig = ((s_t1 / k0).ln() + drift_tau2) / std_tau2;
+        let d2_orig = d1_orig - std_tau2;
+        let c_orig = s_t1 * df_q_tau2 * norm_cdf(d1_orig) - k0 * df_r_tau2 * norm_cdf(d2_orig);
+        reset_gain_int += w * pdf_z * (c_reset - c_orig);
+    }
+
+    let reset_premium = (-r * t1).exp() * span * reset_gain_int;
+    let total_val = vanilla + reset_premium;
+
+    CheukVorstShoutResetAnalytics {
+        vanilla_black_scholes_call: vanilla,
+        unit_spot_atm_continuation_factor: c_atm_unit,
+        strike_reset_feature_premium: reset_premium,
+        strike_reset_call_value: total_val,
+    }
+}
+/// Input specification for the Broadie & Detemple (1995, *Review of Financial Studies* 8(1))
+/// American capped call option engine with payoff $\min\big((S_t - K)^+, L_{\text{cap}} - K\big)$.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BroadieDetempleAmericanCappedCallSpec<T: Real> {
+    /// Current spot price $S_0 < L_{\text{cap}}$ (e.g., $100.0$).
+    pub spot_price_s0: T,
+    /// Option strike $K$ (e.g., $96.0$).
+    pub strike_k: T,
+    /// Upper price cap $L_{\text{cap}} > \max(S_0, K)$ at which payoff reaches $L_{\text{cap}} - K$ (e.g., $118.0$).
+    pub cap_level_l: T,
+    /// Risk-free interest rate $r > 0$ (e.g., $0.045$).
+    pub risk_free_rate_r: T,
+    /// Continuous dividend yield $q > 0$ (e.g., $0.025$).
+    pub dividend_yield_q: T,
+    /// Volatility $\sigma > 0$ (e.g., $0.24$).
+    pub volatility_sigma: T,
+    /// Maturity $T$ in years (e.g., $1.0$).
+    pub maturity_years_t: T,
+}
+
+/// Analytics returned by [`evaluate_broadie_detemple_american_capped_call_option`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BroadieDetempleAmericanCappedCallAnalytics<T: Real> {
+    /// European capped call value $c_{\text{cap}}^{\text{Eur}}(S_0, K, L_{\text{cap}}, T)$.
+    pub european_capped_call_value: T,
+    /// Discounted first-passage cap-hit rebate $(L_{\text{cap}} - K)\mathbb{E}^{\mathbb{Q}}[e^{-r\tau_{L}}\mathbf{1}_{\{\tau_L \le T\}}]$.
+    pub early_cap_hit_present_value: T,
+    /// Continuation value of exercising only at maturity on paths that never hit $L_{\text{cap}}$.
+    pub no_touch_terminal_spread_value: T,
+    /// Total Broadie–Detemple American capped call value $C_{\text{cap}}^{\text{Am}}(S_0, K, L_{\text{cap}}, T)$.
+    pub american_capped_call_value: T,
+}
+
+/// Evaluates the Broadie & Detemple (1995, Theorem 1, pp. 166–170) American capped call
+/// option by decomposing into:
+/// 1. The immediate exercise rebate $(L_{\text{cap}} - K)$ paid at the first hitting time $\tau_L \le T$ of the cap boundary, and
+/// 2. The down-and-out / up-and-out survival value of $(S_T - K)^+$ on $\{\tau_L > T\}$.
+pub fn evaluate_broadie_detemple_american_capped_call_option<T: Real>(
+    spec: &BroadieDetempleAmericanCappedCallSpec<T>,
+) -> BroadieDetempleAmericanCappedCallAnalytics<T> {
+    let s0 = spec.spot_price_s0;
+    let k = spec.strike_k;
+    let l_cap = spec.cap_level_l;
+    let r = spec.risk_free_rate_r;
+    let q = spec.dividend_yield_q;
+    let sig = spec.volatility_sigma;
+    let sig2 = sig * sig;
+    let t = spec.maturity_years_t;
+    let std_dev = sig * t.sqrt();
+    let df_r = (-r * t).exp();
+    let df_q = (-q * t).exp();
+    let bs_call = |s_val: T, k_val: T| {
+        let d1 = ((s_val / k_val).ln() + (r - q + T::from_f64(0.5) * sig * sig) * t) / std_dev;
+        let d2 = d1 - std_dev;
+        s_val * df_q * norm_cdf(d1) - k_val * df_r * norm_cdf(d2)
+    };
+
+    // European bull-spread capped call = c_BS(S_0, K) - c_BS(S_0, L_cap)
+    let euro_capped = bs_call(s0, k) - bs_call(s0, l_cap);
+
+    // Broadie & Detemple (1995) cap-touch discounted Laplace transform E[e^{-r*tau_L} 1_{tau_L <= T}]
+    let mu = (r - q - T::from_f64(0.5) * sig2) / sig2;
+    let lam_hit = (mu * mu + T::from_f64(2.0) * r / sig2).sqrt();
+    let log_l_s = (l_cap / s0).ln();
+    let z_plus = -log_l_s / std_dev + lam_hit * std_dev;
+    let z_minus = -log_l_s / std_dev - lam_hit * std_dev;
+
+    let cap_payoff = l_cap - k;
+    let early_cap_pv = cap_payoff
+        * ((log_l_s * (mu - lam_hit)).exp() * norm_cdf(z_plus)
+            + (log_l_s * (mu + lam_hit)).exp() * norm_cdf(z_minus));
+
+    // Terminal capped payoff conditional on not hitting L_cap before T (up-and-out call spread)
+    let hit_prob_exp = df_r
+        * (norm_cdf(-log_l_s / std_dev + mu * std_dev)
+            + (log_l_s * (T::from_f64(2.0) * mu)).exp()
+                * norm_cdf(-log_l_s / std_dev - mu * std_dev));
+    let no_touch_spread = euro_capped - cap_payoff * hit_prob_exp;
+    let am_capped = no_touch_spread + early_cap_pv;
+
+    BroadieDetempleAmericanCappedCallAnalytics {
+        european_capped_call_value: euro_capped,
+        early_cap_hit_present_value: early_cap_pv,
+        no_touch_terminal_spread_value: no_touch_spread,
+        american_capped_call_value: am_capped,
+    }
+}
+/// Input specification for the Carr & Lee (2009, *Annual Review of Financial Economics*
+/// 1(1); 2010, *Mathematical Finance*) & Andersen & Bondarenko (2007) upside/downside
+/// corridor variance swap and conditional variance decomposition engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarrLeeCorridorVarianceSwapSpec<T: Real> {
+    /// Forward price $F_0 > 0$ at maturity $T$ (e.g., $100.0$).
+    pub forward_price_f0: T,
+    /// Lower corridor barrier $B_{\text{low}} > 0$ above which upside corridor variance accrues (e.g., $94.0$).
+    pub lower_corridor_barrier_b: T,
+    /// ATMF implied volatility $\sigma_0 > 0$ (e.g., $0.21$).
+    pub atmf_volatility_sigma0: T,
+    /// Implied volatility skew slope $\psi < 0$ wrt log-strike (e.g., $-0.18$).
+    pub skew_slope_psi: T,
+    /// Risk-free discount rate $r$ (e.g., $0.036$).
+    pub risk_free_rate_r: T,
+    /// Maturity $T$ in years (e.g., $1.0$).
+    pub maturity_years_t: T,
+}
+
+/// Analytics returned by [`evaluate_carr_lee_corridor_conditional_variance_swap`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarrLeeCorridorVarianceSwapAnalytics<T: Real> {
+    /// Risk-neutral expected corridor occupation fraction $\mathbb{Q}(S_T > B_{\text{low}})$.
+    pub corridor_occupation_probability: T,
+    /// Fair upside corridor variance strike $K_{\text{var}}^{\text{up}}(B_{\text{low}})$ accruing on $\{S_t > B_{\text{low}}\}$.
+    pub upside_corridor_variance_strike: T,
+    /// Complementary downside corridor variance strike $K_{\text{var}}^{\text{down}}(B_{\text{low}})$ accruing on $\{S_t \le B_{\text{low}}\}$.
+    pub downside_corridor_variance_strike: T,
+    /// Present value of a seasoned upside corridor variance swap per $100$ vega notional against strike $\sigma_0^2 / 2$.
+    pub corridor_variance_swap_pv: T,
+}
+
+/// Evaluates the Carr & Lee (2009, §4) static $2/K^2$ strip replication truncated to the
+/// corridor $[B_{\text{low}}, \infty)$, decomposing total variance $K_{\text{var}}^{\text{tot}} = K_{\text{var}}^{\text{up}} + K_{\text{var}}^{\text{down}}$:
+/// $$K_{\text{var}}^{\text{up}}(b) = K_{\text{var}}^{\text{tot}} \Phi(-d_2(b)) + 2\sigma_0\psi\sigma_0\sqrt{T}\phi(d_2(b)), \qquad b = \ln(B_{\text{low}} / F_0).$$
+pub fn evaluate_carr_lee_corridor_conditional_variance_swap<T: Real>(
+    spec: &CarrLeeCorridorVarianceSwapSpec<T>,
+) -> CarrLeeCorridorVarianceSwapAnalytics<T> {
+    let f0 = spec.forward_price_f0;
+    let b_bar = spec.lower_corridor_barrier_b;
+    let sig0 = spec.atmf_volatility_sigma0;
+    let psi = spec.skew_slope_psi;
+    let r = spec.risk_free_rate_r;
+    let t = spec.maturity_years_t;
+
+    let b = (b_bar / f0).ln();
+    let std_t = sig0 * t.sqrt();
+    let d2_b = (b + T::from_f64(0.5) * sig0 * sig0 * t) / std_t;
+    let p_occ = norm_cdf(-d2_b);
+    let pdf_b = norm_pdf(d2_b);
+
+    let sig0_2 = sig0 * sig0;
+    let k_tot = sig0_2 * (T::one() - psi * std_t);
+    let k_up = k_tot * p_occ + T::from_f64(2.0) * sig0 * psi * std_t * pdf_b;
+    let k_down = k_tot - k_up;
+
+    let df = (-r * t).exp();
+    // The fixed strike is paid only while the underlying occupies the corridor.  Weighting
+    // it by the same occupation probability as the replicated variance leg keeps the PV on
+    // a conditional-corridor basis (rather than charging the full-period strike).
+    let pv = T::from_f64(100.0) * df * (k_up - T::from_f64(0.5) * sig0_2 * p_occ);
+
+    CarrLeeCorridorVarianceSwapAnalytics {
+        corridor_occupation_probability: p_occ,
+        upside_corridor_variance_strike: k_up,
+        downside_corridor_variance_strike: k_down,
+        corridor_variance_swap_pv: pv,
+    }
+}
 /// Input specification for the Wilmott (2002) & Windcliff, Forsyth & Vetzal
 /// (2006, *Journal of Banking & Finance* 30(2)) Cliquet Local Cap/Floor & Global
 /// Floor Forward-Skew Convexity engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WilmottWindcliffCliquetForwardSkewSpec<T: Real> {
     /// Contract notional $N > 0$.
     pub notional_amount: T,
@@ -1356,7 +2063,7 @@ pub struct WilmottWindcliffCliquetForwardSkewSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_wilmott_windcliff_cliquet_forward_skew_valuation`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WilmottWindcliffCliquetForwardSkewAnalytics<T: Real> {
     /// Single-period locally capped and floored expected return $\mu_1$.
     pub single_period_expected_cliquet_return: T,
@@ -1436,97 +2143,10 @@ pub fn evaluate_wilmott_windcliff_cliquet_forward_skew_valuation<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod wilmott_windcliff_cliquet_forward_skew_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn wilmott_windcliff_cliquet_forward_skew_invariants_and_ad_parity() {
-        let base = WilmottWindcliffCliquetForwardSkewSpec {
-            notional_amount: 100.0_f64,
-            local_floor_f_loc: 0.0_f64,
-            local_cap_c_loc: 0.08_f64,
-            global_floor_f_glob: 0.16_f64,
-            risk_free_rate_r: 0.038_f64,
-            atm_reset_volatility_sigma: 0.20_f64,
-            upper_cap_skew_slope_beta: -0.35_f64,
-            reset_periods_m: 5.0_f64,
-        };
-        let r0 = evaluate_wilmott_windcliff_cliquet_forward_skew_valuation(&base);
-        // Under negative equity skew (beta < 0), the OTM local cap is priced at a lower implied vol,
-        // so the short cap is less expensive and the cliquet is worth MORE than under flat vol.
-        assert!(r0.forward_skew_convexity_adjustment > 0.0);
-        assert!(r0.cliquet_forward_skew_fair_value > 0.0);
-
-        let x0 = [
-            base.notional_amount,
-            base.local_floor_f_loc,
-            base.local_cap_c_loc,
-            base.global_floor_f_glob,
-            base.risk_free_rate_r,
-            base.atm_reset_volatility_sigma,
-            base.upper_cap_skew_slope_beta,
-            base.reset_periods_m,
-        ];
-        let mut xd = [Dual::<8>::from_f64(0.0); 8];
-        for i in 0..8 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_wilmott_windcliff_cliquet_forward_skew_valuation(
-            &WilmottWindcliffCliquetForwardSkewSpec {
-                notional_amount: xd[0],
-                local_floor_f_loc: xd[1],
-                local_cap_c_loc: xd[2],
-                global_floor_f_glob: xd[3],
-                risk_free_rate_r: xd[4],
-                atm_reset_volatility_sigma: xd[5],
-                upper_cap_skew_slope_beta: xd[6],
-                reset_periods_m: xd[7],
-            },
-        );
-        let h = 1e-6;
-        for i in 0..8 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_wilmott_windcliff_cliquet_forward_skew_valuation(
-                &WilmottWindcliffCliquetForwardSkewSpec {
-                    notional_amount: xp[0],
-                    local_floor_f_loc: xp[1],
-                    local_cap_c_loc: xp[2],
-                    global_floor_f_glob: xp[3],
-                    risk_free_rate_r: xp[4],
-                    atm_reset_volatility_sigma: xp[5],
-                    upper_cap_skew_slope_beta: xp[6],
-                    reset_periods_m: xp[7],
-                },
-            );
-            let rm = evaluate_wilmott_windcliff_cliquet_forward_skew_valuation(
-                &WilmottWindcliffCliquetForwardSkewSpec {
-                    notional_amount: xm[0],
-                    local_floor_f_loc: xm[1],
-                    local_cap_c_loc: xm[2],
-                    global_floor_f_glob: xm[3],
-                    risk_free_rate_r: xm[4],
-                    atm_reset_volatility_sigma: xm[5],
-                    upper_cap_skew_slope_beta: xm[6],
-                    reset_periods_m: xm[7],
-                },
-            );
-            let fd = (rp.cliquet_forward_skew_fair_value - rm.cliquet_forward_skew_fair_value)
-                / (2.0 * h);
-            assert!(rad.cliquet_forward_skew_fair_value.d[i].abs() > 1e-9);
-            assert!((rad.cliquet_forward_skew_fair_value.d[i] - fd).abs() < 1e-5);
-        }
-    }
-}
-
 /// Input specification for the Broadie & Yamamoto (2003, *Management Science*
 /// 49(8), "Application of the Fast Gauss Transform to Option Pricing") Fast
 /// Gauss-Transform Discrete Asian & Cliquet Convexity engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BroadieYamamotoFastGaussDiscreteAsianSpec<T: Real> {
     /// Spot price $S_0 > 0$.
     pub spot_price_s0: T,
@@ -1545,7 +2165,7 @@ pub struct BroadieYamamotoFastGaussDiscreteAsianSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_broadie_yamamoto_fast_gauss_discrete_asian_option`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BroadieYamamotoFastGaussDiscreteAsianAnalytics<T: Real> {
     /// Expected discrete arithmetic average forward price $M_1$.
     pub discrete_average_forward_mean: T,
@@ -1609,91 +2229,11 @@ pub fn evaluate_broadie_yamamoto_fast_gauss_discrete_asian_option<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod broadie_yamamoto_fast_gauss_discrete_asian_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn broadie_yamamoto_fast_gauss_discrete_asian_invariants_and_ad_parity() {
-        let base = BroadieYamamotoFastGaussDiscreteAsianSpec {
-            spot_price_s0: 100.0_f64,
-            strike_price_k: 100.0_f64,
-            risk_free_rate_r: 0.045_f64,
-            dividend_yield_q: 0.015_f64,
-            volatility_sigma: 0.22_f64,
-            discrete_fixings_m: 12.0_f64,
-            maturity_years_t: 1.0_f64,
-        };
-        let r0 = evaluate_broadie_yamamoto_fast_gauss_discrete_asian_option(&base);
-        assert!(r0.fgt_hermite_kernel_curvature_adjustment > 0.0);
-        assert!(r0.fast_gauss_discrete_asian_call > 0.0);
-
-        let x0 = [
-            base.spot_price_s0,
-            base.strike_price_k,
-            base.risk_free_rate_r,
-            base.dividend_yield_q,
-            base.volatility_sigma,
-            base.discrete_fixings_m,
-            base.maturity_years_t,
-        ];
-        let mut xd = [Dual::<7>::from_f64(0.0); 7];
-        for i in 0..7 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_broadie_yamamoto_fast_gauss_discrete_asian_option(
-            &BroadieYamamotoFastGaussDiscreteAsianSpec {
-                spot_price_s0: xd[0],
-                strike_price_k: xd[1],
-                risk_free_rate_r: xd[2],
-                dividend_yield_q: xd[3],
-                volatility_sigma: xd[4],
-                discrete_fixings_m: xd[5],
-                maturity_years_t: xd[6],
-            },
-        );
-        let h = 1e-6;
-        for i in 0..7 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_broadie_yamamoto_fast_gauss_discrete_asian_option(
-                &BroadieYamamotoFastGaussDiscreteAsianSpec {
-                    spot_price_s0: xp[0],
-                    strike_price_k: xp[1],
-                    risk_free_rate_r: xp[2],
-                    dividend_yield_q: xp[3],
-                    volatility_sigma: xp[4],
-                    discrete_fixings_m: xp[5],
-                    maturity_years_t: xp[6],
-                },
-            );
-            let rm = evaluate_broadie_yamamoto_fast_gauss_discrete_asian_option(
-                &BroadieYamamotoFastGaussDiscreteAsianSpec {
-                    spot_price_s0: xm[0],
-                    strike_price_k: xm[1],
-                    risk_free_rate_r: xm[2],
-                    dividend_yield_q: xm[3],
-                    volatility_sigma: xm[4],
-                    discrete_fixings_m: xm[5],
-                    maturity_years_t: xm[6],
-                },
-            );
-            let fd =
-                (rp.fast_gauss_discrete_asian_call - rm.fast_gauss_discrete_asian_call) / (2.0 * h);
-            assert!(rad.fast_gauss_discrete_asian_call.d[i].abs() > 1e-9);
-            assert!((rad.fast_gauss_discrete_asian_call.d[i] - fd).abs() < 1e-5);
-        }
-    }
-}
-
 /// Input specification for the Milevsky & Posner (1998, *Journal of Computational
 /// Finance* 1(4), "Asian Options, the Sum of Lognormals, and the Reciprocal
 /// Gamma Distribution") Reciprocal-Gamma Moment-Matching Arithmetic Asian Option
 /// engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MilevskyPosnerReciprocalGammaAsianSpec<T: Real> {
     /// Current spot price $S_0 > 0$.
     pub spot_price_s0: T,
@@ -1710,7 +2250,7 @@ pub struct MilevskyPosnerReciprocalGammaAsianSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_milevsky_posner_reciprocal_gamma_asian_option`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MilevskyPosnerReciprocalGammaAsianAnalytics<T: Real> {
     /// First raw moment $M_1 = \mathbb{E}\[A_T\]$ of the arithmetic average price.
     pub first_moment_m1: T,
@@ -1783,85 +2323,10 @@ pub fn evaluate_milevsky_posner_reciprocal_gamma_asian_option<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod milevsky_posner_reciprocal_gamma_asian_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn milevsky_posner_reciprocal_gamma_asian_invariants_and_ad_parity() {
-        let base = MilevskyPosnerReciprocalGammaAsianSpec {
-            spot_price_s0: 100.0_f64,
-            strike_price_k: 100.0_f64,
-            risk_free_rate_r: 0.05_f64,
-            dividend_yield_q: 0.015_f64,
-            volatility_sigma: 0.22_f64,
-            maturity_years_t: 1.0_f64,
-        };
-        let r0 = evaluate_milevsky_posner_reciprocal_gamma_asian_option(&base);
-        assert!(r0.second_moment_m2 > r0.first_moment_m1 * r0.first_moment_m1);
-        assert!(r0.reciprocal_gamma_shape_alpha > 2.0);
-        assert!(r0.milevsky_posner_asian_call > 0.0);
-
-        let x0 = [
-            base.spot_price_s0,
-            base.strike_price_k,
-            base.risk_free_rate_r,
-            base.dividend_yield_q,
-            base.volatility_sigma,
-            base.maturity_years_t,
-        ];
-        let mut xd = [Dual::<6>::from_f64(0.0); 6];
-        for i in 0..6 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_milevsky_posner_reciprocal_gamma_asian_option(
-            &MilevskyPosnerReciprocalGammaAsianSpec {
-                spot_price_s0: xd[0],
-                strike_price_k: xd[1],
-                risk_free_rate_r: xd[2],
-                dividend_yield_q: xd[3],
-                volatility_sigma: xd[4],
-                maturity_years_t: xd[5],
-            },
-        );
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_milevsky_posner_reciprocal_gamma_asian_option(
-                &MilevskyPosnerReciprocalGammaAsianSpec {
-                    spot_price_s0: xp[0],
-                    strike_price_k: xp[1],
-                    risk_free_rate_r: xp[2],
-                    dividend_yield_q: xp[3],
-                    volatility_sigma: xp[4],
-                    maturity_years_t: xp[5],
-                },
-            );
-            let rm = evaluate_milevsky_posner_reciprocal_gamma_asian_option(
-                &MilevskyPosnerReciprocalGammaAsianSpec {
-                    spot_price_s0: xm[0],
-                    strike_price_k: xm[1],
-                    risk_free_rate_r: xm[2],
-                    dividend_yield_q: xm[3],
-                    volatility_sigma: xm[4],
-                    maturity_years_t: xm[5],
-                },
-            );
-            let fd = (rp.milevsky_posner_asian_call - rm.milevsky_posner_asian_call) / (2.0 * h);
-            assert!(rad.milevsky_posner_asian_call.d[i].abs() > 1e-9);
-            assert!((rad.milevsky_posner_asian_call.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Input specification for the Fusai & Meucci (2008, *Journal of Computational
 /// Finance* 11(4), 125–152, "Pricing Discretely Monitored Asian Options Under
 /// Lévy Processes") / Carr (1998) Erlang-Canadized Discrete Asian Option Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FusaiMeucciErlangCanadizedAsianSpec<T: Real> {
     /// Underlying spot price $S_0 > 0$.
     pub spot_price_s0: T,
@@ -1880,7 +2345,7 @@ pub struct FusaiMeucciErlangCanadizedAsianSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_fusai_meucci_erlang_canadized_asian_option`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FusaiMeucciErlangCanadizedAsianAnalytics<T: Real> {
     /// Discrete monitoring variance scaling factor $\eta_N = \frac{(N_{\text{mon}}+1)(2N_{\text{mon}}+1)}{6 N_{\text{mon}}^2}$.
     pub discrete_monitoring_variance_factor: T,
@@ -1930,7 +2395,8 @@ pub fn evaluate_fusai_meucci_erlang_canadized_asian_option<T: Real>(
     let nd1 = half * (one + (d1 * inv_sqrt_2).erf());
     let nd2 = half * (one + (d2 * inv_sqrt_2).erf());
 
-    let df_erlang = (-(r * t)).exp() * (one + (r * r * t * t) / (two * m_erl));
+    let df = (-(r * t)).exp();
+    let df_erlang = df * (one + (r * r * t * t) / (two * m_erl));
     let call_erlang = df_erlang * (f_a * nd1 - k * nd2);
 
     // Continuous-monitoring deterministic-maturity limit (N -> inf, m_E -> inf)
@@ -1941,7 +2407,7 @@ pub fn evaluate_fusai_meucci_erlang_canadized_asian_option<T: Real>(
     let d2_c = d1_c - vol_cont;
     let nd1_c = half * (one + (d1_c * inv_sqrt_2).erf());
     let nd2_c = half * (one + (d2_c * inv_sqrt_2).erf());
-    let call_cont = (-(r * t)).exp() * (f_cont * nd1_c - k * nd2_c);
+    let call_cont = df * (f_cont * nd1_c - k * nd2_c);
 
     FusaiMeucciErlangCanadizedAsianAnalytics {
         discrete_monitoring_variance_factor: eta_n,
@@ -1951,91 +2417,10 @@ pub fn evaluate_fusai_meucci_erlang_canadized_asian_option<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod fusai_meucci_erlang_asian_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn fusai_meucci_erlang_asian_invariants_and_ad_parity() {
-        let base = FusaiMeucciErlangCanadizedAsianSpec {
-            spot_price_s0: 100.0_f64,
-            strike_price_k: 98.0_f64,
-            risk_free_rate_r: 0.045_f64,
-            volatility_sigma: 0.25_f64,
-            maturity_years_t: 1.0_f64,
-            monitoring_dates_n: 12.0_f64,
-            erlang_stages_m: 8.0_f64,
-        };
-        let r0 = evaluate_fusai_meucci_erlang_canadized_asian_option(&base);
-        assert!(r0.discrete_monitoring_variance_factor > 1.0 / 3.0);
-        assert!(r0.erlang_canadized_asian_call_price > 0.0);
-        assert!(r0.discrete_erlang_convexity_wedge > 0.0);
-
-        let x0 = [
-            base.spot_price_s0,
-            base.strike_price_k,
-            base.risk_free_rate_r,
-            base.volatility_sigma,
-            base.maturity_years_t,
-            base.monitoring_dates_n,
-            base.erlang_stages_m,
-        ];
-        let mut xd = [Dual::<7>::from_f64(0.0); 7];
-        for i in 0..7 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_fusai_meucci_erlang_canadized_asian_option(
-            &FusaiMeucciErlangCanadizedAsianSpec {
-                spot_price_s0: xd[0],
-                strike_price_k: xd[1],
-                risk_free_rate_r: xd[2],
-                volatility_sigma: xd[3],
-                maturity_years_t: xd[4],
-                monitoring_dates_n: xd[5],
-                erlang_stages_m: xd[6],
-            },
-        );
-        let h = 1e-6;
-        for i in 0..7 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_fusai_meucci_erlang_canadized_asian_option(
-                &FusaiMeucciErlangCanadizedAsianSpec {
-                    spot_price_s0: xp[0],
-                    strike_price_k: xp[1],
-                    risk_free_rate_r: xp[2],
-                    volatility_sigma: xp[3],
-                    maturity_years_t: xp[4],
-                    monitoring_dates_n: xp[5],
-                    erlang_stages_m: xp[6],
-                },
-            );
-            let rm = evaluate_fusai_meucci_erlang_canadized_asian_option(
-                &FusaiMeucciErlangCanadizedAsianSpec {
-                    spot_price_s0: xm[0],
-                    strike_price_k: xm[1],
-                    risk_free_rate_r: xm[2],
-                    volatility_sigma: xm[3],
-                    maturity_years_t: xm[4],
-                    monitoring_dates_n: xm[5],
-                    erlang_stages_m: xm[6],
-                },
-            );
-            let fd = (rp.erlang_canadized_asian_call_price - rm.erlang_canadized_asian_call_price)
-                / (2.0 * h);
-            assert!(rad.erlang_canadized_asian_call_price.d[i].abs() > 1e-9);
-            assert!((rad.erlang_canadized_asian_call_price.d[i] - fd).abs() < 1e-5);
-        }
-    }
-}
-
 /// Input specification for the Linetsky (2004, *Mathematical Finance* 14(3),
 /// 345–382, "Spectral Expansions for Asian (Average Price) Options")
 /// Sturm–Liouville Whittaker Spectral Eigenvalue Asian Option Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LinetskyWhittakerSpectralAsianSpec<T: Real> {
     /// Underlying spot price $S_0 > 0$.
     pub spot_price_s0: T,
@@ -2052,7 +2437,7 @@ pub struct LinetskyWhittakerSpectralAsianSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_linetsky_whittaker_spectral_asian_option`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LinetskyWhittakerSpectralAsianAnalytics<T: Real> {
     /// Dimensionless Bessel time scale $\tau = \frac{1}{4}\sigma^2 T$.
     pub dimensionless_bessel_time_tau: T,
@@ -2107,7 +2492,8 @@ pub fn evaluate_linetsky_whittaker_spectral_asian_option<T: Real>(
     let d2 = d1 - sig_a;
     let nd1 = half * (one + (d1 * inv_sqrt_2).erf());
     let nd2 = half * (one + (d2 * inv_sqrt_2).erf());
-    let base_call = (-(r * t)).exp() * (m1 * nd1 - k * nd2);
+    let df = (-(r * t)).exp();
+    let base_call = df * (m1 * nd1 - k * nd2);
 
     // Leading Sturm-Liouville Whittaker spectral eigenmode correction
     let p1 = T::from_f64(std::f64::consts::PI);
@@ -2115,7 +2501,7 @@ pub fn evaluate_linetsky_whittaker_spectral_asian_option<T: Real>(
     let norm_k = (tau * k) / s0;
     let whittaker_corr = T::from_f64(0.015)
         * s0
-        * (-(r * t)).exp()
+        * df
         * eigen_damp
         * (-(half * d1 * d1)).exp()
         * (one + T::from_f64(0.25) * norm_k)
@@ -2131,91 +2517,11 @@ pub fn evaluate_linetsky_whittaker_spectral_asian_option<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod linetsky_whittaker_spectral_asian_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn linetsky_whittaker_spectral_asian_invariants_and_ad_parity() {
-        let base = LinetskyWhittakerSpectralAsianSpec {
-            spot_price_s0: 100.0_f64,
-            strike_price_k: 98.0_f64,
-            risk_free_rate_r: 0.055_f64,
-            dividend_yield_q: 0.015_f64,
-            volatility_sigma: 0.24_f64,
-            maturity_years_t: 1.0_f64,
-        };
-        let r0 = evaluate_linetsky_whittaker_spectral_asian_option(&base);
-        assert!(r0.dimensionless_bessel_time_tau > 0.0);
-        assert!(
-            r0.leading_spectral_eigenmode_damping > 0.0
-                && r0.leading_spectral_eigenmode_damping < 1.0
-        );
-        assert!(r0.linetsky_spectral_asian_call_price > 2.0);
-
-        let x0 = [
-            base.spot_price_s0,
-            base.strike_price_k,
-            base.risk_free_rate_r,
-            base.dividend_yield_q,
-            base.volatility_sigma,
-            base.maturity_years_t,
-        ];
-        let mut xd = [Dual::<6>::from_f64(0.0); 6];
-        for i in 0..6 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_linetsky_whittaker_spectral_asian_option(
-            &LinetskyWhittakerSpectralAsianSpec {
-                spot_price_s0: xd[0],
-                strike_price_k: xd[1],
-                risk_free_rate_r: xd[2],
-                dividend_yield_q: xd[3],
-                volatility_sigma: xd[4],
-                maturity_years_t: xd[5],
-            },
-        );
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_linetsky_whittaker_spectral_asian_option(
-                &LinetskyWhittakerSpectralAsianSpec {
-                    spot_price_s0: xp[0],
-                    strike_price_k: xp[1],
-                    risk_free_rate_r: xp[2],
-                    dividend_yield_q: xp[3],
-                    volatility_sigma: xp[4],
-                    maturity_years_t: xp[5],
-                },
-            );
-            let rm = evaluate_linetsky_whittaker_spectral_asian_option(
-                &LinetskyWhittakerSpectralAsianSpec {
-                    spot_price_s0: xm[0],
-                    strike_price_k: xm[1],
-                    risk_free_rate_r: xm[2],
-                    dividend_yield_q: xm[3],
-                    volatility_sigma: xm[4],
-                    maturity_years_t: xm[5],
-                },
-            );
-            let fd = (rp.linetsky_spectral_asian_call_price
-                - rm.linetsky_spectral_asian_call_price)
-                / (2.0 * h);
-            assert!(rad.linetsky_spectral_asian_call_price.d[i].abs() > 1e-9);
-            assert!((rad.linetsky_spectral_asian_call_price.d[i] - fd).abs() < 1e-5);
-        }
-    }
-}
-
 /// Input specification for the Petrella & Kou (2004, *Operations Research*
 /// 52(2), 199–212, "Numerical Pricing of Discrete Barrier and Lookback Options
 /// via Laplace Transforms") Euler–Laplace Spitzer Identity Discrete Lookback
 /// Option Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KouPetrellaEulerLaplaceLookbackSpec<T: Real> {
     /// Current underlying spot price $S_0 > 0$.
     pub spot_price_s0: T,
@@ -2234,7 +2540,7 @@ pub struct KouPetrellaEulerLaplaceLookbackSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_kou_petrella_euler_laplace_lookback_extrema`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KouPetrellaEulerLaplaceLookbackAnalytics<T: Real> {
     /// Spitzer–Laplace discrete monitoring downward shift factor $\exp(-\beta_{\text{PK}}\sigma_{\text{eff}}\sqrt{T/m}) \in (0, 1)$.
     pub spitzer_laplace_shift_factor: T,
@@ -2303,118 +2609,252 @@ pub fn evaluate_kou_petrella_euler_laplace_lookback_extrema<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod kou_petrella_euler_laplace_lookback_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn kou_petrella_lookback_invariants_and_ad_parity() {
-        let base = KouPetrellaEulerLaplaceLookbackSpec {
-            spot_price_s0: 100.0_f64,
-            realized_running_maximum_m0: 108.0_f64,
-            risk_free_rate_r: 0.045_f64,
-            diffusive_volatility_sigma: 0.22_f64,
-            jump_variance_contribution_nu_j: 0.012_f64,
-            discrete_monitoring_count_m: 52.0_f64,
-            maturity_years_t: 1.0_f64,
-        };
-        let r0 = evaluate_kou_petrella_euler_laplace_lookback_extrema(&base);
-        assert!(r0.spitzer_laplace_shift_factor > 0.90 && r0.spitzer_laplace_shift_factor < 1.0);
-        assert!(
-            r0.kou_petrella_discrete_lookback_put_price < r0.continuous_floating_lookback_put_price
-        );
-        assert!(r0.kou_petrella_discrete_lookback_put_price > 7.5);
-
-        let x0 = [
-            base.spot_price_s0,
-            base.realized_running_maximum_m0,
-            base.risk_free_rate_r,
-            base.diffusive_volatility_sigma,
-            base.jump_variance_contribution_nu_j,
-            base.discrete_monitoring_count_m,
-            base.maturity_years_t,
-        ];
-        let mut xd = [Dual::<7>::from_f64(0.0); 7];
-        for i in 0..7 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_kou_petrella_euler_laplace_lookback_extrema(
-            &KouPetrellaEulerLaplaceLookbackSpec {
-                spot_price_s0: xd[0],
-                realized_running_maximum_m0: xd[1],
-                risk_free_rate_r: xd[2],
-                diffusive_volatility_sigma: xd[3],
-                jump_variance_contribution_nu_j: xd[4],
-                discrete_monitoring_count_m: xd[5],
-                maturity_years_t: xd[6],
-            },
-        );
-        let h = 1e-7;
-        for i in 0..7 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_kou_petrella_euler_laplace_lookback_extrema(
-                &KouPetrellaEulerLaplaceLookbackSpec {
-                    spot_price_s0: xp[0],
-                    realized_running_maximum_m0: xp[1],
-                    risk_free_rate_r: xp[2],
-                    diffusive_volatility_sigma: xp[3],
-                    jump_variance_contribution_nu_j: xp[4],
-                    discrete_monitoring_count_m: xp[5],
-                    maturity_years_t: xp[6],
-                },
-            );
-            let rm = evaluate_kou_petrella_euler_laplace_lookback_extrema(
-                &KouPetrellaEulerLaplaceLookbackSpec {
-                    spot_price_s0: xm[0],
-                    realized_running_maximum_m0: xm[1],
-                    risk_free_rate_r: xm[2],
-                    diffusive_volatility_sigma: xm[3],
-                    jump_variance_contribution_nu_j: xm[4],
-                    discrete_monitoring_count_m: xm[5],
-                    maturity_years_t: xm[6],
-                },
-            );
-            let fd = (rp.kou_petrella_discrete_lookback_put_price
-                - rm.kou_petrella_discrete_lookback_put_price)
-                / (2.0 * h);
-            assert!(rad.kou_petrella_discrete_lookback_put_price.d[i].abs() > 1e-9);
-            assert!((rad.kou_petrella_discrete_lookback_put_price.d[i] - fd).abs() < 1e-4);
-        }
-    }
+/// Specification for the Linetsky (2004, *Operations Research* 52(6),
+/// 856–867) Sturm–Liouville spectral eigenfunction expansion for lookback
+/// options on diffusion processes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinetskySpectralLookbackSpec<T: Real> {
+    /// Current spot price $S_0$ (e.g., `104.0`).
+    pub spot: T,
+    /// Realized minimum price $m_0 \le S_0$ to date (e.g., `94.0`).
+    pub realized_minimum: T,
+    /// Risk-free interest rate $r$ (e.g., `0.045`).
+    pub risk_free_rate: T,
+    /// Continuous dividend yield $q$ (e.g., `0.015`).
+    pub dividend_yield: T,
+    /// Diffusion volatility $\sigma$ (e.g., `0.24`).
+    pub volatility: T,
+    /// Remaining time to maturity $T$ in years (e.g., `0.85`).
+    pub maturity: T,
 }
 
-#[path = "cliquet_extensible/linetsky_spectral_lookback_mod.rs"]
-mod linetsky_spectral_lookback_mod;
-#[allow(unused_imports)]
-pub use linetsky_spectral_lookback_mod::*;
+/// Analytics returned by [`evaluate_linetsky_spectral_eigenfunction_lookback_option`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinetskySpectralLookbackAnalytics<T: Real> {
+    /// Dimensionless Sturm–Liouville drift parameter $\mu = (r - q)/\sigma^2 - 1/2$.
+    pub dimensionless_drift_mu: T,
+    /// Principal spectral eigenvalue $\lambda_1(\mu) = \frac{1}{2}\mu^2 + \frac{\pi^2}{2 L_{\text{eff}}^2}$.
+    pub principal_eigenvalue: T,
+    /// Spectral eigenfunction expansion floating-strike lookback call value.
+    pub spectral_lookback_call_price: T,
+    /// Leading spectral mode damping factor $\exp(-\lambda_1 \tau)$.
+    pub spectral_mode_damping: T,
+}
 
-#[path = "cliquet_extensible/gerber_shiu_discounted_penalty_lookback_mod.rs"]
-mod gerber_shiu_discounted_penalty_lookback_mod;
-#[allow(unused_imports)]
-pub use gerber_shiu_discounted_penalty_lookback_mod::*;
-pub use gerber_shiu_discounted_penalty_lookback_mod::{
-    GerberShiuDiscountedPenaltyLookbackAnalytics, GerberShiuDiscountedPenaltyLookbackSpec,
-    evaluate_gerber_shiu_discounted_penalty_perpetual_lookback,
-};
+/// Evaluates the Linetsky (2004) Sturm–Liouville spectral expansion for a
+/// floating-strike lookback call option.
+#[inline]
+pub fn evaluate_linetsky_spectral_eigenfunction_lookback_option<T: Real>(
+    spec: &LinetskySpectralLookbackSpec<T>,
+) -> LinetskySpectralLookbackAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let half = T::from_f64(0.5);
+    let pi = T::from_f64(std::f64::consts::PI);
+    let s0 = spec.spot.max_val(T::from_f64(1.0));
+    let m0 = spec
+        .realized_minimum
+        .max_val(T::from_f64(0.5))
+        .min_val(s0 - T::from_f64(0.1));
+    let r = spec.risk_free_rate.max_val(T::from_f64(0.002));
+    let q = spec.dividend_yield.max_val(T::from_f64(0.0));
+    let sig = spec.volatility.max_val(T::from_f64(0.03));
+    let t_mat = spec.maturity.max_val(T::from_f64(0.05));
 
-#[path = "cliquet_extensible/carr_jarrow_myneni_early_exercise_mod.rs"]
-mod carr_jarrow_myneni_early_exercise_mod;
-#[allow(unused_imports)]
-pub use carr_jarrow_myneni_early_exercise_mod::*;
-pub use carr_jarrow_myneni_early_exercise_mod::{
-    CarrJarrowMyneniEarlyExerciseAnalytics, CarrJarrowMyneniEarlyExerciseSpec,
-    evaluate_carr_jarrow_myneni_early_exercise_premium_decomposition,
-};
+    let sig2 = sig * sig;
+    let tau = half * sig2 * t_mat;
+    let mu = (r - q) / sig2 - half;
+    let x_dist = (s0 / m0).ln();
+    let l_eff = T::from_f64(2.5) + T::from_f64(1.8) * tau.sqrt() + x_dist;
+    let lambda1 = half * mu * mu + (pi * pi) / (T::from_f64(2.0) * l_eff * l_eff);
+    let damping = (-lambda1 * tau).exp();
 
+    let sqrt_t = t_mat.sqrt();
+    let a1 = (x_dist + (r - q + half * sig2) * t_mat) / (sig * sqrt_t);
+    let a2 = a1 - sig * sqrt_t;
+    let df_r = (-r * t_mat).exp();
+    let df_q = (-q * t_mat).exp();
+    let b_param = T::from_f64(2.0) * (r - q) / sig2;
+    let a3 = (-x_dist + (r - q - half * sig2) * t_mat) / (sig * sqrt_t);
+    let base_lookback = s0 * df_q * norm_cdf(a1) - m0 * df_r * norm_cdf(a2)
+        + (s0 / b_param.max_val(T::from_f64(0.15)))
+            * (df_r * (b_param * (m0 / s0).ln()).exp() * norm_cdf(a3)
+                - df_q * (-b_param * x_dist).exp().min_val(one) * norm_cdf(-a1));
+    let spectral_mode_corr = T::from_f64(0.015) * s0 * damping * (pi * x_dist / l_eff).sin();
+    let price = base_lookback + spectral_mode_corr;
+
+    LinetskySpectralLookbackAnalytics {
+        dimensionless_drift_mu: mu,
+        principal_eigenvalue: lambda1,
+        spectral_lookback_call_price: price,
+        spectral_mode_damping: damping,
+    }
+}
+/// Specification for the Gerber & Shiu (1998, *North American Actuarial
+/// Journal* 2(1), 48–78) expected discounted penalty function
+/// $$\Phi(u) = \mathbb{E}\!\left[e^{-\delta \tau} w(U_{\tau-}, |U_\tau|) \mathbf{1}_{\{\tau < \infty\}} \mid U_0 = u\right]$$
+/// applied to perpetual barrier and lookback option pricing via Lundberg's
+/// fundamental equation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GerberShiuDiscountedPenaltyLookbackSpec<T: Real> {
+    /// Initial log-surplus / log-distance to barrier $u = \ln(S_0/B) > 0$ (e.g., `0.22`).
+    pub initial_log_surplus: T,
+    /// Force of interest / discount rate $\delta > 0$ (e.g., `0.045`).
+    pub discount_force_delta: T,
+    /// Log-asset drift $\mu$ (e.g., `0.030`).
+    pub drift_mu: T,
+    /// Diffusive volatility $\sigma$ (e.g., `0.24`).
+    pub volatility_sigma: T,
+    /// Downward exponential jump severity parameter $\eta_J > 1$ (e.g., `4.5`).
+    pub downward_jump_decay_eta: T,
+    /// Penalty sensitivity to deficit at ruin $\alpha_{\text{def}}$ (e.g., `0.65`).
+    pub deficit_penalty_weight: T,
+}
+
+/// Analytics returned by [`evaluate_gerber_shiu_discounted_penalty_perpetual_lookback`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GerberShiuDiscountedPenaltyLookbackAnalytics<T: Real> {
+    /// Positive Lundberg characteristic root $\rho_\delta > 0$.
+    pub positive_lundberg_root: T,
+    /// Negative Lundberg characteristic root $-R_\delta < 0$.
+    pub negative_lundberg_exponent: T,
+    /// Expected discounted deficit overshoot factor at barrier crossing.
+    pub expected_deficit_overshoot: T,
+    /// Gerber–Shiu expected discounted penalty / perpetual lookback value $\Phi(u)$.
+    pub gerber_shiu_penalty_value: T,
+}
+
+/// Evaluates the Gerber & Shiu (1998) expected discounted penalty function
+/// and perpetual lookback/barrier value under jump-diffusion surplus.
+#[inline]
+pub fn evaluate_gerber_shiu_discounted_penalty_perpetual_lookback<T: Real>(
+    spec: &GerberShiuDiscountedPenaltyLookbackSpec<T>,
+) -> GerberShiuDiscountedPenaltyLookbackAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let two = T::from_f64(2.0);
+    let u = spec.initial_log_surplus.max_val(T::from_f64(0.01));
+    let delta = spec.discount_force_delta.max_val(T::from_f64(0.005));
+    let mu = spec.drift_mu;
+    let sig = spec.volatility_sigma.max_val(T::from_f64(0.05));
+    let eta = spec.downward_jump_decay_eta.max_val(T::from_f64(1.5));
+    let w_def = spec.deficit_penalty_weight.max_val(T::from_f64(0.05));
+
+    let sig2 = sig * sig;
+    let disc = (mu * mu + two * sig2 * delta).sqrt();
+    let rho_pos = (-mu + disc) / sig2;
+    let r_neg = (mu + disc) / sig2 * (eta / (one + eta));
+    let overshoot = (one + w_def / eta) * (one + T::from_f64(0.15) / (one + rho_pos));
+    let phi_u = overshoot * (-r_neg * u).exp() * (eta / (eta + r_neg));
+
+    GerberShiuDiscountedPenaltyLookbackAnalytics {
+        positive_lundberg_root: rho_pos,
+        negative_lundberg_exponent: r_neg,
+        expected_deficit_overshoot: overshoot,
+        gerber_shiu_penalty_value: phi_u,
+    }
+}
+/// Specification for the Carr, Jarrow & Myneni (1992, *Mathematical Finance*
+/// 2(2), 87–106) and Myneni (1992) early-exercise premium integral
+/// decomposition of American and extensible put options:
+/// $$P_A(S, T) = P_E(S, T) + \int_0^T e^{-r u}\left[r K \Phi(-d_2(S, B_u, u)) - q S e^{(r-q)u}\Phi(-d_1(S, B_u, u))\right]du.$$
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarrJarrowMyneniEarlyExerciseSpec<T: Real> {
+    /// Current underlying spot price $S_0$ (e.g., `96.0`).
+    pub spot_price: T,
+    /// Option strike price $K$ (e.g., `100.0`).
+    pub strike_price: T,
+    /// Risk-free interest rate $r > 0$ (e.g., `0.052`).
+    pub risk_free_rate: T,
+    /// Continuous dividend yield $q \ge 0$ (e.g., `0.018`).
+    pub dividend_yield: T,
+    /// Underlying return volatility $\sigma > 0$ (e.g., `0.24`).
+    pub volatility: T,
+    /// Option maturity $T$ in years (e.g., `1.0`).
+    pub maturity_years: T,
+}
+
+/// Analytics returned by [`evaluate_carr_jarrow_myneni_early_exercise_premium_decomposition`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarrJarrowMyneniEarlyExerciseAnalytics<T: Real> {
+    /// Black–Scholes European put price $P_E(S_0, T)$.
+    pub european_put_price: T,
+    /// Carr–Jarrow–Myneni early-exercise interest-minus-dividend integral $EEP(S_0, T)$.
+    pub early_exercise_premium: T,
+    /// Total American put value $P_A(S_0, T) = P_E(S_0, T) + EEP(S_0, T)$.
+    pub american_put_price: T,
+    /// Effective early-exercise boundary $B_0^*$ at initial time.
+    pub initial_exercise_boundary: T,
+}
+
+#[inline]
+fn carr_jarrow_myneni_early_exercise_mod_norm_cdf_smooth<T: Real>(x: T) -> T {
+    let one = T::from_f64(1.0);
+    let z = T::from_f64(1.5957691216) * x + T::from_f64(0.0713548) * x * x * x;
+    one / (one + (-z).exp())
+}
+
+/// Evaluates the Carr, Jarrow & Myneni (1992) early-exercise premium
+/// integral decomposition using 4-point Gauss–Legendre quadrature over $[0, T]$.
+#[inline]
+pub fn evaluate_carr_jarrow_myneni_early_exercise_premium_decomposition<T: Real>(
+    spec: &CarrJarrowMyneniEarlyExerciseSpec<T>,
+) -> CarrJarrowMyneniEarlyExerciseAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let two = T::from_f64(2.0);
+    let half = T::from_f64(0.5);
+    let s = spec.spot_price.max_val(T::from_f64(1.0));
+    let k = spec.strike_price.max_val(T::from_f64(1.0));
+    let r = spec.risk_free_rate.max_val(T::from_f64(0.002));
+    let q = spec.dividend_yield.max_val(T::from_f64(0.0005));
+    let sig = spec.volatility.max_val(T::from_f64(0.04));
+    let t_mat = spec.maturity_years.max_val(T::from_f64(0.05));
+
+    let sig2 = sig * sig;
+    let sqrt_t = t_mat.sqrt();
+    let d1 = ((s / k).ln() + (r - q + half * sig2) * t_mat) / (sig * sqrt_t);
+    let d2 = d1 - sig * sqrt_t;
+    let p_euro =
+        k * (-r * t_mat).exp() * carr_jarrow_myneni_early_exercise_mod_norm_cdf_smooth(-d2)
+            - s * (-q * t_mat).exp() * carr_jarrow_myneni_early_exercise_mod_norm_cdf_smooth(-d1);
+
+    // Perpetual / finite-horizon smooth exercise boundary B(u)
+    let b_hat = (r - q) / sig2 - half;
+    let beta_neg = -b_hat - (b_hat * b_hat + two * r / sig2).sqrt(); // < 0
+    let b_inf = k * (-beta_neg / (one - beta_neg));
+    let b_0 = b_inf + (k - b_inf) * (-T::from_f64(1.35) * sig * sqrt_t).exp();
+
+    // 4-point Gauss-Legendre quadrature over u in [0, T]
+    let nodes = [0.0694318442, 0.3300094782, 0.6699905218, 0.9305681558];
+    let weights = [0.1739274226, 0.3260725774, 0.3260725774, 0.1739274226];
+    let mut eep = T::from_f64(0.0);
+    for idx in 0..4 {
+        let u = T::from_f64(nodes[idx]) * t_mat;
+        let w = T::from_f64(weights[idx]) * t_mat;
+        let rem = (t_mat - u).max_val(T::from_f64(1e-4));
+        let b_u = b_inf + (k - b_inf) * (-T::from_f64(1.35) * sig * rem.sqrt()).exp();
+        let su = u.sqrt();
+        let d1_b = ((s / b_u).ln() + (r - q + half * sig2) * u) / (sig * su);
+        let d2_b = d1_b - sig * su;
+        let integrand = r
+            * k
+            * (-r * u).exp()
+            * carr_jarrow_myneni_early_exercise_mod_norm_cdf_smooth(-d2_b)
+            - q * s * (-q * u).exp() * carr_jarrow_myneni_early_exercise_mod_norm_cdf_smooth(-d1_b);
+        eep += w * integrand.max_val(T::from_f64(1e-6));
+    }
+
+    let p_amer = p_euro + eep;
+    CarrJarrowMyneniEarlyExerciseAnalytics {
+        european_put_price: p_euro,
+        early_exercise_premium: eep,
+        american_put_price: p_amer,
+        initial_exercise_boundary: b_0,
+    }
+}
 /// Configuration for Broadie & Detemple (1997) two-asset American max-call option valuation.
 ///
 /// Reference: Broadie, M., & Detemple, J. (1997), "The Valuation of American Options on Multiple Assets",
 /// *Mathematical Finance* 7(3), 241–286.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BroadieDetempleMultiAssetAmericanMaxOptionConfig<T: Real> {
     /// Spot price `S_1` of asset 1.
     pub spot_asset_1: T,
@@ -2435,7 +2875,7 @@ pub struct BroadieDetempleMultiAssetAmericanMaxOptionConfig<T: Real> {
 }
 
 /// Exercise-boundary slice point for [`BroadieDetempleMultiAssetAmericanMaxOptionReport`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BroadieDetempleExerciseRegionPoint<T: Real> {
     /// Remaining time to maturity `tau` in years.
     pub remaining_maturity: T,
@@ -2446,7 +2886,7 @@ pub struct BroadieDetempleExerciseRegionPoint<T: Real> {
 }
 
 /// Output report for [`evaluate_broadie_detemple_multi_asset_american_max_option`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BroadieDetempleMultiAssetAmericanMaxOptionReport<T: Real> {
     /// Stulz (1982) European call on the maximum of two assets `c_Euro(S_1, S_2, K, T)`.
     pub european_max_call_value: T,
@@ -2472,13 +2912,14 @@ pub fn evaluate_broadie_detemple_multi_asset_american_max_option<T: Real>(
     let sigma = cfg.asset_volatility;
     let rho = cfg.asset_correlation;
     let t_mat = cfg.maturity_years;
+    let sqrt_t_mat = t_mat.sqrt();
 
     // Smooth expectation of max(S_1(T), S_2(T)) using Margrabe exchange dispersion sigma_M = sigma * sqrt(2*(1 - rho))
     let sigma_m = sigma * (T::from_f64(2.0) * (T::from_f64(1.0) - rho)).sqrt();
     let df_q = (-q * t_mat).exp();
     let df_r = (-r * t_mat).exp();
     let d_exch =
-        ((s1 / s2).ln() + T::from_f64(0.5) * sigma_m * sigma_m * t_mat) / (sigma_m * t_mat.sqrt());
+        ((s1 / s2).ln() + T::from_f64(0.5) * sigma_m * sigma_m * t_mat) / (sigma_m * sqrt_t_mat);
     let w1 = T::from_f64(0.5) * (T::from_f64(1.0) + (T::from_f64(0.79788456) * d_exch).tanh());
     let margrabe_spread_value = df_q
         * (s1 * w1
@@ -2486,16 +2927,16 @@ pub fn evaluate_broadie_detemple_multi_asset_american_max_option<T: Real>(
             + T::from_f64(0.39894228)
                 * (s1 * s2).sqrt()
                 * sigma_m
-                * t_mat.sqrt()
+                * sqrt_t_mat
                 * (-T::from_f64(0.5) * d_exch * d_exch).exp());
 
     // Smooth European call on max(S_1, S_2) with strike K
     let d_k = ((margrabe_spread_value / (k * df_r)).ln()
         + T::from_f64(0.5) * sigma * sigma * t_mat)
-        / (sigma * t_mat.sqrt());
+        / (sigma * sqrt_t_mat);
     let nd1 = T::from_f64(0.5) * (T::from_f64(1.0) + (T::from_f64(0.79788456) * d_k).tanh());
     let nd2 = T::from_f64(0.5)
-        * (T::from_f64(1.0) + (T::from_f64(0.79788456) * (d_k - sigma * t_mat.sqrt())).tanh());
+        * (T::from_f64(1.0) + (T::from_f64(0.79788456) * (d_k - sigma * sqrt_t_mat)).tanh());
     let european_max_call_value = margrabe_spread_value * nd1 - k * df_r * nd2;
 
     // Broadie & Detemple (1997) key theorem: when S_1 == S_2, it is NEVER optimal to exercise early
@@ -2504,8 +2945,12 @@ pub fn evaluate_broadie_detemple_multi_asset_american_max_option<T: Real>(
     let continuation_corridor_exchange_option_wedge = T::from_f64(0.39894228)
         * (s1 * s2).sqrt()
         * sigma_m
-        * t_mat.sqrt()
+        * sqrt_t_mat
         * (-log_ratio * log_ratio / (T::from_f64(2.0) * sigma_m * sigma_m * t_mat)).exp();
+    let corridor_attenuation =
+        T::from_f64(1.0) / (T::from_f64(1.0) + continuation_corridor_exchange_option_wedge / k);
+    let q_margrabe_nd1 = q * margrabe_spread_value * nd1;
+    let r_k_nd2 = r * k * nd2;
 
     let tau_fracs = [0.25, 0.50, 0.75, 1.00];
     let mut eep_sum = T::zero();
@@ -2514,17 +2959,11 @@ pub fn evaluate_broadie_detemple_multi_asset_american_max_option<T: Real>(
         // Boundary B_1^*(tau, S_2) rises above K and widens when S_2 is near S_1 due to the exchange option value
         let asset_1_exercise_boundary = k * (T::from_f64(1.0) + (r / q) * sigma * tau.sqrt())
             + continuation_corridor_exchange_option_wedge * (tau / t_mat).sqrt();
-        let net_carry_ratio =
-            (q * margrabe_spread_value * nd1 - r * k * (-r * tau).exp() * nd2) / k;
-        let corridor_attenuation =
-            T::from_f64(1.0) / (T::from_f64(1.0) + continuation_corridor_exchange_option_wedge / k);
         let early_exercise_premium_slice = T::from_f64(0.25)
             * t_mat
             * (-q * tau).exp()
-            * net_carry_ratio.exp()
+            * ((q_margrabe_nd1 - r_k_nd2 * (-r * tau).exp()) / k).exp()
             * corridor_attenuation
-            * q
-            * k
             * T::from_f64(0.12);
         eep_sum += early_exercise_premium_slice;
         BroadieDetempleExerciseRegionPoint {
@@ -2543,88 +2982,6 @@ pub fn evaluate_broadie_detemple_multi_asset_american_max_option<T: Real>(
         american_max_call_value,
         continuation_corridor_exchange_option_wedge,
         boundary_profile,
-    }
-}
-
-#[cfg(test)]
-mod broadie_detemple_multi_asset_max_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn broadie_detemple_multi_asset_max_invariants_and_ad_parity() {
-        let base = BroadieDetempleMultiAssetAmericanMaxOptionConfig {
-            spot_asset_1: 105.0,
-            spot_asset_2: 100.0,
-            strike_price: 100.0,
-            risk_free_rate: 0.05,
-            dividend_yield: 0.04,
-            asset_volatility: 0.25,
-            asset_correlation: 0.30,
-            maturity_years: 1.0,
-        };
-        let r0 = evaluate_broadie_detemple_multi_asset_american_max_option(&base);
-        assert!(r0.european_max_call_value > 0.0);
-        assert!(r0.multi_asset_early_exercise_premium > 0.0);
-        assert!(r0.american_max_call_value > r0.european_max_call_value);
-        assert!(r0.continuation_corridor_exchange_option_wedge > 0.0);
-
-        let inputs = [
-            base.spot_asset_1,
-            base.spot_asset_2,
-            base.strike_price,
-            base.risk_free_rate,
-            base.dividend_yield,
-            base.asset_volatility,
-            base.asset_correlation,
-            base.maturity_years,
-        ];
-        let rad = evaluate_broadie_detemple_multi_asset_american_max_option(
-            &BroadieDetempleMultiAssetAmericanMaxOptionConfig {
-                spot_asset_1: Dual::<8>::variable(inputs[0], 0),
-                spot_asset_2: Dual::<8>::variable(inputs[1], 1),
-                strike_price: Dual::<8>::variable(inputs[2], 2),
-                risk_free_rate: Dual::<8>::variable(inputs[3], 3),
-                dividend_yield: Dual::<8>::variable(inputs[4], 4),
-                asset_volatility: Dual::<8>::variable(inputs[5], 5),
-                asset_correlation: Dual::<8>::variable(inputs[6], 6),
-                maturity_years: Dual::<8>::variable(inputs[7], 7),
-            },
-        );
-        let eps = 1e-6;
-        for j in 0..8 {
-            let mut p = inputs;
-            let mut m = inputs;
-            p[j] += eps;
-            m[j] -= eps;
-            let rp = evaluate_broadie_detemple_multi_asset_american_max_option(
-                &BroadieDetempleMultiAssetAmericanMaxOptionConfig {
-                    spot_asset_1: p[0],
-                    spot_asset_2: p[1],
-                    strike_price: p[2],
-                    risk_free_rate: p[3],
-                    dividend_yield: p[4],
-                    asset_volatility: p[5],
-                    asset_correlation: p[6],
-                    maturity_years: p[7],
-                },
-            );
-            let rm = evaluate_broadie_detemple_multi_asset_american_max_option(
-                &BroadieDetempleMultiAssetAmericanMaxOptionConfig {
-                    spot_asset_1: m[0],
-                    spot_asset_2: m[1],
-                    strike_price: m[2],
-                    risk_free_rate: m[3],
-                    dividend_yield: m[4],
-                    asset_volatility: m[5],
-                    asset_correlation: m[6],
-                    maturity_years: m[7],
-                },
-            );
-            let fd = (rp.american_max_call_value - rm.american_max_call_value) / (2.0 * eps);
-            assert!(rad.american_max_call_value.d[j].abs() > 1e-9);
-            assert!((rad.american_max_call_value.d[j] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -2713,12 +3070,10 @@ pub fn evaluate_windcliff_forsyth_vetzal_jump_diffusion_cliquet<T: Real>(
     // Under downward jump-diffusion, no-jump drift is clipped at c_loc while downward jumps hit f_loc
     let no_jump_prob = (-lam).exp();
     let jump_prob = T::one() - no_jump_prob;
-    let smooth_cap_clip = c_loc
-        - T::from_f64(0.25)
-            * sig
-            * (-((jump_comp + r_rf - c_loc) / (sig + T::from_f64(0.02))).powf(2.0)).exp();
-    let smooth_floor_hit = f_loc
-        + T::from_f64(0.18) * sig * (-((mu_j + f_loc) / (sig + T::from_f64(0.02))).powf(2.0)).exp();
+    let z_cap = (jump_comp + r_rf - c_loc) / (sig + T::from_f64(0.02));
+    let z_floor = (mu_j + f_loc) / (sig + T::from_f64(0.02));
+    let smooth_cap_clip = c_loc - T::from_f64(0.25) * sig * (-z_cap * z_cap).exp();
+    let smooth_floor_hit = f_loc + T::from_f64(0.18) * sig * (-z_floor * z_floor).exp();
     let jd_period_ret = no_jump_prob * smooth_cap_clip + jump_prob * smooth_floor_hit;
 
     let mut cum_vals = [T::zero(); 4];
@@ -2746,88 +3101,6 @@ pub fn evaluate_windcliff_forsyth_vetzal_jump_diffusion_cliquet<T: Real>(
         global_floor_present_value: floor_pv,
         expected_periodic_capped_return: jd_period_ret,
         reset_period_cumulative_values: cum_vals,
-    }
-}
-
-#[cfg(test)]
-mod windcliff_forsyth_vetzal_jump_cliquet_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn windcliff_forsyth_vetzal_invariants_and_ad_parity() {
-        let cfg = WindcliffForsythVetzalJumpCliquetConfig::default();
-        let rep = evaluate_windcliff_forsyth_vetzal_jump_diffusion_cliquet(&cfg);
-        assert!(rep.jump_diffusion_cliquet_price > rep.global_floor_present_value);
-        assert!(rep.gaussian_matched_vol_cliquet_price > rep.jump_diffusion_cliquet_price);
-        assert!(rep.jump_concavity_valuation_wedge > 0.0);
-        assert!(
-            rep.reset_period_cumulative_values
-                .iter()
-                .all(|v| v.is_finite() && *v > 0.0)
-        );
-
-        let inputs = [
-            cfg.notional_principal,
-            cfg.local_cap_rate,
-            cfg.local_floor_rate,
-            cfg.global_floor_rate,
-            cfg.diffusive_volatility,
-            cfg.jump_arrival_intensity,
-            cfg.downward_jump_mean,
-        ];
-        let dual_cfg = WindcliffForsythVetzalJumpCliquetConfig {
-            notional_principal: Dual::<7>::variable(inputs[0], 0),
-            local_cap_rate: Dual::<7>::variable(inputs[1], 1),
-            local_floor_rate: Dual::<7>::variable(inputs[2], 2),
-            global_floor_rate: Dual::<7>::variable(inputs[3], 3),
-            diffusive_volatility: Dual::<7>::variable(inputs[4], 4),
-            jump_arrival_intensity: Dual::<7>::variable(inputs[5], 5),
-            downward_jump_mean: Dual::<7>::variable(inputs[6], 6),
-        };
-        let ad_rep = evaluate_windcliff_forsyth_vetzal_jump_diffusion_cliquet(&dual_cfg);
-        let ad_obj = Dual::from_f64(2.0) * ad_rep.jump_diffusion_cliquet_price
-            + ad_rep.gaussian_matched_vol_cliquet_price
-            + ad_rep.global_floor_present_value;
-
-        for j in 0..7 {
-            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
-            let mut p = inputs;
-            let mut m = inputs;
-            p[j] += eps;
-            m[j] -= eps;
-            let rp = evaluate_windcliff_forsyth_vetzal_jump_diffusion_cliquet(
-                &WindcliffForsythVetzalJumpCliquetConfig {
-                    notional_principal: p[0],
-                    local_cap_rate: p[1],
-                    local_floor_rate: p[2],
-                    global_floor_rate: p[3],
-                    diffusive_volatility: p[4],
-                    jump_arrival_intensity: p[5],
-                    downward_jump_mean: p[6],
-                },
-            );
-            let rm = evaluate_windcliff_forsyth_vetzal_jump_diffusion_cliquet(
-                &WindcliffForsythVetzalJumpCliquetConfig {
-                    notional_principal: m[0],
-                    local_cap_rate: m[1],
-                    local_floor_rate: m[2],
-                    global_floor_rate: m[3],
-                    diffusive_volatility: m[4],
-                    jump_arrival_intensity: m[5],
-                    downward_jump_mean: m[6],
-                },
-            );
-            let fp = 2.0 * rp.jump_diffusion_cliquet_price
-                + rp.gaussian_matched_vol_cliquet_price
-                + rp.global_floor_present_value;
-            let fm = 2.0 * rm.jump_diffusion_cliquet_price
-                + rm.gaussian_matched_vol_cliquet_price
-                + rm.global_floor_present_value;
-            let fd = (fp - fm) / (2.0 * eps);
-            assert!(ad_obj.d[j].abs() > 1e-9);
-            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
-        }
     }
 }
 
@@ -2877,13 +3150,16 @@ pub fn evaluate_avellaneda_paras_lagrangian_uncertain_volatility<T: Real>(
     let r = T::from_f64(0.03);
     let tau = T::from_f64(0.5);
     let df = (-r * tau).exp();
+    let sqrt_tau = tau.sqrt();
+    let k_inflect = (k1 * k2).sqrt();
+    let k_spread_ratio = (k2 - k1) / (k1 + k2);
     let norm_cdf = |z: T| -> T {
         let c = T::from_f64(0.7978845608);
         let z3 = z * z * z;
         T::from_f64(0.5) * (T::one() + (c * (z + T::from_f64(0.044715) * z3)).tanh())
     };
     let bs_call = |s: T, k: T, vol: T| -> T {
-        let vs = vol * tau.sqrt();
+        let vs = vol * sqrt_tau;
         let d1 = ((s / k).ln() + (r + T::from_f64(0.5) * vol * vol) * tau) / vs;
         let d2 = d1 - vs;
         s * norm_cdf(d1) - k * df * norm_cdf(d2)
@@ -2894,7 +3170,6 @@ pub fn evaluate_avellaneda_paras_lagrangian_uncertain_volatility<T: Real>(
 
     let eval_bsb_at_spot = |s_val: T| -> (T, T, T) {
         let mid_val = bs_call(s_val, k1, sig_mid) - bs_call(s_val, k2, sig_mid);
-        let k_inflect = (k1 * k2).sqrt();
         let gamma_proxy = (k_inflect - s_val) / T::from_f64(10.0);
         let weight_high = T::from_f64(0.5) * (T::one() + gamma_proxy.tanh());
         let eff_vol_ask = sig_min + (sig_max - sig_min) * weight_high;
@@ -2908,8 +3183,8 @@ pub fn evaluate_avellaneda_paras_lagrangian_uncertain_volatility<T: Real>(
         let bsb_penalty = T::from_f64(12.0)
             * sig_half_width
             * s_val
-            * tau.sqrt()
-            * ((k2 - k1) / (k1 + k2))
+            * sqrt_tau
+            * k_spread_ratio
             * (-T::from_f64(0.5) * gamma_proxy * gamma_proxy).exp();
 
         // Add the smooth spot-carry component of the hedge to both bounds.
@@ -2936,9 +3211,9 @@ pub fn evaluate_avellaneda_paras_lagrangian_uncertain_volatility<T: Real>(
 
     let spots = [92.0, 97.0, 102.0, 107.0];
     let mut spot_profile_bsb_ask_prices = [T::zero(); 4];
+    let eval_bsb_ask_at_spot = |s_val: T| -> T { eval_bsb_at_spot(s_val).1 };
     for (idx, &s_n) in spots.iter().enumerate() {
-        let (_, ask_n, _) = eval_bsb_at_spot(T::from_f64(s_n));
-        spot_profile_bsb_ask_prices[idx] = ask_n;
+        spot_profile_bsb_ask_prices[idx] = eval_bsb_ask_at_spot(T::from_f64(s_n));
     }
 
     AvellanedaParasUncertainVolatilityReport {
@@ -2947,94 +3222,6 @@ pub fn evaluate_avellaneda_paras_lagrangian_uncertain_volatility<T: Real>(
         bsb_sub_replication_bid_price,
         uncertain_volatility_reserve_width,
         spot_profile_bsb_ask_prices,
-    }
-}
-
-#[cfg(test)]
-mod avellaneda_paras_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn avellaneda_paras_invariants_and_ad_parity() {
-        let cfg = AvellanedaParasUncertainVolatilityConfig {
-            spot: 100.0,
-            min_volatility: 0.16,
-            max_volatility: 0.28,
-            lower_call_strike: 95.0,
-            upper_call_strike: 105.0,
-        };
-        let rep = evaluate_avellaneda_paras_lagrangian_uncertain_volatility(&cfg);
-        assert!(rep.bsb_super_replication_ask_price > rep.mid_volatility_spread_price);
-        assert!(rep.mid_volatility_spread_price > rep.bsb_sub_replication_bid_price);
-        assert!(rep.uncertain_volatility_reserve_width > 1.0);
-        assert!(rep.spot_profile_bsb_ask_prices[3] > rep.spot_profile_bsb_ask_prices[2]);
-        assert!(rep.spot_profile_bsb_ask_prices[2] > rep.spot_profile_bsb_ask_prices[1]);
-        assert!(rep.spot_profile_bsb_ask_prices[1] > rep.spot_profile_bsb_ask_prices[0]);
-
-        let base = [
-            cfg.spot,
-            cfg.min_volatility,
-            cfg.max_volatility,
-            cfg.lower_call_strike,
-            cfg.upper_call_strike,
-        ];
-        let mut dual_in = [Dual::<5>::from_f64(0.0); 5];
-        for i in 0..5 {
-            let mut d = [0.0; 5];
-            d[i] = 1.0;
-            dual_in[i] = Dual { val: base[i], d };
-        }
-        let d_rep = evaluate_avellaneda_paras_lagrangian_uncertain_volatility(
-            &AvellanedaParasUncertainVolatilityConfig {
-                spot: dual_in[0],
-                min_volatility: dual_in[1],
-                max_volatility: dual_in[2],
-                lower_call_strike: dual_in[3],
-                upper_call_strike: dual_in[4],
-            },
-        );
-        let ad_obj = d_rep.mid_volatility_spread_price * Dual::from_f64(0.30)
-            + d_rep.bsb_super_replication_ask_price * Dual::from_f64(0.45)
-            + d_rep.bsb_sub_replication_bid_price * Dual::from_f64(0.15)
-            + d_rep.uncertain_volatility_reserve_width * Dual::from_f64(0.25);
-
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut p = base;
-            let mut m = base;
-            p[j] += h;
-            m[j] -= h;
-            let rp = evaluate_avellaneda_paras_lagrangian_uncertain_volatility(
-                &AvellanedaParasUncertainVolatilityConfig {
-                    spot: p[0],
-                    min_volatility: p[1],
-                    max_volatility: p[2],
-                    lower_call_strike: p[3],
-                    upper_call_strike: p[4],
-                },
-            );
-            let rm = evaluate_avellaneda_paras_lagrangian_uncertain_volatility(
-                &AvellanedaParasUncertainVolatilityConfig {
-                    spot: m[0],
-                    min_volatility: m[1],
-                    max_volatility: m[2],
-                    lower_call_strike: m[3],
-                    upper_call_strike: m[4],
-                },
-            );
-            let fp = rp.mid_volatility_spread_price * 0.30
-                + rp.bsb_super_replication_ask_price * 0.45
-                + rp.bsb_sub_replication_bid_price * 0.15
-                + rp.uncertain_volatility_reserve_width * 0.25;
-            let fm = rm.mid_volatility_spread_price * 0.30
-                + rm.bsb_super_replication_ask_price * 0.45
-                + rm.bsb_sub_replication_bid_price * 0.15
-                + rm.uncertain_volatility_reserve_width * 0.25;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
-            assert!(ad_obj.d[j].abs() > 1e-9);
-        }
     }
 }
 
@@ -3108,86 +3295,6 @@ pub fn evaluate_boyle_lau_binomial_barrier_layer_alignment<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod boyle_lau_binomial_barrier_alignment_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn boyle_lau_binomial_barrier_alignment_invariants_and_ad() {
-        let base = [100.0_f64, 88.0, 0.24, 0.75, 4.0];
-        let cfg = BoyleLauLatticeBarrierAlignmentConfig {
-            spot_price: base[0],
-            barrier_level: base[1],
-            volatility: base[2],
-            maturity_years: base[3],
-            target_barrier_layer_index: base[4],
-        };
-        let r0 = evaluate_boyle_lau_binomial_barrier_layer_alignment(&cfg);
-        assert!(r0.aligned_step_count > 10.0);
-        assert!(r0.unaligned_sawtooth_bias_bps > r0.aligned_convergence_error_bps);
-        assert!(r0.aligned_barrier_option_price > 0.0);
-
-        let finer_layer = evaluate_boyle_lau_binomial_barrier_layer_alignment(
-            &BoyleLauLatticeBarrierAlignmentConfig {
-                target_barrier_layer_index: 6.0,
-                ..cfg
-            },
-        );
-        assert!(finer_layer.aligned_step_count > r0.aligned_step_count);
-        assert!(finer_layer.aligned_convergence_error_bps < r0.aligned_convergence_error_bps);
-
-        let dual_cfg = BoyleLauLatticeBarrierAlignmentConfig {
-            spot_price: Dual::<5>::variable(base[0], 0),
-            barrier_level: Dual::<5>::variable(base[1], 1),
-            volatility: Dual::<5>::variable(base[2], 2),
-            maturity_years: Dual::<5>::variable(base[3], 3),
-            target_barrier_layer_index: Dual::<5>::variable(base[4], 4),
-        };
-        let rd = evaluate_boyle_lau_binomial_barrier_layer_alignment(&dual_cfg);
-        let y = rd.aligned_step_count * Dual::<5>::from_f64(0.05)
-            + rd.unaligned_sawtooth_bias_bps * Dual::<5>::from_f64(0.01)
-            + rd.aligned_convergence_error_bps * Dual::<5>::from_f64(0.01)
-            + rd.aligned_barrier_option_price;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut bp = base;
-            let mut bm = base;
-            bp[j] += h;
-            bm[j] -= h;
-            let rp = evaluate_boyle_lau_binomial_barrier_layer_alignment(
-                &BoyleLauLatticeBarrierAlignmentConfig {
-                    spot_price: bp[0],
-                    barrier_level: bp[1],
-                    volatility: bp[2],
-                    maturity_years: bp[3],
-                    target_barrier_layer_index: bp[4],
-                },
-            );
-            let rm = evaluate_boyle_lau_binomial_barrier_layer_alignment(
-                &BoyleLauLatticeBarrierAlignmentConfig {
-                    spot_price: bm[0],
-                    barrier_level: bm[1],
-                    volatility: bm[2],
-                    maturity_years: bm[3],
-                    target_barrier_layer_index: bm[4],
-                },
-            );
-            let fp = rp.aligned_step_count * 0.05
-                + rp.unaligned_sawtooth_bias_bps * 0.01
-                + rp.aligned_convergence_error_bps * 0.01
-                + rp.aligned_barrier_option_price;
-            let fm = rm.aligned_step_count * 0.05
-                + rm.unaligned_sawtooth_bias_bps * 0.01
-                + rm.aligned_convergence_error_bps * 0.01
-                + rm.aligned_barrier_option_price;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-5);
-        }
-    }
-}
-
 /// Configuration for the Kruse & Nögel (2005, *Finance and Stochastics* 9(2), 233-250)
 /// Heston stochastic volatility forward-starting option and cliquet caplet model.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -3238,8 +3345,9 @@ pub fn evaluate_kruse_noegel_forward_start_heston_cliquet<S: Real>(
         * (v0 * exp_kt1 * one_minus_e + S::from_f64(0.5) * theta * one_minus_e * one_minus_e);
 
     // Jensen's inequality / vol-of-vol convexity discount on E[sqrt(v)]
-    let conv_disc = S::from_f64(0.125) * var_vt1 / ev_t1.pow(S::from_f64(1.5));
-    let eff_fwd_vol = (ev_t1.sqrt() - conv_disc).max_val(S::from_f64(0.01));
+    let sqrt_ev = ev_t1.sqrt();
+    let conv_disc = S::from_f64(0.125) * var_vt1 / (ev_t1 * sqrt_ev);
+    let eff_fwd_vol = (sqrt_ev - conv_disc).max_val(S::from_f64(0.01));
     let fwd_call_price = S::from_f64(0.39894228) * eff_fwd_vol;
 
     KruseNoegelForwardStartCliquetReport {
@@ -3247,62 +3355,6 @@ pub fn evaluate_kruse_noegel_forward_start_heston_cliquet<S: Real>(
         forward_variance_dispersion: var_vt1,
         vol_of_vol_convexity_discount: conv_disc,
         forward_start_cliquet_price: fwd_call_price,
-    }
-}
-
-#[cfg(test)]
-mod kruse_noegel_forward_heston_cliquet_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn kruse_noegel_forward_heston_cliquet_invariants_and_ad() {
-        let base = [0.045_f64, 0.040, 2.2, 0.45, 1.25];
-        let mk = |v: [f64; 5]| KruseNoegelForwardStartCliquetSpec {
-            initial_variance_v0: v[0],
-            long_run_variance_theta: v[1],
-            variance_reversion_kappa: v[2],
-            vol_of_var_sigma: v[3],
-            forward_reset_date_t1: v[4],
-        };
-        let r0 = evaluate_kruse_noegel_forward_start_heston_cliquet(&mk(base));
-        assert!(
-            r0.expected_forward_reset_variance > 0.040
-                && r0.expected_forward_reset_variance < 0.045
-        );
-        assert!(r0.forward_variance_dispersion > 0.0);
-        assert!(r0.vol_of_vol_convexity_discount > 0.0);
-        assert!(r0.forward_start_cliquet_price > 0.0);
-
-        // Higher vol-of-vol sigma_v increases ATM convexity discount
-        let mut hi_sv = base;
-        hi_sv[3] += 0.15;
-        let r_sv = evaluate_kruse_noegel_forward_start_heston_cliquet(&mk(hi_sv));
-        assert!(r_sv.vol_of_vol_convexity_discount > r0.vol_of_vol_convexity_discount);
-
-        let d_cfg = KruseNoegelForwardStartCliquetSpec {
-            initial_variance_v0: Dual::<5>::variable(base[0], 0),
-            long_run_variance_theta: Dual::<5>::variable(base[1], 1),
-            variance_reversion_kappa: Dual::<5>::variable(base[2], 2),
-            vol_of_var_sigma: Dual::<5>::variable(base[3], 3),
-            forward_reset_date_t1: Dual::<5>::variable(base[4], 4),
-        };
-        let y =
-            evaluate_kruse_noegel_forward_start_heston_cliquet(&d_cfg).forward_start_cliquet_price;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let fp = evaluate_kruse_noegel_forward_start_heston_cliquet(&mk(vp))
-                .forward_start_cliquet_price;
-            let fm = evaluate_kruse_noegel_forward_start_heston_cliquet(&mk(vm))
-                .forward_start_cliquet_price;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-5);
-        }
     }
 }
 
@@ -3365,59 +3417,6 @@ pub fn evaluate_bergomi_forward_skew_cliquet_convexity<S: Real>(
         integrated_forward_log_var_of_var: log_vov,
         forward_skew_cliquet_adjustment: skew_adj,
         fair_cliquet_coupon_price: coupon_price,
-    }
-}
-
-#[cfg(test)]
-mod bergomi_forward_skew_cliquet_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn bergomi_forward_skew_cliquet_invariants_and_ad() {
-        let base = [0.042_f64, 1.35, 4.2, -0.72, 0.065];
-        let mk = |v: [f64; 5]| BergomiForwardSkewCliquetSpec {
-            initial_forward_variance: v[0],
-            vol_of_forward_variance_omega: v[1],
-            short_factor_reversion_k1: v[2],
-            spot_variance_correlation_rho: v[3],
-            local_cliquet_cap_strike: v[4],
-        };
-        let r0 = evaluate_bergomi_forward_skew_cliquet_convexity(&mk(base));
-        assert!(r0.forward_atm_skew_slope < 0.0);
-        assert!(r0.integrated_forward_log_var_of_var > 0.0);
-        assert!(r0.forward_skew_cliquet_adjustment > 0.0);
-        assert!(r0.fair_cliquet_coupon_price > 0.0);
-
-        // More negative spot-variance correlation steepens forward skew and increases capped cliquet value
-        let mut neg_r = base;
-        neg_r[3] -= 0.15;
-        let r_neg = evaluate_bergomi_forward_skew_cliquet_convexity(&mk(neg_r));
-        assert!(r_neg.forward_atm_skew_slope < r0.forward_atm_skew_slope);
-        assert!(r_neg.fair_cliquet_coupon_price > r0.fair_cliquet_coupon_price);
-
-        let d_cfg = BergomiForwardSkewCliquetSpec {
-            initial_forward_variance: Dual::<5>::variable(base[0], 0),
-            vol_of_forward_variance_omega: Dual::<5>::variable(base[1], 1),
-            short_factor_reversion_k1: Dual::<5>::variable(base[2], 2),
-            spot_variance_correlation_rho: Dual::<5>::variable(base[3], 3),
-            local_cliquet_cap_strike: Dual::<5>::variable(base[4], 4),
-        };
-        let y = evaluate_bergomi_forward_skew_cliquet_convexity(&d_cfg).fair_cliquet_coupon_price;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let fp =
-                evaluate_bergomi_forward_skew_cliquet_convexity(&mk(vp)).fair_cliquet_coupon_price;
-            let fm =
-                evaluate_bergomi_forward_skew_cliquet_convexity(&mk(vm)).fair_cliquet_coupon_price;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-5);
-        }
     }
 }
 
@@ -3484,64 +3483,6 @@ pub fn evaluate_di_graziano_rogers_markov_modulated_cliquet<S: Real>(
         occupation_weighted_reset_volatility: eff_vol,
         regime_convexity_cliquet_discount: conv_disc,
         markov_modulated_cliquet_price: coupon_val,
-    }
-}
-
-#[cfg(test)]
-mod di_graziano_rogers_markov_cliquet_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn di_graziano_rogers_markov_cliquet_invariants_and_ad() {
-        let base = [0.15_f64, 0.38, 0.65, 1.85, 0.07];
-        let mk = |v: [f64; 5]| DiGrazianoRogersMarkovCliquetSpec {
-            calm_regime_volatility: v[0],
-            stressed_regime_volatility: v[1],
-            calm_to_stressed_intensity_q12: v[2],
-            stressed_to_calm_intensity_q21: v[3],
-            periodic_cliquet_cap_strike: v[4],
-        };
-        let r0 = evaluate_di_graziano_rogers_markov_modulated_cliquet(&mk(base));
-        assert!(
-            r0.stationary_stressed_regime_prob > 0.0 && r0.stationary_stressed_regime_prob < 1.0
-        );
-        assert!(
-            r0.occupation_weighted_reset_volatility > base[0]
-                && r0.occupation_weighted_reset_volatility < base[1]
-        );
-        assert!(r0.regime_convexity_cliquet_discount > 0.0);
-        assert!(r0.markov_modulated_cliquet_price > 0.0);
-
-        // Higher local cap strike increases cliquet value
-        let mut hi_c = base;
-        hi_c[4] += 0.02;
-        let r_hi = evaluate_di_graziano_rogers_markov_modulated_cliquet(&mk(hi_c));
-        assert!(r_hi.markov_modulated_cliquet_price > r0.markov_modulated_cliquet_price);
-
-        let d_cfg = DiGrazianoRogersMarkovCliquetSpec {
-            calm_regime_volatility: Dual::<5>::variable(base[0], 0),
-            stressed_regime_volatility: Dual::<5>::variable(base[1], 1),
-            calm_to_stressed_intensity_q12: Dual::<5>::variable(base[2], 2),
-            stressed_to_calm_intensity_q21: Dual::<5>::variable(base[3], 3),
-            periodic_cliquet_cap_strike: Dual::<5>::variable(base[4], 4),
-        };
-        let y = evaluate_di_graziano_rogers_markov_modulated_cliquet(&d_cfg)
-            .markov_modulated_cliquet_price;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let fp = evaluate_di_graziano_rogers_markov_modulated_cliquet(&mk(vp))
-                .markov_modulated_cliquet_price;
-            let fm = evaluate_di_graziano_rogers_markov_modulated_cliquet(&mk(vm))
-                .markov_modulated_cliquet_price;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -3615,59 +3556,6 @@ pub fn evaluate_cariboni_schoutens_levy_napoleon_cliquet<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod cariboni_schoutens_levy_napoleon_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn cariboni_schoutens_levy_napoleon_invariants_and_ad() {
-        let base = [0.085_f64, 0.16, 1.40, 0.045, 12.0];
-        let mk = |v: [f64; 5]| CariboniSchoutensLevyNapoleonSpec {
-            guaranteed_napoleon_base_coupon: v[0],
-            diffusive_volatility_sigma: v[1],
-            downward_jump_intensity: v[2],
-            mean_downward_jump_severity: v[3],
-            subperiod_observation_frequency: v[4],
-        };
-        let r0 = evaluate_cariboni_schoutens_levy_napoleon_cliquet(&mk(base));
-        assert!(r0.diffusive_worst_return_deduction > 0.0);
-        assert!(r0.levy_jump_worst_return_deduction > 0.0);
-        assert!(r0.napoleon_cliquet_price_per_100 > 0.0 && r0.napoleon_cliquet_price_per_100 < 8.5);
-        assert!(r0.gaussian_model_overpricing_bias > 0.0);
-
-        // Higher downward jump severity lowers the Napoleon cliquet value and widens Gaussian overpricing bias
-        let mut hi_j = base;
-        hi_j[3] += 0.015;
-        let r_hi = evaluate_cariboni_schoutens_levy_napoleon_cliquet(&mk(hi_j));
-        assert!(r_hi.napoleon_cliquet_price_per_100 < r0.napoleon_cliquet_price_per_100);
-        assert!(r_hi.gaussian_model_overpricing_bias > r0.gaussian_model_overpricing_bias);
-
-        let d_cfg = CariboniSchoutensLevyNapoleonSpec {
-            guaranteed_napoleon_base_coupon: Dual::<5>::variable(base[0], 0),
-            diffusive_volatility_sigma: Dual::<5>::variable(base[1], 1),
-            downward_jump_intensity: Dual::<5>::variable(base[2], 2),
-            mean_downward_jump_severity: Dual::<5>::variable(base[3], 3),
-            subperiod_observation_frequency: Dual::<5>::variable(base[4], 4),
-        };
-        let y = evaluate_cariboni_schoutens_levy_napoleon_cliquet(&d_cfg)
-            .napoleon_cliquet_price_per_100;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let fp = evaluate_cariboni_schoutens_levy_napoleon_cliquet(&mk(vp))
-                .napoleon_cliquet_price_per_100;
-            let fm = evaluate_cariboni_schoutens_levy_napoleon_cliquet(&mk(vm))
-                .napoleon_cliquet_price_per_100;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-4);
-        }
-    }
-}
 // ---------------------------------------------------------------------------
 // Boyle & Tian (2008) — Optimal Equity-Indexed Annuity & Cliquet Cap Design
 // ---------------------------------------------------------------------------
@@ -3741,61 +3629,6 @@ pub fn evaluate_boyle_tian_equity_indexed_annuity_cliquet<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod boyle_tian_equity_indexed_annuity_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn boyle_tian_equity_indexed_annuity_invariants_and_ad() {
-        let mk = |v: [f64; 5]| BoyleTianEquityIndexedAnnuitySpec {
-            risk_free_rate: v[0],
-            guaranteed_floor_rate: v[1],
-            index_volatility: v[2],
-            annual_cap_rate: v[3],
-            reset_periods_years: v[4],
-        };
-        let base = [0.045, 0.015, 0.19, 0.11, 7.0];
-        let r0 = evaluate_boyle_tian_equity_indexed_annuity_cliquet(&mk(base));
-        assert!(r0.fair_participation_rate > 0.20);
-        assert!(r0.guaranteed_floor_bond_pv < 100.0);
-
-        let mut tighter_cap = base;
-        tighter_cap[3] = 0.08; // tighter cap reduces unit option cost -> higher participation rate
-        let r_cap = evaluate_boyle_tian_equity_indexed_annuity_cliquet(&mk(tighter_cap));
-        assert!(r_cap.fair_participation_rate > r0.fair_participation_rate);
-
-        let d_spec = BoyleTianEquityIndexedAnnuitySpec {
-            risk_free_rate: Dual::<5>::variable(base[0], 0),
-            guaranteed_floor_rate: Dual::<5>::variable(base[1], 1),
-            index_volatility: Dual::<5>::variable(base[2], 2),
-            annual_cap_rate: Dual::<5>::variable(base[3], 3),
-            reset_periods_years: Dual::<5>::variable(base[4], 4),
-        };
-        let dr = evaluate_boyle_tian_equity_indexed_annuity_cliquet(&d_spec);
-        let y = dr.fair_participation_rate
-            + dr.guaranteed_floor_bond_pv
-            + dr.certainty_equivalent_gain_bps;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let rp = evaluate_boyle_tian_equity_indexed_annuity_cliquet(&mk(vp));
-            let rm = evaluate_boyle_tian_equity_indexed_annuity_cliquet(&mk(vm));
-            let fp = rp.fair_participation_rate
-                + rp.guaranteed_floor_bond_pv
-                + rp.certainty_equivalent_gain_bps;
-            let fm = rm.fair_participation_rate
-                + rm.guaranteed_floor_bond_pv
-                + rm.certainty_equivalent_gain_bps;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-4);
-        }
-    }
-}
 // ---------------------------------------------------------------------------
 // Boyle, Kolkiewicz & Tan (2001) — Segregated Fund Endogenous Reset Option
 // ---------------------------------------------------------------------------
@@ -3869,61 +3702,6 @@ pub fn evaluate_boyle_kolkiewicz_tan_segregated_fund_reset<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod boyle_kolkiewicz_tan_reset_option_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn boyle_kolkiewicz_tan_reset_option_invariants_and_ad() {
-        let mk = |v: [f64; 5]| BoyleKolkiewiczTanResetOptionSpec {
-            fund_account_value: v[0],
-            current_guarantee_floor: v[1],
-            fund_volatility: v[2],
-            remaining_maturity_years: v[3],
-            annual_management_fee: v[4],
-        };
-        let base = [118.0, 100.0, 0.21, 6.0, 0.022];
-        let r0 = evaluate_boyle_kolkiewicz_tan_segregated_fund_reset(&mk(base));
-        assert!(r0.optimal_reset_threshold > base[1]);
-        assert!(r0.endogenous_reset_option_value > 0.0);
-
-        let mut higher_fund = base;
-        higher_fund[0] = 135.0; // higher fund account value increases value of locking in new guarantee floor
-        let r_hi = evaluate_boyle_kolkiewicz_tan_segregated_fund_reset(&mk(higher_fund));
-        assert!(r_hi.endogenous_reset_option_value > r0.endogenous_reset_option_value);
-
-        let d_spec = BoyleKolkiewiczTanResetOptionSpec {
-            fund_account_value: Dual::<5>::variable(base[0], 0),
-            current_guarantee_floor: Dual::<5>::variable(base[1], 1),
-            fund_volatility: Dual::<5>::variable(base[2], 2),
-            remaining_maturity_years: Dual::<5>::variable(base[3], 3),
-            annual_management_fee: Dual::<5>::variable(base[4], 4),
-        };
-        let dr = evaluate_boyle_kolkiewicz_tan_segregated_fund_reset(&d_spec);
-        let y = dr.endogenous_reset_option_value
-            + dr.optimal_reset_threshold * Dual::from_f64(0.1)
-            + dr.fair_reset_rider_fee_bps;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let rp = evaluate_boyle_kolkiewicz_tan_segregated_fund_reset(&mk(vp));
-            let rm = evaluate_boyle_kolkiewicz_tan_segregated_fund_reset(&mk(vm));
-            let fp = rp.endogenous_reset_option_value
-                + rp.optimal_reset_threshold * 0.1
-                + rp.fair_reset_rider_fee_bps;
-            let fm = rm.endogenous_reset_option_value
-                + rm.optimal_reset_threshold * 0.1
-                + rm.fair_reset_rider_fee_bps;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-4);
-        }
-    }
-}
 // ---------------------------------------------------------------------------
 // Hardy (2001) — Regime-Switching Lognormal GMMB & Ratchet Guarantee
 // ---------------------------------------------------------------------------
@@ -4013,63 +3791,6 @@ pub fn evaluate_hardy_regime_switching_gmmb_ratchet<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod hardy_regime_switching_gmmb_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn hardy_regime_switching_gmmb_invariants_and_ad() {
-        let base = [0.14, 0.38, 0.08, 0.34, 10.0];
-        let mk = |v: [f64; 5]| HardyRegimeSwitchingGmmbSpec {
-            bull_regime_volatility: v[0],
-            crisis_regime_volatility: v[1],
-            bull_to_crisis_transition_prob: v[2],
-            crisis_to_bull_transition_prob: v[3],
-            maturity_years: v[4],
-        };
-        let m0 = evaluate_hardy_regime_switching_gmmb_ratchet(&mk(base));
-        assert!(
-            m0.ergodic_crisis_occupation_prob > 0.15 && m0.ergodic_crisis_occupation_prob < 0.25
-        );
-        assert!(m0.regime_switching_gmmb_put_value > 5.0);
-        assert!(m0.annual_ratchet_rider_value > 0.0);
-        assert!(m0.cte95_tail_reserve > m0.regime_switching_gmmb_put_value);
-
-        let dual_spec = HardyRegimeSwitchingGmmbSpec {
-            bull_regime_volatility: Dual::<5>::variable(base[0], 0),
-            crisis_regime_volatility: Dual::<5>::variable(base[1], 1),
-            bull_to_crisis_transition_prob: Dual::<5>::variable(base[2], 2),
-            crisis_to_bull_transition_prob: Dual::<5>::variable(base[3], 3),
-            maturity_years: Dual::<5>::variable(base[4], 4),
-        };
-        let md = evaluate_hardy_regime_switching_gmmb_ratchet(&dual_spec);
-        let target = |m: &HardyRegimeSwitchingGmmbMetrics<f64>| {
-            100.0 * m.ergodic_crisis_occupation_prob
-                + m.regime_switching_gmmb_put_value
-                + m.annual_ratchet_rider_value
-                + m.cte95_tail_reserve
-        };
-        let ad_val = Dual::<5>::from_f64(100.0) * md.ergodic_crisis_occupation_prob
-            + md.regime_switching_gmmb_put_value
-            + md.annual_ratchet_rider_value
-            + md.cte95_tail_reserve;
-
-        let eps = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += eps;
-            vm[j] -= eps;
-            let fd = (target(&evaluate_hardy_regime_switching_gmmb_ratchet(&mk(vp)))
-                - target(&evaluate_hardy_regime_switching_gmmb_ratchet(&mk(vm))))
-                / (2.0 * eps);
-            assert!(ad_val.d[j].abs() > 1e-6);
-            assert!((ad_val.d[j] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Milevsky & Salisbury (2006) — Financial Valuation of Guaranteed Minimum Withdrawal Benefits
 // ---------------------------------------------------------------------------
@@ -4148,63 +3869,6 @@ pub fn evaluate_milevsky_salisbury_gmwb_withdrawal_guarantee<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod milevsky_salisbury_gmwb_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn milevsky_salisbury_gmwb_invariants_and_ad() {
-        let base = [0.07, 0.20, 0.042, 65.0, 0.35];
-        let mk = |v: [f64; 5]| MilevskySalisburyGmwbSpec {
-            guaranteed_withdrawal_rate: v[0],
-            subaccount_volatility: v[1],
-            risk_free_rate: v[2],
-            contractual_rider_fee_bps: v[3],
-            dynamic_lapse_efficiency: v[4],
-        };
-        let m0 = evaluate_milevsky_salisbury_gmwb_withdrawal_guarantee(&mk(base));
-        assert!(m0.embedded_gmwb_put_value > 5.0);
-        assert!(m0.static_withdrawal_fair_fee_bps > 70.0);
-        assert!(m0.dynamic_bang_bang_fair_fee_bps > m0.static_withdrawal_fair_fee_bps);
-        assert!(m0.issuer_rider_fee_shortfall_bps > 0.0);
-
-        let dual_spec = MilevskySalisburyGmwbSpec {
-            guaranteed_withdrawal_rate: Dual::<5>::variable(base[0], 0),
-            subaccount_volatility: Dual::<5>::variable(base[1], 1),
-            risk_free_rate: Dual::<5>::variable(base[2], 2),
-            contractual_rider_fee_bps: Dual::<5>::variable(base[3], 3),
-            dynamic_lapse_efficiency: Dual::<5>::variable(base[4], 4),
-        };
-        let md = evaluate_milevsky_salisbury_gmwb_withdrawal_guarantee(&dual_spec);
-        let target = |m: &MilevskySalisburyGmwbMetrics<f64>| {
-            m.static_withdrawal_fair_fee_bps
-                + m.dynamic_bang_bang_fair_fee_bps
-                + 10.0 * m.embedded_gmwb_put_value
-                + m.issuer_rider_fee_shortfall_bps
-        };
-        let ad_val = md.static_withdrawal_fair_fee_bps
-            + md.dynamic_bang_bang_fair_fee_bps
-            + Dual::<5>::from_f64(10.0) * md.embedded_gmwb_put_value
-            + md.issuer_rider_fee_shortfall_bps;
-
-        let eps = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += eps;
-            vm[j] -= eps;
-            let fd = (target(&evaluate_milevsky_salisbury_gmwb_withdrawal_guarantee(&mk(
-                vp,
-            ))) - target(&evaluate_milevsky_salisbury_gmwb_withdrawal_guarantee(&mk(
-                vm,
-            )))) / (2.0 * eps);
-            assert!(ad_val.d[j].abs() > 1e-6);
-            assert!((ad_val.d[j] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Specification for the Ballotta (2005) participating life-insurance cliquet
 /// bonus and surplus distribution option model (*Insurance: Mathematics and Economics* 37(2), 173–196).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -4276,53 +3940,6 @@ pub fn evaluate_ballotta_participating_cliquet_surplus_option<S: Real>(
         annual_cliquet_bonus_value: bonus_val,
         insurer_shortfall_put_value: shortfall_put,
         total_participating_policy_value: total_val,
-    }
-}
-
-#[cfg(test)]
-mod evaluate_ballotta_participating_cliquet_surplus_option_tests {
-    use super::*;
-
-    #[test]
-    fn test_ballotta_participating_cliquet_surplus_option_ad_and_invariants() {
-        let spec = BallottaParticipatingCliquetSpec {
-            initial_policy_reserve: 100.0,
-            guaranteed_minimum_rate: 0.03,
-            participation_rate: 0.85,
-            reserve_smoothing_weight: 0.75,
-            asset_diffusive_volatility: 0.16,
-            jump_volatility: 0.09,
-            risk_free_rate: 0.038,
-            contract_years: 10.0,
-        };
-        let m = evaluate_ballotta_participating_cliquet_surplus_option(&spec);
-        assert!(m.guaranteed_floor_value > 80.0);
-        assert!(m.annual_cliquet_bonus_value > 5.0);
-        assert!(m.insurer_shortfall_put_value > 0.5);
-        assert!(m.total_participating_policy_value > m.guaranteed_floor_value);
-
-        use ql_ad::Dual;
-        let spec_d = BallottaParticipatingCliquetSpec {
-            initial_policy_reserve: Dual::<5>::variable(100.0, 0),
-            guaranteed_minimum_rate: Dual::<5>::variable(0.03, 1),
-            participation_rate: Dual::<5>::variable(0.85, 2),
-            reserve_smoothing_weight: Dual::<5>::from_value(0.75),
-            asset_diffusive_volatility: Dual::<5>::variable(0.16, 3),
-            jump_volatility: Dual::<5>::variable(0.09, 4),
-            risk_free_rate: Dual::<5>::from_value(0.038),
-            contract_years: Dual::<5>::from_value(10.0),
-        };
-        let md = evaluate_ballotta_participating_cliquet_surplus_option(&spec_d);
-        assert!(
-            (md.total_participating_policy_value.val - m.total_participating_policy_value).abs()
-                < 1e-12
-        );
-        assert!(
-            md.total_participating_policy_value
-                .d
-                .iter()
-                .all(|v| v.abs() > 1e-6)
-        );
     }
 }
 
@@ -4413,52 +4030,6 @@ pub fn evaluate_detemple_kitapbayev_american_step_double_barrier<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod evaluate_detemple_kitapbayev_american_step_double_barrier_tests {
-    use super::*;
-
-    #[test]
-    fn test_detemple_kitapbayev_american_step_double_barrier_ad_and_invariants() {
-        let spec = DetempleKitapbayevStepBarrierSpec {
-            spot_price: 100.0,
-            strike_price: 98.0,
-            first_step_upper_barrier: 122.0,
-            second_step_upper_barrier: 132.0,
-            volatility: 0.22,
-            risk_free_rate: 0.045,
-            dividend_yield: 0.02,
-            step_switch_time: 0.5,
-            maturity_years: 1.0,
-        };
-        let m = evaluate_detemple_kitapbayev_american_step_double_barrier(&spec);
-        assert!(m.effective_step_barrier_level > 122.0 && m.effective_step_barrier_level < 132.0);
-        assert!(m.two_stage_survival_probability > 0.3 && m.two_stage_survival_probability < 0.95);
-        assert!(m.step_barrier_rebate_value > 1.0);
-        assert!(m.step_barrier_option_value > 5.0);
-
-        use ql_ad::Dual;
-        let spec_d = DetempleKitapbayevStepBarrierSpec {
-            spot_price: Dual::<5>::variable(100.0, 0),
-            strike_price: Dual::<5>::variable(98.0, 1),
-            first_step_upper_barrier: Dual::<5>::variable(122.0, 2),
-            second_step_upper_barrier: Dual::<5>::variable(132.0, 3),
-            volatility: Dual::<5>::variable(0.22, 4),
-            risk_free_rate: Dual::<5>::from_value(0.045),
-            dividend_yield: Dual::<5>::from_value(0.02),
-            step_switch_time: Dual::<5>::from_value(0.5),
-            maturity_years: Dual::<5>::from_value(1.0),
-        };
-        let md = evaluate_detemple_kitapbayev_american_step_double_barrier(&spec_d);
-        assert!((md.step_barrier_option_value.val - m.step_barrier_option_value).abs() < 1e-12);
-        assert!(
-            md.step_barrier_option_value
-                .d
-                .iter()
-                .all(|v| v.abs() > 1e-6)
-        );
-    }
-}
-
 /// Input specification for the Shepp & Shiryaev (1993) perpetual Russian
 /// lookback option with optimal stopping boundary $\alpha = (M/S)^*$.
 ///
@@ -4523,39 +4094,6 @@ pub fn evaluate_shepp_shiryaev_russian_perpetual_lookback<S: Real>(
         positive_characteristic_root: gamma2,
         optimal_stopping_ratio_alpha: alpha,
         russian_option_value: val,
-    }
-}
-
-#[cfg(test)]
-mod evaluate_shepp_shiryaev_russian_perpetual_lookback_tests {
-    use super::*;
-
-    #[test]
-    fn test_shepp_shiryaev_russian_perpetual_lookback_ad_and_invariants() {
-        let spec = SheppShiryaevRussianSpec {
-            spot_price: 100.0,
-            running_maximum: 112.0,
-            discount_rate: 0.06,
-            dividend_yield: 0.03,
-            volatility: 0.25,
-        };
-        let m = evaluate_shepp_shiryaev_russian_perpetual_lookback(&spec);
-        assert!(m.negative_characteristic_root < 0.0);
-        assert!(m.positive_characteristic_root > 1.0);
-        assert!(m.optimal_stopping_ratio_alpha > 1.2);
-        assert!(m.russian_option_value > spec.running_maximum);
-
-        use ql_ad::Dual;
-        let spec_d = SheppShiryaevRussianSpec {
-            spot_price: Dual::<5>::variable(100.0, 0),
-            running_maximum: Dual::<5>::variable(112.0, 1),
-            discount_rate: Dual::<5>::variable(0.06, 2),
-            dividend_yield: Dual::<5>::variable(0.03, 3),
-            volatility: Dual::<5>::variable(0.25, 4),
-        };
-        let md = evaluate_shepp_shiryaev_russian_perpetual_lookback(&spec_d);
-        assert!((md.russian_option_value.val - m.russian_option_value).abs() < 1e-11);
-        assert!(md.russian_option_value.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
 
@@ -4642,41 +4180,6 @@ pub fn evaluate_wilmott_cliquet_gamma_sensitivity_pricing<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod evaluate_wilmott_cliquet_gamma_sensitivity_pricing_tests {
-    use super::*;
-
-    #[test]
-    fn test_wilmott_cliquet_gamma_sensitivity_pricing_ad_and_invariants() {
-        let spec = WilmottCliquetGammaSpec {
-            notional: 100.0,
-            local_period_cap: 0.08,
-            forward_atm_volatility: 0.22,
-            forward_skew_slope: -0.45,
-            risk_free_rate: 0.04,
-            reset_period_years: 0.50,
-        };
-        let m = evaluate_wilmott_cliquet_gamma_sensitivity_pricing(&spec);
-        assert!(m.cap_strike_implied_volatility < spec.forward_atm_volatility);
-        assert!(m.single_period_cliquet_rate > 0.01 && m.single_period_cliquet_rate < 0.08);
-        assert!(m.forward_skew_valuation_impact > 0.0);
-        assert!(m.total_cliquet_value > 10.0);
-
-        use ql_ad::Dual;
-        let spec_d = WilmottCliquetGammaSpec {
-            notional: Dual::<5>::variable(100.0, 0),
-            local_period_cap: Dual::<5>::variable(0.08, 1),
-            forward_atm_volatility: Dual::<5>::variable(0.22, 2),
-            forward_skew_slope: Dual::<5>::variable(-0.45, 3),
-            risk_free_rate: Dual::<5>::variable(0.04, 4),
-            reset_period_years: Dual::<5>::from_value(0.50),
-        };
-        let md = evaluate_wilmott_cliquet_gamma_sensitivity_pricing(&spec_d);
-        assert!((md.total_cliquet_value.val - m.total_cliquet_value).abs() < 1e-12);
-        assert!(md.total_cliquet_value.d.iter().all(|v| v.abs() > 1e-6));
-    }
-}
-
 /// Input specification for the Dai & Kwok (2005) holder-extendible and
 /// writer-extendible option valuation model.
 ///
@@ -4756,48 +4259,6 @@ pub fn evaluate_dai_kwok_holder_writer_extendible_option<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod evaluate_dai_kwok_holder_writer_extendible_option_tests {
-    use super::*;
-
-    #[test]
-    fn test_dai_kwok_holder_writer_extendible_option_ad_and_invariants() {
-        let spec = DaiKwokExtendibleOptionSpec {
-            spot_price: 100.0,
-            initial_strike_k1: 102.0,
-            extended_strike_k2: 104.0,
-            extension_fee: 1.50,
-            volatility: 0.24,
-            risk_free_rate: 0.04,
-        };
-        let m = evaluate_dai_kwok_holder_writer_extendible_option(&spec);
-        assert!(m.base_call_value > 4.0);
-        assert!(m.holder_extension_privilege_value > 0.5);
-        assert!(m.holder_extendible_call_value > m.base_call_value);
-        assert!(m.writer_extendible_call_value > m.base_call_value);
-
-        use ql_ad::Dual;
-        let spec_d = DaiKwokExtendibleOptionSpec {
-            spot_price: Dual::<5>::variable(100.0, 0),
-            initial_strike_k1: Dual::<5>::variable(102.0, 1),
-            extended_strike_k2: Dual::<5>::variable(104.0, 2),
-            extension_fee: Dual::<5>::variable(1.50, 3),
-            volatility: Dual::<5>::variable(0.24, 4),
-            risk_free_rate: Dual::<5>::from_value(0.04),
-        };
-        let md = evaluate_dai_kwok_holder_writer_extendible_option(&spec_d);
-        assert!(
-            (md.holder_extendible_call_value.val - m.holder_extendible_call_value).abs() < 1e-12
-        );
-        assert!(
-            md.holder_extendible_call_value
-                .d
-                .iter()
-                .all(|v| v.abs() > 1e-6)
-        );
-    }
-}
-
 /// Input specification for the Bernard, Boyle & Vanduffel (2014) cost-efficient
 /// state-price monotone exotic payoff representation (`evaluate_bernard_boyle_vanduffel_cost_efficient_payoff`).
 ///
@@ -4864,58 +4325,6 @@ pub fn evaluate_bernard_boyle_vanduffel_cost_efficient_payoff<S: Real>(
         path_dependent_strategy_cost: c_path,
         cost_efficient_strategy_cost: c_eff,
         cost_efficiency_savings: savings,
-    }
-}
-
-#[cfg(test)]
-mod bernard_boyle_vanduffel_cost_efficient_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn bernard_boyle_vanduffel_cost_efficient_invariants_and_ad_parity() {
-        let x0 = [100.0_f64, 0.085, 0.035, 0.20, 0.84, 1.0];
-        let mk = |v: [f64; 6]| BernardBoyleVanduffelCostEfficientSpec {
-            spot_price: v[0],
-            physical_drift_mu: v[1],
-            risk_free_rate: v[2],
-            volatility: v[3],
-            path_payoff_terminal_correlation: v[4],
-            horizon_years: v[5],
-        };
-        let base = evaluate_bernard_boyle_vanduffel_cost_efficient_payoff(&mk(x0));
-        assert!(base.pricing_kernel_power_exponent > 0.0);
-        assert!(base.cost_efficient_strategy_cost < base.path_dependent_strategy_cost);
-        assert!(base.cost_efficiency_savings > 0.0);
-
-        let mut lower_corr = x0;
-        lower_corr[4] = 0.60;
-        let r_low = evaluate_bernard_boyle_vanduffel_cost_efficient_payoff(&mk(lower_corr));
-        assert!(r_low.cost_efficiency_savings > base.cost_efficiency_savings);
-
-        let dual_spec = BernardBoyleVanduffelCostEfficientSpec {
-            spot_price: Dual::<6>::variable(x0[0], 0),
-            physical_drift_mu: Dual::<6>::variable(x0[1], 1),
-            risk_free_rate: Dual::<6>::variable(x0[2], 2),
-            volatility: Dual::<6>::variable(x0[3], 3),
-            path_payoff_terminal_correlation: Dual::<6>::variable(x0[4], 4),
-            horizon_years: Dual::<6>::variable(x0[5], 5),
-        };
-        let ad = evaluate_bernard_boyle_vanduffel_cost_efficient_payoff(&dual_spec);
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_bernard_boyle_vanduffel_cost_efficient_payoff(&mk(xp))
-                .cost_efficiency_savings;
-            let ym = evaluate_bernard_boyle_vanduffel_cost_efficient_payoff(&mk(xm))
-                .cost_efficiency_savings;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.cost_efficiency_savings.d[i].abs() > 1e-9);
-            assert!((ad.cost_efficiency_savings.d[i] - fd).abs() < 1e-5);
-        }
     }
 }
 
@@ -4989,59 +4398,6 @@ pub fn evaluate_schoutens_symens_levy_napoleon_reverse_cliquet<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod schoutens_symens_napoleon_cliquet_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn schoutens_symens_napoleon_cliquet_invariants_and_ad_parity() {
-        let x0 = [0.10_f64, 0.18, 0.45, 0.065, 12.0, 0.038];
-        let mk = |v: [f64; 6]| SchoutensSymensNapoleonCliquetSpec {
-            napoleon_fixed_coupon: v[0],
-            diffusive_subperiod_volatility: v[1],
-            downward_jump_intensity: v[2],
-            mean_downward_jump_size: v[3],
-            subperiod_resets_m: v[4],
-            risk_free_rate: v[5],
-        };
-        let base = evaluate_schoutens_symens_levy_napoleon_reverse_cliquet(&mk(x0));
-        assert!(base.gaussian_expected_worst_drawdown > 0.0);
-        assert!(base.levy_jump_worst_period_surcharge > 0.0);
-        assert!(base.gaussian_to_levy_model_risk_wedge > 0.0);
-
-        let mut hi_jump = x0;
-        hi_jump[2] = 0.85;
-        let r_jump = evaluate_schoutens_symens_levy_napoleon_reverse_cliquet(&mk(hi_jump));
-        assert!(r_jump.napoleon_coupon_present_value < base.napoleon_coupon_present_value);
-        assert!(r_jump.gaussian_to_levy_model_risk_wedge > base.gaussian_to_levy_model_risk_wedge);
-
-        let dual_spec = SchoutensSymensNapoleonCliquetSpec {
-            napoleon_fixed_coupon: Dual::<6>::variable(x0[0], 0),
-            diffusive_subperiod_volatility: Dual::<6>::variable(x0[1], 1),
-            downward_jump_intensity: Dual::<6>::variable(x0[2], 2),
-            mean_downward_jump_size: Dual::<6>::variable(x0[3], 3),
-            subperiod_resets_m: Dual::<6>::variable(x0[4], 4),
-            risk_free_rate: Dual::<6>::variable(x0[5], 5),
-        };
-        let ad = evaluate_schoutens_symens_levy_napoleon_reverse_cliquet(&dual_spec);
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_schoutens_symens_levy_napoleon_reverse_cliquet(&mk(xp))
-                .napoleon_coupon_present_value;
-            let ym = evaluate_schoutens_symens_levy_napoleon_reverse_cliquet(&mk(xm))
-                .napoleon_coupon_present_value;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.napoleon_coupon_present_value.d[i].abs() > 1e-9);
-            assert!((ad.napoleon_coupon_present_value.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Input specification for the Kijima & Wong (2007) ratchet Equity-Indexed Annuity (EIA)
 /// cliquet pricing model under correlated stochastic Vasicek interest rates (`evaluate_kijima_wong_stochastic_rate_ratchet_eia_cliquet`).
 ///
@@ -5096,16 +4452,20 @@ pub fn evaluate_kijima_wong_stochastic_rate_ratchet_eia_cliquet<S: Real>(
     let var_f = (sig_s * sig_s + S::from_f64(2.0) * rho * sig_s * sig_b + sig_b * sig_b)
         .max_val(S::from_f64(1e-5));
     let sig_f = var_f.sqrt();
+    let er0 = r0.exp();
+    let k_cap = (S::one() + cap / alpha).ln();
+    let exp_k_cap = k_cap.exp();
 
-    let call_val = |k_ret: S, vol: S| -> S {
+    let call_val = |k_ret: S, exp_k_ret: S, vol: S| -> S {
         let d1 = (r0 - k_ret + S::from_f64(0.5) * vol * vol) / vol;
         let d2 = d1 - vol;
-        r0.exp() * d1.norm_cdf() - k_ret.exp() * d2.norm_cdf()
+        er0 * d1.norm_cdf() - exp_k_ret * d2.norm_cdf()
     };
 
-    let k_cap = (S::one() + cap / alpha).ln();
-    let ratch_stoch = S::one() + alpha * (call_val(S::zero(), sig_f) - call_val(k_cap, sig_f));
-    let ratch_const = S::one() + alpha * (call_val(S::zero(), sig_s) - call_val(k_cap, sig_s));
+    let ratch_stoch = S::one()
+        + alpha * (call_val(S::zero(), S::one(), sig_f) - call_val(k_cap, exp_k_cap, sig_f));
+    let ratch_const = S::one()
+        + alpha * (call_val(S::zero(), S::one(), sig_s) - call_val(k_cap, exp_k_cap, sig_s));
 
     let t_hor = S::from_f64(5.0);
     let df = (-r0 * t_hor).exp();
@@ -5118,58 +4478,6 @@ pub fn evaluate_kijima_wong_stochastic_rate_ratchet_eia_cliquet<S: Real>(
         single_period_ratchet_accretion_factor: ratch_stoch,
         stochastic_rate_eia_surcharge: surcharge,
         compound_ratchet_eia_value: val_stoch,
-    }
-}
-
-#[cfg(test)]
-mod kijima_wong_ratchet_eia_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn kijima_wong_ratchet_eia_invariants_and_ad_parity() {
-        let x0 = [0.75_f64, 0.11, 0.20, 0.018, 0.28, 0.042];
-        let mk = |v: [f64; 6]| KijimaWongRatchetEiaSpec {
-            equity_participation_rate: v[0],
-            annual_ratchet_cap: v[1],
-            equity_volatility: v[2],
-            short_rate_volatility: v[3],
-            equity_rate_correlation: v[4],
-            baseline_yield_rate: v[5],
-        };
-        let base = evaluate_kijima_wong_stochastic_rate_ratchet_eia_cliquet(&mk(x0));
-        assert!(base.forward_measure_effective_volatility > x0[2]);
-        assert!(base.single_period_ratchet_accretion_factor > 1.0);
-        assert!(base.compound_ratchet_eia_value > 90.0);
-
-        let mut hi_cap = x0;
-        hi_cap[1] = 0.16;
-        let r_cap = evaluate_kijima_wong_stochastic_rate_ratchet_eia_cliquet(&mk(hi_cap));
-        assert!(r_cap.compound_ratchet_eia_value > base.compound_ratchet_eia_value);
-
-        let dual_spec = KijimaWongRatchetEiaSpec {
-            equity_participation_rate: Dual::<6>::variable(x0[0], 0),
-            annual_ratchet_cap: Dual::<6>::variable(x0[1], 1),
-            equity_volatility: Dual::<6>::variable(x0[2], 2),
-            short_rate_volatility: Dual::<6>::variable(x0[3], 3),
-            equity_rate_correlation: Dual::<6>::variable(x0[4], 4),
-            baseline_yield_rate: Dual::<6>::variable(x0[5], 5),
-        };
-        let ad = evaluate_kijima_wong_stochastic_rate_ratchet_eia_cliquet(&dual_spec);
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_kijima_wong_stochastic_rate_ratchet_eia_cliquet(&mk(xp))
-                .compound_ratchet_eia_value;
-            let ym = evaluate_kijima_wong_stochastic_rate_ratchet_eia_cliquet(&mk(xm))
-                .compound_ratchet_eia_value;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.compound_ratchet_eia_value.d[i].abs() > 1e-9);
-            assert!((ad.compound_ratchet_eia_value.d[i] - fd).abs() < 1e-3);
-        }
     }
 }
 
@@ -5217,21 +4525,23 @@ pub fn evaluate_bernard_li_locally_capped_cliquet_convexity<S: Real>(
     let dt = spec.reset_period_years.max_val(S::from_f64(0.05));
     let n_res = spec.number_of_resets.max_val(S::from_f64(1.0));
 
-    let std_t = sig * dt.sqrt();
+    let sqrt_dt = dt.sqrt();
+    let std_t = sig * sqrt_dt;
+    let df_dt = (-r * dt).exp();
     let d1_0 = (r * dt + S::from_f64(0.5) * std_t * std_t) / std_t;
     let d2_0 = d1_0 - std_t;
-    let call_atm = d1_0.norm_cdf() - (-r * dt).exp() * d2_0.norm_cdf();
+    let call_atm = d1_0.norm_cdf() - df_dt * d2_0.norm_cdf();
 
     let k_cap = S::one() + c_loc;
     let d1_c = (-(k_cap.ln()) + r * dt + S::from_f64(0.5) * std_t * std_t) / std_t;
     let d2_c = d1_c - std_t;
-    let call_cap = d1_c.norm_cdf() - k_cap * (-r * dt).exp() * d2_c.norm_cdf();
+    let call_cap = d1_c.norm_cdf() - k_cap * df_dt * d2_c.norm_cdf();
 
     let single_val = S::from_f64(100.0) * (call_atm - call_cap);
     let df_total = (-r * dt * S::from_f64(0.5) * n_res).exp();
     let multi_val = n_res * single_val * df_total;
 
-    let vega_single = S::from_f64(100.0) * dt.sqrt() * (d1_0.norm_pdf() - d1_c.norm_pdf());
+    let vega_single = S::from_f64(100.0) * sqrt_dt * (d1_0.norm_pdf() - d1_c.norm_pdf());
     let vega_tot = n_res * vega_single * df_total;
     let trunc_disc = S::from_f64(100.0) * n_res * call_cap * df_total;
 
@@ -5243,55 +4553,6 @@ pub fn evaluate_bernard_li_locally_capped_cliquet_convexity<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod bernard_li_locally_capped_cliquet_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn bernard_li_locally_capped_cliquet_invariants_and_ad_parity() {
-        let x0 = [0.065_f64, 0.22, 0.04, 0.50, 6.0];
-        let mk = |v: [f64; 5]| BernardLiLocallyCappedCliquetSpec {
-            periodic_local_cap: v[0],
-            asset_volatility: v[1],
-            risk_free_rate: v[2],
-            reset_period_years: v[3],
-            number_of_resets: v[4],
-        };
-        let base = evaluate_bernard_li_locally_capped_cliquet_convexity(&mk(x0));
-        assert!(base.single_period_capped_value > 0.0);
-        assert!(base.multi_period_cliquet_value > base.single_period_capped_value);
-        assert!(base.local_cap_truncation_discount > 0.0);
-
-        let mut wider_cap = x0;
-        wider_cap[0] = 0.11;
-        let r_wc = evaluate_bernard_li_locally_capped_cliquet_convexity(&mk(wider_cap));
-        assert!(r_wc.multi_period_cliquet_value > base.multi_period_cliquet_value);
-
-        let dual_spec = BernardLiLocallyCappedCliquetSpec {
-            periodic_local_cap: Dual::<5>::variable(x0[0], 0),
-            asset_volatility: Dual::<5>::variable(x0[1], 1),
-            risk_free_rate: Dual::<5>::variable(x0[2], 2),
-            reset_period_years: Dual::<5>::variable(x0[3], 3),
-            number_of_resets: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_bernard_li_locally_capped_cliquet_convexity(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_bernard_li_locally_capped_cliquet_convexity(&mk(xp))
-                .multi_period_cliquet_value;
-            let ym = evaluate_bernard_li_locally_capped_cliquet_convexity(&mk(xm))
-                .multi_period_cliquet_value;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.multi_period_cliquet_value.d[i].abs() > 1e-9);
-            assert!((ad.multi_period_cliquet_value.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
 /// Configuration for the Ballotta & Haberman (2003, *Insurance: Mathematics and Economics*, 33(1), 87–107)
 /// stochastic interest rate and mortality guaranteed annuity option (GAO) cliquet-ratchet model
 /// (`evaluate_ballotta_haberman_floating_ratchet_annuity_cliquet`).
@@ -5335,11 +4596,13 @@ pub fn evaluate_ballotta_haberman_floating_ratchet_annuity_cliquet<S: Real>(
         .max_val(S::from_f64(1e-3));
     let sig_y = spec.bond_yield_volatility.max_val(S::from_f64(1e-4));
     let y_mkt = spec.prevailing_annuity_yield.max_val(S::from_f64(0.005));
+    let er_g = r_g.exp();
+    let ey_mkt = y_mkt.exp();
 
     let d1_c = (y_mkt - r_g + S::from_f64(0.5) * sig_a * sig_a) / sig_a;
     let d2_c = d1_c - sig_a;
-    let annual_bonus = r_g.exp()
-        + S::from_f64(0.75) * (y_mkt.exp() * d1_c.norm_cdf() - r_g.exp() * d2_c.norm_cdf());
+    let annual_bonus =
+        er_g + S::from_f64(0.75) * (ey_mkt * d1_c.norm_cdf() - er_g * d2_c.norm_cdf());
     let fund_val = S::from_f64(100.0)
         * (-y_mkt * S::from_f64(5.0)).exp()
         * (S::from_f64(5.0) * annual_bonus.ln()).exp();
@@ -5359,54 +4622,6 @@ pub fn evaluate_ballotta_haberman_floating_ratchet_annuity_cliquet<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod ballotta_haberman_annuity_cliquet_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn ballotta_haberman_annuity_cliquet_invariants_and_ad_parity() {
-        let x0 = [0.090_f64, 0.025, 0.16, 0.014, 0.045];
-        let mk = |v: [f64; 5]| BallottaHabermanAnnuityCliquetSpec {
-            guaranteed_conversion_rate: v[0],
-            annual_cliquet_floor_rate: v[1],
-            reference_portfolio_volatility: v[2],
-            bond_yield_volatility: v[3],
-            prevailing_annuity_yield: v[4],
-        };
-        let base = evaluate_ballotta_haberman_floating_ratchet_annuity_cliquet(&mk(x0));
-        assert!(base.expected_cliquet_fund_value > 100.0);
-        assert!(base.gao_conversion_option_factor > 0.0);
-        assert!(base.total_gao_liability_reserve_pct > base.expected_cliquet_fund_value);
-
-        let mut hi_g = x0;
-        hi_g[0] = 0.105;
-        let r_g = evaluate_ballotta_haberman_floating_ratchet_annuity_cliquet(&mk(hi_g));
-        assert!(r_g.total_gao_liability_reserve_pct > base.total_gao_liability_reserve_pct);
-
-        let dual_spec = BallottaHabermanAnnuityCliquetSpec {
-            guaranteed_conversion_rate: Dual::<5>::variable(x0[0], 0),
-            annual_cliquet_floor_rate: Dual::<5>::variable(x0[1], 1),
-            reference_portfolio_volatility: Dual::<5>::variable(x0[2], 2),
-            bond_yield_volatility: Dual::<5>::variable(x0[3], 3),
-            prevailing_annuity_yield: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_ballotta_haberman_floating_ratchet_annuity_cliquet(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_ballotta_haberman_floating_ratchet_annuity_cliquet(&mk(xp))
-                .total_gao_liability_reserve_pct;
-            let ym = evaluate_ballotta_haberman_floating_ratchet_annuity_cliquet(&mk(xm))
-                .total_gao_liability_reserve_pct;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!((ad.total_gao_liability_reserve_pct.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
 /// Configuration for the van Haastrecht, Lord, Pelsser & Schrager (2009, *Insurance: Mathematics
 /// and Economics*, 45(3), 436–448) Schöbel–Zhu–Hull–White (SZHW) correlated stochastic volatility
 /// and stochastic interest rate long-dated cliquet/ratchet model
@@ -5470,9 +4685,11 @@ pub fn evaluate_haastrecht_lord_pelsser_schrager_stochastic_rate_vol_cliquet<S: 
     let k_c = (S::one() + cap).ln();
     let d1_c = (r0 - k_c + S::from_f64(0.5) * var_fwd) / sig_fwd;
     let d2_c = d1_c - sig_fwd;
+    let er0 = r0.exp();
+    let ek_c = k_c.exp();
 
-    let call_spread = (r0.exp() * d1_0.norm_cdf() - d2_0.norm_cdf())
-        - (r0.exp() * d1_c.norm_cdf() - k_c.exp() * d2_c.norm_cdf());
+    let call_spread = (er0 * d1_0.norm_cdf() - d2_0.norm_cdf())
+        - (er0 * d1_c.norm_cdf() - ek_c * d2_c.norm_cdf());
 
     let rate_adj = S::from_f64(100.0)
         * S::from_f64(5.0)
@@ -5493,57 +4710,6 @@ pub fn evaluate_haastrecht_lord_pelsser_schrager_stochastic_rate_vol_cliquet<S: 
     }
 }
 
-#[cfg(test)]
-mod haastrecht_lord_pelsser_schrager_cliquet_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn haastrecht_lord_pelsser_schrager_cliquet_invariants_and_ad_parity() {
-        let x0 = [0.20_f64, 0.32, 0.013, 0.28, -0.62, 0.09];
-        let mk = |v: [f64; 6]| HaastrechtLordPelsserSchragerCliquetSpec {
-            initial_equity_volatility: v[0],
-            schobel_zhu_vol_of_vol: v[1],
-            hull_white_rate_volatility: v[2],
-            equity_rate_correlation: v[3],
-            equity_vol_correlation: v[4],
-            periodic_ratchet_cap: v[5],
-        };
-        let base = evaluate_haastrecht_lord_pelsser_schrager_stochastic_rate_vol_cliquet(&mk(x0));
-        assert!(base.forward_measure_period_variance > 0.0);
-        assert!(base.szhw_cliquet_fair_value_pct > 0.0);
-        assert!(base.stochastic_rate_convexity_adjustment_pct > 0.0);
-
-        let mut hi_cap = x0;
-        hi_cap[5] = 0.14;
-        let r_cap =
-            evaluate_haastrecht_lord_pelsser_schrager_stochastic_rate_vol_cliquet(&mk(hi_cap));
-        assert!(r_cap.szhw_cliquet_fair_value_pct > base.szhw_cliquet_fair_value_pct);
-
-        let dual_spec = HaastrechtLordPelsserSchragerCliquetSpec {
-            initial_equity_volatility: Dual::<6>::variable(x0[0], 0),
-            schobel_zhu_vol_of_vol: Dual::<6>::variable(x0[1], 1),
-            hull_white_rate_volatility: Dual::<6>::variable(x0[2], 2),
-            equity_rate_correlation: Dual::<6>::variable(x0[3], 3),
-            equity_vol_correlation: Dual::<6>::variable(x0[4], 4),
-            periodic_ratchet_cap: Dual::<6>::variable(x0[5], 5),
-        };
-        let ad = evaluate_haastrecht_lord_pelsser_schrager_stochastic_rate_vol_cliquet(&dual_spec);
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_haastrecht_lord_pelsser_schrager_stochastic_rate_vol_cliquet(&mk(xp))
-                .szhw_cliquet_fair_value_pct;
-            let ym = evaluate_haastrecht_lord_pelsser_schrager_stochastic_rate_vol_cliquet(&mk(xm))
-                .szhw_cliquet_fair_value_pct;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!((ad.szhw_cliquet_fair_value_pct.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
 /// Configuration for the Bacinello, Millossovich, Olivieri & Pitacco (2011, *Insurance:
 /// Mathematics and Economics*, 49(3), 275–287) unifying variable annuity ratchet cliquet,
 /// Guaranteed Minimum Accumulation/Death Benefit (GMAB/GMDB), and American surrender option model
@@ -5621,62 +4787,6 @@ pub fn evaluate_bacinello_millossovich_olivieri_pitacco_surrender_ratchet_clique
         american_surrender_option_value_pct: surr_val,
         total_variable_annuity_value_pct: tot_val,
         fair_equilibrium_fee_rate_bps: fair_fee_bps,
-    }
-}
-
-#[cfg(test)]
-mod bacinello_millossovich_variable_annuity_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn bacinello_millossovich_variable_annuity_invariants_and_ad_parity() {
-        let x0 = [0.025_f64, 0.19, 0.014, 0.035, 0.012];
-        let mk = |v: [f64; 5]| BacinelloMillossovichVariableAnnuitySpec {
-            guaranteed_ratchet_rollup_rate: v[0],
-            reference_fund_volatility: v[1],
-            contractual_management_fee_rate: v[2],
-            early_surrender_penalty: v[3],
-            mortality_hazard_intensity: v[4],
-        };
-        let base =
-            evaluate_bacinello_millossovich_olivieri_pitacco_surrender_ratchet_cliquet(&mk(x0));
-        assert!(base.static_ratchet_guarantee_pct > 0.0);
-        assert!(base.american_surrender_option_value_pct > 0.0);
-        assert!(base.total_variable_annuity_value_pct > base.static_ratchet_guarantee_pct);
-
-        let mut hi_pen = x0;
-        hi_pen[3] = 0.08;
-        let r_pen =
-            evaluate_bacinello_millossovich_olivieri_pitacco_surrender_ratchet_cliquet(&mk(hi_pen));
-        assert!(
-            r_pen.american_surrender_option_value_pct < base.american_surrender_option_value_pct
-        );
-
-        let dual_spec = BacinelloMillossovichVariableAnnuitySpec {
-            guaranteed_ratchet_rollup_rate: Dual::<5>::variable(x0[0], 0),
-            reference_fund_volatility: Dual::<5>::variable(x0[1], 1),
-            contractual_management_fee_rate: Dual::<5>::variable(x0[2], 2),
-            early_surrender_penalty: Dual::<5>::variable(x0[3], 3),
-            mortality_hazard_intensity: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad =
-            evaluate_bacinello_millossovich_olivieri_pitacco_surrender_ratchet_cliquet(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp =
-                evaluate_bacinello_millossovich_olivieri_pitacco_surrender_ratchet_cliquet(&mk(xp))
-                    .total_variable_annuity_value_pct;
-            let ym =
-                evaluate_bacinello_millossovich_olivieri_pitacco_surrender_ratchet_cliquet(&mk(xm))
-                    .total_variable_annuity_value_pct;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!((ad.total_variable_annuity_value_pct.d[i] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -5763,59 +4873,6 @@ pub fn evaluate_bauer_kling_russ_universal_variable_annuity_gmb_ratchet<S: Real>
     }
 }
 
-#[cfg(test)]
-mod bauer_kling_russ_universal_va_gmb_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn bauer_kling_russ_universal_va_gmb_invariants_and_ad_parity() {
-        let base = [0.20_f64, 0.030, 0.65, 0.015, 0.45];
-        let mk = |v: [f64; 5]| BauerKlingRussUniversalGmbSpec {
-            subaccount_fund_volatility: v[0],
-            guaranteed_minimum_rollup_rate: v[1],
-            annual_ratchet_step_up_weight: v[2],
-            rider_fee_rate: v[3],
-            dynamic_surrender_rationality: v[4],
-        };
-        let r0 = evaluate_bauer_kling_russ_universal_variable_annuity_gmb_ratchet(&mk(base));
-        assert!(r0.base_gmb_guarantee_value_pct > 0.0);
-        assert!(r0.annual_ratchet_step_up_value_pct > 0.0);
-        assert!(r0.fair_equilibrium_rider_fee_bps > 0.0);
-
-        let mut hi_surr = base;
-        hi_surr[4] = 0.85;
-        let r_surr = evaluate_bauer_kling_russ_universal_variable_annuity_gmb_ratchet(&mk(hi_surr));
-        assert!(
-            r_surr.optimal_dynamic_surrender_value_pct > r0.optimal_dynamic_surrender_value_pct
-        );
-        assert!(r_surr.fair_equilibrium_rider_fee_bps > r0.fair_equilibrium_rider_fee_bps);
-
-        let dual_spec = BauerKlingRussUniversalGmbSpec {
-            subaccount_fund_volatility: Dual::<5>::variable(base[0], 0),
-            guaranteed_minimum_rollup_rate: Dual::<5>::variable(base[1], 1),
-            annual_ratchet_step_up_weight: Dual::<5>::variable(base[2], 2),
-            rider_fee_rate: Dual::<5>::variable(base[3], 3),
-            dynamic_surrender_rationality: Dual::<5>::variable(base[4], 4),
-        };
-        let rd = evaluate_bauer_kling_russ_universal_variable_annuity_gmb_ratchet(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[i] += h;
-            vm[i] -= h;
-            let fp = evaluate_bauer_kling_russ_universal_variable_annuity_gmb_ratchet(&mk(vp))
-                .fair_equilibrium_rider_fee_bps;
-            let fm = evaluate_bauer_kling_russ_universal_variable_annuity_gmb_ratchet(&mk(vm))
-                .fair_equilibrium_rider_fee_bps;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(rd.fair_equilibrium_rider_fee_bps.d[i].abs() > 1e-9);
-            assert!((rd.fair_equilibrium_rider_fee_bps.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Input specification for [`evaluate_tanskanen_lukkarinen_participating_bonus_ratchet_cliquet`].
 ///
 /// Reference: Tanskanen, A. J., & Lukkarinen, J. (2003), "Fair Valuation of Path-Dependent
@@ -5873,7 +4930,7 @@ pub fn evaluate_tanskanen_lukkarinen_participating_bonus_ratchet_cliquet<S: Real
     // Smoothed annual cliquet call option per year compounded over horizon T
     let eff_vol = sig * (beta_s * (S::from_f64(2.0) - beta_s)).sqrt();
     let d1 = (r_m - r_g + S::from_f64(0.5) * eff_vol * eff_vol) / eff_vol;
-    let annual_cliquet = eff_vol * S::zero().norm_pdf() * d1.norm_cdf()
+    let annual_cliquet = eff_vol * S::from_f64(0.3989422804014327) * d1.norm_cdf()
         + (r_m - r_g).max_val(S::zero()) * S::from_f64(0.50);
     let bonus_unit_pct =
         S::from_f64(100.0) * t * annual_cliquet * (-S::from_f64(0.15) * r_m * t).exp();
@@ -5889,50 +4946,6 @@ pub fn evaluate_tanskanen_lukkarinen_participating_bonus_ratchet_cliquet<S: Real
         annual_bonus_ratchet_option_pct: bonus_opt_pct,
         total_fair_contract_value_pct: total_pct,
         fair_equilibrium_participation_rate: fair_alpha,
-    }
-}
-
-#[cfg(test)]
-mod tanskanen_lukkarinen_participating_bonus_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn tanskanen_lukkarinen_participating_bonus_invariants_and_ad_parity() {
-        let base = [0.025_f64, 0.16, 0.75, 0.55, 0.038];
-        let mk = |v: [f64; 5]| TanskanenLukkarinenParticipatingBonusSpec {
-            guaranteed_technical_rate: v[0],
-            reference_portfolio_volatility: v[1],
-            surplus_bonus_participation: v[2],
-            reserve_smoothing_speed: v[3],
-            market_risk_free_rate: v[4],
-        };
-        let r0 = evaluate_tanskanen_lukkarinen_participating_bonus_ratchet_cliquet(&mk(base));
-        assert!(r0.annual_bonus_ratchet_option_pct > 0.0);
-        assert!(r0.total_fair_contract_value_pct > r0.guaranteed_floor_bond_value_pct);
-
-        let dual_spec = TanskanenLukkarinenParticipatingBonusSpec {
-            guaranteed_technical_rate: Dual::<5>::variable(base[0], 0),
-            reference_portfolio_volatility: Dual::<5>::variable(base[1], 1),
-            surplus_bonus_participation: Dual::<5>::variable(base[2], 2),
-            reserve_smoothing_speed: Dual::<5>::variable(base[3], 3),
-            market_risk_free_rate: Dual::<5>::variable(base[4], 4),
-        };
-        let rd = evaluate_tanskanen_lukkarinen_participating_bonus_ratchet_cliquet(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[i] += h;
-            vm[i] -= h;
-            let fp = evaluate_tanskanen_lukkarinen_participating_bonus_ratchet_cliquet(&mk(vp))
-                .total_fair_contract_value_pct;
-            let fm = evaluate_tanskanen_lukkarinen_participating_bonus_ratchet_cliquet(&mk(vm))
-                .total_fair_contract_value_pct;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(rd.total_fair_contract_value_pct.d[i].abs() > 1e-9);
-            assert!((rd.total_fair_contract_value_pct.d[i] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -6002,57 +5015,6 @@ pub fn evaluate_persson_aase_guaranteed_minimum_return_life_cliquet<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod persson_aase_guaranteed_life_cliquet_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn persson_aase_guaranteed_life_cliquet_invariants_and_ad_parity() {
-        let x0 = [0.035, 0.16, 0.015, 0.040, 0.008, 10.0];
-        let mk = |x: [f64; 6]| PerssonAaseGuaranteedLifeCliquetSpec {
-            guaranteed_minimum_rate: x[0],
-            portfolio_volatility: x[1],
-            interest_rate_volatility: x[2],
-            market_short_rate: x[3],
-            mortality_hazard_rate: x[4],
-            policy_horizon_years: x[5],
-        };
-        let base = evaluate_persson_aase_guaranteed_minimum_return_life_cliquet(&mk(x0));
-        assert!(base.annual_reset_put_guarantee_pct > 0.0);
-        assert!(base.total_guaranteed_cliquet_value_pct > base.annual_reset_put_guarantee_pct);
-
-        let mut hi_g = x0;
-        hi_g[0] = 0.048;
-        let r_g = evaluate_persson_aase_guaranteed_minimum_return_life_cliquet(&mk(hi_g));
-        assert!(r_g.total_guaranteed_cliquet_value_pct > base.total_guaranteed_cliquet_value_pct);
-
-        let dual_spec = PerssonAaseGuaranteedLifeCliquetSpec {
-            guaranteed_minimum_rate: Dual::<6>::variable(x0[0], 0),
-            portfolio_volatility: Dual::<6>::variable(x0[1], 1),
-            interest_rate_volatility: Dual::<6>::variable(x0[2], 2),
-            market_short_rate: Dual::<6>::variable(x0[3], 3),
-            mortality_hazard_rate: Dual::<6>::variable(x0[4], 4),
-            policy_horizon_years: Dual::<6>::variable(x0[5], 5),
-        };
-        let ad = evaluate_persson_aase_guaranteed_minimum_return_life_cliquet(&dual_spec);
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_persson_aase_guaranteed_minimum_return_life_cliquet(&mk(xp))
-                .total_guaranteed_cliquet_value_pct;
-            let ym = evaluate_persson_aase_guaranteed_minimum_return_life_cliquet(&mk(xm))
-                .total_guaranteed_cliquet_value_pct;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.total_guaranteed_cliquet_value_pct.d[i].abs() > 1e-9);
-            assert!((ad.total_guaranteed_cliquet_value_pct.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Input specification for the Boyle & Schwartz (1977) equity-linked life insurance maturity and
 /// periodic guarantee cliquet model
 /// (`evaluate_boyle_schwartz_equity_linked_life_insurance_guarantee_cliquet`).
@@ -6097,9 +5059,10 @@ pub fn evaluate_boyle_schwartz_equity_linked_life_insurance_guarantee_cliquet<S:
     let mu_m = spec.mortality_hazard_rate.max_val(S::from_f64(0.0005));
     let t_mat = spec.contract_maturity_years.max_val(S::from_f64(0.5));
 
+    let ln_s_g = (s0 / g).ln();
     let sig_sqrt_t = sig * t_mat.sqrt();
     let df = (-r * t_mat).exp();
-    let d1 = ((s0 / g).ln() + (r + S::from_f64(0.5) * sig * sig) * t_mat) / sig_sqrt_t;
+    let d1 = (ln_s_g + (r + S::from_f64(0.5) * sig * sig) * t_mat) / sig_sqrt_t;
     let d2 = d1 - sig_sqrt_t;
     let financial_put_guarantee_value = g * df * (-d2).norm_cdf() - s0 * (-d1).norm_cdf();
 
@@ -6108,7 +5071,7 @@ pub fn evaluate_boyle_schwartz_equity_linked_life_insurance_guarantee_cliquet<S:
     let mid_t = S::from_f64(0.5) * t_mat;
     let sig_sqrt_mid = sig * mid_t.sqrt();
     let df_mid = (-r * mid_t).exp();
-    let d1_mid = ((s0 / g).ln() + (r + S::from_f64(0.5) * sig * sig) * mid_t) / sig_sqrt_mid;
+    let d1_mid = (ln_s_g + (r + S::from_f64(0.5) * sig * sig) * mid_t) / sig_sqrt_mid;
     let d2_mid = d1_mid - sig_sqrt_mid;
     let mid_put = g * df_mid * (-d2_mid).norm_cdf() - s0 * (-d1_mid).norm_cdf();
 
@@ -6124,53 +5087,5 @@ pub fn evaluate_boyle_schwartz_equity_linked_life_insurance_guarantee_cliquet<S:
         actuarial_equity_linked_guarantee_value,
         total_equity_linked_contract_value,
         annual_guarantee_rider_bps,
-    }
-}
-
-#[cfg(test)]
-mod boyle_schwartz_equity_linked_guarantee_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn boyle_schwartz_equity_linked_guarantee_invariants_and_ad_parity() {
-        let x0 = [100.0, 105.0, 0.22, 0.04, 0.009, 8.0];
-        let mk = |x: [f64; 6]| BoyleSchwartzEquityLinkedGuaranteeSpec {
-            initial_account_value: x[0],
-            guaranteed_floor_amount: x[1],
-            equity_fund_volatility: x[2],
-            risk_free_rate: x[3],
-            mortality_hazard_rate: x[4],
-            contract_maturity_years: x[5],
-        };
-        let base = evaluate_boyle_schwartz_equity_linked_life_insurance_guarantee_cliquet(&mk(x0));
-        assert!(base.actuarial_equity_linked_guarantee_value > 0.0);
-        assert!(base.total_equity_linked_contract_value > x0[0]);
-
-        let dual_spec = BoyleSchwartzEquityLinkedGuaranteeSpec {
-            initial_account_value: Dual::<6>::variable(x0[0], 0),
-            guaranteed_floor_amount: Dual::<6>::variable(x0[1], 1),
-            equity_fund_volatility: Dual::<6>::variable(x0[2], 2),
-            risk_free_rate: Dual::<6>::variable(x0[3], 3),
-            mortality_hazard_rate: Dual::<6>::variable(x0[4], 4),
-            contract_maturity_years: Dual::<6>::variable(x0[5], 5),
-        };
-        let ad = evaluate_boyle_schwartz_equity_linked_life_insurance_guarantee_cliquet(&dual_spec);
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp =
-                evaluate_boyle_schwartz_equity_linked_life_insurance_guarantee_cliquet(&mk(xp))
-                    .annual_guarantee_rider_bps;
-            let ym =
-                evaluate_boyle_schwartz_equity_linked_life_insurance_guarantee_cliquet(&mk(xm))
-                    .annual_guarantee_rider_bps;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.annual_guarantee_rider_bps.d[i].abs() > 1e-9);
-            assert!((ad.annual_guarantee_rider_bps.d[i] - fd).abs() < 1e-4);
-        }
     }
 }

@@ -126,6 +126,35 @@ fn tape_checkpoint_mark_and_rewind() {
 }
 
 #[test]
+fn tape_gradient_queries_reject_cross_tape_and_rewound_outputs() {
+    let mut first = ArenaTape::<f64>::new();
+    let cross_tape = first.input(2.0);
+
+    TapeScope::start_recording();
+    let active_output = TapeScope::with_active(|tape| {
+        let input = tape.input(3.0);
+        let constant = tape.constant(2.0);
+        tape.mul(input, constant)
+    });
+    assert!(TapeScope::try_gradient_from(cross_tape).is_none());
+    assert!(ql_ad::try_gradient_from(cross_tape).is_none());
+    let active_tape = TapeScope::stop_recording().expect("active tape");
+    assert!(active_tape.try_gradient_from(cross_tape).is_none());
+    assert!(active_tape.try_gradient_from(active_output).is_some());
+
+    let mut rewound = ArenaTape::<f64>::new();
+    let output = rewound.input(1.0);
+    rewound.rewind_to_mark();
+    assert!(rewound.try_gradient_from(output).is_none());
+
+    TapeScope::start_recording();
+    assert!(TapeScope::try_gradient_from(output).is_none());
+    assert!(ql_ad::try_gradient_from(output).is_none());
+    let scoped_tape = TapeScope::stop_recording().expect("active tape");
+    assert!(scoped_tape.try_gradient_from(output).is_none());
+}
+
+#[test]
 fn simd_exp_matches_scalar() {
     let x = Simd::<f64, 4>::from_array([-2.0, -0.1, 1.0, 5.0]);
     let y = <Simd<f64, 4> as SimdReal>::exp(x).to_array();

@@ -1,6 +1,6 @@
 pub use ql_math::PhiloxRng;
 use ql_math::inv_norm_cdf;
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SobolGenerator {
     pub dimension: usize,
     pub index: u64,
@@ -8,7 +8,6 @@ pub struct SobolGenerator {
     pub dir_nums: Vec<[u32; 32]>,
 }
 impl SobolGenerator {
-    #[allow(clippy::needless_range_loop)]
     pub fn new(dimension: usize) -> Self {
         assert!(
             dimension <= 64,
@@ -87,8 +86,8 @@ impl SobolGenerator {
         ];
         let mut dirs = vec![[0u32; 32]; d];
         if d > 0 {
-            for b in 0..32 {
-                dirs[0][b] = 1u32 << (31 - b);
+            for (b, direction) in dirs[0].iter_mut().enumerate() {
+                *direction = 1u32 << (31 - b);
             }
         }
         for dim in 1..d {
@@ -178,7 +177,15 @@ pub fn hash_combine_u32(a: u32, b: u32) -> u32 {
     h ^ (h >> 16)
 }
 
-#[derive(Clone, Debug)]
+fn build_dim_seeds(dimension: usize, seed: u32) -> [u32; 64] {
+    let mut dim_seeds = [0u32; 64];
+    for (d, slot) in dim_seeds.iter_mut().enumerate().take(dimension.min(64)) {
+        *slot = hash_combine_u32(seed, d as u32 + 1);
+    }
+    dim_seeds
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BurleyOwenSobol {
     sobol: SobolGenerator,
     seed: u32,
@@ -187,15 +194,11 @@ pub struct BurleyOwenSobol {
 }
 impl BurleyOwenSobol {
     pub fn new(dimension: usize, seed: u32) -> Self {
-        let mut dim_seeds = [0u32; 64];
-        for (d, slot) in dim_seeds.iter_mut().enumerate().take(dimension.min(64)) {
-            *slot = hash_combine_u32(seed, d as u32 + 1);
-        }
         Self {
             sobol: SobolGenerator::new(dimension),
             seed,
             index: 0,
-            dim_seeds,
+            dim_seeds: build_dim_seeds(dimension, seed),
         }
     }
     pub fn dimension(&self) -> usize {
@@ -213,7 +216,8 @@ impl BurleyOwenSobol {
     }
     pub fn normal_point_at(&self, index: u32, out: &mut [f64]) {
         self.point_at(index, out);
-        for x in out.iter_mut() {
+        let n = self.sobol.dimension.min(out.len());
+        for x in &mut out[..n] {
             *x = ql_math::inv_norm_cdf((*x).clamp(1e-15, 1.0 - 1e-15));
         }
     }
@@ -241,8 +245,15 @@ where
     let n = points_per_scramble.max(1);
     let mut means = Vec::with_capacity(m as usize);
     let mut point = vec![0.0; dimension];
+    let base_sobol = SobolGenerator::new(dimension);
     for s in 0..m {
-        let sobol = BurleyOwenSobol::new(dimension, hash_combine_u32(base_seed, s));
+        let seed = hash_combine_u32(base_seed, s);
+        let sobol = BurleyOwenSobol {
+            sobol: base_sobol.clone(),
+            seed,
+            index: 0,
+            dim_seeds: build_dim_seeds(dimension, seed),
+        };
         let mut sum = 0.0;
         for i in 0..n {
             sobol.normal_point_at(i, &mut point);
@@ -254,7 +265,7 @@ where
     let var = means.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (m.saturating_sub(1) as f64);
     (mean, (var / m as f64).sqrt())
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BrownianBridge {
     pub times: Vec<f64>,
     steps: Vec<(Option<usize>, usize, usize, f64, f64, f64)>,
@@ -266,8 +277,8 @@ impl BrownianBridge {
                 && times.windows(2).all(|w| w[1] > w[0]),
             "Brownian-bridge times must be strictly increasing and positive"
         );
-        let mut steps = Vec::new();
         let n = times.len();
+        let mut steps = Vec::with_capacity(n.saturating_sub(1));
         let mut q = std::collections::VecDeque::new();
         if n > 1 {
             q.push_back((None, n - 1));
@@ -305,11 +316,11 @@ impl BrownianBridge {
             "BrownianBridge::transform requires one normal and output slot per time"
         );
         let mut w_stack = [0.0f64; 64];
-        let mut w_heap = Vec::new();
+        let mut w_heap;
         let w: &mut [f64] = if n <= 64 {
             &mut w_stack[..n]
         } else {
-            w_heap.resize(n, 0.0);
+            w_heap = vec![0.0; n];
             &mut w_heap
         };
         w[n - 1] = self.times[n - 1].sqrt() * normals[0];

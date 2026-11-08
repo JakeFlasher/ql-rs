@@ -99,7 +99,7 @@ summary = (f"Summary: {len(rows)} benchmark suites; speedups range from **{min(s
            f"mean **{sum(speedups)/len(speedups):.2f}x**). All parity checks pass their domain tolerances; "
            f"latest suite parity is **{parity_latest}**.")
 for rel in ["README.md", "knowledge_base/07_BENCHMARK_METHODOLOGY_AND_STUDY.md",
-            "knowledge_base/08_BENCHMARK_RESULTS.md", "knowledge_base/08_COMPETITIVE_BENCHMARK_SYNTHESIS.md"]:
+            "knowledge_base/08_BENCHMARK_RESULTS.md"]:
     path = root / rel
     if not path.exists():
         continue

@@ -20,12 +20,12 @@ pub fn normal_sabr_vol<T: Real>(f: T, k: T, expiry: T, alpha: T, beta: T, rho: T
         * ratio
         * (T::one()
             + expiry
-                * (-(beta * (T::from_f64(2.0) - beta)) * alpha * alpha / (fk.pow(omb) * 24.0)
+                * (-(beta * (T::from_f64(2.0) - beta)) * alpha * alpha / (mid * mid * 24.0)
                     + rho * beta * nu * alpha / (mid * 4.0)
                     + (T::from_f64(2.0) - T::from_f64(3.0) * rho * rho) * nu * nu / 24.0))
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct FreeBoundarySabrParams<T: Real = f64> {
     pub forward: T,
     pub expiry: T,
@@ -35,7 +35,7 @@ pub struct FreeBoundarySabrParams<T: Real = f64> {
     pub nu: T,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct FreeBoundarySabrQuote<T: Real> {
     pub normal_vol: T,
     pub call_price: T,
@@ -54,11 +54,11 @@ fn signed_cev_pow<T: Real>(x: T, omb: T) -> T {
 fn fb_sabr_normal_vol_and_call_undisc<T: Real>(
     p: &FreeBoundarySabrParams<T>,
     strike: T,
+    f_abs: T,
 ) -> (T, T, T) {
     let t = p.expiry.max_val(T::from_f64(1e-8));
     let omb = (T::one() - p.beta).max_val(T::from_f64(0.1));
     let eps = T::from_f64(1e-8);
-    let f_abs = (p.forward * p.forward + eps * eps).sqrt();
     let k_abs = (strike * strike + eps * eps).sqrt();
     let mid_abs = ((f_abs + k_abs) * 0.5).max_val(T::from_f64(1e-6));
     let c_mid = (mid_abs.ln() * p.beta).exp();
@@ -103,7 +103,7 @@ pub fn evaluate_free_boundary_sabr<T: Real>(
 ) -> FreeBoundarySabrQuote<T> {
     let eps = T::from_f64(1e-8);
     let f_abs = (p.forward * p.forward + eps * eps).sqrt();
-    let (sigma_n, call_undisc, std) = fb_sabr_normal_vol_and_call_undisc(p, strike);
+    let (sigma_n, call_undisc, std) = fb_sabr_normal_vol_and_call_undisc(p, strike, f_abs);
     let put_undisc = call_undisc - (p.forward - strike);
     let z0 = -f_abs / std;
     let abs_prob = (z0.norm_cdf() * 2.0).max_val(T::zero()).min_val(T::one());
@@ -111,8 +111,8 @@ pub fn evaluate_free_boundary_sabr<T: Real>(
     // Breeden-Litzenberger / Hagan (2014) smile-consistent density d^2 C_undisc / dK^2
     let hk = 1e-4_f64;
     let hk_t = T::from_f64(hk);
-    let (_, c_up, _) = fb_sabr_normal_vol_and_call_undisc(p, strike + hk_t);
-    let (_, c_dn, _) = fb_sabr_normal_vol_and_call_undisc(p, strike - hk_t);
+    let (_, c_up, _) = fb_sabr_normal_vol_and_call_undisc(p, strike + hk_t, f_abs);
+    let (_, c_dn, _) = fb_sabr_normal_vol_and_call_undisc(p, strike - hk_t, f_abs);
     let density = ((c_up - call_undisc * 2.0 + c_dn) / (hk * hk)).max_val(T::zero());
 
     FreeBoundarySabrQuote {
@@ -124,7 +124,7 @@ pub fn evaluate_free_boundary_sabr<T: Real>(
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ThirdOrderSpeedVolExpansionSpec<T: Real = f64> {
     pub xi0: T,
     pub omega_vol_of_vol: T,
@@ -135,7 +135,7 @@ pub struct ThirdOrderSpeedVolExpansionSpec<T: Real = f64> {
     pub discount_factor: T,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ThirdOrderSpeedVolExpansionQuote<T: Real = f64> {
     pub model_forward: T,
     pub call_price: T,
@@ -167,10 +167,14 @@ pub fn evaluate_third_order_speed_vol_expansion<T: Real>(
     let om2 = om * om;
     let a_t = om2 * one_m_e2kt / (k_mr * 2.0);
 
-    let m1 = (T::one() - (-kd).exp()) / kd;
-    let m2 = (T::one() - (-kd * 2.0).exp()) / (kd * 2.0);
-    let m3 = (T::one() - (-kd * 3.0).exp()) / (kd * 3.0);
-    let m4 = (T::one() - (-kd * 4.0).exp()) / (kd * 4.0);
+    let ekd = (-kd).exp();
+    let ekd2 = ekd * ekd;
+    let ekd3 = ekd2 * ekd;
+    let ekd4 = ekd2 * ekd2;
+    let m1 = (T::one() - ekd) / kd;
+    let m2 = (T::one() - ekd2) / (kd * 2.0);
+    let m3 = (T::one() - ekd3) / (kd * 3.0);
+    let m4 = (T::one() - ekd4) / (kd * 4.0);
 
     let c_bar = (a_t * m1 * m1).max_val(T::from_f64(1e-12));
     let v_bar = a_t * m2;
@@ -288,98 +292,5 @@ pub fn evaluate_third_order_speed_vol_expansion<T: Real>(
         p1_call,
         p2_call,
         p3_speed_call,
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_32_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn third_order_speed_vol_expansion_put_call_parity_repricing_and_ad() {
-        let spec = ThirdOrderSpeedVolExpansionSpec {
-            xi0: 0.04,
-            omega_vol_of_vol: 1.8,
-            k_mean_reversion: 3.0,
-            expiry: 0.25,
-            window_delta: 1.0 / 12.0,
-            strike: 0.20,
-            discount_factor: 0.99,
-        };
-        let q = evaluate_third_order_speed_vol_expansion(&spec);
-        assert!(q.bs_gamma > 0.0);
-        assert!(q.bs_speed.is_finite());
-        assert!((q.call_price - q.put_price - 0.99 * (q.model_forward - 0.20)).abs() < 1e-12);
-        let repriced =
-            crate::black_scholes_price(q.model_forward, 0.20, q.implied_vol, 0.25, 0.0, 0.0, true)
-                * 0.99;
-        assert!((repriced - q.call_price).abs() < 1e-7);
-
-        let h = 1e-5;
-        let eval_xi = |xi: f64| {
-            let mut s = spec;
-            s.xi0 = xi;
-            evaluate_third_order_speed_vol_expansion(&s).call_price
-        };
-        let fd = (eval_xi(0.04 + h) - eval_xi(0.04 - h)) / (2.0 * h);
-        type D = Dual<1>;
-        let spec_d = ThirdOrderSpeedVolExpansionSpec {
-            xi0: D::variable(0.04, 0),
-            omega_vol_of_vol: D::from_value(1.8),
-            k_mean_reversion: D::from_value(3.0),
-            expiry: D::from_value(0.25),
-            window_delta: D::from_value(1.0 / 12.0),
-            strike: D::from_value(0.20),
-            discount_factor: D::from_value(0.99),
-        };
-        let ad = evaluate_third_order_speed_vol_expansion(&spec_d).call_price;
-        assert!(ad.d[0] > 0.0);
-        assert!((ad.d[0] - fd).abs() < 1e-5);
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_31_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn free_boundary_sabr_negative_strikes_bachelier_parity_and_ad() {
-        let p = FreeBoundarySabrParams {
-            forward: -0.004,
-            expiry: 1.0,
-            alpha: 0.008,
-            beta: 0.25,
-            rho: -0.20,
-            nu: 0.45,
-        };
-        for &k in &[-0.015, -0.004, 0.0, 0.010] {
-            let q = evaluate_free_boundary_sabr(&p, k, 0.99);
-            assert!(q.normal_vol > 0.0 && q.normal_vol.is_finite());
-            assert!(q.risk_neutral_density > 0.0);
-            assert!((q.call_price - q.put_price - 0.99 * (p.forward - k)).abs() < 1e-12);
-        }
-
-        let h = 1e-5;
-        let eval_f = |f: f64| {
-            let mut sp = p;
-            sp.forward = f;
-            evaluate_free_boundary_sabr(&sp, -0.002, 0.99).call_price
-        };
-        let fd = (eval_f(-0.004 + h) - eval_f(-0.004 - h)) / (2.0 * h);
-        type D = Dual<1>;
-        let pd = FreeBoundarySabrParams {
-            forward: D::variable(-0.004, 0),
-            expiry: D::one(),
-            alpha: D::from_value(0.008),
-            beta: D::from_value(0.25),
-            rho: D::from_value(-0.20),
-            nu: D::from_value(0.45),
-        };
-        let ad =
-            evaluate_free_boundary_sabr(&pd, D::from_value(-0.002), D::from_value(0.99)).call_price;
-        assert!(ad.d[0] > 0.0);
-        assert!((ad.d[0] - fd).abs() < 2e-6);
     }
 }

@@ -1,6 +1,6 @@
 use crate::LevyModel;
 use ql_ad::Real;
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VarianceGamma<T: Real> {
     pub sigma: T,
     pub nu: T,
@@ -57,14 +57,16 @@ impl<T: Real> LevyModel<T> for VarianceGamma<T> {
     }
     fn cumulants(&self, r: T, q: T, t: T) -> (T, T, T) {
         let om = self.martingale_compensator();
+        let sig2 = self.sigma * self.sigma;
+        let sig4 = sig2 * sig2;
+        let theta2 = self.theta * self.theta;
+        let theta4 = theta2 * theta2;
+        let nu2 = self.nu * self.nu;
+        let nu3 = nu2 * self.nu;
         (
             (r - q + om + self.theta) * t,
-            (self.sigma * self.sigma + self.nu * self.theta * self.theta) * t,
-            (self.sigma.powf(4.0) * self.nu
-                + self.theta.powf(4.0) * self.nu.powf(3.0) * 2.0
-                + self.sigma * self.sigma * self.theta * self.theta * self.nu * self.nu * 4.0)
-                * 3.0
-                * t,
+            (sig2 + self.nu * theta2) * t,
+            (sig4 * self.nu + theta4 * nu3 * 2.0 + sig2 * theta2 * nu2 * 4.0) * 3.0 * t,
         )
     }
 }

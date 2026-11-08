@@ -1,10 +1,12 @@
 use crate::LevyModel;
 use ql_ad::Real;
 use ql_instruments::OptionType;
-fn coeff_put<T: Real>(a: T, w: T, n: usize) -> T {
-    let om = T::from_f64(n as f64 * std::f64::consts::PI) / w;
-    let psi = if n == 0 { -a } else { (-om * a).sin() / om };
-    let chi = ((-om * a).cos() - a.exp() + om * (-om * a).sin()) / (T::one() + om * om);
+fn coeff_put<T: Real>(a: T, a_exp: T, w: T, n: usize, om: T) -> T {
+    let neg_om_a = -om * a;
+    let sin_a = neg_om_a.sin();
+    let cos_a = neg_om_a.cos();
+    let psi = if n == 0 { -a } else { sin_a / om };
+    let chi = (cos_a - a_exp + om * sin_a) / (T::one() + om * om);
     T::from_f64(2.0) / w * (-chi + psi)
 }
 #[allow(clippy::too_many_arguments)]
@@ -39,22 +41,26 @@ fn price_one<T: Real, M: LevyModel<T>>(
     let a = c1 - width;
     let b = c1 + width;
     let w = b - a;
+    let drift = rate - div + m.martingale_compensator();
+    let x0 = (spot / strike).ln();
+    let df_r = (-rate * expiry).exp();
+    let a_exp = a.exp();
     let mut sum = T::zero();
     for n in 0..n_terms {
         let u = T::from_f64(n as f64 * std::f64::consts::PI) / w;
         let (re, im) = m.char_exponent(u);
-        let drift = rate - div + m.martingale_compensator();
-        let phire = (re * expiry).exp() * (im * expiry + u * drift * expiry).cos();
-        let phiim = (re * expiry).exp() * (im * expiry + u * drift * expiry).sin();
-        let x0 = (spot / strike).ln();
+        let amp = (re * expiry).exp();
+        let phase_cf = im * expiry + u * drift * expiry;
+        let phire = amp * phase_cf.cos();
+        let phiim = amp * phase_cf.sin();
         let phase = u * (x0 - a);
         let real = phire * phase.cos() - phiim * phase.sin();
-        let term = real * coeff_put(a, w, n);
+        let term = real * coeff_put(a, a_exp, w, n, u);
         sum += if n == 0 { term * 0.5 } else { term };
     }
-    let put = strike * (-rate * expiry).exp() * sum;
+    let put = strike * df_r * sum;
     if kind.is_call() {
-        put + spot * (-div * expiry).exp() - strike * (-rate * expiry).exp()
+        put + spot * (-div * expiry).exp() - strike * df_r
     } else {
         put
     }
@@ -123,31 +129,33 @@ pub fn cos_levy_price_strip<T: Real, M: LevyModel<T>>(
     }
     let a = c1 - width;
     let w = width * 2.0;
+    let a_exp = a.exp();
     let drift = rate - div_yield + model.martingale_compensator();
-    let mut phi = Vec::with_capacity(n_terms);
+    let mut terms = Vec::with_capacity(n_terms);
     for n in 0..n_terms {
         let u = T::from_f64(n as f64 * std::f64::consts::PI) / w;
         let (re, im) = model.char_exponent(u);
         let amp = (re * expiry).exp();
         let phase = im * expiry + u * drift * expiry;
-        phi.push((amp * phase.cos(), amp * phase.sin()));
+        let coeff = coeff_put(a, a_exp, w, n, u);
+        terms.push((u, amp * phase.cos(), amp * phase.sin(), coeff));
     }
-    let coeffs: Vec<T> = (0..n_terms).map(|n| coeff_put(a, w, n)).collect();
+    let df_r = (-rate * expiry).exp();
+    let df_q = (-div_yield * expiry).exp();
+    let spot_df_q = spot * df_q;
     strikes
         .iter()
         .map(|&k| {
             let x0 = (spot / k).ln();
             let mut sum = T::zero();
-            for n in 0..n_terms {
-                let u = T::from_f64(n as f64 * std::f64::consts::PI) / w;
+            for (n, &(u, pr, pi, coeff)) in terms.iter().enumerate() {
                 let phase = u * (x0 - a);
-                let (pr, pi) = phi[n];
-                let term = (pr * phase.cos() - pi * phase.sin()) * coeffs[n];
+                let term = (pr * phase.cos() - pi * phase.sin()) * coeff;
                 sum += if n == 0 { term * 0.5 } else { term };
             }
-            let put = k * (-rate * expiry).exp() * sum;
+            let put = k * df_r * sum;
             if option_type.is_call() {
-                put + spot * (-div_yield * expiry).exp() - k * (-rate * expiry).exp()
+                put + spot_df_q - k * df_r
             } else {
                 put
             }

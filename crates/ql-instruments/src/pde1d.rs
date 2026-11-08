@@ -1,7 +1,10 @@
-use crate::options::{AmericanOption, BarrierType, EuropeanOption, OptionType};
+use crate::options::{
+    AmericanOption, BarrierOption, BarrierType, BermudanOption, EuropeanOption, OptionType,
+};
 use ql_ad::Real;
 use ql_math::solve_tridiagonal;
-#[derive(Debug, Clone, Copy)]
+use serde::{Deserialize, Serialize};
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fd1dBlackScholesEngine {
     pub grid_points: usize,
     pub time_steps: usize,
@@ -33,14 +36,10 @@ impl Fd1dBlackScholesEngine {
         kind: OptionType,
     ) -> T {
         self.fd(
-            spot, strike, expiry, vol, rate, dividend, kind, None, None, false, None,
+            spot, strike, expiry, vol, rate, dividend, kind, None, None, false, None, None,
         )
     }
-    #[allow(
-        clippy::too_many_arguments,
-        clippy::needless_range_loop,
-        clippy::collapsible_if
-    )]
+    #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
     fn fd<T: Real>(
         &self,
         spot: T,
@@ -54,7 +53,16 @@ impl Fd1dBlackScholesEngine {
         grid_anchor: Option<(T, BarrierType)>,
         american: bool,
         terminal_rebate: Option<T>,
+        exercise_steps: Option<&[usize]>,
     ) -> T {
+        if !spot.val().is_finite()
+            || !strike.val().is_finite()
+            || spot.val() <= 0.0
+            || strike.val() <= 0.0
+            || barrier.is_some_and(|(level, _, _)| !level.val().is_finite() || level.val() <= 0.0)
+        {
+            return T::from_f64(f64::NAN);
+        }
         let n = self.grid_points.max(40);
         let m = self.time_steps.max(2);
         let s0 = spot.val().max(1e-8);
@@ -89,16 +97,38 @@ impl Fd1dBlackScholesEngine {
         };
         let smin_actual = xmin.exp();
         let smax_actual = (xmin + n as f64 * dx).exp();
+        let grid_spots: Vec<T> = (0..=n)
+            .map(|j| T::from_f64((xmin + j as f64 * dx).exp()))
+            .collect();
+        let knocked: Vec<bool> = grid_spots
+            .iter()
+            .map(|&sj| {
+                barrier.is_some_and(|(b, bt, _)| {
+                    let eps = 1e-12 * b.val().abs().max(1.0);
+                    (matches!(bt, BarrierType::UpAndOut) && sj.val() >= b.val() - eps)
+                        || (matches!(bt, BarrierType::DownAndOut) && sj.val() <= b.val() + eps)
+                })
+            })
+            .collect();
+        let intrinsic: Vec<T> = if american {
+            grid_spots
+                .iter()
+                .map(|&sj| {
+                    if kind.is_call() {
+                        (sj - strike).max_val(T::zero())
+                    } else {
+                        (strike - sj).max_val(T::zero())
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut v = vec![T::zero(); n + 1];
-        for j in 0..=n {
-            let sj = T::from_f64((xmin + j as f64 * dx).exp());
-            let knocked = barrier.is_some_and(|(b, bt, _)| {
-                let eps = 1e-12 * b.val().abs().max(1.0);
-                (matches!(bt, BarrierType::UpAndOut) && sj.val() >= b.val() - eps)
-                    || (matches!(bt, BarrierType::DownAndOut) && sj.val() <= b.val() + eps)
-            });
-            v[j] = if let Some(tr) = terminal_rebate
-                && !knocked
+        for (j, vj) in v.iter_mut().enumerate() {
+            let sj = grid_spots[j];
+            *vj = if let Some(tr) = terminal_rebate
+                && !knocked[j]
             {
                 tr
             } else if kind.is_call() {
@@ -106,9 +136,9 @@ impl Fd1dBlackScholesEngine {
             } else {
                 (strike - sj).max_val(T::zero())
             };
-            if knocked {
+            if knocked[j] {
                 let rb = barrier.map(|(_, _, rb)| rb).unwrap_or_else(T::zero);
-                v[j] = rb;
+                *vj = rb;
             }
         }
         let mut lower = vec![T::zero(); n - 1];
@@ -119,6 +149,13 @@ impl Fd1dBlackScholesEngine {
         let mut scratch = vec![T::zero(); n - 1];
         let mut old = vec![T::zero(); n + 1];
         let dt = expiry / T::from_f64(m as f64);
+        let sig2 = vol * vol;
+        let drift = rate - dividend - T::from_f64(0.5) * sig2;
+        let diff_term = T::from_f64(0.5) * sig2 / T::from_f64(dx * dx);
+        let conv_term = drift / T::from_f64(2.0 * dx);
+        let aa = diff_term - conv_term;
+        let cc = diff_term + conv_term;
+        let bb = -(aa + cc) - rate;
         let mut tau = T::zero();
         for step in 0..=m {
             let (h, theta) = if step < 2 {
@@ -127,112 +164,81 @@ impl Fd1dBlackScholesEngine {
                 (dt, T::from_f64(0.5))
             };
             old.copy_from_slice(&v);
-            let sig2 = vol * vol;
-            let drift = rate - dividend - T::from_f64(0.5) * sig2;
+            let th = theta * h;
+            let ex = (T::one() - theta) * h;
+            let lower_step = -th * aa;
+            let diag_step = T::one() - th * bb;
+            let upper_step = -th * cc;
+            if step == 0 || step == 2 {
+                lower.fill(lower_step);
+                diag.fill(diag_step);
+                upper.fill(upper_step);
+                if barrier.is_some() {
+                    for j in 1..n {
+                        if knocked[j] {
+                            lower[j - 1] = T::zero();
+                            diag[j - 1] = T::one();
+                            upper[j - 1] = T::zero();
+                        }
+                    }
+                }
+            }
             for j in 1..n {
-                let aa =
-                    T::from_f64(0.5) * sig2 / T::from_f64(dx * dx) - drift / T::from_f64(2.0 * dx);
-                let cc =
-                    T::from_f64(0.5) * sig2 / T::from_f64(dx * dx) + drift / T::from_f64(2.0 * dx);
-                let bb = -(aa + cc) - rate;
-                let th = theta * h;
-                lower[j - 1] = -th * aa;
-                diag[j - 1] = T::one() - th * bb;
-                upper[j - 1] = -th * cc;
-                let ex = (T::one() - theta) * h;
                 rhs[j - 1] = old[j] + ex * (aa * old[j - 1] + bb * old[j] + cc * old[j + 1]);
             }
             let tnew = (tau + h).min_val(expiry);
-            let callb = if let Some((b, bt, rb)) = barrier {
-                let eps = 1e-12 * b.val().abs().max(1.0);
-                if matches!(bt, BarrierType::UpAndOut) && smax_actual >= b.val() - eps {
-                    rb
-                } else {
-                    (T::from_f64(smax_actual) * (-dividend * tnew).exp()
-                        - strike * (-rate * tnew).exp())
-                    .max_val(T::zero())
-                }
-            } else if let Some(tr) = terminal_rebate {
-                tr * (-rate * tnew).exp()
-            } else {
-                (T::from_f64(smax_actual) * (-dividend * tnew).exp()
-                    - strike * (-rate * tnew).exp())
-                .max_val(T::zero())
-            };
+            let df_r = (-rate * tnew).exp();
+            let df_q = (-dividend * tnew).exp();
             // At the lower spot boundary an American put is exercised
             // immediately, hence its exact asymptotic value is K-S (not the
             // discounted European K e^{-r tau}-S e^{-q tau}).  Using the
             // European boundary here suppresses early exercise near S=0 and
             // biases the American price/delta on coarse grids.
-            let putb = if let Some((b, bt, rb)) = barrier {
-                let eps = 1e-12 * b.val().abs().max(1.0);
-                if matches!(bt, BarrierType::DownAndOut) && smin_actual <= b.val() + eps {
-                    rb
-                } else if american {
-                    (strike - T::from_f64(smin_actual)).max_val(T::zero())
-                } else {
-                    (strike * (-rate * tnew).exp()
-                        - T::from_f64(smin_actual) * (-dividend * tnew).exp())
-                    .max_val(T::zero())
-                }
-            } else if let Some(tr) = terminal_rebate {
-                tr * (-rate * tnew).exp()
-            } else if american {
-                (strike - T::from_f64(smin_actual)).max_val(T::zero())
-            } else {
-                (strike * (-rate * tnew).exp()
-                    - T::from_f64(smin_actual) * (-dividend * tnew).exp())
-                .max_val(T::zero())
-            };
-            let highb = if let Some((b, bt, rb)) = barrier {
-                let eps = 1e-12 * b.val().abs().max(1.0);
-                if matches!(bt, BarrierType::UpAndOut) && smax_actual >= b.val() - eps {
-                    rb
+            let rebate_or = |is_high: bool, fallback: &dyn Fn() -> T| {
+                if let Some((b, bt, rb)) = barrier {
+                    let eps = 1e-12 * b.val().abs().max(1.0);
+                    let knocked_out = if is_high {
+                        matches!(bt, BarrierType::UpAndOut) && smax_actual >= b.val() - eps
+                    } else {
+                        matches!(bt, BarrierType::DownAndOut) && smin_actual <= b.val() + eps
+                    };
+                    if knocked_out {
+                        rb
+                    } else if let Some(tr) = terminal_rebate {
+                        tr * df_r
+                    } else {
+                        fallback()
+                    }
                 } else if let Some(tr) = terminal_rebate {
-                    tr * (-rate * tnew).exp()
-                } else if kind.is_call() {
-                    callb
+                    tr * df_r
                 } else {
-                    T::zero()
+                    fallback()
                 }
-            } else if let Some(tr) = terminal_rebate {
-                tr * (-rate * tnew).exp()
-            } else if kind.is_call() {
-                callb
-            } else {
-                T::zero()
             };
-            let lowb = if let Some((b, bt, rb)) = barrier {
-                let eps = 1e-12 * b.val().abs().max(1.0);
-                if matches!(bt, BarrierType::DownAndOut) && smin_actual <= b.val() + eps {
-                    rb
-                } else if let Some(tr) = terminal_rebate {
-                    tr * (-rate * tnew).exp()
-                } else if kind.is_call() {
-                    T::zero()
+            let step_american =
+                american && exercise_steps.is_none_or(|steps| steps.binary_search(&step).is_ok());
+            let (lowb, highb) = if kind.is_call() {
+                let callb = rebate_or(true, &|| {
+                    (T::from_f64(smax_actual) * df_q - strike * df_r).max_val(T::zero())
+                });
+                (rebate_or(false, &|| T::zero()), callb)
+            } else {
+                let putb = if step_american {
+                    rebate_or(false, &|| {
+                        (strike - T::from_f64(smin_actual)).max_val(T::zero())
+                    })
                 } else {
-                    putb
-                }
-            } else if let Some(tr) = terminal_rebate {
-                tr * (-rate * tnew).exp()
-            } else if kind.is_call() {
-                T::zero()
-            } else {
-                putb
+                    rebate_or(false, &|| {
+                        (strike * df_r - T::from_f64(smin_actual) * df_q).max_val(T::zero())
+                    })
+                };
+                (putb, rebate_or(true, &|| T::zero()))
             };
-            rhs[0] -= lower[0] * lowb;
-            rhs[n - 2] -= upper[n - 2] * highb;
-            if let Some((barrier, bt, rb)) = barrier {
+            rhs[0] -= lower_step * lowb;
+            rhs[n - 2] -= upper_step * highb;
+            if let Some((_, _, rb)) = barrier {
                 for j in 1..n {
-                    let sj = (xmin + j as f64 * dx).exp();
-                    let eps = 1e-12 * barrier.val().abs().max(1.0);
-                    let knocked = (matches!(bt, BarrierType::UpAndOut)
-                        && sj >= barrier.val() - eps)
-                        || (matches!(bt, BarrierType::DownAndOut) && sj <= barrier.val() + eps);
-                    if knocked {
-                        lower[j - 1] = T::zero();
-                        diag[j - 1] = T::one();
-                        upper[j - 1] = T::zero();
+                    if knocked[j] {
                         rhs[j - 1] = rb;
                     }
                 }
@@ -241,35 +247,28 @@ impl Fd1dBlackScholesEngine {
             v[1..n].copy_from_slice(&out);
             v[0] = lowb;
             v[n] = highb;
-            if american {
-                for j in 1..n {
-                    let sj = T::from_f64((xmin + j as f64 * dx).exp());
-                    let intr = if kind.is_call() {
-                        (sj - strike).max_val(T::zero())
-                    } else {
-                        (strike - sj).max_val(T::zero())
-                    };
-                    v[j] = v[j].max_val(intr);
+            if step_american {
+                for (j, vj) in v.iter_mut().enumerate().take(n).skip(1) {
+                    *vj = (*vj).max_val(intrinsic[j]);
                 }
             }
-            if let Some((b, bt, rb)) = barrier
+            if let Some((_b, bt, rb)) = barrier
                 && matches!(bt, BarrierType::UpAndOut | BarrierType::DownAndOut)
             {
-                for j in 0..=n {
-                    let sj = (xmin + j as f64 * dx).exp();
-                    let eps = 1e-12 * b.val().abs().max(1.0);
-                    if (matches!(bt, BarrierType::UpAndOut) && sj >= b.val() - eps)
-                        || (matches!(bt, BarrierType::DownAndOut) && sj <= b.val() + eps)
-                    {
-                        v[j] = rb;
+                for (j, vj) in v.iter_mut().enumerate() {
+                    if knocked[j] {
+                        *vj = rb;
                     }
                 }
             }
-            tau = (tau + h).min_val(expiry);
+            tau = tnew;
         }
         let x = spot.ln();
         let z = ((x.val() - xmin) / dx).clamp(1.0, n as f64 - 1.0);
         let i = z.floor() as usize;
+        if !(1..n).contains(&i) {
+            return T::from_f64(f64::NAN);
+        }
         let xm = xmin_t + T::from_f64((i - 1) as f64 * dx);
         let x0 = xmin_t + T::from_f64(i as f64 * dx);
         let xp = xmin_t + T::from_f64((i + 1) as f64 * dx);
@@ -315,6 +314,34 @@ impl Fd1dBlackScholesEngine {
         bt: BarrierType,
         rebate: T,
     ) -> T {
+        self.price_barrier_with_rebate_dividend(
+            spot,
+            strike,
+            barrier,
+            expiry,
+            vol,
+            rate,
+            T::zero(),
+            kind,
+            bt,
+            rebate,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn price_barrier_with_rebate_dividend<T: Real>(
+        &self,
+        spot: T,
+        strike: T,
+        barrier: T,
+        expiry: T,
+        vol: T,
+        rate: T,
+        dividend: T,
+        kind: OptionType,
+        bt: BarrierType,
+        rebate: T,
+    ) -> T {
         let eps = 1e-12 * barrier.val().abs().max(1.0);
         let breached = match bt {
             BarrierType::UpAndOut | BarrierType::UpAndIn => spot.val() >= barrier.val() - eps,
@@ -324,7 +351,7 @@ impl Fd1dBlackScholesEngine {
             return if matches!(bt, BarrierType::UpAndOut | BarrierType::DownAndOut) {
                 rebate
             } else {
-                self.price(spot, strike, expiry, vol, rate, T::zero(), kind)
+                self.price(spot, strike, expiry, vol, rate, dividend, kind)
             };
         }
         let out_bt = if matches!(bt, BarrierType::UpAndIn | BarrierType::UpAndOut) {
@@ -339,11 +366,12 @@ impl Fd1dBlackScholesEngine {
                 expiry,
                 vol,
                 rate,
-                T::zero(),
+                dividend,
                 kind,
                 None,
                 Some((barrier, bt)),
                 false,
+                None,
                 None,
             );
             let out_no_rebate = self.fd(
@@ -352,11 +380,12 @@ impl Fd1dBlackScholesEngine {
                 expiry,
                 vol,
                 rate,
-                T::zero(),
+                dividend,
                 kind,
                 Some((barrier, out_bt, T::zero())),
                 Some((barrier, out_bt)),
                 false,
+                None,
                 None,
             );
             let rebate_survival = if rebate.val().abs() > 0.0 {
@@ -366,12 +395,13 @@ impl Fd1dBlackScholesEngine {
                     expiry,
                     vol,
                     rate,
-                    T::zero(),
+                    dividend,
                     kind,
                     Some((barrier, out_bt, T::zero())),
                     Some((barrier, out_bt)),
                     false,
                     Some(rebate),
+                    None,
                 )
             } else {
                 T::zero()
@@ -384,11 +414,12 @@ impl Fd1dBlackScholesEngine {
                 expiry,
                 vol,
                 rate,
-                T::zero(),
+                dividend,
                 kind,
                 Some((barrier, bt, rebate)),
                 Some((barrier, bt)),
                 false,
+                None,
                 None,
             )
         }
@@ -424,6 +455,24 @@ impl Fd1dBlackScholesEngine {
             None,
             true,
             None,
+            None,
+        )
+    }
+
+    pub fn price_american_with_dividend<T: Real>(&self, o: &AmericanOption, dividend: T) -> T {
+        self.fd(
+            T::from_f64(o.spot),
+            T::from_f64(o.strike),
+            T::from_f64(o.expiry),
+            T::from_f64(o.volatility),
+            T::from_f64(o.rate),
+            dividend,
+            o.option_type,
+            None,
+            None,
+            true,
+            None,
+            None,
         )
     }
     pub fn price_american_ad<T: Real>(
@@ -447,6 +496,7 @@ impl Fd1dBlackScholesEngine {
             None,
             true,
             None,
+            None,
         )
     }
     pub fn price_barrier_option<T: Real>(&self, o: &crate::options::BarrierOption) -> T {
@@ -460,6 +510,62 @@ impl Fd1dBlackScholesEngine {
             o.option_type,
             o.barrier_type,
             T::from_f64(o.rebate),
+        )
+    }
+
+    pub fn price_barrier_option_with_dividend<T: Real>(&self, o: &BarrierOption, dividend: T) -> T {
+        self.price_barrier_with_rebate_dividend(
+            T::from_f64(o.underlying),
+            T::from_f64(o.strike),
+            T::from_f64(o.barrier),
+            T::from_f64(o.expiry),
+            T::from_f64(o.volatility),
+            T::from_f64(o.rate),
+            dividend,
+            o.option_type,
+            o.barrier_type,
+            T::from_f64(o.rebate),
+        )
+    }
+
+    pub fn price_bermudan<T: Real>(&self, o: &BermudanOption) -> T {
+        if o.exercise_times.is_empty() {
+            return self.price(
+                T::from_f64(o.spot),
+                T::from_f64(o.strike),
+                T::from_f64(o.expiry),
+                T::from_f64(o.volatility),
+                T::from_f64(o.rate),
+                T::from_f64(o.dividend_yield),
+                o.option_type,
+            );
+        }
+        let m = self.time_steps.max(2);
+        let expiry = o.expiry.max(0.0);
+        let mut steps = Vec::new();
+        for t in o.exercise_times.iter().copied() {
+            let tau = (expiry - t.clamp(0.0, expiry)).max(0.0);
+            if expiry > 1e-14 && tau > 1e-12 {
+                let idx = ((tau / expiry) * m as f64).round().clamp(1.0, m as f64) as usize;
+                if !steps.contains(&idx) {
+                    steps.push(idx);
+                }
+            }
+        }
+        steps.sort_unstable();
+        self.fd(
+            T::from_f64(o.spot),
+            T::from_f64(o.strike),
+            T::from_f64(o.expiry),
+            T::from_f64(o.volatility),
+            T::from_f64(o.rate),
+            T::from_f64(o.dividend_yield),
+            o.option_type,
+            None,
+            None,
+            true,
+            None,
+            Some(&steps),
         )
     }
 }

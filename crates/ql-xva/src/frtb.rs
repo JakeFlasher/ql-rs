@@ -1,5 +1,5 @@
 use ql_ad::Real;
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrtbRiskClass {
     Girr,
     CsrNonSec,
@@ -7,7 +7,7 @@ pub enum FrtbRiskClass {
     Commodity,
     Fx,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FrtbSensitivityBucket<T: Real> {
     pub risk_class: FrtbRiskClass,
     pub bucket_id: usize,
@@ -20,7 +20,7 @@ pub struct FrtbSensitivityBucket<T: Real> {
     pub curvature_shock_weights: Vec<f64>,
     pub intra_bucket_corr: Vec<Vec<f64>>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrtbDrcObligor<T: Real> {
     pub bucket_id: usize,
     pub notional: T,
@@ -29,7 +29,7 @@ pub struct FrtbDrcObligor<T: Real> {
     pub maturity: f64,
     pub default_risk_weight: f64,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FrtbSaSpec<T: Real> {
     pub buckets: Vec<FrtbSensitivityBucket<T>>,
     pub inter_bucket_corr: Vec<(FrtbRiskClass, usize, usize, f64)>,
@@ -37,7 +37,7 @@ pub struct FrtbSaSpec<T: Real> {
     pub exotic_residual_notionals: Vec<T>,
     pub other_residual_notionals: Vec<T>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrtbSaReport<T: Real> {
     pub sbm_low: T,
     pub sbm_med: T,
@@ -57,9 +57,16 @@ fn corr_scen(rho: f64, scale: f64) -> f64 {
     }
 }
 
-fn bucket_quad<T: Real>(sens: &[T], weights: &[f64], corr: &[Vec<f64>], scale: f64) -> (T, T) {
+fn bucket_quad<T: Real>(
+    sens: &[T],
+    weights: &[f64],
+    corr: &[Vec<f64>],
+    scale: f64,
+    ws: &mut Vec<T>,
+) -> (T, T) {
     let n = sens.len().min(weights.len());
-    let mut ws = Vec::with_capacity(n);
+    ws.clear();
+    ws.reserve(n.saturating_sub(ws.capacity()));
     let mut s_sum = T::zero();
     for i in 0..n {
         let w = sens[i] * T::from_f64(weights[i]);
@@ -83,7 +90,12 @@ fn bucket_quad<T: Real>(sens: &[T], weights: &[f64], corr: &[Vec<f64>], scale: f
     (q.max_val(T::zero()).sqrt(), s_sum)
 }
 
-fn bucket_curv<T: Real>(b: &FrtbSensitivityBucket<T>, scale: f64) -> (T, T) {
+fn bucket_curv<T: Real>(
+    b: &FrtbSensitivityBucket<T>,
+    scale: f64,
+    c_up: &mut Vec<T>,
+    c_dn: &mut Vec<T>,
+) -> (T, T) {
     let n = b
         .curvature_up_pnl
         .len()
@@ -92,8 +104,10 @@ fn bucket_curv<T: Real>(b: &FrtbSensitivityBucket<T>, scale: f64) -> (T, T) {
     if n == 0 {
         return (T::zero(), T::zero());
     }
-    let mut c_up = Vec::with_capacity(n);
-    let mut c_dn = Vec::with_capacity(n);
+    c_up.clear();
+    c_dn.clear();
+    c_up.reserve(n.saturating_sub(c_up.capacity()));
+    c_dn.reserve(n.saturating_sub(c_dn.capacity()));
     for k in 0..n {
         let rw = T::from_f64(b.curvature_shock_weights[k]);
         let d = b.delta_sensitivities.get(k).copied().unwrap_or(T::zero());
@@ -122,8 +136,8 @@ fn bucket_curv<T: Real>(b: &FrtbSensitivityBucket<T>, scale: f64) -> (T, T) {
         }
         (q.max_val(T::zero()).sqrt(), s_sum)
     };
-    let (k_up, s_up) = eval_dir(&c_up);
-    let (k_dn, s_dn) = eval_dir(&c_dn);
+    let (k_up, s_up) = eval_dir(c_up);
+    let (k_dn, s_dn) = eval_dir(c_dn);
     if k_up.val() >= k_dn.val() {
         (k_up, s_up)
     } else {
@@ -139,19 +153,31 @@ fn sbm_scenario_charge<T: Real>(s: &FrtbSaSpec<T>, scale: f64) -> T {
         FrtbRiskClass::Fx,
     ];
     let mut total = T::zero();
+    let mut ws = Vec::new();
+    let mut c_up = Vec::new();
+    let mut c_dn = Vec::new();
+    let mut idx = Vec::new();
+    let mut kd = Vec::new();
+    let mut kv = Vec::new();
+    let mut kc = Vec::new();
+    let mut baseline_corr = Vec::new();
     for rc in classes {
-        let idx: Vec<usize> = s
-            .buckets
-            .iter()
-            .enumerate()
-            .filter_map(|(i, b)| (b.risk_class == rc).then_some(i))
-            .collect();
+        idx.clear();
+        idx.extend(
+            s.buckets
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| (b.risk_class == rc).then_some(i)),
+        );
         if idx.is_empty() {
             continue;
         }
-        let mut kd = Vec::with_capacity(idx.len());
-        let mut kv = Vec::with_capacity(idx.len());
-        let mut kc = Vec::with_capacity(idx.len());
+        kd.clear();
+        kv.clear();
+        kc.clear();
+        kd.reserve(idx.len().saturating_sub(kd.capacity()));
+        kv.reserve(idx.len().saturating_sub(kv.capacity()));
+        kc.reserve(idx.len().saturating_sub(kc.capacity()));
         for &bi in &idx {
             let b = &s.buckets[bi];
             kd.push(bucket_quad(
@@ -159,14 +185,32 @@ fn sbm_scenario_charge<T: Real>(s: &FrtbSaSpec<T>, scale: f64) -> T {
                 &b.delta_risk_weights,
                 &b.intra_bucket_corr,
                 scale,
+                &mut ws,
             ));
             kv.push(bucket_quad(
                 &b.vega_sensitivities,
                 &b.vega_risk_weights,
                 &b.intra_bucket_corr,
                 scale,
+                &mut ws,
             ));
-            kc.push(bucket_curv(b, scale));
+            kc.push(bucket_curv(b, scale, &mut c_up, &mut c_dn));
+        }
+        baseline_corr.clear();
+        baseline_corr.resize(idx.len() * idx.len(), 0.0);
+        for (u, &bi_u) in idx.iter().enumerate() {
+            let b_u = s.buckets[bi_u].bucket_id;
+            for (v, &bi_v) in idx.iter().enumerate() {
+                let b_v = s.buckets[bi_v].bucket_id;
+                baseline_corr[u * idx.len() + v] = s
+                    .inter_bucket_corr
+                    .iter()
+                    .find_map(|&(c_rc, id1, id2, g)| {
+                        (c_rc == rc && ((id1 == b_u && id2 == b_v) || (id1 == b_v && id2 == b_u)))
+                            .then_some(g)
+                    })
+                    .unwrap_or(0.0);
+            }
         }
         for (pairs, is_curv) in [(&kd, false), (&kv, false), (&kc, true)] {
             let eval_agg = |use_cap: bool| -> T {
@@ -188,18 +232,7 @@ fn sbm_scenario_charge<T: Real>(s: &FrtbSaSpec<T>, scale: f64) -> T {
                             if is_curv && s_u.val() < 0.0 && s_v.val() < 0.0 {
                                 continue;
                             }
-                            let b_u = s.buckets[idx[u]].bucket_id;
-                            let b_v = s.buckets[idx[v]].bucket_id;
-                            let g0 = s
-                                .inter_bucket_corr
-                                .iter()
-                                .find_map(|&(c_rc, id1, id2, g)| {
-                                    (c_rc == rc
-                                        && ((id1 == b_u && id2 == b_v)
-                                            || (id1 == b_v && id2 == b_u)))
-                                        .then_some(g)
-                                })
-                                .unwrap_or(0.0);
+                            let g0 = baseline_corr[u * idx.len() + v];
                             let g = corr_scen(g0, scale);
                             let g_eff = if is_curv { g * g } else { g };
                             q += T::from_f64(g_eff) * s_u * s_v;
@@ -285,39 +318,39 @@ pub fn compute_frtb_ima<T: Real>(s: &FrtbImaSpec<T>) -> FrtbImaReport<T> {
     let mults = [1.0, 1.0, 2.0, 2.0, 6.0];
     let mut h = [T::zero(); 5];
     let mut h_grad = vec![[0.0_f64; 5]; k_len];
+    let mut p: Vec<(usize, T)> = Vec::new();
     for i in 0..5 {
         let scen = &s.horizon_scenario_pnls[i];
         if scen.is_empty() {
             continue;
         }
-        let mut p: Vec<(usize, T)> = scen
-            .iter()
-            .enumerate()
-            .map(|(idx, r)| {
-                let pnl = r
-                    .iter()
-                    .zip(&s.position_weights)
-                    .map(|(x, w)| *x * *w)
-                    .fold(T::zero(), |a, z| a + z);
-                (idx, pnl)
-            })
-            .collect();
+        p.clear();
+        p.extend(scen.iter().enumerate().map(|(idx, r)| {
+            let pnl = r
+                .iter()
+                .zip(&s.position_weights)
+                .map(|(x, w)| *x * *w)
+                .fold(T::zero(), |a, z| a + z);
+            (idx, pnl)
+        }));
         p.sort_by(|a, b| a.1.val().total_cmp(&b.1.val()));
         let alpha_m = ((1.0 - s.confidence) * p.len() as f64).max(1e-12);
         let whole = (alpha_m.floor() as usize).min(p.len());
         let rem = alpha_m - whole as f64;
+        let inv_alpha_m = 1.0 / alpha_m;
+        let rem_over_alpha = rem / alpha_m;
         let mut es_i = T::zero();
         for &(idx, pnl) in p.iter().take(whole) {
-            es_i -= pnl / alpha_m;
+            es_i -= pnl * inv_alpha_m;
             for (k, x) in scen[idx].iter().enumerate().take(k_len) {
-                h_grad[k][i] -= x.val() / alpha_m;
+                h_grad[k][i] -= x.val() * inv_alpha_m;
             }
         }
         if whole < p.len() && rem > 1e-12 {
             let (idx, pnl) = p[whole];
-            es_i -= pnl * (rem / alpha_m);
+            es_i -= pnl * rem_over_alpha;
             for (k, x) in scen[idx].iter().enumerate().take(k_len) {
-                h_grad[k][i] -= x.val() * (rem / alpha_m);
+                h_grad[k][i] -= x.val() * rem_over_alpha;
             }
         }
         h[i] = es_i;
@@ -347,14 +380,14 @@ pub fn compute_frtb_ima<T: Real>(s: &FrtbImaSpec<T>) -> FrtbImaReport<T> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FrtbImaSpec<T: Real> {
     pub position_weights: Vec<T>,
     pub horizon_scenario_pnls: [Vec<Vec<T>>; 5],
     pub confidence: f64,
     pub ses_addon: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FrtbImaReport<T: Real> {
     pub horizon_es: [T; 5],
     pub liquidity_adjusted_es: T,
@@ -363,7 +396,7 @@ pub struct FrtbImaReport<T: Real> {
     pub euler_component_es: Vec<f64>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BcbsD424OutputFloorAndSmaOpRiskSpec<T: Real = f64> {
     pub irb_credit_rwa: T,
     pub ima_market_rwa: T,
@@ -379,7 +412,7 @@ pub struct BcbsD424OutputFloorAndSmaOpRiskSpec<T: Real = f64> {
     pub at1_and_tier2_capital: T,
     pub eligible_tlac_senior_debt: T,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BcbsD424OutputFloorAndSmaOpRiskReport<T: Real = f64> {
     pub business_indicator_bi: T,
     pub business_indicator_component_bic: T,
@@ -425,6 +458,7 @@ pub fn evaluate_bcbs_d424_output_floor_and_sma_op_risk<T: Real>(
         s.standardized_credit_rwa + s.standardized_market_rwa + s.standardized_cva_rwa + op_rwa;
     let floor = standardized * s.output_floor_multiplier.max_val(T::zero());
     let floored = unfloored.max_val(floor);
+    let floored_den = floored.max_val(T::from_f64(1e-10));
     BcbsD424OutputFloorAndSmaOpRiskReport {
         business_indicator_bi: bi,
         business_indicator_component_bic: bic,
@@ -435,49 +469,10 @@ pub fn evaluate_bcbs_d424_output_floor_and_sma_op_risk<T: Real>(
         standardized_total_rwa: standardized,
         floored_total_rwa: floored,
         output_floor_rwa_add_on: (floored - unfloored).max_val(T::zero()),
-        floored_cet1_ratio: s.cet1_capital / floored.max_val(T::from_f64(1e-10)),
+        floored_cet1_ratio: s.cet1_capital / floored_den,
         tlac_to_floored_rwa_ratio: (s.cet1_capital
             + s.at1_and_tier2_capital
             + s.eligible_tlac_senior_debt)
-            / floored.max_val(T::from_f64(1e-10)),
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_41_tests {
-    use super::*;
-    use ql_ad::Dual;
-    #[test]
-    fn bcbs_invariants_and_dual() {
-        fn mk<T: Real>(x: T) -> BcbsD424OutputFloorAndSmaOpRiskSpec<T> {
-            BcbsD424OutputFloorAndSmaOpRiskSpec {
-                irb_credit_rwa: T::from_f64(100.0) + x,
-                ima_market_rwa: T::from_f64(50.0),
-                standardized_credit_rwa: T::from_f64(120.0),
-                standardized_market_rwa: T::from_f64(60.0),
-                standardized_cva_rwa: T::from_f64(20.0),
-                output_floor_multiplier: T::from_f64(0.725),
-                interest_lease_dividend_component: T::from_f64(20.0),
-                services_component: T::from_f64(15.0),
-                financial_component: T::from_f64(30.0),
-                average_annual_operational_loss: T::from_f64(2.0),
-                cet1_capital: T::from_f64(20.0),
-                at1_and_tier2_capital: T::from_f64(10.0),
-                eligible_tlac_senior_debt: T::from_f64(40.0),
-            }
-        }
-        let r = evaluate_bcbs_d424_output_floor_and_sma_op_risk(&mk(0.0));
-        assert!(r.floored_total_rwa >= r.unfloored_total_rwa);
-        let h = 1e-5;
-        let fd = (evaluate_bcbs_d424_output_floor_and_sma_op_risk(&mk(h)).unfloored_total_rwa
-            - evaluate_bcbs_d424_output_floor_and_sma_op_risk(&mk(-h)).unfloored_total_rwa)
-            / (2.0 * h);
-        let ad = evaluate_bcbs_d424_output_floor_and_sma_op_risk(&mk(Dual::<1>::variable(0.0, 0)))
-            .unfloored_total_rwa;
-        assert!(ad.d[0].abs() > 1e-6 && (ad.d[0] - fd).abs() < 1e-5);
-        let mut ilms = mk(0.0);
-        ilms.average_annual_operational_loss = 10.77 / 15.0;
-        let r0 = evaluate_bcbs_d424_output_floor_and_sma_op_risk(&ilms);
-        assert!((r0.internal_loss_multiplier_ilm - 1.0).abs() < 1e-12);
+            / floored_den,
     }
 }

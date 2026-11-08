@@ -8,7 +8,6 @@ use ql_rates::{BermudanSwaption, HullWhiteBermudanTreeEngine, SwaptionSettlement
 use ql_scripting::{BytecodeProgram, OpCode};
 use ql_time::{Date, DayCounter, Frequency};
 use rayon::prelude::*;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Structured failures returned by the strict portfolio evaluation API.
@@ -22,13 +21,14 @@ pub enum PortfolioError {
     CacheUnavailable,
 }
 
-/// Return a stable representation of an IEEE-754 value for content hashes.
+/// Return a stable bit-level representation of an IEEE-754 value for exact
+/// dependency comparisons.
 ///
 /// Rust's `f64::to_bits` preserves the sign bit of zero and all NaN payloads,
-/// which is useful for bit-level work but not for cache keys: `-0.0` and
+/// which is useful for bit-level work but not for raw equality: `-0.0` and
 /// `0.0` have the same numerical meaning and two NaNs should not create two
 /// independent market states.  Keep this helper as the single canonicalisation
-/// point used by every portfolio hash.
+/// point used by portfolio dependency comparisons.
 #[inline]
 pub fn canonical_f64_bits(x: f64) -> u64 {
     if x == 0.0 {
@@ -38,71 +38,6 @@ pub fn canonical_f64_bits(x: f64) -> u64 {
     } else {
         x.to_bits()
     }
-}
-
-pub fn hash_f64_slice(v: &[f64]) -> u64 {
-    let mut h = 0xcbf29ce484222325u64;
-    for &x in v {
-        h ^= canonical_f64_bits(x);
-        h = h.wrapping_mul(0x0100000001b3);
-    }
-    h
-}
-
-#[inline]
-fn hash_word(mut h: u64, word: u64) -> u64 {
-    h ^= word;
-    h.wrapping_mul(0x0100000001b3)
-}
-
-fn hash_program(program: &BytecodeProgram) -> u64 {
-    let mut h = hash_f64_slice(&program.times);
-    h = hash_word(h, program.num_vars as u64);
-    for op in &program.ops {
-        let tag = match op {
-            OpCode::BeginStep { .. } => 0,
-            OpCode::LoadConst(_) => 1,
-            OpCode::LoadSpot => 2,
-            OpCode::LoadVar(_) => 3,
-            OpCode::StoreVar(_) => 4,
-            OpCode::Add => 5,
-            OpCode::Sub => 6,
-            OpCode::Mul => 7,
-            OpCode::Div => 8,
-            OpCode::Max => 9,
-            OpCode::Min => 10,
-            OpCode::SmoothStep(_) => 11,
-            OpCode::Pay { .. } => 12,
-            OpCode::Autocall { .. } => 13,
-        };
-        h = hash_word(h, tag);
-        match op {
-            OpCode::BeginStep { step_idx }
-            | OpCode::LoadVar(step_idx)
-            | OpCode::StoreVar(step_idx) => h = hash_word(h, *step_idx as u64),
-            OpCode::LoadConst(x) | OpCode::SmoothStep(x) => {
-                h = hash_word(h, canonical_f64_bits(*x))
-            }
-            OpCode::Pay { discount_time } => h = hash_word(h, canonical_f64_bits(*discount_time)),
-            OpCode::Autocall {
-                barrier,
-                half_width,
-                discount_time,
-            } => {
-                h = hash_word(h, canonical_f64_bits(*barrier));
-                h = hash_word(h, canonical_f64_bits(*half_width));
-                h = hash_word(h, canonical_f64_bits(*discount_time));
-            }
-            OpCode::LoadSpot
-            | OpCode::Add
-            | OpCode::Sub
-            | OpCode::Mul
-            | OpCode::Div
-            | OpCode::Max
-            | OpCode::Min => {}
-        }
-    }
-    h
 }
 
 fn same_f64(a: f64, b: f64) -> bool {
@@ -160,7 +95,12 @@ fn same_curve_snapshot(a: &MarketSnapshot, b: &MarketSnapshot) -> bool {
             .all(|(x, y)| same_f64(*x, y))
 }
 
-fn same_market_snapshot(a: &MarketSnapshot, b: &MarketSnapshot) -> bool {
+/// Compare market snapshots without allocating fingerprints or hashing.
+///
+/// Market snapshots are used as dependency keys in several long-lived
+/// services.  Keeping the comparison bit-canonical makes `-0.0`/`NaN`
+/// handling deterministic while the slice walk remains allocation-free.
+pub fn same_market_snapshot(a: &MarketSnapshot, b: &MarketSnapshot) -> bool {
     same_curve_snapshot(a, b)
         && a.inflation_quotes.len() == b.inflation_quotes.len()
         && a.inflation_quotes
@@ -177,13 +117,23 @@ fn same_market_snapshot(a: &MarketSnapshot, b: &MarketSnapshot) -> bool {
 }
 
 fn same_market_for_trade(a: &MarketSnapshot, b: &MarketSnapshot, trade: &PortfolioTrade) -> bool {
-    if !same_curve_snapshot(a, b) {
-        return false;
-    }
     match trade {
-        PortfolioTrade::IrsSwap { .. } | PortfolioTrade::BermudanSwaption { .. } => true,
-        PortfolioTrade::HestonEuropeanOption { .. } | PortfolioTrade::ScriptedNote { .. } => {
-            same_market_snapshot(a, b)
+        PortfolioTrade::IrsSwap { .. } | PortfolioTrade::BermudanSwaption { .. } => {
+            same_curve_snapshot(a, b)
+        }
+        PortfolioTrade::ScriptedNote { .. } => {
+            same_curve_snapshot(a, b)
+                && same_f64(a.eq_spot, b.eq_spot)
+                && same_f64(a.eq_vol, b.eq_vol)
+        }
+        PortfolioTrade::HestonEuropeanOption { .. } => {
+            same_curve_snapshot(a, b)
+                && same_f64(a.eq_spot, b.eq_spot)
+                && same_f64(a.heston_params.v0, b.heston_params.v0)
+                && same_f64(a.heston_params.kappa, b.heston_params.kappa)
+                && same_f64(a.heston_params.theta, b.heston_params.theta)
+                && same_f64(a.heston_params.sigma_v, b.heston_params.sigma_v)
+                && same_f64(a.heston_params.rho, b.heston_params.rho)
         }
     }
 }
@@ -267,67 +217,7 @@ fn same_trade(a: &PortfolioTrade, b: &PortfolioTrade) -> bool {
     }
 }
 
-fn trade_dependency_hash(trade: &PortfolioTrade, curve_hash: u64, equity_hash: u64) -> u64 {
-    let h = match trade {
-        PortfolioTrade::IrsSwap {
-            notional,
-            fixed_rate,
-            maturity_years,
-            ..
-        } => hash_f64_slice(&[*notional, *fixed_rate, *maturity_years as f64]),
-        PortfolioTrade::HestonEuropeanOption {
-            strike,
-            expiry,
-            is_call,
-            notional,
-            ..
-        } => hash_f64_slice(&[
-            *strike,
-            *expiry,
-            *notional,
-            if *is_call { 1.0 } else { 0.0 },
-        ]),
-        PortfolioTrade::ScriptedNote {
-            program, expiry, ..
-        } => hash_word(hash_program(program), canonical_f64_bits(*expiry)),
-        PortfolioTrade::BermudanSwaption {
-            notional,
-            fixed_rate,
-            exercise_years,
-            maturity_years,
-            is_payer,
-            hw_a,
-            hw_sigma,
-            ..
-        } => {
-            let mut x = vec![
-                *notional,
-                *fixed_rate,
-                *maturity_years as f64,
-                if *is_payer { 1.0 } else { 0.0 },
-                *hw_a,
-                *hw_sigma,
-            ];
-            x.extend(exercise_years.iter().map(|v| *v as f64));
-            hash_f64_slice(&x)
-        }
-    };
-    match trade {
-        PortfolioTrade::IrsSwap { .. } => hash_word(curve_hash, h),
-        PortfolioTrade::HestonEuropeanOption { .. } | PortfolioTrade::ScriptedNote { .. } => {
-            hash_word(hash_word(curve_hash, equity_hash), h)
-        }
-        PortfolioTrade::BermudanSwaption { .. } => hash_word(curve_hash, h),
-    }
-}
-
-/// Public content hash for a trade under a market snapshot.  Keeping this
-/// helper next to the dependency hash makes it possible for callers to build
-/// external cache keys using the same canonical float treatment as the DAG.
-pub fn trade_market_hash(trade: &PortfolioTrade, market: &MarketSnapshot) -> u64 {
-    trade_dependency_hash(trade, market.curve_hash(), market.equity_hash())
-}
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MarketSnapshot {
     pub ref_date: Date,
     pub ois_quotes: [f64; 3],
@@ -346,46 +236,28 @@ impl MarketSnapshot {
         }
     }
 
-    pub fn curve_hash(&self) -> u64 {
-        hash_word(
-            hash_f64_slice(&[self.ois_quotes.as_slice(), self.fwd_quotes.as_slice()].concat()),
-            self.ref_date.0 as u32 as u64,
-        )
-    }
-    pub fn equity_hash(&self) -> u64 {
-        hash_f64_slice(&[
-            self.heston_params.v0,
-            self.heston_params.kappa,
-            self.heston_params.theta,
-            self.heston_params.sigma_v,
-            self.heston_params.rho,
-            self.eq_spot,
-            self.eq_vol,
-        ])
-    }
-
     /// Materialize the snapshot in the shared market-context representation
     /// used by portfolio and pricing services.
     pub fn to_market_context(&self) -> MarketContext<f64> {
-        let times = vec![1.0, 2.0, 5.0];
-        let fallback_ois = self
-            .ois_quotes
-            .iter()
-            .zip(times.iter())
-            .map(|(&r, &t)| (-r * t).exp())
-            .collect();
-        let fallback_fwd = self
-            .fwd_quotes
-            .iter()
-            .zip(times.iter())
-            .map(|(&r, &t)| (-r * t).exp())
-            .collect();
         let (ois_curve, fwd_curve) = if let Ok(system) = try_build_curve_system(self) {
             (system.curves[0].clone(), system.curves[1].clone())
         } else {
+            let times = vec![1.0, 2.0, 5.0];
+            let fallback_ois = self
+                .ois_quotes
+                .iter()
+                .zip(times.iter())
+                .map(|(&r, &t)| (-r * t).exp())
+                .collect();
+            let fallback_fwd = self
+                .fwd_quotes
+                .iter()
+                .zip(times.iter())
+                .map(|(&r, &t)| (-r * t).exp())
+                .collect();
             (
                 DiscountCurve::new(self.ref_date, times.clone(), fallback_ois),
-                DiscountCurve::new(self.ref_date, times.clone(), fallback_fwd),
+                DiscountCurve::new(self.ref_date, times, fallback_fwd),
             )
         };
         MarketContext::new()
@@ -449,23 +321,33 @@ pub enum PortfolioTrade {
         hw_sigma: f64,
     },
 }
-#[derive(Clone, Debug)]
+
+#[inline]
+fn trade_id(trade: &PortfolioTrade) -> usize {
+    match trade {
+        PortfolioTrade::IrsSwap { id, .. }
+        | PortfolioTrade::HestonEuropeanOption { id, .. }
+        | PortfolioTrade::ScriptedNote { id, .. }
+        | PortfolioTrade::BermudanSwaption { id, .. } => *id,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct TradeValuation {
     pub id: usize,
     pub npv: f64,
     pub par_dv01: Vec<f64>,
     pub eq_delta: f64,
 }
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PortfolioRiskSummary {
     pub total_npv: f64,
     pub total_par_dv01: Vec<f64>,
     pub total_eq_delta: f64,
     pub curve_recomputes: usize,
     pub trade_recomputes: usize,
-    /// Per-call counters.  The legacy fields above remain cumulative for
-    /// dashboard/backward compatibility; new telemetry should consume these
-    /// explicit last-call values (or the corresponding DAG fields).
+    /// Per-call counters. The `total_*` fields below are lifetime counters;
+    /// all other recompute fields describe only the current evaluation.
     pub last_curve_recomputes: usize,
     pub last_trade_recomputes: usize,
     pub total_curve_recomputes: usize,
@@ -536,7 +418,6 @@ struct CurveCacheFingerprint {
 }
 
 struct CachedTradeValuation {
-    hash: u64,
     trade: PortfolioTrade,
     market: Arc<MarketSnapshot>,
     valuation: TradeValuation,
@@ -544,13 +425,9 @@ struct CachedTradeValuation {
 
 #[derive(Default)]
 pub struct PortfolioDag {
-    cached_curves: Option<(
-        u64,
-        CurveCacheFingerprint,
-        Arc<ql_curves::CalibratedCurveSystem>,
-    )>,
+    cached_curves: Option<(CurveCacheFingerprint, Arc<ql_curves::CalibratedCurveSystem>)>,
     curve_recomputes: usize,
-    cache: HashMap<usize, CachedTradeValuation>,
+    cache: Vec<CachedTradeValuation>,
     trade_recomputes: usize,
     /// Lifetime number of curve recalibrations.  Unlike `curve_recomputes`,
     /// this value is never reset and is suitable for service telemetry.
@@ -558,6 +435,28 @@ pub struct PortfolioDag {
     /// Lifetime number of dirty trade valuations.
     pub total_trade_recomputes: usize,
 }
+
+impl PartialEq for PortfolioDag {
+    fn eq(&self, other: &Self) -> bool {
+        let cached_curves_equal = match (&self.cached_curves, &other.cached_curves) {
+            (None, None) => true,
+            (Some((left, _)), Some((right, _))) => left == right,
+            _ => false,
+        };
+        cached_curves_equal
+            && self.curve_recomputes == other.curve_recomputes
+            && self.trade_recomputes == other.trade_recomputes
+            && self.total_curve_recomputes == other.total_curve_recomputes
+            && self.total_trade_recomputes == other.total_trade_recomputes
+            && self.cache.len() == other.cache.len()
+            && self.cache.iter().zip(&other.cache).all(|(left, right)| {
+                same_trade(&left.trade, &right.trade)
+                    && same_market_snapshot(&left.market, &right.market)
+                    && left.valuation == right.valuation
+            })
+    }
+}
+
 impl PortfolioDag {
     pub fn new() -> Self {
         Self::default()
@@ -570,16 +469,8 @@ impl PortfolioDag {
         // Keep the original infallible API for callers that have already
         // validated their market snapshot.  New services should call
         // `try_evaluate_portfolio`, which returns a typed error instead.
-        let mut report = self
-            .try_evaluate_portfolio(trades, s)
-            .unwrap_or_else(|e| panic!("portfolio evaluation failed: {e}"));
-        // Both APIs expose per-call counters.  Lifetime totals are available
-        // through the explicitly named total_* fields.
-        report.curve_recomputes = report.last_curve_recomputes;
-        report.trade_recomputes = report.last_trade_recomputes;
-        report.total_curve_recomputes = self.total_curve_recomputes;
-        report.total_trade_recomputes = self.total_trade_recomputes;
-        report
+        self.try_evaluate_portfolio(trades, s)
+            .unwrap_or_else(|e| panic!("portfolio evaluation failed: {e}"))
     }
 
     /// Evaluate a portfolio and report duplicate IDs or curve calibration
@@ -605,30 +496,24 @@ impl PortfolioDag {
         trades: &[PortfolioTrade],
         s: &MarketSnapshot,
     ) -> Result<PortfolioRiskSummary, PortfolioError> {
-        let mut ids = std::collections::HashSet::with_capacity(trades.len());
-        for trade in trades {
-            let id = match trade {
-                PortfolioTrade::IrsSwap { id, .. }
-                | PortfolioTrade::HestonEuropeanOption { id, .. }
-                | PortfolioTrade::ScriptedNote { id, .. }
-                | PortfolioTrade::BermudanSwaption { id, .. } => *id,
-            };
-            if !ids.insert(id) {
+        for (index, trade) in trades.iter().enumerate() {
+            let id = trade_id(trade);
+            if trades[..index].iter().any(|prior| trade_id(prior) == id) {
                 return Err(PortfolioError::DuplicateTradeId(id));
             }
         }
-        // Per-call counters are deliberately separate from the cumulative
-        // counters exposed above.  This makes cache hit/miss telemetry
-        // unambiguous even when a DAG is reused for thousands of ticks.
+        // Reset per-call counters before evaluating this portfolio. Lifetime
+        // totals remain monotone and update only when work is performed.
         self.trade_recomputes = 0;
         self.curve_recomputes = 0;
-        let ch = s.curve_hash();
         let curve_fingerprint = s.curve_fingerprint();
-        if self.cached_curves.as_ref().map(|entry| (entry.0, entry.1))
-            != Some((ch, curve_fingerprint))
-        {
+        let curve_cache_valid = self
+            .cached_curves
+            .as_ref()
+            .is_some_and(|(fingerprint, _)| *fingerprint == curve_fingerprint);
+        if !curve_cache_valid {
             let curves = try_build_curve_system(s).map_err(PortfolioError::CurveCalibration)?;
-            self.cached_curves = Some((ch, curve_fingerprint, curves));
+            self.cached_curves = Some((curve_fingerprint, curves));
             self.curve_recomputes += 1;
             self.total_curve_recomputes += 1;
         }
@@ -636,24 +521,17 @@ impl PortfolioDag {
             .cached_curves
             .as_ref()
             .ok_or(PortfolioError::CacheUnavailable)?
-            .2
+            .1
             .clone();
         let dirty: Vec<_> = trades
             .iter()
-            .filter_map(|t| {
-                let id = match t {
-                    PortfolioTrade::IrsSwap { id, .. }
-                    | PortfolioTrade::HestonEuropeanOption { id, .. }
-                    | PortfolioTrade::ScriptedNote { id, .. }
-                    | PortfolioTrade::BermudanSwaption { id, .. } => *id,
-                };
-                let h = trade_market_hash(t, s);
-                let cache_valid = self.cache.get(&id).is_some_and(|entry| {
-                    entry.hash == h
+            .filter(|t| {
+                let id = trade_id(t);
+                !self.cache.iter().any(|entry| {
+                    entry.valuation.id == id
                         && same_trade(&entry.trade, t)
                         && same_market_for_trade(&entry.market, s, t)
-                });
-                (!cache_valid).then_some((t, h))
+                })
             })
             .collect();
         self.trade_recomputes = dirty.len();
@@ -661,30 +539,38 @@ impl PortfolioDag {
         // Evict removed/matured trades before inserting newly valued entries.
         // This is essential for long-lived services where portfolios are
         // replaced incrementally and IDs are not reused.
-        self.cache.retain(|id, _| ids.contains(id));
+        self.cache.retain(|entry| {
+            trades
+                .iter()
+                .any(|trade| trade_id(trade) == entry.valuation.id)
+        });
         let vals: Vec<_> = dirty
             .par_iter()
-            .map(|(t, h)| (*h, (*t).clone(), self.value_trade(t, s, &curves)))
+            .map(|t| ((*t).clone(), self.value_trade(t, s, &curves)))
             .collect();
         let market_cache = (!vals.is_empty()).then(|| Arc::new(s.clone()));
-        for (h, trade, v) in vals {
-            self.cache.insert(
-                v.id,
-                CachedTradeValuation {
-                    hash: h,
-                    trade,
-                    market: Arc::clone(
-                        market_cache
-                            .as_ref()
-                            .expect("non-empty cache has a market fingerprint"),
-                    ),
-                    valuation: v,
-                },
-            );
+        for (trade, valuation) in vals {
+            let Some(market) = market_cache.as_ref() else {
+                continue;
+            };
+            let entry = CachedTradeValuation {
+                trade,
+                market: Arc::clone(market),
+                valuation,
+            };
+            if let Some(existing) = self
+                .cache
+                .iter_mut()
+                .find(|cached| cached.valuation.id == entry.valuation.id)
+            {
+                *existing = entry;
+            } else {
+                self.cache.push(entry);
+            }
         }
+        self.cache.sort_unstable_by_key(|entry| entry.valuation.id);
         let mut out = PortfolioRiskSummary {
-            // The fallible API reports per-call counters.  The compatibility
-            // wrapper above converts its legacy fields to cumulative values.
+            // Report the current call and the lifetime counters separately.
             curve_recomputes: self.curve_recomputes,
             trade_recomputes: self.trade_recomputes,
             last_curve_recomputes: self.curve_recomputes,
@@ -694,13 +580,12 @@ impl PortfolioDag {
             ..Default::default()
         };
         for t in trades {
-            let id = match t {
-                PortfolioTrade::IrsSwap { id, .. }
-                | PortfolioTrade::HestonEuropeanOption { id, .. }
-                | PortfolioTrade::ScriptedNote { id, .. }
-                | PortfolioTrade::BermudanSwaption { id, .. } => *id,
-            };
-            if let Some(entry) = self.cache.get(&id) {
+            let id = trade_id(t);
+            if let Ok(index) = self
+                .cache
+                .binary_search_by_key(&id, |entry| entry.valuation.id)
+            {
+                let entry = &self.cache[index];
                 out.total_npv += entry.valuation.npv;
                 out.total_eq_delta += entry.valuation.eq_delta;
                 if out.total_par_dv01.len() < entry.valuation.par_dv01.len() {
@@ -744,7 +629,7 @@ impl PortfolioDag {
     ///
     /// The numerical engines are unchanged; this method only makes the
     /// verification policy explicit for callers that prefer recomputation to
-    /// hash-based invalidation.
+    /// fingerprint-based invalidation.
     pub fn try_evaluate_portfolio_uncached(
         &mut self,
         trades: &[PortfolioTrade],
@@ -782,6 +667,20 @@ impl PortfolioDag {
                 maturity_years,
             } => {
                 let n = *maturity_years;
+                let spec = VanillaSwapSpec {
+                    effective_date: s.ref_date,
+                    termination_date: s.ref_date.add_months((n as i32).saturating_mul(12), false),
+                    notional: *notional,
+                    fixed_rate_or_coupon: *fixed_rate,
+                    fixed_tenor: ql_time::Period::Years(1),
+                    float_tenor: ql_time::Period::Years(1),
+                    calendar: Arc::new(ql_time::BitsetCalendar::weekend_only()),
+                    bdc: ql_time::BusinessDayConvention::Unadjusted,
+                    fixed_dc: DayCounter::Act365Fixed,
+                    float_dc: DayCounter::Act365Fixed,
+                    swap_type: SwapType::Payer,
+                };
+                let resolved: ResolvedVanillaSwap = spec.resolve(s.ref_date);
                 let (npv, dv) = curves.value_and_par_dv01(|params| {
                     let ois_n = curves.ois_pillars;
                     let ois = ql_curves::DiscountCurve::new(
@@ -794,22 +693,6 @@ impl PortfolioDag {
                         curves.curves[1].times.clone(),
                         params[ois_n..].to_vec(),
                     );
-                    let spec = VanillaSwapSpec {
-                        effective_date: s.ref_date,
-                        termination_date: s
-                            .ref_date
-                            .add_months((n as i32).saturating_mul(12), false),
-                        notional: *notional,
-                        fixed_rate_or_coupon: *fixed_rate,
-                        fixed_tenor: ql_time::Period::Years(1),
-                        float_tenor: ql_time::Period::Years(1),
-                        calendar: Arc::new(ql_time::BitsetCalendar::weekend_only()),
-                        bdc: ql_time::BusinessDayConvention::Unadjusted,
-                        fixed_dc: DayCounter::Act365Fixed,
-                        float_dc: DayCounter::Act365Fixed,
-                        swap_type: SwapType::Payer,
-                    };
-                    let resolved: ResolvedVanillaSwap = spec.resolve(s.ref_date);
                     resolved.npv(&ois, &fwd)
                 });
                 TradeValuation {
@@ -830,6 +713,14 @@ impl PortfolioDag {
                 hw_sigma,
             } => {
                 let ois_n = curves.ois_pillars;
+                let swap = BermudanSwaption {
+                    notional: *notional,
+                    strike: *fixed_rate,
+                    exercise_times: exercise_years.iter().map(|x| *x as f64).collect(),
+                    swap_times: (0..=*maturity_years).map(|x| x as f64).collect(),
+                    is_payer: *is_payer,
+                    settlement: SwaptionSettlement::Physical,
+                };
                 let (npv, dv) = curves.value_and_par_dv01(|params| {
                     let ois = ql_curves::DiscountCurve::new(
                         s.ref_date,
@@ -841,14 +732,6 @@ impl PortfolioDag {
                         curves.curves[1].times.clone(),
                         params[ois_n..].to_vec(),
                     );
-                    let sw = BermudanSwaption {
-                        notional: *notional,
-                        strike: *fixed_rate,
-                        exercise_times: exercise_years.iter().map(|x| *x as f64).collect(),
-                        swap_times: (0..=*maturity_years).map(|x| x as f64).collect(),
-                        is_payer: *is_payer,
-                        settlement: SwaptionSettlement::Physical,
-                    };
                     HullWhiteBermudanTreeEngine { steps: 60 }.price(
                         &ql_models::HullWhite1F {
                             a: ql_ad::TapeVar::from_f64(*hw_a),
@@ -856,7 +739,7 @@ impl PortfolioDag {
                         },
                         &ois,
                         &fwd,
-                        &sw,
+                        &swap,
                     )
                 });
                 TradeValuation {
@@ -873,13 +756,14 @@ impl PortfolioDag {
                 is_call,
                 notional,
             } => {
+                let expiry_safe = (*expiry).max(1e-6);
                 let (npv, par_dv01) = curves.value_and_par_dv01(|params| {
                     let ois = ql_curves::DiscountCurve::new(
                         s.ref_date,
                         curves.curves[0].times.clone(),
                         params[..curves.ois_pillars].to_vec(),
                     );
-                    let r = -ois.discount_factor(*expiry).ln() / expiry.max(1e-6);
+                    let r = -ois.discount_factor(*expiry).ln() / expiry_safe;
                     let hp = HestonParams {
                         v0: ql_ad::TapeVar::from_f64(s.heston_params.v0),
                         kappa: ql_ad::TapeVar::from_f64(s.heston_params.kappa),
@@ -907,7 +791,7 @@ impl PortfolioDag {
                     sigma_v: ql_ad::Dual::from_value(s.heston_params.sigma_v),
                     rho: ql_ad::Dual::from_value(s.heston_params.rho),
                 };
-                let r = -curves.curves[0].discount_factor(*expiry).ln() / expiry.max(1e-6);
+                let r = -curves.curves[0].discount_factor(*expiry).ln() / expiry_safe;
                 let price = heston_cos_price(
                     spot,
                     ql_ad::Dual::from_value(*strike),
@@ -931,13 +815,14 @@ impl PortfolioDag {
                 program,
                 expiry,
             } => {
+                let expiry_safe = (*expiry).max(1e-6);
                 let (npv, par_dv01) = curves.value_and_par_dv01(|params| {
                     let ois = ql_curves::DiscountCurve::new(
                         s.ref_date,
                         curves.curves[0].times.clone(),
                         params[..curves.ois_pillars].to_vec(),
                     );
-                    let r = -ois.discount_factor(*expiry).ln() / expiry.max(1e-6);
+                    let r = -ois.discount_factor(*expiry).ln() / expiry_safe;
                     ql_scripting::ScriptMcEngine {
                         n_paths: 1024,
                         seed: 42,
@@ -950,7 +835,7 @@ impl PortfolioDag {
                         ql_ad::TapeVar::zero(),
                     )
                 });
-                let r = -curves.curves[0].discount_factor(*expiry).ln() / expiry.max(1e-6);
+                let r = -curves.curves[0].discount_factor(*expiry).ln() / expiry_safe;
                 let spot = ql_ad::Dual::<1>::variable(s.eq_spot, 0);
                 let price = ql_scripting::ScriptMcEngine {
                     n_paths: 1024,

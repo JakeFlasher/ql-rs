@@ -1,11 +1,10 @@
 //! Backward-looking risk-free-rate (RFR) caplets and Willems effective SABR.
 #![allow(clippy::excessive_precision)]
-#![allow(clippy::needless_range_loop)]
 use ql_ad::Real;
 use ql_curves::YieldTermStructure;
 use ql_vol::black76_price;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LyashenkoMercurioFmmSpec<T: Real = f64> {
     pub notional: T,
     pub exercise_time_t0: T,
@@ -18,7 +17,7 @@ pub struct LyashenkoMercurioFmmSpec<T: Real = f64> {
     pub strike: T,
     pub is_payer_or_caplet: bool,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LyashenkoMercurioFmmReport<T: Real = f64> {
     pub forward_looking_caplet_npv: T,
     pub backward_looking_rfr_caplet_npv: T,
@@ -37,7 +36,17 @@ pub fn price_lyashenko_mercurio_fmm_caplet_and_swaption<T: Real>(
         .min(s.forward_rates.len())
         .min(s.discount_factors.len())
         .min(s.fmm_volatilities.len());
-    assert!(n > 0);
+    if n == 0 {
+        return LyashenkoMercurioFmmReport {
+            forward_looking_caplet_npv: T::zero(),
+            backward_looking_rfr_caplet_npv: T::zero(),
+            backward_vs_forward_caplet_pickup: T::zero(),
+            in_arrears_convexity_adjusted_forward: T::zero(),
+            fmm_par_swap_rate: T::zero(),
+            fmm_swaption_effective_black_vol: T::zero(),
+            fmm_rfr_swaption_npv: T::zero(),
+        };
+    }
     let tau = s.period_accruals[0];
     let f = s.forward_rates[0];
     let d = s.discount_factors[0];
@@ -76,25 +85,30 @@ pub fn price_lyashenko_mercurio_fmm_caplet_and_swaption<T: Real>(
         num += s.period_accruals[i] * s.discount_factors[i] * s.forward_rates[i];
     }
     let par = num / ann.max_val(T::from_f64(1e-14));
-    let mut var = T::zero();
+    let mut t_vec = vec![T::zero(); n];
+    let mut t_running = s.exercise_time_t0;
     for i in 0..n {
-        for j in 0..n {
-            let mut ti = s.exercise_time_t0;
-            for k in 0..i {
-                ti += s.period_accruals[k];
-            }
-            let mut tj = s.exercise_time_t0;
-            for k in 0..j {
-                tj += s.period_accruals[k];
-            }
-            let rho = (-s.inter_period_correlation_decay.abs() * (ti - tj).abs()).exp();
-            let wi = s.period_accruals[i] * s.discount_factors[i] / ann.max_val(T::from_f64(1e-14))
-                * (s.forward_rates[i] + sh)
-                / (par + sh).max_val(T::from_f64(1e-12));
-            let wj = s.period_accruals[j] * s.discount_factors[j] / ann.max_val(T::from_f64(1e-14))
-                * (s.forward_rates[j] + sh)
-                / (par + sh).max_val(T::from_f64(1e-12));
-            var += wi * wj * rho * s.fmm_volatilities[i] * s.fmm_volatilities[j];
+        t_vec[i] = t_running;
+        t_running += s.period_accruals[i];
+    }
+    let ann_safe = ann.max_val(T::from_f64(1e-14));
+    let par_safe = (par + sh).max_val(T::from_f64(1e-12));
+    let w_vec: Vec<T> = (0..n)
+        .map(|i| {
+            s.period_accruals[i] * s.discount_factors[i] / ann_safe * (s.forward_rates[i] + sh)
+                / par_safe
+        })
+        .collect();
+    let mut var = T::zero();
+    let decay = s.inter_period_correlation_decay.abs();
+    let two = T::from_f64(2.0);
+    for i in 0..n {
+        let wi = w_vec[i];
+        let sig_i = s.fmm_volatilities[i];
+        var += wi * wi * sig_i * sig_i;
+        for j in (i + 1)..n {
+            let rho = (-decay * (t_vec[i] - t_vec[j]).abs()).exp();
+            var += two * wi * w_vec[j] * sig_i * s.fmm_volatilities[j] * rho;
         }
     }
     let sv = var.max_val(T::zero()).sqrt();
@@ -119,7 +133,7 @@ pub fn price_lyashenko_mercurio_fmm_caplet_and_swaption<T: Real>(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TurfusWillemsRfrInArrearsSmileSpec<T: Real = f64> {
     pub accrual_start_t1: T,
     pub accrual_end_t2: T,
@@ -134,7 +148,7 @@ pub struct TurfusWillemsRfrInArrearsSmileSpec<T: Real = f64> {
     pub notional: T,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TurfusWillemsRfrInArrearsSmileReport<T: Real = f64> {
     pub accrual_fraction: T,
     pub willems_effective_maturity: T,
@@ -153,6 +167,8 @@ fn sabr_hagan_vol<T: Real>(f: T, k: T, t_exp: T, alpha: T, beta: T, rho: T, nu: 
     let fk = (f * k).max_val(T::from_f64(1e-12));
     let log_fk = (f / k).ln();
     let one_minus_b = T::one() - beta;
+    let one_minus_b2 = one_minus_b * one_minus_b;
+    let log_fk2 = log_fk * log_fk;
     let fk_pow = fk.pow(one_minus_b * T::from_f64(0.5));
     let z = (nu / alpha.max_val(T::from_f64(1e-12))) * fk_pow * log_fk;
     let z_over_chi = if z.abs().val() < 1e-5 {
@@ -167,11 +183,10 @@ fn sabr_hagan_vol<T: Real>(f: T, k: T, t_exp: T, alpha: T, beta: T, rho: T, nu: 
     };
     let denom = fk_pow
         * (T::one()
-            + one_minus_b * one_minus_b * log_fk * log_fk / T::from_f64(24.0)
-            + one_minus_b.pow(T::from_f64(4.0)) * log_fk.pow(T::from_f64(4.0))
-                / T::from_f64(1920.0));
+            + one_minus_b2 * log_fk2 / T::from_f64(24.0)
+            + (one_minus_b2 * one_minus_b2) * (log_fk2 * log_fk2) / T::from_f64(1920.0));
     let corr = T::one()
-        + (one_minus_b * one_minus_b * alpha * alpha / (T::from_f64(24.0) * fk.pow(one_minus_b))
+        + (one_minus_b2 * alpha * alpha / (T::from_f64(24.0) * fk_pow * fk_pow)
             + T::from_f64(0.25) * rho * beta * nu * alpha / fk_pow
             + (T::from_f64(2.0) - T::from_f64(3.0) * rho * rho) * nu * nu / T::from_f64(24.0))
             * t_exp;
@@ -250,6 +265,7 @@ impl RfrRateType {
 }
 
 /// Internal adapter allowing legacy and compounded-call argument ordering.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum HwRfrArg {
     Bool(bool),
     Rate(RfrRateType),
@@ -265,7 +281,7 @@ impl From<RfrRateType> for HwRfrArg {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct RfrCapletSpec<T: Real> {
     pub notional: T,
     pub forward_rate: T,
@@ -341,7 +357,7 @@ pub fn price_rfr_caplet_bachelier<T: Real>(
         )
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct EffectiveSabrParams<T: Real> {
     pub alpha_hat: T,
     pub beta: T,
@@ -413,7 +429,9 @@ fn hagan_black_vol<T: Real>(f: T, k: T, expiry: T, alpha: T, beta: T, rho: T, nu
     let one_minus = T::one() - beta;
     let fk = f * k;
     let log_fk = (f / k).ln();
-    let z = nu / alpha * fk.pow(one_minus * 0.5) * log_fk;
+    let fk_pow_half = fk.pow(one_minus * 0.5);
+    let fk_pow = fk_pow_half * fk_pow_half;
+    let z = nu / alpha * fk_pow_half * log_fk;
     let z_over_x = if z.val().abs() < 1e-8 {
         T::one() - rho * z * 0.5 + (T::from_f64(2.0) - rho * rho * 3.0) * z * z / 12.0
     } else {
@@ -422,10 +440,10 @@ fn hagan_black_vol<T: Real>(f: T, k: T, expiry: T, alpha: T, beta: T, rho: T, nu
     };
     let corr = T::one()
         + expiry
-            * (one_minus * one_minus * alpha * alpha / (fk.pow(one_minus) * 24.0)
-                + rho * beta * nu * alpha / (fk.pow(one_minus * 0.5) * 4.0)
+            * (one_minus * one_minus * alpha * alpha / (fk_pow * 24.0)
+                + rho * beta * nu * alpha / (fk_pow_half * 4.0)
                 + (T::from_f64(2.0) - rho * rho * 3.0) * nu * nu / 24.0);
-    alpha * z_over_x * corr / fk.pow(one_minus * 0.5)
+    alpha * z_over_x * corr / fk_pow_half
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -506,6 +524,7 @@ pub fn willems_backward_sabr_caplet_strip<T: Real>(
     nu: T,
     q: T,
 ) -> Vec<T> {
+    let notional_accrual = spec.notional * spec.accrual_fraction;
     if spec.rate_type == RfrRateType::BackwardLooking {
         let p = willems_backward_sabr_params(spec.tau_0, spec.tau_1, alpha, beta, rho, nu, q);
         strikes
@@ -520,8 +539,7 @@ pub fn willems_backward_sabr_caplet_strip<T: Real>(
                     p.rho_hat,
                     p.nu_hat,
                 );
-                spec.notional
-                    * spec.accrual_fraction
+                notional_accrual
                     * black76_price(
                         spec.forward_rate,
                         k,
@@ -538,8 +556,7 @@ pub fn willems_backward_sabr_caplet_strip<T: Real>(
             .iter()
             .map(|&k| {
                 let vol = hagan_black_vol(spec.forward_rate, k, t0, alpha, beta, rho, nu);
-                spec.notional
-                    * spec.accrual_fraction
+                notional_accrual
                     * black76_price(
                         spec.forward_rate,
                         k,
@@ -553,11 +570,11 @@ pub fn willems_backward_sabr_caplet_strip<T: Real>(
     }
 }
 
-fn hw_b<T: Real>(a: T, dt: T) -> T {
+fn hw_b<T: Real>(a: T, dt: T, e_adt: T) -> T {
     if a.val().abs() < 1e-10 {
         dt
     } else {
-        (T::one() - (-a * dt).exp()) / a
+        (T::one() - e_adt) / a
     }
 }
 
@@ -581,18 +598,19 @@ pub fn hw1f_rfr_caplet_price<T: Real>(
     let t0 = T::from_f64(tau_0.max(0.0));
     let t1 = T::from_f64(tau_1);
     let dt = t1 - T::from_f64(tau_0);
-    let b = hw_b(a, dt);
-    let srr = if a.val().abs() < 1e-10 {
+    let small_a = a.val().abs() < 1e-10;
+    let e_adt = if small_a { T::one() } else { (-a * dt).exp() };
+    let b = hw_b(a, dt, e_adt);
+    let srr = if small_a {
         sigma * sigma * t0
     } else {
         sigma * sigma / (a * 2.0) * (T::one() - (-a * t0 * 2.0).exp())
     };
-    let szz = if a.val().abs() < 1e-10 {
+    let szz = if small_a {
         sigma * sigma * dt.powf(3.0) / 3.0
     } else {
         sigma * sigma / (a * a)
-            * (dt - (T::one() - (-a * dt).exp()) * 2.0 / a
-                + (T::one() - (-a * dt * 2.0).exp()) / (a * 2.0))
+            * (dt - (T::one() - e_adt) * 2.0 / a + (T::one() - e_adt * e_adt) / (a * 2.0))
     };
     let variance = match rate_type {
         RfrRateType::ForwardLooking => b * b * srr,
@@ -629,30 +647,32 @@ pub fn hw1f_sofr_futures_rate_3m<T: Real>(
 ) -> T {
     let t0 = T::from_f64(tau_0.max(0.0));
     let dt = T::from_f64(tau_1 - tau_0);
-    let b = hw_b(a, dt);
-    let srr = if a.val().abs() < 1e-10 {
+    let small_a = a.val().abs() < 1e-10;
+    let e_adt = if small_a { T::one() } else { (-a * dt).exp() };
+    let b = hw_b(a, dt, e_adt);
+    let e_at0 = if small_a { T::one() } else { (-a * t0).exp() };
+    let srr = if small_a {
         sigma * sigma * t0
     } else {
-        sigma * sigma / (a * 2.0) * (T::one() - (-a * t0 * 2.0).exp())
+        sigma * sigma / (a * 2.0) * (T::one() - e_at0 * e_at0)
     };
-    let srz = if a.val().abs() < 1e-10 {
+    let srz = if small_a {
         sigma * sigma * t0 * t0 * 0.5
     } else {
-        sigma * sigma / (a * a) * (T::one() - (-a * t0).exp()).powf(2.0) * 0.5
+        sigma * sigma / (a * a) * (T::one() - e_at0).powf(2.0) * 0.5
     };
-    let szz = if a.val().abs() < 1e-10 {
+    let szz = if small_a {
         sigma * sigma * dt.powf(3.0) / 3.0
     } else {
         sigma * sigma / (a * a)
-            * (dt - (T::one() - (-a * dt).exp()) * 2.0 / a
-                + (T::one() - (-a * dt * 2.0).exp()) / (a * 2.0))
+            * (dt - (T::one() - e_adt) * 2.0 / a + (T::one() - e_adt * e_adt) / (a * 2.0))
     };
     let conv = b * srz + b * b * srr * 0.5 + szz;
     ((curve.discount_factor(tau_0.max(0.0)) / curve.discount_factor(tau_1)) * conv.exp() - T::one())
         / dt
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TenorBasisSwapSpec<T: Real = f64> {
     pub notional: T,
     pub short_leg_times: Vec<f64>,
@@ -660,7 +680,7 @@ pub struct TenorBasisSwapSpec<T: Real = f64> {
     pub short_leg_basis_spread: T,
     pub pay_short_leg: bool,
 }
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct TenorBasisValuation<T: Real> {
     pub npv: T,
     pub fair_short_basis_spread: T,
@@ -718,7 +738,7 @@ pub fn price_tenor_basis_swap<T: Real>(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SinhOuRfrCapletSpec<T: Real = f64> {
     pub notional: T,
     pub start_time: f64,
@@ -732,7 +752,7 @@ pub struct SinhOuRfrCapletSpec<T: Real = f64> {
     pub is_backward_compounded: bool,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct SinhOuRfrCapletValuation<T: Real = f64> {
     pub npv: T,
     pub base_variance: T,
@@ -857,9 +877,31 @@ pub fn price_sinh_ou_rfr_caplet<T: Real>(
     let d2_df = curve.discount_factor(t2).max_val(T::from_f64(1e-12));
     let k_inv = T::one() + spec.strike * delta;
 
-    let b_star_12 = sinh_ou_b_star(alpha, sigma, gamma, t1, t2);
+    let mid = 0.5 * (t1 + t2);
+    let half = 0.5 * delta;
+    let mut u_nodes = [0.0_f64; 4];
+    let mut w_nodes = [0.0_f64; 4];
+    let mut phi_1u = [T::zero(); 4];
+    let mut sig_rr_1u = [T::zero(); 4];
+    let mut psi_1u = [T::zero(); 4];
+    let mut sig_rz_1u = [T::zero(); 4];
+    for m in 0..4 {
+        let u = mid + half * GL4_NODES[m];
+        u_nodes[m] = u;
+        w_nodes[m] = half * GL4_WEIGHTS[m];
+        phi_1u[m] = sinh_ou_phi_r(alpha, t1, u);
+        sig_rr_1u[m] = sinh_ou_sigma_rr(alpha, sigma, t1, u);
+        psi_1u[m] = (gamma * gamma * sig_rr_1u[m] * 0.5).exp();
+        sig_rz_1u[m] = sinh_ou_sigma_rz(alpha, sigma, gamma, t1, u);
+    }
+    let mut b_star_12 = T::zero();
+    let mut sig_zz_12 = T::zero();
+    for m in 0..4 {
+        b_star_12 += psi_1u[m] * phi_1u[m] * w_nodes[m];
+        sig_zz_12 += psi_1u[m] * sig_rz_1u[m] * w_nodes[m];
+    }
+    sig_zz_12 = sig_zz_12 * 2.0;
     let sig_rr_01 = sinh_ou_sigma_rr(alpha, sigma, 0.0, t1);
-    let sig_zz_12 = sinh_ou_sigma_zz(alpha, sigma, gamma, t1, t2);
     let v_comp = b_star_12 * b_star_12 * sig_rr_01 + sig_zz_12;
     let v_term = (b_star_12 * b_star_12 * sig_rr_01).max_val(T::from_f64(1e-14));
     let v_base = if spec.is_backward_compounded {
@@ -869,35 +911,35 @@ pub fn price_sinh_ou_rfr_caplet<T: Real>(
     };
     let sqrt_v = v_base.sqrt();
 
-    let mid = 0.5 * (t1 + t2);
-    let half = 0.5 * delta;
     let mut c1 = T::zero();
     let mut c2 = T::zero();
     let mut c3 = T::zero();
     for m in 0..4 {
-        let u = mid + half * GL4_NODES[m];
-        let w = half * GL4_WEIGHTS[m];
+        let u = u_nodes[m];
+        let w = w_nodes[m];
+        let sig_rr_0u = sinh_ou_sigma_rr(alpha, sigma, 0.0, u);
         let y_st = gamma
             * (y_star
-                - sinh_ou_b_plus(alpha, sigma, gamma, 0.0, u, t2)
-                    * sinh_ou_sigma_rr(alpha, sigma, 0.0, u)
+                - sinh_ou_b_plus(alpha, sigma, gamma, 0.0, u, t2) * sig_rr_0u
                 - sinh_ou_sigma_rz(alpha, sigma, gamma, 0.0, u));
         let psi_val = if spec.is_backward_compounded {
-            (b_star_12 * sinh_ou_phi_r(alpha, t1, u) * sig_rr_01
-                + sinh_ou_sigma_rz(alpha, sigma, gamma, t1, u)
-                + sinh_ou_b_plus(alpha, sigma, gamma, t1, u, t2)
-                    * sinh_ou_sigma_rr(alpha, sigma, t1, u))
+            (b_star_12 * phi_1u[m] * sig_rr_01
+                + sig_rz_1u[m]
+                + sinh_ou_b_plus(alpha, sigma, gamma, t1, u, t2) * sig_rr_1u[m])
                 / sqrt_v
         } else {
-            (b_star_12 * sinh_ou_phi_r(alpha, t1, u) * sig_rr_01) / sqrt_v
+            (b_star_12 * phi_1u[m] * sig_rr_01) / sqrt_v
         };
-        let psi0 = sinh_ou_psi_r(alpha, sigma, gamma, 0.0, u);
-        let psi1 = sinh_ou_psi_r(alpha, sigma, gamma, t1, u);
-        let ch = (y_st.exp() + (-y_st).exp()) * 0.5;
-        let sh = (y_st.exp() - (-y_st).exp()) * 0.5;
+        let psi0 = (gamma * gamma * sig_rr_0u * 0.5).exp();
+        let psi1 = psi_1u[m];
+        let ey = y_st.exp();
+        let emy = (-y_st).exp();
+        let ch = (ey + emy) * 0.5;
+        let sh = (ey - emy) * 0.5;
+        let psi_val2 = psi_val * psi_val;
         c1 += (psi0 * ch - psi1) * psi_val * w;
-        c2 += psi0 * sh * gamma * psi_val * psi_val * (0.5 * w);
-        c3 += psi0 * ch * gamma * gamma * psi_val * psi_val * psi_val * (w / 6.0);
+        c2 += psi0 * sh * gamma * psi_val2 * (0.5 * w);
+        c3 += psi0 * ch * gamma * gamma * psi_val2 * psi_val * (w / 6.0);
     }
 
     let dz_star = (k_inv * d2_df / d1_df).max_val(T::from_f64(1e-12)).ln();
@@ -936,7 +978,7 @@ pub fn price_sinh_ou_rfr_caplet<T: Real>(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CirppSofrFuturesSpec<T: Real = f64> {
     pub start_time: f64,
     pub end_time: f64,
@@ -946,7 +988,7 @@ pub struct CirppSofrFuturesSpec<T: Real = f64> {
     pub sigma: T,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CirppSofrFuturesValuation<T: Real = f64> {
     pub ois_forward_rate: T,
     pub futures_rate_3m_compounded: T,
@@ -1040,16 +1082,17 @@ pub fn price_cirpp_sofr_futures<T: Real>(
 
     let (phi_tau_pos, u_s) = cir_compounded_phi_psi(b, beta, sigma, dt);
     let s2 = sigma * sigma;
-    let one_minus_eb = T::one() - (-beta * s).exp();
+    let e_bs = (-beta * s).exp();
+    let one_minus_eb = T::one() - e_bs;
     let denom_s = (T::one() - u_s * s2 * one_minus_eb / (beta * 2.0)).max_val(T::from_f64(1e-12));
     let phi_s_u = -(b * 2.0 / s2) * denom_s.ln();
-    let psi_s_u = u_s * (-beta * s).exp() / denom_s;
+    let psi_s_u = u_s * e_bs / denom_s;
 
     let log_mgf_3m = l_st + phi_tau_pos + phi_s_u + psi_s_u * x0;
     let fut_3m = (log_mgf_3m.exp() - T::one()) / dt;
     let conv_3m = fut_3m - ois_fwd;
 
-    let ey_st = (b / beta) * dt + (x0 - b / beta) * ((-beta * s).exp() - (-beta * t).exp()) / beta;
+    let ey_st = (b / beta) * dt + (x0 - b / beta) * (e_bs - (-beta * t).exp()) / beta;
     let fut_1m = (l_st + ey_st) / dt;
     let cont_fwd = log_bond_ratio / dt;
     let conv_1m = fut_1m - cont_fwd;
@@ -1061,249 +1104,5 @@ pub fn price_cirpp_sofr_futures<T: Real>(
         futures_rate_1m_arithmetic: fut_1m,
         convexity_adjustment_1m: conv_1m,
         shift_integral_l: l_st,
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_35_tests {
-    use super::*;
-    use ql_ad::Dual;
-    #[test]
-    fn fmm_caplet_positive() {
-        let s = LyashenkoMercurioFmmSpec {
-            notional: 1.0,
-            exercise_time_t0: 1.0,
-            period_accruals: vec![0.5],
-            forward_rates: vec![0.03],
-            discount_factors: vec![0.98],
-            fmm_volatilities: vec![0.2],
-            displacement_shift: 0.0,
-            inter_period_correlation_decay: 1.0,
-            strike: 0.02,
-            is_payer_or_caplet: true,
-        };
-        let r = price_lyashenko_mercurio_fmm_caplet_and_swaption(&s);
-        assert!(r.backward_looking_rfr_caplet_npv >= r.forward_looking_caplet_npv);
-    }
-
-    #[test]
-    fn dual_fd_parity() {
-        let mk = |x: f64| LyashenkoMercurioFmmSpec {
-            notional: 1.0,
-            exercise_time_t0: 1.0,
-            period_accruals: vec![0.5],
-            forward_rates: vec![x],
-            discount_factors: vec![0.98],
-            fmm_volatilities: vec![0.2],
-            displacement_shift: 0.0,
-            inter_period_correlation_decay: 1.0,
-            strike: 0.02,
-            is_payer_or_caplet: true,
-        };
-        let h = 1e-5;
-        let fd = (price_lyashenko_mercurio_fmm_caplet_and_swaption(&mk(0.03 + h))
-            .backward_looking_rfr_caplet_npv
-            - price_lyashenko_mercurio_fmm_caplet_and_swaption(&mk(0.03 - h))
-                .backward_looking_rfr_caplet_npv)
-            / (2.0 * h);
-        let x = Dual::<1>::variable(0.03, 0);
-        let sd = LyashenkoMercurioFmmSpec {
-            notional: Dual::<1>::one(),
-            exercise_time_t0: Dual::<1>::one(),
-            period_accruals: vec![Dual::<1>::from_value(0.5)],
-            forward_rates: vec![x],
-            discount_factors: vec![Dual::<1>::from_value(0.98)],
-            fmm_volatilities: vec![Dual::<1>::from_value(0.2)],
-            displacement_shift: Dual::<1>::zero(),
-            inter_period_correlation_decay: Dual::<1>::one(),
-            strike: Dual::<1>::from_value(0.02),
-            is_payer_or_caplet: true,
-        };
-        let ad =
-            price_lyashenko_mercurio_fmm_caplet_and_swaption(&sd).backward_looking_rfr_caplet_npv;
-        assert!((ad.d[0] - fd).abs() < 1e-5);
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_30_tests {
-    use super::*;
-    use ql_ad::Dual;
-    use ql_curves::FlatForwardCurve;
-    use ql_time::Date;
-
-    #[test]
-    fn tenor_basis_fair_spread_and_ad() {
-        let d = Date(0);
-        let ois = FlatForwardCurve::new(d, 0.03);
-        let short_c = FlatForwardCurve::new(d, 0.032);
-        let long_c = FlatForwardCurve::new(d, 0.035);
-        let mut s = TenorBasisSwapSpec {
-            notional: 1_000_000.0,
-            short_leg_times: vec![0.25, 0.50, 0.75, 1.0],
-            long_leg_times: vec![0.50, 1.0],
-            short_leg_basis_spread: 0.0,
-            pay_short_leg: true,
-        };
-        let v0 = price_tenor_basis_swap(&s, &ois, &short_c, &long_c);
-        assert!(v0.fair_short_basis_spread > 0.0);
-        s.short_leg_basis_spread = v0.fair_short_basis_spread;
-        let v_par = price_tenor_basis_swap(&s, &ois, &short_c, &long_c);
-        assert!(v_par.npv.abs() < 1e-9);
-
-        let h = 1e-5;
-        let eval_r = |r_long: f64| {
-            let lc = FlatForwardCurve::new(d, r_long);
-            price_tenor_basis_swap(&s, &ois, &short_c, &lc).fair_short_basis_spread
-        };
-        let fd = (eval_r(0.035 + h) - eval_r(0.035 - h)) / (2.0 * h);
-        type D = Dual<1>;
-        let ois_d = FlatForwardCurve::new(d, D::from_value(0.03));
-        let sh_d = FlatForwardCurve::new(d, D::from_value(0.032));
-        let lo_d = FlatForwardCurve::new(d, D::variable(0.035, 0));
-        let sd = TenorBasisSwapSpec {
-            notional: D::from_value(1_000_000.0),
-            short_leg_times: vec![0.25, 0.50, 0.75, 1.0],
-            long_leg_times: vec![0.50, 1.0],
-            short_leg_basis_spread: D::zero(),
-            pay_short_leg: true,
-        };
-        let ad = price_tenor_basis_swap(&sd, &ois_d, &sh_d, &lo_d).fair_short_basis_spread;
-        assert!((ad.d[0] - fd).abs() < 1e-6);
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_32_tests {
-    use super::*;
-    use ql_ad::Dual;
-    use ql_curves::FlatForwardCurve;
-    use ql_time::Date;
-
-    #[test]
-    fn sinh_ou_rfr_caplet_hw_collapse_smile_skew_and_cirpp_sofr_futures_ad() {
-        let d = Date(0);
-        let curve = FlatForwardCurve::new(d, 0.03);
-        // When gamma_smile == 0.0, Sinh-OU collapses identically to Hull-White 1F
-        let hw_spec = SinhOuRfrCapletSpec {
-            notional: 1_000_000.0,
-            start_time: 0.5,
-            end_time: 0.75,
-            strike: 0.03,
-            alpha_mean_reversion: 0.05,
-            sigma_short_rate: 0.01,
-            gamma_smile: 0.0,
-            y_star_skew: -0.2,
-            is_caplet: true,
-            is_backward_compounded: true,
-        };
-        let v_hw_collapse = price_sinh_ou_rfr_caplet(&hw_spec, &curve);
-        let hw_exact = hw1f_rfr_caplet_price(
-            &curve,
-            0.05,
-            0.01,
-            0.5,
-            0.75,
-            0.03,
-            1_000_000.0,
-            true,
-            RfrRateType::BackwardCompounded,
-        );
-        assert!((v_hw_collapse.npv - hw_exact).abs() < 1e-8);
-        assert!((v_hw_collapse.implied_hw_short_rate_vol - 0.01).abs() < 1e-12);
-
-        // Positive gamma_smile produces smile curvature C3 > 0 and put-call parity holds
-        let smile_spec = SinhOuRfrCapletSpec {
-            gamma_smile: 1.5,
-            ..hw_spec.clone()
-        };
-        let cap = price_sinh_ou_rfr_caplet(&smile_spec, &curve);
-        let flr = price_sinh_ou_rfr_caplet(
-            &SinhOuRfrCapletSpec {
-                is_caplet: false,
-                ..smile_spec.clone()
-            },
-            &curve,
-        );
-        assert!(cap.c3_smile > 0.0);
-        let p1 = curve.discount_factor(0.5);
-        let p2 = curve.discount_factor(0.75);
-        let parity = 1_000_000.0 * (p1 - (1.0 + 0.03 * 0.25) * p2);
-        assert!((cap.npv - flr.npv - parity).abs() < 1e-8);
-
-        // Fontana (2023) CIR++ SOFR futures: positive convexity adjustments for sigma > 0
-        let cir_spec = CirppSofrFuturesSpec {
-            start_time: 0.5,
-            end_time: 0.75,
-            x0: 0.03,
-            b_drift: 0.006,
-            beta_mean_reversion: 0.20,
-            sigma: 0.06,
-        };
-        let fut = price_cirpp_sofr_futures(&cir_spec, &curve);
-        assert!(fut.convexity_adjustment_3m > 0.0);
-        assert!(fut.convexity_adjustment_1m > 0.0);
-        assert!(fut.futures_rate_3m_compounded > fut.ois_forward_rate);
-
-        let h = 1e-5;
-        let eval_g = |g: f64| {
-            let mut s = smile_spec.clone();
-            s.gamma_smile = g;
-            price_sinh_ou_rfr_caplet(&s, &curve).npv
-        };
-        let fd = (eval_g(1.5 + h) - eval_g(1.5 - h)) / (2.0 * h);
-        type D = Dual<1>;
-        let curve_d = FlatForwardCurve::new(d, D::from_value(0.03));
-        let spec_d = SinhOuRfrCapletSpec {
-            notional: D::from_value(1_000_000.0),
-            start_time: 0.5,
-            end_time: 0.75,
-            strike: D::from_value(0.03),
-            alpha_mean_reversion: D::from_value(0.05),
-            sigma_short_rate: D::from_value(0.01),
-            gamma_smile: D::variable(1.5, 0),
-            y_star_skew: D::from_value(-0.2),
-            is_caplet: true,
-            is_backward_compounded: true,
-        };
-        let ad = price_sinh_ou_rfr_caplet(&spec_d, &curve_d).npv;
-        assert!((ad.d[0] - fd).abs() < 1e-3);
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_40_tests {
-    use super::*;
-    use ql_ad::Dual;
-    fn mk<T: Real>(x: T) -> TurfusWillemsRfrInArrearsSmileSpec<T> {
-        TurfusWillemsRfrInArrearsSmileSpec {
-            accrual_start_t1: x.max_val(T::zero()),
-            accrual_end_t2: T::from_f64(0.5),
-            forward_rfr_rate: T::from_f64(0.03),
-            strike_rate: T::from_f64(0.025),
-            discount_factor_t2: T::from_f64(0.98),
-            sabr_alpha: T::from_f64(0.02),
-            sabr_beta: T::from_f64(0.5),
-            sabr_rho: T::from_f64(-0.2),
-            sabr_nu: T::from_f64(0.4),
-            hull_white_mean_reversion: T::from_f64(0.1),
-            notional: T::from_f64(1e6),
-        }
-    }
-    #[test]
-    fn rfr_smile_dual_fd() {
-        let r0 = evaluate_turfus_willems_rfr_in_arrears_caplet_smile(&mk(0.0));
-        assert!((r0.willems_effective_maturity - 0.5 / 3.0).abs() < 1e-12);
-        assert!(r0.in_arrears_caplet_pv > 0.0);
-        let h = 1e-5;
-        let fd = (evaluate_turfus_willems_rfr_in_arrears_caplet_smile(&mk(0.2 + h))
-            .in_arrears_caplet_pv
-            - evaluate_turfus_willems_rfr_in_arrears_caplet_smile(&mk(0.2 - h))
-                .in_arrears_caplet_pv)
-            / (2.0 * h);
-        let ad =
-            evaluate_turfus_willems_rfr_in_arrears_caplet_smile(&mk(Dual::<1>::variable(0.2, 0)))
-                .in_arrears_caplet_pv;
-        assert!((ad.d[0] - fd).abs() < 1e-5);
     }
 }

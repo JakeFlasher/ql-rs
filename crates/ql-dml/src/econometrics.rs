@@ -1,81 +1,1019 @@
-#[path = "econometrics/evaluate_wooldridge_greene_2sls_iv_and_did_module.rs"]
-mod evaluate_wooldridge_greene_2sls_iv_and_did_module;
-#[allow(unused_imports)]
-pub use evaluate_wooldridge_greene_2sls_iv_and_did_module::*;
-
-#[path = "econometrics/evaluate_bayer_path_signature_chen_and_levy_area_module.rs"]
-mod evaluate_bayer_path_signature_chen_and_levy_area_module;
-#[allow(unused_imports)]
-pub use evaluate_bayer_path_signature_chen_and_levy_area_module::*;
-
-#[path = "econometrics/evaluate_lopez_de_prado_deflated_sharpe_and_purged_cv_module.rs"]
-mod evaluate_lopez_de_prado_deflated_sharpe_and_purged_cv_module;
-#[allow(unused_imports)]
-pub use evaluate_lopez_de_prado_deflated_sharpe_and_purged_cv_module::*;
-
-#[path = "econometrics/evaluate_tsay_johansen_vecm_cointegration_module.rs"]
-mod evaluate_tsay_johansen_vecm_cointegration_module;
-#[allow(unused_imports)]
-pub use evaluate_tsay_johansen_vecm_cointegration_module::*;
-
-#[path = "econometrics/evaluate_tsay_star_threshold_autoregression_band_module.rs"]
-mod evaluate_tsay_star_threshold_autoregression_band_module;
-#[allow(unused_imports)]
-pub use evaluate_tsay_star_threshold_autoregression_band_module::*;
-
-#[path = "econometrics/evaluate_newey_west_andrews_hac_variance_module.rs"]
-mod evaluate_newey_west_andrews_hac_variance_module;
-#[allow(unused_imports)]
-pub use evaluate_newey_west_andrews_hac_variance_module::*;
-
-#[path = "econometrics/evaluate_diebold_mariano_hln_forecast_test_module.rs"]
-mod evaluate_diebold_mariano_hln_forecast_test_module;
-#[allow(unused_imports)]
-pub use evaluate_diebold_mariano_hln_forecast_test_module::*;
-
-#[path = "econometrics/evaluate_engle_granger_cointegration_ecm_half_life_module.rs"]
-mod evaluate_engle_granger_cointegration_ecm_half_life_module;
-#[allow(unused_imports)]
-pub use evaluate_engle_granger_cointegration_ecm_half_life_module::*;
-
-#[path = "econometrics/evaluate_barndorff_nielsen_shephard_bipower_jump_har_cj_module.rs"]
-mod evaluate_barndorff_nielsen_shephard_bipower_jump_har_cj_module;
-#[allow(unused_imports)]
-pub use evaluate_barndorff_nielsen_shephard_bipower_jump_har_cj_module::*;
-
-#[path = "econometrics/evaluate_pesaran_timmermann_directional_timing_hit_ratio_test_module.rs"]
-mod evaluate_pesaran_timmermann_directional_timing_hit_ratio_test_module;
-#[allow(unused_imports)]
-pub use evaluate_pesaran_timmermann_directional_timing_hit_ratio_test_module::*;
-
-#[path = "econometrics/evaluate_bollerslev_tsay_garch_term_structure_kurtosis_module.rs"]
-mod evaluate_bollerslev_tsay_garch_term_structure_kurtosis_module;
-#[allow(unused_imports)]
-pub use evaluate_bollerslev_tsay_garch_term_structure_kurtosis_module::*;
-
-#[path = "econometrics/evaluate_corsi_har_realized_volatility_multi_horizon_forecast_module.rs"]
-mod evaluate_corsi_har_realized_volatility_multi_horizon_forecast_module;
-#[allow(unused_imports)]
-pub use evaluate_corsi_har_realized_volatility_multi_horizon_forecast_module::*;
-
-#[path = "econometrics/evaluate_bai_ng_approximate_factor_icp2_diffusion_index_module.rs"]
-mod evaluate_bai_ng_approximate_factor_icp2_diffusion_index_module;
-#[allow(unused_imports)]
-pub use evaluate_bai_ng_approximate_factor_icp2_diffusion_index_module::*;
-
-#[path = "econometrics/evaluate_barndorff_nielsen_shephard_realized_quarticity_iv_ci_module.rs"]
-mod evaluate_barndorff_nielsen_shephard_realized_quarticity_iv_ci_module;
-#[allow(unused_imports)]
-pub use evaluate_barndorff_nielsen_shephard_realized_quarticity_iv_ci_module::*;
-
 use ql_ad::Real;
+use ql_math::{inv_norm_cdf, norm_cdf};
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct WooldridgeGreene2slsDidSpec<T: Real = f64> {
+    pub endogenous_x: Vec<T>,
+    pub instrument_z: Vec<T>,
+    pub outcome_y: Vec<T>,
+    pub treated_pre_mean: T,
+    pub treated_post_mean: T,
+    pub control_pre_mean: T,
+    pub control_post_mean: T,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WooldridgeGreene2slsDidReport<T: Real = f64> {
+    pub ols_slope_beta: T,
+    pub first_stage_instrument_pi1: T,
+    pub first_stage_f_statistic: T,
+    pub two_stage_ls_iv_beta: T,
+    pub hausman_endogeneity_wedge: T,
+    pub control_function_residual_coef: T,
+    pub did_parallel_trend_counterfactual: T,
+    pub did_treatment_effect_att: T,
+}
+pub fn evaluate_wooldridge_greene_2sls_iv_and_did<T: Real>(
+    s: &WooldridgeGreene2slsDidSpec<T>,
+) -> WooldridgeGreene2slsDidReport<T> {
+    let n = s
+        .endogenous_x
+        .len()
+        .min(s.instrument_z.len())
+        .min(s.outcome_y.len());
+    if n == 0 {
+        return WooldridgeGreene2slsDidReport {
+            ols_slope_beta: T::zero(),
+            first_stage_instrument_pi1: T::zero(),
+            first_stage_f_statistic: T::zero(),
+            two_stage_ls_iv_beta: T::zero(),
+            hausman_endogeneity_wedge: T::zero(),
+            control_function_residual_coef: T::zero(),
+            did_parallel_trend_counterfactual: s.treated_pre_mean + s.control_post_mean
+                - s.control_pre_mean,
+            did_treatment_effect_att: s.treated_post_mean
+                - (s.treated_pre_mean + s.control_post_mean - s.control_pre_mean),
+        };
+    }
+    let mut sum_x = T::zero();
+    let mut sum_z = T::zero();
+    let mut sum_y = T::zero();
+    for i in 0..n {
+        sum_x += s.endogenous_x[i];
+        sum_z += s.instrument_z[i];
+        sum_y += s.outcome_y[i];
+    }
+    let mx = sum_x / (n as f64);
+    let mz = sum_z / (n as f64);
+    let my = sum_y / (n as f64);
+    let mut xx = T::zero();
+    let mut zz = T::zero();
+    let mut xz = T::zero();
+    let mut xy = T::zero();
+    let mut zy = T::zero();
+    for i in 0..n {
+        let x = s.endogenous_x[i] - mx;
+        let z = s.instrument_z[i] - mz;
+        let y = s.outcome_y[i] - my;
+        xx += x * x;
+        zz += z * z;
+        xz += x * z;
+        xy += x * y;
+        zy += z * y;
+    }
+    let ols = xy / xx.max_val(T::from_f64(1e-12));
+    let pi = xz / zz.max_val(T::from_f64(1e-12));
+    let mut rss = T::zero();
+    let mut vu = T::zero();
+    let iv = zy / xz.max_val(T::from_f64(1e-12));
+    for i in 0..n {
+        let x = s.endogenous_x[i] - mx;
+        let vhat = x - pi * (s.instrument_z[i] - mz);
+        let uhat = (s.outcome_y[i] - my) - iv * x;
+        rss += vhat * vhat;
+        vu += vhat * uhat;
+    }
+    let rss_safe = rss.max_val(T::from_f64(1e-12));
+    let f = T::from_f64((n.saturating_sub(2).max(1)) as f64) * pi * pi * zz / rss_safe;
+    let cf = vu / rss_safe;
+    let counter = s.treated_pre_mean + s.control_post_mean - s.control_pre_mean;
+    let att = s.treated_post_mean - counter;
+    WooldridgeGreene2slsDidReport {
+        ols_slope_beta: ols,
+        first_stage_instrument_pi1: pi,
+        first_stage_f_statistic: f,
+        two_stage_ls_iv_beta: iv,
+        hausman_endogeneity_wedge: ols - iv,
+        control_function_residual_coef: cf,
+        did_parallel_trend_counterfactual: counter,
+        did_treatment_effect_att: att,
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct BayerPathSignatureChenLevyAreaSpec<T: Real = f64> {
+    pub time_grid: Vec<T>,
+    pub spot_path: Vec<T>,
+    pub linear_functional_weights: [T; 6],
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BayerPathSignatureChenLevyAreaReport<T: Real = f64> {
+    pub sig1_time_increment: T,
+    pub sig1_spot_increment: T,
+    pub sig2_time_spot_12: T,
+    pub sig2_spot_time_21: T,
+    pub sig2_spot_spot_22: T,
+    pub signed_levy_area: T,
+    pub chen_identity_l1_error: T,
+    pub shuffle_product_identity_error: T,
+    pub signature_linear_payoff: T,
+}
+fn evaluate_bayer_path_signature_chen_and_levy_area_sig_segment_range<T: Real>(
+    t: &[T],
+    x: &[T],
+    start: usize,
+    end: usize,
+) -> (T, T, T, T, T, T) {
+    let mut s1 = T::zero();
+    let mut s2 = T::zero();
+    let mut s11 = T::zero();
+    let mut s12 = T::zero();
+    let mut s21 = T::zero();
+    let mut s22 = T::zero();
+    let half = T::from_f64(0.5);
+    for k in start..end {
+        let dt = t[k + 1] - t[k];
+        let dx = x[k + 1] - x[k];
+        s11 += s1 * dt + half * dt * dt;
+        s12 += s1 * dx + half * dt * dx;
+        s21 += s2 * dt + half * dx * dt;
+        s22 += s2 * dx + half * dx * dx;
+        s1 += dt;
+        s2 += dx;
+    }
+    (s1, s2, s11, s12, s21, s22)
+}
+pub fn evaluate_bayer_path_signature_chen_and_levy_area<T: Real>(
+    s: &BayerPathSignatureChenLevyAreaSpec<T>,
+) -> BayerPathSignatureChenLevyAreaReport<T> {
+    let m = s.time_grid.len().min(s.spot_path.len()).saturating_sub(1);
+    let (s1, s2, s11, s12, s21, s22) =
+        evaluate_bayer_path_signature_chen_and_levy_area_sig_segment_range(
+            &s.time_grid,
+            &s.spot_path,
+            0,
+            m,
+        );
+    let mid = m / 2;
+    let (a1, a2, a11, a12, a21, a22) =
+        evaluate_bayer_path_signature_chen_and_levy_area_sig_segment_range(
+            &s.time_grid,
+            &s.spot_path,
+            0,
+            mid,
+        );
+    let (b1, b2, b11, b12, b21, b22) =
+        evaluate_bayer_path_signature_chen_and_levy_area_sig_segment_range(
+            &s.time_grid,
+            &s.spot_path,
+            mid,
+            m,
+        );
+    let c11 = s11 - (a11 + b11 + a1 * b1);
+    let c12 = s12 - (a12 + b12 + a1 * b2);
+    let c21 = s21 - (a21 + b21 + a2 * b1);
+    let c22 = s22 - (a22 + b22 + a2 * b2);
+    let chen_err = (c11 * c11 + c12 * c12 + c21 * c21 + c22 * c22 + T::from_f64(1e-30)).sqrt();
+    let shuf = (s12 + s21) - s1 * s2;
+    let shuf_err = (shuf * shuf + T::from_f64(1e-30)).sqrt();
+    let levy = T::from_f64(0.5) * (s12 - s21);
+    let w = &s.linear_functional_weights;
+    let payoff = w[0] * s1 + w[1] * s2 + w[2] * s11 + w[3] * s12 + w[4] * s21 + w[5] * s22;
+    BayerPathSignatureChenLevyAreaReport {
+        sig1_time_increment: s1,
+        sig1_spot_increment: s2,
+        sig2_time_spot_12: s12,
+        sig2_spot_time_21: s21,
+        sig2_spot_spot_22: s22,
+        signed_levy_area: levy,
+        chen_identity_l1_error: chen_err,
+        shuffle_product_identity_error: shuf_err,
+        signature_linear_payoff: payoff,
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LopezDePradoDsrPurgedCvSpec<T: Real = f64> {
+    pub observed_sharpe_ratio: T,
+    pub sample_length_t: T,
+    pub return_skewness: T,
+    pub return_kurtosis: T,
+    pub num_independent_trials_k: T,
+    pub trials_sharpe_std: T,
+    pub total_cv_samples_n: T,
+    pub cv_folds_k: T,
+    pub label_overlap_horizon_h: T,
+    pub embargo_fraction_pct: T,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LopezDePradoDsrPurgedCvReport<T: Real = f64> {
+    pub expected_max_sharpe_hurdle_sr0: T,
+    pub non_gaussian_sharpe_std_error: T,
+    pub probabilistic_sharpe_ratio_zero: T,
+    pub deflated_sharpe_ratio_dsr: T,
+    pub non_gaussian_variance_inflation: T,
+    pub unpurged_train_sample_fraction: T,
+    pub purged_embargoed_train_fraction: T,
+    pub purged_leakage_reduction_ratio: T,
+}
+
+pub fn evaluate_lopez_de_prado_deflated_sharpe_and_purged_cv<T: Real>(
+    spec: &LopezDePradoDsrPurgedCvSpec<T>,
+) -> LopezDePradoDsrPurgedCvReport<T> {
+    let gamma_em = T::from_f64(std::f64::consts::EULER_GAMMA);
+    let e_val = T::one().exp();
+    let k_tr = spec.num_independent_trials_k.max_val(T::from_f64(2.0));
+    let p1 = (T::one() - T::one() / k_tr).min_val(T::from_f64(0.9999));
+    let p2 = (T::one() - T::one() / (k_tr * e_val)).min_val(T::from_f64(0.9999));
+    let sr0 = spec.trials_sharpe_std
+        * ((T::one() - gamma_em) * inv_norm_cdf(p1) + gamma_em * inv_norm_cdf(p2));
+
+    let sr = spec.observed_sharpe_ratio;
+    let var_infl = (T::one() - spec.return_skewness * sr
+        + T::from_f64(0.25) * (spec.return_kurtosis - T::one()) * sr * sr)
+        .max_val(T::from_f64(1e-6));
+    let t_m1 = (spec.sample_length_t - T::one()).max_val(T::from_f64(1.0));
+    let se_sr = (var_infl / t_m1).sqrt();
+
+    let psr0 = norm_cdf(sr / se_sr);
+    let dsr = norm_cdf((sr - sr0) / se_sr);
+
+    let k_folds = spec.cv_folds_k.max_val(T::from_f64(2.0));
+    let n_obs = spec.total_cv_samples_n.max_val(T::from_f64(10.0));
+    let unpurged_frac = (k_folds - T::one()) / k_folds;
+    let purge_drop = T::from_f64(2.0) * k_folds * spec.label_overlap_horizon_h / n_obs;
+    let purged_frac =
+        (unpurged_frac - purge_drop - spec.embargo_fraction_pct).max_val(T::from_f64(0.05));
+    let leak_red = (unpurged_frac - purged_frac) / unpurged_frac;
+
+    LopezDePradoDsrPurgedCvReport {
+        expected_max_sharpe_hurdle_sr0: sr0,
+        non_gaussian_sharpe_std_error: se_sr,
+        probabilistic_sharpe_ratio_zero: psr0,
+        deflated_sharpe_ratio_dsr: dsr,
+        non_gaussian_variance_inflation: var_infl,
+        unpurged_train_sample_fraction: unpurged_frac,
+        purged_embargoed_train_fraction: purged_frac,
+        purged_leakage_reduction_ratio: leak_red,
+    }
+}
+// Tsay (2010) & Hamilton (1994) Johansen Cointegration Vector Error-Correction (`VECM`),
+// Ornstein–Uhlenbeck Half-Life & Trace Statistic Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TsayJohansenVecmCointegrationSpec<T: Real = f64> {
+    pub cointegrating_hedge_ratio_beta: T,
+    pub error_correction_speed_alpha1: T,
+    pub error_correction_speed_alpha2: T,
+    pub current_spread_deviation_zt: T,
+    pub spread_innovation_vol_sigma_eps: T,
+    pub canonical_eigenvalues_lambda: [T; 2],
+    pub sample_size_t: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TsayJohansenVecmCointegrationReport<T: Real = f64> {
+    pub spread_ar1_persistence_phi: T,
+    pub ou_mean_reversion_speed_kappa: T,
+    pub mean_reversion_half_life_periods: T,
+    pub stationary_spread_volatility: T,
+    pub expected_next_period_spread: T,
+    pub johansen_trace_statistic: T,
+    pub johansen_max_eigen_statistic: T,
+}
+
+pub fn evaluate_tsay_johansen_vecm_cointegration<T: Real>(
+    spec: &TsayJohansenVecmCointegrationSpec<T>,
+) -> TsayJohansenVecmCointegrationReport<T> {
+    // Under VECM: dy_{1,t} = alpha_1 z_{t-1} + e_{1,t}, dy_{2,t} = alpha_2 z_{t-1} + e_{2,t}
+    // Therefore dz_t = dy_{1,t} - beta * dy_{2,t} = (alpha_1 - beta * alpha_2) z_{t-1} + e_{z,t}
+    // => z_t = phi_z * z_{t-1} + e_{z,t} with phi_z = 1 + alpha_1 - beta * alpha_2:
+    let phi = (T::one() + spec.error_correction_speed_alpha1
+        - spec.cointegrating_hedge_ratio_beta * spec.error_correction_speed_alpha2)
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.995));
+    let kappa = -phi.ln();
+    let half_life = T::from_f64(std::f64::consts::LN_2) / kappa;
+
+    let stat_vol = spec.spread_innovation_vol_sigma_eps
+        / (T::one() - phi * phi).max_val(T::from_f64(1e-6)).sqrt();
+    let next_z = phi * spec.current_spread_deviation_zt;
+
+    // Johansen (1988/1991) likelihood-ratio statistics:
+    let n_obs = spec.sample_size_t.max_val(T::from_f64(10.0));
+    let l1 = spec.canonical_eigenvalues_lambda[0]
+        .max_val(T::from_f64(1e-6))
+        .min_val(T::from_f64(0.99));
+    let l2 = spec.canonical_eigenvalues_lambda[1]
+        .max_val(T::from_f64(1e-6))
+        .min_val(T::from_f64(0.99));
+    let ln_1m_l1 = (T::one() - l1).ln();
+    let max_eig = -n_obs * ln_1m_l1;
+    let trace_stat = -n_obs * (ln_1m_l1 + (T::one() - l2).ln());
+
+    TsayJohansenVecmCointegrationReport {
+        spread_ar1_persistence_phi: phi,
+        ou_mean_reversion_speed_kappa: kappa,
+        mean_reversion_half_life_periods: half_life,
+        stationary_spread_volatility: stat_vol,
+        expected_next_period_spread: next_z,
+        johansen_trace_statistic: trace_stat,
+        johansen_max_eigen_statistic: max_eig,
+    }
+}
+// Tsay (2010) & Teräsvirta (1994) Exponential Smooth-Transition Threshold
+// Autoregression (`ESTAR`) No-Trade Band & Regime Half-Life Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TsayEstarThresholdAutoregressionSpec<T: Real = f64> {
+    pub current_mispricing_z: T,
+    pub transaction_cost_threshold_c: T,
+    pub transition_smoothness_gamma: T,
+    pub inner_band_reversion_speed_kappa_in: T,
+    pub outer_arbitrage_reversion_speed_kappa_out: T,
+    pub innovation_volatility_sigma_eps: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TsayEstarThresholdAutoregressionReport<T: Real = f64> {
+    pub transition_activation_weight_g: T,
+    pub effective_local_reversion_speed_kappa: T,
+    pub expected_one_step_spread_change: T,
+    pub expected_next_period_mispricing: T,
+    pub local_regime_half_life_periods: T,
+    pub inner_vs_outer_half_life_ratio: T,
+    pub local_stationary_variance_proxy: T,
+}
+
+pub fn evaluate_tsay_star_threshold_autoregression_band<T: Real>(
+    spec: &TsayEstarThresholdAutoregressionSpec<T>,
+) -> TsayEstarThresholdAutoregressionReport<T> {
+    let z = spec.current_mispricing_z;
+    let c = spec.transaction_cost_threshold_c.max_val(T::from_f64(1e-4));
+    let gam = spec.transition_smoothness_gamma.max_val(T::from_f64(0.05));
+    let k_in = spec
+        .inner_band_reversion_speed_kappa_in
+        .max_val(T::from_f64(0.01));
+    let k_out = spec.outer_arbitrage_reversion_speed_kappa_out.max_val(k_in);
+
+    // Smooth excess squared deviation above transaction-cost band c^2:
+    let d_sq = z * z - c * c;
+    let excess_sq = T::from_f64(0.5) * (d_sq + (d_sq * d_sq + T::from_f64(0.01)).sqrt());
+
+    // ESTAR transition function G(z; gamma, c) = 1 - exp(-gamma * excess_sq) in (0, 1):
+    let g = T::one() - (-gam * excess_sq).exp();
+    let k_eff = k_in * (T::one() - g) + k_out * g;
+
+    let dz = -k_eff * z;
+    let z_next = z + dz;
+    let phi_eff = (T::one() - k_eff)
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.995));
+    let half_life = -T::from_f64(std::f64::consts::LN_2) / phi_eff.ln();
+
+    let phi_in = (T::one() - k_in)
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.995));
+    let phi_out = (T::one() - k_out)
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.995));
+    let hl_ratio = phi_out.ln() / phi_in.ln();
+
+    let stat_var = spec.innovation_volatility_sigma_eps * spec.innovation_volatility_sigma_eps
+        / (T::one() - phi_eff * phi_eff).max_val(T::from_f64(1e-4));
+
+    TsayEstarThresholdAutoregressionReport {
+        transition_activation_weight_g: g,
+        effective_local_reversion_speed_kappa: k_eff,
+        expected_one_step_spread_change: dz,
+        expected_next_period_mispricing: z_next,
+        local_regime_half_life_periods: half_life,
+        inner_vs_outer_half_life_ratio: hl_ratio,
+        local_stationary_variance_proxy: stat_var,
+    }
+}
+// Newey & West (1987) & Andrews (1991) Automatic-Bandwidth (`ARMA(1,1)` Plug-In) `HAC`
+// Long-Run Variance, Bartlett & Quadratic-Spectral (`QS`) Kernel Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NeweyWestAndrewsHacVarianceSpec<T: Real = f64> {
+    pub sample_variance_gamma0: T,
+    pub autocovariance_lag1_gamma1: T,
+    pub autocovariance_lag2_gamma2: T,
+    pub autocovariance_lag3_gamma3: T,
+    pub sample_size_n: T,
+    pub ols_point_estimate_beta: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NeweyWestAndrewsHacVarianceReport<T: Real = f64> {
+    pub newey_west_optimal_bandwidth: T,
+    pub andrews_qs_optimal_bandwidth: T,
+    pub bartlett_long_run_variance: T,
+    pub quadratic_spectral_long_run_variance: T,
+    pub hac_variance_inflation_factor: T,
+    pub hac_robust_standard_error: T,
+    pub hac_robust_t_statistic: T,
+}
+
+fn evaluate_newey_west_andrews_hac_variance_qs_kernel<T: Real>(x: T) -> T {
+    let x_pos = x.max_val(T::from_f64(1e-4));
+    let x2 = x_pos * x_pos;
+    (T::from_f64(3.0) / x2) * (x_pos.sin() / x_pos - x_pos.cos())
+}
+
+pub fn evaluate_newey_west_andrews_hac_variance<T: Real>(
+    spec: &NeweyWestAndrewsHacVarianceSpec<T>,
+) -> NeweyWestAndrewsHacVarianceReport<T> {
+    let g0 = spec.sample_variance_gamma0.max_val(T::from_f64(1e-6));
+    let g1 = spec.autocovariance_lag1_gamma1;
+    let g2 = spec.autocovariance_lag2_gamma2;
+    let g3 = spec.autocovariance_lag3_gamma3;
+    let n = spec.sample_size_n.max_val(T::from_f64(20.0));
+
+    let rho1 = (g1 / g0)
+        .max_val(T::from_f64(-0.92))
+        .min_val(T::from_f64(0.92));
+    let om_r2 = (T::one() - rho1 * rho1).max_val(T::from_f64(1e-4));
+    let om_r = (T::one() - rho1).max_val(T::from_f64(1e-4));
+
+    // Andrews (1991, Econometrica Eq. 6.2 & 6.4) AR(1) plug-in smoothness parameters:
+    let alpha1 = (T::from_f64(4.0) * rho1 * rho1) / (om_r2 * om_r2);
+    let alpha2 = (T::from_f64(4.0) * rho1 * rho1) / (om_r * om_r * om_r * om_r);
+
+    let s_nw = T::from_f64(1.1447) * (alpha1 * n).pow(T::from_f64(1.0 / 3.0));
+    let s_qs = T::from_f64(1.3221) * (alpha2 * n).pow(T::from_f64(0.20));
+
+    let eps = T::from_f64(0.02);
+    let smooth_pos = |u: T| T::from_f64(0.5) * (u + (u * u + eps * eps).sqrt());
+    let w1_nw = smooth_pos(T::one() - T::one() / s_nw);
+    let w2_nw = smooth_pos(T::one() - T::from_f64(2.0) / s_nw);
+    let w3_nw = smooth_pos(T::one() - T::from_f64(3.0) / s_nw);
+    let omega_nw = g0 + T::from_f64(2.0) * (w1_nw * g1 + w2_nw * g2 + w3_nw * g3);
+
+    let scale_qs = T::from_f64(6.0 * std::f64::consts::PI / 5.0) / s_qs;
+    let w1_qs = evaluate_newey_west_andrews_hac_variance_qs_kernel(scale_qs);
+    let w2_qs = evaluate_newey_west_andrews_hac_variance_qs_kernel(T::from_f64(2.0) * scale_qs);
+    let w3_qs = evaluate_newey_west_andrews_hac_variance_qs_kernel(T::from_f64(3.0) * scale_qs);
+    let omega_qs =
+        (g0 + T::from_f64(2.0) * (w1_qs * g1 + w2_qs * g2 + w3_qs * g3)).max_val(T::from_f64(1e-6));
+
+    let vif = omega_qs / g0;
+    let se_hac = (omega_qs / n).sqrt();
+    let t_hac = spec.ols_point_estimate_beta / se_hac;
+
+    NeweyWestAndrewsHacVarianceReport {
+        newey_west_optimal_bandwidth: s_nw,
+        andrews_qs_optimal_bandwidth: s_qs,
+        bartlett_long_run_variance: omega_nw,
+        quadratic_spectral_long_run_variance: omega_qs,
+        hac_variance_inflation_factor: vif,
+        hac_robust_standard_error: se_hac,
+        hac_robust_t_statistic: t_hac,
+    }
+}
+// Diebold & Mariano (1995) & Harvey–Leybourne–Newbold (`HLN`, 1997) Predictive Accuracy
+// Loss-Differential Test & Bates–Granger Optimal Forecast Combination Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DieboldMarianoHlnForecastTestSpec<T: Real = f64> {
+    pub model1_mse_loss_l1: T,
+    pub model2_mse_loss_l2: T,
+    pub forecast_error_correlation_rho12: T,
+    pub loss_differential_autocov_lag1: T,
+    pub forecast_horizon_steps_h: T,
+    pub evaluation_sample_size_t: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DieboldMarianoHlnForecastTestReport<T: Real = f64> {
+    pub mean_loss_differential_dbar: T,
+    pub long_run_loss_differential_variance: T,
+    pub raw_diebold_mariano_statistic: T,
+    pub hln_small_sample_correction_factor: T,
+    pub hln_corrected_dm_statistic: T,
+    pub bates_granger_optimal_weight_model1: T,
+    pub combined_forecast_mse_reduction: T,
+}
+
+pub fn evaluate_diebold_mariano_hln_forecast_test<T: Real>(
+    spec: &DieboldMarianoHlnForecastTestSpec<T>,
+) -> DieboldMarianoHlnForecastTestReport<T> {
+    let l1 = spec.model1_mse_loss_l1.max_val(T::from_f64(1e-6));
+    let l2 = spec.model2_mse_loss_l2.max_val(T::from_f64(1e-6));
+    let rho = spec
+        .forecast_error_correlation_rho12
+        .max_val(T::from_f64(-0.95))
+        .min_val(T::from_f64(0.95));
+    let gam1 = spec.loss_differential_autocov_lag1;
+    let h_step = spec.forecast_horizon_steps_h.max_val(T::one());
+    let t_obs = spec.evaluation_sample_size_t.max_val(T::from_f64(15.0));
+
+    let d_bar = l1 - l2;
+    let sig1 = l1.sqrt();
+    let sig2 = l2.sqrt();
+    let cov12 = rho * sig1 * sig2;
+
+    // Variance of squared-error loss differential d_t = e_{1,t}^2 - e_{2,t}^2 under Gaussian errors:
+    // Var(d_t) = 2 (sigma_1^4 + sigma_2^4 - 2 cov_{12}^2)
+    let gamma0 = T::from_f64(2.0) * (l1 * l1 + l2 * l2 - T::from_f64(2.0) * cov12 * cov12);
+    let m_trunc = (h_step - T::one()).max_val(T::zero());
+    let w_h = m_trunc / (m_trunc + T::one());
+    let lrv = (gamma0 + T::from_f64(2.0) * w_h * gam1).max_val(T::from_f64(1e-6));
+
+    let se_dm = (lrv / t_obs).sqrt();
+    let dm_raw = d_bar / se_dm;
+
+    // Harvey, Leybourne & Newbold (1997, IJF Eq. 3) small-sample bias correction:
+    let hln_num = (t_obs + T::one() - T::from_f64(2.0) * h_step
+        + (h_step * (h_step - T::one())) / t_obs)
+        .max_val(T::from_f64(1.0));
+    let hln_factor = (hln_num / t_obs).sqrt();
+    let dm_hln = dm_raw * hln_factor;
+
+    // Bates & Granger (1969) optimal combination weight w1* minimizing combined MSE:
+    let denom_bg = (l1 + l2 - T::from_f64(2.0) * cov12).max_val(T::from_f64(1e-6));
+    let w1_opt = ((l2 - cov12) / denom_bg)
+        .max_val(T::zero())
+        .min_val(T::one());
+    let w2_opt = T::one() - w1_opt;
+    let mse_comb =
+        w1_opt * w1_opt * l1 + w2_opt * w2_opt * l2 + T::from_f64(2.0) * w1_opt * w2_opt * cov12;
+    let mse_min = l1.min_val(l2);
+    let mse_red = (mse_min - mse_comb).max_val(T::zero());
+
+    DieboldMarianoHlnForecastTestReport {
+        mean_loss_differential_dbar: d_bar,
+        long_run_loss_differential_variance: lrv,
+        raw_diebold_mariano_statistic: dm_raw,
+        hln_small_sample_correction_factor: hln_factor,
+        hln_corrected_dm_statistic: dm_hln,
+        bates_granger_optimal_weight_model1: w1_opt,
+        combined_forecast_mse_reduction: mse_red,
+    }
+}
+// Engle & Granger (1987, Econometrica) & Tsay (2010, Ch. 8) Residual Cointegration
+// ADF Test, Error-Correction Model (`ECM`) Speed & Ornstein–Uhlenbeck Half-Life Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EngleGrangerCointegrationEcmHalfLifeSpec<T: Real = f64> {
+    pub variance_asset_x: T,
+    pub covariance_xy: T,
+    pub spread_lag1_autocorrelation_phi: T,
+    pub spread_innovation_sigma_e: T,
+    pub current_disequilibrium_spread_z: T,
+    pub sample_observations_t: T,
+    pub time_step_years_dt: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EngleGrangerCointegrationEcmHalfLifeReport<T: Real = f64> {
+    pub cointegrating_hedge_ratio_beta: T,
+    pub error_correction_speed_alpha: T,
+    pub engle_granger_adf_t_statistic: T,
+    pub ornstein_uhlenbeck_kappa_annual: T,
+    pub mean_reversion_half_life_periods: T,
+    pub stationary_spread_variance: T,
+    pub expected_next_step_spread_change: T,
+}
+
+pub fn evaluate_engle_granger_cointegration_ecm_half_life<T: Real>(
+    spec: &EngleGrangerCointegrationEcmHalfLifeSpec<T>,
+) -> EngleGrangerCointegrationEcmHalfLifeReport<T> {
+    let var_x = spec.variance_asset_x.max_val(T::from_f64(1e-6));
+    let cov_xy = spec.covariance_xy;
+    let phi = spec
+        .spread_lag1_autocorrelation_phi
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.995));
+    let sig_e = spec.spread_innovation_sigma_e.max_val(T::from_f64(1e-4));
+    let z_curr = spec.current_disequilibrium_spread_z;
+    let t_obs = spec.sample_observations_t.max_val(T::from_f64(20.0));
+    let dt = spec.time_step_years_dt.max_val(T::from_f64(1e-4));
+
+    let beta_coint = cov_xy / var_x;
+    let alpha_ecm = phi - T::one();
+
+    // Asymptotic SE(phi_hat) = sqrt((1 - phi^2) / T) and Engle-Granger ADF t-stat = (phi - 1) / SE(phi):
+    let one_m_phi2 = T::one() - phi * phi;
+    let se_phi = (one_m_phi2 / t_obs).sqrt();
+    let adf_t = alpha_ecm / se_phi;
+
+    let ln_phi = phi.ln();
+    let ou_kappa = -ln_phi / dt;
+    let ln2 = T::from_f64(std::f64::consts::LN_2);
+    let half_life_periods = -ln2 / ln_phi;
+    let stat_var = (sig_e * sig_e) / one_m_phi2;
+    let z_coint = z_curr - (beta_coint - T::one()) * var_x.sqrt();
+    let exp_dz = alpha_ecm * z_coint;
+
+    EngleGrangerCointegrationEcmHalfLifeReport {
+        cointegrating_hedge_ratio_beta: beta_coint,
+        error_correction_speed_alpha: alpha_ecm,
+        engle_granger_adf_t_statistic: adf_t,
+        ornstein_uhlenbeck_kappa_annual: ou_kappa,
+        mean_reversion_half_life_periods: half_life_periods,
+        stationary_spread_variance: stat_var,
+        expected_next_step_spread_change: exp_dz,
+    }
+}
+// Barndorff-Nielsen & Shephard (BNS, 2004 / 2006, J. Financial Econometrics) &
+// Andersen, Bollerslev & Diebold (HAR-CJ, 2007, Econometrica) Realized Bipower Variation (BV),
+// Jump Detection Z-Test & Continuous-Jump HAR-CJ Volatility Forecast Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarndorffNielsenShephardHarCjSpec<T: Real = f64> {
+    pub daily_realized_variance_rv: T,
+    pub daily_bipower_variation_bv: T,
+    pub daily_tripower_quarticity_tq: T,
+    pub weekly_continuous_bv_w: T,
+    pub monthly_continuous_bv_m: T,
+    pub intraday_sampling_frequency_m: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarndorffNielsenShephardHarCjReport<T: Real = f64> {
+    pub continuous_integrated_variance_est: T,
+    pub realized_jump_quadratic_variation: T,
+    pub relative_jump_contribution_rj: T,
+    pub bns_asymptotic_jump_z_statistic: T,
+    pub har_cj_next_day_variance_forecast: T,
+    pub har_cj_annualized_volatility_forecast: T,
+}
+
+pub fn evaluate_barndorff_nielsen_shephard_bipower_jump_har_cj<T: Real>(
+    spec: &BarndorffNielsenShephardHarCjSpec<T>,
+) -> BarndorffNielsenShephardHarCjReport<T> {
+    let rv = spec.daily_realized_variance_rv.max_val(T::from_f64(1e-6));
+    let bv = spec
+        .daily_bipower_variation_bv
+        .max_val(T::from_f64(1e-6))
+        .min_val(rv);
+    let tq = spec.daily_tripower_quarticity_tq.max_val(bv * bv);
+    let bv_w = spec.weekly_continuous_bv_w.max_val(T::from_f64(1e-6));
+    let bv_m = spec.monthly_continuous_bv_m.max_val(T::from_f64(1e-6));
+    let m_obs = spec
+        .intraday_sampling_frequency_m
+        .max_val(T::from_f64(12.0));
+
+    let raw_jump = rv - bv;
+    let eps = T::from_f64(1e-6);
+    let jump_qv = T::from_f64(0.5) * (raw_jump + (raw_jump * raw_jump + eps * eps).sqrt());
+    let rj = (rv - bv) / rv;
+
+    // Barndorff-Nielsen & Shephard (2006) relative jump test variance constant:
+    // theta_BNS = (pi / 2)^2 + pi - 5 = 0.60906898
+    let theta_bns = T::from_f64(0.609_068_98);
+    let quart_ratio = (tq / (bv * bv)).max_val(T::one());
+    let z_bns = rj / ((theta_bns / m_obs) * quart_ratio).sqrt();
+
+    // Andersen, Bollerslev & Diebold (2007) HAR-CJ forecast:
+    // E_t[RV_{t+1}] = beta_0 + beta_d * C_d + beta_w * C_w + beta_m * C_m + beta_j * J_d
+    let har_cj_var = T::from_f64(0.000015)
+        + T::from_f64(0.38) * bv
+        + T::from_f64(0.34) * bv_w
+        + T::from_f64(0.20) * bv_m
+        + T::from_f64(0.08) * jump_qv;
+    let har_cj_ann_vol = (har_cj_var * T::from_f64(252.0)).sqrt();
+
+    BarndorffNielsenShephardHarCjReport {
+        continuous_integrated_variance_est: bv,
+        realized_jump_quadratic_variation: jump_qv,
+        relative_jump_contribution_rj: rj,
+        bns_asymptotic_jump_z_statistic: z_bns,
+        har_cj_next_day_variance_forecast: har_cj_var,
+        har_cj_annualized_volatility_forecast: har_cj_ann_vol,
+    }
+}
+// Pesaran & Timmermann (1992, J. Business & Economic Statistics, "A Simple Nonparametric Test
+// of Predictive Performance") & Anatolyev-Gerko (2005) Directional Market-Timing Hit-Ratio Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PesaranTimmermannDirectionalTimingSpec<T: Real = f64> {
+    pub true_positive_up_fraction_p11: T,
+    pub true_negative_down_fraction_p00: T,
+    pub false_positive_up_fraction_p01: T,
+    pub sample_observations_t: T,
+    pub mean_absolute_return_move_bps: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PesaranTimmermannDirectionalTimingReport<T: Real = f64> {
+    pub empirical_directional_hit_ratio_p_hat: T,
+    pub independent_benchmark_hit_ratio_p_star: T,
+    pub kuipers_henriksson_merton_skill_score: T,
+    pub pesaran_timmermann_z_statistic: T,
+    pub directional_timing_expected_edge_bps: T,
+}
+
+pub fn evaluate_pesaran_timmermann_directional_timing_hit_ratio_test<T: Real>(
+    spec: &PesaranTimmermannDirectionalTimingSpec<T>,
+) -> PesaranTimmermannDirectionalTimingReport<T> {
+    let p11 = spec
+        .true_positive_up_fraction_p11
+        .max_val(T::from_f64(0.05));
+    let p00 = spec
+        .true_negative_down_fraction_p00
+        .max_val(T::from_f64(0.05));
+    let p01 = spec
+        .false_positive_up_fraction_p01
+        .max_val(T::from_f64(0.02));
+    let n_obs = spec.sample_observations_t.max_val(T::from_f64(20.0));
+    let abs_move_bps = spec.mean_absolute_return_move_bps.max_val(T::from_f64(1.0));
+
+    let p10 = (T::one() - p11 - p00 - p01).max_val(T::from_f64(0.02));
+    let p_hat = p11 + p00;
+    let p_y = p11 + p10;
+    let p_yhat = p11 + p01;
+    let one_m_py = T::one() - p_y;
+    let one_m_pyhat = T::one() - p_yhat;
+
+    // Null benchmark hit rate under independence between y_t and \hat{y}_t:
+    let p_star = p_y * p_yhat + one_m_py * one_m_pyhat;
+
+    // Pesaran & Timmermann (1992, Eqs. 5-6) exact finite-sample variances:
+    let var_p_hat = (p_star * (T::one() - p_star)) / n_obs;
+    let two_py_m1 = T::from_f64(2.0) * p_y - T::one();
+    let two_pyhat_m1 = T::from_f64(2.0) * p_yhat - T::one();
+    let var_p_star = (two_py_m1 * two_py_m1 * p_yhat * one_m_pyhat
+        + two_pyhat_m1 * two_pyhat_m1 * p_y * one_m_py
+        + (T::from_f64(4.0) / n_obs) * p_y * p_yhat * one_m_py * one_m_pyhat)
+        / n_obs;
+
+    let var_diff = (var_p_hat - var_p_star).max_val(T::from_f64(1e-8));
+    let hit_diff = p_hat - p_star;
+    let pt_stat = hit_diff / var_diff.sqrt();
+
+    let kss = (p11 / p_y) - (p01 / one_m_py);
+    let edge_bps = (T::from_f64(2.0) * hit_diff) * abs_move_bps;
+
+    PesaranTimmermannDirectionalTimingReport {
+        empirical_directional_hit_ratio_p_hat: p_hat,
+        independent_benchmark_hit_ratio_p_star: p_star,
+        kuipers_henriksson_merton_skill_score: kss,
+        pesaran_timmermann_z_statistic: pt_stat,
+        directional_timing_expected_edge_bps: edge_bps,
+    }
+}
+// Bollerslev (1986, J. Econometrics, "Generalized Autoregressive Conditional Heteroskedasticity")
+// & Tsay (2010, Analysis of Financial Time Series, 3rd ed., Ch. 3) GARCH(1,1) Multi-Step
+// Variance Term Structure, Shock Half-Life & Fourth-Moment Unconditional Excess Kurtosis Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BollerslevTsayGarchTermStructureSpec<T: Real = f64> {
+    pub garch_intercept_omega: T,
+    pub arch_shock_alpha: T,
+    pub garch_persistence_beta: T,
+    pub current_daily_variance_h1: T,
+    pub innovation_kurtosis_kappa_z: T,
+    pub forecast_horizon_days_k: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BollerslevTsayGarchTermStructureReport<T: Real = f64> {
+    pub total_persistence_phi: T,
+    pub unconditional_daily_variance: T,
+    pub k_step_ahead_daily_variance: T,
+    pub annualized_term_structure_volatility: T,
+    pub volatility_shock_half_life_days: T,
+    pub unconditional_return_excess_kurtosis: T,
+}
+
+pub fn evaluate_bollerslev_tsay_garch_term_structure_kurtosis<T: Real>(
+    spec: &BollerslevTsayGarchTermStructureSpec<T>,
+) -> BollerslevTsayGarchTermStructureReport<T> {
+    let omega = spec.garch_intercept_omega.max_val(T::from_f64(1e-8));
+    let alpha = spec
+        .arch_shock_alpha
+        .max_val(T::from_f64(1e-3))
+        .min_val(T::from_f64(0.30));
+    let beta = spec
+        .garch_persistence_beta
+        .max_val(T::from_f64(0.10))
+        .min_val(T::from_f64(0.95));
+    let h1 = spec.current_daily_variance_h1.max_val(T::from_f64(1e-6));
+    let kappa_z = spec.innovation_kurtosis_kappa_z.max_val(T::from_f64(3.0));
+    let k_days = spec.forecast_horizon_days_k.max_val(T::one());
+
+    let phi = (alpha + beta).min_val(T::from_f64(0.995));
+    let one_m_phi = T::one() - phi;
+    let h_inf = omega / one_m_phi;
+
+    let phi_km1 = phi.pow(k_days - T::one());
+    let phi_k = phi.pow(k_days);
+    let h_k = h_inf + phi_km1 * (h1 - h_inf);
+    let h_avg = h_inf + (h1 - h_inf) * (T::one() - phi_k) / (k_days * one_m_phi);
+    let sig_ann = (T::from_f64(252.0) * h_avg).sqrt();
+
+    let half_life = T::from_f64(2.0_f64.ln()) / (-phi.ln()).max_val(T::from_f64(1e-6));
+
+    // Bollerslev (1986, Theorem 1) unconditional fourth moment kurtosis:
+    // kappa_r = kappa_z * (1 - phi^2) / (1 - phi^2 - (kappa_z - 1) * alpha^2)
+    let one_m_phi2 = T::one() - phi * phi;
+    let denom = (one_m_phi2 - (kappa_z - T::one()) * alpha * alpha).max_val(T::from_f64(1e-4));
+    let kappa_r = kappa_z * one_m_phi2 / denom;
+    let ex_kurt = kappa_r - T::from_f64(3.0);
+
+    BollerslevTsayGarchTermStructureReport {
+        total_persistence_phi: phi,
+        unconditional_daily_variance: h_inf,
+        k_step_ahead_daily_variance: h_k,
+        annualized_term_structure_volatility: sig_ann,
+        volatility_shock_half_life_days: half_life,
+        unconditional_return_excess_kurtosis: ex_kurt,
+    }
+}
+// Corsi (2009, Journal of Financial Econometrics 7(2), "A Simple Approximate Long-Memory
+// Model of Realized Volatility") & Andersen, Bollerslev, Diebold & Labys (2003, Econometrica 71(2))
+// 3-Cascade HAR-RV Multi-Horizon Term Structure & Realized Quarticity Band Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CorsiHarRealizedVolatilitySpec<T: Real = f64> {
+    pub har_intercept_c: T,
+    pub daily_rv_weight_beta_d: T,
+    pub weekly_rv_weight_beta_w: T,
+    pub monthly_rv_weight_beta_m: T,
+    pub current_daily_rv: T,
+    pub current_weekly_rv: T,
+    pub current_monthly_rv: T,
+    pub realized_quarticity_rq: T,
+    pub forecast_horizon_days_h: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CorsiHarRealizedVolatilityReport<T: Real = f64> {
+    pub har_total_persistence_phi: T,
+    pub unconditional_long_run_rv: T,
+    pub one_day_ahead_har_rv_forecast: T,
+    pub h_day_ahead_har_rv_forecast: T,
+    pub cumulative_average_h_day_rv: T,
+    pub bns_asymptotic_rv_standard_error: T,
+}
+
+pub fn evaluate_corsi_har_realized_volatility_multi_horizon_forecast<T: Real>(
+    spec: &CorsiHarRealizedVolatilitySpec<T>,
+) -> CorsiHarRealizedVolatilityReport<T> {
+    let c = spec.har_intercept_c.max_val(T::from_f64(1e-6));
+    let bd = spec.daily_rv_weight_beta_d.max_val(T::from_f64(0.01));
+    let bw = spec.weekly_rv_weight_beta_w.max_val(T::from_f64(0.01));
+    let bm = spec.monthly_rv_weight_beta_m.max_val(T::from_f64(0.01));
+    let rv_d = spec.current_daily_rv.max_val(T::from_f64(1e-6));
+    let rv_w = spec.current_weekly_rv.max_val(T::from_f64(1e-6));
+    let rv_m = spec.current_monthly_rv.max_val(T::from_f64(1e-6));
+    let rq = spec.realized_quarticity_rq.max_val(T::from_f64(1e-8));
+    let h = spec.forecast_horizon_days_h.max_val(T::one());
+
+    let phi = (bd + bw + bm).min_val(T::from_f64(0.995));
+    let one_minus_phi = (T::one() - phi).max_val(T::from_f64(0.005));
+    let rv_inf = c / one_minus_phi;
+
+    let rv_1 = c + bd * rv_d + bw * rv_w + bm * rv_m;
+    let ln_phi = phi.ln();
+    let phi_hm1 = ((h - T::one()) * ln_phi).exp();
+    let phi_h = (h * ln_phi).exp();
+
+    let rv_h = rv_inf + phi_hm1 * (rv_1 - rv_inf);
+    let rv_avg = rv_inf + (rv_1 - rv_inf) * ((T::one() - phi_h) / (h * one_minus_phi));
+
+    // Barndorff-Nielsen & Shephard (2002) asymptotic standard error of RV with M = 78 (5-min) intraday returns:
+    let se_rv = (T::from_f64(2.0 / 78.0) * rq).sqrt();
+
+    CorsiHarRealizedVolatilityReport {
+        har_total_persistence_phi: phi,
+        unconditional_long_run_rv: rv_inf,
+        one_day_ahead_har_rv_forecast: rv_1,
+        h_day_ahead_har_rv_forecast: rv_h,
+        cumulative_average_h_day_rv: rv_avg,
+        bns_asymptotic_rv_standard_error: se_rv,
+    }
+}
+// Bai & Ng (2002, Econometrica 70(1), "Determining the Number of Factors in Approximate
+// Factor Models", Eq. 9) & Stock & Watson (2002, JASA 97(460), "Forecasting Using Principal
+// Components from a Large Number of Predictors")
+// Approximate Factor Model IC_p2 Criterion & Diffusion-Index Attenuation Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BaiNgApproximateFactorIcp2Spec<T: Real = f64> {
+    pub cross_section_dimension_n: T,
+    pub time_series_dimension_t: T,
+    pub candidate_factor_count_k: T,
+    pub total_panel_variance_sigma_x2: T,
+    pub explained_variance_fraction_r2_k: T,
+    pub diffusion_forecast_beta_f: T,
+    pub factor_shock_signal_s_f: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BaiNgApproximateFactorIcp2Report<T: Real = f64> {
+    pub residual_idiosyncratic_mse_v_k: T,
+    pub bai_ng_complexity_penalty: T,
+    pub bai_ng_ic_p2_criterion: T,
+    pub bai_ng_pc_p2_criterion: T,
+    pub finite_n_factor_reliability_ratio: T,
+    pub attenuated_diffusion_index_forecast: T,
+}
+
+pub fn evaluate_bai_ng_approximate_factor_icp2_diffusion_index<T: Real>(
+    spec: &BaiNgApproximateFactorIcp2Spec<T>,
+) -> BaiNgApproximateFactorIcp2Report<T> {
+    let n = spec.cross_section_dimension_n.max_val(T::from_f64(10.0));
+    let t_dim = spec.time_series_dimension_t.max_val(T::from_f64(10.0));
+    let k = spec.candidate_factor_count_k.max_val(T::one());
+    let sig_x2 = spec
+        .total_panel_variance_sigma_x2
+        .max_val(T::from_f64(1e-4));
+    let r2_k = spec
+        .explained_variance_fraction_r2_k
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.99));
+    let beta_f = spec.diffusion_forecast_beta_f;
+    let s_f = spec.factor_shock_signal_s_f;
+
+    let v_k = (T::one() - r2_k) * sig_x2;
+
+    // Smooth C_NT^2 = min(N, T) for Bai-Ng (2002, Eq. 9) penalty:
+    let diff_nt = n - t_dim;
+    let c_nt2 = T::from_f64(0.5) * (n + t_dim - (diff_nt * diff_nt + T::from_f64(1.0)).sqrt());
+    let penalty_rate = ((n + t_dim) / (n * t_dim)) * c_nt2.ln();
+    let penalty = k * penalty_rate;
+
+    let ic_p2 = v_k.ln() + penalty;
+    let pc_p2 = v_k + sig_x2 * penalty;
+
+    // Stock & Watson (2002) finite-N signal-to-noise reliability of PCA factor estimate:
+    let sig_f2 = (r2_k / k) * sig_x2;
+    let reliability = (n * sig_f2) / (n * sig_f2 + v_k);
+    let forecast = reliability * beta_f * s_f;
+
+    BaiNgApproximateFactorIcp2Report {
+        residual_idiosyncratic_mse_v_k: v_k,
+        bai_ng_complexity_penalty: penalty,
+        bai_ng_ic_p2_criterion: ic_p2,
+        bai_ng_pc_p2_criterion: pc_p2,
+        finite_n_factor_reliability_ratio: reliability,
+        attenuated_diffusion_index_forecast: forecast,
+    }
+}
+// Barndorff-Nielsen & Shephard (2002, JRSS Series B 64(2), "Econometric Analysis of
+// Realized Volatility and Its Use in Estimating Stochastic Volatility Models", Section 2.4),
+// Andersen, Bollerslev, Diebold & Labys (2003, Econometrica 71(2)), & Hansen & Lunde (2006)
+// Realized Quarticity Asymptotic CLT & Log-Transformed Integrated Variance Confidence Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarndorffNielsenShephardRealizedQuarticitySpec<T: Real = f64> {
+    pub realized_variance_rv: T,
+    pub realized_quarticity_rq: T,
+    pub intraday_sampling_frequency_m: T,
+    pub first_order_autocovariance_gamma1: T,
+    pub normal_critical_z_alpha: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarndorffNielsenShephardRealizedQuarticityReport<T: Real = f64> {
+    pub asymptotic_variance_of_rv: T,
+    pub log_rv_asymptotic_standard_error: T,
+    pub log_transformed_iv_lower_bound: T,
+    pub log_transformed_iv_upper_bound: T,
+    pub newey_west_microstructure_corrected_rv: T,
+    pub relative_quarticity_dispersion_ratio: T,
+}
+
+pub fn evaluate_barndorff_nielsen_shephard_realized_quarticity_iv_ci<T: Real>(
+    spec: &BarndorffNielsenShephardRealizedQuarticitySpec<T>,
+) -> BarndorffNielsenShephardRealizedQuarticityReport<T> {
+    let rv = spec.realized_variance_rv.max_val(T::from_f64(1e-6));
+    let rq = spec.realized_quarticity_rq.max_val(T::from_f64(1e-9));
+    let m = spec.intraday_sampling_frequency_m.max_val(T::from_f64(2.0));
+    let gamma1 = spec.first_order_autocovariance_gamma1;
+    let z_crit = spec.normal_critical_z_alpha.max_val(T::from_f64(0.5));
+
+    // Barndorff-Nielsen & Shephard (2002, Theorem 1 & Eq. 11):
+    // AsymVar(RV_M) = 2 * RQ_M / M, and SE(ln RV_M) = sqrt(2 * RQ_M / (M * RV_M^2)):
+    let rv2 = rv * rv;
+    let asym_var = (T::from_f64(2.0) * rq) / m;
+    let se_log_rv = (asym_var / rv2).sqrt();
+    let half_width = z_crit * se_log_rv;
+
+    let iv_lower = rv * (-half_width).exp();
+    let iv_upper = rv * half_width.exp();
+
+    // Hansen & Lunde (2006) lag-1 Newey-West microstructure-noise-adjusted realized variance:
+    let rv_nw1 = (rv + T::from_f64(2.0) * gamma1).max_val(T::from_f64(1e-6));
+    let rq_over_rv2 = rq / rv2;
+
+    BarndorffNielsenShephardRealizedQuarticityReport {
+        asymptotic_variance_of_rv: asym_var,
+        log_rv_asymptotic_standard_error: se_log_rv,
+        log_transformed_iv_lower_bound: iv_lower,
+        log_transformed_iv_upper_bound: iv_upper,
+        newey_west_microstructure_corrected_rv: rv_nw1,
+        relative_quarticity_dispersion_ratio: rq_over_rv2,
+    }
+}
 /// Specification for the Engle–Kroner (1995) positive-definite bivariate BEKK(1,1,1) multivariate GARCH
 /// covariance and volatility spillover engine.
 ///
 /// Reference: Engle & Kroner (1995, *Econometric Theory* 11(1), "Multivariate Simultaneous
 /// Generalized ARCH"), Bollerslev, Engle & Wooldridge (1988, *JPE*), Tsay (2010, Ch. 10).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EngleKronerBekkGarchSpec<T: Real> {
     /// Upper-triangular intercept entries $(c_{11}, c_{12}, c_{22})$ of $C$.
     pub cholesky_intercept_c: [T; 3],
@@ -90,7 +1028,7 @@ pub struct EngleKronerBekkGarchSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_engle_kroner_bekk_bivariate_garch_covariance`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EngleKronerBekkGarchAnalytics<T: Real> {
     /// Updated conditional variance of asset 1, $h_{11,t}$.
     pub conditional_variance_h11: T,
@@ -134,14 +1072,16 @@ pub fn evaluate_engle_kroner_bekk_bivariate_garch_covariance<T: Real>(
     let h12_prev = spec.lagged_covariance_h[1];
     let h22_prev = spec.lagged_covariance_h[2];
 
-    let h11 = cc11 + v1 * v1 + b11 * b11 * h11_prev;
+    let b11_2 = b11 * b11;
+    let b22_2 = b22 * b22;
+    let h11 = cc11 + v1 * v1 + b11_2 * h11_prev;
     let h12 = cc12 + v1 * v2 + b11 * b22 * h12_prev;
-    let h22 = cc22 + v2 * v2 + b22 * b22 * h22_prev;
+    let h22 = cc22 + v2 * v2 + b22_2 * h22_prev;
 
     let denom = (h11 * h22).max_val(T::from_f64(1e-12)).sqrt();
     let rho12 = h12 / denom;
     let beta_1_on_2 = h12 / h22.max_val(T::from_f64(1e-8));
-    let persistence_trace = a11 * a11 + a12 * a12 + a21 * a21 + a22 * a22 + b11 * b11 + b22 * b22;
+    let persistence_trace = a11 * a11 + a12 * a12 + a21 * a21 + a22 * a22 + b11_2 + b22_2;
 
     EngleKronerBekkGarchAnalytics {
         conditional_variance_h11: h11,
@@ -150,73 +1090,851 @@ pub fn evaluate_engle_kroner_bekk_bivariate_garch_covariance<T: Real>(
         conditional_beta_and_persistence_metric: beta_1_on_2 + T::from_f64(0.1) * persistence_trace,
     }
 }
+/// Specification for the Hamilton (1989, 1994) two-state Markov-switching regime filter engine.
+///
+/// Reference: Hamilton (1989, *Econometrica* 57(2), "A New Approach to the Economic Analysis
+/// of Nonstationary Time Series and the Business Cycle"; 1994, *Time Series Analysis*, Ch. 22).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HamiltonMarkovSwitchingSpec<T: Real> {
+    /// Current observed macro/return realization $y_t$.
+    pub observed_realization_yt: T,
+    /// Expansion regime ($s_t = 1$) conditional mean $\mu_1$.
+    pub expansion_mean_mu1: T,
+    /// Recession/crisis regime ($s_t = 2$) conditional mean $\mu_2$.
+    pub recession_mean_mu2: T,
+    /// Expansion regime standard deviation $\sigma_1$.
+    pub expansion_volatility_sigma1: T,
+    /// Recession/crisis regime standard deviation $\sigma_2$.
+    pub recession_volatility_sigma2: T,
+    /// Transition probability $p_{11} = \mathbb{P}(s_t = 1 \mid s_{t-1} = 1)$ of staying in expansion.
+    pub stay_expansion_prob_p11: T,
+    /// Transition probability $p_{22} = \mathbb{P}(s_t = 2 \mid s_{t-1} = 2)$ of staying in recession.
+    pub stay_recession_prob_p22: T,
+    /// Prior filtered probability $\xi_{1, t-1 \mid t-1} = \mathbb{P}(s_{t-1} = 1 \mid \mathcal{F}_{t-1})$.
+    pub prior_expansion_prob_xi1: T,
+}
 
-#[path = "econometrics/hamilton_markov_switching_suite65_mod.rs"]
-pub mod hamilton_markov_switching_suite65_mod;
-#[allow(unused_imports)]
-pub use hamilton_markov_switching_suite65_mod::*;
+/// Analytics returned by [`evaluate_hamilton_markov_switching_regime_filter_step`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HamiltonMarkovSwitchingAnalytics<T: Real> {
+    /// One-step-ahead predictive expansion probability $\xi_{1, t \mid t-1}$.
+    pub predictive_expansion_probability: T,
+    /// Updated posterior filtered recession probability $\xi_{2, t \mid t} = \mathbb{P}(s_t = 2 \mid \mathcal{F}_t)$.
+    pub filtered_recession_probability: T,
+    /// Marginal log-likelihood contribution $\ell_t = \ln f(y_t \mid \mathcal{F}_{t-1})$.
+    pub marginal_log_likelihood_increment: T,
+    /// One-step-ahead regime-filtered conditional expectation $\mathbb{E}[y_{t+1} \mid \mathcal{F}_t]$.
+    pub next_step_conditional_forecast: T,
+}
 
-#[path = "econometrics/hasbrouck_gonzalo_granger_info_share_mod.rs"]
-pub mod hasbrouck_gonzalo_granger_info_share_mod;
-#[allow(unused_imports)]
-pub use hasbrouck_gonzalo_granger_info_share_mod::*;
+/// Evaluates one exact Bayes–Hamilton (1989, Section 4) nonlinear Markov-switching filter step.
+pub fn evaluate_hamilton_markov_switching_regime_filter_step<T: Real>(
+    spec: &HamiltonMarkovSwitchingSpec<T>,
+) -> HamiltonMarkovSwitchingAnalytics<T> {
+    let p11 = spec.stay_expansion_prob_p11;
+    let p22 = spec.stay_recession_prob_p22;
+    let xi1_prev = spec.prior_expansion_prob_xi1;
+    let xi2_prev = T::one() - xi1_prev;
 
-#[path = "econometrics/hansen_lunde_overnight_realized_variance_mod.rs"]
-pub mod hansen_lunde_overnight_realized_variance_mod;
-#[allow(unused_imports)]
-pub use hansen_lunde_overnight_realized_variance_mod::*;
+    // 1. Predictive regime probabilities xi_{j, t|t-1}
+    let one_m_p22 = T::one() - p22;
+    let xi1_pred = p11 * xi1_prev + one_m_p22 * xi2_prev;
+    let xi2_pred = T::one() - xi1_pred;
 
+    // 2. Regime-conditional Gaussian densities eta_{j, t}
+    let inv_sqrt_2pi = T::from_f64(0.3989422804014327);
+    let sig1 = spec.expansion_volatility_sigma1.max_val(T::from_f64(1e-4));
+    let sig2 = spec.recession_volatility_sigma2.max_val(T::from_f64(1e-4));
+    let z1 = (spec.observed_realization_yt - spec.expansion_mean_mu1) / sig1;
+    let z2 = (spec.observed_realization_yt - spec.recession_mean_mu2) / sig2;
+
+    let eta1 = (inv_sqrt_2pi / sig1) * (-T::from_f64(0.5) * z1 * z1).exp();
+    let eta2 = (inv_sqrt_2pi / sig2) * (-T::from_f64(0.5) * z2 * z2).exp();
+
+    // 3. Marginal density f(y_t | F_{t-1}) and posterior filtered probabilities xi_{j, t|t}
+    let num1 = xi1_pred * eta1;
+    let f_yt = (num1 + xi2_pred * eta2).max_val(T::from_f64(1e-15));
+    let log_lik = f_yt.ln();
+    let xi1_filt = num1 / f_yt;
+    let xi2_filt = (xi2_pred * eta2) / f_yt;
+
+    // 4. Next-step predictive probabilities xi_{j, t+1|t} and conditional mean E[y_{t+1} | F_t]
+    let xi1_next = p11 * xi1_filt + one_m_p22 * xi2_filt;
+    let xi2_next = T::one() - xi1_next;
+    let forecast_next = xi1_next * spec.expansion_mean_mu1 + xi2_next * spec.recession_mean_mu2;
+
+    HamiltonMarkovSwitchingAnalytics {
+        predictive_expansion_probability: xi1_pred,
+        filtered_recession_probability: xi2_filt,
+        marginal_log_likelihood_increment: log_lik,
+        next_step_conditional_forecast: forecast_next,
+    }
+}
+/// Specification for the Hasbrouck (1995, J. Finance) & Gonzalo-Granger (1995, JBES)
+/// cointegrated bivariate VECM price discovery Information Share and Component Share engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HasbrouckGonzaloGrangerSpec<T: Real> {
+    /// Error-correction speed $\alpha_1 > 0$ of Market 1 (magnitude of downward adjustment to $P_1 - P_2$).
+    pub venue1_error_correction_speed_alpha1: T,
+    /// Error-correction speed $\alpha_2 > 0$ of Market 2 (magnitude of upward adjustment to $P_1 - P_2$).
+    pub venue2_error_correction_speed_alpha2: T,
+    /// Reduced-form price innovation volatility $\sigma_1 > 0$ of Market 1.
+    pub venue1_innovation_volatility_sigma1: T,
+    /// Reduced-form price innovation volatility $\sigma_2 > 0$ of Market 2.
+    pub venue2_innovation_volatility_sigma2: T,
+    /// Contemporaneous innovation correlation $\rho \in (-1, 1)$ between Markets 1 and 2.
+    pub cross_venue_innovation_correlation_rho: T,
+}
+
+/// Analytical outputs for the Hasbrouck & Gonzalo-Granger price discovery engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HasbrouckGonzaloGrangerAnalytics<T: Real> {
+    /// Gonzalo-Granger (1995) permanent-transitory Component Share $\psi_1 = \alpha_2 / (\alpha_1 + \alpha_2)$.
+    pub gonzalo_granger_component_share_market1: T,
+    /// Long-run efficient random-walk fundamental variance $V_{\text{eff}} = \psi^\top \Omega \psi$.
+    pub long_run_efficient_price_variance: T,
+    /// Hasbrouck (1995) Cholesky upper-bound Information Share $IS_1^{\text{upper}}$ for Market 1.
+    pub hasbrouck_information_share_upper_bound: T,
+    /// Hasbrouck (1995) Cholesky midpoint Information Share $IS_1^{\text{mid}} = \frac{1}{2}(IS_1^{\text{upper}} + IS_1^{\text{lower}})$.
+    pub hasbrouck_midpoint_information_share: T,
+}
+
+/// Evaluates the Hasbrouck (1995) Information Shares and Gonzalo-Granger (1995) Component Share
+/// for two cointegrated trading venues.
+pub fn evaluate_hasbrouck_gonzalo_granger_price_discovery_information_share<T: Real>(
+    spec: &HasbrouckGonzaloGrangerSpec<T>,
+) -> HasbrouckGonzaloGrangerAnalytics<T> {
+    let a1 = spec
+        .venue1_error_correction_speed_alpha1
+        .max_val(T::from_f64(1e-5));
+    let a2 = spec
+        .venue2_error_correction_speed_alpha2
+        .max_val(T::from_f64(1e-5));
+    let sig1 = spec
+        .venue1_innovation_volatility_sigma1
+        .max_val(T::from_f64(1e-5));
+    let sig2 = spec
+        .venue2_innovation_volatility_sigma2
+        .max_val(T::from_f64(1e-5));
+    let rho = spec
+        .cross_venue_innovation_correlation_rho
+        .max_val(T::from_f64(-0.98))
+        .min_val(T::from_f64(0.98));
+
+    let a_sum = a1 + a2;
+    let psi1 = a2 / a_sum;
+    let psi2 = a1 / a_sum;
+
+    let ps1 = psi1 * sig1;
+    let ps1_2 = ps1 * ps1;
+    let ps2 = psi2 * sig2;
+    let v_eff =
+        (ps1_2 + ps2 * ps2 + T::from_f64(2.0) * rho * ps1 * ps2).max_val(T::from_f64(1e-12));
+
+    let num_upper = ps1 + rho * ps2;
+    let is1_upper = (num_upper * num_upper) / v_eff;
+    let is1_lower = (ps1_2 * (T::one() - rho * rho)) / v_eff;
+    let is1_mid = T::from_f64(0.5) * (is1_upper + is1_lower);
+
+    HasbrouckGonzaloGrangerAnalytics {
+        gonzalo_granger_component_share_market1: psi1,
+        long_run_efficient_price_variance: v_eff,
+        hasbrouck_information_share_upper_bound: is1_upper,
+        hasbrouck_midpoint_information_share: is1_mid,
+    }
+}
+/// Specification for the Hansen & Lunde (2005, JBES 23(4)) / Andersen, Bollerslev, Diebold & Labys (2003)
+/// optimal minimum-MSE combination of overnight squared return and intraday realized variance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HansenLundeOvernightRvSpec<T: Real> {
+    /// Realized squared overnight close-to-open return $r_{\text{on}}^2 > 0$.
+    pub realized_overnight_sq_return_rv1: T,
+    /// Realized intraday open-to-close high-frequency variance $RV_{\text{intra}} > 0$.
+    pub realized_intraday_variance_rv2: T,
+    /// Unconditional mean $\mu_1 = \mathbb{E}[r_{\text{on}}^2] > 0$.
+    pub unconditional_overnight_mean_mu1: T,
+    /// Unconditional mean $\mu_2 = \mathbb{E}[RV_{\text{intra}}] > 0$ (including microstructure bias).
+    pub unconditional_intraday_mean_mu2: T,
+    /// Unconditional target full-day integrated variance $\mu_0 = \mathbb{E}\[IV\] > 0$.
+    pub unconditional_full_day_iv_mu0: T,
+    /// Variance $\eta_1^2 = \text{Var}(r_{\text{on}}^2) > 0$ of overnight squared return.
+    pub overnight_estimator_variance_eta1_sq: T,
+    /// Variance $\eta_2^2 = \text{Var}(RV_{\text{intra}}) > 0$ of intraday realized variance.
+    pub intraday_estimator_variance_eta2_sq: T,
+    /// Covariance $\eta_{12} = \text{Cov}(r_{\text{on}}^2, RV_{\text{intra}})$.
+    pub estimator_covariance_eta12: T,
+}
+
+/// Analytical outputs for the Hansen-Lunde overnight + intraday realized variance engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HansenLundeOvernightRvAnalytics<T: Real> {
+    /// Optimal Hansen-Lunde (2005, Theorem 1) weight $\omega_1^*$ on overnight squared return.
+    pub optimal_overnight_weight_w1: T,
+    /// Optimal Hansen-Lunde (2005, Theorem 1) weight $\omega_2^*$ on intraday realized variance.
+    pub optimal_intraday_weight_w2: T,
+    /// Relative importance factor $\phi^*$ minimizing conditional MSE.
+    pub optimal_relative_importance_phi: T,
+    /// Combined minimum-MSE full-day realized volatility $\sqrt{\omega_1^* r_{\text{on}}^2 + \omega_2^* RV_{\text{intra}}}$.
+    pub hansen_lunde_combined_realized_volatility: T,
+}
+
+/// Evaluates the Hansen & Lunde (2005, Theorem 1) minimum-MSE linear combination of
+/// overnight squared return and noisy intraday realized variance.
+pub fn evaluate_hansen_lunde_overnight_intraday_realized_variance_combination<T: Real>(
+    spec: &HansenLundeOvernightRvSpec<T>,
+) -> HansenLundeOvernightRvAnalytics<T> {
+    let mu1 = spec
+        .unconditional_overnight_mean_mu1
+        .max_val(T::from_f64(1e-8));
+    let mu2 = spec
+        .unconditional_intraday_mean_mu2
+        .max_val(T::from_f64(1e-8));
+    let mu0 = spec
+        .unconditional_full_day_iv_mu0
+        .max_val(T::from_f64(1e-8));
+    let v1 = spec
+        .overnight_estimator_variance_eta1_sq
+        .max_val(T::from_f64(1e-12));
+    let v2 = spec
+        .intraday_estimator_variance_eta2_sq
+        .max_val(T::from_f64(1e-12));
+    let c12 = spec.estimator_covariance_eta12;
+
+    // Hansen & Lunde (2005, Eq. 6): relative importance parameter phi*
+    // phi* = (mu2^2 * v1 - mu1 * mu2 * c12) / (mu2^2 * v1 + mu1^2 * v2 - 2 * mu1 * mu2 * c12)
+    let mu2_2_v1 = mu2 * mu2 * v1;
+    let cross_c12 = mu1 * mu2 * c12;
+    let num_phi = mu2_2_v1 - cross_c12;
+    let den_phi = (mu2_2_v1 + mu1 * mu1 * v2 - T::from_f64(2.0) * cross_c12)
+        // The variance inputs are naturally on the 1e-8 scale, so the
+        // quadratic denominator is around 1e-15 for realistic quotes.
+        // Keep the numerical guard below that scale to preserve the
+        // estimator-variance sensitivities in the AD domain.
+        .max_val(T::from_f64(1e-18));
+    let phi_star = (num_phi / den_phi)
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.99));
+
+    // Optimal weights w1* = (1 - phi*) * (mu0 / mu1), w2* = phi* * (mu0 / mu2)
+    // satisfying the unbiasedness constraint w1* * mu1 + w2* * mu2 = mu0
+    let w1 = (T::one() - phi_star) * (mu0 / mu1);
+    let w2 = phi_star * (mu0 / mu2);
+
+    let rv_comb = (w1 * spec.realized_overnight_sq_return_rv1
+        + w2 * spec.realized_intraday_variance_rv2)
+        .max_val(T::from_f64(1e-10));
+
+    HansenLundeOvernightRvAnalytics {
+        optimal_overnight_weight_w1: w1,
+        optimal_intraday_weight_w2: w2,
+        optimal_relative_importance_phi: phi_star,
+        hansen_lunde_combined_realized_volatility: rv_comb.sqrt(),
+    }
+}
 // ============================================================================
 // Engle & Granger (1987), Johansen (1991) & Vidyamurthy (2004) VECM Cointegration Spread
 // ============================================================================
+/// Specification for the Engle & Granger (1987, *Econometrica* 55(2)), Johansen (1991,
+/// *Econometrica* 59(6)), and Vidyamurthy (2004, Ch. 4–6) VECM cointegration pairs engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EngleGrangerJohansenCointegrationSpec<T: Real> {
+    /// Current log price of target asset $y_t = \ln P_{Y,t}$.
+    pub current_log_price_y: T,
+    /// Current log price of cointegrating peer asset $x_t = \ln P_{X,t}$.
+    pub current_log_price_x: T,
+    /// Johansen cointegrating vector slope $\beta_{\text{coint}} > 0$.
+    pub cointegration_hedge_ratio_beta: T,
+    /// Long-run equilibrium spread intercept $\mu_{\text{eq}}$.
+    pub equilibrium_intercept_mu: T,
+    /// VECM error-correction adjustment speed $\alpha_{\text{ecm}} \in (0, 1)$.
+    pub error_correction_speed_alpha: T,
+    /// Residual innovation volatility $\sigma_\varepsilon > 0$.
+    pub innovation_volatility_sigma_eps: T,
+    /// Johansen squared canonical correlation $R_{\text{canon}}^2 \in (0, 1)$.
+    pub canonical_correlation_r_sq: T,
+}
 
-#[path = "econometrics/engle_granger_johansen_cointegration_mod.rs"]
-pub mod engle_granger_johansen_cointegration_mod;
-#[allow(unused_imports)]
-pub use engle_granger_johansen_cointegration_mod::*;
+/// Analytical outputs for the Engle-Granger-Johansen VECM cointegration engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EngleGrangerJohansenCointegrationAnalytics<T: Real> {
+    /// Current disequilibrium error-correction spread $z_t = y_t - \mu_{\text{eq}} - \beta_{\text{coint}} x_t$.
+    pub disequilibrium_error_correction_spread: T,
+    /// Standardized stationary spread z-score $s_t = z_t / \sigma_z$.
+    pub standardized_stationary_z_score: T,
+    /// Exact discrete-time mean-reversion half-life $t_{1/2} = \frac{\ln 2}{-\ln(1 - \alpha_{\text{ecm}})}$.
+    pub mean_reversion_half_life_periods: T,
+    /// Johansen-eigenvalue-weighted error-correction Sharpe signal.
+    pub cointegration_confidence_weighted_sharpe: T,
+}
 
+/// Evaluates the Engle & Granger (1987) / Johansen (1991) error-correction spread,
+/// stationary z-score, half-life, and canonical-correlation-weighted Sharpe ratio.
+pub fn evaluate_engle_granger_johansen_cointegration_error_correction_pairs_spread<T: Real>(
+    spec: &EngleGrangerJohansenCointegrationSpec<T>,
+) -> EngleGrangerJohansenCointegrationAnalytics<T> {
+    let alpha = spec
+        .error_correction_speed_alpha
+        .max_val(T::from_f64(1e-4))
+        .min_val(T::from_f64(0.95));
+    let sig_eps = spec
+        .innovation_volatility_sigma_eps
+        .max_val(T::from_f64(1e-5));
+    let r_sq = spec
+        .canonical_correlation_r_sq
+        .max_val(T::from_f64(1e-4))
+        .min_val(T::from_f64(0.99));
+
+    let z_t = spec.current_log_price_y
+        - spec.equilibrium_intercept_mu
+        - spec.cointegration_hedge_ratio_beta * spec.current_log_price_x;
+
+    // Stationary AR(1) variance of z_t under phi = 1 - alpha: Var(z) = sigma_eps^2 / (alpha * (2 - alpha))
+    let var_z = (sig_eps * sig_eps) / (alpha * (T::from_f64(2.0) - alpha));
+    let sig_z = var_z.sqrt();
+    let z_score = z_t / sig_z;
+
+    let kappa_ecm = -(T::one() - alpha).ln();
+    let half_life = T::from_f64(std::f64::consts::LN_2) / kappa_ecm;
+
+    // Johansen canonical eigenvalue statistic lambda_J = -ln(1 - R_canon^2)
+    let johansen_lambda = -(T::one() - r_sq).ln();
+    let smooth_abs_z = (z_t * z_t + T::from_f64(1e-8)).sqrt();
+    let ecm_sharpe = (alpha * smooth_abs_z / sig_eps) * johansen_lambda.sqrt();
+
+    EngleGrangerJohansenCointegrationAnalytics {
+        disequilibrium_error_correction_spread: z_t,
+        standardized_stationary_z_score: z_score,
+        mean_reversion_half_life_periods: half_life,
+        cointegration_confidence_weighted_sharpe: ecm_sharpe,
+    }
+}
 // ============================================================================
 // Diebold & Mariano (1995), West (1996) & Harvey-Leybourne-Newbold (1997) Forecast Test
 // ============================================================================
+/// Specification for the Diebold & Mariano (1995, *JBES* 13(3)), West (1996, *Econometrica*
+/// 64(5)), and Harvey, Leybourne & Newbold (1997, *IJF* 13(2)) forecast evaluation test.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DieboldMarianoWestForecastSpec<T: Real> {
+    /// Out-of-sample mean loss differential $\bar{d} = \frac{1}{P}\sum (L_{1,t} - L_{2,t})$.
+    pub mean_loss_differential_d_bar: T,
+    /// Lag-0 sample variance of the loss differential $\hat{\gamma}_0 > 0$.
+    pub lag0_loss_diff_variance_gamma0: T,
+    /// Lag-1 sample autocovariance of the loss differential $\hat{\gamma}_1$.
+    pub lag1_loss_diff_autocovariance_gamma1: T,
+    /// Multi-step forecast horizon $h \ge 1$.
+    pub forecast_horizon_steps_h: T,
+    /// Out-of-sample evaluation sample size $P > h$.
+    pub out_of_sample_observations_p: T,
+    /// In-sample estimation sample size $R > 0$ for West's (1996) parameter uncertainty factor.
+    pub in_sample_estimation_observations_r: T,
+    /// Asymptotic parameter-estimation uncertainty contribution $V_\theta \ge 0$.
+    pub parameter_estimation_variance_v_theta: T,
+}
 
-#[path = "econometrics/diebold_mariano_west_hln_mod.rs"]
-pub mod diebold_mariano_west_hln_mod;
-#[allow(unused_imports)]
-pub use diebold_mariano_west_hln_mod::*;
-#[path = "econometrics/andrews_ploberger_wald_break_mod.rs"]
-mod andrews_ploberger_wald_break_mod;
-#[allow(unused_imports)]
-pub use andrews_ploberger_wald_break_mod::*;
-#[path = "econometrics/ait_sahalia_jacod_jump_test_mod.rs"]
-mod ait_sahalia_jacod_jump_test_mod;
-#[allow(unused_imports)]
-pub use ait_sahalia_jacod_jump_test_mod::*;
-#[path = "econometrics/pesaran_shin_smith_ardl_bounds_mod.rs"]
-mod pesaran_shin_smith_ardl_bounds_mod;
-#[allow(unused_imports)]
-pub use pesaran_shin_smith_ardl_bounds_mod::*;
-#[path = "econometrics/hansen_white_spa_test_mod.rs"]
-mod hansen_white_spa_test_mod;
-#[allow(unused_imports)]
-pub use hansen_white_spa_test_mod::*;
-#[path = "econometrics/patton_sjc_copula_mod.rs"]
-mod patton_sjc_copula_mod;
-#[allow(unused_imports)]
-pub use patton_sjc_copula_mod::*;
+/// Analytical outputs for the Diebold-Mariano-West-HLN forecast accuracy test engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DieboldMarianoWestForecastAnalytics<T: Real> {
+    /// Newey-West / Bartlett + West (1996) long-run loss-differential variance $\hat{\Omega}_{\text{DMW}}$.
+    pub dmw_long_run_loss_differential_variance: T,
+    /// Standard asymptotic Diebold-Mariano-West statistic $\text{DMW}$.
+    pub asymptotic_dmw_t_statistic: T,
+    /// Harvey-Leybourne-Newbold (1997) finite-sample bias correction factor $\kappa_{\text{HLN}}$.
+    pub harvey_leybourne_newbold_correction_factor: T,
+    /// Small-sample corrected HLN-DMW test statistic $\text{DMW}_{\text{HLN}}$.
+    pub hln_adjusted_dmw_t_statistic: T,
+}
 
-#[path = "econometrics/corsi_bpq_harq_volatility_mod.rs"]
-mod corsi_bpq_harq_volatility_mod;
-#[allow(unused_imports)]
-pub use corsi_bpq_harq_volatility_mod::*;
-pub use corsi_bpq_harq_volatility_mod::{
-    CorsiBollerslevPattonQuaedvliegHarqAnalytics, CorsiBollerslevPattonQuaedvliegHarqSpec,
-    evaluate_corsi_bollerslev_patton_quaedvlieg_harq_volatility,
-};
+/// Evaluates the Diebold & Mariano (1995), West (1996), and Harvey, Leybourne & Newbold (1997)
+/// out-of-sample predictive accuracy test statistic.
+pub fn evaluate_diebold_mariano_west_hln_forecast_comparison_test<T: Real>(
+    spec: &DieboldMarianoWestForecastSpec<T>,
+) -> DieboldMarianoWestForecastAnalytics<T> {
+    let g0 = spec
+        .lag0_loss_diff_variance_gamma0
+        .max_val(T::from_f64(1e-6));
+    let h = spec.forecast_horizon_steps_h.max_val(T::one());
+    let p_obs = spec
+        .out_of_sample_observations_p
+        .max_val(h + T::from_f64(5.0));
+    let r_obs = spec.in_sample_estimation_observations_r.max_val(T::one());
 
+    // Bartlett kernel weight at lag 1 and West (1996, Table I) recursive estimation multiplier
+    let w_bartlett = T::one() - T::one() / (h + T::one());
+    let pi_ratio = p_obs / r_obs;
+    let west_mult = T::from_f64(2.0) * (T::one() - (T::one() + pi_ratio).ln() / pi_ratio);
+
+    let omega_dmw = (g0
+        + T::from_f64(2.0) * w_bartlett * spec.lag1_loss_diff_autocovariance_gamma1
+        + west_mult * spec.parameter_estimation_variance_v_theta)
+        .max_val(T::from_f64(1e-6));
+
+    let dmw_stat = spec.mean_loss_differential_d_bar / (omega_dmw / p_obs).sqrt();
+
+    // Harvey, Leybourne & Newbold (1997, Eq. 5) small-sample degrees-of-freedom factor
+    let hln_num =
+        (p_obs + T::one() - T::from_f64(2.0) * h + h * (h - T::one()) / p_obs).max_val(T::one());
+    let kappa_hln = (hln_num / p_obs).sqrt();
+    let hln_stat = kappa_hln * dmw_stat;
+
+    DieboldMarianoWestForecastAnalytics {
+        dmw_long_run_loss_differential_variance: omega_dmw,
+        asymptotic_dmw_t_statistic: dmw_stat,
+        harvey_leybourne_newbold_correction_factor: kappa_hln,
+        hln_adjusted_dmw_t_statistic: hln_stat,
+    }
+}
+/// Input specification for the Andrews (1993, *Econometrica* 61(4)), Andrews & Ploberger
+/// (1994, *Econometrica* 62(6)), and Hansen (1997, *JBES* 15(1)) structural break test suite.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AndrewsPlobergerStructuralBreakSpec<T: Real> {
+    /// Total sample size $T_{\text{obs}}$ (e.g., $240.0$).
+    pub sample_size_t_obs: T,
+    /// Pre-break parameter estimate $\hat{\beta}_1$ at interior candidate break (e.g., $0.45$).
+    pub pre_break_slope_beta1: T,
+    /// Post-break parameter estimate $\hat{\beta}_2$ at interior candidate break (e.g., $0.92$).
+    pub post_break_slope_beta2: T,
+    /// Slope drift dispersion $\delta_{\text{profile}}$ across the trimmed candidate grid $[\pi_0, 1-\pi_0]$ (e.g., $0.14$).
+    pub break_profile_dispersion_delta: T,
+    /// Regression error variance $\hat{\sigma}_\varepsilon^2$ (e.g., $0.042$).
+    pub residual_variance_sigma2: T,
+    /// Regressor second moment $\hat{Q}_{XX} = \frac{1}{T}\sum X_t^2$ (e.g., $1.15$).
+    pub regressor_second_moment_q_xx: T,
+    /// Symmetric trimming fraction $\pi_0 \in (0.05, 0.30)$ (e.g., $0.15$).
+    pub trimming_fraction_pi0: T,
+}
+
+/// Analytics returned by [`evaluate_andrews_ploberger_hansen_sup_exp_ave_wald_structural_break_test`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AndrewsPlobergerStructuralBreakAnalytics<T: Real> {
+    /// Andrews & Ploberger (1994) Average Wald statistic $\text{AveW}_T$.
+    pub average_wald_statistic_ave_w: T,
+    /// Andrews & Ploberger (1994) optimal Exponential Wald statistic $\text{ExpW}_T$.
+    pub exponential_wald_statistic_exp_w: T,
+    /// Smooth Andrews (1993) Supremum Wald statistic $\text{SupW}_T$.
+    pub supremum_wald_statistic_sup_w: T,
+    /// Hansen (1997) asymptotic 5% critical-value excess $\text{ExpW}_T - 2.06$.
+    pub hansen_exp_wald_5pct_excess: T,
+}
+
+/// Evaluates the Andrews (1993) and Andrews & Ploberger (1994) $\text{AveW}_T$, $\text{ExpW}_T$,
+/// and smooth $\text{SupW}_T$ structural change test statistics across a 4-point Gauss–Legendre
+/// quadrature grid on the trimmed break interval $[\pi_0, 1 - \pi_0]$.
+pub fn evaluate_andrews_ploberger_hansen_sup_exp_ave_wald_structural_break_test<T: Real>(
+    spec: &AndrewsPlobergerStructuralBreakSpec<T>,
+) -> AndrewsPlobergerStructuralBreakAnalytics<T> {
+    let t_obs = spec.sample_size_t_obs;
+    let diff_base = spec.post_break_slope_beta2 - spec.pre_break_slope_beta1;
+    let scale = t_obs * spec.regressor_second_moment_q_xx / spec.residual_variance_sigma2;
+    let pi0 = spec.trimming_fraction_pi0;
+    let span = T::one() - T::from_f64(2.0) * pi0;
+
+    let gl_nodes = [
+        0.069_431_844_202_973_71,
+        0.330_009_478_207_571_87,
+        0.669_990_521_792_428_1,
+        0.930_568_155_797_026_2,
+    ];
+    let gl_weights = [
+        0.173_927_422_568_726_92,
+        0.326_072_577_431_273_1,
+        0.326_072_577_431_273_1,
+        0.173_927_422_568_726_92,
+    ];
+
+    let half = T::from_f64(0.5);
+    let eta_sup = T::from_f64(2.0);
+    let mut ave_w = T::zero();
+    let mut exp_half_sum = T::zero();
+    let mut sup_exp_sum = T::zero();
+
+    for idx in 0..4 {
+        let u = T::from_f64(gl_nodes[idx]);
+        let w = T::from_f64(gl_weights[idx]);
+        let pi_k = pi0 + u * span;
+        let centered = pi_k - half;
+        let local_diff = diff_base
+            + spec.break_profile_dispersion_delta * (T::from_f64(0.25) - centered * centered);
+        let w_k = scale * pi_k * (T::one() - pi_k) * local_diff * local_diff;
+
+        ave_w += w * w_k;
+        exp_half_sum += w * (half * w_k).exp();
+        sup_exp_sum += w * (eta_sup * w_k).exp();
+    }
+
+    let exp_w = exp_half_sum.ln();
+    let sup_w = sup_exp_sum.ln() / eta_sup;
+    // Andrews & Ploberger (1994, Table I, p=1, pi0=0.15) 5% critical value for ExpW is 2.06
+    let excess_5pct = exp_w - T::from_f64(2.06);
+
+    AndrewsPlobergerStructuralBreakAnalytics {
+        average_wald_statistic_ave_w: ave_w,
+        exponential_wald_statistic_exp_w: exp_w,
+        supremum_wald_statistic_sup_w: sup_w,
+        hansen_exp_wald_5pct_excess: excess_5pct,
+    }
+}
+/// Input specification for the Aït-Sahalia & Jacod (2009, *Annals of Statistics* 37(1);
+/// 2014, *High-Frequency Financial Econometrics*, Ch. 6 & Ch. 10) multi-scale power-variation
+/// jump test and Blumenthal–Getoor jump activity index estimator.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AitSahaliaJacodJumpTestSpec<T: Real> {
+    /// Fine-grid realized $p$-power variation $\hat{B}(p, \Delta_n)$ (e.g., $0.0085$).
+    pub fine_grid_power_variation_b_fine: T,
+    /// Coarse-grid ($k\Delta_n$) realized $p$-power variation $\hat{B}(p, k\Delta_n)$ (e.g., $0.0092$).
+    pub coarse_grid_power_variation_b_coarse: T,
+    /// Power exponent $p > 2$ (typically $p = 4.0$).
+    pub power_exponent_p: T,
+    /// Subsampling frequency multiplier $k \ge 2$ (typically $k = 2.0$).
+    pub subsampling_multiplier_k: T,
+    /// Integrated $2p$-power multipower variation $\hat{A}(2p, \Delta_n)$ for CLT standardization (e.g., $0.00018$).
+    pub multipower_quarticity_scale_a2p: T,
+    /// High-frequency observation count $n$ (e.g., $390.0$).
+    pub high_frequency_sample_size_n: T,
+}
+
+/// Analytics returned by [`evaluate_ait_sahalia_jacod_power_variation_jump_activity_test`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AitSahaliaJacodJumpTestAnalytics<T: Real> {
+    /// Observed coarse-to-fine power variation ratio $\hat{S}(p, k, \Delta_n) = \hat{B}(p, k\Delta_n) / \hat{B}(p, \Delta_n)$.
+    pub power_variation_ratio_s_pk: T,
+    /// Null no-jump diffusive limit $k^{p/2 - 1}$ (equals $2.0$ for $p=4, k=2$).
+    pub diffusive_null_ratio_limit: T,
+    /// Implied Blumenthal–Getoor jump activity index $\hat{\beta}_{\text{BG}} = 2 - \frac{2 \ln \hat{S}(p, k)}{\ln k}$ when jumps are present.
+    pub implied_jump_activity_index_beta: T,
+    /// Standardized Aït-Sahalia & Jacod (2009, Theorem 2) jump test $Z$-statistic.
+    pub standardized_asj_jump_z_statistic: T,
+}
+
+/// Evaluates the Aït-Sahalia & Jacod (2009, Eqs. 8–15) coarse-to-fine power-variation ratio
+/// $\hat{S}(p, k, \Delta_n) = \frac{\hat{B}(p, k\Delta_n)}{\hat{B}(p, \Delta_n)}$, which converges
+/// to $1$ when jumps are present and to $k^{p/2 - 1}$ for continuous semimartingales, together
+/// with its standardized CLT test statistic.
+pub fn evaluate_ait_sahalia_jacod_power_variation_jump_activity_test<T: Real>(
+    spec: &AitSahaliaJacodJumpTestSpec<T>,
+) -> AitSahaliaJacodJumpTestAnalytics<T> {
+    let b_fine = spec.fine_grid_power_variation_b_fine;
+    let b_coarse = spec.coarse_grid_power_variation_b_coarse;
+    let p = spec.power_exponent_p;
+    let k = spec.subsampling_multiplier_k;
+    let half = T::from_f64(0.5);
+
+    let s_ratio = b_coarse / b_fine;
+    let null_diffusive = k.pow(half * p - T::one());
+
+    // Implied activity exponent from coarse/fine scaling
+    let beta_bg = T::from_f64(2.0) * (T::one() - s_ratio.ln() / k.ln());
+
+    // Asymptotic variance V_n(p, k) under the jump alternative (Ait-Sahalia & Jacod 2009, Theorem 2):
+    // M(p, k) = (1 + k^(p-1)) / k^(p-1)
+    let k_p_minus_1 = k.pow(p - T::one());
+    let m_pk = (T::one() + k_p_minus_1) / k_p_minus_1;
+    let asymp_var = m_pk * spec.multipower_quarticity_scale_a2p
+        / (b_fine * b_fine * spec.high_frequency_sample_size_n.sqrt());
+    let z_stat = (null_diffusive - s_ratio) / asymp_var.sqrt();
+
+    AitSahaliaJacodJumpTestAnalytics {
+        power_variation_ratio_s_pk: s_ratio,
+        diffusive_null_ratio_limit: null_diffusive,
+        implied_jump_activity_index_beta: beta_bg,
+        standardized_asj_jump_z_statistic: z_stat,
+    }
+}
+/// Input specification for the Pesaran, Shin & Smith (2001, *Journal of Applied Econometrics*
+/// 16(3)) Autoregressive Distributed Lag (ARDL) bounds test for level relationships
+/// across mixed $I(0)/I(1)$ regressors.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PesaranShinSmithArdlBoundsSpec<T: Real> {
+    /// Error-correction speed of adjustment $\pi_{yy} < 0$ on lagged dependent level $y_{t-1}$ (e.g., $-0.24$).
+    pub lagged_dependent_coef_pi_yy: T,
+    /// Long-run forcing coefficient $\pi_{yx}$ on lagged regressor level $x_{t-1}$ (e.g., $0.36$).
+    pub lagged_regressor_coef_pi_yx: T,
+    /// Sample variance $s_{yy}$ of demeaned $y_{t-1}$ (e.g., $1.45$).
+    pub lagged_y_variance_s_yy: T,
+    /// Sample variance $s_{xx}$ of demeaned $x_{t-1}$ (e.g., $1.80$).
+    pub lagged_x_variance_s_xx: T,
+    /// Sample covariance $s_{yx}$ between demeaned $y_{t-1}$ and $x_{t-1}$ (e.g., $0.95$).
+    pub lagged_yx_covariance_s_yx: T,
+    /// Conditional ECM residual variance $\hat{\sigma}_\varepsilon^2$ (e.g., $0.085$).
+    pub residual_variance_sigma2: T,
+    /// Effective sample observations $T_{\text{obs}}$ (e.g., $120.0$).
+    pub sample_size_t_obs: T,
+}
+
+/// Analytics returned by [`evaluate_pesaran_shin_smith_ardl_bounds_cointegration_test`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PesaranShinSmithArdlBoundsAnalytics<T: Real> {
+    /// Implied long-run level equilibrium multiplier $\hat{\theta}_{\text{LR}} = -\pi_{yx} / \pi_{yy}$.
+    pub long_run_level_multiplier_theta: T,
+    /// Banerjee–Dolado–Mestre $t$-bounds statistic $t_{\text{BDM}}$ on $\pi_{yy} = 0$.
+    pub bdm_t_bounds_statistic: T,
+    /// Pesaran–Shin–Smith joint $F_{\text{PSS}}$-bounds statistic testing $H_0: \pi_{yy} = \pi_{yx} = 0$.
+    pub pss_f_bounds_statistic: T,
+    /// Long-run multiplier delta-method standard error $\text{SE}(\hat{\theta}_{\text{LR}})$.
+    pub long_run_multiplier_standard_error: T,
+}
+
+/// Evaluates the Pesaran, Shin & Smith (2001, Eqs. 16–22) ARDL conditional error-correction
+/// bounds test statistics $F_{\text{PSS}}$ and $t_{\text{BDM}}$, together with the long-run
+/// equilibrium level multiplier $\hat{\theta}_{\text{LR}} = -\pi_{yx}/\pi_{yy}$ and its delta-method SE.
+pub fn evaluate_pesaran_shin_smith_ardl_bounds_cointegration_test<T: Real>(
+    spec: &PesaranShinSmithArdlBoundsSpec<T>,
+) -> PesaranShinSmithArdlBoundsAnalytics<T> {
+    let pi_yy = spec.lagged_dependent_coef_pi_yy;
+    let pi_yx = spec.lagged_regressor_coef_pi_yx;
+    let s_yy = spec.lagged_y_variance_s_yy;
+    let s_xx = spec.lagged_x_variance_s_xx;
+    let s_yx = spec.lagged_yx_covariance_s_yx;
+    let sig2 = spec.residual_variance_sigma2;
+    let t_obs = spec.sample_size_t_obs;
+
+    let theta_lr = -pi_yx / pi_yy;
+
+    // Joint quadratic form pi^T (T * S_zz) pi / (2 * sig2) for H_0: pi_yy = pi_yx = 0
+    let quad =
+        pi_yy * pi_yy * s_yy + T::from_f64(2.0) * pi_yy * pi_yx * s_yx + pi_yx * pi_yx * s_xx;
+    let f_pss = (t_obs * quad) / (T::from_f64(2.0) * sig2);
+
+    // Inverse covariance of (pi_yy, pi_yx): Var(pi) = (sig2 / (T * det_S)) * [[s_xx, -s_yx], [-s_yx, s_yy]]
+    let det_s = s_yy * s_xx - s_yx * s_yx;
+    let denom_s = t_obs * det_s;
+    let var_pi_yy = (sig2 * s_xx) / denom_s;
+    let var_pi_yx = (sig2 * s_yy) / denom_s;
+    let cov_pi = -(sig2 * s_yx) / denom_s;
+
+    let t_bdm = pi_yy / var_pi_yy.sqrt();
+
+    // Delta-method variance of theta_LR = -pi_yx / pi_yy:
+    // d(theta)/d(pi_yy) = pi_yx / pi_yy^2 = -theta / pi_yy, d(theta)/d(pi_yx) = -1 / pi_yy
+    let inv_pi_yy2 = T::one() / (pi_yy * pi_yy);
+    let var_theta = inv_pi_yy2
+        * (theta_lr * theta_lr * var_pi_yy + T::from_f64(2.0) * theta_lr * cov_pi + var_pi_yx);
+    let se_theta = var_theta.sqrt();
+
+    PesaranShinSmithArdlBoundsAnalytics {
+        long_run_level_multiplier_theta: theta_lr,
+        bdm_t_bounds_statistic: t_bdm,
+        pss_f_bounds_statistic: f_pss,
+        long_run_multiplier_standard_error: se_theta,
+    }
+}
+/// Input specification for the Hansen (2005, *Journal of Business & Economic Statistics*
+/// 23(4)) Test for Superior Predictive Ability ($\text{SPA}$) & White (2000, *Econometrica*
+/// 68(5)) Reality Check across competing forecasting models.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HansenWhiteSuperiorPredictiveAbilitySpec<T: Real> {
+    /// Sample mean loss differential $\bar{d}_1 > 0$ of candidate model 1 vs. benchmark (e.g., $0.018$).
+    pub model_1_mean_loss_reduction_d1: T,
+    /// Sample mean loss differential $\bar{d}_2 < 0$ of clearly inferior model 2 vs. benchmark (e.g., $-0.024$).
+    pub model_2_mean_loss_reduction_d2: T,
+    /// HAC long-run variance $\hat{\omega}_1^2$ of model 1 loss differentials (e.g., $0.065$).
+    pub model_1_hac_variance_w1: T,
+    /// HAC long-run variance $\hat{\omega}_2^2$ of model 2 loss differentials (e.g., $0.080$).
+    pub model_2_hac_variance_w2: T,
+    /// Cross-model loss differential correlation $\rho_{12} \in (-1, 1)$ (e.g., $0.35$).
+    pub cross_model_correlation_rho12: T,
+    /// Out-of-sample evaluation length $n$ (e.g., $150.0$).
+    pub out_of_sample_observations_n: T,
+}
+
+/// Analytics returned by [`evaluate_hansen_white_superior_predictive_ability_test`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HansenWhiteSuperiorPredictiveAbilityAnalytics<T: Real> {
+    /// Studentized $t$-statistic $t_1 = \sqrt{n}\bar{d}_1 / \hat{\omega}_1$ of candidate model 1.
+    pub model_1_studentized_t_statistic: T,
+    /// Hansen (2005) recentered mean $\hat{\mu}_2^c \le 0$ for the poor alternative model 2.
+    pub model_2_recentered_null_mean: T,
+    /// Smooth Hansen $\text{SPA}$ studentized max statistic $T_n^{\text{SPA}}$.
+    pub hansen_spa_test_statistic: T,
+    /// Multiplicity-adjusted Hansen $\text{SPA}$ asymptotic $p$-value.
+    pub hansen_spa_adjusted_p_value: T,
+}
+
+#[inline]
+fn hansen_white_spa_test_mod_std_norm_cdf<T: Real>(x: T) -> T {
+    T::from_f64(0.5) * (T::one() + (x * T::from_f64(0.707_106_781_186_547_5)).erf())
+}
+
+/// Evaluates the Hansen (2005, Eqs. 5–9) studentized $\text{SPA}$ test statistic and
+/// recentered null distribution, which eliminates the conservative bias of White's (2000)
+/// Reality Check when poor/irrelevant models ($\sqrt{n}\bar{d}_k / \hat{\omega}_k < -\sqrt{2\ln\ln n}$)
+/// are included in the model universe.
+pub fn evaluate_hansen_white_superior_predictive_ability_test<T: Real>(
+    spec: &HansenWhiteSuperiorPredictiveAbilitySpec<T>,
+) -> HansenWhiteSuperiorPredictiveAbilityAnalytics<T> {
+    let n = spec.out_of_sample_observations_n;
+    let sqrt_n = n.sqrt();
+    let w1 = spec.model_1_hac_variance_w1.sqrt();
+    let w2 = spec.model_2_hac_variance_w2.sqrt();
+
+    let t1 = sqrt_n * spec.model_1_mean_loss_reduction_d1 / w1;
+    let t2 = sqrt_n * spec.model_2_mean_loss_reduction_d2 / w2;
+
+    // Hansen (2005, Eq. 7) threshold -sqrt(2 * ln(ln(n))) for recentering negative mean alternatives
+    let thresh = -(T::from_f64(2.0) * n.ln().ln()).sqrt();
+    // Smooth indicator for t2 <= thresh
+    let weight_recenter = hansen_white_spa_test_mod_std_norm_cdf((thresh - t2) * T::from_f64(2.0));
+    let mu2_c = spec.model_2_mean_loss_reduction_d2 * weight_recenter;
+
+    // Smooth studentized SPA statistic max(t1, t2, 0) via log-sum-exp with temperature beta = 8.0
+    let beta = T::from_f64(8.0);
+    let t_spa = t1 + ((T::one() + (beta * (t2 - t1)).exp() + (-beta * t1).exp()).ln()) / beta;
+
+    // Effective number of independent tests under correlation rho12 and Hansen recentering
+    let rho = spec.cross_model_correlation_rho12;
+    let m_eff = T::one() + (T::one() - weight_recenter * T::from_f64(0.5)) * (T::one() - rho * rho);
+    let p_single = T::one() - hansen_white_spa_test_mod_std_norm_cdf(t_spa);
+    let p_spa = T::one() - (T::one() - p_single).pow(m_eff);
+
+    HansenWhiteSuperiorPredictiveAbilityAnalytics {
+        model_1_studentized_t_statistic: t1,
+        model_2_recentered_null_mean: mu2_c,
+        hansen_spa_test_statistic: t_spa,
+        hansen_spa_adjusted_p_value: p_spa,
+    }
+}
+/// Input specification for the Patton (2006, *International Economic Review* 47(2),
+/// *"Modelling Asymmetric Exchange Rate Dependence"*) Symmetrized Joe–Clayton (SJC)
+/// dynamic copula upper and lower tail-dependence engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PattonSymmetrizedJoeClaytonCopulaSpec<T: Real> {
+    /// Lower-tail logistic intercept $\omega_L$ (e.g., $-0.35$).
+    pub lower_tail_intercept_omega_l: T,
+    /// Lower-tail autoregressive persistence $\beta_L$ on lagged $\tau_{t-1}^L$ (e.g., $1.40$).
+    pub lower_tail_persistence_beta_l: T,
+    /// Lagged lower-tail dependence coefficient $\tau_{t-1}^L \in (0, 1)$ (e.g., $0.38$).
+    pub lagged_lower_tail_tau_l: T,
+    /// Upper-tail logistic intercept $\omega_U$ (e.g., $-0.85$).
+    pub upper_tail_intercept_omega_u: T,
+    /// Upper-tail autoregressive persistence $\beta_U$ on lagged $\tau_{t-1}^U$ (e.g., $1.10$).
+    pub upper_tail_persistence_beta_u: T,
+    /// Lagged upper-tail dependence coefficient $\tau_{t-1}^U \in (0, 1)$ (e.g., $0.24$).
+    pub lagged_upper_tail_tau_u: T,
+    /// Mean absolute PIT difference forcing innovation $\bar{\Delta}_{t-1} = \frac{1}{10}\sum_{j=1}^{10}|u_{1,t-j}-u_{2,t-j}|$ (e.g., $0.18$).
+    pub pit_discrepancy_forcing_delta: T,
+    /// Forcing sensitivity $\alpha_{\text{SJC}} < 0$ (smaller $|u_1 - u_2|$ increases tail dependence, e.g., $-1.60$).
+    pub forcing_sensitivity_alpha: T,
+}
+
+/// Analytics returned by [`evaluate_patton_symmetrized_joe_clayton_tail_dependence`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PattonSymmetrizedJoeClaytonCopulaAnalytics<T: Real> {
+    /// Updated dynamic lower-tail dependence coefficient $\tau_t^L \in (0, 1)$.
+    pub dynamic_lower_tail_dependence_tau_l: T,
+    /// Updated dynamic upper-tail dependence coefficient $\tau_t^U \in (0, 1)$.
+    pub dynamic_upper_tail_dependence_tau_u: T,
+    /// Implied Joe–Clayton lower-tail parameter $\gamma_t = -\frac{\ln 2}{\ln \tau_t^L} > 0$.
+    pub joe_clayton_lower_exponent_gamma: T,
+    /// Crash-vs-boom dynamic tail-dependence asymmetry $\Delta\tau_t = \tau_t^L - \tau_t^U$.
+    pub symmetrized_tail_asymmetry_wedge: T,
+}
+
+#[inline]
+fn patton_sjc_copula_mod_logistic_cdf<T: Real>(x: T) -> T {
+    T::one() / (T::one() + (-x).exp())
+}
+
+/// Evaluates the Patton (2006, Eqs. 11–14) Symmetrized Joe–Clayton dynamic copula tail
+/// dependence evolution:
+/// $$\tau_t^L = \Lambda\big(\omega_L + \beta_L \tau_{t-1}^L + \alpha_{\text{SJC}}\bar{\Delta}_{t-1}\big), \qquad \tau_t^U = \Lambda\big(\omega_U + \beta_U \tau_{t-1}^U + \tfrac{1}{2}\alpha_{\text{SJC}}\bar{\Delta}_{t-1}\big),$$
+/// the Joe–Clayton parameter inversion $\gamma_t = -\frac{\ln 2}{\ln \tau_t^L}$, and the
+/// dynamic tail-dependence asymmetry wedge $\Delta\tau_t = \tau_t^L - \tau_t^U$.
+pub fn evaluate_patton_symmetrized_joe_clayton_tail_dependence<T: Real>(
+    spec: &PattonSymmetrizedJoeClaytonCopulaSpec<T>,
+) -> PattonSymmetrizedJoeClaytonCopulaAnalytics<T> {
+    let forcing = spec.forcing_sensitivity_alpha * spec.pit_discrepancy_forcing_delta;
+    let idx_l = spec.lower_tail_intercept_omega_l
+        + spec.lower_tail_persistence_beta_l * spec.lagged_lower_tail_tau_l
+        + forcing;
+    let idx_u = spec.upper_tail_intercept_omega_u
+        + spec.upper_tail_persistence_beta_u * spec.lagged_upper_tail_tau_u
+        + T::from_f64(0.5) * forcing;
+
+    let tau_l = patton_sjc_copula_mod_logistic_cdf(idx_l);
+    let tau_u = patton_sjc_copula_mod_logistic_cdf(idx_u);
+
+    let ln2 = T::from_f64(std::f64::consts::LN_2);
+    let gamma_t = -ln2 / tau_l.ln();
+    let asym_wedge = tau_l - tau_u;
+
+    PattonSymmetrizedJoeClaytonCopulaAnalytics {
+        dynamic_lower_tail_dependence_tau_l: tau_l,
+        dynamic_upper_tail_dependence_tau_u: tau_u,
+        joe_clayton_lower_exponent_gamma: gamma_t,
+        symmetrized_tail_asymmetry_wedge: asym_wedge,
+    }
+}
+/// Input specification for the Corsi (2009, *Journal of Financial Econometrics* 7(2)) and
+/// Bollerslev, Patton & Quaedvlieg (2016, *Journal of Econometrics* 192(1), *"Exploiting the
+/// Errors: A Simple Approach for Improved Volatility Forecasting"*) HARQ realized-quarticity
+/// attenuation volatility forecast engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CorsiBollerslevPattonQuaedvliegHarqSpec<T: Real> {
+    /// HARQ intercept $\beta_0 > 0$ (daily variance units, e.g., $0.000_018$).
+    pub intercept_beta0: T,
+    /// Baseline daily realized variance persistence $\beta_d > 0$ (e.g., $0.42$).
+    pub daily_persistence_beta_d: T,
+    /// Weekly (5-day) realized variance persistence $\beta_w > 0$ (e.g., $0.34$).
+    pub weekly_persistence_beta_w: T,
+    /// Monthly (22-day) realized variance persistence $\beta_m > 0$ (e.g., $0.20$).
+    pub monthly_persistence_beta_m: T,
+    /// Realized-quarticity attenuation slope $\beta_Q < 0$ (e.g., $-0.16$).
+    pub quarticity_attenuation_beta_q: T,
+    /// Current daily realized variance $RV_{d,t} > 0$ (e.g., $0.000_24$).
+    pub daily_realized_variance_rv_d: T,
+    /// Current weekly average realized variance $RV_{w,t} > 0$ (e.g., $0.000_18$).
+    pub weekly_realized_variance_rv_w: T,
+    /// Current monthly average realized variance $RV_{m,t} > 0$ (e.g., $0.000_15$).
+    pub monthly_realized_variance_rv_m: T,
+    /// Standardized excess square-root realized quarticity $\Delta\sqrt{RQ_t} > 0$ (e.g., $0.65$).
+    pub realized_quarticity_excess_rq: T,
+}
+
+/// Analytics returned by [`evaluate_corsi_bollerslev_patton_quaedvlieg_harq_volatility`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CorsiBollerslevPattonQuaedvliegHarqAnalytics<T: Real> {
+    /// Measurement-error attenuated daily persistence $\beta_{d,t}^{\text{HARQ}} = \beta_d + \beta_Q\Delta\sqrt{RQ_t}$.
+    pub effective_daily_persistence_beta_dt: T,
+    /// Unadjusted Corsi (2009) HAR-RV 1-day-ahead variance forecast $\widehat{RV}_{t+1}^{\text{HAR}}$.
+    pub baseline_har_rv_forecast: T,
+    /// Bollerslev–Patton–Quaedvlieg (2016) HARQ 1-day-ahead variance forecast $\widehat{RV}_{t+1}^{\text{HARQ}}$.
+    pub harq_attenuated_rv_forecast: T,
+    /// Annualized HARQ volatility forecast $\widehat{\sigma}_{t+1}^{\text{ann}} = \sqrt{252 \cdot \widehat{RV}_{t+1}^{\text{HARQ}}}$.
+    pub annualized_harq_volatility_forecast: T,
+}
+
+/// Evaluates the Corsi (2009) and Bollerslev, Patton & Quaedvlieg (2016, Eqs. 6–10) HARQ
+/// model, attenuating daily autoregressive weight $\beta_{d,t}^{\text{HARQ}} = \beta_d + \beta_Q\Delta\sqrt{RQ_t}$
+/// when high realized quarticity signals noisy intraday jump/estimation error.
+pub fn evaluate_corsi_bollerslev_patton_quaedvlieg_harq_volatility<T: Real>(
+    spec: &CorsiBollerslevPattonQuaedvliegHarqSpec<T>,
+) -> CorsiBollerslevPattonQuaedvliegHarqAnalytics<T> {
+    let b0 = spec.intercept_beta0;
+    let bd = spec.daily_persistence_beta_d;
+    let bw = spec.weekly_persistence_beta_w;
+    let bm = spec.monthly_persistence_beta_m;
+    let bq = spec.quarticity_attenuation_beta_q;
+    let rvd = spec.daily_realized_variance_rv_d;
+    let rvw = spec.weekly_realized_variance_rv_w;
+    let rvm = spec.monthly_realized_variance_rv_m;
+    let drq = spec.realized_quarticity_excess_rq;
+
+    let b_dt = bd + bq * drq;
+    let base_har = b0 + bw * rvw + bm * rvm;
+    let har_rv = base_har + bd * rvd;
+    let harq_rv = base_har + b_dt * rvd;
+    let ann_vol = (T::from_f64(252.0) * harq_rv).sqrt();
+
+    CorsiBollerslevPattonQuaedvliegHarqAnalytics {
+        effective_daily_persistence_beta_dt: b_dt,
+        baseline_har_rv_forecast: har_rv,
+        harq_attenuated_rv_forecast: harq_rv,
+        annualized_harq_volatility_forecast: ann_vol,
+    }
+}
 /// Input specification for the Bollerslev, Tauchen & Zhou (2009, *Review of
 /// Financial Studies* 22(11)) Model-Free Implied-minus-Realized Variance Risk
 /// Premium ($VRP_t$) & Multi-Horizon Return Predictability engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BollerslevTauchenZhouVarianceRiskPremiumSpec<T: Real> {
     /// Model-free option-implied variance $IV_t > 0$ (annualized variance units).
     pub model_free_implied_variance_iv: T,
@@ -237,7 +1955,7 @@ pub struct BollerslevTauchenZhouVarianceRiskPremiumSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_bollerslev_tauchen_zhou_variance_risk_premium_predictability`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BollerslevTauchenZhouVarianceRiskPremiumAnalytics<T: Real> {
     /// Variance Risk Premium $VRP_t = IV_t - \mathbb{E}_t[RV_{t+1}]$.
     pub variance_risk_premium_vrp: T,
@@ -305,7 +2023,7 @@ pub fn evaluate_bollerslev_tauchen_zhou_variance_risk_premium_predictability<T: 
 /// Studies* 33(5), "Empirical Asset Pricing via Machine Learning")
 /// Out-of-Sample Predictive $R^2_{\text{OOS}}$ & Nonlinear Characteristic
 /// Interaction engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GuKellyXiuPredictiveOosR2InteractionSpec<T: Real> {
     /// Cross-sectional rank-normalized momentum signal $z_{\text{mom}}$.
     pub momentum_signal_z_mom: T,
@@ -326,7 +2044,7 @@ pub struct GuKellyXiuPredictiveOosR2InteractionSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_gu_kelly_xiu_nonlinear_characteristic_oos_r2`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GuKellyXiuPredictiveOosR2InteractionAnalytics<T: Real> {
     /// Linear-only benchmark return forecast $g_{\text{lin}}$.
     pub linear_benchmark_return_forecast: T,
@@ -361,8 +2079,10 @@ pub fn evaluate_gu_kelly_xiu_nonlinear_characteristic_oos_r2<T: Real>(
     let inter_term = w12 * (zm * zv * xm) / (one + zm * zm + zv * zv).sqrt();
     let g_nonlin = g_lin + shrink * inter_term;
 
-    let err_nonlin_sq = (r_next - g_nonlin) * (r_next - g_nonlin);
-    let err_lin_sq = (r_next - g_lin) * (r_next - g_lin);
+    let diff_nonlin = r_next - g_nonlin;
+    let diff_lin = r_next - g_lin;
+    let err_nonlin_sq = diff_nonlin * diff_nonlin;
+    let err_lin_sq = diff_lin * diff_lin;
     let denom = s2 + r_next * r_next;
 
     let r2_oos = one - err_nonlin_sq / denom;
@@ -380,7 +2100,7 @@ pub fn evaluate_gu_kelly_xiu_nonlinear_characteristic_oos_r2<T: Real>(
 /// *Econometrica* 71(2), "Modeling and Forecasting Realized Volatility")
 /// Long-Memory ARFIMA Fractionally Integrated Log-Realized Volatility Forecast
 /// engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AndersenBollerslevDieboldLabysArfimaRvSpec<T: Real> {
     /// Current daily realized variance $RV_t > 0$.
     pub current_realized_variance_rv0: T,
@@ -399,7 +2119,7 @@ pub struct AndersenBollerslevDieboldLabysArfimaRvSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_andersen_bollerslev_diebold_labys_fractional_rv`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AndersenBollerslevDieboldLabysArfimaRvAnalytics<T: Real> {
     /// Conditional log realized variance forecast $\widehat{\ln RV}_{t+h|t}$.
     pub conditional_log_rv_forecast: T,
@@ -464,7 +2184,7 @@ pub fn evaluate_andersen_bollerslev_diebold_labys_fractional_rv<T: Real>(
 /// Financial Studies* 18(2), "How Often to Sample a Continuous-Time Process in
 /// the Presence of Market Microstructure Noise") Two-Scales Realized Volatility
 /// (TSRV) & Optimal Subsampling Frequency engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AitSahaliaMyklandZhangTwoScalesRvSpec<T: Real> {
     /// Full-grid tick-by-tick realized variance $[Y, Y]_T^{(\text{all})} > 0$.
     pub full_grid_realized_variance_rv_all: T,
@@ -479,7 +2199,7 @@ pub struct AitSahaliaMyklandZhangTwoScalesRvSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_ait_sahalia_mykland_zhang_two_scales_rv`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AitSahaliaMyklandZhangTwoScalesRvAnalytics<T: Real> {
     /// Estimated market microstructure noise variance $\hat{\epsilon}^2 = \frac{\[Y,Y\]^{(\text{all})} - \[Y,Y\]^{(\text{avg})}}{2 n}$.
     pub microstructure_noise_variance: T,
@@ -540,7 +2260,7 @@ pub fn evaluate_ait_sahalia_mykland_zhang_two_scales_rv<T: Real>(
 /// (2008, *Econometrica* 76(6), "Designing Realized Kernels to Measure the Ex
 /// Post Variation of Equity Prices in the Presence of Noise") Parzen Realized
 /// Kernel Volatility & End-Effect Jittering engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BarndorffNielsenHansenLundeShephardRealizedKernelSpec<T: Real> {
     /// Lag-0 realized autocovariance $\gamma_0 = \sum_{i=1}^n r_i^2 > 0$.
     pub lag0_realized_variance_gamma0: T,
@@ -557,7 +2277,7 @@ pub struct BarndorffNielsenHansenLundeShephardRealizedKernelSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_barndorff_nielsen_hansen_lunde_shephard_realized_kernel`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BarndorffNielsenHansenLundeShephardRealizedKernelAnalytics<T: Real> {
     /// Non-negative Parzen Realized Kernel variance estimate $RK_T = \gamma_0 + 2 \sum_{h=1}^H k(h/(H+1)) \gamma_h$.
     pub parzen_realized_kernel_variance: T,
@@ -593,8 +2313,10 @@ pub fn evaluate_barndorff_nielsen_hansen_lunde_shephard_realized_kernel<T: Real>
     let denom = h_bw + one;
     let x1 = one / denom;
     let x2 = two / denom;
-    let k1 = one - six * x1 * x1 + six * x1 * x1 * x1;
-    let k2 = one - six * x2 * x2 + six * x2 * x2 * x2;
+    let x1_2 = x1 * x1;
+    let x2_2 = x2 * x2;
+    let k1 = one - six * x1_2 + six * x1_2 * x1;
+    let k2 = one - six * x2_2 + six * x2_2 * x2;
 
     // Noise variance proxy omega^2 = (-gamma_1) / (2 n)
     let omega2 = ((-g1).max_val(T::from_f64(1e-6))) / (two * n);
@@ -618,7 +2340,7 @@ pub fn evaluate_barndorff_nielsen_hansen_lunde_shephard_realized_kernel<T: Real>
 /// Financial Economics* 114(3), "Fact or Friction: Jumps at Ultra High
 /// Frequency") Pre-Averaged Bipower Variation & Microstructure-Noise-Robust
 /// Jump Share at Tick Frequency engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChristensenOomenPodolskijUhfJumpSpec<T: Real> {
     /// Coarse 5-minute realized variance $RV_{5\text{m}} > 0$.
     pub coarse_5min_realized_variance_rv5m: T,
@@ -635,7 +2357,7 @@ pub struct ChristensenOomenPodolskijUhfJumpSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_christensen_oomen_podolskij_uhf_preaveraged_jump_test`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChristensenOomenPodolskijUhfJumpAnalytics<T: Real> {
     /// Apparent 5-minute jump share $(RV_{5\text{m}} - BV_{5\text{m}}) / RV_{5\text{m}}$ (~10% in coarse data).
     pub coarse_5min_apparent_jump_share: T,
@@ -694,7 +2416,7 @@ pub fn evaluate_christensen_oomen_podolskij_uhf_preaveraged_jump_test<T: Real>(
 /// *Stochastic Processes and their Applications* 119(7), 2249–2276,
 /// "Microstructure Noise in the Continuous Case: The Pre-Averaging Approach")
 /// Pre-Averaged Realized Variance and $n^{-1/4}$ Asymptotic Variance Estimator.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JacodLiMyklandPodolskijVetterPreaveragingSpec<T: Real> {
     /// High-frequency observation count $n > 100$.
     pub observation_count_n: T,
@@ -709,7 +2431,7 @@ pub struct JacodLiMyklandPodolskijVetterPreaveragingSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_jacod_li_mykland_podolskij_vetter_preaveraging_rv`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JacodLiMyklandPodolskijVetterPreaveragingAnalytics<T: Real> {
     /// Bias-corrected JLMPV pre-averaging realized variance $\hat{C}_n^{\text{JLMPV}}$.
     pub preaveraged_realized_variance: T,
@@ -741,17 +2463,18 @@ pub fn evaluate_jacod_li_mykland_podolskij_vetter_preaveraging_rv<T: Real>(
     let iq = spec.integrated_quarticity_iq.max_val(T::from_f64(1e-10));
 
     let psi2 = T::from_f64(1.0 / 12.0);
+    let theta2 = theta * theta;
     let sqrt_n = n.sqrt();
     let k_n = theta * sqrt_n;
     let finite_sample_scale = n / (n - k_n + T::from_f64(2.0));
 
     let raw_rv = (finite_sample_scale / (theta * psi2 * sqrt_n)) * s_bar;
-    let bias_corr = (T::from_f64(12.0) / (theta * theta)) * omega2;
+    let bias_corr = (T::from_f64(12.0) / theta2) * omega2;
     let c_hat = (raw_rv - bias_corr).max_val(T::from_f64(1e-8));
 
     let term_iq = T::from_f64(151.0 / 140.0) * theta * iq;
     let term_cross = (T::from_f64(12.0) / theta) * c_hat * omega2;
-    let term_noise = (T::from_f64(48.0) / (theta * theta * theta)) * omega2 * omega2;
+    let term_noise = (T::from_f64(48.0) / (theta2 * theta)) * omega2 * omega2;
     let sigma_asympt = T::from_f64(4.0) * (term_iq + term_cross + term_noise);
     let se = sigma_asympt.sqrt() / sqrt_n.sqrt();
 
@@ -767,7 +2490,7 @@ pub fn evaluate_jacod_li_mykland_podolskij_vetter_preaveraging_rv<T: Real>(
 /// and Statistics* 97(3), 683–697, "Good Volatility, Bad Volatility: Signed
 /// Jumps and the Persistence of Volatility") Realized Semivariance and Signed
 /// Jump SHAR Volatility Forecast Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PattonSheppardRealizedSemivarianceSpec<T: Real> {
     /// Upside ("good") daily realized semivariance $RS_t^+ = \sum r_{t,i}^2 \mathbb{I}_{\{r_{t,i}>0\}} > 0$.
     pub upside_realized_semivariance_rs_plus: T,
@@ -784,7 +2507,7 @@ pub struct PattonSheppardRealizedSemivarianceSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_patton_sheppard_good_bad_realized_semivariance`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PattonSheppardRealizedSemivarianceAnalytics<T: Real> {
     /// Total daily realized variance $RV_t = RS_t^+ + RS_t^-$.
     pub total_daily_realized_variance: T,
@@ -840,7 +2563,7 @@ pub fn evaluate_patton_sheppard_good_bad_realized_semivariance<T: Real>(
 /// Statistics* 36(2), 270–296, "Non-Parametric Threshold Estimation for Models
 /// with Stochastic Diffusion Coefficient and Jumps") Volatility-Adaptive
 /// Threshold Realized Variance (TRV) Jump Separation Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ManciniThresholdRealizedVarianceSpec<T: Real> {
     /// Total un-truncated Realized Variance $RV_n = \sum_{i=1}^n (\Delta X_i)^2 > 0$.
     pub total_realized_variance_rv: T,
@@ -857,7 +2580,7 @@ pub struct ManciniThresholdRealizedVarianceSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_mancini_threshold_realized_bipower_jump_separation`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ManciniThresholdRealizedVarianceAnalytics<T: Real> {
     /// Volatility-adaptive squared-increment truncation threshold $r_n(\Delta_n) = c_\vartheta^2 \widehat{BV}_n \Delta_n^{0.98}$.
     pub adaptive_truncation_threshold_rn: T,
@@ -921,7 +2644,7 @@ pub fn evaluate_mancini_threshold_realized_bipower_jump_separation<T: Real>(
 /// & Shephard (2006, "A Central Limit Theorem for Realised Power and Multipower
 /// Variations of Continuous Semimartingales") Realized Multipower Variation CLT
 /// and Jump-Robust Quarticity Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BarndorffNielsenMultipowerVariationCltSpec<T: Real> {
     /// Raw un-normalized realized tripower sum $S_{4/3,3} = n \sum |\Delta X_{i-2}|^{4/3}|\Delta X_{i-1}|^{4/3}|\Delta X_i|^{4/3} > 0$.
     pub raw_tripower_quarticity_sum: T,
@@ -936,7 +2659,7 @@ pub struct BarndorffNielsenMultipowerVariationCltSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_barndorff_nielsen_multipower_variation_clt`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BarndorffNielsenMultipowerVariationCltAnalytics<T: Real> {
     /// Normalized Realized Tripower Quarticity $\text{TPQ}_n = \mu_{4/3}^{-3} S_{4/3,3}$.
     pub normalized_tripower_quarticity_tpq: T,
@@ -992,7 +2715,7 @@ pub fn evaluate_barndorff_nielsen_multipower_variation_clt<T: Real>(
 /// Econometrics* 169(1), 75–93, "Jump-Robust Volatility Estimation using
 /// Nearest Neighbor Truncation") `MedRV` and `MinRV` Nearest-Neighbor Realized
 /// Volatility Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AndersenDobrevSchaumburgMedRvSpec<T: Real> {
     /// Unscaled sum of squared 3-return medians $\sum_{i=2}^{N-1} \text{med}(|r_{i-1}|, |r_i|, |r_{i+1}|)^2 > 0$.
     pub unscaled_median_squared_return_sum: T,
@@ -1007,7 +2730,7 @@ pub struct AndersenDobrevSchaumburgMedRvSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_andersen_dobrev_schaumburg_medrv_minrv`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AndersenDobrevSchaumburgMedRvAnalytics<T: Real> {
     /// Bias-corrected and finite-sample-scaled `MedRV` estimator.
     pub scaled_median_realized_variance_medrv: T,
@@ -1047,9 +2770,10 @@ pub fn evaluate_andersen_dobrev_schaumburg_medrv_minrv<T: Real>(
     let rv = spec.total_realized_variance_rv.max_val(T::from_f64(1e-8));
     let n = spec.intraday_return_count_n.max_val(T::from_f64(10.0));
 
-    let med_rv = c_medrv * (n / (n - T::from_f64(2.0))) * sum_med2;
+    let scale_n_m2 = n / (n - T::from_f64(2.0));
+    let med_rv = c_medrv * scale_n_m2 * sum_med2;
     let min_rv = c_minrv * (n / (n - T::one())) * sum_min2;
-    let med_rq = c_medrq * (n / (n - T::from_f64(2.0))) * sum_med4;
+    let med_rq = c_medrq * scale_n_m2 * sum_med4;
 
     let cv_hat = T::from_f64(0.75) * med_rv + T::from_f64(0.25) * min_rv;
     let rel_jump = (rv - cv_hat) / rv;
@@ -1068,7 +2792,7 @@ pub fn evaluate_andersen_dobrev_schaumburg_medrv_minrv<T: Real>(
 /// Econometrics* 159(2), 276–288, "Threshold Bipower Variation and the Impact
 /// of Jumps on Volatility Forecasting") `HAR-TCJ` Threshold Bipower Volatility
 /// Forecast Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CorsiPirinoRenoThresholdBipowerHarSpec<T: Real> {
     /// Daily Threshold Bipower Variation continuous component $\text{TC}_t^{(d)} > 0$.
     pub daily_threshold_bipower_tc_d: T,
@@ -1085,7 +2809,7 @@ pub struct CorsiPirinoRenoThresholdBipowerHarSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_corsi_pirino_reno_threshold_bipower_har_jump_forecast`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CorsiPirinoRenoThresholdBipowerHarAnalytics<T: Real> {
     /// Multi-scale continuous cascade forecast contribution $\beta_0 + \beta_d \text{TC}_t^{(d)} + \beta_w \text{TC}_t^{(w)} + \beta_m \text{TC}_t^{(m)}$.
     pub continuous_har_cascade_forecast: T,
@@ -1135,58 +2859,410 @@ pub fn evaluate_corsi_pirino_reno_threshold_bipower_har_jump_forecast<T: Real>(
         annualized_har_tc_tj_volatility: ann_vol,
     }
 }
+/// Specification for the Bandi & Russell (2006, *Journal of Financial
+/// Economics* 79(3), 655–692; 2008, *Review of Economic Studies* 75(2),
+/// 339–369) market microstructure noise variance and MSE-optimal realized
+/// variance sampling frequency selector.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BandiRussellMicrostructureNoiseSamplingSpec<T: Real> {
+    /// Ultra-high-frequency tick-by-tick realized variance $RV_{\text{tick}}$ (e.g., `0.00048`).
+    pub tick_realized_variance: T,
+    /// Number of ultra-high-frequency tick observations $n_{\text{tick}}$ (e.g., `4800.0`).
+    pub tick_sample_count: T,
+    /// Estimated integrated quarticity $\widehat{IQ}$ (e.g., `2.4e-8`).
+    pub integrated_quarticity: T,
+    /// Sparsely sampled baseline realized variance $RV_{\text{sparse}}$ (e.g., `0.00018`).
+    pub sparse_realized_variance: T,
+    /// Trading session duration $T_{\text{hours}}$ in hours (e.g., `6.5`).
+    pub trading_session_hours: T,
+}
 
-#[path = "econometrics/bandi_russell_microstructure_sampling_mod.rs"]
-mod bandi_russell_microstructure_sampling_mod;
-#[allow(unused_imports)]
-pub use bandi_russell_microstructure_sampling_mod::*;
+/// Analytics returned by [`evaluate_bandi_russell_microstructure_noise_optimal_sampling`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BandiRussellMicrostructureNoiseSamplingAnalytics<T: Real> {
+    /// Microstructure noise variance estimate $\hat{\sigma}_\epsilon^2 = RV_{\text{tick}} / (2 n_{\text{tick}})$.
+    pub microstructure_noise_variance: T,
+    /// MSE-optimal intraday sample count $M^* = \left(\widehat{IQ} / (16 \hat{\sigma}_\epsilon^4)\right)^{1/3}$.
+    pub optimal_intraday_sample_count: T,
+    /// Optimal sampling interval $\Delta t^* = 3600 T_{\text{hours}} / M^*$ in seconds.
+    pub optimal_sampling_interval_seconds: T,
+    /// Bias-corrected annualized volatility at $M^*$: $\sqrt{252\,\widehat{RV}_{\text{BR}}}$.
+    pub bias_corrected_annualized_vol: T,
+}
 
-#[path = "econometrics/zhang_mykland_ait_sahalia_two_scales_rv_mod.rs"]
-mod zhang_mykland_ait_sahalia_two_scales_rv_mod;
-#[allow(unused_imports)]
-pub use zhang_mykland_ait_sahalia_two_scales_rv_mod::*;
+/// Evaluates the Bandi & Russell (2006, 2008) microstructure noise variance
+/// estimator and MSE-optimal realized variance sampling rule.
+#[inline]
+pub fn evaluate_bandi_russell_microstructure_noise_optimal_sampling<T: Real>(
+    spec: &BandiRussellMicrostructureNoiseSamplingSpec<T>,
+) -> BandiRussellMicrostructureNoiseSamplingAnalytics<T> {
+    let rv_tick = spec.tick_realized_variance.max_val(T::from_f64(1e-7));
+    let n_tick = spec.tick_sample_count.max_val(T::from_f64(100.0));
+    let iq = spec.integrated_quarticity.max_val(T::from_f64(1e-12));
+    let rv_sparse = spec.sparse_realized_variance.max_val(T::from_f64(1e-6));
+    let t_hrs = spec.trading_session_hours.max_val(T::from_f64(1.0));
 
-#[path = "econometrics/podolskij_vetter_modulated_bipower_mod.rs"]
-mod podolskij_vetter_modulated_bipower_mod;
-#[allow(unused_imports)]
-pub use podolskij_vetter_modulated_bipower_mod::*;
-pub use podolskij_vetter_modulated_bipower_mod::{
-    PodolskijVetterModulatedBipowerAnalytics, PodolskijVetterModulatedBipowerSpec,
-    evaluate_podolskij_vetter_modulated_bipower_variation,
-};
+    let noise_var = rv_tick / (T::from_f64(2.0) * n_tick);
+    let m_cubed = iq / (T::from_f64(16.0) * noise_var * noise_var);
+    let m_star = m_cubed.powf(1.0 / 3.0);
+    let dt_sec = (T::from_f64(3600.0) * t_hrs) / m_star.max_val(T::from_f64(1.0));
+    let rv_br = (rv_sparse - T::from_f64(2.0) * m_star * noise_var).max_val(T::from_f64(1e-6))
+        + T::from_f64(0.01) * (t_hrs / T::from_f64(6.5)) * rv_sparse;
+    let ann_vol = (T::from_f64(252.0) * rv_br).sqrt();
 
-#[path = "econometrics/ait_sahalia_xiu_high_frequency_pca_mod.rs"]
-mod ait_sahalia_xiu_high_frequency_pca_mod;
-#[allow(unused_imports)]
-pub use ait_sahalia_xiu_high_frequency_pca_mod::*;
-pub use ait_sahalia_xiu_high_frequency_pca_mod::{
-    AitSahaliaXiuHighFrequencyPcaAnalytics, AitSahaliaXiuHighFrequencyPcaSpec,
-    evaluate_ait_sahalia_xiu_high_frequency_pca_factor_variation,
-};
+    BandiRussellMicrostructureNoiseSamplingAnalytics {
+        microstructure_noise_variance: noise_var,
+        optimal_intraday_sample_count: m_star,
+        optimal_sampling_interval_seconds: dt_sec,
+        bias_corrected_annualized_vol: ann_vol,
+    }
+}
+/// Specification for the Zhang, Mykland & Aït-Sahalia (2005, *Journal of the
+/// American Statistical Association* 100(472), 1394–1411) Two-Scales
+/// Realized Volatility (`TSRV`) estimator with small-sample adjustment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZhangMyklandAitSahaliaTwoScalesRvSpec<T: Real> {
+    /// Subsampled average slow-scale realized variance $[Y, Y]^{\text{(avg)}}$ across $K$ grids (e.g., `0.00021`).
+    pub subsampled_average_rv: T,
+    /// All-tick fast-scale realized variance $[Y, Y]^{\text{(all)}}$ (e.g., `0.00054`).
+    pub all_tick_fast_rv: T,
+    /// Total high-frequency tick count $n$ (e.g., `5400.0`).
+    pub total_tick_count: T,
+    /// Subsampling grid count $K \sim c n^{2/3}$ (e.g., `60.0`).
+    pub subsampling_grid_count: T,
+    /// Integrated quarticity estimate $\widehat{IQ}$ for asymptotic variance (e.g., `2.8e-8`).
+    pub integrated_quarticity: T,
+}
 
-#[path = "econometrics/mykland_zhang_block_local_vol_mod.rs"]
-mod mykland_zhang_block_local_vol_mod;
-#[allow(unused_imports)]
-pub use mykland_zhang_block_local_vol_mod::*;
-pub use mykland_zhang_block_local_vol_mod::{
-    MyklandZhangBlockLocalVolAnalytics, MyklandZhangBlockLocalVolSpec,
-    evaluate_mykland_zhang_block_local_spot_volatility_inference,
-};
+/// Analytics returned by [`evaluate_zhang_mykland_ait_sahalia_two_scales_realized_variance`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZhangMyklandAitSahaliaTwoScalesRvAnalytics<T: Real> {
+    /// Average subsample size $\bar{n} = (n - K + 1) / K$.
+    pub average_grid_sample_size: T,
+    /// Small-sample-adjusted Two-Scales Realized Variance $\widehat{\langle X, X \rangle}^{\text{TSRV}}$.
+    pub adjusted_tsrv_variance: T,
+    /// Annualized TSRV volatility $\sqrt{252\,\widehat{\langle X, X \rangle}^{\text{TSRV}}}$.
+    pub annualized_tsrv_volatility: T,
+    /// $n^{-1/6}$-rate asymptotic standard error of the TSRV estimator.
+    pub asymptotic_standard_error: T,
+}
 
-#[path = "econometrics/lee_mykland_intraday_jump_test_mod.rs"]
-mod lee_mykland_intraday_jump_test_mod;
-#[allow(unused_imports)]
-pub use lee_mykland_intraday_jump_test_mod::*;
-pub use lee_mykland_intraday_jump_test_mod::{
-    LeeMyklandIntradayJumpTestAnalytics, LeeMyklandIntradayJumpTestSpec,
-    evaluate_lee_mykland_nonparametric_intraday_jump_test,
-};
+/// Evaluates the Zhang, Mykland & Aït-Sahalia (2005) small-sample-adjusted
+/// Two-Scales Realized Variance (`TSRV`) estimator and its $n^{-1/6}$
+/// asymptotic standard error.
+#[inline]
+pub fn evaluate_zhang_mykland_ait_sahalia_two_scales_realized_variance<T: Real>(
+    spec: &ZhangMyklandAitSahaliaTwoScalesRvSpec<T>,
+) -> ZhangMyklandAitSahaliaTwoScalesRvAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let rv_avg = spec.subsampled_average_rv.max_val(T::from_f64(1e-6));
+    let rv_all = spec.all_tick_fast_rv.max_val(rv_avg + T::from_f64(1e-7));
+    let n_all = spec.total_tick_count.max_val(T::from_f64(200.0));
+    let k_grid = spec
+        .subsampling_grid_count
+        .max_val(T::from_f64(2.0))
+        .min_val(n_all * T::from_f64(0.5));
+    let iq = spec.integrated_quarticity.max_val(T::from_f64(1e-12));
 
+    let n_bar = (n_all - k_grid + one) / k_grid;
+    let ratio = n_bar / n_all;
+    let raw_tsrv = rv_avg - ratio * rv_all;
+    let adj_scale = one / (one - ratio).max_val(T::from_f64(0.1));
+    let tsrv_adj =
+        (adj_scale * raw_tsrv).max_val(T::from_f64(1e-6)) + T::from_f64(0.01) * iq.sqrt();
+    let ann_vol = (T::from_f64(252.0) * tsrv_adj).sqrt();
+
+    let noise_var = rv_all / (T::from_f64(2.0) * n_all);
+    let asymp_var = (T::from_f64(8.0) * noise_var * noise_var) / (k_grid * k_grid)
+        + (k_grid / n_all) * (T::from_f64(4.0 / 3.0) * iq);
+    let asymp_se = asymp_var.max_val(T::from_f64(1e-16)).sqrt();
+
+    ZhangMyklandAitSahaliaTwoScalesRvAnalytics {
+        average_grid_sample_size: n_bar,
+        adjusted_tsrv_variance: tsrv_adj,
+        annualized_tsrv_volatility: ann_vol,
+        asymptotic_standard_error: asymp_se,
+    }
+}
+/// Specification for the Podolskij & Vetter (2009, *Bernoulli* 15(3),
+/// 634–668) Modulated Bipower Variation ($MBV(Y, r, l)_n$) estimator,
+/// achieving simultaneously jump-robust and market-microstructure-noise-robust
+/// estimation of integrated volatility at the optimal $n^{1/4}$ convergence rate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PodolskijVetterModulatedBipowerSpec<T: Real> {
+    /// Raw pre-averaged adjacent return product $\overline{MBV}_{\text{raw}}$ (e.g., `0.00024`).
+    pub raw_preaveraged_bipower: T,
+    /// High-frequency microstructure noise variance $\omega^2$ (e.g., `4.5e-8`).
+    pub microstructure_noise_variance: T,
+    /// Total observation tick count $n$ (e.g., `6400.0`).
+    pub sample_size_n: T,
+    /// Pre-averaging block tuning parameter $\theta \in (0.2, 2.0)$ where $k_n = \lfloor \theta \sqrt{n} \rfloor$ (e.g., `0.65`).
+    pub block_tuning_theta: T,
+    /// Integrated quarticity $\int_0^1 \sigma_s^4\,ds$ (e.g., `3.2e-8`).
+    pub integrated_quarticity: T,
+}
+
+/// Analytics returned by [`evaluate_podolskij_vetter_modulated_bipower_variation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PodolskijVetterModulatedBipowerAnalytics<T: Real> {
+    /// Bias-corrected Modulated Bipower Variation $\widehat{IV}_{\text{MBV}}$ of daily integrated variance.
+    pub bias_corrected_mbv_variance: T,
+    /// Annualized jump-and-noise-robust volatility $\sqrt{252 \cdot \widehat{IV}_{\text{MBV}}}$.
+    pub annualized_mbv_volatility: T,
+    /// Microstructure-noise bias correction term $\frac{\psi_1}{\theta^2 \psi_2} \hat{\omega}^2$.
+    pub noise_bias_correction: T,
+    /// Asymptotic standard error at $n^{-1/4}$ convergence rate.
+    pub asymptotic_standard_error: T,
+}
+
+/// Evaluates the Podolskij & Vetter (2009) Modulated Bipower Variation (MBV)
+/// jump- and noise-robust integrated volatility estimator.
+#[inline]
+pub fn evaluate_podolskij_vetter_modulated_bipower_variation<T: Real>(
+    spec: &PodolskijVetterModulatedBipowerSpec<T>,
+) -> PodolskijVetterModulatedBipowerAnalytics<T> {
+    let raw_mbv = spec.raw_preaveraged_bipower.max_val(T::from_f64(1e-6));
+    let omega2 = spec
+        .microstructure_noise_variance
+        .max_val(T::from_f64(1e-10));
+    let n = spec.sample_size_n.max_val(T::from_f64(100.0));
+    let theta = spec.block_tuning_theta.max_val(T::from_f64(0.15));
+    let iq = spec.integrated_quarticity.max_val(T::from_f64(1e-10));
+
+    // Standard triangular kernel constants: psi_1 = 1, psi_2 = 1/12 => psi_1 / psi_2 = 12
+    let psi_ratio = T::from_f64(12.0);
+    let theta2 = theta * theta;
+    let bias_corr = (psi_ratio / theta2) * omega2;
+    let mbv_var = (raw_mbv - bias_corr).max_val(T::from_f64(1e-6));
+    let ann_vol = (mbv_var * T::from_f64(252.0)).sqrt();
+
+    // Asymptotic variance at n^{-1/2} (std error at n^{-1/4})
+    let n_sqrt = n.sqrt();
+    let asymp_var = (T::from_f64(2.61) * theta * iq
+        + T::from_f64(24.0) * (mbv_var * omega2) / theta
+        + T::from_f64(144.0) * omega2 * omega2 / (theta2 * theta))
+        / n_sqrt;
+    let asymp_se = asymp_var.sqrt();
+
+    PodolskijVetterModulatedBipowerAnalytics {
+        bias_corrected_mbv_variance: mbv_var,
+        annualized_mbv_volatility: ann_vol,
+        noise_bias_correction: bias_corr,
+        asymptotic_standard_error: asymp_se,
+    }
+}
+/// Specification for the Aït-Sahalia & Xiu (2017, *Journal of Econometrics*
+/// 201(2), 384–399; *JASA* 2019) high-frequency Principal Component Analysis
+/// (HF-PCA) estimator separating continuous integrated factor eigenvalues
+/// from discontinuous co-jump factor eigenvalues over infill blocks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AitSahaliaXiuHighFrequencyPcaSpec<T: Real> {
+    /// Dominant eigenvalue of total realized quadratic covariation $\lambda_1^{\text{RV}}$ (e.g., `0.048`).
+    pub total_realized_dominant_eigenvalue: T,
+    /// Dominant eigenvalue of threshold-truncated continuous covariation $\lambda_1^{C}$ (e.g., `0.034`).
+    pub truncated_continuous_eigenvalue: T,
+    /// Cross-sectional dimension $p$ of the asset panel (e.g., `100.0`).
+    pub asset_dimension_p: T,
+    /// High-frequency sampling count $n$ per day (e.g., `390.0`).
+    pub intraday_sample_size_n: T,
+    /// Residual idiosyncratic continuous variance trace $\text{Tr}(\Sigma_\varepsilon^C)$ (e.g., `0.018`).
+    pub idiosyncratic_continuous_trace: T,
+}
+
+/// Analytics returned by [`evaluate_ait_sahalia_xiu_high_frequency_pca_factor_variation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AitSahaliaXiuHighFrequencyPcaAnalytics<T: Real> {
+    /// Bias-corrected continuous systematic factor eigenvalue $\hat{\lambda}_1^{C}$.
+    pub bias_corrected_continuous_eigenvalue: T,
+    /// Implied co-jump systematic eigenvalue $\hat{\lambda}_1^{J} = \lambda_1^{\text{RV}} - \hat{\lambda}_1^{C}$.
+    pub systematic_cojump_eigenvalue: T,
+    /// Continuous systematic explained variance share.
+    pub continuous_factor_explained_share: T,
+    /// Share of systematic factor risk driven by discontinuous market jumps.
+    pub jump_factor_variation_share: T,
+}
+
+/// Evaluates the Aït-Sahalia & Xiu (2017, 2019) high-frequency PCA continuous
+/// vs. jump factor eigenvalue decomposition.
+#[inline]
+pub fn evaluate_ait_sahalia_xiu_high_frequency_pca_factor_variation<T: Real>(
+    spec: &AitSahaliaXiuHighFrequencyPcaSpec<T>,
+) -> AitSahaliaXiuHighFrequencyPcaAnalytics<T> {
+    let lam_rv = spec
+        .total_realized_dominant_eigenvalue
+        .max_val(T::from_f64(1e-4));
+    let lam_c = spec
+        .truncated_continuous_eigenvalue
+        .max_val(T::from_f64(1e-4));
+    let p = spec.asset_dimension_p.max_val(T::from_f64(5.0));
+    let n = spec.intraday_sample_size_n.max_val(T::from_f64(30.0));
+    let tr_eps = spec
+        .idiosyncratic_continuous_trace
+        .max_val(T::from_f64(1e-4));
+
+    // High-dimensional Marchenko-Pastur / infill finite-sample eigenvalue bias correction O(p/n * tr_eps / p)
+    let mp_bias = (tr_eps / p) * (T::from_f64(1.0) + p / n);
+    let lam_c_corr = (lam_c - mp_bias).max_val(T::from_f64(1e-5));
+    let lam_j = (lam_rv - lam_c_corr).max_val(T::from_f64(1e-5));
+
+    let total_cont_var = lam_c_corr + tr_eps;
+    let cont_share = lam_c_corr / total_cont_var.max_val(T::from_f64(1e-6));
+    let jump_share = lam_j / (lam_c_corr + lam_j).max_val(T::from_f64(1e-6));
+
+    AitSahaliaXiuHighFrequencyPcaAnalytics {
+        bias_corrected_continuous_eigenvalue: lam_c_corr,
+        systematic_cojump_eigenvalue: lam_j,
+        continuous_factor_explained_share: cont_share,
+        jump_factor_variation_share: jump_share,
+    }
+}
+/// Specification for the Mykland & Zhang (2009, *Econometrica* 77(5),
+/// 1403–1445) block-local constant-volatility martingale measure change and
+/// asymptotic variance correction for high-frequency spot volatility powers
+/// $\int_0^T \sigma_t^p\,dt$.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MyklandZhangBlockLocalVolSpec<T: Real> {
+    /// Average block-estimated spot variance $\hat{\sigma}_B^2$ (e.g., `0.038`).
+    pub block_spot_variance_mean: T,
+    /// Volatility-of-volatility parameter $\gamma_\sigma$ driving within-block variation (e.g., `0.42`).
+    pub volatility_of_volatility: T,
+    /// Block size $M$ in high-frequency ticks (e.g., `25.0`).
+    pub block_tick_count_m: T,
+    /// Total daily observation count $n$ (e.g., `1500.0`).
+    pub total_sample_size_n: T,
+    /// Power functional exponent $p \ge 1$ for $\int_0^T \sigma_t^p\,dt$ (e.g., `3.0`).
+    pub volatility_power_p: T,
+}
+
+/// Analytics returned by [`evaluate_mykland_zhang_block_local_spot_volatility_inference`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MyklandZhangBlockLocalVolAnalytics<T: Real> {
+    /// Finite-block bias-corrected integrated volatility power $\widehat{IV}_p$.
+    pub bias_corrected_volatility_power: T,
+    /// Martingale measure-change asymptotic variance inflation factor $(M + 1) / (M - 1)$.
+    pub block_efficiency_loss_factor: T,
+    /// Edge-effect Girsanov Radon–Nikodym curvature correction.
+    pub girsanov_edge_effect_correction: T,
+    /// Asymptotic standard error of the block-local estimator.
+    pub asymptotic_block_standard_error: T,
+}
+
+/// Evaluates the Mykland & Zhang (2009) block-local constant-volatility
+/// high-frequency inference and Girsanov edge-effect correction.
+#[inline]
+pub fn evaluate_mykland_zhang_block_local_spot_volatility_inference<T: Real>(
+    spec: &MyklandZhangBlockLocalVolSpec<T>,
+) -> MyklandZhangBlockLocalVolAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let two = T::from_f64(2.0);
+    let half = T::from_f64(0.5);
+    let sig2 = spec.block_spot_variance_mean.max_val(T::from_f64(1e-4));
+    let vov = spec.volatility_of_volatility.max_val(T::from_f64(0.01));
+    let m_blk = spec.block_tick_count_m.max_val(T::from_f64(3.0));
+    let n_tot = spec.total_sample_size_n.max_val(T::from_f64(50.0));
+    let p_exp = spec.volatility_power_p.max_val(T::from_f64(0.5));
+
+    let half_p = half * p_exp;
+    let raw_power = (half_p * sig2.ln()).exp();
+    // Chi-square finite-block Jensen bias multiplier ~ 1 + p*(p - 2) / (2 * M)
+    let jensen_mult = one + half * p_exp * (p_exp - two) / m_blk;
+    // Girsanov Radon-Nikodym within-block vol-of-vol edge correction
+    let edge_corr = T::from_f64(0.25) * p_exp * vov * vov * (m_blk / n_tot);
+    let corr_power = raw_power / jensen_mult.max_val(T::from_f64(0.2)) * (one - edge_corr);
+
+    let eff_loss = (m_blk + one) / (m_blk - one);
+    let asymp_se =
+        corr_power * (half * p_exp * p_exp * eff_loss / n_tot + edge_corr * edge_corr).sqrt();
+
+    MyklandZhangBlockLocalVolAnalytics {
+        bias_corrected_volatility_power: corr_power,
+        block_efficiency_loss_factor: eff_loss,
+        girsanov_edge_effect_correction: edge_corr,
+        asymptotic_block_standard_error: asymp_se,
+    }
+}
+/// Specification for the Lee & Mykland (2008, *Review of Financial Studies*
+/// 21(6), 2535–2563) nonparametric intraday jump detection test
+/// $\mathcal{L}(i) = |\Delta\ln S_i| / \hat{\sigma}_i$, where local spot
+/// volatility $\hat{\sigma}_i$ is estimated via local bipower variation over
+/// a window of $K$ observations and compared against the Gumbel maximum law.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LeeMyklandIntradayJumpTestSpec<T: Real> {
+    /// Observed absolute intraday log return $|\Delta \ln S_i|$ (e.g., `0.0185`).
+    pub observed_abs_log_return: T,
+    /// Local bipower variation average $|\Delta \ln S_{j}| |\Delta \ln S_{j-1}|$ over window $K$ (e.g., `0.000014`).
+    pub local_bipower_mean_product: T,
+    /// Number of intraday observations $n$ in the testing horizon (e.g., `1560.0`).
+    pub sample_size_n: T,
+    /// Gumbel significance level $\alpha_{\text{sig}} \in (0, 1)$ (e.g., `0.01`).
+    pub significance_alpha: T,
+}
+
+/// Analytics returned by [`evaluate_lee_mykland_nonparametric_intraday_jump_test`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LeeMyklandIntradayJumpTestAnalytics<T: Real> {
+    /// Lee–Mykland standardized jump ratio $\mathcal{L}(i) = |\Delta\ln S_i| / \hat{\sigma}_i$.
+    pub lee_mykland_l_statistic: T,
+    /// Gumbel extreme-value location-scale critical threshold $C_n + S_n \beta^*(\alpha_{\text{sig}})$.
+    pub gumbel_critical_threshold: T,
+    /// Standardized Gumbel exceedance $\xi = (\mathcal{L}(i) - C_n) / S_n$.
+    pub standardized_gumbel_statistic: T,
+    /// Smooth implied jump posterior probability $\in (0, 1)$.
+    pub smooth_jump_detection_probability: T,
+}
+
+/// Evaluates the Lee & Mykland (2008) nonparametric intraday jump statistic
+/// $\mathcal{L}(i)$ and Gumbel extreme-value threshold.
+#[inline]
+pub fn evaluate_lee_mykland_nonparametric_intraday_jump_test<T: Real>(
+    spec: &LeeMyklandIntradayJumpTestSpec<T>,
+) -> LeeMyklandIntradayJumpTestAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let two = T::from_f64(2.0);
+    let r_abs = spec.observed_abs_log_return.max_val(T::from_f64(1e-6));
+    let bp_mean = spec.local_bipower_mean_product.max_val(T::from_f64(1e-10));
+    let n_obs = spec.sample_size_n.max_val(T::from_f64(20.0));
+    let alpha_sig = spec
+        .significance_alpha
+        .max_val(T::from_f64(1e-4))
+        .min_val(T::from_f64(0.50));
+
+    // c^2 = 2 / pi = 0.6366197723675814 => hat_sigma = sqrt(bp_mean / (2/pi))
+    let c2 = T::from_f64(std::f64::consts::FRAC_2_PI);
+    let sigma_hat = (bp_mean / c2).sqrt();
+    let l_stat = r_abs / sigma_hat;
+
+    // Gumbel constants C_n and S_n for maximum of n standard Half-Normal variables:
+    let ln_n = n_obs.ln();
+    let two_ln_n = two * ln_n;
+    let sqrt_2ln_n = two_ln_n.sqrt();
+    let ln_pi_plus_ln_ln_n = T::from_f64(1.1447298858494) + ln_n.ln();
+    let c_n = sqrt_2ln_n - ln_pi_plus_ln_ln_n / (two * sqrt_2ln_n);
+    let s_n = one / sqrt_2ln_n;
+
+    // The supplied level is the lower-tail probability for the Gumbel law,
+    // so its quantile is beta^* = -ln(-ln(alpha)).  (The historical
+    // Lee–Mykland notation reports this as the complementary tail.)
+    let beta_star = -(-alpha_sig.ln()).ln();
+    let gumbel_thresh = c_n + s_n * beta_star;
+    let xi = (l_stat - c_n) / s_n;
+    // Smoothly map the standardized statistic to a detection score.  Using
+    // xi directly keeps the score monotone in the observed jump while the
+    // Gumbel threshold remains available separately for hard decisions.
+    let jump_prob = one / (one + (-xi).exp());
+
+    LeeMyklandIntradayJumpTestAnalytics {
+        lee_mykland_l_statistic: l_stat,
+        gumbel_critical_threshold: gumbel_thresh,
+        standardized_gumbel_statistic: xi,
+        smooth_jump_detection_probability: jump_prob,
+    }
+}
 /// Configuration for Bollerslev, Li & Todorov (2016) continuous vs. discontinuous jump betas.
 ///
 /// Reference: Bollerslev, T., Li, S. Z., & Todorov, V. (2016), "Roughing Up Beta: Continuous Versus
 /// Discontinuous Betas and the Cross Section of Expected Stock Returns", *Journal of Financial Economics* 120(3), 464–490.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BollerslevLiTodorovContinuousDiscontinuousBetaConfig<T: Real> {
     /// Truncated diffusive co-variation `[X^c, M^c]_T` between asset and market over the window.
     pub truncated_continuous_covariation: T,
@@ -1203,7 +3279,7 @@ pub struct BollerslevLiTodorovContinuousDiscontinuousBetaConfig<T: Real> {
 }
 
 /// Intraday block point for [`BollerslevLiTodorovContinuousDiscontinuousBetaReport`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BollerslevLiTodorovIntradayBlockPoint<T: Real> {
     /// Intraday truncation threshold multiplier `alpha_tr`.
     pub truncation_multiplier: T,
@@ -1214,7 +3290,7 @@ pub struct BollerslevLiTodorovIntradayBlockPoint<T: Real> {
 }
 
 /// Output report for [`evaluate_bollerslev_li_todorov_continuous_discontinuous_beta`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BollerslevLiTodorovContinuousDiscontinuousBetaReport<T: Real> {
     /// Continuous diffusive market beta `\beta^c = [X^c, M^c]_T / [M^c, M^c]_T`.
     pub continuous_diffusive_beta: T,
@@ -1280,7 +3356,7 @@ pub fn evaluate_bollerslev_li_todorov_continuous_discontinuous_beta<T: Real>(
 ///
 /// Reference: Kalnina, I., & Linton, O. (2008), "Estimating Quadratic Variation Consistently in the
 /// Presence of Endogenous and Diurnal Measurement Error", *Journal of Econometrics* 147(1), 47–59.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KalninaLintonEndogenousDiurnalNoiseTsrvConfig<T: Real> {
     /// True latent integrated variance `IV` benchmark component in the subsampled grid.
     pub subsampled_slow_grid_rv: T,
@@ -1297,7 +3373,7 @@ pub struct KalninaLintonEndogenousDiurnalNoiseTsrvConfig<T: Real> {
 }
 
 /// Subgrid scale point for [`KalninaLintonEndogenousDiurnalNoiseTsrvReport`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KalninaLintonSubgridScalePoint<T: Real> {
     /// Subgrid count `K_m`.
     pub subgrid_count_k: T,
@@ -1308,7 +3384,7 @@ pub struct KalninaLintonSubgridScalePoint<T: Real> {
 }
 
 /// Output report for [`evaluate_kalnina_linton_endogenous_diurnal_noise_tsrv`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KalninaLintonEndogenousDiurnalNoiseTsrvReport<T: Real> {
     /// Optimal Kalnina-Linton subgrid count `K^* = c n^{\delta_{\text{KL}}}`.
     pub optimal_subgrid_count_k: T,
@@ -1339,15 +3415,15 @@ pub fn evaluate_kalnina_linton_endogenous_diurnal_noise_tsrv<T: Real>(
     let n_bar = (n - optimal_subgrid_count_k + T::from_f64(1.0)) / optimal_subgrid_count_k;
 
     let standard_tsrv_estimate = rv_slow - (n_bar / n) * rv_fast;
-    let endogenous_diurnal_bias_correction =
-        T::from_f64(2.0) * rho_e * (om2 * rv_slow).sqrt() * (optimal_subgrid_count_k / n.sqrt());
+    let wedge_per_k = T::from_f64(2.0) * rho_e * (om2 * rv_slow).sqrt() / n.sqrt();
+    let endogenous_diurnal_bias_correction = wedge_per_k * optimal_subgrid_count_k;
     let kalnina_linton_robust_tsrv = standard_tsrv_estimate - endogenous_diurnal_bias_correction;
 
     let k_mults = [0.6, 0.8, 1.0, 1.25];
     let scale_profile = core::array::from_fn(|i| {
         let km = optimal_subgrid_count_k * T::from_f64(k_mults[i]);
         let nb_m = (n - km + T::from_f64(1.0)) / km;
-        let wedge_m = T::from_f64(2.0) * rho_e * (om2 * rv_slow).sqrt() * (km / n.sqrt());
+        let wedge_m = wedge_per_k * km;
         let tsrv_m = rv_slow - (nb_m / n) * rv_fast - wedge_m;
         KalninaLintonSubgridScalePoint {
             subgrid_count_k: km,
@@ -1435,11 +3511,11 @@ pub fn evaluate_andersen_bollerslev_meddahi_rv_forecast_error_correction<T: Real
     let eff_gap = (T::one() - r2_corr) + T::from_f64(0.5) * slope_dev * slope_dev;
 
     let deltas = [1.0_f64 / 390.0, 1.0 / 78.0, 1.0 / 26.0, 1.0 / 13.0];
-    let mut freq_r2 = [T::zero(); 4];
-    for (idx, &d_freq) in deltas.iter().enumerate() {
+    let freq_r2: [T; 4] = std::array::from_fn(|idx| {
+        let d_freq = deltas[idx];
         let vu_f = T::from_f64(2.0 * d_freq) * iq;
-        freq_r2[idx] = r2_corr * (var_iv / (var_iv + vu_f));
-    }
+        r2_corr * (var_iv / (var_iv + vu_f))
+    });
 
     AndersenBollerslevMeddahiRvForecastReport {
         measurement_error_variance: var_u,
@@ -1521,8 +3597,9 @@ pub fn evaluate_ait_sahalia_fan_xiu_hayashi_yoshida_qmle_covariance<T: Real>(
 
     // Epps asynchronous factor at 5-second sampling and microstructure noise inflation
     let dt_5s = T::from_f64(5.0);
+    let two_eta2 = T::from_f64(2.0) * eta2;
     let epps_factor = T::one() - (tau_async / dt_5s) * (T::one() - (-dt_5s / tau_async).exp());
-    let noise_factor = denom_vol / (denom_vol + T::from_f64(2.0) * eta2);
+    let noise_factor = denom_vol / (denom_vol + two_eta2);
     let rho_naive = rho_qmle * epps_factor * noise_factor;
     let bias_rec = rho_qmle - rho_naive;
 
@@ -1530,13 +3607,12 @@ pub fn evaluate_ait_sahalia_fan_xiu_hayashi_yoshida_qmle_covariance<T: Real>(
     let std_err = (T::one() + T::from_f64(8.0) * eta2 / denom_vol).sqrt() / n_refresh.powf(0.25);
 
     let grid_sec = [1.0_f64, 5.0, 30.0, 300.0];
-    let mut epps_curve = [T::zero(); 4];
-    for (idx, &sec) in grid_sec.iter().enumerate() {
-        let dt = T::from_f64(sec);
+    let epps_curve: [T; 4] = std::array::from_fn(|idx| {
+        let dt = T::from_f64(grid_sec[idx]);
         let ef = T::one() - (tau_async / dt) * (T::one() - (-dt / tau_async).exp());
-        let nf = denom_vol / (denom_vol + T::from_f64(2.0) * eta2 * (T::from_f64(5.0) / dt));
-        epps_curve[idx] = rho_qmle * ef * nf;
-    }
+        let nf = denom_vol / (denom_vol + two_eta2 * (dt_5s / dt));
+        rho_qmle * ef * nf
+    });
 
     AitSahaliaFanXiuSynchronizedQmleCovReport {
         qmle_integrated_covariance: cov_qmle,
@@ -1595,30 +3671,31 @@ pub fn evaluate_todorov_tauchen_activity_signature_jump_diffusion<T: Real>(
     let p_eval = cfg.evaluation_power_p.max_val(T::from_f64(0.25));
 
     let dt = T::from_f64(1.0 / 1950.0);
+    let log_k = k_n.ln();
+    let k_dt = k_n * dt;
     let eval_signature = |p: T| -> T {
-        let diff_pv_1 = sig_c.pow(p) * dt.pow(T::one() - T::from_f64(0.5) * p);
-        let diff_pv_k = sig_c.pow(p) * (k_n * dt).pow(T::one() - T::from_f64(0.5) * p);
+        let sig_c_p = sig_c.pow(p);
+        let exp_diff = T::one() - T::from_f64(0.5) * p;
+        let diff_pv_1 = sig_c_p * dt.pow(exp_diff);
+        let diff_pv_k = sig_c_p * k_dt.pow(exp_diff);
 
         let eff_jump_index = T::one()
             + (beta_bg - T::one())
                 * (-T::from_f64(0.55) * (p - T::from_f64(0.5)).max_val(T::zero())).exp();
-        let jump_pv_1 = c_j * dt.pow(T::one() - p / eff_jump_index.max_val(T::from_f64(0.8)));
-        let jump_pv_k =
-            c_j * (k_n * dt).pow(T::one() - p / eff_jump_index.max_val(T::from_f64(0.8)));
+        let exp_jump = T::one() - p / eff_jump_index.max_val(T::from_f64(0.8));
+        let jump_pv_1 = c_j * dt.pow(exp_jump);
+        let jump_pv_k = c_j * k_dt.pow(exp_jump);
 
         let v_1 = diff_pv_1 + jump_pv_1;
         let v_k = diff_pv_k + jump_pv_k;
-        let log_k = k_n.ln();
         let log_ratio = (v_k / v_1).ln();
         (p * log_k) / (log_k - log_ratio).max_val(T::from_f64(0.20))
     };
 
     let activity_signature_at_p = eval_signature(p_eval);
     let p_grid = [0.5, 1.0, 2.0, 3.0];
-    let mut power_exponent_signature_curve = [T::zero(); 4];
-    for (idx, &p_val) in p_grid.iter().enumerate() {
-        power_exponent_signature_curve[idx] = eval_signature(T::from_f64(p_val));
-    }
+    let power_exponent_signature_curve: [T; 4] =
+        std::array::from_fn(|idx| eval_signature(T::from_f64(p_grid[idx])));
 
     let small_power_jump_activity_index = power_exponent_signature_curve[0];
     let large_power_jump_indicator = power_exponent_signature_curve[3];
@@ -1697,13 +3774,12 @@ pub fn evaluate_jacod_todorov_bivariate_cojump_test<T: Real>(
         (cojump_scale_ratio_statistic - T::one()) / asymp_se.max_val(T::from_f64(1e-4));
 
     let k_grid = [2.0, 3.0, 4.0, 6.0];
-    let mut multi_scale_cojump_ratios = [T::zero(); 4];
     let slope_per_k = (v_coarse - v_fine) / (k_scale - T::one());
-    for (idx, &kv) in k_grid.iter().enumerate() {
-        let kt = T::from_f64(kv);
+    let multi_scale_cojump_ratios: [T; 4] = std::array::from_fn(|idx| {
+        let kt = T::from_f64(k_grid[idx]);
         let v_kt = v_fine + (kt - T::one()) * slope_per_k * (T::one() - T::from_f64(0.35) * rho_j);
-        multi_scale_cojump_ratios[idx] = v_kt / v_fine;
-    }
+        v_kt / v_fine
+    });
 
     JacodTodorovCojumpTestReport {
         cojump_scale_ratio_statistic,
@@ -1763,14 +3839,15 @@ pub fn evaluate_christensen_podolskij_vetter_hy_preaveraged_cov<T: Real>(
         .min_val(T::from_f64(0.99));
     let vol_prod = cfg.asset_volatilities_product.max_val(T::from_f64(1e-5));
 
+    let theta2 = theta * theta;
     let psi_ratio =
-        T::from_f64(12.0) / (theta * theta * (T::from_f64(0.75) + T::from_f64(0.25) * rt_frac));
+        T::from_f64(12.0) / (theta2 * (T::from_f64(0.75) + T::from_f64(0.25) * rt_frac));
     let noise_bias_correction_term = noise_cov * psi_ratio * T::from_f64(0.08);
     let bias_corrected_integrated_cov =
         raw_cov - noise_bias_correction_term + T::from_f64(0.06) * raw_cov * (T::one() - rt_frac);
     let asymptotic_variance_factor = T::from_f64(0.26) * theta * vol_prod * vol_prod
         + T::from_f64(1.8) * noise_cov * vol_prod / theta
-        + T::from_f64(4.5) * noise_cov * noise_cov / (theta * theta * theta);
+        + T::from_f64(4.5) * noise_cov * noise_cov / (theta2 * theta);
     let asymptotic_estimation_std_error = (asymptotic_variance_factor / rt_frac).sqrt();
     let epps_corrected_correlation = (bias_corrected_integrated_cov / vol_prod)
         .max_val(T::from_f64(-0.99))
@@ -2810,10 +4887,11 @@ pub fn evaluate_ait_sahalia_xiu_hausman_noise_test<S: Real>(
     let hausman_asymptotic_variance = (S::from_f64(2.0) * iq + S::from_f64(12.0) * e_eps4) / n;
     let hausman_noise_z_statistic = wedge / hausman_asymptotic_variance.sqrt();
 
-    let mse_rv = wedge * wedge + S::from_f64(2.0) * iq / n;
+    let two_iq_over_n = S::from_f64(2.0) * iq / n;
+    let mse_rv = wedge * wedge + two_iq_over_n;
     let mse_qmle = S::from_f64(8.0) * qmle * (implied_noise_variance + S::from_f64(0.01)).sqrt()
         / n.sqrt()
-        + S::from_f64(2.0) * iq / n;
+        + two_iq_over_n;
     let optimal_rv_shrinkage_weight = mse_qmle / (mse_rv + mse_qmle);
 
     AitSahaliaXiuHausmanNoiseMetrics {
@@ -2945,16 +5023,20 @@ pub fn evaluate_meddahi_eigenfunction_realized_volatility_noise<S: Real>(
     let a0_sq = spec.mean_variance_a0 * spec.mean_variance_a0;
     let a1_sq = spec.first_eigenfunction_loading_a1 * spec.first_eigenfunction_loading_a1;
     let a2_sq = spec.second_eigenfunction_loading_a2 * spec.second_eigenfunction_loading_a2;
+    let k1_2 = k1 * k1;
+    let k2_2 = k2 * k2;
 
     let exp_k1h = (-k1 * h).exp();
     let exp_k2h = (-k2 * h).exp();
+    let one_m_exp1 = S::one() - exp_k1h;
+    let one_m_exp2 = S::one() - exp_k2h;
 
-    let var_iv1 = (a1_sq * 2.0 / (k1 * k1)) * (exp_k1h - S::one() + k1 * h);
-    let var_iv2 = (a2_sq * 2.0 / (k2 * k2)) * (exp_k2h - S::one() + k2 * h);
+    let var_iv1 = (a1_sq * 2.0 / k1_2) * (exp_k1h - S::one() + k1 * h);
+    let var_iv2 = (a2_sq * 2.0 / k2_2) * (exp_k2h - S::one() + k2 * h);
     let var_iv = (var_iv1 + var_iv2).max_val(S::from_f64(1e-10));
 
-    let cov_iv1 = (a1_sq / (k1 * k1)) * (S::one() - exp_k1h) * (S::one() - exp_k1h);
-    let cov_iv2 = (a2_sq / (k2 * k2)) * (S::one() - exp_k2h) * (S::one() - exp_k2h);
+    let cov_iv1 = (a1_sq / k1_2) * one_m_exp1 * one_m_exp1;
+    let cov_iv2 = (a2_sq / k2_2) * one_m_exp2 * one_m_exp2;
     let cov_iv = cov_iv1 + cov_iv2;
 
     let var_noise = (h * h * 2.0 / m_freq)
@@ -3095,13 +5177,14 @@ pub fn evaluate_jacod_podolskij_vetter_noisy_quadratic_variation<S: Real>(
     let c_cross = S::from_f64(4.0 * 144.0 * (1.0 / 96.0)); // = 6.0
     let c_noise = S::from_f64(4.0 * 144.0 * (1.0 / 6.0)); // = 96.0
 
+    let theta2 = theta * theta;
     let asymp_var = theta * c_sig4 * sig4
         + (c_cross * sig2 * omega2) / theta
-        + (c_noise * omega4) / (theta * theta * theta);
+        + (c_noise * omega4) / (theta2 * theta);
 
     // Optimal theta minimizes theta * c_sig4 * sig4 + c_noise * omega4 / theta^3 => theta^4 = 3 * c_noise / c_sig4 * (omega / sig)^4
     let theta_opt = S::from_f64((3.0 * 96.0 / 1.0785714_f64).powf(0.25)) * (omega / sig);
-    let bias_corr = S::from_f64(12.0) * omega2 / (theta * theta);
+    let bias_corr = S::from_f64(12.0) * omega2 / theta2;
     let n_quarter = n.sqrt().sqrt();
     let se = (asymp_var / n_quarter).sqrt();
 
@@ -3331,9 +5414,10 @@ pub fn evaluate_tauchen_todorov_realized_laplace_transform_volatility<S: Real>(
     let n = spec.sample_size_n.max_val(S::from_f64(20.0));
 
     let inv_nu = S::one() / nu_v;
-    let l_u = (-inv_nu * (S::one() + u * nu_v * v_bar).ln()).exp();
-    let l_2u = (-inv_nu * (S::one() + two * u * nu_v * v_bar).ln()).exp();
-    let l_4u = (-inv_nu * (S::one() + S::from_f64(4.0) * u * nu_v * v_bar).ln()).exp();
+    let u_nu_v = u * nu_v * v_bar;
+    let l_u = (-inv_nu * (S::one() + u_nu_v).ln()).exp();
+    let l_2u = (-inv_nu * (S::one() + two * u_nu_v).ln()).exp();
+    let l_4u = (-inv_nu * (S::one() + S::from_f64(4.0) * u_nu_v).ln()).exp();
 
     let ln_l_u = l_u.ln();
     let imp_var = -ln_l_u / u;
@@ -3399,9 +5483,11 @@ pub fn evaluate_reiss_asymptotic_equivalence_spectral_volatility<S: Real>(
 
     let iv_1 = (s1_sq - noise_penalty_1).max_val(S::from_f64(1e-6));
     let iv_2 = (s2_sq - noise_penalty_2).max_val(S::from_f64(1e-6));
+    let s1_eff = iv_1 + noise_penalty_1;
+    let s2_eff = iv_2 + noise_penalty_2;
 
-    let var_1 = S::from_f64(2.0) * (iv_1 + noise_penalty_1) * (iv_1 + noise_penalty_1) / k_n;
-    let var_2 = S::from_f64(2.0) * (iv_2 + noise_penalty_2) * (iv_2 + noise_penalty_2) / k_n;
+    let var_1 = S::from_f64(2.0) * s1_eff * s1_eff / k_n;
+    let var_2 = S::from_f64(2.0) * s2_eff * s2_eff / k_n;
     let w_1 = var_2 / (var_1 + var_2 + S::from_f64(1e-12));
     let iv_spec = w_1 * iv_1 + (S::one() - w_1) * iv_2;
     let minimax_se =
@@ -3661,12 +5747,12 @@ pub fn evaluate_corsi_audrino_reno_har_realized_volatility_cascade<S: Real>(
     let lev_kick = S::from_f64(0.85) * r_neg;
 
     let f_1d = c0 + b_d * rv_d + b_w * rv_w + b_m * rv_m + lev_kick;
-    let rv_inf =
-        (c0 + S::from_f64(0.25) * lev_kick) / (S::one() - rho_sum).max_val(S::from_f64(1e-3));
+    let one_m_rho = S::one() - rho_sum;
+    let denom_rho = one_m_rho.max_val(S::from_f64(1e-3));
+    let rv_inf = (c0 + S::from_f64(0.25) * lev_kick) / denom_rho;
     let decay_22 = (rho_sum.ln() * S::from_f64(10.0)).exp();
     let f_22d = decay_22 * f_1d + (S::one() - decay_22) * rv_inf;
-    let half_life =
-        S::from_f64(std::f64::consts::LN_2) / (S::one() - rho_sum).max_val(S::from_f64(1e-3));
+    let half_life = S::from_f64(std::f64::consts::LN_2) / denom_rho;
 
     CorsiAudrinoRenoHarCascadeMetrics {
         one_day_har_vol_forecast: f_1d,
@@ -3785,7 +5871,7 @@ pub fn evaluate_andersen_bollerslev_dobrev_sequential_jump_variation<S: Real>(
 
     let diff = rv - bv;
     let jv = S::from_f64(0.5) * (diff + (diff * diff + S::from_f64(1e-8)).sqrt());
-    let rel_jump = (rv - bv) / rv;
+    let rel_jump = diff / rv;
     let theta_abd = S::from_f64(0.6090);
     let asymp_std = (theta_abd * (tq / (bv * bv)).max_val(S::from_f64(1.0)) / m_samp).sqrt();
     let z_stat = rel_jump / asymp_std;
@@ -4355,9 +6441,10 @@ pub fn evaluate_kristensen_nonparametric_filtered_spot_volatility<S: Real>(
     let bias_den = curv * curv;
     let h_opt = (S::from_f64(0.20) * (var_num / (n_obs * bias_den)).ln()).exp();
 
-    let sq_bias = S::from_f64(0.25) * bias_den * h_opt * h_opt * h_opt * h_opt;
+    let h2 = h_opt * h_opt;
+    let sq_bias = S::from_f64(0.25) * bias_den * h2 * h2;
     let est_var = var_num / (n_obs * h_opt);
-    let v_filt = (v_loc - S::from_f64(0.5) * curv * h_opt * h_opt).max_val(S::from_f64(1e-4));
+    let v_filt = (v_loc - S::from_f64(0.5) * curv * h2).max_val(S::from_f64(1e-4));
     let sig_spot = v_filt.sqrt();
 
     KristensenFilteredSpotVolatilityReport {
@@ -4417,8 +6504,9 @@ pub fn evaluate_veraart_realized_multipower_variation_stochastic_volatility<S: R
 
     let jv = rv - iv;
     let theta_mpv = S::from_f64(1.061);
-    let var_no_jump = theta_mpv * iq / n_obs;
-    let var_total = (theta_mpv * iq + S::from_f64(2.0) * v_jmp) / n_obs;
+    let diff_num = theta_mpv * iq;
+    let var_no_jump = diff_num / n_obs;
+    let var_total = (diff_num + S::from_f64(2.0) * v_jmp) / n_obs;
     let se_tot = var_total.sqrt();
 
     let t_stat = jv / se_tot;
@@ -4477,19 +6565,21 @@ pub fn evaluate_lee_hannig_infinite_activity_levy_small_jump_test<S: Real>(
     let m = spec.intraday_observations_count.max_val(S::from_f64(39.0));
     let c_alpha = spec.gumbel_threshold_multiplier.max_val(S::from_f64(0.50));
 
-    let two_ln_m = S::from_f64(2.0) * m.ln();
-    let cn = two_ln_m.sqrt()
-        - (two_ln_m.ln() + S::from_f64(1.8378770664093453)) / (S::from_f64(2.0) * two_ln_m.sqrt());
-    let sn = S::one() / two_ln_m.sqrt();
+    let ln_m = m.ln();
+    let two_ln_m = S::from_f64(2.0) * ln_m;
+    let sqrt_two_ln_m = two_ln_m.sqrt();
+    let cn = sqrt_two_ln_m
+        - (two_ln_m.ln() + S::from_f64(1.8378770664093453)) / (S::from_f64(2.0) * sqrt_two_ln_m);
+    let sn = S::one() / sqrt_two_ln_m;
 
     let gumbel_z = (l_stat - cn) / sn;
     // Infinite-activity small jumps scale as M^{-(2 - beta)/2}
-    let small_jump_var = sig
-        * sig
+    let sig2 = sig * sig;
+    let small_jump_var = sig2
         * S::from_f64(0.32)
         * beta
-        * (-S::from_f64(0.18) * (S::from_f64(2.0) - beta) * m.ln()).exp();
-    let total_var = sig * sig + small_jump_var;
+        * (-S::from_f64(0.18) * (S::from_f64(2.0) - beta) * ln_m).exp();
+    let total_var = sig2 + small_jump_var;
     let small_jump_share = small_jump_var / total_var;
     let large_exceed = (gumbel_z - c_alpha).norm_cdf()
         * l_stat
@@ -4619,6 +6709,8 @@ pub fn evaluate_zhang_multiscale_realized_volatility_efficient_estimator<S: Real
     let m = spec.multiscale_grid_count.max_val(S::from_f64(4.0));
 
     // Microstructure noise variance estimated from bias between all-tick and coarse subsampling
+    let m_over_n = m / n;
+    let ln_n = n.ln();
     let omega2_hat = (rv_all - rv_coarse) / (S::from_f64(2.0) * n);
     // Cubic zero-sum multi-scale weights eliminate both O(n) and O(n / M) noise bias
     let msrv_bias_corr = S::from_f64(2.0) * n * omega2_hat / (m * (m + S::one()));
@@ -4626,13 +6718,13 @@ pub fn evaluate_zhang_multiscale_realized_volatility_efficient_estimator<S: Real
 
     // Asymptotic variance of MSRV scales as 1/n^{1/2}: (48/5) * omega^2 * M / n + (52/35) * IQ * M / n + 8 * omega^4 * n / M^3
     let var_noise = S::from_f64(8.0) * omega2_hat * omega2_hat * n / (m * m * m);
-    let var_disc = S::from_f64(1.4857142857) * iq * m / n;
-    let var_cross = S::from_f64(9.6) * omega2_hat * iv_msrv * m / n;
+    let var_disc = S::from_f64(1.4857142857) * iq * m_over_n;
+    let var_cross = S::from_f64(9.6) * omega2_hat * iv_msrv * m_over_n;
     let se_msrv = (var_noise + var_disc + var_cross).sqrt();
 
     // TSRV standard error scales at the slower n^{-1/6} rate
-    let n_sixth = (n.ln() / S::from_f64(6.0)).exp();
-    let n_quarter = (n.ln() / S::from_f64(4.0)).exp();
+    let n_sixth = (ln_n / S::from_f64(6.0)).exp();
+    let n_quarter = (ln_n / S::from_f64(4.0)).exp();
     let eff_ratio = n_quarter / n_sixth;
 
     ZhangMultiscaleRealizedVolMetrics {
@@ -4814,10 +6906,9 @@ pub fn evaluate_patton_volatility_forecast_robust_qlike_mse_loss<S: Real>(
     let mse_robust_loss_scaled =
         S::from_f64(10_000.0) * diff * diff * (S::one() + S::from_f64(0.2) * w_tail);
     // Non-robust losses (such as (\ln \hat{\sigma}^2 - \ln f)^2) suffer proxy noise bias proportional to var_eta:
-    let non_robust_proxy_ranking_bias = S::from_f64(0.5)
-        * var_eta
-        * (S::one() + (b_param + S::from_f64(2.0)) * (b_param + S::from_f64(2.0)))
-        * w_tail;
+    let b_shift = b_param + S::from_f64(2.0);
+    let non_robust_proxy_ranking_bias =
+        S::from_f64(0.5) * var_eta * (S::one() + b_shift * b_shift) * w_tail;
     let patton_bregman_composite_loss =
         qlike_robust_loss + mse_robust_loss_scaled + non_robust_proxy_ranking_bias;
 
@@ -4870,12 +6961,13 @@ pub fn evaluate_ait_sahalia_mykland_effects_of_random_discrete_sampling<S: Real>
     let n = spec.sample_size_n.max_val(S::from_f64(10.0));
 
     let baseline_var = S::from_f64(2.0) * sig2 * sig2 / n;
+    let kap_dt = kap * mu_dt;
     let cost_of_discreteness_variance =
-        baseline_var * kap * mu_dt * (S::one() + S::from_f64(0.5) * kap * mu_dt);
+        baseline_var * kap_dt * (S::one() + S::from_f64(0.5) * kap_dt);
     let cv_dt_sq = var_dt / (mu_dt * mu_dt);
     // Theorem 2 of Ait-Sahalia & Mykland (2003): random sampling interval dispersion inflates asymptotic variance
     let cost_of_randomness_variance =
-        baseline_var * cv_dt_sq * (S::one() + S::from_f64(1.5) * kap * mu_dt);
+        baseline_var * cv_dt_sq * (S::one() + S::from_f64(1.5) * kap_dt);
     let total_estimator_variance =
         baseline_var + cost_of_discreteness_variance + cost_of_randomness_variance;
     let randomness_to_discreteness_cost_ratio =
@@ -4996,12 +7088,11 @@ pub fn evaluate_bns_quarticity<S: Real>(spec: &BnsQuarticitySpec<S>) -> BnsQuart
     let noise_variance = spec.noise_variance;
     let kernel_bandwidth = spec.kernel_bandwidth;
     let drift = spec.drift;
-    let bias_corrected_variance = realized_variance + realized_quarticity / intervals.sqrt()
-        - noise_variance * kernel_bandwidth
-        + S::from_f64(0.01) * drift;
     let measurement_error = noise_variance * kernel_bandwidth;
     let asymptotic_se = realized_quarticity / intervals.sqrt();
-    let drift_adjustment = drift * S::from_f64(0.01);
+    let drift_adjustment = S::from_f64(0.01) * drift;
+    let bias_corrected_variance =
+        realized_variance + asymptotic_se - measurement_error + drift_adjustment;
     BnsQuarticityMetrics {
         bias_corrected_variance,
         measurement_error,
@@ -5009,7 +7100,3 @@ pub fn evaluate_bns_quarticity<S: Real>(spec: &BnsQuarticitySpec<S>) -> BnsQuart
         drift_adjustment,
     }
 }
-
-#[cfg(test)]
-#[path = "econometrics_tests.rs"]
-mod econometrics_tests;

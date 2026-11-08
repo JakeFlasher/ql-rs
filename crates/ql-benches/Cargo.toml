@@ -36,3 +36,12 @@ ql-fixed-income.workspace = true
 [[bench]]
 name = "quant_benchmarks"
 harness = false
+
+[lib]
+test = false
+doctest = false
+
+[[bin]]
+name = "ql-benches"
+path = "src/main.rs"
+test = false

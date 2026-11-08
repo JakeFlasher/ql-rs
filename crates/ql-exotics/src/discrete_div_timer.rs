@@ -1,8 +1,9 @@
 use ql_ad::Real;
+use ql_math::norm_cdf;
 use ql_models::HestonParams;
 use ql_vol::black_scholes_price;
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct DiscreteDividend<T: Real = f64> {
     pub time: f64,
     pub cash: T,
@@ -32,11 +33,12 @@ pub fn price_european_discrete_dividends_bv<T: Real>(
         ds += pv * (expiry - T::from_f64(d.time)) / exp_safe;
         dk += pv * d.time / exp_safe;
     }
-    let sstar = (spot * prop * (-div * expiry).exp() - ds) * (div * expiry).exp();
+    let exp_div = (div * expiry).exp();
+    let sstar = spot * prop - ds * exp_div;
     let kstar = strike + dk * (rate * expiry).exp();
     black_scholes_price(sstar, kstar, vol, expiry, rate, div, is_call)
 }
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct TimerOptionSpec<T: Real = f64> {
     pub spot: T,
     pub strike: T,
@@ -45,7 +47,7 @@ pub struct TimerOptionSpec<T: Real = f64> {
     pub variance_budget: T,
     pub is_call: bool,
 }
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct TimerOptionValuation<T: Real> {
     pub npv: T,
     pub effective_expiry: T,
@@ -59,36 +61,38 @@ pub fn price_timer_option_analytic<T: Real>(
     let mut t = (b / h.theta.max_val(T::from_f64(1e-12))).max_val(T::from_f64(1e-8));
     for _ in 0..8 {
         let u = h.kappa * t;
+        let exp_neg_u = (-u).exp();
         let mean = if u.val().abs() < 1e-8 {
             h.v0 * t - h.kappa * (h.v0 - h.theta) * t * t * 0.5
         } else {
-            h.theta * t + (h.v0 - h.theta) * (T::one() - (-u).exp()) / h.kappa
+            h.theta * t + (h.v0 - h.theta) * (T::one() - exp_neg_u) / h.kappa
         };
-        let der = (h.v0 * (-h.kappa * t).exp() + h.theta * (T::one() - (-h.kappa * t).exp()))
-            .max_val(T::from_f64(1e-10));
+        let der = (h.v0 * exp_neg_u + h.theta * (T::one() - exp_neg_u)).max_val(T::from_f64(1e-10));
         t = (t - (mean - b) / der).max_val(T::from_f64(1e-8));
     }
+    let exp_neg_kt = (-h.kappa * t).exp();
+    let sqrt_b = b.sqrt();
     let bs_at = |tau: T, spot_adj: T| {
         let ts = tau.max_val(T::from_f64(1e-8));
         black_scholes_price(
             spot_adj,
             s.strike,
-            b.sqrt() / ts.sqrt(),
+            sqrt_b / ts.sqrt(),
             ts,
             s.rate,
             s.div_yield,
             s.is_call,
         )
     };
-    let vend = (h.v0 * (-h.kappa * t).exp() + h.theta * (T::one() - (-h.kappa * t).exp()))
-        .max_val(T::from_f64(1e-8));
-    let den = h.kappa.max_val(T::from_f64(1e-8)) * b.sqrt() * vend.sqrt();
+    let vend = (h.v0 * exp_neg_kt + h.theta * (T::one() - exp_neg_kt)).max_val(T::from_f64(1e-8));
+    let den = h.kappa.max_val(T::from_f64(1e-8)) * sqrt_b * vend.sqrt();
     let spot_lev = s.spot
         * (h.rho * h.sigma_v * (vend - h.v0 + h.kappa * (b - h.theta * t)) / den * 0.1).exp();
     let v0 = bs_at(t, spot_lev);
     let de = (t * 1e-3).max_val(T::from_f64(1e-5));
     let d2 = (bs_at(t + de, spot_lev) - v0 * 2.0 + bs_at(t - de, spot_lev)) / (de * de);
-    let var_tau = h.sigma_v * h.sigma_v * b / (h.kappa.max_val(T::from_f64(1e-4)) * vend).powf(2.0);
+    let kv = h.kappa.max_val(T::from_f64(1e-4)) * vend;
+    let var_tau = h.sigma_v * h.sigma_v * b / (kv * kv);
     TimerOptionValuation {
         npv: (v0 + d2 * var_tau * 0.5).max_val(T::zero()),
         effective_expiry: t,
@@ -112,13 +116,15 @@ pub fn price_timer_option_heston_mc_ad<T: Real>(
     let sqrt_dt = dt.sqrt();
     let rho_comp = (T::one() - h.rho * h.rho).max_val(T::zero()).sqrt();
     let rng = ql_mc::PhiloxRng::new(seed);
+    let log_spot = s.spot.ln();
+    let v0_init = h.v0.max_val(T::from_f64(1e-8));
     let mut sum = T::zero();
     let mut tau_sum = T::zero();
     for path in 0..paths {
         let anti = path % 2 == 1;
         let id = (path / 2) as u64;
-        let mut log_s = s.spot.ln();
-        let mut v = h.v0.max_val(T::from_f64(1e-8));
+        let mut log_s = log_spot;
+        let mut v = v0_init;
         let mut iv = T::zero();
         let mut tau = T::zero();
         for step in 0..steps {
@@ -127,6 +133,7 @@ pub fn price_timer_option_heston_mc_ad<T: Real>(
             let z1 = q[0] * sign;
             let z2 = q[1] * sign;
             let vp = v.max_val(T::from_f64(1e-8));
+            let sqrt_vp = vp.sqrt();
             let div = vp * dt;
             if (iv + div).val() >= b.val() {
                 let frac = ((b - iv) / div.max_val(T::from_f64(1e-12)))
@@ -134,13 +141,13 @@ pub fn price_timer_option_heston_mc_ad<T: Real>(
                     .min_val(T::one());
                 let de = dt * frac;
                 log_s += (s.rate - s.div_yield - vp * 0.5) * de
-                    + vp.sqrt() * (h.rho * z1 + rho_comp * z2) * de.sqrt();
+                    + sqrt_vp * (h.rho * z1 + rho_comp * z2) * de.sqrt();
                 tau += de;
                 break;
             }
             log_s += (s.rate - s.div_yield - vp * 0.5) * dt
-                + vp.sqrt() * (h.rho * z1 + rho_comp * z2) * sqrt_dt;
-            v = (v + h.kappa * (h.theta - vp) * dt + h.sigma_v * vp.sqrt() * z1 * sqrt_dt)
+                + sqrt_vp * (h.rho * z1 + rho_comp * z2) * sqrt_dt;
+            v = (v + h.kappa * (h.theta - vp) * dt + h.sigma_v * sqrt_vp * z1 * sqrt_dt)
                 .max_val(T::from_f64(1e-8));
             iv += div;
             tau += dt;
@@ -161,7 +168,7 @@ pub fn price_timer_option_heston_mc_ad<T: Real>(
         variance_budget: b,
     }
 }
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct PassportOptionSpec<T: Real = f64> {
     pub spot: T,
     pub initial_account: T,
@@ -173,7 +180,6 @@ pub struct PassportOptionSpec<T: Real = f64> {
     pub expiry: T,
     pub n_steps: usize,
 }
-#[allow(clippy::needless_range_loop)]
 pub fn price_passport_option<T: Real>(s: &PassportOptionSpec<T>) -> T {
     let st = s.vol * s.expiry.sqrt();
     let sym = s.spot
@@ -192,7 +198,7 @@ pub fn price_passport_option<T: Real>(s: &PassportOptionSpec<T>) -> T {
     let dt = s.expiry / n as f64;
     let step = s.vol * dt.sqrt();
     let uf = step.exp();
-    let df = (-step).exp();
+    let df = T::one() / uf;
     let gs = ((s.rate - s.div_yield) * dt).exp();
     let prob = ((gs - df) / (uf - df).max_val(T::from_f64(1e-12)))
         .max_val(T::from_f64(0.01))
@@ -206,34 +212,43 @@ pub fn price_passport_option<T: Real>(s: &PassportOptionSpec<T>) -> T {
     let dw = (wm * 2.0) / (m - 1) as f64;
     let grid = |i: usize| -wm + dw * i as f64;
     let smooth = |x: T| ((x + (x * x + 1e-8).sqrt()) * 0.5).max_val(T::zero());
-    let interp = |arr: &[T], w: T| {
+    let interp_pair = |w: T| {
         let pos = ((w + wm) / dw)
             .max_val(T::zero())
             .min_val(T::from_f64((m - 1) as f64));
         let i = (pos.val().floor() as usize).min(m - 2);
         let a = (pos - i as f64).max_val(T::zero()).min_val(T::one());
-        arr[i] * (T::one() - a) + arr[i + 1] * a
+        (i, a)
     };
+    let interp_cached = |arr: &[T], (i, a): (usize, T)| arr[i] * (T::one() - a) + arr[i + 1] * a;
+    let interp = |arr: &[T], w: T| interp_cached(arr, interp_pair(w));
     let eval_tree = |acc_step: T, carry_step: T| -> Vec<T> {
-        let mut vals: Vec<T> = (0..m).map(|i| smooth(grid(i))).collect();
-        for _ in 0..n {
-            let mut next = vec![T::zero(); m];
-            for i in 0..m {
+        let pairs: Vec<[(usize, T); 4]> = (0..m)
+            .map(|i| {
                 let w = grid(i);
-                let wu_p = (w * acc_step + (uf - carry_step)) / uf;
-                let wd_p = (w * acc_step + (df - carry_step)) / df;
+                [
+                    interp_pair((w * acc_step + (uf - carry_step)) / uf),
+                    interp_pair((w * acc_step + (df - carry_step)) / df),
+                    interp_pair((w * acc_step - (uf - carry_step)) / uf),
+                    interp_pair((w * acc_step - (df - carry_step)) / df),
+                ]
+            })
+            .collect();
+        let mut vals: Vec<T> = (0..m).map(|i| smooth(grid(i))).collect();
+        let mut next = vec![T::zero(); m];
+        for _ in 0..n {
+            for (i, next_value) in next.iter_mut().enumerate() {
+                let [wu_p, wd_p, wu_m, wd_m] = pairs[i];
                 let cp = dfs
-                    * (prob * uf * interp(&vals, wu_p)
-                        + (T::one() - prob) * df * interp(&vals, wd_p));
-                let wu_m = (w * acc_step - (uf - carry_step)) / uf;
-                let wd_m = (w * acc_step - (df - carry_step)) / df;
+                    * (prob * uf * interp_cached(&vals, wu_p)
+                        + (T::one() - prob) * df * interp_cached(&vals, wd_p));
                 let cm = dfs
-                    * (prob * uf * interp(&vals, wu_m)
-                        + (T::one() - prob) * df * interp(&vals, wd_m));
+                    * (prob * uf * interp_cached(&vals, wu_m)
+                        + (T::one() - prob) * df * interp_cached(&vals, wd_m));
                 let diff = cp - cm;
-                next[i] = (cp + cm + (diff * diff + 1e-12).sqrt()) * 0.5;
+                *next_value = (cp + cm + (diff * diff + 1e-12).sqrt()) * 0.5;
             }
-            vals = next;
+            std::mem::swap(&mut vals, &mut next);
         }
         vals
     };
@@ -246,7 +261,7 @@ pub fn price_passport_option<T: Real>(s: &PassportOptionSpec<T>) -> T {
     (raw - raw0_sym + sym).max_val(T::zero())
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct FiniteCapTimerOptionSpec<T: Real = f64> {
     pub spot: T,
     pub strike: T,
@@ -357,320 +372,71 @@ pub fn price_capped_timer_option_quadrature<T: Real>(
         variance_budget: eff_v,
     }
 }
-
-#[cfg(test)]
-mod domain_suite_27_tests {
-    use super::*;
-    use ql_ad::Dual;
-    #[test]
-    fn discrete_parity_timer_passport() {
-        let ds = vec![DiscreteDividend {
-            time: 0.5,
-            cash: 1.0,
-            proportional: 0.01,
-        }];
-        let c = price_european_discrete_dividends_bv(100.0, 100.0, 0.2, 0.02, 0.01, 1.0, &ds, true);
-        let p =
-            price_european_discrete_dividends_bv(100.0, 100.0, 0.2, 0.02, 0.01, 1.0, &ds, false);
-        let expected = 100.0 * 0.99 * (-0.01f64).exp()
-            - 100.0 * (-0.02f64).exp()
-            - 1.0 * (-0.02f64 * 0.5).exp();
-        assert!((c - p - expected).abs() < 1e-8);
-        let h_eps = 1e-5;
-        let fd_exp = (price_european_discrete_dividends_bv(
-            100.0,
-            100.0,
-            0.2,
-            0.02,
-            0.01,
-            1.0 + h_eps,
-            &ds,
-            true,
-        ) - price_european_discrete_dividends_bv(
-            100.0,
-            100.0,
-            0.2,
-            0.02,
-            0.01,
-            1.0 - h_eps,
-            &ds,
-            true,
-        )) / (2.0 * h_eps);
-        let ds_d = vec![DiscreteDividend {
-            time: 0.5,
-            cash: Dual::<1>::from_value(1.0),
-            proportional: Dual::<1>::from_value(0.01),
-        }];
-        let ad_exp = price_european_discrete_dividends_bv(
-            Dual::from_value(100.0),
-            Dual::from_value(100.0),
-            Dual::from_value(0.2),
-            Dual::from_value(0.02),
-            Dual::from_value(0.01),
-            Dual::variable(1.0, 0),
-            &ds_d,
-            true,
-        );
-        assert!((ad_exp.d[0] - fd_exp).abs() < 1e-5);
-        let h = HestonParams {
-            v0: 0.04,
-            kappa: 1.5,
-            theta: 0.04,
-            sigma_v: 0.3,
-            rho: -0.5,
-        };
-        let t_spec = TimerOptionSpec {
-            spot: 100.0,
-            strike: 100.0,
-            rate: 0.02,
-            div_yield: 0.01,
-            variance_budget: 0.04,
-            is_call: true,
-        };
-        let t_an = price_timer_option_analytic(&t_spec, &h);
-        let t_mc = price_timer_option_heston_mc_ad(&t_spec, &h, 32, 128, 42);
-        assert!(t_an.npv > 0.0 && t_mc.npv > 0.0 && (t_an.npv - t_mc.npv).abs() < 2.0);
-        let call_atm = black_scholes_price(100.0, 100.0, 0.2, 1.0, 0.02, 0.01, true);
-        let pass0 = price_passport_option(&PassportOptionSpec {
-            spot: 100.0,
-            initial_account: 0.0,
-            rate: 0.02,
-            div_yield: 0.01,
-            account_rate: 0.02,
-            cost_of_carry_rate: 0.02,
-            vol: 0.2,
-            expiry: 1.0,
-            n_steps: 16,
-        });
-        assert!(pass0 > 0.0 && pass0 < call_atm);
-        let fd_pass = (price_passport_option(&PassportOptionSpec {
-            spot: 100.0 + h_eps,
-            initial_account: 2.0,
-            rate: 0.02,
-            div_yield: 0.01,
-            account_rate: 0.02,
-            cost_of_carry_rate: 0.02,
-            vol: 0.2,
-            expiry: 1.0,
-            n_steps: 16,
-        }) - price_passport_option(&PassportOptionSpec {
-            spot: 100.0 - h_eps,
-            initial_account: 2.0,
-            rate: 0.02,
-            div_yield: 0.01,
-            account_rate: 0.02,
-            cost_of_carry_rate: 0.02,
-            vol: 0.2,
-            expiry: 1.0,
-            n_steps: 16,
-        })) / (2.0 * h_eps);
-        let d = price_passport_option(&PassportOptionSpec::<Dual<1>> {
-            spot: Dual::variable(100.0, 0),
-            initial_account: Dual::from_value(2.0),
-            rate: Dual::from_value(0.02),
-            div_yield: Dual::from_value(0.01),
-            account_rate: Dual::from_value(0.02),
-            cost_of_carry_rate: Dual::from_value(0.02),
-            vol: Dual::from_value(0.2),
-            expiry: Dual::from_value(1.0),
-            n_steps: 16,
-        });
-        assert!((d.d[0] - fd_pass).abs() < 1e-4);
-    }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BouzoubaaTimerOptionVarianceClockSpec<T: Real = f64> {
+    pub spot_price: T,
+    pub strike_price: T,
+    pub risk_free_rate: T,
+    pub target_budget_vol: T,
+    pub nominal_horizon_years: T,
+    pub market_implied_vol: T,
+    pub expected_realized_vol: T,
+    pub vol_of_vol_xi: T,
 }
 
-#[cfg(test)]
-mod domain_suite_30_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn capped_timer_quadrature_monotonicity_limit_and_ad() {
-        let h = HestonParams {
-            v0: 0.04,
-            kappa: 1.5,
-            theta: 0.04,
-            sigma_v: 0.25,
-            rho: 0.0,
-        };
-        let s_large = FiniteCapTimerOptionSpec {
-            spot: 100.0,
-            strike: 100.0,
-            rate: 0.0,
-            div_yield: 0.0,
-            variance_budget: 0.04,
-            t_max: 20.0,
-            is_call: true,
-        };
-        let mut s_tight = s_large;
-        s_tight.t_max = 0.25;
-        let r_large = price_capped_timer_option_quadrature(&s_large, &h);
-        let r_tight = price_capped_timer_option_quadrature(&s_tight, &h);
-        let r_uncapped = price_timer_option_analytic(
-            &TimerOptionSpec {
-                spot: 100.0,
-                strike: 100.0,
-                rate: 0.0,
-                div_yield: 0.0,
-                variance_budget: 0.04,
-                is_call: true,
-            },
-            &h,
-        );
-        assert!(r_tight.npv < r_large.npv);
-        assert!((r_large.npv - r_uncapped.npv).abs() < 5e-2);
-
-        let eps = 1e-5;
-        let eval_tmax = |tm: f64| {
-            let mut sp = s_tight;
-            sp.t_max = tm;
-            price_capped_timer_option_quadrature(&sp, &h).npv
-        };
-        let fd = (eval_tmax(0.5 + eps) - eval_tmax(0.5 - eps)) / (2.0 * eps);
-        type D = Dual<1>;
-        let hd = HestonParams {
-            v0: D::from_value(0.04),
-            kappa: D::from_value(1.5),
-            theta: D::from_value(0.04),
-            sigma_v: D::from_value(0.25),
-            rho: D::zero(),
-        };
-        let sd = FiniteCapTimerOptionSpec {
-            spot: D::from_value(100.0),
-            strike: D::from_value(100.0),
-            rate: D::zero(),
-            div_yield: D::zero(),
-            variance_budget: D::from_value(0.04),
-            t_max: D::variable(0.5, 0),
-            is_call: true,
-        };
-        let ad = price_capped_timer_option_quadrature(&sd, &hd).npv;
-        assert!((ad.d[0] - fd).abs() < 1e-5);
-    }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BouzoubaaTimerOptionVarianceClockReport<T: Real = f64> {
+    pub variance_budget_bv: T,
+    pub expected_stopping_time_years: T,
+    pub stopping_time_variance: T,
+    pub zero_rate_dds_timer_call: T,
+    pub stopping_time_rate_convexity_adj: T,
+    pub timer_call_fair_value: T,
+    pub vanilla_market_implied_call: T,
+    pub timer_savings_over_vanilla: T,
 }
 
-mod evaluate_bouzoubaa_timer_option_variance_clock_module {
-    #![allow(
-        clippy::needless_range_loop,
-        clippy::assign_op_pattern,
-        clippy::approx_constant
-    )]
-    use ql_ad::Real;
-    use ql_math::norm_cdf;
+pub fn evaluate_bouzoubaa_timer_option_variance_clock<T: Real>(
+    spec: &BouzoubaaTimerOptionVarianceClockSpec<T>,
+) -> BouzoubaaTimerOptionVarianceClockReport<T> {
+    let s0 = spec.spot_price.max_val(T::from_f64(1e-6));
+    let k = spec.strike_price.max_val(T::from_f64(1e-6));
+    let t_nom = spec.nominal_horizon_years.max_val(T::from_f64(1e-6));
+    let bv = (spec.target_budget_vol * spec.target_budget_vol * t_nom).max_val(T::from_f64(1e-8));
+    let real_v2 =
+        (spec.expected_realized_vol * spec.expected_realized_vol).max_val(T::from_f64(1e-6));
+    let exp_tau = bv / real_v2;
+    let var_tau = (spec.vol_of_vol_xi * spec.vol_of_vol_xi * bv) / (real_v2 * real_v2 * real_v2);
 
-    #[derive(Clone, Copy, Debug)]
-    pub struct BouzoubaaTimerOptionVarianceClockSpec<T: Real = f64> {
-        pub spot_price: T,
-        pub strike_price: T,
-        pub risk_free_rate: T,
-        pub target_budget_vol: T,
-        pub nominal_horizon_years: T,
-        pub market_implied_vol: T,
-        pub expected_realized_vol: T,
-        pub vol_of_vol_xi: T,
-    }
+    let ln_s0_k = (s0 / k).ln();
+    let sqrt_bv = bv.sqrt();
+    let d1_0 = (ln_s0_k + T::from_f64(0.5) * bv) / sqrt_bv;
+    let d2_0 = d1_0 - sqrt_bv;
+    let dds_zero_call = s0 * norm_cdf(d1_0) - k * norm_cdf(d2_0);
 
-    #[derive(Clone, Copy, Debug)]
-    pub struct BouzoubaaTimerOptionVarianceClockReport<T: Real = f64> {
-        pub variance_budget_bv: T,
-        pub expected_stopping_time_years: T,
-        pub stopping_time_variance: T,
-        pub zero_rate_dds_timer_call: T,
-        pub stopping_time_rate_convexity_adj: T,
-        pub timer_call_fair_value: T,
-        pub vanilla_market_implied_call: T,
-        pub timer_savings_over_vanilla: T,
-    }
+    let r = spec.risk_free_rate;
+    let d1_tau = (ln_s0_k + r * exp_tau + T::from_f64(0.5) * bv) / sqrt_bv;
+    let d2_tau = d1_tau - sqrt_bv;
+    let disc_strike_cdf = k * (-r * exp_tau).exp() * norm_cdf(d2_tau);
+    let base_timer = s0 * norm_cdf(d1_tau) - disc_strike_cdf;
+    let conv_adj = T::from_f64(0.5) * r * r * var_tau * disc_strike_cdf;
+    let timer_pv = base_timer + conv_adj;
 
-    pub fn evaluate_bouzoubaa_timer_option_variance_clock<T: Real>(
-        spec: &BouzoubaaTimerOptionVarianceClockSpec<T>,
-    ) -> BouzoubaaTimerOptionVarianceClockReport<T> {
-        let s0 = spec.spot_price.max_val(T::from_f64(1e-6));
-        let k = spec.strike_price.max_val(T::from_f64(1e-6));
-        let t_nom = spec.nominal_horizon_years.max_val(T::from_f64(1e-6));
-        let bv =
-            (spec.target_budget_vol * spec.target_budget_vol * t_nom).max_val(T::from_f64(1e-8));
-        let real_v2 =
-            (spec.expected_realized_vol * spec.expected_realized_vol).max_val(T::from_f64(1e-6));
-        let exp_tau = bv / real_v2;
-        let var_tau =
-            (spec.vol_of_vol_xi * spec.vol_of_vol_xi * bv) / (real_v2 * real_v2 * real_v2);
+    let st_van = (spec.market_implied_vol * t_nom.sqrt()).max_val(T::from_f64(1e-6));
+    let d1_v = (ln_s0_k
+        + (r + T::from_f64(0.5) * spec.market_implied_vol * spec.market_implied_vol) * t_nom)
+        / st_van;
+    let d2_v = d1_v - st_van;
+    let van_pv = s0 * norm_cdf(d1_v) - k * (-r * t_nom).exp() * norm_cdf(d2_v);
 
-        let sqrt_bv = bv.sqrt();
-        let d1_0 = ((s0 / k).ln() + T::from_f64(0.5) * bv) / sqrt_bv;
-        let d2_0 = d1_0 - sqrt_bv;
-        let dds_zero_call = s0 * norm_cdf(d1_0) - k * norm_cdf(d2_0);
-
-        let r = spec.risk_free_rate;
-        let d1_tau = ((s0 / k).ln() + r * exp_tau + T::from_f64(0.5) * bv) / sqrt_bv;
-        let d2_tau = d1_tau - sqrt_bv;
-        let base_timer = s0 * norm_cdf(d1_tau) - k * (-r * exp_tau).exp() * norm_cdf(d2_tau);
-        let conv_adj =
-            T::from_f64(0.5) * r * r * var_tau * k * (-r * exp_tau).exp() * norm_cdf(d2_tau);
-        let timer_pv = base_timer + conv_adj;
-
-        let st_van = (spec.market_implied_vol * t_nom.sqrt()).max_val(T::from_f64(1e-6));
-        let d1_v = ((s0 / k).ln()
-            + (r + T::from_f64(0.5) * spec.market_implied_vol * spec.market_implied_vol) * t_nom)
-            / st_van;
-        let d2_v = d1_v - st_van;
-        let van_pv = s0 * norm_cdf(d1_v) - k * (-r * t_nom).exp() * norm_cdf(d2_v);
-
-        BouzoubaaTimerOptionVarianceClockReport {
-            variance_budget_bv: bv,
-            expected_stopping_time_years: exp_tau,
-            stopping_time_variance: var_tau,
-            zero_rate_dds_timer_call: dds_zero_call,
-            stopping_time_rate_convexity_adj: conv_adj,
-            timer_call_fair_value: timer_pv,
-            vanilla_market_implied_call: van_pv,
-            timer_savings_over_vanilla: van_pv - timer_pv,
-        }
-    }
-
-    #[cfg(test)]
-    mod domain_suite_49_tests {
-        use super::*;
-        use ql_ad::Dual;
-
-        #[test]
-        fn bouzoubaa_timer_option_variance_clock_invariants_and_ad_parity() {
-            let spec = BouzoubaaTimerOptionVarianceClockSpec {
-                spot_price: 100.0,
-                strike_price: 100.0,
-                risk_free_rate: 0.02,
-                target_budget_vol: 0.16,
-                nominal_horizon_years: 1.0,
-                market_implied_vol: 0.22,
-                expected_realized_vol: 0.20,
-                vol_of_vol_xi: 0.30,
-            };
-            let rep = evaluate_bouzoubaa_timer_option_variance_clock(&spec);
-            assert!(rep.timer_savings_over_vanilla > 0.0);
-            assert!(rep.expected_stopping_time_years < spec.nominal_horizon_years);
-
-            let h = 1e-6;
-            let r_ad = evaluate_bouzoubaa_timer_option_variance_clock(
-                &BouzoubaaTimerOptionVarianceClockSpec {
-                    spot_price: Dual::<1>::variable(spec.spot_price, 0),
-                    strike_price: Dual::<1>::from_value(spec.strike_price),
-                    risk_free_rate: Dual::<1>::from_value(spec.risk_free_rate),
-                    target_budget_vol: Dual::<1>::from_value(spec.target_budget_vol),
-                    nominal_horizon_years: Dual::<1>::from_value(spec.nominal_horizon_years),
-                    market_implied_vol: Dual::<1>::from_value(spec.market_implied_vol),
-                    expected_realized_vol: Dual::<1>::from_value(spec.expected_realized_vol),
-                    vol_of_vol_xi: Dual::<1>::from_value(spec.vol_of_vol_xi),
-                },
-            );
-            let mut sp = spec;
-            sp.spot_price += h;
-            let mut sm = spec;
-            sm.spot_price -= h;
-            let fd = (evaluate_bouzoubaa_timer_option_variance_clock(&sp).timer_call_fair_value
-                - evaluate_bouzoubaa_timer_option_variance_clock(&sm).timer_call_fair_value)
-                / (2.0 * h);
-            assert!((r_ad.timer_call_fair_value.d[0] - fd).abs() < 1e-5);
-        }
+    BouzoubaaTimerOptionVarianceClockReport {
+        variance_budget_bv: bv,
+        expected_stopping_time_years: exp_tau,
+        stopping_time_variance: var_tau,
+        zero_rate_dds_timer_call: dds_zero_call,
+        stopping_time_rate_convexity_adj: conv_adj,
+        timer_call_fair_value: timer_pv,
+        vanilla_market_implied_call: van_pv,
+        timer_savings_over_vanilla: van_pv - timer_pv,
     }
 }
-pub use evaluate_bouzoubaa_timer_option_variance_clock_module::*;

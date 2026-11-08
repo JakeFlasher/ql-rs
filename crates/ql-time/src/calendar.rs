@@ -1,12 +1,13 @@
 use crate::date::{Date, Period, Weekday};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use thiserror::Error;
 
 const START_DAY: i32 = -25_567; // 1900-01-01 relative to 1970-01-01
 const END_DAY: i32 = 67_934; // 2155-12-31
 const N_WORDS: usize = 1461;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BusinessDayConvention {
     Unadjusted,
     Following,
@@ -16,7 +17,17 @@ pub enum BusinessDayConvention {
     HalfMonthModifiedFollowing,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum CalendarMaskError {
+    #[error("calendar mask start is after its end")]
+    InvalidRange,
+    #[error("calendar mask length does not match its date range")]
+    LengthMismatch,
+    #[error("calendar mask range is outside the bitset domain")]
+    OutOfRange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BitsetCalendar {
     pub name: Arc<str>,
     pub(crate) bits: [u64; N_WORDS],
@@ -30,6 +41,32 @@ impl BitsetCalendar {
             bits: [0; N_WORDS],
         }
     }
+
+    /// Build a value-owned calendar from an explicit inclusive business-day
+    /// mask.  The checked constructor keeps callers away from the private
+    /// bitset representation and is suitable for versioned exchange data.
+    pub fn from_business_day_mask(
+        name: impl Into<Arc<str>>,
+        start: Date,
+        end: Date,
+        mask: &[bool],
+    ) -> Result<Self, CalendarMaskError> {
+        if start > end {
+            return Err(CalendarMaskError::InvalidRange);
+        }
+        if start.0 < START_DAY || end.0 > END_DAY {
+            return Err(CalendarMaskError::OutOfRange);
+        }
+        let expected = (i64::from(end.0) - i64::from(start.0) + 1) as usize;
+        if mask.len() != expected {
+            return Err(CalendarMaskError::LengthMismatch);
+        }
+        let mut calendar = Self::new(name);
+        for (offset, business) in mask.iter().copied().enumerate() {
+            calendar.set(start.add_days(offset as i32), business);
+        }
+        Ok(calendar)
+    }
     pub fn weekend_only() -> Self {
         let mut c = Self::new("Weekend");
         c.fill_weekdays();
@@ -40,8 +77,9 @@ impl BitsetCalendar {
         c.name = Arc::from("TARGET2");
         for y in 1900..=2155 {
             c.add_fixed(y, 1, 1);
-            c.add_easter(y, -2);
-            c.add_easter(y, 1);
+            let e = easter_sunday(y);
+            c.set(e.add_days(-2), false);
+            c.set(e.add_days(1), false);
             c.add_fixed(y, 5, 1);
             c.add_fixed(y, 12, 25);
             c.add_fixed(y, 12, 26);
@@ -101,10 +139,10 @@ impl BitsetCalendar {
     fn observed_fixed(&mut self, y: i32, m: u8, d: u8) {
         if let Ok(x) = Date::from_ymd(y, m, d) {
             self.set(x, false);
-            if x.weekday() == Weekday::Saturday {
-                self.set(x.add_days(-1), false)
-            } else if x.weekday() == Weekday::Sunday {
-                self.set(x.add_days(1), false)
+            match x.weekday() {
+                Weekday::Saturday => self.set(x.add_days(-1), false),
+                Weekday::Sunday => self.set(x.add_days(1), false),
+                _ => {}
             }
         }
     }
@@ -141,8 +179,9 @@ impl BitsetCalendar {
                 _ => {}
             }
         }
-        self.add_easter(y, -2);
-        self.add_easter(y, 1);
+        let e = easter_sunday(y);
+        self.set(e.add_days(-2), false);
+        self.set(e.add_days(1), false);
         self.nth_weekday(y, 5, Weekday::Monday, 1);
         self.last_weekday(y, 5, Weekday::Monday);
         self.last_weekday(y, 8, Weekday::Monday);
@@ -209,29 +248,36 @@ impl BitsetCalendar {
                 // Date::add_days saturates at i32 bounds.  Stop before a
                 // saturated increment can repeat forever for an out-of-range
                 // weekend date.
-                while !self.is_business_day(x) && x.0 < 2_932_896 {
+                while x.0 < Date::MAX.0 && !self.is_business_day(x) {
                     x = x.add_days(1);
                 }
-                if matches!(bdc, BusinessDayConvention::ModifiedFollowing) && x.month() != d.month()
-                    || matches!(bdc, BusinessDayConvention::HalfMonthModifiedFollowing)
-                        && (x.month() != d.month() || (d.day() <= 15 && x.day() > 15))
-                {
-                    self.adjust(d, BusinessDayConvention::Preceding)
-                } else {
-                    x
+                let modified = matches!(bdc, BusinessDayConvention::ModifiedFollowing);
+                let half_month = matches!(bdc, BusinessDayConvention::HalfMonthModifiedFollowing);
+                if modified || half_month {
+                    let (_, d_month, d_day) = d.ymd();
+                    let (_, x_month, x_day) = x.ymd();
+                    let crosses_month = x_month != d_month;
+                    if (modified && crosses_month)
+                        || (half_month && (crosses_month || (d_day <= 15 && x_day > 15)))
+                    {
+                        return self.adjust(d, BusinessDayConvention::Preceding);
+                    }
                 }
+                x
             }
             BusinessDayConvention::Preceding | BusinessDayConvention::ModifiedPreceding => {
                 let mut x = d;
-                while !self.is_business_day(x) && x.0 > -719_468 {
+                while x.0 > Date::MIN.0 && !self.is_business_day(x) {
                     x = x.add_days(-1);
                 }
-                if matches!(bdc, BusinessDayConvention::ModifiedPreceding) && x.month() != d.month()
-                {
-                    self.adjust(d, BusinessDayConvention::Following)
-                } else {
-                    x
+                if matches!(bdc, BusinessDayConvention::ModifiedPreceding) {
+                    let (_, d_month, _) = d.ymd();
+                    let (_, x_month, _) = x.ymd();
+                    if x_month != d_month {
+                        return self.adjust(d, BusinessDayConvention::Following);
+                    }
                 }
+                x
             }
             BusinessDayConvention::Unadjusted => d,
         }
@@ -248,7 +294,7 @@ impl BitsetCalendar {
         // Count set bits over the half-open interval [a, b) using POPCNT.
         // Clamp to the calendar bitset; dates outside the supported range are
         // treated as weekdays by `is_business_day` and counted directly.
-        let mut n: i32 = 0;
+        let mut n: i64 = 0;
         let lo = a.0.max(START_DAY);
         let hi = b.0.min(END_DAY + 1);
         if lo < hi {
@@ -260,48 +306,66 @@ impl BitsetCalendar {
                 let from = start & 63;
                 let to = ((end - 1) & 63) + 1;
                 let width_mask = if to == 64 { u64::MAX } else { (1u64 << to) - 1 };
-                n += (self.bits[first_word] & width_mask & (!0u64 << from)).count_ones() as i32;
+                n += (self.bits[first_word] & width_mask & (!0u64 << from)).count_ones() as i64;
             } else {
-                n += (self.bits[first_word] & (!0u64 << (start & 63))).count_ones() as i32;
+                n += (self.bits[first_word] & (!0u64 << (start & 63))).count_ones() as i64;
                 n += self.bits[first_word + 1..last_word]
                     .iter()
-                    .map(|word| word.count_ones() as i32)
-                    .sum::<i32>();
+                    .map(|word| word.count_ones() as i64)
+                    .sum::<i64>();
                 let last_bits = ((end - 1) & 63) + 1;
                 let last_mask = if last_bits == 64 {
                     u64::MAX
                 } else {
                     (1u64 << last_bits) - 1
                 };
-                n += (self.bits[last_word] & last_mask).count_ones() as i32;
+                n += (self.bits[last_word] & last_mask).count_ones() as i64;
             }
         }
         // Handle portions outside the precomputed range (normally only when
         // users request dates beyond 2155/1900).
         if a.0 < START_DAY {
             let stop = b.0.min(START_DAY);
-            let mut d = a.0;
-            while d < stop {
-                if !Date::from_days(d).is_weekend() {
-                    n += 1;
-                }
-                d += 1;
-            }
+            n += weekdays_in_half_open_range(a.0, stop);
         }
         if b.0 > END_DAY + 1 {
-            let mut d = a.0.max(END_DAY + 1);
-            while d < b.0 {
-                if !Date::from_days(d).is_weekend() {
-                    n += 1;
-                }
-                d += 1;
-            }
+            n += weekdays_in_half_open_range(a.0.max(END_DAY + 1), b.0);
         }
-        sign * n
+        (sign as i64 * n).clamp(i32::MIN as i64, i32::MAX as i64) as i32
     }
     pub fn holidays_word(&self, i: usize) -> u64 {
-        self.bits[i]
+        self.bits.get(i).copied().unwrap_or(0)
     }
+
+    // This extension fills the remaining US holidays while keeping the
+    // public constructor compact.
+    pub fn us_federal() -> Self {
+        Self::us_sofr()
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn is_holiday(&self, d: Date) -> bool {
+        !self.is_business_day(d)
+    }
+}
+
+fn weekdays_in_half_open_range(lo: i32, hi: i32) -> i64 {
+    if lo >= hi {
+        return 0;
+    }
+    let total = i64::from(hi) - i64::from(lo);
+    let full_weeks = total / 7;
+    let rem = (total % 7) as i32;
+    let mut count = full_weeks * 5;
+    for k in 0..rem {
+        if !Date::from_days(lo.wrapping_add(k)).is_weekend() {
+            count += 1;
+        }
+    }
+    count
 }
 
 fn easter_sunday(y: i32) -> Date {
@@ -320,19 +384,4 @@ fn easter_sunday(y: i32) -> Date {
     let month = (h + l - 7 * m + 114) / 31;
     let day = (h + l - 7 * m + 114) % 31 + 1;
     Date::from_ymd(y, month as u8, day as u8).expect("easter")
-}
-
-// This extension fills the remaining US holidays while keeping the public constructor compact.
-impl BitsetCalendar {
-    pub fn us_federal() -> Self {
-        Self::us_sofr()
-    }
-}
-impl BitsetCalendar {
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-    pub fn is_holiday(&self, d: Date) -> bool {
-        !self.is_business_day(d)
-    }
 }

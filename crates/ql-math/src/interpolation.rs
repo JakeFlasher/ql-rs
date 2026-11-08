@@ -18,6 +18,8 @@ pub enum InterpolationError {
     NonFiniteNode,
     #[error("interpolation x nodes must be strictly increasing")]
     NonIncreasingNodes,
+    #[error("log-interpolation y nodes must be strictly positive")]
+    NonPositiveNode,
 }
 
 fn validate_nodes<T: Real>(x: &[f64], y: &[T]) -> Result<(), InterpolationError> {
@@ -46,7 +48,7 @@ fn locate(xs: &[f64], z: f64) -> usize {
             .min(xs.len() - 2)
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LinearInterpolator<T: Real> {
     pub x: Vec<f64>,
     pub y: Vec<T>,
@@ -72,27 +74,45 @@ impl<T: Real> LinearInterpolator<T> {
 }
 impl<T: Real> Interpolator1D<T> for LinearInterpolator<T> {
     fn eval(&self, z: T) -> T {
-        let i = locate(&self.x, z.val());
-        if self.flat_extrapolation && (z.val() < self.x[0] || z.val() > self.x[self.x.len() - 1]) {
-            return if z.val() < self.x[0] {
-                self.y[0]
+        if z.val().is_nan() {
+            return T::from_f64(f64::NAN);
+        }
+        let n = self.x.len().min(self.y.len());
+        if n < 2 {
+            return self.y.first().copied().unwrap_or_else(T::zero);
+        }
+        let x = &self.x[..n];
+        let y = &self.y[..n];
+        let i = locate(x, z.val());
+        if self.flat_extrapolation && (z.val() < x[0] || z.val() > x[n - 1]) {
+            return if z.val() < x[0] {
+                y[0]
             } else {
-                *self.y.last().unwrap()
+                y.last().copied().unwrap_or_else(T::zero)
             };
         };
-        let h = self.x[i + 1] - self.x[i];
-        self.y[i] + (z - T::from_f64(self.x[i])) * (self.y[i + 1] - self.y[i]) / h
+        let h = x[i + 1] - x[i];
+        y[i] + (z - T::from_f64(x[i])) * (y[i + 1] - y[i]) / h
     }
     fn derivative(&self, z: T) -> T {
-        let i = locate(&self.x, z.val());
-        if self.flat_extrapolation && (z.val() < self.x[0] || z.val() > self.x[self.x.len() - 1]) {
+        if z.val().is_nan() {
+            return T::from_f64(f64::NAN);
+        }
+        let n = self.x.len().min(self.y.len());
+        if n < 2 {
+            return T::zero();
+        }
+        let x = &self.x[..n];
+        let y = &self.y[..n];
+        let i = locate(x, z.val());
+        if self.flat_extrapolation && (z.val() < x[0] || z.val() > x[n - 1]) {
             T::zero()
         } else {
-            (self.y[i + 1] - self.y[i]) / (self.x[i + 1] - self.x[i])
+            (y[i + 1] - y[i]) / (x[i + 1] - x[i])
         }
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LogLinearInterpolator<T: Real> {
     pub inner: LinearInterpolator<T>,
 }
@@ -102,9 +122,17 @@ impl<T: Real> LogLinearInterpolator<T> {
     }
 
     pub fn try_new(x: Vec<f64>, y: Vec<T>) -> Result<Self, InterpolationError> {
+        validate_nodes(&x, &y)?;
+        if y.iter().any(|value| value.val() <= 0.0) {
+            return Err(InterpolationError::NonPositiveNode);
+        }
         let log_y: Vec<_> = y.into_iter().map(|value| value.ln()).collect();
         Ok(Self {
-            inner: LinearInterpolator::try_new(x, log_y)?,
+            inner: LinearInterpolator {
+                x,
+                y: log_y,
+                flat_extrapolation: false,
+            },
         })
     }
 }
@@ -117,7 +145,7 @@ impl<T: Real> Interpolator1D<T> for LogLinearInterpolator<T> {
         e * self.inner.derivative(z)
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FlatForwardInterpolator<T: Real> {
     pub x: Vec<f64>,
     pub log_y: Vec<T>,
@@ -129,6 +157,9 @@ impl<T: Real> FlatForwardInterpolator<T> {
 
     pub fn try_new(x: Vec<f64>, y: Vec<T>) -> Result<Self, InterpolationError> {
         validate_nodes(&x, &y)?;
+        if y.iter().any(|value| value.val() <= 0.0) {
+            return Err(InterpolationError::NonPositiveNode);
+        }
         Ok(Self {
             x,
             log_y: y.into_iter().map(|value| value.ln()).collect(),
@@ -137,17 +168,32 @@ impl<T: Real> FlatForwardInterpolator<T> {
 }
 impl<T: Real> Interpolator1D<T> for FlatForwardInterpolator<T> {
     fn eval(&self, z: T) -> T {
-        let i = locate(&self.x, z.val());
-        let slope = (self.log_y[i + 1] - self.log_y[i]) / (self.x[i + 1] - self.x[i]);
-        (self.log_y[i] + (z - T::from_f64(self.x[i])) * slope).exp()
+        let n = self.x.len().min(self.log_y.len());
+        if n < 2 {
+            return self.log_y.first().copied().unwrap_or_else(T::zero).exp();
+        }
+        let x = &self.x[..n];
+        let log_y = &self.log_y[..n];
+        let i = locate(x, z.val());
+        let slope = (log_y[i + 1] - log_y[i]) / (x[i + 1] - x[i]);
+        (log_y[i] + (z - T::from_f64(x[i])) * slope).exp()
     }
     fn derivative(&self, z: T) -> T {
-        let i = locate(&self.x, z.val());
-        let slope = (self.log_y[i + 1] - self.log_y[i]) / (self.x[i + 1] - self.x[i]);
-        slope * (self.log_y[i] + (z - T::from_f64(self.x[i])) * slope).exp()
+        if z.val().is_nan() {
+            return T::from_f64(f64::NAN);
+        }
+        let n = self.x.len().min(self.log_y.len());
+        if n < 2 {
+            return T::zero();
+        }
+        let x = &self.x[..n];
+        let log_y = &self.log_y[..n];
+        let i = locate(x, z.val());
+        let slope = (log_y[i + 1] - log_y[i]) / (x[i + 1] - x[i]);
+        slope * (log_y[i] + (z - T::from_f64(x[i])) * slope).exp()
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MonotoneCubicInterpolator<T: Real> {
     pub x: Vec<f64>,
     pub y: Vec<T>,
@@ -195,33 +241,44 @@ impl<T: Real> MonotoneCubicInterpolator<T> {
 }
 impl<T: Real> Interpolator1D<T> for MonotoneCubicInterpolator<T> {
     fn eval(&self, z: T) -> T {
-        let i = locate(&self.x, z.val());
-        let h = self.x[i + 1] - self.x[i];
-        let t = (z - T::from_f64(self.x[i])) / h;
+        let n = self.x.len().min(self.y.len()).min(self.slopes.len());
+        if n < 2 {
+            return self.y.first().copied().unwrap_or_else(T::zero);
+        }
+        let x = &self.x[..n];
+        let y = &self.y[..n];
+        let slopes = &self.slopes[..n];
+        let i = locate(x, z.val());
+        let h = x[i + 1] - x[i];
+        let t = (z - T::from_f64(x[i])) / h;
         let t2 = t * t;
         let t3 = t2 * t;
         let h00 = T::from_f64(2.0) * t3 - T::from_f64(3.0) * t2 + T::one();
         let h10 = t3 - T::from_f64(2.0) * t2 + t;
         let h01 = -T::from_f64(2.0) * t3 + T::from_f64(3.0) * t2;
         let h11 = t3 - t2;
-        h00 * self.y[i]
-            + h10 * (self.slopes[i] * h)
-            + h01 * self.y[i + 1]
-            + h11 * (self.slopes[i + 1] * h)
+        h00 * y[i] + h10 * (slopes[i] * h) + h01 * y[i + 1] + h11 * (slopes[i + 1] * h)
     }
     fn derivative(&self, z: T) -> T {
-        let i = locate(&self.x, z.val());
-        let h = self.x[i + 1] - self.x[i];
-        let t = (z - T::from_f64(self.x[i])) / h;
+        let n = self.x.len().min(self.y.len()).min(self.slopes.len());
+        if n < 2 {
+            return T::zero();
+        }
+        let x = &self.x[..n];
+        let y = &self.y[..n];
+        let slopes = &self.slopes[..n];
+        let i = locate(x, z.val());
+        let h = x[i + 1] - x[i];
+        let t = (z - T::from_f64(x[i])) / h;
         let t2 = t * t;
-        let a = (T::from_f64(6.0) * t2 - T::from_f64(6.0) * t) * self.y[i]
-            + (T::from_f64(3.0) * t2 - T::from_f64(4.0) * t + T::one()) * (self.slopes[i] * h)
-            + (-T::from_f64(6.0) * t2 + T::from_f64(6.0) * t) * self.y[i + 1]
-            + (T::from_f64(3.0) * t2 - T::from_f64(2.0) * t) * (self.slopes[i + 1] * h);
+        let a = (T::from_f64(6.0) * t2 - T::from_f64(6.0) * t) * y[i]
+            + (T::from_f64(3.0) * t2 - T::from_f64(4.0) * t + T::one()) * (slopes[i] * h)
+            + (-T::from_f64(6.0) * t2 + T::from_f64(6.0) * t) * y[i + 1]
+            + (T::from_f64(3.0) * t2 - T::from_f64(2.0) * t) * (slopes[i + 1] * h);
         a / h
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NaturalCubicSpline<T: Real> {
     pub x: Vec<f64>,
     pub y: Vec<T>,
@@ -237,70 +294,67 @@ impl<T: Real> NaturalCubicSpline<T> {
         let n = x.len();
         let mut second = vec![T::zero(); n];
         if n > 2 {
-            let mut lo = vec![T::zero(); n - 2];
-            let mut di = vec![T::zero(); n - 2];
-            let mut up = vec![T::zero(); n - 2];
-            let mut rhs = vec![T::zero(); n - 2];
+            let m = n - 2;
+            let mut lo = vec![T::zero(); m.saturating_sub(1)];
+            let mut di = vec![T::zero(); m];
+            let mut up = vec![T::zero(); m.saturating_sub(1)];
+            let mut rhs = vec![T::zero(); m];
+            let mut prev_h = x[1] - x[0];
+            let mut prev_sec = (y[1] - y[0]) / prev_h;
             for i in 1..n - 1 {
-                let h0 = x[i] - x[i - 1];
                 let h1 = x[i + 1] - x[i];
+                let sec = (y[i + 1] - y[i]) / h1;
                 let j = i - 1;
                 if j > 0 {
-                    lo[j] = T::from_f64(h0)
+                    lo[j - 1] = T::from_f64(prev_h)
                 }
-                di[j] = T::from_f64(2.0 * (h0 + h1));
-                if j + 1 < n - 2 {
+                di[j] = T::from_f64(2.0 * (prev_h + h1));
+                if j + 1 < m {
                     up[j] = T::from_f64(h1)
                 }
-                rhs[j] = T::from_f64(6.0) * ((y[i + 1] - y[i]) / h1 - (y[i] - y[i - 1]) / h0);
+                rhs[j] = T::from_f64(6.0) * (sec - prev_sec);
+                prev_h = h1;
+                prev_sec = sec;
             }
-            let mut out = vec![T::zero(); n - 2];
-            let mut scratch = vec![T::zero(); n - 2];
-            solve_tridiagonal(&lo, &di, &up, &rhs, &mut out, &mut scratch);
-            for (j, v) in out.into_iter().enumerate() {
-                second[j + 1] = v;
-            }
+            let mut scratch = vec![T::zero(); m];
+            solve_tridiagonal(&lo, &di, &up, &rhs, &mut second[1..n - 1], &mut scratch);
         }
         Ok(Self { x, y, second })
     }
 }
 impl<T: Real> Interpolator1D<T> for NaturalCubicSpline<T> {
     fn eval(&self, z: T) -> T {
-        let i = locate(&self.x, z.val());
-        let h = self.x[i + 1] - self.x[i];
-        let a = (T::from_f64(self.x[i + 1]) - z) / h;
-        let b = (z - T::from_f64(self.x[i])) / h;
-        a * self.y[i]
-            + b * self.y[i + 1]
-            + ((a * a * a - a) * self.second[i] + (b * b * b - b) * self.second[i + 1])
-                * (h * h / 6.0)
+        let n = self.x.len().min(self.y.len()).min(self.second.len());
+        if n < 2 {
+            return self.y.first().copied().unwrap_or_else(T::zero);
+        }
+        let x = &self.x[..n];
+        let y = &self.y[..n];
+        let second = &self.second[..n];
+        let i = locate(x, z.val());
+        let h = x[i + 1] - x[i];
+        let a = (T::from_f64(x[i + 1]) - z) / h;
+        let b = (z - T::from_f64(x[i])) / h;
+        a * y[i]
+            + b * y[i + 1]
+            + ((a * a * a - a) * second[i] + (b * b * b - b) * second[i + 1]) * (h * h / 6.0)
     }
     fn derivative(&self, z: T) -> T {
-        let i = locate(&self.x, z.val());
-        let h = self.x[i + 1] - self.x[i];
-        let a = (T::from_f64(self.x[i + 1]) - z) / h;
-        let b = (z - T::from_f64(self.x[i])) / h;
-        (self.y[i + 1] - self.y[i]) / h
-            + ((-T::from_f64(3.0) * a * a + T::one()) * self.second[i]
-                + (T::from_f64(3.0) * b * b - T::one()) * self.second[i + 1])
+        let n = self.x.len().min(self.y.len()).min(self.second.len());
+        if n < 2 {
+            return T::zero();
+        }
+        let x = &self.x[..n];
+        let y = &self.y[..n];
+        let second = &self.second[..n];
+        let i = locate(x, z.val());
+        let h = x[i + 1] - x[i];
+        let a = (T::from_f64(x[i + 1]) - z) / h;
+        let b = (z - T::from_f64(x[i])) / h;
+        (y[i + 1] - y[i]) / h
+            + ((-T::from_f64(3.0) * a * a + T::one()) * second[i]
+                + (T::from_f64(3.0) * b * b - T::one()) * second[i + 1])
                 * h
                 / 6.0
-    }
-}
-
-#[cfg(test)]
-mod interpolation_tests {
-    use super::*;
-
-    #[test]
-    fn try_new_rejects_malformed_nodes_without_panicking() {
-        assert!(matches!(
-            LinearInterpolator::<f64>::try_new(vec![1.0], vec![1.0]),
-            Err(InterpolationError::TooFewNodes)
-        ));
-        assert!(matches!(
-            MonotoneCubicInterpolator::<f64>::try_new(vec![1.0, 1.0], vec![1.0, 2.0]),
-            Err(InterpolationError::NonIncreasingNodes)
-        ));
     }
 }

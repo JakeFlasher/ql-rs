@@ -1,12 +1,12 @@
 //! Counter-based Philox4x32-10, shared by model and path engines.
 use core::simd::Simd;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhiloxRng {
     pub seed: u64,
 }
 impl PhiloxRng {
-    pub fn new(seed: u64) -> Self {
+    pub const fn new(seed: u64) -> Self {
         Self { seed }
     }
     fn philox(mut c: [u32; 4], mut k: [u32; 2]) -> [u32; 4] {
@@ -50,8 +50,9 @@ impl PhiloxRng {
             [path as u32, (path >> 32) as u32, step, 0],
             [self.seed as u32, (self.seed >> 32) as u32],
         );
+        let next_path = path.wrapping_add(1);
         let b = Self::philox(
-            [(path + 1) as u32, ((path + 1) >> 32) as u32, step, 0],
+            [next_path as u32, (next_path >> 32) as u32, step, 0],
             [self.seed as u32, (self.seed >> 32) as u32],
         );
 

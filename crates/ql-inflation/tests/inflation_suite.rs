@@ -34,7 +34,7 @@ fn zciis_bootstrap_seasonality_and_daily_cpi_interpolation() {
         100.0,
         discount.clone(),
         &quotes,
-        Some(seasonality.clone()),
+        Some(seasonality),
     )
     .unwrap();
     for &(t, k) in &quotes {
@@ -67,7 +67,7 @@ fn ift_inflation_delta_matches_rebootstrap_fd() {
         100.0,
         discount.clone(),
         &quotes,
-        Some(seasonality.clone()),
+        Some(seasonality),
     )
     .unwrap();
     let (value, delta) = calibrated.value_and_par_inflation_delta(|curve| {
@@ -106,7 +106,7 @@ fn ift_inflation_delta_matches_rebootstrap_fd() {
             100.0,
             discount.clone(),
             &up,
-            Some(seasonality.clone()),
+            Some(seasonality),
         )
         .unwrap();
         let cm = CalibratedInflationCurve::bootstrap_with_seasonality(
@@ -114,7 +114,7 @@ fn ift_inflation_delta_matches_rebootstrap_fd() {
             100.0,
             discount.clone(),
             &dn,
-            Some(seasonality.clone()),
+            Some(seasonality),
         )
         .unwrap();
         let z = ZeroCouponInflationSwap {

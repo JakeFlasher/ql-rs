@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Date(pub i32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -13,9 +13,11 @@ pub enum TimeError {
     InvalidMonth(u8),
     #[error("date out of supported calendar range")]
     OutOfRange,
+    #[error("invalid schedule: {0}")]
+    InvalidSchedule(&'static str),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Weekday {
     Monday,
     Tuesday,
@@ -26,7 +28,7 @@ pub enum Weekday {
     Sunday,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Frequency {
     Once,
     NoFrequency,
@@ -69,7 +71,7 @@ impl Frequency {
         }
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Period {
     Days(i32),
     Weeks(i32),
@@ -148,12 +150,8 @@ impl Date {
         year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
     }
     pub fn end_of_month(self) -> Self {
-        Self::from_ymd(
-            self.year(),
-            self.month(),
-            days_in_month(self.year(), self.month()),
-        )
-        .expect("valid")
+        let (year, month, _) = self.ymd();
+        Self::from_ymd(year, month, days_in_month(year, month)).unwrap_or(Self::MAX)
     }
     pub const fn add_days(self, days: i32) -> Self {
         Self(self.0.saturating_add(days))

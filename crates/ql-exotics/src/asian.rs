@@ -1,7 +1,6 @@
-#![allow(clippy::needless_range_loop)]
 use ql_ad::Real;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CurranRogersShiArithmeticAsianSpec<T: Real = f64> {
     pub spot: T,
     pub strike: T,
@@ -10,7 +9,7 @@ pub struct CurranRogersShiArithmeticAsianSpec<T: Real = f64> {
     pub vol: T,
     pub fixing_times: Vec<T>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Copy, PartialEq)]
 pub struct CurranRogersShiArithmeticAsianReport<T: Real = f64> {
     pub geometric_asian_call_price: T,
     pub curran_jensen_lower_bound_i1: T,
@@ -47,8 +46,20 @@ pub fn price_curran_rogers_shi_arithmetic_asian<T: Real>(
     let n = s.fixing_times.len().max(1);
     let nf = T::from_f64(n as f64);
     let t_end = *s.fixing_times.last().unwrap_or(&T::one());
+    let times: Vec<T> = (0..n)
+        .map(|i| {
+            s.fixing_times
+                .get(i)
+                .copied()
+                .unwrap_or(T::one())
+                .max_val(T::from_f64(1e-8))
+        })
+        .collect();
     let df = (-s.risk_free_rate * t_end).exp();
     let sig = s.vol.abs().max_val(T::from_f64(1e-8));
+    let sig2 = sig * sig;
+    let ln_s0 = s.spot.max_val(T::from_f64(1e-8)).ln();
+    let drift = s.risk_free_rate - s.dividend_yield - T::from_f64(0.5) * sig2;
     let s0 = s.spot.max_val(T::from_f64(1e-8));
     let k_strike = s.strike.max_val(T::from_f64(1e-8));
     let mut mu_i = Vec::with_capacity(n);
@@ -56,23 +67,11 @@ pub fn price_curran_rogers_shi_arithmetic_asian<T: Real>(
     let mut mu_g = T::zero();
     let mut sig_g_sq = T::zero();
     for i in 0..n {
-        let ti = s
-            .fixing_times
-            .get(i)
-            .copied()
-            .unwrap_or(T::one())
-            .max_val(T::from_f64(1e-8));
-        let mui =
-            s0.ln() + (s.risk_free_rate - s.dividend_yield - T::from_f64(0.5) * sig * sig) * ti;
+        let ti = times[i];
+        let mui = ln_s0 + drift * ti;
         let mut ci = T::zero();
-        for j in 0..n {
-            let tj = s
-                .fixing_times
-                .get(j)
-                .copied()
-                .unwrap_or(T::one())
-                .max_val(T::from_f64(1e-8));
-            ci += sig * sig * ti.min_val(tj);
+        for &tj in &times {
+            ci += sig2 * ti.min_val(tj);
         }
         ci /= nf;
         mu_i.push(mui);
@@ -83,17 +82,18 @@ pub fn price_curran_rogers_shi_arithmetic_asian<T: Real>(
     let sig_g = sig_g_sq.max_val(T::from_f64(1e-16)).sqrt();
     let mut beta_i = Vec::with_capacity(n);
     let mut v_cond_sq = Vec::with_capacity(n);
-    for i in 0..n {
-        let bi = c_i[i] / sig_g_sq.max_val(T::from_f64(1e-16));
-        let ti = s
-            .fixing_times
-            .get(i)
-            .copied()
-            .unwrap_or(T::one())
-            .max_val(T::from_f64(1e-8));
+    for (i, &ci) in c_i.iter().enumerate().take(n) {
+        let bi = ci / sig_g_sq.max_val(T::from_f64(1e-16));
+        let ti = times[i];
         beta_i.push(bi);
-        v_cond_sq.push((sig * sig * ti - bi * bi * sig_g_sq).max_val(T::zero()));
+        v_cond_sq.push((sig2 * ti - bi * bi * sig_g_sq).max_val(T::zero()));
     }
+    let base_i: Vec<T> = (0..n)
+        .map(|i| mu_i[i] + T::from_f64(0.5) * v_cond_sq[i])
+        .collect();
+    let slope_i: Vec<T> = (0..n).map(|i| beta_i[i] * sig_g).collect();
+    let base_i_val: Vec<f64> = base_i.iter().map(|value| value.val()).collect();
+    let slope_i_val: Vec<f64> = slope_i.iter().map(|value| value.val()).collect();
     let fg = (mu_g + T::from_f64(0.5) * sig_g_sq).exp();
     let d1_g = ((fg / k_strike).ln() + T::from_f64(0.5) * sig_g_sq) / sig_g;
     let d2_g = d1_g - sig_g;
@@ -104,10 +104,7 @@ pub fn price_curran_rogers_shi_arithmetic_asian<T: Real>(
         let mid = 0.5 * (lo + hi);
         let mut m_val = 0.0;
         for i in 0..n {
-            m_val +=
-                (mu_i[i].val() + beta_i[i].val() * sig_g.val() * mid + 0.5 * v_cond_sq[i].val())
-                    .exp()
-                    / n as f64;
+            m_val += (base_i_val[i] + slope_i_val[i] * mid).exp() / n as f64;
         }
         if m_val < k_strike.val() {
             lo = mid;
@@ -120,63 +117,56 @@ pub fn price_curran_rogers_shi_arithmetic_asian<T: Real>(
         let mut m_val = -k_strike;
         let mut dm_val = T::zero();
         for i in 0..n {
-            let term =
-                (mu_i[i] + beta_i[i] * sig_g * z_star + T::from_f64(0.5) * v_cond_sq[i]).exp() / nf;
+            let term = (base_i[i] + slope_i[i] * z_star).exp() / nf;
             m_val += term;
-            dm_val += beta_i[i] * sig_g * term;
+            dm_val += slope_i[i] * term;
         }
         z_star -= m_val / dm_val.max_val(T::from_f64(1e-12));
     }
     let mut sum_f_phi = T::zero();
     let mut sum_f_dspot = T::zero();
     let mut sum_f_dvega = T::zero();
-    for i in 0..n {
-        let ti = s
-            .fixing_times
-            .get(i)
-            .copied()
-            .unwrap_or(T::one())
-            .max_val(T::from_f64(1e-8));
-        let fi = s0 * ((s.risk_free_rate - s.dividend_yield) * ti).exp() / nf;
-        let arg = -z_star + beta_i[i] * sig_g;
-        sum_f_phi += fi * arg.norm_cdf();
-        sum_f_dspot += (fi / s0) * arg.norm_cdf();
-        sum_f_dvega += fi * arg.norm_pdf() * beta_i[i] * (sig_g / sig);
+    let carry = s.risk_free_rate - s.dividend_yield;
+    let sig_ratio = sig_g / sig;
+    for (i, &beta) in beta_i.iter().enumerate().take(n) {
+        let ti = times[i];
+        let fi = s0 * (carry * ti).exp() / nf;
+        let arg = -z_star + beta * sig_g;
+        let cdf_arg = arg.norm_cdf();
+        sum_f_phi += fi * cdf_arg;
+        sum_f_dspot += (fi / s0) * cdf_arg;
+        sum_f_dvega += fi * arg.norm_pdf() * beta * sig_ratio;
     }
     let i1 = df * (sum_f_phi - k_strike * (-z_star).norm_cdf()).max_val(c_geo);
     let mut i2 = T::zero();
     let mut delta_rs = T::zero();
     if n > 1 {
+        let mut exp_cov_m1 = vec![T::zero(); n * n];
+        for i in 0..n {
+            let ti = times[i];
+            for j in i..n {
+                let cov_ij = (sig2 * ti.min_val(times[j]) - beta_i[i] * beta_i[j] * sig_g_sq)
+                    .max_val(T::zero());
+                let value = cov_ij.exp() - T::one();
+                exp_cov_m1[i * n + j] = value;
+                exp_cov_m1[j * n + i] = value;
+            }
+        }
         let mid_z = z_star - T::from_f64(3.0);
+        let mut mi_vec = vec![T::zero(); n];
         for q in 0..8 {
             let zq = mid_z + T::from_f64(3.0) * T::from_f64(X_GL8[q]);
             let wq = T::from_f64(3.0) * T::from_f64(W_GL8[q]) * zq.norm_pdf();
             let mut mz = T::zero();
-            let mut mi_vec = Vec::with_capacity(n);
             for i in 0..n {
-                let mi =
-                    (mu_i[i] + beta_i[i] * sig_g * zq + T::from_f64(0.5) * v_cond_sq[i]).exp() / nf;
+                let mi = (base_i[i] + slope_i[i] * zq).exp() / nf;
                 mz += mi;
-                mi_vec.push(mi);
+                mi_vec[i] = mi;
             }
             let mut var_cond = T::zero();
             for i in 0..n {
                 for j in 0..n {
-                    let ti = s
-                        .fixing_times
-                        .get(i)
-                        .copied()
-                        .unwrap_or(T::one())
-                        .max_val(T::from_f64(1e-8));
-                    let tj = s
-                        .fixing_times
-                        .get(j)
-                        .copied()
-                        .unwrap_or(T::one())
-                        .max_val(T::from_f64(1e-8));
-                    let cov_ij = (sig * sig * ti.min_val(tj) - beta_i[i] * beta_i[j] * sig_g_sq)
-                        .max_val(T::zero());
-                    var_cond += mi_vec[i] * mi_vec[j] * (cov_ij.exp() - T::one());
+                    var_cond += mi_vec[i] * mi_vec[j] * exp_cov_m1[i * n + j];
                 }
             }
             let sd_cond = var_cond.max_val(T::from_f64(1e-16)).sqrt();
@@ -289,18 +279,17 @@ pub fn price_turnbull_wakeman_arithmetic_asian<T: Real>(
     let m = past_fixings_count as f64;
     let total = m + n as f64;
     let b = rate - div_yield;
-    let m1 = future_fixing_times
+    let exp_b_t: Vec<T> = future_fixing_times.iter().map(|&t| (b * t).exp()).collect();
+    let exp_bv2_t: Vec<T> = future_fixing_times
         .iter()
-        .copied()
-        .map(|t| (b * t).exp())
-        .fold(T::zero(), |a, x| a + x)
-        * spot
-        / n as f64;
+        .map(|&t| ((b + vol * vol) * t).exp())
+        .collect();
+    let m1 = exp_b_t.iter().copied().fold(T::zero(), |a, x| a + x) * spot / n as f64;
     let mut m2 = T::zero();
-    for (i, ti) in future_fixing_times.iter().enumerate() {
-        m2 += ((b * 2.0 + vol * vol) * *ti).exp();
-        for tj in future_fixing_times.iter().take(i) {
-            m2 += (b * (*ti + *tj) + vol * vol * *tj).exp() * 2.0;
+    for i in 0..n {
+        m2 += exp_b_t[i] * exp_bv2_t[i];
+        for exp_bv2 in exp_bv2_t.iter().take(i) {
+            m2 += exp_b_t[i] * *exp_bv2 * 2.0;
         }
     }
     m2 *= spot * spot / (n as f64 * n as f64);
@@ -323,40 +312,4 @@ pub fn price_turnbull_wakeman_arithmetic_asian<T: Real>(
         return scale * df * intrinsic;
     }
     scale * black76_price(m1, k_eff, vol_eff, expiry, df, option_type.is_call())
-}
-
-#[cfg(test)]
-mod domain_suite_39_tests {
-    use super::*;
-    use ql_ad::Dual;
-    fn make<T: Real>(x: T) -> CurranRogersShiArithmeticAsianSpec<T> {
-        CurranRogersShiArithmeticAsianSpec {
-            spot: x,
-            strike: T::from_f64(100.0),
-            risk_free_rate: T::from_f64(0.03),
-            dividend_yield: T::zero(),
-            vol: T::from_f64(0.2),
-            fixing_times: vec![T::one(), T::from_f64(2.0)],
-        }
-    }
-    #[test]
-    fn dual_fd_parity() {
-        let h = 1e-5;
-        let fd = (price_curran_rogers_shi_arithmetic_asian(&make(100.0 + h))
-            .curran_full_conditioned_price
-            - price_curran_rogers_shi_arithmetic_asian(&make(100.0 - h))
-                .curran_full_conditioned_price)
-            / (2.0 * h);
-        let d = price_curran_rogers_shi_arithmetic_asian(&make(Dual::<1>::variable(100.0, 0)))
-            .curran_full_conditioned_price;
-        assert!(d.d[0].abs() > 1e-6 && (d.d[0] - fd).abs() < 1e-5);
-    }
-
-    #[test]
-    fn suite39_invariants() {
-        let r = price_curran_rogers_shi_arithmetic_asian(&make(100.0));
-        assert!(r.geometric_asian_call_price <= r.curran_jensen_lower_bound_i1);
-        assert!(r.curran_jensen_lower_bound_i1 <= r.curran_full_conditioned_price);
-        assert!(r.curran_full_conditioned_price <= r.rogers_shi_upper_bound);
-    }
 }

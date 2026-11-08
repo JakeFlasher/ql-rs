@@ -31,11 +31,14 @@ fn critical_call(spot: f64, strike: f64, rate: f64, div: f64, vol: f64, expiry: 
     let h =
         -((rate - div) * expiry + 2.0 * vol * expiry.sqrt()) * strike / (s_inf - strike).max(1e-12);
     let seed = s_inf + (strike - s_inf) * h.exp();
+    let vol_sqrt_t = vol * expiry.sqrt();
+    let drift_t = (rate - div + 0.5 * sig2) * expiry;
+    let df_div = (-div * expiry).exp();
     let residual = |x: f64| {
-        let d1 = ((x / strike).ln() + (rate - div + 0.5 * sig2) * expiry) / (vol * expiry.sqrt());
+        let d1 = ((x / strike).ln() + drift_t) / vol_sqrt_t;
         x - strike
             - black_scholes_price(x, strike, vol, expiry, rate, div, true)
-            - x / q2 * (1.0 - (-(div) * expiry).exp() * d1.norm_cdf())
+            - x / q2 * (1.0 - df_div * d1.norm_cdf())
     };
     let lo = strike.max(1e-10);
     let hi = (seed * 4.0).max(spot.max(strike) * 4.0).max(lo * 2.0);
@@ -76,6 +79,9 @@ fn baw_call<T: Real>(spot: T, strike: T, rate: T, div: T, vol: T, expiry: T) -> 
         vol.val(),
         expiry.val(),
     );
+    if spot.val() >= root {
+        return spot - strike;
+    }
     let sig2 = vol * vol;
     let n = (rate - div) * 2.0 / sig2;
     let h_k = if (rate * expiry).val().abs() < 1e-8 {
@@ -84,34 +90,32 @@ fn baw_call<T: Real>(spot: T, strike: T, rate: T, div: T, vol: T, expiry: T) -> 
         T::from_f64(2.0) * rate / (sig2 * (T::one() - (-rate * expiry).exp()))
     };
     let q2 = (-(n - T::one()) + ((n - T::one()) * (n - T::one()) + h_k * 4.0).sqrt()) / 2.0;
+    let vol_sqrt_t = vol * expiry.sqrt();
+    let drift_t = (rate - div + sig2 * 0.5) * expiry;
+    let df_div = (-div * expiry).exp();
     let residual = |x: T| {
-        let d1 = ((x / strike).ln() + (rate - div + sig2 * 0.5) * expiry) / (vol * expiry.sqrt());
+        let d1 = ((x / strike).ln() + drift_t) / vol_sqrt_t;
         x - strike
             - european(x, strike, rate, div, vol, expiry, true)
-            - x / q2 * (T::one() - (-div * expiry).exp() * d1.norm_cdf())
+            - x / q2 * (T::one() - df_div * d1.norm_cdf())
     };
     let x = T::from_f64(root);
-    let d1 = ((x / strike).ln() + (rate - div + sig2 * 0.5) * expiry) / (vol * expiry.sqrt());
-    let delta = (-div * expiry).exp() * d1.norm_cdf();
+    let d1 = ((x / strike).ln() + drift_t) / vol_sqrt_t;
+    let delta = df_div * d1.norm_cdf();
     let pdf = d1.norm_pdf();
-    let dres = (T::one() - T::one() / q2) * (T::one() - delta)
-        + (-div * expiry).exp() * pdf / (q2 * vol * expiry.sqrt());
-    let gamma_e = (-div * expiry).exp() * pdf / (x * vol * expiry.sqrt());
-    let a = (-div * expiry).exp() * pdf / (vol * expiry.sqrt());
-    let d2res = -gamma_e - (-a / x + a * d1 / (x * vol * expiry.sqrt())) / q2;
+    let dres = (T::one() - T::one() / q2) * (T::one() - delta) + df_div * pdf / (q2 * vol_sqrt_t);
+    let a = df_div * pdf / vol_sqrt_t;
+    let gamma_e = a / x;
+    let d2res = -gamma_e - (-a / x + a * d1 / (x * vol_sqrt_t)) / q2;
     let star = ift_lift_1d(
         root,
         residual,
         dres.max_val(T::from_f64(1e-14)),
         d2res.val(),
     );
-    let d1s = ((star / strike).ln() + (rate - div + sig2 * 0.5) * expiry) / (vol * expiry.sqrt());
-    let a2 = star / q2 * (T::one() - (-div * expiry).exp() * d1s.norm_cdf());
-    if spot.val() >= root {
-        spot - strike
-    } else {
-        european(spot, strike, rate, div, vol, expiry, true) + a2 * (spot / star).pow(q2)
-    }
+    let d1s = ((star / strike).ln() + drift_t) / vol_sqrt_t;
+    let a2 = star / q2 * (T::one() - df_div * d1s.norm_cdf());
+    european(spot, strike, rate, div, vol, expiry, true) + a2 * (spot / star).pow(q2)
 }
 
 fn critical_put(_spot: f64, strike: f64, rate: f64, div: f64, vol: f64, expiry: f64) -> f64 {
@@ -126,10 +130,13 @@ fn critical_put(_spot: f64, strike: f64, rate: f64, div: f64, vol: f64, expiry: 
         2.0 * rate / (v2 * (1.0 - (-rate * expiry).exp()))
     };
     let q1 = (-(n - 1.0) - ((n - 1.0).powi(2) + 4.0 * hk).sqrt()) / 2.0;
+    let vol_sqrt_t = vol * expiry.sqrt();
+    let drift_t = (rate - div + 0.5 * v2) * expiry;
+    let df_div = (-div * expiry).exp();
     let dres = |x: f64| {
-        let d1 = ((x / strike).ln() + (rate - div + 0.5 * v2) * expiry) / (vol * expiry.sqrt());
+        let d1 = ((x / strike).ln() + drift_t) / vol_sqrt_t;
         let pe = european(x, strike, rate, div, vol, expiry, false).val();
-        strike - x - pe + x / q1 * (1.0 - (-div * expiry).exp() * (-d1).norm_cdf())
+        strike - x - pe + x / q1 * (1.0 - df_div * (-d1).norm_cdf())
     };
     let hi = (strike * (1.0 - 1e-10)).max(1e-10);
     brent_solve(dres, 1e-10, hi, 1e-12, 200).unwrap_or_else(|_| {
@@ -167,32 +174,34 @@ fn baw_put<T: Real>(spot: T, strike: T, rate: T, div: T, vol: T, expiry: T) -> T
         vol.val(),
         expiry.val(),
     );
+    if spot.val() <= root {
+        return strike - spot;
+    }
+    let vol_sqrt_t = vol * expiry.sqrt();
+    let drift_t = (rate - div + v2 * 0.5) * expiry;
+    let df_div = (-div * expiry).exp();
     let residual = |x: T| {
-        let d1 = ((x / strike).ln() + (rate - div + v2 * 0.5) * expiry) / (vol * expiry.sqrt());
+        let d1 = ((x / strike).ln() + drift_t) / vol_sqrt_t;
         strike - x - european(x, strike, rate, div, vol, expiry, false)
-            + x / q1 * (T::one() - (-div * expiry).exp() * (-d1).norm_cdf())
+            + x / q1 * (T::one() - df_div * (-d1).norm_cdf())
     };
     let x = T::from_f64(root);
-    let d1 = ((x / strike).ln() + (rate - div + v2 * 0.5) * expiry) / (vol * expiry.sqrt());
-    let d = (-div * expiry).exp() * (-d1).norm_cdf();
+    let d1 = ((x / strike).ln() + drift_t) / vol_sqrt_t;
+    let d = df_div * (-d1).norm_cdf();
     let pdf = d1.norm_pdf();
-    let fx = -(T::one() - T::one() / q1) * (T::one() - d)
-        + (-div * expiry).exp() * pdf / (q1 * vol * expiry.sqrt());
+    let fx = -(T::one() - T::one() / q1) * (T::one() - d) + df_div * pdf / (q1 * vol_sqrt_t);
     // second derivative of the residual, assembled from the BS gamma and the
     // analytic derivative of the boundary term.
-    let gamma_e = (-div * expiry).exp() * pdf / (x * vol * expiry.sqrt());
-    let aa = (-div * expiry).exp() * pdf / (vol * expiry.sqrt());
-    let fxx = -gamma_e + (-aa / x + aa * d1 / (x * vol * expiry.sqrt())) / q1;
+    let a = df_div * pdf / vol_sqrt_t;
+    let gamma_e = a / x;
+    let fxx = -gamma_e + (-a / x + a * d1 / (x * vol_sqrt_t)) / q1;
     let star = ift_lift_1d(root, residual, fx, fxx.val());
-    let ds = ((star / strike).ln() + (rate - div + v2 * 0.5) * expiry) / (vol * expiry.sqrt());
-    let acoef = -star / q1 * (T::one() - (-div * expiry).exp() * (-ds).norm_cdf());
-    if spot.val() <= root {
-        strike - spot
-    } else {
-        european(spot, strike, rate, div, vol, expiry, false) + acoef * (spot / star).pow(q1)
-    }
+    let ds = ((star / strike).ln() + drift_t) / vol_sqrt_t;
+    let acoef = -star / q1 * (T::one() - df_div * (-ds).norm_cdf());
+    european(spot, strike, rate, div, vol, expiry, false) + acoef * (spot / star).pow(q1)
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BaroneAdesiWhaleyEngine;
 impl BaroneAdesiWhaleyEngine {
     pub fn critical_spot(
@@ -227,17 +236,19 @@ impl BaroneAdesiWhaleyEngine {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BjerksundStensland1993Engine;
 #[allow(clippy::too_many_arguments)]
 fn bs_phi<T: Real>(s: T, t: T, gamma: T, h: T, i: T, r: T, b: T, v: T) -> T {
     let st = v * t.sqrt();
-    let lambda_rate = -r + gamma * b + gamma * (gamma - 1.0) * v * v * 0.5;
+    let v2 = v * v;
+    let lambda_rate = -r + gamma * b + gamma * (gamma - 1.0) * v2 * 0.5;
     let lambda = lambda_rate * t;
-    let d1 = (-(s / h).ln() - (b + (gamma - 0.5) * v * v) * t) / st;
+    let d1 = (-(s / h).ln() - (b + (gamma - 0.5) * v2) * t) / st;
     let d2 = d1 - T::from_f64(2.0) * (i / s).ln() / st;
     lambda.exp()
         * (d1.norm_cdf()
-            - (i / s).pow(T::from_f64(2.0) * b / (v * v) + gamma * 2.0 - 1.0) * d2.norm_cdf())
+            - (i / s).pow(T::from_f64(2.0) * b / v2 + gamma * 2.0 - 1.0) * d2.norm_cdf())
 }
 fn bs93_call<T: Real>(s: T, k: T, r: T, q: T, v: T, t: T) -> T {
     // Early exercise is unnecessary only when b=r-q >= r (q<=0).  In
@@ -246,8 +257,10 @@ fn bs93_call<T: Real>(s: T, k: T, r: T, q: T, v: T, t: T) -> T {
         return european(s, k, r, q, v, t, true);
     }
     let v2 = v * v;
-    let beta = (T::from_f64(0.5) - (r - q) / v2)
-        + (((r - q) / v2 - T::from_f64(0.5)).powf(2.0) + T::from_f64(2.0) * r / v2).sqrt();
+    let b_over_v2 = (r - q) / v2;
+    let beta_term = b_over_v2 - T::from_f64(0.5);
+    let beta =
+        (T::from_f64(0.5) - b_over_v2) + (beta_term * beta_term + T::from_f64(2.0) * r / v2).sqrt();
     let binf = beta / (beta - 1.0) * k;
     let b = r - q;
     let b0 = if r.val() <= 0.0 {
@@ -261,7 +274,6 @@ fn bs93_call<T: Real>(s: T, k: T, r: T, q: T, v: T, t: T) -> T {
     if s.val() >= i.val() {
         s - k
     } else {
-        let b = r - q;
         let phi_b = bs_phi(s, t, beta, i, i, r, b, v);
         let phi_1_i = bs_phi(s, t, T::one(), i, i, r, b, v);
         let phi_1_k = bs_phi(s, t, T::one(), k, i, r, b, v);
@@ -288,6 +300,7 @@ impl BjerksundStensland1993Engine {
         }
     }
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BjerksundStensland2002Engine;
 #[allow(clippy::too_many_arguments)]
 fn bs_psi<T: Real>(s: T, t: T, gamma: T, h: T, i2: T, i1: T, t1: T, r: T, b: T, v: T) -> T {
@@ -295,19 +308,24 @@ fn bs_psi<T: Real>(s: T, t: T, gamma: T, h: T, i2: T, i1: T, t1: T, r: T, b: T, 
     // bivariate-normal terms are retained in AD form; no finite differences or
     // primal extraction is used in the pricing graph.
     let st = v * t.sqrt();
+    let v2 = v * v;
     let st1 = v * t1.sqrt();
     let rho = (t1 / t).sqrt();
-    let kappa = T::from_f64(2.0) * b / (v * v) + T::from_f64(2.0) * gamma - T::one();
-    let lambda = -r + gamma * b + gamma * (gamma - T::one()) * v * v * 0.5;
-    let drift = b + (gamma - 0.5) * v * v;
-    let e1 = -((s / i1).ln() + drift * t1) / st1;
-    let e2 = -((i2 * i2 / (s * i1)).ln() + drift * t1) / st1;
-    let e3 = -((s / i1).ln() - drift * t1) / st1;
-    let e4 = -((i2 * i2 / (s * i1)).ln() - drift * t1) / st1;
-    let f1 = -((s / h).ln() + drift * t) / st;
-    let f2 = -((i2 * i2 / (s * h)).ln() + drift * t) / st;
-    let f3 = -((i1 * i1 / (s * h)).ln() + drift * t) / st;
-    let f4 = -((s * i1 * i1 / (h * i2 * i2)).ln() + drift * t) / st;
+    let kappa = T::from_f64(2.0) * b / v2 + T::from_f64(2.0) * gamma - T::one();
+    let lambda = -r + gamma * b + gamma * (gamma - T::one()) * v2 * 0.5;
+    let drift = b + (gamma - 0.5) * v2;
+    let ln_s_i1 = (s / i1).ln();
+    let ln_i2_sq_s_i1 = (i2 * i2 / (s * i1)).ln();
+    let drift_t1 = drift * t1;
+    let drift_t = drift * t;
+    let e1 = -(ln_s_i1 + drift_t1) / st1;
+    let e2 = -(ln_i2_sq_s_i1 + drift_t1) / st1;
+    let e3 = -(ln_s_i1 - drift_t1) / st1;
+    let e4 = -(ln_i2_sq_s_i1 - drift_t1) / st1;
+    let f1 = -((s / h).ln() + drift_t) / st;
+    let f2 = -((i2 * i2 / (s * h)).ln() + drift_t) / st;
+    let f3 = -((i1 * i1 / (s * h)).ln() + drift_t) / st;
+    let f4 = -((s * i1 * i1 / (h * i2 * i2)).ln() + drift_t) / st;
     let p11 = ql_math::bivariate_normal_cdf(e1, f1, rho);
     let p12 = ql_math::bivariate_normal_cdf(e2, f2, rho);
     let p13 = ql_math::bivariate_normal_cdf(e3, f3, -rho);
@@ -322,8 +340,10 @@ fn bs2002_call<T: Real>(s: T, k: T, r: T, q: T, v: T, t: T) -> T {
     let t1 = (T::from_f64(5.0).sqrt() - T::one()) * t * 0.5;
     let v2 = v * v;
     let b = r - q;
-    let beta = (T::from_f64(0.5) - b / v2)
-        + ((b / v2 - T::from_f64(0.5)).powf(2.0) + T::from_f64(2.0) * r / v2).sqrt();
+    let b_over_v2 = b / v2;
+    let beta_term = b_over_v2 - T::from_f64(0.5);
+    let beta =
+        (T::from_f64(0.5) - b_over_v2) + (beta_term * beta_term + T::from_f64(2.0) * r / v2).sqrt();
     let binf = beta / (beta - T::one()) * k;
     let b0 = if r.val() <= 0.0 {
         k
@@ -370,6 +390,7 @@ impl BjerksundStensland2002Engine {
         }
     }
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct JuQuadraticEngine;
 impl JuQuadraticEngine {
     pub fn critical_spot(
@@ -397,11 +418,19 @@ impl JuQuadraticEngine {
                 return european(s, k, r, q, v, t, true);
             }
             let root = critical_call(s.val(), k.val(), r.val(), q.val(), v.val(), t.val());
+            if s.val() >= root {
+                return s - k;
+            }
             let v2 = v * v;
             let n = (r - q) * 2.0 / v2;
             let alpha = r * 2.0 / v2;
             let beta = n;
-            let h = T::one() - (-r * t).exp();
+            let sqrt_t = t.sqrt();
+            let vol_sqrt_t = v * sqrt_t;
+            let drift_t = (r - q + v2 * 0.5) * t;
+            let df_q = (-q * t).exp();
+            let df_r = (-r * t).exp();
+            let h = T::one() - df_r;
             let alpha_over_h = if h.val().abs() < 1e-10 {
                 T::from_f64(2.0) / (v2 * t)
             } else {
@@ -410,34 +439,31 @@ impl JuQuadraticEngine {
             let disc = ((beta - T::one()) * (beta - T::one()) + alpha_over_h * 4.0).sqrt();
             let q2 = (-(beta - T::one()) + disc) * 0.5;
             let residual = |x: T| {
-                let d1 = ((x / k).ln() + (r - q + v2 * 0.5) * t) / (v * t.sqrt());
+                let d1 = ((x / k).ln() + drift_t) / vol_sqrt_t;
                 x - k
                     - european(x, k, r, q, v, t, true)
-                    - x / q2 * (T::one() - (-q * t).exp() * d1.norm_cdf())
+                    - x / q2 * (T::one() - df_q * d1.norm_cdf())
             };
             let star0 = root.max(k.val() * (1.0 + 1e-10));
             let star_t = T::from_f64(star0);
-            let d1s0 = ((star_t / k).ln() + (r - q + v2 * 0.5) * t) / (v * t.sqrt());
-            let dlt = (-q * t).exp() * d1s0.norm_cdf();
+            let d1s0 = ((star_t / k).ln() + drift_t) / vol_sqrt_t;
+            let dlt = df_q * d1s0.norm_cdf();
             let pdf = d1s0.norm_pdf();
-            let f_x = (T::one() - T::one() / q2) * (T::one() - dlt)
-                + (-q * t).exp() * pdf / (q2 * v * t.sqrt());
-            let gam = (-q * t).exp() * pdf / (star_t * v * t.sqrt());
-            let aa = (-q * t).exp() * pdf / (v * t.sqrt());
-            let f_xx = -gam - (-aa / star_t + aa * d1s0 / (star_t * v * t.sqrt())) / q2;
+            let f_x =
+                (T::one() - T::one() / q2) * (T::one() - dlt) + df_q * pdf / (q2 * vol_sqrt_t);
+            let a = df_q * pdf / vol_sqrt_t;
+            let gamma_e = a / star_t;
+            let f_xx = -gamma_e - (-a / star_t + a * d1s0 / (star_t * vol_sqrt_t)) / q2;
             let star = ift_lift_1d(star0, residual, f_x, f_xx.val());
-            let d1s = ((star / k).ln() + (r - q + v2 * 0.5) * t) / (v * t.sqrt());
+            let d1s = ((star / k).ln() + drift_t) / vol_sqrt_t;
             let pdf_s = d1s.norm_pdf();
             let euro_star = european(star, k, r, q, v, t, true);
             let h_a = star - k - euro_star;
-            if s.val() >= root {
-                return s - k;
-            }
             let ell = (s / star).ln();
-            let d_ve_dt = -q * star * (-q * t).exp() * d1s.norm_cdf()
-                + r * k * (-r * t).exp() * (d1s - v * t.sqrt()).norm_cdf()
-                + star * (-q * t).exp() * pdf_s * v / (t.sqrt() * 2.0);
-            let disc0 = (-r * t).exp();
+            let d_ve_dt = -q * star * df_q * d1s.norm_cdf()
+                + r * k * df_r * (d1s - vol_sqrt_t).norm_cdf()
+                + star * df_q * pdf_s * v / (sqrt_t * 2.0);
+            let disc0 = df_r;
             let alpha_lambda_prime = -alpha_over_h * alpha_over_h / disc;
             let alpha_ve_h = T::from_f64(2.0) / (v2 * disc0) * d_ve_dt;
             let denom_l = disc;
@@ -454,41 +480,47 @@ impl JuQuadraticEngine {
             let v2 = v * v;
             let beta = (r - q) * 2.0 / v2;
             let alpha = r * 2.0 / v2;
-            let h = T::one() - (-r * t).exp();
+            let sqrt_t = t.sqrt();
+            let vol_sqrt_t = v * sqrt_t;
+            let drift_t = (r - q + v2 * 0.5) * t;
+            let df_q = (-q * t).exp();
+            let df_r = (-r * t).exp();
+            let h = T::one() - df_r;
             let alpha_over_h = if h.val().abs() < 1e-10 {
                 T::from_f64(2.0) / (v2 * t)
             } else {
                 alpha / h
             };
-            let disc = ((beta - T::one()).powf(2.0) + alpha_over_h * 4.0).sqrt();
+            let beta_m_one = beta - T::one();
+            let disc = (beta_m_one * beta_m_one + alpha_over_h * 4.0).sqrt();
             let lambda = (T::one() - beta - disc) * 0.5;
             let root = critical_put(s.val(), k.val(), r.val(), q.val(), v.val(), t.val());
-            let residual = |x: T| {
-                let d1 = ((x / k).ln() + (r - q + v2 * 0.5) * t) / (v * t.sqrt());
-                let euro = european(x, k, r, q, v, t, false);
-                k - x - euro + x / lambda * (T::one() - (-q * t).exp() * (-d1).norm_cdf())
-            };
-            let x = T::from_f64(root);
-            let d1 = ((x / k).ln() + (r - q + v2 * 0.5) * t) / (v * t.sqrt());
-            let d = (-q * t).exp() * (-d1).norm_cdf();
-            let pdf = d1.norm_pdf();
-            let fx = -(T::one() - T::one() / lambda) * (T::one() - d)
-                + (-q * t).exp() * pdf / (lambda * v * t.sqrt());
-            let gamma = (-q * t).exp() * pdf / (x * v * t.sqrt());
-            let aa = (-q * t).exp() * pdf / (v * t.sqrt());
-            let fxx = -gamma + (-aa / x + aa * d1 / (x * v * t.sqrt())) / lambda;
-            let star = ift_lift_1d(root, residual, fx, fxx.val());
-            let d1s = ((star / k).ln() + (r - q + v2 * 0.5) * t) / (v * t.sqrt());
-            let pdf_s = d1s.norm_pdf();
-            let euro_star = european(star, k, r, q, v, t, false);
-            let h_a = k - star - euro_star;
             if s.val() <= root {
                 return (k - s).max_val(european(s, k, r, q, v, t, false));
             }
-            let theta = q * star * (-q * t).exp() * (-d1s).norm_cdf()
-                - r * k * (-r * t).exp() * (-d1s + v * t.sqrt()).norm_cdf()
-                + star * (-q * t).exp() * pdf_s * v / (t.sqrt() * 2.0);
-            let disc0 = (-r * t).exp();
+            let residual = |x: T| {
+                let d1 = ((x / k).ln() + drift_t) / vol_sqrt_t;
+                let euro = european(x, k, r, q, v, t, false);
+                k - x - euro + x / lambda * (T::one() - df_q * (-d1).norm_cdf())
+            };
+            let x = T::from_f64(root);
+            let d1 = ((x / k).ln() + drift_t) / vol_sqrt_t;
+            let d = df_q * (-d1).norm_cdf();
+            let pdf = d1.norm_pdf();
+            let fx = -(T::one() - T::one() / lambda) * (T::one() - d)
+                + df_q * pdf / (lambda * vol_sqrt_t);
+            let a = df_q * pdf / vol_sqrt_t;
+            let gamma_e = a / x;
+            let fxx = -gamma_e + (-a / x + a * d1 / (x * vol_sqrt_t)) / lambda;
+            let star = ift_lift_1d(root, residual, fx, fxx.val());
+            let d1s = ((star / k).ln() + drift_t) / vol_sqrt_t;
+            let pdf_s = d1s.norm_pdf();
+            let euro_star = european(star, k, r, q, v, t, false);
+            let h_a = k - star - euro_star;
+            let theta = q * star * df_q * (-d1s).norm_cdf()
+                - r * k * df_r * (-d1s + vol_sqrt_t).norm_cdf()
+                + star * df_q * pdf_s * v / (sqrt_t * 2.0);
+            let disc0 = df_r;
             let alpha_lambda_prime = alpha_over_h * alpha_over_h / disc;
             let alpha_ve_h = T::from_f64(2.0) / (v2 * disc0) * theta;
             let denom = -disc;

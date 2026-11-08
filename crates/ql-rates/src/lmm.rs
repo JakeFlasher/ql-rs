@@ -1,7 +1,7 @@
 use ql_ad::Real;
 use ql_mc::PhiloxRng;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ForwardMarketModel<T: Real> {
     pub tenor_times: Vec<f64>,
     pub initial_forwards: Vec<T>,
@@ -12,7 +12,7 @@ pub struct ForwardMarketModel<T: Real> {
     pub corr_floor: f64,
     pub backward_looking_rfr: bool,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TarnSpec<T: Real> {
     pub notional: T,
     pub target_coupon: T,
@@ -22,7 +22,7 @@ pub struct TarnSpec<T: Real> {
     pub coupon_cap: T,
     pub smoothing_eps: f64,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CallableRangeAccrualSpec<T: Real> {
     pub notional: T,
     pub coupon_rate: T,
@@ -33,7 +33,9 @@ pub struct CallableRangeAccrualSpec<T: Real> {
 }
 impl<T: Real> ForwardMarketModel<T> {
     pub fn discount_factor_0(&self, period_idx: usize) -> T {
-        let i = period_idx.min(self.initial_forwards.len());
+        let i = period_idx
+            .min(self.initial_forwards.len())
+            .min(self.tenor_times.len().saturating_sub(1));
         let mut df = self.initial_df_t0;
         for j in 0..i {
             let tau = self.tenor_times[j + 1] - self.tenor_times[j];
@@ -42,11 +44,14 @@ impl<T: Real> ForwardMarketModel<T> {
         df
     }
 
-    fn corr_chol(&self) -> Vec<Vec<f64>> {
-        let m = self.initial_forwards.len();
+    fn corr_chol(&self) -> Vec<f64> {
+        let m = self
+            .initial_forwards
+            .len()
+            .min(self.tenor_times.len().saturating_sub(1));
         let floor = self.corr_floor.clamp(0.0, 0.999);
         let decay = self.corr_decay.max(0.0);
-        let mut l = vec![vec![0.0; m]; m];
+        let mut l = vec![0.0; m * m];
         for i in 0..m {
             for j in 0..=i {
                 let ti = self.tenor_times.get(i).copied().unwrap_or(i as f64);
@@ -58,20 +63,29 @@ impl<T: Real> ForwardMarketModel<T> {
                 };
                 let mut s = c;
                 for k in 0..j {
-                    s -= l[i][k] * l[j][k];
+                    s -= l[i * m + k] * l[j * m + k];
                 }
-                l[i][j] = if i == j {
+                l[i * m + j] = if i == j {
                     s.max(1e-12).sqrt()
                 } else {
-                    s / l[j][j].max(1e-12)
+                    s / l[j * m + j].max(1e-12)
                 };
             }
         }
         l
     }
 
-    fn simulate_terminal_paths(&self, n_paths: usize, seed: u64) -> Vec<(Vec<T>, Vec<T>)> {
-        let m = self.initial_forwards.len();
+    fn for_each_terminal_path<F>(&self, n_paths: usize, seed: u64, mut visit: F)
+    where
+        F: FnMut(&[T], &[T], &[f64]),
+    {
+        let m = self
+            .initial_forwards
+            .len()
+            .min(self.tenor_times.len().saturating_sub(1));
+        if m == 0 {
+            return;
+        }
         let l = self.corr_chol();
         let rng = PhiloxRng::new(seed);
         let df_terminal = self.discount_factor_0(m);
@@ -80,99 +94,128 @@ impl<T: Real> ForwardMarketModel<T> {
         } else {
             1.0
         };
-        let mut out = Vec::with_capacity(n_paths.max(1));
+        let taus: Vec<f64> = (0..m)
+            .map(|i| self.tenor_times[i + 1] - self.tenor_times[i])
+            .collect();
+        let disps: Vec<T> = (0..m)
+            .map(|i| self.displacements.get(i).copied().unwrap_or(T::zero()))
+            .collect();
+        let vols: Vec<T> = (0..m)
+            .map(|i| self.volatilities.get(i).copied().unwrap_or(T::zero()) * rfr_scale)
+            .collect();
+        let mut tau_rho = vec![0.0; m * m];
+        for i in 0..m {
+            for j in 0..=i {
+                let mut rho_ij = 0.0;
+                for k in 0..=j {
+                    rho_ij += l[i * m + k] * l[j * m + k];
+                }
+                tau_rho[i * m + j] = taus[j] * rho_ij;
+                if j != i {
+                    tau_rho[j * m + i] = taus[i] * rho_ij;
+                }
+            }
+        }
+        let mut f = vec![T::zero(); m];
+        let mut z_raw = vec![0.0; m];
+        let mut z = vec![0.0; m];
+        let mut f_pred = vec![T::zero(); m];
+        let mut g_pred = vec![T::zero(); m];
+        let mut g_corr = vec![T::zero(); m];
+        let mut drift0 = vec![T::zero(); m];
+        let mut numeraire_dfs = vec![T::zero(); m];
         for p in 0..n_paths.max(1) {
-            let mut f = self.initial_forwards.clone();
+            f.copy_from_slice(&self.initial_forwards[..m]);
             let mut prev_t = 0.0;
-            for step in 0..m {
-                let t = self.tenor_times[step].max(prev_t);
+            for (step, &time) in self.tenor_times.iter().take(m).enumerate() {
+                let t = time.max(prev_t);
                 let dt = t - prev_t;
                 prev_t = t;
                 if dt <= 1e-12 {
                     continue;
                 }
-                let z_raw: Vec<f64> = (0..m)
-                    .map(|j| rng.normal4(p as u64, (step * m + j) as u32)[0])
-                    .collect();
-                let mut z = vec![0.0; m];
-                for i in step..m {
-                    for j in 0..=i {
-                        z[i] += l[i][j] * z_raw[j];
-                    }
+                let sqrt_dt = dt.sqrt();
+                for (j, value) in z_raw.iter_mut().enumerate() {
+                    *value = rng.normal4(p as u64, (step * m + j) as u32)[0];
                 }
-                let mut f_pred = f.clone();
-                let mut drift0 = vec![T::zero(); m];
                 for i in step..m {
-                    let si = self.displacements.get(i).copied().unwrap_or(T::zero());
-                    let vi = self.volatilities.get(i).copied().unwrap_or(T::zero()) * rfr_scale;
+                    let mut acc = 0.0;
+                    for j in 0..=i {
+                        acc += l[i * m + j] * z_raw[j];
+                    }
+                    z[i] = acc;
+                }
+                for j in (step + 1)..m {
+                    g_pred[j] = (f[j] + disps[j]) * vols[j]
+                        / (T::one() + f[j] * taus[j]).max_val(T::from_f64(1e-6));
+                }
+                for i in step..m {
+                    let si = disps[i];
+                    let vi = vols[i];
                     let mut mu = T::zero();
                     for j in (i + 1)..m {
-                        let tau_j = self.tenor_times[j + 1] - self.tenor_times[j];
-                        let sj = self.displacements.get(j).copied().unwrap_or(T::zero());
-                        let vj = self.volatilities.get(j).copied().unwrap_or(T::zero()) * rfr_scale;
-                        let rho_ij: f64 = (0..=i.min(j)).map(|k| l[i][k] * l[j][k]).sum();
-                        mu -= (f[j] + sj) * vj * (tau_j * rho_ij)
-                            / (T::one() + f[j] * tau_j).max_val(T::from_f64(1e-6));
+                        mu -= g_pred[j] * tau_rho[i * m + j];
                     }
                     drift0[i] = mu * vi;
                     let fi_s = (f[i] + si).max_val(T::from_f64(1e-8));
                     f_pred[i] = fi_s
-                        * ((drift0[i] - vi * vi * 0.5) * dt + vi * (dt.sqrt() * z[i])).exp()
+                        * ((drift0[i] - vi * vi * 0.5) * dt + vi * (sqrt_dt * z[i])).exp()
                         - si;
                 }
+                for j in (step + 1)..m {
+                    g_corr[j] = (f_pred[j] + disps[j]) * vols[j]
+                        / (T::one() + f_pred[j] * taus[j]).max_val(T::from_f64(1e-6));
+                }
                 for i in step..m {
-                    let si = self.displacements.get(i).copied().unwrap_or(T::zero());
-                    let vi = self.volatilities.get(i).copied().unwrap_or(T::zero()) * rfr_scale;
+                    let si = disps[i];
+                    let vi = vols[i];
                     let mut mu1 = T::zero();
                     for j in (i + 1)..m {
-                        let tau_j = self.tenor_times[j + 1] - self.tenor_times[j];
-                        let sj = self.displacements.get(j).copied().unwrap_or(T::zero());
-                        let vj = self.volatilities.get(j).copied().unwrap_or(T::zero()) * rfr_scale;
-                        let rho_ij: f64 = (0..=i.min(j)).map(|k| l[i][k] * l[j][k]).sum();
-                        mu1 -= (f_pred[j] + sj) * vj * (tau_j * rho_ij)
-                            / (T::one() + f_pred[j] * tau_j).max_val(T::from_f64(1e-6));
+                        mu1 -= g_corr[j] * tau_rho[i * m + j];
                     }
                     let drift = (drift0[i] + mu1 * vi) * 0.5;
                     let fi_s = (f[i] + si).max_val(T::from_f64(1e-8));
-                    f[i] =
-                        fi_s * ((drift - vi * vi * 0.5) * dt + vi * (dt.sqrt() * z[i])).exp() - si;
+                    f[i] = fi_s * ((drift - vi * vi * 0.5) * dt + vi * (sqrt_dt * z[i])).exp() - si;
                 }
             }
-            let mut numeraire_dfs = vec![df_terminal; m];
             let mut acc = df_terminal;
             for i in (0..m).rev() {
                 numeraire_dfs[i] = acc;
-                let tau = self.tenor_times[i + 1] - self.tenor_times[i];
-                acc *= (T::one() + f[i] * tau).max_val(T::from_f64(1e-6));
+                acc *= (T::one() + f[i] * taus[i]).max_val(T::from_f64(1e-6));
             }
-            out.push((f, numeraire_dfs));
+            visit(&f, &numeraire_dfs, &taus);
         }
-        out
     }
 
     pub fn price_caplet_mc(&self, period_idx: usize, strike: T, n_paths: usize, seed: u64) -> T {
         if period_idx >= self.initial_forwards.len() || self.tenor_times.len() < period_idx + 2 {
             return T::zero();
         }
-        let tau = self.tenor_times[period_idx + 1] - self.tenor_times[period_idx];
-        let paths = self.simulate_terminal_paths(n_paths, seed);
         let mut sum = T::zero();
-        for (f, dfs) in &paths {
-            sum += (f[period_idx] - strike).max_val(T::zero()) * tau * dfs[period_idx];
-        }
-        sum / paths.len() as f64
+        let mut count = 0usize;
+        self.for_each_terminal_path(n_paths, seed, |f, dfs, taus| {
+            sum += (f[period_idx] - strike).max_val(T::zero()) * taus[period_idx] * dfs[period_idx];
+            count += 1;
+        });
+        sum / count as f64
     }
 
     pub fn price_tarn_mc(&self, spec: &TarnSpec<T>, n_paths: usize, seed: u64) -> T {
-        let m = self.initial_forwards.len();
-        let paths = self.simulate_terminal_paths(n_paths, seed);
+        let m = self
+            .initial_forwards
+            .len()
+            .min(self.tenor_times.len().saturating_sub(1));
+        if m == 0 {
+            return T::zero();
+        }
         let eps = spec.smoothing_eps.max(1e-6);
         let mut total = T::zero();
-        for (f, dfs) in &paths {
+        let mut count = 0usize;
+        self.for_each_terminal_path(n_paths, seed, |f, dfs, taus| {
             let mut accrued = T::zero();
             let mut pv = T::zero();
             for i in 0..m {
-                let tau = self.tenor_times[i + 1] - self.tenor_times[i];
+                let tau = taus[i];
                 let c = (spec.fixed_rate - spec.gearing * f[i])
                     .max_val(spec.coupon_floor)
                     .min_val(spec.coupon_cap);
@@ -184,8 +227,9 @@ impl<T: Real> ForwardMarketModel<T> {
                 accrued += period_cpn;
             }
             total += pv * spec.notional;
-        }
-        total / paths.len() as f64
+            count += 1;
+        });
+        total / count as f64
     }
 
     pub fn price_callable_range_accrual_mc(
@@ -194,28 +238,37 @@ impl<T: Real> ForwardMarketModel<T> {
         n_paths: usize,
         seed: u64,
     ) -> T {
-        let m = self.initial_forwards.len();
-        let paths = self.simulate_terminal_paths(n_paths, seed);
-        let np = paths.len();
+        let m = self
+            .initial_forwards
+            .len()
+            .min(self.tenor_times.len().saturating_sub(1));
+        if m == 0 {
+            return T::zero();
+        }
+        let np = n_paths.max(1);
         let eps = spec.smoothing_eps.max(1e-6);
-        let mut cf = vec![vec![T::zero(); m]; np];
-        for (p, (f, dfs)) in paths.iter().enumerate() {
+        let mut cf = vec![T::zero(); np * m];
+        let mut f_vals = vec![0.0; np * m];
+        let mut path = 0usize;
+        self.for_each_terminal_path(n_paths, seed, |f, dfs, taus| {
             for i in 0..m {
                 let ind = f[i].smooth_heaviside_c2(spec.lower_bound, eps)
                     * (T::one() - f[i].smooth_heaviside_c2(spec.upper_bound, eps));
-                let tau = self.tenor_times[i + 1] - self.tenor_times[i];
-                cf[p][i] = spec.notional * spec.coupon_rate * tau * ind * dfs[i];
+                let tau = taus[i];
+                cf[path * m + i] = spec.notional * spec.coupon_rate * tau * ind * dfs[i];
+                f_vals[path * m + i] = f[i].val();
             }
-        }
-        let mut cont: Vec<T> = (0..np).map(|p| cf[p][m - 1]).collect();
+            path += 1;
+        });
+        let mut cont: Vec<T> = (0..np).map(|p| cf[p * m + m - 1]).collect();
         for i in (0..(m - 1)).rev() {
             if spec.call_period_indices.contains(&(i + 1)) {
-                let f_mean = paths.iter().map(|(f, _)| f[i].val()).sum::<f64>() / np as f64;
+                let f_mean = (0..np).map(|p| f_vals[p * m + i]).sum::<f64>() / np as f64;
                 let y_mean = cont.iter().map(|v| v.val()).sum::<f64>() / np as f64;
                 let mut cov = 0.0;
                 let mut var = 1e-12;
                 for p in 0..np {
-                    let dx = paths[p].0[i].val() - f_mean;
+                    let dx = f_vals[p * m + i] - f_mean;
                     cov += dx * (cont[p].val() - y_mean);
                     var += dx * dx;
                 }
@@ -225,14 +278,14 @@ impl<T: Real> ForwardMarketModel<T> {
                     (spec.notional * spec.coupon_rate * T::from_f64(0.5 * rem_tau))
                         * self.discount_factor_0(i + 1);
                 for p in 0..np {
-                    let expected_cont = y_mean + beta * (paths[p].0[i].val() - f_mean);
+                    let expected_cont = y_mean + beta * (f_vals[p * m + i] - f_mean);
                     if expected_cont > call_threshold.val() {
                         cont[p] = call_threshold;
                     }
                 }
             }
             for p in 0..np {
-                cont[p] += cf[p][i];
+                cont[p] += cf[p * m + i];
             }
         }
         cont.into_iter().fold(T::zero(), |a, z| a + z) / np as f64

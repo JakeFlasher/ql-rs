@@ -4,7 +4,7 @@ use ql_ad::{Real, SimdReal};
 use ql_models::HestonParams;
 use ql_vol::black_scholes_price;
 
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct GbmSoaSimulator {
     pub spot: f64,
     pub vol: f64,
@@ -59,10 +59,11 @@ impl GbmSoaSimulator {
         let df = (-self.rate * self.expiry).exp();
 
         let n_batches = self.n_paths.max(1).div_ceil(16);
+        let log_spot = Simd::<f64, 8>::splat(self.spot.ln());
         let mut sum = 0.0;
         let mut ss = 0.0;
         for b in 0..n_batches {
-            let mut log_s_pos = Simd::<f64, 8>::splat(self.spot.ln());
+            let mut log_s_pos = log_spot;
             let mut log_s_neg = log_s_pos;
             let base_path = (b as u64) * 2;
             for j in 0..steps {
@@ -134,12 +135,13 @@ impl GbmSoaSimulator {
         let mut dw = vec![0.0; steps];
         let dt = self.expiry / steps as f64;
         let drift = (self.rate - self.div - 0.5 * self.vol * self.vol) * dt;
+        let log_spot = self.spot.ln();
         let mut sum = 0.0;
         let n = self.n_paths.max(1);
         for _ in 0..n {
             sob.next_normal_point(&mut z);
             bridge.transform(&z, &mut dw);
-            let mut log_s_pos = self.spot.ln();
+            let mut log_s_pos = log_spot;
             let mut log_s_neg = log_s_pos;
             for &w in &dw {
                 log_s_pos += drift + self.vol * w;
@@ -184,32 +186,37 @@ pub fn price_asian_arithmetic_rqmc(
         "RQMC Asian supports at most 64 fixings"
     );
     let times = fixing_times.to_vec();
-    let bridge = crate::BrownianBridge::new(times.clone());
+    let bridge = crate::BrownianBridge::new(times);
+    let mut drifts = [0.0f64; 64];
+    let mut prev = 0.0;
+    for i in 0..fixing_times.len() {
+        let dt = fixing_times[i] - prev;
+        drifts[i] = (rate - div - 0.5 * vol * vol) * dt;
+        prev = fixing_times[i];
+    }
+    let df = (-rate * expiry).exp();
+    let log_spot = spot.ln();
+    let n_fix = fixing_times.len().max(1) as f64;
     crate::rqmc_estimate_with_stderr(
-        times.len(),
+        fixing_times.len(),
         points_per_scramble,
         scrambles,
         seed,
         |normals| {
             let mut increments = [0.0f64; 64];
-            bridge.transform(normals, &mut increments[..times.len()]);
-            let mut log_pos = spot.ln();
-            let mut log_neg = spot.ln();
+            bridge.transform(normals, &mut increments[..fixing_times.len()]);
+            let mut log_pos = log_spot;
+            let mut log_neg = log_spot;
             let mut sum_pos = 0.0;
             let mut sum_neg = 0.0;
-            let mut prev = 0.0;
-            for i in 0..times.len() {
-                let t = times[i];
-                let dt = t - prev;
-                let drift = (rate - div - 0.5 * vol * vol) * dt;
-                log_pos += drift + vol * increments[i];
-                log_neg += drift - vol * increments[i];
+            for i in 0..fixing_times.len() {
+                log_pos += drifts[i] + vol * increments[i];
+                log_neg += drifts[i] - vol * increments[i];
                 sum_pos += log_pos.exp();
                 sum_neg += log_neg.exp();
-                prev = t;
             }
-            let avg_pos = sum_pos / times.len().max(1) as f64;
-            let avg_neg = sum_neg / times.len().max(1) as f64;
+            let avg_pos = sum_pos / n_fix;
+            let avg_neg = sum_neg / n_fix;
             let payoff = |avg: f64| {
                 if is_call {
                     (avg - strike).max(0.0)
@@ -217,12 +224,12 @@ pub fn price_asian_arithmetic_rqmc(
                     (strike - avg).max(0.0)
                 }
             };
-            0.5 * (payoff(avg_pos) + payoff(avg_neg)) * (-rate * expiry).exp()
+            0.5 * (payoff(avg_pos) + payoff(avg_neg)) * df
         },
     )
 }
 
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct HestonQeSimulator {
     pub params: HestonParams<f64>,
     pub spot: f64,
@@ -232,6 +239,17 @@ pub struct HestonQeSimulator {
     pub n_paths: usize,
     pub n_steps: usize,
     pub seed: u64,
+}
+
+#[derive(Clone, Copy)]
+struct HestonQeConstants {
+    e: f64,
+    k0_base: f64,
+    k1: f64,
+    k2: f64,
+    k3: f64,
+    k4: f64,
+    a_corr: f64,
 }
 
 impl HestonQeSimulator {
@@ -258,89 +276,117 @@ impl HestonQeSimulator {
         }
     }
 
-    fn qe_step(&self, s: f64, v: f64, dt: f64, z_x: f64, z_v: f64) -> (f64, f64) {
+    fn qe_constants(&self, dt: f64) -> HestonQeConstants {
+        let kappa = self.params.kappa;
+        let sigma_v = self.params.sigma_v;
+        let rho = self.params.rho;
+        let e = (-kappa * dt).exp();
+        if sigma_v.abs() < 1e-14 {
+            return HestonQeConstants {
+                e,
+                k0_base: 0.0,
+                k1: 0.0,
+                k2: 0.0,
+                k3: 0.0,
+                k4: 0.0,
+                a_corr: 0.0,
+            };
+        }
+        let rho_over_sig = rho / sigma_v;
+        let g1 = 0.5;
+        let g2 = 0.5;
+        let k1 = g1 * dt * (kappa * rho_over_sig - 0.5) - rho_over_sig;
+        let k2 = g2 * dt * (kappa * rho_over_sig - 0.5) + rho_over_sig;
+        let k3 = g1 * dt * (1.0 - rho * rho);
+        let k4 = g2 * dt * (1.0 - rho * rho);
+        let a_corr = k2 + 0.5 * k4;
+        HestonQeConstants {
+            e,
+            k0_base: -rho * kappa * self.params.theta * dt / sigma_v,
+            k1,
+            k2,
+            k3,
+            k4,
+            a_corr,
+        }
+    }
+
+    fn qe_step(
+        &self,
+        s: f64,
+        v: f64,
+        dt: f64,
+        z_x: f64,
+        z_v: f64,
+        constants: HestonQeConstants,
+    ) -> (f64, f64) {
         let kappa = self.params.kappa;
         let theta = self.params.theta;
         let sigma_v = self.params.sigma_v;
-        let rho = self.params.rho;
-
-        let e = (-kappa * dt).exp();
+        let sig2 = sigma_v * sigma_v;
+        let e = constants.e;
+        let one_m_e = 1.0 - e;
         let m = theta + (v - theta) * e;
-        let s2 = if sigma_v.abs() < 1e-14 {
-            0.0
-        } else if kappa.abs() < 1e-14 {
-            v * sigma_v * sigma_v * dt
-        } else {
-            (v * sigma_v * sigma_v * e / kappa * (1.0 - e)
-                + theta * sigma_v * sigma_v / (2.0 * kappa) * (1.0 - e) * (1.0 - e))
-                .max(0.0)
-        };
         if sigma_v.abs() < 1e-14 {
             let v_int = if kappa.abs() < 1e-12 {
                 v * dt
             } else {
-                theta * dt + (v - theta) * (1.0 - e) / kappa
+                theta * dt + (v - theta) * one_m_e / kappa
             }
             .max(0.0);
             let log_next = s + (self.rate - self.div - 0.5 * v_int / dt) * dt + v_int.sqrt() * z_x;
             return (log_next, m.max(0.0));
         }
+        let s2 = if kappa.abs() < 1e-14 {
+            v * sig2 * dt
+        } else {
+            (v * sig2 * e / kappa * one_m_e + theta * sig2 / (2.0 * kappa) * one_m_e * one_m_e)
+                .max(0.0)
+        };
         let s2 = s2.max(1e-16);
         let psi = s2 / (m * m).max(1e-16);
-        let vv = if psi <= 1.5 {
-            let inv_psi = 2.0 / psi;
-            let b2 = inv_psi - 1.0 + (inv_psi * (inv_psi - 1.0)).sqrt();
-            let b = b2.sqrt();
-            let a = m / (1.0 + b2);
-            a * (b + z_v) * (b + z_v)
-        } else {
-            let pp = (psi - 1.0) / (psi + 1.0);
-            let beta = (1.0 - pp) / m.max(1e-16);
-            let uu = ql_ad::Real::norm_cdf(z_v);
-            if uu <= pp {
-                0.0
-            } else {
-                ((1.0 - pp) / (1.0 - uu)).ln() / beta
-            }
-        }
-        .max(0.0);
-
-        // Andersen QE-M martingale correction (Eqs. 38--40).  The correction
-        // is evaluated from the same conditional variance law as the state
-        // transition, preserving E[S_{t+dt}|F_t] = S_t exp((r-q)dt).
-        let g1 = 0.5;
-        let g2 = 0.5;
-        let k1 = g1 * dt * (kappa * rho / sigma_v - 0.5) - rho / sigma_v;
-        let k2 = g2 * dt * (kappa * rho / sigma_v - 0.5) + rho / sigma_v;
-        let k3 = g1 * dt * (1.0 - rho * rho);
-        let k4 = g2 * dt * (1.0 - rho * rho);
-        let a_corr = k2 + 0.5 * k4;
-        // Martingale correction used by the regular QE branch as well as the
-        // QE-M branch.  Keeping this initialized avoids silently switching to
-        // an uncorrected drift when a moment condition is near singular.
-        let mut k0 = -rho * kappa * theta * dt / sigma_v;
-        if psi <= 1.5 {
+        let (b, aa, pp, beta, vv) = if psi <= 1.5 {
             let inv_psi = 2.0 / psi;
             let b2 = inv_psi - 1.0 + (inv_psi * (inv_psi - 1.0)).sqrt();
             let b = b2.sqrt();
             let aa = m / (1.0 + b2);
-            let den = 1.0 - 2.0 * a_corr * aa;
-            if den > 1e-12 {
-                k0 = -a_corr * b * b * aa / den + 0.5 * den.ln() - (k1 + 0.5 * k3) * v;
-            }
+            (b, aa, 0.0, 0.0, aa * (b + z_v) * (b + z_v))
         } else {
             let pp = (psi - 1.0) / (psi + 1.0);
             let beta = (1.0 - pp) / m.max(1e-16);
-            if beta > a_corr + 1e-12 {
-                k0 = -(pp + beta * (1.0 - pp) / (beta - a_corr)).ln() - (k1 + 0.5 * k3) * v;
+            let uu = ql_ad::Real::norm_cdf(z_v);
+            let vv = if uu <= pp {
+                0.0
+            } else {
+                ((1.0 - pp) / (1.0 - uu)).ln() / beta
+            };
+            (0.0, 0.0, pp, beta, vv)
+        };
+        let vv = vv.max(0.0);
+
+        // Andersen QE-M martingale correction (Eqs. 38--40).  The correction
+        // is evaluated from the same conditional variance law as the state
+        // transition, preserving E[S_{t+dt}|F_t] = S_t exp((r-q)dt).
+        // Martingale correction used by the regular QE branch as well as the
+        // QE-M branch.  Keeping this initialized avoids silently switching to
+        // an uncorrected drift when a moment condition is near singular.
+        let mut k0 = constants.k0_base;
+        if psi <= 1.5 {
+            let den = 1.0 - 2.0 * constants.a_corr * aa;
+            if den > 1e-12 {
+                k0 = -constants.a_corr * b * b * aa / den + 0.5 * den.ln()
+                    - (constants.k1 + 0.5 * constants.k3) * v;
             }
+        } else if beta > constants.a_corr + 1e-12 {
+            k0 = -(pp + beta * (1.0 - pp) / (beta - constants.a_corr)).ln()
+                - (constants.k1 + 0.5 * constants.k3) * v;
         }
         let s_next = s
             + (self.rate - self.div) * dt
             + k0
-            + k1 * v
-            + k2 * vv
-            + ((k3 * v + k4 * vv).max(0.0)).sqrt() * z_x;
+            + constants.k1 * v
+            + constants.k2 * vv
+            + ((constants.k3 * v + constants.k4 * vv).max(0.0)).sqrt() * z_x;
         (s_next, vv)
     }
 
@@ -356,19 +402,21 @@ impl HestonQeSimulator {
         let rng = crate::PhiloxRng::new(self.seed);
         let steps = self.n_steps.max(1);
         let dt = self.expiry / steps as f64;
+        let qe_constants = self.qe_constants(dt);
         let df = (-self.rate * self.expiry).exp();
+        let log_spot = self.spot.ln();
         let n = self.n_paths.max(1);
         let mut sum = 0.0;
         let mut ss = 0.0;
         for p in 0..n {
-            let mut s_pos = self.spot.ln();
+            let mut s_pos = log_spot;
             let mut v_pos = self.params.v0;
             let mut s_neg = s_pos;
             let mut v_neg = v_pos;
             for j in 0..steps {
                 let z = rng.normal4(p as u64, j as u32);
-                (s_pos, v_pos) = self.qe_step(s_pos, v_pos, dt, z[0], z[1]);
-                (s_neg, v_neg) = self.qe_step(s_neg, v_neg, dt, -z[0], -z[1]);
+                (s_pos, v_pos) = self.qe_step(s_pos, v_pos, dt, z[0], z[1], qe_constants);
+                (s_neg, v_neg) = self.qe_step(s_neg, v_neg, dt, -z[0], -z[1], qe_constants);
             }
             let st_pos = s_pos.exp();
             let st_neg = s_neg.exp();

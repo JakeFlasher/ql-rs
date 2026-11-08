@@ -1,7 +1,7 @@
 use ql_ad::Real;
 use ql_vol::bachelier_price;
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CmsSpreadSpec<T: Real> {
     pub fixing_time: T,
     pub payment_time: T,
@@ -24,6 +24,7 @@ pub struct CmsSpreadSpec<T: Real> {
     pub swap_tenor2: f64,
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct LognormalCmsSpreadPricer;
 impl LognormalCmsSpreadPricer {
     fn convexity_factor<T: Real>(a: T, tenor: f64, annuity: T, dt: T) -> T {
@@ -122,27 +123,36 @@ impl LognormalCmsSpreadPricer {
             .rho
             .max_val(T::from_f64(-0.999_999))
             .min_val(T::from_f64(0.999_999));
-        let sigma_cond = s.vol1 * (T::one() - rho * rho).max_val(T::zero()).sqrt() * sqt;
+        let rt = (T::one() - rho * rho).max_val(T::zero()).sqrt();
+        let vol2_sqt = s.vol2 * sqt;
+        let half_vol2_sq_tf = s.vol2 * s.vol2 * (tf * 0.5);
+        let rho_vol1_sqt = rho * s.vol1 * sqt;
+        let half_rho_vol1_sq_tf = rho * rho * s.vol1 * s.vol1 * (tf * 0.5);
+        let vol1_rt_sqt = s.vol1 * rt * sqt;
+        let half_vol1_rt_sq_tf =
+            s.vol1 * s.vol1 * (T::one() - rho * rho).max_val(T::zero()) * (tf * 0.5);
+        let strike_base = strike - s.spread + s.gearing1 * s.shift1;
+        let sigma_cond = vol1_rt_sqt;
+        let sqrt2 = 2.0_f64.sqrt();
+        let sqrt_pi = std::f64::consts::PI.sqrt();
         let mut value = T::zero();
         for i in 0..X.len() {
-            let z = T::from_f64(X[i] * 2.0_f64.sqrt());
+            let z = T::from_f64(X[i] * sqrt2);
             // Condition on the second swap rate.  The remaining first-rate
             // shock is integrated analytically as a shifted Black call.
-            let s2 = z2 * (s.vol2 * sqt * z - s.vol2 * s.vol2 * tf * 0.5).exp() - s.shift2;
-            let f1 = s.gearing1
-                * z1
-                * (rho * s.vol1 * sqt * z - rho * rho * s.vol1 * s.vol1 * tf * 0.5).exp();
-            let keff = strike - s.spread + s.gearing1 * s.shift1 + s.gearing2 * s2;
+            let s2 = z2 * (vol2_sqt * z - half_vol2_sq_tf).exp() - s.shift2;
+            let f1 = s.gearing1 * z1 * (rho_vol1_sqt * z - half_rho_vol1_sq_tf).exp();
+            let keff = strike_base + s.gearing2 * s2;
             let inner = if keff.val() <= 0.0 {
                 f1 - keff
             } else if sigma_cond.val().abs() <= 1e-12 {
                 (f1 - keff).max_val(T::zero())
             } else {
-                let d1 = (f1 / keff).ln() / sigma_cond + sigma_cond * 0.5;
+                let d1 = ((f1 / keff).ln() + half_vol1_rt_sq_tf) / sigma_cond;
                 let d2 = d1 - sigma_cond;
                 f1 * d1.norm_cdf() - keff * d2.norm_cdf()
             };
-            value += T::from_f64(W[i] / std::f64::consts::PI.sqrt()) * inner.max_val(T::zero());
+            value += T::from_f64(W[i] / sqrt_pi) * inner.max_val(T::zero());
         }
         s.discount_df * s.accrual_factor * value
     }

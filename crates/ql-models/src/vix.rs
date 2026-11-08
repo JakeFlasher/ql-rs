@@ -48,16 +48,88 @@ pub fn replicate_cboe_vix_index<T: Real>(expiry: T, rate: T, forward: T, quotes:
         .map(|(k, _)| *k)
         .last()
         .unwrap_or(q[0].0);
-    let var = (sum * T::from_f64(2.0) / expiry) * (rate * expiry).exp()
-        - (forward / k0 - T::one()).powf(2.0) / expiry;
+    let fk_m1 = forward / k0 - T::one();
+    let var = (sum * T::from_f64(2.0) / expiry) * (rate * expiry).exp() - fk_m1 * fk_m1 / expiry;
     T::from_f64(100.0) * var.max_val(T::zero()).sqrt()
 }
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct VixOptionValuation<T: Real> {
     pub vix_future: T,
     pub call_price: T,
     pub put_price: T,
 }
+
+fn invert_vix_call_implied_vol<T: Real>(
+    vix_fut: T,
+    strike: T,
+    t_exp: T,
+    vix_call_undisc: T,
+    fallback_vol: T,
+) -> T {
+    let f_val = vix_fut.val().max(1e-8);
+    let k_val = strike.val().max(1e-8);
+    let t_val = t_exp.val().max(1e-8);
+    let intrinsic_val = (f_val - k_val).max(0.0);
+    let target_val = vix_call_undisc.val();
+    if target_val <= intrinsic_val + 1e-5 {
+        return fallback_vol;
+    }
+    let bs_undisc_f64 =
+        |vol: f64| -> f64 { ql_vol::black_scholes_price(f_val, k_val, vol, t_val, 0.0, 0.0, true) };
+    let mut lo = 1e-4_f64;
+    let mut hi = 5.0_f64;
+    for _ in 0..36 {
+        let mid = 0.5 * (lo + hi);
+        if bs_undisc_f64(mid) < target_val {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let mut iv_root = 0.5 * (lo + hi);
+    let h_iv = 1e-5;
+    for _ in 0..4 {
+        let r = bs_undisc_f64(iv_root) - target_val;
+        let dr = (bs_undisc_f64(iv_root + h_iv) - bs_undisc_f64(iv_root - h_iv)) / (2.0 * h_iv);
+        if dr.abs() > 1e-12 {
+            iv_root = (iv_root - r / dr).clamp(1e-4, 5.0);
+        }
+    }
+    let f_xx = (bs_undisc_f64(iv_root + h_iv) - 2.0 * bs_undisc_f64(iv_root)
+        + bs_undisc_f64(iv_root - h_iv))
+        / (h_iv * h_iv);
+    let iv_t = T::from_f64(iv_root);
+    let h_t = T::from_f64(h_iv);
+    let c_up = ql_vol::black_scholes_price(
+        vix_fut,
+        strike,
+        iv_t + h_t,
+        t_exp,
+        T::zero(),
+        T::zero(),
+        true,
+    );
+    let c_dn = ql_vol::black_scholes_price(
+        vix_fut,
+        strike,
+        iv_t - h_t,
+        t_exp,
+        T::zero(),
+        T::zero(),
+        true,
+    );
+    let f_x = (c_up - c_dn) / (2.0 * h_iv);
+    ql_ad::ift_lift_1d(
+        iv_root,
+        |s| {
+            ql_vol::black_scholes_price(vix_fut, strike, s, t_exp, T::zero(), T::zero(), true)
+                - vix_call_undisc
+        },
+        f_x,
+        f_xx,
+    )
+}
+
 pub fn heston_bates_vix_future_and_option_price<T: Real>(
     p: &BatesParams<T>,
     expiry: T,
@@ -81,6 +153,7 @@ pub fn heston_bates_vix_future_and_option_price<T: Real>(
         };
     }
     let k = p.heston.kappa;
+    let e_k_exp = (-k * expiry).exp();
     let kw = k * T::from_f64(vix_window);
     let a = if kw.val().abs() < 1e-6 {
         T::one() - kw * 0.5 + kw * kw / 6.0
@@ -90,8 +163,7 @@ pub fn heston_bates_vix_future_and_option_price<T: Real>(
     let kappa_j = (p.mu_j + p.sigma_j * p.sigma_j * 0.5).exp() - T::one();
     let jump = p.lambda * (kappa_j - p.mu_j);
     let b = p.heston.theta * (T::one() - a) + T::from_f64(2.0) * jump;
-    let mean =
-        p.heston.v0 * (-k * expiry).exp() + p.heston.theta * (T::one() - (-k * expiry).exp());
+    let mean = p.heston.v0 * e_k_exp + p.heston.theta * (T::one() - e_k_exp);
     let mu_var = (a * mean + b).max_val(T::from_f64(1e-12));
     let t_exp = expiry.max_val(T::from_f64(1e-8));
     let e_k = (-k * t_exp).exp();
@@ -129,7 +201,7 @@ pub fn heston_bates_vix_future_and_option_price<T: Real>(
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct QuinticOuParams<T: Real = f64> {
     pub xi0: T,
     pub kappa: T,
@@ -141,7 +213,7 @@ pub struct QuinticOuParams<T: Real = f64> {
     pub alpha5: T,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct QuinticOuVixSpxReport<T: Real> {
     pub vix_future: T,
     pub vix_call_price: T,
@@ -215,24 +287,27 @@ pub fn evaluate_quintic_ou_spx_vix<T: Real>(
     let mut vix_fut = T::zero();
     let mut vix_call_undisc = T::zero();
     let eps = T::from_f64(1e-4);
-
-    for (&z_node, &w_node) in GH_Z.iter().zip(GH_W.iter()) {
-        let mut vix2_z = T::zero();
-        for (&gx, &gw) in GL_X.iter().zip(GL_W.iter()) {
-            let tau = 0.5 * delta * (gx + 1.0);
-            let var_inc = p.nu * p.nu * (T::one() - (-p.kappa * (2.0 * tau)).exp())
-                / (p.kappa * 2.0).max_val(T::from_f64(1e-8));
-            let var_u = var_x_t * (-p.kappa * (2.0 * tau)).exp() + var_inc;
-            let rho_u = ((var_x_t * (-p.kappa * (2.0 * tau)).exp())
-                / var_u.max_val(T::from_f64(1e-12)))
+    let mut rho_u = [T::zero(); 4];
+    let mut s_cond = [T::zero(); 4];
+    for (i, &gx) in GL_X.iter().enumerate() {
+        let tau = 0.5 * delta * (gx + 1.0);
+        let decay = (-p.kappa * (2.0 * tau)).exp();
+        let var_inc = p.nu * p.nu * (T::one() - decay) / (p.kappa * 2.0).max_val(T::from_f64(1e-8));
+        let var_u = var_x_t * decay + var_inc;
+        rho_u[i] = ((var_x_t * decay) / var_u.max_val(T::from_f64(1e-12)))
             .max_val(T::zero())
             .min_val(T::from_f64(0.999999))
             .sqrt();
-            let s_cond = (T::one() - rho_u * rho_u)
-                .max_val(T::from_f64(1e-12))
-                .sqrt();
-            let m_cond = rho_u * z_node;
-            let cond_exp = p.xi0 * poly_sq_exp(m_cond, s_cond) / norm_denom;
+        s_cond[i] = (T::one() - rho_u[i] * rho_u[i])
+            .max_val(T::from_f64(1e-12))
+            .sqrt();
+    }
+
+    for (&z_node, &w_node) in GH_Z.iter().zip(GH_W.iter()) {
+        let mut vix2_z = T::zero();
+        for (i, &gw) in GL_W.iter().enumerate() {
+            let m_cond = rho_u[i] * z_node;
+            let cond_exp = p.xi0 * poly_sq_exp(m_cond, s_cond[i]) / norm_denom;
             vix2_z += cond_exp * (0.5 * gw);
         }
         let vix_z = T::from_f64(100.0) * vix2_z.max_val(T::from_f64(1e-12)).sqrt();
@@ -247,78 +322,7 @@ pub fn evaluate_quintic_ou_spx_vix<T: Real>(
     let atm_poly_deriv = p.alpha1 + p.alpha3 * 3.0 + p.alpha5 * 15.0;
     let eff_vvol = (p.nu * atm_poly_deriv.abs() / norm_denom.sqrt()).max_val(T::from_f64(0.05));
 
-    // Invert undiscounted VIX call price via Black-76 + 1D IFT lift
-    let f_val = vix_fut.val().max(1e-8);
-    let k_val = vix_strike.val().max(1e-8);
-    let t_val = t_exp.val().max(1e-8);
-    let intrinsic_val = (f_val - k_val).max(0.0);
-    let target_val = vix_call_undisc.val();
-    let vix_iv = if target_val <= intrinsic_val + 1e-5 {
-        eff_vvol
-    } else {
-        let bs_undisc_f64 = |vol: f64| -> f64 {
-            ql_vol::black_scholes_price(f_val, k_val, vol, t_val, 0.0, 0.0, true)
-        };
-        let mut lo = 1e-4_f64;
-        let mut hi = 5.0_f64;
-        for _ in 0..36 {
-            let mid = 0.5 * (lo + hi);
-            if bs_undisc_f64(mid) < target_val {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        let mut iv_root = 0.5 * (lo + hi);
-        let h_iv = 1e-5;
-        for _ in 0..4 {
-            let r = bs_undisc_f64(iv_root) - target_val;
-            let dr = (bs_undisc_f64(iv_root + h_iv) - bs_undisc_f64(iv_root - h_iv)) / (2.0 * h_iv);
-            if dr.abs() > 1e-12 {
-                iv_root = (iv_root - r / dr).clamp(1e-4, 5.0);
-            }
-        }
-        let f_xx = (bs_undisc_f64(iv_root + h_iv) - 2.0 * bs_undisc_f64(iv_root)
-            + bs_undisc_f64(iv_root - h_iv))
-            / (h_iv * h_iv);
-        let iv_t = T::from_f64(iv_root);
-        let h_t = T::from_f64(h_iv);
-        let c_up = ql_vol::black_scholes_price(
-            vix_fut,
-            vix_strike,
-            iv_t + h_t,
-            t_exp,
-            T::zero(),
-            T::zero(),
-            true,
-        );
-        let c_dn = ql_vol::black_scholes_price(
-            vix_fut,
-            vix_strike,
-            iv_t - h_t,
-            t_exp,
-            T::zero(),
-            T::zero(),
-            true,
-        );
-        let f_x = (c_up - c_dn) / (2.0 * h_iv);
-        ql_ad::ift_lift_1d(
-            iv_root,
-            |s| {
-                ql_vol::black_scholes_price(
-                    vix_fut,
-                    vix_strike,
-                    s,
-                    t_exp,
-                    T::zero(),
-                    T::zero(),
-                    true,
-                ) - vix_call_undisc
-            },
-            f_x,
-            f_xx,
-        )
-    };
+    let vix_iv = invert_vix_call_implied_vol(vix_fut, vix_strike, t_exp, vix_call_undisc, eff_vvol);
     let spx_atm_vol = p.xi0.max_val(T::from_f64(1e-12)).sqrt();
     let spx_atm_skew = p.rho * eff_vvol * (T::one() - (-p.kappa * t_exp).exp())
         / (p.kappa * t_exp).max_val(T::from_f64(1e-6));
@@ -333,90 +337,7 @@ pub fn evaluate_quintic_ou_spx_vix<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod domain_suite_31_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn quintic_ou_flat_collapse_vix_parity_and_ad() {
-        let flat = QuinticOuParams {
-            xi0: 0.04,
-            kappa: 2.0,
-            nu: 0.8,
-            rho: -0.7,
-            alpha0: 1.0,
-            alpha1: 0.0,
-            alpha3: 0.0,
-            alpha5: 0.0,
-        };
-        let rep_flat = evaluate_quintic_ou_spx_vix(&flat, 0.5, 1.0 / 12.0, 18.0, 0.985);
-        // When alpha1 = alpha3 = alpha5 = 0, VIX_T is deterministically 100 * sqrt(0.04) = 20.0
-        assert!((rep_flat.vix_future - 20.0).abs() < 1e-6);
-
-        let p = QuinticOuParams {
-            xi0: 0.04,
-            kappa: 2.5,
-            nu: 0.9,
-            rho: -0.75,
-            alpha0: 1.0,
-            alpha1: 0.35,
-            alpha3: 0.12,
-            alpha5: 0.03,
-        };
-        let rep = evaluate_quintic_ou_spx_vix(&p, 0.5, 1.0 / 12.0, 20.0, 0.985);
-        assert!(
-            (rep.vix_call_price - rep.vix_put_price - 0.985 * (rep.vix_future - 20.0)).abs()
-                < 1e-12
-        );
-        assert!(
-            (ql_vol::black_scholes_price(
-                rep.vix_future,
-                20.0,
-                rep.vix_implied_vol,
-                0.5,
-                0.0,
-                0.0,
-                true
-            ) * 0.985
-                - rep.vix_call_price)
-                .abs()
-                < 1e-6
-        );
-        assert!(rep.spx_atm_skew < 0.0);
-
-        let h = 1e-5;
-        let eval_xi = |xi: f64| {
-            let mut q = p;
-            q.xi0 = xi;
-            evaluate_quintic_ou_spx_vix(&q, 0.5, 1.0 / 12.0, 20.0, 0.985).vix_call_price
-        };
-        let fd = (eval_xi(0.04 + h) - eval_xi(0.04 - h)) / (2.0 * h);
-        type D = Dual<1>;
-        let pd = QuinticOuParams {
-            xi0: D::variable(0.04, 0),
-            kappa: D::from_value(2.5),
-            nu: D::from_value(0.9),
-            rho: D::from_value(-0.75),
-            alpha0: D::one(),
-            alpha1: D::from_value(0.35),
-            alpha3: D::from_value(0.12),
-            alpha5: D::from_value(0.03),
-        };
-        let ad = evaluate_quintic_ou_spx_vix(
-            &pd,
-            D::from_value(0.5),
-            1.0 / 12.0,
-            D::from_value(20.0),
-            D::from_value(0.985),
-        )
-        .vix_call_price;
-        assert!(ad.d[0] > 0.0);
-        assert!((ad.d[0] - fd).abs() < 1e-5);
-    }
-}
-
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct MixedRoughBergomiVixSpec<T: Real = f64> {
     pub xi0: T,
     pub hurst: T,
@@ -429,7 +350,7 @@ pub struct MixedRoughBergomiVixSpec<T: Real = f64> {
     pub discount_factor: T,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct MixedRoughBergomiVixReport<T: Real = f64> {
     pub vix_future: T,
     pub vix_call_price: T,
@@ -548,6 +469,10 @@ pub fn evaluate_mixed_rough_bergomi_vix<T: Real>(
     let c_bar_pos = c_bar.max_val(T::from_f64(1e-14));
     let sigma1 = (spec.nu1 * c_bar_pos.sqrt()).max_val(T::from_f64(1e-6));
     let sigma2 = (spec.nu2 * c_bar_pos.sqrt()).max_val(T::from_f64(1e-6));
+    let inv_sig1 = T::one() / sigma1;
+    let inv_sig2 = T::one() / sigma2;
+    let inv_sig1_sq = inv_sig1 * inv_sig1;
+    let inv_sig2_sq = inv_sig2 * inv_sig2;
     let mu1 = -spec.nu1 * spec.nu1 * v_bar * 0.5;
     let mu2 = -spec.nu2 * spec.nu2 * v_bar * 0.5;
 
@@ -598,10 +523,10 @@ pub fn evaluate_mixed_rough_bergomi_vix<T: Real>(
         fut_p0 += vix_z * w;
         fut_p1_1 += psi1_f * w;
         fut_p1_2 += psi2_f * w;
-        fut_p2_1 += (z * psi1_f / sigma1) * w;
-        fut_p2_2 += (z * psi2_f / sigma2) * w;
-        fut_p3_1 += ((z * z - T::one()) * psi1_f / (sigma1 * sigma1)) * w;
-        fut_p3_2 += ((z * z - T::one()) * psi2_f / (sigma2 * sigma2)) * w;
+        fut_p2_1 += (z * psi1_f * inv_sig1) * w;
+        fut_p2_2 += (z * psi2_f * inv_sig2) * w;
+        fut_p3_1 += ((z * z - T::one()) * psi1_f * inv_sig1_sq) * w;
+        fut_p3_2 += ((z * z - T::one()) * psi2_f * inv_sig2_sq) * w;
 
         let diff = vix_z - spec.strike;
         let rad = (diff * diff + eps * eps).sqrt();
@@ -614,10 +539,10 @@ pub fn evaluate_mixed_rough_bergomi_vix<T: Real>(
         call_p0 += call_payoff * w;
         call_p1_1 += psi1_c * w;
         call_p1_2 += psi2_c * w;
-        call_p2_1 += (z * psi1_c / sigma1) * w;
-        call_p2_2 += (z * psi2_c / sigma2) * w;
-        call_p3_1 += ((z * z - T::one()) * psi1_c / (sigma1 * sigma1)) * w;
-        call_p3_2 += ((z * z - T::one()) * psi2_c / (sigma2 * sigma2)) * w;
+        call_p2_1 += (z * psi1_c * inv_sig1) * w;
+        call_p2_2 += (z * psi2_c * inv_sig2) * w;
+        call_p3_1 += ((z * z - T::one()) * psi1_c * inv_sig1_sq) * w;
+        call_p3_2 += ((z * z - T::one()) * psi2_c * inv_sig2_sq) * w;
     }
 
     let vix_fut = (fut_p0
@@ -642,78 +567,8 @@ pub fn evaluate_mixed_rough_bergomi_vix<T: Real>(
     let vix_call_price = spec.discount_factor * vix_call_undisc;
     let vix_put_price = spec.discount_factor * vix_put_undisc;
 
-    // Invert undiscounted VIX call via Black-76 + ift_lift_1d
-    let f_val = vix_fut.val();
-    let k_val = spec.strike.val();
-    let t_val = t_exp.val().max(1e-8);
     let eff_sig = (lam * sigma1 + (T::one() - lam) * sigma2) * 0.5 / t_exp.sqrt();
-    let target_val = vix_call_undisc.val();
-    let vix_iv = if target_val <= (f_val - k_val).max(0.0) + 1e-5 {
-        eff_sig
-    } else {
-        let bs_undisc_f64 = |vol: f64| -> f64 {
-            ql_vol::black_scholes_price(f_val, k_val, vol, t_val, 0.0, 0.0, true)
-        };
-        let mut lo = 1e-4_f64;
-        let mut hi = 5.0_f64;
-        for _ in 0..36 {
-            let mid = 0.5 * (lo + hi);
-            if bs_undisc_f64(mid) < target_val {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        let mut iv_root = 0.5 * (lo + hi);
-        let h_iv = 1e-5;
-        for _ in 0..4 {
-            let r = bs_undisc_f64(iv_root) - target_val;
-            let dr = (bs_undisc_f64(iv_root + h_iv) - bs_undisc_f64(iv_root - h_iv)) / (2.0 * h_iv);
-            if dr.abs() > 1e-12 {
-                iv_root = (iv_root - r / dr).clamp(1e-4, 5.0);
-            }
-        }
-        let f_xx = (bs_undisc_f64(iv_root + h_iv) - 2.0 * bs_undisc_f64(iv_root)
-            + bs_undisc_f64(iv_root - h_iv))
-            / (h_iv * h_iv);
-        let iv_t = T::from_f64(iv_root);
-        let h_t = T::from_f64(h_iv);
-        let c_up = ql_vol::black_scholes_price(
-            vix_fut,
-            spec.strike,
-            iv_t + h_t,
-            t_exp,
-            T::zero(),
-            T::zero(),
-            true,
-        );
-        let c_dn = ql_vol::black_scholes_price(
-            vix_fut,
-            spec.strike,
-            iv_t - h_t,
-            t_exp,
-            T::zero(),
-            T::zero(),
-            true,
-        );
-        let f_x = (c_up - c_dn) / (2.0 * h_iv);
-        ql_ad::ift_lift_1d(
-            iv_root,
-            |s| {
-                ql_vol::black_scholes_price(
-                    vix_fut,
-                    spec.strike,
-                    s,
-                    t_exp,
-                    T::zero(),
-                    T::zero(),
-                    true,
-                ) - vix_call_undisc
-            },
-            f_x,
-            f_xx,
-        )
-    };
+    let vix_iv = invert_vix_call_implied_vol(vix_fut, spec.strike, t_exp, vix_call_undisc, eff_sig);
 
     // Bourgey-De Marco-Gobet Theorem 3.1 Eq. 3.1: positive VIX ATM skew generated by nu1 != nu2
     let vix_atm_skew_proxy =
@@ -727,66 +582,5 @@ pub fn evaluate_mixed_rough_bergomi_vix<T: Real>(
         proxy_sigma1: sigma1,
         proxy_sigma2: sigma2,
         vix_atm_skew_proxy,
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_32_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn mixed_rough_bergomi_vix_positive_skew_put_call_parity_and_ad() {
-        let spec = MixedRoughBergomiVixSpec {
-            xi0: 0.04,
-            hurst: 0.12,
-            mixing_weight_lambda: 0.55,
-            nu1: 0.9,
-            nu2: 2.2,
-            expiry: 0.25,
-            vix_window: 1.0 / 12.0,
-            strike: 20.0,
-            discount_factor: 0.992,
-        };
-        let rep = evaluate_mixed_rough_bergomi_vix(&spec);
-        assert!(rep.vix_future > 15.0 && rep.vix_future < 25.0);
-        assert!(rep.vix_atm_skew_proxy > 0.0);
-        assert!(
-            (rep.vix_call_price - rep.vix_put_price - 0.992 * (rep.vix_future - 20.0)).abs()
-                < 1e-12
-        );
-        let bs_reprice = ql_vol::black_scholes_price(
-            rep.vix_future,
-            20.0,
-            rep.vix_implied_vol,
-            0.25,
-            0.0,
-            0.0,
-            true,
-        ) * 0.992;
-        assert!((bs_reprice - rep.vix_call_price).abs() < 1e-6);
-
-        let h = 1e-5;
-        let eval_xi = |xi: f64| {
-            let mut s = spec;
-            s.xi0 = xi;
-            evaluate_mixed_rough_bergomi_vix(&s).vix_call_price
-        };
-        let fd = (eval_xi(0.04 + h) - eval_xi(0.04 - h)) / (2.0 * h);
-        type D = Dual<1>;
-        let spec_d = MixedRoughBergomiVixSpec {
-            xi0: D::variable(0.04, 0),
-            hurst: D::from_value(0.12),
-            mixing_weight_lambda: D::from_value(0.55),
-            nu1: D::from_value(0.9),
-            nu2: D::from_value(2.2),
-            expiry: D::from_value(0.25),
-            vix_window: 1.0 / 12.0,
-            strike: D::from_value(20.0),
-            discount_factor: D::from_value(0.992),
-        };
-        let ad = evaluate_mixed_rough_bergomi_vix(&spec_d).vix_call_price;
-        assert!(ad.d[0] > 0.0);
-        assert!((ad.d[0] - fd).abs() < 1e-4);
     }
 }

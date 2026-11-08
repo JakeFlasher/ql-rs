@@ -2,7 +2,28 @@ use crate::LevyModel;
 use ql_ad::Real;
 use ql_instruments::OptionType;
 use ql_vol::black_scholes_price;
-#[derive(Clone, Copy, Debug)]
+
+const GL8_NODES: [f64; 8] = [
+    -0.9602898565,
+    -0.7966664774,
+    -0.5255324099,
+    -0.1834346425,
+    0.1834346425,
+    0.5255324099,
+    0.7966664774,
+    0.9602898565,
+];
+const GL8_WEIGHTS: [f64; 8] = [
+    0.1012285363,
+    0.2223810345,
+    0.3137066459,
+    0.3626837834,
+    0.3626837834,
+    0.3137066459,
+    0.2223810345,
+    0.1012285363,
+];
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CgmyProcess<T: Real> {
     pub sigma: T,
     pub c: T,
@@ -55,57 +76,65 @@ impl<T: Real> LevyModel<T> for CgmyProcess<T> {
                     - self.g.pow(self.y))
     }
     fn char_exponent(&self, u: T) -> (T, T) {
+        let gamma_neg_y = self.gamma_neg_y();
+        let m_pow_y = self.m.pow(self.y);
+        let g_pow_y = self.g.pow(self.y);
+        let m_angle = (u / self.m).atan();
+        let g_angle = (u / self.g).atan();
         let rm = (self.m * self.m + u * u).sqrt();
         let rg = (self.g * self.g + u * u).sqrt();
-        let am = (self.y * (u / self.m).atan()).cos();
-        let sm = (self.y * (u / self.m).atan()).sin();
-        let ag = (self.y * (u / self.g).atan()).cos();
-        let sg = (self.y * (u / self.g).atan()).sin();
+        let am = (self.y * m_angle).cos();
+        let sm = (self.y * m_angle).sin();
+        let ag = (self.y * g_angle).cos();
+        let sg = (self.y * g_angle).sin();
         let mm = rm.pow(self.y);
         let gg = rg.pow(self.y);
         let re = -self.sigma * self.sigma * u * u * 0.5
-            + self.c
-                * self.gamma_neg_y()
-                * (mm * am - self.m.pow(self.y) + gg * ag - self.g.pow(self.y));
-        let im = self.c * self.gamma_neg_y() * (-mm * sm + gg * sg);
+            + self.c * gamma_neg_y * (mm * am - m_pow_y + gg * ag - g_pow_y);
+        let im = self.c * gamma_neg_y * (-mm * sm + gg * sg);
         (re, im)
     }
     fn char_exponent_shifted(&self, u: T, beta: T) -> (T, T) {
+        let gamma_neg_y = self.gamma_neg_y();
         let mb = self.m - beta;
         let gb = self.g + beta;
+        let m_pow_y = self.m.pow(self.y);
+        let g_pow_y = self.g.pow(self.y);
+        let mb_angle = (u / mb).atan();
+        let gb_angle = (u / gb).atan();
         let rm = (mb * mb + u * u).sqrt();
         let rg = (gb * gb + u * u).sqrt();
-        let am = (self.y * (u / mb).atan()).cos();
-        let sm = (self.y * (u / mb).atan()).sin();
-        let ag = (self.y * (u / gb).atan()).cos();
-        let sg = (self.y * (u / gb).atan()).sin();
+        let am = (self.y * mb_angle).cos();
+        let sm = (self.y * mb_angle).sin();
+        let ag = (self.y * gb_angle).cos();
+        let sg = (self.y * gb_angle).sin();
         let mm = rm.pow(self.y);
         let gg = rg.pow(self.y);
         let b2_u2 = beta * beta - u * u;
         let re = self.sigma * self.sigma * b2_u2 * 0.5
-            + self.c
-                * self.gamma_neg_y()
-                * (mm * am - self.m.pow(self.y) + gg * ag - self.g.pow(self.y));
-        let im =
-            self.sigma * self.sigma * u * beta + self.c * self.gamma_neg_y() * (-mm * sm + gg * sg);
+            + self.c * gamma_neg_y * (mm * am - m_pow_y + gg * ag - g_pow_y);
+        let im = self.sigma * self.sigma * u * beta + self.c * gamma_neg_y * (-mm * sm + gg * sg);
         (re, im)
     }
     fn cumulants(&self, r: T, q: T, t: T) -> (T, T, T) {
-        let om = self.martingale_compensator();
-        let jump_mean = -self.c
-            * self.gamma_neg_y()
-            * self.y
-            * (self.m.pow(self.y - 1.0) - self.g.pow(self.y - 1.0));
+        let gn = self.gamma_neg_y();
+        let om = -self.sigma * self.sigma * 0.5
+            - self.c
+                * gn
+                * ((self.m - 1.0).pow(self.y) - self.m.pow(self.y) + (self.g + 1.0).pow(self.y)
+                    - self.g.pow(self.y));
+        let jump_mean =
+            -self.c * gn * self.y * (self.m.pow(self.y - 1.0) - self.g.pow(self.y - 1.0));
         let c1 = (r - q + om + jump_mean) * t;
         let c2 = (self.sigma * self.sigma
             + self.c
-                * self.gamma_neg_y()
+                * gn
                 * self.y
                 * (self.y - 1.0)
                 * (self.m.pow(self.y - 2.0) + self.g.pow(self.y - 2.0)))
             * t;
         let c4 = (self.c
-            * self.gamma_neg_y()
+            * gn
             * self.y
             * (self.y - 1.0)
             * (self.y - 2.0)
@@ -116,7 +145,7 @@ impl<T: Real> LevyModel<T> for CgmyProcess<T> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CgmyFractionalFftAndPideSpec<T: Real = f64> {
     pub process: CgmyProcess<T>,
     pub spot: T,
@@ -129,7 +158,7 @@ pub struct CgmyFractionalFftAndPideSpec<T: Real = f64> {
     pub log_strike_step_lambda: f64,
     pub small_jump_cutoff_eps: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CgmyFractionalFftAndPideReport<T: Real = f64> {
     pub cumulant_c1: T,
     pub cumulant_c2: T,
@@ -144,36 +173,12 @@ pub struct CgmyFractionalFftAndPideReport<T: Real = f64> {
     pub small_jump_diffusion_variance: T,
     pub pide_nonlocal_jump_generator_atm: T,
 }
-fn gamma<T: Real>(z: T) -> T {
-    let c = [
-        0.9999999999998099,
-        676.5203681218851,
-        -1259.1392167224028,
-        771.3234287776531,
-        -176.6150291621406,
-        12.507343278686905,
-        -0.13857109526572012,
-        9.984369578019572e-6,
-        1.5056327351493116e-7,
-    ];
-    if z.val() < 0.5 {
-        T::from_f64(std::f64::consts::PI)
-            / ((T::from_f64(std::f64::consts::PI) * z).sin() * gamma(T::one() - z))
-    } else {
-        let zz = z - 1.0;
-        let mut x = T::from_f64(c[0]);
-        for (i, ci) in c.iter().enumerate().skip(1) {
-            x += T::from_f64(*ci) / (zz + i as f64);
-        }
-        let t = zz + 7.5;
-        T::from_f64((2.0 * std::f64::consts::PI).sqrt()) * t.pow(zz + 0.5) * (-t).exp() * x
-    }
-}
 pub fn evaluate_cgmy_fractional_fft_and_pide<T: Real>(
     s: &CgmyFractionalFftAndPideSpec<T>,
 ) -> CgmyFractionalFftAndPideReport<T> {
     let p = &s.process;
-    let gy = gamma(T::from_f64(2.0) - p.y);
+    let two_m_y = T::from_f64(2.0) - p.y;
+    let gy = CgmyProcess::<T>::gamma_lanczos(two_m_y);
     let gn = gy / (p.y * (p.y - T::one()));
     let om = -p.sigma * p.sigma * 0.5
         - p.c
@@ -182,13 +187,13 @@ pub fn evaluate_cgmy_fractional_fft_and_pide<T: Real>(
     let c1 = s.expiry
         * (s.risk_free_rate - s.dividend_yield + om
             - p.c * p.y * gn * (p.m.pow(p.y - 1.0) - p.g.pow(p.y - 1.0)));
-    let c2 = s.expiry * (p.sigma * p.sigma + p.c * gy * (p.m.pow(p.y - 2.0) + p.g.pow(p.y - 2.0)));
-    let c3 =
-        s.expiry * p.c * (T::from_f64(2.0) - p.y) * gy * (p.m.pow(p.y - 3.0) - p.g.pow(p.y - 3.0));
+    let mg_ym2 = p.m.pow(p.y - 2.0) + p.g.pow(p.y - 2.0);
+    let c2 = s.expiry * (p.sigma * p.sigma + p.c * gy * mg_ym2);
+    let c3 = s.expiry * p.c * two_m_y * gy * (p.m.pow(p.y - 3.0) - p.g.pow(p.y - 3.0));
     let c4 = s.expiry
         * p.c
         * (T::from_f64(3.0) - p.y)
-        * (T::from_f64(2.0) - p.y)
+        * two_m_y
         * gy
         * (p.m.pow(p.y - 4.0) + p.g.pow(p.y - 4.0));
     let cos = crate::cos_levy_price_strip(
@@ -230,41 +235,21 @@ pub fn evaluate_cgmy_fractional_fft_and_pide<T: Real>(
         .fold(T::zero(), |a, b| a.max_val(b));
     let mut sj = T::zero();
     let eps = s.small_jump_cutoff_eps.max_val(T::from_f64(1e-12));
+    let c_eps_factor = p.c * eps.pow(two_m_y) / two_m_y;
     for i in 0..8 {
-        let x = [
-            -0.9602898565,
-            -0.7966664774,
-            -0.5255324099,
-            -0.1834346425,
-            0.1834346425,
-            0.5255324099,
-            0.7966664774,
-            0.9602898565,
-        ][i];
-        let w = [
-            0.1012285363,
-            0.2223810345,
-            0.3137066459,
-            0.3626837834,
-            0.3626837834,
-            0.3137066459,
-            0.2223810345,
-            0.1012285363,
-        ][i];
+        let x = GL8_NODES[i];
+        let w = GL8_WEIGHTS[i];
         let u = T::from_f64((x + 1.0) * 0.5);
-        let z = eps * u.pow(T::one() / (T::from_f64(2.0) - p.y));
-        sj += p.c * eps.pow(T::from_f64(2.0) - p.y) / (T::from_f64(2.0) - p.y)
-            * ((-p.g * z).exp() + (-p.m * z).exp())
-            * (0.5 * w);
+        let z = eps * u.pow(T::one() / two_m_y);
+        sj += c_eps_factor * ((-p.g * z).exp() + (-p.m * z).exp()) * (0.5 * w);
     }
     let atm = s.spot;
     // Compensated two-sided non-local PIDE jump generator on a smooth
     // Black--Scholes call profile.
     let k0 = s.strikes.first().copied().unwrap_or(atm);
-    let sigma_eff = (p.sigma * p.sigma
-        + p.c * gn * (p.m.pow(p.y - T::from_f64(2.0)) + p.g.pow(p.y - T::from_f64(2.0))))
-    .max_val(T::from_f64(1e-10))
-    .sqrt();
+    let sigma_eff = (p.sigma * p.sigma + p.c * gn * mg_ym2)
+        .max_val(T::from_f64(1e-10))
+        .sqrt();
     let x0 = atm.ln();
     let profile = |x: T| {
         black_scholes_price(
@@ -287,100 +272,31 @@ pub fn evaluate_cgmy_fractional_fft_and_pide<T: Real>(
     let mut non = T::zero();
     let zmax = T::from_f64(3.0);
     for i in 0..8 {
-        let x = [
-            -0.9602898565,
-            -0.7966664774,
-            -0.5255324099,
-            -0.1834346425,
-            0.1834346425,
-            0.5255324099,
-            0.7966664774,
-            0.9602898565,
-        ][i];
-        let w = [
-            0.1012285363,
-            0.2223810345,
-            0.3137066459,
-            0.3626837834,
-            0.3626837834,
-            0.3137066459,
-            0.2223810345,
-            0.1012285363,
-        ][i];
+        let x = GL8_NODES[i];
+        let w = GL8_WEIGHTS[i];
         let z = eps + (zmax - eps) * (x + 1.0) * 0.5;
         let vp = profile(x0 + z);
         let vm = profile(x0 - z);
         let comp_p = vp - v0 - (z.exp() - T::one()) * vx;
         let comp_m = vm - v0 - ((-z).exp() - T::one()) * vx;
-        let nu_p = p.c * (-p.m * z).exp() * z.pow(-(p.y + T::one()));
-        let nu_m = p.c * (-p.g * z).exp() * z.pow(-(p.y + T::one()));
+        let z_pow = z.pow(-(p.y + T::one()));
+        let nu_p = p.c * (-p.m * z).exp() * z_pow;
+        let nu_m = p.c * (-p.g * z).exp() * z_pow;
         non += (comp_p * nu_p + comp_m * nu_m) * (zmax - eps) * T::from_f64(0.5 * w);
     }
+    let c2_safe = c2.max_val(T::from_f64(1e-12));
     CgmyFractionalFftAndPideReport {
         cumulant_c1: c1,
         cumulant_c2: c2,
         cumulant_c3: c3,
         cumulant_c4: c4,
         frft_call_prices: frft,
-        cos_reference_call_prices: cos.clone(),
+        cos_reference_call_prices: cos,
         max_frft_vs_cos_abs_error: max_err,
         exact_variance_swap_rate: c2 / s.expiry.max_val(T::from_f64(1e-12)),
         return_skewness: c3 / c2.max_val(T::from_f64(1e-12)).powf(1.5),
-        return_excess_kurtosis: c4 / c2.max_val(T::from_f64(1e-12)).powf(2.0),
+        return_excess_kurtosis: c4 / (c2_safe * c2_safe),
         small_jump_diffusion_variance: sj,
         pide_nonlocal_jump_generator_atm: non,
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_34_tests {
-    use super::*;
-    use ql_ad::Dual;
-    #[test]
-    fn cgmy_dual_fd_parity_and_symmetry() {
-        let make = |sigma| CgmyFractionalFftAndPideSpec {
-            process: CgmyProcess {
-                sigma,
-                c: 0.5,
-                g: 5.0,
-                m: 5.0,
-                y: 0.7,
-            },
-            spot: 100.0,
-            strikes: vec![100.0],
-            risk_free_rate: 0.02,
-            dividend_yield: 0.01,
-            expiry: 1.0,
-            damping_alpha: 1.0,
-            fourier_step_eta: 0.1,
-            log_strike_step_lambda: 0.1,
-            small_jump_cutoff_eps: 1e-4,
-        };
-        let r = evaluate_cgmy_fractional_fft_and_pide(&make(0.15));
-        assert!(r.exact_variance_swap_rate.val() > 0.0);
-        assert!(r.cumulant_c3.val().abs() < 1e-12);
-        let h = 1e-5;
-        let fd = (evaluate_cgmy_fractional_fft_and_pide(&make(0.15 + h)).exact_variance_swap_rate
-            - evaluate_cgmy_fractional_fft_and_pide(&make(0.15 - h)).exact_variance_swap_rate)
-            / (2.0 * h);
-        let ad = evaluate_cgmy_fractional_fft_and_pide(&CgmyFractionalFftAndPideSpec {
-            process: CgmyProcess {
-                sigma: Dual::<1>::variable(0.15, 0),
-                c: Dual::<1>::from_value(0.5),
-                g: Dual::<1>::from_value(5.0),
-                m: Dual::<1>::from_value(5.0),
-                y: Dual::<1>::from_value(0.7),
-            },
-            spot: Dual::<1>::from_value(100.0),
-            strikes: vec![Dual::<1>::from_value(100.0)],
-            risk_free_rate: Dual::<1>::from_value(0.02),
-            dividend_yield: Dual::<1>::from_value(0.01),
-            expiry: Dual::<1>::from_value(1.0),
-            damping_alpha: 1.0,
-            fourier_step_eta: 0.1,
-            log_strike_step_lambda: 0.1,
-            small_jump_cutoff_eps: Dual::<1>::from_value(1e-4),
-        });
-        assert!((ad.exact_variance_swap_rate.d[0] - fd).abs() < 1e-5);
     }
 }

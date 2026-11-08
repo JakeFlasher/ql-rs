@@ -16,6 +16,10 @@ pub fn norm_pdf<T: Real>(x: T) -> T {
     x.norm_pdf()
 }
 
+fn norm_pdf_f64(x: f64) -> f64 {
+    (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt()
+}
+
 /// Standard bivariate normal density with correlation `rho`.
 pub fn bivariate_normal_pdf<T: Real>(a: T, b: T, rho: T) -> T {
     let one_minus = (T::one() - rho * rho).max_val(T::from_f64(1e-15));
@@ -28,6 +32,9 @@ pub fn bivariate_normal_pdf<T: Real>(a: T, b: T, rho: T) -> T {
 /// The quadrature nodes and weights are constants; all arithmetic involving
 /// inputs remains in `T`, preserving Dual/Tape derivatives.
 pub fn bivariate_normal_cdf<T: Real>(a: T, b: T, rho: T) -> T {
+    if a.val().is_nan() || b.val().is_nan() || rho.val().is_nan() {
+        return T::from_f64(f64::NAN);
+    }
     let pa = a.norm_cdf();
     let pb = b.norm_cdf();
     if rho.val() >= 1.0 - 1e-12 {
@@ -35,9 +42,6 @@ pub fn bivariate_normal_cdf<T: Real>(a: T, b: T, rho: T) -> T {
     }
     if rho.val() <= -1.0 + 1e-12 {
         return (pa + pb - T::one()).max_val(T::zero());
-    }
-    if rho.val().abs() < 1e-15 {
-        return pa * pb;
     }
     const X: [f64; 10] = [
         0.9931285991850949,
@@ -131,6 +135,7 @@ pub fn bivariate_normal_cdf<T: Real>(a: T, b: T, rho: T) -> T {
     }
     // asin(rho) expressed through Real's atan/sqrt primitives.
     let angle = (rho / (T::one() - rho * rho).sqrt()).atan();
+    let half_ab2 = T::from_f64(0.5) * (a * a + b * b);
     let mut sum = T::zero();
     for i in 0..10 {
         for &sign in &[-1.0_f64, 1.0_f64] {
@@ -138,7 +143,7 @@ pub fn bivariate_normal_cdf<T: Real>(a: T, b: T, rho: T) -> T {
             let theta = angle * (T::one() - x) * 0.5;
             let s = theta.sin();
             let denom = T::one() - s * s;
-            let exponent = (s * a * b - T::from_f64(0.5) * (a * a + b * b)) / denom;
+            let exponent = (s * a * b - half_ab2) / denom;
             sum += exponent.exp() * W[i];
         }
     }
@@ -178,16 +183,15 @@ pub fn inv_norm_cdf_f64(p: f64) -> f64 {
     let pl = 0.02425;
     let ph = 1.0 - pl;
     let mut x;
-    if p < pl {
-        let q = (-2.0 * p.ln()).sqrt();
+    if p < pl || p > ph {
+        let (q, sign) = if p < pl {
+            ((-2.0 * p.ln()).sqrt(), 1.0)
+        } else {
+            ((-2.0 * (1.0 - p).ln()).sqrt(), -1.0)
+        };
         let num = ((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5];
         let den = (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0;
-        x = num / den;
-    } else if p > ph {
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        let num = ((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5];
-        let den = (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0;
-        x = -num / den;
+        x = sign * num / den;
     } else {
         let q = p - 0.5;
         let r = q * q;
@@ -197,7 +201,7 @@ pub fn inv_norm_cdf_f64(p: f64) -> f64 {
     }
     for _ in 0..2 {
         let e = norm_cdf_f64(x) - p;
-        let pdf = (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt();
+        let pdf = norm_pdf_f64(x);
         if pdf > 0.0 {
             x -= e / pdf;
         }
@@ -207,7 +211,7 @@ pub fn inv_norm_cdf_f64(p: f64) -> f64 {
 
 pub fn inv_norm_cdf<T: Real>(p: T) -> T {
     let root = inv_norm_cdf_f64(p.val());
-    let pdf = (-0.5 * root * root).exp() / (2.0 * std::f64::consts::PI).sqrt();
+    let pdf = norm_pdf_f64(root);
     let fxx = -root * pdf;
     ift_lift_1d(root, |x: T| x.norm_cdf() - p, T::from_f64(pdf), fxx)
 }

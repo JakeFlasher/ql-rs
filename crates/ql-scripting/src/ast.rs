@@ -1,4 +1,4 @@
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Const(f64),
     Spot,
@@ -15,7 +15,7 @@ pub enum Expr {
         half_width: f64,
     },
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Stmt {
     Assign {
         var: usize,
@@ -33,12 +33,12 @@ pub enum Stmt {
         discount_time: f64,
     },
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct EventStep {
     pub time: f64,
     pub statements: Vec<Stmt>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ScriptedProduct {
     pub event_steps: Vec<EventStep>,
     pub num_vars: usize,
@@ -46,7 +46,7 @@ pub struct ScriptedProduct {
 impl ScriptedProduct {
     pub fn asian_call(times: Vec<f64>, strike: f64, notional: f64) -> Self {
         let n = times.len();
-        let mut st = Vec::new();
+        let mut st = Vec::with_capacity(n);
         for (i, &t) in times.iter().enumerate() {
             let e = if i == 0 {
                 Expr::Spot
@@ -91,7 +91,7 @@ impl ScriptedProduct {
         put: f64,
         w: f64,
     ) -> Self {
-        let mut st = Vec::new();
+        let mut st = Vec::with_capacity(times.len());
         for &t in &times {
             st.push(EventStep {
                 time: t,
@@ -148,7 +148,7 @@ impl ScriptedProduct {
         }
     }
     pub fn tarn(times: Vec<f64>, strike: f64, target: f64, n: f64, w: f64) -> Self {
-        let mut st = Vec::new();
+        let mut st = Vec::with_capacity(times.len());
         for &t in &times {
             let c = Expr::Max(
                 Box::new(Expr::Sub(

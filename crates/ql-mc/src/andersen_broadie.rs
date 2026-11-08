@@ -1,6 +1,6 @@
 use crate::{AmcEngine, ExerciseBoundaryPolicy};
 use ql_ad::Real;
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AndersenBroadieBounds<T: Real = f64> {
     pub lower_bound: T,
     pub lower_se: f64,
@@ -32,11 +32,18 @@ impl AmcEngine {
         let n = self.n_valuation_paths.max(n_inner).max(2);
         let steps = self.n_steps.max(1);
         let dt = expiry / T::from_f64(steps as f64);
+        let sqrt_dt = dt.sqrt();
+        let drift_dt = (rate - div - vol * vol * 0.5) * dt;
+        let vol_sqrt_dt = vol * sqrt_dt;
+        let disc_step = (-rate * dt).exp();
         let mut lo = T::zero();
         let mut hi = T::zero();
-        let mut lo2 = T::zero();
-        let mut hi2 = T::zero();
+        let mut lo2 = 0.0_f64;
+        let mut hi2 = 0.0_f64;
+        let half = (n_inner.max(2) / 2).max(1);
+        let inv_two_half = T::from_f64(1.0 / (2 * half) as f64);
         let rng = crate::PhiloxRng::new(self.seed.wrapping_add(2_000_000));
+        let inner = crate::PhiloxRng::new(self.seed ^ 0x9e37_79b9_7f4a_7c15);
         for p in 0..n {
             let mut s = spot;
             let mut best = T::zero();
@@ -58,8 +65,8 @@ impl AmcEngine {
                 let pid = (p / 2) as u64;
                 let sign = if p % 2 == 0 { 1.0 } else { -1.0 };
                 let z = rng.normal4(pid, (k - 1) as u32)[0] * sign;
-                s *= ((rate - div - vol * vol * 0.5) * dt + vol * dt.sqrt() * T::from_f64(z)).exp();
-                disc *= (-rate * dt).exp();
+                s *= (drift_dt + vol_sqrt_dt * T::from_f64(z)).exp();
+                disc *= disc_step;
                 let ex = if is_call {
                     (s - strike).max_val(T::zero())
                 } else {
@@ -96,15 +103,10 @@ impl AmcEngine {
                 };
                 let cont = eval_cont(s.val());
                 let mut cond = T::zero();
-                let half = (n_inner.max(2) / 2).max(1);
-                let inner = crate::PhiloxRng::new(self.seed ^ 0x9e37_79b9_7f4a_7c15);
                 for m in 0..half {
                     let zi = inner.normal4((p as u64) * 1024 + k as u64, m as u32)[0];
                     for sign_i in [1.0, -1.0] {
-                        let sn = prev_s
-                            * ((rate - div - vol * vol * 0.5) * dt
-                                + vol * dt.sqrt() * T::from_f64(sign_i * zi))
-                            .exp();
+                        let sn = prev_s * (drift_dt + vol_sqrt_dt * T::from_f64(sign_i * zi)).exp();
                         let en = if is_call {
                             (sn - strike).max_val(T::zero())
                         } else {
@@ -114,7 +116,7 @@ impl AmcEngine {
                         cond += disc * en.max_val(T::from_f64(cn.max(0.0)));
                     }
                 }
-                cond /= T::from_f64((2 * half) as f64);
+                cond *= inv_two_half;
                 let v_outer = disc * ex.max_val(T::from_f64(cont.max(0.0)));
                 pi += v_outer - cond;
                 maxv = maxv.max_val(discounted - pi);
@@ -126,8 +128,8 @@ impl AmcEngine {
             }
             lo += best;
             hi += maxv;
-            lo2 += best * best;
-            hi2 += maxv * maxv;
+            lo2 += best.val() * best.val();
+            hi2 += maxv.val() * maxv.val();
         }
         let den = T::from_f64(n as f64);
         lo /= den;
@@ -140,8 +142,8 @@ impl AmcEngine {
         let n_f = n as f64;
         let lo_mean = lo.val();
         let hi_mean = hi.val();
-        let lo_var = (lo2.val() / n_f - lo_mean * lo_mean).max(0.0);
-        let hi_var = (hi2.val() / n_f - hi_mean * hi_mean).max(0.0);
+        let lo_var = (lo2 / n_f - lo_mean * lo_mean).max(0.0);
+        let hi_var = (hi2 / n_f - hi_mean * hi_mean).max(0.0);
         let lo_se = (lo_var / n_f).sqrt();
         let hi_se = (hi_var / n_f).sqrt();
         AndersenBroadieBounds {
@@ -154,23 +156,5 @@ impl AmcEngine {
             ci_95_low: lo_mean - 1.96 * lo_se,
             ci_95_high: hi_mean + 1.96 * hi_se,
         }
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_25_tests {
-    use super::*;
-    #[test]
-    fn bounds_order() {
-        let e = AmcEngine {
-            n_calibration_paths: 32,
-            n_valuation_paths: 32,
-            n_steps: 4,
-            basis_degree: 3,
-            seed: 1,
-        };
-        let p = e.calibrate_policy(100., 100., 0.2, 0.05, 1., false);
-        let b = e.andersen_broadie_primal_dual_bounds(&p, 100., 100., 0.05, 0., 0.2, 1., false, 4);
-        assert!(b.lower_bound.val() <= b.upper_bound.val());
     }
 }

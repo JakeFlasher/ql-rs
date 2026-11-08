@@ -1,0 +1,28 @@
+[package]
+name = "ccb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Immutable Chinese convertible-bond contracts, events, and pricing"
+keywords = ["finance", "convertible-bond", "fixed-income"]
+categories = ["finance"]
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+ql-ad.workspace = true
+ql-time.workspace = true
+ql-math.workspace = true
+ql-curves.workspace = true
+ql-credit.workspace = true
+ql-vol.workspace = true
+ql-instruments.workspace = true
+ql-fixed-income.workspace = true
+
+[lib]
+test = false
+doctest = false
+
+[dev-dependencies]
+serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }

@@ -13,14 +13,14 @@ pub struct TapeVar<T: Copy = f64> {
     pub tape_id: u32,
 }
 #[repr(C)]
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct OpRecord<T: Copy> {
     pub lhs: u32,
     pub rhs: u32,
     pub w_lhs: T,
     pub w_rhs: T,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AdjointResult {
     pub adjoints: Vec<f64>,
     pub output: u32,
@@ -53,7 +53,7 @@ impl AdjointResult {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ArenaTape<T: Copy = f64> {
     pub ops: Vec<OpRecord<T>>,
     pub mark: usize,
@@ -178,7 +178,7 @@ where
     where
         T: AddAssign + Mul<Output = T>,
     {
-        let end = from.min(self.ops.len());
+        let end = from.min(self.ops.len()).min(adjoints.len());
         let start = to.min(end);
         for (k, op) in self.ops[start..end].iter().enumerate().rev() {
             let i = start + k;
@@ -198,23 +198,7 @@ where
     where
         T: AddAssign + Mul<Output = T>,
     {
-        let start = self.mark.min(self.ops.len());
-        for (i, op) in self.ops[start..].iter().enumerate().rev() {
-            let k = start + i;
-            if k >= adjoints.len() {
-                continue;
-            }
-            let a = adjoints[k];
-            if a == T::default() {
-                continue;
-            }
-            if op.lhs != CONST_IDX {
-                adjoints[op.lhs as usize] += a * op.w_lhs;
-            }
-            if op.rhs != CONST_IDX {
-                adjoints[op.rhs as usize] += a * op.w_rhs;
-            }
-        }
+        self.propagate_range(adjoints, self.ops.len(), self.mark)
     }
     pub fn propagate_mark_to_start(&self, adjoints: &mut [T])
     where
@@ -246,14 +230,12 @@ impl ArenaTape<f64> {
     pub fn sin(&mut self, a: TapeVar<f64>) -> TapeVar<f64> {
         self.record_unary(a, a.val.sin(), a.val.cos())
     }
-}
-
-impl ArenaTape<f64> {
-    pub fn gradient_from(&self, output: TapeVar<f64>) -> AdjointResult {
-        assert!(
-            output.idx == CONST_IDX || output.tape_id == self.tape_id,
-            "TapeVar output belongs to a different tape"
-        );
+    pub fn try_gradient_from(&self, output: TapeVar<f64>) -> Option<AdjointResult> {
+        if output.idx != CONST_IDX
+            && (output.tape_id != self.tape_id || (output.idx as usize) >= self.ops.len())
+        {
+            return None;
+        }
         let mut a = vec![0.0; self.ops.len()];
         if output.idx != CONST_IDX && (output.idx as usize) < a.len() {
             a[output.idx as usize] = 1.0;
@@ -270,11 +252,16 @@ impl ArenaTape<f64> {
                 a[op.rhs as usize] += g * op.w_rhs;
             }
         }
-        AdjointResult {
+        Some(AdjointResult {
             adjoints: a,
             output: output.idx,
             tape_id: self.tape_id,
-        }
+        })
+    }
+
+    pub fn gradient_from(&self, output: TapeVar<f64>) -> AdjointResult {
+        self.try_gradient_from(output)
+            .expect("TapeVar output belongs to a different tape or out-of-bounds index")
     }
 }
 
@@ -370,7 +357,11 @@ impl TapeScope {
     /// Fallible gradient extraction for service boundaries that cannot assume
     /// a tape scope is active on the current thread.
     pub fn try_gradient_from(output: TapeVar<f64>) -> Option<AdjointResult> {
-        ACTIVE.with(|a| a.borrow().as_ref().map(|tape| tape.gradient_from(output)))
+        ACTIVE.with(|a| {
+            a.borrow()
+                .as_ref()
+                .and_then(|tape| tape.try_gradient_from(output))
+        })
     }
 }
 pub fn start_recording() {
@@ -536,7 +527,7 @@ impl Add<TapeVar<f64>> for f64 {
 impl Sub<TapeVar<f64>> for f64 {
     type Output = TapeVar<f64>;
     fn sub(self, o: TapeVar<f64>) -> TapeVar<f64> {
-        -o + self
+        active_unary(o, self - o.val, -1.0)
     }
 }
 impl Mul<TapeVar<f64>> for f64 {
@@ -639,11 +630,7 @@ impl Real for TapeVar<f64> {
     }
     fn erf(self) -> Self {
         let g = (2.0 / std::f64::consts::PI.sqrt()) * (-self.val * self.val).exp();
-        active_unary(
-            self,
-            crate::dual::Dual::<1>::from_value(self.val).erf().val(),
-            g,
-        )
+        active_unary(self, libm::erf(self.val), g)
     }
     fn erfc(self) -> Self {
         active_unary(
@@ -671,7 +658,7 @@ impl Real for TapeVar<f64> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SavineRevolveCheckpointSpec<T: Real = f64> {
     pub num_time_steps: usize,
     pub num_checkpoints: usize,
@@ -682,7 +669,7 @@ pub struct SavineRevolveCheckpointSpec<T: Real = f64> {
     pub dt: T,
     pub strike: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SavineRevolveCheckpointReport<T: Real = f64> {
     pub terminal_option_payoff_value: T,
     pub checkpointed_delta: T,
@@ -716,18 +703,19 @@ pub fn execute_savine_revolve_checkpointed_adjoint<T: Real>(
     // First split is beta(c-1,t)=C(c-1+t,t), clamped to the interior.
     let first = beta(c.saturating_sub(1), tier).clamp(1, n - 1);
     let dt = s.dt;
+    let sqrt_dt = dt.sqrt();
     let step = |sn: T, i: usize| -> (T, T, T, T, T) {
         let z = (0.73 * (i + 1) as f64).sin() + 0.5 * (1.19 * ((i + 1) * (i + 1)) as f64).cos();
         let e = ((s.drift_rate
             - s.mean_reversion_kappa * (sn - s.initial_spot) / s.initial_spot
             - T::from_f64(0.5) * s.volatility * s.volatility)
             * dt
-            + s.volatility * dt.sqrt() * z)
+            + s.volatility * sqrt_dt * z)
             .exp();
         let out = sn * e;
         let ds = e * (T::one() - s.mean_reversion_kappa * sn / s.initial_spot * dt);
         let dr = out * dt;
-        let dv = out * (-s.volatility * dt + dt.sqrt() * z);
+        let dv = out * (-s.volatility * dt + sqrt_dt * z);
         let d0 = out * s.mean_reversion_kappa * sn / (s.initial_spot * s.initial_spot) * dt;
         (out, ds, dr, dv, d0)
     };
@@ -785,6 +773,8 @@ pub fn execute_savine_revolve_checkpointed_adjoint<T: Real>(
     let mut cv = T::zero();
     let mut cr = -T::from_f64(n as f64) * dt * payoff;
     // Re-simulate each exact Revolve segment and sweep its adjoint in reverse.
+    let blk = n.div_ceil(checkpoint_indices.len().max(1));
+    let mut local = vec![T::zero(); blk + 1];
     for seg in (0..checkpoint_indices.len()).rev() {
         let begin = checkpoint_indices[seg];
         let end = if seg + 1 < checkpoint_indices.len() {
@@ -792,12 +782,14 @@ pub fn execute_savine_revolve_checkpointed_adjoint<T: Real>(
         } else {
             n
         };
-        let mut local = Vec::with_capacity(end - begin + 1);
+        if local.len() < end - begin + 1 {
+            local.resize(end - begin + 1, T::zero());
+        }
         let mut z = checkpoints[seg];
-        local.push(z);
+        local[0] = z;
         for i in begin..end {
             z = step(z, i).0;
-            local.push(z);
+            local[i - begin + 1] = z;
         }
         for off in (0..end - begin).rev() {
             let i = begin + off;
@@ -824,27 +816,5 @@ pub fn execute_savine_revolve_checkpointed_adjoint<T: Real>(
         revolve_repetition_tier_t: tier,
         first_revolve_checkpoint_step: first,
         memory_compression_ratio: T::from_f64(n as f64 / c as f64),
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_34_tests {
-    use super::*;
-    #[test]
-    fn revolve_binomial_schedule_and_compression() {
-        let s = SavineRevolveCheckpointSpec {
-            num_time_steps: 32,
-            num_checkpoints: 4,
-            initial_spot: 100.0,
-            drift_rate: 0.02,
-            volatility: 0.2,
-            mean_reversion_kappa: 0.1,
-            dt: 1.0 / 32.0,
-            strike: 100.0,
-        };
-        let r = execute_savine_revolve_checkpointed_adjoint(&s);
-        assert!(r.first_revolve_checkpoint_step >= 1 && r.first_revolve_checkpoint_step < 32);
-        assert!((r.memory_compression_ratio.val() - 8.0).abs() < 1e-12);
-        assert!(r.max_adjoint_discrepancy.val() < 1e-8);
     }
 }

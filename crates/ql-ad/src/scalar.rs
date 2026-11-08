@@ -89,7 +89,7 @@ pub trait Real:
     #[inline]
     fn smooth_heaviside_c2(self, threshold: Self, half_width: f64) -> Self {
         let hw = half_width.abs().max(1e-12);
-        let u = (self - threshold) / Self::from_f64(hw);
+        let u = (self - threshold) / hw;
         if u.val() <= -1.0 {
             Self::zero()
         } else if u.val() >= 1.0 {
@@ -98,36 +98,29 @@ pub trait Real:
             let u2 = u * u;
             let u3 = u2 * u;
             let u5 = u3 * u2;
-            Self::from_f64(0.5) + Self::from_f64(15.0 / 16.0) * u - Self::from_f64(5.0 / 8.0) * u3
-                + Self::from_f64(3.0 / 16.0) * u5
+            Self::from_f64(0.5) + u * (15.0 / 16.0) - u3 * (5.0 / 8.0) + u5 * (3.0 / 16.0)
         }
     }
 }
 
 pub fn smooth_min_slice<T: Real>(xs: &[T], temperature: f64) -> T {
-    assert!(
-        !xs.is_empty(),
-        "smooth_min_slice requires a non-empty slice"
-    );
+    try_smooth_min_slice(xs, temperature).expect("smooth_min_slice requires a non-empty slice")
+}
+
+/// Fallible service-boundary variant of [`smooth_min_slice`].
+pub fn try_smooth_min_slice<T: Real>(xs: &[T], temperature: f64) -> Option<T> {
+    let first = xs.first().copied()?;
+    let m = xs.iter().copied().skip(1).fold(first, |a, b| a.min_val(b));
     if temperature <= 1e-12 || xs.len() == 1 {
-        return xs
-            .iter()
-            .copied()
-            .reduce(|a, b| a.min_val(b))
-            .expect("non-empty slice");
+        return Some(m);
     }
-    let m = xs
-        .iter()
-        .copied()
-        .reduce(|a, b| a.min_val(b))
-        .expect("non-empty slice");
     let tau = T::from_f64(temperature);
     let sum = xs
         .iter()
         .copied()
         .map(|x| (-(x - m) / tau).exp())
         .fold(T::zero(), |a, x| a + x);
-    m - tau * (sum / xs.len() as f64).ln()
+    Some(m - tau * (sum / xs.len() as f64).ln())
 }
 
 pub trait SimdReal: Copy + Clone + Send + Sync + Debug {
@@ -149,79 +142,74 @@ fn norm_pdf_f64(x: f64) -> f64 {
     std::f64::consts::TAU.sqrt().recip() * (-0.5 * x * x).exp()
 }
 
-macro_rules! impl_real_f64 {
-    () => {
-        impl Real for f64 {
-            fn from_f64(v: f64) -> Self {
-                v
-            }
-            fn val(self) -> f64 {
-                self
-            }
-            fn abs(self) -> Self {
-                self.abs()
-            }
-            fn sqrt(self) -> Self {
-                self.sqrt()
-            }
-            fn exp(self) -> Self {
-                self.exp()
-            }
-            fn ln(self) -> Self {
-                self.ln()
-            }
-            fn sin(self) -> Self {
-                self.sin()
-            }
-            fn cos(self) -> Self {
-                self.cos()
-            }
-            fn tan(self) -> Self {
-                self.tan()
-            }
-            fn atan(self) -> Self {
-                self.atan()
-            }
-            fn sinh(self) -> Self {
-                self.sinh()
-            }
-            fn cosh(self) -> Self {
-                self.cosh()
-            }
-            fn tanh(self) -> Self {
-                self.tanh()
-            }
-            fn powf(self, p: f64) -> Self {
-                self.powf(p)
-            }
-            fn pow(self, p: Self) -> Self {
-                self.powf(p)
-            }
-            fn mul_add(self, a: Self, b: Self) -> Self {
-                self.mul_add(a, b)
-            }
-            fn erf(self) -> Self {
-                libm::erf(self)
-            }
-            fn erfc(self) -> Self {
-                libm::erfc(self)
-            }
-            fn norm_cdf(self) -> Self {
-                norm_cdf_f64(self)
-            }
-            fn norm_pdf(self) -> Self {
-                norm_pdf_f64(self)
-            }
-            fn min_val(self, o: Self) -> Self {
-                self.min(o)
-            }
-            fn max_val(self, o: Self) -> Self {
-                self.max(o)
-            }
-        }
-    };
+impl Real for f64 {
+    fn from_f64(v: f64) -> Self {
+        v
+    }
+    fn val(self) -> f64 {
+        self
+    }
+    fn abs(self) -> Self {
+        self.abs()
+    }
+    fn sqrt(self) -> Self {
+        self.sqrt()
+    }
+    fn exp(self) -> Self {
+        self.exp()
+    }
+    fn ln(self) -> Self {
+        self.ln()
+    }
+    fn sin(self) -> Self {
+        self.sin()
+    }
+    fn cos(self) -> Self {
+        self.cos()
+    }
+    fn tan(self) -> Self {
+        self.tan()
+    }
+    fn atan(self) -> Self {
+        self.atan()
+    }
+    fn sinh(self) -> Self {
+        self.sinh()
+    }
+    fn cosh(self) -> Self {
+        self.cosh()
+    }
+    fn tanh(self) -> Self {
+        self.tanh()
+    }
+    fn powf(self, p: f64) -> Self {
+        self.powf(p)
+    }
+    fn pow(self, p: Self) -> Self {
+        self.powf(p)
+    }
+    fn mul_add(self, a: Self, b: Self) -> Self {
+        self.mul_add(a, b)
+    }
+    fn erf(self) -> Self {
+        libm::erf(self)
+    }
+    fn erfc(self) -> Self {
+        libm::erfc(self)
+    }
+    fn norm_cdf(self) -> Self {
+        norm_cdf_f64(self)
+    }
+    fn norm_pdf(self) -> Self {
+        norm_pdf_f64(self)
+    }
+    fn min_val(self, o: Self) -> Self {
+        self.min(o)
+    }
+    fn max_val(self, o: Self) -> Self {
+        self.max(o)
+    }
 }
-impl_real_f64!();
 
 #[inline(always)]
 fn simd_exp<const N: usize>(x: Simd<f64, N>) -> Simd<f64, N> {
@@ -256,16 +244,6 @@ fn simd_exp<const N: usize>(x: Simd<f64, N>) -> Simd<f64, N> {
     let exp_bits = biased << Simd::<u64, N>::splat(52_u64);
     let pow2k: Simd<f64, N> = Simd::from_bits(exp_bits);
     p * pow2k
-}
-
-#[inline(always)]
-fn simd_exp4(x: Simd<f64, 4>) -> Simd<f64, 4> {
-    simd_exp(x)
-}
-
-#[inline(always)]
-fn simd_exp8(x: Simd<f64, 8>) -> Simd<f64, 8> {
-    simd_exp(x)
 }
 
 // Vectorized fdlibm rational approximation; all range selection and polynomial
@@ -398,61 +376,34 @@ fn simd_erfc<const N: usize>(x: Simd<f64, N>) -> Simd<f64, N> {
     x.simd_ge(Simd::splat(0.0))
         .select(positive, Simd::splat(2.0) - positive)
 }
-#[inline(always)]
-fn simd_erfc4(x: Simd<f64, 4>) -> Simd<f64, 4> {
-    simd_erfc(x)
+macro_rules! impl_simd_real {
+    ($lanes:literal) => {
+        impl SimdReal for Simd<f64, $lanes> {
+            #[inline(always)]
+            fn exp(self) -> Self {
+                simd_exp(self)
+            }
+            fn ln(self) -> Self {
+                StdFloat::ln(self)
+            }
+            fn sqrt(self) -> Self {
+                StdFloat::sqrt(self)
+            }
+            fn norm_cdf(self) -> Self {
+                Simd::splat(0.5) * simd_erfc(-self * Simd::splat(std::f64::consts::FRAC_1_SQRT_2))
+            }
+            fn erfc(self) -> Self {
+                simd_erfc(self)
+            }
+            fn norm_pdf(self) -> Self {
+                Simd::splat((2.0 * std::f64::consts::PI).sqrt().recip())
+                    * simd_exp(Simd::splat(-0.5) * self * self)
+            }
+            fn select_ge_zero(self, t: Self, f: Self) -> Self {
+                self.simd_ge(Simd::splat(0.0)).select(t, f)
+            }
+        }
+    };
 }
-#[inline(always)]
-fn simd_erfc8(x: Simd<f64, 8>) -> Simd<f64, 8> {
-    simd_erfc(x)
-}
-impl SimdReal for Simd<f64, 4> {
-    #[inline(always)]
-    fn exp(self) -> Self {
-        simd_exp4(self)
-    }
-    fn ln(self) -> Self {
-        StdFloat::ln(self)
-    }
-    fn sqrt(self) -> Self {
-        StdFloat::sqrt(self)
-    }
-    fn norm_cdf(self) -> Self {
-        Simd::splat(0.5) * simd_erfc4(-self * Simd::splat(std::f64::consts::FRAC_1_SQRT_2))
-    }
-    fn erfc(self) -> Self {
-        simd_erfc4(self)
-    }
-    fn norm_pdf(self) -> Self {
-        Simd::splat((2.0 * std::f64::consts::PI).sqrt().recip())
-            * simd_exp4(Simd::splat(-0.5) * self * self)
-    }
-    fn select_ge_zero(self, t: Self, f: Self) -> Self {
-        self.simd_ge(Simd::splat(0.0)).select(t, f)
-    }
-}
-impl SimdReal for Simd<f64, 8> {
-    #[inline(always)]
-    fn exp(self) -> Self {
-        simd_exp8(self)
-    }
-    fn ln(self) -> Self {
-        StdFloat::ln(self)
-    }
-    fn sqrt(self) -> Self {
-        StdFloat::sqrt(self)
-    }
-    fn norm_cdf(self) -> Self {
-        Simd::splat(0.5) * simd_erfc8(-self * Simd::splat(std::f64::consts::FRAC_1_SQRT_2))
-    }
-    fn erfc(self) -> Self {
-        simd_erfc8(self)
-    }
-    fn norm_pdf(self) -> Self {
-        Simd::splat((2.0 * std::f64::consts::PI).sqrt().recip())
-            * simd_exp8(Simd::splat(-0.5) * self * self)
-    }
-    fn select_ge_zero(self, t: Self, f: Self) -> Self {
-        self.simd_ge(Simd::splat(0.0)).select(t, f)
-    }
-}
+impl_simd_real!(4);
+impl_simd_real!(8);

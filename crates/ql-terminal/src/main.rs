@@ -1,55 +1,7 @@
-use ql_terminal::{DeskWorkstation, ScenarioKind};
+use ql_terminal::{DeskWorkstation, ScenarioKind, TERMINAL_CLI_USAGE, parse_terminal_cli_args};
 use std::io::{self, Write};
 use std::thread;
 use std::time::Duration;
-
-#[derive(Debug, Clone, Copy)]
-struct Cli {
-    plain: bool,
-    snapshot: bool,
-    frames: Option<usize>,
-}
-
-fn parse_cli() -> Result<Option<Cli>, String> {
-    let mut plain = false;
-    let mut snapshot = false;
-    let mut frames = None;
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--plain" => {
-                plain = true;
-                snapshot = true;
-            }
-            "--dump-frame" => snapshot = true,
-            "--snapshot" => snapshot = true,
-            "--frames" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "--frames requires a non-negative integer".to_owned())?;
-                frames = Some(
-                    value
-                        .parse::<usize>()
-                        .map_err(|_| format!("invalid --frames value: {value}"))?,
-                );
-            }
-            "--help" | "-h" => {
-                println!("Usage: ql-terminal [--plain] [--dump-frame] [--snapshot] [--frames N]");
-                println!("  --plain       render a plain-text snapshot");
-                println!("  --dump-frame  render one snapshot for machine capture");
-                println!("  --snapshot    render all built-in scenarios once");
-                println!("  --frames N    render N interactive frames");
-                return Ok(None);
-            }
-            other => return Err(format!("unknown argument: {other}")),
-        }
-    }
-    Ok(Some(Cli {
-        plain,
-        snapshot,
-        frames,
-    }))
-}
 
 struct AlternateScreen;
 impl AlternateScreen {
@@ -67,13 +19,14 @@ impl Drop for AlternateScreen {
 }
 
 fn main() {
-    let cli = match parse_cli() {
+    let cli = match parse_terminal_cli_args(std::env::args().skip(1)) {
         Ok(Some(cli)) => cli,
-        Ok(None) => return,
+        Ok(None) => {
+            println!("{TERMINAL_CLI_USAGE}");
+            return;
+        }
         Err(error) => {
-            eprintln!(
-                "error: {error}\nUsage: ql-terminal [--plain] [--dump-frame] [--snapshot] [--frames N]"
-            );
+            eprintln!("error: {error}\n{TERMINAL_CLI_USAGE}");
             std::process::exit(2);
         }
     };
@@ -95,15 +48,20 @@ fn main() {
         }
         return;
     }
-    let n = cli.frames.unwrap_or(1);
-    let _screen = if cli.frames.is_some() {
+    let n = if cli.dump_frame {
+        1
+    } else {
+        cli.frames.unwrap_or(1)
+    };
+    let interactive = cli.frames.is_some() && !cli.dump_frame;
+    let _screen = if interactive && !cli.plain {
         Some(AlternateScreen::enter())
     } else {
         None
     };
     for _ in 0..n {
         let frame = ws.step_tick();
-        if cli.frames.is_some() && io::stdout().write_all(b"\x1b[H\x1b[2J").is_err() {
+        if interactive && !cli.plain && io::stdout().write_all(b"\x1b[H\x1b[2J").is_err() {
             return;
         }
         let rendered = ws.render_dashboard(&frame, !cli.plain);
@@ -111,7 +69,7 @@ fn main() {
             return;
         }
         let _ = io::stdout().flush();
-        if cli.frames.is_some() {
+        if interactive {
             thread::sleep(Duration::from_millis(50));
         }
     }

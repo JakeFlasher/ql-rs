@@ -16,7 +16,6 @@ pub use cliquet_extensible::*;
 pub use compound::*;
 pub use double_barrier::*;
 pub use lookback::*;
-use ql_models as _;
 pub use quanto_chooser::*;
 pub use variance_swap::*;
 

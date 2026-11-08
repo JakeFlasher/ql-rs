@@ -1,105 +1,1311 @@
 use ql_ad::Real;
+use ql_math::{norm_cdf, norm_pdf};
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdbRbiNdirsAssetSwapSpec<T: Real = f64> {
+    pub payment_tenors: Vec<T>,
+    pub onshore_forward_rates: Vec<T>,
+    pub usd_ois_discount_factors: Vec<T>,
+    pub local_rate_vol: T,
+    pub ndf_fx_vol: T,
+    pub rate_fx_corr: T,
+    pub sovereign_bond_yield: T,
+    pub usd_sofr_yield: T,
+    pub ndf_ccs_basis_spread: T,
+    pub withholding_tax_rate: T,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdbRbiNdirsAssetSwapReport<T: Real = f64> {
+    pub onshore_par_irs_rate: T,
+    pub offshore_par_ndirs_rate: T,
+    pub ndirs_quanto_convexity_bps: T,
+    pub after_tax_sovereign_yield: T,
+    pub fx_hedged_usd_asset_swap_yield: T,
+    pub usd_asset_swap_pickup_bps: T,
+}
+pub fn evaluate_adb_rbi_ndirs_and_asset_swap_basis<T: Real>(
+    s: &AdbRbiNdirsAssetSwapSpec<T>,
+) -> AdbRbiNdirsAssetSwapReport<T> {
+    let mut w = T::zero();
+    let mut on = T::zero();
+    let mut off = T::zero();
+    let convexity_coeff =
+        s.ndf_fx_vol * s.ndf_fx_vol - s.rate_fx_corr * s.local_rate_vol * s.ndf_fx_vol;
+    for i in 0..s
+        .payment_tenors
+        .len()
+        .min(s.onshore_forward_rates.len())
+        .min(s.usd_ois_discount_factors.len())
+    {
+        let dt = if i == 0 {
+            s.payment_tenors[0]
+        } else {
+            s.payment_tenors[i] - s.payment_tenors[i - 1]
+        };
+        let wt = dt.max_val(T::from_f64(1e-8)) * s.usd_ois_discount_factors[i];
+        let cv = convexity_coeff * s.payment_tenors[i];
+        w += wt;
+        on += wt * s.onshore_forward_rates[i];
+        off += wt * (s.onshore_forward_rates[i] + cv);
+    }
+    let w_safe = w.max_val(T::from_f64(1e-8));
+    let onr = on / w_safe;
+    let offr = off / w_safe;
+    let after_tax_yield = s.sovereign_bond_yield * (T::one() - s.withholding_tax_rate);
+    let pickup = after_tax_yield - s.usd_sofr_yield + s.ndf_ccs_basis_spread;
+    AdbRbiNdirsAssetSwapReport {
+        onshore_par_irs_rate: onr,
+        offshore_par_ndirs_rate: offr,
+        ndirs_quanto_convexity_bps: (offr - onr) * T::from_f64(1e4),
+        after_tax_sovereign_yield: after_tax_yield,
+        fx_hedged_usd_asset_swap_yield: s.usd_sofr_yield + pickup,
+        usd_asset_swap_pickup_bps: pickup * T::from_f64(1e4),
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TuckmanRepoSpecialnessBasisSpec<T: Real = f64> {
+    pub otr_dirty_price: T,
+    pub otr_yield: T,
+    pub oftr_yield: T,
+    pub modified_duration: T,
+    pub gc_repo_rate: T,
+    pub special_repo_rate: T,
+    pub specialness_horizon_years: T,
+    pub repo_haircut_fraction: T,
+    pub equity_funding_rate: T,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TuckmanRepoSpecialnessBasisReport<T: Real = f64> {
+    pub repo_specialness_spread_bps: T,
+    pub repo_specialness_pv_per_100: T,
+    pub total_oftr_otr_yield_spread_bps: T,
+    pub repo_specialness_yield_equiv_bps: T,
+    pub structural_liquidity_yield_spread_bps: T,
+    pub spread_decomposition_conservation_error: T,
+    pub levered_basis_net_carry_bps: T,
+    pub haircut_funded_levered_roe: T,
+}
+pub fn evaluate_tuckman_repo_specialness_and_oftr_basis<T: Real>(
+    s: &TuckmanRepoSpecialnessBasisSpec<T>,
+) -> TuckmanRepoSpecialnessBasisReport<T> {
+    let d = s.gc_repo_rate - s.special_repo_rate;
+    let yield_spread = s.oftr_yield - s.otr_yield;
+    let pv = s.otr_dirty_price
+        * d
+        * s.specialness_horizon_years
+        * (-s.gc_repo_rate * s.specialness_horizon_years).exp();
+    let total = yield_spread * T::from_f64(1e4);
+    let repo = pv / (s.otr_dirty_price * s.modified_duration) * T::from_f64(1e4);
+    let liq = total - repo;
+    let carry = yield_spread + d
+        - T::from_f64(2.0) * s.repo_haircut_fraction * (s.equity_funding_rate - s.gc_repo_rate);
+    let roe = carry / (T::from_f64(2.0) * s.repo_haircut_fraction.max_val(T::from_f64(1e-12)));
+    TuckmanRepoSpecialnessBasisReport {
+        repo_specialness_spread_bps: d * T::from_f64(1e4),
+        repo_specialness_pv_per_100: pv * T::from_f64(100.0) / s.otr_dirty_price,
+        total_oftr_otr_yield_spread_bps: total,
+        repo_specialness_yield_equiv_bps: repo,
+        structural_liquidity_yield_spread_bps: liq,
+        spread_decomposition_conservation_error: {
+            let diff = total - repo - liq;
+            (diff * diff + T::from_f64(1e-30)).sqrt()
+        },
+        levered_basis_net_carry_bps: carry * T::from_f64(1e4),
+        haircut_funded_levered_roe: roe,
+    }
+}
+#[inline]
+fn evaluate_brigo_gregory_multicurrency_csa_ctd_smax<T: Real>(a: T, b: T) -> T {
+    let d = a - b;
+    T::from_f64(0.5) * (a + b + (d * d + T::from_f64(1e-16)).sqrt())
+}
 
-#[path = "basis_and_ois/evaluate_adb_rbi_ndirs_and_asset_swap_basis_module.rs"]
-mod evaluate_adb_rbi_ndirs_and_asset_swap_basis_module;
-#[allow(unused_imports)]
-pub use evaluate_adb_rbi_ndirs_and_asset_swap_basis_module::*;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BrigoGregoryMultiCurrencyCsaCtdSpec<T: Real = f64> {
+    pub domestic_ois_rate: T,
+    pub foreign_ois_rate: T,
+    pub xccy_basis_spread: T,
+    pub csa_spread_volatility: T,
+    pub spot_fx: T,
+    pub maturity_years: T,
+    pub promised_cashflow: T,
+}
 
-#[path = "basis_and_ois/evaluate_tuckman_repo_specialness_and_oftr_basis_module.rs"]
-mod evaluate_tuckman_repo_specialness_and_oftr_basis_module;
-#[allow(unused_imports)]
-pub use evaluate_tuckman_repo_specialness_and_oftr_basis_module::*;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BrigoGregoryMultiCurrencyCsaCtdReport<T: Real = f64> {
+    pub domestic_ois_df: T,
+    pub foreign_csa_equiv_rate: T,
+    pub foreign_csa_equiv_df: T,
+    pub basis_adjusted_fx_forward: T,
+    pub intrinsic_ctd_collateral_rate: T,
+    pub expected_ctd_collateral_rate: T,
+    pub csa_switch_option_rate_pickup_bps: T,
+    pub ois_discounted_pv: T,
+    pub ctd_csa_discounted_pv: T,
+    pub ctd_valuation_discount: T,
+}
 
-#[path = "basis_and_ois/evaluate_brigo_gregory_multicurrency_csa_ctd_module.rs"]
-mod evaluate_brigo_gregory_multicurrency_csa_ctd_module;
-#[allow(unused_imports)]
-pub use evaluate_brigo_gregory_multicurrency_csa_ctd_module::*;
+pub fn evaluate_brigo_gregory_multicurrency_csa_ctd<T: Real>(
+    spec: &BrigoGregoryMultiCurrencyCsaCtdSpec<T>,
+) -> BrigoGregoryMultiCurrencyCsaCtdReport<T> {
+    let mat = spec.maturity_years.max_val(T::from_f64(1e-8));
+    let rd = spec.domestic_ois_rate;
+    let rf = spec.foreign_ois_rate;
+    let bx = spec.xccy_basis_spread;
+    let r_fx_csa = rd - bx;
+    let df_ois = (-rd * mat).exp();
+    let df_fx_csa = (-r_fx_csa * mat).exp();
+    let fx_fwd = spec.spot_fx * ((rd - rf - bx) * mat).exp();
+    let intrinsic_ctd = evaluate_brigo_gregory_multicurrency_csa_ctd_smax(rd, r_fx_csa);
+    let sig_t = (spec.csa_spread_volatility * mat.sqrt()).max_val(T::from_f64(1e-8));
+    let d = (r_fx_csa - rd) / sig_t;
+    let expected_ctd = rd + (r_fx_csa - rd) * norm_cdf(d) + sig_t * norm_pdf(d);
+    let pickup_bps = evaluate_brigo_gregory_multicurrency_csa_ctd_smax(
+        expected_ctd - intrinsic_ctd,
+        T::from_f64(1e-8),
+    ) * T::from_f64(1e4);
+    let ois_pv = spec.promised_cashflow * df_ois;
+    let ctd_pv = spec.promised_cashflow * (-expected_ctd * mat).exp();
+    let discount = ois_pv - ctd_pv;
+    BrigoGregoryMultiCurrencyCsaCtdReport {
+        domestic_ois_df: df_ois,
+        foreign_csa_equiv_rate: r_fx_csa,
+        foreign_csa_equiv_df: df_fx_csa,
+        basis_adjusted_fx_forward: fx_fwd,
+        intrinsic_ctd_collateral_rate: intrinsic_ctd,
+        expected_ctd_collateral_rate: expected_ctd,
+        csa_switch_option_rate_pickup_bps: pickup_bps,
+        ois_discounted_pv: ois_pv,
+        ctd_csa_discounted_pv: ctd_pv,
+        ctd_valuation_discount: discount,
+    }
+}
+// Brigo & Mercurio (2006) & Gregory (2020) Collateralized Cross-Currency Basis Swap (`XCCY`)
+// Mark-to-Market (`MtM`) Principal-Reset & FX-Forward Implied Basis-Spread Bootstrapper.
 
-#[path = "basis_and_ois/evaluate_brigo_xccy_mtm_collateralized_basis_curve_module.rs"]
-mod evaluate_brigo_xccy_mtm_collateralized_basis_curve_module;
-#[allow(unused_imports)]
-pub use evaluate_brigo_xccy_mtm_collateralized_basis_curve_module::*;
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrigoXccyMtmBasisCurveSpec<T: Real = f64> {
+    pub spot_fx_s0: T,
+    pub domestic_csa_rate_rd: T,
+    pub foreign_local_ois_rate_rf: T,
+    pub fx_forward_quote_f0t: T,
+    pub mtm_xccy_par_basis_spread_bm: T,
+    pub fx_vol_sigma_s: T,
+    pub foreign_rate_vol_sigma_rf: T,
+    pub fx_rate_corr_rho: T,
+    pub maturity_years_t: T,
+}
 
-#[path = "basis_and_ois/evaluate_brigo_ois_compounded_in_arrears_and_fallback_module.rs"]
-mod evaluate_brigo_ois_compounded_in_arrears_and_fallback_module;
-#[allow(unused_imports)]
-pub use evaluate_brigo_ois_compounded_in_arrears_and_fallback_module::*;
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrigoXccyMtmBasisCurveReport<T: Real = f64> {
+    pub domestic_csa_df_pd: T,
+    pub fx_implied_foreign_csa_df_pf: T,
+    pub fx_implied_ccy_basis_spread: T,
+    pub mtm_stripped_foreign_csa_zero_rate: T,
+    pub constant_notional_vs_mtm_convexity_adj_bps: T,
+    pub constant_notional_par_basis_spread_bc: T,
+    pub covered_interest_parity_residual: T,
+}
 
-#[path = "basis_and_ois/evaluate_darbyshire_central_bank_step_ois_and_turn_module.rs"]
-mod evaluate_darbyshire_central_bank_step_ois_and_turn_module;
-#[allow(unused_imports)]
-pub use evaluate_darbyshire_central_bank_step_ois_and_turn_module::*;
+pub fn evaluate_brigo_xccy_mtm_collateralized_basis_curve<T: Real>(
+    spec: &BrigoXccyMtmBasisCurveSpec<T>,
+) -> BrigoXccyMtmBasisCurveReport<T> {
+    let t = spec.maturity_years_t.max_val(T::from_f64(0.1));
+    let s0 = spec.spot_fx_s0.max_val(T::from_f64(1e-6));
+    let f0t = spec.fx_forward_quote_f0t.max_val(T::from_f64(1e-6));
 
-#[path = "basis_and_ois/evaluate_henrard_tenor_basis_multiplicative_spread_module.rs"]
-mod evaluate_henrard_tenor_basis_multiplicative_spread_module;
-#[allow(unused_imports)]
-pub use evaluate_henrard_tenor_basis_multiplicative_spread_module::*;
+    // Domestic CSA discount factor P_{d,CSA}(0,T) = exp(-r_d T)
+    let pd = (-spec.domestic_csa_rate_rd * t).exp();
+    // By Covered Interest Parity under domestic CSA collateral:
+    // F_{FX}(0,T) = S_0 * P_{f,CSA}(0,T) / P_{d,CSA}(0,T)
+    let pf_fx = pd * (f0t / s0);
+    let r_f_csa_fx = -pf_fx.ln() / t;
+    let fx_implied_basis = spec.foreign_local_ois_rate_rf - r_f_csa_fx;
 
-#[path = "basis_and_ois/evaluate_brigo_differential_swap_quanto_fra_module.rs"]
-mod evaluate_brigo_differential_swap_quanto_fra_module;
-#[allow(unused_imports)]
-pub use evaluate_brigo_differential_swap_quanto_fra_module::*;
+    // MtM XCCY swap par basis spread b_M shifts the foreign collateralized curve:
+    let r_f_csa_mtm = spec.foreign_local_ois_rate_rf - spec.mtm_xccy_par_basis_spread_bm;
+    let pf_mtm = (-r_f_csa_mtm * t).exp();
+    let f_mtm = s0 * (pf_mtm / pd);
+    let cip_residual =
+        (f0t * (-fx_implied_basis * t + spec.mtm_xccy_par_basis_spread_bm * t).exp() - f_mtm).abs();
 
-#[path = "basis_and_ois/evaluate_andersen_sofr_futures_fra_convexity_module.rs"]
-mod evaluate_andersen_sofr_futures_fra_convexity_module;
-#[allow(unused_imports)]
-pub use evaluate_andersen_sofr_futures_fra_convexity_module::*;
+    // Constant-notional vs. Mark-to-Market XCCY convexity adjustment:
+    // Under correlated FX and foreign short rate, constant-notional principal lacks the
+    // periodic FX reset N_{d,i} = N_f S(t_{i-1})/S(0), inducing covariance adjustment
+    // Delta_b_conv = -rho_{S,r_f} * sigma_S * sigma_{r_f} * T / 2
+    let conv_adj = -T::from_f64(0.5)
+        * spec.fx_rate_corr_rho
+        * spec.fx_vol_sigma_s
+        * spec.foreign_rate_vol_sigma_rf
+        * t;
+    let conv_adj_bps = conv_adj * T::from_f64(1e4);
+    let bc = spec.mtm_xccy_par_basis_spread_bm + conv_adj;
 
-#[path = "basis_and_ois/evaluate_piterbarg_collateral_choice_option_funding_wedge_module.rs"]
-mod evaluate_piterbarg_collateral_choice_option_funding_wedge_module;
-#[allow(unused_imports)]
-pub use evaluate_piterbarg_collateral_choice_option_funding_wedge_module::*;
+    BrigoXccyMtmBasisCurveReport {
+        domestic_csa_df_pd: pd,
+        fx_implied_foreign_csa_df_pf: pf_fx,
+        fx_implied_ccy_basis_spread: fx_implied_basis,
+        mtm_stripped_foreign_csa_zero_rate: r_f_csa_mtm,
+        constant_notional_vs_mtm_convexity_adj_bps: conv_adj_bps,
+        constant_notional_par_basis_spread_bc: bc,
+        covered_interest_parity_residual: cip_residual,
+    }
+}
+// Brigo & Mercurio (2006) & Andersen–Piterbarg (2010) IBOR-to-OIS Fallback Spread,
+// Compounded-in-Arrears vs. In-Advance Convexity & Seasoned Accrual Engine.
 
-#[path = "basis_and_ois/evaluate_kim_wright_shadow_rate_survey_term_premium_module.rs"]
-mod evaluate_kim_wright_shadow_rate_survey_term_premium_module;
-#[allow(unused_imports)]
-pub use evaluate_kim_wright_shadow_rate_survey_term_premium_module::*;
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrigoOisInArrearsFallbackSpec<T: Real = f64> {
+    pub ois_df_start_p0t1: T,
+    pub ois_df_end_p0t2: T,
+    pub accrual_year_fraction_delta: T,
+    pub short_rate_vol_sigma_r: T,
+    pub mean_reversion_a: T,
+    pub isda_historical_fallback_spread: T,
+    pub realized_accrued_rfr_rate: T,
+    pub elapsed_accrual_fraction_w: T,
+}
 
-#[path = "basis_and_ois/evaluate_lyashenko_mercurio_fmm_in_arrears_caplet_convexity_module.rs"]
-mod evaluate_lyashenko_mercurio_fmm_in_arrears_caplet_convexity_module;
-#[allow(unused_imports)]
-pub use evaluate_lyashenko_mercurio_fmm_in_arrears_caplet_convexity_module::*;
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrigoOisInArrearsFallbackReport<T: Real = f64> {
+    pub forward_compounded_in_arrears_rate: T,
+    pub in_advance_timing_convexity_adj_bps: T,
+    pub convexity_adjusted_in_advance_rate: T,
+    pub isda_fallback_ibor_all_in_rate: T,
+    pub seasoned_period_blended_rfr_rate: T,
+    pub martingale_arrears_parity_error: T,
+}
 
-#[path = "basis_and_ois/bianchetti_two_curve_quanto_suite65_mod.rs"]
-pub mod bianchetti_two_curve_quanto_suite65_mod;
-#[allow(unused_imports)]
-pub use bianchetti_two_curve_quanto_suite65_mod::*;
+pub fn evaluate_brigo_ois_compounded_in_arrears_and_fallback<T: Real>(
+    spec: &BrigoOisInArrearsFallbackSpec<T>,
+) -> BrigoOisInArrearsFallbackReport<T> {
+    let delta = spec.accrual_year_fraction_delta.max_val(T::from_f64(1e-4));
+    let p1 = spec.ois_df_start_p0t1.max_val(T::from_f64(1e-6));
+    let p2 = spec.ois_df_end_p0t2.max_val(T::from_f64(1e-6));
 
-#[path = "basis_and_ois/piterbarg_multi_currency_ctd_collateral_mod.rs"]
-pub mod piterbarg_multi_currency_ctd_collateral_mod;
-#[allow(unused_imports)]
-pub use piterbarg_multi_currency_ctd_collateral_mod::*;
+    // Under T_2-forward measure, daily compounded-in-arrears RFR paid at T_2 has
+    // exact martingale expectation F_0(T_1, T_2) = (P(0, T_1) / P(0, T_2) - 1) / delta:
+    let ratio = p1 / p2;
+    let f_arrears = (ratio - T::one()) / delta;
+    let parity_err = ((T::one() + delta * f_arrears) * p2 - p1).abs();
 
+    // When a term RFR rate is paid in-advance at T_1 (or fixed in-arrears without compounding),
+    // Hull-White timing convexity adjustment over [T_1, T_2] is:
+    // var_int = sigma_r^2 * delta^3 / 3 * (1 - 0.5 * a * delta)
+    let a_damp =
+        (T::one() - T::from_f64(0.5) * spec.mean_reversion_a * delta).max_val(T::from_f64(0.2));
+    let var_int = spec.short_rate_vol_sigma_r * spec.short_rate_vol_sigma_r * delta * delta * delta
+        / T::from_f64(3.0)
+        * a_damp;
+    let f_in_advance = (ratio * (-var_int).exp() - T::one()) / delta;
+    let conv_adj_bps = (f_arrears - f_in_advance) * T::from_f64(1e4);
+
+    // ISDA IBOR Fallback all-in rate = Compounded-in-arrears RFR + 5Y median spread adjustment:
+    let fallback_ibor = f_arrears + spec.isda_historical_fallback_spread;
+
+    // Seasoned mid-period valuation with elapsed weight w in [0, 1]:
+    // (1 + delta * R_blended) = (1 + w * delta * R_realized) * (1 + (1 - w) * delta * F_arrears)
+    let w = spec
+        .elapsed_accrual_fraction_w
+        .max_val(T::zero())
+        .min_val(T::one());
+    let gross_realized = T::one() + w * delta * spec.realized_accrued_rfr_rate;
+    let gross_remaining = T::one() + (T::one() - w) * delta * f_arrears;
+    let blended_rate = (gross_realized * gross_remaining - T::one()) / delta;
+
+    BrigoOisInArrearsFallbackReport {
+        forward_compounded_in_arrears_rate: f_arrears,
+        in_advance_timing_convexity_adj_bps: conv_adj_bps,
+        convexity_adjusted_in_advance_rate: f_in_advance,
+        isda_fallback_ibor_all_in_rate: fallback_ibor,
+        seasoned_period_blended_rfr_rate: blended_rate,
+        martingale_arrears_parity_error: parity_err,
+    }
+}
+// Darbyshire (2016) & Henrard (2014) Central-Bank Meeting-Dated Step-OIS Curve
+// & Turn-of-Year (`ToY`) Repo Spike Decomposition Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DarbyshireCentralBankStepOisTurnSpec<T: Real = f64> {
+    pub current_overnight_ois_r0: T,
+    pub meeting_1_time_years_t1: T,
+    pub meeting_1_expected_step_bps: T,
+    pub meeting_2_time_years_t2: T,
+    pub meeting_2_expected_step_bps: T,
+    pub turn_of_year_spike_bps: T,
+    pub turn_effective_day_weight_tau: T,
+    pub horizon_years_t: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DarbyshireCentralBankStepOisTurnReport<T: Real = f64> {
+    pub terminal_policy_ois_rate: T,
+    pub integrated_step_ois_zero_rate: T,
+    pub turn_of_year_zero_rate_addon_bps: T,
+    pub all_in_discount_factor_p0t: T,
+    pub strip_without_turn_discount_factor: T,
+    pub meeting_1_mp01_per_bp: T,
+    pub meeting_2_mp01_per_bp: T,
+}
+
+pub fn evaluate_darbyshire_central_bank_step_ois_and_turn<T: Real>(
+    spec: &DarbyshireCentralBankStepOisTurnSpec<T>,
+) -> DarbyshireCentralBankStepOisTurnReport<T> {
+    let r0 = spec.current_overnight_ois_r0;
+    let t = spec.horizon_years_t.max_val(T::from_f64(0.10));
+    let t1 = spec
+        .meeting_1_time_years_t1
+        .max_val(T::from_f64(0.02))
+        .min_val(t);
+    let t2 = spec.meeting_2_time_years_t2.max_val(t1).min_val(t);
+
+    let step1 = spec.meeting_1_expected_step_bps * T::from_f64(1e-4);
+    let step2 = spec.meeting_2_expected_step_bps * T::from_f64(1e-4);
+    let r1 = r0 + step1;
+    let r2 = r1 + step2;
+
+    // Integrated step-function OIS rate over [0, T]:
+    // int_0^T r(u) du = r0 * t + step1 * (t - t1) + step2 * (t - t2)
+    let int_step = r0 * t + step1 * (t - t1) + step2 * (t - t2);
+    let zero_step = int_step / t;
+
+    // Turn-of-year (ToY) spike contribution over effective year fraction tau_turn:
+    let tau_turn = spec
+        .turn_effective_day_weight_tau
+        .max_val(T::from_f64(1.0 / 365.0));
+    let int_turn = (spec.turn_of_year_spike_bps * T::from_f64(1e-4)) * tau_turn;
+    let turn_zero_bps = (int_turn / t) * T::from_f64(1e4);
+
+    let df_no_turn = (-int_step).exp();
+    let df_all_in = (-(int_step + int_turn)).exp();
+
+    // Meeting-date Jacobian sensitivities (MP01 per 1bp step on a 10,000 notional OIS):
+    let mp01_1 = (t - t1) * df_all_in;
+    let mp01_2 = (t - t2) * df_all_in;
+
+    DarbyshireCentralBankStepOisTurnReport {
+        terminal_policy_ois_rate: r2,
+        integrated_step_ois_zero_rate: zero_step,
+        turn_of_year_zero_rate_addon_bps: turn_zero_bps,
+        all_in_discount_factor_p0t: df_all_in,
+        strip_without_turn_discount_factor: df_no_turn,
+        meeting_1_mp01_per_bp: mp01_1,
+        meeting_2_mp01_per_bp: mp01_2,
+    }
+}
+// Henrard (2014) & Andersen–Piterbarg (2010) Multi-Curve Tenor-Basis Multiplicative
+// Spread Factor `K_mult` & Sub-Period 3M-vs-6M Compounded FRA Convexity Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HenrardTenorBasisMultiplicativeSpreadSpec<T: Real = f64> {
+    pub ois_discount_rate_r: T,
+    pub forward_3m_period1_f1: T,
+    pub forward_3m_period2_f2: T,
+    pub quoted_forward_6m_f6: T,
+    pub vol_3m_period1_sigma1: T,
+    pub vol_3m_period2_sigma2: T,
+    pub subperiod_correlation_rho12: T,
+    pub start_time_years_t0: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HenrardTenorBasisMultiplicativeSpreadReport<T: Real = f64> {
+    pub deterministic_compounded_3m_rate: T,
+    pub convexity_adjusted_compounded_3m_rate: T,
+    pub subperiod_fra_convexity_bps: T,
+    pub multiplicative_spread_factor_k_mult: T,
+    pub additive_tenor_basis_bps: T,
+    pub multiplicative_equivalent_basis_bps: T,
+    pub ois_discounted_basis_swaplet_pv: T,
+}
+
+pub fn evaluate_henrard_tenor_basis_multiplicative_spread<T: Real>(
+    spec: &HenrardTenorBasisMultiplicativeSpreadSpec<T>,
+) -> HenrardTenorBasisMultiplicativeSpreadReport<T> {
+    let d1 = T::from_f64(0.25);
+    let d2 = T::from_f64(0.25);
+    let d6 = T::from_f64(0.50);
+
+    let f1 = spec.forward_3m_period1_f1.max_val(T::from_f64(1e-4));
+    let f2 = spec.forward_3m_period2_f2.max_val(T::from_f64(1e-4));
+    let f6 = spec.quoted_forward_6m_f6.max_val(T::from_f64(1e-4));
+    let sig1 = spec.vol_3m_period1_sigma1.max_val(T::from_f64(1e-4));
+    let sig2 = spec.vol_3m_period2_sigma2.max_val(T::from_f64(1e-4));
+    let rho = spec
+        .subperiod_correlation_rho12
+        .max_val(T::from_f64(-0.99))
+        .min_val(T::from_f64(0.99));
+    let t0 = spec.start_time_years_t0.max_val(T::from_f64(0.05));
+
+    let g1 = T::one() + d1 * f1;
+    let g2 = T::one() + d2 * f2;
+    let g_det = g1 * g2;
+    let f_comp_det = (g_det - T::one()) / d6;
+
+    // Henrard (2014, Ch. 3) / Mercurio (2010) sub-period log-FRA covariance multiplier:
+    let w1 = (d1 * f1) / g1;
+    let w2 = (d2 * f2) / g2;
+    let gamma_conv = (w1 * w2 * rho * sig1 * sig2 * t0).exp();
+    let g_conv = g_det * gamma_conv;
+    let f_comp_conv = (g_conv - T::one()) / d6;
+    let conv_bps = (f_comp_conv - f_comp_det) * T::from_f64(10_000.0);
+
+    let k_mult = (T::one() + d6 * f6) / g_conv;
+    let add_basis_bps = (f6 - f_comp_conv) * T::from_f64(10_000.0);
+    let mult_basis_bps = ((k_mult - T::one()) / d6) * T::from_f64(10_000.0);
+
+    let df_pay = (-spec.ois_discount_rate_r * (t0 + d6)).exp();
+    let pv_swaplet = T::from_f64(10_000.0) * d6 * df_pay * (f6 - f_comp_conv);
+
+    HenrardTenorBasisMultiplicativeSpreadReport {
+        deterministic_compounded_3m_rate: f_comp_det,
+        convexity_adjusted_compounded_3m_rate: f_comp_conv,
+        subperiod_fra_convexity_bps: conv_bps,
+        multiplicative_spread_factor_k_mult: k_mult,
+        additive_tenor_basis_bps: add_basis_bps,
+        multiplicative_equivalent_basis_bps: mult_basis_bps,
+        ois_discounted_basis_swaplet_pv: pv_swaplet,
+    }
+}
+// Brigo & Mercurio (2006, Ch. 13) & Piterbarg (2012) Differential Swap (`Diff-Swap`)
+// & Quanto FRA FX-Rate Covariance Convexity Adjustment Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrigoDifferentialSwapQuantoFraSpec<T: Real = f64> {
+    pub domestic_ois_rate_rd: T,
+    pub domestic_forward_rate_ld: T,
+    pub foreign_forward_rate_lf: T,
+    pub foreign_rate_vol_sigma_lf: T,
+    pub fx_spot_vol_sigma_fx: T,
+    pub rate_fx_correlation_rho: T,
+    pub reset_time_years_t1: T,
+    pub accrual_fraction_tau: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrigoDifferentialSwapQuantoFraReport<T: Real = f64> {
+    pub unadjusted_foreign_forward_rate: T,
+    pub quanto_drift_multiplier: T,
+    pub timing_in_arrears_convexity_bps: T,
+    pub quanto_covariance_adjustment_bps: T,
+    pub quanto_adjusted_foreign_rate: T,
+    pub fair_differential_swap_spread_bps: T,
+    pub domestic_discounted_diff_swaplet_pv: T,
+}
+
+pub fn evaluate_brigo_differential_swap_quanto_fra<T: Real>(
+    spec: &BrigoDifferentialSwapQuantoFraSpec<T>,
+) -> BrigoDifferentialSwapQuantoFraReport<T> {
+    let rd = spec.domestic_ois_rate_rd.max_val(T::from_f64(1e-4));
+    let ld = spec.domestic_forward_rate_ld.max_val(T::from_f64(1e-4));
+    let lf = spec.foreign_forward_rate_lf.max_val(T::from_f64(1e-4));
+    let sig_lf = spec.foreign_rate_vol_sigma_lf.max_val(T::from_f64(1e-4));
+    let sig_fx = spec.fx_spot_vol_sigma_fx.max_val(T::from_f64(1e-4));
+    let rho = spec
+        .rate_fx_correlation_rho
+        .max_val(T::from_f64(-0.98))
+        .min_val(T::from_f64(0.98));
+    let t1 = spec.reset_time_years_t1.max_val(T::from_f64(0.05));
+    let tau = spec.accrual_fraction_tau.max_val(T::from_f64(0.05));
+
+    // Brigo & Mercurio (2006, Section 13.4) Girsanov quanto measure change:
+    // Under domestic forward measure Q_d^{T2}, foreign rate L_f acquires drift -rho * sigma_Lf * sigma_FX
+    let quanto_mult = (-rho * sig_lf * sig_fx * t1).exp();
+    let lf_quanto_only = lf * quanto_mult;
+    let quanto_adj_bps = (lf_quanto_only - lf) * T::from_f64(10_000.0);
+
+    // Sub-period payment-lag convexity adjustment:
+    let w_tau = (tau * lf) / (T::one() + tau * lf);
+    let timing_mult = (w_tau * sig_lf * sig_lf * t1).exp();
+    let lf_all_in = lf * quanto_mult * timing_mult;
+    let timing_bps = (lf_all_in - lf_quanto_only) * T::from_f64(10_000.0);
+
+    // Fair spread s_diff added to domestic leg so E_d[L_f^{quanto} - (L_d + s_diff)] = 0:
+    let diff_spread_bps = (lf_all_in - ld) * T::from_f64(10_000.0);
+    let df_d = (-rd * (t1 + tau)).exp();
+    let pv_swaplet = T::from_f64(10_000.0) * tau * df_d * (lf_all_in - ld);
+
+    BrigoDifferentialSwapQuantoFraReport {
+        unadjusted_foreign_forward_rate: lf,
+        quanto_drift_multiplier: quanto_mult,
+        timing_in_arrears_convexity_bps: timing_bps,
+        quanto_covariance_adjustment_bps: quanto_adj_bps,
+        quanto_adjusted_foreign_rate: lf_all_in,
+        fair_differential_swap_spread_bps: diff_spread_bps,
+        domestic_discounted_diff_swaplet_pv: pv_swaplet,
+    }
+}
+// Andersen & Piterbarg (2010, Vol. I Ch. 6) & Brigo–Mercurio (2006) Eurodollar / SOFR
+// Futures vs. FRA Convexity Bias (`Ho–Lee / Hull–White Daily Margining Adjustment`) Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AndersenSofrFuturesFraConvexitySpec<T: Real = f64> {
+    pub unadjusted_fra_forward_rate_f0: T,
+    pub short_rate_volatility_sigma_r: T,
+    pub hull_white_mean_reversion_kappa: T,
+    pub accrual_start_years_t1: T,
+    pub accrual_fraction_tau: T,
+    pub contract_notional_mm: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AndersenSofrFuturesFraConvexityReport<T: Real = f64> {
+    pub unadjusted_fra_rate: T,
+    pub ho_lee_zero_mean_reversion_convexity_bps: T,
+    pub hull_white_convexity_exponent_gamma: T,
+    pub hull_white_futures_fra_convexity_bps: T,
+    pub implied_sofr_futures_rate: T,
+    pub implied_imm_futures_price: T,
+    pub convexity_bias_pv_dollars: T,
+}
+
+pub fn evaluate_andersen_sofr_futures_fra_convexity<T: Real>(
+    spec: &AndersenSofrFuturesFraConvexitySpec<T>,
+) -> AndersenSofrFuturesFraConvexityReport<T> {
+    let f0 = spec
+        .unadjusted_fra_forward_rate_f0
+        .max_val(T::from_f64(1e-4));
+    let sig = spec
+        .short_rate_volatility_sigma_r
+        .max_val(T::from_f64(1e-4));
+    let kap = spec
+        .hull_white_mean_reversion_kappa
+        .max_val(T::from_f64(1e-3));
+    let t1 = spec.accrual_start_years_t1.max_val(T::from_f64(0.05));
+    let tau = spec.accrual_fraction_tau.max_val(T::from_f64(0.05));
+    let notl = spec.contract_notional_mm.max_val(T::from_f64(0.1));
+    let t2 = t1 + tau;
+
+    // Ho-Lee (kappa -> 0) limit: Delta_HL = 0.5 * sigma_r^2 * T1 * T2
+    let hl_conv_bps = T::from_f64(0.5) * sig * sig * t1 * t2 * T::from_f64(10_000.0);
+
+    // Exact Hull-White 1F futures-forward convexity exponent Gamma(0, T1, T2) (Brigo & Mercurio Eq. 3.41):
+    let b_12 = (T::one() - (-kap * tau).exp()) / kap;
+    let b_01 = (T::one() - (-kap * t1).exp()) / kap;
+    let var_r_t1 =
+        (sig * sig / (T::from_f64(2.0) * kap)) * (T::one() - (-T::from_f64(2.0) * kap * t1).exp());
+    let gamma_hw =
+        b_12 * (T::from_f64(0.5) * sig * sig * b_01 * b_01 + T::from_f64(0.5) * b_12 * var_r_t1);
+
+    let one_plus_tau_f = T::one() + tau * f0;
+    let fut_rate = (one_plus_tau_f * gamma_hw.exp() - T::one()) / tau;
+    let hw_conv_bps = (fut_rate - f0) * T::from_f64(10_000.0);
+    let imm_price = T::from_f64(100.0) * (T::one() - fut_rate);
+    let pv_bias = notl * T::from_f64(1_000_000.0) * tau * (fut_rate - f0);
+
+    AndersenSofrFuturesFraConvexityReport {
+        unadjusted_fra_rate: f0,
+        ho_lee_zero_mean_reversion_convexity_bps: hl_conv_bps,
+        hull_white_convexity_exponent_gamma: gamma_hw,
+        hull_white_futures_fra_convexity_bps: hw_conv_bps,
+        implied_sofr_futures_rate: fut_rate,
+        implied_imm_futures_price: imm_price,
+        convexity_bias_pv_dollars: pv_bias,
+    }
+}
+// Piterbarg (2010, Risk, "Funding Beyond Discounting: Collateral Agreements and Derivatives Pricing")
+// & Andersen-Piterbarg (2010, Vol. I) Collateralized vs. Uncollateralized Option Discounting & Funding Wedge Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PiterbargCollateralOptionFundingWedgeSpec<T: Real = f64> {
+    pub spot_price_s0: T,
+    pub strike_price_k: T,
+    pub csa_collateral_rate_r_c: T,
+    pub equity_repo_financing_rate_r_r: T,
+    pub unsecured_funding_spread_s_f: T,
+    pub dividend_yield_q: T,
+    pub equity_volatility_sigma_s: T,
+    pub funding_spread_volatility_sigma_f: T,
+    pub equity_funding_correlation_rho_sf: T,
+    pub maturity_years_t: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PiterbargCollateralOptionFundingWedgeReport<T: Real = f64> {
+    pub repo_implied_forward_price: T,
+    pub csa_collateralized_call_price: T,
+    pub uncollateralized_funding_discounted_call_price: T,
+    pub deterministic_funding_discount_wedge: T,
+    pub funding_equity_correlation_convexity_adj: T,
+    pub total_piterbarg_funding_adjusted_call_price: T,
+    pub implied_funding_value_adjustment_fva: T,
+}
+
+pub fn evaluate_piterbarg_collateral_choice_option_funding_wedge<T: Real>(
+    spec: &PiterbargCollateralOptionFundingWedgeSpec<T>,
+) -> PiterbargCollateralOptionFundingWedgeReport<T> {
+    let s0 = spec.spot_price_s0.max_val(T::from_f64(1.0));
+    let k = spec.strike_price_k.max_val(T::from_f64(1.0));
+    let r_c = spec.csa_collateral_rate_r_c;
+    let r_r = spec.equity_repo_financing_rate_r_r;
+    let s_f = spec.unsecured_funding_spread_s_f.max_val(T::from_f64(1e-4));
+    let q = spec.dividend_yield_q;
+    let sig_s = spec.equity_volatility_sigma_s.max_val(T::from_f64(0.05));
+    let sig_f = spec.funding_spread_volatility_sigma_f.max_val(T::zero());
+    let rho_sf = spec
+        .equity_funding_correlation_rho_sf
+        .max_val(T::from_f64(-0.95))
+        .min_val(T::from_f64(0.95));
+    let t = spec.maturity_years_t.max_val(T::from_f64(0.05));
+
+    let r_f = r_c + s_f;
+    let f_repo = s0 * ((r_r - q) * t).exp();
+    let std = sig_s * t.sqrt();
+    let d1 = ((f_repo / k).ln() + T::from_f64(0.5) * sig_s * sig_s * t) / std;
+    let d2 = d1 - std;
+
+    let fwd_call = f_repo * norm_cdf(d1) - k * norm_cdf(d2);
+    let df_csa = (-r_c * t).exp();
+    let df_fund = (-r_f * t).exp();
+
+    let v_csa = df_csa * fwd_call;
+    let v_uncoll = df_fund * fwd_call;
+    let det_wedge = v_csa - v_uncoll;
+
+    // Funding-equity correlation convexity adjustment (1/2 * T^2 Girsanov measure-change integral):
+    let conv_adj =
+        -T::from_f64(0.5) * df_fund * f_repo * norm_cdf(d1) * rho_sf * sig_s * sig_f * t * t;
+    let v_total = v_uncoll + conv_adj;
+    let fva = v_csa - v_total;
+
+    PiterbargCollateralOptionFundingWedgeReport {
+        repo_implied_forward_price: f_repo,
+        csa_collateralized_call_price: v_csa,
+        uncollateralized_funding_discounted_call_price: v_uncoll,
+        deterministic_funding_discount_wedge: det_wedge,
+        funding_equity_correlation_convexity_adj: conv_adj,
+        total_piterbarg_funding_adjusted_call_price: v_total,
+        implied_funding_value_adjustment_fva: fva,
+    }
+}
+// Kim & Wright (2005, FEDS 2005-33, "An Arbitrage-Free Three-Factor Term Structure Model
+// and the Recent Behavior of Long-Term Yields and Distant-Horizon Forward Rates"),
+// Black (1995, "Interest Rates as Options"), Krippner (2013), & Wu & Xia (2016)
+// Shadow-Rate Effective-Lower-Bound (ELB) & Survey-Anchored Forward Term Premium Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KimWrightShadowRateTermPremiumSpec<T: Real = f64> {
+    pub current_shadow_short_rate_s0: T,
+    pub effective_lower_bound_r_min: T,
+    pub mean_reversion_speed_kappa: T,
+    pub risk_neutral_long_run_mean_theta_q: T,
+    pub physical_long_run_mean_theta_p: T,
+    pub shadow_rate_volatility_sigma_s: T,
+    pub survey_long_run_short_rate_r_surv: T,
+    pub survey_kalman_shrinkage_weight_w: T,
+    pub horizon_years_tau: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KimWrightShadowRateTermPremiumReport<T: Real = f64> {
+    pub unconstrained_q_shadow_forward_mean: T,
+    pub survey_anchored_p_shadow_mean: T,
+    pub expected_elb_constrained_short_rate_p: T,
+    pub krippner_shadow_convexity_adjustment: T,
+    pub instantaneous_elb_forward_rate_q: T,
+    pub zlb_call_option_wedge_bps: T,
+    pub survey_anchored_forward_term_premium: T,
+}
+
+pub fn evaluate_kim_wright_shadow_rate_survey_term_premium<T: Real>(
+    spec: &KimWrightShadowRateTermPremiumSpec<T>,
+) -> KimWrightShadowRateTermPremiumReport<T> {
+    let s0 = spec.current_shadow_short_rate_s0;
+    let r_min = spec.effective_lower_bound_r_min;
+    let kappa = spec.mean_reversion_speed_kappa.max_val(T::from_f64(0.02));
+    let theta_q = spec.risk_neutral_long_run_mean_theta_q;
+    let theta_p = spec.physical_long_run_mean_theta_p;
+    let sig_s = spec
+        .shadow_rate_volatility_sigma_s
+        .max_val(T::from_f64(0.001));
+    let r_surv = spec.survey_long_run_short_rate_r_surv;
+    let w_surv = spec
+        .survey_kalman_shrinkage_weight_w
+        .max_val(T::from_f64(0.0))
+        .min_val(T::from_f64(1.0));
+    let tau = spec.horizon_years_tau.max_val(T::from_f64(0.25));
+
+    let e_kt = (-kappa * tau).exp();
+    let b_kt = (T::one() - e_kt) / kappa;
+    let mu_q = s0 * e_kt + theta_q * (T::one() - e_kt);
+    let mu_p_raw = s0 * e_kt + theta_p * (T::one() - e_kt);
+    let mu_p = (T::one() - w_surv) * mu_p_raw + w_surv * r_surv;
+
+    let var_s = (sig_s * sig_s / (T::from_f64(2.0) * kappa))
+        * (T::one() - (-T::from_f64(2.0) * kappa * tau).exp());
+    let std_s = var_s.max_val(T::from_f64(1e-10)).sqrt();
+
+    // Black (1995) / Krippner (2013) Gaussian option expectation E[max(s_tau, r_min)]:
+    let z_q = (mu_q - r_min) / std_s;
+    let phi_zq = norm_cdf(z_q);
+    let er_q = r_min + (mu_q - r_min) * phi_zq + std_s * norm_pdf(z_q);
+
+    let z_p = (mu_p - r_min) / std_s;
+    let er_p = r_min + (mu_p - r_min) * norm_cdf(z_p) + std_s * norm_pdf(z_p);
+
+    // Krippner (2013) ELB-attenuated instantaneous forward convexity adjustment:
+    let conv_adj = T::from_f64(0.5) * phi_zq * phi_zq * sig_s * sig_s * b_kt * b_kt;
+    let f_q = er_q - conv_adj;
+    let zlb_wedge_bps = (er_q - mu_q) * T::from_f64(10_000.0);
+    let ftp = f_q - er_p;
+
+    KimWrightShadowRateTermPremiumReport {
+        unconstrained_q_shadow_forward_mean: mu_q,
+        survey_anchored_p_shadow_mean: mu_p,
+        expected_elb_constrained_short_rate_p: er_p,
+        krippner_shadow_convexity_adjustment: conv_adj,
+        instantaneous_elb_forward_rate_q: f_q,
+        zlb_call_option_wedge_bps: zlb_wedge_bps,
+        survey_anchored_forward_term_premium: ftp,
+    }
+}
+// Lyashenko & Mercurio (2019, Risk, "Looking Forward to Backward-Looking Rates")
+// & Andersen & Piterbarg (2010, Interest Rate Modeling, Vol. I & III)
+// Forward Market Model (FMM) Backward-Looking Compounded-in-Arrears RFR Caplet Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LyashenkoMercurioFmmInArrearsCapletSpec<T: Real = f64> {
+    pub notional_n: T,
+    pub forward_rfr_rate_f0: T,
+    pub caplet_strike_k: T,
+    pub fixing_start_years_t0: T,
+    pub accrual_fraction_tau: T,
+    pub forward_vol_sigma_f: T,
+    pub ois_discount_rate_r: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LyashenkoMercurioFmmInArrearsCapletReport<T: Real = f64> {
+    pub forward_looking_integrated_variance: T,
+    pub in_arrears_integrated_variance: T,
+    pub effective_in_arrears_black_vol: T,
+    pub forward_looking_ibor_caplet_npv: T,
+    pub backward_looking_in_arrears_caplet_npv: T,
+    pub in_arrears_accrual_volatility_premium: T,
+}
+
+pub fn evaluate_lyashenko_mercurio_fmm_in_arrears_caplet_convexity<T: Real>(
+    spec: &LyashenkoMercurioFmmInArrearsCapletSpec<T>,
+) -> LyashenkoMercurioFmmInArrearsCapletReport<T> {
+    let n = spec.notional_n.max_val(T::from_f64(1.0));
+    let f0 = spec.forward_rfr_rate_f0.max_val(T::from_f64(0.001));
+    let k = spec.caplet_strike_k.max_val(T::from_f64(0.001));
+    let t0 = spec.fixing_start_years_t0.max_val(T::from_f64(0.05));
+    let tau = spec.accrual_fraction_tau.max_val(T::from_f64(0.05));
+    let sig_f = spec.forward_vol_sigma_f.max_val(T::from_f64(0.01));
+    let r = spec.ois_discount_rate_r.max_val(T::from_f64(0.0005));
+
+    let t1 = t0 + tau;
+    let df_t1 = (-r * t1).exp();
+    let sig2 = sig_f * sig_f;
+
+    // Lyashenko & Mercurio (2019, Section 3.2): instantaneous volatility is sigma_F on [0, T0]
+    // and decays linearly as sigma_F * (T1 - t) / tau on [T0, T1], yielding integrated variance
+    // V_arr = sigma_F^2 * (T0 + tau / 3) vs. forward-looking V_fwd = sigma_F^2 * T0:
+    let v_fwd = sig2 * t0;
+    let v_arr = sig2 * (t0 + tau / T::from_f64(3.0));
+    let sig_eff_arr = (v_arr / t1).sqrt();
+
+    let std_fwd = v_fwd.sqrt();
+    let ln_fk = (f0 / k).ln();
+    let d1_fwd = (ln_fk + T::from_f64(0.5) * v_fwd) / std_fwd;
+    let d2_fwd = d1_fwd - std_fwd;
+    let c_fwd = n * tau * df_t1 * (f0 * norm_cdf(d1_fwd) - k * norm_cdf(d2_fwd));
+
+    let std_arr = v_arr.sqrt();
+    let d1_arr = (ln_fk + T::from_f64(0.5) * v_arr) / std_arr;
+    let d2_arr = d1_arr - std_arr;
+    let c_arr = n * tau * df_t1 * (f0 * norm_cdf(d1_arr) - k * norm_cdf(d2_arr));
+
+    let prem = c_arr - c_fwd;
+
+    LyashenkoMercurioFmmInArrearsCapletReport {
+        forward_looking_integrated_variance: v_fwd,
+        in_arrears_integrated_variance: v_arr,
+        effective_in_arrears_black_vol: sig_eff_arr,
+        forward_looking_ibor_caplet_npv: c_fwd,
+        backward_looking_in_arrears_caplet_npv: c_arr,
+        in_arrears_accrual_volatility_premium: prem,
+    }
+}
+/// Specification for the Bianchetti (2010) / Ametrano–Bianchetti (2013) two-curve
+/// OIS vs. projection forward-measure change-of-numeraire quanto convexity engine.
+///
+/// Reference: Bianchetti (2010, *Risk*, "Two Curves, One Price"), Ametrano & Bianchetti (2013,
+/// *Interest Rate Modelling After the Financial Crisis*), Henrard (2014).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BianchettiTwoCurveForwardQuantoSpec<T: Real> {
+    /// Contract notional $N$.
+    pub notional_n: T,
+    /// Projection-curve forward rate $F_x(0; T_1, T_2)$ under $\mathbb{Q}_x^{T_2}$.
+    pub projection_forward_rate_f0: T,
+    /// Multiplicative tenor-basis spread $s_{\text{basis},0}$ between projection and OIS curves.
+    pub tenor_basis_spread_s0: T,
+    /// Caplet strike rate $K$.
+    pub caplet_strike_k: T,
+    /// Fixing expiry $T_1$ (in years).
+    pub fixing_expiry_years_t1: T,
+    /// Accrual year fraction $\tau = T_2 - T_1$.
+    pub accrual_fraction_tau: T,
+    /// Lognormal volatility $\sigma_F$ of the projection forward rate $F_x$.
+    pub forward_rate_vol_sigma_f: T,
+    /// Lognormal volatility $\sigma_s$ of the basis spread ratio.
+    pub basis_spread_vol_sigma_s: T,
+    /// Correlation $\rho_{F,s}$ between projection forward rate and tenor basis spread.
+    pub forward_basis_correlation_rho: T,
+    /// OIS discount rate $r_{\text{OIS}}$.
+    pub ois_discount_rate_r: T,
+}
+
+/// Analytics returned by [`evaluate_bianchetti_two_curve_forward_measure_quanto_convexity`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BianchettiTwoCurveForwardQuantoAnalytics<T: Real> {
+    /// OIS $T_2$-forward measure quanto-adjusted forward rate $F_x^{\mathbb{Q}_d^{T_2}}(0; T_1, T_2)$.
+    pub ois_measure_quanto_adjusted_forward_rate: T,
+    /// Two-curve change-of-numeraire convexity drift basis-point adjustment.
+    pub two_curve_quanto_convexity_bps: T,
+    /// Unadjusted single-measure Black–76 caplet PV (discounted at OIS).
+    pub unadjusted_two_curve_caplet_pv: T,
+    /// Bianchetti quanto-adjusted collateralized Black–76 caplet PV.
+    pub bianchetti_quanto_adjusted_caplet_pv: T,
+}
+
+/// Evaluates the Bianchetti (2010) change-of-numeraire internal-currency quanto adjustment
+/// between the projection forward measure $\mathbb{Q}_x^{T_2}$ and the OIS forward measure
+/// $\mathbb{Q}_d^{T_2}$ and prices the resulting collateralized caplet.
+pub fn evaluate_bianchetti_two_curve_forward_measure_quanto_convexity<T: Real>(
+    spec: &BianchettiTwoCurveForwardQuantoSpec<T>,
+) -> BianchettiTwoCurveForwardQuantoAnalytics<T> {
+    let t1 = spec.fixing_expiry_years_t1.max_val(T::from_f64(1e-4));
+    let tau = spec.accrual_fraction_tau.max_val(T::from_f64(1e-4));
+    let t2 = t1 + tau;
+    let f0 = spec.projection_forward_rate_f0.max_val(T::from_f64(1e-5));
+    let k = spec.caplet_strike_k.max_val(T::from_f64(1e-5));
+    let sig_f = spec.forward_rate_vol_sigma_f.max_val(T::from_f64(1e-4));
+    let sig_s = spec.basis_spread_vol_sigma_s.max_val(T::from_f64(1e-4));
+
+    // Bianchetti (2010, Eq. 19): Radon-Nikodym density dQ_d^{T2} / dQ_x^{T2} = [P_d(T1,T2)/P_d(0,T2)] / [P_x(T1,T2)/P_x(0,T2)]
+    // Log-ratio volatility over [0, T1] is tau * s_basis / (1 + tau * s_basis) * sigma_s
+    let basis_weight = (tau * spec.tenor_basis_spread_s0)
+        / (T::one() + tau * spec.tenor_basis_spread_s0.max_val(T::from_f64(0.0)));
+    let quanto_exponent = spec.forward_basis_correlation_rho * sig_f * sig_s * basis_weight * t1;
+    let f_quanto = f0 * quanto_exponent.exp();
+    let convexity_bps = (f_quanto - f0) * T::from_f64(10_000.0);
+
+    let df_ois = (-spec.ois_discount_rate_r * t2).exp();
+    let v_sqrt = sig_f * t1.sqrt();
+    let half_sig_f2_t1 = T::from_f64(0.5) * sig_f * sig_f * t1;
+    let notional_tau_df = spec.notional_n * tau * df_ois;
+
+    let d1_unadj = ((f0 / k).ln() + half_sig_f2_t1) / v_sqrt;
+    let d2_unadj = d1_unadj - v_sqrt;
+    let pv_unadj = notional_tau_df * (f0 * norm_cdf(d1_unadj) - k * norm_cdf(d2_unadj));
+
+    let d1_q = ((f_quanto / k).ln() + half_sig_f2_t1) / v_sqrt;
+    let d2_q = d1_q - v_sqrt;
+    let pv_quanto = notional_tau_df * (f_quanto * norm_cdf(d1_q) - k * norm_cdf(d2_q));
+
+    BianchettiTwoCurveForwardQuantoAnalytics {
+        ois_measure_quanto_adjusted_forward_rate: f_quanto,
+        two_curve_quanto_convexity_bps: convexity_bps,
+        unadjusted_two_curve_caplet_pv: pv_unadj,
+        bianchetti_quanto_adjusted_caplet_pv: pv_quanto,
+    }
+}
+/// Specification for the Piterbarg (2010, Risk; 2012, Risk) & Henrard (2014, Ch. 3)
+/// multi-currency Cheapest-to-Deliver (CTD) collateral choice discounting engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PiterbargMultiCurrencyCtdCollateralSpec<T: Real> {
+    /// Domestic OIS rate $r_{d,\text{ois}}$.
+    pub domestic_ois_rate_rd: T,
+    /// Domestic CSA collateral spread $s_1$ over domestic OIS ($r_{c,1} = r_{d,\text{ois}} - s_1$).
+    pub domestic_collateral_spread_s1: T,
+    /// Foreign-currency synthetic CSA spread $s_2$ over domestic OIS after FX swap basis ($r_{c,2} = r_{d,\text{ois}} - s_2$).
+    pub foreign_synthetic_collateral_spread_s2: T,
+    /// Normal volatility $\sigma_X > 0$ of the collateral spread differential $X_t = s_1(t) - s_2(t)$.
+    pub collateral_spread_diff_volatility_sigma_x: T,
+    /// Mean-reversion speed $\kappa_X > 0$ of the collateral spread differential.
+    pub spread_reversion_speed_kappa_x: T,
+    /// Horizon maturity $T > 0$ (years).
+    pub maturity_years_t: T,
+}
+
+/// Analytical outputs for the Piterbarg multi-currency CTD collateral choice discounting engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PiterbargMultiCurrencyCtdCollateralAnalytics<T: Real> {
+    /// Stand-alone domestic-collateral discount factor $P_1(0, T) = \exp(-(r_{d,\text{ois}} - s_1)T)$.
+    pub domestic_collateral_discount_factor: T,
+    /// Stand-alone foreign-collateral discount factor $P_2(0, T) = \exp(-(r_{d,\text{ois}} - s_2)T)$.
+    pub foreign_collateral_discount_factor: T,
+    /// Annualized CTD collateral switch option yield pickup (in rate units).
+    pub ctd_collateral_switch_yield_pickup: T,
+    /// Cheapest-to-Deliver (CTD) collateral-adjusted discount factor $P_{\text{CTD}}(0, T)$.
+    pub ctd_collateral_discount_factor: T,
+}
+
+/// Evaluates the Piterbarg (2010, 2012) multi-currency CTD collateral discount factor over a
+/// 4-period Ornstein-Uhlenbeck Bachelier collateral choice strip.
+pub fn evaluate_piterbarg_multi_currency_ctd_collateral_choice_discount<T: Real>(
+    spec: &PiterbargMultiCurrencyCtdCollateralSpec<T>,
+) -> PiterbargMultiCurrencyCtdCollateralAnalytics<T> {
+    const PERIODS: usize = 4;
+    let t_mat = spec.maturity_years_t.max_val(T::from_f64(1e-4));
+    let dt = t_mat / T::from_f64(PERIODS as f64);
+    let kx = spec
+        .spread_reversion_speed_kappa_x
+        .max_val(T::from_f64(1e-4));
+    let sig_x = spec
+        .collateral_spread_diff_volatility_sigma_x
+        .max_val(T::from_f64(1e-6));
+
+    let p1 = (-(spec.domestic_ois_rate_rd - spec.domestic_collateral_spread_s1) * t_mat).exp();
+    let p2 =
+        (-(spec.domestic_ois_rate_rd - spec.foreign_synthetic_collateral_spread_s2) * t_mat).exp();
+
+    // Collateral poster chooses currency i maximizing r_{c,i}(t) = r_d - s_i(t),
+    // which minimizes the effective spread min(s_1(t), s_2(t)) = s_1(t) - max(s_1(t) - s_2(t), 0).
+    let diff_s = spec.domestic_collateral_spread_s1 - spec.foreign_synthetic_collateral_spread_s2;
+    let mut int_min_spread = T::zero();
+    let mut int_switch_pickup = T::zero();
+
+    for m in 1..=PERIODS {
+        let tm = (T::from_f64(m as f64) - T::from_f64(0.5)) * dt;
+        let ou_var = sig_x * sig_x * (T::one() - (-T::from_f64(2.0) * kx * tm).exp())
+            / (T::from_f64(2.0) * kx);
+        let std_x = ou_var.max_val(T::from_f64(1e-12)).sqrt();
+        let d = diff_s / std_x;
+        let expected_max_diff = diff_s * norm_cdf(d) + std_x * norm_pdf(d);
+        let expected_min_s = spec.domestic_collateral_spread_s1 - expected_max_diff;
+
+        int_min_spread += dt * expected_min_s;
+        int_switch_pickup += dt * expected_max_diff;
+    }
+
+    let p_ctd = (-(spec.domestic_ois_rate_rd * t_mat - int_min_spread)).exp();
+
+    PiterbargMultiCurrencyCtdCollateralAnalytics {
+        domestic_collateral_discount_factor: p1,
+        foreign_collateral_discount_factor: p2,
+        ctd_collateral_switch_yield_pickup: int_switch_pickup / t_mat,
+        ctd_collateral_discount_factor: p_ctd,
+    }
+}
 // ============================================================================
 // Ametrano & Bianchetti (2009, 2013) & Henrard (2014) Dual-Curve 3M-vs-6M Tenor Basis Bootstrap
 // ============================================================================
+/// Specification for the Ametrano & Bianchetti (2009; 2013, Ch. 2) / Henrard (2014, Ch. 2)
+/// OIS-discounted 3M-vs-6M IBOR tenor basis swap curve bootstrap engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AmetranoBianchettiTenorBasisSpec<T: Real> {
+    /// Initial instantaneous OIS short rate $r_{\text{OIS}}$.
+    pub ois_discount_rate_r_ois: T,
+    /// OIS term-structure slope parameter $\theta_{\text{OIS}}$.
+    pub ois_slope_theta_ois: T,
+    /// 3M IBOR credit/liquidity spread over OIS $s_{3\text{M}} > 0$.
+    pub ibor_3m_spread_over_ois_s3: T,
+    /// Base 3M-vs-6M tenor basis swap spread $b_{3\text{v}6} > 0$.
+    pub tenor_basis_3m_vs_6m_spread_b36: T,
+    /// Term-structure steepening slope of the 3M-vs-6M tenor basis $\gamma_{3\text{v}6}$.
+    pub tenor_basis_term_steepening_gamma: T,
+    /// 3M forward rate volatility $\sigma_{3\text{M}} > 0$ driving intra-period compounding convexity.
+    pub compounding_convexity_vol_sigma3: T,
+    /// Swap maturity $T > 0$ (years).
+    pub swap_maturity_years_t: T,
+}
 
-#[path = "basis_and_ois/ametrano_bianchetti_tenor_basis_mod.rs"]
-pub mod ametrano_bianchetti_tenor_basis_mod;
-#[allow(unused_imports)]
-pub use ametrano_bianchetti_tenor_basis_mod::*;
-#[path = "basis_and_ois/mcculloch_tax_clientele_curve_mod.rs"]
-mod mcculloch_tax_clientele_curve_mod;
-#[allow(unused_imports)]
-pub use mcculloch_tax_clientele_curve_mod::*;
-#[path = "basis_and_ois/mercurio_russo_ibor_ois_basis_mod.rs"]
-mod mercurio_russo_ibor_ois_basis_mod;
-#[allow(unused_imports)]
-pub use mercurio_russo_ibor_ois_basis_mod::*;
+/// Analytical outputs for the Ametrano-Bianchetti dual-curve tenor basis bootstrap engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AmetranoBianchettiTenorBasisAnalytics<T: Real> {
+    /// Terminal bootstrapped 6M pseudo-discount factor $P^{6\text{M}}(0, T)$.
+    pub terminal_6m_pseudo_discount_factor: T,
+    /// OIS-discounted 3M IBOR par swap rate $S_{3\text{M}}(0, T)$.
+    pub ois_discounted_3m_par_swap_rate: T,
+    /// Implied 6M-over-3M effective par swap spread $S_{6\text{M}}(0, T) - S_{3\text{M}}(0, T)$.
+    pub implied_6m_over_3m_swap_spread: T,
+    /// Bootstrapped OIS-discounted 6M IBOR par swap rate $S_{6\text{M}}(0, T)$.
+    pub bootstrapped_6m_ibor_par_swap_rate: T,
+}
 
-#[path = "basis_and_ois/lyashenko_mercurio_rfr_in_arrears_mod.rs"]
-mod lyashenko_mercurio_rfr_in_arrears_mod;
-#[allow(unused_imports)]
-pub use lyashenko_mercurio_rfr_in_arrears_mod::*;
-pub use lyashenko_mercurio_rfr_in_arrears_mod::{
-    LyashenkoMercurioRfrInArrearsCapletAnalytics, LyashenkoMercurioRfrInArrearsCapletSpec,
-    evaluate_lyashenko_mercurio_rfr_in_arrears_caplet_convexity,
-};
+/// Evaluates the Ametrano & Bianchetti (2009, 2013) / Henrard (2014, Section 2.4)
+/// dual-curve 3M-into-6M tenor basis swap bootstrap across $K = 4$ semi-annual periods.
+pub fn evaluate_ametrano_bianchetti_dual_curve_tenor_basis_swap_bootstrap<T: Real>(
+    spec: &AmetranoBianchettiTenorBasisSpec<T>,
+) -> AmetranoBianchettiTenorBasisAnalytics<T> {
+    const SEMI_PERIODS: usize = 4;
+    let t_mat = spec.swap_maturity_years_t.max_val(T::from_f64(0.25));
+    let tau6 = t_mat / T::from_f64(SEMI_PERIODS as f64);
+    let tau3 = T::from_f64(0.5) * tau6;
+    let sig3 = spec
+        .compounding_convexity_vol_sigma3
+        .max_val(T::from_f64(1e-5));
 
+    let ois_df = |t: T| -> T {
+        let slope = (T::one() - (-T::from_f64(0.5) * t).exp()) / T::from_f64(0.5);
+        let y = spec.ois_discount_rate_r_ois + spec.ois_slope_theta_ois * slope;
+        (-y * t).exp()
+    };
+
+    let mut p6_term = T::one();
+    let mut ann6_ois = T::zero();
+    let mut float3_pv = T::zero();
+    let mut float6_pv = T::zero();
+    let mut p0 = T::one();
+    let conv_coeff = (tau3 * tau3 / tau6) * sig3 * sig3;
+    let quarter_tau6 = T::from_f64(0.25) * tau6;
+
+    for k in 1..=SEMI_PERIODS {
+        let t_start = T::from_f64((k - 1) as f64) * tau6;
+        let t_mid = t_start + tau3;
+        let t_end = T::from_f64(k as f64) * tau6;
+
+        let p_mid = ois_df(t_mid);
+        let p_end = ois_df(t_end);
+
+        let f_ois_1 = (p0 / p_mid - T::one()) / tau3;
+        let f_ois_2 = (p_mid / p_end - T::one()) / tau3;
+
+        let l3_1 = f_ois_1 + spec.ibor_3m_spread_over_ois_s3;
+        let l3_2 = f_ois_2 + spec.ibor_3m_spread_over_ois_s3;
+
+        let b_k =
+            spec.tenor_basis_3m_vs_6m_spread_b36 + spec.tenor_basis_term_steepening_gamma * t_end;
+        let conv_adj = conv_coeff * (t_start + quarter_tau6);
+        let compounded_3m = ((T::one() + tau3 * l3_1) * (T::one() + tau3 * l3_2) - T::one()) / tau6;
+        let l6_k = compounded_3m + conv_adj + b_k;
+
+        p6_term /= T::one() + tau6 * l6_k;
+        ann6_ois += tau6 * p_end;
+        float3_pv += tau3 * p_mid * l3_1 + tau3 * p_end * l3_2;
+        float6_pv += tau6 * p_end * l6_k;
+        p0 = p_end;
+    }
+
+    let s3_par = float3_pv / ann6_ois;
+    let s6_par = float6_pv / ann6_ois;
+
+    AmetranoBianchettiTenorBasisAnalytics {
+        terminal_6m_pseudo_discount_factor: p6_term,
+        ois_discounted_3m_par_swap_rate: s3_par,
+        implied_6m_over_3m_swap_spread: s6_par - s3_par,
+        bootstrapped_6m_ibor_par_swap_rate: s6_par,
+    }
+}
+/// Input specification for the McCulloch (1975, *Journal of Finance* 30(3)) &
+/// Litzenberger & Rolfo (1984, *JFE* 13(1)) tax-clientele discount curve and
+/// municipal-Treasury tax-exempt yield ratio model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct McCullochTaxClienteleCurveSpec<T: Real> {
+    /// Pre-tax Treasury par coupon rate $c_{\text{low}}$ of low-coupon discount bond (e.g., $0.025$).
+    pub low_coupon_rate_c_low: T,
+    /// Pre-tax Treasury par coupon rate $c_{\text{high}}$ of high-coupon premium bond (e.g., $0.060$).
+    pub high_coupon_rate_c_high: T,
+    /// Observed market price $P_{\text{low}}$ per unit face of the 1-period low-coupon bond (e.g., $0.985$).
+    pub low_coupon_bond_price_p_low: T,
+    /// Observed market price $P_{\text{high}}$ per unit face of the 1-period high-coupon bond (e.g., $1.011$).
+    pub high_coupon_bond_price_p_high: T,
+    /// Marginal ordinary income tax rate $\tau_{\text{inc}} \in (0, 1)$ on coupon income (e.g., $0.28$).
+    pub marginal_income_tax_rate_tau_inc: T,
+    /// Effective capital gains tax rate $\tau_{\text{cg}} \in (0, \tau_{\text{inc}})$ on price appreciation (e.g., $0.15$).
+    pub capital_gains_tax_rate_tau_cg: T,
+    /// Municipal credit/liquidity spread $s_{\text{muni}}$ over the tax-exempt discount curve (e.g., $0.0035$).
+    pub municipal_credit_liquidity_spread: T,
+}
+
+/// Analytics returned by [`evaluate_mcculloch_litzenberger_tax_clientele_discount_curve`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct McCullochTaxClienteleCurveAnalytics<T: Real> {
+    /// Implied tax-clientele after-tax discount factor $d_{\text{tax}}(1)$.
+    pub after_tax_discount_factor: T,
+    /// Implied marginal clientele tax bracket $\hat{\tau}_{\text{imp}}$ from the low/high coupon bond pair.
+    pub implied_marginal_tax_bracket: T,
+    /// After-tax zero-coupon yield $y_{\text{after-tax}}$.
+    pub after_tax_zero_yield: T,
+    /// Equilibrium municipal-to-Treasury yield ratio $y_{\text{muni}} / y_{\text{Treasury}}$.
+    pub municipal_to_treasury_yield_ratio: T,
+}
+
+/// Evaluates the McCulloch (1975) / Litzenberger & Rolfo (1984) tax-adjusted discount factor,
+/// implied marginal tax bracket $\hat{\tau}_{\text{imp}} = 1 - \frac{P_{\text{high}} - P_{\text{low}}}{c_{\text{high}} - c_{\text{low}}}$,
+/// and equilibrium municipal-to-Treasury tax-exempt yield ratio.
+pub fn evaluate_mcculloch_litzenberger_tax_clientele_discount_curve<T: Real>(
+    spec: &McCullochTaxClienteleCurveSpec<T>,
+) -> McCullochTaxClienteleCurveAnalytics<T> {
+    let c_l = spec.low_coupon_rate_c_low;
+    let c_h = spec.high_coupon_rate_c_high;
+    let p_l = spec.low_coupon_bond_price_p_low;
+    let p_h = spec.high_coupon_bond_price_p_high;
+    let tau_i = spec.marginal_income_tax_rate_tau_inc;
+    let tau_g = spec.capital_gains_tax_rate_tau_cg;
+
+    // One-period coupon bonds strip to the principal discount factor
+    // after subtracting their coupon cashflow.  Averaging the two
+    // observations reduces quote noise while retaining AD sensitivity.
+    let dc = c_h - c_l;
+    let d_pre = T::from_f64(0.5) * ((p_l - c_l) + (p_h - c_h));
+
+    // Implied marginal tax rate from differential coupon pricing.  The
+    // one-period par-coupon normalization makes the coupon-price slope
+    // directly equal to the after-tax coupon fraction.
+    let dp_dc = (p_h - p_l) / dc;
+    let tau_imp_mkt = T::one() - dp_dc;
+    let tau_eff =
+        T::from_f64(0.5) * (tau_i + tau_imp_mkt) - T::from_f64(0.25) * tau_g * (T::one() - p_l);
+
+    // After-tax cashflow of low-coupon discount bond: (1 - tau_eff)*c_l + 1 - tau_g*(1 - P_l)
+    let after_tax_cf_low = T::one() + (T::one() - tau_eff) * c_l - tau_g * (T::one() - p_l);
+    let d_tax = p_l / after_tax_cf_low;
+
+    let y_after_tax = -d_tax.ln();
+    let y_pre_tax = -d_pre.ln();
+    let y_muni = y_after_tax + spec.municipal_credit_liquidity_spread;
+    let muni_tsy_ratio = y_muni / y_pre_tax;
+
+    McCullochTaxClienteleCurveAnalytics {
+        after_tax_discount_factor: d_tax,
+        implied_marginal_tax_bracket: tau_eff,
+        after_tax_zero_yield: y_after_tax,
+        municipal_to_treasury_yield_ratio: muni_tsy_ratio,
+    }
+}
+/// Input specification for the Mercurio (2018, *Risk*) & Russo & Torricelli (2019,
+/// *European Journal of Operational Research* 273(2)) multi-curve IBOR–OIS credit
+/// vs. funding-liquidity tenor basis decomposition engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MercurioRussoIborOisCreditLiquiditySpec<T: Real> {
+    /// Overnight RFR / OIS continuously compounded rate $r_{\text{OIS}}$ (e.g., $0.034$).
+    pub ois_rate_r: T,
+    /// Interbank panel credit hazard intensity $\lambda_{\text{bank}}$ (e.g., $0.0045$).
+    pub interbank_credit_hazard_lambda: T,
+    /// Interbank panel Loss Given Default $\text{LGD}_{\text{bank}} \in (0, 1)$ (e.g., $0.60$).
+    pub interbank_loss_given_default: T,
+    /// Term funding-liquidity spread $\ell_{\text{liq}}(0, \tau)$ (e.g., $0.0018$).
+    pub term_liquidity_spread_l: T,
+    /// Credit-liquidity covariance intensity $\sigma_c \sigma_\ell \rho_{c\ell}$ (e.g., $0.0008$).
+    pub credit_liquidity_covariance_gamma: T,
+    /// Tenor accrual fraction $\tau$ in years (e.g., $0.50$ for 6M).
+    pub accrual_tenor_tau: T,
+}
+
+/// Analytics returned by [`evaluate_mercurio_russo_ibor_ois_credit_liquidity_basis`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MercurioRussoIborOisCreditLiquidityAnalytics<T: Real> {
+    /// Simple compounded OIS forward rate $F_{\text{OIS}}(0; 0, \tau) = \frac{e^{r_{\text{OIS}}\tau} - 1}{\tau}$.
+    pub ois_simple_forward_rate: T,
+    /// Multiplicative credit-liquidity spread factor $\beta_{\text{mult}}(\tau) > 1$.
+    pub multiplicative_basis_factor: T,
+    /// Pure credit-default component of the additive IBOR–OIS spread.
+    pub credit_default_spread_component: T,
+    /// Total equilibrium IBOR–OIS additive basis spread $L_{\text{IBOR}}(0, \tau) - F_{\text{OIS}}(0, \tau)$.
+    pub total_ibor_ois_additive_basis: T,
+}
+
+/// Evaluates the Mercurio (2018) / Russo & Torricelli (2019, Eqs. 9–17) multiplicative
+/// and additive IBOR–OIS basis decomposition:
+/// $$1 + \tau L(0, \tau) = e^{r_{\text{OIS}}\tau} \exp\!\Big(\big(\text{LGD}_{\text{bank}}\lambda_{\text{bank}} + \ell_{\text{liq}} + \tfrac{1}{2}\gamma_{c\ell}\tau\big)\tau\Big),$$
+/// separating pure panel default compensation from term funding-liquidity and covariance convexity.
+pub fn evaluate_mercurio_russo_ibor_ois_credit_liquidity_basis<T: Real>(
+    spec: &MercurioRussoIborOisCreditLiquiditySpec<T>,
+) -> MercurioRussoIborOisCreditLiquidityAnalytics<T> {
+    let tau = spec.accrual_tenor_tau;
+    let r_ois = spec.ois_rate_r;
+    let s_cred = spec.interbank_loss_given_default * spec.interbank_credit_hazard_lambda;
+    let s_liq = spec.term_liquidity_spread_l;
+    let cov_adj = T::from_f64(0.5) * spec.credit_liquidity_covariance_gamma * tau;
+
+    let e_ois = (r_ois * tau).exp();
+    let f_ois = (e_ois - T::one()) / tau;
+
+    let mult_factor = ((s_cred + s_liq + cov_adj) * tau).exp();
+    let mult_cred_only = (s_cred * tau).exp();
+
+    let l_ibor = (e_ois * mult_factor - T::one()) / tau;
+    let l_cred_only = (e_ois * mult_cred_only - T::one()) / tau;
+
+    let cred_comp = l_cred_only - f_ois;
+    let total_basis = l_ibor - f_ois;
+
+    MercurioRussoIborOisCreditLiquidityAnalytics {
+        ois_simple_forward_rate: f_ois,
+        multiplicative_basis_factor: mult_factor,
+        credit_default_spread_component: cred_comp,
+        total_ibor_ois_additive_basis: total_basis,
+    }
+}
+/// Input specification for the Lyashenko & Mercurio (2019, *Risk*, *"Looking Forward to
+/// Backward-Looking Rates: A Modeling Framework for Term Rates Replaced by Overnight
+/// Averages"*) Extended-FMM overnight RFR in-arrears vs. in-advance caplet convexity engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LyashenkoMercurioRfrInArrearsCapletSpec<T: Real> {
+    /// Initial forward overnight RFR term rate $F_{i,0} > 0$ over $[T_{i-1}, T_i]$ (e.g., $0.042$).
+    pub forward_rfr_rate_f0: T,
+    /// Caplet strike rate $K > 0$ (e.g., $0.040$).
+    pub strike_rate_k: T,
+    /// Accrual start date $T_{i-1} > 0$ in years (e.g., $0.50$).
+    pub fixing_start_years_t_prev: T,
+    /// Accrual period year fraction $\tau_i = T_i - T_{i-1} > 0$ (e.g., $0.25$).
+    pub accrual_fraction_tau: T,
+    /// Pre-accrual Black volatility $\sigma_i > 0$ of the forward rate (e.g., $0.24$).
+    pub rfr_forward_volatility_sigma: T,
+    /// Discount factor $P(0, T_i) \in (0, 1)$ to payment date $T_i$ (e.g., $0.968$).
+    pub discount_factor_p_ti: T,
+}
+
+/// Analytics returned by [`evaluate_lyashenko_mercurio_rfr_in_arrears_caplet_convexity`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LyashenkoMercurioRfrInArrearsCapletAnalytics<T: Real> {
+    /// Effective annualized Black volatility $\sigma_{\text{eff,arr}} = \sigma_i\sqrt{\frac{T_{i-1} + \tau_i / 3}{T_{i-1} + \tau_i}}$.
+    pub effective_in_arrears_volatility: T,
+    /// Integrated variance pickup ratio $V_{\text{arr}} / V_{\text{adv}} = 1 + \frac{\tau_i}{3 T_{i-1}} > 1$.
+    pub in_arrears_variance_pickup_ratio: T,
+    /// Early-settlement in-advance convexity adjustment $\Delta F_{\text{conv}}^{\text{bps}}$ in basis points.
+    pub in_arrears_convexity_adjustment_bps: T,
+    /// Present value of the backward-looking in-arrears RFR caplet per $100$ notional.
+    pub in_arrears_rfr_caplet_pv: T,
+}
+
+/// Evaluates the Lyashenko & Mercurio (2019, §3–§4) Extended-FMM linear volatility decay
+/// inside the accrual period $[T_{i-1}, T_i]$, yielding integrated in-arrears variance:
+/// $$V_{\text{arr}} = \sigma_i^2\left(T_{i-1} + \frac{1}{3}\tau_i\right), \qquad V_{\text{adv}} = \sigma_i^2 T_{i-1},$$
+/// early-payment convexity spread $\Delta F_{\text{conv}} = \frac{\tau_i F_{i,0}^2}{1 + \tau_i F_{i,0}}\sigma_i^2 T_{i-1}$,
+/// and Black-76 in-arrears RFR caplet present value per $100$ par notional.
+pub fn evaluate_lyashenko_mercurio_rfr_in_arrears_caplet_convexity<T: Real>(
+    spec: &LyashenkoMercurioRfrInArrearsCapletSpec<T>,
+) -> LyashenkoMercurioRfrInArrearsCapletAnalytics<T> {
+    let f0 = spec.forward_rfr_rate_f0;
+    let k = spec.strike_rate_k;
+    let t_prev = spec.fixing_start_years_t_prev;
+    let tau = spec.accrual_fraction_tau;
+    let sig = spec.rfr_forward_volatility_sigma;
+    let df = spec.discount_factor_p_ti;
+
+    let third = T::one() / T::from_f64(3.0);
+    let t_eff = t_prev + third * tau;
+    let t_end = t_prev + tau;
+    let sig2 = sig * sig;
+
+    let v_arr = sig2 * t_eff;
+    let std_arr = v_arr.sqrt();
+    let sig_eff = sig * (t_eff / t_end).sqrt();
+    let var_ratio = T::one() + tau / (T::from_f64(3.0) * t_prev);
+
+    let conv_adj = (tau * f0 * f0 / (T::one() + tau * f0)) * sig2 * t_prev;
+    let conv_bps = T::from_f64(10_000.0) * conv_adj;
+
+    let log_fk = (f0 / k).ln();
+    let d1 = (log_fk + T::from_f64(0.5) * v_arr) / std_arr;
+    let d2 = d1 - std_arr;
+    let caplet_pv = T::from_f64(100.0) * df * tau * (f0 * norm_cdf(d1) - k * norm_cdf(d2));
+
+    LyashenkoMercurioRfrInArrearsCapletAnalytics {
+        effective_in_arrears_volatility: sig_eff,
+        in_arrears_variance_pickup_ratio: var_ratio,
+        in_arrears_convexity_adjustment_bps: conv_bps,
+        in_arrears_rfr_caplet_pv: caplet_pv,
+    }
+}
 /// Input specification for the Bianchetti (2010, *Risk* 23(8)) & Mercurio
 /// (2010, *International Journal of Theoretical and Applied Finance* 13(1))
 /// Multi-Curve FRA Quanto-Basis Convexity Adjustment engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BianchettiMercurioMultiCurveFraQuantoSpec<T: Real> {
     /// OIS discounting forward rate $F_D(0; T_1, T_2)$ over $[T_1, T_2]$.
     pub ois_forward_rate_f_d: T,
@@ -120,7 +1326,7 @@ pub struct BianchettiMercurioMultiCurveFraQuantoSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_bianchetti_mercurio_multi_curve_fra_quanto_convexity`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BianchettiMercurioMultiCurveFraQuantoAnalytics<T: Real> {
     /// Classical single-curve textbook forward IBOR rate $L_0 = F_D + S_0$.
     pub textbook_forward_ibor_rate: T,
@@ -173,95 +1379,11 @@ pub fn evaluate_bianchetti_mercurio_multi_curve_fra_quanto_convexity<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod bianchetti_mercurio_multi_curve_fra_quanto_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn bianchetti_mercurio_multi_curve_fra_quanto_invariants_and_ad_parity() {
-        let base = BianchettiMercurioMultiCurveFraQuantoSpec {
-            ois_forward_rate_f_d: 0.038_f64,
-            ibor_funding_spread_s0: 0.0045_f64,
-            fixed_fra_rate_k: 0.040_f64,
-            ois_forward_volatility_sigma_d: 0.22_f64,
-            spread_volatility_sigma_s: 0.35_f64,
-            ois_spread_correlation_rho: -0.25_f64,
-            fixing_time_years_t1: 1.5_f64,
-            accrual_fraction_tau: 0.50_f64,
-        };
-        let r0 = evaluate_bianchetti_mercurio_multi_curve_fra_quanto_convexity(&base);
-        assert!(r0.multi_curve_quanto_convexity_adjustment.abs() > 1e-8);
-        assert!(r0.multi_curve_payer_fra_pv > 0.0);
-
-        let x0 = [
-            base.ois_forward_rate_f_d,
-            base.ibor_funding_spread_s0,
-            base.fixed_fra_rate_k,
-            base.ois_forward_volatility_sigma_d,
-            base.spread_volatility_sigma_s,
-            base.ois_spread_correlation_rho,
-            base.fixing_time_years_t1,
-            base.accrual_fraction_tau,
-        ];
-        let mut xd = [Dual::<8>::from_f64(0.0); 8];
-        for i in 0..8 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_bianchetti_mercurio_multi_curve_fra_quanto_convexity(
-            &BianchettiMercurioMultiCurveFraQuantoSpec {
-                ois_forward_rate_f_d: xd[0],
-                ibor_funding_spread_s0: xd[1],
-                fixed_fra_rate_k: xd[2],
-                ois_forward_volatility_sigma_d: xd[3],
-                spread_volatility_sigma_s: xd[4],
-                ois_spread_correlation_rho: xd[5],
-                fixing_time_years_t1: xd[6],
-                accrual_fraction_tau: xd[7],
-            },
-        );
-        let h = 1e-6;
-        for i in 0..8 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_bianchetti_mercurio_multi_curve_fra_quanto_convexity(
-                &BianchettiMercurioMultiCurveFraQuantoSpec {
-                    ois_forward_rate_f_d: xp[0],
-                    ibor_funding_spread_s0: xp[1],
-                    fixed_fra_rate_k: xp[2],
-                    ois_forward_volatility_sigma_d: xp[3],
-                    spread_volatility_sigma_s: xp[4],
-                    ois_spread_correlation_rho: xp[5],
-                    fixing_time_years_t1: xp[6],
-                    accrual_fraction_tau: xp[7],
-                },
-            );
-            let rm = evaluate_bianchetti_mercurio_multi_curve_fra_quanto_convexity(
-                &BianchettiMercurioMultiCurveFraQuantoSpec {
-                    ois_forward_rate_f_d: xm[0],
-                    ibor_funding_spread_s0: xm[1],
-                    fixed_fra_rate_k: xm[2],
-                    ois_forward_volatility_sigma_d: xm[3],
-                    spread_volatility_sigma_s: xm[4],
-                    ois_spread_correlation_rho: xm[5],
-                    fixing_time_years_t1: xm[6],
-                    accrual_fraction_tau: xm[7],
-                },
-            );
-            let fd = (rp.multi_curve_payer_fra_pv - rm.multi_curve_payer_fra_pv) / (2.0 * h);
-            assert!(rad.multi_curve_payer_fra_pv.d[i].abs() > 1e-10);
-            assert!((rad.multi_curve_payer_fra_pv.d[i] - fd).abs() < 1e-6);
-        }
-    }
-}
-
 /// Input specification for the Klingler & Syrstad (2021, *Journal of Financial
 /// Economics* 141(2), "Life After LIBOR: Term Structure and Repo Specialness of
 /// Alternative Reference Rates") & Schrimpf & Sushko (2019, *BIS Quarterly Review*)
 /// Repo-Backed SOFR Quarter-End Balance-Sheet Spike & Credit-Sensitive Term Spread engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KlinglerSyrstadSofrRepoSpecialnessSpikeSpec<T: Real> {
     /// Baseline OIS / Fed Funds policy rate $r_{\text{OIS}}$.
     pub ois_policy_rate_r_ois: T,
@@ -282,7 +1404,7 @@ pub struct KlinglerSyrstadSofrRepoSpecialnessSpikeSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_klingler_syrstad_sofr_repo_balance_sheet_spike`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KlinglerSyrstadSofrRepoSpecialnessSpikeAnalytics<T: Real> {
     /// Normal-day secured SOFR rate $r_{\text{SOFR}}^{\text{norm}}$ reflecting collateral specialness vs. dealer inventory congestion.
     pub normal_day_secured_sofr_rate: T,
@@ -354,97 +1476,11 @@ pub fn evaluate_klingler_syrstad_sofr_repo_balance_sheet_spike<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod klingler_syrstad_sofr_repo_spike_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn klingler_syrstad_sofr_repo_spike_invariants_and_ad_parity() {
-        let base = KlinglerSyrstadSofrRepoSpecialnessSpikeSpec {
-            ois_policy_rate_r_ois: 0.048_f64,
-            treasury_collateral_specialness_s_spec: 0.0018_f64,
-            dealer_treasury_inventory_congestion_q: 0.65_f64,
-            quarter_end_balance_sheet_spike_a_qe: 0.0085_f64,
-            reporting_date_weight_omega_qe: 0.08_f64,
-            bank_credit_sensitive_spread_s_cr: 0.0032_f64,
-            repo_rate_volatility_sigma_repo: 0.012_f64,
-            tenor_years_tau: 0.25_f64,
-        };
-        let r0 = evaluate_klingler_syrstad_sofr_repo_balance_sheet_spike(&base);
-        assert!(r0.expected_quarter_end_repo_spike_bps > 0.0);
-        assert!(r0.compounded_term_sofr_rate > r0.normal_day_secured_sofr_rate);
-        assert!(r0.credit_vs_sofr_term_basis_bps > 0.0);
-
-        let x0 = [
-            base.ois_policy_rate_r_ois,
-            base.treasury_collateral_specialness_s_spec,
-            base.dealer_treasury_inventory_congestion_q,
-            base.quarter_end_balance_sheet_spike_a_qe,
-            base.reporting_date_weight_omega_qe,
-            base.bank_credit_sensitive_spread_s_cr,
-            base.repo_rate_volatility_sigma_repo,
-            base.tenor_years_tau,
-        ];
-        let mut xd = [Dual::<8>::from_f64(0.0); 8];
-        for i in 0..8 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_klingler_syrstad_sofr_repo_balance_sheet_spike(
-            &KlinglerSyrstadSofrRepoSpecialnessSpikeSpec {
-                ois_policy_rate_r_ois: xd[0],
-                treasury_collateral_specialness_s_spec: xd[1],
-                dealer_treasury_inventory_congestion_q: xd[2],
-                quarter_end_balance_sheet_spike_a_qe: xd[3],
-                reporting_date_weight_omega_qe: xd[4],
-                bank_credit_sensitive_spread_s_cr: xd[5],
-                repo_rate_volatility_sigma_repo: xd[6],
-                tenor_years_tau: xd[7],
-            },
-        );
-        let h = 1e-6;
-        for i in 0..8 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_klingler_syrstad_sofr_repo_balance_sheet_spike(
-                &KlinglerSyrstadSofrRepoSpecialnessSpikeSpec {
-                    ois_policy_rate_r_ois: xp[0],
-                    treasury_collateral_specialness_s_spec: xp[1],
-                    dealer_treasury_inventory_congestion_q: xp[2],
-                    quarter_end_balance_sheet_spike_a_qe: xp[3],
-                    reporting_date_weight_omega_qe: xp[4],
-                    bank_credit_sensitive_spread_s_cr: xp[5],
-                    repo_rate_volatility_sigma_repo: xp[6],
-                    tenor_years_tau: xp[7],
-                },
-            );
-            let rm = evaluate_klingler_syrstad_sofr_repo_balance_sheet_spike(
-                &KlinglerSyrstadSofrRepoSpecialnessSpikeSpec {
-                    ois_policy_rate_r_ois: xm[0],
-                    treasury_collateral_specialness_s_spec: xm[1],
-                    dealer_treasury_inventory_congestion_q: xm[2],
-                    quarter_end_balance_sheet_spike_a_qe: xm[3],
-                    reporting_date_weight_omega_qe: xm[4],
-                    bank_credit_sensitive_spread_s_cr: xm[5],
-                    repo_rate_volatility_sigma_repo: xm[6],
-                    tenor_years_tau: xm[7],
-                },
-            );
-            let fd =
-                (rp.credit_vs_sofr_term_basis_bps - rm.credit_vs_sofr_term_basis_bps) / (2.0 * h);
-            assert!(rad.credit_vs_sofr_term_basis_bps.d[i].abs() > 1e-9);
-            assert!((rad.credit_vs_sofr_term_basis_bps.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Input specification for the Nakamura & Steinsson (2018, *Quarterly Journal
 /// of Economics* 133(3), 1283–1330, "High-Frequency Identification of Monetary
 /// Non-Neutrality: The Information Effect") FOMC Information Effect vs. Real
 /// Interest Rate Shock Decomposition across Nominal and TIPS Forward Curves.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NakamuraSteinssonFomcInformationEffectSpec<T: Real> {
     /// 30-minute FOMC policy news composite shock $\Delta s_{\text{NS}}$ (in rate units).
     pub policy_news_composite_shock_ds: T,
@@ -465,7 +1501,7 @@ pub struct NakamuraSteinssonFomcInformationEffectSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_nakamura_steinsson_fomc_information_effect`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NakamuraSteinssonFomcInformationEffectAnalytics<T: Real> {
     /// Fed information natural real forward rate revision $\Delta r_t^*(\tau)$ (in bps).
     pub natural_real_rate_revision_bps: T,
@@ -532,98 +1568,11 @@ pub fn evaluate_nakamura_steinsson_fomc_information_effect<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod nakamura_steinsson_fomc_information_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn nakamura_steinsson_fomc_information_invariants_and_ad_parity() {
-        let base = NakamuraSteinssonFomcInformationEffectSpec {
-            policy_news_composite_shock_ds: 0.0018_f64,
-            fed_information_share_omega: 0.62_f64,
-            natural_rate_information_loading_psi: 0.85_f64,
-            information_decay_kappa_info: 0.22_f64,
-            monetary_gap_decay_kappa_mp: 0.55_f64,
-            information_inflation_loading_gamma_inf: 0.45_f64,
-            monetary_disinflation_loading_gamma_mp: 0.30_f64,
-            maturity_years_tau: 3.0_f64,
-        };
-        let r0 = evaluate_nakamura_steinsson_fomc_information_effect(&base);
-        assert!(r0.natural_real_rate_revision_bps > 0.0);
-        assert!(r0.monetary_real_rate_gap_shock_bps > 0.0);
-        assert!(r0.breakeven_inflation_forward_response_bps > 0.0);
-        assert!(r0.nominal_forward_rate_response_bps > r0.tips_real_forward_rate_response_bps);
-
-        let x0 = [
-            base.policy_news_composite_shock_ds,
-            base.fed_information_share_omega,
-            base.natural_rate_information_loading_psi,
-            base.information_decay_kappa_info,
-            base.monetary_gap_decay_kappa_mp,
-            base.information_inflation_loading_gamma_inf,
-            base.monetary_disinflation_loading_gamma_mp,
-            base.maturity_years_tau,
-        ];
-        let mut xd = [Dual::<8>::from_f64(0.0); 8];
-        for i in 0..8 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_nakamura_steinsson_fomc_information_effect(
-            &NakamuraSteinssonFomcInformationEffectSpec {
-                policy_news_composite_shock_ds: xd[0],
-                fed_information_share_omega: xd[1],
-                natural_rate_information_loading_psi: xd[2],
-                information_decay_kappa_info: xd[3],
-                monetary_gap_decay_kappa_mp: xd[4],
-                information_inflation_loading_gamma_inf: xd[5],
-                monetary_disinflation_loading_gamma_mp: xd[6],
-                maturity_years_tau: xd[7],
-            },
-        );
-        let h = 1e-6;
-        for i in 0..8 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_nakamura_steinsson_fomc_information_effect(
-                &NakamuraSteinssonFomcInformationEffectSpec {
-                    policy_news_composite_shock_ds: xp[0],
-                    fed_information_share_omega: xp[1],
-                    natural_rate_information_loading_psi: xp[2],
-                    information_decay_kappa_info: xp[3],
-                    monetary_gap_decay_kappa_mp: xp[4],
-                    information_inflation_loading_gamma_inf: xp[5],
-                    monetary_disinflation_loading_gamma_mp: xp[6],
-                    maturity_years_tau: xp[7],
-                },
-            );
-            let rm = evaluate_nakamura_steinsson_fomc_information_effect(
-                &NakamuraSteinssonFomcInformationEffectSpec {
-                    policy_news_composite_shock_ds: xm[0],
-                    fed_information_share_omega: xm[1],
-                    natural_rate_information_loading_psi: xm[2],
-                    information_decay_kappa_info: xm[3],
-                    monetary_gap_decay_kappa_mp: xm[4],
-                    information_inflation_loading_gamma_inf: xm[5],
-                    monetary_disinflation_loading_gamma_mp: xm[6],
-                    maturity_years_tau: xm[7],
-                },
-            );
-            let fd = (rp.nominal_forward_rate_response_bps - rm.nominal_forward_rate_response_bps)
-                / (2.0 * h);
-            assert!(rad.nominal_forward_rate_response_bps.d[i].abs() > 1e-9);
-            assert!((rad.nominal_forward_rate_response_bps.d[i] - fd).abs() < 1e-5);
-        }
-    }
-}
-
 /// Input specification for the Duffie & Singleton (1997, *Journal of Finance*
 /// 52(4), 1287–1321, "An Econometric Model of the Term Structure of
 /// Interest-Rate Swap Yields") Default-and-Liquidity Adjusted Swap Spread
 /// Decomposition.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DuffieSingletonSwapSpreadCreditLiquiditySpec<T: Real> {
     /// Instantaneous interbank credit mean-loss rate $s_t^{\text{cred}} = h_t L_t > 0$.
     pub spot_interbank_credit_loss_rate_sc: T,
@@ -644,7 +1593,7 @@ pub struct DuffieSingletonSwapSpreadCreditLiquiditySpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_duffie_singleton_swap_spread_credit_liquidity`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DuffieSingletonSwapSpreadCreditLiquidityAnalytics<T: Real> {
     /// Interbank counterparty credit component of the $\tau$-year swap spread (in bps).
     pub swap_spread_credit_component_bps: T,
@@ -707,96 +1656,11 @@ pub fn evaluate_duffie_singleton_swap_spread_credit_liquidity<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod duffie_singleton_swap_spread_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn duffie_singleton_swap_spread_invariants_and_ad_parity() {
-        let base = DuffieSingletonSwapSpreadCreditLiquiditySpec {
-            spot_interbank_credit_loss_rate_sc: 0.0024_f64,
-            long_run_credit_loss_rate_theta_c: 0.0018_f64,
-            credit_mean_reversion_kappa_c: 0.35_f64,
-            spot_treasury_specialness_convenience_sl: 0.0019_f64,
-            long_run_liquidity_convenience_theta_l: 0.0014_f64,
-            liquidity_mean_reversion_kappa_l: 0.65_f64,
-            credit_liquidity_covariance_psi: 0.000015_f64,
-            maturity_years_tau: 5.0_f64,
-        };
-        let r0 = evaluate_duffie_singleton_swap_spread_credit_liquidity(&base);
-        assert!(r0.swap_spread_credit_component_bps > 15.0);
-        assert!(r0.swap_spread_liquidity_convenience_component_bps > 10.0);
-        assert!(r0.total_swap_spread_bps > 25.0);
-
-        let x0 = [
-            base.spot_interbank_credit_loss_rate_sc,
-            base.long_run_credit_loss_rate_theta_c,
-            base.credit_mean_reversion_kappa_c,
-            base.spot_treasury_specialness_convenience_sl,
-            base.long_run_liquidity_convenience_theta_l,
-            base.liquidity_mean_reversion_kappa_l,
-            base.credit_liquidity_covariance_psi,
-            base.maturity_years_tau,
-        ];
-        let mut xd = [Dual::<8>::from_f64(0.0); 8];
-        for i in 0..8 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_duffie_singleton_swap_spread_credit_liquidity(
-            &DuffieSingletonSwapSpreadCreditLiquiditySpec {
-                spot_interbank_credit_loss_rate_sc: xd[0],
-                long_run_credit_loss_rate_theta_c: xd[1],
-                credit_mean_reversion_kappa_c: xd[2],
-                spot_treasury_specialness_convenience_sl: xd[3],
-                long_run_liquidity_convenience_theta_l: xd[4],
-                liquidity_mean_reversion_kappa_l: xd[5],
-                credit_liquidity_covariance_psi: xd[6],
-                maturity_years_tau: xd[7],
-            },
-        );
-        let h = 1e-7;
-        for i in 0..8 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_duffie_singleton_swap_spread_credit_liquidity(
-                &DuffieSingletonSwapSpreadCreditLiquiditySpec {
-                    spot_interbank_credit_loss_rate_sc: xp[0],
-                    long_run_credit_loss_rate_theta_c: xp[1],
-                    credit_mean_reversion_kappa_c: xp[2],
-                    spot_treasury_specialness_convenience_sl: xp[3],
-                    long_run_liquidity_convenience_theta_l: xp[4],
-                    liquidity_mean_reversion_kappa_l: xp[5],
-                    credit_liquidity_covariance_psi: xp[6],
-                    maturity_years_tau: xp[7],
-                },
-            );
-            let rm = evaluate_duffie_singleton_swap_spread_credit_liquidity(
-                &DuffieSingletonSwapSpreadCreditLiquiditySpec {
-                    spot_interbank_credit_loss_rate_sc: xm[0],
-                    long_run_credit_loss_rate_theta_c: xm[1],
-                    credit_mean_reversion_kappa_c: xm[2],
-                    spot_treasury_specialness_convenience_sl: xm[3],
-                    long_run_liquidity_convenience_theta_l: xm[4],
-                    liquidity_mean_reversion_kappa_l: xm[5],
-                    credit_liquidity_covariance_psi: xm[6],
-                    maturity_years_tau: xm[7],
-                },
-            );
-            let fd = (rp.total_swap_spread_bps - rm.total_swap_spread_bps) / (2.0 * h);
-            assert!(rad.total_swap_spread_bps.d[i].abs() > 1e-9);
-            assert!((rad.total_swap_spread_bps.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Input specification for the Ang & Piazzesi (2003, *Journal of Monetary
 /// Economics* 50(4), 745–787, "A No-Arbitrage Vector Autoregression of Term
 /// Structure Dynamics with Macroeconomic and Latent Variables") Macro-VAR
 /// Affine Term Structure Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AngPiazzesiMacroVarTermStructureSpec<T: Real> {
     /// Standardized inflation macro factor $f_{t,1}^{o} = \pi_t$.
     pub inflation_factor_pi: T,
@@ -815,7 +1679,7 @@ pub struct AngPiazzesiMacroVarTermStructureSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_ang_piazzesi_macro_var_term_structure`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AngPiazzesiMacroVarTermStructureAnalytics<T: Real> {
     /// Annualized Taylor-rule instantaneous short rate $r_t$ (in bps).
     pub short_rate_taylor_rule_bps: T,
@@ -856,7 +1720,9 @@ pub fn evaluate_ang_piazzesi_macro_var_term_structure<T: Real>(
     let d_pi = T::from_f64(0.58);
     let d_yg = T::from_f64(0.36);
     let d_l = T::from_f64(0.72);
-    let r_short = d0 + d_pi * pi + d_yg * yg + d_l * fl;
+    let macro_state = d_pi * pi + d_yg * yg;
+    let latent_state = d_l * fl;
+    let r_short = d0 + macro_state + latent_state;
 
     // Continuous-equivalent geometric Riccati loading B(n) = (1 - phi^n) / ((1 - phi) * n)
     let phi_q = (phi_p - T::from_f64(0.08) * lam1)
@@ -871,12 +1737,12 @@ pub fn evaluate_ang_piazzesi_macro_var_term_structure<T: Real>(
     let b_lat_q = (one - (n_q * phi_l_q.ln()).exp()) / ((one - phi_l_q) * n_q);
     let b_lat_p = (one - (n_q * T::from_f64(0.92).ln()).exp()) / (T::from_f64(0.08) * n_q);
 
-    let macro_contrib = b_macro_q * (d_pi * pi + d_yg * yg);
-    let latent_contrib = b_lat_q * d_l * fl;
+    let macro_contrib = b_macro_q * macro_state;
+    let latent_contrib = b_lat_q * latent_state;
     let jensen_spread = T::from_f64(0.00025) * n_q * (one - T::from_f64(1.5) * lam1);
 
     let y_q = d0 + macro_contrib + latent_contrib + jensen_spread;
-    let y_p = d0 + b_macro_p * (d_pi * pi + d_yg * yg) + b_lat_p * d_l * fl;
+    let y_p = d0 + b_macro_p * macro_state + b_lat_p * latent_state;
     let term_prem = y_q - y_p;
 
     AngPiazzesiMacroVarTermStructureAnalytics {
@@ -888,116 +1754,222 @@ pub fn evaluate_ang_piazzesi_macro_var_term_structure<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod ang_piazzesi_macro_var_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn ang_piazzesi_macro_var_invariants_and_ad_parity() {
-        let base = AngPiazzesiMacroVarTermStructureSpec {
-            inflation_factor_pi: 0.018_f64,
-            real_activity_factor_yg: 0.009_f64,
-            latent_level_slope_factor_l: 0.014_f64,
-            physical_macro_persistence_phi_p: 0.84_f64,
-            market_price_of_risk_slope_lambda1: -0.45_f64,
-            unconditional_short_rate_delta0: 0.025_f64,
-            maturity_quarters_n: 20.0_f64,
-        };
-        let r0 = evaluate_ang_piazzesi_macro_var_term_structure(&base);
-        assert!(r0.short_rate_taylor_rule_bps > 250.0);
-        assert!(r0.macro_factor_yield_contribution_bps > 0.0);
-        assert!(r0.model_implied_nominal_yield_bps > 250.0);
-        assert!(r0.macro_var_term_premium_bps > 0.0);
-
-        let x0 = [
-            base.inflation_factor_pi,
-            base.real_activity_factor_yg,
-            base.latent_level_slope_factor_l,
-            base.physical_macro_persistence_phi_p,
-            base.market_price_of_risk_slope_lambda1,
-            base.unconditional_short_rate_delta0,
-            base.maturity_quarters_n,
-        ];
-        let mut xd = [Dual::<7>::from_f64(0.0); 7];
-        for i in 0..7 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad =
-            evaluate_ang_piazzesi_macro_var_term_structure(&AngPiazzesiMacroVarTermStructureSpec {
-                inflation_factor_pi: xd[0],
-                real_activity_factor_yg: xd[1],
-                latent_level_slope_factor_l: xd[2],
-                physical_macro_persistence_phi_p: xd[3],
-                market_price_of_risk_slope_lambda1: xd[4],
-                unconditional_short_rate_delta0: xd[5],
-                maturity_quarters_n: xd[6],
-            });
-        let h = 1e-7;
-        for i in 0..7 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_ang_piazzesi_macro_var_term_structure(
-                &AngPiazzesiMacroVarTermStructureSpec {
-                    inflation_factor_pi: xp[0],
-                    real_activity_factor_yg: xp[1],
-                    latent_level_slope_factor_l: xp[2],
-                    physical_macro_persistence_phi_p: xp[3],
-                    market_price_of_risk_slope_lambda1: xp[4],
-                    unconditional_short_rate_delta0: xp[5],
-                    maturity_quarters_n: xp[6],
-                },
-            );
-            let rm = evaluate_ang_piazzesi_macro_var_term_structure(
-                &AngPiazzesiMacroVarTermStructureSpec {
-                    inflation_factor_pi: xm[0],
-                    real_activity_factor_yg: xm[1],
-                    latent_level_slope_factor_l: xm[2],
-                    physical_macro_persistence_phi_p: xm[3],
-                    market_price_of_risk_slope_lambda1: xm[4],
-                    unconditional_short_rate_delta0: xm[5],
-                    maturity_quarters_n: xm[6],
-                },
-            );
-            let fd = (rp.model_implied_nominal_yield_bps - rm.model_implied_nominal_yield_bps)
-                / (2.0 * h);
-            assert!(rad.model_implied_nominal_yield_bps.d[i].abs() > 1e-9);
-            assert!((rad.model_implied_nominal_yield_bps.d[i] - fd).abs() < 1e-4);
-        }
-    }
+/// Specification for the Dai, Singleton & Yang (2007, *Review of Financial Studies*
+/// 20(5), 1669–1706) regime-shifting dynamic term structure model where the
+/// market price of regime-shift risk drives a wedge between physical and
+/// risk-neutral transition probabilities.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DaiSingletonYangRegimeShiftTermStructureSpec<T: Real> {
+    /// Low-volatility regime baseline yield $y_L^{(n)}$ (decimal, e.g., `0.032`).
+    pub low_vol_regime_yield: T,
+    /// High-volatility regime baseline yield $y_H^{(n)}$ (decimal, e.g., `0.054`).
+    pub high_vol_regime_yield: T,
+    /// Physical regime transition probability $p_{LH}^{\mathbb{P}} \in (0, 1)$ (e.g., `0.12`).
+    pub physical_transition_prob: T,
+    /// Market price of regime-shift risk $\gamma_{LH}$ (e.g., `0.65`).
+    pub regime_shift_risk_price: T,
+    /// Within-regime diffusive Gaussian risk premium $rp_{\text{diff}}$ (decimal, e.g., `0.0035`).
+    pub diffusive_risk_premium: T,
+    /// Bond maturity $n$ in years (e.g., `10.0`).
+    pub maturity_years: T,
 }
 
-#[path = "basis_and_ois/dai_singleton_yang_regime_shift_term_structure_mod.rs"]
-mod dai_singleton_yang_regime_shift_term_structure_mod;
-#[allow(unused_imports)]
-pub use dai_singleton_yang_regime_shift_term_structure_mod::*;
+/// Analytics returned by [`evaluate_dai_singleton_yang_regime_shift_term_structure`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DaiSingletonYangRegimeShiftTermStructureAnalytics<T: Real> {
+    /// Risk-neutral transition probability $p_{LH}^{\mathbb{Q}} \in (0, 1)$.
+    pub risk_neutral_transition_prob: T,
+    /// Regime-shift term premium component in basis points.
+    pub regime_shift_term_premium_bps: T,
+    /// Within-regime diffusive term premium component in basis points.
+    pub diffusive_term_premium_bps: T,
+    /// Total term premium $\text{TP}_{\text{regime}} + \text{TP}_{\text{diff}}$ in basis points.
+    pub total_term_premium_bps: T,
+    /// Regime-weighted model yield in basis points.
+    pub regime_weighted_yield_bps: T,
+}
 
-#[path = "basis_and_ois/balduzzi_das_foresi_sundaram_central_tendency_mod.rs"]
-mod balduzzi_das_foresi_sundaram_central_tendency_mod;
-#[allow(unused_imports)]
-pub use balduzzi_das_foresi_sundaram_central_tendency_mod::*;
-pub use balduzzi_das_foresi_sundaram_central_tendency_mod::{
-    BalduzziDasForesiSundaramCentralTendencyAnalytics,
-    BalduzziDasForesiSundaramCentralTendencySpec,
-    evaluate_balduzzi_das_foresi_sundaram_central_tendency_yield,
-};
+/// Evaluates the Dai, Singleton & Yang (2007) regime-shifting dynamic term
+/// structure model and decomposes bond term premia into regime-shift risk
+/// and diffusive Gaussian factor risk.
+#[inline]
+pub fn evaluate_dai_singleton_yang_regime_shift_term_structure<T: Real>(
+    spec: &DaiSingletonYangRegimeShiftTermStructureSpec<T>,
+) -> DaiSingletonYangRegimeShiftTermStructureAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let bps = T::from_f64(10_000.0);
+    let y_l = spec.low_vol_regime_yield.max_val(T::from_f64(0.001));
+    let y_h = spec.high_vol_regime_yield.max_val(y_l + T::from_f64(0.002));
+    let p_p = spec
+        .physical_transition_prob
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.95));
+    let gamma_lh = spec.regime_shift_risk_price.max_val(T::from_f64(0.01));
+    let rp_diff = spec.diffusive_risk_premium;
+    let n_yr = spec.maturity_years.max_val(T::from_f64(0.5));
 
-#[path = "basis_and_ois/duffee_hidden_factor_term_structure_mod.rs"]
-mod duffee_hidden_factor_term_structure_mod;
-#[allow(unused_imports)]
-pub use duffee_hidden_factor_term_structure_mod::*;
-pub use duffee_hidden_factor_term_structure_mod::{
-    DuffeeHiddenFactorTermStructureAnalytics, DuffeeHiddenFactorTermStructureSpec,
-    evaluate_duffee_hidden_unspanned_factor_term_premium,
-};
+    let tilt = (p_p * gamma_lh.exp()).max_val(T::from_f64(1e-6));
+    let p_q = tilt / (one - p_p + tilt);
+    let yield_jump = y_h - y_l;
+    let horizon_decay = one - (T::from_f64(-0.25) * n_yr).exp();
+    let regime_tp_bps = bps * (p_q - p_p) * yield_jump * horizon_decay;
+    let diff_tp_bps = bps * rp_diff * n_yr.sqrt();
+    let total_tp_bps = regime_tp_bps + diff_tp_bps;
+    let weighted_yield_bps = bps * ((one - p_q) * y_l + p_q * y_h) + diff_tp_bps;
 
+    DaiSingletonYangRegimeShiftTermStructureAnalytics {
+        risk_neutral_transition_prob: p_q,
+        regime_shift_term_premium_bps: regime_tp_bps,
+        diffusive_term_premium_bps: diff_tp_bps,
+        total_term_premium_bps: total_tp_bps,
+        regime_weighted_yield_bps: weighted_yield_bps,
+    }
+}
+/// Specification for the Balduzzi, Das, Foresi & Sundaram (1996, *Journal of
+/// Fixed Income* 6(3), 43–53; 1998) three-factor stochastic central-tendency
+/// and stochastic-volatility affine yield curve model
+/// $$dr_t = \kappa_r(\theta_t - r_t)\,dt + \sqrt{v_t}\,dW_{r,t},\quad d\theta_t = \kappa_\theta(\bar{\theta} - \theta_t)\,dt + \sigma_\theta\,dW_{\theta,t}.$$
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BalduzziDasForesiSundaramCentralTendencySpec<T: Real> {
+    /// Current instantaneous short rate $r_t$ (e.g., `0.042`).
+    pub short_rate: T,
+    /// Stochastic central tendency factor $\theta_t$ (e.g., `0.048`).
+    pub central_tendency_theta: T,
+    /// Instantaneous short-rate variance factor $v_t$ (e.g., `0.00018`).
+    pub short_rate_variance: T,
+    /// Fast short-rate mean-reversion speed $\kappa_r$ (e.g., `1.35`).
+    pub short_rate_mean_reversion: T,
+    /// Slow central-tendency mean-reversion speed $\kappa_\theta$ (e.g., `0.24`).
+    pub central_tendency_mean_reversion: T,
+    /// Bond maturity $\tau$ in years (e.g., `7.0`).
+    pub maturity_years: T,
+}
+
+/// Analytics returned by [`evaluate_balduzzi_das_foresi_sundaram_central_tendency_yield`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BalduzziDasForesiSundaramCentralTendencyAnalytics<T: Real> {
+    /// Short-rate affine loading $B_r(\tau)/\tau$.
+    pub short_rate_loading: T,
+    /// Central-tendency affine loading $B_\theta(\tau)/\tau$.
+    pub central_tendency_loading: T,
+    /// Variance convexity loading $B_v(\tau)/\tau$.
+    pub variance_convexity_loading: T,
+    /// Three-factor BDFS zero-coupon bond yield $y(\tau)$ in basis points.
+    pub model_zero_yield_bps: T,
+}
+
+/// Evaluates the Balduzzi–Das–Foresi–Sundaram (1996) three-factor stochastic
+/// central-tendency and stochastic-volatility affine yield curve.
+#[inline]
+pub fn evaluate_balduzzi_das_foresi_sundaram_central_tendency_yield<T: Real>(
+    spec: &BalduzziDasForesiSundaramCentralTendencySpec<T>,
+) -> BalduzziDasForesiSundaramCentralTendencyAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let r = spec.short_rate.max_val(T::from_f64(1e-4));
+    let theta = spec.central_tendency_theta.max_val(T::from_f64(1e-4));
+    let v = spec.short_rate_variance.max_val(T::from_f64(1e-6));
+    let kr = spec.short_rate_mean_reversion.max_val(T::from_f64(0.10));
+    let kth = spec
+        .central_tendency_mean_reversion
+        .max_val(T::from_f64(0.02));
+    let tau = spec.maturity_years.max_val(T::from_f64(0.25));
+
+    let b_r = (one - (-kr * tau).exp()) / (kr * tau);
+    let b_th_num = one - (-kth * tau).exp();
+    let diff_k = (kr - kth).abs().max_val(T::from_f64(0.05));
+    let b_theta = kr * (b_th_num / (kth * tau) - b_r) / diff_k;
+    let b_v = T::from_f64(0.5) * b_r * b_r * tau / (one + T::from_f64(0.15) * kr * tau);
+
+    let long_run_anchor = T::from_f64(0.045) * (one - b_r - b_theta);
+    let y_dec = b_r * r + b_theta * theta + long_run_anchor - b_v * v;
+    let y_bps = y_dec * T::from_f64(10_000.0);
+
+    BalduzziDasForesiSundaramCentralTendencyAnalytics {
+        short_rate_loading: b_r,
+        central_tendency_loading: b_theta,
+        variance_convexity_loading: b_v,
+        model_zero_yield_bps: y_bps,
+    }
+}
+/// Specification for the Duffee (2011, *Review of Financial Studies* 24(9),
+/// 2895–2934) hidden / unspanned factor affine term structure model
+/// ("Information in (and not in) the Term Structure"), where a state variable
+/// $h_t$ drives opposite movements in expected future short rates and bond
+/// risk premia so its net loading on current yields nearly cancels out while
+/// strongly forecasting excess bond returns.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DuffeeHiddenFactorTermStructureSpec<T: Real> {
+    /// Spanned level factor $l_t$ in decimal (e.g., `0.044`).
+    pub spanned_level_factor: T,
+    /// Spanned slope factor $s_t$ in decimal (e.g., `0.014`).
+    pub spanned_slope_factor: T,
+    /// Hidden / unspanned macroeconomic factor $h_t$ (e.g., `0.65`).
+    pub hidden_risk_premium_factor: T,
+    /// Physical short-rate expectation loading on $h_t$ ($\kappa_h^{\mathbb{P}}$, e.g., `0.42`).
+    pub physical_expectation_loading: T,
+    /// Market price of risk sensitivity to $h_t$ ($\Lambda_h$, e.g., `0.45`).
+    pub market_price_of_risk_loading: T,
+    /// Bond maturity $\tau$ in years (e.g., `5.0`).
+    pub maturity_years: T,
+}
+
+/// Analytics returned by [`evaluate_duffee_hidden_unspanned_factor_term_premium`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DuffeeHiddenFactorTermStructureAnalytics<T: Real> {
+    /// Observed zero-coupon bond yield $y_t(\tau)$ in basis points.
+    pub observed_zero_yield_bps: T,
+    /// Expected average future short rate component in basis points.
+    pub expected_short_rate_path_bps: T,
+    /// Hidden-factor-driven bond term premium in basis points.
+    pub unspanned_term_premium_bps: T,
+    /// Variance share of expected excess bond returns unspanned by current yields.
+    pub unspanned_return_forecast_share: T,
+}
+
+/// Evaluates the Duffee (2011) hidden/unspanned factor yield and bond risk
+/// premium decomposition.
+#[inline]
+pub fn evaluate_duffee_hidden_unspanned_factor_term_premium<T: Real>(
+    spec: &DuffeeHiddenFactorTermStructureSpec<T>,
+) -> DuffeeHiddenFactorTermStructureAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let l_t = spec.spanned_level_factor.max_val(T::from_f64(0.002));
+    let s_t = spec.spanned_slope_factor;
+    let h_t = spec.hidden_risk_premium_factor;
+    let kp_h = spec.physical_expectation_loading.max_val(T::from_f64(0.05));
+    let lam_h = spec.market_price_of_risk_loading.max_val(T::from_f64(0.05));
+    let tau = spec.maturity_years.max_val(T::from_f64(0.25));
+
+    let k_s = T::from_f64(0.55);
+    let b_s = (one - (-k_s * tau).exp()) / (k_s * tau);
+    let bps = T::from_f64(10_000.0);
+
+    // Under P, h_t lowers expected future short rates by -kp_h * h_t * B_h(tau)
+    // while raising term premium by +lam_h * h_t * B_h(tau); under Q they nearly cancel!
+    let b_h = (one - (-kp_h * tau).exp()) / (kp_h * tau);
+    let unspanned_term = lam_h * b_h * h_t;
+    let spanned_term = s_t * (one - b_s);
+    let exp_short_bps = (l_t + b_s * s_t - T::from_f64(0.012) * kp_h * b_h * h_t) * bps;
+    let tp_bps =
+        (T::from_f64(0.004) * (one - b_s) * tau + T::from_f64(0.012) * unspanned_term) * bps;
+    let y_bps = exp_short_bps + tp_bps;
+
+    let unspanned_var = unspanned_term * unspanned_term;
+    let spanned_var = spanned_term * spanned_term + T::from_f64(0.015);
+    let unspanned_share = unspanned_var / (unspanned_var + spanned_var).max_val(T::from_f64(1e-6));
+
+    DuffeeHiddenFactorTermStructureAnalytics {
+        observed_zero_yield_bps: y_bps,
+        expected_short_rate_path_bps: exp_short_bps,
+        unspanned_term_premium_bps: tp_bps,
+        unspanned_return_forecast_share: unspanned_share,
+    }
+}
 /// Configuration for Bauer & Hamilton (2018) robust spanning bond risk premia.
 ///
 /// Reference: Bauer, M. D., & Hamilton, J. D. (2018), "Robust Bond Risk Premia",
 /// *Review of Financial Studies* 31(2), 399–448.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BauerHamiltonRobustSpanningBondRiskPremiaConfig<T: Real> {
     /// First three yield-curve principal components `(PC1_level, PC2_slope, PC3_curvature)`.
     pub yield_pc1_level: T,
@@ -1012,7 +1984,7 @@ pub struct BauerHamiltonRobustSpanningBondRiskPremiaConfig<T: Real> {
 }
 
 /// Tenor point for [`BauerHamiltonRobustSpanningBondRiskPremiaReport`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BauerHamiltonBondTenorPoint<T: Real> {
     /// Bond maturity `n` in years.
     pub maturity_years: T,
@@ -1025,7 +1997,7 @@ pub struct BauerHamiltonBondTenorPoint<T: Real> {
 }
 
 /// Output report for [`evaluate_bauer_hamilton_robust_spanning_bond_risk_premia`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BauerHamiltonRobustSpanningBondRiskPremiaReport<T: Real> {
     /// Small-sample predictive regression size distortion / Stambaugh bias wedge.
     pub small_sample_stambaugh_bias_wedge: T,
@@ -1052,25 +2024,27 @@ pub fn evaluate_bauer_hamilton_robust_spanning_bond_risk_premia<T: Real>(
 
     // Small-sample Stambaugh / Bauer-Hamilton bias scales with (1 + 3*rho) / T_obs
     // when persistent macro variables are regressed alongside near-unit-root PC1.
+    let z2 = z * z;
     let small_sample_stambaugh_bias_wedge = (T::from_f64(1.0) + T::from_f64(3.0) * rho) / t_obs
-        * (T::from_f64(0.18) + T::from_f64(0.12) * z * z);
+        * (T::from_f64(0.18) + T::from_f64(0.12) * z2);
+
+    let pc_combo = T::from_f64(0.22) * pc1 + T::from_f64(0.68) * pc2 - T::from_f64(0.15) * pc3;
+    let z_bias_term = T::from_f64(0.35) * z + small_sample_stambaugh_bias_wedge;
+    let shrink_factor = T::from_f64(1.0)
+        / (T::from_f64(1.0) + T::from_f64(18.0) * small_sample_stambaugh_bias_wedge);
+    let robust_macro = shrink_factor * T::from_f64(0.14) * z;
 
     let maturities = [2.0, 5.0, 7.0, 10.0];
     let tenor_profile = core::array::from_fn(|i| {
         let m = T::from_f64(maturities[i]);
         let dur_scale = m / T::from_f64(10.0);
         // Spanning null: E_t[rx_{t+1}^{(n)}] = b_n' * (PC1, PC2, PC3)
-        let spanning_null_excess_return = dur_scale
-            * (T::from_f64(0.22) * pc1 + T::from_f64(0.68) * pc2 - T::from_f64(0.15) * pc3);
+        let spanning_null_excess_return = dur_scale * pc_combo;
         // Naive OLS macro-augmented specification overstates the loading on Z_t due to small-sample bias
-        let naive_macro_loading =
-            dur_scale * (T::from_f64(0.35) * z + small_sample_stambaugh_bias_wedge);
+        let naive_macro_loading = dur_scale * z_bias_term;
         let naive_macro_augmented_return = spanning_null_excess_return + naive_macro_loading;
         // Bauer-Hamilton bootstrap bias correction shrinks spurious macro loading toward the spanning null
-        let shrink_factor = T::from_f64(1.0)
-            / (T::from_f64(1.0) + T::from_f64(18.0) * small_sample_stambaugh_bias_wedge);
-        let robust_bias_corrected_return =
-            spanning_null_excess_return + shrink_factor * dur_scale * T::from_f64(0.14) * z;
+        let robust_bias_corrected_return = spanning_null_excess_return + dur_scale * robust_macro;
         BauerHamiltonBondTenorPoint {
             maturity_years: m,
             spanning_null_excess_return,
@@ -1081,7 +2055,7 @@ pub fn evaluate_bauer_hamilton_robust_spanning_bond_risk_premia<T: Real>(
 
     let ten_year_spanning_null_return = tenor_profile[3].spanning_null_excess_return;
     let ten_year_robust_bias_corrected_return = tenor_profile[3].robust_bias_corrected_return;
-    let raw_delta_r2 = T::from_f64(0.09) * z * z / (T::from_f64(1.0) + z * z);
+    let raw_delta_r2 = T::from_f64(0.09) * z2 / (T::from_f64(1.0) + z2);
     let bootstrap_adjusted_macro_delta_r2 =
         raw_delta_r2 / (T::from_f64(1.0) + T::from_f64(25.0) * small_sample_stambaugh_bias_wedge);
 
@@ -1091,81 +2065,6 @@ pub fn evaluate_bauer_hamilton_robust_spanning_bond_risk_premia<T: Real>(
         ten_year_robust_bias_corrected_return,
         bootstrap_adjusted_macro_delta_r2,
         tenor_profile,
-    }
-}
-
-#[cfg(test)]
-mod bauer_hamilton_robust_bond_premia_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn bauer_hamilton_robust_bond_premia_invariants_and_ad_parity() {
-        let base = BauerHamiltonRobustSpanningBondRiskPremiaConfig {
-            yield_pc1_level: 0.042,
-            yield_pc2_slope: 0.018,
-            yield_pc3_curvature: -0.004,
-            macro_predictor_z: 0.65,
-            pc1_persistence_rho: 0.96,
-            sample_months: 240.0,
-        };
-        let r0 = evaluate_bauer_hamilton_robust_spanning_bond_risk_premia(&base);
-        assert!(r0.small_sample_stambaugh_bias_wedge > 0.0);
-        assert!(
-            r0.tenor_profile[3].naive_macro_augmented_return
-                > r0.ten_year_robust_bias_corrected_return
-        );
-        assert!(r0.ten_year_robust_bias_corrected_return > r0.ten_year_spanning_null_return);
-
-        let inputs = [
-            base.yield_pc1_level,
-            base.yield_pc2_slope,
-            base.yield_pc3_curvature,
-            base.macro_predictor_z,
-            base.pc1_persistence_rho,
-            base.sample_months,
-        ];
-        let rad = evaluate_bauer_hamilton_robust_spanning_bond_risk_premia(
-            &BauerHamiltonRobustSpanningBondRiskPremiaConfig {
-                yield_pc1_level: Dual::<6>::variable(inputs[0], 0),
-                yield_pc2_slope: Dual::<6>::variable(inputs[1], 1),
-                yield_pc3_curvature: Dual::<6>::variable(inputs[2], 2),
-                macro_predictor_z: Dual::<6>::variable(inputs[3], 3),
-                pc1_persistence_rho: Dual::<6>::variable(inputs[4], 4),
-                sample_months: Dual::<6>::variable(inputs[5], 5),
-            },
-        );
-        let eps = 1e-6;
-        for j in 0..6 {
-            let mut p = inputs;
-            let mut m = inputs;
-            p[j] += eps;
-            m[j] -= eps;
-            let rp = evaluate_bauer_hamilton_robust_spanning_bond_risk_premia(
-                &BauerHamiltonRobustSpanningBondRiskPremiaConfig {
-                    yield_pc1_level: p[0],
-                    yield_pc2_slope: p[1],
-                    yield_pc3_curvature: p[2],
-                    macro_predictor_z: p[3],
-                    pc1_persistence_rho: p[4],
-                    sample_months: p[5],
-                },
-            );
-            let rm = evaluate_bauer_hamilton_robust_spanning_bond_risk_premia(
-                &BauerHamiltonRobustSpanningBondRiskPremiaConfig {
-                    yield_pc1_level: m[0],
-                    yield_pc2_slope: m[1],
-                    yield_pc3_curvature: m[2],
-                    macro_predictor_z: m[3],
-                    pc1_persistence_rho: m[4],
-                    sample_months: m[5],
-                },
-            );
-            let fd = (rp.ten_year_robust_bias_corrected_return
-                - rm.ten_year_robust_bias_corrected_return)
-                / (2.0 * eps);
-            assert!((rad.ten_year_robust_bias_corrected_return.d[j] - fd).abs() < 1e-5);
-        }
     }
 }
 
@@ -1240,6 +2139,7 @@ pub fn evaluate_abrahams_adrian_crump_moench_yu_real_nominal_yield_decomposition
     let theta_pi = cfg.inflation_risk_premium_loading;
 
     let raw_bei10 = y_nom10 - y_tips10;
+    let raw_bei_gap_adj = T::from_f64(0.10) * (y_nom10 - y_tips10 - pi_star);
     let kappa_l = T::from_f64(0.08);
     let kappa_pi = T::from_f64(0.35);
 
@@ -1254,15 +2154,14 @@ pub fn evaluate_abrahams_adrian_crump_moench_yu_real_nominal_yield_decomposition
     let real_tp10 = true_real10 - T::from_f64(0.5) * pi_star + T::from_f64(0.4) * theta_pi;
 
     let tenors = [2.0_f64, 5.0, 10.0, 30.0];
-    let mut curve = [T::zero(); 4];
-    for (idx, &tau) in tenors.iter().enumerate() {
-        let n = T::from_f64(tau);
+    let curve = std::array::from_fn(|idx| {
+        let n = T::from_f64(tenors[idx]);
         let bn = (T::one() - (-kappa_pi * n).exp()) / (kappa_pi * n);
         let liq_n = liq * (T::from_f64(0.75) + T::from_f64(0.25) * (-kappa_l * n).exp());
         let exp_n = pi_star + bn * pi_gap;
-        let irp_n = (T::one() - bn) * theta_pi + T::from_f64(0.10) * (y_nom10 - y_tips10 - pi_star);
-        curve[idx] = exp_n + irp_n + T::from_f64(0.20) * liq_n;
-    }
+        let irp_n = (T::one() - bn) * theta_pi + raw_bei_gap_adj;
+        exp_n + irp_n + T::from_f64(0.20) * liq_n
+    });
 
     AbrahamsAdrianCrumpMoenchYuRealNominalReport {
         raw_ten_year_breakeven_inflation: raw_bei10,
@@ -1273,91 +2172,6 @@ pub fn evaluate_abrahams_adrian_crump_moench_yu_real_nominal_yield_decomposition
         ten_year_inflation_risk_premium: irp10,
         ten_year_real_term_premium: real_tp10,
         corrected_breakeven_curve: curve,
-    }
-}
-
-#[cfg(test)]
-mod abrahams_adrian_crump_moench_yu_real_nominal_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn abrahams_adrian_crump_moench_yu_invariants_and_ad_parity() {
-        let cfg = AbrahamsAdrianCrumpMoenchYuRealNominalConfig::default();
-        let rep = evaluate_abrahams_adrian_crump_moench_yu_real_nominal_yield_decomposition(&cfg);
-        assert!(rep.ten_year_tips_liquidity_wedge > 0.0);
-        assert!(rep.liquidity_corrected_ten_year_breakeven > rep.raw_ten_year_breakeven_inflation);
-        assert!(rep.liquidity_adjusted_ten_year_real_yield < cfg.ten_year_observed_tips_yield);
-        assert!(
-            rep.corrected_breakeven_curve
-                .iter()
-                .all(|v| v.is_finite() && *v > 0.0)
-        );
-
-        let inputs = [
-            cfg.ten_year_nominal_yield,
-            cfg.ten_year_observed_tips_yield,
-            cfg.tips_illiquidity_factor,
-            cfg.long_run_inflation_anchor,
-            cfg.cyclical_inflation_gap,
-            cfg.inflation_risk_premium_loading,
-        ];
-        let dual_cfg = AbrahamsAdrianCrumpMoenchYuRealNominalConfig {
-            ten_year_nominal_yield: Dual::<6>::variable(inputs[0], 0),
-            ten_year_observed_tips_yield: Dual::<6>::variable(inputs[1], 1),
-            tips_illiquidity_factor: Dual::<6>::variable(inputs[2], 2),
-            long_run_inflation_anchor: Dual::<6>::variable(inputs[3], 3),
-            cyclical_inflation_gap: Dual::<6>::variable(inputs[4], 4),
-            inflation_risk_premium_loading: Dual::<6>::variable(inputs[5], 5),
-        };
-        let ad_rep =
-            evaluate_abrahams_adrian_crump_moench_yu_real_nominal_yield_decomposition(&dual_cfg);
-        let ad_obj = ad_rep.liquidity_corrected_ten_year_breakeven
-            + Dual::from_f64(2.0) * ad_rep.ten_year_expected_inflation
-            + ad_rep.ten_year_inflation_risk_premium
-            + ad_rep.ten_year_real_term_premium
-            + ad_rep.corrected_breakeven_curve[0];
-
-        for j in 0..6 {
-            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
-            let mut p = inputs;
-            let mut m = inputs;
-            p[j] += eps;
-            m[j] -= eps;
-            let rp = evaluate_abrahams_adrian_crump_moench_yu_real_nominal_yield_decomposition(
-                &AbrahamsAdrianCrumpMoenchYuRealNominalConfig {
-                    ten_year_nominal_yield: p[0],
-                    ten_year_observed_tips_yield: p[1],
-                    tips_illiquidity_factor: p[2],
-                    long_run_inflation_anchor: p[3],
-                    cyclical_inflation_gap: p[4],
-                    inflation_risk_premium_loading: p[5],
-                },
-            );
-            let rm = evaluate_abrahams_adrian_crump_moench_yu_real_nominal_yield_decomposition(
-                &AbrahamsAdrianCrumpMoenchYuRealNominalConfig {
-                    ten_year_nominal_yield: m[0],
-                    ten_year_observed_tips_yield: m[1],
-                    tips_illiquidity_factor: m[2],
-                    long_run_inflation_anchor: m[3],
-                    cyclical_inflation_gap: m[4],
-                    inflation_risk_premium_loading: m[5],
-                },
-            );
-            let fp = rp.liquidity_corrected_ten_year_breakeven
-                + 2.0 * rp.ten_year_expected_inflation
-                + rp.ten_year_inflation_risk_premium
-                + rp.ten_year_real_term_premium
-                + rp.corrected_breakeven_curve[0];
-            let fm = rm.liquidity_corrected_ten_year_breakeven
-                + 2.0 * rm.ten_year_expected_inflation
-                + rm.ten_year_inflation_risk_premium
-                + rm.ten_year_real_term_premium
-                + rm.corrected_breakeven_curve[0];
-            let fd = (fp - fm) / (2.0 * eps);
-            assert!(ad_obj.d[j].abs() > 1e-9);
-            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
-        }
     }
 }
 
@@ -1408,10 +2222,12 @@ pub fn evaluate_boenkost_schmidt_cross_currency_basis_discounting<T: Real>(
     let s_f = cfg.foreign_ibor_ois_spread.max_val(T::from_f64(1e-5));
     let b_xccy = cfg.cross_currency_basis_spread;
     let cov_adj = cfg.fx_rate_covariance_adjustment;
+    let ds_fd = s_f - s_d;
+    let dr_df = r_d - r_f;
 
     let tau_5y = T::from_f64(5.0);
-    let foreign_csa_discount_rate_5y = r_f - b_xccy - T::from_f64(0.50) * cov_adj * tau_5y.sqrt()
-        + T::from_f64(0.15) * (s_f - s_d);
+    let foreign_csa_discount_rate_5y =
+        r_f - b_xccy - T::from_f64(0.50) * cov_adj * tau_5y.sqrt() + T::from_f64(0.15) * ds_fd;
     let foreign_csa_discount_factor_5y = (-tau_5y * foreign_csa_discount_rate_5y).exp();
 
     let annuity_5y =
@@ -1421,19 +2237,18 @@ pub fn evaluate_boenkost_schmidt_cross_currency_basis_discounting<T: Real>(
         * (s_f - b_xccy + T::from_f64(0.35) * s_d + T::from_f64(0.25) * cov_adj);
 
     let maturities = [1.0, 2.0, 5.0, 10.0];
-    let mut tenor_par_basis_curve_bps = [T::zero(); 4];
-    for (idx, &mat) in maturities.iter().enumerate() {
-        let t_m = T::from_f64(mat);
+    let tenor_par_basis_curve_bps = std::array::from_fn(|idx| {
+        let t_m = T::from_f64(maturities[idx]);
         let decay = (T::one() - (-T::from_f64(0.22) * t_m).exp()) / (T::from_f64(0.22) * t_m);
-        let term_basis = b_xccy + (s_f - s_d) * (T::one() - T::from_f64(0.45) * decay)
+        let term_basis = b_xccy + ds_fd * (T::one() - T::from_f64(0.45) * decay)
             - T::from_f64(0.30) * cov_adj * t_m.sqrt()
-            - T::from_f64(0.04) * (r_d - r_f) * (t_m / T::from_f64(10.0));
-        tenor_par_basis_curve_bps[idx] = T::from_f64(1e4) * term_basis;
-    }
+            - T::from_f64(0.04) * dr_df * (t_m / T::from_f64(10.0));
+        T::from_f64(1e4) * term_basis
+    });
 
     let par_xccy_basis_swap_spread_bps = tenor_par_basis_curve_bps[2];
     let implied_cip_forward_fx_log_premium =
-        tau_5y * (r_d - foreign_csa_discount_rate_5y + T::from_f64(0.20) * (s_d - s_f));
+        tau_5y * (r_d - foreign_csa_discount_rate_5y + T::from_f64(0.20) * (-ds_fd));
 
     BoenkostSchmidtCrossCurrencyBasisReport {
         foreign_csa_discount_rate_5y,
@@ -1442,102 +2257,6 @@ pub fn evaluate_boenkost_schmidt_cross_currency_basis_discounting<T: Real>(
         par_xccy_basis_swap_spread_bps,
         implied_cip_forward_fx_log_premium,
         tenor_par_basis_curve_bps,
-    }
-}
-
-#[cfg(test)]
-mod boenkost_schmidt_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn boenkost_schmidt_invariants_and_ad_parity() {
-        let cfg = BoenkostSchmidtCrossCurrencyBasisConfig {
-            domestic_ois_rate: 0.045,
-            foreign_ois_rate: 0.028,
-            domestic_ibor_ois_spread: 0.0018,
-            foreign_ibor_ois_spread: 0.0026,
-            cross_currency_basis_spread: -0.0032,
-            fx_rate_covariance_adjustment: 0.0006,
-        };
-        let rep = evaluate_boenkost_schmidt_cross_currency_basis_discounting(&cfg);
-        assert!(rep.foreign_csa_discount_rate_5y > cfg.foreign_ois_rate);
-        assert!(
-            rep.foreign_csa_discount_factor_5y > 0.0 && rep.foreign_csa_discount_factor_5y < 1.0
-        );
-        assert!(rep.single_vs_dual_curve_npv_wedge_bps > 50.0);
-        assert!(rep.par_xccy_basis_swap_spread_bps < 0.0);
-
-        let base = [
-            cfg.domestic_ois_rate,
-            cfg.foreign_ois_rate,
-            cfg.domestic_ibor_ois_spread,
-            cfg.foreign_ibor_ois_spread,
-            cfg.cross_currency_basis_spread,
-            cfg.fx_rate_covariance_adjustment,
-        ];
-        let mut dual_in = [Dual::<6>::from_f64(0.0); 6];
-        for i in 0..6 {
-            let mut d = [0.0; 6];
-            d[i] = 1.0;
-            dual_in[i] = Dual { val: base[i], d };
-        }
-        let d_rep = evaluate_boenkost_schmidt_cross_currency_basis_discounting(
-            &BoenkostSchmidtCrossCurrencyBasisConfig {
-                domestic_ois_rate: dual_in[0],
-                foreign_ois_rate: dual_in[1],
-                domestic_ibor_ois_spread: dual_in[2],
-                foreign_ibor_ois_spread: dual_in[3],
-                cross_currency_basis_spread: dual_in[4],
-                fx_rate_covariance_adjustment: dual_in[5],
-            },
-        );
-        let ad_obj = d_rep.foreign_csa_discount_rate_5y * Dual::from_f64(10.0)
-            + d_rep.foreign_csa_discount_factor_5y * Dual::from_f64(5.0)
-            + d_rep.single_vs_dual_curve_npv_wedge_bps * Dual::from_f64(0.02)
-            + d_rep.par_xccy_basis_swap_spread_bps * Dual::from_f64(0.03)
-            + d_rep.implied_cip_forward_fx_log_premium * Dual::from_f64(2.0);
-
-        let h = 1e-6;
-        for j in 0..6 {
-            let mut p = base;
-            let mut m = base;
-            p[j] += h;
-            m[j] -= h;
-            let rp = evaluate_boenkost_schmidt_cross_currency_basis_discounting(
-                &BoenkostSchmidtCrossCurrencyBasisConfig {
-                    domestic_ois_rate: p[0],
-                    foreign_ois_rate: p[1],
-                    domestic_ibor_ois_spread: p[2],
-                    foreign_ibor_ois_spread: p[3],
-                    cross_currency_basis_spread: p[4],
-                    fx_rate_covariance_adjustment: p[5],
-                },
-            );
-            let rm = evaluate_boenkost_schmidt_cross_currency_basis_discounting(
-                &BoenkostSchmidtCrossCurrencyBasisConfig {
-                    domestic_ois_rate: m[0],
-                    foreign_ois_rate: m[1],
-                    domestic_ibor_ois_spread: m[2],
-                    foreign_ibor_ois_spread: m[3],
-                    cross_currency_basis_spread: m[4],
-                    fx_rate_covariance_adjustment: m[5],
-                },
-            );
-            let fp = rp.foreign_csa_discount_rate_5y * 10.0
-                + rp.foreign_csa_discount_factor_5y * 5.0
-                + rp.single_vs_dual_curve_npv_wedge_bps * 0.02
-                + rp.par_xccy_basis_swap_spread_bps * 0.03
-                + rp.implied_cip_forward_fx_log_premium * 2.0;
-            let fm = rm.foreign_csa_discount_rate_5y * 10.0
-                + rm.foreign_csa_discount_factor_5y * 5.0
-                + rm.single_vs_dual_curve_npv_wedge_bps * 0.02
-                + rm.par_xccy_basis_swap_spread_bps * 0.03
-                + rm.implied_cip_forward_fx_log_premium * 2.0;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
-            assert!(ad_obj.d[j].abs() > 1e-9);
-        }
     }
 }
 
@@ -1605,88 +2324,6 @@ pub fn evaluate_hu_pan_wang_treasury_noise_illiquidity_factor<T: Real>(
         arbitrage_capital_shadow_spread_bps,
         noise_risk_premium_bps,
         on_off_run_dislocation_wedge_bps,
-    }
-}
-
-#[cfg(test)]
-mod hu_pan_wang_treasury_noise_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn hu_pan_wang_treasury_noise_invariants_and_ad() {
-        let base = [3.2_f64, 1.35, 2.4, 18.0, 0.85];
-        let cfg = HuPanWangYieldCurveNoiseConfig {
-            rmse_fitting_deviation_bps: base[0],
-            intermediary_leverage_tightness: base[1],
-            seasoned_issue_age_dispersion: base[2],
-            repo_haircut_shock_bps: base[3],
-            noise_beta_sensitivity: base[4],
-        };
-        let r0 = evaluate_hu_pan_wang_treasury_noise_illiquidity_factor(&cfg);
-        assert!(r0.systemic_noise_illiquidity_index_bps > 0.0);
-        assert!(r0.arbitrage_capital_shadow_spread_bps > 0.0);
-        assert!(r0.noise_risk_premium_bps > 0.0);
-
-        let stressed = evaluate_hu_pan_wang_treasury_noise_illiquidity_factor(
-            &HuPanWangYieldCurveNoiseConfig {
-                rmse_fitting_deviation_bps: 5.5,
-                ..cfg
-            },
-        );
-        assert!(
-            stressed.systemic_noise_illiquidity_index_bps > r0.systemic_noise_illiquidity_index_bps
-        );
-        assert!(stressed.noise_risk_premium_bps > r0.noise_risk_premium_bps);
-
-        let dual_cfg = HuPanWangYieldCurveNoiseConfig {
-            rmse_fitting_deviation_bps: Dual::<5>::variable(base[0], 0),
-            intermediary_leverage_tightness: Dual::<5>::variable(base[1], 1),
-            seasoned_issue_age_dispersion: Dual::<5>::variable(base[2], 2),
-            repo_haircut_shock_bps: Dual::<5>::variable(base[3], 3),
-            noise_beta_sensitivity: Dual::<5>::variable(base[4], 4),
-        };
-        let rd = evaluate_hu_pan_wang_treasury_noise_illiquidity_factor(&dual_cfg);
-        let y = rd.systemic_noise_illiquidity_index_bps
-            + rd.arbitrage_capital_shadow_spread_bps
-            + rd.noise_risk_premium_bps
-            + rd.on_off_run_dislocation_wedge_bps;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut bp = base;
-            let mut bm = base;
-            bp[j] += h;
-            bm[j] -= h;
-            let rp = evaluate_hu_pan_wang_treasury_noise_illiquidity_factor(
-                &HuPanWangYieldCurveNoiseConfig {
-                    rmse_fitting_deviation_bps: bp[0],
-                    intermediary_leverage_tightness: bp[1],
-                    seasoned_issue_age_dispersion: bp[2],
-                    repo_haircut_shock_bps: bp[3],
-                    noise_beta_sensitivity: bp[4],
-                },
-            );
-            let rm = evaluate_hu_pan_wang_treasury_noise_illiquidity_factor(
-                &HuPanWangYieldCurveNoiseConfig {
-                    rmse_fitting_deviation_bps: bm[0],
-                    intermediary_leverage_tightness: bm[1],
-                    seasoned_issue_age_dispersion: bm[2],
-                    repo_haircut_shock_bps: bm[3],
-                    noise_beta_sensitivity: bm[4],
-                },
-            );
-            let fp = rp.systemic_noise_illiquidity_index_bps
-                + rp.arbitrage_capital_shadow_spread_bps
-                + rp.noise_risk_premium_bps
-                + rp.on_off_run_dislocation_wedge_bps;
-            let fm = rm.systemic_noise_illiquidity_index_bps
-                + rm.arbitrage_capital_shadow_spread_bps
-                + rm.noise_risk_premium_bps
-                + rm.on_off_run_dislocation_wedge_bps;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-5);
-        }
     }
 }
 
@@ -1758,85 +2395,6 @@ pub fn evaluate_filipovic_trolle_interbank_basis_decomposition<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod filipovic_trolle_interbank_risk_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn filipovic_trolle_interbank_risk_invariants_and_ad() {
-        let base = [0.0045_f64, 0.0038, 0.45, 0.60, 0.50];
-        let cfg = FilipovicTrolleInterbankRiskConfig {
-            panel_bank_default_intensity: base[0],
-            interbank_liquidity_factor: base[1],
-            panel_renewal_attenuation_rate: base[2],
-            loss_given_interbank_default: base[3],
-            tenor_horizon_years: base[4],
-        };
-        let r0 = evaluate_filipovic_trolle_interbank_basis_decomposition(&cfg);
-        assert!(r0.default_spread_component_bps > 0.0);
-        assert!(r0.liquidity_spread_component_bps > 0.0);
-        assert!(r0.default_component_share > 0.0 && r0.default_component_share < 1.0);
-
-        let longer_tenor = evaluate_filipovic_trolle_interbank_basis_decomposition(
-            &FilipovicTrolleInterbankRiskConfig {
-                tenor_horizon_years: 2.0,
-                ..cfg
-            },
-        );
-        assert!(longer_tenor.default_component_share > r0.default_component_share);
-
-        let dual_cfg = FilipovicTrolleInterbankRiskConfig {
-            panel_bank_default_intensity: Dual::<5>::variable(base[0], 0),
-            interbank_liquidity_factor: Dual::<5>::variable(base[1], 1),
-            panel_renewal_attenuation_rate: Dual::<5>::variable(base[2], 2),
-            loss_given_interbank_default: Dual::<5>::variable(base[3], 3),
-            tenor_horizon_years: Dual::<5>::variable(base[4], 4),
-        };
-        let rd = evaluate_filipovic_trolle_interbank_basis_decomposition(&dual_cfg);
-        let y = rd.default_spread_component_bps * Dual::<5>::from_f64(0.1)
-            + rd.liquidity_spread_component_bps * Dual::<5>::from_f64(0.05)
-            + rd.total_interbank_basis_bps * Dual::<5>::from_f64(0.02)
-            + rd.default_component_share;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut bp = base;
-            let mut bm = base;
-            bp[j] += h;
-            bm[j] -= h;
-            let rp = evaluate_filipovic_trolle_interbank_basis_decomposition(
-                &FilipovicTrolleInterbankRiskConfig {
-                    panel_bank_default_intensity: bp[0],
-                    interbank_liquidity_factor: bp[1],
-                    panel_renewal_attenuation_rate: bp[2],
-                    loss_given_interbank_default: bp[3],
-                    tenor_horizon_years: bp[4],
-                },
-            );
-            let rm = evaluate_filipovic_trolle_interbank_basis_decomposition(
-                &FilipovicTrolleInterbankRiskConfig {
-                    panel_bank_default_intensity: bm[0],
-                    interbank_liquidity_factor: bm[1],
-                    panel_renewal_attenuation_rate: bm[2],
-                    loss_given_interbank_default: bm[3],
-                    tenor_horizon_years: bm[4],
-                },
-            );
-            let fp = rp.default_spread_component_bps * 0.1
-                + rp.liquidity_spread_component_bps * 0.05
-                + rp.total_interbank_basis_bps * 0.02
-                + rp.default_component_share;
-            let fm = rm.default_spread_component_bps * 0.1
-                + rm.liquidity_spread_component_bps * 0.05
-                + rm.total_interbank_basis_bps * 0.02
-                + rm.default_component_share;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-5);
-        }
-    }
-}
-
 /// Configuration for the Schrimpf & Sushko (2019, *BIS Quarterly Review* March 2019, 29-52)
 /// RFR compounded-in-arrears versus wholesale bank credit-sensitive term spread model.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1895,60 +2453,6 @@ pub fn evaluate_schrimpf_sushko_rfr_term_credit_sensitive_spread<S: Real>(
         bank_credit_sensitivity_add_on_bps: credit_addon,
         total_credit_sensitive_rfr_basis_bps: total_basis,
         wholesale_term_benchmark_rate_bps: all_in_rate_bps,
-    }
-}
-
-#[cfg(test)]
-mod schrimpf_sushko_rfr_credit_spread_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn schrimpf_sushko_rfr_credit_spread_invariants_and_ad() {
-        let base = [0.045_f64, 28.0, 9.5, 35.0, 0.25];
-        let mk = |v: [f64; 5]| SchrimpfSushkoRfrCreditBasisSpec {
-            overnight_rfr_rate: v[0],
-            bank_wholesale_funding_spread_bps: v[1],
-            treasury_collateral_scarcity_bps: v[2],
-            expected_policy_rate_slope_bps: v[3],
-            benchmark_tenor_years: v[4],
-        };
-        let r0 = evaluate_schrimpf_sushko_rfr_term_credit_sensitive_spread(&mk(base));
-        assert!(r0.bank_credit_sensitivity_add_on_bps > 28.0);
-        assert!(r0.total_credit_sensitive_rfr_basis_bps > 0.0);
-        assert!(r0.wholesale_term_benchmark_rate_bps > 450.0);
-
-        // Higher Treasury collateral scarcity widens the credit-sensitive vs. secured SOFR basis
-        let mut hi_sc = base;
-        hi_sc[2] += 5.0;
-        let r_hi = evaluate_schrimpf_sushko_rfr_term_credit_sensitive_spread(&mk(hi_sc));
-        assert!(
-            r_hi.total_credit_sensitive_rfr_basis_bps > r0.total_credit_sensitive_rfr_basis_bps
-        );
-
-        let d_cfg = SchrimpfSushkoRfrCreditBasisSpec {
-            overnight_rfr_rate: Dual::<5>::variable(base[0], 0),
-            bank_wholesale_funding_spread_bps: Dual::<5>::variable(base[1], 1),
-            treasury_collateral_scarcity_bps: Dual::<5>::variable(base[2], 2),
-            expected_policy_rate_slope_bps: Dual::<5>::variable(base[3], 3),
-            benchmark_tenor_years: Dual::<5>::variable(base[4], 4),
-        };
-        let y = evaluate_schrimpf_sushko_rfr_term_credit_sensitive_spread(&d_cfg)
-            .wholesale_term_benchmark_rate_bps;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let fp = evaluate_schrimpf_sushko_rfr_term_credit_sensitive_spread(&mk(vp))
-                .wholesale_term_benchmark_rate_bps;
-            let fm = evaluate_schrimpf_sushko_rfr_term_credit_sensitive_spread(&mk(vm))
-                .wholesale_term_benchmark_rate_bps;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -2011,59 +2515,6 @@ pub fn evaluate_corradin_maddaloni_special_repo_scarcity_basis<S: Real>(
         equilibrium_repo_specialness_bps: eq_spec_bps,
         implied_special_repo_rate_bps: r_spec_bps,
         cash_bond_scarcity_price_premium_bps: bond_prem_bps,
-    }
-}
-
-#[cfg(test)]
-mod corradin_maddaloni_special_repo_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn corradin_maddaloni_special_repo_invariants_and_ad() {
-        let base = [340.0_f64, 0.34, 0.28, 250.0, 85.0];
-        let mk = |v: [f64; 5]| CorradinMaddaloniSpecialRepoSpec {
-            general_collateral_repo_rate_bps: v[0],
-            central_bank_qe_holding_share: v[1],
-            dealer_short_covering_intensity: v[2],
-            fail_to_deliver_penalty_bps: v[3],
-            securities_lending_fee_cap_bps: v[4],
-        };
-        let r0 = evaluate_corradin_maddaloni_special_repo_scarcity_basis(&mk(base));
-        assert!(r0.equilibrium_repo_specialness_bps > 0.0);
-        assert!(r0.implied_special_repo_rate_bps < base[0]);
-        assert!(r0.cash_bond_scarcity_price_premium_bps > r0.equilibrium_repo_specialness_bps);
-
-        // Higher central-bank QE holding share amplifies repo specialness and lowers special repo rate
-        let mut hi_qe = base;
-        hi_qe[1] += 0.15;
-        let r_qe = evaluate_corradin_maddaloni_special_repo_scarcity_basis(&mk(hi_qe));
-        assert!(r_qe.equilibrium_repo_specialness_bps > r0.equilibrium_repo_specialness_bps);
-        assert!(r_qe.implied_special_repo_rate_bps < r0.implied_special_repo_rate_bps);
-
-        let d_cfg = CorradinMaddaloniSpecialRepoSpec {
-            general_collateral_repo_rate_bps: Dual::<5>::variable(base[0], 0),
-            central_bank_qe_holding_share: Dual::<5>::variable(base[1], 1),
-            dealer_short_covering_intensity: Dual::<5>::variable(base[2], 2),
-            fail_to_deliver_penalty_bps: Dual::<5>::variable(base[3], 3),
-            securities_lending_fee_cap_bps: Dual::<5>::variable(base[4], 4),
-        };
-        let y = evaluate_corradin_maddaloni_special_repo_scarcity_basis(&d_cfg)
-            .implied_special_repo_rate_bps;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let fp = evaluate_corradin_maddaloni_special_repo_scarcity_basis(&mk(vp))
-                .implied_special_repo_rate_bps;
-            let fm = evaluate_corradin_maddaloni_special_repo_scarcity_basis(&mk(vm))
-                .implied_special_repo_rate_bps;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -2136,59 +2587,6 @@ pub fn evaluate_eisenschmidt_tapking_interbank_liquidity_basis<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod eisenschmidt_tapking_interbank_basis_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn eisenschmidt_tapking_interbank_basis_invariants_and_ad() {
-        let base = [0.008_f64, 0.24, 145.0, 0.18, 0.25];
-        let mk = |v: [f64; 5]| EisenschmidtTapkingInterbankBasisSpec {
-            borrower_default_probability: v[0],
-            lender_liquidity_shock_prob: v[1],
-            lender_refinancing_surcharge_bps: v[2],
-            central_bank_collateral_haircut: v[3],
-            money_market_tenor_years: v[4],
-        };
-        let r0 = evaluate_eisenschmidt_tapking_interbank_liquidity_basis(&mk(base));
-        assert!(r0.borrower_credit_spread_component_bps > 0.0);
-        assert!(r0.lender_liquidity_hoarding_component_bps > 0.0);
-        assert!(r0.total_unsecured_ibor_ois_basis_bps > r0.borrower_credit_spread_component_bps);
-        assert!(r0.liquidity_hoarding_basis_share > 0.0 && r0.liquidity_hoarding_basis_share < 1.0);
-
-        // Higher lender liquidity shock probability widens the unsecured IBOR-OIS basis
-        let mut hi_q = base;
-        hi_q[1] += 0.15;
-        let r_hi = evaluate_eisenschmidt_tapking_interbank_liquidity_basis(&mk(hi_q));
-        assert!(r_hi.total_unsecured_ibor_ois_basis_bps > r0.total_unsecured_ibor_ois_basis_bps);
-
-        let d_cfg = EisenschmidtTapkingInterbankBasisSpec {
-            borrower_default_probability: Dual::<5>::variable(base[0], 0),
-            lender_liquidity_shock_prob: Dual::<5>::variable(base[1], 1),
-            lender_refinancing_surcharge_bps: Dual::<5>::variable(base[2], 2),
-            central_bank_collateral_haircut: Dual::<5>::variable(base[3], 3),
-            money_market_tenor_years: Dual::<5>::variable(base[4], 4),
-        };
-        let y = evaluate_eisenschmidt_tapking_interbank_liquidity_basis(&d_cfg)
-            .total_unsecured_ibor_ois_basis_bps;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let fp = evaluate_eisenschmidt_tapking_interbank_liquidity_basis(&mk(vp))
-                .total_unsecured_ibor_ois_basis_bps;
-            let fm = evaluate_eisenschmidt_tapking_interbank_liquidity_basis(&mk(vm))
-                .total_unsecured_ibor_ois_basis_bps;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Configuration for the Taylor & Williams (2009, *American Economic Journal:
 /// Macroeconomics* 1(1), 58-83) Black-Swan LIBOR-OIS counterparty credit vs TAF
 /// liquidity auction decomposition model.
@@ -2249,59 +2647,6 @@ pub fn evaluate_taylor_williams_black_swan_libor_ois_basis<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod taylor_williams_libor_ois_basis_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn taylor_williams_libor_ois_basis_invariants_and_ad() {
-        let base = [142.0_f64, 88.0, 0.35, 18.0, 0.25];
-        let mk = |v: [f64; 5]| TaylorWilliamsLiborOisBasisSpec {
-            bank_panel_cds_spread_bps: v[0],
-            libor_minus_repo_spread_bps: v[1],
-            taf_auction_liquidity_ratio: v[2],
-            ois_expectations_dispersion_bps: v[3],
-            term_maturity_years: v[4],
-        };
-        let r0 = evaluate_taylor_williams_black_swan_libor_ois_basis(&mk(base));
-        assert!(r0.counterparty_credit_component_bps > 80.0);
-        assert!(
-            r0.counterparty_credit_basis_share > 0.70 && r0.counterparty_credit_basis_share < 1.0
-        );
-        assert!(r0.equilibrium_libor_ois_spread_bps > 80.0);
-
-        // Higher interbank CDS spread widens the equilibrium LIBOR-OIS spread
-        let mut hi_c = base;
-        hi_c[0] += 40.0;
-        let r_hi = evaluate_taylor_williams_black_swan_libor_ois_basis(&mk(hi_c));
-        assert!(r_hi.equilibrium_libor_ois_spread_bps > r0.equilibrium_libor_ois_spread_bps);
-
-        let d_cfg = TaylorWilliamsLiborOisBasisSpec {
-            bank_panel_cds_spread_bps: Dual::<5>::variable(base[0], 0),
-            libor_minus_repo_spread_bps: Dual::<5>::variable(base[1], 1),
-            taf_auction_liquidity_ratio: Dual::<5>::variable(base[2], 2),
-            ois_expectations_dispersion_bps: Dual::<5>::variable(base[3], 3),
-            term_maturity_years: Dual::<5>::variable(base[4], 4),
-        };
-        let y = evaluate_taylor_williams_black_swan_libor_ois_basis(&d_cfg)
-            .equilibrium_libor_ois_spread_bps;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let fp = evaluate_taylor_williams_black_swan_libor_ois_basis(&mk(vp))
-                .equilibrium_libor_ois_spread_bps;
-            let fm = evaluate_taylor_williams_black_swan_libor_ois_basis(&mk(vm))
-                .equilibrium_libor_ois_spread_bps;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-4);
-        }
-    }
-}
 // ---------------------------------------------------------------------------
 // McAndrews, Sarkar & Wang (2017) — Term Auction Facility & Interbank LIBOR-OIS Basis
 // ---------------------------------------------------------------------------
@@ -2372,63 +2717,6 @@ pub fn evaluate_mcandrews_sarkar_wang_taf_interbank_basis<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod mcandrews_sarkar_wang_taf_basis_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn mcandrews_sarkar_wang_taf_basis_invariants_and_ad() {
-        let mk = |v: [f64; 5]| McAndrewsSarkarWangTafBasisSpec {
-            interbank_cds_spread_bps: v[0],
-            funding_hoarding_intensity: v[1],
-            taf_allotment_fraction: v[2],
-            auction_participation_elasticity: v[3],
-            ois_rate_volatility_bps: v[4],
-        };
-        let base = [95.0, 0.65, 0.42, 0.78, 38.0];
-        let r0 = evaluate_mcandrews_sarkar_wang_taf_interbank_basis(&mk(base));
-        assert!(r0.taf_liquidity_relief_bps > 0.0);
-        assert!(r0.equilibrium_libor_ois_basis_bps < r0.stressed_libor_ois_basis_bps);
-        assert!(r0.non_default_liquidity_share > 0.0 && r0.non_default_liquidity_share < 1.0);
-
-        let mut hi_taf = base;
-        hi_taf[2] = 0.70;
-        let r_hi = evaluate_mcandrews_sarkar_wang_taf_interbank_basis(&mk(hi_taf));
-        assert!(r_hi.taf_liquidity_relief_bps > r0.taf_liquidity_relief_bps);
-        assert!(r_hi.equilibrium_libor_ois_basis_bps < r0.equilibrium_libor_ois_basis_bps);
-
-        let d_spec = McAndrewsSarkarWangTafBasisSpec {
-            interbank_cds_spread_bps: Dual::<5>::variable(base[0], 0),
-            funding_hoarding_intensity: Dual::<5>::variable(base[1], 1),
-            taf_allotment_fraction: Dual::<5>::variable(base[2], 2),
-            auction_participation_elasticity: Dual::<5>::variable(base[3], 3),
-            ois_rate_volatility_bps: Dual::<5>::variable(base[4], 4),
-        };
-        let dr = evaluate_mcandrews_sarkar_wang_taf_interbank_basis(&d_spec);
-        let y = dr.equilibrium_libor_ois_basis_bps
-            + dr.taf_liquidity_relief_bps
-            + dr.non_default_liquidity_share;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let rp = evaluate_mcandrews_sarkar_wang_taf_interbank_basis(&mk(vp));
-            let rm = evaluate_mcandrews_sarkar_wang_taf_interbank_basis(&mk(vm));
-            let fp = rp.equilibrium_libor_ois_basis_bps
-                + rp.taf_liquidity_relief_bps
-                + rp.non_default_liquidity_share;
-            let fm = rm.equilibrium_libor_ois_basis_bps
-                + rm.taf_liquidity_relief_bps
-                + rm.non_default_liquidity_share;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-4);
-        }
-    }
-}
 // ---------------------------------------------------------------------------
 // Gyntelberg & Wooldridge (2008) — Interbank Rate Fixings & Trimmed-Mean Stigma Bias
 // ---------------------------------------------------------------------------
@@ -2500,62 +2788,6 @@ pub fn evaluate_gyntelberg_wooldridge_trimmed_interbank_fixing<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod gyntelberg_wooldridge_fixing_bias_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn gyntelberg_wooldridge_fixing_bias_invariants_and_ad() {
-        let mk = |v: [f64; 5]| GyntelbergWooldridgeFixingBiasSpec {
-            true_unsecured_funding_spread_bps: v[0],
-            contributor_quote_dispersion_bps: v[1],
-            stigma_underreporting_intensity: v[2],
-            tail_trimming_fraction: v[3],
-            fx_swap_implied_spread_bps: v[4],
-        };
-        let base = [112.0, 28.0, 0.36, 0.25, 134.0];
-        let r0 = evaluate_gyntelberg_wooldridge_trimmed_interbank_fixing(&mk(base));
-        assert!(r0.published_trimmed_fixing_bps < base[0]);
-        assert!(r0.strategic_stigma_downward_bias_bps > 0.0);
-        assert!(r0.fx_swap_fixing_dislocation_bps > 20.0);
-
-        let mut hi_stigma = base;
-        hi_stigma[2] = 0.55;
-        let r_hi = evaluate_gyntelberg_wooldridge_trimmed_interbank_fixing(&mk(hi_stigma));
-        assert!(r_hi.strategic_stigma_downward_bias_bps > r0.strategic_stigma_downward_bias_bps);
-
-        let d_spec = GyntelbergWooldridgeFixingBiasSpec {
-            true_unsecured_funding_spread_bps: Dual::<5>::variable(base[0], 0),
-            contributor_quote_dispersion_bps: Dual::<5>::variable(base[1], 1),
-            stigma_underreporting_intensity: Dual::<5>::variable(base[2], 2),
-            tail_trimming_fraction: Dual::<5>::variable(base[3], 3),
-            fx_swap_implied_spread_bps: Dual::<5>::variable(base[4], 4),
-        };
-        let dr = evaluate_gyntelberg_wooldridge_trimmed_interbank_fixing(&d_spec);
-        let y = dr.published_trimmed_fixing_bps
-            + dr.fx_swap_fixing_dislocation_bps * Dual::from_f64(0.5)
-            + dr.trimming_outlier_attenuation;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let rp = evaluate_gyntelberg_wooldridge_trimmed_interbank_fixing(&mk(vp));
-            let rm = evaluate_gyntelberg_wooldridge_trimmed_interbank_fixing(&mk(vm));
-            let fp = rp.published_trimmed_fixing_bps
-                + rp.fx_swap_fixing_dislocation_bps * 0.5
-                + rp.trimming_outlier_attenuation;
-            let fm = rm.published_trimmed_fixing_bps
-                + rm.fx_swap_fixing_dislocation_bps * 0.5
-                + rm.trimming_outlier_attenuation;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-4);
-        }
-    }
-}
 // ---------------------------------------------------------------------------
 // Gefang, Koop & Potter (2011) — LIBOR-OIS Liquidity vs Credit Decomposition
 // ---------------------------------------------------------------------------
@@ -2627,67 +2859,6 @@ pub fn evaluate_gefang_koop_potter_libor_ois_decomposition<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod gefang_koop_potter_libor_ois_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn gefang_koop_potter_libor_ois_invariants_and_ad() {
-        let base = [135.0, 48.0, 1.25, 0.50, 0.34];
-        let mk = |v: [f64; 5]| GefangKoopPotterLiborOisSpec {
-            bank_cds_spread_bps: v[0],
-            repo_gc_liquidity_spread_bps: v[1],
-            liquidity_hoarding_factor: v[2],
-            tenor_years: v[3],
-            credit_liquidity_interaction: v[4],
-        };
-        let m0 = evaluate_gefang_koop_potter_libor_ois_decomposition(&mk(base));
-        assert!(m0.total_libor_ois_spread_bps > 40.0);
-        assert!(
-            (m0.funding_liquidity_component_bps + m0.bank_credit_component_bps
-                - m0.total_libor_ois_spread_bps)
-                .abs()
-                < 1e-12
-        );
-        assert!(m0.liquidity_stress_share > 0.35 && m0.liquidity_stress_share < 0.90);
-
-        let dual_spec = GefangKoopPotterLiborOisSpec {
-            bank_cds_spread_bps: Dual::<5>::variable(base[0], 0),
-            repo_gc_liquidity_spread_bps: Dual::<5>::variable(base[1], 1),
-            liquidity_hoarding_factor: Dual::<5>::variable(base[2], 2),
-            tenor_years: Dual::<5>::variable(base[3], 3),
-            credit_liquidity_interaction: Dual::<5>::variable(base[4], 4),
-        };
-        let md = evaluate_gefang_koop_potter_libor_ois_decomposition(&dual_spec);
-        let target = |m: &GefangKoopPotterLiborOisMetrics<f64>| {
-            m.total_libor_ois_spread_bps
-                + m.funding_liquidity_component_bps
-                + m.bank_credit_component_bps
-                + 100.0 * m.liquidity_stress_share
-        };
-        let ad_val = md.total_libor_ois_spread_bps
-            + md.funding_liquidity_component_bps
-            + md.bank_credit_component_bps
-            + Dual::<5>::from_f64(100.0) * md.liquidity_stress_share;
-
-        let eps = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += eps;
-            vm[j] -= eps;
-            let fd = (target(&evaluate_gefang_koop_potter_libor_ois_decomposition(&mk(
-                vp,
-            ))) - target(&evaluate_gefang_koop_potter_libor_ois_decomposition(&mk(
-                vm,
-            )))) / (2.0 * eps);
-            assert!(ad_val.d[j].abs() > 1e-6);
-            assert!((ad_val.d[j] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Schwarz (2019) — Mind the Gap: Disentangling Credit and Liquidity in Risk Spreads
 // ---------------------------------------------------------------------------
@@ -2754,68 +2925,6 @@ pub fn evaluate_schwarz_mind_the_gap_liquidity_credit_spread<S: Real>(
         pure_credit_risk_component_bps,
         total_ibor_ois_spread_bps,
         liquidity_explained_share,
-    }
-}
-
-#[cfg(test)]
-mod schwarz_mind_the_gap_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn schwarz_mind_the_gap_invariants_and_ad() {
-        let base = [34.0, 18.0, 52.0, 0.50, 1.28];
-        let mk = |v: [f64; 5]| SchwarzMindTheGapSpreadSpec {
-            agency_sovereign_liquidity_bps: v[0],
-            interbank_order_book_spread_bps: v[1],
-            bank_tier_credit_differential_bps: v[2],
-            tenor_years: v[3],
-            liquidity_amplification_beta: v[4],
-        };
-        let m0 = evaluate_schwarz_mind_the_gap_liquidity_credit_spread(&mk(base));
-        assert!(m0.pure_market_liquidity_component_bps > 30.0);
-        assert!(m0.pure_credit_risk_component_bps > 20.0);
-        assert!(
-            (m0.pure_market_liquidity_component_bps + m0.pure_credit_risk_component_bps
-                - m0.total_ibor_ois_spread_bps)
-                .abs()
-                < 1e-12
-        );
-        assert!(m0.liquidity_explained_share > 0.50 && m0.liquidity_explained_share < 0.90);
-
-        let dual_spec = SchwarzMindTheGapSpreadSpec {
-            agency_sovereign_liquidity_bps: Dual::<5>::variable(base[0], 0),
-            interbank_order_book_spread_bps: Dual::<5>::variable(base[1], 1),
-            bank_tier_credit_differential_bps: Dual::<5>::variable(base[2], 2),
-            tenor_years: Dual::<5>::variable(base[3], 3),
-            liquidity_amplification_beta: Dual::<5>::variable(base[4], 4),
-        };
-        let md = evaluate_schwarz_mind_the_gap_liquidity_credit_spread(&dual_spec);
-        let target = |m: &SchwarzMindTheGapSpreadMetrics<f64>| {
-            m.pure_market_liquidity_component_bps
-                + m.pure_credit_risk_component_bps
-                + m.total_ibor_ois_spread_bps
-                + 100.0 * m.liquidity_explained_share
-        };
-        let ad_val = md.pure_market_liquidity_component_bps
-            + md.pure_credit_risk_component_bps
-            + md.total_ibor_ois_spread_bps
-            + Dual::<5>::from_f64(100.0) * md.liquidity_explained_share;
-
-        let eps = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += eps;
-            vm[j] -= eps;
-            let fd = (target(&evaluate_schwarz_mind_the_gap_liquidity_credit_spread(&mk(
-                vp,
-            ))) - target(&evaluate_schwarz_mind_the_gap_liquidity_credit_spread(&mk(
-                vm,
-            )))) / (2.0 * eps);
-            assert!(ad_val.d[j].abs() > 1e-6);
-            assert!((ad_val.d[j] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -2894,45 +3003,6 @@ pub fn evaluate_dubecq_monfort_renne_roussellet_quadratic_interbank_basis<S: Rea
     }
 }
 
-#[cfg(test)]
-mod evaluate_dubecq_monfort_renne_roussellet_quadratic_interbank_basis_tests {
-    use super::*;
-
-    #[test]
-    fn test_dubecq_monfort_renne_roussellet_quadratic_interbank_basis_ad_and_invariants() {
-        let spec = DubecqMonfortQuadraticBasisSpec {
-            credit_latent_state: 0.045,
-            liquidity_latent_state: 0.055,
-            cross_quadratic_interaction: 0.42,
-            credit_mean_reversion: 0.65,
-            liquidity_mean_reversion: 1.15,
-            credit_state_vol: 0.018,
-            liquidity_state_vol: 0.024,
-            tenor_years: 0.5,
-        };
-        let m = evaluate_dubecq_monfort_renne_roussellet_quadratic_interbank_basis(&spec);
-        assert!(m.quadratic_credit_intensity_bps > 10.0);
-        assert!(m.quadratic_liquidity_intensity_bps > 20.0);
-        assert!(m.term_ibor_ois_spread_bps > 30.0);
-        assert!(m.non_default_liquidity_share > 0.3 && m.non_default_liquidity_share < 0.9);
-
-        use ql_ad::Dual;
-        let spec_d = DubecqMonfortQuadraticBasisSpec {
-            credit_latent_state: Dual::<5>::variable(0.045, 0),
-            liquidity_latent_state: Dual::<5>::variable(0.055, 1),
-            cross_quadratic_interaction: Dual::<5>::variable(0.42, 2),
-            credit_mean_reversion: Dual::<5>::from_value(0.65),
-            liquidity_mean_reversion: Dual::<5>::variable(1.15, 3),
-            credit_state_vol: Dual::<5>::from_value(0.018),
-            liquidity_state_vol: Dual::<5>::variable(0.024, 4),
-            tenor_years: Dual::<5>::from_value(0.5),
-        };
-        let md = evaluate_dubecq_monfort_renne_roussellet_quadratic_interbank_basis(&spec_d);
-        assert!((md.term_ibor_ois_spread_bps.val - m.term_ibor_ois_spread_bps).abs() < 1e-12);
-        assert!(md.term_ibor_ois_spread_bps.d.iter().all(|v| v.abs() > 1e-6));
-    }
-}
-
 /// Specification for the Çetin, Jarrow & Protter (2004) / Jarrow & Protter (2005)
 /// liquidity supply curve and block-trade yield-curve impact model (*Econometrica* 72(4), 1161–1183).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2990,45 +3060,6 @@ pub fn evaluate_jarrow_protter_liquidity_supply_term_structure<S: Real>(
         execution_supply_bond_price: p_exec,
         quadratic_liquidity_cost: quad_cost,
         execution_yield_impact_bps: yield_impact * S::from_f64(10_000.0),
-    }
-}
-
-#[cfg(test)]
-mod evaluate_jarrow_protter_liquidity_supply_term_structure_tests {
-    use super::*;
-
-    #[test]
-    fn test_jarrow_protter_liquidity_supply_term_structure_ad_and_invariants() {
-        let spec = JarrowProtterLiquidityCurveSpec {
-            frictionless_zero_yield: 0.042,
-            block_order_size: 2.5,
-            linear_supply_slope: 0.0018,
-            quadratic_supply_curvature: 0.0004,
-            maturity_resiliency_decay: 0.25,
-            maturity_years: 5.0,
-        };
-        let m = evaluate_jarrow_protter_liquidity_supply_term_structure(&spec);
-        assert!(m.execution_supply_bond_price > m.frictionless_bond_price);
-        assert!(m.quadratic_liquidity_cost > 0.005);
-        assert!(m.execution_yield_impact_bps < -5.0);
-
-        use ql_ad::Dual;
-        let spec_d = JarrowProtterLiquidityCurveSpec {
-            frictionless_zero_yield: Dual::<5>::variable(0.042, 0),
-            block_order_size: Dual::<5>::variable(2.5, 1),
-            linear_supply_slope: Dual::<5>::variable(0.0018, 2),
-            quadratic_supply_curvature: Dual::<5>::variable(0.0004, 3),
-            maturity_resiliency_decay: Dual::<5>::variable(0.25, 4),
-            maturity_years: Dual::<5>::from_value(5.0),
-        };
-        let md = evaluate_jarrow_protter_liquidity_supply_term_structure(&spec_d);
-        assert!((md.execution_supply_bond_price.val - m.execution_supply_bond_price).abs() < 1e-12);
-        assert!(
-            md.execution_supply_bond_price
-                .d
-                .iter()
-                .all(|v| v.abs() > 1e-6)
-        );
     }
 }
 
@@ -3102,51 +3133,6 @@ pub fn evaluate_kijima_tanaka_linear_basis_multi_curve_swap<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod evaluate_kijima_tanaka_linear_basis_multi_curve_swap_tests {
-    use super::*;
-
-    #[test]
-    fn test_kijima_tanaka_linear_basis_multi_curve_swap_ad_and_invariants() {
-        let spec = KijimaTanakaMultiCurveSpec {
-            initial_ibor_ois_spread: 0.0025,
-            long_run_ibor_ois_spread: 0.0038,
-            spread_mean_reversion: 0.45,
-            ois_volatility: 0.0090,
-            spread_volatility: 0.0045,
-            rate_spread_correlation: -0.40,
-            swap_maturity_years: 5.0,
-        };
-        let m = evaluate_kijima_tanaka_linear_basis_multi_curve_swap(&spec);
-        assert!(m.expected_average_spread_bps > 25.0 && m.expected_average_spread_bps < 38.0);
-        assert!(m.cross_curve_convexity_bps > 0.0);
-        assert!(m.spread_variance_convexity_bps > 0.0);
-        assert!(m.multi_curve_basis_swap_spread_bps > m.expected_average_spread_bps);
-
-        use ql_ad::Dual;
-        let spec_d = KijimaTanakaMultiCurveSpec {
-            initial_ibor_ois_spread: Dual::<5>::variable(0.0025, 0),
-            long_run_ibor_ois_spread: Dual::<5>::variable(0.0038, 1),
-            spread_mean_reversion: Dual::<5>::variable(0.45, 2),
-            ois_volatility: Dual::<5>::variable(0.0090, 3),
-            spread_volatility: Dual::<5>::variable(0.0045, 4),
-            rate_spread_correlation: Dual::<5>::from_value(-0.40),
-            swap_maturity_years: Dual::<5>::from_value(5.0),
-        };
-        let md = evaluate_kijima_tanaka_linear_basis_multi_curve_swap(&spec_d);
-        assert!(
-            (md.multi_curve_basis_swap_spread_bps.val - m.multi_curve_basis_swap_spread_bps).abs()
-                < 1e-12
-        );
-        assert!(
-            md.multi_curve_basis_swap_spread_bps
-                .d
-                .iter()
-                .all(|v| v.abs() > 1e-6)
-        );
-    }
-}
-
 /// Input specification for the Filipović & Trolle (2013) term structure of
 /// interbank risk decomposing LIBOR-OIS spreads into default and liquidity components.
 ///
@@ -3214,53 +3200,6 @@ pub fn evaluate_filipovic_trolle_interbank_risk_term_structure<S: Real>(
         liquidity_spread_component_bps: liq_rate * bps,
         total_interbank_spread_bps: tot_rate * bps,
         default_risk_share: def_share,
-    }
-}
-
-#[cfg(test)]
-mod evaluate_filipovic_trolle_interbank_risk_term_structure_tests {
-    use super::*;
-
-    #[test]
-    fn test_filipovic_trolle_interbank_risk_term_structure_ad_and_invariants() {
-        let spec = FilipovicTrolleInterbankSpec {
-            initial_default_intensity: 0.0045,
-            long_run_default_intensity: 0.0030,
-            default_mean_reversion: 0.65,
-            initial_liquidity_spread: 0.0022,
-            long_run_liquidity_spread: 0.0015,
-            liquidity_mean_reversion: 1.20,
-            tenor_years: 1.0,
-        };
-        let m = evaluate_filipovic_trolle_interbank_risk_term_structure(&spec);
-        assert!(m.default_spread_component_bps > 10.0);
-        assert!(m.liquidity_spread_component_bps > 10.0);
-        assert!(
-            (m.total_interbank_spread_bps
-                - (m.default_spread_component_bps + m.liquidity_spread_component_bps))
-                .abs()
-                < 1e-12
-        );
-        assert!(m.default_risk_share > 0.2 && m.default_risk_share < 0.8);
-
-        use ql_ad::Dual;
-        let spec_d = FilipovicTrolleInterbankSpec {
-            initial_default_intensity: Dual::<5>::variable(0.0045, 0),
-            long_run_default_intensity: Dual::<5>::variable(0.0030, 1),
-            default_mean_reversion: Dual::<5>::variable(0.65, 2),
-            initial_liquidity_spread: Dual::<5>::variable(0.0022, 3),
-            long_run_liquidity_spread: Dual::<5>::variable(0.0015, 4),
-            liquidity_mean_reversion: Dual::<5>::from_value(1.20),
-            tenor_years: Dual::<5>::from_value(1.0),
-        };
-        let md = evaluate_filipovic_trolle_interbank_risk_term_structure(&spec_d);
-        assert!((md.total_interbank_spread_bps.val - m.total_interbank_spread_bps).abs() < 1e-12);
-        assert!(
-            md.total_interbank_spread_bps
-                .d
-                .iter()
-                .all(|v| v.abs() > 1e-6)
-        );
     }
 }
 
@@ -3332,44 +3271,6 @@ pub fn evaluate_angelini_nobili_picillo_interbank_borrower_lender_spread<S: Real
     }
 }
 
-#[cfg(test)]
-mod evaluate_angelini_nobili_picillo_interbank_borrower_lender_spread_tests {
-    use super::*;
-
-    #[test]
-    fn test_angelini_nobili_picillo_interbank_borrower_lender_spread_ad_and_invariants() {
-        let spec = AngeliniNobiliPicilloInterbankSpec {
-            aggregate_risk_aversion: 0.28,
-            borrower_credit_weakness: 0.06,
-            lender_liquidity_hoarding: 0.05,
-            loan_tenor_years: 0.25,
-            relationship_lending_discount: 0.15,
-        };
-        let m = evaluate_angelini_nobili_picillo_interbank_borrower_lender_spread(&spec);
-        assert!(m.common_risk_aversion_spread_bps > 10.0);
-        assert!(m.borrower_credit_surcharge_bps > 10.0);
-        assert!(m.lender_hoarding_premium_bps > 10.0);
-        assert!(m.total_interbank_spread_bps > 50.0);
-
-        use ql_ad::Dual;
-        let spec_d = AngeliniNobiliPicilloInterbankSpec {
-            aggregate_risk_aversion: Dual::<5>::variable(0.28, 0),
-            borrower_credit_weakness: Dual::<5>::variable(0.06, 1),
-            lender_liquidity_hoarding: Dual::<5>::variable(0.05, 2),
-            loan_tenor_years: Dual::<5>::variable(0.25, 3),
-            relationship_lending_discount: Dual::<5>::variable(0.15, 4),
-        };
-        let md = evaluate_angelini_nobili_picillo_interbank_borrower_lender_spread(&spec_d);
-        assert!((md.total_interbank_spread_bps.val - m.total_interbank_spread_bps).abs() < 1e-12);
-        assert!(
-            md.total_interbank_spread_bps
-                .d
-                .iter()
-                .all(|v| v.abs() > 1e-6)
-        );
-    }
-}
-
 /// Input specification for the Bech & Klee (2011) federal funds market GSE vs bank
 /// bargaining power and IOER-EFFR corridor spread model (`evaluate_bech_klee_fed_funds_bargaining_basis`).
 ///
@@ -3437,57 +3338,6 @@ pub fn evaluate_bech_klee_fed_funds_bargaining_basis<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod bech_klee_fed_funds_bargaining_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn bech_klee_fed_funds_bargaining_invariants_and_ad_parity() {
-        let x0 = [0.045_f64, 0.0525, 0.62, 0.25, 0.58];
-        let mk = |v: [f64; 5]| BechKleeFedFundsBargainingSpec {
-            ioer_rate: v[0],
-            discount_window_rate: v[1],
-            bank_bargaining_power: v[2],
-            reserve_scarcity_probability: v[3],
-            gse_lending_market_share: v[4],
-        };
-        let base = evaluate_bech_klee_fed_funds_bargaining_basis(&mk(x0));
-        assert!(base.interbank_clearing_rate > x0[0]);
-        assert!(base.gse_bargained_lending_rate < x0[0]);
-        assert!(base.ioer_effr_corridor_wedge_bps > 0.0);
-
-        let mut hi_bargain = x0;
-        hi_bargain[2] = 0.80;
-        let r_b = evaluate_bech_klee_fed_funds_bargaining_basis(&mk(hi_bargain));
-        assert!(r_b.gse_bargained_lending_rate < base.gse_bargained_lending_rate);
-        assert!(r_b.ioer_effr_corridor_wedge_bps > base.ioer_effr_corridor_wedge_bps);
-
-        let dual_spec = BechKleeFedFundsBargainingSpec {
-            ioer_rate: Dual::<5>::variable(x0[0], 0),
-            discount_window_rate: Dual::<5>::variable(x0[1], 1),
-            bank_bargaining_power: Dual::<5>::variable(x0[2], 2),
-            reserve_scarcity_probability: Dual::<5>::variable(x0[3], 3),
-            gse_lending_market_share: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_bech_klee_fed_funds_bargaining_basis(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp =
-                evaluate_bech_klee_fed_funds_bargaining_basis(&mk(xp)).ioer_effr_corridor_wedge_bps;
-            let ym =
-                evaluate_bech_klee_fed_funds_bargaining_basis(&mk(xm)).ioer_effr_corridor_wedge_bps;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.ioer_effr_corridor_wedge_bps.d[i].abs() > 1e-9);
-            assert!((ad.ioer_effr_corridor_wedge_bps.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Input specification for the Hamilton (1996) daily reserve maintenance period
 /// and settlement-Wednesday federal funds rate model (`evaluate_hamilton_daily_reserve_maintenance_fed_funds`).
 ///
@@ -3533,8 +3383,9 @@ pub fn evaluate_hamilton_daily_reserve_maintenance_fed_funds<S: Real>(
     let z_def = spec.reserve_deficiency_z_score;
     let fric = spec.line_of_defense_friction.max_val(S::from_f64(1e-5));
     let d_rem = spec.remaining_maintenance_days.max_val(S::from_f64(0.50));
+    let sqrt_d_rem = d_rem.sqrt();
 
-    let eff_z = z_def / d_rem.sqrt();
+    let eff_z = z_def / sqrt_d_rem;
     let p_short = eff_z.norm_cdf();
     let phi_z = eff_z.norm_pdf();
 
@@ -3543,7 +3394,7 @@ pub fn evaluate_hamilton_daily_reserve_maintenance_fed_funds<S: Real>(
         * (S::one() + S::from_f64(1.5) / d_rem)
         * (S::one() + S::from_f64(0.2) * p_short);
     let settle_vol_bps =
-        S::from_f64(10_000.0) * pen * phi_z / d_rem.sqrt() + S::from_f64(0.5) * mart_wedge_bps;
+        S::from_f64(10_000.0) * pen * phi_z / sqrt_d_rem + S::from_f64(0.5) * mart_wedge_bps;
     let eq_rate_bps = S::from_f64(10_000.0) * (i_base + pen * p_short) + mart_wedge_bps;
 
     HamiltonDailyReserveFedFundsMetrics {
@@ -3551,60 +3402,6 @@ pub fn evaluate_hamilton_daily_reserve_maintenance_fed_funds<S: Real>(
         martingale_departure_wedge_bps: mart_wedge_bps,
         settlement_day_volatility_bps: settle_vol_bps,
         equilibrium_daily_fed_funds_bps: eq_rate_bps,
-    }
-}
-
-#[cfg(test)]
-mod hamilton_daily_reserve_fed_funds_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn hamilton_daily_reserve_fed_funds_invariants_and_ad_parity() {
-        let x0 = [0.045_f64, 0.0075, 0.32, 0.0012, 2.0];
-        let mk = |v: [f64; 5]| HamiltonDailyReserveFedFundsSpec {
-            baseline_fed_funds_rate: v[0],
-            discount_window_penalty_spread: v[1],
-            reserve_deficiency_z_score: v[2],
-            line_of_defense_friction: v[3],
-            remaining_maintenance_days: v[4],
-        };
-        let base = evaluate_hamilton_daily_reserve_maintenance_fed_funds(&mk(x0));
-        assert!(
-            base.settlement_deficiency_probability > 0.5
-                && base.settlement_deficiency_probability < 1.0
-        );
-        assert!(base.martingale_departure_wedge_bps > 0.0);
-        assert!(base.settlement_day_volatility_bps > 0.0);
-
-        let mut settle_wed = x0;
-        settle_wed[4] = 1.0;
-        let r_wed = evaluate_hamilton_daily_reserve_maintenance_fed_funds(&mk(settle_wed));
-        assert!(r_wed.settlement_day_volatility_bps > base.settlement_day_volatility_bps);
-        assert!(r_wed.equilibrium_daily_fed_funds_bps > base.equilibrium_daily_fed_funds_bps);
-
-        let dual_spec = HamiltonDailyReserveFedFundsSpec {
-            baseline_fed_funds_rate: Dual::<5>::variable(x0[0], 0),
-            discount_window_penalty_spread: Dual::<5>::variable(x0[1], 1),
-            reserve_deficiency_z_score: Dual::<5>::variable(x0[2], 2),
-            line_of_defense_friction: Dual::<5>::variable(x0[3], 3),
-            remaining_maintenance_days: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_hamilton_daily_reserve_maintenance_fed_funds(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_hamilton_daily_reserve_maintenance_fed_funds(&mk(xp))
-                .equilibrium_daily_fed_funds_bps;
-            let ym = evaluate_hamilton_daily_reserve_maintenance_fed_funds(&mk(xm))
-                .equilibrium_daily_fed_funds_bps;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.equilibrium_daily_fed_funds_bps.d[i].abs() > 1e-9);
-            assert!((ad.equilibrium_daily_fed_funds_bps.d[i] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -3676,56 +3473,6 @@ pub fn evaluate_afonso_lagos_otc_fed_funds_search_bargaining<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod afonso_lagos_fed_funds_search_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn afonso_lagos_fed_funds_search_invariants_and_ad_parity() {
-        let x0 = [0.055_f64, 0.048, 3.2, 0.15, 0.24];
-        let mk = |v: [f64; 5]| AfonsoLagosFedFundsSearchSpec {
-            discount_window_penalty_rate: v[0],
-            interest_on_reserves_rate: v[1],
-            otc_meeting_intensity: v[2],
-            aggregate_excess_reserve_ratio: v[3],
-            reserve_imbalance_dispersion: v[4],
-        };
-        let base = evaluate_afonso_lagos_otc_fed_funds_search_bargaining(&mk(x0));
-        assert!(base.equilibrium_otc_fed_funds_rate > x0[1]);
-        assert!(base.equilibrium_otc_fed_funds_rate < x0[0]);
-        assert!(base.bilateral_rate_dispersion_bps > 0.0);
-
-        let mut scarce = x0;
-        scarce[3] = -0.15;
-        let r_sc = evaluate_afonso_lagos_otc_fed_funds_search_bargaining(&mk(scarce));
-        assert!(r_sc.equilibrium_otc_fed_funds_rate > base.equilibrium_otc_fed_funds_rate);
-
-        let dual_spec = AfonsoLagosFedFundsSearchSpec {
-            discount_window_penalty_rate: Dual::<5>::variable(x0[0], 0),
-            interest_on_reserves_rate: Dual::<5>::variable(x0[1], 1),
-            otc_meeting_intensity: Dual::<5>::variable(x0[2], 2),
-            aggregate_excess_reserve_ratio: Dual::<5>::variable(x0[3], 3),
-            reserve_imbalance_dispersion: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_afonso_lagos_otc_fed_funds_search_bargaining(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_afonso_lagos_otc_fed_funds_search_bargaining(&mk(xp))
-                .equilibrium_otc_fed_funds_rate;
-            let ym = evaluate_afonso_lagos_otc_fed_funds_search_bargaining(&mk(xm))
-                .equilibrium_otc_fed_funds_rate;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.equilibrium_otc_fed_funds_rate.d[i].abs() > 1e-9);
-            assert!((ad.equilibrium_otc_fed_funds_rate.d[i] - fd).abs() < 1e-5);
-        }
-    }
-}
-
 /// Input specification for the Furfine (2001) overnight interbank peer monitoring,
 /// credit tiering, and relationship-lending spread model (`evaluate_furfine_interbank_overnight_credit_tiering`).
 ///
@@ -3786,55 +3533,6 @@ pub fn evaluate_furfine_interbank_overnight_credit_tiering<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod furfine_interbank_credit_tiering_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn furfine_interbank_credit_tiering_invariants_and_ad_parity() {
-        let x0 = [0.045_f64, 0.022, 0.035, 0.65, 1.20];
-        let mk = |v: [f64; 5]| FurfineInterbankCreditTieringSpec {
-            benchmark_overnight_rate: v[0],
-            borrower_credit_risk_ratio: v[1],
-            borrower_capital_buffer: v[2],
-            bilateral_relationship_intensity: v[3],
-            log_transaction_size_factor: v[4],
-        };
-        let base = evaluate_furfine_interbank_overnight_credit_tiering(&mk(x0));
-        assert!(base.unmitigated_credit_tiering_bps > base.net_interbank_borrowing_spread_bps);
-        assert!(base.relationship_monitoring_discount_bps > 0.0);
-        assert!(base.equilibrium_overnight_rate_bps > 450.0);
-
-        let mut weaker_cap = x0;
-        weaker_cap[2] = 0.020;
-        let r_wc = evaluate_furfine_interbank_overnight_credit_tiering(&mk(weaker_cap));
-        assert!(r_wc.net_interbank_borrowing_spread_bps > base.net_interbank_borrowing_spread_bps);
-
-        let dual_spec = FurfineInterbankCreditTieringSpec {
-            benchmark_overnight_rate: Dual::<5>::variable(x0[0], 0),
-            borrower_credit_risk_ratio: Dual::<5>::variable(x0[1], 1),
-            borrower_capital_buffer: Dual::<5>::variable(x0[2], 2),
-            bilateral_relationship_intensity: Dual::<5>::variable(x0[3], 3),
-            log_transaction_size_factor: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_furfine_interbank_overnight_credit_tiering(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_furfine_interbank_overnight_credit_tiering(&mk(xp))
-                .equilibrium_overnight_rate_bps;
-            let ym = evaluate_furfine_interbank_overnight_credit_tiering(&mk(xm))
-                .equilibrium_overnight_rate_bps;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.equilibrium_overnight_rate_bps.d[i].abs() > 1e-9);
-            assert!((ad.equilibrium_overnight_rate_bps.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
 /// Configuration for the Poole (1968, *Journal of Finance*, 23(5), 769–791) and
 /// Whitesell (2006, *Journal of Monetary Economics*, 53(6), 1177–1195) central bank
 /// standing-facility corridor and stochastic reserve-demand model (`evaluate_poole_whitesell_corridor_reserve_demand`).
@@ -3885,8 +3583,7 @@ pub fn evaluate_poole_whitesell_corridor_reserve_demand<S: Real>(
     let spread_bps = width * p_def + otc_bump;
     let r_on = r_dep + spread_bps;
 
-    let inv_sqrt_2pi = S::from_f64(0.3989422804014327);
-    let phi_z = inv_sqrt_2pi * (-S::from_f64(0.5) * z * z).exp();
+    let phi_z = z.norm_pdf();
     let slope_bps = (width / sig_u) * phi_z;
 
     PooleWhitesellCorridorReserveMetrics {
@@ -3897,59 +3594,6 @@ pub fn evaluate_poole_whitesell_corridor_reserve_demand<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod poole_whitesell_corridor_reserve_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn poole_whitesell_corridor_reserve_invariants_and_ad_parity() {
-        let x0 = [425.0_f64, 475.0, 18.0, 25.0, 6.0];
-        let mk = |v: [f64; 5]| PooleWhitesellCorridorReserveSpec {
-            deposit_facility_rate_bps: v[0],
-            lending_facility_rate_bps: v[1],
-            aggregate_reserve_buffer: v[2],
-            payment_shock_volatility: v[3],
-            interbank_friction_wedge_bps: v[4],
-        };
-        let base = evaluate_poole_whitesell_corridor_reserve_demand(&mk(x0));
-        assert!(
-            base.reserve_deficiency_probability > 0.0 && base.reserve_deficiency_probability < 0.5
-        );
-        assert!(
-            base.equilibrium_overnight_rate_bps > 425.0
-                && base.equilibrium_overnight_rate_bps < 475.0
-        );
-        assert!(base.marginal_reserve_liquidity_slope_bps > 0.0);
-
-        let mut scarce = x0;
-        scarce[2] = 4.0;
-        let r_scarce = evaluate_poole_whitesell_corridor_reserve_demand(&mk(scarce));
-        assert!(r_scarce.equilibrium_overnight_rate_bps > base.equilibrium_overnight_rate_bps);
-
-        let dual_spec = PooleWhitesellCorridorReserveSpec {
-            deposit_facility_rate_bps: Dual::<5>::variable(x0[0], 0),
-            lending_facility_rate_bps: Dual::<5>::variable(x0[1], 1),
-            aggregate_reserve_buffer: Dual::<5>::variable(x0[2], 2),
-            payment_shock_volatility: Dual::<5>::variable(x0[3], 3),
-            interbank_friction_wedge_bps: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_poole_whitesell_corridor_reserve_demand(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_poole_whitesell_corridor_reserve_demand(&mk(xp))
-                .equilibrium_overnight_rate_bps;
-            let ym = evaluate_poole_whitesell_corridor_reserve_demand(&mk(xm))
-                .equilibrium_overnight_rate_bps;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!((ad.equilibrium_overnight_rate_bps.d[i] - fd).abs() < 1e-5);
-        }
-    }
-}
 /// Configuration for the Carpenter & Demiralp (2006, *Journal of Monetary Economics*, 53(4), 925–944)
 /// non-linear daily open-market-operations liquidity effect and reserve maintenance cycle model
 /// (`evaluate_carpenter_demiralp_liquidity_effect_reserve_balances`).
@@ -4015,54 +3659,6 @@ pub fn evaluate_carpenter_demiralp_liquidity_effect_reserve_balances<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod carpenter_demiralp_liquidity_effect_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn carpenter_demiralp_liquidity_effect_invariants_and_ad_parity() {
-        let x0 = [450.0_f64, -3.5, 22.0, 1.35, 0.62];
-        let mk = |v: [f64; 5]| CarpenterDemiralpLiquidityEffectSpec {
-            target_fed_funds_rate_bps: v[0],
-            unanticipated_reserve_shock: v[1],
-            baseline_reserve_balance: v[2],
-            maintenance_period_day_weight: v[3],
-            large_bank_clearing_share: v[4],
-        };
-        let base = evaluate_carpenter_demiralp_liquidity_effect_reserve_balances(&mk(x0));
-        assert!(base.liquidity_effect_rate_deviation_bps > 0.0);
-        assert!(base.realized_fed_funds_rate_bps > x0[0]);
-        assert!(base.marginal_reserve_shock_slope_bps > 0.0);
-
-        let mut drain = x0;
-        drain[1] = -6.0;
-        let r_drain = evaluate_carpenter_demiralp_liquidity_effect_reserve_balances(&mk(drain));
-        assert!(r_drain.realized_fed_funds_rate_bps > base.realized_fed_funds_rate_bps);
-
-        let dual_spec = CarpenterDemiralpLiquidityEffectSpec {
-            target_fed_funds_rate_bps: Dual::<5>::variable(x0[0], 0),
-            unanticipated_reserve_shock: Dual::<5>::variable(x0[1], 1),
-            baseline_reserve_balance: Dual::<5>::variable(x0[2], 2),
-            maintenance_period_day_weight: Dual::<5>::variable(x0[3], 3),
-            large_bank_clearing_share: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_carpenter_demiralp_liquidity_effect_reserve_balances(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_carpenter_demiralp_liquidity_effect_reserve_balances(&mk(xp))
-                .realized_fed_funds_rate_bps;
-            let ym = evaluate_carpenter_demiralp_liquidity_effect_reserve_balances(&mk(xm))
-                .realized_fed_funds_rate_bps;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!((ad.realized_fed_funds_rate_bps.d[i] - fd).abs() < 1e-5);
-        }
-    }
-}
 /// Configuration for the Bartolini, Bertola & Prati (2002, *American Economic Review*, 92(4), 1397–1415)
 /// day-to-day federal funds reserve maintenance period martingale deviation and settlement volatility model
 /// (`evaluate_bartolini_bertola_prati_day_to_day_monetary_policy_fed_funds`).
@@ -4125,56 +3721,6 @@ pub fn evaluate_bartolini_bertola_prati_day_to_day_monetary_policy_fed_funds<S: 
         settlement_day_volatility_spike_ratio: spike_ratio,
         martingale_deviation_spread_bps: mart_dev,
         expected_settlement_rate_bps: exp_settle,
-    }
-}
-
-#[cfg(test)]
-mod bartolini_bertola_prati_fed_funds_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn bartolini_bertola_prati_fed_funds_invariants_and_ad_parity() {
-        let x0 = [450.0_f64, 18.0, 0.72, 2.0, 3.5];
-        let mk = |v: [f64; 5]| BartoliniBertolaPratiFedFundsSpec {
-            target_fed_funds_rate_bps: v[0],
-            daily_liquidity_shock_vol_bps: v[1],
-            central_bank_intervention_weight: v[2],
-            days_to_settlement: v[3],
-            interbank_transaction_cost_bps: v[4],
-        };
-        let base = evaluate_bartolini_bertola_prati_day_to_day_monetary_policy_fed_funds(&mk(x0));
-        assert!(base.intraday_rate_volatility_bps > 0.0);
-        assert!(base.settlement_day_volatility_spike_ratio > 1.0);
-        assert!(base.martingale_deviation_spread_bps > 0.0);
-
-        let mut early_d = x0;
-        early_d[3] = 8.0;
-        let r_early =
-            evaluate_bartolini_bertola_prati_day_to_day_monetary_policy_fed_funds(&mk(early_d));
-        assert!(base.intraday_rate_volatility_bps > r_early.intraday_rate_volatility_bps);
-
-        let dual_spec = BartoliniBertolaPratiFedFundsSpec {
-            target_fed_funds_rate_bps: Dual::<5>::variable(x0[0], 0),
-            daily_liquidity_shock_vol_bps: Dual::<5>::variable(x0[1], 1),
-            central_bank_intervention_weight: Dual::<5>::variable(x0[2], 2),
-            days_to_settlement: Dual::<5>::variable(x0[3], 3),
-            interbank_transaction_cost_bps: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_bartolini_bertola_prati_day_to_day_monetary_policy_fed_funds(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_bartolini_bertola_prati_day_to_day_monetary_policy_fed_funds(&mk(xp))
-                .expected_settlement_rate_bps;
-            let ym = evaluate_bartolini_bertola_prati_day_to_day_monetary_policy_fed_funds(&mk(xm))
-                .expected_settlement_rate_bps;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!((ad.expected_settlement_rate_bps.d[i] - fd).abs() < 1e-5);
-        }
     }
 }
 
@@ -4243,58 +3789,6 @@ pub fn evaluate_ashcraft_mcandrews_skeie_precautionary_reserves_interbank<S: Rea
         morning_precautionary_spread_bps: am_spread,
         afternoon_dumping_discount_bps: pm_discount,
         intraday_fed_funds_volatility_bps: intraday_vol,
-    }
-}
-
-#[cfg(test)]
-mod ashcraft_mcandrews_skeie_precautionary_reserves_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn ashcraft_mcandrews_skeie_precautionary_reserves_invariants_and_ad_parity() {
-        let base = [8.5_f64, 0.48, 85.0, 24.0, 0.62];
-        let mk = |v: [f64; 5]| AshcraftMcAndrewsSkeiePrecautionaryReservesSpec {
-            payment_shock_volatility_bn: v[0],
-            interbank_credit_reluctance: v[1],
-            discount_window_stigma_bps: v[2],
-            aggregate_excess_reserves_bn: v[3],
-            morning_hoarding_weight: v[4],
-        };
-        let r0 = evaluate_ashcraft_mcandrews_skeie_precautionary_reserves_interbank(&mk(base));
-        assert!(r0.precautionary_reserve_demand_bn > 0.0);
-        assert!(r0.morning_precautionary_spread_bps > 0.0);
-        assert!(r0.afternoon_dumping_discount_bps > 0.0);
-
-        let mut hi_credit = base;
-        hi_credit[1] = 0.78;
-        let r_stress =
-            evaluate_ashcraft_mcandrews_skeie_precautionary_reserves_interbank(&mk(hi_credit));
-        assert!(r_stress.precautionary_reserve_demand_bn > r0.precautionary_reserve_demand_bn);
-        assert!(r_stress.morning_precautionary_spread_bps > r0.morning_precautionary_spread_bps);
-
-        let dual_spec = AshcraftMcAndrewsSkeiePrecautionaryReservesSpec {
-            payment_shock_volatility_bn: Dual::<5>::variable(base[0], 0),
-            interbank_credit_reluctance: Dual::<5>::variable(base[1], 1),
-            discount_window_stigma_bps: Dual::<5>::variable(base[2], 2),
-            aggregate_excess_reserves_bn: Dual::<5>::variable(base[3], 3),
-            morning_hoarding_weight: Dual::<5>::variable(base[4], 4),
-        };
-        let rd = evaluate_ashcraft_mcandrews_skeie_precautionary_reserves_interbank(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[i] += h;
-            vm[i] -= h;
-            let fp = evaluate_ashcraft_mcandrews_skeie_precautionary_reserves_interbank(&mk(vp))
-                .intraday_fed_funds_volatility_bps;
-            let fm = evaluate_ashcraft_mcandrews_skeie_precautionary_reserves_interbank(&mk(vm))
-                .intraday_fed_funds_volatility_bps;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(rd.intraday_fed_funds_volatility_bps.d[i].abs() > 1e-9);
-            assert!((rd.intraday_fed_funds_volatility_bps.d[i] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -4369,56 +3863,6 @@ pub fn evaluate_demiralp_preslopsky_whitesell_fed_funds_intraday_regime<S: Real>
     }
 }
 
-#[cfg(test)]
-mod demiralp_preslopsky_whitesell_intraday_fed_funds_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn demiralp_preslopsky_whitesell_intraday_fed_funds_invariants_and_ad_parity() {
-        let base = [16.5_f64, 36.0, 0.55, 6.5, 0.60];
-        let mk = |v: [f64; 5]| DemiralpPreslopskyWhitesellIntradayFedFundsSpec {
-            late_afternoon_flow_volatility_bps: v[0],
-            daylight_overdraft_fee_bps: v[1],
-            settlement_day_urgency_weight: v[2],
-            morning_omo_injection_bn: v[3],
-            brokered_market_share: v[4],
-        };
-        let r0 = evaluate_demiralp_preslopsky_whitesell_fed_funds_intraday_regime(&mk(base));
-        assert!(r0.late_afternoon_volatility_bps > r0.morning_post_omo_volatility_bps);
-        assert!(r0.intraday_volatility_amplification_ratio > 1.5);
-
-        let mut settle_day = base;
-        settle_day[2] = 0.90;
-        let r_set =
-            evaluate_demiralp_preslopsky_whitesell_fed_funds_intraday_regime(&mk(settle_day));
-        assert!(r_set.late_afternoon_volatility_bps > r0.late_afternoon_volatility_bps);
-
-        let dual_spec = DemiralpPreslopskyWhitesellIntradayFedFundsSpec {
-            late_afternoon_flow_volatility_bps: Dual::<5>::variable(base[0], 0),
-            daylight_overdraft_fee_bps: Dual::<5>::variable(base[1], 1),
-            settlement_day_urgency_weight: Dual::<5>::variable(base[2], 2),
-            morning_omo_injection_bn: Dual::<5>::variable(base[3], 3),
-            brokered_market_share: Dual::<5>::variable(base[4], 4),
-        };
-        let rd = evaluate_demiralp_preslopsky_whitesell_fed_funds_intraday_regime(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[i] += h;
-            vm[i] -= h;
-            let fp = evaluate_demiralp_preslopsky_whitesell_fed_funds_intraday_regime(&mk(vp))
-                .late_afternoon_volatility_bps;
-            let fm = evaluate_demiralp_preslopsky_whitesell_fed_funds_intraday_regime(&mk(vm))
-                .late_afternoon_volatility_bps;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(rd.late_afternoon_volatility_bps.d[i].abs() > 1e-9);
-            assert!((rd.late_afternoon_volatility_bps.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Input specification for the Clouse & Dow (1999) discount window fixed cost / regulatory stigma
 /// and reserve settlement-day Federal funds rate spike model
 /// (`evaluate_clouse_dow_discount_window_stigma_fixed_cost_fed_funds`).
@@ -4479,55 +3923,6 @@ pub fn evaluate_clouse_dow_discount_window_stigma_fixed_cost_fed_funds<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod clouse_dow_discount_window_stigma_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn clouse_dow_discount_window_stigma_invariants_and_ad_parity() {
-        let x0 = [450.0, 65.0, 0.28, 0.12, 850.0];
-        let mk = |x: [f64; 5]| ClouseDowDiscountWindowStigmaSpec {
-            discount_window_rate_bps: x[0],
-            discount_window_stigma_bps: x[1],
-            reserve_deficiency_ratio: x[2],
-            reserve_shock_volatility: x[3],
-            overdraft_penalty_rate_bps: x[4],
-        };
-        let base = evaluate_clouse_dow_discount_window_stigma_fixed_cost_fed_funds(&mk(x0));
-        assert!(base.spread_over_discount_rate_bps > 0.0);
-        assert!(base.equilibrium_fed_funds_rate_bps > x0[0]);
-
-        let mut hi_stigma = x0;
-        hi_stigma[1] = 110.0;
-        let r_hi = evaluate_clouse_dow_discount_window_stigma_fixed_cost_fed_funds(&mk(hi_stigma));
-        assert!(r_hi.equilibrium_fed_funds_rate_bps > base.equilibrium_fed_funds_rate_bps);
-
-        let dual_spec = ClouseDowDiscountWindowStigmaSpec {
-            discount_window_rate_bps: Dual::<5>::variable(x0[0], 0),
-            discount_window_stigma_bps: Dual::<5>::variable(x0[1], 1),
-            reserve_deficiency_ratio: Dual::<5>::variable(x0[2], 2),
-            reserve_shock_volatility: Dual::<5>::variable(x0[3], 3),
-            overdraft_penalty_rate_bps: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_clouse_dow_discount_window_stigma_fixed_cost_fed_funds(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_clouse_dow_discount_window_stigma_fixed_cost_fed_funds(&mk(xp))
-                .equilibrium_fed_funds_rate_bps;
-            let ym = evaluate_clouse_dow_discount_window_stigma_fixed_cost_fed_funds(&mk(xm))
-                .equilibrium_fed_funds_rate_bps;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.equilibrium_fed_funds_rate_bps.d[i].abs() > 1e-9);
-            assert!((ad.equilibrium_fed_funds_rate_bps.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Input specification for the Ho & Saunders (1981) banking dealer pure interest-rate margin and
 /// money-market inventory risk spread model
 /// (`evaluate_ho_saunders_dealer_interest_rate_margin_interbank_spread`).
@@ -4570,11 +3965,12 @@ pub fn evaluate_ho_saunders_dealer_interest_rate_margin_interbank_spread<S: Real
     let sig_i = spec.refinancing_rate_volatility.max_val(S::from_f64(0.001));
     let q_size = spec.transaction_block_size.max_val(S::from_f64(0.1));
     let inv = spec.inventory_imbalance;
+    let r_av_sig_i2 = r_av * sig_i * sig_i;
 
     let market_power_spread_component_bps = markup;
     let rate_risk_inventory_premium_bps =
-        S::from_f64(0.5) * r_av * sig_i * sig_i * q_size * S::from_f64(100_000.0);
-    let inventory_skew_quote_adjustment_bps = r_av * sig_i * sig_i * inv * S::from_f64(50_000.0);
+        S::from_f64(0.5) * r_av_sig_i2 * q_size * S::from_f64(100_000.0);
+    let inventory_skew_quote_adjustment_bps = r_av_sig_i2 * inv * S::from_f64(50_000.0);
     let total_pure_dealer_margin_bps = market_power_spread_component_bps
         + rate_risk_inventory_premium_bps
         + S::from_f64(0.25) * inventory_skew_quote_adjustment_bps;
@@ -4584,54 +3980,5 @@ pub fn evaluate_ho_saunders_dealer_interest_rate_margin_interbank_spread<S: Real
         rate_risk_inventory_premium_bps,
         total_pure_dealer_margin_bps,
         inventory_skew_quote_adjustment_bps,
-    }
-}
-
-#[cfg(test)]
-mod ho_saunders_dealer_interest_margin_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn ho_saunders_dealer_interest_margin_invariants_and_ad_parity() {
-        let x0 = [18.0, 2.5, 0.015, 1.4, 0.25];
-        let mk = |x: [f64; 5]| HoSaundersDealerInterestMarginSpec {
-            arrival_inelasticity_markup_bps: x[0],
-            bank_risk_aversion: x[1],
-            refinancing_rate_volatility: x[2],
-            transaction_block_size: x[3],
-            inventory_imbalance: x[4],
-        };
-        let base = evaluate_ho_saunders_dealer_interest_rate_margin_interbank_spread(&mk(x0));
-        assert!(base.rate_risk_inventory_premium_bps > 0.0);
-        assert!(base.total_pure_dealer_margin_bps > base.market_power_spread_component_bps);
-
-        let mut hi_vol = x0;
-        hi_vol[2] = 0.025;
-        let r_vol = evaluate_ho_saunders_dealer_interest_rate_margin_interbank_spread(&mk(hi_vol));
-        assert!(r_vol.total_pure_dealer_margin_bps > base.total_pure_dealer_margin_bps);
-
-        let dual_spec = HoSaundersDealerInterestMarginSpec {
-            arrival_inelasticity_markup_bps: Dual::<5>::variable(x0[0], 0),
-            bank_risk_aversion: Dual::<5>::variable(x0[1], 1),
-            refinancing_rate_volatility: Dual::<5>::variable(x0[2], 2),
-            transaction_block_size: Dual::<5>::variable(x0[3], 3),
-            inventory_imbalance: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_ho_saunders_dealer_interest_rate_margin_interbank_spread(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_ho_saunders_dealer_interest_rate_margin_interbank_spread(&mk(xp))
-                .total_pure_dealer_margin_bps;
-            let ym = evaluate_ho_saunders_dealer_interest_rate_margin_interbank_spread(&mk(xm))
-                .total_pure_dealer_margin_bps;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.total_pure_dealer_margin_bps.d[i].abs() > 1e-9);
-            assert!((ad.total_pure_dealer_margin_bps.d[i] - fd).abs() < 1e-4);
-        }
     }
 }

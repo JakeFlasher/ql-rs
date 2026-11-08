@@ -1,7 +1,7 @@
 use crate::ast::*;
 use ql_ad::Real;
 use thiserror::Error;
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub enum OpCode {
     BeginStep {
         step_idx: usize,
@@ -26,7 +26,7 @@ pub enum OpCode {
         discount_time: f64,
     },
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BytecodeProgram {
     pub ops: Vec<OpCode>,
     pub times: Vec<f64>,
@@ -41,7 +41,7 @@ pub enum ScriptError {
 }
 impl BytecodeProgram {
     pub fn compile(p: &ScriptedProduct) -> Self {
-        let mut ops = Vec::new();
+        let mut ops = Vec::with_capacity(p.event_steps.len().saturating_mul(4));
         for (i, e) in p.event_steps.iter().enumerate() {
             ops.push(OpCode::BeginStep { step_idx: i });
             for st in &e.statements {
@@ -79,6 +79,38 @@ impl BytecodeProgram {
     /// Typed service-facing variant of [`Self::validate`].
     pub fn validate_typed(&self) -> Result<(), ScriptError> {
         self.validate_string().map_err(ScriptError::InvalidProgram)
+    }
+
+    /// Fallible path evaluator for service boundaries.
+    ///
+    /// Validation is intentionally performed before entering the allocation-
+    /// free evaluator, so malformed externally assembled bytecode, short spot
+    /// paths, and undersized variable buffers become ordinary errors rather
+    /// than VM panics. Repeated inner-loop callers should validate once and use
+    /// [`Self::eval_path`] for the compatibility/performance path.
+    pub fn try_eval_path<T: Real>(
+        &self,
+        spots: &[T],
+        rate: T,
+        vars: &mut [T],
+        stack: &mut Vec<T>,
+    ) -> Result<T, String> {
+        self.validate_string()?;
+        if spots.len() < self.times.len() {
+            return Err(format!(
+                "path has {} points but program requires {}",
+                spots.len(),
+                self.times.len()
+            ));
+        }
+        if vars.len() < self.num_vars {
+            return Err(format!(
+                "variable buffer has {} slots but program requires {}",
+                vars.len(),
+                self.num_vars
+            ));
+        }
+        Ok(self.eval_path(spots, rate, vars, stack))
     }
 
     fn validate_string(&self) -> Result<(), String> {
@@ -198,12 +230,23 @@ impl BytecodeProgram {
         vars: &mut [T],
         stack: &mut Vec<T>,
     ) -> T {
+        self.eval_path_with_discounts(spots, rate, vars, stack, &[])
+    }
+
+    fn eval_path_with_discounts<T: Real>(
+        &self,
+        spots: &[T],
+        rate: T,
+        vars: &mut [T],
+        stack: &mut Vec<T>,
+        discounts: &[T],
+    ) -> T {
         vars.fill(T::zero());
         stack.clear();
         let mut pv = T::zero();
         let mut alive = T::one();
         let mut cur = T::zero();
-        for op in &self.ops {
+        for (pc, op) in self.ops.iter().enumerate() {
             match *op {
                 OpCode::BeginStep { step_idx } => {
                     cur = *spots
@@ -227,7 +270,11 @@ impl BytecodeProgram {
                 }
                 OpCode::Pay { discount_time } => {
                     let a = stack.pop().expect("invalid bytecode stack");
-                    pv += alive * a * (-rate * T::from_f64(discount_time)).exp();
+                    let df = discounts
+                        .get(pc)
+                        .copied()
+                        .unwrap_or_else(|| (-rate * T::from_f64(discount_time)).exp());
+                    pv += alive * a * df;
                 }
                 OpCode::Autocall {
                     barrier,
@@ -237,7 +284,11 @@ impl BytecodeProgram {
                     let red = stack.pop().expect("invalid bytecode stack");
                     let x = stack.pop().expect("invalid bytecode stack");
                     let w = x.smooth_heaviside(T::from_f64(barrier), half_width);
-                    pv += alive * w * red * (-rate * T::from_f64(discount_time)).exp();
+                    let df = discounts
+                        .get(pc)
+                        .copied()
+                        .unwrap_or_else(|| (-rate * T::from_f64(discount_time)).exp());
+                    pv += alive * w * red * df;
                     alive *= T::one() - w;
                 }
             }
@@ -328,7 +379,7 @@ fn compile_stmt(s: &Stmt, o: &mut Vec<OpCode>) {
         }
     }
 }
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ScriptMcEngine {
     pub n_paths: usize,
     pub seed: u64,
@@ -342,31 +393,50 @@ impl ScriptMcEngine {
         let mut stack = Vec::with_capacity(16);
         let mut pos = vec![T::zero(); p.times.len()];
         let mut neg = vec![T::zero(); p.times.len()];
-        for path in 0..n {
-            let mut sp = spot;
-            let mut sn = spot;
-            let mut prev = 0.;
-            for (j, &tm) in p.times.iter().enumerate() {
-                let dt = tm - prev;
-                // Consume every component of each Philox block exactly once;
-                // this keeps `n_paths` equal to the number of antithetic pairs
-                // while avoiding the fourfold waste of repeatedly selecting
-                // component zero from the same block.
-                let block = (path / 4) as u64;
-                let lane = path % 4;
-                let z = T::from_f64(rng.normal4(block, j as u32)[lane]);
-                let drift = (rate - div - T::from_f64(0.5) * vol * vol) * dt;
-                let vol_sqrt_dt = vol * dt.sqrt();
-                let diff = vol_sqrt_dt * z;
-                sp *= (drift + diff).exp();
-                sn *= (drift - diff).exp();
-                pos[j] = sp;
-                neg[j] = sn;
-                prev = tm;
+        let mut step_terms = Vec::with_capacity(p.times.len());
+        let half = T::from_f64(0.5);
+        let drift_rate = rate - div - half * vol * vol;
+        let mut prev = 0.0;
+        for &tm in &p.times {
+            let dt = tm - prev;
+            let drift = drift_rate * dt;
+            let vol_sqrt_dt = vol * dt.sqrt();
+            step_terms.push((drift, vol_sqrt_dt));
+            prev = tm;
+        }
+
+        let mut normals = vec![[0.0; 4]; p.times.len()];
+        let mut discounts = vec![T::one(); p.ops.len()];
+        for (pc, op) in p.ops.iter().enumerate() {
+            discounts[pc] = match *op {
+                OpCode::Pay { discount_time } | OpCode::Autocall { discount_time, .. } => {
+                    (-rate * T::from_f64(discount_time)).exp()
+                }
+                _ => T::one(),
+            };
+        }
+        for block_start in (0..n).step_by(4) {
+            let block = (block_start / 4) as u64;
+            let normal_count = (n - block_start).min(4);
+            for (j, draws) in normals.iter_mut().enumerate() {
+                *draws = rng.normal4(block, j as u32);
             }
-            let a = p.eval_path(&pos, rate, &mut vars, &mut stack);
-            let b = p.eval_path(&neg, rate, &mut vars, &mut stack);
-            sum += (a + b) * T::from_f64(0.5);
+            for path in block_start..block_start + normal_count {
+                let lane = path - block_start;
+                let mut sp = spot;
+                let mut sn = spot;
+                for (j, &(drift, vol_sqrt_dt)) in step_terms.iter().enumerate() {
+                    let z = T::from_f64(normals[j][lane]);
+                    let diff = vol_sqrt_dt * z;
+                    sp *= (drift + diff).exp();
+                    sn *= (drift - diff).exp();
+                    pos[j] = sp;
+                    neg[j] = sn;
+                }
+                let a = p.eval_path_with_discounts(&pos, rate, &mut vars, &mut stack, &discounts);
+                let b = p.eval_path_with_discounts(&neg, rate, &mut vars, &mut stack, &discounts);
+                sum += (a + b) * half;
+            }
         }
         sum / T::from_f64(n as f64)
     }

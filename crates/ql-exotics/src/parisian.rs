@@ -6,7 +6,7 @@ pub enum ExcursionClockKind {
     ParisianConsecutive,
     ParasianCumulative,
 }
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ParisianBarrierOptionSpec<T: Real> {
     pub option_type: OptionType,
     pub barrier_type: BarrierType,
@@ -36,6 +36,33 @@ fn is_knock_in<T: Real>(s: &ParisianBarrierOptionSpec<T>) -> bool {
         s.barrier_type,
         BarrierType::UpAndIn | BarrierType::DownAndIn
     )
+}
+
+#[inline]
+fn advance_clock(
+    clock_kind: ExcursionClockKind,
+    breached: bool,
+    clock: usize,
+    window_steps: usize,
+) -> usize {
+    match clock_kind {
+        ExcursionClockKind::ParisianConsecutive => {
+            if clock >= window_steps {
+                window_steps
+            } else if breached {
+                clock.saturating_add(1).min(window_steps)
+            } else {
+                0
+            }
+        }
+        ExcursionClockKind::ParasianCumulative => {
+            if breached {
+                clock.saturating_add(1).min(window_steps)
+            } else {
+                clock
+            }
+        }
+    }
 }
 
 #[inline]
@@ -72,6 +99,7 @@ pub fn price_parisian_option_lattice<T: Real>(
     // state sampled at each step instead of manufacturing a NaN.
     if s.vol.val().abs() < 1e-14 {
         let dt = s.expiry / n as f64;
+        let growth = ((s.rate - s.div_yield) * dt).exp();
         let mut x = s.spot;
         let mut clock = 0usize;
         let zero_window = s.window_duration.val() <= 0.0;
@@ -92,24 +120,9 @@ pub fn price_parisian_option_lattice<T: Real>(
         }
         let mut knocked = false;
         for _ in 0..n {
-            x *= ((s.rate - s.div_yield) * dt).exp();
+            x *= growth;
             let b = is_breached(s, &x);
-            clock = match s.clock_kind {
-                ExcursionClockKind::ParisianConsecutive => {
-                    if b {
-                        clock.saturating_add(1)
-                    } else {
-                        0
-                    }
-                }
-                ExcursionClockKind::ParasianCumulative => {
-                    if b {
-                        clock.saturating_add(1)
-                    } else {
-                        clock
-                    }
-                }
-            };
+            clock = advance_clock(s.clock_kind, b, clock, window_steps);
             knocked |= clock >= window_steps;
         }
         let payoff = vanilla_payoff(s, x);
@@ -127,6 +140,14 @@ pub fn price_parisian_option_lattice<T: Real>(
     let d = T::one() / u;
     let a = ((s.rate - s.div_yield) * dt).exp();
     let p = ((a - d) / (u - d)).max_val(T::zero()).min_val(T::one());
+    let discount = (-s.rate * dt).exp();
+    let mut spot_nodes = vec![T::zero(); 2 * n + 1];
+    let mut breached_nodes = vec![false; 2 * n + 1];
+    for k in 0..=2 * n {
+        let exponent = k as isize - n as isize;
+        spot_nodes[k] = s.spot * u.powf(exponent as f64);
+        breached_nodes[k] = is_breached(s, &spot_nodes[k]);
+    }
     let zero_window = s.window_duration.val() <= 0.0;
     let window_steps = if zero_window {
         // See the zero-volatility branch above.  The first breach transition
@@ -140,7 +161,7 @@ pub fn price_parisian_option_lattice<T: Real>(
     // indexed [spot-node][clock-state] and avoid a cubic path enumeration.
     let mut next = vec![T::zero(); (n + 1) * clocks];
     for j in 0..=n {
-        let st = s.spot * u.powf((2 * j) as f64 - n as f64);
+        let st = spot_nodes[2 * j];
         let pay = vanilla_payoff(s, st);
         for c in 0..clocks {
             let knocked = c >= window_steps;
@@ -153,57 +174,22 @@ pub fn price_parisian_option_lattice<T: Real>(
             };
         }
     }
+    let mut cur = vec![T::zero(); n * clocks];
     for step in (0..n).rev() {
-        let mut cur = vec![T::zero(); (step + 1) * clocks];
+        cur.resize((step + 1) * clocks, T::zero());
         for j in 0..=step {
-            let st_up = s.spot * u.powf((2 * (j + 1)) as f64 - (step + 1) as f64);
-            let st_dn = s.spot * u.powf((2 * j) as f64 - (step + 1) as f64);
-            let bu = is_breached(s, &st_up);
-            let bd = is_breached(s, &st_dn);
+            let up_idx = 2 * j + 1 + n - step;
+            let dn_idx = 2 * j + n - step;
+            let bu = breached_nodes[up_idx];
+            let bd = breached_nodes[dn_idx];
             for c in 0..clocks {
-                let cu = match s.clock_kind {
-                    ExcursionClockKind::ParisianConsecutive => {
-                        // The threshold state is absorbing once the
-                        // Parisian excursion has completed.
-                        if c >= window_steps {
-                            window_steps
-                        } else if bu {
-                            c.saturating_add(1).min(window_steps)
-                        } else {
-                            0
-                        }
-                    }
-                    ExcursionClockKind::ParasianCumulative => {
-                        if bu {
-                            c.saturating_add(1).min(window_steps)
-                        } else {
-                            c
-                        }
-                    }
-                };
-                let cd = match s.clock_kind {
-                    ExcursionClockKind::ParisianConsecutive => {
-                        if c >= window_steps {
-                            window_steps
-                        } else if bd {
-                            c.saturating_add(1).min(window_steps)
-                        } else {
-                            0
-                        }
-                    }
-                    ExcursionClockKind::ParasianCumulative => {
-                        if bd {
-                            c.saturating_add(1).min(window_steps)
-                        } else {
-                            c
-                        }
-                    }
-                };
-                cur[j * clocks + c] = (-s.rate * dt).exp()
+                let cu = advance_clock(s.clock_kind, bu, c, window_steps);
+                let cd = advance_clock(s.clock_kind, bd, c, window_steps);
+                cur[j * clocks + c] = discount
                     * (p * next[(j + 1) * clocks + cu] + (T::one() - p) * next[j * clocks + cd]);
             }
         }
-        next = cur;
+        std::mem::swap(&mut next, &mut cur);
     }
     // A zero-duration contract is nevertheless immediately knocked in/out if
     // the spot starts on the breached side.  For a positive window the clock
@@ -240,44 +226,48 @@ pub fn price_parisian_option_mc_ad<T: Real>(
     let n = n_steps.max(1);
     let paths = n_paths.max(2);
     let dt = s.expiry / T::from_f64(n as f64);
+    let df = (-s.rate * s.expiry).exp();
+    let drift_dt = (s.rate - s.div_yield - s.vol * s.vol * 0.5) * dt;
+    let vol_sqrt_dt = s.vol * dt.sqrt();
+    let eps = smoothing_eps.max(1e-8);
+    let clock_hw = (s.expiry.val() / n as f64).max(smoothing_eps).max(1e-8);
+    let zero_window = s.window_duration.val() <= 0.0;
+    let init_knocked = if zero_window {
+        T::from_f64(if is_breached(s, &s.spot) { 1.0 } else { 0.0 })
+    } else {
+        T::zero()
+    };
+    let is_up = matches!(s.barrier_type, BarrierType::UpAndOut | BarrierType::UpAndIn);
     let mut total = T::zero();
     for pth in 0..paths {
         let sign = if pth % 2 == 0 { 1.0 } else { -1.0 };
         let mut seedv = seed.wrapping_add((pth / 2) as u64);
         let mut x = s.spot;
         let mut clock = T::zero();
-        let mut knocked = if s.window_duration.val() <= 0.0 {
-            T::from_f64(if is_breached(s, &x) { 1.0 } else { 0.0 })
-        } else {
-            T::zero()
-        };
+        let mut knocked = init_knocked;
         for _ in 0..n {
             seedv = seedv.wrapping_mul(6364136223846793005).wrapping_add(1);
             let u1 = (((seedv >> 11) as f64) / 9007199254740992.0).max(1e-15);
             seedv = seedv.wrapping_mul(6364136223846793005).wrapping_add(1);
             let u2 = (seedv >> 11) as f64 / 9007199254740992.0;
             let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos() * sign;
-            x *= ((s.rate - s.div_yield - s.vol * s.vol * 0.5) * dt + s.vol * dt.sqrt() * z).exp();
-            let breach = match s.barrier_type {
-                BarrierType::UpAndOut | BarrierType::UpAndIn => {
-                    (x - s.barrier).smooth_heaviside_c2(T::zero(), smoothing_eps.max(1e-8))
-                }
-                BarrierType::DownAndOut | BarrierType::DownAndIn => {
-                    (s.barrier - x).smooth_heaviside_c2(T::zero(), smoothing_eps.max(1e-8))
-                }
+            x *= (drift_dt + vol_sqrt_dt * z).exp();
+            let breach = if is_up {
+                (x - s.barrier).smooth_heaviside_c2(T::zero(), eps)
+            } else {
+                (s.barrier - x).smooth_heaviside_c2(T::zero(), eps)
             };
             clock = match s.clock_kind {
                 ExcursionClockKind::ParisianConsecutive => breach * (clock + dt),
                 ExcursionClockKind::ParasianCumulative => clock + breach * dt,
             };
-            if s.window_duration.val() <= 0.0 {
+            if zero_window {
                 // For an instantaneous excursion window, a breach at the
                 // observation itself is the stopping event.  Applying the
                 // smooth clock gate at threshold zero would otherwise assign
                 // an erroneous 0.5 weight to paths that never breach.
                 knocked = knocked.max_val(breach);
             } else {
-                let clock_hw = (s.expiry.val() / n as f64).max(smoothing_eps).max(1e-8);
                 let gate = clock
                     .smooth_heaviside_c2(s.window_duration, clock_hw)
                     .max_val(T::zero());
@@ -290,7 +280,7 @@ pub fn price_parisian_option_mc_ad<T: Real>(
         } else {
             knocked * s.rebate + (T::one() - knocked) * pay
         };
-        total += (-s.rate * s.expiry).exp() * terminal;
+        total += terminal;
     }
-    total / paths as f64
+    (total * df) / paths as f64
 }

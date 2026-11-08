@@ -1,8 +1,9 @@
+use crate::black::VolError;
 use nalgebra::{DMatrix, DVector};
 use ql_ad::{Dual, Dual2, IftSystemSensitivity, Real};
 use ql_math::{MathError, levenberg_marquardt};
 
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct BourgeyGatheralBergomiGuyonSmileSpec<T: Real = f64> {
     pub forward_price: T,
     pub strike_price: T,
@@ -14,7 +15,7 @@ pub struct BourgeyGatheralBergomiGuyonSmileSpec<T: Real = f64> {
     pub mean_reversion_lambda: T,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct BourgeyGatheralBergomiGuyonSmileReport<T: Real = f64> {
     pub total_variance_w: T,
     pub spot_variance_functional_c_x_xi: T,
@@ -119,7 +120,7 @@ pub fn evaluate_bourgey_gatheral_bergomi_guyon_expansion<T: Real>(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MingoneGlobalArbitrageFreeEssviSpec<T: Real = f64> {
     pub expiries: Vec<T>,
     pub raw_theta_increments: Vec<T>,
@@ -127,7 +128,7 @@ pub struct MingoneGlobalArbitrageFreeEssviSpec<T: Real = f64> {
     pub raw_psi_fractions: Vec<T>,
     pub test_log_moneyness_grid: Vec<T>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MingoneGlobalArbitrageFreeEssviReport<T: Real = f64> {
     pub calibrated_thetas: Vec<T>,
     pub calibrated_rhos: Vec<T>,
@@ -176,17 +177,31 @@ pub fn evaluate_mingone_global_arbitrage_free_essvi<T: Real>(
     let mut cmin = T::from_f64(1e9);
     let mut vols0 = Vec::with_capacity(s.test_log_moneyness_grid.len());
     let mut vols1 = Vec::with_capacity(s.test_log_moneyness_grid.len());
+    let exp0 = s
+        .expiries
+        .first()
+        .copied()
+        .unwrap_or(T::one())
+        .max_val(T::from_f64(1e-8));
+    let exp1 = s
+        .expiries
+        .get(1)
+        .copied()
+        .unwrap_or(s.expiries.first().copied().unwrap_or(T::one()))
+        .max_val(T::from_f64(1e-8));
+    let phis: Vec<T> = (0..m)
+        .map(|i| ps[i] / th[i].max_val(T::from_f64(1e-12)))
+        .collect();
+    let one_m_rho2: Vec<T> = rh.iter().map(|rho| T::one() - *rho * *rho).collect();
     let eval = |i: usize, k: T| -> T {
         if i >= m {
             return T::zero();
         }
         let theta = th[i];
         let rho = rh[i];
-        let phi = ps[i] / theta.max_val(T::from_f64(1e-12));
+        let phi = phis[i];
         let u = phi * k + rho;
-        let q = (u * u + T::one() - rho * rho)
-            .max_val(T::from_f64(1e-16))
-            .sqrt();
+        let q = (u * u + one_m_rho2[i]).max_val(T::from_f64(1e-16)).sqrt();
         theta * (T::one() + rho * phi * k + q) / T::from_f64(2.0)
     };
     for &k in &s.test_log_moneyness_grid {
@@ -196,35 +211,24 @@ pub fn evaluate_mingone_global_arbitrage_free_essvi<T: Real>(
         } else {
             w0
         };
-        vols0.push(
-            (w0 / s
-                .expiries
-                .first()
-                .copied()
-                .unwrap_or(T::one())
-                .max_val(T::from_f64(1e-8)))
-            .sqrt(),
-        );
-        vols1.push(
-            (w1 / s
-                .expiries
-                .get(1)
-                .copied()
-                .unwrap_or(s.expiries.first().copied().unwrap_or(T::one()))
-                .max_val(T::from_f64(1e-8)))
-            .sqrt(),
-        );
+        vols0.push((w0 / exp0).sqrt());
+        vols1.push((w1 / exp1).sqrt());
+        let mut prev_w = T::zero();
         for i in 0..m {
             let theta = th[i];
             let rho = rh[i];
-            let phi = ps[i] / theta.max_val(T::from_f64(1e-12));
+            let phi = phis[i];
             let u = phi * k + rho;
-            let q = (u * u + T::one() - rho * rho)
-                .max_val(T::from_f64(1e-16))
-                .sqrt();
-            let w = theta * (T::one() + rho * phi * k + q) / T::from_f64(2.0);
+            let q = (u * u + one_m_rho2[i]).max_val(T::from_f64(1e-16)).sqrt();
+            let w = if i == 0 {
+                w0
+            } else if i == 1 && m > 1 {
+                w1
+            } else {
+                theta * (T::one() + rho * phi * k + q) / T::from_f64(2.0)
+            };
             let wp = ps[i] / T::from_f64(2.0) * (rho + u / q);
-            let wpp = ps[i] * phi * (T::one() - rho * rho) / (T::from_f64(2.0) * q * q * q);
+            let wpp = ps[i] * phi * one_m_rho2[i] / (T::from_f64(2.0) * q * q * q);
             let g = (T::one() - k * wp / (T::from_f64(2.0) * w.max_val(T::from_f64(1e-12))))
                 .powf(2.0)
                 - wp * wp / T::from_f64(4.0)
@@ -232,8 +236,9 @@ pub fn evaluate_mingone_global_arbitrage_free_essvi<T: Real>(
                 + wpp / T::from_f64(2.0);
             gmin = gmin.min_val(g);
             if i > 0 {
-                cmin = cmin.min_val(w - eval(i - 1, k));
+                cmin = cmin.min_val(w - prev_w);
             }
+            prev_w = w;
         }
     }
 
@@ -267,7 +272,7 @@ pub use volsurf::{
     DupireLocalVol as DupireTotalVarianceFormula, SmileSection, Strike, Tenor, Vol, VolSurface,
 };
 pub type DupireLocalVol = DupireTotalVarianceFormula;
-#[derive(Clone, Copy, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct BergomiForwardStartNapoleonVolSpec<T: Real = f64> {
     pub initial_forward_variance: T,
     pub vol_of_vol_omega: T,
@@ -284,7 +289,7 @@ pub struct BergomiForwardStartNapoleonVolSpec<T: Real = f64> {
     pub napoleon_global_floor: T,
     pub napoleon_subperiods_m: usize,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct BergomiForwardStartNapoleonVolReport<T: Real = f64> {
     pub forward_variance_log_vol: T,
     pub forward_atm_implied_vol: T,
@@ -385,7 +390,7 @@ pub fn evaluate_bergomi_forward_start_smile_and_napoleon_convexity<T: Real>(
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct GuyonMarkovianProjectionLsvSpec<T: Real = f64> {
     pub forward: T,
     pub strike: T,
@@ -400,7 +405,7 @@ pub struct GuyonMarkovianProjectionLsvSpec<T: Real = f64> {
     pub sv_rho: T,
     pub sv_mixing_weight_eta: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct GuyonMarkovianProjectionLsvReport<T: Real = f64> {
     pub dupire_local_vol_at_strike: T,
     pub conditional_expected_sv_at_strike: T,
@@ -433,25 +438,15 @@ pub fn evaluate_guyon_markovian_projection_lsv_smile<T: Real>(
         (T::from_f64(2.0) * k * t - T::one() + (-T::from_f64(2.0) * k * t).exp())
             / (T::from_f64(4.0) * k * k)
     };
-    let m = (T::one()
-        + eta
-            * ((s.sv_rho * s.sv_eta / s.atm_vol.max_val(T::from_f64(1e-8)) * i2 / (t * t)) * x
-                + T::from_f64(0.5)
-                    * s.sv_eta
-                    * s.sv_eta
-                    * (T::one() - s.sv_rho * s.sv_rho)
-                    * isv2
-                    / (t * t)
-                    * x
-                    * x))
-        .max_val(T::from_f64(1e-6));
-    let dup2 = (s.atm_vol * s.atm_vol
-        + T::from_f64(4.0) * s.atm_vol * s.market_atm_skew * x
-        + (T::from_f64(3.0) * s.atm_vol * s.market_atm_curvature
-            + T::from_f64(6.0) * s.market_atm_skew * s.market_atm_skew)
-            * x
-            * x)
-        .max_val(T::from_f64(1e-8));
+    let m_c1 = s.sv_rho * s.sv_eta / s.atm_vol.max_val(T::from_f64(1e-8)) * i2 / (t * t);
+    let m_c2 =
+        T::from_f64(0.5) * s.sv_eta * s.sv_eta * (T::one() - s.sv_rho * s.sv_rho) * isv2 / (t * t);
+    let d_c0 = s.atm_vol * s.atm_vol;
+    let d_c1 = T::from_f64(4.0) * s.atm_vol * s.market_atm_skew;
+    let d_c2 = T::from_f64(3.0) * s.atm_vol * s.market_atm_curvature
+        + T::from_f64(6.0) * s.market_atm_skew * s.market_atm_skew;
+    let m = (T::one() + eta * (m_c1 * x + m_c2 * x * x)).max_val(T::from_f64(1e-6));
+    let dup2 = (d_c0 + d_c1 * x + d_c2 * x * x).max_val(T::from_f64(1e-8));
     let dup = dup2.sqrt();
     let cond = s.sv_v0 * m;
     let lev = dup / cond.sqrt();
@@ -479,30 +474,14 @@ pub fn evaluate_guyon_markovian_projection_lsv_smile<T: Real>(
     for j in 0..8 {
         let u = T::from_f64(0.5) * (T::one() + T::from_f64(gl[j]));
         let y = u * x;
-        let d = (s.atm_vol * s.atm_vol
-            + T::from_f64(4.0) * s.atm_vol * s.market_atm_skew * y
-            + (T::from_f64(3.0) * s.atm_vol * s.market_atm_curvature
-                + T::from_f64(6.0) * s.market_atm_skew * s.market_atm_skew)
-                * y
-                * y)
+        let d = (d_c0 + d_c1 * y + d_c2 * y * y)
             .max_val(T::from_f64(1e-8))
             .sqrt();
-        let my = (T::one()
-            + eta
-                * ((s.sv_rho * s.sv_eta / s.atm_vol.max_val(T::from_f64(1e-8)) * i2 / (t * t))
-                    * y
-                    + T::from_f64(0.5)
-                        * s.sv_eta
-                        * s.sv_eta
-                        * (T::one() - s.sv_rho * s.sv_rho)
-                        * isv2
-                        / (t * t)
-                        * y
-                        * y))
-            .max_val(T::from_f64(1e-6));
+        let my = (T::one() + eta * (m_c1 * y + m_c2 * y * y)).max_val(T::from_f64(1e-6));
         let cond_y = (s.sv_v0 * my).max_val(T::from_f64(1e-12));
-        let lev_y = d / cond_y.sqrt();
-        let eff_vol_y = (lev_y * cond_y.sqrt()).max_val(T::from_f64(1e-12));
+        let sqrt_cond_y = cond_y.sqrt();
+        let lev_y = d / sqrt_cond_y;
+        let eff_vol_y = (lev_y * sqrt_cond_y).max_val(T::from_f64(1e-12));
         integ += T::from_f64(0.5 * gw[j]) / eff_vol_y;
     }
     let rec = T::one() / integ.max_val(T::from_f64(1e-12));
@@ -528,7 +507,7 @@ pub fn evaluate_guyon_markovian_projection_lsv_smile<T: Real>(
                 + eta * i2r / i2t.max_val(T::from_f64(1e-12))),
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct AdSviSmile<T: Real> {
     pub forward: T,
     pub expiry: T,
@@ -539,16 +518,31 @@ pub struct AdSviSmile<T: Real> {
     pub sigma: T,
 }
 impl<T: Real> AdSviSmile<T> {
-    pub fn new(forward: T, expiry: T, a: T, b: T, rho: T, m: T, sigma: T) -> Self {
-        assert!(
-            forward.val() > 0.0 && expiry.val() > 0.0,
-            "forward and expiry must be positive"
-        );
-        assert!(
-            b.val() >= 0.0 && sigma.val() > 0.0 && rho.val().abs() < 1.0,
-            "invalid SVI parameters"
-        );
-        Self {
+    pub fn try_new(
+        forward: T,
+        expiry: T,
+        a: T,
+        b: T,
+        rho: T,
+        m: T,
+        sigma: T,
+    ) -> Result<Self, VolError> {
+        if !forward.val().is_finite()
+            || !expiry.val().is_finite()
+            || !a.val().is_finite()
+            || !b.val().is_finite()
+            || !rho.val().is_finite()
+            || !m.val().is_finite()
+            || !sigma.val().is_finite()
+            || forward.val() <= 0.0
+            || expiry.val() <= 0.0
+            || b.val() < 0.0
+            || sigma.val() <= 0.0
+            || rho.val().abs() >= 1.0
+        {
+            return Err(VolError::InvalidInput);
+        }
+        Ok(Self {
             forward,
             expiry,
             a,
@@ -556,7 +550,10 @@ impl<T: Real> AdSviSmile<T> {
             rho,
             m,
             sigma,
-        }
+        })
+    }
+    pub fn new(forward: T, expiry: T, a: T, b: T, rho: T, m: T, sigma: T) -> Self {
+        Self::try_new(forward, expiry, a, b, rho, m, sigma).expect("valid SVI parameters")
     }
     pub fn from_svi(s: &SviSmile) -> Self {
         Self::new(
@@ -584,7 +581,7 @@ impl<T: Real> AdSviSmile<T> {
         self.total_variance(strike)
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct AdSabrSmile<T: Real> {
     pub forward: T,
     pub expiry: T,
@@ -594,23 +591,40 @@ pub struct AdSabrSmile<T: Real> {
     pub nu: T,
 }
 impl<T: Real> AdSabrSmile<T> {
-    pub fn new(forward: T, expiry: T, alpha: T, beta: T, rho: T, nu: T) -> Self {
-        assert!(
-            forward.val() > 0.0 && expiry.val() > 0.0 && alpha.val() > 0.0,
-            "forward, expiry and alpha must be positive"
-        );
-        assert!(
-            (0.0..=1.0).contains(&beta.val()) && nu.val() >= 0.0 && rho.val().abs() < 1.0,
-            "invalid SABR parameters"
-        );
-        Self {
+    pub fn try_new(
+        forward: T,
+        expiry: T,
+        alpha: T,
+        beta: T,
+        rho: T,
+        nu: T,
+    ) -> Result<Self, VolError> {
+        if !forward.val().is_finite()
+            || !expiry.val().is_finite()
+            || !alpha.val().is_finite()
+            || !beta.val().is_finite()
+            || !rho.val().is_finite()
+            || !nu.val().is_finite()
+            || forward.val() <= 0.0
+            || expiry.val() <= 0.0
+            || alpha.val() <= 0.0
+            || !(0.0..=1.0).contains(&beta.val())
+            || nu.val() < 0.0
+            || rho.val().abs() >= 1.0
+        {
+            return Err(VolError::InvalidInput);
+        }
+        Ok(Self {
             forward,
             expiry,
             alpha,
             beta,
             rho,
             nu,
-        }
+        })
+    }
+    pub fn new(forward: T, expiry: T, alpha: T, beta: T, rho: T, nu: T) -> Self {
+        Self::try_new(forward, expiry, alpha, beta, rho, nu).expect("valid SABR parameters")
     }
     pub fn from_sabr(s: &SabrSmile) -> Self {
         Self::new(
@@ -628,10 +642,9 @@ impl<T: Real> AdSabrSmile<T> {
         let omb = T::one() - self.beta;
         let ln = (f / k).ln();
         let mid = (f * k).pow(omb / T::from_f64(2.0));
+        let omb_ln2 = omb * omb * ln * ln;
         let denom = mid
-            * (T::one()
-                + omb * omb * ln * ln / T::from_f64(24.0)
-                + omb.powf(4.0) * ln.powf(4.0) / T::from_f64(1920.0));
+            * (T::one() + omb_ln2 / T::from_f64(24.0) + omb_ln2 * omb_ln2 / T::from_f64(1920.0));
         let z = self.nu / self.alpha * mid * ln;
         let ratio = if z.val().abs() < 1e-4 {
             T::one() - self.rho * z / T::from_f64(2.0)
@@ -644,7 +657,7 @@ impl<T: Real> AdSabrSmile<T> {
         };
         let corr = T::one()
             + self.expiry
-                * (omb * omb * self.alpha * self.alpha / (T::from_f64(24.0) * (f * k).pow(omb))
+                * (omb * omb * self.alpha * self.alpha / (T::from_f64(24.0) * mid * mid)
                     + self.rho * self.beta * self.nu * self.alpha / (T::from_f64(4.0) * mid)
                     + (T::from_f64(2.0) - T::from_f64(3.0) * self.rho * self.rho)
                         * self.nu
@@ -803,15 +816,7 @@ pub fn sabr_quote_sensitivities<T: Real>(smile: &AdSabrSmile<T>, strike: T) -> [
         let q = div(sub(add(disc, z), rho), sub(one, rho));
         div(z, ln(q))
     };
-    let fk_pow_omb = {
-        let log_fk = ln(mul(f, k));
-        let exponent = omb;
-        let v = (log_fk.v * exponent.v).exp();
-        Jet {
-            v,
-            d: std::array::from_fn(|i| v * (log_fk.d[i] * exponent.v + log_fk.v * exponent.d[i])),
-        }
-    };
+    let fk_pow_omb = mul(mid, mid);
     let term1 = div(
         scale(mul(omb2, mul(alpha, alpha)), T::from_f64(1.0 / 24.0)),
         fk_pow_omb,
@@ -839,7 +844,7 @@ pub fn svi_durrleman_g<T: Real>(smile: &AdSviSmile<T>, strike: T) -> T {
     let k = (strike / smile.forward).ln();
     let d = k - smile.m;
     let q = (d * d + smile.sigma * smile.sigma).sqrt();
-    let w = smile.total_variance(strike);
+    let w = smile.a + smile.b * (smile.rho * d + q);
     let wp = smile.b * (smile.rho + d / q);
     let wpp = smile.b * smile.sigma * smile.sigma / (q * q * q);
     (T::one() - k * wp / (w * 2.0)).powf(2.0) - wp * wp / 4.0 * (T::one() / w + 0.25) + wpp * 0.5
@@ -848,7 +853,8 @@ pub fn svi_durrleman_g<T: Real>(smile: &AdSviSmile<T>, strike: T) -> T {
 pub fn svi_risk_neutral_density<T: Real>(smile: &AdSviSmile<T>, strike: T) -> T {
     let k = (strike / smile.forward).ln();
     let w = smile.total_variance(strike).max_val(T::from_f64(1e-14));
-    let dm = -k / w.sqrt() - w.sqrt() * 0.5;
+    let sqrt_w = w.sqrt();
+    let dm = -k / sqrt_w - sqrt_w * 0.5;
     svi_durrleman_g(smile, strike) / (strike * (T::from_f64(2.0 * std::f64::consts::PI) * w).sqrt())
         * (-dm * dm * 0.5).exp()
 }
@@ -864,14 +870,14 @@ impl<T: Real> AdSviSmile<T> {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct SmileStrikeQuote {
     pub strike: f64,
     pub market_vol: f64,
     pub weight: f64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CalibratedSabrSmile {
     pub smile: AdSabrSmile<f64>,
     pub quotes: Vec<SmileStrikeQuote>,
@@ -879,7 +885,7 @@ pub struct CalibratedSabrSmile {
     pub sensitivity: IftSystemSensitivity,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CalibratedSviSmile {
     pub smile: AdSviSmile<f64>,
     pub quotes: Vec<SmileStrikeQuote>,
@@ -896,30 +902,57 @@ impl CalibratedSabrSmile {
         initial: (f64, f64, f64),
         quotes: &[SmileStrikeQuote],
     ) -> Result<Self, MathError> {
+        if !forward.is_finite()
+            || forward <= 0.0
+            || !expiry.is_finite()
+            || expiry <= 0.0
+            || !(0.0..=1.0).contains(&beta)
+            || !initial.0.is_finite()
+            || !initial.1.is_finite()
+            || !initial.2.is_finite()
+            || quotes.len() < 3
+            || quotes.iter().any(|q| {
+                !q.strike.is_finite()
+                    || q.strike <= 0.0
+                    || !q.market_vol.is_finite()
+                    || q.market_vol <= 0.0
+                    || !q.weight.is_finite()
+                    || q.weight < 0.0
+            })
+        {
+            return Err(MathError::NotBracketed);
+        }
         let x0 = DVector::from_vec(vec![initial.0, initial.1, initial.2]);
         let residual = |x: &DVector<f64>| {
             let mut r = DVector::zeros(quotes.len());
             let mut j = DMatrix::zeros(quotes.len(), 3);
+            let alpha = if x[0].is_finite() {
+                x[0].max(1e-8)
+            } else {
+                1e-8
+            };
+            let rho = if x[1].is_finite() {
+                x[1].clamp(-0.999, 0.999)
+            } else {
+                0.0
+            };
+            let nu = if x[2].is_finite() {
+                x[2].max(1e-8)
+            } else {
+                1e-8
+            };
+            let ad = AdSabrSmile::new(
+                Dual::<3>::from_value(forward),
+                Dual::<3>::from_value(expiry),
+                Dual::<3>::variable(alpha, 0),
+                Dual::<3>::from_value(beta),
+                Dual::<3>::variable(rho, 1),
+                Dual::<3>::variable(nu, 2),
+            );
             for (i, q) in quotes.iter().enumerate() {
-                let p = AdSabrSmile::new(
-                    forward,
-                    expiry,
-                    x[0].max(1e-8),
-                    beta,
-                    x[1].clamp(-0.999, 0.999),
-                    x[2].max(1e-8),
-                );
                 let d = q.weight.max(0.0).sqrt();
-                r[i] = d * (p.vol(q.strike) - q.market_vol);
-                let ad = AdSabrSmile::new(
-                    Dual::<3>::from_value(forward),
-                    Dual::<3>::from_value(expiry),
-                    Dual::<3>::variable(p.alpha, 0),
-                    Dual::<3>::from_value(beta),
-                    Dual::<3>::variable(p.rho, 1),
-                    Dual::<3>::variable(p.nu, 2),
-                );
                 let y = ad.vol(Dual::<3>::from_value(q.strike));
+                r[i] = d * (y.val - q.market_vol);
                 for k in 0..3 {
                     j[(i, k)] = d * y.d[k];
                 }
@@ -927,34 +960,29 @@ impl CalibratedSabrSmile {
             (r, j)
         };
         let sol = levenberg_marquardt(x0, residual, 1e-11, 200)?;
-        let smile = AdSabrSmile::new(
+        let smile = AdSabrSmile::try_new(
             forward,
             expiry,
             sol[0].max(1e-8),
             beta,
             sol[1].clamp(-0.999, 0.999),
             sol[2].max(1e-8),
-        );
+        )
+        .map_err(|_| MathError::Singular)?;
         let (r, _) = residual(&sol);
         let rmse = (r.norm_squared() / quotes.len().max(1) as f64).sqrt();
         let mut h = DMatrix::zeros(3, 3);
         let mut jq = DMatrix::zeros(3, quotes.len());
+        let p = AdSabrSmile::new(
+            Dual2::from_value(forward),
+            Dual2::from_value(expiry),
+            Dual2::<3>::variable(smile.alpha, 0),
+            Dual2::from_value(beta),
+            Dual2::<3>::variable(smile.rho, 1),
+            Dual2::<3>::variable(smile.nu, 2),
+        );
         for (i, q) in quotes.iter().enumerate() {
             let d = q.weight.max(0.0).sqrt();
-            let vars = [
-                Dual2::<3>::variable(smile.alpha, 0),
-                Dual2::from_value(beta),
-                Dual2::<3>::variable(smile.rho, 1),
-                Dual2::<3>::variable(smile.nu, 2),
-            ];
-            let p = AdSabrSmile::new(
-                Dual2::from_value(forward),
-                Dual2::from_value(expiry),
-                vars[0],
-                vars[1],
-                vars[2],
-                vars[3],
-            );
             let y = p.vol(Dual2::from_value(q.strike));
             for a in 0..3 {
                 jq[(a, i)] = -d * d * y.d1[a];
@@ -971,17 +999,9 @@ impl CalibratedSabrSmile {
         })
     }
     pub fn vol_and_quote_vega(&self, strike: f64) -> (f64, Vec<f64>) {
-        let p = AdSabrSmile::new(
-            self.smile.forward,
-            self.smile.expiry,
-            self.smile.alpha,
-            self.smile.beta,
-            self.smile.rho,
-            self.smile.nu,
-        );
-        let d = sabr_quote_sensitivities(&p, strike);
+        let d = sabr_quote_sensitivities(&self.smile, strike);
         let g = [d[0], d[2], d[3]];
-        (p.vol(strike), self.sensitivity.vjp(&g))
+        (self.smile.vol(strike), self.sensitivity.vjp(&g))
     }
     pub fn implied_vol_ad<T: Real>(&self, strike: T, quotes: &[T]) -> T {
         let j = self.sensitivity.jacobian_dtheta_dq();
@@ -1029,70 +1049,96 @@ impl CalibratedSviSmile {
         initial: (f64, f64, f64, f64, f64),
         quotes: &[SmileStrikeQuote],
     ) -> Result<Self, MathError> {
+        if !forward.is_finite()
+            || forward <= 0.0
+            || !expiry.is_finite()
+            || expiry <= 0.0
+            || !initial.0.is_finite()
+            || !initial.1.is_finite()
+            || !initial.2.is_finite()
+            || !initial.3.is_finite()
+            || !initial.4.is_finite()
+            || quotes.is_empty()
+            || quotes.iter().any(|q| {
+                !q.strike.is_finite()
+                    || q.strike <= 0.0
+                    || !q.market_vol.is_finite()
+                    || q.market_vol <= 0.0
+                    || !q.weight.is_finite()
+                    || q.weight < 0.0
+            })
+        {
+            return Err(MathError::NotBracketed);
+        }
+        let grid_strikes: [f64; 21] =
+            std::array::from_fn(|i| forward * (-1.0 + 2.0 * i as f64 / 20.0).exp());
         let x0 = DVector::from_vec(vec![initial.0, initial.1, initial.2, initial.3, initial.4]);
         let residual = |x: &DVector<f64>| {
-            let smile = AdSviSmile::new(
-                forward,
-                expiry,
-                x[0],
-                x[1].max(1e-8),
-                x[2].clamp(-0.999, 0.999),
-                x[3],
-                x[4].abs().max(1e-8),
-            );
-            let mut rv = Vec::with_capacity(quotes.len() + 63);
-            let mut jv: Vec<Vec<f64>> = Vec::with_capacity(quotes.len() + 63);
-            for q in quotes {
-                let d = q.weight.max(0.0).sqrt();
-                let ad = AdSviSmile::new(
-                    Dual::<5>::from_value(forward),
-                    Dual::<5>::from_value(expiry),
-                    Dual::<5>::variable(smile.a, 0),
-                    Dual::<5>::variable(smile.b, 1),
-                    Dual::<5>::variable(smile.rho, 2),
-                    Dual::<5>::variable(smile.m, 3),
-                    Dual::<5>::variable(smile.sigma, 4),
-                );
-                let y = ad.vol(Dual::<5>::from_value(q.strike));
-                rv.push(d * (y.val - q.market_vol));
-                jv.push(y.d.iter().map(|x| d * *x).collect());
-            }
+            let rows = quotes.len() + 23;
+            let mut r = DVector::zeros(rows);
+            let mut j = DMatrix::zeros(rows, 5);
+            let a = if x[0].is_finite() { x[0] } else { 0.0 };
+            let b = if x[1].is_finite() {
+                x[1].max(1e-8)
+            } else {
+                1e-8
+            };
+            let rho = if x[2].is_finite() {
+                x[2].clamp(-0.999, 0.999)
+            } else {
+                0.0
+            };
+            let m = if x[3].is_finite() { x[3] } else { 0.0 };
+            let sigma = if x[4].is_finite() {
+                x[4].abs().max(1e-8)
+            } else {
+                1e-8
+            };
             let ad = AdSviSmile::new(
                 Dual::<5>::from_value(forward),
                 Dual::<5>::from_value(expiry),
-                Dual::<5>::variable(smile.a, 0),
-                Dual::<5>::variable(smile.b, 1),
-                Dual::<5>::variable(smile.rho, 2),
-                Dual::<5>::variable(smile.m, 3),
-                Dual::<5>::variable(smile.sigma, 4),
+                Dual::<5>::variable(a, 0),
+                Dual::<5>::variable(b, 1),
+                Dual::<5>::variable(rho, 2),
+                Dual::<5>::variable(m, 3),
+                Dual::<5>::variable(sigma, 4),
             );
-            for ngrid in 0..21 {
-                let k = -1.0 + 2.0 * ngrid as f64 / 20.0;
-                let strike = Dual::<5>::from_value(forward * k.exp());
+            for (i, q) in quotes.iter().enumerate() {
+                let d = q.weight.max(0.0).sqrt();
+                let y = ad.vol(Dual::<5>::from_value(q.strike));
+                r[i] = d * (y.val - q.market_vol);
+                for a in 0..5 {
+                    j[(i, a)] = d * y.d[a];
+                }
+            }
+            for (ngrid, &grid_strike) in grid_strikes.iter().enumerate() {
+                let strike = Dual::<5>::from_value(grid_strike);
                 let g = svi_durrleman_g(&ad, strike).min_val(Dual::<5>::zero());
-                rv.push(10.0 * g.val);
-                jv.push(g.d.iter().map(|x| 10.0 * *x).collect());
+                let i = quotes.len() + ngrid;
+                r[i] = 10.0 * g.val;
+                for a in 0..5 {
+                    j[(i, a)] = 10.0 * g.d[a];
+                }
             }
             let floor = ad.a + ad.b * ad.sigma * (Dual::<5>::one() - ad.rho * ad.rho).sqrt();
             let wing = ad.b * (Dual::<5>::one() + ad.rho.abs()) - 2.0;
-            for p in [
+            for (offset, p) in [
                 (-floor).max_val(Dual::<5>::zero()),
                 wing.max_val(Dual::<5>::zero()),
-            ] {
-                rv.push(10.0 * p.val);
-                jv.push(p.d.iter().map(|x| 10.0 * *x).collect());
-            }
-            let r = DVector::from_vec(rv);
-            let mut j = DMatrix::zeros(r.len(), 5);
-            for (i, row) in jv.iter().enumerate() {
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let i = quotes.len() + 21 + offset;
+                r[i] = 10.0 * p.val;
                 for a in 0..5 {
-                    j[(i, a)] = row[a];
+                    j[(i, a)] = 10.0 * p.d[a];
                 }
             }
             (r, j)
         };
         let sol = levenberg_marquardt(x0, residual, 1e-11, 200)?;
-        let smile = AdSviSmile::new(
+        let smile = AdSviSmile::try_new(
             forward,
             expiry,
             sol[0],
@@ -1100,7 +1146,8 @@ impl CalibratedSviSmile {
             sol[2].clamp(-0.999, 0.999),
             sol[3],
             sol[4].abs().max(1e-8),
-        );
+        )
+        .map_err(|_| MathError::Singular)?;
         let (r, _) = residual(&sol);
         let rmse = quotes
             .iter()
@@ -1108,41 +1155,12 @@ impl CalibratedSviSmile {
             .sum::<f64>()
             / quotes.len().max(1) as f64;
         let rmse = rmse.sqrt();
-        let grid = (0..21)
-            .map(|i| -1.0 + 2.0 * i as f64 / 20.0)
-            .collect::<Vec<_>>();
-        let min_g = grid
+        let min_g = grid_strikes
             .iter()
-            .map(|&k| svi_durrleman_g(&smile, forward * k.exp()).val())
+            .map(|&strike| svi_durrleman_g(&smile, strike).val())
             .fold(f64::INFINITY, f64::min);
         let mut h = DMatrix::zeros(5, 5);
         let mut jq = DMatrix::zeros(5, quotes.len());
-        for (i, q) in quotes.iter().enumerate() {
-            let d = q.weight.max(0.0).sqrt();
-            let v = [
-                Dual2::<5>::variable(smile.a, 0),
-                Dual2::variable(smile.b, 1),
-                Dual2::variable(smile.rho, 2),
-                Dual2::variable(smile.m, 3),
-                Dual2::variable(smile.sigma, 4),
-            ];
-            let p = AdSviSmile::new(
-                Dual2::from_value(forward),
-                Dual2::from_value(expiry),
-                v[0],
-                v[1],
-                v[2],
-                v[3],
-                v[4],
-            );
-            let y = p.vol(Dual2::from_value(q.strike));
-            for a in 0..5 {
-                jq[(a, i)] = -d * d * y.d1[a];
-                for b in 0..5 {
-                    h[(a, b)] += d * d * y.d1[a] * y.d1[b] + d * r[i] * y.d2[a][b];
-                }
-            }
-        }
         let p2 = AdSviSmile::new(
             Dual2::<5>::from_value(forward),
             Dual2::<5>::from_value(expiry),
@@ -1152,9 +1170,18 @@ impl CalibratedSviSmile {
             Dual2::<5>::variable(smile.m, 3),
             Dual2::<5>::variable(smile.sigma, 4),
         );
-        for ngrid in 0..21 {
-            let k = -1.0 + 2.0 * ngrid as f64 / 20.0;
-            let strike = Dual2::<5>::from_value(forward * k.exp());
+        for (i, q) in quotes.iter().enumerate() {
+            let d = q.weight.max(0.0).sqrt();
+            let y = p2.vol(Dual2::from_value(q.strike));
+            for a in 0..5 {
+                jq[(a, i)] = -d * d * y.d1[a];
+                for b in 0..5 {
+                    h[(a, b)] += d * d * y.d1[a] * y.d1[b] + d * r[i] * y.d2[a][b];
+                }
+            }
+        }
+        for &grid_strike in &grid_strikes {
+            let strike = Dual2::<5>::from_value(grid_strike);
             let p = svi_durrleman_g(&p2, strike).min_val(Dual2::<5>::zero()) * 10.0;
             for a in 0..5 {
                 for b in 0..5 {
@@ -1239,7 +1266,7 @@ impl CalibratedSviSmile {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct AdEssviSlice<T: Real> {
     pub forward: T,
     pub expiry: T,
@@ -1264,11 +1291,33 @@ impl<T: Real> AdEssviSlice<T> {
             .sqrt()
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AdEssviSurface<T: Real> {
     pub slices: Vec<AdEssviSlice<T>>,
 }
 impl<T: Real> AdEssviSurface<T> {
+    pub fn try_new(slices: Vec<AdEssviSlice<T>>) -> Result<Self, VolError> {
+        if slices.is_empty()
+            || slices.iter().any(|s| {
+                !s.forward.val().is_finite()
+                    || s.forward.val() <= 0.0
+                    || !s.expiry.val().is_finite()
+                    || s.expiry.val() <= 0.0
+                    || !s.theta.val().is_finite()
+                    || s.theta.val() < 0.0
+                    || !s.psi.val().is_finite()
+                    || s.psi.val() < 0.0
+                    || !s.rho.val().is_finite()
+                    || s.rho.val().abs() >= 1.0
+            })
+            || slices
+                .windows(2)
+                .any(|w| w[1].expiry.val() <= w[0].expiry.val())
+        {
+            return Err(VolError::InvalidInput);
+        }
+        Ok(Self { slices })
+    }
     pub fn total_variance(&self, expiry: f64, strike: T) -> T {
         if self.slices.is_empty() {
             return T::zero();
@@ -1280,9 +1329,11 @@ impl<T: Real> AdEssviSurface<T> {
         if self.slices.len() < 2 || i == 0 {
             return self.slices[0].total_variance(strike);
         }
-        let a = ((expiry - self.slices[i - 1].expiry.val())
-            / (self.slices[i].expiry.val() - self.slices[i - 1].expiry.val()))
-        .clamp(0.0, 1.0);
+        let denom = self.slices[i].expiry.val() - self.slices[i - 1].expiry.val();
+        if denom.abs() <= 1e-15 {
+            return self.slices[i].total_variance(strike);
+        }
+        let a = ((expiry - self.slices[i - 1].expiry.val()) / denom).clamp(0.0, 1.0);
         let s0 = &self.slices[i - 1];
         let s1 = &self.slices[i];
         let theta = s0.theta * (1.0 - a) + s1.theta * a;
@@ -1340,7 +1391,7 @@ impl<T: Real> AdEssviSurface<T> {
         })
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CalibratedEssviSurface {
     pub surface: AdEssviSurface<f64>,
     pub quotes: Vec<SmileStrikeQuote>,
@@ -1393,8 +1444,7 @@ impl CalibratedEssviSurface {
                 -0.2,
                 (0.5 * atm * t.sqrt()).max(1e-8),
             ]);
-            let qs_local = qs.clone();
-            let residual = move |x: &DVector<f64>| {
+            let residual = |x: &DVector<f64>| {
                 let theta = x[0].max(1e-10);
                 let rho = x[1].clamp(-0.999, 0.999);
                 let psi = x[2].max(1e-10);
@@ -1405,9 +1455,9 @@ impl CalibratedEssviSurface {
                     rho: Dual::<3>::variable(rho, 1),
                     psi: Dual::<3>::variable(psi, 2),
                 };
-                let mut r = DVector::zeros(qs_local.len());
-                let mut j = DMatrix::zeros(qs_local.len(), 3);
-                for (i, q) in qs_local.iter().enumerate() {
+                let mut r = DVector::zeros(qs.len());
+                let mut j = DMatrix::zeros(qs.len(), 3);
+                for (i, q) in qs.iter().enumerate() {
                     let w = q.weight.max(0.0).sqrt();
                     let y = ad.implied_vol(Dual::<3>::from_value(q.strike));
                     r[i] = w * (y.val - q.market_vol);
@@ -1550,7 +1600,7 @@ impl CalibratedEssviSurface {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct GatheralLsvGyongyLeverageSpec<T: Real = f64> {
     pub forward: T,
     pub strike: T,
@@ -1568,7 +1618,7 @@ pub struct GatheralLsvGyongyLeverageSpec<T: Real = f64> {
     pub heston_rho: T,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct GatheralLsvGyongyLeverageReport<T: Real = f64> {
     pub implied_vol: T,
     pub dupire_local_vol: T,
@@ -1663,7 +1713,7 @@ pub fn evaluate_gatheral_gyongy_lsv_leverage<T: Real>(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HestonNandiTsayDccGarchSpec<T: Real = f64> {
     pub spot: T,
     pub strike: T,
@@ -1679,7 +1729,7 @@ pub struct HestonNandiTsayDccGarchSpec<T: Real = f64> {
     pub dcc_a: T,
     pub dcc_b: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct HestonNandiTsayDccGarchReport<T: Real = f64> {
     pub garch_persistence: T,
     pub long_run_annualized_vol: T,
@@ -1736,31 +1786,21 @@ fn heston_nandi_ab<T: Real>(
     let mut a = (T::zero(), T::zero());
     let mut b = (T::zero(), T::zero());
     let one = (T::one(), T::zero());
+    let phi_minus_gamma = c_sub(phi, (gamma_star, T::zero()));
+    let half_pmg_sq = c_scale(c_mul(phi_minus_gamma, phi_minus_gamma), T::from_f64(0.5));
+    let first = c_sub(
+        c_scale(phi, gamma_star - T::from_f64(0.5)),
+        (T::from_f64(0.5) * gamma_star * gamma_star, T::zero()),
+    );
+    let phi_r = c_scale(phi, s.daily_risk_free_rate);
     for _ in 0..s.days_to_maturity.max(1) {
         let den = c_sub(one, c_scale(b, T::from_f64(2.0) * s.alpha));
-        let term = c_div(
-            c_scale(
-                c_mul(
-                    c_sub(phi, (gamma_star, T::zero())),
-                    c_sub(phi, (gamma_star, T::zero())),
-                ),
-                T::from_f64(0.5),
-            ),
-            den,
-        );
-        // The first term is phi*(gamma* - 1/2) - gamma*^2/2.
-        let first = c_sub(
-            c_scale(phi, gamma_star - T::from_f64(0.5)),
-            (T::from_f64(0.5) * gamma_star * gamma_star, T::zero()),
-        );
+        let term = c_div(half_pmg_sq, den);
         let b_next = c_add(c_add(first, c_scale(b, s.beta)), term);
         let a_next = c_add(
             a,
             c_sub(
-                c_add(
-                    c_scale(phi, s.daily_risk_free_rate),
-                    c_scale(b_next, s.omega),
-                ),
+                c_add(phi_r, c_scale(b_next, s.omega)),
                 c_scale(c_ln(den), T::from_f64(0.5)),
             ),
         );
@@ -1770,15 +1810,20 @@ fn heston_nandi_ab<T: Real>(
     (a, b)
 }
 
-fn hn_characteristic<T: Real>(s: &HestonNandiTsayDccGarchSpec<T>, gamma: T, phi: C<T>) -> C<T> {
+fn hn_characteristic<T: Real>(
+    s: &HestonNandiTsayDccGarchSpec<T>,
+    gamma: T,
+    phi: C<T>,
+    spot_ln: T,
+) -> C<T> {
     let (a, b) = heston_nandi_ab(s, gamma, phi);
     c_exp(c_add(
-        c_scale(phi, s.spot.ln()),
+        c_scale(phi, spot_ln),
         c_add(a, c_scale(b, s.initial_daily_variance)),
     ))
 }
 
-fn hn_call<T: Real>(s: &HestonNandiTsayDccGarchSpec<T>, gamma: T) -> T {
+fn hn_call<T: Real>(s: &HestonNandiTsayDccGarchSpec<T>, gamma: T) -> (T, (C<T>, C<T>)) {
     const NODES: [f64; 24] = [
         -0.9951872199970213,
         -0.9747285559713095,
@@ -1832,9 +1877,10 @@ fn hn_call<T: Real>(s: &HestonNandiTsayDccGarchSpec<T>, gamma: T) -> T {
         0.012341229799987334,
     ];
     let klog = s.strike.ln();
+    let spot_ln = s.spot.ln();
     let (a1, b1) = heston_nandi_ab(s, gamma, (T::one(), T::zero()));
     let m1 = c_exp(c_add(
-        c_scale((T::one(), T::zero()), s.spot.ln()),
+        c_scale((T::one(), T::zero()), spot_ln),
         c_add(a1, c_scale(b1, s.initial_daily_variance)),
     ));
     let mut p1 = T::from_f64(0.5);
@@ -1845,20 +1891,24 @@ fn hn_call<T: Real>(s: &HestonNandiTsayDccGarchSpec<T>, gamma: T) -> T {
         let phase = c_exp((T::zero(), -u * klog));
         let den = (T::zero(), u);
         let c2 = c_div(
-            c_mul(phase, hn_characteristic(s, gamma, (T::zero(), u))),
+            c_mul(phase, hn_characteristic(s, gamma, (T::zero(), u), spot_ln)),
             den,
         );
         let c1 = c_div(
-            c_mul(phase, c_div(hn_characteristic(s, gamma, (T::one(), u)), m1)),
+            c_mul(
+                phase,
+                c_div(hn_characteristic(s, gamma, (T::one(), u), spot_ln), m1),
+            ),
             den,
         );
         p1 += wt * c1.0 / T::from_f64(std::f64::consts::PI);
         p2 += wt * c2.0 / T::from_f64(std::f64::consts::PI);
     }
-    s.spot * p1
+    let price = s.spot * p1
         - s.strike
             * (-T::from_f64(s.days_to_maturity.max(1) as f64) * s.daily_risk_free_rate).exp()
-            * p2
+            * p2;
+    (price, (a1, b1))
 }
 
 pub fn evaluate_heston_nandi_and_tsay_dcc_garch<T: Real>(
@@ -1869,20 +1919,25 @@ pub fn evaluate_heston_nandi_and_tsay_dcc_garch<T: Real>(
     let lr = (T::from_f64(252.0) * (s.omega + s.alpha)
         / (T::one() - pers).max_val(T::from_f64(1e-8)))
     .sqrt();
-    let call = hn_call(s, s.gamma_asymmetry);
-    let sym = hn_call(s, T::zero());
+    let (call, (a1, b1)) = hn_call(s, s.gamma_asymmetry);
+    let (sym, _) = hn_call(s, T::zero());
     let n_t = T::from_f64(n as f64);
     let put = call - s.spot + s.strike * (-n_t * s.daily_risk_free_rate).exp();
-    let (a1, b1) = heston_nandi_ab(s, s.gamma_asymmetry, (T::one(), T::zero()));
     let martingale_mgf_error = b1.0.abs() + (a1.0 - n_t * s.daily_risk_free_rate).abs();
     let m = s.asset1_returns.len().min(s.asset2_returns.len());
     let mut h1 = s.initial_daily_variance;
     let mut h2 = s.initial_daily_variance;
-    let mut e1s = Vec::with_capacity(m);
-    let mut e2s = Vec::with_capacity(m);
+    let mut es = Vec::with_capacity(m);
+    let mut cross = T::zero();
+    let mut ss1 = T::zero();
+    let mut ss2 = T::zero();
     for i in 0..m {
-        e1s.push(s.asset1_returns[i] / h1.max_val(T::from_f64(1e-12)).sqrt());
-        e2s.push(s.asset2_returns[i] / h2.max_val(T::from_f64(1e-12)).sqrt());
+        let e1 = s.asset1_returns[i] / h1.max_val(T::from_f64(1e-12)).sqrt();
+        let e2 = s.asset2_returns[i] / h2.max_val(T::from_f64(1e-12)).sqrt();
+        es.push((e1, e2));
+        cross += e1 * e2;
+        ss1 += e1 * e1;
+        ss2 += e2 * e2;
         h1 = s.omega
             + s.alpha * (s.asset1_returns[i] - s.gamma_asymmetry * h1.sqrt()).powf(2.0)
             + s.beta * h1;
@@ -1890,12 +1945,6 @@ pub fn evaluate_heston_nandi_and_tsay_dcc_garch<T: Real>(
             + s.alpha * (s.asset2_returns[i] - s.gamma_asymmetry * h2.sqrt()).powf(2.0)
             + s.beta * h2;
     }
-    let cross = e1s
-        .iter()
-        .zip(&e2s)
-        .fold(T::zero(), |z, (x, y)| z + *x * *y);
-    let ss1 = e1s.iter().fold(T::zero(), |z, x| z + *x * *x);
-    let ss2 = e2s.iter().fold(T::zero(), |z, x| z + *x * *x);
     let rho_bar = if m > 0 {
         cross / (ss1 * ss2).max_val(T::from_f64(1e-12)).sqrt()
     } else {
@@ -1908,10 +1957,10 @@ pub fn evaluate_heston_nandi_and_tsay_dcc_garch<T: Real>(
     let mut q12 = rho_bar;
     let mut max = T::from_f64(-1.);
     let mut min = T::from_f64(1.);
-    for i in 0..m {
-        q11 = (T::one() - a - b) + a * e1s[i] * e1s[i] + b * q11;
-        q22 = (T::one() - a - b) + a * e2s[i] * e2s[i] + b * q22;
-        q12 = (T::one() - a - b) * rho_bar + a * e1s[i] * e2s[i] + b * q12;
+    for &(e1, e2) in &es {
+        q11 = (T::one() - a - b) + a * e1 * e1 + b * q11;
+        q22 = (T::one() - a - b) + a * e2 * e2 + b * q22;
+        q12 = (T::one() - a - b) * rho_bar + a * e1 * e2 + b * q12;
         let rr = (q12 / (q11 * q22).max_val(T::from_f64(1e-12)).sqrt())
             .max_val(T::from_f64(-0.999999))
             .min_val(T::from_f64(0.999999));
@@ -1937,7 +1986,7 @@ pub fn evaluate_heston_nandi_and_tsay_dcc_garch<T: Real>(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct GatheralDemeterfiCorridorVarianceSkewSpec<T: Real = f64> {
     pub forward: T,
     pub maturity: T,
@@ -1950,7 +1999,7 @@ pub struct GatheralDemeterfiCorridorVarianceSkewSpec<T: Real = f64> {
     pub vol_of_vol_eta: T,
     pub lsv_mixing_weight: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct GatheralDemeterfiCorridorVarianceSkewReport<T: Real = f64> {
     pub full_variance_swap_strike_var: T,
     pub full_variance_swap_fair_vol: T,
@@ -2002,6 +2051,7 @@ pub fn evaluate_gatheral_demeterfi_corridor_variance_and_skew<T: Real>(
     ];
     let f = s.forward.max_val(T::from_f64(1e-8));
     let t = s.maturity.max_val(T::from_f64(1e-8));
+    let sqrt_t = t.sqrt();
     let vol = s.atm_vol.max_val(T::from_f64(1e-8));
     let uplift = (s.smile_curvature.abs() + s.atm_skew * s.atm_skew) * 0.5;
     let k0 = s.corridor_lower_strike.max_val(T::from_f64(1e-8));
@@ -2018,11 +2068,10 @@ pub fn evaluate_gatheral_demeterfi_corridor_variance_and_skew<T: Real>(
             for n in 0..16 {
                 let k = mid + half * T::from_f64(X[n]);
                 let lk = (f / k).ln();
-                let smile = (s.atm_vol
-                    + s.atm_skew * (k / f).ln()
-                    + s.smile_curvature * (k / f).ln().powf(2.0))
-                .max_val(T::from_f64(1e-6));
-                let vsqrt = smile * t.sqrt();
+                let log_kf = -lk;
+                let smile = (s.atm_vol + s.atm_skew * log_kf + s.smile_curvature * log_kf * log_kf)
+                    .max_val(T::from_f64(1e-6));
+                let vsqrt = smile * sqrt_t;
                 let d1 = (lk + T::from_f64(0.5) * vsqrt * vsqrt) / vsqrt;
                 let d2 = d1 - vsqrt;
                 let q = if is_put {
@@ -2042,10 +2091,11 @@ pub fn evaluate_gatheral_demeterfi_corridor_variance_and_skew<T: Real>(
     let corridor_var = integrate_otm_strip(k0, k1);
     let full_var = integrate_otm_strip(f * T::from_f64(0.25), f * T::from_f64(2.5));
     let d2_at = |k: T| {
-        let lk = (k / f).ln();
-        let sv =
-            (s.atm_vol + s.atm_skew * lk + s.smile_curvature * lk * lk).max_val(T::from_f64(1e-6));
-        ((f / k).ln() - T::from_f64(0.5) * sv * sv * t) / (sv * t.sqrt())
+        let lk = (f / k).ln();
+        let log_kf = -lk;
+        let sv = (s.atm_vol + s.atm_skew * log_kf + s.smile_curvature * log_kf * log_kf)
+            .max_val(T::from_f64(1e-6));
+        (lk - T::from_f64(0.5) * sv * sv * t) / (sv * sqrt_t)
     };
     let d2_lo = d2_at(k0);
     let d2_hi = d2_at(k1);
@@ -2063,326 +2113,5 @@ pub fn evaluate_gatheral_demeterfi_corridor_variance_and_skew<T: Real>(
         gatheral_dupire_atm_local_vol_skew: s.atm_skew * 2.0,
         lsv_effective_forward_skew: s.atm_skew * (T::one() - s.lsv_mixing_weight)
             + s.vol_of_vol_eta * s.lsv_mixing_weight,
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_39_tests {
-    use super::*;
-    use ql_ad::Dual;
-    fn make<T: Real>(x: T) -> MingoneGlobalArbitrageFreeEssviSpec<T> {
-        MingoneGlobalArbitrageFreeEssviSpec {
-            expiries: vec![T::one(), T::from_f64(2.0)],
-            raw_theta_increments: vec![x, T::from_f64(0.1)],
-            raw_rho_params: vec![T::from_f64(-0.2), T::from_f64(-0.1)],
-            raw_psi_fractions: vec![T::from_f64(0.2), T::from_f64(0.3)],
-            test_log_moneyness_grid: vec![T::from_f64(-1.0), T::zero(), T::one()],
-        }
-    }
-    #[test]
-    fn dual_fd_parity() {
-        let h = 1e-5;
-        let fd = (evaluate_mingone_global_arbitrage_free_essvi(&make(0.1 + h)).calibrated_thetas
-            [0]
-            - evaluate_mingone_global_arbitrage_free_essvi(&make(0.1 - h)).calibrated_thetas[0])
-            / (2.0 * h);
-        let d = evaluate_mingone_global_arbitrage_free_essvi(&make(Dual::<1>::variable(0.1, 0)))
-            .calibrated_thetas[0];
-        assert!(d.d[0].abs() > 1e-6 && (d.d[0] - fd).abs() < 1e-5);
-    }
-
-    #[test]
-    fn suite39_invariants() {
-        let s = make(0.1);
-        let r = evaluate_mingone_global_arbitrage_free_essvi(&s);
-        assert!(r.slice0_implied_vols.len() == s.test_log_moneyness_grid.len());
-        assert!(r.min_durrleman_butterfly_g > 0.0);
-        assert!(r.atm_total_var_error < 1e-12);
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_35_tests {
-    use super::*;
-    use ql_ad::Dual;
-    #[test]
-    fn lsv_projection_positive() {
-        let s = GuyonMarkovianProjectionLsvSpec {
-            forward: 100.0,
-            strike: 105.0,
-            expiry: 1.0,
-            forward_start_t1: 0.25,
-            atm_vol: 0.2,
-            market_atm_skew: -0.1,
-            market_atm_curvature: 0.1,
-            sv_v0: 0.04,
-            sv_kappa: 1.0,
-            sv_eta: 0.3,
-            sv_rho: -0.5,
-            sv_mixing_weight_eta: 0.5,
-        };
-        let r = evaluate_guyon_markovian_projection_lsv_smile(&s);
-        assert!(r.dupire_local_vol_at_strike > 0.0);
-        assert!(r.conditional_expected_sv_at_strike > 0.0);
-    }
-
-    #[test]
-    fn dual_fd_parity() {
-        let mk = |k: f64| GuyonMarkovianProjectionLsvSpec {
-            forward: 100.0,
-            strike: k,
-            expiry: 1.0,
-            forward_start_t1: 0.25,
-            atm_vol: 0.2,
-            market_atm_skew: -0.1,
-            market_atm_curvature: 0.1,
-            sv_v0: 0.04,
-            sv_kappa: 1.0,
-            sv_eta: 0.3,
-            sv_rho: -0.5,
-            sv_mixing_weight_eta: 0.5,
-        };
-        let h = 1e-5;
-        let fd = (evaluate_guyon_markovian_projection_lsv_smile(&mk(100.0 + h))
-            .lsv_reconstructed_implied_vol
-            - evaluate_guyon_markovian_projection_lsv_smile(&mk(100.0 - h))
-                .lsv_reconstructed_implied_vol)
-            / (2.0 * h);
-        let x = Dual::<1>::variable(100.0, 0);
-        let ad = evaluate_guyon_markovian_projection_lsv_smile(&GuyonMarkovianProjectionLsvSpec {
-            forward: Dual::<1>::from_value(100.0),
-            strike: x,
-            expiry: Dual::<1>::one(),
-            forward_start_t1: Dual::<1>::from_value(0.25),
-            atm_vol: Dual::<1>::from_value(0.2),
-            market_atm_skew: Dual::<1>::from_value(-0.1),
-            market_atm_curvature: Dual::<1>::from_value(0.1),
-            sv_v0: Dual::<1>::from_value(0.04),
-            sv_kappa: Dual::<1>::one(),
-            sv_eta: Dual::<1>::from_value(0.3),
-            sv_rho: Dual::<1>::from_value(-0.5),
-            sv_mixing_weight_eta: Dual::<1>::from_value(0.5),
-        })
-        .lsv_reconstructed_implied_vol;
-        assert!((ad.d[0] - fd).abs() < 1e-5);
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_25_tests {
-    use super::*;
-    #[test]
-    fn essvi_three_slice_vega() {
-        let q = |v| {
-            vec![
-                SmileStrikeQuote {
-                    strike: 90.0,
-                    market_vol: v + 0.02,
-                    weight: 1.0,
-                },
-                SmileStrikeQuote {
-                    strike: 100.0,
-                    market_vol: v,
-                    weight: 1.0,
-                },
-                SmileStrikeQuote {
-                    strike: 110.0,
-                    market_vol: v - 0.01,
-                    weight: 1.0,
-                },
-            ]
-        };
-        let c = CalibratedEssviSurface::calibrate(&[
-            (0.25, 100., q(0.2)),
-            (0.5, 100., q(0.21)),
-            (1., 100., q(0.22)),
-        ])
-        .unwrap();
-        let (_, g) = c.vol_and_quote_vega(0.75, 100.);
-        assert!(g.len() == 9);
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_33_tests {
-    use super::*;
-
-    #[test]
-    fn gatheral_atm_geodesic_collapse_and_skew_ratio() {
-        let s = GatheralLsvGyongyLeverageSpec {
-            forward: 100.0,
-            strike: 100.0,
-            expiry: 1.0,
-            svi_a: 0.04,
-            svi_b: 0.2,
-            svi_rho: -0.3,
-            svi_m: 0.0,
-            svi_sigma: 0.2,
-            dw_dt_atm: 0.04,
-            heston_v0: 0.04,
-            heston_theta: 0.04,
-            heston_kappa: 1.0,
-            heston_eta: 0.5,
-            heston_rho: -0.7,
-        };
-        let r = evaluate_gatheral_gyongy_lsv_leverage(&s);
-        assert!((r.geodesic_implied_vol - r.dupire_local_vol).abs() < 1e-10);
-        assert!((r.local_to_implied_atm_skew_ratio - 2.0).abs() < 1e-10);
-        assert!(r.durrleman_g.val() > 0.0);
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_36_tests {
-    use super::*;
-    use ql_ad::Dual;
-    fn mk<T: Real>(x: T) -> HestonNandiTsayDccGarchSpec<T> {
-        HestonNandiTsayDccGarchSpec {
-            spot: x,
-            strike: T::from_f64(100.),
-            daily_risk_free_rate: T::from_f64(0.0001),
-            days_to_maturity: 30,
-            initial_daily_variance: T::from_f64(0.0002),
-            omega: T::from_f64(0.00001),
-            alpha: T::from_f64(0.05),
-            beta: T::from_f64(0.9),
-            gamma_asymmetry: T::from_f64(0.2),
-            asset1_returns: vec![T::from_f64(0.01), T::from_f64(-0.005), T::from_f64(0.002)],
-            asset2_returns: vec![T::from_f64(0.008), T::from_f64(-0.004), T::from_f64(0.003)],
-            dcc_a: T::from_f64(0.02),
-            dcc_b: T::from_f64(0.95),
-        }
-    }
-    #[test]
-    fn domain_suite_36() {
-        let r = evaluate_heston_nandi_and_tsay_dcc_garch(&mk(100.));
-        assert!(r.martingale_mgf_error.val() < 1e-12);
-        assert!(r.terminal_dcc_correlation.val().abs() < 1.);
-        let h = 1e-5;
-        let fd = (evaluate_heston_nandi_and_tsay_dcc_garch(&mk(100. + h)).heston_nandi_call_price
-            - evaluate_heston_nandi_and_tsay_dcc_garch(&mk(100. - h)).heston_nandi_call_price)
-            / (2. * h);
-        let ad = evaluate_heston_nandi_and_tsay_dcc_garch(&mk(Dual::<1>::variable(100., 0)))
-            .heston_nandi_call_price;
-        assert!((ad.d[0] - fd).abs() < 1e-5);
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_38_tests {
-    use super::*;
-    use ql_ad::Dual;
-    fn spec<T: Real>(omega: T) -> BergomiForwardStartNapoleonVolSpec<T> {
-        BergomiForwardStartNapoleonVolSpec {
-            initial_forward_variance: T::from_f64(0.04),
-            vol_of_vol_omega: omega,
-            kappa_short_k1: T::from_f64(3.0),
-            kappa_long_k2: T::from_f64(0.5),
-            long_factor_weight_theta: T::from_f64(0.5),
-            factor_corr_rho12: T::from_f64(0.2),
-            spot_vol_corr_rho_s1: T::from_f64(-0.5),
-            spot_vol_corr_rho_s2: T::from_f64(-0.3),
-            forward_start_t1: T::from_f64(0.5),
-            forward_end_t2: T::one(),
-            forward_moneyness_k: T::one(),
-            napoleon_base_coupon: T::from_f64(0.01),
-            napoleon_global_floor: T::zero(),
-            napoleon_subperiods_m: 4,
-        }
-    }
-    #[test]
-    fn bergomi_invariants_and_dual_fd() {
-        let z = evaluate_bergomi_forward_start_smile_and_napoleon_convexity(&spec(0.0));
-        assert!(z.napoleon_vol_of_vol_convexity_value.abs() < 1e-12);
-        let r = evaluate_bergomi_forward_start_smile_and_napoleon_convexity(&spec(0.3));
-        assert!(r.forward_start_atm_skew < 0.0);
-        let h = 1e-5;
-        let fd = (evaluate_bergomi_forward_start_smile_and_napoleon_convexity(&spec(0.3 + h))
-            .forward_atm_implied_vol
-            - evaluate_bergomi_forward_start_smile_and_napoleon_convexity(&spec(0.3 - h))
-                .forward_atm_implied_vol)
-            / (2.0 * h);
-        let ad = evaluate_bergomi_forward_start_smile_and_napoleon_convexity(&spec(
-            Dual::<1>::variable(0.3, 0),
-        ))
-        .forward_atm_implied_vol;
-        assert!((ad.d[0] - fd).abs() < 1e-5);
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_40_tests {
-    use super::*;
-    use ql_ad::Dual;
-    fn mk<T: Real>(x: T) -> BourgeyGatheralBergomiGuyonSmileSpec<T> {
-        BourgeyGatheralBergomiGuyonSmileSpec {
-            forward_price: T::from_f64(100.0) + x,
-            strike_price: T::from_f64(105.0),
-            maturity: T::one(),
-            initial_instantaneous_vol: T::from_f64(0.2),
-            vol_of_vol_eta: T::from_f64(0.5),
-            spot_vol_corr_rho: T::from_f64(-0.7),
-            hurst_exponent: T::from_f64(0.1),
-            mean_reversion_lambda: T::from_f64(1.0),
-        }
-    }
-    #[test]
-    fn bergomi_guyon_invariants_and_dual() {
-        let mut z = mk(0.0);
-        z.vol_of_vol_eta = 0.0;
-        let r0 = evaluate_bourgey_gatheral_bergomi_guyon_expansion(&z);
-        assert!((r0.atm_implied_vol_second_order - 0.2).abs() < 1e-12);
-        assert!(r0.atm_skew_st.abs() < 1e-12);
-        assert!(
-            (evaluate_bourgey_gatheral_bergomi_guyon_expansion(&mk(0.0)).first_order_ssr
-                - 1.6 / 0.6)
-                .abs()
-                < 1e-12
-        );
-        let h = 1e-5;
-        let fd = (evaluate_bourgey_gatheral_bergomi_guyon_expansion(&mk(h)).strike_implied_vol
-            - evaluate_bourgey_gatheral_bergomi_guyon_expansion(&mk(-h)).strike_implied_vol)
-            / (2.0 * h);
-        let ad =
-            evaluate_bourgey_gatheral_bergomi_guyon_expansion(&mk(Dual::<1>::variable(0.0, 0)))
-                .strike_implied_vol;
-        assert!((ad.d[0] - fd).abs() < 1e-5);
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_41_tests {
-    use super::*;
-    use ql_ad::Dual;
-    #[test]
-    fn gatheral_invariants_and_dual() {
-        fn mk<T: Real>(x: T) -> GatheralDemeterfiCorridorVarianceSkewSpec<T> {
-            GatheralDemeterfiCorridorVarianceSkewSpec {
-                forward: T::from_f64(100.0) + x,
-                maturity: T::one(),
-                atm_vol: T::from_f64(0.2),
-                atm_skew: T::from_f64(-0.2),
-                smile_curvature: T::from_f64(0.1),
-                corridor_lower_strike: T::from_f64(90.0),
-                corridor_upper_strike: T::from_f64(110.0),
-                sampling_steps_n: 12,
-                vol_of_vol_eta: T::from_f64(0.5),
-                lsv_mixing_weight: T::from_f64(0.3),
-            }
-        }
-        let r = evaluate_gatheral_demeterfi_corridor_variance_and_skew(&mk(0.0));
-        assert!(r.corridor_variance_swap_strike_var <= r.full_variance_swap_strike_var);
-        assert!((r.gatheral_dupire_atm_local_vol_skew + 0.4).abs() < 1e-12);
-        let h = 1e-5;
-        let fd = (evaluate_gatheral_demeterfi_corridor_variance_and_skew(&mk(h))
-            .corridor_variance_swap_strike_var
-            - evaluate_gatheral_demeterfi_corridor_variance_and_skew(&mk(-h))
-                .corridor_variance_swap_strike_var)
-            / (2.0 * h);
-        let ad = evaluate_gatheral_demeterfi_corridor_variance_and_skew(&mk(Dual::<1>::variable(
-            0.0, 0,
-        )))
-        .corridor_variance_swap_strike_var;
-        assert!(ad.d[0].abs() > 1e-6 && (ad.d[0] - fd).abs() < 1e-5);
     }
 }

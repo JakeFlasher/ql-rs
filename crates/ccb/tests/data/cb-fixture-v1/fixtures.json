@@ -1,0 +1,46 @@
+{
+  "fixtures": [
+    {
+      "conversion_ratio": 0.0,
+      "coupon_rate": 0.02,
+      "expected_behavior": "invariant",
+      "face": 100.0,
+      "fixture_id": "ql-zero-conversion-limit",
+      "maturity": 1.0,
+      "target": "plain-bond-limit"
+    },
+    {
+      "conversion_ratio": 10.0,
+      "coupon_rate": 0.0,
+      "expected_behavior": "numeric",
+      "face": 100.0,
+      "fixture_id": "ql-zero-coupon-convertible-call",
+      "maturity": 1.0,
+      "target": "vanilla-call-plus-redemption-limit"
+    },
+    {
+      "expected_behavior": "typed_error",
+      "fixture_id": "ql-floating-coupon-capability",
+      "target": "unsupported-floating-fixing"
+    },
+    {
+      "expected_behavior": "numeric",
+      "fixture_id": "ql-dividend-settlement-boundary",
+      "target": "future-dividend-only"
+    },
+    {
+      "expected_behavior": "typed_error",
+      "fixture_id": "ql-nonfinite-regression",
+      "target": "non-finite-result-rejected"
+    }
+  ],
+  "license": "QuantLib",
+  "locale": "C",
+  "quantlib_commit": "bf35b19a4f3ffdfa2dcb2f0b48a82ef8a675371b",
+  "retrieval_date": "2026-10-29",
+  "rust_model_id": "cb-tf-lattice-v1",
+  "schema": "cb-fixture/v1",
+  "seed": 0,
+  "timezone": "Asia/Shanghai",
+  "transformation": "synthetic redistribution-cleared compatibility cases"
+}

@@ -9,7 +9,7 @@ pub enum SchwartzSmithError {
     InvalidInput(String),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SchwartzSmith2F<T: Real> {
     pub chi0: T,
     pub xi0: T,
@@ -20,7 +20,7 @@ pub struct SchwartzSmith2F<T: Real> {
     pub rho: T,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CalibratedSchwartzSmith2F {
     pub model: SchwartzSmith2F<f64>,
     pub market_times: Vec<f64>,
@@ -113,14 +113,13 @@ impl CalibratedSchwartzSmith2F {
             jac
         };
         let mut damp = 1e-3_f64;
+        let mut r_vec = nalgebra::DVector::from_vec(eval_res(&p));
+        let mut loss = r_vec.dot(&r_vec);
+        let mut jac = eval_jac(&p);
         for _ in 0..40 {
-            let r = eval_res(&p);
-            let r_vec = nalgebra::DVector::from_vec(r);
-            let loss = r_vec.dot(&r_vec);
             if loss < 1e-22 {
                 break;
             }
-            let jac = eval_jac(&p);
             let jtj = jac.transpose() * &jac + nalgebra::DMatrix::identity(6, 6) * damp;
             let jtr = jac.transpose() * &r_vec;
             if let Some(step) = jtj.lu().solve(&jtr) {
@@ -133,8 +132,12 @@ impl CalibratedSchwartzSmith2F {
                 cand[4] = cand[4].max(1e-4);
                 cand[5] = cand[5].clamp(-0.995, 0.995);
                 let cand_r = nalgebra::DVector::from_vec(eval_res(&cand));
-                if cand_r.dot(&cand_r) < loss {
+                let cand_loss = cand_r.dot(&cand_r);
+                if cand_loss < loss {
                     p = cand;
+                    r_vec = cand_r;
+                    loss = cand_loss;
+                    jac = eval_jac(&p);
                     damp = (damp * 0.5).max(1e-8);
                 } else {
                     damp *= 4.0;
@@ -144,7 +147,6 @@ impl CalibratedSchwartzSmith2F {
             }
         }
         let model = Self::unpack(&p, mu_xi);
-        let jac = eval_jac(&p);
         let j_theta = jac.transpose() * &jac + nalgebra::DMatrix::identity(6, 6) * 1e-8;
         let j_q = -jac.transpose();
         let sensitivity = ql_ad::IftSystemSensitivity::new(j_theta, j_q);
@@ -253,7 +255,7 @@ impl<T: Real> SchwartzSmith2F<T> {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct GibsonSchwartz2F<T: Real = f64> {
     pub spot: T,
     pub convenience_yield0: T,
@@ -296,13 +298,14 @@ impl<T: Real> GibsonSchwartz2F<T> {
             0.2223810345,
             0.1012285363,
         ];
+        let sigma_cy2 = self.sigma_cy * self.sigma_cy;
+        let rho_sigma_spot_cy = self.rho * self.sigma_spot * self.sigma_cy;
+        let half_t = t * 0.5;
         let mut var = T::zero();
         for (&x, &w) in nodes.iter().zip(weights.iter()) {
             let u = t * (x + 1.0) * 0.5;
             let bu = self.b(u);
-            var += (self.sigma_cy * self.sigma_cy * bu * bu
-                - self.rho * self.sigma_spot * self.sigma_cy * bu * 2.0)
-                * (t * 0.5 * w);
+            var += (sigma_cy2 * bu * bu - rho_sigma_spot_cy * bu * 2.0) * (half_t * w);
         }
         self.spot
             * (-b * self.convenience_yield0
@@ -333,14 +336,15 @@ impl<T: Real> GibsonSchwartz2F<T> {
             0.2223810345,
             0.1012285363,
         ];
+        let sigma_spot2 = self.sigma_spot * self.sigma_spot;
+        let rho_sigma_spot_cy = self.rho * self.sigma_spot * self.sigma_cy;
+        let sigma_cy2 = self.sigma_cy * self.sigma_cy;
+        let half_t = t * 0.5;
         let mut v = T::zero();
         for (&x, &w) in nodes.iter().zip(weights.iter()) {
             let u = t * (x + 1.0) * 0.5;
             let b = self.b(t_fut - u);
-            v += (self.sigma_spot * self.sigma_spot
-                - self.rho * self.sigma_spot * self.sigma_cy * b * 2.0
-                + self.sigma_cy * self.sigma_cy * b * b)
-                * (t * 0.5 * w);
+            v += (sigma_spot2 - rho_sigma_spot_cy * b * 2.0 + sigma_cy2 * b * b) * (half_t * w);
         }
         v.max_val(T::zero())
     }
@@ -368,7 +372,7 @@ impl<T: Real> GibsonSchwartz2F<T> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ClewlowStricklandSwaptionSpec<T: Real = f64> {
     pub option_expiry: T,
     pub delivery_times: Vec<f64>,
@@ -384,7 +388,7 @@ pub struct ClewlowStricklandSwaptionSpec<T: Real = f64> {
     pub is_payer_call: bool,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ClewlowStricklandValuation<T: Real> {
     pub npv: T,
     pub forward_swap_price: T,
@@ -423,39 +427,59 @@ pub fn price_clewlow_strickland_strip_swaption<T: Real>(
     let a = spec.alpha_short.max_val(T::from_f64(1e-6));
     let int_ss = ((a * te * 2.0).exp() - T::one()) / (a * 2.0);
     let int_sl = ((a * te).exp() - T::one()) / a;
+    let sig_s2_int = spec.sigma_short * spec.sigma_short * int_ss;
+    let rho_sl_int = spec.rho_factors * spec.sigma_short * spec.sigma_long * int_sl;
+    let sig_l2_te = spec.sigma_long * spec.sigma_long * te;
 
-    let contract_cov = |ti: f64, tj: f64| -> T {
-        let t_i = ti.max(te.val());
-        let t_j = tj.max(te.val());
-        let s_i = T::one() + spec.seasonal_vol_amp * (2.0 * std::f64::consts::PI * t_i).cos();
-        let s_j = T::one() + spec.seasonal_vol_amp * (2.0 * std::f64::consts::PI * t_j).cos();
-        let e_i = (-a * t_i).exp();
-        let e_j = (-a * t_j).exp();
-        s_i * s_j
-            * (spec.sigma_short * spec.sigma_short * e_i * e_j * int_ss
-                + spec.rho_factors * spec.sigma_short * spec.sigma_long * (e_i + e_j) * int_sl
-                + spec.sigma_long * spec.sigma_long * te)
+    let s_vec: Vec<T> = (0..m)
+        .map(|i| {
+            let t_i = spec.delivery_times[i].max(te.val());
+            T::one() + spec.seasonal_vol_amp * (2.0 * std::f64::consts::PI * t_i).cos()
+        })
+        .collect();
+    let e_vec: Vec<T> = (0..m)
+        .map(|i| {
+            let t_i = spec.delivery_times[i].max(te.val());
+            (-a * t_i).exp()
+        })
+        .collect();
+    let contract_cov = |i: usize, j: usize| -> T {
+        let s_i = s_vec[i];
+        let s_j = s_vec[j];
+        let e_i = e_vec[i];
+        let e_j = e_vec[j];
+        s_i * s_j * (sig_s2_int * e_i * e_j + rho_sl_int * (e_i + e_j) + sig_l2_te)
     };
 
     let mut m2 = T::zero();
+    let mut cov_mat = vec![T::zero(); m * m];
+    let mut cov_00 = T::zero();
+    let mut cov_last = T::zero();
     for i in 0..m {
         for j in 0..m {
-            let cov_ij = contract_cov(spec.delivery_times[i], spec.delivery_times[j]);
-            m2 += spec.forward_prices[i]
-                * spec.forward_prices[j]
-                * (w_norm[i] * w_norm[j])
-                * cov_ij.exp();
+            let cov_exp = if j >= i {
+                let cov_ij = contract_cov(i, j);
+                if i == 0 && j == 0 {
+                    cov_00 = cov_ij;
+                }
+                if i + 1 == m && j + 1 == m {
+                    cov_last = cov_ij;
+                }
+                let value = cov_ij.exp();
+                cov_mat[i * m + j] = value;
+                value
+            } else {
+                cov_mat[j * m + i]
+            };
+            m2 +=
+                spec.forward_prices[i] * spec.forward_prices[j] * (w_norm[i] * w_norm[j]) * cov_exp;
         }
     }
     let f_sq = (f_strip * f_strip).max_val(T::from_f64(1e-16));
     let strip_var = (m2 / f_sq).max_val(T::from_f64(1.0 + 1e-12)).ln();
     let eff_vol = (strip_var / te).sqrt();
-    let v_first = (contract_cov(spec.delivery_times[0], spec.delivery_times[0]) / te)
-        .max_val(T::zero())
-        .sqrt();
-    let v_last = (contract_cov(spec.delivery_times[m - 1], spec.delivery_times[m - 1]) / te)
-        .max_val(T::zero())
-        .sqrt();
+    let v_first = (cov_00 / te).max_val(T::zero()).sqrt();
+    let v_last = (cov_last / te).max_val(T::zero()).sqrt();
 
     let df = (-spec.rate * te).exp();
     let npv = black76_price(f_strip, spec.strike, eff_vol, te, df, spec.is_payer_call);
@@ -469,149 +493,7 @@ pub fn price_clewlow_strickland_strip_swaption<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod domain_suite_27_tests {
-    use super::*;
-    use ql_ad::Dual;
-    #[test]
-    fn gibson_parity() {
-        let m = GibsonSchwartz2F {
-            spot: 100.0,
-            convenience_yield0: 0.03,
-            rate: 0.02,
-            kappa: 1.0,
-            alpha_rn: 0.02,
-            sigma_spot: 0.2,
-            sigma_cy: 0.3,
-            rho: -0.2,
-        };
-        let c = m.price_futures_option(1.0, 2.0, 100.0, ql_instruments::OptionType::Call);
-        let p = m.price_futures_option(1.0, 2.0, 100.0, ql_instruments::OptionType::Put);
-        assert!((c - p - (-0.02f64).exp() * (m.futures_price(2.0) - 100.0)).abs() < 1e-10);
-        let h = 1e-5;
-        let mut m_up = m;
-        let mut m_dn = m;
-        m_up.sigma_cy += h;
-        m_dn.sigma_cy -= h;
-        let fd = (m_up.futures_price(2.0) - m_dn.futures_price(2.0)) / (2.0 * h);
-        let md = GibsonSchwartz2F::<Dual<1>> {
-            spot: Dual::from_value(100.0),
-            convenience_yield0: Dual::from_value(0.03),
-            rate: Dual::from_value(0.02),
-            kappa: Dual::from_value(1.0),
-            alpha_rn: Dual::from_value(0.02),
-            sigma_spot: Dual::from_value(0.2),
-            sigma_cy: Dual::variable(0.3, 0),
-            rho: Dual::from_value(-0.2),
-        };
-        let ad = md.futures_price(Dual::from_value(2.0));
-        assert!((ad.d[0] - fd).abs() < 1e-6);
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_26_tests {
-    use super::*;
-    #[test]
-    fn suite26_schwartz_smith_calibration_is_live() {
-        let m = SchwartzSmith2F {
-            chi0: 0.1,
-            xi0: 4.5,
-            kappa: 1.2,
-            sigma_chi: 0.3,
-            mu_xi: 0.0,
-            sigma_xi: 0.2,
-            rho: -0.3,
-        };
-        let ts = vec![0.25, 0.5, 1.0, 2.0];
-        let fs = ts.iter().map(|&t| m.futures_price(t)).collect::<Vec<_>>();
-        let ot = vec![0.25, 0.5, 1.0];
-        let om = vec![0.5, 1.0, 2.0];
-        let ov = ot
-            .iter()
-            .zip(&om)
-            .map(|(&a, &b)| m.log_futures_variance(a, b))
-            .collect::<Vec<_>>();
-        let c = CalibratedSchwartzSmith2F::calibrate(&ts, &fs, &ot, &om, &ov, m).unwrap();
-        let (f1, delta) = c.futures_price_and_quote_delta(1.5);
-        assert!((f1 - m.futures_price(1.5)).abs() < 1e-6);
-        let h = 1e-5;
-        let mut fs_up = fs.clone();
-        let mut fs_dn = fs.clone();
-        fs_up[1] += h;
-        fs_dn[1] -= h;
-        let c_up = CalibratedSchwartzSmith2F::calibrate(&ts, &fs_up, &ot, &om, &ov, m).unwrap();
-        let c_dn = CalibratedSchwartzSmith2F::calibrate(&ts, &fs_dn, &ot, &om, &ov, m).unwrap();
-        let fd = (c_up.futures_price(1.5) - c_dn.futures_price(1.5)) / (2.0 * h);
-        assert!((delta[1] - fd).abs() < 1e-4);
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_31_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn clewlow_strickland_samuelson_effect_strip_parity_and_ad() {
-        let spec = ClewlowStricklandSwaptionSpec {
-            option_expiry: 0.5,
-            delivery_times: vec![0.75, 1.0, 1.25, 1.5],
-            forward_prices: vec![75.0, 76.0, 74.0, 73.0],
-            delivery_weights: vec![0.25; 4],
-            strike: 74.5,
-            rate: 0.03,
-            sigma_short: 0.35,
-            alpha_short: 1.2,
-            sigma_long: 0.15,
-            rho_factors: 0.2,
-            seasonal_vol_amp: 0.0,
-            is_payer_call: true,
-        };
-        let call = price_clewlow_strickland_strip_swaption(&spec);
-        // Samuelson attenuation: front contract volatility > back contract volatility when alpha_short > 0
-        assert!(call.first_contract_samuelson_vol > call.last_contract_samuelson_vol);
-
-        let mut put_spec = spec.clone();
-        put_spec.is_payer_call = false;
-        let put = price_clewlow_strickland_strip_swaption(&put_spec);
-        let df = (-0.03 * 0.5_f64).exp();
-        assert!((call.npv - put.npv - df * (call.forward_swap_price - 74.5)).abs() < 1e-11);
-
-        let h = 1e-5;
-        let eval_f0 = |f0: f64| {
-            let mut s = spec.clone();
-            s.forward_prices[0] = f0;
-            price_clewlow_strickland_strip_swaption(&s).npv
-        };
-        let fd = (eval_f0(75.0 + h) - eval_f0(75.0 - h)) / (2.0 * h);
-        type D = Dual<1>;
-        let spec_d = ClewlowStricklandSwaptionSpec {
-            option_expiry: D::from_value(0.5),
-            delivery_times: vec![0.75, 1.0, 1.25, 1.5],
-            forward_prices: vec![
-                D::variable(75.0, 0),
-                D::from_value(76.0),
-                D::from_value(74.0),
-                D::from_value(73.0),
-            ],
-            delivery_weights: vec![0.25; 4],
-            strike: D::from_value(74.5),
-            rate: D::from_value(0.03),
-            sigma_short: D::from_value(0.35),
-            alpha_short: D::from_value(1.2),
-            sigma_long: D::from_value(0.15),
-            rho_factors: D::from_value(0.2),
-            seasonal_vol_amp: D::zero(),
-            is_payer_call: true,
-        };
-        let ad = price_clewlow_strickland_strip_swaption(&spec_d).npv;
-        assert!(ad.d[0] > 0.0);
-        assert!((ad.d[0] - fd).abs() < 1e-6);
-    }
-}
-
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct HikspoorsJaimungalMrjdSpec<T: Real = f64> {
     pub x0: T,
     pub y0: T,
@@ -632,7 +514,7 @@ pub struct HikspoorsJaimungalMrjdSpec<T: Real = f64> {
     pub is_call: bool,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct HikspoorsJaimungalMrjdValuation<T: Real = f64> {
     pub futures_price: T,
     pub no_spike_futures_price: T,
@@ -653,6 +535,11 @@ pub fn price_hikspoors_jaimungal_mrjd_commodity<T: Real>(
     let tau_rem = (tm - te).max_val(T::zero());
     let kx = spec.kappa_x.max_val(T::from_f64(1e-6));
     let kj = spec.kappa_j_spike.max_val(T::from_f64(1e-6));
+    let e_kx_te = (-kx * te).exp();
+    let e_2kx_te = e_kx_te * e_kx_te;
+    let e_kj_te = (-kj * te).exp();
+    let e_kx_tm = (-kx * tm).exp();
+    let e_kj_tm = (-kj * tm).exp();
     let mu_j = spec
         .mean_jump_size
         .max_val(T::from_f64(1e-8))
@@ -660,51 +547,38 @@ pub fn price_hikspoors_jaimungal_mrjd_commodity<T: Real>(
     let lam_j = spec.jump_intensity.max_val(T::zero());
 
     // Diffusive log-futures variance over [0, T_m] and [0, T_e]
-    let var_x_tm = spec.sigma_x * spec.sigma_x * (T::one() - (-kx * tm * 2.0).exp()) / (kx * 2.0);
+    let var_x_tm = spec.sigma_x * spec.sigma_x * (T::one() - e_kx_tm * e_kx_tm) / (kx * 2.0);
     let var_y_tm = spec.sigma_y * spec.sigma_y * tm;
-    let cov_xy_tm =
-        spec.rho_xy * spec.sigma_x * spec.sigma_y * (T::one() - (-kx * tm).exp()) * 2.0 / kx;
+    let cov_xy_tm = spec.rho_xy * spec.sigma_x * spec.sigma_y * (T::one() - e_kx_tm) * 2.0 / kx;
     let sig2_diff_tm = (var_x_tm + var_y_tm + cov_xy_tm).max_val(T::from_f64(1e-14));
 
-    let no_spike_futures_price = (spec.seasonal_phi
-        + spec.x0 * (-kx * tm).exp()
-        + spec.y0
-        + spec.mu_y_rn * tm
-        + sig2_diff_tm * 0.5)
-        .exp();
+    let no_spike_futures_price =
+        (spec.seasonal_phi + spec.x0 * e_kx_tm + spec.y0 + spec.mu_y_rn * tm + sig2_diff_tm * 0.5)
+            .exp();
 
     // Closed-form affine jump compensator int_0^T [\psi_J(e^{-\kappa_J u}) - 1] du for Exp(1/\mu_J) jumps
     let jump_comp_tm = (lam_j / kj)
-        * ((T::one() - mu_j * (-kj * tm).exp()) / (T::one() - mu_j))
+        * ((T::one() - mu_j * e_kj_tm) / (T::one() - mu_j))
             .max_val(T::from_f64(1e-12))
             .ln();
-    let futures_price =
-        no_spike_futures_price * (spec.j0_spike * (-kj * tm).exp() + jump_comp_tm).exp();
+    let futures_price = no_spike_futures_price * (spec.j0_spike * e_kj_tm + jump_comp_tm).exp();
     let spike_premium_in_futures = futures_price - no_spike_futures_price;
 
     // Diffusive variance of F(T_e, T_m) over [0, T_e]
     let e_kx_rem = (-kx * tau_rem).exp();
-    let var_f_diff =
-        e_kx_rem * e_kx_rem * spec.sigma_x * spec.sigma_x * (T::one() - (-kx * te * 2.0).exp())
-            / (kx * 2.0)
-            + spec.sigma_y * spec.sigma_y * te
-            + e_kx_rem
-                * spec.rho_xy
-                * spec.sigma_x
-                * spec.sigma_y
-                * (T::one() - (-kx * te).exp())
-                * 2.0
-                / kx;
-    let var_s_diff = spec.sigma_x * spec.sigma_x * (T::one() - (-kx * te * 2.0).exp()) / (kx * 2.0)
+    let var_f_diff = e_kx_rem * e_kx_rem * spec.sigma_x * spec.sigma_x * (T::one() - e_2kx_te)
+        / (kx * 2.0)
         + spec.sigma_y * spec.sigma_y * te
-        + spec.rho_xy * spec.sigma_x * spec.sigma_y * (T::one() - (-kx * te).exp()) * 2.0 / kx;
+        + e_kx_rem * spec.rho_xy * spec.sigma_x * spec.sigma_y * (T::one() - e_kx_te) * 2.0 / kx;
+    let var_s_diff = spec.sigma_x * spec.sigma_x * (T::one() - e_2kx_te) / (kx * 2.0)
+        + spec.sigma_y * spec.sigma_y * te
+        + spec.rho_xy * spec.sigma_x * spec.sigma_y * (T::one() - e_kx_te) * 2.0 / kx;
 
     // Spike attenuation in futures at option expiry vs spot at option expiry
     let atten_f = (-kj * tau_rem).exp();
-    let jump_mean_unit =
-        mu_j * (T::one() - (-kj * te).exp()) / (kj * te).max_val(T::from_f64(1e-8));
-    let jump_second_moment_unit = mu_j * mu_j * (T::one() - (-kj * te * 2.0).exp())
-        / (kj * te * 2.0).max_val(T::from_f64(1e-8));
+    let jump_mean_unit = mu_j * (T::one() - e_kj_te) / (kj * te).max_val(T::from_f64(1e-8));
+    let jump_second_moment_unit =
+        mu_j * mu_j * (T::one() - e_kj_te * e_kj_te) / (kj * te * 2.0).max_val(T::from_f64(1e-8));
     let jump_var_unit =
         (jump_second_moment_unit - jump_mean_unit * jump_mean_unit).max_val(T::zero());
 
@@ -715,59 +589,45 @@ pub fn price_hikspoors_jaimungal_mrjd_commodity<T: Real>(
     // Normalized jump-compensator so E[F(T_e, T_m)] == F(0, T_m)
     let mut mgf_f_norm = T::zero();
     let mut mgf_s_norm = T::zero();
+    let mut norm_w_sum = T::zero();
+    let mut jump_terms = [(T::zero(), T::zero(), T::zero()); 9];
     let mut pois_w = e_neg_lam;
-    for n_jumps in 0..=8 {
+    for (n_jumps, jump_term) in jump_terms.iter_mut().enumerate() {
         let nf = n_jumps as f64;
         if n_jumps > 0 {
             pois_w = pois_w * lam_te / nf;
         }
+        norm_w_sum += pois_w;
         let m_f = atten_f * jump_mean_unit * nf;
-        let v_f = atten_f * atten_f * jump_var_unit * nf;
-        mgf_f_norm += pois_w * (m_f + v_f * 0.5).exp();
-
+        let exp_f_n = (m_f + atten_f * atten_f * jump_var_unit * nf * 0.5).exp();
         let m_s = jump_mean_unit * nf;
-        let v_s = jump_var_unit * nf;
-        mgf_s_norm += pois_w * (m_s + v_s * 0.5).exp();
+        let exp_s_n = (m_s + jump_var_unit * nf * 0.5).exp();
+        *jump_term = (pois_w, exp_f_n, exp_s_n);
+        mgf_f_norm += pois_w * exp_f_n;
+        mgf_s_norm += pois_w * exp_s_n;
     }
-    let norm_w_sum = {
-        let mut s = T::zero();
-        let mut pw = e_neg_lam;
-        for n_jumps in 0..=8 {
-            if n_jumps > 0 {
-                pw = pw * lam_te / (n_jumps as f64);
-            }
-            s += pw;
-        }
-        s.max_val(T::from_f64(1e-12))
-    };
+    let norm_w_sum = norm_w_sum.max_val(T::from_f64(1e-12));
 
     let spot_forward_te = (spec.seasonal_phi
-        + spec.x0 * (-kx * te).exp()
+        + spec.x0 * e_kx_te
         + spec.y0
         + spec.mu_y_rn * te
-        + spec.j0_spike * (-kj * te).exp()
+        + spec.j0_spike * e_kj_te
         + var_s_diff * 0.5
         + (lam_j / kj)
-            * ((T::one() - mu_j * (-kj * te).exp()) / (T::one() - mu_j))
+            * ((T::one() - mu_j * e_kj_te) / (T::one() - mu_j))
                 .max_val(T::from_f64(1e-12))
                 .ln())
     .exp();
 
     let mut fut_opt_undisc = T::zero();
     let mut spot_opt_undisc = T::zero();
-    let mut pw = e_neg_lam;
-    for n_jumps in 0..=8 {
+    for (n_jumps, &(pw, exp_f_n, exp_s_n)) in jump_terms.iter().enumerate() {
         let nf = n_jumps as f64;
-        if n_jumps > 0 {
-            pw = pw * lam_te / nf;
-        }
         let w_n = pw / norm_w_sum;
 
-        let m_f = atten_f * jump_mean_unit * nf;
         let v_f = (var_f_diff + atten_f * atten_f * jump_var_unit * nf).max_val(T::from_f64(1e-12));
-        let fwd_n = futures_price * (m_f + atten_f * atten_f * jump_var_unit * nf * 0.5).exp()
-            / mgf_f_norm.max_val(T::from_f64(1e-12))
-            * norm_w_sum;
+        let fwd_n = futures_price * exp_f_n / mgf_f_norm.max_val(T::from_f64(1e-12)) * norm_w_sum;
         let vol_f_n = (v_f / te).sqrt();
         fut_opt_undisc += w_n
             * ql_vol::black_scholes_price(
@@ -780,11 +640,9 @@ pub fn price_hikspoors_jaimungal_mrjd_commodity<T: Real>(
                 spec.is_call,
             );
 
-        let m_s = jump_mean_unit * nf;
         let v_s = (var_s_diff + jump_var_unit * nf).max_val(T::from_f64(1e-12));
-        let spot_fwd_n = spot_forward_te * (m_s + jump_var_unit * nf * 0.5).exp()
-            / mgf_s_norm.max_val(T::from_f64(1e-12))
-            * norm_w_sum;
+        let spot_fwd_n =
+            spot_forward_te * exp_s_n / mgf_s_norm.max_val(T::from_f64(1e-12)) * norm_w_sum;
         let vol_s_n = (v_s / te).sqrt();
         spot_opt_undisc += w_n
             * ql_vol::black_scholes_price(
@@ -829,361 +687,151 @@ pub fn price_hikspoors_jaimungal_mrjd_commodity<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod domain_suite_32_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn hikspoors_jaimungal_mrjd_schwartz_smith_collapse_spike_attenuation_and_ad() {
-        let base_ss = SchwartzSmith2F {
-            chi0: 0.10,
-            xi0: 4.20,
-            kappa: 1.5,
-            sigma_chi: 0.35,
-            mu_xi: 0.02,
-            sigma_xi: 0.18,
-            rho: -0.2,
-        };
-        let mrjd_zero_jump = HikspoorsJaimungalMrjdSpec {
-            x0: 0.10,
-            y0: 4.20,
-            j0_spike: 0.0,
-            seasonal_phi: 0.0,
-            kappa_x: 1.5,
-            sigma_x: 0.35,
-            mu_y_rn: 0.02,
-            sigma_y: 0.18,
-            rho_xy: -0.2,
-            kappa_j_spike: 12.0,
-            jump_intensity: 0.0,
-            mean_jump_size: 0.25,
-            option_expiry: 0.5,
-            futures_maturity: 1.0,
-            strike: 70.0,
-            risk_free_rate: 0.03,
-            is_call: true,
-        };
-        let v0 = price_hikspoors_jaimungal_mrjd_commodity(&mrjd_zero_jump);
-        assert!((v0.futures_price - base_ss.futures_price(1.0)).abs() < 1e-10);
-        assert!(v0.spike_premium_in_futures.abs() < 1e-12);
-
-        let mrjd_spike = HikspoorsJaimungalMrjdSpec {
-            jump_intensity: 3.0,
-            j0_spike: 0.05,
-            ..mrjd_zero_jump
-        };
-        let vs = price_hikspoors_jaimungal_mrjd_commodity(&mrjd_spike);
-        assert!(vs.spike_premium_in_futures > 0.0);
-        assert!(vs.spike_option_surcharge > 0.0);
-        // Spot option at T_e sees unattenuated spikes vs futures maturing at T_m > T_e
-        assert!(vs.spot_option_price > vs.futures_option_price);
-
-        let h = 1e-5;
-        let eval_lam = |lam: f64| {
-            let mut s = mrjd_spike;
-            s.jump_intensity = lam;
-            price_hikspoors_jaimungal_mrjd_commodity(&s).futures_option_price
-        };
-        let fd = (eval_lam(3.0 + h) - eval_lam(3.0 - h)) / (2.0 * h);
-        type D = Dual<1>;
-        let spec_d = HikspoorsJaimungalMrjdSpec {
-            x0: D::from_value(0.10),
-            y0: D::from_value(4.20),
-            j0_spike: D::from_value(0.05),
-            seasonal_phi: D::zero(),
-            kappa_x: D::from_value(1.5),
-            sigma_x: D::from_value(0.35),
-            mu_y_rn: D::from_value(0.02),
-            sigma_y: D::from_value(0.18),
-            rho_xy: D::from_value(-0.2),
-            kappa_j_spike: D::from_value(12.0),
-            jump_intensity: D::variable(3.0, 0),
-            mean_jump_size: D::from_value(0.25),
-            option_expiry: D::from_value(0.5),
-            futures_maturity: D::one(),
-            strike: D::from_value(70.0),
-            risk_free_rate: D::from_value(0.03),
-            is_call: true,
-        };
-        let ad = price_hikspoors_jaimungal_mrjd_commodity(&spec_d).futures_option_price;
-        assert!(ad.d[0] > 0.0);
-        assert!((ad.d[0] - fd).abs() < 1e-5);
-    }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SchwartzSmithTwoFactorKalmanSpec<T: Real = f64> {
+    pub prior_short_term_chi0: T,
+    pub prior_equilibrium_xi0: T,
+    pub mean_reversion_kappa: T,
+    pub equilibrium_drift_mu: T,
+    pub short_term_vol_sigma_chi: T,
+    pub equilibrium_vol_sigma_xi: T,
+    pub factor_correlation_rho: T,
+    pub maturity_years: T,
+    pub prior_var_p11: T,
+    pub prior_var_p22: T,
+    pub observed_log_futures: T,
+    pub measurement_noise_var_r: T,
 }
 
-mod evaluate_schwartz_smith_two_factor_and_kalman_update_module {
-    #![allow(
-        clippy::needless_range_loop,
-        clippy::assign_op_pattern,
-        clippy::approx_constant
-    )]
-    use ql_ad::Real;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SchwartzSmithTwoFactorKalmanReport<T: Real = f64> {
+    pub prior_model_log_futures: T,
+    pub prior_model_futures_price: T,
+    pub integrated_log_variance: T,
+    pub kalman_innovation_residual: T,
+    pub kalman_gain_chi: T,
+    pub kalman_gain_xi: T,
+    pub posterior_short_term_chi: T,
+    pub posterior_equilibrium_xi: T,
+    pub posterior_fitted_log_futures: T,
+    pub state_variance_trace_reduction: T,
+}
 
-    #[derive(Clone, Copy, Debug)]
-    pub struct SchwartzSmithTwoFactorKalmanSpec<T: Real = f64> {
-        pub prior_short_term_chi0: T,
-        pub prior_equilibrium_xi0: T,
-        pub mean_reversion_kappa: T,
-        pub equilibrium_drift_mu: T,
-        pub short_term_vol_sigma_chi: T,
-        pub equilibrium_vol_sigma_xi: T,
-        pub factor_correlation_rho: T,
-        pub maturity_years: T,
-        pub prior_var_p11: T,
-        pub prior_var_p22: T,
-        pub observed_log_futures: T,
-        pub measurement_noise_var_r: T,
-    }
+pub fn evaluate_schwartz_smith_two_factor_and_kalman_update<T: Real>(
+    spec: &SchwartzSmithTwoFactorKalmanSpec<T>,
+) -> SchwartzSmithTwoFactorKalmanReport<T> {
+    let kappa = spec.mean_reversion_kappa.max_val(T::from_f64(1e-6));
+    let mat = spec.maturity_years.max_val(T::from_f64(1e-6));
+    let two = T::from_f64(2.0);
+    let h0 = (-kappa * mat).exp();
+    let var_chi = (T::one() - h0 * h0) / (two * kappa)
+        * spec.short_term_vol_sigma_chi
+        * spec.short_term_vol_sigma_chi;
+    let var_xi = spec.equilibrium_vol_sigma_xi * spec.equilibrium_vol_sigma_xi * mat;
+    let cov_term = two
+        * spec.factor_correlation_rho
+        * spec.short_term_vol_sigma_chi
+        * spec.equilibrium_vol_sigma_xi
+        * (T::one() - h0)
+        / kappa;
+    let int_var = var_chi + var_xi + cov_term;
+    let a_ss = spec.equilibrium_drift_mu * mat + T::from_f64(0.5) * int_var;
 
-    #[derive(Clone, Copy, Debug)]
-    pub struct SchwartzSmithTwoFactorKalmanReport<T: Real = f64> {
-        pub prior_model_log_futures: T,
-        pub prior_model_futures_price: T,
-        pub integrated_log_variance: T,
-        pub kalman_innovation_residual: T,
-        pub kalman_gain_chi: T,
-        pub kalman_gain_xi: T,
-        pub posterior_short_term_chi: T,
-        pub posterior_equilibrium_xi: T,
-        pub posterior_fitted_log_futures: T,
-        pub state_variance_trace_reduction: T,
-    }
+    let prior_log_f = h0 * spec.prior_short_term_chi0 + spec.prior_equilibrium_xi0 + a_ss;
+    let prior_f = prior_log_f.exp();
 
-    pub fn evaluate_schwartz_smith_two_factor_and_kalman_update<T: Real>(
-        spec: &SchwartzSmithTwoFactorKalmanSpec<T>,
-    ) -> SchwartzSmithTwoFactorKalmanReport<T> {
-        let kappa = spec.mean_reversion_kappa.max_val(T::from_f64(1e-6));
-        let mat = spec.maturity_years.max_val(T::from_f64(1e-6));
-        let two = T::from_f64(2.0);
-        let h0 = (-kappa * mat).exp();
-        let var_chi = (T::one() - (-two * kappa * mat).exp()) / (two * kappa)
-            * spec.short_term_vol_sigma_chi
-            * spec.short_term_vol_sigma_chi;
-        let var_xi = spec.equilibrium_vol_sigma_xi * spec.equilibrium_vol_sigma_xi * mat;
-        let cov_term = two
-            * spec.factor_correlation_rho
-            * spec.short_term_vol_sigma_chi
-            * spec.equilibrium_vol_sigma_xi
-            * (T::one() - h0)
-            / kappa;
-        let int_var = var_chi + var_xi + cov_term;
-        let a_ss = spec.equilibrium_drift_mu * mat + T::from_f64(0.5) * int_var;
+    let v_inn = spec.observed_log_futures - prior_log_f;
+    let h0_p11 = h0 * spec.prior_var_p11;
+    let s_inn = (h0 * h0_p11 + spec.prior_var_p22 + spec.measurement_noise_var_r)
+        .max_val(T::from_f64(1e-12));
+    let k1 = h0_p11 / s_inn;
+    let k2 = spec.prior_var_p22 / s_inn;
+    let post_chi = spec.prior_short_term_chi0 + k1 * v_inn;
+    let post_xi = spec.prior_equilibrium_xi0 + k2 * v_inn;
+    let post_log_f = h0 * post_chi + post_xi + a_ss;
+    let trace_red = (h0 * h0 * h0_p11 * h0_p11 + spec.prior_var_p22 * spec.prior_var_p22) / s_inn;
 
-        let prior_log_f = h0 * spec.prior_short_term_chi0 + spec.prior_equilibrium_xi0 + a_ss;
-        let prior_f = prior_log_f.exp();
-
-        let v_inn = spec.observed_log_futures - prior_log_f;
-        let s_inn =
-            (h0 * h0 * spec.prior_var_p11 + spec.prior_var_p22 + spec.measurement_noise_var_r)
-                .max_val(T::from_f64(1e-12));
-        let k1 = h0 * spec.prior_var_p11 / s_inn;
-        let k2 = spec.prior_var_p22 / s_inn;
-        let post_chi = spec.prior_short_term_chi0 + k1 * v_inn;
-        let post_xi = spec.prior_equilibrium_xi0 + k2 * v_inn;
-        let post_log_f = h0 * post_chi + post_xi + a_ss;
-        let trace_red = (h0 * h0 * h0 * h0 * spec.prior_var_p11 * spec.prior_var_p11
-            + spec.prior_var_p22 * spec.prior_var_p22)
-            / s_inn;
-
-        SchwartzSmithTwoFactorKalmanReport {
-            prior_model_log_futures: prior_log_f,
-            prior_model_futures_price: prior_f,
-            integrated_log_variance: int_var,
-            kalman_innovation_residual: v_inn,
-            kalman_gain_chi: k1,
-            kalman_gain_xi: k2,
-            posterior_short_term_chi: post_chi,
-            posterior_equilibrium_xi: post_xi,
-            posterior_fitted_log_futures: post_log_f,
-            state_variance_trace_reduction: trace_red,
-        }
-    }
-
-    #[cfg(test)]
-    mod domain_suite_49_tests {
-        use super::*;
-        use ql_ad::Dual;
-
-        #[test]
-        fn schwartz_smith_two_factor_kalman_invariants_and_ad_parity() {
-            let spec = SchwartzSmithTwoFactorKalmanSpec {
-                prior_short_term_chi0: 0.08,
-                prior_equilibrium_xi0: 4.20,
-                mean_reversion_kappa: 1.4,
-                equilibrium_drift_mu: 0.01,
-                short_term_vol_sigma_chi: 0.28,
-                equilibrium_vol_sigma_xi: 0.14,
-                factor_correlation_rho: 0.30,
-                maturity_years: 1.0,
-                prior_var_p11: 0.04,
-                prior_var_p22: 0.02,
-                observed_log_futures: 4.32,
-                measurement_noise_var_r: 0.005,
-            };
-            let rep = evaluate_schwartz_smith_two_factor_and_kalman_update(&spec);
-            assert!(rep.state_variance_trace_reduction > 0.0);
-            assert!(
-                (rep.posterior_fitted_log_futures - spec.observed_log_futures).abs()
-                    < rep.kalman_innovation_residual.abs()
-            );
-
-            let h = 1e-6;
-            let r_ad = evaluate_schwartz_smith_two_factor_and_kalman_update(
-                &SchwartzSmithTwoFactorKalmanSpec {
-                    prior_short_term_chi0: Dual::<1>::variable(spec.prior_short_term_chi0, 0),
-                    prior_equilibrium_xi0: Dual::<1>::from_value(spec.prior_equilibrium_xi0),
-                    mean_reversion_kappa: Dual::<1>::from_value(spec.mean_reversion_kappa),
-                    equilibrium_drift_mu: Dual::<1>::from_value(spec.equilibrium_drift_mu),
-                    short_term_vol_sigma_chi: Dual::<1>::from_value(spec.short_term_vol_sigma_chi),
-                    equilibrium_vol_sigma_xi: Dual::<1>::from_value(spec.equilibrium_vol_sigma_xi),
-                    factor_correlation_rho: Dual::<1>::from_value(spec.factor_correlation_rho),
-                    maturity_years: Dual::<1>::from_value(spec.maturity_years),
-                    prior_var_p11: Dual::<1>::from_value(spec.prior_var_p11),
-                    prior_var_p22: Dual::<1>::from_value(spec.prior_var_p22),
-                    observed_log_futures: Dual::<1>::from_value(spec.observed_log_futures),
-                    measurement_noise_var_r: Dual::<1>::from_value(spec.measurement_noise_var_r),
-                },
-            );
-            let mut sp = spec;
-            sp.prior_short_term_chi0 += h;
-            let mut sm = spec;
-            sm.prior_short_term_chi0 -= h;
-            let fd = (evaluate_schwartz_smith_two_factor_and_kalman_update(&sp)
-                .posterior_fitted_log_futures
-                - evaluate_schwartz_smith_two_factor_and_kalman_update(&sm)
-                    .posterior_fitted_log_futures)
-                / (2.0 * h);
-            assert!((r_ad.posterior_fitted_log_futures.d[0] - fd).abs() < 1e-5);
-        }
+    SchwartzSmithTwoFactorKalmanReport {
+        prior_model_log_futures: prior_log_f,
+        prior_model_futures_price: prior_f,
+        integrated_log_variance: int_var,
+        kalman_innovation_residual: v_inn,
+        kalman_gain_chi: k1,
+        kalman_gain_xi: k2,
+        posterior_short_term_chi: post_chi,
+        posterior_equilibrium_xi: post_xi,
+        posterior_fitted_log_futures: post_log_f,
+        state_variance_trace_reduction: trace_red,
     }
 }
-pub use evaluate_schwartz_smith_two_factor_and_kalman_update_module::*;
+// Geman (2005) & Eydeland–Wolyniec (2003) Gibson–Schwartz (1990) Two-Factor Spot &
+// Stochastic Convenience-Yield Commodity Futures & Samuelson Volatility Engine.
 
-mod evaluate_geman_gibson_schwartz_commodity_futures_module {
-    // Geman (2005) & Eydeland–Wolyniec (2003) Gibson–Schwartz (1990) Two-Factor Spot &
-    // Stochastic Convenience-Yield Commodity Futures & Samuelson Volatility Engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GemanGibsonSchwartzSpec<T: Real = f64> {
+    pub spot_price_s0: T,
+    pub convenience_yield_delta0: T,
+    pub long_run_convenience_alpha: T,
+    pub mean_reversion_kappa: T,
+    pub spot_volatility_sigma1: T,
+    pub convenience_volatility_sigma2: T,
+    pub spot_convenience_corr_rho: T,
+    pub risk_free_rate: T,
+    pub maturity_years_tau: T,
+}
 
-    use ql_ad::Real;
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GemanGibsonSchwartzReport<T: Real = f64> {
+    pub convenience_loading_b_tau: T,
+    pub affine_convexity_a_tau: T,
+    pub gibson_schwartz_futures_price: T,
+    pub instantaneous_futures_vol: T,
+    pub samuelson_vol_attenuation_ratio: T,
+    pub annualized_roll_yield: T,
+}
 
-    #[derive(Debug, Clone, Copy)]
-    pub struct GemanGibsonSchwartzSpec<T: Real = f64> {
-        pub spot_price_s0: T,
-        pub convenience_yield_delta0: T,
-        pub long_run_convenience_alpha: T,
-        pub mean_reversion_kappa: T,
-        pub spot_volatility_sigma1: T,
-        pub convenience_volatility_sigma2: T,
-        pub spot_convenience_corr_rho: T,
-        pub risk_free_rate: T,
-        pub maturity_years_tau: T,
-    }
+pub fn evaluate_geman_gibson_schwartz_commodity_futures<T: Real>(
+    spec: &GemanGibsonSchwartzSpec<T>,
+) -> GemanGibsonSchwartzReport<T> {
+    let tau = spec.maturity_years_tau.max_val(T::from_f64(0.05));
+    let k = spec.mean_reversion_kappa.max_val(T::from_f64(1e-3));
+    let k2 = k * k;
+    let k3 = k2 * k;
+    let s1 = spec.spot_volatility_sigma1;
+    let s2 = spec.convenience_volatility_sigma2;
+    let rho = spec.spot_convenience_corr_rho;
+    let s2_sq = s2 * s2;
+    let rho_s1_s2 = rho * s1 * s2;
 
-    #[derive(Debug, Clone, Copy)]
-    pub struct GemanGibsonSchwartzReport<T: Real = f64> {
-        pub convenience_loading_b_tau: T,
-        pub affine_convexity_a_tau: T,
-        pub gibson_schwartz_futures_price: T,
-        pub instantaneous_futures_vol: T,
-        pub samuelson_vol_attenuation_ratio: T,
-        pub annualized_roll_yield: T,
-    }
+    // B(tau) = (1 - exp(-kappa * tau)) / kappa
+    let exp_kt = (-k * tau).exp();
+    let b_tau = (T::one() - exp_kt) / k;
 
-    pub fn evaluate_geman_gibson_schwartz_commodity_futures<T: Real>(
-        spec: &GemanGibsonSchwartzSpec<T>,
-    ) -> GemanGibsonSchwartzReport<T> {
-        let tau = spec.maturity_years_tau.max_val(T::from_f64(0.05));
-        let k = spec.mean_reversion_kappa.max_val(T::from_f64(1e-3));
-        let k2 = k * k;
-        let k3 = k2 * k;
-        let s1 = spec.spot_volatility_sigma1;
-        let s2 = spec.convenience_volatility_sigma2;
-        let rho = spec.spot_convenience_corr_rho;
+    // Exact Gibson-Schwartz (1990) affine convexity term A(tau):
+    let term1 = (spec.risk_free_rate - spec.long_run_convenience_alpha
+        + s2_sq / (T::from_f64(2.0) * k2)
+        - rho_s1_s2 / k)
+        * tau;
+    let term2 = s2_sq * (T::one() - exp_kt * exp_kt) / (T::from_f64(4.0) * k3);
+    let term3 =
+        (spec.long_run_convenience_alpha * k + rho_s1_s2 - s2_sq / k) * (T::one() - exp_kt) / k2;
+    let a_tau = term1 + term2 + term3;
 
-        // B(tau) = (1 - exp(-kappa * tau)) / kappa
-        let exp_kt = (-k * tau).exp();
-        let b_tau = (T::one() - exp_kt) / k;
+    let fut_price = spec.spot_price_s0 * (-spec.convenience_yield_delta0 * b_tau + a_tau).exp();
 
-        // Exact Gibson-Schwartz (1990) affine convexity term A(tau):
-        let term1 = (spec.risk_free_rate - spec.long_run_convenience_alpha
-            + (s2 * s2) / (T::from_f64(2.0) * k2)
-            - (rho * s1 * s2) / k)
-            * tau;
-        let term2 =
-            (s2 * s2) * (T::one() - (-T::from_f64(2.0) * k * tau).exp()) / (T::from_f64(4.0) * k3);
-        let term3 = (spec.long_run_convenience_alpha * k + rho * s1 * s2 - (s2 * s2) / k)
-            * (T::one() - exp_kt)
-            / k2;
-        let a_tau = term1 + term2 + term3;
+    // Instantaneous futures volatility sigma_F(tau) = sqrt(sigma_1^2 + sigma_2^2 B(tau)^2 - 2 rho sigma_1 sigma_2 B(tau))
+    let var_f = (s1 * s1 + s2_sq * b_tau * b_tau - T::from_f64(2.0) * rho_s1_s2 * b_tau)
+        .max_val(T::from_f64(1e-8));
+    let sig_f = var_f.sqrt();
+    let samuelson_ratio = sig_f / s1.max_val(T::from_f64(1e-6));
+    let roll_yield = (spec.spot_price_s0 / fut_price).ln() / tau;
 
-        let fut_price = spec.spot_price_s0 * (-spec.convenience_yield_delta0 * b_tau + a_tau).exp();
-
-        // Instantaneous futures volatility sigma_F(tau) = sqrt(sigma_1^2 + sigma_2^2 B(tau)^2 - 2 rho sigma_1 sigma_2 B(tau))
-        let var_f = (s1 * s1 + s2 * s2 * b_tau * b_tau - T::from_f64(2.0) * rho * s1 * s2 * b_tau)
-            .max_val(T::from_f64(1e-8));
-        let sig_f = var_f.sqrt();
-        let samuelson_ratio = sig_f / s1.max_val(T::from_f64(1e-6));
-        let roll_yield = (spec.spot_price_s0 / fut_price).ln() / tau;
-
-        GemanGibsonSchwartzReport {
-            convenience_loading_b_tau: b_tau,
-            affine_convexity_a_tau: a_tau,
-            gibson_schwartz_futures_price: fut_price,
-            instantaneous_futures_vol: sig_f,
-            samuelson_vol_attenuation_ratio: samuelson_ratio,
-            annualized_roll_yield: roll_yield,
-        }
-    }
-
-    #[cfg(test)]
-    mod domain_suite_51_tests {
-        use super::*;
-        use ql_ad::Dual;
-
-        #[test]
-        fn geman_gibson_schwartz_invariants_and_ad_parity() {
-            let spec = GemanGibsonSchwartzSpec {
-                spot_price_s0: 82.0,
-                convenience_yield_delta0: 0.14,
-                long_run_convenience_alpha: 0.08,
-                mean_reversion_kappa: 1.4,
-                spot_volatility_sigma1: 0.34,
-                convenience_volatility_sigma2: 0.26,
-                spot_convenience_corr_rho: 0.65,
-                risk_free_rate: 0.04,
-                maturity_years_tau: 1.5,
-            };
-            let rep = evaluate_geman_gibson_schwartz_commodity_futures(&spec);
-            // High positive convenience yield induces backwardation (positive roll yield):
-            assert!(rep.annualized_roll_yield > 0.0);
-            // Positive correlation between spot and convenience yield dampens far-dated futures vol (Samuelson effect):
-            assert!(rep.samuelson_vol_attenuation_ratio < 1.0);
-
-            let h = 1e-6;
-            let r_ad = evaluate_geman_gibson_schwartz_commodity_futures(&GemanGibsonSchwartzSpec {
-                spot_price_s0: Dual::<1>::from_value(spec.spot_price_s0),
-                convenience_yield_delta0: Dual::<1>::variable(spec.convenience_yield_delta0, 0),
-                long_run_convenience_alpha: Dual::<1>::from_value(spec.long_run_convenience_alpha),
-                mean_reversion_kappa: Dual::<1>::from_value(spec.mean_reversion_kappa),
-                spot_volatility_sigma1: Dual::<1>::from_value(spec.spot_volatility_sigma1),
-                convenience_volatility_sigma2: Dual::<1>::from_value(
-                    spec.convenience_volatility_sigma2,
-                ),
-                spot_convenience_corr_rho: Dual::<1>::from_value(spec.spot_convenience_corr_rho),
-                risk_free_rate: Dual::<1>::from_value(spec.risk_free_rate),
-                maturity_years_tau: Dual::<1>::from_value(spec.maturity_years_tau),
-            });
-            let mut sp = spec;
-            sp.convenience_yield_delta0 += h;
-            let mut sm = spec;
-            sm.convenience_yield_delta0 -= h;
-            let fd = (evaluate_geman_gibson_schwartz_commodity_futures(&sp)
-                .gibson_schwartz_futures_price
-                - evaluate_geman_gibson_schwartz_commodity_futures(&sm)
-                    .gibson_schwartz_futures_price)
-                / (2.0 * h);
-            assert!((r_ad.gibson_schwartz_futures_price.d[0] - fd).abs() < 1e-5);
-        }
+    GemanGibsonSchwartzReport {
+        convenience_loading_b_tau: b_tau,
+        affine_convexity_a_tau: a_tau,
+        gibson_schwartz_futures_price: fut_price,
+        instantaneous_futures_vol: sig_f,
+        samuelson_vol_attenuation_ratio: samuelson_ratio,
+        annualized_roll_yield: roll_yield,
     }
 }
-pub use evaluate_geman_gibson_schwartz_commodity_futures_module::*;

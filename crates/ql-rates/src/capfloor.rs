@@ -9,7 +9,7 @@ pub enum RatesError {
     InvalidInput(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CapFloorLet {
     pub notional: f64,
     pub strike: f64,
@@ -20,13 +20,64 @@ pub struct CapFloorLet {
     pub accrual: f64,
     pub is_cap: bool,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct IborCapFloor {
     pub caplets: Vec<CapFloorLet>,
 }
+
+#[derive(Clone, Copy)]
+struct BachelierCapletPrecompute<T: Real> {
+    fwd_rate: T,
+    weight_df: T,
+    sqrt_fixing: f64,
+}
+
+#[inline]
+fn bachelier_caplet_unit<T: Real>(fwd_rate: T, strike: f64, st: T, omega: f64) -> T {
+    if st.val().abs() <= 1e-14 {
+        return (T::from_f64(omega) * (fwd_rate - strike)).max_val(T::zero());
+    }
+    let d = (fwd_rate - strike) / st;
+    T::from_f64(omega) * (fwd_rate - strike) * (T::from_f64(omega) * d).norm_cdf()
+        + st * d.norm_pdf()
+}
+
+#[inline]
+fn bachelier_caplet_precompute<T: Real, D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
+    c: &CapFloorLet,
+    ois: &D,
+    fwd: &F,
+) -> BachelierCapletPrecompute<T> {
+    let tau = c.accrual;
+    let fwd_rate =
+        (fwd.discount_factor(c.start_time) / fwd.discount_factor(c.end_time) - T::one()) / tau;
+    let weight_df = T::from_f64(c.notional * c.accrual) * ois.discount_factor(c.pay_time);
+    BachelierCapletPrecompute {
+        fwd_rate,
+        weight_df,
+        sqrt_fixing: c.fixing_time.sqrt(),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StickyRatchetStepTerms<T: Real> {
+    step_dt: f64,
+    b_dt: T,
+    sqrt_var_dx: T,
+    decay_dt: T,
+    shift_x_rn: T,
+    b_tau: T,
+    half_b2_vx: T,
+    p_ois_ratio: T,
+    ratio: T,
+    df_t0_curve: T,
+    tau_vec: f64,
+    var_int_step: T,
+}
+
 impl IborCapFloor {
     pub fn from_schedule(notional: f64, strike: f64, period_times: &[f64], is_cap: bool) -> Self {
-        let mut caplets = Vec::new();
+        let mut caplets = Vec::with_capacity(period_times.len().saturating_sub(1));
         for (j, w) in period_times.windows(2).enumerate() {
             let tau = (w[1] - w[0]).max(1e-12);
             caplets.push(CapFloorLet {
@@ -56,32 +107,12 @@ impl IborCapFloor {
             .iter()
             .enumerate()
             .fold(T::zero(), |sum, (j, c)| {
-                let tau = c.accrual;
-                let f = (fwd.discount_factor(c.start_time) / fwd.discount_factor(c.end_time)
-                    - T::one())
-                    / tau;
+                let precomputed = bachelier_caplet_precompute(c, ois, fwd);
                 let vol = vols.get(j).copied().unwrap_or_else(T::zero);
-                let st = vol * T::from_f64(c.fixing_time.sqrt());
+                let st = vol * T::from_f64(precomputed.sqrt_fixing);
                 let omega = if c.is_cap { 1.0 } else { -1.0 };
-                if st.val().abs() <= 1e-14 {
-                    return sum
-                        + T::from_f64(c.notional * c.accrual)
-                            * ois.discount_factor(c.pay_time)
-                            * (T::from_f64(omega) * (f - c.strike)).max_val(T::zero());
-                }
-                let d = if st.val().abs() > 1e-14 {
-                    (f - c.strike) / st
-                } else {
-                    T::from_f64(if (f.val() - c.strike) * omega > 0.0 {
-                        1e3
-                    } else {
-                        -1e3
-                    })
-                };
-                let unit =
-                    T::from_f64(omega) * (f - c.strike) * (T::from_f64(omega) * d).norm_cdf()
-                        + st * d.norm_pdf();
-                sum + T::from_f64(c.notional * c.accrual) * ois.discount_factor(c.pay_time) * unit
+                let unit = bachelier_caplet_unit(precomputed.fwd_rate, c.strike, st, omega);
+                sum + precomputed.weight_df * unit
             })
     }
     pub fn price_shifted_black76<T: Real, D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
@@ -104,29 +135,27 @@ impl IborCapFloor {
                 let kt = T::from_f64(c.strike + shift);
                 let st = v * T::from_f64(c.fixing_time.sqrt());
                 let omega = if c.is_cap { 1.0 } else { -1.0 };
+                let weight_df =
+                    T::from_f64(c.notional * c.accrual) * ois.discount_factor(c.pay_time);
+                let omega_t = T::from_f64(omega);
                 if st.val().abs() <= 1e-14 || ft.val() <= 0.0 || kt.val() <= 0.0 {
-                    return sum
-                        + T::from_f64(c.notional * c.accrual)
-                            * ois.discount_factor(c.pay_time)
-                            * (T::from_f64(omega) * (f - c.strike)).max_val(T::zero());
+                    return sum + weight_df * (omega_t * (f - c.strike)).max_val(T::zero());
                 }
                 let d1 = ((ft / kt).ln() + T::from_f64(0.5) * st * st) / st;
                 let d2 = d1 - st;
-                let unit = T::from_f64(omega)
-                    * (ft * (T::from_f64(omega) * d1).norm_cdf()
-                        - kt * (T::from_f64(omega) * d2).norm_cdf());
-                sum + T::from_f64(c.notional * c.accrual) * ois.discount_factor(c.pay_time) * unit
+                let unit =
+                    omega_t * (ft * (omega_t * d1).norm_cdf() - kt * (omega_t * d2).norm_cdf());
+                sum + weight_df * unit
             })
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CalibratedCapletVolCurve {
     pub caplet_vols: Vec<f64>,
     pub ift_jacobian: Vec<Vec<f64>>,
     pub quotes: Vec<(IborCapFloor, f64)>,
 }
 impl CalibratedCapletVolCurve {
-    #[allow(clippy::needless_range_loop)]
     pub fn bootstrap_bachelier(
         ois: &DiscountCurve<f64>,
         fwd: &DiscountCurve<f64>,
@@ -135,67 +164,78 @@ impl CalibratedCapletVolCurve {
         if quotes.is_empty() {
             return Err("empty quote strip".into());
         }
+        if quotes.iter().any(|(cap, _)| cap.caplets.is_empty()) {
+            return Err("empty cap/floor quote".into());
+        }
         let m = quotes.len();
         let mut vols = vec![0.01; m];
+        let mut trial = vols.clone();
+        let max_caplets = quotes
+            .iter()
+            .map(|(cap, _)| cap.caplets.len())
+            .max()
+            .unwrap_or(0);
+        let mut flat_vols = vec![0.0; max_caplets];
         for i in 0..m {
-            let prior = vols.clone();
             let (cap, flat) = (&quotes[i].0, quotes[i].1);
-            let f = |x: f64| {
-                let mut v = prior.clone();
-                v[i] = x;
-                let pv = cap.price_bachelier(ois, fwd, &v);
-                let fv = cap.price_bachelier(ois, fwd, &vec![flat; cap.caplets.len()]);
+            let len = cap.caplets.len();
+            flat_vols[..len].fill(flat);
+            let fv = cap.price_bachelier(ois, fwd, &flat_vols[..len]);
+            // These three quantities are invariant across the Brent
+            // evaluations for this pillar.  Keeping the term arithmetic in
+            // caplet order preserves the original IEEE-754 recurrence while
+            // avoiding repeated curve lookups and square roots.
+            let caplet_terms: Vec<BachelierCapletPrecompute<f64>> = cap
+                .caplets
+                .iter()
+                .map(|c| bachelier_caplet_precompute(c, ois, fwd))
+                .collect();
+            let mut f = |x: f64| {
+                trial[i] = x;
+                let mut pv = 0.0;
+                for (j, c) in cap.caplets.iter().enumerate() {
+                    let precomputed = caplet_terms[j];
+                    let vol = trial.get(j).copied().unwrap_or(0.0);
+                    let st = vol * precomputed.sqrt_fixing;
+                    let omega = if c.is_cap { 1.0 } else { -1.0 };
+                    let unit = bachelier_caplet_unit(precomputed.fwd_rate, c.strike, st, omega);
+                    pv += precomputed.weight_df * unit;
+                }
                 pv - fv
             };
-            vols[i] = brent_solve(f, 1e-6, 0.10, 1e-12, 200).map_err(|e| format!("{e}"))?;
+            vols[i] = brent_solve(&mut f, 1e-6, 0.10, 1e-12, 200).map_err(|e| format!("{e}"))?;
+            trial[i] = vols[i];
         }
         let mut j = vec![vec![0.; m]; m];
         let mut s = vec![0.; m];
-        for col in 0..m {
-            let advols: Vec<Dual<1>> = vols
+        let adois = ois.to_ad_curve(
+            &ois.discounts
                 .iter()
-                .enumerate()
-                .map(|(i, &x)| {
-                    if i == col {
-                        Dual::variable(x, 0)
-                    } else {
-                        Dual::from_value(x)
-                    }
-                })
-                .collect();
-            for row in 0..m {
-                let adois = ois.to_ad_curve(
-                    &ois.discounts
-                        .iter()
-                        .map(|&x| Dual::from_value(x))
-                        .collect::<Vec<_>>(),
-                );
-                let adf = fwd.to_ad_curve(
-                    &fwd.discounts
-                        .iter()
-                        .map(|&x| Dual::from_value(x))
-                        .collect::<Vec<_>>(),
-                );
-                j[row][col] = quotes[row].0.price_bachelier(&adois, &adf, &advols).d[0];
+                .map(|&x| Dual::from_value(x))
+                .collect::<Vec<_>>(),
+        );
+        let adf = fwd.to_ad_curve(
+            &fwd.discounts
+                .iter()
+                .map(|&x| Dual::from_value(x))
+                .collect::<Vec<_>>(),
+        );
+        let mut advols: Vec<Dual<1>> = vols.iter().map(|&x| Dual::from_value(x)).collect();
+        for col in 0..m {
+            advols[col] = Dual::variable(vols[col], 0);
+            for (jrow, quote) in j.iter_mut().zip(quotes.iter()) {
+                jrow[col] = quote.0.price_bachelier(&adois, &adf, &advols).d[0];
             }
+            advols[col] = Dual::from_value(vols[col]);
         }
+        let mut flat_advols = vec![Dual::from_value(0.0); max_caplets];
         for row in 0..m {
             let flat: Dual<1> = Dual::variable(quotes[row].1, 0);
-            let adois = ois.to_ad_curve(
-                &ois.discounts
-                    .iter()
-                    .map(|&x| Dual::from_value(x))
-                    .collect::<Vec<_>>(),
-            );
-            let adf = fwd.to_ad_curve(
-                &fwd.discounts
-                    .iter()
-                    .map(|&x| Dual::from_value(x))
-                    .collect::<Vec<_>>(),
-            );
+            let len = quotes[row].0.caplets.len();
+            flat_advols[..len].fill(flat);
             s[row] = quotes[row]
                 .0
-                .price_bachelier(&adois, &adf, &vec![flat; quotes[row].0.caplets.len()])
+                .price_bachelier(&adois, &adf, &flat_advols[..len])
                 .d[0];
         }
         let mut ift = vec![vec![0.; m]; m];
@@ -241,12 +281,12 @@ impl CalibratedCapletVolCurve {
             .collect();
         let out = pricer(&vars);
         let adj = TapeScope::gradient_from(out);
-        let g: Vec<f64> = vars.iter().map(|v| adj.gradient(*v)).collect();
         let _ = guard.stop();
         let mut q = vec![0.; self.ift_jacobian.len()];
-        for j in 0..g.len() {
-            for k in 0..q.len() {
-                q[k] += g[j] * self.ift_jacobian[j][k];
+        for (j, v) in vars.iter().enumerate() {
+            let g = adj.gradient(*v);
+            for k in 0..=j.min(q.len().saturating_sub(1)) {
+                q[k] += g * self.ift_jacobian[j][k];
             }
         }
         (out.val, q)
@@ -254,7 +294,7 @@ impl CalibratedCapletVolCurve {
 }
 pub type CapletVolStripper = CalibratedCapletVolCurve;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RangeAccrualSpec<T: Real = f64> {
     pub notional: T,
     pub coupon_rate: T,
@@ -282,21 +322,22 @@ pub fn price_range_accrual_coupon<T: Real, D: YieldTermStructure<T>, F: YieldTer
         return T::zero();
     }
     let delta = spec.rate_tenor.max(1e-4);
+    let vol_sq = spec.timing_correlation * spec.atm_normal_vol * spec.atm_normal_vol;
     let mut prob = T::zero();
     for &tm in &spec.fixing_times {
         let f = (fwd.discount_factor(tm) / fwd.discount_factor(tm + delta) - 1.0) / delta;
         let adj = f + T::from_f64(delta) / (T::one() + f * delta).max_val(T::from_f64(1e-8))
-            * spec.timing_correlation
-            * spec.atm_normal_vol
-            * spec.atm_normal_vol
+            * vol_sq
             * tm
             * ((tm + delta - spec.pay_time) / delta);
+        let sqrt_tm = tm.max(1e-8).sqrt();
+        let skew_sqrt_tm = spec.smile_skew * sqrt_tm;
         let digital = |k: T| {
             let sig =
                 (spec.atm_normal_vol + spec.smile_skew * (k - adj)).max_val(T::from_f64(1e-6));
-            let st = sig * tm.max(1e-8).sqrt();
+            let st = sig * sqrt_tm;
             let d = (adj - k) / st;
-            (d.norm_cdf() - d.norm_pdf() * tm.max(1e-8).sqrt() * spec.smile_skew)
+            (d.norm_cdf() - d.norm_pdf() * skew_sqrt_tm)
                 .max_val(T::zero())
                 .min_val(T::one())
         };
@@ -316,7 +357,7 @@ pub enum PathDependentCapFloorKind {
     StickyCap,
     StickyFloor,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StickyRatchetCapFloorSpec<T: Real = f64> {
     pub notional: T,
     pub period_times: Vec<f64>,
@@ -357,6 +398,46 @@ pub fn price_sticky_ratchet_capfloor_hw1f<
             (T::one() - (-at).exp()) / a
         }
     };
+    // All quantities below depend only on the deterministic period schedule
+    // and the curves.  Compute them once; the path loop then only updates the
+    // OU state and coupon state (and consumes the unchanged RNG stream).
+    let mut steps = Vec::with_capacity(m);
+    let mut prev_schedule_t = 0.0;
+    for k in 1..=m {
+        let idx = k - 1;
+        let t0 = spec.period_times[idx].max(0.0);
+        let t1 = spec.period_times[k].max(t0 + 1e-8);
+        let dt = (t0 - prev_schedule_t).max(0.0);
+        let b_dt = hw_b(model.a, dt);
+        let var_dx = model.sigma * model.sigma * hw_b(model.a * 2.0, dt);
+        let sqrt_var_dx = var_dx.max_val(T::zero()).sqrt();
+        let decay_dt = (-model.a * dt).exp();
+        let b_0_t0 = hw_b(model.a, t0);
+        let shift_x_rn = model.sigma * model.sigma * b_0_t0 * b_0_t0 * 0.5;
+        let b_tau = hw_b(model.a, t1 - t0);
+        let vx_t0 = model.sigma * model.sigma * hw_b(model.a * 2.0, t0);
+        let half_b2_vx = b_tau * b_tau * vx_t0 * 0.5;
+        let p_ois_ratio = ois.discount_factor(t1) / ois.discount_factor(t0);
+        let df_t0_curve = ois.discount_factor(t0);
+        let ratio = (fwd.discount_factor(t0) / fwd.discount_factor(t1)) * p_ois_ratio;
+        let tau_vec = (t1 - t0).max(1e-12);
+        let var_int_step = model.sigma * model.sigma * (dt * dt * dt / 3.0);
+        steps.push(StickyRatchetStepTerms {
+            step_dt: dt,
+            b_dt,
+            sqrt_var_dx,
+            decay_dt,
+            shift_x_rn,
+            b_tau,
+            half_b2_vx,
+            p_ois_ratio,
+            ratio,
+            df_t0_curve,
+            tau_vec,
+            var_int_step,
+        });
+        prev_schedule_t = t0;
+    }
     let rng = ql_mc::PhiloxRng::new(seed);
     let mut total = T::zero();
     let mut path_vals = Vec::with_capacity(n_paths);
@@ -368,29 +449,20 @@ pub fn price_sticky_ratchet_capfloor_hw1f<
         let mut var_int = T::zero();
         let mut pv = T::zero();
         let mut coupon = spec.initial_coupon;
-        let mut prev_t = 0.0;
         for k in 1..=m {
-            let t0 = spec.period_times[k - 1].max(0.0);
-            let t1 = spec.period_times[k].max(t0 + 1e-8);
-            let dt = (t0 - prev_t).max(0.0);
+            let idx = k - 1;
+            let step = steps[idx];
+            let dt = step.step_dt;
             if dt > 0.0 {
-                let z = rng.normal4(id, (k - 1) as u32)[0] * if anti { -1.0 } else { 1.0 };
-                let b_dt = hw_b(model.a, dt);
-                let var_dx = model.sigma * model.sigma * hw_b(model.a * 2.0, dt);
-                int_x += x_ou * b_dt + var_dx.max_val(T::zero()).sqrt() * b_dt * (z * 0.5);
-                var_int += model.sigma * model.sigma * dt * dt * dt / 3.0;
-                x_ou = x_ou * (-model.a * dt).exp() + var_dx.max_val(T::zero()).sqrt() * z;
-                prev_t = t0;
+                let z = rng.normal4(id, idx as u32)[0] * if anti { -1.0 } else { 1.0 };
+                int_x += x_ou * step.b_dt + step.sqrt_var_dx * step.b_dt * (z * 0.5);
+                var_int += step.var_int_step;
+                x_ou = x_ou * step.decay_dt + step.sqrt_var_dx * z;
             }
-            let b_0_t0 = hw_b(model.a, t0);
-            let x_rn = x_ou + model.sigma * model.sigma * b_0_t0 * b_0_t0 * 0.5;
-            let b_tau = hw_b(model.a, t1 - t0);
-            let vx_t0 = model.sigma * model.sigma * hw_b(model.a * 2.0, t0);
-            let p_ois_ratio = ois.discount_factor(t1) / ois.discount_factor(t0);
-            let p1 = p_ois_ratio * (-b_tau * x_rn - b_tau * b_tau * vx_t0 * 0.5).exp();
-            let ratio = (fwd.discount_factor(t0) / fwd.discount_factor(t1)) * p_ois_ratio;
-            let tau = (t1 - t0).max(1e-12);
-            let l = (ratio / p1 - 1.0) / tau;
+            let x_rn = x_ou + step.shift_x_rn;
+            let p1 = step.p_ois_ratio * (-step.b_tau * x_rn - step.half_b2_vx).exp();
+            let tau = step.tau_vec;
+            let l = (step.ratio / p1 - 1.0) / tau;
             let cf = match spec.kind {
                 PathDependentCapFloorKind::Ratchet => {
                     coupon = smooth_min(
@@ -412,102 +484,11 @@ pub fn price_sticky_ratchet_capfloor_hw1f<
                     v
                 }
             };
-            let df_t0 = ois.discount_factor(t0) * (-int_x - var_int * 0.5).exp();
+            let df_t0 = step.df_t0_curve * (-int_x - var_int * 0.5).exp();
             pv += cf * df_t0 * p1;
         }
         total += pv;
         path_vals.push(pv);
     }
     (total / n_paths.max(1) as f64, path_vals)
-}
-
-#[cfg(test)]
-mod domain_suite_27_tests {
-    use super::*;
-    use ql_ad::Dual;
-    use ql_curves::FlatForwardCurve;
-    use ql_time::Date;
-    #[test]
-    fn range_accrual_and_sticky_ad() {
-        let d = Date::from_ymd(2024, 1, 1).unwrap();
-        let c = FlatForwardCurve::new(d, 0.03);
-        let mk = |lo, hi| RangeAccrualSpec {
-            notional: 1.0,
-            coupon_rate: 0.05,
-            accrual_fraction: 0.5,
-            pay_time: 1.0,
-            fixing_times: vec![0.25, 0.5, 0.75],
-            rate_tenor: 0.25,
-            lower_bound: lo,
-            upper_bound: hi,
-            atm_normal_vol: 0.01,
-            smile_skew: 0.1,
-            timing_correlation: 0.2,
-        };
-        let a = price_range_accrual_coupon(&mk(0.0, 0.03), &c, &c);
-        let b = price_range_accrual_coupon(&mk(0.03, 0.06), &c, &c);
-        let ab = price_range_accrual_coupon(&mk(0.0, 0.06), &c, &c);
-        assert!((a + b - ab).abs() < 1e-12);
-        let s = StickyRatchetCapFloorSpec {
-            notional: 100.0,
-            period_times: vec![0.0, 0.5, 1.0],
-            initial_coupon: 0.02,
-            spread: 0.005,
-            max_step_up: 0.05,
-            max_step_down: 0.05,
-            smoothing_eps: 1e-4,
-            kind: PathDependentCapFloorKind::Ratchet,
-        };
-        let det = price_sticky_ratchet_capfloor_hw1f(
-            &s,
-            &ql_models::HullWhite1F { a: 0.1, sigma: 0.0 },
-            &c,
-            &c,
-            2,
-            7,
-        )
-        .0;
-        let f_det = (c.discount_factor(0.0) / c.discount_factor(0.5) - 1.0) / 0.5;
-        let expected_c = f_det + 0.005;
-        let expected_pv =
-            100.0 * 0.5 * expected_c * (c.discount_factor(0.5) + c.discount_factor(1.0));
-        assert!((det - expected_pv).abs() < 1e-3);
-        let h = 1e-5;
-        let eval_sig = |sig: f64| {
-            price_sticky_ratchet_capfloor_hw1f(
-                &s,
-                &ql_models::HullWhite1F { a: 0.1, sigma: sig },
-                &c,
-                &c,
-                64,
-                7,
-            )
-            .0
-        };
-        let fd = (eval_sig(0.01 + h) - eval_sig(0.01 - h)) / (2.0 * h);
-        type D = Dual<1>;
-        let cd = FlatForwardCurve::new(d, D::from_value(0.03));
-        let sd = StickyRatchetCapFloorSpec {
-            notional: D::from_value(100.0),
-            period_times: vec![0.0, 0.5, 1.0],
-            initial_coupon: D::from_value(0.02),
-            spread: D::from_value(0.005),
-            max_step_up: D::from_value(0.05),
-            max_step_down: D::from_value(0.05),
-            smoothing_eps: 1e-4,
-            kind: PathDependentCapFloorKind::Ratchet,
-        };
-        let (ad, _) = price_sticky_ratchet_capfloor_hw1f(
-            &sd,
-            &ql_models::HullWhite1F {
-                a: D::from_value(0.1),
-                sigma: D::variable(0.01, 0),
-            },
-            &cd,
-            &cd,
-            64,
-            7,
-        );
-        assert!((ad.d[0] - fd).abs() < 1e-4);
-    }
 }

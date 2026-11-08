@@ -3,21 +3,23 @@
 use crate::{Complex, CosHestonEngine, HestonParams};
 use ql_ad::Real;
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AnalyticBsmHullWhiteEngine;
 impl AnalyticBsmHullWhiteEngine {
     pub fn effective_variance<T: Real>(vol_s: T, kappa_r: T, eta_r: T, rho_sr: T, expiry: T) -> T {
         let t = expiry.max_val(T::zero());
         let k = kappa_r;
-        let rate_var = if k.val().abs() < 1e-6 {
-            eta_r * eta_r * t * t * t / 3.0
+        let (rate_var, cross) = if k.val().abs() < 1e-6 {
+            (
+                eta_r * eta_r * t * t * t / 3.0,
+                rho_sr * vol_s * eta_r * t * t,
+            )
         } else {
-            eta_r * eta_r / (k * k * k * 2.0)
-                * (k * t * 2.0 + (-k * t).exp() * 4.0 - (-k * t * 2.0).exp() - 3.0)
-        };
-        let cross = if k.val().abs() < 1e-6 {
-            rho_sr * vol_s * eta_r * t * t
-        } else {
-            rho_sr * vol_s * eta_r / (k * k) * (k * t - T::from_f64(1.0) + (-k * t).exp()) * 2.0
+            let e_kt = (-k * t).exp();
+            (
+                eta_r * eta_r / (k * k * k * 2.0) * (k * t * 2.0 + e_kt * 4.0 - e_kt * e_kt - 3.0),
+                rho_sr * vol_s * eta_r / (k * k) * (k * t - T::from_f64(1.0) + e_kt) * 2.0,
+            )
         };
         vol_s * vol_s * t + rate_var + cross
     }
@@ -43,7 +45,7 @@ impl AnalyticBsmHullWhiteEngine {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct HestonHullWhiteParams<T: Real> {
     pub v0: T,
     pub kappa_v: T,
@@ -92,6 +94,48 @@ fn hw_cross_integral<T: Real>(kappa_r: T, c: T, t: T) -> T {
     }
 }
 
+fn heston_hw_cross_covariance<T: Real>(p: &HestonHullWhiteParams<T>, t: T) -> T {
+    let (a_go, b_go, c_go) = go_sqrt_moment_params(p);
+    if p.kappa_r.val().abs() < 1e-8 {
+        p.rho_sr * p.eta_r * (a_go * t * t + b_go * hw_cross_integral(p.kappa_r, c_go, t) * 2.0)
+    } else {
+        let kr = p.kappa_r;
+        let int0 = (kr * t - T::one() + (-kr * t).exp()) / (kr * kr);
+        let int1 = hw_cross_integral(kr, c_go, t);
+        p.rho_sr * p.eta_r * 2.0 * (a_go * int0 + b_go * int1)
+    }
+}
+
+fn heston_hw_hybrid_setup<T: Real>(
+    p: &HestonHullWhiteParams<T>,
+    expiry: T,
+) -> (HestonParams<T>, T) {
+    let h = HestonParams {
+        v0: p.v0,
+        kappa: p.kappa_v,
+        theta: p.theta_v,
+        sigma_v: p.xi_v,
+        rho: p.rho_sv,
+    };
+    let extra = AnalyticBsmHullWhiteEngine::effective_variance(
+        T::zero(),
+        p.kappa_r,
+        p.eta_r,
+        p.rho_sr,
+        expiry,
+    );
+    let t = expiry.max_val(T::zero());
+    let mean_var = if p.kappa_v.val().abs() < 1e-8 {
+        p.v0 * t - (p.v0 - p.theta_v) * p.kappa_v * t * t * 0.5
+            + (p.v0 - p.theta_v) * p.kappa_v * p.kappa_v * t * t * t / 6.0
+    } else {
+        p.theta_v * t + (p.v0 - p.theta_v) * (T::one() - (-p.kappa_v * t).exp()) / p.kappa_v
+    };
+    let cross = heston_hw_cross_covariance(p, t);
+    let hyb = (extra + cross).max_val(-mean_var * 0.9);
+    (h, hyb)
+}
+
 pub fn h1_hw_char_func_unit_spot<T: Real>(
     u: f64,
     expiry: T,
@@ -122,15 +166,7 @@ pub fn h1_hw_char_func_unit_spot<T: Real>(
     );
     // Grzelak--Oosterlee moment matching: approximate E[sqrt(v_t)] by
     // a_GO+b_GO exp(-kappa_v t), then integrate the OU covariance exactly.
-    let (a_go, b_go, c_go) = go_sqrt_moment_params(p);
-    let cross = if p.kappa_r.val().abs() < 1e-8 {
-        p.rho_sr * p.eta_r * (a_go * t * t + b_go * hw_cross_integral(p.kappa_r, c_go, t) * 2.0)
-    } else {
-        let kr = p.kappa_r;
-        let int0 = (kr * t - T::one() + (-kr * t).exp()) / (kr * kr);
-        let int1 = hw_cross_integral(kr, c_go, t);
-        p.rho_sr * p.eta_r * 2.0 * (a_go * int0 + b_go * int1)
-    };
+    let cross = heston_hw_cross_covariance(p, t);
     let hyb = hw_var + cross;
     let uu = T::from_f64(u);
     // Construct in complex form to preserve both real and imaginary parts;
@@ -141,7 +177,7 @@ pub fn h1_hw_char_func_unit_spot<T: Real>(
     (out.re, out.im)
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CosHestonHullWhiteEngine {
     pub n_terms: usize,
     pub l_trunc: f64,
@@ -166,37 +202,45 @@ impl CosHestonHullWhiteEngine {
         expiry: T,
         is_call: bool,
     ) -> T {
-        let h = HestonParams {
-            v0: p.v0,
-            kappa: p.kappa_v,
-            theta: p.theta_v,
-            sigma_v: p.xi_v,
-            rho: p.rho_sv,
-        };
-        let extra = AnalyticBsmHullWhiteEngine::effective_variance(
-            T::zero(),
-            p.kappa_r,
-            p.eta_r,
-            p.rho_sr,
+        let (h, hyb) = heston_hw_hybrid_setup(p, expiry);
+        CosHestonEngine {
+            n_terms: self.n_terms,
+            l_trunc: self.l_trunc,
+        }
+        .price_single_impl_extra(
+            |u| {
+                let z = h.char_func_unit_spot(u, rate, div, expiry);
+                let q = u * u + Complex::i() * u;
+                z * (-(q) * Complex::from_real(hyb * 0.5)).exp()
+            },
+            p.v0,
+            p.theta_v,
+            p.xi_v,
+            p.kappa_v,
+            p.rho_sv,
+            spot,
+            rate,
+            div,
             expiry,
-        );
-        let t = expiry.max_val(T::zero());
-        let mean_var = if p.kappa_v.val().abs() < 1e-8 {
-            p.v0 * t - (p.v0 - p.theta_v) * p.kappa_v * t * t * 0.5
-                + (p.v0 - p.theta_v) * p.kappa_v * p.kappa_v * t * t * t / 6.0
-        } else {
-            p.theta_v * t + (p.v0 - p.theta_v) * (T::one() - (-p.kappa_v * t).exp()) / p.kappa_v
-        };
-        let (a_go, b_go, c_go) = go_sqrt_moment_params(p);
-        let cross = if p.kappa_r.val().abs() < 1e-8 {
-            p.rho_sr * p.eta_r * (a_go * t * t + b_go * hw_cross_integral(p.kappa_r, c_go, t) * 2.0)
-        } else {
-            let kr = p.kappa_r;
-            let int0 = (kr * t - T::one() + (-kr * t).exp()) / (kr * kr);
-            let int1 = hw_cross_integral(kr, c_go, t);
-            p.rho_sr * p.eta_r * 2.0 * (a_go * int0 + b_go * int1)
-        };
-        let hyb = (extra + cross).max_val(-mean_var * 0.9);
+            strike,
+            is_call,
+            hyb,
+            -hyb * 0.5,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn price_strip<T: Real>(
+        &self,
+        p: &HestonHullWhiteParams<T>,
+        spot: T,
+        strikes: &[T],
+        rate: T,
+        div: T,
+        expiry: T,
+        is_call: bool,
+    ) -> Vec<T> {
+        let (h, hyb) = heston_hw_hybrid_setup(p, expiry);
         CosHestonEngine {
             n_terms: self.n_terms,
             l_trunc: self.l_trunc,
@@ -216,27 +260,10 @@ impl CosHestonHullWhiteEngine {
             rate,
             div,
             expiry,
-            std::slice::from_ref(&strike),
+            strikes,
             is_call,
             hyb,
             -hyb * 0.5,
-        )[0]
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn price_strip<T: Real>(
-        &self,
-        p: &HestonHullWhiteParams<T>,
-        spot: T,
-        strikes: &[T],
-        rate: T,
-        div: T,
-        expiry: T,
-        is_call: bool,
-    ) -> Vec<T> {
-        strikes
-            .iter()
-            .map(|&k| self.price(p, spot, k, rate, div, expiry, is_call))
-            .collect()
+        )
     }
 }

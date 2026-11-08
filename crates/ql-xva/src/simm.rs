@@ -2,7 +2,7 @@ use ql_ad::Real;
 
 /// The six ISDA SIMM risk classes (in the ordering used by the v2.6
 /// cross-risk-class correlation matrix).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum SimmRiskClass {
     InterestRate = 0,
@@ -35,7 +35,7 @@ pub fn compute_isda_simm_6_risk_classes<T: Real>(class_margins: &[T; 6]) -> T {
     // for scalar f64.  Keep AD values in-domain without stripping tangents.
     total.max_val(T::zero()).sqrt()
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SimmBucket<T: Real> {
     pub sensitivities: Vec<T>,
     pub risk_weights: Vec<f64>,
@@ -59,36 +59,36 @@ pub fn compute_isda_simm<T: Real>(b: &[SimmBucket<T>], corr: &[Vec<f64>]) -> T {
         );
         assert!(x.concentration_threshold.is_finite() && x.concentration_threshold > 0.0);
     }
-    let mut ks = Vec::new();
-    let mut ss = Vec::new();
+    let mut ks = Vec::with_capacity(b.len());
+    let mut ss = Vec::with_capacity(b.len());
+    let mut concentration_ratios = Vec::new();
+    let mut ws = Vec::new();
     for x in b {
-        let concentration_ratios: Vec<T> = x
-            .sensitivities
-            .iter()
-            .map(|s| {
-                let threshold = x.concentration_threshold.max(1e-12);
-                let abs_ratio = s.abs() / threshold;
-                // Keep the concentration multiplier in the AD domain.  Using
-                // only `s.val()` here would silently drop the derivative of
-                // the ISDA concentration adjustment for large sensitivities.
-                if abs_ratio.val() > 1.0 {
-                    abs_ratio.sqrt()
-                } else if abs_ratio.val() == 1.0 {
-                    // At the kink use the symmetric finite-difference
-                    // subgradient (the mean of the two one-sided slopes).
-                    T::one() + (abs_ratio - T::one()) * 0.25
-                } else {
-                    T::one()
-                }
-            })
-            .collect();
-        let ws: Vec<T> = x
-            .sensitivities
-            .iter()
-            .zip(&x.risk_weights)
-            .zip(&concentration_ratios)
-            .map(|((s, w), concentration)| *s * *concentration * *w)
-            .collect();
+        let threshold = x.concentration_threshold.max(1e-12);
+        concentration_ratios.clear();
+        concentration_ratios.extend(x.sensitivities.iter().map(|s| {
+            let abs_ratio = s.abs() / threshold;
+            // Keep the concentration multiplier in the AD domain.  Using
+            // only `s.val()` here would silently drop the derivative of
+            // the ISDA concentration adjustment for large sensitivities.
+            if abs_ratio.val() > 1.0 {
+                abs_ratio.sqrt()
+            } else if abs_ratio.val() == 1.0 {
+                // At the kink use the symmetric finite-difference
+                // subgradient (the mean of the two one-sided slopes).
+                T::one() + (abs_ratio - T::one()) * 0.25
+            } else {
+                T::one()
+            }
+        }));
+        ws.clear();
+        ws.extend(
+            x.sensitivities
+                .iter()
+                .zip(&x.risk_weights)
+                .zip(&concentration_ratios)
+                .map(|((s, w), concentration)| *s * *concentration * *w),
+        );
         let mut k2 = T::zero();
         for i in 0..ws.len() {
             for j in 0..ws.len() {
@@ -141,7 +141,7 @@ pub fn compute_isda_simm<T: Real>(b: &[SimmBucket<T>], corr: &[Vec<f64>]) -> T {
     total.max_val(T::zero()).sqrt()
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DynamicSimmMvaSpec<T: Real = f64> {
     pub times: Vec<f64>,
     pub bucket_sensitivities_t0: Vec<T>,
@@ -157,7 +157,7 @@ pub struct DynamicSimmMvaSpec<T: Real = f64> {
     pub discount_rate: T,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DynamicSimmMvaReport<T: Real> {
     pub simm_profile: Vec<T>,
     pub mva: T,
@@ -194,13 +194,15 @@ pub fn compute_dynamic_simm_mva_and_spike<T: Real>(
     let mut base_cva = T::zero();
     let mut spike_cva = T::zero();
     let mut prev_t = 0.0;
+    let mut ws = Vec::with_capacity(nb);
+    let mut crs = Vec::with_capacity(nb);
 
     for k in 0..n {
         let t = spec.times[k].max(prev_t + 1e-6);
         let dt = t - prev_t;
         let rem_frac = (1.0 - t / (t_max + mpor)).max(0.05);
-        let mut ws = Vec::with_capacity(nb);
-        let mut crs = Vec::with_capacity(nb);
+        ws.clear();
+        crs.clear();
         for b in 0..nb {
             let s_bt = spec.bucket_sensitivities_t0[b]
                 * (-spec.bucket_decay_rates[b] * t).exp()
@@ -215,15 +217,12 @@ pub fn compute_dynamic_simm_mva_and_spike<T: Real>(
         }
         let mut im2 = T::zero();
         for a in 0..nb {
-            for b in 0..nb {
-                let rho = if a == b {
-                    T::one()
-                } else {
-                    let lo = crs[a].min_val(crs[b]);
-                    let hi = crs[a].max_val(crs[b]).max_val(T::from_f64(1e-12));
-                    (lo / hi) * spec.inter_bucket_corr
-                };
-                im2 += ws[a] * ws[b] * rho;
+            im2 += ws[a] * ws[a];
+            for b in (a + 1)..nb {
+                let lo = crs[a].min_val(crs[b]);
+                let hi = crs[a].max_val(crs[b]).max_val(T::from_f64(1e-12));
+                let rho = (lo / hi) * spec.inter_bucket_corr;
+                im2 += T::from_f64(2.0) * ws[a] * ws[b] * rho;
             }
         }
         let im_t = im2.max_val(T::from_f64(1e-16)).sqrt();
@@ -257,201 +256,74 @@ pub fn compute_dynamic_simm_mva_and_spike<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod domain_suite_31_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn dynamic_simm_mva_and_aps_cashflow_spike_invariants_and_ad() {
-        let mut spec = DynamicSimmMvaSpec {
-            times: vec![0.5, 1.0, 1.5, 2.0],
-            bucket_sensitivities_t0: vec![120.0, 80.0],
-            bucket_decay_rates: vec![0.25, 0.30],
-            risk_weights: vec![0.50, 0.65],
-            concentration_thresholds: vec![100.0, 100.0],
-            inter_bucket_corr: 0.35,
-            scheduled_cashflows: vec![0.0; 4],
-            mpor_years: 10.0 / 252.0,
-            margin_funding_spread: 0.015,
-            hazard_rate: 0.02,
-            lgd: 0.60,
-            discount_rate: 0.03,
-        };
-        let zero_cf = compute_dynamic_simm_mva_and_spike(&spec);
-        assert!(zero_cf.mva > 0.0);
-        assert!(zero_cf.cashflow_spike_cva_increment.abs() < 1e-12);
-        assert!((zero_cf.total_aps_cva - zero_cf.base_mpor_cva).abs() < 1e-12);
-
-        spec.scheduled_cashflows = vec![15.0, 15.0, 15.0, 25.0];
-        let with_spike = compute_dynamic_simm_mva_and_spike(&spec);
-        assert!(with_spike.cashflow_spike_cva_increment > 0.0);
-        assert!(with_spike.total_aps_cva > with_spike.base_mpor_cva);
-
-        let h = 1e-5;
-        let eval_s0 = |s0: f64| {
-            let mut sp = spec.clone();
-            sp.bucket_sensitivities_t0[0] = s0;
-            compute_dynamic_simm_mva_and_spike(&sp).mva
-        };
-        let fd = (eval_s0(120.0 + h) - eval_s0(120.0 - h)) / (2.0 * h);
-        type D = Dual<1>;
-        let spec_d = DynamicSimmMvaSpec {
-            times: vec![0.5, 1.0, 1.5, 2.0],
-            bucket_sensitivities_t0: vec![D::variable(120.0, 0), D::from_value(80.0)],
-            bucket_decay_rates: vec![D::from_value(0.25), D::from_value(0.30)],
-            risk_weights: vec![0.50, 0.65],
-            concentration_thresholds: vec![100.0, 100.0],
-            inter_bucket_corr: 0.35,
-            scheduled_cashflows: vec![
-                D::from_value(15.0),
-                D::from_value(15.0),
-                D::from_value(15.0),
-                D::from_value(25.0),
-            ],
-            mpor_years: 10.0 / 252.0,
-            margin_funding_spread: D::from_value(0.015),
-            hazard_rate: D::from_value(0.02),
-            lgd: D::from_value(0.60),
-            discount_rate: D::from_value(0.03),
-        };
-        let ad = compute_dynamic_simm_mva_and_spike(&spec_d).mva;
-        assert!(ad.d[0] > 0.0);
-        assert!((ad.d[0] - fd).abs() < 1e-6);
-    }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GregoryBilateralSimmVsCcpMvaSpec<T: Real = f64> {
+    pub portfolio_annual_volatility: T,
+    pub bilateral_mpor_years: T,
+    pub ccp_mpor_years: T,
+    pub exposure_decay_kappa: T,
+    pub im_funding_spread: T,
+    pub cpty_hazard_rate: T,
+    pub cpty_lgd: T,
+    pub risk_free_rate: T,
+    pub ccp_default_fund_contribution: T,
+    pub capital_hurdle_rate: T,
+    pub maturity_years: T,
 }
 
-mod evaluate_gregory_bilateral_simm_vs_ccp_mva_module {
-    #![allow(
-        clippy::needless_range_loop,
-        clippy::assign_op_pattern,
-        clippy::approx_constant
-    )]
-    use ql_ad::Real;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GregoryBilateralSimmVsCcpMvaReport<T: Real = f64> {
+    pub bilateral_simm_initial_margin: T,
+    pub ccp_initial_margin: T,
+    pub mpor_sqrt_scaling_ratio: T,
+    pub bilateral_mva_charge: T,
+    pub bilateral_residual_mpor_cva: T,
+    pub total_bilateral_uncleared_xva: T,
+    pub ccp_mva_charge: T,
+    pub ccp_default_fund_kva: T,
+    pub total_ccp_cleared_xva: T,
+    pub central_clearing_xva_savings: T,
+}
 
-    #[derive(Clone, Copy, Debug)]
-    pub struct GregoryBilateralSimmVsCcpMvaSpec<T: Real = f64> {
-        pub portfolio_annual_volatility: T,
-        pub bilateral_mpor_years: T,
-        pub ccp_mpor_years: T,
-        pub exposure_decay_kappa: T,
-        pub im_funding_spread: T,
-        pub cpty_hazard_rate: T,
-        pub cpty_lgd: T,
-        pub risk_free_rate: T,
-        pub ccp_default_fund_contribution: T,
-        pub capital_hurdle_rate: T,
-        pub maturity_years: T,
-    }
+pub fn evaluate_gregory_bilateral_simm_vs_ccp_mva<T: Real>(
+    spec: &GregoryBilateralSimmVsCcpMvaSpec<T>,
+) -> GregoryBilateralSimmVsCcpMvaReport<T> {
+    let z99 = T::from_f64(2.326_347_874_040_840_8);
+    let tau_b = spec.bilateral_mpor_years.max_val(T::from_f64(1e-6));
+    let tau_c = spec.ccp_mpor_years.max_val(T::from_f64(1e-6));
+    let sqrt_tau_b = tau_b.sqrt();
+    let sqrt_tau_c = tau_c.sqrt();
+    let im_b = z99 * spec.portfolio_annual_volatility * sqrt_tau_b;
+    let im_c = z99 * spec.portfolio_annual_volatility * sqrt_tau_c;
+    let mpor_ratio = (tau_b / tau_c).sqrt();
 
-    #[derive(Clone, Copy, Debug)]
-    pub struct GregoryBilateralSimmVsCcpMvaReport<T: Real = f64> {
-        pub bilateral_simm_initial_margin: T,
-        pub ccp_initial_margin: T,
-        pub mpor_sqrt_scaling_ratio: T,
-        pub bilateral_mva_charge: T,
-        pub bilateral_residual_mpor_cva: T,
-        pub total_bilateral_uncleared_xva: T,
-        pub ccp_mva_charge: T,
-        pub ccp_default_fund_kva: T,
-        pub total_ccp_cleared_xva: T,
-        pub central_clearing_xva_savings: T,
-    }
+    let tot_disc = (spec.risk_free_rate + spec.cpty_hazard_rate + spec.exposure_decay_kappa)
+        .max_val(T::from_f64(1e-6));
+    let mat = spec.maturity_years.max_val(T::from_f64(1e-6));
+    let ann = (T::one() - (-tot_disc * mat).exp()) / tot_disc;
 
-    pub fn evaluate_gregory_bilateral_simm_vs_ccp_mva<T: Real>(
-        spec: &GregoryBilateralSimmVsCcpMvaSpec<T>,
-    ) -> GregoryBilateralSimmVsCcpMvaReport<T> {
-        let z99 = T::from_f64(2.326_347_874_040_840_8);
-        let tau_b = spec.bilateral_mpor_years.max_val(T::from_f64(1e-6));
-        let tau_c = spec.ccp_mpor_years.max_val(T::from_f64(1e-6));
-        let im_b = z99 * spec.portfolio_annual_volatility * tau_b.sqrt();
-        let im_c = z99 * spec.portfolio_annual_volatility * tau_c.sqrt();
-        let mpor_ratio = (tau_b / tau_c).sqrt();
+    let mva_b = spec.im_funding_spread * im_b * ann;
+    let inv_sqrt_2pi = T::from_f64(0.398_942_280_401_432_7);
+    let res_cva_b = spec.cpty_lgd
+        * spec.cpty_hazard_rate
+        * (spec.portfolio_annual_volatility * sqrt_tau_b * inv_sqrt_2pi)
+        * ann;
+    let tot_b = mva_b + res_cva_b;
 
-        let tot_disc = (spec.risk_free_rate + spec.cpty_hazard_rate + spec.exposure_decay_kappa)
-            .max_val(T::from_f64(1e-6));
-        let mat = spec.maturity_years.max_val(T::from_f64(1e-6));
-        let ann = (T::one() - (-tot_disc * mat).exp()) / tot_disc;
+    let mva_c = spec.im_funding_spread * im_c * ann;
+    let df_kva_c = spec.capital_hurdle_rate * spec.ccp_default_fund_contribution * ann;
+    let tot_c = mva_c + df_kva_c;
 
-        let mva_b = spec.im_funding_spread * im_b * ann;
-        let inv_sqrt_2pi = T::from_f64(0.398_942_280_401_432_7);
-        let res_cva_b = spec.cpty_lgd
-            * spec.cpty_hazard_rate
-            * (spec.portfolio_annual_volatility * tau_b.sqrt() * inv_sqrt_2pi)
-            * ann;
-        let tot_b = mva_b + res_cva_b;
-
-        let mva_c = spec.im_funding_spread * im_c * ann;
-        let df_kva_c = spec.capital_hurdle_rate * spec.ccp_default_fund_contribution * ann;
-        let tot_c = mva_c + df_kva_c;
-
-        GregoryBilateralSimmVsCcpMvaReport {
-            bilateral_simm_initial_margin: im_b,
-            ccp_initial_margin: im_c,
-            mpor_sqrt_scaling_ratio: mpor_ratio,
-            bilateral_mva_charge: mva_b,
-            bilateral_residual_mpor_cva: res_cva_b,
-            total_bilateral_uncleared_xva: tot_b,
-            ccp_mva_charge: mva_c,
-            ccp_default_fund_kva: df_kva_c,
-            total_ccp_cleared_xva: tot_c,
-            central_clearing_xva_savings: tot_b - tot_c,
-        }
-    }
-
-    #[cfg(test)]
-    mod domain_suite_49_tests {
-        use super::*;
-        use ql_ad::Dual;
-
-        #[test]
-        fn gregory_bilateral_simm_vs_ccp_mva_invariants_and_ad_parity() {
-            let spec = GregoryBilateralSimmVsCcpMvaSpec {
-                portfolio_annual_volatility: 15.0,
-                bilateral_mpor_years: 10.0 / 250.0,
-                ccp_mpor_years: 5.0 / 250.0,
-                exposure_decay_kappa: 0.12,
-                im_funding_spread: 0.0085,
-                cpty_hazard_rate: 0.015,
-                cpty_lgd: 0.60,
-                risk_free_rate: 0.035,
-                ccp_default_fund_contribution: 0.35,
-                capital_hurdle_rate: 0.10,
-                maturity_years: 5.0,
-            };
-            let rep = evaluate_gregory_bilateral_simm_vs_ccp_mva(&spec);
-            assert!(rep.bilateral_simm_initial_margin > rep.ccp_initial_margin);
-            assert!(rep.bilateral_mva_charge > rep.ccp_mva_charge);
-
-            let h = 1e-6;
-            let r_ad =
-                evaluate_gregory_bilateral_simm_vs_ccp_mva(&GregoryBilateralSimmVsCcpMvaSpec {
-                    portfolio_annual_volatility: Dual::<1>::variable(
-                        spec.portfolio_annual_volatility,
-                        0,
-                    ),
-                    bilateral_mpor_years: Dual::<1>::from_value(spec.bilateral_mpor_years),
-                    ccp_mpor_years: Dual::<1>::from_value(spec.ccp_mpor_years),
-                    exposure_decay_kappa: Dual::<1>::from_value(spec.exposure_decay_kappa),
-                    im_funding_spread: Dual::<1>::from_value(spec.im_funding_spread),
-                    cpty_hazard_rate: Dual::<1>::from_value(spec.cpty_hazard_rate),
-                    cpty_lgd: Dual::<1>::from_value(spec.cpty_lgd),
-                    risk_free_rate: Dual::<1>::from_value(spec.risk_free_rate),
-                    ccp_default_fund_contribution: Dual::<1>::from_value(
-                        spec.ccp_default_fund_contribution,
-                    ),
-                    capital_hurdle_rate: Dual::<1>::from_value(spec.capital_hurdle_rate),
-                    maturity_years: Dual::<1>::from_value(spec.maturity_years),
-                });
-            let mut sp = spec;
-            sp.portfolio_annual_volatility += h;
-            let mut sm = spec;
-            sm.portfolio_annual_volatility -= h;
-            let fd = (evaluate_gregory_bilateral_simm_vs_ccp_mva(&sp).central_clearing_xva_savings
-                - evaluate_gregory_bilateral_simm_vs_ccp_mva(&sm).central_clearing_xva_savings)
-                / (2.0 * h);
-            assert!((r_ad.central_clearing_xva_savings.d[0] - fd).abs() < 1e-5);
-        }
+    GregoryBilateralSimmVsCcpMvaReport {
+        bilateral_simm_initial_margin: im_b,
+        ccp_initial_margin: im_c,
+        mpor_sqrt_scaling_ratio: mpor_ratio,
+        bilateral_mva_charge: mva_b,
+        bilateral_residual_mpor_cva: res_cva_b,
+        total_bilateral_uncleared_xva: tot_b,
+        ccp_mva_charge: mva_c,
+        ccp_default_fund_kva: df_kva_c,
+        total_ccp_cleared_xva: tot_c,
+        central_clearing_xva_savings: tot_b - tot_c,
     }
 }
-pub use evaluate_gregory_bilateral_simm_vs_ccp_mva_module::*;

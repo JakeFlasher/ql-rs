@@ -2,7 +2,7 @@ use crate::{BitsetCalendar, Date, Frequency, days_in_month};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum DayCounter {
     Act360,
     #[default]
@@ -44,11 +44,23 @@ impl DayCounter {
             Self::ActActIsda => act365_isda(a, b),
             Self::ActActIcma { frequency } => {
                 let rs = ref_start.unwrap_or(a);
-                let re = ref_end
-                    .unwrap_or_else(|| rs.add_months(12 / frequency.periods_per_year(), false));
-                (i64::from(b.days()) - i64::from(a.days())) as f64
-                    / ((i64::from(re.days()) - i64::from(rs.days())) as f64
-                        * frequency.periods_per_year() as f64)
+                let re = ref_end.unwrap_or_else(|| match frequency {
+                    Frequency::Weekly => rs.add_days(7),
+                    Frequency::Daily => rs.add_days(1),
+                    _ => rs.add_months(12 / frequency.periods_per_year(), false),
+                });
+                let numerator = (i64::from(b.days()) - i64::from(a.days())) as f64;
+                let denom = (i64::from(re.days()) - i64::from(rs.days())) as f64
+                    * frequency.periods_per_year() as f64;
+                if denom == 0.0 {
+                    if numerator == 0.0 {
+                        0.0
+                    } else {
+                        numerator / 365.0
+                    }
+                } else {
+                    numerator / denom
+                }
             }
             Self::Thirty360Us => thirty_us(a, b) as f64 / 360.0,
             Self::Thirty360Euro => thirty_euro(a, b) as f64 / 360.0,
@@ -60,8 +72,9 @@ impl DayCounter {
 }
 fn act365_l(a: Date, b: Date) -> f64 {
     let days = (i64::from(b.days()) - i64::from(a.days())) as f64;
+    let yb = b.year();
     let mut y = a.year();
-    while y <= b.year() {
+    while y <= yb {
         if Date::is_leap_year(y)
             && let Ok(feb29) = Date::from_ymd(y, 2, 29)
             && feb29 >= a
@@ -74,26 +87,34 @@ fn act365_l(a: Date, b: Date) -> f64 {
     days / 365.0
 }
 fn act365_isda(a: Date, b: Date) -> f64 {
-    let mut total = 0.0;
-    let mut y = a.year();
-    while y <= b.year() {
-        let ys = Date::from_ymd(y, 1, 1).expect("valid year");
-        let ye = Date::from_ymd(y + 1, 1, 1).expect("valid year");
-        let lo = a.max(ys);
-        let hi = b.min(ye);
-        if hi > lo {
-            total += (i64::from(hi.days()) - i64::from(lo.days())) as f64
-                / if Date::is_leap_year(y) { 366.0 } else { 365.0 };
-        }
-        y += 1;
+    let ya = a.year();
+    let yb = b.year();
+    if ya == yb {
+        return (i64::from(b.days()) - i64::from(a.days())) as f64
+            / if Date::is_leap_year(ya) { 366.0 } else { 365.0 };
     }
-    total
+    let ye_a = ya
+        .checked_add(1)
+        .and_then(|y| Date::from_ymd(y, 1, 1).ok())
+        .unwrap_or(b);
+    let ys_b = Date::from_ymd(yb, 1, 1).unwrap_or(a);
+    let first = (i64::from(ye_a.days()) - i64::from(a.days())) as f64
+        / if Date::is_leap_year(ya) { 366.0 } else { 365.0 };
+    let middle = (i64::from(yb) - i64::from(ya) - 1).max(0) as f64;
+    let last = (i64::from(b.days()) - i64::from(ys_b.days())) as f64
+        / if Date::is_leap_year(yb) { 366.0 } else { 365.0 };
+    first + middle + last
+}
+fn thirty_360_days(ay: i32, am: u8, ad: u8, by: i32, bm: u8, bd: u8) -> i32 {
+    ((i64::from(by) - i64::from(ay)) * 360 + (i64::from(bm) - i64::from(am)) * 30 + i64::from(bd)
+        - i64::from(ad))
+    .clamp(i32::MIN as i64, i32::MAX as i64) as i32
 }
 fn thirty_us(a: Date, b: Date) -> i32 {
-    let (_, am, mut ad) = a.ymd();
-    let (_, bm, mut bd) = b.ymd();
-    let a_last_feb = am == 2 && ad == days_in_month(a.year(), am);
-    let b_last_feb = bm == 2 && bd == days_in_month(b.year(), bm);
+    let (ay, am, mut ad) = a.ymd();
+    let (by, bm, mut bd) = b.ymd();
+    let a_last_feb = am == 2 && ad == days_in_month(ay, am);
+    let b_last_feb = bm == 2 && bd == days_in_month(by, bm);
     if ad == 31 || a_last_feb {
         ad = 30;
     }
@@ -104,41 +125,29 @@ fn thirty_us(a: Date, b: Date) -> i32 {
     if (bd == 31 && ad == 30) || (b_last_feb && a_last_feb) {
         bd = 30;
     }
-    ((i64::from(b.year()) - i64::from(a.year())) * 360
-        + (i64::from(bm) - i64::from(am)) * 30
-        + i64::from(bd)
-        - i64::from(ad))
-    .clamp(i32::MIN as i64, i32::MAX as i64) as i32
+    thirty_360_days(ay, am, ad, by, bm, bd)
 }
 fn thirty_euro(a: Date, b: Date) -> i32 {
-    let (_, am, mut ad) = a.ymd();
-    let (_, bm, mut bd) = b.ymd();
+    let (ay, am, mut ad) = a.ymd();
+    let (by, bm, mut bd) = b.ymd();
     if ad == 31 {
         ad = 30;
     }
     if bd == 31 {
         bd = 30;
     }
-    ((i64::from(b.year()) - i64::from(a.year())) * 360
-        + (i64::from(bm) - i64::from(am)) * 30
-        + i64::from(bd)
-        - i64::from(ad))
-    .clamp(i32::MIN as i64, i32::MAX as i64) as i32
+    thirty_360_days(ay, am, ad, by, bm, bd)
 }
 fn thirty_isda(a: Date, b: Date) -> i32 {
-    let (_, am, mut ad) = a.ymd();
-    let (_, bm, mut bd) = b.ymd();
-    if ad == 31 || (am == 2 && ad == days_in_month(a.year(), am)) {
+    let (ay, am, mut ad) = a.ymd();
+    let (by, bm, mut bd) = b.ymd();
+    if ad == 31 || (am == 2 && ad == days_in_month(ay, am)) {
         ad = 30;
     }
-    if bd == 31 || (bm == 2 && bd == days_in_month(b.year(), bm)) {
+    if bd == 31 || (bm == 2 && bd == days_in_month(by, bm)) {
         bd = 30;
     }
-    ((i64::from(b.year()) - i64::from(a.year())) * 360
-        + (i64::from(bm) - i64::from(am)) * 30
-        + i64::from(bd)
-        - i64::from(ad))
-    .clamp(i32::MIN as i64, i32::MAX as i64) as i32
+    thirty_360_days(ay, am, ad, by, bm, bd)
 }
 impl std::ops::Sub for Date {
     type Output = i32;

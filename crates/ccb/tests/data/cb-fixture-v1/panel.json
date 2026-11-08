@@ -1,0 +1,32 @@
+{
+  "records": [
+    {
+      "conversion_ratio": 10.0,
+      "effective_at": "2024-01-03",
+      "face_per_unit": 100.0,
+      "instrument_id": "110001",
+      "observed_at": "2024-01-03T18:00:00+08:00",
+      "price": 101.5,
+      "published_at": "2024-01-03T17:00:00+08:00",
+      "revision_of": null,
+      "source_kind": "Fixture",
+      "source_priority": "Fixture",
+      "source_version": "fixture-2024-01",
+      "spot": 10.0
+    },
+    {
+      "conversion_ratio": 10.0,
+      "effective_at": "2024-01-04",
+      "face_per_unit": 100.0,
+      "instrument_id": "110001",
+      "observed_at": "2024-01-04T18:00:00+08:00",
+      "price": 102.0,
+      "published_at": "2024-01-04T17:00:00+08:00",
+      "revision_of": null,
+      "source_kind": "Fixture",
+      "source_priority": "Fixture",
+      "source_version": "fixture-2024-01",
+      "spot": 10.1
+    }
+  ]
+}

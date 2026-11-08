@@ -13,6 +13,39 @@ fn discount_short_end_log_linear_anchor() {
 }
 
 #[test]
+fn curve_nan_and_zero_length_forward_boundaries() {
+    let date = Date::from_ymd(2024, 1, 1).unwrap();
+    let c = DiscountCurve::new(date, vec![1.0], vec![0.95]);
+    assert!(c.discount_factor(f64::NAN).is_nan());
+    let flat = FlatForwardCurve::new(date, 0.03);
+    assert!((flat.forward_rate(date, date, DayCounter::Act365Fixed) - 0.03).abs() < 1e-14);
+}
+
+#[test]
+fn hagan_west_rejects_non_finite_or_unbounded_grids() {
+    let date = Date::from_ymd(2024, 1, 1).unwrap();
+    let base = HaganWestMonotoneConvexBootstrapSpec {
+        reference_date: date,
+        pillar_times: vec![1.0, 2.0],
+        par_swap_quotes: vec![0.03, 0.04],
+        payment_frequency_per_year: 2,
+        enforce_positivity: true,
+        ameliorate_slopes: false,
+        query_time: 1.0,
+    };
+    let mut nan = base.clone();
+    nan.pillar_times[0] = f64::NAN;
+    assert!(try_bootstrap_hagan_west_monotone_convex_curve(&nan).is_err());
+    let mut non_monotone = base.clone();
+    non_monotone.pillar_times = vec![2.0, 1.0];
+    assert!(try_bootstrap_hagan_west_monotone_convex_curve(&non_monotone).is_err());
+    let mut huge = base;
+    huge.pillar_times = vec![1e12];
+    huge.par_swap_quotes = vec![0.03];
+    assert!(try_bootstrap_hagan_west_monotone_convex_curve(&huge).is_err());
+}
+
+#[test]
 fn multicurve_bootstrap_and_ift_par_dv01_gamma_parity() {
     let ref_date = Date::from_ymd(2024, 1, 1).unwrap();
     let ois_quotes = [0.04, 0.042, 0.045];
@@ -126,4 +159,32 @@ fn multicurve_bootstrap_and_ift_par_dv01_gamma_parity() {
             fd_dv01
         );
     }
+}
+
+#[test]
+fn market_context_ad_preserves_custom_and_named_curves() {
+    use std::sync::Arc;
+    let date = Date::from_ymd(2024, 1, 1).unwrap();
+    let curve = DiscountCurve::new(date, vec![1.0, 2.0], vec![0.97, 0.93]);
+    let context = MarketContext::new()
+        .with_reference_date(date)
+        .with_discount_curve(DiscountCurveId::Custom(7), curve.clone())
+        .with_forward_curve(ForwardIndexId::Custom(11), curve)
+        .with_discount("DeskCurve", Arc::new(FlatForwardCurve::new(date, 0.03)));
+    let _guard = ql_ad::TapeScope::guard();
+    let ad = context.to_ad();
+    assert!(ad.discount("custom(7)").is_some());
+    assert!(ad.forward("CUSTOM(11)").is_some());
+    assert!(ad.discount("deskcurve").is_some());
+    let typed = ad
+        .discount_curve(DiscountCurveId::Custom(7))
+        .expect("typed custom curve");
+    let node = typed.discounts[0];
+    let output = ad
+        .discount("Custom(7)")
+        .expect("named typed curve")
+        .discount_factor(1.0);
+    assert!(output.val() > 0.0);
+    let gradient = ql_ad::TapeScope::gradient_from(output).gradient(node);
+    assert!(gradient.abs() > 1e-12, "typed curve gradient was detached");
 }

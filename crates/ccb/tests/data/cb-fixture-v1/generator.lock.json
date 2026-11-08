@@ -1,0 +1,7 @@
+{
+  "checksum": "6d46767469483a706e05b9d81b11277def992d3facdb65a9a25156063a106fc7",
+  "deterministic": true,
+  "offline": true,
+  "python": "3.14.8",
+  "quantlib_commit": "bf35b19a4f3ffdfa2dcb2f0b48a82ef8a675371b"
+}

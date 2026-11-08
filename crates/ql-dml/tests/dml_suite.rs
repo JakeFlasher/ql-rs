@@ -46,6 +46,38 @@ fn differential_pca_finds_spread_risk_axis() {
     assert!(common_alignment > 0.999);
     assert!(spread_alignment > 0.999);
 }
+
+#[test]
+fn differential_pca_clamps_ragged_rows() {
+    let spec = HugeSavineDifferentialPcaSpec {
+        state_samples: vec![vec![1.0, 2.0], vec![2.0]],
+        payoff_samples: vec![1.0, 2.0],
+        aad_gradient_samples: vec![vec![0.5, 0.25], vec![0.75]],
+        twin_fd_gradient_samples: vec![vec![0.4, 0.2], vec![0.6]],
+        retained_rank: 1,
+        ridge_regularization: 1e-8,
+    };
+    let report = evaluate_huge_savine_differential_pca_and_twin_dml(&spec);
+    assert_eq!(report.diff_pca_eigenvalues.len(), 1);
+    assert!(report.diff_pca_projected_pricing_rmse.is_finite());
+}
+
+#[test]
+fn econometrics_2sls_clamps_ragged_observations() {
+    let spec = WooldridgeGreene2slsDidSpec {
+        endogenous_x: vec![1.0, 2.0, 99.0],
+        instrument_z: vec![0.5, 1.0],
+        outcome_y: vec![2.0, 4.0],
+        treated_pre_mean: 1.0,
+        treated_post_mean: 2.0,
+        control_pre_mean: 1.0,
+        control_post_mean: 1.5,
+    };
+    let report = evaluate_wooldridge_greene_2sls_iv_and_did(&spec);
+    assert!(report.ols_slope_beta.is_finite());
+    assert!(report.two_stage_ls_iv_beta.is_finite());
+}
+
 #[test]
 fn cholesky_ad_matches_fd() {
     let c = vec![vec![1., 0.3], vec![0.3, 1.]];

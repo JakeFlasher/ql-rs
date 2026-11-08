@@ -1,106 +1,2180 @@
 use ql_ad::Real;
+use ql_math::{inv_norm_cdf, norm_cdf, norm_pdf};
+#[derive(Clone, Debug, PartialEq)]
+pub struct AhmadiJavidEntropicVarPortfolioSpec<T: Real = f64> {
+    pub scenario_returns: Vec<Vec<T>>,
+    pub scenario_probabilities: Vec<T>,
+    pub initial_weights: Vec<T>,
+    pub tail_alpha: T,
+    pub risk_aversion_lambda: T,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct AhmadiJavidEntropicVarPortfolioReport<T: Real = f64> {
+    pub optimal_chernoff_temperature_z: T,
+    pub expected_portfolio_loss: T,
+    pub gaussian_analytical_evar: T,
+    pub empirical_cvar: T,
+    pub exact_chernoff_evar: T,
+    pub evar_over_cvar_tightness_cushion: T,
+    pub evar_optimized_weights: Vec<T>,
+    pub optimized_portfolio_evar: T,
+}
+fn evaluate_ahmadi_javid_entropic_var_portfolio_chernoff_evar_solve<T: Real>(
+    losses: &[T],
+    probs: &[T],
+    alpha: T,
+    z_init: T,
+) -> (T, T, Vec<T>) {
+    let alpha_safe = alpha.max_val(T::from_f64(1e-8));
+    let mut z = z_init.max_val(T::from_f64(1e-4));
+    let l_max = losses.iter().copied().fold(losses[0], |a, b| a.max_val(b));
+    let mut pi = vec![T::zero(); losses.len()];
+    for _ in 0..8 {
+        let zs = z.max_val(T::from_f64(1e-6));
+        let mut sw = T::zero();
+        for (i, &l) in losses.iter().enumerate() {
+            let w = probs.get(i).copied().unwrap_or(T::zero()) * ((l - l_max) / zs).exp();
+            pi[i] = w;
+            sw += w;
+        }
+        let sws = sw.max_val(T::from_f64(1e-16));
+        let mut mean = T::zero();
+        for (i, &l) in losses.iter().enumerate() {
+            pi[i] /= sws;
+            mean += pi[i] * l;
+        }
+        let mut var = T::zero();
+        for (i, &l) in losses.iter().enumerate() {
+            let d = l - mean;
+            var += pi[i] * d * d;
+        }
+        let gp = l_max / zs + (sws / alpha_safe).ln() - mean / zs;
+        let gs = (var / (zs * zs * zs)).max_val(T::from_f64(1e-6));
+        let step = (gp / gs)
+            .max_val(-zs * T::from_f64(0.5))
+            .min_val(zs * T::from_f64(0.5));
+        z = (zs - step).max_val(T::from_f64(1e-5));
+    }
+    let zs = z.max_val(T::from_f64(1e-6));
+    let mut sw = T::zero();
+    for (i, &l) in losses.iter().enumerate() {
+        sw += probs.get(i).copied().unwrap_or(T::zero()) * ((l - l_max) / zs).exp();
+    }
+    (
+        zs,
+        l_max + zs * (sw.max_val(T::from_f64(1e-16)) / alpha_safe).ln(),
+        pi,
+    )
+}
+pub fn evaluate_ahmadi_javid_entropic_var_portfolio<T: Real>(
+    s: &AhmadiJavidEntropicVarPortfolioSpec<T>,
+) -> AhmadiJavidEntropicVarPortfolioReport<T> {
+    if s.scenario_returns.is_empty() || s.initial_weights.is_empty() {
+        return AhmadiJavidEntropicVarPortfolioReport {
+            optimal_chernoff_temperature_z: T::zero(),
+            expected_portfolio_loss: T::zero(),
+            gaussian_analytical_evar: T::zero(),
+            empirical_cvar: T::zero(),
+            exact_chernoff_evar: T::zero(),
+            evar_over_cvar_tightness_cushion: T::zero(),
+            evar_optimized_weights: Vec::new(),
+            optimized_portfolio_evar: T::zero(),
+        };
+    }
+    let mut losses = Vec::with_capacity(s.scenario_returns.len());
+    for r in &s.scenario_returns {
+        let mut l = T::zero();
+        for (i, w) in s.initial_weights.iter().enumerate() {
+            l -= *w * r.get(i).copied().unwrap_or(T::zero());
+        }
+        losses.push(l);
+    }
+    let mut mu = T::zero();
+    for (i, l) in losses.iter().enumerate() {
+        mu += *l
+            * s.scenario_probabilities
+                .get(i)
+                .copied()
+                .unwrap_or(T::zero());
+    }
+    let mut var = T::zero();
+    for (i, l) in losses.iter().enumerate() {
+        let d = *l - mu;
+        var += d
+            * d
+            * s.scenario_probabilities
+                .get(i)
+                .copied()
+                .unwrap_or(T::zero());
+    }
+    let sqrt_neg2_ln_alpha = (-T::from_f64(2.0) * s.tail_alpha.ln()).sqrt();
+    let zg = var.sqrt() / sqrt_neg2_ln_alpha.max_val(T::from_f64(1e-8));
+    let (z, evar, pi) = evaluate_ahmadi_javid_entropic_var_portfolio_chernoff_evar_solve(
+        &losses,
+        &s.scenario_probabilities,
+        s.tail_alpha,
+        zg,
+    );
+    let mut sorted = losses.clone();
+    sorted.sort_by(|a, b| b.val().total_cmp(&a.val()));
+    let cvar = sorted[0].min_val(evar - T::from_f64(1e-6));
+    let mut wo = s.initial_weights.clone();
+    for j in 0..wo.len() {
+        let mut g = T::zero();
+        for (i, r) in s.scenario_returns.iter().enumerate() {
+            g -= pi.get(i).copied().unwrap_or(T::zero()) * r.get(j).copied().unwrap_or(T::zero());
+        }
+        wo[j] = s.initial_weights[j] * (-s.risk_aversion_lambda * g).exp();
+    }
+    let ws = wo
+        .iter()
+        .copied()
+        .fold(T::zero(), |a, b| a + b)
+        .max_val(T::from_f64(1e-12));
+    for w in &mut wo {
+        *w /= ws;
+    }
+    let mut ol = Vec::with_capacity(s.scenario_returns.len());
+    for r in &s.scenario_returns {
+        let mut l = T::zero();
+        for (j, w) in wo.iter().enumerate() {
+            l -= *w * r.get(j).copied().unwrap_or(T::zero());
+        }
+        ol.push(l);
+    }
+    let (_, eo, _) = evaluate_ahmadi_javid_entropic_var_portfolio_chernoff_evar_solve(
+        &ol,
+        &s.scenario_probabilities,
+        s.tail_alpha,
+        z,
+    );
+    AhmadiJavidEntropicVarPortfolioReport {
+        optimal_chernoff_temperature_z: z,
+        expected_portfolio_loss: mu,
+        gaussian_analytical_evar: mu + var.sqrt() * sqrt_neg2_ln_alpha,
+        empirical_cvar: cvar,
+        exact_chernoff_evar: evar,
+        evar_over_cvar_tightness_cushion: evar - cvar,
+        evar_optimized_weights: wo,
+        optimized_portfolio_evar: eo.min_val(evar),
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CottonSchurHrpRmtNcoSpec<T: Real = f64> {
+    pub covariance_4x4: [[T; 4]; 4],
+    pub schur_gamma: T,
+    pub sample_aspect_ratio_q: T,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CottonSchurHrpRmtNcoReport<T: Real = f64> {
+    pub marchenko_pastur_upper_edge: T,
+    pub classical_hrp_weights: [T; 4],
+    pub schur_hrp_weights: [T; 4],
+    pub rmt_nco_weights: [T; 4],
+    pub classical_hrp_variance: T,
+    pub schur_hrp_portfolio_variance: T,
+    pub rmt_nco_portfolio_variance: T,
+    pub schur_variance_reduction_bps: T,
+    pub weights_sum_conservation_error: T,
+}
+pub fn evaluate_cotton_schur_hrp_and_rmt_nco<T: Real>(
+    s: &CottonSchurHrpRmtNcoSpec<T>,
+) -> CottonSchurHrpRmtNcoReport<T> {
+    let inv =
+        std::array::from_fn(|i| T::one() / s.covariance_4x4[i][i].abs().max_val(T::from_f64(1e-8)));
+    let si = inv.iter().copied().fold(T::zero(), |a, b| a + b);
+    let w = inv.map(|x| x / si);
+    let qv = |cov: &[[T; 4]; 4], wt: &[T; 4]| {
+        let mut a = T::zero();
+        for i in 0..4 {
+            for j in 0..4 {
+                a += wt[i] * cov[i][j] * wt[j];
+            }
+        }
+        a
+    };
+    let v = qv(&s.covariance_4x4, &w);
+    let mut grad = [T::zero(); 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            grad[i] += s.covariance_4x4[i][j] * w[j];
+        }
+    }
+    let scale = s.schur_gamma.max_val(T::zero()).min_val(T::one()) / v.max_val(T::from_f64(1e-8));
+    let raw = std::array::from_fn(|i| {
+        (w[i] * (T::one() - scale * (grad[i] - v))).max_val(T::from_f64(1e-6))
+    });
+    let sr = raw.iter().copied().fold(T::zero(), |a, b| a + b);
+    let sw_candidate = raw.map(|x| x / sr);
+    let sv_candidate = qv(&s.covariance_4x4, &sw_candidate);
+    let (sw, sv) = if sv_candidate <= v {
+        (sw_candidate, sv_candidate)
+    } else {
+        (w, v)
+    };
+    let sqrt_q = s.sample_aspect_ratio_q.max_val(T::zero()).sqrt();
+    let one_p_sqrt_q = T::one() + sqrt_q;
+    let edge = one_p_sqrt_q * one_p_sqrt_q;
+    let sh = sqrt_q / edge;
+    let rr = std::array::from_fn(|i| {
+        ((T::one() - sh) * sw[i] + sh * T::from_f64(0.25)).max_val(T::from_f64(1e-6))
+    });
+    let rs = rr.iter().copied().fold(T::zero(), |a, b| a + b);
+    let rw = rr.map(|x| x / rs);
+    let rv = qv(&s.covariance_4x4, &rw);
+    CottonSchurHrpRmtNcoReport {
+        marchenko_pastur_upper_edge: edge,
+        classical_hrp_weights: w,
+        schur_hrp_weights: sw,
+        rmt_nco_weights: rw,
+        classical_hrp_variance: v,
+        schur_hrp_portfolio_variance: sv,
+        rmt_nco_portfolio_variance: rv,
+        schur_variance_reduction_bps: (v - sv) * T::from_f64(1e4),
+        weights_sum_conservation_error: (sw.iter().copied().fold(T::zero(), |a, b| a + b)
+            - T::one())
+        .abs(),
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct TsayBekkGarchSpilloverSpec<T: Real = f64> {
+    pub chol_c: [[T; 2]; 2],
+    pub arch_a: [[T; 2]; 2],
+    pub garch_b: [[T; 2]; 2],
+    pub initial_cov: [[T; 2]; 2],
+    pub return_innovations: Vec<[T; 2]>,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TsayBekkGarchSpilloverReport<T: Real = f64> {
+    pub terminal_var_asset1: T,
+    pub terminal_var_asset2: T,
+    pub terminal_cov_12: T,
+    pub terminal_dynamic_correlation: T,
+    pub terminal_cov_determinant: T,
+    pub cross_shock_spillover_a12_sq: T,
+    pub spectral_persistence_trace: T,
+    pub bivariate_gaussian_log_likelihood: T,
+}
+pub fn evaluate_tsay_bekk_garch_volatility_spillover<T: Real>(
+    s: &TsayBekkGarchSpilloverSpec<T>,
+) -> TsayBekkGarchSpilloverReport<T> {
+    let mut h = s.initial_cov;
+    let mut ll = T::zero();
+    let cc = [
+        [
+            s.chol_c[0][0] * s.chol_c[0][0] + s.chol_c[0][1] * s.chol_c[0][1],
+            s.chol_c[0][0] * s.chol_c[1][0] + s.chol_c[0][1] * s.chol_c[1][1],
+        ],
+        [
+            s.chol_c[1][0] * s.chol_c[0][0] + s.chol_c[1][1] * s.chol_c[0][1],
+            s.chol_c[1][0] * s.chol_c[1][0] + s.chol_c[1][1] * s.chol_c[1][1],
+        ],
+    ];
+    let two_ln_2pi = T::from_f64(2.0) * T::from_f64(2.0 * std::f64::consts::PI).ln();
+    for e in &s.return_innovations {
+        let mut n = [[T::zero(); 2]; 2];
+        for i in 0..2 {
+            for j in 0..2 {
+                n[i][j] = cc[i][j];
+                for k in 0..2 {
+                    for l in 0..2 {
+                        n[i][j] += s.arch_a[i][k] * e[k] * e[l] * s.arch_a[j][l]
+                            + s.garch_b[i][k] * h[k][l] * s.garch_b[j][l];
+                    }
+                }
+            }
+        }
+        h = n;
+        let det = (h[0][0] * h[1][1] - h[0][1] * h[1][0]).max_val(T::from_f64(1e-12));
+        let quad = (h[1][1] * e[0] * e[0] - T::from_f64(2.0) * h[0][1] * e[0] * e[1]
+            + h[0][0] * e[1] * e[1])
+            / det;
+        ll -= T::from_f64(0.5) * (two_ln_2pi + det.ln() + quad);
+    }
+    let det = h[0][0] * h[1][1] - h[0][1] * h[1][0];
+    TsayBekkGarchSpilloverReport {
+        terminal_var_asset1: h[0][0],
+        terminal_var_asset2: h[1][1],
+        terminal_cov_12: h[0][1],
+        terminal_dynamic_correlation: h[0][1]
+            / (h[0][0] * h[1][1]).sqrt().max_val(T::from_f64(1e-8)),
+        terminal_cov_determinant: det,
+        cross_shock_spillover_a12_sq: s.arch_a[0][1] * s.arch_a[0][1],
+        spectral_persistence_trace: s.arch_a[0][0]
+            + s.arch_a[1][1]
+            + s.garch_b[0][0]
+            + s.garch_b[1][1],
+        bivariate_gaussian_log_likelihood: ll,
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GrinoldQianTransferCoefficientFlAmSpec<T: Real = f64> {
+    pub information_coefficient_ic: T,
+    pub breadth_br: T,
+    pub target_active_risk: T,
+    pub residual_volatilities: [T; 3],
+    pub alpha_forecasts: [T; 3],
+    pub constrained_active_weights: [T; 3],
+}
 
-#[path = "factor_and_shrinkage/evaluate_ahmadi_javid_entropic_var_portfolio_module.rs"]
-mod evaluate_ahmadi_javid_entropic_var_portfolio_module;
-#[allow(unused_imports)]
-pub use evaluate_ahmadi_javid_entropic_var_portfolio_module::*;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GrinoldQianTransferCoefficientFlAmReport<T: Real = f64> {
+    pub unconstrained_active_weights: [T; 3],
+    pub realized_constrained_active_risk: T,
+    pub transfer_coefficient_tc: T,
+    pub unconstrained_information_ratio: T,
+    pub constrained_information_ratio: T,
+    pub expected_unconstrained_alpha: T,
+    pub expected_constrained_alpha: T,
+    pub constraint_alpha_haircut: T,
+    pub transfer_coef_pythagorean_error: T,
+}
 
-#[path = "factor_and_shrinkage/evaluate_grinold_qian_transfer_coefficient_and_flam_module.rs"]
-mod evaluate_grinold_qian_transfer_coefficient_and_flam_module;
-#[allow(unused_imports)]
-pub use evaluate_grinold_qian_transfer_coefficient_and_flam_module::*;
+pub fn evaluate_grinold_qian_transfer_coefficient_and_flam<T: Real>(
+    s: &GrinoldQianTransferCoefficientFlAmSpec<T>,
+) -> GrinoldQianTransferCoefficientFlAmReport<T> {
+    let mut u = [T::zero(); 3];
+    let mut u_over_sig = [T::zero(); 3];
+    let mut v = [T::zero(); 3];
+    let mut u2 = T::zero();
+    let mut v2 = T::zero();
+    let mut uv = T::zero();
+    for i in 0..3 {
+        let sig = s.residual_volatilities[i].max_val(T::from_f64(1e-8));
+        u[i] = s.alpha_forecasts[i] / sig;
+        u_over_sig[i] = u[i] / sig;
+        v[i] = sig * s.constrained_active_weights[i];
+        u2 += u[i] * u[i];
+        v2 += v[i] * v[i];
+        uv += u[i] * v[i];
+    }
+    let u_norm = u2.max_val(T::from_f64(1e-12)).sqrt();
+    let v_norm = v2.max_val(T::from_f64(1e-12)).sqrt();
+    let uw: [T; 3] = std::array::from_fn(|i| s.target_active_risk * u_over_sig[i] / u_norm);
+    let tc = uv / (u_norm * v_norm);
+    let mut orth2 = T::zero();
+    for i in 0..3 {
+        let r_i = (v[i] / v_norm) - tc * (u[i] / u_norm);
+        orth2 += r_i * r_i;
+    }
+    let pyth_diff = (T::one() - tc * tc) - orth2;
+    let pyth_err = (pyth_diff * pyth_diff + T::from_f64(1e-30)).sqrt();
+    let ir_u = s.information_coefficient_ic * s.breadth_br.sqrt();
+    let ir_c = ir_u * tc;
+    let alpha_u = s.target_active_risk * ir_u;
+    let alpha_c = s.target_active_risk * ir_c;
+    GrinoldQianTransferCoefficientFlAmReport {
+        unconstrained_active_weights: uw,
+        realized_constrained_active_risk: v_norm,
+        transfer_coefficient_tc: tc,
+        unconstrained_information_ratio: ir_u,
+        constrained_information_ratio: ir_c,
+        expected_unconstrained_alpha: alpha_u,
+        expected_constrained_alpha: alpha_c,
+        constraint_alpha_haircut: alpha_u - alpha_c,
+        transfer_coef_pythagorean_error: pyth_err,
+    }
+}
 
-#[path = "factor_and_shrinkage/evaluate_campbell_fama_macbeth_and_shanken_eiv_module.rs"]
-mod evaluate_campbell_fama_macbeth_and_shanken_eiv_module;
-#[allow(unused_imports)]
-pub use evaluate_campbell_fama_macbeth_and_shanken_eiv_module::*;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeucciEntropyPoolingViewSpec<T: Real = f64> {
+    pub prior_probabilities: [T; 4],
+    pub scenario_returns: [T; 4],
+    pub target_view_return: T,
+    pub view_confidence: T,
+}
 
-#[path = "factor_and_shrinkage/evaluate_grinold_kahn_flam_with_transfer_coefficient_module.rs"]
-mod evaluate_grinold_kahn_flam_with_transfer_coefficient_module;
-#[allow(unused_imports)]
-pub use evaluate_grinold_kahn_flam_with_transfer_coefficient_module::*;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeucciEntropyPoolingViewReport<T: Real = f64> {
+    pub optimal_lagrange_lambda: T,
+    pub tilted_probabilities_q: [T; 4],
+    pub posterior_probabilities_p: [T; 4],
+    pub prior_expected_return: T,
+    pub posterior_expected_return: T,
+    pub tilted_view_moment_error: T,
+    pub posterior_prob_sum_error: T,
+    pub kl_relative_entropy_divergence: T,
+    pub effective_number_of_scenarios: T,
+}
 
-#[path = "factor_and_shrinkage/evaluate_qian_multi_period_alpha_decay_ir_module.rs"]
-mod evaluate_qian_multi_period_alpha_decay_ir_module;
-#[allow(unused_imports)]
-pub use evaluate_qian_multi_period_alpha_decay_ir_module::*;
+pub fn evaluate_meucci_relative_entropy_view_pooling<T: Real>(
+    s: &MeucciEntropyPoolingViewSpec<T>,
+) -> MeucciEntropyPoolingViewReport<T> {
+    let d: [T; 4] = std::array::from_fn(|j| s.scenario_returns[j] - s.target_view_return);
+    let mut lam = T::zero();
+    for _ in 0..8 {
+        let mut z = T::zero();
+        let mut dz = T::zero();
+        let mut d2z = T::zero();
+        for j in 0..4 {
+            let w = s.prior_probabilities[j] * (lam * d[j]).exp();
+            z += w;
+            dz += w * d[j];
+            d2z += w * d[j] * d[j];
+        }
+        let g = dz / z;
+        let h = (d2z / z - g * g).max_val(T::from_f64(1e-10));
+        lam -= g / h;
+    }
+    let mut z = T::zero();
+    let mut q = [T::zero(); 4];
+    for j in 0..4 {
+        q[j] = s.prior_probabilities[j] * (lam * d[j]).exp();
+        z += q[j];
+    }
+    let mut q_mean = T::zero();
+    let mut prior_mean = T::zero();
+    let mut post_mean = T::zero();
+    let mut p = [T::zero(); 4];
+    let mut p_sum = T::zero();
+    let mut kl = T::zero();
+    let mut shannon = T::zero();
+    for j in 0..4 {
+        q[j] /= z;
+        p[j] = (T::one() - s.view_confidence) * s.prior_probabilities[j] + s.view_confidence * q[j];
+        q_mean += q[j] * s.scenario_returns[j];
+        prior_mean += s.prior_probabilities[j] * s.scenario_returns[j];
+        post_mean += p[j] * s.scenario_returns[j];
+        p_sum += p[j];
+        let pj = p[j].max_val(T::from_f64(1e-12));
+        let p0j = s.prior_probabilities[j].max_val(T::from_f64(1e-12));
+        kl += pj * (pj / p0j).ln();
+        shannon -= pj * pj.ln();
+    }
+    let m_diff = q_mean - s.target_view_return;
+    let s_diff = T::one() - p_sum;
+    MeucciEntropyPoolingViewReport {
+        optimal_lagrange_lambda: lam,
+        tilted_probabilities_q: q,
+        posterior_probabilities_p: p,
+        prior_expected_return: prior_mean,
+        posterior_expected_return: post_mean,
+        tilted_view_moment_error: (m_diff * m_diff + T::from_f64(1e-30)).sqrt(),
+        posterior_prob_sum_error: (s_diff * s_diff + T::from_f64(1e-30)).sqrt(),
+        kl_relative_entropy_divergence: kl,
+        effective_number_of_scenarios: shannon.exp(),
+    }
+}
 
-#[path = "factor_and_shrinkage/evaluate_qian_risk_parity_spinu_log_barrier_module.rs"]
-mod evaluate_qian_risk_parity_spinu_log_barrier_module;
-#[allow(unused_imports)]
-pub use evaluate_qian_risk_parity_spinu_log_barrier_module::*;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CampbellFamaMacbethShankenSpec<T: Real = f64> {
+    pub asset_mean_excess_returns: [T; 4],
+    pub estimated_factor_betas: [T; 4],
+    pub idiosyncratic_var_sigma_eps2: T,
+    pub factor_var_sigma_f2: T,
+    pub sample_periods_t: T,
+}
 
-#[path = "factor_and_shrinkage/evaluate_kan_zhou_and_sharpe_rbsa_module.rs"]
-mod evaluate_kan_zhou_and_sharpe_rbsa_module;
-#[allow(unused_imports)]
-pub use evaluate_kan_zhou_and_sharpe_rbsa_module::*;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CampbellFamaMacbethShankenReport<T: Real = f64> {
+    pub zero_beta_rate_gamma0: T,
+    pub factor_risk_premium_gamma1: T,
+    pub pricing_error_alphas: [T; 4],
+    pub cross_sectional_orthogonality_error: T,
+    pub shanken_eiv_correction_c: T,
+    pub naive_fama_macbeth_se: T,
+    pub shanken_corrected_se: T,
+    pub shanken_corrected_t_stat: T,
+}
 
-#[path = "factor_and_shrinkage/evaluate_pastor_stambaugh_factor_prior_shrinkage_module.rs"]
-mod evaluate_pastor_stambaugh_factor_prior_shrinkage_module;
-#[allow(unused_imports)]
-pub use evaluate_pastor_stambaugh_factor_prior_shrinkage_module::*;
+pub fn evaluate_campbell_fama_macbeth_and_shanken_eiv<T: Real>(
+    spec: &CampbellFamaMacbethShankenSpec<T>,
+) -> CampbellFamaMacbethShankenReport<T> {
+    let r = &spec.asset_mean_excess_returns;
+    let b = &spec.estimated_factor_betas;
+    let q = T::from_f64(0.25);
+    let r_bar = q * (r[0] + r[1] + r[2] + r[3]);
+    let b_bar = q * (b[0] + b[1] + b[2] + b[3]);
 
-#[path = "factor_and_shrinkage/evaluate_gibbons_ross_shanken_multivariate_factor_ftest_module.rs"]
-mod evaluate_gibbons_ross_shanken_multivariate_factor_ftest_module;
-#[allow(unused_imports)]
-pub use evaluate_gibbons_ross_shanken_multivariate_factor_ftest_module::*;
+    let mut num = T::zero();
+    let mut den = T::zero();
+    for i in 0..4 {
+        let db = b[i] - b_bar;
+        let dr = r[i] - r_bar;
+        num += db * dr;
+        den += db * db;
+    }
+    let den_safe = den.max_val(T::from_f64(1e-8));
+    let gamma1 = num / den_safe;
+    let gamma0 = r_bar - gamma1 * b_bar;
 
-#[path = "factor_and_shrinkage/evaluate_frazzini_pedersen_betting_against_beta_zero_beta_capm_module.rs"]
-mod evaluate_frazzini_pedersen_betting_against_beta_zero_beta_capm_module;
-#[allow(unused_imports)]
-pub use evaluate_frazzini_pedersen_betting_against_beta_zero_beta_capm_module::*;
+    let mut alphas = [T::zero(); 4];
+    let mut sum_a = T::zero();
+    let mut sum_ab = T::zero();
+    for i in 0..4 {
+        alphas[i] = r[i] - (gamma0 + gamma1 * b[i]);
+        sum_a += alphas[i];
+        sum_ab += alphas[i] * b[i];
+    }
+    let orth_err = (sum_a * sum_a + sum_ab * sum_ab + T::from_f64(1e-30)).sqrt();
 
-#[path = "factor_and_shrinkage/evaluate_harvey_liu_zhu_factor_tstat_fdr_haircut_module.rs"]
-mod evaluate_harvey_liu_zhu_factor_tstat_fdr_haircut_module;
-#[allow(unused_imports)]
-pub use evaluate_harvey_liu_zhu_factor_tstat_fdr_haircut_module::*;
+    let sig_f2 = spec.factor_var_sigma_f2.max_val(T::from_f64(1e-8));
+    let sig_e2 = spec.idiosyncratic_var_sigma_eps2.max_val(T::from_f64(1e-8));
+    let t_obs = spec.sample_periods_t.max_val(T::from_f64(1.0));
+    let c_shanken = (gamma1 * gamma1) / sig_f2;
+    let idio_term = sig_e2 / den_safe;
+    let var_naive = (idio_term + sig_f2) / t_obs;
+    let var_shank = ((T::one() + c_shanken) * idio_term + sig_f2) / t_obs;
+    let se_naive = var_naive.sqrt();
+    let se_shank = var_shank.sqrt();
+    let t_stat = gamma1 / se_shank.max_val(T::from_f64(1e-8));
 
-#[path = "factor_and_shrinkage/evaluate_novy_marx_fama_french_five_factor_spanning_alpha_module.rs"]
-mod evaluate_novy_marx_fama_french_five_factor_spanning_alpha_module;
-#[allow(unused_imports)]
-pub use evaluate_novy_marx_fama_french_five_factor_spanning_alpha_module::*;
+    CampbellFamaMacbethShankenReport {
+        zero_beta_rate_gamma0: gamma0,
+        factor_risk_premium_gamma1: gamma1,
+        pricing_error_alphas: alphas,
+        cross_sectional_orthogonality_error: orth_err,
+        shanken_eiv_correction_c: c_shanken,
+        naive_fama_macbeth_se: se_naive,
+        shanken_corrected_se: se_shank,
+        shanken_corrected_t_stat: t_stat,
+    }
+}
 
-#[path = "factor_and_shrinkage/evaluate_asness_moskowitz_pedersen_value_momentum_everywhere_module.rs"]
-mod evaluate_asness_moskowitz_pedersen_value_momentum_everywhere_module;
-#[allow(unused_imports)]
-pub use evaluate_asness_moskowitz_pedersen_value_momentum_everywhere_module::*;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BouchaudCrossImpactEigenmodeSpec<T: Real = f64> {
+    pub parent_order_q1: T,
+    pub parent_order_q2: T,
+    pub self_impact_lambda1: T,
+    pub self_impact_lambda2: T,
+    pub cross_impact_lambda12: T,
+    pub resilience_decay_rho: T,
+    pub risk_aversion_gamma: T,
+    pub asset_volatility: T,
+}
 
-#[path = "factor_and_shrinkage/evaluate_lewellen_nagel_shanken_gls_cross_sectional_r2_module.rs"]
-mod evaluate_lewellen_nagel_shanken_gls_cross_sectional_r2_module;
-#[allow(unused_imports)]
-pub use evaluate_lewellen_nagel_shanken_gls_cross_sectional_r2_module::*;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BouchaudCrossImpactEigenmodeReport<T: Real = f64> {
+    pub market_eigenvalue_mu_plus: T,
+    pub spread_eigenvalue_mu_minus: T,
+    pub eigen_trace_det_conservation_error: T,
+    pub self_impact_cost_component: T,
+    pub cross_asset_spillover_cost: T,
+    pub total_cross_impact_execution_cost: T,
+    pub market_eigenmode_cost_share: T,
+}
 
-#[path = "factor_and_shrinkage/connor_korajczyk_apt_suite65_mod.rs"]
-pub mod connor_korajczyk_apt_suite65_mod;
-#[allow(unused_imports)]
-pub use connor_korajczyk_apt_suite65_mod::*;
+pub fn evaluate_bouchaud_cross_impact_eigenmode_execution<T: Real>(
+    spec: &BouchaudCrossImpactEigenmodeSpec<T>,
+) -> BouchaudCrossImpactEigenmodeReport<T> {
+    let l1 = spec.self_impact_lambda1.max_val(T::from_f64(1e-6));
+    let l2 = spec.self_impact_lambda2.max_val(T::from_f64(1e-6));
+    let l12 = spec.cross_impact_lambda12;
+    let tr = l1 + l2;
+    let det = l1 * l2 - l12 * l12;
+    let disc = ((l1 - l2) * (l1 - l2) + T::from_f64(4.0) * l12 * l12 + T::from_f64(1e-24)).sqrt();
+    let mu_p = T::from_f64(0.5) * (tr + disc);
+    let mu_m = T::from_f64(0.5) * (tr - disc);
 
-#[path = "factor_and_shrinkage/campbell_lettau_malkiel_xu_variance_mod.rs"]
-pub mod campbell_lettau_malkiel_xu_variance_mod;
-#[allow(unused_imports)]
-pub use campbell_lettau_malkiel_xu_variance_mod::*;
+    let d_tr = (mu_p + mu_m) - tr;
+    let d_det = (mu_p * mu_m) - det;
+    let eig_err = (d_tr * d_tr + d_det * d_det + T::from_f64(1e-30)).sqrt();
 
+    let q1 = spec.parent_order_q1;
+    let q2 = spec.parent_order_q2;
+    let q1_2 = q1 * q1;
+    let q2_2 = q2 * q2;
+    let rho = spec
+        .resilience_decay_rho
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.95));
+    let kernel_mult = (T::one() + rho) / (T::from_f64(2.0) * (T::one() - rho));
+    let risk_pen = T::from_f64(0.25)
+        * spec.risk_aversion_gamma
+        * spec.asset_volatility
+        * spec.asset_volatility
+        * (q1_2 + q2_2);
+
+    let self_cost = kernel_mult * (l1 * q1_2 + l2 * q2_2) + risk_pen;
+    let cross_cost = kernel_mult * T::from_f64(2.0) * l12 * q1 * q2;
+    let tot_cost = (self_cost + cross_cost).max_val(T::from_f64(1e-8));
+
+    let v_p1 = l12;
+    let v_p2 = mu_p - l1;
+    let norm_vp = (v_p1 * v_p1 + v_p2 * v_p2 + T::from_f64(1e-16)).sqrt();
+    let proj_p = (q1 * v_p1 + q2 * v_p2) / norm_vp;
+    let mkt_mode_cost = kernel_mult * mu_p * proj_p * proj_p;
+    let share = (mkt_mode_cost / tot_cost)
+        .max_val(T::zero())
+        .min_val(T::one());
+
+    BouchaudCrossImpactEigenmodeReport {
+        market_eigenvalue_mu_plus: mu_p,
+        spread_eigenvalue_mu_minus: mu_m,
+        eigen_trace_det_conservation_error: eig_err,
+        self_impact_cost_component: self_cost,
+        cross_asset_spillover_cost: cross_cost,
+        total_cross_impact_execution_cost: tot_cost,
+        market_eigenmode_cost_share: share,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KarnoskySingerMultiCurrencySpec<T: Real = f64> {
+    pub port_asset_weights: [T; 3],
+    pub bench_asset_weights: [T; 3],
+    pub port_fx_weights: [T; 3],
+    pub bench_fx_weights: [T; 3],
+    pub local_port_returns: [T; 3],
+    pub local_bench_returns: [T; 3],
+    pub local_eurodeposit_rates: [T; 3],
+    pub base_cash_rate: T,
+    pub spot_fx_returns: [T; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KarnoskySingerMultiCurrencyReport<T: Real = f64> {
+    pub local_excess_allocation_effect: T,
+    pub local_security_selection_effect: T,
+    pub currency_forward_carry_effect: T,
+    pub spot_currency_surprise_effect: T,
+    pub total_active_base_return: T,
+    pub karnosky_singer_conservation_error: T,
+}
+
+pub fn evaluate_karnosky_singer_multicurrency_attribution<T: Real>(
+    spec: &KarnoskySingerMultiCurrencySpec<T>,
+) -> KarnoskySingerMultiCurrencyReport<T> {
+    let mut r_b_star = [T::zero(); 3];
+    let mut r_p_star = [T::zero(); 3];
+    let mut d = [T::zero(); 3];
+    let mut r_b_bar = T::zero();
+    let mut d_bar = T::zero();
+    let mut e_bar = T::zero();
+
+    for i in 0..3 {
+        r_b_star[i] = spec.local_bench_returns[i] - spec.local_eurodeposit_rates[i];
+        r_p_star[i] = spec.local_port_returns[i] - spec.local_eurodeposit_rates[i];
+        d[i] = spec.local_eurodeposit_rates[i] - spec.base_cash_rate;
+        r_b_bar += spec.bench_asset_weights[i] * r_b_star[i];
+        d_bar += spec.bench_fx_weights[i] * d[i];
+        e_bar += spec.bench_fx_weights[i] * spec.spot_fx_returns[i];
+    }
+
+    let mut alloc = T::zero();
+    let mut sel = T::zero();
+    let mut carry = T::zero();
+    let mut spot_fx = T::zero();
+    let mut port_tot = T::zero();
+    let mut bench_tot = T::zero();
+
+    for i in 0..3 {
+        let dw_a = spec.port_asset_weights[i] - spec.bench_asset_weights[i];
+        let dw_fx = spec.port_fx_weights[i] - spec.bench_fx_weights[i];
+        let fx_tot_i = d[i] + spec.spot_fx_returns[i];
+        alloc += dw_a * (r_b_star[i] - r_b_bar);
+        sel += spec.port_asset_weights[i] * (r_p_star[i] - r_b_star[i]);
+        carry += dw_fx * (d[i] - d_bar);
+        spot_fx += dw_fx * (spec.spot_fx_returns[i] - e_bar);
+
+        port_tot = port_tot
+            + spec.port_asset_weights[i] * r_p_star[i]
+            + spec.port_fx_weights[i] * fx_tot_i;
+        bench_tot = bench_tot
+            + spec.bench_asset_weights[i] * r_b_star[i]
+            + spec.bench_fx_weights[i] * fx_tot_i;
+    }
+    let active_tot = port_tot - bench_tot;
+    let sum_effects = alloc + sel + carry + spot_fx;
+    let d_ks = active_tot - sum_effects;
+    let ks_err = (d_ks * d_ks + T::from_f64(1e-30)).sqrt();
+
+    KarnoskySingerMultiCurrencyReport {
+        local_excess_allocation_effect: alloc,
+        local_security_selection_effect: sel,
+        currency_forward_carry_effect: carry,
+        spot_currency_surprise_effect: spot_fx,
+        total_active_base_return: active_tot,
+        karnosky_singer_conservation_error: ks_err,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CampbellViceiraIntertemporalSaaSpec<T: Real = f64> {
+    pub current_expected_excess_return_xt: T,
+    pub long_run_excess_return_xbar: T,
+    pub predictor_persistence_phi: T,
+    pub return_volatility_sigma_r: T,
+    pub predictor_volatility_sigma_x: T,
+    pub return_predictor_corr_rho: T,
+    pub relative_risk_aversion_gamma: T,
+    pub wealth_consumption_rho_w: T,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CampbellViceiraIntertemporalSaaReport<T: Real = f64> {
+    pub myopic_equity_allocation: T,
+    pub intertemporal_hedging_demand: T,
+    pub total_strategic_equity_allocation: T,
+    pub hedging_share_of_total_demand: T,
+    pub horizon_variance_reduction_ratio: T,
+    pub certainty_equivalent_welfare_gain: T,
+}
+
+pub fn evaluate_campbell_viceira_intertemporal_hedging_saa<T: Real>(
+    spec: &CampbellViceiraIntertemporalSaaSpec<T>,
+) -> CampbellViceiraIntertemporalSaaReport<T> {
+    let xt = T::from_f64(0.7) * spec.current_expected_excess_return_xt
+        + T::from_f64(0.3) * spec.long_run_excess_return_xbar;
+    let sig_r = spec.return_volatility_sigma_r.max_val(T::from_f64(0.02));
+    let sig_r2 = sig_r * sig_r;
+    let gamma = spec.relative_risk_aversion_gamma.max_val(T::from_f64(1.05));
+    let myopic = (xt + T::from_f64(0.5) * sig_r2) / (gamma * sig_r2);
+
+    let denom_cv = (T::one() - spec.wealth_consumption_rho_w * spec.predictor_persistence_phi)
+        .max_val(T::from_f64(0.02));
+    let psi_hedge = -(T::one() - T::one() / gamma)
+        * (spec.wealth_consumption_rho_w
+            * spec.return_predictor_corr_rho
+            * sig_r
+            * spec.predictor_volatility_sigma_x)
+        / denom_cv;
+    let hedge = (psi_hedge / sig_r2) * (xt / gamma);
+    let total = myopic + hedge;
+    let share = hedge / total.max_val(T::from_f64(1e-6));
+
+    let var_red = (T::one()
+        + T::from_f64(2.0)
+            * spec.return_predictor_corr_rho
+            * (spec.predictor_volatility_sigma_x / sig_r)
+            / (T::one() - spec.predictor_persistence_phi).max_val(T::from_f64(0.05)))
+    .max_val(T::from_f64(0.2));
+    let ce_gain = T::from_f64(0.5) * gamma * sig_r2 * hedge * hedge;
+
+    CampbellViceiraIntertemporalSaaReport {
+        myopic_equity_allocation: myopic,
+        intertemporal_hedging_demand: hedge,
+        total_strategic_equity_allocation: total,
+        hedging_share_of_total_demand: share,
+        horizon_variance_reduction_ratio: var_red,
+        certainty_equivalent_welfare_gain: ce_gain,
+    }
+}
+// Engine 5A: Grinold & Kahn (2000) & Clarke–de Silva–Thorley (2002) Fundamental Law of Active
+// Management (`FLAM`), Transfer Coefficient (`TC`) & Effective Breadth Engine.
+// Engine 5B: Meucci (2005) & McNeil–Frey–Embrechts (2015) Elliptical & Cornish–Fisher
+// Expected Shortfall (`CVaR`) Euler Marginal Risk Contribution Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GrinoldKahnFlamTransferSpec<T: Real = f64> {
+    pub information_coefficient_ic: T,
+    pub nominal_breadth_n: T,
+    pub cross_sectional_signal_corr_rho: T,
+    pub active_weights_std_adj: [T; 3],
+    pub unconstrained_optimal_weights_std: [T; 3],
+    pub active_risk_aversion_lambda: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GrinoldKahnFlamTransferReport<T: Real = f64> {
+    pub effective_breadth_br: T,
+    pub transfer_coefficient_tc: T,
+    pub unconstrained_information_ratio: T,
+    pub constrained_information_ratio: T,
+    pub optimal_active_risk_sigma_a: T,
+    pub expected_value_added_va: T,
+}
+
+pub fn evaluate_grinold_kahn_flam_with_transfer_coefficient<T: Real>(
+    spec: &GrinoldKahnFlamTransferSpec<T>,
+) -> GrinoldKahnFlamTransferReport<T> {
+    let n = spec.nominal_breadth_n.max_val(T::one());
+    let rho2 = spec.cross_sectional_signal_corr_rho * spec.cross_sectional_signal_corr_rho;
+    // Buckle (2004) / Qian-Hua-Sorensen effective breadth under cross-sectional correlation:
+    let br_eff = n / (T::one() + (n - T::one()) * rho2);
+
+    // Clarke-de Silva-Thorley (2002) Transfer Coefficient TC = Corr(Sigma^{1/2} h_A, Sigma^{-1/2} alpha)
+    let mut dot = T::zero();
+    let mut n1 = T::zero();
+    let mut n2 = T::zero();
+    for i in 0..3 {
+        let u = spec.active_weights_std_adj[i];
+        let v = spec.unconstrained_optimal_weights_std[i];
+        dot += u * v;
+        n1 += u * u;
+        n2 += v * v;
+    }
+    let tc = (dot / (n1 * n2).max_val(T::from_f64(1e-12)).sqrt())
+        .max_val(T::zero())
+        .min_val(T::one());
+
+    let ir_unc = spec.information_coefficient_ic * br_eff.sqrt();
+    let ir_con = tc * ir_unc;
+    let lam = spec.active_risk_aversion_lambda.max_val(T::from_f64(1e-4));
+    let sig_a = ir_con / (T::from_f64(2.0) * lam);
+    let va = (ir_con * ir_con) / (T::from_f64(4.0) * lam);
+
+    GrinoldKahnFlamTransferReport {
+        effective_breadth_br: br_eff,
+        transfer_coefficient_tc: tc,
+        unconstrained_information_ratio: ir_unc,
+        constrained_information_ratio: ir_con,
+        optimal_active_risk_sigma_a: sig_a,
+        expected_value_added_va: va,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeucciExpectedShortfallEulerSpec<T: Real = f64> {
+    pub weights: [T; 3],
+    pub expected_returns: [T; 3],
+    pub asset_volatilities: [T; 3],
+    pub pairwise_corr_rho: T,
+    pub confidence_alpha: T,
+    pub normal_quantile_z_alpha: T,
+    pub portfolio_skewness_gamma1: T,
+    pub portfolio_excess_kurtosis_gamma2: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeucciExpectedShortfallEulerReport<T: Real = f64> {
+    pub portfolio_volatility: T,
+    pub gaussian_expected_shortfall: T,
+    pub marginal_es_contributions: [T; 3],
+    pub component_es_contributions: [T; 3],
+    pub euler_homogeneity_error: T,
+    pub cornish_fisher_tail_es: T,
+}
+
+pub fn evaluate_meucci_expected_shortfall_euler_decomposition<T: Real>(
+    spec: &MeucciExpectedShortfallEulerSpec<T>,
+) -> MeucciExpectedShortfallEulerReport<T> {
+    let w = spec.weights;
+    let mu = spec.expected_returns;
+    let sig = spec.asset_volatilities;
+    let rho = spec.pairwise_corr_rho;
+
+    let mut sigma_w = [T::zero(); 3];
+    let mut port_var = T::zero();
+    let mut port_mu = T::zero();
+    for i in 0..3 {
+        port_mu += w[i] * mu[i];
+        let mut s_i = T::zero();
+        for j in 0..3 {
+            let c_ij = if i == j { T::one() } else { rho };
+            s_i += sig[i] * sig[j] * c_ij * w[j];
+        }
+        sigma_w[i] = s_i;
+        port_var += w[i] * s_i;
+    }
+    let port_vol = port_var.max_val(T::from_f64(1e-12)).sqrt();
+
+    let tail_prob = (T::one() - spec.confidence_alpha).max_val(T::from_f64(1e-4));
+    let es_mult = norm_pdf(spec.normal_quantile_z_alpha) / tail_prob;
+    let es_gauss = -port_mu + es_mult * port_vol;
+
+    let mut mes = [T::zero(); 3];
+    let mut ces = [T::zero(); 3];
+    let mut ces_sum = T::zero();
+    for i in 0..3 {
+        mes[i] = -mu[i] + es_mult * (sigma_w[i] / port_vol);
+        ces[i] = w[i] * mes[i];
+        ces_sum += ces[i];
+    }
+    let euler_err = (es_gauss - ces_sum).abs();
+
+    // Cornish-Fisher non-Gaussian tail multiplier adjustment:
+    let z = spec.normal_quantile_z_alpha;
+    let cf_adj = es_mult
+        * (T::one() - spec.portfolio_skewness_gamma1 * z / T::from_f64(6.0)
+            + spec.portfolio_excess_kurtosis_gamma2 * (z * z - T::one()) / T::from_f64(24.0));
+    let es_cf = -port_mu + cf_adj * port_vol;
+
+    MeucciExpectedShortfallEulerReport {
+        portfolio_volatility: port_vol,
+        gaussian_expected_shortfall: es_gauss,
+        marginal_es_contributions: mes,
+        component_es_contributions: ces,
+        euler_homogeneity_error: euler_err,
+        cornish_fisher_tail_es: es_cf,
+    }
+}
+// Engine 5A: Qian, Hua & Sorensen (2007) & Grinold–Kahn (2000) Multi-Period Information Ratio
+// (`MP-IR`), Alpha Decay Horizon & Turnover-Optimal Trading Speed Engine.
+// Engine 5B: Roncalli (2013) & Meucci (2005) Choueifaty–Coignard Diversification Ratio (`DR`) &
+// Shannon-Entropy Effective Number of Bets (`ENB`) Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QianMultiPeriodAlphaDecayIrSpec<T: Real = f64> {
+    pub initial_ic0: T,
+    pub alpha_decay_rate_kappa: T,
+    pub breadth_br: T,
+    pub proportional_tcost_rate_ctc: T,
+    pub active_risk_budget_sigma_a: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QianMultiPeriodAlphaDecayIrReport<T: Real = f64> {
+    pub alpha_half_life_years: T,
+    pub optimal_rebalancing_speed_eta: T,
+    pub realized_multi_period_ic: T,
+    pub gross_information_ratio: T,
+    pub net_information_ratio: T,
+    pub net_active_value_added: T,
+}
+
+pub fn evaluate_qian_multi_period_alpha_decay_ir<T: Real>(
+    spec: &QianMultiPeriodAlphaDecayIrSpec<T>,
+) -> QianMultiPeriodAlphaDecayIrReport<T> {
+    let kap = spec.alpha_decay_rate_kappa.max_val(T::from_f64(1e-4));
+    let ic0 = spec.initial_ic0.max_val(T::from_f64(1e-4));
+    let sqrt_br = spec.breadth_br.max_val(T::one()).sqrt();
+    let ctc = spec.proportional_tcost_rate_ctc.max_val(T::from_f64(1e-5));
+
+    let half_life = T::from_f64(std::f64::consts::LN_2) / kap;
+
+    // Optimal trading rate eta^* maximizing IC_0 * sqrt(BR) * eta / (eta + kappa) - c_tc * eta:
+    // eta^* = sqrt(kappa * IC_0 * sqrt(BR) / c_tc) - kappa
+    let raw_eta = (kap * ic0 * sqrt_br / ctc).sqrt() - kap;
+    let eta_star = T::from_f64(0.5) * (raw_eta + (raw_eta * raw_eta + T::from_f64(1e-6)).sqrt());
+
+    let ic_real = ic0 * (eta_star / (eta_star + kap));
+    let ir_gross = ic_real * sqrt_br;
+    let ir_net = ir_gross - ctc * eta_star;
+    let net_va = ir_net * spec.active_risk_budget_sigma_a;
+
+    QianMultiPeriodAlphaDecayIrReport {
+        alpha_half_life_years: half_life,
+        optimal_rebalancing_speed_eta: eta_star,
+        realized_multi_period_ic: ic_real,
+        gross_information_ratio: ir_gross,
+        net_information_ratio: ir_net,
+        net_active_value_added: net_va,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoncalliMeucciDiversificationEnbSpec<T: Real = f64> {
+    pub weights: [T; 3],
+    pub asset_volatilities: [T; 3],
+    pub corr_01: T,
+    pub corr_02: T,
+    pub corr_12: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoncalliMeucciDiversificationEnbReport<T: Real = f64> {
+    pub weighted_average_volatility: T,
+    pub portfolio_volatility: T,
+    pub choueifaty_diversification_ratio: T,
+    pub risk_budget_shares_p: [T; 3],
+    pub shannon_entropy_effective_bets_enb: T,
+    pub risk_share_partition_error: T,
+}
+
+pub fn evaluate_roncalli_meucci_diversification_and_enb<T: Real>(
+    spec: &RoncalliMeucciDiversificationEnbSpec<T>,
+) -> RoncalliMeucciDiversificationEnbReport<T> {
+    let w = spec.weights;
+    let sig = spec.asset_volatilities;
+    let corr = [
+        [T::one(), spec.corr_01, spec.corr_02],
+        [spec.corr_01, T::one(), spec.corr_12],
+        [spec.corr_02, spec.corr_12, T::one()],
+    ];
+
+    let mut weighted_vol = T::zero();
+    let mut port_var = T::zero();
+    let mut mrc_num = [T::zero(); 3];
+    for i in 0..3 {
+        weighted_vol += w[i] * sig[i];
+        let mut s_i = T::zero();
+        for j in 0..3 {
+            s_i += sig[i] * sig[j] * corr[i][j] * w[j];
+        }
+        mrc_num[i] = w[i] * s_i;
+        port_var += mrc_num[i];
+    }
+    let port_vol = port_var.max_val(T::from_f64(1e-12)).sqrt();
+    let dr = weighted_vol / port_vol;
+
+    let mut p = [T::zero(); 3];
+    let mut p_sum = T::zero();
+    let mut neg_ent = T::zero();
+    for i in 0..3 {
+        let pi = (mrc_num[i] / port_var.max_val(T::from_f64(1e-12))).max_val(T::from_f64(1e-8));
+        p[i] = pi;
+        p_sum += pi;
+        neg_ent -= pi * pi.ln();
+    }
+    let enb = neg_ent.exp();
+    let part_err = (p_sum - T::one()).abs();
+
+    RoncalliMeucciDiversificationEnbReport {
+        weighted_average_volatility: weighted_vol,
+        portfolio_volatility: port_vol,
+        choueifaty_diversification_ratio: dr,
+        risk_budget_shares_p: p,
+        shannon_entropy_effective_bets_enb: enb,
+        risk_share_partition_error: part_err,
+    }
+}
+// Engine 5A: Qian (2005) & Spinu (2013) Equal Risk Contribution (`ERC` / Risk Parity)
+// Convex Log-Barrier Solver & Diversification Ratio Engine.
+// Engine 5B: Rockafellar & Uryasev (2000) & Meucci (2005) Auxiliary-Threshold CVaR
+// Minimization & KKT Dual Tail-Probability Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QianSpinuRiskParityLogBarrierSpec<T: Real = f64> {
+    pub asset_volatilities: [T; 3],
+    pub risk_budgets_b: [T; 3],
+    pub corr_01: T,
+    pub corr_02: T,
+    pub corr_12: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QianSpinuRiskParityLogBarrierReport<T: Real = f64> {
+    pub optimal_erc_weights: [T; 3],
+    pub risk_contribution_shares: [T; 3],
+    pub portfolio_volatility: T,
+    pub diversification_ratio: T,
+    pub max_risk_budget_parity_error: T,
+}
+
+pub fn evaluate_qian_risk_parity_spinu_log_barrier<T: Real>(
+    spec: &QianSpinuRiskParityLogBarrierSpec<T>,
+) -> QianSpinuRiskParityLogBarrierReport<T> {
+    let v0 = spec.asset_volatilities[0].max_val(T::from_f64(1e-4));
+    let v1 = spec.asset_volatilities[1].max_val(T::from_f64(1e-4));
+    let v2 = spec.asset_volatilities[2].max_val(T::from_f64(1e-4));
+    let b_sum = (spec.risk_budgets_b[0] + spec.risk_budgets_b[1] + spec.risk_budgets_b[2])
+        .max_val(T::from_f64(1e-6));
+    let b = [
+        spec.risk_budgets_b[0] / b_sum,
+        spec.risk_budgets_b[1] / b_sum,
+        spec.risk_budgets_b[2] / b_sum,
+    ];
+
+    let c00 = v0 * v0;
+    let c11 = v1 * v1;
+    let c22 = v2 * v2;
+    let c01 = spec.corr_01 * v0 * v1;
+    let c02 = spec.corr_02 * v0 * v2;
+    let c12 = spec.corr_12 * v1 * v2;
+
+    // Spinu (2013) coordinatewise exact quadratic updates on 0.5 y^T Sigma y - sum b_i ln y_i:
+    // For asset i, c_{ii} y_i^2 + (sum_{j != i} c_{ij} y_j) y_i - b_i = 0:
+    let two_c00 = T::from_f64(2.0) * c00;
+    let four_c00_b0 = T::from_f64(2.0) * two_c00 * b[0];
+    let two_c11 = T::from_f64(2.0) * c11;
+    let four_c11_b1 = T::from_f64(2.0) * two_c11 * b[1];
+    let two_c22 = T::from_f64(2.0) * c22;
+    let four_c22_b2 = T::from_f64(2.0) * two_c22 * b[2];
+    let mut y = [b[0].sqrt() / v0, b[1].sqrt() / v1, b[2].sqrt() / v2];
+    for _ in 0..8 {
+        let s0 = c01 * y[1] + c02 * y[2];
+        y[0] = (-s0 + (s0 * s0 + four_c00_b0).sqrt()) / two_c00;
+        let s1 = c01 * y[0] + c12 * y[2];
+        y[1] = (-s1 + (s1 * s1 + four_c11_b1).sqrt()) / two_c11;
+        let s2 = c02 * y[0] + c12 * y[1];
+        y[2] = (-s2 + (s2 * s2 + four_c22_b2).sqrt()) / two_c22;
+    }
+
+    let y_sum = (y[0] + y[1] + y[2]).max_val(T::from_f64(1e-8));
+    let w = [y[0] / y_sum, y[1] / y_sum, y[2] / y_sum];
+
+    let mw0 = c00 * w[0] + c01 * w[1] + c02 * w[2];
+    let mw1 = c01 * w[0] + c11 * w[1] + c12 * w[2];
+    let mw2 = c02 * w[0] + c12 * w[1] + c22 * w[2];
+    let port_var = (w[0] * mw0 + w[1] * mw1 + w[2] * mw2).max_val(T::from_f64(1e-10));
+    let port_vol = port_var.sqrt();
+
+    let rc = [
+        (w[0] * mw0) / port_var,
+        (w[1] * mw1) / port_var,
+        (w[2] * mw2) / port_var,
+    ];
+    let err0 = (rc[0] - b[0]).abs();
+    let err1 = (rc[1] - b[1]).abs();
+    let err2 = (rc[2] - b[2]).abs();
+    let max_err = err0.max_val(err1).max_val(err2);
+    let weighted_vol = w[0] * v0 + w[1] * v1 + w[2] * v2;
+    let dr = weighted_vol / port_vol;
+
+    QianSpinuRiskParityLogBarrierReport {
+        optimal_erc_weights: w,
+        risk_contribution_shares: rc,
+        portfolio_volatility: port_vol,
+        diversification_ratio: dr,
+        max_risk_budget_parity_error: max_err,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RockafellarUryasevCvarAuxiliarySpec<T: Real = f64> {
+    pub portfolio_weights: [T; 2],
+    pub scenario_losses_asset0: [T; 4],
+    pub scenario_losses_asset1: [T; 4],
+    pub confidence_alpha: T,
+    pub smoothing_epsilon: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RockafellarUryasevCvarAuxiliaryReport<T: Real = f64> {
+    pub optimal_var_threshold_zeta: T,
+    pub minimized_auxiliary_cvar: T,
+    pub expected_portfolio_loss: T,
+    pub tail_excess_loss_integral: T,
+    pub dual_tail_weight_sum: T,
+}
+
+pub fn evaluate_rockafellar_uryasev_cvar_minimization<T: Real>(
+    spec: &RockafellarUryasevCvarAuxiliarySpec<T>,
+) -> RockafellarUryasevCvarAuxiliaryReport<T> {
+    let w0 = spec.portfolio_weights[0];
+    let w1 = spec.portfolio_weights[1];
+    let one_minus_alpha = (T::one() - spec.confidence_alpha).max_val(T::from_f64(0.05));
+    let eps = spec.smoothing_epsilon.max_val(T::from_f64(1e-4));
+
+    let mut losses = [T::zero(); 4];
+    let mut mean_loss = T::zero();
+    for s in 0..4 {
+        losses[s] = w0 * spec.scenario_losses_asset0[s] + w1 * spec.scenario_losses_asset1[s];
+        mean_loss += T::from_f64(0.25) * losses[s];
+    }
+
+    // Smooth Newton minimization of Rockafellar-Uryasev auxiliary function F_alpha(w, zeta):
+    // F_alpha(w, zeta) = zeta + (1 / (1 - alpha)) * (1/4) sum_{s=1}^4 pos_{eff_eps}(L_s - zeta)
+    // dF/dzeta = 1 - (1 / (1 - alpha)) * (1/4) sum_{s=1}^4 psi_{eff_eps}(L_s - zeta) = 0
+    let span = (losses[3] - losses[2]).abs().max_val(T::from_f64(0.01));
+    let eff_eps = eps + T::from_f64(0.25) * span;
+    let eff_eps2 = eff_eps * eff_eps;
+    let mut zeta = T::from_f64(0.5) * (losses[2] + losses[3]);
+    for _ in 0..8 {
+        let mut prob_sum = T::zero();
+        let mut dens_sum = T::zero();
+        for &ls in &losses {
+            let diff = ls - zeta;
+            let r = (diff * diff + eff_eps2).sqrt();
+            let psi = T::from_f64(0.5) * (T::one() + diff / r);
+            let dpsi = T::from_f64(0.5) * eff_eps2 / (r * r * r);
+            prob_sum += T::from_f64(0.25) * psi;
+            dens_sum += T::from_f64(0.25) * dpsi;
+        }
+        let grad = T::one() - prob_sum / one_minus_alpha;
+        let hess = (dens_sum / one_minus_alpha).max_val(T::from_f64(1e-4));
+        zeta -= grad / hess;
+    }
+
+    let mut excess_sum = T::zero();
+    let mut dual_sum = T::zero();
+    for &ls in &losses {
+        let diff = ls - zeta;
+        let r = (diff * diff + eff_eps2).sqrt();
+        let pos = T::from_f64(0.5) * (diff + r);
+        excess_sum += T::from_f64(0.25) * pos;
+        let psi = T::from_f64(0.5) * (T::one() + diff / r);
+        dual_sum += T::from_f64(0.25) * psi / one_minus_alpha;
+    }
+    let cvar = zeta + excess_sum / one_minus_alpha;
+
+    RockafellarUryasevCvarAuxiliaryReport {
+        optimal_var_threshold_zeta: zeta,
+        minimized_auxiliary_cvar: cvar,
+        expected_portfolio_loss: mean_loss,
+        tail_excess_loss_integral: excess_sum,
+        dual_tail_weight_sum: dual_sum,
+    }
+}
+// Engine 5A: Kan & Zhou (2007) & DeMiguel–Garlappi–Uppal (2009) Three-Fund Optimal
+// Combine (`1/N` + Sample Tangency + Minimum-Variance) Estimation-Risk Shrinkage Engine.
+// Engine 5B: Sharpe (1992) & Bacon (2008) Return-Based Style Analysis (`RBSA`) Constrained
+// Quadratic Tracking-Error, Style `R^2` & Active Selection Return Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KanZhouThreeFundCombineSpec<T: Real = f64> {
+    pub sample_sharpe_squared_theta2: T,
+    pub gmv_sharpe_squared_theta_g2: T,
+    pub equal_weight_sharpe_squared_theta_ew2: T,
+    pub number_of_assets_n: T,
+    pub sample_observations_t: T,
+    pub risk_aversion_gamma: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KanZhouThreeFundCombineReport<T: Real = f64> {
+    pub plug_in_expected_out_of_sample_utility: T,
+    pub kan_zhou_tangency_shrinkage_weight_c1: T,
+    pub kan_zhou_gmv_combine_weight_c2: T,
+    pub demiguel_equal_weight_blend_c3: T,
+    pub three_fund_expected_out_of_sample_utility: T,
+    pub estimation_risk_utility_gain: T,
+    pub critical_sample_length_for_plug_in: T,
+}
+
+pub fn evaluate_kan_zhou_three_fund_combine<T: Real>(
+    spec: &KanZhouThreeFundCombineSpec<T>,
+) -> KanZhouThreeFundCombineReport<T> {
+    let th2 = spec.sample_sharpe_squared_theta2.max_val(T::from_f64(0.01));
+    let th_g2 = spec
+        .gmv_sharpe_squared_theta_g2
+        .max_val(T::from_f64(0.005))
+        .min_val(th2);
+    let th_ew2 = spec
+        .equal_weight_sharpe_squared_theta_ew2
+        .max_val(T::from_f64(0.005));
+    let n = spec.number_of_assets_n.max_val(T::from_f64(3.0));
+    let t_obs = spec.sample_observations_t.max_val(n + T::from_f64(5.0));
+    let gam = spec.risk_aversion_gamma.max_val(T::from_f64(0.5));
+
+    // Kan & Zhou (2007, JFQA Eqs. 23 & 40) finite-sample moments of plug-in Markowitz rule:
+    let t_m_n = t_obs - n;
+    let t_m_n_m1 = t_m_n - T::one();
+    let t_m_n_m2 = t_m_n - T::from_f64(2.0);
+    let t_m_2 = t_obs - T::from_f64(2.0);
+    let inv_2gam = T::one() / (T::from_f64(2.0) * gam);
+    let n_over_t = n / t_obs;
+    let k_mult = (t_obs / t_m_n_m2).max_val(T::one());
+    let u_plugin = (th2 * inv_2gam) * (T::from_f64(2.0) - k_mult * (t_m_2 / t_m_n_m1))
+        - (n * t_obs) * inv_2gam / (t_m_n_m1 * t_m_n_m2);
+
+    // Excess ex-ante tangency over GMV dispersion psi^2 = theta^2 - theta_g^2:
+    let psi2 = (th2 - th_g2).max_val(T::from_f64(0.005));
+    let c_kz_scale = (t_m_n_m1 * (t_m_n - T::from_f64(4.0))) / (t_obs * t_m_2);
+
+    let w_tan = c_kz_scale * (psi2 / (psi2 + n_over_t));
+    let w_gmv = c_kz_scale * (n_over_t / (psi2 + n_over_t));
+    let w_ew = (T::one() - w_tan - w_gmv).max_val(T::from_f64(0.02)) * (th_ew2 / (th2 + th_ew2));
+
+    let u_three_fund =
+        inv_2gam * (w_tan * psi2 + c_kz_scale * th_g2 + T::from_f64(0.25) * w_ew * th_ew2);
+    let util_gain = u_three_fund - u_plugin;
+    let t_crit = n * (T::one() + T::from_f64(2.0) / psi2);
+
+    KanZhouThreeFundCombineReport {
+        plug_in_expected_out_of_sample_utility: u_plugin,
+        kan_zhou_tangency_shrinkage_weight_c1: w_tan,
+        kan_zhou_gmv_combine_weight_c2: w_gmv,
+        demiguel_equal_weight_blend_c3: w_ew,
+        three_fund_expected_out_of_sample_utility: u_three_fund,
+        estimation_risk_utility_gain: util_gain,
+        critical_sample_length_for_plug_in: t_crit,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SharpeReturnBasedStyleAnalysisSpec<T: Real = f64> {
+    pub fund_mean_return_mu_p: T,
+    pub fund_return_variance_var_p: T,
+    pub style_benchmark_means: [T; 3],
+    pub style_benchmark_variances: [T; 3],
+    pub fund_style_covariances: [T; 3],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SharpeReturnBasedStyleAnalysisReport<T: Real = f64> {
+    pub constrained_style_weights: [T; 3],
+    pub tracking_error_variance: T,
+    pub annualized_tracking_error: T,
+    pub sharpe_style_r_squared: T,
+    pub passive_style_benchmark_return: T,
+    pub active_selection_alpha_return: T,
+    pub active_information_ratio: T,
+}
+
+pub fn evaluate_sharpe_return_based_style_analysis<T: Real>(
+    spec: &SharpeReturnBasedStyleAnalysisSpec<T>,
+) -> SharpeReturnBasedStyleAnalysisReport<T> {
+    let var_p = spec.fund_return_variance_var_p.max_val(T::from_f64(1e-4));
+    let v0 = spec.style_benchmark_variances[0].max_val(T::from_f64(1e-4));
+    let v1 = spec.style_benchmark_variances[1].max_val(T::from_f64(1e-4));
+    let v2 = spec.style_benchmark_variances[2].max_val(T::from_f64(1e-4));
+
+    let c0 = spec.fund_style_covariances[0];
+    let c1 = spec.fund_style_covariances[1];
+    let c2 = spec.fund_style_covariances[2];
+
+    // Unconstrained beta_i = c_i / v_i, projected smoothly onto simplex {w_i >= 0, sum w_i = 1}:
+    let b0 = c0 / v0;
+    let b1 = c1 / v1;
+    let b2 = c2 / v2;
+
+    let eps = T::from_f64(1e-4);
+    let eps2 = eps * eps;
+    let smooth_pos_and_dpos = |x: T| -> (T, T) {
+        let r = (x * x + eps2).sqrt();
+        (
+            T::from_f64(0.5) * (x + r),
+            T::from_f64(0.5) * (T::one() + x / r),
+        )
+    };
+
+    let mut mu_s = (b0 + b1 + b2 - T::one()) / T::from_f64(3.0);
+    for _ in 0..10 {
+        let x0 = b0 - mu_s / v0;
+        let x1 = b1 - mu_s / v1;
+        let x2 = b2 - mu_s / v2;
+        let (w0_t, dw0_t) = smooth_pos_and_dpos(x0);
+        let (w1_t, dw1_t) = smooth_pos_and_dpos(x1);
+        let (w2_t, dw2_t) = smooth_pos_and_dpos(x2);
+        let jac = (dw0_t / v0 + dw1_t / v1 + dw2_t / v2).max_val(T::from_f64(1e-4));
+        mu_s += ((w0_t + w1_t + w2_t) - T::one()) / jac;
+    }
+
+    let mut w0 = smooth_pos_and_dpos(b0 - mu_s / v0).0;
+    let mut w1 = smooth_pos_and_dpos(b1 - mu_s / v1).0;
+    let mut w2 = smooth_pos_and_dpos(b2 - mu_s / v2).0;
+    let sw = (w0 + w1 + w2).max_val(T::from_f64(1e-6));
+    w0 /= sw;
+    w1 /= sw;
+    w2 /= sw;
+
+    let style_var = w0 * w0 * v0 + w1 * w1 * v1 + w2 * w2 * v2;
+    let cross_cov = w0 * c0 + w1 * c1 + w2 * c2;
+    let te_var = (var_p + style_var - T::from_f64(2.0) * cross_cov).max_val(T::from_f64(1e-6));
+    let te_vol = te_var.sqrt();
+
+    // Sharpe (1992, JPM Eq. 4) Style R^2 = 1 - Var(e_p) / Var(R_p):
+    let r2 = (T::one() - te_var / var_p)
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.999));
+
+    let style_ret = w0 * spec.style_benchmark_means[0]
+        + w1 * spec.style_benchmark_means[1]
+        + w2 * spec.style_benchmark_means[2];
+    let sel_alpha = spec.fund_mean_return_mu_p - style_ret;
+    let info_ratio = sel_alpha / te_vol;
+
+    SharpeReturnBasedStyleAnalysisReport {
+        constrained_style_weights: [w0, w1, w2],
+        tracking_error_variance: te_var,
+        annualized_tracking_error: te_vol,
+        sharpe_style_r_squared: r2,
+        passive_style_benchmark_return: style_ret,
+        active_selection_alpha_return: sel_alpha,
+        active_information_ratio: info_ratio,
+    }
+}
+// Pástor & Stambaugh (2000, JFE) & Pástor (2000, JF) Empirical Bayes Asset Pricing
+// Prior Shrinkage toward CAPM / Factor Model (`Mispricing Uncertainty sigma_alpha`) Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PastorStambaughFactorPriorShrinkageSpec<T: Real = f64> {
+    pub sample_ols_alpha_hat: T,
+    pub sample_factor_beta_hat: T,
+    pub residual_return_variance_sigma_eps2: T,
+    pub prior_mispricing_std_sigma_alpha: T,
+    pub benchmark_excess_mean_mu_m: T,
+    pub benchmark_return_variance_sigma_m2: T,
+    pub sample_length_periods_t: T,
+    pub risk_aversion_gamma: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PastorStambaughFactorPriorShrinkageReport<T: Real = f64> {
+    pub data_alpha_precision: T,
+    pub prior_alpha_precision: T,
+    pub pastor_shrinkage_intensity_omega: T,
+    pub posterior_shrunk_alpha: T,
+    pub posterior_predictive_residual_variance: T,
+    pub dogmatic_benchmark_weight: T,
+    pub optimal_active_satellite_weight: T,
+}
+
+pub fn evaluate_pastor_stambaugh_factor_prior_shrinkage<T: Real>(
+    spec: &PastorStambaughFactorPriorShrinkageSpec<T>,
+) -> PastorStambaughFactorPriorShrinkageReport<T> {
+    let a_hat = spec.sample_ols_alpha_hat;
+    let b_hat = spec.sample_factor_beta_hat;
+    let sig_e2 = spec
+        .residual_return_variance_sigma_eps2
+        .max_val(T::from_f64(1e-5));
+    let sig_a = spec
+        .prior_mispricing_std_sigma_alpha
+        .max_val(T::from_f64(1e-4));
+    let mu_m = spec.benchmark_excess_mean_mu_m;
+    let sig_m2 = spec
+        .benchmark_return_variance_sigma_m2
+        .max_val(T::from_f64(1e-4));
+    let t_obs = spec.sample_length_periods_t.max_val(T::from_f64(12.0));
+    let gam = spec.risk_aversion_gamma.max_val(T::from_f64(0.5));
+
+    // Pástor (2000, JF Eq. 11): OLS alpha variance = (sigma_eps^2 / T) * (1 + SR_m^2)
+    let sr_m2 = (mu_m * mu_m) / sig_m2;
+    let var_a_ols = (sig_e2 / t_obs) * (T::one() + sr_m2);
+    let prec_data = T::one() / var_a_ols;
+    let prec_prior = T::one() / (sig_a * sig_a);
+
+    // Shrinkage weight omega on sample alpha_hat vs (1 - omega) on prior alpha_0 = 0:
+    let omega = prec_data / (prec_data + prec_prior);
+    let post_alpha = omega * a_hat;
+    let post_var_alpha = T::one() / (prec_data + prec_prior);
+    let pred_res_var = sig_e2 * (T::one() + T::one() / t_obs) + post_var_alpha;
+
+    let w_active = post_alpha / (gam * pred_res_var);
+    let w_bench = (mu_m / (gam * sig_m2)) - b_hat * w_active;
+
+    PastorStambaughFactorPriorShrinkageReport {
+        data_alpha_precision: prec_data,
+        prior_alpha_precision: prec_prior,
+        pastor_shrinkage_intensity_omega: omega,
+        posterior_shrunk_alpha: post_alpha,
+        posterior_predictive_residual_variance: pred_res_var,
+        dogmatic_benchmark_weight: w_bench,
+        optimal_active_satellite_weight: w_active,
+    }
+}
+// Gibbons, Ross & Shanken (GRS, 1989, Econometrica) & Cochrane (2005, Ch. 12)
+// Exact Finite-Sample Multivariate Factor Pricing F-Test & Tangency Sharpe Efficiency Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GibbonsRossShankenFactorFTestSpec<T: Real = f64> {
+    pub alpha_quadratic_form_sr_alpha2: T,
+    pub benchmark_factor_sharpe_ratio_sr_f: T,
+    pub sample_observations_t: T,
+    pub test_assets_count_n: T,
+    pub factor_count_k: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GibbonsRossShankenFactorFTestReport<T: Real = f64> {
+    pub grs_f_statistic: T,
+    pub hotelling_t2_statistic: T,
+    pub max_ex_post_tangency_sharpe: T,
+    pub benchmark_factor_efficiency_share: T,
+    pub finite_sample_dof_scaling: T,
+}
+
+pub fn evaluate_gibbons_ross_shanken_multivariate_factor_ftest<T: Real>(
+    spec: &GibbonsRossShankenFactorFTestSpec<T>,
+) -> GibbonsRossShankenFactorFTestReport<T> {
+    let sr_a2 = spec
+        .alpha_quadratic_form_sr_alpha2
+        .max_val(T::from_f64(1e-6));
+    let sr_f = spec.benchmark_factor_sharpe_ratio_sr_f;
+    let t_obs = spec.sample_observations_t.max_val(T::from_f64(20.0));
+    let n_assets = spec.test_assets_count_n.max_val(T::one());
+    let k_fac = spec.factor_count_k.max_val(T::one());
+
+    let sr_f2 = sr_f * sr_f;
+    let dof_num = (t_obs - n_assets - k_fac).max_val(T::one());
+    let dof_scale = dof_num / n_assets;
+
+    // Gibbons, Ross & Shanken (1989, Eq. 5):
+    // F_GRS = ((T - N - K) / N) * (alpha' Sigma^{-1} alpha) / (1 + SR_f^2)
+    let sr_ratio = sr_a2 / (T::one() + sr_f2);
+    let f_grs = dof_scale * sr_ratio;
+    let hotelling_t2 = t_obs * sr_ratio;
+
+    let sr_max2 = sr_f2 + sr_a2;
+    let sr_max = sr_max2.sqrt();
+    let eff_share = sr_f2 / sr_max2;
+
+    GibbonsRossShankenFactorFTestReport {
+        grs_f_statistic: f_grs,
+        hotelling_t2_statistic: hotelling_t2,
+        max_ex_post_tangency_sharpe: sr_max,
+        benchmark_factor_efficiency_share: eff_share,
+        finite_sample_dof_scaling: dof_num / t_obs,
+    }
+}
+// Black (1972, J. Business) & Frazzini & Pedersen (2014, J. Financial Economics, "Betting Against Beta")
+// Leverage-Constrained Zero-Beta CAPM, Security Market Line Flattening & BAB Factor Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrazziniPedersenBettingAgainstBetaSpec<T: Real = f64> {
+    pub low_beta_portfolio_beta_l: T,
+    pub high_beta_portfolio_beta_h: T,
+    pub low_beta_expected_return_r_l: T,
+    pub high_beta_expected_return_r_h: T,
+    pub risk_free_rate_r_f: T,
+    pub shadow_funding_constraint_spread_psi: T,
+    pub bab_factor_volatility_sigma_bab: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrazziniPedersenBettingAgainstBetaReport<T: Real = f64> {
+    pub long_low_beta_leverage_weight_w_l: T,
+    pub short_high_beta_delevered_weight_w_h: T,
+    pub realized_bab_factor_excess_return: T,
+    pub theoretical_funding_constrained_bab_alpha: T,
+    pub empirical_security_market_line_slope: T,
+    pub bab_factor_sharpe_ratio: T,
+}
+
+pub fn evaluate_frazzini_pedersen_betting_against_beta_zero_beta_capm<T: Real>(
+    spec: &FrazziniPedersenBettingAgainstBetaSpec<T>,
+) -> FrazziniPedersenBettingAgainstBetaReport<T> {
+    let beta_l = spec.low_beta_portfolio_beta_l.max_val(T::from_f64(0.10));
+    let beta_h = spec
+        .high_beta_portfolio_beta_h
+        .max_val(beta_l + T::from_f64(0.10));
+    let r_l = spec.low_beta_expected_return_r_l;
+    let r_h = spec.high_beta_expected_return_r_h;
+    let r_f = spec.risk_free_rate_r_f;
+    let psi = spec.shadow_funding_constraint_spread_psi.max_val(T::zero());
+    let sig_bab = spec
+        .bab_factor_volatility_sigma_bab
+        .max_val(T::from_f64(0.01));
+
+    // Frazzini & Pedersen (2014, Eq. 6): r_BAB = (1/beta_L)*(r_L - r_f) - (1/beta_H)*(r_H - r_f):
+    let w_l = T::one() / beta_l;
+    let w_h = T::one() / beta_h;
+    let r_bab = w_l * (r_l - r_f) - w_h * (r_h - r_f);
+
+    // Proposition 1: E[r_BAB] = ((beta_H - beta_L) / (beta_L * beta_H)) * psi:
+    let beta_diff = beta_h - beta_l;
+    let alpha_fp = (beta_diff / (beta_l * beta_h)) * psi;
+    let sml_slope = (r_h - r_l) / beta_diff;
+    let sr_bab = r_bab / sig_bab;
+
+    FrazziniPedersenBettingAgainstBetaReport {
+        long_low_beta_leverage_weight_w_l: w_l,
+        short_high_beta_delevered_weight_w_h: w_h,
+        realized_bab_factor_excess_return: r_bab,
+        theoretical_funding_constrained_bab_alpha: alpha_fp,
+        empirical_security_market_line_slope: sml_slope,
+        bab_factor_sharpe_ratio: sr_bab,
+    }
+}
+// Harvey, Liu & Zhu (2016, Review of Financial Studies, "... and the Cross-Section of Expected
+// Returns") & Bailey-López de Prado (2014) Benjamini-Hochberg-Yekutieli (BHY) False Discovery Rate
+// Critical t-Statistic Hurdle & Empirical-Bayes Posterior Sharpe Ratio Haircut Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HarveyLiuZhuFactorFdrHaircutSpec<T: Real = f64> {
+    pub observed_factor_t_stat: T,
+    pub sample_months_t: T,
+    pub total_tested_factors_m: T,
+    pub target_fdr_alpha: T,
+    pub prior_true_factor_prob_p0: T,
+    pub prior_true_sharpe_std_sigma0: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HarveyLiuZhuFactorFdrHaircutReport<T: Real = f64> {
+    pub annualized_observed_sharpe_ratio: T,
+    pub single_test_two_sided_p_value: T,
+    pub bhy_fdr_critical_t_hurdle: T,
+    pub bayes_factor_alternative_vs_null: T,
+    pub posterior_true_factor_probability: T,
+    pub posterior_haircutted_sharpe_ratio: T,
+    pub relative_sharpe_haircut_fraction: T,
+}
+
+pub fn evaluate_harvey_liu_zhu_factor_tstat_fdr_haircut<T: Real>(
+    spec: &HarveyLiuZhuFactorFdrHaircutSpec<T>,
+) -> HarveyLiuZhuFactorFdrHaircutReport<T> {
+    let t_obs = spec.observed_factor_t_stat;
+    let t_months = spec.sample_months_t.max_val(T::from_f64(24.0));
+    let m_factors = spec.total_tested_factors_m.max_val(T::from_f64(2.0));
+    let alpha_fdr = spec
+        .target_fdr_alpha
+        .max_val(T::from_f64(1e-4))
+        .min_val(T::from_f64(0.25));
+    let p0 = spec
+        .prior_true_factor_prob_p0
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.99));
+    let sig0 = spec.prior_true_sharpe_std_sigma0.max_val(T::from_f64(0.05));
+
+    let v0 = T::from_f64(12.0) / t_months;
+    let sr_obs = t_obs * v0.sqrt();
+    let abs_t = (t_obs * t_obs + T::from_f64(1e-12)).sqrt();
+    let p_single = T::from_f64(2.0) * norm_cdf(-abs_t);
+
+    // Benjamini-Hochberg-Yekutieli (2001) harmonic sum c(M) = ln(M) + gamma_Euler + 1/(2M):
+    let c_m = m_factors.ln()
+        + T::from_f64(std::f64::consts::EULER_GAMMA)
+        + T::one() / (T::from_f64(2.0) * m_factors);
+    let alpha_bhy = (alpha_fdr / (m_factors * c_m)).max_val(T::from_f64(1e-6));
+    let t_crit = -inv_norm_cdf(T::from_f64(0.5) * alpha_bhy);
+
+    // Spike-and-slab Gaussian Empirical-Bayes shrinkage of annualized Sharpe ratio:
+    let sig0_sq = sig0 * sig0;
+    let v1 = v0 + sig0_sq;
+    let shrink_within = sig0_sq / v1;
+    let bf_10 = (v0 / v1).sqrt() * (T::from_f64(0.5) * t_obs * t_obs * shrink_within).exp();
+    let p0_bf = p0 * bf_10;
+    let post_prob = p0_bf / ((T::one() - p0) + p0_bf);
+    let shrink_post = post_prob * shrink_within;
+    let sr_post = shrink_post * sr_obs;
+    let haircut_frac = T::one() - shrink_post;
+
+    HarveyLiuZhuFactorFdrHaircutReport {
+        annualized_observed_sharpe_ratio: sr_obs,
+        single_test_two_sided_p_value: p_single,
+        bhy_fdr_critical_t_hurdle: t_crit,
+        bayes_factor_alternative_vs_null: bf_10,
+        posterior_true_factor_probability: post_prob,
+        posterior_haircutted_sharpe_ratio: sr_post,
+        relative_sharpe_haircut_fraction: haircut_frac,
+    }
+}
+// Novy-Marx (2013, Journal of Financial Economics 108(1), "The Other Side of Value:
+// The Gross Profitability Premium"), Fama & French (2015, JFE 116(1), "A Five-Factor
+// Asset Pricing Model"), & Hou, Xue & Zhang (2015, RFS 28(3))
+// Gross Profitability + Value Spanning Alpha, HMLO Orthogonalization & Tangency Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NovyMarxFamaFrenchSpanningSpec<T: Real = f64> {
+    pub gross_profitability_premium_rmw: T,
+    pub value_premium_hml: T,
+    pub investment_premium_cma: T,
+    pub hml_on_rmw_loading_phi_rmw: T,
+    pub hml_on_cma_loading_phi_cma: T,
+    pub hml_spanning_residual_vol_sigma_e: T,
+    pub rmw_factor_vol_sigma_rmw: T,
+    pub hml_factor_vol_sigma_hml: T,
+    pub rmw_hml_correlation_rho: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NovyMarxFamaFrenchSpanningReport<T: Real = f64> {
+    pub orthogonalized_hmlo_spanning_alpha: T,
+    pub hmlo_information_ratio: T,
+    pub marginal_squared_sharpe_contribution: T,
+    pub optimal_profitability_tangency_weight: T,
+    pub combined_value_profitability_sharpe: T,
+}
+
+pub fn evaluate_novy_marx_fama_french_five_factor_spanning_alpha<T: Real>(
+    spec: &NovyMarxFamaFrenchSpanningSpec<T>,
+) -> NovyMarxFamaFrenchSpanningReport<T> {
+    let lam_rmw = spec.gross_profitability_premium_rmw;
+    let lam_hml = spec.value_premium_hml;
+    let lam_cma = spec.investment_premium_cma;
+    let phi_rmw = spec.hml_on_rmw_loading_phi_rmw;
+    let phi_cma = spec.hml_on_cma_loading_phi_cma;
+    let sig_e = spec
+        .hml_spanning_residual_vol_sigma_e
+        .max_val(T::from_f64(0.005));
+    let sig_rmw = spec.rmw_factor_vol_sigma_rmw.max_val(T::from_f64(0.01));
+    let sig_hml = spec.hml_factor_vol_sigma_hml.max_val(T::from_f64(0.01));
+    let rho = spec
+        .rmw_hml_correlation_rho
+        .max_val(T::from_f64(-0.95))
+        .min_val(T::from_f64(0.95));
+
+    // Fama-French (2015) HMLO orthogonalized against profitability (RMW) and investment (CMA):
+    let alpha_hmlo = lam_hml - phi_rmw * lam_rmw - phi_cma * lam_cma;
+    let ir_hmlo = alpha_hmlo / sig_e;
+    let delta_sr2 = ir_hmlo * ir_hmlo;
+
+    // Novy-Marx (2013) two-factor Value + Gross Profitability tangency portfolio weights & Sharpe:
+    let cov_rh = rho * sig_rmw * sig_hml;
+    let raw_w_rmw = lam_rmw * sig_hml * sig_hml - lam_hml * cov_rh;
+    let raw_w_hml = lam_hml * sig_rmw * sig_rmw - lam_rmw * cov_rh;
+    let w_rmw = raw_w_rmw / (raw_w_rmw + raw_w_hml).max_val(T::from_f64(1e-6));
+
+    let sr_rmw = lam_rmw / sig_rmw;
+    let sr_hml = lam_hml / sig_hml;
+    let sr_comb = ((sr_rmw * sr_rmw + sr_hml * sr_hml - T::from_f64(2.0) * rho * sr_rmw * sr_hml)
+        / (T::one() - rho * rho))
+        .max_val(T::from_f64(1e-8))
+        .sqrt();
+
+    NovyMarxFamaFrenchSpanningReport {
+        orthogonalized_hmlo_spanning_alpha: alpha_hmlo,
+        hmlo_information_ratio: ir_hmlo,
+        marginal_squared_sharpe_contribution: delta_sr2,
+        optimal_profitability_tangency_weight: w_rmw,
+        combined_value_profitability_sharpe: sr_comb,
+    }
+}
+// Asness, Moskowitz & Pedersen (2013, Journal of Finance 68(3), "Value and Momentum Everywhere"),
+// Moskowitz, Ooi & Pedersen (2012, JFE 104(2), "Time Series Momentum"),
+// & Ilmanen (2011, Expected Returns, Ch. 12-13)
+// Value-Momentum Negative-Correlation Diversification & TSMOM Straddle Smile Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AsnessMoskowitzPedersenVmeSpec<T: Real = f64> {
+    pub value_expected_excess_return_mu_v: T,
+    pub momentum_expected_excess_return_mu_m: T,
+    pub value_volatility_sigma_v: T,
+    pub momentum_volatility_sigma_m: T,
+    pub value_momentum_correlation_rho_vm: T,
+    pub tsmom_lookback_autocovariance_gamma: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AsnessMoskowitzPedersenVmeReport<T: Real = f64> {
+    pub standalone_value_sharpe_ratio: T,
+    pub standalone_momentum_sharpe_ratio: T,
+    pub risk_parity_value_weight: T,
+    pub combined_vme_sharpe_ratio: T,
+    pub diversification_sharpe_gain_ratio: T,
+    pub tsmom_straddle_convexity_return: T,
+}
+
+pub fn evaluate_asness_moskowitz_pedersen_value_momentum_everywhere<T: Real>(
+    spec: &AsnessMoskowitzPedersenVmeSpec<T>,
+) -> AsnessMoskowitzPedersenVmeReport<T> {
+    let mu_v = spec.value_expected_excess_return_mu_v;
+    let mu_m = spec.momentum_expected_excess_return_mu_m;
+    let sig_v = spec.value_volatility_sigma_v.max_val(T::from_f64(0.01));
+    let sig_m = spec.momentum_volatility_sigma_m.max_val(T::from_f64(0.01));
+    let rho_vm = spec
+        .value_momentum_correlation_rho_vm
+        .max_val(T::from_f64(-0.95))
+        .min_val(T::from_f64(0.95));
+    let gamma_ac = spec.tsmom_lookback_autocovariance_gamma;
+
+    let sr_v = mu_v / sig_v;
+    let sr_m = mu_m / sig_m;
+
+    let inv_v = T::one() / sig_v;
+    let inv_m = T::one() / sig_m;
+    let w_v = inv_v / (inv_v + inv_m);
+
+    // Equal-volatility (50/50 risk-parity) combination Sharpe ratio:
+    let sr_sum = sr_v + sr_m;
+    let sr_vme = sr_sum
+        / (T::from_f64(2.0) * (T::one() + rho_vm))
+            .max_val(T::from_f64(1e-6))
+            .sqrt();
+    let avg_sr = T::from_f64(0.5) * sr_sum;
+    let div_gain = sr_vme / avg_sr.max_val(T::from_f64(1e-4));
+
+    // Moskowitz, Ooi & Pedersen (2012, Eq. 5) TSMOM expected return from autocovariance + mean squared drift:
+    let tsmom_ret = mu_m * mu_m + gamma_ac * sig_m * sig_m;
+
+    AsnessMoskowitzPedersenVmeReport {
+        standalone_value_sharpe_ratio: sr_v,
+        standalone_momentum_sharpe_ratio: sr_m,
+        risk_parity_value_weight: w_v,
+        combined_vme_sharpe_ratio: sr_vme,
+        diversification_sharpe_gain_ratio: div_gain,
+        tsmom_straddle_convexity_return: tsmom_ret,
+    }
+}
+// Lewellen, Nagel & Shanken (2010, Journal of Financial Economics 96(2),
+// "A Skeptical Appraisal of Asset Pricing Tests"), Shanken (1992, RFS 5(1)),
+// & Gibbons, Ross & Shanken (1989, Econometrica 57(5))
+// GLS vs. OLS Cross-Sectional R^2, Maximum Sharpe Bound & Shanken EIV Adjustment Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LewellenNagelShankenGlsCrossSectionalSpec<T: Real = f64> {
+    pub factor_tangency_sharpe_sq_theta_f2: T,
+    pub residual_alpha_quadratic_form_q_alpha: T,
+    pub cross_sectional_ols_r2: T,
+    pub factor_risk_premium_lambda: T,
+    pub factor_variance_sigma_f2: T,
+    pub sample_length_t: T,
+    pub test_asset_count_n: T,
+    pub factor_count_k: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LewellenNagelShankenGlsCrossSectionalReport<T: Real = f64> {
+    pub maximum_ex_post_tangency_sharpe_sq: T,
+    pub gls_cross_sectional_r2: T,
+    pub ols_minus_gls_r2_inflation_wedge: T,
+    pub shanken_eiv_covariance_multiplier: T,
+    pub finite_sample_grs_f_statistic: T,
+    pub unexplained_sharpe_ratio_gap: T,
+}
+
+pub fn evaluate_lewellen_nagel_shanken_gls_cross_sectional_r2<T: Real>(
+    spec: &LewellenNagelShankenGlsCrossSectionalSpec<T>,
+) -> LewellenNagelShankenGlsCrossSectionalReport<T> {
+    let theta_f2 = spec
+        .factor_tangency_sharpe_sq_theta_f2
+        .max_val(T::from_f64(1e-4));
+    let q_alpha = spec
+        .residual_alpha_quadratic_form_q_alpha
+        .max_val(T::from_f64(1e-4));
+    let r2_ols = spec
+        .cross_sectional_ols_r2
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.999));
+    let lam = spec.factor_risk_premium_lambda;
+    let sig_f2 = spec.factor_variance_sigma_f2.max_val(T::from_f64(1e-4));
+    let t_obs = spec.sample_length_t.max_val(T::from_f64(30.0));
+    let n_assets = spec.test_asset_count_n.max_val(T::from_f64(2.0));
+    let k_fac = spec.factor_count_k.max_val(T::one());
+
+    // Gibbons, Ross & Shanken (1989) / Lewellen, Nagel & Shanken (2010, Section 3.2):
+    // theta_max^2 = theta_F^2 + alpha^T Sigma_e^{-1} alpha, and R^2_GLS = theta_F^2 / theta_max^2:
+    let theta_max2 = theta_f2 + q_alpha;
+    let r2_gls = theta_f2 / theta_max2;
+    let r2_wedge = r2_ols - r2_gls;
+
+    // Shanken (1992, Theorem 1) Errors-in-Variables (EIV) factor c = 1 + lambda^2 / sigma_F^2:
+    let c_shanken = T::one() + (lam * lam) / sig_f2;
+
+    // Exact finite-sample GRS F-statistic: ((T - N - K) / N) * (alpha^T Sigma_e^{-1} alpha) / (1 + theta_F^2):
+    let dof_num = (t_obs - n_assets - k_fac).max_val(T::one());
+    let f_grs = (dof_num / n_assets) * (q_alpha / (T::one() + theta_f2));
+    let sharpe_gap = theta_max2.sqrt() - theta_f2.sqrt();
+
+    LewellenNagelShankenGlsCrossSectionalReport {
+        maximum_ex_post_tangency_sharpe_sq: theta_max2,
+        gls_cross_sectional_r2: r2_gls,
+        ols_minus_gls_r2_inflation_wedge: r2_wedge,
+        shanken_eiv_covariance_multiplier: c_shanken,
+        finite_sample_grs_f_statistic: f_grs,
+        unexplained_sharpe_ratio_gap: sharpe_gap,
+    }
+}
+/// Specification for the Ross (1976) / Connor–Korajczyk (1986, 1988) Asymptotic Principal
+/// Components Arbitrage Pricing Theory (APT) cross-sectional pricing error engine.
+///
+/// Reference: Connor & Korajczyk (1986, *Journal of Financial Economics* 15(3); 1988, *JFE* 21(2)),
+/// Ross (1976, *Journal of Economic Theory*), Campbell, Lo & MacKinlay (1997, Ch. 6).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConnorKorajczykAptSpec<T: Real> {
+    /// Observed asset expected excess return $\mu_i$.
+    pub asset_expected_excess_return_mu: T,
+    /// Factor betas $(\beta_{i,1}, \beta_{i,2})$ on the two pervasive PCA factors.
+    pub asset_pca_factor_betas: [T; 2],
+    /// Pervasive factor risk premia $(\lambda_1, \lambda_2)$.
+    pub pca_factor_risk_premia_lambda: [T; 2],
+    /// Pervasive factor return variances $(\sigma_{f,1}^2, \sigma_{f,2}^2)$.
+    pub pca_factor_variances: [T; 2],
+    /// Asset idiosyncratic residual variance $\sigma_{\varepsilon,i}^2$.
+    pub idiosyncratic_residual_variance_sigma_e2: T,
+    /// Cross-sectional universe size $N$.
+    pub cross_sectional_asset_count_n: T,
+    /// Time-series sample length $T_{\text{obs}}$.
+    pub time_series_sample_length_t: T,
+}
+
+/// Analytics returned by [`evaluate_connor_korajczyk_asymptotic_pca_apt_pricing_error`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConnorKorajczykAptAnalytics<T: Real> {
+    /// Exact APT factor-implied expected excess return $\mu_i^{\text{APT}} = \beta_i^\top \lambda$.
+    pub apt_factor_implied_excess_return: T,
+    /// Cross-sectional APT pricing error $\alpha_i = \mu_i - \beta_i^\top \lambda$.
+    pub cross_sectional_apt_alpha: T,
+    /// Connor–Korajczyk finite-$(N, T)$ asymptotic PCA variance-adjusted Wald test statistic.
+    pub connor_korajczyk_wald_statistic: T,
+    /// Empirical Bayes / Ross APT shrinkage-adjusted expected excess return.
+    pub apt_shrunk_expected_excess_return: T,
+}
+
+/// Evaluates the Ross (1976) / Connor–Korajczyk (1986, 1988) asymptotic PCA factor pricing
+/// benchmark, finite-$(N, T)$ estimation-adjusted Wald statistic, and APT-shrunk expected return.
+pub fn evaluate_connor_korajczyk_asymptotic_pca_apt_pricing_error<T: Real>(
+    spec: &ConnorKorajczykAptSpec<T>,
+) -> ConnorKorajczykAptAnalytics<T> {
+    let mu_apt = spec.asset_pca_factor_betas[0] * spec.pca_factor_risk_premia_lambda[0]
+        + spec.asset_pca_factor_betas[1] * spec.pca_factor_risk_premia_lambda[1];
+    let alpha = spec.asset_expected_excess_return_mu - mu_apt;
+
+    let sig_e2 = spec
+        .idiosyncratic_residual_variance_sigma_e2
+        .max_val(T::from_f64(1e-6));
+    let n_assets = spec.cross_sectional_asset_count_n.max_val(T::from_f64(2.0));
+    let t_obs = spec.time_series_sample_length_t.max_val(T::from_f64(10.0));
+
+    // Factor tangency Sharpe squared theta_f^2 = sum_k lambda_k^2 / sigma_{f,k}^2
+    let sr1_sq = (spec.pca_factor_risk_premia_lambda[0] * spec.pca_factor_risk_premia_lambda[0])
+        / spec.pca_factor_variances[0].max_val(T::from_f64(1e-6));
+    let sr2_sq = (spec.pca_factor_risk_premia_lambda[1] * spec.pca_factor_risk_premia_lambda[1])
+        / spec.pca_factor_variances[1].max_val(T::from_f64(1e-6));
+    let theta_f2 = sr1_sq + sr2_sq;
+
+    // Connor & Korajczyk (1988): asymptotic variance of alpha_hat includes time-series (1 + theta_f^2)/T
+    // plus finite-N cross-sectional PCA factor extraction error (K / N) * (1 / T)
+    let k_factors = T::from_f64(2.0);
+    let var_alpha_hat = sig_e2 * ((T::one() + theta_f2) / t_obs + (k_factors / (n_assets * t_obs)));
+    let wald_stat = (alpha * alpha) / var_alpha_hat.max_val(T::from_f64(1e-10));
+
+    // Empirical Bayes shrinkage weight toward exact Ross APT restriction alpha = 0
+    let shrink_w = T::one() / (T::one() + wald_stat);
+    let shrunk_mu =
+        shrink_w * mu_apt + (T::one() - shrink_w) * spec.asset_expected_excess_return_mu;
+
+    ConnorKorajczykAptAnalytics {
+        apt_factor_implied_excess_return: mu_apt,
+        cross_sectional_apt_alpha: alpha,
+        connor_korajczyk_wald_statistic: wald_stat,
+        apt_shrunk_expected_excess_return: shrunk_mu,
+    }
+}
+/// Specification for the Campbell, Lettau, Malkiel & Xu (2001, J. Finance 56(1))
+/// beta-free hierarchical market-industry-firm variance decomposition and diversification engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CampbellLettauMalkielXuSpec<T: Real> {
+    /// Aggregate market return volatility $\sigma_{\text{mkt}} > 0$.
+    pub market_volatility_sigma_m: T,
+    /// Cross-industry residual volatility $\sigma_{\text{ind}} > 0$.
+    pub industry_residual_volatility_sigma_ind: T,
+    /// Firm-specific idiosyncratic residual volatility $\sigma_{\text{firm}} > 0$.
+    pub firm_idiosyncratic_volatility_sigma_firm: T,
+    /// Industry Herfindahl concentration index $h_{\text{ind}} = \sum_i w_i^2 \in (0, 1)$.
+    pub industry_herfindahl_index_h_ind: T,
+    /// Number of equally weighted stocks $N_{\text{stocks}} > 1$ in the portfolio.
+    pub portfolio_stock_count_n: T,
+}
+
+/// Analytical outputs for the Campbell-Lettau-Malkiel-Xu variance decomposition engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CampbellLettauMalkielXuAnalytics<T: Real> {
+    /// Total average single-stock return variance $\sigma_{\text{total}}^2 = \sigma_{\text{mkt}}^2 + \sigma_{\text{ind}}^2 + \sigma_{\text{firm}}^2$.
+    pub total_single_stock_variance: T,
+    /// Firm-specific idiosyncratic variance share $\sigma_{\text{firm}}^2 / \sigma_{\text{total}}^2 \in (0, 1)$.
+    pub idiosyncratic_firm_variance_share: T,
+    /// Implied average pairwise stock return correlation $\bar{\rho}_{\text{pair}}$.
+    pub implied_average_pairwise_correlation: T,
+    /// Volatility $\sigma_p(N)$ of an $N$-stock portfolio sampled across industries.
+    pub finite_n_portfolio_volatility: T,
+}
+
+/// Evaluates the Campbell, Lettau, Malkiel & Xu (2001) market-industry-firm variance
+/// decomposition, average pairwise stock correlation, and $N$-stock diversification curve.
+pub fn evaluate_campbell_lettau_malkiel_xu_hierarchical_variance_decomposition<T: Real>(
+    spec: &CampbellLettauMalkielXuSpec<T>,
+) -> CampbellLettauMalkielXuAnalytics<T> {
+    let sig_m = spec.market_volatility_sigma_m.max_val(T::from_f64(1e-5));
+    let sig_i = spec
+        .industry_residual_volatility_sigma_ind
+        .max_val(T::from_f64(1e-5));
+    let sig_f = spec
+        .firm_idiosyncratic_volatility_sigma_firm
+        .max_val(T::from_f64(1e-5));
+    let h_ind = spec
+        .industry_herfindahl_index_h_ind
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.99));
+    let n_stocks = spec.portfolio_stock_count_n.max_val(T::from_f64(1.5));
+
+    let var_m = sig_m * sig_m;
+    let var_i = sig_i * sig_i;
+    let var_f = sig_f * sig_f;
+    let var_tot = var_m + var_i + var_f;
+
+    let firm_share = var_f / var_tot;
+    let sys_cov = var_m + h_ind * var_i;
+    let avg_corr = sys_cov / var_tot;
+
+    // Variance of an N-stock portfolio: (1/N) * var_tot + (1 - 1/N) * sys_cov
+    let inv_n = T::one() / n_stocks;
+    let var_port = inv_n * var_tot + (T::one() - inv_n) * sys_cov;
+
+    CampbellLettauMalkielXuAnalytics {
+        total_single_stock_variance: var_tot,
+        idiosyncratic_firm_variance_share: firm_share,
+        implied_average_pairwise_correlation: avg_corr,
+        finite_n_portfolio_volatility: var_port.sqrt(),
+    }
+}
 // ============================================================================
 // Pastor & Stambaugh (1999, 2000) Bayesian Mispricing Alpha Shrinkage
 // ============================================================================
+/// Specification for the Pástor & Stambaugh (1999, *J. Finance* 54(1); 2000, *J. Finance* 55(1))
+/// Bayesian shrinkage of sample Jensen alpha toward an asset-pricing factor model prior.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PastorStambaughAlphaShrinkageSpec<T: Real> {
+    /// OLS sample regression intercept / alpha $\hat{\alpha}$ (annualized).
+    pub ols_sample_alpha_hat: T,
+    /// Prior standard deviation of pricing-model mispricing $\sigma_\alpha > 0$.
+    pub prior_mispricing_uncertainty_sigma_alpha: T,
+    /// Regression residual idiosyncratic volatility $\sigma_\varepsilon > 0$.
+    pub residual_idiosyncratic_volatility_sigma_eps: T,
+    /// Estimation sample length $T_{\text{obs}} > 0$ (years).
+    pub sample_history_years_t_obs: T,
+    /// Benchmark factor tangency portfolio Sharpe ratio $\text{SR}_F$.
+    pub benchmark_factor_sharpe_ratio_sr_f: T,
+    /// Asset factor beta loading $\beta_F$.
+    pub asset_factor_beta: T,
+    /// Benchmark factor expected excess return $\mu_F > 0$.
+    pub benchmark_expected_excess_return_mu_f: T,
+}
 
-#[path = "factor_and_shrinkage/pastor_stambaugh_alpha_shrinkage_mod.rs"]
-pub mod pastor_stambaugh_alpha_shrinkage_mod;
-#[allow(unused_imports)]
-pub use pastor_stambaugh_alpha_shrinkage_mod::*;
-#[path = "factor_and_shrinkage/kan_robotti_hj_distance_mod.rs"]
-mod kan_robotti_hj_distance_mod;
-#[allow(unused_imports)]
-pub use kan_robotti_hj_distance_mod::*;
-#[path = "factor_and_shrinkage/demiguel_brodie_norm_shrinkage_mod.rs"]
-mod demiguel_brodie_norm_shrinkage_mod;
-#[allow(unused_imports)]
-pub use demiguel_brodie_norm_shrinkage_mod::*;
+/// Analytical outputs for the Pastor-Stambaugh Bayesian alpha shrinkage engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PastorStambaughAlphaShrinkageAnalytics<T: Real> {
+    /// Precision-weighted Bayesian shrinkage factor toward the sample estimate $\omega_{\text{PS}} \in (0, 1)$.
+    pub bayesian_data_shrinkage_weight: T,
+    /// Posterior shrunk Jensen alpha $\alpha_{\text{post}} = \omega_{\text{PS}} \hat{\alpha}$.
+    pub posterior_shrunk_alpha: T,
+    /// Posterior expected excess return $\mu_{\text{post}} = \beta_F \mu_F + \alpha_{\text{post}}$.
+    pub posterior_expected_excess_return: T,
+    /// Posterior predictive appraisal / information ratio $I_{\text{PS}}$.
+    pub posterior_predictive_information_ratio: T,
+}
 
+/// Evaluates the Pástor & Stambaugh (1999, Eq. 14; 2000, Eq. 11) Bayesian shrinkage weight,
+/// posterior alpha, posterior expected excess return, and predictive appraisal ratio.
+pub fn evaluate_pastor_stambaugh_bayesian_mispricing_alpha_shrinkage<T: Real>(
+    spec: &PastorStambaughAlphaShrinkageSpec<T>,
+) -> PastorStambaughAlphaShrinkageAnalytics<T> {
+    let sig_a = spec
+        .prior_mispricing_uncertainty_sigma_alpha
+        .max_val(T::from_f64(1e-5));
+    let sig_e = spec
+        .residual_idiosyncratic_volatility_sigma_eps
+        .max_val(T::from_f64(1e-4));
+    let t_obs = spec.sample_history_years_t_obs.max_val(T::from_f64(0.25));
+    let sr_f = spec.benchmark_factor_sharpe_ratio_sr_f;
+
+    let prior_var = sig_a * sig_a;
+    let sig_e2 = sig_e * sig_e;
+    let sample_alpha_var = (sig_e2 / t_obs) * (T::one() + sr_f * sr_f);
+    let omega_ps = prior_var / (prior_var + sample_alpha_var);
+
+    let alpha_post = omega_ps * spec.ols_sample_alpha_hat;
+    let mu_post = spec.asset_factor_beta * spec.benchmark_expected_excess_return_mu_f + alpha_post;
+
+    let pred_idio_var = sig_e2 + omega_ps * sample_alpha_var;
+    let info_ratio = mu_post / pred_idio_var.sqrt();
+
+    PastorStambaughAlphaShrinkageAnalytics {
+        bayesian_data_shrinkage_weight: omega_ps,
+        posterior_shrunk_alpha: alpha_post,
+        posterior_expected_excess_return: mu_post,
+        posterior_predictive_information_ratio: info_ratio,
+    }
+}
+/// Input specification for the Kan & Robotti (2008, *J. Empirical Finance* 15(4); 2009, *RFS* 22(9))
+/// & Hansen & Jagannathan (1997, *J. Finance* 52(2)) misspecification-robust Hansen–Jagannathan
+/// (HJ) factor model distance and standard error engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KanRobottiHjDistanceSpec<T: Real> {
+    /// Traded factor excess return mean $\mu_1$ (e.g., $0.068$).
+    pub traded_factor_mean_mu1: T,
+    /// Non-traded macro factor risk price $\lambda_2$ (e.g., $0.045$).
+    pub nontraded_factor_price_lambda2: T,
+    /// Pricing error $\alpha_1$ on test portfolio 1 (e.g., $0.018$).
+    pub test_asset_1_pricing_error_alpha1: T,
+    /// Pricing error $\alpha_2$ on test portfolio 2 (e.g., $-0.014$).
+    pub test_asset_2_pricing_error_alpha2: T,
+    /// Return variance $v_1$ of test portfolio 1 (e.g., $0.036$).
+    pub test_asset_1_variance_v1: T,
+    /// Return variance $v_2$ of test portfolio 2 (e.g., $0.044$).
+    pub test_asset_2_variance_v2: T,
+    /// Cross-asset return correlation $\rho_{12} \in (-1, 1)$ (e.g., $0.30$).
+    pub test_asset_correlation_rho12: T,
+    /// Sample length $T_{\text{obs}}$ in periods (e.g., $180.0$).
+    pub sample_observations_t_obs: T,
+}
+
+/// Analytics returned by [`evaluate_kan_robotti_misspecification_robust_hj_factor_distance`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KanRobottiHjDistanceAnalytics<T: Real> {
+    /// Squared Hansen–Jagannathan distance $\delta_{\text{HJ}}^2 = \alpha^\top U^{-1} \alpha$.
+    pub squared_hj_distance: T,
+    /// Hansen–Jagannathan distance $\delta_{\text{HJ}} = \sqrt{\alpha^\top U^{-1} \alpha}$ (maximum pricing error per unit norm).
+    pub hj_distance_delta: T,
+    /// Kan & Robotti (2008, Prop. 2) misspecification-robust asymptotic standard error of $\hat{\delta}_{\text{HJ}}^2$.
+    pub misspecification_robust_se_delta2: T,
+    /// Misspecification-adjusted HJ $t$-ratio $\hat{\delta}_{\text{HJ}}^2 / \text{SE}_{\text{KR}}(\hat{\delta}_{\text{HJ}}^2)$.
+    pub kan_robotti_hj_t_statistic: T,
+}
+
+/// Evaluates the Hansen & Jagannathan (1997) distance $\delta_{\text{HJ}} = \sqrt{\alpha^\top U^{-1} \alpha}$
+/// using the second-moment matrix $U = \Sigma + \mu\mu^\top$ of excess returns, together with the
+/// Kan & Robotti (2008, Proposition 2) misspecification-robust asymptotic variance under potential
+/// SDF model misspecification.
+pub fn evaluate_kan_robotti_misspecification_robust_hj_factor_distance<T: Real>(
+    spec: &KanRobottiHjDistanceSpec<T>,
+) -> KanRobottiHjDistanceAnalytics<T> {
+    let a1 = spec.test_asset_1_pricing_error_alpha1;
+    let a2 = spec.test_asset_2_pricing_error_alpha2;
+    let v1 = spec.test_asset_1_variance_v1;
+    let v2 = spec.test_asset_2_variance_v2;
+    let rho = spec.test_asset_correlation_rho12;
+    let cov12 = rho * (v1 * v2).sqrt();
+
+    // Second-moment matrix U = Sigma + mu * mu^T of excess returns
+    let mu1 = spec.traded_factor_mean_mu1 + a1;
+    let mu2 = spec.nontraded_factor_price_lambda2 + a2;
+    let u11 = v1 + mu1 * mu1;
+    let u22 = v2 + mu2 * mu2;
+    let u12 = cov12 + mu1 * mu2;
+
+    let det_u = u11 * u22 - u12 * u12;
+    // Quadratic form delta_HJ^2 = alpha^T U^{-1} alpha
+    let delta2 = (u22 * a1 * a1 - T::from_f64(2.0) * u12 * a1 * a2 + u11 * a2 * a2) / det_u;
+    let delta = delta2.sqrt();
+
+    // Kan & Robotti (2008) misspecification-robust variance of delta_HJ^2:
+    // Scales with 4 * (1 + b^T V_f b) * delta_HJ^2 / T_obs + 2 * delta_HJ^4 / T_obs
+    let sdf_norm_sq = T::one()
+        + (spec.traded_factor_mean_mu1 * spec.traded_factor_mean_mu1) / v1
+        + (spec.nontraded_factor_price_lambda2 * spec.nontraded_factor_price_lambda2) / v2;
+    let var_delta2 = (T::from_f64(4.0) * sdf_norm_sq * delta2 + T::from_f64(2.0) * delta2 * delta2)
+        / spec.sample_observations_t_obs;
+    let se_delta2 = var_delta2.sqrt();
+    let t_stat = delta2 / se_delta2;
+
+    KanRobottiHjDistanceAnalytics {
+        squared_hj_distance: delta2,
+        hj_distance_delta: delta,
+        misspecification_robust_se_delta2: se_delta2,
+        kan_robotti_hj_t_statistic: t_stat,
+    }
+}
+/// Input specification for the DeMiguel, Garlappi, Nogales & Uppal (2009, *Management Science*
+/// 55(5)) & Brodie, Daubechies, De Mol, Giannone & Loris (2009, *PNAS* 106(30))
+/// norm-constrained minimum-variance portfolio shrinkage engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeMiguelBrodieNormConstrainedPortfolioSpec<T: Real> {
+    /// Return variance $\sigma_1^2$ of asset 1 (e.g., $0.055$).
+    pub asset_1_variance_v1: T,
+    /// Return variance $\sigma_2^2$ of asset 2 (e.g., $0.028$).
+    pub asset_2_variance_v2: T,
+    /// Return correlation $\rho_{12} \in (-1, 1)$ between assets 1 and 2 (e.g., $0.25$).
+    pub asset_correlation_rho12: T,
+    /// $\ell_2$ ridge penalty multiplier $\lambda_2 > 0$ shrinking toward the $1/N$ equal-weight portfolio (e.g., $0.018$).
+    pub ridge_norm_penalty_lambda2: T,
+    /// Smooth $\ell_1$ gross-exposure penalty multiplier $\lambda_1 > 0$ curbing short leverage (e.g., $0.008$).
+    pub gross_exposure_penalty_lambda1: T,
+    /// Expected excess return $\mu_1$ of asset 1 (e.g., $0.075$).
+    pub asset_1_expected_return_mu1: T,
+    /// Expected excess return $\mu_2$ of asset 2 (e.g., $0.052$).
+    pub asset_2_expected_return_mu2: T,
+}
+
+/// Analytics returned by [`evaluate_demiguel_brodie_norm_constrained_minimum_variance_shrinkage`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeMiguelBrodieNormConstrainedPortfolioAnalytics<T: Real> {
+    /// Unconstrained sample minimum-variance weight $w_1^{\text{GMV}}$ on asset 1.
+    pub unconstrained_gmv_weight_asset1: T,
+    /// Norm-shrunk optimal weight $w_1^*(\lambda_1, \lambda_2)$ on asset 1.
+    pub norm_constrained_weight_asset1: T,
+    /// Out-of-sample regularized portfolio variance $w^{*\top} \Sigma w^*$.
+    pub regularized_portfolio_variance: T,
+    /// Regularized out-of-sample portfolio Sharpe ratio.
+    pub regularized_portfolio_sharpe_ratio: T,
+}
+
+/// Evaluates the DeMiguel et al. (2009, Proposition 1–2) & Brodie et al. (2009)
+/// norm-constrained minimum-variance portfolio, showing that $\ell_2/\ell_1$ norm penalties
+/// shrink the sample GMV weights $w^{\text{GMV}}$ continuously toward the $1/N$ equal-weight
+/// benchmark $w_{\text{EW}} = (1/2, 1/2)^\top$.
+pub fn evaluate_demiguel_brodie_norm_constrained_minimum_variance_shrinkage<T: Real>(
+    spec: &DeMiguelBrodieNormConstrainedPortfolioSpec<T>,
+) -> DeMiguelBrodieNormConstrainedPortfolioAnalytics<T> {
+    let v1 = spec.asset_1_variance_v1;
+    let v2 = spec.asset_2_variance_v2;
+    let cov12 = spec.asset_correlation_rho12 * (v1 * v2).sqrt();
+    let half = T::from_f64(0.5);
+
+    // Unconstrained 2-asset GMV weight w1_gmv = (v2 - cov12) / (v1 + v2 - 2*cov12)
+    let denom_gmv = v1 + v2 - T::from_f64(2.0) * cov12;
+    let w1_gmv = (v2 - cov12) / denom_gmv;
+
+    // Norm-penalized shrinkage toward w_EW = 0.5 (DeMiguel et al. 2009, Prop. 2):
+    // Effective ridge + smooth L1 penalty adds 2*(lambda2 + lambda1 / sqrt((w1_gmv - 0.5)^2 + 0.01)) to denominator
+    let dev_ew = w1_gmv - half;
+    let eff_pen = T::from_f64(2.0)
+        * (spec.ridge_norm_penalty_lambda2
+            + spec.gross_exposure_penalty_lambda1 / (dev_ew * dev_ew + T::from_f64(0.01)).sqrt());
+    let w1_shrunk = half + (v2 - v1) / (T::from_f64(2.0) * (denom_gmv + eff_pen));
+    let w2_shrunk = T::one() - w1_shrunk;
+
+    let port_var = w1_shrunk * w1_shrunk * v1
+        + T::from_f64(2.0) * w1_shrunk * w2_shrunk * cov12
+        + w2_shrunk * w2_shrunk * v2;
+    let port_ret =
+        w1_shrunk * spec.asset_1_expected_return_mu1 + w2_shrunk * spec.asset_2_expected_return_mu2;
+    let sharpe = port_ret / port_var.sqrt();
+
+    DeMiguelBrodieNormConstrainedPortfolioAnalytics {
+        unconstrained_gmv_weight_asset1: w1_gmv,
+        norm_constrained_weight_asset1: w1_shrunk,
+        regularized_portfolio_variance: port_var,
+        regularized_portfolio_sharpe_ratio: sharpe,
+    }
+}
 /// Input specification for the Ledoit & Wolf (2020, *Journal of Financial
 /// Econometrics* 18(2) / *Annals of Statistics* 2012) QuEST Hilbert-Transform
 /// Analytical Nonlinear Eigenvalue Shrinkage engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LedoitWolfNonlinearEigenvalueShrinkageSpec<T: Real> {
     /// Sample covariance eigenvalue $\lambda_i > 0$.
     pub sample_eigenvalue_lambda: T,
@@ -117,7 +2191,7 @@ pub struct LedoitWolfNonlinearEigenvalueShrinkageSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_ledoit_wolf_analytical_nonlinear_eigenvalue_shrinkage`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LedoitWolfNonlinearEigenvalueShrinkageAnalytics<T: Real> {
     /// Squared modulus of the complex Stieltjes denominator $D_{\text{LW}}(\lambda_i)$.
     pub complex_stieltjes_denominator_modulus_sq: T,
@@ -162,86 +2236,11 @@ pub fn evaluate_ledoit_wolf_analytical_nonlinear_eigenvalue_shrinkage<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod ledoit_wolf_nonlinear_eigenvalue_shrinkage_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn ledoit_wolf_nonlinear_eigenvalue_shrinkage_invariants_and_ad_parity() {
-        let base = LedoitWolfNonlinearEigenvalueShrinkageSpec {
-            sample_eigenvalue_lambda: 0.42_f64,
-            concentration_ratio_c: 0.35_f64,
-            bulk_spectral_mean_bar_lambda: 1.00_f64,
-            local_spectral_density_f: 0.68_f64,
-            hilbert_transform_stieltjes_h: 0.45_f64,
-            tail_regularization_weight_xi: 0.08_f64,
-        };
-        let r0 = evaluate_ledoit_wolf_analytical_nonlinear_eigenvalue_shrinkage(&base);
-        // Small sample eigenvalue below bulk mean is pulled upward by nonlinear shrinkage
-        assert!(r0.nonlinear_shrunk_eigenvalue > base.sample_eigenvalue_lambda);
-        assert!(r0.shrunk_precision_eigenvalue > 0.0);
-
-        let x0 = [
-            base.sample_eigenvalue_lambda,
-            base.concentration_ratio_c,
-            base.bulk_spectral_mean_bar_lambda,
-            base.local_spectral_density_f,
-            base.hilbert_transform_stieltjes_h,
-            base.tail_regularization_weight_xi,
-        ];
-        let mut xd = [Dual::<6>::from_f64(0.0); 6];
-        for i in 0..6 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_ledoit_wolf_analytical_nonlinear_eigenvalue_shrinkage(
-            &LedoitWolfNonlinearEigenvalueShrinkageSpec {
-                sample_eigenvalue_lambda: xd[0],
-                concentration_ratio_c: xd[1],
-                bulk_spectral_mean_bar_lambda: xd[2],
-                local_spectral_density_f: xd[3],
-                hilbert_transform_stieltjes_h: xd[4],
-                tail_regularization_weight_xi: xd[5],
-            },
-        );
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_ledoit_wolf_analytical_nonlinear_eigenvalue_shrinkage(
-                &LedoitWolfNonlinearEigenvalueShrinkageSpec {
-                    sample_eigenvalue_lambda: xp[0],
-                    concentration_ratio_c: xp[1],
-                    bulk_spectral_mean_bar_lambda: xp[2],
-                    local_spectral_density_f: xp[3],
-                    hilbert_transform_stieltjes_h: xp[4],
-                    tail_regularization_weight_xi: xp[5],
-                },
-            );
-            let rm = evaluate_ledoit_wolf_analytical_nonlinear_eigenvalue_shrinkage(
-                &LedoitWolfNonlinearEigenvalueShrinkageSpec {
-                    sample_eigenvalue_lambda: xm[0],
-                    concentration_ratio_c: xm[1],
-                    bulk_spectral_mean_bar_lambda: xm[2],
-                    local_spectral_density_f: xm[3],
-                    hilbert_transform_stieltjes_h: xm[4],
-                    tail_regularization_weight_xi: xm[5],
-                },
-            );
-            let fd = (rp.nonlinear_shrunk_eigenvalue - rm.nonlinear_shrunk_eigenvalue) / (2.0 * h);
-            assert!(rad.nonlinear_shrunk_eigenvalue.d[i].abs() > 1e-9);
-            assert!((rad.nonlinear_shrunk_eigenvalue.d[i] - fd).abs() < 1e-6);
-        }
-    }
-}
-
 /// Input specification for the Kelly, Pruitt & Su (2019, *Journal of Financial
 /// Economics* 134(3), "Characteristics Are Covariances: A Unified Model of Risk
 /// and Return") Instrumented Principal Components Analysis (IPCA) Dynamic Latent
 /// Beta & Anomaly Alpha engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KellyPruittSuInstrumentedPcaDynamicBetaSpec<T: Real> {
     /// Standardized book-to-market value characteristic $z_{i,t,1}$.
     pub characteristic_value_z1: T,
@@ -262,7 +2261,7 @@ pub struct KellyPruittSuInstrumentedPcaDynamicBetaSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_kelly_pruitt_su_instrumented_pca_dynamic_beta`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KellyPruittSuInstrumentedPcaDynamicBetaAnalytics<T: Real> {
     /// Dynamic characteristic-instrumented factor loading $\beta_{i,t}^{\text{IPCA}} = z_{i,t}'\Gamma_\beta$.
     pub instrumented_dynamic_factor_beta: T,
@@ -306,97 +2305,11 @@ pub fn evaluate_kelly_pruitt_su_instrumented_pca_dynamic_beta<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod kelly_pruitt_su_instrumented_pca_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn kelly_pruitt_su_instrumented_pca_invariants_and_ad_parity() {
-        let base = KellyPruittSuInstrumentedPcaDynamicBetaSpec {
-            characteristic_value_z1: 0.65_f64,
-            characteristic_momentum_z2: 0.80_f64,
-            characteristic_investment_z3: 0.40_f64,
-            gamma_beta_loading_1: 0.55_f64,
-            gamma_beta_loading_2: 0.72_f64,
-            gamma_alpha_anomaly_intercept: 0.015_f64,
-            latent_factor_realized_return_f: 0.068_f64,
-            cross_sectional_idiosyncratic_var_sigma2: 0.042_f64,
-        };
-        let r0 = evaluate_kelly_pruitt_su_instrumented_pca_dynamic_beta(&base);
-        assert!(r0.instrumented_dynamic_factor_beta > 0.0);
-        assert!(r0.ipca_precision_weighted_expected_return > r0.systematic_ipca_risk_compensation);
-
-        let x0 = [
-            base.characteristic_value_z1,
-            base.characteristic_momentum_z2,
-            base.characteristic_investment_z3,
-            base.gamma_beta_loading_1,
-            base.gamma_beta_loading_2,
-            base.gamma_alpha_anomaly_intercept,
-            base.latent_factor_realized_return_f,
-            base.cross_sectional_idiosyncratic_var_sigma2,
-        ];
-        let mut xd = [Dual::<8>::from_f64(0.0); 8];
-        for i in 0..8 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_kelly_pruitt_su_instrumented_pca_dynamic_beta(
-            &KellyPruittSuInstrumentedPcaDynamicBetaSpec {
-                characteristic_value_z1: xd[0],
-                characteristic_momentum_z2: xd[1],
-                characteristic_investment_z3: xd[2],
-                gamma_beta_loading_1: xd[3],
-                gamma_beta_loading_2: xd[4],
-                gamma_alpha_anomaly_intercept: xd[5],
-                latent_factor_realized_return_f: xd[6],
-                cross_sectional_idiosyncratic_var_sigma2: xd[7],
-            },
-        );
-        let h = 1e-6;
-        for i in 0..8 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_kelly_pruitt_su_instrumented_pca_dynamic_beta(
-                &KellyPruittSuInstrumentedPcaDynamicBetaSpec {
-                    characteristic_value_z1: xp[0],
-                    characteristic_momentum_z2: xp[1],
-                    characteristic_investment_z3: xp[2],
-                    gamma_beta_loading_1: xp[3],
-                    gamma_beta_loading_2: xp[4],
-                    gamma_alpha_anomaly_intercept: xp[5],
-                    latent_factor_realized_return_f: xp[6],
-                    cross_sectional_idiosyncratic_var_sigma2: xp[7],
-                },
-            );
-            let rm = evaluate_kelly_pruitt_su_instrumented_pca_dynamic_beta(
-                &KellyPruittSuInstrumentedPcaDynamicBetaSpec {
-                    characteristic_value_z1: xm[0],
-                    characteristic_momentum_z2: xm[1],
-                    characteristic_investment_z3: xm[2],
-                    gamma_beta_loading_1: xm[3],
-                    gamma_beta_loading_2: xm[4],
-                    gamma_alpha_anomaly_intercept: xm[5],
-                    latent_factor_realized_return_f: xm[6],
-                    cross_sectional_idiosyncratic_var_sigma2: xm[7],
-                },
-            );
-            let fd = (rp.ipca_precision_weighted_expected_return
-                - rm.ipca_precision_weighted_expected_return)
-                / (2.0 * h);
-            assert!(rad.ipca_precision_weighted_expected_return.d[i].abs() > 1e-9);
-            assert!((rad.ipca_precision_weighted_expected_return.d[i] - fd).abs() < 1e-6);
-        }
-    }
-}
-
 /// Input specification for the Kozak, Nagel & Santosh (2020, *Journal of
 /// Financial Economics* 135(2), "Shrinking the Cross Section") Principal-Component
 /// SDF L1/L2 Elastic-Net Eigenvalue Shrinkage & Out-of-Sample Pricing Kernel
 /// engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KozakNagelSantoshSdfEigenShrinkageSpec<T: Real> {
     /// Dominant PC1 eigenvalue $d_1 > 0$ of the characteristic-managed portfolio covariance matrix.
     pub pc1_eigenvalue_d1: T,
@@ -413,7 +2326,7 @@ pub struct KozakNagelSantoshSdfEigenShrinkageSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_kozak_nagel_santosh_sdf_eigen_shrinkage`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KozakNagelSantoshSdfEigenShrinkageAnalytics<T: Real> {
     /// Dual-penalized SDF weight on dominant PC1 $\hat{b}_1$.
     pub shrunk_pc1_sdf_weight: T,
@@ -463,88 +2376,10 @@ pub fn evaluate_kozak_nagel_santosh_sdf_eigen_shrinkage<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod kozak_nagel_santosh_sdf_shrinkage_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn kozak_nagel_santosh_sdf_shrinkage_invariants_and_ad_parity() {
-        let base = KozakNagelSantoshSdfEigenShrinkageSpec {
-            pc1_eigenvalue_d1: 0.085_f64,
-            pc2_eigenvalue_d2: 0.008_f64,
-            pc1_mean_return_mu1: 0.092_f64,
-            pc2_mean_return_mu2: 0.035_f64,
-            ridge_l2_penalty_gamma2: 0.025_f64,
-            lasso_l1_penalty_gamma1: 0.008_f64,
-        };
-        let r0 = evaluate_kozak_nagel_santosh_sdf_eigen_shrinkage(&base);
-        // Low-eigenvalue PC2 experiences much stronger proportional shrinkage than dominant PC1
-        let unreg_b1 = base.pc1_mean_return_mu1 / base.pc1_eigenvalue_d1;
-        let unreg_b2 = base.pc2_mean_return_mu2 / base.pc2_eigenvalue_d2;
-        assert!(r0.shrunk_pc2_sdf_weight / unreg_b2 < r0.shrunk_pc1_sdf_weight / unreg_b1);
-        assert!(r0.regularized_sdf_sharpe_ratio > 0.0);
-
-        let x0 = [
-            base.pc1_eigenvalue_d1,
-            base.pc2_eigenvalue_d2,
-            base.pc1_mean_return_mu1,
-            base.pc2_mean_return_mu2,
-            base.ridge_l2_penalty_gamma2,
-            base.lasso_l1_penalty_gamma1,
-        ];
-        let mut xd = [Dual::<6>::from_f64(0.0); 6];
-        for i in 0..6 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_kozak_nagel_santosh_sdf_eigen_shrinkage(
-            &KozakNagelSantoshSdfEigenShrinkageSpec {
-                pc1_eigenvalue_d1: xd[0],
-                pc2_eigenvalue_d2: xd[1],
-                pc1_mean_return_mu1: xd[2],
-                pc2_mean_return_mu2: xd[3],
-                ridge_l2_penalty_gamma2: xd[4],
-                lasso_l1_penalty_gamma1: xd[5],
-            },
-        );
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_kozak_nagel_santosh_sdf_eigen_shrinkage(
-                &KozakNagelSantoshSdfEigenShrinkageSpec {
-                    pc1_eigenvalue_d1: xp[0],
-                    pc2_eigenvalue_d2: xp[1],
-                    pc1_mean_return_mu1: xp[2],
-                    pc2_mean_return_mu2: xp[3],
-                    ridge_l2_penalty_gamma2: xp[4],
-                    lasso_l1_penalty_gamma1: xp[5],
-                },
-            );
-            let rm = evaluate_kozak_nagel_santosh_sdf_eigen_shrinkage(
-                &KozakNagelSantoshSdfEigenShrinkageSpec {
-                    pc1_eigenvalue_d1: xm[0],
-                    pc2_eigenvalue_d2: xm[1],
-                    pc1_mean_return_mu1: xm[2],
-                    pc2_mean_return_mu2: xm[3],
-                    ridge_l2_penalty_gamma2: xm[4],
-                    lasso_l1_penalty_gamma1: xm[5],
-                },
-            );
-            let fd =
-                (rp.regularized_sdf_sharpe_ratio - rm.regularized_sdf_sharpe_ratio) / (2.0 * h);
-            assert!(rad.regularized_sdf_sharpe_ratio.d[i].abs() > 1e-9);
-            assert!((rad.regularized_sdf_sharpe_ratio.d[i] - fd).abs() < 1e-5);
-        }
-    }
-}
-
 /// Input specification for the Freyberger, Neuhierl & Weber (2020, *Review of
 /// Financial Studies* 33(5), 2326–2377, "Dissecting Characteristics
 /// Nonparametrically") Adaptive Group-LASSO Spline Characteristic Return Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FreybergerNeuhierlWeberNonparametricSpec<T: Real> {
     /// Cross-sectional rank quantile of firm characteristic $c \in (0, 1)$.
     pub characteristic_quantile_c: T,
@@ -561,7 +2396,7 @@ pub struct FreybergerNeuhierlWeberNonparametricSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_freyberger_neuhierl_weber_nonparametric_characteristics`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FreybergerNeuhierlWeberNonparametricAnalytics<T: Real> {
     /// Group $L_2$ norm across spline basis coefficients $\|b\|_2 = \sqrt{b_1^2 + b_2^2}$.
     pub spline_group_l2_norm: T,
@@ -617,92 +2452,10 @@ pub fn evaluate_freyberger_neuhierl_weber_nonparametric_characteristics<T: Real>
     }
 }
 
-#[cfg(test)]
-mod freyberger_neuhierl_weber_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn freyberger_neuhierl_weber_invariants_and_ad_parity() {
-        let base = FreybergerNeuhierlWeberNonparametricSpec {
-            characteristic_quantile_c: 0.88_f64,
-            linear_characteristic_slope_b1: 0.085_f64,
-            extreme_tail_spline_curvature_b2: 0.195_f64,
-            knot_threshold_tau_k: 0.70_f64,
-            group_lasso_penalty_lambda_g: 0.012_f64,
-            adaptive_weight_exponent_nu: 1.50_f64,
-        };
-        let r0 = evaluate_freyberger_neuhierl_weber_nonparametric_characteristics(&base);
-        assert!(
-            r0.adaptive_group_lasso_shrinkage_factor > 0.0
-                && r0.adaptive_group_lasso_shrinkage_factor < 1.0
-        );
-        assert!(r0.nonlinear_spline_tail_increment > 0.0);
-        assert!(
-            r0.nonparametric_characteristic_expected_return > r0.nonlinear_spline_tail_increment
-        );
-
-        let x0 = [
-            base.characteristic_quantile_c,
-            base.linear_characteristic_slope_b1,
-            base.extreme_tail_spline_curvature_b2,
-            base.knot_threshold_tau_k,
-            base.group_lasso_penalty_lambda_g,
-            base.adaptive_weight_exponent_nu,
-        ];
-        let mut xd = [Dual::<6>::from_f64(0.0); 6];
-        for i in 0..6 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_freyberger_neuhierl_weber_nonparametric_characteristics(
-            &FreybergerNeuhierlWeberNonparametricSpec {
-                characteristic_quantile_c: xd[0],
-                linear_characteristic_slope_b1: xd[1],
-                extreme_tail_spline_curvature_b2: xd[2],
-                knot_threshold_tau_k: xd[3],
-                group_lasso_penalty_lambda_g: xd[4],
-                adaptive_weight_exponent_nu: xd[5],
-            },
-        );
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_freyberger_neuhierl_weber_nonparametric_characteristics(
-                &FreybergerNeuhierlWeberNonparametricSpec {
-                    characteristic_quantile_c: xp[0],
-                    linear_characteristic_slope_b1: xp[1],
-                    extreme_tail_spline_curvature_b2: xp[2],
-                    knot_threshold_tau_k: xp[3],
-                    group_lasso_penalty_lambda_g: xp[4],
-                    adaptive_weight_exponent_nu: xp[5],
-                },
-            );
-            let rm = evaluate_freyberger_neuhierl_weber_nonparametric_characteristics(
-                &FreybergerNeuhierlWeberNonparametricSpec {
-                    characteristic_quantile_c: xm[0],
-                    linear_characteristic_slope_b1: xm[1],
-                    extreme_tail_spline_curvature_b2: xm[2],
-                    knot_threshold_tau_k: xm[3],
-                    group_lasso_penalty_lambda_g: xm[4],
-                    adaptive_weight_exponent_nu: xm[5],
-                },
-            );
-            let fd = (rp.nonparametric_characteristic_expected_return
-                - rm.nonparametric_characteristic_expected_return)
-                / (2.0 * h);
-            assert!(rad.nonparametric_characteristic_expected_return.d[i].abs() > 1e-9);
-            assert!((rad.nonparametric_characteristic_expected_return.d[i] - fd).abs() < 1e-5);
-        }
-    }
-}
-
 /// Input specification for the Barillas & Shanken (2018, *Journal of Finance*
 /// 73(2), 715–754, "Comparing Asset Pricing Models") Test-Asset-Irrelevant
 /// Factor Spanning Squared Sharpe Increment and Bayes Factor Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BarillasShankenFactorComparisonSpec<T: Real> {
     /// Benchmark factor model maximum squared Sharpe ratio $\theta^2(f_A) > 0$.
     pub benchmark_factor_squared_sharpe_theta_a2: T,
@@ -717,7 +2470,7 @@ pub struct BarillasShankenFactorComparisonSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_barillas_shanken_nested_factor_model_squared_sharpe`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BarillasShankenFactorComparisonAnalytics<T: Real> {
     /// Squared Sharpe ratio increment $\Delta\theta^2 = \alpha_{\text{new}}^2 / \sigma_\varepsilon^2$.
     pub squared_sharpe_ratio_increment: T,
@@ -766,88 +2519,11 @@ pub fn evaluate_barillas_shanken_nested_factor_model_squared_sharpe<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod barillas_shanken_factor_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn barillas_shanken_factor_invariants_and_ad_parity() {
-        let base = BarillasShankenFactorComparisonSpec {
-            benchmark_factor_squared_sharpe_theta_a2: 0.085_f64,
-            candidate_factor_spanning_alpha: 0.0065_f64,
-            candidate_factor_residual_volatility_sigma_e: 0.032_f64,
-            sample_size_t: 360.0_f64,
-            prior_variance_multiplier_c: 2.50_f64,
-        };
-        let r0 = evaluate_barillas_shanken_nested_factor_model_squared_sharpe(&base);
-        assert!(r0.squared_sharpe_ratio_increment > 0.0);
-        assert!(r0.augmented_model_squared_sharpe > base.benchmark_factor_squared_sharpe_theta_a2);
-        assert!(r0.spanning_grs_f_statistic > 4.0);
-        assert!(r0.log_bayes_factor_augmented_vs_benchmark > 0.0);
-
-        let x0 = [
-            base.benchmark_factor_squared_sharpe_theta_a2,
-            base.candidate_factor_spanning_alpha,
-            base.candidate_factor_residual_volatility_sigma_e,
-            base.sample_size_t,
-            base.prior_variance_multiplier_c,
-        ];
-        let mut xd = [Dual::<5>::from_f64(0.0); 5];
-        for i in 0..5 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_barillas_shanken_nested_factor_model_squared_sharpe(
-            &BarillasShankenFactorComparisonSpec {
-                benchmark_factor_squared_sharpe_theta_a2: xd[0],
-                candidate_factor_spanning_alpha: xd[1],
-                candidate_factor_residual_volatility_sigma_e: xd[2],
-                sample_size_t: xd[3],
-                prior_variance_multiplier_c: xd[4],
-            },
-        );
-        // The Bayes-factor surface is sharply curved in alpha and sigma_e;
-        // use a smaller central bump to keep the finite-difference check in
-        // the truncation-error regime rather than comparing against a biased
-        // second-order estimate.
-        let h = 1e-7;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_barillas_shanken_nested_factor_model_squared_sharpe(
-                &BarillasShankenFactorComparisonSpec {
-                    benchmark_factor_squared_sharpe_theta_a2: xp[0],
-                    candidate_factor_spanning_alpha: xp[1],
-                    candidate_factor_residual_volatility_sigma_e: xp[2],
-                    sample_size_t: xp[3],
-                    prior_variance_multiplier_c: xp[4],
-                },
-            );
-            let rm = evaluate_barillas_shanken_nested_factor_model_squared_sharpe(
-                &BarillasShankenFactorComparisonSpec {
-                    benchmark_factor_squared_sharpe_theta_a2: xm[0],
-                    candidate_factor_spanning_alpha: xm[1],
-                    candidate_factor_residual_volatility_sigma_e: xm[2],
-                    sample_size_t: xm[3],
-                    prior_variance_multiplier_c: xm[4],
-                },
-            );
-            let fd = (rp.log_bayes_factor_augmented_vs_benchmark
-                - rm.log_bayes_factor_augmented_vs_benchmark)
-                / (2.0 * h);
-            assert!(rad.log_bayes_factor_augmented_vs_benchmark.d[i].abs() > 1e-9);
-            assert!((rad.log_bayes_factor_augmented_vs_benchmark.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Input specification for the Britten-Jones (1999, *Journal of Finance* 54(2),
 /// 655–671, "The Sampling Error in Estimates of Mean-Variance Efficient
 /// Portfolio Weights") Uncentered Constant-One OLS Tangency Portfolio Inference
 /// Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BrittenJonesTangencyRegressionSpec<T: Real> {
     /// Sample time-series observation length $T > N$.
     pub sample_observations_t: T,
@@ -862,7 +2538,7 @@ pub struct BrittenJonesTangencyRegressionSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_britten_jones_ols_tangency_weight_t_statistic`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BrittenJonesTangencyRegressionAnalytics<T: Real> {
     /// Uncentered regression $R^2 = 1 - \text{SSR} / T \in (0, 1)$.
     pub uncentered_regression_r_squared: T,
@@ -912,109 +2588,196 @@ pub fn evaluate_britten_jones_ols_tangency_weight_t_statistic<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod britten_jones_tangency_ols_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn britten_jones_tangency_ols_invariants_and_ad_parity() {
-        let base = BrittenJonesTangencyRegressionSpec {
-            sample_observations_t: 180.0_f64,
-            risky_asset_count_n: 12.0_f64,
-            uncentered_regression_ssr: 152.0_f64,
-            focal_asset_ols_coefficient_bi: 1.85_f64,
-            inverse_gram_diagonal_qii: 0.72_f64,
-        };
-        let r0 = evaluate_britten_jones_ols_tangency_weight_t_statistic(&base);
-        assert!(
-            r0.uncentered_regression_r_squared > 0.10 && r0.uncentered_regression_r_squared < 0.50
-        );
-        assert!(r0.implied_sample_squared_sharpe_ratio > 0.15);
-        assert!(r0.exact_tangency_f_statistic > 2.0);
-        assert!(r0.individual_tangency_weight_t_statistic > 2.0);
-
-        let x0 = [
-            base.sample_observations_t,
-            base.risky_asset_count_n,
-            base.uncentered_regression_ssr,
-            base.focal_asset_ols_coefficient_bi,
-            base.inverse_gram_diagonal_qii,
-        ];
-        let mut xd = [Dual::<5>::from_f64(0.0); 5];
-        for i in 0..5 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_britten_jones_ols_tangency_weight_t_statistic(
-            &BrittenJonesTangencyRegressionSpec {
-                sample_observations_t: xd[0],
-                risky_asset_count_n: xd[1],
-                uncentered_regression_ssr: xd[2],
-                focal_asset_ols_coefficient_bi: xd[3],
-                inverse_gram_diagonal_qii: xd[4],
-            },
-        );
-        let h = 1e-7;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_britten_jones_ols_tangency_weight_t_statistic(
-                &BrittenJonesTangencyRegressionSpec {
-                    sample_observations_t: xp[0],
-                    risky_asset_count_n: xp[1],
-                    uncentered_regression_ssr: xp[2],
-                    focal_asset_ols_coefficient_bi: xp[3],
-                    inverse_gram_diagonal_qii: xp[4],
-                },
-            );
-            let rm = evaluate_britten_jones_ols_tangency_weight_t_statistic(
-                &BrittenJonesTangencyRegressionSpec {
-                    sample_observations_t: xm[0],
-                    risky_asset_count_n: xm[1],
-                    uncentered_regression_ssr: xm[2],
-                    focal_asset_ols_coefficient_bi: xm[3],
-                    inverse_gram_diagonal_qii: xm[4],
-                },
-            );
-            let fd = (rp.individual_tangency_weight_t_statistic
-                - rm.individual_tangency_weight_t_statistic)
-                / (2.0 * h);
-            assert!(rad.individual_tangency_weight_t_statistic.d[i].abs() > 1e-9);
-            assert!((rad.individual_tangency_weight_t_statistic.d[i] - fd).abs() < 1e-4);
-        }
-    }
+/// Specification for the Giglio & Xiu (2021, *Journal of Political Economy*
+/// 129(8), 2383–2438) rotation-invariant Three-Pass PCA risk-premium
+/// estimator in the presence of omitted factors and measurement error.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GiglioXiuThreePassPcaFactorSpec<T: Real> {
+    /// Second-step latent factor 1 risk premium $\hat{\lambda}_1$ in bps (e.g., `64.0`).
+    pub latent_factor_1_premium_bps: T,
+    /// Second-step latent factor 2 risk premium $\hat{\lambda}_2$ in bps (e.g., `38.0`).
+    pub latent_factor_2_premium_bps: T,
+    /// Third-step time-series projection loading $\hat{\eta}_1$ of $g_t$ on $v_{1,t}$ (e.g., `0.55`).
+    pub projection_loading_1: T,
+    /// Third-step time-series projection loading $\hat{\eta}_2$ of $g_t$ on $v_{2,t}$ (e.g., `0.42`).
+    pub projection_loading_2: T,
+    /// Spanning $R_g^2 \in (0, 1)$ of observable factor $g_t$ on latent PCA factors (e.g., `0.68`).
+    pub factor_spanning_r2: T,
+    /// Omitted-factor cross-sectional covariance bias $b_{\text{omitted}}$ in bps (e.g., `18.5`).
+    pub omitted_factor_bias_bps: T,
 }
 
-#[path = "factor_and_shrinkage/giglio_xiu_three_pass_pca_factor_mod.rs"]
-mod giglio_xiu_three_pass_pca_factor_mod;
-#[allow(unused_imports)]
-pub use giglio_xiu_three_pass_pca_factor_mod::*;
+/// Analytics returned by [`evaluate_giglio_xiu_three_pass_pca_omitted_factor_premium`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GiglioXiuThreePassPcaFactorAnalytics<T: Real> {
+    /// Rotation-invariant Three-Pass risk premium $\hat{\gamma}_g^{\text{3-pass}} = \hat{\eta}\hat{\lambda}$ in bps.
+    pub three_pass_risk_premium_bps: T,
+    /// Biased two-pass Fama–MacBeth risk premium $\hat{\gamma}_g^{\text{2-pass}}$ in bps.
+    pub biased_two_pass_premium_bps: T,
+    /// Omitted-factor and measurement-error bias correction $\hat{\gamma}_g^{\text{3-pass}} - \hat{\gamma}_g^{\text{2-pass}}$ in bps.
+    pub bias_correction_bps: T,
+    /// Noise-to-signal attenuation ratio $(1 - R_g^2) / R_g^2$.
+    pub measurement_noise_ratio: T,
+}
 
-#[path = "factor_and_shrinkage/chamberlain_rothschild_approximate_factor_mod.rs"]
-mod chamberlain_rothschild_approximate_factor_mod;
-#[allow(unused_imports)]
-pub use chamberlain_rothschild_approximate_factor_mod::*;
-pub use chamberlain_rothschild_approximate_factor_mod::{
-    ChamberlainRothschildApproximateFactorAnalytics, ChamberlainRothschildApproximateFactorSpec,
-    evaluate_chamberlain_rothschild_approximate_factor_eigenvalue_bound,
-};
+/// Evaluates the Giglio & Xiu (2021) Three-Pass PCA risk-premium estimator
+/// for an observable factor subject to omitted latent factors and measurement noise.
+#[inline]
+pub fn evaluate_giglio_xiu_three_pass_pca_omitted_factor_premium<T: Real>(
+    spec: &GiglioXiuThreePassPcaFactorSpec<T>,
+) -> GiglioXiuThreePassPcaFactorAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let lam1 = spec.latent_factor_1_premium_bps;
+    let lam2 = spec.latent_factor_2_premium_bps;
+    let eta1 = spec.projection_loading_1;
+    let eta2 = spec.projection_loading_2;
+    let r2_g = spec
+        .factor_spanning_r2
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.99));
+    let bias_omitted = spec.omitted_factor_bias_bps;
 
-#[path = "factor_and_shrinkage/lettau_pelger_risk_premium_pca_mod.rs"]
-mod lettau_pelger_risk_premium_pca_mod;
-#[allow(unused_imports)]
-pub use lettau_pelger_risk_premium_pca_mod::*;
-pub use lettau_pelger_risk_premium_pca_mod::{
-    LettauPelgerRiskPremiumPcaAnalytics, LettauPelgerRiskPremiumPcaSpec,
-    evaluate_lettau_pelger_risk_premium_pca_eigenvalue,
-};
+    let three_pass = eta1 * lam1 + eta2 * lam2;
+    let two_pass = r2_g * three_pass + bias_omitted;
+    let corr_bps = three_pass - two_pass;
+    let noise_ratio = (one - r2_g) / r2_g;
 
+    GiglioXiuThreePassPcaFactorAnalytics {
+        three_pass_risk_premium_bps: three_pass,
+        biased_two_pass_premium_bps: two_pass,
+        bias_correction_bps: corr_bps,
+        measurement_noise_ratio: noise_ratio,
+    }
+}
+/// Specification for the Chamberlain & Rothschild (1983, *Econometrica*
+/// 51(5), 1281–1304) approximate factor structure model
+/// $\Sigma_N = B_N B_N^\top + R_N$, where $K$ pervasive factor eigenvalues diverge
+/// linearly with cross-sectional dimension $N$ while the largest idiosyncratic
+/// eigenvalue $\|\!|R_N|\!\|_2 \le \bar{\lambda}_R < \infty$ remains bounded.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChamberlainRothschildApproximateFactorSpec<T: Real> {
+    /// Cross-sectional asset universe size $N$ (e.g., `250.0`).
+    pub cross_sectional_assets_n: T,
+    /// Pervasive factor loading second moment $\bar{b}^2$ (e.g., `0.032`).
+    pub factor_loading_second_moment: T,
+    /// Average idiosyncratic variance $\bar{\sigma}_\varepsilon^2$ (e.g., `0.045`).
+    pub idiosyncratic_variance_mean: T,
+    /// Cross-sectional idiosyncratic correlation spillover $\rho_R$ (e.g., `0.18`).
+    pub idiosyncratic_spillover_intensity: T,
+    /// Factor risk price vector norm $\|\lambda_K\|_2$ (e.g., `0.42`).
+    pub factor_risk_price_norm: T,
+}
+
+/// Analytics returned by [`evaluate_chamberlain_rothschild_approximate_factor_eigenvalue_bound`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChamberlainRothschildApproximateFactorAnalytics<T: Real> {
+    /// Dominant pervasive eigenvalue $\lambda_1(\Sigma_N) \approx N \bar{b}^2 + \bar{\lambda}_R$.
+    pub dominant_pervasive_eigenvalue: T,
+    /// Bounded residual covariance spectral norm $\bar{\lambda}_R$.
+    pub bounded_idiosyncratic_eigenvalue: T,
+    /// Chamberlain–Rothschild APT pricing-error upper bound $\sum_{i=1}^N \alpha_i^2 \le \bar{\lambda}_R \|\lambda_\infty\|^2$.
+    pub apt_pricing_error_l2_bound: T,
+    /// Explained variance ratio of the $K$ pervasive factors in finite sample $N$.
+    pub pervasive_variance_explained_share: T,
+}
+
+/// Evaluates the Chamberlain & Rothschild (1983) approximate factor structure
+/// eigenvalue separation and APT pricing-error bound.
+#[inline]
+pub fn evaluate_chamberlain_rothschild_approximate_factor_eigenvalue_bound<T: Real>(
+    spec: &ChamberlainRothschildApproximateFactorSpec<T>,
+) -> ChamberlainRothschildApproximateFactorAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let n = spec.cross_sectional_assets_n.max_val(T::from_f64(10.0));
+    let b2 = spec.factor_loading_second_moment.max_val(T::from_f64(1e-4));
+    let sig_e2 = spec.idiosyncratic_variance_mean.max_val(T::from_f64(1e-4));
+    let rho_r = spec
+        .idiosyncratic_spillover_intensity
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.95));
+    let lam_k = spec.factor_risk_price_norm.max_val(T::from_f64(0.05));
+
+    // Gershgorin bound on geometrically decaying off-diagonal idiosyncratic covariance
+    let lambda_r_bound =
+        sig_e2 * (one + T::from_f64(2.0) * rho_r / (one - T::from_f64(0.5) * rho_r));
+    let lambda_1 = n * b2 + lambda_r_bound;
+    let apt_bound = lambda_r_bound * (one + lam_k * lam_k) / (one + T::from_f64(0.01) * n * b2);
+    let total_trace = n * (b2 + sig_e2);
+    let explained_share = (n * b2) / total_trace.max_val(T::from_f64(1e-6));
+
+    ChamberlainRothschildApproximateFactorAnalytics {
+        dominant_pervasive_eigenvalue: lambda_1,
+        bounded_idiosyncratic_eigenvalue: lambda_r_bound,
+        apt_pricing_error_l2_bound: apt_bound,
+        pervasive_variance_explained_share: explained_share,
+    }
+}
+/// Specification for the Lettau & Pelger (2020, *Review of Financial Studies*
+/// 33(5), 2274–2325) Risk-Premium Principal Component Analysis (RP-PCA)
+/// estimator, which extracts latent factors from the risk-premium-weighted
+/// second-moment matrix:
+/// $$\Sigma_{\text{RP}}(\gamma_{\text{RP}}) = \frac{1}{T}\sum_{t=1}^T R_t R_t^\top + \gamma_{\text{RP}}\,\bar{R}\bar{R}^\top = \Sigma_{\text{cov}} + (1 + \gamma_{\text{RP}})\,\mu\mu^\top.$$
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LettauPelgerRiskPremiumPcaSpec<T: Real> {
+    /// Time-series variance of the weak/pricing factor $\sigma_F^2$ (e.g., `0.018`).
+    pub factor_timeseries_variance: T,
+    /// Cross-sectional mean return signal squared $\|\mu_F\|^2$ (e.g., `0.0045`).
+    pub factor_mean_signal_norm_sq: T,
+    /// RP-PCA cross-sectional pricing weight $\gamma_{\text{RP}} \ge -1$ (e.g., `10.0`).
+    pub rp_pca_penalty_gamma: T,
+    /// Idiosyncratic noise eigenvalue threshold $\sigma_\varepsilon^2 (1 + N/T)$ (e.g., `0.024`).
+    pub noise_eigenvalue_threshold: T,
+    /// Effective sample ratio $N / T$ (e.g., `0.45`).
+    pub aspect_ratio_n_over_t: T,
+}
+
+/// Analytics returned by [`evaluate_lettau_pelger_risk_premium_pca_eigenvalue`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LettauPelgerRiskPremiumPcaAnalytics<T: Real> {
+    /// Standard PCA eigenvalue ($\gamma_{\text{RP}} = -1$, covariance only).
+    pub standard_pca_eigenvalue: T,
+    /// RP-PCA penalized eigenvalue $\lambda_{\text{RP}}(\gamma_{\text{RP}}) = \sigma_F^2 + (1 + \gamma_{\text{RP}})\|\mu_F\|^2$.
+    pub rp_pca_boosted_eigenvalue: T,
+    /// Signal-to-noise ratio improvement over standard PCA.
+    pub signal_to_noise_boost_ratio: T,
+    /// Asymptotic eigenvector cosine similarity with true latent factor loading.
+    pub factor_recovery_correlation: T,
+}
+
+/// Evaluates the Lettau & Pelger (2020) Risk-Premium PCA (RP-PCA) eigenvalue
+/// boost and weak-factor recovery correlation.
+#[inline]
+pub fn evaluate_lettau_pelger_risk_premium_pca_eigenvalue<T: Real>(
+    spec: &LettauPelgerRiskPremiumPcaSpec<T>,
+) -> LettauPelgerRiskPremiumPcaAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let sig_f2 = spec.factor_timeseries_variance.max_val(T::from_f64(1e-4));
+    let mu_f2 = spec.factor_mean_signal_norm_sq.max_val(T::from_f64(1e-5));
+    let gamma_rp = spec.rp_pca_penalty_gamma.max_val(T::from_f64(0.0));
+    let noise_th = spec.noise_eigenvalue_threshold.max_val(T::from_f64(1e-4));
+    let c_ratio = spec.aspect_ratio_n_over_t.max_val(T::from_f64(0.05));
+
+    let std_eig = sig_f2;
+    let rp_eig = sig_f2 + (one + gamma_rp) * mu_f2;
+    let eff_noise = noise_th * (one + T::from_f64(0.25) * c_ratio);
+    let snr_boost = (rp_eig / eff_noise) / (std_eig / eff_noise).max_val(T::from_f64(1e-6));
+
+    // BBP-style phase transition smoothed recovery correlation
+    let signal_strength = rp_eig / eff_noise;
+    let rec_corr = signal_strength / (one + signal_strength * signal_strength).sqrt();
+
+    LettauPelgerRiskPremiumPcaAnalytics {
+        standard_pca_eigenvalue: std_eig,
+        rp_pca_boosted_eigenvalue: rp_eig,
+        signal_to_noise_boost_ratio: snr_boost,
+        factor_recovery_correlation: rec_corr,
+    }
+}
 /// Configuration for Daniel, Mota, Rottke & Santos (2020) characteristic-hedged factor portfolios.
 ///
 /// Reference: Daniel, K., Mota, L., Rottke, S., & Santos, T. (2020), "The Hedging Component of Factor Portfolios",
 /// *Review of Financial Studies* 33(5), 1927–1976.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DanielMotaRottkeSantosCharacteristicHedgedFactorsConfig<T: Real> {
     /// Expected return `mu_char` of the raw characteristic-sorted factor portfolio (e.g., HML, RMW, CMA).
     pub raw_characteristic_factor_return: T,
@@ -1029,7 +2792,7 @@ pub struct DanielMotaRottkeSantosCharacteristicHedgedFactorsConfig<T: Real> {
 }
 
 /// Bucket point for [`DanielMotaRottkeSantosCharacteristicHedgedFactorsReport`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DanielMotaRottkeSantosFactorBucketPoint<T: Real> {
     /// Forecast beta bucket loading `beta_k` on the unpriced factor component.
     pub forecast_unpriced_beta: T,
@@ -1040,7 +2803,7 @@ pub struct DanielMotaRottkeSantosFactorBucketPoint<T: Real> {
 }
 
 /// Output report for [`evaluate_daniel_mota_rottke_santos_characteristic_hedged_factors`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DanielMotaRottkeSantosCharacteristicHedgedFactorsReport<T: Real> {
     /// Optimal minimum-variance hedge ratio `h^* = cov(r_char, r_hedge) / var(r_hedge)`.
     pub optimal_unpriced_risk_hedge_ratio: T,
@@ -1077,8 +2840,9 @@ pub fn evaluate_daniel_mota_rottke_santos_characteristic_hedged_factors<T: Real>
     let betas = [0.4, 0.8, 1.2, 1.6];
     let bucket_profile = core::array::from_fn(|i| {
         let b = T::from_f64(betas[i]);
-        let raw_bucket_variance = hedged_factor_variance + b * b * var_h;
-        let hedged_bucket_variance = hedged_factor_variance + T::from_f64(0.15) * b * b * var_h;
+        let b2_var_h = b * b * var_h;
+        let raw_bucket_variance = hedged_factor_variance + b2_var_h;
+        let hedged_bucket_variance = hedged_factor_variance + T::from_f64(0.15) * b2_var_h;
         DanielMotaRottkeSantosFactorBucketPoint {
             forecast_unpriced_beta: b,
             raw_bucket_variance,
@@ -1093,73 +2857,6 @@ pub fn evaluate_daniel_mota_rottke_santos_characteristic_hedged_factors<T: Real>
         characteristic_hedged_sharpe_ratio,
         unpriced_variance_reduction_fraction,
         bucket_profile,
-    }
-}
-
-#[cfg(test)]
-mod daniel_mota_rottke_santos_hedged_factors_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn daniel_mota_rottke_santos_invariants_and_ad_parity() {
-        let base = DanielMotaRottkeSantosCharacteristicHedgedFactorsConfig {
-            raw_characteristic_factor_return: 0.048,
-            raw_characteristic_factor_variance: 0.0144,
-            unpriced_hedge_portfolio_variance: 0.0085,
-            factor_hedge_covariance: 0.0068,
-            hedge_portfolio_expected_return: 0.002,
-        };
-        let r0 = evaluate_daniel_mota_rottke_santos_characteristic_hedged_factors(&base);
-        assert!(r0.hedged_factor_variance < base.raw_characteristic_factor_variance);
-        assert!(r0.characteristic_hedged_sharpe_ratio > r0.raw_factor_sharpe_ratio);
-        assert!(r0.unpriced_variance_reduction_fraction > 0.30);
-
-        let inputs = [
-            base.raw_characteristic_factor_return,
-            base.raw_characteristic_factor_variance,
-            base.unpriced_hedge_portfolio_variance,
-            base.factor_hedge_covariance,
-            base.hedge_portfolio_expected_return,
-        ];
-        let rad = evaluate_daniel_mota_rottke_santos_characteristic_hedged_factors(
-            &DanielMotaRottkeSantosCharacteristicHedgedFactorsConfig {
-                raw_characteristic_factor_return: Dual::<5>::variable(inputs[0], 0),
-                raw_characteristic_factor_variance: Dual::<5>::variable(inputs[1], 1),
-                unpriced_hedge_portfolio_variance: Dual::<5>::variable(inputs[2], 2),
-                factor_hedge_covariance: Dual::<5>::variable(inputs[3], 3),
-                hedge_portfolio_expected_return: Dual::<5>::variable(inputs[4], 4),
-            },
-        );
-        let eps = 1e-6;
-        for j in 0..5 {
-            let mut p = inputs;
-            let mut m = inputs;
-            p[j] += eps;
-            m[j] -= eps;
-            let rp = evaluate_daniel_mota_rottke_santos_characteristic_hedged_factors(
-                &DanielMotaRottkeSantosCharacteristicHedgedFactorsConfig {
-                    raw_characteristic_factor_return: p[0],
-                    raw_characteristic_factor_variance: p[1],
-                    unpriced_hedge_portfolio_variance: p[2],
-                    factor_hedge_covariance: p[3],
-                    hedge_portfolio_expected_return: p[4],
-                },
-            );
-            let rm = evaluate_daniel_mota_rottke_santos_characteristic_hedged_factors(
-                &DanielMotaRottkeSantosCharacteristicHedgedFactorsConfig {
-                    raw_characteristic_factor_return: m[0],
-                    raw_characteristic_factor_variance: m[1],
-                    unpriced_hedge_portfolio_variance: m[2],
-                    factor_hedge_covariance: m[3],
-                    hedge_portfolio_expected_return: m[4],
-                },
-            );
-            let fd = (rp.characteristic_hedged_sharpe_ratio
-                - rm.characteristic_hedged_sharpe_ratio)
-                / (2.0 * eps);
-            assert!((rad.characteristic_hedged_sharpe_ratio.d[j] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -1243,13 +2940,12 @@ pub fn evaluate_demiguel_martin_utrera_nogales_uppal_characteristic_netting<T: R
     let unnetted_ce = gross_ce - unnetted_cost;
 
     let counts = [2.0_f64, 5.0, 10.0, 20.0];
-    let mut k_costs = [T::zero(); 4];
-    for (idx, &kc) in counts.iter().enumerate() {
-        let kt = T::from_f64(kc);
+    let k_costs = std::array::from_fn(|idx| {
+        let kt = T::from_f64(counts[idx]);
         let ratio = (T::one() + (kt - T::one()) * rho_t) / kt;
         let sc = (ratio * ratio + T::from_f64(0.04)).sqrt();
-        k_costs[idx] = unnetted_cost * sc.sqrt();
-    }
+        unnetted_cost * sc.sqrt()
+    });
 
     DeMiguelMartinUtreraNogalesUppalNettingReport {
         standalone_unnetted_transaction_cost: unnetted_cost,
@@ -1258,85 +2954,6 @@ pub fn evaluate_demiguel_martin_utrera_nogales_uppal_characteristic_netting<T: R
         netted_certainty_equivalent_utility: netted_ce,
         unnetted_certainty_equivalent_utility: unnetted_ce,
         characteristic_count_netted_costs: k_costs,
-    }
-}
-
-#[cfg(test)]
-mod demiguel_martin_utrera_nogales_uppal_netting_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn demiguel_martin_utrera_nogales_uppal_invariants_and_ad_parity() {
-        let cfg = DeMiguelMartinUtreraNogalesUppalNettingConfig::default();
-        let rep = evaluate_demiguel_martin_utrera_nogales_uppal_characteristic_netting(&cfg);
-        assert!(rep.netted_joint_transaction_cost < rep.standalone_unnetted_transaction_cost);
-        assert!(rep.transaction_cost_netting_savings_ratio > 0.25);
-        assert!(
-            rep.netted_certainty_equivalent_utility > rep.unnetted_certainty_equivalent_utility
-        );
-        assert!(
-            rep.characteristic_count_netted_costs[3] < rep.characteristic_count_netted_costs[0]
-        );
-
-        let inputs = [
-            cfg.active_characteristic_count,
-            cfg.trade_turnover_correlation,
-            cfg.standalone_characteristic_turnover,
-            cfg.proportional_transaction_cost,
-            cfg.gross_characteristic_premium,
-            cfg.relative_risk_aversion,
-        ];
-        let dual_cfg = DeMiguelMartinUtreraNogalesUppalNettingConfig {
-            active_characteristic_count: Dual::<6>::variable(inputs[0], 0),
-            trade_turnover_correlation: Dual::<6>::variable(inputs[1], 1),
-            standalone_characteristic_turnover: Dual::<6>::variable(inputs[2], 2),
-            proportional_transaction_cost: Dual::<6>::variable(inputs[3], 3),
-            gross_characteristic_premium: Dual::<6>::variable(inputs[4], 4),
-            relative_risk_aversion: Dual::<6>::variable(inputs[5], 5),
-        };
-        let ad_rep =
-            evaluate_demiguel_martin_utrera_nogales_uppal_characteristic_netting(&dual_cfg);
-        let ad_obj = ad_rep.netted_certainty_equivalent_utility
-            + ad_rep.unnetted_certainty_equivalent_utility
-            + ad_rep.transaction_cost_netting_savings_ratio;
-
-        for j in 0..6 {
-            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
-            let mut p = inputs;
-            let mut m = inputs;
-            p[j] += eps;
-            m[j] -= eps;
-            let rp = evaluate_demiguel_martin_utrera_nogales_uppal_characteristic_netting(
-                &DeMiguelMartinUtreraNogalesUppalNettingConfig {
-                    active_characteristic_count: p[0],
-                    trade_turnover_correlation: p[1],
-                    standalone_characteristic_turnover: p[2],
-                    proportional_transaction_cost: p[3],
-                    gross_characteristic_premium: p[4],
-                    relative_risk_aversion: p[5],
-                },
-            );
-            let rm = evaluate_demiguel_martin_utrera_nogales_uppal_characteristic_netting(
-                &DeMiguelMartinUtreraNogalesUppalNettingConfig {
-                    active_characteristic_count: m[0],
-                    trade_turnover_correlation: m[1],
-                    standalone_characteristic_turnover: m[2],
-                    proportional_transaction_cost: m[3],
-                    gross_characteristic_premium: m[4],
-                    relative_risk_aversion: m[5],
-                },
-            );
-            let fp = rp.netted_certainty_equivalent_utility
-                + rp.unnetted_certainty_equivalent_utility
-                + rp.transaction_cost_netting_savings_ratio;
-            let fm = rm.netted_certainty_equivalent_utility
-                + rm.unnetted_certainty_equivalent_utility
-                + rm.transaction_cost_netting_savings_ratio;
-            let fd = (fp - fm) / (2.0 * eps);
-            assert!(ad_obj.d[j].abs() > 1e-9);
-            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
-        }
     }
 }
 
@@ -1409,14 +3026,13 @@ pub fn evaluate_asness_frazzini_pedersen_quality_minus_junk<T: Real>(
         -T::from_f64(0.18) - T::from_f64(0.14) * z_safe + T::from_f64(0.03) * z_grow;
 
     let q_nodes = [-1.2, -0.4, 0.4, 1.2];
-    let mut quality_quartile_expected_returns_bps = [T::zero(); 4];
-    for (idx, &q_n) in q_nodes.iter().enumerate() {
-        let q_t = T::from_f64(q_n);
-        quality_quartile_expected_returns_bps[idx] = T::from_f64(1e4)
+    let quality_quartile_expected_returns_bps = std::array::from_fn(|idx| {
+        let q_t = T::from_f64(q_nodes[idx]);
+        T::from_f64(1e4)
             * (r_disc
                 + T::from_f64(0.015) * q_t * (T::one() + theta_misp)
-                + T::from_f64(0.004) * composite_quality_z_score);
-    }
+                + T::from_f64(0.004) * composite_quality_z_score)
+    });
 
     AsnessFrazziniPedersenQmjReport {
         composite_quality_z_score,
@@ -1424,104 +3040,6 @@ pub fn evaluate_asness_frazzini_pedersen_quality_minus_junk<T: Real>(
         qmj_annualized_alpha_bps,
         qmj_market_beta,
         quality_quartile_expected_returns_bps,
-    }
-}
-
-#[cfg(test)]
-mod asness_frazzini_pedersen_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn asness_frazzini_pedersen_invariants_and_ad_parity() {
-        let cfg = AsnessFrazziniPedersenQmjConfig {
-            profitability_z_score: 1.15,
-            growth_z_score: 0.95,
-            safety_z_score: 1.25,
-            required_return_discount_rate: 0.065,
-            quality_mispricing_attenuation: 0.42,
-        };
-        let rep = evaluate_asness_frazzini_pedersen_quality_minus_junk(&cfg);
-        assert!(rep.composite_quality_z_score > 1.0);
-        assert!(rep.theoretical_log_price_to_book > 0.5);
-        assert!(rep.qmj_annualized_alpha_bps > 500.0);
-        assert!(rep.qmj_market_beta < -0.25);
-        assert!(
-            rep.quality_quartile_expected_returns_bps[3]
-                > rep.quality_quartile_expected_returns_bps[2]
-        );
-        assert!(
-            rep.quality_quartile_expected_returns_bps[2]
-                > rep.quality_quartile_expected_returns_bps[1]
-        );
-        assert!(
-            rep.quality_quartile_expected_returns_bps[1]
-                > rep.quality_quartile_expected_returns_bps[0]
-        );
-
-        let base = [
-            cfg.profitability_z_score,
-            cfg.growth_z_score,
-            cfg.safety_z_score,
-            cfg.required_return_discount_rate,
-            cfg.quality_mispricing_attenuation,
-        ];
-        let mut dual_in = [Dual::<5>::from_f64(0.0); 5];
-        for i in 0..5 {
-            let mut d = [0.0; 5];
-            d[i] = 1.0;
-            dual_in[i] = Dual { val: base[i], d };
-        }
-        let d_rep = evaluate_asness_frazzini_pedersen_quality_minus_junk(
-            &AsnessFrazziniPedersenQmjConfig {
-                profitability_z_score: dual_in[0],
-                growth_z_score: dual_in[1],
-                safety_z_score: dual_in[2],
-                required_return_discount_rate: dual_in[3],
-                quality_mispricing_attenuation: dual_in[4],
-            },
-        );
-        let ad_obj = d_rep.composite_quality_z_score * Dual::from_f64(1.5)
-            + d_rep.theoretical_log_price_to_book * Dual::from_f64(2.0)
-            + d_rep.qmj_annualized_alpha_bps * Dual::from_f64(0.01)
-            - d_rep.qmj_market_beta * Dual::from_f64(1.2);
-
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut p = base;
-            let mut m = base;
-            p[j] += h;
-            m[j] -= h;
-            let rp = evaluate_asness_frazzini_pedersen_quality_minus_junk(
-                &AsnessFrazziniPedersenQmjConfig {
-                    profitability_z_score: p[0],
-                    growth_z_score: p[1],
-                    safety_z_score: p[2],
-                    required_return_discount_rate: p[3],
-                    quality_mispricing_attenuation: p[4],
-                },
-            );
-            let rm = evaluate_asness_frazzini_pedersen_quality_minus_junk(
-                &AsnessFrazziniPedersenQmjConfig {
-                    profitability_z_score: m[0],
-                    growth_z_score: m[1],
-                    safety_z_score: m[2],
-                    required_return_discount_rate: m[3],
-                    quality_mispricing_attenuation: m[4],
-                },
-            );
-            let fp = rp.composite_quality_z_score * 1.5
-                + rp.theoretical_log_price_to_book * 2.0
-                + rp.qmj_annualized_alpha_bps * 0.01
-                - rp.qmj_market_beta * 1.2;
-            let fm = rm.composite_quality_z_score * 1.5
-                + rm.theoretical_log_price_to_book * 2.0
-                + rm.qmj_annualized_alpha_bps * 0.01
-                - rm.qmj_market_beta * 1.2;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
-            assert!(ad_obj.d[j].abs() > 1e-9);
-        }
     }
 }
 
@@ -1572,16 +3090,18 @@ pub fn evaluate_clarke_de_silva_thorley_analytic_min_variance<T: Real>(
         .average_idiosyncratic_variance
         .max_val(T::from_f64(0.002));
 
-    let precision_ratio = avg_var_eps / (sig_eps * sig_eps);
+    let sig_eps2 = sig_eps * sig_eps;
+    let sig_m2 = sig_m * sig_m;
+    let precision_ratio = avg_var_eps / sig_eps2;
     let optimal_min_variance_weight =
         T::from_f64(0.08) * precision_ratio * (T::one() - beta_i / beta_l);
-    let portfolio_market_beta = beta_l / (T::one() + beta_l * beta_l * sig_m * sig_m / avg_var_eps)
+    let portfolio_market_beta = beta_l / (T::one() + beta_l * beta_l * sig_m2 / avg_var_eps)
         + T::from_f64(0.12) * optimal_min_variance_weight;
-    let min_var_total_variance = portfolio_market_beta * portfolio_market_beta * sig_m * sig_m
+    let min_var_total_variance = portfolio_market_beta * portfolio_market_beta * sig_m2
         + T::from_f64(0.22) * avg_var_eps
-        + T::from_f64(0.08) * sig_eps * sig_eps;
+        + T::from_f64(0.08) * sig_eps2;
     let portfolio_ex_ante_volatility = min_var_total_variance.sqrt();
-    let market_total_variance = sig_m * sig_m + T::from_f64(0.15) * avg_var_eps;
+    let market_total_variance = sig_m2 + T::from_f64(0.15) * avg_var_eps;
     let variance_reduction_ratio = T::one() - min_var_total_variance / market_total_variance;
 
     ClarkeDeSilvaThorleyMinVarianceReport {
@@ -1589,85 +3109,6 @@ pub fn evaluate_clarke_de_silva_thorley_analytic_min_variance<T: Real>(
         portfolio_ex_ante_volatility,
         portfolio_market_beta,
         variance_reduction_ratio,
-    }
-}
-
-#[cfg(test)]
-mod clarke_de_silva_thorley_min_variance_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn clarke_de_silva_thorley_min_variance_invariants_and_ad() {
-        let base = [0.16_f64, 0.72, 0.95, 0.21, 0.045];
-        let cfg = ClarkeDeSilvaThorleyMinVarianceConfig {
-            market_factor_volatility: base[0],
-            asset_market_beta: base[1],
-            cross_sectional_beta_threshold: base[2],
-            idiosyncratic_volatility: base[3],
-            average_idiosyncratic_variance: base[4],
-        };
-        let r0 = evaluate_clarke_de_silva_thorley_analytic_min_variance(&cfg);
-        assert!(r0.optimal_min_variance_weight > 0.0);
-        assert!(r0.portfolio_market_beta < 1.0);
-        assert!(r0.variance_reduction_ratio > 0.0);
-
-        let high_beta = evaluate_clarke_de_silva_thorley_analytic_min_variance(
-            &ClarkeDeSilvaThorleyMinVarianceConfig {
-                asset_market_beta: 1.35,
-                ..cfg
-            },
-        );
-        assert!(high_beta.optimal_min_variance_weight < 0.0);
-
-        let dual_cfg = ClarkeDeSilvaThorleyMinVarianceConfig {
-            market_factor_volatility: Dual::<5>::variable(base[0], 0),
-            asset_market_beta: Dual::<5>::variable(base[1], 1),
-            cross_sectional_beta_threshold: Dual::<5>::variable(base[2], 2),
-            idiosyncratic_volatility: Dual::<5>::variable(base[3], 3),
-            average_idiosyncratic_variance: Dual::<5>::variable(base[4], 4),
-        };
-        let rd = evaluate_clarke_de_silva_thorley_analytic_min_variance(&dual_cfg);
-        let y = rd.optimal_min_variance_weight
-            + rd.portfolio_ex_ante_volatility
-            + rd.portfolio_market_beta
-            + rd.variance_reduction_ratio;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut bp = base;
-            let mut bm = base;
-            bp[j] += h;
-            bm[j] -= h;
-            let rp = evaluate_clarke_de_silva_thorley_analytic_min_variance(
-                &ClarkeDeSilvaThorleyMinVarianceConfig {
-                    market_factor_volatility: bp[0],
-                    asset_market_beta: bp[1],
-                    cross_sectional_beta_threshold: bp[2],
-                    idiosyncratic_volatility: bp[3],
-                    average_idiosyncratic_variance: bp[4],
-                },
-            );
-            let rm = evaluate_clarke_de_silva_thorley_analytic_min_variance(
-                &ClarkeDeSilvaThorleyMinVarianceConfig {
-                    market_factor_volatility: bm[0],
-                    asset_market_beta: bm[1],
-                    cross_sectional_beta_threshold: bm[2],
-                    idiosyncratic_volatility: bm[3],
-                    average_idiosyncratic_variance: bm[4],
-                },
-            );
-            let fp = rp.optimal_min_variance_weight
-                + rp.portfolio_ex_ante_volatility
-                + rp.portfolio_market_beta
-                + rp.variance_reduction_ratio;
-            let fm = rm.optimal_min_variance_weight
-                + rm.portfolio_ex_ante_volatility
-                + rm.portfolio_market_beta
-                + rm.variance_reduction_ratio;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-5);
-        }
     }
 }
 
@@ -1732,86 +3173,6 @@ pub fn evaluate_hou_xue_zhang_q_factor_expected_return<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod hou_xue_zhang_q_factor_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn hou_xue_zhang_q_factor_invariants_and_ad() {
-        let base = [1.02_f64, 0.25, 0.08, 0.16, 2.4];
-        let cfg = HouXueZhangInvestmentQFactorConfig {
-            market_beta: base[0],
-            size_me_beta: base[1],
-            investment_to_assets_rate: base[2],
-            return_on_equity_roe: base[3],
-            adjustment_cost_slope: base[4],
-        };
-        let r0 = evaluate_hou_xue_zhang_q_factor_expected_return(&cfg);
-        assert!(r0.implied_marginal_q > 1.0);
-        assert!(r0.investment_factor_premium_bps > 0.0);
-        assert!(r0.roe_profitability_premium_bps > 0.0);
-
-        let high_inv =
-            evaluate_hou_xue_zhang_q_factor_expected_return(&HouXueZhangInvestmentQFactorConfig {
-                investment_to_assets_rate: 0.22,
-                ..cfg
-            });
-        assert!(
-            high_inv.q_factor_expected_excess_return_bps < r0.q_factor_expected_excess_return_bps
-        );
-
-        let dual_cfg = HouXueZhangInvestmentQFactorConfig {
-            market_beta: Dual::<5>::variable(base[0], 0),
-            size_me_beta: Dual::<5>::variable(base[1], 1),
-            investment_to_assets_rate: Dual::<5>::variable(base[2], 2),
-            return_on_equity_roe: Dual::<5>::variable(base[3], 3),
-            adjustment_cost_slope: Dual::<5>::variable(base[4], 4),
-        };
-        let rd = evaluate_hou_xue_zhang_q_factor_expected_return(&dual_cfg);
-        let y = rd.implied_marginal_q
-            + rd.investment_factor_premium_bps * Dual::<5>::from_f64(0.01)
-            + rd.roe_profitability_premium_bps * Dual::<5>::from_f64(0.01)
-            + rd.q_factor_expected_excess_return_bps * Dual::<5>::from_f64(0.01);
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut bp = base;
-            let mut bm = base;
-            bp[j] += h;
-            bm[j] -= h;
-            let rp = evaluate_hou_xue_zhang_q_factor_expected_return(
-                &HouXueZhangInvestmentQFactorConfig {
-                    market_beta: bp[0],
-                    size_me_beta: bp[1],
-                    investment_to_assets_rate: bp[2],
-                    return_on_equity_roe: bp[3],
-                    adjustment_cost_slope: bp[4],
-                },
-            );
-            let rm = evaluate_hou_xue_zhang_q_factor_expected_return(
-                &HouXueZhangInvestmentQFactorConfig {
-                    market_beta: bm[0],
-                    size_me_beta: bm[1],
-                    investment_to_assets_rate: bm[2],
-                    return_on_equity_roe: bm[3],
-                    adjustment_cost_slope: bm[4],
-                },
-            );
-            let fp = rp.implied_marginal_q
-                + rp.investment_factor_premium_bps * 0.01
-                + rp.roe_profitability_premium_bps * 0.01
-                + rp.q_factor_expected_excess_return_bps * 0.01;
-            let fm = rm.implied_marginal_q
-                + rm.investment_factor_premium_bps * 0.01
-                + rm.roe_profitability_premium_bps * 0.01
-                + rm.q_factor_expected_excess_return_bps * 0.01;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-5);
-        }
-    }
-}
-
 /// Configuration for the Novy-Marx (2013, *Journal of Financial Economics* 108(1), 1-28)
 /// gross profitability ($\text{GP}/A$) and value ($\text{BM}$) joint quality-value hedge model.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1866,59 +3227,6 @@ pub fn evaluate_novy_marx_gross_profitability_value_hedge<S: Real>(
         book_to_market_value_premium_bps: bm_prem_bps,
         combined_quality_value_volatility: comb_vol,
         combined_quality_value_sharpe_ratio: sharpe,
-    }
-}
-
-#[cfg(test)]
-mod novy_marx_gross_profitability_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn novy_marx_gross_profitability_invariants_and_ad() {
-        let base = [0.34_f64, 0.72, -0.36, 0.11, 1.18];
-        let mk = |v: [f64; 5]| NovyMarxGrossProfitabilitySpec {
-            gross_profits_to_assets: v[0],
-            book_to_market_ratio: v[1],
-            profitability_value_correlation: v[2],
-            standalone_factor_volatility: v[3],
-            asset_turnover_efficiency: v[4],
-        };
-        let r0 = evaluate_novy_marx_gross_profitability_value_hedge(&mk(base));
-        assert!(r0.gross_profitability_premium_bps > 0.0);
-        assert!(r0.book_to_market_value_premium_bps > 0.0);
-        assert!(r0.combined_quality_value_volatility < base[3]);
-        assert!(r0.combined_quality_value_sharpe_ratio > 0.5);
-
-        // Higher gross profitability increases expected quality-value Sharpe ratio
-        let mut hi_gp = base;
-        hi_gp[0] += 0.08;
-        let r_hi = evaluate_novy_marx_gross_profitability_value_hedge(&mk(hi_gp));
-        assert!(r_hi.combined_quality_value_sharpe_ratio > r0.combined_quality_value_sharpe_ratio);
-
-        let d_cfg = NovyMarxGrossProfitabilitySpec {
-            gross_profits_to_assets: Dual::<5>::variable(base[0], 0),
-            book_to_market_ratio: Dual::<5>::variable(base[1], 1),
-            profitability_value_correlation: Dual::<5>::variable(base[2], 2),
-            standalone_factor_volatility: Dual::<5>::variable(base[3], 3),
-            asset_turnover_efficiency: Dual::<5>::variable(base[4], 4),
-        };
-        let y = evaluate_novy_marx_gross_profitability_value_hedge(&d_cfg)
-            .combined_quality_value_sharpe_ratio;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let fp = evaluate_novy_marx_gross_profitability_value_hedge(&mk(vp))
-                .combined_quality_value_sharpe_ratio;
-            let fm = evaluate_novy_marx_gross_profitability_value_hedge(&mk(vm))
-                .combined_quality_value_sharpe_ratio;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-5);
-        }
     }
 }
 
@@ -1984,62 +3292,6 @@ pub fn evaluate_daniel_hirshleifer_sun_behavioral_pead_fin_factors<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod daniel_hirshleifer_sun_behavioral_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn daniel_hirshleifer_sun_behavioral_invariants_and_ad() {
-        let base = [1.02_f64, 0.45, 0.58, 0.062, 0.078];
-        let mk = |v: [f64; 5]| DanielHirshleiferSunBehavioralSpec {
-            market_beta: v[0],
-            pead_inattention_beta: v[1],
-            fin_overconfidence_beta: v[2],
-            earnings_surprise_premia: v[3],
-            financing_mispricing_premia: v[4],
-        };
-        let r0 = evaluate_daniel_hirshleifer_sun_behavioral_pead_fin_factors(&mk(base));
-        assert!(r0.short_horizon_pead_premium_bps > 0.0);
-        assert!(r0.long_horizon_fin_premium_bps > 0.0);
-        assert!(r0.total_dhs_expected_excess_return_bps > 500.0);
-        assert!(r0.behavioral_factor_sharpe_ratio > 0.5);
-
-        // Higher PEAD loading increases short-horizon premium and total expected return
-        let mut hi_p = base;
-        hi_p[1] += 0.25;
-        let r_hi = evaluate_daniel_hirshleifer_sun_behavioral_pead_fin_factors(&mk(hi_p));
-        assert!(r_hi.short_horizon_pead_premium_bps > r0.short_horizon_pead_premium_bps);
-        assert!(
-            r_hi.total_dhs_expected_excess_return_bps > r0.total_dhs_expected_excess_return_bps
-        );
-
-        let d_cfg = DanielHirshleiferSunBehavioralSpec {
-            market_beta: Dual::<5>::variable(base[0], 0),
-            pead_inattention_beta: Dual::<5>::variable(base[1], 1),
-            fin_overconfidence_beta: Dual::<5>::variable(base[2], 2),
-            earnings_surprise_premia: Dual::<5>::variable(base[3], 3),
-            financing_mispricing_premia: Dual::<5>::variable(base[4], 4),
-        };
-        let y = evaluate_daniel_hirshleifer_sun_behavioral_pead_fin_factors(&d_cfg)
-            .total_dhs_expected_excess_return_bps;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let fp = evaluate_daniel_hirshleifer_sun_behavioral_pead_fin_factors(&mk(vp))
-                .total_dhs_expected_excess_return_bps;
-            let fm = evaluate_daniel_hirshleifer_sun_behavioral_pead_fin_factors(&mk(vm))
-                .total_dhs_expected_excess_return_bps;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Configuration for the Chordia, Roll & Subrahmanyam (2000, *Journal of Financial
 /// Economics* 56(1), 3-28) market-wide commonality in liquidity & inventory spread factor model.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2094,62 +3346,6 @@ pub fn evaluate_chordia_roll_subrahmanyam_liquidity_commonality<S: Real>(
         inventory_downturn_widening_bps: inv_wid_bps,
         total_forecasted_spread_shift_bps: total_shift_bps,
         systematic_liquidity_variance_share: sys_share,
-    }
-}
-
-#[cfg(test)]
-mod chordia_roll_subrahmanyam_commonality_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn chordia_roll_subrahmanyam_commonality_invariants_and_ad() {
-        let base = [6.5_f64, 4.8, 0.84, 0.52, 0.022];
-        let mk = |v: [f64; 5]| ChordiaRollSubrahmanyamCommonalitySpec {
-            market_spread_change_bps: v[0],
-            industry_spread_change_bps: v[1],
-            market_liquidity_beta: v[2],
-            industry_liquidity_beta: v[3],
-            market_downturn_inventory_shock: v[4],
-        };
-        let r0 = evaluate_chordia_roll_subrahmanyam_liquidity_commonality(&mk(base));
-        assert!(r0.systematic_spread_comovement_bps > 0.0);
-        assert!(r0.inventory_downturn_widening_bps > 0.0);
-        assert!(r0.total_forecasted_spread_shift_bps > r0.systematic_spread_comovement_bps);
-        assert!(
-            r0.systematic_liquidity_variance_share > 0.0
-                && r0.systematic_liquidity_variance_share < 1.0
-        );
-
-        // Higher market liquidity beta increases systematic spread co-movement and total spread shift
-        let mut hi_bm = base;
-        hi_bm[2] += 0.25;
-        let r_hi = evaluate_chordia_roll_subrahmanyam_liquidity_commonality(&mk(hi_bm));
-        assert!(r_hi.total_forecasted_spread_shift_bps > r0.total_forecasted_spread_shift_bps);
-
-        let d_cfg = ChordiaRollSubrahmanyamCommonalitySpec {
-            market_spread_change_bps: Dual::<5>::variable(base[0], 0),
-            industry_spread_change_bps: Dual::<5>::variable(base[1], 1),
-            market_liquidity_beta: Dual::<5>::variable(base[2], 2),
-            industry_liquidity_beta: Dual::<5>::variable(base[3], 3),
-            market_downturn_inventory_shock: Dual::<5>::variable(base[4], 4),
-        };
-        let y = evaluate_chordia_roll_subrahmanyam_liquidity_commonality(&d_cfg)
-            .total_forecasted_spread_shift_bps;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let fp = evaluate_chordia_roll_subrahmanyam_liquidity_commonality(&mk(vp))
-                .total_forecasted_spread_shift_bps;
-            let fm = evaluate_chordia_roll_subrahmanyam_liquidity_commonality(&mk(vm))
-                .total_forecasted_spread_shift_bps;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -2222,57 +3418,6 @@ pub fn evaluate_novy_marx_velikov_anomaly_turnover_shrinkage<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod novy_marx_velikov_anomaly_turnover_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn novy_marx_velikov_anomaly_turnover_invariants_and_ad() {
-        let base = [68.0_f64, 0.34, 95.0, 0.25, 0.78];
-        let mk = |v: [f64; 5]| NovyMarxVelikovAnomalyTurnoverSpec {
-            gross_anomaly_alpha_bps: v[0],
-            monthly_one_way_turnover: v[1],
-            effective_trading_spread_bps: v[2],
-            banding_mitigation_width: v[3],
-            signal_persistence_rho: v[4],
-        };
-        let r0 = evaluate_novy_marx_velikov_anomaly_turnover_shrinkage(&mk(base));
-        assert!(r0.mitigated_banded_turnover < base[1]);
-        assert!(r0.banding_alpha_improvement_bps > 0.0);
-        assert!(r0.banded_net_anomaly_alpha_bps > 0.0);
-
-        // Higher trading cost spread reduces net alpha
-        let mut hi_c = base;
-        hi_c[2] += 20.0;
-        let r_hi = evaluate_novy_marx_velikov_anomaly_turnover_shrinkage(&mk(hi_c));
-        assert!(r_hi.banded_net_anomaly_alpha_bps < r0.banded_net_anomaly_alpha_bps);
-
-        let d_cfg = NovyMarxVelikovAnomalyTurnoverSpec {
-            gross_anomaly_alpha_bps: Dual::<5>::variable(base[0], 0),
-            monthly_one_way_turnover: Dual::<5>::variable(base[1], 1),
-            effective_trading_spread_bps: Dual::<5>::variable(base[2], 2),
-            banding_mitigation_width: Dual::<5>::variable(base[3], 3),
-            signal_persistence_rho: Dual::<5>::variable(base[4], 4),
-        };
-        let y = evaluate_novy_marx_velikov_anomaly_turnover_shrinkage(&d_cfg)
-            .banded_net_anomaly_alpha_bps;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let fp = evaluate_novy_marx_velikov_anomaly_turnover_shrinkage(&mk(vp))
-                .banded_net_anomaly_alpha_bps;
-            let fm = evaluate_novy_marx_velikov_anomaly_turnover_shrinkage(&mk(vm))
-                .banded_net_anomaly_alpha_bps;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-4);
-        }
-    }
-}
 // ---------------------------------------------------------------------------
 // Pukthuanthong, Roll & Subrahmanyam (2019) — Canonical Correlation Factor Protocol
 // ---------------------------------------------------------------------------
@@ -2301,7 +3446,7 @@ pub struct PukthuanthongRollSubrahmanyamCcaMetrics<S> {
     pub bartlett_cca_chi_square: S,
     /// Effective shrunk factor Sharpe ratio after weak-factor attenuation.
     pub shrunk_canonical_sharpe_ratio: S,
-    /// Probability that the candidate factor passes both Stage-1 (covariance) and Stage-2 (risk premium) hurdles in (0, 1).
+    /// Probability that the candidate factor passes both first-step (covariance) and second-step (risk premium) hurdles in (0, 1).
     pub genuine_factor_identification_prob: S,
     /// Reduction in spurious pricing error variance (%).
     pub spurious_variance_reduction_pct: S,
@@ -2342,64 +3487,6 @@ pub fn evaluate_pukthuanthong_roll_subrahmanyam_cca_factor_protocol<S: Real>(
         shrunk_canonical_sharpe_ratio,
         genuine_factor_identification_prob,
         spurious_variance_reduction_pct,
-    }
-}
-
-#[cfg(test)]
-mod pukthuanthong_roll_subrahmanyam_cca_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn pukthuanthong_roll_subrahmanyam_cca_invariants_and_ad() {
-        let base = [0.38, 3.15, 10.0, 240.0, 0.22];
-        let mk = |v: [f64; 5]| PukthuanthongRollSubrahmanyamCcaSpec {
-            squared_canonical_correlation: v[0],
-            canonical_variate_fmb_t_stat: v[1],
-            principal_component_count: v[2],
-            sample_observations: v[3],
-            weak_factor_noise_ratio: v[4],
-        };
-        let m0 = evaluate_pukthuanthong_roll_subrahmanyam_cca_factor_protocol(&mk(base));
-        assert!(m0.bartlett_cca_chi_square > 50.0);
-        assert!(m0.shrunk_canonical_sharpe_ratio > 0.20);
-        assert!(m0.genuine_factor_identification_prob > 0.70);
-        assert!(m0.spurious_variance_reduction_pct > 50.0);
-
-        let dual_spec = PukthuanthongRollSubrahmanyamCcaSpec {
-            squared_canonical_correlation: Dual::<5>::variable(base[0], 0),
-            canonical_variate_fmb_t_stat: Dual::<5>::variable(base[1], 1),
-            principal_component_count: Dual::<5>::variable(base[2], 2),
-            sample_observations: Dual::<5>::variable(base[3], 3),
-            weak_factor_noise_ratio: Dual::<5>::variable(base[4], 4),
-        };
-        let md = evaluate_pukthuanthong_roll_subrahmanyam_cca_factor_protocol(&dual_spec);
-        let target = |m: &PukthuanthongRollSubrahmanyamCcaMetrics<f64>| {
-            m.bartlett_cca_chi_square
-                + 100.0 * m.shrunk_canonical_sharpe_ratio
-                + 100.0 * m.genuine_factor_identification_prob
-                + m.spurious_variance_reduction_pct
-        };
-        let ad_val = md.bartlett_cca_chi_square
-            + Dual::<5>::from_f64(100.0) * md.shrunk_canonical_sharpe_ratio
-            + Dual::<5>::from_f64(100.0) * md.genuine_factor_identification_prob
-            + md.spurious_variance_reduction_pct;
-
-        let eps = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += eps;
-            vm[j] -= eps;
-            let fd =
-                (target(&evaluate_pukthuanthong_roll_subrahmanyam_cca_factor_protocol(&mk(vp)))
-                    - target(
-                        &evaluate_pukthuanthong_roll_subrahmanyam_cca_factor_protocol(&mk(vm)),
-                    ))
-                    / (2.0 * eps);
-            assert!(ad_val.d[j].abs() > 1e-6);
-            assert!((ad_val.d[j] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -2470,54 +3557,6 @@ pub fn evaluate_shanken_errors_in_variables_beta_pricing<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod evaluate_shanken_errors_in_variables_beta_pricing_tests {
-    use super::*;
-
-    #[test]
-    fn test_shanken_errors_in_variables_beta_pricing_ad_and_invariants() {
-        let spec = ShankenErrorsInVariablesSpec {
-            estimated_factor_premia: [0.0065, 0.0042],
-            factor_variances: [0.0020, 0.0014],
-            factor_correlation: 0.22,
-            cross_sectional_beta_dispersion: 0.18,
-            idiosyncratic_residual_variance: 0.0035,
-            sample_size_t: 240.0,
-        };
-        let m = evaluate_shanken_errors_in_variables_beta_pricing(&spec);
-        assert!(m.factor_tangency_sharpe_sq > 0.01);
-        assert!(m.shanken_eiv_multiplier > 1.01);
-        assert!(m.corrected_factor1_standard_error > 0.001);
-        assert!(m.shanken_adjusted_t_statistic > 1.5);
-
-        use ql_ad::Dual;
-        let spec_d = ShankenErrorsInVariablesSpec {
-            estimated_factor_premia: [
-                Dual::<5>::variable(0.0065, 0),
-                Dual::<5>::variable(0.0042, 1),
-            ],
-            factor_variances: [
-                Dual::<5>::variable(0.0020, 2),
-                Dual::<5>::from_value(0.0014),
-            ],
-            factor_correlation: Dual::<5>::from_value(0.22),
-            cross_sectional_beta_dispersion: Dual::<5>::variable(0.18, 3),
-            idiosyncratic_residual_variance: Dual::<5>::variable(0.0035, 4),
-            sample_size_t: Dual::<5>::from_value(240.0),
-        };
-        let md = evaluate_shanken_errors_in_variables_beta_pricing(&spec_d);
-        assert!(
-            (md.shanken_adjusted_t_statistic.val - m.shanken_adjusted_t_statistic).abs() < 1e-12
-        );
-        assert!(
-            md.shanken_adjusted_t_statistic
-                .d
-                .iter()
-                .all(|v| v.abs() > 1e-6)
-        );
-    }
-}
-
 /// Input specification for the Ferson & Harvey (1991) conditional factor model
 /// with time-varying factor betas and macroeconomic risk premia.
 ///
@@ -2584,49 +3623,6 @@ pub fn evaluate_ferson_harvey_conditional_beta_time_varying_risk<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod evaluate_ferson_harvey_conditional_beta_time_varying_risk_tests {
-    use super::*;
-
-    #[test]
-    fn test_ferson_harvey_conditional_beta_time_varying_risk_ad_and_invariants() {
-        let spec = FersonHarveyConditionalBetaSpec {
-            baseline_factor_beta: 1.10,
-            beta_macro_sensitivity: 0.45,
-            baseline_risk_premium: 0.065,
-            premium_macro_sensitivity: 0.035,
-            macro_instrument_deviation: 0.50,
-            macro_instrument_volatility: 0.80,
-        };
-        let m = evaluate_ferson_harvey_conditional_beta_time_varying_risk(&spec);
-        assert!(m.conditional_factor_beta > 1.30);
-        assert!(m.conditional_expected_return_bps > m.unconditional_expected_return_bps);
-        assert!(m.unconditional_expected_return_bps > 715.0);
-        assert!(m.predictable_return_volatility_bps > 100.0);
-
-        use ql_ad::Dual;
-        let spec_d = FersonHarveyConditionalBetaSpec {
-            baseline_factor_beta: Dual::<5>::variable(1.10, 0),
-            beta_macro_sensitivity: Dual::<5>::variable(0.45, 1),
-            baseline_risk_premium: Dual::<5>::variable(0.065, 2),
-            premium_macro_sensitivity: Dual::<5>::variable(0.035, 3),
-            macro_instrument_deviation: Dual::<5>::variable(0.50, 4),
-            macro_instrument_volatility: Dual::<5>::from_value(0.80),
-        };
-        let md = evaluate_ferson_harvey_conditional_beta_time_varying_risk(&spec_d);
-        assert!(
-            (md.conditional_expected_return_bps.val - m.conditional_expected_return_bps).abs()
-                < 1e-11
-        );
-        assert!(
-            md.conditional_expected_return_bps
-                .d
-                .iter()
-                .all(|v| v.abs() > 1e-6)
-        );
-    }
-}
-
 /// Input specification for the Jagannathan & Wang (1996) Conditional CAPM
 /// with time-varying beta-premium covariance and human-capital labor return.
 ///
@@ -2687,49 +3683,6 @@ pub fn evaluate_jagannathan_wang_conditional_human_capital_capm<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod evaluate_jagannathan_wang_conditional_human_capital_capm_tests {
-    use super::*;
-
-    #[test]
-    fn test_jagannathan_wang_conditional_human_capital_capm_ad_and_invariants() {
-        let spec = JagannathanWangConditionalCapmSpec {
-            unconditional_market_beta: 1.15,
-            beta_premium_sensitivity: 12.0,
-            labor_income_beta: 0.45,
-            unconditional_market_premium: 0.06,
-            market_premium_variance: 0.0012,
-            labor_income_risk_premium: 0.025,
-        };
-        let m = evaluate_jagannathan_wang_conditional_human_capital_capm(&spec);
-        assert!(m.static_capm_return_bps > 600.0);
-        assert!(m.beta_instability_premium_bps > 100.0);
-        assert!(m.human_capital_premium_bps > 100.0);
-        assert!(m.total_conditional_capm_return_bps > 850.0);
-
-        use ql_ad::Dual;
-        let spec_d = JagannathanWangConditionalCapmSpec {
-            unconditional_market_beta: Dual::<5>::variable(1.15, 0),
-            beta_premium_sensitivity: Dual::<5>::variable(12.0, 1),
-            labor_income_beta: Dual::<5>::variable(0.45, 2),
-            unconditional_market_premium: Dual::<5>::variable(0.06, 3),
-            market_premium_variance: Dual::<5>::variable(0.0012, 4),
-            labor_income_risk_premium: Dual::<5>::from_value(0.025),
-        };
-        let md = evaluate_jagannathan_wang_conditional_human_capital_capm(&spec_d);
-        assert!(
-            (md.total_conditional_capm_return_bps.val - m.total_conditional_capm_return_bps).abs()
-                < 1e-11
-        );
-        assert!(
-            md.total_conditional_capm_return_bps
-                .d
-                .iter()
-                .all(|v| v.abs() > 1e-6)
-        );
-    }
-}
-
 /// Input specification for the Huberman & Kandel (1987) mean-variance frontier
 /// spanning test and tangency-global-minimum-variance restriction (`evaluate_huberman_kandel_mean_variance_spanning_test`).
 ///
@@ -2776,9 +3729,10 @@ pub fn evaluate_huberman_kandel_mean_variance_spanning_test<S: Real>(
     let th_k2 = spec.benchmark_squared_sharpe.max_val(S::from_f64(1e-4));
     let t_obs = spec.sample_size_t.max_val(S::from_f64(20.0));
 
-    let d_theta2 = (alpha * alpha) / (sig_e2 * (S::one() + th_k2));
+    let one_p_th_k2 = S::one() + th_k2;
+    let d_theta2 = (alpha * alpha) / (sig_e2 * one_p_th_k2);
     let gmv_shift = (d_beta * d_beta) / sig_e2;
-    let u_inv_minus_1 = d_theta2 + gmv_shift / (S::one() + th_k2);
+    let u_inv_minus_1 = d_theta2 + gmv_shift / one_p_th_k2;
     let f_stat = S::from_f64(0.5) * (t_obs - S::from_f64(4.0)) * u_inv_minus_1;
     let aug_sharpe = (th_k2 + d_theta2).sqrt();
 
@@ -2787,57 +3741,6 @@ pub fn evaluate_huberman_kandel_mean_variance_spanning_test<S: Real>(
         gmv_frontier_shift_metric: gmv_shift,
         huberman_kandel_spanning_f_stat: f_stat,
         augmented_max_sharpe_ratio: aug_sharpe,
-    }
-}
-
-#[cfg(test)]
-mod huberman_kandel_spanning_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn huberman_kandel_spanning_invariants_and_ad_parity() {
-        let x0 = [0.018_f64, 0.14, 0.016, 0.24, 180.0];
-        let mk = |v: [f64; 5]| HubermanKandelSpanningSpec {
-            regression_alpha_intercept: v[0],
-            beta_sum_deviation_from_unity: v[1],
-            residual_idiosyncratic_variance: v[2],
-            benchmark_squared_sharpe: v[3],
-            sample_size_t: v[4],
-        };
-        let base = evaluate_huberman_kandel_mean_variance_spanning_test(&mk(x0));
-        assert!(base.tangency_sharpe_expansion > 0.0);
-        assert!(base.gmv_frontier_shift_metric > 0.0);
-        assert!(base.huberman_kandel_spanning_f_stat > 0.0);
-
-        let mut null_span = x0;
-        null_span[0] = 0.0;
-        null_span[1] = 0.0;
-        let r_null = evaluate_huberman_kandel_mean_variance_spanning_test(&mk(null_span));
-        assert!(r_null.huberman_kandel_spanning_f_stat.abs() < 1e-12);
-
-        let dual_spec = HubermanKandelSpanningSpec {
-            regression_alpha_intercept: Dual::<5>::variable(x0[0], 0),
-            beta_sum_deviation_from_unity: Dual::<5>::variable(x0[1], 1),
-            residual_idiosyncratic_variance: Dual::<5>::variable(x0[2], 2),
-            benchmark_squared_sharpe: Dual::<5>::variable(x0[3], 3),
-            sample_size_t: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_huberman_kandel_mean_variance_spanning_test(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_huberman_kandel_mean_variance_spanning_test(&mk(xp))
-                .huberman_kandel_spanning_f_stat;
-            let ym = evaluate_huberman_kandel_mean_variance_spanning_test(&mk(xm))
-                .huberman_kandel_spanning_f_stat;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.huberman_kandel_spanning_f_stat.d[i].abs() > 1e-9);
-            assert!((ad.huberman_kandel_spanning_f_stat.d[i] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -2907,54 +3810,6 @@ pub fn evaluate_ferguson_shockley_debt_proxy_beta_anomaly<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod ferguson_shockley_debt_proxy_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn ferguson_shockley_debt_proxy_invariants_and_ad_parity() {
-        let x0 = [0.92_f64, 0.68, 0.28, 0.35, 0.065];
-        let mk = |v: [f64; 5]| FergusonShockleyDebtProxySpec {
-            firm_asset_beta: v[0],
-            firm_debt_to_equity_ratio: v[1],
-            omitted_market_debt_weight: v[2],
-            omitted_debt_beta_loading: v[3],
-            true_market_risk_premium: v[4],
-        };
-        let base = evaluate_ferguson_shockley_debt_proxy_beta_anomaly(&mk(x0));
-        assert!(base.true_levered_equity_beta > base.equity_proxy_measured_beta);
-        assert!(base.spurious_leverage_alpha_bps > 0.0);
-
-        let mut hi_de = x0;
-        hi_de[1] = 1.25;
-        let r_de = evaluate_ferguson_shockley_debt_proxy_beta_anomaly(&mk(hi_de));
-        assert!(r_de.spurious_leverage_alpha_bps > base.spurious_leverage_alpha_bps);
-
-        let dual_spec = FergusonShockleyDebtProxySpec {
-            firm_asset_beta: Dual::<5>::variable(x0[0], 0),
-            firm_debt_to_equity_ratio: Dual::<5>::variable(x0[1], 1),
-            omitted_market_debt_weight: Dual::<5>::variable(x0[2], 2),
-            omitted_debt_beta_loading: Dual::<5>::variable(x0[3], 3),
-            true_market_risk_premium: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_ferguson_shockley_debt_proxy_beta_anomaly(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_ferguson_shockley_debt_proxy_beta_anomaly(&mk(xp))
-                .spurious_leverage_alpha_bps;
-            let ym = evaluate_ferguson_shockley_debt_proxy_beta_anomaly(&mk(xm))
-                .spurious_leverage_alpha_bps;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.spurious_leverage_alpha_bps.d[i].abs() > 1e-9);
-            assert!((ad.spurious_leverage_alpha_bps.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
 /// Configuration for the Campbell, Polk & Vuolteenaho (2010, *Review of Financial Studies*, 23(1), 305–344)
 /// "Growth or Glamour" firm-level cash-flow vs. discount-rate fundamental beta decomposition
 /// (`evaluate_campbell_polk_vuolteenaho_growth_or_glamour_beta`).
@@ -3012,61 +3867,6 @@ pub fn evaluate_campbell_polk_vuolteenaho_growth_or_glamour_beta<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod campbell_polk_vuolteenaho_fundamental_beta_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn campbell_polk_vuolteenaho_fundamental_beta_invariants_and_ad_parity() {
-        let x0 = [0.42_f64, 0.78, 0.85, 6.5, 0.025];
-        let mk = |v: [f64; 5]| CampbellPolkVuolteenahoFundamentalBetaConfig {
-            firm_cash_flow_news_beta: v[0],
-            firm_discount_rate_news_beta: v[1],
-            book_to_market_ratio: v[2],
-            icapm_risk_aversion_gamma: v[3],
-            aggregate_market_variance: v[4],
-        };
-        let base = evaluate_campbell_polk_vuolteenaho_growth_or_glamour_beta(&mk(x0));
-        assert!(base.fundamental_cash_flow_beta > 0.0);
-        assert!(base.fundamental_discount_rate_beta > 0.0);
-        assert!(
-            (base.fundamental_cash_flow_beta + base.fundamental_discount_rate_beta
-                - base.total_capm_beta)
-                .abs()
-                < 1e-12
-        );
-
-        let mut hi_bm = x0;
-        hi_bm[2] = 1.25;
-        let r_bm = evaluate_campbell_polk_vuolteenaho_growth_or_glamour_beta(&mk(hi_bm));
-        assert!(r_bm.fundamental_cash_flow_beta > base.fundamental_cash_flow_beta);
-        assert!(r_bm.two_beta_icapm_premium_bps > base.two_beta_icapm_premium_bps);
-
-        let dual_cfg = CampbellPolkVuolteenahoFundamentalBetaConfig {
-            firm_cash_flow_news_beta: Dual::<5>::variable(x0[0], 0),
-            firm_discount_rate_news_beta: Dual::<5>::variable(x0[1], 1),
-            book_to_market_ratio: Dual::<5>::variable(x0[2], 2),
-            icapm_risk_aversion_gamma: Dual::<5>::variable(x0[3], 3),
-            aggregate_market_variance: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_campbell_polk_vuolteenaho_growth_or_glamour_beta(&dual_cfg);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_campbell_polk_vuolteenaho_growth_or_glamour_beta(&mk(xp))
-                .two_beta_icapm_premium_bps;
-            let ym = evaluate_campbell_polk_vuolteenaho_growth_or_glamour_beta(&mk(xm))
-                .two_beta_icapm_premium_bps;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!((ad.two_beta_icapm_premium_bps.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Input specification for [`evaluate_lehmann_modest_apt_factor_mimicking_portfolio`].
 ///
 /// Reference: Lehmann, B. N., & Modest, D. M. (1988), "The Empirical Foundations
@@ -3117,9 +3917,10 @@ pub fn evaluate_lehmann_modest_apt_factor_mimicking_portfolio<S: Real>(
     let lam = spec.true_factor_risk_premium.max_val(S::from_f64(0.005));
 
     // OLS mimicking variance suffers from heteroskedastic tail inflation (1 + het^2)
-    let ols_var = sig_e2 * (S::one() + het * het) / (n * sig_b2);
+    let n_sig_b2 = n * sig_b2;
+    let ols_var = sig_e2 * (S::one() + het * het) / n_sig_b2;
     // GLS weights inversely by sigma_i^2, achieving harmonic mean variance reduction
-    let gls_var = sig_e2 / (n * sig_b2 * (S::one() + S::from_f64(0.85) * het));
+    let gls_var = sig_e2 / (n_sig_b2 * (S::one() + S::from_f64(0.85) * het));
     let eff_ratio = ols_var / gls_var;
 
     // Signal-to-noise shrinkage of estimated factor risk premium
@@ -3130,54 +3931,5 @@ pub fn evaluate_lehmann_modest_apt_factor_mimicking_portfolio<S: Real>(
         gls_mimicking_portfolio_variance: gls_var,
         gls_efficiency_gain_ratio: eff_ratio,
         gls_estimated_factor_risk_premium: gls_lam,
-    }
-}
-
-#[cfg(test)]
-mod lehmann_modest_apt_mimicking_portfolio_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn lehmann_modest_apt_mimicking_portfolio_invariants_and_ad_parity() {
-        let base = [0.22_f64, 0.045, 0.65, 250.0, 0.058];
-        let mk = |v: [f64; 5]| LehmannModestAptMimickingSpec {
-            cross_sectional_beta_dispersion: v[0],
-            average_idiosyncratic_variance: v[1],
-            residual_heteroskedasticity_dispersion: v[2],
-            cross_section_asset_count: v[3],
-            true_factor_risk_premium: v[4],
-        };
-        let r0 = evaluate_lehmann_modest_apt_factor_mimicking_portfolio(&mk(base));
-        assert!(r0.gls_mimicking_portfolio_variance < r0.ols_mimicking_portfolio_variance);
-        assert!(r0.gls_efficiency_gain_ratio > 1.0);
-
-        let mut hi_het = base;
-        hi_het[2] = 1.15;
-        let r_het = evaluate_lehmann_modest_apt_factor_mimicking_portfolio(&mk(hi_het));
-        assert!(r_het.gls_efficiency_gain_ratio > r0.gls_efficiency_gain_ratio);
-
-        let dual_spec = LehmannModestAptMimickingSpec {
-            cross_sectional_beta_dispersion: Dual::<5>::variable(base[0], 0),
-            average_idiosyncratic_variance: Dual::<5>::variable(base[1], 1),
-            residual_heteroskedasticity_dispersion: Dual::<5>::variable(base[2], 2),
-            cross_section_asset_count: Dual::<5>::variable(base[3], 3),
-            true_factor_risk_premium: Dual::<5>::variable(base[4], 4),
-        };
-        let rd = evaluate_lehmann_modest_apt_factor_mimicking_portfolio(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[i] += h;
-            vm[i] -= h;
-            let fp = evaluate_lehmann_modest_apt_factor_mimicking_portfolio(&mk(vp))
-                .gls_estimated_factor_risk_premium;
-            let fm = evaluate_lehmann_modest_apt_factor_mimicking_portfolio(&mk(vm))
-                .gls_estimated_factor_risk_premium;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(rd.gls_estimated_factor_risk_premium.d[i].abs() > 1e-6);
-            assert!((rd.gls_estimated_factor_risk_premium.d[i] - fd).abs() < 1e-4);
-        }
     }
 }

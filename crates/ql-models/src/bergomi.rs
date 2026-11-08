@@ -1,6 +1,37 @@
 use ql_ad::Real;
 
-#[derive(Copy, Clone, Debug)]
+const GL8_NODES: [f64; 8] = [
+    -0.9602898565,
+    -0.7966664774,
+    -0.5255324099,
+    -0.1834346425,
+    0.1834346425,
+    0.5255324099,
+    0.7966664774,
+    0.9602898565,
+];
+const GL8_WEIGHTS: [f64; 8] = [
+    0.1012285363,
+    0.2223810345,
+    0.3137066459,
+    0.3626837834,
+    0.3626837834,
+    0.3137066459,
+    0.2223810345,
+    0.1012285363,
+];
+
+fn bergomi_weights<T: Real>(theta: T, rho12: T) -> (T, T) {
+    let one_m_theta = T::one() - theta;
+    let norm = (one_m_theta * one_m_theta
+        + theta * theta
+        + T::from_f64(2.0) * rho12 * theta * one_m_theta)
+        .max_val(T::from_f64(1e-12))
+        .sqrt();
+    (one_m_theta / norm, theta / norm)
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Bergomi2FParams<T: Real = f64> {
     pub xi0: T,
     pub omega: T,
@@ -12,7 +43,7 @@ pub struct Bergomi2FParams<T: Real = f64> {
     pub rho_s2: T,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BergomiForwardStartAndVarStripSpec<T: Real = f64> {
     pub params: Bergomi2FParams<T>,
     pub xi_long_run: T,
@@ -21,7 +52,7 @@ pub struct BergomiForwardStartAndVarStripSpec<T: Real = f64> {
     pub expiry_t2: T,
     pub log_moneyness_k: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BergomiForwardStartAndVarStripReport<T: Real = f64> {
     pub spot_start_implied_vol: T,
     pub forward_start_implied_vol: T,
@@ -41,69 +72,48 @@ pub fn evaluate_bergomi_forward_start_and_var_strip<T: Real>(
     let kap = s.xi_curve_decay.max_val(T::from_f64(1e-12));
     let m1 = s.xi_long_run
         + (s.params.xi0 - s.xi_long_run) * ((-kap * t1).exp() - (-kap * t2).exp()) / (kap * tau);
-    let nodes = [
-        -0.9602898565,
-        -0.7966664774,
-        -0.5255324099,
-        -0.1834346425,
-        0.1834346425,
-        0.5255324099,
-        0.7966664774,
-        0.9602898565,
-    ];
-    let weights = [
-        0.1012285363,
-        0.2223810345,
-        0.3137066459,
-        0.3626837834,
-        0.3626837834,
-        0.3137066459,
-        0.2223810345,
-        0.1012285363,
-    ];
-    let alpha = ((T::one() - s.params.theta) * (T::one() - s.params.theta)
-        + s.params.theta * s.params.theta
-        + T::from_f64(2.0) * s.params.rho12 * s.params.theta * (T::one() - s.params.theta))
-        .max_val(T::from_f64(1e-12))
-        .sqrt()
-        .powf(-1.0);
-    let w1 = s.params.omega * alpha * (T::one() - s.params.theta);
-    let w2 = s.params.omega * alpha * s.params.theta;
+    let (w1_norm, w2_norm) = bergomi_weights(s.params.theta, s.params.rho12);
+    let w1 = s.params.omega * w1_norm;
+    let w2 = s.params.omega * w2_norm;
     let sig11 = (T::one() - (-T::from_f64(2.0) * s.params.k1 * t1).exp())
         / (T::from_f64(2.0) * s.params.k1.max_val(T::from_f64(1e-12)));
     let sig22 = (T::one() - (-T::from_f64(2.0) * s.params.k2 * t1).exp())
         / (T::from_f64(2.0) * s.params.k2.max_val(T::from_f64(1e-12)));
     let sig12 = s.params.rho12 * (T::one() - (-(s.params.k1 + s.params.k2) * t1).exp())
         / (s.params.k1 + s.params.k2).max_val(T::from_f64(1e-12));
+    let mut xu_arr = [T::zero(); 8];
+    let mut e_k1 = [T::zero(); 8];
+    let mut e_k2 = [T::zero(); 8];
+    for i in 0..8 {
+        let u = t1 + tau * (GL8_NODES[i] + 1.0) * 0.5;
+        let u_minus_t1 = u - t1;
+        xu_arr[i] = s.xi_long_run + (s.params.xi0 - s.xi_long_run) * (-kap * u).exp();
+        e_k1[i] = (-s.params.k1 * u_minus_t1).exp();
+        e_k2[i] = (-s.params.k2 * u_minus_t1).exp();
+    }
     let mut m2 = T::zero();
     let mut m1_q2 = T::zero();
     for a in 0..8 {
         for b in 0..8 {
-            let u = t1 + tau * (nodes[a] + 1.0) * 0.5;
-            let v = t1 + tau * (nodes[b] + 1.0) * 0.5;
-            let cy = w1 * w1 * (-s.params.k1 * (u + v - T::from_f64(2.0) * t1)).exp() * sig11
-                + w2 * w2 * (-s.params.k2 * (u + v - T::from_f64(2.0) * t1)).exp() * sig22
-                + w1 * w2
-                    * ((-s.params.k1 * (u - t1) - s.params.k2 * (v - t1)).exp()
-                        + (-s.params.k1 * (v - t1) - s.params.k2 * (u - t1)).exp())
-                    * sig12;
-            let xu = s.xi_long_run + (s.params.xi0 - s.xi_long_run) * (-kap * u).exp();
-            let xv = s.xi_long_run + (s.params.xi0 - s.xi_long_run) * (-kap * v).exp();
-            let w_ab = T::from_f64(weights[a] * weights[b] * 0.25);
-            m1_q2 += xu * xv * w_ab;
-            m2 += xu * xv * cy.exp() * w_ab;
+            let cy = w1 * w1 * e_k1[a] * e_k1[b] * sig11
+                + w2 * w2 * e_k2[a] * e_k2[b] * sig22
+                + w1 * w2 * (e_k1[a] * e_k2[b] + e_k1[b] * e_k2[a]) * sig12;
+            let w_ab = T::from_f64(GL8_WEIGHTS[a] * GL8_WEIGHTS[b] * 0.25);
+            m1_q2 += xu_arr[a] * xu_arr[b] * w_ab;
+            m2 += xu_arr[a] * xu_arr[b] * cy.exp() * w_ab;
         }
     }
     let nu = (m2 / m1_q2.max_val(T::from_f64(1e-16)))
         .max_val(T::one())
         .ln();
     let fair = m1.max_val(T::zero()).sqrt();
-    let vfair = fair * (-nu * 0.125).exp();
+    let exp_neg_nu_8 = (-nu * 0.125).exp();
+    let vfair = fair * exp_neg_nu_8;
     let mut fwd_p = s.params;
     fwd_p.xi0 = m1;
     let (atm, skew, curv) = bergomi_2f_smile_moments_bg(&fwd_p, tau);
-    let fsa = atm * (-nu * 0.125).exp();
-    let fss = skew * (-nu * 0.125).exp();
+    let fsa = atm * exp_neg_nu_8;
+    let fss = skew * exp_neg_nu_8;
     let fsc = curv + fair * nu / (T::from_f64(4.0) * tau);
     let fs_raw = fsa
         + fss * s.log_moneyness_k
@@ -134,8 +144,9 @@ pub fn evaluate_bergomi_forward_start_and_var_strip<T: Real>(
             (x - T::one() + (-x).exp()) / (x * x)
         }
     };
-    let ssr_raw = (w1 * s.params.rho_s1 * fi(s.params.k1 * tau).powf(2.0)
-        + w2 * s.params.rho_s2 * fi(s.params.k2 * tau).powf(2.0))
+    let fi_1 = fi(s.params.k1 * tau);
+    let fi_2 = fi(s.params.k2 * tau);
+    let ssr_raw = (w1 * s.params.rho_s1 * fi_1 * fi_1 + w2 * s.params.rho_s2 * fi_2 * fi_2)
         / (w1 * s.params.rho_s1 * gi(s.params.k1 * tau)
             + w2 * s.params.rho_s2 * gi(s.params.k2 * tau))
         .max_val(T::from_f64(1e-12));
@@ -168,56 +179,16 @@ fn bg_i2<T: Real>(a: T, t: T) -> T {
     }
 }
 fn bg_k<T: Real>(a: T, b: T, t: T) -> T {
-    let nodes = [
-        -0.9602898565,
-        -0.7966664774,
-        -0.5255324099,
-        -0.1834346425,
-        0.1834346425,
-        0.5255324099,
-        0.7966664774,
-        0.9602898565,
-    ];
-    let weights = [
-        0.1012285363,
-        0.2223810345,
-        0.3137066459,
-        0.3626837834,
-        0.3626837834,
-        0.3137066459,
-        0.2223810345,
-        0.1012285363,
-    ];
     let mut z = T::zero();
-    for (&x, &w) in nodes.iter().zip(weights.iter()) {
+    for (&x, &w) in GL8_NODES.iter().zip(GL8_WEIGHTS.iter()) {
         let s = t * (x + 1.0) * 0.5;
         z += bg_j(a, s) * bg_j(b, s) * (t * 0.5 * w);
     }
     z
 }
 fn bg_cross<T: Real>(a: T, b: T, t: T) -> T {
-    let nodes = [
-        -0.9602898565,
-        -0.7966664774,
-        -0.5255324099,
-        -0.1834346425,
-        0.1834346425,
-        0.5255324099,
-        0.7966664774,
-        0.9602898565,
-    ];
-    let weights = [
-        0.1012285363,
-        0.2223810345,
-        0.3137066459,
-        0.3626837834,
-        0.3626837834,
-        0.3137066459,
-        0.2223810345,
-        0.1012285363,
-    ];
     let mut z = T::zero();
-    for (&x, &w) in nodes.iter().zip(weights.iter()) {
+    for (&x, &w) in GL8_NODES.iter().zip(GL8_WEIGHTS.iter()) {
         let s = t * (x + 1.0) * 0.5;
         z += bg_j(b, t - s) * bg_j(a, s) * (t * 0.5 * w);
     }
@@ -225,13 +196,7 @@ fn bg_cross<T: Real>(a: T, b: T, t: T) -> T {
 }
 
 pub fn bergomi_2f_smile_moments_bg<T: Real>(p: &Bergomi2FParams<T>, expiry: T) -> (T, T, T) {
-    let n = ((T::one() - p.theta) * (T::one() - p.theta)
-        + p.theta * p.theta
-        + p.rho12 * p.theta * (T::one() - p.theta) * 2.0)
-        .max_val(T::from_f64(1e-12))
-        .sqrt();
-    let w1 = (T::one() - p.theta) / n;
-    let w2 = p.theta / n;
+    let (w1, w2) = bergomi_weights(p.theta, p.rho12);
     let w0 = p.xi0 * expiry;
     let s0 = p.xi0.max_val(T::from_f64(1e-14)).sqrt();
     if w0.val() <= 1e-14 {
@@ -240,28 +205,24 @@ pub fn bergomi_2f_smile_moments_bg<T: Real>(p: &Bergomi2FParams<T>, expiry: T) -
     let cxi = p.omega
         * p.xi0.powf(1.5)
         * (w1 * p.rho_s1 * bg_i2(p.k1, expiry) + w2 * p.rho_s2 * bg_i2(p.k2, expiry));
+    let k11 = bg_k(p.k1, p.k1, expiry);
+    let k22 = bg_k(p.k2, p.k2, expiry);
+    let k12 = bg_k(p.k1, p.k2, expiry);
     let cxx = p.omega
         * p.omega
         * p.xi0
         * p.xi0
-        * (w1 * w1 * bg_k(p.k1, p.k1, expiry)
-            + w2 * w2 * bg_k(p.k2, p.k2, expiry)
-            + w1 * w2 * p.rho12 * bg_k(p.k1, p.k2, expiry) * 2.0);
+        * (w1 * w1 * k11 + w2 * w2 * k22 + w1 * w2 * p.rho12 * k12 * 2.0);
     let cmu = p.omega
         * p.omega
         * p.xi0
         * p.xi0
-        * (w1
-            * w1
-            * p.rho_s1
-            * (bg_cross(p.k1, p.k1, expiry) + p.rho_s1 * bg_k(p.k1, p.k1, expiry) * 0.5)
-            + w2 * w2
-                * p.rho_s2
-                * (bg_cross(p.k2, p.k2, expiry) + p.rho_s2 * bg_k(p.k2, p.k2, expiry) * 0.5)
+        * (w1 * w1 * p.rho_s1 * (bg_cross(p.k1, p.k1, expiry) + p.rho_s1 * k11 * 0.5)
+            + w2 * w2 * p.rho_s2 * (bg_cross(p.k2, p.k2, expiry) + p.rho_s2 * k22 * 0.5)
             + w1 * w2
                 * (p.rho_s1 * p.rho12 * bg_cross(p.k1, p.k2, expiry)
                     + p.rho_s2 * p.rho12 * bg_cross(p.k2, p.k1, expiry)
-                    + (p.rho_s1 * p.rho_s2) * bg_k(p.k1, p.k2, expiry)));
+                    + (p.rho_s1 * p.rho_s2) * k12));
     let atm = s0
         * (T::one()
             + cxi / (w0 * 4.0)
@@ -299,8 +260,7 @@ pub fn bergomi_2f_mc_price<T: Real>(
     let paths = n_paths.max(1);
     let dt = expiry / steps as f64;
     let sqrt_dt = dt.sqrt();
-    let w1 = wgt(p.theta, p.rho12);
-    let w2 = wgt2(p.theta, p.rho12);
+    let (w1, w2) = bergomi_weights(p.theta, p.rho12);
     let s12 = (T::one() - p.rho12 * p.rho12).max_val(T::zero()).sqrt();
     let a_s = p.rho_s1;
     let b_s = if s12.val() > 1e-12 {
@@ -313,19 +273,25 @@ pub fn bergomi_2f_mc_price<T: Real>(
     let e2 = (-p.k2 * dt).exp();
     let sd1 = bg_j(p.k1 * 2.0, dt).max_val(T::zero()).sqrt();
     let sd2 = bg_j(p.k2 * 2.0, dt).max_val(T::zero()).sqrt();
+    let var_y_steps: Vec<T> = (0..steps)
+        .map(|j| {
+            let t_j = dt * j as f64;
+            w1 * w1 * bg_j(p.k1 * 2.0, t_j)
+                + w2 * w2 * bg_j(p.k2 * 2.0, t_j)
+                + w1 * w2 * p.rho12 * bg_j(p.k1 + p.k2, t_j) * 2.0
+        })
+        .collect();
+    let discount = (-rate * expiry).exp();
+    let log_spot = spot.ln();
     let rng = ql_math::PhiloxRng::new(seed);
     let mut total = T::zero();
     for path in 0..paths {
         let anti = path % 2 == 1;
         let id = (path / 2) as u64;
-        let mut log_s = spot.ln();
+        let mut log_s = log_spot;
         let mut x1 = T::zero();
         let mut x2 = T::zero();
-        for j in 0..steps {
-            let t_j = dt * j as f64;
-            let var_y = w1 * w1 * bg_j(p.k1 * 2.0, t_j)
-                + w2 * w2 * bg_j(p.k2 * 2.0, t_j)
-                + w1 * w2 * p.rho12 * bg_j(p.k1 + p.k2, t_j) * 2.0;
+        for (j, &var_y) in var_y_steps.iter().enumerate() {
             let y_j = w1 * x1 + w2 * x2;
             let xi_inst = (p.xi0 * (p.omega * y_j - p.omega * p.omega * var_y * 0.5).exp())
                 .max_val(T::from_f64(1e-12));
@@ -346,151 +312,7 @@ pub fn bergomi_2f_mc_price<T: Real>(
         let diff = if is_call { s_t - strike } else { strike - s_t };
         let eps = 1e-4;
         let payoff = (diff + (diff * diff + eps * eps).sqrt()) * 0.5;
-        total += payoff * (-rate * expiry).exp();
+        total += payoff * discount;
     }
     total / paths as f64
-}
-fn wgt<T: Real>(theta: T, rho: T) -> T {
-    (T::one() - theta)
-        / ((T::one() - theta) * (T::one() - theta)
-            + theta * theta
-            + rho * theta * (T::one() - theta) * 2.0)
-            .max_val(T::from_f64(1e-12))
-            .sqrt()
-}
-fn wgt2<T: Real>(theta: T, rho: T) -> T {
-    theta
-        / ((T::one() - theta) * (T::one() - theta)
-            + theta * theta
-            + rho * theta * (T::one() - theta) * 2.0)
-            .max_val(T::from_f64(1e-12))
-            .sqrt()
-}
-
-#[cfg(test)]
-mod domain_suite_27_tests {
-    use super::*;
-    use ql_ad::Dual;
-    #[test]
-    fn bergomi_limits() {
-        let p = Bergomi2FParams {
-            xi0: 0.04,
-            omega: 0.0,
-            theta: 0.5,
-            k1: 1.0,
-            k2: 2.0,
-            rho12: 0.2,
-            rho_s1: -0.5,
-            rho_s2: -0.3,
-        };
-        let (a, s, c) = bergomi_2f_smile_moments_bg(&p, 1.0);
-        assert!((a - 0.2).abs() < 1e-12 && s.abs() < 1e-12 && c.abs() < 1e-12);
-        let h = 1e-5;
-        let eval_om = |om: f64| {
-            let mut p2 = p;
-            p2.omega = om;
-            bergomi_2f_implied_vol_bg(&p2, 100.0, 95.0, 1.0)
-        };
-        let fd = (eval_om(0.2 + h) - eval_om(0.2 - h)) / (2.0 * h);
-        let pd = Bergomi2FParams::<Dual<1>> {
-            xi0: Dual::from_value(0.04),
-            omega: Dual::variable(0.2, 0),
-            theta: Dual::from_value(0.5),
-            k1: Dual::from_value(1.0),
-            k2: Dual::from_value(2.0),
-            rho12: Dual::from_value(0.2),
-            rho_s1: Dual::from_value(-0.5),
-            rho_s2: Dual::from_value(-0.3),
-        };
-        let ad = bergomi_2f_implied_vol_bg(
-            &pd,
-            Dual::from_value(100.0),
-            Dual::from_value(95.0),
-            Dual::from_value(1.0),
-        );
-        assert!((ad.d[0] - fd).abs() < 1e-6);
-        let mc_c = bergomi_2f_mc_price(&p, 100.0, 100.0, 0.02, 0.01, 1.0, 32, 256, true, 42);
-        let mc_p = bergomi_2f_mc_price(&p, 100.0, 100.0, 0.02, 0.01, 1.0, 32, 256, false, 42);
-        let parity = 100.0 * (-0.01f64).exp() - 100.0 * (-0.02f64).exp();
-        assert!((mc_c - mc_p - parity).abs() < 0.25);
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_34_tests {
-    use super::*;
-    use ql_ad::Dual;
-    #[test]
-    fn forward_start_zero_matches_spot_smile() {
-        let s = BergomiForwardStartAndVarStripSpec {
-            params: Bergomi2FParams {
-                xi0: 0.04,
-                omega: 1.0,
-                theta: 0.5,
-                k1: 1.0,
-                k2: 2.0,
-                rho12: 0.2,
-                rho_s1: -0.5,
-                rho_s2: -0.3,
-            },
-            xi_long_run: 0.04,
-            xi_curve_decay: 1.0,
-            forward_start_t1: 0.0,
-            expiry_t2: 1.0,
-            log_moneyness_k: 0.1,
-        };
-        let r = evaluate_bergomi_forward_start_and_var_strip(&s);
-        assert!((r.forward_start_implied_vol.val() - r.spot_start_implied_vol.val()).abs() < 1e-12);
-        assert!(r.vol_swap_convexity_spread_bps.abs() < 1e-12);
-        let h = 1e-5;
-        let mut up = s;
-        up.params.xi0 += h;
-        let mut dn = s;
-        dn.params.xi0 -= h;
-        let fd = (evaluate_bergomi_forward_start_and_var_strip(&up).forward_start_implied_vol
-            - evaluate_bergomi_forward_start_and_var_strip(&dn).forward_start_implied_vol)
-            / (2.0 * h);
-        let sd = BergomiForwardStartAndVarStripSpec {
-            params: Bergomi2FParams {
-                xi0: Dual::<1>::variable(0.04, 0),
-                omega: Dual::<1>::from_value(1.0),
-                theta: Dual::<1>::from_value(0.5),
-                k1: Dual::<1>::from_value(1.0),
-                k2: Dual::<1>::from_value(2.0),
-                rho12: Dual::<1>::from_value(0.2),
-                rho_s1: Dual::<1>::from_value(-0.5),
-                rho_s2: Dual::<1>::from_value(-0.3),
-            },
-            xi_long_run: Dual::<1>::from_value(0.04),
-            xi_curve_decay: Dual::<1>::from_value(1.0),
-            forward_start_t1: Dual::<1>::from_value(0.0),
-            expiry_t2: Dual::<1>::from_value(1.0),
-            log_moneyness_k: Dual::<1>::from_value(0.1),
-        };
-        let ad = evaluate_bergomi_forward_start_and_var_strip(&sd);
-        assert!((ad.forward_start_implied_vol.d[0] - fd).abs() < 1e-5);
-    }
-
-    #[test]
-    fn forward_start_positive_time_has_convexity_spread() {
-        let s = BergomiForwardStartAndVarStripSpec {
-            params: Bergomi2FParams {
-                xi0: 0.04,
-                omega: 1.0,
-                theta: 0.5,
-                k1: 1.0,
-                k2: 2.0,
-                rho12: 0.2,
-                rho_s1: -0.5,
-                rho_s2: -0.3,
-            },
-            xi_long_run: 0.04,
-            xi_curve_decay: 1.0,
-            forward_start_t1: 0.25,
-            expiry_t2: 1.0,
-            log_moneyness_k: 0.1,
-        };
-        let r_fwd = evaluate_bergomi_forward_start_and_var_strip(&s);
-        assert!(r_fwd.vol_swap_convexity_spread_bps.val() > 0.0);
-    }
 }

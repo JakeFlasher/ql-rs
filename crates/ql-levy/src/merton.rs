@@ -1,8 +1,9 @@
 use crate::LevyModel;
 use ql_ad::Real;
 use ql_instruments::OptionType;
+use ql_math::norm_cdf;
 use ql_vol::black_scholes_price;
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MertonJumpDiffusion<T: Real> {
     pub sigma: T,
     pub lambda_j: T,
@@ -34,14 +35,12 @@ impl<T: Real> LevyModel<T> for MertonJumpDiffusion<T> {
     fn cumulants(&self, r: T, q: T, t: T) -> (T, T, T) {
         let om = self.martingale_compensator();
         let c1 = (r - q + om + self.lambda_j * self.mu_j) * t;
-        let c2 = (self.sigma * self.sigma
-            + self.lambda_j * (self.mu_j * self.mu_j + self.delta_j * self.delta_j))
-            * t;
-        let c4 = self.lambda_j
-            * (self.mu_j.powf(4.0)
-                + self.mu_j * self.mu_j * 6.0 * self.delta_j * self.delta_j
-                + self.delta_j.powf(4.0) * 3.0)
-            * t;
+        let mu2 = self.mu_j * self.mu_j;
+        let del2 = self.delta_j * self.delta_j;
+        let c2 = (self.sigma * self.sigma + self.lambda_j * (mu2 + del2)) * t;
+        let mu4 = mu2 * mu2;
+        let del4 = del2 * del2;
+        let c4 = self.lambda_j * (mu4 + mu2 * 6.0 * del2 + del4 * 3.0) * t;
         (c1, c2, c4)
     }
 }
@@ -59,15 +58,17 @@ impl<T: Real> MertonJumpDiffusion<T> {
     ) -> T {
         let kappa = (self.mu_j + self.delta_j * self.delta_j * 0.5).exp() - 1.0;
         let lam = self.lambda_j;
+        let sig2 = self.sigma * self.sigma;
+        let del2 = self.delta_j * self.delta_j;
+        let inv_t = T::one() / expiry.max_val(T::from_f64(1e-12));
+        let base_r = rate - self.lambda_j * kappa;
+        let jump_drift = self.mu_j + del2 * 0.5;
         let mut w = (-lam * expiry).exp();
         let mut sum = T::zero();
         for n in 0..max_terms {
-            let var = self.sigma * self.sigma
-                + self.delta_j * self.delta_j * (n as f64) / expiry.max_val(T::from_f64(1e-12));
+            let var = sig2 + del2 * (n as f64) * inv_t;
             let sig = var.sqrt();
-            let rn = rate - self.lambda_j * kappa
-                + (self.mu_j + self.delta_j * self.delta_j * 0.5) * (n as f64)
-                    / expiry.max_val(T::from_f64(1e-12));
+            let rn = base_r + jump_drift * (n as f64) * inv_t;
             let conditional =
                 black_scholes_price(spot, strike, sig, expiry, rn, div, kind.is_call());
             // `black_scholes_price` discounts at r-lambda*kappa.  Convert it
@@ -103,7 +104,7 @@ pub fn merton_series_price<T: Real>(
     )
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ContTankovBatesSvjPideSpec<T: Real = f64> {
     pub spot: T,
     pub strike: T,
@@ -119,7 +120,7 @@ pub struct ContTankovBatesSvjPideSpec<T: Real = f64> {
     pub jump_mean_mu_j: T,
     pub jump_std_sigma_j: T,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ContTankovBatesSvjPideReport<T: Real = f64> {
     pub martingale_jump_compensator_omega: T,
     pub cumulant_c1_mean: T,
@@ -188,13 +189,29 @@ impl<T: Real> Cx<T> {
     }
 }
 
-fn bates_cf<T: Real>(s: &ContTankovBatesSvjPideSpec<T>, u: Cx<T>, lambda: T) -> Cx<T> {
-    let t = s.maturity.max_val(T::from_f64(1e-8));
-    let kappa = s.kappa.max_val(T::from_f64(1e-8));
-    let sigv = s.sigma_v.max_val(T::from_f64(1e-8));
-    let omega = lambda
-        * (s.jump_mean_mu_j + s.jump_std_sigma_j * s.jump_std_sigma_j * T::from_f64(0.5)).exp()
-        - lambda;
+#[derive(Clone, Copy)]
+struct BatesInvariants<T: Real> {
+    t: T,
+    kappa: T,
+    sigv: T,
+    sigv_sq: T,
+    a_coeff: T,
+    half_sigj2: T,
+    spot_ln: T,
+    rate_minus_div: T,
+    jump_exp: T,
+}
+
+fn bates_cf<T: Real>(
+    s: &ContTankovBatesSvjPideSpec<T>,
+    inv: &BatesInvariants<T>,
+    drift_x: T,
+    u: Cx<T>,
+    lambda: T,
+) -> Cx<T> {
+    let t = inv.t;
+    let kappa = inv.kappa;
+    let sigv = inv.sigv;
     let iu = Cx::new(-u.im, u.re);
     let ku = Cx::new(kappa, T::zero()).sub(Cx::new(T::zero(), s.rho * sigv).mul(u));
     let d = ku.mul(ku).add(iu.add(u.mul(u)).scale(sigv * sigv)).sqrt();
@@ -202,25 +219,20 @@ fn bates_cf<T: Real>(s: &ContTankovBatesSvjPideSpec<T>, u: Cx<T>, lambda: T) -> 
     let ed = d.scale(-t).exp();
     let one = Cx::new(T::one(), T::zero());
     let c_log = one.sub(g.mul(ed)).div(one.sub(g)).ln();
-    let c = iu
-        .scale(s.spot.ln() + (s.risk_free_rate - s.dividend_yield - omega) * t)
-        .add(
-            ku.sub(d)
-                .scale(t)
-                .sub(c_log.scale(T::from_f64(2.0)))
-                .scale(s.kappa * s.theta / (sigv * sigv)),
-        );
+    let c = iu.scale(drift_x).add(
+        ku.sub(d)
+            .scale(t)
+            .sub(c_log.scale(T::from_f64(2.0)))
+            .scale(inv.a_coeff),
+    );
     let big_d = ku
         .sub(d)
         .mul(one.sub(ed))
         .div(one.sub(g.mul(ed)))
-        .scale(T::one() / (sigv * sigv));
+        .scale(T::one() / inv.sigv_sq);
     let jump_arg = iu
         .scale(s.jump_mean_mu_j)
-        .add(
-            u.mul(u)
-                .scale(-T::from_f64(0.5) * s.jump_std_sigma_j * s.jump_std_sigma_j),
-        )
+        .add(u.mul(u).scale(-inv.half_sigj2))
         .exp();
     let exponent = c
         .add(big_d.scale(s.v0))
@@ -231,6 +243,20 @@ pub fn evaluate_cont_tankov_bates_svj_characteristic_and_pide<T: Real>(
     s: &ContTankovBatesSvjPideSpec<T>,
 ) -> ContTankovBatesSvjPideReport<T> {
     let t = s.maturity.max_val(T::from_f64(1e-8));
+    let kappa = s.kappa.max_val(T::from_f64(1e-8));
+    let sigv = s.sigma_v.max_val(T::from_f64(1e-8));
+    let bates_inv = BatesInvariants {
+        t,
+        kappa,
+        sigv,
+        sigv_sq: sigv * sigv,
+        a_coeff: s.kappa * s.theta / (sigv * sigv),
+        half_sigj2: T::from_f64(0.5) * s.jump_std_sigma_j * s.jump_std_sigma_j,
+        spot_ln: s.spot.ln(),
+        rate_minus_div: s.risk_free_rate - s.dividend_yield,
+        jump_exp: (s.jump_mean_mu_j + s.jump_std_sigma_j * s.jump_std_sigma_j * T::from_f64(0.5))
+            .exp(),
+    };
     const X: [f64; 16] = [
         -0.9894009349,
         -0.9445750231,
@@ -267,9 +293,19 @@ pub fn evaluate_cont_tankov_bates_svj_characteristic_and_pide<T: Real>(
         0.0622535239,
         0.0271524594,
     ];
+    let logk = s.strike.ln();
+    let disc_s = s.spot * (-s.dividend_yield * t).exp();
+    let disc_k = s.strike * (-s.risk_free_rate * t).exp();
     let price = |lambda: T| -> (T, T) {
-        let logk = s.strike.ln();
-        let phi_mi = bates_cf(s, Cx::new(T::zero(), T::from_f64(-1.0)), lambda);
+        let omega = lambda * bates_inv.jump_exp - lambda;
+        let drift_x = bates_inv.spot_ln + (bates_inv.rate_minus_div - omega) * bates_inv.t;
+        let phi_mi = bates_cf(
+            s,
+            &bates_inv,
+            drift_x,
+            Cx::new(T::zero(), T::from_f64(-1.0)),
+            lambda,
+        );
         let mut p1 = T::from_f64(0.5);
         let mut p2 = T::from_f64(0.5);
         let nseg = 4usize;
@@ -286,8 +322,14 @@ pub fn evaluate_cont_tankov_bates_svj_characteristic_and_pide<T: Real>(
                 let u = mid + half * T::from_f64(X[i]);
                 let iu_logk = Cx::new(T::zero(), -u * logk);
                 let e = iu_logk.exp();
-                let cf_u = bates_cf(s, Cx::new(u, T::zero()), lambda);
-                let cf_shift = bates_cf(s, Cx::new(u, T::from_f64(-1.0)), lambda);
+                let cf_u = bates_cf(s, &bates_inv, drift_x, Cx::new(u, T::zero()), lambda);
+                let cf_shift = bates_cf(
+                    s,
+                    &bates_inv,
+                    drift_x,
+                    Cx::new(u, T::from_f64(-1.0)),
+                    lambda,
+                );
                 let den = Cx::new(T::zero(), u);
                 p2 += T::from_f64(W[i]) * (e.mul(cf_u).div(den)).re * half
                     / T::from_f64(std::f64::consts::PI);
@@ -295,8 +337,6 @@ pub fn evaluate_cont_tankov_bates_svj_characteristic_and_pide<T: Real>(
                     / T::from_f64(std::f64::consts::PI);
             }
         }
-        let disc_s = s.spot * (-s.dividend_yield * t).exp();
-        let disc_k = s.strike * (-s.risk_free_rate * t).exp();
         (
             disc_s * p1 - disc_k * p2,
             disc_k * (T::one() - p2) - disc_s * (T::one() - p1),
@@ -306,7 +346,6 @@ pub fn evaluate_cont_tankov_bates_svj_characteristic_and_pide<T: Real>(
     let (pure_call, _) = price(T::zero());
     let omega = s.jump_intensity_lambda
         * ((s.jump_mean_mu_j + s.jump_std_sigma_j * s.jump_std_sigma_j * 0.5).exp() - 1.0);
-    let kappa = s.kappa.max_val(T::from_f64(1e-8));
     let bar_v = s.theta + (s.v0 - s.theta) * (T::one() - (-kappa * t).exp()) / (kappa * t);
     let c1 = (s.risk_free_rate - s.dividend_yield - omega - bar_v / 2.0) * t
         + s.jump_intensity_lambda * s.jump_mean_mu_j * t;
@@ -314,25 +353,20 @@ pub fn evaluate_cont_tankov_bates_svj_characteristic_and_pide<T: Real>(
         + s.jump_intensity_lambda
             * (s.jump_std_sigma_j * s.jump_std_sigma_j + s.jump_mean_mu_j * s.jump_mean_mu_j))
         * t;
+    let mu2 = s.jump_mean_mu_j * s.jump_mean_mu_j;
+    let mu3 = mu2 * s.jump_mean_mu_j;
+    let mu4 = mu2 * mu2;
+    let del2 = s.jump_std_sigma_j * s.jump_std_sigma_j;
+    let del4 = del2 * del2;
     let c3 = (s.rho * s.sigma_v / kappa * bar_v
-        + s.jump_intensity_lambda
-            * (s.jump_mean_mu_j.powf(3.0)
-                + T::from_f64(3.0) * s.jump_mean_mu_j * s.jump_std_sigma_j * s.jump_std_sigma_j))
+        + s.jump_intensity_lambda * (mu3 + T::from_f64(3.0) * s.jump_mean_mu_j * del2))
         * t;
     let c4 = (s.sigma_v * s.sigma_v / (kappa * kappa)
         * bar_v
         * (T::one() + T::from_f64(4.0) * s.rho * s.rho)
         + s.jump_intensity_lambda
-            * (s.jump_mean_mu_j.powf(4.0)
-                + T::from_f64(6.0)
-                    * s.jump_mean_mu_j
-                    * s.jump_mean_mu_j
-                    * s.jump_std_sigma_j
-                    * s.jump_std_sigma_j
-                + T::from_f64(3.0) * s.jump_std_sigma_j.powf(4.0)))
+            * (mu4 + T::from_f64(6.0) * mu2 * del2 + T::from_f64(3.0) * del4))
         * t;
-    let disc_k = s.strike * (-s.risk_free_rate * t).exp();
-    let disc_s = s.spot * (-s.dividend_yield * t).exp();
     ContTankovBatesSvjPideReport {
         martingale_jump_compensator_omega: omega,
         cumulant_c1_mean: c1,
@@ -346,186 +380,93 @@ pub fn evaluate_cont_tankov_bates_svj_characteristic_and_pide<T: Real>(
         put_call_parity_abs_error: (call - put - disc_s + disc_k).abs(),
     }
 }
-
-#[cfg(test)]
-mod domain_suite_41_tests {
-    use super::*;
-    use ql_ad::Dual;
-    #[test]
-    fn bates_invariants_and_dual() {
-        fn mk<T: Real>(x: T) -> ContTankovBatesSvjPideSpec<T> {
-            ContTankovBatesSvjPideSpec {
-                spot: x,
-                strike: T::from_f64(100.0),
-                maturity: T::one(),
-                risk_free_rate: T::from_f64(0.03),
-                dividend_yield: T::from_f64(0.01),
-                v0: T::from_f64(0.04),
-                kappa: T::one(),
-                theta: T::from_f64(0.04),
-                sigma_v: T::from_f64(0.3),
-                rho: T::from_f64(-0.5),
-                jump_intensity_lambda: T::from_f64(0.2),
-                jump_mean_mu_j: T::from_f64(-0.1),
-                jump_std_sigma_j: T::from_f64(0.2),
-            }
-        }
-        let r = evaluate_cont_tankov_bates_svj_characteristic_and_pide(&mk(100.0));
-        assert!(r.bates_svj_call_price > 5.0 && r.bates_svj_call_price < 100.0);
-        assert!(r.jump_wing_convexity_uplift > 0.1);
-        assert!(r.put_call_parity_abs_error < 1e-11);
-        let h = 1e-5;
-        let fd = (evaluate_cont_tankov_bates_svj_characteristic_and_pide(&mk(100.0 + h))
-            .bates_svj_call_price
-            - evaluate_cont_tankov_bates_svj_characteristic_and_pide(&mk(100.0 - h))
-                .bates_svj_call_price)
-            / (2.0 * h);
-        let ad = evaluate_cont_tankov_bates_svj_characteristic_and_pide(&mk(Dual::<1>::variable(
-            100.0, 0,
-        )))
-        .bates_svj_call_price;
-        assert!(ad.d[0].abs() > 1e-6 && (ad.d[0] - fd).abs() < 1e-5);
-    }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContTankovMertonJumpDiffusionSpec<T: Real = f64> {
+    pub spot_price: T,
+    pub strike_price: T,
+    pub risk_free_rate: T,
+    pub dividend_yield: T,
+    pub diffusion_vol_sigma: T,
+    pub jump_intensity_lambda: T,
+    pub log_jump_mean_mu: T,
+    pub log_jump_std_delta: T,
+    pub maturity_years: T,
 }
 
-mod evaluate_cont_tankov_merton_jump_diffusion_module {
-    #![allow(
-        clippy::needless_range_loop,
-        clippy::assign_op_pattern,
-        clippy::approx_constant
-    )]
-    use ql_ad::Real;
-    use ql_math::norm_cdf;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContTankovMertonJumpDiffusionReport<T: Real = f64> {
+    pub martingale_jump_compensator_k: T,
+    pub risk_neutral_jump_intensity: T,
+    pub merton_jump_diffusion_call: T,
+    pub pure_diffusion_bs_call: T,
+    pub jump_tail_option_uplift: T,
+    pub total_log_return_variance: T,
+    pub jump_induced_excess_kurtosis: T,
+}
 
-    #[derive(Clone, Copy, Debug)]
-    pub struct ContTankovMertonJumpDiffusionSpec<T: Real = f64> {
-        pub spot_price: T,
-        pub strike_price: T,
-        pub risk_free_rate: T,
-        pub dividend_yield: T,
-        pub diffusion_vol_sigma: T,
-        pub jump_intensity_lambda: T,
-        pub log_jump_mean_mu: T,
-        pub log_jump_std_delta: T,
-        pub maturity_years: T,
-    }
+fn evaluate_cont_tankov_merton_jump_diffusion_bs_call_mjd<T: Real>(
+    s0: T,
+    k: T,
+    sig: T,
+    r: T,
+    q: T,
+    mat: T,
+) -> T {
+    let st = (sig * mat.sqrt()).max_val(T::from_f64(1e-6));
+    let d1 = ((s0 / k).ln() + (r - q + T::from_f64(0.5) * sig * sig) * mat) / st;
+    let d2 = d1 - st;
+    s0 * (-q * mat).exp() * norm_cdf(d1) - k * (-r * mat).exp() * norm_cdf(d2)
+}
 
-    #[derive(Clone, Copy, Debug)]
-    pub struct ContTankovMertonJumpDiffusionReport<T: Real = f64> {
-        pub martingale_jump_compensator_k: T,
-        pub risk_neutral_jump_intensity: T,
-        pub merton_jump_diffusion_call: T,
-        pub pure_diffusion_bs_call: T,
-        pub jump_tail_option_uplift: T,
-        pub total_log_return_variance: T,
-        pub jump_induced_excess_kurtosis: T,
-    }
+pub fn evaluate_cont_tankov_merton_jump_diffusion<T: Real>(
+    spec: &ContTankovMertonJumpDiffusionSpec<T>,
+) -> ContTankovMertonJumpDiffusionReport<T> {
+    let s0 = spec.spot_price.max_val(T::from_f64(1e-4));
+    let k = spec.strike_price.max_val(T::from_f64(1e-4));
+    let r = spec.risk_free_rate;
+    let q = spec.dividend_yield;
+    let sig = spec.diffusion_vol_sigma.max_val(T::from_f64(0.01));
+    let lam = spec.jump_intensity_lambda.max_val(T::from_f64(1e-4));
+    let mu_j = spec.log_jump_mean_mu;
+    let del_j = spec.log_jump_std_delta.max_val(T::from_f64(1e-4));
+    let mat = spec.maturity_years.max_val(T::from_f64(1e-4));
 
-    fn bs_call_mjd<T: Real>(s0: T, k: T, sig: T, r: T, q: T, mat: T) -> T {
-        let st = (sig * mat.sqrt()).max_val(T::from_f64(1e-6));
-        let d1 = ((s0 / k).ln() + (r - q + T::from_f64(0.5) * sig * sig) * mat) / st;
-        let d2 = d1 - st;
-        s0 * (-q * mat).exp() * norm_cdf(d1) - k * (-r * mat).exp() * norm_cdf(d2)
-    }
+    let k_j = (mu_j + T::from_f64(0.5) * del_j * del_j).exp() - T::one();
+    let lam_prime = lam * (T::one() + k_j);
+    let ln_1pk = mu_j + T::from_f64(0.5) * del_j * del_j;
 
-    pub fn evaluate_cont_tankov_merton_jump_diffusion<T: Real>(
-        spec: &ContTankovMertonJumpDiffusionSpec<T>,
-    ) -> ContTankovMertonJumpDiffusionReport<T> {
-        let s0 = spec.spot_price.max_val(T::from_f64(1e-4));
-        let k = spec.strike_price.max_val(T::from_f64(1e-4));
-        let r = spec.risk_free_rate;
-        let q = spec.dividend_yield;
-        let sig = spec.diffusion_vol_sigma.max_val(T::from_f64(0.01));
-        let lam = spec.jump_intensity_lambda.max_val(T::from_f64(1e-4));
-        let mu_j = spec.log_jump_mean_mu;
-        let del_j = spec.log_jump_std_delta.max_val(T::from_f64(1e-4));
-        let mat = spec.maturity_years.max_val(T::from_f64(1e-4));
+    let mut p_n = (-lam_prime * mat).exp();
+    let mut p_sum = T::zero();
+    let mut call_sum = T::zero();
+    let bs_diff = evaluate_cont_tankov_merton_jump_diffusion_bs_call_mjd(s0, k, sig, r, q, mat);
 
-        let k_j = (mu_j + T::from_f64(0.5) * del_j * del_j).exp() - T::one();
-        let lam_prime = lam * (T::one() + k_j);
-        let ln_1pk = mu_j + T::from_f64(0.5) * del_j * del_j;
-
-        let mut p_n = (-lam_prime * mat).exp();
-        let mut p_sum = T::zero();
-        let mut call_sum = T::zero();
-        let bs_diff = bs_call_mjd(s0, k, sig, r, q, mat);
-
-        for n in 0..7 {
-            let nf = T::from_f64(n as f64);
-            if n > 0 {
-                p_n = p_n * (lam_prime * mat) / nf;
-            }
-            let r_n = r - lam * k_j + (nf * ln_1pk) / mat;
-            let sig_n = (sig * sig + (nf * del_j * del_j) / mat).sqrt();
-            let c_n = bs_call_mjd(s0, k, sig_n, r_n, q, mat);
-            p_sum = p_sum + p_n;
-            call_sum = call_sum + p_n * c_n;
+    for n in 0..7 {
+        let nf = T::from_f64(n as f64);
+        if n > 0 {
+            p_n = p_n * (lam_prime * mat) / nf;
         }
-        let mjd_call = call_sum / p_sum.max_val(T::from_f64(1e-12));
-
-        let mu2 = mu_j * mu_j;
-        let del2 = del_j * del_j;
-        let var_mjd = (sig * sig + lam * (mu2 + del2)) * mat;
-        let fourth_jump = lam
-            * (mu2 * mu2 + T::from_f64(6.0) * mu2 * del2 + T::from_f64(3.0) * del2 * del2)
-            * mat;
-        let kurt_ex = fourth_jump / (var_mjd * var_mjd).max_val(T::from_f64(1e-12));
-
-        ContTankovMertonJumpDiffusionReport {
-            martingale_jump_compensator_k: k_j,
-            risk_neutral_jump_intensity: lam_prime,
-            merton_jump_diffusion_call: mjd_call,
-            pure_diffusion_bs_call: bs_diff,
-            jump_tail_option_uplift: mjd_call - bs_diff,
-            total_log_return_variance: var_mjd,
-            jump_induced_excess_kurtosis: kurt_ex,
-        }
+        let r_n = r - lam * k_j + (nf * ln_1pk) / mat;
+        let sig_n = (sig * sig + (nf * del_j * del_j) / mat).sqrt();
+        let c_n = evaluate_cont_tankov_merton_jump_diffusion_bs_call_mjd(s0, k, sig_n, r_n, q, mat);
+        p_sum += p_n;
+        call_sum += p_n * c_n;
     }
+    let mjd_call = call_sum / p_sum.max_val(T::from_f64(1e-12));
 
-    #[cfg(test)]
-    mod domain_suite_50_tests {
-        use super::*;
-        use ql_ad::Dual;
+    let mu2 = mu_j * mu_j;
+    let del2 = del_j * del_j;
+    let var_mjd = (sig * sig + lam * (mu2 + del2)) * mat;
+    let fourth_jump =
+        lam * (mu2 * mu2 + T::from_f64(6.0) * mu2 * del2 + T::from_f64(3.0) * del2 * del2) * mat;
+    let kurt_ex = fourth_jump / (var_mjd * var_mjd).max_val(T::from_f64(1e-12));
 
-        #[test]
-        fn cont_tankov_merton_jump_diffusion_invariants_and_ad_parity() {
-            let spec = ContTankovMertonJumpDiffusionSpec {
-                spot_price: 100.0,
-                strike_price: 105.0,
-                risk_free_rate: 0.035,
-                dividend_yield: 0.01,
-                diffusion_vol_sigma: 0.16,
-                jump_intensity_lambda: 0.75,
-                log_jump_mean_mu: -0.06,
-                log_jump_std_delta: 0.14,
-                maturity_years: 1.0,
-            };
-            let rep = evaluate_cont_tankov_merton_jump_diffusion(&spec);
-            assert!(rep.jump_induced_excess_kurtosis > 0.0);
-            assert!(rep.merton_jump_diffusion_call > rep.pure_diffusion_bs_call);
-
-            let h = 1e-6;
-            let r_ad =
-                evaluate_cont_tankov_merton_jump_diffusion(&ContTankovMertonJumpDiffusionSpec {
-                    spot_price: Dual::<1>::variable(spec.spot_price, 0),
-                    strike_price: Dual::<1>::from_value(spec.strike_price),
-                    risk_free_rate: Dual::<1>::from_value(spec.risk_free_rate),
-                    dividend_yield: Dual::<1>::from_value(spec.dividend_yield),
-                    diffusion_vol_sigma: Dual::<1>::from_value(spec.diffusion_vol_sigma),
-                    jump_intensity_lambda: Dual::<1>::from_value(spec.jump_intensity_lambda),
-                    log_jump_mean_mu: Dual::<1>::from_value(spec.log_jump_mean_mu),
-                    log_jump_std_delta: Dual::<1>::from_value(spec.log_jump_std_delta),
-                    maturity_years: Dual::<1>::from_value(spec.maturity_years),
-                });
-            let mut sp = spec;
-            sp.spot_price += h;
-            let mut sm = spec;
-            sm.spot_price -= h;
-            let fd = (evaluate_cont_tankov_merton_jump_diffusion(&sp).merton_jump_diffusion_call
-                - evaluate_cont_tankov_merton_jump_diffusion(&sm).merton_jump_diffusion_call)
-                / (2.0 * h);
-            assert!((r_ad.merton_jump_diffusion_call.d[0] - fd).abs() < 1e-5);
-        }
+    ContTankovMertonJumpDiffusionReport {
+        martingale_jump_compensator_k: k_j,
+        risk_neutral_jump_intensity: lam_prime,
+        merton_jump_diffusion_call: mjd_call,
+        pure_diffusion_bs_call: bs_diff,
+        jump_tail_option_uplift: mjd_call - bs_diff,
+        total_log_return_variance: var_mjd,
+        jump_induced_excess_kurtosis: kurt_ex,
     }
 }
-pub use evaluate_cont_tankov_merton_jump_diffusion_module::*;

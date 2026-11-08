@@ -2,7 +2,7 @@
 
 ## Verdict
 
-`ql-rs` is a cohesive 23-crate, MIT/Apache-2.0 quantitative-finance workspace. It keeps the domain fidelity that made QuantLib useful while replacing hidden mutation with immutable values, generic scalar kernels, exact first- and second-order IFT risk, data-oriented storage, and explicit parallel execution. The implementation is accompanied by 150 numerical benchmark suites, 148 workstation tabs, and a 66-paper research catalog.
+`ql-rs` is a cohesive 24-crate, MIT/Apache-2.0 quantitative-finance workspace. It keeps the domain fidelity that made QuantLib useful while replacing hidden mutation with immutable values, generic scalar kernels, exact first- and second-order IFT risk, data-oriented storage, and explicit parallel execution. The implementation is accompanied by 150 numerical benchmark suites, 148 workstation tabs, and a 66-paper research catalog.
 
 ## Three empirical pillars
 
@@ -37,18 +37,16 @@ The comparison in `03_CROSS_LANGUAGE_BENCHMARK_ARCHITECTURES.md` shows that the 
 | `02_RUST_QUANT_ECOSYSTEM_AUDIT.md` | Rust ecosystem completeness and correctness comparison. |
 | `03_CROSS_LANGUAGE_BENCHMARK_ARCHITECTURES.md` | Immutable, AAD, XVA, and scripting architecture patterns. |
 | `04_SOTA_QUANT_COMPUTING_PARADIGMS.md` | Mathematical foundations for AD, IFT, PDE, MC, and XVA. |
-| `05_BLUEPRINT_MODERN_RUST_QUANTLIB.md` | Detailed 23-crate software and mathematical blueprint. |
+| `05_BLUEPRINT_MODERN_RUST_QUANTLIB.md` | Detailed 24-crate software and mathematical blueprint. |
 | `06_LITERATURE_AND_REFERENCES.md` | Annotated 66-paper and repository bibliography. |
 | `07_BENCHMARK_METHODOLOGY_AND_STUDY.md` | Harness design, suite descriptions, and empirical interpretation. |
 | `08_BENCHMARK_RESULTS.md` | Reproducible 150-suite benchmark output. |
+| `09_BOOK_LIBRARY_AND_ARCHITECTURE_MAP.md` | Authoritative book library catalog and quantitative domain map. |
 
 ## Release verification
 
-```text
-cargo +nightly fmt --all -- --check
-cargo +nightly clippy --workspace --all-targets -- -D warnings
-cargo +nightly test --workspace --release --no-fail-fast
-cargo run -p ql-benches --release
+```bash
+python3 scripts/verify_workspace.py
+# Also run release tests and regenerate benchmark reports when needed.
+python3 scripts/verify_workspace.py --full
 ```
-
-

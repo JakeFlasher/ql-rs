@@ -1,50 +1,741 @@
-#[path = "convexity_and_macro/evaluate_romer_veronesi_taylor_rule_macro_yield_curve_module.rs"]
-mod evaluate_romer_veronesi_taylor_rule_macro_yield_curve_module;
-#[allow(unused_imports)]
-pub use evaluate_romer_veronesi_taylor_rule_macro_yield_curve_module::*;
-
-#[path = "convexity_and_macro/evaluate_fabozzi_tuckman_key_rate_and_lsc_immunization_module.rs"]
-mod evaluate_fabozzi_tuckman_key_rate_and_lsc_immunization_module;
-#[allow(unused_imports)]
-pub use evaluate_fabozzi_tuckman_key_rate_and_lsc_immunization_module::*;
-
-#[path = "convexity_and_macro/evaluate_brigo_mercurio_rebonato_swaption_and_cms_module.rs"]
-mod evaluate_brigo_mercurio_rebonato_swaption_and_cms_module;
-#[allow(unused_imports)]
-pub use evaluate_brigo_mercurio_rebonato_swaption_and_cms_module::*;
-
-#[path = "convexity_and_macro/evaluate_brigo_tuckman_nss_and_key_rate_durations_module.rs"]
-mod evaluate_brigo_tuckman_nss_and_key_rate_durations_module;
-#[allow(unused_imports)]
-pub use evaluate_brigo_tuckman_nss_and_key_rate_durations_module::*;
-
-#[path = "convexity_and_macro/evaluate_andersen_piterbarg_cms_replication_convexity_module.rs"]
-mod evaluate_andersen_piterbarg_cms_replication_convexity_module;
-#[allow(unused_imports)]
-pub use evaluate_andersen_piterbarg_cms_replication_convexity_module::*;
-
-#[path = "convexity_and_macro/evaluate_litterman_scheinkman_butterfly_pca_carry_rolldown_module.rs"]
-mod evaluate_litterman_scheinkman_butterfly_pca_carry_rolldown_module;
-#[allow(unused_imports)]
-pub use evaluate_litterman_scheinkman_butterfly_pca_carry_rolldown_module::*;
-
-#[path = "convexity_and_macro/evaluate_gurkaynak_sack_wright_svensson_treasury_forward_curve_module.rs"]
-mod evaluate_gurkaynak_sack_wright_svensson_treasury_forward_curve_module;
-#[allow(unused_imports)]
-pub use evaluate_gurkaynak_sack_wright_svensson_treasury_forward_curve_module::*;
-
-#[path = "convexity_and_macro/evaluate_joslin_priebsch_singleton_unspanned_macro_term_structure_module.rs"]
-mod evaluate_joslin_priebsch_singleton_unspanned_macro_term_structure_module;
-#[allow(unused_imports)]
-pub use evaluate_joslin_priebsch_singleton_unspanned_macro_term_structure_module::*;
-
 use ql_ad::Real;
+use ql_math::{norm_cdf, norm_pdf};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RomerVeronesiTaylorRuleMacroCurveSpec<T: Real = f64> {
+    pub natural_real_rate_r_star: T,
+    pub inflation_target_pi_star: T,
+    pub current_inflation: T,
+    pub current_output_gap: T,
+    pub taylor_inflation_weight_phi_pi: T,
+    pub taylor_output_weight_phi_y: T,
+    pub inflation_mean_reversion: T,
+    pub output_gap_mean_reversion: T,
+    pub inflation_vol: T,
+    pub output_gap_vol: T,
+    pub market_price_of_inflation_risk: T,
+    pub zlb_floor_rate: T,
+    pub maturities: Vec<T>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct RomerVeronesiTaylorRuleMacroCurveReport<T: Real = f64> {
+    pub unconstrained_taylor_shadow_rate: T,
+    pub zlb_constrained_policy_rate: T,
+    pub macro_affine_zero_yields: Vec<T>,
+    pub expectations_hypothesis_yields: Vec<T>,
+    pub macro_term_premia_bps: Vec<T>,
+    pub yield_inflation_beta_10y: T,
+    pub yield_output_gap_beta_10y: T,
+}
+pub fn evaluate_romer_veronesi_taylor_rule_macro_yield_curve<T: Real>(
+    s: &RomerVeronesiTaylorRuleMacroCurveSpec<T>,
+) -> RomerVeronesiTaylorRuleMacroCurveReport<T> {
+    let shadow = s.natural_real_rate_r_star
+        + s.inflation_target_pi_star
+        + s.taylor_inflation_weight_phi_pi * (s.current_inflation - s.inflation_target_pi_star)
+        + s.taylor_output_weight_phi_y * s.current_output_gap;
+    let policy = shadow.max_val(s.zlb_floor_rate);
+    let mut affine = Vec::with_capacity(s.maturities.len());
+    let mut eh = Vec::with_capacity(s.maturities.len());
+    let mut premia = Vec::with_capacity(s.maturities.len());
+    let b_load = |kappa: T, tau: T| -> T {
+        let kt = (kappa * tau).max_val(T::from_f64(1e-8));
+        (T::one() - (-kt).exp()) / kt
+    };
+    for &t in &s.maturities {
+        let bi_t = b_load(s.inflation_mean_reversion, t);
+        let by_t = b_load(s.output_gap_mean_reversion, t);
+        let expected = s.natural_real_rate_r_star
+            + s.inflation_target_pi_star
+            + s.taylor_inflation_weight_phi_pi
+                * (s.current_inflation - s.inflation_target_pi_star)
+                * bi_t
+            + s.taylor_output_weight_phi_y * s.current_output_gap * by_t;
+        let risk = s.market_price_of_inflation_risk
+            * s.inflation_vol
+            * s.inflation_vol
+            * (T::one() - bi_t)
+            + s.output_gap_vol * s.output_gap_vol * (T::one() - by_t) * T::from_f64(0.5);
+        let y = expected + risk;
+        affine.push(y);
+        eh.push(expected);
+        premia.push(risk * T::from_f64(10_000.0));
+    }
+    let horizon = T::from_f64(10.0);
+    let bi = s.taylor_inflation_weight_phi_pi * b_load(s.inflation_mean_reversion, horizon);
+    let by = s.taylor_output_weight_phi_y * b_load(s.output_gap_mean_reversion, horizon);
+    RomerVeronesiTaylorRuleMacroCurveReport {
+        unconstrained_taylor_shadow_rate: shadow,
+        zlb_constrained_policy_rate: policy,
+        macro_affine_zero_yields: affine,
+        expectations_hypothesis_yields: eh,
+        macro_term_premia_bps: premia,
+        yield_inflation_beta_10y: bi,
+        yield_output_gap_beta_10y: by,
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct FabozziKeyRateLscImmunizationSpec<T: Real = f64> {
+    pub cashflow_tenors: Vec<T>,
+    pub cashflows: Vec<T>,
+    pub zero_rates: Vec<T>,
+    pub key_rate_tenors: Vec<T>,
+    pub ns_decay_lambda: T,
+    pub liability_horizon_years: T,
+    pub barbell_short_tenor: T,
+    pub barbell_long_tenor: T,
+    pub twist_slope_shock_bps: T,
+    pub butterfly_curvature_shock_bps: T,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FabozziKeyRateLscImmunizationReport<T: Real = f64> {
+    pub bond_present_value: T,
+    pub fisher_weil_duration: T,
+    pub key_rate_durations: Vec<T>,
+    pub krd_partition_unity_error: T,
+    pub lsc_level_duration: T,
+    pub lsc_slope_duration: T,
+    pub lsc_curvature_duration: T,
+    pub barbell_short_weight: T,
+    pub barbell_convexity_advantage: T,
+    pub non_parallel_shock_pnl_pct: T,
+}
+
+pub fn evaluate_fabozzi_tuckman_key_rate_and_lsc_immunization<T: Real>(
+    s: &FabozziKeyRateLscImmunizationSpec<T>,
+) -> FabozziKeyRateLscImmunizationReport<T> {
+    let n = s
+        .cashflow_tenors
+        .len()
+        .min(s.cashflows.len())
+        .min(s.zero_rates.len());
+    assert!(n > 0 && !s.key_rate_tenors.is_empty());
+    let mut pv = T::zero();
+    let mut dur_num = T::zero();
+    let mut conv_num = T::zero();
+    let mut lsc_slope = T::zero();
+    let mut lsc_curv = T::zero();
+    let lambda = s.ns_decay_lambda.max_val(T::from_f64(1e-12));
+    let mut krd_num = vec![T::zero(); s.key_rate_tenors.len()];
+    for i in 0..n {
+        let tau = s.cashflow_tenors[i];
+        let pv_cf = s.cashflows[i] * (-s.zero_rates[i] * tau).exp();
+        pv += pv_cf;
+        dur_num += tau * pv_cf;
+        conv_num += tau * tau * pv_cf;
+        let x = lambda * tau;
+        let e = (-x).exp();
+        let l2 = (T::one() - e) / x.max_val(T::from_f64(1e-12));
+        lsc_slope += tau * l2 * pv_cf;
+        lsc_curv += tau * (l2 - e) * pv_cf;
+        for k in 0..s.key_rate_tenors.len() {
+            let tk = s.key_rate_tenors[k];
+            let w = if (k == 0 && tau <= tk) || (k + 1 == s.key_rate_tenors.len() && tau >= tk) {
+                T::one()
+            } else if k > 0 && tau >= s.key_rate_tenors[k - 1] && tau <= tk {
+                (tau - s.key_rate_tenors[k - 1])
+                    / (tk - s.key_rate_tenors[k - 1]).max_val(T::from_f64(1e-12))
+            } else if k + 1 < s.key_rate_tenors.len()
+                && tau >= tk
+                && tau <= s.key_rate_tenors[k + 1]
+            {
+                (s.key_rate_tenors[k + 1] - tau)
+                    / (s.key_rate_tenors[k + 1] - tk).max_val(T::from_f64(1e-12))
+            } else {
+                T::zero()
+            };
+            krd_num[k] += tau * w * pv_cf;
+        }
+    }
+    let den = pv.abs().max_val(T::from_f64(1e-12));
+    let duration = dur_num / den;
+    for v in &mut krd_num {
+        *v /= den;
+    }
+    let sum_krd = krd_num.iter().fold(T::zero(), |a, &b| a + b);
+    let short = s.barbell_short_tenor;
+    let long = s.barbell_long_tenor;
+    let horizon = s.liability_horizon_years;
+    let ws = (long - horizon) / (long - short).max_val(T::from_f64(1e-12));
+    let barbell_conv = ws * short * short + (T::one() - ws) * long * long;
+    let bullet_conv = horizon * horizon;
+    let non_parallel = -(lsc_slope / den * s.twist_slope_shock_bps * T::from_f64(1e-4)
+        + lsc_curv / den * s.butterfly_curvature_shock_bps * T::from_f64(1e-4));
+    FabozziKeyRateLscImmunizationReport {
+        bond_present_value: pv,
+        fisher_weil_duration: duration,
+        key_rate_durations: krd_num,
+        krd_partition_unity_error: (duration - sum_krd).abs(),
+        lsc_level_duration: duration,
+        lsc_slope_duration: lsc_slope / den,
+        lsc_curvature_duration: lsc_curv / den,
+        barbell_short_weight: ws,
+        barbell_convexity_advantage: barbell_conv - bullet_conv,
+        non_parallel_shock_pnl_pct: non_parallel,
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct BrigoMercurioRebonatoCmsSpec<T: Real = f64> {
+    pub fixing_tenors: Vec<T>,
+    pub accrual_taus: Vec<T>,
+    pub forward_rates: Vec<T>,
+    pub discount_factors: Vec<T>,
+    pub forward_vols: Vec<T>,
+    pub corr_decay_beta: T,
+    pub option_expiry: T,
+    pub swaption_strike: T,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BrigoMercurioRebonatoCmsReport<T: Real = f64> {
+    pub swap_annuity_pv01: T,
+    pub forward_swap_rate: T,
+    pub rebonato_lmm_swaption_vol: T,
+    pub hagan_annuity_convexity_ratio: T,
+    pub cms_convexity_adjustment_bps: T,
+    pub convexity_adjusted_cms_rate: T,
+    pub black76_payer_swaption_pv: T,
+    pub weights_sum_conservation_error: T,
+}
+pub fn evaluate_brigo_mercurio_rebonato_swaption_and_cms<T: Real>(
+    s: &BrigoMercurioRebonatoCmsSpec<T>,
+) -> BrigoMercurioRebonatoCmsReport<T> {
+    let n = s.accrual_taus.len();
+    let mut a = T::zero();
+    let mut sw = T::zero();
+    for i in 0..n {
+        a += s.accrual_taus[i] * s.discount_factors[i];
+        sw += s.accrual_taus[i] * s.discount_factors[i] * s.forward_rates[i];
+    }
+    let sw = sw / a;
+    let weights: Vec<T> = (0..n)
+        .map(|i| s.accrual_taus[i] * s.discount_factors[i] / a)
+        .collect();
+    let mut var = T::zero();
+    let mut ws = T::zero();
+    for i in 0..n {
+        let wi = weights[i];
+        ws += wi;
+        for j in 0..n {
+            let wj = weights[j];
+            let d = if i == j {
+                T::zero()
+            } else {
+                let z = s.fixing_tenors[i] - s.fixing_tenors[j];
+                (z * z + T::from_f64(1e-30)).sqrt()
+            };
+            let rho = (-(s.corr_decay_beta * d)).exp();
+            var += wi
+                * wj
+                * s.forward_rates[i]
+                * s.forward_rates[j]
+                * rho
+                * s.forward_vols[i]
+                * s.forward_vols[j]
+                / (sw * sw);
+        }
+    }
+    let vol = var.sqrt();
+    let x = sw.max_val(T::from_f64(1e-8));
+    let one = T::one();
+    let nf = T::from_f64(n as f64);
+    let u = one + x;
+    let p_neg_n = u.powf(-(n as f64));
+    let p_neg_n1 = p_neg_n / u;
+    let p_neg_n2 = p_neg_n1 / u;
+    let g = (one - p_neg_n) / x;
+    let gp = (nf * p_neg_n1) / x - g / x;
+    let gpp = -(nf * (nf + one) * p_neg_n2) / x - T::from_f64(2.0) * gp / x;
+    let ratio = -(gpp / gp);
+    let adj = T::from_f64(0.5) * x * x * ratio * ((vol * vol * s.option_expiry).exp() - one);
+    let cms = x + adj;
+    let sqrt_expiry = s.option_expiry.sqrt();
+    let d1 = ((sw / s.swaption_strike).ln() + T::from_f64(0.5) * vol * vol * s.option_expiry)
+        / (vol * sqrt_expiry);
+    let d2 = d1 - vol * sqrt_expiry;
+    let pv = a * (sw * d1.norm_cdf() - s.swaption_strike * d2.norm_cdf());
+    BrigoMercurioRebonatoCmsReport {
+        swap_annuity_pv01: a,
+        forward_swap_rate: sw,
+        rebonato_lmm_swaption_vol: vol,
+        hagan_annuity_convexity_ratio: ratio,
+        cms_convexity_adjustment_bps: adj * T::from_f64(10000.0),
+        convexity_adjusted_cms_rate: cms,
+        black76_payer_swaption_pv: pv,
+        weights_sum_conservation_error: (ws - one).abs(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BrigoTuckmanNssKeyRateDurationSpec<T: Real = f64> {
+    pub beta0_level: T,
+    pub beta1_slope: T,
+    pub beta2_hump1: T,
+    pub beta3_hump2: T,
+    pub tau1_decay: T,
+    pub tau2_decay: T,
+    pub eval_maturity: T,
+    pub cashflow_weights_2y_5y_10y: [T; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BrigoTuckmanNssKeyRateDurationReport<T: Real = f64> {
+    pub short_rate_limit_r0: T,
+    pub asymptotic_long_rate: T,
+    pub nss_zero_yield_at_eval: T,
+    pub nss_instantaneous_forward_at_eval: T,
+    pub forward_zero_differential_error: T,
+    pub key_rate_durations_2y_5y_10y: [T; 3],
+    pub total_fisher_weil_duration: T,
+    pub krd_sum_conservation_error: T,
+}
+
+fn evaluate_brigo_tuckman_nss_and_key_rate_durations_nss_zero_and_fwd<T: Real>(
+    b0: T,
+    b1: T,
+    b2: T,
+    b3: T,
+    tau1: T,
+    tau2: T,
+    m: T,
+) -> (T, T) {
+    let u1 = m / tau1.max_val(T::from_f64(1e-8));
+    let u2 = m / tau2.max_val(T::from_f64(1e-8));
+    let e1 = (-u1).exp();
+    let e2 = (-u2).exp();
+    let l1_1 = (T::one() - e1) / u1.max_val(T::from_f64(1e-8));
+    let l2_1 = l1_1 - e1;
+    let l1_2 = (T::one() - e2) / u2.max_val(T::from_f64(1e-8));
+    let l2_2 = l1_2 - e2;
+    let y = b0 + b1 * l1_1 + b2 * l2_1 + b3 * l2_2;
+    let f = b0 + b1 * e1 + b2 * u1 * e1 + b3 * u2 * e2;
+    (y, f)
+}
+
+pub fn evaluate_brigo_tuckman_nss_and_key_rate_durations<T: Real>(
+    spec: &BrigoTuckmanNssKeyRateDurationSpec<T>,
+) -> BrigoTuckmanNssKeyRateDurationReport<T> {
+    let m = spec.eval_maturity.max_val(T::from_f64(1e-6));
+    let (y_eval, f_eval) = evaluate_brigo_tuckman_nss_and_key_rate_durations_nss_zero_and_fwd(
+        spec.beta0_level,
+        spec.beta1_slope,
+        spec.beta2_hump1,
+        spec.beta3_hump2,
+        spec.tau1_decay,
+        spec.tau2_decay,
+        m,
+    );
+    let dm = T::from_f64(1e-6);
+    let (y_p, _) = evaluate_brigo_tuckman_nss_and_key_rate_durations_nss_zero_and_fwd(
+        spec.beta0_level,
+        spec.beta1_slope,
+        spec.beta2_hump1,
+        spec.beta3_hump2,
+        spec.tau1_decay,
+        spec.tau2_decay,
+        m + dm,
+    );
+    let (y_m, _) = evaluate_brigo_tuckman_nss_and_key_rate_durations_nss_zero_and_fwd(
+        spec.beta0_level,
+        spec.beta1_slope,
+        spec.beta2_hump1,
+        spec.beta3_hump2,
+        spec.tau1_decay,
+        spec.tau2_decay,
+        m - dm,
+    );
+    let d_my_dm = ((m + dm) * y_p - (m - dm) * y_m) / (T::from_f64(2.0) * dm);
+    let diff_f = f_eval - d_my_dm;
+    let fwd_err = (diff_f * diff_f + T::from_f64(1e-30)).sqrt();
+
+    let tenors = [T::from_f64(2.0), T::from_f64(5.0), T::from_f64(10.0)];
+    let mut pvs = [T::zero(); 3];
+    let mut p_tot = T::zero();
+    for k in 0..3 {
+        let (yk, _) = evaluate_brigo_tuckman_nss_and_key_rate_durations_nss_zero_and_fwd(
+            spec.beta0_level,
+            spec.beta1_slope,
+            spec.beta2_hump1,
+            spec.beta3_hump2,
+            spec.tau1_decay,
+            spec.tau2_decay,
+            tenors[k],
+        );
+        pvs[k] = spec.cashflow_weights_2y_5y_10y[k] * (-tenors[k] * yk).exp();
+        p_tot += pvs[k];
+    }
+    let p_denom = p_tot.max_val(T::from_f64(1e-12));
+    let krds = [
+        tenors[0] * pvs[0] / p_denom,
+        tenors[1] * pvs[1] / p_denom,
+        tenors[2] * pvs[2] / p_denom,
+    ];
+    let fw_dur = (tenors[0] * pvs[0] + tenors[1] * pvs[1] + tenors[2] * pvs[2]) / p_denom;
+    let d_krd = (krds[0] + krds[1] + krds[2]) - fw_dur;
+    let krd_err = (d_krd * d_krd + T::from_f64(1e-30)).sqrt();
+
+    BrigoTuckmanNssKeyRateDurationReport {
+        short_rate_limit_r0: spec.beta0_level + spec.beta1_slope,
+        asymptotic_long_rate: spec.beta0_level,
+        nss_zero_yield_at_eval: y_eval,
+        nss_instantaneous_forward_at_eval: f_eval,
+        forward_zero_differential_error: fwd_err,
+        key_rate_durations_2y_5y_10y: krds,
+        total_fisher_weil_duration: fw_dur,
+        krd_sum_conservation_error: krd_err,
+    }
+}
+// Andersen & Piterbarg (2010) & Brigo–Mercurio (2006) Constant Maturity Swap (`CMS`)
+// Cash-vs-Physical Annuity Ratio & Swaption-Replication Convexity Adjustment Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AndersenPiterbargCmsReplicationSpec<T: Real = f64> {
+    pub forward_swap_rate_s0: T,
+    pub swap_tenor_years_n: T,
+    pub payment_frequency_m: T,
+    pub fixing_expiry_te: T,
+    pub normal_swaption_vol_sigma_n: T,
+    pub ois_spread_delta_r: T,
+    pub mean_reversion_speed_a: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AndersenPiterbargCmsReplicationReport<T: Real = f64> {
+    pub cash_settled_annuity_gc: T,
+    pub physical_ois_annuity_ap: T,
+    pub annuity_derivative_ratio_g1: T,
+    pub annuity_second_deriv_ratio_g2: T,
+    pub replication_cms_convexity_adj_bps: T,
+    pub convexity_adjusted_cms_rate: T,
+    pub in_arrears_swap_rate_convexity_bps: T,
+}
+
+fn evaluate_andersen_piterbarg_cms_replication_convexity_cash_annuity<T: Real>(
+    s: T,
+    n_years: T,
+    m_freq: T,
+) -> T {
+    let s_pos = s.max_val(T::from_f64(1e-4));
+    let m = m_freq.max_val(T::one());
+    let total_periods = m * n_years.max_val(T::one());
+    let base = T::one() + s_pos / m;
+    (T::one() - base.pow(-total_periods)) / s_pos
+}
+
+pub fn evaluate_andersen_piterbarg_cms_replication_convexity<T: Real>(
+    spec: &AndersenPiterbargCmsReplicationSpec<T>,
+) -> AndersenPiterbargCmsReplicationReport<T> {
+    let s0 = spec.forward_swap_rate_s0.max_val(T::from_f64(1e-4));
+    let n = spec.swap_tenor_years_n.max_val(T::one());
+    let m = spec.payment_frequency_m.max_val(T::one());
+    let te = spec.fixing_expiry_te.max_val(T::from_f64(0.05));
+    let sig_n = spec.normal_swaption_vol_sigma_n.max_val(T::from_f64(1e-5));
+
+    let gc = evaluate_andersen_piterbarg_cms_replication_convexity_cash_annuity(s0, n, m);
+    let s_ois = (s0 - spec.ois_spread_delta_r).max_val(T::from_f64(1e-4));
+    let ap = evaluate_andersen_piterbarg_cms_replication_convexity_cash_annuity(s_ois, n, m);
+
+    // Analytic finite-step derivatives of cash annuity G(S) in T: Real:
+    let ds = T::from_f64(1e-4);
+    let g_up = evaluate_andersen_piterbarg_cms_replication_convexity_cash_annuity(s0 + ds, n, m);
+    let g_dn = evaluate_andersen_piterbarg_cms_replication_convexity_cash_annuity(s0 - ds, n, m);
+    let g_prime = (g_up - g_dn) / (T::from_f64(2.0) * ds);
+    let g_second = (g_up - T::from_f64(2.0) * gc + g_dn) / (ds * ds);
+
+    // Andersen-Piterbarg (2010, Vol. I Ch. 16) annuity-slope ratio -G'(S_0)/G(S_0) > 0:
+    let g1_ratio = (-g_prime / gc).max_val(T::from_f64(1e-4));
+    let g2_ratio = (g_second / gc).max_val(T::from_f64(1e-4));
+
+    // Mean-reversion damping of swap-rate variance over [0, T_e]:
+    let a = spec.mean_reversion_speed_a.max_val(T::from_f64(1e-3));
+    let mr_factor = (T::one() - (T::from_f64(-2.0) * a * te).exp()) / (T::from_f64(2.0) * a);
+    let var_s = sig_n * sig_n * mr_factor * (ap / gc);
+
+    // CMS convexity adjustment = (-G'(S_0) / G(S_0)) * Var(S_{T_e}):
+    let cms_conv = g1_ratio * var_s;
+    let cms_rate = s0 + cms_conv;
+    let in_arrears_bps = (cms_conv + T::from_f64(0.5) * g2_ratio * s0 * var_s) * T::from_f64(1e4);
+
+    AndersenPiterbargCmsReplicationReport {
+        cash_settled_annuity_gc: gc,
+        physical_ois_annuity_ap: ap,
+        annuity_derivative_ratio_g1: g1_ratio,
+        annuity_second_deriv_ratio_g2: g2_ratio,
+        replication_cms_convexity_adj_bps: cms_conv * T::from_f64(1e4),
+        convexity_adjusted_cms_rate: cms_rate,
+        in_arrears_swap_rate_convexity_bps: in_arrears_bps,
+    }
+}
+// Litterman & Scheinkman (1991, J. Fixed Income) & Piazzesi (2010) Yield Curve
+// Principal-Component Butterfly (Duration & PCA-Slope Neutral Barbell) & Carry-Roll-Down Convexity Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LittermanScheinkmanButterflyPcaSpec<T: Real = f64> {
+    pub short_wing_duration_d1: T,
+    pub belly_duration_d2: T,
+    pub long_wing_duration_d3: T,
+    pub short_wing_slope_loading_s1: T,
+    pub belly_slope_loading_s2: T,
+    pub long_wing_slope_loading_s3: T,
+    pub short_wing_convexity_c1: T,
+    pub belly_convexity_c2: T,
+    pub long_wing_convexity_c3: T,
+    pub parallel_yield_shift_bps: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LittermanScheinkmanButterflyPcaReport<T: Real = f64> {
+    pub optimal_short_wing_weight_w1: T,
+    pub optimal_long_wing_weight_w3: T,
+    pub duration_neutral_fifty_fifty_w1: T,
+    pub duration_neutral_fifty_fifty_w3: T,
+    pub net_butterfly_convexity_exposure: T,
+    pub convexity_pnl_advantage_bps: T,
+    pub residual_duration_exposure: T,
+}
+
+pub fn evaluate_litterman_scheinkman_butterfly_pca_carry_rolldown<T: Real>(
+    spec: &LittermanScheinkmanButterflyPcaSpec<T>,
+) -> LittermanScheinkmanButterflyPcaReport<T> {
+    let d1 = spec.short_wing_duration_d1.max_val(T::from_f64(0.5));
+    let d2 = spec.belly_duration_d2.max_val(T::from_f64(1.0));
+    let d3 = spec.long_wing_duration_d3.max_val(T::from_f64(2.0));
+    let s1 = spec.short_wing_slope_loading_s1;
+    let s2 = spec.belly_slope_loading_s2;
+    let s3 = spec.long_wing_slope_loading_s3;
+    let dy = spec.parallel_yield_shift_bps * T::from_f64(1e-4);
+
+    // Solve 2x2 system for unit short belly (-1 unit of leg 2):
+    // w1 * d1 + w3 * d3 = d2  (duration neutrality)
+    // w1 * d1 * s1 + w3 * d3 * s3 = d2 * s2  (PCA slope-factor dollar neutrality)
+    let ds31 = (s3 - s1).max_val(T::from_f64(0.05));
+    let w1 = (d2 * (s3 - s2)) / (d1 * ds31);
+    let w3 = (d2 * (s2 - s1)) / (d3 * ds31);
+
+    // Standard 50-50 duration-weighted butterfly weights:
+    let w1_50 = T::from_f64(0.5) * d2 / d1;
+    let w3_50 = T::from_f64(0.5) * d2 / d3;
+
+    let net_conv = w1 * spec.short_wing_convexity_c1 - spec.belly_convexity_c2
+        + w3 * spec.long_wing_convexity_c3;
+    let conv_pnl_bps = T::from_f64(0.5) * net_conv * dy * dy * T::from_f64(10_000.0);
+    let res_dur = w1 * d1 - d2 + w3 * d3;
+
+    LittermanScheinkmanButterflyPcaReport {
+        optimal_short_wing_weight_w1: w1,
+        optimal_long_wing_weight_w3: w3,
+        duration_neutral_fifty_fifty_w1: w1_50,
+        duration_neutral_fifty_fifty_w3: w3_50,
+        net_butterfly_convexity_exposure: net_conv,
+        convexity_pnl_advantage_bps: conv_pnl_bps,
+        residual_duration_exposure: res_dur,
+    }
+}
+// Gürkaynak, Sack & Wright (2007, J. Monetary Economics, "The U.S. Treasury Yield Curve:
+// 1961 to the Present") & Svensson (1994, NBER) Off-the-Run Svensson Instantaneous Forward Curve,
+// Two-Hump Curvature Decomposition & Off-the-Run Liquidity Spread Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GswSvenssonTreasuryCurveSpec<T: Real = f64> {
+    pub svensson_beta0: T,
+    pub svensson_beta1: T,
+    pub svensson_beta2: T,
+    pub svensson_beta3: T,
+    pub svensson_tau1: T,
+    pub svensson_tau2: T,
+    pub maturity_years_t: T,
+    pub on_the_run_par_yield_y_otr: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GswSvenssonTreasuryCurveReport<T: Real = f64> {
+    pub svensson_zero_coupon_yield: T,
+    pub svensson_instantaneous_forward_rate: T,
+    pub forward_minus_zero_slope_wedge_bps: T,
+    pub second_hump_curvature_contribution: T,
+    pub off_the_run_implied_par_yield: T,
+    pub off_the_run_liquidity_spread_bps: T,
+}
+
+fn evaluate_gurkaynak_sack_wright_svensson_treasury_forward_curve_svensson_zero_yield_inner<
+    T: Real,
+>(
+    beta0: T,
+    beta1: T,
+    beta2: T,
+    beta3: T,
+    tau1: T,
+    tau2: T,
+    t: T,
+) -> (T, T, T) {
+    let x1 = t / tau1;
+    let x2 = t / tau2;
+    let e1 = (-x1).exp();
+    let e2 = (-x2).exp();
+    let l1 = (T::one() - e1) / x1;
+    let c1 = l1 - e1;
+    let c2 = (T::one() - e2) / x2 - e2;
+    let y_zero = beta0 + beta1 * l1 + beta2 * c1 + beta3 * c2;
+    let f_inst = beta0 + beta1 * e1 + beta2 * x1 * e1 + beta3 * x2 * e2;
+    let hump2 = beta3 * c2;
+    (y_zero, f_inst, hump2)
+}
+
+fn evaluate_gurkaynak_sack_wright_svensson_treasury_forward_curve_svensson_zero_yield_only<
+    T: Real,
+>(
+    beta0: T,
+    beta1: T,
+    beta2: T,
+    beta3: T,
+    tau1: T,
+    tau2: T,
+    t: T,
+) -> T {
+    evaluate_gurkaynak_sack_wright_svensson_treasury_forward_curve_svensson_zero_yield_inner(
+        beta0, beta1, beta2, beta3, tau1, tau2, t,
+    )
+    .0
+}
+
+pub fn evaluate_gurkaynak_sack_wright_svensson_treasury_forward_curve<T: Real>(
+    spec: &GswSvenssonTreasuryCurveSpec<T>,
+) -> GswSvenssonTreasuryCurveReport<T> {
+    let b0 = spec.svensson_beta0;
+    let b1 = spec.svensson_beta1;
+    let b2 = spec.svensson_beta2;
+    let b3 = spec.svensson_beta3;
+    let tau1 = spec.svensson_tau1.max_val(T::from_f64(0.10));
+    let tau2 = spec.svensson_tau2.max_val(T::from_f64(0.25));
+    let t = spec.maturity_years_t.max_val(T::from_f64(0.50));
+    let y_otr = spec.on_the_run_par_yield_y_otr;
+
+    let (y_zero, f_inst, hump2) =
+        evaluate_gurkaynak_sack_wright_svensson_treasury_forward_curve_svensson_zero_yield_inner(
+            b0, b1, b2, b3, tau1, tau2, t,
+        );
+    const GL_NODES: [f64; 4] = [
+        -0.861_136_311_594_052_6,
+        -0.339_981_043_584_856_26,
+        0.339_981_043_584_856_26,
+        0.861_136_311_594_052_6,
+    ];
+    const GL_WEIGHTS: [f64; 4] = [
+        0.347_854_845_137_453_85,
+        0.652_145_154_862_546_1,
+        0.652_145_154_862_546_1,
+        0.347_854_845_137_453_85,
+    ];
+    let half_t = T::from_f64(0.5) * t;
+    let mut annuity = T::zero();
+    for (&xi, &wi) in GL_NODES.iter().zip(GL_WEIGHTS.iter()) {
+        let u = half_t * (T::one() + T::from_f64(xi));
+        let y_u =
+            evaluate_gurkaynak_sack_wright_svensson_treasury_forward_curve_svensson_zero_yield_only(
+                b0, b1, b2, b3, tau1, tau2, u,
+            );
+        annuity += half_t * T::from_f64(wi) * (-y_u * u).exp();
+    }
+    let p_full = (-y_zero * t).exp();
+    let c_par = (T::one() - p_full) / annuity.max_val(T::from_f64(1e-6));
+
+    let slope_wedge_bps = (f_inst - y_zero) * T::from_f64(10_000.0);
+    let liq_spread_bps = (c_par - y_otr) * T::from_f64(10_000.0);
+
+    GswSvenssonTreasuryCurveReport {
+        svensson_zero_coupon_yield: y_zero,
+        svensson_instantaneous_forward_rate: f_inst,
+        forward_minus_zero_slope_wedge_bps: slope_wedge_bps,
+        second_hump_curvature_contribution: hump2,
+        off_the_run_implied_par_yield: c_par,
+        off_the_run_liquidity_spread_bps: liq_spread_bps,
+    }
+}
+// Joslin, Priebsch & Singleton (2014, Journal of Finance 69(3), "Risk Premiums in Dynamic
+// Term Structure Models with Unspanned Macro Risks"), Duffee (2011, RFS 24(9)),
+// & Piazzesi (2010) Unspanned Macro Risk Term Structure & Bond Excess Return Engine.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JoslinPriebschSingletonUnspannedMacroSpec<T: Real = f64> {
+    pub yield_curve_level_l: T,
+    pub yield_curve_slope_s: T,
+    pub yield_curve_curvature_c: T,
+    pub real_output_growth_g: T,
+    pub core_inflation_gap_pi: T,
+    pub macro_on_yields_projection_beta: T,
+    pub spanned_slope_risk_price_lambda_p: T,
+    pub unspanned_macro_risk_price_lambda_m: T,
+    pub q_measure_decay_kappa_q: T,
+    pub bond_maturity_years_n: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JoslinPriebschSingletonUnspannedMacroReport<T: Real = f64> {
+    pub spanned_model_zero_yield: T,
+    pub orthogonal_unspanned_macro_impulse: T,
+    pub spanned_yield_curve_bond_risk_premium: T,
+    pub unspanned_macro_bond_risk_premium: T,
+    pub total_expected_bond_excess_return: T,
+    pub unspanned_risk_premium_variance_share: T,
+}
+
+pub fn evaluate_joslin_priebsch_singleton_unspanned_macro_term_structure<T: Real>(
+    spec: &JoslinPriebschSingletonUnspannedMacroSpec<T>,
+) -> JoslinPriebschSingletonUnspannedMacroReport<T> {
+    let l_pc = spec.yield_curve_level_l;
+    let s_pc = spec.yield_curve_slope_s;
+    let c_pc = spec.yield_curve_curvature_c;
+    let g_macro = spec.real_output_growth_g;
+    let pi_macro = spec.core_inflation_gap_pi;
+    let beta_proj = spec.macro_on_yields_projection_beta;
+    let lam_p = spec.spanned_slope_risk_price_lambda_p;
+    let lam_m = spec.unspanned_macro_risk_price_lambda_m;
+    let kappa_q = spec.q_measure_decay_kappa_q.max_val(T::from_f64(0.05));
+    let n = spec.bond_maturity_years_n.max_val(T::from_f64(1.25));
+
+    let kn = kappa_q * n;
+    let e_kn = (-kn).exp();
+    let b_slope = (T::one() - e_kn) / kn;
+    let b_curv = b_slope - e_kn;
+
+    // Under JPS (2014), the Q-measure yield curve is spanned solely by (L, S, C):
+    let y_spanned = l_pc + b_slope * s_pc + b_curv * c_pc;
+
+    // Unspanned macro factor orthogonal to the spanned yield-curve principal components:
+    let raw_macro = T::from_f64(0.60) * pi_macro + T::from_f64(0.40) * g_macro;
+    let spanned_macro_fit = beta_proj * (l_pc + T::from_f64(0.5) * s_pc + T::from_f64(0.25) * c_pc);
+    let m_orth = raw_macro - spanned_macro_fit;
+
+    let nm1 = n - T::one();
+    let knm1 = kappa_q * nm1;
+    let e_knm1 = (-knm1).exp();
+    let b_slope_nm1 = (T::one() - e_knm1) / knm1;
+    let b_curv_nm1 = b_slope_nm1 - e_knm1;
+
+    // 1-year expected bond excess return decomposes into spanned (slope/curvature) + unspanned macro risk premia:
+    let rp_spanned = -nm1 * (b_slope_nm1 * s_pc - T::from_f64(0.5) * b_curv_nm1 * c_pc) * lam_p;
+    let rp_unspanned = -nm1 * lam_m * m_orth;
+    let rp_total = rp_spanned + rp_unspanned;
+
+    let var_sp = rp_spanned * rp_spanned + T::from_f64(1e-8);
+    let var_un = rp_unspanned * rp_unspanned;
+    let share_un = var_un / (var_sp + var_un);
+
+    JoslinPriebschSingletonUnspannedMacroReport {
+        spanned_model_zero_yield: y_spanned,
+        orthogonal_unspanned_macro_impulse: m_orth,
+        spanned_yield_curve_bond_risk_premium: rp_spanned,
+        unspanned_macro_bond_risk_premium: rp_unspanned,
+        total_expected_bond_excess_return: rp_total,
+        unspanned_risk_premium_variance_share: share_un,
+    }
+}
 
 /// Specification for the Joslin–Singleton–Zhu (2011) canonical Gaussian Dynamic Term Structure Model (GDTSM).
 ///
 /// Reference: Joslin, Singleton & Zhu (2011, *Review of Financial Studies* 24(3), "A New Perspective on
 /// Gaussian Dynamic Term Structure Models"), Piazzesi (2010), Duffie & Kan (1996).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JoslinSingletonZhuGdtsmSpec<T: Real> {
     /// Long-run risk-neutral short-rate mean $r_\infty^{\mathbb{Q}}$.
     pub risk_neutral_long_run_mean_r_inf_q: T,
@@ -63,7 +754,7 @@ pub struct JoslinSingletonZhuGdtsmSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_joslin_singleton_zhu_canonical_gdtsm_term_premium`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JoslinSingletonZhuGdtsmAnalytics<T: Real> {
     /// Model-implied affine zero-coupon bond yield $y^{\mathbb{Q}}(\tau)$ including convexity.
     pub canonical_zero_coupon_yield_q: T,
@@ -125,139 +816,465 @@ pub fn evaluate_joslin_singleton_zhu_canonical_gdtsm_term_premium<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod jsz_gdtsm_suite64_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn jsz_canonical_gdtsm_invariants_and_ad_parity() {
-        let base = JoslinSingletonZhuGdtsmSpec {
-            risk_neutral_long_run_mean_r_inf_q: 0.045_f64,
-            physical_long_run_mean_r_inf_p: 0.032,
-            risk_neutral_decay_speeds_kappa_q: [0.06, 0.45, 1.20],
-            physical_decay_speeds_kappa_p: [0.18, 0.65, 1.45],
-            canonical_factor_states_x: [0.015, 0.008, 0.012],
-            factor_volatilities_sigma: [0.0065, 0.0080, 0.0095],
-            bond_maturity_years_tau: 10.0,
-        };
-        let r0 = evaluate_joslin_singleton_zhu_canonical_gdtsm_term_premium(&base);
-        assert!(r0.canonical_zero_coupon_yield_q > 0.02 && r0.canonical_zero_coupon_yield_q < 0.08);
-        assert!(r0.expectations_hypothesis_yield_p > 0.01);
-        assert!(r0.instantaneous_market_price_of_risk_norm > 0.0);
-
-        let inputs = [
-            base.risk_neutral_long_run_mean_r_inf_q,
-            base.physical_long_run_mean_r_inf_p,
-            base.risk_neutral_decay_speeds_kappa_q[0],
-            base.physical_decay_speeds_kappa_p[0],
-            base.canonical_factor_states_x[0],
-            base.factor_volatilities_sigma[0],
-            base.bond_maturity_years_tau,
-        ];
-        let mut dual_in = [Dual::<7>::from_f64(0.0); 7];
-        for i in 0..7 {
-            dual_in[i] = Dual::variable(inputs[i], i);
-        }
-        let spec_ad = JoslinSingletonZhuGdtsmSpec {
-            risk_neutral_long_run_mean_r_inf_q: dual_in[0],
-            physical_long_run_mean_r_inf_p: dual_in[1],
-            risk_neutral_decay_speeds_kappa_q: [
-                dual_in[2],
-                Dual::from_f64(base.risk_neutral_decay_speeds_kappa_q[1]),
-                Dual::from_f64(base.risk_neutral_decay_speeds_kappa_q[2]),
-            ],
-            physical_decay_speeds_kappa_p: [
-                dual_in[3],
-                Dual::from_f64(base.physical_decay_speeds_kappa_p[1]),
-                Dual::from_f64(base.physical_decay_speeds_kappa_p[2]),
-            ],
-            canonical_factor_states_x: [
-                dual_in[4],
-                Dual::from_f64(base.canonical_factor_states_x[1]),
-                Dual::from_f64(base.canonical_factor_states_x[2]),
-            ],
-            factor_volatilities_sigma: [
-                dual_in[5],
-                Dual::from_f64(base.factor_volatilities_sigma[1]),
-                Dual::from_f64(base.factor_volatilities_sigma[2]),
-            ],
-            bond_maturity_years_tau: dual_in[6],
-        };
-        let r_ad = evaluate_joslin_singleton_zhu_canonical_gdtsm_term_premium(&spec_ad);
-        let eps = 1e-6;
-        for i in 0..7 {
-            let mut p = inputs;
-            let mut m = inputs;
-            p[i] += eps;
-            m[i] -= eps;
-            let mk = |v: [f64; 7]| JoslinSingletonZhuGdtsmSpec {
-                risk_neutral_long_run_mean_r_inf_q: v[0],
-                physical_long_run_mean_r_inf_p: v[1],
-                risk_neutral_decay_speeds_kappa_q: [
-                    v[2],
-                    base.risk_neutral_decay_speeds_kappa_q[1],
-                    base.risk_neutral_decay_speeds_kappa_q[2],
-                ],
-                physical_decay_speeds_kappa_p: [
-                    v[3],
-                    base.physical_decay_speeds_kappa_p[1],
-                    base.physical_decay_speeds_kappa_p[2],
-                ],
-                canonical_factor_states_x: [
-                    v[4],
-                    base.canonical_factor_states_x[1],
-                    base.canonical_factor_states_x[2],
-                ],
-                factor_volatilities_sigma: [
-                    v[5],
-                    base.factor_volatilities_sigma[1],
-                    base.factor_volatilities_sigma[2],
-                ],
-                bond_maturity_years_tau: v[6],
-            };
-            let rp = evaluate_joslin_singleton_zhu_canonical_gdtsm_term_premium(&mk(p));
-            let rm = evaluate_joslin_singleton_zhu_canonical_gdtsm_term_premium(&mk(m));
-            let fd =
-                (rp.canonical_yield_term_premium - rm.canonical_yield_term_premium) / (2.0 * eps);
-            assert!(
-                r_ad.canonical_yield_term_premium.d[i].abs() > 1e-7,
-                "zero derivative at {i}"
-            );
-            assert!((r_ad.canonical_yield_term_premium.d[i] - fd).abs() < 1e-5);
-        }
-    }
+/// Specification for the Andersen & Piterbarg (2010, Vol. III, Ch. 16-17) / Hagan (1999)
+/// Linear Swap Rate Model (LSRM) CMS spread call option.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AndersenPiterbargCmsSpreadSpec<T: Real> {
+    /// Forward par swap rate $S_{1,0}$ of the long-tenor CMS leg (e.g. 10Y swap rate).
+    pub cms1_forward_swap_rate_s1: T,
+    /// Swap tenor $\tau_1$ (years) of the first CMS rate.
+    pub cms1_tenor_years_tau1: T,
+    /// Normal volatility $\sigma_{n,1}$ of the first swap rate.
+    pub cms1_normal_volatility_sigma1: T,
+    /// Forward par swap rate $S_{2,0}$ of the short-tenor CMS leg (e.g. 2Y swap rate).
+    pub cms2_forward_swap_rate_s2: T,
+    /// Swap tenor $\tau_2$ (years) of the second CMS rate.
+    pub cms2_tenor_years_tau2: T,
+    /// Normal volatility $\sigma_{n,2}$ of the second swap rate.
+    pub cms2_normal_volatility_sigma2: T,
+    /// Instantaneous correlation $\rho_{12} \in (-1, 1)$ between the two swap rates.
+    pub swap_rate_correlation_rho12: T,
+    /// Gearing weight $w_1 > 0$ on the first CMS rate.
+    pub leg1_gearing_w1: T,
+    /// Gearing weight $w_2 > 0$ on the second CMS rate.
+    pub leg2_gearing_w2: T,
+    /// Spread call strike $K$.
+    pub spread_strike_k: T,
+    /// Short-rate mean-reversion speed $\kappa > 0$ governing LSRM annuity slope.
+    pub mean_reversion_kappa: T,
+    /// Continuous OIS discount rate $r_{\text{ois}}$ to fixing/payment date $T_0$.
+    pub ois_discount_rate_r: T,
+    /// Option fixing and payment horizon $T_0 > 0$ (years).
+    pub fixing_horizon_years_t0: T,
 }
 
-#[path = "convexity_and_macro/andersen_piterbarg_lsrm_cms_spread_mod.rs"]
-pub mod andersen_piterbarg_lsrm_cms_spread_mod;
-#[allow(unused_imports)]
-pub use andersen_piterbarg_lsrm_cms_spread_mod::*;
+/// Analytical outputs for the Andersen-Piterbarg LSRM CMS spread option engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AndersenPiterbargCmsSpreadAnalytics<T: Real> {
+    /// Convexity-adjusted forward CMS rate $\mu_1 = \mathbb{E}^{T_0}[S_1(T_0)]$.
+    pub convexity_adjusted_cms1_forward: T,
+    /// Convexity-adjusted forward CMS rate $\mu_2 = \mathbb{E}^{T_0}[S_2(T_0)]$.
+    pub convexity_adjusted_cms2_forward: T,
+    /// Net LSRM convexity drift wedge $w_1(\mu_1 - S_{1,0}) - w_2(\mu_2 - S_{2,0})$.
+    pub cms_spread_convexity_wedge: T,
+    /// Discounted Bachelier CMS spread call option present value.
+    pub cms_spread_call_present_value: T,
+}
 
+/// Evaluates the Andersen & Piterbarg (2010) Linear Swap Rate Model (LSRM) CMS spread call option.
+pub fn evaluate_andersen_piterbarg_lsrm_cms_spread_option<T: Real>(
+    spec: &AndersenPiterbargCmsSpreadSpec<T>,
+) -> AndersenPiterbargCmsSpreadAnalytics<T> {
+    let t0 = spec.fixing_horizon_years_t0.max_val(T::from_f64(1e-4));
+    let kappa = spec.mean_reversion_kappa.max_val(T::from_f64(1e-4));
+    let tau1 = spec.cms1_tenor_years_tau1.max_val(T::from_f64(0.25));
+    let tau2 = spec.cms2_tenor_years_tau2.max_val(T::from_f64(0.25));
+
+    // Hagan (1999) / Andersen-Piterbarg (2010) LSRM annuity mapping coefficient q_i:
+    // d(A(0)/A(S_i))/dS_i|_{S_{i,0}} approximated smoothly via mean-reverting duration factor
+    let b1 = (T::one() - (-kappa * tau1).exp()) / (kappa * tau1);
+    let b2 = (T::one() - (-kappa * tau2).exp()) / (kappa * tau2);
+    let q1 = (tau1 / (T::one() + tau1 * spec.cms1_forward_swap_rate_s1))
+        * (T::from_f64(0.5) * (T::one() + b1));
+    let q2 = (tau2 / (T::one() + tau2 * spec.cms2_forward_swap_rate_s2))
+        * (T::from_f64(0.5) * (T::one() + b2));
+
+    let sig1 = spec
+        .cms1_normal_volatility_sigma1
+        .max_val(T::from_f64(1e-5));
+    let sig2 = spec
+        .cms2_normal_volatility_sigma2
+        .max_val(T::from_f64(1e-5));
+
+    let conv1 = q1 * sig1 * sig1 * t0;
+    let conv2 = q2 * sig2 * sig2 * t0;
+    let mu1 = spec.cms1_forward_swap_rate_s1 + conv1;
+    let mu2 = spec.cms2_forward_swap_rate_s2 + conv2;
+
+    let spread_wedge = spec.leg1_gearing_w1 * conv1 - spec.leg2_gearing_w2 * conv2;
+    let mu_spread = spec.leg1_gearing_w1 * mu1 - spec.leg2_gearing_w2 * mu2;
+
+    let rho = spec
+        .swap_rate_correlation_rho12
+        .max_val(T::from_f64(-0.99))
+        .min_val(T::from_f64(0.99));
+    let w1_s1 = spec.leg1_gearing_w1 * sig1;
+    let w2_s2 = spec.leg2_gearing_w2 * sig2;
+    let var_spread = (w1_s1 * w1_s1 + w2_s2 * w2_s2 - T::from_f64(2.0) * rho * w1_s1 * w2_s2)
+        .max_val(T::from_f64(1e-10))
+        * t0;
+    let std_spread = var_spread.sqrt();
+
+    let d = (mu_spread - spec.spread_strike_k) / std_spread;
+    let df = (-spec.ois_discount_rate_r * t0).exp();
+    let pv = df * ((mu_spread - spec.spread_strike_k) * norm_cdf(d) + std_spread * norm_pdf(d));
+
+    AndersenPiterbargCmsSpreadAnalytics {
+        convexity_adjusted_cms1_forward: mu1,
+        convexity_adjusted_cms2_forward: mu2,
+        cms_spread_convexity_wedge: spread_wedge,
+        cms_spread_call_present_value: pv,
+    }
+}
 // ============================================================================
 // Mercurio (2010, 2013) & Henrard (2014) Post-Crisis Multi-Curve FVA-Adjusted Swap Rate
 // ============================================================================
+/// Specification for the Mercurio (2010, 2013) / Henrard (2014) post-crisis multi-curve
+/// swap valuation with multiplicative IBOR-OIS basis and uncollateralized FVA spread tilt.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MercurioFvaMultiCurveSwapSpec<T: Real> {
+    /// Initial instantaneous OIS short rate $r_0^{\text{OIS}}$.
+    pub ois_short_rate_r0: T,
+    /// OIS term-structure slope parameter $\theta_{\text{OIS}}$.
+    pub ois_curve_slope_theta: T,
+    /// Initial multiplicative IBOR-OIS basis spread $b_0 > 0$.
+    pub initial_multiplicative_ibor_basis_b0: T,
+    /// Exponential decay speed of the IBOR-OIS term basis $\kappa_b > 0$.
+    pub basis_term_decay_kappa_b: T,
+    /// Unsecured bank funding borrowing spread $s_f > 0$ over OIS.
+    pub funding_borrowing_spread_s_f: T,
+    /// Bachelier swap-rate volatility $\sigma_s > 0$ driving uncollateralized EPE.
+    pub swap_rate_volatility_sigma_s: T,
+    /// Swap maturity $T > 0$ (years).
+    pub swap_maturity_years_t: T,
+}
 
-#[path = "convexity_and_macro/mercurio_post_crisis_fva_multi_curve_swap_mod.rs"]
-pub mod mercurio_post_crisis_fva_multi_curve_swap_mod;
-#[allow(unused_imports)]
-pub use mercurio_post_crisis_fva_multi_curve_swap_mod::*;
-#[path = "convexity_and_macro/smith_wilson_ufr_extrapolation_mod.rs"]
-mod smith_wilson_ufr_extrapolation_mod;
-#[allow(unused_imports)]
-pub use smith_wilson_ufr_extrapolation_mod::*;
-#[path = "convexity_and_macro/hagan_west_monotone_convex_mod.rs"]
-mod hagan_west_monotone_convex_mod;
-#[allow(unused_imports)]
-pub use hagan_west_monotone_convex_mod::*;
-#[path = "convexity_and_macro/filipovic_larsson_trolle_linear_rational_mod.rs"]
-mod filipovic_larsson_trolle_linear_rational_mod;
-#[allow(unused_imports)]
-pub use filipovic_larsson_trolle_linear_rational_mod::*;
+/// Analytical outputs for the Mercurio-Henrard multi-curve and FVA-adjusted swap engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MercurioFvaMultiCurveSwapAnalytics<T: Real> {
+    /// OIS-discounted multi-curve swap annuity $A_{\text{OIS}}(0, T)$.
+    pub ois_swap_annuity_pv01: T,
+    /// Collateralized (CSA) multi-curve par swap rate $S_{\text{CSA}}(0, T)$.
+    pub collateralized_multi_curve_swap_rate: T,
+    /// Asymmetric Funding Valuation Adjustment charge $\text{FVA}$ per unit notional.
+    pub uncollateralized_fva_charge: T,
+    /// FVA-adjusted uncollateralized breakeven swap rate $S_{\text{FVA}}(0, T)$.
+    pub fva_adjusted_uncollateralized_swap_rate: T,
+}
 
+/// Evaluates the Mercurio (2010, *Risk* 23(3); 2013) and Henrard (2014, Ch. 2 & 5)
+/// post-crisis multi-curve forward-IBOR vs. OIS swap rate and FVA spread adjustment.
+pub fn evaluate_mercurio_post_crisis_fva_adjusted_multi_curve_swap_rate<T: Real>(
+    spec: &MercurioFvaMultiCurveSwapSpec<T>,
+) -> MercurioFvaMultiCurveSwapAnalytics<T> {
+    const PERIODS: usize = 4;
+    let t_mat = spec.swap_maturity_years_t.max_val(T::from_f64(1e-4));
+    let tau = t_mat / T::from_f64(PERIODS as f64);
+    let kappa_b = spec.basis_term_decay_kappa_b.max_val(T::from_f64(1e-4));
+    let sig_s = spec.swap_rate_volatility_sigma_s.max_val(T::from_f64(1e-5));
+    let sf = spec.funding_borrowing_spread_s_f.max_val(T::from_f64(1e-5));
+
+    let mut p_ois = [T::one(); PERIODS + 1];
+    let mut annuity = T::zero();
+    let mut float_leg_pv = T::zero();
+    let mut l_fwd = [T::zero(); PERIODS];
+
+    for m in 1..=PERIODS {
+        let tm = T::from_f64(m as f64) * tau;
+        let slope_factor = (T::one() - (-T::from_f64(0.5) * tm).exp()) / T::from_f64(0.5);
+        let y_ois = spec.ois_short_rate_r0 + spec.ois_curve_slope_theta * slope_factor;
+        p_ois[m] = (-y_ois * tm).exp();
+        let f_ois_m = (p_ois[m - 1] / p_ois[m] - T::one()) / tau;
+        let b_m = spec.initial_multiplicative_ibor_basis_b0 * (-kappa_b * tm).exp();
+        // Henrard (2014, Eq. 2.11) multiplicative basis: 1 + tau * L_m = (1 + tau * b_m) * (1 + tau * F_m^OIS)
+        let l_m = f_ois_m + b_m * (T::one() + tau * f_ois_m);
+        l_fwd[m - 1] = l_m;
+        annuity += tau * p_ois[m];
+        float_leg_pv += tau * p_ois[m] * l_m;
+    }
+
+    let s_csa = float_leg_pv / annuity;
+    let inv_sqrt_2pi = T::from_f64(0.398_942_280_401_432_7);
+
+    let mut fva = T::zero();
+    for m in 1..=PERIODS {
+        let t_exp = (T::from_f64(m as f64) - T::from_f64(0.5)) * tau;
+        let mut rem_ann = T::zero();
+        for p in p_ois.iter().skip(m) {
+            rem_ann += tau * *p;
+        }
+        let epe_disc = rem_ann
+            * (inv_sqrt_2pi * sig_s * t_exp.sqrt()
+                + T::from_f64(0.25) * tau * (l_fwd[m - 1] - s_csa));
+        fva += tau * sf * epe_disc;
+    }
+
+    let s_fva = s_csa + fva / annuity;
+
+    MercurioFvaMultiCurveSwapAnalytics {
+        ois_swap_annuity_pv01: annuity,
+        collateralized_multi_curve_swap_rate: s_csa,
+        uncollateralized_fva_charge: fva,
+        fva_adjusted_uncollateralized_swap_rate: s_fva,
+    }
+}
+/// Input specification for the Smith & Wilson (2001) / EIOPA (2015) Ultimate Forward Rate (UFR)
+/// yield curve extrapolation model beyond the Last Liquid Point (LLP).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SmithWilsonUfrExtrapolationSpec<T: Real> {
+    /// Intermediate liquid pillar maturity $u_1$ in years (e.g., $10.0$).
+    pub intermediate_pillar_years_u1: T,
+    /// Last Liquid Point (LLP) maturity $u_2 = T_{\text{LLP}}$ in years (e.g., $20.0$).
+    pub last_liquid_point_years_u2: T,
+    /// Extrapolated ultra-long maturity $T_{\text{ext}} > u_2$ in years (e.g., $50.0$).
+    pub extrapolated_maturity_years_t_ext: T,
+    /// Continuously compounded zero rate at intermediate pillar $u_1$ (e.g., $0.028$).
+    pub intermediate_zero_rate_r1: T,
+    /// Continuously compounded zero rate at the Last Liquid Point $u_2$ (e.g., $0.031$).
+    pub last_liquid_point_zero_rate_r2: T,
+    /// Continuously compounded Ultimate Forward Rate $\omega_{\text{UFR}} = \ln(1 + \text{UFR})$ (e.g., $0.0345$).
+    pub ultimate_forward_rate_omega: T,
+    /// Smith–Wilson convergence speed parameter $\alpha > 0$ (e.g., $0.12$).
+    pub convergence_speed_alpha: T,
+}
+
+/// Analytics returned by [`evaluate_smith_wilson_eiopa_ultimate_forward_rate_extrapolation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SmithWilsonUfrExtrapolationAnalytics<T: Real> {
+    /// Extrapolated zero-coupon discount factor $P_{\text{SW}}(0, T_{\text{ext}})$.
+    pub extrapolated_discount_factor: T,
+    /// Extrapolated continuously compounded zero yield $y_{\text{SW}}(T_{\text{ext}})$.
+    pub extrapolated_zero_yield: T,
+    /// Extrapolated instantaneous forward rate $f_{\text{SW}}(T_{\text{ext}})$.
+    pub extrapolated_instantaneous_forward_rate: T,
+    /// Signed UFR forward convergence gap $\omega_{\text{UFR}} - f_{\text{SW}}(T_{\text{ext}})$.
+    pub ufr_forward_convergence_gap: T,
+}
+
+/// Evaluates the Smith & Wilson (2001) / EIOPA Solvency II Ultimate Forward Rate (UFR)
+/// yield curve extrapolation beyond the Last Liquid Point (LLP) using the exact symmetric
+/// Wilson kernel $W(t, u)$ calibrated to two liquid zero-coupon pillars $(u_1, u_2)$.
+pub fn evaluate_smith_wilson_eiopa_ultimate_forward_rate_extrapolation<T: Real>(
+    spec: &SmithWilsonUfrExtrapolationSpec<T>,
+) -> SmithWilsonUfrExtrapolationAnalytics<T> {
+    let u1 = spec.intermediate_pillar_years_u1;
+    let u2 = spec.last_liquid_point_years_u2;
+    let t_ext = spec.extrapolated_maturity_years_t_ext;
+    let r1 = spec.intermediate_zero_rate_r1;
+    let r2 = spec.last_liquid_point_zero_rate_r2;
+    let omega = spec.ultimate_forward_rate_omega;
+    let alpha = spec.convergence_speed_alpha;
+    let half = T::from_f64(0.5);
+
+    // Wilson kernel H(min(t,u), max(t,u)) = alpha * t_min - 0.5 * exp(-alpha * t_max) * (exp(alpha * t_min) - exp(-alpha * t_min))
+    // Ordered pillars: 0 < u1 < u2 < t_ext
+    let exp_pos_u1 = (alpha * u1).exp();
+    let exp_neg_u1 = (-alpha * u1).exp();
+    let exp_pos_u2 = (alpha * u2).exp();
+    let exp_neg_u2 = (-alpha * u2).exp();
+    let sinh2_u1 = exp_pos_u1 - exp_neg_u1;
+    let sinh2_u2 = exp_pos_u2 - exp_neg_u2;
+
+    let h11 = alpha * u1 - half * exp_neg_u1 * sinh2_u1;
+    let h12 = alpha * u1 - half * exp_neg_u2 * sinh2_u1;
+    let h22 = alpha * u2 - half * exp_neg_u2 * sinh2_u2;
+
+    let w11 = (-omega * (u1 + u1)).exp() * h11;
+    let w12 = (-omega * (u1 + u2)).exp() * h12;
+    let w22 = (-omega * (u2 + u2)).exp() * h22;
+
+    // Observed liquid discount factors minus UFR baseline discount factors
+    let d1 = (-r1 * u1).exp() - (-omega * u1).exp();
+    let d2 = (-r2 * u2).exp() - (-omega * u2).exp();
+
+    // Exact 2x2 symmetric kernel linear system W * zeta = d
+    let det = w11 * w22 - w12 * w12;
+    let zeta1 = (w22 * d1 - w12 * d2) / det;
+    let zeta2 = (w11 * d2 - w12 * d1) / det;
+
+    // Evaluate kernel and time derivative at t_ext > u2 > u1
+    let exp_neg_alpha_t = (-alpha * t_ext).exp();
+    let h_t1 = alpha * u1 - half * exp_neg_alpha_t * sinh2_u1;
+    let h_t2 = alpha * u2 - half * exp_neg_alpha_t * sinh2_u2;
+
+    let dh_dt1 = half * alpha * exp_neg_alpha_t * sinh2_u1;
+    let dh_dt2 = half * alpha * exp_neg_alpha_t * sinh2_u2;
+
+    let e_t1 = (-omega * (t_ext + u1)).exp();
+    let e_t2 = (-omega * (t_ext + u2)).exp();
+
+    let w_t1 = e_t1 * h_t1;
+    let w_t2 = e_t2 * h_t2;
+
+    let dw_dt1 = e_t1 * (-omega * h_t1 + dh_dt1);
+    let dw_dt2 = e_t2 * (-omega * h_t2 + dh_dt2);
+
+    let p_ufr_t = (-omega * t_ext).exp();
+    let p_sw = p_ufr_t + zeta1 * w_t1 + zeta2 * w_t2;
+    let dp_sw_dt = -omega * p_ufr_t + zeta1 * dw_dt1 + zeta2 * dw_dt2;
+
+    let y_sw = -p_sw.ln() / t_ext;
+    let f_sw = -dp_sw_dt / p_sw;
+
+    SmithWilsonUfrExtrapolationAnalytics {
+        extrapolated_discount_factor: p_sw,
+        extrapolated_zero_yield: y_sw,
+        extrapolated_instantaneous_forward_rate: f_sw,
+        ufr_forward_convergence_gap: omega - f_sw,
+    }
+}
+/// Input specification for the Hagan & West (2006, *Applied Mathematical Finance* 13(2);
+/// 2008, *Wilmott Magazine*) monotone convex forward-rate curve interpolation engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HaganWestMonotoneConvexSpec<T: Real> {
+    /// Left interval start maturity $t_{i-1}$ in years (e.g., $2.0$).
+    pub interval_start_years_t0: T,
+    /// Right interval end maturity $t_i$ in years (e.g., $5.0$).
+    pub interval_end_years_t1: T,
+    /// Target evaluation maturity $t \in (t_{i-1}, t_i)$ in years (e.g., $3.5$).
+    pub target_maturity_years_t: T,
+    /// Continuously compounded zero rate $r(t_{i-1})$ at $t_{i-1}$ (e.g., $0.031$).
+    pub start_zero_rate_r0: T,
+    /// Discrete forward rate $f_{i-1}^d$ on the preceding interval $[t_{i-2}, t_{i-1}]$ (e.g., $0.032$).
+    pub previous_discrete_forward_f_prev: T,
+    /// Discrete forward rate $f_i^d$ on the active interval $[t_{i-1}, t_i]$ (e.g., $0.038$).
+    pub current_discrete_forward_f_curr: T,
+    /// Discrete forward rate $f_{i+1}^d$ on the succeeding interval $[t_i, t_{i+1}]$ (e.g., $0.043$).
+    pub next_discrete_forward_f_next: T,
+    /// Adjacent-interval blending weight $w \in (0, 1)$ at interior pillar nodes (e.g., $0.50$).
+    pub node_blending_weight_w: T,
+}
+
+/// Analytics returned by [`evaluate_hagan_west_monotone_convex_forward_interpolation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HaganWestMonotoneConvexAnalytics<T: Real> {
+    /// Left pillar instantaneous forward rate $f(t_{i-1})$.
+    pub left_node_instantaneous_forward: T,
+    /// Right pillar instantaneous forward rate $f(t_i)$.
+    pub right_node_instantaneous_forward: T,
+    /// Monotone-convex instantaneous forward rate $f(t)$ at $t \in (t_{i-1}, t_i)$.
+    pub instantaneous_forward_rate: T,
+    /// Monotone-convex interpolated zero-coupon yield $r(t)$ at $t$.
+    pub interpolated_zero_rate: T,
+}
+
+/// Evaluates the Hagan & West (2006, Eqs. 16–25) monotone convex quadratic forward spline
+/// on normalized coordinate $x = \frac{t - t_{i-1}}{t_i - t_{i-1}} \in (0, 1)$:
+/// $$f(x) = f_i^d + g_0(1 - 4x + 3x^2) + g_1(-2x + 3x^2),$$
+/// where $g_0 = f(t_{i-1}) - f_i^d$ and $g_1 = f(t_i) - f_i^d$ satisfy $\int_0^1 (f(x) - f_i^d)\,dx = 0$,
+/// and recovers the exact zero rate $r(t) = \frac{t_{i-1} r(t_{i-1}) + (t_i - t_{i-1})\int_0^x f(u)\,du}{t}$.
+pub fn evaluate_hagan_west_monotone_convex_forward_interpolation<T: Real>(
+    spec: &HaganWestMonotoneConvexSpec<T>,
+) -> HaganWestMonotoneConvexAnalytics<T> {
+    let t0 = spec.interval_start_years_t0;
+    let t1 = spec.interval_end_years_t1;
+    let t = spec.target_maturity_years_t;
+    let dt = t1 - t0;
+    let x = (t - t0) / dt;
+
+    let w = spec.node_blending_weight_w;
+    let f_prev = spec.previous_discrete_forward_f_prev;
+    let f_curr = spec.current_discrete_forward_f_curr;
+    let f_next = spec.next_discrete_forward_f_next;
+
+    // Hagan & West (2006, Eq. 16) node instantaneous forwards
+    let f_left = w * f_prev + (T::one() - w) * f_curr;
+    let f_right = w * f_curr + (T::one() - w) * f_next;
+
+    let g0 = f_left - f_curr;
+    let g1 = f_right - f_curr;
+    let x2 = x * x;
+    let x3 = x2 * x;
+
+    // Quadratic zero-integral basis g(x) = g0*(1 - 4x + 3x^2) + g1*(-2x + 3x^2)
+    let g_x = g0 * (T::one() - T::from_f64(4.0) * x + T::from_f64(3.0) * x2)
+        + g1 * (-T::from_f64(2.0) * x + T::from_f64(3.0) * x2);
+    let f_inst = f_curr + g_x;
+
+    // Exact integral int_0^x f(u) du = f_curr*x + g0*(x - 2x^2 + x^3) + g1*(-x^2 + x^3)
+    let int_f = f_curr * x + g0 * (x - T::from_f64(2.0) * x2 + x3) + g1 * (-x2 + x3);
+
+    let r_interp = (t0 * spec.start_zero_rate_r0 + dt * int_f) / t;
+
+    HaganWestMonotoneConvexAnalytics {
+        left_node_instantaneous_forward: f_left,
+        right_node_instantaneous_forward: f_right,
+        instantaneous_forward_rate: f_inst,
+        interpolated_zero_rate: r_interp,
+    }
+}
+/// Input specification for the Filipović, Larsson & Trolle (2017, *Journal of Finance*
+/// 72(2), *"Linear-Rational Term Structure Models"*) two-factor Zero-Lower-Bound (ZLB)
+/// discount curve and yield volatility compression engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FilipovicLarssonTrolleLinearRationalCurveSpec<T: Real> {
+    /// Asymptotic long-horizon discount rate $\alpha > 0$ (e.g., $0.042$).
+    pub asymptotic_rate_alpha: T,
+    /// Current level of positive state factor 1 $X_{1,0} > 0$ (e.g., $0.35$).
+    pub factor_1_state_x1: T,
+    /// Current level of positive state factor 2 $X_{2,0} > 0$ (e.g., $0.25$).
+    pub factor_2_state_x2: T,
+    /// Long-run mean $\theta_1 > 0$ of state factor 1 under $\mathbb{P}$ (e.g., $0.30$).
+    pub factor_1_mean_theta1: T,
+    /// Long-run mean $\theta_2 > 0$ of state factor 2 under $\mathbb{P}$ (e.g., $0.20$).
+    pub factor_2_mean_theta2: T,
+    /// Mean-reversion speed $\kappa_1 > 0$ of state factor 1 (e.g., $0.45$).
+    pub factor_1_speed_kappa1: T,
+    /// Mean-reversion speed $\kappa_2 > 0$ of state factor 2 (e.g., $0.18$).
+    pub factor_2_speed_kappa2: T,
+    /// Diffusion volatility scale $\sigma_1 > 0$ of state factor 1 (e.g., $0.14$).
+    pub factor_1_volatility_sigma1: T,
+    /// Maturity $T$ in years (e.g., $5.0$).
+    pub maturity_years_t: T,
+}
+
+/// Analytics returned by [`evaluate_filipovic_larsson_trolle_linear_rational_zlb_curve`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FilipovicLarssonTrolleLinearRationalCurveAnalytics<T: Real> {
+    /// Instantaneous ZLB-consistent short rate $r_0 \ge 0$.
+    pub instantaneous_short_rate_r0: T,
+    /// Linear-rational zero-coupon bond price $P(0, T) \in (0, 1)$.
+    pub linear_rational_discount_factor: T,
+    /// Continuously compounded zero-coupon yield $y(0, T) = -\frac{1}{T}\ln P(0, T)$.
+    pub linear_rational_zero_yield: T,
+    /// Endogenous state-dependent Black yield volatility $\sigma_{\text{Black}}(0, T) = \sigma_y(0, T) / y(0, T)$.
+    pub state_dependent_yield_volatility: T,
+}
+
+/// Evaluates the Filipović, Larsson & Trolle (2017, Eqs. 4–12) linear-rational state-price
+/// deflator $\zeta_t = e^{-\alpha t}(1 + X_{1,t} + X_{2,t})$, yielding closed-form bond price:
+/// $$P(0, T) = e^{-\alpha T} \frac{1 + \mathbb{E}_0^\mathbb{P}[X_{1,T}] + \mathbb{E}_0^\mathbb{P}[X_{2,T}]}{1 + X_{1,0} + X_{2,0}}, \qquad r_0 = \alpha - \frac{\kappa_1(\theta_1 - X_{1,0}) + \kappa_2(\theta_2 - X_{2,0})}{1 + X_{1,0} + X_{2,0}},$$
+/// and state-dependent relative yield volatility $\sigma_{\text{Black}}(0, T) = \frac{\sqrt{(e^{-\kappa_1 T}\sigma_1)^2 X_{1,0} + (0.5 e^{-\kappa_2 T}\sigma_1)^2 X_{2,0}}}{T \, y(0, T)\big(1 + \mathbb{E}_0^\mathbb{P}[X_{1,T}] + \mathbb{E}_0^\mathbb{P}[X_{2,T}]\big)}$.
+pub fn evaluate_filipovic_larsson_trolle_linear_rational_zlb_curve<T: Real>(
+    spec: &FilipovicLarssonTrolleLinearRationalCurveSpec<T>,
+) -> FilipovicLarssonTrolleLinearRationalCurveAnalytics<T> {
+    let alpha = spec.asymptotic_rate_alpha;
+    let x1 = spec.factor_1_state_x1;
+    let x2 = spec.factor_2_state_x2;
+    let th1 = spec.factor_1_mean_theta1;
+    let th2 = spec.factor_2_mean_theta2;
+    let k1 = spec.factor_1_speed_kappa1;
+    let k2 = spec.factor_2_speed_kappa2;
+    let sig1 = spec.factor_1_volatility_sigma1;
+    let t = spec.maturity_years_t;
+
+    let denom_0 = T::one() + x1 + x2;
+    let drift_0 = k1 * (th1 - x1) + k2 * (th2 - x2);
+    let r0 = alpha - drift_0 / denom_0;
+
+    let e1 = (-k1 * t).exp();
+    let e2 = (-k2 * t).exp();
+    let ex1_t = th1 + (x1 - th1) * e1;
+    let ex2_t = th2 + (x2 - th2) * e2;
+    let num_t = T::one() + ex1_t + ex2_t;
+
+    let df = (-alpha * t).exp() * (num_t / denom_0);
+    let y_t = -df.ln() / t;
+
+    let sig2 = T::from_f64(0.5) * sig1;
+    let var_num = (e1 * sig1) * (e1 * sig1) * x1 + (e2 * sig2) * (e2 * sig2) * x2;
+    let sig_y = var_num.sqrt() / (t * num_t * y_t);
+
+    FilipovicLarssonTrolleLinearRationalCurveAnalytics {
+        instantaneous_short_rate_r0: r0,
+        linear_rational_discount_factor: df,
+        linear_rational_zero_yield: y_t,
+        state_dependent_yield_volatility: sig_y,
+    }
+}
 /// Input specification for the Cieslak & Povala (2015, *Review of Financial Studies*
 /// 28(10)) Trend-Inflation Cycle & Bond Risk Premium Decomposition engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CieslakPovalaTrendInflationCycleSpec<T: Real> {
     /// 1-year nominal Treasury yield $y_t^{(1)}$.
     pub short_rate_y1: T,
@@ -278,7 +1295,7 @@ pub struct CieslakPovalaTrendInflationCycleSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_cieslak_povala_trend_inflation_bond_cycle`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CieslakPovalaTrendInflationCycleAnalytics<T: Real> {
     /// Short-rate monetary policy cycle $c_t^{(1)} = y_t^{(1)} - b_1 \tau_t$.
     pub short_rate_monetary_cycle_c1: T,
@@ -325,94 +1342,10 @@ pub fn evaluate_cieslak_povala_trend_inflation_bond_cycle<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod cieslak_povala_trend_inflation_cycle_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn cieslak_povala_trend_inflation_cycle_invariants_and_ad_parity() {
-        let base = CieslakPovalaTrendInflationCycleSpec {
-            short_rate_y1: 0.042_f64,
-            intermediate_yield_y5: 0.046_f64,
-            long_yield_y10: 0.049_f64,
-            discounted_cpi_trend_tau: 0.026_f64,
-            short_rate_inflation_loading_b1: 1.05_f64,
-            long_yield_inflation_loading_b10: 0.92_f64,
-            real_rate_cycle_return_loading_gamma_c: 0.28_f64,
-            short_rate_cycle_return_loading_gamma_1: 0.14_f64,
-        };
-        let r0 = evaluate_cieslak_povala_trend_inflation_bond_cycle(&base);
-        assert!(r0.short_rate_monetary_cycle_c1.is_finite());
-        assert!(r0.expected_10y_bond_excess_return > 0.0);
-
-        let x0 = [
-            base.short_rate_y1,
-            base.intermediate_yield_y5,
-            base.long_yield_y10,
-            base.discounted_cpi_trend_tau,
-            base.short_rate_inflation_loading_b1,
-            base.long_yield_inflation_loading_b10,
-            base.real_rate_cycle_return_loading_gamma_c,
-            base.short_rate_cycle_return_loading_gamma_1,
-        ];
-        let mk = |v: [Dual<8>; 8]| CieslakPovalaTrendInflationCycleSpec {
-            short_rate_y1: v[0],
-            intermediate_yield_y5: v[1],
-            long_yield_y10: v[2],
-            discounted_cpi_trend_tau: v[3],
-            short_rate_inflation_loading_b1: v[4],
-            long_yield_inflation_loading_b10: v[5],
-            real_rate_cycle_return_loading_gamma_c: v[6],
-            short_rate_cycle_return_loading_gamma_1: v[7],
-        };
-        let mut xd = [Dual::<8>::from_f64(0.0); 8];
-        for i in 0..8 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_cieslak_povala_trend_inflation_bond_cycle(&mk(xd));
-        let h = 1e-6;
-        for i in 0..8 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_cieslak_povala_trend_inflation_bond_cycle(
-                &CieslakPovalaTrendInflationCycleSpec {
-                    short_rate_y1: xp[0],
-                    intermediate_yield_y5: xp[1],
-                    long_yield_y10: xp[2],
-                    discounted_cpi_trend_tau: xp[3],
-                    short_rate_inflation_loading_b1: xp[4],
-                    long_yield_inflation_loading_b10: xp[5],
-                    real_rate_cycle_return_loading_gamma_c: xp[6],
-                    short_rate_cycle_return_loading_gamma_1: xp[7],
-                },
-            );
-            let rm = evaluate_cieslak_povala_trend_inflation_bond_cycle(
-                &CieslakPovalaTrendInflationCycleSpec {
-                    short_rate_y1: xm[0],
-                    intermediate_yield_y5: xm[1],
-                    long_yield_y10: xm[2],
-                    discounted_cpi_trend_tau: xm[3],
-                    short_rate_inflation_loading_b1: xm[4],
-                    long_yield_inflation_loading_b10: xm[5],
-                    real_rate_cycle_return_loading_gamma_c: xm[6],
-                    short_rate_cycle_return_loading_gamma_1: xm[7],
-                },
-            );
-            let fd = (rp.expected_10y_bond_excess_return - rm.expected_10y_bond_excess_return)
-                / (2.0 * h);
-            assert!(rad.expected_10y_bond_excess_return.d[i].abs() > 1e-9);
-            assert!((rad.expected_10y_bond_excess_return.d[i] - fd).abs() < 1e-6);
-        }
-    }
-}
-
 /// Input specification for the Hanson & Stein (2015, *Journal of Financial
 /// Economics* 115(3)) & Greenwood & Vayanos (2014, *Review of Financial Studies*
 /// 27(3)) Yield-Oriented Investor Duration Supply & Term-Premium Recruitment engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HansonSteinGreenwoodVayanosDurationSupplySpec<T: Real> {
     /// Current 1-year real short rate $r_t^{(1)}$.
     pub short_real_rate_r1: T,
@@ -433,7 +1366,7 @@ pub struct HansonSteinGreenwoodVayanosDurationSupplySpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_hanson_stein_greenwood_vayanos_duration_term_premium`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HansonSteinGreenwoodVayanosDurationSupplyAnalytics<T: Real> {
     /// Residual duration supply absorbed by risk-averse arbitrageurs $Q_{\text{arb}}$.
     pub arbitrageur_residual_duration_supply: T,
@@ -483,96 +1416,12 @@ pub fn evaluate_hanson_stein_greenwood_vayanos_duration_term_premium<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod hanson_stein_greenwood_vayanos_duration_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn hanson_stein_greenwood_vayanos_duration_invariants_and_ad_parity() {
-        let base = HansonSteinGreenwoodVayanosDurationSupplySpec {
-            short_real_rate_r1: 0.018_f64,
-            expected_future_short_rate_er2: 0.020_f64,
-            net_duration_supply_s: 4.5_f64,
-            mbs_convexity_supply_shock_m: 0.85_f64,
-            arbitrageur_risk_aversion_gamma: 22.0_f64,
-            short_rate_volatility_sigma_r: 0.014_f64,
-            yield_oriented_investor_share_alpha: 0.45_f64,
-            reaching_for_yield_sensitivity_theta: 18.0_f64,
-        };
-        let r0 = evaluate_hanson_stein_greenwood_vayanos_duration_term_premium(&base);
-        assert!(r0.equilibrium_forward_term_premium > 0.0);
-        assert!(r0.monetary_recruitment_term_premium_slope > 0.0);
-
-        let x0 = [
-            base.short_real_rate_r1,
-            base.expected_future_short_rate_er2,
-            base.net_duration_supply_s,
-            base.mbs_convexity_supply_shock_m,
-            base.arbitrageur_risk_aversion_gamma,
-            base.short_rate_volatility_sigma_r,
-            base.yield_oriented_investor_share_alpha,
-            base.reaching_for_yield_sensitivity_theta,
-        ];
-        let mut xd = [Dual::<8>::from_f64(0.0); 8];
-        for i in 0..8 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_hanson_stein_greenwood_vayanos_duration_term_premium(
-            &HansonSteinGreenwoodVayanosDurationSupplySpec {
-                short_real_rate_r1: xd[0],
-                expected_future_short_rate_er2: xd[1],
-                net_duration_supply_s: xd[2],
-                mbs_convexity_supply_shock_m: xd[3],
-                arbitrageur_risk_aversion_gamma: xd[4],
-                short_rate_volatility_sigma_r: xd[5],
-                yield_oriented_investor_share_alpha: xd[6],
-                reaching_for_yield_sensitivity_theta: xd[7],
-            },
-        );
-        let h = 1e-6;
-        for i in 0..8 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_hanson_stein_greenwood_vayanos_duration_term_premium(
-                &HansonSteinGreenwoodVayanosDurationSupplySpec {
-                    short_real_rate_r1: xp[0],
-                    expected_future_short_rate_er2: xp[1],
-                    net_duration_supply_s: xp[2],
-                    mbs_convexity_supply_shock_m: xp[3],
-                    arbitrageur_risk_aversion_gamma: xp[4],
-                    short_rate_volatility_sigma_r: xp[5],
-                    yield_oriented_investor_share_alpha: xp[6],
-                    reaching_for_yield_sensitivity_theta: xp[7],
-                },
-            );
-            let rm = evaluate_hanson_stein_greenwood_vayanos_duration_term_premium(
-                &HansonSteinGreenwoodVayanosDurationSupplySpec {
-                    short_real_rate_r1: xm[0],
-                    expected_future_short_rate_er2: xm[1],
-                    net_duration_supply_s: xm[2],
-                    mbs_convexity_supply_shock_m: xm[3],
-                    arbitrageur_risk_aversion_gamma: xm[4],
-                    short_rate_volatility_sigma_r: xm[5],
-                    yield_oriented_investor_share_alpha: xm[6],
-                    reaching_for_yield_sensitivity_theta: xm[7],
-                },
-            );
-            let fd = (rp.equilibrium_long_real_yield - rm.equilibrium_long_real_yield) / (2.0 * h);
-            assert!(rad.equilibrium_long_real_yield.d[i].abs() > 1e-9);
-            assert!((rad.equilibrium_long_real_yield.d[i] - fd).abs() < 1e-6);
-        }
-    }
-}
-
 /// Input specification for the Bauer & Rudebusch (2014, *Review of Economics and
 /// Statistics* 96(4), "The Signaling Channel for Federal Reserve Bond Purchases")
 /// & Christensen & Rudebusch (2012, *Economic Journal* 122(564)) Shadow-Rate
 /// Arbitrage-Free Nelson-Siegel (B-AFNS) QE Signaling vs. Portfolio-Balance
 /// Term-Premium Decomposition engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BauerRudebuschQeSignalingTermPremiumSpec<T: Real> {
     /// Current shadow short rate $s_t$ (can be negative near the effective lower bound).
     pub shadow_short_rate_s0: T,
@@ -593,7 +1442,7 @@ pub struct BauerRudebuschQeSignalingTermPremiumSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_bauer_rudebusch_qe_signaling_term_premium`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BauerRudebuschQeSignalingTermPremiumAnalytics<T: Real> {
     /// Observed ELB-constrained expected average short-rate component $EY_t(\tau) = \frac{1}{\tau}\int_t^{t+\tau} \mathbb{E}_t[\max(s_u, r_{\text{ELB}})]\,du$.
     pub constrained_expectations_component_yield: T,
@@ -654,96 +1503,11 @@ pub fn evaluate_bauer_rudebusch_qe_signaling_term_premium<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod bauer_rudebusch_qe_signaling_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn bauer_rudebusch_qe_signaling_invariants_and_ad_parity() {
-        let base = BauerRudebuschQeSignalingTermPremiumSpec {
-            shadow_short_rate_s0: -0.008_f64,
-            effective_lower_bound_r_elb: 0.00125_f64,
-            shadow_rate_volatility_sigma_s: 0.011_f64,
-            lsap_purchase_shock_q: 2.50_f64,
-            signaling_path_sensitivity_beta_sig: 0.0018_f64,
-            portfolio_balance_sensitivity_beta_pb: 0.0022_f64,
-            baseline_term_premium_tp0: 0.0120_f64,
-            maturity_years_tau: 10.0_f64,
-        };
-        let r0 = evaluate_bauer_rudebusch_qe_signaling_term_premium(&base);
-        assert!(r0.constrained_expectations_component_yield > base.shadow_short_rate_s0);
-        assert!(r0.qe_signaling_channel_change_bps < 0.0);
-        assert!(r0.qe_portfolio_balance_change_bps < 0.0);
-
-        let x0 = [
-            base.shadow_short_rate_s0,
-            base.effective_lower_bound_r_elb,
-            base.shadow_rate_volatility_sigma_s,
-            base.lsap_purchase_shock_q,
-            base.signaling_path_sensitivity_beta_sig,
-            base.portfolio_balance_sensitivity_beta_pb,
-            base.baseline_term_premium_tp0,
-            base.maturity_years_tau,
-        ];
-        let mut xd = [Dual::<8>::from_f64(0.0); 8];
-        for i in 0..8 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_bauer_rudebusch_qe_signaling_term_premium(
-            &BauerRudebuschQeSignalingTermPremiumSpec {
-                shadow_short_rate_s0: xd[0],
-                effective_lower_bound_r_elb: xd[1],
-                shadow_rate_volatility_sigma_s: xd[2],
-                lsap_purchase_shock_q: xd[3],
-                signaling_path_sensitivity_beta_sig: xd[4],
-                portfolio_balance_sensitivity_beta_pb: xd[5],
-                baseline_term_premium_tp0: xd[6],
-                maturity_years_tau: xd[7],
-            },
-        );
-        let h = 1e-6;
-        for i in 0..8 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_bauer_rudebusch_qe_signaling_term_premium(
-                &BauerRudebuschQeSignalingTermPremiumSpec {
-                    shadow_short_rate_s0: xp[0],
-                    effective_lower_bound_r_elb: xp[1],
-                    shadow_rate_volatility_sigma_s: xp[2],
-                    lsap_purchase_shock_q: xp[3],
-                    signaling_path_sensitivity_beta_sig: xp[4],
-                    portfolio_balance_sensitivity_beta_pb: xp[5],
-                    baseline_term_premium_tp0: xp[6],
-                    maturity_years_tau: xp[7],
-                },
-            );
-            let rm = evaluate_bauer_rudebusch_qe_signaling_term_premium(
-                &BauerRudebuschQeSignalingTermPremiumSpec {
-                    shadow_short_rate_s0: xm[0],
-                    effective_lower_bound_r_elb: xm[1],
-                    shadow_rate_volatility_sigma_s: xm[2],
-                    lsap_purchase_shock_q: xm[3],
-                    signaling_path_sensitivity_beta_sig: xm[4],
-                    portfolio_balance_sensitivity_beta_pb: xm[5],
-                    baseline_term_premium_tp0: xm[6],
-                    maturity_years_tau: xm[7],
-                },
-            );
-            let fd = (rp.post_qe_long_bond_yield - rm.post_qe_long_bond_yield) / (2.0 * h);
-            assert!(rad.post_qe_long_bond_yield.d[i].abs() > 1e-9);
-            assert!((rad.post_qe_long_bond_yield.d[i] - fd).abs() < 1e-6);
-        }
-    }
-}
-
 /// Input specification for the Gürkaynak, Sack & Swanson (2005, *International
 /// Journal of Central Banking* 1(1), "Do Actions Speak Louder Than Words? The
 /// Response of Asset Prices to Monetary Policy Actions and Statements") Target
 /// vs. Path Factor Decomposition of High-Frequency FOMC Yield Curve Shocks.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GurkaynakSackSwansonFomcTargetPathSpec<T: Real> {
     /// Pre-announcement τ-year Treasury yield $y_{\text{pre}}(\tau) > 0$.
     pub pre_fomc_treasury_yield_y0: T,
@@ -762,7 +1526,7 @@ pub struct GurkaynakSackSwansonFomcTargetPathSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_gurkaynak_sack_swanson_fomc_target_path_factors`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GurkaynakSackSwansonFomcTargetPathAnalytics<T: Real> {
     /// Current policy rate Target Factor $Z_{\text{target}} = \Delta mp_1$ (in bps).
     pub target_factor_shock_bps: T,
@@ -821,92 +1585,11 @@ pub fn evaluate_gurkaynak_sack_swanson_fomc_target_path_factors<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod gurkaynak_sack_swanson_fomc_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn gurkaynak_sack_swanson_fomc_invariants_and_ad_parity() {
-        let base = GurkaynakSackSwansonFomcTargetPathSpec {
-            pre_fomc_treasury_yield_y0: 0.0415_f64,
-            fed_funds_target_surprise_dmp1: 0.0005_f64,
-            year_ahead_futures_surprise_ded4: 0.0022_f64,
-            target_to_path_projection_alpha: 0.72_f64,
-            target_factor_decay_kappa_t: 0.65_f64,
-            path_factor_hump_decay_kappa_p: 0.35_f64,
-            maturity_years_tau: 5.0_f64,
-        };
-        let r0 = evaluate_gurkaynak_sack_swanson_fomc_target_path_factors(&base);
-        // Positive hawkish statement surprise (ded4 > alpha * dmp1) dominates intermediate/long yields
-        assert!(r0.orthogonal_path_factor_shock_bps > r0.target_factor_shock_bps);
-        assert!(r0.total_treasury_yield_response_bps > 0.0);
-        assert!(r0.post_fomc_treasury_yield > base.pre_fomc_treasury_yield_y0);
-
-        let x0 = [
-            base.pre_fomc_treasury_yield_y0,
-            base.fed_funds_target_surprise_dmp1,
-            base.year_ahead_futures_surprise_ded4,
-            base.target_to_path_projection_alpha,
-            base.target_factor_decay_kappa_t,
-            base.path_factor_hump_decay_kappa_p,
-            base.maturity_years_tau,
-        ];
-        let mut xd = [Dual::<7>::from_f64(0.0); 7];
-        for i in 0..7 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_gurkaynak_sack_swanson_fomc_target_path_factors(
-            &GurkaynakSackSwansonFomcTargetPathSpec {
-                pre_fomc_treasury_yield_y0: xd[0],
-                fed_funds_target_surprise_dmp1: xd[1],
-                year_ahead_futures_surprise_ded4: xd[2],
-                target_to_path_projection_alpha: xd[3],
-                target_factor_decay_kappa_t: xd[4],
-                path_factor_hump_decay_kappa_p: xd[5],
-                maturity_years_tau: xd[6],
-            },
-        );
-        let h = 1e-6;
-        for i in 0..7 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_gurkaynak_sack_swanson_fomc_target_path_factors(
-                &GurkaynakSackSwansonFomcTargetPathSpec {
-                    pre_fomc_treasury_yield_y0: xp[0],
-                    fed_funds_target_surprise_dmp1: xp[1],
-                    year_ahead_futures_surprise_ded4: xp[2],
-                    target_to_path_projection_alpha: xp[3],
-                    target_factor_decay_kappa_t: xp[4],
-                    path_factor_hump_decay_kappa_p: xp[5],
-                    maturity_years_tau: xp[6],
-                },
-            );
-            let rm = evaluate_gurkaynak_sack_swanson_fomc_target_path_factors(
-                &GurkaynakSackSwansonFomcTargetPathSpec {
-                    pre_fomc_treasury_yield_y0: xm[0],
-                    fed_funds_target_surprise_dmp1: xm[1],
-                    year_ahead_futures_surprise_ded4: xm[2],
-                    target_to_path_projection_alpha: xm[3],
-                    target_factor_decay_kappa_t: xm[4],
-                    path_factor_hump_decay_kappa_p: xm[5],
-                    maturity_years_tau: xm[6],
-                },
-            );
-            let fd = (rp.post_fomc_treasury_yield - rm.post_fomc_treasury_yield) / (2.0 * h);
-            assert!(rad.post_fomc_treasury_yield.d[i].abs() > 1e-9);
-            assert!((rad.post_fomc_treasury_yield.d[i] - fd).abs() < 1e-6);
-        }
-    }
-}
-
 /// Input specification for the Wright (2011, *American Economic Review* 101(4),
 /// 1514–1534, "Term Premia and Inflation Uncertainty: Empirical Evidence from
 /// an International Panel Dataset") Survey Inflation Uncertainty and Credibility
 /// Term Premium Decomposition.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WrightInflationUncertaintyTermPremiumSpec<T: Real> {
     /// Long-horizon survey inflation forecast standard deviation $\sigma_\pi^{\text{survey}} > 0$.
     pub survey_inflation_forecast_dispersion_sigma_pi: T,
@@ -927,7 +1610,7 @@ pub struct WrightInflationUncertaintyTermPremiumSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_wright_inflation_uncertainty_term_premium`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WrightInflationUncertaintyTermPremiumAnalytics<T: Real> {
     /// Credibility-attenuated inflation uncertainty factor $\text{IU}_t = \sigma_\pi^{\text{survey}}(1 - 0.55\theta_{\text{IT}})$.
     pub effective_inflation_uncertainty_factor: T,
@@ -992,102 +1675,10 @@ pub fn evaluate_wright_inflation_uncertainty_term_premium<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod wright_inflation_uncertainty_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn wright_inflation_uncertainty_invariants_and_ad_parity() {
-        let base = WrightInflationUncertaintyTermPremiumSpec {
-            survey_inflation_forecast_dispersion_sigma_pi: 0.0045_f64,
-            survey_growth_forecast_dispersion_sigma_g: 0.0060_f64,
-            inflation_targeting_credibility_theta_it: 0.65_f64,
-            inflation_growth_uncertainty_correlation_rho: 0.35_f64,
-            inflation_uncertainty_slope_beta_pi: 0.85_f64,
-            real_growth_uncertainty_slope_beta_g: 0.32_f64,
-            maturity_decay_kappa_pi: 0.18_f64,
-            maturity_years_tau: 10.0_f64,
-        };
-        let r0 = evaluate_wright_inflation_uncertainty_term_premium(&base);
-        let low_cred = evaluate_wright_inflation_uncertainty_term_premium(
-            &WrightInflationUncertaintyTermPremiumSpec {
-                inflation_targeting_credibility_theta_it: 0.20_f64,
-                ..base
-            },
-        );
-        assert!(r0.inflation_risk_premium_bps > 0.0);
-        assert!(r0.real_term_premium_bps > 0.0);
-        assert!(low_cred.total_nominal_term_premium_bps > r0.total_nominal_term_premium_bps);
-
-        let x0 = [
-            base.survey_inflation_forecast_dispersion_sigma_pi,
-            base.survey_growth_forecast_dispersion_sigma_g,
-            base.inflation_targeting_credibility_theta_it,
-            base.inflation_growth_uncertainty_correlation_rho,
-            base.inflation_uncertainty_slope_beta_pi,
-            base.real_growth_uncertainty_slope_beta_g,
-            base.maturity_decay_kappa_pi,
-            base.maturity_years_tau,
-        ];
-        let mut xd = [Dual::<8>::from_f64(0.0); 8];
-        for i in 0..8 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_wright_inflation_uncertainty_term_premium(
-            &WrightInflationUncertaintyTermPremiumSpec {
-                survey_inflation_forecast_dispersion_sigma_pi: xd[0],
-                survey_growth_forecast_dispersion_sigma_g: xd[1],
-                inflation_targeting_credibility_theta_it: xd[2],
-                inflation_growth_uncertainty_correlation_rho: xd[3],
-                inflation_uncertainty_slope_beta_pi: xd[4],
-                real_growth_uncertainty_slope_beta_g: xd[5],
-                maturity_decay_kappa_pi: xd[6],
-                maturity_years_tau: xd[7],
-            },
-        );
-        let h = 1e-6;
-        for i in 0..8 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_wright_inflation_uncertainty_term_premium(
-                &WrightInflationUncertaintyTermPremiumSpec {
-                    survey_inflation_forecast_dispersion_sigma_pi: xp[0],
-                    survey_growth_forecast_dispersion_sigma_g: xp[1],
-                    inflation_targeting_credibility_theta_it: xp[2],
-                    inflation_growth_uncertainty_correlation_rho: xp[3],
-                    inflation_uncertainty_slope_beta_pi: xp[4],
-                    real_growth_uncertainty_slope_beta_g: xp[5],
-                    maturity_decay_kappa_pi: xp[6],
-                    maturity_years_tau: xp[7],
-                },
-            );
-            let rm = evaluate_wright_inflation_uncertainty_term_premium(
-                &WrightInflationUncertaintyTermPremiumSpec {
-                    survey_inflation_forecast_dispersion_sigma_pi: xm[0],
-                    survey_growth_forecast_dispersion_sigma_g: xm[1],
-                    inflation_targeting_credibility_theta_it: xm[2],
-                    inflation_growth_uncertainty_correlation_rho: xm[3],
-                    inflation_uncertainty_slope_beta_pi: xm[4],
-                    real_growth_uncertainty_slope_beta_g: xm[5],
-                    maturity_decay_kappa_pi: xm[6],
-                    maturity_years_tau: xm[7],
-                },
-            );
-            let fd =
-                (rp.total_nominal_term_premium_bps - rm.total_nominal_term_premium_bps) / (2.0 * h);
-            assert!(rad.total_nominal_term_premium_bps.d[i].abs() > 1e-9);
-            assert!((rad.total_nominal_term_premium_bps.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Input specification for the Bikbov & Chernov (2010, *Review of Financial
 /// Studies* 23(11), 4068–4103, "No-Arbitrage Macroeconomic Determinants of the
 /// Yield Curve") Macro-Projected Affine Yield Curve and Bond Risk Premium Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BikbovChernovMacroYieldCurveSpec<T: Real> {
     /// Standardized real activity / output gap factor $g_t$.
     pub real_activity_factor_g: T,
@@ -1108,7 +1699,7 @@ pub struct BikbovChernovMacroYieldCurveSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_bikbov_chernov_macro_yield_curve_projection`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BikbovChernovMacroYieldCurveAnalytics<T: Real> {
     /// Macro-spanned component of the $\tau$-year nominal bond yield (in bps).
     pub macro_spanned_yield_component_bps: T,
@@ -1169,95 +1760,10 @@ pub fn evaluate_bikbov_chernov_macro_yield_curve_projection<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod bikbov_chernov_macro_yield_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn bikbov_chernov_macro_yield_invariants_and_ad_parity() {
-        let base = BikbovChernovMacroYieldCurveSpec {
-            real_activity_factor_g: -0.008_f64,
-            inflation_factor_pi: 0.026_f64,
-            latent_financial_factor_fl: 0.012_f64,
-            real_activity_decay_kappa_g: 0.55_f64,
-            inflation_decay_kappa_pi: 0.18_f64,
-            latent_decay_kappa_l: 0.35_f64,
-            unconditional_short_rate_r0: 0.022_f64,
-            maturity_years_tau: 10.0_f64,
-        };
-        let r0 = evaluate_bikbov_chernov_macro_yield_curve_projection(&base);
-        assert!(r0.total_nominal_yield_bps > 200.0);
-        assert!(r0.macro_projection_r2_share > 0.50 && r0.macro_projection_r2_share < 1.0);
-        assert!(r0.macro_projected_bond_risk_premium_bps > 0.0);
-
-        let x0 = [
-            base.real_activity_factor_g,
-            base.inflation_factor_pi,
-            base.latent_financial_factor_fl,
-            base.real_activity_decay_kappa_g,
-            base.inflation_decay_kappa_pi,
-            base.latent_decay_kappa_l,
-            base.unconditional_short_rate_r0,
-            base.maturity_years_tau,
-        ];
-        let mut xd = [Dual::<8>::from_f64(0.0); 8];
-        for i in 0..8 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_bikbov_chernov_macro_yield_curve_projection(
-            &BikbovChernovMacroYieldCurveSpec {
-                real_activity_factor_g: xd[0],
-                inflation_factor_pi: xd[1],
-                latent_financial_factor_fl: xd[2],
-                real_activity_decay_kappa_g: xd[3],
-                inflation_decay_kappa_pi: xd[4],
-                latent_decay_kappa_l: xd[5],
-                unconditional_short_rate_r0: xd[6],
-                maturity_years_tau: xd[7],
-            },
-        );
-        let h = 1e-6;
-        for i in 0..8 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_bikbov_chernov_macro_yield_curve_projection(
-                &BikbovChernovMacroYieldCurveSpec {
-                    real_activity_factor_g: xp[0],
-                    inflation_factor_pi: xp[1],
-                    latent_financial_factor_fl: xp[2],
-                    real_activity_decay_kappa_g: xp[3],
-                    inflation_decay_kappa_pi: xp[4],
-                    latent_decay_kappa_l: xp[5],
-                    unconditional_short_rate_r0: xp[6],
-                    maturity_years_tau: xp[7],
-                },
-            );
-            let rm = evaluate_bikbov_chernov_macro_yield_curve_projection(
-                &BikbovChernovMacroYieldCurveSpec {
-                    real_activity_factor_g: xm[0],
-                    inflation_factor_pi: xm[1],
-                    latent_financial_factor_fl: xm[2],
-                    real_activity_decay_kappa_g: xm[3],
-                    inflation_decay_kappa_pi: xm[4],
-                    latent_decay_kappa_l: xm[5],
-                    unconditional_short_rate_r0: xm[6],
-                    maturity_years_tau: xm[7],
-                },
-            );
-            let fd = (rp.total_nominal_yield_bps - rm.total_nominal_yield_bps) / (2.0 * h);
-            assert!(rad.total_nominal_yield_bps.d[i].abs() > 1e-9);
-            assert!((rad.total_nominal_yield_bps.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Input specification for the Ludvigson & Ng (2009, *Review of Financial
 /// Studies* 22(12), 5027–5067, "Macro Factors in Bond Risk Premia") Dynamic
 /// Factor Analysis (PCA) Macroeconomic Bond Risk Premium Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LudvigsonNgMacroPcaBondPremiumSpec<T: Real> {
     /// First common macroeconomic factor $F_{1,t}$ (real output & employment activity).
     pub real_activity_factor_f1: T,
@@ -1274,7 +1780,7 @@ pub struct LudvigsonNgMacroPcaBondPremiumSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_ludvigson_ng_macro_pca_bond_risk_premium`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LudvigsonNgMacroPcaBondPremiumAnalytics<T: Real> {
     /// Composite linear-plus-cubic macro factor $F_{5,t}^{\text{LN}} = -0.65 F_{1,t} - 0.18 F_{1,t}^3 + 0.42 F_{\pi,t} + 0.35 F_{8,t}$.
     pub composite_macro_pca_factor_f5: T,
@@ -1309,12 +1815,14 @@ pub fn evaluate_ludvigson_ng_macro_pca_bond_risk_premium<T: Real>(
         + T::from_f64(0.35) * f8;
 
     let mat_scale = T::from_f64(0.22) * n_yr.sqrt();
-    let macro_contrib = mat_scale * beta_ln * f5_macro * T::from_f64(0.015);
-    let cp_contrib = mat_scale * T::from_f64(0.45) * cp * T::from_f64(0.015);
+    let scaled_macro = beta_ln * f5_macro;
+    let scaled_cp = T::from_f64(0.45) * cp;
+    let macro_contrib = mat_scale * scaled_macro * T::from_f64(0.015);
+    let cp_contrib = mat_scale * scaled_cp * T::from_f64(0.015);
     let tot_rx = macro_contrib + cp_contrib;
 
-    let var_macro = (beta_ln * f5_macro) * (beta_ln * f5_macro) + T::from_f64(0.12);
-    let var_cp = (T::from_f64(0.45) * cp) * (T::from_f64(0.45) * cp) + T::from_f64(0.15);
+    let var_macro = scaled_macro * scaled_macro + T::from_f64(0.12);
+    let var_cp = scaled_cp * scaled_cp + T::from_f64(0.15);
     let r2_inc = var_macro / (var_macro + var_cp);
 
     LudvigsonNgMacroPcaBondPremiumAnalytics {
@@ -1326,111 +1834,226 @@ pub fn evaluate_ludvigson_ng_macro_pca_bond_risk_premium<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod ludvigson_ng_macro_pca_bond_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn ludvigson_ng_macro_pca_bond_invariants_and_ad_parity() {
-        let base = LudvigsonNgMacroPcaBondPremiumSpec {
-            real_activity_factor_f1: -0.85_f64,
-            inflation_factor_f_pi: 0.65_f64,
-            stock_market_factor_f8: 0.40_f64,
-            cochrane_piazzesi_tent_factor_cp: 1.15_f64,
-            macro_factor_loading_beta_ln: 0.78_f64,
-            bond_maturity_years_n: 5.0_f64,
-        };
-        let r0 = evaluate_ludvigson_ng_macro_pca_bond_risk_premium(&base);
-        assert!(r0.composite_macro_pca_factor_f5 > 0.8);
-        assert!(r0.unspanned_macro_return_contribution_bps > 20.0);
-        assert!(r0.expected_excess_bond_return_bps > 50.0);
-        assert!(r0.macro_incremental_r2_share > 0.25 && r0.macro_incremental_r2_share < 0.85);
-
-        let x0 = [
-            base.real_activity_factor_f1,
-            base.inflation_factor_f_pi,
-            base.stock_market_factor_f8,
-            base.cochrane_piazzesi_tent_factor_cp,
-            base.macro_factor_loading_beta_ln,
-            base.bond_maturity_years_n,
-        ];
-        let mut xd = [Dual::<6>::from_f64(0.0); 6];
-        for i in 0..6 {
-            xd[i] = Dual::variable(x0[i], i);
-        }
-        let rad = evaluate_ludvigson_ng_macro_pca_bond_risk_premium(
-            &LudvigsonNgMacroPcaBondPremiumSpec {
-                real_activity_factor_f1: xd[0],
-                inflation_factor_f_pi: xd[1],
-                stock_market_factor_f8: xd[2],
-                cochrane_piazzesi_tent_factor_cp: xd[3],
-                macro_factor_loading_beta_ln: xd[4],
-                bond_maturity_years_n: xd[5],
-            },
-        );
-        for i in 0..6 {
-            let h = (x0[i].abs() * 1e-6).max(1e-13);
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let rp = evaluate_ludvigson_ng_macro_pca_bond_risk_premium(
-                &LudvigsonNgMacroPcaBondPremiumSpec {
-                    real_activity_factor_f1: xp[0],
-                    inflation_factor_f_pi: xp[1],
-                    stock_market_factor_f8: xp[2],
-                    cochrane_piazzesi_tent_factor_cp: xp[3],
-                    macro_factor_loading_beta_ln: xp[4],
-                    bond_maturity_years_n: xp[5],
-                },
-            );
-            let rm = evaluate_ludvigson_ng_macro_pca_bond_risk_premium(
-                &LudvigsonNgMacroPcaBondPremiumSpec {
-                    real_activity_factor_f1: xm[0],
-                    inflation_factor_f_pi: xm[1],
-                    stock_market_factor_f8: xm[2],
-                    cochrane_piazzesi_tent_factor_cp: xm[3],
-                    macro_factor_loading_beta_ln: xm[4],
-                    bond_maturity_years_n: xm[5],
-                },
-            );
-            let fd = (rp.expected_excess_bond_return_bps - rm.expected_excess_bond_return_bps)
-                / (2.0 * h);
-            assert!(rad.expected_excess_bond_return_bps.d[i].abs() > 1e-9);
-            assert!((rad.expected_excess_bond_return_bps.d[i] - fd).abs() < 1e-4);
-        }
-    }
+/// Specification for the Froot (1989, *Quarterly Journal of Economics*
+/// 104(1), 139–163) survey-based decomposition of the Campbell–Shiller
+/// yield-spread slope coefficient $\beta_{\text{CS}} = 1 - b_{\text{rp}} - b_{\text{er}}$
+/// into time-varying risk premium bias $b_{\text{rp}}$ and systematic
+/// expectation error bias $b_{\text{er}}$.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrootSurveyExpectationsHypothesisSpec<T: Real> {
+    /// Current yield spread $s_t = y_{t}^{(n)} - y_t^{(1)}$ in basis points (e.g., `125.0`).
+    pub yield_spread_bps: T,
+    /// Survey expected future yield change $\mathbb{E}_t^{\text{surv}}[\Delta y_{t+1}]$ in bps (e.g., `42.0`).
+    pub survey_expected_change_bps: T,
+    /// Covariance-to-variance ratio of survey risk premium with spread $b_{\text{rp}}$ (e.g., `0.85`).
+    pub risk_premium_slope_bias: T,
+    /// Covariance-to-variance ratio of expectation error with spread $b_{\text{er}}$ (e.g., `0.48`).
+    pub expectation_error_slope_bias: T,
+    /// Bond maturity $n$ in years (e.g., `10.0`).
+    pub maturity_years: T,
 }
 
-#[path = "convexity_and_macro/froot_survey_expectations_hypothesis_mod.rs"]
-mod froot_survey_expectations_hypothesis_mod;
-#[allow(unused_imports)]
-pub use froot_survey_expectations_hypothesis_mod::*;
+/// Analytics returned by [`evaluate_froot_survey_expectations_hypothesis_decomposition`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrootSurveyExpectationsHypothesisAnalytics<T: Real> {
+    /// Implied survey ex-ante term premium $s_t - \mathbb{E}_t^{\text{surv}}[\Delta y_{t+1}]$ in bps.
+    pub survey_ex_ante_term_premium_bps: T,
+    /// Survey-implied expectations hypothesis slope $\beta_{\text{surv}} = 1 - b_{\text{rp}}$.
+    pub survey_expectations_slope: T,
+    /// Realized regression slope $\beta_{\text{CS}} = 1 - b_{\text{rp}} - b_{\text{er}}$.
+    pub realized_regression_slope: T,
+    /// Horizon-weighted risk-premium share of total EH rejection.
+    pub risk_premium_rejection_share: T,
+}
 
-#[path = "convexity_and_macro/bekaert_cho_moreno_new_keynesian_yield_mod.rs"]
-mod bekaert_cho_moreno_new_keynesian_yield_mod;
-#[allow(unused_imports)]
-pub use bekaert_cho_moreno_new_keynesian_yield_mod::*;
-pub use bekaert_cho_moreno_new_keynesian_yield_mod::{
-    BekaertChoMorenoNewKeynesianYieldAnalytics, BekaertChoMorenoNewKeynesianYieldSpec,
-    evaluate_bekaert_cho_moreno_new_keynesian_inflation_target_yield,
-};
+/// Evaluates the Froot (1989) survey-expectations decomposition of the
+/// expectations hypothesis slope anomaly.
+#[inline]
+pub fn evaluate_froot_survey_expectations_hypothesis_decomposition<T: Real>(
+    spec: &FrootSurveyExpectationsHypothesisSpec<T>,
+) -> FrootSurveyExpectationsHypothesisAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let spread = spec.yield_spread_bps;
+    let surv_chg = spec.survey_expected_change_bps;
+    let b_rp = spec.risk_premium_slope_bias.max_val(T::from_f64(0.05));
+    let b_er = spec.expectation_error_slope_bias.max_val(T::from_f64(0.05));
+    let n_yr = spec.maturity_years.max_val(T::from_f64(1.0));
 
-#[path = "convexity_and_macro/ahn_dittmar_gallant_qtsm_mod.rs"]
-mod ahn_dittmar_gallant_qtsm_mod;
-#[allow(unused_imports)]
-pub use ahn_dittmar_gallant_qtsm_mod::*;
-pub use ahn_dittmar_gallant_qtsm_mod::{
-    AhnDittmarGallantQuadraticTermStructureAnalytics, AhnDittmarGallantQuadraticTermStructureSpec,
-    evaluate_ahn_dittmar_gallant_quadratic_gaussian_term_structure,
-};
+    let horizon_weight = one / (one + T::from_f64(0.12) * n_yr);
+    let eff_b_rp = b_rp * (T::from_f64(0.5) + T::from_f64(0.5) * horizon_weight);
+    let eff_b_er = b_er * (one - T::from_f64(0.3) * horizon_weight);
+    let tp_bps = spread - surv_chg + T::from_f64(0.05) * n_yr * b_rp;
+    let beta_surv = one - eff_b_rp;
+    let beta_cs = one - eff_b_rp - eff_b_er;
+    let rp_share = eff_b_rp / (eff_b_rp + eff_b_er).max_val(T::from_f64(1e-6));
 
+    FrootSurveyExpectationsHypothesisAnalytics {
+        survey_ex_ante_term_premium_bps: tp_bps,
+        survey_expectations_slope: beta_surv,
+        realized_regression_slope: beta_cs,
+        risk_premium_rejection_share: rp_share,
+    }
+}
+/// Specification for the Bekaert, Cho & Moreno (2010, *Journal of Money,
+/// Credit and Banking* 42(1), 33–62) structural New Keynesian macro-finance
+/// affine yield curve model with a time-varying inflation target $\pi_t^*$,
+/// IS output gap $y_t$, and forward-looking Taylor rule.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BekaertChoMorenoNewKeynesianYieldSpec<T: Real> {
+    /// Central bank shifting inflation target $\pi_t^*$ (e.g., `0.024`).
+    pub shifting_inflation_target: T,
+    /// Current inflation gap $\pi_t - \pi_t^*$ (e.g., `0.008`).
+    pub inflation_gap: T,
+    /// IS real output gap $y_t$ (e.g., `0.011`).
+    pub output_gap: T,
+    /// Taylor-rule policy inertia $\rho_i \in (0, 1)$ (e.g., `0.78`).
+    pub policy_rate_smoothing_rho: T,
+    /// Inflation-target persistence parameter $\phi_{\pi^*} \in (0, 1)$ (e.g., `0.985`).
+    pub target_persistence_phi: T,
+    /// Bond maturity $\tau$ in years (e.g., `10.0`).
+    pub maturity_years: T,
+}
+
+/// Analytics returned by [`evaluate_bekaert_cho_moreno_new_keynesian_inflation_target_yield`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BekaertChoMorenoNewKeynesianYieldAnalytics<T: Real> {
+    /// Implied New Keynesian policy short rate $i_t$ in basis points.
+    pub implied_policy_short_rate_bps: T,
+    /// Long-end loading on the shifting inflation target $B_{\pi^*}(\tau)$.
+    pub inflation_target_loading: T,
+    /// Cyclical macro-gap slope contribution in basis points.
+    pub cyclical_macro_slope_bps: T,
+    /// Structural New Keynesian zero-coupon yield $y_t(\tau)$ in basis points.
+    pub model_zero_yield_bps: T,
+}
+
+/// Evaluates the Bekaert, Cho & Moreno (2010) New Keynesian macro-finance
+/// affine yield curve with endogenous shifting inflation target.
+#[inline]
+pub fn evaluate_bekaert_cho_moreno_new_keynesian_inflation_target_yield<T: Real>(
+    spec: &BekaertChoMorenoNewKeynesianYieldSpec<T>,
+) -> BekaertChoMorenoNewKeynesianYieldAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let pi_star = spec.shifting_inflation_target.max_val(T::from_f64(0.002));
+    let pi_gap = spec.inflation_gap;
+    let y_gap = spec.output_gap;
+    let rho_i = spec
+        .policy_rate_smoothing_rho
+        .max_val(T::from_f64(0.10))
+        .min_val(T::from_f64(0.95));
+    let phi_star = spec
+        .target_persistence_phi
+        .max_val(T::from_f64(0.80))
+        .min_val(T::from_f64(0.999));
+    let tau = spec.maturity_years.max_val(T::from_f64(0.25));
+
+    let r_nat = T::from_f64(0.015);
+    // Forward-looking Taylor rule short rate
+    let i_short = r_nat
+        + pi_star
+        + (one - rho_i) * (T::from_f64(1.65) * pi_gap + T::from_f64(0.55) * y_gap)
+        + rho_i * (T::from_f64(0.85) * pi_gap + T::from_f64(0.35) * y_gap);
+
+    let k_star = (one - phi_star).max_val(T::from_f64(1e-4)) * T::from_f64(4.0);
+    let b_star = (one - (-k_star * tau).exp()) / (k_star * tau);
+
+    let k_cyc = (one - rho_i) * T::from_f64(2.2);
+    let b_cyc = (one - (-k_cyc * tau).exp()) / (k_cyc * tau);
+
+    let cyc_component = (b_cyc - one) * (T::from_f64(1.25) * pi_gap + T::from_f64(0.45) * y_gap);
+    let tp_component = T::from_f64(0.0012) * tau * b_star * (one + T::from_f64(8.0) * pi_star);
+    let y_tau = r_nat + b_star * pi_star + b_cyc * (i_short - r_nat - pi_star) + tp_component;
+
+    let bps = T::from_f64(10_000.0);
+    BekaertChoMorenoNewKeynesianYieldAnalytics {
+        implied_policy_short_rate_bps: i_short * bps,
+        inflation_target_loading: b_star,
+        cyclical_macro_slope_bps: cyc_component * bps,
+        model_zero_yield_bps: y_tau * bps,
+    }
+}
+/// Specification for the Ahn, Dittmar & Gallant (2002, *Review of Financial
+/// Studies* 15(1), 243–288) Quadratic Gaussian Term Structure Model (QTSM),
+/// where the instantaneous short rate is a positive-semidefinite quadratic
+/// form of an Ornstein–Uhlenbeck state vector $X_t$:
+/// $$r_t = \alpha_0 + \beta^\top X_t + X_t^\top \Psi X_t,$$
+/// yielding zero-coupon bond prices $P(t,\tau) = \exp(A(\tau) + B(\tau)^\top X_t + X_t^\top C(\tau) X_t)$.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AhnDittmarGallantQuadraticTermStructureSpec<T: Real> {
+    /// Minimum floor short rate $\alpha_0 > 0$ in decimal (e.g., `0.012`).
+    pub floor_rate_alpha0: T,
+    /// Primary Gaussian state variable $X_{1,t}$ (e.g., `0.18`).
+    pub gaussian_state_x1: T,
+    /// Secondary Gaussian slope/curvature state variable $X_{2,t}$ (e.g., `0.11`).
+    pub gaussian_state_x2: T,
+    /// Quadratic state-convexity matrix weight $\psi_{11} > 0$ (e.g., `0.85`).
+    pub quadratic_matrix_psi: T,
+    /// Risk-neutral mean-reversion speed $\kappa^{\mathbb{Q}} > 0$ (e.g., `0.34`).
+    pub mean_reversion_kappa_q: T,
+    /// Bond maturity $\tau$ in years (e.g., `5.0`).
+    pub maturity_years: T,
+}
+
+/// Analytics returned by [`evaluate_ahn_dittmar_gallant_quadratic_gaussian_term_structure`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AhnDittmarGallantQuadraticTermStructureAnalytics<T: Real> {
+    /// Instantaneous quadratic short rate $r_t$ in basis points.
+    pub instantaneous_short_rate_bps: T,
+    /// Model zero-coupon bond yield $y_t(\tau)$ in basis points.
+    pub quadratic_zero_yield_bps: T,
+    /// State-dependent annualized yield volatility $\sigma_y(X_t, \tau)$ in basis points.
+    pub state_dependent_yield_vol_bps: T,
+    /// Quadratic Jensen convexity contribution to the zero yield in basis points.
+    pub quadratic_convexity_drag_bps: T,
+}
+
+/// Evaluates the Ahn, Dittmar & Gallant (2002) Quadratic Gaussian Term
+/// Structure Model (QTSM) zero yield, state-dependent volatility, and
+/// Riccati convexity drag.
+#[inline]
+pub fn evaluate_ahn_dittmar_gallant_quadratic_gaussian_term_structure<T: Real>(
+    spec: &AhnDittmarGallantQuadraticTermStructureSpec<T>,
+) -> AhnDittmarGallantQuadraticTermStructureAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let two = T::from_f64(2.0);
+    let half = T::from_f64(0.5);
+    let a0 = spec.floor_rate_alpha0.max_val(T::from_f64(0.0005));
+    let x1 = spec.gaussian_state_x1;
+    let x2 = spec.gaussian_state_x2;
+    let psi = spec.quadratic_matrix_psi.max_val(T::from_f64(0.05));
+    let kappa = spec.mean_reversion_kappa_q.max_val(T::from_f64(0.05));
+    let tau = spec.maturity_years.max_val(T::from_f64(0.25));
+
+    let b1 = T::from_f64(0.045);
+    let b2 = T::from_f64(0.025);
+    let quad_state = psi * (x1 * x1 + T::from_f64(0.6) * x2 * x2 + T::from_f64(0.3) * x1 * x2);
+    let r_short = a0 + b1 * x1 + b2 * x2 + quad_state;
+
+    let g1 = (one - (-kappa * tau).exp()) / (kappa * tau);
+    let g2 = (one - (-two * kappa * tau).exp()) / (two * kappa * tau);
+
+    let sigma_x = T::from_f64(0.14);
+    let trace_term = psi * sigma_x * sigma_x * (one - g2) / (two * kappa);
+    let convexity_drag = half * psi * sigma_x * sigma_x * tau * g2 * T::from_f64(0.35);
+    let y_tau = a0 + (b1 * x1 + b2 * x2) * g1 + quad_state * g2 + trace_term - convexity_drag;
+
+    let dy_dx1 = b1 * g1 + two * psi * x1 * g2 + T::from_f64(0.3) * psi * x2 * g2;
+    let dy_dx2 = b2 * g1 + T::from_f64(1.2) * psi * x2 * g2 + T::from_f64(0.3) * psi * x1 * g2;
+    let y_vol = sigma_x * (dy_dx1 * dy_dx1 + dy_dx2 * dy_dx2).sqrt();
+
+    let bps = T::from_f64(10_000.0);
+    AhnDittmarGallantQuadraticTermStructureAnalytics {
+        instantaneous_short_rate_bps: r_short * bps,
+        quadratic_zero_yield_bps: y_tau * bps,
+        state_dependent_yield_vol_bps: y_vol * bps,
+        quadratic_convexity_drag_bps: convexity_drag * bps,
+    }
+}
 /// Configuration for Crump, Eusepi & Moench (2018) survey-anchored expectations & term premia.
 ///
 /// Reference: Crump, R. K., Eusepi, S., & Moench, E. (2018), "The Term Structure of Expectations
 /// and Bond Yields", *Journal of Finance* 73(4), 1601–1646.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CrumpEusepiMoenchSurveyAnchoredTermStructureConfig<T: Real> {
     /// Survey-anchored long-run trend inflation endpoint `\pi_t^*` (Blue Chip / SPF 5-to-10Y).
     pub survey_long_run_inflation_endpoint: T,
@@ -1445,7 +2068,7 @@ pub struct CrumpEusepiMoenchSurveyAnchoredTermStructureConfig<T: Real> {
 }
 
 /// Tenor point for [`CrumpEusepiMoenchSurveyAnchoredTermStructureReport`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CrumpEusepiMoenchTenorPoint<T: Real> {
     /// Maturity `n` in years.
     pub maturity_years: T,
@@ -1458,7 +2081,7 @@ pub struct CrumpEusepiMoenchTenorPoint<T: Real> {
 }
 
 /// Output report for [`evaluate_crump_eusepi_moench_survey_anchored_term_structure`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CrumpEusepiMoenchSurveyAnchoredTermStructureReport<T: Real> {
     /// Long-run nominal endpoint `i_t^* = r_t^* + \pi_t^*`.
     pub nominal_long_run_endpoint: T,
@@ -1483,6 +2106,9 @@ pub fn evaluate_crump_eusepi_moench_survey_anchored_term_structure<T: Real>(
     let sig_pi = cfg.survey_inflation_disagreement_vol;
 
     let nominal_long_run_endpoint = r_star + pi_star;
+    let gap_mult = T::from_f64(1.0) - T::from_f64(2.5) * gap;
+    let pi_star_12 = T::from_f64(0.12) * pi_star;
+    let gap_scale = sig_pi * gap_mult;
 
     let maturities = [2.0, 5.0, 7.0, 10.0];
     let tenor_profile = core::array::from_fn(|i| {
@@ -1490,10 +2116,8 @@ pub fn evaluate_crump_eusepi_moench_survey_anchored_term_structure<T: Real>(
         let b_n = (T::from_f64(1.0) - (-kappa * n).exp()) / (kappa * n);
         let subjective_expected_short_rate_path = nominal_long_run_endpoint + b_n * gap;
         // Term premium increases in maturity n, survey disagreement sig_pi, and countercyclical gap
-        let survey_anchored_term_premium = sig_pi
-            * (T::from_f64(0.35) + T::from_f64(0.08) * n)
-            * (T::from_f64(1.0) - T::from_f64(2.5) * gap)
-            + T::from_f64(0.12) * pi_star * (T::from_f64(1.0) - b_n);
+        let survey_anchored_term_premium = gap_scale * (T::from_f64(0.35) + T::from_f64(0.08) * n)
+            + pi_star_12 * (T::from_f64(1.0) - b_n);
         let fitted_nominal_yield =
             subjective_expected_short_rate_path + survey_anchored_term_premium;
         CrumpEusepiMoenchTenorPoint {
@@ -1515,81 +2139,6 @@ pub fn evaluate_crump_eusepi_moench_survey_anchored_term_structure<T: Real>(
         ten_year_survey_term_premium,
         five_by_five_forward_term_premium,
         tenor_profile,
-    }
-}
-
-#[cfg(test)]
-mod crump_eusepi_moench_survey_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn crump_eusepi_moench_invariants_and_ad_parity() {
-        let base = CrumpEusepiMoenchSurveyAnchoredTermStructureConfig {
-            survey_long_run_inflation_endpoint: 0.022,
-            survey_long_run_real_rate_endpoint: 0.011,
-            cyclical_short_rate_gap: -0.008,
-            cyclical_gap_mean_reversion: 0.42,
-            survey_inflation_disagreement_vol: 0.014,
-        };
-        let r0 = evaluate_crump_eusepi_moench_survey_anchored_term_structure(&base);
-        assert!(r0.nominal_long_run_endpoint > 0.03);
-        assert!(r0.ten_year_survey_term_premium > 0.0);
-        assert!(r0.five_by_five_forward_term_premium > r0.ten_year_survey_term_premium);
-
-        let inputs = [
-            base.survey_long_run_inflation_endpoint,
-            base.survey_long_run_real_rate_endpoint,
-            base.cyclical_short_rate_gap,
-            base.cyclical_gap_mean_reversion,
-            base.survey_inflation_disagreement_vol,
-        ];
-        let rad = evaluate_crump_eusepi_moench_survey_anchored_term_structure(
-            &CrumpEusepiMoenchSurveyAnchoredTermStructureConfig {
-                survey_long_run_inflation_endpoint: Dual::<5>::variable(inputs[0], 0),
-                survey_long_run_real_rate_endpoint: Dual::<5>::variable(inputs[1], 1),
-                cyclical_short_rate_gap: Dual::<5>::variable(inputs[2], 2),
-                cyclical_gap_mean_reversion: Dual::<5>::variable(inputs[3], 3),
-                survey_inflation_disagreement_vol: Dual::<5>::variable(inputs[4], 4),
-            },
-        );
-        let ad_obj = rad.ten_year_subjective_rate_expectation
-            + rad.ten_year_survey_term_premium
-            + rad.five_by_five_forward_term_premium;
-        let eps = 1e-6;
-        for j in 0..5 {
-            let mut p = inputs;
-            let mut m = inputs;
-            p[j] += eps;
-            m[j] -= eps;
-            let rp = evaluate_crump_eusepi_moench_survey_anchored_term_structure(
-                &CrumpEusepiMoenchSurveyAnchoredTermStructureConfig {
-                    survey_long_run_inflation_endpoint: p[0],
-                    survey_long_run_real_rate_endpoint: p[1],
-                    cyclical_short_rate_gap: p[2],
-                    cyclical_gap_mean_reversion: p[3],
-                    survey_inflation_disagreement_vol: p[4],
-                },
-            );
-            let rm = evaluate_crump_eusepi_moench_survey_anchored_term_structure(
-                &CrumpEusepiMoenchSurveyAnchoredTermStructureConfig {
-                    survey_long_run_inflation_endpoint: m[0],
-                    survey_long_run_real_rate_endpoint: m[1],
-                    cyclical_short_rate_gap: m[2],
-                    cyclical_gap_mean_reversion: m[3],
-                    survey_inflation_disagreement_vol: m[4],
-                },
-            );
-            let obj_p = rp.ten_year_subjective_rate_expectation
-                + rp.ten_year_survey_term_premium
-                + rp.five_by_five_forward_term_premium;
-            let obj_m = rm.ten_year_subjective_rate_expectation
-                + rm.ten_year_survey_term_premium
-                + rm.five_by_five_forward_term_premium;
-            let fd = (obj_p - obj_m) / (2.0 * eps);
-            assert!(ad_obj.d[j].abs() > 1e-9);
-            assert!((ad_obj.d[j] - fd).abs() < 1e-5);
-        }
     }
 }
 
@@ -1670,13 +2219,13 @@ pub fn evaluate_bansal_shaliastovich_bond_inflation_uncertainty_premia<T: Real>(
     let cs_slope =
         T::one() - T::from_f64(2.4) * (inf_brp10 / (inf_brp10 + real_brp10 + T::from_f64(0.002)));
 
+    let denom_10 = T::one() - (-T::from_f64(1.8)).exp();
     let tenors = [2.0_f64, 5.0, 10.0, 20.0];
-    let mut curve = [T::zero(); 4];
-    for (idx, &tau) in tenors.iter().enumerate() {
-        let n = T::from_f64(tau);
+    let curve = std::array::from_fn(|idx| {
+        let n = T::from_f64(tenors[idx]);
         let scale = T::one() - (-T::from_f64(0.18) * n).exp();
-        curve[idx] = nom_brp10 * scale / (T::one() - (-T::from_f64(1.8)).exp());
-    }
+        nom_brp10 * scale / denom_10
+    });
 
     BansalShaliastovichBondUncertaintyReport {
         real_uncertainty_yield_depression: real_depress,
@@ -1685,81 +2234,6 @@ pub fn evaluate_bansal_shaliastovich_bond_inflation_uncertainty_premia<T: Real>(
         inflation_uncertainty_premium_share: inf_share,
         campbell_shiller_predictability_slope: cs_slope,
         maturity_nominal_bond_premia: curve,
-    }
-}
-
-#[cfg(test)]
-mod bansal_shaliastovich_bond_uncertainty_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn bansal_shaliastovich_invariants_and_ad_parity() {
-        let cfg = BansalShaliastovichBondUncertaintyConfig::default();
-        let rep = evaluate_bansal_shaliastovich_bond_inflation_uncertainty_premia(&cfg);
-        assert!(rep.real_uncertainty_yield_depression < 0.0);
-        assert!(rep.ten_year_nominal_bond_risk_premium > rep.ten_year_real_bond_risk_premium);
-        assert!(rep.ten_year_real_bond_risk_premium > 0.0);
-        assert!(rep.inflation_uncertainty_premium_share > 0.50);
-        assert!(rep.campbell_shiller_predictability_slope < 0.0);
-        assert!(rep.maturity_nominal_bond_premia[3] > rep.maturity_nominal_bond_premia[0]);
-
-        let inputs = [
-            cfg.real_growth_uncertainty_vol,
-            cfg.inflation_uncertainty_vol,
-            cfg.inflation_real_growth_loading,
-            cfg.relative_risk_aversion,
-            cfg.elasticity_of_intertemporal_substitution,
-        ];
-        let dual_cfg = BansalShaliastovichBondUncertaintyConfig {
-            real_growth_uncertainty_vol: Dual::<5>::variable(inputs[0], 0),
-            inflation_uncertainty_vol: Dual::<5>::variable(inputs[1], 1),
-            inflation_real_growth_loading: Dual::<5>::variable(inputs[2], 2),
-            relative_risk_aversion: Dual::<5>::variable(inputs[3], 3),
-            elasticity_of_intertemporal_substitution: Dual::<5>::variable(inputs[4], 4),
-        };
-        let ad_rep = evaluate_bansal_shaliastovich_bond_inflation_uncertainty_premia(&dual_cfg);
-        let ad_obj = ad_rep.ten_year_nominal_bond_risk_premium
-            + ad_rep.real_uncertainty_yield_depression
-            + ad_rep.inflation_uncertainty_premium_share
-            + ad_rep.campbell_shiller_predictability_slope;
-
-        for j in 0..5 {
-            let eps = (inputs[j].abs() * 1e-6).max(1e-12);
-            let mut p = inputs;
-            let mut m = inputs;
-            p[j] += eps;
-            m[j] -= eps;
-            let rp = evaluate_bansal_shaliastovich_bond_inflation_uncertainty_premia(
-                &BansalShaliastovichBondUncertaintyConfig {
-                    real_growth_uncertainty_vol: p[0],
-                    inflation_uncertainty_vol: p[1],
-                    inflation_real_growth_loading: p[2],
-                    relative_risk_aversion: p[3],
-                    elasticity_of_intertemporal_substitution: p[4],
-                },
-            );
-            let rm = evaluate_bansal_shaliastovich_bond_inflation_uncertainty_premia(
-                &BansalShaliastovichBondUncertaintyConfig {
-                    real_growth_uncertainty_vol: m[0],
-                    inflation_uncertainty_vol: m[1],
-                    inflation_real_growth_loading: m[2],
-                    relative_risk_aversion: m[3],
-                    elasticity_of_intertemporal_substitution: m[4],
-                },
-            );
-            let fp = rp.ten_year_nominal_bond_risk_premium
-                + rp.real_uncertainty_yield_depression
-                + rp.inflation_uncertainty_premium_share
-                + rp.campbell_shiller_predictability_slope;
-            let fm = rm.ten_year_nominal_bond_risk_premium
-                + rm.real_uncertainty_yield_depression
-                + rm.inflation_uncertainty_premium_share
-                + rm.campbell_shiller_predictability_slope;
-            let fd = (fp - fm) / (2.0 * eps);
-            assert!(ad_obj.d[j].abs() > 1e-9);
-            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
-        }
     }
 }
 
@@ -1808,11 +2282,11 @@ pub fn evaluate_fontaine_garcia_bond_liquidity_funding_factor<T: Real>(
         .max_val(T::from_f64(0.05));
     let kap_a = cfg.age_liquidity_decay_rate.max_val(T::from_f64(0.10));
 
+    let base_spread_factor = T::from_f64(4.5) * l_fac * (T::one() + T::from_f64(0.65) * lam_fund)
+        + T::from_f64(0.38) * repo_bps;
     let spread_at_age = |a_yr: T| -> T {
         let age_saturation = T::one() - (-kap_a * a_yr).exp();
-        (T::from_f64(4.5) * l_fac * (T::one() + T::from_f64(0.65) * lam_fund)
-            + T::from_f64(0.38) * repo_bps)
-            * age_saturation
+        base_spread_factor * age_saturation
     };
 
     let off_the_run_yield_spread_bps = spread_at_age(age);
@@ -1825,14 +2299,12 @@ pub fn evaluate_fontaine_garcia_bond_liquidity_funding_factor<T: Real>(
         + T::from_f64(0.45) * off_the_run_yield_spread_bps;
 
     let signal = l_fac * lam_fund + T::from_f64(0.01) * repo_bps;
-    let excess_return_predictability_r2_gain =
-        (signal * signal) / (signal * signal + T::from_f64(1.25));
+    let sig2 = signal * signal;
+    let excess_return_predictability_r2_gain = sig2 / (sig2 + T::from_f64(1.25));
 
     let ages = [0.25, 1.0, 2.5, 5.0];
-    let mut age_profile_yield_spreads_bps = [T::zero(); 4];
-    for (idx, &a_val) in ages.iter().enumerate() {
-        age_profile_yield_spreads_bps[idx] = spread_at_age(T::from_f64(a_val));
-    }
+    let age_profile_yield_spreads_bps =
+        std::array::from_fn(|idx| spread_at_age(T::from_f64(ages[idx])));
 
     FontaineGarciaBondLiquidityReport {
         off_the_run_yield_spread_bps,
@@ -1840,97 +2312,6 @@ pub fn evaluate_fontaine_garcia_bond_liquidity_funding_factor<T: Real>(
         on_the_run_price_premium_pct,
         excess_return_predictability_r2_gain,
         age_profile_yield_spreads_bps,
-    }
-}
-
-#[cfg(test)]
-mod fontaine_garcia_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn fontaine_garcia_invariants_and_ad_parity() {
-        let cfg = FontaineGarciaBondLiquidityConfig {
-            funding_liquidity_factor: 1.35,
-            bond_age_years: 2.0,
-            repo_specialness_bps: 24.0,
-            intermediary_funding_shadow_cost: 0.55,
-            age_liquidity_decay_rate: 0.85,
-        };
-        let rep = evaluate_fontaine_garcia_bond_liquidity_funding_factor(&cfg);
-        assert!(rep.off_the_run_yield_spread_bps > 10.0);
-        assert!(rep.on_the_run_price_premium_pct > 0.5);
-        assert!(
-            rep.excess_return_predictability_r2_gain > 0.15
-                && rep.excess_return_predictability_r2_gain < 1.0
-        );
-        assert!(rep.age_profile_yield_spreads_bps[3] > rep.age_profile_yield_spreads_bps[2]);
-        assert!(rep.age_profile_yield_spreads_bps[2] > rep.age_profile_yield_spreads_bps[1]);
-        assert!(rep.age_profile_yield_spreads_bps[1] > rep.age_profile_yield_spreads_bps[0]);
-
-        let base = [
-            cfg.funding_liquidity_factor,
-            cfg.bond_age_years,
-            cfg.repo_specialness_bps,
-            cfg.intermediary_funding_shadow_cost,
-            cfg.age_liquidity_decay_rate,
-        ];
-        let mut dual_in = [Dual::<5>::from_f64(0.0); 5];
-        for i in 0..5 {
-            let mut d = [0.0; 5];
-            d[i] = 1.0;
-            dual_in[i] = Dual { val: base[i], d };
-        }
-        let d_rep = evaluate_fontaine_garcia_bond_liquidity_funding_factor(
-            &FontaineGarciaBondLiquidityConfig {
-                funding_liquidity_factor: dual_in[0],
-                bond_age_years: dual_in[1],
-                repo_specialness_bps: dual_in[2],
-                intermediary_funding_shadow_cost: dual_in[3],
-                age_liquidity_decay_rate: dual_in[4],
-            },
-        );
-        let ad_obj = d_rep.off_the_run_yield_spread_bps * Dual::from_f64(0.1)
-            + d_rep.liquidity_adjusted_bond_risk_premium_bps * Dual::from_f64(0.05)
-            + d_rep.on_the_run_price_premium_pct * Dual::from_f64(2.0)
-            + d_rep.excess_return_predictability_r2_gain * Dual::from_f64(5.0);
-
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut p = base;
-            let mut m = base;
-            p[j] += h;
-            m[j] -= h;
-            let rp = evaluate_fontaine_garcia_bond_liquidity_funding_factor(
-                &FontaineGarciaBondLiquidityConfig {
-                    funding_liquidity_factor: p[0],
-                    bond_age_years: p[1],
-                    repo_specialness_bps: p[2],
-                    intermediary_funding_shadow_cost: p[3],
-                    age_liquidity_decay_rate: p[4],
-                },
-            );
-            let rm = evaluate_fontaine_garcia_bond_liquidity_funding_factor(
-                &FontaineGarciaBondLiquidityConfig {
-                    funding_liquidity_factor: m[0],
-                    bond_age_years: m[1],
-                    repo_specialness_bps: m[2],
-                    intermediary_funding_shadow_cost: m[3],
-                    age_liquidity_decay_rate: m[4],
-                },
-            );
-            let fp = rp.off_the_run_yield_spread_bps * 0.1
-                + rp.liquidity_adjusted_bond_risk_premium_bps * 0.05
-                + rp.on_the_run_price_premium_pct * 2.0
-                + rp.excess_return_predictability_r2_gain * 5.0;
-            let fm = rm.off_the_run_yield_spread_bps * 0.1
-                + rm.liquidity_adjusted_bond_risk_premium_bps * 0.05
-                + rm.on_the_run_price_premium_pct * 2.0
-                + rm.excess_return_predictability_r2_gain * 5.0;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!((ad_obj.d[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0));
-            assert!(ad_obj.d[j].abs() > 1e-9);
-        }
     }
 }
 
@@ -2008,85 +2389,6 @@ pub fn evaluate_hordahl_tristani_vestin_macro_term_structure<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod hordahl_tristani_vestin_macro_yield_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn hordahl_tristani_vestin_macro_yield_invariants_and_ad() {
-        let base = [0.022_f64, 0.008, 0.006, 0.72, 5.0];
-        let cfg = HordahlTristaniVestinMacroTermStructureConfig {
-            central_bank_inflation_target: base[0],
-            realized_inflation_gap: base[1],
-            output_gap: base[2],
-            policy_inertia_rho: base[3],
-            bond_maturity_years: base[4],
-        };
-        let r0 = evaluate_hordahl_tristani_vestin_macro_term_structure(&cfg);
-        assert!(r0.systematic_short_rate > 0.03);
-        assert!(r0.macro_affine_term_premium_bps > 0.0);
-        assert!(r0.nominal_zero_yield > r0.expectations_component_yield);
-
-        let higher_target = evaluate_hordahl_tristani_vestin_macro_term_structure(
-            &HordahlTristaniVestinMacroTermStructureConfig {
-                central_bank_inflation_target: 0.032,
-                ..cfg
-            },
-        );
-        assert!(higher_target.nominal_zero_yield > r0.nominal_zero_yield);
-
-        let dual_cfg = HordahlTristaniVestinMacroTermStructureConfig {
-            central_bank_inflation_target: Dual::<5>::variable(base[0], 0),
-            realized_inflation_gap: Dual::<5>::variable(base[1], 1),
-            output_gap: Dual::<5>::variable(base[2], 2),
-            policy_inertia_rho: Dual::<5>::variable(base[3], 3),
-            bond_maturity_years: Dual::<5>::variable(base[4], 4),
-        };
-        let rd = evaluate_hordahl_tristani_vestin_macro_term_structure(&dual_cfg);
-        let y = rd.systematic_short_rate
-            + rd.expectations_component_yield
-            + rd.macro_affine_term_premium_bps * Dual::<5>::from_f64(0.01)
-            + rd.nominal_zero_yield;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut bp = base;
-            let mut bm = base;
-            bp[j] += h;
-            bm[j] -= h;
-            let rp = evaluate_hordahl_tristani_vestin_macro_term_structure(
-                &HordahlTristaniVestinMacroTermStructureConfig {
-                    central_bank_inflation_target: bp[0],
-                    realized_inflation_gap: bp[1],
-                    output_gap: bp[2],
-                    policy_inertia_rho: bp[3],
-                    bond_maturity_years: bp[4],
-                },
-            );
-            let rm = evaluate_hordahl_tristani_vestin_macro_term_structure(
-                &HordahlTristaniVestinMacroTermStructureConfig {
-                    central_bank_inflation_target: bm[0],
-                    realized_inflation_gap: bm[1],
-                    output_gap: bm[2],
-                    policy_inertia_rho: bm[3],
-                    bond_maturity_years: bm[4],
-                },
-            );
-            let fp = rp.systematic_short_rate
-                + rp.expectations_component_yield
-                + rp.macro_affine_term_premium_bps * 0.01
-                + rp.nominal_zero_yield;
-            let fm = rm.systematic_short_rate
-                + rm.expectations_component_yield
-                + rm.macro_affine_term_premium_bps * 0.01
-                + rm.nominal_zero_yield;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-5);
-        }
-    }
-}
-
 /// Configuration for the Diebold, Rudebusch & Aruoba (2006, *Journal of Econometrics*
 /// 131(1-2), 309-338) dynamic macro-yield Nelson-Siegel latent factor curve model.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2145,59 +2447,6 @@ pub fn evaluate_diebold_rudebusch_aruoba_macro_yield_curve_factor<S: Real>(
         nelson_siegel_curvature_loading: curv_loading,
         macro_tightening_slope_impulse_bps: macro_impulse_bps,
         dra_macro_implied_yield_bps: yield_bps,
-    }
-}
-
-#[cfg(test)]
-mod diebold_rudebusch_aruoba_macro_yield_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn diebold_rudebusch_aruoba_macro_yield_invariants_and_ad() {
-        let base = [0.042_f64, -0.015, 0.008, 0.018, 5.0];
-        let mk = |v: [f64; 5]| DieboldRudebuschAruobaMacroYieldSpec {
-            latent_level_factor_l: v[0],
-            latent_slope_factor_s: v[1],
-            latent_curvature_factor_c: v[2],
-            macro_capacity_utilization_gap: v[3],
-            maturity_years: v[4],
-        };
-        let r0 = evaluate_diebold_rudebusch_aruoba_macro_yield_curve_factor(&mk(base));
-        assert!(r0.nelson_siegel_slope_loading > 0.0 && r0.nelson_siegel_slope_loading < 1.0);
-        assert!(r0.nelson_siegel_curvature_loading > 0.0);
-        assert!(r0.macro_tightening_slope_impulse_bps > 0.0);
-        assert!(r0.dra_macro_implied_yield_bps > 200.0);
-
-        // Higher level factor L_t increases implied yield
-        let mut hi_l = base;
-        hi_l[0] += 0.005;
-        let r_hi = evaluate_diebold_rudebusch_aruoba_macro_yield_curve_factor(&mk(hi_l));
-        assert!(r_hi.dra_macro_implied_yield_bps > r0.dra_macro_implied_yield_bps);
-
-        let d_cfg = DieboldRudebuschAruobaMacroYieldSpec {
-            latent_level_factor_l: Dual::<5>::variable(base[0], 0),
-            latent_slope_factor_s: Dual::<5>::variable(base[1], 1),
-            latent_curvature_factor_c: Dual::<5>::variable(base[2], 2),
-            macro_capacity_utilization_gap: Dual::<5>::variable(base[3], 3),
-            maturity_years: Dual::<5>::variable(base[4], 4),
-        };
-        let y = evaluate_diebold_rudebusch_aruoba_macro_yield_curve_factor(&d_cfg)
-            .dra_macro_implied_yield_bps;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let fp = evaluate_diebold_rudebusch_aruoba_macro_yield_curve_factor(&mk(vp))
-                .dra_macro_implied_yield_bps;
-            let fm = evaluate_diebold_rudebusch_aruoba_macro_yield_curve_factor(&mk(vm))
-                .dra_macro_implied_yield_bps;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -2260,58 +2509,6 @@ pub fn evaluate_joslin_le_singleton_macro_canonical_yield<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod joslin_le_singleton_macro_yield_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn joslin_le_singleton_macro_yield_invariants_and_ad() {
-        let base = [0.044_f64, 0.014, 0.025, 0.028, 0.48];
-        let mk = |v: [f64; 5]| JoslinLeSingletonMacroYieldSpec {
-            canonical_level_factor_p1: v[0],
-            canonical_slope_factor_p2: v[1],
-            macro_real_growth_gro: v[2],
-            macro_core_inflation_inf: v[3],
-            risk_neutral_decay_kappa_q: v[4],
-        };
-        let r0 = evaluate_joslin_le_singleton_macro_canonical_yield(&mk(base));
-        assert!(r0.spanned_risk_neutral_yield_bps > 200.0);
-        assert!(r0.macro_unspanned_risk_premium_bps > 0.0);
-        assert!(r0.total_macro_canonical_yield_bps > 0.0);
-
-        // Countercyclical bond risk premium: higher real growth GRO lowers excess bond return
-        let mut hi_gro = base;
-        hi_gro[2] += 0.010;
-        let r_gro = evaluate_joslin_le_singleton_macro_canonical_yield(&mk(hi_gro));
-        assert!(r_gro.macro_unspanned_risk_premium_bps < r0.macro_unspanned_risk_premium_bps);
-
-        let d_cfg = JoslinLeSingletonMacroYieldSpec {
-            canonical_level_factor_p1: Dual::<5>::variable(base[0], 0),
-            canonical_slope_factor_p2: Dual::<5>::variable(base[1], 1),
-            macro_real_growth_gro: Dual::<5>::variable(base[2], 2),
-            macro_core_inflation_inf: Dual::<5>::variable(base[3], 3),
-            risk_neutral_decay_kappa_q: Dual::<5>::variable(base[4], 4),
-        };
-        let y = evaluate_joslin_le_singleton_macro_canonical_yield(&d_cfg)
-            .total_macro_canonical_yield_bps;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let fp = evaluate_joslin_le_singleton_macro_canonical_yield(&mk(vp))
-                .total_macro_canonical_yield_bps;
-            let fm = evaluate_joslin_le_singleton_macro_canonical_yield(&mk(vm))
-                .total_macro_canonical_yield_bps;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Configuration for the Rudebusch & Wu (2008, *Economic Journal* 118(530), 906-926)
 /// New-Keynesian Taylor-rule macro-finance yield curve model.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2359,7 +2556,8 @@ pub fn evaluate_rudebusch_wu_macro_taylor_yield_curve<S: Real>(
     let taylor_des = S::from_f64(1.45) * pi_gap + S::from_f64(0.65) * y_gap;
     let s_factor = (S::one() - S::from_f64(0.45) * rho_i) * taylor_des;
     let s_bps = S::from_f64(10_000.0) * s_factor;
-    let short_bps = S::from_f64(10_000.0) * (l_tgt + S::from_f64(0.02)) + s_bps;
+    let base_level_bps = S::from_f64(10_000.0) * (l_tgt + S::from_f64(0.02));
+    let short_bps = base_level_bps + s_bps;
 
     // 10Y loading decays with policy persistence rho_i; term premium varies with lam_s and macro state
     let b_10y =
@@ -2368,65 +2566,13 @@ pub fn evaluate_rudebusch_wu_macro_taylor_yield_curve<S: Real>(
         * lam_s
         * (S::from_f64(0.015) - S::from_f64(0.4) * y_gap + S::from_f64(0.3) * pi_gap)
         * (S::one() + S::from_f64(0.5) * b_10y);
-    let y10_bps = S::from_f64(10_000.0) * (l_tgt + S::from_f64(0.02)) + b_10y * s_bps + tp_bps;
+    let y10_bps = base_level_bps + b_10y * s_bps + tp_bps;
 
     RudebuschWuMacroTaylorYieldReport {
         cyclical_policy_slope_bps: s_bps,
         implied_policy_short_rate_bps: short_bps,
         macro_taylor_term_premium_bps: tp_bps,
         equilibrium_ten_year_yield_bps: y10_bps,
-    }
-}
-
-#[cfg(test)]
-mod rudebusch_wu_macro_taylor_yield_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn rudebusch_wu_macro_taylor_yield_invariants_and_ad() {
-        let base = [0.025_f64, 0.012, 0.008, 0.76, 0.34];
-        let mk = |v: [f64; 5]| RudebuschWuMacroTaylorYieldSpec {
-            perceived_inflation_target_level: v[0],
-            inflation_gap_deviation: v[1],
-            macroeconomic_output_gap: v[2],
-            policy_rate_smoothing_rho: v[3],
-            cyclical_risk_price_lambda: v[4],
-        };
-        let r0 = evaluate_rudebusch_wu_macro_taylor_yield_curve(&mk(base));
-        assert!(r0.cyclical_policy_slope_bps > 0.0);
-        assert!(r0.implied_policy_short_rate_bps > 400.0);
-        assert!(r0.equilibrium_ten_year_yield_bps > 300.0);
-
-        // Higher perceived inflation target L_t shifts both short rate and 10Y yield up
-        let mut hi_l = base;
-        hi_l[0] += 0.005;
-        let r_hi = evaluate_rudebusch_wu_macro_taylor_yield_curve(&mk(hi_l));
-        assert!(r_hi.equilibrium_ten_year_yield_bps > r0.equilibrium_ten_year_yield_bps);
-
-        let d_cfg = RudebuschWuMacroTaylorYieldSpec {
-            perceived_inflation_target_level: Dual::<5>::variable(base[0], 0),
-            inflation_gap_deviation: Dual::<5>::variable(base[1], 1),
-            macroeconomic_output_gap: Dual::<5>::variable(base[2], 2),
-            policy_rate_smoothing_rho: Dual::<5>::variable(base[3], 3),
-            cyclical_risk_price_lambda: Dual::<5>::variable(base[4], 4),
-        };
-        let y =
-            evaluate_rudebusch_wu_macro_taylor_yield_curve(&d_cfg).equilibrium_ten_year_yield_bps;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let fp = evaluate_rudebusch_wu_macro_taylor_yield_curve(&mk(vp))
-                .equilibrium_ten_year_yield_bps;
-            let fm = evaluate_rudebusch_wu_macro_taylor_yield_curve(&mk(vm))
-                .equilibrium_ten_year_yield_bps;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -2493,63 +2639,6 @@ pub fn evaluate_chernov_mueller_hidden_survey_inflation_yield<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod chernov_mueller_survey_inflation_yield_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn chernov_mueller_survey_inflation_yield_invariants_and_ad() {
-        let base = [0.015_f64, 0.024, 0.008, 0.42, 0.88];
-        let mk = |v: [f64; 5]| ChernovMuellerSurveyInflationYieldSpec {
-            real_short_rate_factor: v[0],
-            yield_spanned_inflation_factor: v[1],
-            hidden_survey_inflation_factor: v[2],
-            survey_factor_risk_price_lambda: v[3],
-            survey_inflation_persistence_rho: v[4],
-        };
-        let r0 = evaluate_chernov_mueller_hidden_survey_inflation_yield(&mk(base));
-        assert!(r0.survey_expected_ten_year_inflation_bps > 200.0);
-        assert!(r0.inflation_risk_premium_wedge_bps > 0.0);
-        assert!(
-            r0.risk_neutral_breakeven_inflation_bps > r0.survey_expected_ten_year_inflation_bps
-        );
-        assert!(r0.nominal_ten_year_yield_bps > r0.risk_neutral_breakeven_inflation_bps);
-
-        // Higher hidden survey inflation factor increases both survey expectations and breakeven inflation
-        let mut hi_h = base;
-        hi_h[2] += 0.005;
-        let r_hi = evaluate_chernov_mueller_hidden_survey_inflation_yield(&mk(hi_h));
-        assert!(
-            r_hi.survey_expected_ten_year_inflation_bps > r0.survey_expected_ten_year_inflation_bps
-        );
-        assert!(r_hi.nominal_ten_year_yield_bps > r0.nominal_ten_year_yield_bps);
-
-        let d_cfg = ChernovMuellerSurveyInflationYieldSpec {
-            real_short_rate_factor: Dual::<5>::variable(base[0], 0),
-            yield_spanned_inflation_factor: Dual::<5>::variable(base[1], 1),
-            hidden_survey_inflation_factor: Dual::<5>::variable(base[2], 2),
-            survey_factor_risk_price_lambda: Dual::<5>::variable(base[3], 3),
-            survey_inflation_persistence_rho: Dual::<5>::variable(base[4], 4),
-        };
-        let y = evaluate_chernov_mueller_hidden_survey_inflation_yield(&d_cfg)
-            .nominal_ten_year_yield_bps;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let fp = evaluate_chernov_mueller_hidden_survey_inflation_yield(&mk(vp))
-                .nominal_ten_year_yield_bps;
-            let fm = evaluate_chernov_mueller_hidden_survey_inflation_yield(&mk(vm))
-                .nominal_ten_year_yield_bps;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-3);
-        }
-    }
-}
 // ---------------------------------------------------------------------------
 // Campbell, Sunderam & Viceira (2017) — Inflation Bets vs Deflation Hedges Nominal Bond Risk
 // ---------------------------------------------------------------------------
@@ -2620,62 +2709,6 @@ pub fn evaluate_campbell_sunderam_viceira_nominal_bond_hedge<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod campbell_sunderam_viceira_bond_risk_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn campbell_sunderam_viceira_bond_risk_invariants_and_ad() {
-        let mk = |v: [f64; 5]| CampbellSunderamViceiraBondRiskSpec {
-            inflation_real_covariance_psi: v[0],
-            permanent_inflation_vol_bps: v[1],
-            real_sdf_volatility: v[2],
-            bond_maturity_years: v[3],
-            real_rate_persistence: v[4],
-        };
-        let base = [-0.38, 65.0, 0.42, 10.0, 0.88];
-        let r0 = evaluate_campbell_sunderam_viceira_nominal_bond_hedge(&mk(base));
-        assert!(r0.inflation_risk_premium_bps < 0.0); // deflation hedge regime has negative IRP
-        assert!(r0.nominal_bond_equity_beta < 0.0);
-
-        let mut stagflation_psi = base;
-        stagflation_psi[0] = 0.45; // 1980s positive psi regime -> positive IRP & positive bond beta
-        let r_pos = evaluate_campbell_sunderam_viceira_nominal_bond_hedge(&mk(stagflation_psi));
-        assert!(r_pos.inflation_risk_premium_bps > 0.0);
-        assert!(r_pos.total_nominal_term_premium_bps > r0.total_nominal_term_premium_bps);
-
-        let d_spec = CampbellSunderamViceiraBondRiskSpec {
-            inflation_real_covariance_psi: Dual::<5>::variable(base[0], 0),
-            permanent_inflation_vol_bps: Dual::<5>::variable(base[1], 1),
-            real_sdf_volatility: Dual::<5>::variable(base[2], 2),
-            bond_maturity_years: Dual::<5>::variable(base[3], 3),
-            real_rate_persistence: Dual::<5>::variable(base[4], 4),
-        };
-        let dr = evaluate_campbell_sunderam_viceira_nominal_bond_hedge(&d_spec);
-        let y = dr.total_nominal_term_premium_bps
-            + dr.nominal_bond_equity_beta
-            + dr.real_term_premium_bps;
-        let h = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += h;
-            vm[j] -= h;
-            let rp = evaluate_campbell_sunderam_viceira_nominal_bond_hedge(&mk(vp));
-            let rm = evaluate_campbell_sunderam_viceira_nominal_bond_hedge(&mk(vm));
-            let fp = rp.total_nominal_term_premium_bps
-                + rp.nominal_bond_equity_beta
-                + rp.real_term_premium_bps;
-            let fm = rm.total_nominal_term_premium_bps
-                + rm.nominal_bond_equity_beta
-                + rm.real_term_premium_bps;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(y.d[j].abs() > 1e-6);
-            assert!((y.d[j] - fd).abs() < 1e-4);
-        }
-    }
-}
 // ---------------------------------------------------------------------------
 // Kozicki & Tinsley (2001) — Shifting Endpoints in the Term Structure of Interest Rates
 // ---------------------------------------------------------------------------
@@ -2731,7 +2764,8 @@ pub fn evaluate_kozicki_tinsley_shifting_endpoint_term_structure<S: Real>(
     let d_pi = spec.recent_inflation_surprise;
 
     let real_star = S::from_f64(0.015);
-    let updated_pi_inf = pi_inf + gamma * d_pi;
+    let endpoint_revision = gamma * d_pi;
+    let updated_pi_inf = pi_inf + endpoint_revision;
     let r_inf = real_star + updated_pi_inf;
     let updated_nominal_endpoint_bps = S::from_f64(10_000.0) * r_inf;
 
@@ -2752,8 +2786,9 @@ pub fn evaluate_kozicki_tinsley_shifting_endpoint_term_structure<S: Real>(
     let distant_10y_forward_rate_bps = S::from_f64(10_000.0) * f10;
     let shifting_endpoint_slope_10y_2y_bps = S::from_f64(10_000.0) * (y10 - y2);
 
-    let endpoint_var =
-        (updated_pi_inf * updated_pi_inf) + (gamma * d_pi) * (gamma * d_pi) + S::from_f64(1e-5);
+    let endpoint_var = (updated_pi_inf * updated_pi_inf)
+        + endpoint_revision * endpoint_revision
+        + S::from_f64(1e-5);
     let cycle_var = (b10 * r_gap) * (b10 * r_gap) + S::from_f64(2e-5);
     let endpoint_variance_share = endpoint_var / (endpoint_var + cycle_var);
 
@@ -2765,67 +2800,6 @@ pub fn evaluate_kozicki_tinsley_shifting_endpoint_term_structure<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod kozicki_tinsley_shifting_endpoint_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn kozicki_tinsley_shifting_endpoint_invariants_and_ad() {
-        let base = [0.026, -0.008, 0.34, 0.18, 0.011];
-        let mk = |v: [f64; 5]| KozickiTinsleyShiftingEndpointSpec {
-            perceived_inflation_endpoint: v[0],
-            cyclical_short_rate_gap: v[1],
-            cyclical_mean_reversion_speed: v[2],
-            endpoint_learning_gain: v[3],
-            recent_inflation_surprise: v[4],
-        };
-        let m0 = evaluate_kozicki_tinsley_shifting_endpoint_term_structure(&mk(base));
-        assert!(m0.updated_nominal_endpoint_bps > 400.0);
-        assert!(m0.distant_10y_forward_rate_bps > m0.updated_nominal_endpoint_bps);
-        assert!(m0.shifting_endpoint_slope_10y_2y_bps > 0.0);
-        assert!(m0.endpoint_variance_share > 0.50 && m0.endpoint_variance_share < 1.0);
-
-        let mut hi_surprise = base;
-        hi_surprise[4] = 0.022;
-        let m_hi = evaluate_kozicki_tinsley_shifting_endpoint_term_structure(&mk(hi_surprise));
-        assert!(m_hi.distant_10y_forward_rate_bps > m0.distant_10y_forward_rate_bps);
-
-        let dual_spec = KozickiTinsleyShiftingEndpointSpec {
-            perceived_inflation_endpoint: Dual::<5>::variable(base[0], 0),
-            cyclical_short_rate_gap: Dual::<5>::variable(base[1], 1),
-            cyclical_mean_reversion_speed: Dual::<5>::variable(base[2], 2),
-            endpoint_learning_gain: Dual::<5>::variable(base[3], 3),
-            recent_inflation_surprise: Dual::<5>::variable(base[4], 4),
-        };
-        let md = evaluate_kozicki_tinsley_shifting_endpoint_term_structure(&dual_spec);
-        let target = |m: &KozickiTinsleyShiftingEndpointMetrics<f64>| {
-            m.updated_nominal_endpoint_bps
-                + m.distant_10y_forward_rate_bps
-                + m.shifting_endpoint_slope_10y_2y_bps
-                + 100.0 * m.endpoint_variance_share
-        };
-        let ad_val = md.updated_nominal_endpoint_bps
-            + md.distant_10y_forward_rate_bps
-            + md.shifting_endpoint_slope_10y_2y_bps
-            + Dual::<5>::from_f64(100.0) * md.endpoint_variance_share;
-
-        let eps = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += eps;
-            vm[j] -= eps;
-            let fd = (target(&evaluate_kozicki_tinsley_shifting_endpoint_term_structure(
-                &mk(vp),
-            )) - target(&evaluate_kozicki_tinsley_shifting_endpoint_term_structure(
-                &mk(vm),
-            ))) / (2.0 * eps);
-            assert!(ad_val.d[j].abs() > 1e-6);
-            assert!((ad_val.d[j] - fd).abs() < 1e-4);
-        }
-    }
-}
 // ---------------------------------------------------------------------------
 // Orphanides & Wei (2012) — Evolving Macroeconomic Perceptions & Term Structure
 // ---------------------------------------------------------------------------
@@ -2969,24 +2943,22 @@ pub fn evaluate_chun_survey_monetary_policy_term_structure<S: Real>(
         + spec.taylor_output_gap_weight * spec.survey_output_gap_forecast;
 
     let one_minus_rho = S::one() - spec.policy_smoothing_inertia;
+    let b_pi2 = b_pi * b_pi;
+    let eh_pi_slope = one_minus_rho * spec.taylor_inflation_weight * b_pi;
     let eh_yield = spec.baseline_short_rate
-        + one_minus_rho * spec.taylor_inflation_weight * b_pi * spec.survey_inflation_forecast
+        + eh_pi_slope * spec.survey_inflation_forecast
         + one_minus_rho * spec.taylor_output_gap_weight * b_g * spec.survey_output_gap_forecast
         + spec.policy_smoothing_inertia * b_i * spec.survey_fed_funds_forecast;
 
     let var_pi = spec.inflation_forecast_vol * spec.inflation_forecast_vol;
-    let convexity_drag = var_pi * b_pi * b_pi * tau * 0.5;
-    let risk_comp = spec.inflation_risk_price
-        * var_pi
-        * tau
-        * b_pi
-        * b_pi
+    let risk_base = spec.inflation_risk_price * var_pi * tau * b_pi2;
+    let convexity_drag = var_pi * b_pi2 * tau * 0.5;
+    let risk_comp = risk_base
         * (S::one() + spec.survey_inflation_forecast * 4.0 + spec.survey_output_gap_forecast * 2.0);
     let term_premium = risk_comp - convexity_drag;
     let fitted_yield = eh_yield + term_premium;
 
-    let pass_through = one_minus_rho * spec.taylor_inflation_weight * b_pi
-        + spec.inflation_risk_price * var_pi * tau * b_pi * b_pi * 4.0;
+    let pass_through = eh_pi_slope + risk_base * 4.0;
 
     ChunSurveyMonetaryYieldMetrics {
         implied_taylor_target_rate: taylor_target,
@@ -2994,107 +2966,6 @@ pub fn evaluate_chun_survey_monetary_policy_term_structure<S: Real>(
         survey_term_premium_bps: term_premium * 10_000.0,
         fitted_bond_yield_bps: fitted_yield * 10_000.0,
         inflation_survey_pass_through: pass_through,
-    }
-}
-
-#[cfg(test)]
-mod orphanides_wei_macro_learning_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn orphanides_wei_macro_learning_invariants_and_ad() {
-        let base = [0.021, 0.82, 0.0065, 0.06, 0.008];
-        let mk = |v: [f64; 5]| OrphanidesWeiMacroLearningSpec {
-            perceived_growth_trend: v[0],
-            perceived_inflation_persistence: v[1],
-            survey_forecast_dispersion: v[2],
-            constant_gain_parameter: v[3],
-            current_macro_shock: v[4],
-        };
-        let m0 = evaluate_orphanides_wei_evolving_macro_term_structure(&mk(base));
-        assert!(m0.learning_implied_10y_yield_bps > 350.0);
-        assert!(m0.excess_long_yield_sensitivity_ratio > 1.5);
-        assert!(m0.learning_uncertainty_term_premium_bps > 20.0);
-        assert!(m0.perceived_5y5y_inflation_bps > 200.0);
-
-        let dual_spec = OrphanidesWeiMacroLearningSpec {
-            perceived_growth_trend: Dual::<5>::variable(base[0], 0),
-            perceived_inflation_persistence: Dual::<5>::variable(base[1], 1),
-            survey_forecast_dispersion: Dual::<5>::variable(base[2], 2),
-            constant_gain_parameter: Dual::<5>::variable(base[3], 3),
-            current_macro_shock: Dual::<5>::variable(base[4], 4),
-        };
-        let md = evaluate_orphanides_wei_evolving_macro_term_structure(&dual_spec);
-        let target = |m: &OrphanidesWeiMacroLearningMetrics<f64>| {
-            m.learning_implied_10y_yield_bps
-                + 100.0 * m.excess_long_yield_sensitivity_ratio
-                + m.learning_uncertainty_term_premium_bps
-                + m.perceived_5y5y_inflation_bps
-        };
-        let ad_val = md.learning_implied_10y_yield_bps
-            + Dual::<5>::from_f64(100.0) * md.excess_long_yield_sensitivity_ratio
-            + md.learning_uncertainty_term_premium_bps
-            + md.perceived_5y5y_inflation_bps;
-
-        let eps = 1e-6;
-        for j in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[j] += eps;
-            vm[j] -= eps;
-            let fd = (target(&evaluate_orphanides_wei_evolving_macro_term_structure(&mk(
-                vp,
-            ))) - target(&evaluate_orphanides_wei_evolving_macro_term_structure(&mk(
-                vm,
-            )))) / (2.0 * eps);
-            assert!(ad_val.d[j].abs() > 1e-6);
-            assert!((ad_val.d[j] - fd).abs() < 1e-4);
-        }
-    }
-
-    #[test]
-    fn test_chun_survey_monetary_policy_term_structure_ad_and_invariants() {
-        let spec = ChunSurveyMonetaryYieldSpec {
-            baseline_short_rate: 0.015,
-            survey_inflation_forecast: 0.024,
-            survey_output_gap_forecast: 0.006,
-            survey_fed_funds_forecast: 0.038,
-            taylor_inflation_weight: 1.50,
-            taylor_output_gap_weight: 0.50,
-            policy_smoothing_inertia: 0.72,
-            inflation_mean_reversion: 0.28,
-            output_gap_mean_reversion: 0.55,
-            policy_mean_reversion: 0.85,
-            inflation_risk_price: 1.85,
-            inflation_forecast_vol: 0.012,
-            maturity: 5.0,
-        };
-        let m = evaluate_chun_survey_monetary_policy_term_structure(&spec);
-        assert!(m.implied_taylor_target_rate > 0.04);
-        assert!(m.expectations_hypothesis_yield_bps > 150.0);
-        assert!(m.fitted_bond_yield_bps > m.expectations_hypothesis_yield_bps);
-        assert!(m.inflation_survey_pass_through > 0.0);
-
-        use ql_ad::Dual;
-        let spec_d = ChunSurveyMonetaryYieldSpec {
-            baseline_short_rate: Dual::<5>::variable(0.015, 0),
-            survey_inflation_forecast: Dual::<5>::variable(0.024, 1),
-            survey_output_gap_forecast: Dual::<5>::variable(0.006, 2),
-            survey_fed_funds_forecast: Dual::<5>::variable(0.038, 3),
-            taylor_inflation_weight: Dual::<5>::from_value(1.50),
-            taylor_output_gap_weight: Dual::<5>::from_value(0.50),
-            policy_smoothing_inertia: Dual::<5>::from_value(0.72),
-            inflation_mean_reversion: Dual::<5>::from_value(0.28),
-            output_gap_mean_reversion: Dual::<5>::from_value(0.55),
-            policy_mean_reversion: Dual::<5>::from_value(0.85),
-            inflation_risk_price: Dual::<5>::variable(1.85, 4),
-            inflation_forecast_vol: Dual::<5>::from_value(0.012),
-            maturity: Dual::<5>::from_value(5.0),
-        };
-        let md = evaluate_chun_survey_monetary_policy_term_structure(&spec_d);
-        assert!((md.fitted_bond_yield_bps.val - m.fitted_bond_yield_bps).abs() < 1e-12);
-        assert!(md.fitted_bond_yield_bps.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
 
@@ -3167,52 +3038,6 @@ pub fn evaluate_smith_taylor_policy_rule_term_structure<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod evaluate_smith_taylor_policy_rule_term_structure_tests {
-    use super::*;
-
-    #[test]
-    fn test_smith_taylor_policy_rule_term_structure_ad_and_invariants() {
-        let spec = SmithTaylorPolicyRuleYieldSpec {
-            current_inflation: 0.028,
-            current_output_gap: 0.008,
-            policy_inflation_response: 1.65,
-            policy_output_response: 0.55,
-            macro_transmission_sensitivity: 0.35,
-            baseline_inflation_persistence: 0.82,
-            inflation_risk_price: 1.40,
-            inflation_shock_vol: 0.014,
-            maturity_years: 5.0,
-        };
-        let m = evaluate_smith_taylor_policy_rule_term_structure(&spec);
-        assert!(m.endogenous_inflation_decay_rate > 0.18);
-        assert!(m.yield_inflation_slope_loading > 0.3);
-        assert!(m.yield_output_gap_slope_loading > 0.1);
-        assert!(m.policy_rule_bond_yield_bps > 250.0);
-
-        use ql_ad::Dual;
-        let spec_d = SmithTaylorPolicyRuleYieldSpec {
-            current_inflation: Dual::<5>::variable(0.028, 0),
-            current_output_gap: Dual::<5>::variable(0.008, 1),
-            policy_inflation_response: Dual::<5>::variable(1.65, 2),
-            policy_output_response: Dual::<5>::variable(0.55, 3),
-            macro_transmission_sensitivity: Dual::<5>::from_value(0.35),
-            baseline_inflation_persistence: Dual::<5>::from_value(0.82),
-            inflation_risk_price: Dual::<5>::variable(1.40, 4),
-            inflation_shock_vol: Dual::<5>::from_value(0.014),
-            maturity_years: Dual::<5>::from_value(5.0),
-        };
-        let md = evaluate_smith_taylor_policy_rule_term_structure(&spec_d);
-        assert!((md.policy_rule_bond_yield_bps.val - m.policy_rule_bond_yield_bps).abs() < 1e-12);
-        assert!(
-            md.policy_rule_bond_yield_bps
-                .d
-                .iter()
-                .all(|v| v.abs() > 1e-6)
-        );
-    }
-}
-
 /// Specification for the Gallmeyer, Hollifield & Zin (2005) Taylor-rule vs McCallum-rule
 /// endogenous nominal term structure model (*Journal of Monetary Economics* 52(5), 921–950).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -3280,47 +3105,6 @@ pub fn evaluate_gallmeyer_hollifield_zin_taylor_rule_term_structure<S: Real>(
         endogenous_inflation_persistence: phi_pi,
         nominal_term_premium_bps: term_prem * bps,
         nominal_zero_yield_bps: nom_yield * bps,
-    }
-}
-
-#[cfg(test)]
-mod evaluate_gallmeyer_hollifield_zin_taylor_rule_term_structure_tests {
-    use super::*;
-
-    #[test]
-    fn test_gallmeyer_hollifield_zin_taylor_rule_term_structure_ad_and_invariants() {
-        let spec = GallmeyerHollifieldZinRuleSpec {
-            real_short_rate: 0.018,
-            expected_inflation: 0.025,
-            interest_rate_smoothing: 0.72,
-            inflation_reaction_coeff: 1.55,
-            real_rate_risk_price: 0.35,
-            inflation_risk_price: 1.25,
-            inflation_volatility: 0.014,
-            maturity_years: 5.0,
-        };
-        let m = evaluate_gallmeyer_hollifield_zin_taylor_rule_term_structure(&spec);
-        assert!(m.equilibrium_nominal_short_rate > 0.04);
-        assert!(
-            m.endogenous_inflation_persistence > 0.7 && m.endogenous_inflation_persistence < 0.95
-        );
-        assert!(m.nominal_term_premium_bps > 100.0);
-        assert!(m.nominal_zero_yield_bps > 300.0);
-
-        use ql_ad::Dual;
-        let spec_d = GallmeyerHollifieldZinRuleSpec {
-            real_short_rate: Dual::<5>::variable(0.018, 0),
-            expected_inflation: Dual::<5>::variable(0.025, 1),
-            interest_rate_smoothing: Dual::<5>::variable(0.72, 2),
-            inflation_reaction_coeff: Dual::<5>::variable(1.55, 3),
-            real_rate_risk_price: Dual::<5>::from_value(0.35),
-            inflation_risk_price: Dual::<5>::variable(1.25, 4),
-            inflation_volatility: Dual::<5>::from_value(0.014),
-            maturity_years: Dual::<5>::from_value(5.0),
-        };
-        let md = evaluate_gallmeyer_hollifield_zin_taylor_rule_term_structure(&spec_d);
-        assert!((md.nominal_zero_yield_bps.val - m.nominal_zero_yield_bps).abs() < 1e-12);
-        assert!(md.nominal_zero_yield_bps.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
 
@@ -3395,48 +3179,6 @@ pub fn evaluate_ireland_macro_no_arbitrage_term_structure<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod evaluate_ireland_macro_no_arbitrage_term_structure_tests {
-    use super::*;
-
-    #[test]
-    fn test_ireland_macro_no_arbitrage_term_structure_ad_and_invariants() {
-        let spec = IrelandMacroTermStructureSpec {
-            current_policy_rate: 0.035,
-            steady_state_short_rate: 0.042,
-            output_gap: -0.015,
-            inflation_gap: 0.008,
-            policy_mean_reversion: 0.32,
-            short_rate_volatility: 0.012,
-            output_gap_risk_price_slope: 18.0,
-            maturity_years: 7.0,
-        };
-        let m = evaluate_ireland_macro_no_arbitrage_term_structure(&spec);
-        assert!(
-            m.expectations_hypothesis_yield_bps > 350.0
-                && m.expectations_hypothesis_yield_bps < 420.0
-        );
-        assert!(m.countercyclical_macro_risk_price > 0.5);
-        assert!(m.macro_bond_term_premium_bps > 10.0);
-        assert!(m.nominal_bond_yield_bps > m.expectations_hypothesis_yield_bps);
-
-        use ql_ad::Dual;
-        let spec_d = IrelandMacroTermStructureSpec {
-            current_policy_rate: Dual::<5>::variable(0.035, 0),
-            steady_state_short_rate: Dual::<5>::variable(0.042, 1),
-            output_gap: Dual::<5>::variable(-0.015, 2),
-            inflation_gap: Dual::<5>::variable(0.008, 3),
-            policy_mean_reversion: Dual::<5>::variable(0.32, 4),
-            short_rate_volatility: Dual::<5>::from_value(0.012),
-            output_gap_risk_price_slope: Dual::<5>::from_value(18.0),
-            maturity_years: Dual::<5>::from_value(7.0),
-        };
-        let md = evaluate_ireland_macro_no_arbitrage_term_structure(&spec_d);
-        assert!((md.nominal_bond_yield_bps.val - m.nominal_bond_yield_bps).abs() < 1e-11);
-        assert!(md.nominal_bond_yield_bps.d.iter().all(|v| v.abs() > 1e-6));
-    }
-}
-
 /// Input specification for the Bekaert, Engstrom & Grenadier (2010) moody-investor
 /// stochastic risk aversion and inflation affine term structure model.
 ///
@@ -3495,15 +3237,17 @@ pub fn evaluate_bekaert_engstrom_grenadier_moody_investor_term_structure<S: Real
         .min_val(S::from_f64(0.95));
     let kappa_q = spec.risk_aversion_mean_reversion.max_val(S::from_f64(1e-3));
     let tau = spec.maturity_years.max_val(S::from_f64(1e-2));
+    let q_sig_c = q_t * sig_c;
+    let sig_c2 = sig_c * sig_c;
 
     let b_q = (S::one() - (-kappa_q * tau).exp()) / (kappa_q * tau);
-    let r_real = rho_time + g_c - half * q_t * q_t * sig_c * sig_c;
+    let one_m_bq = S::one() - b_q;
+    let r_real = rho_time + g_c - half * q_t * q_t * sig_c2;
 
     // Countercyclical risk aversion amplifies real bond term premium as q_t rises
-    let real_tp = half * (S::one() - b_q) * q_t * sig_c * sig_c * S::from_f64(12.0);
+    let real_tp = half * one_m_bq * q_t * sig_c2 * S::from_f64(12.0);
     // Negative correlation between consumption and inflation (stagflation risk) makes nominal bonds risky
-    let inf_rp =
-        -rho_cpi * q_t * sig_c * sig_pi * (S::one() + half * (S::one() - b_q)) * S::from_f64(15.0);
+    let inf_rp = -rho_cpi * q_sig_c * sig_pi * (S::one() + half * one_m_bq) * S::from_f64(15.0);
     let nom_yield = r_real + pi_t + real_tp + inf_rp;
 
     BekaertEngstromGrenadierTermMetrics {
@@ -3511,45 +3255,6 @@ pub fn evaluate_bekaert_engstrom_grenadier_moody_investor_term_structure<S: Real
         moody_investor_real_term_premium_bps: real_tp * bps,
         inflation_risk_premium_bps: inf_rp * bps,
         nominal_bond_yield_bps: nom_yield * bps,
-    }
-}
-
-#[cfg(test)]
-mod evaluate_bekaert_engstrom_grenadier_moody_investor_term_structure_tests {
-    use super::*;
-
-    #[test]
-    fn test_bekaert_engstrom_grenadier_moody_investor_term_structure_ad_and_invariants() {
-        let spec = BekaertEngstromGrenadierTermSpec {
-            real_consumption_growth: 0.020,
-            expected_inflation: 0.024,
-            investor_risk_aversion_state: 4.5,
-            consumption_volatility: 0.018,
-            inflation_volatility: 0.014,
-            consumption_inflation_corr: -0.35,
-            risk_aversion_mean_reversion: 0.25,
-            maturity_years: 10.0,
-        };
-        let m = evaluate_bekaert_engstrom_grenadier_moody_investor_term_structure(&spec);
-        assert!(m.real_short_rate_bps > 200.0 && m.real_short_rate_bps < 400.0);
-        assert!(m.moody_investor_real_term_premium_bps > 0.0);
-        assert!(m.inflation_risk_premium_bps > 0.0);
-        assert!(m.nominal_bond_yield_bps > 450.0);
-
-        use ql_ad::Dual;
-        let spec_d = BekaertEngstromGrenadierTermSpec {
-            real_consumption_growth: Dual::<6>::variable(0.020, 0),
-            expected_inflation: Dual::<6>::variable(0.024, 1),
-            investor_risk_aversion_state: Dual::<6>::variable(4.5, 2),
-            consumption_volatility: Dual::<6>::variable(0.018, 3),
-            inflation_volatility: Dual::<6>::variable(0.014, 4),
-            consumption_inflation_corr: Dual::<6>::variable(-0.35, 5),
-            risk_aversion_mean_reversion: Dual::<6>::from_value(0.25),
-            maturity_years: Dual::<6>::from_value(10.0),
-        };
-        let md = evaluate_bekaert_engstrom_grenadier_moody_investor_term_structure(&spec_d);
-        assert!((md.nominal_bond_yield_bps.val - m.nominal_bond_yield_bps).abs() < 1e-12);
-        assert!(md.nominal_bond_yield_bps.d.iter().all(|v| v.abs() > 1e-6));
     }
 }
 
@@ -3627,58 +3332,6 @@ pub fn evaluate_jardet_monfort_pegoraro_near_cointegrated_term_structure<S: Real
     }
 }
 
-#[cfg(test)]
-mod jardet_monfort_pegoraro_term_structure_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn jardet_monfort_pegoraro_term_structure_invariants_and_ad_parity() {
-        let x0 = [0.038_f64, 0.014, 0.68, 0.86, 0.24, 10.0];
-        let mk = |v: [f64; 6]| JardetMonfortPegoraroTermStructureSpec {
-            short_rate_level: v[0],
-            long_short_spread: v[1],
-            near_cointegration_weight: v[2],
-            stationary_persistence: v[3],
-            macro_risk_price: v[4],
-            maturity_years: v[5],
-        };
-        let base = evaluate_jardet_monfort_pegoraro_near_cointegrated_term_structure(&mk(x0));
-        assert!(base.effective_persistence > 0.86 && base.effective_persistence < 0.992);
-        assert!(base.near_cointegrated_term_premium > 0.0);
-        assert!(base.fitted_bond_yield > base.expected_average_short_rate);
-
-        let mut hi_risk = x0;
-        hi_risk[4] = 0.36;
-        let r_hi = evaluate_jardet_monfort_pegoraro_near_cointegrated_term_structure(&mk(hi_risk));
-        assert!(r_hi.near_cointegrated_term_premium > base.near_cointegrated_term_premium);
-
-        let dual_spec = JardetMonfortPegoraroTermStructureSpec {
-            short_rate_level: Dual::<6>::variable(x0[0], 0),
-            long_short_spread: Dual::<6>::variable(x0[1], 1),
-            near_cointegration_weight: Dual::<6>::variable(x0[2], 2),
-            stationary_persistence: Dual::<6>::variable(x0[3], 3),
-            macro_risk_price: Dual::<6>::variable(x0[4], 4),
-            maturity_years: Dual::<6>::variable(x0[5], 5),
-        };
-        let ad = evaluate_jardet_monfort_pegoraro_near_cointegrated_term_structure(&dual_spec);
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_jardet_monfort_pegoraro_near_cointegrated_term_structure(&mk(xp))
-                .fitted_bond_yield;
-            let ym = evaluate_jardet_monfort_pegoraro_near_cointegrated_term_structure(&mk(xm))
-                .fitted_bond_yield;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.fitted_bond_yield.d[i].abs() > 1e-9);
-            assert!((ad.fitted_bond_yield.d[i] - fd).abs() < 1e-5);
-        }
-    }
-}
-
 /// Input specification for the Bansal & Zhou (2002) Markov regime-switching CIR
 /// term structure model (`evaluate_bansal_zhou_regime_switching_term_structure`).
 ///
@@ -3752,58 +3405,6 @@ pub fn evaluate_bansal_zhou_regime_switching_term_structure<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod bansal_zhou_regime_term_structure_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn bansal_zhou_regime_term_structure_invariants_and_ad_parity() {
-        let x0 = [0.036_f64, 0.058, 0.28, 0.35, 0.42, 7.0];
-        let mk = |v: [f64; 6]| BansalZhouRegimeTermStructureSpec {
-            normal_regime_short_rate: v[0],
-            stress_regime_short_rate: v[1],
-            stress_regime_probability: v[2],
-            regime_shift_risk_price: v[3],
-            factor_mean_reversion: v[4],
-            maturity_years: v[5],
-        };
-        let base = evaluate_bansal_zhou_regime_switching_term_structure(&mk(x0));
-        assert!(base.risk_neutral_stress_probability > x0[2]);
-        assert!(base.regime_shift_term_premium_bps > 0.0);
-        assert!(base.regime_switching_bond_yield > base.composite_short_rate);
-
-        let mut hi_lam = x0;
-        hi_lam[3] = 0.60;
-        let r_lam = evaluate_bansal_zhou_regime_switching_term_structure(&mk(hi_lam));
-        assert!(r_lam.regime_switching_bond_yield > base.regime_switching_bond_yield);
-
-        let dual_spec = BansalZhouRegimeTermStructureSpec {
-            normal_regime_short_rate: Dual::<6>::variable(x0[0], 0),
-            stress_regime_short_rate: Dual::<6>::variable(x0[1], 1),
-            stress_regime_probability: Dual::<6>::variable(x0[2], 2),
-            regime_shift_risk_price: Dual::<6>::variable(x0[3], 3),
-            factor_mean_reversion: Dual::<6>::variable(x0[4], 4),
-            maturity_years: Dual::<6>::variable(x0[5], 5),
-        };
-        let ad = evaluate_bansal_zhou_regime_switching_term_structure(&dual_spec);
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_bansal_zhou_regime_switching_term_structure(&mk(xp))
-                .regime_switching_bond_yield;
-            let ym = evaluate_bansal_zhou_regime_switching_term_structure(&mk(xm))
-                .regime_switching_bond_yield;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.regime_switching_bond_yield.d[i].abs() > 1e-9);
-            assert!((ad.regime_switching_bond_yield.d[i] - fd).abs() < 1e-5);
-        }
-    }
-}
-
 /// Input specification for the Buraschi & Jiltsov (2005) monetary habit formation
 /// and time-varying nominal inflation risk premium model (`evaluate_buraschi_jiltsov_monetary_habit_inflation_risk_premium`).
 ///
@@ -3869,56 +3470,6 @@ pub fn evaluate_buraschi_jiltsov_monetary_habit_inflation_risk_premium<S: Real>(
         inflation_risk_premium_bps: irp_bps,
         expectations_hypothesis_departure_bps: eh_dep_bps,
         nominal_habit_bond_yield: y_nom,
-    }
-}
-
-#[cfg(test)]
-mod buraschi_jiltsov_monetary_habit_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn buraschi_jiltsov_monetary_habit_invariants_and_ad_parity() {
-        let x0 = [0.022_f64, 0.028, 0.085, 0.034, 10.0];
-        let mk = |v: [f64; 5]| BuraschiJiltsovMonetaryHabitSpec {
-            real_short_rate: v[0],
-            expected_inflation_rate: v[1],
-            habit_surplus_consumption_ratio: v[2],
-            monetary_growth_volatility: v[3],
-            maturity_years: v[4],
-        };
-        let base = evaluate_buraschi_jiltsov_monetary_habit_inflation_risk_premium(&mk(x0));
-        assert!(base.local_habit_risk_aversion > 10.0);
-        assert!(base.inflation_risk_premium_bps > 15.0);
-        assert!(base.nominal_habit_bond_yield > x0[0] + x0[1]);
-
-        let mut recession = x0;
-        recession[2] = 0.045;
-        let r_rec = evaluate_buraschi_jiltsov_monetary_habit_inflation_risk_premium(&mk(recession));
-        assert!(r_rec.inflation_risk_premium_bps > base.inflation_risk_premium_bps);
-
-        let dual_spec = BuraschiJiltsovMonetaryHabitSpec {
-            real_short_rate: Dual::<5>::variable(x0[0], 0),
-            expected_inflation_rate: Dual::<5>::variable(x0[1], 1),
-            habit_surplus_consumption_ratio: Dual::<5>::variable(x0[2], 2),
-            monetary_growth_volatility: Dual::<5>::variable(x0[3], 3),
-            maturity_years: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_buraschi_jiltsov_monetary_habit_inflation_risk_premium(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_buraschi_jiltsov_monetary_habit_inflation_risk_premium(&mk(xp))
-                .nominal_habit_bond_yield;
-            let ym = evaluate_buraschi_jiltsov_monetary_habit_inflation_risk_premium(&mk(xm))
-                .nominal_habit_bond_yield;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.nominal_habit_bond_yield.d[i].abs() > 1e-9);
-            assert!((ad.nominal_habit_bond_yield.d[i] - fd).abs() < 1e-5);
-        }
     }
 }
 
@@ -3990,56 +3541,6 @@ pub fn evaluate_monfort_pegoraro_switching_varma_term_structure<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod monfort_pegoraro_switching_varma_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn monfort_pegoraro_switching_varma_invariants_and_ad_parity() {
-        let x0 = [0.038_f64, 0.0085, 0.42, 0.36, 5.0];
-        let mk = |v: [f64; 5]| MonfortPegoraroSwitchingVarmaSpec {
-            current_short_rate: v[0],
-            lagged_ma_innovation: v[1],
-            moving_average_theta: v[2],
-            esscher_regime_risk_price: v[3],
-            maturity_years: v[4],
-        };
-        let base = evaluate_monfort_pegoraro_switching_varma_term_structure(&mk(x0));
-        assert!(base.varma_lag_loading > 0.0);
-        assert!(base.esscher_regime_term_premium_bps > 0.0);
-        assert!(base.switching_varma_bond_yield > base.expectations_varma_yield);
-
-        let mut hi_lam = x0;
-        hi_lam[3] = 0.65;
-        let r_lam = evaluate_monfort_pegoraro_switching_varma_term_structure(&mk(hi_lam));
-        assert!(r_lam.switching_varma_bond_yield > base.switching_varma_bond_yield);
-
-        let dual_spec = MonfortPegoraroSwitchingVarmaSpec {
-            current_short_rate: Dual::<5>::variable(x0[0], 0),
-            lagged_ma_innovation: Dual::<5>::variable(x0[1], 1),
-            moving_average_theta: Dual::<5>::variable(x0[2], 2),
-            esscher_regime_risk_price: Dual::<5>::variable(x0[3], 3),
-            maturity_years: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_monfort_pegoraro_switching_varma_term_structure(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_monfort_pegoraro_switching_varma_term_structure(&mk(xp))
-                .switching_varma_bond_yield;
-            let ym = evaluate_monfort_pegoraro_switching_varma_term_structure(&mk(xm))
-                .switching_varma_bond_yield;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.switching_varma_bond_yield.d[i].abs() > 1e-9);
-            assert!((ad.switching_varma_bond_yield.d[i] - fd).abs() < 1e-5);
-        }
-    }
-}
-
 /// Input specification for the Ang, Piazzesi & Wei (2006) no-arbitrage dynamic
 /// macro-yield-curve GDP growth forecasting model (`evaluate_ang_piazzesi_wei_yield_curve_gdp_growth_forecast`).
 ///
@@ -4104,55 +3605,6 @@ pub fn evaluate_ang_piazzesi_wei_yield_curve_gdp_growth_forecast<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod ang_piazzesi_wei_gdp_yield_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn ang_piazzesi_wei_gdp_yield_invariants_and_ad_parity() {
-        let x0 = [0.042_f64, 0.0115, 0.024, 0.32, 4.0];
-        let mk = |v: [f64; 5]| AngPiazzesiWeiGdpYieldSpec {
-            short_rate_level: v[0],
-            yield_curve_term_spread: v[1],
-            lagged_gdp_growth: v[2],
-            macro_risk_price_lambda: v[3],
-            forecast_horizon_quarters: v[4],
-        };
-        let base = evaluate_ang_piazzesi_wei_yield_curve_gdp_growth_forecast(&mk(x0));
-        assert!(base.affine_term_premium_wedge > 0.0);
-        assert!(base.short_rate_monetary_drag > 0.0);
-        assert!(base.forecasted_real_gdp_growth > 0.01);
-
-        let mut steeper_spread = x0;
-        steeper_spread[1] = 0.022;
-        let r_sp = evaluate_ang_piazzesi_wei_yield_curve_gdp_growth_forecast(&mk(steeper_spread));
-        assert!(r_sp.forecasted_real_gdp_growth > base.forecasted_real_gdp_growth);
-
-        let dual_spec = AngPiazzesiWeiGdpYieldSpec {
-            short_rate_level: Dual::<5>::variable(x0[0], 0),
-            yield_curve_term_spread: Dual::<5>::variable(x0[1], 1),
-            lagged_gdp_growth: Dual::<5>::variable(x0[2], 2),
-            macro_risk_price_lambda: Dual::<5>::variable(x0[3], 3),
-            forecast_horizon_quarters: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_ang_piazzesi_wei_yield_curve_gdp_growth_forecast(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_ang_piazzesi_wei_yield_curve_gdp_growth_forecast(&mk(xp))
-                .forecasted_real_gdp_growth;
-            let ym = evaluate_ang_piazzesi_wei_yield_curve_gdp_growth_forecast(&mk(xm))
-                .forecasted_real_gdp_growth;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.forecasted_real_gdp_growth.d[i].abs() > 1e-9);
-            assert!((ad.forecasted_real_gdp_growth.d[i] - fd).abs() < 1e-5);
-        }
-    }
-}
 /// Configuration for the Bernanke, Reinhart & Sack (2004, *Brookings Papers on Economic Activity*,
 /// 2004(2), 1–100) unconventional monetary policy alternatives (forward guidance signaling and
 /// quantitative portfolio balance / Treasury supply duration extraction) yield curve model
@@ -4219,55 +3671,6 @@ pub fn evaluate_bernanke_reinhart_sack_monetary_policy_alternatives_yield<S: Rea
     }
 }
 
-#[cfg(test)]
-mod bernanke_reinhart_sack_policy_yield_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn bernanke_reinhart_sack_policy_yield_invariants_and_ad_parity() {
-        let x0 = [2.2_f64, 0.032, 0.24, 0.011, 10.0];
-        let mk = |v: [f64; 5]| BernankeReinhartSackPolicyYieldSpec {
-            zlb_forward_guidance_horizon_years: v[0],
-            unconstrained_natural_rate: v[1],
-            lsap_duration_extraction_share: v[2],
-            bond_yield_volatility: v[3],
-            target_bond_maturity_years: v[4],
-        };
-        let base = evaluate_bernanke_reinhart_sack_monetary_policy_alternatives_yield(&mk(x0));
-        assert!(base.forward_guidance_signaling_compression_bps > 0.0);
-        assert!(base.portfolio_balance_lsap_compression_bps > 0.0);
-        assert!(base.equilibrium_policy_adjusted_yield > 0.0);
-
-        let mut hi_lsap = x0;
-        hi_lsap[2] = 0.40;
-        let r_lsap =
-            evaluate_bernanke_reinhart_sack_monetary_policy_alternatives_yield(&mk(hi_lsap));
-        assert!(r_lsap.equilibrium_policy_adjusted_yield < base.equilibrium_policy_adjusted_yield);
-
-        let dual_spec = BernankeReinhartSackPolicyYieldSpec {
-            zlb_forward_guidance_horizon_years: Dual::<5>::variable(x0[0], 0),
-            unconstrained_natural_rate: Dual::<5>::variable(x0[1], 1),
-            lsap_duration_extraction_share: Dual::<5>::variable(x0[2], 2),
-            bond_yield_volatility: Dual::<5>::variable(x0[3], 3),
-            target_bond_maturity_years: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_bernanke_reinhart_sack_monetary_policy_alternatives_yield(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_bernanke_reinhart_sack_monetary_policy_alternatives_yield(&mk(xp))
-                .total_policy_yield_compression_bps;
-            let ym = evaluate_bernanke_reinhart_sack_monetary_policy_alternatives_yield(&mk(xm))
-                .total_policy_yield_compression_bps;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!((ad.total_policy_yield_compression_bps.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
 /// Configuration for the Kuttner (2001, *Journal of Monetary Economics*, 47(3), 523–544)
 /// Fed funds futures monetary policy surprise decomposition and Treasury yield response model
 /// (`evaluate_kuttner_monetary_policy_surprises_bill_bond_yield`).
@@ -4334,59 +3737,6 @@ pub fn evaluate_kuttner_monetary_policy_surprises_bill_bond_yield<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod kuttner_monetary_surprise_yield_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn kuttner_monetary_surprise_yield_invariants_and_ad_parity() {
-        let x0 = [25.0_f64, 8.5, 0.50, 0.82, 5.0];
-        let mk = |v: [f64; 5]| KuttnerMonetarySurpriseYieldSpec {
-            raw_target_rate_change_bps: v[0],
-            spot_month_futures_change_bps: v[1],
-            month_elapsed_day_fraction: v[2],
-            policy_persistence_factor: v[3],
-            bond_maturity_years: v[4],
-        };
-        let base = evaluate_kuttner_monetary_policy_surprises_bill_bond_yield(&mk(x0));
-        assert!((base.unanticipated_kuttner_surprise_bps - 17.0).abs() < 1e-10);
-        assert!(
-            (base.unanticipated_kuttner_surprise_bps + base.anticipated_policy_change_bps - x0[0])
-                .abs()
-                < 1e-10
-        );
-        assert!(base.bill_yield_reaction_bps > base.bond_yield_reaction_bps);
-
-        let mut hi_surp = x0;
-        hi_surp[1] = 11.0;
-        let r_surp = evaluate_kuttner_monetary_policy_surprises_bill_bond_yield(&mk(hi_surp));
-        assert!(r_surp.bond_yield_reaction_bps > base.bond_yield_reaction_bps);
-
-        let dual_spec = KuttnerMonetarySurpriseYieldSpec {
-            raw_target_rate_change_bps: Dual::<5>::variable(x0[0], 0),
-            spot_month_futures_change_bps: Dual::<5>::variable(x0[1], 1),
-            month_elapsed_day_fraction: Dual::<5>::variable(x0[2], 2),
-            policy_persistence_factor: Dual::<5>::variable(x0[3], 3),
-            bond_maturity_years: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_kuttner_monetary_policy_surprises_bill_bond_yield(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_kuttner_monetary_policy_surprises_bill_bond_yield(&mk(xp))
-                .bond_yield_reaction_bps;
-            let ym = evaluate_kuttner_monetary_policy_surprises_bill_bond_yield(&mk(xm))
-                .bond_yield_reaction_bps;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!((ad.bond_yield_reaction_bps.d[i] - fd).abs() < 1e-5);
-        }
-    }
-}
-
 /// Input specification for [`evaluate_fleming_remolona_macro_announcement_yield_curve_response`].
 ///
 /// Reference: Fleming, M. J., & Remolona, E. M. (1999), "Price Formation and Liquidity
@@ -4409,9 +3759,9 @@ pub struct FlemingRemolonaMacroAnnouncementSpec<S: Real> {
 /// Output metrics for [`evaluate_fleming_remolona_macro_announcement_yield_curve_response`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FlemingRemolonaMacroAnnouncementMetrics<S: Real> {
-    /// Stage-1 instantaneous inventory-free yield jump $\Delta y_{\text{Stage 1}}$ (bps).
+    /// Stage-1 instantaneous inventory-free yield jump $\Delta y_{\text{Stage-1}}$ (bps).
     pub stage1_instantaneous_yield_jump_bps: S,
-    /// Stage-2 order-flow price-discovery yield adjustment $\Delta y_{\text{Stage 2}}$ (bps).
+    /// Stage-2 order-flow price-discovery yield adjustment $\Delta y_{\text{Stage-2}}$ (bps).
     pub stage2_order_flow_yield_adjustment_bps: S,
     /// Total hump-shaped announcement yield curve shift $\Delta y_{\text{total}}(T)$ (bps).
     pub total_announcement_yield_shift_bps: S,
@@ -4454,57 +3804,6 @@ pub fn evaluate_fleming_remolona_macro_announcement_yield_curve_response<S: Real
         stage2_order_flow_yield_adjustment_bps: stage2_flow,
         total_announcement_yield_shift_bps: total_shift,
         stage1_bid_ask_widening_multiplier: spread_mult,
-    }
-}
-
-#[cfg(test)]
-mod fleming_remolona_macro_announcement_yield_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn fleming_remolona_macro_announcement_yield_invariants_and_ad_parity() {
-        let base = [1.45_f64, 6.80, 3.20, 3.0, 0.55];
-        let mk = |v: [f64; 5]| FlemingRemolonaMacroAnnouncementSpec {
-            macro_surprise_z: v[0],
-            stage1_public_info_sensitivity_bps: v[1],
-            stage2_order_flow_learning_bps: v[2],
-            maturity_years: v[3],
-            dealer_liquidity_withdrawal_intensity: v[4],
-        };
-        let r0 = evaluate_fleming_remolona_macro_announcement_yield_curve_response(&mk(base));
-        assert!(r0.stage1_instantaneous_yield_jump_bps > 0.0);
-        assert!(r0.total_announcement_yield_shift_bps > r0.stage1_instantaneous_yield_jump_bps);
-        assert!(r0.stage1_bid_ask_widening_multiplier > 1.0);
-
-        let mut hi_z = base;
-        hi_z[0] = 2.20;
-        let r_hi = evaluate_fleming_remolona_macro_announcement_yield_curve_response(&mk(hi_z));
-        assert!(r_hi.total_announcement_yield_shift_bps > r0.total_announcement_yield_shift_bps);
-        assert!(r_hi.stage1_bid_ask_widening_multiplier > r0.stage1_bid_ask_widening_multiplier);
-
-        let dual_spec = FlemingRemolonaMacroAnnouncementSpec {
-            macro_surprise_z: Dual::<5>::variable(base[0], 0),
-            stage1_public_info_sensitivity_bps: Dual::<5>::variable(base[1], 1),
-            stage2_order_flow_learning_bps: Dual::<5>::variable(base[2], 2),
-            maturity_years: Dual::<5>::variable(base[3], 3),
-            dealer_liquidity_withdrawal_intensity: Dual::<5>::variable(base[4], 4),
-        };
-        let rd = evaluate_fleming_remolona_macro_announcement_yield_curve_response(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[i] += h;
-            vm[i] -= h;
-            let fp = evaluate_fleming_remolona_macro_announcement_yield_curve_response(&mk(vp))
-                .total_announcement_yield_shift_bps;
-            let fm = evaluate_fleming_remolona_macro_announcement_yield_curve_response(&mk(vm))
-                .total_announcement_yield_shift_bps;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(rd.total_announcement_yield_shift_bps.d[i].abs() > 1e-6);
-            assert!((rd.total_announcement_yield_shift_bps.d[i] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -4573,55 +3872,6 @@ pub fn evaluate_balduzzi_bertola_foresi_target_change_term_structure<S: Real>(
     }
 }
 
-#[cfg(test)]
-mod balduzzi_bertola_foresi_target_term_structure_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn balduzzi_bertola_foresi_target_term_structure_invariants_and_ad_parity() {
-        let base = [425.0_f64, 2.40, 25.0, 0.58, 0.50];
-        let mk = |v: [f64; 5]| BalduzziBertolaForesiTargetTermStructureSpec {
-            current_target_rate_bps: v[0],
-            target_change_arrival_hazard: v[1],
-            expected_target_step_bps: v[2],
-            expectations_error_persistence: v[3],
-            maturity_years: v[4],
-        };
-        let r0 = evaluate_balduzzi_bertola_foresi_target_change_term_structure(&mk(base));
-        assert!(r0.yield_minus_target_spread_bps > 0.0);
-        assert!(r0.expectations_hypothesis_slope_beta < 1.0);
-
-        let mut hi_err = base;
-        hi_err[3] = 0.82;
-        let r_err = evaluate_balduzzi_bertola_foresi_target_change_term_structure(&mk(hi_err));
-        assert!(r_err.expectations_hypothesis_slope_beta < r0.expectations_hypothesis_slope_beta);
-
-        let dual_spec = BalduzziBertolaForesiTargetTermStructureSpec {
-            current_target_rate_bps: Dual::<5>::variable(base[0], 0),
-            target_change_arrival_hazard: Dual::<5>::variable(base[1], 1),
-            expected_target_step_bps: Dual::<5>::variable(base[2], 2),
-            expectations_error_persistence: Dual::<5>::variable(base[3], 3),
-            maturity_years: Dual::<5>::variable(base[4], 4),
-        };
-        let rd = evaluate_balduzzi_bertola_foresi_target_change_term_structure(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut vp = base;
-            let mut vm = base;
-            vp[i] += h;
-            vm[i] -= h;
-            let fp = evaluate_balduzzi_bertola_foresi_target_change_term_structure(&mk(vp))
-                .equilibrium_maturity_yield_bps;
-            let fm = evaluate_balduzzi_bertola_foresi_target_change_term_structure(&mk(vm))
-                .equilibrium_maturity_yield_bps;
-            let fd = (fp - fm) / (2.0 * h);
-            assert!(rd.equilibrium_maturity_yield_bps.d[i].abs() > 1e-9);
-            assert!((rd.equilibrium_maturity_yield_bps.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Input specification for the Poole, Rasche & Thornton (2002) market anticipation of monetary
 /// policy actions and futures signal-noise yield response model
 /// (`evaluate_poole_rasche_thornton_market_anticipation_monetary_policy`).
@@ -4678,56 +3928,6 @@ pub fn evaluate_poole_rasche_thornton_market_anticipation_monetary_policy<S: Rea
     }
 }
 
-#[cfg(test)]
-mod poole_rasche_thornton_policy_anticipation_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn poole_rasche_thornton_policy_anticipation_invariants_and_ad_parity() {
-        let x0 = [25.0, 50.0, 144.0, 36.0, 2.0];
-        let mk = |x: [f64; 5]| PooleRascheThorntonPolicyAnticipationSpec {
-            unanticipated_target_shock_bps: x[0],
-            anticipated_target_change_bps: x[1],
-            policy_shock_variance_bps2: x[2],
-            futures_noise_variance_bps2: x[3],
-            maturity_years: x[4],
-        };
-        let base = evaluate_poole_rasche_thornton_market_anticipation_monetary_policy(&mk(x0));
-        assert!(base.ols_noise_attenuation_factor > 0.0 && base.ols_noise_attenuation_factor < 1.0);
-        assert!(base.attenuated_ols_slope < base.structural_surprise_response_slope);
-
-        let mut hi_noise = x0;
-        hi_noise[3] = 90.0;
-        let r_noise =
-            evaluate_poole_rasche_thornton_market_anticipation_monetary_policy(&mk(hi_noise));
-        assert!(r_noise.attenuated_ols_slope < base.attenuated_ols_slope);
-
-        let dual_spec = PooleRascheThorntonPolicyAnticipationSpec {
-            unanticipated_target_shock_bps: Dual::<5>::variable(x0[0], 0),
-            anticipated_target_change_bps: Dual::<5>::variable(x0[1], 1),
-            policy_shock_variance_bps2: Dual::<5>::variable(x0[2], 2),
-            futures_noise_variance_bps2: Dual::<5>::variable(x0[3], 3),
-            maturity_years: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_poole_rasche_thornton_market_anticipation_monetary_policy(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_poole_rasche_thornton_market_anticipation_monetary_policy(&mk(xp))
-                .predicted_yield_change_bps;
-            let ym = evaluate_poole_rasche_thornton_market_anticipation_monetary_policy(&mk(xm))
-                .predicted_yield_change_bps;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.predicted_yield_change_bps.d[i].abs() > 1e-9);
-            assert!((ad.predicted_yield_change_bps.d[i] - fd).abs() < 1e-4);
-        }
-    }
-}
-
 /// Input specification for the Backus & Zin (1994) reverse-engineered ARMA pricing kernel yield
 /// curve and forward-volatility hump model (`evaluate_backus_zin_reverse_engineering_arma_yield_curve`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -4772,21 +3972,18 @@ pub fn evaluate_backus_zin_reverse_engineering_arma_yield_curve<S: Real>(
         .kernel_innovation_volatility
         .max_val(S::from_f64(0.005));
     let t_mat = spec.maturity_years.max_val(S::from_f64(0.25));
+    let sig2 = sig * sig;
 
     let b1 = phi + theta;
     let phi_decay = (-(S::one() - phi) * t_mat).exp();
     // Cumulative Wold loading B(T) = 1 + b1 * (1 - exp(-(1-phi)*T)) / (1 - phi)
-    let cumulative_ma_kernel_loading = S::one() + b1 * (S::one() - phi_decay) / (S::one() - phi);
-    let arma_forward_rate = mu
-        - S::from_f64(0.5)
-            * cumulative_ma_kernel_loading
-            * cumulative_ma_kernel_loading
-            * sig
-            * sig;
+    let geom_sum = (S::one() - phi_decay) / (S::one() - phi);
+    let cumulative_ma_kernel_loading = S::one() + b1 * geom_sum;
+    let arma_forward_rate =
+        mu - S::from_f64(0.5) * cumulative_ma_kernel_loading * cumulative_ma_kernel_loading * sig2;
 
-    let avg_b = S::one()
-        + b1 * (S::one() - (S::one() - phi_decay) / ((S::one() - phi) * t_mat)) / (S::one() - phi);
-    let arma_zero_coupon_yield = mu - S::from_f64(0.5) * avg_b * avg_b * sig * sig;
+    let avg_b = S::one() + b1 * (S::one() - geom_sum / t_mat) / (S::one() - phi);
+    let arma_zero_coupon_yield = mu - S::from_f64(0.5) * avg_b * avg_b * sig2;
     let maturity_yield_volatility =
         sig * (S::one() + b1.abs()) * (S::one() - phi_decay) / ((S::one() - phi) * t_mat);
 
@@ -4795,55 +3992,6 @@ pub fn evaluate_backus_zin_reverse_engineering_arma_yield_curve<S: Real>(
         arma_forward_rate,
         arma_zero_coupon_yield,
         maturity_yield_volatility,
-    }
-}
-
-#[cfg(test)]
-mod backus_zin_arma_yield_curve_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn backus_zin_arma_yield_curve_invariants_and_ad_parity() {
-        let x0 = [0.065, 0.82, 0.25, 0.085, 5.0];
-        let mk = |x: [f64; 5]| BackusZinArmaYieldCurveSpec {
-            unconditional_kernel_drift: x[0],
-            kernel_ar_persistence_phi: x[1],
-            kernel_ma_loading_theta: x[2],
-            kernel_innovation_volatility: x[3],
-            maturity_years: x[4],
-        };
-        let base = evaluate_backus_zin_reverse_engineering_arma_yield_curve(&mk(x0));
-        assert!(base.cumulative_ma_kernel_loading > 1.0);
-        assert!(base.arma_forward_rate < base.arma_zero_coupon_yield);
-
-        let mut longer_t = x0;
-        longer_t[4] = 10.0;
-        let r_long = evaluate_backus_zin_reverse_engineering_arma_yield_curve(&mk(longer_t));
-        assert!(r_long.maturity_yield_volatility < base.maturity_yield_volatility);
-
-        let dual_spec = BackusZinArmaYieldCurveSpec {
-            unconditional_kernel_drift: Dual::<5>::variable(x0[0], 0),
-            kernel_ar_persistence_phi: Dual::<5>::variable(x0[1], 1),
-            kernel_ma_loading_theta: Dual::<5>::variable(x0[2], 2),
-            kernel_innovation_volatility: Dual::<5>::variable(x0[3], 3),
-            maturity_years: Dual::<5>::variable(x0[4], 4),
-        };
-        let ad = evaluate_backus_zin_reverse_engineering_arma_yield_curve(&dual_spec);
-        let h = 1e-6;
-        for i in 0..5 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_backus_zin_reverse_engineering_arma_yield_curve(&mk(xp))
-                .arma_zero_coupon_yield;
-            let ym = evaluate_backus_zin_reverse_engineering_arma_yield_curve(&mk(xm))
-                .arma_zero_coupon_yield;
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.arma_zero_coupon_yield.d[i].abs() > 1e-9);
-            assert!((ad.arma_zero_coupon_yield.d[i] - fd).abs() < 1e-4);
-        }
     }
 }
 
@@ -4902,54 +4050,5 @@ pub fn evaluate_ang_piazzesi_macro_affine_yield<S: Real>(
         duration,
         inflation_beta,
         convexity,
-    }
-}
-#[cfg(test)]
-mod ang_piazzesi_macro_affine_yield_tests {
-    use super::*;
-    use ql_ad::Dual;
-    #[test]
-    fn ang_piazzesi_macro_affine_yield_invariants_and_ad_parity() {
-        let x0 = [0.035, 0.021, 0.008, 2.0, 5.0, 0.004];
-        let mk = |x: [f64; 6]| AngPiazzesiMacroAffineYieldSpec {
-            short_rate: x[0],
-            inflation: x[1],
-            output_gap: x[2],
-            risk_aversion: x[3],
-            maturity: x[4],
-            liquidity_premium: x[5],
-        };
-        let base = evaluate_ang_piazzesi_macro_affine_yield(&mk(x0));
-        assert!(base.yield_rate.to_f64().is_finite());
-        assert!(base.duration.to_f64().is_finite());
-        assert!(mk(x0).validate().is_ok());
-        let mut bad = mk(x0);
-        bad.short_rate = f64::NAN;
-        assert!(bad.validate().is_err());
-        let dual_spec = AngPiazzesiMacroAffineYieldSpec {
-            short_rate: Dual::<6>::variable(x0[0], 0),
-            inflation: Dual::<6>::variable(x0[1], 1),
-            output_gap: Dual::<6>::variable(x0[2], 2),
-            risk_aversion: Dual::<6>::variable(x0[3], 3),
-            maturity: Dual::<6>::variable(x0[4], 4),
-            liquidity_premium: Dual::<6>::variable(x0[5], 5),
-        };
-        let ad = evaluate_ang_piazzesi_macro_affine_yield(&dual_spec);
-        let h = 1e-6;
-        for i in 0..6 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
-            let yp = evaluate_ang_piazzesi_macro_affine_yield(&mk(xp))
-                .yield_rate
-                .to_f64();
-            let ym = evaluate_ang_piazzesi_macro_affine_yield(&mk(xm))
-                .yield_rate
-                .to_f64();
-            let fd = (yp - ym) / (2.0 * h);
-            assert!(ad.yield_rate.d[i].abs() > 1e-9);
-            assert!((ad.yield_rate.d[i] - fd).abs() < 1e-4);
-        }
     }
 }

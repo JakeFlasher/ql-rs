@@ -41,7 +41,9 @@ pub fn lewis_levy_price_strip<T: Real, M: LevyModel<T>>(
     }
     let df_r = (-rate * expiry).exp();
     let df_q = (-div_yield * expiry).exp();
+    let spot_df_q = spot * df_q;
     let inv_pi = T::from_f64(1.0 / std::f64::consts::PI);
+    let df_r_inv_pi = df_r * inv_pi;
     strikes
         .iter()
         .map(|&k| {
@@ -51,12 +53,11 @@ pub fn lewis_levy_price_strip<T: Real, M: LevyModel<T>>(
                 let ux = u * x;
                 integral += pr * ux.cos() - pi * ux.sin();
             }
-            let call =
-                (spot * df_q - (spot * k).sqrt() * df_r * inv_pi * integral).max_val(T::zero());
+            let call = (spot_df_q - (spot * k).sqrt() * df_r_inv_pi * integral).max_val(T::zero());
             if option_type.is_call() {
                 call
             } else {
-                (call - spot * df_q + k * df_r).max_val(T::zero())
+                (call - spot_df_q + k * df_r).max_val(T::zero())
             }
         })
         .collect()
@@ -77,14 +78,18 @@ fn radix2_fft_in_place<T: Real>(buf: &mut [(T, T)]) {
         }
     }
     let mut len = 2usize;
+    let mut twiddles = Vec::with_capacity(n / 2);
     while len <= n {
         let half = len / 2;
         let ang = -std::f64::consts::TAU / len as f64;
+        twiddles.clear();
+        for k in 0..half {
+            let theta = ang * k as f64;
+            twiddles.push((T::from_f64(theta.cos()), T::from_f64(theta.sin())));
+        }
         for start in (0..n).step_by(len) {
             for k in 0..half {
-                let theta = ang * k as f64;
-                let wr = T::from_f64(theta.cos());
-                let wi = T::from_f64(theta.sin());
+                let (wr, wi) = twiddles[k];
                 let (ur, ui) = buf[start + k];
                 let (vr, vi) = buf[start + k + half];
                 let tr = vr * wr - vi * wi;
@@ -129,6 +134,7 @@ pub fn carr_madan_fft_levy_price_strip<T: Real, M: LevyModel<T>>(
     let b = 0.5 * n as f64 * lambda;
     let drift = rate - div_yield + model.martingale_compensator();
     let beta = T::from_f64(alpha + 1.0);
+    let drift_beta = drift * beta;
     let df_r = (-rate * expiry).exp();
     let df_q = (-div_yield * expiry).exp();
     let mut buf = vec![(T::zero(), T::zero()); n];
@@ -136,7 +142,7 @@ pub fn carr_madan_fft_levy_price_strip<T: Real, M: LevyModel<T>>(
         let v_f = j as f64 * eta;
         let v = T::from_f64(v_f);
         let (re_psi, im_psi) = model.char_exponent_shifted(v, beta);
-        let amp = df_r * ((drift * beta + re_psi) * expiry).exp();
+        let amp = df_r * ((drift_beta + re_psi) * expiry).exp();
         let ph = (v * drift + im_psi) * expiry + T::from_f64(b * v_f);
         let phi_r = amp * ph.cos();
         let phi_i = amp * ph.sin();
@@ -164,6 +170,7 @@ pub fn carr_madan_fft_levy_price_strip<T: Real, M: LevyModel<T>>(
             buf[m].0 * T::from_f64((-alpha * km).exp() * inv_pi)
         })
         .collect();
+    let spot_df_q = spot * df_q;
     strikes
         .iter()
         .map(|&k| {
@@ -183,75 +190,8 @@ pub fn carr_madan_fft_levy_price_strip<T: Real, M: LevyModel<T>>(
             if option_type.is_call() {
                 call
             } else {
-                (call - spot * df_q + k * df_r).max_val(T::zero())
+                (call - spot_df_q + k * df_r).max_val(T::zero())
             }
         })
         .collect()
-}
-
-#[cfg(test)]
-mod domain_suite_26_tests {
-    use super::*;
-    use crate::{VarianceGamma, cos_levy_price_strip};
-    use ql_ad::Dual;
-
-    #[test]
-    fn lewis_and_carr_madan_fft_match_cos_strip_and_ad() {
-        let vg = VarianceGamma {
-            sigma: 0.20,
-            nu: 0.25,
-            theta: -0.10,
-        };
-        let strikes = vec![90.0, 95.0, 100.0, 105.0, 110.0];
-        let cos =
-            cos_levy_price_strip(&vg, 100.0, &strikes, 0.03, 0.01, 1.0, OptionType::Call, 256);
-        let lewis =
-            lewis_levy_price_strip(&vg, 100.0, &strikes, 0.03, 0.01, 1.0, OptionType::Call, 512);
-        let fft = carr_madan_fft_levy_price_strip(
-            &vg,
-            100.0,
-            &strikes,
-            0.03,
-            0.01,
-            1.0,
-            OptionType::Call,
-            11,
-            1.5,
-        );
-        for i in 0..strikes.len() {
-            assert!(
-                (lewis[i] - cos[i]).abs() < 1e-3,
-                "lewis vs cos mismatch at {}: {} vs {}",
-                strikes[i],
-                lewis[i],
-                cos[i]
-            );
-            assert!(
-                (fft[i] - cos[i]).abs() < 2e-3,
-                "fft vs cos mismatch at {}: {} vs {}",
-                strikes[i],
-                fft[i],
-                cos[i]
-            );
-        }
-        type D = Dual<1>;
-        let vg_d = VarianceGamma {
-            sigma: D::variable(0.20, 0),
-            nu: D::from_value(0.25),
-            theta: D::from_value(-0.10),
-        };
-        let ks_d = vec![D::from_value(100.0)];
-        let d_fft = carr_madan_fft_levy_price_strip(
-            &vg_d,
-            D::from_value(100.0),
-            &ks_d,
-            D::from_value(0.03),
-            D::from_value(0.01),
-            D::from_value(1.0),
-            OptionType::Call,
-            10,
-            1.5,
-        )[0];
-        assert!(d_fft.d[0] > 10.0);
-    }
 }

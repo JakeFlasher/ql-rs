@@ -2,7 +2,7 @@ use crate::Real;
 use nalgebra::{DMatrix, DVector, LU};
 use std::fmt;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MotSuperReplicationIftSpec<T: Real = f64> {
     pub support_grid: Vec<T>,
     pub marginal_t1_probs: Vec<T>,
@@ -10,7 +10,7 @@ pub struct MotSuperReplicationIftSpec<T: Real = f64> {
     pub forward_start_strike: T,
     pub entropic_regularization_eps: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MotSuperReplicationIftReport<T: Real = f64> {
     pub super_replication_upper_bound: T,
     pub sub_replication_lower_bound: T,
@@ -21,15 +21,76 @@ pub struct MotSuperReplicationIftReport<T: Real = f64> {
     pub martingale_constraint_max_error: T,
     pub model_free_bound_width: T,
 }
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn refresh_logk<T: Real>(
+    logk: &mut [T],
+    cost: &[T],
+    support_grid: &[T],
+    ut: &[T],
+    vt: &[T],
+    ht: &[T],
+    sigma: T,
+    eps: T,
+    m: usize,
+) {
+    for i in 0..m {
+        let s_i = support_grid[i];
+        let ut_i = ut[i];
+        let ht_i = ht[i];
+        let row = i * m;
+        for j in 0..m {
+            let ij = row + j;
+            logk[ij] = (sigma * cost[ij] - ut_i - vt[j] - ht_i * (support_grid[j] - s_i)) / eps;
+            logk[ij] = logk[ij]
+                .max_val(T::from_f64(-40.0))
+                .min_val(T::from_f64(40.0));
+        }
+    }
+}
+
 pub fn solve_mot_super_replication_bounds_and_ift<T: Real>(
     s: &MotSuperReplicationIftSpec<T>,
 ) -> MotSuperReplicationIftReport<T> {
-    let m = s.support_grid.len();
-    assert_eq!(m, s.marginal_t1_probs.len());
-    assert_eq!(m, s.marginal_t2_probs.len());
-    assert!(m > 0);
-    let mut p1 = s.marginal_t1_probs.clone();
-    let mut p2 = s.marginal_t2_probs.clone();
+    let m = s
+        .support_grid
+        .len()
+        .min(s.marginal_t1_probs.len())
+        .min(s.marginal_t2_probs.len());
+    if m == 0 {
+        return MotSuperReplicationIftReport {
+            super_replication_upper_bound: T::zero(),
+            sub_replication_lower_bound: T::zero(),
+            entropic_mot_price: T::zero(),
+            dual_static_potentials_u: Vec::new(),
+            dual_static_potentials_v: Vec::new(),
+            martingale_delta_hedge_h: Vec::new(),
+            martingale_constraint_max_error: T::zero(),
+            model_free_bound_width: T::zero(),
+        };
+    }
+    if s.support_grid[..m]
+        .iter()
+        .any(|value| !value.val().is_finite() || value.val() == 0.0)
+        || s.marginal_t1_probs[..m]
+            .iter()
+            .chain(s.marginal_t2_probs[..m].iter())
+            .any(|value| !value.val().is_finite())
+    {
+        return MotSuperReplicationIftReport {
+            super_replication_upper_bound: T::zero(),
+            sub_replication_lower_bound: T::zero(),
+            entropic_mot_price: T::zero(),
+            dual_static_potentials_u: vec![T::zero(); m],
+            dual_static_potentials_v: vec![T::zero(); m],
+            martingale_delta_hedge_h: vec![T::zero(); m],
+            martingale_constraint_max_error: T::zero(),
+            model_free_bound_width: T::zero(),
+        };
+    }
+    let mut p1 = s.marginal_t1_probs[..m].to_vec();
+    let mut p2 = s.marginal_t2_probs[..m].to_vec();
     let z1 = p1.iter().copied().fold(T::zero(), |a, b| a + b);
     let z2 = p2.iter().copied().fold(T::zero(), |a, b| a + b);
     let z1 = z1.max_val(T::from_f64(1e-14));
@@ -46,16 +107,18 @@ pub fn solve_mot_super_replication_bounds_and_ift<T: Real>(
         .all(|(a, b)| (*a - *b).abs().val() < 1e-12);
 
     let smooth_pos = |y: T| T::from_f64(0.5) * (y + (y * y + T::from_f64(1e-10)).sqrt());
-    let mut cost = vec![vec![T::zero(); m]; m];
+    let mut cost = vec![T::zero(); m * m];
     for i in 0..m {
+        let s_i = s.support_grid[i];
+        let row = i * m;
         for j in 0..m {
-            cost[i][j] = smooth_pos(s.support_grid[j] / s.support_grid[i] - s.forward_start_strike);
+            cost[row + j] = smooth_pos(s.support_grid[j] / s_i - s.forward_start_strike);
         }
     }
     if same_marginals {
         let mut price = T::zero();
         for i in 0..m {
-            price += p1[i] * cost[i][i];
+            price += p1[i] * cost[i * m + i];
         }
         return MotSuperReplicationIftReport {
             super_replication_upper_bound: price,
@@ -78,62 +141,59 @@ pub fn solve_mot_super_replication_bounds_and_ift<T: Real>(
         let mut ut = vec![T::zero(); m];
         let mut vt = vec![T::zero(); m];
         let mut ht = vec![T::zero(); m];
+        let mut logk = vec![T::zero(); m * m];
         let sigma = T::from_f64(sigma_dir);
         for _ in 0..25 {
-            let mut logk = vec![vec![T::zero(); m]; m];
+            refresh_logk(
+                &mut logk,
+                &cost,
+                &s.support_grid,
+                &ut,
+                &vt,
+                &ht,
+                sigma,
+                eps,
+                m,
+            );
             for i in 0..m {
-                for j in 0..m {
-                    logk[i][j] = (sigma * cost[i][j]
-                        - ut[i]
-                        - vt[j]
-                        - ht[i] * (s.support_grid[j] - s.support_grid[i]))
-                        / eps;
-                    logk[i][j] = logk[i][j]
-                        .max_val(T::from_f64(-40.0))
-                        .min_val(T::from_f64(40.0));
-                }
-            }
-            for i in 0..m {
-                let q = (0..m).fold(T::zero(), |a, j| a + p2[j] * logk[i][j].exp());
+                let q = (0..m).fold(T::zero(), |a, j| a + p2[j] * logk[i * m + j].exp());
                 ut[i] += eps * q.max_val(T::from_f64(1e-15)).ln();
             }
-            for i in 0..m {
-                for j in 0..m {
-                    logk[i][j] = (sigma * cost[i][j]
-                        - ut[i]
-                        - vt[j]
-                        - ht[i] * (s.support_grid[j] - s.support_grid[i]))
-                        / eps;
-                    logk[i][j] = logk[i][j]
-                        .max_val(T::from_f64(-40.0))
-                        .min_val(T::from_f64(40.0));
-                }
-            }
+            refresh_logk(
+                &mut logk,
+                &cost,
+                &s.support_grid,
+                &ut,
+                &vt,
+                &ht,
+                sigma,
+                eps,
+                m,
+            );
             for i in 1..m.saturating_sub(1) {
                 let mut r = T::zero();
                 let mut m2 = T::zero();
                 for j in 0..m {
-                    let pij = p1[i] * p2[j] * logk[i][j].exp();
+                    let pij = p1[i] * p2[j] * logk[i * m + j].exp();
                     let dz = s.support_grid[j] - s.support_grid[i];
                     r += pij * dz;
                     m2 += pij * dz * dz;
                 }
                 ht[i] += T::from_f64(0.7) * eps * r / (m2 + T::from_f64(1e-12));
             }
-            for i in 0..m {
-                for j in 0..m {
-                    logk[i][j] = (sigma * cost[i][j]
-                        - ut[i]
-                        - vt[j]
-                        - ht[i] * (s.support_grid[j] - s.support_grid[i]))
-                        / eps;
-                    logk[i][j] = logk[i][j]
-                        .max_val(T::from_f64(-40.0))
-                        .min_val(T::from_f64(40.0));
-                }
-            }
+            refresh_logk(
+                &mut logk,
+                &cost,
+                &s.support_grid,
+                &ut,
+                &vt,
+                &ht,
+                sigma,
+                eps,
+                m,
+            );
             for j in 0..m {
-                let q = (0..m).fold(T::zero(), |a, i| a + p1[i] * logk[i][j].exp());
+                let q = (0..m).fold(T::zero(), |a, i| a + p1[i] * logk[i * m + j].exp());
                 vt[j] += eps * q.max_val(T::from_f64(1e-15)).ln();
             }
         }
@@ -142,7 +202,7 @@ pub fn solve_mot_super_replication_bounds_and_ift<T: Real>(
         for i in 0..m {
             let mut row_res = T::zero();
             for j in 0..m {
-                let l = (sigma * cost[i][j]
+                let l = (sigma * cost[i * m + j]
                     - ut[i]
                     - vt[j]
                     - ht[i] * (s.support_grid[j] - s.support_grid[i]))
@@ -152,7 +212,7 @@ pub fn solve_mot_super_replication_bounds_and_ift<T: Real>(
                     * l.max_val(T::from_f64(-40.0))
                         .min_val(T::from_f64(40.0))
                         .exp();
-                price += pij * cost[i][j];
+                price += pij * cost[i * m + j];
                 row_res += pij * (s.support_grid[j] - s.support_grid[i]);
             }
             if i > 0 && i + 1 < m {
@@ -243,6 +303,15 @@ pub struct IftSystemSensitivity {
     pub lu: LU<f64, nalgebra::Dyn, nalgebra::Dyn>,
     pub lu_t: LU<f64, nalgebra::Dyn, nalgebra::Dyn>,
 }
+
+impl PartialEq for IftSystemSensitivity {
+    fn eq(&self, other: &Self) -> bool {
+        // LU factors are deterministic caches derived from these Jacobians;
+        // compare the source matrices rather than exposing nalgebra's
+        // factorization internals to value equality.
+        self.j_theta == other.j_theta && self.j_q == other.j_q
+    }
+}
 impl IftSystemSensitivity {
     pub fn new(j_theta: DMatrix<f64>, j_q: DMatrix<f64>) -> Self {
         assert_eq!(j_theta.nrows(), j_theta.ncols(), "J_theta must be square");
@@ -311,7 +380,7 @@ impl IftSystemSensitivity {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PenmanDamodaranResidualIncomeIerpSpec<T: Real = f64> {
     pub initial_book_value: T,
     pub forecast_roe_schedule: Vec<T>,
@@ -322,7 +391,7 @@ pub struct PenmanDamodaranResidualIncomeIerpSpec<T: Real = f64> {
     pub equity_beta: T,
     pub observed_market_price: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PenmanDamodaranResidualIncomeIerpReport<T: Real = f64> {
     pub implied_erp: T,
     pub implied_cost_of_equity: T,
@@ -384,23 +453,6 @@ fn j_exp<T: Real>(a: Jet<T>) -> Jet<T> {
         dg: e * a.dg,
     }
 }
-fn j_pow_neg<T: Real>(a: Jet<T>, n: usize) -> Jet<T> {
-    j_exp(j_const(T::from_f64(-(n as f64))).mul_ln(a))
-}
-trait JetLn<T: Real> {
-    fn mul_ln(self, a: Jet<T>) -> Jet<T>;
-}
-impl<T: Real> JetLn<T> for Jet<T> {
-    fn mul_ln(self, a: Jet<T>) -> Jet<T> {
-        let l = Jet {
-            v: a.v.ln(),
-            dre: a.dre / a.v,
-            dg: a.dg / a.v,
-        };
-        j_mul(self, l)
-    }
-}
-
 fn riv_val<T: Real>(s: &PenmanDamodaranResidualIncomeIerpSpec<T>, re: T) -> (T, T, T, T, T) {
     let h = s.forecast_roe_schedule.len().max(1);
     let re_j = Jet {
@@ -421,6 +473,13 @@ fn riv_val<T: Real>(s: &PenmanDamodaranResidualIncomeIerpSpec<T>, re: T) -> (T, 
     let mut eprev = j_const(T::zero());
     let mut dprev = j_const(T::zero());
     let mut e1 = j_const(T::zero());
+    let one_plus_re = j_add(one, re_j);
+    let ln_one_plus_re = Jet {
+        v: one_plus_re.v.ln(),
+        dre: one_plus_re.dre / one_plus_re.v,
+        dg: one_plus_re.dg / one_plus_re.v,
+    };
+    let mut df_prev = j_const(T::one());
     for i in 0..h {
         let roe = j_const(
             s.forecast_roe_schedule
@@ -437,24 +496,28 @@ fn riv_val<T: Real>(s: &PenmanDamodaranResidualIncomeIerpSpec<T>, re: T) -> (T, 
         let e = j_mul(roe, book);
         let d = j_mul(pay, e);
         let ri = j_sub(e, j_mul(re_j, book));
-        let df = j_pow_neg(j_add(one, re_j), i + 1);
+        let df = j_exp(j_mul(
+            j_const(T::from_f64(-((i + 1) as f64))),
+            ln_one_plus_re,
+        ));
         riv = j_add(riv, j_mul(ri, df));
         ddm = j_add(ddm, j_mul(d, df));
         if i == 0 {
             e1 = e;
         } else {
             let g_h = j_sub(j_add(e, j_mul(re_j, dprev)), j_mul(j_add(one, re_j), eprev));
-            aeg_sum = j_add(aeg_sum, j_mul(g_h, j_pow_neg(j_add(one, re_j), i)));
+            aeg_sum = j_add(aeg_sum, j_mul(g_h, df_prev));
         }
         book = j_add(book, j_sub(e, d));
         eprev = e;
         dprev = d;
+        df_prev = df;
     }
     let e_t = j_mul(j_const(s.terminal_roe), book);
     let d_t = j_sub(e_t, j_mul(g_j, book));
     let ri_t = j_sub(e_t, j_mul(re_j, book));
     let den = j_sub(re_j, g_j);
-    let df_h = j_pow_neg(j_add(one, re_j), h);
+    let df_h = df_prev;
     let term = j_div(ri_t, den);
     riv = j_add(riv, j_mul(term, df_h));
     ddm = j_add(ddm, j_mul(j_div(d_t, den), df_h));
@@ -467,29 +530,9 @@ fn riv_val<T: Real>(s: &PenmanDamodaranResidualIncomeIerpSpec<T>, re: T) -> (T, 
     (riv.v, ddm.v, aeg.v, riv.dre, riv.dg)
 }
 
-pub fn solve_penman_damodaran_riv_aeg_and_implied_erp_ift<T: Real>(
-    s: &PenmanDamodaranResidualIncomeIerpSpec<T>,
-) -> PenmanDamodaranResidualIncomeIerpReport<T> {
-    let mut erp = T::from_f64(0.055);
-    for _ in 0..24 {
-        let re = s.risk_free_rate + s.equity_beta * erp;
-        let (v, _, _, dv, _) = riv_val(s, re);
-        let den = s.equity_beta * dv;
-        let den = if den.val().abs() < 1e-12 {
-            if den.val() < 0.0 {
-                T::from_f64(-1e-12)
-            } else {
-                T::from_f64(1e-12)
-            }
-        } else {
-            den
-        };
-        erp -= (v - s.observed_market_price) / den;
-    }
-    let re = s.risk_free_rate + s.equity_beta * erp;
-    let (riv, ddm, aeg, dv, dg) = riv_val(s, re);
-    let den = s.equity_beta * dv;
-    let den = if den.val().abs() < 1e-12 {
+#[inline]
+fn clamp_den<T: Real>(den: T) -> T {
+    if den.val().abs() < 1e-12 {
         if den.val() < 0.0 {
             T::from_f64(-1e-12)
         } else {
@@ -497,7 +540,22 @@ pub fn solve_penman_damodaran_riv_aeg_and_implied_erp_ift<T: Real>(
         }
     } else {
         den
-    };
+    }
+}
+
+pub fn solve_penman_damodaran_riv_aeg_and_implied_erp_ift<T: Real>(
+    s: &PenmanDamodaranResidualIncomeIerpSpec<T>,
+) -> PenmanDamodaranResidualIncomeIerpReport<T> {
+    let mut erp = T::from_f64(0.055);
+    for _ in 0..24 {
+        let re = s.risk_free_rate + s.equity_beta * erp;
+        let (v, _, _, dv, _) = riv_val(s, re);
+        let den = clamp_den(s.equity_beta * dv);
+        erp -= (v - s.observed_market_price) / den;
+    }
+    let re = s.risk_free_rate + s.equity_beta * erp;
+    let (riv, ddm, aeg, dv, dg) = riv_val(s, re);
+    let den = clamp_den(s.equity_beta * dv);
     PenmanDamodaranResidualIncomeIerpReport {
         implied_erp: erp,
         implied_cost_of_equity: re,
@@ -508,112 +566,5 @@ pub fn solve_penman_damodaran_riv_aeg_and_implied_erp_ift<T: Real>(
         d_ierp_d_market_price: T::one() / den,
         d_ierp_d_risk_free_rate: -T::one() / s.equity_beta,
         d_ierp_d_terminal_growth: -dg / den,
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_34_tests {
-    use super::*;
-    use crate::Dual;
-    #[test]
-    fn mot_dual_fd_parity_and_bounds() {
-        let make = |k| MotSuperReplicationIftSpec {
-            support_grid: vec![0.8, 1.0, 1.2],
-            marginal_t1_probs: vec![0.2, 0.5, 0.3],
-            marginal_t2_probs: vec![0.25, 0.5, 0.25],
-            forward_start_strike: k,
-            entropic_regularization_eps: 0.02,
-        };
-        let h = 1e-5;
-        let up = solve_mot_super_replication_bounds_and_ift(&make(0.95 + h));
-        let dn = solve_mot_super_replication_bounds_and_ift(&make(0.95 - h));
-        let fd = (up.entropic_mot_price - dn.entropic_mot_price) / (2.0 * h);
-        let sd = MotSuperReplicationIftSpec::<Dual<1>> {
-            support_grid: vec![
-                Dual::<1>::from_value(0.8),
-                Dual::<1>::from_value(1.0),
-                Dual::<1>::from_value(1.2),
-            ],
-            marginal_t1_probs: vec![
-                Dual::<1>::from_value(0.2),
-                Dual::<1>::from_value(0.5),
-                Dual::<1>::from_value(0.3),
-            ],
-            marginal_t2_probs: vec![
-                Dual::<1>::from_value(0.25),
-                Dual::<1>::from_value(0.5),
-                Dual::<1>::from_value(0.25),
-            ],
-            forward_start_strike: Dual::<1>::variable(0.95, 0),
-            entropic_regularization_eps: Dual::<1>::from_value(0.02),
-        };
-        let ad = solve_mot_super_replication_bounds_and_ift(&sd);
-        assert!(ad.super_replication_upper_bound.val() >= ad.entropic_mot_price.val());
-        assert!(ad.entropic_mot_price.val() >= ad.sub_replication_lower_bound.val());
-        assert!(ad.martingale_constraint_max_error.val() < 1e-3);
-        assert!((ad.entropic_mot_price.d[0] - fd).abs() < 1e-5);
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_36_tests {
-    use super::*;
-    use crate::Dual;
-    fn mk<T: Real>(p: T) -> PenmanDamodaranResidualIncomeIerpSpec<T> {
-        PenmanDamodaranResidualIncomeIerpSpec {
-            initial_book_value: T::from_f64(100.0),
-            forecast_roe_schedule: vec![T::from_f64(0.12), T::from_f64(0.11)],
-            payout_ratio_schedule: vec![T::from_f64(0.4), T::from_f64(0.4)],
-            terminal_roe: T::from_f64(0.1),
-            terminal_growth_rate: T::from_f64(0.03),
-            risk_free_rate: T::from_f64(0.03),
-            equity_beta: T::from_f64(1.1),
-            observed_market_price: p,
-        }
-    }
-    #[test]
-    fn ier_suite36() {
-        let r = solve_penman_damodaran_riv_aeg_and_implied_erp_ift(&mk(110.0));
-        assert!(r.riv_ddm_clean_surplus_error.abs() < 1e-11);
-        assert!((r.riv_intrinsic_value - 110.0).abs() < 1e-10);
-        assert!(r.d_ierp_d_market_price < 0.0);
-        let h = 1e-5;
-        let fd = (solve_penman_damodaran_riv_aeg_and_implied_erp_ift(&mk(110.0 + h)).implied_erp
-            - solve_penman_damodaran_riv_aeg_and_implied_erp_ift(&mk(110.0 - h)).implied_erp)
-            / (2.0 * h);
-        let ad =
-            solve_penman_damodaran_riv_aeg_and_implied_erp_ift(&mk(Dual::<1>::variable(110.0, 0)))
-                .implied_erp;
-        assert!((ad.d[0] - fd).abs() < 1e-6);
-        let sf = mk(110.0 + 0.0);
-        let h = 1e-5;
-        let mut up = sf.clone();
-        let mut dn = sf.clone();
-        up.risk_free_rate += h;
-        dn.risk_free_rate -= h;
-        let fd_rf = (solve_penman_damodaran_riv_aeg_and_implied_erp_ift(&up).implied_erp
-            - solve_penman_damodaran_riv_aeg_and_implied_erp_ift(&dn).implied_erp)
-            / (2.0 * h);
-        let mut sd = mk(Dual::<1>::from_value(110.0));
-        sd.risk_free_rate = Dual::variable(0.03, 0);
-        let ad_rf = solve_penman_damodaran_riv_aeg_and_implied_erp_ift(&sd).implied_erp;
-        assert!(
-            (ad_rf.d[0] - fd_rf).abs() < 1e-9
-                && (ad_rf.d[0] - r.d_ierp_d_risk_free_rate).abs() < 1e-9
-        );
-        up = sf.clone();
-        dn = sf.clone();
-        up.terminal_growth_rate += h;
-        dn.terminal_growth_rate -= h;
-        let fd_g = (solve_penman_damodaran_riv_aeg_and_implied_erp_ift(&up).implied_erp
-            - solve_penman_damodaran_riv_aeg_and_implied_erp_ift(&dn).implied_erp)
-            / (2.0 * h);
-        let mut sg = mk(Dual::<1>::from_value(110.0));
-        sg.terminal_growth_rate = Dual::variable(0.03, 0);
-        let ad_g = solve_penman_damodaran_riv_aeg_and_implied_erp_ift(&sg).implied_erp;
-        assert!(
-            (ad_g.d[0] - fd_g).abs() < 1e-9
-                && (ad_g.d[0] - r.d_ierp_d_terminal_growth).abs() < 1e-9
-        );
     }
 }

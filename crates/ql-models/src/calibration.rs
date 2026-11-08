@@ -2,7 +2,7 @@ use crate::{CosHestonEngine, HestonParams};
 use nalgebra::{DMatrix, DVector};
 use ql_ad::{Dual, Dual2, IftSystemSensitivity};
 use ql_math::{MathError, levenberg_marquardt};
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct HestonMarketQuote {
     pub strike: f64,
     pub expiry: f64,
@@ -31,28 +31,32 @@ pub fn calibrate_heston(
         initial.rho,
     ]);
     let f = |x: &DVector<f64>| {
-        let mut d = vec![0.; quotes.len()];
+        let mut d = DVector::zeros(quotes.len());
         let mut j = DMatrix::zeros(quotes.len(), 5);
+        let vars = [
+            Dual::<5>::variable(x[0].max(1e-5), 0),
+            Dual::variable(x[1].max(1e-5), 1),
+            Dual::variable(x[2].max(1e-5), 2),
+            Dual::variable(x[3].max(1e-5), 3),
+            Dual::variable(x[4].clamp(-0.995, 0.995), 4),
+        ];
+        let model = HestonParams {
+            v0: vars[0],
+            kappa: vars[1],
+            theta: vars[2],
+            sigma_v: vars[3],
+            rho: vars[4],
+        };
+        let spot_d = Dual::from_value(spot);
+        let rate_d = Dual::from_value(rate);
+        let div_d = Dual::from_value(div);
         for (i, q) in quotes.iter().enumerate() {
-            let vars = [
-                Dual::<5>::variable(x[0].max(1e-5), 0),
-                Dual::variable(x[1].max(1e-5), 1),
-                Dual::variable(x[2].max(1e-5), 2),
-                Dual::variable(x[3].max(1e-5), 3),
-                Dual::variable(x[4].clamp(-0.995, 0.995), 4),
-            ];
             let p = engine.price(
-                &HestonParams {
-                    v0: vars[0],
-                    kappa: vars[1],
-                    theta: vars[2],
-                    sigma_v: vars[3],
-                    rho: vars[4],
-                },
-                Dual::from_value(spot),
+                &model,
+                spot_d,
                 Dual::from_value(q.strike),
-                Dual::from_value(rate),
-                Dual::from_value(div),
+                rate_d,
+                div_d,
                 Dual::from_value(q.expiry),
                 q.is_call,
             );
@@ -61,7 +65,7 @@ pub fn calibrate_heston(
                 j[(i, k)] = p.d[k];
             }
         }
-        (DVector::from_vec(d), j)
+        (d, j)
     };
     let sol = levenberg_marquardt(x0, f, 1e-10, 100)?;
     let params = HestonParams {
@@ -71,39 +75,50 @@ pub fn calibrate_heston(
         sigma_v: sol[3].max(1e-5),
         rho: sol[4].clamp(-0.995, 0.995),
     };
-    let (r, j) = f(&sol);
-    let rmse = (r.norm_squared() / quotes.len().max(1) as f64).sqrt();
-    let mut h_opt = j.transpose() * &j;
-    for q in quotes {
-        let vars = [
-            Dual2::<5>::variable(params.v0, 0),
-            Dual2::<5>::variable(params.kappa, 1),
-            Dual2::<5>::variable(params.theta, 2),
-            Dual2::<5>::variable(params.sigma_v, 3),
-            Dual2::<5>::variable(params.rho, 4),
-        ];
+    let mut r = DVector::zeros(quotes.len());
+    let mut j = DMatrix::zeros(quotes.len(), 5);
+    let mut h_opt = DMatrix::<f64>::zeros(5, 5);
+    let vars = [
+        Dual2::<5>::variable(params.v0, 0),
+        Dual2::<5>::variable(params.kappa, 1),
+        Dual2::<5>::variable(params.theta, 2),
+        Dual2::<5>::variable(params.sigma_v, 3),
+        Dual2::<5>::variable(params.rho, 4),
+    ];
+    let model = HestonParams {
+        v0: vars[0],
+        kappa: vars[1],
+        theta: vars[2],
+        sigma_v: vars[3],
+        rho: vars[4],
+    };
+    let spot_d = Dual2::from_value(spot);
+    let rate_d = Dual2::from_value(rate);
+    let div_d = Dual2::from_value(div);
+    for (quote_index, q) in quotes.iter().enumerate() {
         let p2 = engine.price(
-            &HestonParams {
-                v0: vars[0],
-                kappa: vars[1],
-                theta: vars[2],
-                sigma_v: vars[3],
-                rho: vars[4],
-            },
-            Dual2::from_value(spot),
+            &model,
+            spot_d,
             Dual2::from_value(q.strike),
-            Dual2::from_value(rate),
-            Dual2::from_value(div),
+            rate_d,
+            div_d,
             Dual2::from_value(q.expiry),
             q.is_call,
         );
         let residual = p2.val - q.market_price;
+        r[quote_index] = residual;
         for i in 0..5 {
-            for jcol in 0..5 {
-                h_opt[(i, jcol)] += residual * p2.d2[i][jcol];
+            j[(quote_index, i)] = p2.d1[i];
+            for jcol in i..5 {
+                let delta = p2.d1[i] * p2.d1[jcol] + residual * p2.d2[i][jcol];
+                h_opt[(i, jcol)] += delta;
+                if jcol != i {
+                    h_opt[(jcol, i)] += delta;
+                }
             }
         }
     }
+    let rmse = (r.norm_squared() / quotes.len().max(1) as f64).sqrt();
     if h_opt.determinant().abs() < 1e-14 {
         for i in 0..5 {
             h_opt[(i, i)] += 1e-8;

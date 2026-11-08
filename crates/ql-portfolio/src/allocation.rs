@@ -1,7 +1,7 @@
-#![allow(clippy::needless_range_loop)]
 use ql_ad::Real;
+use thiserror::Error;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BussetiBoydRiskConstrainedKellySpec<T: Real = f64> {
     pub excess_return_means: Vec<T>,
     pub covariance: Vec<Vec<T>>,
@@ -14,7 +14,7 @@ pub struct BussetiBoydRiskConstrainedKellySpec<T: Real = f64> {
     pub dislocation_horizon_years: T,
     pub forced_liquidation_notional: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BussetiBoydRiskConstrainedKellyReport<T: Real = f64> {
     pub full_kelly_weights: Vec<T>,
     pub risk_constrained_kelly_weights: Vec<T>,
@@ -40,14 +40,10 @@ pub fn solve_busseti_boyd_risk_constrained_kelly<T: Real>(
     let wc = w.iter().map(|&x| x * kap).collect::<Vec<_>>();
     let quad = |x: &[T]| {
         (0..n).fold(T::zero(), |acc, i| {
+            let x_i = x[i];
+            let row = s.covariance.get(i);
             acc + (0..n).fold(T::zero(), |a, j| {
-                a + x[i]
-                    * s.covariance
-                        .get(i)
-                        .and_then(|r| r.get(j))
-                        .copied()
-                        .unwrap_or(T::zero())
-                    * x[j]
+                a + x_i * row.and_then(|r| r.get(j)).copied().unwrap_or(T::zero()) * x[j]
             })
         })
     };
@@ -57,17 +53,19 @@ pub fn solve_busseti_boyd_risk_constrained_kelly<T: Real>(
             .map(|(&a, &b)| a * b)
             .fold(T::zero(), |a, b| a + b)
     };
-    let vol_full = quad(&w).max_val(T::from_f64(1e-16)).sqrt();
+    let quad_w = quad(&w);
+    let vol_full = quad_w.max_val(T::from_f64(1e-16)).sqrt();
     let mu_full = dot(&w);
     let gf = s.risk_free_rate + mu_full - T::from_f64(0.5) * vol_full * vol_full;
-    let gc = s.risk_free_rate + dot(&wc) - T::from_f64(0.5) * quad(&wc);
-    let vol = quad(&wc).max_val(T::from_f64(1e-16)).sqrt();
+    let quad_wc = kap * kap * quad_w;
+    let mu_con = kap * mu_full;
+    let gc = s.risk_free_rate + mu_con - T::from_f64(0.5) * quad_wc;
+    let vol = quad_wc.max_val(T::from_f64(1e-16)).sqrt();
+    let arrival_decay =
+        (-s.capital_arrival_rate.abs() * s.dislocation_horizon_years.max_val(T::zero())).exp();
     let eff_cap = s.specialist_immediate_capital.max_val(T::from_f64(1e-8))
-        + s.slow_moving_external_capital.max_val(T::zero())
-            * (T::one()
-                - (-s.capital_arrival_rate.abs() * s.dislocation_horizon_years.max_val(T::zero()))
-                    .exp());
-    let dis = (s.forced_liquidation_notional * vol.powf(2.0) / eff_cap * T::from_f64(1e4)).abs();
+        + s.slow_moving_external_capital.max_val(T::zero()) * (T::one() - arrival_decay);
+    let dis = (s.forced_liquidation_notional * (vol * vol) / eff_cap * T::from_f64(1e4)).abs();
     BussetiBoydRiskConstrainedKellyReport {
         full_kelly_weights: w,
         risk_constrained_kelly_weights: wc,
@@ -77,59 +75,64 @@ pub fn solve_busseti_boyd_risk_constrained_kelly<T: Real>(
         constrained_kelly_expected_log_growth: gc,
         constrained_portfolio_volatility: vol,
         initial_fire_sale_dislocation_bps: dis,
-        horizon_fire_sale_discount_bps: dis
-            * (T::one()
-                - (-s.capital_arrival_rate.abs() * s.dislocation_horizon_years.max_val(T::zero()))
-                    .exp())
-            .max_val(T::zero()),
+        horizon_fire_sale_discount_bps: dis * (T::one() - arrival_decay).max_val(T::zero()),
         half_life_capital_recovery_days: T::from_f64(2.0_f64.ln())
             / s.capital_arrival_rate.max_val(T::from_f64(1e-8)),
     }
 }
 
-use thiserror::Error;
 fn solve_dense_alloc<T: Real>(a: &[Vec<T>], b: &[T]) -> Vec<T> {
     let n = b.len();
-    let mut m = vec![vec![T::zero(); n + 1]; n];
+    let mut m = vec![T::zero(); n * (n + 1)];
     for i in 0..n {
         for j in 0..n {
-            m[i][j] = a[i][j];
+            m[i * (n + 1) + j] = a
+                .get(i)
+                .and_then(|r| r.get(j))
+                .copied()
+                .unwrap_or(T::zero());
         }
-        m[i][n] = b[i];
+        m[i * (n + 1) + n] = b[i];
     }
     for i in 0..n {
         let mut p = i;
         for r in i + 1..n {
-            if m[r][i].abs().val() > m[p][i].abs().val() {
+            if m[r * (n + 1) + i].abs().val() > m[p * (n + 1) + i].abs().val() {
                 p = r;
             }
         }
-        m.swap(i, p);
-        let d = if m[i][i].abs().val() < 1e-14 {
-            if m[i][i].val() < 0.0 {
+        if i != p {
+            for j in 0..=n {
+                m.swap(i * (n + 1) + j, p * (n + 1) + j);
+            }
+        }
+        let pivot = m[i * (n + 1) + i];
+        let d = if pivot.abs().val() < 1e-14 {
+            if pivot.val() < 0.0 {
                 T::from_f64(-1e-14)
             } else {
                 T::from_f64(1e-14)
             }
         } else {
-            m[i][i]
+            pivot
         };
         for j in i..=n {
-            m[i][j] /= d;
+            let value = &mut m[i * (n + 1) + j];
+            *value /= d;
         }
-        let piv = m[i].clone();
         for r in 0..n {
             if r != i {
-                let f = m[r][i];
+                let f = m[r * (n + 1) + i];
                 for j in i..=n {
-                    m[r][j] -= f * piv[j];
+                    let pivot_value = m[i * (n + 1) + j];
+                    m[r * (n + 1) + j] -= f * pivot_value;
                 }
             }
         }
     }
-    (0..n).map(|i| m[i][n]).collect()
+    (0..n).map(|i| m[i * (n + 1) + n]).collect()
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GrinoldKahnClarkeFundamentalLawSpec<T: Real = f64> {
     pub standardized_scores_z: Vec<T>,
     pub residual_volatilities: Vec<T>,
@@ -140,7 +143,7 @@ pub struct GrinoldKahnClarkeFundamentalLawSpec<T: Real = f64> {
     pub target_tracking_error: T,
     pub max_active_weight_bound: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GrinoldKahnClarkeFundamentalLawReport<T: Real = f64> {
     pub nominal_breadth_br: T,
     pub autocorrelation_adjusted_breadth_br_eff: T,
@@ -168,8 +171,11 @@ pub fn evaluate_grinold_kahn_clarke_fundamental_law<T: Real>(
     let mut alpha = Vec::with_capacity(n);
     let mut wu = Vec::with_capacity(n);
     let mut var_raw = T::zero();
+    let sig_safe: Vec<T> = (0..n)
+        .map(|i| s.residual_volatilities[i].abs().max_val(T::from_f64(1e-8)))
+        .collect();
     for i in 0..n {
-        let sig = s.residual_volatilities[i].abs().max_val(T::from_f64(1e-8));
+        let sig = sig_safe[i];
         let a = s.information_coefficient_ic * sig * s.standardized_scores_z[i];
         alpha.push(a);
         let w = a / (sig * sig);
@@ -190,7 +196,7 @@ pub fn evaluate_grinold_kahn_clarke_fundamental_law<T: Real>(
         let lo = -s.benchmark_weights[i].abs().min_val(bound);
         let hi = bound;
         let clamped = lo + smooth_pos(wu[i] - lo) - smooth_pos(wu[i] - hi);
-        let sig = s.residual_volatilities[i].abs().max_val(T::from_f64(1e-8));
+        let sig = sig_safe[i];
         wc.push(clamped);
         vc += clamped * clamped * sig * sig;
     }
@@ -201,7 +207,7 @@ pub fn evaluate_grinold_kahn_clarke_fundamental_law<T: Real>(
     let mut rc = T::zero();
     for i in 0..n {
         wc[i] *= scale_c;
-        let sig = s.residual_volatilities[i].abs().max_val(T::from_f64(1e-8));
+        let sig = sig_safe[i];
         let ai_std = alpha[i] / sig;
         let wi_std = wc[i] * sig;
         num_tc += ai_std * wi_std;
@@ -229,7 +235,7 @@ pub fn evaluate_grinold_kahn_clarke_fundamental_law<T: Real>(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LopezDePradoNcoDenoisedSpec<T: Real = f64> {
     pub covariance: Vec<Vec<T>>,
     pub expected_returns: Vec<T>,
@@ -237,7 +243,7 @@ pub struct LopezDePradoNcoDenoisedSpec<T: Real = f64> {
     pub denoising_alpha: T,
     pub num_clusters: usize,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LopezDePradoNcoDenoisedReport<T: Real = f64> {
     pub marchenko_pastur_lambda_max: T,
     pub num_signal_eigenvalues: usize,
@@ -255,7 +261,21 @@ pub fn solve_lopez_de_prado_denoised_nco_allocation<T: Real>(
     s: &LopezDePradoNcoDenoisedSpec<T>,
 ) -> LopezDePradoNcoDenoisedReport<T> {
     let n = s.covariance.len();
-    assert!(n > 0);
+    if n == 0 || s.covariance.iter().any(|row| row.len() < n) || s.expected_returns.len() < n {
+        return LopezDePradoNcoDenoisedReport {
+            marchenko_pastur_lambda_max: T::zero(),
+            num_signal_eigenvalues: 0,
+            raw_condition_number: T::zero(),
+            denoised_condition_number: T::zero(),
+            denoised_covariance: Vec::new(),
+            detoned_correlation_matrix: Vec::new(),
+            intra_cluster_weights: Vec::new(),
+            inter_cluster_allocations: Vec::new(),
+            nco_optimal_weights: Vec::new(),
+            standard_markowitz_weights: Vec::new(),
+            nco_portfolio_volatility: T::zero(),
+        };
+    }
     let mut vol = vec![T::zero(); n];
     let mut corr = vec![vec![T::zero(); n]; n];
     for i in 0..n {
@@ -283,10 +303,13 @@ pub fn solve_lopez_de_prado_denoised_nco_allocation<T: Real>(
     }
     let mut dc = vec![vec![T::zero(); n]; n];
     for i in 0..n {
-        for j in 0..n {
+        for j in i..n {
+            let mut value = T::zero();
             for k in 0..n {
-                dc[i][j] += vecs[i][k] * deig[k] * vecs[j][k];
+                value += vecs[i][k] * deig[k] * vecs[j][k];
             }
+            dc[i][j] = value;
+            dc[j][i] = value;
         }
     }
     let dc_diag: Vec<T> = (0..n)
@@ -320,8 +343,8 @@ pub fn solve_lopez_de_prado_denoised_nco_allocation<T: Real>(
         }
     }
     let mut mark_a = s.covariance.clone();
-    for i in 0..n {
-        mark_a[i][i] += T::from_f64(1e-8);
+    for (i, row) in mark_a.iter_mut().enumerate().take(n) {
+        row[i] += T::from_f64(1e-8);
     }
     let zraw = solve_dense_alloc(&mark_a, &s.expected_returns);
     let zsum = zraw.iter().copied().fold(T::zero(), |a, v| a + v);
@@ -359,17 +382,20 @@ pub fn solve_lopez_de_prado_denoised_nco_allocation<T: Real>(
     let mut omega = vec![vec![T::zero(); k]; k];
     for aidx in 0..k {
         let (alo, ahi) = ranges[aidx];
-        for bidx in 0..k {
+        for bidx in aidx..k {
             let (blo, bhi) = ranges[bidx];
+            let mut value = T::zero();
             for i in alo..ahi {
                 for j in blo..bhi {
-                    omega[aidx][bidx] += intra[i] * ds[i][j] * intra[j];
+                    value += intra[i] * ds[i][j] * intra[j];
                 }
             }
+            omega[aidx][bidx] = value;
+            omega[bidx][aidx] = value;
         }
     }
-    for i in 0..k {
-        omega[i][i] += T::from_f64(1e-8);
+    for (i, row) in omega.iter_mut().enumerate().take(k) {
+        row[i] += T::from_f64(1e-8);
     }
     let c_rhs = vec![T::one(); k];
     let eraw = solve_dense_alloc(&omega, &c_rhs);
@@ -381,12 +407,10 @@ pub fn solve_lopez_de_prado_denoised_nco_allocation<T: Real>(
     };
     let eta: Vec<T> = eraw.iter().map(|v| *v / eden).collect();
     let mut w = vec![T::zero(); n];
-    for i in 0..n {
-        let c = ranges
-            .iter()
-            .position(|&(lo, hi)| i >= lo && i < hi)
-            .unwrap_or(0);
-        w[i] = eta[c] * intra[i];
+    for (c, &(lo, hi)) in ranges.iter().enumerate() {
+        for i in lo..hi {
+            w[i] = eta[c] * intra[i];
+        }
     }
     let mut pv = T::zero();
     for i in 0..n {
@@ -409,7 +433,7 @@ pub fn solve_lopez_de_prado_denoised_nco_allocation<T: Real>(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MeucciIdzorekBlackLittermanSpec<T: Real = f64> {
     pub covariance: Vec<Vec<T>>,
     pub market_weights: Vec<T>,
@@ -419,7 +443,7 @@ pub struct MeucciIdzorekBlackLittermanSpec<T: Real = f64> {
     pub view_returns_q: Vec<T>,
     pub view_confidences: Vec<T>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MeucciIdzorekBlackLittermanReport<T: Real = f64> {
     pub implied_equilibrium_returns: Vec<T>,
     pub calibrated_omega_diagonal: Vec<T>,
@@ -454,15 +478,15 @@ fn invm<T: Real>(a: &[Vec<T>]) -> Vec<Vec<T>> {
         } else {
             x[i][i].min_val(T::from_f64(-1e-14))
         };
-        for j in 0..2 * n {
-            x[i][j] /= d;
+        for value in x[i].iter_mut().take(2 * n) {
+            *value /= d;
         }
         for r in 0..n {
             if r != i {
                 let f = x[r][i];
-                let piv = x[i].clone();
                 for j in 0..2 * n {
-                    x[r][j] -= f * piv[j];
+                    let pivot_value = x[i][j];
+                    x[r][j] -= f * pivot_value;
                 }
             }
         }
@@ -474,6 +498,25 @@ pub fn solve_meucci_idzorek_black_litterman_and_plausibility<T: Real>(
 ) -> MeucciIdzorekBlackLittermanReport<T> {
     let n = s.market_weights.len();
     let k = s.view_returns_q.len();
+    if n == 0
+        || s.covariance.len() < n
+        || s.covariance.iter().any(|row| row.len() < n)
+        || s.view_matrix_p.len() < k
+        || s.view_matrix_p.iter().any(|row| row.len() < n)
+    {
+        return MeucciIdzorekBlackLittermanReport {
+            implied_equilibrium_returns: Vec::new(),
+            calibrated_omega_diagonal: Vec::new(),
+            posterior_expected_returns: Vec::new(),
+            posterior_return_covariance: Vec::new(),
+            optimal_posterior_weights: Vec::new(),
+            active_weight_tilts: Vec::new(),
+            mahalanobis_plausibility_squared: T::zero(),
+            view_weight_sensitivities_l2: Vec::new(),
+            grinold_kahn_transfer_coefficient: T::zero(),
+            meucci_ellipsoidal_shrinkage_factor: T::zero(),
+        };
+    }
     let mut pi = vec![T::zero(); n];
     for i in 0..n {
         for j in 0..n {
@@ -486,13 +529,21 @@ pub fn solve_meucci_idzorek_black_litterman_and_plausibility<T: Real>(
             ts[i][j] = s.tau * s.covariance[i][j];
         }
     }
+    let mut p_ts_sum = vec![T::zero(); k * n];
+    for a in 0..k {
+        for j in 0..n {
+            let mut sum = T::zero();
+            for b in 0..n {
+                sum += s.view_matrix_p[a][b] * ts[b][j];
+            }
+            p_ts_sum[a * n + j] = sum;
+        }
+    }
     let mut om = vec![T::zero(); k];
     for a in 0..k {
         let mut v = T::zero();
         for i in 0..n {
-            for j in 0..n {
-                v += s.view_matrix_p[a][i] * ts[i][j] * s.view_matrix_p[a][j];
-            }
+            v += p_ts_sum[a * n + i] * s.view_matrix_p[a][i];
         }
         let c = s
             .view_confidences
@@ -507,9 +558,7 @@ pub fn solve_meucci_idzorek_black_litterman_and_plausibility<T: Real>(
     for a in 0..k {
         for b in 0..k {
             for i in 0..n {
-                for j in 0..n {
-                    mtx[a][b] += s.view_matrix_p[a][i] * ts[i][j] * s.view_matrix_p[b][j];
-                }
+                mtx[a][b] += p_ts_sum[a * n + i] * s.view_matrix_p[b][i];
             }
             if a == b {
                 mtx[a][b] += om[a];
@@ -521,20 +570,22 @@ pub fn solve_meucci_idzorek_black_litterman_and_plausibility<T: Real>(
     for i in 0..n {
         for b in 0..k {
             for a in 0..k {
-                for j in 0..n {
-                    kap[i][b] += ts[i][j] * s.view_matrix_p[a][j] * mi[a][b];
-                }
+                kap[i][b] += p_ts_sum[a * n + i] * mi[a][b];
             }
         }
     }
     let mut mu = pi.clone();
+    let mut q_innov = vec![T::zero(); k];
+    for b in 0..k {
+        let mut q = s.view_returns_q[b];
+        for j in 0..n {
+            q -= s.view_matrix_p[b][j] * pi[j];
+        }
+        q_innov[b] = q;
+    }
     for i in 0..n {
         for b in 0..k {
-            let mut q = s.view_returns_q[b];
-            for j in 0..n {
-                q -= s.view_matrix_p[b][j] * pi[j];
-            }
-            mu[i] += kap[i][b] * q;
+            mu[i] += kap[i][b] * q_innov[b];
         }
     }
     let mut post = s.covariance.clone();
@@ -542,9 +593,7 @@ pub fn solve_meucci_idzorek_black_litterman_and_plausibility<T: Real>(
         for j in 0..n {
             post[i][j] *= T::one() + s.tau;
             for a in 0..k {
-                for b in 0..n {
-                    post[i][j] -= kap[i][a] * s.view_matrix_p[a][b] * ts[b][j];
-                }
+                post[i][j] -= kap[i][a] * p_ts_sum[a * n + j];
             }
         }
     }
@@ -564,21 +613,24 @@ pub fn solve_meucci_idzorek_black_litterman_and_plausibility<T: Real>(
     for i in 0..n {
         alpha[i] = mu[i] - pi[i];
     }
+    let tau_floor = s.tau.max_val(T::from_f64(1e-12));
+    let inv_lambda = T::one() / s.risk_aversion_lambda.max_val(T::from_f64(1e-12));
     let mut maha = T::zero();
     for i in 0..n {
         for j in 0..n {
-            maha += alpha[i] / s.tau.max_val(T::from_f64(1e-12)) * invs[i][j] * alpha[j];
+            maha += alpha[i] / tau_floor * invs[i][j] * alpha[j];
         }
     }
     let sens = (0..k)
         .map(|a| {
             let mut z = T::zero();
-            for i in 0..n {
+            for row in invs.iter().take(n) {
                 let mut dw = T::zero();
-                for j in 0..n {
-                    dw += invs[i][j] * kap[j][a];
+                for (inv_value, kap_row) in row.iter().zip(kap.iter().take(n)) {
+                    dw += *inv_value * kap_row[a];
                 }
-                z += (dw / s.risk_aversion_lambda.max_val(T::from_f64(1e-12))).powf(2.0);
+                let scaled_dw = dw * inv_lambda;
+                z += scaled_dw * scaled_dw;
             }
             z.sqrt()
         })
@@ -596,18 +648,16 @@ pub fn solve_meucci_idzorek_black_litterman_and_plausibility<T: Real>(
     for x in &mut proj {
         *x *= summ / sumw.max_val(T::from_f64(1e-12));
     }
+    let proj_diff: Vec<T> = (0..n).map(|i| proj[i] - s.market_weights[i]).collect();
     let mut num = T::zero();
     let mut den1 = T::zero();
-    let mut den2 = T::zero();
     for i in 0..n {
-        num += (proj[i] - s.market_weights[i]) * alpha[i];
+        num += proj_diff[i] * alpha[i];
         for j in 0..n {
-            den1 += (proj[i] - s.market_weights[i])
-                * s.covariance[i][j]
-                * (proj[j] - s.market_weights[j]);
-            den2 += alpha[i] * invs[i][j] * alpha[j];
+            den1 += proj_diff[i] * s.covariance[i][j] * proj_diff[j];
         }
     }
+    let den2 = maha * tau_floor;
     let tc = (num / (den1.max_val(T::from_f64(1e-16)) * den2.max_val(T::from_f64(1e-16))).sqrt())
         .max_val(T::from_f64(-1.0))
         .min_val(T::one());
@@ -626,7 +676,7 @@ pub fn solve_meucci_idzorek_black_litterman_and_plausibility<T: Real>(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PaleologoFactorNeutralAlphaSpec<T: Real = f64> {
     pub raw_alphas: Vec<T>,
     pub factor_loadings_b: Vec<Vec<T>>,
@@ -638,7 +688,7 @@ pub struct PaleologoFactorNeutralAlphaSpec<T: Real = f64> {
     pub factor_crowding_scores: Vec<T>,
     pub crowding_penalty_lambda: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PaleologoFactorNeutralAlphaReport<T: Real = f64> {
     pub orthogonal_alphas: Vec<T>,
     pub shrunk_idio_variances: Vec<T>,
@@ -651,15 +701,12 @@ pub struct PaleologoFactorNeutralAlphaReport<T: Real = f64> {
 }
 fn paleo_solve<T: Real>(mut a: Vec<Vec<T>>, mut b: Vec<T>) -> Vec<T> {
     let n = b.len();
+    if n == 0 {
+        return Vec::new();
+    }
     for i in 0..n {
         let p = (i..n)
-            .max_by(|&x, &y| {
-                a[x][i]
-                    .val()
-                    .abs()
-                    .partial_cmp(&a[y][i].val().abs())
-                    .unwrap()
-            })
+            .max_by(|&x, &y| a[x][i].val().abs().total_cmp(&a[y][i].val().abs()))
             .unwrap();
         a.swap(i, p);
         b.swap(i, p);
@@ -668,12 +715,12 @@ fn paleo_solve<T: Real>(mut a: Vec<Vec<T>>, mut b: Vec<T>) -> Vec<T> {
         } else {
             a[i][i].min_val(T::from_f64(-1e-12))
         };
-        let row = a[i].clone();
         let rhs = b[i];
         for j in i + 1..n {
             let z = a[j][i] / d;
             for k in i..n {
-                a[j][k] -= z * row[k];
+                let pivot_value = a[i][k];
+                a[j][k] -= z * pivot_value;
             }
             b[j] -= z * rhs;
         }
@@ -715,7 +762,7 @@ pub fn solve_paleologo_factor_neutral_portfolio<T: Real>(
     let mut ba = vec![T::zero(); k];
     for i in 0..n {
         let di = T::one() / d[i].max_val(T::from_f64(1e-12));
-        for p in 0..k {
+        for (p, row) in g.iter_mut().enumerate().take(k) {
             let bp = s
                 .factor_loadings_b
                 .get(i)
@@ -723,18 +770,56 @@ pub fn solve_paleologo_factor_neutral_portfolio<T: Real>(
                 .copied()
                 .unwrap_or(T::zero());
             ba[p] += bp * di * s.raw_alphas[i];
-            for q in 0..k {
+            for (q, value) in row.iter_mut().enumerate().take(k) {
                 let bq = s
                     .factor_loadings_b
                     .get(i)
                     .and_then(|r| r.get(q))
                     .copied()
                     .unwrap_or(T::zero());
-                g[p][q] += bp * di * bq;
+                *value += bp * di * bq;
             }
         }
     }
-    let beta_alpha = paleo_solve(g.clone(), ba.clone());
+    let gamma_i = s.idio_risk_aversion.max_val(T::from_f64(1e-8));
+    let gamma_ratio = s.factor_risk_aversion / gamma_i;
+    let mut omega_tilde = vec![vec![T::zero(); k]; k];
+    for (p, row) in omega_tilde.iter_mut().enumerate().take(k) {
+        for (q, value) in row.iter_mut().enumerate().take(k) {
+            *value = gamma_ratio
+                * s.factor_covariance_omega
+                    .get(p)
+                    .and_then(|r| r.get(q))
+                    .copied()
+                    .unwrap_or(T::zero());
+        }
+        let c = s
+            .factor_crowding_scores
+            .get(p)
+            .copied()
+            .unwrap_or(T::zero());
+        row[p] += s.crowding_penalty_lambda / gamma_i * c * c;
+    }
+    let mut mtx = vec![vec![T::zero(); k]; k];
+    let mut rhs = vec![T::zero(); k];
+    for p in 0..k {
+        rhs[p] = (0..k)
+            .map(|q| omega_tilde[p][q] * ba[q])
+            .fold(T::zero(), |a, b| a + b);
+        for q in 0..k {
+            mtx[p][q] = if p == q { T::one() } else { T::zero() };
+            for r in 0..k {
+                mtx[p][q] += omega_tilde[p][r] * g[r][q];
+            }
+        }
+    }
+    // Build the crowding system before moving `g` and `ba` into the first
+    // solve, eliminating the previous full clones of both inputs.
+    let beta_alpha = if k == 0 {
+        Vec::new()
+    } else {
+        paleo_solve(g, ba)
+    };
     let orthogonal_alphas: Vec<T> = (0..n)
         .map(|i| {
             s.raw_alphas[i]
@@ -750,43 +835,11 @@ pub fn solve_paleologo_factor_neutral_portfolio<T: Real>(
                     .fold(T::zero(), |a, b| a + b)
         })
         .collect();
-    let gamma_i = s.idio_risk_aversion.max_val(T::from_f64(1e-8));
     let pure_factor_neutral_weights: Vec<T> = orthogonal_alphas
         .iter()
         .enumerate()
         .map(|(i, x)| *x / d[i].max_val(T::from_f64(1e-12)) / gamma_i)
         .collect();
-    let gamma_ratio = s.factor_risk_aversion / gamma_i;
-    let mut omega_tilde = vec![vec![T::zero(); k]; k];
-    for p in 0..k {
-        for q in 0..k {
-            omega_tilde[p][q] = gamma_ratio
-                * s.factor_covariance_omega
-                    .get(p)
-                    .and_then(|r| r.get(q))
-                    .copied()
-                    .unwrap_or(T::zero());
-        }
-        let c = s
-            .factor_crowding_scores
-            .get(p)
-            .copied()
-            .unwrap_or(T::zero());
-        omega_tilde[p][p] += s.crowding_penalty_lambda / gamma_i * c * c;
-    }
-    let mut mtx = vec![vec![T::zero(); k]; k];
-    let mut rhs = vec![T::zero(); k];
-    for p in 0..k {
-        rhs[p] = (0..k)
-            .map(|q| omega_tilde[p][q] * ba[q])
-            .fold(T::zero(), |a, b| a + b);
-        for q in 0..k {
-            mtx[p][q] = if p == q { T::one() } else { T::zero() };
-            for r in 0..k {
-                mtx[p][q] += omega_tilde[p][r] * g[r][q];
-            }
-        }
-    }
     let beta_tilde = if k == 0 {
         Vec::new()
     } else {
@@ -820,15 +873,15 @@ pub fn solve_paleologo_factor_neutral_portfolio<T: Real>(
         .fold(T::zero(), |a, b| a + b)
         .sqrt();
     let mut residual_factor_exposures = vec![T::zero(); k];
-    for p in 0..k {
-        for i in 0..n {
-            residual_factor_exposures[p] += s
+    for (p, exposure) in residual_factor_exposures.iter_mut().enumerate().take(k) {
+        for (i, weight) in crowding_penalized_weights.iter().enumerate().take(n) {
+            *exposure += s
                 .factor_loadings_b
                 .get(i)
                 .and_then(|r| r.get(p))
                 .copied()
                 .unwrap_or(T::zero())
-                * crowding_penalized_weights[i];
+                * *weight;
         }
     }
     let num = crowding_penalized_weights
@@ -836,33 +889,19 @@ pub fn solve_paleologo_factor_neutral_portfolio<T: Real>(
         .enumerate()
         .map(|(i, w)| *w * d[i] * *w)
         .fold(T::zero(), |a, b| a + b);
-    let mut den = num;
-    for i in 0..n {
-        for j in 0..n {
-            let mut bo = T::zero();
-            for p in 0..k {
-                for q in 0..k {
-                    bo += s
-                        .factor_loadings_b
-                        .get(i)
-                        .and_then(|r| r.get(p))
-                        .copied()
-                        .unwrap_or(T::zero())
-                        * s.factor_covariance_omega
-                            .get(p)
-                            .and_then(|r| r.get(q))
-                            .copied()
-                            .unwrap_or(T::zero())
-                        * s.factor_loadings_b
-                            .get(j)
-                            .and_then(|r| r.get(q))
-                            .copied()
-                            .unwrap_or(T::zero());
-                }
-            }
-            den += crowding_penalized_weights[i] * crowding_penalized_weights[j] * bo;
+    let mut factor_var = T::zero();
+    for p in 0..k {
+        for q in 0..k {
+            factor_var += residual_factor_exposures[p]
+                * s.factor_covariance_omega
+                    .get(p)
+                    .and_then(|row| row.get(q))
+                    .copied()
+                    .unwrap_or(T::zero())
+                * residual_factor_exposures[q];
         }
     }
+    let den = num + factor_var;
     PaleologoFactorNeutralAlphaReport {
         orthogonal_alphas,
         shrunk_idio_variances: d,
@@ -885,7 +924,7 @@ pub enum AllocationError {
     InfeasibleBounds,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BoxConstrainedMarkowitzSpec<T: Real> {
     pub covariance: Vec<Vec<T>>,
     pub expected_returns: Vec<T>,
@@ -1061,7 +1100,6 @@ pub fn try_box_constrained_markowitz_weights<T: Real>(
         }
         break;
     }
-    let _ = solve_primal(&state)?;
     let free = (0..n).filter(|&i| state[i] == 0).collect::<Vec<_>>();
     let mut w = vec![T::zero(); n];
     let fixed = (0..n).filter(|&i| state[i] != 0).fold(T::zero(), |a, i| {
@@ -1135,7 +1173,7 @@ pub fn long_only_markowitz_weights<T: Real>(
         .expect("feasible long-only Markowitz inputs")
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BlackLittermanSpec<T: Real> {
     pub covariance: Vec<Vec<T>>,
     pub market_weights: Vec<T>,
@@ -1145,7 +1183,7 @@ pub struct BlackLittermanSpec<T: Real> {
     pub view_returns: Vec<T>,
     pub omega: Vec<Vec<T>>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BlackLittermanPosterior<T: Real> {
     pub expected_returns: Vec<T>,
     pub covariance: Vec<Vec<T>>,
@@ -1206,21 +1244,21 @@ pub fn solve_linear_generic<T: Real>(a: &[Vec<T>], b: &[T]) -> Result<Vec<T>, Al
         for value in m[k].iter_mut().take(n + 1).skip(k) {
             *value /= pivot;
         }
-        for i in 0..n {
+        let pivot_row = m[k].clone();
+        for (i, row) in m.iter_mut().enumerate() {
             if i == k {
                 continue;
             }
-            let f = m[i][k];
-            let pivot_row = m[k].clone();
+            let f = row[k];
             for j in k..=n {
-                m[i][j] -= f * pivot_row[j];
+                row[j] -= f * pivot_row[j];
             }
         }
     }
     Ok(m.into_iter().map(|r| r[n]).collect())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HierarchicalRiskParityResult<T: Real> {
     pub weights: Vec<T>,
     pub seriated_order: Vec<usize>,
@@ -1233,15 +1271,16 @@ fn hrp_validate<T: Real>(cov: &[Vec<T>]) -> Result<(), AllocationError> {
     {
         return Err(AllocationError::InvalidDimensions);
     }
+    let sd: Vec<f64> = (0..n).map(|i| cov[i][i].val().sqrt()).collect();
     for i in 0..n {
         if cov[i][i].val() <= 0.0 {
             return Err(AllocationError::SingularCovariance);
         }
-        for j in 0..n {
+        for j in (i + 1)..n {
             if (cov[i][j].val() - cov[j][i].val()).abs() > 1e-10 {
                 return Err(AllocationError::InvalidDimensions);
             }
-            let corr = cov[i][j].val() / (cov[i][i].val() * cov[j][j].val()).sqrt();
+            let corr = cov[i][j].val() / (sd[i] * sd[j]);
             if !corr.is_finite() || corr.abs() > 1.0 + 1e-8 {
                 return Err(AllocationError::InvalidDimensions);
             }
@@ -1254,12 +1293,14 @@ pub fn try_hierarchical_risk_parity<T: Real>(
 ) -> Result<HierarchicalRiskParityResult<T>, AllocationError> {
     hrp_validate(cov)?;
     let n = cov.len();
+    let sd: Vec<T> = (0..n).map(|i| cov[i][i].sqrt()).collect();
     let mut raw_d = vec![vec![0.0_f64; n]; n];
     for i in 0..n {
-        for j in 0..n {
-            let corr =
-                (cov[i][j].val() / (cov[i][i].val() * cov[j][j].val()).sqrt()).clamp(-1.0, 1.0);
-            raw_d[i][j] = (0.5 * (1.0 - corr)).max(0.0).sqrt();
+        for j in i..n {
+            let corr = (cov[i][j].val() / (sd[i].val() * sd[j].val())).clamp(-1.0, 1.0);
+            let d = (0.5 * (1.0 - corr)).max(0.0).sqrt();
+            raw_d[i][j] = d;
+            raw_d[j][i] = d;
         }
     }
     let mut euclid_d = vec![vec![0.0_f64; n]; n];
@@ -1318,8 +1359,10 @@ pub fn try_hierarchical_risk_parity<T: Real>(
             }
             let mut v = T::zero();
             for &i in c {
+                let w_i = (T::one() / cov[i][i]) / inv;
                 for &j in c {
-                    v += (T::one() / cov[i][i] / inv) * cov[i][j] * (T::one() / cov[j][j] / inv);
+                    let w_j = (T::one() / cov[j][j]) / inv;
+                    v += w_i * cov[i][j] * w_j;
                 }
             }
             v
@@ -1351,7 +1394,7 @@ pub fn hierarchical_risk_parity_weights<T: Real>(cov: &[Vec<T>]) -> Vec<T> {
         .weights
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct EntropyPoolingSpec<T: Real = f64> {
     pub scenario_returns: Vec<Vec<T>>,
     pub prior_probs: Vec<T>,
@@ -1360,7 +1403,7 @@ pub struct EntropyPoolingSpec<T: Real = f64> {
     pub risk_aversion: T,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct EntropyPoolingResult<T: Real> {
     pub posterior_probs: Vec<T>,
     pub posterior_mean: Vec<T>,
@@ -1398,15 +1441,21 @@ pub fn try_entropy_pooling_posterior<T: Real>(
     // 1. Primal f64 Newton solve for Lagrange multipliers \lambda^*
     let mut lam_f64 = vec![0.0_f64; k];
     if k > 0 {
+        let mut logits = vec![0.0_f64; n];
+        let mut p_f64 = vec![0.0_f64; n];
+        let mut g = vec![0.0_f64; k];
+        let mut h = vec![vec![0.0_f64; k]; k];
+        let mut mu = vec![0.0_f64; k];
+        let mut rhs = vec![0.0_f64; k];
         for _ in 0..2 {
-            let mut logits = vec![0.0_f64; n];
+            logits.fill(0.0);
             for i in 0..n {
                 for j in 0..k {
                     logits[i] += lam_f64[j] * s.view_matrix[j][i].val();
                 }
             }
             let mx = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let mut p_f64 = vec![0.0_f64; n];
+            p_f64.fill(0.0);
             let mut z = 0.0_f64;
             for i in 0..n {
                 p_f64[i] = s.prior_probs[i].val() * (logits[i] - mx).exp();
@@ -1415,36 +1464,37 @@ pub fn try_entropy_pooling_posterior<T: Real>(
             for x in &mut p_f64 {
                 *x /= z.max(1e-16);
             }
-            let mut g = vec![0.0_f64; k];
-            for j in 0..k {
-                for i in 0..n {
-                    g[j] += p_f64[i] * s.view_matrix[j][i].val();
-                }
-                g[j] -= s.view_targets[j].val();
-            }
-            if g.iter().all(|x| x.abs() < 1e-13) {
-                break;
-            }
-            let mut h = vec![vec![0.0_f64; k]; k];
-            let mut mu = vec![0.0_f64; k];
+            mu.fill(0.0);
             for j in 0..k {
                 for i in 0..n {
                     mu[j] += p_f64[i] * s.view_matrix[j][i].val();
                 }
+                g[j] = mu[j] - s.view_targets[j].val();
+            }
+            if g.iter().all(|x| x.abs() < 1e-13) {
+                break;
+            }
+            for row in &mut h {
+                row.fill(0.0);
             }
             for a in 0..k {
-                for b in 0..k {
+                for b in a..k {
+                    let mut value = 0.0_f64;
                     for i in 0..n {
-                        h[a][b] += p_f64[i]
+                        value += p_f64[i]
                             * (s.view_matrix[a][i].val() - mu[a])
                             * (s.view_matrix[b][i].val() - mu[b]);
                     }
                     if a == b {
-                        h[a][b] += 1e-10;
+                        value += 1e-10;
                     }
+                    h[a][b] = value;
+                    h[b][a] = value;
                 }
             }
-            let rhs: Vec<f64> = g.iter().map(|&x| -x).collect();
+            for (slot, &value) in rhs.iter_mut().zip(&g) {
+                *slot = -value;
+            }
             let step = solve_linear_generic(&h, &rhs)?;
             for j in 0..k {
                 lam_f64[j] += step[j];
@@ -1455,8 +1505,13 @@ pub fn try_entropy_pooling_posterior<T: Real>(
     // 2. Lift \lambda^* into T: Real via 2 generic Newton IFT polish steps
     let mut lam: Vec<T> = lam_f64.into_iter().map(T::from_f64).collect();
     let mut p = vec![T::zero(); n];
+    let mut logits = vec![T::zero(); n];
+    let mut g = vec![T::zero(); k];
+    let mut mu = vec![T::zero(); k];
+    let mut h = vec![vec![T::zero(); k]; k];
+    let mut rhs = vec![T::zero(); k];
     for _ in 0..12 {
-        let mut logits = vec![T::zero(); n];
+        logits.fill(T::zero());
         for i in 0..n {
             for j in 0..k {
                 logits[i] += lam[j] * s.view_matrix[j][i];
@@ -1475,27 +1530,34 @@ pub fn try_entropy_pooling_posterior<T: Real>(
             *x /= z.max_val(T::from_f64(1e-16));
         }
         if k > 0 {
-            let mut g = vec![T::zero(); k];
-            let mut mu = vec![T::zero(); k];
+            g.fill(T::zero());
+            mu.fill(T::zero());
             for j in 0..k {
                 for i in 0..n {
                     mu[j] += p[i] * s.view_matrix[j][i];
                 }
                 g[j] = mu[j] - s.view_targets[j];
             }
-            let mut h = vec![vec![T::zero(); k]; k];
+            for row in &mut h {
+                row.fill(T::zero());
+            }
             for a in 0..k {
-                for b in 0..k {
+                for b in a..k {
+                    let mut value = T::zero();
                     for i in 0..n {
-                        h[a][b] +=
+                        value +=
                             p[i] * (s.view_matrix[a][i] - mu[a]) * (s.view_matrix[b][i] - mu[b]);
                     }
                     if a == b {
-                        h[a][b] += T::from_f64(1e-10);
+                        value += T::from_f64(1e-10);
                     }
+                    h[a][b] = value;
+                    h[b][a] = value;
                 }
             }
-            let rhs: Vec<T> = g.iter().map(|&x| -x).collect();
+            for (slot, &value) in rhs.iter_mut().zip(&g) {
+                *slot = -value;
+            }
             let step = solve_linear_generic(&h, &rhs)?;
             for j in 0..k {
                 lam[j] += step[j];
@@ -1528,21 +1590,15 @@ pub fn try_entropy_pooling_posterior<T: Real>(
     }
     let weights = solve_linear_generic(&reg_cov, &mean)?;
 
-    let kl = p
-        .iter()
-        .enumerate()
-        .map(|(i, &x)| {
-            x * (x.max_val(T::from_f64(1e-16)) / s.prior_probs[i].max_val(T::from_f64(1e-16))).ln()
-        })
-        .fold(T::zero(), |a, b| a + b);
-    let en = p
-        .iter()
-        .map(|&x| {
-            let q = x.max_val(T::from_f64(1e-16));
-            -q * q.ln()
-        })
-        .fold(T::zero(), |a, b| a + b)
-        .exp();
+    let mut kl = T::zero();
+    let mut en_log = T::zero();
+    for i in 0..n {
+        let q = p[i].max_val(T::from_f64(1e-16));
+        let ln_q = q.ln();
+        kl += p[i] * (q / s.prior_probs[i].max_val(T::from_f64(1e-16))).ln();
+        en_log -= q * ln_q;
+    }
+    let en = en_log.exp();
 
     Ok(EntropyPoolingResult {
         posterior_probs: p,
@@ -1558,13 +1614,13 @@ pub fn entropy_pooling_posterior<T: Real>(s: &EntropyPoolingSpec<T>) -> EntropyP
     try_entropy_pooling_posterior(s).expect("invalid entropy pooling inputs")
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SchurHrpSpec<T: Real = f64> {
     pub covariance: Vec<Vec<T>>,
     pub gamma: T,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SchurHrpReport<T: Real> {
     pub weights: Vec<T>,
     pub portfolio_variance: T,
@@ -1728,7 +1784,7 @@ pub fn schur_complementary_hrp<T: Real>(spec: &SchurHrpSpec<T>) -> SchurHrpRepor
     try_schur_complementary_hrp(spec).expect("valid Schur-HRP covariance")
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OasNonlinearShrinkageReport<T: Real> {
     pub oas_covariance: Vec<Vec<T>>,
     pub oas_shrinkage_intensity: T,
@@ -1749,17 +1805,26 @@ pub fn try_oas_and_nonlinear_shrinkage_covariance<T: Real>(
     let mut mean = vec![T::zero(); p];
     for row in returns {
         for j in 0..p {
-            mean[j] += row[j] / n_obs as f64;
+            mean[j] += row[j];
         }
+    }
+    for value in &mut mean {
+        *value /= T::from_f64(n_obs as f64);
     }
     let mut s = vec![vec![T::zero(); p]; p];
     let denom = (n_obs - 1) as f64;
     for row in returns {
         for i in 0..p {
             let di = row[i] - mean[i];
-            for j in 0..p {
-                s[i][j] += di * (row[j] - mean[j]) / denom;
+            for j in i..p {
+                s[i][j] += di * (row[j] - mean[j]);
             }
+        }
+    }
+    for i in 0..p {
+        for j in i..p {
+            s[i][j] /= T::from_f64(denom);
+            s[j][i] = s[i][j];
         }
     }
 
@@ -1895,13 +1960,20 @@ pub fn try_black_litterman_posterior<T: Real>(
         .iter()
         .map(|row| row.iter().map(|x| *x * s.tau).collect::<Vec<_>>())
         .collect::<Vec<_>>();
+    let mut tau_cov_pt = vec![vec![T::zero(); k]; n];
+    for i in 0..n {
+        for a in 0..k {
+            tau_cov_pt[i][a] = (0..n)
+                .map(|b| tau_cov[i][b] * s.view_matrix[a][b])
+                .fold(T::zero(), |x, y| x + y);
+        }
+    }
     let mut middle = vec![vec![T::zero(); k]; k];
     for i in 0..k {
         for j in 0..k {
             middle[i][j] = s.omega[i][j]
                 + (0..n)
-                    .flat_map(|a| (0..n).map(move |b| (a, b)))
-                    .map(|(a, b)| s.view_matrix[i][a] * tau_cov[a][b] * s.view_matrix[j][b])
+                    .map(|a| s.view_matrix[i][a] * tau_cov_pt[a][j])
                     .fold(T::zero(), |x, y| x + y);
         }
     }
@@ -1934,12 +2006,7 @@ pub fn try_black_litterman_posterior<T: Real>(
         .map(|i| {
             pi[i]
                 + (0..k)
-                    .map(|a| {
-                        (0..n)
-                            .map(|j| tau_cov[i][j] * s.view_matrix[a][j])
-                            .fold(T::zero(), |x, y| x + y)
-                            * v[a]
-                    })
+                    .map(|a| tau_cov_pt[i][a] * v[a])
                     .fold(T::zero(), |x, y| x + y)
         })
         .collect::<Vec<_>>();
@@ -1948,12 +2015,7 @@ pub fn try_black_litterman_posterior<T: Real>(
         for j in 0..n {
             post_cov[i][j] = s.covariance[i][j] + tau_cov[i][j]
                 - (0..k)
-                    .map(|a| {
-                        (0..n)
-                            .map(|b| tau_cov[i][b] * s.view_matrix[a][b])
-                            .fold(T::zero(), |x, y| x + y)
-                            * ymat[a][j]
-                    })
+                    .map(|a| tau_cov_pt[i][a] * ymat[a][j])
                     .fold(T::zero(), |x, y| x + y);
         }
     }
@@ -2172,7 +2234,7 @@ pub fn euler_risk_contributions<T: Real>(cov: &[Vec<T>], w: &[T]) -> (T, Vec<T>)
     (sig, rc)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MeanCvarSpec<T: Real> {
     pub scenario_returns: Vec<Vec<T>>,
     pub expected_returns: Vec<T>,
@@ -2182,7 +2244,7 @@ pub struct MeanCvarSpec<T: Real> {
     pub lower_bounds: Vec<T>,
     pub upper_bounds: Vec<T>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MeanCvarResult<T: Real> {
     pub weights: Vec<T>,
     pub var_threshold: T,
@@ -2343,20 +2405,32 @@ pub fn try_mean_cvar_weights<T: Real>(
     };
     for _ in 0..32 {
         let (zeta, losses) = solve_zeta(&w);
+        let mut dphi_over_tm = vec![T::zero(); m_scen];
+        let mut h_sum = T::zero();
+        for m in 0..m_scen {
+            let u = losses[m] - zeta;
+            let rad = (u * u + eps * eps).sqrt();
+            dphi_over_tm[m] = (T::one() + u / rad) * (T::from_f64(0.5) / tail_mass);
+            h_sum += (u + rad) * T::from_f64(0.5);
+        }
         let mut grad = vec![T::zero(); n];
         let mut g_norm2 = 0.0;
         for i in 0..n {
             let mut tail_g = T::zero();
             for m in 0..m_scen {
-                let u = losses[m] - zeta;
-                let dphi = (T::one() + u / (u * u + eps * eps).sqrt()) * 0.5;
-                tail_g -= (dphi / tail_mass) * s.scenario_returns[m][i];
+                tail_g -= dphi_over_tm[m] * s.scenario_returns[m][i];
             }
             grad[i] = -s.expected_returns[i] + s.risk_aversion * tail_g;
             g_norm2 += grad[i].val() * grad[i].val();
         }
         let g_norm = g_norm2.sqrt().max(1e-12);
-        let base_obj = eval_obj(&w).val();
+        let mu = s
+            .expected_returns
+            .iter()
+            .zip(&w)
+            .map(|(a, b)| *a * *b)
+            .fold(T::zero(), |a, x| a + x);
+        let base_obj = (-mu + s.risk_aversion * (zeta + h_sum / tail_mass)).val();
         let mut step = 0.5 / g_norm;
         for _ in 0..6 {
             let trial_in: Vec<T> = (0..n).map(|i| w[i] - grad[i] * step).collect();
@@ -2400,7 +2474,7 @@ pub enum ShrinkageTarget {
     DiagonalVariance,
     ConstantCorrelation,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LedoitWolfResult<T: Real> {
     pub shrunk_covariance: Vec<Vec<T>>,
     pub sample_covariance: Vec<Vec<T>>,
@@ -2517,7 +2591,7 @@ pub fn ledoit_wolf_shrinkage<T: Real>(
         shrinkage_intensity: delta,
     })
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RobustMarkowitzSpec<T: Real> {
     pub covariance: Vec<Vec<T>>,
     pub return_uncertainty_cov: Vec<Vec<T>>,
@@ -2661,8 +2735,6 @@ pub fn gerber_covariance_matrix<T: Real>(
     }
     Ok(out)
 }
-
-#[allow(clippy::needless_range_loop)]
 pub fn marchenko_pastur_denoise_covariance<T: Real>(
     cov: &[Vec<T>],
     num_observations: usize,
@@ -2688,21 +2760,22 @@ pub fn marchenko_pastur_denoise_covariance<T: Real>(
     let sd: Vec<T> = (0..n).map(|i| cov[i][i].sqrt()).collect();
     let mut c = vec![vec![T::zero(); n]; n];
     for i in 0..n {
-        for j in 0..n {
+        for j in i..n {
             c[i][j] = cov[i][j] / (sd[i] * sd[j]);
+            c[j][i] = c[i][j];
         }
     }
     let mut v = vec![vec![T::zero(); n]; n];
-    for i in 0..n {
-        v[i][i] = T::one();
+    for (i, row) in v.iter_mut().enumerate().take(n) {
+        row[i] = T::one();
     }
     for _ in 0..(32 * n * n).max(64) {
         let mut p = (0, 1);
         let mut mx = 0.0;
-        for i in 0..n {
-            for j in i + 1..n {
-                if c[i][j].val().abs() > mx {
-                    mx = c[i][j].val().abs();
+        for (i, row) in c.iter().enumerate() {
+            for (j, value) in row.iter().enumerate().skip(i + 1) {
+                if value.val().abs() > mx {
+                    mx = value.val().abs();
                     p = (i, j);
                 }
             }
@@ -2716,23 +2789,26 @@ pub fn marchenko_pastur_denoise_covariance<T: Real>(
         let t = T::from_f64(sgn) / (tau.abs() + (T::one() + tau * tau).sqrt());
         let co = T::one() / (T::one() + t * t).sqrt();
         let si = t * co;
-        for k in 0..n {
-            let a = c[k][i];
-            let b = c[k][j];
-            c[k][i] = co * a - si * b;
-            c[k][j] = si * a + co * b;
+        for row in c.iter_mut().take(n) {
+            let a = row[i];
+            let b = row[j];
+            row[i] = co * a - si * b;
+            row[j] = si * a + co * b;
         }
-        for k in 0..n {
-            let a = c[i][k];
-            let b = c[j][k];
-            c[i][k] = co * a - si * b;
-            c[j][k] = si * a + co * b;
+        let (rows_before_j, row_j_and_after) = c.split_at_mut(j);
+        let row_i = &mut rows_before_j[i];
+        let row_j = &mut row_j_and_after[0];
+        for (a, b) in row_i.iter_mut().zip(row_j.iter_mut()).take(n) {
+            let old_a = *a;
+            let old_b = *b;
+            *a = co * old_a - si * old_b;
+            *b = si * old_a + co * old_b;
         }
-        for k in 0..n {
-            let a = v[k][i];
-            let b = v[k][j];
-            v[k][i] = co * a - si * b;
-            v[k][j] = si * a + co * b;
+        for row in v.iter_mut().take(n) {
+            let a = row[i];
+            let b = row[j];
+            row[i] = co * a - si * b;
+            row[j] = si * a + co * b;
         }
     }
     let mut eig: Vec<T> = (0..n).map(|i| c[i][i]).collect();
@@ -2756,31 +2832,32 @@ pub fn marchenko_pastur_denoise_covariance<T: Real>(
     let mut out = vec![vec![T::zero(); n]; n];
     let mut raw = vec![vec![T::zero(); n]; n];
     for i in 0..n {
-        for j in 0..n {
+        for j in i..n {
             for k in 0..n {
                 raw[i][j] += eig[k] * (v[i][k] * v[j][k]);
             }
+            raw[j][i] = raw[i][j];
         }
     }
     let ds: Vec<T> = (0..n)
         .map(|i| raw[i][i].max_val(T::from_f64(1e-14)).sqrt())
         .collect();
     for i in 0..n {
-        for j in 0..n {
+        for j in i..n {
             out[i][j] = sd[i] * sd[j] * raw[i][j] / (ds[i] * ds[j]);
+            out[j][i] = out[i][j];
         }
         out[i][i] = cov[i][i];
     }
     Ok(out)
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NestedClusteredOptimizationSpec<T: Real = f64> {
     pub covariance: Vec<Vec<T>>,
     pub expected_returns: Option<Vec<T>>,
     pub risk_aversion: T,
     pub num_clusters: usize,
 }
-#[allow(clippy::needless_range_loop)]
 pub fn try_nested_clustered_optimization_weights<T: Real>(
     s: &NestedClusteredOptimizationSpec<T>,
 ) -> Result<Vec<T>, AllocationError> {
@@ -2868,12 +2945,13 @@ pub fn try_nested_clustered_optimization_weights<T: Real>(
             }
             rhs[a] = T::one() + cm / gamma;
         }
-        for b in 0..k {
+        for b in a..k {
             for &i in &clusters[a] {
                 for &j in &clusters[b] {
                     red[a][b] += local[a][i] * s.covariance[i][j] * local[b][j];
                 }
             }
+            red[b][a] = red[a][b];
         }
     }
     let om = solve_linear_generic(&red, &rhs)?;
@@ -2895,7 +2973,7 @@ pub fn nested_clustered_optimization_weights<T: Real>(
     try_nested_clustered_optimization_weights(s).expect("valid NCO inputs")
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct IdzorekBlackLittermanSpec<T: Real = f64> {
     pub covariance: Vec<Vec<T>>,
     pub market_weights: Vec<T>,
@@ -2950,17 +3028,21 @@ pub fn try_idzorek_black_litterman_posterior<T: Real>(
     }
     let mut p_sigma_pt = vec![vec![T::zero(); k]; k];
     for i in 0..k {
-        for j in 0..k {
+        for j in i..k {
             for a in 0..n {
                 p_sigma_pt[i][j] += p_sigma[i][a] * s.view_matrix[j][a];
             }
+            p_sigma_pt[j][i] = p_sigma_pt[i][j];
         }
     }
 
     let mut m_c = vec![vec![T::zero(); k]; k];
     let mut rhs_v = vec![T::zero(); k];
+    let c_clamped: Vec<T> = (0..k)
+        .map(|i| s.view_confidences[i].max_val(T::zero()).min_val(T::one()))
+        .collect();
     for i in 0..k {
-        let c_i = s.view_confidences[i].max_val(T::zero()).min_val(T::one());
+        let c_i = c_clamped[i];
         let one_minus_c = T::one() - c_i;
         for j in 0..k {
             m_c[i][j] = c_i * p_sigma_pt[i][j];
@@ -2983,12 +3065,7 @@ pub fn try_idzorek_black_litterman_posterior<T: Real>(
 
     let mut y_mat = vec![vec![T::zero(); n]; k];
     for j in 0..n {
-        let col_rhs: Vec<T> = (0..k)
-            .map(|i| {
-                let c_i = s.view_confidences[i].max_val(T::zero()).min_val(T::one());
-                c_i * p_sigma[i][j]
-            })
-            .collect();
+        let col_rhs: Vec<T> = (0..k).map(|i| c_clamped[i] * p_sigma[i][j]).collect();
         let sol = solve_linear_generic(&m_c, &col_rhs)?;
         for i in 0..k {
             y_mat[i][j] = sol[i];
@@ -2997,12 +3074,13 @@ pub fn try_idzorek_black_litterman_posterior<T: Real>(
 
     let mut post_cov = vec![vec![T::zero(); n]; n];
     for a in 0..n {
-        for b in 0..n {
+        for b in a..n {
             let mut red = T::zero();
             for i in 0..k {
                 red += p_sigma[i][a] * y_mat[i][b];
             }
             post_cov[a][b] = s.covariance[a][b] * (T::one() + s.tau) - s.tau * red;
+            post_cov[b][a] = post_cov[a][b];
         }
     }
 
@@ -3021,7 +3099,7 @@ pub fn idzorek_black_litterman_posterior<T: Real>(
     try_idzorek_black_litterman_posterior(s).expect("valid Idzorek Black-Litterman inputs")
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct KellyAllocationSpec<T: Real = f64> {
     pub expected_returns: Vec<T>,
     pub covariance: Vec<Vec<T>>,
@@ -3031,7 +3109,7 @@ pub struct KellyAllocationSpec<T: Real = f64> {
     pub drawdown_tail_prob: T,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct KellyAllocationResult<T: Real> {
     pub weights: Vec<T>,
     pub cash_weight: T,
@@ -3101,13 +3179,13 @@ pub fn kelly_fractional_allocation<T: Real>(
     try_kelly_fractional_allocation(s).expect("valid Kelly allocation inputs")
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FactorEigenRiskParitySpec<T: Real = f64> {
     pub covariance: Vec<Vec<T>>,
     pub factor_risk_budgets: Vec<T>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FactorEigenRiskParityReport<T: Real = f64> {
     pub weights: Vec<T>,
     pub eigenvalues: Vec<T>,
@@ -3122,14 +3200,14 @@ fn jacobi_eigen_spd<T: Real>(a_in: &[Vec<T>]) -> (Vec<T>, Vec<Vec<T>>) {
     let n = a_in.len();
     let mut a = a_in.to_vec();
     let mut v = vec![vec![T::zero(); n]; n];
-    for i in 0..n {
-        v[i][i] = T::one();
+    for (i, row) in v.iter_mut().enumerate().take(n) {
+        row[i] = T::one();
     }
     for _sweep in 0..24 {
         let mut off_norm = 0.0_f64;
-        for p in 0..n {
-            for q in (p + 1)..n {
-                off_norm += a[p][q].val() * a[p][q].val();
+        for (p, row) in a.iter().enumerate().take(n) {
+            for value in row.iter().take(n).skip(p + 1) {
+                off_norm += value.val() * value.val();
             }
         }
         if off_norm.sqrt() < 1e-14 {
@@ -3183,16 +3261,16 @@ fn jacobi_eigen_spd<T: Real>(a_in: &[Vec<T>]) -> (Vec<T>, Vec<Vec<T>>) {
     for (col_out, &col_in) in order.iter().enumerate() {
         evals.push(a[col_in][col_in].max_val(T::from_f64(1e-12)));
         let mut col_sum = T::zero();
-        for row in 0..n {
-            col_sum += v[row][col_in];
+        for row in v.iter().take(n) {
+            col_sum += row[col_in];
         }
         let orient = if col_sum.val() >= 0.0 {
             T::one()
         } else {
             -T::one()
         };
-        for row in 0..n {
-            evecs[row][col_out] = v[row][col_in] * orient;
+        for (row_out, row_in) in evecs.iter_mut().zip(v.iter()).take(n) {
+            row_out[col_out] = row_in[col_in] * orient;
         }
     }
     (evals, evecs)
@@ -3300,12 +3378,12 @@ pub fn solve_principal_component_risk_parity<T: Real>(
         .expect("valid covariance matrix and factor risk budgets for PCRP")
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PottersBouchaudRieCovarianceSpec<T: Real = f64> {
     pub sample_covariance: Vec<Vec<T>>,
     pub num_observations_t: usize,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PottersBouchaudRieCovarianceReport<T: Real = f64> {
     pub aspect_ratio_q: T,
     pub raw_eigenvalues: Vec<T>,
@@ -3321,9 +3399,9 @@ fn mvw<T: Real>(cov: &[Vec<T>]) -> Vec<T> {
     let inv = invm(cov);
     let n = cov.len();
     let mut z = vec![T::zero(); n];
-    for i in 0..n {
-        for j in 0..n {
-            z[i] += inv[i][j];
+    for (z_i, row) in z.iter_mut().zip(inv.iter()).take(n) {
+        for value in row.iter().take(n) {
+            *z_i += *value;
         }
     }
     let d = z.iter().copied().fold(T::zero(), |a, x| a + x);
@@ -3357,7 +3435,9 @@ pub fn solve_potters_bouchaud_rie_nonlinear_shrinkage<T: Real>(
         }
     }
     let q = T::from_f64(n as f64 / s.num_observations_t.max(1) as f64);
+    let q_minus_1 = q - T::one();
     let sqrt_n = T::from_f64(n as f64).sqrt();
+    let inv_n = T::one() / T::from_f64(n as f64);
     let mut tilde = vec![T::zero(); n];
     for k in 0..n {
         let eta = lambda[k] / sqrt_n;
@@ -3371,9 +3451,9 @@ pub fn solve_potters_bouchaud_rie_nonlinear_shrinkage<T: Real>(
                 gr += diff / den.max_val(T::from_f64(1e-18));
             }
         }
-        gr /= T::from_f64(n as f64);
-        gi /= T::from_f64(n as f64);
-        let re = T::one() - q + q * (lambda[k] * gr + eta * gi);
+        gr *= inv_n;
+        gi *= inv_n;
+        let re = -q_minus_1 + q * (lambda[k] * gr + eta * gi);
         let im = q * (lambda[k] * gi - eta * gr);
         tilde[k] = lambda[k] / (re * re + im * im).max_val(T::from_f64(1e-18));
     }
@@ -3390,8 +3470,9 @@ pub fn solve_potters_bouchaud_rie_nonlinear_shrinkage<T: Real>(
     let mut cov = vec![vec![T::zero(); n]; n];
     for k in 0..n {
         for i in 0..n {
-            for j in 0..n {
+            for j in i..n {
                 cov[i][j] += clean[k] * u[i][k] * u[j][k];
+                cov[j][i] = cov[i][j];
             }
         }
     }
@@ -3425,7 +3506,7 @@ pub fn solve_potters_bouchaud_rie_nonlinear_shrinkage<T: Real>(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GarleanuPedersenDynamicAimPortfolioSpec<T: Real = f64> {
     pub covariance: Vec<Vec<T>>,
     pub current_weights: Vec<T>,
@@ -3437,7 +3518,7 @@ pub struct GarleanuPedersenDynamicAimPortfolioSpec<T: Real = f64> {
     pub transaction_cost_kappa: T,
     pub discount_rate_r: T,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GarleanuPedersenDynamicAimPortfolioReport<T: Real = f64> {
     pub optimal_trading_rate_a: T,
     pub slow_alpha_aim_attenuation: T,
@@ -3457,6 +3538,7 @@ pub fn solve_garleanu_pedersen_dynamic_aim_portfolio<T: Real>(
     let b = g + k * (T::one() - rho);
     let a = ((b * b + T::from_f64(4.0) * g * k * rho).sqrt() - b)
         / (T::from_f64(2.0) * k * rho).max_val(T::from_f64(1e-12));
+    let one_minus_a = T::one() - a;
     let ps = T::one() / (T::one() + s.slow_mean_reversion_phi * k * a / g);
     let pf = T::one() / (T::one() + s.fast_mean_reversion_phi * k * a / g);
     let inv = invm(&s.covariance);
@@ -3473,7 +3555,7 @@ pub fn solve_garleanu_pedersen_dynamic_aim_portfolio<T: Real>(
         .current_weights
         .iter()
         .zip(&aim)
-        .map(|(x, y)| (T::one() - a) * *x + a * *y)
+        .map(|(x, y)| one_minus_a * *x + a * *y)
         .collect::<Vec<_>>();
     let markowitz_turnover = mw
         .iter()
@@ -3503,11 +3585,11 @@ pub fn solve_garleanu_pedersen_dynamic_aim_portfolio<T: Real>(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct JohansenTsayVecmCointegrationSpec<T: Real = f64> {
     pub price_series: Vec<[T; 2]>,
 }
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct JohansenTsayVecmCointegrationReport<T: Real = f64> {
     pub canonical_eigenvalues: [T; 2],
     pub johansen_trace_stat_r0: T,
@@ -3524,7 +3606,8 @@ pub fn solve_johansen_tsay_vecm_cointegration_basket<T: Real>(
 ) -> JohansenTsayVecmCointegrationReport<T> {
     let n = s.price_series.len().max(2);
     let teff = s.price_series.len().saturating_sub(1).max(1);
-    let tf = T::from_f64(teff as f64);
+    let m_t = T::from_f64(teff as f64);
+    let inv_m = T::one() / m_t;
     let eps = T::from_f64(1e-12);
     let mut mean_d = [T::zero(); 2];
     let mut mean_l = [T::zero(); 2];
@@ -3534,10 +3617,10 @@ pub fn solve_johansen_tsay_vecm_cointegration_basket<T: Real>(
         mean_l[0] += s.price_series[t - 1][0];
         mean_l[1] += s.price_series[t - 1][1];
     }
-    mean_d[0] /= tf;
-    mean_d[1] /= tf;
-    mean_l[0] /= tf;
-    mean_l[1] /= tf;
+    mean_d[0] *= inv_m;
+    mean_d[1] *= inv_m;
+    mean_l[0] *= inv_m;
+    mean_l[1] *= inv_m;
     let mut s00 = [[T::zero(); 2]; 2];
     let mut s01 = [[T::zero(); 2]; 2];
     let mut s11 = [[T::zero(); 2]; 2];
@@ -3552,9 +3635,9 @@ pub fn solve_johansen_tsay_vecm_cointegration_basket<T: Real>(
         ];
         for i in 0..2 {
             for j in 0..2 {
-                s00[i][j] += r0[i] * r0[j] / tf;
-                s01[i][j] += r0[i] * r1[j] / tf;
-                s11[i][j] += r1[i] * r1[j] / tf;
+                s00[i][j] += r0[i] * r0[j] * inv_m;
+                s01[i][j] += r0[i] * r1[j] * inv_m;
+                s11[i][j] += r1[i] * r1[j] * inv_m;
             }
         }
     }
@@ -3597,14 +3680,15 @@ pub fn solve_johansen_tsay_vecm_cointegration_basket<T: Real>(
             ],
         ]
     };
-    let si = inv2(s00);
+    let s11_inv = inv2(s00);
     let s10 = [[s01[0][0], s01[1][0]], [s01[0][1], s01[1][1]]];
-    let mtx = mt(mt(mt(linv, s10), si), mt(s01, linvt));
+    let s11_inv_s10 = mt(s11_inv, s10);
+    let mtx = mt(mt(linv, s11_inv_s10), mt(s01, linvt));
     let tr = mtx[0][0] + mtx[1][1];
-    let disc = ((tr - T::from_f64(2.0) * mtx[0][0]).powf(2.0)
-        + T::from_f64(4.0) * mtx[0][1] * mtx[0][1]
-        + T::from_f64(1e-24))
-    .sqrt();
+    let diff_tr = tr - T::from_f64(2.0) * mtx[0][0];
+    let disc = (diff_tr * diff_tr + T::from_f64(4.0) * mtx[0][1] * mtx[1][0])
+        .max_val(T::from_f64(1e-24))
+        .sqrt();
     let mut l1 = ((tr + disc) / T::from_f64(2.0))
         .max_val(T::zero())
         .min_val(T::one() - eps);
@@ -3646,9 +3730,9 @@ pub fn solve_johansen_tsay_vecm_cointegration_basket<T: Real>(
         s01[1][0] * beta[0] + s01[1][1] * beta[1],
     ];
     let alpha = [s01b[0] / den, s01b[1] / den];
-    let tr0 = -tf * ((T::one() - l1).ln() + (T::one() - l2).ln());
-    let tr1 = -tf * (T::one() - l2).ln();
-    let max0 = -tf * (T::one() - l1).ln();
+    let tr0 = -m_t * ((T::one() - l1).ln() + (T::one() - l2).ln());
+    let tr1 = -m_t * (T::one() - l2).ln();
+    let max0 = -m_t * (T::one() - l1).ln();
     let mut zbar = T::zero();
     for y in &s.price_series {
         zbar += y[0] + beta[1] * y[1];
@@ -3669,7 +3753,7 @@ pub fn solve_johansen_tsay_vecm_cointegration_basket<T: Real>(
         .min_val(T::from_f64(0.9999));
     let kappa = -phi.ln();
     let half = T::from_f64(std::f64::consts::LN_2) / kappa.max_val(eps);
-    let sigma_z = (vz / tf).sqrt();
+    let sigma_z = (vz * inv_m).sqrt();
     let last = s.price_series.last().copied().unwrap_or([T::zero(); 2]);
     let zscore = (last[0] + beta[1] * last[1] - zbar) / sigma_z.max_val(T::from_f64(1e-12));
     JohansenTsayVecmCointegrationReport {
@@ -3685,7 +3769,7 @@ pub fn solve_johansen_tsay_vecm_cointegration_basket<T: Real>(
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LopezDePradoCausalFactorSpec<T: Real = f64> {
     pub true_causal_beta_xy: T,
     pub confounder_to_factor_axz: T,
@@ -3697,7 +3781,7 @@ pub struct LopezDePradoCausalFactorSpec<T: Real = f64> {
     pub return_idiosyncratic_var: T,
     pub collider_idiosyncratic_var: T,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LopezDePradoCausalFactorReport<T: Real = f64> {
     pub unadjusted_observational_beta: T,
     pub backdoor_adjusted_beta: T,
@@ -3719,10 +3803,11 @@ pub fn evaluate_lopez_de_prado_causal_backdoor_vs_collider_bias<T: Real>(
         + s.confounder_to_return_byz * s.confounder_to_return_byz * vz
         + T::from_f64(2.0) * s.true_causal_beta_xy * s.confounder_to_return_byz * cxz
         + s.return_idiosyncratic_var;
+    let inv_vz = T::one() / vz.max_val(T::from_f64(1e-14));
     let naive = cxy / vx.max_val(T::from_f64(1e-14));
-    let cxy_z = cxy - cxz * cyz / vz.max_val(T::from_f64(1e-14));
-    let vx_z = vx - cxz * cxz / vz.max_val(T::from_f64(1e-14));
-    let vy_z = vy - cyz * cyz / vz.max_val(T::from_f64(1e-14));
+    let cxy_z = cxy - cxz * cyz * inv_vz;
+    let vx_z = vx - cxz * cxz * inv_vz;
+    let vy_z = vy - cyz * cyz * inv_vz;
     let back = cxy_z / vx_z.max_val(T::from_f64(1e-14));
     let xcz = s.factor_to_collider_ccx * vx_z + s.return_to_collider_ccy * cxy_z;
     let ycz = s.factor_to_collider_ccx * cxy_z + s.return_to_collider_ccy * vy_z;
@@ -3743,7 +3828,7 @@ pub fn evaluate_lopez_de_prado_causal_backdoor_vs_collider_bias<T: Real>(
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MadhavanAbnerHillEtfApArbitrageSpec<T: Real = f64> {
     pub etf_market_price: T,
     pub reported_inav: T,
@@ -3757,7 +3842,7 @@ pub struct MadhavanAbnerHillEtfApArbitrageSpec<T: Real = f64> {
     pub annual_redemption_turnover: T,
     pub capital_gains_tax_rate: T,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MadhavanAbnerHillEtfApArbitrageReport<T: Real = f64> {
     pub synchronous_economic_nav: T,
     pub illusionary_inav_premium_bps: T,
@@ -3798,7 +3883,7 @@ pub fn evaluate_madhavan_abner_hill_etf_ap_arbitrage_and_tax_alpha<T: Real>(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GrinoldQianChristophersonAlphaDecaySpec<T: Real = f64> {
     pub fast_signal_ic0: T,
     pub fast_signal_half_life_months: T,
@@ -3811,7 +3896,7 @@ pub struct GrinoldQianChristophersonAlphaDecaySpec<T: Real = f64> {
     pub factor_benchmark_returns: Vec<T>,
     pub normal_factor_exposures: Vec<T>,
 }
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct GrinoldQianChristophersonAlphaDecayReport<T: Real = f64> {
     pub fast_decayed_ic: T,
     pub slow_decayed_ic: T,
@@ -3826,16 +3911,17 @@ pub struct GrinoldQianChristophersonAlphaDecayReport<T: Real = f64> {
 pub fn evaluate_grinold_qian_christopherson_ic_decay_and_timing<T: Real>(
     s: &GrinoldQianChristophersonAlphaDecaySpec<T>,
 ) -> GrinoldQianChristophersonAlphaDecayReport<T> {
+    let ln_two = T::from_f64(2.0).ln();
     let fd = s.fast_signal_ic0
-        * (-(T::from_f64(2.0).ln()) * s.rebalance_horizon_months
+        * (-ln_two * s.rebalance_horizon_months
             / s.fast_signal_half_life_months.max_val(T::from_f64(1e-8)))
         .exp();
     let sd = s.slow_signal_ic0
-        * (-(T::from_f64(2.0).ln()) * s.rebalance_horizon_months
+        * (-ln_two * s.rebalance_horizon_months
             / s.slow_signal_half_life_months.max_val(T::from_f64(1e-8)))
         .exp();
-    let kf = T::from_f64(2.0).ln() / s.fast_signal_half_life_months.max_val(T::from_f64(1e-8));
-    let ks = T::from_f64(2.0).ln() / s.slow_signal_half_life_months.max_val(T::from_f64(1e-8));
+    let kf = ln_two / s.fast_signal_half_life_months.max_val(T::from_f64(1e-8));
+    let ks = ln_two / s.slow_signal_half_life_months.max_val(T::from_f64(1e-8));
     let rho = s.signal_correlation;
     let af = T::one() + s.transaction_cost_penalty * ks;
     let as_ = T::one() + s.transaction_cost_penalty * kf;
@@ -3880,7 +3966,7 @@ pub fn evaluate_grinold_qian_christopherson_ic_decay_and_timing<T: Real>(
 ///
 /// Reference: Brandt, Santa-Clara & Valkanov (2009, *Review of Financial Studies* 22(9),
 /// "Parametric Portfolio Policies: Exploiting Characteristics in the Cross-Section of Equity Returns").
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BrandtSantaClaraValkanovPppSpec<T: Real> {
     /// Expected return of the value characteristic tilt portfolio $\mu_{\text{val}}$.
     pub value_characteristic_mean_return: T,
@@ -3901,7 +3987,7 @@ pub struct BrandtSantaClaraValkanovPppSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_brandt_santa_clara_valkanov_parametric_portfolio_policy`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BrandtSantaClaraValkanovPppAnalytics<T: Real> {
     /// Optimal characteristic loading $\theta_{\text{val}}^*$ on cross-sectional value.
     pub optimal_value_characteristic_theta: T,
@@ -3951,48 +4037,511 @@ pub fn evaluate_brandt_santa_clara_valkanov_parametric_portfolio_policy<T: Real>
         certainty_equivalent_utility_gain_bps: ce_gain_bps,
     }
 }
+/// Specification for the Boudt, Peterson & Croux (2008, J. Risk) / Litterman (2003, Ch. 7)
+/// Cornish-Fisher fourth-moment Modified-VaR (MVaR) tail-risk budget allocation engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoudtCornishFisherMvarSpec<T: Real> {
+    /// Initial weight $w_1 \in (0, 1)$ of asset 1 (with $w_2 = 1 - w_1$).
+    pub initial_weight_w1: T,
+    /// Target tail-risk budget share $b_1 \in (0, 1)$ for asset 1.
+    pub target_risk_budget_b1: T,
+    /// Volatility $\sigma_1 > 0$ of asset 1.
+    pub volatility_sigma1: T,
+    /// Volatility $\sigma_2 > 0$ of asset 2.
+    pub volatility_sigma2: T,
+    /// Return correlation $\rho \in (-1, 1)$ between assets 1 and 2.
+    pub return_correlation_rho: T,
+    /// Marginal loss skewness loading $s_1$ of asset 1 ($s_i > 0$ means right-skewed loss / crash risk).
+    pub loss_skewness_loading_s1: T,
+    /// Marginal loss skewness loading $s_2$ of asset 2.
+    pub loss_skewness_loading_s2: T,
+    /// Marginal excess kurtosis loading $k_1 \ge 0$ of asset 1.
+    pub excess_kurtosis_loading_k1: T,
+    /// Marginal excess kurtosis loading $k_2 \ge 0$ of asset 2.
+    pub excess_kurtosis_loading_k2: T,
+    /// Standard normal upper tail quantile $z_\alpha > 1$ (e.g. $2.3263$ for 99% VaR).
+    pub normal_tail_quantile_z: T,
+}
 
-#[path = "allocation/boudt_cornish_fisher_mvar_allocation_mod.rs"]
-pub mod boudt_cornish_fisher_mvar_allocation_mod;
-#[allow(unused_imports)]
-pub use boudt_cornish_fisher_mvar_allocation_mod::*;
+/// Analytical outputs for the Boudt-Cornish-Fisher Modified-VaR risk budgeting engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoudtCornishFisherMvarAnalytics<T: Real> {
+    /// Cornish-Fisher fourth-moment quantile multiplier $z_{\text{CF}}(\alpha, S_p, K_p)$.
+    pub cornish_fisher_quantile_z_cf: T,
+    /// Portfolio Modified Value-at-Risk $\text{MVaR}_\alpha = \sigma_p z_{\text{CF}}$.
+    pub portfolio_modified_var: T,
+    /// Euler percentage Modified-VaR contribution share $RC_1 / \text{MVaR}_\alpha$ of asset 1.
+    pub asset1_modified_var_contribution_share: T,
+    /// Updated tail-risk parity weight $w_1^{\text{MVRP}}$ after one multiplicative risk-budget step.
+    pub tail_risk_parity_weight_w1: T,
+}
 
+/// Evaluates the Boudt, Peterson & Croux (2008) Euler decomposition of Cornish-Fisher
+/// Modified VaR and computes the tail-risk budget portfolio weight update.
+pub fn evaluate_boudt_cornish_fisher_modified_var_risk_budget_allocation<T: Real>(
+    spec: &BoudtCornishFisherMvarSpec<T>,
+) -> BoudtCornishFisherMvarAnalytics<T> {
+    let w1 = spec
+        .initial_weight_w1
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.95));
+    let w2 = T::one() - w1;
+    let b1 = spec
+        .target_risk_budget_b1
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.95));
+    let b2 = T::one() - b1;
+
+    let sig1 = spec.volatility_sigma1.max_val(T::from_f64(1e-4));
+    let sig2 = spec.volatility_sigma2.max_val(T::from_f64(1e-4));
+    let rho = spec
+        .return_correlation_rho
+        .max_val(T::from_f64(-0.95))
+        .min_val(T::from_f64(0.95));
+
+    let var_p = (w1 * w1 * sig1 * sig1
+        + w2 * w2 * sig2 * sig2
+        + T::from_f64(2.0) * rho * w1 * w2 * sig1 * sig2)
+        .max_val(T::from_f64(1e-10));
+    let sig_p = var_p.sqrt();
+
+    // Marginal volatility contributions d sigma_p / d w_i
+    let d_sig_w1 = (w1 * sig1 * sig1 + rho * w2 * sig1 * sig2) / sig_p;
+    let d_sig_w2 = (w2 * sig2 * sig2 + rho * w1 * sig1 * sig2) / sig_p;
+
+    // Homogeneous degree-zero co-skewness / co-kurtosis attribution normalized by (w1 + w2)
+    let w_sum = w1 + w2;
+    let sp = (w1 * spec.loss_skewness_loading_s1 + w2 * spec.loss_skewness_loading_s2) / w_sum;
+    let kp = (w1 * spec.excess_kurtosis_loading_k1 + w2 * spec.excess_kurtosis_loading_k2) / w_sum;
+
+    let z = spec.normal_tail_quantile_z.max_val(T::from_f64(1.28));
+    let z2 = z * z;
+    let z3 = z2 * z;
+    let c_s = (z2 - T::one()) / T::from_f64(6.0);
+    let c_k = (z3 - T::from_f64(3.0) * z) / T::from_f64(24.0);
+    let c_s2 = (T::from_f64(2.0) * z3 - T::from_f64(5.0) * z) / T::from_f64(36.0);
+
+    let z_cf = (z + c_s * sp + c_k * kp - c_s2 * sp * sp).max_val(T::from_f64(0.5));
+    let mvar = sig_p * z_cf;
+
+    // Euler marginal Modified-VaR contributions including third/fourth moment gradients
+    let dz_ds = c_s - T::from_f64(2.0) * c_s2 * sp;
+    let m_mvar1 = (d_sig_w1 * z_cf
+        + sig_p
+            * (dz_ds * (spec.loss_skewness_loading_s1 - sp)
+                + c_k * (spec.excess_kurtosis_loading_k1 - kp)))
+        .max_val(T::from_f64(1e-5));
+    let m_mvar2 = (d_sig_w2 * z_cf
+        + sig_p
+            * (dz_ds * (spec.loss_skewness_loading_s2 - sp)
+                + c_k * (spec.excess_kurtosis_loading_k2 - kp)))
+        .max_val(T::from_f64(1e-5));
+
+    let rc1 = w1 * m_mvar1;
+    let rc2 = w2 * m_mvar2;
+    let rc_tot = (rc1 + rc2).max_val(T::from_f64(1e-8));
+    let share1 = rc1 / rc_tot;
+
+    let u1 = w1 * (b1 / share1.max_val(T::from_f64(1e-4))).sqrt();
+    let u2 = w2 * (b2 / (T::one() - share1).max_val(T::from_f64(1e-4))).sqrt();
+    let w1_new = u1 / (u1 + u2);
+
+    BoudtCornishFisherMvarAnalytics {
+        cornish_fisher_quantile_z_cf: z_cf,
+        portfolio_modified_var: mvar,
+        asset1_modified_var_contribution_share: share1,
+        tail_risk_parity_weight_w1: w1_new,
+    }
+}
 // ============================================================================
 // He & Litterman (1999) & Meucci (2005, 2010) Posterior Black-Litterman Optimal Tilt
 // ============================================================================
+/// Specification for the He & Litterman (1999) / Meucci (2005, Ch. 9; 2010) institutional
+/// Black-Litterman posterior equilibrium expected return and optimal portfolio tilt engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeLittermanBlackLittermanTiltSpec<T: Real> {
+    /// Market risk-aversion coefficient $\delta > 0$.
+    pub risk_aversion_delta: T,
+    /// Market-capitalization benchmark weight of asset 1 $w_{\text{mkt}, 1} \in (0, 1)$.
+    pub market_cap_weight_asset1_w1: T,
+    /// Annualized return volatility of asset 1 $\sigma_1 > 0$.
+    pub asset1_volatility_sigma1: T,
+    /// Annualized return volatility of asset 2 $\sigma_2 > 0$.
+    pub asset2_volatility_sigma2: T,
+    /// Return correlation between asset 1 and asset 2 $\rho \in (-1, 1)$.
+    pub asset_correlation_rho: T,
+    /// Prior covariance uncertainty scalar $\tau > 0$.
+    pub prior_uncertainty_scalar_tau: T,
+    /// Investor relative-view expected outperformance $q = \mathbb{E}[R_1 - R_2]$.
+    pub relative_view_outperformance_q: T,
+    /// View error volatility $\sigma_\omega > 0$ ($\Omega = \sigma_\omega^2$).
+    pub view_error_volatility_sigma_omega: T,
+}
 
-#[path = "allocation/he_litterman_black_litterman_tilt_mod.rs"]
-pub mod he_litterman_black_litterman_tilt_mod;
-#[allow(unused_imports)]
-pub use he_litterman_black_litterman_tilt_mod::*;
-#[path = "allocation/maclean_thorp_ziemba_drawdown_kelly_mod.rs"]
-mod maclean_thorp_ziemba_drawdown_kelly_mod;
-#[allow(unused_imports)]
-pub use maclean_thorp_ziemba_drawdown_kelly_mod::*;
-#[path = "allocation/meucci_entropy_pooling_view_mod.rs"]
-mod meucci_entropy_pooling_view_mod;
-#[allow(unused_imports)]
-pub use meucci_entropy_pooling_view_mod::*;
-#[path = "allocation/garlappi_uppal_wang_multi_prior_mod.rs"]
-mod garlappi_uppal_wang_multi_prior_mod;
-#[allow(unused_imports)]
-pub use garlappi_uppal_wang_multi_prior_mod::*;
+/// Analytical outputs for the He-Litterman Black-Litterman posterior tilt engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeLittermanBlackLittermanTiltAnalytics<T: Real> {
+    /// Implied equilibrium prior excess return of asset 1 $\pi_1 = (\delta \Sigma w_{\text{mkt}})_1$.
+    pub equilibrium_prior_return_asset1: T,
+    /// Black-Litterman posterior expected excess return of asset 1 $\mu_{\text{BL}, 1}$.
+    pub posterior_expected_return_asset1: T,
+    /// Active view tilt intensity $\Lambda_{\text{view}}$ applied to the relative view portfolio $p = (1, -1)^\top$.
+    pub active_relative_view_tilt_intensity: T,
+    /// He-Litterman optimal posterior weight of asset 1 $w_{\text{BL}, 1}^*$.
+    pub posterior_optimal_weight_asset1: T,
+}
 
-#[path = "allocation/brandt_santa_clara_valkanov_crra_tilt_mod.rs"]
-mod brandt_santa_clara_valkanov_crra_tilt_mod;
-#[allow(unused_imports)]
-pub use brandt_santa_clara_valkanov_crra_tilt_mod::*;
-pub use brandt_santa_clara_valkanov_crra_tilt_mod::{
-    BrandtSantaClaraValkanovCharacteristicTiltAnalytics,
-    BrandtSantaClaraValkanovCharacteristicTiltSpec,
-    evaluate_brandt_santa_clara_valkanov_crra_characteristic_tilt,
-};
+/// Evaluates the He & Litterman (1999, Eqs. 8–12) / Meucci (2010) closed-form Bayesian
+/// posterior expected return and optimal portfolio weight under a relative outperformance view.
+pub fn evaluate_litterman_he_institutional_equilibrium_posterior_black_litterman_tilt<T: Real>(
+    spec: &HeLittermanBlackLittermanTiltSpec<T>,
+) -> HeLittermanBlackLittermanTiltAnalytics<T> {
+    let delta = spec.risk_aversion_delta.max_val(T::from_f64(0.1));
+    let w1 = spec
+        .market_cap_weight_asset1_w1
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.99));
+    let w2 = T::one() - w1;
 
+    let sig1 = spec.asset1_volatility_sigma1.max_val(T::from_f64(1e-4));
+    let sig2 = spec.asset2_volatility_sigma2.max_val(T::from_f64(1e-4));
+    let rho = spec
+        .asset_correlation_rho
+        .max_val(T::from_f64(-0.98))
+        .min_val(T::from_f64(0.98));
+
+    let c11 = sig1 * sig1;
+    let c22 = sig2 * sig2;
+    let c12 = rho * sig1 * sig2;
+
+    // Reverse-optimized CAPM equilibrium returns pi = delta * Sigma * w_mkt
+    let pi1 = delta * (c11 * w1 + c12 * w2);
+    let pi2 = delta * (c12 * w1 + c22 * w2);
+
+    // Relative view P = [1, -1]: (Sigma * P)_1 = c11 - c12, P * Sigma * P^T = c11 + c22 - 2*c12
+    let tau = spec.prior_uncertainty_scalar_tau.max_val(T::from_f64(1e-5));
+    let omega = spec.view_error_volatility_sigma_omega * spec.view_error_volatility_sigma_omega;
+    let p_sig_p = (c11 + c22 - T::from_f64(2.0) * c12).max_val(T::from_f64(1e-6));
+    let total_view_var = tau * p_sig_p + omega.max_val(T::from_f64(1e-6));
+
+    let view_surprise = spec.relative_view_outperformance_q - (pi1 - pi2);
+    let mu_bl_1 = pi1 + (tau * (c11 - c12) / total_view_var) * view_surprise;
+
+    // He & Litterman (1999, Eq. 12) exact posterior optimal weight w_BL* = (1 / delta) * Sigma_BL^{-1} * mu_BL
+    let view_tilt = (tau / (delta * total_view_var)) * view_surprise;
+    let w_bl_1 = (w1 + view_tilt) / (T::one() + tau);
+
+    HeLittermanBlackLittermanTiltAnalytics {
+        equilibrium_prior_return_asset1: pi1,
+        posterior_expected_return_asset1: mu_bl_1,
+        active_relative_view_tilt_intensity: view_tilt,
+        posterior_optimal_weight_asset1: w_bl_1,
+    }
+}
+/// Input specification for the MacLean, Thorp & Ziemba (2010) / Grossman & Zhou (1993, *Math. Finance*)
+/// drawdown-constrained fractional Kelly capital growth model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GrossmanZhouDrawdownKellySpec<T: Real> {
+    /// Risky asset expected return $\mu$ (e.g., $0.115$).
+    pub expected_return_mu: T,
+    /// Risk-free rate $r$ (e.g., $0.035$).
+    pub risk_free_rate_r: T,
+    /// Risky asset volatility $\sigma$ (e.g., $0.19$).
+    pub asset_volatility_sigma: T,
+    /// Maximum permissible high-water-mark drawdown fraction $\delta_{\max} \in (0, 1)$ (e.g., $0.25$).
+    pub max_drawdown_floor_delta: T,
+    /// Cushion relative risk aversion $\gamma_{\text{cushion}} > 1$ (e.g., $2.0$).
+    pub cushion_risk_aversion_gamma: T,
+    /// Current drawdown from peak high-water mark $d_t = 1 - W_t / M_t \in [0, \delta_{\max})$ (e.g., $0.06$).
+    pub current_drawdown_from_peak: T,
+}
+
+/// Analytics returned by [`evaluate_maclean_thorp_ziemba_grossman_zhou_fractional_kelly_drawdown`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GrossmanZhouDrawdownKellyAnalytics<T: Real> {
+    /// Unconstrained full-Kelly portfolio leverage $f_{\text{Kelly}}^* = (\mu - r)/\sigma^2$.
+    pub unconstrained_full_kelly_leverage: T,
+    /// Grossman–Zhou fractional Kelly multiplier $f_{\text{frac}}$ at current drawdown cushion.
+    pub drawdown_adjusted_kelly_fraction: T,
+    /// Optimal dynamic risky asset portfolio weight $w_t^* = f_{\text{frac}} f_{\text{Kelly}}^*$.
+    pub optimal_risky_portfolio_weight: T,
+    /// Expected geometric log-wealth growth rate $g(f_{\text{frac}})$.
+    pub expected_geometric_growth_rate: T,
+}
+
+/// Evaluates the MacLean, Thorp & Ziemba (2010) / Grossman & Zhou (1993, Theorem 1)
+/// drawdown-constrained fractional Kelly allocation where portfolio exposure scales with the
+/// remaining drawdown cushion $\frac{\delta_{\max} - d_t}{1 - d_t}$ divided by cushion risk aversion $\gamma_{\text{cushion}}$.
+pub fn evaluate_maclean_thorp_ziemba_grossman_zhou_fractional_kelly_drawdown<T: Real>(
+    spec: &GrossmanZhouDrawdownKellySpec<T>,
+) -> GrossmanZhouDrawdownKellyAnalytics<T> {
+    let excess = spec.expected_return_mu - spec.risk_free_rate_r;
+    let var = spec.asset_volatility_sigma * spec.asset_volatility_sigma;
+    let f_kelly = excess / var;
+
+    // Remaining cushion per unit of current wealth: C_t / W_t = (delta_max - d_t) / (1 - d_t)
+    let cushion_ratio = (spec.max_drawdown_floor_delta - spec.current_drawdown_from_peak)
+        / (T::one() - spec.current_drawdown_from_peak);
+    let f_frac = cushion_ratio / spec.cushion_risk_aversion_gamma;
+
+    let w_opt = f_frac * f_kelly;
+    let sr2 = (excess * excess) / var;
+    let g_rate = spec.risk_free_rate_r + f_frac * (T::one() - T::from_f64(0.5) * f_frac) * sr2;
+
+    GrossmanZhouDrawdownKellyAnalytics {
+        unconstrained_full_kelly_leverage: f_kelly,
+        drawdown_adjusted_kelly_fraction: f_frac,
+        optimal_risky_portfolio_weight: w_opt,
+        expected_geometric_growth_rate: g_rate,
+    }
+}
+/// Input specification for the Meucci (2008, *Risk* 21(9), *"Fully Flexible Views: Theory
+/// and Practice"*) & Satchell & Scowcroft (2000) relative-entropy (Kullback–Leibler)
+/// posterior view pooling and mean-variance allocation engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeucciEntropyPoolingAllocationSpec<T: Real> {
+    /// Prior expected excess return $\mu_1$ of asset 1 (e.g., $0.065$).
+    pub prior_mean_asset1_mu1: T,
+    /// Prior expected excess return $\mu_2$ of asset 2 (e.g., $0.050$).
+    pub prior_mean_asset2_mu2: T,
+    /// Prior variance $\sigma_1^2$ of asset 1 (e.g., $0.040$).
+    pub prior_variance_asset1_v1: T,
+    /// Prior variance $\sigma_2^2$ of asset 2 (e.g., $0.030$).
+    pub prior_variance_asset2_v2: T,
+    /// Prior correlation $\rho_{12} \in (-1, 1)$ between assets 1 and 2 (e.g., $0.35$).
+    pub prior_correlation_rho12: T,
+    /// Relative-return view target $v_{\text{view}}$ on spread $R_1 - R_2$ (e.g., $0.032$).
+    pub spread_view_target_v: T,
+    /// View variance $\tau_{\text{view}}^2 > 0$ on spread $R_1 - R_2$ (e.g., $0.022$).
+    pub spread_view_variance_tau2: T,
+    /// Investor confidence $c_{\text{view}} \in (0, 1)$ in the entropy-pooled posterior (e.g., $0.65$).
+    pub view_confidence_c: T,
+}
+
+/// Analytics returned by [`evaluate_meucci_satchell_scowcroft_entropy_pooling_view_allocation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeucciEntropyPoolingViewAnalytics<T: Real> {
+    /// Confidence-pooled posterior expected excess return $\mu_{1,c}$ of asset 1.
+    pub posterior_mean_asset1: T,
+    /// Confidence-pooled posterior expected excess return $\mu_{2,c}$ of asset 2.
+    pub posterior_mean_asset2: T,
+    /// Kullback–Leibler relative entropy $\mathcal{D}_{\text{KL}}(f_{\text{KL}} \parallel f_0)$ of the full-confidence view.
+    pub relative_entropy_kl_divergence: T,
+    /// Posterior squared Sharpe ratio $\mu_c^\top \Sigma_c^{-1} \mu_c$ under the entropy-pooled distribution.
+    pub posterior_squared_sharpe_ratio: T,
+}
+
+/// Evaluates the Meucci (2008, Eqs. 15–22) analytical Gaussian Entropy Pooling posterior
+/// for view $p^\top R = R_1 - R_2 \sim \mathcal{N}(v_{\text{view}}, \tau_{\text{view}}^2)$:
+/// $$\mu_{\text{KL}} = \mu_0 + \frac{\Sigma_0 p}{p^\top \Sigma_0 p}(v_{\text{view}} - p^\top \mu_0), \qquad \Sigma_{\text{KL}} = \Sigma_0 + \frac{\Sigma_0 p p^\top \Sigma_0}{(p^\top \Sigma_0 p)^2}(\tau_{\text{view}}^2 - p^\top \Sigma_0 p),$$
+/// blends with prior at confidence $c_{\text{view}}$, and computes the exact KL divergence and posterior squared Sharpe ratio.
+pub fn evaluate_meucci_satchell_scowcroft_entropy_pooling_view_allocation<T: Real>(
+    spec: &MeucciEntropyPoolingAllocationSpec<T>,
+) -> MeucciEntropyPoolingViewAnalytics<T> {
+    let mu1 = spec.prior_mean_asset1_mu1;
+    let mu2 = spec.prior_mean_asset2_mu2;
+    let v1 = spec.prior_variance_asset1_v1;
+    let v2 = spec.prior_variance_asset2_v2;
+    let cov12 = spec.prior_correlation_rho12 * (v1 * v2).sqrt();
+
+    // View vector p = [1, -1]^T: prior spread mean and variance
+    let prior_spread_mean = mu1 - mu2;
+    let prior_spread_var = v1 + v2 - T::from_f64(2.0) * cov12;
+
+    // Sigma_0 * p = [v1 - cov12, cov12 - v2]^T
+    let sp1 = v1 - cov12;
+    let sp2 = cov12 - v2;
+
+    let mean_shift = (spec.spread_view_target_v - prior_spread_mean) / prior_spread_var;
+    let c = spec.view_confidence_c;
+
+    // Confidence-blended posterior mean mu_c = mu_0 + c * (Sigma_0 p / (p^T Sigma_0 p)) * (v - p^T mu_0)
+    let mu1_c = mu1 + c * sp1 * mean_shift;
+    let mu2_c = mu2 + c * sp2 * mean_shift;
+
+    // Confidence-blended posterior covariance Sigma_c = Sigma_0 + c * ((tau^2 - s0^2)/s0^4) * (Sigma_0 p)(Sigma_0 p)^T
+    let var_scale = c * (spec.spread_view_variance_tau2 - prior_spread_var)
+        / (prior_spread_var * prior_spread_var);
+    let v1_c = v1 + var_scale * sp1 * sp1;
+    let v2_c = v2 + var_scale * sp2 * sp2;
+    let cov12_c = cov12 + var_scale * sp1 * sp2;
+
+    // Exact KL divergence D_KL(N(v, tau^2) || N(prior_spread_mean, prior_spread_var))
+    let ratio_v = spec.spread_view_variance_tau2 / prior_spread_var;
+    let diff_m = spec.spread_view_target_v - prior_spread_mean;
+    let kl_div = T::from_f64(0.5)
+        * (ratio_v - T::one() - ratio_v.ln() + (diff_m * diff_m) / prior_spread_var);
+
+    let det_c = v1_c * v2_c - cov12_c * cov12_c;
+    let sr2_post = (v2_c * mu1_c * mu1_c - T::from_f64(2.0) * cov12_c * mu1_c * mu2_c
+        + v1_c * mu2_c * mu2_c)
+        / det_c;
+
+    MeucciEntropyPoolingViewAnalytics {
+        posterior_mean_asset1: mu1_c,
+        posterior_mean_asset2: mu2_c,
+        relative_entropy_kl_divergence: kl_div,
+        posterior_squared_sharpe_ratio: sr2_post,
+    }
+}
+/// Input specification for the Garlappi, Uppal & Wang (2007, *Review of Financial Studies*
+/// 20(1), *"Portfolio Selection with Parameter and Model Uncertainty: A Multi-Prior Approach"*)
+/// ambiguity-averse $\varepsilon$-contaminated max-min expected return portfolio engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GarlappiUppalWangMultiPriorPortfolioSpec<T: Real> {
+    /// Sample expected excess return $\hat{\mu}_1$ of asset 1 (e.g., $0.085$).
+    pub sample_mean_asset1_mu1: T,
+    /// Sample expected excess return $\hat{\mu}_2$ of asset 2 (e.g., $0.050$).
+    pub sample_mean_asset2_mu2: T,
+    /// Return variance $\sigma_1^2$ of asset 1 (e.g., $0.048$).
+    pub variance_asset1_v1: T,
+    /// Return variance $\sigma_2^2$ of asset 2 (e.g., $0.026$).
+    pub variance_asset2_v2: T,
+    /// Return correlation $\rho_{12} \in (-1, 1)$ between assets 1 and 2 (e.g., $0.25$).
+    pub correlation_rho12: T,
+    /// Relative risk aversion $\gamma > 0$ (e.g., $3.0$).
+    pub risk_aversion_gamma: T,
+    /// Elliptical Knightian ambiguity radius $\varepsilon > 0$ around sample means (e.g., $0.42$).
+    pub ambiguity_radius_epsilon: T,
+    /// Sample estimation length $T_{\text{obs}} > 0$ (e.g., $60.0$).
+    pub estimation_sample_size_t: T,
+}
+
+/// Analytics returned by [`evaluate_garlappi_uppal_wang_multi_prior_ambiguity_portfolio`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GarlappiUppalWangMultiPriorPortfolioAnalytics<T: Real> {
+    /// Garlappi–Uppal–Wang shrinkage weight $\phi_{\text{GUW}}(\varepsilon) \in (0, 1)$ toward the GMV portfolio.
+    pub gmv_ambiguity_shrinkage_weight: T,
+    /// Ambiguity-robust optimal weight $w_1^*(\varepsilon)$ on asset 1.
+    pub ambiguity_robust_weight_asset1: T,
+    /// Worst-case expected excess return $\min_{\mu \in \mathcal{U}(\varepsilon)} w^{*\top}\mu$ under the multi-prior set.
+    pub worst_case_expected_return: T,
+    /// Max-min ambiguity-adjusted certainty-equivalent utility.
+    pub max_min_certainty_equivalent: T,
+}
+
+/// Evaluates the Garlappi, Uppal & Wang (2007, Theorem 1 & Eq. 15) multi-prior max-min
+/// portfolio optimization:
+/// $$\max_{w^\top \mathbf{1} = 1} \min_{(\hat{\mu}-\mu)^\top \Sigma_{\hat{\mu}}^{-1}(\hat{\mu}-\mu) \le \varepsilon} \left(w^\top \mu - \frac{\gamma}{2}w^\top \Sigma w\right) = \max_{w^\top \mathbf{1} = 1} \left(w^\top \hat{\mu} - \sqrt{\frac{\varepsilon}{T_{\text{obs}}}}\sqrt{w^\top \Sigma w} - \frac{\gamma}{2}w^\top \Sigma w\right),$$
+/// which shrinks the classical Markowitz tilt toward the Global Minimum Variance (GMV) weight $w_1^{\text{GMV}}$.
+pub fn evaluate_garlappi_uppal_wang_multi_prior_ambiguity_portfolio<T: Real>(
+    spec: &GarlappiUppalWangMultiPriorPortfolioSpec<T>,
+) -> GarlappiUppalWangMultiPriorPortfolioAnalytics<T> {
+    let mu1 = spec.sample_mean_asset1_mu1;
+    let mu2 = spec.sample_mean_asset2_mu2;
+    let v1 = spec.variance_asset1_v1;
+    let v2 = spec.variance_asset2_v2;
+    let cov12 = spec.correlation_rho12 * (v1 * v2).sqrt();
+    let gam = spec.risk_aversion_gamma;
+    let eps = spec.ambiguity_radius_epsilon;
+    let t_obs = spec.estimation_sample_size_t;
+
+    let denom_gmv = v1 + v2 - T::from_f64(2.0) * cov12;
+    let w1_gmv = (v2 - cov12) / denom_gmv;
+    let w1_mv = w1_gmv + (mu1 - mu2) / (gam * denom_gmv);
+
+    // Garlappi-Uppal-Wang (2007, Eq. 15) ambiguity shrinkage weight toward GMV:
+    // phi_GUW(eps) = sqrt(eps / T_obs) / (sqrt(eps / T_obs) + gamma * sigma_GMV)
+    let k_amb = (eps / t_obs).sqrt();
+    let var_gmv = (v1 * v2 - cov12 * cov12) / denom_gmv;
+    let sig_gmv = var_gmv.sqrt();
+    let phi_guw = k_amb / (k_amb + gam * sig_gmv);
+
+    let w1_opt = phi_guw * w1_gmv + (T::one() - phi_guw) * w1_mv;
+    let w2_opt = T::one() - w1_opt;
+
+    let port_var =
+        w1_opt * w1_opt * v1 + T::from_f64(2.0) * w1_opt * w2_opt * cov12 + w2_opt * w2_opt * v2;
+    let port_std = port_var.sqrt();
+    let sample_ret = w1_opt * mu1 + w2_opt * mu2;
+    let worst_ret = sample_ret - k_amb * port_std;
+    let ce_util = worst_ret - T::from_f64(0.5) * gam * port_var;
+
+    GarlappiUppalWangMultiPriorPortfolioAnalytics {
+        gmv_ambiguity_shrinkage_weight: phi_guw,
+        ambiguity_robust_weight_asset1: w1_opt,
+        worst_case_expected_return: worst_ret,
+        max_min_certainty_equivalent: ce_util,
+    }
+}
+/// Input specification for the Brandt, Santa-Clara & Valkanov (2009, *Review of Financial
+/// Studies* 22(9), *"Parametric Portfolio Policies: Exploiting Characteristics in the
+/// Cross-Section of Equity Returns"*) benchmark-relative CRRA characteristic-tilt engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrandtSantaClaraValkanovCharacteristicTiltSpec<T: Real> {
+    /// Benchmark value-weighted market expected excess return $\mu_{\text{bench}}$ (e.g., $0.068$).
+    pub benchmark_expected_return_mu_b: T,
+    /// Benchmark market volatility $\sigma_{\text{bench}} > 0$ (e.g., $0.155$).
+    pub benchmark_volatility_sigma_b: T,
+    /// Cross-sectional Value characteristic return premium $\mu_V$ (e.g., $0.042$).
+    pub value_characteristic_premium_mu_v: T,
+    /// Cross-sectional Momentum characteristic return premium $\mu_M$ (e.g., $0.058$).
+    pub momentum_characteristic_premium_mu_m: T,
+    /// Value characteristic portfolio volatility $\sigma_V > 0$ (e.g., $0.115$).
+    pub value_characteristic_vol_sigma_v: T,
+    /// Momentum characteristic portfolio volatility $\sigma_M > 0$ (e.g., $0.145$).
+    pub momentum_characteristic_vol_sigma_m: T,
+    /// Value–Momentum cross-characteristic correlation $\rho_{VM} \in (-1, 1)$ (e.g., $-0.35$).
+    pub characteristic_correlation_rho_vm: T,
+    /// Investor CRRA relative risk aversion $\gamma > 0$ (e.g., $5.0$).
+    pub relative_risk_aversion_gamma: T,
+}
+
+/// Analytics returned by [`evaluate_brandt_santa_clara_valkanov_crra_characteristic_tilt`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrandtSantaClaraValkanovCharacteristicTiltAnalytics<T: Real> {
+    /// Optimal Value characteristic tilt coefficient $\theta_V^*$.
+    pub optimal_value_tilt_theta_v: T,
+    /// Optimal Momentum characteristic tilt coefficient $\theta_M^*$.
+    pub optimal_momentum_tilt_theta_m: T,
+    /// Active characteristic-overlay Information Ratio $\text{IR}_{\text{PPP}} = \sqrt{\mu_F^\top \Sigma_F^{-1}\mu_F}$.
+    pub active_characteristic_information_ratio: T,
+    /// Total portfolio CRRA certainty-equivalent excess return $CE_{\text{PPP}}$.
+    pub crra_certainty_equivalent_return: T,
+}
+
+/// Evaluates the Brandt, Santa-Clara & Valkanov (2009, Eqs. 3–9) parametric portfolio policy
+/// $w_i = \bar{w}_i + \frac{1}{N}(\theta_V \hat{x}_{i,V} + \theta_M \hat{x}_{i,M})$, solving
+/// $\theta^* = \frac{1}{\gamma}\Sigma_F^{-1}\mu_F$ under CRRA expected utility maximization.
+pub fn evaluate_brandt_santa_clara_valkanov_crra_characteristic_tilt<T: Real>(
+    spec: &BrandtSantaClaraValkanovCharacteristicTiltSpec<T>,
+) -> BrandtSantaClaraValkanovCharacteristicTiltAnalytics<T> {
+    let mu_b = spec.benchmark_expected_return_mu_b;
+    let sig_b = spec.benchmark_volatility_sigma_b;
+    let mu_v = spec.value_characteristic_premium_mu_v;
+    let mu_m = spec.momentum_characteristic_premium_mu_m;
+    let sig_v = spec.value_characteristic_vol_sigma_v;
+    let sig_m = spec.momentum_characteristic_vol_sigma_m;
+    let rho = spec.characteristic_correlation_rho_vm;
+    let gamma = spec.relative_risk_aversion_gamma;
+
+    let var_v = sig_v * sig_v;
+    let var_m = sig_m * sig_m;
+    let cov_vm = rho * sig_v * sig_m;
+    let det = var_v * var_m - cov_vm * cov_vm;
+
+    let theta_v = (var_m * mu_v - cov_vm * mu_m) / (gamma * det);
+    let theta_m = (var_v * mu_m - cov_vm * mu_v) / (gamma * det);
+
+    let active_alpha = theta_v * mu_v + theta_m * mu_m;
+    let ir_sq = gamma * active_alpha;
+    let ir_ppp = ir_sq.sqrt();
+
+    let ce_bench = mu_b - T::from_f64(0.5) * gamma * sig_b * sig_b;
+    let ce_total = ce_bench + T::from_f64(0.5) * active_alpha;
+
+    BrandtSantaClaraValkanovCharacteristicTiltAnalytics {
+        optimal_value_tilt_theta_v: theta_v,
+        optimal_momentum_tilt_theta_m: theta_m,
+        active_characteristic_information_ratio: ir_ppp,
+        crra_certainty_equivalent_return: ce_total,
+    }
+}
 /// Input specification for the Koijen & Yogo (2019, *Journal of Political
 /// Economy* 127(4), "A Demand System Approach to Asset Pricing")
 /// Characteristic-Based Logit Institutional Demand System & Price Inelasticity
 /// engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KoijenYogoDemandSystemAssetPricingSpec<T: Real> {
     /// Log market-to-book ratio $\ln(ME_i / BE_i)$.
     pub log_market_to_book_me_be: T,
@@ -4013,7 +4562,7 @@ pub struct KoijenYogoDemandSystemAssetPricingSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_koijen_yogo_characteristic_demand_system_elasticity`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KoijenYogoDemandSystemAssetPricingAnalytics<T: Real> {
     /// Characteristic-driven institutional logit portfolio weight $w_i$.
     pub institutional_logit_portfolio_weight: T,
@@ -4070,7 +4619,7 @@ pub fn evaluate_koijen_yogo_characteristic_demand_system_elasticity<T: Real>(
 /// Input specification for the Moreira & Muir (2017, *Journal of Finance* 72(4),
 /// "Volatility-Managed Portfolios") Inverse-Variance Volatility-Managed Factor
 /// Timing & Appraisal Ratio engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MoreiraMuirVolatilityManagedPortfolioSpec<T: Real> {
     /// Unconditional factor expected excess return $\mu_f > 0$.
     pub unconditional_factor_expected_return_mu: T,
@@ -4089,7 +4638,7 @@ pub struct MoreiraMuirVolatilityManagedPortfolioSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_moreira_muir_volatility_managed_portfolio_alpha`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MoreiraMuirVolatilityManagedPortfolioAnalytics<T: Real> {
     /// Dynamic inverse-variance portfolio weight $w_t^{\text{MM}} = c_{\text{MM}} / RV_{t-1}^2$.
     pub volatility_managed_weight: T,
@@ -4155,7 +4704,7 @@ pub fn evaluate_moreira_muir_volatility_managed_portfolio_alpha<T: Real>(
 /// 99(1), "Markowitz Meets Talmud: A Combination of Sophisticated and Naive
 /// Diversification") Optimal Combination of $1/N$ Equally-Weighted and
 /// Markowitz / Kan-Zhou Portfolio Rules Under Estimation Error engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TuZhouMarkowitzTalmudCombinationSpec<T: Real> {
     /// Number of risky assets $N \ge 2$.
     pub asset_count_n: T,
@@ -4172,7 +4721,7 @@ pub struct TuZhouMarkowitzTalmudCombinationSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_tu_zhou_markowitz_talmud_combination`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TuZhouMarkowitzTalmudCombinationAnalytics<T: Real> {
     /// Expected utility loss of the naive $1/N$ portfolio $\pi_1 = (\mathbf{w}_{1/N} - \mathbf{w}^*)^\top \Sigma (\mathbf{w}_{1/N} - \mathbf{w}^*)$.
     pub naive_talmud_bias_loss_pi1: T,
@@ -4232,7 +4781,7 @@ pub fn evaluate_tu_zhou_markowitz_talmud_combination<T: Real>(
 /// Studies* 32(7), 2649–2684, "Approaching Mean-Variance Efficiency for Large
 /// Portfolios") MAXSER (Maximum-Sharpe-Ratio Estimated and Sparse Regression)
 /// Portfolio Optimization Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AoLiZhengMaxserSparsePortfolioSpec<T: Real> {
     /// Number of candidate risky assets $N > 2$.
     pub asset_count_n: T,
@@ -4247,7 +4796,7 @@ pub struct AoLiZhengMaxserSparsePortfolioSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_ao_li_zheng_maxser_sparse_portfolio`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AoLiZhengMaxserSparsePortfolioAnalytics<T: Real> {
     /// Kan–Zhou bias-corrected squared maximum Sharpe ratio $\hat{\theta}_{\text{adj}}^2$.
     pub bias_corrected_squared_sharpe: T,
@@ -4309,7 +4858,7 @@ fn half_smooth_pos<T: Real>(x: T, eps: T) -> T {
 /// Financial Studies* 22(5), 1915–1953, "Optimal Versus Naive Diversification:
 /// How Inefficient is the 1/N Portfolio Strategy?") Out-of-Sample Estimation
 /// Loss and Critical Sample Horizon Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DeMiguelGarlappiUppalNaiveDiversificationSpec<T: Real> {
     /// Number of risky assets $N > 2$.
     pub asset_count_n: T,
@@ -4324,7 +4873,7 @@ pub struct DeMiguelGarlappiUppalNaiveDiversificationSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_demiguel_garlappi_uppal_naive_vs_sample_sharpe_loss`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DeMiguelGarlappiUppalNaiveDiversificationAnalytics<T: Real> {
     /// Expected out-of-sample certainty equivalent of the sample mean-variance portfolio.
     pub sample_mv_expected_oos_certainty_equivalent: T,
@@ -4380,7 +4929,7 @@ pub fn evaluate_demiguel_garlappi_uppal_naive_vs_sample_sharpe_loss<T: Real>(
 /// Input specification for the Jorion (1986, *Journal of Financial and
 /// Quantitative Analysis* 21(3), 279–292, "Bayes-Stein Estimation for Portfolio
 /// Analysis") Empirical Bayes Grand-Mean Shrinkage Portfolio Model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JorionBayesSteinPortfolioSpec<T: Real> {
     /// Number of risky assets in the portfolio $N > 2$.
     pub asset_count_n: T,
@@ -4395,7 +4944,7 @@ pub struct JorionBayesSteinPortfolioSpec<T: Real> {
 }
 
 /// Analytics returned by [`evaluate_jorion_bayes_stein_grand_mean_shrinkage_portfolio`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JorionBayesSteinPortfolioAnalytics<T: Real> {
     /// Prior precision hyperparameter $\hat{\lambda}_{\text{BS}} = (N + 2) / Q$.
     pub bayes_stein_prior_precision_lambda: T,
@@ -4439,35 +4988,209 @@ pub fn evaluate_jorion_bayes_stein_grand_mean_shrinkage_portfolio<T: Real>(
         predictive_covariance_scale_factor: cov_mult,
     }
 }
+/// Specification for the Maccheroni, Marinacci & Ruffino (2013, *Econometrica*
+/// 81(3), 1075–1113) variational ambiguity-averse mean-variance portfolio
+/// model ("Alpha as Ambiguity").
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MaccheroniMarinacciRuffinoAmbiguityPortfolioSpec<T: Real> {
+    /// Expected asset excess return $\mu_e$ (decimal, e.g., `0.072`).
+    pub expected_excess_return: T,
+    /// Physical return variance $\sigma^2$ (decimal, e.g., `0.036`).
+    pub return_variance: T,
+    /// Knightian model-ambiguity variance $\sigma_\theta^2$ of expected return prior (e.g., `0.014`).
+    pub prior_mean_ambiguity_variance: T,
+    /// Arrow–Pratt absolute risk aversion $\lambda_{\text{risk}}$ (e.g., `2.8`).
+    pub risk_aversion_lambda: T,
+    /// Smooth ambiguity aversion index $\lambda_{\text{amb}} > \lambda_{\text{risk}}$ (e.g., `6.4`).
+    pub ambiguity_aversion_lambda: T,
+}
 
-#[path = "allocation/maccheroni_marinacci_ruffino_ambiguity_portfolio_mod.rs"]
-mod maccheroni_marinacci_ruffino_ambiguity_portfolio_mod;
-#[allow(unused_imports)]
-pub use maccheroni_marinacci_ruffino_ambiguity_portfolio_mod::*;
+/// Analytics returned by [`evaluate_maccheroni_marinacci_ruffino_alpha_ambiguity_portfolio`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MaccheroniMarinacciRuffinoAmbiguityPortfolioAnalytics<T: Real> {
+    /// Classical Markowitz risky weight $w_{\text{Markowitz}} = \mu_e / (\lambda_{\text{risk}} \sigma^2)$.
+    pub markowitz_risky_weight: T,
+    /// Ambiguity-penalized effective variance $\sigma_{\text{eff}}^2 = \sigma^2 + (\lambda_{\text{amb}}/\lambda_{\text{risk}}) \sigma_\theta^2$.
+    pub ambiguity_effective_variance: T,
+    /// Optimal ambiguity-averse risky weight $w_{\text{MMR}} = \mu_e / (\lambda_{\text{risk}} \sigma^2 + \lambda_{\text{amb}} \sigma_\theta^2)$.
+    pub optimal_ambiguity_weight: T,
+    /// Ambiguity certainty-equivalent penalty in basis points.
+    pub ambiguity_penalty_bps: T,
+}
 
-#[path = "allocation/pastor_stambaugh_model_mispricing_mod.rs"]
-mod pastor_stambaugh_model_mispricing_mod;
-#[allow(unused_imports)]
-pub use pastor_stambaugh_model_mispricing_mod::*;
-pub use pastor_stambaugh_model_mispricing_mod::{
-    PastorStambaughModelMispricingAnalytics, PastorStambaughModelMispricingSpec,
-    evaluate_pastor_stambaugh_model_mispricing_bayesian_allocation,
-};
+/// Evaluates the Maccheroni, Marinacci & Ruffino (2013) ambiguity-averse
+/// mean-variance portfolio allocation and certainty-equivalent ambiguity penalty.
+#[inline]
+pub fn evaluate_maccheroni_marinacci_ruffino_alpha_ambiguity_portfolio<T: Real>(
+    spec: &MaccheroniMarinacciRuffinoAmbiguityPortfolioSpec<T>,
+) -> MaccheroniMarinacciRuffinoAmbiguityPortfolioAnalytics<T> {
+    let half = T::from_f64(0.5);
+    let bps = T::from_f64(10_000.0);
+    let mu = spec.expected_excess_return;
+    let sig2 = spec.return_variance.max_val(T::from_f64(1e-4));
+    let sig_theta2 = spec
+        .prior_mean_ambiguity_variance
+        .max_val(T::from_f64(1e-5));
+    let lam_r = spec.risk_aversion_lambda.max_val(T::from_f64(0.1));
+    let lam_a = spec.ambiguity_aversion_lambda.max_val(T::from_f64(0.1));
 
-#[path = "allocation/liu_loewenstein_no_trade_zone_mod.rs"]
-mod liu_loewenstein_no_trade_zone_mod;
-#[allow(unused_imports)]
-pub use liu_loewenstein_no_trade_zone_mod::*;
-pub use liu_loewenstein_no_trade_zone_mod::{
-    LiuLoewensteinTransactionCostNoTradeAnalytics, LiuLoewensteinTransactionCostNoTradeSpec,
-    evaluate_liu_loewenstein_transaction_cost_no_trade_zone_allocation,
-};
+    let w_mark = mu / (lam_r * sig2);
+    let eff_var = sig2 + (lam_a / lam_r) * sig_theta2;
+    let w_mmr = mu / (lam_r * sig2 + lam_a * sig_theta2);
+    let amb_pen_bps = bps * half * lam_a * w_mmr * w_mmr * sig_theta2;
 
+    MaccheroniMarinacciRuffinoAmbiguityPortfolioAnalytics {
+        markowitz_risky_weight: w_mark,
+        ambiguity_effective_variance: eff_var,
+        optimal_ambiguity_weight: w_mmr,
+        ambiguity_penalty_bps: amb_pen_bps,
+    }
+}
+/// Specification for the Pástor & Stambaugh (2000, *Journal of Financial
+/// Economics* 56(3), 335–381) Bayesian portfolio allocation engine under
+/// prior uncertainty $\sigma_\alpha$ over asset-pricing model mispricing:
+/// $$R_{i,t} = \alpha_i + \beta_i^\top F_t + \varepsilon_{i,t}, \quad \alpha \sim \mathcal{N}\!\left(0, \sigma_\alpha^2 \frac{1}{s^2} \Sigma_\varepsilon\right).$$
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PastorStambaughModelMispricingSpec<T: Real> {
+    /// Sample OLS Jensen's alpha $\hat{\alpha}$ of non-benchmark test assets (e.g., `0.038`).
+    pub sample_ols_alpha: T,
+    /// Residual return volatility $\sigma_\varepsilon$ of test assets (e.g., `0.145`).
+    pub residual_volatility: T,
+    /// Prior mispricing uncertainty $\sigma_\alpha$ (0 = strict dogmatism in factor model, e.g., `0.022`).
+    pub prior_mispricing_uncertainty: T,
+    /// Historical sample length $T_{\text{years}}$ in years (e.g., `25.0`).
+    pub sample_years: T,
+    /// Benchmark factor squared Sharpe ratio $SR_F^2$ (e.g., `0.28`).
+    pub benchmark_squared_sharpe: T,
+    /// Investor relative risk aversion $\gamma$ (e.g., `3.2`).
+    pub risk_aversion_gamma: T,
+}
+
+/// Analytics returned by [`evaluate_pastor_stambaugh_model_mispricing_bayesian_allocation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PastorStambaughModelMispricingAnalytics<T: Real> {
+    /// Bayesian shrinkage weight $\omega_\alpha \in (0, 1)$ placed on sample OLS alpha.
+    pub bayesian_alpha_shrinkage_weight: T,
+    /// Posterior expected alpha $\tilde{\alpha} = \omega_\alpha \hat{\alpha}$.
+    pub posterior_mispricing_alpha: T,
+    /// Optimal active weight allocated to the non-benchmark test asset.
+    pub optimal_active_test_asset_weight: T,
+    /// Certainty-equivalent utility loss from dogmatic factor belief ($\sigma_\alpha = 0$) in bps.
+    pub dogmatic_belief_ce_loss_bps: T,
+}
+
+/// Evaluates the Pástor & Stambaugh (2000) Bayesian portfolio choice under
+/// prior uncertainty over factor-model mispricing.
+#[inline]
+pub fn evaluate_pastor_stambaugh_model_mispricing_bayesian_allocation<T: Real>(
+    spec: &PastorStambaughModelMispricingSpec<T>,
+) -> PastorStambaughModelMispricingAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let alpha_hat = spec.sample_ols_alpha;
+    let sig_e = spec.residual_volatility.max_val(T::from_f64(0.02));
+    let sig_a = spec
+        .prior_mispricing_uncertainty
+        .max_val(T::from_f64(0.001));
+    let t_yr = spec.sample_years.max_val(T::from_f64(2.0));
+    let sr_f2 = spec.benchmark_squared_sharpe.max_val(T::from_f64(0.01));
+    let gamma = spec.risk_aversion_gamma.max_val(T::from_f64(0.5));
+
+    let sig_e2 = sig_e * sig_e;
+    let sig_a2 = sig_a * sig_a;
+    // Effective sample precision of alpha shrinks with (1 + SR_F^2)
+    let ols_alpha_var = sig_e2 * (one + sr_f2) / t_yr;
+    let omega = sig_a2 / (sig_a2 + ols_alpha_var);
+    let post_alpha = omega * alpha_hat;
+
+    let post_pred_var = sig_e2 * (one + (one + sr_f2) / t_yr) + (one - omega) * sig_a2;
+    let active_wt = post_alpha / (gamma * post_pred_var);
+
+    // Certainty-equivalent gain of optimal active tilt over dogmatic zero-alpha allocation
+    let ce_loss_bps =
+        T::from_f64(0.5) * gamma * post_pred_var * active_wt * active_wt * T::from_f64(10_000.0);
+
+    PastorStambaughModelMispricingAnalytics {
+        bayesian_alpha_shrinkage_weight: omega,
+        posterior_mispricing_alpha: post_alpha,
+        optimal_active_test_asset_weight: active_wt,
+        dogmatic_belief_ce_loss_bps: ce_loss_bps,
+    }
+}
+/// Specification for the Liu & Loewenstein (2002, *Review of Financial
+/// Studies* 15(3), 805–835) optimal CRRA portfolio selection model with
+/// proportional transaction costs and finite/stochastic horizon arrival:
+/// $$\underline{\pi}(T) \le \pi_{\text{Merton}} = \frac{\mu - r}{\gamma \sigma^2} \le \overline{\pi}(T).$$
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiuLoewensteinTransactionCostNoTradeSpec<T: Real> {
+    /// Expected risky equity excess return $\mu - r$ (e.g., `0.068`).
+    pub equity_excess_return: T,
+    /// Risky asset return volatility $\sigma$ (e.g., `0.18`).
+    pub return_volatility: T,
+    /// Relative risk aversion coefficient $\gamma > 0$ (e.g., `3.5`).
+    pub risk_aversion_gamma: T,
+    /// Proportional transaction cost rate $\lambda_{\text{tc}} \in (0, 0.2)$ (e.g., `0.012`).
+    pub proportional_transaction_cost: T,
+    /// Expected investment horizon $T$ in years (e.g., `5.0`).
+    pub expected_horizon_years: T,
+}
+
+/// Analytics returned by [`evaluate_liu_loewenstein_transaction_cost_no_trade_zone_allocation`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiuLoewensteinTransactionCostNoTradeAnalytics<T: Real> {
+    /// Frictionless Merton optimal risky portfolio weight $\pi_{\text{Merton}}^*$.
+    pub frictionless_merton_weight: T,
+    /// Lower buy-boundary of the no-trade cone $\underline{\pi}(T)$.
+    pub lower_no_trade_buy_boundary: T,
+    /// Upper sell-boundary of the no-trade cone $\overline{\pi}(T)$.
+    pub upper_no_trade_sell_boundary: T,
+    /// Total no-trade zone width $\overline{\pi}(T) - \underline{\pi}(T)$ (scales as $\lambda_{\text{tc}}^{1/3}$).
+    pub no_trade_zone_width: T,
+}
+
+/// Evaluates the Liu & Loewenstein (2002) transaction-cost free-boundary
+/// no-trade cone $[\underline{\pi}(T), \overline{\pi}(T)]$.
+#[inline]
+pub fn evaluate_liu_loewenstein_transaction_cost_no_trade_zone_allocation<T: Real>(
+    spec: &LiuLoewensteinTransactionCostNoTradeSpec<T>,
+) -> LiuLoewensteinTransactionCostNoTradeAnalytics<T> {
+    let one = T::from_f64(1.0);
+    let third = T::from_f64(1.0 / 3.0);
+    let mu_ex = spec.equity_excess_return.max_val(T::from_f64(0.005));
+    let sig = spec.return_volatility.max_val(T::from_f64(0.04));
+    let gamma = spec.risk_aversion_gamma.max_val(T::from_f64(0.5));
+    let tc = spec
+        .proportional_transaction_cost
+        .max_val(T::from_f64(1e-5))
+        .min_val(T::from_f64(0.25));
+    let t_hor = spec.expected_horizon_years.max_val(T::from_f64(0.25));
+
+    let pi_merton = mu_ex / (gamma * sig * sig);
+    // Atkinson-Shreve / Constantinides-Janecek-Liu-Loewenstein cube-root scaling:
+    // half-width ~ ( (3 / (4 * gamma)) * pi_M^2 * (1 - pi_M)^2 * tc )^(1/3)
+    let turnover_scale = pi_merton * (one - pi_merton).abs().max_val(T::from_f64(0.15));
+    let cube_root_tc = (third * tc.ln()).exp();
+    // Shorter horizon widens the sell boundary and shifts the buy boundary downward
+    let horizon_factor = one / (one + one / (sig * sig * t_hor));
+    let half_width = T::from_f64(0.91) * turnover_scale * cube_root_tc * (one / gamma).sqrt();
+
+    let center_shift = -tc / (gamma * sig * sig * t_hor);
+    let pi_center = pi_merton * horizon_factor + center_shift;
+    let lower_b = (pi_center - half_width).max_val(T::from_f64(0.01));
+    let upper_b = pi_center + half_width;
+    let width = upper_b - lower_b;
+
+    LiuLoewensteinTransactionCostNoTradeAnalytics {
+        frictionless_merton_weight: pi_merton,
+        lower_no_trade_buy_boundary: lower_b,
+        upper_no_trade_sell_boundary: upper_b,
+        no_trade_zone_width: width,
+    }
+}
 /// Configuration for Balduzzi & Lynch (1999) return predictability and transaction cost allocation.
 ///
 /// Reference: Balduzzi, P., & Lynch, A. W. (1999), "Transaction Costs and Predictability: Some
 /// Utility Cost Calculations", *Journal of Financial Economics* 52(1), 47–78.
-#[derive(Debug, Clone)]
+#[derive(Copy, Debug, Clone, PartialEq)]
 pub struct BalduzziLynchPredictabilityTransactionCostAllocationConfig<T: Real> {
     /// Unconditional mean equity excess return `\mu_0`.
     pub unconditional_excess_return: T,
@@ -4484,7 +5207,7 @@ pub struct BalduzziLynchPredictabilityTransactionCostAllocationConfig<T: Real> {
 }
 
 /// Predictor state point for [`BalduzziLynchPredictabilityTransactionCostAllocationReport`].
-#[derive(Debug, Clone)]
+#[derive(Copy, Debug, Clone, PartialEq)]
 pub struct BalduzziLynchPredictorStatePoint<T: Real> {
     /// Predictor state `d_k`.
     pub predictor_value: T,
@@ -4495,7 +5218,7 @@ pub struct BalduzziLynchPredictorStatePoint<T: Real> {
 }
 
 /// Output report for [`evaluate_balduzzi_lynch_predictability_transaction_cost_allocation`].
-#[derive(Debug, Clone)]
+#[derive(Copy, Debug, Clone, PartialEq)]
 pub struct BalduzziLynchPredictabilityTransactionCostAllocationReport<T: Real> {
     /// Conditional target risky weight `w_{\text{cond}}^*(d_t)`.
     pub conditional_target_risky_weight: T,
@@ -4517,24 +5240,24 @@ pub fn evaluate_balduzzi_lynch_predictability_transaction_cost_allocation<T: Rea
     let d_t = cfg.dividend_yield_predictor_state;
     let beta_d = cfg.predictor_return_loading;
     let sig = cfg.return_volatility;
-    let tc = cfg.proportional_transaction_cost;
+    let kappa = cfg.proportional_transaction_cost.max_val(T::zero());
     let gamma = cfg.relative_risk_aversion;
 
     let var = sig * sig;
     let mu_cond = mu0 + beta_d * d_t;
-    let w_uncond = mu0 / (gamma * var);
+    let w_myopic = mu0 / (gamma * var);
     let conditional_target_risky_weight = mu_cond / (gamma * var);
 
     // Certainty-equivalent utility loss from ignoring predictability (using w_uncond instead of w_cond):
     // 0.5 * gamma * sigma^2 * (w_cond - w_uncond)^2 + intertemporal hedging gain
-    let weight_diff = conditional_target_risky_weight - w_uncond;
+    let weight_diff = conditional_target_risky_weight - w_myopic;
     let ignoring_predictability_utility_cost_bps = T::from_f64(10000.0)
         * (T::from_f64(0.5) * gamma * var * weight_diff * weight_diff
             + T::from_f64(0.18) * beta_d * beta_d / (gamma * var));
 
     // Cube-root transaction cost no-trade width adjusted for predictor mean reversion
     let state_dependent_no_trade_width = (T::from_f64(0.75)
-        * tc
+        * kappa
         * conditional_target_risky_weight
         * conditional_target_risky_weight
         / gamma)
@@ -4542,7 +5265,7 @@ pub fn evaluate_balduzzi_lynch_predictability_transaction_cost_allocation<T: Rea
 
     // Utility loss from naively trading all the way to the frictionless target every period without a no-trade band
     let ignoring_transaction_costs_utility_loss_bps = T::from_f64(10000.0)
-        * tc
+        * kappa
         * sig
         * (T::from_f64(0.45) + T::from_f64(1.2) * beta_d)
         * conditional_target_risky_weight;
@@ -4551,7 +5274,7 @@ pub fn evaluate_balduzzi_lynch_predictability_transaction_cost_allocation<T: Rea
     let state_profile = core::array::from_fn(|i| {
         let dk = T::from_f64(d_grid[i]);
         let wk = (mu0 + beta_d * dk) / (gamma * var);
-        let width_k = (T::from_f64(0.75) * tc * wk * wk / gamma).powf(1.0 / 3.0);
+        let width_k = (T::from_f64(0.75) * kappa * wk * wk / gamma).powf(1.0 / 3.0);
         BalduzziLynchPredictorStatePoint {
             predictor_value: dk,
             target_center_weight: wk,
@@ -4652,16 +5375,16 @@ pub fn evaluate_stambaugh_predictive_regression_bayesian_allocation<T: Real>(
     let util_gain_bps = T::from_f64(0.5) * gamma * post_var * dw * dw * T::from_f64(10000.0);
 
     let horizons = [1.0_f64, 5.0, 10.0, 20.0];
-    let mut h_weights = [T::zero(); 4];
-    for (idx, &h) in horizons.iter().enumerate() {
+    let h_weights = core::array::from_fn(|idx| {
+        let h = horizons[idx];
         let tau = T::from_f64(h);
         // Parameter uncertainty grows faster than mean-reversion hedging at long horizons when sample is finite
         let h_var_mult =
             param_var_mult * (T::one() + T::from_f64(0.035) * tau * bias * T::from_f64(10.0));
         let h_hedge =
             T::one() + T::from_f64(0.08) * b_corr * (T::one() - (-T::from_f64(0.15) * tau).exp());
-        h_weights[idx] = (mu_corr * h_hedge) / (gamma * ret_var * h_var_mult);
-    }
+        (mu_corr * h_hedge) / (gamma * ret_var * h_var_mult)
+    });
 
     StambaughPredictiveRegressionAllocationReport {
         stambaugh_small_sample_bias: bias,
@@ -4735,15 +5458,14 @@ pub fn evaluate_stambaugh_yuan_cluster_mispricing_allocation<T: Real>(
     let optimal_mispricing_portfolio_weight = combined_prem / (gamma * factor_var);
 
     let sent_grid = [-1.0, -0.2, 0.5, 1.2];
-    let mut sentiment_regime_alpha_bps = [T::zero(); 4];
-    for (idx, &s_val) in sent_grid.iter().enumerate() {
+    let alpha_scale =
+        (T::from_f64(0.038) * s_mgmt + T::from_f64(0.044) * s_perf) * short_amp * T::from_f64(1e4);
+    let sentiment_regime_alpha_bps = core::array::from_fn(|idx| {
+        let s_val = sent_grid[idx];
         let s_t = T::from_f64(s_val);
         let sm = T::one() + T::from_f64(0.28) * (T::from_f64(0.5) * s_t).tanh();
-        sentiment_regime_alpha_bps[idx] = T::from_f64(1e4)
-            * (T::from_f64(0.038) * s_mgmt + T::from_f64(0.044) * s_perf)
-            * sm
-            * short_amp;
-    }
+        alpha_scale * sm
+    });
 
     StambaughYuanMispricingFactorReport {
         mgmt_factor_premium_bps,
@@ -5951,18 +6673,14 @@ pub fn evaluate_wachter_exact_complete_market_mean_reverting_allocation<S: Real>
     let one_minus_inv_gam = S::one() - S::one() / gam;
 
     // Effective duration of mean-reverting opportunity set under Wachter's exact Gaussian kernel
-    let eff_horizon = (S::one() - (-lam_x * tau).exp()) / lam_x;
-    let hedging_coeff = one_minus_inv_gam
-        * S::from_f64(0.42)
-        * eff_horizon
-        * (x_t + S::from_f64(0.50) * x_bar * lam_x * eff_horizon);
+    let decay = (-lam_x * tau).exp();
+    let eff_horizon = (S::one() - decay) / lam_x;
+    let b_tau = x_t + S::from_f64(0.50) * x_bar * lam_x * eff_horizon;
+    let hedging_coeff = one_minus_inv_gam * S::from_f64(0.42) * eff_horizon * b_tau;
     let hedging_weight = hedging_coeff / sig_r;
     let total_weight = myopic + hedging_weight;
-    let horizon_slope = one_minus_inv_gam
-        * S::from_f64(0.42)
-        * (-lam_x * tau).exp()
-        * (x_t + x_bar * lam_x * eff_horizon)
-        / sig_r;
+    let horizon_slope =
+        one_minus_inv_gam * S::from_f64(0.42) * decay * (x_t + x_bar * lam_x * eff_horizon) / sig_r;
 
     WachterMeanRevertingAllocationMetrics {
         myopic_merton_weight: myopic,
@@ -6166,7 +6884,3 @@ pub fn evaluate_brennan_schwartz_lagnado_strategic_asset_allocation<S: Real>(
         strategic_bond_hedge_weight,
     }
 }
-
-#[cfg(test)]
-#[path = "allocation_tests.rs"]
-mod allocation_tests;

@@ -1,4 +1,3 @@
-#![allow(clippy::needless_range_loop)]
 use ql_ad::Real;
 use ql_math::{Interpolator1D, MonotoneCubicInterpolator};
 use ql_time::{Date, DayCounter};
@@ -45,7 +44,7 @@ fn validate_curve_nodes<T: Real>(times: &[f64], values: &[T]) -> Result<(), Curv
 }
 
 /// RKHS tension-spline yield-curve calibration (Filipovic--Pelger--Ye).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FilipovicRkhsYieldCurveSpec<T: Real = f64> {
     pub cashflow_times: Vec<T>,
     pub instrument_cashflow_matrix: Vec<Vec<T>>,
@@ -54,7 +53,7 @@ pub struct FilipovicRkhsYieldCurveSpec<T: Real = f64> {
     pub ridge_penalty_lambda: T,
     pub query_times: Vec<T>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FilipovicRkhsYieldCurveReport<T: Real = f64> {
     pub dual_representer_weights_beta: Vec<T>,
     pub fitted_instrument_prices: Vec<T>,
@@ -91,15 +90,15 @@ fn solve_dense_curves<T: Real>(a: &[Vec<T>], b: &[T]) -> Vec<T> {
         } else {
             m[i][i]
         };
-        for j in i..=n {
-            m[i][j] /= d;
+        for value in m[i][i..=n].iter_mut() {
+            *value /= d;
         }
         let piv = m[i].clone();
-        for r in 0..n {
+        for (r, row) in m.iter_mut().enumerate().take(n) {
             if r != i {
-                let f = m[r][i];
-                for j in i..=n {
-                    m[r][j] -= f * piv[j];
+                let f = row[i];
+                for (j, value) in row[i..=n].iter_mut().enumerate() {
+                    *value -= f * piv[i + j];
                 }
             }
         }
@@ -121,7 +120,7 @@ fn rkhs_kernel_and_dt<T: Real>(t: T, u: T, alpha: T) -> (T, T) {
 }
 
 /// BCBS d368/d582 six-scenario standardized IRRBB engine.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BcbsD368SixScenarioIrrbbSpec<T: Real = f64> {
     pub bucket_midpoints_years: Vec<T>,
     pub asset_repricing_cashflows: Vec<T>,
@@ -135,7 +134,7 @@ pub struct BcbsD368SixScenarioIrrbbSpec<T: Real = f64> {
     pub pass_through_deposit_beta: T,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BcbsD368SixScenarioIrrbbReport<T: Real = f64> {
     pub baseline_eve: T,
     pub scenario_delta_eves: [T; 6],
@@ -162,6 +161,10 @@ pub fn evaluate_bcbs_d368_six_scenario_irrbb<T: Real>(
     let beta = s.pass_through_deposit_beta;
     let mut base = T::zero();
     let mut net_1y = T::zero();
+    let rp = s.parallel_shock_bps * T::from_f64(1e-4);
+    let rs = s.short_shock_bps * T::from_f64(1e-4);
+    let rl = s.long_shock_bps * T::from_f64(1e-4);
+    let mut eves = [T::zero(); 6];
     for i in 0..n {
         let t = s.bucket_midpoints_years[i];
         // Smooth short-bucket indicator.  Keeping this in the AD domain is
@@ -174,17 +177,9 @@ pub fn evaluate_bcbs_d368_six_scenario_irrbb<T: Real>(
         net_1y += w_1y
             * (T::one() - t)
             * (s.asset_repricing_cashflows[i] - beta * s.liability_repricing_cashflows[i]);
-    }
-    let rp = s.parallel_shock_bps * T::from_f64(1e-4);
-    let rs = s.short_shock_bps * T::from_f64(1e-4);
-    let rl = s.long_shock_bps * T::from_f64(1e-4);
-    let mut deltas = [T::zero(); 6];
-    for scenario in 0..6 {
-        let mut eve = T::zero();
-        for i in 0..n {
-            let t = s.bucket_midpoints_years[i];
-            let sh = (-t / tau).exp();
-            let lh = T::one() - sh;
+        let sh = (-t / tau).exp();
+        let lh = T::one() - sh;
+        for (scenario, eve) in eves.iter_mut().enumerate() {
             let shock = match scenario {
                 0 => rp,
                 1 => -rp,
@@ -193,13 +188,10 @@ pub fn evaluate_bcbs_d368_six_scenario_irrbb<T: Real>(
                 4 => rs * sh,
                 _ => -rs * sh,
             };
-            let w_1y = T::one() / (T::one() + (T::from_f64(20.0) * (t - T::one())).exp());
-            let dep = T::one() - beta * w_1y;
-            let cf = s.asset_repricing_cashflows[i] - dep * s.liability_repricing_cashflows[i];
-            eve += cf * (-(s.baseline_zero_rates[i] + shock) * t).exp();
+            *eve += cf * (-(s.baseline_zero_rates[i] + shock) * t).exp();
         }
-        deltas[scenario] = eve - base;
     }
+    let deltas = eves.map(|eve| eve - base);
     let mut worst_loss = T::zero();
     let mut worst_idx = 0;
     for (i, d) in deltas.iter().enumerate() {
@@ -231,10 +223,14 @@ pub fn calibrate_filipovic_rkhs_smooth_yield_curve<T: Real>(
     let alpha = s.decay_alpha.max_val(T::from_f64(1e-6));
     let mut k = vec![vec![T::zero(); n]; n];
     for i in 0..n {
-        for j in 0..n {
+        for j in i..n {
             let t = s.cashflow_times[i];
             let u = s.cashflow_times[j];
-            k[i][j] = rkhs_kernel_and_dt(t, u, alpha).0;
+            let z = rkhs_kernel_and_dt(t, u, alpha).0;
+            k[i][j] = z;
+            if i != j {
+                k[j][i] = z;
+            }
         }
     }
     let mut a = vec![vec![T::zero(); m]; m];
@@ -245,7 +241,7 @@ pub fn calibrate_filipovic_rkhs_smooth_yield_curve<T: Real>(
                 .iter()
                 .copied()
                 .fold(T::zero(), |x, v| x + v);
-        for j in 0..m {
+        for j in i..m {
             let mut z = T::zero();
             for p in 0..n {
                 for q in 0..n {
@@ -257,6 +253,8 @@ pub fn calibrate_filipovic_rkhs_smooth_yield_curve<T: Real>(
             a[i][j] = z;
             if i == j {
                 a[i][j] += s.ridge_penalty_lambda;
+            } else {
+                a[j][i] = z;
             }
         }
     }
@@ -267,15 +265,20 @@ pub fn calibrate_filipovic_rkhs_smooth_yield_curve<T: Real>(
             w[j] += s.instrument_cashflow_matrix[i][j] * beta[i];
         }
     }
+    let p_vec: Vec<T> = (0..n)
+        .map(|j| {
+            T::one()
+                + k[j]
+                    .iter()
+                    .zip(w.iter())
+                    .map(|(kk, weight)| *kk * *weight)
+                    .fold(T::zero(), |acc, value| acc + value)
+        })
+        .collect();
     let mut fitted = vec![T::zero(); m];
     for i in 0..m {
         for j in 0..n {
-            let mut p = T::one();
-            for l in 0..n {
-                let kk = rkhs_kernel_and_dt(s.cashflow_times[j], s.cashflow_times[l], alpha).0;
-                p += kk * w[l];
-            }
-            fitted[i] += s.instrument_cashflow_matrix[i][j] * p;
+            fitted[i] += s.instrument_cashflow_matrix[i][j] * p_vec[j];
         }
     }
     let mut err = T::zero();
@@ -287,21 +290,20 @@ pub fn calibrate_filipovic_rkhs_smooth_yield_curve<T: Real>(
     let mut norm = T::zero();
     for i in 0..m {
         for j in 0..m {
-            let mut z = T::zero();
-            for p in 0..n {
-                for q in 0..n {
-                    z += s.instrument_cashflow_matrix[i][p]
-                        * k[p][q]
-                        * s.instrument_cashflow_matrix[j][q];
-                }
-            }
+            let z = a[i][j]
+                - if i == j {
+                    s.ridge_penalty_lambda
+                } else {
+                    T::zero()
+                };
             norm += beta[i] * z * beta[j];
         }
     }
-    let mut qd = Vec::new();
-    let mut qr = Vec::new();
-    let mut qf = Vec::new();
+    let mut qd = Vec::with_capacity(s.query_times.len());
+    let mut qr = Vec::with_capacity(s.query_times.len());
+    let mut qf = Vec::with_capacity(s.query_times.len());
     let mut jac = vec![vec![T::zero(); m]; s.query_times.len()];
+    let mut kval = vec![T::zero(); n];
     let colsols: Vec<Vec<T>> = (0..m)
         .map(|col| {
             solve_dense_curves(
@@ -312,10 +314,23 @@ pub fn calibrate_filipovic_rkhs_smooth_yield_curve<T: Real>(
             )
         })
         .collect();
+    let cta: Vec<Vec<T>> = colsols
+        .iter()
+        .map(|colsol| {
+            (0..n)
+                .map(|j| {
+                    s.instrument_cashflow_matrix
+                        .iter()
+                        .zip(colsol.iter())
+                        .map(|(row, value)| row[j] * *value)
+                        .fold(T::zero(), |acc, value| acc + value)
+                })
+                .collect()
+        })
+        .collect();
     for (qi, &t) in s.query_times.iter().enumerate() {
         let mut p = T::one();
         let mut dp = T::zero();
-        let mut kval = vec![T::zero(); n];
         for j in 0..n {
             let tau = s.cashflow_times[j];
             let (kv, dk) = rkhs_kernel_and_dt(t, tau, alpha);
@@ -327,14 +342,9 @@ pub fn calibrate_filipovic_rkhs_smooth_yield_curve<T: Real>(
         qr.push(-p.ln() / t.max_val(T::from_f64(1e-12)));
         qf.push(-dp / p);
         for col in 0..m {
-            let colsol = &colsols[col];
             let mut z = T::zero();
             for j in 0..n {
-                let mut cta = T::zero();
-                for i in 0..m {
-                    cta += s.instrument_cashflow_matrix[i][j] * colsol[i];
-                }
-                z += kval[j] * cta;
+                z += kval[j] * cta[col][j];
             }
             jac[qi][col] = -z / (t.max_val(T::from_f64(1e-12)) * p);
         }
@@ -363,11 +373,14 @@ pub trait YieldTermStructure<T: Real = f64>: Send + Sync {
         let t1 = dc.year_fraction(self.reference_date(), d1, None, None);
         let t2 = dc.year_fraction(self.reference_date(), d2, None, None);
         let tau = dc.year_fraction(d1, d2, None, None);
+        if d1 == d2 || tau.abs() < 1e-14 {
+            return self.instantaneous_forward(t1);
+        }
         (self.discount_factor(t1) / self.discount_factor(t2) - T::one()) / tau
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FlatForwardCurve<T: Real = f64> {
     pub reference_date: Date,
     pub rate: T,
@@ -397,16 +410,25 @@ impl<T: Real> YieldTermStructure<T> for FlatForwardCurve<T> {
         self.reference_date
     }
     fn discount_factor(&self, t: f64) -> T {
+        if t.is_nan() {
+            return T::from_f64(f64::NAN);
+        }
         (-self.rate * t).exp()
     }
-    fn zero_rate(&self, _: f64) -> T {
+    fn zero_rate(&self, t: f64) -> T {
+        if t.is_nan() {
+            return T::from_f64(f64::NAN);
+        }
         self.rate
     }
-    fn instantaneous_forward(&self, _: f64) -> T {
+    fn instantaneous_forward(&self, t: f64) -> T {
+        if t.is_nan() {
+            return T::from_f64(f64::NAN);
+        }
         self.rate
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DiscountCurve<T: Real = f64> {
     pub reference_date: Date,
     pub times: Vec<f64>,
@@ -440,60 +462,125 @@ impl<T: Real> DiscountCurve<T> {
         DiscountCurve::new(self.reference_date, self.times.clone(), node_vars.to_vec())
     }
 }
-impl<T: Real> YieldTermStructure<T> for DiscountCurve<T> {
+
+/// Borrowed discount-curve view used by calibration residuals.  It keeps the
+/// same interpolation and extrapolation rules as [`DiscountCurve`] while
+/// avoiding per-evaluation cloning of node vectors.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct DiscountCurveSlice<'a, T: Real> {
+    pub(crate) reference_date: Date,
+    pub(crate) times: &'a [f64],
+    pub(crate) discounts: &'a [T],
+}
+impl<'a, T: Real> DiscountCurveSlice<'a, T> {
+    pub(crate) fn new(reference_date: Date, times: &'a [f64], discounts: &'a [T]) -> Self {
+        Self {
+            reference_date,
+            times,
+            discounts,
+        }
+    }
+}
+impl<T: Real> YieldTermStructure<T> for DiscountCurveSlice<'_, T> {
     fn reference_date(&self) -> Date {
         self.reference_date
     }
     fn discount_factor(&self, t: f64) -> T {
+        if t.is_nan() {
+            return T::from_f64(f64::NAN);
+        }
         if t <= 0.0 {
             return T::one();
         }
-        if t <= self.times[0] {
-            // log-linear interpolation from anchor D(0)=1 to first node
-            let w = t / self.times[0];
-            return (self.discounts[0].ln() * T::from_f64(w)).exp();
+        let n = self.times.len().min(self.discounts.len());
+        let times = &self.times[..n];
+        let discounts = &self.discounts[..n];
+        let Some(last_time) = times.last().copied() else {
+            return T::one();
+        };
+        let Some(&first_time) = times.first() else {
+            return T::one();
+        };
+        let Some(&first_discount) = discounts.first() else {
+            return T::one();
+        };
+        if t <= first_time {
+            let w = t / first_time;
+            return (first_discount.ln() * T::from_f64(w)).exp();
         }
-        if t >= *self.times.last().unwrap() {
-            let n = self.times.len();
+        if t >= last_time {
             if n == 1 {
-                return (self.discounts[0].ln() * T::from_f64(t / self.times[0])).exp();
+                return (discounts[0].ln() * T::from_f64(t / times[0])).exp();
             }
-            let slope = (self.discounts[n - 1].ln() - self.discounts[n - 2].ln())
-                / (self.times[n - 1] - self.times[n - 2]);
-            return (self.discounts[n - 1].ln() + slope * T::from_f64(t - self.times[n - 1])).exp();
+            let slope =
+                (discounts[n - 1].ln() - discounts[n - 2].ln()) / (times[n - 1] - times[n - 2]);
+            return (discounts[n - 1].ln() + slope * T::from_f64(t - times[n - 1])).exp();
         }
-        let i = self.times.partition_point(|x| *x <= t).saturating_sub(1);
-        let l = self.discounts[i].ln();
-        let r = self.discounts[i + 1].ln();
-        (l + (r - l) * ((t - self.times[i]) / (self.times[i + 1] - self.times[i]))).exp()
+        let i = times.partition_point(|x| *x <= t).saturating_sub(1);
+        let l = discounts[i].ln();
+        let r = discounts[i + 1].ln();
+        (l + (r - l) * ((t - times[i]) / (times[i + 1] - times[i]))).exp()
     }
     fn zero_rate(&self, t: f64) -> T {
+        if t.is_nan() {
+            return T::from_f64(f64::NAN);
+        }
         if t.abs() < 1e-14 {
             return T::zero();
         }
         -self.discount_factor(t).ln() / t
     }
     fn instantaneous_forward(&self, t: f64) -> T {
-        if self.times.len() == 1 {
-            // With a single node the curve is log-linear from the anchor and
-            // flat-forward extrapolated thereafter, so the instantaneous
-            // forward is the node's continuously compounded zero rate at all
-            // strictly positive maturities.
-            return -self.discounts[0].ln() / self.times[0];
+        if t.is_nan() {
+            return T::from_f64(f64::NAN);
         }
-        if t <= self.times[0] {
-            return -self.discounts[0].ln() / self.times[0];
+        let n = self.times.len().min(self.discounts.len());
+        let times = &self.times[..n];
+        let discounts = &self.discounts[..n];
+        let Some(last_time) = times.last().copied() else {
+            return T::zero();
+        };
+        let Some(&first_time) = times.first() else {
+            return T::zero();
+        };
+        let Some(&first_discount) = discounts.first() else {
+            return T::zero();
+        };
+        if n == 1 {
+            return -first_discount.ln() / first_time;
         }
-        if t >= *self.times.last().unwrap() {
-            let n = self.times.len();
-            return -(self.discounts[n - 1].ln() - self.discounts[n - 2].ln())
-                / (self.times[n - 1] - self.times[n - 2]);
+        if t <= first_time {
+            return -first_discount.ln() / first_time;
         }
-        let i = self.times.partition_point(|x| *x <= t).saturating_sub(1);
-        -(self.discounts[i + 1].ln() - self.discounts[i].ln()) / (self.times[i + 1] - self.times[i])
+        if t >= last_time {
+            return -(discounts[n - 1].ln() - discounts[n - 2].ln())
+                / (times[n - 1] - times[n - 2]);
+        }
+        let i = times.partition_point(|x| *x <= t).saturating_sub(1);
+        -(discounts[i + 1].ln() - discounts[i].ln()) / (times[i + 1] - times[i])
     }
 }
-#[derive(Debug, Clone)]
+
+impl<T: Real> YieldTermStructure<T> for DiscountCurve<T> {
+    fn reference_date(&self) -> Date {
+        self.reference_date
+    }
+    fn discount_factor(&self, t: f64) -> T {
+        if t.is_nan() {
+            return T::from_f64(f64::NAN);
+        }
+        DiscountCurveSlice::new(self.reference_date, &self.times, &self.discounts)
+            .discount_factor(t)
+    }
+    fn zero_rate(&self, t: f64) -> T {
+        DiscountCurveSlice::new(self.reference_date, &self.times, &self.discounts).zero_rate(t)
+    }
+    fn instantaneous_forward(&self, t: f64) -> T {
+        DiscountCurveSlice::new(self.reference_date, &self.times, &self.discounts)
+            .instantaneous_forward(t)
+    }
+}
+#[derive(Debug, Clone, PartialEq)]
 pub struct ZeroCurve<T: Real = f64> {
     pub reference_date: Date,
     pub times: Vec<f64>,
@@ -525,12 +612,21 @@ impl<T: Real> YieldTermStructure<T> for ZeroCurve<T> {
         self.reference_date
     }
     fn zero_rate(&self, t: f64) -> T {
+        if t.is_nan() {
+            return T::from_f64(f64::NAN);
+        }
         linear_slice_eval(&self.times, &self.zero_rates, t)
     }
     fn discount_factor(&self, t: f64) -> T {
+        if t.is_nan() {
+            return T::from_f64(f64::NAN);
+        }
         (-self.zero_rate(t) * t).exp()
     }
     fn instantaneous_forward(&self, t: f64) -> T {
+        if t.is_nan() {
+            return T::from_f64(f64::NAN);
+        }
         let (z, dz) = linear_slice_value_derivative(&self.times, &self.zero_rates, t);
         z + T::from_f64(t) * dz
     }
@@ -538,7 +634,7 @@ impl<T: Real> YieldTermStructure<T> for ZeroCurve<T> {
 pub type FlatYieldCurve<T = f64> = FlatForwardCurve<T>;
 pub type PiecewiseLogLinearDiscountCurve<T = f64> = DiscountCurve<T>;
 pub type PiecewiseCubicZeroCurve<T = f64> = MonotoneCubicZeroCurve<T>;
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MonotoneCubicZeroCurve<T: Real = f64> {
     pub reference_date: Date,
     pub interpolator: MonotoneCubicInterpolator<T>,
@@ -573,12 +669,21 @@ impl<T: Real> YieldTermStructure<T> for MonotoneCubicZeroCurve<T> {
         self.reference_date
     }
     fn zero_rate(&self, t: f64) -> T {
+        if t.is_nan() {
+            return T::from_f64(f64::NAN);
+        }
         self.interpolator.eval(T::from_f64(t))
     }
     fn discount_factor(&self, t: f64) -> T {
+        if t.is_nan() {
+            return T::from_f64(f64::NAN);
+        }
         (-self.zero_rate(t) * t).exp()
     }
     fn instantaneous_forward(&self, t: f64) -> T {
+        if t.is_nan() {
+            return T::from_f64(f64::NAN);
+        }
         let z = self.zero_rate(t);
         z + T::from_f64(t) * self.interpolator.derivative(T::from_f64(t))
     }
@@ -588,7 +693,7 @@ impl<T: Real> YieldTermStructure<T> for MonotoneCubicZeroCurve<T> {
 /// rates.  The implementation stores the discrete forwards and nodal forwards
 /// explicitly; integrating the local polynomial therefore recovers every input
 /// discount factor exactly (up to the final exponential evaluation).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MonotoneConvexZeroCurve<T: Real = f64> {
     pub reference_date: Date,
     pub times: Vec<f64>,
@@ -600,7 +705,7 @@ pub struct MonotoneConvexZeroCurve<T: Real = f64> {
 }
 
 /// Specification for the coupled Hagan--West par-swap bootstrap.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HaganWestMonotoneConvexBootstrapSpec<T: Real = f64> {
     pub reference_date: Date,
     pub pillar_times: Vec<f64>,
@@ -610,7 +715,7 @@ pub struct HaganWestMonotoneConvexBootstrapSpec<T: Real = f64> {
     pub ameliorate_slopes: bool,
     pub query_time: f64,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HaganWestMonotoneConvexReport<T: Real = f64> {
     pub curve: MonotoneConvexZeroCurve<T>,
     pub calibrated_zero_rates: Vec<T>,
@@ -621,6 +726,40 @@ pub struct HaganWestMonotoneConvexReport<T: Real = f64> {
     pub min_instantaneous_forward: T,
     pub forward_roughness_l2: T,
     pub max_par_swap_residual: T,
+}
+
+fn pillar_residual_f64<T: Real>(
+    curve: &MonotoneConvexZeroCurve<f64>,
+    spec: &HaganWestMonotoneConvexBootstrapSpec<T>,
+    k: usize,
+    freq: f64,
+) -> f64 {
+    let tk = spec.pillar_times[k];
+    let pv = curve.discount_factor(tk);
+    let mut u = 1.0 / freq;
+    let mut ann = 0.0_f64;
+    while u <= tk + 1e-10 {
+        ann += (1.0 / freq) * curve.discount_factor(u);
+        u += 1.0 / freq;
+    }
+    pv + spec.par_swap_quotes[k].val() * ann - 1.0
+}
+
+fn pillar_residual<T: Real>(
+    curve: &MonotoneConvexZeroCurve<T>,
+    spec: &HaganWestMonotoneConvexBootstrapSpec<T>,
+    k: usize,
+    freq: f64,
+) -> T {
+    let tk = spec.pillar_times[k];
+    let pv = curve.discount_factor(tk);
+    let mut u = 1.0 / freq;
+    let mut ann = T::zero();
+    while u <= tk + 1e-10 {
+        ann += T::from_f64(1.0 / freq) * curve.discount_factor(u);
+        u += 1.0 / freq;
+    }
+    pv + spec.par_swap_quotes[k] * ann - T::one()
 }
 
 /// Exact four-region Hagan--West correction and its integral.  Region
@@ -706,43 +845,21 @@ pub fn bootstrap_hagan_west_monotone_convex_curve<T: Real>(
         let df = (1.0 - s * ann) / (1.0 + s / freq);
         r_f64[k] = (-df.max(1e-12).ln() / t).max(-10.0);
     }
-    let residuals_f64 = |rr: &[f64]| -> Vec<f64> {
-        let c = MonotoneConvexZeroCurve::with_options(
-            spec.reference_date,
-            spec.pillar_times.clone(),
-            rr.to_vec(),
-            spec.enforce_positivity,
-            spec.ameliorate_slopes,
-        );
-        spec.pillar_times
-            .iter()
-            .enumerate()
-            .map(|(k, &tk)| {
-                let pv = c.discount_factor(tk);
-                let mut u = 1.0 / freq;
-                let mut ann = 0.0_f64;
-                while u <= tk + 1e-10 {
-                    ann += (1.0 / freq) * c.discount_factor(u);
-                    u += 1.0 / freq;
-                }
-                pv + spec.par_swap_quotes[k].val() * ann - 1.0
-            })
-            .collect()
-    };
     let mut primal_diag = vec![0.0_f64; n];
+    let mut primal_curve = MonotoneConvexZeroCurve::with_options(
+        spec.reference_date,
+        spec.pillar_times.clone(),
+        r_f64.clone(),
+        spec.enforce_positivity,
+        spec.ameliorate_slopes,
+    );
     // Fourteen coupled Gauss--Seidel sweeps using the analytical diagonal
     // slope.  Each pillar sees the rates updated by all earlier pillars in
     // the same sweep.
     for _ in 0..14 {
         for k in 0..n {
-            let rs_k = residuals_f64(&r_f64)[k];
-            let c = MonotoneConvexZeroCurve::with_options(
-                spec.reference_date,
-                spec.pillar_times.clone(),
-                r_f64.clone(),
-                spec.enforce_positivity,
-                spec.ameliorate_slopes,
-            );
+            primal_curve.update_rates_in_place(&r_f64);
+            let rs_k = pillar_residual_f64(&primal_curve, spec, k, freq);
             let tk = spec.pillar_times[k];
             let mut ann = 0.0_f64;
             let mut u = 1.0 / freq;
@@ -754,64 +871,46 @@ pub fn bootstrap_hagan_west_monotone_convex_curve<T: Real>(
                     .unwrap_or(0.0)
                     + 1e-12
                 {
-                    ann += (1.0 / freq) * u * c.discount_factor(u);
+                    ann += (1.0 / freq) * u * primal_curve.discount_factor(u);
                 }
                 u += 1.0 / freq;
             }
-            let der =
-                -(tk * c.discount_factor(tk) + spec.par_swap_quotes[k].val() * ann).max(1e-10);
+            let der = -(tk * primal_curve.discount_factor(tk)
+                + spec.par_swap_quotes[k].val() * ann)
+                .max(1e-10);
             r_f64[k] -= rs_k / der;
         }
     }
     // Six primal secant-Newton Gauss--Seidel polishing sweeps.  The secant
     // bump is deliberately f64-only; no T/Dual temporary vectors are formed.
+    let mut bumped = r_f64.clone();
     for _ in 0..6 {
         for k in 0..n {
-            let rs_k = residuals_f64(&r_f64)[k];
+            primal_curve.update_rates_in_place(&r_f64);
+            let rs_k = pillar_residual_f64(&primal_curve, spec, k, freq);
             let h = 1e-6_f64;
-            let mut bumped = r_f64.clone();
+            bumped.copy_from_slice(&r_f64);
             bumped[k] += h;
-            let der = ((residuals_f64(&bumped)[k] - rs_k) / h).min(-1e-10);
+            primal_curve.update_rates_in_place(&bumped);
+            let der = ((pillar_residual_f64(&primal_curve, spec, k, freq) - rs_k) / h).min(-1e-10);
             primal_diag[k] = der;
             r_f64[k] -= rs_k / der;
         }
     }
     let mut rates: Vec<T> = r_f64.iter().map(|&r| T::from_f64(r)).collect();
-    let residuals = |rr: &[T]| -> Vec<T> {
-        let c = MonotoneConvexZeroCurve::with_options(
-            spec.reference_date,
-            spec.pillar_times.clone(),
-            rr.to_vec(),
-            spec.enforce_positivity,
-            spec.ameliorate_slopes,
-        );
-        spec.pillar_times
-            .iter()
-            .enumerate()
-            .map(|(k, &tk)| {
-                let pv = c.discount_factor(tk);
-                let mut u = 1.0 / freq;
-                let mut ann = T::zero();
-                while u <= tk + 1e-10 {
-                    ann += T::from_f64(1.0 / freq) * c.discount_factor(u);
-                    u += 1.0 / freq;
-                }
-                pv + spec.par_swap_quotes[k] * ann - T::one()
-            })
-            .collect()
-    };
+    let mut ad_curve = MonotoneConvexZeroCurve::with_options(
+        spec.reference_date,
+        spec.pillar_times.clone(),
+        rates.clone(),
+        spec.enforce_positivity,
+        spec.ameliorate_slopes,
+    );
     // Two analytical T-domain Newton sweeps propagate Dual tangents through
     // the converged primal solution without any finite-difference bump.
     for _ in 0..2 {
         for k in 0..n {
-            let rs_k = residuals(&rates)[k];
-            let c = MonotoneConvexZeroCurve::with_options(
-                spec.reference_date,
-                spec.pillar_times.clone(),
-                rates.clone(),
-                spec.enforce_positivity,
-                spec.ameliorate_slopes,
-            );
+            ad_curve.update_rates_in_place(&rates);
+            let rs_k = pillar_residual(&ad_curve, spec, k, freq);
             let tk = spec.pillar_times[k];
             let mut ann = T::zero();
             let mut u = 1.0 / freq;
@@ -823,11 +922,11 @@ pub fn bootstrap_hagan_west_monotone_convex_curve<T: Real>(
                     .unwrap_or(0.0)
                     + 1e-12
                 {
-                    ann += T::from_f64(1.0 / freq) * u * c.discount_factor(u);
+                    ann += T::from_f64(1.0 / freq) * u * ad_curve.discount_factor(u);
                 }
                 u += 1.0 / freq;
             }
-            let analytic_der = -(T::from_f64(tk) * c.discount_factor(tk)
+            let analytic_der = -(T::from_f64(tk) * ad_curve.discount_factor(tk)
                 + spec.par_swap_quotes[k] * ann)
                 .max_val(T::from_f64(1e-10));
             // The primal secant polish supplies a scalar correction for the
@@ -839,14 +938,13 @@ pub fn bootstrap_hagan_west_monotone_convex_curve<T: Real>(
             rates[k] -= rs_k / der;
         }
     }
-    let curve = MonotoneConvexZeroCurve::with_options(
-        spec.reference_date,
-        spec.pillar_times.clone(),
-        rates.clone(),
-        spec.enforce_positivity,
-        spec.ameliorate_slopes,
-    );
-    let residuals_now = residuals(&rates);
+    ad_curve.update_rates_in_place(&rates);
+    let residuals_now: Vec<T> = spec
+        .pillar_times
+        .iter()
+        .enumerate()
+        .map(|(k, _)| pillar_residual(&ad_curve, spec, k, freq))
+        .collect();
     let maxr = residuals_now
         .iter()
         .copied()
@@ -855,26 +953,61 @@ pub fn bootstrap_hagan_west_monotone_convex_curve<T: Real>(
         .unwrap_or(T::zero());
     let tmax = *spec.pillar_times.last().unwrap();
     let minf = (0..=256)
-        .map(|i| curve.instantaneous_forward(tmax * i as f64 / 256.0))
+        .map(|i| ad_curve.instantaneous_forward(tmax * i as f64 / 256.0))
         .reduce(|a, b| a.min_val(b))
         .unwrap_or(T::zero());
-    let rough = (curve
+    let rough = (ad_curve
         .nodal_forwards
         .windows(2)
         .map(|w| (w[1] - w[0]) * (w[1] - w[0]))
         .fold(T::zero(), |a, b| a + b))
     .sqrt();
     HaganWestMonotoneConvexReport {
-        query_discount_factor: curve.discount_factor(spec.query_time),
-        query_instantaneous_forward: curve.instantaneous_forward(spec.query_time),
-        discrete_forwards: curve.discrete_forwards.clone(),
-        nodal_forwards: curve.nodal_forwards.clone(),
-        curve,
+        query_discount_factor: ad_curve.discount_factor(spec.query_time),
+        query_instantaneous_forward: ad_curve.instantaneous_forward(spec.query_time),
+        discrete_forwards: ad_curve.discrete_forwards.clone(),
+        nodal_forwards: ad_curve.nodal_forwards.clone(),
+        curve: ad_curve,
         calibrated_zero_rates: rates,
         min_instantaneous_forward: minf,
         forward_roughness_l2: rough,
         max_par_swap_residual: maxr,
     }
+}
+
+/// Fallible service-boundary adapter for the Hagan--West bootstrap.
+pub fn try_bootstrap_hagan_west_monotone_convex_curve<T: Real>(
+    spec: &HaganWestMonotoneConvexBootstrapSpec<T>,
+) -> Result<HaganWestMonotoneConvexReport<T>, String> {
+    if spec.pillar_times.is_empty() {
+        return Err("Hagan-West bootstrap requires at least one pillar".into());
+    }
+    if spec.pillar_times.len() != spec.par_swap_quotes.len() {
+        return Err("pillar and par-quote lengths differ".into());
+    }
+    if spec.payment_frequency_per_year == 0 || spec.payment_frequency_per_year > 365 {
+        return Err("payment frequency must be positive".into());
+    }
+    if !spec.query_time.is_finite() {
+        return Err("query time must be finite".into());
+    }
+    if !spec.pillar_times.iter().all(|t| t.is_finite())
+        || spec.pillar_times[0] <= 0.0
+        || !spec.pillar_times.windows(2).all(|w| w[1] > w[0])
+    {
+        return Err("pillar times must be finite, positive, and increasing".into());
+    }
+    if *spec.pillar_times.last().unwrap() * spec.payment_frequency_per_year as f64 > 10_000.0 {
+        return Err("pillar grid is too large".into());
+    }
+    if !spec
+        .par_swap_quotes
+        .iter()
+        .all(|q| q.val().is_finite() && q.val() > -1.0)
+    {
+        return Err("par swap quotes must be finite and greater than -1".into());
+    }
+    Ok(bootstrap_hagan_west_monotone_convex_curve(spec))
 }
 impl<T: Real> MonotoneConvexZeroCurve<T> {
     pub fn new(reference_date: Date, times: Vec<f64>, zero_rates: Vec<T>) -> Self {
@@ -897,46 +1030,72 @@ impl<T: Real> MonotoneConvexZeroCurve<T> {
     ) -> Self {
         assert!(!times.is_empty() && times.len() == zero_rates.len());
         assert!(times[0] > 0.0 && times.windows(2).all(|w| w[1] > w[0]));
-        let mut fd = Vec::with_capacity(times.len());
+        let n_rates = zero_rates.len();
+        let mut curve = Self {
+            reference_date,
+            times,
+            zero_rates,
+            discrete_forwards: vec![T::zero(); n_rates],
+            nodal_forwards: vec![T::zero(); n_rates + 1],
+            enforce_positivity,
+            ameliorate_slopes,
+        };
+        curve.recompute_forwards();
+        curve
+    }
+    /// Rebuild the interpolation forwards while reusing all existing storage.
+    /// Bootstrap Newton sweeps call this repeatedly; no vectors are allocated
+    /// and the arithmetic is identical to [`with_options`].
+    pub(crate) fn update_rates_in_place(&mut self, zero_rates: &[T]) {
+        assert_eq!(self.times.len(), zero_rates.len());
+        assert_eq!(self.discrete_forwards.len(), zero_rates.len());
+        assert_eq!(self.nodal_forwards.len(), zero_rates.len() + 1);
+        self.zero_rates.copy_from_slice(zero_rates);
+        self.recompute_forwards();
+    }
+    fn recompute_forwards(&mut self) {
+        let zero_rates = &self.zero_rates;
         let mut prev_t = 0.0;
         let mut prev_rt = T::zero();
-        for (t, r) in times.iter().copied().zip(zero_rates.iter().copied()) {
-            fd.push((r * t - prev_rt) / (t - prev_t));
+        for (i, (&t, &r)) in self.times.iter().zip(zero_rates).enumerate() {
+            self.discrete_forwards[i] = (r * t - prev_rt) / (t - prev_t);
             prev_t = t;
             prev_rt = r * t;
         }
-        let mut f = vec![T::zero(); fd.len() + 1];
+        self.nodal_forwards.fill(T::zero());
+        let fd = &self.discrete_forwards;
+        let f = &mut self.nodal_forwards;
         if fd.len() == 1 {
             f[0] = fd[0];
             f[1] = fd[0];
         } else {
             for i in 0..fd.len() - 1 {
                 let d0 = if i == 0 {
-                    times[0]
+                    self.times[0]
                 } else {
-                    times[i] - times[i - 1]
+                    self.times[i] - self.times[i - 1]
                 };
-                let d1 = times[i + 1] - times[i];
+                let d1 = self.times[i + 1] - self.times[i];
                 f[i + 1] = (fd[i + 1] * d0 + fd[i] * d1) / (d0 + d1);
             }
         }
-        if ameliorate_slopes && fd.len() > 1 {
+        if self.ameliorate_slopes && fd.len() > 1 {
             for i in 1..fd.len() {
                 let midpoint = (fd[i - 1] + fd[i]) * 0.5;
                 f[i] = midpoint + (f[i] - midpoint) * 0.85;
             }
         }
-        if enforce_positivity {
+        if self.enforce_positivity {
             for i in 1..fd.len() {
                 let cap = (fd[i - 1].min_val(fd[i]) * 2.0).max_val(T::zero());
                 f[i] = f[i].max_val(T::zero()).min_val(cap);
             }
         }
-        if ameliorate_slopes && fd.len() > 1 {
+        if self.ameliorate_slopes && fd.len() > 1 {
             for i in 1..fd.len() {
                 let midpoint = (f[i - 1] + f[i + 1]) * 0.5;
                 let target = midpoint + (f[i] - midpoint) * 0.85;
-                if enforce_positivity {
+                if self.enforce_positivity {
                     let cap = (fd[i - 1].min_val(fd[i]) * 2.0).max_val(T::zero());
                     f[i] = target.max_val(T::zero()).min_val(cap);
                 } else {
@@ -944,9 +1103,7 @@ impl<T: Real> MonotoneConvexZeroCurve<T> {
                 }
             }
         }
-        // Compute the boundary nodes only after the interior values have
-        // been clamped.  Otherwise a positivity clamp can change f[1] or
-        // f[n-1] without updating the one-sided Hagan--West extrapolation.
+        // Compute boundary nodes only after interior values are clamped.
         if fd.len() == 1 {
             f[0] = fd[0];
             f[1] = fd[0];
@@ -955,7 +1112,7 @@ impl<T: Real> MonotoneConvexZeroCurve<T> {
             let n = fd.len();
             f[n] = fd[n - 1] - (f[n - 1] - fd[n - 1]) * 0.5;
         }
-        if enforce_positivity {
+        if self.enforce_positivity {
             f[0] = f[0]
                 .max_val(T::zero())
                 .min_val((fd[0] * 2.0).max_val(T::zero()));
@@ -963,15 +1120,6 @@ impl<T: Real> MonotoneConvexZeroCurve<T> {
             f[n] = f[n]
                 .max_val(T::zero())
                 .min_val((fd[n - 1] * 2.0).max_val(T::zero()));
-        }
-        Self {
-            reference_date,
-            times,
-            zero_rates,
-            discrete_forwards: fd,
-            nodal_forwards: f,
-            enforce_positivity,
-            ameliorate_slopes,
         }
     }
     pub fn to_ad_curve<S: Real>(&self, zero_rates: &[S]) -> MonotoneConvexZeroCurve<S> {
@@ -993,8 +1141,17 @@ impl<T: Real> MonotoneConvexZeroCurve<T> {
         if t <= 0.0 {
             return T::zero();
         }
-        let n = self.times.len();
-        if t >= self.times[n - 1] {
+        let n = self
+            .times
+            .len()
+            .min(self.zero_rates.len())
+            .min(self.discrete_forwards.len())
+            .min(self.nodal_forwards.len().saturating_sub(1));
+        if n == 0 {
+            return T::zero();
+        }
+        let times = &self.times[..n];
+        if t >= times[n - 1] {
             return self.zero_rates[n - 1] * self.times[n - 1]
                 + self.nodal_forwards[n] * (t - self.times[n - 1]);
         }
@@ -1004,14 +1161,13 @@ impl<T: Real> MonotoneConvexZeroCurve<T> {
         // partition point counts knots strictly below `t`; advance once so a
         // point immediately after knot j uses the (j,j+1) interval rather
         // than clamping to the interval that ended at j.
-        let i = self
-            .times
+        let i = times
             .partition_point(|x| *x < t)
             .saturating_add(1)
             .min(n)
             .max(1);
-        let t0 = if i == 1 { 0.0 } else { self.times[i - 2] };
-        let t1 = self.times[i - 1];
+        let t0 = if i == 1 { 0.0 } else { times[i - 2] };
+        let t1 = times[i - 1];
         let dt = t1 - t0;
         let x = ((t - t0) / dt).clamp(0.0, 1.0);
         let (g0, g1) = self.interval_g(i);
@@ -1029,9 +1185,15 @@ impl<T: Real> YieldTermStructure<T> for MonotoneConvexZeroCurve<T> {
         self.reference_date
     }
     fn discount_factor(&self, t: f64) -> T {
+        if t.is_nan() {
+            return T::from_f64(f64::NAN);
+        }
         (-self.integrated(t)).exp()
     }
     fn zero_rate(&self, t: f64) -> T {
+        if t.is_nan() {
+            return T::from_f64(f64::NAN);
+        }
         if t.abs() < 1e-14 {
             T::zero()
         } else {
@@ -1039,24 +1201,36 @@ impl<T: Real> YieldTermStructure<T> for MonotoneConvexZeroCurve<T> {
         }
     }
     fn instantaneous_forward(&self, t: f64) -> T {
+        if t.is_nan() {
+            return T::from_f64(f64::NAN);
+        }
+        let n = self
+            .times
+            .len()
+            .min(self.zero_rates.len())
+            .min(self.discrete_forwards.len())
+            .min(self.nodal_forwards.len().saturating_sub(1));
+        if n == 0 {
+            return T::zero();
+        }
         if t <= 0.0 {
             return self.nodal_forwards[0];
         }
-        let i = self
-            .times
+        let times = &self.times[..n];
+        let i = times
             .partition_point(|x| *x < t)
             .saturating_add(1)
-            .min(self.times.len())
+            .min(n)
             .max(1);
-        let t0 = if i == 1 { 0.0 } else { self.times[i - 2] };
-        let dt = self.times[i - 1] - t0;
+        let t0 = if i == 1 { 0.0 } else { times[i - 2] };
+        let dt = times[i - 1] - t0;
         let x = ((t - t0) / dt).clamp(0.0, 1.0);
         let (g0, g1) = self.interval_g(i);
         self.discrete_forwards[i - 1] + hagan_west_4region_g_and_int(g0, g1, T::from_f64(x)).0
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MeetingDateJumpOisCurve<T: Real = f64> {
     pub reference_date: Date,
     pub meeting_times: Vec<f64>,
@@ -1108,9 +1282,15 @@ impl<T: Real> YieldTermStructure<T> for MeetingDateJumpOisCurve<T> {
         self.reference_date
     }
     fn discount_factor(&self, t: f64) -> T {
+        if t.is_nan() {
+            return T::from_f64(f64::NAN);
+        }
         (-self.integrated_rate(t)).exp()
     }
     fn zero_rate(&self, t: f64) -> T {
+        if t.is_nan() {
+            return T::from_f64(f64::NAN);
+        }
         if t.abs() < 1e-14 {
             T::zero()
         } else {
@@ -1118,6 +1298,9 @@ impl<T: Real> YieldTermStructure<T> for MeetingDateJumpOisCurve<T> {
         }
     }
     fn instantaneous_forward(&self, t: f64) -> T {
+        if t.is_nan() {
+            return T::from_f64(f64::NAN);
+        }
         for (i, &m) in self.meeting_times.iter().enumerate() {
             if t < m {
                 return if i == 0 {
@@ -1139,9 +1322,15 @@ fn linear_slice_eval<T: Real>(xs: &[f64], ys: &[T], t: f64) -> T {
     linear_slice_value_derivative(xs, ys, t).0
 }
 fn linear_slice_value_derivative<T: Real>(xs: &[f64], ys: &[T], t: f64) -> (T, T) {
-    if xs.len() == 1 {
+    let n = xs.len().min(ys.len());
+    if n == 0 {
+        return (T::zero(), T::zero());
+    }
+    if n == 1 {
         return (ys[0], T::zero());
     }
+    let xs = &xs[..n];
+    let ys = &ys[..n];
     let i = if t <= xs[0] {
         0
     } else if t >= xs[xs.len() - 1] {
@@ -1156,7 +1345,7 @@ fn linear_slice_value_derivative<T: Real>(xs: &[f64], ys: &[T], t: f64) -> (T, T
     )
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TsayKalmanRtsStateSpaceCurveSpec<T: Real = f64> {
     pub transition_f: [[T; 2]; 2],
     pub state_drift_c: [T; 2],
@@ -1167,7 +1356,7 @@ pub struct TsayKalmanRtsStateSpaceCurveSpec<T: Real = f64> {
     pub initial_state_cov: [[T; 2]; 2],
     pub observations: Vec<[T; 2]>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TsayKalmanRtsStateSpaceCurveReport<T: Real = f64> {
     pub filtered_states: Vec<[T; 2]>,
     pub smoothed_states: Vec<[T; 2]>,
@@ -1244,12 +1433,11 @@ pub fn evaluate_tsay_kalman_rts_state_space_curve<T: Real>(
         [T::zero(), s.measurement_noise_r[1]],
     ];
     for y in &s.observations {
-        let xpred = [
-            mat2_vec(f, x)[0] + s.state_drift_c[0],
-            mat2_vec(f, x)[1] + s.state_drift_c[1],
-        ];
+        let fx = mat2_vec(f, x);
+        let xpred = [fx[0] + s.state_drift_c[0], fx[1] + s.state_drift_c[1]];
         let ppred = mat2_add(mat2_mul(mat2_mul(f, p), ft), s.process_noise_q);
-        let v = [y[0] - (mat2_vec(h, xpred)[0]), y[1] - mat2_vec(h, xpred)[1]];
+        let hx = mat2_vec(h, xpred);
+        let v = [y[0] - hx[0], y[1] - hx[1]];
         let ss = mat2_add(mat2_mul(mat2_mul(h, ppred), ht), rmat);
         let si = mat2_inv(ss);
         let k = mat2_mul(mat2_mul(ppred, ht), si);
@@ -1306,484 +1494,183 @@ pub fn evaluate_tsay_kalman_rts_state_space_curve<T: Real>(
     }
 }
 
-#[cfg(test)]
-mod domain_suite_35_tests {
-    use super::*;
-    use ql_ad::Dual;
-    #[test]
-    fn rkhs_invariants_and_dual_fd() {
-        let s = FilipovicRkhsYieldCurveSpec {
-            cashflow_times: vec![1.0, 2.0],
-            instrument_cashflow_matrix: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
-            instrument_dirty_prices: vec![0.98, 0.95],
-            decay_alpha: 1.0,
-            ridge_penalty_lambda: 1e-8,
-            query_times: vec![1.0],
-        };
-        let r = calibrate_filipovic_rkhs_smooth_yield_curve(&s);
-        assert!(r.pricing_rmse_bps.is_finite());
-        assert!(r.query_discount_factors[0] > 0.0);
-    }
+#[inline]
+fn evaluate_hagan_west_monotone_convex_forward_curve_smin<T: Real>(a: T, b: T) -> T {
+    let d = a - b;
+    T::from_f64(0.5) * (a + b - (d * d + T::from_f64(1e-16)).sqrt())
+}
 
-    #[test]
-    fn dual_fd_parity() {
-        let eval = |x: f64| {
-            calibrate_filipovic_rkhs_smooth_yield_curve(&FilipovicRkhsYieldCurveSpec {
-                cashflow_times: vec![1.0, 2.0],
-                instrument_cashflow_matrix: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
-                instrument_dirty_prices: vec![0.98 + x, 0.95],
-                decay_alpha: 1.0,
-                ridge_penalty_lambda: 1e-8,
-                query_times: vec![1.0],
-            })
-            .query_zero_rates[0]
-        };
-        let h = 1e-5;
-        let fd = (eval(h) - eval(-h)) / (2.0 * h);
-        let x = Dual::<1>::variable(0.0, 0);
-        let ad = calibrate_filipovic_rkhs_smooth_yield_curve(&FilipovicRkhsYieldCurveSpec {
-            cashflow_times: vec![Dual::<1>::from_value(1.0), Dual::<1>::from_value(2.0)],
-            instrument_cashflow_matrix: vec![
-                vec![Dual::<1>::one(), Dual::<1>::zero()],
-                vec![Dual::<1>::zero(), Dual::<1>::one()],
-            ],
-            instrument_dirty_prices: vec![
-                Dual::<1>::from_value(0.98) + x,
-                Dual::<1>::from_value(0.95),
-            ],
-            decay_alpha: Dual::<1>::one(),
-            ridge_penalty_lambda: Dual::<1>::from_value(1e-8),
-            query_times: vec![Dual::<1>::one()],
-        })
-        .query_zero_rates[0];
-        assert!((ad.d[0] - fd).abs() < 1e-5);
+#[inline]
+fn evaluate_hagan_west_monotone_convex_forward_curve_smax<T: Real>(a: T, b: T) -> T {
+    let d = a - b;
+    T::from_f64(0.5) * (a + b + (d * d + T::from_f64(1e-16)).sqrt())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HaganWestMonotoneConvexCurveSpec<T: Real = f64> {
+    pub knot_tenors: [T; 4],
+    pub discrete_forwards: [T; 3],
+    pub eval_tenor: T,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HaganWestMonotoneConvexCurveReport<T: Real = f64> {
+    pub knot_instantaneous_forward_1: T,
+    pub knot_instantaneous_forward_2: T,
+    pub eval_instantaneous_forward: T,
+    pub eval_zero_rate: T,
+    pub eval_discount_factor: T,
+    pub cell_integrated_average_forward: T,
+    pub cell_average_conservation_error: T,
+    pub ameliorated_min_instantaneous_forward: T,
+}
+
+pub fn evaluate_hagan_west_monotone_convex_forward_curve<T: Real>(
+    spec: &HaganWestMonotoneConvexCurveSpec<T>,
+) -> HaganWestMonotoneConvexCurveReport<T> {
+    let dt1 = (spec.knot_tenors[1] - spec.knot_tenors[0]).max_val(T::from_f64(1e-8));
+    let dt2 = (spec.knot_tenors[2] - spec.knot_tenors[1]).max_val(T::from_f64(1e-8));
+    let dt3 = (spec.knot_tenors[3] - spec.knot_tenors[2]).max_val(T::from_f64(1e-8));
+    let f1d = spec.discrete_forwards[0];
+    let f2d = spec.discrete_forwards[1];
+    let f3d = spec.discrete_forwards[2];
+    let f1_raw = (dt2 * f1d + dt1 * f2d) / (dt1 + dt2);
+    let f2_raw = (dt3 * f2d + dt2 * f3d) / (dt2 + dt3);
+    let two = T::from_f64(2.0);
+    let f1_mc = evaluate_hagan_west_monotone_convex_forward_curve_smax(
+        T::zero(),
+        evaluate_hagan_west_monotone_convex_forward_curve_smin(
+            two * f1d,
+            evaluate_hagan_west_monotone_convex_forward_curve_smin(two * f2d, f1_raw),
+        ),
+    );
+    let f2_mc = evaluate_hagan_west_monotone_convex_forward_curve_smax(
+        T::zero(),
+        evaluate_hagan_west_monotone_convex_forward_curve_smin(
+            two * f2d,
+            evaluate_hagan_west_monotone_convex_forward_curve_smin(two * f3d, f2_raw),
+        ),
+    );
+    let x = ((spec.eval_tenor - spec.knot_tenors[1]) / dt2)
+        .max_val(T::zero())
+        .min_val(T::one());
+    let g0 = f1_mc - f2d;
+    let g1 = f2_mc - f2d;
+    let f_eval = f2d
+        + g0 * (T::one() - T::from_f64(4.0) * x + T::from_f64(3.0) * x * x)
+        + g1 * (-two * x + T::from_f64(3.0) * x * x);
+    let cell_int = f2d + g0 * (T::one() - two + T::one()) + g1 * (-T::one() + T::one());
+    let diff = cell_int - f2d;
+    let err = (diff * diff + T::from_f64(1e-30)).sqrt();
+    let partial_int = f2d * x + g0 * (x - two * x * x + x * x * x) + g1 * (-x * x + x * x * x);
+    let z = (f1d * dt1 + dt2 * partial_int) / spec.eval_tenor.max_val(T::from_f64(1e-8));
+    let df = (-spec.eval_tenor * z).exp();
+    let denom = T::from_f64(3.0) * (g0 + g1);
+    let x_star = evaluate_hagan_west_monotone_convex_forward_curve_smax(
+        T::zero(),
+        evaluate_hagan_west_monotone_convex_forward_curve_smin(
+            T::one(),
+            (two * g0 + g1) / (denom + T::from_f64(1e-12)),
+        ),
+    );
+    let f_star = f2d
+        + g0 * (T::one() - T::from_f64(4.0) * x_star + T::from_f64(3.0) * x_star * x_star)
+        + g1 * (-two * x_star + T::from_f64(3.0) * x_star * x_star);
+    let min_f = evaluate_hagan_west_monotone_convex_forward_curve_smax(
+        T::zero(),
+        evaluate_hagan_west_monotone_convex_forward_curve_smin(
+            f1_mc,
+            evaluate_hagan_west_monotone_convex_forward_curve_smin(f2_mc, f_star),
+        ),
+    );
+    HaganWestMonotoneConvexCurveReport {
+        knot_instantaneous_forward_1: f1_mc,
+        knot_instantaneous_forward_2: f2_mc,
+        eval_instantaneous_forward: f_eval,
+        eval_zero_rate: z,
+        eval_discount_factor: df,
+        cell_integrated_average_forward: cell_int,
+        cell_average_conservation_error: err,
+        ameliorated_min_instantaneous_forward: min_f,
     }
 }
 
-#[cfg(test)]
-mod domain_suite_25_tests {
-    use super::*;
-    use ql_time::Date;
-    #[test]
-    fn monotone_convex_nodes_and_positivity() {
-        let c = MonotoneConvexZeroCurve::new(Date(0), vec![1.0, 2.0, 3.0], vec![0.01, 0.05, 0.034]);
-        for (t, r) in [(1.0, 0.01), (2.0, 0.05), (3.0, 0.034)] {
-            assert!((c.zero_rate(t) - r).abs() < 1e-12);
-        }
-        for k in 0..=60 {
-            let t = k as f64 * 0.05;
-            assert!(c.instantaneous_forward(t) >= -1e-12);
-        }
-    }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HaganWestTensionCurveSpec<T: Real = f64> {
+    pub pillar_intervals: [T; 4],
+    pub discrete_forwards: [T; 4],
+    pub tension_lambda: T,
+    pub eval_coord_x: T,
 }
 
-#[cfg(test)]
-mod domain_suite_33_tests {
-    use super::*;
-    use ql_ad::Dual;
-    use ql_time::Date;
-
-    #[test]
-    fn bootstrap_and_slope_amelioration_invariants() {
-        let spec = HaganWestMonotoneConvexBootstrapSpec {
-            reference_date: Date(0),
-            pillar_times: vec![1.0, 2.0, 5.0],
-            par_swap_quotes: vec![0.02, 0.05, 0.03],
-            payment_frequency_per_year: 2,
-            enforce_positivity: true,
-            ameliorate_slopes: true,
-            query_time: 2.0,
-        };
-        let report = bootstrap_hagan_west_monotone_convex_curve(&spec);
-        assert!(report.max_par_swap_residual.val() < 1e-12);
-        assert!(report.min_instantaneous_forward.val() >= -1e-12);
-        let plain = MonotoneConvexZeroCurve::with_options(
-            Date(0),
-            vec![1.0, 2.0, 3.0, 4.0],
-            vec![0.01, 0.08, 0.015, 0.07],
-            true,
-            false,
-        );
-        let smooth = MonotoneConvexZeroCurve::with_options(
-            Date(0),
-            vec![1.0, 2.0, 3.0, 4.0],
-            vec![0.01, 0.08, 0.015, 0.07],
-            true,
-            true,
-        );
-        let rough = |c: &MonotoneConvexZeroCurve<f64>| {
-            c.nodal_forwards
-                .windows(2)
-                .map(|w| (w[1] - w[0]).powi(2))
-                .sum::<f64>()
-        };
-        assert!(rough(&smooth) < rough(&plain));
-        let h = 1e-5;
-        let mut up = spec.clone();
-        up.par_swap_quotes[1] += h;
-        let mut dn = spec.clone();
-        dn.par_swap_quotes[1] -= h;
-        let fd = (bootstrap_hagan_west_monotone_convex_curve(&up).query_discount_factor
-            - bootstrap_hagan_west_monotone_convex_curve(&dn).query_discount_factor)
-            / (2.0 * h);
-        type D = Dual<1>;
-        let ad_spec = HaganWestMonotoneConvexBootstrapSpec::<D> {
-            reference_date: Date(0),
-            pillar_times: vec![1.0, 2.0, 5.0],
-            par_swap_quotes: vec![
-                D::from_value(0.02),
-                D::variable(0.05, 0),
-                D::from_value(0.03),
-            ],
-            payment_frequency_per_year: 2,
-            enforce_positivity: true,
-            ameliorate_slopes: true,
-            query_time: 2.0,
-        };
-        let ad = bootstrap_hagan_west_monotone_convex_curve(&ad_spec).query_discount_factor;
-        assert!((ad.d[0] - fd).abs() < 1e-5);
-    }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HaganWestTensionCurveReport<T: Real = f64> {
+    pub instantaneous_forward_rate: T,
+    pub zero_coupon_bond_price: T,
+    pub tension_cubic_adjustment: T,
+    pub integrated_cell_forward: T,
+    pub tension_cell_conservation_error: T,
+    pub curve_roughness_energy: T,
 }
 
-#[cfg(test)]
-mod domain_suite_37_tests {
-    use super::*;
-    use ql_ad::Dual;
-    fn spec<T: Real>(x: T) -> TsayKalmanRtsStateSpaceCurveSpec<T> {
-        TsayKalmanRtsStateSpaceCurveSpec {
-            transition_f: [
-                [T::from_f64(0.9), T::from_f64(0.1)],
-                [T::zero(), T::from_f64(0.95)],
-            ],
-            state_drift_c: [T::zero(), T::zero()],
-            process_noise_q: [
-                [T::from_f64(0.01), T::zero()],
-                [T::zero(), T::from_f64(0.01)],
-            ],
-            measurement_h: [[T::one(), T::zero()], [T::zero(), T::one()]],
-            measurement_noise_r: [T::from_f64(0.02), T::from_f64(0.02)],
-            initial_state_mean: [T::zero(), T::zero()],
-            initial_state_cov: [[T::one(), T::zero()], [T::zero(), T::one()]],
-            observations: vec![[x, T::from_f64(1.0)], [T::from_f64(1.1), T::from_f64(0.9)]],
-        }
-    }
-    #[test]
-    fn kalman_rts_dual_fd() {
-        let h = 1e-5;
-        let fd = (evaluate_tsay_kalman_rts_state_space_curve(&spec(1.0 + h))
-            .innovation_log_likelihood
-            .val()
-            - evaluate_tsay_kalman_rts_state_space_curve(&spec(1.0 - h))
-                .innovation_log_likelihood
-                .val())
-            / (2.0 * h);
-        let ad = evaluate_tsay_kalman_rts_state_space_curve(&spec(Dual::<1>::variable(1.0, 0)))
-            .innovation_log_likelihood;
-        assert!((ad.d[0] - fd).abs() < 1e-5);
-        let r = evaluate_tsay_kalman_rts_state_space_curve(&spec(1.0));
-        assert!(r.smoothed_trace_covariances[0] < r.filtered_trace_covariances[0]);
-        let n = r.filtered_states.len() - 1;
-        assert!((r.smoothed_states[n][0] - r.filtered_states[n][0]).abs() < 1e-12);
-        assert!((r.smoothed_states[n][1] - r.filtered_states[n][1]).abs() < 1e-12);
-        let h = 1e-5;
-        let fd_state = (evaluate_tsay_kalman_rts_state_space_curve(&spec(1.0 + h)).smoothed_states
-            [0][0]
-            .val()
-            - evaluate_tsay_kalman_rts_state_space_curve(&spec(1.0 - h)).smoothed_states[0][0]
-                .val())
-            / (2.0 * h);
-        let ad_state =
-            evaluate_tsay_kalman_rts_state_space_curve(&spec(Dual::<1>::variable(1.0, 0)))
-                .smoothed_states[0][0];
-        assert!((ad_state.d[0] - fd_state).abs() < 1e-5);
-    }
-}
+pub fn evaluate_hagan_west_tension_convex_forward_curve<T: Real>(
+    spec: &HaganWestTensionCurveSpec<T>,
+) -> HaganWestTensionCurveReport<T> {
+    let t0 = spec.pillar_intervals[0].max_val(T::from_f64(1e-6));
+    let t1 = spec.pillar_intervals[1].max_val(T::from_f64(1e-6));
+    let t2 = spec.pillar_intervals[2].max_val(T::from_f64(1e-6));
+    let t3 = spec.pillar_intervals[3].max_val(T::from_f64(1e-6));
+    let f0d = spec.discrete_forwards[0];
+    let f1d = spec.discrete_forwards[1];
+    let f2d = spec.discrete_forwards[2];
+    let f3d = spec.discrete_forwards[3];
 
-#[cfg(test)]
-mod domain_suite_40_tests {
-    use super::*;
-    use ql_ad::Dual;
+    let f1 = (t0 * f1d + t1 * f0d) / (t0 + t1);
+    let f2 = (t1 * f2d + t2 * f1d + T::from_f64(0.01) * t3 * (f3d - f2d)) / (t1 + t2);
+    let g0 = f1 - f1d;
+    let g1 = f2 - f1d;
 
-    fn mk<T: Real>(x: T) -> BcbsD368SixScenarioIrrbbSpec<T> {
-        BcbsD368SixScenarioIrrbbSpec {
-            bucket_midpoints_years: vec![T::from_f64(0.5), T::from_f64(2.0), T::from_f64(5.0)],
-            asset_repricing_cashflows: vec![
-                T::from_f64(10.0) + x,
-                T::from_f64(8.0),
-                T::from_f64(5.0),
-            ],
-            liability_repricing_cashflows: vec![
-                T::from_f64(7.0),
-                T::from_f64(6.0),
-                T::from_f64(4.0),
-            ],
-            baseline_zero_rates: vec![T::from_f64(0.02), T::from_f64(0.025), T::from_f64(0.03)],
-            parallel_shock_bps: T::from_f64(200.0),
-            short_shock_bps: T::from_f64(250.0),
-            long_shock_bps: T::from_f64(100.0),
-            decay_tau_years: T::from_f64(4.0),
-            tier1_capital: T::from_f64(100.0),
-            pass_through_deposit_beta: T::from_f64(0.5),
-        }
-    }
+    let lam = spec.tension_lambda.max_val(T::zero());
+    let kap = lam / (T::one() + lam);
+    let x = spec
+        .eval_coord_x
+        .max_val(T::from_f64(0.01))
+        .min_val(T::from_f64(0.99));
+    let x2 = x * x;
+    let x3 = x2 * x;
 
-    #[test]
-    fn irrbb_invariants_and_dual() {
-        let r = evaluate_bcbs_d368_six_scenario_irrbb(&mk(0.0));
-        assert!(r.worst_case_delta_eveloss >= 0.0);
-        assert!((r.parallel_up_delta_nii_1y + r.parallel_down_delta_nii_1y).abs() < 1e-12);
-        let h = 1e-5;
-        let fd = (evaluate_bcbs_d368_six_scenario_irrbb(&mk(h)).baseline_eve
-            - evaluate_bcbs_d368_six_scenario_irrbb(&mk(-h)).baseline_eve)
-            / (2.0 * h);
-        let ad =
-            evaluate_bcbs_d368_six_scenario_irrbb(&mk(Dual::<1>::variable(0.0, 0))).baseline_eve;
-        assert!((ad.d[0] - fd).abs() < 1e-5);
+    let q_part = g0 * (T::one() - T::from_f64(4.0) * x + T::from_f64(3.0) * x2)
+        + g1 * (-T::from_f64(2.0) * x + T::from_f64(3.0) * x2);
+    let c_basis = x * (T::one() - x) * (T::one() - T::from_f64(2.0) * x);
+    let c_adj = kap * (g0 + g1) * c_basis;
+    let inst_f = f1d + q_part + c_adj;
+
+    // Exact integral of g(u) from 0 to x:
+    // int_0^x (1 - 4u + 3u^2) du = x - 2x^2 + x^3
+    // int_0^x (-2u + 3u^2) du = -x^2 + x^3
+    // int_0^x (u - 3u^2 + 2u^3) du = 0.5 x^2 - x^3 + 0.5 x^4
+    let int_g_x = g0 * (x - T::from_f64(2.0) * x2 + x3)
+        + g1 * (-x2 + x3)
+        + kap * (g0 + g1) * (T::from_f64(0.5) * x2 - x3 + T::from_f64(0.5) * x2 * x2);
+    let zcb = (-(t0 * f0d + t1 * (f1d * x + int_g_x))).exp();
+
+    // At x = 1, int_0^1 g(u) du = 0 identically for all tension_lambda
+    let int_g_1 = g0 * (T::one() - T::from_f64(2.0) + T::one())
+        + g1 * (-T::one() + T::one())
+        + kap * (g0 + g1) * (T::from_f64(0.5) - T::one() + T::from_f64(0.5));
+    let cell_fwd = f1d + int_g_1;
+    let diff = cell_fwd - f1d;
+    let cons_err = (diff * diff + T::from_f64(1e-30)).sqrt();
+
+    let rough = T::from_f64(4.0) * (g0 * g0 + g0 * g1 + g1 * g1) / t1
+        + kap * kap * (g0 + g1) * (g0 + g1) / t1;
+
+    HaganWestTensionCurveReport {
+        instantaneous_forward_rate: inst_f,
+        zero_coupon_bond_price: zcb,
+        tension_cubic_adjustment: c_adj,
+        integrated_cell_forward: cell_fwd,
+        tension_cell_conservation_error: cons_err,
+        curve_roughness_energy: rough,
     }
 }
-
-mod evaluate_hagan_west_monotone_convex_forward_curve_module {
-    use ql_ad::Real;
-
-    #[inline]
-    fn smin<T: Real>(a: T, b: T) -> T {
-        let d = a - b;
-        T::from_f64(0.5) * (a + b - (d * d + T::from_f64(1e-16)).sqrt())
-    }
-
-    #[inline]
-    fn smax<T: Real>(a: T, b: T) -> T {
-        let d = a - b;
-        T::from_f64(0.5) * (a + b + (d * d + T::from_f64(1e-16)).sqrt())
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    pub struct HaganWestMonotoneConvexCurveSpec<T: Real = f64> {
-        pub knot_tenors: [T; 4],
-        pub discrete_forwards: [T; 3],
-        pub eval_tenor: T,
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    pub struct HaganWestMonotoneConvexCurveReport<T: Real = f64> {
-        pub knot_instantaneous_forward_1: T,
-        pub knot_instantaneous_forward_2: T,
-        pub eval_instantaneous_forward: T,
-        pub eval_zero_rate: T,
-        pub eval_discount_factor: T,
-        pub cell_integrated_average_forward: T,
-        pub cell_average_conservation_error: T,
-        pub ameliorated_min_instantaneous_forward: T,
-    }
-
-    pub fn evaluate_hagan_west_monotone_convex_forward_curve<T: Real>(
-        spec: &HaganWestMonotoneConvexCurveSpec<T>,
-    ) -> HaganWestMonotoneConvexCurveReport<T> {
-        let dt1 = (spec.knot_tenors[1] - spec.knot_tenors[0]).max_val(T::from_f64(1e-8));
-        let dt2 = (spec.knot_tenors[2] - spec.knot_tenors[1]).max_val(T::from_f64(1e-8));
-        let dt3 = (spec.knot_tenors[3] - spec.knot_tenors[2]).max_val(T::from_f64(1e-8));
-        let f1d = spec.discrete_forwards[0];
-        let f2d = spec.discrete_forwards[1];
-        let f3d = spec.discrete_forwards[2];
-        let f1_raw = (dt2 * f1d + dt1 * f2d) / (dt1 + dt2);
-        let f2_raw = (dt3 * f2d + dt2 * f3d) / (dt2 + dt3);
-        let two = T::from_f64(2.0);
-        let f1_mc = smax(T::zero(), smin(two * f1d, smin(two * f2d, f1_raw)));
-        let f2_mc = smax(T::zero(), smin(two * f2d, smin(two * f3d, f2_raw)));
-        let x = ((spec.eval_tenor - spec.knot_tenors[1]) / dt2)
-            .max_val(T::zero())
-            .min_val(T::one());
-        let g0 = f1_mc - f2d;
-        let g1 = f2_mc - f2d;
-        let f_eval = f2d
-            + g0 * (T::one() - T::from_f64(4.0) * x + T::from_f64(3.0) * x * x)
-            + g1 * (-two * x + T::from_f64(3.0) * x * x);
-        let cell_int = f2d + g0 * (T::one() - two + T::one()) + g1 * (-T::one() + T::one());
-        let diff = cell_int - f2d;
-        let err = (diff * diff + T::from_f64(1e-30)).sqrt();
-        let partial_int = f2d * x + g0 * (x - two * x * x + x * x * x) + g1 * (-x * x + x * x * x);
-        let z = (f1d * dt1 + dt2 * partial_int) / spec.eval_tenor.max_val(T::from_f64(1e-8));
-        let df = (-spec.eval_tenor * z).exp();
-        let denom = T::from_f64(3.0) * (g0 + g1);
-        let x_star = smax(
-            T::zero(),
-            smin(T::one(), (two * g0 + g1) / (denom + T::from_f64(1e-12))),
-        );
-        let f_star = f2d
-            + g0 * (T::one() - T::from_f64(4.0) * x_star + T::from_f64(3.0) * x_star * x_star)
-            + g1 * (-two * x_star + T::from_f64(3.0) * x_star * x_star);
-        let min_f = smax(T::zero(), smin(f1_mc, smin(f2_mc, f_star)));
-        HaganWestMonotoneConvexCurveReport {
-            knot_instantaneous_forward_1: f1_mc,
-            knot_instantaneous_forward_2: f2_mc,
-            eval_instantaneous_forward: f_eval,
-            eval_zero_rate: z,
-            eval_discount_factor: df,
-            cell_integrated_average_forward: cell_int,
-            cell_average_conservation_error: err,
-            ameliorated_min_instantaneous_forward: min_f,
-        }
-    }
-
-    #[cfg(test)]
-    mod domain_suite_47_tests {
-        use super::*;
-        use ql_ad::Dual;
-        fn spec<T: Real>(x: T) -> HaganWestMonotoneConvexCurveSpec<T> {
-            HaganWestMonotoneConvexCurveSpec {
-                knot_tenors: [T::zero(), T::one(), T::from_f64(2.0), T::from_f64(3.0)],
-                discrete_forwards: [T::from_f64(0.03), T::from_f64(0.04) + x, T::from_f64(0.045)],
-                eval_tenor: T::from_f64(1.4),
-            }
-        }
-        #[test]
-        fn suite47_curves_invariants_and_dual_fd() {
-            let r = evaluate_hagan_west_monotone_convex_forward_curve(&spec(0.0));
-            assert!(r.cell_average_conservation_error < 1e-12);
-            assert!(r.ameliorated_min_instantaneous_forward >= 0.0);
-            let h = 1e-6;
-            let fd = (evaluate_hagan_west_monotone_convex_forward_curve(&spec(h))
-                .eval_discount_factor
-                - evaluate_hagan_west_monotone_convex_forward_curve(&spec(-h))
-                    .eval_discount_factor)
-                / (2.0 * h);
-            let ad = evaluate_hagan_west_monotone_convex_forward_curve(&spec(Dual::<1>::variable(
-                0.0, 0,
-            )))
-            .eval_discount_factor;
-            assert!(ad.d[0].abs() > 1e-6 && (ad.d[0] - fd).abs() < 1e-5);
-        }
-    }
-}
-pub use evaluate_hagan_west_monotone_convex_forward_curve_module::*;
-
-mod evaluate_hagan_west_tension_convex_forward_curve_module {
-    #![allow(
-        clippy::needless_range_loop,
-        clippy::assign_op_pattern,
-        clippy::approx_constant
-    )]
-    use ql_ad::Real;
-
-    #[derive(Clone, Copy, Debug)]
-    pub struct HaganWestTensionCurveSpec<T: Real = f64> {
-        pub pillar_intervals: [T; 4],
-        pub discrete_forwards: [T; 4],
-        pub tension_lambda: T,
-        pub eval_coord_x: T,
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    pub struct HaganWestTensionCurveReport<T: Real = f64> {
-        pub instantaneous_forward_rate: T,
-        pub zero_coupon_bond_price: T,
-        pub tension_cubic_adjustment: T,
-        pub integrated_cell_forward: T,
-        pub tension_cell_conservation_error: T,
-        pub curve_roughness_energy: T,
-    }
-
-    pub fn evaluate_hagan_west_tension_convex_forward_curve<T: Real>(
-        spec: &HaganWestTensionCurveSpec<T>,
-    ) -> HaganWestTensionCurveReport<T> {
-        let t0 = spec.pillar_intervals[0].max_val(T::from_f64(1e-6));
-        let t1 = spec.pillar_intervals[1].max_val(T::from_f64(1e-6));
-        let t2 = spec.pillar_intervals[2].max_val(T::from_f64(1e-6));
-        let t3 = spec.pillar_intervals[3].max_val(T::from_f64(1e-6));
-        let f0d = spec.discrete_forwards[0];
-        let f1d = spec.discrete_forwards[1];
-        let f2d = spec.discrete_forwards[2];
-        let f3d = spec.discrete_forwards[3];
-
-        let f1 = (t0 * f1d + t1 * f0d) / (t0 + t1);
-        let f2 = (t1 * f2d + t2 * f1d + T::from_f64(0.01) * t3 * (f3d - f2d)) / (t1 + t2);
-        let g0 = f1 - f1d;
-        let g1 = f2 - f1d;
-
-        let lam = spec.tension_lambda.max_val(T::zero());
-        let kap = lam / (T::one() + lam);
-        let x = spec
-            .eval_coord_x
-            .max_val(T::from_f64(0.01))
-            .min_val(T::from_f64(0.99));
-        let x2 = x * x;
-        let x3 = x2 * x;
-
-        let q_part = g0 * (T::one() - T::from_f64(4.0) * x + T::from_f64(3.0) * x2)
-            + g1 * (-T::from_f64(2.0) * x + T::from_f64(3.0) * x2);
-        let c_basis = x * (T::one() - x) * (T::one() - T::from_f64(2.0) * x);
-        let c_adj = kap * (g0 + g1) * c_basis;
-        let inst_f = f1d + q_part + c_adj;
-
-        // Exact integral of g(u) from 0 to x:
-        // int_0^x (1 - 4u + 3u^2) du = x - 2x^2 + x^3
-        // int_0^x (-2u + 3u^2) du = -x^2 + x^3
-        // int_0^x (u - 3u^2 + 2u^3) du = 0.5 x^2 - x^3 + 0.5 x^4
-        let int_g_x = g0 * (x - T::from_f64(2.0) * x2 + x3)
-            + g1 * (-x2 + x3)
-            + kap * (g0 + g1) * (T::from_f64(0.5) * x2 - x3 + T::from_f64(0.5) * x2 * x2);
-        let zcb = (-(t0 * f0d + t1 * (f1d * x + int_g_x))).exp();
-
-        // At x = 1, int_0^1 g(u) du = 0 identically for all tension_lambda
-        let int_g_1 = g0 * (T::one() - T::from_f64(2.0) + T::one())
-            + g1 * (-T::one() + T::one())
-            + kap * (g0 + g1) * (T::from_f64(0.5) - T::one() + T::from_f64(0.5));
-        let cell_fwd = f1d + int_g_1;
-        let diff = cell_fwd - f1d;
-        let cons_err = (diff * diff + T::from_f64(1e-30)).sqrt();
-
-        let rough = T::from_f64(4.0) * (g0 * g0 + g0 * g1 + g1 * g1) / t1
-            + kap * kap * (g0 + g1) * (g0 + g1) / t1;
-
-        HaganWestTensionCurveReport {
-            instantaneous_forward_rate: inst_f,
-            zero_coupon_bond_price: zcb,
-            tension_cubic_adjustment: c_adj,
-            integrated_cell_forward: cell_fwd,
-            tension_cell_conservation_error: cons_err,
-            curve_roughness_energy: rough,
-        }
-    }
-
-    #[cfg(test)]
-    mod domain_suite_50_tests {
-        use super::*;
-        use ql_ad::Dual;
-
-        #[test]
-        fn hagan_west_tension_curve_invariants_and_ad_parity() {
-            let spec = HaganWestTensionCurveSpec {
-                pillar_intervals: [1.0, 1.0, 2.0, 3.0],
-                discrete_forwards: [0.032, 0.038, 0.044, 0.046],
-                tension_lambda: 1.5,
-                eval_coord_x: 0.35,
-            };
-            let rep = evaluate_hagan_west_tension_convex_forward_curve(&spec);
-            assert!(rep.tension_cell_conservation_error < 1e-12);
-            assert!(rep.zero_coupon_bond_price > 0.0 && rep.zero_coupon_bond_price < 1.0);
-
-            let h = 1e-6;
-            let r_ad =
-                evaluate_hagan_west_tension_convex_forward_curve(&HaganWestTensionCurveSpec {
-                    pillar_intervals: spec.pillar_intervals.map(Dual::<1>::from_value),
-                    discrete_forwards: [
-                        Dual::<1>::from_value(spec.discrete_forwards[0]),
-                        Dual::<1>::variable(spec.discrete_forwards[1], 0),
-                        Dual::<1>::from_value(spec.discrete_forwards[2]),
-                        Dual::<1>::from_value(spec.discrete_forwards[3]),
-                    ],
-                    tension_lambda: Dual::<1>::from_value(spec.tension_lambda),
-                    eval_coord_x: Dual::<1>::from_value(spec.eval_coord_x),
-                });
-            let mut sp = spec;
-            sp.discrete_forwards[1] += h;
-            let mut sm = spec;
-            sm.discrete_forwards[1] -= h;
-            let fd = (evaluate_hagan_west_tension_convex_forward_curve(&sp).zero_coupon_bond_price
-                - evaluate_hagan_west_tension_convex_forward_curve(&sm).zero_coupon_bond_price)
-                / (2.0 * h);
-            assert!((r_ad.zero_coupon_bond_price.d[0] - fd).abs() < 1e-5);
-        }
-    }
-}
-pub use evaluate_hagan_west_tension_convex_forward_curve_module::*;

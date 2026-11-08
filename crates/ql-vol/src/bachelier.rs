@@ -9,8 +9,15 @@ pub fn bachelier_price<T: Real>(
     discount: T,
     is_call: bool,
 ) -> T {
-    let s = normal_vol * expiry.sqrt();
-    if s.val() <= 0.0 {
+    if forward.val().is_nan()
+        || strike.val().is_nan()
+        || normal_vol.val().is_nan()
+        || expiry.val().is_nan()
+        || discount.val().is_nan()
+    {
+        return T::from_f64(f64::NAN);
+    }
+    if expiry.val() <= 0.0 || normal_vol.val() <= 0.0 {
         return discount
             * if is_call {
                 (forward - strike).max_val(T::zero())
@@ -18,6 +25,7 @@ pub fn bachelier_price<T: Real>(
                 (strike - forward).max_val(T::zero())
             };
     }
+    let s = normal_vol * expiry.sqrt();
     let d = (forward - strike) / s;
     let p = if is_call {
         (forward - strike) * d.norm_cdf() + s * d.norm_pdf()
@@ -59,36 +67,51 @@ pub fn bachelier_greeks<T: Real>(
     discount: T,
     is_call: bool,
 ) -> (T, T, T, T, T, T, T, T) {
-    let price = bachelier_price(forward, strike, vol, expiry, discount, is_call);
     if expiry.val() <= 0.0 || vol.val() <= 0.0 {
-        let sign = if is_call { 1.0 } else { -1.0 };
-        let indicator = if forward.val() > strike.val() {
-            1.0
+        let price = bachelier_price(forward, strike, vol, expiry, discount, is_call);
+        let delta_undisc = if is_call {
+            if forward.val() > strike.val() {
+                1.0
+            } else if forward.val() < strike.val() {
+                0.0
+            } else {
+                0.5
+            }
         } else if forward.val() < strike.val() {
+            -1.0
+        } else if forward.val() > strike.val() {
             0.0
         } else {
-            0.5
+            -0.5
         };
         return (
             price,
-            discount * T::from_f64(sign * indicator),
+            discount * T::from_f64(delta_undisc),
             T::zero(),
             T::zero(),
             T::zero(),
-            T::zero(),
+            -expiry * price,
             T::zero(),
             T::zero(),
         );
     }
-    let s = vol * expiry.sqrt();
+    let sqrt_t = expiry.sqrt();
+    let s = vol * sqrt_t;
     let d = (forward - strike) / s;
-    let sign = T::from_f64(if is_call { 1.0 } else { -1.0 });
-    let delta = discount * sign * d.norm_cdf();
-    let gamma = discount * d.norm_pdf() / s;
-    let vega = discount * expiry.sqrt() * d.norm_pdf();
-    let theta = discount * (-T::from_f64(0.5) * vol / expiry.sqrt()) * d.norm_pdf();
-    let rho = T::zero();
-    let vanna = T::zero();
-    let volga = discount * expiry.sqrt() * d.norm_pdf() * d * d / vol;
+    let pdf = d.norm_pdf();
+    let (undiscounted, delta) = if is_call {
+        let cdf = d.norm_cdf();
+        ((forward - strike) * cdf + s * pdf, discount * cdf)
+    } else {
+        let cdf = (-d).norm_cdf();
+        ((strike - forward) * cdf + s * pdf, -discount * cdf)
+    };
+    let price = discount * undiscounted;
+    let gamma = discount * pdf / s;
+    let vega = discount * sqrt_t * pdf;
+    let theta = discount * (-T::from_f64(0.5) * vol / sqrt_t) * pdf;
+    let rho = -expiry * price;
+    let vanna = -discount * d * pdf / vol;
+    let volga = discount * sqrt_t * pdf * d * d / vol;
     (price, delta, gamma, vega, theta, rho, vanna, volga)
 }

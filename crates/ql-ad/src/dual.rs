@@ -345,7 +345,8 @@ impl<const N: usize> Real for Dual<N> {
         self.unary(cdf0(self.val), pdf0(self.val))
     }
     fn norm_pdf(self) -> Self {
-        self.unary(pdf0(self.val), -self.val * pdf0(self.val))
+        let p = pdf0(self.val);
+        self.unary(p, -self.val * p)
     }
     fn min_val(self, o: Self) -> Self {
         if self.val <= o.val { self } else { o }
@@ -466,7 +467,19 @@ impl<const N: usize> Add for Dual2<N> {
 impl<const N: usize> Sub for Dual2<N> {
     type Output = Self;
     fn sub(self, o: Self) -> Self {
-        self + (-o)
+        let mut d1 = [0.0; N];
+        let mut d2 = [[0.0; N]; N];
+        for i in 0..N {
+            d1[i] = self.d1[i] - o.d1[i];
+            for j in 0..N {
+                d2[i][j] = self.d2[i][j] - o.d2[i][j];
+            }
+        }
+        Self {
+            val: self.val - o.val,
+            d1,
+            d2,
+        }
     }
 }
 impl<const N: usize> Mul for Dual2<N> {
@@ -556,7 +569,11 @@ impl<const N: usize> Add<f64> for Dual2<N> {
 impl<const N: usize> Sub<f64> for Dual2<N> {
     type Output = Self;
     fn sub(self, o: f64) -> Self {
-        self + (-o)
+        Self {
+            val: self.val - o,
+            d1: self.d1,
+            d2: self.d2,
+        }
     }
 }
 impl<const N: usize> Mul<f64> for Dual2<N> {
@@ -637,32 +654,39 @@ impl<const N: usize> Real for Dual2<N> {
         self.unary(self.val.ln(), 1.0 / self.val, -1.0 / (self.val * self.val))
     }
     fn sin(self) -> Self {
-        self.unary(self.val.sin(), self.val.cos(), -self.val.sin())
+        let s = self.val.sin();
+        self.unary(s, self.val.cos(), -s)
     }
     fn cos(self) -> Self {
-        self.unary(self.val.cos(), -self.val.sin(), -self.val.cos())
+        let c = self.val.cos();
+        self.unary(c, -self.val.sin(), -c)
     }
     fn tan(self) -> Self {
         let c = self.val.cos();
         let g = 1.0 / (c * c);
-        self.unary(self.val.tan(), g, 2.0 * self.val.tan() * g)
+        let t = self.val.tan();
+        self.unary(t, g, 2.0 * t * g)
     }
     fn atan(self) -> Self {
+        let denom = 1.0 + self.val * self.val;
         self.unary(
             self.val.atan(),
-            1.0 / (1.0 + self.val * self.val),
-            -2.0 * self.val / (1.0 + self.val * self.val).powi(2),
+            1.0 / denom,
+            -2.0 * self.val / (denom * denom),
         )
     }
     fn sinh(self) -> Self {
-        self.unary(self.val.sinh(), self.val.cosh(), self.val.sinh())
+        let s = self.val.sinh();
+        self.unary(s, self.val.cosh(), s)
     }
     fn cosh(self) -> Self {
-        self.unary(self.val.cosh(), self.val.sinh(), self.val.cosh())
+        let c = self.val.cosh();
+        self.unary(c, self.val.sinh(), c)
     }
     fn tanh(self) -> Self {
         let g = self.val.tanh();
-        self.unary(g, 1.0 - g * g, -2.0 * g * (1.0 - g * g))
+        let sech2 = 1.0 - g * g;
+        self.unary(g, sech2, -2.0 * g * sech2)
     }
     fn powf(self, p: f64) -> Self {
         if p == 0.0 {
@@ -716,7 +740,8 @@ impl<const N: usize> Real for Dual2<N> {
         )
     }
     fn norm_cdf(self) -> Self {
-        self.unary(cdf0(self.val), pdf0(self.val), -self.val * pdf0(self.val))
+        let p = pdf0(self.val);
+        self.unary(cdf0(self.val), p, -self.val * p)
     }
     fn norm_pdf(self) -> Self {
         let p = pdf0(self.val);

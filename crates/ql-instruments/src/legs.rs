@@ -1,7 +1,8 @@
 use ql_ad::{Real, SimdReal};
 use ql_curves::YieldTermStructure;
 use ql_time::{Date, DayCounter};
-#[derive(Debug, Clone, Default)]
+use serde::{Deserialize, Serialize};
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedCouponLeg {
     pub payment_dates: Vec<Date>,
     pub accrual_start_dates: Vec<Date>,
@@ -20,7 +21,7 @@ pub struct ResolvedCouponLeg {
 /// Compact fixed-rate SoA view used by high-throughput flat-curve valuation.
 /// Coupon amounts are materialized once at resolution, so a scenario only
 /// loads contiguous cashflows and payment times.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FixedRateLeg {
     pub cashflows: Vec<f64>,
     pub payment_times: Vec<f64>,
@@ -29,21 +30,30 @@ pub struct FixedRateLeg {
 
 impl FixedRateLeg {
     pub fn from_resolved(leg: &ResolvedCouponLeg) -> Self {
-        assert_eq!(leg.notionals.len(), leg.year_fractions.len());
-        assert_eq!(leg.notionals.len(), leg.rates_or_spreads.len());
-        assert_eq!(leg.notionals.len(), leg.payment_times.len());
+        let n = leg
+            .notionals
+            .len()
+            .min(leg.year_fractions.len())
+            .min(leg.rates_or_spreads.len())
+            .min(leg.payment_times.len());
         let cashflows = leg
             .notionals
             .iter()
             .zip(&leg.year_fractions)
             .zip(&leg.rates_or_spreads)
+            .take(n)
             .map(|((n, yf), r)| n * yf * r)
             .collect::<Vec<_>>();
-        let regular_dt = if leg.payment_times.len() > 1 {
-            let dt = leg.payment_times[1] - leg.payment_times[0];
+        let payment_times = leg
+            .payment_times
+            .iter()
+            .copied()
+            .take(n)
+            .collect::<Vec<_>>();
+        let regular_dt = if payment_times.len() > 1 {
+            let dt = payment_times[1] - payment_times[0];
             (dt > 0.0
-                && leg
-                    .payment_times
+                && payment_times
                     .windows(2)
                     .all(|w| (w[1] - w[0] - dt).abs() < 1e-14))
             .then_some(dt)
@@ -52,7 +62,7 @@ impl FixedRateLeg {
         };
         Self {
             cashflows,
-            payment_times: leg.payment_times.clone(),
+            payment_times,
             regular_dt,
         }
     }
@@ -61,17 +71,18 @@ impl FixedRateLeg {
     pub fn npv_simd_flat(&self, rate: f64) -> f64 {
         use core::simd::Simd;
         use core::simd::prelude::SimdFloat;
+        let n = self.cashflows.len().min(self.payment_times.len());
         let neg_rate = Simd::<f64, 8>::splat(-rate);
         let mut total = Simd::<f64, 8>::splat(0.0);
         let mut i = 0;
-        while i + 8 <= self.cashflows.len() {
+        while i + 8 <= n {
             let cash = Simd::<f64, 8>::from_slice(&self.cashflows[i..i + 8]);
             let times = Simd::<f64, 8>::from_slice(&self.payment_times[i..i + 8]);
             total += cash * SimdReal::exp(times * neg_rate);
             i += 8;
         }
         let mut out = total.reduce_sum();
-        while i < self.cashflows.len() {
+        while i < n {
             out += self.cashflows[i] * (-rate * self.payment_times[i]).exp();
             i += 1;
         }
@@ -81,6 +92,7 @@ impl FixedRateLeg {
     /// Value independent flat-rate scenarios in eight SIMD lanes.
     pub fn npv_simd_flat_batch(&self, rates: &[f64]) -> Vec<f64> {
         use core::simd::Simd;
+        let n = self.cashflows.len().min(self.payment_times.len());
         let mut out = vec![0.0; rates.len()];
         for (batch, chunk) in rates.chunks(8).enumerate() {
             let mut rate_arr = [0.0; 8];
@@ -89,15 +101,15 @@ impl FixedRateLeg {
             }
             let neg_rate = -Simd::<f64, 8>::from_array(rate_arr);
             let mut sum = Simd::<f64, 8>::splat(0.0);
-            if let Some(dt) = self.regular_dt {
+            if let Some(dt) = self.regular_dt.filter(|_| n > 0) {
                 let mut discount = SimdReal::exp(neg_rate * Simd::splat(self.payment_times[0]));
                 let q = SimdReal::exp(neg_rate * Simd::splat(dt));
-                for &cash in &self.cashflows {
+                for &cash in &self.cashflows[..n] {
                     sum += discount * Simd::splat(cash);
                     discount *= q;
                 }
             } else {
-                for (&cash, &time) in self.cashflows.iter().zip(&self.payment_times) {
+                for (&cash, &time) in self.cashflows[..n].iter().zip(&self.payment_times[..n]) {
                     sum += SimdReal::exp(neg_rate * Simd::splat(time)) * Simd::splat(cash);
                 }
             }
@@ -116,9 +128,17 @@ impl ResolvedCouponLeg {
     pub fn len(&self) -> usize {
         self.payment_dates.len()
     }
+    pub(crate) fn cashflow_len(&self) -> usize {
+        self.payment_dates
+            .len()
+            .min(self.payment_times.len())
+            .min(self.notionals.len())
+            .min(self.year_fractions.len())
+            .min(self.rates_or_spreads.len())
+    }
     pub fn npv_fixed_leg<T: Real>(&self, discount: &impl YieldTermStructure<T>) -> T {
         let mut x = T::zero();
-        for i in 0..self.len() {
+        for i in 0..self.cashflow_len() {
             let t = self.payment_times.get(i).copied().unwrap_or(0.0);
             x += T::from_f64(self.notionals[i] * self.year_fractions[i] * self.rates_or_spreads[i])
                 * discount.discount_factor(t);
@@ -131,15 +151,24 @@ impl ResolvedCouponLeg {
         forward: &impl YieldTermStructure<T>,
     ) -> T {
         let mut x = T::zero();
-        for i in 0..self.len() {
+        let mut prev_b: Option<(f64, T)> = None;
+        for i in 0..self.cashflow_len() {
+            if self.year_fractions[i].abs() < 1e-16 {
+                continue;
+            }
             let a = self.accrual_start_times.get(i).copied().unwrap_or(0.0);
             let b = self
                 .accrual_end_times
                 .get(i)
                 .copied()
                 .unwrap_or(a + self.year_fractions[i]);
-            let f = (forward.discount_factor(a) / forward.discount_factor(b) - T::one())
-                / self.year_fractions[i];
+            let df_a = match prev_b {
+                Some((prev, df)) if (a - prev).abs() == 0.0 => df,
+                _ => forward.discount_factor(a),
+            };
+            let df_b = forward.discount_factor(b);
+            prev_b = Some((b, df_b));
+            let f = (df_a / df_b - T::one()) / self.year_fractions[i];
             let rate = f * self.gearings.get(i).copied().unwrap_or(1.0) + self.rates_or_spreads[i];
             x += T::from_f64(self.notionals[i] * self.year_fractions[i])
                 * rate
@@ -152,7 +181,8 @@ impl ResolvedCouponLeg {
         use core::simd::prelude::SimdFloat;
         let mut total = Simd::<f64, 8>::splat(0.0);
         let mut i = 0;
-        while i + 8 <= self.len() {
+        let n = self.cashflow_len();
+        while i + 8 <= n {
             let notionals = Simd::<f64, 8>::from_slice(&self.notionals[i..i + 8]);
             let year_fractions = Simd::<f64, 8>::from_slice(&self.year_fractions[i..i + 8]);
             let rates = Simd::<f64, 8>::from_slice(&self.rates_or_spreads[i..i + 8]);
@@ -163,7 +193,7 @@ impl ResolvedCouponLeg {
             i += 8;
         }
         let mut out = total.reduce_sum();
-        while i < self.len() {
+        while i < n {
             out += self.notionals[i]
                 * self.year_fractions[i]
                 * self.rates_or_spreads[i]
@@ -180,7 +210,8 @@ impl ResolvedCouponLeg {
         let mut total = Simd::<f64, 8>::splat(0.0);
         let neg_rate = Simd::<f64, 8>::splat(-rate);
         let mut i = 0;
-        while i + 8 <= self.len() {
+        let n = self.cashflow_len();
+        while i + 8 <= n {
             let notionals = Simd::<f64, 8>::from_slice(&self.notionals[i..i + 8]);
             let year_fractions = Simd::<f64, 8>::from_slice(&self.year_fractions[i..i + 8]);
             let rates = Simd::<f64, 8>::from_slice(&self.rates_or_spreads[i..i + 8]);
@@ -190,7 +221,7 @@ impl ResolvedCouponLeg {
             i += 8;
         }
         let mut out = total.reduce_sum();
-        while i < self.len() {
+        while i < n {
             out += self.notionals[i]
                 * self.year_fractions[i]
                 * self.rates_or_spreads[i]
@@ -202,8 +233,7 @@ impl ResolvedCouponLeg {
     pub fn npv_swap_fast_f64(&self, discount: &impl YieldTermStructure<f64>) -> f64 {
         self.npv_fixed_leg(discount)
     }
-}
-impl ResolvedCouponLeg {
+
     pub fn single(
         payment_date: Date,
         payment_time: f64,

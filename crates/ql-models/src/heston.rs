@@ -87,10 +87,9 @@ pub struct BatesParams<T: Real> {
 impl<T: Real> BatesParams<T> {
     pub fn char_func_unit_spot(&self, u: Complex<T>, rate: T, div: T, tau: T) -> Complex<T> {
         let i = Complex::i();
-        let jump = (i * u * self.mu_j
-            - (Complex::from_real(self.sigma_j * self.sigma_j) * u * u) * T::from_f64(0.5))
-        .exp();
-        let comp = (self.mu_j + self.sigma_j * self.sigma_j * 0.5).exp() - 1.;
+        let half_sig_j2 = self.sigma_j * self.sigma_j * 0.5;
+        let jump = (i * u * self.mu_j - Complex::from_real(half_sig_j2) * u * u).exp();
+        let comp = (self.mu_j + half_sig_j2).exp() - 1.;
         self.heston.char_func_unit_spot(u, rate, div, tau)
             * (Complex::from_real(self.lambda * tau) * (jump - Complex::one() - i * u * comp)).exp()
     }

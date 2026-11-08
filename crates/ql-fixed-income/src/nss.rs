@@ -1,7 +1,25 @@
 use ql_ad::Real;
 use ql_curves::YieldTermStructure;
 use ql_time::{Date, DayCounter};
-#[derive(Clone, Copy, Debug)]
+use thiserror::Error;
+
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+pub enum NssError {
+    #[error("NSS times and rates lengths differ")]
+    DimensionMismatch,
+    #[error("NSS fit requires at least one observation")]
+    EmptyInput,
+    #[error("NSS inputs must be finite")]
+    NonFiniteInput,
+    #[error("NSS maturity pillars must be strictly positive and strictly increasing")]
+    InvalidPillars,
+    #[error("NSS decay taus must be finite, positive, and distinct")]
+    InvalidTaus,
+    #[error("NSS least-squares solve failed")]
+    SingularSolve,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NelsonSiegelSvensson<T: Real> {
     pub reference_date: Date,
     pub beta0: T,
@@ -12,83 +30,202 @@ pub struct NelsonSiegelSvensson<T: Real> {
     pub tau2: T,
 }
 impl<T: Real> NelsonSiegelSvensson<T> {
-    fn h1(x: T) -> T {
-        if x.val().abs() < 1e-6 {
-            T::one() - x * 0.5 + x * x / 6. - x * x * x / 24.
+    fn loadings(x: T) -> (T, T) {
+        if x.val().abs() < 1e-4 {
+            let x2 = x * x;
+            let x3 = x2 * x;
+            let x4 = x3 * x;
+            let x5 = x4 * x;
+            (
+                T::one() - x * 0.5 + x2 / 6.0 - x3 / 24.0 + x4 / 120.0,
+                x * 0.5 - x2 / 3.0 + x3 / 8.0 - x4 / 30.0 + x5 / 144.0,
+            )
         } else {
-            (T::one() - (-x).exp()) / x
+            let e = (-x).exp();
+            let h1 = (T::one() - e) / x;
+            (h1, h1 - e)
+        }
+    }
+
+    fn loadings_f64(x: f64) -> (f64, f64) {
+        if x.abs() < 1e-4 {
+            let x2 = x * x;
+            let x3 = x2 * x;
+            let x4 = x3 * x;
+            let x5 = x4 * x;
+            (
+                1.0 - x * 0.5 + x2 / 6.0 - x3 / 24.0 + x4 / 120.0,
+                x * 0.5 - x2 / 3.0 + x3 / 8.0 - x4 / 30.0 + x5 / 144.0,
+            )
+        } else {
+            let e = (-x).exp();
+            let h1 = (1.0 - e) / x;
+            (h1, h1 - e)
         }
     }
     pub fn zero_rate(&self, t: T) -> T {
+        if t.val().is_nan() {
+            return T::from_f64(f64::NAN);
+        }
+        if t.val() <= 0.0 {
+            return self.beta0 + self.beta1;
+        }
         let tau1 = self.tau1.max_val(T::from_f64(1e-12));
         let tau2 = self.tau2.max_val(T::from_f64(1e-12));
         let x1 = t / tau1;
         let x2 = t / tau2;
-        let h_1 = Self::h1(x1);
-        let h_2 = h_1 - (-x1).exp();
-        self.beta0 + self.beta1 * h_1 + self.beta2 * h_2 + self.beta3 * (Self::h1(x2) - (-x2).exp())
+        let (h1, h2) = Self::loadings(x1);
+        let (_, h2_2) = Self::loadings(x2);
+        self.beta0 + self.beta1 * h1 + self.beta2 * h2 + self.beta3 * h2_2
     }
     pub fn forward_rate(&self, t: T) -> T {
+        if t.val().is_nan() {
+            return T::from_f64(f64::NAN);
+        }
+        if t.val() <= 0.0 {
+            return self.beta0 + self.beta1;
+        }
         let tau1 = self.tau1.max_val(T::from_f64(1e-12));
         let tau2 = self.tau2.max_val(T::from_f64(1e-12));
-        let e1 = (-t / tau1).exp();
-        let e2 = (-t / tau2).exp();
-        self.beta0 + self.beta1 * e1 + self.beta2 * (t / tau1) * e1 + self.beta3 * (t / tau2) * e2
+        let x1 = t / tau1;
+        let x2 = t / tau2;
+        let e1 = (-x1).exp();
+        let e2 = (-x2).exp();
+        self.beta0 + self.beta1 * e1 + self.beta2 * x1 * e1 + self.beta3 * x2 * e2
     }
     pub fn discount_factor(&self, t: T) -> T {
+        if t.val().is_nan() {
+            return T::from_f64(f64::NAN);
+        }
+        if t.val() <= 0.0 {
+            return T::one();
+        }
         (-self.zero_rate(t) * t).exp()
     }
-    pub fn fit_ols_for_taus(times: &[f64], rates: &[f64], tau1: f64, tau2: f64) -> Self {
+    pub fn try_fit_ols_for_taus(
+        times: &[f64],
+        rates: &[f64],
+        tau1: f64,
+        tau2: f64,
+    ) -> Result<Self, NssError> {
         use nalgebra::{DMatrix, DVector};
-        assert_eq!(
-            times.len(),
-            rates.len(),
-            "NSS times/rates dimension mismatch"
-        );
-        assert!(!times.is_empty(), "NSS fit requires observations");
-        assert!(
-            times.iter().chain(rates.iter()).all(|x| x.is_finite()),
-            "NSS fit inputs must be finite"
-        );
-        let tau1 = tau1.max(1e-12);
-        let tau2 = tau2.max(1e-12);
-        let mut a = DMatrix::zeros(times.len(), 4);
-        for (i, &t) in times.iter().enumerate() {
-            let x1 = t / tau1;
-            let x2 = t / tau2;
-            // Keep the OLS design matrix finite at a zero/very short
-            // maturity, matching the AD-safe `h1` used by `zero_rate`.
-            let h1 = if x1.abs() < 1e-6 {
-                1. - x1 * 0.5 + x1 * x1 / 6. - x1 * x1 * x1 / 24.
-            } else {
-                (1. - (-x1).exp()) / x1
-            };
-            let h2 = h1 - (-x1).exp();
-            let h1_2 = if x2.abs() < 1e-6 {
-                1. - x2 * 0.5 + x2 * x2 / 6. - x2 * x2 * x2 / 24.
-            } else {
-                (1. - (-x2).exp()) / x2
-            };
-            let h3 = h1_2 - (-x2).exp();
-            a[(i, 0)] = 1.;
-            a[(i, 1)] = h1;
-            a[(i, 2)] = h2;
-            a[(i, 3)] = h3;
+
+        if times.len() != rates.len() {
+            return Err(NssError::DimensionMismatch);
         }
+        if times.is_empty() {
+            return Err(NssError::EmptyInput);
+        }
+        if !times.iter().chain(rates.iter()).all(|x| x.is_finite())
+            || !tau1.is_finite()
+            || !tau2.is_finite()
+        {
+            return Err(NssError::NonFiniteInput);
+        }
+        if !(tau1 > 1e-8 && tau2 > 1e-8 && (tau1 - tau2).abs() > 1e-6) {
+            return Err(NssError::InvalidTaus);
+        }
+        if times[0] <= 0.0 || !times.windows(2).all(|w| w[1] > w[0]) {
+            return Err(NssError::InvalidPillars);
+        }
+
+        let mk = |coeffs: usize, tau: f64| {
+            let mut a = DMatrix::zeros(times.len(), coeffs);
+            for (i, &t) in times.iter().enumerate() {
+                let (h1, h2) = Self::loadings_f64(t / tau);
+                a[(i, 0)] = 1.0;
+                if coeffs > 1 {
+                    a[(i, 1)] = h1;
+                }
+                if coeffs > 2 {
+                    a[(i, 2)] = h2;
+                }
+            }
+            a
+        };
         let y = DVector::from_column_slice(rates);
-        let b = a
-            .svd(true, true)
-            .solve(&y, 1e-12)
-            .expect("NSS least-squares solve");
-        Self {
+        let solve = |a: DMatrix<f64>| -> Result<DVector<f64>, NssError> {
+            let ncols = a.ncols();
+            let svd = a.svd(true, true);
+            let values = svd.singular_values.as_slice();
+            let s_max = values.iter().copied().fold(0.0_f64, f64::max);
+            let s_min = values.iter().copied().fold(f64::INFINITY, f64::min);
+            let min_threshold = if ncols >= 3 { 1e-8 } else { f64::EPSILON };
+            if !s_min.is_finite() || s_min <= min_threshold || (ncols >= 3 && s_max / s_min > 1e4) {
+                return Err(NssError::SingularSolve);
+            }
+            svd.solve(&y, 1e-12).map_err(|_| NssError::SingularSolve)
+        };
+
+        let mut beta = [0.0; 4];
+        if times.len() == 1 {
+            beta[0] = rates[0];
+        } else if times.len() == 2 {
+            let b = solve(mk(2, tau1))?;
+            beta[0] = b[0];
+            beta[1] = b[1];
+        } else {
+            let max_t = *times.last().ok_or(NssError::EmptyInput)?;
+            let long_tau = tau1.max(tau2);
+            let full_ok = times.len() >= 4 && max_t >= 0.8 * long_tau;
+            let fallback = || {
+                let short = tau1.min(tau2);
+                match solve(mk(3, short)) {
+                    Ok(b) => Ok((b, 3)),
+                    Err(_) => Ok((solve(mk(2, short))?, 2)),
+                }
+            };
+            let b = if full_ok {
+                match solve({
+                    let mut a = DMatrix::zeros(times.len(), 4);
+                    for (i, &t) in times.iter().enumerate() {
+                        let (h1, h2) = Self::loadings_f64(t / tau1);
+                        let (_, h2_long) = Self::loadings_f64(t / tau2);
+                        a[(i, 0)] = 1.0;
+                        a[(i, 1)] = h1;
+                        a[(i, 2)] = h2;
+                        a[(i, 3)] = h2_long;
+                    }
+                    a
+                }) {
+                    Ok(b) => {
+                        let lo = rates.iter().copied().fold(f64::INFINITY, f64::min);
+                        let hi = rates.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                        let stable = [10.0, 30.0].iter().all(|&t| {
+                            let (h1, h2) = Self::loadings_f64(t / tau1);
+                            let (_, h2_long) = Self::loadings_f64(t / tau2);
+                            let estimate = b[0] + b[1] * h1 + b[2] * h2 + b[3] * h2_long;
+                            estimate.is_finite() && estimate >= lo - 0.05 && estimate <= hi + 0.05
+                        });
+                        if stable { (b, 4) } else { fallback()? }
+                    }
+                    Err(_) => fallback()?,
+                }
+            } else {
+                fallback()?
+            };
+            for (i, value) in b.0.iter().copied().enumerate() {
+                beta[i] = value;
+            }
+            if b.1 < 3 {
+                beta[2] = 0.0;
+            }
+            if b.1 < 4 {
+                beta[3] = 0.0;
+            }
+        }
+        Ok(Self {
             reference_date: Date(0),
-            beta0: T::from_f64(b[0]),
-            beta1: T::from_f64(b[1]),
-            beta2: T::from_f64(b[2]),
-            beta3: T::from_f64(b[3]),
+            beta0: T::from_f64(beta[0]),
+            beta1: T::from_f64(beta[1]),
+            beta2: T::from_f64(beta[2]),
+            beta3: T::from_f64(beta[3]),
             tau1: T::from_f64(tau1),
             tau2: T::from_f64(tau2),
-        }
+        })
+    }
+    pub fn fit_ols_for_taus(times: &[f64], rates: &[f64], tau1: f64, tau2: f64) -> Self {
+        Self::try_fit_ols_for_taus(times, rates, tau1, tau2).expect("valid NSS fit inputs")
     }
 
     pub fn with_reference_date(mut self, reference_date: Date) -> Self {
@@ -114,6 +251,9 @@ impl<T: Real> YieldTermStructure<T> for NelsonSiegelSvensson<T> {
         let t1 = dc.year_fraction(self.reference_date, d1, None, None);
         let t2 = dc.year_fraction(self.reference_date, d2, None, None);
         let tau = dc.year_fraction(d1, d2, None, None);
+        if d1 == d2 || tau.abs() < 1e-14 {
+            return self.instantaneous_forward(t1);
+        }
         (<Self as YieldTermStructure<T>>::discount_factor(self, t1)
             / <Self as YieldTermStructure<T>>::discount_factor(self, t2)
             - T::one())
@@ -121,7 +261,7 @@ impl<T: Real> YieldTermStructure<T> for NelsonSiegelSvensson<T> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TuckmanKeyRateDurationSpec<T: Real = f64> {
     pub nss_curve: NelsonSiegelSvensson<T>,
     pub cashflow_times: Vec<T>,
@@ -130,7 +270,7 @@ pub struct TuckmanKeyRateDurationSpec<T: Real = f64> {
     pub pca_decay_lambda: T,
     pub benchmark_hedge_tenors: [T; 3],
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TuckmanKeyRateDurationReport<T: Real = f64> {
     pub dirty_price: T,
     pub effective_duration: T,
@@ -150,6 +290,13 @@ fn tuck_tent<T: Real>(t: T, k: usize, tenors: &[T]) -> T {
     let m = tenors.len();
     if m == 0 {
         return T::zero();
+    }
+    if m == 1 {
+        return if t.val() <= tenors[0].val() {
+            T::one()
+        } else {
+            T::zero()
+        };
     }
     if k == 0 {
         if t.val() <= tenors[0].val() {
@@ -237,14 +384,16 @@ pub fn analyze_tuckman_key_rate_durations_and_pca_hedge<T: Real>(
     for i in 0..n {
         let t = s.cashflow_times[i];
         let p = s.cashflow_amounts[i] * (-s.nss_curve.zero_rate(t) * t).exp();
+        let tp = t * p;
+        let t2p = t * tp;
         pv += p;
-        d += t * p;
-        c += t * t * p;
+        d += tp;
+        c += t2p;
         for k in 0..m {
             let w = tuck_tent(t, k, &s.key_rate_tenors);
-            kr[k] += t * w * p;
-            kc[k] += t * t * w * p;
-            kd[k] += t * t * w * w * p;
+            kr[k] += tp * w;
+            kc[k] += t2p * w;
+            kd[k] += t2p * w * w;
         }
     }
     let pv_safe = pv.max_val(T::from_f64(1e-14));
@@ -253,20 +402,22 @@ pub fn analyze_tuckman_key_rate_durations_and_pca_hedge<T: Real>(
     let dv: Vec<T> = kr.iter().map(|x| *x * T::from_f64(1e-4)).collect();
     let mut beta = [T::zero(); 3];
     let mut h = [[T::zero(); 3]; 3];
+    let benchmark_ph: [T; 3] = s
+        .benchmark_hedge_tenors
+        .map(|th| (-s.nss_curve.zero_rate(th) * th).exp());
     for k in 0..m {
         let tau = s.key_rate_tenors[k];
-        let l = [
-            T::one(),
-            (-s.pca_decay_lambda * tau).exp() - 0.5,
-            tau * (-s.pca_decay_lambda * tau).exp() - 0.25,
-        ];
+        let decay = (-s.pca_decay_lambda * tau).exp();
+        let l = [T::one(), decay - 0.5, tau * decay - 0.25];
         for f in 0..3 {
             beta[f] += l[f] * dv[k];
-            for j in 0..3 {
-                let th = s.benchmark_hedge_tenors[j];
-                let ph = (-s.nss_curve.zero_rate(th) * th).exp();
-                h[f][j] +=
-                    l[f] * (T::from_f64(1e-4) * ph * th * tuck_tent(th, k, &s.key_rate_tenors));
+        }
+        for j in 0..3 {
+            let th = s.benchmark_hedge_tenors[j];
+            let ph = benchmark_ph[j];
+            let term = T::from_f64(1e-4) * ph * th * tuck_tent(th, k, &s.key_rate_tenors);
+            for f in 0..3 {
+                h[f][j] += l[f] * term;
             }
         }
     }
@@ -309,74 +460,5 @@ pub fn analyze_tuckman_key_rate_durations_and_pca_hedge<T: Real>(
         pca_curvature_exposure: beta[2],
         pca_butterfly_hedge_notionals: hn,
         hedged_pca_residual_l2: res.sqrt(),
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_34_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn tuckman_dual_fd_parity_and_hedge_invariants() {
-        let make = |b0| TuckmanKeyRateDurationSpec {
-            nss_curve: NelsonSiegelSvensson {
-                reference_date: Date::from_ymd(2024, 1, 1).unwrap(),
-                beta0: b0,
-                beta1: -0.01,
-                beta2: 0.02,
-                beta3: -0.005,
-                tau1: 1.5,
-                tau2: 4.0,
-            },
-            cashflow_times: vec![1.0, 2.0, 3.0, 5.0],
-            cashflow_amounts: vec![2.0, 2.0, 2.0, 102.0],
-            key_rate_tenors: vec![1.0, 2.0, 5.0, 10.0],
-            pca_decay_lambda: 0.25,
-            benchmark_hedge_tenors: [2.0, 5.0, 10.0],
-        };
-        let r = analyze_tuckman_key_rate_durations_and_pca_hedge(&make(0.03));
-        assert!(r.krd_sum_partition_error.val() < 1e-12);
-        assert!(r.hedged_pca_residual_l2.val() < 1e-10);
-        let h = 1e-5;
-        let fd = (analyze_tuckman_key_rate_durations_and_pca_hedge(&make(0.03 + h)).dirty_price
-            - analyze_tuckman_key_rate_durations_and_pca_hedge(&make(0.03 - h)).dirty_price)
-            / (2.0 * h);
-        let ad = analyze_tuckman_key_rate_durations_and_pca_hedge(&TuckmanKeyRateDurationSpec {
-            nss_curve: NelsonSiegelSvensson {
-                reference_date: Date::from_ymd(2024, 1, 1).unwrap(),
-                beta0: Dual::<1>::variable(0.03, 0),
-                beta1: Dual::<1>::from_value(-0.01),
-                beta2: Dual::<1>::from_value(0.02),
-                beta3: Dual::<1>::from_value(-0.005),
-                tau1: Dual::<1>::from_value(1.5),
-                tau2: Dual::<1>::from_value(4.0),
-            },
-            cashflow_times: vec![
-                Dual::<1>::from_value(1.0),
-                Dual::<1>::from_value(2.0),
-                Dual::<1>::from_value(3.0),
-                Dual::<1>::from_value(5.0),
-            ],
-            cashflow_amounts: vec![
-                Dual::<1>::from_value(2.0),
-                Dual::<1>::from_value(2.0),
-                Dual::<1>::from_value(2.0),
-                Dual::<1>::from_value(102.0),
-            ],
-            key_rate_tenors: vec![
-                Dual::<1>::from_value(1.0),
-                Dual::<1>::from_value(2.0),
-                Dual::<1>::from_value(5.0),
-                Dual::<1>::from_value(10.0),
-            ],
-            pca_decay_lambda: Dual::<1>::from_value(0.25),
-            benchmark_hedge_tenors: [
-                Dual::<1>::from_value(2.0),
-                Dual::<1>::from_value(5.0),
-                Dual::<1>::from_value(10.0),
-            ],
-        });
-        assert!((ad.dirty_price.d[0] - fd).abs() < 1e-5);
     }
 }

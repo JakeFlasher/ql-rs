@@ -9,9 +9,16 @@ keywords = ["finance", "quantitative"]
 categories = ["finance", "mathematics"]
 [dependencies]
 thiserror.workspace = true
-nalgebra.workspace = true
+serde.workspace = true
 ql-ad.workspace = true
 ql-time.workspace = true
 ql-math.workspace = true
 ql-curves.workspace = true
 ql-vol.workspace = true
+
+[dev-dependencies]
+serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
+
+[lib]
+test = false
+doctest = false

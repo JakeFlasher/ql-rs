@@ -1,4 +1,4 @@
-use crate::{BitsetCalendar, BusinessDayConvention, Date, Frequency, Period};
+use crate::{BitsetCalendar, BusinessDayConvention, Date, Frequency, Period, TimeError};
 use smallvec::SmallVec;
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ pub enum DateGenerationRule {
     Twentieth,
     TwentiethImm,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Schedule {
     pub dates: SmallVec<[Date; 64]>,
     pub is_regular: SmallVec<[bool; 64]>,
@@ -33,7 +33,7 @@ impl Schedule {
         self.dates.is_empty()
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduleBuilder {
     effective_date: Date,
     termination_date: Date,
@@ -93,22 +93,46 @@ impl ScheduleBuilder {
         self.next_to_last_date = x;
         self
     }
-    pub fn build(self) -> Schedule {
-        assert!(
-            !matches!(
-                self.tenor,
-                Period::Days(0)
-                    | Period::Weeks(0)
-                    | Period::Months(0)
-                    | Period::Years(0)
-                    | Period::Frequency(0, _)
-            ),
-            "schedule tenor must be non-zero"
-        );
-        assert!(
-            self.effective_date <= self.termination_date,
-            "effective date must not be after termination date"
-        );
+    pub fn try_build(self) -> Result<Schedule, TimeError> {
+        let once_zero = self.rule == DateGenerationRule::Zero
+            && matches!(self.tenor, Period::Frequency(_, Frequency::Once));
+        let invalid_tenor = match self.tenor {
+            Period::Days(v) | Period::Weeks(v) | Period::Months(v) | Period::Years(v) => v <= 0,
+            Period::Frequency(v, f) => {
+                !once_zero && (v <= 0 || matches!(f, Frequency::NoFrequency | Frequency::Once))
+            }
+        };
+        if invalid_tenor {
+            return Err(TimeError::InvalidSchedule("tenor must be positive"));
+        }
+        if self.effective_date > self.termination_date {
+            return Err(TimeError::InvalidSchedule(
+                "effective date must not be after termination date",
+            ));
+        }
+        if self
+            .first_date
+            .is_some_and(|x| x <= self.effective_date || x >= self.termination_date)
+        {
+            return Err(TimeError::InvalidSchedule(
+                "first date is outside the schedule",
+            ));
+        }
+        if self
+            .next_to_last_date
+            .is_some_and(|x| x <= self.effective_date || x >= self.termination_date)
+        {
+            return Err(TimeError::InvalidSchedule(
+                "next-to-last date is outside the schedule",
+            ));
+        }
+        if let (Some(first), Some(last)) = (self.first_date, self.next_to_last_date)
+            && first > last
+        {
+            return Err(TimeError::InvalidSchedule(
+                "first date follows next-to-last date",
+            ));
+        }
         let mut raw: SmallVec<[Date; 64]> = SmallVec::new();
         match self.rule {
             DateGenerationRule::Zero => {
@@ -120,16 +144,15 @@ impl ScheduleBuilder {
             | DateGenerationRule::Twentieth
             | DateGenerationRule::TwentiethImm => {
                 raw.push(self.effective_date);
+                let mut cursor = self.effective_date;
                 if let Some(x) = self.first_date
                     && x > self.effective_date
                 {
                     raw.push(x);
+                    cursor = x;
                 }
-                let mut k = 1;
                 loop {
-                    let n = self
-                        .effective_date
-                        .add_period(scale_period(self.tenor, k), self.end_of_month);
+                    let n = cursor.add_period(scale_period(self.tenor, 1), self.end_of_month);
                     if n >= self.termination_date {
                         break;
                     }
@@ -144,7 +167,7 @@ impl ScheduleBuilder {
                     if raw.last().copied() != Some(n) {
                         raw.push(n);
                     }
-                    k += 1;
+                    cursor = n;
                 }
                 if let Some(x) = self.next_to_last_date
                     && x > raw.last().copied().unwrap_or(self.effective_date)
@@ -157,16 +180,15 @@ impl ScheduleBuilder {
             DateGenerationRule::Backward => {
                 let mut rev: SmallVec<[Date; 64]> = SmallVec::new();
                 rev.push(self.termination_date);
+                let mut cursor = self.termination_date;
                 if let Some(x) = self.next_to_last_date
                     && x < self.termination_date
                 {
                     rev.push(x);
+                    cursor = x;
                 }
-                let mut k = 1;
                 loop {
-                    let p = self
-                        .termination_date
-                        .add_period(scale_period(self.tenor, -k), self.end_of_month);
+                    let p = cursor.add_period(scale_period(self.tenor, -1), self.end_of_month);
                     if p <= self.effective_date {
                         break;
                     }
@@ -179,7 +201,7 @@ impl ScheduleBuilder {
                     if rev.last().copied() != Some(p) {
                         rev.push(p);
                     }
-                    k += 1;
+                    cursor = p;
                 }
                 if let Some(x) = self.first_date
                     && x > self.effective_date
@@ -197,7 +219,7 @@ impl ScheduleBuilder {
         // schedule is strictly chronological and contains no duplicate node.
         raw.sort_unstable();
         raw.dedup();
-        let mut dates: SmallVec<[Date; 64]> = SmallVec::new();
+        let mut adjusted: SmallVec<[Date; 64]> = SmallVec::with_capacity(raw.len());
         for (i, d) in raw.iter().enumerate() {
             let conv = if i + 1 == raw.len() {
                 self.termination_convention.unwrap_or(self.convention)
@@ -205,32 +227,61 @@ impl ScheduleBuilder {
                 self.convention
             };
             let mut x = *d;
-            if matches!(self.rule, DateGenerationRule::ThirdWednesday) {
-                if let Ok(im) = crate::imm_date(d.year(), d.month()) {
-                    x = im;
+            match self.rule {
+                DateGenerationRule::ThirdWednesday => {
+                    let (year, month, _) = d.ymd();
+                    if let Ok(im) = crate::imm_date(year, month) {
+                        x = im;
+                    }
                 }
-            } else if matches!(self.rule, DateGenerationRule::Twentieth) {
-                if let Ok(z) = Date::from_ymd(d.year(), d.month(), 20) {
-                    x = z;
+                DateGenerationRule::Twentieth => {
+                    let (year, month, _) = d.ymd();
+                    if let Ok(z) = Date::from_ymd(year, month, 20) {
+                        x = z;
+                    }
                 }
-            } else if matches!(self.rule, DateGenerationRule::TwentiethImm)
-                && let Ok(z) = crate::cds_date(d.year(), d.month())
-            {
-                x = z;
+                DateGenerationRule::TwentiethImm => {
+                    let (year, month, _) = d.ymd();
+                    if let Ok(z) = crate::cds_date(year, month) {
+                        x = z;
+                    }
+                }
+                _ => {}
             }
-            dates.push(self.calendar.adjust(x, conv));
+            adjusted.push(self.calendar.adjust(x, conv));
         }
-        let mut regular = SmallVec::new();
+        let mut raw_regular: SmallVec<[bool; 64]> =
+            SmallVec::with_capacity(raw.len().saturating_sub(1));
         for i in 0..raw.len().saturating_sub(1) {
-            regular.push(raw[i].add_period(self.tenor, self.end_of_month) == raw[i + 1]);
+            raw_regular.push(raw[i].add_period(self.tenor, self.end_of_month) == raw[i + 1]);
         }
-        Schedule {
+        let mut dates: SmallVec<[Date; 64]> = SmallVec::with_capacity(adjusted.len());
+        let mut is_regular: SmallVec<[bool; 64]> = SmallVec::with_capacity(raw_regular.len());
+        let mut group_last = 0usize;
+        for (i, date) in adjusted.iter().copied().enumerate() {
+            if dates.is_empty() {
+                dates.push(date);
+                group_last = i;
+                continue;
+            }
+            if dates.last().copied() == Some(date) {
+                group_last = i;
+                continue;
+            }
+            is_regular.push(raw_regular[group_last]);
+            dates.push(date);
+            group_last = i;
+        }
+        Ok(Schedule {
             dates,
-            is_regular: regular,
+            is_regular,
             convention: self.convention,
             calendar: self.calendar,
             end_of_month: self.end_of_month,
-        }
+        })
+    }
+    pub fn build(self) -> Schedule {
+        self.try_build().expect("valid schedule")
     }
 }
 fn scale_period(p: Period, n: i32) -> Period {

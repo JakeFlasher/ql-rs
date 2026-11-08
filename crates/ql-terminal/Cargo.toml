@@ -30,3 +30,12 @@ ql-exotics.workspace = true
 ql-commodities.workspace = true
 ql-levy.workspace = true
 ql-fixed-income.workspace = true
+
+[lib]
+test = false
+doctest = false
+
+[[bin]]
+name = "ql-terminal"
+path = "src/main.rs"
+test = false

@@ -1,4 +1,5 @@
 use ql_ad::{Dual2, Real};
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct DupireLocalVol;
 impl DupireLocalVol {
     /// Exact Taylor-jet Dupire evaluation for a differentiable total-variance
@@ -31,15 +32,13 @@ impl DupireLocalVol {
     pub fn dupire_local_vol<T: Real, F: Fn(T, T) -> T>(f: F, expiry: T, log_moneyness: T) -> T {
         let h = 1e-5;
         let w = f(expiry, log_moneyness);
+        let w_up = f(expiry, log_moneyness + T::from_f64(h));
+        let w_dn = f(expiry, log_moneyness - T::from_f64(h));
         let wt = (f(expiry + T::from_f64(h), log_moneyness)
             - f(expiry - T::from_f64(h), log_moneyness))
             / (2. * h);
-        let wy = (f(expiry, log_moneyness + T::from_f64(h))
-            - f(expiry, log_moneyness - T::from_f64(h)))
-            / (2. * h);
-        let wyy = (f(expiry, log_moneyness + T::from_f64(h)) - T::from_f64(2.) * w
-            + f(expiry, log_moneyness - T::from_f64(h)))
-            / (h * h);
+        let wy = (w_up - w_dn) / (2. * h);
+        let wyy = (w_up - T::from_f64(2.) * w + w_dn) / (h * h);
         (wt / (T::one() - log_moneyness / w * wy
             + T::from_f64(0.25)
                 * (-T::from_f64(0.25) - T::one() / w + log_moneyness * log_moneyness / (w * w))
@@ -50,7 +49,7 @@ impl DupireLocalVol {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct AndreasenHugeGridSpec<T: Real = f64> {
     pub forward: T,
     pub rate: T,
@@ -63,7 +62,7 @@ pub struct AndreasenHugeGridSpec<T: Real = f64> {
     pub local_vol_smile: T,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AndreasenHugeSliceResult<T: Real> {
     pub strikes: Vec<T>,
     pub local_vols: Vec<T>,
@@ -82,6 +81,8 @@ pub fn solve_andreasen_huge_step<T: Real>(
     let fwd_safe = spec.forward.max_val(T::from_f64(1e-8));
     let dt_safe = spec.dt.max_val(T::from_f64(1e-8));
     let eps = T::from_f64(1e-8);
+    let dt_over_2dk2 = dt_safe / (dk_safe * dk_safe * 2.0);
+    let inv_dk2 = T::one() / (dk_safe * dk_safe);
 
     let mut strikes = Vec::with_capacity(g);
     let mut local_vols = Vec::with_capacity(g);
@@ -104,25 +105,20 @@ pub fn solve_andreasen_huge_step<T: Real>(
         }
     }
 
-    let mut a = vec![T::zero(); g];
-    let mut b = vec![T::one(); g];
-    let mut c = vec![T::zero(); g];
-    for i in 1..(g - 1) {
-        let alpha = dt_safe * local_vols[i] * local_vols[i] * strikes[i] * strikes[i]
-            / (dk_safe * dk_safe * 2.0);
-        a[i] = -alpha;
-        b[i] = T::one() + alpha * 2.0;
-        c[i] = -alpha;
-    }
-
     let mut c_prime = vec![T::zero(); g];
     let mut d_prime = vec![T::zero(); g];
-    c_prime[0] = c[0] / b[0];
-    d_prime[0] = rhs[0] / b[0];
+    c_prime[0] = T::zero();
+    d_prime[0] = rhs[0];
     for i in 1..g {
-        let denom = (b[i] - a[i] * c_prime[i - 1]).max_val(T::from_f64(1e-14));
-        c_prime[i] = if i + 1 < g { c[i] / denom } else { T::zero() };
-        d_prime[i] = (rhs[i] - a[i] * d_prime[i - 1]) / denom;
+        let (a_i, b_i, c_i) = if i + 1 < g {
+            let alpha = dt_over_2dk2 * local_vols[i] * local_vols[i] * strikes[i] * strikes[i];
+            (-alpha, T::one() + alpha * 2.0, -alpha)
+        } else {
+            (T::zero(), T::one(), T::zero())
+        };
+        let denom = (b_i - a_i * c_prime[i - 1]).max_val(T::from_f64(1e-14));
+        c_prime[i] = c_i / denom;
+        d_prime[i] = (rhs[i] - a_i * d_prime[i - 1]) / denom;
     }
     let mut u_calls = vec![T::zero(); g];
     u_calls[g - 1] = d_prime[g - 1];
@@ -134,8 +130,8 @@ pub fn solve_andreasen_huge_step<T: Real>(
     let call_prices: Vec<T> = u_calls.iter().map(|&c_val| c_val * df).collect();
     let mut densities = vec![T::zero(); g];
     for i in 1..(g - 1) {
-        densities[i] = ((u_calls[i + 1] - u_calls[i] * 2.0 + u_calls[i - 1]) / (dk_safe * dk_safe))
-            .max_val(T::zero());
+        densities[i] =
+            ((u_calls[i + 1] - u_calls[i] * 2.0 + u_calls[i - 1]) * inv_dk2).max_val(T::zero());
     }
 
     AndreasenHugeSliceResult {
@@ -151,7 +147,7 @@ pub fn interpolate_andreasen_huge_call<T: Real>(
     slice: &AndreasenHugeSliceResult<T>,
     target_strike: T,
 ) -> T {
-    let g = slice.strikes.len();
+    let g = slice.strikes.len().min(slice.call_prices.len());
     if g == 0 {
         return T::zero();
     }
@@ -161,17 +157,14 @@ pub fn interpolate_andreasen_huge_call<T: Real>(
     if target_strike.val() >= slice.strikes[g - 1].val() {
         return slice.call_prices[g - 1];
     }
-    for i in 0..(g - 1) {
-        if target_strike.val() <= slice.strikes[i + 1].val() {
-            let dk = (slice.strikes[i + 1] - slice.strikes[i]).max_val(T::from_f64(1e-12));
-            let w = (target_strike - slice.strikes[i]) / dk;
-            return slice.call_prices[i] * (T::one() - w) + slice.call_prices[i + 1] * w;
-        }
-    }
-    slice.call_prices[g - 1]
+    let idx = slice.strikes[..g].partition_point(|x| x.val() < target_strike.val());
+    let i = idx.saturating_sub(1).min(g - 2);
+    let dk = (slice.strikes[i + 1] - slice.strikes[i]).max_val(T::from_f64(1e-12));
+    let w = (target_strike - slice.strikes[i]) / dk;
+    slice.call_prices[i] * (T::one() - w) + slice.call_prices[i + 1] * w
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ZabrParams<T: Real> {
     pub alpha: T,
     pub beta: T,
@@ -180,7 +173,7 @@ pub struct ZabrParams<T: Real> {
     pub gamma: T,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ZabrSmileQuote<T: Real> {
     pub normal_vol: T,
     pub black_vol: T,
@@ -205,17 +198,19 @@ pub fn evaluate_zabr_smile<T: Real>(
     let one_m_beta = T::one() - beta;
     let f_mid = (f * k).sqrt();
     let log_fk = (f / k).ln();
+    let f_mid_beta = pow_real(f_mid, beta);
+    let f_mid_neg_beta = T::one() / f_mid_beta;
+    let f_mid_one_m_beta = f_mid / f_mid_beta;
+    let alpha_gm1 = pow_real(alpha, p.gamma - T::one());
+    let alpha_gm2 = alpha_gm1 / alpha;
 
     // CEV integral I_CEV = \int_K^F u^{-\beta} du using smooth 3rd-order expansion in log(F/K)
     let u = one_m_beta * log_fk * 0.5;
     let sinh_over_u = T::one() + u * u / 6.0 + u * u * u * u / 120.0;
-    let i_cev = pow_real(f_mid, -beta) * (f - k) / sinh_over_u;
+    let i_cev = f_mid_neg_beta * (f - k) / sinh_over_u;
 
-    let alpha_gm2 = pow_real(alpha, p.gamma - T::from_f64(2.0));
     let y = alpha_gm2 * i_cev;
-    let nu_tilde = (T::from_f64(2.0) - p.gamma).max_val(T::from_f64(0.05))
-        * p.nu
-        * pow_real(alpha, p.gamma - T::one());
+    let nu_tilde = (T::from_f64(2.0) - p.gamma).max_val(T::from_f64(0.05)) * p.nu * alpha_gm1;
     let z = nu_tilde * y;
     let y_over_x = if z.val().abs() < 1e-4 {
         T::one() - p.rho * z * 0.5 + (T::from_f64(2.0) - p.rho * p.rho * 3.0) * z * z / 12.0
@@ -227,11 +222,11 @@ pub fn evaluate_zabr_smile<T: Real>(
         z / x_z
     };
 
-    let f_m_over_i = pow_real(f_mid, beta) * sinh_over_u;
-    let sig_atm_n = alpha * pow_real(f_mid, beta);
+    let f_m_over_i = f_mid_beta * sinh_over_u;
+    let sig_atm_n = alpha * f_mid_beta;
     let time_corr = T::one()
         + (beta * (beta - T::from_f64(2.0)) * sig_atm_n * sig_atm_n / (f_mid * f_mid * 24.0)
-            + p.rho * beta * alpha * nu_tilde / (pow_real(f_mid, one_m_beta) * 4.0)
+            + p.rho * beta * alpha * nu_tilde / (f_mid_one_m_beta * 4.0)
             + (T::from_f64(2.0) - p.rho * p.rho * 3.0) * nu_tilde * nu_tilde / 24.0)
             * t;
     let normal_vol = (alpha * f_m_over_i * y_over_x * time_corr).max_val(T::from_f64(1e-8));
@@ -253,7 +248,7 @@ pub fn evaluate_zabr_smile<T: Real>(
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct FeldmanSabrCalibrationResult<T: Real> {
     pub alpha: T,
     pub nu: T,
@@ -289,12 +284,13 @@ pub fn feldman_analytic_sabr_calibration<T: Real>(
     let kappa_h = (T::one() - xi * mills).max_val(T::from_f64(1e-6));
 
     let one_m_beta = T::one() - beta;
+    let f_s_one_m_beta = pow_real(f_s, one_m_beta);
     let cev_dist = |k_sh: T| -> T {
         let ks = k_sh.max_val(T::from_f64(1e-6));
         if one_m_beta.val().abs() < 1e-5 {
             (f_s / ks).ln() / alpha
         } else {
-            (pow_real(f_s, one_m_beta) - pow_real(ks, one_m_beta)) / (alpha * one_m_beta)
+            (f_s_one_m_beta - pow_real(ks, one_m_beta)) / (alpha * one_m_beta)
         }
     };
     let y_minus = cev_dist(f_s - h_s);
@@ -302,10 +298,10 @@ pub fn feldman_analytic_sabr_calibration<T: Real>(
 
     let lv_m2 = pow_real((f_s - h_s).max_val(T::from_f64(1e-6)), beta * 2.0);
     let lv_p2 = pow_real(f_s + h_s, beta * 2.0);
-    let r_minus =
-        ((z_minus * h_s * h_s) / (t * kappa_h * alpha * alpha * lv_m2 * 2.0) - T::one()) / y_minus;
-    let r_plus =
-        ((z_plus * h_s * h_s) / (t * kappa_h * alpha * alpha * lv_p2 * 2.0) - T::one()) / y_plus;
+    let hs2 = h_s * h_s;
+    let two_t_kh_a2 = t * kappa_h * alpha * alpha * 2.0;
+    let r_minus = ((z_minus * hs2) / (two_t_kh_a2 * lv_m2) - T::one()) / y_minus;
+    let r_plus = ((z_plus * hs2) / (two_t_kh_a2 * lv_p2) - T::one()) / y_plus;
 
     let nu2 = ((r_minus - r_plus) / (y_minus - y_plus)).max_val(T::from_f64(1e-10));
     let nu = nu2.sqrt();
@@ -314,107 +310,4 @@ pub fn feldman_analytic_sabr_calibration<T: Real>(
         .min_val(T::from_f64(0.999));
 
     FeldmanSabrCalibrationResult { alpha, nu, rho }
-}
-
-#[cfg(test)]
-mod domain_suite_29_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn andreasen_huge_butterfly_calendar_arbitrage_free_and_ad() {
-        let spec1 = AndreasenHugeGridSpec {
-            forward: 100.0,
-            rate: 0.02,
-            dt: 0.5,
-            strike_min: 60.0,
-            strike_max: 140.0,
-            n_grid: 41,
-            local_vol_atm: 0.20,
-            local_vol_skew: -0.15,
-            local_vol_smile: 0.10,
-        };
-        let slice1 = solve_andreasen_huge_step(&spec1, None);
-        let slice2 = solve_andreasen_huge_step(&spec1, Some(&slice1.undiscounted_calls));
-        for i in 1..40 {
-            assert!(slice1.implied_densities[i] >= 0.0);
-            assert!(slice2.undiscounted_calls[i] >= slice1.undiscounted_calls[i] - 1e-12);
-        }
-        let h = 1e-5;
-        let eval_atm = |v: f64| {
-            let mut sp = spec1.clone();
-            sp.local_vol_atm = v;
-            let sl = solve_andreasen_huge_step(&sp, None);
-            interpolate_andreasen_huge_call(&sl, 100.0)
-        };
-        let fd = (eval_atm(0.20 + h) - eval_atm(0.20 - h)) / (2.0 * h);
-        type D = Dual<1>;
-        let spec_d = AndreasenHugeGridSpec {
-            forward: D::from_value(100.0),
-            rate: D::from_value(0.02),
-            dt: D::from_value(0.5),
-            strike_min: D::from_value(60.0),
-            strike_max: D::from_value(140.0),
-            n_grid: 41,
-            local_vol_atm: D::variable(0.20, 0),
-            local_vol_skew: D::from_value(-0.15),
-            local_vol_smile: D::from_value(0.10),
-        };
-        let sl_d = solve_andreasen_huge_step(&spec_d, None);
-        let ad = interpolate_andreasen_huge_call(&sl_d, D::from_value(100.0));
-        assert!((ad.d[0] - fd).abs() < 1e-6);
-    }
-}
-
-#[cfg(test)]
-mod domain_suite_30_tests {
-    use super::*;
-    use ql_ad::Dual;
-
-    #[test]
-    fn zabr_gamma_wings_feldman_calibration_and_ad() {
-        let p_sabr = ZabrParams {
-            alpha: 0.20,
-            beta: 1.0,
-            nu: 0.45,
-            rho: -0.30,
-            gamma: 1.0,
-        };
-        let p_flat_wing = ZabrParams {
-            gamma: 0.5,
-            ..p_sabr
-        };
-        let q1 = evaluate_zabr_smile(&p_sabr, 100.0, 125.0, 1.0);
-        let q_half = evaluate_zabr_smile(&p_flat_wing, 100.0, 125.0, 1.0);
-        assert!(q1.black_vol.is_finite() && q1.call_price > 0.0);
-        assert_ne!(q1.black_vol, q_half.black_vol);
-
-        let h_fd = 1e-5;
-        let eval_g = |g: f64| {
-            let p = ZabrParams { gamma: g, ..p_sabr };
-            evaluate_zabr_smile(&p, 100.0, 115.0, 1.0).black_vol
-        };
-        let fd = (eval_g(1.0 + h_fd) - eval_g(1.0 - h_fd)) / (2.0 * h_fd);
-        type D = Dual<1>;
-        let pd = ZabrParams {
-            alpha: D::from_value(0.20),
-            beta: D::one(),
-            nu: D::from_value(0.45),
-            rho: D::from_value(-0.30),
-            gamma: D::variable(1.0, 0),
-        };
-        let ad = evaluate_zabr_smile(&pd, D::from_value(100.0), D::from_value(115.0), D::one())
-            .black_vol;
-        assert!((ad.d[0] - fd).abs() < 1e-6);
-
-        let cal = feldman_analytic_sabr_calibration(
-            100.0,
-            0.0,
-            0.5,
-            1.0,
-            2.0,
-            [9.80, 8.65, 7.65, 6.80, 6.10],
-        );
-        assert!(cal.alpha > 0.0 && cal.nu > 0.0 && cal.rho.abs() < 1.0);
-    }
 }

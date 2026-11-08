@@ -43,6 +43,22 @@ fn popcnt_and_daycounts() {
             < 1e-14
     );
 }
+
+#[test]
+fn icma_weekly_daily_and_empty_reference_periods_are_finite() {
+    let start = Date::from_ymd(2024, 1, 1).unwrap();
+    let end = start.add_days(1);
+    for frequency in [Frequency::Weekly, Frequency::Daily] {
+        let value = DayCounter::ActActIcma { frequency }.year_fraction(start, end, None, None);
+        assert!(value.is_finite());
+    }
+    let value = DayCounter::ActActIcma {
+        frequency: Frequency::Monthly,
+    }
+    .year_fraction(start, end, Some(start), Some(start));
+    assert!(value.is_finite());
+    assert!(value > 0.0);
+}
 #[test]
 fn schedule_anchor() {
     let cal = std::sync::Arc::new(BitsetCalendar::weekend_only());
@@ -58,5 +74,20 @@ fn schedule_anchor() {
     .build();
     assert_eq!(s.dates()[1].day(), 28);
     assert_eq!(s.dates()[2].day(), 31);
-    assert_eq!(s.dates()[2].day(), 31);
+}
+
+#[test]
+fn schedule_and_date_boundary_errors_are_fallible() {
+    let cal = std::sync::Arc::new(BitsetCalendar::weekend_only());
+    let d0 = Date::from_ymd(2024, 1, 1).unwrap();
+    let d1 = Date::from_ymd(2025, 1, 1).unwrap();
+    let err = ScheduleBuilder::new(d0, d1, Period::Months(-6), cal)
+        .try_build()
+        .unwrap_err();
+    assert!(matches!(err, TimeError::InvalidSchedule(_)));
+    let cal = BitsetCalendar::weekend_only();
+    assert!(cal.business_days_between(Date::MIN, Date::MAX).abs() > 0);
+    let afb = DayCounter::ActActIsda.year_fraction(Date::MIN, Date::MAX, None, None);
+    assert!(afb.is_finite());
+    assert_eq!(Date::MAX.end_of_month(), Date::MAX);
 }

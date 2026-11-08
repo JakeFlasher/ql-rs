@@ -1,6 +1,6 @@
 use crate::LevyModel;
 use ql_ad::Real;
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct KouJumpDiffusion<T: Real> {
     pub sigma: T,
     pub lambda_j: T,
@@ -18,49 +18,47 @@ impl<T: Real> LevyModel<T> for KouJumpDiffusion<T> {
     }
     fn char_exponent(&self, u: T) -> (T, T) {
         let u2 = u * u;
-        let r1 = self.eta1 * self.eta1 / (self.eta1 * self.eta1 + u2);
-        let r2 = self.eta2 * self.eta2 / (self.eta2 * self.eta2 + u2);
+        let eta1_sq = self.eta1 * self.eta1;
+        let eta2_sq = self.eta2 * self.eta2;
+        let p_down = T::one() - self.p_up;
+        let d1 = eta1_sq + u2;
+        let d2 = eta2_sq + u2;
+        let r1 = eta1_sq / d1;
+        let r2 = eta2_sq / d2;
         let re = -self.sigma * self.sigma * u2 * 0.5
-            + self.lambda_j * (self.p_up * r1 + (T::one() - self.p_up) * r2 - 1.0);
-        let im = self.lambda_j
-            * u
-            * (self.p_up * self.eta1 / (self.eta1 * self.eta1 + u2)
-                - (T::one() - self.p_up) * self.eta2 / (self.eta2 * self.eta2 + u2));
+            + self.lambda_j * (self.p_up * r1 + p_down * r2 - 1.0);
+        let im = self.lambda_j * u * (self.p_up * self.eta1 / d1 - p_down * self.eta2 / d2);
         (re, im)
     }
     fn char_exponent_shifted(&self, u: T, beta: T) -> (T, T) {
         let u2 = u * u;
         let e1 = self.eta1 - beta;
         let e2 = self.eta2 + beta;
-        let d1 = e1 * e1 + u2;
-        let d2 = e2 * e2 + u2;
+        let sig2 = self.sigma * self.sigma;
+        let p_down = T::one() - self.p_up;
+        let d1 = (self.eta1 - beta) * (self.eta1 - beta) + u * u;
+        let d2 = (self.eta2 + beta) * (self.eta2 + beta) + u * u;
         let b2_u2 = beta * beta - u2;
-        let re = self.sigma * self.sigma * b2_u2 * 0.5
-            + self.lambda_j
-                * (self.p_up * self.eta1 * e1 / d1 + (T::one() - self.p_up) * self.eta2 * e2 / d2
-                    - 1.0);
-        let im = self.sigma * self.sigma * u * beta
-            + self.lambda_j
-                * u
-                * (self.p_up * self.eta1 / d1 - (T::one() - self.p_up) * self.eta2 / d2);
+        let up_ratio = self.p_up * self.eta1 / d1;
+        let down_ratio = p_down * self.eta2 / d2;
+        let re = sig2 * b2_u2 * 0.5 + self.lambda_j * (up_ratio * e1 + down_ratio * e2 - 1.0);
+        let im = sig2 * u * beta + self.lambda_j * u * (up_ratio - down_ratio);
         (re, im)
     }
     fn cumulants(&self, r: T, q: T, t: T) -> (T, T, T) {
         let om = self.martingale_compensator();
-        let c1 = (r - q
-            + om
-            + self.lambda_j * (self.p_up / self.eta1 - (T::one() - self.p_up) / self.eta2))
-            * t;
+        let p_down = T::one() - self.p_up;
+        let eta1_2 = self.eta1 * self.eta1;
+        let eta2_2 = self.eta2 * self.eta2;
+        let eta1_3 = eta1_2 * self.eta1;
+        let eta2_3 = eta2_2 * self.eta2;
+        let eta1_4 = eta1_3 * self.eta1;
+        let eta2_4 = eta2_3 * self.eta2;
+        let c1 = (r - q + om + self.lambda_j * (self.p_up / self.eta1 - p_down / self.eta2)) * t;
         let c2 = (self.sigma * self.sigma
-            + self.lambda_j
-                * 2.0
-                * (self.p_up / (self.eta1 * self.eta1)
-                    + (T::one() - self.p_up) / (self.eta2 * self.eta2)))
+            + self.lambda_j * 2.0 * (self.p_up / eta1_2 + p_down / eta2_2))
             * t;
-        let c4 = self.lambda_j
-            * 24.0
-            * (self.p_up / self.eta1.powf(4.0) + (T::one() - self.p_up) / self.eta2.powf(4.0))
-            * t;
+        let c4 = self.lambda_j * 24.0 * (self.p_up / eta1_4 + p_down / eta2_4) * t;
         (c1, c2, c4)
     }
 }
