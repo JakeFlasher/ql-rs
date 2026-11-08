@@ -2,7 +2,6 @@
 name = "ql-curves"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
 repository.workspace = true
 description = "Multi-curve OIS/IBOR discount and forward curve bootstrapping with IFT sensitivities"
 keywords = ["finance", "quantitative"]

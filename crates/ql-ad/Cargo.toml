@@ -2,7 +2,6 @@
 name = "ql-ad"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
 repository.workspace = true
 description = "Forward dual numbers, second-order duals, reverse block-arena tape, and IFT primitives"
 keywords = ["finance", "quantitative"]

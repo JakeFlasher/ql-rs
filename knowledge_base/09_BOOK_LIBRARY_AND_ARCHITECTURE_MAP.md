@@ -1,9 +1,7 @@
 # Domain bibliography
 
-These monographs organize mathematical background by domain, not by required
-local file layout. Books and papers are optional, ignored research assets with
-their own licenses. No fixed local-library count is part of the build. Model
-coverage must be established from implementation and tests, not book ownership.
+Mathematical background by domain. The implementation pointers below connect
+these topics to workspace modules.
 
 | Domain | Representative Monographs & Authors | Core Quantitative / Institutional Domain |
 |---|---|---|
@@ -29,5 +27,3 @@ See the [architecture map](05_BLUEPRINT_MODERN_RUST_QUANTLIB.md) for fixed-incom
 credit, XVA, model, volatility and portfolio modules. Read local API assumptions
 for mandatory convertibles, dilution, prepayment, recovery conventions,
 common-shock XVA, signatures, GARCH, tail risk, execution and attribution.
-A bibliography connection does not establish that a complete textbook model
-or regulatory standard is implemented.

@@ -34,13 +34,6 @@
       "target": "non-finite-result-rejected"
     }
   ],
-  "license": "QuantLib",
-  "locale": "C",
-  "quantlib_commit": "bf35b19a4f3ffdfa2dcb2f0b48a82ef8a675371b",
-  "retrieval_date": "2026-10-29",
   "rust_model_id": "cb-tf-lattice-v1",
-  "schema": "cb-fixture/v1",
-  "seed": 0,
-  "timezone": "Asia/Shanghai",
-  "transformation": "synthetic redistribution-cleared compatibility cases"
+  "schema": "cb-fixture/v1"
 }

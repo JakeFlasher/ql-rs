@@ -2,7 +2,6 @@
 name = "ql-scripting"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
 repository.workspace = true
 description = "Declarative payoff scripting VM"
 keywords=["finance","scripting"]

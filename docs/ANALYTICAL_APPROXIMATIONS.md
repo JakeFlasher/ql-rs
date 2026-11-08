@@ -1,6 +1,6 @@
 # Cross-domain analytical approximation notes
 
-These formulas describe the implemented cross-domain generic `Real` proxies, not a derivation or reproduction of the named literature models. Coefficients and extra terms belong to these approximations. Financial validity and admissible domains require separate review.
+These formulas describe the implemented cross-domain generic `Real` proxies, not a derivation or reproduction of the named literature models. Coefficients and extra terms belong to these approximations.
 
 ## Cross-Domain Analytical Kernels
 

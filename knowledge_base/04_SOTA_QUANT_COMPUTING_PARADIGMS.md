@@ -147,7 +147,7 @@ different implementation and error policy.
   is related literature, not a claim that every lattice here is that algorithm.
 - XVA depends on netting, collateral lag, default dependence, funding conventions
   and unpaid cashflows. `compute_bilateral_xva` is the bilateral funding entry
-  point. FRTB/SIMM analytics are not a guarantee of regulatory compliance.
+  point.
 - Mean-CVaR smoothing changes the excess-loss hinge; transient-impact execution
   depends on resilience and liquidity assumptions. Shrinkage and robust
   allocation address estimation error without eliminating model risk.

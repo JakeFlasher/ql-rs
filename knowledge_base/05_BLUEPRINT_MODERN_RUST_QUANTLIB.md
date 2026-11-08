@@ -56,7 +56,7 @@ Date / Calendar / Convention
 
 ## 4. Subsystem Architecture Matrix
 
-| Domain | Crates | Mathematical engines | Verification |
+| Domain | Crates | Mathematical engines | Numerical tests |
 |---|---|---|---|
 | Time | `ql-time` | Date serials, calendars, POPCNT, day counts | Calendar parity and time suite |
 | AD/math | `ql-ad`, `ql-math` | Dual/Dual2, arena tape, IFT, bivariate normal, copulas, roots/interpolators | AD/math/copula suites |
@@ -66,10 +66,10 @@ Date / Calendar / Convention
 | Asset classes | `ql-credit`, `ql-inflation`, `ql-fx`, `ql-exotics`, `ql-commodities` | CDS/CDS-Swaption/Index-CDS-Swaption/CMCDS/JLT migration/CDO/Base-Correlation/kth-to-default/Black-Cox-Structural, CPI & ZCIIS/YYIIS swaps/caps/swaptions & Jarrow-Yildirim 3F, FX smiles/VV-digitals-barriers/TARF/Accumulator/PRDC/RKF/XCCS, MtM-resetting XCCS, KIKO/window barriers, barriers/Parisian, compound/chooser/lookback/Asian/Rainbow/Spread/Cliquet/Himalaya/Napoleon/Atlas/Altiplano/Extensible/Discrete-Div/Timer/Passport, Everest and capped-timer options, Worst-Of Autocallable, Heston/Bates/corridor variance swaps, SS2F IFT, Gibson-Schwartz 2F, 3-leg crack/dark spreads, weather HDD/CDD and clean spark/dark spreads, Commodity APO, Swing/Take-or-Pay/Gas-Storage/BESS DP | Asset-class AD parity and crate suites |
 | Chinese convertible bonds | `ccb` | Immutable contract resolution, SSE/SZSE exchange calendar snapshots, mandatory-time Tsiveriotis–Fernandes / CRR trees, AFV PDE, LSMC, and institutional analytics | Contract/calendar conformance, tree/PDE/LSMC parity, and analytics invariants |
 | Risk/automation | `ql-scripting`, `ql-xva`, `ql-dml`, `ql-portfolio` | VM/AAD, XVA/FtD-XVA/FCA-FBA-ColVA/CTD-COLVA/Turlakov-WWR/MPoR/CCDS/SA-CCR/BA-CVA/KVA/SIMM/DIM/FRTB, DML/NN/PLS, DAG, coherent ES/EVaR/CDaR/Factor-Risk, Black-Litterman/Idzorek/Kelly, Ledoit-Wolf, Gerber/Marchenko-Pastur/NCO, minimum-torsion ENB, entropy pooling, dynamic SIMM/MVA, Schur-HRP/OAS nonlinear shrinkage, Box/Robust-Markowitz KKT IFT, Mean-CVaR, HRP, 1D & Multi-Asset Almgren-Chriss/Obizhaeva-Wang/Kratz-Schöneborn Dark-Pool & IFT Risk-Parity | Risk/portfolio AD parity and crate suites |
-| Delivery | `ql-benches`, `ql-terminal` | Statistical parity, SDK, 148-tab Braille/ANSI UI | Benchmark registry parity and terminal suite |
+| Delivery | `ql-benches`, `ql-terminal` | Statistical parity, SDK, 148-tab Braille/ANSI UI | Benchmark parity and terminal suite |
 
 The terminal prelude is a convenience surface, not a re-export of every workspace
 crate (in particular, use `ccb` directly). Model names identify numerical families;
 see the [method assumptions](04_SOTA_QUANT_COMPUTING_PARADIGMS.md) and
-[approximation notes](../docs/QUANT_FINANCE_THEORY_AND_LITERATURE_AUDIT.md) before
+[approximation notes](../docs/ANALYTICAL_APPROXIMATIONS.md) before
 interpreting named proxies as complete implementations of the cited papers.

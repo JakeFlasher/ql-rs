@@ -1,6 +1,6 @@
 # Literature and References
 
-These references connect mathematical topics to workspace modules. “Informs” means related or inspirational literature, not a claim that the full paper algorithm is implemented or independently validated. Local PDF filenames are not bibliographic evidence; builds and documentation do not require a local research library.
+These references connect mathematical topics to workspace modules. “Informs” means related or inspirational literature, not a claim that the full paper algorithm is implemented or independently validated.
 
 ## AAD, IFT, DML, and contract languages
 
@@ -26,7 +26,7 @@ These references connect mathematical topics to workspace modules. “Informs”
 
 11. **Bahr Berthold Elsman 2015 Symbolic Financial Contracts** — Symbolic causality and contract rewriting motivate ql-scripting declarative products.
 
-12. [Glasserman & Karmarkar, *Differential ML with a Difference* (2025; revised 2026)](https://arxiv.org/abs/2512.05301) — Discusses derivative-label bias for discontinuous payoffs and alternative estimators; relevant to ql-dml, not authored by Huge & Savine.
+12. [Glasserman & Karmarkar, *Differential ML with a Difference* (2025; revised 2026)](https://arxiv.org/abs/2512.05301) — Discusses derivative-label bias for discontinuous payoffs and alternative estimators; relevant to ql-dml.
 
 ## PDE, Monte Carlo, COS, and RQMC
 
@@ -145,7 +145,7 @@ These references connect mathematical topics to workspace modules. “Informs”
 | Repository | Role in ql-rs design |
 |---|---|
 | `repos/QuantLib` | Canonical C++ contracts, conventions, analytic engines, and regression references. |
-| `repos/RustQuant` | Comparative Rust audit and identification of completeness gaps. |
+| `repos/RustQuant` | Rust crate boundaries and schedule/pricing integration. |
 | `repos/quantsupport` | Unified scalar traits, AAD tape, scripting, and immutable stores. |
 | `repos/rateslib` | Manifold-shared Dual/Dual2 and global multi-curve IFT patterns. |
 | `repos/stochastic-rs` | SIMD/GPU stochastic-process and PDE patterns. |
@@ -161,23 +161,5 @@ The engines also follow Black (1976), Heston (1993), Merton (1976), Kou (2002), 
 
 ## Additional simulation and allocation references
 
-- [Kalicanin Dimitrov, Malyarenko, Dimitrov & Ni, *Almost-Exact Simulation Scheme for Heston-type Models: Bermudan and American Option Pricing* (submitted December 2025)](https://arxiv.org/abs/2601.00815). This is the identity of the local file labelled as Goutte/double-Heston; it does not establish the provenance of the workspace's Double Heston COS engine.
-- [Cotton, *Schur Complementary Allocation: A Unification of Hierarchical Risk Parity and Minimum Variance Portfolios* (2024)](https://arxiv.org/abs/2411.05807). Related allocation literature, not evidence for a finance paper at arXiv 2609.11718.
-
-## Optional local-library provenance cautions
-
-The following filenames do not identify the documents they contain. They are
-local-only assets; the bibliography above uses primary references instead.
-No local file needs to be renamed, downloaded or removed to build the workspace.
-
-| Local lookup label | Document identity / limitation |
-|---|---|
-| `26_Brigo_Capponi_2010_Credit_Default_Swaps_Hazard_Rate_Calibration.pdf` | Hetényi, rigid-rotor mean-field theory (arXiv 0911.3780); unrelated to CDS. |
-| `44_Jacquier_et_al_2024_Deep_Calibration_Rough_Vol.pdf` | Sánchez-Jiménez et al., structured-light precision in oil paintings; unrelated to volatility calibration. |
-| `63_General_Approach_Parisian_Stopping_Times_Markov_Processes_2021.pdf` | van den Eijnden et al., neutron-star X-ray binary radio census (arXiv 2107.05286); unrelated to Parisian pricing. |
-| `haentjens_inthout_2011_heston_hull_white_pde.pdf` | Sonnenfeld et al., dark-matter contraction / Salpeter IMF (arXiv 1111.4215); use the Haentjens–in ’t Hout primary reference above. |
-| `schur_bridge_nested_clustered_optimization_2026.pdf` | Mao & Zhou, regular Landsberg metrics (arXiv 2609.11718); unrelated to portfolio allocation. |
-| `17_Junike_Pankrashkin_2022_Precise_COS_Truncation_Range.pdf` | Le Floc’h (arXiv 2005.13248), not Junike–Pankrashkin. |
-| `19_Huge_Savine_2025_Differential_ML_With_A_Difference.pdf` | Glasserman & Karmarkar (arXiv 2512.05301), not Huge–Savine. |
-| `59_Tasche_2018_Capital_Allocation_FRTB_Expected_Shortfall.pdf` | Li & Xing (arXiv 1801.07358), not Tasche. |
-| `goutte_2026_double_heston_simulation_option_pricing.pdf` | Kalicanin Dimitrov et al. (arXiv 2601.00815), not Goutte. |
+- [Kalicanin Dimitrov, Malyarenko, Dimitrov & Ni, *Almost-Exact Simulation Scheme for Heston-type Models: Bermudan and American Option Pricing* (submitted December 2025)](https://arxiv.org/abs/2601.00815).
+- [Cotton, *Schur Complementary Allocation: A Unification of Hierarchical Risk Parity and Minimum Variance Portfolios* (2024)](https://arxiv.org/abs/2411.05807).

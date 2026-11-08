@@ -66,13 +66,8 @@ fn config(scale: usize) -> BenchConfig {
     BenchConfig {
         warmup_iters,
         samples,
-        // Repeat each fixed workload enough times to amortize timer and
-        // scheduler jitter when the workspace's integration binaries run in
-        // parallel.  `scale` changes only this repetition count; the domain
-        // workload itself remains invariant across test and bench modes.
-        // The short parity configuration intentionally uses one iteration so
-        // the complete 150-suite test remains a fast parity invariant
-        // check rather than a second timing benchmark.
+        // Larger sample sets use more repetitions to amortize timer cost.
+        // Repetition does not change the fixed numerical workload.
         iters_per_sample: if samples <= 3 {
             scale.max(1)
         } else {
@@ -4354,9 +4349,8 @@ pub fn run_all_suites(scale: usize) -> Vec<ComparisonRow> {
     run_all_benchmarks(scale)
 }
 
-/// Fast deterministic suite runner used by integration tests.  Numerical
-/// parity and invariants are checked by every suite; hardware-sensitive
-/// speedup gates remain opt-in in the test harness.
+/// Fast deterministic suite runner used by integration tests.
+/// Every suite checks its numerical parity and invariants.
 pub fn run_all_benchmark_suites_with_config(
     warmup_iters: usize,
     samples: usize,
@@ -4365,7 +4359,6 @@ pub fn run_all_benchmark_suites_with_config(
 }
 
 /// Compatibility spelling retained for callers using the capitalised Config alias.
-/// verbatim (`Config` was capitalised there).
 #[deprecated(note = "use run_all_benchmark_suites_with_config")]
 #[allow(non_snake_case)]
 pub fn run_all_benchmark_suites_with_Config(

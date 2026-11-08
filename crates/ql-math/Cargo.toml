@@ -2,7 +2,6 @@
 name = "ql-math"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
 repository.workspace = true
 description = "Interpolators, root-finders, Gaussian quadratures, and Levenberg-Marquardt optimizers"
 keywords = ["finance", "quantitative"]

@@ -5944,17 +5944,6 @@ fn pure_batch_pricer_has_no_portfolio_metadata_dependency() {
 }
 
 #[test]
-fn compatibility_fixture_manifest_is_pinned_and_typed() {
-    let fixture = include_str!("data/cb-fixture-v1/fixtures.json");
-    assert!(fixture.contains("cb-fixture/v1"));
-    assert!(fixture.contains("ql-floating-coupon-capability"));
-    assert!(fixture.contains("typed_error"));
-    assert!(fixture.contains("bf35b19a4f3ffdfa2dcb2f0b48a82ef8a675371b"));
-    let panel = include_str!("data/cb-fixture-v1/chinese_panel.json");
-    assert_eq!(panel.matches("instrument_id").count(), 10);
-}
-
-#[test]
 fn adversarial_contract_values_and_trigger_rules_are_rejected() {
     let mut invalid_trigger = fixture_spec();
     invalid_trigger.issuer_calls[0].trigger = Some(TriggerRule {

@@ -1,9 +1,8 @@
 /target
-# High-performance local path dependencies; restore exact commits with
-# scripts/restore_local_dependencies.sh rather than committing generated clones.
+# Local Cargo path dependencies.
 /repos
 
-# Python verification/synchronization bytecode caches.
+# Python bytecode caches.
 __pycache__/
 
 # Local PDF research library.

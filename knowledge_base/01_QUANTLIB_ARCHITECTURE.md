@@ -1,8 +1,6 @@
 # C++ QuantLib architecture: contracts and trade-offs
 
-Scope: source inspection of [QuantLib at bf35b19a](https://github.com/lballabio/QuantLib/tree/bf35b19a4f3ffdfa2dcb2f0b48a82ef8a675371b).
-These observations are about that revision and selected APIs, not a claim that
-all QuantLib configurations behave identically or cannot be modernized.
+Design comparisons with [QuantLib at bf35b19a](https://github.com/lballabio/QuantLib/tree/bf35b19a4f3ffdfa2dcb2f0b48a82ef8a675371b).
 
 ## Domain structure worth retaining
 
@@ -15,9 +13,7 @@ lookback, lockout and observation-shift rules.
 
 The numerical layers separate term structures and calibration helpers from
 models, stochastic processes and engines. Finite-difference pricing separates
-meshers, operators, boundary/step conditions and splitting schemes. The test
-suite is useful comparative evidence, but this workspace's benchmark harness
-does not execute it or certify equivalent product coverage.
+meshers, operators, boundary/step conditions and splitting schemes.
 
 ## State and dispatch
 
@@ -39,5 +35,4 @@ does not execute it or certify equivalent product coverage.
   logic and carefully maintained event/convention contracts.
 
 These trade-offs motivate ql-rs's explicit resolved contracts, immutable market
-inputs, generic numerical kernels and per-portfolio cache. They do not establish
-universal speedups, thread-safety failures, or financial superiority.
+inputs, generic numerical kernels and per-portfolio cache.

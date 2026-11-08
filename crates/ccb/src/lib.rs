@@ -4,9 +4,7 @@
 //!
 //! The implementation is deliberately layered: validated terms are resolved
 //! into one event book, and every model consumes that resolved representation.
-//! The crate contains no provider adapters, portfolio caches, frontend policy,
-//! production lifecycle, licensing, or approval state. Callers use the
-//! `spec -> validate -> resolve -> price` flow and receive typed numerical
+//! Callers use `spec -> validate -> resolve -> price` and receive typed numerical
 //! capabilities/errors for unsupported clauses.
 
 /// Wire schema identifier for the first public CB contract representation.

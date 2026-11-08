@@ -313,12 +313,9 @@ pub struct ConvertibleBondReport {
 
 /// Exact, structural identity for a convertible-bond valuation.
 ///
-/// The key deliberately contains no digest or hash.  The debug representation
-/// of each input is converted into a structural token stream, with every
-/// floating-point token represented by its canonical IEEE-754 bits.  All
-/// fields of the resolved contract, market snapshot, and pricing request are
-/// therefore retained in the ordered key without a collision-prone
-/// fingerprint.
+/// Each input's debug representation becomes a structural token stream, with
+/// floating-point tokens represented by canonical IEEE-754 bits. The ordered
+/// key retains all fields of the contract, market snapshot and pricing request.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CbValuationCacheKey {
     structural: String,
@@ -396,7 +393,7 @@ impl CbValuationCacheKey {
 }
 
 /// Bounded deterministic valuation cache.  The ordered map provides exact
-/// structural lookup and `order` implements FIFO eviction without hashing.
+/// structural lookup and `order` implements FIFO eviction.
 #[derive(Clone, Debug)]
 pub struct CbValuationCache {
     entries: BTreeMap<CbValuationCacheKey, ConvertibleBondReport>,

@@ -1,12 +1,10 @@
 # Rust quantitative-finance design comparisons
 
-Scope: selected source interfaces at the revisions below. No external test suite
-or production deployment is certified here. A source file's existence does not
-prove it is exported or reachable; a commented-out test is not a failed test run.
+Selected source interfaces and design comparisons at the linked revisions.
 
 | Inspected source | Design topic | Relevance to this workspace |
 |---|---|---|
-| [RustQuant `8a7e038c`](https://github.com/avhz/RustQuant/tree/8a7e038c7563e77bf5f5a973ef673316a40f3b3d) | Separate autodiff, cashflow, time and pricing crates | Compare module reachability and the integration of schedules with pricing, not line-count rankings. |
+| [RustQuant `8a7e038c`](https://github.com/avhz/RustQuant/tree/8a7e038c7563e77bf5f5a973ef673316a40f3b3d) | Separate autodiff, cashflow, time and pricing crates | Integration of schedules with pricing across crate boundaries. |
 | [quantsupport `89c183d7`](https://github.com/jmelo11/quantsupport/tree/89c183d747db095fcc606ebdfb9fd8dd93e04b77) | Scalar traits, tape and scripted products | Explicit contracts and market data; unsafe tape ownership requires its own soundness review. |
 | [rateslib `1c4e6f06`](https://github.com/attack68/rateslib/tree/1c4e6f060e1b251f166221a03323336c295ba68a) | Dual/Dual2 and calibrated curves | Mapping parameter sensitivities back to market quotes with calibration Jacobians. |
 | [stochastic-rs `d354b5fb`](https://github.com/rust-dd/stochastic-rs/tree/d354b5fb39cac818c8c89d727d4db8ad5e57c1a3) | Stochastic-process and simulation APIs | Batching, reproducible random draws and model-specific simulation choices. |
@@ -18,14 +16,12 @@ prove it is exported or reachable; a commented-out test is not a failed test run
 
 A collection of pricing functions is different from a contract-resolution and
 market-data system. Dates, schedules, fixings and collateral conventions must
-flow into the numerical kernel explicitly. Public types and error behavior are
-more informative than raw source or test counts.
+flow into the numerical kernel explicitly through public types and error behavior.
 
 AD architecture also has several independent choices: forward/reverse mode,
 scalar genericity, tape storage, lifetime boundaries, and treatment of solvers.
 A fast microbenchmark in one component does not settle all of them. The ql-rs
 implementation is described in the [architecture guide](05_BLUEPRINT_MODERN_RUST_QUANTLIB.md).
 
-Only `implied-vol` and `volsurf` are build dependencies. Their revision pins are
-owned by [local_dependencies.toml](../scripts/local_dependencies.toml), not this
-comparison table. Other checkouts are optional research material.
+Only `implied-vol` and `volsurf` are build dependencies; their revisions are in
+[local_dependencies.toml](../scripts/local_dependencies.toml).

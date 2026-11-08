@@ -9,7 +9,7 @@ panic or use best-effort fallbacks by design.
 | Curve calibration | `ql_portfolio::try_build_curve_system_typed` (or the `String` adapter `try_build_curve_system`) | `build_curve_system` panics on calibration failure. |
 | Market context | `MarketSnapshot::try_to_market_context_typed` (or the `String` adapter `try_to_market_context`) | `to_market_context` falls back to exponential curves for UI continuity. |
 | Portfolio valuation | `PortfolioDag::try_evaluate_portfolio_typed` | `try_evaluate_portfolio` converts typed failures to `String`; `evaluate_portfolio` panics on failure. |
-| Audit-grade portfolio check | `try_evaluate_portfolio_uncached_typed` (or the `String` adapter `try_evaluate_portfolio_uncached`) | Incremental cached evaluation remains the fast default. |
+| Uncached portfolio valuation | `try_evaluate_portfolio_uncached_typed` (or the `String` adapter `try_evaluate_portfolio_uncached`) | Incremental cached evaluation remains the fast default. |
 | Script compilation/evaluation | `BytecodeProgram::try_compile` / `validate` / `try_eval_path` | `compile` and `eval_path` preserve low-friction/performance APIs; malformed programs must be validated before evaluation. |
 | AD lane seeding | `Dual::try_variable`, `Dual2::try_variable` | Legacy `variable` constructors preserve fixed-kernel compatibility behavior. |
 | Empty smooth reductions | `ql_ad::try_smooth_min_slice` (service validation) | `smooth_min_slice` retains its explicit non-empty-input panic contract. |
@@ -32,5 +32,4 @@ market calibration succeeded.
 
 Crate-local typed errors are preferred over a workspace-wide error enum: this
 keeps dependencies and hot-path representations small while allowing callers
-to match operational failures. Financial algorithms and model implementations
-are unaffected by these contracts.
+to match operational failures.

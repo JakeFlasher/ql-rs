@@ -95,7 +95,7 @@ fn same_curve_snapshot(a: &MarketSnapshot, b: &MarketSnapshot) -> bool {
             .all(|(x, y)| same_f64(*x, y))
 }
 
-/// Compare market snapshots without allocating fingerprints or hashing.
+/// Compare market snapshots directly, without allocations.
 ///
 /// Market snapshots are used as dependency keys in several long-lived
 /// services.  Keeping the comparison bit-canonical makes `-0.0`/`NaN`
@@ -617,20 +617,12 @@ impl PortfolioDag {
     }
 
     /// Remove both curve and trade caches.
-    ///
-    /// This is the explicit verification escape hatch for audit-critical
-    /// callers that do not want cache keys to influence a valuation result.
-    /// Normal scenario processing should keep using the incremental cache.
     pub fn clear_all_caches(&mut self) {
         self.cached_curves = None;
         self.cache.clear();
     }
 
     /// Evaluate without consulting previously cached curves or trades.
-    ///
-    /// The numerical engines are unchanged; this method only makes the
-    /// verification policy explicit for callers that prefer recomputation to
-    /// fingerprint-based invalidation.
     pub fn try_evaluate_portfolio_uncached(
         &mut self,
         trades: &[PortfolioTrade],
