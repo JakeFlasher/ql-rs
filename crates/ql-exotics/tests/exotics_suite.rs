@@ -1,6 +1,3 @@
-//! Single integration-test target for ql-exotics.
-
-// Tests consolidated from basket_rainbow_suite.rs.
 mod basket_rainbow_suite {
     use ql_exotics::{DengLiZhouSpreadBasketEngine, RainbowKind, StulzRainbowEngine};
     use ql_vol::black_scholes_price;
@@ -45,7 +42,6 @@ mod basket_rainbow_suite {
     }
 }
 
-// Tests consolidated from double_barrier_and_compound_suite.rs.
 mod double_barrier_and_compound_suite {
     use ql_ad::Dual;
     use ql_exotics::*;
@@ -330,7 +326,6 @@ mod double_barrier_and_compound_suite {
     }
 }
 
-// Tests consolidated from exotics_suite.rs.
 mod exotics_suite {
     use ql_ad::Dual;
     use ql_exotics::*;
@@ -600,7 +595,6 @@ mod exotics_suite {
     }
 }
 
-// Tests consolidated from lookback_suite.rs.
 mod lookback_suite {
     use ql_ad::{Dual, Real};
     use ql_exotics::*;
@@ -790,4 +784,144 @@ mod lookback_suite {
             }
         }
     }
+}
+
+#[test]
+fn autocallable_ordered_shape_errors_and_compatibility_clamps() {
+    use ql_exotics::*;
+    let base = WorstOfAutocallableSpec {
+        notional: 1.0,
+        spots: vec![100.25, 100.0],
+        vols: vec![0.2; 2],
+        divs: vec![0.0; 2],
+        rate: 0.02,
+        correlation: vec![vec![1.0, 0.2], vec![0.2, 1.0]],
+        observation_times: vec![0.5, 1.0],
+        autocall_barriers: vec![1.1],
+        redemption_bonuses: vec![0.0],
+        coupon_barriers: vec![0.8],
+        coupon_rates: vec![0.01],
+        memory_coupon: true,
+        knock_in_barrier: 0.6,
+        put_strike: 1.0,
+        observe_ki_all_dates: true,
+        smoothing_half_width: 0.02,
+        smooth_min_temp: 0.01,
+    };
+    for case in 0..16 {
+        let mut s = base.clone();
+        let expected = match case {
+            0 => {
+                s.observation_times.clear();
+                s.spots.clear();
+                "empty observation_times"
+            }
+            1 => {
+                s.spots.clear();
+                "dimension mismatch"
+            }
+            2 => {
+                s.vols.pop();
+                "dimension mismatch"
+            }
+            3 => {
+                s.divs.clear();
+                "dimension mismatch"
+            }
+            4 => {
+                s.correlation.clear();
+                "dimension mismatch"
+            }
+            5 => {
+                s.correlation[1].pop();
+                "dimension mismatch"
+            }
+            6 => {
+                s.autocall_barriers.clear();
+                "dimension mismatch"
+            }
+            7 => {
+                s.redemption_bonuses.clear();
+                "dimension mismatch"
+            }
+            8 => {
+                s.coupon_barriers.clear();
+                "dimension mismatch"
+            }
+            9 => {
+                s.coupon_rates.clear();
+                "dimension mismatch"
+            }
+            10 => {
+                s.correlation[0][0] = 0.0;
+                "non positive correlation"
+            }
+            11 => {
+                s.correlation[1][0] = 2.0;
+                "non positive correlation"
+            }
+            12 => {
+                s.correlation[0][0] = -1.0;
+                s.coupon_rates.clear();
+                "dimension mismatch"
+            }
+            13 => {
+                s.vols.clear();
+                "dimension mismatch"
+            }
+            14 => {
+                s.divs.pop();
+                "dimension mismatch"
+            }
+            _ => {
+                s.observation_times.clear();
+                "empty observation_times"
+            }
+        };
+        assert_eq!(price_worst_of_autocallable(&s, 0, 7).unwrap_err(), expected);
+        assert_eq!(
+            price_worst_of_autocallable_aad(&s, 0, 0, 7).unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            price_worst_of_autocallable_typed(&s, 0, 7).unwrap_err(),
+            AutocallableError::InvalidInput(expected.into())
+        );
+        assert_eq!(
+            price_worst_of_autocallable_aad_typed(&s, 0, 0, 7).unwrap_err(),
+            AutocallableError::InvalidInput(expected.into())
+        );
+    }
+    let mut repeated = base.clone();
+    repeated.autocall_barriers.push(1.1);
+    repeated.redemption_bonuses.push(0.0);
+    repeated.coupon_barriers.push(0.8);
+    repeated.coupon_rates.push(0.01);
+    for paths in [0, 1, 17] {
+        for bins in [0, 1, 4, usize::MAX] {
+            let a = price_worst_of_autocallable_aad(&base, paths, bins, 7).unwrap();
+            assert_eq!(
+                a,
+                price_worst_of_autocallable_aad(&repeated, paths, bins, 7).unwrap()
+            );
+            assert_eq!(
+                a,
+                price_worst_of_autocallable_aad(
+                    &base,
+                    paths.max(1),
+                    bins.clamp(1, paths.max(1)),
+                    7
+                )
+                .unwrap()
+            );
+            assert!(
+                (a.price - price_worst_of_autocallable(&base, paths, 7).unwrap()).abs() < 1e-14
+            );
+        }
+    }
+    let mut nonfinite = base;
+    nonfinite.correlation[0][0] = f64::NAN;
+    let scalar = price_worst_of_autocallable(&nonfinite, 2, 7);
+    let ad = price_worst_of_autocallable_aad(&nonfinite, 2, 1, 7);
+    assert!(scalar.is_ok() && ad.is_ok());
 }

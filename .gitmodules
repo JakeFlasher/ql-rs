@@ -1,6 +1,0 @@
-[submodule "repos/implied-vol"]
-	path = repos/implied-vol
-	url = https://github.com/nakashima-hikaru/implied-vol.git
-[submodule "repos/volsurf"]
-	path = repos/volsurf
-	url = https://github.com/volsurf-rs/volsurf.git

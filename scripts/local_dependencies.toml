@@ -1,0 +1,7 @@
+[implied-vol]
+url = "https://github.com/nakashima-hikaru/implied-vol.git"
+revision = "c0ecb7c45d144ccebf5b411fef6568030cebd04a"
+
+[volsurf]
+url = "https://github.com/volsurf-rs/volsurf.git"
+revision = "d085ab7ab58f90bbf2c8923e36ee1924b2ee0bee"

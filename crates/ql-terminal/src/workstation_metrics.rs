@@ -20659,8 +20659,7 @@ impl DeskWorkstation {
         }
 
         // TabId::ALL is the single source of truth for the telemetry list.
-        // Keeping labels and values together prevents tabs from silently
-        // disappearing (the old hand-written list skipped two entries).
+        // Keep labels and values together so every tab has telemetry.
         let mut right_bottom = Vec::with_capacity(frame.blotter_rows.len() + TabId::TAB_COUNT);
         right_bottom.extend(
             frame

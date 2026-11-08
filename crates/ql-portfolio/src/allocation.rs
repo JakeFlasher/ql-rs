@@ -2605,10 +2605,8 @@ pub fn try_robust_markowitz_weights<T: Real>(
     s: &RobustMarkowitzSpec<T>,
 ) -> Result<Vec<T>, AllocationError> {
     let n = s.expected_returns.len();
-    // Validate every matrix/vector before the fixed-point loop.  The old
-    // implementation only checked `n`, so malformed uncertainty matrices
-    // could panic while indexing (and negative radii produced a nonsensical
-    // adversarial covariance adjustment).
+    // Validate shapes before indexing in the fixed-point loop, and require
+    // a non-negative radius for the adversarial covariance adjustment.
     if n == 0
         || s.covariance.len() != n
         || s.covariance.iter().any(|r| r.len() != n)

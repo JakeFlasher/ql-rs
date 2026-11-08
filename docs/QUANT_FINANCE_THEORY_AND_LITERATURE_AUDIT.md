@@ -1,6 +1,6 @@
-# Quantitative Finance Theory and Literature Audit
+# Cross-domain analytical approximation notes
 
-This document records the analytical formulas and literature provenance for the cross-domain generic Real kernels. Each implementation is a differentiable, dimensionally explicit approximation suitable for forward-mode automatic differentiation.
+These formulas describe the implemented cross-domain generic `Real` proxies, not a derivation or reproduction of the named literature models. Coefficients and extra terms belong to these approximations. Financial validity and admissible domains require separate review.
 
 ## Cross-Domain Analytical Kernels
 
@@ -33,7 +33,7 @@ This document records the analytical formulas and literature provenance for the 
    \[
    F=S\exp\left(0.02-y+\tfrac12\sigma_S^2+0.1\kappa+\rho\sigma_S\sigma_y\right),
    \]
-   consistent with the two-factor spot/convenience-yield model. See Gibson & Schwartz, *Journal of Finance* 45 (1990).
+   inspired by spot/convenience-yield modeling, not the complete two-factor solution. See Gibson & Schwartz, *Journal of Finance* 45 (1990).
 7. **Bauer–Rudebusch QE signaling.** The long-rate response is
    \[
    y^*=y-0.4q+0.1\ell+0.0005\,C T+0.01D,
@@ -61,8 +61,8 @@ This document records the analytical formulas and literature provenance for the 
     with measurement-error and asymptotic-standard-error outputs. See Barndorff-Nielsen & Shephard, *Journal of the Royal Statistical Society B* 64 (2002).
 12. **Merton (1973) consumption CAPM.** The equity premium proxy is
     \[
-    \mathbb E[R_e-R_f]=\gamma\,\mathrm{Cov}(\Delta c,R_m)+\tfrac12\gamma^2\sigma_c^2+0.01gT,
+    \mathbb E[R_e-R_f]=\gamma\,\mathrm{Cov}(\Delta c,R_m)+\tfrac12\gamma\sigma_c^2+0.01gT+0.001r_f,
     \]
-    with SDF loading and terminal discount factor. See Merton, *Econometrica* 41 (1973).
+    with implemented SDF loading $-\gamma g+r_fT$, terminal discount factor $\exp(-r_fT-\gamma gT)$, and Sharpe proxy equal to the premium divided by $\sigma_c+10^{-6}$. These are code-level approximations, not an assertion that Merton derived this formula.
 
-All twelve formulas are implemented as generic `Real` kernels with explicit validation, non-trivial active-input partials, and Dual-versus-central-FD regression tests.
+The separate `validate()` methods are opt-in: the evaluation functions do not call them. Some validators check only finite values; others add a horizon or other limited domain guard. They are not complete economic-domain checks. The registered cross-domain workload checks combined outputs and AD/central-FD consistency; it does not independently prove all twelve formulas or each report field. See the [methodology](../knowledge_base/07_BENCHMARK_METHODOLOGY_AND_STUDY.md).

@@ -1,6 +1,3 @@
-//! Single integration-test target for ql-portfolio.
-
-// Tests consolidated from allocation_suite.rs.
 mod allocation_suite {
     use ql_portfolio::{
         equal_risk_contribution_weights, euler_risk_contributions, risk_budgeting_weights,
@@ -102,7 +99,6 @@ mod allocation_suite {
     }
 }
 
-// Tests consolidated from portfolio_suite.rs.
 mod portfolio_suite {
     use ql_ad::TapeScope;
     use ql_models::HestonParams;
@@ -197,6 +193,175 @@ mod portfolio_suite {
     }
 
     #[test]
+    fn cache_state_transitions_match_uncached_caller_order() {
+        let mut market = snapshot();
+        let mut ts = trades();
+        let mut dag = PortfolioDag::new();
+        let mut total_trades = 0;
+        let mut total_curves = 0;
+        for (case, expected_trades, expected_curves) in [
+            (0, 0, 1),
+            (1, 5, 0),
+            (2, 0, 0),
+            (3, 1, 0),
+            (4, 0, 0),
+            (5, 1, 0),
+            (6, 3, 0),
+            (7, 5, 1),
+            (8, 2, 0),
+            (9, 1, 0),
+            (10, 0, 0),
+        ] {
+            match case {
+                0 => {}
+                1 => {}
+                2 => ts.reverse(),
+                3 => {
+                    if let PortfolioTrade::IrsSwap { notional, .. } = &mut ts[4] {
+                        *notional += 1.0;
+                    }
+                }
+                4 => {
+                    ts.pop();
+                }
+                5 => ts.push(trades()[0].clone()),
+                6 => market.eq_spot += 1.0,
+                7 => market.ois_quotes[0] += 1e-4,
+                8 => market.heston_params.v0 += 0.001,
+                9 => {
+                    if let PortfolioTrade::ScriptedNote { program, .. } = &mut ts[0] {
+                        *program = BytecodeProgram::compile(&ScriptedProduct::asian_call(
+                            vec![0.5, 1.0],
+                            101.0,
+                            1.0,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            let active = if case == 0 { &[][..] } else { &ts[..] };
+            let actual = dag.try_evaluate_portfolio_typed(active, &market).unwrap();
+            let mut fresh = PortfolioDag::new();
+            let oracle = fresh
+                .try_evaluate_portfolio_uncached_typed(active, &market)
+                .unwrap();
+            assert_eq!(actual.total_npv.to_bits(), oracle.total_npv.to_bits());
+            assert_eq!(
+                actual.total_eq_delta.to_bits(),
+                oracle.total_eq_delta.to_bits()
+            );
+            assert_eq!(actual.total_par_dv01, oracle.total_par_dv01);
+            assert_eq!(
+                (actual.trade_recomputes, actual.curve_recomputes),
+                (expected_trades, expected_curves),
+                "case {case}"
+            );
+            assert_eq!(
+                (actual.last_trade_recomputes, actual.last_curve_recomputes),
+                (expected_trades, expected_curves)
+            );
+            total_trades += expected_trades;
+            total_curves += expected_curves;
+            assert_eq!(
+                (actual.total_trade_recomputes, actual.total_curve_recomputes),
+                (total_trades, total_curves)
+            );
+            assert_eq!(dag.cached_trade_count(), active.len());
+        }
+        let before = (
+            dag.total_trade_recomputes,
+            dag.total_curve_recomputes,
+            dag.cached_trade_count(),
+        );
+        let duplicate = [ts[0].clone(), ts[1].clone(), ts[1].clone(), ts[0].clone()];
+        assert_eq!(
+            dag.try_evaluate_portfolio_typed(&duplicate, &market)
+                .unwrap_err(),
+            ql_portfolio::PortfolioError::DuplicateTradeId(4)
+        );
+        assert_eq!(
+            (
+                dag.total_trade_recomputes,
+                dag.total_curve_recomputes,
+                dag.cached_trade_count()
+            ),
+            before
+        );
+        assert_eq!(
+            dag.try_evaluate_portfolio_typed(&ts, &market)
+                .unwrap()
+                .trade_recomputes,
+            0
+        );
+        // Unused model inputs do not dirty swaps; canonical values remain stable.
+        let swaps = vec![trades()[0].clone()];
+        market.eq_vol = -0.0;
+        dag.try_evaluate_portfolio_typed(&swaps, &market).unwrap();
+        market.eq_vol = 0.0;
+        assert_eq!(
+            dag.try_evaluate_portfolio_typed(&swaps, &market)
+                .unwrap()
+                .trade_recomputes,
+            0
+        );
+        assert_eq!(
+            ql_portfolio::canonical_f64_bits(-0.0),
+            ql_portfolio::canonical_f64_bits(0.0)
+        );
+        assert_eq!(
+            ql_portfolio::canonical_f64_bits(f64::NAN),
+            ql_portfolio::canonical_f64_bits(f64::from_bits(0x7ff8000000000001))
+        );
+        market.eq_vol = f64::NAN;
+        dag.try_evaluate_portfolio_typed(&swaps, &market).unwrap();
+        market.eq_vol = f64::from_bits(0x7ff8000000000001);
+        assert_eq!(
+            dag.try_evaluate_portfolio_typed(&swaps, &market)
+                .unwrap()
+                .trade_recomputes,
+            0
+        );
+        // Signed zero and NaN payload canonicalization also applies to an active
+        // scripted-note volatility dependency, not just unused swap inputs.
+        let notes = vec![trades()[4].clone()];
+        market.eq_vol = 0.0;
+        let first = dag.try_evaluate_portfolio_typed(&notes, &market).unwrap();
+        assert_eq!(first.trade_recomputes, 1);
+        market.eq_vol = -0.0;
+        assert_eq!(
+            dag.try_evaluate_portfolio_typed(&notes, &market)
+                .unwrap()
+                .trade_recomputes,
+            0
+        );
+        market.eq_vol = f64::NAN;
+        let nan = dag.try_evaluate_portfolio_typed(&notes, &market).unwrap();
+        assert_eq!(nan.trade_recomputes, 1);
+        market.eq_vol = f64::from_bits(0x7ff8000000000001);
+        let cached = dag.try_evaluate_portfolio_typed(&notes, &market).unwrap();
+        assert_eq!(cached.trade_recomputes, 0);
+        assert_eq!(
+            cached.total_trade_recomputes,
+            first.total_trade_recomputes + 1
+        );
+        assert_eq!(cached.total_curve_recomputes, first.total_curve_recomputes);
+        assert_eq!(dag.cached_trade_count(), 1);
+        let fresh = PortfolioDag::new()
+            .try_evaluate_portfolio_uncached_typed(&notes, &market)
+            .unwrap();
+        for (a, b) in [cached.total_npv, cached.total_eq_delta]
+            .into_iter()
+            .chain(cached.total_par_dv01)
+            .zip(
+                [fresh.total_npv, fresh.total_eq_delta]
+                    .into_iter()
+                    .chain(fresh.total_par_dv01),
+            )
+        {
+            assert!(a == b || (a.is_nan() && b.is_nan()));
+        }
+    }
+    #[test]
     fn market_context_typed_named_and_ad_views_share_curves() {
         let ctx = snapshot().to_market_context();
         let discount = ctx.discount("UsdSofr").expect("discount alias");
@@ -263,7 +428,6 @@ mod portfolio_suite {
     }
 }
 
-// Tests consolidated from risk_measures_suite.rs.
 mod risk_measures_suite {
     use ql_portfolio::*;
 

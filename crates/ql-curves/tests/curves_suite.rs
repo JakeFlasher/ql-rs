@@ -188,3 +188,53 @@ fn market_context_ad_preserves_custom_and_named_curves() {
     let gradient = ql_ad::TapeScope::gradient_from(output).gradient(node);
     assert!(gradient.abs() > 1e-12, "typed curve gradient was detached");
 }
+
+#[test]
+fn single_curve_swap_residual_schedule_and_ad_equivalence() {
+    use ql_ad::Dual2;
+    let reference = Date::from_ymd(2024, 1, 2).unwrap();
+    for frequency in [Frequency::Annual, Frequency::Semiannual] {
+        for dc in [DayCounter::Act365Fixed, DayCounter::Act360] {
+            for (start_days, end_days) in [(0, 730), (91, 800), (0, 0), (10, 0)] {
+                let start = reference.add_days(start_days);
+                let end = reference.add_days(end_days);
+                let ois = OisSwapInstrument {
+                    start,
+                    end,
+                    fixed_rate: 0.02,
+                    frequency,
+                    day_counter: dc.clone(),
+                };
+                let irs = IrsSwapInstrument {
+                    start,
+                    end,
+                    fixed_rate: 0.02,
+                    frequency,
+                    day_counter: dc.clone(),
+                };
+                for rate in [-0.02, 0.0, 0.03, f64::NAN] {
+                    let curve = FlatForwardCurve::new(reference, rate);
+                    let a = ois.residual(&curve);
+                    let b = irs.residual(&curve);
+                    assert!(a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()));
+                    if start < end && rate.is_finite() {
+                        let curve_ad =
+                            FlatForwardCurve::new(reference, Dual2::<1>::variable(rate, 0));
+                        let ad = ois.residual(&curve_ad);
+                        assert_eq!(ad, irs.residual(&curve_ad));
+                        let h = 1e-5;
+                        let up = ois.residual(&FlatForwardCurve::new(reference, rate + h));
+                        let dn = ois.residual(&FlatForwardCurve::new(reference, rate - h));
+                        assert!((ad.d1[0] - (up - dn) / (2.0 * h)).abs() < 1e-8);
+                        assert!((ad.d2[0][0] - (up + dn - 2.0 * a) / (h * h)).abs() < 1e-5);
+                    } else if start == end || rate.is_nan() || rate == 0.0 {
+                        assert!(a.is_nan());
+                    } else {
+                        assert!(a.is_infinite());
+                        assert_eq!(a.is_sign_negative(), rate > 0.0);
+                    }
+                }
+            }
+        }
+    }
+}

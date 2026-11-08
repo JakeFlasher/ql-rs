@@ -3647,22 +3647,19 @@ pub fn evaluate_cb_portfolio_risk_and_hedge(
     Ok(report)
 }
 
-/// Lower a resolved convertible-bond contract and its market observables into
-/// the generic fixed-income step-up convertible engine.  This adapter keeps
-/// the contract resolver as the single source of truth for dated cashflows
-/// while exposing the scalar parameters consumed by the generic AD kernel.
-#[allow(clippy::too_many_arguments)]
-pub fn to_ql_step_up_convertible_spec(
+struct LoweredConvertibleMarket {
+    spot: f64,
+    vol: f64,
+    maturity: f64,
+    rate: f64,
+    div_yield: f64,
+    recovery_rate: f64,
+}
+
+fn lower_convertible_market(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
-    dilution: Option<&crate::contract::DilutionTerms>,
-    reset_floor_conversion_price: Option<f64>,
-    use_goldman_sachs_discounting: bool,
-) -> Result<ql_fixed_income::StepUpConvertibleBondSpec<f64>, CbPricingError> {
-    market.validate().map_err(CbPricingError::Market)?;
-    if let Some(terms) = dilution {
-        terms.validate()?;
-    }
+) -> Result<LoweredConvertibleMarket, CbPricingError> {
     let base_sigma = market
         .equity_surface
         .as_ref()
@@ -3712,6 +3709,40 @@ pub fn to_ql_step_up_convertible_spec(
     } else {
         base_recovery
     };
+    Ok(LoweredConvertibleMarket {
+        spot,
+        vol,
+        maturity,
+        rate,
+        div_yield,
+        recovery_rate,
+    })
+}
+
+/// Lower a resolved convertible-bond contract and its market observables into
+/// the generic fixed-income step-up convertible engine.  This adapter keeps
+/// the contract resolver as the single source of truth for dated cashflows
+/// while exposing the scalar parameters consumed by the generic AD kernel.
+#[allow(clippy::too_many_arguments)]
+pub fn to_ql_step_up_convertible_spec(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    dilution: Option<&crate::contract::DilutionTerms>,
+    reset_floor_conversion_price: Option<f64>,
+    use_goldman_sachs_discounting: bool,
+) -> Result<ql_fixed_income::StepUpConvertibleBondSpec<f64>, CbPricingError> {
+    market.validate().map_err(CbPricingError::Market)?;
+    if let Some(terms) = dilution {
+        terms.validate()?;
+    }
+    let LoweredConvertibleMarket {
+        spot,
+        vol,
+        maturity,
+        rate,
+        div_yield,
+        recovery_rate,
+    } = lower_convertible_market(contract, market)?;
     let hazard = market.hazard_rate(0.5 * maturity).max(0.0);
     let credit_spread = if recovery_rate < 1.0 - 1e-6 {
         hazard / (1.0 - recovery_rate)
@@ -3803,55 +3834,14 @@ pub fn to_ql_afv_convertible_spec(
     if let Some(params) = jdcev {
         params.validate().map_err(CbPricingError::Market)?;
     }
-    let base_sigma = market
-        .equity_surface
-        .as_ref()
-        .ok_or_else(|| {
-            CbPricingError::Market(CbMarketError::MissingMarketInput(
-                "equity volatility".into(),
-            ))
-        })?
-        .flat_volatility;
-    let spot = if market.cross_currency.is_some() {
-        market.effective_spot()
-    } else {
-        market.spot
-    };
-    let vol = if market.cross_currency.is_some() {
-        market.effective_volatility(base_sigma)
-    } else {
-        base_sigma
-    };
-    let maturity = contract
-        .event_grid
-        .times
-        .last()
-        .copied()
-        .unwrap_or_else(|| {
-            (contract.spec.spec.maturity_date - contract.valuation_date) as f64 / 365.0
-        });
-    if !maturity.is_finite() || maturity <= 0.0 {
-        return Err(CbPricingError::InvalidRequest(
-            "resolved convertible maturity must be finite and positive".into(),
-        ));
-    }
-    let rate = market.instantaneous_rate(0.0, maturity);
-    let div_yield = if market.cross_currency.is_some() {
-        market.effective_carry_drain(rate, base_sigma)
-    } else {
-        market.borrow_rate(0.5 * maturity).unwrap_or(0.0)
-    };
-    let base_recovery = market
-        .credit_recovery
-        .unwrap_or(contract.spec.spec.default_terms.recovery_rate)
-        .clamp(0.0, 1.0);
-    let recovery_rate = if contract.spec.spec.credit_support.secured
-        || contract.spec.spec.credit_support.guarantor.is_some()
-    {
-        (base_recovery + 0.25 * (1.0 - base_recovery)).clamp(0.0, 1.0)
-    } else {
-        base_recovery
-    };
+    let LoweredConvertibleMarket {
+        spot,
+        vol,
+        maturity,
+        rate,
+        div_yield,
+        recovery_rate,
+    } = lower_convertible_market(contract, market)?;
     let face_value = contract.state.outstanding_principal;
     let total_future_coupon: f64 = contract
         .coupons

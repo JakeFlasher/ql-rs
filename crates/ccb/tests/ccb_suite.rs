@@ -372,6 +372,32 @@ fn cb_rating_downgrade_repo_ineligibility_and_forced_selling_cliff_separates_cre
     assert!(report.post_liquidation_mean_reversion_upside_bps > 0.0);
 }
 
+fn analytics_valuation_report(
+    contract: &ccb::ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+) -> Result<ccb::ConvertibleBondReport, ccb::CbPricingError> {
+    try_price_cb(
+        contract,
+        market,
+        &CbPricingRequest {
+            model: CbModel::TfLattice(TfLatticeConfig {
+                steps_per_year: 4,
+                include_convergence: false,
+                ..TfLatticeConfig::default()
+            }),
+            risk: RiskRequest {
+                include_greeks: false,
+                ..RiskRequest::default()
+            },
+            diagnostics: DiagnosticsRequest {
+                include_convergence: false,
+                ..DiagnosticsRequest::default()
+            },
+            clean_price: None,
+        },
+    )
+}
+
 fn fixture_spec() -> ConvertibleBondSpec {
     let d = |year, month, day| Date::from_ymd(year, month, day).expect("fixture date");
     ConvertibleBondSpec {
@@ -481,25 +507,6 @@ fn contract_validation_and_resolution_are_deterministic() {
 }
 
 #[test]
-fn floating_coupon_is_an_explicit_capability_error() {
-    let mut spec = fixture_spec();
-    spec.coupons[0].kind = CouponKind::Floating {
-        index: "SHIBOR-3M".into(),
-        spread: 0.001,
-    };
-    let validated = spec.validate().expect("schema remains valid");
-    let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let error = resolve_contract(
-        validated,
-        &calendar,
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
-        None,
-    )
-    .expect_err("floating leg is not silently fixed");
-    assert!(error.to_string().contains("floating coupon"));
-}
-
-#[test]
 fn unsupported_capabilities_are_typed_and_non_silent() {
     let mut floating = fixture_spec();
     floating.coupons[0].kind = CouponKind::Floating {
@@ -513,6 +520,7 @@ fn unsupported_capabilities_are_typed_and_non_silent() {
         None,
     )
     .expect_err("floating without curve");
+    assert!(error.to_string().contains("floating coupon"));
     assert!(matches!(error, ccb::CbPricingError::Contract(_)));
     let mut non_public = fixture_spec();
     non_public.instrument_class = ccb::InstrumentClass::Exchangeable;
@@ -15808,27 +15816,8 @@ fn cb_intraday_t0_order_book_and_lead_lag_alpha_identifies_executable_microstruc
     assert_eq!(bridged.cb_intraday_return, 0.02);
     assert_eq!(bridged.round_trip_execution_cost_bps, 15.0);
     assert!(ccb::evaluate_cb_intraday_t0_order_book_and_lead_lag_alpha(&bridged).is_ok());
-    let mut valuation_report = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .expect("valuation report for delta bridge");
+    let mut valuation_report =
+        analytics_valuation_report(&contract, &market).expect("valuation report for delta bridge");
     for (delta, expected) in [(-0.2, 0.0), (0.7, 0.7), (1.5, 1.0)] {
         valuation_report.greeks.delta = delta;
         let with_report = ccb::CbAnalyticsContext {
@@ -17052,27 +17041,8 @@ fn cb_credit_enhancement_guarantee_and_pledge_uplift_bridges_context_and_compres
     )
     .expect("resolved contract");
     let market = fixture_market(0.20);
-    let mut valuation_report = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .expect("valuation report for floor bridge");
+    let mut valuation_report =
+        analytics_valuation_report(&contract, &market).expect("valuation report for floor bridge");
     for (principal, maturity, floor) in
         [(5.0, 0.0, 20.0), (800.0, 2.0, 90.0), (1_000.0, 8.0, 120.0)]
     {
@@ -17372,27 +17342,8 @@ fn cb_corporate_tax_shield_and_capital_reserve_bridges_context_and_quantifies_sh
     let hedge_from_context = |ctx: &ccb::CbAnalyticsContext<'_>| {
         Hedge::try_from_context(ctx, 0.80, 20.0, 0.35, 0.08, 0.05, 0.20, 1.20, 0.64)
     };
-    let mut valuation_report = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .expect("engine report");
+    let mut valuation_report =
+        analytics_valuation_report(&contract, &market).expect("engine report");
     for floor in [60.0, 95.0, 175.0] {
         valuation_report.bond_floor = floor * contract.spec.spec.face_per_unit / 100.0;
         for (quote, engine) in [
@@ -18290,27 +18241,8 @@ fn cb_dual_instrument_cb_vs_eb_capital_structure_arbitrage_bridges_context_and_i
     )
     .expect("resolved contract");
     let market = fixture_market(0.20);
-    let mut valuation_report = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .expect("valuation report");
+    let mut valuation_report =
+        analytics_valuation_report(&contract, &market).expect("valuation report");
     valuation_report.model_price = 130.0;
     let from_context = |ctx: &ccb::CbAnalyticsContext<'_>| {
         Spec::try_from_context(ctx, 110.0, 10.0, 88.0, 1_000.0, 50.0)
@@ -18772,27 +18704,8 @@ fn cb_ex_coupon_tax_shield_and_clean_price_gap_quantifies_retail_tax_avoidance_a
     )
     .expect("resolved contract");
     let market = fixture_market(0.20);
-    let mut valuation_report = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .expect("valuation report");
+    let mut valuation_report =
+        analytics_valuation_report(&contract, &market).expect("valuation report");
     valuation_report.model_price = 140.0;
     let from_context = |ctx: &ccb::CbAnalyticsContext<'_>, fallback: f64| {
         Spec::try_from_context(
@@ -19301,27 +19214,8 @@ fn cb_equity_incentive_unlock_and_anti_dilution_bridges_context_and_quantifies_t
     let offshore_from_context = |ctx: &ccb::CbAnalyticsContext<'_>, v: [f64; 7]| {
         Offshore::try_from_context(ctx, v[0], v[1], v[2], v[3], v[4], v[5], true, v[6])
     };
-    let mut valuation_report = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .expect("model report");
+    let mut valuation_report =
+        analytics_valuation_report(&contract, &market).expect("model report");
     valuation_report.model_price = 130.0;
     for (quote, engine) in [
         (Some(120.0), Some(&valuation_report)),
@@ -19872,27 +19766,8 @@ fn cb_article44_cross_instrument_disgorgement_captures_lowest_buy_pairing_and_co
     let retail = retail_from_context(&ctx).expect("suitability bridge");
     assert_eq!(retail.baseline_institutional_fair_price_per_100, 115.0);
     assert!(ccb::evaluate_cb_retail_suitability_segmentation(&retail).is_ok());
-    let mut valuation_report = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .expect("model report");
+    let mut valuation_report =
+        analytics_valuation_report(&contract, &market).expect("model report");
     valuation_report.model_price = 130.0;
     for (quote, engine) in [
         (Some(115.0), Some(&valuation_report)),
@@ -20420,27 +20295,8 @@ fn cb_subscription_to_listing_gap_and_break_par_quantifies_lockup_vol_and_break_
     assert_copy_serde(
         &ccb::evaluate_cb_cross_sectional_orthogonal_valuation_alpha(&alpha).expect("alpha"),
     );
-    let mut engine_report = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .expect("engine floor fixture");
+    let mut engine_report =
+        analytics_valuation_report(&contract, &market).expect("engine floor fixture");
     for (floor, expected) in [(60.0, 70.0), (92.0, 92.0), (110.0, 105.0)] {
         engine_report.bond_floor = floor;
         let context = ccb::CbAnalyticsContext {
@@ -21504,27 +21360,8 @@ fn cb_stock_par_delisting_countdown_and_conversion_exit_identifies_escape_death_
     )
     .expect("contract");
     let mut market = fixture_market(0.50);
-    let mut engine_report = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .expect("valuation report");
+    let mut engine_report =
+        analytics_valuation_report(&contract, &market).expect("valuation report");
     contract.state.conversion_price = 1.20;
     market.spot = 0.58;
     let ctx = ccb::CbAnalyticsContext {
@@ -22214,27 +22051,7 @@ fn cb_bondholder_meeting_voting_game_evaluates_insider_exclusion_and_sweetener_p
     )
     .unwrap();
     let mut market = fixture_market(0.20);
-    let mut engine = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .unwrap();
+    let mut engine = analytics_valuation_report(&contract, &market).unwrap();
     engine.model_price = 220.0;
     contract.state.conversion_price = 8.0;
     market.spot = 12.0;
@@ -22758,27 +22575,7 @@ fn cb_day15_board_call_binary_game_evaluates_breakeven_call_probability_and_pre_
     .unwrap();
     let mut market = fixture_market(0.20);
     market.spot = 15.0;
-    let mut engine = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .unwrap();
+    let mut engine = analytics_valuation_report(&contract, &market).unwrap();
     engine.model_price = 360.0;
     let ctx = ccb::CbAnalyticsContext {
         contract: &contract,
@@ -23960,27 +23757,7 @@ fn cb_maturity_redemption_quote_and_ytp_crossover_evaluates_inclusive_exclusive_
             assert!(from_context(&context).is_err());
         }
     }
-    let mut engine = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .unwrap();
+    let mut engine = analytics_valuation_report(&contract, &market).unwrap();
     engine.model_price = 212.0;
     engine.bond_floor = 180.0;
     let with_engine = ccb::CbAnalyticsContext {
@@ -24561,27 +24338,7 @@ fn cb_cross_market_dual_listed_ah_conversion_parity_evaluates_southbound_tax_flo
         10.0
     );
 
-    let mut engine = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .unwrap();
+    let mut engine = analytics_valuation_report(&contract, &market).unwrap();
     engine.model_price = 212.0;
     engine.bond_floor = 180.0;
     for (quote, expected) in [(Some(120.0), 120.0), (None, 106.0)] {
@@ -25233,27 +24990,7 @@ fn cb_cash_dividend_vs_bonus_share_anti_dilution_divergence_captures_itm_parity_
             .leg_a_conversion_premium_rate,
         bridge_value(&changed_ctx).unwrap().conversion_premium_rate
     );
-    let mut engine = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .unwrap();
+    let mut engine = analytics_valuation_report(&contract, &market).unwrap();
     engine.model_price = 330.0;
     engine.bond_floor = 180.0;
     engine.greeks.delta = 0.70;
@@ -48236,27 +47973,7 @@ fn cb_green_transition_certification_carbon_convexity_and_context_bridges() {
     )
     .unwrap();
     let market = fixture_market(0.30);
-    let mut engine = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .unwrap();
+    let mut engine = analytics_valuation_report(&contract, &market).unwrap();
     engine.model_price = 130.0;
     let ctx = CbAnalyticsContext {
         contract: &contract,
@@ -48871,27 +48588,7 @@ fn cb_annuity_absolute_return_allocation_cushions_caps_and_context_bridges() {
     )
     .unwrap();
     let market = fixture_market(0.30);
-    let mut engine = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .unwrap();
+    let mut engine = analytics_valuation_report(&contract, &market).unwrap();
     engine.model_price = 130.0;
     let ctx = CbAnalyticsContext {
         contract: &contract,
@@ -49469,27 +49166,7 @@ fn cb_cancellation_passive_reset_board_waiver_and_validated_context_bridges() {
     )
     .unwrap();
     let market = fixture_market(0.30);
-    let mut engine = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .unwrap();
+    let mut engine = analytics_valuation_report(&contract, &market).unwrap();
     engine.model_price = 130.0;
     let ctx = CbAnalyticsContext {
         contract: &contract,
@@ -50059,27 +49736,7 @@ fn cb_bank_cet1_dividend_conversion_bailout_and_validated_context_bridges() {
     )
     .unwrap();
     let market = fixture_market(0.30);
-    let mut engine = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .unwrap();
+    let mut engine = analytics_valuation_report(&contract, &market).unwrap();
     engine.model_price = 130.0;
     let ctx = CbAnalyticsContext {
         contract: &contract,
@@ -54910,27 +54567,7 @@ fn cb_make_whole_acquisition_share_cap_and_validated_cross_market_pledge_bridges
     contract.state.conversion_price = 8.0;
     contract.state.conversion_ratio = 12.5;
     let market = fixture_market(0.30);
-    let mut engine = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .unwrap();
+    let mut engine = analytics_valuation_report(&contract, &market).unwrap();
     engine.model_price = 130.0;
     let ctx = CbAnalyticsContext {
         contract: &contract,
@@ -55741,27 +55378,7 @@ fn cb_floating_lpr_coupon_settlement_and_validated_liquidity_unlock_bridges() {
     contract.state.conversion_price = 8.0;
     contract.state.conversion_ratio = 12.5;
     let market = fixture_market(0.31);
-    let mut engine = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .unwrap();
+    let mut engine = analytics_valuation_report(&contract, &market).unwrap();
     engine.model_price = 130.0;
     let ctx = CbAnalyticsContext {
         contract: &contract,
@@ -56402,27 +56019,7 @@ fn cb_offshore_fixed_fx_sblc_parity_and_validated_ownership_bridges() {
     contract.state.conversion_price = 8.0;
     contract.state.conversion_ratio = 12.5;
     let market = fixture_market(0.31);
-    let mut engine = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .unwrap();
+    let mut engine = analytics_valuation_report(&contract, &market).unwrap();
     engine.model_price = 130.0;
     let ctx = CbAnalyticsContext {
         contract: &contract,
@@ -57040,27 +56637,7 @@ fn cb_sfisf_buyback_funding_support_and_validated_floor_and_crash_bridges() {
     contract.state.conversion_price = 8.0;
     contract.state.conversion_ratio = 12.5;
     let market = fixture_market(0.31);
-    let mut engine = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .unwrap();
+    let mut engine = analytics_valuation_report(&contract, &market).unwrap();
     engine.model_price = 130.0;
     engine.bond_floor = 95.0;
     engine.greeks.delta = 0.7;
@@ -57724,27 +57301,7 @@ fn cb_fractional_cash_in_lieu_batch_friction_and_validated_reset_contexts() {
     contract.state.conversion_price = 8.0;
     contract.state.conversion_ratio = 12.5;
     let market = fixture_market(0.31);
-    let mut engine = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .unwrap();
+    let mut engine = analytics_valuation_report(&contract, &market).unwrap();
     engine.model_price = 130.0;
     engine.bond_floor = 95.0;
     let ctx = CbAnalyticsContext {
@@ -58382,27 +57939,7 @@ fn cb_neeq_custodial_tiers_and_context_bridges_preserve_exit_and_contract_terms(
     contract.state.conversion_price = 8.0;
     contract.state.conversion_ratio = 12.5;
     let market = fixture_market(0.3);
-    let mut engine = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .unwrap();
+    let mut engine = analytics_valuation_report(&contract, &market).unwrap();
     engine.model_price = 130.0;
     engine.bond_floor = 95.0;
     let ctx = CbAnalyticsContext {
@@ -59086,27 +58623,7 @@ fn cb_suspension_lock_risk_and_context_bridges_preserve_hedges_and_resolved_term
     contract.state.conversion_price = 8.0;
     contract.state.conversion_ratio = 12.5;
     let market = fixture_market(0.3);
-    let mut engine = try_price_cb(
-        &contract,
-        &market,
-        &CbPricingRequest {
-            model: CbModel::TfLattice(TfLatticeConfig {
-                steps_per_year: 4,
-                include_convergence: false,
-                ..TfLatticeConfig::default()
-            }),
-            risk: RiskRequest {
-                include_greeks: false,
-                ..RiskRequest::default()
-            },
-            diagnostics: DiagnosticsRequest {
-                include_convergence: false,
-                ..DiagnosticsRequest::default()
-            },
-            clean_price: None,
-        },
-    )
-    .unwrap();
+    let mut engine = analytics_valuation_report(&contract, &market).unwrap();
     engine.model_price = 130.0;
     engine.bond_floor = 95.0;
     let ctx = CbAnalyticsContext {
@@ -59658,5 +59175,249 @@ fn cb_regulatory_inquiry_withdrawal_reconciles_probability_and_governance_drawdo
         })
         .price_if_proposal_withdrawn_or_vetoed_per_100,
         55.0,
+    );
+}
+
+#[test]
+fn backend_admission_matrix_preserves_first_error() {
+    use ccb::{CbPricingError as E, DefaultResolutionPolicy as P};
+    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut spec = fixture_spec();
+    spec.issuer_calls.clear();
+    spec.holder_puts.clear();
+    spec.resets.clear();
+    spec.corporate_actions.clear();
+    let base = resolve_contract(
+        spec.validate().unwrap(),
+        &calendar,
+        fixture_market(0.2).valuation_date,
+        None,
+    )
+    .unwrap();
+    let market = fixture_market(0.2);
+    for class in [
+        InstrumentClass::PublicOffering,
+        InstrumentClass::Exchangeable,
+        InstrumentClass::MandatoryConversion,
+        InstrumentClass::PrivatePlacement,
+        InstrumentClass::SecuredOrGuaranteed,
+        InstrumentClass::Restructuring,
+        InstrumentClass::Other("test".into()),
+    ] {
+        for extended in [false, true] {
+            for mandatory in [false, true] {
+                for policy in [
+                    P::BondRecovery,
+                    P::CashSettlement,
+                    P::EquityAndBondRecovery,
+                    P::StockSettlement,
+                ] {
+                    for (secured, guarantor) in
+                        [(false, false), (true, false), (false, true), (true, true)]
+                    {
+                        let mut c = base.clone();
+                        c.spec.spec.instrument_class = class.clone();
+                        c.spec.spec.default_terms.policy = policy;
+                        c.spec.spec.credit_support.secured = secured;
+                        c.spec.spec.credit_support.guarantor =
+                            guarantor.then(|| "guarantor".into());
+                        let expected = if !matches!(class, InstrumentClass::PublicOffering)
+                            && !((extended || mandatory)
+                                && matches!(
+                                    class,
+                                    InstrumentClass::Exchangeable
+                                        | InstrumentClass::MandatoryConversion
+                                )) {
+                            Some(E::UnsupportedInstrumentClass(format!("{class:?}")))
+                        } else if !extended && !policy.deterministic_supported() {
+                            Some(E::UnsupportedClause(
+                                "default resolution policy requires a dedicated settlement backend"
+                                    .into(),
+                            ))
+                        } else if !extended && (secured || guarantor) {
+                            Some(E::UnsupportedClause("secured/guaranteed credit support requires an explicit recovery backend".into()))
+                        } else {
+                            None
+                        };
+                        let terms = mandatory
+                            .then_some(MandatoryConversionTerms::Percs { cap_price: 12.0 });
+                        let tf = price_tf_lattice(
+                            &c,
+                            &market,
+                            &TfLatticeConfig {
+                                steps_per_year: 4,
+                                include_convergence: false,
+                                enable_extended_clauses: extended,
+                                mandatory_terms: terms,
+                                ..TfLatticeConfig::default()
+                            },
+                            &DiagnosticsRequest {
+                                include_convergence: false,
+                                ..DiagnosticsRequest::default()
+                            },
+                        );
+                        let ls = price_lsmc_cb(
+                            &c,
+                            &market,
+                            &LsmcConfig {
+                                num_paths: 8,
+                                steps_per_year: 4,
+                                enable_extended_clauses: extended,
+                                mandatory_terms: terms,
+                                ..LsmcConfig::default()
+                            },
+                        );
+                        assert_eq!(tf.as_ref().err(), expected.as_ref());
+                        assert_eq!(ls.as_ref().err(), expected.as_ref());
+                    }
+                }
+            }
+        }
+    }
+    let mut invalid = base;
+    invalid.spec.spec.instrument_class = InstrumentClass::PrivatePlacement;
+    let a = price_tf_lattice(
+        &invalid,
+        &market,
+        &TfLatticeConfig {
+            steps_per_year: 0,
+            ..TfLatticeConfig::default()
+        },
+        &DiagnosticsRequest::default(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        a,
+        E::InvalidRequest("lattice resource and step limits must be positive".into())
+    );
+    let mut bad_market = market;
+    bad_market.currency = Currency::Usd;
+    assert_eq!(
+        price_lsmc_cb(&invalid, &bad_market, &LsmcConfig::default()).unwrap_err(),
+        E::InvalidRequest("market identity must match the resolved contract".into())
+    );
+}
+
+#[test]
+fn market_lowering_common_fields_and_error_precedence() {
+    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
+    let base = resolve_contract(
+        fixture_spec().validate().unwrap(),
+        &calendar,
+        fixture_market(0.2).valuation_date,
+        None,
+    )
+    .unwrap();
+    for fx in [None, Some(false), Some(true)] {
+        for support in [false, true] {
+            for fallback in [false, true] {
+                let mut market = fixture_market(0.2);
+                let mut contract = base.clone();
+                contract.spec.spec.credit_support.secured = support;
+                if fallback {
+                    contract.event_grid.times.clear();
+                }
+                market.cross_currency = fx.map(|floating_fx_parity| ccb::CrossCurrencyTerms {
+                    fixed_fx_rate: 7.0,
+                    spot_fx_rate: 7.2,
+                    fx_volatility: 0.12,
+                    fx_equity_correlation: 0.25,
+                    foreign_interest_rate: 0.04,
+                    floating_fx_parity,
+                });
+                let a = ccb::to_ql_step_up_convertible_spec(&contract, &market, None, None, false)
+                    .unwrap();
+                let b = ccb::to_ql_afv_convertible_spec(&contract, &market, None).unwrap();
+                assert_eq!(
+                    (
+                        a.spot,
+                        a.vol,
+                        a.maturity,
+                        a.rate,
+                        a.div_yield,
+                        a.recovery_rate
+                    ),
+                    (
+                        b.spot,
+                        b.vol,
+                        b.maturity,
+                        b.rate,
+                        b.div_yield,
+                        b.bond_recovery_rate
+                    )
+                );
+                assert_eq!(a.recovery_rate, if support { 0.55 } else { 0.4 });
+                assert_eq!(
+                    a.credit_spread,
+                    b.base_hazard_rate / (1.0 - a.recovery_rate)
+                );
+                assert_eq!(b.hazard_equity_elasticity, 0.0);
+                assert_eq!(a.coupon_times.len(), 2);
+            }
+        }
+    }
+    let mut borrowed = fixture_market(0.2);
+    borrowed.borrow_curve = Some(CurveSnapshot {
+        times: vec![0.0, 2.0],
+        values: vec![0.015, 0.015],
+        extrapolation: CurveExtrapolation::FlatForward,
+    });
+    let dilution = ccb::DilutionTerms {
+        existing_shares: 100.0,
+        total_issue_units: 2.0,
+        treasury_shares: 1.0,
+        mode: ccb::DilutionMode::BlockDilution,
+    };
+    let jdcev = ccb::JdcevParams {
+        reference_spot: 10.0,
+        hazard_equity_elasticity: -0.75,
+        ..ccb::JdcevParams::default()
+    };
+    let a = ccb::to_ql_step_up_convertible_spec(&base, &borrowed, Some(&dilution), Some(8.0), true)
+        .unwrap();
+    let b = ccb::to_ql_afv_convertible_spec(&base, &borrowed, Some(&jdcev)).unwrap();
+    assert_eq!(a.div_yield, 0.015);
+    assert_eq!(b.div_yield, 0.015);
+    assert_eq!(b.hazard_equity_elasticity, 0.75);
+    assert!(a.dilution_ratio > 0.0);
+    assert_eq!(a.reset_floor_conversion_price, Some(8.0));
+    assert!(a.use_goldman_sachs_discounting);
+    for maturity in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let mut c = base.clone();
+        c.event_grid.times = vec![maturity];
+        let expected = ccb::CbPricingError::InvalidRequest(
+            "resolved convertible maturity must be finite and positive".into(),
+        );
+        assert_eq!(
+            ccb::to_ql_step_up_convertible_spec(&c, &borrowed, None, None, false).unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            ccb::to_ql_afv_convertible_spec(&c, &borrowed, None).unwrap_err(),
+            expected
+        );
+    }
+    let mut missing = fixture_market(0.2);
+    missing.equity_surface = None;
+    let a = ccb::to_ql_step_up_convertible_spec(&base, &missing, None, None, false).unwrap_err();
+    let b = ccb::to_ql_afv_convertible_spec(&base, &missing, None).unwrap_err();
+    assert_eq!(a, b);
+    assert!(a.to_string().contains("equity volatility"));
+    let bad_dilution = ccb::DilutionTerms {
+        existing_shares: 0.0,
+        ..dilution
+    };
+    assert_eq!(
+        ccb::to_ql_step_up_convertible_spec(&base, &missing, Some(&bad_dilution), None, false)
+            .unwrap_err(),
+        bad_dilution.validate().unwrap_err()
+    );
+    let invalid = ccb::JdcevParams {
+        reference_spot: -1.0,
+        ..ccb::JdcevParams::default()
+    };
+    assert_eq!(
+        ccb::to_ql_afv_convertible_spec(&base, &missing, Some(&invalid)).unwrap_err(),
+        ccb::CbPricingError::Market(invalid.validate().unwrap_err())
     );
 }

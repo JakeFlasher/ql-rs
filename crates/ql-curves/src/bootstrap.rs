@@ -80,6 +80,29 @@ impl<T: Real> CalibrationHelper<T> for FraInstrument {
         self.quote
     }
 }
+fn single_curve_swap_residual<T: Real>(
+    start: Date,
+    end: Date,
+    frequency: Frequency,
+    day_counter: &DayCounter,
+    fixed_rate: f64,
+    c: &impl YieldTermStructure<T>,
+) -> T {
+    let mut ann = T::zero();
+    let mut prev = start;
+    let period = Period::from(frequency);
+    while prev < end {
+        let next = prev.add_period(period, false).min(end);
+        let tau = day_counter.year_fraction(prev, next, None, None);
+        let t = curve_time(day_counter, c.reference_date(), next);
+        ann += c.discount_factor(t) * tau;
+        prev = next;
+    }
+    let p0 = c.discount_factor(curve_time(day_counter, c.reference_date(), start));
+    let pe = c.discount_factor(curve_time(day_counter, c.reference_date(), end));
+    (p0 - pe) / ann - fixed_rate
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct OisSwapInstrument {
     pub start: Date,
@@ -90,23 +113,14 @@ pub struct OisSwapInstrument {
 }
 impl<T: Real> CalibrationHelper<T> for OisSwapInstrument {
     fn residual(&self, c: &impl YieldTermStructure<T>) -> T {
-        let mut ann = T::zero();
-        let mut prev = self.start;
-        let period = Period::from(self.frequency);
-        while prev < self.end {
-            let next = prev.add_period(period, false).min(self.end);
-            let tau = self.day_counter.year_fraction(prev, next, None, None);
-            let t = curve_time(&self.day_counter, c.reference_date(), next);
-            ann += c.discount_factor(t) * tau;
-            prev = next;
-        }
-        let p0 = c.discount_factor(curve_time(
-            &self.day_counter,
-            c.reference_date(),
+        single_curve_swap_residual(
             self.start,
-        ));
-        let pe = c.discount_factor(curve_time(&self.day_counter, c.reference_date(), self.end));
-        (p0 - pe) / ann - self.fixed_rate
+            self.end,
+            self.frequency,
+            &self.day_counter,
+            self.fixed_rate,
+            c,
+        )
     }
     fn quote(&self) -> f64 {
         self.fixed_rate
@@ -122,23 +136,14 @@ pub struct IrsSwapInstrument {
 }
 impl<T: Real> CalibrationHelper<T> for IrsSwapInstrument {
     fn residual(&self, c: &impl YieldTermStructure<T>) -> T {
-        let mut ann = T::zero();
-        let mut prev = self.start;
-        let period = Period::from(self.frequency);
-        while prev < self.end {
-            let next = prev.add_period(period, false).min(self.end);
-            let tau = self.day_counter.year_fraction(prev, next, None, None);
-            let t = curve_time(&self.day_counter, c.reference_date(), next);
-            ann += c.discount_factor(t) * tau;
-            prev = next;
-        }
-        let p0 = c.discount_factor(curve_time(
-            &self.day_counter,
-            c.reference_date(),
+        single_curve_swap_residual(
             self.start,
-        ));
-        let pe = c.discount_factor(curve_time(&self.day_counter, c.reference_date(), self.end));
-        (p0 - pe) / ann - self.fixed_rate
+            self.end,
+            self.frequency,
+            &self.day_counter,
+            self.fixed_rate,
+            c,
+        )
     }
     fn quote(&self) -> f64 {
         self.fixed_rate

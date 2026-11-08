@@ -24,4 +24,4 @@ jobs:
         run: cargo install cargo-deny --version 0.19.9 --locked
 
       - name: Run full verification gate
-        run: python3 scripts/verify_workspace.py --full
+        run: python3 scripts/verify_workspace.py --full --clean

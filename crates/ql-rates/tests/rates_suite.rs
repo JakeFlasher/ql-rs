@@ -1,6 +1,3 @@
-//! Single integration-test target for ql-rates.
-
-// Tests consolidated from cms_spread_suite.rs.
 mod cms_spread_suite {
     use ql_rates::{CmsSpreadSpec, LognormalCmsSpreadPricer};
 
@@ -48,7 +45,6 @@ mod cms_spread_suite {
     }
 }
 
-// Tests consolidated from rates_suite.rs.
 mod rates_suite {
     use ql_ad::{Dual, Real};
     use ql_curves::{DiscountCurve, FlatForwardCurve, YieldTermStructure};
@@ -411,7 +407,6 @@ mod rates_suite {
     }
 }
 
-// Tests consolidated from rfr_suite.rs.
 mod rfr_suite {
     use ql_ad::{Dual, Real};
     use ql_curves::FlatForwardCurve;

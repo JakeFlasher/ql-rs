@@ -527,11 +527,12 @@ impl PortfolioDag {
             .iter()
             .filter(|t| {
                 let id = trade_id(t);
-                !self.cache.iter().any(|entry| {
-                    entry.valuation.id == id
-                        && same_trade(&entry.trade, t)
-                        && same_market_for_trade(&entry.market, s, t)
-                })
+                self.cache
+                    .binary_search_by_key(&id, |entry| entry.valuation.id)
+                    .map_or(true, |index| {
+                        let entry = &self.cache[index];
+                        !same_trade(&entry.trade, t) || !same_market_for_trade(&entry.market, s, t)
+                    })
             })
             .collect();
         self.trade_recomputes = dirty.len();

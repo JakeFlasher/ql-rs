@@ -1407,8 +1407,8 @@ pub fn price_contingent_cds<T: Real>(
     running_spread: T,
 ) -> (T, T, T) {
     // Empty cubes/netting sets are valid for report pipelines that build a
-    // portfolio incrementally.  Avoid the `n_netting_sets - 1` underflow
-    // that previously panicked before returning a well-defined zero quote.
+    // portfolio incrementally. Return a zero quote before subtracting from
+    // the netting-set count or indexing an empty cube.
     if cube.n_netting_sets == 0 || cube.n_paths == 0 || cube.times.is_empty() {
         return (T::zero(), T::zero(), T::zero());
     }

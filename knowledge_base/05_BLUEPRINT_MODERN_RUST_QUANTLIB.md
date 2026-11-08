@@ -2,7 +2,7 @@
 
 ## 1. Core tenets
 
-ql-rs uses immutable market snapshots and resolved contracts, generic `Real`/`SimdReal` kernels, IFT at every root/calibration boundary, SoA and arena storage for hot loops, and a deterministic dependency graph with exact market-snapshot comparisons for incremental risk. Pricing functions are explicit `(contract, market, model) -> result` computations; no observer graph or global evaluation date is required.
+ql-rs uses immutable market snapshots and resolved contracts, generic `Real`/`SimdReal` kernels, IFT at supported converged root/calibration boundaries, SoA and arena storage for hot loops, and a deterministic dependency graph with exact market-snapshot comparisons for incremental risk. Pricing functions are explicit `(contract, market, model) -> result` computations; no observer graph or global evaluation date is required.
 
 ## 2. Data flow
 
@@ -32,9 +32,9 @@ Date / Calendar / Convention
 
 ### 3.3 Stochastic models and numerical pricing
 
-`ql-models` implements Heston/Bates and Christoffersen–Heston–Jacobs (2009) Two-Factor Double Heston (`DoubleHestonParams`, `double_heston_cos_price`, `double_heston_cos_strip_prices`) characteristic functions, COS prices, Lin–Heston–Bates VIX futures and options, Bergomi (2005) Two-Factor forward variance curve & Bergomi–Guyon (2012) order-2 smile expansion (`Bergomi2FParams`, `bergomi_2f_implied_vol_bg`, `bergomi_2f_mc_price`), Gatheral–Jusselin–Rosenbaum (2020) Quadratic Rough Heston (`QuadraticRoughHestonParams`, `qrh_implied_vol_expansion`, `qrh_mc_price`), Hull–White Jamshidian, exact `Dual2<2>` Dupire local volatility, Andreasen–Huge (2011) arbitrage-free one-step finite-difference local volatility interpolation (`AndreasenHugeGridSpec`, `solve_andreasen_huge_step`, `interpolate_andreasen_huge_call`), an Abi Jaber Markovian rough-Heston lift and Quintic OU joint SPX/VIX engine, and Equity/FX–Rates hybrid engines (`AnalyticBsmHullWhiteEngine` and Grzelak–Oosterlee 2011 `H1-HW` `CosHestonHullWhiteEngine`). `ql-levy` implements Merton, Kou, Variance-Gamma, and CGMY characteristic exponents, exact Merton Poisson series, Fang–Oosterlee COS pricing with Junike–Pankrashkin cumulant truncation, Lewis (2001) strip contour integration (`lewis_levy_price_strip`), and Carr–Madan (1999) damped Radix-2 FFT option strip pricing (`carr_madan_fft_levy_price_strip`).
+`ql-models` implements Heston/Bates and Christoffersen–Heston–Jacobs (2009) Two-Factor Double Heston (`DoubleHestonParams`, `double_heston_cos_price`, `double_heston_cos_strip_prices`) characteristic functions, COS prices, Lin–Heston–Bates VIX futures and options, Bergomi (2005) Two-Factor forward variance curve & Bergomi–Guyon (2012) order-2 smile expansion (`Bergomi2FParams`, `bergomi_2f_implied_vol_bg`, `bergomi_2f_mc_price`), Gatheral–Jusselin–Rosenbaum (2020) Quadratic Rough Heston (`QuadraticRoughHestonParams`, `qrh_implied_vol_expansion`, `qrh_mc_price`), Hull–White Jamshidian, `Dual2<2>` Dupire local volatility derivatives, Andreasen–Huge (2011) arbitrage-free one-step finite-difference local volatility interpolation (`AndreasenHugeGridSpec`, `solve_andreasen_huge_step`, `interpolate_andreasen_huge_call`), an Abi Jaber Markovian rough-Heston lift and Quintic OU joint SPX/VIX engine, and Equity/FX–Rates hybrid engines (`AnalyticBsmHullWhiteEngine` and Grzelak–Oosterlee 2011 `H1-HW` `CosHestonHullWhiteEngine`). `ql-levy` implements Merton, Kou, Variance-Gamma, and CGMY characteristic exponents, exact Merton Poisson series, Fang–Oosterlee COS pricing with cumulant-based truncation, Lewis (2001) strip contour integration (`lewis_levy_price_strip`), and Carr–Madan (1999) damped Radix-2 FFT option strip pricing (`carr_madan_fft_levy_price_strip`).
 
-`ql-pde` solves Heston PDEs with sinh grids, mixed derivatives, boundary conditions, Rannacher damping, and Douglas/Craig–Sneyd/Modified Craig–Sneyd/Hundsdorfer–Verwer ADI sweeps with full AD time-step sensitivity. `ql-mc` provides stateless Philox, Sobol and Brownian bridges, SoA SIMD GBM, Andersen QE Heston, checkpointed pathwise AAD, two-stage Longstaff–Schwartz AMC with Glasserman envelope-theorem pathwise AD (`price_with_policy_ad`), and Andersen–Broadie (2004) primal-dual Bermudan upper-bound Monte Carlo. Burley hash-based Owen scrambling and bridge antithetics provide randomized QMC with standard errors.
+`ql-pde` solves Heston PDEs with sinh grids, mixed derivatives, boundary conditions, Rannacher damping, and Douglas/Craig–Sneyd/Modified Craig–Sneyd/Hundsdorfer–Verwer ADI sweeps with full AD time-step sensitivity. `ql-mc` provides stateless Philox, Sobol and Brownian bridges, SoA SIMD GBM, Andersen QE Heston, checkpointed pathwise AAD, two-stage Longstaff–Schwartz AMC with frozen-policy pathwise AD (`price_with_policy_ad`), and Andersen–Broadie (2004) primal-dual Bermudan upper-bound Monte Carlo. Burley hash-based Owen scrambling and bridge antithetics provide randomized QMC with standard errors.
 
 ### 3.4 Asset classes and exotics
 
@@ -52,7 +52,7 @@ Date / Calendar / Convention
 
 ### 3.6 Delivery, measurements, and workstation
 
-`ql-benches` is an offline statistical harness with fixed workloads, warmups, medians, IQRs, speedups, and hard parity assertions across 150 suites (`01_calendar_popcnt` through `150_ang_piazzesi_bergomi_gordy_pykhtin_kunitomo_gibson_bauer_bekaert_kalkbrener_obizhaeva_bns_merton_ad`). `ql-terminal` re-exports `ql_terminal::prelude::*` and renders a zero-dependency 148-tab risk workstation: a $2 \times 4$ sub-pixel `BrailleCanvas`, 24-bit ANSI TrueColor ladders, live blotter values, XVA/SIMM/MVA/SA-CCR/BA-CVA/KVA/FRTB, and calibrated chart series.
+`ql-benches` is an offline statistical harness with fixed workloads, warmups, medians, IQRs, speedups, and hard parity assertions across 150 suites (`01_calendar_popcnt` through `150_ang_piazzesi_bergomi_gordy_pykhtin_kunitomo_gibson_bauer_bekaert_kalkbrener_obizhaeva_bns_merton_ad`). `ql-terminal` re-exports `ql_terminal::prelude::*` and renders a 148-tab risk workstation without an external terminal UI framework: a $2 \times 4$ sub-pixel `BrailleCanvas`, 24-bit ANSI TrueColor ladders, live blotter values, XVA/SIMM/MVA/SA-CCR/BA-CVA/KVA/FRTB, and calibrated chart series.
 
 ## 4. Subsystem Architecture Matrix
 
@@ -67,3 +67,9 @@ Date / Calendar / Convention
 | Chinese convertible bonds | `ccb` | Immutable contract resolution, SSE/SZSE exchange calendar snapshots, mandatory-time Tsiveriotis–Fernandes / CRR trees, AFV PDE, LSMC, and institutional analytics | Contract/calendar conformance, tree/PDE/LSMC parity, and analytics invariants |
 | Risk/automation | `ql-scripting`, `ql-xva`, `ql-dml`, `ql-portfolio` | VM/AAD, XVA/FtD-XVA/FCA-FBA-ColVA/CTD-COLVA/Turlakov-WWR/MPoR/CCDS/SA-CCR/BA-CVA/KVA/SIMM/DIM/FRTB, DML/NN/PLS, DAG, coherent ES/EVaR/CDaR/Factor-Risk, Black-Litterman/Idzorek/Kelly, Ledoit-Wolf, Gerber/Marchenko-Pastur/NCO, minimum-torsion ENB, entropy pooling, dynamic SIMM/MVA, Schur-HRP/OAS nonlinear shrinkage, Box/Robust-Markowitz KKT IFT, Mean-CVaR, HRP, 1D & Multi-Asset Almgren-Chriss/Obizhaeva-Wang/Kratz-Schöneborn Dark-Pool & IFT Risk-Parity | Risk/portfolio AD parity and crate suites |
 | Delivery | `ql-benches`, `ql-terminal` | Statistical parity, SDK, 148-tab Braille/ANSI UI | Benchmark registry parity and terminal suite |
+
+The terminal prelude is a convenience surface, not a re-export of every workspace
+crate (in particular, use `ccb` directly). Model names identify numerical families;
+see the [method assumptions](04_SOTA_QUANT_COMPUTING_PARADIGMS.md) and
+[approximation notes](../docs/QUANT_FINANCE_THEORY_AND_LITERATURE_AUDIT.md) before
+interpreting named proxies as complete implementations of the cited papers.

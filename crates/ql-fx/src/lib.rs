@@ -524,9 +524,8 @@ pub fn garman_kohlhagen_price<T: Real>(
     let d1 = ((f / strike).ln() + vol * vol * expiry * 0.5) / s;
     let d2 = d1 - s;
     let sign = if is_call { 1. } else { -1. };
-    // The option orientation multiplies the *whole* Black payoff.  Putting
-    // the sign on both notionals (as the old expression did) reverses the
-    // put value and violates put-call parity.
+    // The option orientation multiplies the whole Black payoff; the
+    // notionals retain their signs to preserve put-call parity.
     let sign_t = T::from_f64(sign);
     df * sign_t * (f * (sign_t * d1).norm_cdf() - strike * (sign_t * d2).norm_cdf())
 }

@@ -1,6 +1,3 @@
-//! Single integration-test target for ql-credit.
-
-// Tests consolidated from credit_suite.rs.
 mod credit_suite {
     use ql_ad::Real;
     use ql_credit::*;
@@ -140,7 +137,6 @@ fn bootstrap_quotes_rejects_non_finite_quotes() {
     );
 }
 
-// Tests consolidated from structured_credit_suite.rs.
 mod structured_credit_suite {
     use ql_ad::Dual;
     use ql_credit::*;

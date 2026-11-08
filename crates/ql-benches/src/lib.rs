@@ -182,4 +182,7 @@ pub fn validate_suite_registry(rows: &[ComparisonRow]) -> Result<(), String> {
     Ok(())
 }
 
-pub use harness::{BenchConfig, ComparisonRow, format_markdown_table, run_comparison};
+pub use harness::{
+    BenchConfig, ComparisonRow, format_benchmark_report, format_markdown_table, publish_benchmarks,
+    run_comparison, validate_benchmark_report, write_benchmark_report,
+};

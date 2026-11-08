@@ -218,3 +218,108 @@ fn realized_overnight_and_rolling_boundaries() {
     }];
     assert!(realized_vol_close_to_close(&[bad[0], bad[0], bad[0]], 252.0).is_err());
 }
+
+#[test]
+fn close_return_validation_order_and_rolling_windows() {
+    use RealizedVolError::*;
+    use ql_vol::*;
+    let prices = [100.0, 102.0, 99.0, 104.0, 103.0];
+    let bars: Vec<_> = prices
+        .iter()
+        .map(|&close| OhlcBar {
+            open: close,
+            high: close,
+            low: close,
+            close,
+        })
+        .collect();
+    for window in [0, 1, 2, 3, 4, 5, usize::MAX] {
+        let rolling = rolling_vol_close_to_close(&prices, window, 252.0);
+        assert_eq!(rolling, rolling_vol_close_to_close(&bars, window, 252.0));
+        if (2..prices.len()).contains(&window) {
+            for (i, value) in rolling.unwrap().iter().enumerate() {
+                assert_eq!(
+                    *value,
+                    realized_vol_close_to_close(&prices[i..=i + window], 252.0).unwrap()
+                );
+            }
+        } else {
+            assert_eq!(rolling, Err(InsufficientObservations));
+        }
+    }
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for i in 0..3 {
+            let mut p = [100.0; 3];
+            p[i] = bad;
+            assert_eq!(
+                realized_vol_close_to_close(&p, 252.0),
+                Err(NonPositiveOrNonFinitePrice)
+            );
+            assert_eq!(
+                rolling_vol_close_to_close(&p, 2, 252.0),
+                Err(NonPositiveOrNonFinitePrice)
+            );
+            assert_eq!(
+                realized_vol_close_to_close(&p, bad),
+                Err(InvalidAnnualizationFactor)
+            );
+            assert_eq!(
+                rolling_vol_close_to_close(&p, 0, bad),
+                Err(InvalidAnnualizationFactor)
+            );
+        }
+    }
+    assert_eq!(
+        realized_vol_close_to_close(&[f64::NAN; 2], 252.0),
+        Err(InsufficientObservations)
+    );
+    for p in [
+        [f64::MIN_POSITIVE, f64::MAX, 1.0],
+        [f64::MAX, f64::from_bits(1), 1.0],
+    ] {
+        assert_eq!(
+            realized_vol_close_to_close(&p, 1.0),
+            Err(NonPositiveOrNonFinitePrice)
+        );
+        assert_eq!(
+            rolling_vol_close_to_close(&p, 2, 1.0),
+            Err(NonPositiveOrNonFinitePrice)
+        );
+    }
+    // The scalar boundary rejects final overflow; the rolling API returns it.
+    let p = [1.0, 100.0, 1.0];
+    assert_eq!(
+        realized_vol_close_to_close(&p, f64::MAX),
+        Err(NonPositiveOrNonFinitePrice)
+    );
+    assert_eq!(
+        rolling_vol_close_to_close(&p, 2, f64::MAX).unwrap(),
+        vec![f64::INFINITY]
+    );
+    struct Observed<'a> {
+        value: f64,
+        calls: &'a std::cell::RefCell<Vec<f64>>,
+    }
+    impl CloseValue for Observed<'_> {
+        fn close_value(&self) -> f64 {
+            self.calls.borrow_mut().push(self.value);
+            self.value
+        }
+    }
+    let calls = std::cell::RefCell::new(Vec::new());
+    let p = [1.0, 2.0, -1.0, 4.0].map(|value| Observed {
+        value,
+        calls: &calls,
+    });
+    assert_eq!(
+        realized_vol_close_to_close(&p, 252.0),
+        Err(NonPositiveOrNonFinitePrice)
+    );
+    assert_eq!(*calls.borrow(), vec![1.0, 2.0, -1.0]);
+    calls.borrow_mut().clear();
+    assert_eq!(
+        rolling_vol_close_to_close(&p, 2, 252.0),
+        Err(NonPositiveOrNonFinitePrice)
+    );
+    assert_eq!(*calls.borrow(), vec![1.0, 2.0, -1.0]);
+}

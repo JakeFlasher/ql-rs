@@ -1,8 +1,5 @@
 #![feature(portable_simd)]
 
-//! Single integration-test target for ql-math.
-
-// Tests consolidated from copula_and_bvn_suite.rs.
 mod copula_and_bvn_suite {
     use ql_ad::{Dual, Real};
     use ql_math::*;
@@ -117,7 +114,6 @@ mod copula_and_bvn_suite {
     }
 }
 
-// Tests consolidated from math_suite.rs.
 mod math_suite {
     use ql_ad::{Dual, Dual2, Real};
     use ql_math::*;

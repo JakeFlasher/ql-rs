@@ -789,9 +789,9 @@ fn price_embedded_bond_tree<T: Real, C: YieldTermStructure<T>>(
     }
 
     let mut next = vec![mapped_cashflows[steps]; steps + 1];
+    let mut current = vec![T::zero(); steps + 1];
     for step in (0..steps).rev() {
         let t = step as f64 * dt;
-        let mut current = vec![T::zero(); step + 1];
         for j in 0..=step {
             let d = base_discounts[step][j] * (-oas * dt).exp();
             let mut continuation = d * T::from_f64(0.5) * (next[j] + next[j + 1]);
@@ -814,27 +814,25 @@ fn price_embedded_bond_tree<T: Real, C: YieldTermStructure<T>>(
             }
             current[j] = continuation + mapped_cashflows[step];
         }
-        next = current;
+        std::mem::swap(&mut next, &mut current);
     }
     next[0]
 }
 
-fn option_adjusted_spread_generic<T, C, F>(
+fn option_adjusted_spread_generic<T, C>(
     discount_curve: &C,
     target_dirty_price: T,
     config: &CallableBondTreeConfig,
     payment_times: &[f64],
     cashflows: &[f64],
     accrual_periods: &[(f64, f64, f64)],
-    price_fn: F,
 ) -> T
 where
     T: Real,
     C: YieldTermStructure<T>,
-    F: Fn(&C, T, &CallableBondTreeConfig, &[f64], &[f64], &[(f64, f64, f64)]) -> T + Copy,
 {
     let scalar = |oas: f64| {
-        price_fn(
+        price_embedded_bond_tree(
             discount_curve,
             T::from_f64(oas),
             config,
@@ -861,7 +859,7 @@ where
     ift_lift_1d(
         root,
         |oas: T| {
-            price_fn(
+            price_embedded_bond_tree(
                 discount_curve,
                 oas,
                 config,
@@ -873,6 +871,77 @@ where
         T::from_f64(ad_value.d1[0]),
         ad_value.d2[0][0],
     )
+}
+
+// Cashflow descriptors are prepared once; valuation and bump order remain explicit.
+#[allow(clippy::too_many_arguments)]
+fn callable_bond_risk(
+    discount_curve: &impl YieldTermStructure<f64>,
+    target_dirty_price: f64,
+    config: &CallableBondTreeConfig,
+    rate_bump_bps: f64,
+    payment_times: &[f64],
+    cashflows: &[f64],
+    accrual_periods: &[(f64, f64, f64)],
+    straight_dirty_price: f64,
+) -> CallableBondRiskReport {
+    let option_embedded_dirty_price = price_embedded_bond_tree(
+        discount_curve,
+        0.0,
+        config,
+        payment_times,
+        cashflows,
+        accrual_periods,
+    )
+    .val();
+    let embedded_option_value = straight_dirty_price - option_embedded_dirty_price;
+    let oas = option_adjusted_spread_generic(
+        discount_curve,
+        target_dirty_price,
+        config,
+        payment_times,
+        cashflows,
+        accrual_periods,
+    )
+    .val();
+    let delta_r = rate_bump_bps.abs().max(1.0) * 1e-4;
+    let v_minus = price_embedded_bond_tree(
+        discount_curve,
+        oas - delta_r,
+        config,
+        payment_times,
+        cashflows,
+        accrual_periods,
+    )
+    .val();
+    let v_plus = price_embedded_bond_tree(
+        discount_curve,
+        oas + delta_r,
+        config,
+        payment_times,
+        cashflows,
+        accrual_periods,
+    )
+    .val();
+    let denominator = target_dirty_price * delta_r;
+    let effective_duration = if denominator.abs() > 1e-14 {
+        (v_minus - v_plus) / (2.0 * denominator)
+    } else {
+        0.0
+    };
+    let effective_convexity = if target_dirty_price.abs() > 1e-14 {
+        (v_minus + v_plus - 2.0 * target_dirty_price) / (target_dirty_price * delta_r * delta_r)
+    } else {
+        0.0
+    };
+    CallableBondRiskReport {
+        straight_dirty_price,
+        option_embedded_dirty_price,
+        embedded_option_value,
+        oas,
+        effective_duration,
+        effective_convexity,
+    }
 }
 
 impl BondTaxRegime {
@@ -1161,7 +1230,6 @@ impl ResolvedFixedRateBond {
             &self.payment_times,
             &cashflows,
             &accrual_periods,
-            price_embedded_bond_tree::<T, _>,
         )
     }
 
@@ -1173,39 +1241,18 @@ impl ResolvedFixedRateBond {
         rate_bump_bps: f64,
     ) -> CallableBondRiskReport {
         let straight_dirty_price = self.dirty_price_from_curve(discount_curve).val();
-        let option_embedded_dirty_price = self
-            .price_with_embedded_options(discount_curve, 0.0, config)
-            .val();
-        let embedded_option_value = straight_dirty_price - option_embedded_dirty_price;
-        let oas = self
-            .option_adjusted_spread(discount_curve, target_dirty_price, config)
-            .val();
-        let delta_r = rate_bump_bps.abs().max(1.0) * 1e-4;
-        let v_minus = self
-            .price_with_embedded_options(discount_curve, oas - delta_r, config)
-            .val();
-        let v_plus = self
-            .price_with_embedded_options(discount_curve, oas + delta_r, config)
-            .val();
-        let denominator = target_dirty_price * delta_r;
-        let effective_duration = if denominator.abs() > 1e-14 {
-            (v_minus - v_plus) / (2.0 * denominator)
-        } else {
-            0.0
-        };
-        let effective_convexity = if target_dirty_price.abs() > 1e-14 {
-            (v_minus + v_plus - 2.0 * target_dirty_price) / (target_dirty_price * delta_r * delta_r)
-        } else {
-            0.0
-        };
-        CallableBondRiskReport {
+        let cashflows = self.tree_cashflows();
+        let accrual_periods = self.tree_accrual_periods();
+        callable_bond_risk(
+            discount_curve,
+            target_dirty_price,
+            config,
+            rate_bump_bps,
+            &self.payment_times,
+            &cashflows,
+            &accrual_periods,
             straight_dirty_price,
-            option_embedded_dirty_price,
-            embedded_option_value,
-            oas,
-            effective_duration,
-            effective_convexity,
-        }
+        )
     }
 
     pub fn clean_price_from_curve<T: Real>(
@@ -1757,7 +1804,6 @@ impl ResolvedStepUpBond {
             &self.payment_times,
             &cashflows,
             &accrual_periods,
-            price_embedded_bond_tree::<T, _>,
         )
     }
 
@@ -1769,39 +1815,18 @@ impl ResolvedStepUpBond {
         rate_bump_bps: f64,
     ) -> CallableBondRiskReport {
         let straight_dirty_price = self.dirty_price_from_curve(discount_curve).val();
-        let option_embedded_dirty_price = self
-            .price_with_embedded_options(discount_curve, 0.0, config)
-            .val();
-        let embedded_option_value = straight_dirty_price - option_embedded_dirty_price;
-        let oas = self
-            .option_adjusted_spread(discount_curve, target_dirty_price, config)
-            .val();
-        let delta_r = rate_bump_bps.abs().max(1.0) * 1e-4;
-        let v_minus = self
-            .price_with_embedded_options(discount_curve, oas - delta_r, config)
-            .val();
-        let v_plus = self
-            .price_with_embedded_options(discount_curve, oas + delta_r, config)
-            .val();
-        let denominator = target_dirty_price * delta_r;
-        let effective_duration = if denominator.abs() > 1e-14 {
-            (v_minus - v_plus) / (2.0 * denominator)
-        } else {
-            0.0
-        };
-        let effective_convexity = if target_dirty_price.abs() > 1e-14 {
-            (v_minus + v_plus - 2.0 * target_dirty_price) / (target_dirty_price * delta_r * delta_r)
-        } else {
-            0.0
-        };
-        CallableBondRiskReport {
+        let cashflows = self.tree_cashflows();
+        let accrual_periods = self.tree_accrual_periods();
+        callable_bond_risk(
+            discount_curve,
+            target_dirty_price,
+            config,
+            rate_bump_bps,
+            &self.payment_times,
+            &cashflows,
+            &accrual_periods,
             straight_dirty_price,
-            option_embedded_dirty_price,
-            embedded_option_value,
-            oas,
-            effective_duration,
-            effective_convexity,
-        }
+        )
     }
 
     pub fn risky_bond_floor<T: Real>(

@@ -105,16 +105,7 @@ fn sample_variance(values: &[f64]) -> Result<f64, RealizedVolError> {
     }
 }
 
-/// Close-to-close annualized volatility.  `prices` may be either close
-/// prices (`f64`) or OHLC bars; the latter use their close field.
-pub fn realized_vol_close_to_close<T: CloseValue>(
-    prices: &[T],
-    annualization_days: f64,
-) -> Result<f64, RealizedVolError> {
-    validate_annualization(annualization_days)?;
-    if prices.len() < 3 {
-        return Err(RealizedVolError::InsufficientObservations);
-    }
+fn close_log_returns<T: CloseValue>(prices: &[T]) -> Result<Vec<f64>, RealizedVolError> {
     let mut returns = Vec::with_capacity(prices.len() - 1);
     let mut previous = prices[0].try_close_value()?;
     for price in &prices[1..] {
@@ -126,6 +117,20 @@ pub fn realized_vol_close_to_close<T: CloseValue>(
         returns.push(return_value);
         previous = current;
     }
+    Ok(returns)
+}
+
+/// Close-to-close annualized volatility.  `prices` may be either close
+/// prices (`f64`) or OHLC bars; the latter use their close field.
+pub fn realized_vol_close_to_close<T: CloseValue>(
+    prices: &[T],
+    annualization_days: f64,
+) -> Result<f64, RealizedVolError> {
+    validate_annualization(annualization_days)?;
+    if prices.len() < 3 {
+        return Err(RealizedVolError::InsufficientObservations);
+    }
+    let returns = close_log_returns(prices)?;
     let vol = (sample_variance(&returns)? * annualization_days).sqrt();
     if vol.is_finite() {
         Ok(vol)
@@ -145,17 +150,7 @@ pub fn rolling_vol_close_to_close<T: CloseValue>(
     if window < 2 || window == usize::MAX || prices.len() < window + 1 {
         return Err(RealizedVolError::InsufficientObservations);
     }
-    let mut returns = Vec::with_capacity(prices.len() - 1);
-    let mut previous = prices[0].try_close_value()?;
-    for price in &prices[1..] {
-        let current = price.try_close_value()?;
-        let value = (current / previous).ln();
-        if !value.is_finite() {
-            return Err(RealizedVolError::NonPositiveOrNonFinitePrice);
-        }
-        returns.push(value);
-        previous = current;
-    }
+    let returns = close_log_returns(prices)?;
     returns
         .windows(window)
         .map(|slice| Ok((sample_variance(slice)? * annualization_days).sqrt()))

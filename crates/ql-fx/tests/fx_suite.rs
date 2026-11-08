@@ -1,6 +1,3 @@
-//! Single integration-test target for ql-fx.
-
-// Tests consolidated from fx_suite.rs.
 mod fx_suite {
     use ql_ad::Dual;
     use ql_fx::*;
@@ -77,7 +74,6 @@ mod fx_suite {
     }
 }
 
-// Tests consolidated from xccs_suite.rs.
 mod xccs_suite {
     use ql_ad::{Real, TapeVar};
     use ql_curves::{DiscountCurve, YieldTermStructure};

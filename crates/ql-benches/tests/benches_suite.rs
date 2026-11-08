@@ -52,3 +52,83 @@ fn cross_domain_workload_has_live_forward_partials() {
     assert!(output.d.iter().all(|derivative| derivative.is_finite()));
     assert!(output.d.iter().any(|derivative| derivative.abs() > 1e-9));
 }
+
+#[test]
+fn canonical_report_registry_and_atomic_writer_contracts() {
+    use ql_benches::{format_benchmark_report, validate_benchmark_report, write_benchmark_report};
+    let rows = run_all_benchmark_suites_with_config(0, 1);
+    let report = format_benchmark_report(&rows).unwrap();
+    validate_benchmark_report(&report).unwrap();
+    let published = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("BENCHMARK_RESULTS.md"),
+    )
+    .unwrap();
+    validate_benchmark_report(&published).unwrap();
+    for invalid in [
+        String::new(),
+        report.replace(ALL_SUITES[0], "01_wrong_name"),
+        report.replace(ALL_SUITES[0], ALL_SUITES[1]),
+        report.replace("Summary:", "Missing:"),
+    ] {
+        assert!(validate_benchmark_report(&invalid).is_err());
+    }
+    let mut bad = rows.clone();
+    bad.swap(0, 1);
+    assert!(format_benchmark_report(&bad).is_err());
+    bad = rows.clone();
+    bad[0].baseline_median_ns = f64::NAN;
+    assert!(format_benchmark_report(&bad).is_err());
+    bad = rows.clone();
+    bad[0].parity_ok = false;
+    assert!(format_benchmark_report(&bad).is_err());
+    let mut overflow = rows.clone();
+    for row in &mut overflow {
+        row.speedup = f64::MAX;
+    }
+    assert!(format_benchmark_report(&overflow).is_err());
+    let mut rounded_zero = rows.clone();
+    rounded_zero[0].baseline_median_ns = 1e-10;
+    assert!(format_benchmark_report(&rounded_zero).is_err());
+    let directory = std::env::temp_dir().join(format!("ql-report-test-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("report.md");
+    write_benchmark_report(&path, &rows).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), report);
+    std::fs::write(&path, format!("{report}\n## Notes\nKeep this footer.\n")).unwrap();
+    write_benchmark_report(&path, &rows).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{report}\n## Notes\nKeep this footer.\n")
+    );
+    // Preamble text must not be mistaken for the generated summary/footer boundary.
+    std::fs::write(
+        &path,
+        format!("Summary: preamble note\n{report}\nFooter.\n"),
+    )
+    .unwrap();
+    write_benchmark_report(&path, &rows).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{report}\nFooter.\n")
+    );
+    let before = std::fs::read(&path).unwrap();
+    assert!(write_benchmark_report(&path, &bad).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    std::fs::write(&path, "malformed").unwrap();
+    assert!(write_benchmark_report(&path, &rows).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "malformed");
+    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+    std::fs::write(&path, &report).unwrap();
+    // A collision must not delete another writer's temporary file.
+    let collisions: Vec<_> = (0..64)
+        .map(|n| path.with_extension(format!("tmp.{}.{}", std::process::id(), n)))
+        .collect();
+    for temporary in &collisions {
+        std::fs::write(temporary, "other writer").unwrap();
+    }
+    assert!(write_benchmark_report(&path, &rows).is_err());
+    for temporary in &collisions {
+        assert_eq!(std::fs::read_to_string(temporary).unwrap(), "other writer");
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}

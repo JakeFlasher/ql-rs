@@ -204,8 +204,7 @@ pub fn price_parisian_option_lattice<T: Real>(
 }
 
 /// Antithetic Monte Carlo estimator with a smooth barrier indicator.  The
-/// random variates are Box--Muller normals (the old implementation used a
-/// uniform draw, materially understating diffusion variance).
+/// random variates are Box--Muller normals with unit diffusion variance.
 pub fn price_parisian_option_mc_ad<T: Real>(
     s: &ParisianBarrierOptionSpec<T>,
     n_paths: usize,

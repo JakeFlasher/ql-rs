@@ -285,10 +285,8 @@ where
         if cost < tol * tol {
             return Ok(theta);
         }
-        // A rejected step must be retried with stronger damping.  The old
-        // implementation increased lambda based on the *previous* iterate,
-        // then silently discarded a rejected step, which is not a
-        // Levenberg--Marquardt trust-region update and can stall calibration.
+        // Retry a rejected step with stronger damping at the same iterate
+        // before advancing the Levenberg--Marquardt trust-region update.
         let jt = j.transpose();
         let rhs = -&jt * &r;
         let jtj = &jt * &j;

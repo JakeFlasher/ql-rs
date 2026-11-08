@@ -52,22 +52,7 @@ fn chol<T: Real>(c: &[Vec<T>]) -> Result<Vec<T>, String> {
         return Err("invalid correlation".into());
     }
     let mut l = vec![T::zero(); n * n];
-    for i in 0..n {
-        for j in 0..=i {
-            let mut z = c[i][j];
-            for k in 0..j {
-                z -= l[i * n + k] * l[j * n + k];
-            }
-            if i == j {
-                if z.val() <= 0. {
-                    return Err("non positive correlation".into());
-                }
-                l[i * n + j] = z.sqrt()
-            } else {
-                l[i * n + j] = z / l[j * n + j];
-            }
-        }
-    }
+    chol_recurrence(n, |i, j| c[i][j], &mut l)?;
     Ok(l)
 }
 fn chol_flat_into<T: Real>(c: &[T], n: usize, l: &mut [T]) -> Result<(), String> {
@@ -75,9 +60,16 @@ fn chol_flat_into<T: Real>(c: &[T], n: usize, l: &mut [T]) -> Result<(), String>
         return Err("invalid correlation".into());
     }
     l.fill(T::zero());
+    chol_recurrence(n, |i, j| c[i * n + j], l)
+}
+fn chol_recurrence<T: Real>(
+    n: usize,
+    entry: impl Fn(usize, usize) -> T,
+    l: &mut [T],
+) -> Result<(), String> {
     for i in 0..n {
         for j in 0..=i {
-            let mut z = c[i * n + j];
+            let mut z = entry(i, j);
             for k in 0..j {
                 z -= l[i * n + k] * l[j * n + k];
             }
@@ -93,6 +85,7 @@ fn chol_flat_into<T: Real>(c: &[T], n: usize, l: &mut [T]) -> Result<(), String>
     }
     Ok(())
 }
+
 fn ref_spot(v: f64) -> f64 {
     let c = (v * 1e4).round() / 1e4;
     if (v - c).abs() < 5e-5 && c > 0.0 {
@@ -102,11 +95,7 @@ fn ref_spot(v: f64) -> f64 {
     }
 }
 
-pub fn price_worst_of_autocallable<T: Real>(
-    s: &WorstOfAutocallableSpec<T>,
-    np: usize,
-    seed: u64,
-) -> Result<T, String> {
+fn validate_dimensions<T: Real>(s: &WorstOfAutocallableSpec<T>) -> Result<usize, String> {
     let n = s.spots.len();
     if s.observation_times.is_empty() {
         return Err("empty observation_times".into());
@@ -123,6 +112,15 @@ pub fn price_worst_of_autocallable<T: Real>(
     {
         return Err("dimension mismatch".into());
     }
+    Ok(n)
+}
+
+pub fn price_worst_of_autocallable<T: Real>(
+    s: &WorstOfAutocallableSpec<T>,
+    np: usize,
+    seed: u64,
+) -> Result<T, String> {
+    let n = validate_dimensions(s)?;
     let l = chol(&s.correlation)?;
     let m = s.observation_times.len();
     let mut drift_dt = vec![T::zero(); m * n];
@@ -220,23 +218,8 @@ pub fn price_worst_of_autocallable_aad(
     seed: u64,
 ) -> Result<AutocallableRiskReport, String> {
     type D = ql_ad::Dual<16>;
-    let n = s.spots.len();
+    let n = validate_dimensions(s)?;
     let m = s.observation_times.len();
-    if m == 0 {
-        return Err("empty observation_times".into());
-    }
-    if n == 0 || s.vols.len() != n || s.divs.len() != n {
-        return Err("dimension mismatch".into());
-    }
-    if s.correlation.len() != n
-        || s.correlation.iter().any(|row| row.len() != n)
-        || s.autocall_barriers.is_empty()
-        || s.redemption_bonuses.is_empty()
-        || s.coupon_barriers.is_empty()
-        || s.coupon_rates.is_empty()
-    {
-        return Err("dimension mismatch".into());
-    }
     let total_lanes = 2 * n + 1 + n * (n - 1) / 2;
     let inv_refs: Vec<D> = s
         .spots

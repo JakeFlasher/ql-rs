@@ -1,9 +1,30 @@
-//! Single integration-test target for ql-instruments.
-
 use ql_instruments::{
     BondButterflyTradeSpec, ButterflyWingBondSpec,
     evaluate_duration_neutral_bond_butterfly_and_curve_scenario,
 };
+
+fn assert_invalid_fields<const N: usize, R>(
+    fields: [f64; N],
+    invalid: [Vec<f64>; N],
+    evaluate: impl Fn([f64; N]) -> Result<R, ql_instruments::InstrumentError>,
+) {
+    for (i, values) in invalid.into_iter().enumerate() {
+        for bad in values
+            .into_iter()
+            .chain([f64::NAN, f64::INFINITY, f64::NEG_INFINITY])
+        {
+            let mut v = fields;
+            v[i] = bad;
+            assert!(
+                matches!(
+                    evaluate(v),
+                    Err(ql_instruments::InstrumentError::InvalidInput(_))
+                ),
+                "field {i}: {bad}"
+            );
+        }
+    }
+}
 
 #[test]
 fn bates_stochastic_vol_jump_diffusion_option_prices_svj_and_satisfies_put_call_parity() {
@@ -173,7 +194,6 @@ fn ingersoll_structural_convertible_decomposes_merton_debt_warrant_call_barrier_
     }
 }
 
-// Tests consolidated from american_suite.rs.
 mod american_suite {
     use ql_instruments::{
         AmericanOption, BaroneAdesiWhaleyEngine, JuQuadraticEngine, OptionType,
@@ -201,7 +221,6 @@ mod american_suite {
     }
 }
 
-// Tests consolidated from instruments_suite.rs.
 mod instruments_suite {
     use ql_ad::{Dual, Dual2, Real, TapeScope};
     use ql_instruments::*;
@@ -2975,29 +2994,6 @@ fn jamshidian_one_factor_coupon_bond_option_satisfies_put_call_parity_and_single
         .expect("single cashflow Jamshidian option report");
     assert!(single_report.put_call_parity_residual.abs() < 1e-11);
     assert_eq!(single_report.decomposed_zcb_strikes.len(), 1);
-}
-
-#[test]
-fn jamshidian_coupon_bond_option_decomposition_solves_critical_rate_and_satisfies_put_call_parity()
-{
-    let spec = ql_instruments::JamshidianCouponBondOptionSpec {
-        face_value: 100.0,
-        strike_clean_or_dirty_price: 100.0,
-        option_expiry: 2.0,
-        cashflow_times: vec![3.0, 4.0, 5.0],
-        cashflow_amounts: vec![5.0, 5.0, 105.0],
-        initial_short_rate: 0.03,
-        mean_reversion: 0.10,
-        long_run_mean: 0.04,
-        sigma: 0.01,
-    };
-    let report = ql_instruments::evaluate_jamshidian_one_factor_coupon_bond_option(&spec)
-        .expect("Jamshidian coupon-bond option report");
-    assert!(report.critical_short_rate_r_star.is_finite());
-    assert_eq!(report.decomposed_zcb_strikes.len(), 3);
-    assert!(report.call_option_price > 0.0);
-    assert!(report.put_option_price > 0.0);
-    assert!(report.put_call_parity_residual.abs() < 1e-11);
 }
 
 #[test]
@@ -37561,37 +37557,23 @@ fn rating_agency_equity_credit_baskets_serde_and_stable_convertible_numerics() {
         .annual_wacc_savings_vs_common_equity_million
             < 0.0
     );
-    for (i, invalid) in [
-        vec![-f64::MIN_POSITIVE],
-        vec![0.0, -1.0],
-        vec![0.0, -1.0],
-        vec![0.0, -1.0],
-        vec![0.5_f64.next_down(), 60.0_f64.next_up()],
-        vec![-f64::MIN_POSITIVE, 0.25_f64.next_up()],
-        vec![-f64::MIN_POSITIVE, 1.0_f64.next_up()],
-        vec![-f64::MIN_POSITIVE, 0.5_f64.next_up()],
-        vec![0.005_f64.next_down(), 0.25_f64.next_up()],
-        vec![0.02_f64.next_down(), 0.35_f64.next_up(), 0.06, 0.04],
-        vec![1.0_f64.next_down(), 10.0_f64.next_up()],
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for bad in invalid
-            .into_iter()
-            .chain([f64::NAN, f64::INFINITY, f64::NEG_INFINITY])
-        {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(
-                    evaluate(&from_fields(v)),
-                    Err(InstrumentError::InvalidInput(_))
-                ),
-                "field {i}: {bad}"
-            );
-        }
-    }
+    assert_invalid_fields(
+        fields,
+        [
+            vec![-f64::MIN_POSITIVE],
+            vec![0.0, -1.0],
+            vec![0.0, -1.0],
+            vec![0.0, -1.0],
+            vec![0.5_f64.next_down(), 60.0_f64.next_up()],
+            vec![-f64::MIN_POSITIVE, 0.25_f64.next_up()],
+            vec![-f64::MIN_POSITIVE, 1.0_f64.next_up()],
+            vec![-f64::MIN_POSITIVE, 0.5_f64.next_up()],
+            vec![0.005_f64.next_down(), 0.25_f64.next_up()],
+            vec![0.02_f64.next_down(), 0.35_f64.next_up(), 0.06, 0.04],
+            vec![1.0_f64.next_down(), 10.0_f64.next_up()],
+        ],
+        |v| evaluate(&from_fields(v)),
+    );
     let boundaries: [&[f64]; 11] = [
         &[0.0],
         &[f64::from_bits(1), f64::MAX],
@@ -38200,35 +38182,21 @@ fn convertible_deleveraging_spiral_and_option_numerics_preserve_funding_and_seri
     });
     assert!(premium.stressed_cheapest_to_fundamental_discount_pct < 0.0);
     assert!(premium.implied_funding_liquidity_shadow_spread_bps < 0.0);
-    for (i, invalid) in [
-        vec![0.0, -1.0],
-        vec![0.05_f64.next_down(), 0.5_f64.next_up()],
-        vec![0.1_f64.next_down(), 0.9_f64.next_up()],
-        vec![-f64::MIN_POSITIVE, 0.8_f64.next_up()],
-        vec![0.0, -1.0],
-        vec![0.0, -1.0, 132.0_f64.next_up()],
-        vec![-f64::MIN_POSITIVE, 200.0_f64.next_up()],
-        vec![-f64::MIN_POSITIVE],
-        vec![0.25_f64.next_down(), 20.0_f64.next_up()],
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for bad in invalid
-            .into_iter()
-            .chain([f64::NAN, f64::INFINITY, f64::NEG_INFINITY])
-        {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(
-                    evaluate(&from_fields(v)),
-                    Err(InstrumentError::InvalidInput(_))
-                ),
-                "field {i}: {bad}"
-            );
-        }
-    }
+    assert_invalid_fields(
+        fields,
+        [
+            vec![0.0, -1.0],
+            vec![0.05_f64.next_down(), 0.5_f64.next_up()],
+            vec![0.1_f64.next_down(), 0.9_f64.next_up()],
+            vec![-f64::MIN_POSITIVE, 0.8_f64.next_up()],
+            vec![0.0, -1.0],
+            vec![0.0, -1.0, 132.0_f64.next_up()],
+            vec![-f64::MIN_POSITIVE, 200.0_f64.next_up()],
+            vec![-f64::MIN_POSITIVE],
+            vec![0.25_f64.next_down(), 20.0_f64.next_up()],
+        ],
+        |v| evaluate(&from_fields(v)),
+    );
     for (i, boundaries) in [
         (1, vec![0.05, 0.5]),
         (2, vec![0.1, 0.9]),
@@ -38900,38 +38868,24 @@ fn dividend_protected_call_delay_and_swap_serialization_preserve_numerical_bound
             relative(actual, expected);
         }
     }
-    for (i, invalid) in [
-        vec![0.0, -1.0],
-        vec![0.0, -1.0],
-        vec![0.0, -1.0],
-        vec![-f64::MIN_POSITIVE, 0.25_f64.next_up()],
-        vec![0.001_f64.next_down(), 0.25_f64.next_up()],
-        vec![-f64::MIN_POSITIVE, 0.02_f64.next_up(), 0.25_f64.next_up()],
-        vec![100.0_f64.next_down(), 250.0_f64.next_up()],
-        vec![0.25_f64.next_down(), 30.0_f64.next_up()],
-        vec![(-0.02_f64).next_down(), 0.25_f64.next_up()],
-        vec![0.0005_f64.next_down(), 0.3_f64.next_up()],
-        vec![0.05_f64.next_down(), 1.5_f64.next_up()],
-        vec![-f64::MIN_POSITIVE, 0.5_f64.next_up()],
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for bad in invalid
-            .into_iter()
-            .chain([f64::NAN, f64::INFINITY, f64::NEG_INFINITY])
-        {
-            let mut v = fields;
-            v[i] = bad;
-            assert!(
-                matches!(
-                    evaluate(&from_fields(v)),
-                    Err(InstrumentError::InvalidInput(_))
-                ),
-                "field {i}: {bad}"
-            );
-        }
-    }
+    assert_invalid_fields(
+        fields,
+        [
+            vec![0.0, -1.0],
+            vec![0.0, -1.0],
+            vec![0.0, -1.0],
+            vec![-f64::MIN_POSITIVE, 0.25_f64.next_up()],
+            vec![0.001_f64.next_down(), 0.25_f64.next_up()],
+            vec![-f64::MIN_POSITIVE, 0.02_f64.next_up(), 0.25_f64.next_up()],
+            vec![100.0_f64.next_down(), 250.0_f64.next_up()],
+            vec![0.25_f64.next_down(), 30.0_f64.next_up()],
+            vec![(-0.02_f64).next_down(), 0.25_f64.next_up()],
+            vec![0.0005_f64.next_down(), 0.3_f64.next_up()],
+            vec![0.05_f64.next_down(), 1.5_f64.next_up()],
+            vec![-f64::MIN_POSITIVE, 0.5_f64.next_up()],
+        ],
+        |v| evaluate(&from_fields(v)),
+    );
     for (i, values) in [
         (3, [0.0, 0.25]),
         (4, [0.001, 0.25]),
@@ -39316,6 +39270,179 @@ fn dividend_protected_call_delay_and_swap_serialization_preserve_numerical_bound
             close(
                 decoded_basis.npv(&discount, &forward1, &forward2),
                 -payer_basis,
+            );
+        }
+    }
+}
+
+#[test]
+fn callable_risk_preparation_boundaries_and_tree_ad() {
+    use ql_ad::{Dual2, Real, TapeScope, TapeVar};
+    use ql_curves::FlatForwardCurve;
+    use ql_instruments::*;
+    use ql_time::*;
+    use std::sync::Arc;
+    fn same(a: f64, b: f64) {
+        assert!(
+            a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+            "{a} != {b}"
+        );
+    }
+    let reference = Date::from_ymd(2024, 1, 1).unwrap();
+    let maturity = Date::from_ymd(2026, 1, 1).unwrap();
+    let calendar = Arc::new(BitsetCalendar::weekend_only());
+    let fixed = FixedRateBondSpec::new(
+        reference,
+        maturity,
+        0.05,
+        Frequency::Semiannual,
+        100.0,
+        calendar.clone(),
+        BusinessDayConvention::Following,
+        DayCounter::Act365Fixed,
+    )
+    .resolve(reference);
+    let step = StepUpBondSpec {
+        effective_date: reference,
+        maturity_date: maturity,
+        coupon_rates: vec![0.04, 0.05, 0.06, 0.07],
+        frequency: Frequency::Semiannual,
+        notional: 100.0,
+        maturity_redemption_pct: 100.0,
+        final_coupon_included_in_redemption: false,
+        calendar,
+        bdc: BusinessDayConvention::Following,
+        day_counter: DayCounter::Act365Fixed,
+    }
+    .resolve(reference);
+    let curve = FlatForwardCurve::new(reference, 0.03);
+    let exercises = [
+        vec![],
+        vec![BondCallPutExercise {
+            exercise_time: 0.77,
+            call_clean_price: Some(90.0),
+            put_clean_price: None,
+        }],
+        vec![BondCallPutExercise {
+            exercise_time: 0.77,
+            call_clean_price: None,
+            put_clean_price: Some(115.0),
+        }],
+        vec![
+            BondCallPutExercise {
+                exercise_time: 0.77,
+                call_clean_price: Some(103.0),
+                put_clean_price: Some(109.0),
+            },
+            BondCallPutExercise {
+                exercise_time: 0.771,
+                call_clean_price: Some(99.0),
+                put_clean_price: None,
+            },
+            BondCallPutExercise {
+                exercise_time: f64::NAN,
+                call_clean_price: Some(0.0),
+                put_clean_price: None,
+            },
+        ],
+    ];
+    for vol in [0.0, 0.01] {
+        for exercises in &exercises {
+            let config = CallableBondTreeConfig {
+                rate_volatility: vol,
+                steps: 9,
+                exercises: exercises.clone(),
+            };
+            for schedule in [0, 1, 2] {
+                let mut fixed = fixed.clone();
+                let mut step = step.clone();
+                if schedule == 1 {
+                    fixed.payment_times.clear();
+                    step.payment_times.clear();
+                }
+                if schedule == 2 {
+                    fixed.payment_times.fill(-1.0);
+                    step.payment_times.fill(-1.0);
+                }
+                for target in [100.0, 0.0, -1.0, 1e-15, 1e-14, 1e-10, f64::NAN] {
+                    for bump in [10.0, 0.0, -5.0, f64::NAN, f64::INFINITY] {
+                        // Independently compose the public valuation operations, not the private helper.
+                        for (kind, straight, price, oas, report) in [
+                            (
+                                0,
+                                fixed.dirty_price_from_curve(&curve),
+                                fixed.price_with_embedded_options(&curve, 0.0, &config),
+                                fixed.option_adjusted_spread(&curve, target, &config),
+                                fixed.evaluate_callable_bond_risk(&curve, target, &config, bump),
+                            ),
+                            (
+                                1,
+                                step.dirty_price_from_curve(&curve),
+                                step.price_with_embedded_options(&curve, 0.0, &config),
+                                step.option_adjusted_spread(&curve, target, &config),
+                                step.evaluate_callable_bond_risk(&curve, target, &config, bump),
+                            ),
+                        ] {
+                            let dr = bump.abs().max(1.0) * 1e-4;
+                            let (down, up) = if kind == 0 {
+                                (
+                                    fixed.price_with_embedded_options(&curve, oas - dr, &config),
+                                    fixed.price_with_embedded_options(&curve, oas + dr, &config),
+                                )
+                            } else {
+                                (
+                                    step.price_with_embedded_options(&curve, oas - dr, &config),
+                                    step.price_with_embedded_options(&curve, oas + dr, &config),
+                                )
+                            };
+                            same(report.straight_dirty_price, straight);
+                            same(report.option_embedded_dirty_price, price);
+                            same(report.embedded_option_value, straight - price);
+                            same(report.oas, oas);
+                            same(
+                                report.effective_duration,
+                                if (target * dr).abs() > 1e-14 {
+                                    (down - up) / (2.0 * (target * dr))
+                                } else {
+                                    0.0
+                                },
+                            );
+                            same(
+                                report.effective_convexity,
+                                if target.abs() > 1e-14 {
+                                    (down + up - 2.0 * target) / (target * dr * dr)
+                                } else {
+                                    0.0
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            let ad_curve = FlatForwardCurve::new(reference, Dual2::<1>::variable(0.03, 0));
+            let ad = fixed.price_with_embedded_options(&ad_curve, Dual2::from_f64(0.001), &config);
+            let _guard = TapeScope::guard();
+            let rate = TapeScope::with_active(|t| t.variable(0.03));
+            let reverse = fixed.price_with_embedded_options(
+                &FlatForwardCurve::new(reference, rate),
+                TapeVar::from_f64(0.001),
+                &config,
+            );
+            let gradient = TapeScope::gradient_from(reverse).gradient(rate);
+            assert!((ad.d1[0] - gradient).abs() < 1e-10);
+            let h = 1e-5;
+            let price = |rate| {
+                fixed.price_with_embedded_options(
+                    &FlatForwardCurve::new(reference, rate),
+                    0.001,
+                    &config,
+                )
+            };
+            assert!((ad.d1[0] - (price(0.03 + h) - price(0.03 - h)) / (2.0 * h)).abs() < 1e-5);
+            assert!(
+                (ad.d2[0][0] - (price(0.03 + h) + price(0.03 - h) - 2.0 * price(0.03)) / (h * h))
+                    .abs()
+                    < 0.002
             );
         }
     }

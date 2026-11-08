@@ -669,36 +669,8 @@ pub struct HastieKernelRidgeLoocvReport<T: Real = f64> {
     pub gcv_score: T,
 }
 
-fn evaluate_hastie_kernel_ridge_and_exact_loocv_solve_4x4<T: Real>(
-    mut a: [[T; 4]; 4],
-    mut b: [T; 4],
-) -> [T; 4] {
-    for k in 0..4 {
-        let piv = a[k][k];
-        for value in a[k][k..].iter_mut() {
-            *value /= piv;
-        }
-        b[k] /= piv;
-        let pivot_row = a[k];
-        let pivot_b = b[k];
-        for (i, row) in a.iter_mut().enumerate() {
-            if i != k {
-                let f = row[k];
-                for (value, pivot_value) in row[k..].iter_mut().zip(pivot_row[k..].iter()) {
-                    *value -= f * *pivot_value;
-                }
-                b[i] -= f * pivot_b;
-            }
-        }
-    }
-    b
-}
-
-fn evaluate_hastie_kernel_ridge_and_exact_loocv_solve_3x3<T: Real>(
-    mut a: [[T; 3]; 3],
-    mut b: [T; 3],
-) -> [T; 3] {
-    for k in 0..3 {
+fn solve_loocv_system<T: Real, const N: usize>(mut a: [[T; N]; N], mut b: [T; N]) -> [T; N] {
+    for k in 0..N {
         let piv = a[k][k];
         for value in a[k][k..].iter_mut() {
             *value /= piv;
@@ -737,7 +709,7 @@ pub fn evaluate_hastie_kernel_ridge_and_exact_loocv<T: Real>(
             a_mat[j][i] = kernel;
         }
     }
-    let alpha = evaluate_hastie_kernel_ridge_and_exact_loocv_solve_4x4(a_mat, s.target_y);
+    let alpha = solve_loocv_system(a_mat, s.target_y);
     let mut fit = [T::zero(); 4];
     let mut lev = [T::zero(); 4];
     let mut df = T::zero();
@@ -749,7 +721,7 @@ pub fn evaluate_hastie_kernel_ridge_and_exact_loocv<T: Real>(
         fit[i] = yi;
         let mut ei = [T::zero(); 4];
         ei[i] = T::one();
-        let col = evaluate_hastie_kernel_ridge_and_exact_loocv_solve_4x4(a_mat, ei);
+        let col = solve_loocv_system(a_mat, ei);
         let mut sii = T::zero();
         for j in 0..4 {
             sii += k_mat[i][j] * col[j];
@@ -782,7 +754,7 @@ pub fn evaluate_hastie_kernel_ridge_and_exact_loocv<T: Real>(
                 r_idx += 1;
             }
         }
-        let sub_alpha = evaluate_hastie_kernel_ridge_and_exact_loocv_solve_3x3(sub_a, sub_y);
+        let sub_alpha = solve_loocv_system(sub_a, sub_y);
         let mut y_hat_minus_i = T::zero();
         let mut c_idx = 0;
         for (c, value) in k_mat[i].iter().enumerate() {

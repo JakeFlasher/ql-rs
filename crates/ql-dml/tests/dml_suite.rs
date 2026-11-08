@@ -156,3 +156,107 @@ fn basket_corr_report() {
     .price;
     assert!((r.corr_sensitivities[0][1] - (pu - pd) / (2. * h)).abs() < 1e-5);
 }
+
+#[test]
+fn kernel_ridge_full_report_and_ad_characterization() {
+    use ql_ad::{Dual2, Real, TapeScope};
+    fn fields<T: Real>(r: HastieKernelRidgeLoocvReport<T>) -> Vec<T> {
+        r.dual_weights_alpha
+            .into_iter()
+            .chain(r.fitted_values)
+            .chain(r.hat_matrix_leverages)
+            .chain([
+                r.effective_degrees_of_freedom,
+                r.in_sample_mse,
+                r.loocv_shortcut_mse,
+                r.loocv_bruteforce_mse,
+                r.loocv_shortcut_identity_error,
+                r.gcv_score,
+            ])
+            .collect()
+    }
+    for x in [[-1.0, -0.2, 0.4, 1.5], [0.2; 4], [0.0, 1e-10, 2e-10, 0.5]] {
+        for (ell, ridge) in [(0.7, 0.1), (0.02, 0.001), (10.0, 2.0)] {
+            let spec = HastieKernelRidgeLoocvSpec {
+                feature_x: x,
+                target_y: [0.2, -0.1, 0.8, 1.0],
+                rbf_bandwidth_ell: ell,
+                ridge_penalty_lambda: ridge,
+            };
+            let report = evaluate_hastie_kernel_ridge_and_exact_loocv(&spec);
+            assert!((report.loocv_shortcut_mse - report.loocv_bruteforce_mse).abs() < 1e-9);
+            assert!(report.loocv_shortcut_identity_error < 1e-9);
+            assert_eq!(
+                report.effective_degrees_of_freedom,
+                report.hat_matrix_leverages.iter().sum::<f64>()
+            );
+            let ad_spec = HastieKernelRidgeLoocvSpec {
+                feature_x: x.map(Dual2::<1>::from_f64),
+                target_y: spec.target_y.map(Dual2::from_f64),
+                rbf_bandwidth_ell: Dual2::from_f64(ell),
+                ridge_penalty_lambda: Dual2::variable(ridge, 0),
+            };
+            let ad = fields(evaluate_hastie_kernel_ridge_and_exact_loocv(&ad_spec));
+            let h = 1e-6;
+            let up = fields(evaluate_hastie_kernel_ridge_and_exact_loocv(
+                &HastieKernelRidgeLoocvSpec {
+                    ridge_penalty_lambda: ridge + h,
+                    ..spec
+                },
+            ));
+            let dn = fields(evaluate_hastie_kernel_ridge_and_exact_loocv(
+                &HastieKernelRidgeLoocvSpec {
+                    ridge_penalty_lambda: ridge - h,
+                    ..spec
+                },
+            ));
+            let _guard = TapeScope::guard();
+            let variable = TapeScope::with_active(|t| t.variable(ridge));
+            let reverse = fields(evaluate_hastie_kernel_ridge_and_exact_loocv(
+                &HastieKernelRidgeLoocvSpec {
+                    feature_x: x.map(ql_ad::TapeVar::from_f64),
+                    target_y: spec.target_y.map(ql_ad::TapeVar::from_f64),
+                    rbf_bandwidth_ell: ql_ad::TapeVar::from_f64(ell),
+                    ridge_penalty_lambda: variable,
+                },
+            ));
+            for (i, base) in fields(report).into_iter().enumerate() {
+                assert!(base.is_finite());
+                assert!((ad[i].val - base).abs() < 1e-10);
+                // Identity residual is at roundoff and has no useful FD oracle.
+                if i != 16 {
+                    let fd = (up[i] - dn[i]) / (2.0 * h);
+                    assert!(
+                        (ad[i].d1[0] - fd).abs() < 2e-3 * (1.0 + fd.abs()),
+                        "field {i}"
+                    );
+                    let gradient = TapeScope::gradient_from(reverse[i]).gradient(variable);
+                    assert!(
+                        (gradient - ad[i].d1[0]).abs() < 1e-7 * (1.0 + gradient.abs()),
+                        "field {i}"
+                    );
+                }
+            }
+        }
+    }
+    for (ell, ridge) in [
+        (1.0, 0.0),
+        (0.0, 0.1),
+        (f64::NAN, 0.1),
+        (1.0, f64::INFINITY),
+    ] {
+        let r = evaluate_hastie_kernel_ridge_and_exact_loocv(&HastieKernelRidgeLoocvSpec {
+            feature_x: [0.0; 4],
+            target_y: [1.0; 4],
+            rbf_bandwidth_ell: ell,
+            ridge_penalty_lambda: ridge,
+        });
+        if ridge.is_infinite() {
+            assert!(fields(r).iter().all(|v| v.is_finite()));
+            assert_eq!(r.dual_weights_alpha, [0.0; 4]);
+            assert_eq!(r.gcv_score, 1.0);
+        } else {
+            assert!(fields(r).iter().all(|v| v.is_nan()));
+        }
+    }
+}

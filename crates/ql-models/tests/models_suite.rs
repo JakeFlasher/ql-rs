@@ -1,6 +1,3 @@
-//! Single integration-test target for ql-models.
-
-// Tests consolidated from hybrid_suite.rs.
 mod hybrid_suite {
     use ql_models::{AnalyticBsmHullWhiteEngine, CosHestonHullWhiteEngine, HestonHullWhiteParams};
 
@@ -23,7 +20,6 @@ mod hybrid_suite {
     }
 }
 
-// Tests consolidated from models_suite.rs.
 mod models_suite {
     use ql_ad::*;
     use ql_curves::DiscountCurve;

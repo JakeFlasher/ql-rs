@@ -2304,9 +2304,8 @@ fn benchmark_frtb_cvar_execution(scale: usize) -> ComparisonRow {
 }
 
 fn benchmark_vix_parisian_robust(scale: usize) -> ComparisonRow {
-    // Keep this suite honest: every API named in the comparison is exercised
-    // by both closures.  In particular, the old implementation omitted the
-    // Parisian and monotone-convex paths while still claiming them in the ID.
+    // Both closures exercise every API named in the comparison, including
+    // the Parisian and monotone-convex paths.
     let vix_params = |v0: f64, kappa: f64, theta: f64, sigma: f64| ql_models::BatesParams {
         heston: HestonParams {
             v0,

@@ -1538,3 +1538,53 @@ fn validate_trigger_rule(rule: &TriggerRule) -> Result<(), CbContractError> {
     }
     Ok(())
 }
+
+/// Shared class, settlement and credit-support admission only. Backend-specific
+/// validation must run at its own boundary before calling this helper.
+pub(crate) fn admit_backend_contract(
+    spec: &ConvertibleBondSpec,
+    enable_extended_clauses: bool,
+    has_mandatory_terms: bool,
+) -> Result<(), crate::errors::CbPricingError> {
+    use crate::errors::CbPricingError;
+    let supported_class = if enable_extended_clauses || has_mandatory_terms {
+        matches!(
+            spec.instrument_class,
+            InstrumentClass::PublicOffering
+                | InstrumentClass::Exchangeable
+                | InstrumentClass::MandatoryConversion
+        )
+    } else {
+        matches!(spec.instrument_class, InstrumentClass::PublicOffering)
+    };
+    if !supported_class {
+        return Err(CbPricingError::UnsupportedInstrumentClass(format!(
+            "{:?}",
+            spec.instrument_class
+        )));
+    }
+    let supported_default_policy = if enable_extended_clauses {
+        matches!(
+            spec.default_terms.policy,
+            DefaultResolutionPolicy::BondRecovery
+                | DefaultResolutionPolicy::CashSettlement
+                | DefaultResolutionPolicy::EquityAndBondRecovery
+                | DefaultResolutionPolicy::StockSettlement
+        )
+    } else {
+        spec.default_terms.policy.deterministic_supported()
+    };
+    if !supported_default_policy {
+        return Err(CbPricingError::UnsupportedClause(
+            "default resolution policy requires a dedicated settlement backend".into(),
+        ));
+    }
+    if !enable_extended_clauses
+        && (spec.credit_support.secured || spec.credit_support.guarantor.is_some())
+    {
+        return Err(CbPricingError::UnsupportedClause(
+            "secured/guaranteed credit support requires an explicit recovery backend".into(),
+        ));
+    }
+    Ok(())
+}

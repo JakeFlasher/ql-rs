@@ -207,8 +207,7 @@ pub fn evaluate_cgmy_fractional_fft_and_pide<T: Real>(
         256,
     );
     // Damped Carr--Madan/Fractional FFT quadrature.  The user supplied
-    // damping and grid spacings determine the FFT resolution (and therefore
-    // are not silently ignored as in the old stub).
+    // damping and grid spacings determine the FFT resolution.
     let alpha = s.damping_alpha.clamp(0.25, 2.5);
     let eta = s.fourier_step_eta.clamp(0.02, 0.25);
     let lambda = s.log_strike_step_lambda.abs().max(1e-4);

@@ -3,8 +3,8 @@
 //! the contract/event representation with the lattice and PDE backends.
 
 use crate::contract::{
-    CorporateAction, DefaultResolutionPolicy, InstrumentClass, MissingObservationPolicy,
-    TriggerDirection, TriggerRule,
+    CorporateAction, DefaultResolutionPolicy, MissingObservationPolicy, TriggerDirection,
+    TriggerRule,
 };
 use crate::diagnostics::{
     ActionTraceSummary, BoundaryDiagnostics, CapabilityReport, CapabilityStatus, ConvergenceReport,
@@ -703,54 +703,11 @@ fn price_lsmc_cb_internal(
     if let Some(dilution) = config.dilution.as_ref() {
         dilution.validate()?;
     }
-    let supported_class = if config.enable_extended_clauses || config.mandatory_terms.is_some() {
-        matches!(
-            contract.spec.spec.instrument_class,
-            InstrumentClass::PublicOffering
-                | InstrumentClass::Exchangeable
-                | InstrumentClass::MandatoryConversion
-        )
-    } else {
-        matches!(
-            contract.spec.spec.instrument_class,
-            InstrumentClass::PublicOffering
-        )
-    };
-    if !supported_class {
-        return Err(CbPricingError::UnsupportedInstrumentClass(format!(
-            "{:?}",
-            contract.spec.spec.instrument_class
-        )));
-    }
-    let supported_default_policy = if config.enable_extended_clauses {
-        matches!(
-            contract.spec.spec.default_terms.policy,
-            DefaultResolutionPolicy::BondRecovery
-                | DefaultResolutionPolicy::CashSettlement
-                | DefaultResolutionPolicy::EquityAndBondRecovery
-                | DefaultResolutionPolicy::StockSettlement
-        )
-    } else {
-        contract
-            .spec
-            .spec
-            .default_terms
-            .policy
-            .deterministic_supported()
-    };
-    if !supported_default_policy {
-        return Err(CbPricingError::UnsupportedClause(
-            "default resolution policy requires a dedicated settlement backend".into(),
-        ));
-    }
-    if !config.enable_extended_clauses
-        && (contract.spec.spec.credit_support.secured
-            || contract.spec.spec.credit_support.guarantor.is_some())
-    {
-        return Err(CbPricingError::UnsupportedClause(
-            "secured/guaranteed credit support requires an explicit recovery backend".into(),
-        ));
-    }
+    crate::contract::admit_backend_contract(
+        &contract.spec.spec,
+        config.enable_extended_clauses,
+        config.mandatory_terms.is_some(),
+    )?;
     if !config.enable_extended_clauses && contract.spec.spec.make_whole.is_some() {
         return Err(CbPricingError::UnsupportedClause(
             "make-whole event transform is unsupported by LSMC".into(),
