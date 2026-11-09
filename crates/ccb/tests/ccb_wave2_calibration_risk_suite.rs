@@ -3,19 +3,26 @@ use ql_time::Date;
 use ql_vol::{AdEssviSlice, AdEssviSurface, AdSabrSmile, AdSviSmile};
 
 fn fixture(conversion_price: f64) -> (ResolvedConvertibleBond, ConvertibleMarketSnapshot) {
+    fixture_with_face(conversion_price, 100.0)
+}
+
+fn fixture_with_face(
+    conversion_price: f64,
+    face_per_unit: f64,
+) -> (ResolvedConvertibleBond, ConvertibleMarketSnapshot) {
     let d = |y, m, d| Date::from_ymd(y, m, d).unwrap();
     let valuation = d(2024, 1, 3);
     let maturity = d(2025, 1, 2);
     let spec = ConvertibleBondSpec {
         schema_version: CbSchemaVersion::default(),
-        id: InstrumentId::new(format!("wave2-{conversion_price}")).unwrap(),
+        id: InstrumentId::new(format!("wave2-{conversion_price}-{face_per_unit}")).unwrap(),
         venue: Venue::Sse,
         currency: Currency::Cny,
         instrument_class: InstrumentClass::PublicOffering,
         credit_support: CreditSupport::default(),
         transfer_restrictions: Default::default(),
         conversion_settlement: ConversionSettlementTerms::default(),
-        face_per_unit: 100.0,
+        face_per_unit,
         issue_date: d(2024, 1, 2),
         accrual_start_date: None,
         listing_date: valuation,
@@ -33,7 +40,7 @@ fn fixture(conversion_price: f64) -> (ResolvedConvertibleBond, ConvertibleMarket
             exchangeable_dividend_rule: Default::default(),
             window_start: valuation,
             window_end: maturity,
-            initial_ratio: 100.0 / conversion_price,
+            initial_ratio: face_per_unit / conversion_price,
             initial_price: conversion_price,
             minimum_units: 1.0,
             fractional_cash_in_lieu: true,
@@ -947,6 +954,118 @@ fn absent_credit_and_explicit_zero_credit_have_identical_cash_bond_cs01() {
     let expected = 100.0 * (-req.risk.credit_bump).exp_m1() / req.risk.credit_bump;
     assert!((absent.greeks.cs01 - expected).abs() < 1e-7);
     assert!((absent.greeks.cs01_per_bp() - 1e-4 * absent.greeks.cs01).abs() < 1e-14);
+}
+
+#[test]
+fn non_100_face_quotes_normalize_cash_prices_before_analytics() {
+    let (contract_100, market_100) = fixture_with_face(10.0, 100.0);
+    let (contract_1000, market_1000) = fixture_with_face(10.0, 1_000.0);
+    let request = CbPricingRequest {
+        model: model(),
+        risk: RiskRequest {
+            include_greeks: false,
+            ..Default::default()
+        },
+        clean_price: Some(100.0),
+        ..Default::default()
+    };
+    let report_100 = try_price_cb(&contract_100, &market_100, &request).unwrap();
+    let report_1000 = try_price_cb(&contract_1000, &market_1000, &request).unwrap();
+    assert!((report_1000.model_price / report_100.model_price - 10.0).abs() < 1e-8);
+    assert!((report_1000.parity - report_100.parity).abs() < 1e-12);
+    assert!((report_1000.premium - report_100.premium).abs() < 1e-8);
+    assert!(
+        (report_1000.parity_report.as_ref().unwrap().premium
+            - report_100.parity_report.as_ref().unwrap().premium)
+            .abs()
+            < 1e-12
+    );
+
+    let accrued_100 = accrued_interest_per_100(&contract_100);
+    let accrued_1000 = accrued_interest_per_100(&contract_1000);
+    assert!((accrued_1000 - accrued_100).abs() < 1e-12);
+    let tile_100 = build_cb_workstation_tile_summary(
+        &contract_100,
+        &market_100,
+        &CbEngineKind::TfLattice(TfLatticeConfig {
+            steps_per_year: 24,
+            max_steps: 64,
+            include_convergence: false,
+            ..Default::default()
+        }),
+        None,
+    )
+    .unwrap();
+    let tile_1000 = build_cb_workstation_tile_summary(
+        &contract_1000,
+        &market_1000,
+        &CbEngineKind::TfLattice(TfLatticeConfig {
+            steps_per_year: 24,
+            max_steps: 64,
+            include_convergence: false,
+            ..Default::default()
+        }),
+        None,
+    )
+    .unwrap();
+    assert!((tile_1000.dirty_price - tile_100.dirty_price).abs() < 1e-8);
+    assert!((tile_1000.clean_price - tile_100.clean_price).abs() < 1e-8);
+    assert!((tile_1000.bond_floor - tile_100.bond_floor).abs() < 1e-8);
+    let clean_dirty_100 = clean_dirty_report(&contract_100, tile_100.clean_price);
+    let clean_dirty_1000 = clean_dirty_report(&contract_1000, tile_1000.clean_price);
+    assert!((clean_dirty_100.dirty_price - tile_100.dirty_price).abs() < 1e-8);
+    assert!((clean_dirty_1000.dirty_price - tile_1000.dirty_price).abs() < 1e-8);
+    assert!((clean_dirty_1000.dirty_price - clean_dirty_100.dirty_price).abs() < 1e-8);
+    let clean_cash_100 = report_100.model_price - accrued_100;
+    let clean_cash_1000 = report_1000.model_price - accrued_1000 * 10.0;
+    assert!((clean_cash_1000 / clean_cash_100 - 10.0).abs() < 1e-8);
+}
+
+#[test]
+fn capital_structure_cds_jacobian_neutralizes_one_bp_hazard_and_spread_shock() {
+    let (contract, market) = fixture(12.0);
+    let request = request(model(), true);
+    let spec = CapitalStructureArbSpec {
+        cb_notional_units: 1.0,
+        cds_running_spread_bps: 150.0,
+        cds_risky_pv01: 4.0,
+        cds_recovery_rate: 0.4,
+        equity_credit_elasticity: 0.3,
+        funding_rate_annual: 0.02,
+        mode: CapitalStructureHedgeMode::DeltaAndCs01Neutral,
+    };
+    let report =
+        evaluate_capital_structure_arbitrage_hedge(&contract, &market, &request, &spec).unwrap();
+    let dh = 1e-4 / (1.0 - spec.cds_recovery_rate);
+    let ds = 1e-4;
+    let cb_pnl = report.cb_credit_cs01_per_unit * dh;
+    let cds_pnl = report.cds_protection_notional * spec.cds_risky_pv01 * ds;
+    assert!((cb_pnl + cds_pnl).abs() < 1e-10);
+    assert!(report.residual_credit_cs01.abs() < 1e-10);
+    assert!(matches!(
+        evaluate_capital_structure_arbitrage_hedge(
+            &contract,
+            &market,
+            &request,
+            &CapitalStructureArbSpec {
+                cds_recovery_rate: 1.0,
+                ..spec
+            },
+        ),
+        Err(CbPricingError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        evaluate_capital_structure_arbitrage_hedge(
+            &contract,
+            &market,
+            &request,
+            &CapitalStructureArbSpec {
+                cds_risky_pv01: 0.0,
+                ..spec
+            },
+        ),
+        Err(CbPricingError::InvalidRequest(_))
+    ));
 }
 
 #[test]

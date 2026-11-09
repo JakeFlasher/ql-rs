@@ -139,3 +139,41 @@ fn parallel_errors_are_returned_in_input_order_and_short_positions_scale_all_ris
         assert_eq!(*x, -2.0 * y);
     }
 }
+
+#[test]
+fn aggregate_overflow_is_typed_and_does_not_replace_valid_cache_entries() {
+    let market = market();
+    let valid = trade(6);
+    let mut dag = PortfolioDag::new();
+    dag.try_evaluate_portfolio_typed(std::slice::from_ref(&valid), &market)
+        .unwrap();
+    let cached = dag.cached_trade_valuation(6).unwrap().clone();
+    let mut huge_a = trade(10);
+    let mut huge_b = trade(11);
+    for huge in [&mut huge_a, &mut huge_b] {
+        if let PortfolioTrade::ConvertibleBond {
+            notional,
+            maturity_tenor_idx,
+            coupon_rate,
+            credit_spread,
+            call_price,
+            put_price,
+            steps,
+            ..
+        } = huge
+        {
+            *notional = 1e308;
+            *maturity_tenor_idx = 0;
+            *coupon_rate = 0.0;
+            *credit_spread = 0.0;
+            *call_price = None;
+            *put_price = None;
+            *steps = 1;
+        }
+    }
+    let error = dag
+        .try_evaluate_portfolio_typed(&[huge_a, huge_b], &market)
+        .unwrap_err();
+    assert!(matches!(error, PortfolioError::Numerical(_)));
+    assert_eq!(dag.cached_trade_valuation(6), Some(&cached));
+}

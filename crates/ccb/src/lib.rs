@@ -36,6 +36,8 @@ pub mod risk;
 pub mod state;
 pub mod structural;
 pub use structural::*;
+pub mod hybrid_amc;
+pub use hybrid_amc::*;
 
 pub use afv::*;
 pub use analytics::*;

@@ -23,6 +23,8 @@ pub enum PortfolioError {
     CacheUnavailable,
     #[error("invalid convertible input: {0}")]
     InvalidConvertibleInput(String),
+    #[error("portfolio numerical overflow: {0}")]
+    Numerical(String),
 }
 
 /// Return a stable bit-level representation of an IEEE-754 value for exact
@@ -612,8 +614,54 @@ impl PortfolioDag {
             .collect::<Vec<_>>()
             .into_iter()
             .collect::<Result<_, _>>()?;
-        self.trade_recomputes = vals.len();
-        self.total_trade_recomputes += vals.len();
+        // Stage the complete ordered result before mutating the cache.  This
+        // keeps a previously valid cache intact when an aggregate (rather
+        // than an individual trade) overflows.
+        let mut staged: Vec<(&PortfolioTrade, TradeValuation)> = Vec::with_capacity(trades.len());
+        for trade in trades {
+            let id = trade_id(trade);
+            if let Some((_, valuation)) = vals.iter().find(|(_, value)| value.id == id) {
+                staged.push((trade, valuation.clone()));
+            } else if let Ok(index) = self
+                .cache
+                .binary_search_by_key(&id, |entry| entry.valuation.id)
+            {
+                staged.push((trade, self.cache[index].valuation.clone()));
+            } else {
+                return Err(PortfolioError::CacheUnavailable);
+            }
+        }
+        let mut total_npv = 0.0;
+        let mut total_eq_delta = 0.0;
+        let mut total_par_dv01 = Vec::new();
+        for (_, valuation) in &staged {
+            let next_npv = total_npv + valuation.npv;
+            let next_delta = total_eq_delta + valuation.eq_delta;
+            if !next_npv.is_finite() {
+                return Err(PortfolioError::Numerical(
+                    "aggregated PV is non-finite".to_string(),
+                ));
+            }
+            if !next_delta.is_finite() {
+                return Err(PortfolioError::Numerical(
+                    "aggregated equity delta is non-finite".to_string(),
+                ));
+            }
+            total_npv = next_npv;
+            total_eq_delta = next_delta;
+            if total_par_dv01.len() < valuation.par_dv01.len() {
+                total_par_dv01.resize(valuation.par_dv01.len(), 0.0);
+            }
+            for (bucket, value) in valuation.par_dv01.iter().enumerate() {
+                let next = total_par_dv01[bucket] + value;
+                if !next.is_finite() {
+                    return Err(PortfolioError::Numerical(format!(
+                        "aggregated rate bucket {bucket} is non-finite"
+                    )));
+                }
+                total_par_dv01[bucket] = next;
+            }
+        }
         // Evict removed/matured trades before inserting newly valued entries.
         // This is essential for long-lived services where portfolios are
         // replaced incrementally and IDs are not reused.
@@ -643,6 +691,15 @@ impl PortfolioDag {
             }
         }
         self.cache.sort_unstable_by_key(|entry| entry.valuation.id);
+        self.trade_recomputes = staged
+            .iter()
+            .filter(|(trade, _)| {
+                dirty
+                    .iter()
+                    .any(|candidate| trade_id(candidate) == trade_id(trade))
+            })
+            .count();
+        self.total_trade_recomputes += self.trade_recomputes;
         let mut out = PortfolioRiskSummary {
             // Report the current call and the lifetime counters separately.
             curve_recomputes: self.curve_recomputes,
@@ -653,24 +710,9 @@ impl PortfolioDag {
             total_trade_recomputes: self.total_trade_recomputes,
             ..Default::default()
         };
-        for t in trades {
-            let id = trade_id(t);
-            if let Ok(index) = self
-                .cache
-                .binary_search_by_key(&id, |entry| entry.valuation.id)
-            {
-                let entry = &self.cache[index];
-                out.total_npv += entry.valuation.npv;
-                out.total_eq_delta += entry.valuation.eq_delta;
-                if out.total_par_dv01.len() < entry.valuation.par_dv01.len() {
-                    out.total_par_dv01
-                        .resize(entry.valuation.par_dv01.len(), 0.);
-                }
-                for (i, x) in entry.valuation.par_dv01.iter().enumerate() {
-                    out.total_par_dv01[i] += x;
-                }
-            }
-        }
+        out.total_npv = total_npv;
+        out.total_eq_delta = total_eq_delta;
+        out.total_par_dv01 = total_par_dv01;
         Ok(out)
     }
 

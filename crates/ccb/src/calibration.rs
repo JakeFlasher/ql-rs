@@ -4,7 +4,7 @@ use crate::afv::{
 };
 use crate::analytics::accrued_interest_per_100;
 use crate::diagnostics::DiagnosticsRequest;
-use crate::errors::CbPricingError;
+use crate::errors::{CbMarketError, CbPricingError};
 use crate::market::ConvertibleMarketSnapshot;
 use crate::resolve::ResolvedConvertibleBond;
 use crate::risk::{CbModel, CbPricingRequest, RiskRequest, try_price_cb};
@@ -751,7 +751,11 @@ impl CbCalibrator {
                     model_quote_value_with_market(contract, &bumped, price, quote.convention)?
                 };
                 if let Some(jacobian) = &mut jacobian {
-                    let [doas, dvol] = derivatives.unwrap();
+                    let Some([doas, dvol]) = derivatives else {
+                        return Err(CbPricingError::Solver(
+                            "analytic calibration derivatives are unavailable".into(),
+                        ));
+                    };
                     let row = if quote.convention == QuoteConvention::Oas {
                         [1.0, 0.0]
                     } else {
@@ -1057,7 +1061,7 @@ fn joint_evaluation(
     let weighted_objective = ordered_sum(residuals.iter().zip(base_weights).map(|(&r, &w)| {
         let outside = huber.is_some_and(|d| r.abs() > d);
         weights.push(if outside {
-            w * huber.unwrap() / r.abs()
+            w * huber.unwrap_or(0.0) / r.abs()
         } else {
             w
         });
@@ -1066,7 +1070,7 @@ fn joint_evaluation(
         let kink = huber.is_some_and(|d| (r.abs() - d).abs() <= 1e-11);
         curvature_weights.push(if outside || kink { 0.0 } else { w });
         w * if outside {
-            let d = huber.unwrap();
+            let d = huber.unwrap_or(0.0);
             d * (r.abs() - 0.5 * d)
         } else {
             0.5 * r * r
@@ -1741,8 +1745,25 @@ pub fn calibrate_afv_joint_vol_hazard_with_ift(
         if config.afv_config.use_volatility_smile && market.equity_smile.is_some() {
             let high_market = market.with_parallel_vol_shift(1e-4)?;
             let low_market = market.with_parallel_vol_shift(-1e-4)?;
-            let span = high_market.equity_surface.as_ref().unwrap().flat_volatility
-                - low_market.equity_surface.as_ref().unwrap().flat_volatility;
+            let high_vol = high_market
+                .equity_surface
+                .as_ref()
+                .ok_or_else(|| {
+                    CbPricingError::Market(CbMarketError::MissingMarketInput(
+                        "equity volatility".into(),
+                    ))
+                })?
+                .flat_volatility;
+            let low_vol = low_market
+                .equity_surface
+                .as_ref()
+                .ok_or_else(|| {
+                    CbPricingError::Market(CbMarketError::MissingMarketInput(
+                        "equity volatility".into(),
+                    ))
+                })?
+                .flat_volatility;
+            let span = high_vol - low_vol;
             let high = crate::afv::price_afv_pde(
                 contract,
                 &high_market,

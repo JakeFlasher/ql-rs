@@ -169,6 +169,9 @@ pub struct DeskWorkstation {
     /// Completed telemetry frames keyed by immutable scenario/market state.
     /// A small vector keeps iteration deterministic and avoids hash overhead.
     pub(super) scenario_frame_cache: Vec<ScenarioFrameCacheEntry>,
+    convertible_desk_snapshot: Option<ConvertibleDeskSnapshot>,
+    convertible_snapshot_market: Option<MarketSnapshot>,
+    convertible_snapshot_base_market: Option<MarketSnapshot>,
 }
 impl DeskWorkstation {
     pub(super) fn workstation_netting_set_swap(fixed_rate: f64) -> NettingSetSwap {
@@ -279,6 +282,9 @@ impl DeskWorkstation {
             mva_cache: RefCell::new(None),
             chart_cache: RefCell::new(Vec::new()),
             scenario_frame_cache: Vec::new(),
+            convertible_desk_snapshot: None,
+            convertible_snapshot_market: None,
+            convertible_snapshot_base_market: None,
         }
     }
     pub(super) fn evaluate_scenario_portfolio(
@@ -299,10 +305,134 @@ impl DeskWorkstation {
     }
 
     pub fn set_scenario(&mut self, scenario: ScenarioKind) {
+        if self.scenario != scenario {
+            self.convertible_desk_snapshot = None;
+            self.convertible_snapshot_market = None;
+            self.convertible_snapshot_base_market = None;
+        }
         self.scenario = scenario;
     }
     pub fn set_chart_mode(&mut self, mode: ChartMode) {
         self.chart_mode = mode;
+    }
+
+    /// Install a frozen CCB panel for the current scenario/market.  Installing
+    /// is opt-in and never changes legacy DAG totals.
+    pub fn install_convertible_desk_snapshot(&mut self, snapshot: ConvertibleDeskSnapshot) {
+        let market = self.scenario_market();
+        self.convertible_snapshot_market = Some(market);
+        self.convertible_snapshot_base_market = Some(self.base_market.clone());
+        self.convertible_desk_snapshot = Some(snapshot);
+    }
+
+    /// Alias retained for integrations that use the shorter name.
+    pub fn install_convertible_snapshot(&mut self, snapshot: ConvertibleDeskSnapshot) {
+        self.install_convertible_desk_snapshot(snapshot);
+    }
+
+    pub fn set_convertible_desk_snapshot(&mut self, snapshot: ConvertibleDeskSnapshot) {
+        self.install_convertible_desk_snapshot(snapshot);
+    }
+
+    /// Lower a resolved CCB book report into the frozen desk panel without
+    /// touching the legacy portfolio DAG.  Optional diagnostics stay
+    /// unavailable rather than being represented as zero.
+    pub fn install_resolved_convertible_book_snapshot(
+        &mut self,
+        book: &ql_portfolio::ResolvedConvertibleBookValuation,
+        model: impl Into<String>,
+        risk_method: impl Into<String>,
+        accrued_interest_per_100: f64,
+        cds_quote_cs01_per_bp: Option<f64>,
+    ) {
+        let dirty = if book.signed_face_notional == 0.0 {
+            0.0
+        } else {
+            100.0 * book.total_cash_pv / book.signed_face_notional
+        };
+        let mut snapshot = ConvertibleDeskSnapshot::new(
+            book.valuation_date,
+            self.scenario,
+            model,
+            risk_method,
+            book.currency.clone(),
+            book.face_per_unit,
+            book.signed_face_notional,
+            dirty,
+            accrued_interest_per_100,
+            book.total_parallel_hazard_01,
+        );
+        snapshot.cds_quote_cs01_per_bp = cds_quote_cs01_per_bp;
+        self.install_convertible_desk_snapshot(snapshot);
+    }
+
+    pub fn invalidate_convertible_desk_snapshot(&mut self) {
+        self.convertible_desk_snapshot = None;
+        self.convertible_snapshot_market = None;
+        self.convertible_snapshot_base_market = None;
+    }
+
+    pub fn clear_convertible_snapshot(&mut self) {
+        self.invalidate_convertible_desk_snapshot();
+    }
+
+    pub fn clear_convertible_desk_snapshot(&mut self) {
+        self.invalidate_convertible_desk_snapshot();
+    }
+
+    pub fn convertible_desk_snapshot(&self) -> Option<&ConvertibleDeskSnapshot> {
+        let snapshot = self
+            .convertible_desk_snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.scenario == self.scenario)?;
+        if self
+            .convertible_snapshot_base_market
+            .as_ref()
+            .is_some_and(|bound| !ql_portfolio::same_market_snapshot(bound, &self.base_market))
+            || self
+                .convertible_snapshot_market
+                .as_ref()
+                .is_some_and(|bound| {
+                    self.scenario != ScenarioKind::Normal
+                        && !ql_portfolio::same_market_snapshot(bound, &self.scenario_market())
+                })
+        {
+            return None;
+        }
+        Some(snapshot)
+    }
+
+    pub(super) fn active_convertible_desk_snapshot(
+        &mut self,
+        market: &MarketSnapshot,
+    ) -> Option<ConvertibleDeskSnapshot> {
+        let stale = self
+            .convertible_snapshot_market
+            .as_ref()
+            .is_some_and(|bound| {
+                self.scenario != ScenarioKind::Normal
+                    && !ql_portfolio::same_market_snapshot(bound, market)
+            })
+            || self
+                .convertible_desk_snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.scenario != self.scenario);
+        let stale = stale
+            || self
+                .convertible_snapshot_base_market
+                .as_ref()
+                .is_some_and(|bound| !ql_portfolio::same_market_snapshot(bound, &self.base_market))
+            || self
+                .convertible_snapshot_market
+                .as_ref()
+                .is_some_and(|bound| {
+                    self.scenario != ScenarioKind::Normal
+                        && !ql_portfolio::same_market_snapshot(bound, market)
+                });
+        if stale {
+            self.invalidate_convertible_desk_snapshot();
+        }
+        self.convertible_desk_snapshot.clone()
     }
     /// Credit-sensitive telemetry bump shared by every live-metric wrapper.
     pub(super) fn scenario_credit_bump(&self) -> f64 {
@@ -621,70 +751,5 @@ impl DeskWorkstation {
 impl Default for DeskWorkstation {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(test)]
-mod convertible_tests {
-    use super::*;
-
-    #[test]
-    fn credit_stress_reprices_convertible_without_mutating_base_trade() {
-        let mut desk = DeskWorkstation::new();
-        let market = desk.base_market.clone();
-        let base = desk
-            .dag
-            .cached_trade_valuation(CONVERTIBLE_TRADE_ID)
-            .unwrap()
-            .npv;
-        desk.scenario = ScenarioKind::CreditWideningPlus100Bp;
-        let summary = desk.evaluate_scenario_portfolio(&market);
-        assert_eq!(summary.last_trade_recomputes, 1);
-        assert!(
-            desk.dag
-                .cached_trade_valuation(CONVERTIBLE_TRADE_ID)
-                .unwrap()
-                .npv
-                < base
-        );
-        assert_eq!(
-            desk.evaluate_scenario_portfolio(&market)
-                .last_trade_recomputes,
-            0
-        );
-        desk.scenario = ScenarioKind::Normal;
-        desk.evaluate_scenario_portfolio(&market);
-        assert_eq!(
-            desk.dag
-                .cached_trade_valuation(CONVERTIBLE_TRADE_ID)
-                .unwrap()
-                .npv,
-            base
-        );
-    }
-
-    #[test]
-    fn revisiting_cached_scenario_keeps_public_convertible_valuation_current() {
-        let mut desk = DeskWorkstation::new();
-        desk.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
-        let first = desk.step_tick();
-        desk.set_scenario(ScenarioKind::EquityCrashMinus15Pct);
-        desk.step_tick();
-        desk.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
-        let revisited = desk.step_tick();
-        assert_eq!(first.total_npv, revisited.total_npv);
-        let row = revisited
-            .blotter_rows
-            .iter()
-            .find(|(label, _, _)| label == "CONV-5Y-SHOUT")
-            .unwrap();
-        assert_eq!(
-            row.1,
-            desk.dag
-                .cached_trade_valuation(CONVERTIBLE_TRADE_ID)
-                .unwrap()
-                .npv
-        );
-        assert_eq!(desk.step_tick().dag_recomputed_trades, 0);
     }
 }

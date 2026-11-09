@@ -33,8 +33,10 @@ dependencies = [
  "ql-fixed-income",
  "ql-instruments",
  "ql-math",
+ "ql-models",
  "ql-time",
  "ql-vol",
+ "ql-xva",
  "serde",
  "serde_json",
  "thiserror",
@@ -531,6 +533,7 @@ dependencies = [
 name = "ql-portfolio"
 version = "0.2.0"
 dependencies = [
+ "ccb",
  "ql-ad",
  "ql-curves",
  "ql-fixed-income",
@@ -573,6 +576,7 @@ dependencies = [
 name = "ql-terminal"
 version = "0.2.0"
 dependencies = [
+ "ccb",
  "ql-ad",
  "ql-commodities",
  "ql-credit",

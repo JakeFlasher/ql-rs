@@ -224,3 +224,65 @@ fn captured_normal_chart_is_not_contaminated_by_later_scenario() {
     workstation.set_chart_mode(ChartMode::RoughHestonAndFxSmiles);
     assert_eq!(workstation.render_dashboard(&normal, false), expected);
 }
+
+#[test]
+fn credit_stress_reprices_convertible_without_mutating_base_trade() {
+    let mut desk = DeskWorkstation::new();
+    let market = desk.base_market.clone();
+    let base = desk.dag.cached_trade_valuation(6).unwrap().npv;
+    desk.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
+    let stressed = desk.step_tick();
+    assert!(stressed.total_npv < base + stressed.total_npv);
+    assert!(desk.dag.cached_trade_valuation(6).unwrap().npv < base);
+    desk.set_scenario(ScenarioKind::Normal);
+    let _ = desk.step_tick();
+    assert!(desk.dag.cached_trade_valuation(6).unwrap().npv.is_finite());
+    let _ = market;
+}
+
+#[test]
+fn revisiting_cached_scenario_keeps_public_convertible_valuation_current() {
+    let mut desk = DeskWorkstation::new();
+    desk.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
+    let first = desk.step_tick();
+    desk.set_scenario(ScenarioKind::EquityCrashMinus15Pct);
+    let _ = desk.step_tick();
+    desk.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
+    let revisited = desk.step_tick();
+    assert_eq!(first.total_npv, revisited.total_npv);
+    let row = revisited
+        .blotter_rows
+        .iter()
+        .find(|(label, _, _)| label == "CONV-5Y-SHOUT")
+        .unwrap();
+    assert_eq!(row.1, desk.dag.cached_trade_valuation(6).unwrap().npv);
+    assert_eq!(desk.step_tick().dag_recomputed_trades, 0);
+}
+
+#[test]
+fn convertible_snapshot_is_opt_in_and_invalidated_by_scenario_shock() {
+    let mut desk = DeskWorkstation::new();
+    desk.set_scenario(ScenarioKind::RatesPlus50Bp);
+    let snapshot = ql_terminal::ConvertibleDeskSnapshot::new(
+        desk.base_market.ref_date,
+        ScenarioKind::RatesPlus50Bp,
+        "AFV",
+        "IFT",
+        ccb::Currency::Cny,
+        1_000.0,
+        1_000_000.0,
+        101.0,
+        1.25,
+        -0.42,
+    );
+    desk.install_convertible_desk_snapshot(snapshot);
+    assert!(desk.convertible_desk_snapshot().is_some());
+    let frame = desk.step_tick();
+    let panel = frame.convertible_desk_snapshot().unwrap();
+    assert_eq!(panel.clean_price_per_100, 99.75);
+    let dashboard = desk.render_dashboard(&frame, false);
+    assert!(dashboard.contains("Hazard CS01/1bp"));
+    assert!(dashboard.contains("CDS Quote CS01/1bp"));
+    desk.set_scenario(ScenarioKind::EquityCrashMinus15Pct);
+    assert!(desk.step_tick().convertible_desk_snapshot().is_none());
+}

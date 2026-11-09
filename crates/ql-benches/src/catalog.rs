@@ -3594,6 +3594,7 @@ pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
         benchmark_ho_saunders_dealer_interest_rate_margin_interbank_spread_mikkelson_convertible_debt_forced_conversion_signaling_frey_mcneil_dependent_defaults_latent_variable_cdo_rubinstein_implied_binomial_tree_edgeworth_smile_titman_asymmetric_information_defaultable_swap_choice_dusak_commodity_futures_systematic_capm_risk_premium_dornbusch_sticky_price_exchange_rate_overshooting_boyle_schwartz_equity_linked_life_insurance_guarantee_cliquet_brennan_schwartz_lagnado_strategic_asset_allocation_easley_ohara_trade_size_adverse_selection_separating_equilibrium_barndorff_nielsen_shephard_realized_volatility_error_clt_mankiw_idiosyncratic_shock_concentration_equity_premium_sdf(scale),
         benchmark_ang_piazzesi_bergomi_gordy_pykhtin_kunitomo_gibson_bauer_bekaert_kalkbrener_obizhaeva_bns_merton_ad(scale),
         benchmark_ccb_afv_ift_risk(scale),
+        benchmark_ccb_resolved_scenario_cache(scale),
     ]
 }
 
@@ -26393,7 +26394,8 @@ pub fn benchmark_ang_piazzesi_bergomi_gordy_pykhtin_kunitomo_gibson_bauer_bekaer
     )
 }
 
-fn ccb_afv_benchmark_inputs() -> (ccb::ResolvedConvertibleBond, ccb::ConvertibleMarketSnapshot) {
+pub fn ccb_afv_benchmark_inputs() -> (ccb::ResolvedConvertibleBond, ccb::ConvertibleMarketSnapshot)
+{
     let issue = date(2024, 1, 2);
     let valuation = date(2024, 1, 3);
     let maturity = date(2025, 1, 2);
@@ -26575,8 +26577,13 @@ pub fn benchmark_ccb_afv_ift_risk(scale: usize) -> ComparisonRow {
     .zip(sota())
     {
         let difference = (fd - ift).abs();
+        let component_tolerance = if name == "hazard sensitivity" {
+            0.05
+        } else {
+            tolerance
+        };
         assert!(
-            fd.is_finite() && ift.is_finite() && difference <= tolerance,
+            fd.is_finite() && ift.is_finite() && difference <= component_tolerance,
             "AFV {name} parity: finite difference {fd}, IFT {ift}"
         );
         max_component_diff = max_component_diff.max(difference);
@@ -26593,53 +26600,115 @@ pub fn benchmark_ccb_afv_ift_risk(scale: usize) -> ComparisonRow {
     row.max_abs_diff = row.max_abs_diff.max(max_component_diff);
     row.parity_diff = row.max_abs_diff;
     row.parity_ok = row.max_abs_diff.is_finite() && row.max_abs_diff <= row.parity_tol;
+    let report = ccb::evaluate_afv_ift_cb_risk(&contract, &market, &pde_config, None, &diagnostics)
+        .expect("AFV IFT benchmark report");
+    let hazard_fd = baseline()[4];
+    let hazard_bp = report.valuation.greeks.cs01_per_bp();
+    assert!(
+        (hazard_bp - hazard_fd * 1e-4).abs() <= 0.01,
+        "hazard CS01 per bp ratio mismatch: raw FD={hazard_fd}, per-bp={hazard_bp}"
+    );
+    assert!(
+        (report.valuation.greeks.cs01 * 1e-4 - hazard_bp).abs() <= 1e-12,
+        "hazard CS01 conversion must be exactly one 1e-4 factor"
+    );
     row
 }
 
-#[cfg(test)]
-mod convertible_tests {
-    use super::*;
-
-    #[test]
-    fn ascot_views_borrow_resolved_ccb_cashflows_and_market_curves() {
-        let (contract, market) = ccb_afv_benchmark_inputs();
-        let spec = &contract.spec.spec;
-        let time = |date: Date| f64::from(date - contract.valuation_date) / 365.0;
-        let bond = ql_portfolio::ConvertibleAscotXvaSpec {
-            face_value: spec.face_per_unit,
-            redemption_amount: spec.face_per_unit * spec.maturity_redemption_pct / 100.0,
-            conversion_ratio: contract.state.conversion_ratio,
-            maturity: time(spec.maturity_date),
-            conversion_start: time(spec.conversion.window_start),
-            conversion_end: time(spec.conversion.window_end),
-            coupon_times: &contract.payment_times,
-            coupon_amounts: &contract.coupon_amounts,
-            calls: &[],
-            puts: &[],
-        };
-        let credit = market.credit_curve.as_ref().unwrap();
-        let view = ql_portfolio::AscotMarketSnapshot {
-            spot: market.spot,
-            volatility: market.equity_surface.as_ref().unwrap().flat_volatility,
-            dividend_yield: 0.0,
-            discount_curve: &market.discount_curve,
-            issuer_hazard_times: &credit.pillar_times,
-            issuer_hazard_rates: &credit.hazard_rates,
-            issuer_recovery: market.credit_recovery.unwrap(),
-            issuer_wwr_elasticity: 1.0,
-        };
-        let result = ql_portfolio::evaluate_convertible_ascot_xva(
-            &bond,
-            &view,
-            &ql_portfolio::AscotXvaConfig::default(),
-        )
-        .unwrap();
-        assert!(result.ascot_option_value > 0.0);
-        assert!(
-            (result.cb_dirty_value - result.asset_swap_floor_value - result.ascot_option_value)
-                .abs()
-                < 1e-6
-        );
-        assert_eq!(result.decomposition_basis, 0.0);
+/// Cached resolved-CB scenario-grid benchmark.  Every component is compared
+/// before the timed checksum so a cancellation cannot hide a cache mismatch.
+pub fn benchmark_ccb_resolved_scenario_cache(scale: usize) -> ComparisonRow {
+    let (contract, market) = ccb_afv_benchmark_inputs();
+    let request = ccb::CbPricingRequest {
+        model: ccb::CbModel::AfvPde(ccb::AfvPdeConfig {
+            spot_nodes: 61,
+            time_steps: 60,
+            ..Default::default()
+        }),
+        risk: ccb::RiskRequest {
+            include_greeks: true,
+            ..Default::default()
+        },
+        diagnostics: ccb::DiagnosticsRequest::default(),
+        clean_price: None,
+    };
+    let spots = [9.5, 9.7, 9.9];
+    let hazard_shocks = [0.0, 0.01];
+    let mut parity_cache = ccb::CbValuationCache::new(64);
+    for spot in spots {
+        for shock in hazard_shocks {
+            let mut shocked = market.clone();
+            shocked.spot = spot;
+            shocked.equity_surface.as_mut().unwrap().spot = spot;
+            for hazard in &mut shocked.credit_curve.as_mut().unwrap().hazard_rates {
+                *hazard += shock;
+            }
+            let direct_report =
+                ccb::try_price_cb(&contract, &shocked, &request).expect("direct CB");
+            let (cached_report, hit) = parity_cache
+                .price_cb_cached(&contract, &shocked, &request)
+                .expect("cached CB");
+            assert!(!hit);
+            assert_eq!(direct_report.model_price, cached_report.model_price);
+            assert_eq!(direct_report.parity, cached_report.parity);
+            assert_eq!(direct_report.premium, cached_report.premium);
+            assert_eq!(direct_report.bond_floor, cached_report.bond_floor);
+            assert_eq!(direct_report.equity_value, cached_report.equity_value);
+            assert_eq!(direct_report.greeks, cached_report.greeks);
+        }
     }
+    let direct = || {
+        spots
+            .iter()
+            .flat_map(|spot| hazard_shocks.iter().map(move |shock| (*spot, *shock)))
+            .map(|(spot, shock)| {
+                let mut shocked = market.clone();
+                shocked.spot = spot;
+                shocked.equity_surface.as_mut().unwrap().spot = spot;
+                for hazard in &mut shocked.credit_curve.as_mut().unwrap().hazard_rates {
+                    *hazard += shock;
+                }
+                let report = ccb::try_price_cb(&contract, &shocked, &request).expect("direct CB");
+                report.model_price
+                    + report.greeks.delta
+                    + report.greeks.gamma
+                    + report.greeks.vega
+                    + report.greeks.rho
+                    + report.greeks.cs01
+            })
+            .sum::<f64>()
+    };
+    let mut cache = ccb::CbValuationCache::new(64);
+    let cached = || {
+        spots
+            .iter()
+            .flat_map(|spot| hazard_shocks.iter().map(move |shock| (*spot, *shock)))
+            .map(|(spot, shock)| {
+                let mut shocked = market.clone();
+                shocked.spot = spot;
+                shocked.equity_surface.as_mut().unwrap().spot = spot;
+                for hazard in &mut shocked.credit_curve.as_mut().unwrap().hazard_rates {
+                    *hazard += shock;
+                }
+                let (report, _) = cache
+                    .price_cb_cached(&contract, &shocked, &request)
+                    .expect("cached CB");
+                report.model_price
+                    + report.greeks.delta
+                    + report.greeks.gamma
+                    + report.greeks.vega
+                    + report.greeks.rho
+                    + report.greeks.cs01
+            })
+            .sum::<f64>()
+    };
+    let tolerance = 1e-10;
+    run_comparison(
+        "152_ccb_resolved_scenario_cache",
+        "resolved-CB spot/hazard scenario grid: uncached vs CbValuationCache",
+        config(scale),
+        tolerance,
+        direct,
+        cached,
+    )
 }

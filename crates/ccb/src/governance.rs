@@ -793,7 +793,7 @@ impl<'a> Game<'a> {
         strikes.dedup();
         let strike = strikes
             .binary_search_by(|x| x.total_cmp(&contract.state.conversion_price))
-            .unwrap();
+            .map_err(|_| invalid("resolved conversion price is absent from strike grid"))?;
         let mut game = Self {
             contract,
             market,
@@ -1099,11 +1099,15 @@ impl<'a> Game<'a> {
                 }
             }
         }
-        let best = choices
+        let Some(best) = choices
             .iter()
             .copied()
             .reduce(|a, b| if b.total() > a.total() { b } else { a })
-            .unwrap();
+        else {
+            return Err(EvaluationError::Pricing(invalid(
+                "holder board produced no admissible action",
+            )));
+        };
         for value in choices {
             self.deviation = self.deviation.max(value.total() - best.total());
         }
@@ -1252,7 +1256,11 @@ impl<'a> Game<'a> {
                     let strike = self
                         .strikes
                         .binary_search_by(|x| x.total_cmp(&candidate))
-                        .unwrap();
+                        .map_err(|_| {
+                            EvaluationError::Pricing(invalid(
+                                "reset candidate is absent from strike grid",
+                            ))
+                        })?;
                     let value = if vote_step == state.step {
                         let rejected = self.holder(state)?;
                         let approved = self.holder(self.reset_state(state, strike))?;
@@ -1272,17 +1280,17 @@ impl<'a> Game<'a> {
                 }
             }
         }
-        let best = choices
-            .iter()
-            .copied()
-            .reduce(|a, b| {
-                if self.issuer_score(b) > self.issuer_score(a) {
-                    b
-                } else {
-                    a
-                }
-            })
-            .unwrap();
+        let Some(best) = choices.iter().copied().reduce(|a, b| {
+            if self.issuer_score(b) > self.issuer_score(a) {
+                b
+            } else {
+                a
+            }
+        }) else {
+            return Err(EvaluationError::Pricing(invalid(
+                "issuer board produced no admissible action",
+            )));
+        };
         for value in choices {
             self.deviation = self
                 .deviation
@@ -1303,7 +1311,11 @@ impl<'a> Game<'a> {
                         let strike = self
                             .strikes
                             .binary_search_by(|x| x.total_cmp(&price))
-                            .unwrap();
+                            .map_err(|_| {
+                                EvaluationError::Pricing(invalid(
+                                    "event reset price is absent from strike grid",
+                                ))
+                            })?;
                         state = self.reset_state(state, strike);
                     }
                 }

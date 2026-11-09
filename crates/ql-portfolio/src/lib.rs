@@ -1,10 +1,12 @@
 pub mod allocation;
 pub mod cb_ascot_xva;
+pub mod convertible;
 pub mod dag;
 pub mod execution;
 pub mod risk_measures;
 pub use allocation::*;
 pub use cb_ascot_xva::*;
+pub use convertible::*;
 pub use dag::*;
 pub use execution::*;
 pub use risk_measures::*;

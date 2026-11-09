@@ -57,6 +57,99 @@ impl ChartMode {
     }
 }
 
+/// Frozen, opt-in CCB desk diagnostics.  The snapshot is deliberately
+/// separate from the synthetic legacy book totals so hazard and CDS quote
+/// sensitivities cannot be mixed or counted twice.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConvertibleDeskSnapshot {
+    pub as_of: ql_time::Date,
+    pub scenario: ScenarioKind,
+    pub model: String,
+    pub risk_method: String,
+    pub currency: ccb::Currency,
+    pub face_per_unit: f64,
+    pub signed_face_notional: f64,
+    pub dirty_price_per_100: f64,
+    pub clean_price_per_100: f64,
+    pub accrued_interest_per_100: f64,
+    pub hazard_cs01_per_bp: f64,
+    pub cds_quote_cs01_per_bp: Option<f64>,
+    pub calibration_rank: Option<usize>,
+    pub calibration_converged: Option<bool>,
+    pub governance_action: Option<String>,
+    pub structural_comparison_basis: Option<String>,
+    pub lsmc_standard_error: Option<f64>,
+}
+
+impl ConvertibleDeskSnapshot {
+    pub fn new(
+        as_of: ql_time::Date,
+        scenario: ScenarioKind,
+        model: impl Into<String>,
+        risk_method: impl Into<String>,
+        currency: ccb::Currency,
+        face_per_unit: f64,
+        signed_face_notional: f64,
+        dirty_price_per_100: f64,
+        accrued_interest_per_100: f64,
+        hazard_cs01_per_bp: f64,
+    ) -> Self {
+        Self {
+            as_of,
+            scenario,
+            model: model.into(),
+            risk_method: risk_method.into(),
+            currency,
+            face_per_unit,
+            signed_face_notional,
+            dirty_price_per_100,
+            clean_price_per_100: dirty_price_per_100 - accrued_interest_per_100,
+            accrued_interest_per_100,
+            hazard_cs01_per_bp,
+            cds_quote_cs01_per_bp: None,
+            calibration_rank: None,
+            calibration_converged: None,
+            governance_action: None,
+            structural_comparison_basis: None,
+            lsmc_standard_error: None,
+        }
+    }
+
+    /// Construct the display values from cash PV and face units.  Both dirty
+    /// and accrued values are normalized exactly once to a per-100 quote.
+    pub fn from_cash(
+        as_of: ql_time::Date,
+        scenario: ScenarioKind,
+        model: impl Into<String>,
+        risk_method: impl Into<String>,
+        currency: ccb::Currency,
+        face_per_unit: f64,
+        signed_face_notional: f64,
+        cash_pv: f64,
+        accrued_cash: f64,
+        hazard_cs01_per_bp: f64,
+    ) -> Self {
+        let dirty = if signed_face_notional == 0.0 {
+            0.0
+        } else {
+            100.0 * cash_pv / signed_face_notional
+        };
+        let accrued = 100.0 * accrued_cash / face_per_unit.max(f64::MIN_POSITIVE);
+        Self::new(
+            as_of,
+            scenario,
+            model,
+            risk_method,
+            currency,
+            face_per_unit,
+            signed_face_notional,
+            dirty,
+            accrued,
+            hazard_cs01_per_bp,
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkstationFrameData {
     pub tick: usize,
@@ -304,6 +397,18 @@ pub struct WorkstationFrameData {
     pub ang_piazzesi_bergomi_gordy_pykhtin_kunitomo_gibson_bauer_bekaert_kalkbrener_obizhaeva_bns_merton_metric:
         f64,
     pub blotter_rows: Vec<(String, f64, String)>,
+    pub convertible_desk_snapshot: Option<ConvertibleDeskSnapshot>,
+    /// Short alias retained for callers that used the original proposal
+    /// spelling before the field was named explicitly.
+    pub convertible_snapshot: Option<ConvertibleDeskSnapshot>,
+}
+
+impl WorkstationFrameData {
+    pub fn convertible_desk_snapshot(&self) -> Option<&ConvertibleDeskSnapshot> {
+        self.convertible_desk_snapshot
+            .as_ref()
+            .or(self.convertible_snapshot.as_ref())
+    }
 }
 
 impl WorkstationFrameData {

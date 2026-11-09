@@ -18344,6 +18344,7 @@ impl DeskWorkstation {
     pub fn step_tick(&mut self) -> WorkstationFrameData {
         self.tick += 1;
         let market = self.scenario_market();
+        let convertible_desk_snapshot = self.active_convertible_desk_snapshot(&market);
         let start = Instant::now();
         let summary = self.evaluate_scenario_portfolio(&market);
         let elapsed = start.elapsed().as_secs_f64() * 1e6;
@@ -18365,6 +18366,8 @@ impl DeskWorkstation {
             frame.intraday_pnl = frame.total_npv - prev;
             frame.dag_recomputed_trades = summary.last_trade_recomputes;
             frame.dag_curves_rebuilt = summary.last_curve_recomputes > 0;
+            frame.convertible_desk_snapshot = convertible_desk_snapshot.clone();
+            frame.convertible_snapshot = convertible_desk_snapshot.clone();
             self.npv_history.push(frame.total_npv);
             self.refresh_chart(&frame);
             return frame;
@@ -20208,7 +20211,7 @@ impl DeskWorkstation {
                     .cached_trade_valuation(CONVERTIBLE_TRADE_ID)
                     .expect("live convertible")
                     .npv,
-                "Dual2 + IFT".to_string(),
+                "Dual<2> + curve IFT".to_string(),
             ),
         ];
         // Cache presentation-independent tab metrics in the frame snapshot.
@@ -20411,6 +20414,8 @@ impl DeskWorkstation {
             ang_piazzesi_bergomi_gordy_pykhtin_kunitomo_gibson_bauer_bekaert_kalkbrener_obizhaeva_bns_merton_metric: eval(ang_piazzesi_bergomi_gordy_pykhtin_kunitomo_gibson_bauer_bekaert_kalkbrener_obizhaeva_bns_merton_live_metric),
             bcbs_irrbb_turfus_rfr_baran_mtm_bourgey_bg_metric: eval(Self::bcbs_irrbb_turfus_rfr_baran_mtm_bourgey_bg_live_metric_from_market_with_bump),
             blotter_rows,
+            convertible_desk_snapshot: convertible_desk_snapshot.clone(),
+            convertible_snapshot: convertible_desk_snapshot,
         };
         self.refresh_chart(&frame);
         if self.scenario_frame_cache.len() >= 16 {
@@ -20663,6 +20668,46 @@ impl DeskWorkstation {
                 "CDS CS01 {label:>3}: {:>9.2} {}",
                 value,
                 render_diverging_bar(*value, max_cs, 10, ansi_color)
+            ));
+        }
+        if let Some(snapshot) = frame.convertible_desk_snapshot() {
+            left_bottom.push(format!(
+                "CB {} ({}) clean/dirty: {:>8.4}/{:>8.4} AI:{:>7.4} per-100",
+                snapshot.model,
+                snapshot.risk_method,
+                snapshot.clean_price_per_100,
+                snapshot.dirty_price_per_100,
+                snapshot.accrued_interest_per_100
+            ));
+            left_bottom.push(format!(
+                "CB Hazard CS01/1bp: {:>10.4}  CDS Quote CS01/1bp: {:>10}",
+                snapshot.hazard_cs01_per_bp,
+                snapshot
+                    .cds_quote_cs01_per_bp
+                    .map_or_else(|| "unavailable".to_string(), |value| format!("{value:.4}"))
+            ));
+            let calibration = match (snapshot.calibration_rank, snapshot.calibration_converged) {
+                (Some(rank), Some(converged)) => format!("rank={rank} converged={converged}"),
+                (Some(rank), None) => format!("rank={rank} converged=unavailable"),
+                _ => "rank/convergence unavailable".to_string(),
+            };
+            left_bottom.push(format!("CB calibration: {calibration}"));
+            left_bottom.push(format!(
+                "CB governance: {}  structural basis: {}",
+                snapshot
+                    .governance_action
+                    .as_deref()
+                    .unwrap_or("unavailable"),
+                snapshot
+                    .structural_comparison_basis
+                    .as_deref()
+                    .unwrap_or("unavailable")
+            ));
+            left_bottom.push(format!(
+                "CB LSMC SE: {}",
+                snapshot
+                    .lsmc_standard_error
+                    .map_or_else(|| "unavailable".to_string(), |value| format!("{value:.6}"))
             ));
         }
 

@@ -9,7 +9,8 @@ use ql_benches::{
 fn all_benchmark_suites_have_numerical_parity() {
     let rows = run_all_benchmark_suites_with_config(0, 1);
     assert!(!rows.is_empty());
-    assert_eq!(rows.last().unwrap().id, "151_ccb_afv_ift_risk");
+    assert_eq!(rows.len(), 152);
+    assert_eq!(rows.last().unwrap().id, "152_ccb_resolved_scenario_cache");
     for row in rows {
         assert!(row.parity_ok, "{} parity flag is false", row.id);
         assert!(row.max_abs_diff.is_finite());
@@ -66,4 +67,84 @@ fn report_writer_uses_the_supplied_path_and_returns_io_errors() {
     assert!(format_benchmark_report(&rows).is_err());
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(directory).unwrap();
+}
+
+#[test]
+fn ascot_bridge_uses_resolved_cashflows_without_unsupported_flattening() {
+    let (contract, market) = ql_benches::ccb_afv_benchmark_inputs();
+    let spec = &contract.spec.spec;
+    assert!(!spec.final_coupon_included_in_redemption);
+    assert!(spec.issuer_calls.is_empty() && spec.holder_puts.is_empty());
+    assert!(spec.resets.is_empty() && spec.make_whole.is_none());
+    assert!(spec.corporate_actions.is_empty());
+    assert!(spec.conversion.mandatory_conversion_date.is_none());
+    assert!(!spec.transfer_restrictions.restricted);
+    assert!(spec.default_terms.default_date.is_none());
+    let time = |date: ql_time::Date| f64::from(date - contract.valuation_date) / 365.0;
+    let bond = ql_portfolio::ConvertibleAscotXvaSpec {
+        face_value: spec.face_per_unit,
+        redemption_amount: spec.face_per_unit * spec.maturity_redemption_pct / 100.0,
+        conversion_ratio: contract.state.conversion_ratio,
+        maturity: time(spec.maturity_date),
+        conversion_start: time(spec.conversion.window_start),
+        conversion_end: time(spec.conversion.window_end),
+        coupon_times: &contract.payment_times,
+        coupon_amounts: &contract.coupon_amounts,
+        calls: &[],
+        puts: &[],
+    };
+    let credit = market.credit_curve.as_ref().unwrap();
+    let view = ql_portfolio::AscotMarketSnapshot {
+        spot: market.spot,
+        volatility: market.equity_surface.as_ref().unwrap().flat_volatility,
+        dividend_yield: 0.0,
+        discount_curve: &market.discount_curve,
+        issuer_hazard_times: &credit.pillar_times,
+        issuer_hazard_rates: &credit.hazard_rates,
+        issuer_recovery: market.credit_recovery.unwrap(),
+        issuer_wwr_elasticity: 1.0,
+    };
+    let report = ql_portfolio::evaluate_convertible_ascot_xva(
+        &bond,
+        &view,
+        &ql_portfolio::AscotXvaConfig::default(),
+    )
+    .unwrap();
+    assert!(report.ascot_option_value > 0.0);
+    assert!(
+        (report.cb_dirty_value - report.asset_swap_floor_value - report.ascot_option_value).abs()
+            < 1e-6
+    );
+}
+
+#[test]
+fn resolved_convertible_adapter_preserves_order_and_signed_units() {
+    let (contract, market) = ql_benches::ccb_afv_benchmark_inputs();
+    let request = ccb::CbPricingRequest {
+        risk: ccb::RiskRequest {
+            include_greeks: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let positions = [
+        ql_portfolio::ResolvedConvertiblePosition::new(&contract, &market, request, 1_000.0),
+        ql_portfolio::ResolvedConvertiblePosition::new(&contract, &market, request, -2_000.0),
+    ];
+    let book = ql_portfolio::evaluate_resolved_convertible_book(&positions).unwrap();
+    assert_eq!(book.positions.len(), 2);
+    assert_eq!(book.positions[1].cash_pv, -2.0 * book.positions[0].cash_pv);
+    assert_eq!(book.cash_pv, -book.positions[0].cash_pv);
+    assert_eq!(
+        book.parallel_hazard_01,
+        book.positions[0].parallel_hazard_01 + book.positions[1].parallel_hazard_01
+    );
+    let mut mixed = market.clone();
+    mixed.currency = ccb::Currency::Usd;
+    let mixed_position =
+        ql_portfolio::ResolvedConvertiblePosition::new(&contract, &mixed, request, 1_000.0);
+    assert!(matches!(
+        ql_portfolio::evaluate_resolved_convertible_book(&[mixed_position]),
+        Err(ql_portfolio::ConvertibleBookError::MixedCurrencies)
+    ));
 }

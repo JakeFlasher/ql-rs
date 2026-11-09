@@ -233,6 +233,7 @@ pub struct CbPricingRequest {
     pub model: CbModel,
     pub risk: RiskRequest,
     pub diagnostics: DiagnosticsRequest,
+    /// Optional observed clean price quoted per 100 par.
     pub clean_price: Option<f64>,
 }
 
@@ -639,6 +640,20 @@ pub struct SmoothAdCbGreeks {
     pub omicron_credit: f64,
     pub upsilon_recovery: f64,
     pub chi_conversion_price: f64,
+}
+
+/// Price engines return cash per contract unit while the public analytics
+/// quote parity, accrued interest and clean/dirty prices per 100 par.  Keep
+/// the conversion at this boundary so every downstream subtraction uses one
+/// unit system.
+#[inline]
+fn cash_to_per_100(contract: &ResolvedConvertibleBond, cash: f64) -> f64 {
+    cash * 100.0 / contract.spec.spec.face_per_unit
+}
+
+#[inline]
+fn per_100_to_cash(contract: &ResolvedConvertibleBond, price: f64) -> f64 {
+    price * contract.spec.spec.face_per_unit / 100.0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -1231,7 +1246,8 @@ pub fn evaluate_cb_xva_exposure_profile(
         ..TfLatticeConfig::default()
     }));
     let base_dirty_price = price_without_risk(contract, market, &request)?;
-    let base_clean_price = base_dirty_price - accrued_interest_per_100(contract);
+    let base_clean_price =
+        base_dirty_price - per_100_to_cash(contract, accrued_interest_per_100(contract));
     let par = contract.spec.spec.face_per_unit.max(1e-12);
     let maturity = contract
         .event_grid
@@ -1404,7 +1420,7 @@ pub fn build_cb_workstation_tile_summary(
     let mut request = adapter_pricing_request(engine);
     request.risk.include_greeks = true;
     let (base_report, extended) = price_and_extended_cb_greeks(contract, market, &request)?;
-    let dirty_price = base_report.model_price;
+    let dirty_price = cash_to_per_100(contract, base_report.model_price);
     let clean_price = dirty_price - accrued_interest_per_100(contract);
     let analytics = bond_yield_analytics_with_tax(
         contract,
@@ -1432,7 +1448,7 @@ pub fn build_cb_workstation_tile_summary(
         clean_price,
         dirty_price,
         parity: base_report.parity,
-        bond_floor: base_report.bond_floor,
+        bond_floor: cash_to_per_100(contract, base_report.bond_floor),
         conversion_premium_pct: if base_report.parity.abs() > 1e-12 {
             clean_price / base_report.parity - 1.0
         } else {
@@ -1632,6 +1648,8 @@ pub fn convertible_break_even_metrics(
         || !annual_stock_dividend_per_share.is_finite()
         || annual_stock_dividend_per_share < 0.0
         || !delta.is_finite()
+        || !contract.spec.spec.face_per_unit.is_finite()
+        || contract.spec.spec.face_per_unit <= 0.0
     {
         return Err(CbPricingError::InvalidRequest(
             "break-even inputs must be finite and in domain".into(),
@@ -1639,7 +1657,8 @@ pub fn convertible_break_even_metrics(
     }
     let face = contract.spec.spec.face_per_unit.max(1e-12);
     let parity = contract.state.conversion_ratio * market.spot / face * 100.0;
-    let conversion_premium_per_100 = dirty_cb_price - parity;
+    let dirty_price_per_100 = cash_to_per_100(contract, dirty_cb_price);
+    let conversion_premium_per_100 = dirty_price_per_100 - parity;
     let conversion_premium_rate = if parity > 0.0 {
         conversion_premium_per_100 / parity
     } else {
@@ -1656,7 +1675,7 @@ pub fn convertible_break_even_metrics(
         })
         .map(|event| event.cash_amount * 100.0 / face)
         .sum::<f64>();
-    let current_yield_cb = annual_coupon_100 / dirty_cb_price;
+    let current_yield_cb = annual_coupon_100 / dirty_price_per_100;
     let dividend_yield_stock = if market.spot > 0.0 {
         annual_stock_dividend_per_share / market.spot
     } else {
@@ -2217,6 +2236,11 @@ pub fn try_price_cb(
             "market venue/currency must match the resolved contract".into(),
         ));
     }
+    if !contract.spec.spec.face_per_unit.is_finite() || contract.spec.spec.face_per_unit <= 0.0 {
+        return Err(CbPricingError::InvalidRequest(
+            "face_per_unit must be finite and positive".into(),
+        ));
+    }
     if request.clean_price.is_some_and(|price| !price.is_finite()) {
         return Err(CbPricingError::InvalidRequest(
             "clean_price must be finite when supplied".into(),
@@ -2230,7 +2254,10 @@ pub fn try_price_cb(
     }
     let parity =
         contract.state.conversion_ratio * market.spot / contract.spec.spec.face_per_unit * 100.0;
-    let premium = model_price - parity;
+    let premium = cash_to_per_100(contract, model_price) - parity;
+    if !parity.is_finite() || !premium.is_finite() {
+        return Err(CbPricingError::NonFiniteResult);
+    }
     let capability = match diagnostics.capability.status {
         crate::diagnostics::CapabilityStatus::Supported => ModelCapability::Exact,
         crate::diagnostics::CapabilityStatus::Approximation => ModelCapability::Approximate,
@@ -2318,16 +2345,25 @@ fn bump_greeks(
     let gamma = (up_spot - 2.0 * base + down_spot) / (spot_step * spot_step);
     let vol_up_market = market.with_parallel_vol_shift(request.risk.vol_bump)?;
     let vol_down_market = market.with_parallel_vol_shift(-request.risk.vol_bump)?;
-    let vol_span = vol_up_market
+    let vol_up = vol_up_market
         .equity_surface
         .as_ref()
-        .unwrap()
-        .flat_volatility
-        - vol_down_market
-            .equity_surface
-            .as_ref()
-            .unwrap()
-            .flat_volatility;
+        .ok_or_else(|| {
+            CbPricingError::Market(CbMarketError::MissingMarketInput(
+                "equity volatility".into(),
+            ))
+        })?
+        .flat_volatility;
+    let vol_down = vol_down_market
+        .equity_surface
+        .as_ref()
+        .ok_or_else(|| {
+            CbPricingError::Market(CbMarketError::MissingMarketInput(
+                "equity volatility".into(),
+            ))
+        })?
+        .flat_volatility;
+    let vol_span = vol_up - vol_down;
     require_span(vol_span, "volatility")?;
     let up_vol = price_without_risk(contract, &vol_up_market, &base_request)?;
     let down_vol = price_without_risk(contract, &vol_down_market, &base_request)?;
@@ -2346,28 +2382,25 @@ fn bump_greeks(
     let up_rate = price_without_risk(contract, &rate_up_market, &base_request)?;
     let down_rate = price_without_risk(contract, &rate_down_market, &base_request)?;
     let rho = (up_rate - down_rate) / rate_denom;
-    let credit_down = parallel_credit_down_bump(market, request.risk.credit_bump);
+    let credit_down_bump = parallel_credit_down_bump(market, request.risk.credit_bump);
     let credit_up_market = bump_credit(market, request.risk.credit_bump);
-    let credit_down_market = bump_credit(market, -credit_down);
-    let credit_span = credit_up_market
-        .credit_curve
-        .as_ref()
-        .unwrap()
+    let credit_down_market = bump_credit(market, -credit_down_bump);
+    let credit_up = credit_up_market.credit_curve.as_ref().ok_or_else(|| {
+        CbPricingError::Market(CbMarketError::MissingMarketInput("credit curve".into()))
+    })?;
+    let credit_down = credit_down_market.credit_curve.as_ref().ok_or_else(|| {
+        CbPricingError::Market(CbMarketError::MissingMarketInput("credit curve".into()))
+    })?;
+    let credit_span = credit_up
         .hazard_rates
         .iter()
-        .zip(
-            &credit_down_market
-                .credit_curve
-                .as_ref()
-                .unwrap()
-                .hazard_rates,
-        )
+        .zip(&credit_down.hazard_rates)
         .map(|(up, down)| up - down)
         .fold(0.0, f64::max);
     require_span(credit_span, "credit")?;
     let up_credit = price_without_risk(contract, &credit_up_market, &base_request)?;
     let down_credit = price_without_risk(contract, &credit_down_market, &base_request)?;
-    let cs01 = (up_credit - down_credit) / (request.risk.credit_bump + credit_down);
+    let cs01 = (up_credit - down_credit) / (request.risk.credit_bump + credit_down_bump);
     let theta = theta_reprice(
         contract,
         market,
@@ -4243,6 +4276,7 @@ pub fn price_jlt_rating_migration_cb(
     let loss_given_default = (1.0 - recovery).max(0.05);
     let mut state_dirty_prices = [0.0_f64; 5];
     let mut state_clean_prices = [0.0_f64; 5];
+    let accrued_interest_cash = per_100_to_cash(contract, accrued_interest_per_100(contract));
     let mut fast_request = *request;
     fast_request.risk.include_greeks = false;
     for state in 0..5 {
@@ -4258,7 +4292,7 @@ pub fn price_jlt_rating_migration_cb(
         state_market.credit_curve = Some(credit_curve);
         let report = try_price_cb(contract, &state_market, &fast_request)?;
         state_dirty_prices[state] = report.model_price;
-        state_clean_prices[state] = report.model_price - accrued_interest_per_100(contract);
+        state_clean_prices[state] = report.model_price - accrued_interest_cash;
     }
 
     let initial_index = migration_spec.initial_rating.index();
@@ -4280,8 +4314,7 @@ pub fn price_jlt_rating_migration_cb(
     let migration_adjusted_dirty_price = non_default_value
         + (probabilities[CreditRatingBucket::Default.index()] - static_default_probability)
             * (recovery_value - non_default_value);
-    let accrued_interest = accrued_interest_per_100(contract);
-    let migration_adjusted_clean_price = migration_adjusted_dirty_price - accrued_interest;
+    let migration_adjusted_clean_price = migration_adjusted_dirty_price - accrued_interest_cash;
     let rating_migration_pnl_drag = migration_adjusted_dirty_price - static_rating_dirty_price;
     let one_notch_downgrade_pnl = state_dirty_prices
         [(initial_index + 1).min(CreditRatingBucket::APlus.index())]
@@ -4327,6 +4360,7 @@ pub enum CapitalStructureHedgeMode {
 pub struct CapitalStructureArbSpec {
     pub cb_notional_units: f64,
     pub cds_running_spread_bps: f64,
+    /// CDS risky annuity per unit spread (not per basis point).
     pub cds_risky_pv01: f64,
     pub cds_recovery_rate: f64,
     pub equity_credit_elasticity: f64,
@@ -4338,12 +4372,14 @@ pub struct CapitalStructureArbSpec {
 pub struct CapitalStructureArbReport {
     pub cb_dirty_price: f64,
     pub cb_spot_delta_per_unit: f64,
+    /// CB dV/dh, where h is the hazard rate.
     pub cb_credit_cs01_per_unit: f64,
     pub cb_total_equity_delta_per_unit: f64,
     pub cb_jump_to_default_loss_per_unit: f64,
     pub short_equity_shares: f64,
     pub cds_protection_notional: f64,
     pub residual_spot_delta: f64,
+    /// Residual credit Jacobian dPnL/dh after CDS protection.
     pub residual_credit_cs01: f64,
     pub residual_jump_to_default: f64,
     pub annualized_net_carry_pnl: f64,
@@ -4371,7 +4407,7 @@ pub fn evaluate_capital_structure_arbitrage_hedge(
         || arb_spec.cb_notional_units <= 0.0
         || arb_spec.cds_running_spread_bps <= 0.0
         || arb_spec.cds_risky_pv01 <= 0.0
-        || !(0.0..0.95).contains(&arb_spec.cds_recovery_rate)
+        || !(0.0..1.0).contains(&arb_spec.cds_recovery_rate)
         || arb_spec.equity_credit_elasticity < 0.0
     {
         return Err(CbPricingError::InvalidRequest(
@@ -4393,9 +4429,14 @@ pub fn evaluate_capital_structure_arbitrage_hedge(
         )));
     }
     let spread_bps = arb_spec.cds_running_spread_bps;
-    let spread_sensitivity = -arb_spec.equity_credit_elasticity * spread_bps / spot;
+    let cds_loss_given_default = 1.0 - arb_spec.cds_recovery_rate;
+    // `cs01` is dV/dh, while equity-credit elasticity is quoted in bps per
+    // share.  Convert the quoted spread slope to a hazard slope with
+    // ds/dh = (1-R) and 1 bp = 1e-4 before applying the CB sensitivity.
+    let spread_sensitivity_bps = -arb_spec.equity_credit_elasticity * spread_bps / spot;
+    let hazard_sensitivity = spread_sensitivity_bps * 1e-4 / cds_loss_given_default;
     let cb_total_equity_delta_per_unit =
-        cb_spot_delta_per_unit + cb_credit_cs01_per_unit * spread_sensitivity;
+        cb_spot_delta_per_unit + cb_credit_cs01_per_unit * hazard_sensitivity;
     let recovery_cb = market
         .credit_recovery
         .unwrap_or(contract.spec.spec.default_terms.recovery_rate)
@@ -4411,26 +4452,29 @@ pub fn evaluate_capital_structure_arbitrage_hedge(
     let units = arb_spec.cb_notional_units;
     let (short_equity_shares, cds_protection_notional) = match arb_spec.mode {
         CapitalStructureHedgeMode::DeltaAndCs01Neutral => {
-            let cds = (-units * cb_credit_cs01_per_unit) / (1e-4 * arb_spec.cds_risky_pv01);
+            // A one-unit hazard move implies a quoted spread move of
+            // (1-R), so the CDS value Jacobian is A * (1-R).
+            let cds = (-units * cb_credit_cs01_per_unit)
+                / (cds_loss_given_default * arb_spec.cds_risky_pv01);
             (units * cb_spot_delta_per_unit, cds)
         }
         CapitalStructureHedgeMode::DeltaAndJumpToDefaultNeutral => {
             let shares = units * cb_total_equity_delta_per_unit;
             let cds = (-units * cb_jump_to_default_loss_per_unit - shares * equity_loss * spot)
-                / (1.0 - arb_spec.cds_recovery_rate);
+                / cds_loss_given_default;
             (shares, cds)
         }
     };
 
-    let residual_credit_cs01 =
-        units * cb_credit_cs01_per_unit + 1e-4 * arb_spec.cds_risky_pv01 * cds_protection_notional;
+    let residual_credit_cs01 = units * cb_credit_cs01_per_unit
+        + cds_loss_given_default * arb_spec.cds_risky_pv01 * cds_protection_notional;
     let cds_spot_delta =
-        1e-4 * arb_spec.cds_risky_pv01 * cds_protection_notional * spread_sensitivity;
+        1e-4 * arb_spec.cds_risky_pv01 * cds_protection_notional * spread_sensitivity_bps;
     let residual_spot_delta =
         units * cb_total_equity_delta_per_unit - short_equity_shares + cds_spot_delta;
     let residual_jump_to_default = units * cb_jump_to_default_loss_per_unit
         + short_equity_shares * equity_loss * spot
-        + (1.0 - arb_spec.cds_recovery_rate) * cds_protection_notional;
+        + cds_loss_given_default * cds_protection_notional;
 
     let maturity = contract
         .event_grid
@@ -4867,6 +4911,11 @@ pub fn evaluate_afv_ift_cb_risk(
     theta_days: Option<f64>,
     diagnostics: &DiagnosticsRequest,
 ) -> Result<AfvIftCbRiskReport, CbPricingError> {
+    if !contract.spec.spec.face_per_unit.is_finite() || contract.spec.spec.face_per_unit <= 0.0 {
+        return Err(CbPricingError::InvalidRequest(
+            "face_per_unit must be finite and positive".into(),
+        ));
+    }
     if theta_days.is_some_and(|days| {
         !days.is_finite()
             || days <= 0.0
@@ -4918,7 +4967,7 @@ pub fn evaluate_afv_ift_cb_risk(
         fair_value: None,
         model_price: result.total_price,
         parity,
-        premium: result.total_price - parity,
+        premium: cash_to_per_100(contract, result.total_price) - parity,
         bond_floor: result.bond_floor,
         equity_value: result.equity_value,
         greeks: Greeks {

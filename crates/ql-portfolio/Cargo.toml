@@ -17,6 +17,7 @@ ql-scripting.workspace = true
 ql-instruments.workspace = true
 ql-rates.workspace = true
 ql-fixed-income.workspace = true
+ccb.workspace = true
 thiserror.workspace = true
 
 [lib]
