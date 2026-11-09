@@ -135,9 +135,8 @@ fn convertible_limits_and_dual_greeks() {
     let _ = Dual::<4>::from_f64(greeks[0]);
 }
 
-#[test]
-fn step_up_convertible_dilution_reset_and_dual6_greeks() {
-    let base = StepUpConvertibleBondSpec {
+fn step_up_spec() -> StepUpConvertibleBondSpec<f64> {
+    StepUpConvertibleBondSpec {
         spot: 95.0,
         conversion_ratio: 1.0,
         face_value: 100.0,
@@ -158,7 +157,12 @@ fn step_up_convertible_dilution_reset_and_dual6_greeks() {
         reset_floor_conversion_price: None,
         dilution_ratio: 0.0,
         use_goldman_sachs_discounting: true,
-    };
+    }
+}
+
+#[test]
+fn step_up_convertible_dilution_reset_and_dual6_greeks() {
+    let base = step_up_spec();
     let regular = price_step_up_convertible_bond(&base, 120);
     let richer = price_step_up_convertible_bond(
         &StepUpConvertibleBondSpec {
@@ -1769,6 +1773,18 @@ fn bail_in_discounted_conservation_mda_and_probabilities() {
     }
 }
 
+fn assert_rejects_mutations<S: Clone, R>(
+    base: &S,
+    mutations: &[fn(&mut S)],
+    price: impl Fn(&S) -> R,
+) {
+    for mutate in mutations {
+        let mut spec = base.clone();
+        mutate(&mut spec);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| price(&spec))).is_err());
+    }
+}
+
 #[test]
 fn cycle3_goal2_invalid_inputs_are_rejected() {
     let cross = cross_currency_spec(90.7, 1.1, 0.2);
@@ -1816,11 +1832,9 @@ fn cycle3_goal2_invalid_inputs_are_rejected() {
         },
         |s| s.domestic_rate = 10.0,
     ];
-    for mutate in cross_mutations {
-        let mut s = cross.clone();
-        mutate(&mut s);
-        assert!(std::panic::catch_unwind(|| price_cross_currency_convertible_2d(&s, 2)).is_err());
-    }
+    assert_rejects_mutations(&cross, cross_mutations, |s| {
+        price_cross_currency_convertible_2d(s, 2)
+    });
     let parisian = parisian_spec(86.3, 0.03);
     for steps in [0, 121] {
         assert!(
@@ -1853,13 +1867,9 @@ fn cycle3_goal2_invalid_inputs_are_rejected() {
         |s| s.step_up_coupon_boost = -0.01,
         |s| s.rate = 10.0,
     ];
-    for mutate in parisian_mutations {
-        let mut s = parisian.clone();
-        mutate(&mut s);
-        assert!(
-            std::panic::catch_unwind(|| price_parisian_step_up_reset_convertible(&s, 2)).is_err()
-        );
-    }
+    assert_rejects_mutations(&parisian, parisian_mutations, |s| {
+        price_parisian_step_up_reset_convertible(s, 2)
+    });
     let bail_in = bail_in_spec(0.0773, 0.63);
     for steps in [0, 201] {
         assert!(
@@ -1890,11 +1900,9 @@ fn cycle3_goal2_invalid_inputs_are_rejected() {
         |s| s.at1_equity_dilution_share = f64::NAN,
         |s| s.resolution_deadweight_loss_fraction = 1.1,
     ];
-    for mutate in bail_in_mutations {
-        let mut s = bail_in.clone();
-        mutate(&mut s);
-        assert!(std::panic::catch_unwind(|| price_bail_in_capital_waterfall(&s, 2)).is_err());
-    }
+    assert_rejects_mutations(&bail_in, bail_in_mutations, |s| {
+        price_bail_in_capital_waterfall(s, 2)
+    });
 }
 
 #[test]
@@ -2063,4 +2071,621 @@ fn adversarial_coco_outward_drift_boundaries_preserve_constant_claims() {
         );
         assert_eq!(result.trigger_probability, 0.0);
     }
+}
+
+fn jump_spec<T: Real>(spot: T, volatility: T, intensity: T) -> JumpDiffusionConvertibleSpec<T> {
+    JumpDiffusionConvertibleSpec {
+        spot,
+        volatility,
+        jump_intensity: intensity,
+        risk_free_rate: T::from_f64(0.03),
+        dividend_yield: T::zero(),
+        base_hazard_rate: T::from_f64(0.025),
+        hazard_elasticity: T::zero(),
+        jump_to_default_intensity: T::zero(),
+        recovery_rate: T::zero(),
+        jump_distribution: JumpDistributionSpec::MertonLognormal {
+            mean_log_jump: T::from_f64(-0.12),
+            std_log_jump: T::from_f64(0.3),
+        },
+        par: T::from_f64(100.0),
+        coupon_rate: T::zero(),
+        coupon_frequency: 2,
+        maturity: 1.5,
+        conversion_ratio: T::one(),
+        call_price: None,
+        put_price: None,
+        spot_nodes: 301,
+        time_steps: 180,
+    }
+}
+
+fn jump_components<T: Real>(r: JumpDiffusionConvertibleResult<T>) -> [T; 5] {
+    [
+        r.total_value,
+        r.cash_bond_component,
+        r.equity_component,
+        r.straight_bond_floor,
+        r.jump_convexity_uplift,
+    ]
+}
+
+// Conditional on N jumps, a lognormal call with shifted spot and total variance.
+fn merton_call_series(s: &JumpDiffusionConvertibleSpec<f64>, strike: f64) -> f64 {
+    let JumpDistributionSpec::MertonLognormal {
+        mean_log_jump: mean,
+        std_log_jump: std,
+    } = s.jump_distribution
+    else {
+        unreachable!()
+    };
+    let kappa = (mean + 0.5 * std * std).exp() - 1.0;
+    let mut probability = (-s.jump_intensity * s.maturity).exp();
+    let mut value = 0.0;
+    for n in 0..=25 {
+        let spot = s.spot
+            * (-s.jump_intensity * kappa * s.maturity + n as f64 * (mean + 0.5 * std * std)).exp();
+        let volatility = (s.volatility * s.volatility + n as f64 * std * std / s.maturity).sqrt();
+        let call = if strike == 0.0 {
+            spot * (-s.dividend_yield * s.maturity).exp()
+        } else {
+            ql_vol::black_scholes_price(
+                spot,
+                strike,
+                volatility,
+                s.maturity,
+                s.risk_free_rate,
+                s.dividend_yield,
+                true,
+            )
+        };
+        value += probability * call;
+        probability *= s.jump_intensity * s.maturity / (n + 1) as f64;
+    }
+    value
+}
+
+#[test]
+fn jump_pide_diffusion_limit_matches_tf_lattice() {
+    let mut s = jump_spec(91.7, 0.22, 0.0);
+    s.coupon_rate = 0.03;
+    s.spot_nodes = 401;
+    s.time_steps = 300;
+    let tree = ConvertibleBondSpec {
+        spot: s.spot,
+        conversion_ratio: s.conversion_ratio,
+        face_value: s.par,
+        coupon_rate: s.coupon_rate,
+        coupon_times: vec![0.5, 1.0, 1.5],
+        maturity: s.maturity,
+        rate: s.risk_free_rate,
+        div_yield: s.dividend_yield,
+        credit_spread: s.base_hazard_rate,
+        vol: s.volatility,
+        call_price: None,
+        put_price: None,
+    };
+    let r = price_jump_diffusion_convertible_pide(&s).unwrap();
+    let reference = price_convertible_bond_tf(&tree, 900);
+    assert!(
+        (r.total_value - reference.0).abs() < 0.1,
+        "PIDE {r:?}, lattice {reference:?}"
+    );
+    assert!(
+        (r.cash_bond_component - reference.1).abs() < 1.0,
+        "{r:?} {reference:?}"
+    );
+    assert_eq!(r.jump_convexity_uplift, 0.0);
+    assert!((r.total_value - r.cash_bond_component - r.equity_component).abs() < 1e-12);
+    assert!(r.total_value >= r.straight_bond_floor && r.cash_bond_component >= 0.0);
+    for (call, put) in [(Some(105.0), None), (None, Some(99.0))] {
+        s.call_price = call;
+        s.put_price = put;
+        let tree = ConvertibleBondSpec {
+            call_price: call,
+            put_price: put,
+            ..tree.clone()
+        };
+        let r = price_jump_diffusion_convertible_pide(&s).unwrap();
+        let reference = price_convertible_bond_tf(&tree, 900);
+        assert!(
+            (r.total_value - reference.0).abs() < 0.1,
+            "PIDE {r:?}, lattice {reference:?}"
+        );
+    }
+}
+
+#[test]
+fn jump_pide_merton_series_and_zero_strike_equity() {
+    let mut s = jump_spec(80.3, 0.19, 0.45);
+    s.base_hazard_rate = 0.0;
+    s.spot_nodes = 501;
+    s.time_steps = 300;
+    let r = price_jump_diffusion_convertible_pide(&s).unwrap();
+    let bond = s.par * (-s.risk_free_rate * s.maturity).exp();
+    let call = merton_call_series(&s, s.par / s.conversion_ratio);
+    assert!(
+        (r.total_value - bond - s.conversion_ratio * call).abs() < 5e-2,
+        "PIDE {r:?}, discounted par {bond}, Merton call {call}"
+    );
+    assert!((r.straight_bond_floor - bond).abs() < 1e-9);
+    // There is no strike field: par=0 is specifically the zero-strike warrant.
+    s.par = 0.0;
+    let r = price_jump_diffusion_convertible_pide(&s).unwrap();
+    assert!(
+        (r.total_value - merton_call_series(&s, 0.0)).abs() < 5e-2,
+        "{r:?}"
+    );
+    assert_eq!(r.cash_bond_component, 0.0);
+    assert_eq!(r.straight_bond_floor, 0.0);
+    assert!(r.jump_convexity_uplift.abs() < 5e-2);
+    // Very heavy positive tails exercise the analytic infinite-bin moment.
+    s.jump_distribution = JumpDistributionSpec::KouDoubleExponential {
+        prob_up: 0.2,
+        eta_up: 1.5,
+        eta_down: 4.0,
+    };
+    let r = price_jump_diffusion_convertible_pide(&s).unwrap();
+    assert!(
+        (r.total_value - s.spot).abs() < 5e-2,
+        "Kou martingale {r:?}"
+    );
+}
+
+#[test]
+fn jump_pide_kou_convexity_and_default_credit_spread() {
+    let mut s = jump_spec(72.4, 0.18, 0.4);
+    s.jump_distribution = JumpDistributionSpec::KouDoubleExponential {
+        prob_up: 0.6,
+        eta_up: 4.0,
+        eta_down: 4.0,
+    };
+    let ordinary = price_jump_diffusion_convertible_pide(&s).unwrap();
+    assert!(ordinary.jump_convexity_uplift > 0.1, "{ordinary:?}");
+    s.jump_to_default_intensity = 0.08;
+    let defaultable = price_jump_diffusion_convertible_pide(&s).unwrap();
+    assert!(
+        defaultable.total_value < ordinary.total_value,
+        "{ordinary:?} {defaultable:?}"
+    );
+    let spread = |r: JumpDiffusionConvertibleResult<f64>| {
+        -(r.straight_bond_floor / s.par).ln() / s.maturity - s.risk_free_rate
+    };
+    assert!(spread(defaultable) > spread(ordinary));
+    assert!((spread(defaultable) - s.base_hazard_rate - s.jump_to_default_intensity).abs() < 1e-10);
+    // All-down and all-up distributions remain normalized, including AD endpoints.
+    for p in [0.0, 0.5, 1.0] {
+        s.jump_distribution = JumpDistributionSpec::KouDoubleExponential {
+            prob_up: p,
+            eta_up: 5.0,
+            eta_down: 5.0,
+        };
+        let r = price_jump_diffusion_convertible_pide(&s).unwrap();
+        assert!(r.jump_convexity_uplift > 0.0, "p={p}: {r:?}");
+    }
+}
+
+#[test]
+fn jump_pide_exact_straight_recovery_and_grid_edges() {
+    for (rate, h0, jtd, recovery) in [
+        (0.03, 0.02, 0.07, 0.4),
+        (-0.05, 0.02, 0.03, 0.6),
+        (0.0, 0.0, 0.0, 0.0),
+    ] {
+        let mut s = jump_spec(90.0, 0.0, 0.3);
+        s.conversion_ratio = 0.0;
+        s.risk_free_rate = rate;
+        s.base_hazard_rate = h0;
+        s.jump_to_default_intensity = jtd;
+        s.recovery_rate = recovery;
+        s.coupon_rate = 0.04;
+        s.maturity = 1.25;
+        s.spot_nodes = 6;
+        s.time_steps = 5;
+        let hazard = h0 + jtd;
+        let risky_rate: f64 = rate + hazard;
+        let recovery_annuity = if risky_rate.abs() < 1e-14 {
+            s.maturity
+        } else {
+            -(-risky_rate * s.maturity).exp_m1() / risky_rate
+        };
+        let mut expected =
+            s.par * (-risky_rate * s.maturity).exp() + hazard * recovery * s.par * recovery_annuity;
+        for (time, accrual) in [(0.5, 0.5), (1.0, 0.5), (1.25, 0.25)] {
+            expected += s.par * s.coupon_rate * accrual * (-risky_rate * time).exp();
+        }
+        let r = price_jump_diffusion_convertible_pide(&s).unwrap();
+        assert!(
+            (r.total_value - expected).abs() < 1e-10,
+            "{r:?} expected {expected}"
+        );
+        assert_eq!(r.equity_component, 0.0);
+        assert!((r.total_value - r.straight_bond_floor).abs() < 1e-12);
+        assert!(r.jump_convexity_uplift.abs() < 1e-10);
+    }
+    let mut s = jump_spec(120.0, 0.0, 0.0);
+    s.spot_nodes = 5;
+    s.time_steps = 1;
+    s.maturity = 0.0;
+    let r = price_jump_diffusion_convertible_pide(&s).unwrap();
+    assert_eq!(r.total_value, 120.0);
+    assert_eq!(r.cash_bond_component, 0.0);
+    s.maturity = 0.1;
+    s.call_price = Some(90.0);
+    let r = price_jump_diffusion_convertible_pide(&s).unwrap();
+    assert_eq!(r.total_value, 120.0);
+    assert_eq!(r.cash_bond_component, 0.0);
+    s.spot = 50.0;
+    s.call_price = None;
+    s.put_price = Some(130.0);
+    assert_eq!(
+        price_jump_diffusion_convertible_pide(&s)
+            .unwrap()
+            .total_value,
+        130.0
+    );
+}
+
+#[test]
+fn jump_pide_dual_matches_finite_differences() {
+    type D = Dual<3>;
+    for case in 0..3 {
+        let kou = case == 1;
+        let mut s = jump_spec(83.7, 0.23, 0.37);
+        s.hazard_elasticity = 0.6;
+        s.recovery_rate = 0.35;
+        s.jump_to_default_intensity = 0.035;
+        s.coupon_rate = 0.02;
+        s.spot_nodes = 101;
+        s.time_steps = 60;
+        let mut d = jump_spec(
+            D::variable(s.spot, 0),
+            D::variable(s.volatility, 1),
+            D::variable(s.jump_intensity, 2),
+        );
+        d.hazard_elasticity = D::from_value(s.hazard_elasticity);
+        d.recovery_rate = D::from_value(s.recovery_rate);
+        d.jump_to_default_intensity = D::from_value(s.jump_to_default_intensity);
+        d.coupon_rate = D::from_value(s.coupon_rate);
+        d.spot_nodes = s.spot_nodes;
+        d.time_steps = s.time_steps;
+        if kou {
+            s.jump_distribution = JumpDistributionSpec::KouDoubleExponential {
+                prob_up: 0.55,
+                eta_up: 4.3,
+                eta_down: 5.1,
+            };
+            d.jump_distribution = JumpDistributionSpec::KouDoubleExponential {
+                prob_up: D::from_value(0.55),
+                eta_up: D::from_value(4.3),
+                eta_down: D::from_value(5.1),
+            };
+        }
+        if case == 2 {
+            s.call_price = Some(105.0);
+            d.call_price = Some(D::from_value(105.0));
+        }
+        let ad = jump_components(price_jump_diffusion_convertible_pide(&d).unwrap());
+        let plain = jump_components(price_jump_diffusion_convertible_pide(&s).unwrap());
+        for m in 0..5 {
+            assert!((ad[m].val - plain[m]).abs() < 1e-10);
+        }
+        for lane in 0..3 {
+            let h = 1e-5;
+            let bump = |shift| {
+                let mut b = s;
+                match lane {
+                    0 => b.spot += shift,
+                    1 => b.volatility += shift,
+                    _ => b.jump_intensity += shift,
+                }
+                jump_components(price_jump_diffusion_convertible_pide(&b).unwrap())
+            };
+            let up = bump(h);
+            let down = bump(-h);
+            for m in 0..5 {
+                let fd = (up[m] - down[m]) / (2.0 * h);
+                assert!(
+                    (ad[m].d[lane] - fd).abs() < 2e-4,
+                    "case={case}, component {m}, lane {lane}: AD {} FD {fd}",
+                    ad[m].d[lane]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn jump_pide_rejects_invalid_terms() {
+    let base = jump_spec(90.0, 0.2, 0.3);
+    let mutations: &[fn(&mut JumpDiffusionConvertibleSpec<f64>)] = &[
+        |s| s.spot = 0.0,
+        |s| s.spot = f64::NAN,
+        |s| s.volatility = -0.1,
+        |s| s.risk_free_rate = f64::INFINITY,
+        |s| s.dividend_yield = f64::NAN,
+        |s| s.base_hazard_rate = -0.1,
+        |s| s.hazard_elasticity = -0.1,
+        |s| s.jump_to_default_intensity = -0.1,
+        |s| s.recovery_rate = 1.1,
+        |s| s.recovery_rate = f64::NAN,
+        |s| s.jump_intensity = -0.1,
+        |s| s.par = -1.0,
+        |s| s.coupon_rate = -0.01,
+        |s| s.coupon_frequency = 0,
+        |s| s.maturity = -1.0,
+        |s| s.maturity = f64::INFINITY,
+        |s| s.conversion_ratio = -1.0,
+        |s| s.call_price = Some(f64::NAN),
+        |s| s.put_price = Some(-1.0),
+        |s| s.spot_nodes = 4,
+        |s| s.time_steps = 0,
+        |s| {
+            s.jump_distribution = JumpDistributionSpec::MertonLognormal {
+                mean_log_jump: f64::NAN,
+                std_log_jump: 0.2,
+            }
+        },
+        |s| {
+            s.jump_distribution = JumpDistributionSpec::MertonLognormal {
+                mean_log_jump: 0.0,
+                std_log_jump: -0.1,
+            }
+        },
+        |s| {
+            s.jump_distribution = JumpDistributionSpec::KouDoubleExponential {
+                prob_up: 1.1,
+                eta_up: 3.0,
+                eta_down: 3.0,
+            }
+        },
+        |s| {
+            s.jump_distribution = JumpDistributionSpec::KouDoubleExponential {
+                prob_up: f64::NAN,
+                eta_up: 3.0,
+                eta_down: 3.0,
+            }
+        },
+        |s| {
+            s.jump_distribution = JumpDistributionSpec::KouDoubleExponential {
+                prob_up: 0.5,
+                eta_up: 1.0,
+                eta_down: 3.0,
+            }
+        },
+        |s| {
+            s.jump_distribution = JumpDistributionSpec::KouDoubleExponential {
+                prob_up: 0.5,
+                eta_up: 3.0,
+                eta_down: 0.0,
+            }
+        },
+    ];
+    for mutate in mutations {
+        let mut s = base;
+        mutate(&mut s);
+        assert!(matches!(
+            price_jump_diffusion_convertible_pide(&s),
+            Err(ConvertibleBondError::InvalidInput(_))
+        ));
+    }
+}
+
+#[test]
+fn adversarial_matured_tf_and_step_up_forced_conversion_cash_split() {
+    type D = Dual<1>;
+    let mut matured = notice_bond(D::variable(12.0, 0));
+    matured.maturity = D::zero();
+    for steps in [0, 1, 10] {
+        let (value, cash) = price_convertible_bond_tf(&matured, steps);
+        assert_eq!(value.val, 120.0);
+        assert_eq!(value.d, [10.0]);
+        assert_eq!(cash.val, 0.0);
+    }
+    let mut s = step_up_spec();
+    s.spot = 120.0;
+    s.coupon_times.clear();
+    s.vol = 0.0;
+    s.rate = -0.05;
+    s.div_yield = -0.1;
+    s.call_price = Some(90.0);
+    s.credit_spread = 0.0;
+    s.recovery_rate = 0.0;
+    for goldman in [false, true] {
+        s.use_goldman_sachs_discounting = goldman;
+        for steps in [0, 1, 20] {
+            let r = price_step_up_convertible_bond(&s, steps);
+            assert_eq!(r.total_price, 120.0);
+            assert_eq!(r.bond_floor, 0.0);
+            assert_eq!(r.conversion_probability, 1.0);
+        }
+    }
+    // A later soft call forces conversion before the step coupon is earned.
+    s.spot = 95.0;
+    s.maturity = 2.0;
+    s.coupon_rates = vec![0.1];
+    s.coupon_times = vec![1.0, 2.0];
+    s.call_price = Some(80.0);
+    s.soft_call_trigger_spot = Some(99.0);
+    for goldman in [false, true] {
+        s.use_goldman_sachs_discounting = goldman;
+        let r = price_step_up_convertible_bond(&s, 2);
+        assert!(
+            (r.total_price - 95.0 * 0.1_f64.exp()).abs() < 1e-10,
+            "{r:?}"
+        );
+        assert_eq!(r.bond_floor, 0.0);
+        assert_eq!(r.conversion_probability, 1.0);
+    }
+}
+
+#[test]
+fn adversarial_coco_zero_volatility_downward_barrier_crossing() {
+    type D = Dual<1>;
+    let s = CocoBondSpec {
+        face_value: D::from_value(100.0),
+        coupon_rate: D::from_value(0.02),
+        coupon_times: vec![0.5, 1.0],
+        maturity: 1.0,
+        rate: D::zero(),
+        credit_spread: D::zero(),
+        spot: D::variable(100.0, 0),
+        trigger_barrier: D::from_value(90.0),
+        div_yield: D::from_value(0.2),
+        eq_vol: D::zero(),
+        trigger_payoff: CocoTriggerPayoff::WriteDown {
+            recovery_fraction: D::from_value(0.4),
+        },
+    };
+    let r = price_coco_bond_ds(&s);
+    assert_eq!(r.trigger_probability.val, 1.0);
+    assert_eq!(r.dirty_price.val, 41.0); // first coupon survives; the second does not
+    assert_eq!(r.dirty_price.d, [0.0]);
+    let s = DeSpiegeleerCoCoMandatoryConvSpec {
+        notional: 100.0,
+        spot: 100.0,
+        risk_free_rate: 0.0,
+        dividend_yield: 0.2,
+        credit_spread: 0.0,
+        maturity: 1.0,
+        coupon_rate: 0.02,
+        coupon_freq: 2,
+        decs_lower_strike: 90.0,
+        decs_upper_strike: 110.0,
+        vol_lower_strike: 0.0,
+        vol_upper_strike: 0.0,
+        coco_cet1_trigger_spot: 90.0,
+        coco_ponv_trigger_spot: 70.0,
+        coco_conversion_floor_price: 80.0,
+        coco_equity_vol: 0.0,
+    };
+    for vol in [0.0, 1e-10] {
+        let r =
+            price_despiegeleer_coco_and_mandatory_convertible(&DeSpiegeleerCoCoMandatoryConvSpec {
+                coco_equity_vol: vol,
+                ..s
+            });
+        assert_eq!(r.coco_cet1_trigger_probability, 1.0);
+        assert_eq!(r.coco_ponv_writedown_probability, 0.0);
+        assert!(r.dual_trigger_coco_value.is_finite());
+    }
+}
+
+#[test]
+fn adversarial_pledge_zero_replenishment_probability_preserves_dual() {
+    type D = Dual<1>;
+    let mut bond = notice_bond(D::from_value(100.0));
+    bond.conversion_ratio = D::from_value(0.5);
+    bond.vol = D::zero();
+    bond.call_price = None;
+    let s = ExchangeableBondPledgeTreeSpec {
+        bond,
+        pledged_shares: D::from_value(0.2),
+        escrow_cash: D::zero(),
+        maintenance_coverage: D::from_value(1.2),
+        replenishment_coverage: D::from_value(1.3),
+        replenishment_probability: D::variable(0.0, 0),
+        dividend_step: None,
+        dividend_amount: D::zero(),
+    };
+    for r in [
+        price_exchangeable_bond_pledge_tree(&s, 1),
+        price_exchangeable_bond_pledge_lattice(
+            &s,
+            &ExchangeableBondPledgeLatticeConfig {
+                steps: 1,
+                escrow_buckets: 14,
+            },
+        ),
+    ] {
+        assert_eq!(r.total_price.val, 20.0);
+        assert!((r.total_price.d[0] - 80.0).abs() < 1e-10, "{r:?}");
+        assert!((r.expected_replenishment_pv.d[0] - 110.0).abs() < 1e-10);
+        assert!((r.liquidation_probability.d[0] + 1.0).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn jump_pide_identity_jumps_cfl_coupons_and_zero_intensity_dual() {
+    let mut s = jump_spec(83.7, 0.23, 3.0);
+    s.jump_distribution = JumpDistributionSpec::MertonLognormal {
+        mean_log_jump: 0.0,
+        std_log_jump: 0.0,
+    };
+    s.spot_nodes = 31;
+    s.time_steps = 3;
+    let r = price_jump_diffusion_convertible_pide(&s).unwrap();
+    assert!(r.jump_convexity_uplift.abs() < 1e-10, "{r:?}");
+
+    s.conversion_ratio = 0.0;
+    s.coupon_rate = 0.04;
+    s.coupon_frequency = 4;
+    s.maturity = 1.0;
+    let r = price_jump_diffusion_convertible_pide(&s).unwrap();
+    let rate = s.risk_free_rate + s.base_hazard_rate;
+    let expected = 100.0 * (-rate).exp()
+        + (-rate / 3.0).exp()
+        + 2.0 * (-rate * 2.0 / 3.0).exp()
+        + (-rate).exp();
+    assert!(
+        (r.total_value - expected).abs() < 1e-10,
+        "{r:?} expected {expected}"
+    );
+
+    type D = Dual<1>;
+    let mut d = jump_spec(
+        D::from_value(83.7),
+        D::from_value(0.23),
+        D::variable(0.0, 0),
+    );
+    d.spot_nodes = 101;
+    d.time_steps = 60;
+    let r = price_jump_diffusion_convertible_pide(&d).unwrap();
+    let mut s = jump_spec(83.7, 0.23, 0.0);
+    s.spot_nodes = d.spot_nodes;
+    s.time_steps = d.time_steps;
+    let zero = price_jump_diffusion_convertible_pide(&s)
+        .unwrap()
+        .total_value;
+    let h = 1e-5;
+    s.jump_intensity = h;
+    let up = price_jump_diffusion_convertible_pide(&s)
+        .unwrap()
+        .total_value;
+    assert!((r.total_value.d[0] - (up - zero) / h).abs() < 1e-3, "{r:?}");
+    assert!(r.total_value.d[0] > 0.0);
+    assert_eq!(r.jump_convexity_uplift.val, 0.0);
+}
+
+#[test]
+fn adversarial_coco_adi_zero_cross_coefficient_retains_dual() {
+    type D = Dual<1>;
+    let mut d = coupled_coco_spec(D::from_value(7.5));
+    d.initial_cet1_ratio = D::from_value(0.075);
+    d.cet1_equity_beta = D::variable(0.0, 0);
+    let config = CoupledCoCoMandatoryPdeConfig {
+        spot_nodes: 21,
+        cet1_nodes: 21,
+        time_steps: 12,
+        ..coco_pde_config(D::from_value(0.2))
+    };
+    let ad = price_coupled_coco_mandatory_adi_pde(&d, &config).total_price;
+    let price = |beta| {
+        let mut s = coupled_coco_spec(7.5);
+        s.initial_cet1_ratio = 0.075;
+        s.cet1_equity_beta = beta;
+        price_coupled_coco_mandatory_adi_pde(
+            &s,
+            &CoupledCoCoMandatoryPdeConfig {
+                spot_nodes: 21,
+                cet1_nodes: 21,
+                time_steps: 12,
+                ..coco_pde_config(0.2)
+            },
+        )
+        .total_price
+    };
+    let h = 1e-5;
+    let fd = (-3.0 * price(0.0) + 4.0 * price(h) - price(2.0 * h)) / (2.0 * h);
+    assert!((ad.d[0] - fd).abs() < 1e-5, "AD {ad:?}, one-sided FD {fd}");
 }

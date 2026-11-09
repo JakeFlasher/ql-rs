@@ -14,12 +14,13 @@ use crate::lsmc::{CbPriceReport, ExerciseSummary};
 use crate::market::{ConvertibleMarketSnapshot, JdcevParams};
 use crate::resolve::{
     ResolvedConvertibleBond, adjusted_equity_terms, call_cash_component, conversion_terms_at,
-    default_settlement, diluted_conversion_ratio, effective_call_ceiling_with_notice,
-    effective_put_floor_with_notice, exercise_priority, exercise_winner, put_cash_component,
-    put_notice_days_on, put_trigger_is_active, reset_trigger_is_active,
-    trigger_event_probability_with_vol, trigger_is_active,
+    corporate_action_spot, default_settlement, diluted_conversion_ratio,
+    effective_call_ceiling_with_notice, effective_put_floor_with_notice, exercise_priority,
+    exercise_winner, put_cash_component, put_notice_days_on, put_trigger_is_active,
+    reset_trigger_is_active, trigger_event_probability_with_vol, trigger_is_active,
 };
 use crate::state::{FutureTriggerMode, TriggerStateSpace};
+use ql_ad::Real;
 use ql_time::Date;
 use serde::{Deserialize, Serialize};
 
@@ -774,7 +775,7 @@ fn two_factor_core_price(
                 .borrow_rate(mid_time)
                 .map_err(CbPricingError::Market)?
         };
-        let date = date_at_time(contract, left_time);
+        let date = contract.event_date_at_time(left_time);
         let terms_after = date
             .map(|event_date| conversion_terms_at(contract, Some(event_date), true))
             .unwrap_or((contract.state.conversion_price, initial_ratio));
@@ -2362,6 +2363,7 @@ fn price_afv_pde_core(
     let mut tri_d = vec![0.0; m];
     let mut tri_u = vec![0.0; m];
     let mut rhs = vec![0.0; m];
+    let mut bond_rhs = vec![0.0; m];
     let mut scratch_c = vec![0.0; m];
     let mut scratch_d = vec![0.0; m];
     let mut next = vec![0.0; m];
@@ -2391,328 +2393,124 @@ fn price_afv_pde_core(
         let theta = if cn_step { 0.5 } else { 1.0 };
         let theta_dt = theta * dt;
         let one_minus_theta_dt = (1.0 - theta) * dt;
-        let date = date_at_time(contract, left_time);
+        let date = contract.event_date_at_time(left_time);
         let terms_after = date
             .map(|date| conversion_terms_at(contract, Some(date), true))
             .unwrap_or((contract.state.conversion_price, initial_ratio));
         let ratio_after = terms_after.1;
         let diluted_ratio_after = diluted(ratio_after);
-        if !use_node_local_operator {
-            let mu = (rf - borrow) - half_variance;
-            let b_adv = mu * inv_2dx;
-            let (left_operator, right_operator, diagonal_operator) = if b_adv.abs() <= a_diff {
-                (a_diff - b_adv, a_diff + b_adv, -2.0 * a_diff - rf - hazard)
-            } else if mu >= 0.0 {
+        let mu = (rf - borrow) - half_variance;
+        let constant_operator = uniform_log_operator(a_diff, mu * inv_2dx, mu * inv_dx, rf, hazard);
+        let cash_recovery = recovery * contract.state.outstanding_principal;
+        for i in 0..m {
+            let hazard_i = config
+                .jdcev
+                .map_or(hazard, |params| params.local_hazard(spots[i], hazard));
+            if i == 0 || i + 1 == m {
+                let (lower, diagonal, upper, weight) = boundary_row(
+                    config.boundary_policy,
+                    i == 0,
+                    theta_dt,
+                    one_minus_theta_dt,
+                    rf + hazard_i,
+                );
+                tri_l[i] = lower;
+                tri_d[i] = diagonal;
+                tri_u[i] = upper;
+                rhs[i] = weight * values[i];
+                bond_rhs[i] = weight * bond_values[i];
+                continue;
+            }
+            let ((left, right, diagonal), source, bond_source) = if use_node_local_operator {
+                let base_s = node_base_sigma(spots[i]);
+                let sigma_i = config
+                    .jdcev
+                    .map_or(base_s, |params| params.local_volatility(spots[i], base_s));
+                let half_var_i = 0.5 * sigma_i * sigma_i;
+                let comp_drift = if config
+                    .jdcev
+                    .is_some_and(|params| params.compensate_default_drift)
+                {
+                    hazard_i * equity_loss
+                } else {
+                    0.0
+                };
+                let mu_i = (rf - borrow + comp_drift) - half_var_i;
+                let operator = if let Some(grid) = custom_log_grid {
+                    let h_minus = grid[i] - grid[i - 1];
+                    let h_plus = grid[i + 1] - grid[i];
+                    let span = h_minus + h_plus;
+                    let sigma_sq = sigma_i * sigma_i;
+                    let a_minus = sigma_sq / (h_minus * span);
+                    let a_plus = sigma_sq / (h_plus * span);
+                    let (q_down, q_up) =
+                        if mu_i.abs() <= (sigma_sq / h_plus).min(sigma_sq / h_minus) {
+                            (a_minus - mu_i / span, a_plus + mu_i / span)
+                        } else if mu_i >= 0.0 {
+                            (a_minus, a_plus + mu_i / h_plus)
+                        } else {
+                            (a_minus - mu_i / h_minus, a_plus)
+                        };
+                    let q_down = q_down.max(0.0);
+                    let q_up = q_up.max(0.0);
+                    (q_down, q_up, -(q_down + q_up) - rf - hazard_i)
+                } else {
+                    uniform_log_operator(
+                        half_var_i * inv_dx2,
+                        mu_i * inv_2dx,
+                        mu_i * inv_dx,
+                        rf,
+                        hazard_i,
+                    )
+                };
+                let equity = diluted_ratio_after * (1.0 - equity_loss) * spots[i];
+                let (payoff, bond_payoff) =
+                    if default_policy == DefaultResolutionPolicy::StockSettlement {
+                        (equity, 0.0)
+                    } else {
+                        (cash_recovery.max(equity), cash_recovery)
+                    };
                 (
-                    a_diff,
-                    a_diff + mu * inv_dx,
-                    -2.0 * a_diff - mu * inv_dx - rf - hazard,
+                    operator,
+                    dt * hazard_i * payoff,
+                    dt * hazard_i * bond_payoff,
                 )
             } else {
-                (
-                    a_diff - mu * inv_dx,
-                    a_diff,
-                    -2.0 * a_diff + mu * inv_dx - rf - hazard,
-                )
+                let source = dt * (hazard * recovery * contract.state.outstanding_principal);
+                (constant_operator, source, source)
             };
-            let default_source = hazard * recovery * contract.state.outstanding_principal;
-            let l_coeff = -theta_dt * left_operator;
-            let u_coeff = -theta_dt * right_operator;
-            let d_coeff = 1.0 - theta_dt * diagonal_operator;
-            let rhs_diag = 1.0 + one_minus_theta_dt * diagonal_operator;
-            let dt_default = dt * default_source;
-            let asymp_lhs = 1.0 + theta_dt * (rf + hazard);
-            let asymp_rhs = 1.0 - one_minus_theta_dt * (rf + hazard);
-            for i in 0..m {
-                if i == 0 || i + 1 == m {
-                    match config.boundary_policy {
-                        AfvBoundaryPolicy::Absorbing => {
-                            tri_l[i] = 0.0;
-                            tri_u[i] = 0.0;
-                            tri_d[i] = 1.0;
-                            rhs[i] = 0.0;
-                        }
-                        AfvBoundaryPolicy::Reflecting => {
-                            tri_l[i] = if i == 0 { 0.0 } else { -1.0 };
-                            tri_u[i] = if i + 1 == m { 0.0 } else { -1.0 };
-                            tri_d[i] = 1.0;
-                            rhs[i] = 0.0;
-                        }
-                        AfvBoundaryPolicy::Asymptotic => {
-                            tri_l[i] = 0.0;
-                            tri_u[i] = 0.0;
-                            tri_d[i] = asymp_lhs;
-                            rhs[i] = if theta < 1.0 {
-                                asymp_rhs * values[i]
-                            } else {
-                                values[i]
-                            };
-                        }
-                    }
+            tri_l[i] = -theta_dt * left;
+            tri_d[i] = 1.0 - theta_dt * diagonal;
+            tri_u[i] = -theta_dt * right;
+            let continuation = |old: &[f64], source| {
+                if theta < 1.0 {
+                    (1.0 + one_minus_theta_dt * diagonal) * old[i]
+                        + one_minus_theta_dt * (left * old[i - 1] + right * old[i + 1])
+                        + source
                 } else {
-                    tri_l[i] = l_coeff;
-                    tri_u[i] = u_coeff;
-                    tri_d[i] = d_coeff;
-                    rhs[i] = if theta < 1.0 {
-                        rhs_diag * values[i]
-                            + one_minus_theta_dt
-                                * (left_operator * values[i - 1] + right_operator * values[i + 1])
-                            + dt_default
-                    } else {
-                        values[i] + dt_default
-                    };
+                    old[i] + source
                 }
-            }
-            solve_tridiagonal_factor(
-                &tri_l,
-                &mut tri_d,
-                &tri_u,
-                &rhs,
-                &mut scratch_c,
-                &mut scratch_d,
-                &mut next,
-            )?;
-            for i in 0..m {
-                rhs[i] = if i == 0 || i + 1 == m {
-                    match config.boundary_policy {
-                        AfvBoundaryPolicy::Absorbing | AfvBoundaryPolicy::Reflecting => 0.0,
-                        AfvBoundaryPolicy::Asymptotic => {
-                            if theta < 1.0 {
-                                asymp_rhs * bond_values[i]
-                            } else {
-                                bond_values[i]
-                            }
-                        }
-                    }
-                } else if theta < 1.0 {
-                    rhs_diag * bond_values[i]
-                        + one_minus_theta_dt
-                            * (left_operator * bond_values[i - 1]
-                                + right_operator * bond_values[i + 1])
-                        + dt_default
-                } else {
-                    bond_values[i] + dt_default
-                };
-            }
-            solve_tridiagonal_rhs(
-                &tri_l,
-                &tri_d,
-                &rhs,
-                &scratch_c,
-                &mut scratch_d,
-                &mut next_bond,
-            )?;
-        } else {
-            let cash_recovery = recovery * contract.state.outstanding_principal;
-            for i in 0..m {
-                let spot_i = spots[i];
-                let base_s = node_base_sigma(spot_i);
-                let sigma_i = config
-                    .jdcev
-                    .map_or(base_s, |params| params.local_volatility(spot_i, base_s));
-                let hazard_i = config
-                    .jdcev
-                    .map_or(hazard, |params| params.local_hazard(spot_i, hazard));
-                if i == 0 || i + 1 == m {
-                    match config.boundary_policy {
-                        AfvBoundaryPolicy::Absorbing => {
-                            tri_l[i] = 0.0;
-                            tri_u[i] = 0.0;
-                            tri_d[i] = 1.0;
-                            rhs[i] = 0.0;
-                        }
-                        AfvBoundaryPolicy::Reflecting => {
-                            tri_l[i] = if i == 0 { 0.0 } else { -1.0 };
-                            tri_u[i] = if i + 1 == m { 0.0 } else { -1.0 };
-                            tri_d[i] = 1.0;
-                            rhs[i] = 0.0;
-                        }
-                        AfvBoundaryPolicy::Asymptotic => {
-                            let asymp_lhs = 1.0 + theta_dt * (rf + hazard_i);
-                            let asymp_rhs = 1.0 - one_minus_theta_dt * (rf + hazard_i);
-                            tri_l[i] = 0.0;
-                            tri_u[i] = 0.0;
-                            tri_d[i] = asymp_lhs;
-                            rhs[i] = if theta < 1.0 {
-                                asymp_rhs * values[i]
-                            } else {
-                                values[i]
-                            };
-                        }
-                    }
-                } else {
-                    let half_var_i = 0.5 * sigma_i * sigma_i;
-                    let a_diff_i = half_var_i * inv_dx2;
-                    let comp_drift = if config
-                        .jdcev
-                        .is_some_and(|params| params.compensate_default_drift)
-                    {
-                        hazard_i * equity_loss
-                    } else {
-                        0.0
-                    };
-                    let mu_i = (rf - borrow + comp_drift) - half_var_i;
-                    let b_adv_i = mu_i * inv_2dx;
-                    let (left_op, right_op, diag_op) = if let Some(grid) = custom_log_grid {
-                        let h_minus = grid[i] - grid[i - 1];
-                        let h_plus = grid[i + 1] - grid[i];
-                        let span = h_minus + h_plus;
-                        let sigma_sq = sigma_i * sigma_i;
-                        let a_minus = sigma_sq / (h_minus * span);
-                        let a_plus = sigma_sq / (h_plus * span);
-                        let (q_down, q_up) =
-                            if mu_i.abs() <= (sigma_sq / h_plus).min(sigma_sq / h_minus) {
-                                (a_minus - mu_i / span, a_plus + mu_i / span)
-                            } else if mu_i >= 0.0 {
-                                (a_minus, a_plus + mu_i / h_plus)
-                            } else {
-                                (a_minus - mu_i / h_minus, a_plus)
-                            };
-                        let q_down = q_down.max(0.0);
-                        let q_up = q_up.max(0.0);
-                        (q_down, q_up, -(q_down + q_up) - rf - hazard_i)
-                    } else if b_adv_i.abs() <= a_diff_i {
-                        (
-                            a_diff_i - b_adv_i,
-                            a_diff_i + b_adv_i,
-                            -2.0 * a_diff_i - rf - hazard_i,
-                        )
-                    } else if mu_i >= 0.0 {
-                        (
-                            a_diff_i,
-                            a_diff_i + mu_i * inv_dx,
-                            -2.0 * a_diff_i - mu_i * inv_dx - rf - hazard_i,
-                        )
-                    } else {
-                        (
-                            a_diff_i - mu_i * inv_dx,
-                            a_diff_i,
-                            -2.0 * a_diff_i + mu_i * inv_dx - rf - hazard_i,
-                        )
-                    };
-                    let post_default_equity = diluted_ratio_after * (1.0 - equity_loss) * spot_i;
-                    let default_payoff_val = match default_policy {
-                        DefaultResolutionPolicy::StockSettlement => post_default_equity,
-                        _ => cash_recovery.max(post_default_equity),
-                    };
-                    let dt_default_val = dt * hazard_i * default_payoff_val;
-                    tri_l[i] = -theta_dt * left_op;
-                    tri_u[i] = -theta_dt * right_op;
-                    tri_d[i] = 1.0 - theta_dt * diag_op;
-                    rhs[i] = if theta < 1.0 {
-                        (1.0 + one_minus_theta_dt * diag_op) * values[i]
-                            + one_minus_theta_dt
-                                * (left_op * values[i - 1] + right_op * values[i + 1])
-                            + dt_default_val
-                    } else {
-                        values[i] + dt_default_val
-                    };
-                }
-            }
-            solve_tridiagonal_factor(
-                &tri_l,
-                &mut tri_d,
-                &tri_u,
-                &rhs,
-                &mut scratch_c,
-                &mut scratch_d,
-                &mut next,
-            )?;
-            for i in 0..m {
-                let spot_i = spots[i];
-                let base_s = node_base_sigma(spot_i);
-                let sigma_i = config
-                    .jdcev
-                    .map_or(base_s, |params| params.local_volatility(spot_i, base_s));
-                let hazard_i = config
-                    .jdcev
-                    .map_or(hazard, |params| params.local_hazard(spot_i, hazard));
-                rhs[i] = if i == 0 || i + 1 == m {
-                    match config.boundary_policy {
-                        AfvBoundaryPolicy::Absorbing | AfvBoundaryPolicy::Reflecting => 0.0,
-                        AfvBoundaryPolicy::Asymptotic => {
-                            let asymp_rhs = 1.0 - one_minus_theta_dt * (rf + hazard_i);
-                            if theta < 1.0 {
-                                asymp_rhs * bond_values[i]
-                            } else {
-                                bond_values[i]
-                            }
-                        }
-                    }
-                } else {
-                    let half_var_i = 0.5 * sigma_i * sigma_i;
-                    let a_diff_i = half_var_i * inv_dx2;
-                    let comp_drift = if config
-                        .jdcev
-                        .is_some_and(|params| params.compensate_default_drift)
-                    {
-                        hazard_i * equity_loss
-                    } else {
-                        0.0
-                    };
-                    let mu_i = (rf - borrow + comp_drift) - half_var_i;
-                    let b_adv_i = mu_i * inv_2dx;
-                    let (left_op, right_op, diag_op) = if let Some(grid) = custom_log_grid {
-                        let h_minus = grid[i] - grid[i - 1];
-                        let h_plus = grid[i + 1] - grid[i];
-                        let span = h_minus + h_plus;
-                        let sigma_sq = sigma_i * sigma_i;
-                        let a_minus = sigma_sq / (h_minus * span);
-                        let a_plus = sigma_sq / (h_plus * span);
-                        let (q_down, q_up) =
-                            if mu_i.abs() <= (sigma_sq / h_plus).min(sigma_sq / h_minus) {
-                                (a_minus - mu_i / span, a_plus + mu_i / span)
-                            } else if mu_i >= 0.0 {
-                                (a_minus, a_plus + mu_i / h_plus)
-                            } else {
-                                (a_minus - mu_i / h_minus, a_plus)
-                            };
-                        let q_down = q_down.max(0.0);
-                        let q_up = q_up.max(0.0);
-                        (q_down, q_up, -(q_down + q_up) - rf - hazard_i)
-                    } else if b_adv_i.abs() <= a_diff_i {
-                        (
-                            a_diff_i - b_adv_i,
-                            a_diff_i + b_adv_i,
-                            -2.0 * a_diff_i - rf - hazard_i,
-                        )
-                    } else if mu_i >= 0.0 {
-                        (
-                            a_diff_i,
-                            a_diff_i + mu_i * inv_dx,
-                            -2.0 * a_diff_i - mu_i * inv_dx - rf - hazard_i,
-                        )
-                    } else {
-                        (
-                            a_diff_i - mu_i * inv_dx,
-                            a_diff_i,
-                            -2.0 * a_diff_i + mu_i * inv_dx - rf - hazard_i,
-                        )
-                    };
-                    let default_payoff_bond = match default_policy {
-                        DefaultResolutionPolicy::StockSettlement => 0.0,
-                        _ => cash_recovery,
-                    };
-                    let dt_default_bond = dt * hazard_i * default_payoff_bond;
-                    if theta < 1.0 {
-                        (1.0 + one_minus_theta_dt * diag_op) * bond_values[i]
-                            + one_minus_theta_dt
-                                * (left_op * bond_values[i - 1] + right_op * bond_values[i + 1])
-                            + dt_default_bond
-                    } else {
-                        bond_values[i] + dt_default_bond
-                    }
-                };
-            }
-            solve_tridiagonal_rhs(
-                &tri_l,
-                &tri_d,
-                &rhs,
-                &scratch_c,
-                &mut scratch_d,
-                &mut next_bond,
-            )?;
+            };
+            rhs[i] = continuation(&values, source);
+            bond_rhs[i] = continuation(&bond_values, bond_source);
         }
+        solve_tridiagonal_factor(
+            &tri_l,
+            &mut tri_d,
+            &tri_u,
+            &rhs,
+            &mut scratch_c,
+            &mut scratch_d,
+            &mut next,
+        )?;
+        solve_tridiagonal_rhs(
+            &tri_l,
+            &tri_d,
+            &bond_rhs,
+            &scratch_c,
+            &mut scratch_d,
+            &mut next_bond,
+        )?;
         if let Some(tangents) = tangents.as_mut() {
             tangents.step(
                 &ift_model,
@@ -2778,18 +2576,10 @@ fn price_afv_pde_core(
             for event in events.iter().rev() {
                 if let Some(action) = continuation_action(&event.kind) {
                     if let Some(tangents) = tangents.as_mut() {
-                        tangents.corporate_action_jump(
-                            &ift_model,
-                            &spots,
-                            ratio_before,
-                            action,
-                            &next,
-                            &next_bond,
-                        );
+                        tangents
+                            .corporate_action_jump(&ift_model, &spots, action, &next, &next_bond);
                     }
                     apply_corporate_action_jump(
-                        contract,
-                        ratio_before,
                         action,
                         event.cash_amount,
                         &spots,
@@ -3264,18 +3054,23 @@ fn price_afv_pde_core(
     })
 }
 
+fn interpolation_indices(grid: &[f64], x: f64) -> (usize, usize) {
+    if x >= grid[grid.len() - 1] {
+        (grid.len() - 1, grid.len() - 1)
+    } else {
+        let upper = grid.partition_point(|node| *node < x);
+        (upper.saturating_sub(1), upper)
+    }
+}
+
 fn interpolate_grid(grid: &[f64], values: &[f64], x: f64) -> f64 {
     if grid.is_empty() || values.is_empty() || grid.len() != values.len() {
         return 0.0;
     }
-    let upper = grid.partition_point(|node| *node < x);
-    if upper == 0 {
-        return values[0];
+    let (lower, upper) = interpolation_indices(grid, x);
+    if lower == upper {
+        return values[lower];
     }
-    if upper >= grid.len() {
-        return values[values.len() - 1];
-    }
-    let lower = upper - 1;
     let span = grid[upper] - grid[lower];
     if span <= 0.0 || !span.is_finite() {
         return values[lower];
@@ -3332,19 +3127,6 @@ fn pde_time_grid(
     times
 }
 
-fn date_at_time(contract: &ResolvedConvertibleBond, time: f64) -> Option<ql_time::Date> {
-    let times = &contract.event_grid.times;
-    let index = times.partition_point(|candidate| *candidate < time - 1e-10);
-    [index, index.saturating_sub(1)]
-        .into_iter()
-        .find(|&i| {
-            times
-                .get(i)
-                .is_some_and(|candidate| (*candidate - time).abs() < 1e-10)
-        })
-        .and_then(|i| contract.event_grid.dates.get(i).copied())
-}
-
 pub(crate) fn continuation_action(kind: &EventKind) -> Option<&CorporateAction> {
     match kind {
         EventKind::CorporateAction(action)
@@ -3368,26 +3150,15 @@ pub(crate) fn apply_corporate_action_jumps(
     values: &mut [f64],
     bonds: &mut [f64],
 ) {
-    let ratio_before = conversion_terms_at(contract, Some(date), false).1;
     // Pullbacks compose in the reverse of the resolved forward event order.
     for event in contract.events_on(date).iter().rev() {
         if let Some(action) = continuation_action(&event.kind) {
-            apply_corporate_action_jump(
-                contract,
-                ratio_before,
-                action,
-                event.cash_amount,
-                spots,
-                values,
-                bonds,
-            );
+            apply_corporate_action_jump(action, event.cash_amount, spots, values, bonds);
         }
     }
 }
 
 pub(crate) fn apply_corporate_action_jump(
-    contract: &ResolvedConvertibleBond,
-    ratio_before: f64,
     action: &CorporateAction,
     cash: f64,
     spots: &[f64],
@@ -3397,15 +3168,13 @@ pub(crate) fn apply_corporate_action_jump(
     let old_v = values.to_vec();
     let old_b = bonds.to_vec();
     for (i, spot) in spots.iter().enumerate() {
-        let target = adjusted_equity_terms(&contract.spec, ratio_before, *spot, action)
-            .0
-            .clamp(spots[0], spots[spots.len() - 1]);
+        let target = corporate_action_spot(*spot, action);
         values[i] = interpolate_grid(spots, &old_v, target) + cash;
         bonds[i] = interpolate_grid(spots, &old_b, target) + cash;
     }
 }
 
-fn apply_ex_dividend_jump(
+pub(crate) fn apply_ex_dividend_jump(
     values: &mut [f64],
     bonds: &mut [f64],
     scratch_values: &mut [f64],
@@ -3442,6 +3211,59 @@ fn apply_ex_dividend_jump(
     }
 }
 
+fn uniform_log_operator<T: Real>(
+    diffusion: T,
+    advection: T,
+    drift_dx: T,
+    rf: T,
+    hazard: T,
+) -> (T, T, T) {
+    if advection.val().abs() <= diffusion.val() {
+        (
+            diffusion - advection,
+            diffusion + advection,
+            -diffusion * 2.0 - rf - hazard,
+        )
+    } else if drift_dx.val() >= 0.0 {
+        (
+            diffusion,
+            diffusion + drift_dx,
+            -diffusion * 2.0 - drift_dx - rf - hazard,
+        )
+    } else {
+        (
+            diffusion - drift_dx,
+            diffusion,
+            -diffusion * 2.0 + drift_dx - rf - hazard,
+        )
+    }
+}
+
+// Lower/diagonal/upper matrix entries and the explicit boundary multiplier.
+fn boundary_row<T: Real>(
+    policy: AfvBoundaryPolicy,
+    lower_edge: bool,
+    theta_dt: f64,
+    explicit_dt: f64,
+    discount: T,
+) -> (T, T, T, T) {
+    match policy {
+        AfvBoundaryPolicy::Absorbing => (T::zero(), T::one(), T::zero(), T::zero()),
+        AfvBoundaryPolicy::Reflecting => (
+            T::from_f64(if lower_edge { 0.0 } else { -1.0 }),
+            T::one(),
+            T::from_f64(if lower_edge { -1.0 } else { 0.0 }),
+            T::zero(),
+        ),
+        AfvBoundaryPolicy::Asymptotic => (
+            T::zero(),
+            T::one() + discount * theta_dt,
+            T::zero(),
+            T::one() - discount * explicit_dt,
+        ),
+    }
+}
+
 fn solve_tridiagonal_factor(
     lower: &[f64],
     diagonal: &mut [f64],
@@ -3469,7 +3291,6 @@ fn solve_tridiagonal_factor(
     let inv_first = 1.0 / first;
     diagonal[0] = inv_first;
     c_prime[0] = upper[0] * inv_first;
-    d_prime[0] = rhs[0] * inv_first;
     for i in 1..n {
         let denominator = diagonal[i] - lower[i] * c_prime[i - 1];
         if !denominator.is_finite() || denominator.abs() < 1e-14 {
@@ -3478,16 +3299,8 @@ fn solve_tridiagonal_factor(
         let inv_denom = 1.0 / denominator;
         diagonal[i] = inv_denom;
         c_prime[i] = if i + 1 < n { upper[i] * inv_denom } else { 0.0 };
-        d_prime[i] = (rhs[i] - lower[i] * d_prime[i - 1]) * inv_denom;
     }
-    result[n - 1] = d_prime[n - 1];
-    for i in (0..n - 1).rev() {
-        result[i] = d_prime[i] - c_prime[i] * result[i + 1];
-    }
-    if result.iter().any(|value| !value.is_finite()) {
-        return Err(CbPricingError::NonFiniteResult);
-    }
-    Ok(())
+    solve_tridiagonal_rhs(lower, diagonal, rhs, c_prime, d_prime, result)
 }
 
 fn solve_tridiagonal_rhs(
@@ -3953,7 +3766,7 @@ fn heston_core_price(
                 .borrow_rate(mid_time)
                 .map_err(CbPricingError::Market)?
         };
-        let date = date_at_time(contract, left_time);
+        let date = contract.event_date_at_time(left_time);
         let terms_after = date
             .map(|event_date| conversion_terms_at(contract, Some(event_date), true))
             .unwrap_or((contract.state.conversion_price, initial_ratio));
@@ -5039,7 +4852,7 @@ fn coupled_clause_core(
                 }
             }
         }
-        let event_date = date_at_time(contract, t).filter(|_| t > 0.0);
+        let event_date = contract.event_date_at_time(t).filter(|_| t > 0.0);
         if let Some(event) = event_date.and_then(|date| {
             contract
                 .events_on(date)

@@ -56,6 +56,344 @@ use ql_time::{BusinessDayConvention, Date};
 mod trigger_observations;
 
 #[test]
+fn second_pass_calendar_rejects_unrepresentable_masks_before_allocation() {
+    for (valid_from, valid_to) in [
+        (Date::MIN, Date::MAX),
+        (Date::MAX.add_days(-1), Date::MAX),
+        (
+            ql_time::BitsetCalendar::START.add_days(-1),
+            ql_time::BitsetCalendar::START,
+        ),
+        (
+            ql_time::BitsetCalendar::END,
+            ql_time::BitsetCalendar::END.add_days(1),
+        ),
+    ] {
+        let version = CalendarVersion {
+            id: "out-of-range".into(),
+            venue: Venue::Sse,
+            valid_from,
+            valid_to,
+            release_date: valid_from,
+            revision: 1,
+            source: "test".into(),
+        };
+        assert!(version.validate().is_err());
+        assert!(ChinaExchangeCalendar::from_version(version.clone()).is_err());
+        assert!(ChinaExchangeCalendar::from_released_snapshot(version, &[], &[]).is_err());
+    }
+    for date in [ql_time::BitsetCalendar::START, ql_time::BitsetCalendar::END] {
+        let version = CalendarVersion {
+            id: "covered-endpoint".into(),
+            venue: Venue::Sse,
+            valid_from: date,
+            valid_to: date,
+            release_date: date,
+            revision: 1,
+            source: "test".into(),
+        };
+        assert!(version.validate().is_ok());
+        assert!(ChinaExchangeCalendar::from_version(version.clone()).is_ok());
+        assert!(ChinaExchangeCalendar::from_released_snapshot(version, &[], &[]).is_ok());
+    }
+}
+
+#[test]
+fn second_pass_lsmc_put_interpolation_never_reuses_an_expired_window() {
+    let valuation = Date::from_ymd(2024, 1, 8).unwrap();
+    let mut spec = hand_spec();
+    spec.maturity_date = Date::from_ymd(2024, 1, 16).unwrap();
+    spec.conversion.window_end = spec.maturity_date;
+    spec.transfer_restrictions.restricted = true;
+    spec.maturity_redemption_pct = 90.0;
+    spec.holder_puts = vec![
+        HolderPutWindow {
+            start_date: Date::from_ymd(2024, 1, 4).unwrap(),
+            end_date: Date::from_ymd(2024, 1, 5).unwrap(),
+            price: 200.0,
+            notice_days: 0,
+            clean_price: false,
+            trigger: None,
+        },
+        HolderPutWindow {
+            start_date: Date::from_ymd(2024, 1, 13).unwrap(),
+            end_date: Date::from_ymd(2024, 1, 15).unwrap(),
+            price: 100.0,
+            notice_days: 0,
+            clean_price: false,
+            trigger: None,
+        },
+    ];
+    let mut market = fixture_market(0.0);
+    market.valuation_date = valuation;
+    market.discount_curve.reference_date = valuation;
+    market.discount_curve.discounts.fill(1.0);
+    market.credit_curve.as_mut().unwrap().reference_date = valuation;
+    market.credit_curve.as_mut().unwrap().hazard_rates.fill(0.0);
+    market.equity_surface.as_mut().unwrap().valuation_date = valuation;
+    let price = |spec: ConvertibleBondSpec| {
+        let contract = resolve_contract(
+            spec.validate().unwrap(),
+            &ChinaExchangeCalendar::sse_2024().unwrap(),
+            valuation,
+            None,
+        )
+        .unwrap();
+        price_lsmc_cb(
+            &contract,
+            &market,
+            &LsmcConfig {
+                num_paths: 64,
+                steps_per_year: 365,
+                basis_degree: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .total_price
+    };
+    let actual = price(spec.clone());
+    spec.holder_puts.remove(0);
+    let baseline = price(spec);
+    assert!((baseline - 100.0).abs() < 1e-12);
+    assert!(
+        (actual - baseline).abs() < 1e-12,
+        "with expired={actual}, baseline={baseline}"
+    );
+}
+
+#[test]
+fn second_pass_clean_exercise_accrual_scales_once_with_partial_redemption() {
+    let exercise = Date::from_ymd(2024, 10, 8).unwrap();
+    for redemption_date in [
+        Date::from_ymd(2024, 8, 1).unwrap(),
+        Date::from_ymd(2024, 11, 1).unwrap(),
+    ] {
+        let mut spec = fixture_spec();
+        spec.resets.clear();
+        spec.corporate_actions = vec![CorporateAction::PartialRedemption {
+            effective_date: redemption_date,
+            fraction: 0.5,
+            source_id: "half-principal".into(),
+        }];
+        spec.issuer_calls[0].start_date = exercise;
+        spec.issuer_calls[0].end_date = exercise;
+        spec.holder_puts[0].start_date = exercise;
+        spec.holder_puts[0].end_date = exercise;
+        let unscaled = resolve_coupons(
+            &spec.clone().validate().unwrap(),
+            &ChinaExchangeCalendar::sse_2024().unwrap(),
+        )
+        .unwrap();
+        let accrued = ccb::exercise_accrued_amount(&unscaled, exercise, 100.0);
+        let principal_scale = if redemption_date < exercise { 0.5 } else { 1.0 };
+        let clean = cycle3_resolve(spec.clone());
+        spec.issuer_calls[0].clean_price = false;
+        spec.holder_puts[0].clean_price = false;
+        let dirty = cycle3_resolve(spec);
+        assert_eq!(clean.events_on(exercise).len(), 2);
+        assert_eq!(dirty.events_on(exercise).len(), 2);
+        for (clean, dirty) in clean
+            .events_on(exercise)
+            .iter()
+            .zip(dirty.events_on(exercise))
+        {
+            if matches!(
+                clean.kind,
+                ccb::EventKind::IssuerCall { .. } | ccb::EventKind::HolderPut { .. }
+            ) {
+                assert!(
+                    (clean.cash_amount - dirty.cash_amount - principal_scale * accrued).abs()
+                        < 1e-12
+                );
+            }
+        }
+        assert_eq!(clean.coupon_amounts[1], unscaled[1].amount.unwrap() * 0.5);
+    }
+}
+
+#[test]
+fn second_pass_rounding_large_finite_values_does_not_overflow() {
+    for value in [f64::MAX, -f64::MAX, 1e200, -1e200] {
+        for decimals in [0, 2, 100, 255] {
+            assert_eq!(ccb::round_half_up_decimals(value, decimals), value);
+        }
+    }
+    assert_eq!(ccb::round_half_up_decimals(1.235, 2), 1.24);
+    assert_eq!(ccb::round_half_up_decimals(-1.235, 2), -1.24);
+}
+
+#[test]
+fn second_pass_theta_rolls_past_last_discount_pillar_without_reversing_rates() {
+    let mut spec = hand_spec();
+    spec.transfer_restrictions.restricted = true;
+    let contract = cycle3_resolve(spec);
+    for rate in [-0.03_f64, 0.04] {
+        let mut market = fixture_market(0.0);
+        market.discount_curve.times = vec![1.0 / 365.0];
+        market.discount_curve.discounts = vec![(-rate / 365.0).exp()];
+        market.credit_curve.as_mut().unwrap().hazard_rates.fill(0.0);
+        let request = CbPricingRequest {
+            model: CbModel::TfLattice(TfLatticeConfig {
+                include_convergence: false,
+                ..Default::default()
+            }),
+            risk: RiskRequest {
+                theta_days: 2.0,
+                ..Default::default()
+            },
+            diagnostics: DiagnosticsRequest {
+                include_convergence: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let report = ccb::decompose_cb_theta(&contract, &market, &request).unwrap();
+        let expected = report.base_model_price * (rate * 2.0 / 365.0).exp();
+        assert!(
+            (report.shifted_model_price - expected).abs() < 1e-9,
+            "rate={rate}: actual={} expected={expected}",
+            report.shifted_model_price
+        );
+        assert!(report.curve_rolldown_pnl.abs() < 1e-9);
+    }
+}
+
+#[test]
+fn second_pass_shared_afv_stencils_preserve_constant_local_models_and_tangents() {
+    let contract = cycle3_resolve(hand_spec());
+    let request = DiagnosticsRequest {
+        include_convergence: false,
+        ..Default::default()
+    };
+    for sigma in [0.0, 0.03, 0.3] {
+        for rate in [-0.08, 0.08] {
+            let mut market = fixture_market(sigma);
+            market.spot = 9.73;
+            market.equity_surface.as_mut().unwrap().spot = market.spot;
+            market.equity_smile = Some(ccb::EquityVolSmileSource::Flat(sigma));
+            for (time, discount) in market
+                .discount_curve
+                .times
+                .iter()
+                .zip(&mut market.discount_curve.discounts)
+            {
+                *discount = (-rate * time).exp();
+            }
+            for boundary in [
+                ccb::AfvBoundaryPolicy::Asymptotic,
+                ccb::AfvBoundaryPolicy::Absorbing,
+                ccb::AfvBoundaryPolicy::Reflecting,
+            ] {
+                let config = AfvPdeConfig {
+                    spot_nodes: 41,
+                    time_steps: 48,
+                    log_half_width: 0.6,
+                    smoothing_width: 0.0,
+                    fallback_to_implicit: false,
+                    boundary_policy: boundary,
+                    ..Default::default()
+                };
+                let uniform = price_afv_pde(&contract, &market, &config, &request).unwrap();
+                let config = AfvPdeConfig {
+                    use_volatility_smile: true,
+                    ..config
+                };
+                let local =
+                    ccb::price_afv_pde_with_ift_greeks(&contract, &market, &config, &request)
+                        .unwrap();
+                assert!((uniform.total_price - local.pde_result.total_price).abs() < 1e-10);
+                assert!((uniform.bond_floor - local.pde_result.bond_floor).abs() < 1e-10);
+                for (lane, tangent) in [(0, local.delta), (2, local.rho), (3, local.omicron_credit)]
+                {
+                    let bump = 1e-6;
+                    let (up, down) =
+                        afv_bump_pair(&contract, &market, &config, &request, lane, bump);
+                    let fd = (up.total_price - down.total_price) / (2.0 * bump);
+                    assert!(
+                        (tangent - fd).abs() < 2e-4 * (1.0 + fd.abs()),
+                        "sigma={sigma} rate={rate} boundary={boundary:?} lane={lane}: tangent={tangent} fd={fd}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn second_pass_multi_quote_volatility_preserves_each_quote_convention() {
+    let (contract, market, config) = goal2_ift_fixture();
+    let model = CbModel::AfvPde(config);
+    let request = DiagnosticsRequest {
+        include_convergence: false,
+        ..Default::default()
+    };
+    let mut target_market = market.clone();
+    target_market
+        .equity_surface
+        .as_mut()
+        .unwrap()
+        .flat_volatility = 0.32;
+    let target_dirty = price_afv_pde(&contract, &target_market, &config, &request)
+        .unwrap()
+        .total_price;
+    for convention in [
+        QuoteConvention::CleanPrice,
+        QuoteConvention::DirtyPrice,
+        QuoteConvention::Yield,
+        QuoteConvention::Oas,
+    ] {
+        let target = if convention == QuoteConvention::Oas {
+            0.002
+        } else {
+            model_quote_value_with_market(&contract, &target_market, target_dirty, convention)
+                .unwrap()
+        };
+        let quote = CalibrationQuote {
+            target,
+            bid: None,
+            ask: None,
+            weight: 1.0,
+            convention,
+            stale: false,
+            limit_hit: false,
+        };
+        let objective = CbCalibrationObjective {
+            convention,
+            ..Default::default()
+        };
+        let single =
+            CbCalibrator::implied_volatility(&contract, &market, model, &quote, &objective)
+                .unwrap();
+        let multi = CbCalibrator::implied_volatility_quotes(
+            &contract,
+            &market,
+            model,
+            &[
+                quote,
+                CalibrationQuote {
+                    weight: 2.0,
+                    ..quote
+                },
+            ],
+            &objective,
+        )
+        .unwrap();
+        assert!(
+            (single.parameter - multi.parameter).abs() < 1e-8,
+            "{convention:?}"
+        );
+        assert!((single.model_price - multi.model_price).abs() < 1e-8);
+        assert_eq!(multi.diagnostics.residuals.len(), 2);
+        assert_eq!(
+            multi.diagnostics.residuals[0],
+            multi.diagnostics.residuals[1]
+        );
+        assert!(multi.residual.abs() < 1e-8);
+    }
+}
+
+#[test]
 fn schema_is_explicit() {
     assert_eq!(CB_SCHEMA_VERSION, "cb-schema/v1");
 }
@@ -1566,25 +1904,26 @@ fn historical_replay_applies_actions_without_look_ahead() {
 }
 
 fn fixture_market(volatility: f64) -> ccb::ConvertibleMarketSnapshot {
+    let valuation = Date::from_ymd(2024, 1, 3).expect("valuation");
     ccb::ConvertibleMarketSnapshot::try_new(
-        Date::from_ymd(2024, 1, 3).expect("valuation"),
+        valuation,
         Venue::Sse,
         Currency::Cny,
         DiscountCurveSnapshot {
-            reference_date: Date::from_ymd(2024, 1, 3).expect("reference"),
+            reference_date: valuation,
             times: vec![0.5, 1.0, 2.0],
             discounts: vec![0.985, 0.965, 0.93],
             extrapolation: CurveExtrapolation::FlatForward,
         },
         Some(CreditCurveSnapshot {
-            reference_date: Date::from_ymd(2024, 1, 3).expect("reference"),
+            reference_date: valuation,
             pillar_times: vec![0.5, 1.0, 2.0],
             hazard_rates: vec![0.02, 0.025, 0.03],
             recovery_rate: 0.4,
             extrapolation: CurveExtrapolation::FlatForward,
         }),
         Some(EquityVolSnapshot {
-            valuation_date: Date::from_ymd(2024, 1, 3).expect("valuation"),
+            valuation_date: valuation,
             spot: 10.0,
             flat_volatility: volatility,
             min_time: 0.0,
@@ -3194,43 +3533,16 @@ fn mandatory_conversion_terms_percs_decs_across_engines_and_clause_lifecycle_sol
 }
 
 fn hand_spec() -> ConvertibleBondSpec {
-    let d = |year, month, day| Date::from_ymd(year, month, day).expect("fixture date");
-    ConvertibleBondSpec {
-        schema_version: CbSchemaVersion::default(),
-        id: InstrumentId::new("hand-case").expect("id"),
-        venue: Venue::Sse,
-        currency: Currency::Cny,
-        instrument_class: InstrumentClass::PublicOffering,
-        credit_support: CreditSupport::default(),
-        transfer_restrictions: Default::default(),
-        conversion_settlement: ConversionSettlementTerms::default(),
-        face_per_unit: 100.0,
-        issue_date: d(2024, 1, 2),
-        accrual_start_date: None,
-        listing_date: d(2024, 1, 3),
-        maturity_date: d(2025, 1, 2),
-        coupons: Vec::new(),
-        conversion: ConversionTerms {
-            window_start: d(2024, 1, 3),
-            window_end: d(2025, 1, 2),
-            initial_ratio: 10.0,
-            initial_price: 10.0,
-            minimum_units: 1.0,
-            fractional_cash_in_lieu: true,
-            settlement_lag_days: 0,
-            accrued_interest: false,
-            mandatory_conversion_date: None,
-            suspension_windows: Vec::new(),
-        },
-        issuer_calls: Vec::new(),
-        holder_puts: Vec::new(),
-        resets: Vec::new(),
-        make_whole: None,
-        corporate_actions: Vec::new(),
-        default_terms: DefaultTerms::default(),
-        maturity_redemption_pct: 100.0,
-        final_coupon_included_in_redemption: false,
-    }
+    let mut spec = fixture_spec();
+    spec.id = InstrumentId::new("hand-case").expect("id");
+    spec.coupons.clear();
+    spec.conversion.window_start = spec.listing_date;
+    spec.conversion.window_end = spec.maturity_date;
+    spec.issuer_calls.clear();
+    spec.holder_puts.clear();
+    spec.resets.clear();
+    spec.corporate_actions.clear();
+    spec
 }
 
 fn price_hand_case(
@@ -59871,6 +60183,26 @@ fn pillar_ift_bump(
     m
 }
 
+fn afv_bump_pair(
+    contract: &ccb::ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    config: &AfvPdeConfig,
+    request: &DiagnosticsRequest,
+    lane: usize,
+    bump: f64,
+) -> (ccb::AfvPdeResult, ccb::AfvPdeResult) {
+    let price = |shift| {
+        price_afv_pde(
+            contract,
+            &pillar_ift_bump(market, lane, shift),
+            config,
+            request,
+        )
+        .unwrap()
+    };
+    (price(bump), price(-bump))
+}
+
 #[test]
 fn afv_ift_primal_and_tangents_match_central_differences() {
     let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
@@ -59940,20 +60272,7 @@ fn afv_ift_primal_and_tangents_match_central_differences() {
         assert!(report.bond_floor_rho < 0.0 && report.bond_floor_omicron < 0.0);
         for lane in 0..5 {
             let bump = if lane == 0 { 1e-4 } else { 1e-5 };
-            let up = price_afv_pde(
-                &contract,
-                &pillar_ift_bump(&market, lane, bump),
-                &config,
-                &request,
-            )
-            .unwrap();
-            let down = price_afv_pde(
-                &contract,
-                &pillar_ift_bump(&market, lane, -bump),
-                &config,
-                &request,
-            )
-            .unwrap();
+            let (up, down) = afv_bump_pair(&contract, &market, &config, &request, lane, bump);
             let fd = (up.total_price - down.total_price) / (2.0 * bump);
             assert!(
                 (greeks[lane] - fd).abs() < 2e-3 * (1.0 + fd.abs()),
@@ -60033,20 +60352,7 @@ fn afv_ift_jump_notice_and_boundary_chain_rules() {
         .enumerate()
         {
             let bump = 1e-5;
-            let up = price_afv_pde(
-                &contract,
-                &pillar_ift_bump(&market, lane, bump),
-                &config,
-                &request,
-            )
-            .unwrap();
-            let down = price_afv_pde(
-                &contract,
-                &pillar_ift_bump(&market, lane, -bump),
-                &config,
-                &request,
-            )
-            .unwrap();
+            let (up, down) = afv_bump_pair(&contract, &market, &config, &request, lane, bump);
             let fd = (up.total_price - down.total_price) / (2.0 * bump);
             assert!(
                 (tangent - fd).abs() < 3e-3 * (1.0 + fd.abs()),
@@ -60336,20 +60642,7 @@ fn afv_ift_smile_quanto_and_equity_default_sources() {
         .enumerate()
         {
             let bump = 1e-5;
-            let up = price_afv_pde(
-                &contract,
-                &pillar_ift_bump(&market, lane, bump),
-                &config,
-                &request,
-            )
-            .unwrap();
-            let down = price_afv_pde(
-                &contract,
-                &pillar_ift_bump(&market, lane, -bump),
-                &config,
-                &request,
-            )
-            .unwrap();
+            let (up, down) = afv_bump_pair(&contract, &market, &config, &request, lane, bump);
             let fd = (up.total_price - down.total_price) / (2.0 * bump);
             assert!(
                 (tangent - fd).abs() < 3e-3 * (1.0 + fd.abs()),
@@ -61801,20 +62094,7 @@ fn adversarial_notice_option_premium_does_not_extinguish_cash() {
             );
         }
         let bump = 1e-5;
-        let up = price_afv_pde(
-            &contract,
-            &pillar_ift_bump(&market, 2, bump),
-            &config,
-            &diagnostics,
-        )
-        .unwrap();
-        let down = price_afv_pde(
-            &contract,
-            &pillar_ift_bump(&market, 2, -bump),
-            &config,
-            &diagnostics,
-        )
-        .unwrap();
+        let (up, down) = afv_bump_pair(&contract, &market, &config, &diagnostics, 2, bump);
         assert!(
             (afv.bond_floor_rho - (up.bond_floor - down.bond_floor) / (2.0 * bump)).abs() < 1e-3
         );

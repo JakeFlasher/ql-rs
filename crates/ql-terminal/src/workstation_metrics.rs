@@ -10,7 +10,7 @@ use crate::live_metrics::{
     monotone_convex_clark_saccr_rvol_cartea_live_metric, range2, range3,
 };
 use crate::prelude::*;
-use crate::workstation::{ChartCacheEntry, ScenarioFrameCacheEntry};
+use crate::workstation::{CONVERTIBLE_TRADE_ID, ChartCacheEntry, ScenarioFrameCacheEntry};
 use crate::{
     ChartMode, DeskWorkstation, ScenarioKind, TabId, WorkstationFrameData, render_diverging_bar,
     render_sparkline,
@@ -18344,6 +18344,10 @@ impl DeskWorkstation {
     pub fn step_tick(&mut self) -> WorkstationFrameData {
         self.tick += 1;
         let market = self.scenario_market();
+        let start = Instant::now();
+        let summary = self.evaluate_scenario_portfolio(&market);
+        let elapsed = start.elapsed().as_secs_f64() * 1e6;
+        // Keep the public DAG current even when reusing a cached scenario frame.
         // Stressed scenarios are market-invariant across ticks.  Reuse the
         // fully evaluated frame and only update presentation-time fields;
         // Normal intentionally carries a tiny spot drift and therefore does
@@ -18354,20 +18358,17 @@ impl DeskWorkstation {
         }) {
             let mut frame = cached.frame.clone();
             let prev = self.npv_history.last().copied().unwrap_or(frame.total_npv);
-            self.last_summary = cached.summary.clone();
+            self.last_summary = summary.clone();
             frame.tick = self.tick;
             frame.chart_mode = self.chart_mode;
-            frame.eval_micros = 0.0;
+            frame.eval_micros = elapsed;
             frame.intraday_pnl = frame.total_npv - prev;
-            frame.dag_recomputed_trades = 0;
-            frame.dag_curves_rebuilt = false;
+            frame.dag_recomputed_trades = summary.last_trade_recomputes;
+            frame.dag_curves_rebuilt = summary.last_curve_recomputes > 0;
             self.npv_history.push(frame.total_npv);
             self.refresh_chart(&frame);
             return frame;
         }
-        let start = Instant::now();
-        let summary = self.dag.evaluate_portfolio(&market, &self.trades);
-        let elapsed = start.elapsed().as_secs_f64() * 1e6;
         let (credit_raw, jtd, _, cds_npv) = self.credit_metrics(&market, self.scenario);
         let (cva, dva, fva) = self.xva_metrics(&market, self.scenario);
         let mva = self.mva_metric(&market);
@@ -20204,7 +20205,7 @@ impl DeskWorkstation {
             (
                 "CONV-5Y-SHOUT".to_string(),
                 self.dag
-                    .cached_trade_valuation(6)
+                    .cached_trade_valuation(CONVERTIBLE_TRADE_ID)
                     .expect("live convertible")
                     .npv,
                 "Dual2 + IFT".to_string(),
@@ -20419,7 +20420,6 @@ impl DeskWorkstation {
             scenario: self.scenario,
             market,
             frame: frame.clone(),
-            summary: summary.clone(),
         });
         frame
     }

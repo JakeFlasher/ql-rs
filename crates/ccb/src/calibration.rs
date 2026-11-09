@@ -231,12 +231,8 @@ impl CbCalibrator {
             0.5,
             "calibration objective returned a non-finite value",
         )?;
-        let model_price = try_price_cb(
-            contract,
-            &apply_oas_shift(market, parameter, objective.oas_shift_mode),
-            &base_request,
-        )?
-        .model_price;
+        let calibrated_market = apply_oas_shift(market, parameter, objective.oas_shift_mode);
+        let model_price = try_price_cb(contract, &calibrated_market, &base_request)?.model_price;
         let residual = quotes
             .iter()
             .map(|quote| {
@@ -244,7 +240,7 @@ impl CbCalibrator {
                     QuoteConvention::Oas => parameter,
                     _ => model_quote_value_with_market(
                         contract,
-                        &apply_oas_shift(market, parameter, objective.oas_shift_mode),
+                        &calibrated_market,
                         model_price,
                         quote.convention,
                     )
@@ -270,7 +266,7 @@ impl CbCalibrator {
                             QuoteConvention::Oas => parameter,
                             _ => model_quote_value_with_market(
                                 contract,
-                                &apply_oas_shift(market, parameter, objective.oas_shift_mode),
+                                &calibrated_market,
                                 model_price,
                                 quote.convention,
                             )
@@ -410,44 +406,55 @@ impl CbCalibrator {
         }
         let base_request = calibration_pricing_request(model);
         let base_dirty = try_price_cb(contract, market, &base_request)?.model_price;
-        let mut objective_fn = |volatility: f64| {
+        let targets = quotes
+            .iter()
+            .map(|quote| {
+                if quote.convention == QuoteConvention::Oas {
+                    let shifted = apply_oas_shift(market, quote.target, objective.oas_shift_mode);
+                    try_price_cb(contract, &shifted, &base_request)
+                        .map(|report| report.model_price)
+                        .unwrap_or(f64::NAN)
+                } else {
+                    quote.target
+                }
+            })
+            .collect::<Vec<_>>();
+        let residuals = |bumped: &ConvertibleMarketSnapshot, dirty| {
             quotes
                 .iter()
-                .map(|quote| {
-                    let bumped = bump_volatility(market, volatility);
-                    let residual = try_price_cb(contract, &bumped, &base_request)
-                        .ok()
-                        .and_then(|report| {
-                            if quote.convention == QuoteConvention::Oas {
-                                let quote_market =
-                                    apply_oas_shift(market, quote.target, objective.oas_shift_mode);
-                                try_price_cb(contract, &quote_market, &base_request)
-                                    .ok()
-                                    .map(|target_report| {
-                                        report.model_price - target_report.model_price
-                                    })
-                            } else {
-                                model_quote_value_with_market(
-                                    contract,
-                                    &bumped,
-                                    report.model_price,
-                                    quote.convention,
-                                )
-                                .ok()
-                                .map(|model| model - quote.target)
-                            }
-                        })
-                        .unwrap_or(f64::NAN);
-                    robust_weighted_residual(residual, quote, objective)
+                .zip(&targets)
+                .map(|(quote, target)| {
+                    let value = if quote.convention == QuoteConvention::Oas {
+                        dirty
+                    } else {
+                        model_quote_value_with_market(contract, bumped, dirty, quote.convention)
+                            .unwrap_or(f64::NAN)
+                    };
+                    value - target
                 })
+                .collect::<Vec<_>>()
+        };
+        let weighted_residual = |residuals: &[f64]| {
+            residuals
+                .iter()
+                .zip(quotes)
+                .map(|(residual, quote)| robust_weighted_residual(*residual, quote, objective))
                 .sum::<f64>()
                 / quotes.len() as f64
+        };
+        let mut objective_fn = |volatility: f64| {
+            let bumped = bump_volatility(market, volatility);
+            let price = try_price_cb(contract, &bumped, &base_request)
+                .map(|report| report.model_price)
+                .unwrap_or(f64::NAN);
+            weighted_residual(&residuals(&bumped, price))
         };
         let base_volatility = market
             .equity_surface
             .as_ref()
             .map_or(0.0, |surface| surface.flat_volatility);
-        let zero = objective_fn(base_volatility);
+        let base_residuals = residuals(market, base_dirty);
+        let zero = weighted_residual(&base_residuals);
         if zero.is_finite() && zero.abs() <= 1e-10 {
             return Ok(CalibrationResult {
                 parameter: base_volatility,
@@ -458,29 +465,7 @@ impl CbCalibrator {
                     quote_count: quotes.len(),
                     jacobian_rank: 1,
                     condition_number: 1.0,
-                    residuals: quotes
-                        .iter()
-                        .map(|quote| {
-                            if quote.convention == QuoteConvention::Oas {
-                                let quote_market =
-                                    apply_oas_shift(market, quote.target, objective.oas_shift_mode);
-                                let target_dirty =
-                                    try_price_cb(contract, &quote_market, &base_request)
-                                        .map(|report| report.model_price)
-                                        .unwrap_or(f64::NAN);
-                                base_dirty - target_dirty
-                            } else {
-                                model_quote_value_with_market(
-                                    contract,
-                                    market,
-                                    base_dirty,
-                                    quote.convention,
-                                )
-                                .unwrap_or(f64::NAN)
-                                    - quote.target
-                            }
-                        })
-                        .collect(),
+                    residuals: base_residuals,
                     message: "quotes already match base model".into(),
                 },
             });
@@ -491,38 +476,10 @@ impl CbCalibrator {
             3.0,
             "volatility objective returned a non-finite value",
         )?;
-        let model_price =
-            try_price_cb(contract, &bump_volatility(market, parameter), &base_request)?.model_price;
-        let residual = quotes
-            .iter()
-            .map(|quote| {
-                let (model_value, target) = if quote.convention == QuoteConvention::Oas {
-                    let quote_market =
-                        apply_oas_shift(market, quote.target, objective.oas_shift_mode);
-                    let bumped_price =
-                        try_price_cb(contract, &bump_volatility(market, parameter), &base_request)
-                            .map(|report| report.model_price)
-                            .unwrap_or(f64::NAN);
-                    let target_price = try_price_cb(contract, &quote_market, &base_request)
-                        .map(|report| report.model_price)
-                        .unwrap_or(f64::NAN);
-                    (bumped_price, target_price)
-                } else {
-                    (
-                        model_quote_value_with_market(
-                            contract,
-                            &bump_volatility(market, parameter),
-                            model_price,
-                            quote.convention,
-                        )
-                        .unwrap_or(f64::NAN),
-                        quote.target,
-                    )
-                };
-                robust_weighted_residual(model_value - target, quote, objective)
-            })
-            .sum::<f64>()
-            / quotes.len() as f64;
+        let bumped = bump_volatility(market, parameter);
+        let model_price = try_price_cb(contract, &bumped, &base_request)?.model_price;
+        let residuals = residuals(&bumped, model_price);
+        let residual = weighted_residual(&residuals);
         Ok(CalibrationResult {
             parameter,
             model_price,
@@ -532,35 +489,7 @@ impl CbCalibrator {
                 quote_count: quotes.len(),
                 jacobian_rank: 1,
                 condition_number: (high - low).abs().recip().min(1e12),
-                residuals: quotes
-                    .iter()
-                    .map(|quote| {
-                        if quote.convention == QuoteConvention::Oas {
-                            let quote_market =
-                                apply_oas_shift(market, quote.target, objective.oas_shift_mode);
-                            let bumped_price = try_price_cb(
-                                contract,
-                                &bump_volatility(market, parameter),
-                                &base_request,
-                            )
-                            .map(|report| report.model_price)
-                            .unwrap_or(f64::NAN);
-                            let target_price = try_price_cb(contract, &quote_market, &base_request)
-                                .map(|report| report.model_price)
-                                .unwrap_or(f64::NAN);
-                            bumped_price - target_price
-                        } else {
-                            model_quote_value_with_market(
-                                contract,
-                                &bump_volatility(market, parameter),
-                                model_price,
-                                quote.convention,
-                            )
-                            .unwrap_or(f64::NAN)
-                                - quote.target
-                        }
-                    })
-                    .collect(),
+                residuals,
                 message: "multi-quote implied volatility solved with bracketed root".into(),
             },
         })

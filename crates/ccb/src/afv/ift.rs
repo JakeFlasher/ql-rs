@@ -1,6 +1,7 @@
 //! Forward-mode differentiation of local AFV coefficients and projections.
 //! Linear-system tangents use the primal factors, not additional PDE solves.
 use super::*;
+use crate::resolve::corporate_action_spot;
 use ql_ad::{Dual, Real};
 
 type Jet = Dual<5>;
@@ -34,29 +35,11 @@ fn smooth_heaviside_weight(difference: f64, width: f64) -> f64 {
     }
 }
 
-fn corporate_action_slope(action: &CorporateAction, spot: f64, adjusted_spot: f64) -> f64 {
-    match action {
-        CorporateAction::Dividend {
-            amount_per_share, ..
-        } => f64::from(spot > *amount_per_share),
-        CorporateAction::EquityDistribution {
-            bonus_share_rate,
-            new_share_rate,
-            ..
-        } => {
-            if adjusted_spot > 0.0 {
-                1.0 / (1.0 + bonus_share_rate + new_share_rate)
-            } else {
-                0.0
-            }
-        }
-        CorporateAction::RightsIssue { rights_ratio, .. } => 1.0 / (1.0 + rights_ratio),
-        CorporateAction::AdditionalIssue {
-            additional_ratio, ..
-        } => 1.0 / (1.0 + additional_ratio),
-        CorporateAction::BonusOrSplit { factor, .. }
-        | CorporateAction::CapitalReduction { factor, .. } => 1.0 / factor,
-        _ => 1.0,
+fn action_spot(spot: Jet, action: &CorporateAction) -> Jet {
+    // Keep interpolation branches on the primal's division rounding.
+    Jet {
+        val: corporate_action_spot(spot.val, action),
+        ..corporate_action_spot(spot, action)
     }
 }
 
@@ -224,52 +207,6 @@ impl Model<'_> {
         };
         self.diluted(ratio) * spot
     }
-    #[allow(clippy::too_many_arguments)]
-    fn call(
-        &self,
-        price: f64,
-        days: u32,
-        available: bool,
-        ratio: f64,
-        spot: Jet,
-        rf: Jet,
-        borrow: Jet,
-        hazard: Jet,
-        sigma: Jet,
-    ) -> Jet {
-        if days == 0 {
-            return if available && ratio > 0.0 && spot.val > 0.0 {
-                c(price).max_val(spot * ratio)
-            } else {
-                c(price)
-            };
-        }
-        if price <= 0.0 {
-            return c(price);
-        }
-        let tau = days as f64 / 252.0;
-        let pv = (-(rf + hazard.max_val(c(0.0))) * tau).exp() * price;
-        if !available || ratio <= 0.0 || spot.val <= 0.0 {
-            return pv;
-        }
-        let option = ql_vol::black_scholes_price(
-            spot,
-            c(price / ratio),
-            sigma.max_val(c(0.0)),
-            c(tau),
-            rf,
-            borrow,
-            true,
-        ) * ratio;
-        (pv + option).max_val(spot * ratio)
-    }
-    fn put(&self, price: f64, days: u32, rf: Jet, hazard: Jet) -> Jet {
-        if days == 0 {
-            c(price)
-        } else {
-            (-(rf + hazard.max_val(c(0.0))) * (days as f64 / 252.0)).exp() * price
-        }
-    }
     fn activation(
         &self,
         trigger: Option<&crate::contract::TriggerRule>,
@@ -379,7 +316,7 @@ impl Model<'_> {
                     trigger,
                     ..
                 } => {
-                    let ceiling = self.call(
+                    let ceiling = effective_call_ceiling_with_notice(
                         *price,
                         *notice_days,
                         available,
@@ -421,8 +358,12 @@ impl Model<'_> {
                     }
                 }
                 EventKind::HolderPut { price, trigger, .. } => {
-                    let floor =
-                        self.put(*price, put_notice_days_on(contract, event.date), rf, hazard);
+                    let floor = effective_put_floor_with_notice(
+                        *price,
+                        put_notice_days_on(contract, event.date),
+                        rf,
+                        hazard,
+                    );
                     let activation =
                         if config.future_trigger_mode == FutureTriggerMode::FrozenTriggerStatus {
                             c(f64::from(put_trigger_is_active(
@@ -482,14 +423,10 @@ impl Model<'_> {
                     }
                 }
                 EventKind::CorporateAction(action) => {
-                    let (adjusted_spot, adjusted_ratio) =
+                    let (_, adjusted_ratio) =
                         adjusted_equity_terms(&contract.spec, before.1, spot.val, action);
-                    let slope = corporate_action_slope(action, spot.val, adjusted_spot);
                     // Rounded contractual conversion prices are locally constant.
-                    let adjusted = Jet {
-                        val: adjusted_spot,
-                        d: spot.d.map(|d| d * slope),
-                    };
+                    let adjusted = action_spot(spot, action);
                     let transformed =
                         adjusted * self.diluted(c(adjusted_ratio)) + event.cash_amount;
                     if available && transformed.val > value.val {
@@ -667,25 +604,8 @@ impl Tangents {
             };
             let mu = rf - borrow + compensation - half_var;
             let advection = mu / (2.0 * dx);
-            let (left, right, diag) = if advection.val.abs() <= diffusion.val {
-                (
-                    diffusion - advection,
-                    diffusion + advection,
-                    -diffusion * 2.0 - rf - hazard,
-                )
-            } else if mu.val >= 0.0 {
-                (
-                    diffusion,
-                    diffusion + mu / dx,
-                    -diffusion * 2.0 - mu / dx - rf - hazard,
-                )
-            } else {
-                (
-                    diffusion - mu / dx,
-                    diffusion,
-                    -diffusion * 2.0 + mu / dx - rf - hazard,
-                )
-            };
+            let (left, right, diag) =
+                uniform_log_operator(diffusion, advection, mu / dx, rf, hazard);
             let equity = spot * (ratio * (1.0 - equity_loss));
             let payoff = if !model.node_local {
                 cash
@@ -728,13 +648,15 @@ impl Tangents {
             for i in 0..m {
                 let (l, r, d, g, gb, discount) = coefficients[i];
                 if i == 0 || i + 1 == m {
-                    rhs[i] = match model.config.boundary_policy {
-                        AfvBoundaryPolicy::Absorbing | AfvBoundaryPolicy::Reflecting => 0.0,
-                        AfvBoundaryPolicy::Asymptotic => {
-                            (1.0 - (1.0 - theta) * dt * discount.val) * tangent(i)
-                                - dt * discount.d[j] * (theta * new[i] + (1.0 - theta) * old[i])
-                        }
-                    };
+                    let (_, diagonal, _, weight) = boundary_row(
+                        model.config.boundary_policy,
+                        i == 0,
+                        theta * dt,
+                        (1.0 - theta) * dt,
+                        discount,
+                    );
+                    rhs[i] =
+                        weight.val * tangent(i) + weight.d[j] * old[i] - diagonal.d[j] * new[i];
                 } else {
                     let mix = |k: usize| theta * new[k] + (1.0 - theta) * old[k];
                     rhs[i] = tangent(i)
@@ -768,74 +690,34 @@ impl Tangents {
         values: &[f64],
         bonds: &[f64],
     ) {
-        let old_v = self.values.clone();
-        let old_b = self.bonds.clone();
-        let mut right = 1;
-        for i in 0..spots.len() {
-            let target = model.spot(spots[i]) - amount;
-            if target.val <= spots[0] {
-                self.values[i] = old_v[0];
-                self.bonds[i] = old_b[0];
-                continue;
-            }
-            if target.val >= spots[spots.len() - 1] {
-                self.values[i] = old_v[spots.len() - 1];
-                self.bonds[i] = old_b[spots.len() - 1];
-                continue;
-            }
-            while right < spots.len() && spots[right] < target.val {
-                right += 1;
-            }
-            let upper = right.min(spots.len() - 1);
-            let lower = upper.saturating_sub(1);
-            let weight = (target - model.spot(spots[lower]))
-                / (model.spot(spots[upper]) - model.spot(spots[lower]));
-            for j in 0..5 {
-                self.values[i][j] = (1.0 - weight.val) * old_v[lower][j]
-                    + weight.val * old_v[upper][j]
-                    + weight.d[j] * (values[upper] - values[lower]);
-            }
-            for (j, lane) in BOND_LANES.iter().enumerate() {
-                self.bonds[i][j] = (1.0 - weight.val) * old_b[lower][j]
-                    + weight.val * old_b[upper][j]
-                    + weight.d[*lane] * (bonds[upper] - bonds[lower]);
-            }
-        }
+        self.pullback(model, spots, values, bonds, |spot| spot - amount);
     }
     pub fn corporate_action_jump(
         &mut self,
         model: &Model<'_>,
         spots: &[f64],
-        ratio_before: f64,
-        action: &crate::contract::CorporateAction,
+        action: &CorporateAction,
         values: &[f64],
         bonds: &[f64],
+    ) {
+        self.pullback(model, spots, values, bonds, |spot| {
+            action_spot(spot, action)
+        });
+    }
+    fn pullback(
+        &mut self,
+        model: &Model<'_>,
+        spots: &[f64],
+        values: &[f64],
+        bonds: &[f64],
+        target: impl Fn(Jet) -> Jet,
     ) {
         let old_v = self.values.clone();
         let old_b = self.bonds.clone();
         for i in 0..spots.len() {
-            let (adjusted_spot, _) =
-                adjusted_equity_terms(&model.contract.spec, ratio_before, spots[i], action);
-            let slope = corporate_action_slope(action, spots[i], adjusted_spot);
-            let target = Jet {
-                val: adjusted_spot,
-                d: model.spot(spots[i]).d.map(|d| d * slope),
-            };
-            if target.val <= spots[0] || target.val >= spots[spots.len() - 1] {
-                let boundary = if target.val <= spots[0] {
-                    0
-                } else {
-                    spots.len() - 1
-                };
-                self.values[i] = old_v[boundary];
-                self.bonds[i] = old_b[boundary];
-                continue;
-            }
-            let upper = spots
-                .partition_point(|spot| *spot < target.val)
-                .min(spots.len() - 1);
-            let lower = upper.saturating_sub(1);
-            if upper == lower {
+            let target = target(model.spot(spots[i]));
+            let (lower, upper) = interpolation_indices(spots, target.val);
+            if lower == upper {
                 self.values[i] = old_v[lower];
                 self.bonds[i] = old_b[lower];
                 continue;

@@ -1099,8 +1099,9 @@ pub fn verify_trigger_automaton_against_brute_force(
     if let Some(mass) = masses.get_mut(state) {
         *mass = 1.0;
     }
+    let mut next = vec![0.0; space.state_count];
     for &probability in step_hit_probabilities {
-        let mut next = vec![0.0; space.state_count];
+        next.fill(0.0);
         for (current_state, mass) in masses.iter().copied().enumerate() {
             if mass == 0.0 {
                 continue;
@@ -1114,7 +1115,7 @@ pub fn verify_trigger_automaton_against_brute_force(
                 next[miss_state] += mass * (1.0 - probability);
             }
         }
-        masses = next;
+        std::mem::swap(&mut masses, &mut next);
     }
     let automaton_trigger_probability = if history_triggered {
         1.0

@@ -536,11 +536,6 @@ pub fn price_tf_lattice(
                             config.max_trigger_states,
                         );
                         if activation > 0.0 {
-                            let call_cap = if *notice_days == 0 && conversion_allowed {
-                                effective_call.max(conversion)
-                            } else {
-                                effective_call
-                            };
                             let called_bond = call_cash_component(
                                 value,
                                 bond,
@@ -548,17 +543,18 @@ pub fn price_tf_lattice(
                                 conversion,
                                 *price,
                                 *notice_days,
-                                call_cap,
+                                effective_call,
                             );
                             if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
                                 && trigger.is_some()
                             {
-                                value =
-                                    activation * value.min(call_cap) + (1.0 - activation) * value;
+                                value = activation * value.min(effective_call)
+                                    + (1.0 - activation) * value;
                                 bond = activation * called_bond + (1.0 - activation) * bond;
-                            } else if value >= call_cap {
-                                if value > call_cap {
-                                    value = activation * call_cap + (1.0 - activation) * value;
+                            } else if value >= effective_call {
+                                if value > effective_call {
+                                    value =
+                                        activation * effective_call + (1.0 - activation) * value;
                                 }
 
                                 bond = activation * called_bond + (1.0 - activation) * bond;
@@ -740,17 +736,7 @@ pub fn price_tf_lattice(
             df_rf * default_probability * contract.state.outstanding_principal * recovery;
         next_values[..=step].fill(0.0);
         next_bonds[..=step].fill(0.0);
-        let target_t = times[step];
-        let pos = contract
-            .event_grid
-            .times
-            .partition_point(|time| *time < target_t - 1e-10);
-        let step_date = contract.event_grid.times.get(pos).and_then(|time| {
-            (*time - target_t)
-                .abs()
-                .lt(&1e-10)
-                .then(|| contract.event_grid.dates[pos])
-        });
+        let step_date = contract.event_date_at_time(times[step]);
         let events = step_date
             .map(|date| contract.events_on(date))
             .unwrap_or(&[]);
@@ -946,11 +932,6 @@ pub fn price_tf_lattice(
                             )
                         };
                         let conversion = diluted(ratio_after) * spot;
-                        let call_cap = if *notice_days == 0 && conversion_available {
-                            effective_call.max(conversion)
-                        } else {
-                            effective_call
-                        };
                         let called_bond = call_cash_component(
                             value,
                             bond,
@@ -958,21 +939,22 @@ pub fn price_tf_lattice(
                             conversion,
                             *price,
                             *notice_days,
-                            call_cap,
+                            effective_call,
                         );
                         if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
                             && trigger.is_some()
                         {
                             let pre_call_value = value;
-                            let called = pre_call_value.min(call_cap);
+                            let called = pre_call_value.min(effective_call);
                             value = trigger_mass * called + (1.0 - trigger_mass) * pre_call_value;
                             bond = trigger_mass * called_bond + (1.0 - trigger_mass) * bond;
-                            if pre_call_value > call_cap {
+                            if pre_call_value > effective_call {
                                 call_mass += node_mass * trigger_mass;
                             }
-                        } else if trigger_mass > 0.0 && value >= call_cap {
-                            if value > call_cap {
-                                value = trigger_mass * call_cap + (1.0 - trigger_mass) * value;
+                        } else if trigger_mass > 0.0 && value >= effective_call {
+                            if value > effective_call {
+                                value =
+                                    trigger_mass * effective_call + (1.0 - trigger_mass) * value;
                                 call_mass += node_mass * trigger_mass;
                             }
                             // Conversion settlement extinguishes the debt component even
@@ -1305,35 +1287,33 @@ fn build_time_grid(
                     mandatory[index] = true;
                 }
             }
-            for window in &contract.spec.spec.issuer_calls {
+            let windows = contract
+                .spec
+                .spec
+                .issuer_calls
+                .iter()
+                .map(|window| (window.start_date, window.end_date, true))
+                .chain(
+                    contract
+                        .spec
+                        .spec
+                        .holder_puts
+                        .iter()
+                        .map(|window| (window.start_date, window.end_date, false)),
+                );
+            for (start, end, call) in windows {
                 let mut matching = dates
                     .iter()
                     .enumerate()
-                    .filter(|(_, date)| **date >= window.start_date && **date <= window.end_date)
+                    .filter(|(_, date)| **date >= start && **date <= end)
                     .filter(|(_, date)| {
-                        contract
-                            .events_on(**date)
-                            .iter()
-                            .any(|event| matches!(event.kind, EventKind::IssuerCall { .. }))
-                    })
-                    .map(|(index, _)| index);
-                if let Some(first) = matching.next() {
-                    mandatory[first] = true;
-                    if let Some(last) = matching.next_back() {
-                        mandatory[last] = true;
-                    }
-                }
-            }
-            for window in &contract.spec.spec.holder_puts {
-                let mut matching = dates
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, date)| **date >= window.start_date && **date <= window.end_date)
-                    .filter(|(_, date)| {
-                        contract
-                            .events_on(**date)
-                            .iter()
-                            .any(|event| matches!(event.kind, EventKind::HolderPut { .. }))
+                        contract.events_on(**date).iter().any(|event| {
+                            if call {
+                                matches!(event.kind, EventKind::IssuerCall { .. })
+                            } else {
+                                matches!(event.kind, EventKind::HolderPut { .. })
+                            }
+                        })
                     })
                     .map(|(index, _)| index);
                 if let Some(first) = matching.next() {
@@ -1483,11 +1463,6 @@ fn apply_dividend_jump(
     params: DividendJumpParams,
 ) {
     let n = values.len();
-    scratch_values.copy_from_slice(values);
-    scratch_bonds.copy_from_slice(bonds);
-    if n == 0 {
-        return;
-    }
     let spots = &mut scratch_spots[..n];
     for (index, spot) in spots.iter_mut().enumerate() {
         *spot = params.strategy.node_spot(
@@ -1498,36 +1473,14 @@ fn apply_dividend_jump(
             index,
         );
     }
-    let mut right = 1usize;
-    for index in 0..n {
-        // Before ex-dividend, the stock is worth S; immediately after the
-        // cash payment it is S - D. Backward induction therefore samples the
-        // post-jump value at the lower spot, never at S + D.
-        let target = (spots[index] - params.amount).max(0.0);
-        if target <= spots[0] {
-            values[index] = scratch_values[0];
-            bonds[index] = scratch_bonds[0];
-            continue;
-        }
-        if target >= spots[n - 1] {
-            values[index] = scratch_values[n - 1];
-            bonds[index] = scratch_bonds[n - 1];
-            continue;
-        }
-        while right < n && spots[right] < target {
-            right += 1;
-        }
-        let left = right - 1;
-        let lower = spots[left];
-        let upper = spots[right];
-        let weight = if upper > lower {
-            (target - lower) / (upper - lower)
-        } else {
-            0.0
-        };
-        values[index] = scratch_values[left] * (1.0 - weight) + scratch_values[right] * weight;
-        bonds[index] = scratch_bonds[left] * (1.0 - weight) + scratch_bonds[right] * weight;
-    }
+    crate::afv::apply_ex_dividend_jump(
+        values,
+        bonds,
+        scratch_values,
+        scratch_bonds,
+        spots,
+        params.amount,
+    );
 }
 
 #[inline]
@@ -2111,11 +2064,6 @@ pub fn price_willow_tree_cb(
                     };
                     if activation > 0.0 {
                         let conversion = diluted(ratio_after_step) * spot;
-                        let call_cap = if *notice_days == 0 && conversion_available {
-                            effective_call.max(conversion)
-                        } else {
-                            effective_call
-                        };
                         let called_bond = call_cash_component(
                             value,
                             bond,
@@ -2123,16 +2071,17 @@ pub fn price_willow_tree_cb(
                             conversion,
                             *price,
                             *notice_days,
-                            call_cap,
+                            effective_call,
                         );
                         if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
                             && trigger.is_some()
                         {
-                            value = activation * value.min(call_cap) + (1.0 - activation) * value;
+                            value =
+                                activation * value.min(effective_call) + (1.0 - activation) * value;
                             bond = activation * called_bond + (1.0 - activation) * bond;
-                        } else if value >= call_cap {
-                            if value > call_cap {
-                                value = activation * call_cap + (1.0 - activation) * value;
+                        } else if value >= effective_call {
+                            if value > effective_call {
+                                value = activation * effective_call + (1.0 - activation) * value;
                             }
 
                             bond = activation * called_bond + (1.0 - activation) * bond;
@@ -2354,17 +2303,7 @@ pub fn price_willow_tree_cb(
             .sqrt()
             .clamp(0.0, 1.0 - 1e-14);
         let variance = 1.0 - rho * rho;
-        let target_t = times[step];
-        let pos = contract
-            .event_grid
-            .times
-            .partition_point(|time| *time < target_t - 1e-10);
-        let step_date = contract.event_grid.times.get(pos).and_then(|time| {
-            (*time - target_t)
-                .abs()
-                .lt(&1e-10)
-                .then(|| contract.event_grid.dates[pos])
-        });
+        let step_date = contract.event_date_at_time(times[step]);
         let ratio_after_step = step_date
             .map(|date| conversion_terms_at(contract, Some(date), true).1)
             .unwrap_or(initial_ratio);
@@ -2517,20 +2456,8 @@ pub fn price_willow_tree_cb(
     let local_hazard = config
         .jdcev
         .map_or(hazard, |params| params.local_hazard(spot, hazard));
-    let step_date_for_ratio = contract
-        .event_grid
-        .times
-        .partition_point(|time| *time < times[0] - 1e-10);
-    let ratio_after_step = contract
-        .event_grid
-        .times
-        .get(step_date_for_ratio)
-        .and_then(|time| {
-            (*time - times[0])
-                .abs()
-                .lt(&1e-10)
-                .then(|| contract.event_grid.dates[step_date_for_ratio])
-        })
+    let step_date = contract.event_date_at_time(times[0]);
+    let ratio_after_step = step_date
         .map(|date| conversion_terms_at(contract, Some(date), true).1)
         .unwrap_or(initial_ratio);
     let (mut value, mut bond) = if !use_node_local_credit {
@@ -2560,17 +2487,6 @@ pub fn price_willow_tree_cb(
             ce_bond + df_rf * def_prob_local * default_payoff_bond,
         )
     };
-    let target_t = times[0];
-    let pos = contract
-        .event_grid
-        .times
-        .partition_point(|time| *time < target_t - 1e-10);
-    let step_date = contract.event_grid.times.get(pos).and_then(|time| {
-        (*time - target_t)
-            .abs()
-            .lt(&1e-10)
-            .then(|| contract.event_grid.dates[pos])
-    });
     (value, bond) = apply_willow_events(
         step_date,
         false,

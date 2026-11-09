@@ -432,12 +432,12 @@ fn expired_and_future_windows_do_not_resurrect_and_counter_order_is_preserved() 
         assert_eq!(state.soft_call_active, end == 2 || end == 9);
         assert_eq!(state.conditional_put_active, end == 2 || end == 9);
         assert_eq!(state.trigger_counters.len(), 4);
-        for (counter, mask) in state.trigger_counters.iter().zip([
-            earlier_mask,
-            later_mask,
-            earlier_mask,
-            later_mask,
-        ]) {
+        for (counter, mask) in
+            state
+                .trigger_counters
+                .iter()
+                .zip([earlier_mask, later_mask, earlier_mask, later_mask])
+        {
             let hits = mask.iter().filter(|&&code| code == 3).count();
             assert_eq!(counter.rule, rule);
             assert_eq!(counter.window_qualifying_mask, mask);
@@ -799,20 +799,7 @@ fn scalar_and_ift_use_the_same_legacy_skip_seed() {
         prices.push(ift.pde_result.total_price);
         for (lane, tangent) in [(0, ift.delta), (1, ift.vega), (3, ift.omicron_credit)] {
             let bump = if lane == 0 { 1e-4 } else { 1e-5 };
-            let up = price_afv_pde(
-                &contract,
-                &pillar_ift_bump(&market, lane, bump),
-                &config,
-                &request,
-            )
-            .unwrap();
-            let down = price_afv_pde(
-                &contract,
-                &pillar_ift_bump(&market, lane, -bump),
-                &config,
-                &request,
-            )
-            .unwrap();
+            let (up, down) = afv_bump_pair(&contract, &market, &config, &request, lane, bump);
             let fd = (up.total_price - down.total_price) / (2.0 * bump);
             assert!(
                 (tangent - fd).abs() < 2e-4 * (1.0 + fd.abs()),

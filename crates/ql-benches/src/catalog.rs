@@ -26393,7 +26393,7 @@ pub fn benchmark_ang_piazzesi_bergomi_gordy_pykhtin_kunitomo_gibson_bauer_bekaer
     )
 }
 
-pub fn benchmark_ccb_afv_ift_risk(scale: usize) -> ComparisonRow {
+fn ccb_afv_benchmark_inputs() -> (ccb::ResolvedConvertibleBond, ccb::ConvertibleMarketSnapshot) {
     let issue = date(2024, 1, 2);
     let valuation = date(2024, 1, 3);
     let maturity = date(2025, 1, 2);
@@ -26478,6 +26478,11 @@ pub fn benchmark_ccb_afv_ift_risk(scale: usize) -> ComparisonRow {
         None,
     )
     .expect("benchmark market");
+    (contract, market)
+}
+
+pub fn benchmark_ccb_afv_ift_risk(scale: usize) -> ComparisonRow {
+    let (contract, market) = ccb_afv_benchmark_inputs();
     let pde_config = ccb::AfvPdeConfig {
         spot_nodes: 121,
         time_steps: 120,
@@ -26549,20 +26554,32 @@ pub fn benchmark_ccb_afv_ift_risk(scale: usize) -> ComparisonRow {
             greeks.delta,
             greeks.vega,
             greeks.rho,
+            // This API reports the unscaled derivative per unit hazard.
             greeks.cs01,
             greeks.gamma,
         ]
     };
     let tolerance = 0.5;
     let mut max_component_diff: f64 = 0.0;
-    for (fd, ift) in baseline().into_iter().zip(sota()) {
-        assert!(fd.is_finite() && ift.is_finite());
-        max_component_diff = max_component_diff.max((fd - ift).abs());
+    for ((name, fd), ift) in [
+        "price",
+        "delta",
+        "vega",
+        "rho",
+        "hazard sensitivity",
+        "gamma",
+    ]
+    .into_iter()
+    .zip(baseline())
+    .zip(sota())
+    {
+        let difference = (fd - ift).abs();
+        assert!(
+            fd.is_finite() && ift.is_finite() && difference <= tolerance,
+            "AFV {name} parity: finite difference {fd}, IFT {ift}"
+        );
+        max_component_diff = max_component_diff.max(difference);
     }
-    assert!(
-        max_component_diff <= tolerance,
-        "AFV risk component parity: {max_component_diff}"
-    );
     let mut row = run_comparison(
         "151_ccb_afv_ift_risk",
         "AFV PDE price/delta/gamma/vega/rho/credit: nine repricings vs single-pass IFT",
@@ -26574,5 +26591,54 @@ pub fn benchmark_ccb_afv_ift_risk(scale: usize) -> ComparisonRow {
     // Do not let cancellation in the timed checksum hide a mismatched Greek.
     row.max_abs_diff = row.max_abs_diff.max(max_component_diff);
     row.parity_diff = row.max_abs_diff;
+    row.parity_ok = row.max_abs_diff.is_finite() && row.max_abs_diff <= row.parity_tol;
     row
+}
+
+#[cfg(test)]
+mod convertible_tests {
+    use super::*;
+
+    #[test]
+    fn ascot_views_borrow_resolved_ccb_cashflows_and_market_curves() {
+        let (contract, market) = ccb_afv_benchmark_inputs();
+        let spec = &contract.spec.spec;
+        let time = |date: Date| f64::from(date - contract.valuation_date) / 365.0;
+        let bond = ql_portfolio::ConvertibleAscotXvaSpec {
+            face_value: spec.face_per_unit,
+            redemption_amount: spec.face_per_unit * spec.maturity_redemption_pct / 100.0,
+            conversion_ratio: contract.state.conversion_ratio,
+            maturity: time(spec.maturity_date),
+            conversion_start: time(spec.conversion.window_start),
+            conversion_end: time(spec.conversion.window_end),
+            coupon_times: &contract.payment_times,
+            coupon_amounts: &contract.coupon_amounts,
+            calls: &[],
+            puts: &[],
+        };
+        let credit = market.credit_curve.as_ref().unwrap();
+        let view = ql_portfolio::AscotMarketSnapshot {
+            spot: market.spot,
+            volatility: market.equity_surface.as_ref().unwrap().flat_volatility,
+            dividend_yield: 0.0,
+            discount_curve: &market.discount_curve,
+            issuer_hazard_times: &credit.pillar_times,
+            issuer_hazard_rates: &credit.hazard_rates,
+            issuer_recovery: market.credit_recovery.unwrap(),
+            issuer_wwr_elasticity: 1.0,
+        };
+        let result = ql_portfolio::evaluate_convertible_ascot_xva(
+            &bond,
+            &view,
+            &ql_portfolio::AscotXvaConfig::default(),
+        )
+        .unwrap();
+        assert!(result.ascot_option_value > 0.0);
+        assert!(
+            (result.cb_dirty_value - result.asset_swap_floor_value - result.ascot_option_value)
+                .abs()
+                < 1e-6
+        );
+        assert_eq!(result.decomposition_basis, 0.0);
+    }
 }

@@ -32,6 +32,8 @@ pub mod market;
 pub mod resolve;
 pub mod risk;
 pub mod state;
+pub mod structural;
+pub use structural::*;
 
 pub use afv::*;
 pub use analytics::*;

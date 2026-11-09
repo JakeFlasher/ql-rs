@@ -15,6 +15,7 @@ use crate::state::{
     CbHistoricalState, ConvertibleState, FutureTriggerMode, TriggerAuditEntry, TriggerStateSpace,
     apply_corporate_action_terms, replay_historical_with_options,
 };
+use ql_ad::Real;
 use ql_time::{BusinessDayConvention, Date, DayCounter};
 use serde::{Deserialize, Serialize};
 
@@ -59,6 +60,19 @@ impl ResolvedConvertibleBond {
 
     pub fn events_on(&self, date: Date) -> &[ResolvedEvent] {
         self.event_book.events_on(date)
+    }
+
+    pub(crate) fn event_date_at_time(&self, time: f64) -> Option<Date> {
+        let times = &self.event_grid.times;
+        let index = times.partition_point(|candidate| *candidate < time - 1e-10);
+        [index, index.saturating_sub(1)]
+            .into_iter()
+            .find(|&i| {
+                times
+                    .get(i)
+                    .is_some_and(|candidate| (*candidate - time).abs() < 1e-10)
+            })
+            .and_then(|i| self.event_grid.dates.get(i).copied())
     }
 
     pub fn conversion_is_available(&self, date: Date) -> bool {
@@ -209,75 +223,8 @@ fn resolve_contract_inner(
     }
     let future_partial_redemptions =
         future_partial_redemption_fractions(&spec, calendar, valuation_date)?;
-    // Lower future partial-redemption terms into the dated cashflow leg once.
-    // Numerical kernels then consume ordinary fixed cashflow arrays and do not
-    // scan corporate actions in hot rollback loops.
-    for coupon in &mut coupons {
-        if let Some(amount) = coupon.amount {
-            let principal = principal_before(
-                &future_partial_redemptions,
-                state.outstanding_principal,
-                coupon.payment_date,
-            );
-            coupon.amount = Some(amount * principal / spec.spec.face_per_unit);
-        }
-    }
     let mut events = Vec::new();
     let mut exercise_schedules = Vec::new();
-    for (index, coupon) in coupons.iter().enumerate() {
-        if let Some(amount) = coupon.amount {
-            events.push(ResolvedEvent {
-                date: coupon.payment_date,
-                phase: EventPhase::Cashflow,
-                priority: EventPriority(100),
-                kind: EventKind::Coupon,
-                cash_amount: amount,
-                source_id: format!("coupon-{index}"),
-            });
-        }
-    }
-    let maturity_date =
-        calendar.adjust(spec.spec.maturity_date, BusinessDayConvention::Following)?;
-    let maturity_principal = principal_before(
-        &future_partial_redemptions,
-        state.outstanding_principal,
-        maturity_date,
-    );
-    let final_coupon_amount = if spec.spec.final_coupon_included_in_redemption {
-        coupons
-            .iter()
-            .filter(|coupon| coupon.accrual_end == spec.spec.maturity_date)
-            .max_by_key(|coupon| coupon.payment_date)
-            .and_then(|coupon| coupon.amount)
-            .unwrap_or(0.0)
-    } else {
-        0.0
-    };
-    // A prospectus redemption quote such as "111% including the final
-    // coupon" is two dated cashflow legs, not a coupon with a zero amount:
-    // retain the coupon for accrual/clean-exercise consumers and subtract it
-    // from the maturity redemption leg so the total remains 111%.
-    let redemption_cash = (maturity_principal * spec.spec.maturity_redemption_pct / 100.0
-        - final_coupon_amount)
-        .max(0.0);
-    events.push(ResolvedEvent {
-        date: maturity_date,
-        phase: EventPhase::Cashflow,
-        priority: EventPriority(110),
-        kind: EventKind::Redemption,
-        cash_amount: redemption_cash,
-        source_id: "redemption".into(),
-    });
-    if let Some(date) = spec.spec.conversion.mandatory_conversion_date {
-        events.push(ResolvedEvent {
-            date: calendar.adjust(date, BusinessDayConvention::Following)?,
-            phase: EventPhase::Exercise,
-            priority: EventPriority(250),
-            kind: EventKind::MandatoryConversion,
-            cash_amount: 0.0,
-            source_id: "mandatory-conversion".into(),
-        });
-    }
     for (index, call) in spec.spec.issuer_calls.iter().enumerate() {
         let start_date = call.hard_protection_until.map_or(call.start_date, |date| {
             date.add_days(1).max(call.start_date)
@@ -380,6 +327,71 @@ fn resolve_contract_inner(
                 source_id,
             });
         }
+    }
+    // Exercise accrual above uses full-face coupons; scale each dated cashflow only once.
+    for coupon in &mut coupons {
+        if let Some(amount) = coupon.amount {
+            let principal = principal_before(
+                &future_partial_redemptions,
+                state.outstanding_principal,
+                coupon.payment_date,
+            );
+            coupon.amount = Some(amount * principal / spec.spec.face_per_unit);
+        }
+    }
+    for (index, coupon) in coupons.iter().enumerate() {
+        if let Some(amount) = coupon.amount {
+            events.push(ResolvedEvent {
+                date: coupon.payment_date,
+                phase: EventPhase::Cashflow,
+                priority: EventPriority(100),
+                kind: EventKind::Coupon,
+                cash_amount: amount,
+                source_id: format!("coupon-{index}"),
+            });
+        }
+    }
+    let maturity_date =
+        calendar.adjust(spec.spec.maturity_date, BusinessDayConvention::Following)?;
+    let maturity_principal = principal_before(
+        &future_partial_redemptions,
+        state.outstanding_principal,
+        maturity_date,
+    );
+    let final_coupon_amount = if spec.spec.final_coupon_included_in_redemption {
+        coupons
+            .iter()
+            .filter(|coupon| coupon.accrual_end == spec.spec.maturity_date)
+            .max_by_key(|coupon| coupon.payment_date)
+            .and_then(|coupon| coupon.amount)
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    // A prospectus redemption quote such as "111% including the final
+    // coupon" is two dated cashflow legs, not a coupon with a zero amount:
+    // retain the coupon for accrual/clean-exercise consumers and subtract it
+    // from the maturity redemption leg so the total remains 111%.
+    let redemption_cash = (maturity_principal * spec.spec.maturity_redemption_pct / 100.0
+        - final_coupon_amount)
+        .max(0.0);
+    events.push(ResolvedEvent {
+        date: maturity_date,
+        phase: EventPhase::Cashflow,
+        priority: EventPriority(110),
+        kind: EventKind::Redemption,
+        cash_amount: redemption_cash,
+        source_id: "redemption".into(),
+    });
+    if let Some(date) = spec.spec.conversion.mandatory_conversion_date {
+        events.push(ResolvedEvent {
+            date: calendar.adjust(date, BusinessDayConvention::Following)?,
+            phase: EventPhase::Exercise,
+            priority: EventPriority(250),
+            kind: EventKind::MandatoryConversion,
+            cash_amount: 0.0,
+            source_id: "mandatory-conversion".into(),
+        });
     }
     for (index, reset) in spec.spec.resets.iter().enumerate() {
         let date = calendar.adjust(reset.effective_date, BusinessDayConvention::Following)?;
@@ -730,11 +742,11 @@ pub(crate) fn adjusted_equity_terms(
     };
     let mut adjusted_ratio = ratio;
     apply_corporate_action_terms(spec, &mut conversion_price, &mut adjusted_ratio, action);
+    let adjusted_spot = corporate_action_spot(spot, action);
     match action {
         CorporateAction::Dividend {
             amount_per_share, ..
         } => {
-            let ex_spot = (spot - amount_per_share).max(0.0);
             if matches!(
                 spec.spec.instrument_class,
                 crate::contract::InstrumentClass::Exchangeable
@@ -758,11 +770,20 @@ pub(crate) fn adjusted_equity_terms(
                 );
                 let rounded_price =
                     crate::state::round_half_up_decimals(prop_price, decimals).max(1e-6);
-                (ex_spot, face / rounded_price)
+                (adjusted_spot, face / rounded_price)
             } else {
-                (ex_spot, adjusted_ratio)
+                (adjusted_spot, adjusted_ratio)
             }
         }
+        _ => (adjusted_spot, adjusted_ratio),
+    }
+}
+
+pub(crate) fn corporate_action_spot<T: Real>(spot: T, action: &CorporateAction) -> T {
+    match action {
+        CorporateAction::Dividend {
+            amount_per_share, ..
+        } => T::zero().max_val(spot - *amount_per_share),
         CorporateAction::EquityDistribution {
             cash_dividend_per_share,
             bonus_share_rate,
@@ -770,42 +791,30 @@ pub(crate) fn adjusted_equity_terms(
             new_share_price,
             ..
         } if *bonus_share_rate >= 0.0 && *new_share_rate >= 0.0 => {
-            let denominator = 1.0 + bonus_share_rate + new_share_rate;
-            (
-                (spot + new_share_price * new_share_rate - cash_dividend_per_share).max(0.0)
-                    / denominator,
-                adjusted_ratio,
-            )
+            T::zero().max_val(spot + new_share_price * new_share_rate - *cash_dividend_per_share)
+                / (1.0 + bonus_share_rate + new_share_rate)
         }
         CorporateAction::RightsIssue {
             subscription_price,
             rights_ratio,
             ..
         } if *rights_ratio >= 0.0 => {
-            let denominator = 1.0 + rights_ratio;
-            (
-                (spot + rights_ratio * subscription_price) / denominator,
-                adjusted_ratio,
-            )
+            (spot + rights_ratio * subscription_price) / (1.0 + rights_ratio)
         }
         CorporateAction::AdditionalIssue {
             issue_price,
             additional_ratio,
             ..
-        } if *additional_ratio >= 0.0 => (
-            (spot + additional_ratio * issue_price) / (1.0 + additional_ratio),
-            adjusted_ratio,
-        ),
-        CorporateAction::BonusOrSplit { factor, .. } if *factor > 0.0 => {
-            (spot / factor, adjusted_ratio)
+        } if *additional_ratio >= 0.0 => {
+            (spot + additional_ratio * issue_price) / (1.0 + additional_ratio)
         }
-        CorporateAction::CapitalReduction { factor, .. } if *factor > 0.0 => {
-            (spot / factor, adjusted_ratio)
+        CorporateAction::BonusOrSplit { factor, .. }
+        | CorporateAction::CapitalReduction { factor, .. }
+            if *factor > 0.0 =>
+        {
+            spot / *factor
         }
-        CorporateAction::DownwardReset { new_price, .. } if *new_price > 0.0 => {
-            (spot, adjusted_ratio)
-        }
-        _ => (spot, ratio),
+        _ => spot,
     }
 }
 
@@ -1169,49 +1178,57 @@ pub(crate) fn put_cash_component<T: ql_ad::Real>(value: T, bond: T, floor: T) ->
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn effective_call_ceiling_with_notice(
+pub(crate) fn effective_call_ceiling_with_notice<T: Real>(
     call_price: f64,
     notice_days: u32,
     conversion_available: bool,
     conversion_ratio: f64,
-    spot: f64,
-    rf: f64,
-    borrow: f64,
-    hazard: f64,
-    sigma: f64,
-) -> f64 {
+    spot: T,
+    rf: T,
+    borrow: T,
+    hazard: T,
+    sigma: T,
+) -> T {
+    let price = T::from_f64(call_price);
+    let available = conversion_available && conversion_ratio > 0.0 && spot.val() > 0.0;
     if notice_days == 0 {
-        return if conversion_available && conversion_ratio > 0.0 && spot > 0.0 {
-            call_price.max(conversion_ratio * spot)
+        return if available {
+            price.max_val(spot * conversion_ratio)
         } else {
-            call_price
+            price
         };
     }
     if call_price <= 0.0 {
-        return call_price;
+        return price;
     }
     let tau = f64::from(notice_days) / 252.0;
-    let pv_call = call_price * (-(rf + hazard.max(0.0)) * tau).exp();
-    if !conversion_available || conversion_ratio <= 0.0 || spot <= 0.0 {
+    let pv_call = effective_put_floor_with_notice(call_price, notice_days, rf, hazard);
+    if !available {
         return pv_call;
     }
-    let strike_spot = call_price / conversion_ratio;
-    let notice_call_option = conversion_ratio
-        * ql_vol::black_scholes_price(spot, strike_spot, sigma.max(0.0), tau, rf, borrow, true);
-    (pv_call + notice_call_option).max(conversion_ratio * spot)
+    let notice_call_option = ql_vol::black_scholes_price(
+        spot,
+        T::from_f64(call_price / conversion_ratio),
+        sigma.max_val(T::zero()),
+        T::from_f64(tau),
+        rf,
+        borrow,
+        true,
+    ) * conversion_ratio;
+    (pv_call + notice_call_option).max_val(spot * conversion_ratio)
 }
 
-pub(crate) fn effective_put_floor_with_notice(
+pub(crate) fn effective_put_floor_with_notice<T: Real>(
     put_price: f64,
     notice_days: u32,
-    rf: f64,
-    hazard: f64,
-) -> f64 {
+    rf: T,
+    hazard: T,
+) -> T {
     if notice_days == 0 {
-        put_price
+        T::from_f64(put_price)
     } else {
         let tau = f64::from(notice_days) / 252.0;
-        put_price * (-(rf + hazard.max(0.0)) * tau).exp()
+        (-(rf + hazard.max_val(T::zero())) * tau).exp() * put_price
     }
 }
 

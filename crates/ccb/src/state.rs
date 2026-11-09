@@ -995,6 +995,9 @@ pub fn round_half_up_decimals(value: f64, decimals: u8) -> f64 {
         return value;
     }
     let scaled = value * scale;
+    if !scaled.is_finite() {
+        return value;
+    }
     let magnitude = (scaled.abs() + 0.5 + 1e-12).floor();
     magnitude.copysign(scaled) / scale
 }

@@ -1,0 +1,1042 @@
+use ccb::*;
+
+fn d(month: u8, day: u8) -> Date {
+    Date::from_ymd(2024, month, day).unwrap()
+}
+
+fn spec() -> ConvertibleBondSpec {
+    ConvertibleBondSpec {
+        schema_version: CbSchemaVersion::default(),
+        id: InstrumentId::new("structural-cb").unwrap(),
+        venue: Venue::Sse,
+        currency: Currency::Cny,
+        instrument_class: InstrumentClass::PublicOffering,
+        credit_support: CreditSupport::default(),
+        transfer_restrictions: Default::default(),
+        conversion_settlement: ConversionSettlementTerms::default(),
+        face_per_unit: 100.0,
+        issue_date: d(1, 2),
+        accrual_start_date: None,
+        listing_date: d(1, 3),
+        maturity_date: d(4, 3),
+        coupons: vec![],
+        conversion: ConversionTerms {
+            window_start: d(1, 3),
+            window_end: d(4, 3),
+            initial_ratio: 10.0,
+            initial_price: 10.0,
+            minimum_units: 1.0,
+            fractional_cash_in_lieu: true,
+            settlement_lag_days: 0,
+            accrued_interest: false,
+            mandatory_conversion_date: None,
+            suspension_windows: vec![],
+        },
+        issuer_calls: vec![],
+        holder_puts: vec![],
+        resets: vec![],
+        make_whole: None,
+        corporate_actions: vec![],
+        default_terms: DefaultTerms::default(),
+        maturity_redemption_pct: 106.0,
+        final_coupon_included_in_redemption: false,
+    }
+}
+
+fn resolve(s: ConvertibleBondSpec) -> ResolvedConvertibleBond {
+    resolve_contract(
+        s.validate().unwrap(),
+        &ChinaExchangeCalendar::sse_2024().unwrap(),
+        d(1, 3),
+        None,
+    )
+    .unwrap()
+}
+
+fn market(spot: f64, vol: f64, r: f64, q: f64, hazard: f64) -> ConvertibleMarketSnapshot {
+    ConvertibleMarketSnapshot::try_new(
+        d(1, 3),
+        Venue::Sse,
+        Currency::Cny,
+        DiscountCurveSnapshot {
+            reference_date: d(1, 3),
+            times: vec![0.25, 1.0, 2.0],
+            discounts: vec![(-r * 0.25).exp(), (-r).exp(), (-2.0 * r).exp()],
+            extrapolation: CurveExtrapolation::FlatForward,
+        },
+        Some(CreditCurveSnapshot {
+            reference_date: d(1, 3),
+            pillar_times: vec![1.0, 2.0],
+            hazard_rates: vec![hazard, hazard],
+            recovery_rate: 0.4,
+            extrapolation: CurveExtrapolation::FlatForward,
+        }),
+        Some(EquityVolSnapshot {
+            valuation_date: d(1, 3),
+            spot,
+            flat_volatility: vol,
+            min_time: 0.0,
+            max_time: 2.0,
+        }),
+        spot,
+        vec![],
+        Some(CurveSnapshot {
+            times: vec![1.0],
+            values: vec![q],
+            extrapolation: CurveExtrapolation::FlatForward,
+        }),
+        None,
+    )
+    .unwrap()
+}
+
+fn dilution() -> DilutionSmallBalanceConfig {
+    DilutionSmallBalanceConfig {
+        existing_shares: 500_000_000.0,
+        current_remaining_notional: 500_000_000.0,
+        balance_buckets: 9,
+        tree_steps: 32,
+        small_balance_threshold: 0.0,
+        ..Default::default()
+    }
+}
+
+fn limits() -> PriceLimitCbConfig {
+    PriceLimitCbConfig {
+        spot_nodes: 121,
+        quadrature_nodes: 15,
+        ..Default::default()
+    }
+}
+
+fn bps() -> BpsResetTrapConfig {
+    BpsResetTrapConfig {
+        audited_bps_per_share: 10.0,
+        spot_nodes: 81,
+        steps_per_year: 120,
+        ..Default::default()
+    }
+}
+
+fn call(start: Date, end: Date, trigger: Option<TriggerRule>) -> IssuerCallWindow {
+    IssuerCallWindow {
+        start_date: start,
+        end_date: end,
+        price: 101.0,
+        notice_days: 0,
+        hard_protection_until: None,
+        trigger,
+        clean_price: true,
+        call_waivers: vec![],
+    }
+}
+
+fn rule(n: usize, window: usize) -> TriggerRule {
+    TriggerRule {
+        threshold: 1.3,
+        required_days: n,
+        window_days: window,
+        ..Default::default()
+    }
+}
+
+fn reset(date: Date) -> ResetRule {
+    ResetRule {
+        effective_date: date,
+        lower_bound: 1.0,
+        upper_bound: None,
+        reset_price: 1.0,
+        trigger: None,
+        floor_ratio: None,
+        statutory_floor: None,
+        source_id: "approved-reset".into(),
+    }
+}
+
+fn history(contract: &mut ResolvedConvertibleBond, rule: TriggerRule, bits: &[u8]) {
+    let qualifying_days = bits.iter().filter(|&&b| b == 1).count();
+    contract.state.trigger_counters.push(TriggerCounterState {
+        rule,
+        qualifying_days,
+        window_observations: bits.len(),
+        active: qualifying_days >= rule.required_days,
+        window_qualifying_mask: bits
+            .iter()
+            .map(|&bit| if bit == 1 { 3 } else { 2 })
+            .collect(),
+        audit: vec![],
+    });
+}
+
+fn close(a: f64, b: f64, tolerance: f64) {
+    assert!(
+        (a - b).abs() < tolerance,
+        "{a:.14} != {b:.14}; tolerance {tolerance}"
+    );
+}
+
+#[test]
+fn dilution_vanishes_and_haircuts_reconcile() {
+    let c = resolve(spec());
+    let m = market(14.0, 0.6, 0.03, 0.01, 0.02);
+    let result = price_cb_with_dilution_and_small_balance_call(
+        &c,
+        &m,
+        &DilutionSmallBalanceConfig {
+            existing_shares: 1e26,
+            ..dilution()
+        },
+    )
+    .unwrap();
+    close(result.diluted_cb_price, result.undiluted_cb_price, 1e-8);
+    close(
+        result.undiluted_cb_price - result.diluted_cb_price,
+        result.dilution_haircut + result.small_balance_call_haircut,
+        1e-12,
+    );
+    assert!(!result.small_balance_already_active);
+}
+
+#[test]
+fn dilution_and_conversion_supply_impact_are_monotone() {
+    let c = resolve(spec());
+    let m = market(18.0, 0.55, 0.02, 0.0, 0.0);
+    let mut previous = f64::INFINITY;
+    for shares in [2e9, 5e8, 1e8] {
+        let r = price_cb_with_dilution_and_small_balance_call(
+            &c,
+            &m,
+            &DilutionSmallBalanceConfig {
+                existing_shares: shares,
+                ..dilution()
+            },
+        )
+        .unwrap();
+        assert!(r.diluted_cb_price < previous);
+        assert!(r.diluted_cb_price < r.undiluted_cb_price);
+        close(r.effective_dilution_ratio, 5e8 / 10.0 / shares, 1e-14);
+        previous = r.diluted_cb_price;
+    }
+    let plain = price_cb_with_dilution_and_small_balance_call(&c, &m, &dilution()).unwrap();
+    let impact = price_cb_with_dilution_and_small_balance_call(
+        &c,
+        &m,
+        &DilutionSmallBalanceConfig {
+            supply_impact_bps_per_pct_float: 50.0,
+            ..dilution()
+        },
+    )
+    .unwrap();
+    assert!(impact.diluted_cb_price < plain.diluted_cb_price);
+}
+
+#[test]
+fn small_balance_overrides_soft_trigger_but_not_hard_protection_or_waiver() {
+    let mut s = spec();
+    s.issuer_calls
+        .push(call(d(1, 3), d(1, 3), Some(rule(1, 1))));
+    let m = market(12.0, 0.9, 0.02, 0.0, 0.0);
+    let cfg = DilutionSmallBalanceConfig {
+        existing_shares: 1e26,
+        current_remaining_notional: 20e6,
+        small_balance_threshold: 30e6,
+        ..dilution()
+    };
+    let r = price_cb_with_dilution_and_small_balance_call(&resolve(s.clone()), &m, &cfg).unwrap();
+    assert!(r.small_balance_already_active);
+    close(r.diluted_cb_price, 120.0, 1e-9);
+    assert!(r.undiluted_cb_price > r.diluted_cb_price + 1.0);
+    assert!(r.small_balance_call_haircut > 1.0);
+    s.issuer_calls[0].hard_protection_until = Some(d(1, 3));
+    let protected =
+        price_cb_with_dilution_and_small_balance_call(&resolve(s.clone()), &m, &cfg).unwrap();
+    assert!(!protected.small_balance_already_active);
+    close(
+        protected.diluted_cb_price,
+        protected.undiluted_cb_price,
+        1e-8,
+    );
+    s.issuer_calls[0].hard_protection_until = None;
+    s.issuer_calls[0].call_waivers.push(CallWaiverWindow {
+        start_date: d(1, 3),
+        end_date: d(1, 3),
+        source_id: "waived".into(),
+    });
+    let waived = price_cb_with_dilution_and_small_balance_call(&resolve(s), &m, &cfg).unwrap();
+    close(waived.small_balance_call_haircut, 0.0, 1e-12);
+    let without_call =
+        price_cb_with_dilution_and_small_balance_call(&resolve(spec()), &m, &cfg).unwrap();
+    assert!(!without_call.small_balance_already_active);
+    close(without_call.small_balance_call_haircut, 0.0, 1e-12);
+}
+
+#[test]
+fn balance_attrition_crosses_the_call_threshold_endogenously() {
+    let mut s = spec();
+    s.issuer_calls.push(call(
+        d(1, 31),
+        d(1, 31),
+        Some(TriggerRule {
+            threshold: 3.0,
+            ..rule(1, 1)
+        }),
+    ));
+    let c = resolve(s);
+    let m = market(12.0, 0.8, 0.02, 0.0, 0.0);
+    let cfg = DilutionSmallBalanceConfig {
+        existing_shares: 1e26,
+        current_remaining_notional: 40e6,
+        small_balance_threshold: 30e6,
+        attrition_intensity: 0.0,
+        balance_buckets: 17,
+        ..dilution()
+    };
+    let stationary = price_cb_with_dilution_and_small_balance_call(&c, &m, &cfg).unwrap();
+    let attrition = price_cb_with_dilution_and_small_balance_call(
+        &c,
+        &m,
+        &DilutionSmallBalanceConfig {
+            attrition_intensity: 20.0,
+            ..cfg
+        },
+    )
+    .unwrap();
+    close(stationary.small_balance_call_haircut, 0.0, 1e-10);
+    assert!(attrition.small_balance_call_haircut > 0.1);
+    assert!(attrition.diluted_cb_price < stationary.diluted_cb_price);
+    assert!(!attrition.small_balance_already_active);
+}
+
+#[test]
+fn stock_split_preserves_diluted_parity_and_input_contract() {
+    let m = market(20.0, 0.0, 0.0, 0.0, 0.0);
+    let cfg = DilutionSmallBalanceConfig {
+        attrition_intensity: 0.0,
+        ..dilution()
+    };
+    let base = price_cb_with_dilution_and_small_balance_call(&resolve(spec()), &m, &cfg).unwrap();
+    let mut s = spec();
+    s.corporate_actions.push(CorporateAction::BonusOrSplit {
+        effective_date: d(2, 5),
+        factor: 2.0,
+        source_id: "split".into(),
+    });
+    let c = resolve(s);
+    let before = c.clone();
+    let split = price_cb_with_dilution_and_small_balance_call(&c, &m, &cfg).unwrap();
+    close(base.diluted_cb_price, split.diluted_cb_price, 1e-9);
+    close(split.diluted_cb_price, 200.0 / 1.1, 1e-9);
+    assert_eq!(c, before);
+}
+
+#[test]
+fn wide_price_limits_converge_to_the_matched_unbounded_grid() {
+    let c = resolve(spec());
+    let r = price_cb_with_daily_price_limits(
+        &c,
+        &market(11.0, 0.65, 0.03, 0.01, 0.02),
+        &PriceLimitCbConfig {
+            board_limit: BoardPriceLimit::Custom {
+                down_limit: 0.99,
+                up_limit: 5.0,
+            },
+            ..limits()
+        },
+    )
+    .unwrap();
+    close(r.clamped_cb_price, r.unbounded_cb_price, 0.25);
+    close(
+        r.price_limit_basis,
+        r.clamped_cb_price - r.unbounded_cb_price,
+        1e-12,
+    );
+    close(r.expected_call_trigger_prob, 0.0, 1e-14);
+}
+
+#[test]
+fn analytic_and_actual_quadrature_martingales_are_exact_to_machine_precision() {
+    let spot = 17.3;
+    for (down, up) in [(0.05, 0.05), (0.1, 0.1), (0.2, 0.2), (0.03, 0.2)] {
+        let cfg = PriceLimitCbConfig {
+            board_limit: BoardPriceLimit::Custom {
+                down_limit: down,
+                up_limit: up,
+            },
+            ..limits()
+        };
+        for vol in [0.0, 0.2, 1.2, 3.0] {
+            for dt in [1.0 / 252.0, 3.0 / 365.0] {
+                let step = cfg.one_step_transition(0.04, 0.017, vol, dt).unwrap();
+                let target = ((0.04_f64 - 0.017) * dt).exp();
+                close(step.expected_gross_return() * spot, target * spot, 1e-10);
+                close(
+                    step.outcomes.iter().map(|x| x.probability).sum(),
+                    1.0,
+                    1e-14,
+                );
+                for node in &step.outcomes {
+                    assert!(node.probability >= 0.0);
+                    assert!(node.gross_return >= 1.0 - down && node.gross_return <= 1.0 + up);
+                    if node.limit_locked {
+                        assert!(node.gross_return == 1.0 - down || node.gross_return == 1.0 + up);
+                    }
+                }
+                if vol > 0.0 {
+                    let v = vol * dt.sqrt();
+                    let a = ((1.0 - down).ln() - step.latent_log_shift) / v;
+                    let b = ((1.0 + up).ln() - step.latent_log_shift) / v;
+                    let analytic = (1.0 - down) * ql_math::norm_cdf(a)
+                        + (step.latent_log_shift + 0.5 * v * v).exp()
+                            * (ql_math::norm_cdf(b - v) - ql_math::norm_cdf(a - v))
+                        + (1.0 + up) * ql_math::norm_cdf(-b);
+                    close(analytic * spot, target * spot, 1e-10);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn physical_carry_is_not_silently_martingale_adjusted_and_infeasible_drift_is_rejected() {
+    let cfg = PriceLimitCbConfig {
+        board_limit: BoardPriceLimit::Custom {
+            down_limit: 0.02,
+            up_limit: 0.2,
+        },
+        drift_policy: TruncatedDriftPolicy::ClampedPhysicalCarry,
+        ..limits()
+    };
+    let step = cfg
+        .one_step_transition(0.03, 0.01, 2.0, 1.0 / 252.0)
+        .unwrap();
+    close(step.latent_log_shift, (0.02 - 2.0) / 252.0, 1e-14);
+    assert!((step.expected_gross_return() - (0.02_f64 / 252.0).exp()).abs() > 0.001);
+    assert!(
+        limits()
+            .one_step_transition(100.0, 0.0, 0.3, 1.0 / 252.0)
+            .is_err()
+    );
+}
+
+#[test]
+fn tighter_boards_slow_a_seeded_fifteen_of_thirty_call_trigger() {
+    let trigger = rule(15, 30);
+    let mut s = spec();
+    s.maturity_date = d(1, 5);
+    s.conversion.window_end = d(1, 5);
+    s.issuer_calls.push(call(d(1, 3), d(1, 5), Some(trigger)));
+    let mut c = resolve(s);
+    history(&mut c, trigger, &[1; 14]);
+    let m = market(11.0, 2.4, 0.02, 0.0, 0.0);
+    let mut results = vec![];
+    for board in [
+        BoardPriceLimit::StBoard5Pct,
+        BoardPriceLimit::MainBoard10Pct,
+        BoardPriceLimit::StarChiNext20Pct,
+    ] {
+        results.push(
+            price_cb_with_daily_price_limits(
+                &c,
+                &m,
+                &PriceLimitCbConfig {
+                    board_limit: board,
+                    spot_nodes: 241,
+                    quadrature_nodes: 25,
+                    ..limits()
+                },
+            )
+            .unwrap(),
+        );
+    }
+    for pair in results.windows(2) {
+        assert!(pair[0].daily_limit_up_prob > pair[1].daily_limit_up_prob);
+        assert!(pair[0].daily_limit_down_prob > pair[1].daily_limit_down_prob);
+        assert!(
+            pair[0].expected_call_trigger_prob < pair[1].expected_call_trigger_prob,
+            "{results:?}"
+        );
+    }
+    close(results[0].expected_call_trigger_prob, 0.0, 1e-12);
+}
+
+#[test]
+fn exact_short_window_counter_expires_the_oldest_hit_not_an_arbitrary_hit() {
+    let trigger = rule(2, 3);
+    let mut s = spec();
+    s.maturity_redemption_pct = 130.0;
+    let mut protected = call(d(1, 3), d(1, 4), Some(trigger));
+    protected.hard_protection_until = Some(d(1, 3));
+    s.issuer_calls.push(protected);
+    let mut expired = resolve(s.clone());
+    history(&mut expired, trigger, &[1, 1, 0]);
+    let mut retained = resolve(s);
+    history(&mut retained, trigger, &[0, 1, 1]);
+    let m = market(11.0, 0.0, 0.0, 0.0, 0.0);
+    let a = price_cb_with_daily_price_limits(&expired, &m, &limits()).unwrap();
+    let b = price_cb_with_daily_price_limits(&retained, &m, &limits()).unwrap();
+    close(a.clamped_cb_price, 130.0, 1e-8);
+    close(a.expected_call_trigger_prob, 0.0, 1e-14);
+    close(b.clamped_cb_price, 110.0, 1e-8);
+    close(b.expected_call_trigger_prob, 1.0, 1e-14);
+}
+
+#[test]
+fn consecutive_trigger_counts_exchange_closes_not_weekends() {
+    let trigger = rule(4, 4);
+    let mut s = spec();
+    s.maturity_date = d(1, 8);
+    s.conversion.window_end = d(1, 8);
+    s.issuer_calls.push(call(d(1, 4), d(1, 8), Some(trigger)));
+    let m = market(14.0, 0.0, 0.0, 0.0, 0.0);
+    let a = price_cb_with_daily_price_limits(&resolve(s.clone()), &m, &limits()).unwrap();
+    close(a.expected_call_trigger_prob, 0.0, 1e-14);
+    s.maturity_date = d(1, 9);
+    s.conversion.window_end = d(1, 9);
+    s.issuer_calls[0].end_date = d(1, 9);
+    let b = price_cb_with_daily_price_limits(&resolve(s), &m, &limits()).unwrap();
+    close(b.expected_call_trigger_prob, 1.0, 1e-14);
+}
+
+#[test]
+fn limit_lock_haircut_only_reduces_locked_conversion_proceeds() {
+    let mut s = spec();
+    s.maturity_date = d(1, 4);
+    s.conversion.window_start = d(1, 4);
+    s.conversion.window_end = d(1, 4);
+    s.conversion.mandatory_conversion_date = Some(d(1, 4));
+    let cfg = PriceLimitCbConfig {
+        board_limit: BoardPriceLimit::StBoard5Pct,
+        limit_lock_haircut_bps: 1000.0,
+        ..limits()
+    };
+    let m = market(10.0, 2.0, 0.03, 0.01, 0.0);
+    let step = cfg
+        .one_step_transition(0.03, 0.01, 2.0, 1.0 / 365.0)
+        .unwrap();
+    let expected = 100.0
+        * (-0.03_f64 / 365.0).exp()
+        * (step.expected_gross_return()
+            - 0.1 * (0.95 * step.limit_down_probability + 1.05 * step.limit_up_probability));
+    let result = price_cb_with_daily_price_limits(&resolve(s), &m, &cfg).unwrap();
+    close(result.clamped_cb_price, expected, 1e-8);
+    close(
+        result.unbounded_cb_price,
+        100.0 * (-0.01_f64 / 365.0).exp(),
+        1e-8,
+    );
+}
+
+#[test]
+fn bps_floor_removes_the_reset_uplift_without_raising_the_old_strike() {
+    let mut s = spec();
+    s.resets.push(reset(d(1, 3)));
+    let c = resolve(s);
+    let m = market(5.0, 0.8, 0.03, 0.0, 0.0);
+    let low = evaluate_cb_bps_reset_trap(
+        &c,
+        &m,
+        &BpsResetTrapConfig {
+            audited_bps_per_share: 0.01,
+            ..bps()
+        },
+    )
+    .unwrap();
+    close(
+        low.bps_constrained_price,
+        low.unconstrained_reset_price,
+        1e-9,
+    );
+    assert!(low.unconstrained_reset_price > low.no_reset_price + 1.0);
+    let trapped = evaluate_cb_bps_reset_trap(&c, &m, &bps()).unwrap();
+    close(trapped.bps_constrained_price, trapped.no_reset_price, 1e-9);
+    close(trapped.effective_reset_floor, 10.0, 1e-14);
+    close(100.0 * m.spot / trapped.effective_reset_floor, 50.0, 1e-14);
+    assert!(trapped.is_currently_broken_bps);
+    assert!(trapped.reset_trap_value_loss > 1.0);
+    close(
+        trapped.reset_trap_value_loss,
+        trapped.unconstrained_reset_price - trapped.bps_constrained_price,
+        1e-12,
+    );
+    let above_old = evaluate_cb_bps_reset_trap(
+        &c,
+        &m,
+        &BpsResetTrapConfig {
+            audited_bps_per_share: 15.0,
+            ..bps()
+        },
+    )
+    .unwrap();
+    close(
+        above_old.bps_constrained_price,
+        above_old.no_reset_price,
+        1e-9,
+    );
+}
+
+#[test]
+fn bps_impairment_relaxes_future_resets_and_cost_is_an_issuer_hurdle() {
+    let mut s = spec();
+    s.resets.push(reset(d(2, 5)));
+    let c = resolve(s);
+    let m = market(5.0, 0.8, 0.05, 0.0, 0.0);
+    let slow = evaluate_cb_bps_reset_trap(&c, &m, &bps()).unwrap();
+    let impaired = evaluate_cb_bps_reset_trap(
+        &c,
+        &m,
+        &BpsResetTrapConfig {
+            annual_impairment_drag: 10.0,
+            ..bps()
+        },
+    )
+    .unwrap();
+    assert!(impaired.bps_constrained_price > slow.bps_constrained_price);
+    assert!(impaired.bps_constrained_price <= impaired.unconstrained_reset_price + 1e-10);
+    assert!(slow.bps_constrained_price >= slow.no_reset_price - 1e-10);
+    let prohibitive = evaluate_cb_bps_reset_trap(
+        &c,
+        &m,
+        &BpsResetTrapConfig {
+            issuer_reset_cost_bps: 1e9,
+            ..bps()
+        },
+    )
+    .unwrap();
+    close(
+        prohibitive.bps_constrained_price,
+        prohibitive.no_reset_price,
+        1e-9,
+    );
+    close(
+        prohibitive.unconstrained_reset_price,
+        prohibitive.no_reset_price,
+        1e-9,
+    );
+}
+
+#[test]
+fn no_reset_opportunities_and_declared_average_floor_are_honored() {
+    let m = market(5.0, 0.6, 0.02, 0.0, 0.0);
+    let absent = evaluate_cb_bps_reset_trap(&resolve(spec()), &m, &bps()).unwrap();
+    close(absent.bps_constrained_price, absent.no_reset_price, 1e-12);
+    close(
+        absent.unconstrained_reset_price,
+        absent.no_reset_price,
+        1e-12,
+    );
+    let mut s = spec();
+    let mut r = reset(d(1, 3));
+    r.statutory_floor = Some(StatutoryResetFloor {
+        avg_20d_spot: Some(12.0),
+        ..Default::default()
+    });
+    s.resets.push(r);
+    let declared = evaluate_cb_bps_reset_trap(&resolve(s), &m, &bps()).unwrap();
+    close(declared.effective_reset_floor, 12.0, 1e-14);
+    close(
+        declared.unconstrained_reset_price,
+        declared.no_reset_price,
+        1e-9,
+    );
+}
+
+#[test]
+fn resolved_cashflows_credit_puts_and_default_remain_binding() {
+    let mut s = spec();
+    s.coupons.push(CouponPeriod {
+        start_date: d(1, 2),
+        end_date: d(4, 3),
+        payment_date: d(4, 3),
+        kind: CouponKind::Fixed { rate: 0.04 },
+        day_count: DayCountConvention::Act365Fixed,
+        ex_coupon_days: 0,
+        fixing_date: None,
+    });
+    let c = resolve(s.clone());
+    let m = market(0.1, 0.0, 0.03, 0.0, 0.05);
+    let time = (d(4, 3) - d(1, 3)) as f64 / 365.0;
+    let terminal: f64 = c.events_on(d(4, 3)).iter().map(|e| e.cash_amount).sum();
+    let expected = terminal * (-(0.03 + 0.05 * 0.6) * time).exp();
+    close(
+        price_cb_with_daily_price_limits(&c, &m, &limits())
+            .unwrap()
+            .clamped_cb_price,
+        expected,
+        1e-8,
+    );
+    close(
+        evaluate_cb_bps_reset_trap(&c, &m, &bps())
+            .unwrap()
+            .no_reset_price,
+        expected,
+        1e-8,
+    );
+    close(
+        price_cb_with_dilution_and_small_balance_call(&c, &m, &dilution())
+            .unwrap()
+            .diluted_cb_price,
+        expected,
+        1e-8,
+    );
+    s.holder_puts.push(HolderPutWindow {
+        start_date: d(1, 3),
+        end_date: d(1, 3),
+        price: 120.0,
+        notice_days: 0,
+        clean_price: false,
+        trigger: None,
+    });
+    let put = evaluate_cb_bps_reset_trap(&resolve(s.clone()), &m, &bps()).unwrap();
+    assert!(put.put_exercise_indicator_at_spot);
+    close(put.bps_constrained_price, 120.0, 1e-9);
+    s.default_terms.default_date = Some(d(1, 3));
+    let defaulted = price_cb_with_daily_price_limits(&resolve(s), &m, &limits()).unwrap();
+    close(defaulted.clamped_cb_price, 40.0, 1e-9);
+}
+
+#[test]
+fn thirty_close_put_trigger_is_path_state_not_a_spot_only_barrier() {
+    let trigger = TriggerRule {
+        threshold: 0.7,
+        direction: TriggerDirection::AtMost,
+        ..rule(30, 30)
+    };
+    let mut s = spec();
+    s.holder_puts.push(HolderPutWindow {
+        start_date: d(1, 3),
+        end_date: d(1, 4),
+        price: 120.0,
+        notice_days: 0,
+        clean_price: false,
+        trigger: Some(trigger),
+    });
+    let mut seeded = resolve(s.clone());
+    history(&mut seeded, trigger, &[1; 29]);
+    let m = market(5.0, 0.0, 0.0, 0.0, 0.0);
+    let active = price_cb_with_daily_price_limits(&seeded, &m, &limits()).unwrap();
+    let empty = price_cb_with_daily_price_limits(&resolve(s), &m, &limits()).unwrap();
+    close(active.clamped_cb_price, 120.0, 1e-8);
+    close(empty.clamped_cb_price, 106.0, 1e-8);
+}
+
+#[test]
+fn invalid_financial_inputs_and_unsupported_notice_fail_with_typed_errors() {
+    let c = resolve(spec());
+    let m = market(10.0, 0.4, 0.02, 0.0, 0.0);
+    for cfg in [
+        DilutionSmallBalanceConfig {
+            existing_shares: 0.0,
+            ..dilution()
+        },
+        DilutionSmallBalanceConfig {
+            attrition_intensity: f64::NAN,
+            ..dilution()
+        },
+        DilutionSmallBalanceConfig {
+            current_remaining_notional: 2e9,
+            ..dilution()
+        },
+        DilutionSmallBalanceConfig {
+            supply_impact_bps_per_pct_float: -1.0,
+            ..dilution()
+        },
+    ] {
+        assert!(matches!(
+            price_cb_with_dilution_and_small_balance_call(&c, &m, &cfg),
+            Err(CbError::InvalidInput(_))
+        ));
+    }
+    for cfg in [
+        BpsResetTrapConfig {
+            audited_bps_per_share: -1.0,
+            ..bps()
+        },
+        BpsResetTrapConfig {
+            audited_bps_per_share: f64::NAN,
+            ..bps()
+        },
+        BpsResetTrapConfig {
+            bps_equity_beta: 1.01,
+            ..bps()
+        },
+        BpsResetTrapConfig {
+            share_par_value: 0.0,
+            ..bps()
+        },
+    ] {
+        assert!(matches!(
+            evaluate_cb_bps_reset_trap(&c, &m, &cfg),
+            Err(CbError::InvalidInput(_))
+        ));
+    }
+    for board in [
+        BoardPriceLimit::Custom {
+            down_limit: 1.0,
+            up_limit: 0.1,
+        },
+        BoardPriceLimit::Custom {
+            down_limit: -0.1,
+            up_limit: 0.1,
+        },
+        BoardPriceLimit::Custom {
+            down_limit: 0.1,
+            up_limit: f64::NAN,
+        },
+    ] {
+        assert!(matches!(
+            price_cb_with_daily_price_limits(
+                &c,
+                &m,
+                &PriceLimitCbConfig {
+                    board_limit: board,
+                    ..limits()
+                }
+            ),
+            Err(CbError::InvalidInput(_))
+        ));
+    }
+    let mut bad_market = m.clone();
+    bad_market.spot = f64::NAN;
+    assert!(price_cb_with_daily_price_limits(&c, &bad_market, &limits()).is_err());
+    let mut s = spec();
+    let mut with_notice = call(d(1, 3), d(1, 4), None);
+    with_notice.notice_days = 2;
+    s.issuer_calls.push(with_notice);
+    assert!(matches!(
+        price_cb_with_daily_price_limits(&resolve(s), &m, &limits()),
+        Err(CbError::UnsupportedClause(_))
+    ));
+}
+
+#[test]
+fn conditional_reset_counter_changes_a_persistent_conversion_strike() {
+    let trigger = TriggerRule {
+        threshold: 0.7,
+        direction: TriggerDirection::AtMost,
+        ..rule(2, 2)
+    };
+    let mut s = spec();
+    s.maturity_date = d(1, 8);
+    s.conversion.window_end = d(1, 8);
+    s.conversion.window_start = d(1, 5);
+    let mut r = reset(d(1, 4));
+    r.trigger = Some(trigger);
+    s.resets.push(r);
+    let mut seeded = resolve(s.clone());
+    history(&mut seeded, trigger, &[1]);
+    let m = market(5.0, 0.0, 0.0, 0.0, 0.0);
+    let active = price_cb_with_daily_price_limits(&seeded, &m, &limits()).unwrap();
+    let inactive = price_cb_with_daily_price_limits(&resolve(s), &m, &limits()).unwrap();
+    close(active.clamped_cb_price, 500.0, 1e-8);
+    close(inactive.clamped_cb_price, 106.0, 1e-8);
+}
+
+#[test]
+fn long_window_count_closure_conserves_mass_and_uses_count_over_window_expiry() {
+    let trigger = rule(15, 30);
+    let mut s = spec();
+    s.maturity_redemption_pct = 150.0;
+    s.issuer_calls.push(call(d(1, 3), d(1, 4), Some(trigger)));
+    let mut c = resolve(s);
+    let mut bits = vec![1; 14];
+    bits.extend([0; 16]);
+    history(&mut c, trigger, &bits);
+    let result =
+        price_cb_with_daily_price_limits(&c, &market(14.0, 0.0, 0.0, 0.0, 0.0), &limits()).unwrap();
+    // This deliberately tests the disclosed count closure, not an exact 30-bit history.
+    close(result.expected_call_trigger_prob, 16.0 / 30.0, 1e-12);
+    close(
+        result.clamped_cb_price,
+        (140.0 * 16.0 + 150.0 * 14.0) / 30.0,
+        1e-8,
+    );
+}
+
+#[test]
+fn corporate_dividend_is_not_double_counted_and_zero_stock_is_absorbing() {
+    let mut s = spec();
+    s.maturity_date = d(1, 5);
+    s.conversion.window_start = d(1, 5);
+    s.conversion.window_end = d(1, 5);
+    s.conversion.mandatory_conversion_date = Some(d(1, 5));
+    s.corporate_actions.push(CorporateAction::Dividend {
+        ex_date: d(1, 4),
+        amount_per_share: 1.0,
+        source_id: "cash-dividend".into(),
+    });
+    let mut m = market(10.0, 0.0, 0.0, 0.0, 0.0);
+    m.dividends.push(DiscreteDividend {
+        date: d(1, 4),
+        amount: 1.0,
+    });
+    let adjusted = price_cb_with_daily_price_limits(&resolve(s.clone()), &m, &limits()).unwrap();
+    close(adjusted.clamped_cb_price, 100.0, 1e-8);
+    s.corporate_actions.clear();
+    m.dividends[0].amount = 10.0;
+    let zero = price_cb_with_daily_price_limits(&resolve(s), &m, &limits()).unwrap();
+    close(zero.clamped_cb_price, 0.0, 1e-12);
+}
+
+#[test]
+fn bps_beta_tracks_stress_but_share_par_remains_a_hard_floor() {
+    let mut s = spec();
+    s.maturity_redemption_pct = 70.0;
+    s.resets.push(reset(d(2, 5)));
+    let c = resolve(s);
+    let m = market(5.0, 0.0, 0.0, 1.0, 0.0);
+    let cfg = BpsResetTrapConfig {
+        audited_bps_per_share: 7.0,
+        spot_nodes: 161,
+        ..bps()
+    };
+    let fixed = evaluate_cb_bps_reset_trap(&c, &m, &cfg).unwrap();
+    let coupled = evaluate_cb_bps_reset_trap(
+        &c,
+        &m,
+        &BpsResetTrapConfig {
+            bps_equity_beta: 1.0,
+            ..cfg.clone()
+        },
+    )
+    .unwrap();
+    close(fixed.bps_constrained_price, 70.0, 1e-6);
+    assert!(coupled.bps_constrained_price > fixed.bps_constrained_price + 1.0);
+    close(coupled.bps_constrained_price, 100.0 * 5.0 / 7.0, 0.15);
+    let par_trap = evaluate_cb_bps_reset_trap(
+        &c,
+        &m,
+        &BpsResetTrapConfig {
+            bps_equity_beta: 1.0,
+            share_par_value: 8.0,
+            ..cfg
+        },
+    )
+    .unwrap();
+    close(
+        par_trap.bps_constrained_price,
+        par_trap.no_reset_price,
+        1e-6,
+    );
+}
+
+#[test]
+fn unbounded_grid_refines_toward_a_european_cash_plus_call_oracle() {
+    let mut s = spec();
+    s.conversion.window_start = s.maturity_date;
+    s.maturity_redemption_pct = 100.0;
+    let c = resolve(s);
+    let m = market(10.0, 0.4, 0.03, 0.01, 0.0);
+    let t = (c.spec.spec.maturity_date - c.valuation_date) as f64 / 365.0;
+    let exact = 100.0 * (-0.03 * t).exp()
+        + 10.0 * ql_vol::black_scholes_price(10.0, 10.0, 0.4, t, 0.03, 0.01, true);
+    let cfg = PriceLimitCbConfig {
+        board_limit: BoardPriceLimit::Custom {
+            down_limit: 0.99,
+            up_limit: 5.0,
+        },
+        quadrature_nodes: 21,
+        ..limits()
+    };
+    let coarse = price_cb_with_daily_price_limits(
+        &c,
+        &m,
+        &PriceLimitCbConfig {
+            spot_nodes: 81,
+            ..cfg.clone()
+        },
+    )
+    .unwrap();
+    let fine = price_cb_with_daily_price_limits(
+        &c,
+        &m,
+        &PriceLimitCbConfig {
+            spot_nodes: 401,
+            ..cfg
+        },
+    )
+    .unwrap();
+    assert!((fine.unbounded_cb_price - exact).abs() < (coarse.unbounded_cb_price - exact).abs());
+    close(fine.unbounded_cb_price, exact, 0.2);
+}
+
+#[test]
+fn high_order_hermite_rule_preserves_the_lognormal_second_moment() {
+    let cfg = PriceLimitCbConfig {
+        board_limit: BoardPriceLimit::Custom {
+            down_limit: 0.99999,
+            up_limit: 1000.0,
+        },
+        quadrature_nodes: 64,
+        ..limits()
+    };
+    let step = cfg.one_step_transition(0.03, 0.01, 0.4, 0.02).unwrap();
+    let second: f64 = step
+        .outcomes
+        .iter()
+        .map(|x| x.probability * x.gross_return.powi(2))
+        .sum();
+    close(second, ((2.0 * 0.02 + 0.4_f64.powi(2)) * 0.02).exp(), 1e-12);
+}
+
+#[test]
+fn unconditional_root_reset_is_not_lost_by_the_balance_grid() {
+    let mut s = spec();
+    let mut r = reset(d(1, 3));
+    r.reset_price = 5.0;
+    s.resets.push(r);
+    s.conversion.window_start = d(2, 5);
+    let cfg = DilutionSmallBalanceConfig {
+        existing_shares: 1e26,
+        attrition_intensity: 0.0,
+        ..dilution()
+    };
+    let result = price_cb_with_dilution_and_small_balance_call(
+        &resolve(s),
+        &market(10.0, 0.0, 0.0, 0.0, 0.0),
+        &cfg,
+    )
+    .unwrap();
+    close(result.diluted_cb_price, 200.0, 1e-9);
+}
+
+#[test]
+fn a_new_call_window_cannot_reuse_pre_window_hits() {
+    let mut s = spec();
+    s.maturity_date = d(1, 9);
+    s.conversion.window_end = d(1, 9);
+    s.maturity_redemption_pct = 150.0;
+    s.issuer_calls
+        .push(call(d(1, 8), d(1, 9), Some(rule(3, 3))));
+    let result =
+        price_cb_with_daily_price_limits(&resolve(s), &market(14.0, 0.0, 0.0, 0.0, 0.0), &limits())
+            .unwrap();
+    close(result.expected_call_trigger_prob, 0.0, 1e-12);
+    close(result.clamped_cb_price, 150.0, 1e-8);
+}
+
+#[test]
+fn partial_redemption_preserves_cash_and_remaining_conversion_principal() {
+    let mut s = spec();
+    s.conversion.window_start = s.maturity_date;
+    s.corporate_actions
+        .push(CorporateAction::PartialRedemption {
+            effective_date: d(2, 5),
+            fraction: 0.4,
+            source_id: "amortization".into(),
+        });
+    let c = resolve(s);
+    let debt =
+        price_cb_with_daily_price_limits(&c, &market(0.1, 0.0, 0.0, 0.0, 0.0), &limits()).unwrap();
+    close(debt.clamped_cb_price, 40.0 + 60.0 * 1.06, 1e-8);
+    let equity =
+        price_cb_with_daily_price_limits(&c, &market(30.0, 0.0, 0.0, 0.0, 0.0), &limits()).unwrap();
+    close(equity.clamped_cb_price, 40.0 + 60.0 / 10.0 * 30.0, 1e-8);
+    assert!(matches!(
+        price_cb_with_dilution_and_small_balance_call(
+            &c,
+            &market(10.0, 0.2, 0.0, 0.0, 0.0),
+            &dilution()
+        ),
+        Err(CbError::UnsupportedClause(_))
+    ));
+}

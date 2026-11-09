@@ -21,6 +21,8 @@ pub enum PortfolioError {
     CurveCalibration(String),
     #[error("curve cache unavailable after calibration")]
     CacheUnavailable,
+    #[error("invalid convertible input: {0}")]
+    InvalidConvertibleInput(String),
 }
 
 /// Return a stable bit-level representation of an IEEE-754 value for exact
@@ -601,8 +603,17 @@ impl PortfolioDag {
                     })
             })
             .collect();
-        self.trade_recomputes = dirty.len();
-        self.total_trade_recomputes += dirty.len();
+        let vals: Vec<_> = dirty
+            .par_iter()
+            .map(|t| {
+                self.value_trade(t, s, &curves)
+                    .map(|value| ((*t).clone(), value))
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .collect::<Result<_, _>>()?;
+        self.trade_recomputes = vals.len();
+        self.total_trade_recomputes += vals.len();
         // Evict removed/matured trades before inserting newly valued entries.
         // This is essential for long-lived services where portfolios are
         // replaced incrementally and IDs are not reused.
@@ -611,10 +622,6 @@ impl PortfolioDag {
                 .iter()
                 .any(|trade| trade_id(trade) == entry.valuation.id)
         });
-        let vals: Vec<_> = dirty
-            .par_iter()
-            .map(|t| ((*t).clone(), self.value_trade(t, s, &curves)))
-            .collect();
         let market_cache = (!vals.is_empty()).then(|| Arc::new(s.clone()));
         for (trade, valuation) in vals {
             let Some(market) = market_cache.as_ref() else {
@@ -726,8 +733,8 @@ impl PortfolioDag {
         t: &PortfolioTrade,
         s: &MarketSnapshot,
         curves: &ql_curves::CalibratedCurveSystem,
-    ) -> TradeValuation {
-        match t {
+    ) -> Result<TradeValuation, PortfolioError> {
+        Ok(match t {
             PortfolioTrade::IrsSwap {
                 id,
                 notional,
@@ -895,7 +902,24 @@ impl PortfolioDag {
                     price_convertible_bond_with_notice_shout,
                 };
 
-                assert!(notional.is_finite(), "convertible notional must be finite");
+                let invalid = |message: &str| {
+                    PortfolioError::InvalidConvertibleInput(format!("trade {id}: {message}"))
+                };
+                if !notional.is_finite()
+                    || !s.eq_spot.is_finite()
+                    || s.eq_spot <= 0.0
+                    || !conversion_ratio.is_finite()
+                    || *conversion_ratio <= 0.0
+                    || !(130.0 / conversion_ratio).is_finite()
+                    || [*coupon_rate, *credit_spread, s.eq_vol]
+                        .into_iter()
+                        .chain(call_price.iter().copied())
+                        .chain(put_price.iter().copied())
+                        .any(|x| !x.is_finite() || x < 0.0)
+                    || !(1..=4096).contains(steps)
+                {
+                    return Err(invalid("non-finite or out-of-domain terms/market"));
+                }
                 let maturity = TENORS[(*maturity_tenor_idx).min(TENORS.len() - 1)];
                 let (zero_rate, zero_rate_dv01) = curves.value_and_par_dv01(|params| {
                     let ois = DiscountCurve::new(
@@ -905,6 +929,39 @@ impl PortfolioDag {
                     );
                     -ois.discount_factor(maturity).ln() / maturity
                 });
+                let dt = maturity / *steps as f64;
+                let growth = (zero_rate * dt).exp();
+                let up = (s.eq_vol * dt.sqrt()).exp();
+                let probability = (growth - 1.0 / up) / (up - 1.0 / up);
+                let notice_dt = (30.0_f64 / 365.0).min(dt) / *steps as f64;
+                let notice_up = (s.eq_vol * notice_dt.sqrt()).exp();
+                let notice_probability = ((zero_rate * notice_dt).exp() - 1.0 / notice_up)
+                    / (notice_up - 1.0 / notice_up);
+                let cash_bound = (100.0 * (1.0 + coupon_rate * maturity)
+                    + call_price.unwrap_or(0.0)
+                    + put_price.unwrap_or(0.0))
+                    * (zero_rate.abs() * maturity).exp();
+                if !zero_rate.is_finite()
+                    || !growth.is_finite()
+                    || (s.eq_vol > 0.0
+                        && (!(0.0..=1.0).contains(&probability)
+                            || (call_price.is_some()
+                                && !(0.0..=1.0).contains(&notice_probability))))
+                    || !(s.eq_spot
+                        * conversion_ratio
+                        * (s.eq_vol
+                            * ((maturity * *steps as f64).sqrt()
+                                + (30.0 / 365.0 * *steps as f64).sqrt())
+                            + zero_rate.abs() * maturity)
+                            .exp())
+                    .is_finite()
+                    || !cash_bound.is_finite()
+                    || !((zero_rate.abs() + credit_spread) * maturity).is_finite()
+                {
+                    return Err(invalid(
+                        "non-finite lattice or CRR arbitrage; refine the grid",
+                    ));
+                }
                 let spec = NoticePeriodConvertibleSpec {
                     bond: ConvertibleBondSpec {
                         spot: Dual::<2>::variable(s.eq_spot, 0),
@@ -930,11 +987,16 @@ impl PortfolioDag {
                 let price = price_convertible_bond_with_notice_shout(&spec, *steps, *steps)
                     .total_price
                     * (*notional / 100.0);
+                let par_dv01: Vec<_> = zero_rate_dv01.iter().map(|dz| dz * price.d[1]).collect();
+                if !price.val.is_finite() || price.d.iter().chain(&par_dv01).any(|x| !x.is_finite())
+                {
+                    return Err(invalid("valuation or scaled risk overflow"));
+                }
                 TradeValuation {
                     id: *id,
                     npv: price.val,
-                    // Preserve the curve API's derivative-per-unit-quote convention.
-                    par_dv01: zero_rate_dv01.iter().map(|dz| dz * price.d[1]).collect(),
+                    // Curve risk is derivative per unit quote, not per basis point.
+                    par_dv01,
                     eq_delta: price.d[0],
                 }
             }
@@ -983,7 +1045,7 @@ impl PortfolioDag {
                     eq_delta: price.d[0],
                 }
             }
-        }
+        })
     }
 }
 
@@ -1062,7 +1124,7 @@ mod tests {
         let trade = convertible();
         let curves = build_curve_system(&market);
         let dag = PortfolioDag::new();
-        let value = dag.value_trade(&trade, &market, &curves);
+        let value = dag.value_trade(&trade, &market, &curves).unwrap();
         assert_eq!(value.id, 6);
         assert!(value.npv > 5_000_000.0);
         assert!(value.eq_delta > 0.0);
@@ -1114,9 +1176,13 @@ mod tests {
                 up.fwd_quotes[pillar - 3] += bump;
                 down.fwd_quotes[pillar - 3] -= bump;
             }
-            let up_pv = dag.value_trade(&trade, &up, &build_curve_system(&up)).npv;
+            let up_pv = dag
+                .value_trade(&trade, &up, &build_curve_system(&up))
+                .unwrap()
+                .npv;
             let down_pv = dag
                 .value_trade(&trade, &down, &build_curve_system(&down))
+                .unwrap()
                 .npv;
             assert_close(
                 value.par_dv01[pillar],
@@ -1250,10 +1316,9 @@ mod tests {
         for spot in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             snapshot.eq_spot = spot;
             assert!(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    PortfolioDag::new().value_trade(&trade, &snapshot, &curves)
-                }))
-                .is_err()
+                PortfolioDag::new()
+                    .value_trade(&trade, &snapshot, &curves)
+                    .is_err()
             );
         }
     }

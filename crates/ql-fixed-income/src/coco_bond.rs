@@ -1,3 +1,7 @@
+use crate::convertible_bond::{
+    assert_finite, assert_nonnegative, assert_positive, coupon_step_table, diffusion_stencil,
+    solve_tridiagonal, tf_step_discounts, validate_coupon_times, validated_crr_step,
+};
 use ql_ad::Real;
 use ql_vol::black_scholes_price;
 
@@ -121,8 +125,15 @@ fn hit_probability<T: Real>(
     if s.spot.val() <= s.trigger_barrier.val() {
         return T::one();
     }
-    if t <= 0.0 || s.eq_vol.val() <= 1e-14 {
+    if t <= 0.0 {
         return T::zero();
+    }
+    if s.eq_vol.val() <= 1e-14 {
+        return if (s.spot * (drift * t).exp()).val() <= s.trigger_barrier.val() {
+            T::one()
+        } else {
+            T::zero()
+        };
     }
     let sig = s.eq_vol * T::from_f64(t.sqrt());
     let drift_t = if stock_weight { drift + sig2 } else { drift };
@@ -241,8 +252,15 @@ fn hit<T: Real>(s: T, b: T, mu: T, sig: T, t: T) -> T {
     if b.val() >= s.val() {
         return T::one();
     }
-    if b.val() <= 0. || sig.val() <= 1e-12 || t.val() <= 0. {
+    if b.val() <= 0. || t.val() <= 0. {
         return T::zero();
+    }
+    if sig.val() <= 1e-12 {
+        return if (s * (mu * t).exp()).val() <= b.val() {
+            T::one()
+        } else {
+            T::zero()
+        };
     }
     let l = (b / s).ln();
     let sig2 = sig * sig;
@@ -263,12 +281,32 @@ fn hit_with_precomputed<T: Real>(s: T, b: T, mu: T, sig: T, t: T, params: HitPre
     if b.val() >= s.val() {
         return T::one();
     }
-    if b.val() <= 0. || sig.val() <= 1e-12 || t.val() <= 0. {
+    if b.val() <= 0. || t.val() <= 0. {
         return T::zero();
     }
+    if sig.val() <= 1e-12 {
+        return if (s * (mu * t).exp()).val() <= b.val() {
+            T::one()
+        } else {
+            T::zero()
+        };
+    }
     let st = sig * t.sqrt();
-    let a = ((params.l - mu * t) / st).norm_cdf();
-    (a + params.exp_factor * ((params.l + mu * t) / st).norm_cdf())
+    let a = (params.l - mu * t) / st;
+    let z = (params.l + mu * t) / st;
+    let reflected = if params.exp_factor.val().is_finite() {
+        params.exp_factor * z.norm_cdf()
+    } else {
+        // Overflow implies z < -37. Combine exponents before evaluating the
+        // normal-tail Mills expansion: exp(c) * phi(z) = phi(a).
+        let inv = -T::one() / z;
+        let inv2 = inv * inv;
+        a.norm_pdf()
+            * inv
+            * (T::one() - inv2 + inv2 * inv2 * 3.0 - inv2.powf(3.0) * 15.0 + inv2.powf(4.0) * 105.0
+                - inv2.powf(5.0) * 945.0)
+    };
+    (a.norm_cdf() + reflected)
         .max_val(T::zero())
         .min_val(T::one())
 }
@@ -462,10 +500,9 @@ pub fn price_coupled_coco_mandatory_lattice<T: Real>(
     validate_coupled_coco(spec);
     let n = steps;
     let dt = spec.maturity / n as f64;
-    let (up, down, p) =
-        crate::convertible_bond::validated_crr_step(spec.rate - spec.div_yield, spec.vol, dt);
+    let (up, down, p) = validated_crr_step(spec.rate - spec.div_yield, spec.vol, dt);
     let q = T::one() - p;
-    let discount = (-(spec.rate + spec.credit_spread) * dt).exp();
+    let (_, discount) = tf_step_discounts(spec.rate, spec.credit_spread, dt);
     let coupons = coupled_coco_coupons(spec, n);
     // Columns: paid coupons, cancelled coupons, trigger payoff, terminal payoff,
     // undiscounted trigger probability.
@@ -523,35 +560,32 @@ pub fn price_coupled_coco_mandatory_lattice<T: Real>(
 }
 
 fn validate_coupled_coco<T: Real>(spec: &CoupledCoCoMandatoryLatticeSpec<T>) {
-    for value in [
-        spec.spot,
-        spec.face_value,
-        spec.maturity,
-        spec.lower_strike,
-        spec.upper_strike,
-        spec.initial_cet1_ratio,
-    ] {
-        assert!(
-            value.val().is_finite() && value.val() > 0.0,
-            "spot, principal, maturity, strikes and initial CET1 must be positive"
-        );
-    }
-    for value in [spec.rate, spec.div_yield, spec.cet1_drift] {
-        assert!(value.val().is_finite(), "rates must be finite");
-    }
-    for value in [
-        spec.vol,
-        spec.credit_spread,
-        spec.coupon_rate,
-        spec.cet1_equity_beta,
-        spec.mda_threshold,
-        spec.cet1_trigger,
-    ] {
-        assert!(
-            value.val().is_finite() && value.val() >= 0.0,
-            "volatility, spread, coupon and capital parameters must be non-negative"
-        );
-    }
+    assert_positive(
+        [
+            spec.spot,
+            spec.face_value,
+            spec.maturity,
+            spec.lower_strike,
+            spec.upper_strike,
+            spec.initial_cet1_ratio,
+        ],
+        "spot, principal, maturity, strikes and initial CET1 must be positive",
+    );
+    assert_finite(
+        [spec.rate, spec.div_yield, spec.cet1_drift],
+        "rates must be finite",
+    );
+    assert_nonnegative(
+        [
+            spec.vol,
+            spec.credit_spread,
+            spec.coupon_rate,
+            spec.cet1_equity_beta,
+            spec.mda_threshold,
+            spec.cet1_trigger,
+        ],
+        "volatility, spread, coupon and capital parameters must be non-negative",
+    );
     assert!(
         spec.lower_strike.val() <= spec.upper_strike.val(),
         "mandatory strikes must be ordered"
@@ -597,21 +631,6 @@ impl Default for CoupledCoCoMandatoryPdeConfig<f64> {
             cet1_upper_multiple: 2.5,
         }
     }
-}
-
-// Generator coefficients: use central drift unless it would destroy monotonicity.
-fn coco_stencil<T: Real>(variance: T, drift: T, h: T) -> [T; 3] {
-    let diffusion = variance / (h * h) * 0.5;
-    let wind = drift / h;
-    let (lo, hi) = if diffusion.val() >= wind.val().abs() * 0.5 {
-        (diffusion - wind * 0.5, diffusion + wind * 0.5)
-    } else {
-        (
-            diffusion + (-wind).max_val(T::zero()),
-            diffusion + wind.max_val(T::zero()),
-        )
-    };
-    [lo, -lo - hi, hi]
 }
 
 struct CocoAdi<T: Real> {
@@ -682,14 +701,14 @@ impl<T: Real> CocoAdi<T> {
         let mut solution = vec![T::zero(); len];
         for line in 0..lines {
             for m in 0..5 {
-                for pos in 0..len {
+                let rows = (0..len).map(|pos| {
                     let (i, j) = if axis == 1 { (pos, line) } else { (line, pos) };
                     let n = i * self.ny + j;
                     let a = if axis == 1 { self.x[pos] } else { self.y[pos] };
-                    let (lower, diagonal, high, value) = if self.absorbing && j == 0 {
-                        (T::zero(), T::one(), T::zero(), self.boundary[i][m])
+                    if self.absorbing && j == 0 {
+                        [T::zero(), T::one(), T::zero(), self.boundary[i][m]]
                     } else {
-                        (
+                        [
                             -h * a[0],
                             T::one()
                                 - h * (a[1]
@@ -700,30 +719,10 @@ impl<T: Real> CocoAdi<T> {
                                     }),
                             -h * a[2],
                             rhs[n][m] - h * old[n][m],
-                        )
-                    };
-                    let pivot = diagonal
-                        - if pos > 0 {
-                            lower * upper[pos - 1]
-                        } else {
-                            T::zero()
-                        };
-                    assert!(
-                        pivot.val().is_finite() && pivot.val().abs() > 1e-14,
-                        "singular ADI sweep"
-                    );
-                    upper[pos] = high / pivot;
-                    solution[pos] = (value
-                        - if pos > 0 {
-                            lower * solution[pos - 1]
-                        } else {
-                            T::zero()
-                        })
-                        / pivot;
-                }
-                for pos in (0..len - 1).rev() {
-                    solution[pos] = solution[pos] - upper[pos] * solution[pos + 1];
-                }
+                        ]
+                    }
+                });
+                solve_tridiagonal(rows, &mut upper, &mut solution);
                 for (pos, &value) in solution.iter().enumerate() {
                     let n = if axis == 1 {
                         pos * self.ny + line
@@ -750,15 +749,13 @@ pub fn price_coupled_coco_mandatory_adi_pde<T: Real>(
         config.spot_nodes >= 7 && config.cet1_nodes >= 5 && config.time_steps >= 2,
         "invalid PDE grid"
     );
-    for v in [
-        config.cet1_idiosyncratic_vol,
-        config.cet1_mean_reversion_speed,
-    ] {
-        assert!(
-            v.val().is_finite() && v.val() >= 0.0,
-            "invalid CET1 dynamics"
-        );
-    }
+    assert_nonnegative(
+        [
+            config.cet1_idiosyncratic_vol,
+            config.cet1_mean_reversion_speed,
+        ],
+        "invalid CET1 dynamics",
+    );
     assert!(config.cet1_long_run_ratio.val().is_finite() && config.cet1_long_run_ratio.val() > 0.0);
     assert!(config.spot_std_devs.is_finite() && config.spot_std_devs >= 2.0);
     assert!(config.cet1_upper_multiple.is_finite() && config.cet1_upper_multiple > 1.05);
@@ -815,7 +812,7 @@ pub fn price_coupled_coco_mandatory_adi_pde<T: Real>(
     };
     let dx = xmax * 2.0 / (nx - 1) as f64;
     let dy = ymax / (ny - 1) as f64;
-    let mut x = vec![coco_stencil(variance, drift, dx); nx];
+    let mut x = vec![diffusion_stencil(variance, drift, dx); nx];
     let lower_inward = drift.max_val(T::zero()) / dx;
     let upper_inward = (-drift).max_val(T::zero()) / dx;
     x[0] = [T::zero(), -lower_inward, lower_inward];
@@ -832,7 +829,7 @@ pub fn price_coupled_coco_mandatory_adi_pde<T: Real>(
             let inward = mu.max_val(T::zero()) / dy;
             [T::zero(), -inward, inward]
         } else {
-            coco_stencil(yvariance, mu, dy)
+            diffusion_stencil(yvariance, mu, dy)
         });
     }
     let spots: Vec<T> = (0..nx)
@@ -890,17 +887,16 @@ pub fn price_coupled_coco_mandatory_adi_pde<T: Real>(
         adi.pin(&mut predictor);
         let first = adi.sweep(&predictor, &a1, dt * 0.5, 1);
         let mut next = adi.sweep(&first, &a2, dt * 0.5, 2);
-        if adi.cross.val().abs() > 0.0 {
-            let corrected = adi.apply(&next, 0);
-            for n in 0..u.len() {
-                for m in 0..5 {
-                    predictor[n][m] += dt * 0.5 * (corrected[n][m] - a0[n][m]);
-                }
+        // A zero primal cross coefficient can still carry an AD derivative.
+        let corrected = adi.apply(&next, 0);
+        for n in 0..u.len() {
+            for m in 0..5 {
+                predictor[n][m] += dt * 0.5 * (corrected[n][m] - a0[n][m]);
             }
-            adi.pin(&mut predictor);
-            let first = adi.sweep(&predictor, &a1, dt * 0.5, 1);
-            next = adi.sweep(&first, &a2, dt * 0.5, 2);
         }
+        adi.pin(&mut predictor);
+        let first = adi.sweep(&predictor, &a1, dt * 0.5, 1);
+        next = adi.sweep(&first, &a2, dt * 0.5, 2);
         add_coupon(&mut next, coupons[k]);
         u = next;
     }
@@ -920,21 +916,15 @@ pub fn price_coupled_coco_mandatory_adi_pde<T: Real>(
 }
 
 fn coupled_coco_coupons<T: Real>(spec: &CoupledCoCoMandatoryLatticeSpec<T>, n: usize) -> Vec<T> {
-    let dt = spec.maturity / n as f64;
-    let mut coupons = vec![T::zero(); n + 1];
-    let mut previous = T::zero();
-    for &time in &spec.coupon_times {
-        assert!(
-            time.val().is_finite()
-                && time.val() > previous.val()
-                && time.val() <= spec.maturity.val(),
-            "coupon dates must increase within maturity"
-        );
-        let k = ((time / dt).val().round() as usize).clamp(1, n);
-        coupons[k] += spec.face_value * spec.coupon_rate * (time - previous);
-        previous = time;
-    }
-    coupons
+    validate_coupon_times(&spec.coupon_times, spec.maturity);
+    coupon_step_table(
+        spec.coupon_times
+            .iter()
+            .map(|&time| (time, spec.coupon_rate)),
+        spec.face_value,
+        spec.maturity / n as f64,
+        n,
+    )
 }
 
 fn coupled_coco_trigger_payoff<T: Real>(spec: &CoupledCoCoMandatoryLatticeSpec<T>, spot: T) -> T {
@@ -1015,42 +1005,39 @@ pub fn price_bail_in_capital_waterfall<T: Real>(
     steps: usize,
 ) -> BailInCapitalWaterfallReport<T> {
     assert!((1..=200).contains(&steps), "steps must be in 1..=200");
-    for value in [
-        spec.initial_cet1_ratio,
-        spec.cet1_vol,
-        spec.risk_weighted_assets,
-        spec.maturity,
-        spec.at1_notional,
-        spec.tier2_notional,
-        spec.senior_mrel_notional,
-        spec.ponv_trigger,
-        spec.at1_trigger,
-        spec.mda_threshold,
-    ] {
-        assert!(
-            value.val().is_finite() && value.val() > 0.0,
-            "positive finite capital input required"
-        );
-    }
+    assert_positive(
+        [
+            spec.initial_cet1_ratio,
+            spec.cet1_vol,
+            spec.risk_weighted_assets,
+            spec.maturity,
+            spec.at1_notional,
+            spec.tier2_notional,
+            spec.senior_mrel_notional,
+            spec.ponv_trigger,
+            spec.at1_trigger,
+            spec.mda_threshold,
+        ],
+        "positive finite capital input required",
+    );
     assert!(
         spec.ponv_trigger.val() < spec.at1_trigger.val()
             && spec.at1_trigger.val() <= spec.mda_threshold.val(),
         "triggers must satisfy PONV < AT1 <= MDA"
     );
-    for value in [spec.cet1_drift, spec.rate] {
-        assert!(value.val().is_finite(), "finite drift and rate required");
-    }
-    for value in [
-        spec.credit_spread,
-        spec.at1_coupon_rate,
-        spec.tier2_coupon_rate,
-        spec.senior_mrel_coupon_rate,
-    ] {
-        assert!(
-            value.val().is_finite() && value.val() >= 0.0,
-            "nonnegative finite coupon or spread required"
-        );
-    }
+    assert_finite(
+        [spec.cet1_drift, spec.rate],
+        "finite drift and rate required",
+    );
+    assert_nonnegative(
+        [
+            spec.credit_spread,
+            spec.at1_coupon_rate,
+            spec.tier2_coupon_rate,
+            spec.senior_mrel_coupon_rate,
+        ],
+        "nonnegative finite coupon or spread required",
+    );
     for value in [
         spec.at1_recapitalization_efficiency,
         spec.at1_equity_dilution_share,
@@ -1161,7 +1148,7 @@ fn bail_in_waterfall_value<T: Real>(
         .max_val(T::from_f64(0.05))
         .min_val(T::from_f64(0.95));
     let down_probability = T::one() - probability;
-    let discount = (-(spec.rate + spec.credit_spread) * dt).exp();
+    let (_, discount) = tf_step_discounts(spec.rate, spec.credit_spread, dt);
     let coupons = [
         spec.at1_notional * spec.at1_coupon_rate * dt,
         spec.tier2_notional * spec.tier2_coupon_rate * dt,

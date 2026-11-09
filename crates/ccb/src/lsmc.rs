@@ -908,8 +908,6 @@ fn price_lsmc_cb_internal(
                 .valuation_date
                 .add_days((maturity * 365.0).round() as i32)
         });
-    let (step_bond_cash, deterministic_default, deterministic_default_cash) =
-        map_step_events(contract, terminal_date, maturity, steps, dt);
     let sigma_sqrt_dt = sigma * sqrt_dt;
     let initial_call_trigger = trigger_state_for_kind(contract, 0);
     let initial_reset_trigger = trigger_state_for_kind(contract, 1).or_else(|| {
@@ -927,6 +925,9 @@ fn price_lsmc_cb_internal(
         }
     });
     let initial_put_trigger = trigger_state_for_kind(contract, 2);
+    let mut step_bond_cash = vec![0.0; steps + 1];
+    let mut deterministic_default = None;
+    let mut deterministic_default_cash = None;
     let mut step_crossed_events = vec![Vec::new(); steps + 1];
     for event in contract
         .event_book
@@ -936,6 +937,16 @@ fn price_lsmc_cb_internal(
     {
         let mapped = event_step(contract, event.date, dt, steps);
         step_crossed_events[mapped].push(event);
+        match event.kind {
+            EventKind::Coupon | EventKind::Redemption if event.date != terminal_date => {
+                step_bond_cash[mapped] += event.cash_amount;
+            }
+            EventKind::Default => {
+                deterministic_default = Some(mapped);
+                deterministic_default_cash = Some(event.cash_amount);
+            }
+            _ => {}
+        }
     }
     let half_sigma2 = 0.5 * sigma * sigma;
     let mut step_schedules = Vec::with_capacity(steps + 1);
@@ -1252,7 +1263,12 @@ fn price_lsmc_cb_internal(
                             if schedule.call_waiver {
                                 state.reset();
                             } else {
-                                state.try_observe(schedule.date, close, conversion_price, status)?;
+                                state.try_observe(
+                                    schedule.date,
+                                    close,
+                                    conversion_price,
+                                    status,
+                                )?;
                             }
                             soft_call[step] = state.active();
                         } else {
@@ -1414,7 +1430,12 @@ fn price_lsmc_cb_internal(
                     if let Some(state) = put_state.as_mut() {
                         if schedule.put_win {
                             if game_config.is_none() || reset_state.is_none() {
-                                state.try_observe(schedule.date, close, conversion_price, status)?;
+                                state.try_observe(
+                                    schedule.date,
+                                    close,
+                                    conversion_price,
+                                    status,
+                                )?;
                             }
                             conditional_put[step] = state.active();
                         } else {
@@ -3018,39 +3039,6 @@ fn compute_lsmc_pathwise_lr_stats(
     }
 }
 
-fn map_step_events(
-    contract: &ResolvedConvertibleBond,
-    terminal_date: ql_time::Date,
-    maturity: f64,
-    steps: usize,
-    dt: f64,
-) -> (Vec<f64>, Option<usize>, Option<f64>) {
-    let mut cash = vec![0.0; steps + 1];
-    let mut default_step = None;
-    let mut default_cash = None;
-    for event in contract
-        .event_book
-        .events
-        .iter()
-        .filter(|event| event.date > contract.valuation_date)
-    {
-        let mapped = event_step(contract, event.date, dt, steps);
-        match event.kind {
-            EventKind::Coupon if event.date != terminal_date => cash[mapped] += event.cash_amount,
-            EventKind::Redemption if event.date != terminal_date => {
-                cash[mapped] += event.cash_amount
-            }
-            EventKind::Default => {
-                default_step = Some(mapped);
-                default_cash = Some(event.cash_amount);
-            }
-            _ => {}
-        }
-    }
-    let _ = maturity;
-    (cash, default_step, default_cash)
-}
-
 fn event_step(
     contract: &ResolvedConvertibleBond,
     date: ql_time::Date,
@@ -3225,43 +3213,26 @@ fn active_put_event(
             .spec
             .holder_puts
             .iter()
-            .filter(|put| date >= put.start_date && date <= put.end_date)
-            .filter_map(|put| {
-                contract
-                    .event_book
-                    .events
-                    .iter()
-                    .filter(|event| {
+            .find(|put| date >= put.start_date && date <= put.end_date)
+            .map(|put| {
+                let events = || {
+                    contract.event_book.events.iter().filter(|event| {
                         event.date >= put.start_date
-                            && event.date <= date
                             && event.date <= put.end_date
+                            && event.source_id.starts_with("holder-put-")
+                            && matches!(event.kind, EventKind::HolderPut { .. })
                     })
+                };
+                events()
                     .rev()
-                    .find_map(|event| match &event.kind {
-                        EventKind::HolderPut { price, trigger, .. }
-                            if event.source_id.starts_with("holder-put-") =>
-                        {
-                            Some((*price, *trigger))
-                        }
+                    .find(|event| event.date <= date)
+                    .or_else(|| events().next())
+                    .and_then(|event| match event.kind {
+                        EventKind::HolderPut { price, trigger, .. } => Some((price, trigger)),
                         _ => None,
                     })
-                    .or_else(|| {
-                        contract
-                            .event_book
-                            .events
-                            .iter()
-                            .find_map(|event| match &event.kind {
-                                EventKind::HolderPut { price, trigger, .. }
-                                    if event.source_id.starts_with("holder-put-") =>
-                                {
-                                    Some((*price, *trigger))
-                                }
-                                _ => None,
-                            })
-                    })
-                    .or(Some((put.price, put.trigger)))
+                    .unwrap_or((put.price, put.trigger))
             })
-            .next()
     })
 }
 

@@ -1907,8 +1907,6 @@ fn eval_smooth_tf_lattice<T: Real>(
     }
 
     for step in (0..steps).rev() {
-        let mut next_values = vec![T::zero(); step + 1];
-        let mut next_debt = vec![T::zero(); step + 1];
         for index in 0..=step {
             let expected_value = p * values[index] + (T::one() - p) * values[index + 1];
             let expected_debt = p * debt[index] + (T::one() - p) * debt[index + 1];
@@ -1958,11 +1956,9 @@ fn eval_smooth_tf_lattice<T: Real>(
             let conversion = conversion_value(node);
             let conversion_weight =
                 (conversion - adjusted_value).smooth_heaviside(T::zero(), smoothing_width);
-            next_values[index] = smooth_max_lattice(adjusted_value, conversion, smoothing_width);
-            next_debt[index] = (T::one() - conversion_weight) * adjusted_debt;
+            values[index] = smooth_max_lattice(adjusted_value, conversion, smoothing_width);
+            debt[index] = (T::one() - conversion_weight) * adjusted_debt;
         }
-        values = next_values;
-        debt = next_debt;
     }
     (values[0], debt[0])
 }
@@ -3419,15 +3415,7 @@ fn shift_market(
     }
     if discount_times.is_empty() {
         discount_times.push(1.0 / 365.0);
-        discount_values.push(
-            market
-                .discount_curve
-                .discounts
-                .last()
-                .copied()
-                .unwrap_or(anchor_discount)
-                / anchor_discount,
-        );
+        discount_values.push(market.discount_factor(shift_years + 1.0 / 365.0) / anchor_discount);
     }
     let discount_curve = DiscountCurve::try_new(reference_date, discount_times, discount_values)
         .map_err(|error| {
@@ -4716,8 +4704,6 @@ pub fn price_convertible_asset_swap_schedule(
                     let end = (call.end_date - contract.valuation_date).max(0) as f64 / 365.0;
                     time + 0.5 * dt >= start && time - 0.5 * dt <= end
                 });
-            let mut next_cb = vec![0.0; step + 1];
-            let mut next_ascot = vec![0.0; step + 1];
             for j in 0..=step {
                 let node_spot = spot_override * u.powi((2 * j) as i32 - step as i32);
                 let parity = contract.state.conversion_ratio * node_spot;
@@ -4729,11 +4715,9 @@ pub fn price_convertible_asset_swap_schedule(
                 let ascot_cont =
                     option_discount * (p * ascot_values[j + 1] + (1.0 - p) * ascot_values[j]);
                 let ascot_exercise = (parity.max(cb_value) - recall_strike).max(0.0);
-                next_cb[j] = cb_value;
-                next_ascot[j] = ascot_cont.max(ascot_exercise);
+                cb_values[j] = cb_value;
+                ascot_values[j] = ascot_cont.max(ascot_exercise);
             }
-            cb_values = next_cb;
-            ascot_values = next_ascot;
         }
 
         let mut option_value = ascot_values[0];

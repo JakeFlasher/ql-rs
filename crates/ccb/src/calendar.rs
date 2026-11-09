@@ -20,6 +20,8 @@ impl CalendarVersion {
         if self.id.is_empty()
             || self.valid_from > self.valid_to
             || self.release_date > self.valid_to
+            || self.valid_from < BitsetCalendar::START
+            || self.valid_to > BitsetCalendar::END
         {
             return Err(CbContractError::Calendar(
                 "invalid calendar version metadata".into(),
@@ -439,7 +441,7 @@ impl ChinaExchangeCalendar {
         } else {
             format!("cn-exchange-{start_year}-{end_year}-released-v1")
         };
-        let calendar = Self::from_released_snapshot(
+        Self::from_released_snapshot(
             CalendarVersion {
                 id,
                 venue,
@@ -462,8 +464,7 @@ impl ChinaExchangeCalendar {
             },
             &holidays,
             &[],
-        )?;
-        Ok(calendar)
+        )
     }
 
     /// Select the released embedded snapshot covering a date. No future

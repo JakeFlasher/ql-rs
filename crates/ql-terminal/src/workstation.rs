@@ -3,6 +3,8 @@ use super::*;
 use std::cell::RefCell;
 use std::sync::Arc;
 
+pub(super) const CONVERTIBLE_TRADE_ID: usize = 6;
+
 /// Allocation-free dependency key for the calibrated curve system.
 ///
 /// Curves only depend on the reference date and the six quoted pillars.  In
@@ -140,7 +142,6 @@ pub(super) struct ScenarioFrameCacheEntry {
     pub(super) scenario: ScenarioKind,
     pub(super) market: MarketSnapshot,
     pub(super) frame: WorkstationFrameData,
-    pub(super) summary: PortfolioRiskSummary,
 }
 
 pub struct DeskWorkstation {
@@ -246,9 +247,9 @@ impl DeskWorkstation {
                 expiry: 1.0,
             },
             PortfolioTrade::ConvertibleBond {
-                id: 6,
+                id: CONVERTIBLE_TRADE_ID,
                 notional: 5_000_000.0,
-                maturity_tenor_idx: 2, // 5Y in the snapshot's 1Y/2Y/5Y curve.
+                maturity_tenor_idx: 2,
                 conversion_ratio: 1.0,
                 coupon_rate: 0.02,
                 credit_spread: 0.015,
@@ -280,6 +281,23 @@ impl DeskWorkstation {
             scenario_frame_cache: Vec::new(),
         }
     }
+    pub(super) fn evaluate_scenario_portfolio(
+        &mut self,
+        market: &MarketSnapshot,
+    ) -> PortfolioRiskSummary {
+        let bump = self.scenario_credit_bump();
+        if bump == 0.0 {
+            return self.dag.evaluate_portfolio(market, &self.trades);
+        }
+        let mut trades = self.trades.clone();
+        for trade in &mut trades {
+            if let PortfolioTrade::ConvertibleBond { credit_spread, .. } = trade {
+                *credit_spread += bump;
+            }
+        }
+        self.dag.evaluate_portfolio(market, &trades)
+    }
+
     pub fn set_scenario(&mut self, scenario: ScenarioKind) {
         self.scenario = scenario;
     }
@@ -603,5 +621,70 @@ impl DeskWorkstation {
 impl Default for DeskWorkstation {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod convertible_tests {
+    use super::*;
+
+    #[test]
+    fn credit_stress_reprices_convertible_without_mutating_base_trade() {
+        let mut desk = DeskWorkstation::new();
+        let market = desk.base_market.clone();
+        let base = desk
+            .dag
+            .cached_trade_valuation(CONVERTIBLE_TRADE_ID)
+            .unwrap()
+            .npv;
+        desk.scenario = ScenarioKind::CreditWideningPlus100Bp;
+        let summary = desk.evaluate_scenario_portfolio(&market);
+        assert_eq!(summary.last_trade_recomputes, 1);
+        assert!(
+            desk.dag
+                .cached_trade_valuation(CONVERTIBLE_TRADE_ID)
+                .unwrap()
+                .npv
+                < base
+        );
+        assert_eq!(
+            desk.evaluate_scenario_portfolio(&market)
+                .last_trade_recomputes,
+            0
+        );
+        desk.scenario = ScenarioKind::Normal;
+        desk.evaluate_scenario_portfolio(&market);
+        assert_eq!(
+            desk.dag
+                .cached_trade_valuation(CONVERTIBLE_TRADE_ID)
+                .unwrap()
+                .npv,
+            base
+        );
+    }
+
+    #[test]
+    fn revisiting_cached_scenario_keeps_public_convertible_valuation_current() {
+        let mut desk = DeskWorkstation::new();
+        desk.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
+        let first = desk.step_tick();
+        desk.set_scenario(ScenarioKind::EquityCrashMinus15Pct);
+        desk.step_tick();
+        desk.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
+        let revisited = desk.step_tick();
+        assert_eq!(first.total_npv, revisited.total_npv);
+        let row = revisited
+            .blotter_rows
+            .iter()
+            .find(|(label, _, _)| label == "CONV-5Y-SHOUT")
+            .unwrap();
+        assert_eq!(
+            row.1,
+            desk.dag
+                .cached_trade_valuation(CONVERTIBLE_TRADE_ID)
+                .unwrap()
+                .npv
+        );
+        assert_eq!(desk.step_tick().dag_recomputed_trades, 0);
     }
 }

@@ -19,40 +19,30 @@ pub struct ConvertibleBondSpec<T: Real> {
 pub fn price_convertible_bond_tf<T: Real>(s: &ConvertibleBondSpec<T>, steps: usize) -> (T, T) {
     let n = steps.max(1);
     let dt = s.maturity / n as f64;
-    // In the zero-volatility limit the CRR up/down factors coincide and the
-    // usual risk-neutral probability is 0/0.  Collapse to a deterministic
-    // forward growth factor instead; using `p=0.5` keeps both branches equal
-    // while preserving the correct drift.
-    let deterministic = s.vol.val().abs() < 1e-14;
-    let u = if deterministic {
-        ((s.rate - s.div_yield) * dt).exp()
+    if s.maturity.val() == 0.0 {
+        let [value, cash] = tf_redemption(s.conversion_ratio * s.spot, s.face_value);
+        return (value, cash);
+    }
+    let sigma = if s.vol.val().abs() < 1e-14 {
+        T::zero()
     } else {
-        (s.vol * dt.sqrt()).exp()
+        s.vol
     };
-    let d = if deterministic { u } else { T::one() / u };
-    let mut p = if deterministic {
-        T::from_f64(0.5)
-    } else {
-        (((s.rate - s.div_yield) * dt).exp() - d) / (u - d)
-    };
+    let (u, d, mut p) = crr_step(s.rate - s.div_yield, sigma, dt);
     if p.val() < 0.0 || p.val() > 1.0 {
         p = p.max_val(T::zero()).min_val(T::one());
     }
-    let df_rf = (-s.rate * dt).exp();
-    let df_credit = (-(s.rate + s.credit_spread) * dt).exp();
+    let (df_rf, df_credit) = tf_step_discounts(s.rate, s.credit_spread, dt);
     let u_pows: Vec<T> = (0..=n).map(|m| u.powf(m as f64)).collect();
     let d_pows: Vec<T> = (0..=n).map(|m| d.powf(m as f64)).collect();
     let mut v = vec![T::zero(); n + 1];
     let mut b = v.clone();
-    let mut step_coupons = vec![T::zero(); n + 1];
-    let mut previous = T::zero();
-    for &ct in &s.coupon_times {
-        if ct.val() > previous.val() {
-            let step_idx = ((ct / dt).val().round() as usize).clamp(1, n);
-            step_coupons[step_idx] += s.face_value * s.coupon_rate * (ct - previous);
-            previous = ct;
-        }
-    }
+    let step_coupons = coupon_step_table(
+        s.coupon_times.iter().map(|&time| (time, s.coupon_rate)),
+        s.face_value,
+        dt,
+        n,
+    );
     let maturity_coupon = step_coupons[n];
     let cash = s.face_value + maturity_coupon;
     for i in 0..=n {
@@ -154,28 +144,35 @@ pub struct AfvConvertibleValuation<T: Real> {
     pub local_hazard_rate_spot: T,
 }
 
-fn solve_tridiag_generic_into<T: Real>(
-    l: &[T],
-    d: &[T],
-    u: &[T],
-    rhs: &[T],
-    c_p: &mut [T],
-    d_p: &mut [T],
-    x: &mut [T],
+/// Thomas sweep with reusable scratch; coefficients are [lower, diagonal, upper, rhs].
+pub(crate) fn solve_tridiagonal<T: Real>(
+    rows: impl IntoIterator<Item = [T; 4]>,
+    upper: &mut [T],
+    solution: &mut [T],
 ) {
-    let n = d.len();
-    c_p[0] = u[0] / d[0];
-    d_p[0] = rhs[0] / d[0];
-    for i in 1..n {
-        let denom = d[i] - l[i] * c_p[i - 1];
-        if i + 1 < n {
-            c_p[i] = u[i] / denom;
-        }
-        d_p[i] = (rhs[i] - l[i] * d_p[i - 1]) / denom;
+    let mut n: usize = 0;
+    for (i, [lower, diagonal, high, rhs]) in rows.into_iter().enumerate() {
+        let pivot = diagonal
+            - if i > 0 {
+                lower * upper[i - 1]
+            } else {
+                T::zero()
+            };
+        assert!(
+            pivot.val().is_finite() && pivot.val().abs() > 1e-14,
+            "singular tridiagonal sweep"
+        );
+        upper[i] = high / pivot;
+        solution[i] =
+            (rhs - if i > 0 {
+                lower * solution[i - 1]
+            } else {
+                T::zero()
+            }) / pivot;
+        n += 1;
     }
-    x[n - 1] = d_p[n - 1];
-    for i in (0..(n - 1)).rev() {
-        x[i] = d_p[i] - c_p[i] * x[i + 1];
+    for i in (0..n.saturating_sub(1)).rev() {
+        solution[i] = solution[i] - upper[i] * solution[i + 1];
     }
 }
 
@@ -246,7 +243,6 @@ pub fn price_convertible_bond_afv_pde<T: Real>(
     let mut rhs_cb = vec![T::zero(); m];
     let mut rhs_bf = vec![T::zero(); m];
     let mut tri_c = vec![T::zero(); m];
-    let mut tri_d = vec![T::zero(); m];
     let mut tri_x = vec![T::zero(); m];
     for i in 0..m {
         let lam = lambdas[i];
@@ -289,9 +285,17 @@ pub fn price_convertible_bond_afv_pde<T: Real>(
             rhs_bf[i] = u_bf[i] + coupon_dt + def_rhs_bf[i];
         }
 
-        solve_tridiag_generic_into(&l, &d, &u, &rhs_cb, &mut tri_c, &mut tri_d, &mut tri_x);
+        solve_tridiagonal(
+            (0..m).map(|i| [l[i], d[i], u[i], rhs_cb[i]]),
+            &mut tri_c,
+            &mut tri_x,
+        );
         u_cb.copy_from_slice(&tri_x);
-        solve_tridiag_generic_into(&l, &d, &u, &rhs_bf, &mut tri_c, &mut tri_d, &mut tri_x);
+        solve_tridiagonal(
+            (0..m).map(|i| [l[i], d[i], u[i], rhs_bf[i]]),
+            &mut tri_c,
+            &mut tri_x,
+        );
         u_bf.copy_from_slice(&tri_x);
 
         for i in 0..m {
@@ -1280,14 +1284,10 @@ pub fn evaluate_tsiveriotis_fernandes_convertible_bond_credit_split<T: Real>(
     let dt = t / T::from_f64(STEPS as f64);
     let sig = spec.equity_volatility_sigma.max_val(T::from_f64(1e-4));
     let sig_sqrt_dt = sig * dt.sqrt();
-    let u_mult = sig_sqrt_dt.exp();
-    let d_mult = T::one() / u_mult;
-    let growth = ((spec.risk_free_rate_r - spec.dividend_yield_q) * dt).exp();
-    let p_up = (growth - d_mult) / (u_mult - d_mult);
+    let (_, _, p_up) = crr_step(spec.risk_free_rate_r - spec.dividend_yield_q, sig, dt);
     let p_dn = T::one() - p_up;
 
-    let df_rf = (-spec.risk_free_rate_r * dt).exp();
-    let df_risky = (-(spec.risk_free_rate_r + spec.credit_spread_sc) * dt).exp();
+    let (df_rf, df_risky) = tf_step_discounts(spec.risk_free_rate_r, spec.credit_spread_sc, dt);
     let step_coupon = spec.par_value * spec.coupon_rate_c * dt;
     let final_redemption = spec.par_value;
     let temp = spec.par_value * T::from_f64(0.06);
@@ -2953,23 +2953,26 @@ pub struct StepUpConvertibleValuation<T: Real> {
 }
 
 fn step_up_coupon_cash<T: Real>(spec: &StepUpConvertibleBondSpec<T>, n: usize, dt: T) -> Vec<T> {
-    let mut coupons = vec![T::zero(); n + 1];
-    let mut previous = T::zero();
-    for (index, &time) in spec.coupon_times.iter().enumerate() {
-        if !time.val().is_finite() || time.val() <= previous.val() {
-            continue;
-        }
-        let rate = spec
-            .coupon_rates
-            .get(index)
-            .copied()
-            .or_else(|| spec.coupon_rates.last().copied())
-            .unwrap_or_else(T::zero);
-        let step = ((time / dt).val().round() as usize).clamp(1, n);
-        coupons[step] += spec.face_value * rate * (time - previous);
-        previous = time;
-    }
-    coupons
+    coupon_step_table(
+        spec.coupon_times
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &time)| {
+                time.val().is_finite().then(|| {
+                    (
+                        time,
+                        spec.coupon_rates
+                            .get(index)
+                            .copied()
+                            .or_else(|| spec.coupon_rates.last().copied())
+                            .unwrap_or_else(T::zero),
+                    )
+                })
+            }),
+        spec.face_value,
+        dt,
+        n,
+    )
 }
 
 fn step_up_node_spot<T: Real>(
@@ -3012,19 +3015,15 @@ pub fn price_step_up_convertible_bond<T: Real>(
     let maturity = spec.maturity.max_val(T::from_f64(1e-8));
     let dt = maturity / n as f64;
     let sigma = spec.vol.max_val(T::zero());
-    let deterministic = sigma.val().abs() < 1e-14;
-    let growth = ((spec.rate - spec.div_yield) * dt).exp();
-    let u = if deterministic {
-        growth
+    let sigma = if sigma.val().abs() < 1e-14 {
+        T::zero()
     } else {
-        (sigma * dt.sqrt()).exp()
+        sigma
     };
-    let d = if deterministic { u } else { T::one() / u };
-    let mut probability = if deterministic || (u.val() - d.val()).abs() < 1e-14 {
-        T::from_f64(0.5)
-    } else {
-        (growth - d) / (u - d)
-    };
+    let (u, d, mut probability) = crr_step(spec.rate - spec.div_yield, sigma, dt);
+    if (u.val() - d.val()).abs() < 1e-14 {
+        probability = T::from_f64(0.5);
+    }
     probability = probability.max_val(T::zero()).min_val(T::one());
 
     let dilution = spec
@@ -3054,6 +3053,9 @@ pub fn price_step_up_convertible_bond<T: Real>(
     let one_minus_p = T::one() - probability;
     let credit_spread = spec.credit_spread.max_val(T::zero());
     let recovery = spec.recovery_rate.max_val(T::zero()).min_val(T::one());
+    let (risk_free_discount, credit_discount) =
+        tf_step_discounts(spec.rate, credit_spread * (T::one() - recovery), dt);
+    let recovery_cash = spec.face_value * recovery * (T::one() - credit_discount);
     for k in (0..n).rev() {
         for i in 0..=k {
             let continuation = probability * values[i] + one_minus_p * values[i + 1];
@@ -3072,10 +3074,6 @@ pub fn price_step_up_convertible_bond<T: Real>(
                 value = discount * continuation;
                 bond = discount * bond_continuation;
             } else {
-                let risk_free_discount = (-spec.rate * dt).exp();
-                let credit_discount =
-                    (-(spec.rate + credit_spread * (T::one() - recovery)) * dt).exp();
-                let recovery_cash = spec.face_value * recovery * (T::one() - credit_discount);
                 bond = credit_discount * bond_continuation + recovery_cash;
                 value = risk_free_discount * (continuation - bond_continuation) + bond;
             }
@@ -3084,15 +3082,18 @@ pub fn price_step_up_convertible_bond<T: Real>(
             let ratio = step_up_effective_ratio(spec, node_spot);
             let conversion = ratio * diluted_spot(node_spot);
             let mut node_conversion_probability = conversion_probability;
+            let coupon = coupons[k];
+            value += coupon;
+            bond += coupon;
             let put_active = spec
                 .put_trigger_spot
                 .is_none_or(|trigger| node_spot.val() < trigger.val());
             if put_active
                 && let Some(put_price) = spec.put_price
-                && value.val() < put_price.val()
+                && value.val() < (put_price + coupon).val()
             {
-                value = put_price;
-                bond = put_price;
+                value = put_price + coupon;
+                bond = value;
                 // A holder put terminates the equity leg.
                 node_conversion_probability = T::zero();
             }
@@ -3100,15 +3101,23 @@ pub fn price_step_up_convertible_bond<T: Real>(
                 .soft_call_trigger_spot
                 .is_none_or(|trigger| node_spot.val() >= trigger.val());
             if call_active && let Some(call_price) = spec.call_price {
-                let ceiling = call_price.max_val(conversion);
+                let cash_call = call_price + coupon;
+                let ceiling = cash_call.max_val(conversion);
                 if value.val() > ceiling.val() {
                     value = ceiling;
-                    bond = ceiling;
-                    node_conversion_probability = T::zero();
+                    let forced_conversion = conversion.val() >= cash_call.val();
+                    bond = if forced_conversion {
+                        T::zero()
+                    } else {
+                        ceiling
+                    };
+                    node_conversion_probability = if forced_conversion {
+                        T::one()
+                    } else {
+                        T::zero()
+                    };
                 }
             }
-            value += coupons[k];
-            bond += coupons[k];
             if conversion.val() > value.val() {
                 value = conversion;
                 bond = T::zero();
@@ -3194,19 +3203,78 @@ pub fn step_up_convertible_greeks_dual6(
     )
 }
 
-pub(crate) fn validated_crr_step<T: Real>(carry: T, vol: T, dt: T) -> (T, T, T) {
+fn crr_step<T: Real>(carry: T, vol: T, dt: T) -> (T, T, T) {
     let growth = (carry * dt).exp();
-    if vol.val() == 0.0 {
+    if vol.val() == 0.0 || dt.val() == 0.0 {
         return (growth, growth, T::from_f64(0.5));
     }
     let up = (vol * dt.sqrt()).exp();
     let down = T::one() / up;
-    let p = (growth - down) / (up - down);
+    (up, down, (growth - down) / (up - down))
+}
+
+pub(crate) fn validated_crr_step<T: Real>(carry: T, vol: T, dt: T) -> (T, T, T) {
+    let (up, down, p) = crr_step(carry, vol, dt);
     assert!(
         p.val().is_finite() && (0.0..=1.0).contains(&p.val()),
         "CRR probability outside [0, 1]; refine the time grid"
     );
     (up, down, p)
+}
+
+pub(crate) fn tf_step_discounts<T: Real>(rate: T, spread: T, dt: T) -> (T, T) {
+    ((-rate * dt).exp(), (-(rate + spread) * dt).exp())
+}
+
+pub(crate) fn coupon_step_table<T: Real>(
+    schedule: impl IntoIterator<Item = (T, T)>,
+    face: T,
+    dt: T,
+    steps: usize,
+) -> Vec<T> {
+    let mut coupons = vec![T::zero(); steps + 1];
+    let mut previous = T::zero();
+    for (time, rate) in schedule {
+        if time.val() > previous.val() {
+            let k = ((time / dt).val().round() as usize).clamp(1, steps);
+            coupons[k] += face * rate * (time - previous);
+            previous = time;
+        }
+    }
+    coupons
+}
+
+pub(crate) fn validate_coupon_times<T: Real>(times: &[T], maturity: T) {
+    let mut previous = 0.0;
+    for time in times {
+        assert!(
+            time.val().is_finite() && time.val() > previous && time.val() <= maturity.val(),
+            "coupon dates must increase within maturity"
+        );
+        previous = time.val();
+    }
+}
+
+pub(crate) fn assert_positive<T: Real>(values: impl IntoIterator<Item = T>, message: &str) {
+    assert!(
+        values
+            .into_iter()
+            .all(|v| v.val().is_finite() && v.val() > 0.0),
+        "{message}"
+    );
+}
+
+pub(crate) fn assert_nonnegative<T: Real>(values: impl IntoIterator<Item = T>, message: &str) {
+    assert!(
+        values
+            .into_iter()
+            .all(|v| v.val().is_finite() && v.val() >= 0.0),
+        "{message}"
+    );
+}
+
+pub(crate) fn assert_finite<T: Real>(values: impl IntoIterator<Item = T>, message: &str) {
+    assert!(values.into_iter().all(|v| v.val().is_finite()), "{message}");
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3230,47 +3298,32 @@ pub struct NoticePeriodConvertibleReport<T: Real = f64> {
 
 fn validate_notice_spec<T: Real>(spec: &NoticePeriodConvertibleSpec<T>) {
     let b = &spec.bond;
-    for value in [
-        b.spot,
-        b.face_value,
-        b.maturity,
-        b.conversion_ratio,
-        spec.soft_call_trigger_spot,
-    ] {
-        assert!(
-            value.val().is_finite() && value.val() > 0.0,
-            "spot, principal, maturity, conversion ratio and trigger must be positive"
-        );
-    }
-    for value in [b.rate, b.div_yield] {
-        assert!(value.val().is_finite(), "rates must be finite");
-    }
-    for value in [
-        b.credit_spread,
-        b.vol,
-        b.coupon_rate,
-        spec.notice_period,
-        spec.dividend_amount,
-    ] {
-        assert!(
-            value.val().is_finite() && value.val() >= 0.0,
-            "spread, volatility, coupon, notice period and dividend must be non-negative"
-        );
-    }
-    for value in [b.call_price, b.put_price].into_iter().flatten() {
-        assert!(
-            value.val().is_finite() && value.val() >= 0.0,
-            "exercise prices must be finite and non-negative"
-        );
-    }
-    let mut previous = 0.0;
-    for time in &b.coupon_times {
-        assert!(
-            time.val().is_finite() && time.val() > previous && time.val() <= b.maturity.val(),
-            "coupon dates must increase within maturity"
-        );
-        previous = time.val();
-    }
+    assert_positive(
+        [
+            b.spot,
+            b.face_value,
+            b.maturity,
+            b.conversion_ratio,
+            spec.soft_call_trigger_spot,
+        ],
+        "spot, principal, maturity, conversion ratio and trigger must be positive",
+    );
+    assert_finite([b.rate, b.div_yield], "rates must be finite");
+    assert_nonnegative(
+        [
+            b.credit_spread,
+            b.vol,
+            b.coupon_rate,
+            spec.notice_period,
+            spec.dividend_amount,
+        ],
+        "spread, volatility, coupon, notice period and dividend must be non-negative",
+    );
+    assert_nonnegative(
+        [b.call_price, b.put_price].into_iter().flatten(),
+        "exercise prices must be finite and non-negative",
+    );
+    validate_coupon_times(&b.coupon_times, b.maturity);
     if let Some(time) = spec.dividend_time {
         assert!(
             time.val().is_finite() && time.val() > 0.0 && time.val() < b.maturity.val(),
@@ -3307,8 +3360,7 @@ fn notice_segment<T: Real>(
     let dt = (end - start) / steps as f64;
     let (u, d, p) = validated_crr_step(b.rate - b.div_yield, b.vol, dt);
     let q = T::one() - p;
-    let rf = (-b.rate * dt).exp();
-    let credit = (-(b.rate + b.credit_spread) * dt).exp();
+    let (rf, credit) = tf_step_discounts(b.rate, b.credit_spread, dt);
     let mut coupons = vec![T::zero(); steps + 1];
     let mut previous = T::zero();
     for &time in &b.coupon_times {
@@ -3506,7 +3558,8 @@ pub struct ExchangeableBondPledgeTreeReport<T: Real = f64> {
 struct PledgeTree<'a, T: Real> {
     spec: &'a ExchangeableBondPledgeTreeSpec<T>,
     steps: usize,
-    dt: T,
+    discounts: (T, T),
+    cash_growth: T,
     up: T,
     down: T,
     probability: T,
@@ -3554,13 +3607,7 @@ impl<T: Real> PledgeTree<'_, T> {
             T::one()
         };
         let liquidation = collateral.min_val(b.face_value);
-        if survival.val() == 0.0 {
-            return if s.dividend_step == Some(k) && pre_div_conversion.val() > liquidation.val() {
-                [pre_div_conversion, T::zero(), T::zero(), T::zero()]
-            } else {
-                [liquidation, liquidation, T::one(), T::zero()]
-            };
-        }
+        // Even at zero survival, retain continuation for dV/d(replenishment probability).
         let topup = if margin {
             (s.replenishment_coverage * b.face_value - collateral).max_val(T::zero())
         } else {
@@ -3571,9 +3618,8 @@ impl<T: Real> PledgeTree<'_, T> {
         let mut value = if k == self.steps {
             [b.face_value, b.face_value, T::zero(), T::zero()]
         } else {
-            let rf = (-b.rate * self.dt).exp();
-            let credit = (-(b.rate + b.credit_spread) * self.dt).exp();
-            let future_cash = cash * (b.rate * self.dt).exp();
+            let (rf, credit) = self.discounts;
+            let future_cash = cash * self.cash_growth;
             let (up, down) = continuation(spot, strike, future_cash);
             let p = self.probability;
             let q = T::one() - p;
@@ -3673,12 +3719,10 @@ fn pledge_tree<T: Real>(
         dividend_time: None,
         dividend_amount: T::zero(),
     });
-    for value in [spec.pledged_shares, spec.escrow_cash, spec.dividend_amount] {
-        assert!(
-            value.val().is_finite() && value.val() >= 0.0,
-            "collateral and dividends must be non-negative"
-        );
-    }
+    assert_nonnegative(
+        [spec.pledged_shares, spec.escrow_cash, spec.dividend_amount],
+        "collateral and dividends must be non-negative",
+    );
     assert!(
         spec.maintenance_coverage.val().is_finite()
             && spec.maintenance_coverage.val() > 0.0
@@ -3702,17 +3746,17 @@ fn pledge_tree<T: Real>(
     let b = &spec.bond;
     let dt = b.maturity / steps as f64;
     let (up, down, probability) = validated_crr_step(b.rate - b.div_yield, b.vol, dt);
-    let mut coupons = vec![T::zero(); steps + 1];
-    let mut previous = T::zero();
-    for &time in &b.coupon_times {
-        let k = ((time / dt).val().round() as usize).clamp(1, steps);
-        coupons[k] += b.face_value * b.coupon_rate * (time - previous);
-        previous = time;
-    }
+    let coupons = coupon_step_table(
+        b.coupon_times.iter().map(|&time| (time, b.coupon_rate)),
+        b.face_value,
+        dt,
+        steps,
+    );
     PledgeTree {
         spec,
         steps,
-        dt,
+        discounts: tf_step_discounts(b.rate, b.credit_spread, dt),
+        cash_growth: (b.rate * dt).exp(),
         up,
         down,
         probability,
@@ -3945,37 +3989,32 @@ pub fn price_dual_listed_basket_convertible_2d<T: Real>(
     steps: usize,
 ) -> DualListedBasketConvertibleReport<T> {
     assert!((1..=150).contains(&steps), "steps must be in 1..=150");
-    for v in [
-        spec.face_value,
-        spec.maturity,
-        spec.spot_1,
-        spec.spot_2,
-        spec.vol_1,
-        spec.vol_2,
-        spec.conversion_ratio_1,
-        spec.conversion_ratio_2,
-        spec.fx_rate_2_to_base,
-    ] {
-        assert!(
-            v.val().is_finite() && v.val() > 0.0,
-            "positive finite input required"
-        );
-    }
-    for v in [spec.credit_spread, spec.coupon_rate] {
-        assert!(
-            v.val().is_finite() && v.val() >= 0.0,
-            "nonnegative finite input required"
-        );
-    }
-    for v in [spec.rate, spec.div_yield_1, spec.div_yield_2] {
-        assert!(v.val().is_finite(), "finite rate required");
-    }
-    for v in [spec.call_price, spec.put_price].into_iter().flatten() {
-        assert!(
-            v.val().is_finite() && v.val() > 0.0,
-            "positive exercise price required"
-        );
-    }
+    assert_positive(
+        [
+            spec.face_value,
+            spec.maturity,
+            spec.spot_1,
+            spec.spot_2,
+            spec.vol_1,
+            spec.vol_2,
+            spec.conversion_ratio_1,
+            spec.conversion_ratio_2,
+            spec.fx_rate_2_to_base,
+        ],
+        "positive finite input required",
+    );
+    assert_nonnegative(
+        [spec.credit_spread, spec.coupon_rate],
+        "nonnegative finite input required",
+    );
+    assert_finite(
+        [spec.rate, spec.div_yield_1, spec.div_yield_2],
+        "finite rate required",
+    );
+    assert_positive(
+        [spec.call_price, spec.put_price].into_iter().flatten(),
+        "positive exercise price required",
+    );
     assert!(
         (-0.999..=0.999).contains(&spec.correlation.val()),
         "invalid correlation"
@@ -3984,8 +4023,7 @@ pub fn price_dual_listed_basket_convertible_2d<T: Real>(
     let (u1, d1, p1) = validated_crr_step(spec.rate - spec.div_yield_1, spec.vol_1, dt);
     let (u2, d2, p2) = validated_crr_step(spec.rate - spec.div_yield_2, spec.vol_2, dt);
     let probabilities = correlated_crr_probabilities(p1, p2, spec.correlation);
-    let rf = (-spec.rate * dt).exp();
-    let risky = (-(spec.rate + spec.credit_spread) * dt).exp();
+    let (rf, risky) = tf_step_discounts(spec.rate, spec.credit_spread, dt);
     let coupon = spec.face_value * spec.coupon_rate * dt;
     let terminal = |c: T| tf_redemption(c, spec.face_value + coupon);
     let continuation = |e: [T; 2], c: T, k: usize| {
@@ -4113,28 +4151,25 @@ pub fn price_cross_currency_convertible_2d<T: Real>(
     steps: usize,
 ) -> CrossCurrencyConvertibleReport<T> {
     assert!((1..=150).contains(&steps), "steps must be in 1..=150");
-    for value in [
-        spec.face_value,
-        spec.maturity,
-        spec.foreign_spot,
-        spec.equity_vol,
-        spec.conversion_ratio,
-        spec.fx_spot_dom_per_for,
-    ] {
-        assert!(
-            value.val().is_finite() && value.val() > 0.0,
-            "positive finite input required"
-        );
-    }
-    for value in [spec.fx_vol, spec.credit_spread, spec.coupon_rate] {
-        assert!(
-            value.val().is_finite() && value.val() >= 0.0,
-            "nonnegative finite input required"
-        );
-    }
-    for value in [spec.domestic_rate, spec.foreign_rate, spec.div_yield] {
-        assert!(value.val().is_finite(), "finite rate required");
-    }
+    assert_positive(
+        [
+            spec.face_value,
+            spec.maturity,
+            spec.foreign_spot,
+            spec.equity_vol,
+            spec.conversion_ratio,
+            spec.fx_spot_dom_per_for,
+        ],
+        "positive finite input required",
+    );
+    assert_nonnegative(
+        [spec.fx_vol, spec.credit_spread, spec.coupon_rate],
+        "nonnegative finite input required",
+    );
+    assert_finite(
+        [spec.domestic_rate, spec.foreign_rate, spec.div_yield],
+        "finite rate required",
+    );
     assert!(
         (-0.999..=0.999).contains(&spec.eq_fx_correlation.val()),
         "invalid equity/FX correlation"
@@ -4150,16 +4185,13 @@ pub fn price_cross_currency_convertible_2d<T: Real>(
             [Some(fixed_fx_rate), None]
         }
     };
-    for value in [spec.call_price, spec.put_price]
-        .into_iter()
-        .chain(fx_bounds)
-        .flatten()
-    {
-        assert!(
-            value.val().is_finite() && value.val() > 0.0,
-            "positive finite exercise price or FX bound required"
-        );
-    }
+    assert_positive(
+        [spec.call_price, spec.put_price]
+            .into_iter()
+            .chain(fx_bounds)
+            .flatten(),
+        "positive finite exercise price or FX bound required",
+    );
     let [total_price, debt_component] = cross_currency_convertible_value(spec, steps);
     let zero_correlation_price = cross_currency_convertible_value(
         &CrossCurrencyConvertibleSpec {
@@ -4204,8 +4236,7 @@ fn cross_currency_convertible_value<T: Real>(
             )
         }
     };
-    let rf = (-spec.domestic_rate * dt).exp();
-    let risky = (-(spec.domestic_rate + spec.credit_spread) * dt).exp();
+    let (rf, risky) = tf_step_discounts(spec.domestic_rate, spec.credit_spread, dt);
     let coupon = spec.face_value * spec.coupon_rate * dt;
     let width = if probabilities.is_some() {
         steps + 1
@@ -4316,25 +4347,22 @@ pub fn price_parisian_step_up_reset_convertible<T: Real>(
         "excursion windows must be in 1..=30"
     );
     assert!(spec.max_reset_tiers <= 6, "at most six reset tiers allowed");
-    for value in [
-        spec.face_value,
-        spec.maturity,
-        spec.vol,
-        spec.spot,
-        spec.initial_conversion_price,
-        spec.reset_floor_price,
-        spec.call_price,
-        spec.call_trigger_ratio,
-        spec.reset_trigger_ratio,
-    ]
-    .into_iter()
-    .chain(spec.put_price)
-    {
-        assert!(
-            value.val().is_finite() && value.val() > 0.0,
-            "positive finite input required"
-        );
-    }
+    assert_positive(
+        [
+            spec.face_value,
+            spec.maturity,
+            spec.vol,
+            spec.spot,
+            spec.initial_conversion_price,
+            spec.reset_floor_price,
+            spec.call_price,
+            spec.call_trigger_ratio,
+            spec.reset_trigger_ratio,
+        ]
+        .into_iter()
+        .chain(spec.put_price),
+        "positive finite input required",
+    );
     assert!(
         spec.reset_floor_price.val() <= spec.initial_conversion_price.val(),
         "reset floor must not exceed initial conversion price"
@@ -4343,19 +4371,15 @@ pub fn price_parisian_step_up_reset_convertible<T: Real>(
         spec.reset_trigger_ratio.val() < 1.0 && spec.call_trigger_ratio.val() > 1.0,
         "reset trigger must be below one and call trigger above one"
     );
-    for value in [
-        spec.base_coupon_rate,
-        spec.step_up_coupon_boost,
-        spec.credit_spread,
-    ] {
-        assert!(
-            value.val().is_finite() && value.val() >= 0.0,
-            "nonnegative finite coupon or spread required"
-        );
-    }
-    for value in [spec.rate, spec.div_yield] {
-        assert!(value.val().is_finite(), "finite rate required");
-    }
+    assert_nonnegative(
+        [
+            spec.base_coupon_rate,
+            spec.step_up_coupon_boost,
+            spec.credit_spread,
+        ],
+        "nonnegative finite coupon or spread required",
+    );
+    assert_finite([spec.rate, spec.div_yield], "finite rate required");
     let [total_price, debt_component] = parisian_step_up_reset_value(spec, steps);
     let no_reset_step_up_price = parisian_step_up_reset_value(
         &ParisianStepUpResetConvertibleSpec {
@@ -4381,8 +4405,7 @@ fn parisian_step_up_reset_value<T: Real>(
     let dt = spec.maturity / steps as f64;
     let (up, down, p) = validated_crr_step(spec.rate - spec.div_yield, spec.vol, dt);
     let q = T::one() - p;
-    let rf = (-spec.rate * dt).exp();
-    let risky = (-(spec.rate + spec.credit_spread) * dt).exp();
+    let (rf, risky) = tf_step_discounts(spec.rate, spec.credit_spread, dt);
     let strikes: Vec<T> = (0..=spec.max_reset_tiers)
         .map(|tier| {
             spec.initial_conversion_price
@@ -4467,4 +4490,567 @@ fn parisian_step_up_reset_value<T: Real>(
         "non-finite Parisian convertible value"
     );
     next[0]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum JumpDistributionSpec<T: Real> {
+    MertonLognormal { mean_log_jump: T, std_log_jump: T },
+    KouDoubleExponential { prob_up: T, eta_up: T, eta_down: T },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JumpDiffusionConvertibleSpec<T: Real> {
+    pub spot: T,
+    pub volatility: T,
+    pub risk_free_rate: T,
+    pub dividend_yield: T,
+    pub base_hazard_rate: T,
+    pub hazard_elasticity: T,
+    pub jump_to_default_intensity: T,
+    pub recovery_rate: T,
+    pub jump_intensity: T,
+    pub jump_distribution: JumpDistributionSpec<T>,
+    pub par: T,
+    pub coupon_rate: T,
+    pub coupon_frequency: usize,
+    pub maturity: f64,
+    pub conversion_ratio: T,
+    pub call_price: Option<T>,
+    pub put_price: Option<T>,
+    pub spot_nodes: usize,
+    pub time_steps: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JumpDiffusionConvertibleResult<T: Real> {
+    pub total_value: T,
+    pub cash_bond_component: T,
+    pub equity_component: T,
+    /// Otherwise identical debt without conversion, calls or puts.
+    pub straight_bond_floor: T,
+    /// Same-grid difference with only the ordinary jump intensity set to zero.
+    pub jump_convexity_uplift: T,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ConvertibleBondError {
+    #[error("invalid convertible input: {0}")]
+    InvalidInput(&'static str),
+    #[error("non-finite convertible PIDE coefficients or value")]
+    NonFiniteValue,
+}
+
+// Integral of exp(-rate * t), with its AD derivative intact at rate = 0.
+fn discounted_time<T: Real>(rate: T, time: f64) -> T {
+    let z = rate * time;
+    if z.val().abs() < 1e-5 {
+        (T::one() - z * 0.5 + z * z / 6.0 - z * z * z / 24.0) * time
+    } else {
+        (T::one() - (-z).exp()) / rate
+    }
+}
+
+impl<T: Real> JumpDistributionSpec<T> {
+    fn moments(self) -> Result<(T, T), ConvertibleBondError> {
+        let invalid = ConvertibleBondError::InvalidInput("jump distribution");
+        let (mean_factor, second_log_moment) = match self {
+            Self::MertonLognormal {
+                mean_log_jump: mean,
+                std_log_jump: std,
+            } => {
+                if !mean.val().is_finite() || !std.val().is_finite() || std.val() < 0.0 {
+                    return Err(invalid);
+                }
+                ((mean + std * std * 0.5).exp(), mean * mean + std * std)
+            }
+            Self::KouDoubleExponential {
+                prob_up: p,
+                eta_up: up,
+                eta_down: down,
+            } => {
+                if !(0.0..=1.0).contains(&p.val())
+                    || !up.val().is_finite()
+                    || up.val() <= 1.0
+                    || !down.val().is_finite()
+                    || down.val() <= 0.0
+                {
+                    return Err(invalid);
+                }
+                (
+                    p * up / (up - 1.0) + (T::one() - p) * down / (down + 1.0),
+                    p * 2.0 / (up * up) + (T::one() - p) * 2.0 / (down * down),
+                )
+            }
+        };
+        if !mean_factor.val().is_finite()
+            || mean_factor.val() <= 0.0
+            || !second_log_moment.val().is_finite()
+        {
+            return Err(ConvertibleBondError::NonFiniteValue);
+        }
+        Ok((mean_factor, second_log_moment))
+    }
+
+    fn quadrature(self, mean_factor: T) -> Result<Vec<(T, T)>, ConvertibleBondError> {
+        let mut nodes = Vec::new();
+        match self {
+            Self::MertonLognormal {
+                mean_log_jump: mean,
+                std_log_jump: std,
+            } => {
+                // Normal-bin probabilities are positive constants; a common shift
+                // below restores the exact exponential moment after truncation.
+                for k in 0..128 {
+                    let lo = -8.0 + k as f64 * 0.125;
+                    let hi = lo + 0.125;
+                    let weight = if lo >= 0.0 {
+                        norm_cdf(-lo) - norm_cdf(-hi)
+                    } else {
+                        norm_cdf(hi) - norm_cdf(lo)
+                    };
+                    nodes.push((mean + std * ((lo + hi) * 0.5), T::from_f64(weight)));
+                }
+            }
+            Self::KouDoubleExponential {
+                prob_up,
+                eta_up,
+                eta_down,
+            } => {
+                // Conditional exponential means represent each bin, including the
+                // infinite tail. This remains moment-exact even as eta_up -> 1.
+                for (probability, eta, sign) in
+                    [(prob_up, eta_up, 1.0), (T::one() - prob_up, eta_down, -1.0)]
+                {
+                    let alpha = T::one() - T::from_f64(sign) / eta;
+                    let width: f64 = 0.25;
+                    for k in 0..=64 {
+                        let lo = k as f64 * width;
+                        let (weight, log_mean) = if k == 64 {
+                            ((-lo).exp(), -alpha.ln())
+                        } else {
+                            (
+                                (-lo).exp() * (1.0 - (-width).exp()),
+                                (discounted_time(alpha, width) / (1.0 - (-width).exp())).ln(),
+                            )
+                        };
+                        nodes.push((
+                            T::from_f64(sign * lo) / eta + log_mean,
+                            probability * weight,
+                        ));
+                    }
+                }
+            }
+        }
+        let mass = nodes.iter().fold(T::zero(), |sum, &(_, w)| sum + w);
+        for (_, weight) in &mut nodes {
+            *weight /= mass;
+        }
+        let moment = nodes
+            .iter()
+            .fold(T::zero(), |sum, &(y, w)| sum + w * y.exp());
+        let shift = (mean_factor / moment).ln();
+        for (y, weight) in &mut nodes {
+            *y += shift;
+            if !y.val().is_finite() || !weight.val().is_finite() || weight.val() < 0.0 {
+                return Err(ConvertibleBondError::NonFiniteValue);
+            }
+        }
+        Ok(nodes)
+    }
+}
+
+// Central drift where monotone, otherwise an upwind generator.
+pub(crate) fn diffusion_stencil<T: Real>(variance: T, drift: T, spacing: T) -> [T; 3] {
+    let diffusion = variance / (spacing * spacing) * 0.5;
+    let wind = drift / spacing;
+    let (lo, hi) = if diffusion.val() >= wind.val().abs() * 0.5 {
+        (diffusion - wind * 0.5, diffusion + wind * 0.5)
+    } else {
+        (
+            diffusion + (-wind).max_val(T::zero()),
+            diffusion + wind.max_val(T::zero()),
+        )
+    };
+    [lo, -lo - hi, hi]
+}
+
+fn jump_diffusion_stencil<T: Real>(variance: T, drift: T, dx: T) -> [T; 3] {
+    let mut a = diffusion_stencil(variance, drift, dx);
+    let down = (-dx).exp() - 1.0;
+    let up = dx.exp() - 1.0;
+    let correction = drift + variance * 0.5 - (a[0] * down + a[2] * up);
+    // A nonnegative correction to one transition matches L(exp(x)) exactly;
+    // it vanishes with grid refinement and preserves monotonicity.
+    if correction.val() >= 0.0 {
+        a[2] += correction / up;
+    } else {
+        a[0] += correction / down;
+    }
+    a[1] = -a[0] - a[2];
+    a
+}
+
+struct ConvertibleJumpOperator<T: Real> {
+    // Destination, probability, equity extension factor. Debt extends flat;
+    // equity extends linearly in spot, not in log spot, at either boundary.
+    rows: Vec<Vec<(usize, T, T)>>,
+}
+
+impl<T: Real> ConvertibleJumpOperator<T> {
+    fn new(nodes: &[(T, T)], dx: T, n: usize) -> Result<Self, ConvertibleBondError> {
+        let mut kernel = std::collections::BTreeMap::<isize, T>::new();
+        for &(y, weight) in nodes {
+            let coordinate = (y / dx).val().floor();
+            if !coordinate.is_finite() || coordinate.abs() > (isize::MAX / 4) as f64 {
+                return Err(ConvertibleBondError::NonFiniteValue);
+            }
+            let lo = coordinate as isize;
+            // Spot-linear interpolation preserves the exponential jump moment.
+            let fraction = (((y - dx * coordinate).exp() - 1.0) / (dx.exp() - 1.0))
+                .max_val(T::zero())
+                .min_val(T::one());
+            *kernel.entry(lo).or_insert(T::zero()) += weight * (T::one() - fraction);
+            *kernel.entry(lo + 1).or_insert(T::zero()) += weight * fraction;
+        }
+        let mut rows = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut row = Vec::with_capacity(kernel.len());
+            for (&offset, &weight) in &kernel {
+                let target = i as isize + offset;
+                let j = target.clamp(0, n as isize - 1) as usize;
+                let scale = (dx * (target - j as isize) as f64).exp();
+                if !scale.val().is_finite() {
+                    return Err(ConvertibleBondError::NonFiniteValue);
+                }
+                row.push((j, weight, scale));
+            }
+            rows.push(row);
+        }
+        Ok(Self { rows })
+    }
+
+    fn apply(&self, values: &[[T; 3]], intensity: T) -> Vec<[T; 3]> {
+        self.rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let mut jump = [T::zero(); 3];
+                for &(j, weight, scale) in row {
+                    jump[0] += weight * (values[j][0] * scale - values[i][0]);
+                    for m in 1..3 {
+                        jump[m] += weight * (values[j][m] - values[i][m]);
+                    }
+                }
+                jump.map(|x| intensity * x)
+            })
+            .collect()
+    }
+}
+
+fn validate_jump_convertible<T: Real>(
+    s: &JumpDiffusionConvertibleSpec<T>,
+) -> Result<(), ConvertibleBondError> {
+    let invalid = ConvertibleBondError::InvalidInput;
+    if !s.spot.val().is_finite() || s.spot.val() <= 0.0 {
+        return Err(invalid("spot must be positive and finite"));
+    }
+    if [
+        s.volatility,
+        s.base_hazard_rate,
+        s.hazard_elasticity,
+        s.jump_to_default_intensity,
+        s.jump_intensity,
+        s.par,
+        s.coupon_rate,
+        s.conversion_ratio,
+    ]
+    .into_iter()
+    .chain([s.call_price, s.put_price].into_iter().flatten())
+    .any(|v| !v.val().is_finite() || v.val() < 0.0)
+    {
+        return Err(invalid(
+            "nonnegative finite volatility, credit, coupon and payoff terms required",
+        ));
+    }
+    if !s.risk_free_rate.val().is_finite()
+        || !s.dividend_yield.val().is_finite()
+        || !(0.0..=1.0).contains(&s.recovery_rate.val())
+    {
+        return Err(invalid("finite rates and recovery in [0, 1] required"));
+    }
+    if !s.maturity.is_finite()
+        || s.maturity < 0.0
+        || s.coupon_frequency == 0
+        || s.spot_nodes < 5
+        || s.spot_nodes >= isize::MAX as usize
+        || s.time_steps == 0
+        || s.time_steps == usize::MAX
+        || (s.maturity * s.coupon_frequency as f64).ceil() >= usize::MAX as f64
+    {
+        return Err(invalid("invalid maturity, coupon frequency or grid"));
+    }
+    Ok(())
+}
+
+/// TF PIDE with ordinary equity jumps and an independent equity-wiping default.
+/// Cash discounts at r + h(S); equity at r + jump_to_default_intensity. Recovery
+/// is a cash source h(S) * recovery_rate * par, not a second equity source.
+///
+/// Uses a centered log-spot mesh (even node counts round up), positive,
+/// exponential-moment-matched quadrature, CN/explicit-trapezoid transport and
+/// four Rannacher half steps. Exact reaction half steps handle stiff hazards.
+/// Coupons include a final stub and round to time steps; clean call, clean put
+/// and conversion are projected in that order, with coupons forfeited on conversion. With par = 0 the claim is a zero-strike warrant.
+/// AD includes mesh/interpolation weights; exercise and grid-index choices are
+/// piecewise differentiable. Transport CFL refinement retains the requested coupons.
+/// Cash settlement wins a call/parity tie, as in the original TF lattice.
+pub fn price_jump_diffusion_convertible_pide<T: Real>(
+    spec: &JumpDiffusionConvertibleSpec<T>,
+) -> Result<JumpDiffusionConvertibleResult<T>, ConvertibleBondError> {
+    validate_jump_convertible(spec)?;
+    let (mean_factor, jump_second_moment) = spec.jump_distribution.moments()?;
+    if spec.maturity == 0.0 {
+        let [total_value, cash_bond_component] =
+            tf_redemption(spec.spot * spec.conversion_ratio, spec.par);
+        if !total_value.val().is_finite() {
+            return Err(ConvertibleBondError::NonFiniteValue);
+        }
+        return Ok(JumpDiffusionConvertibleResult {
+            total_value,
+            cash_bond_component,
+            equity_component: total_value - cash_bond_component,
+            straight_bond_floor: spec.par,
+            jump_convexity_uplift: T::zero(),
+        });
+    }
+    let variance = spec.volatility * spec.volatility;
+    let carry = spec.risk_free_rate - spec.dividend_yield + spec.jump_to_default_intensity;
+    let drift = carry - variance * 0.5 - spec.jump_intensity * (mean_factor - 1.0);
+    let variance_time = (variance + spec.jump_intensity * jump_second_moment) * spec.maturity;
+    let diffusion_range = if variance_time.val() > 0.0 {
+        variance_time.sqrt() * 6.0
+    } else {
+        T::zero()
+    };
+    let mut xmax = (diffusion_range + drift.abs() * spec.maturity).max_val(T::from_f64(2.0));
+    if spec.par.val() > 0.0 && spec.conversion_ratio.val() > 0.0 {
+        xmax = xmax.max_val((spec.par / (spec.spot * spec.conversion_ratio)).ln().abs() + 1.0);
+    }
+    let n = spec.spot_nodes | 1;
+    // Resolve the hard-call cash/stock indifference point on the mesh when
+    // possible without narrowing the tails, avoiding a sub-grid cash boundary.
+    if let Some(call) = spec
+        .call_price
+        .filter(|c| c.val() > 0.0 && spec.conversion_ratio.val() > 0.0)
+    {
+        let distance = (call / (spec.spot * spec.conversion_ratio)).ln().abs();
+        let cells = (distance / (xmax * 2.0 / (n - 1) as f64)).val().floor();
+        if cells >= 1.0 && cells <= (n / 2) as f64 {
+            xmax = distance * ((n - 1) as f64 / (2.0 * cells));
+        }
+    }
+    let dx = xmax * 2.0 / (n - 1) as f64;
+    if !dx.val().is_finite() || dx.val() <= 0.0 || !(xmax * 2.0).exp().val().is_finite() {
+        return Err(ConvertibleBondError::NonFiniteValue);
+    }
+    let local = [
+        jump_diffusion_stencil(variance, drift, dx),
+        jump_diffusion_stencil(variance, carry - variance * 0.5, dx),
+    ];
+    if local.iter().flatten().any(|a| !a.val().is_finite()) {
+        return Err(ConvertibleBondError::NonFiniteValue);
+    }
+    // Bound the explicit CN/jump loss by 1/4 of nodal mass. Stability alone
+    // is insufficient for the cash discontinuities created by repeated calls.
+    let outgoing = (-local[0][1]).val().max((-local[1][1]).val()) * 0.5 + spec.jump_intensity.val();
+    let min_steps = (outgoing * spec.maturity * 4.0).ceil();
+    if !min_steps.is_finite() || min_steps >= usize::MAX as f64 {
+        return Err(ConvertibleBondError::NonFiniteValue);
+    }
+    let refinement = ((min_steps / spec.time_steps as f64).ceil() as usize).max(1);
+    let steps = spec
+        .time_steps
+        .checked_mul(refinement)
+        .filter(|&n| n < usize::MAX)
+        .ok_or(ConvertibleBondError::NonFiniteValue)?;
+    let dt = spec.maturity / steps as f64;
+    if dt == 0.0 {
+        return Err(ConvertibleBondError::NonFiniteValue);
+    }
+    let nodes = spec.jump_distribution.quadrature(mean_factor)?;
+    let jumps = ConvertibleJumpOperator::new(&nodes, dx, n)?;
+    let mut coupons = vec![T::zero(); steps + 1];
+    // Keep coupon rounding on the user's grid even if stability adds steps.
+    let requested = coupon_step_table(
+        (1..=(spec.maturity * spec.coupon_frequency as f64).ceil() as usize).map(|k| {
+            (
+                T::from_f64((k as f64 / spec.coupon_frequency as f64).min(spec.maturity)),
+                spec.coupon_rate,
+            )
+        }),
+        spec.par,
+        T::from_f64(spec.maturity / spec.time_steps as f64),
+        spec.time_steps,
+    );
+    for (k, &coupon) in requested.iter().enumerate().skip(1) {
+        coupons[k * refinement] += coupon;
+    }
+    let spots: Vec<T> = (0..n)
+        .map(|i| spec.spot * (-xmax + dx * i as f64).exp())
+        .collect();
+    let hazards: Vec<T> = (0..n)
+        .map(|i| {
+            spec.base_hazard_rate * (spec.hazard_elasticity * (xmax - dx * i as f64)).exp()
+                + spec.jump_to_default_intensity
+        })
+        .collect();
+    if spots.iter().chain(&hazards).any(|x| !x.val().is_finite())
+        || hazards
+            .iter()
+            .any(|&h| !(spec.risk_free_rate + h).val().is_finite())
+    {
+        return Err(ConvertibleBondError::NonFiniteValue);
+    }
+    let solve = |intensity, operator, stencil| {
+        jump_convertible_solve(
+            spec, &spots, &hazards, &coupons, stencil, carry, dt, intensity, operator,
+        )
+    };
+    let [equity_component, cash_bond_component, straight_bond_floor] =
+        solve(spec.jump_intensity, Some(&jumps), local[0])?;
+    let baseline = solve(T::zero(), None, local[1])?;
+    let total_value = equity_component + cash_bond_component;
+    Ok(JumpDiffusionConvertibleResult {
+        total_value,
+        cash_bond_component,
+        equity_component,
+        straight_bond_floor,
+        jump_convexity_uplift: total_value - (baseline[0] + baseline[1]),
+    })
+}
+
+fn jump_convertible_solve<T: Real>(
+    spec: &JumpDiffusionConvertibleSpec<T>,
+    spots: &[T],
+    hazards: &[T],
+    coupons: &[T],
+    stencil: [T; 3],
+    carry: T,
+    dt: f64,
+    intensity: T,
+    jumps: Option<&ConvertibleJumpOperator<T>>,
+) -> Result<[T; 3], ConvertibleBondError> {
+    let n = spots.len();
+    let steps = coupons.len() - 1;
+    if stencil.iter().any(|&x| !(x * dt).val().is_finite()) {
+        return Err(ConvertibleBondError::NonFiniteValue);
+    }
+    let mut values: Vec<[T; 3]> = spots
+        .iter()
+        .map(|&spot| {
+            let cash = spec.par + coupons[steps];
+            let [total, bond] = tf_redemption(spec.conversion_ratio * spot, cash);
+            [total - bond, bond, cash]
+        })
+        .collect();
+    let mut upper = vec![T::zero(); n];
+    let mut solution = upper.clone();
+    let recovery = spec.recovery_rate * spec.par;
+    for k in (0..steps).rev() {
+        let startup = steps - k <= 2;
+        let substeps = if startup { 2 } else { 1 };
+        let h = dt / substeps as f64;
+        let theta = if startup { 1.0 } else { 0.5 };
+        let equity_discount =
+            (-(spec.risk_free_rate + spec.jump_to_default_intensity) * (h * 0.5)).exp();
+        let reaction = |values: &mut [[T; 3]]| {
+            for (value, &hazard) in values.iter_mut().zip(hazards) {
+                let rate = spec.risk_free_rate + hazard;
+                let discount = (-rate * (h * 0.5)).exp();
+                let source = recovery * (hazard * discounted_time(rate, h * 0.5));
+                value[0] *= equity_discount;
+                for component in &mut value[1..] {
+                    *component = *component * discount + source;
+                }
+            }
+        };
+        for substep in 0..substeps {
+            reaction(&mut values);
+            let jump = jumps
+                .map(|op| op.apply(&values, intensity))
+                .unwrap_or_else(|| vec![[T::zero(); 3]; n]);
+            let mut rhs = values.clone();
+            for i in 1..n - 1 {
+                for m in 0..3 {
+                    rhs[i][m] += (stencil[0] * (values[i - 1][m] - values[i][m])
+                        + stencil[2] * (values[i + 1][m] - values[i][m]))
+                        * ((1.0 - theta) * h)
+                        + jump[i][m] * h;
+                }
+            }
+            for i in [0, n - 1] {
+                rhs[i][0] *= (carry * h).exp();
+            }
+            let mut next = rhs.clone();
+            // One IMEX predictor; a trapezoidal jump correction outside startup.
+            for pass in 0..if startup || jumps.is_none() { 1 } else { 2 } {
+                if pass == 1 {
+                    let predicted_jump = jumps.expect("jump corrector").apply(&next, intensity);
+                    for i in 1..n - 1 {
+                        for m in 0..3 {
+                            rhs[i][m] += (predicted_jump[i][m] - jump[i][m]) * (h * 0.5);
+                        }
+                    }
+                }
+                for m in 0..3 {
+                    let rows = (0..n).map(|i| {
+                        if i == 0 || i + 1 == n {
+                            [T::zero(), T::one(), T::zero(), rhs[i][m]]
+                        } else {
+                            [
+                                -stencil[0] * (theta * h),
+                                T::one() + (stencil[0] + stencil[2]) * (theta * h),
+                                -stencil[2] * (theta * h),
+                                rhs[i][m],
+                            ]
+                        }
+                    });
+                    solve_tridiagonal(rows, &mut upper, &mut solution);
+                    for i in 0..n {
+                        next[i][m] = solution[i];
+                    }
+                }
+            }
+            reaction(&mut next);
+            for (i, value) in next.iter_mut().enumerate() {
+                let coupon = if substep + 1 == substeps {
+                    coupons[k]
+                } else {
+                    T::zero()
+                };
+                value[1] += coupon;
+                value[2] += coupon;
+                let [total, mut bond] = tf_exercise(
+                    [value[0] + value[1], value[1]],
+                    spec.conversion_ratio * spots[i],
+                    spec.call_price.map(|call| call + coupon),
+                    spec.put_price.map(|put| put + coupon),
+                );
+                // A holder can take cash at the call/parity indifference point.
+                if let Some(call) = spec.call_price {
+                    let parity = spec.conversion_ratio * spots[i];
+                    if (parity.val() - (call + coupon).val()).abs() < 1e-12 * (call + coupon).val()
+                    {
+                        bond = total;
+                    }
+                }
+                *value = [total - bond, bond, value[2]];
+                if value.iter().any(|v| !v.val().is_finite()) {
+                    return Err(ConvertibleBondError::NonFiniteValue);
+                }
+            }
+            values = next;
+        }
+    }
+    Ok(values[n / 2])
 }
