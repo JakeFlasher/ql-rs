@@ -4224,7 +4224,6 @@ pub fn price_coupled_clause_afv_pde(
     if !matches!(spec.instrument_class, InstrumentClass::PublicOffering)
         || market.cross_currency.is_some()
         || spec.make_whole.is_some()
-        || !spec.corporate_actions.is_empty()
         || spec.resets.iter().any(|reset| reset.trigger.is_none())
         || spec.conversion.mandatory_conversion_date.is_some()
         || !spec.default_terms.policy.deterministic_supported()
@@ -4234,12 +4233,20 @@ pub fn price_coupled_clause_afv_pde(
         ));
     }
     let mut result = coupled_clause_core(contract, market, config)?;
-    if result.strike_grid.len() > 1 {
+    if !spec.resets.is_empty()
+        && config.strike_layers > 1
+        && config.reset_approval_probability > 0.0
+    {
         let baseline = coupled_clause_core(
             contract,
             market,
             &CoupledClausePdeConfig {
-                strike_layers: 1,
+                strike_layers: if spec.corporate_actions.is_empty() {
+                    1
+                } else {
+                    config.strike_layers.max(2)
+                },
+                reset_approval_probability: 0.0,
                 ..*config
             },
         )?;
@@ -4309,14 +4316,39 @@ fn coupled_clause_core(
         config.audited_bps_floor.max(config.par_reset_floor),
         |floor, rule| floor.max(rule.effective_floor()).max(rule.lower_bound),
     );
-    let kmin = legal_floor.min(k0).max(0.25 * k0);
-    let layers = if kmin >= k0 { 1 } else { config.strike_layers };
+    let mut min_scheduled_k = k0;
+    let mut max_scheduled_k = k0;
+    let mut redemptions = Vec::new();
+    for action in &spec.corporate_actions {
+        let date = contract
+            .calendar
+            .adjust(action.date(), ql_time::BusinessDayConvention::Following)?;
+        for inclusive in [false, true] {
+            let k = conversion_terms_at(contract, Some(date), inclusive).0;
+            min_scheduled_k = min_scheduled_k.min(k);
+            max_scheduled_k = max_scheduled_k.max(k);
+        }
+        if let crate::contract::CorporateAction::PartialRedemption { fraction, .. } = action {
+            if date > contract.valuation_date {
+                redemptions.push((date, fraction.clamp(0.0, 1.0)));
+            }
+        }
+    }
+    let kmax = k0.max(max_scheduled_k);
+    let kmin = legal_floor.min(k0).max(0.25 * k0).min(min_scheduled_k);
+    let layers = if (!spec.resets.is_empty() || !spec.corporate_actions.is_empty())
+        && (kmax - kmin).abs() > 1e-12
+    {
+        config.strike_layers.max(2)
+    } else {
+        1
+    };
     let strikes: Vec<_> = (0..layers)
         .map(|l| {
             if layers == 1 {
                 k0
             } else {
-                k0 * (kmin / k0).powf(l as f64 / (layers - 1) as f64)
+                kmax - (kmax - kmin) * l as f64 / (layers - 1) as f64
             }
         })
         .collect();
@@ -4362,20 +4394,27 @@ fn coupled_clause_core(
         .filter(|e| matches!(e.kind, EventKind::Coupon | EventKind::Redemption))
         .map(|e| e.cash_amount)
         .sum();
-    let terminal_cash = terminal_cash.max(principal);
-    let ratio = |k| {
-        diluted_conversion_ratio(
-            contract.state.conversion_ratio * k0 / k,
-            config.dilution.as_ref(),
-        )
+    let terminal_cash = if terminal_cash == 0.0 {
+        principal
+    } else {
+        terminal_cash
     };
+    let principal_before = |date: Date| {
+        redemptions
+            .iter()
+            .filter(|(d, _)| *d < date)
+            .fold(principal, |p, (_, fraction)| p * (1.0 - fraction))
+    };
+    let maturity_principal = principal_before(spec.maturity_date);
+    let ratio = |k| diluted_conversion_ratio(spec.face_per_unit / k, config.dilution.as_ref());
     let mut v = vec![vec![0.0; m]; layers * states];
     let mut b = vec![vec![terminal_cash; m]; layers * states];
     for l in 0..layers {
         for state in 0..states {
             for i in 0..m {
                 v[l * states + state][i] = if contract.conversion_is_available(spec.maturity_date) {
-                    terminal_cash.max(ratio(strikes[l]) * spots[i])
+                    terminal_cash
+                        .max(maturity_principal / spec.face_per_unit * ratio(strikes[l]) * spots[i])
                 } else {
                     terminal_cash
                 };
@@ -4422,6 +4461,11 @@ fn coupled_clause_core(
         let t = times[step];
         let next_t = times[step + 1];
         let dt = next_t - t;
+        let current_date = contract
+            .valuation_date
+            .add_days((t * 365.0 + 1e-8).floor() as i32);
+        // Recovery during the following interval uses post-redemption principal.
+        let principal_at_step = principal_before(current_date.add_days(1));
         let r = market.instantaneous_rate(t, next_t);
         let borrow = market.borrow_rate((t + next_t) * 0.5)?;
         let h = market.hazard_rate((t + next_t) * 0.5);
@@ -4459,7 +4503,7 @@ fn coupled_clause_core(
             } else {
                 [lo, -lo - hi - r - hazard, hi]
             };
-            source[i] = hazard * recovery * principal;
+            source[i] = hazard * recovery * principal_at_step;
             lower[i] = -theta * dt * op[i][0];
             diagonal[i] = 1.0 - theta * dt * op[i][1];
             upper[i] = -theta * dt * op[i][2];
@@ -4542,11 +4586,12 @@ fn coupled_clause_core(
                     }
                 }
             }
+            let principal_at_step = principal_before(date);
             // Project each trading day's obstacles after its counter transition.
             for l in (0..layers).rev() {
                 for i in 0..m {
                     let strike = strikes[l];
-                    let conv = ratio(strike) * spots[i];
+                    let conv = principal_at_step / spec.face_per_unit * ratio(strike) * spots[i];
                     let local_sigma = config
                         .jdcev
                         .map_or(sigma, |p| p.local_volatility(spots[i], sigma));
@@ -4567,14 +4612,15 @@ fn coupled_clause_core(
                         {
                             continue;
                         }
-                        let call_price =
-                            (call.price + if call.clean_price { accrued } else { 0.0 }) * principal
-                                / spec.face_per_unit;
+                        let call_price = (call.price
+                            + if call.clean_price { accrued } else { 0.0 })
+                            * principal_at_step
+                            / spec.face_per_unit;
                         let ceiling = effective_call_ceiling_with_notice(
                             call_price,
                             call.notice_days,
                             contract.conversion_is_available(date),
-                            ratio(strike),
+                            principal_at_step / spec.face_per_unit * ratio(strike),
                             spots[i],
                             r,
                             borrow,
@@ -4602,7 +4648,7 @@ fn coupled_clause_core(
                             continue;
                         }
                         let put_price = (put.price + if put.clean_price { accrued } else { 0.0 })
-                            * principal
+                            * principal_at_step
                             / spec.face_per_unit;
                         let put_floor = effective_put_floor_with_notice(
                             put_price,
@@ -4660,9 +4706,81 @@ fn coupled_clause_core(
                 }
             }
         }
+        let event_date = date_at_time(contract, t).filter(|_| t > 0.0);
+        let mut contract_dividend = false;
+        if let Some(date) = event_date {
+            for event in contract.events_on(date).iter().rev() {
+                use crate::contract::CorporateAction;
+                let action = match &event.kind {
+                    EventKind::CorporateAction(action) => action.clone(),
+                    EventKind::Dividend => CorporateAction::Dividend {
+                        ex_date: date,
+                        amount_per_share: event.cash_amount,
+                        source_id: event.source_id.clone(),
+                    },
+                    _ => continue,
+                };
+                contract_dividend |= matches!(action, CorporateAction::Dividend { .. });
+                let cash = if matches!(event.kind, EventKind::CorporateAction(_)) {
+                    event.cash_amount
+                } else {
+                    0.0
+                };
+                let post_v = v.clone();
+                let post_b = b.clone();
+                for l in 0..layers {
+                    for state in 0..states {
+                        for i in 0..m {
+                            let (spot, adjusted_ratio) = adjusted_equity_terms(
+                                &contract.spec,
+                                (spec.face_per_unit / strikes[l]).max(1e-12),
+                                spots[i],
+                                &action,
+                            );
+                            let strike =
+                                (spec.face_per_unit / adjusted_ratio.max(1e-12)).clamp(kmin, kmax);
+                            let index = l * states + state;
+                            v[index][i] = coupled_table_value(
+                                &post_v,
+                                &strikes,
+                                states,
+                                state,
+                                strike,
+                                spot,
+                                market.spot,
+                                config.x_max,
+                            ) + cash;
+                            b[index][i] = coupled_table_value(
+                                &post_b,
+                                &strikes,
+                                states,
+                                state,
+                                strike,
+                                spot,
+                                market.spot,
+                                config.x_max,
+                            ) + cash;
+                            if contract.conversion_is_available(date) {
+                                let conversion = principal_at_step / spec.face_per_unit
+                                    * diluted_conversion_ratio(
+                                        adjusted_ratio,
+                                        config.dilution.as_ref(),
+                                    )
+                                    * spot
+                                    + cash;
+                                v[index][i] = v[index][i].max(conversion);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Passive stock jumps never remap the clause-state index.
         for dividend in &market.dividends {
-            if ((dividend.date - contract.valuation_date) as f64 / 365.0 - t).abs() < 1e-10 {
+            if t > 0.0
+                && !contract_dividend
+                && ((dividend.date - contract.valuation_date) as f64 / 365.0 - t).abs() < 1e-10
+            {
                 for index in 0..v.len() {
                     apply_ex_dividend_jump(
                         &mut v[index],
@@ -4675,9 +4793,20 @@ fn coupled_clause_core(
                 }
             }
         }
-        let current_date = contract
-            .valuation_date
-            .add_days((t * 365.0 + 1e-8).floor() as i32);
+        // Redemption cash belongs to continuation, not to a pre-redemption conversion.
+        if let Some(date) = event_date {
+            let cash: f64 = contract
+                .events_on(date)
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::Redemption))
+                .map(|e| e.cash_amount)
+                .sum();
+            for slice in v.iter_mut().chain(b.iter_mut()) {
+                for value in slice {
+                    *value += cash;
+                }
+            }
+        }
         if contract.conversion_is_available(current_date) {
             for l in 0..layers {
                 for state in 0..states {
@@ -4685,7 +4814,10 @@ fn coupled_clause_core(
                         let index = l * states + state;
                         v[index][i] = smooth_max(
                             v[index][i],
-                            ratio(strikes[l]) * spots[i],
+                            event_date.map_or(principal_at_step, principal_before)
+                                / spec.face_per_unit
+                                * ratio(strikes[l])
+                                * spots[i],
                             config.smoothing_width,
                         )
                         .max(b[index][i]);
@@ -4693,7 +4825,7 @@ fn coupled_clause_core(
                 }
             }
         }
-        if let Some(date) = date_at_time(contract, t) {
+        if let Some(date) = event_date {
             let coupon: f64 = contract
                 .events_on(date)
                 .iter()
@@ -4708,8 +4840,26 @@ fn coupled_clause_core(
         }
     }
     let scale = 100.0 / spec.face_per_unit;
-    let total = v[initial][m / 2] * scale;
-    let floor = b[initial][m / 2] * scale;
+    let total = coupled_table_value(
+        &v,
+        &strikes,
+        states,
+        initial,
+        k0,
+        market.spot,
+        market.spot,
+        config.x_max,
+    ) * scale;
+    let floor = coupled_table_value(
+        &b,
+        &strikes,
+        states,
+        initial,
+        k0,
+        market.spot,
+        market.spot,
+        config.x_max,
+    ) * scale;
     if !total.is_finite() || !floor.is_finite() {
         return Err(CbPricingError::NonFiniteResult);
     }
@@ -4732,4 +4882,34 @@ fn coupled_clause_core(
         initial_clause_state_index: initial,
         diagnostics,
     })
+}
+
+// Bilinear interpolation on descending strikes and a uniform log-spot grid.
+fn coupled_table_value(
+    table: &[Vec<f64>],
+    strikes: &[f64],
+    states: usize,
+    state: usize,
+    strike: f64,
+    spot: f64,
+    s0: f64,
+    x_max: f64,
+) -> f64 {
+    let hi = strikes
+        .partition_point(|k| *k > strike)
+        .min(strikes.len() - 1);
+    let lo = hi.saturating_sub(1);
+    let weight = if hi == lo {
+        0.0
+    } else {
+        ((strikes[lo] - strike) / (strikes[lo] - strikes[hi])).clamp(0.0, 1.0)
+    };
+    let n = table[0].len();
+    let position =
+        (((spot / s0).ln() + x_max) / (2.0 * x_max) * (n - 1) as f64).clamp(0.0, (n - 1) as f64);
+    let i = (position.floor() as usize).min(n - 2);
+    let f = position - i as f64;
+    let at =
+        |l: usize| (1.0 - f) * table[l * states + state][i] + f * table[l * states + state][i + 1];
+    (1.0 - weight) * at(lo) + weight * at(hi)
 }

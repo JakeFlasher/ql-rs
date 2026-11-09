@@ -628,3 +628,151 @@ fn new_security_trees_reject_nonfinite_inputs_and_arbitrage_grids() {
     assert!(std::panic::catch_unwind(|| price_exchangeable_bond_pledge_tree(&pledge, 2)).is_err());
     assert!(std::panic::catch_unwind(|| price_exchangeable_bond_pledge_tree(&pledge, 21)).is_err());
 }
+
+fn lattice_pledge<T: Real>(spot: T, vol: T, dividend: T) -> ExchangeableBondPledgeTreeSpec<T> {
+    let mut bond = notice_bond(spot);
+    bond.call_price = None;
+    bond.vol = vol;
+    bond.rate = T::from_f64(0.03);
+    bond.credit_spread = T::from_f64(0.01);
+    bond.coupon_rate = T::from_f64(0.02);
+    bond.coupon_times = vec![T::from_f64(0.5), T::one()];
+    ExchangeableBondPledgeTreeSpec {
+        bond,
+        pledged_shares: T::from_f64(12.0),
+        escrow_cash: T::from_f64(10.0),
+        maintenance_coverage: T::from_f64(1.2),
+        replenishment_coverage: T::from_f64(1.5),
+        replenishment_probability: T::one(),
+        dividend_step: Some(6),
+        dividend_amount: dividend,
+    }
+}
+
+#[test]
+fn pledge_lattice_matches_exact_tree_and_retains_exercise_order() {
+    let config = ExchangeableBondPledgeLatticeConfig {
+        steps: 12,
+        escrow_buckets: 512,
+    };
+    for dividend in [0.0, 0.3] {
+        for topups in [false, true] {
+            let mut spec = lattice_pledge(10.3, 0.2, dividend);
+            if dividend == 0.0 {
+                spec.dividend_step = None;
+            }
+            if !topups {
+                spec.maintenance_coverage = 0.01;
+            }
+            for exercise in [None, Some(105.0)] {
+                spec.bond.call_price = exercise;
+                spec.bond.put_price = exercise.map(|_| 98.0);
+                let exact = price_exchangeable_bond_pledge_tree(&spec, config.steps);
+                let lattice = price_exchangeable_bond_pledge_lattice(&spec, &config);
+                assert!(
+                    (exact.total_price - lattice.total_price).abs() < 0.1,
+                    "{exact:?} {lattice:?}"
+                );
+                assert!(
+                    (exact.bond_floor - lattice.bond_floor).abs() < 0.2,
+                    "{exact:?} {lattice:?}"
+                );
+                assert!(
+                    (exact.expected_replenishment_pv - lattice.expected_replenishment_pv).abs()
+                        < 0.2,
+                    "{exact:?} {lattice:?}"
+                );
+                assert_eq!(
+                    exact.liquidation_probability,
+                    lattice.liquidation_probability
+                );
+            }
+        }
+    }
+    let mut spec = lattice_pledge(5.0, 0.2, 0.0);
+    spec.replenishment_probability = 0.0;
+    spec.escrow_cash = 0.0;
+    let exact = price_exchangeable_bond_pledge_tree(&spec, 12);
+    assert_eq!(
+        price_exchangeable_bond_pledge_lattice(&spec, &config),
+        exact
+    );
+    // Probabilistic replenishment mixes survival with absorbing liquidation.
+    spec = lattice_pledge(10.3, 0.2, 0.3);
+    spec.replenishment_probability = 0.8;
+    let exact = price_exchangeable_bond_pledge_tree(&spec, 12);
+    let lattice = price_exchangeable_bond_pledge_lattice(&spec, &config);
+    assert!(
+        (exact.total_price - lattice.total_price).abs() < 0.2,
+        "{exact:?} {lattice:?}"
+    );
+    assert!((exact.liquidation_probability - lattice.liquidation_probability).abs() < 0.02);
+    // Dividend processing also occurs at maturity.
+    spec = lattice_pledge(10.3, 0.2, 0.3);
+    spec.dividend_step = Some(12);
+    let exact = price_exchangeable_bond_pledge_tree(&spec, 12);
+    let lattice = price_exchangeable_bond_pledge_lattice(&spec, &config);
+    assert!((exact.total_price - lattice.total_price).abs() < 0.1);
+}
+
+#[test]
+fn pledge_lattice_large_grid_dual_and_validation() {
+    let config = ExchangeableBondPledgeLatticeConfig {
+        steps: 120,
+        escrow_buckets: 64,
+    };
+    let mut spec = lattice_pledge(
+        Dual::<3>::variable(10.3, 0),
+        Dual::variable(0.2, 1),
+        Dual::variable(0.3, 2),
+    );
+    spec.dividend_step = Some(60);
+    let ad = price_exchangeable_bond_pledge_lattice(&spec, &config).total_price;
+    assert!(ad.d[0] > 0.0 && ad.d[1].is_finite() && ad.d[1] > 0.0);
+    for lane in 0..3 {
+        let price = |bump| {
+            let mut values = [10.3, 0.2, 0.3];
+            values[lane] += bump;
+            let mut spec = lattice_pledge(values[0], values[1], values[2]);
+            spec.dividend_step = Some(60);
+            price_exchangeable_bond_pledge_lattice(&spec, &config).total_price
+        };
+        let fd = (price(1e-5) - price(-1e-5)) / 2e-5;
+        assert!(
+            (ad.d[lane] - fd).abs() < 1e-4,
+            "lane {lane}: {} vs {fd}",
+            ad.d[lane]
+        );
+    }
+    let mut spec = lattice_pledge(10.3, 0.2, 0.0);
+    for (steps, escrow_buckets) in [(0, 64), (501, 64), (12, 1), (12, 513)] {
+        assert!(
+            std::panic::catch_unwind(|| price_exchangeable_bond_pledge_lattice(
+                &spec,
+                &ExchangeableBondPledgeLatticeConfig {
+                    steps,
+                    escrow_buckets
+                }
+            ))
+            .is_err()
+        );
+    }
+    // Extreme legal step count exercises log-binomial weights without overflow.
+    spec.dividend_step = Some(250);
+    assert!(
+        price_exchangeable_bond_pledge_lattice(
+            &spec,
+            &ExchangeableBondPledgeLatticeConfig {
+                steps: 500,
+                escrow_buckets: 2
+            }
+        )
+        .total_price
+        .is_finite()
+    );
+    spec.pledged_shares = -1.0;
+    assert!(
+        std::panic::catch_unwind(|| price_exchangeable_bond_pledge_lattice(&spec, &config))
+            .is_err()
+    );
+}

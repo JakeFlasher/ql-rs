@@ -59657,7 +59657,7 @@ fn coupled_clause_pde_csrc_floor_lock_and_factored_states() {
     let base = ccb::price_coupled_clause_afv_pde(&contract, &market, &config).unwrap();
     assert!(base.total_price >= base.bond_floor && base.bond_floor > 0.0);
     assert_eq!(base.initial_clause_state_index, 0);
-    assert_eq!(base.strike_grid.len(), 5);
+    assert_eq!(base.strike_grid, vec![10.0]);
     assert!(base.reset_option_value_uplift.abs() < 1e-10);
     spec.resets.push(ResetRule {
         effective_date: spec.maturity_date,
@@ -60308,4 +60308,261 @@ fn afv_ift_smile_quanto_and_equity_default_sources() {
             );
         }
     }
+}
+
+#[test]
+fn coupled_clause_corporate_actions_and_reset_uplift() {
+    let date = Date::from_ymd(2024, 6, 11).unwrap();
+    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut market = fixture_market(0.25);
+    market.credit_curve.as_mut().unwrap().hazard_rates.fill(0.0);
+    let config = ccb::CoupledClausePdeConfig {
+        spot_nodes: 161,
+        time_steps_per_year: 160,
+        strike_layers: 16,
+        soft_call_buckets: 1,
+        put_buckets: 1,
+        scheme: ccb::AfvPdeScheme::ImplicitEuler,
+        smoothing_width: 1e-5,
+        ..Default::default()
+    };
+    let actions = [
+        CorporateAction::Dividend {
+            ex_date: date,
+            amount_per_share: 0.3,
+            source_id: "div".into(),
+        },
+        CorporateAction::BonusOrSplit {
+            effective_date: date,
+            factor: 1.2,
+            source_id: "bonus".into(),
+        },
+        CorporateAction::RightsIssue {
+            effective_date: date,
+            subscription_price: 5.0,
+            rights_ratio: 0.1,
+            source_id: "rights".into(),
+        },
+        CorporateAction::PartialRedemption {
+            effective_date: date,
+            fraction: 0.3,
+            source_id: "redeem".into(),
+        },
+        CorporateAction::CapitalReduction {
+            effective_date: date,
+            factor: 0.8,
+            source_id: "reduction".into(),
+        },
+    ];
+    for action in actions {
+        let mut spec = hand_spec();
+        spec.corporate_actions.push(action.clone());
+        let make = |spec: ConvertibleBondSpec| {
+            resolve_contract(
+                spec.validate().unwrap(),
+                &calendar,
+                market.valuation_date,
+                None,
+            )
+            .unwrap()
+        };
+        let contract = make(spec.clone());
+        let coupled = ccb::price_coupled_clause_afv_pde(&contract, &market, &config).unwrap();
+        // The legacy 1D engine does not remap non-dividend continuation spots.
+        // Compare its debt-dominated limit, and test the equity mapping separately.
+        let mut debt_market = market.clone();
+        debt_market.spot = 0.1;
+        debt_market.equity_surface.as_mut().unwrap().spot = 0.1;
+        let debt = ccb::price_coupled_clause_afv_pde(&contract, &debt_market, &config).unwrap();
+        let one_d = price_afv_pde(
+            &contract,
+            &debt_market,
+            &AfvPdeConfig {
+                spot_nodes: config.spot_nodes,
+                time_steps: config.time_steps_per_year,
+                log_half_width: config.x_max,
+                enable_extended_clauses: true,
+                ..Default::default()
+            },
+            &DiagnosticsRequest {
+                include_convergence: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            (debt.total_price - one_d.total_price).abs() < 0.15,
+            "{action:?}: coupled={} 1D={}",
+            debt.total_price,
+            one_d.total_price
+        );
+        if matches!(
+            action,
+            CorporateAction::BonusOrSplit { .. } | CorporateAction::CapitalReduction { .. }
+        ) {
+            let base =
+                ccb::price_coupled_clause_afv_pde(&make(hand_spec()), &market, &config).unwrap();
+            assert!(
+                (coupled.total_price - base.total_price).abs() < 1.0,
+                "{action:?}: remapped={} base={}",
+                coupled.total_price,
+                base.total_price
+            );
+            let refined = ccb::price_coupled_clause_afv_pde(
+                &contract,
+                &market,
+                &ccb::CoupledClausePdeConfig {
+                    audited_bps_floor: 10.0,
+                    ..config
+                },
+            )
+            .unwrap();
+            assert!(
+                (refined.total_price - base.total_price).abs() < 0.15,
+                "{action:?}: refined={} base={}",
+                refined.total_price,
+                base.total_price
+            );
+        }
+        assert!(coupled.total_price >= coupled.bond_floor && coupled.bond_floor > 0.0);
+        assert_eq!(coupled.reset_option_value_uplift, 0.0);
+        if matches!(action, CorporateAction::CapitalReduction { .. }) {
+            assert!(coupled.strike_grid[0] > contract.state.conversion_price);
+        }
+        if matches!(action, CorporateAction::Dividend { .. }) {
+            let one_d = price_afv_pde(
+                &contract,
+                &market,
+                &AfvPdeConfig {
+                    spot_nodes: config.spot_nodes,
+                    time_steps: config.time_steps_per_year,
+                    log_half_width: config.x_max,
+                    enable_extended_clauses: true,
+                    ..Default::default()
+                },
+                &DiagnosticsRequest {
+                    include_convergence: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!((coupled.total_price - one_d.total_price).abs() < 0.5);
+            let minimal = ccb::price_coupled_clause_afv_pde(
+                &contract,
+                &market,
+                &ccb::CoupledClausePdeConfig {
+                    strike_layers: 1,
+                    audited_bps_floor: 10.0,
+                    ..config
+                },
+            )
+            .unwrap();
+            assert_eq!(minimal.strike_grid.len(), 2);
+            assert!((minimal.total_price - one_d.total_price).abs() < 0.5);
+            let mut duplicate = market.clone();
+            duplicate
+                .dividends
+                .push(DiscreteDividend { date, amount: 0.3 });
+            let result = ccb::price_coupled_clause_afv_pde(&contract, &duplicate, &config).unwrap();
+            assert_eq!(result.total_price, coupled.total_price);
+            assert_eq!(result.bond_floor, coupled.bond_floor);
+        }
+        spec.resets.push(ResetRule {
+            effective_date: spec.maturity_date,
+            lower_bound: 2.5,
+            upper_bound: None,
+            reset_price: 8.0,
+            trigger: Some(TriggerRule {
+                threshold: 0.95,
+                required_days: 1,
+                window_days: 1,
+                direction: ccb::TriggerDirection::AtMost,
+                ..Default::default()
+            }),
+            floor_ratio: None,
+            statutory_floor: None,
+            source_id: "reset".into(),
+        });
+        let contract = make(spec);
+        let active = ccb::price_coupled_clause_afv_pde(&contract, &market, &config).unwrap();
+        let disabled = ccb::price_coupled_clause_afv_pde(
+            &contract,
+            &market,
+            &ccb::CoupledClausePdeConfig {
+                reset_approval_probability: 0.0,
+                ..config
+            },
+        )
+        .unwrap();
+        assert!(
+            active.reset_option_value_uplift > 0.0,
+            "{action:?}: {active:?}"
+        );
+        assert_eq!(active.strike_grid, disabled.strike_grid);
+        assert!(
+            (active.reset_option_value_uplift - active.total_price + disabled.total_price).abs()
+                < 1e-10
+        );
+    }
+}
+
+#[test]
+fn coupled_clause_partial_redemption_cash_recovery_and_conversion_limits() {
+    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
+    let date = Date::from_ymd(2024, 6, 11).unwrap();
+    let mut spec = hand_spec();
+    spec.corporate_actions
+        .push(CorporateAction::PartialRedemption {
+            effective_date: date,
+            fraction: 0.3,
+            source_id: "partial".into(),
+        });
+    let mut market = fixture_market(0.01);
+    market.discount_curve.discounts.fill(1.0);
+    market.credit_curve.as_mut().unwrap().hazard_rates.fill(0.2);
+    market.credit_recovery = Some(0.4);
+    market.spot = 0.1;
+    market.equity_surface.as_mut().unwrap().spot = market.spot;
+    let contract = resolve_contract(
+        spec.validate().unwrap(),
+        &calendar,
+        market.valuation_date,
+        None,
+    )
+    .unwrap();
+    let config = ccb::CoupledClausePdeConfig {
+        spot_nodes: 81,
+        time_steps_per_year: 512,
+        strike_layers: 1,
+        soft_call_buckets: 1,
+        put_buckets: 1,
+        smoothing_width: 1e-8,
+        ..Default::default()
+    };
+    let result = ccb::price_coupled_clause_afv_pde(&contract, &market, &config).unwrap();
+    let t = (date - market.valuation_date) as f64 / 365.0;
+    let maturity = (contract.spec.spec.maturity_date - market.valuation_date) as f64 / 365.0;
+    let before = (-0.2 * t).exp();
+    let terminal = (-0.2 * maturity).exp();
+    let expected = 30.0 * before
+        + 70.0 * terminal
+        + 0.4 * (100.0 * (1.0 - before) + 70.0 * (before - terminal));
+    assert!(
+        (result.bond_floor - expected).abs() < 0.02,
+        "{} vs {expected}",
+        result.bond_floor
+    );
+    assert!((result.total_price - expected).abs() < 0.02);
+    market.credit_curve.as_mut().unwrap().hazard_rates.fill(0.0);
+    let result = ccb::price_coupled_clause_afv_pde(&contract, &market, &config).unwrap();
+    assert!((result.total_price - 100.0).abs() < 1e-5);
+    // Converting before redemption forfeits the redemption cash.
+    market.spot = 20.0;
+    market.equity_surface.as_mut().unwrap().spot = market.spot;
+    let result = ccb::price_coupled_clause_afv_pde(&contract, &market, &config).unwrap();
+    assert!(
+        (result.total_price - 200.0).abs() < 0.02,
+        "{}",
+        result.total_price
+    );
 }

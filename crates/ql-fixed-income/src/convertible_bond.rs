@@ -3516,7 +3516,23 @@ struct PledgeTree<'a, T: Real> {
 impl<T: Real> PledgeTree<'_, T> {
     // The strike and escrow are path-dependent. Do not merge equal equity nodes
     // with different collateral histories.
-    fn node(&self, k: usize, mut spot: T, mut strike: T, mut cash: T) -> [T; 4] {
+    fn node(&self, k: usize, spot: T, strike: T, cash: T) -> [T; 4] {
+        self.evaluate(k, spot, strike, cash, |spot, strike, future_cash| {
+            (
+                self.node(k + 1, spot * self.up, strike, future_cash),
+                self.node(k + 1, spot * self.down, strike, future_cash),
+            )
+        })
+    }
+
+    fn evaluate(
+        &self,
+        k: usize,
+        mut spot: T,
+        mut strike: T,
+        mut cash: T,
+        continuation: impl FnOnce(T, T, T) -> ([T; 4], [T; 4]),
+    ) -> [T; 4] {
         let s = self.spec;
         let b = &s.bond;
         let pre_div_conversion = b.face_value / strike * spot;
@@ -3554,8 +3570,7 @@ impl<T: Real> PledgeTree<'_, T> {
             let rf = (-b.rate * self.dt).exp();
             let credit = (-(b.rate + b.credit_spread) * self.dt).exp();
             let future_cash = cash * (b.rate * self.dt).exp();
-            let up = self.node(k + 1, spot * self.up, strike, future_cash);
-            let down = self.node(k + 1, spot * self.down, strike, future_cash);
+            let (up, down) = continuation(spot, strike, future_cash);
             let p = self.probability;
             let q = T::one() - p;
             let bond = credit * (p * up[1] + q * down[1]);
@@ -3621,6 +3636,32 @@ pub fn price_exchangeable_bond_pledge_tree<T: Real>(
         (1..=20).contains(&steps),
         "exact collateral tree requires 1..=20 steps"
     );
+    let tree = pledge_tree(spec, steps);
+    let b = &spec.bond;
+    let [
+        total_price,
+        bond_floor,
+        liquidation_probability,
+        expected_replenishment_pv,
+    ] = tree.node(
+        0,
+        b.spot,
+        b.face_value / b.conversion_ratio,
+        spec.escrow_cash,
+    );
+    ExchangeableBondPledgeTreeReport {
+        total_price,
+        bond_floor,
+        equity_option_value: total_price - bond_floor,
+        liquidation_probability,
+        expected_replenishment_pv,
+    }
+}
+
+fn pledge_tree<T: Real>(
+    spec: &ExchangeableBondPledgeTreeSpec<T>,
+    steps: usize,
+) -> PledgeTree<'_, T> {
     validate_notice_spec(&NoticePeriodConvertibleSpec {
         bond: spec.bond.clone(),
         notice_period: T::zero(),
@@ -3664,7 +3705,7 @@ pub fn price_exchangeable_bond_pledge_tree<T: Real>(
         coupons[k] += b.face_value * b.coupon_rate * (time - previous);
         previous = time;
     }
-    let tree = PledgeTree {
+    PledgeTree {
         spec,
         steps,
         dt,
@@ -3672,18 +3713,115 @@ pub fn price_exchangeable_bond_pledge_tree<T: Real>(
         down,
         probability,
         coupons,
-    };
+    }
+}
+
+/// Resolution of the recombining equity/escrow approximation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExchangeableBondPledgeLatticeConfig {
+    pub steps: usize,
+    pub escrow_buckets: usize,
+}
+
+impl Default for ExchangeableBondPledgeLatticeConfig {
+    fn default() -> Self {
+        Self {
+            steps: 100,
+            escrow_buckets: 64,
+        }
+    }
+}
+
+fn pledge_escrow_value<T: Real>(table: &[[T; 4]], cash: T, cap: T) -> [T; 4] {
+    let position = cash.max_val(T::zero()).min_val(cap) / cap * (table.len() - 1) as f64;
+    let lo = (position.val().floor() as usize).min(table.len() - 2);
+    let weight = position - T::from_f64(lo as f64);
+    std::array::from_fn(|i| table[lo][i] * (T::one() - weight) + table[lo + 1][i] * weight)
+}
+
+/// Polynomial equity/escrow lattice with conditional-mean post-dividend collateral.
+/// Escrow interpolation and averaging collateral histories are approximations;
+/// the exact path-dependent tree remains available for small grids.
+/// Panics on invalid inputs or a grid admitting CRR arbitrage.
+pub fn price_exchangeable_bond_pledge_lattice<T: Real>(
+    spec: &ExchangeableBondPledgeTreeSpec<T>,
+    config: &ExchangeableBondPledgeLatticeConfig,
+) -> ExchangeableBondPledgeTreeReport<T> {
+    let n = config.steps;
+    let m = config.escrow_buckets;
+    assert!(
+        (1..=500).contains(&n),
+        "pledge lattice requires 1..=500 steps"
+    );
+    assert!(
+        (2..=512).contains(&m),
+        "pledge lattice requires 2..=512 escrow buckets"
+    );
+    let tree = pledge_tree(spec, n);
+    let b = &spec.bond;
+    let cap = ((spec
+        .escrow_cash
+        .max_val(spec.replenishment_coverage * b.face_value)
+        + spec.pledged_shares * spec.dividend_amount)
+        * (b.rate * b.maturity).exp().max_val(T::one()))
+    .max_val(T::from_f64(1e-12));
+    assert!(cap.val().is_finite(), "non-finite escrow grid");
+    let raw_spot =
+        |k: usize, j: usize| b.spot * tree.up.powf((k - j) as f64) * tree.down.powf(j as f64);
+    let mut log_factorial = vec![0.0; n + 1];
+    for k in 1..=n {
+        log_factorial[k] = log_factorial[k - 1] + (k as f64).ln();
+    }
+    let log_choose =
+        |k: usize, j: usize| log_factorial[k] - log_factorial[j] - log_factorial[k - j];
+    if let Some(k) = spec.dividend_step {
+        assert!(
+            raw_spot(k, k).val() > spec.dividend_amount.val(),
+            "dividend must remain below stock price on every path"
+        );
+    }
+    let mut next: Vec<Vec<[T; 4]>> = Vec::new();
+    for k in (0..=n).rev() {
+        let mut current = Vec::with_capacity(k + 1);
+        for j in 0..=k {
+            let mut alpha = T::one();
+            if let Some(k_div) = spec.dividend_step.filter(|&d| k > d) {
+                alpha = T::zero();
+                let mut weight_sum = 0.0;
+                for jd in j.saturating_sub(k - k_div)..=k_div.min(j) {
+                    let weight = (log_choose(k_div, jd) + log_choose(k - k_div, j - jd)
+                        - log_choose(k, j))
+                    .exp();
+                    alpha += (T::one() - spec.dividend_amount / raw_spot(k_div, jd))
+                        .max_val(T::zero())
+                        * weight;
+                    weight_sum += weight;
+                }
+                alpha /= T::from_f64(weight_sum);
+            }
+            let spot = raw_spot(k, j) * alpha;
+            let strike = b.face_value / b.conversion_ratio * alpha;
+            let row = (0..m)
+                .map(|bucket| {
+                    let cash = cap * (bucket as f64 / (m - 1) as f64);
+                    tree.evaluate(k, spot, strike, cash, |_, _, future_cash| {
+                        (
+                            pledge_escrow_value(&next[j], future_cash, cap),
+                            pledge_escrow_value(&next[j + 1], future_cash, cap),
+                        )
+                    })
+                })
+                .collect();
+            current.push(row);
+        }
+        next = current;
+    }
     let [
         total_price,
         bond_floor,
         liquidation_probability,
         expected_replenishment_pv,
-    ] = tree.node(
-        0,
-        b.spot,
-        b.face_value / b.conversion_ratio,
-        spec.escrow_cash,
-    );
+    ] = pledge_escrow_value(&next[0], spec.escrow_cash, cap);
     ExchangeableBondPledgeTreeReport {
         total_price,
         bond_floor,
