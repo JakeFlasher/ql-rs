@@ -245,6 +245,17 @@ impl DeskWorkstation {
                 program,
                 expiry: 1.0,
             },
+            PortfolioTrade::ConvertibleBond {
+                id: 6,
+                notional: 5_000_000.0,
+                maturity_tenor_idx: 2, // 5Y in the snapshot's 1Y/2Y/5Y curve.
+                conversion_ratio: 1.0,
+                coupon_rate: 0.02,
+                credit_spread: 0.015,
+                call_price: Some(130.0),
+                put_price: Some(95.0),
+                steps: 24,
+            },
         ];
         let mut dag = PortfolioDag::new();
         let summary = dag.evaluate_portfolio(&market, &trades);

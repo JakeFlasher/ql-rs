@@ -190,6 +190,30 @@ fn public_market_mutation_invalidates_cached_snapshot() {
 }
 
 #[test]
+fn workstation_appends_convertible_without_displacing_scripted_note() {
+    let mut workstation = DeskWorkstation::new();
+    assert_eq!(workstation.dag.cached_trade_count(), 7);
+    let frame = workstation.step_tick();
+    assert_eq!(frame.dag_total_trades, 7);
+    let note = frame
+        .blotter_rows
+        .iter()
+        .find(|(label, _, _)| label == "Autocall Note")
+        .unwrap();
+    assert!(note.1 > 0.0);
+    assert!((note.1 - workstation.dag.cached_trade_valuation(5).unwrap().npv).abs() < 1e-10);
+    let convertible = frame
+        .blotter_rows
+        .iter()
+        .find(|(label, _, _)| label == "CONV-5Y-SHOUT")
+        .unwrap();
+    let valuation = workstation.dag.cached_trade_valuation(6).unwrap();
+    assert_eq!(convertible.1, valuation.npv);
+    assert!(valuation.npv > 5_000_000.0 && valuation.eq_delta > 0.0);
+    assert!(valuation.par_dv01[..3].iter().any(|x| x.abs() > 1.0));
+}
+
+#[test]
 fn captured_normal_chart_is_not_contaminated_by_later_scenario() {
     let mut workstation = DeskWorkstation::new();
     workstation.set_chart_mode(ChartMode::YieldAndInflationCurves);

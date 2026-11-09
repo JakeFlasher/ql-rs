@@ -3593,6 +3593,7 @@ pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
         benchmark_backus_zin_reverse_engineering_arma_yield_curve_crabbe_callable_corporate_bond_interest_rate_uncertainty_rutkowski_armstrong_credit_default_swaption_fep_cui_kirkby_nguyen_general_stochastic_vol_discrete_varswap_jarrow_turnbull_defaultable_swap_cross_currency_credit_dempster_hong_spread_option_fast_fourier_transform_svensson_target_zone_realignment_expected_depreciation_drift_hui_time_dependent_black_scholes_barrier_option_fischer_one_sided_moment_coherent_risk_allocation_breen_hodrick_korajczyk_equity_turnover_net_order_flow_impact_ait_sahalia_mykland_effects_of_random_discrete_sampling_sundaresan_intertemporal_habit_formation_consumption_smoothness_sdf(scale),
         benchmark_ho_saunders_dealer_interest_rate_margin_interbank_spread_mikkelson_convertible_debt_forced_conversion_signaling_frey_mcneil_dependent_defaults_latent_variable_cdo_rubinstein_implied_binomial_tree_edgeworth_smile_titman_asymmetric_information_defaultable_swap_choice_dusak_commodity_futures_systematic_capm_risk_premium_dornbusch_sticky_price_exchange_rate_overshooting_boyle_schwartz_equity_linked_life_insurance_guarantee_cliquet_brennan_schwartz_lagnado_strategic_asset_allocation_easley_ohara_trade_size_adverse_selection_separating_equilibrium_barndorff_nielsen_shephard_realized_volatility_error_clt_mankiw_idiosyncratic_shock_concentration_equity_premium_sdf(scale),
         benchmark_ang_piazzesi_bergomi_gordy_pykhtin_kunitomo_gibson_bauer_bekaert_kalkbrener_obizhaeva_bns_merton_ad(scale),
+        benchmark_ccb_afv_ift_risk(scale),
     ]
 }
 
@@ -26390,4 +26391,188 @@ pub fn benchmark_ang_piazzesi_bergomi_gordy_pykhtin_kunitomo_gibson_bauer_bekaer
         ang_piazzesi_bergomi_gordy_pykhtin_kunitomo_gibson_bauer_bekaert_kalkbrener_obizhaeva_bns_merton_workloads,
         ang_piazzesi_bergomi_gordy_pykhtin_kunitomo_gibson_bauer_bekaert_kalkbrener_obizhaeva_bns_merton_workloads,
     )
+}
+
+pub fn benchmark_ccb_afv_ift_risk(scale: usize) -> ComparisonRow {
+    let issue = date(2024, 1, 2);
+    let valuation = date(2024, 1, 3);
+    let maturity = date(2025, 1, 2);
+    let spec = ccb::ConvertibleBondSpec {
+        schema_version: Default::default(),
+        id: ccb::InstrumentId::new("bench-151").expect("benchmark id"),
+        venue: ccb::Venue::Sse,
+        currency: ccb::Currency::Cny,
+        instrument_class: ccb::InstrumentClass::PublicOffering,
+        credit_support: Default::default(),
+        transfer_restrictions: Default::default(),
+        conversion_settlement: Default::default(),
+        face_per_unit: 100.0,
+        issue_date: issue,
+        accrual_start_date: None,
+        listing_date: valuation,
+        maturity_date: maturity,
+        coupons: vec![ccb::CouponPeriod {
+            start_date: issue,
+            end_date: maturity,
+            payment_date: maturity,
+            kind: ccb::CouponKind::Fixed { rate: 0.02 },
+            day_count: ccb::DayCountConvention::Act365Fixed,
+            ex_coupon_days: 0,
+            fixing_date: None,
+        }],
+        conversion: ccb::ConversionTerms {
+            window_start: date(2024, 2, 1),
+            window_end: date(2024, 12, 31),
+            initial_ratio: 10.0,
+            initial_price: 10.0,
+            minimum_units: 1.0,
+            fractional_cash_in_lieu: true,
+            settlement_lag_days: 0,
+            accrued_interest: false,
+            mandatory_conversion_date: None,
+            suspension_windows: vec![],
+        },
+        issuer_calls: vec![],
+        holder_puts: vec![],
+        resets: vec![],
+        make_whole: None,
+        corporate_actions: vec![],
+        default_terms: Default::default(),
+        maturity_redemption_pct: 100.0,
+        final_coupon_included_in_redemption: false,
+    };
+    let contract = ccb::resolve_contract(
+        spec.validate().expect("benchmark contract"),
+        &ccb::ChinaExchangeCalendar::sse_2024().expect("benchmark calendar"),
+        valuation,
+        None,
+    )
+    .expect("resolved benchmark contract");
+    let market = ccb::ConvertibleMarketSnapshot::try_new(
+        valuation,
+        ccb::Venue::Sse,
+        ccb::Currency::Cny,
+        ccb::DiscountCurveSnapshot {
+            reference_date: valuation,
+            times: vec![0.5, 1.0, 2.0],
+            discounts: vec![0.985, 0.965, 0.93],
+            extrapolation: ccb::CurveExtrapolation::FlatForward,
+        },
+        Some(ccb::CreditCurveSnapshot {
+            reference_date: valuation,
+            pillar_times: vec![0.5, 1.0, 2.0],
+            hazard_rates: vec![0.02, 0.025, 0.03],
+            recovery_rate: 0.4,
+            extrapolation: ccb::CurveExtrapolation::FlatForward,
+        }),
+        Some(ccb::EquityVolSnapshot {
+            valuation_date: valuation,
+            spot: 9.7,
+            flat_volatility: 0.27,
+            min_time: 0.0,
+            max_time: 10.0,
+        }),
+        9.7,
+        vec![],
+        None,
+        None,
+    )
+    .expect("benchmark market");
+    let pde_config = ccb::AfvPdeConfig {
+        spot_nodes: 121,
+        time_steps: 120,
+        ..Default::default()
+    };
+    let diagnostics = ccb::DiagnosticsRequest {
+        include_convergence: false,
+        ..Default::default()
+    };
+    let inputs = [market.spot, 0.27, 0.0, 0.0];
+    let price = |x: [f64; 4]| {
+        let mut bumped = market.clone();
+        bumped.spot = x[0];
+        let surface = bumped.equity_surface.as_mut().expect("equity surface");
+        surface.spot = x[0];
+        surface.flat_volatility = x[1];
+        for (time, discount) in bumped
+            .discount_curve
+            .times
+            .iter()
+            .zip(&mut bumped.discount_curve.discounts)
+        {
+            *discount *= (-x[2] * time).exp();
+        }
+        for hazard in &mut bumped
+            .credit_curve
+            .as_mut()
+            .expect("credit curve")
+            .hazard_rates
+        {
+            *hazard += x[3];
+        }
+        ccb::price_afv_pde(&contract, &bumped, &pde_config, &diagnostics)
+            .expect("AFV benchmark price")
+            .total_price
+    };
+    // A multi-cell spot stencil avoids sub-grid interpolation artifacts in PDE gamma.
+    let bumps = [
+        market.spot * 6.0 * pde_config.log_half_width / (pde_config.spot_nodes - 1) as f64,
+        1e-4,
+        1e-4,
+        1e-4,
+    ];
+    let baseline = || {
+        let pv = price(inputs);
+        let mut result = [pv, 0.0, 0.0, 0.0, 0.0, 0.0];
+        for i in 0..4 {
+            let mut up = inputs;
+            let mut down = inputs;
+            up[i] += bumps[i];
+            down[i] -= bumps[i];
+            let up_pv = price(up);
+            let down_pv = price(down);
+            result[i + 1] = (up_pv - down_pv) / (2.0 * bumps[i]);
+            if i == 0 {
+                result[5] = (up_pv - 2.0 * pv + down_pv) / bumps[i].powi(2);
+            }
+        }
+        result
+    };
+    let sota = || {
+        let report =
+            ccb::evaluate_afv_ift_cb_risk(&contract, &market, &pde_config, None, &diagnostics)
+                .expect("AFV IFT benchmark risk");
+        assert_eq!(report.pde_solves, 1);
+        let greeks = report.valuation.greeks;
+        [
+            report.valuation.model_price,
+            greeks.delta,
+            greeks.vega,
+            greeks.rho,
+            greeks.cs01,
+            greeks.gamma,
+        ]
+    };
+    let tolerance = 0.5;
+    let mut max_component_diff: f64 = 0.0;
+    for (fd, ift) in baseline().into_iter().zip(sota()) {
+        assert!(fd.is_finite() && ift.is_finite());
+        max_component_diff = max_component_diff.max((fd - ift).abs());
+    }
+    assert!(
+        max_component_diff <= tolerance,
+        "AFV risk component parity: {max_component_diff}"
+    );
+    let mut row = run_comparison(
+        "151_ccb_afv_ift_risk",
+        "AFV PDE price/delta/gamma/vega/rho/credit: nine repricings vs single-pass IFT",
+        config(scale),
+        tolerance,
+        || baseline().iter().sum(),
+        || sota().iter().sum(),
+    );
+    // Do not let cancellation in the timed checksum hide a mismatched Greek.
+    row.max_abs_diff = row.max_abs_diff.max(max_component_diff);
+    row.parity_diff = row.max_abs_diff;
+    row
 }

@@ -331,6 +331,7 @@ dependencies = [
 name = "ql-benches"
 version = "0.2.0"
 dependencies = [
+ "ccb",
  "libm",
  "ql-ad",
  "ql-commodities",
@@ -532,6 +533,7 @@ version = "0.2.0"
 dependencies = [
  "ql-ad",
  "ql-curves",
+ "ql-fixed-income",
  "ql-instruments",
  "ql-math",
  "ql-models",

@@ -20201,6 +20201,14 @@ impl DeskWorkstation {
                 storage_value,
                 "OU DP".to_string(),
             ),
+            (
+                "CONV-5Y-SHOUT".to_string(),
+                self.dag
+                    .cached_trade_valuation(6)
+                    .expect("live convertible")
+                    .npv,
+                "Dual2 + IFT".to_string(),
+            ),
         ];
         // Cache presentation-independent tab metrics in the frame snapshot.
         // Rendering must not rerun pricing or portfolio optimization engines.

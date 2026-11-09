@@ -62,6 +62,7 @@ ql-exotics = { path = "crates/ql-exotics" }
 ql-commodities = { path = "crates/ql-commodities" }
 ql-levy = { path = "crates/ql-levy" }
 ql-fixed-income = { path = "crates/ql-fixed-income" }
+ccb = { path = "crates/ccb" }
 rayon = "1.11"
 
 [patch.crates-io]

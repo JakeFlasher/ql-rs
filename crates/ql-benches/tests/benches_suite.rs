@@ -9,6 +9,7 @@ use ql_benches::{
 fn all_benchmark_suites_have_numerical_parity() {
     let rows = run_all_benchmark_suites_with_config(0, 1);
     assert!(!rows.is_empty());
+    assert_eq!(rows.last().unwrap().id, "151_ccb_afv_ift_risk");
     for row in rows {
         assert!(row.parity_ok, "{} parity flag is false", row.id);
         assert!(row.max_abs_diff.is_finite());
