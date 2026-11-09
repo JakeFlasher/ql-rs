@@ -278,6 +278,17 @@ pub fn evaluate_engine_capability(
     match engine {
         CbModel::TfLattice(config) => evaluate_tf_capability(contract, market, config, maturity),
         CbModel::AfvPde(config) => evaluate_afv_capability(contract, config),
+        CbModel::CoupledClauseAfv(config) => {
+            match crate::afv::validate_coupled_clause_inputs(contract, market, config) {
+                Ok(()) => ComputedEngineCapability::SupportedWithApproximation {
+                    reason: "coupled-clause-strike-impulse PDE with factored counter buckets"
+                        .into(),
+                    error_bound: None,
+                },
+                Err(CbPricingError::UnsupportedClause(reason)) => unsupported_capability(reason),
+                Err(error) => configuration_error_capability(error),
+            }
+        }
         CbModel::Lsmc(config) => evaluate_lsmc_capability(contract, market, config, maturity),
         CbModel::WillowTree(config) => {
             if !(5..=255).contains(&config.spatial_nodes)

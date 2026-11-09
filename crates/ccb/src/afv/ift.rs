@@ -34,6 +34,32 @@ fn smooth_heaviside_weight(difference: f64, width: f64) -> f64 {
     }
 }
 
+fn corporate_action_slope(action: &CorporateAction, spot: f64, adjusted_spot: f64) -> f64 {
+    match action {
+        CorporateAction::Dividend {
+            amount_per_share, ..
+        } => f64::from(spot > *amount_per_share),
+        CorporateAction::EquityDistribution {
+            bonus_share_rate,
+            new_share_rate,
+            ..
+        } => {
+            if adjusted_spot > 0.0 {
+                1.0 / (1.0 + bonus_share_rate + new_share_rate)
+            } else {
+                0.0
+            }
+        }
+        CorporateAction::RightsIssue { rights_ratio, .. } => 1.0 / (1.0 + rights_ratio),
+        CorporateAction::AdditionalIssue {
+            additional_ratio, ..
+        } => 1.0 / (1.0 + additional_ratio),
+        CorporateAction::BonusOrSplit { factor, .. }
+        | CorporateAction::CapitalReduction { factor, .. } => 1.0 / factor,
+        _ => 1.0,
+    }
+}
+
 pub(super) struct Model<'a> {
     pub contract: &'a ResolvedConvertibleBond,
     pub market: &'a ConvertibleMarketSnapshot,
@@ -211,7 +237,14 @@ impl Model<'_> {
         hazard: Jet,
         sigma: Jet,
     ) -> Jet {
-        if days == 0 || price <= 0.0 {
+        if days == 0 {
+            return if available && ratio > 0.0 && spot.val > 0.0 {
+                c(price).max_val(spot * ratio)
+            } else {
+                c(price)
+            };
+        }
+        if price <= 0.0 {
             return c(price);
         }
         let tau = days as f64 / 252.0;
@@ -372,16 +405,20 @@ impl Model<'_> {
                         sigma,
                     );
                     if activation.val > 0.0 {
+                        let called_bond = if ceiling.val > *price {
+                            c(0.0)
+                        } else {
+                            bond.min_val(ceiling)
+                        };
                         if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
                             && trigger.is_some()
                         {
                             value = activation * minimum(value, ceiling, config.smoothing_width)
                                 + (c(1.0) - activation) * value;
-                            bond =
-                                activation * bond.min_val(ceiling) + (c(1.0) - activation) * bond;
+                            bond = activation * called_bond + (c(1.0) - activation) * bond;
                         } else {
                             value = minimum(value, ceiling, config.smoothing_width);
-                            bond = bond.min_val(ceiling);
+                            bond = called_bond;
                         }
                     }
                 }
@@ -446,34 +483,9 @@ impl Model<'_> {
                     }
                 }
                 EventKind::CorporateAction(action) => {
-                    use crate::contract::CorporateAction;
                     let (adjusted_spot, adjusted_ratio) =
                         adjusted_equity_terms(&contract.spec, before.1, spot.val, action);
-                    let slope = match action {
-                        CorporateAction::Dividend {
-                            amount_per_share, ..
-                        } => f64::from(spot.val > *amount_per_share),
-                        CorporateAction::EquityDistribution {
-                            bonus_share_rate,
-                            new_share_rate,
-                            ..
-                        } => {
-                            if adjusted_spot > 0.0 {
-                                1.0 / (1.0 + bonus_share_rate + new_share_rate)
-                            } else {
-                                0.0
-                            }
-                        }
-                        CorporateAction::RightsIssue { rights_ratio, .. } => {
-                            1.0 / (1.0 + rights_ratio)
-                        }
-                        CorporateAction::AdditionalIssue {
-                            additional_ratio, ..
-                        } => 1.0 / (1.0 + additional_ratio),
-                        CorporateAction::BonusOrSplit { factor, .. }
-                        | CorporateAction::CapitalReduction { factor, .. } => 1.0 / factor,
-                        _ => 1.0,
-                    };
+                    let slope = corporate_action_slope(action, spot.val, adjusted_spot);
                     // Rounded contractual conversion prices are locally constant.
                     let adjusted = Jet {
                         val: adjusted_spot,
@@ -538,7 +550,16 @@ impl Model<'_> {
             }
         }
         if !terminal && config.mandatory_terms.is_none() && available {
-            let conversion = spot * ratio;
+            let remapped = date.is_some_and(|d| d > contract.valuation_date)
+                && events
+                    .iter()
+                    .any(|e| continuation_action(&e.kind).is_some());
+            let conversion = spot
+                * if remapped {
+                    self.diluted(c(before.1)).val
+                } else {
+                    ratio
+                };
             if conversion.val > value.val {
                 bond = c(0.0);
             }
@@ -765,6 +786,50 @@ impl Tangents {
             }
             let upper = right.min(spots.len() - 1);
             let lower = upper.saturating_sub(1);
+            let weight = (target - model.spot(spots[lower]))
+                / (model.spot(spots[upper]) - model.spot(spots[lower]));
+            for j in 0..5 {
+                self.values[i][j] = (1.0 - weight.val) * old_v[lower][j]
+                    + weight.val * old_v[upper][j]
+                    + weight.d[j] * (values[upper] - values[lower]);
+            }
+            for (j, lane) in BOND_LANES.iter().enumerate() {
+                self.bonds[i][j] = (1.0 - weight.val) * old_b[lower][j]
+                    + weight.val * old_b[upper][j]
+                    + weight.d[*lane] * (bonds[upper] - bonds[lower]);
+            }
+        }
+    }
+    pub fn corporate_action_jump(
+        &mut self,
+        model: &Model<'_>,
+        spots: &[f64],
+        ratio_before: f64,
+        action: &crate::contract::CorporateAction,
+        values: &[f64],
+        bonds: &[f64],
+    ) {
+        let old_v = self.values.clone();
+        let old_b = self.bonds.clone();
+        for i in 0..spots.len() {
+            let (adjusted_spot, _) =
+                adjusted_equity_terms(&model.contract.spec, ratio_before, spots[i], action);
+            let slope = corporate_action_slope(action, spots[i], adjusted_spot);
+            let target = Jet {
+                val: adjusted_spot,
+                d: model.spot(spots[i]).d.map(|d| d * slope),
+            }
+            .max_val(model.spot(spots[0]))
+            .min_val(model.spot(spots[spots.len() - 1]));
+            let upper = spots
+                .partition_point(|spot| *spot < target.val)
+                .min(spots.len() - 1);
+            let lower = upper.saturating_sub(1);
+            if upper == lower {
+                self.values[i] = old_v[lower];
+                self.bonds[i] = old_b[lower];
+                continue;
+            }
             let weight = (target - model.spot(spots[lower]))
                 / (model.spot(spots[upper]) - model.spot(spots[lower]));
             for j in 0..5 {

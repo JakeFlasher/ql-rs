@@ -1176,7 +1176,12 @@ fn tf_lattice_exercise_sampling_preserves_daily_callable_value() {
     )
     .expect("sampled daily lattice");
     assert!(sampled.grid_times.len() < 200);
-    assert!((sampled.total_price - exact.total_price).abs() <= 0.15);
+    assert!(
+        (sampled.total_price - exact.total_price).abs() <= 0.15,
+        "{} vs {}",
+        sampled.total_price,
+        exact.total_price
+    );
 }
 
 #[test]
@@ -3398,8 +3403,8 @@ fn conformance_report_captures_prices_and_canonical_trace() {
     .expect("afv");
     let case = ccb::ConformanceCase::new(
         "conformance-fixture",
-        Some(114.27550885527369),
-        Some(113.03936112451623),
+        Some(107.9572059017381),
+        Some(106.16776923011865),
         1e-10,
         conformance_expected_trace(),
     )
@@ -3580,7 +3585,7 @@ fn typed_market_views_lsmc_pathwise_lr_greeks_and_certified_surrogate_are_consis
     assert_eq!(limits.clamp_daily_close(10.0, 20.0).expect("clamp"), 11.0);
 
     let lsmc_config = LsmcConfig {
-        num_paths: 64,
+        num_paths: 8192,
         steps_per_year: 24,
         basis_degree: 2,
         ..LsmcConfig::default()
@@ -3607,7 +3612,7 @@ fn typed_market_views_lsmc_pathwise_lr_greeks_and_certified_surrogate_are_consis
     assert!(lsmc_report.pathwise_rho_se > 0.0);
     assert!(lsmc_report.lr_cs01_se > 0.0);
     assert!((lsmc_report.pathwise_delta - lsmc_report.bump_delta).abs() > 0.0);
-    assert!(lsmc_report.validated_within_tolerance);
+    assert!(lsmc_report.validated_within_tolerance, "{lsmc_report:?}");
 
     let trusted_model = CbModel::TfLattice(TfLatticeConfig {
         steps_per_year: 24,
@@ -10018,7 +10023,12 @@ fn willow_tree_cb_engine_matches_lattice_and_preserves_moments() {
         assert_eq!(willow.spatial_nodes, spatial_nodes);
         assert!(willow.time_steps >= 1);
         assert!(willow.max_transition_moment_error < 1e-10);
-        assert!((willow.total_price - tf.total_price).abs() < 0.50);
+        assert!(
+            (willow.total_price - tf.total_price).abs() < 0.50,
+            "{spatial_nodes}: {} vs {}",
+            willow.total_price,
+            tf.total_price
+        );
         willow_prices.push(willow.total_price);
     }
     assert!((willow_prices[0] - willow_prices[1]).abs() > 1e-9);
@@ -59412,10 +59422,12 @@ fn market_lowering_common_fields_and_error_precedence() {
 }
 
 #[test]
-fn seven_backend_dispatch_matches_direct_prices_and_rejects_invalid_configs() {
+fn eight_backend_dispatch_matches_direct_prices_and_rejects_invalid_configs() {
     let market = fixture_market(0.2);
+    let mut spec = fixture_spec();
+    spec.resets.clear();
     let contract = resolve_contract(
-        fixture_spec().validate().unwrap(),
+        spec.validate().unwrap(),
         &ChinaExchangeCalendar::sse_2024().unwrap(),
         market.valuation_date,
         None,
@@ -59463,7 +59475,9 @@ fn seven_backend_dispatch_matches_direct_prices_and_rejects_invalid_configs() {
             time_steps: 8,
             ..Default::default()
         }),
+        CbModel::CoupledClauseAfv(ccb::CoupledClausePdeConfig::default()),
     ];
+    let mut cache = ccb::CbValuationCache::new(8);
     for model in models {
         let capability = evaluate_engine_capability(&contract, &market, &model);
         assert!(
@@ -59502,6 +59516,13 @@ fn seven_backend_dispatch_matches_direct_prices_and_rejects_invalid_configs() {
                     .report
                     .total_price
             }
+            CbModel::CoupledClauseAfv(c) => {
+                ccb::price_coupled_clause_afv_pde(&contract, &market, &c)
+                    .unwrap()
+                    .total_price
+                    * contract.spec.spec.face_per_unit
+                    / 100.0
+            }
             CbModel::Heston(c) => {
                 ccb::price_heston_stochastic_vol_cb(&contract, &market, &c)
                     .unwrap()
@@ -59519,6 +59540,7 @@ fn seven_backend_dispatch_matches_direct_prices_and_rejects_invalid_configs() {
                         | CbModel::Ctmc(_)
                         | CbModel::TwoFactor(_)
                         | CbModel::Heston(_)
+                        | CbModel::CoupledClauseAfv(_)
                 ),
                 ..Default::default()
             },
@@ -59526,6 +59548,12 @@ fn seven_backend_dispatch_matches_direct_prices_and_rejects_invalid_configs() {
         };
         let actual = try_price_cb(&contract, &market, &request).unwrap();
         assert_eq!(actual.model_price, expected, "{model:?}");
+        let (first, hit) = cache.price_cb_cached(&contract, &market, &request).unwrap();
+        assert!(!hit);
+        let (second, hit) = cache.price_cb_cached(&contract, &market, &request).unwrap();
+        assert!(hit);
+        assert_eq!(first, actual);
+        assert_eq!(second, actual);
         assert!(
             [
                 actual.greeks.delta,
@@ -59541,7 +59569,13 @@ fn seven_backend_dispatch_matches_direct_prices_and_rejects_invalid_configs() {
         let encoded = serde_json::to_string(&model).unwrap();
         assert_eq!(serde_json::from_str::<CbModel>(&encoded).unwrap(), model);
     }
+    assert_eq!(cache.misses(), 8);
+    assert_eq!(cache.hits(), 8);
     for model in [
+        CbModel::CoupledClauseAfv(ccb::CoupledClausePdeConfig {
+            strike_layers: 0,
+            ..Default::default()
+        }),
         CbModel::WillowTree(WillowTreeConfig {
             spatial_nodes: 4,
             ..Default::default()
@@ -59657,7 +59691,9 @@ fn coupled_clause_pde_csrc_floor_lock_and_factored_states() {
     let base = ccb::price_coupled_clause_afv_pde(&contract, &market, &config).unwrap();
     assert!(base.total_price >= base.bond_floor && base.bond_floor > 0.0);
     assert_eq!(base.initial_clause_state_index, 0);
-    assert_eq!(base.strike_grid, vec![10.0]);
+    assert_eq!(base.strike_grid.len(), config.strike_layers);
+    assert_eq!(base.strike_grid[0], 10.0);
+    assert!(base.strike_grid.windows(2).all(|w| w[0] > w[1]));
     assert!(base.reset_option_value_uplift.abs() < 1e-10);
     spec.resets.push(ResetRule {
         effective_date: spec.maturity_date,
@@ -59685,7 +59721,9 @@ fn coupled_clause_pde_csrc_floor_lock_and_factored_states() {
         },
     )
     .unwrap();
-    assert_eq!(locked.strike_grid, vec![10.0]);
+    assert_eq!(locked.strike_grid.len(), config.strike_layers);
+    assert_eq!(locked.strike_grid[0], 10.0);
+    assert!(locked.strike_grid.windows(2).all(|w| w[0] > w[1]));
     assert_eq!(locked.reset_option_value_uplift, 0.0);
     let active = ccb::price_coupled_clause_afv_pde(&contract, &market, &config).unwrap();
     assert!(active.reset_option_value_uplift >= -1e-8);
@@ -59763,14 +59801,17 @@ fn coupled_clause_call_waiver_and_counter_history_are_priced() {
     .unwrap();
     assert!(waived.call_waiver_value_uplift >= -1e-8);
     assert!(waived.total_price >= hard.total_price - 1e-8);
-    contract.state.trigger_counters.push(ccb::TriggerCounterState {
-        rule,
-        qualifying_days: 3,
-        window_observations: 3,
-        active: true,
-        window_qualifying_mask: vec![1; 3],
-        audit: vec![],
-    });
+    contract
+        .state
+        .trigger_counters
+        .push(ccb::TriggerCounterState {
+            rule,
+            qualifying_days: 3,
+            window_observations: 3,
+            active: true,
+            window_qualifying_mask: vec![1; 3],
+            audit: vec![],
+        });
     let active = ccb::price_coupled_clause_afv_pde(&contract, &market, &config).unwrap();
     assert_eq!(active.initial_clause_state_index, 3);
     assert!(active.total_price <= hard.total_price + 1e-8);
@@ -60368,8 +60409,7 @@ fn coupled_clause_corporate_actions_and_reset_uplift() {
         };
         let contract = make(spec.clone());
         let coupled = ccb::price_coupled_clause_afv_pde(&contract, &market, &config).unwrap();
-        // The legacy 1D engine does not remap non-dividend continuation spots.
-        // Compare its debt-dominated limit, and test the equity mapping separately.
+        // Check the debt-dominated limit independently of the equity jump.
         let mut debt_market = market.clone();
         debt_market.spot = 0.1;
         debt_market.equity_surface.as_mut().unwrap().spot = 0.1;
@@ -60895,4 +60935,714 @@ fn goal2_ift_joint_calibration_initial_solution_and_missing_credit() {
     let json = serde_json::to_string(&report).unwrap();
     let restored: ccb::AfvIftJointCalibrationReport = serde_json::from_str(&json).unwrap();
     assert_eq!(restored.calibrated_market, report.calibrated_market);
+}
+
+fn cycle3_resolve(spec: ConvertibleBondSpec) -> ccb::ResolvedConvertibleBond {
+    resolve_contract(
+        spec.validate().unwrap(),
+        &ChinaExchangeCalendar::sse_2024().unwrap(),
+        Date::from_ymd(2024, 1, 3).unwrap(),
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn cycle3_corporate_action_continuation_and_ift_match_reference_engines() {
+    let date = Date::from_ymd(2024, 6, 11).unwrap();
+    let mut market = fixture_market(0.25);
+    market.credit_curve.as_mut().unwrap().hazard_rates.fill(0.0);
+    let diagnostics = DiagnosticsRequest {
+        include_convergence: false,
+        ..Default::default()
+    };
+    let config = AfvPdeConfig {
+        spot_nodes: 161,
+        time_steps: 160,
+        log_half_width: 2.0,
+        smoothing_width: 1e-5,
+        enable_extended_clauses: true,
+        ..Default::default()
+    };
+    for action in [
+        CorporateAction::BonusOrSplit {
+            effective_date: date,
+            factor: 1.25,
+            source_id: "split".into(),
+        },
+        CorporateAction::RightsIssue {
+            effective_date: date,
+            rights_ratio: 0.25,
+            subscription_price: 6.0,
+            source_id: "rights".into(),
+        },
+    ] {
+        let mut spec = hand_spec();
+        spec.conversion.window_start = spec.maturity_date;
+        spec.corporate_actions.push(action.clone());
+        let contract = cycle3_resolve(spec);
+        let lattice = price_tf_lattice(
+            &contract,
+            &market,
+            &TfLatticeConfig {
+                steps_per_year: 256,
+                strategy: TfTreeStrategy::CoxRossRubinstein,
+                include_convergence: false,
+                enable_extended_clauses: true,
+                ..Default::default()
+            },
+            &diagnostics,
+        )
+        .unwrap();
+        let coupled = ccb::price_coupled_clause_afv_pde(
+            &contract,
+            &market,
+            &ccb::CoupledClausePdeConfig {
+                spot_nodes: 161,
+                time_steps_per_year: 160,
+                strike_layers: 16,
+                soft_call_buckets: 1,
+                put_buckets: 1,
+                audited_bps_floor: 10.0,
+                x_max: 2.0,
+                smoothing_width: 1e-5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let primal = price_afv_pde(&contract, &market, &config, &diagnostics).unwrap();
+        let ift =
+            ccb::price_afv_pde_with_ift_greeks(&contract, &market, &config, &diagnostics).unwrap();
+        assert_eq!(ift.pde_result, primal);
+        let two = price_two_factor_cb(
+            &contract,
+            &market,
+            &TwoFactorCbConfig {
+                spot_nodes: 161,
+                rate_states: 3,
+                time_steps: 160,
+                rate_volatility: 1e-4,
+                equity_rate_correlation: 0.0,
+                equity_credit_correlation: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .report;
+        let heston = ccb::price_heston_stochastic_vol_cb(
+            &contract,
+            &market,
+            &ccb::HestonCbConfig {
+                spot_nodes: 161,
+                variance_states: 3,
+                time_steps: 160,
+                grid_std_devs: 2.0,
+                long_run_variance_theta: 0.25_f64.powi(2),
+                vol_of_vol_xi: 1e-4,
+                spot_vol_correlation_rho: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .report;
+        let lsmc = price_lsmc_cb(
+            &contract,
+            &market,
+            &LsmcConfig {
+                num_paths: 8192,
+                steps_per_year: 160,
+                enable_extended_clauses: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for (name, price, tolerance) in [
+            ("coupled", coupled.total_price, 0.5),
+            ("AFV", primal.total_price, 0.5),
+            ("two-factor", two.total_price, 0.5),
+            ("Heston", heston.total_price, 0.5),
+            ("LSMC", lsmc.total_price, 1.0),
+        ] {
+            assert!(
+                (price - lattice.total_price).abs() < tolerance,
+                "{action:?} {name}: {price} vs TF {}",
+                lattice.total_price
+            );
+        }
+        // All tangent lanes must include the moving interpolation weight.
+        let mut risk_market = market.clone();
+        risk_market
+            .credit_curve
+            .as_mut()
+            .unwrap()
+            .hazard_rates
+            .fill(0.02);
+        let risk =
+            ccb::price_afv_pde_with_ift_greeks(&contract, &risk_market, &config, &diagnostics)
+                .unwrap();
+        let tangents = [
+            risk.delta,
+            risk.vega,
+            risk.rho,
+            risk.omicron_credit,
+            risk.upsilon_recovery,
+        ];
+        let bond_tangents = [
+            Some(risk.bond_floor_delta),
+            None,
+            Some(risk.bond_floor_rho),
+            Some(risk.bond_floor_omicron),
+            None,
+        ];
+        for (lane, tangent) in tangents.into_iter().enumerate() {
+            let bump = 1e-5;
+            let up = price_afv_pde(
+                &contract,
+                &pillar_ift_bump(&risk_market, lane, bump),
+                &config,
+                &diagnostics,
+            )
+            .unwrap();
+            let down = price_afv_pde(
+                &contract,
+                &pillar_ift_bump(&risk_market, lane, -bump),
+                &config,
+                &diagnostics,
+            )
+            .unwrap();
+            let fd = (up.total_price - down.total_price) / (2.0 * bump);
+            assert!(
+                (tangent - fd).abs() < 3e-3 * (1.0 + fd.abs()),
+                "{action:?} lane {lane}: {tangent} vs {fd}"
+            );
+            if let Some(tangent) = bond_tangents[lane] {
+                let fd = (up.bond_floor - down.bond_floor) / (2.0 * bump);
+                assert!(
+                    (tangent - fd).abs() < 3e-3 * (1.0 + fd.abs()),
+                    "{action:?} bond lane {lane}: {tangent} vs {fd}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cycle3_zero_notice_call_preserves_conversion_and_extinguishes_debt() {
+    let mut market = fixture_market(0.01);
+    market.spot = 20.0;
+    market.equity_surface.as_mut().unwrap().spot = market.spot;
+    market.discount_curve.discounts.fill(1.0);
+    market.credit_curve.as_mut().unwrap().hazard_rates.fill(0.0);
+    let diagnostics = DiagnosticsRequest {
+        include_convergence: false,
+        ..Default::default()
+    };
+    for date in [
+        Date::from_ymd(2024, 6, 11).unwrap(),
+        hand_spec().maturity_date,
+    ] {
+        for available in [true, false] {
+            let mut spec = hand_spec();
+            // Continuation is cash-dominated before the call forces conversion.
+            spec.maturity_redemption_pct = 300.0;
+            if !available {
+                spec.conversion
+                    .suspension_windows
+                    .push(ConversionSuspension {
+                        start_date: spec.issue_date,
+                        end_date: spec.maturity_date,
+                    });
+            }
+            spec.issuer_calls.push(IssuerCallWindow {
+                start_date: date,
+                end_date: date,
+                price: 100.0,
+                notice_days: 0,
+                hard_protection_until: None,
+                trigger: None,
+                clean_price: false,
+                call_waivers: vec![],
+            });
+            let contract = cycle3_resolve(spec);
+            let config = AfvPdeConfig {
+                spot_nodes: 81,
+                time_steps: 80,
+                smoothing_width: 1e-8,
+                ..Default::default()
+            };
+            let afv = ccb::price_afv_pde_with_ift_greeks(&contract, &market, &config, &diagnostics)
+                .unwrap();
+            assert_eq!(
+                afv.pde_result,
+                price_afv_pde(&contract, &market, &config, &diagnostics).unwrap()
+            );
+            let two = price_two_factor_cb(
+                &contract,
+                &market,
+                &TwoFactorCbConfig {
+                    spot_nodes: 81,
+                    rate_states: 3,
+                    time_steps: 80,
+                    rate_volatility: 1e-4,
+                    equity_rate_correlation: 0.0,
+                    equity_credit_correlation: 0.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .report;
+            let heston = ccb::price_heston_stochastic_vol_cb(
+                &contract,
+                &market,
+                &ccb::HestonCbConfig {
+                    spot_nodes: 81,
+                    variance_states: 3,
+                    time_steps: 80,
+                    grid_std_devs: 2.0,
+                    long_run_variance_theta: 0.0001,
+                    vol_of_vol_xi: 1e-4,
+                    spot_vol_correlation_rho: 0.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .report;
+            let lattice = price_tf_lattice(
+                &contract,
+                &market,
+                &TfLatticeConfig {
+                    include_convergence: false,
+                    ..Default::default()
+                },
+                &diagnostics,
+            )
+            .unwrap();
+            for (name, total, bond) in [
+                ("AFV", afv.pde_result.total_price, afv.pde_result.bond_floor),
+                ("two-factor", two.total_price, two.bond_floor),
+                ("Heston", heston.total_price, heston.bond_floor),
+                ("TF", lattice.total_price, lattice.bond_floor),
+            ] {
+                assert!(
+                    (total - if available { 200.0 } else { 100.0 }).abs() < 0.05,
+                    "{date:?} {available} {name}: {total}"
+                );
+                assert!(
+                    (bond - if available { 0.0 } else { 100.0 }).abs() < 0.05,
+                    "{date:?} {available} {name} bond: {bond}"
+                );
+            }
+            assert!((afv.delta - if available { 10.0 } else { 0.0 }).abs() < 0.02);
+        }
+    }
+}
+
+#[test]
+fn cycle3_coupled_greeks_match_vanilla_derivatives_without_repricing() {
+    let contract = cycle3_resolve(hand_spec());
+    let mut market = fixture_market(0.25);
+    market.credit_curve.as_mut().unwrap().hazard_rates.fill(0.0);
+    for (t, df) in market
+        .discount_curve
+        .times
+        .iter()
+        .zip(&mut market.discount_curve.discounts)
+    {
+        *df = (-0.03 * t).exp();
+    }
+    let config = ccb::CoupledClausePdeConfig {
+        spot_nodes: 401,
+        time_steps_per_year: 256,
+        strike_layers: 16,
+        soft_call_buckets: 1,
+        put_buckets: 1,
+        audited_bps_floor: 10.0,
+        x_max: 2.0,
+        smoothing_width: 1e-8,
+        ..Default::default()
+    };
+    let report =
+        ccb::price_coupled_clause_afv_pde_with_greeks(&contract, &market, &config).unwrap();
+    assert_eq!(
+        report.pde_result,
+        ccb::price_coupled_clause_afv_pde(&contract, &market, &config).unwrap()
+    );
+    assert_eq!(
+        serde_json::from_str::<ccb::CoupledClausePdeGreeksReport>(
+            &serde_json::to_string(&report).unwrap()
+        )
+        .unwrap(),
+        report
+    );
+    let t = (contract.spec.spec.maturity_date - market.valuation_date) as f64 / 365.0;
+    let exact = |s, k| {
+        100.0 * (-0.03 * t).exp()
+            + 100.0 / k * ql_vol::black_scholes_price(s, k, 0.25, t, 0.03, 0.0, true)
+    };
+    let h = 1e-3;
+    let delta = (exact(10.0 + h, 10.0) - exact(10.0 - h, 10.0)) / (2.0 * h);
+    let gamma = (exact(10.0 + h, 10.0) - 2.0 * exact(10.0, 10.0) + exact(10.0 - h, 10.0)) / (h * h);
+    let chi = (exact(10.0, 10.0 + h) - exact(10.0, 10.0 - h)) / (2.0 * h);
+    assert!((report.pde_result.total_price - exact(10.0, 10.0)).abs() < 0.05);
+    assert!(
+        report.delta > 0.0 && (report.delta - delta).abs() < 0.03,
+        "{report:?} delta {delta}"
+    );
+    assert!(
+        report.gamma >= 0.0 && (report.gamma - gamma).abs() < 0.03,
+        "{report:?} gamma {gamma}"
+    );
+    assert!(report.bond_floor_delta.abs() < 1e-8);
+    assert!(
+        report.strike_sensitivity_chi < 0.0 && (report.strike_sensitivity_chi - chi).abs() < 0.15,
+        "{report:?} chi {chi}"
+    );
+    let secant = (exact(10.0, 10.0) - exact(10.0, 9.9)) / 0.1;
+    assert!((report.strike_sensitivity_chi - secant).abs() < 0.03);
+    assert!(report.call_counter_shadow_price.abs() < 1e-10);
+    assert!(report.put_counter_shadow_price.abs() < 1e-10);
+    let single = ccb::price_coupled_clause_afv_pde_with_greeks(
+        &contract,
+        &market,
+        &ccb::CoupledClausePdeConfig {
+            strike_layers: 1,
+            ..config
+        },
+    )
+    .unwrap();
+    assert_eq!(single.strike_sensitivity_chi, 0.0);
+    assert_eq!(single.pde_result.strike_grid.len(), 1);
+    assert_eq!(single.pde_result.total_price, report.pde_result.total_price);
+}
+
+#[test]
+fn cycle3_coupled_counter_shadows_match_seeded_history_differences() {
+    let mut spec = hand_spec();
+    let call_rule = TriggerRule {
+        threshold: 1.05,
+        required_days: 6,
+        window_days: 12,
+        ..Default::default()
+    };
+    let put_rule = TriggerRule {
+        threshold: 0.95,
+        required_days: 6,
+        window_days: 6,
+        direction: ccb::TriggerDirection::AtMost,
+        ..Default::default()
+    };
+    spec.issuer_calls.push(IssuerCallWindow {
+        start_date: spec.listing_date.add_days(1),
+        end_date: spec.maturity_date,
+        price: 100.0,
+        notice_days: 0,
+        hard_protection_until: None,
+        trigger: Some(call_rule),
+        clean_price: false,
+        call_waivers: vec![],
+    });
+    spec.holder_puts.push(HolderPutWindow {
+        start_date: spec.listing_date.add_days(1),
+        end_date: spec.maturity_date,
+        price: 110.0,
+        notice_days: 0,
+        trigger: Some(put_rule),
+        clean_price: false,
+    });
+    let base = cycle3_resolve(spec);
+    let config = ccb::CoupledClausePdeConfig {
+        spot_nodes: 81,
+        time_steps_per_year: 64,
+        strike_layers: 3,
+        soft_call_buckets: 3,
+        put_buckets: 3,
+        ..Default::default()
+    };
+    for (is_call, rule, spot) in [(true, call_rule, 10.3), (false, put_rule, 9.2)] {
+        let mut market = fixture_market(0.25);
+        market.spot = spot;
+        market.equity_surface.as_mut().unwrap().spot = spot;
+        let reports: Vec<_> = (0..=3)
+            .map(|bucket| {
+                let mut contract = base.clone();
+                contract.state.trigger_counters = vec![ccb::TriggerCounterState {
+                    rule,
+                    qualifying_days: 2 * bucket,
+                    window_observations: 6,
+                    active: bucket == 3,
+                    window_qualifying_mask: vec![],
+                    audit: vec![],
+                }];
+                ccb::price_coupled_clause_afv_pde_with_greeks(&contract, &market, &config).unwrap()
+            })
+            .collect();
+        for bucket in [0, 1, 3] {
+            let report = &reports[bucket];
+            let (s0, s1) = if bucket < 3 {
+                (bucket, bucket + 1)
+            } else {
+                (2, 3)
+            };
+            let expected =
+                0.5 * (reports[s1].pde_result.total_price - reports[s0].pde_result.total_price);
+            let shadow = if is_call {
+                report.call_counter_shadow_price
+            } else {
+                report.put_counter_shadow_price
+            };
+            assert!(
+                (shadow - expected).abs() < 1e-10,
+                "call={is_call} bucket={bucket}: {shadow} vs {expected}"
+            );
+            assert!(report.call_counter_shadow_price <= 1e-10);
+            assert!(report.put_counter_shadow_price >= -1e-10);
+        }
+        assert!(
+            (reports[3].pde_result.total_price - reports[0].pde_result.total_price).abs() > 1e-5
+        );
+    }
+}
+
+#[test]
+fn cycle3_coupled_dispatch_unscales_face_and_calibrates() {
+    let mut spec = hand_spec();
+    spec.face_per_unit = 1000.0;
+    spec.conversion.initial_ratio = 100.0;
+    let contract = cycle3_resolve(spec);
+    let market = fixture_market(0.25);
+    let config = ccb::CoupledClausePdeConfig {
+        spot_nodes: 61,
+        time_steps_per_year: 32,
+        strike_layers: 3,
+        soft_call_buckets: 1,
+        put_buckets: 1,
+        ..Default::default()
+    };
+    let request = CbPricingRequest {
+        model: CbModel::CoupledClauseAfv(config),
+        risk: RiskRequest {
+            include_greeks: false,
+            ..Default::default()
+        },
+        diagnostics: DiagnosticsRequest {
+            include_convergence: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let direct = ccb::price_coupled_clause_afv_pde(&contract, &market, &config).unwrap();
+    let mut cache = ccb::CbValuationCache::new(2);
+    let (report, hit) = cache.price_cb_cached(&contract, &market, &request).unwrap();
+    assert!(!hit);
+    assert_eq!(report.model_price, direct.total_price * 10.0);
+    assert_eq!(report.bond_floor, direct.bond_floor * 10.0);
+    assert_eq!(report.equity_value, direct.equity_option_value * 10.0);
+    assert_eq!(report, try_price_cb(&contract, &market, &request).unwrap());
+    assert!(
+        cache
+            .price_cb_cached(&contract, &market, &request)
+            .unwrap()
+            .1
+    );
+    let mut target = market.clone();
+    target.equity_surface.as_mut().unwrap().flat_volatility = 0.3;
+    let price = ccb::price_coupled_clause_afv_pde(&contract, &target, &config)
+        .unwrap()
+        .total_price;
+    let calibrated = CbCalibrator::implied_volatility(
+        &contract,
+        &market,
+        request.model,
+        &CalibrationQuote {
+            target: price,
+            bid: None,
+            ask: None,
+            weight: 1.0,
+            convention: QuoteConvention::DirtyPrice,
+            stale: false,
+            limit_hit: false,
+        },
+        &CbCalibrationObjective {
+            convention: QuoteConvention::DirtyPrice,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!((calibrated.parameter - 0.3).abs() < 1e-6, "{calibrated:?}");
+    assert!(calibrated.residual.abs() < 1e-7);
+}
+
+#[test]
+fn cycle3_coupled_capability_matches_pricing_validation() {
+    let base = cycle3_resolve(hand_spec());
+    let market = fixture_market(0.25);
+    let config = ccb::CoupledClausePdeConfig::default();
+    assert_eq!(
+        evaluate_engine_capability(&base, &market, &CbModel::CoupledClauseAfv(config)),
+        ComputedEngineCapability::SupportedWithApproximation {
+            reason: "coupled-clause-strike-impulse PDE with factored counter buckets".into(),
+            error_bound: None,
+        }
+    );
+    for invalid in [
+        ccb::CoupledClausePdeConfig {
+            spot_nodes: 20,
+            ..config
+        },
+        ccb::CoupledClausePdeConfig {
+            strike_layers: 17,
+            ..config
+        },
+        ccb::CoupledClausePdeConfig {
+            soft_call_buckets: 0,
+            ..config
+        },
+        ccb::CoupledClausePdeConfig {
+            x_max: f64::NAN,
+            ..config
+        },
+        ccb::CoupledClausePdeConfig {
+            call_exercise_probability_when_active: 0.0,
+            ..config
+        },
+        ccb::CoupledClausePdeConfig {
+            reset_approval_probability: -0.1,
+            ..config
+        },
+    ] {
+        assert!(matches!(
+            evaluate_engine_capability(&base, &market, &CbModel::CoupledClauseAfv(invalid)),
+            ComputedEngineCapability::InvalidInput { .. }
+        ));
+        assert!(matches!(
+            ccb::price_coupled_clause_afv_pde(&base, &market, &invalid),
+            Err(ccb::CbPricingError::InvalidRequest(_))
+        ));
+    }
+    let large = ccb::CoupledClausePdeConfig {
+        spot_nodes: 100_001,
+        ..config
+    };
+    assert!(matches!(
+        evaluate_engine_capability(&base, &market, &CbModel::CoupledClauseAfv(large)),
+        ComputedEngineCapability::Unsupported { .. }
+    ));
+    assert!(matches!(
+        ccb::price_coupled_clause_afv_pde(&base, &market, &large),
+        Err(ccb::CbPricingError::ResourceLimit(_))
+    ));
+    let mut foreign = market.clone();
+    foreign.cross_currency = Some(ccb::CrossCurrencyTerms {
+        fixed_fx_rate: 1.0,
+        spot_fx_rate: 1.0,
+        fx_volatility: 0.1,
+        fx_equity_correlation: 0.0,
+        foreign_interest_rate: 0.02,
+        floating_fx_parity: false,
+    });
+    assert!(matches!(
+        evaluate_engine_capability(&base, &foreign, &CbModel::CoupledClauseAfv(config)),
+        ComputedEngineCapability::Unsupported { .. }
+    ));
+    assert!(matches!(
+        ccb::price_coupled_clause_afv_pde(&base, &foreign, &config),
+        Err(ccb::CbPricingError::UnsupportedClause(_))
+    ));
+    let mut unsupported = Vec::new();
+    let mut spec = hand_spec();
+    spec.instrument_class = InstrumentClass::Exchangeable;
+    unsupported.push(spec);
+    let mut spec = hand_spec();
+    spec.make_whole = Some(MakeWholeRule {
+        effective_date: spec.maturity_date,
+        knots: vec![MakeWholeKnot {
+            remaining_years: 0.0,
+            additional_ratio: 1.0,
+        }],
+        interpolation: InterpolationPolicy::Linear,
+        extrapolation: ExtrapolationPolicy::Clamp,
+        ratio_cap: None,
+        source_id: "mw".into(),
+    });
+    unsupported.push(spec);
+    let mut spec = hand_spec();
+    spec.resets = fixture_spec().resets;
+    unsupported.push(spec);
+    let mut spec = hand_spec();
+    spec.conversion.mandatory_conversion_date = Some(spec.maturity_date);
+    unsupported.push(spec);
+    let mut spec = hand_spec();
+    spec.default_terms.policy = ccb::DefaultResolutionPolicy::StockSettlement;
+    unsupported.push(spec);
+    let mut spec = hand_spec();
+    spec.issuer_calls = fixture_spec().issuer_calls;
+    spec.issuer_calls[0].trigger = Some(TriggerRule {
+        threshold: 0.6,
+        direction: ccb::TriggerDirection::AtMost,
+        ..Default::default()
+    });
+    unsupported.push(spec);
+    let mut spec = hand_spec();
+    spec.holder_puts = fixture_spec().holder_puts;
+    spec.holder_puts[0].trigger = Some(TriggerRule {
+        threshold: 0.7,
+        required_days: 2,
+        window_days: 3,
+        direction: ccb::TriggerDirection::AtMost,
+        ..Default::default()
+    });
+    unsupported.push(spec);
+    for spec in unsupported {
+        let contract = cycle3_resolve(spec);
+        assert!(matches!(
+            evaluate_engine_capability(&contract, &market, &CbModel::CoupledClauseAfv(config)),
+            ComputedEngineCapability::Unsupported { .. }
+        ));
+        assert!(matches!(
+            ccb::price_coupled_clause_afv_pde(&contract, &market, &config),
+            Err(ccb::CbPricingError::UnsupportedClause(_))
+        ));
+    }
+}
+
+#[test]
+fn cycle3_corporate_action_cash_is_added_to_continuation_once() {
+    let mut spec = hand_spec();
+    spec.corporate_actions.push(CorporateAction::BonusOrSplit {
+        effective_date: Date::from_ymd(2024, 6, 11).unwrap(),
+        factor: 2.0,
+        source_id: "cash-split".into(),
+    });
+    let mut contract = cycle3_resolve(spec);
+    let event = contract
+        .event_book
+        .events
+        .iter_mut()
+        .find(|e| matches!(e.kind, ccb::EventKind::CorporateAction(_)))
+        .unwrap();
+    event.cash_amount = 7.0;
+    let mut market = fixture_market(0.25);
+    market.spot = 0.1;
+    market.equity_surface.as_mut().unwrap().spot = market.spot;
+    market.discount_curve.discounts.fill(1.0);
+    market.credit_curve.as_mut().unwrap().hazard_rates.fill(0.0);
+    let config = AfvPdeConfig {
+        spot_nodes: 61,
+        time_steps: 64,
+        smoothing_width: 1e-8,
+        ..Default::default()
+    };
+    let diagnostics = DiagnosticsRequest {
+        include_convergence: false,
+        ..Default::default()
+    };
+    let report =
+        ccb::price_afv_pde_with_ift_greeks(&contract, &market, &config, &diagnostics).unwrap();
+    assert_eq!(
+        report.pde_result,
+        price_afv_pde(&contract, &market, &config, &diagnostics).unwrap()
+    );
+    assert!((report.pde_result.total_price - 107.0).abs() < 1e-7);
+    assert!((report.pde_result.bond_floor - 107.0).abs() < 1e-7);
+    assert!(report.delta.abs() < 1e-8);
 }

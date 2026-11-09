@@ -545,12 +545,18 @@ pub fn price_tf_lattice(
                             {
                                 value =
                                     activation * value.min(call_cap) + (1.0 - activation) * value;
-                                bond = activation * bond.min(call_cap) + (1.0 - activation) * bond;
+                                bond = activation
+                                    * if call_cap > *price {
+                                        0.0
+                                    } else {
+                                        bond.min(call_cap)
+                                    }
+                                    + (1.0 - activation) * bond;
                             } else if value >= call_cap {
                                 if value > call_cap {
                                     value = activation * call_cap + (1.0 - activation) * value;
                                 }
-                                let called_bond = if call_cap > effective_call {
+                                let called_bond = if call_cap > *price {
                                     0.0
                                 } else {
                                     bond.min(call_cap)
@@ -763,7 +769,6 @@ pub fn price_tf_lattice(
             .map(|event_date| contract.conversion_is_available(event_date))
             .unwrap_or_else(|| contract.conversion_is_available(contract.valuation_date));
         for j in 0..=step {
-            let date = step_date;
             let spot = (config
                 .strategy
                 .node_spot(effective_spot, sigma, times[step], step, j)
@@ -776,13 +781,8 @@ pub fn price_tf_lattice(
             let local_hazard = config
                 .jdcev
                 .map_or(hazard, |params| params.local_hazard(spot, hazard));
-            let terms_before = terms_before_step;
-            let terms_after = terms_after_step;
-            let ratio_before = terms_before.1;
-            let ratio_after = terms_after.1;
-            let current_conversion_price_before = terms_before.0;
-            let current_conversion_price_after = terms_after.0;
-            let (mut value, mut bond) = if !use_node_local_credit {
+            let ratio_after = terms_after_step.1;
+            let (value, bond) = if !use_node_local_credit {
                 let expected_value = probability * values[j + 1] + one_minus_p * values[j];
                 let expected_bond = probability * bonds[j + 1] + one_minus_p * bonds[j];
                 let ce_bond = df_credit * expected_bond;
@@ -825,6 +825,56 @@ pub fn price_tf_lattice(
                 let bond = ce_bond + df_rf * def_prob_local * default_payoff_bond;
                 (value, bond)
             };
+            next_values[j] = value;
+            next_bonds[j] = bond;
+            jump_spots[j] = spot;
+        }
+        let remap = times[step] > 0.0;
+        if remap {
+            for event in events {
+                if let Some(action) = crate::afv::continuation_action(&event.kind) {
+                    crate::afv::apply_corporate_action_jump(
+                        contract,
+                        terms_before_step.1,
+                        action,
+                        event.cash_amount,
+                        &jump_spots[..=step],
+                        &mut next_values[..=step],
+                        &mut next_bonds[..=step],
+                    );
+                }
+            }
+        }
+        let remapped = remap
+            && events
+                .iter()
+                .any(|e| crate::afv::continuation_action(&e.kind).is_some());
+        let conversion_ratio = if remapped {
+            diluted(terms_before_step.1)
+        } else {
+            diluted(terms_after_step.1)
+        };
+        for j in 0..=step {
+            let date = step_date;
+            let spot = jump_spots[j];
+            let base_s = node_base_sigma(spot);
+            let local_sigma = config
+                .jdcev
+                .map_or(base_s, |params| params.local_volatility(spot, base_s));
+            let local_hazard = config
+                .jdcev
+                .map_or(hazard, |params| params.local_hazard(spot, hazard));
+            let terms_before = terms_before_step;
+            let terms_after = if remapped {
+                terms_before_step
+            } else {
+                terms_after_step
+            };
+            let ratio_before = terms_before.1;
+            let ratio_after = terms_after.1;
+            let current_conversion_price_before = terms_before.0;
+            let current_conversion_price_after = terms_after.0;
+            let (mut value, mut bond) = (next_values[j], next_bonds[j]);
             let exercise_winner = if has_exercise_event {
                 date.and_then(|date| {
                     exercise_winner(
@@ -914,7 +964,12 @@ pub fn price_tf_lattice(
                             let pre_call_value = value;
                             let called = pre_call_value.min(call_cap);
                             value = trigger_mass * called + (1.0 - trigger_mass) * pre_call_value;
-                            bond = trigger_mass * call_cap.min(bond.max(0.0))
+                            bond = trigger_mass
+                                * if call_cap > *price {
+                                    0.0
+                                } else {
+                                    call_cap.min(bond.max(0.0))
+                                }
                                 + (1.0 - trigger_mass) * bond;
                             if pre_call_value > call_cap {
                                 call_mass += node_mass * trigger_mass;
@@ -926,7 +981,7 @@ pub fn price_tf_lattice(
                             }
                             // Conversion settlement extinguishes the debt component even
                             // when parity equals continuation and no value obstacle binds.
-                            let called_bond = if call_cap > effective_call {
+                            let called_bond = if call_cap > *price {
                                 0.0
                             } else {
                                 call_cap.min(bond.max(0.0))
@@ -1064,7 +1119,7 @@ pub fn price_tf_lattice(
                 }
             }
             if config.mandatory_terms.is_none() && conversion_available {
-                let conversion = diluted(ratio_after) * spot;
+                let conversion = conversion_ratio * spot;
                 if conversion > value {
                     value = conversion;
                     bond = 0.0;
@@ -1307,7 +1362,7 @@ fn build_time_grid(
             );
             let budget = ((maturity * max_exercise_steps as f64).ceil() as usize).max(4);
             let stride = (pure_indices.len() / budget).max(1);
-            for index in pure_indices.iter().step_by(stride) {
+            for index in pure_indices.iter().skip(stride / 2).step_by(stride) {
                 times.push(contract.event_grid.times[*index]);
             }
             if let Some(index) = pure_indices.last() {
@@ -2069,13 +2124,18 @@ pub fn price_willow_tree_cb(
                             && trigger.is_some()
                         {
                             value = activation * value.min(call_cap) + (1.0 - activation) * value;
-                            bond = activation * call_cap.min(bond.max(0.0))
+                            bond = activation
+                                * if call_cap > *price {
+                                    0.0
+                                } else {
+                                    call_cap.min(bond.max(0.0))
+                                }
                                 + (1.0 - activation) * bond;
                         } else if value >= call_cap {
                             if value > call_cap {
                                 value = activation * call_cap + (1.0 - activation) * value;
                             }
-                            let called_bond = if call_cap > effective_call {
+                            let called_bond = if call_cap > *price {
                                 0.0
                             } else {
                                 call_cap.min(bond.max(0.0))
@@ -2200,7 +2260,16 @@ pub fn price_willow_tree_cb(
             }
         }
         if config.mandatory_terms.is_none() && conversion_available {
-            let conversion = diluted(ratio_after_step) * spot;
+            let remapped = !terminal
+                && date > contract.valuation_date
+                && events
+                    .iter()
+                    .any(|e| crate::afv::continuation_action(&e.kind).is_some());
+            let conversion = diluted(if remapped {
+                ratio_before_step
+            } else {
+                ratio_after_step
+            }) * spot;
             if conversion > value {
                 value = conversion;
                 bond = 0.0;
@@ -2268,6 +2337,7 @@ pub fn price_willow_tree_cb(
         );
     let mut next_values = vec![0.0_f64; nodes.len()];
     let mut next_bonds = vec![0.0_f64; nodes.len()];
+    let mut step_spots = vec![0.0; nodes.len()];
     for step in (1..time_steps).rev() {
         let dt = (times[step + 1] - times[step]).max(1e-12);
         let rf = market.instantaneous_rate(times[step], times[step + 1]);
@@ -2322,7 +2392,7 @@ pub fn price_willow_tree_cb(
             let local_hazard = config
                 .jdcev
                 .map_or(hazard, |params| params.local_hazard(spot, hazard));
-            let (mut value, mut bond) = if !use_node_local_credit {
+            let (value, bond) = if !use_node_local_credit {
                 let ce_bond = df_credit * expected_bond;
                 (
                     df_rf * (expected_value - expected_bond) + ce_bond + recovery_cash,
@@ -2380,6 +2450,36 @@ pub fn price_willow_tree_cb(
                     ce_bond + df_rf * def_prob_local * default_payoff_bond,
                 )
             };
+            next_values[node] = value;
+            next_bonds[node] = bond;
+            step_spots[node] = spot;
+        }
+        if let Some(date) = step_date {
+            let ratio_before = conversion_terms_at(contract, Some(date), false).1;
+            for event in contract.events_on(date) {
+                if let Some(action) = crate::afv::continuation_action(&event.kind) {
+                    crate::afv::apply_corporate_action_jump(
+                        contract,
+                        ratio_before,
+                        action,
+                        event.cash_amount,
+                        &step_spots,
+                        &mut next_values,
+                        &mut next_bonds,
+                    );
+                }
+            }
+        }
+        for node in 0..nodes.len() {
+            let spot = step_spots[node];
+            let base_s = node_base_sigma(spot);
+            let local_sigma = config
+                .jdcev
+                .map_or(base_s, |params| params.local_volatility(spot, base_s));
+            let local_hazard = config
+                .jdcev
+                .map_or(hazard, |params| params.local_hazard(spot, hazard));
+            let (mut value, mut bond) = (next_values[node], next_bonds[node]);
             (value, bond) = apply_willow_events(
                 step_date,
                 false,

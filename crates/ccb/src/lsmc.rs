@@ -14,8 +14,8 @@ use crate::errors::CbPricingError;
 use crate::events::{EventKind, ExerciseConflictPriority};
 use crate::market::{ConvertibleMarketSnapshot, JdcevParams};
 use crate::resolve::{
-    ResolvedConvertibleBond, diluted_conversion_ratio, effective_call_ceiling_with_notice,
-    effective_put_floor_with_notice, put_notice_days_on,
+    ResolvedConvertibleBond, adjusted_equity_terms, diluted_conversion_ratio,
+    effective_call_ceiling_with_notice, effective_put_floor_with_notice, put_notice_days_on,
 };
 use crate::state::{FutureTriggerPathState, ObservationStatus, apply_corporate_action_terms};
 use ql_math::{PhiloxRng, inv_norm_cdf_f64};
@@ -1193,6 +1193,7 @@ fn price_lsmc_cb_internal(
                     apply_path_event(
                         contract,
                         event,
+                        &mut spots[step],
                         &mut conversion_price,
                         &mut principal,
                         &mut default_cash,
@@ -2279,6 +2280,21 @@ fn conditional_discounted_next_value(
         for amount in &schedule.dividend_amounts {
             next_spot = (next_spot - amount).max(1e-12);
         }
+        // Quadrature must use the same post-action state as the simulated path.
+        let mut conversion_price = path.conversion_prices[step];
+        let mut principal = path.outstanding_principal[step];
+        let mut default_cash = None;
+        for event in &schedule.crossed_events {
+            apply_path_event(
+                contract,
+                event,
+                &mut next_spot,
+                &mut conversion_price,
+                &mut principal,
+                &mut default_cash,
+                path.reset_active.get(next_step).copied().unwrap_or(false),
+            );
+        }
         let (value, _) = approximate_step_value(
             contract,
             config,
@@ -3074,6 +3090,7 @@ fn trigger_state_for_kind(
 fn apply_path_event(
     contract: &ResolvedConvertibleBond,
     event: &crate::events::ResolvedEvent,
+    spot: &mut f64,
     conversion_price: &mut f64,
     principal: &mut f64,
     default_cash: &mut Option<f64>,
@@ -3086,6 +3103,12 @@ fn apply_path_event(
             }
             _ => {
                 let mut ratio = contract.spec.spec.face_per_unit / conversion_price.max(1e-12);
+                if !matches!(
+                    action,
+                    CorporateAction::DownwardReset { .. } | CorporateAction::Dividend { .. }
+                ) {
+                    *spot = adjusted_equity_terms(&contract.spec, ratio, *spot, action).0;
+                }
                 apply_corporate_action_terms(&contract.spec, conversion_price, &mut ratio, action);
             }
         },

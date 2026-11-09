@@ -1,5 +1,6 @@
 use crate::afv::{
-    AfvPdeConfig, CtmcConfig, HestonCbConfig, TwoFactorCbConfig, price_afv_pde, price_ctmc_cb,
+    AfvPdeConfig, CoupledClausePdeConfig, CoupledClausePdeResult, CtmcConfig, HestonCbConfig,
+    TwoFactorCbConfig, price_afv_pde, price_coupled_clause_afv_pde, price_ctmc_cb,
     price_heston_stochastic_vol_cb, price_two_factor_cb,
 };
 use crate::analytics::{
@@ -34,6 +35,7 @@ pub enum CbModel {
     Ctmc(CtmcConfig),
     TwoFactor(TwoFactorCbConfig),
     Heston(HestonCbConfig),
+    CoupledClauseAfv(CoupledClausePdeConfig),
 }
 
 impl Default for CbModel {
@@ -2436,6 +2438,17 @@ fn dispatch_cb_model(
                 result.total_price,
                 result.bond_floor,
                 result.equity_value,
+                result.diagnostics,
+            )
+        }
+        CbModel::CoupledClauseAfv(config) => {
+            let result: CoupledClausePdeResult =
+                price_coupled_clause_afv_pde(contract, market, config)?;
+            let unscale = contract.spec.spec.face_per_unit / 100.0;
+            (
+                result.total_price * unscale,
+                result.bond_floor * unscale,
+                result.equity_option_value * unscale,
                 result.diagnostics,
             )
         }

@@ -1155,7 +1155,14 @@ pub(crate) fn effective_call_ceiling_with_notice(
     hazard: f64,
     sigma: f64,
 ) -> f64 {
-    if notice_days == 0 || call_price <= 0.0 {
+    if notice_days == 0 {
+        return if conversion_available && conversion_ratio > 0.0 && spot > 0.0 {
+            call_price.max(conversion_ratio * spot)
+        } else {
+            call_price
+        };
+    }
+    if call_price <= 0.0 {
         return call_price;
     }
     let tau = f64::from(notice_days) / 252.0;
