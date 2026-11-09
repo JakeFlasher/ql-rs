@@ -929,16 +929,30 @@ fn active_coupon_accrual(contract: &ResolvedConvertibleBond) -> Option<AccruedIn
     contract
         .coupons
         .iter()
-        .find(|coupon| {
+        .filter(|coupon| {
             contract.valuation_date >= coupon.accrual_start
-                && contract.valuation_date < coupon.accrual_end
+                && contract.valuation_date < coupon.payment_date
+                && coupon
+                    .ex_coupon_date
+                    .is_none_or(|ex| contract.valuation_date < ex)
         })
         .map(|coupon| {
-            crate::cashflows::accrued_interest(
+            let accrued = crate::cashflows::accrued_interest(
                 coupon,
                 contract.valuation_date,
                 contract.spec.spec.face_per_unit,
-            )
+            );
+            AccruedInterest {
+                clean_price: 0.0,
+                dirty_price: 0.0,
+                ..accrued
+            }
+        })
+        .reduce(|total, accrued| AccruedInterest {
+            amount: total.amount + accrued.amount,
+            fraction: total.fraction + accrued.fraction,
+            clean_price: 0.0,
+            dirty_price: 0.0,
         })
 }
 

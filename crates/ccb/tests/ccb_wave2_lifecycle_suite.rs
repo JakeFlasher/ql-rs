@@ -1,0 +1,590 @@
+use ccb::*;
+use ql_math::PhiloxRng;
+
+fn d(month: u8, day: u8) -> Date {
+    Date::from_ymd(2024, month, day).unwrap()
+}
+
+fn spec(maturity: Date) -> ConvertibleBondSpec {
+    ConvertibleBondSpec {
+        schema_version: CbSchemaVersion::default(),
+        id: InstrumentId::new("wave2-lifecycle").unwrap(),
+        venue: Venue::Sse,
+        currency: Currency::Cny,
+        instrument_class: InstrumentClass::PublicOffering,
+        credit_support: CreditSupport::default(),
+        transfer_restrictions: Default::default(),
+        conversion_settlement: ConversionSettlementTerms::default(),
+        face_per_unit: 100.0,
+        issue_date: Date::from_ymd(2023, 12, 29).unwrap(),
+        accrual_start_date: None,
+        listing_date: d(1, 2),
+        maturity_date: maturity,
+        coupons: vec![],
+        conversion: ConversionTerms {
+            window_start: maturity,
+            window_end: maturity,
+            initial_ratio: 10.0,
+            initial_price: 10.0,
+            minimum_units: 1.0,
+            fractional_cash_in_lieu: true,
+            settlement_lag_days: 0,
+            accrued_interest: false,
+            mandatory_conversion_date: None,
+            suspension_windows: vec![],
+            exchangeable_dividend_rule: ExchangeableDividendRule::default(),
+        },
+        issuer_calls: vec![],
+        holder_puts: vec![],
+        resets: vec![],
+        make_whole: None,
+        corporate_actions: vec![],
+        default_terms: DefaultTerms::default(),
+        maturity_redemption_pct: 100.0,
+        final_coupon_included_in_redemption: false,
+    }
+}
+
+fn resolve(spec: ConvertibleBondSpec, valuation: Date) -> ResolvedConvertibleBond {
+    resolve_contract(
+        spec.validate().unwrap(),
+        &ChinaExchangeCalendar::sse_2012_2026().unwrap(),
+        valuation,
+        None,
+    )
+    .unwrap()
+}
+
+fn market(valuation: Date, spot: f64, volatility: f64) -> ConvertibleMarketSnapshot {
+    ConvertibleMarketSnapshot::try_new(
+        valuation,
+        Venue::Sse,
+        Currency::Cny,
+        DiscountCurveSnapshot {
+            reference_date: valuation,
+            times: vec![0.5, 2.0],
+            discounts: vec![1.0, 1.0],
+            extrapolation: CurveExtrapolation::FlatForward,
+        },
+        None,
+        Some(EquityVolSnapshot {
+            valuation_date: valuation,
+            spot,
+            flat_volatility: volatility,
+            min_time: 0.0,
+            max_time: 2.0,
+        }),
+        spot,
+        vec![],
+        None,
+        None,
+    )
+    .unwrap()
+}
+
+fn price(contract: &ResolvedConvertibleBond, spot: f64) -> f64 {
+    price_lsmc_cb(
+        contract,
+        &market(contract.valuation_date, spot, 0.0),
+        &LsmcConfig {
+            num_paths: 16,
+            enable_extended_clauses: true,
+            ..LsmcConfig::default()
+        },
+    )
+    .unwrap()
+    .total_price
+}
+
+fn trigger(threshold: f64, direction: TriggerDirection, days: usize) -> TriggerRule {
+    TriggerRule {
+        threshold,
+        direction,
+        required_days: days,
+        window_days: days.max(30),
+        missing_policy: MissingObservationPolicy::Skip,
+    }
+}
+
+fn put(start: Date, end: Date, rule: TriggerRule) -> HolderPutWindow {
+    HolderPutWindow {
+        start_date: start,
+        end_date: end,
+        price: 150.0,
+        clean_price: false,
+        notice_days: 0,
+        trigger: Some(rule),
+    }
+}
+
+fn call(start: Date, end: Date, rule: TriggerRule) -> IssuerCallWindow {
+    IssuerCallWindow {
+        start_date: start,
+        end_date: end,
+        price: 80.0,
+        notice_days: 0,
+        hard_protection_until: None,
+        trigger: Some(rule),
+        clean_price: false,
+        call_waivers: vec![],
+    }
+}
+
+#[test]
+fn default_clock_observes_every_2024_exchange_close_once() {
+    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
+    let expected = (0..366)
+        .map(|day| d(1, 1).add_days(day))
+        .filter(|date| calendar.is_business_day(*date).unwrap())
+        .collect::<Vec<_>>();
+    let valuation = Date::from_ymd(2023, 12, 29).unwrap();
+    let mut s = spec(d(12, 31));
+    s.holder_puts.push(put(
+        d(1, 2),
+        d(12, 31),
+        trigger(1.0, TriggerDirection::Less, expected.len()),
+    ));
+    let contract = resolve(s.clone(), valuation);
+    assert_eq!(contract.future_exchange_dates, expected);
+    let config = LsmcConfig::default();
+    assert_eq!(config.steps_per_year, 242);
+    let report = price_lsmc_cb(&contract, &market(valuation, 1.0, 0.0), &config).unwrap();
+    assert_eq!(report.total_price, 150.0);
+    assert!(
+        report
+            .diagnostics
+            .capability
+            .details
+            .contains(&format!("exchange-closes:{}", expected.len()))
+    );
+
+    // More diffusion points must not become extra qualifying observations.
+    s.holder_puts[0].trigger = Some(trigger(1.0, TriggerDirection::Less, expected.len() + 1));
+    let refined = price_lsmc_cb(
+        &resolve(s, valuation),
+        &market(valuation, 1.0, 0.0),
+        &LsmcConfig {
+            num_paths: 16,
+            steps_per_year: 1000,
+            ..config
+        },
+    )
+    .unwrap();
+    assert_eq!(refined.total_price, 100.0);
+    assert!(
+        refined
+            .diagnostics
+            .capability
+            .details
+            .contains(&format!("exchange-closes:{}", expected.len()))
+    );
+}
+
+#[test]
+fn distinct_call_put_and_reset_rules_use_their_own_counters() {
+    let valuation = d(1, 2);
+    for first_active in [false, true] {
+        let mut s = spec(d(4, 1));
+        let call_rules = if first_active {
+            [0.01, 10.0]
+        } else {
+            [10.0, 0.01]
+        };
+        s.issuer_calls = vec![
+            call(
+                d(1, 3),
+                d(1, 31),
+                trigger(call_rules[0], TriggerDirection::AtLeast, 15),
+            ),
+            call(
+                d(3, 1),
+                d(3, 29),
+                trigger(call_rules[1], TriggerDirection::AtLeast, 15),
+            ),
+        ];
+        assert!((price(&resolve(s, valuation), 1.0) - 80.0).abs() < 1e-12);
+
+        let mut s = spec(d(4, 1));
+        let put_rules = if first_active {
+            [1.0, 0.01]
+        } else {
+            [0.01, 1.0]
+        };
+        s.holder_puts = vec![
+            put(
+                d(1, 3),
+                d(1, 31),
+                trigger(put_rules[0], TriggerDirection::Less, 15),
+            ),
+            put(
+                d(3, 1),
+                d(3, 29),
+                trigger(put_rules[1], TriggerDirection::Less, 15),
+            ),
+        ];
+        assert!((price(&resolve(s, valuation), 1.0) - 150.0).abs() < 1e-12);
+    }
+
+    let mut s = spec(d(3, 4));
+    s.conversion.mandatory_conversion_date = Some(s.maturity_date);
+    let mut first = reset(d(1, 31), 4.0, "reused-reset-source");
+    first.trigger = Some(trigger(0.1, TriggerDirection::Less, 15));
+    let mut second = reset(d(3, 1), 8.0, "reused-reset-source");
+    second.trigger = Some(trigger(0.8, TriggerDirection::Less, 15));
+    s.resets = vec![first, second];
+    assert!((price(&resolve(s, valuation), 5.0) - 62.5).abs() < 1e-12);
+}
+
+#[test]
+fn antithetic_standard_error_matches_independent_pair_averages() {
+    let valuation = d(1, 2);
+    let mut s = spec(d(1, 31));
+    s.conversion.mandatory_conversion_date = Some(s.maturity_date);
+    let contract = resolve(s, valuation);
+    let config = LsmcConfig {
+        num_paths: 1024,
+        steps_per_year: 1,
+        ..LsmcConfig::default()
+    };
+    let sigma = 0.35;
+    let spot = 20.0;
+    let rate = 0.035;
+    let mut snapshot = market(valuation, spot, sigma);
+    for (time, discount) in snapshot
+        .discount_curve
+        .times
+        .iter()
+        .zip(&mut snapshot.discount_curve.discounts)
+    {
+        *discount = (-rate * time).exp();
+    }
+    let report = price_lsmc_cb(&contract, &snapshot, &config).unwrap();
+    let rng = PhiloxRng::new(config.seed);
+    let pairs = (0..config.num_paths / 2)
+        .map(|pair| {
+            let mut terminal = [spot; 2];
+            let mut previous = valuation;
+            for (index, date) in contract.future_exchange_dates.iter().enumerate() {
+                let dt = (*date - previous) as f64 / 365.0;
+                let z = rng.normal4(pair as u64, (index + 1) as u32)[0];
+                terminal[0] *= ((rate - 0.5 * sigma * sigma) * dt + sigma * dt.sqrt() * z).exp();
+                terminal[1] *= ((rate - 0.5 * sigma * sigma) * dt - sigma * dt.sqrt() * z).exp();
+                previous = *date;
+            }
+            let maturity = (contract.spec.spec.maturity_date - valuation) as f64 / 365.0;
+            5.0 * (terminal[0] + terminal[1]) * (-rate * maturity).exp()
+        })
+        .collect::<Vec<_>>();
+    let mean = pairs.iter().sum::<f64>() / pairs.len() as f64;
+    let se = (pairs
+        .iter()
+        .map(|value| (value - mean).powi(2))
+        .sum::<f64>()
+        / ((pairs.len() - 1) * pairs.len()) as f64)
+        .sqrt();
+    assert!((report.total_price - mean).abs() < 1e-10);
+    assert!(se.is_finite() && se > 0.0);
+    assert!((report.monte_carlo_confidence_interval().standard_error - se).abs() < 1e-12);
+}
+
+fn reset(date: Date, target: f64, source_id: &str) -> ResetRule {
+    ResetRule {
+        effective_date: date,
+        lower_bound: 1.0,
+        upper_bound: None,
+        reset_price: target,
+        trigger: None,
+        floor_ratio: None,
+        statutory_floor: None,
+        source_id: source_id.into(),
+    }
+}
+
+fn replay(s: &ConvertibleBondSpec, closes: &[DailyClose], valuation: Date) -> ConvertibleState {
+    replay_historical(
+        &s.clone().validate().unwrap(),
+        &CbHistoricalState {
+            closes,
+            corporate_actions: &s.corporate_actions,
+            observed_at: Timestamp("2024-12-31T15:00:00+08:00".into()),
+            missing_observation_policy: MissingObservationPolicy::Skip,
+        },
+        valuation,
+    )
+    .unwrap()
+    .0
+}
+
+#[test]
+fn sequential_resets_and_interleaved_actions_agree_in_replay_resolution_and_lsmc() {
+    for interleaved in [false, true] {
+        let mut s = spec(d(1, 12));
+        s.conversion_settlement.price_decimals = 2;
+        s.conversion.mandatory_conversion_date = Some(s.maturity_date);
+        let mut second = reset(d(1, 10), 9.0, "second");
+        second.lower_bound = 9.0;
+        s.resets = vec![second, reset(d(1, 5), 8.0, "first")];
+        let mut final_spot = 20.0;
+        let expected_price = if interleaved {
+            s.corporate_actions = vec![
+                CorporateAction::Dividend {
+                    ex_date: d(1, 9),
+                    amount_per_share: 1.0,
+                    source_id: "dividend".into(),
+                },
+                CorporateAction::BonusOrSplit {
+                    effective_date: d(1, 8),
+                    factor: 1.3,
+                    source_id: "split".into(),
+                },
+            ];
+            final_spot = final_spot / 1.3 - 1.0;
+            5.15
+        } else {
+            8.0
+        };
+        let contract = resolve(s.clone(), d(1, 2));
+        assert_eq!(contract.current_conversion_price_on(d(1, 5)), 8.0);
+        assert_eq!(
+            contract.current_conversion_price_on(d(1, 10)),
+            expected_price
+        );
+        let reset_prices = contract
+            .event_book
+            .events
+            .iter()
+            .filter_map(|event| {
+                if let EventKind::Reset { price, .. } = event.kind {
+                    Some(price)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(reset_prices, vec![8.0, expected_price]);
+        let mut historical_spec = s.clone();
+        historical_spec
+            .corporate_actions
+            .extend(s.resets.iter().map(|reset| CorporateAction::DownwardReset {
+                effective_date: reset.effective_date,
+                new_price: reset.reset_price,
+                source_id: reset.source_id.clone(),
+            }));
+        let historical = replay(&historical_spec, &[], d(1, 11));
+        assert_eq!(historical.conversion_price, expected_price);
+        assert_eq!(historical.conversion_ratio, 100.0 / expected_price);
+        let anchored = resolve_contract(
+            s.clone().validate().unwrap(),
+            &ChinaExchangeCalendar::sse_2024().unwrap(),
+            d(1, 11),
+            Some(&CbHistoricalState {
+                closes: &[],
+                corporate_actions: &historical_spec.corporate_actions,
+                observed_at: Timestamp("2024-01-11T15:00:00+08:00".into()),
+                missing_observation_policy: MissingObservationPolicy::Skip,
+            }),
+        )
+        .unwrap();
+        assert_eq!(anchored.state.conversion_price, historical.conversion_price);
+        assert_eq!(anchored.state.conversion_ratio, historical.conversion_ratio);
+        assert!((price(&contract, 20.0) - final_spot * historical.conversion_ratio).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn rounded_split_and_capital_reduction_preserve_face_value() {
+    for (factor, expected) in [(1.3, 7.69), (0.7, 14.29)] {
+        let mut s = spec(d(1, 12));
+        s.conversion_settlement.price_decimals = 2;
+        s.corporate_actions.push(if factor > 1.0 {
+            CorporateAction::BonusOrSplit {
+                effective_date: d(1, 5),
+                factor,
+                source_id: "split".into(),
+            }
+        } else {
+            CorporateAction::CapitalReduction {
+                effective_date: d(1, 5),
+                factor,
+                source_id: "reduction".into(),
+            }
+        });
+        let historical = replay(&s, &[], d(1, 8));
+        assert_eq!(historical.conversion_price, expected);
+        assert_eq!(historical.conversion_ratio, 100.0 / expected);
+        assert!((historical.conversion_price * historical.conversion_ratio - 100.0).abs() < 1e-12);
+        assert_eq!(
+            resolve(s, d(1, 2)).current_conversion_price_on(d(1, 8)),
+            expected
+        );
+    }
+}
+
+fn close(date: Date, spot: f64) -> DailyClose {
+    DailyClose {
+        date,
+        close: Some(spot),
+        observed_at: Timestamp("2024-01-12T15:00:00+08:00".into()),
+        status: ObservationStatus::Traded,
+        published_at: None,
+        effective_at: None,
+        revision_of: None,
+    }
+}
+
+#[test]
+fn exchangeable_dividends_share_rules_spot_references_and_serde_defaults() {
+    let mut s = spec(d(1, 12));
+    s.instrument_class = InstrumentClass::Exchangeable;
+    s.conversion_settlement.price_decimals = 2;
+    s.conversion.mandatory_conversion_date = Some(s.maturity_date);
+    s.corporate_actions = vec![
+        CorporateAction::Dividend {
+            ex_date: d(1, 5),
+            amount_per_share: 1.0,
+            source_id: "div1".into(),
+        },
+        CorporateAction::Dividend {
+            ex_date: d(1, 9),
+            amount_per_share: 1.0,
+            source_id: "div2".into(),
+        },
+    ];
+    let tape = [
+        close(d(1, 4), 20.0),
+        close(d(1, 5), 19.0),
+        close(d(1, 9), 18.0),
+    ];
+    assert_eq!(replay(&s, &tape, d(1, 10)).conversion_price, 9.0);
+    assert!((price(&resolve(s.clone(), d(1, 2)), 20.0) - 200.0).abs() < 1e-10);
+    // Without a cum-dividend close, each dividend falls back to the prevailing K.
+    assert_eq!(replay(&s, &[], d(1, 10)).conversion_price, 8.0);
+
+    s.conversion.exchangeable_dividend_rule = ExchangeableDividendRule::AdditiveConversionPrice;
+    let contract = resolve(s.clone(), d(1, 2));
+    assert_eq!(contract.current_conversion_price_on(d(1, 5)), 9.0);
+    assert_eq!(contract.current_conversion_price_on(d(1, 9)), 8.0);
+    let historical = replay(&s, &tape, d(1, 10));
+    assert_eq!(historical.conversion_price, 8.0);
+    assert_eq!(historical.conversion_ratio, 12.5);
+    assert!((price(&contract, 20.0) - 225.0).abs() < 1e-10);
+    let encoded = serde_json::to_value(&s.conversion).unwrap();
+    assert_eq!(
+        serde_json::from_value::<ConversionTerms>(encoded.clone()).unwrap(),
+        s.conversion
+    );
+    let mut legacy = encoded;
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("exchangeable_dividend_rule");
+    assert_eq!(
+        serde_json::from_value::<ConversionTerms>(legacy)
+            .unwrap()
+            .exchangeable_dividend_rule,
+        ExchangeableDividendRule::ProportionalSpot
+    );
+}
+
+#[test]
+fn exchange_calendars_close_makeup_weekends_but_raw_calendars_remain_configurable() {
+    let released = ChinaExchangeCalendar::sse_2012_2026().unwrap();
+    for calendar in [
+        ChinaExchangeCalendar::sse_2024().unwrap(),
+        ChinaExchangeCalendar::szse_2024().unwrap(),
+    ] {
+        assert!(!calendar.is_business_day(d(10, 12)).unwrap());
+        for day in 0..366 {
+            let date = d(1, 1).add_days(day);
+            assert_eq!(
+                calendar.is_business_day(date).unwrap(),
+                released.is_business_day(date).unwrap(),
+                "{date:?}"
+            );
+        }
+        let raw = ChinaExchangeCalendar::from_version(calendar.version.clone()).unwrap();
+        assert!(raw.is_business_day(d(10, 12)).unwrap());
+        let custom =
+            ChinaExchangeCalendar::from_released_snapshot(calendar.version, &[], &[d(10, 12)])
+                .unwrap();
+        assert!(custom.is_business_day(d(10, 12)).unwrap());
+    }
+}
+
+#[test]
+fn delayed_coupon_accrual_retains_unpaid_cash_and_respects_ex_coupon_entitlement() {
+    let mut unpaid = ResolvedCoupon {
+        accrual_start: d(4, 1),
+        accrual_end: d(10, 1),
+        payment_date: d(10, 8),
+        accrual_fraction: 0.5,
+        rate: Some(0.04),
+        amount: Some(2.0),
+        ex_coupon_date: None,
+    };
+    let next = ResolvedCoupon {
+        accrual_start: d(10, 1),
+        accrual_end: Date::from_ymd(2025, 4, 1).unwrap(),
+        payment_date: Date::from_ymd(2025, 4, 1).unwrap(),
+        ..unpaid
+    };
+    let valuation = d(10, 7);
+    let earned = accrued_interest(&unpaid, valuation, 100.0);
+    assert_eq!(earned.amount, 2.0);
+    assert_eq!(earned.fraction, 1.0);
+    let next_accrual = accrued_interest(&next, valuation, 100.0).amount;
+    assert_eq!(
+        exercise_accrued_amount(&[unpaid, next], valuation, 100.0),
+        2.0 + next_accrual
+    );
+    assert_eq!(
+        exercise_accrued_amount(&[next, unpaid], valuation, 100.0),
+        2.0 + next_accrual
+    );
+    unpaid.ex_coupon_date = Some(d(9, 30));
+    assert_eq!(
+        exercise_accrued_amount(&[unpaid, next], valuation, 100.0),
+        next_accrual
+    );
+    assert_eq!(accrued_interest(&unpaid, d(10, 8), 100.0).amount, 0.0);
+
+    // Resolve an earned coupon on an open session before its holiday-delayed
+    // payment, so the analytics regression also exercises calendar resolution.
+    let mut terms = spec(next.payment_date);
+    terms.coupons = vec![
+        CouponPeriod {
+            start_date: d(4, 1),
+            end_date: d(9, 29),
+            payment_date: d(10, 1),
+            kind: CouponKind::Fixed { rate: 0.04 },
+            day_count: DayCountConvention::Act365Fixed,
+            ex_coupon_days: 0,
+            fixing_date: None,
+        },
+        CouponPeriod {
+            start_date: d(9, 29),
+            end_date: next.accrual_end,
+            payment_date: next.payment_date,
+            kind: CouponKind::Fixed { rate: 0.04 },
+            day_count: DayCountConvention::Act365Fixed,
+            ex_coupon_days: 0,
+            fixing_date: None,
+        },
+    ];
+    let mut contract = resolve(terms, d(9, 30));
+    assert_eq!(contract.coupons[0].payment_date, d(10, 8));
+    let unpaid_amount = contract.coupons[0].amount.unwrap();
+    let current = accrued_interest(&contract.coupons[1], contract.valuation_date, 100.0);
+    let total = unpaid_amount + current.amount;
+    assert!((accrued_interest_per_100(&contract) - total).abs() < 1e-12);
+    let report = clean_dirty_report(&contract, 100.0);
+    assert_eq!(report.amount, total);
+    assert_eq!(report.fraction, 1.0 + current.fraction);
+    assert_eq!(report.dirty_price, 100.0 + total);
+    contract.coupons[0].ex_coupon_date = Some(contract.valuation_date);
+    assert!((accrued_interest_per_100(&contract) - current.amount).abs() < 1e-12);
+    assert_eq!(
+        clean_dirty_report(&contract, 100.0).dirty_price,
+        100.0 + current.amount
+    );
+}

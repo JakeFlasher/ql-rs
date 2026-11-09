@@ -117,6 +117,7 @@ struct JointEvaluation {
     model_prices: Vec<f64>,
     residuals: Vec<f64>,
     weights: Vec<f64>,
+    curvature_weights: Vec<f64>,
     weighted_objective: f64,
 }
 
@@ -306,7 +307,9 @@ impl CbCalibrator {
             0.0
         };
         let mut objective_fn = |volatility: f64| {
-            let bumped = bump_volatility(market, volatility);
+            let Ok(bumped) = bump_volatility(market, volatility) else {
+                return f64::NAN;
+            };
             try_price_cb(contract, &bumped, &base_request)
                 .map(|report| {
                     if quote.convention == QuoteConvention::Oas {
@@ -360,7 +363,7 @@ impl CbCalibrator {
             3.0,
             "volatility objective returned a non-finite value",
         )?;
-        let bumped_market = bump_volatility(market, parameter);
+        let bumped_market = bump_volatility(market, parameter)?;
         let model_price = try_price_cb(contract, &bumped_market, &base_request)?.model_price;
         let raw_residual = if quote.convention == QuoteConvention::Oas {
             model_price - target_dirty
@@ -443,7 +446,9 @@ impl CbCalibrator {
                 / quotes.len() as f64
         };
         let mut objective_fn = |volatility: f64| {
-            let bumped = bump_volatility(market, volatility);
+            let Ok(bumped) = bump_volatility(market, volatility) else {
+                return f64::NAN;
+            };
             let price = try_price_cb(contract, &bumped, &base_request)
                 .map(|report| report.model_price)
                 .unwrap_or(f64::NAN);
@@ -476,7 +481,7 @@ impl CbCalibrator {
             3.0,
             "volatility objective returned a non-finite value",
         )?;
-        let bumped = bump_volatility(market, parameter);
+        let bumped = bump_volatility(market, parameter)?;
         let model_price = try_price_cb(contract, &bumped, &base_request)?.model_price;
         let residuals = residuals(&bumped, model_price);
         let residual = weighted_residual(&residuals);
@@ -701,94 +706,74 @@ impl CbCalibrator {
         for quote in quotes {
             validate_joint_quote(quote, objective)?;
         }
-
+        market.validate()?;
+        // Every non-OAS convention is a transform of this one CB price.
+        if !quotes.iter().any(|q| q.convention == QuoteConvention::Oas) {
+            return Err(underidentified(1));
+        }
         let base_request = calibration_pricing_request(model);
-        let base_volatility = market
-            .equity_surface
-            .as_ref()
-            .map_or(0.0, |surface| surface.flat_volatility);
-        let has_oas_quote = quotes
-            .iter()
-            .any(|quote| quote.convention == QuoteConvention::Oas);
-        let price = |quote_market: &ConvertibleMarketSnapshot| -> Result<(f64, Option<[f64; 2]>), CbPricingError> {
-            if use_ift {
-                let CbModel::AfvPde(config) = model else { unreachable!() };
-                let ift = price_afv_pde_with_ift_greeks(contract, quote_market, &config, &DiagnosticsRequest { include_convergence: false, ..Default::default() })?;
+        let base_volatility = calibration_base_volatility(market)?;
+        let analytic = use_ift && market.equity_smile.is_none();
+        let evaluate = |p: [f64; 2]| -> Result<JointEvaluation, CbPricingError> {
+            let bumped = bump_volatility(
+                &apply_oas_shift(market, p[0], objective.oas_shift_mode),
+                p[1],
+            )?;
+            let (price, derivatives) = if analytic {
+                let CbModel::AfvPde(config) = model else {
+                    unreachable!()
+                };
+                let ift = price_afv_pde_with_ift_greeks(
+                    contract,
+                    &bumped,
+                    &config,
+                    &base_request.diagnostics,
+                )?;
                 let doas = match objective.oas_shift_mode {
                     OasShiftMode::ParallelRatesAndCredit => ift.rho,
                     OasShiftMode::CreditOnly => ift.omicron_credit,
                 };
-                Ok((ift.pde_result.total_price, Some([doas, ift.vega])))
+                (ift.pde_result.total_price, Some([doas, ift.vega]))
             } else {
-                Ok((try_price_cb(contract, quote_market, &base_request)?.model_price, None))
-            }
-        };
-        let evaluate = |oas: f64, volatility: f64| -> Result<JointEvaluation, CbPricingError> {
-            let oas = oas.clamp(-0.05, 0.50);
-            let volatility = volatility.clamp(1e-4, 3.0);
-            let shifted = apply_oas_shift(market, oas, objective.oas_shift_mode);
-            let bumped = bump_volatility(&shifted, volatility);
-            let anchor_pair = if !has_oas_quote {
-                let anchor_market = bump_volatility(&shifted, base_volatility);
-                let anchor_report = price(&anchor_market)?;
-                Some((anchor_report, anchor_market))
-            } else {
-                None
+                (
+                    try_price_cb(contract, &bumped, &base_request)?.model_price,
+                    None,
+                )
             };
-            let candidate_report = price(&bumped)?;
-            let mut jacobian = use_ift.then(|| Vec::with_capacity(quotes.len()));
-            let mut model_prices = Vec::with_capacity(quotes.len());
+            let mut jacobian = analytic.then(|| Vec::with_capacity(quotes.len()));
+            let mut values = Vec::with_capacity(quotes.len());
             let mut residuals = Vec::with_capacity(quotes.len());
             let mut weights = Vec::with_capacity(quotes.len());
-            for (index, quote) in quotes.iter().enumerate() {
-                let (report, quote_market) = if !has_oas_quote && index == 0 {
-                    let (anchor_report, anchor_market) = anchor_pair
-                        .as_ref()
-                        .expect("anchor pair is present when no OAS quote exists");
-                    (anchor_report, anchor_market)
+            for quote in quotes {
+                let value = if quote.convention == QuoteConvention::Oas {
+                    p[0]
                 } else {
-                    (&candidate_report, &bumped)
+                    model_quote_value_with_market(contract, &bumped, price, quote.convention)?
                 };
-                let (model_value, target) = if quote.convention == QuoteConvention::Oas {
-                    (oas, quote.target)
-                } else {
-                    (
-                        model_quote_value_with_market(
-                            contract,
-                            quote_market,
-                            report.0,
-                            quote.convention,
-                        )?,
-                        quote.target,
-                    )
-                };
-                if let Some(rows) = &mut jacobian {
-                    let [doas, dvol] = report.1.expect("IFT derivatives");
-                    let dvol = if !has_oas_quote && index == 0 {
-                        0.0
+                if let Some(jacobian) = &mut jacobian {
+                    let [doas, dvol] = derivatives.unwrap();
+                    let row = if quote.convention == QuoteConvention::Oas {
+                        [1.0, 0.0]
                     } else {
-                        dvol
-                    };
-                    let row = match quote.convention {
-                        QuoteConvention::Oas => [1.0, 0.0],
-                        QuoteConvention::DirtyPrice | QuoteConvention::CleanPrice => {
-                            let scale = 100.0 / contract.spec.spec.face_per_unit;
-                            [scale * doas, scale * dvol]
-                        }
-                        QuoteConvention::Yield => {
-                            let slope = (model_quote_value_with_market(
+                        let slope = if quote.convention == QuoteConvention::Yield {
+                            (model_quote_value_with_market(
                                 contract,
-                                quote_market,
-                                report.0 + 1e-4,
+                                &bumped,
+                                price + 1e-4,
                                 QuoteConvention::Yield,
-                            )? - model_value)
-                                / 1e-4;
-                            [slope * doas, slope * dvol]
-                        }
+                            )? - model_quote_value_with_market(
+                                contract,
+                                &bumped,
+                                price - 1e-4,
+                                QuoteConvention::Yield,
+                            )?) / 2e-4
+                        } else {
+                            100.0 / contract.spec.spec.face_per_unit
+                        };
+                        [slope * doas, slope * dvol]
                     };
-                    rows.push(row);
+                    jacobian.push(row);
                 }
-                let residual = model_value - target;
                 let spread_weight = if objective.bid_ask_weighting {
                     match (quote.bid, quote.ask) {
                         (Some(bid), Some(ask)) if ask > bid => 1.0 / (ask - bid).powi(2),
@@ -797,237 +782,57 @@ impl CbCalibrator {
                 } else {
                     1.0
                 };
-                let huber_factor = match objective.robust_loss {
-                    RobustLoss::Quadratic => 1.0,
-                    RobustLoss::Huber => {
-                        if residual.abs() > 1.0 {
-                            1.0 / residual.abs()
-                        } else {
-                            1.0
-                        }
-                    }
-                };
-                let weight = (quote.weight * spread_weight * huber_factor).max(1e-12);
-                model_prices.push(model_value);
-                residuals.push(residual);
-                weights.push(weight);
+                values.push(value);
+                residuals.push(value - quote.target);
+                weights.push(quote.weight * spread_weight);
             }
-            let weighted_objective = 0.5
-                * residuals
-                    .iter()
-                    .zip(weights.iter())
-                    .map(|(residual, weight)| weight * residual * residual)
-                    .sum::<f64>();
-            if !weighted_objective.is_finite()
-                || model_prices.iter().any(|value| !value.is_finite())
-                || residuals.iter().any(|value| !value.is_finite())
-            {
-                return Err(CbPricingError::NonFiniteResult);
-            }
-            Ok(JointEvaluation {
-                jacobian,
-                model_prices,
+            joint_evaluation(
+                values,
                 residuals,
-                weights,
-                weighted_objective,
-            })
+                &weights,
+                (objective.robust_loss == RobustLoss::Huber).then_some(1.0),
+                jacobian,
+            )
         };
-
-        let mut oas = 0.0;
-        let mut volatility = base_volatility.clamp(0.05, 1.5);
-        let mut current = evaluate(oas, volatility)?;
-
-        if !use_ift
-            && let Ok(sequential) =
-                Self::joint_two_parameter(contract, market, model, quotes, objective)
-        {
-            let warm_oas = sequential.oas.clamp(-0.05, 0.50);
-            let warm_volatility = sequential.volatility.clamp(1e-4, 3.0);
-            if let Ok(warm) = evaluate(warm_oas, warm_volatility)
-                && warm.weighted_objective < current.weighted_objective
-            {
-                oas = warm_oas;
-                volatility = warm_volatility;
-                current = warm;
-            }
-        }
-
-        let mut damping = 1e-3;
-        let mut iterations = 0usize;
-        let mut converged = false;
-        let max_iter = 35usize;
-        let step_size = 1e-4;
-
-        for iteration in 0..max_iter {
-            if current.weighted_objective <= 1e-16 {
-                converged = true;
-                break;
-            }
-            let jacobian = if let Some(rows) = &current.jacobian {
-                rows.clone()
-            } else {
-                let oas_plus = (oas + step_size).clamp(-0.05, 0.50);
-                let oas_minus = (oas - step_size).clamp(-0.05, 0.50);
-                let vol_plus = (volatility + step_size).clamp(1e-4, 3.0);
-                let vol_minus = (volatility - step_size).clamp(1e-4, 3.0);
-                let eval_oas_plus = evaluate(oas_plus, volatility)?;
-                let eval_oas_minus = evaluate(oas_minus, volatility)?;
-                let eval_vol_plus = evaluate(oas, vol_plus)?;
-                let eval_vol_minus = evaluate(oas, vol_minus)?;
-                let oas_denominator = (oas_plus - oas_minus).max(1e-12);
-                let vol_denominator = (vol_plus - vol_minus).max(1e-12);
-                let mut jacobian = vec![[0.0_f64; 2]; quotes.len()];
-                for index in 0..quotes.len() {
-                    jacobian[index][0] = (eval_oas_plus.residuals[index]
-                        - eval_oas_minus.residuals[index])
-                        / oas_denominator;
-                    jacobian[index][1] = (eval_vol_plus.residuals[index]
-                        - eval_vol_minus.residuals[index])
-                        / vol_denominator;
-                }
-                jacobian
-            };
-            let (a00, a01, a11, g0, g1) =
-                assemble_normal_equations(&jacobian, &current.weights, &current.residuals);
-            let damped_a00 = a00 + damping * a00.max(1e-6);
-            let damped_a11 = a11 + damping * a11.max(1e-6);
-            let determinant = damped_a00 * damped_a11 - a01 * a01;
-            if !determinant.is_finite() || determinant.abs() <= 1e-24 {
-                damping *= 5.0;
-                iterations = iteration + 1;
-                if damping > 1e8 {
-                    break;
-                }
-                continue;
-            }
-            let delta_oas = (-g0 * damped_a11 + a01 * g1) / determinant;
-            let delta_vol = (a01 * g0 - damped_a00 * g1) / determinant;
-            if !delta_oas.is_finite() || !delta_vol.is_finite() {
-                damping *= 5.0;
-                iterations = iteration + 1;
-                if damping > 1e8 {
-                    break;
-                }
-                continue;
-            }
-            let trial_oas = (oas + delta_oas).clamp(-0.05, 0.50);
-            let trial_volatility = (volatility + delta_vol).clamp(1e-4, 3.0);
-            let trial = evaluate(trial_oas, trial_volatility)?;
-            iterations = iteration + 1;
-            if trial.weighted_objective < current.weighted_objective {
-                let accepted_oas_step = trial_oas - oas;
-                let accepted_vol_step = trial_volatility - volatility;
-                oas = trial_oas;
-                volatility = trial_volatility;
-                current = trial;
-                damping = (damping * 0.3).max(1e-9);
-                if accepted_oas_step.abs().max(accepted_vol_step.abs()) <= 1e-7
-                    || current.weighted_objective <= 1e-14
-                {
-                    converged = true;
-                    break;
-                }
-            } else {
-                damping *= 5.0;
-                if damping > 1e8 {
-                    break;
-                }
-            }
-        }
-
-        let final_evaluation = if use_ift {
-            current
-        } else {
-            evaluate(oas, volatility)?
+        let min_oas = match objective.oas_shift_mode {
+            OasShiftMode::ParallelRatesAndCredit => -0.05,
+            OasShiftMode::CreditOnly => -market
+                .credit_curve
+                .as_ref()
+                .map_or(0.0, |c| {
+                    c.hazard_rates.iter().copied().fold(f64::INFINITY, f64::min)
+                })
+                .min(0.05),
         };
-        let jacobian = if let Some(rows) = &final_evaluation.jacobian {
-            rows.clone()
-        } else {
-            let oas_plus = (oas + step_size).clamp(-0.05, 0.50);
-            let oas_minus = (oas - step_size).clamp(-0.05, 0.50);
-            let vol_plus = (volatility + step_size).clamp(1e-4, 3.0);
-            let vol_minus = (volatility - step_size).clamp(1e-4, 3.0);
-            let eval_oas_plus = evaluate(oas_plus, volatility)?;
-            let eval_oas_minus = evaluate(oas_minus, volatility)?;
-            let eval_vol_plus = evaluate(oas, vol_plus)?;
-            let eval_vol_minus = evaluate(oas, vol_minus)?;
-            let oas_denominator = (oas_plus - oas_minus).max(1e-12);
-            let vol_denominator = (vol_plus - vol_minus).max(1e-12);
-            let mut jacobian = vec![[0.0_f64; 2]; quotes.len()];
-            for index in 0..quotes.len() {
-                jacobian[index][0] = (eval_oas_plus.residuals[index]
-                    - eval_oas_minus.residuals[index])
-                    / oas_denominator;
-                jacobian[index][1] = (eval_vol_plus.residuals[index]
-                    - eval_vol_minus.residuals[index])
-                    / vol_denominator;
-            }
-            jacobian
+        let settings = JointFitSettings {
+            bounds: [(min_oas, 0.5), (1e-4, 3.0)],
+            prior: [0.0, base_volatility],
+            prior_weight: 0.0,
+            max_iterations: 60,
+            tolerance: 1e-9,
         };
-        let (a00, a01, a11, _, _) = assemble_normal_equations(
-            &jacobian,
-            &final_evaluation.weights,
-            &final_evaluation.residuals,
-        );
-        let trace = a00 + a11;
-        let determinant = a00 * a11 - a01 * a01;
-        let discriminant = (trace * trace - 4.0 * determinant).max(0.0);
-        let mu_max = ((trace + discriminant.sqrt()) * 0.5).max(0.0);
-        let mu_min = ((trace - discriminant.sqrt()) * 0.5).max(0.0);
-        let s_max = mu_max.sqrt();
-        let s_min = mu_min.sqrt();
-        let jacobian_rank = usize::from(s_max > 1e-9) + usize::from(s_min > 1e-7 * s_max.max(1e-9));
-        let condition_number = if s_min > 1e-12 * s_max.max(1e-12) {
-            (s_max / s_min).min(1e12)
-        } else {
-            1e12
-        };
-
-        let regularized_a00 = a00 + 1e-10;
-        let regularized_a11 = a11 + 1e-10;
-        let regularized_determinant = regularized_a00 * regularized_a11 - a01 * a01;
-        let inverse =
-            if regularized_determinant.is_finite() && regularized_determinant.abs() > 1e-24 {
-                [
-                    [
-                        regularized_a11 / regularized_determinant,
-                        -a01 / regularized_determinant,
-                    ],
-                    [
-                        -a01 / regularized_determinant,
-                        regularized_a00 / regularized_determinant,
-                    ],
-                ]
-            } else {
-                [[0.0, 0.0], [0.0, 0.0]]
-            };
-        let mut quote_sensitivity_matrix = [
-            Vec::with_capacity(quotes.len()),
-            Vec::with_capacity(quotes.len()),
-        ];
-        for (index, row) in jacobian.iter().enumerate() {
-            let scaled_oas = row[0] * final_evaluation.weights[index];
-            let scaled_vol = row[1] * final_evaluation.weights[index];
-            quote_sensitivity_matrix[0]
-                .push(inverse[0][0] * scaled_oas + inverse[0][1] * scaled_vol);
-            quote_sensitivity_matrix[1]
-                .push(inverse[1][0] * scaled_oas + inverse[1][1] * scaled_vol);
-        }
-
+        let fit = solve_joint_lm(&evaluate, [0.0, base_volatility], &settings)?;
+        let quote_sensitivity_matrix = joint_quote_sensitivities(
+            &evaluate,
+            &fit,
+            &settings,
+            CbCalibrationHessian::FiniteDifference,
+            &vec![1.0; quotes.len()],
+        )?;
         Ok(JointLmCalibrationReport {
-            oas,
-            volatility,
-            model_prices: final_evaluation.model_prices,
-            residuals: final_evaluation.residuals.clone(),
-            weighted_objective: final_evaluation.weighted_objective,
-            iterations,
-            converged,
+            oas: fit.parameters[0],
+            volatility: fit.parameters[1],
+            model_prices: fit.evaluation.model_prices,
+            residuals: fit.evaluation.residuals.clone(),
+            weighted_objective: fit.evaluation.weighted_objective,
+            iterations: fit.iterations,
+            converged: fit.converged,
             diagnostics: CalibrationDiagnostics {
                 parameter_count: 2,
                 quote_count: quotes.len(),
-                jacobian_rank,
-                condition_number,
-                residuals: final_evaluation.residuals,
+                jacobian_rank: fit.rank,
+                condition_number: fit.condition_number,
+                residuals: fit.evaluation.residuals,
                 message: if use_ift {
                     "simultaneous OAS/volatility IFT Levenberg-Marquardt calibration"
                 } else {
@@ -1048,6 +853,535 @@ impl CbCalibrator {
     ) -> Result<JointCalibrationResult, CbPricingError> {
         Self::joint_two_parameter(contract, market, model, quotes, objective)
     }
+}
+
+/// One instrument/market observation; quote_scale is in the quote's native units.
+#[derive(Clone, Copy, Debug)]
+pub struct CbPanelObservationRow<'a> {
+    pub contract: &'a ResolvedConvertibleBond,
+    pub market: &'a ConvertibleMarketSnapshot,
+    pub quote: CalibrationQuote,
+    pub quote_scale: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CbPanelCalibrationConfig {
+    pub model: CbModel,
+    pub prior_weight: f64,
+    pub prior_oas_shift: f64,
+    pub prior_vol_shift: f64,
+    pub huber_delta: Option<f64>,
+    pub max_iterations: usize,
+    pub tolerance: f64,
+}
+
+impl Default for CbPanelCalibrationConfig {
+    fn default() -> Self {
+        Self {
+            model: CbModel::default(),
+            prior_weight: 0.0,
+            prior_oas_shift: 0.0,
+            prior_vol_shift: 0.0,
+            huber_delta: None,
+            max_iterations: 60,
+            tolerance: 1e-9,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CbPanelCalibrationReport {
+    pub oas_shift: f64,
+    pub volatility_shift: f64,
+    pub converged: bool,
+    pub iterations: usize,
+    pub data_jacobian_rank: usize,
+    pub condition_number: f64,
+    pub repriced_quotes: Vec<f64>,
+    pub standardized_residuals: Vec<f64>,
+    /// Derivatives with respect to native (not standardized) quote targets.
+    pub quote_sensitivities_doas_dy: Vec<f64>,
+    pub quote_sensitivities_dvol_dy: Vec<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CbCalibrationHessian {
+    GaussNewton,
+    /// Difference smooth residual Jacobians and assemble exact loss curvature.
+    /// At a Huber kink use the saturated-side (zero) quote curvature.
+    #[default]
+    FiniteDifference,
+}
+
+/// Fit shared credit-only OAS/hazard and additive volatility-level shifts.
+/// Minimize sum(weight * Huber((model - target) / quote_scale)) plus
+/// prior_weight / 2 * ||shift - prior||². Data rank excludes the prior.
+pub fn calibrate_cb_panel_joint(
+    rows: &[CbPanelObservationRow<'_>],
+    config: &CbPanelCalibrationConfig,
+) -> Result<CbPanelCalibrationReport, CbPricingError> {
+    calibrate_cb_panel_joint_with_hessian(rows, config, CbCalibrationHessian::FiniteDifference)
+}
+
+pub fn calibrate_cb_panel_joint_with_hessian(
+    rows: &[CbPanelObservationRow<'_>],
+    config: &CbPanelCalibrationConfig,
+    hessian: CbCalibrationHessian,
+) -> Result<CbPanelCalibrationReport, CbPricingError> {
+    if rows.is_empty()
+        || !config.prior_weight.is_finite()
+        || config.prior_weight < 0.0
+        || !config.prior_oas_shift.is_finite()
+        || !config.prior_vol_shift.is_finite()
+        || config
+            .huber_delta
+            .is_some_and(|d| !d.is_finite() || d <= 0.0)
+        || config.max_iterations == 0
+        || !config.tolerance.is_finite()
+        || config.tolerance <= 0.0
+    {
+        return Err(CbPricingError::InvalidRequest(
+            "invalid panel calibration inputs".into(),
+        ));
+    }
+    let mut lower = [f64::NEG_INFINITY; 2];
+    for row in rows {
+        validate_joint_quote(&row.quote, &CbCalibrationObjective::default())?;
+        row.market.validate()?;
+        if !row.quote_scale.is_finite() || row.quote_scale <= 0.0 {
+            return Err(CbPricingError::InvalidRequest(
+                "quote_scale must be finite and positive".into(),
+            ));
+        }
+        let min_hazard = row.market.credit_curve.as_ref().map_or(0.0, |c| {
+            c.hazard_rates.iter().copied().fold(f64::INFINITY, f64::min)
+        });
+        lower[0] = lower[0].max(-min_hazard);
+        lower[1] = lower[1].max(-calibration_base_volatility(row.market)?);
+    }
+    let request = calibration_pricing_request(config.model);
+    let weights = rows.iter().map(|r| r.quote.weight).collect::<Vec<_>>();
+    let evaluate = |p: [f64; 2]| -> Result<JointEvaluation, CbPricingError> {
+        let mut values = Vec::with_capacity(rows.len());
+        let mut residuals = Vec::with_capacity(rows.len());
+        for row in rows {
+            let market = apply_oas_shift(row.market, p[0], OasShiftMode::CreditOnly)
+                .with_parallel_vol_shift(p[1])?;
+            // Even OAS-only rows must have a valid contract/market pairing.
+            let price = try_price_cb(row.contract, &market, &request)?.model_price;
+            let value = if row.quote.convention == QuoteConvention::Oas {
+                p[0]
+            } else {
+                model_quote_value_with_market(row.contract, &market, price, row.quote.convention)?
+            };
+            values.push(value);
+            residuals.push((value - row.quote.target) / row.quote_scale);
+        }
+        let jacobian = rows
+            .iter()
+            .all(|row| row.quote.convention == QuoteConvention::Oas)
+            .then(|| {
+                rows.iter()
+                    .map(|row| [row.quote_scale.recip(), 0.0])
+                    .collect()
+            });
+        joint_evaluation(values, residuals, &weights, config.huber_delta, jacobian)
+    };
+    let settings = JointFitSettings {
+        bounds: [(lower[0], f64::INFINITY), (lower[1], f64::INFINITY)],
+        prior: [config.prior_oas_shift, config.prior_vol_shift],
+        prior_weight: config.prior_weight,
+        max_iterations: config.max_iterations,
+        tolerance: config.tolerance,
+    };
+    let fit = solve_joint_lm(&evaluate, settings.prior, &settings)?;
+    let [quote_sensitivities_doas_dy, quote_sensitivities_dvol_dy] = joint_quote_sensitivities(
+        &evaluate,
+        &fit,
+        &settings,
+        hessian,
+        &rows
+            .iter()
+            .map(|r| r.quote_scale.recip())
+            .collect::<Vec<_>>(),
+    )?;
+    Ok(CbPanelCalibrationReport {
+        oas_shift: fit.parameters[0],
+        volatility_shift: fit.parameters[1],
+        converged: fit.converged,
+        iterations: fit.iterations,
+        data_jacobian_rank: fit.rank,
+        condition_number: fit.condition_number,
+        repriced_quotes: fit.evaluation.model_prices,
+        standardized_residuals: fit.evaluation.residuals,
+        quote_sensitivities_doas_dy,
+        quote_sensitivities_dvol_dy,
+    })
+}
+
+struct JointFitSettings {
+    bounds: [(f64, f64); 2],
+    prior: [f64; 2],
+    prior_weight: f64,
+    max_iterations: usize,
+    tolerance: f64,
+}
+
+struct JointFit {
+    parameters: [f64; 2],
+    evaluation: JointEvaluation,
+    jacobian: Vec<[f64; 2]>,
+    iterations: usize,
+    converged: bool,
+    rank: usize,
+    condition_number: f64,
+}
+
+// Sort scalar contributions, not observations: reports retain caller order,
+// while every reduction and therefore every solver decision is order invariant.
+fn ordered_sum(values: impl Iterator<Item = f64>) -> f64 {
+    let mut values = values.collect::<Vec<_>>();
+    values.sort_by(|a, b| a.abs().total_cmp(&b.abs()).then(a.total_cmp(b)));
+    values.into_iter().sum()
+}
+
+fn joint_evaluation(
+    model_prices: Vec<f64>,
+    residuals: Vec<f64>,
+    base_weights: &[f64],
+    huber: Option<f64>,
+    jacobian: Option<Vec<[f64; 2]>>,
+) -> Result<JointEvaluation, CbPricingError> {
+    let mut weights = Vec::with_capacity(residuals.len());
+    let mut curvature_weights = Vec::with_capacity(residuals.len());
+    let weighted_objective = ordered_sum(residuals.iter().zip(base_weights).map(|(&r, &w)| {
+        let outside = huber.is_some_and(|d| r.abs() > d);
+        weights.push(if outside {
+            w * huber.unwrap() / r.abs()
+        } else {
+            w
+        });
+        // At the Huber kink use the saturated-side curvature (zero): the
+        // ordinary two-sided IFT derivative is not defined there.
+        let kink = huber.is_some_and(|d| (r.abs() - d).abs() <= 1e-11);
+        curvature_weights.push(if outside || kink { 0.0 } else { w });
+        w * if outside {
+            let d = huber.unwrap();
+            d * (r.abs() - 0.5 * d)
+        } else {
+            0.5 * r * r
+        }
+    }));
+    if !weighted_objective.is_finite()
+        || model_prices
+            .iter()
+            .chain(&residuals)
+            .chain(&weights)
+            .any(|v| !v.is_finite())
+    {
+        return Err(CbPricingError::NonFiniteResult);
+    }
+    Ok(JointEvaluation {
+        jacobian,
+        model_prices,
+        residuals,
+        weights,
+        curvature_weights,
+        weighted_objective,
+    })
+}
+
+fn joint_jacobian(
+    evaluate: &impl Fn([f64; 2]) -> Result<JointEvaluation, CbPricingError>,
+    p: [f64; 2],
+    evaluation: &JointEvaluation,
+    settings: &JointFitSettings,
+) -> Result<Vec<[f64; 2]>, CbPricingError> {
+    if let Some(jacobian) = &evaluation.jacobian {
+        return Ok(jacobian.clone());
+    }
+    let mut jacobian = vec![[0.0; 2]; evaluation.residuals.len()];
+    for k in 0..2 {
+        let step = 1e-5 * (1.0 + p[k].abs());
+        let mut up = p;
+        let mut down = p;
+        up[k] = (p[k] + step).min(settings.bounds[k].1);
+        down[k] = (p[k] - step).max(settings.bounds[k].0);
+        let high = evaluate(up)?;
+        let low = evaluate(down)?;
+        for (i, row) in jacobian.iter_mut().enumerate() {
+            row[k] = (high.residuals[i] - low.residuals[i]) / (up[k] - down[k]);
+        }
+    }
+    if jacobian.iter().flatten().any(|v| !v.is_finite()) {
+        return Err(CbPricingError::NonFiniteResult);
+    }
+    Ok(jacobian)
+}
+
+/// Weighted Q-by-2 QR followed by a scaled 2-by-2 SVD. The small singular
+/// value comes from det(R)/sigma_max, avoiding subtraction of Gram eigenvalues.
+fn jacobian_spectrum(jacobian: &[[f64; 2]], weights: &[f64]) -> (usize, f64) {
+    let mut rows = jacobian
+        .iter()
+        .zip(weights)
+        .map(|(r, w)| [r[0] * w.sqrt(), r[1] * w.sqrt()])
+        .collect::<Vec<_>>();
+    rows.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    let scale = rows.iter().flatten().map(|v| v.abs()).fold(0.0, f64::max);
+    if scale == 0.0 {
+        return (0, f64::INFINITY);
+    }
+    let (mut a, mut b, mut c) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for row in rows {
+        let x = row[0] / scale;
+        let y = row[1] / scale;
+        let norm = a.hypot(x);
+        let (cos, sin) = if norm > 0.0 {
+            (a / norm, x / norm)
+        } else {
+            (1.0, 0.0)
+        };
+        let tail = -sin * b + cos * y;
+        b = cos * b + sin * y;
+        a = norm;
+        c = c.hypot(tail);
+    }
+    let trace = a * a + b * b + c * c;
+    let largest = (0.5 * (trace + (a * a + b * b - c * c).hypot(2.0 * b * c))).sqrt();
+    let smallest = if largest > 0.0 {
+        (a * c).abs() / largest
+    } else {
+        0.0
+    };
+    let rank = usize::from(largest > 0.0) + usize::from(smallest > 1e-7 * largest);
+    let condition = if rank == 2 && smallest > 1e-14 * largest {
+        largest / smallest
+    } else {
+        f64::INFINITY
+    };
+    (rank, condition)
+}
+
+fn underidentified(rank: usize) -> CbPricingError {
+    CbPricingError::InvalidRequest(format!(
+        "underidentified joint calibration: data_jacobian_rank={rank}; require independent observations (e.g. CB + OAS) or a positive panel prior_weight"
+    ))
+}
+
+fn joint_normal(
+    e: &JointEvaluation,
+    j: &[[f64; 2]],
+    p: [f64; 2],
+    s: &JointFitSettings,
+) -> ([f64; 3], [f64; 2]) {
+    let (a, b, c, g0, g1) = assemble_normal_equations(j, &e.weights, &e.residuals);
+    (
+        [a + s.prior_weight, b, c + s.prior_weight],
+        [
+            g0 + s.prior_weight * (p[0] - s.prior[0]),
+            g1 + s.prior_weight * (p[1] - s.prior[1]),
+        ],
+    )
+}
+
+fn bound_active(p: [f64; 2], g: [f64; 2], s: &JointFitSettings) -> [bool; 2] {
+    std::array::from_fn(|k| {
+        (p[k] <= s.bounds[k].0 + 1e-10 && g[k] >= 0.0)
+            || (p[k] >= s.bounds[k].1 - 1e-10 && g[k] <= 0.0)
+    })
+}
+
+fn solve_two(h: [f64; 3], rhs: [f64; 2], active: [bool; 2]) -> Option<[f64; 2]> {
+    let [a, b, c] = h;
+    let result = match active {
+        [true, true] => [0.0, 0.0],
+        [true, false] if c > 0.0 => [0.0, rhs[1] / c],
+        [false, true] if a > 0.0 => [rhs[0] / a, 0.0],
+        [false, false] => {
+            let det = a * c - b * b;
+            if a <= 0.0 || c <= 0.0 || det <= 0.0 {
+                return None;
+            }
+            [
+                (c * rhs[0] - b * rhs[1]) / det,
+                (a * rhs[1] - b * rhs[0]) / det,
+            ]
+        }
+        _ => return None,
+    };
+    result.iter().all(|v| v.is_finite()).then_some(result)
+}
+
+fn solve_joint_lm(
+    evaluate: &impl Fn([f64; 2]) -> Result<JointEvaluation, CbPricingError>,
+    initial: [f64; 2],
+    settings: &JointFitSettings,
+) -> Result<JointFit, CbPricingError> {
+    let clamp = |p: [f64; 2]| {
+        std::array::from_fn(|k| p[k].clamp(settings.bounds[k].0, settings.bounds[k].1))
+    };
+    let objective = |e: &JointEvaluation, p: [f64; 2]| {
+        e.weighted_objective
+            + 0.5
+                * settings.prior_weight
+                * ((p[0] - settings.prior[0]).powi(2) + (p[1] - settings.prior[1]).powi(2))
+    };
+    let mut p = clamp(initial);
+    let mut evaluation = evaluate(p)?;
+    let mut damping = 1e-3;
+    let mut converged = false;
+    let mut iterations = 0;
+    for iteration in 0..settings.max_iterations {
+        let jacobian = joint_jacobian(evaluate, p, &evaluation, settings)?;
+        let (rank, _) = jacobian_spectrum(&jacobian, &evaluation.weights);
+        if rank < 2 && settings.prior_weight == 0.0 {
+            return Err(underidentified(rank));
+        }
+        let (h, g) = joint_normal(&evaluation, &jacobian, p, settings);
+        let active = bound_active(p, g, settings);
+        let gradient = (0..2)
+            .map(|k| {
+                if active[k] {
+                    0.0
+                } else {
+                    g[k].abs() / h[2 * k].sqrt().max(1e-12)
+                }
+            })
+            .fold(0.0, f64::max);
+        if gradient <= settings.tolerance {
+            converged = true;
+            break;
+        }
+        let damped = [
+            h[0] + damping * h[0].max(1e-6),
+            h[1],
+            h[2] + damping * h[2].max(1e-6),
+        ];
+        iterations = iteration + 1;
+        if let Some(step) = solve_two(damped, [-g[0], -g[1]], active) {
+            let trial_p = clamp([p[0] + step[0], p[1] + step[1]]);
+            if let Ok(trial) = evaluate(trial_p) {
+                let trial_objective = objective(&trial, trial_p);
+                let current_objective = objective(&evaluation, p);
+                let improves = if trial_objective == current_objective {
+                    // A final Newton correction can improve stationarity even
+                    // when the objective decrease is below one floating ULP.
+                    let trial_j = joint_jacobian(evaluate, trial_p, &trial, settings)?;
+                    let (trial_h, trial_g) = joint_normal(&trial, &trial_j, trial_p, settings);
+                    let trial_active = bound_active(trial_p, trial_g, settings);
+                    (0..2)
+                        .map(|k| {
+                            if trial_active[k] {
+                                0.0
+                            } else {
+                                trial_g[k].abs() / trial_h[2 * k].sqrt().max(1e-12)
+                            }
+                        })
+                        .fold(0.0, f64::max)
+                        < gradient
+                } else {
+                    trial_objective < current_objective
+                };
+                if improves {
+                    p = trial_p;
+                    evaluation = trial;
+                    damping = (damping * 0.2).max(1e-12);
+                    continue;
+                }
+            }
+        }
+        damping *= 5.0;
+        if damping > 1e12 {
+            break;
+        }
+    }
+    // Never return residuals from a different parameter pair or frozen anchor.
+    let evaluation = evaluate(p)?;
+    let jacobian = joint_jacobian(evaluate, p, &evaluation, settings)?;
+    let (rank, condition_number) = jacobian_spectrum(&jacobian, &evaluation.weights);
+    if rank < 2 && settings.prior_weight == 0.0 {
+        return Err(underidentified(rank));
+    }
+    let (h, g) = joint_normal(&evaluation, &jacobian, p, settings);
+    let active = bound_active(p, g, settings);
+    converged |=
+        (0..2).all(|k| active[k] || g[k].abs() <= settings.tolerance * h[2 * k].sqrt().max(1e-12));
+    Ok(JointFit {
+        parameters: p,
+        evaluation,
+        jacobian,
+        iterations,
+        converged,
+        rank,
+        condition_number,
+    })
+}
+
+fn joint_quote_sensitivities(
+    evaluate: &impl Fn([f64; 2]) -> Result<JointEvaluation, CbPricingError>,
+    fit: &JointFit,
+    settings: &JointFitSettings,
+    mode: CbCalibrationHessian,
+    quote_scales_inverse: &[f64],
+) -> Result<[Vec<f64>; 2], CbPricingError> {
+    let p = fit.parameters;
+    let e = &fit.evaluation;
+    let j = &fit.jacobian;
+    // Use the constrained branch at a bound, including zero-gradient fits.
+    let active = std::array::from_fn(|k| {
+        p[k] <= settings.bounds[k].0 + 1e-10 || p[k] >= settings.bounds[k].1 - 1e-10
+    });
+    let (a, b, c, _, _) = assemble_normal_equations(j, &e.curvature_weights, &e.residuals);
+    let mut h = [a + settings.prior_weight, b, c + settings.prior_weight];
+    if mode == CbCalibrationHessian::FiniteDifference
+        && e.residuals
+            .iter()
+            .any(|r| r.abs() > settings.tolerance.max(1e-7))
+    {
+        let mut columns = [[0.0; 2]; 2];
+        for k in 0..2 {
+            if active[k] {
+                continue;
+            }
+            let step = 1e-4 * (1.0 + p[k].abs());
+            let mut up = p;
+            let mut down = p;
+            up[k] = (p[k] + step).min(settings.bounds[k].1);
+            down[k] = (p[k] - step).max(settings.bounds[k].0);
+            let high = evaluate(up)?;
+            let low = evaluate(down)?;
+            let high_j = joint_jacobian(evaluate, up, &high, settings)?;
+            let low_j = joint_jacobian(evaluate, down, &low, settings)?;
+            for i in 0..2 {
+                // Differentiate the smooth residual Jacobian, not the Huber
+                // gradient: its stencil may cross a different loss regime.
+                columns[k][i] = ordered_sum((0..j.len()).map(|row| {
+                    e.weights[row] * e.residuals[row] * (high_j[row][i] - low_j[row][i])
+                        / (up[k] - down[k])
+                }));
+            }
+        }
+        if !active[0] {
+            h[0] += columns[0][0];
+        }
+        if !active[1] {
+            h[2] += columns[1][1];
+        }
+        if !active[0] && !active[1] {
+            h[1] += 0.5 * (columns[0][1] + columns[1][0]);
+        }
+    }
+    let mut result = [Vec::with_capacity(j.len()), Vec::with_capacity(j.len())];
+    for (i, row) in j.iter().enumerate() {
+        let w = e.curvature_weights[i] * quote_scales_inverse[i];
+        let sensitivity = solve_two(h, [w * row[0], w * row[1]], active).ok_or_else(|| {
+            CbPricingError::Solver("singular calibration sensitivity Hessian".into())
+        })?;
+        result[0].push(sensitivity[0]);
+        result[1].push(sensitivity[1]);
+    }
+    Ok(result)
 }
 
 pub fn model_quote_value(
@@ -1157,19 +1491,19 @@ fn assemble_normal_equations(
     weights: &[f64],
     residuals: &[f64],
 ) -> (f64, f64, f64, f64, f64) {
-    let mut a00 = 0.0;
-    let mut a01 = 0.0;
-    let mut a11 = 0.0;
-    let mut g0 = 0.0;
-    let mut g1 = 0.0;
-    for ((row, weight), residual) in jacobian.iter().zip(weights.iter()).zip(residuals.iter()) {
-        a00 += weight * row[0] * row[0];
-        a01 += weight * row[0] * row[1];
-        a11 += weight * row[1] * row[1];
-        g0 += weight * row[0] * residual;
-        g1 += weight * row[1] * residual;
-    }
-    (a00, a01, a11, g0, g1)
+    let sum =
+        |column: usize| {
+            ordered_sum(jacobian.iter().zip(weights).zip(residuals).map(
+                |((row, w), r)| match column {
+                    0 => w * row[0] * row[0],
+                    1 => w * row[0] * row[1],
+                    2 => w * row[1] * row[1],
+                    3 => w * row[0] * r,
+                    _ => w * row[1] * r,
+                },
+            ))
+        };
+    (sum(0), sum(1), sum(2), sum(3), sum(4))
 }
 
 fn robust_weighted_residual(
@@ -1227,15 +1561,23 @@ pub fn apply_oas_shift(
     bumped
 }
 
+fn calibration_base_volatility(market: &ConvertibleMarketSnapshot) -> Result<f64, CbPricingError> {
+    market
+        .equity_surface
+        .as_ref()
+        .map(|surface| surface.flat_volatility)
+        .ok_or_else(|| {
+            CbPricingError::Market(crate::errors::CbMarketError::MissingMarketInput(
+                "equity volatility".into(),
+            ))
+        })
+}
+
 fn bump_volatility(
     market: &ConvertibleMarketSnapshot,
     volatility: f64,
-) -> ConvertibleMarketSnapshot {
-    let mut bumped = market.clone();
-    if let Some(surface) = &mut bumped.equity_surface {
-        surface.flat_volatility = volatility.max(0.0);
-    }
-    bumped
+) -> Result<ConvertibleMarketSnapshot, CbPricingError> {
+    Ok(market.with_parallel_vol_shift(volatility - calibration_base_volatility(market)?)?)
 }
 
 fn solve_bracketed_1d_calibration<F>(
@@ -1247,15 +1589,47 @@ fn solve_bracketed_1d_calibration<F>(
 where
     F: FnMut(f64) -> f64,
 {
-    let low = objective(lower_bound);
-    let high = objective(upper_bound);
+    let mut lower_bound = lower_bound;
+    let mut upper_bound = upper_bound;
+    let mut low = objective(lower_bound);
+    let mut high = objective(upper_bound);
     if !low.is_finite() || !high.is_finite() {
         return Err(CbPricingError::Solver(non_finite_message.into()));
     }
     if low * high > 0.0 {
-        return Err(CbPricingError::Solver(
-            "target quote lies outside calibration bracket".into(),
-        ));
+        // Credit/volatility directions need not be globally monotone. Search
+        // ordered interior knots and retain the tightest sign-changing pair.
+        let mut knots = vec![
+            -0.25, -0.10, -0.05, -0.02, 0.0, 0.01, 0.02, 0.05, 0.10, 0.20, 0.35,
+        ];
+        knots.extend(
+            [0.05, 0.15, 0.3, 0.5, 0.7, 0.85]
+                .map(|fraction| lower_bound + fraction * (upper_bound - lower_bound)),
+        );
+        knots.retain(|x| *x > lower_bound && *x < upper_bound);
+        knots.push(upper_bound);
+        knots.sort_by(f64::total_cmp);
+        knots.dedup();
+        let mut previous = (lower_bound, low);
+        let mut bracket = None;
+        for x in knots {
+            let y = if x == upper_bound { high } else { objective(x) };
+            if !y.is_finite() {
+                return Err(CbPricingError::Solver(non_finite_message.into()));
+            }
+            if y == 0.0 {
+                return Ok((x, y, y));
+            }
+            if previous.1.signum() != y.signum()
+                && bracket.is_none_or(|(a, b, _, _)| x - previous.0 < b - a)
+            {
+                bracket = Some((previous.0, x, previous.1, y));
+            }
+            previous = (x, y);
+        }
+        (lower_bound, upper_bound, low, high) = bracket.ok_or_else(|| {
+            CbPricingError::Solver("target quote lies outside calibration bracket".into())
+        })?;
     }
     let parameter = brent_solve(objective, lower_bound, upper_bound, 1e-10, 200)
         .map_err(|error| CbPricingError::Solver(error.to_string()))?;
@@ -1352,16 +1726,36 @@ pub fn calibrate_afv_joint_vol_hazard_with_ift(
             vol,
         )
     };
-    let evaluate = |market: &ConvertibleMarketSnapshot| {
-        price_afv_pde_with_ift_greeks_and_bond_vega(
+    let evaluate = |market: &ConvertibleMarketSnapshot| -> Result<_, CbPricingError> {
+        let diagnostics = DiagnosticsRequest {
+            include_convergence: false,
+            ..Default::default()
+        };
+        let (mut ift, mut bond_vega, mut solves) = price_afv_pde_with_ift_greeks_and_bond_vega(
             contract,
             market,
             &config.afv_config,
-            &DiagnosticsRequest {
-                include_convergence: false,
-                ..Default::default()
-            },
-        )
+            &diagnostics,
+        )?;
+        // The PDE's flat-vol tangent does not differentiate smile parameters.
+        if config.afv_config.use_volatility_smile && market.equity_smile.is_some() {
+            let high_market = market.with_parallel_vol_shift(1e-4)?;
+            let low_market = market.with_parallel_vol_shift(-1e-4)?;
+            let span = high_market.equity_surface.as_ref().unwrap().flat_volatility
+                - low_market.equity_surface.as_ref().unwrap().flat_volatility;
+            let high = crate::afv::price_afv_pde(
+                contract,
+                &high_market,
+                &config.afv_config,
+                &diagnostics,
+            )?;
+            let low =
+                crate::afv::price_afv_pde(contract, &low_market, &config.afv_config, &diagnostics)?;
+            ift.vega = (high.total_price - low.total_price) / span;
+            bond_vega = (high.bond_floor - low.bond_floor) / span;
+            solves += 2;
+        }
+        Ok((ift, bond_vega, solves))
     };
     let residuals = |ift: &AfvPdeIftGreeksReport| {
         [
@@ -1372,7 +1766,7 @@ pub fn calibrate_afv_joint_vol_hazard_with_ift(
     let converged = |r: [f64; 2]| r[0].abs().max(r[1].abs()) <= config.tolerance;
     let mut vol = base_vol.clamp(config.min_volatility, config.max_volatility);
     let mut hazard = 0.0_f64.clamp(config.min_hazard_shift, config.max_hazard_shift);
-    let mut calibrated_market = candidate_market(vol, hazard);
+    let mut calibrated_market = candidate_market(vol, hazard)?;
     let (mut current_ift, mut current_bond_vega, mut pde_solves) = evaluate(&calibrated_market)?;
     let mut r = residuals(&current_ift);
     let mut iterations = 0;
@@ -1402,7 +1796,7 @@ pub fn calibrate_afv_joint_vol_hazard_with_ift(
         }
         let trial_vol = (vol + dv).clamp(config.min_volatility, config.max_volatility);
         let trial_hazard = (hazard + dh).clamp(config.min_hazard_shift, config.max_hazard_shift);
-        let trial_market = candidate_market(trial_vol, trial_hazard);
+        let trial_market = candidate_market(trial_vol, trial_hazard)?;
         let (trial, trial_bond_vega, trial_solves) = evaluate(&trial_market)?;
         pde_solves += trial_solves;
         let trial_r = residuals(&trial);
@@ -1430,4 +1824,45 @@ pub fn calibrate_afv_joint_vol_hazard_with_ift(
         pde_solves,
         converged: converged(r),
     })
+}
+
+#[cfg(test)]
+mod audit_regressions {
+    use super::*;
+
+    #[test]
+    fn singular_value_condition_is_scale_invariant() {
+        for scale in [1e-20, 1.0, 1e20] {
+            for weight in [1e-20, 1.0, 1e20] {
+                let (rank, condition) =
+                    jacobian_spectrum(&[[scale, 0.0], [0.0, scale]], &[weight; 2]);
+                assert_eq!(rank, 2);
+                assert_eq!(condition, 1.0);
+            }
+        }
+        assert_eq!(
+            jacobian_spectrum(&[[0.0; 2]; 2], &[1.0; 2]),
+            (0, f64::INFINITY)
+        );
+        assert_eq!(jacobian_spectrum(&[[1.0, 0.0]], &[1.0]), (1, f64::INFINITY));
+    }
+
+    #[test]
+    fn huber_kink_declares_saturated_directional_curvature() {
+        let e = joint_evaluation(vec![1.0], vec![-1.0], &[1.0], Some(1.0), None).unwrap();
+        assert_eq!(e.weights, vec![1.0]);
+        assert_eq!(e.curvature_weights, vec![0.0]);
+    }
+
+    #[test]
+    fn nonmonotone_calibration_finds_an_interior_bracket() {
+        let (root, _, _) = solve_bracketed_1d_calibration(
+            &mut |x| (x - 0.012) * (x - 0.3),
+            -0.5,
+            0.5,
+            "non-finite",
+        )
+        .unwrap();
+        assert!((root - 0.012).abs() < 1e-10);
+    }
 }

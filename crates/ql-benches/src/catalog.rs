@@ -26421,6 +26421,7 @@ fn ccb_afv_benchmark_inputs() -> (ccb::ResolvedConvertibleBond, ccb::Convertible
             fixing_date: None,
         }],
         conversion: ccb::ConversionTerms {
+            exchangeable_dividend_rule: Default::default(),
             window_start: date(2024, 2, 1),
             window_end: date(2024, 12, 31),
             initial_ratio: 10.0,

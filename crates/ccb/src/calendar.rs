@@ -265,7 +265,7 @@ impl ChinaExchangeCalendar {
             Venue::Szse => TradingSession::szse_default(),
             Venue::Cibm => TradingSession::default(),
         };
-        let mut calendar = Self::from_version(CalendarVersion {
+        let version = CalendarVersion {
             id: format!("CN-{}-2024-v1", venue.code()),
             venue,
             valid_from: Date::from_ymd(2024, 1, 1)
@@ -276,9 +276,12 @@ impl ChinaExchangeCalendar {
                 .map_err(|e| CbContractError::Calendar(e.to_string()))?,
             revision: 1,
             source: "released-embedded".into(),
-        })?;
-        calendar.session = session;
-        Ok(calendar)
+        };
+        let holidays = released_holidays_2012_2026()
+            .into_iter()
+            .filter(|date| *date >= version.valid_from && *date <= version.valid_to)
+            .collect::<Vec<_>>();
+        Self::from_released_snapshot_with_session(version, &holidays, &[], session)
     }
 
     fn exchange_2026(venue: Venue) -> Result<Self, CbContractError> {

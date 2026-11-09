@@ -6,8 +6,30 @@ pub struct VarianceGamma<T: Real> {
     pub nu: T,
     pub theta: T,
 }
+impl<T: Real> VarianceGamma<T> {
+    /// Validate the VG parameters and the stock's finite first exponential moment.
+    pub fn validate_martingale_domain(&self) -> Result<(), &'static str> {
+        if [self.sigma, self.nu, self.theta]
+            .iter()
+            .any(|x| !x.val().is_finite())
+        {
+            return Err("VG parameters must be finite");
+        }
+        if self.sigma.val() < 0.0 || self.nu.val() < 0.0 {
+            return Err("VG requires sigma >= 0 and nu >= 0");
+        }
+        let moment =
+            (T::one() - self.theta * self.nu - self.sigma * self.sigma * self.nu * 0.5).val();
+        if !moment.is_finite() || moment <= 0.0 {
+            return Err("VG martingale requires 1 - theta*nu - sigma^2*nu/2 > 0");
+        }
+        Ok(())
+    }
+}
 impl<T: Real> LevyModel<T> for VarianceGamma<T> {
     fn martingale_compensator(&self) -> T {
+        self.validate_martingale_domain()
+            .expect("invalid VG martingale domain");
         if self.nu.val().abs() < 1e-10 {
             // Taylor expansion of log(1-nu*theta-nu*sigma²/2)/nu;
             // retaining nu terms keeps the VG->Black limit differentiable.

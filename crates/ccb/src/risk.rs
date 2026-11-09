@@ -16,7 +16,7 @@ use crate::lattice::{TfLatticeConfig, WillowTreeConfig, price_tf_lattice, price_
 use crate::lsmc::{LsmcConfig, price_lsmc_cb};
 use crate::market::{ConvertibleMarketSnapshot, CurveSnapshot, EquityVolSnapshot};
 use crate::resolve::{ResolvedConvertibleBond, ResolvedEventGrid, resolve_contract};
-use crate::state::apply_corporate_action_terms;
+use crate::state::{EventStateKey, apply_corporate_action_terms};
 use ql_ad::{Dual, Dual2, Real};
 use ql_credit::SurvivalProbabilityCurve;
 use ql_curves::DiscountCurve;
@@ -72,6 +72,8 @@ pub struct CbFeatureRecord {
     pub put_active: bool,
     pub reset_active: bool,
     pub event_state_version: String,
+    #[serde(default)]
+    pub event_state_key: Option<EventStateKey>,
     pub trusted_model_price: f64,
     pub trusted_bond_floor: f64,
     pub trusted_equity_value: f64,
@@ -80,6 +82,8 @@ pub struct CbFeatureRecord {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CbSurrogateDataset {
     pub event_state_version: String,
+    #[serde(default)]
+    pub event_state_key: Option<EventStateKey>,
     pub spot_bounds: (f64, f64),
     pub vol_bounds: (f64, f64),
     pub rate_bounds: (f64, f64),
@@ -91,6 +95,8 @@ pub struct CbSurrogateDataset {
 pub struct CbChebyshevSurrogate {
     pub model_version: String,
     pub event_state_version: String,
+    #[serde(default)]
+    pub event_state_key: Option<EventStateKey>,
     pub max_degree: usize,
     pub spot_bounds: (f64, f64),
     pub vol_bounds: (f64, f64),
@@ -196,8 +202,16 @@ pub struct Greeks {
     pub vega: f64,
     pub theta: f64,
     pub rho: f64,
+    /// Derivative per unit hazard, not per basis point.
     pub cs01: f64,
     pub key_rate_dv01: Vec<f64>,
+}
+
+impl Greeks {
+    /// Price change for a one-basis-point parallel hazard shift.
+    pub fn cs01_per_bp(&self) -> f64 {
+        self.cs01 * 1e-4
+    }
 }
 
 impl Default for Greeks {
@@ -657,6 +671,7 @@ fn price_and_extended_cb_greeks(
     no_risk_request.diagnostics.include_probabilities = false;
     no_risk_request.diagnostics.include_lattice_summary = false;
     let credit_bump = request.risk.credit_bump.abs().max(1e-8);
+    let credit_down = parallel_credit_down_bump(market, credit_bump);
     let up_credit = price_without_risk(
         contract,
         &bump_credit(market, credit_bump),
@@ -664,13 +679,13 @@ fn price_and_extended_cb_greeks(
     )?;
     let down_credit = price_without_risk(
         contract,
-        &bump_credit(market, -credit_bump),
+        &bump_credit(market, -credit_down),
         &no_risk_request,
     )?;
     // Credit sensitivity is conventionally reported as the loss in value for
     // a one-unit increase in hazard/spread, hence the non-positive sign even
     // when a backend's raw bump orientation is reversed.
-    let omicron_credit = -((up_credit - down_credit).abs() / (2.0 * credit_bump));
+    let omicron_credit = -((up_credit - down_credit).abs() / (credit_bump + credit_down));
     let recovery_bump = credit_bump.min(0.25);
     let up_recovery = price_without_risk(
         contract,
@@ -682,7 +697,8 @@ fn price_and_extended_cb_greeks(
         &bump_recovery(market, -recovery_bump),
         &no_risk_request,
     )?;
-    let upsilon_recovery = (up_recovery - down_recovery) / (2.0 * recovery_bump);
+    let upsilon_recovery =
+        (up_recovery - down_recovery) / recovery_bump_span(market, recovery_bump);
     let borrow_bump = request.risk.rate_bump.abs().max(1e-8);
     let phi_dividend_borrow = if market.borrow_curve.is_some() {
         let up = price_without_risk(
@@ -783,11 +799,10 @@ pub fn evaluate_cb_scenario_matrix(
     for &spot_shock_relative in spot_shocks_relative {
         for &credit_spread_shock_bps in credit_spread_shocks_bps {
             let shocked_spot = market.spot * (1.0 + spot_shock_relative);
-            let mut shocked_market = market.clone();
+            let mut shocked_market = market.with_parallel_vol_shift(vol_shock_abs)?;
             shocked_market.spot = shocked_spot;
             if let Some(surface) = &mut shocked_market.equity_surface {
                 surface.spot = shocked_spot;
-                surface.flat_volatility = (surface.flat_volatility + vol_shock_abs).max(0.0);
             }
             let credit_bump = credit_spread_shock_bps * 1e-4;
             shocked_market = bump_credit(&shocked_market, credit_bump);
@@ -917,7 +932,7 @@ pub fn evaluate_bucketed_credit_cs01(
         sum_key_rate_cs01: key_rate_cs01.iter().sum(),
         key_rate_cs01,
         parallel_cs01,
-        recovery_upsilon: (up_recovery - down_recovery) / (2.0 * recovery_bump),
+        recovery_upsilon: (up_recovery - down_recovery) / recovery_bump_span(market, recovery_bump),
     })
 }
 
@@ -2283,53 +2298,76 @@ fn bump_greeks(
         },
         ..*request
     };
-    let up_spot = price_without_risk(
-        contract,
-        &bump_spot(market, request.risk.spot_bump),
-        &base_request,
-    )?;
-    let down_spot = price_without_risk(
-        contract,
-        &bump_spot(market, -request.risk.spot_bump),
-        &base_request,
-    )?;
-    let spot_step = market.spot * request.risk.spot_bump.abs().max(1e-8);
+    let require_span = |span: f64, name: &str| {
+        if span.is_finite() && span > 0.0 {
+            Ok(())
+        } else {
+            Err(CbPricingError::InvalidRequest(format!(
+                "{name} bump has no finite positive realized span"
+            )))
+        }
+    };
+    let spot_up_market = bump_spot(market, request.risk.spot_bump);
+    let spot_down_market = bump_spot(market, -request.risk.spot_bump);
+    let spot_span = spot_up_market.spot - spot_down_market.spot;
+    require_span(spot_span, "spot")?;
+    let up_spot = price_without_risk(contract, &spot_up_market, &base_request)?;
+    let down_spot = price_without_risk(contract, &spot_down_market, &base_request)?;
+    let spot_step = 0.5 * spot_span;
     let delta = (up_spot - down_spot) / (2.0 * spot_step);
     let gamma = (up_spot - 2.0 * base + down_spot) / (spot_step * spot_step);
-    let up_vol = price_without_risk(
-        contract,
-        &bump_vol(market, request.risk.vol_bump),
-        &base_request,
-    )?;
-    let down_vol = price_without_risk(
-        contract,
-        &bump_vol(market, -request.risk.vol_bump),
-        &base_request,
-    )?;
-    let vega = (up_vol - down_vol) / (2.0 * request.risk.vol_bump.abs().max(1e-8));
-    let rate_denom = 2.0 * request.risk.rate_bump.abs().max(1e-8);
-    let up_rate = price_without_risk(
-        contract,
-        &bump_discount(market, request.risk.rate_bump),
-        &base_request,
-    )?;
-    let down_rate = price_without_risk(
-        contract,
-        &bump_discount(market, -request.risk.rate_bump),
-        &base_request,
-    )?;
+    let vol_up_market = market.with_parallel_vol_shift(request.risk.vol_bump)?;
+    let vol_down_market = market.with_parallel_vol_shift(-request.risk.vol_bump)?;
+    let vol_span = vol_up_market
+        .equity_surface
+        .as_ref()
+        .unwrap()
+        .flat_volatility
+        - vol_down_market
+            .equity_surface
+            .as_ref()
+            .unwrap()
+            .flat_volatility;
+    require_span(vol_span, "volatility")?;
+    let up_vol = price_without_risk(contract, &vol_up_market, &base_request)?;
+    let down_vol = price_without_risk(contract, &vol_down_market, &base_request)?;
+    let vega = (up_vol - down_vol) / vol_span;
+    let rate_denom = 2.0 * request.risk.rate_bump;
+    let rate_up_market = bump_discount(market, request.risk.rate_bump);
+    let rate_down_market = bump_discount(market, -request.risk.rate_bump);
+    let discount_span = rate_down_market
+        .discount_curve
+        .discounts
+        .iter()
+        .zip(&rate_up_market.discount_curve.discounts)
+        .map(|(down, up)| down - up)
+        .fold(0.0, f64::max);
+    require_span(discount_span, "rate")?;
+    let up_rate = price_without_risk(contract, &rate_up_market, &base_request)?;
+    let down_rate = price_without_risk(contract, &rate_down_market, &base_request)?;
     let rho = (up_rate - down_rate) / rate_denom;
-    let up_credit = price_without_risk(
-        contract,
-        &bump_credit(market, request.risk.credit_bump),
-        &base_request,
-    )?;
-    let down_credit = price_without_risk(
-        contract,
-        &bump_credit(market, -request.risk.credit_bump),
-        &base_request,
-    )?;
-    let cs01 = (up_credit - down_credit) / (2.0 * request.risk.credit_bump.abs().max(1e-8));
+    let credit_down = parallel_credit_down_bump(market, request.risk.credit_bump);
+    let credit_up_market = bump_credit(market, request.risk.credit_bump);
+    let credit_down_market = bump_credit(market, -credit_down);
+    let credit_span = credit_up_market
+        .credit_curve
+        .as_ref()
+        .unwrap()
+        .hazard_rates
+        .iter()
+        .zip(
+            &credit_down_market
+                .credit_curve
+                .as_ref()
+                .unwrap()
+                .hazard_rates,
+        )
+        .map(|(up, down)| up - down)
+        .fold(0.0, f64::max);
+    require_span(credit_span, "credit")?;
+    let up_credit = price_without_risk(contract, &credit_up_market, &base_request)?;
+    let down_credit = price_without_risk(contract, &credit_down_market, &base_request)?;
+    let cs01 = (up_credit - down_credit) / (request.risk.credit_bump + credit_down);
     let theta = theta_reprice(
         contract,
         market,
@@ -2356,6 +2394,13 @@ fn bump_greeks(
             Ok((up - down) / rate_denom * 1e-4)
         })
         .collect::<Result<Vec<_>, CbPricingError>>()?;
+    if [delta, gamma, vega, theta, rho, cs01]
+        .iter()
+        .chain(key_rate_dv01.iter())
+        .any(|value| !value.is_finite())
+    {
+        return Err(CbPricingError::NonFiniteResult);
+    }
     Ok(Greeks {
         delta,
         gamma,
@@ -2524,6 +2569,7 @@ pub fn extract_cb_feature_record(
         put_active,
         reset_active,
         event_state_version: contract.state.event_version.0.clone(),
+        event_state_key: Some(contract.event_state_key(&contract.calendar)),
         trusted_model_price,
         trusted_bond_floor,
         trusted_equity_value,
@@ -2598,6 +2644,7 @@ pub fn generate_cb_surrogate_dataset(
     )?;
     Ok(CbSurrogateDataset {
         event_state_version: contract.state.event_version.0.clone(),
+        event_state_key: Some(contract.event_state_key(&contract.calendar)),
         spot_bounds,
         vol_bounds,
         rate_bounds,
@@ -2639,16 +2686,18 @@ pub fn train_cb_chebyshev_surrogate(
             ));
         }
     }
-    if dataset
-        .records
-        .iter()
-        .any(|record| record.event_state_version != dataset.event_state_version)
-        || held_out_records
-            .iter()
-            .any(|record| record.event_state_version != dataset.event_state_version)
+    if dataset.event_state_key.is_none()
+        || dataset.records.iter().any(|record| {
+            record.event_state_version != dataset.event_state_version
+                || record.event_state_key != dataset.event_state_key
+        })
+        || held_out_records.iter().any(|record| {
+            record.event_state_version != dataset.event_state_version
+                || record.event_state_key != dataset.event_state_key
+        })
     {
         return Err(CbPricingError::InvalidRequest(
-            "surrogate records have inconsistent event-state versions".into(),
+            "surrogate records have inconsistent event-state keys or versions".into(),
         ));
     }
     let multi_indices = chebyshev_multi_indices(max_degree);
@@ -2693,6 +2742,7 @@ pub fn train_cb_chebyshev_surrogate(
     Ok(CbChebyshevSurrogate {
         model_version: "cb-chebyshev/v1".into(),
         event_state_version: dataset.event_state_version.clone(),
+        event_state_key: dataset.event_state_key.clone(),
         max_degree,
         spot_bounds: dataset.spot_bounds,
         vol_bounds: dataset.vol_bounds,
@@ -2717,6 +2767,15 @@ pub fn price_cb_with_certified_surrogate(
     market: &ConvertibleMarketSnapshot,
     request: &CbPricingRequest,
 ) -> Result<CbSurrogateValuationReport, CbPricingError> {
+    market.validate()?;
+    if market.valuation_date != contract.valuation_date
+        || market.venue != contract.spec.spec.venue
+        || market.currency != contract.spec.spec.currency
+    {
+        return Err(CbPricingError::InvalidRequest(
+            "market identity must match the resolved contract".into(),
+        ));
+    }
     if !(1..=3).contains(&surrogate.max_degree)
         || surrogate.multi_indices.len() != surrogate.price_coefficients.len()
         || surrogate.multi_indices.len() != surrogate.bond_floor_coefficients.len()
@@ -2746,14 +2805,16 @@ pub fn price_cb_with_certified_surrogate(
         .iter()
         .zip(bounds.iter())
         .all(|(value, (lower, upper))| *value >= *lower - 1e-12 && *value <= *upper + 1e-12);
-    let state_matches = feature.event_state_version == surrogate.event_state_version;
+    let state_matches = surrogate.event_state_key.is_some()
+        && feature.event_state_key == surrogate.event_state_key
+        && feature.event_state_version == surrogate.event_state_version;
     let envelope_ok = surrogate.certified_error_envelope.is_finite()
         && surrogate.certified_error_envelope >= 0.0
         && surrogate.certified_error_envelope <= surrogate.max_allowed_envelope;
     if !(state_matches && inside_box && envelope_ok) {
         let mut reasons = Vec::new();
         if !state_matches {
-            reasons.push("event-state version mismatch".to_string());
+            reasons.push("event-state key/version mismatch".to_string());
         }
         if !inside_box {
             for (name, (value, (lower, upper))) in [
@@ -2830,7 +2891,7 @@ pub fn price_cb_with_certified_surrogate(
         gamma: price.d2[0][0],
         vega: price.d1[1],
         rho: price.d1[2],
-        cs01: price.d1[3] * 1e-4,
+        cs01: price.d1[3],
         certified_error_envelope: surrogate.certified_error_envelope,
         in_training_domain: true,
         fallback_triggered: false,
@@ -2852,11 +2913,10 @@ fn scenario_market(
             "scenario perturbation is outside its finite domain".into(),
         ));
     }
-    let mut market = base_market.clone();
+    let mut market = base_market.with_parallel_vol_shift(perturbation.vol_shift)?;
     market.spot *= perturbation.spot_multiplier;
     if let Some(surface) = &mut market.equity_surface {
         surface.spot = market.spot;
-        surface.flat_volatility = (surface.flat_volatility + perturbation.vol_shift).max(0.0);
     }
     for (time, discount) in market
         .discount_curve
@@ -3073,14 +3133,6 @@ fn bump_spot(market: &ConvertibleMarketSnapshot, relative: f64) -> ConvertibleMa
     bumped
 }
 
-fn bump_vol(market: &ConvertibleMarketSnapshot, bump: f64) -> ConvertibleMarketSnapshot {
-    let mut bumped = market.clone();
-    if let Some(surface) = &mut bumped.equity_surface {
-        surface.flat_volatility = (surface.flat_volatility + bump).max(0.0);
-    }
-    bumped
-}
-
 fn bump_discount(market: &ConvertibleMarketSnapshot, bump: f64) -> ConvertibleMarketSnapshot {
     let mut bumped = market.clone();
     for (time, discount) in bumped
@@ -3114,13 +3166,7 @@ fn bump_discount_node(
 }
 
 fn bump_credit(market: &ConvertibleMarketSnapshot, bump: f64) -> ConvertibleMarketSnapshot {
-    let mut bumped = market.clone();
-    if let Some(curve) = &mut bumped.credit_curve {
-        for rate in &mut curve.hazard_rates {
-            *rate = (*rate + bump).max(0.0);
-        }
-    }
-    bumped
+    crate::calibration::apply_oas_shift(market, bump, crate::calibration::OasShiftMode::CreditOnly)
 }
 
 fn bump_credit_node(
@@ -3137,6 +3183,17 @@ fn bump_credit_node(
         *rate = (*rate + bump).max(0.0);
     }
     bumped
+}
+
+fn parallel_credit_down_bump(market: &ConvertibleMarketSnapshot, bump: f64) -> f64 {
+    market.credit_curve.as_ref().map_or(0.0, |curve| {
+        curve.hazard_rates.iter().copied().fold(bump, f64::min)
+    })
+}
+
+fn recovery_bump_span(market: &ConvertibleMarketSnapshot, bump: f64) -> f64 {
+    let base = market.credit_recovery.unwrap_or(0.4);
+    (base + bump).min(1.0) - (base - bump).max(0.0)
 }
 
 fn bump_recovery(market: &ConvertibleMarketSnapshot, bump: f64) -> ConvertibleMarketSnapshot {
@@ -3365,6 +3422,12 @@ fn shift_contract(
         spec: contract.spec.clone(),
         calendar: contract.calendar.clone(),
         valuation_date,
+        future_exchange_dates: contract
+            .future_exchange_dates
+            .iter()
+            .copied()
+            .filter(|date| *date > valuation_date)
+            .collect(),
         payment_dates,
         payment_times,
         coupon_amounts,

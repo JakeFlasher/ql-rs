@@ -16,6 +16,7 @@ pub struct ConvertibleBondSpec<T: Real> {
     pub call_price: Option<T>,
     pub put_price: Option<T>,
 }
+/// TF lattice with clean call/put strikes; conversion forfeits the current coupon.
 pub fn price_convertible_bond_tf<T: Real>(s: &ConvertibleBondSpec<T>, steps: usize) -> (T, T) {
     let n = steps.max(1);
     let dt = s.maturity / n as f64;
@@ -43,6 +44,20 @@ pub fn price_convertible_bond_tf<T: Real>(s: &ConvertibleBondSpec<T>, steps: usi
         dt,
         n,
     );
+    let mut previous = T::zero();
+    let coupon_schedule: Vec<_> = s
+        .coupon_times
+        .iter()
+        .filter_map(|&time| {
+            if time.val() <= previous.val() {
+                return None;
+            }
+            let coupon = s.face_value * s.coupon_rate * (time - previous);
+            previous = time;
+            let k = ((time / dt).val().round() as usize).clamp(1, n);
+            Some((dt * k as f64, coupon))
+        })
+        .collect();
     let maturity_coupon = step_coupons[n];
     let cash = s.face_value + maturity_coupon;
     for i in 0..=n {
@@ -57,18 +72,19 @@ pub fn price_convertible_bond_tf<T: Real>(s: &ConvertibleBondSpec<T>, steps: usi
     }
     let one_minus_p = T::one() - p;
     for k in (0..n).rev() {
+        let accrued = ex_coupon_accrued_interest(dt * k as f64, coupon_schedule.iter().copied());
         for i in 0..=k {
             let ev = p * v[i] + one_minus_p * v[i + 1];
             let eb = p * b[i] + one_minus_p * b[i + 1];
             let mut bb = df_credit * eb;
             let mut val = df_rf * (ev - eb) + bb;
-            if let Some(c) = s.call_price
+            if let Some(c) = s.call_price.map(|c| c + accrued)
                 && val.val() > c.val()
             {
                 val = c;
                 bb = c;
             }
-            if let Some(q) = s.put_price
+            if let Some(q) = s.put_price.map(|q| q + accrued)
                 && val.val() < q.val()
             {
                 val = q;
@@ -3244,6 +3260,33 @@ pub(crate) fn coupon_step_table<T: Real>(
     coupons
 }
 
+/// Linear accrual between payments; zero at inception and on an ex-coupon date.
+/// Sorted (payment time, amount) pairs may share a rounded payment date. A coupon
+/// due now is excluded: callers add it explicitly after exercise or to both sides.
+pub(crate) fn ex_coupon_accrued_interest<T: Real>(
+    time: T,
+    schedule: impl IntoIterator<Item = (T, T)>,
+) -> T {
+    if time.val() <= 0.0 {
+        return T::zero();
+    }
+    let mut previous = T::zero();
+    let mut next = None;
+    let mut accrued = T::zero();
+    for (payment, coupon) in schedule {
+        if payment.val() <= time.val() {
+            previous = payment;
+        } else {
+            if next.is_some_and(|end| payment.val() > end) {
+                break;
+            }
+            next = Some(payment.val());
+            accrued += coupon * (time - previous) / (payment - previous);
+        }
+    }
+    accrued
+}
+
 pub(crate) fn validate_coupon_times<T: Real>(times: &[T], maturity: T) {
     let mut previous = 0.0;
     for time in times {
@@ -3923,6 +3966,7 @@ fn tf_exercise<T: Real>(
     call_price: Option<T>,
     put_price: Option<T>,
 ) -> [T; 2] {
+    // Prices here are dirty; only clean-quoted callers add accrued interest.
     if let Some(call) = call_price {
         let ceiling = call.max_val(conversion);
         if value[0].val() > ceiling.val() {
@@ -4515,7 +4559,9 @@ pub struct JumpDiffusionConvertibleSpec<T: Real> {
     pub coupon_frequency: usize,
     pub maturity: f64,
     pub conversion_ratio: T,
+    /// Clean cash call price; accrued interest is paid in addition.
     pub call_price: Option<T>,
+    /// Clean cash put price; accrued interest is paid in addition.
     pub put_price: Option<T>,
     pub spot_nodes: usize,
     pub time_steps: usize,
@@ -4880,20 +4926,17 @@ pub fn price_jump_diffusion_convertible_pide<T: Real>(
     let nodes = spec.jump_distribution.quadrature(mean_factor)?;
     let jumps = ConvertibleJumpOperator::new(&nodes, dx, n)?;
     let mut coupons = vec![T::zero(); steps + 1];
+    let mut coupon_schedule = Vec::new();
     // Keep coupon rounding on the user's grid even if stability adds steps.
-    let requested = coupon_step_table(
-        (1..=(spec.maturity * spec.coupon_frequency as f64).ceil() as usize).map(|k| {
-            (
-                T::from_f64((k as f64 / spec.coupon_frequency as f64).min(spec.maturity)),
-                spec.coupon_rate,
-            )
-        }),
-        spec.par,
-        T::from_f64(spec.maturity / spec.time_steps as f64),
-        spec.time_steps,
-    );
-    for (k, &coupon) in requested.iter().enumerate().skip(1) {
-        coupons[k * refinement] += coupon;
+    let requested_dt = spec.maturity / spec.time_steps as f64;
+    let mut previous = 0.0;
+    for k in 1..=(spec.maturity * spec.coupon_frequency as f64).ceil() as usize {
+        let time = (k as f64 / spec.coupon_frequency as f64).min(spec.maturity);
+        let step = ((time / requested_dt).round() as usize).clamp(1, spec.time_steps) * refinement;
+        let coupon = spec.par * spec.coupon_rate * (time - previous);
+        coupons[step] += coupon;
+        coupon_schedule.push((T::from_f64(dt * step as f64), coupon));
+        previous = time;
     }
     let spots: Vec<T> = (0..n)
         .map(|i| spec.spot * (-xmax + dx * i as f64).exp())
@@ -4913,7 +4956,16 @@ pub fn price_jump_diffusion_convertible_pide<T: Real>(
     }
     let solve = |intensity, operator, stencil| {
         jump_convertible_solve(
-            spec, &spots, &hazards, &coupons, stencil, carry, dt, intensity, operator,
+            spec,
+            &spots,
+            &hazards,
+            &coupons,
+            &coupon_schedule,
+            stencil,
+            carry,
+            dt,
+            intensity,
+            operator,
         )
     };
     let [equity_component, cash_bond_component, straight_bond_floor] =
@@ -4934,6 +4986,7 @@ fn jump_convertible_solve<T: Real>(
     spots: &[T],
     hazards: &[T],
     coupons: &[T],
+    coupon_schedule: &[(T, T)],
     stencil: [T; 3],
     carry: T,
     dt: f64,
@@ -5022,25 +5075,30 @@ fn jump_convertible_solve<T: Real>(
                 }
             }
             reaction(&mut next);
+            let coupon = if substep + 1 == substeps {
+                coupons[k]
+            } else {
+                T::zero()
+            };
+            let time = T::from_f64(dt * k as f64 + h * (substeps - substep - 1) as f64);
+            let accrued = ex_coupon_accrued_interest(time, coupon_schedule.iter().copied());
+            // At a payment date, add the due coupon to BOTH continuation and
+            // clean strikes. Between dates, only the strikes need accrued interest.
+            let call_price = spec.call_price.map(|call| call + accrued + coupon);
+            let put_price = spec.put_price.map(|put| put + accrued + coupon);
             for (i, value) in next.iter_mut().enumerate() {
-                let coupon = if substep + 1 == substeps {
-                    coupons[k]
-                } else {
-                    T::zero()
-                };
                 value[1] += coupon;
                 value[2] += coupon;
                 let [total, mut bond] = tf_exercise(
                     [value[0] + value[1], value[1]],
                     spec.conversion_ratio * spots[i],
-                    spec.call_price.map(|call| call + coupon),
-                    spec.put_price.map(|put| put + coupon),
+                    call_price,
+                    put_price,
                 );
                 // A holder can take cash at the call/parity indifference point.
-                if let Some(call) = spec.call_price {
+                if let Some(call) = call_price {
                     let parity = spec.conversion_ratio * spots[i];
-                    if (parity.val() - (call + coupon).val()).abs() < 1e-12 * (call + coupon).val()
-                    {
+                    if (parity.val() - call.val()).abs() < 1e-12 * call.val() {
                         bond = total;
                     }
                 }

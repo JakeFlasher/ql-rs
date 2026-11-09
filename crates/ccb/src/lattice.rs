@@ -54,45 +54,17 @@ impl DeterministicTreeStrategy for TfTreeStrategy {
     }
 
     fn transition_probability(&self, rate: f64, sigma: f64, dt: f64) -> f64 {
-        match self {
-            Self::TsiveriotisFernandesBinomial if sigma <= 1e-12 => 0.5,
-            Self::TsiveriotisFernandesBinomial => {
-                (0.5 + 0.5 * (rate - 0.5 * sigma * sigma) * dt.sqrt() / sigma).clamp(0.0, 1.0)
-            }
-            Self::CoxRossRubinstein if sigma <= 1e-12 => 0.5,
-            Self::CoxRossRubinstein => {
-                let root = sigma * dt.sqrt();
-                let up = root.exp();
-                let down = (-root).exp();
-                (((rate * dt).exp() - down) / (up - down).max(1e-15)).clamp(0.0, 1.0)
-            }
-            Self::JarrowRudd if sigma <= 1e-12 || dt <= 1e-12 => 0.5,
-            Self::JarrowRudd => {
-                let root = sigma * dt.sqrt();
-                let up = root.exp();
-                let down = (-root).exp();
-                ((((rate + 0.5 * sigma * sigma) * dt).exp() - down) / (up - down).max(1e-15))
-                    .clamp(0.0, 1.0)
-            }
-            Self::Trigeorgis if sigma <= 1e-12 || dt <= 1e-12 => 0.5,
-            Self::Trigeorgis => {
-                (0.5 + 0.5 * (rate - 0.5 * sigma * sigma) * dt.sqrt() / sigma).clamp(0.0, 1.0)
-            }
-            Self::Tian if sigma <= 1e-12 || dt <= 1e-12 => 0.5,
-            Self::Tian => {
-                let v = (sigma * sigma * dt).exp();
-                let disc = ((v - 1.0) * (v + 3.0)).max(0.0).sqrt();
-                let up = 0.5 * (v + 1.0 + disc);
-                let down = 1.0 / up.max(1e-15);
-                (((rate * dt).exp() - down) / (up - down).max(1e-15)).clamp(0.0, 1.0)
-            }
+        if sigma <= 1e-12 || dt <= 0.0 {
+            return 0.5;
         }
+        let down = self.node_spot(1.0, sigma, dt, 1, 0);
+        let up = self.node_spot(1.0, sigma, dt, 1, 1);
+        (((rate * dt).exp() - down) / (up - down)).clamp(0.0, 1.0)
     }
 
     fn node_spot(&self, spot: f64, sigma: f64, time: f64, step: usize, up: usize) -> f64 {
         match self {
-            Self::TsiveriotisFernandesBinomial => node_spot(spot, sigma, time, step, up, 0.0),
-            Self::CoxRossRubinstein => {
+            Self::TsiveriotisFernandesBinomial | Self::CoxRossRubinstein | Self::Trigeorgis => {
                 if sigma <= 1e-12 {
                     return spot;
                 }
@@ -103,18 +75,7 @@ impl DeterministicTreeStrategy for TfTreeStrategy {
                 };
                 spot * ((2.0 * up as f64 - step as f64) * sigma * per_step_time.sqrt()).exp()
             }
-            Self::JarrowRudd => node_spot(spot, sigma, time, step, up, 0.0),
-            Self::Trigeorgis => {
-                if sigma <= 1e-12 {
-                    return spot;
-                }
-                let per_step_time = if step == 0 {
-                    0.0
-                } else {
-                    (time / step as f64).max(0.0)
-                };
-                spot * ((2.0 * up as f64 - step as f64) * sigma * per_step_time.sqrt()).exp()
-            }
+            Self::JarrowRudd => node_spot(spot, sigma, time, step, up),
             Self::Tian => {
                 if sigma <= 1e-12 || step == 0 {
                     return spot;
@@ -159,7 +120,8 @@ impl Default for TfLatticeConfig {
             strategy: TfTreeStrategy::TsiveriotisFernandesBinomial,
             steps_per_year: 80,
             max_steps: 600,
-            max_nodes: 2_000_000,
+            // Irregular event grids use up to twice as many spatial nodes.
+            max_nodes: 4_000_000,
             max_trigger_states: 4_096,
             dividend_policy: DiscreteDividendPolicy::PositiveShift,
             include_convergence: true,
@@ -187,12 +149,12 @@ pub struct TfLatticeResult {
     pub diagnostics: ModelDiagnostics,
 }
 
-pub fn price_tf_lattice(
+fn validate_lattice_inputs(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
     config: &TfLatticeConfig,
     request: &DiagnosticsRequest,
-) -> Result<TfLatticeResult, CbPricingError> {
+) -> Result<(bool, bool), CbPricingError> {
     if let Some(terms) = config.mandatory_terms.as_ref() {
         terms.validate()?;
     }
@@ -321,6 +283,154 @@ pub fn price_tf_lattice(
             | FutureTriggerMode::ImpliedBarrierApproximation => {}
         }
     }
+    Ok((
+        has_notice_period || has_put_notice_period,
+        has_clean_exercise,
+    ))
+}
+
+fn lattice_carry_rate(
+    market: &ConvertibleMarketSnapshot,
+    left: f64,
+    right: f64,
+    base_sigma: f64,
+) -> Result<f64, CbPricingError> {
+    let rf = market.instantaneous_rate(left, right);
+    let mut start = left;
+    let mut borrow_integral = 0.0;
+    // Borrow curves are piecewise linear, so split at their knots before midpoint integration.
+    if let Some(curve) = &market.borrow_curve {
+        for &end in curve.times.iter().filter(|&&t| t > left && t < right) {
+            borrow_integral += market
+                .borrow_rate(0.5 * (start + end))
+                .map_err(CbPricingError::Market)?
+                * (end - start);
+            start = end;
+        }
+    }
+    borrow_integral += market
+        .borrow_rate(0.5 * (start + right))
+        .map_err(CbPricingError::Market)?
+        * (right - start);
+    let fx_carry = market
+        .cross_currency
+        .map_or(0.0, |fx| fx.effective_carry_adjustment(rf, base_sigma));
+    Ok(rf - borrow_integral / (right - left) - fx_carry)
+}
+
+struct LatticeGeometry {
+    strategy: TfTreeStrategy,
+    sigma: f64,
+    spot: f64,
+    times: Vec<f64>,
+    carries: Vec<f64>,
+    centers: Vec<f64>,
+    spacing: Option<f64>,
+}
+
+impl LatticeGeometry {
+    fn new(
+        times: &[f64],
+        sigma: f64,
+        spot: f64,
+        base_sigma: f64,
+        market: &ConvertibleMarketSnapshot,
+        strategy: TfTreeStrategy,
+    ) -> Result<Self, CbPricingError> {
+        let max_dt = times.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
+        let mut carries = Vec::with_capacity(times.len() - 1);
+        let mut irregular = false;
+        for w in times.windows(2) {
+            let dt = w[1] - w[0];
+            let carry = lattice_carry_rate(market, w[0], w[1], base_sigma)?;
+            carries.push(carry);
+            irregular |= (dt - max_dt).abs() > 1e-10
+                || ((carry - 0.5 * sigma * sigma) * dt).abs() > 0.9 * sigma * dt.sqrt();
+        }
+        let spacing = (irregular && sigma > 1e-8).then_some(sigma * (3.0 * max_dt).sqrt());
+        let mut centers = vec![0.0; times.len()];
+        for k in 0..carries.len() {
+            let drift = if sigma <= 1e-8 {
+                carries[k]
+            } else if spacing.is_some() {
+                carries[k] - 0.5 * sigma * sigma
+            } else {
+                0.0
+            };
+            centers[k + 1] = centers[k] + drift * (times[k + 1] - times[k]);
+        }
+        Ok(Self {
+            strategy,
+            sigma,
+            spot,
+            times: times.to_vec(),
+            carries,
+            centers,
+            spacing,
+        })
+    }
+
+    fn count(&self, step: usize) -> usize {
+        if self.spacing.is_some() {
+            2 * step + 1
+        } else {
+            step + 1
+        }
+    }
+
+    fn offset(&self, step: usize) -> usize {
+        if self.spacing.is_some() {
+            step * step
+        } else {
+            step * (step + 1) / 2
+        }
+    }
+
+    fn spot(&self, step: usize, node: usize) -> f64 {
+        if let Some(h) = self.spacing {
+            self.spot * (self.centers[step] + (node as f64 - step as f64) * h).exp()
+        } else if self.sigma <= 1e-8 {
+            self.spot * self.centers[step].exp()
+        } else {
+            self.strategy
+                .node_spot(self.spot, self.sigma, self.times[step], step, node)
+        }
+    }
+
+    fn row(&self, step: usize, node: usize, carry: f64, sigma: f64) -> [(usize, f64); 3] {
+        let dt = self.times[step + 1] - self.times[step];
+        if let Some(h) = self.spacing {
+            // Match E[S'/S] and E[(S'/S)^2] on the same spatial grid at every event step.
+            let center = self.centers[step + 1] - self.centers[step];
+            let mean = (carry * dt - center).exp_m1();
+            let second = ((2.0 * carry + sigma * sigma) * dt - 2.0 * center).exp_m1() - 2.0 * mean;
+            let up = h.exp_m1();
+            let down = (-h).exp_m1();
+            let pu = (second - down * mean) / (up * (up - down));
+            let pd = (second - up * mean) / (down * (down - up));
+            if pu >= 0.0 && pd >= 0.0 && pu + pd <= 1.0 {
+                [(node, pd), (node + 1, 1.0 - pu - pd), (node + 2, pu)]
+            } else {
+                // An out-of-domain local volatility uses the widest admissible
+                // two-point row, retaining the conditional stock mean.
+                let p = ((mean - down) / (up - down)).clamp(0.0, 1.0);
+                [(node, 1.0 - p), (node + 1, 0.0), (node + 2, p)]
+            }
+        } else {
+            let p = self.strategy.transition_probability(carry, sigma, dt);
+            [(node, 1.0 - p), (node + 1, p), (node + 1, 0.0)]
+        }
+    }
+}
+
+pub fn price_tf_lattice(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    config: &TfLatticeConfig,
+    request: &DiagnosticsRequest,
+) -> Result<TfLatticeResult, CbPricingError> {
+    let (has_notice_period, has_clean_exercise) =
+        validate_lattice_inputs(contract, market, config, request)?;
     // The event grid includes redemption and other terminal events.  Using
     // the last coupon date as the horizon silently dropped post-coupon
     // maturity cashflows for amortizing/irregular schedules.
@@ -396,18 +506,41 @@ pub fn price_tf_lattice(
             steps, config.max_steps
         )));
     }
-    let total_nodes = (steps + 1).saturating_mul(steps + 2) / 2;
+    let geometry = LatticeGeometry::new(
+        &times,
+        sigma,
+        effective_spot,
+        base_sigma,
+        market,
+        config.strategy,
+    )?;
+    let terminal_nodes = geometry.count(steps);
+    let total_nodes = geometry.offset(steps + 1);
     if total_nodes > config.max_nodes {
         return Err(CbPricingError::ResourceLimit(format!(
             "{} lattice nodes exceed {}",
             total_nodes, config.max_nodes
         )));
     }
-    let dividend_pv = dividend_adjustments(contract, market, &times, config.dividend_policy)?;
+    let mut dividend_pv = dividend_adjustments(contract, market, &times, config.dividend_policy)?;
+    if sigma <= 1e-8 {
+        // A collapsed tree cannot interpolate a cash jump. Carry past dividends
+        // along the deterministic path, leaving the ex-date node pre-dividend.
+        for (k, time) in times.iter().copied().enumerate() {
+            dividend_pv[k] = 0.0;
+            for dividend in &market.dividends {
+                let ex_time = (dividend.date - contract.valuation_date) as f64 / 365.0;
+                if ex_time > 0.0 && ex_time < time - 1e-10 {
+                    let carry = lattice_carry_rate(market, ex_time, time, base_sigma)?;
+                    dividend_pv[k] += dividend.amount * (carry * (time - ex_time)).exp();
+                }
+            }
+        }
+    }
     let face = contract.spec.spec.face_per_unit;
     let initial_ratio = contract.state.conversion_ratio;
-    let mut values = vec![0.0; steps + 1];
-    let mut bonds = vec![0.0; steps + 1];
+    let mut values = vec![0.0; terminal_nodes];
+    let mut bonds = vec![0.0; terminal_nodes];
     // These terminal quantities do not depend on the node.  Compute them once
     // rather than rescanning the event ledger for every terminal node.
     let terminal_date = contract.event_grid.dates.last().copied();
@@ -451,10 +584,8 @@ pub fn price_tf_lattice(
     };
     let terminal_hazard = market.hazard_rate(maturity).max(0.0);
     let terminal_carry = terminal_rf - terminal_borrow;
-    for j in 0..=steps {
-        let spot = config
-            .strategy
-            .node_spot(effective_spot, sigma, times[steps], steps, j);
+    for j in 0..terminal_nodes {
+        let spot = geometry.spot(steps, j);
         let spot = (spot - dividend_pv[steps]).max(1e-12);
         let base_s = node_base_sigma(spot);
         let local_sigma = config
@@ -674,21 +805,22 @@ pub fn price_tf_lattice(
         values[j] = value;
         bonds[j] = bond;
     }
-    let mut next_values = vec![0.0; steps + 1];
-    let mut next_bonds = vec![0.0; steps + 1];
-    let mut jump_values = vec![0.0; steps + 1];
-    let mut jump_bonds = vec![0.0; steps + 1];
-    let mut jump_spots = vec![0.0; steps + 1];
+    let mut next_values = vec![0.0; terminal_nodes];
+    let mut next_bonds = vec![0.0; terminal_nodes];
+    let mut jump_values = vec![0.0; terminal_nodes];
+    let mut jump_bonds = vec![0.0; terminal_nodes];
+    let mut jump_spots = vec![0.0; terminal_nodes];
     let node_masses = request
         .include_probabilities
-        .then(|| forward_node_masses(&times, sigma, base_sigma, market, config.strategy))
-        .transpose()?;
+        .then(|| forward_node_masses(&geometry));
     let mut conversion_mass = 0.0;
     let mut call_mass = 0.0;
     let mut put_mass = 0.0;
     let mut default_mass = 0.0;
     let node_counts = if request.include_lattice_summary {
-        (1..=steps + 1).collect::<Vec<_>>()
+        (0..=steps)
+            .map(|step| geometry.count(step))
+            .collect::<Vec<_>>()
     } else {
         Vec::new()
     };
@@ -717,25 +849,17 @@ pub fn price_tf_lattice(
         let dt = (times[step + 1] - times[step]).max(1e-12);
         let mid_t = (times[step] + times[step + 1]) * 0.5;
         let rf = market.instantaneous_rate(times[step], times[step + 1]);
-        let borrow = if let Some(terms) = market.cross_currency {
-            market.borrow_rate(mid_t).map_err(CbPricingError::Market)?
-                + terms.effective_carry_adjustment(rf, base_sigma)
-        } else {
-            market.borrow_rate(mid_t).map_err(CbPricingError::Market)?
-        };
+        let borrow = rf - geometry.carries[step];
         let hazard = market.hazard_rate(mid_t).max(0.0);
         let carry_rate = rf - borrow;
-        let probability = config
-            .strategy
-            .transition_probability(carry_rate, sigma, dt);
-        let one_minus_p = 1.0 - probability;
+        let nodes = geometry.count(step);
         let df_rf = (-rf * dt).exp();
         let df_credit = (-(rf + hazard) * dt).exp();
         let default_probability = 1.0 - (-hazard * dt).exp();
         let recovery_cash =
             df_rf * default_probability * contract.state.outstanding_principal * recovery;
-        next_values[..=step].fill(0.0);
-        next_bonds[..=step].fill(0.0);
+        next_values[..nodes].fill(0.0);
+        next_bonds[..nodes].fill(0.0);
         let step_date = contract.event_date_at_time(times[step]);
         let events = step_date
             .map(|date| contract.events_on(date))
@@ -744,21 +868,13 @@ pub fn price_tf_lattice(
             .iter()
             .any(|event| matches!(&event.kind, EventKind::Dividend));
         let has_exercise_event = events.iter().any(|event| event.kind.is_exercise());
-        let terms_before_step = step_date
-            .map(|date| conversion_terms_at(contract, Some(date), false))
-            .unwrap_or((contract.state.conversion_price, initial_ratio));
-        let terms_after_step = step_date
-            .map(|date| conversion_terms_at(contract, Some(date), true))
-            .unwrap_or((contract.state.conversion_price, initial_ratio));
-        let conversion_available = step_date
-            .map(|event_date| contract.conversion_is_available(event_date))
-            .unwrap_or_else(|| contract.conversion_is_available(contract.valuation_date));
-        for j in 0..=step {
-            let spot = (config
-                .strategy
-                .node_spot(effective_spot, sigma, times[step], step, j)
-                - dividend_pv[step])
-                .max(1e-12);
+        let conversion_date = crate::afv::numerical_date(contract, times[step]);
+        let terms_before_step =
+            conversion_terms_at(contract, Some(conversion_date), step_date.is_none());
+        let terms_after_step = conversion_terms_at(contract, Some(conversion_date), true);
+        let conversion_available = contract.conversion_is_available(conversion_date);
+        for j in 0..nodes {
+            let spot = (geometry.spot(step, j) - dividend_pv[step]).max(1e-12);
             let base_s = node_base_sigma(spot);
             let local_sigma = config
                 .jdcev
@@ -768,8 +884,9 @@ pub fn price_tf_lattice(
                 .map_or(hazard, |params| params.local_hazard(spot, hazard));
             let ratio_after = terms_after_step.1;
             let (value, bond) = if !use_node_local_credit {
-                let expected_value = probability * values[j + 1] + one_minus_p * values[j];
-                let expected_bond = probability * bonds[j + 1] + one_minus_p * bonds[j];
+                let row = geometry.row(step, j, carry_rate, sigma);
+                let expected_value = row.iter().map(|(k, p)| p * values[*k]).sum::<f64>();
+                let expected_bond = row.iter().map(|(k, p)| p * bonds[*k]).sum::<f64>();
                 let ce_bond = df_credit * expected_bond;
                 let value = df_rf * (expected_value - expected_bond) + ce_bond + recovery_cash;
                 let bond = ce_bond + recovery_cash;
@@ -783,14 +900,9 @@ pub fn price_tf_lattice(
                 } else {
                     0.0
                 };
-                let p_local = config.strategy.transition_probability(
-                    carry_rate + comp_drift,
-                    local_sigma,
-                    dt,
-                );
-                let q_local = 1.0 - p_local;
-                let expected_value = p_local * values[j + 1] + q_local * values[j];
-                let expected_bond = p_local * bonds[j + 1] + q_local * bonds[j];
+                let row = geometry.row(step, j, carry_rate + comp_drift, local_sigma);
+                let expected_value = row.iter().map(|(k, p)| p * values[*k]).sum::<f64>();
+                let expected_bond = row.iter().map(|(k, p)| p * bonds[*k]).sum::<f64>();
                 let df_credit_local = (-(rf + local_hazard) * dt).exp();
                 let def_prob_local = 1.0 - (-local_hazard * dt).exp();
                 let cash_rec = contract.state.outstanding_principal * recovery;
@@ -814,14 +926,40 @@ pub fn price_tf_lattice(
             next_bonds[j] = bond;
             jump_spots[j] = spot;
         }
+        if sigma > 1e-8
+            && config.dividend_policy == DiscreteDividendPolicy::JumpInterpolation
+            && !has_dividend_event
+            && times[step] > 0.0
+            && !market.dividends.is_empty()
+        {
+            let amount: f64 = market
+                .dividends
+                .iter()
+                .filter(|dividend| {
+                    let dividend_time = (dividend.date - contract.valuation_date) as f64 / 365.0;
+                    (dividend_time - times[step]).abs() < 1e-10
+                })
+                .map(|dividend| dividend.amount)
+                .sum();
+            if amount > 0.0 {
+                crate::afv::apply_ex_dividend_jump(
+                    &mut next_values[..nodes],
+                    &mut next_bonds[..nodes],
+                    &mut jump_values[..nodes],
+                    &mut jump_bonds[..nodes],
+                    &jump_spots[..nodes],
+                    amount,
+                );
+            }
+        }
         let remap = times[step] > 0.0;
         if remap && let Some(date) = step_date {
             crate::afv::apply_corporate_action_jumps(
                 contract,
                 date,
-                &jump_spots[..=step],
-                &mut next_values[..=step],
-                &mut next_bonds[..=step],
+                &jump_spots[..nodes],
+                &mut next_values[..nodes],
+                &mut next_bonds[..nodes],
             );
         }
         let remapped = remap
@@ -833,7 +971,7 @@ pub fn price_tf_lattice(
         } else {
             diluted(terms_after_step.1)
         };
-        for j in 0..=step {
+        for j in 0..nodes {
             let date = step_date;
             let spot = jump_spots[j];
             let base_s = node_base_sigma(spot);
@@ -869,7 +1007,7 @@ pub fn price_tf_lattice(
             };
             let node_mass = node_masses
                 .as_ref()
-                .map(|masses| masses[lattice_node_offset(step, j)])
+                .map(|masses| masses[geometry.offset(step) + j])
                 .unwrap_or(0.0);
             for event in events {
                 if event.kind.is_exercise() && exercise_priority(&event.kind) != exercise_winner {
@@ -1105,37 +1243,6 @@ pub fn price_tf_lattice(
             next_values[j] = value;
             next_bonds[j] = bond.clamp(0.0, value.max(0.0));
         }
-        if config.dividend_policy == DiscreteDividendPolicy::JumpInterpolation
-            && !has_dividend_event
-            && times[step] > 0.0
-            && !market.dividends.is_empty()
-        {
-            let amount: f64 = market
-                .dividends
-                .iter()
-                .filter(|dividend| {
-                    let dividend_time = (dividend.date - contract.valuation_date) as f64 / 365.0;
-                    (dividend_time - times[step]).abs() < 1e-10
-                })
-                .map(|dividend| dividend.amount)
-                .sum();
-            if amount > 0.0 {
-                apply_dividend_jump(
-                    &mut next_values[..=step],
-                    &mut next_bonds[..=step],
-                    &mut jump_values[..=step],
-                    &mut jump_bonds[..=step],
-                    &mut jump_spots[..=step],
-                    DividendJumpParams {
-                        spot: effective_spot,
-                        sigma,
-                        time: times[step],
-                        amount,
-                        strategy: config.strategy,
-                    },
-                );
-            }
-        }
         std::mem::swap(&mut values, &mut next_values);
         std::mem::swap(&mut bonds, &mut next_bonds);
     }
@@ -1353,6 +1460,7 @@ fn build_time_grid(
             .map(|dividend| (dividend.date - contract.valuation_date) as f64 / 365.0)
             .filter(|time| *time > 0.0 && *time < maturity),
     );
+    times.extend(crate::afv::conversion_boundary_times(contract, maturity));
     times.push(0.0);
     times.push(maturity);
     times.sort_by(f64::total_cmp);
@@ -1360,15 +1468,12 @@ fn build_time_grid(
     times
 }
 
-fn node_spot(spot: f64, sigma: f64, time: f64, step: usize, up: usize, dividend_pv: f64) -> f64 {
-    let adjusted = (spot - dividend_pv).max(1e-12);
+fn node_spot(spot: f64, sigma: f64, time: f64, step: usize, up: usize) -> f64 {
+    let adjusted = spot.max(1e-12);
     if sigma <= 1e-12 {
         return adjusted;
     }
-    // A recombining binomial tree's per-step variance is dt, not the total
-    // elapsed-time variance.  The previous implementation multiplied the
-    // node index by sqrt(time), widening the terminal distribution by
-    // sqrt(number_of_steps) and materially overstating the equity option.
+    // Jarrow--Rudd centering is paired with its exponential-matching probability.
     let per_step_time = if step == 0 {
         0.0
     } else {
@@ -1422,7 +1527,7 @@ fn dividend_adjustments(
         let mut value = 0.0;
         if policy != DiscreteDividendPolicy::JumpInterpolation {
             for (dividend_time, amount, discount) in &future_dividends {
-                if *dividend_time <= *time {
+                if *dividend_time < *time - 1e-10 {
                     value += amount * discount;
                 }
             }
@@ -1446,82 +1551,21 @@ fn make_whole_conversion(
     Ok((ratio + additional_ratio) * spot)
 }
 
-struct DividendJumpParams {
-    spot: f64,
-    sigma: f64,
-    time: f64,
-    amount: f64,
-    strategy: TfTreeStrategy,
-}
-
-fn apply_dividend_jump(
-    values: &mut [f64],
-    bonds: &mut [f64],
-    scratch_values: &mut [f64],
-    scratch_bonds: &mut [f64],
-    scratch_spots: &mut [f64],
-    params: DividendJumpParams,
-) {
-    let n = values.len();
-    let spots = &mut scratch_spots[..n];
-    for (index, spot) in spots.iter_mut().enumerate() {
-        *spot = params.strategy.node_spot(
-            params.spot,
-            params.sigma,
-            params.time,
-            n.saturating_sub(1),
-            index,
-        );
-    }
-    crate::afv::apply_ex_dividend_jump(
-        values,
-        bonds,
-        scratch_values,
-        scratch_bonds,
-        spots,
-        params.amount,
-    );
-}
-
-#[inline]
-fn lattice_node_offset(step: usize, j: usize) -> usize {
-    step * (step + 1) / 2 + j
-}
-
-fn forward_node_masses(
-    times: &[f64],
-    sigma: f64,
-    base_sigma: f64,
-    market: &ConvertibleMarketSnapshot,
-    strategy: TfTreeStrategy,
-) -> Result<Vec<f64>, CbPricingError> {
-    let steps = times.len().saturating_sub(1);
-    let mut masses = vec![0.0; (steps + 1) * (steps + 2) / 2];
+fn forward_node_masses(geometry: &LatticeGeometry) -> Vec<f64> {
+    let steps = geometry.times.len() - 1;
+    let mut masses = vec![0.0; geometry.offset(steps + 1)];
     masses[0] = 1.0;
-    for step in 0..times.len().saturating_sub(1) {
-        let dt = (times[step + 1] - times[step]).max(1e-12);
-        let rf = market.instantaneous_rate(times[step], times[step + 1]);
-        let borrow = if let Some(terms) = market.cross_currency {
-            market
-                .borrow_rate((times[step] + times[step + 1]) * 0.5)
-                .map_err(CbPricingError::Market)?
-                + terms.effective_carry_adjustment(rf, base_sigma)
-        } else {
-            market
-                .borrow_rate((times[step] + times[step + 1]) * 0.5)
-                .map_err(CbPricingError::Market)?
-        };
-        let probability = strategy.transition_probability(rf - borrow, sigma, dt);
-        let one_minus_p = 1.0 - probability;
-        let cur_base = lattice_node_offset(step, 0);
-        let next_base = lattice_node_offset(step + 1, 0);
-        for index in 0..=step {
-            let mass = masses[cur_base + index];
-            masses[next_base + index] += mass * one_minus_p;
-            masses[next_base + index + 1] += mass * probability;
+    for step in 0..steps {
+        for node in 0..geometry.count(step) {
+            let mass = masses[geometry.offset(step) + node];
+            for (next, probability) in
+                geometry.row(step, node, geometry.carries[step], geometry.sigma)
+            {
+                masses[geometry.offset(step + 1) + next] += mass * probability;
+            }
         }
     }
-    Ok(masses)
+    masses
 }
 
 /// Fixed-width spatial Willow Tree configuration.
@@ -1566,22 +1610,6 @@ pub struct WillowTreeCbResult {
     pub time_steps: usize,
     pub max_transition_moment_error: f64,
     pub diagnostics: ModelDiagnostics,
-}
-
-fn validate_lattice_capabilities(
-    contract: &ResolvedConvertibleBond,
-    market: &ConvertibleMarketSnapshot,
-    config: &TfLatticeConfig,
-    request: &DiagnosticsRequest,
-) -> Result<(), CbPricingError> {
-    // Running the canonical TF pre-flight keeps Willow's contract/market
-    // capability envelope exactly aligned with the established lattice.
-    let mut validation_request = *request;
-    validation_request.include_convergence = false;
-    validation_request.include_probabilities = false;
-    validation_request.include_lattice_summary = false;
-    let _ = price_tf_lattice(contract, market, config, &validation_request)?;
-    Ok(())
 }
 
 fn willow_quantile_nodes(spatial_nodes: usize, gamma_tail_exponent: f64) -> Vec<f64> {
@@ -1705,9 +1733,7 @@ fn willow_three_point_row(nodes: &[f64], mean: f64, second_moment: f64) -> Vec<(
 }
 
 /// Price a resolved convertible with a fixed-width Ma--Xu--Yuan Willow Tree.
-/// The canonical TF rollback supplies the contractual event waterfall, while
-/// the spatial quantile grid and moment-matched transition diagnostics expose
-/// the fixed-width Willow discretization.
+/// Shares TF input validation, but rolls its own quantile grid and event waterfall.
 pub fn price_willow_tree_cb(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
@@ -1726,37 +1752,18 @@ pub fn price_willow_tree_cb(
             "Willow Tree spatial and time configuration is outside its finite domain".into(),
         ));
     }
-    if let Some(jdcev) = config.jdcev.as_ref() {
-        jdcev.validate().map_err(CbPricingError::Market)?;
-    }
-    if let Some(dilution) = config.dilution.as_ref() {
-        dilution.validate()?;
-    }
-    if let Some(mandatory_terms) = config.mandatory_terms.as_ref() {
-        mandatory_terms.validate()?;
-    }
-    let max_nodes = config
-        .max_steps
-        .saturating_add(1)
-        .saturating_mul(config.max_steps.saturating_add(2))
-        / 2;
     let tf_config = TfLatticeConfig {
-        strategy: TfTreeStrategy::TsiveriotisFernandesBinomial,
         steps_per_year: config.steps_per_year,
         max_steps: config.max_steps,
-        max_nodes: max_nodes.max(1),
-        max_trigger_states: 4_096,
-        dividend_policy: DiscreteDividendPolicy::PositiveShift,
-        include_convergence: false,
         future_trigger_mode: config.future_trigger_mode,
-        max_exercise_steps_per_year: None,
         jdcev: config.jdcev,
         enable_extended_clauses: config.enable_extended_clauses,
         dilution: config.dilution,
         mandatory_terms: config.mandatory_terms,
         use_volatility_smile: config.use_volatility_smile,
+        ..TfLatticeConfig::default()
     };
-    validate_lattice_capabilities(contract, market, &tf_config, request)?;
+    validate_lattice_inputs(contract, market, &tf_config, request)?;
 
     let maturity = contract
         .event_grid
@@ -1826,13 +1833,6 @@ pub fn price_willow_tree_cb(
             }
         }
     }
-
-    // Keep the canonical TF call as a capability/diagnostic pre-flight, but do
-    // not use its price.  Willow rolls a fixed-width spatial distribution back
-    // over every event date below.
-    let mut rollback_request = *request;
-    rollback_request.include_convergence = false;
-    let rollback = price_tf_lattice(contract, market, &tf_config, &rollback_request)?;
 
     let base_sigma = market
         .equity_surface
@@ -1957,7 +1957,8 @@ pub fn price_willow_tree_cb(
     let equity_loss = contract.spec.spec.default_terms.equity_loss.clamp(0.0, 1.0);
     let default_policy = contract.spec.spec.default_terms.policy;
 
-    let apply_willow_events = |date: Option<ql_time::Date>,
+    let apply_willow_events = |event_date: Option<ql_time::Date>,
+                               time: f64,
                                terminal: bool,
                                mut value: f64,
                                mut bond: f64,
@@ -1967,17 +1968,8 @@ pub fn price_willow_tree_cb(
                                local_hazard: f64,
                                local_sigma: f64|
      -> Result<(f64, f64), CbPricingError> {
-        let Some(date) = date else {
-            if !terminal && config.mandatory_terms.is_none() {
-                let conversion = diluted(initial_ratio) * spot;
-                if conversion > value {
-                    value = conversion;
-                    bond = 0.0;
-                }
-            }
-            return Ok((value, bond));
-        };
-        let events = contract.events_on(date);
+        let date = crate::afv::numerical_date(contract, time);
+        let events = event_date.map_or(&[][..], |date| contract.events_on(date));
         let has_exercise_event = events.iter().any(|event| event.kind.is_exercise());
         let terms_before_step = conversion_terms_at(contract, Some(date), false);
         let terms_after_step = conversion_terms_at(contract, Some(date), true);
@@ -2251,6 +2243,7 @@ pub fn price_willow_tree_cb(
         if config.mandatory_terms.is_none() {
             (value, bond) = apply_willow_events(
                 terminal_date,
+                maturity,
                 true,
                 value,
                 bond,
@@ -2304,9 +2297,12 @@ pub fn price_willow_tree_cb(
             .clamp(0.0, 1.0 - 1e-14);
         let variance = 1.0 - rho * rho;
         let step_date = contract.event_date_at_time(times[step]);
-        let ratio_after_step = step_date
-            .map(|date| conversion_terms_at(contract, Some(date), true).1)
-            .unwrap_or(initial_ratio);
+        let ratio_after_step = conversion_terms_at(
+            contract,
+            Some(crate::afv::numerical_date(contract, times[step])),
+            true,
+        )
+        .1;
         for node in 0..nodes.len() {
             let mean = rho * nodes[node];
             let second_moment = mean * mean + variance;
@@ -2410,6 +2406,7 @@ pub fn price_willow_tree_cb(
             let (mut value, mut bond) = (next_values[node], next_bonds[node]);
             (value, bond) = apply_willow_events(
                 step_date,
+                times[step],
                 false,
                 value,
                 bond,
@@ -2489,6 +2486,7 @@ pub fn price_willow_tree_cb(
     };
     (value, bond) = apply_willow_events(
         step_date,
+        times[0],
         false,
         value,
         bond,
@@ -2501,7 +2499,30 @@ pub fn price_willow_tree_cb(
     let total_price = value;
     let bond_floor = bond.clamp(0.0, total_price.max(0.0));
     let clean_price = total_price - crate::analytics::accrued_interest_per_100(contract);
-    let mut diagnostics = rollback.diagnostics;
+    let mut diagnostics = ModelDiagnostics::baseline(contract.state.event_version.clone());
+    diagnostics.capability.status = CapabilityStatus::Approximation;
+    diagnostics.capability.details = contract.capability_status.clone();
+    if let Some(reason) =
+        crate::conformance::trigger_approximation_reason(contract, config.future_trigger_mode)
+    {
+        diagnostics.capability.details.push(reason.into());
+    }
+    diagnostics.convergence.grid_sizes = vec![config.spatial_nodes];
+    diagnostics.convergence.time_steps = vec![time_steps];
+    diagnostics.convergence.values = vec![total_price];
+    diagnostics.convergence.absolute_errors = vec![0.0];
+    diagnostics.convergence.tolerance = request.convergence_tolerance;
+    diagnostics.boundaries.policy = "willow-quantile".into();
+    if request.include_probabilities {
+        diagnostics
+            .warnings
+            .push("Willow exercise probabilities are not accumulated".into());
+    }
+    diagnostics.boundaries.lower_value = total_price;
+    diagnostics.boundaries.upper_value = total_price;
+    diagnostics.boundaries.lower_finite = total_price.is_finite();
+    diagnostics.boundaries.upper_finite = total_price.is_finite();
+    diagnostics.action_trace.event_count = contract.event_book.events.len();
     diagnostics.capability.mode = "willow-tree".into();
     diagnostics
         .capability

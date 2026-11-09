@@ -240,7 +240,7 @@ pub fn exercise_accrued_amount(
 ) -> f64 {
     coupons
         .iter()
-        .find(|coupon| {
+        .filter(|coupon| {
             exercise_date > coupon.accrual_start
                 && exercise_date < coupon.payment_date
                 && coupon
@@ -248,7 +248,7 @@ pub fn exercise_accrued_amount(
                     .is_none_or(|ex_date| exercise_date < ex_date)
         })
         .map(|coupon| accrued_interest(coupon, exercise_date, face_per_unit).amount)
-        .unwrap_or(0.0)
+        .sum()
 }
 
 pub fn clean_dirty_from_amount(

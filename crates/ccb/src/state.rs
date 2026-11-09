@@ -1,5 +1,6 @@
 use crate::contract::{
-    CorporateAction, MissingObservationPolicy, Timestamp, TriggerRule, ValidatedContractSpec,
+    CorporateAction, ExchangeableDividendRule, MissingObservationPolicy, Timestamp, TriggerRule,
+    ValidatedContractSpec,
 };
 use crate::errors::CbDataError;
 use crate::events::EventLedgerVersion;
@@ -534,6 +535,22 @@ struct HistoricalObservation {
     status: ObservationStatus,
 }
 
+pub(crate) fn reset_conversion_price(
+    spec: &ValidatedContractSpec,
+    reset: &crate::contract::ResetRule,
+    prevailing: f64,
+) -> f64 {
+    round_half_up_decimals(
+        reset.adjusted_conversion_price_with_reference(
+            prevailing,
+            spec.spec.conversion.initial_price,
+        ),
+        spec.spec.conversion_settlement.price_decimals,
+    )
+    .min(prevailing)
+    .max(f64::MIN_POSITIVE)
+}
+
 pub fn replay_historical(
     spec: &ValidatedContractSpec,
     input: &CbHistoricalState<'_>,
@@ -566,6 +583,7 @@ pub(crate) fn replay_historical_with_options(
     });
 
     let mut previous_date = None;
+    let mut prevailing_close = None;
     let mut action_idx = 0usize;
     let mut observations = Vec::with_capacity(input.closes.len());
     let mut audit = if record_audit {
@@ -618,7 +636,12 @@ pub(crate) fn replay_historical_with_options(
         while action_idx < corporate_actions.len()
             && corporate_actions[action_idx].date() <= close.date
         {
-            apply_action(&mut state, spec, corporate_actions[action_idx]);
+            apply_action(
+                &mut state,
+                spec,
+                corporate_actions[action_idx],
+                &mut prevailing_close,
+            );
             action_idx += 1;
         }
         let observation = HistoricalObservation {
@@ -657,6 +680,13 @@ pub(crate) fn replay_historical_with_options(
         }
         observations.push(observation);
         previous_date = Some(close.date);
+        if matches!(
+            close.status,
+            ObservationStatus::Traded | ObservationStatus::LimitHit
+        ) && let Some(spot) = close.close.filter(|spot| *spot > 0.0)
+        {
+            prevailing_close = Some(spot);
+        }
     }
 
     // A historical tape can legitimately stop before the valuation date. Any
@@ -665,7 +695,12 @@ pub(crate) fn replay_historical_with_options(
     while action_idx < corporate_actions.len()
         && corporate_actions[action_idx].date() <= valuation_date
     {
-        apply_action(&mut state, spec, corporate_actions[action_idx]);
+        apply_action(
+            &mut state,
+            spec,
+            corporate_actions[action_idx],
+            &mut prevailing_close,
+        );
         action_idx += 1;
     }
 
@@ -763,18 +798,21 @@ fn apply_action(
     state: &mut ConvertibleState,
     spec: &ValidatedContractSpec,
     action: &CorporateAction,
+    prevailing_spot: &mut Option<f64>,
 ) {
-    match action {
-        CorporateAction::PartialRedemption { fraction, .. } => {
-            state.outstanding_principal *= 1.0 - fraction;
-        }
-        _ => apply_corporate_action_terms(
+    if let CorporateAction::PartialRedemption { fraction, .. } = action {
+        state.outstanding_principal *= 1.0 - fraction;
+    } else {
+        apply_corporate_action_terms_with_spot(
             spec,
             &mut state.conversion_price,
             &mut state.conversion_ratio,
             action,
-        ),
+            *prevailing_spot,
+        );
     }
+    *prevailing_spot =
+        prevailing_spot.map(|spot| crate::resolve::corporate_action_spot(spot, action));
 }
 
 /// Apply the CSRC conversion-price/ratio transform for one corporate action.
@@ -788,14 +826,24 @@ pub(crate) fn apply_corporate_action_terms(
     conversion_ratio: &mut f64,
     action: &CorporateAction,
 ) {
+    apply_corporate_action_terms_with_spot(spec, conversion_price, conversion_ratio, action, None);
+}
+
+pub(crate) fn apply_corporate_action_terms_with_spot(
+    spec: &ValidatedContractSpec,
+    conversion_price: &mut f64,
+    conversion_ratio: &mut f64,
+    action: &CorporateAction,
+    cum_dividend_spot: Option<f64>,
+) {
     let decimals = spec.spec.conversion_settlement.price_decimals;
     let face = spec.spec.face_per_unit;
     match action {
         CorporateAction::PartialRedemption { .. } => {}
         CorporateAction::BonusOrSplit { factor, .. } if factor.is_finite() && *factor > 0.0 => {
-            *conversion_ratio *= *factor;
             *conversion_price = round_half_up_decimals(*conversion_price / *factor, decimals)
                 .max(f64::MIN_POSITIVE);
+            *conversion_ratio = face / *conversion_price;
         }
         CorporateAction::CapitalReduction { factor, .. } if factor.is_finite() && *factor > 0.0 => {
             *conversion_price = round_half_up_decimals(*conversion_price / *factor, decimals)
@@ -807,6 +855,7 @@ pub(crate) fn apply_corporate_action_terms(
         {
             *conversion_price = round_half_up_decimals(conversion_price.min(*new_price), decimals)
                 .max(statutory_floor_for(spec))
+                .min(*conversion_price)
                 .max(f64::MIN_POSITIVE);
             *conversion_ratio = face / *conversion_price;
         }
@@ -846,31 +895,23 @@ pub(crate) fn apply_corporate_action_terms(
         CorporateAction::Dividend {
             amount_per_share, ..
         } if amount_per_share.is_finite() => {
-            if matches!(
+            let adjusted = if matches!(
                 spec.spec.instrument_class,
                 crate::contract::InstrumentClass::Exchangeable
-            ) {
-                let s_ref = (*conversion_price)
-                    .max(spec.spec.conversion.initial_price)
-                    .max(1e-6);
-                let adjusted = ql_instruments::apply_corporate_action_conversion_price(
-                    *conversion_price,
-                    ql_instruments::EquityCorporateAction::CashDividend {
-                        cash_dividend_per_share: *amount_per_share,
-                        cum_dividend_spot: Some(s_ref),
-                        policy: ql_instruments::DividendAdjustmentPolicy::ProportionalSpot,
-                    },
-                    None,
-                );
-                *conversion_price = round_half_up_decimals(adjusted, decimals)
+            ) && spec.spec.conversion.exchangeable_dividend_rule
+                == ExchangeableDividendRule::ProportionalSpot
+            {
+                let spot = cum_dividend_spot
+                    .filter(|spot| spot.is_finite() && *spot > 0.0)
+                    .unwrap_or(*conversion_price);
+                *conversion_price * (spot - *amount_per_share).max(0.0) / spot
+            } else {
+                *conversion_price - *amount_per_share
+            };
+            *conversion_price =
+                round_half_up_decimals(adjusted.max(anti_dilution_floor(spec)), decimals)
                     .max(anti_dilution_floor(spec))
                     .max(f64::MIN_POSITIVE);
-            } else {
-                *conversion_price =
-                    round_half_up_decimals(*conversion_price - *amount_per_share, decimals)
-                        .max(anti_dilution_floor(spec))
-                        .max(f64::MIN_POSITIVE);
-            }
             *conversion_ratio = face / *conversion_price;
         }
         CorporateAction::EquityDistribution {

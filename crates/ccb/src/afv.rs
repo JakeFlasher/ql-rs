@@ -230,47 +230,47 @@ fn implicit_rate_slice_solve(
     result
 }
 
-fn two_factor_base_report(
-    contract: &ResolvedConvertibleBond,
+fn fitted_rate_shifts(
     market: &ConvertibleMarketSnapshot,
-    config: &TwoFactorCbConfig,
-) -> Result<CbPriceReport, CbPricingError> {
-    let pde_config = AfvPdeConfig {
-        scheme: AfvPdeScheme::ImplicitEuler,
-        boundary_policy: AfvBoundaryPolicy::Asymptotic,
-        spot_nodes: config.spot_nodes,
-        time_steps: config.time_steps,
-        log_half_width: 2.0,
-        smoothing_width: 1e-5,
-        max_working_cells: config
-            .spot_nodes
-            .saturating_mul(config.time_steps)
-            .saturating_mul(config.rate_states)
-            .max(1),
-        future_trigger_mode: FutureTriggerMode::ImpliedBarrierApproximation,
-        fallback_to_implicit: true,
-        use_volatility_smile: config.use_volatility_smile,
-        jdcev: config.jdcev,
-        enable_extended_clauses: true,
-        dilution: config.dilution,
-        mandatory_terms: config.mandatory_terms,
-    };
-    let diagnostics_request = DiagnosticsRequest::default();
-    let result = price_afv_pde(contract, market, &pde_config, &diagnostics_request)?;
-    let probabilities = result.diagnostics.probabilities;
-    Ok(CbPriceReport {
-        model_price: result.total_price,
-        total_price: result.total_price,
-        bond_floor: result.bond_floor,
-        equity_value: result.equity_value,
-        exercise_summary: ExerciseSummary {
-            prob_conversion: probabilities.conversion,
-            prob_call: probabilities.issuer_call,
-            prob_put: probabilities.holder_put,
-            prob_default: probabilities.default,
-        },
-        diagnostics: result.diagnostics,
-    })
+    times: &[f64],
+    grid: &[f64],
+    lower: &[f64],
+    diagonal: &[f64],
+    upper: &[f64],
+) -> Result<Vec<f64>, CbPricingError> {
+    let n = grid.len();
+    let mut state_prices = vec![0.0; n];
+    state_prices[n / 2] = 1.0;
+    let mut transpose_lower = vec![0.0; n];
+    let mut transpose_upper = vec![0.0; n];
+    transpose_lower[1..].copy_from_slice(&upper[..n - 1]);
+    transpose_upper[..n - 1].copy_from_slice(&lower[1..]);
+    let mut shifts = Vec::with_capacity(times.len() - 1);
+    for interval in times.windows(2) {
+        let dt = interval[1] - interval[0];
+        for (price, x) in state_prices.iter_mut().zip(grid) {
+            *price *= (-x * dt).exp();
+        }
+        state_prices = implicit_rate_slice_solve(
+            &state_prices,
+            &transpose_lower,
+            diagonal,
+            &transpose_upper,
+            dt,
+        );
+        let mass = state_prices.iter().sum::<f64>();
+        let discount = market.discount_factor(interval[1]);
+        if !mass.is_finite() || mass <= 0.0 || !discount.is_finite() || discount <= 0.0 {
+            return Err(CbPricingError::Solver(
+                "invalid state prices or discount factors in rate fit".into(),
+            ));
+        }
+        shifts.push((mass.ln() - discount.ln()) / dt);
+        for price in &mut state_prices {
+            *price *= discount / mass;
+        }
+    }
+    Ok(shifts)
 }
 
 fn two_factor_max_trigger_states(config: &TwoFactorCbConfig) -> usize {
@@ -291,11 +291,11 @@ fn apply_two_factor_event_projection(
     values: &mut [Vec<f64>],
     bond_values: &mut [Vec<f64>],
     date: Option<Date>,
+    conversion_date: Date,
     mid_time: f64,
     rf: f64,
     borrow: f64,
     base_sigma: f64,
-    initial_ratio: f64,
     face: f64,
     terminal: bool,
     trigger_mode: FutureTriggerMode,
@@ -312,20 +312,14 @@ fn apply_two_factor_event_projection(
     });
     let date_events = date.map_or(&[][..], |event_date| contract.events_on(event_date));
     let has_exercise_event = date_events.iter().any(|event| event.kind.is_exercise());
-    let terms_after = date
-        .map(|event_date| conversion_terms_at(contract, Some(event_date), true))
-        .unwrap_or((contract.state.conversion_price, initial_ratio));
-    let terms_before = date
-        .map(|event_date| conversion_terms_at(contract, Some(event_date), false))
-        .unwrap_or((contract.state.conversion_price, initial_ratio));
+    let terms_after = conversion_terms_at(contract, Some(conversion_date), true);
+    let terms_before = conversion_terms_at(contract, Some(conversion_date), date.is_none());
     let ratio_after = terms_after.1;
     let diluted_ratio_after = diluted(ratio_after);
     let ratio_before = terms_before.1;
     let current_conversion_price_after = terms_after.0;
     let current_conversion_price_before = terms_before.0;
-    let conversion_available = date
-        .map(|event_date| contract.conversion_is_available(event_date))
-        .unwrap_or_else(|| contract.conversion_is_available(contract.valuation_date));
+    let conversion_available = contract.conversion_is_available(conversion_date);
     let remap = !terminal && date.is_some_and(|d| d > contract.valuation_date);
     let conversion_ratio = if remap
         && date_events
@@ -338,7 +332,7 @@ fn apply_two_factor_event_projection(
     };
     let carry_rate_for_slice = |rf_slice: f64| rf_slice - borrow;
     for (r, (values_r, bond_r)) in values.iter_mut().zip(bond_values.iter_mut()).enumerate() {
-        let rf_slice = (rf + grid[r]).max(-0.05);
+        let rf_slice = rf + grid[r];
         let carry_rate = carry_rate_for_slice(rf_slice);
         for i in 0..spots.len() {
             let spot_i = spots[i];
@@ -569,23 +563,40 @@ fn two_factor_core_price(
     market: &ConvertibleMarketSnapshot,
     config: &TwoFactorCbConfig,
 ) -> Result<(CbPriceReport, f64, f64), CbPricingError> {
+    if market.valuation_date != contract.valuation_date
+        || market.venue != contract.spec.spec.venue
+        || market.currency != contract.spec.spec.currency
+    {
+        return Err(CbPricingError::InvalidRequest(
+            "market identity must match the resolved contract".into(),
+        ));
+    }
+    if let Some(fx) = market.cross_currency {
+        fx.validate().map_err(CbPricingError::Market)?;
+    }
+    if let Some(dilution) = config.dilution.as_ref() {
+        dilution.validate()?;
+    }
+    if contract.spec.spec.has_floating_coupon() {
+        return Err(CbPricingError::UnsupportedClause(
+            "AFV/PDE floating coupons require a dedicated fixing backend".into(),
+        ));
+    }
+    if !matches!(
+        contract.spec.spec.instrument_class,
+        InstrumentClass::PublicOffering
+            | InstrumentClass::Exchangeable
+            | InstrumentClass::PrivatePlacement
+            | InstrumentClass::SecuredOrGuaranteed
+            | InstrumentClass::MandatoryConversion
+    ) {
+        return Err(CbPricingError::UnsupportedInstrumentClass(format!(
+            "{:?}",
+            contract.spec.spec.instrument_class
+        )));
+    }
     let grid = two_factor_rate_grid(config);
     let (rate_lower, rate_diagonal, rate_upper) = two_factor_rate_generator(config, &grid);
-    if config.rate_volatility == 0.0
-        && config.credit_rate_beta == 0.0
-        && config.equity_credit_correlation == 0.0
-        && config.equity_rate_correlation == 0.0
-    {
-        let mut report = two_factor_base_report(contract, market, config)?;
-        report.diagnostics.capability.mode = "two-factor-adi".into();
-        report
-            .diagnostics
-            .capability
-            .details
-            .push(format!("rate-states:{}", config.rate_states));
-        return Ok((report, grid[0], *grid.last().unwrap_or(&grid[0])));
-    }
-
     let m = config.spot_nodes.max(15) | 1;
     let nr = config.rate_states;
     let nt = config.time_steps.max(8);
@@ -604,7 +615,20 @@ fn two_factor_core_price(
     let base_sigma = market
         .equity_surface
         .as_ref()
-        .map_or(0.0, |surface| surface.flat_volatility.max(0.0));
+        .map(|surface| surface.flat_volatility)
+        .ok_or_else(|| {
+            CbPricingError::Market(crate::errors::CbMarketError::MissingMarketInput(
+                "equity volatility".into(),
+            ))
+        })?;
+    if !market.spot.is_finite() || market.spot <= 0.0 || !base_sigma.is_finite() || base_sigma < 0.0
+    {
+        return Err(CbPricingError::Market(
+            crate::errors::CbMarketError::InvalidMarketInput(
+                "spot and equity volatility must be finite and in domain".into(),
+            ),
+        ));
+    }
     let (effective_spot, sigma) = if market.cross_currency.is_some() {
         (
             market.effective_spot(),
@@ -628,7 +652,14 @@ fn two_factor_core_price(
     if dt_values.is_empty() {
         return Err(CbPricingError::Solver("empty two-factor time grid".into()));
     }
-    let initial_ratio = contract.state.conversion_ratio;
+    let shifts = fitted_rate_shifts(
+        market,
+        &times,
+        &grid,
+        &rate_lower,
+        &rate_diagonal,
+        &rate_upper,
+    )?;
     let diluted = |ratio: f64| diluted_conversion_ratio(ratio, config.dilution.as_ref());
     let face = contract.spec.spec.face_per_unit;
     let terminal_date = contract.event_grid.dates.last().copied();
@@ -719,11 +750,11 @@ fn two_factor_core_price(
             &mut values,
             &mut bond_values,
             terminal_date,
+            numerical_date(contract, maturity),
             maturity,
             terminal_rf,
             terminal_borrow,
             base_sigma,
-            initial_ratio,
             face,
             true,
             FutureTriggerMode::ImpliedBarrierApproximation,
@@ -776,13 +807,12 @@ fn two_factor_core_price(
                 .map_err(CbPricingError::Market)?
         };
         let date = contract.event_date_at_time(left_time);
-        let terms_after = date
-            .map(|event_date| conversion_terms_at(contract, Some(event_date), true))
-            .unwrap_or((contract.state.conversion_price, initial_ratio));
+        let conversion_date = numerical_date(contract, left_time);
+        let terms_after = conversion_terms_at(contract, Some(conversion_date), true);
         let diluted_ratio_after = diluted(terms_after.1);
         let cash_recovery = recovery * contract.state.outstanding_principal;
         for r in 0..nr {
-            let rf_slice = (rf + grid[r]).max(-0.05);
+            let rf_slice = shifts[step] + grid[r];
             let base_hazard = market.hazard_rate(mid_time).max(0.0);
             let mut bond_rhs = vec![0.0; m];
             for i in 0..m {
@@ -809,7 +839,7 @@ fn two_factor_core_price(
                 if i == 0 || i + 1 == m {
                     tri_l[i] = 0.0;
                     tri_u[i] = 0.0;
-                    tri_d[i] = 1.0 + dt * (rf_slice + hazard_slice_i);
+                    tri_d[i] = 1.0 + dt * hazard_slice_i;
                     rhs[i] = values[r][i];
                     bond_rhs[i] = bond_values[r][i];
                 } else {
@@ -830,19 +860,19 @@ fn two_factor_core_price(
                             (
                                 a_diff - b_adv,
                                 a_diff + b_adv,
-                                -2.0 * a_diff - rf_slice - hazard_slice_i,
+                                -2.0 * a_diff - hazard_slice_i,
                             )
                         } else if mu >= 0.0 {
                             (
                                 a_diff,
                                 a_diff + mu * inv_dx,
-                                -2.0 * a_diff - mu * inv_dx - rf_slice - hazard_slice_i,
+                                -2.0 * a_diff - mu * inv_dx - hazard_slice_i,
                             )
                         } else {
                             (
                                 a_diff - mu * inv_dx,
                                 a_diff,
-                                -2.0 * a_diff + mu * inv_dx - rf_slice - hazard_slice_i,
+                                -2.0 * a_diff + mu * inv_dx - hazard_slice_i,
                             )
                         };
                     let default_payoff = match default_policy {
@@ -930,6 +960,14 @@ fn two_factor_core_price(
                 }
             }
         }
+        // Exact risk-free discounting, outside both implicit directional solves.
+        for r in 0..nr {
+            let discount = (-(shifts[step] + grid[r]) * dt).exp();
+            for i in 0..m {
+                next_values[r][i] *= discount;
+                next_bonds[r][i] *= discount;
+            }
+        }
         let market_time_dividend_amount = market
             .dividends
             .iter()
@@ -984,11 +1022,11 @@ fn two_factor_core_price(
             &mut next_values,
             &mut next_bonds,
             date,
+            conversion_date,
             mid_time,
-            rf,
+            shifts[step],
             borrow,
             base_sigma,
-            initial_ratio,
             face,
             false,
             FutureTriggerMode::ImpliedBarrierApproximation,
@@ -1056,7 +1094,7 @@ pub fn price_two_factor_cb(
     baseline_config.credit_rate_beta = 0.0;
     baseline_config.equity_credit_correlation = 0.0;
     baseline_config.equity_rate_correlation = 0.0;
-    let baseline_report = two_factor_base_report(contract, market, &baseline_config)?;
+    let baseline_report = two_factor_core_price(contract, market, &baseline_config)?.0;
     let (report, rate_grid_min, rate_grid_max) = two_factor_core_price(contract, market, config)?;
 
     let mut vol_bump_config = config.clone();
@@ -1613,6 +1651,7 @@ pub(crate) fn price_afv_pde_with_ift_greeks_and_bond_vega(
         config,
         request,
         None,
+        None,
         Some(&mut derivatives),
         &mut solve_count,
     )?;
@@ -1642,6 +1681,183 @@ pub(crate) fn price_afv_pde_with_ift_greeks_and_bond_vega(
     ))
 }
 
+/// Time-major sampled instantaneous variances at absolute log stock prices.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LocalVarianceGrid {
+    pub times: Vec<f64>,
+    pub log_spots: Vec<f64>,
+    pub variances: Vec<f64>,
+}
+
+impl LocalVarianceGrid {
+    pub fn validate(&self) -> Result<(), CbPricingError> {
+        if self.times.is_empty()
+            || self.log_spots.is_empty()
+            || self.times.len().checked_mul(self.log_spots.len()) != Some(self.variances.len())
+            || self.times.iter().any(|t| !t.is_finite() || *t < 0.0)
+            || self
+                .log_spots
+                .iter()
+                .any(|x| !x.is_finite() || !x.exp().is_finite() || x.exp() <= 0.0)
+            || self.times.windows(2).any(|w| w[0] >= w[1])
+            || self.log_spots.windows(2).any(|w| w[0] >= w[1])
+            || self.variances.iter().any(|v| !v.is_finite() || *v < 0.0)
+        {
+            return Err(CbPricingError::InvalidRequest(
+                "local variance grid must have increasing finite axes and non-negative finite time-major variances".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Bilinear interpolation with continuous, flat extrapolation at the domain edges.
+    /// Invalid queries or dimensions return NaN; pricing validates the entire grid first.
+    pub fn variance_at(&self, time: f64, spot: f64) -> f64 {
+        if !time.is_finite()
+            || !spot.is_finite()
+            || spot <= 0.0
+            || self.times.is_empty()
+            || self.log_spots.is_empty()
+            || self.times.len().checked_mul(self.log_spots.len()) != Some(self.variances.len())
+        {
+            return f64::NAN;
+        }
+        let t = time.clamp(self.times[0], self.times[self.times.len() - 1]);
+        let x = spot
+            .ln()
+            .clamp(self.log_spots[0], self.log_spots[self.log_spots.len() - 1]);
+        let (lo, hi) = interpolation_indices(&self.times, t);
+        let n = self.log_spots.len();
+        let lower = interpolate_grid(&self.log_spots, &self.variances[lo * n..(lo + 1) * n], x);
+        if lo == hi {
+            return lower;
+        }
+        let upper = interpolate_grid(&self.log_spots, &self.variances[hi * n..(hi + 1) * n], x);
+        lower + (upper - lower) * (t - self.times[lo]) / (self.times[hi] - self.times[lo])
+    }
+}
+
+/// Sample Dupire's total-variance formula, differentiating time at fixed
+/// k = ln(K/F(t)), F(t) = spot exp(-borrow_rate t) / discount_factor(t).
+/// The t=0 boundary uses the short-time limit sampled at 1e-5 years.
+pub fn sample_dupire_local_variance<S: ql_vol::VolSurface>(
+    surface: &S,
+    spot: f64,
+    discount_curve: &ql_curves::DiscountCurve<f64>,
+    borrow_rate: f64,
+    times: &[f64],
+    log_spots: &[f64],
+) -> Result<LocalVarianceGrid, CbPricingError> {
+    use ql_curves::YieldTermStructure;
+    if !spot.is_finite() || spot <= 0.0 || !borrow_rate.is_finite() {
+        return Err(CbPricingError::InvalidRequest(
+            "invalid Dupire spot or borrow rate".into(),
+        ));
+    }
+    ql_curves::DiscountCurve::try_new(
+        discount_curve.reference_date,
+        discount_curve.times.clone(),
+        discount_curve.discounts.clone(),
+    )
+    .map_err(|error| {
+        CbPricingError::InvalidRequest(format!("invalid Dupire discount curve: {error}"))
+    })?;
+    let size = times
+        .len()
+        .checked_mul(log_spots.len())
+        .ok_or_else(|| CbPricingError::ResourceLimit("local variance grid is too large".into()))?;
+    let mut grid = LocalVarianceGrid {
+        times: times.to_vec(),
+        log_spots: log_spots.to_vec(),
+        variances: vec![1.0; size],
+    };
+    grid.validate()?;
+    let forward = |t: f64| -> Result<f64, CbPricingError> {
+        let discount = discount_curve.discount_factor(t);
+        let f = spot * (-borrow_rate * t).exp() / discount;
+        if !discount.is_finite() || discount <= 0.0 || !f.is_finite() || f <= 0.0 {
+            return Err(CbPricingError::InvalidRequest(
+                "invalid Dupire forward discount factor".into(),
+            ));
+        }
+        Ok(f)
+    };
+    let total_variance = |t: f64, k: f64| -> Result<f64, CbPricingError> {
+        let strike = forward(t)? * k.exp();
+        let w = surface
+            .black_variance(ql_vol::Tenor(t), ql_vol::Strike(strike))
+            .map_err(|error| CbPricingError::InvalidMarket(format!("Dupire surface: {error}")))?
+            .0;
+        Ok(w)
+    };
+    for (i, &time) in times.iter().enumerate() {
+        let t = time.max(1e-5);
+        for (j, &x) in log_spots.iter().enumerate() {
+            let k = x - forward(t)?.ln();
+            grid.variances[i * log_spots.len() + j] = dupire_variance_at(&total_variance, t, k)?;
+        }
+    }
+    Ok(grid)
+}
+
+fn dupire_variance_at(
+    total_variance: &impl Fn(f64, f64) -> Result<f64, CbPricingError>,
+    t: f64,
+    k: f64,
+) -> Result<f64, CbPricingError> {
+    let h = 1e-3;
+    let dt = (1e-3 * t).max(1e-6).min(0.5 * t);
+    let w = total_variance(t, k)?;
+    let up = total_variance(t, k + h)?;
+    let down = total_variance(t, k - h)?;
+    let later = total_variance(t + dt, k)?;
+    let earlier = total_variance(t - dt, k)?;
+    let invalid = || {
+        CbPricingError::InvalidMarket(format!(
+            "Dupire requires positive variance/density and non-negative calendar slope at t={t}, k={k}"
+        ))
+    };
+    if [w, up, down, later, earlier]
+        .iter()
+        .any(|w| !w.is_finite() || *w <= 0.0)
+    {
+        return Err(invalid());
+    }
+    let wk = (up - down) / (2.0 * h);
+    let wkk = (up - 2.0 * w + down) / (h * h);
+    let wt = (later - earlier) / (2.0 * dt);
+    let density =
+        (1.0 - k * wk / (2.0 * w)).powi(2) - 0.25 * (1.0 / w + 0.25) * wk * wk + 0.5 * wkk;
+    if !wt.is_finite() || wt < -1e-12 || !density.is_finite() || density <= 0.0 {
+        return Err(invalid());
+    }
+    let variance = wt.max(0.0) / density;
+    if !variance.is_finite() {
+        return Err(invalid());
+    }
+    Ok(variance)
+}
+
+pub fn price_afv_pde_with_local_variance(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    config: &AfvPdeConfig,
+    local_variance: &LocalVarianceGrid,
+    diagnostics: &DiagnosticsRequest,
+) -> Result<AfvPdeResult, CbPricingError> {
+    local_variance.validate()?;
+    price_afv_pde_core(
+        contract,
+        market,
+        config,
+        diagnostics,
+        None,
+        Some(local_variance),
+        None,
+        &mut 0,
+    )
+}
+
 pub fn price_afv_pde(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
@@ -1665,6 +1881,7 @@ fn price_afv_pde_with_log_grid(
         request,
         custom_log_grid,
         None,
+        None,
         &mut 0,
     )
 }
@@ -1676,7 +1893,9 @@ pub(crate) fn price_afv_pde_with_solve_count(
     request: &DiagnosticsRequest,
 ) -> Result<(AfvPdeResult, usize), CbPricingError> {
     let mut count = 0;
-    let result = price_afv_pde_core(contract, market, config, request, None, None, &mut count)?;
+    let result = price_afv_pde_core(
+        contract, market, config, request, None, None, None, &mut count,
+    )?;
     Ok((result, count))
 }
 
@@ -1688,6 +1907,7 @@ fn price_afv_pde_core(
     config: &AfvPdeConfig,
     request: &DiagnosticsRequest,
     custom_log_grid: Option<&[f64]>,
+    local_variance: Option<&LocalVarianceGrid>,
     mut ift_output: Option<&mut IftDerivatives>,
     solve_count: &mut usize,
 ) -> Result<AfvPdeResult, CbPricingError> {
@@ -1938,6 +2158,7 @@ fn price_afv_pde_core(
         .equity_surface
         .as_ref()
         .map(|surface| surface.flat_volatility)
+        .or_else(|| local_variance.map(|grid| grid.variance_at(0.0, market.spot).sqrt()))
         .ok_or_else(|| {
             CbPricingError::Market(crate::errors::CbMarketError::MissingMarketInput(
                 "equity volatility".into(),
@@ -1960,8 +2181,10 @@ fn price_afv_pde_core(
         (market.spot, base_sigma)
     };
     let use_smile = config.use_volatility_smile && market.equity_smile.is_some();
-    let node_base_sigma = |spot_val: f64| -> f64 {
-        if use_smile {
+    let node_base_sigma = |time: f64, spot_val: f64| -> f64 {
+        if let Some(grid) = local_variance {
+            market.effective_volatility(grid.variance_at(time, spot_val).sqrt())
+        } else if use_smile {
             market.local_smile_volatility(spot_val, base_sigma)
         } else {
             sigma
@@ -1991,7 +2214,6 @@ fn price_afv_pde_core(
             *spot = effective_spot * x.exp();
         }
     }
-    let initial_ratio = contract.state.conversion_ratio;
     let diluted = |ratio: f64| diluted_conversion_ratio(ratio, config.dilution.as_ref());
     let face = contract.spec.spec.face_per_unit;
     let terminal_date = contract.event_grid.dates.last().copied();
@@ -2036,6 +2258,7 @@ fn price_afv_pde_core(
     let equity_loss = contract.spec.spec.default_terms.equity_loss.clamp(0.0, 1.0);
     let default_policy = contract.spec.spec.default_terms.policy;
     let use_node_local_operator = custom_log_grid.is_some()
+        || local_variance.is_some()
         || use_smile
         || config.jdcev.is_some()
         || (equity_loss - 1.0).abs() > 1e-12
@@ -2113,7 +2336,7 @@ fn price_afv_pde_core(
         let terminal_hazard = market.hazard_rate(maturity).max(0.0);
         let has_exercise_event = terminal_events.iter().any(|event| event.kind.is_exercise());
         for i in 0..m {
-            let base_s = node_base_sigma(spots[i]);
+            let base_s = node_base_sigma(maturity, spots[i]);
             let local_sigma = config
                 .jdcev
                 .map_or(base_s, |params| params.local_volatility(spots[i], base_s));
@@ -2394,9 +2617,8 @@ fn price_afv_pde_core(
         let theta_dt = theta * dt;
         let one_minus_theta_dt = (1.0 - theta) * dt;
         let date = contract.event_date_at_time(left_time);
-        let terms_after = date
-            .map(|date| conversion_terms_at(contract, Some(date), true))
-            .unwrap_or((contract.state.conversion_price, initial_ratio));
+        let conversion_date = numerical_date(contract, left_time);
+        let terms_after = conversion_terms_at(contract, Some(conversion_date), true);
         let ratio_after = terms_after.1;
         let diluted_ratio_after = diluted(ratio_after);
         let mu = (rf - borrow) - half_variance;
@@ -2422,7 +2644,7 @@ fn price_afv_pde_core(
                 continue;
             }
             let ((left, right, diagonal), source, bond_source) = if use_node_local_operator {
-                let base_s = node_base_sigma(spots[i]);
+                let base_s = node_base_sigma(mid_time, spots[i]);
                 let sigma_i = config
                     .jdcev
                     .map_or(base_s, |params| params.local_volatility(spots[i], base_s));
@@ -2559,15 +2781,11 @@ fn price_afv_pde_core(
                 })
                 .sum::<f64>();
         }
-        let terms_before = date
-            .map(|date| conversion_terms_at(contract, Some(date), false))
-            .unwrap_or((contract.state.conversion_price, initial_ratio));
+        let terms_before = conversion_terms_at(contract, Some(conversion_date), date.is_none());
         let ratio_before = terms_before.1;
         let current_conversion_price_before = terms_before.0;
         let current_conversion_price_after = terms_after.0;
-        let conversion_available = date
-            .map(|event_date| contract.conversion_is_available(event_date))
-            .unwrap_or_else(|| contract.conversion_is_available(contract.valuation_date));
+        let conversion_available = contract.conversion_is_available(conversion_date);
         let events = date
             .map(|event_date| contract.events_on(event_date))
             .unwrap_or(&[]);
@@ -2619,6 +2837,7 @@ fn price_afv_pde_core(
                 &next,
                 &next_bond,
                 date,
+                conversion_date,
                 rf,
                 borrow,
                 hazard,
@@ -2628,7 +2847,7 @@ fn price_afv_pde_core(
         let has_exercise_event = events.iter().any(|event| event.kind.is_exercise());
         let carry_rate = rf - borrow;
         for i in 0..m {
-            let base_s = node_base_sigma(spots[i]);
+            let base_s = node_base_sigma(left_time, spots[i]);
             let local_sigma = config
                 .jdcev
                 .map_or(base_s, |params| params.local_volatility(spots[i], base_s));
@@ -2959,6 +3178,12 @@ fn price_afv_pde_core(
             .details
             .push("vol-surface:smile".into());
     }
+    if local_variance.is_some() {
+        diagnostics
+            .capability
+            .details
+            .push("local-variance:sampled".into());
+    }
     diagnostics.convergence = ConvergenceReport {
         grid_sizes: vec![m],
         time_steps: vec![nt],
@@ -2989,6 +3214,7 @@ fn price_afv_pde_core(
             &coarse_config,
             &coarse_request,
             coarse_grid.as_deref(),
+            local_variance,
             None,
             solve_count,
         )?;
@@ -3021,6 +3247,7 @@ fn price_afv_pde_core(
             &fallback_config,
             request,
             custom_log_grid,
+            local_variance,
             ift_output,
             solve_count,
         )?;
@@ -3105,6 +3332,46 @@ fn resample_log_grid(grid: &[f64], target_len: usize) -> Vec<f64> {
         .collect()
 }
 
+pub(crate) fn numerical_date(contract: &ResolvedConvertibleBond, time: f64) -> Date {
+    contract.event_date_at_time(time).unwrap_or_else(|| {
+        contract
+            .valuation_date
+            .add_days((time.max(0.0) * 365.0).round() as i32)
+    })
+}
+
+pub(crate) fn conversion_boundary_times(
+    contract: &ResolvedConvertibleBond,
+    maturity: f64,
+) -> Vec<f64> {
+    let terms = &contract.spec.spec.conversion;
+    let mut dates = vec![
+        terms.window_start,
+        terms.window_end,
+        terms.window_end.add_days(1),
+    ];
+    if let Some(date) = contract
+        .spec
+        .spec
+        .transfer_restrictions
+        .conversion_lockup_until
+    {
+        dates.extend([date, date.add_days(1)]);
+    }
+    for window in &terms.suspension_windows {
+        dates.extend([
+            window.start_date,
+            window.end_date,
+            window.end_date.add_days(1),
+        ]);
+    }
+    dates
+        .into_iter()
+        .map(|date| (date - contract.valuation_date) as f64 / 365.0)
+        .filter(|time| *time > 0.0 && *time < maturity)
+        .collect()
+}
+
 fn pde_time_grid(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
@@ -3115,6 +3382,7 @@ fn pde_time_grid(
         .map(|index| maturity * index as f64 / steps as f64)
         .collect::<Vec<_>>();
     times.extend(contract.event_grid.times.iter().copied());
+    times.extend(conversion_boundary_times(contract, maturity));
     times.extend(
         market
             .dividends
@@ -3457,32 +3725,23 @@ pub(crate) fn validate_heston_config(config: &HestonCbConfig) -> Result<(), CbPr
     Ok(())
 }
 
-fn heston_variance_grid(config: &HestonCbConfig, initial_variance: f64) -> Vec<f64> {
+fn heston_variance_grid(config: &HestonCbConfig, initial_variance: f64, maturity: f64) -> Vec<f64> {
     let states = config.variance_states;
-    let middle = states / 2;
-    let theta_gap = (initial_variance - config.long_run_variance_theta).abs();
-    if config.vol_of_vol_xi == 0.0 && theta_gap <= 1e-12 {
-        let spacing = (0.05 * initial_variance).max(1e-4) / middle as f64;
+    if config.vol_of_vol_xi == 0.0
+        && (initial_variance - config.long_run_variance_theta).abs() <= 1e-12
+        && initial_variance > 0.0
+    {
         return (0..states)
-            .map(|index| {
-                (initial_variance + (index as isize - middle as isize) as f64 * spacing).max(1e-4)
-            })
+            .map(|i| initial_variance * (0.5 + i as f64 / (states - 1) as f64))
             .collect();
     }
-    let stochastic_span = 1.5
-        * config.vol_of_vol_xi
-        * (initial_variance / (2.0 * config.mean_reversion_kappa))
-            .max(0.0)
-            .sqrt();
-    let half_span = (0.85 * initial_variance)
-        .min(stochastic_span.max(0.5 * theta_gap))
-        .max(0.0);
-    let effective_half_span = half_span.min((initial_variance - 1e-4).max(0.0));
-    let lower = (initial_variance - effective_half_span).max(1e-4);
-    let upper = initial_variance + effective_half_span;
-    let denominator = (states - 1) as f64;
+    let reference = initial_variance
+        .max(config.long_run_variance_theta)
+        .max(1e-4);
+    let upper = (reference + 4.0 * config.vol_of_vol_xi * (reference * maturity.max(0.25)).sqrt())
+        .max(2.5 * reference);
     (0..states)
-        .map(|index| lower + (upper - lower) * index as f64 / denominator)
+        .map(|i| upper * i as f64 / (states - 1) as f64)
         .collect()
 }
 
@@ -3506,13 +3765,20 @@ fn heston_variance_generator(
         let variance = variance_grid[index].max(0.0);
         let drift = config.mean_reversion_kappa * (config.long_run_variance_theta - variance);
         let diffusion = 0.5 * config.vol_of_vol_xi * config.vol_of_vol_xi * variance / (dv * dv);
-        let down_drift = (-drift / dv).max(0.0);
-        let up_drift = (drift / dv).max(0.0);
+        let advection = 0.5 * drift / dv;
+        let (down, up) = if advection.abs() <= diffusion {
+            (diffusion - advection, diffusion + advection)
+        } else {
+            (
+                diffusion + (-drift / dv).max(0.0),
+                diffusion + (drift / dv).max(0.0),
+            )
+        };
         if index > 0 {
-            lower[index] = diffusion + down_drift;
+            lower[index] = down;
         }
         if index + 1 < states {
-            upper[index] = diffusion + up_drift;
+            upper[index] = up;
         }
         diagonal[index] = -(lower[index] + upper[index]);
     }
@@ -3540,6 +3806,38 @@ fn heston_event_projection_config(config: &HestonCbConfig) -> TwoFactorCbConfig 
     }
 }
 
+fn add_heston_mixed_derivative(
+    values: &mut [Vec<f64>],
+    variance_grid: &[f64],
+    spots: &[f64],
+    config: &HestonCbConfig,
+    dt: f64,
+    dx: f64,
+) {
+    if config.vol_of_vol_xi == 0.0 || config.spot_vol_correlation_rho == 0.0 {
+        return;
+    }
+    let source = values.to_vec();
+    let dv = variance_grid[1] - variance_grid[0];
+    for j in 1..variance_grid.len() - 1 {
+        let variance = variance_grid[j];
+        let scale = dt * config.spot_vol_correlation_rho * config.vol_of_vol_xi * variance
+            / (4.0 * dx * dv);
+        for i in 1..spots.len() - 1 {
+            let leverage = config.jdcev.map_or(1.0, |params| {
+                if variance > 0.0 {
+                    params.local_volatility(spots[i], variance.sqrt()) / variance.sqrt()
+                } else {
+                    0.0
+                }
+            });
+            let cross = source[j + 1][i + 1] - source[j + 1][i - 1] - source[j - 1][i + 1]
+                + source[j - 1][i - 1];
+            values[j][i] += scale * leverage * cross;
+        }
+    }
+}
+
 /// Genuine two-factor Heston/TF finite-difference core.  The spot and
 /// variance directions are implicit and the spot/variance correlation is an
 /// explicit mixed derivative, followed by the shared event-obstacle resolver.
@@ -3561,17 +3859,6 @@ fn heston_core_price(
             ),
         ));
     }
-    let variance_grid = heston_variance_grid(config, initial_variance);
-    if variance_grid
-        .iter()
-        .any(|value| !value.is_finite() || *value <= 0.0)
-    {
-        return Err(CbPricingError::Solver(
-            "Heston variance grid is invalid".into(),
-        ));
-    }
-    let (variance_lower, variance_diagonal, variance_upper) =
-        heston_variance_generator(config, &variance_grid, initial_variance);
     let maturity = contract
         .event_grid
         .times
@@ -3584,6 +3871,17 @@ fn heston_core_price(
     if !maturity.is_finite() || maturity <= 0.0 {
         return Err(CbPricingError::Solver("non-positive maturity".into()));
     }
+    let variance_grid = heston_variance_grid(config, initial_variance, maturity);
+    if variance_grid
+        .iter()
+        .any(|value| !value.is_finite() || *value < 0.0)
+    {
+        return Err(CbPricingError::Solver(
+            "Heston variance grid is invalid".into(),
+        ));
+    }
+    let (variance_lower, variance_diagonal, variance_upper) =
+        heston_variance_generator(config, &variance_grid, initial_variance);
     let effective_spot = if market.cross_currency.is_some() {
         market.effective_spot()
     } else {
@@ -3599,7 +3897,6 @@ fn heston_core_price(
     let m = config.spot_nodes;
     let states = config.variance_states;
     let dx = 2.0 * config.grid_std_devs / (m - 1) as f64;
-    let dv = (variance_grid[1] - variance_grid[0]).abs().max(1e-12);
     let x_nodes = (0..m)
         .map(|index| -config.grid_std_devs + index as f64 * dx)
         .collect::<Vec<_>>();
@@ -3615,7 +3912,6 @@ fn heston_core_price(
     if dt_values.is_empty() {
         return Err(CbPricingError::Solver("empty Heston time grid".into()));
     }
-    let initial_ratio = contract.state.conversion_ratio;
     let face = contract.spec.spec.face_per_unit;
     let terminal_date = contract.event_grid.dates.last().copied();
     let terminal_cash = terminal_date
@@ -3709,11 +4005,11 @@ fn heston_core_price(
             &mut values,
             &mut bond_values,
             terminal_date,
+            numerical_date(contract, maturity),
             maturity,
             terminal_rf,
             terminal_borrow,
             sigma_0,
-            initial_ratio,
             face,
             true,
             config.future_trigger_mode,
@@ -3767,9 +4063,8 @@ fn heston_core_price(
                 .map_err(CbPricingError::Market)?
         };
         let date = contract.event_date_at_time(left_time);
-        let terms_after = date
-            .map(|event_date| conversion_terms_at(contract, Some(event_date), true))
-            .unwrap_or((contract.state.conversion_price, initial_ratio));
+        let conversion_date = numerical_date(contract, left_time);
+        let terms_after = conversion_terms_at(contract, Some(conversion_date), true);
         let diluted_ratio_after = diluted_conversion_ratio(terms_after.1, config.dilution.as_ref());
         let base_hazard = market.hazard_rate(mid_time).max(0.0);
         let cash_recovery = recovery * contract.state.outstanding_principal;
@@ -3866,28 +4161,8 @@ fn heston_core_price(
             next_bonds[variance_index].copy_from_slice(&bond_result);
         }
 
-        if config.vol_of_vol_xi > 0.0 && config.spot_vol_correlation_rho.abs() > 0.0 {
-            let cross_denominator = 4.0 * dx * dv;
-            for variance_index in 1..states - 1 {
-                let cross_scale = dt
-                    * config.spot_vol_correlation_rho
-                    * config.vol_of_vol_xi
-                    * variance_grid[variance_index].max(0.0).sqrt()
-                    / cross_denominator;
-                for spot_index in 1..m - 1 {
-                    let value_cross = (next_values[variance_index + 1][spot_index + 1]
-                        - next_values[variance_index + 1][spot_index - 1])
-                        - (next_values[variance_index - 1][spot_index + 1]
-                            - next_values[variance_index - 1][spot_index - 1]);
-                    let bond_cross = (next_bonds[variance_index + 1][spot_index + 1]
-                        - next_bonds[variance_index + 1][spot_index - 1])
-                        - (next_bonds[variance_index - 1][spot_index + 1]
-                            - next_bonds[variance_index - 1][spot_index - 1]);
-                    next_values[variance_index][spot_index] += cross_scale * value_cross;
-                    next_bonds[variance_index][spot_index] += cross_scale * bond_cross;
-                }
-            }
-        }
+        add_heston_mixed_derivative(&mut next_values, &variance_grid, &spots, config, dt, dx);
+        add_heston_mixed_derivative(&mut next_bonds, &variance_grid, &spots, config, dt, dx);
 
         for spot_index in 0..m {
             let column = next_values
@@ -3974,11 +4249,11 @@ fn heston_core_price(
             &mut next_values,
             &mut next_bonds,
             date,
+            conversion_date,
             mid_time,
             rf,
             borrow,
             sigma_0,
-            initial_ratio,
             face,
             false,
             config.future_trigger_mode,
@@ -3989,10 +4264,16 @@ fn heston_core_price(
         next_bonds = vec![vec![0.0; m]; states];
     }
 
-    let middle = states / 2;
     let centre = m / 2;
-    let total = values[middle][centre];
-    let floor = bond_values[middle][centre];
+    let at_initial_variance = |slices: &[Vec<f64>], index: usize| {
+        interpolate_grid(
+            &variance_grid,
+            &slices.iter().map(|slice| slice[index]).collect::<Vec<_>>(),
+            initial_variance,
+        )
+    };
+    let total = at_initial_variance(&values, centre);
+    let floor = at_initial_variance(&bond_values, centre);
     if !total.is_finite() || !floor.is_finite() {
         return Err(CbPricingError::NonFiniteResult);
     }
@@ -4016,8 +4297,8 @@ fn heston_core_price(
     diagnostics.convergence.time_steps = vec![times.len().saturating_sub(1)];
     diagnostics.convergence.values = vec![total];
     diagnostics.convergence.absolute_errors = vec![0.0];
-    diagnostics.boundaries.lower_value = values[middle].first().copied().unwrap_or(0.0);
-    diagnostics.boundaries.upper_value = values[middle].last().copied().unwrap_or(0.0);
+    diagnostics.boundaries.lower_value = at_initial_variance(&values, 0);
+    diagnostics.boundaries.upper_value = at_initial_variance(&values, m - 1);
     diagnostics.boundaries.lower_finite = diagnostics.boundaries.lower_value.is_finite();
     diagnostics.boundaries.upper_finite = diagnostics.boundaries.upper_value.is_finite();
     diagnostics.boundaries.policy = "asymptotic".into();
@@ -5141,4 +5422,93 @@ fn coupled_table_value(
     let at =
         |l: usize| (1.0 - f) * table[l * states + state][i] + f * table[l * states + state][i + 1];
     (1.0 - weight) * at(lo) + weight * at(hi)
+}
+
+#[cfg(test)]
+mod heston_operator_tests {
+    use super::*;
+
+    #[test]
+    fn mixed_covariance_is_exact_and_independent_of_row_order() {
+        let grid: Vec<f64> = (0..7).map(|i| 0.01 * i as f64).collect();
+        let x: Vec<f64> = (0..7).map(|i| 0.1 * i as f64).collect();
+        let spots: Vec<f64> = x.iter().map(|x| 100.0 * x.exp()).collect();
+        for rho in [-0.6, 0.6] {
+            for jdcev in [
+                None,
+                Some(JdcevParams {
+                    cev_exponent: -0.5,
+                    reference_spot: 100.0,
+                    ..Default::default()
+                }),
+            ] {
+                let config = HestonCbConfig {
+                    spot_vol_correlation_rho: rho,
+                    vol_of_vol_xi: 0.3,
+                    jdcev,
+                    ..Default::default()
+                };
+                let original: Vec<Vec<f64>> = grid
+                    .iter()
+                    .map(|v| x.iter().map(|x| x * v).collect())
+                    .collect();
+                let mut forward = original.clone();
+                add_heston_mixed_derivative(&mut forward, &grid, &spots, &config, 0.02, 0.1);
+                let mut reverse = original.iter().rev().cloned().collect::<Vec<_>>();
+                let reversed_grid = grid.iter().rev().copied().collect::<Vec<_>>();
+                add_heston_mixed_derivative(
+                    &mut reverse,
+                    &reversed_grid,
+                    &spots,
+                    &config,
+                    0.02,
+                    0.1,
+                );
+                reverse.reverse();
+                for j in 1..grid.len() - 1 {
+                    for i in 1..x.len() - 1 {
+                        let leverage = jdcev.map_or(1.0, |p| {
+                            p.local_volatility(spots[i], grid[j].sqrt()) / grid[j].sqrt()
+                        });
+                        let expected = original[j][i] + 0.02 * rho * 0.3 * grid[j] * leverage;
+                        assert!((forward[j][i] - expected).abs() < 1e-14);
+                        assert!((forward[j][i] - reverse[j][i]).abs() < 1e-14);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod dupire_regressions {
+    use super::*;
+
+    #[test]
+    fn shifted_essvi_calendar_and_density_arbitrage_are_invalid_market_data() {
+        let shifted_theta =
+            |theta: f64, t: f64, shift: f64| ((theta / t).sqrt() + shift).max(1e-6).powi(2) * t;
+        let theta1 = shifted_theta(0.04, 1.0, -0.02);
+        let theta2 = shifted_theta(0.041, 2.0, -0.02);
+        assert!(theta2 < theta1);
+        let calendar = |t: f64, _: f64| Ok(theta1 + (t - 1.0) * (theta2 - theta1));
+        assert!(matches!(
+            dupire_variance_at(&calendar, 1.5, 0.0),
+            Err(CbPricingError::InvalidMarket(_))
+        ));
+        let theta = shifted_theta(0.04, 1.0, -0.19);
+        let butterfly = |_: f64, k: f64| Ok(0.5 * (theta + (0.39 * k).hypot(theta)));
+        assert!(matches!(
+            dupire_variance_at(&butterfly, 1.0, 0.001),
+            Err(CbPricingError::InvalidMarket(_))
+        ));
+        for w in [0.0, -0.04, f64::NAN, f64::INFINITY] {
+            assert!(matches!(
+                dupire_variance_at(&|_, _| Ok(w), 1.0, 0.0),
+                Err(CbPricingError::InvalidMarket(_))
+            ));
+        }
+        assert_eq!(dupire_variance_at(&|_, _| Ok(0.04), 1.0, 0.0).unwrap(), 0.0);
+        assert!((dupire_variance_at(&|t, _| Ok(0.04 * t), 1.0, 0.0).unwrap() - 0.04).abs() < 1e-12);
+    }
 }

@@ -345,6 +345,13 @@ pub struct CouponPeriod {
     pub fixing_date: Option<Date>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExchangeableDividendRule {
+    #[default]
+    ProportionalSpot,
+    AdditiveConversionPrice,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConversionTerms {
     pub window_start: Date,
@@ -357,6 +364,8 @@ pub struct ConversionTerms {
     pub accrued_interest: bool,
     pub mandatory_conversion_date: Option<Date>,
     pub suspension_windows: Vec<ConversionSuspension>,
+    #[serde(default)]
+    pub exchangeable_dividend_rule: ExchangeableDividendRule,
 }
 
 impl ConversionTerms {
@@ -1067,6 +1076,7 @@ impl ConvertibleBondSpec {
                 accrued_interest: false,
                 mandatory_conversion_date: None,
                 suspension_windows: Vec::new(),
+                exchangeable_dividend_rule: ExchangeableDividendRule::default(),
             },
             issuer_calls: vec![IssuerCallWindow {
                 start_date: window_start,

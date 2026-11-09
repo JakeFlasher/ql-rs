@@ -26,6 +26,8 @@ pub mod contract;
 pub mod diagnostics;
 pub mod errors;
 pub mod events;
+pub mod governance;
+pub use governance::*;
 pub mod lattice;
 pub mod lsmc;
 pub mod market;

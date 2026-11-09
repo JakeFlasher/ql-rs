@@ -1,32 +1,52 @@
 use ql_ad::{Dual2, Real};
+
+/// Dupire's total-variance quotient. All five inputs retain their parameter
+/// tangents; `w_y` and `w_yy` are derivatives in log-forward-moneyness `y`.
+pub fn dupire_local_vol_from_total_variance_derivatives<T: Real>(
+    w: T,
+    w_t: T,
+    y: T,
+    w_y: T,
+    w_yy: T,
+) -> Result<T, &'static str> {
+    if [w, w_t, y, w_y, w_yy].iter().any(|x| !x.val().is_finite()) {
+        return Err("Dupire inputs must be finite");
+    }
+    if w.val() <= 0.0 || w_t.val() < 0.0 {
+        return Err("Dupire requires positive total variance and nonnegative time slope");
+    }
+    let denom = T::one() - y / w * w_y
+        + (T::from_f64(-0.25) - T::one() / w + y * y / (w * w)) * w_y * w_y * 0.25
+        + w_yy * 0.5;
+    if !denom.val().is_finite() || denom.val() <= 0.0 {
+        return Err("Dupire denominator must be finite and positive");
+    }
+    let variance = w_t / denom;
+    if !variance.val().is_finite() {
+        return Err("Dupire local variance must be finite");
+    }
+    Ok(variance.sqrt())
+}
+
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct DupireLocalVol;
 impl DupireLocalVol {
-    /// Exact Taylor-jet Dupire evaluation for a differentiable total-variance
-    /// surface.  Lane zero is expiry and lane one is log-moneyness; no finite
-    /// differences are taken, so the returned jet carries the surface Greeks
-    /// through the full Dupire quotient.
+    /// Coordinate-jet Dupire evaluation: lane zero is expiry, lane one is
+    /// log-moneyness (the historical `strike` argument). The primal is exact,
+    /// but a second-order jet cannot supply derivatives of `w_yy`. For full
+    /// Greeks use [`dupire_local_vol_from_total_variance_derivatives`].
     pub fn dupire_local_vol_ad<F>(&self, strike: Dual2<2>, expiry: Dual2<2>, f: F) -> Dual2<2>
     where
         F: Fn(Dual2<2>, Dual2<2>) -> Dual2<2>,
     {
         let w = f(expiry, strike);
-        // The closure is evaluated on a second-order jet with lane zero equal
-        // to expiry and lane one equal to log-moneyness.  Extracting these
-        // coefficients is exact and preserves any incoming parameter jets;
-        // finite differences here would both lose AD lanes and amplify roundoff.
         let mut wt = Dual2::from_value(w.d1[0]);
         wt.d1 = [w.d2[0][0], w.d2[0][1]];
         let mut wy = Dual2::from_value(w.d1[1]);
         wy.d1 = [w.d2[0][1], w.d2[1][1]];
         let wyy = Dual2::from_value(w.d2[1][1]);
-        let denom = Dual2::one() - strike / w * wy
-            + Dual2::from_value(0.25)
-                * (-Dual2::from_value(0.25) - Dual2::one() / w + strike * strike / (w * w))
-                * wy
-                * wy
-            + Dual2::from_value(0.5) * wyy;
-        (wt / denom).sqrt()
+        dupire_local_vol_from_total_variance_derivatives(w, wt, strike, wy, wyy)
+            .unwrap_or_else(|_| Dual2::from_value(f64::NAN))
     }
 
     pub fn dupire_local_vol<T: Real, F: Fn(T, T) -> T>(f: F, expiry: T, log_moneyness: T) -> T {
@@ -39,13 +59,8 @@ impl DupireLocalVol {
             / (2. * h);
         let wy = (w_up - w_dn) / (2. * h);
         let wyy = (w_up - T::from_f64(2.) * w + w_dn) / (h * h);
-        (wt / (T::one() - log_moneyness / w * wy
-            + T::from_f64(0.25)
-                * (-T::from_f64(0.25) - T::one() / w + log_moneyness * log_moneyness / (w * w))
-                * wy
-                * wy
-            + T::from_f64(0.5) * wyy))
-            .sqrt()
+        dupire_local_vol_from_total_variance_derivatives(w, wt, log_moneyness, wy, wyy)
+            .unwrap_or_else(|_| T::from_f64(f64::NAN))
     }
 }
 

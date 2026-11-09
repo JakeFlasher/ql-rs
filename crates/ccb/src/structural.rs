@@ -22,6 +22,7 @@ pub type CbError = CbPricingError;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DilutionSmallBalanceConfig {
+    /// Original float excluding shares issued through bond conversion.
     pub existing_shares: f64,
     pub issue_notional: f64,
     pub current_remaining_notional: f64,
@@ -58,7 +59,7 @@ pub struct DilutionSmallBalanceResult {
     pub undiluted_cb_price: f64,
     pub dilution_haircut: f64,
     pub small_balance_call_haircut: f64,
-    /// Shares already converted / original existing shares, at today's conversion price.
+    /// Historical shares / original float, anchored at the resolved valuation strike.
     pub effective_dilution_ratio: f64,
     /// Balance threshold met AND a resolved, unprotected call opportunity exists today.
     pub small_balance_already_active: bool,
@@ -667,22 +668,29 @@ impl Counters {
                     return Err(CbError::UnsupportedClause("identical trigger rules with distinct clause histories need separate resolved counters".into()));
                 }
                 if !entries.iter().any(|c| c.rule == rule) {
+                    if entries.len() == 3 {
+                        return Err(CbError::ResourceLimit(
+                            "joint trigger grid exceeds three distinct rules".into(),
+                        ));
+                    }
                     entries.push(Counter::new(rule, contract, kind)?);
                 }
             }
         }
         let mut size = 1usize;
-        let mut seed = 0;
+        let mut seed = 0usize;
+        let limit = || CbError::ResourceLimit("joint trigger grid exceeds 4096 states".into());
         for c in &entries {
-            seed += c.seed * size;
-            size = size
+            let next_size = size
                 .checked_mul(c.size)
-                .ok_or_else(|| invalid("trigger state overflow"))?;
-        }
-        if entries.len() > 3 || size > 4096 {
-            return Err(CbError::ResourceLimit(
-                "joint trigger grid exceeds 4096 states / three distinct rules".into(),
-            ));
+                .filter(|n| *n <= 4096)
+                .ok_or_else(limit)?;
+            seed = c
+                .seed
+                .checked_mul(size)
+                .and_then(|n| seed.checked_add(n))
+                .ok_or_else(limit)?;
+            size = next_size;
         }
         Ok(Self {
             entries,
@@ -710,20 +718,7 @@ impl Counters {
         })
     }
 
-    fn transitions(&self, points: &[Point], step: usize) -> Vec<Branches> {
-        let seen: Vec<_> = self
-            .entries
-            .iter()
-            .map(|c| {
-                points[1..step + 1].iter().fold(c.seen, |n, p| {
-                    if c.observes(p.date) {
-                        (n + 1).min(c.rule.window_days)
-                    } else {
-                        0
-                    }
-                })
-            })
-            .collect();
+    fn transitions(&self, next_date: Date, seen: &[usize]) -> Vec<Branches> {
         let patterns = 1 << self.entries.len();
         let mut table = Vec::with_capacity(self.size * patterns);
         for state in 0..self.size {
@@ -736,7 +731,7 @@ impl Counters {
                 let mut remainder = state;
                 let mut stride = 1;
                 for (i, c) in self.entries.iter().enumerate() {
-                    let choices = if c.observes(points[step + 1].date) {
+                    let choices = if c.observes(next_date) {
                         c.advance(remainder % c.size, hits & (1 << i) != 0, seen[i])
                     } else {
                         [(0, 1.0), (0, 0.0)]
@@ -824,6 +819,7 @@ struct Grid<'a> {
     points: Vec<Point>,
     spots: Vec<f64>,
     counters: Counters,
+    observation_counts: Vec<Vec<usize>>,
     sigma: f64,
     ratio_scale: f64,
 }
@@ -839,11 +835,6 @@ impl<'a> Grid<'a> {
         if market.valuation_date != contract.valuation_date
             || market.venue != contract.spec.spec.venue
             || market.currency != contract.spec.spec.currency
-            || market.discount_curve.reference_date != market.valuation_date
-            || market
-                .credit_curve
-                .as_ref()
-                .is_some_and(|c| c.reference_date != market.valuation_date)
         {
             return Err(invalid("market identity must match resolved contract"));
         }
@@ -875,10 +866,6 @@ impl<'a> Grid<'a> {
             .equity_surface
             .as_ref()
             .ok_or_else(|| CbMarketError::MissingMarketInput("equity volatility".into()))?;
-        surface.validate()?;
-        if surface.valuation_date != market.valuation_date {
-            return Err(invalid("volatility reference date mismatch"));
-        }
         let end = contract
             .event_book
             .events
@@ -946,9 +933,6 @@ impl<'a> Grid<'a> {
             }
         }
         for d in &market.dividends {
-            if !d.amount.is_finite() || d.amount < 0.0 || d.date <= contract.valuation_date {
-                return Err(invalid("invalid discrete dividend"));
-            }
             if d.date <= end {
                 dates.push(
                     contract
@@ -965,43 +949,11 @@ impl<'a> Grid<'a> {
                 "structural grid exceeds 10000 dates".into(),
             ));
         }
-        if market.discount_curve.times.is_empty()
-            || market.discount_curve.times.len() != market.discount_curve.discounts.len()
-            || market
-                .discount_curve
-                .times
-                .iter()
-                .any(|x| !x.is_finite() || *x <= 0.0)
-            || market.discount_curve.times.windows(2).any(|w| w[0] >= w[1])
-            || market
-                .discount_curve
-                .discounts
-                .iter()
-                .any(|x| !x.is_finite() || *x <= 0.0)
-        {
-            return Err(invalid("invalid discount curve"));
-        }
         let recovery = market
             .credit_recovery
             .unwrap_or(contract.spec.spec.default_terms.recovery_rate);
         if !recovery.is_finite() || !(0.0..=1.0).contains(&recovery) {
             return Err(invalid("invalid credit recovery"));
-        }
-        if let Some(credit) = &market.credit_curve {
-            if credit.pillar_times.is_empty()
-                || credit.pillar_times.len() != credit.hazard_rates.len()
-                || credit
-                    .pillar_times
-                    .iter()
-                    .any(|x| !x.is_finite() || *x <= 0.0)
-                || credit.pillar_times.windows(2).any(|w| w[0] >= w[1])
-                || credit
-                    .hazard_rates
-                    .iter()
-                    .any(|x| !x.is_finite() || *x < 0.0)
-            {
-                return Err(invalid("invalid credit curve"));
-            }
         }
         let mut points = Vec::with_capacity(dates.len());
         let mut principal = contract.state.outstanding_principal;
@@ -1087,6 +1039,18 @@ impl<'a> Grid<'a> {
             });
             previous_date = date;
         }
+        let mut seen: Vec<_> = counters.entries.iter().map(|c| c.seen).collect();
+        let mut observation_counts = vec![seen.clone()];
+        for point in points.iter().skip(1) {
+            for (count, counter) in seen.iter_mut().zip(&counters.entries) {
+                *count = if counter.observes(point.date) {
+                    (*count + 1).min(counter.rule.window_days)
+                } else {
+                    0
+                };
+            }
+            observation_counts.push(seen.clone());
+        }
         let carry = if horizon > 0.0 {
             -market.discount_factor(horizon).ln() / horizon - market.borrow_rate(horizon)?
         } else {
@@ -1118,6 +1082,7 @@ impl<'a> Grid<'a> {
             points,
             spots,
             counters,
+            observation_counts,
             sigma: surface.flat_volatility,
             ratio_scale,
         })
@@ -1199,6 +1164,7 @@ struct Scenario<'a> {
     axis: &'a Axis,
     balance: Option<&'a DilutionSmallBalanceConfig>,
     dilute: bool,
+    historical_shares_ratio: f64,
     small_call: bool,
     limits: Option<&'a PriceLimitCbConfig>,
     reset: ResetMode<'a>,
@@ -1291,15 +1257,24 @@ impl Scenario<'_> {
         if self.dilute
             && let Some(config) = self.balance
         {
-            let converted_shares_ratio = ((config.issue_notional - remaining) / point.strike)
-                / config.existing_shares
-                / point.shares_scale;
+            // Historical shares (and their split-adjusted fraction of float)
+            // never depend on a later conversion-price reset.
+            let converted_shares_ratio = self.historical_shares_ratio
+                + ((config.current_remaining_notional - remaining) / point.strike)
+                    / config.existing_shares
+                    / point.shares_scale;
             // One percent of float is 0.01 shares/existing-shares; bps -> fraction.
             spot / (1.0 + converted_shares_ratio)
                 * (-config.supply_impact_bps_per_pct_float * converted_shares_ratio / 100.0).exp()
         } else {
             spot
         }
+    }
+
+    fn conversion_capital_per_share(&self, point: &Point, remaining: f64, next: f64) -> f64 {
+        self.balance.filter(|_| self.dilute).map_or(0.0, |c| {
+            (remaining - next) / (c.existing_shares * point.shares_scale)
+        })
     }
 
     fn conversion(
@@ -1352,7 +1327,7 @@ fn apply_exercise(
     let events = grid.contract.events_on(point.date);
     let small = scenario.small_call
         && scenario.balance.is_some_and(|c| {
-            c.small_balance_threshold > 0.0 && feature <= c.small_balance_threshold
+            c.small_balance_threshold > 0.0 && feature < c.small_balance_threshold
         });
     let conversion = scenario.conversion(grid, point, spot, feature, lock, v.hit);
     for e in events {
@@ -1428,7 +1403,11 @@ fn reset_floor(
     spot: f64,
     rule: Option<&ResetRule>,
 ) -> f64 {
-    let mut floor = spot.max(config.share_par_value);
+    let legal = rule.and_then(|r| r.statutory_floor);
+    let mut floor = config
+        .share_par_value
+        .max(legal.and_then(|f| f.avg_20d_spot).unwrap_or(spot))
+        .max(legal.and_then(|f| f.prev_1d_spot).unwrap_or(spot));
     if constrained {
         let audited = config.audited_bps_per_share.max(
             rule.and_then(|r| r.statutory_floor)
@@ -1445,10 +1424,7 @@ fn reset_floor(
             rule.floor_ratio.unwrap_or(0.0) * grid.contract.spec.spec.conversion.initial_price,
         );
         if let Some(legal) = rule.statutory_floor {
-            floor = floor
-                .max(legal.par_floor.unwrap_or(0.0))
-                .max(legal.avg_20d_spot.unwrap_or(spot))
-                .max(legal.prev_1d_spot.unwrap_or(spot));
+            floor = floor.max(legal.par_floor.unwrap_or(0.0));
         }
     }
     floor
@@ -1605,7 +1581,9 @@ fn rollback(
             } else {
                 unbounded_step(carry, grid.sigma, dt, &gh)?
             };
-            let transitions = grid.counters.transitions(&grid.points, i);
+            let transitions = grid
+                .counters
+                .transitions(future.date, &grid.observation_counts[i]);
             for (f, &feature) in feature_nodes.iter().enumerate() {
                 let strike = scenario.strike(point, feature);
                 for (s, &spot) in grid.spots.iter().enumerate() {
@@ -1622,12 +1600,17 @@ fn rollback(
                     } else {
                         feature
                     };
+                    // The latent spot is equity capital per original share.
+                    // Conversion extinguishes debt once; issued shares dilute
+                    // the resulting capital separately in effective_spot.
+                    let capital_per_share =
+                        scenario.conversion_capital_per_share(point, feature, next_feature);
                     let jumps: Vec<_> = outcomes
                         .iter()
                         .map(|outcome| {
                             let (next_spot, next_strike) = grid.corporate_transition(
                                 future.date,
-                                spot * outcome.gross_return,
+                                spot * outcome.gross_return + capital_per_share,
                                 strike,
                             );
                             let (target, trigger_strike) =
@@ -1795,6 +1778,9 @@ fn strike_axis(grid: &Grid<'_>, bps: Option<&BpsResetTrapConfig>) -> Axis {
 /// Recombining spot/balance dynamic program. Calls use the resolved call quote
 /// (already including accrued when clean), window, waiver and hard protection.
 /// No small-balance call is invented if the contract has no issuer call terms.
+/// Historical issuance is anchored at the valuation strike; subsequent debt
+/// conversion adds capital once. Attrition across future strike resets needs a
+/// cumulative-share state and is rejected by this balance-only grid.
 pub fn price_cb_with_dilution_and_small_balance_call(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
@@ -1841,6 +1827,20 @@ pub fn price_cb_with_dilution_and_small_balance_call(
         (2 * config.tree_steps + 1).clamp(81, 501),
         Some(config.tree_steps),
     )?;
+    // Balance alone identifies incremental issued shares only while the
+    // split-normalized strike is constant. Future resets with attrition need
+    // a separate cumulative-share state, rather than retrospectively reissuing.
+    let issuance_strike = grid.points[0].strike * grid.points[0].shares_scale;
+    if config.attrition_intensity > 0.0
+        && grid.points.iter().any(|point| {
+            (point.strike * point.shares_scale - issuance_strike).abs() > 1e-10 * issuance_strike
+        })
+    {
+        return Err(CbError::UnsupportedClause(
+            "conversion attrition across changing issuance prices requires cumulative-share state"
+                .into(),
+        ));
+    }
     for point in &grid.points {
         finite(&[config.issue_notional
             / point.strike
@@ -1851,8 +1851,11 @@ pub fn price_cb_with_dilution_and_small_balance_call(
         .map(|i| config.current_remaining_notional * i as f64 / (config.balance_buckets - 1) as f64)
         .collect();
     if config.small_balance_threshold > 0.0
-        && config.small_balance_threshold < config.current_remaining_notional
+        && config.small_balance_threshold <= config.current_remaining_notional
     {
+        // Adjacent representable balances keep interpolation on each side of
+        // the strict call boundary; no convex blend across its discontinuity.
+        balances.push(config.small_balance_threshold.next_down());
         balances.push(config.small_balance_threshold);
     }
     balances.sort_by(f64::total_cmp);
@@ -1862,6 +1865,9 @@ pub fn price_cb_with_dilution_and_small_balance_call(
         axis: &axis,
         balance: Some(config),
         dilute: false,
+        historical_shares_ratio: (config.issue_notional - config.current_remaining_notional)
+            / contract.state.conversion_price
+            / config.existing_shares,
         small_call: false,
         limits: None,
         reset: ResetMode::Contractual,
@@ -1882,7 +1888,7 @@ pub fn price_cb_with_dilution_and_small_balance_call(
         small_balance_call_haircut: diluted - called,
         effective_dilution_ratio,
         small_balance_already_active: config.small_balance_threshold > 0.0
-            && config.current_remaining_notional <= config.small_balance_threshold
+            && config.current_remaining_notional < config.small_balance_threshold
             && contract
                 .events_on(contract.valuation_date)
                 .iter()
@@ -1905,6 +1911,7 @@ pub fn price_cb_with_daily_price_limits(
         axis: &axis,
         balance: None,
         dilute: false,
+        historical_shares_ratio: 0.0,
         small_call: false,
         limits: Some(config),
         reset: ResetMode::Contractual,
@@ -1966,6 +1973,7 @@ pub fn evaluate_cb_bps_reset_trap(
         axis: &axis,
         balance: None,
         dilute: false,
+        historical_shares_ratio: 0.0,
         small_call: false,
         limits: None,
         reset: ResetMode::Disabled,
@@ -1976,19 +1984,15 @@ pub fn evaluate_cb_bps_reset_trap(
     scenario.reset = ResetMode::Bps(config, true);
     let constrained = rollback(&grid, &scenario, 9)?.total();
     let point = &grid.points[0];
-    let mut floor = reset_floor(config, true, &grid, point, market.spot, None);
-    for rule in &contract.spec.spec.resets {
-        if rule.effective_date >= contract.valuation_date {
-            floor = floor.max(reset_floor(
-                config,
-                true,
-                &grid,
-                point,
-                market.spot,
-                Some(rule),
-            ));
-        }
-    }
+    let floor = contract
+        .spec
+        .spec
+        .resets
+        .iter()
+        .filter(|rule| rule.effective_date >= contract.valuation_date)
+        .map(|rule| reset_floor(config, true, &grid, point, market.spot, Some(rule)))
+        .reduce(f64::max)
+        .unwrap_or_else(|| reset_floor(config, true, &grid, point, market.spot, None));
     let put = contract
         .events_on(contract.valuation_date)
         .iter()
@@ -2009,4 +2013,59 @@ pub fn evaluate_cb_bps_reset_trap(
         effective_reset_floor: floor,
         is_currently_broken_bps: market.spot < config.audited_bps_per_share,
     })
+}
+
+#[cfg(test)]
+mod dilution_regressions {
+    use super::*;
+
+    #[test]
+    fn incremental_conversion_adds_capital_once_and_preserves_historical_shares() {
+        let config = DilutionSmallBalanceConfig {
+            existing_shares: 500e6,
+            issue_notional: 1e9,
+            current_remaining_notional: 1e9,
+            attrition_intensity: 0.0,
+            ..Default::default()
+        };
+        let mut point = Point {
+            date: Date::from_ymd(2024, 1, 3).unwrap(),
+            time: 0.0,
+            strike: 10.0,
+            principal: 100.0,
+            shares_scale: 1.0,
+        };
+        let axis = Axis::Balance(vec![0.0, 1e9]);
+        let scenario = Scenario {
+            axis: &axis,
+            balance: Some(&config),
+            dilute: true,
+            historical_shares_ratio: 0.0,
+            small_call: false,
+            limits: None,
+            reset: ResetMode::Contractual,
+        };
+        let spot_with_capital = 20.0 + scenario.conversion_capital_per_share(&point, 1e9, 500e6);
+        let post = scenario.effective_spot(&point, spot_with_capital, 500e6);
+        let expected = (500e6 * 20.0 + 500e6) / (500e6 + 50e6);
+        assert!((post - expected).abs() < 1e-12);
+        assert_eq!(
+            scenario.conversion_capital_per_share(&point, 500e6, 500e6),
+            0.0
+        );
+        // A later valuation anchors the shares already issued, not their old
+        // notional divided by a new reset price; capital is not injected again.
+        let next_config = DilutionSmallBalanceConfig {
+            current_remaining_notional: 500e6,
+            ..config
+        };
+        let next = Scenario {
+            balance: Some(&next_config),
+            historical_shares_ratio: 0.1,
+            ..scenario
+        };
+        point.strike = 5.0;
+        assert!((next.effective_spot(&point, spot_with_capital, 500e6) - expected).abs() < 1e-12);
+        assert_eq!(next.conversion_capital_per_share(&point, 500e6, 500e6), 0.0);
+    }
 }

@@ -1,0 +1,1368 @@
+use ccb::*;
+
+fn d(day: u8) -> Date {
+    Date::from_ymd(2024, 1, day).unwrap()
+}
+
+fn spec(steps: u8) -> ConvertibleBondSpec {
+    ConvertibleBondSpec {
+        schema_version: CbSchemaVersion::default(),
+        id: InstrumentId::new("governance-cb").unwrap(),
+        venue: Venue::Sse,
+        currency: Currency::Cny,
+        instrument_class: InstrumentClass::PublicOffering,
+        credit_support: CreditSupport::default(),
+        transfer_restrictions: Default::default(),
+        conversion_settlement: ConversionSettlementTerms::default(),
+        face_per_unit: 100.0,
+        issue_date: d(2),
+        accrual_start_date: None,
+        listing_date: d(3),
+        maturity_date: d(8 + steps),
+        coupons: vec![],
+        conversion: ConversionTerms {
+            exchangeable_dividend_rule: Default::default(),
+            window_start: d(8),
+            window_end: d(8 + steps),
+            initial_ratio: 10.0,
+            initial_price: 10.0,
+            minimum_units: 1.0,
+            fractional_cash_in_lieu: true,
+            settlement_lag_days: 0,
+            accrued_interest: false,
+            mandatory_conversion_date: None,
+            suspension_windows: vec![],
+        },
+        issuer_calls: vec![],
+        holder_puts: vec![],
+        resets: vec![],
+        make_whole: None,
+        corporate_actions: vec![],
+        default_terms: DefaultTerms::default(),
+        maturity_redemption_pct: 106.0,
+        final_coupon_included_in_redemption: false,
+    }
+}
+
+fn resolve(s: ConvertibleBondSpec) -> ResolvedConvertibleBond {
+    resolve_contract(
+        s.validate().unwrap(),
+        &ChinaExchangeCalendar::sse_2024().unwrap(),
+        d(8),
+        None,
+    )
+    .unwrap()
+}
+
+fn market(spot: f64, vol: f64, rate: f64, hazard: f64) -> ConvertibleMarketSnapshot {
+    ConvertibleMarketSnapshot::try_new(
+        d(8),
+        Venue::Sse,
+        Currency::Cny,
+        DiscountCurveSnapshot {
+            reference_date: d(8),
+            times: vec![1.0, 2.0],
+            discounts: vec![(-rate).exp(), (-2.0 * rate).exp()],
+            extrapolation: CurveExtrapolation::FlatForward,
+        },
+        Some(CreditCurveSnapshot {
+            reference_date: d(8),
+            pillar_times: vec![1.0, 2.0],
+            hazard_rates: vec![hazard; 2],
+            recovery_rate: 0.4,
+            extrapolation: CurveExtrapolation::FlatForward,
+        }),
+        Some(EquityVolSnapshot {
+            valuation_date: d(8),
+            spot,
+            flat_volatility: vol,
+            min_time: 0.0,
+            max_time: 2.0,
+        }),
+        spot,
+        vec![],
+        None,
+        None,
+    )
+    .unwrap()
+}
+
+fn grid() -> JointClauseReferenceConfig {
+    JointClauseReferenceConfig {
+        spot_nodes: 33,
+        max_window_days: 8,
+        max_joint_states: 100_000,
+        steps_per_year: 1,
+    }
+}
+
+fn rule(direction: TriggerDirection, threshold: f64) -> TriggerRule {
+    TriggerRule {
+        threshold,
+        required_days: 2,
+        window_days: 3,
+        direction,
+        ..Default::default()
+    }
+}
+
+fn call(end: Date, trigger: Option<TriggerRule>) -> IssuerCallWindow {
+    IssuerCallWindow {
+        start_date: d(8),
+        end_date: end,
+        price: 100.0,
+        notice_days: 0,
+        hard_protection_until: None,
+        trigger,
+        clean_price: false,
+        call_waivers: vec![],
+    }
+}
+
+fn put(end: Date, trigger: Option<TriggerRule>) -> HolderPutWindow {
+    HolderPutWindow {
+        start_date: d(8),
+        end_date: end,
+        price: 110.0,
+        notice_days: 0,
+        trigger,
+        clean_price: false,
+    }
+}
+
+fn reset(date: Date, price: f64, trigger: Option<TriggerRule>) -> ResetRule {
+    ResetRule {
+        effective_date: date,
+        lower_bound: price,
+        upper_bound: None,
+        reset_price: price,
+        trigger,
+        floor_ratio: None,
+        statutory_floor: Some(StatutoryResetFloor {
+            audited_bps: Some(price),
+            par_floor: Some(1.0),
+            avg_20d_spot: Some(price),
+            prev_1d_spot: Some(price),
+        }),
+        source_id: "egm-reset".into(),
+    }
+}
+
+fn history(c: &mut ResolvedConvertibleBond, rule: TriggerRule, bits: &[u8]) {
+    let count = bits.iter().filter(|&&x| x == 1).count();
+    c.state.trigger_counters.push(TriggerCounterState {
+        rule,
+        qualifying_days: count,
+        window_observations: bits.len(),
+        active: count >= rule.required_days,
+        window_qualifying_mask: bits.iter().map(|&x| if x == 1 { 3 } else { 2 }).collect(),
+        audit: vec![],
+    });
+}
+
+fn close(a: f64, b: f64, tol: f64) {
+    assert!((a - b).abs() <= tol, "{a:.16} != {b:.16} (tol {tol})");
+}
+
+// Independent exhaustive binary path tree: chronological bool vectors, no
+// bitmask/DFA, no memoization and no reference-engine helper calls.
+#[derive(Clone, Copy, Default)]
+struct Split {
+    cash: f64,
+    equity: f64,
+}
+impl Split {
+    fn total(self) -> f64 {
+        self.cash + self.equity
+    }
+    fn max(self, other: Self) -> Self {
+        if other.total() > self.total() {
+            other
+        } else {
+            self
+        }
+    }
+    fn min(self, other: Self) -> Self {
+        if other.total() < self.total() {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+struct BinaryTree<'a> {
+    spec: &'a ConvertibleBondSpec,
+    steps: usize,
+    sigma: f64,
+    r: f64,
+    hazard: f64,
+}
+impl BinaryTree<'_> {
+    fn price(&self, t: usize, spot: f64, mut strike: f64, mut histories: [Vec<bool>; 3]) -> Split {
+        let date = d(8 + t as u8);
+        let active = |r: Option<TriggerRule>, h: &[bool]| {
+            r.is_none_or(|r| h.iter().filter(|&&x| x).count() >= r.required_days)
+        };
+        for reset in &self.spec.resets {
+            if reset.effective_date == date
+                && active(reset.trigger, &histories[2])
+                && reset.reset_price < strike
+            {
+                strike = reset.reset_price;
+                histories[0].clear();
+                histories[2].clear();
+            }
+        }
+        let mut value = if t == self.steps {
+            Split {
+                cash: self.spec.maturity_redemption_pct,
+                equity: 0.0,
+            }
+        } else {
+            let up = (self.sigma / 365.0_f64.sqrt()).exp();
+            let p = ((self.r / 365.0).exp() - 1.0 / up) / (up - 1.0 / up);
+            let mut next = Split::default();
+            for (factor, weight) in [(1.0 / up, 1.0 - p), (up, p)] {
+                let child_spot = spot * factor;
+                let mut child_histories = histories.clone();
+                let rules = [
+                    self.spec.issuer_calls.first().and_then(|x| x.trigger),
+                    self.spec.holder_puts.first().and_then(|x| x.trigger),
+                    self.spec.resets.first().and_then(|x| x.trigger),
+                ];
+                for (i, rule) in rules.iter().enumerate() {
+                    if let Some(rule) = rule {
+                        child_histories[i].push(rule.qualifies(child_spot, strike));
+                        if child_histories[i].len() > rule.window_days {
+                            child_histories[i].remove(0);
+                        }
+                    }
+                }
+                let v = self.price(t + 1, child_spot, strike, child_histories);
+                next.cash += weight * (-(self.r + self.hazard * 0.6) / 365.0).exp() * v.cash;
+                next.equity += weight * (-self.r / 365.0).exp() * v.equity;
+            }
+            next
+        };
+        let conversion = Split {
+            cash: 0.0,
+            equity: 100.0 * spot / strike,
+        };
+        value = value.max(conversion);
+        for put in &self.spec.holder_puts {
+            if date >= put.start_date && date <= put.end_date && active(put.trigger, &histories[1])
+            {
+                value = value.max(Split {
+                    cash: put.price,
+                    equity: 0.0,
+                });
+            }
+        }
+        for call in &self.spec.issuer_calls {
+            if date >= call.start_date
+                && date <= call.end_date
+                && active(call.trigger, &histories[0])
+            {
+                value = value.min(
+                    Split {
+                        cash: call.price,
+                        equity: 0.0,
+                    }
+                    .max(conversion),
+                );
+            }
+        }
+        value
+    }
+}
+
+#[test]
+fn exact_two_of_three_joint_history_matches_exhaustive_three_and_four_steps() {
+    for steps in [3, 4] {
+        for with_reset in [false, true] {
+            let mut s = spec(steps);
+            s.issuer_calls.push(call(
+                s.maturity_date,
+                Some(rule(TriggerDirection::AtLeast, 0.98)),
+            ));
+            s.holder_puts.push(put(
+                s.maturity_date,
+                Some(rule(TriggerDirection::AtMost, 0.97)),
+            ));
+            if with_reset {
+                s.resets.push(reset(
+                    d(10),
+                    8.0,
+                    Some(rule(TriggerDirection::AtMost, 1.05)),
+                ));
+            }
+            let c = resolve(s.clone());
+            let m = market(9.5, 1.1, 0.03, 0.02);
+            let expected = BinaryTree {
+                spec: &s,
+                steps: steps as usize,
+                sigma: 1.1,
+                r: 0.03,
+                hazard: 0.02,
+            }
+            .price(0, m.spot, 10.0, Default::default());
+            let result = price_joint_clause_reference(&c, &m, &grid()).unwrap();
+            close(result.total_price, expected.total(), 2e-11);
+            close(result.cash_bond_component, expected.cash, 2e-11);
+            close(result.equity_component, expected.equity, 2e-11);
+            close(
+                result.total_price,
+                result.cash_bond_component + result.equity_component,
+                1e-13,
+            );
+            assert!(result.joint_state_count >= steps as usize + 1);
+        }
+    }
+}
+
+#[test]
+fn eviction_age_order_not_just_popcount_and_eight_bit_boundary() {
+    let trigger = rule(TriggerDirection::AtLeast, 1.0);
+    let mut s = spec(1);
+    let mut clause = call(s.maturity_date, Some(trigger));
+    clause.hard_protection_until = Some(d(8));
+    clause.price = 90.0;
+    s.issuer_calls.push(clause);
+    let mut old = resolve(s.clone());
+    let mut young = resolve(s);
+    history(&mut old, trigger, &[1, 0, 1]);
+    history(&mut young, trigger, &[0, 1, 1]);
+    let m = market(8.0, 0.0, 0.0, 0.0);
+    let a = price_joint_clause_reference(&old, &m, &grid()).unwrap();
+    let b = price_joint_clause_reference(&young, &m, &grid()).unwrap();
+    close(a.total_price, 106.0, 1e-12);
+    close(b.total_price, 90.0, 1e-12);
+    assert!(!a.call_active_at_spot); // protected today, not a second observation of spot
+    let eight = TriggerRule {
+        required_days: 8,
+        window_days: 8,
+        ..trigger
+    };
+    let mut s = spec(1);
+    s.issuer_calls.push(call(s.maturity_date, Some(eight)));
+    let mut c = resolve(s);
+    history(&mut c, eight, &[1; 8]);
+    let r = price_joint_clause_reference(&c, &m, &grid()).unwrap();
+    assert!(r.call_active_at_spot);
+    close(r.total_price, 100.0, 1e-12);
+    let mut c = c.clone();
+    c.spec.spec.issuer_calls[0].hard_protection_until = Some(d(8));
+    // Re-resolve to remove today's exercise while retaining the full eight-bit history.
+    let mut c = resolve(c.spec.spec);
+    history(&mut c, eight, &[1; 8]);
+    close(
+        price_joint_clause_reference(&c, &m, &grid())
+            .unwrap()
+            .total_price,
+        106.0,
+        1e-12,
+    );
+}
+
+#[test]
+fn distinct_clause_histories_even_with_identical_trigger_rules() {
+    let trigger = rule(TriggerDirection::AtLeast, 0.5);
+    let mut s = spec(1);
+    s.issuer_calls.push(call(d(9), Some(trigger)));
+    s.holder_puts.push(put(d(9), Some(trigger)));
+    let mut c = resolve(s);
+    history(&mut c, trigger, &[1, 1]);
+    history(&mut c, trigger, &[0, 0]);
+    let r = price_joint_clause_reference(&c, &market(8.0, 0.0, 0.0, 0.0), &grid()).unwrap();
+    assert!(r.call_active_at_spot);
+    assert!(!r.put_active_at_spot);
+    close(r.total_price, 100.0, 1e-12);
+}
+
+fn game_config() -> CbGovernanceGameConfig {
+    CbGovernanceGameConfig {
+        reference: grid(),
+        allow_discretionary_reset: false,
+        allow_call_waiver: false,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn no_discretion_recovers_independent_zero_sum_callable_putable_value() {
+    let mut s = spec(2);
+    s.issuer_calls
+        .push(call(d(10), Some(rule(TriggerDirection::AtLeast, 1.001))));
+    s.holder_puts
+        .push(put(d(10), Some(rule(TriggerDirection::AtMost, 0.999))));
+    let c = resolve(s.clone());
+    let m = market(10.0, 0.7, 0.02, 0.01);
+    let expected = BinaryTree {
+        spec: &s,
+        steps: 2,
+        sigma: 0.7,
+        r: 0.02,
+        hazard: 0.01,
+    }
+    .price(0, 10.0, 10.0, Default::default());
+    let r = solve_cb_governance_game(&c, &m, &game_config()).unwrap();
+    close(r.holder_cb_value, expected.total(), 1e-11);
+    close(
+        r.holder_cb_value,
+        price_joint_clause_reference(&c, &m, &grid())
+            .unwrap()
+            .total_price,
+        1e-12,
+    );
+    assert!(r.max_unilateral_deviation_gain <= 1e-10);
+}
+
+fn equity_game() -> CbGovernanceGameConfig {
+    CbGovernanceGameConfig {
+        reference: grid(),
+        issuer_objective: IssuerGovernanceObjective::MaximizeExistingShareholderValue,
+        allow_discretionary_reset: true,
+        allow_call_waiver: true,
+        egm_notice_trading_days: 0,
+        reset_floor_price: 5.0,
+        existing_shares: 100.0,
+        outstanding_cb_units: 10.0,
+        firm_asset_value: 2000.0,
+        available_redemption_cash: 0.0,
+        distress_penalty: 1000.0,
+        ..Default::default()
+    }
+}
+
+// Independently enumerate the board's four root actions, both EGM ballots,
+// each holder response, both stock paths and the second-stage board actions.
+#[test]
+fn exhaustive_two_stage_stackelberg_game_has_no_unilateral_gain() {
+    let mut s = spec(1);
+    s.issuer_calls.push(call(d(9), None));
+    let mut p = put(d(9), None);
+    p.price = 105.0;
+    s.holder_puts.push(p);
+    s.resets.push(reset(d(8), 5.0, None));
+    let c = resolve(s);
+    let m = market(8.0, 0.8, 0.0, 0.0);
+    let cfg = equity_game();
+    #[derive(Clone, Copy)]
+    struct Pay {
+        h: f64,
+        g: f64,
+    }
+    fn cash(s: f64, amount: f64) -> Pay {
+        Pay {
+            h: amount,
+            g: (250.0 * s - 10.0 * amount) / 100.0 - 10.0,
+        }
+    }
+    fn conv(s: f64, k: f64) -> Pay {
+        Pay {
+            h: 100.0 * s / k,
+            g: 250.0 * s / (100.0 + 1000.0 / k),
+        }
+    }
+    fn holder(continuation: Pay, s: f64, k: f64, called: bool) -> Pay {
+        let mut choices = vec![continuation, conv(s, k)];
+        if !called {
+            choices.push(cash(s, 105.0));
+        }
+        choices
+            .into_iter()
+            .reduce(|a, b| if b.h > a.h { b } else { a })
+            .unwrap()
+    }
+    fn terminal(s: f64, k: f64, waived: bool) -> Pay {
+        let no_call = holder(cash(s, 106.0), s, k, false);
+        let call = holder(cash(s, 100.0), s, k, true);
+        if !waived && call.g > no_call.g {
+            call
+        } else {
+            no_call
+        }
+    }
+    let u = (0.8 / 365.0_f64.sqrt()).exp();
+    let p_up = (1.0 - 1.0 / u) / (u - 1.0 / u);
+    let continuation = |k, waived| {
+        let down = terminal(8.0 / u, k, waived);
+        let up = terminal(8.0 * u, k, waived);
+        Pay {
+            h: (1.0 - p_up) * down.h + p_up * up.h,
+            g: (1.0 - p_up) * down.g + p_up * up.g,
+        }
+    };
+    let reject = holder(continuation(10.0, false), 8.0, 10.0, false);
+    let approve = holder(continuation(5.0, false), 8.0, 5.0, false);
+    let stakes = [0.4, 0.4];
+    let ballots = [approve.g > reject.g; 2];
+    let passed = |b: [bool; 2]| {
+        stakes
+            .iter()
+            .zip(b)
+            .map(|(s, yes)| if yes { *s } else { 0.0 })
+            .sum::<f64>()
+            >= 0.8 * 2.0 / 3.0
+    };
+    let vote = if passed(ballots) { approve } else { reject };
+    let choices = [
+        reject,
+        holder(cash(8.0, 100.0), 8.0, 10.0, true),
+        holder(continuation(10.0, true), 8.0, 10.0, false),
+        vote,
+    ];
+    let best = choices
+        .into_iter()
+        .reduce(|a, b| if b.g > a.g { b } else { a })
+        .unwrap();
+    for action in choices {
+        assert!(action.g - best.g <= 1e-10);
+    }
+    for voter in 0..2 {
+        let mut b = ballots;
+        b[voter] = !b[voter];
+        let deviated = if passed(b) { approve } else { reject };
+        assert!(deviated.g - vote.g <= 1e-10);
+    }
+    let result = solve_cb_governance_game(&c, &m, &cfg).unwrap();
+    close(result.holder_cb_value, best.h, 1e-10);
+    close(result.existing_shareholder_value_per_share, best.g, 1e-10);
+    assert_eq!(
+        result.initial_issuer_action,
+        IssuerGovernanceAction::ProposeReset {
+            new_conversion_price: 5.0
+        }
+    );
+    assert!(result.egm_reset_approved_at_spot);
+    assert!(result.max_unilateral_deviation_gain <= 1e-10);
+    assert_eq!(result.optimal_waiver_days_at_spot, None);
+}
+
+#[test]
+fn cb_owners_recuse_from_both_votes_and_attendance_denominator() {
+    let voting = ShareholderVoteStructure {
+        controlling_stake: 0.7,
+        controlling_holds_cb: true,
+        minority_attending_stake: 0.3,
+        minority_holds_cb_fraction: 0.0,
+    };
+    assert!(!voting.approves_reset(100.0, -1.0).unwrap());
+    assert!(voting.approves_reset(-100.0, 1.0).unwrap());
+    assert!(
+        ShareholderVoteStructure {
+            controlling_holds_cb: false,
+            ..voting
+        }
+        .approves_reset(100.0, -1.0)
+        .unwrap()
+    );
+    assert!(
+        !ShareholderVoteStructure {
+            minority_holds_cb_fraction: 1.0,
+            ..voting
+        }
+        .approves_reset(1.0, 1.0)
+        .unwrap()
+    );
+    assert!(!voting.approves_reset(1.0, 0.0).unwrap());
+    let threshold = ShareholderVoteStructure {
+        controlling_stake: 0.5,
+        controlling_holds_cb: false,
+        minority_attending_stake: 0.25,
+        minority_holds_cb_fraction: 0.0,
+    };
+    assert!(threshold.approves_reset(1.0, -1.0).unwrap()); // exactly 2/3
+    let mut s = spec(1);
+    s.resets.push(reset(d(8), 5.0, None));
+    let c = resolve(s);
+    let m = market(8.0, 0.0, 0.0, 0.0);
+    let mut cfg = equity_game();
+    cfg.shareholders = voting;
+    assert!(
+        solve_cb_governance_game(&c, &m, &cfg)
+            .unwrap()
+            .egm_reset_approved_at_spot
+    );
+    cfg.shareholders.minority_holds_cb_fraction = 1.0;
+    let denied = solve_cb_governance_game(&c, &m, &cfg).unwrap();
+    assert!(!denied.egm_reset_approved_at_spot);
+    assert_eq!(
+        denied.initial_issuer_action,
+        IssuerGovernanceAction::Continue
+    );
+    close(denied.holder_cb_value, 106.0, 1e-12);
+}
+
+#[test]
+fn legal_reset_floors_egm_lag_and_waiver_commitments_are_not_bypassed() {
+    let mut s = spec(1);
+    s.resets.push(reset(d(8), 5.0, None));
+    let c = resolve(s);
+    let m = market(8.0, 0.0, 0.0, 0.0);
+    let mut cfg = equity_game();
+    cfg.reset_floor_price = 6.0;
+    assert_eq!(
+        solve_cb_governance_game(&c, &m, &cfg)
+            .unwrap()
+            .initial_issuer_action,
+        IssuerGovernanceAction::Continue
+    );
+    cfg.reset_floor_price = 1.0;
+    cfg.reset_conversion_prices = vec![4.0];
+    assert_eq!(
+        solve_cb_governance_game(&c, &m, &cfg)
+            .unwrap()
+            .initial_issuer_action,
+        IssuerGovernanceAction::Continue
+    );
+    cfg.reset_conversion_prices.clear();
+    cfg.egm_notice_trading_days = 1;
+    let delayed = solve_cb_governance_game(&c, &m, &cfg).unwrap();
+    assert_eq!(
+        delayed.initial_issuer_action,
+        IssuerGovernanceAction::ProposeReset {
+            new_conversion_price: 5.0
+        }
+    );
+    assert!(!delayed.egm_reset_approved_at_spot);
+    close(delayed.holder_cb_value, 160.0, 1e-12);
+    cfg.egm_notice_trading_days = 2;
+    assert_eq!(
+        solve_cb_governance_game(&c, &m, &cfg)
+            .unwrap()
+            .initial_issuer_action,
+        IssuerGovernanceAction::Continue
+    );
+    cfg.waiver_trading_days = vec![62];
+    assert!(matches!(
+        solve_cb_governance_game(&c, &m, &cfg),
+        Err(CbPricingError::InvalidRequest(_))
+    ));
+}
+
+#[test]
+fn announced_call_preserves_conversion_option_until_resolved_deadline() {
+    let mut s = spec(1);
+    let mut clause = call(d(8), None);
+    clause.notice_days = 1;
+    s.issuer_calls.push(clause);
+    let c = resolve(s);
+    let m = market(10.0, 1.0, 0.0, 0.0);
+    let u = (1.0 / 365.0_f64.sqrt()).exp();
+    let p = (1.0 - 1.0 / u) / (u - 1.0 / u);
+    let expected = (1.0 - p) * 100.0 + p * 100.0 * u;
+    let r = solve_cb_governance_game(&c, &m, &game_config()).unwrap();
+    close(r.holder_cb_value, expected, 1e-11);
+    assert!(r.holder_cb_value > 100.0);
+    assert_eq!(
+        r.initial_issuer_action,
+        IssuerGovernanceAction::AnnounceCall
+    );
+    assert_eq!(r.initial_holder_action, HolderGovernanceAction::Continue);
+    close(
+        price_joint_clause_reference(&c, &m, &grid())
+            .unwrap()
+            .total_price,
+        expected,
+        1e-11,
+    );
+}
+
+#[test]
+fn conditional_put_once_per_interest_year_rolls_on_actual_anniversary() {
+    let trigger = TriggerRule {
+        threshold: 2.0,
+        direction: TriggerDirection::AtMost,
+        ..Default::default()
+    };
+    let mut s = spec(4);
+    let mut p = put(d(12), Some(trigger));
+    p.price = 120.0;
+    s.holder_puts.push(p);
+    let mut c = resolve(s.clone());
+    history(&mut c, trigger, &[1]);
+    let m = market(8.0, 0.0, 0.0, 0.0);
+    let mut cfg = game_config();
+    cfg.initial_put_used_interest_year = Some(0);
+    close(
+        solve_cb_governance_game(&c, &m, &cfg)
+            .unwrap()
+            .holder_cb_value,
+        106.0,
+        1e-12,
+    );
+    cfg.annual_single_put_limit = false;
+    let free = solve_cb_governance_game(&c, &market(8.0, 0.0, 0.01, 0.0), &cfg).unwrap();
+    close(free.holder_cb_value, 120.0, 1e-12);
+    assert_eq!(
+        free.initial_holder_action,
+        HolderGovernanceAction::DeclarePut
+    );
+    s.issue_date = Date::from_ymd(2023, 1, 10).unwrap();
+    s.listing_date = Date::from_ymd(2023, 1, 11).unwrap();
+    let mut c = resolve(s.clone());
+    history(&mut c, trigger, &[1]);
+    cfg.annual_single_put_limit = true;
+    let renewed = solve_cb_governance_game(&c, &m, &cfg).unwrap();
+    close(renewed.holder_cb_value, 120.0, 1e-12);
+    assert_eq!(
+        renewed.initial_holder_action,
+        HolderGovernanceAction::Continue
+    );
+    s.issue_date = d(2);
+    s.listing_date = d(3);
+    s.holder_puts[0].trigger = None;
+    close(
+        solve_cb_governance_game(&resolve(s), &m, &cfg)
+            .unwrap()
+            .holder_cb_value,
+        120.0,
+        1e-12,
+    );
+}
+
+fn no_fees() -> CbHedgeExecutionConfig {
+    CbHedgeExecutionConfig {
+        stock_stamp_duty_sell_bps: 0.0,
+        ..Default::default()
+    }
+}
+fn bar(day: u8, open: f64, close: f64, delta: f64) -> CbMarketSessionBar {
+    CbMarketSessionBar {
+        date: d(day),
+        stock_open: open,
+        stock_close: close,
+        cb_dirty_close: 100.0,
+        cb_model_delta: delta,
+        stock_dividend_per_share: 0.0,
+        cb_coupon_per_unit: 0.0,
+        limit_up_locked: false,
+        limit_down_locked: false,
+        borrow_recall_shares: 0.0,
+    }
+}
+fn order(day: u8, close_orders: Vec<CbHedgeOrder>) -> CbHedgeSessionOrders {
+    CbHedgeSessionOrders {
+        date: d(day),
+        close_orders,
+    }
+}
+
+#[test]
+fn zero_sellable_and_zero_locate_never_invents_short_inventory() {
+    let initial = CbHedgeInventoryState {
+        cb_units: 1.0,
+        ..Default::default()
+    };
+    let r = replay_cb_t0_t1_hedge_book(
+        &initial,
+        &[bar(8, 10.0, 11.0, 5.0), bar(9, 12.0, 12.0, 6.0)],
+        &no_fees(),
+    )
+    .unwrap();
+    assert!(r.blocked_trade_count > 0);
+    assert_eq!(r.final_state.sellable_shares, 0.0);
+    assert_eq!(r.final_state.short_borrowed_shares, 0.0);
+    assert_eq!(r.final_state.cash, 0.0);
+    close(r.session_pnls.iter().sum(), r.total_net_pnl, 1e-12);
+}
+
+#[test]
+fn ordered_cb_t0_round_trip_stock_t1_and_conversion_delivery_reconcile() {
+    let initial = CbHedgeInventoryState {
+        cb_units: 1.0,
+        cash: 1000.0,
+        ..Default::default()
+    };
+    let mut sessions = vec![
+        bar(8, 10.0, 10.0, 0.0),
+        bar(9, 11.0, 12.0, 0.0),
+        bar(10, 12.0, 12.0, 0.0),
+    ];
+    sessions[1].limit_down_locked = true;
+    let orders = vec![
+        order(
+            8,
+            vec![
+                CbHedgeOrder::TradeCb { units: 1.0 },
+                CbHedgeOrder::TradeCb { units: -1.0 },
+                CbHedgeOrder::TradeStock { shares: 5.0 },
+                CbHedgeOrder::TradeStock { shares: -5.0 },
+                CbHedgeOrder::ConvertCb {
+                    units: 1.0,
+                    face_per_unit: 100.0,
+                    conversion_price: 10.0,
+                },
+                CbHedgeOrder::TradeStock { shares: -10.0 },
+            ],
+        ),
+        order(9, vec![CbHedgeOrder::TradeStock { shares: -15.0 }]),
+        order(10, vec![CbHedgeOrder::TradeStock { shares: -15.0 }]),
+    ];
+    let first =
+        replay_cb_t0_t1_hedge_book_with_orders(&initial, &sessions[..1], &orders[..1], &no_fees())
+            .unwrap();
+    assert_eq!(first.final_state.cb_units, 0.0);
+    assert_eq!(first.final_state.sellable_shares, 0.0);
+    assert_eq!(first.final_state.locked_today_shares, 5.0);
+    assert_eq!(first.final_state.pending_conversion_shares, 10.0);
+    close(first.total_net_pnl, 0.0, 1e-12);
+    let second =
+        replay_cb_t0_t1_hedge_book_with_orders(&initial, &sessions[..2], &orders[..2], &no_fees())
+            .unwrap();
+    assert_eq!(second.final_state.sellable_shares, 15.0);
+    assert_eq!(second.final_state.locked_today_shares, 0.0);
+    let full =
+        replay_cb_t0_t1_hedge_book_with_orders(&initial, &sessions, &orders, &no_fees()).unwrap();
+    close(full.final_total_wealth, 1130.0, 1e-12);
+    close(full.total_net_pnl, 30.0, 1e-12);
+    close(full.overnight_gap_pnl, 15.0, 1e-12);
+    close(full.unhedged_t1_lock_slippage, -15.0, 1e-12);
+    assert_eq!(full.blocked_trade_count, 3);
+    assert_eq!(full.final_state.sellable_shares, 0.0);
+    close(full.session_pnls.iter().sum(), full.total_net_pnl, 1e-12);
+}
+
+#[test]
+fn causal_open_retry_buys_cannot_be_resold_at_that_close() {
+    let initial = CbHedgeInventoryState {
+        cb_units: 1.0,
+        cash: 100.0,
+        ..Default::default()
+    };
+    let mut sessions = vec![
+        bar(8, 10.0, 10.0, -5.0),
+        bar(9, 10.0, 11.0, 5.0),
+        bar(10, 12.0, 12.0, 5.0),
+    ];
+    sessions[0].limit_up_locked = true;
+    let first = replay_cb_t0_t1_hedge_book(&initial, &sessions[..1], &no_fees()).unwrap();
+    assert_eq!(first.final_state.locked_today_shares, 0.0);
+    let second = replay_cb_t0_t1_hedge_book(&initial, &sessions[..2], &no_fees()).unwrap();
+    assert_eq!(second.final_state.locked_today_shares, 5.0);
+    assert_eq!(second.final_state.sellable_shares, 0.0);
+    close(second.final_state.cash, 50.0, 1e-12);
+    let final_book = replay_cb_t0_t1_hedge_book(&initial, &sessions, &no_fees()).unwrap();
+    assert_eq!(final_book.final_state.locked_today_shares, 0.0);
+    assert_eq!(final_book.final_state.sellable_shares, 0.0);
+    close(final_book.final_state.cash, 110.0, 1e-12);
+    close(final_book.unhedged_t1_lock_slippage, -5.0, 1e-12);
+}
+
+#[test]
+fn unfilled_recall_survives_limit_lock_and_reduces_future_locate() {
+    let initial = CbHedgeInventoryState {
+        short_borrowed_shares: 5.0,
+        locate_capacity_shares: 5.0,
+        cash: 100.0,
+        ..Default::default()
+    };
+    let mut first_bar = bar(8, 10.0, 10.0, 0.0);
+    first_bar.limit_up_locked = true;
+    first_bar.borrow_recall_shares = 5.0;
+    let first = replay_cb_t0_t1_hedge_book(&initial, &[first_bar], &no_fees()).unwrap();
+    assert!(first.blocked_trade_count > 0);
+    assert_eq!(first.final_state.short_borrowed_shares, 5.0);
+    assert_eq!(first.final_state.locate_capacity_shares, 0.0);
+    let full =
+        replay_cb_t0_t1_hedge_book(&initial, &[first_bar, bar(9, 12.0, 12.0, 0.0)], &no_fees())
+            .unwrap();
+    assert_eq!(full.final_state.short_borrowed_shares, 0.0);
+    close(full.final_state.cash, 40.0, 1e-12);
+    close(full.total_net_pnl, -10.0, 1e-12);
+}
+
+#[test]
+fn dividend_coupon_stamp_commission_and_calendar_funding_accounting() {
+    let initial = CbHedgeInventoryState {
+        cb_units: 2.0,
+        sellable_shares: 10.0,
+        locked_today_shares: 2.0,
+        pending_conversion_shares: 3.0,
+        short_borrowed_shares: 4.0,
+        locate_capacity_shares: 4.0,
+        cash: 100.0,
+    };
+    let mut b = bar(8, 10.0, 11.0, 0.0);
+    b.cb_dirty_close = 101.0;
+    b.stock_dividend_per_share = 0.2;
+    b.cb_coupon_per_unit = 1.5;
+    let r = replay_cb_t0_t1_hedge_book_with_orders(&initial, &[b], &[], &no_fees()).unwrap();
+    close(r.final_state.cash, 104.6, 1e-12);
+    close(r.final_total_wealth, 427.6, 1e-12);
+    close(r.total_net_pnl, 15.6, 1e-12);
+    let config = CbHedgeExecutionConfig {
+        stock_commission_bps: 2.0,
+        cb_commission_bps: 1.0,
+        annual_borrow_rate: 0.0365,
+        annual_cash_rate: 0.073,
+        ..Default::default()
+    };
+    let initial = CbHedgeInventoryState {
+        cb_units: 1.0,
+        sellable_shares: 10.0,
+        short_borrowed_shares: 2.0,
+        locate_capacity_shares: 2.0,
+        cash: 100.0,
+        ..Default::default()
+    };
+    let orders = vec![order(
+        8,
+        vec![
+            CbHedgeOrder::TradeStock { shares: -10.0 },
+            CbHedgeOrder::TradeCb { units: -1.0 },
+        ],
+    )];
+    let bars = [bar(8, 10.0, 10.0, 0.0), bar(11, 10.0, 10.0, 0.0)];
+    let r = replay_cb_t0_t1_hedge_book_with_orders(&initial, &bars, &orders, &config).unwrap();
+    let cash_after_trades = 100.0 + 100.0 * (1.0 - 7.0 / 10_000.0) + 100.0 * (1.0 - 1.0 / 10_000.0);
+    close(
+        r.final_state.cash,
+        cash_after_trades * (0.073_f64 * 3.0 / 365.0).exp() - 20.0 * 0.0365 * 3.0 / 365.0,
+        1e-11,
+    );
+    close(r.session_pnls.iter().sum(), r.total_net_pnl, 1e-12);
+}
+
+// Independent finite policy enumeration with signed total holdings. For this
+// fee-free two-step test all inventories are integral and cash is path-exact.
+fn exhaustive_hedge(
+    t: usize,
+    spot: f64,
+    shares: f64,
+    locked: f64,
+    cash: f64,
+    relaxed: bool,
+    u: f64,
+    p: f64,
+) -> f64 {
+    if t == 2 {
+        return (cash + shares * spot + (10.0 * spot).max(100.0) - 100.0).powi(2);
+    }
+    [-10.0, 0.0, 10.0]
+        .into_iter()
+        .filter_map(|trade| {
+            if !relaxed && trade < 0.0 && -trade > shares - locked {
+                return None;
+            }
+            let next_shares = shares + trade;
+            let next_locked = locked + trade.max(0.0);
+            let next_cash = cash - trade * spot;
+            Some(
+                (1.0 - p)
+                    * exhaustive_hedge(
+                        t + 1,
+                        spot / u,
+                        next_shares,
+                        next_locked,
+                        next_cash,
+                        relaxed,
+                        u,
+                        p,
+                    )
+                    + p * exhaustive_hedge(
+                        t + 1,
+                        spot * u,
+                        next_shares,
+                        next_locked,
+                        next_cash,
+                        relaxed,
+                        u,
+                        p,
+                    ),
+            )
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+#[test]
+fn hedge_dynamic_program_matches_exhaustive_policies_and_strict_relaxation() {
+    let initial = CbHedgeInventoryState {
+        cb_units: 1.0,
+        ..Default::default()
+    };
+    let cfg = CbConstrainedHedgeGridConfig {
+        horizon_sessions: 1,
+        periods_per_session: 2,
+        annual_stock_volatility: 0.8,
+        execution: no_fees(),
+        ..Default::default()
+    };
+    let u = (0.8 / 504.0_f64.sqrt()).exp();
+    let p = (1.0 - 1.0 / u) / (u - 1.0 / u);
+    let result = solve_cb_t0_t1_constrained_hedge(&initial, &cfg).unwrap();
+    close(
+        result.min_expected_squared_hedging_error,
+        exhaustive_hedge(0, 10.0, 0.0, 0.0, 0.0, false, u, p),
+        1e-10,
+    );
+    close(
+        result.unconstrained_hedging_error,
+        exhaustive_hedge(0, 10.0, 0.0, 0.0, 0.0, true, u, p),
+        1e-10,
+    );
+    assert!(result.min_expected_squared_hedging_error > result.unconstrained_hedging_error + 1e-5);
+    close(
+        result.t1_constraint_variance_penalty,
+        result.min_expected_squared_hedging_error - result.unconstrained_hedging_error,
+        1e-12,
+    );
+    assert!(result.optimal_initial_stock_trade >= 0.0);
+    let locked = CbHedgeInventoryState {
+        cb_units: 1.0,
+        locked_today_shares: 10.0,
+        cash: -100.0,
+        ..Default::default()
+    };
+    let sellable = CbHedgeInventoryState {
+        sellable_shares: 10.0,
+        locked_today_shares: 0.0,
+        ..locked
+    };
+    let a = solve_cb_t0_t1_constrained_hedge(&locked, &cfg).unwrap();
+    let b = solve_cb_t0_t1_constrained_hedge(&sellable, &cfg).unwrap();
+    assert!(a.min_expected_squared_hedging_error > b.min_expected_squared_hedging_error);
+}
+
+#[test]
+fn zero_volatility_ample_inventory_has_zero_squared_error_and_pnl_residual() {
+    let initial = CbHedgeInventoryState {
+        cb_units: 1.0,
+        sellable_shares: 10.0,
+        cash: -100.0,
+        ..Default::default()
+    };
+    let cfg = CbConstrainedHedgeGridConfig {
+        annual_stock_volatility: 0.0,
+        execution: no_fees(),
+        ..Default::default()
+    };
+    let r = solve_cb_t0_t1_constrained_hedge(&initial, &cfg).unwrap();
+    assert!(r.min_expected_squared_hedging_error < 1e-10);
+    assert!(r.unconstrained_hedging_error < 1e-10);
+    assert!(r.t1_constraint_variance_penalty < 1e-10);
+    let replay = replay_cb_t0_t1_hedge_book(
+        &initial,
+        &[bar(8, 10.0, 10.0, 0.0), bar(9, 10.0, 10.0, 0.0)],
+        &no_fees(),
+    )
+    .unwrap();
+    close(replay.total_net_pnl, 0.0, 1e-12);
+    close(replay.overnight_gap_pnl, 0.0, 1e-12);
+}
+
+#[test]
+fn fees_and_funding_keep_relaxed_dp_a_superset_even_for_overfunded_books() {
+    let initial = CbHedgeInventoryState {
+        cb_units: 1.0,
+        locked_today_shares: 10.0,
+        locate_capacity_shares: 10.0,
+        cash: 5.0,
+        ..Default::default()
+    };
+    let cfg = CbConstrainedHedgeGridConfig {
+        horizon_sessions: 1,
+        execution: CbHedgeExecutionConfig {
+            stock_commission_bps: 10.0,
+            annual_borrow_rate: 0.2,
+            annual_cash_rate: -0.01,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let r = solve_cb_t0_t1_constrained_hedge(&initial, &cfg).unwrap();
+    assert!(r.min_expected_squared_hedging_error >= r.unconstrained_hedging_error - 1e-10);
+}
+
+#[test]
+fn invalid_inputs_and_resource_budgets_fail_with_typed_errors() {
+    let c = resolve(spec(2));
+    let m = market(10.0, 0.5, 0.0, 0.0);
+    for config in [
+        JointClauseReferenceConfig {
+            max_window_days: 9,
+            ..grid()
+        },
+        JointClauseReferenceConfig {
+            max_joint_states: 1,
+            ..grid()
+        },
+        JointClauseReferenceConfig {
+            spot_nodes: 1,
+            ..grid()
+        },
+    ] {
+        assert!(matches!(
+            price_joint_clause_reference(&c, &m, &config),
+            Err(CbPricingError::ResourceLimit(_))
+        ));
+    }
+    let mut cfg = game_config();
+    cfg.shareholders.minority_holds_cb_fraction = f64::NAN;
+    assert!(matches!(
+        solve_cb_governance_game(&c, &m, &cfg),
+        Err(CbPricingError::InvalidRequest(_))
+    ));
+    let mut wrong = m.clone();
+    wrong.valuation_date = d(9);
+    assert!(price_joint_clause_reference(&c, &wrong, &grid()).is_err());
+    let mut broken = m.clone();
+    broken.discount_curve.times.clear();
+    assert!(price_joint_clause_reference(&c, &broken, &grid()).is_err());
+    let mut broken = m.clone();
+    broken.credit_curve.as_mut().unwrap().hazard_rates[0] = -0.1;
+    assert!(price_joint_clause_reference(&c, &broken, &grid()).is_err());
+    let initial = CbHedgeInventoryState::default();
+    assert!(replay_cb_t0_t1_hedge_book(&initial, &[], &no_fees()).is_err());
+    assert!(
+        replay_cb_t0_t1_hedge_book(
+            &initial,
+            &[bar(9, 10.0, 10.0, 0.0), bar(8, 10.0, 10.0, 0.0)],
+            &no_fees()
+        )
+        .is_err()
+    );
+    let mut bad_tick = bar(8, 10.0, 10.0, 0.0);
+    bad_tick.cb_dirty_close = 100.0005;
+    assert!(replay_cb_t0_t1_hedge_book(&initial, &[bad_tick], &no_fees()).is_err());
+    assert!(
+        replay_cb_t0_t1_hedge_book(
+            &CbHedgeInventoryState {
+                sellable_shares: -1.0,
+                ..initial
+            },
+            &[bar(8, 10.0, 10.0, 0.0)],
+            &no_fees()
+        )
+        .is_err()
+    );
+    assert!(matches!(
+        solve_cb_t0_t1_constrained_hedge(
+            &initial,
+            &CbConstrainedHedgeGridConfig {
+                max_states: 1,
+                ..Default::default()
+            }
+        ),
+        Err(CbPricingError::ResourceLimit(_))
+    ));
+    assert!(
+        solve_cb_t0_t1_constrained_hedge(
+            &initial,
+            &CbConstrainedHedgeGridConfig {
+                stock_trade_sizes: vec![-1.0, 1.0],
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn governance_supports_thirty_and_sixty_four_close_histories_but_reference_stays_u8() {
+    for window in [30, 64] {
+        let trigger = TriggerRule {
+            threshold: 1.0,
+            required_days: window,
+            window_days: window,
+            ..Default::default()
+        };
+        let mut s = spec(1);
+        let mut clause = call(d(9), Some(trigger));
+        clause.hard_protection_until = Some(d(8));
+        s.issuer_calls.push(clause);
+        let mut c = resolve(s);
+        history(&mut c, trigger, &vec![1; window]);
+        let m = market(8.0, 0.0, 0.0, 0.0);
+        close(
+            solve_cb_governance_game(&c, &m, &game_config())
+                .unwrap()
+                .holder_cb_value,
+            106.0,
+            1e-12,
+        );
+        assert!(matches!(
+            price_joint_clause_reference(&c, &m, &grid()),
+            Err(CbPricingError::ResourceLimit(_))
+        ));
+    }
+}
+
+#[test]
+fn optimal_waiver_is_a_commitment_and_expiry_restarts_the_call_counter() {
+    for (steps, days) in [(1, 63), (2, 1)] {
+        let trigger = rule(TriggerDirection::AtLeast, 0.5);
+        let mut s = spec(steps);
+        s.issuer_calls.push(call(s.maturity_date, Some(trigger)));
+        let mut p = put(d(8), None);
+        p.price = 112.0;
+        s.holder_puts.push(p);
+        let mut c = resolve(s);
+        history(&mut c, trigger, &[1, 1]);
+        let m = market(10.0, 4.0, 0.0, 0.0);
+        let mut cfg = equity_game();
+        cfg.allow_discretionary_reset = false;
+        // The one-day commitment is an explicit small-game benchmark, not a legal default.
+        cfg.minimum_waiver_trading_days = days;
+        cfg.waiver_trading_days = vec![days];
+        let r = solve_cb_governance_game(&c, &m, &cfg).unwrap();
+        let vanilla = spec(steps);
+        let expected = BinaryTree {
+            spec: &vanilla,
+            steps: steps as usize,
+            sigma: 4.0,
+            r: 0.0,
+            hazard: 0.0,
+        }
+        .price(0, 10.0, 10.0, Default::default());
+        assert_eq!(
+            r.initial_issuer_action,
+            IssuerGovernanceAction::WaiveCall {
+                waiver_trading_days: days
+            }
+        );
+        assert_eq!(r.initial_holder_action, HolderGovernanceAction::Continue);
+        assert_eq!(r.optimal_waiver_days_at_spot, Some(days));
+        close(r.holder_cb_value, expected.total(), 2e-11);
+        assert!(r.max_unilateral_deviation_gain <= 1e-10);
+    }
+}
+
+#[test]
+fn diffusion_substeps_never_count_as_extra_exchange_closes() {
+    let mut s = spec(1);
+    s.issuer_calls
+        .push(call(d(9), Some(rule(TriggerDirection::AtLeast, 0.5))));
+    let config = JointClauseReferenceConfig {
+        steps_per_year: 365 * 256,
+        ..grid()
+    };
+    let r =
+        price_joint_clause_reference(&resolve(s), &market(8.0, 0.0, 0.0, 0.0), &config).unwrap();
+    close(r.total_price, 106.0, 1e-12);
+    assert_eq!(r.joint_state_count, 257);
+    let excessive = JointClauseReferenceConfig {
+        steps_per_year: 100_000,
+        ..config
+    };
+    let mut long = spec(4);
+    long.maturity_date = Date::from_ymd(2024, 2, 8).unwrap();
+    long.conversion.window_end = long.maturity_date;
+    assert!(matches!(
+        price_joint_clause_reference(&resolve(long), &market(8.0, 0.0, 0.0, 0.0), &excessive),
+        Err(CbPricingError::ResourceLimit(_))
+    ));
+}
+
+#[test]
+fn coupons_final_coupon_inclusion_and_explicit_default_are_cash_not_equity() {
+    let mut s = spec(1);
+    s.coupons.push(CouponPeriod {
+        start_date: d(8),
+        end_date: d(9),
+        payment_date: d(9),
+        kind: CouponKind::Fixed { rate: 0.365 },
+        day_count: DayCountConvention::Act365Fixed,
+        ex_coupon_days: 0,
+        fixing_date: None,
+    });
+    let m = market(1.0, 0.0, 0.03, 0.02);
+    let cash_discount = (-(0.03_f64 + 0.02 * 0.6) / 365.0).exp();
+    let r = price_joint_clause_reference(&resolve(s.clone()), &m, &grid()).unwrap();
+    close(r.cash_bond_component, 106.1 * cash_discount, 1e-11);
+    close(r.equity_component, 0.0, 1e-12);
+    s.final_coupon_included_in_redemption = true;
+    close(
+        price_joint_clause_reference(&resolve(s.clone()), &m, &grid())
+            .unwrap()
+            .total_price,
+        106.0 * cash_discount,
+        1e-11,
+    );
+    s.default_terms.default_date = Some(d(8));
+    close(
+        price_joint_clause_reference(&resolve(s), &m, &grid())
+            .unwrap()
+            .total_price,
+        40.0,
+        1e-12,
+    );
+}
+
+#[test]
+fn exact_reference_rejects_incomplete_or_ambiguous_history_instead_of_fabricating_age() {
+    let trigger = rule(TriggerDirection::AtLeast, 1.0);
+    let mut s = spec(1);
+    s.issuer_calls.push(call(d(9), Some(trigger)));
+    let mut c = resolve(s.clone());
+    history(&mut c, trigger, &[1, 0, 1]);
+    c.state.trigger_counters[0].window_qualifying_mask.clear();
+    assert!(price_joint_clause_reference(&c, &market(8.0, 0.0, 0.0, 0.0), &grid()).is_err());
+    s.holder_puts.push(put(d(9), Some(trigger)));
+    let mut c = resolve(s);
+    history(&mut c, trigger, &[1, 1]);
+    assert!(price_joint_clause_reference(&c, &market(8.0, 0.0, 0.0, 0.0), &grid()).is_err());
+}
+
+#[test]
+fn hedge_dp_releases_purchases_only_at_next_session_not_next_price_move() {
+    let sigma = 0.8;
+    let u = (sigma / 504.0_f64.sqrt()).exp();
+    let p = (1.0 - 1.0 / u) / (u - 1.0 / u);
+    let fair_liability = 100.0 + p * p * (100.0 * u * u - 100.0);
+    let initial = CbHedgeInventoryState {
+        cash: fair_liability,
+        ..Default::default()
+    };
+    let same_day = CbConstrainedHedgeGridConfig {
+        horizon_sessions: 1,
+        periods_per_session: 2,
+        annual_stock_volatility: sigma,
+        stock_trade_sizes: vec![-10.0, -5.0, 0.0, 5.0, 10.0],
+        execution: no_fees(),
+        target_cash: 0.0,
+        target_cb_units: 1.0,
+        ..Default::default()
+    };
+    // Same stock law, horizon, target and actions; only the session boundary changes.
+    let next_day = CbConstrainedHedgeGridConfig {
+        horizon_sessions: 2,
+        periods_per_session: 1,
+        trading_sessions_per_year: 504,
+        ..same_day.clone()
+    };
+    let locked = solve_cb_t0_t1_constrained_hedge(&initial, &same_day).unwrap();
+    let released = solve_cb_t0_t1_constrained_hedge(&initial, &next_day).unwrap();
+    assert!(locked.optimal_initial_stock_trade > 0.0);
+    assert!(
+        locked.min_expected_squared_hedging_error
+            > released.min_expected_squared_hedging_error + 1e-6
+    );
+    close(
+        locked.unconstrained_hedging_error,
+        released.unconstrained_hedging_error,
+        1e-10,
+    );
+    close(
+        released.min_expected_squared_hedging_error,
+        released.unconstrained_hedging_error,
+        1e-10,
+    );
+    let deepest = CbConstrainedHedgeGridConfig {
+        horizon_sessions: 64,
+        periods_per_session: 1,
+        annual_stock_volatility: 0.0,
+        stock_trade_sizes: vec![0.0],
+        target_cash: 0.0,
+        ..Default::default()
+    };
+    close(
+        solve_cb_t0_t1_constrained_hedge(&CbHedgeInventoryState::default(), &deepest)
+            .unwrap()
+            .min_expected_squared_hedging_error,
+        0.0,
+        1e-12,
+    );
+}

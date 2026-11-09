@@ -1,4 +1,4 @@
-use ql_ad::{Dual, Real};
+use ql_ad::{Dual, Dual2, Real};
 use ql_curves::{DiscountCurve, FlatForwardCurve, YieldTermStructure};
 use ql_fixed_income::*;
 use ql_inflation::ZeroInflationCurve;
@@ -97,6 +97,144 @@ fn callable_zero_vol_and_oas() {
     let market = b.tree_callable_bond_price(0.03, 0.0, 0.01, 200);
     let (oas, _, _) = b.solve_callable_bond_oas(market, 0.03, 0.0, 200);
     assert!((oas - 0.01).abs() < 1e-7, "{oas}");
+}
+
+#[test]
+fn callable_clean_exercise_accrues_between_coupons() {
+    let mut b = CallableFixedRateBond {
+        face_amount: 100.0,
+        coupon_rate: 0.1,
+        coupon_times: vec![1.0],
+        maturity: 1.0,
+        schedule: vec![],
+    };
+    let straight = 110.0 * (-0.05_f64).exp();
+    for dates in [
+        vec![0.5],
+        vec![0.0, 0.25, 0.5, 0.99, 1.0],
+        (0..=200).map(|k| k as f64 / 200.0).collect(),
+    ] {
+        b.schedule = dates
+            .into_iter()
+            .map(|exercise_time| BondCallability {
+                exercise_time,
+                clean_strike: 105.0,
+                is_call: true,
+            })
+            .collect();
+        for vol in [0.0, 1e-4] {
+            let price = b.tree_callable_bond_price(0.05, vol, 0.0, 200);
+            assert!((price - straight).abs() < 1e-9, "vol={vol}: {price}");
+        }
+    }
+    // Annual mid-period accrual is 5; on a semiannual coupon date the same
+    // 5 is paid after clean exercise, not forfeited or counted twice.
+    for (coupon_times, exercise_time, accrued_or_due, paid_coupon) in [
+        (vec![1.0], 0.0, 0.0, 0.0),
+        (vec![1.0], 0.5, 5.0, 0.0),
+        (vec![1.0], 0.99, 9.9, 0.0),
+        (vec![0.5, 1.0], 0.5, 5.0, 0.0),
+        (vec![0.5, 1.0], 0.51, 0.1, 5.0),
+        (vec![0.5, 1.0], 0.99, 4.9, 5.0),
+        // Two coupons round to the same payment date at t=0.5.
+        (vec![0.499, 0.5, 1.0], 0.25, 2.5, 0.0),
+        (vec![0.499, 0.5, 1.0], 0.5, 5.0, 0.0),
+    ] {
+        b.coupon_times = coupon_times;
+        for (is_call, clean_strike, rate) in [(true, 95.0, 0.05), (false, 102.0, 0.1)] {
+            b.schedule = vec![BondCallability {
+                exercise_time,
+                clean_strike,
+                is_call,
+            }];
+            let expected = (clean_strike + accrued_or_due) * (-rate * exercise_time).exp()
+                + paid_coupon * (-rate * 0.5).exp();
+            for vol in [0.0, 1e-4] {
+                let price = b.tree_callable_bond_price(rate, vol, 0.0, 200);
+                assert!(
+                    (price - expected).abs() < 1e-9,
+                    "{b:?}: {price} != {expected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn callable_tree_fits_flat_curve_at_every_cashflow_step() {
+    let mut b = bond();
+    b.schedule.clear();
+    b.coupon_times.clear();
+    let expected = 100.0 * (-0.03_f64 * 5.0).exp();
+    assert!((b.straight_bond_npv(0.03) - expected).abs() < 1e-13);
+    for steps in [1, 20, 200] {
+        for vol in [0.0, 0.02, 0.1] {
+            let price = b.tree_callable_bond_price(0.03, vol, 0.0, steps);
+            assert!((price - expected).abs() < 1e-12, "{steps} {vol}: {price}");
+        }
+    }
+    // Each coupon separately probes an interior state-price sum in the same tree.
+    for rate in [-0.01, 0.03] {
+        for step in 1..=20 {
+            b.coupon_times = vec![step as f64 / 4.0];
+            let expected = b.straight_bond_npv(rate + 0.007);
+            let price = b.tree_callable_bond_price(rate, 0.02, 0.007, 20);
+            assert!(
+                (price - expected).abs() < 1e-12,
+                "{step}: {price} {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn callable_principal_maturity_and_terminal_coupon_accumulation() {
+    let mut b = bond();
+    b.schedule.clear();
+    b.coupon_times = vec![1.0, 3.0];
+    let expected = 5.0 * (-0.03_f64).exp() + 10.0 * (-0.09_f64).exp() + 100.0 * (-0.15_f64).exp();
+    assert!((b.straight_bond_npv(0.03) - expected).abs() < 1e-12);
+    assert!((b.tree_callable_bond_price(0.03, 0.02, 0.0, 20) - expected).abs() < 1e-12);
+    b.schedule = vec![BondCallability {
+        exercise_time: 4.0,
+        clean_strike: 90.0,
+        is_call: true,
+    }];
+    // After the last coupon, the forward underlying still contains redemption.
+    for coupon_times in [vec![], vec![1.0, 3.0]] {
+        b.coupon_times = coupon_times;
+        let expected =
+            b.straight_bond_npv(0.03) - 100.0 * (-0.15_f64).exp() + 90.0 * (-0.12_f64).exp();
+        assert!((b.black_callable_bond_price(0.03, 0.0) - expected).abs() < 1e-12);
+        assert!((b.tree_callable_bond_price(0.03, 0.0, 0.0, 20) - expected).abs() < 1e-12);
+    }
+    b.schedule.clear();
+    b.coupon_times = vec![1.0, 4.8, 4.9, 5.0];
+    let expected = 5.0 * (-0.03_f64).exp() + 120.0 * (-0.15_f64).exp();
+    assert!((b.tree_callable_bond_price(0.03, 0.02, 0.0, 5) - expected).abs() < 1e-12);
+}
+
+#[test]
+fn callable_curve_fit_retains_rate_oas_and_volatility_tangents() {
+    type D = Dual<3>;
+    let b = CallableFixedRateBond {
+        face_amount: D::from_value(100.0),
+        coupon_rate: D::zero(),
+        coupon_times: vec![],
+        maturity: D::from_value(5.0),
+        schedule: vec![],
+    };
+    let price = b.tree_callable_bond_price(
+        D::variable(0.03, 0),
+        D::variable(0.02, 1),
+        D::variable(0.007, 2),
+        100,
+    );
+    let expected = 100.0 * (-0.037_f64 * 5.0).exp();
+    assert!((price.val - expected).abs() < 1e-12);
+    assert!((price.d[0] + 5.0 * expected).abs() < 1e-10);
+    assert!(price.d[1].abs() < 1e-10);
+    assert!((price.d[2] + 5.0 * expected).abs() < 1e-10);
 }
 
 #[test]
@@ -2196,6 +2334,88 @@ fn jump_pide_diffusion_limit_matches_tf_lattice() {
 }
 
 #[test]
+fn jump_pide_clean_exercise_retains_accrued_coupons() {
+    let mut s = jump_spec(100.0, 1e-8, 0.0);
+    s.risk_free_rate = 0.05;
+    s.base_hazard_rate = 0.0;
+    s.conversion_ratio = 0.0;
+    s.coupon_rate = 0.1;
+    s.maturity = 1.0;
+    s.call_price = Some(105.0);
+    s.spot_nodes = 5;
+    for frequency in [1, 2] {
+        s.coupon_frequency = frequency;
+        let expected = if frequency == 1 {
+            110.0 * (-0.05_f64).exp()
+        } else {
+            5.0 * (-0.025_f64).exp() + 105.0 * (-0.05_f64).exp()
+        };
+        for steps in [2, 100] {
+            s.time_steps = steps;
+            let r = price_jump_diffusion_convertible_pide(&s).unwrap();
+            assert!(
+                (r.total_value - expected).abs() < 5e-3,
+                "{frequency} {steps}: {r:?}"
+            );
+            assert!((r.cash_bond_component - expected).abs() < 5e-3);
+            assert!((r.straight_bond_floor - expected).abs() < 1e-9);
+            assert_eq!(r.equity_component, 0.0);
+            let tree = ConvertibleBondSpec {
+                spot: s.spot,
+                conversion_ratio: 0.0,
+                face_value: s.par,
+                coupon_rate: s.coupon_rate,
+                coupon_times: (1..=frequency)
+                    .map(|k| k as f64 / frequency as f64)
+                    .collect(),
+                maturity: s.maturity,
+                rate: s.risk_free_rate,
+                div_yield: 0.0,
+                credit_spread: 0.0,
+                vol: 0.0,
+                call_price: s.call_price,
+                put_price: None,
+            };
+            assert!((price_convertible_bond_tf(&tree, steps).0 - expected).abs() < 1e-9);
+        }
+    }
+    // With one requested step, the Rannacher midpoint is t=0.5. At 6%,
+    // 107 dirty exceeds continuation there, but its PV still exceeds 102 at t=0.
+    s.risk_free_rate = 0.06;
+    s.call_price = None;
+    s.put_price = Some(102.0);
+    for (frequency, steps, expected) in [
+        (1, 1, 107.0 * (-0.03_f64).exp()),
+        // Four coupons merge at maturity on this requested grid.
+        (4, 1, 107.0 * (-0.03_f64).exp()),
+        (2, 2, 5.0 * (-0.03_f64).exp() + 104.5 * (-0.045_f64).exp()),
+        // Two coupons merge at t=0.5; the last period accrues only 10/3.
+        (
+            3,
+            2,
+            (20.0 / 3.0) * (-0.03_f64).exp() + (102.0 + 5.0 / 3.0) * (-0.045_f64).exp(),
+        ),
+    ] {
+        s.coupon_frequency = frequency;
+        s.time_steps = steps;
+        let r = price_jump_diffusion_convertible_pide(&s).unwrap();
+        assert!(
+            (r.total_value - expected).abs() < 1e-9,
+            "{frequency} {steps}: {r:?} != {expected}"
+        );
+        assert!((r.cash_bond_component - expected).abs() < 1e-9);
+        assert_eq!(r.equity_component, 0.0);
+    }
+    s.call_price = Some(90.0);
+    for (ratio, total, cash) in [(0.0, 102.0, 102.0), (1.5, 150.0, 0.0)] {
+        s.conversion_ratio = ratio;
+        let r = price_jump_diffusion_convertible_pide(&s).unwrap();
+        assert_eq!(r.total_value, total); // call -> put -> conversion
+        assert_eq!(r.cash_bond_component, cash);
+    }
+}
+
+#[test]
 fn jump_pide_merton_series_and_zero_strike_equity() {
     let mut s = jump_spec(80.3, 0.19, 0.45);
     s.base_hazard_rate = 0.0;
@@ -2396,6 +2616,79 @@ fn jump_pide_dual_matches_finite_differences() {
 }
 
 #[test]
+fn jump_pide_single_lane_delta_vega_intensity_and_gamma() {
+    fn spec<T: Real>(inputs: [T; 3], kou: bool) -> JumpDiffusionConvertibleSpec<T> {
+        let mut s = jump_spec(inputs[0], inputs[1], inputs[2]);
+        s.hazard_elasticity = T::from_f64(0.6);
+        s.recovery_rate = T::from_f64(0.35);
+        s.jump_to_default_intensity = T::from_f64(0.035);
+        s.coupon_rate = T::from_f64(0.02);
+        s.call_price = Some(T::from_f64(105.0));
+        s.spot_nodes = 101;
+        s.time_steps = 60;
+        if kou {
+            s.jump_distribution = JumpDistributionSpec::KouDoubleExponential {
+                prob_up: T::from_f64(0.55),
+                eta_up: T::from_f64(4.3),
+                eta_down: T::from_f64(5.1),
+            };
+        }
+        s
+    }
+    let inputs = [83.7, 0.23, 0.37];
+    for kou in [false, true] {
+        let evaluate = |inputs| {
+            jump_components(price_jump_diffusion_convertible_pide(&spec(inputs, kou)).unwrap())
+        };
+        let plain = evaluate(inputs);
+        let bump = |lane: usize, h| {
+            let mut bumped = inputs;
+            bumped[lane] += h;
+            evaluate(bumped)
+        };
+        for lane in 0..3 {
+            let mut d = inputs.map(Dual::<1>::from_value);
+            d[lane] = Dual::variable(inputs[lane], 0);
+            let ad = jump_components(price_jump_diffusion_convertible_pide(&spec(d, kou)).unwrap());
+            let h = 1e-5;
+            let up = bump(lane, h);
+            let down = bump(lane, -h);
+            for m in 0..5 {
+                let fd = (up[m] - down[m]) / (2.0 * h);
+                assert!((ad[m].val - plain[m]).abs() < 1e-10);
+                assert!(
+                    (ad[m].d[0] - fd).abs() < 2e-4,
+                    "kou={kou}, component={m}, lane={lane}: AD {} FD {fd}",
+                    ad[m].d[0]
+                );
+            }
+            assert!(ad[0].d[0].abs() > 1e-4, "vacuous sensitivity: {ad:?}");
+        }
+        let mut d = inputs.map(Dual2::<1>::from_value);
+        d[0] = Dual2::variable(inputs[0], 0);
+        let ad = jump_components(price_jump_diffusion_convertible_pide(&spec(d, kou)).unwrap());
+        // The call-aligned mesh moves with spot, so gamma is nonzero even
+        // while discrete exercise/index choices stay fixed under these bumps.
+        assert!(ad[0].d2[0][0].abs() > 1e-4, "vacuous gamma: {ad:?}");
+        for h in [2e-3, 1e-3] {
+            let up = bump(0, h);
+            let down = bump(0, -h);
+            for m in 0..5 {
+                let delta = (up[m] - down[m]) / (2.0 * h);
+                let gamma = (up[m] - 2.0 * plain[m] + down[m]) / (h * h);
+                assert!((ad[m].val - plain[m]).abs() < 1e-10);
+                assert!((ad[m].d1[0] - delta).abs() < 2e-4);
+                assert!(
+                    (ad[m].d2[0][0] - gamma).abs() < 2e-5,
+                    "kou={kou}, component={m}, h={h}: AD {} FD {gamma}",
+                    ad[m].d2[0][0]
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn jump_pide_rejects_invalid_terms() {
     let base = jump_spec(90.0, 0.2, 0.3);
     let mutations: &[fn(&mut JumpDiffusionConvertibleSpec<f64>)] = &[
@@ -2537,10 +2830,24 @@ fn adversarial_coco_zero_volatility_downward_barrier_crossing() {
             recovery_fraction: D::from_value(0.4),
         },
     };
-    let r = price_coco_bond_ds(&s);
-    assert_eq!(r.trigger_probability.val, 1.0);
-    assert_eq!(r.dirty_price.val, 41.0); // first coupon survives; the second does not
-    assert_eq!(r.dirty_price.d, [0.0]);
+    for (barrier, maturity, coupons, surviving_coupons, hit) in [
+        (90.0, 1.0, vec![0.5, 1.0], 1.0, 1.0),
+        (80.0, 1.0, vec![0.5, 1.0], 2.0, 0.0),
+        (80.0, 2.0, vec![0.5, 1.0, 1.5, 2.0], 2.0, 1.0),
+    ] {
+        let r = price_coco_bond_ds(&CocoBondSpec {
+            trigger_barrier: D::from_value(barrier),
+            maturity,
+            coupon_times: coupons,
+            ..s.clone()
+        });
+        assert_eq!(r.trigger_probability.val, hit);
+        assert_eq!(r.coupon_loss_pv.val, 2.0 * maturity - surviving_coupons);
+        assert_eq!(r.principal_loss_pv.val, 100.0 * hit);
+        assert_eq!(r.conversion_or_recovery_pv.val, 40.0 * hit);
+        assert_eq!(r.dirty_price.val, 100.0 - 60.0 * hit + surviving_coupons);
+        assert_eq!(r.dirty_price.d, [0.0]);
+    }
     let s = DeSpiegeleerCoCoMandatoryConvSpec {
         notional: 100.0,
         spot: 100.0,

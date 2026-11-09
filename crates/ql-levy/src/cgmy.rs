@@ -32,6 +32,28 @@ pub struct CgmyProcess<T: Real> {
     pub y: T,
 }
 impl<T: Real> CgmyProcess<T> {
+    /// Validate the CGMY parameters and the stock's finite first exponential moment.
+    pub fn validate_martingale_domain(&self) -> Result<(), &'static str> {
+        if [self.sigma, self.c, self.g, self.m, self.y]
+            .iter()
+            .any(|x| !x.val().is_finite())
+        {
+            return Err("CGMY parameters must be finite");
+        }
+        if self.sigma.val() < 0.0
+            || self.c.val() < 0.0
+            || self.g.val() <= 0.0
+            || self.y.val() <= 0.0
+            || self.y.val() >= 2.0
+        {
+            return Err("CGMY requires sigma >= 0, C >= 0, G > 0 and 0 < Y < 2");
+        }
+        if self.m.val() <= 1.0 {
+            return Err("CGMY martingale requires M > 1");
+        }
+        Ok(())
+    }
+
     /// Lanczos gamma approximation evaluated in the AD scalar type.  CGMY
     /// uses Gamma(2-Y)/(Y(Y-1)); keeping the approximation in `T` preserves
     /// curvature Greeks with respect to `Y` instead of lifting a finite
@@ -66,38 +88,57 @@ impl<T: Real> CgmyProcess<T> {
     fn gamma_neg_y(&self) -> T {
         Self::gamma_lanczos(T::from_f64(2.0) - self.y) / (self.y * (self.y - 1.0))
     }
+
+    // (exp((Y-1) z)-1)/(Y-1), including its parameter derivatives at Y=1.
+    // Used only for |Y-1| < 1e-3; z is a real or complex logarithm.
+    fn expm1_over_y_minus_one(&self, re: T, im: T) -> (T, T) {
+        let delta = self.y - 1.0;
+        let (mut tr, mut ti) = (re, im);
+        let (mut sr, mut si) = (tr, ti);
+        for k in 2..=12 {
+            let next_re = (tr * re - ti * im) * delta / k as f64;
+            ti = (tr * im + ti * re) * delta / k as f64;
+            tr = next_re;
+            sr += tr;
+            si += ti;
+        }
+        (sr, si)
+    }
 }
 impl<T: Real> LevyModel<T> for CgmyProcess<T> {
     fn martingale_compensator(&self) -> T {
-        -self.sigma * self.sigma * 0.5
-            - self.c
-                * self.gamma_neg_y()
-                * ((self.m - 1.0).pow(self.y) - self.m.pow(self.y) + (self.g + 1.0).pow(self.y)
-                    - self.g.pow(self.y))
+        self.validate_martingale_domain()
+            .expect("invalid CGMY martingale domain");
+        -self.char_exponent_shifted(T::zero(), T::one()).0
     }
     fn char_exponent(&self, u: T) -> (T, T) {
-        let gamma_neg_y = self.gamma_neg_y();
-        let m_pow_y = self.m.pow(self.y);
-        let g_pow_y = self.g.pow(self.y);
-        let m_angle = (u / self.m).atan();
-        let g_angle = (u / self.g).atan();
-        let rm = (self.m * self.m + u * u).sqrt();
-        let rg = (self.g * self.g + u * u).sqrt();
-        let am = (self.y * m_angle).cos();
-        let sm = (self.y * m_angle).sin();
-        let ag = (self.y * g_angle).cos();
-        let sg = (self.y * g_angle).sin();
-        let mm = rm.pow(self.y);
-        let gg = rg.pow(self.y);
-        let re = -self.sigma * self.sigma * u * u * 0.5
-            + self.c * gamma_neg_y * (mm * am - m_pow_y + gg * ag - g_pow_y);
-        let im = self.c * gamma_neg_y * (-mm * sm + gg * sg);
-        (re, im)
+        self.char_exponent_shifted(u, T::zero())
     }
     fn char_exponent_shifted(&self, u: T, beta: T) -> (T, T) {
-        let gamma_neg_y = self.gamma_neg_y();
         let mb = self.m - beta;
         let gb = self.g + beta;
+        if (self.y.val() - 1.0).abs() < 1e-3 {
+            // The two sides' constant increments (-beta-iu) and (beta+iu)
+            // cancel. Divide their remaining powers by Y-1 before applying
+            // Gamma(2-Y)/Y, preserving this model's uncentered drift convention.
+            let increment = |re: T, im: T| {
+                let ratio = im / re;
+                let log_re = re.ln() + (T::one() + ratio * ratio).ln() * 0.5;
+                let (a, b) = self.expm1_over_y_minus_one(log_re, ratio.atan());
+                (re * a - im * b, re * b + im * a)
+            };
+            let (mr, mi) = increment(mb, -u);
+            let (gr, gi) = increment(gb, u);
+            let m0 = self.m * self.expm1_over_y_minus_one(self.m.ln(), T::zero()).0;
+            let g0 = self.g * self.expm1_over_y_minus_one(self.g.ln(), T::zero()).0;
+            let scale = self.c * Self::gamma_lanczos(T::from_f64(2.0) - self.y) / self.y;
+            return (
+                self.sigma * self.sigma * (beta * beta - u * u) * 0.5
+                    + scale * ((mr - m0) + (gr - g0)),
+                self.sigma * self.sigma * u * beta + scale * (mi + gi),
+            );
+        }
+        let gamma_neg_y = self.gamma_neg_y();
         let m_pow_y = self.m.pow(self.y);
         let g_pow_y = self.g.pow(self.y);
         let mb_angle = (u / mb).atan();
@@ -117,26 +158,22 @@ impl<T: Real> LevyModel<T> for CgmyProcess<T> {
         (re, im)
     }
     fn cumulants(&self, r: T, q: T, t: T) -> (T, T, T) {
-        let gn = self.gamma_neg_y();
-        let om = -self.sigma * self.sigma * 0.5
-            - self.c
-                * gn
-                * ((self.m - 1.0).pow(self.y) - self.m.pow(self.y) + (self.g + 1.0).pow(self.y)
-                    - self.g.pow(self.y));
-        let jump_mean =
-            -self.c * gn * self.y * (self.m.pow(self.y - 1.0) - self.g.pow(self.y - 1.0));
+        let gy = Self::gamma_lanczos(T::from_f64(2.0) - self.y);
+        let om = self.martingale_compensator();
+        let delta = self.y - 1.0;
+        let mean_factor = if delta.val().abs() < 1e-3 {
+            self.expm1_over_y_minus_one(self.g.ln(), T::zero()).0
+                - self.expm1_over_y_minus_one(self.m.ln(), T::zero()).0
+        } else {
+            (self.g.pow(delta) - self.m.pow(delta)) / delta
+        };
+        let jump_mean = self.c * gy * mean_factor;
         let c1 = (r - q + om + jump_mean) * t;
         let c2 = (self.sigma * self.sigma
-            + self.c
-                * gn
-                * self.y
-                * (self.y - 1.0)
-                * (self.m.pow(self.y - 2.0) + self.g.pow(self.y - 2.0)))
+            + self.c * gy * (self.m.pow(self.y - 2.0) + self.g.pow(self.y - 2.0)))
             * t;
         let c4 = (self.c
-            * gn
-            * self.y
-            * (self.y - 1.0)
+            * gy
             * (self.y - 2.0)
             * (self.y - 3.0)
             * (self.m.pow(self.y - 4.0) + self.g.pow(self.y - 4.0)))
@@ -179,23 +216,9 @@ pub fn evaluate_cgmy_fractional_fft_and_pide<T: Real>(
     let p = &s.process;
     let two_m_y = T::from_f64(2.0) - p.y;
     let gy = CgmyProcess::<T>::gamma_lanczos(two_m_y);
-    let gn = gy / (p.y * (p.y - T::one()));
-    let om = -p.sigma * p.sigma * 0.5
-        - p.c
-            * gn
-            * ((p.m - T::one()).pow(p.y) - p.m.pow(p.y) + (p.g + T::one()).pow(p.y) - p.g.pow(p.y));
-    let c1 = s.expiry
-        * (s.risk_free_rate - s.dividend_yield + om
-            - p.c * p.y * gn * (p.m.pow(p.y - 1.0) - p.g.pow(p.y - 1.0)));
+    let (c1, c2, c4) = p.cumulants(s.risk_free_rate, s.dividend_yield, s.expiry);
     let mg_ym2 = p.m.pow(p.y - 2.0) + p.g.pow(p.y - 2.0);
-    let c2 = s.expiry * (p.sigma * p.sigma + p.c * gy * mg_ym2);
     let c3 = s.expiry * p.c * two_m_y * gy * (p.m.pow(p.y - 3.0) - p.g.pow(p.y - 3.0));
-    let c4 = s.expiry
-        * p.c
-        * (T::from_f64(3.0) - p.y)
-        * two_m_y
-        * gy
-        * (p.m.pow(p.y - 4.0) + p.g.pow(p.y - 4.0));
     let cos = crate::cos_levy_price_strip(
         p,
         s.spot,
@@ -246,7 +269,7 @@ pub fn evaluate_cgmy_fractional_fft_and_pide<T: Real>(
     // Compensated two-sided non-local PIDE jump generator on a smooth
     // Black--Scholes call profile.
     let k0 = s.strikes.first().copied().unwrap_or(atm);
-    let sigma_eff = (p.sigma * p.sigma + p.c * gn * mg_ym2)
+    let sigma_eff = (p.sigma * p.sigma + p.c * gy * mg_ym2)
         .max_val(T::from_f64(1e-10))
         .sqrt();
     let x0 = atm.ln();

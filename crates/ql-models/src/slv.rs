@@ -174,15 +174,27 @@ impl<T: Real> CalibratedSlvModel<T> {
         s.eval(log_moneyness)
     }
 }
-fn normal(seed: &mut u64) -> f64 {
-    *seed = seed
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
-    let u = ((*seed >> 11) as f64 + 0.5) / 9007199254740992.0;
-    *seed = seed
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
-    let v = ((*seed >> 11) as f64 + 0.5) / 9007199254740992.0;
+/// Shared calibration/pricing shock, independent of particle count and traversal
+/// order. Philox4x64-10 keeps all three coordinates in separate counter words:
+/// addresses never alias for a fixed seed, though floating-point draws may repeat.
+pub fn slv_particle_shock(seed: u64, step: u64, particle: u64, factor: u64) -> f64 {
+    let mut counter = [step, particle, factor, 0];
+    let mut key = [seed, 0_u64];
+    for _ in 0..10 {
+        let a = u128::from(counter[0]) * 0xD2E7_470E_E14C_6C93_u128;
+        let b = u128::from(counter[2]) * 0xCA5A_8263_9512_1157_u128;
+        counter = [
+            (b >> 64) as u64 ^ counter[1] ^ key[0],
+            b as u64,
+            (a >> 64) as u64 ^ counter[3] ^ key[1],
+            a as u64,
+        ];
+        key[0] = key[0].wrapping_add(0x9E37_79B9_7F4A_7C15);
+        key[1] = key[1].wrapping_add(0xBB67_AE85_84CA_A73B);
+    }
+    // 52 bits plus a half-unit keeps both uniforms strictly inside (0, 1).
+    let u = ((counter[0] >> 12) as f64 + 0.5) / 4503599627370496.0;
+    let v = ((counter[1] >> 12) as f64 + 0.5) / 4503599627370496.0;
     (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
 }
 #[allow(clippy::too_many_arguments)]
@@ -253,8 +265,8 @@ where
         let cur_slice = &slices[m];
         let sqdt = dt.sqrt();
         for i in 0..np {
-            let z1 = normal(&mut (seed.wrapping_add((m * np + i) as u64)));
-            let z2 = normal(&mut (seed.wrapping_add((m * np + i + np) as u64)));
+            let z1 = slv_particle_shock(seed, m as u64, i as u64, 0);
+            let z2 = slv_particle_shock(seed, m as u64, i as u64, 1);
             let zv = heston.rho * z1 + rho_compl * z2;
             let vv = v[i].max_val(T::zero());
             let sqrt_vv = vv.sqrt();
@@ -307,13 +319,13 @@ pub fn price_slv_european_mc<T: Real>(
     let drift_expiry = (rate - div) * T::from_f64(expiry);
     let mut sum = T::zero();
     for p in 0..n {
+        // Even paths share calibration addresses; odd paths are antithetic partners.
         let sign = if p % 2 == 0 { 1. } else { -1. };
-        let mut rng = seed.wrapping_add((p / 2) as u64);
         let mut x = T::zero();
         let mut v = model.heston.v0;
         for m in 0..steps {
-            let z1 = normal(&mut rng) * sign;
-            let z2 = normal(&mut rng) * sign;
+            let z1 = slv_particle_shock(seed, m as u64, (p / 2) as u64, 0) * sign;
+            let z2 = slv_particle_shock(seed, m as u64, (p / 2) as u64, 1) * sign;
             let zv = model.heston.rho * z1 + rc * z2;
             let vv = v.max_val(T::zero());
             let sqrt_vv = vv.sqrt();

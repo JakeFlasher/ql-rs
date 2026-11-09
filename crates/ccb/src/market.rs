@@ -22,6 +22,80 @@ pub enum EquityVolSmileSource {
 }
 
 impl EquityVolSmileSource {
+    fn validate(&self) -> Result<(), CbMarketError> {
+        let valid = match self {
+            Self::Flat(v) => v.is_finite() && *v >= 0.0,
+            Self::Svi(s) => {
+                AdSviSmile::try_new(s.forward, s.expiry, s.a, s.b, s.rho, s.m, s.sigma).is_ok()
+                    && s.a + s.b * s.sigma * (1.0 - s.rho * s.rho).sqrt() >= 0.0
+            }
+            Self::Sabr(s) => {
+                AdSabrSmile::try_new(s.forward, s.expiry, s.alpha, s.beta, s.rho, s.nu).is_ok()
+            }
+            Self::Essvi { surface, expiry } => {
+                expiry.is_finite()
+                    && *expiry > 0.0
+                    && !surface.slices.is_empty()
+                    && surface.slices.iter().all(|s| {
+                        s.forward.is_finite()
+                            && s.forward > 0.0
+                            && s.expiry.is_finite()
+                            && s.expiry > 0.0
+                            && s.theta.is_finite()
+                            && s.theta >= 0.0
+                            && s.psi.is_finite()
+                            && s.psi >= 0.0
+                            && s.rho.is_finite()
+                            && s.rho.abs() < 1.0
+                    })
+                    && surface.slices.windows(2).all(|w| w[0].expiry < w[1].expiry)
+            }
+        };
+        if !valid {
+            return Err(CbMarketError::InvalidMarketInput(
+                "equity smile parameters are outside their finite domain".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Single SVI slices extend with constant annual variance; SABR uses the
+    /// requested tenor and eSSVI interpolates tenors with flat-vol end tails.
+    pub fn implied_vol_at(&self, time: f64, strike: f64) -> Result<f64, CbMarketError> {
+        if !time.is_finite() || time < 0.0 {
+            return Err(CbMarketError::InvalidMarketInput(
+                "volatility query time must be finite and non-negative".into(),
+            ));
+        }
+        match self {
+            Self::Sabr(smile) => {
+                let mut smile = *smile;
+                smile.expiry = time;
+                Self::Sabr(smile).implied_vol_at_strike(strike)
+            }
+            Self::Essvi { surface, .. } => {
+                self.validate()?;
+                let expiry = time.clamp(
+                    surface.slices[0].expiry,
+                    surface.slices[surface.slices.len() - 1].expiry,
+                );
+                if !strike.is_finite() || strike <= 0.0 {
+                    return Err(CbMarketError::InvalidMarketInput(
+                        "volatility strike must be finite and positive".into(),
+                    ));
+                }
+                let vol = surface.implied_vol(expiry, strike);
+                if !vol.is_finite() || vol < 0.0 {
+                    return Err(CbMarketError::InvalidMarketInput(
+                        "implied volatility must be finite and non-negative".into(),
+                    ));
+                }
+                Ok(vol)
+            }
+            _ => self.implied_vol_at_strike(strike),
+        }
+    }
+
     pub fn implied_vol_at_strike(&self, strike: f64) -> Result<f64, CbMarketError> {
         if !strike.is_finite() || strike <= 0.0 {
             return Err(CbMarketError::InvalidMarketInput(
@@ -489,7 +563,7 @@ impl EquityVolView<'_> {
             ));
         }
         let sigma = self.smile.map_or(Ok(self.flat_volatility), |smile| {
-            smile.implied_vol_at_strike(strike)
+            smile.implied_vol_at(time, strike)
         })?;
         let sigma = self
             .cross_currency
@@ -1183,80 +1257,16 @@ impl ConvertibleMarketSnapshot {
         borrow_curve: Option<CurveSnapshot>,
         liquidity: Option<LiquiditySnapshot>,
     ) -> Result<Self, CbMarketError> {
-        if discount.reference_date != valuation_date {
-            return Err(CbMarketError::InvalidMarketInput(
-                "discount curve reference date must equal market valuation date".into(),
-            ));
-        }
-        if !spot.is_finite() || spot <= 0.0 {
-            return Err(CbMarketError::InvalidMarketInput(
-                "spot must be finite and positive".into(),
-            ));
-        }
         let discount_curve = discount.validate()?;
         let credit_curve = credit
             .as_ref()
-            .map(|snapshot| {
-                if snapshot.reference_date != valuation_date {
-                    return Err(CbMarketError::InvalidMarketInput(
-                        "credit curve reference date must equal market valuation date".into(),
-                    ));
-                }
-                snapshot.validate()
-            })
+            .map(CreditCurveSnapshot::validate)
             .transpose()?;
         let credit_recovery = credit.as_ref().map(|snapshot| snapshot.recovery_rate);
-        let equity_surface = equity;
-        if let Some(equity) = &equity_surface {
-            if equity.valuation_date != valuation_date {
-                return Err(CbMarketError::InvalidMarketInput(
-                    "equity volatility valuation date must equal market valuation date".into(),
-                ));
-            }
-            equity.validate()?;
-        } else {
-            return Err(CbMarketError::MissingMarketInput(
-                "equity volatility".into(),
-            ));
-        }
-        if let Some(curve) = &borrow_curve
-            && (curve.times.len() != curve.values.len()
-                || curve.times.is_empty()
-                || curve
-                    .times
-                    .iter()
-                    .any(|time| !time.is_finite() || *time <= 0.0)
-                || curve.times.windows(2).any(|window| window[1] <= window[0])
-                || curve.values.iter().any(|value| !value.is_finite()))
-        {
-            return Err(CbMarketError::InvalidMarketInput(
-                "borrow curve nodes must be finite and ordered".into(),
-            ));
-        }
-        if let Some(liquidity) = &liquidity
-            && (liquidity
-                .bid
-                .zip(liquidity.ask)
-                .is_some_and(|(bid, ask)| bid.is_finite() && ask.is_finite() && bid > ask)
-                || liquidity
-                    .bid
-                    .is_some_and(|bid| !bid.is_finite() || bid < 0.0)
-                || liquidity
-                    .ask
-                    .is_some_and(|ask| !ask.is_finite() || ask < 0.0))
-        {
-            return Err(CbMarketError::InvalidMarketInput(
-                "liquidity bid/ask is outside its domain".into(),
-            ));
-        }
-        if dividends.iter().any(|dividend| {
-            !dividend.amount.is_finite() || dividend.amount < 0.0 || dividend.date <= valuation_date
-        }) {
-            return Err(CbMarketError::InvalidMarketInput(
-                "dividends must be future-dated, finite, and non-negative".into(),
-            ));
-        }
-        Ok(Self {
+        let equity_surface = Some(
+            equity.ok_or_else(|| CbMarketError::MissingMarketInput("equity volatility".into()))?,
+        );
+        let snapshot = Self {
             valuation_date,
             venue,
             currency,
@@ -1270,20 +1280,140 @@ impl ConvertibleMarketSnapshot {
             borrow_curve,
             liquidity,
             cross_currency: None,
-        })
+        };
+        snapshot.validate()?;
+        Ok(snapshot)
     }
 
-    /// Validate optional cross-currency terms attached after construction.
+    /// Revalidate public/deserialized fields, including curve node domains.
     pub fn validate(&self) -> Result<(), CbMarketError> {
+        let invalid = |message: &str| CbMarketError::InvalidMarketInput(message.into());
         if !self.spot.is_finite() || self.spot <= 0.0 {
-            return Err(CbMarketError::InvalidMarketInput(
-                "spot must be finite and positive".into(),
+            return Err(invalid("spot must be finite and positive"));
+        }
+        let valid_nodes = |times: &[f64], values: &[f64]| {
+            !times.is_empty()
+                && times.len() == values.len()
+                && times.iter().all(|t| t.is_finite() && *t >= 0.0)
+                && times.windows(2).all(|w| w[0] < w[1])
+                && values.iter().all(|v| v.is_finite())
+        };
+        let discount = &self.discount_curve;
+        if discount.reference_date != self.valuation_date
+            || !valid_nodes(&discount.times, &discount.discounts)
+            || discount.times.first().is_some_and(|t| *t <= 0.0)
+            || discount.discounts.iter().any(|v| *v <= 0.0)
+        {
+            return Err(invalid(
+                "discount curve dates/nodes must be consistent, ordered and positive",
+            ));
+        }
+        if let Some(curve) = &self.credit_curve
+            && (curve.reference_date != self.valuation_date
+                || !valid_nodes(&curve.pillar_times, &curve.hazard_rates)
+                || curve.pillar_times.first().is_some_and(|t| *t <= 0.0)
+                || curve.hazard_rates.iter().any(|v| *v < 0.0))
+        {
+            return Err(invalid(
+                "credit curve dates/nodes must be consistent, ordered and non-negative",
+            ));
+        }
+        if self
+            .credit_recovery
+            .is_some_and(|r| !r.is_finite() || !(0.0..=1.0).contains(&r))
+        {
+            return Err(invalid("credit recovery must be finite and in [0, 1]"));
+        }
+        if let Some(surface) = &self.equity_surface {
+            surface.validate()?;
+            if surface.valuation_date != self.valuation_date {
+                return Err(invalid(
+                    "equity volatility valuation date must equal market valuation date",
+                ));
+            }
+        }
+        if let Some(smile) = &self.equity_smile {
+            smile.validate()?;
+            smile.implied_vol_at_strike(self.spot)?;
+        }
+        if let Some(curve) = &self.borrow_curve
+            && !valid_nodes(&curve.times, &curve.values)
+        {
+            return Err(invalid("borrow curve nodes must be finite and ordered"));
+        }
+        if self
+            .dividends
+            .iter()
+            .any(|d| !d.amount.is_finite() || d.amount < 0.0 || d.date <= self.valuation_date)
+        {
+            return Err(invalid(
+                "dividends must be future-dated, finite and non-negative",
+            ));
+        }
+        if let Some(liquidity) = &self.liquidity
+            && (liquidity
+                .bid
+                .zip(liquidity.ask)
+                .is_some_and(|(bid, ask)| bid > ask)
+                || [liquidity.bid, liquidity.ask, liquidity.turnover]
+                    .into_iter()
+                    .flatten()
+                    .any(|v| !v.is_finite() || v < 0.0))
+        {
+            return Err(invalid(
+                "liquidity inputs must be finite, non-negative and ordered",
             ));
         }
         if let Some(terms) = self.cross_currency {
             terms.validate()?;
         }
         Ok(())
+    }
+
+    /// Shift the flat backbone and active smile together. SVI shifts total
+    /// variance vertically, SABR scales alpha, and eSSVI shifts each ATM tenor.
+    pub fn with_parallel_vol_shift(&self, shift: f64) -> Result<Self, CbMarketError> {
+        if !shift.is_finite() {
+            return Err(CbMarketError::InvalidMarketInput(
+                "volatility shift must be finite".into(),
+            ));
+        }
+        let mut bumped = self.clone();
+        let surface = bumped
+            .equity_surface
+            .as_mut()
+            .ok_or_else(|| CbMarketError::MissingMarketInput("equity volatility".into()))?;
+        surface.validate()?;
+        let shift = shift.max(-surface.flat_volatility);
+        surface.flat_volatility = (surface.flat_volatility + shift).max(0.0);
+        surface.validate()?;
+        if let Some(smile) = &mut bumped.equity_smile {
+            smile.validate()?;
+            if shift == 0.0 {
+                return Ok(bumped);
+            }
+            match smile {
+                EquityVolSmileSource::Flat(v) => *v = (*v + shift).max(0.0),
+                EquityVolSmileSource::Svi(s) => {
+                    let sigma = s.vol(s.forward);
+                    let minimum_a = -s.b * s.sigma * (1.0 - s.rho * s.rho).sqrt();
+                    s.a = (s.a + ((sigma + shift).max(0.0).powi(2) - sigma * sigma) * s.expiry)
+                        .max(minimum_a);
+                }
+                EquityVolSmileSource::Sabr(s) => {
+                    let sigma = s.vol(s.forward);
+                    s.alpha *= (sigma + shift).max(1e-8) / sigma.max(1e-8);
+                }
+                EquityVolSmileSource::Essvi { surface, .. } => {
+                    for slice in &mut surface.slices {
+                        let sigma = (slice.theta / slice.expiry).sqrt();
+                        slice.theta = (sigma + shift).max(0.0).powi(2) * slice.expiry;
+                    }
+                }
+            }
+            smile.validate()?;
+        }
+        Ok(bumped)
     }
 
     pub fn with_cross_currency(mut self, terms: CrossCurrencyTerms) -> Self {

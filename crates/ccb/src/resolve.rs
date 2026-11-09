@@ -13,7 +13,8 @@ use crate::events::{
 };
 use crate::state::{
     CbHistoricalState, ConvertibleState, FutureTriggerMode, TriggerAuditEntry, TriggerStateSpace,
-    apply_corporate_action_terms, replay_historical_with_options,
+    apply_corporate_action_terms, apply_corporate_action_terms_with_spot,
+    replay_historical_with_options,
 };
 use ql_ad::Real;
 use ql_time::{BusinessDayConvention, Date, DayCounter};
@@ -38,6 +39,8 @@ pub struct ResolvedConvertibleBond {
     pub spec: ValidatedContractSpec,
     pub calendar: ChinaExchangeCalendar,
     pub valuation_date: Date,
+    /// Exchange closes in (valuation_date, maturity payment date].
+    pub future_exchange_dates: Vec<Date>,
     pub payment_dates: Vec<Date>,
     pub payment_times: Vec<f64>,
     pub coupon_amounts: Vec<f64>,
@@ -493,6 +496,60 @@ fn resolve_contract_inner(
             source_id: action.source_id().to_owned(),
         });
     }
+    events.sort_by(|left, right| {
+        left.date
+            .cmp(&right.date)
+            .then(left.phase.cmp(&right.phase))
+            .then(left.priority.cmp(&right.priority))
+            .then(left.source_id.cmp(&right.source_id))
+    });
+    let mut prevailing_price = state.conversion_price;
+    let mut prevailing_ratio = state.conversion_ratio;
+    for event in events
+        .iter_mut()
+        .filter(|event| event.date > valuation_date)
+    {
+        let reset_index = matches!(event.kind, EventKind::Reset { .. })
+            .then(|| reset_rule_index(&spec, calendar, event))
+            .flatten();
+        match &mut event.kind {
+            EventKind::CorporateAction(action) => apply_corporate_action_terms(
+                &spec,
+                &mut prevailing_price,
+                &mut prevailing_ratio,
+                action,
+            ),
+            EventKind::Dividend => {
+                if let Some(action) = spec
+                    .spec
+                    .corporate_actions
+                    .iter()
+                    .find(|action| action.source_id() == event.source_id)
+                {
+                    apply_corporate_action_terms(
+                        &spec,
+                        &mut prevailing_price,
+                        &mut prevailing_ratio,
+                        action,
+                    );
+                }
+            }
+            EventKind::Reset { price, trigger, .. } => {
+                if let Some(index) = reset_index {
+                    *price = crate::state::reset_conversion_price(
+                        &spec,
+                        &spec.spec.resets[index],
+                        prevailing_price,
+                    );
+                }
+                if trigger.is_none() {
+                    prevailing_price = *price;
+                    prevailing_ratio = spec.spec.face_per_unit / prevailing_price;
+                }
+            }
+            _ => {}
+        }
+    }
     let event_book = ResolvedEventBook::new(events, ExerciseConflictPolicy::default())?;
     state.event_version = event_book.version.clone();
     let event_dates = event_book.mandatory_times(valuation_date);
@@ -607,6 +664,11 @@ fn resolve_contract_inner(
         spec,
         calendar: calendar.clone(),
         valuation_date,
+        future_exchange_dates: window_business_dates(
+            calendar,
+            valuation_date.add_days(1),
+            maturity_date,
+        )?,
         payment_dates,
         payment_times,
         coupon_amounts,
@@ -621,6 +683,30 @@ fn resolve_contract_inner(
         trigger_audit,
         capability_status,
     })
+}
+
+pub(crate) fn reset_rule_index(
+    spec: &ValidatedContractSpec,
+    calendar: &ChinaExchangeCalendar,
+    event: &ResolvedEvent,
+) -> Option<usize> {
+    spec.spec
+        .resets
+        .iter()
+        .enumerate()
+        .find_map(|(index, reset)| {
+            let source_matches = if reset.source_id.is_empty() {
+                event.source_id == format!("reset-{index}")
+            } else {
+                event.source_id == reset.source_id
+            };
+            (source_matches
+                && calendar
+                    .adjust(reset.effective_date, BusinessDayConvention::Following)
+                    .ok()
+                    == Some(event.date))
+            .then_some(index)
+        })
 }
 
 fn window_business_dates(
@@ -741,42 +827,14 @@ pub(crate) fn adjusted_equity_terms(
         spec.spec.conversion.initial_price
     };
     let mut adjusted_ratio = ratio;
-    apply_corporate_action_terms(spec, &mut conversion_price, &mut adjusted_ratio, action);
-    let adjusted_spot = corporate_action_spot(spot, action);
-    match action {
-        CorporateAction::Dividend {
-            amount_per_share, ..
-        } => {
-            if matches!(
-                spec.spec.instrument_class,
-                crate::contract::InstrumentClass::Exchangeable
-            ) && spot > *amount_per_share
-                && spot > 1e-12
-            {
-                let decimals = spec.spec.conversion_settlement.price_decimals;
-                let base_price = if ratio.is_finite() && ratio > 0.0 {
-                    face / ratio
-                } else {
-                    spec.spec.conversion.initial_price
-                };
-                let prop_price = ql_instruments::apply_corporate_action_conversion_price(
-                    base_price,
-                    ql_instruments::EquityCorporateAction::CashDividend {
-                        cash_dividend_per_share: *amount_per_share,
-                        cum_dividend_spot: Some(spot),
-                        policy: ql_instruments::DividendAdjustmentPolicy::ProportionalSpot,
-                    },
-                    None,
-                );
-                let rounded_price =
-                    crate::state::round_half_up_decimals(prop_price, decimals).max(1e-6);
-                (adjusted_spot, face / rounded_price)
-            } else {
-                (adjusted_spot, adjusted_ratio)
-            }
-        }
-        _ => (adjusted_spot, adjusted_ratio),
-    }
+    apply_corporate_action_terms_with_spot(
+        spec,
+        &mut conversion_price,
+        &mut adjusted_ratio,
+        action,
+        Some(spot),
+    );
+    (corporate_action_spot(spot, action), adjusted_ratio)
 }
 
 pub(crate) fn corporate_action_spot<T: Real>(spot: T, action: &CorporateAction) -> T {
@@ -891,8 +949,8 @@ pub(crate) fn conversion_terms_at(
             EventKind::Reset { price, trigger, .. }
                 if *price > 0.0 && (trigger.is_none() || contract.state.reset_active) =>
             {
-                conversion_price = *price;
-                ratio = face / *price;
+                conversion_price = conversion_price.min(*price);
+                ratio = face / conversion_price;
             }
             _ => {}
         }

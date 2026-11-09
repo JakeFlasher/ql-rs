@@ -1,4 +1,5 @@
 #![allow(clippy::excessive_precision)]
+use crate::convertible_bond::ex_coupon_accrued_interest;
 use ql_ad::Real;
 use ql_math::{norm_cdf, norm_pdf};
 use ql_vol::black76_price;
@@ -34,25 +35,10 @@ impl<T: Real> CallableFixedRateBond<T> {
         self.coupon_times
             .iter()
             .enumerate()
-            .map(|(i, t)| {
-                let cf = self.coupon_amount(i)
-                    + if i + 1 == self.coupon_times.len() {
-                        self.face_amount
-                    } else {
-                        T::zero()
-                    };
-                cf * (-rate * *t).exp()
+            .map(|(i, t)| self.coupon_amount(i) * (-rate * *t).exp())
+            .fold(self.face_amount * (-rate * self.maturity).exp(), |a, x| {
+                a + x
             })
-            .fold(T::zero(), |a, x| a + x)
-    }
-
-    fn cashflow_at(&self, i: usize) -> T {
-        self.coupon_amount(i)
-            + if i + 1 == self.coupon_times.len() {
-                self.face_amount
-            } else {
-                T::zero()
-            }
     }
 
     /// Forward clean price, yield and modified duration of the remaining
@@ -60,9 +46,14 @@ impl<T: Real> CallableFixedRateBond<T> {
     fn forward_bond_data(&self, exercise: T, rate: T) -> (T, T, T) {
         let mut price0 = T::zero();
         let mut weighted = T::zero();
+        if self.maturity.val() > exercise.val() {
+            let tau = self.maturity - exercise;
+            price0 = self.face_amount * (-rate * tau).exp();
+            weighted = tau * price0;
+        }
         for (i, &t) in self.coupon_times.iter().enumerate() {
             if t.val() > exercise.val() {
-                let cf = self.cashflow_at(i);
+                let cf = self.coupon_amount(i);
                 let tau = t - exercise;
                 let e = (-rate * tau).exp();
                 price0 += cf * e;
@@ -103,30 +94,34 @@ impl<T: Real> CallableFixedRateBond<T> {
         let n = steps.max(1);
         let dt = self.maturity / n as f64;
         let vol_step = rate_vol * dt.sqrt();
-        // Calibrate the deterministic lattice shift at every time level to
-        // the initial flat discount curve.  For a flat curve this is zero,
-        // but retaining it explicitly makes the node short rate a single
-        // well-defined calibrated state rather than two ad-hoc edge rates.
-        let theta_at = |j: usize| {
-            let t0 = dt * j as f64;
-            let t1 = dt * (j + 1) as f64;
-            let p0 = (-(short_rate + oas) * t0).exp();
-            let p1 = (-(short_rate + oas) * t1).exp();
-            -(p1 / p0).ln() / dt - short_rate - oas
-        };
+        // Fit each level using discounted Arrow–Debreu state prices, not
+        // deterministic forward rates: volatility changes expected discounts.
         let mut values = vec![T::zero(); n + 1];
+        let mut next = vec![T::zero(); n + 1];
+        let mut theta_step = Vec::with_capacity(n);
+        values[0] = T::one();
+        for j in 0..n {
+            next[..=j + 1].fill(T::zero());
+            for i in 0..=j {
+                let node_rate = short_rate + oas + vol_step * (2.0 * i as f64 - j as f64);
+                let state_price = values[i] * (-node_rate * dt).exp() * 0.5;
+                next[i] += state_price;
+                next[i + 1] += state_price;
+            }
+            let unshifted = next[..=j + 1].iter().copied().fold(T::zero(), |a, q| a + q);
+            let target = (-(short_rate + oas) * dt * (j + 1) as f64).exp();
+            let scale = target / unshifted;
+            theta_step.push(-scale.ln() / dt);
+            next[..=j + 1].iter_mut().for_each(|q| *q *= scale);
+            std::mem::swap(&mut values, &mut next);
+        }
         let mut step_coupons = vec![T::zero(); n + 1];
         let mut maturity_value = self.face_amount;
         for (idx, &t) in self.coupon_times.iter().enumerate() {
             let step_idx = ((t / dt).val().round() as usize).min(n);
-            let cashflow = self.cashflow_at(idx)
-                - if idx + 1 == self.coupon_times.len() {
-                    self.face_amount
-                } else {
-                    T::zero()
-                };
+            let cashflow = self.coupon_amount(idx);
             if step_idx == n {
-                maturity_value = self.face_amount + cashflow;
+                maturity_value += cashflow;
             } else {
                 step_coupons[step_idx] += cashflow;
             }
@@ -134,7 +129,6 @@ impl<T: Real> CallableFixedRateBond<T> {
         // Principal is paid at maturity; the final coupon is added at the
         // maturity node just like every other coupon below.
         values.fill(maturity_value);
-        let mut next = vec![T::zero(); n + 1];
         let exercise_steps: Vec<(usize, bool, T)> = self
             .schedule
             .iter()
@@ -147,8 +141,7 @@ impl<T: Real> CallableFixedRateBond<T> {
             })
             .collect();
         for j in (0..n).rev() {
-            let theta_j = theta_at(j);
-            let base_rate = short_rate + oas + theta_j;
+            let base_rate = short_rate + oas + theta_step[j];
             for i in 0..=j {
                 let short_node = base_rate + vol_step * (2.0 * i as f64 - j as f64);
                 let disc = (-short_node * dt).exp();
@@ -157,17 +150,25 @@ impl<T: Real> CallableFixedRateBond<T> {
             // Callability strikes are clean prices: a coupon paid on the
             // exercise date is received in addition to the call/put amount.
             // Apply the exercise condition to the ex-coupon continuation and
-            // add any date cashflow afterwards.  (Applying the cap after the
-            // coupon would incorrectly cap the coupon as well.)
+            // add any date cashflow afterwards; between dates the strike must
+            // also include interest accrued since the previous payment.
+            let accrued = ex_coupon_accrued_interest(
+                dt * j as f64,
+                self.coupon_times.iter().enumerate().map(|(i, &time)| {
+                    let step = ((time / dt).val().round() as usize).min(n);
+                    (dt * step as f64, self.coupon_amount(i))
+                }),
+            );
             for &(exercise_step, is_call, clean_strike) in &exercise_steps {
                 if exercise_step != j {
                     continue;
                 }
+                let strike = clean_strike + accrued;
                 for value in &mut next[..=j] {
                     *value = if is_call {
-                        value.min_val(clean_strike)
+                        value.min_val(strike)
                     } else {
-                        value.max_val(clean_strike)
+                        value.max_val(strike)
                     };
                 }
             }

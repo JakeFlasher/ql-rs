@@ -85,6 +85,8 @@ pub enum CbPricingError {
     InvalidInput(String),
     #[error("invalid market data: {0}")]
     InvalidMarketData(String),
+    #[error("invalid market: {0}")]
+    InvalidMarket(String),
     #[error("resource limit exceeded: {0}")]
     ResourceLimit(String),
     #[error("non-finite model result")]

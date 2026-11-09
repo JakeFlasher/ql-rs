@@ -279,6 +279,7 @@ impl Model<'_> {
         mut bond: Jet,
         spot: Jet,
         date: Option<Date>,
+        conversion_date: Date,
         rf: f64,
         borrow: f64,
         hazard: f64,
@@ -291,10 +292,10 @@ impl Model<'_> {
         let borrow = self.borrow(borrow);
         let sigma = self.sigma(spot);
         let hazard = self.hazard(spot, hazard);
-        let before = conversion_terms_at(contract, date, false);
-        let after = conversion_terms_at(contract, date, true);
+        let before = conversion_terms_at(contract, Some(conversion_date), date.is_none());
+        let after = conversion_terms_at(contract, Some(conversion_date), true);
         let ratio = self.diluted(c(after.1)).val;
-        let available = contract.conversion_is_available(date.unwrap_or(contract.valuation_date));
+        let available = contract.conversion_is_available(conversion_date);
         let events = date.map_or(&[][..], |d| contract.events_on(d));
         let winner = date.and_then(|d| {
             exercise_winner(contract, d, spot.val, after.0, config.future_trigger_mode)
@@ -546,7 +547,18 @@ impl Tangents {
                 } else {
                     cash
                 });
-                model.project(value, bond, spot, date, rf, borrow, hazard, true, 0.0)?
+                model.project(
+                    value,
+                    bond,
+                    spot,
+                    date,
+                    date.unwrap_or(model.contract.spec.spec.maturity_date),
+                    rf,
+                    borrow,
+                    hazard,
+                    true,
+                    0.0,
+                )?
             };
             result.values[i] = value.d;
             result.bonds[i] = BOND_LANES.map(|j| bond.d[j]);
@@ -744,6 +756,7 @@ impl Tangents {
         values: &[f64],
         bonds: &[f64],
         date: Option<Date>,
+        conversion_date: Date,
         rf: f64,
         borrow: f64,
         hazard: f64,
@@ -763,6 +776,7 @@ impl Tangents {
                 bond,
                 model.spot(spots[i]),
                 date,
+                conversion_date,
                 rf,
                 borrow,
                 hazard,
