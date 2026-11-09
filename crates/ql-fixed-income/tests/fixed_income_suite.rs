@@ -776,3 +776,376 @@ fn pledge_lattice_large_grid_dual_and_validation() {
             .is_err()
     );
 }
+
+fn coco_pde_config<T: Real>(idio: T) -> CoupledCoCoMandatoryPdeConfig<T> {
+    CoupledCoCoMandatoryPdeConfig {
+        spot_nodes: 81,
+        cet1_nodes: 81,
+        time_steps: 120,
+        cet1_idiosyncratic_vol: idio,
+        cet1_mean_reversion_speed: T::zero(),
+        cet1_long_run_ratio: T::from_f64(0.12),
+        spot_std_devs: 4.0,
+        cet1_upper_multiple: 2.5,
+    }
+}
+
+#[test]
+fn coco_adi_lattice_limit_and_idiosyncratic_risk() {
+    let mut spec = coupled_coco_spec(10.3);
+    spec.initial_cet1_ratio = 0.09;
+    spec.mda_threshold = 0.075;
+    spec.credit_spread = 0.015;
+    let config = coco_pde_config(0.0);
+    let pde = price_coupled_coco_mandatory_adi_pde(&spec, &config);
+    let lattice = price_coupled_coco_mandatory_lattice(&spec, 1600);
+    for (a, b, tolerance) in [
+        (pde.total_price, lattice.total_price, 0.6),
+        (pde.coupon_pv, lattice.coupon_pv, 0.12),
+        (pde.cancelled_coupon_pv, lattice.cancelled_coupon_pv, 0.12),
+        (
+            pde.trigger_settlement_pv,
+            lattice.trigger_settlement_pv,
+            0.6,
+        ),
+        (
+            pde.terminal_conversion_pv,
+            lattice.terminal_conversion_pv,
+            0.6,
+        ),
+        (pde.trigger_probability, lattice.trigger_probability, 0.01),
+    ] {
+        assert!((a - b).abs() < tolerance, "{pde:?}\n{lattice:?}");
+    }
+    let independent = price_coupled_coco_mandatory_adi_pde(&spec, &coco_pde_config(0.2));
+    assert!(independent.trigger_probability > pde.trigger_probability);
+    assert!(independent.trigger_probability < 1.0);
+    assert!(
+        (independent.total_price
+            - independent.coupon_pv
+            - independent.trigger_settlement_pv
+            - independent.terminal_conversion_pv)
+            .abs()
+            < 1e-12
+    );
+    // With beta zero, capital hitting is an independent driftless Brownian event.
+    spec.cet1_equity_beta = 0.0;
+    let independent = price_coupled_coco_mandatory_adi_pde(&spec, &coco_pde_config(0.3));
+    let exact = 2.0 * (-(spec.initial_cet1_ratio / spec.cet1_trigger).ln() / 0.3).norm_cdf();
+    assert!(
+        (independent.trigger_probability - exact).abs() < 0.003,
+        "{independent:?} {exact}"
+    );
+    let mut reverted = coco_pde_config(0.3);
+    reverted.cet1_mean_reversion_speed = 1.0;
+    assert!(
+        price_coupled_coco_mandatory_adi_pde(&spec, &reverted).trigger_probability
+            < independent.trigger_probability
+    );
+}
+
+#[test]
+fn coco_adi_absorption_deterministic_and_dual() {
+    let config = coco_pde_config(0.0);
+    for ponv in [false, true] {
+        let mut spec = coupled_coco_spec(4.0);
+        spec.ponv_declared = ponv;
+        if !ponv {
+            spec.initial_cet1_ratio = spec.cet1_trigger;
+        }
+        for payoff in [
+            CocoTriggerPayoff::EquityConversion {
+                conversion_price: 8.0,
+            },
+            CocoTriggerPayoff::WriteDown {
+                recovery_fraction: 0.25,
+            },
+        ] {
+            spec.trigger_payoff = payoff;
+            assert_eq!(
+                price_coupled_coco_mandatory_adi_pde(&spec, &config),
+                price_coupled_coco_mandatory_lattice(&spec, 20)
+            );
+        }
+    }
+    let mut spec = coupled_coco_spec(10.0);
+    spec.vol = 0.0;
+    spec.rate = 0.0;
+    spec.cet1_equity_beta = 0.0;
+    spec.initial_cet1_ratio = 0.08;
+    let pde = price_coupled_coco_mandatory_adi_pde(&spec, &config);
+    assert!((pde.total_price - 100.0).abs() < 1e-12);
+    assert!((pde.cancelled_coupon_pv - 5.0).abs() < 1e-12);
+    assert_eq!(pde.trigger_probability, 0.0);
+    spec.cet1_trigger = 0.0;
+    assert_eq!(
+        price_coupled_coco_mandatory_adi_pde(&spec, &config).trigger_probability,
+        0.0
+    );
+    let mut dual = coupled_coco_spec(Dual::<2>::variable(10.3, 0));
+    dual.initial_cet1_ratio = Dual::from_value(0.09);
+    let ad = price_coupled_coco_mandatory_adi_pde(&dual, &coco_pde_config(Dual::variable(0.15, 1)))
+        .total_price;
+    for lane in 0..2 {
+        let price = |bump| {
+            let mut s = coupled_coco_spec(10.3 + if lane == 0 { bump } else { 0.0 });
+            s.initial_cet1_ratio = 0.09;
+            price_coupled_coco_mandatory_adi_pde(
+                &s,
+                &coco_pde_config(0.15 + if lane == 1 { bump } else { 0.0 }),
+            )
+            .total_price
+        };
+        let fd = (price(1e-5) - price(-1e-5)) / 2e-5;
+        assert!(
+            ad.d[lane].is_finite() && (ad.d[lane] - fd).abs() < 1e-5,
+            "{ad:?} {fd}"
+        );
+    }
+    assert!(ad.d[0] > 0.0);
+    let mut even = config;
+    even.spot_nodes = 82;
+    assert!(
+        price_coupled_coco_mandatory_adi_pde(&coupled_coco_spec(10.3), &even)
+            .total_price
+            .is_finite()
+    );
+}
+
+fn dual_listed_spec<T: Real>(s1: T, s2: T, rho: T) -> DualListedBasketConvertibleSpec<T> {
+    DualListedBasketConvertibleSpec {
+        face_value: T::from_f64(100.0),
+        maturity: T::from_f64(2.0),
+        rate: T::from_f64(0.03),
+        credit_spread: T::from_f64(0.01),
+        coupon_rate: T::from_f64(0.02),
+        spot_1: s1,
+        vol_1: T::from_f64(0.25),
+        div_yield_1: T::from_f64(0.01),
+        conversion_ratio_1: T::one(),
+        spot_2: s2,
+        vol_2: T::from_f64(0.35),
+        div_yield_2: T::from_f64(0.02),
+        conversion_ratio_2: T::one(),
+        fx_rate_2_to_base: T::one(),
+        correlation: rho,
+        style: DualListedConversionPayoffStyle::BestOfTwoExchangeable,
+        call_price: None,
+        put_price: None,
+    }
+}
+
+#[test]
+fn dual_listed_dispersion_basket_and_ad() {
+    for style in [
+        DualListedConversionPayoffStyle::BestOfTwoExchangeable,
+        DualListedConversionPayoffStyle::WeightedBasket,
+    ] {
+        let price = |rho| {
+            let mut s = dual_listed_spec(92.3, 97.1, rho);
+            s.style = style;
+            if style == DualListedConversionPayoffStyle::WeightedBasket {
+                s.conversion_ratio_1 = 0.5;
+                s.conversion_ratio_2 = 0.5;
+            }
+            price_dual_listed_basket_convertible_2d(&s, 40)
+        };
+        let low = price(-0.8);
+        let high = price(0.8);
+        assert!(low.multi_asset_switch_value >= -1e-10 && high.multi_asset_switch_value >= -1e-10);
+        assert!((low.single_leg_1_price - high.single_leg_1_price).abs() < 1e-12);
+        assert!((low.single_leg_2_price - high.single_leg_2_price).abs() < 1e-12);
+        if style == DualListedConversionPayoffStyle::BestOfTwoExchangeable {
+            assert!(low.multi_asset_switch_value > high.multi_asset_switch_value);
+        } else {
+            assert!(high.total_price > low.total_price);
+        }
+        let mut s = dual_listed_spec(
+            Dual::<3>::variable(92.3, 0),
+            Dual::variable(97.1, 1),
+            Dual::variable(0.2, 2),
+        );
+        s.style = style;
+        if style == DualListedConversionPayoffStyle::WeightedBasket {
+            s.conversion_ratio_1 = Dual::from_value(0.5);
+            s.conversion_ratio_2 = Dual::from_value(0.5);
+        }
+        let ad = price_dual_listed_basket_convertible_2d(&s, 40).total_price;
+        assert!(ad.d[0] > 0.0 && ad.d[1] > 0.0);
+        for lane in 0..3 {
+            let price = |bump| {
+                let mut v = [92.3, 97.1, 0.2];
+                v[lane] += bump;
+                let mut s = dual_listed_spec(v[0], v[1], v[2]);
+                s.style = style;
+                if style == DualListedConversionPayoffStyle::WeightedBasket {
+                    s.conversion_ratio_1 = 0.5;
+                    s.conversion_ratio_2 = 0.5;
+                }
+                price_dual_listed_basket_convertible_2d(&s, 40).total_price
+            };
+            let fd = (price(1e-5) - price(-1e-5)) / 2e-5;
+            assert!(
+                ad.d[lane].is_finite() && (ad.d[lane] - fd).abs() < 1e-6,
+                "{ad:?} {fd}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dual_listed_marginals_exercise_and_credit_split() {
+    let mut s = dual_listed_spec(92.3, 97.1, 0.999);
+    // Asymmetric one-step marginals force the Frechet clamp at either extreme.
+    s.rate = 0.1;
+    s.div_yield_1 = 0.0;
+    s.div_yield_2 = 0.2;
+    for rho in [-0.999, 0.999] {
+        s.correlation = rho;
+        let dt = s.maturity;
+        let u1 = (s.vol_1 * dt.sqrt()).exp();
+        let u2 = (s.vol_2 * dt.sqrt()).exp();
+        let p1 = ((s.rate - s.div_yield_1) * dt).exp();
+        let p1 = (p1 - 1.0 / u1) / (u1 - 1.0 / u1);
+        let p2 = ((s.rate - s.div_yield_2) * dt).exp();
+        let p2 = (p2 - 1.0 / u2) / (u2 - 1.0 / u2);
+        let delta = (rho * (p1 * (1.0 - p1) * p2 * (1.0 - p2)).sqrt())
+            .max(-(p1 * p2).min((1.0 - p1) * (1.0 - p2)))
+            .min((p1 * (1.0 - p2)).min((1.0 - p1) * p2));
+        let ps = [
+            p1 * p2 + delta,
+            p1 * (1.0 - p2) - delta,
+            (1.0 - p1) * p2 - delta,
+            (1.0 - p1) * (1.0 - p2) + delta,
+        ];
+        assert!(ps.iter().all(|&p| p >= -1e-15));
+        assert!((ps.iter().sum::<f64>() - 1.0).abs() < 1e-15);
+        assert!((ps[0] + ps[1] - p1).abs() < 1e-15 && (ps[0] + ps[2] - p2).abs() < 1e-15);
+        let coupon = s.face_value * s.coupon_rate * dt;
+        let mut eq = 0.0;
+        let mut debt = 0.0;
+        for (p, (a, b)) in ps.into_iter().zip([
+            (u1, u2),
+            (u1, 1.0 / u2),
+            (1.0 / u1, u2),
+            (1.0 / u1, 1.0 / u2),
+        ]) {
+            let c = (s.spot_1 * a).max(s.spot_2 * b);
+            if c >= s.face_value + coupon {
+                eq += p * c;
+            } else {
+                debt += p * (s.face_value + coupon);
+            }
+        }
+        debt = (debt + coupon) * (-(s.rate + s.credit_spread) * dt).exp();
+        let expected = eq * (-s.rate * dt).exp() + debt;
+        let r = price_dual_listed_basket_convertible_2d(&s, 1);
+        assert!((r.total_price - expected.max(s.spot_1).max(s.spot_2)).abs() < 1e-12);
+        assert!((r.total_price - r.debt_component - r.equity_option_component).abs() < 1e-12);
+    }
+    s = dual_listed_spec(92.3, 97.1, 0.2);
+    s.call_price = Some(90.0);
+    let r = price_dual_listed_basket_convertible_2d(&s, 20);
+    assert_eq!(r.total_price, 97.1);
+    assert_eq!(r.debt_component, 0.0);
+    s.put_price = Some(150.0);
+    let r = price_dual_listed_basket_convertible_2d(&s, 20);
+    assert_eq!(r.total_price, 150.0);
+    assert_eq!(r.debt_component, 150.0);
+    s.call_price = None;
+    s.put_price = None;
+    s.spot_1 = 0.001;
+    s.spot_2 = 0.001;
+    let r = price_dual_listed_basket_convertible_2d(&s, 20);
+    assert!((r.equity_option_component).abs() < 1e-12);
+}
+
+#[test]
+fn goal3_invalid_inputs_are_rejected() {
+    let spec = coupled_coco_spec(10.0);
+    let base = CoupledCoCoMandatoryPdeConfig::default();
+    for field in 0..8 {
+        let mut c = base;
+        match field {
+            0 => c.spot_nodes = 6,
+            1 => c.cet1_nodes = 4,
+            2 => c.time_steps = 1,
+            3 => c.cet1_idiosyncratic_vol = -0.1,
+            4 => c.cet1_mean_reversion_speed = f64::NAN,
+            5 => c.cet1_long_run_ratio = 0.0,
+            6 => c.spot_std_devs = 1.9,
+            _ => c.cet1_upper_multiple = 1.05,
+        }
+        assert!(
+            std::panic::catch_unwind(|| price_coupled_coco_mandatory_adi_pde(&spec, &c)).is_err()
+        );
+    }
+    let mut bad = spec.clone();
+    bad.coupon_times = vec![0.5, 0.4];
+    bad.ponv_declared = true;
+    assert!(
+        std::panic::catch_unwind(|| price_coupled_coco_mandatory_adi_pde(&bad, &base)).is_err()
+    );
+    let spec = dual_listed_spec(92.3, 97.1, 0.2);
+    for steps in [0, 151] {
+        assert!(
+            std::panic::catch_unwind(|| price_dual_listed_basket_convertible_2d(&spec, steps))
+                .is_err()
+        );
+    }
+    for field in 0..9 {
+        let mut s = spec.clone();
+        match field {
+            0 => s.spot_1 = 0.0,
+            1 => s.vol_2 = 0.0,
+            2 => s.fx_rate_2_to_base = -1.0,
+            3 => s.credit_spread = -0.1,
+            4 => s.correlation = 1.0,
+            5 => s.correlation = f64::NAN,
+            6 => s.div_yield_1 = f64::INFINITY,
+            7 => s.put_price = Some(-1.0),
+            _ => s.rate = 10.0,
+        }
+        assert!(
+            std::panic::catch_unwind(|| price_dual_listed_basket_convertible_2d(&s, 2)).is_err()
+        );
+    }
+}
+
+#[test]
+fn coco_adi_discounted_first_passage_and_grid_refinement() {
+    let mut spec = coupled_coco_spec(10.3);
+    spec.initial_cet1_ratio = 0.09;
+    spec.cet1_equity_beta = 0.0;
+    spec.rate = 0.05;
+    spec.credit_spread = 0.03;
+    spec.trigger_payoff = CocoTriggerPayoff::WriteDown {
+        recovery_fraction: 0.4,
+    };
+    let y = (spec.initial_cet1_ratio / spec.cet1_trigger).ln();
+    let sigma = 0.3_f64;
+    let a = (2.0 * (spec.rate + spec.credit_spread)).sqrt();
+    // Truncated Laplace transform of the driftless Brownian first-passage time.
+    let settlement = 40.0
+        * ((-a * y / sigma).exp() * (a - y / sigma).norm_cdf()
+            + (a * y / sigma).exp() * (-a - y / sigma).norm_cdf());
+    let probability = 2.0 * (-y / sigma).norm_cdf();
+    let mut config = CoupledCoCoMandatoryPdeConfig {
+        cet1_idiosyncratic_vol: sigma,
+        ..Default::default()
+    };
+    let coarse = price_coupled_coco_mandatory_adi_pde(&spec, &config);
+    config.cet1_nodes = 81;
+    config.time_steps = 120;
+    let fine = price_coupled_coco_mandatory_adi_pde(&spec, &config);
+    assert!((fine.trigger_settlement_pv - settlement).abs() < 0.03);
+    assert!((fine.trigger_probability - probability).abs() < 0.001);
+    assert!(
+        (fine.trigger_settlement_pv - settlement).abs()
+            < (coarse.trigger_settlement_pv - settlement).abs()
+    );
+    spec.credit_spread = 0.3;
+    let risky = price_coupled_coco_mandatory_adi_pde(&spec, &config);
+    assert!((risky.trigger_probability - fine.trigger_probability).abs() < 1e-12);
+    assert!(risky.trigger_settlement_pv < fine.trigger_settlement_pv);
+}

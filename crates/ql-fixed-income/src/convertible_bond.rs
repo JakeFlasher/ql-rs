@@ -3830,3 +3830,211 @@ pub fn price_exchangeable_bond_pledge_lattice<T: Real>(
         expected_replenishment_pv,
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DualListedConversionPayoffStyle {
+    BestOfTwoExchangeable,
+    WeightedBasket,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DualListedBasketConvertibleSpec<T: Real = f64> {
+    pub face_value: T,
+    pub maturity: T,
+    pub rate: T,
+    pub credit_spread: T,
+    pub coupon_rate: T,
+    pub spot_1: T,
+    pub vol_1: T,
+    pub div_yield_1: T,
+    pub conversion_ratio_1: T,
+    pub spot_2: T,
+    pub vol_2: T,
+    pub div_yield_2: T,
+    pub conversion_ratio_2: T,
+    pub fx_rate_2_to_base: T,
+    pub correlation: T,
+    pub style: DualListedConversionPayoffStyle,
+    pub call_price: Option<T>,
+    pub put_price: Option<T>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DualListedBasketConvertibleReport<T: Real = f64> {
+    pub total_price: T,
+    pub debt_component: T,
+    pub equity_option_component: T,
+    pub single_leg_1_price: T,
+    pub single_leg_2_price: T,
+    pub multi_asset_switch_value: T,
+}
+
+/// Correlated CRR lattice with TF cash/equity splitting and a coupon each step.
+/// FX is fixed; conversion ratios incorporate any basket weights.
+pub fn price_dual_listed_basket_convertible_2d<T: Real>(
+    spec: &DualListedBasketConvertibleSpec<T>,
+    steps: usize,
+) -> DualListedBasketConvertibleReport<T> {
+    assert!((1..=150).contains(&steps), "steps must be in 1..=150");
+    for v in [
+        spec.face_value,
+        spec.maturity,
+        spec.spot_1,
+        spec.spot_2,
+        spec.vol_1,
+        spec.vol_2,
+        spec.conversion_ratio_1,
+        spec.conversion_ratio_2,
+        spec.fx_rate_2_to_base,
+    ] {
+        assert!(
+            v.val().is_finite() && v.val() > 0.0,
+            "positive finite input required"
+        );
+    }
+    for v in [spec.credit_spread, spec.coupon_rate] {
+        assert!(
+            v.val().is_finite() && v.val() >= 0.0,
+            "nonnegative finite input required"
+        );
+    }
+    for v in [spec.rate, spec.div_yield_1, spec.div_yield_2] {
+        assert!(v.val().is_finite(), "finite rate required");
+    }
+    for v in [spec.call_price, spec.put_price].into_iter().flatten() {
+        assert!(
+            v.val().is_finite() && v.val() > 0.0,
+            "positive exercise price required"
+        );
+    }
+    assert!(
+        (-0.999..=0.999).contains(&spec.correlation.val()),
+        "invalid correlation"
+    );
+    let dt = spec.maturity / steps as f64;
+    let (u1, d1, p1) = validated_crr_step(spec.rate - spec.div_yield_1, spec.vol_1, dt);
+    let (u2, d2, p2) = validated_crr_step(spec.rate - spec.div_yield_2, spec.vol_2, dt);
+    let q1 = T::one() - p1;
+    let q2 = T::one() - p2;
+    let variance = p1 * q1 * p2 * q2;
+    // Avoid the singular AD derivative of sqrt at a deterministic marginal.
+    let raw = if variance.val() > 0.0 {
+        spec.correlation * variance.sqrt()
+    } else {
+        T::zero()
+    };
+    let delta = raw
+        .max_val(-(p1 * p2).min_val(q1 * q2))
+        .min_val((p1 * q2).min_val(q1 * p2));
+    let probabilities = [
+        p1 * p2 + delta,
+        p1 * q2 - delta,
+        q1 * p2 - delta,
+        q1 * q2 + delta,
+    ];
+    let rf = (-spec.rate * dt).exp();
+    let risky = (-(spec.rate + spec.credit_spread) * dt).exp();
+    let coupon = spec.face_value * spec.coupon_rate * dt;
+    let exercise = |mut v: [T; 2], conversion: T| {
+        if let Some(call) = spec.call_price {
+            let ceiling = call.max_val(conversion);
+            if v[0].val() > ceiling.val() {
+                v = [
+                    ceiling,
+                    if conversion.val() >= call.val() {
+                        T::zero()
+                    } else {
+                        call
+                    },
+                ];
+            }
+        }
+        if let Some(put) = spec.put_price
+            && put.val() > v[0].val()
+        {
+            v = [put, put];
+        }
+        if conversion.val() > v[0].val() {
+            v = [conversion, T::zero()];
+        }
+        v
+    };
+    let terminal = |c: T| {
+        let redemption = spec.face_value + coupon;
+        if c.val() >= redemption.val() {
+            [c, T::zero()]
+        } else {
+            [redemption; 2]
+        }
+    };
+    let continuation = |e: [T; 2], c: T| {
+        let debt = risky * (e[1] + coupon);
+        exercise([rf * (e[0] - e[1]) + debt, debt], c)
+    };
+    let leg1 = |k: usize, i: usize| {
+        spec.conversion_ratio_1 * spec.spot_1 * u1.powf((k - i) as f64) * d1.powf(i as f64)
+    };
+    let leg2 = |k: usize, i: usize| {
+        spec.fx_rate_2_to_base
+            * spec.conversion_ratio_2
+            * spec.spot_2
+            * u2.powf((k - i) as f64)
+            * d2.powf(i as f64)
+    };
+    let width = steps + 1;
+    let mut values = vec![[T::zero(); 2]; width * width];
+    let mut single1 = vec![[T::zero(); 2]; width];
+    let mut single2 = single1.clone();
+    for k in (0..=steps).rev() {
+        for i in 0..=k {
+            for j in 0..=k {
+                let c1 = leg1(k, i);
+                let c2 = leg2(k, j);
+                let c = match spec.style {
+                    DualListedConversionPayoffStyle::BestOfTwoExchangeable => c1.max_val(c2),
+                    DualListedConversionPayoffStyle::WeightedBasket => c1 + c2,
+                };
+                let index = i * width + j;
+                values[index] = if k == steps {
+                    terminal(c)
+                } else {
+                    let mut e = [T::zero(); 2];
+                    for (p, offset) in probabilities.iter().zip([0, 1, width, width + 1]) {
+                        for m in 0..2 {
+                            e[m] += *p * values[index + offset][m];
+                        }
+                    }
+                    continuation(e, c)
+                };
+            }
+            for (single, p, c) in [
+                (&mut single1, p1, leg1(k, i)),
+                (&mut single2, p2, leg2(k, i)),
+            ] {
+                single[i] = if k == steps {
+                    terminal(c)
+                } else {
+                    continuation(
+                        std::array::from_fn(|m| {
+                            p * single[i][m] + (T::one() - p) * single[i + 1][m]
+                        }),
+                        c,
+                    )
+                };
+            }
+        }
+    }
+    let [total_price, debt_component] = values[0];
+    assert!(
+        total_price.val().is_finite() && debt_component.val().is_finite(),
+        "non-finite convertible value"
+    );
+    DualListedBasketConvertibleReport {
+        total_price,
+        debt_component,
+        equity_option_component: total_price - debt_component,
+        single_leg_1_price: single1[0][0],
+        single_leg_2_price: single2[0][0],
+        multi_asset_switch_value: total_price - single1[0][0].max_val(single2[0][0]),
+    }
+}

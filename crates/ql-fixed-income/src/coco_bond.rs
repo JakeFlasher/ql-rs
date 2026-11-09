@@ -459,6 +459,70 @@ pub fn price_coupled_coco_mandatory_lattice<T: Real>(
     steps: usize,
 ) -> CoupledCoCoMandatoryLatticeReport<T> {
     assert!(steps > 0, "steps must be positive");
+    validate_coupled_coco(spec);
+    let n = steps;
+    let dt = spec.maturity / n as f64;
+    let (up, down, p) =
+        crate::convertible_bond::validated_crr_step(spec.rate - spec.div_yield, spec.vol, dt);
+    let q = T::one() - p;
+    let discount = (-(spec.rate + spec.credit_spread) * dt).exp();
+    let coupons = coupled_coco_coupons(spec, n);
+    // Columns: paid coupons, cancelled coupons, trigger payoff, terminal payoff,
+    // undiscounted trigger probability.
+    let mut values = vec![[T::zero(); 5]; n + 1];
+    for k in (0..=n).rev() {
+        let time = dt * k as f64;
+        for j in 0..=k {
+            let spot = spec.spot * up.powf((k - j) as f64) * down.powf(j as f64);
+            let capital = spec.initial_cet1_ratio
+                * (spec.cet1_equity_beta * (spot / spec.spot).ln() + spec.cet1_drift * time).exp();
+            let triggered = spec.ponv_declared || capital.val() <= spec.cet1_trigger.val();
+            let mut node = [T::zero(); 5];
+            if triggered {
+                node[2] = coupled_coco_trigger_payoff(spec, spot);
+                node[4] = T::one();
+            } else {
+                if k == n {
+                    node[3] = coupled_coco_terminal_payoff(spec, spot);
+                } else {
+                    for (column, value) in node.iter_mut().enumerate() {
+                        *value = p * values[j][column] + q * values[j + 1][column];
+                        if column != 4 {
+                            *value *= discount;
+                        }
+                    }
+                }
+                if capital.val() < spec.mda_threshold.val() {
+                    node[1] += coupons[k];
+                } else {
+                    node[0] += coupons[k];
+                }
+            }
+            assert!(
+                node.iter().all(|v| v.val().is_finite()),
+                "non-finite CoCo lattice value"
+            );
+            values[j] = node;
+        }
+    }
+    let [
+        coupon_pv,
+        cancelled_coupon_pv,
+        trigger_settlement_pv,
+        terminal_conversion_pv,
+        trigger_probability,
+    ] = values[0];
+    CoupledCoCoMandatoryLatticeReport {
+        total_price: coupon_pv + trigger_settlement_pv + terminal_conversion_pv,
+        coupon_pv,
+        cancelled_coupon_pv,
+        trigger_settlement_pv,
+        terminal_conversion_pv,
+        trigger_probability,
+    }
+}
+
+fn validate_coupled_coco<T: Real>(spec: &CoupledCoCoMandatoryLatticeSpec<T>) {
     for value in [
         spec.spot,
         spec.face_value,
@@ -506,12 +570,353 @@ pub fn price_coupled_coco_mandatory_lattice<T: Real>(
             "conversion floor must be positive"
         ),
     }
-    let n = steps;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CoupledCoCoMandatoryPdeConfig<T: Real = f64> {
+    pub spot_nodes: usize,
+    pub cet1_nodes: usize,
+    pub time_steps: usize,
+    pub cet1_idiosyncratic_vol: T,
+    pub cet1_mean_reversion_speed: T,
+    pub cet1_long_run_ratio: T,
+    pub spot_std_devs: f64,
+    pub cet1_upper_multiple: f64,
+}
+
+impl Default for CoupledCoCoMandatoryPdeConfig<f64> {
+    fn default() -> Self {
+        Self {
+            spot_nodes: 61,
+            cet1_nodes: 41,
+            time_steps: 60,
+            cet1_idiosyncratic_vol: 0.0,
+            cet1_mean_reversion_speed: 0.0,
+            cet1_long_run_ratio: 0.12,
+            spot_std_devs: 4.0,
+            cet1_upper_multiple: 2.5,
+        }
+    }
+}
+
+// Generator coefficients: use central drift unless it would destroy monotonicity.
+fn coco_stencil<T: Real>(variance: T, drift: T, h: T) -> [T; 3] {
+    let diffusion = variance / (h * h) * 0.5;
+    let wind = drift / h;
+    let (lo, hi) = if diffusion.val() >= wind.val().abs() * 0.5 {
+        (diffusion - wind * 0.5, diffusion + wind * 0.5)
+    } else {
+        (
+            diffusion + (-wind).max_val(T::zero()),
+            diffusion + wind.max_val(T::zero()),
+        )
+    };
+    [lo, -lo - hi, hi]
+}
+
+struct CocoAdi<T: Real> {
+    nx: usize,
+    ny: usize,
+    x: Vec<[T; 3]>,
+    y: Vec<[T; 3]>,
+    cross: T,
+    discount: T,
+    boundary: Vec<[T; 5]>,
+    absorbing: bool,
+}
+impl<T: Real> CocoAdi<T> {
+    fn pin(&self, u: &mut [[T; 5]]) {
+        if self.absorbing {
+            for i in 0..self.nx {
+                u[i * self.ny] = self.boundary[i];
+            }
+        }
+    }
+    fn apply(&self, u: &[[T; 5]], axis: usize) -> Vec<[T; 5]> {
+        let mut out = vec![[T::zero(); 5]; u.len()];
+        for i in 0..self.nx {
+            for j in 0..self.ny {
+                if self.absorbing && j == 0 {
+                    continue;
+                }
+                let n = i * self.ny + j;
+                for m in 0..5 {
+                    if axis == 0 {
+                        if i > 0 && i + 1 < self.nx && j > 0 && j + 1 < self.ny {
+                            out[n][m] = self.cross
+                                * (u[n + self.ny + 1][m]
+                                    - u[n + self.ny - 1][m]
+                                    - u[n - self.ny + 1][m]
+                                    + u[n - self.ny - 1][m]);
+                        }
+                    } else {
+                        let (pos, len, stride, a) = if axis == 1 {
+                            (i, self.nx, self.ny, self.x[i])
+                        } else {
+                            (j, self.ny, 1, self.y[j])
+                        };
+                        out[n][m] = a[1] * u[n][m];
+                        if pos > 0 {
+                            out[n][m] += a[0] * u[n - stride][m];
+                        }
+                        if pos + 1 < len {
+                            out[n][m] += a[2] * u[n + stride][m];
+                        }
+                        if m < 4 {
+                            out[n][m] -= self.discount * u[n][m] * 0.5;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+    fn sweep(&self, rhs: &[[T; 5]], old: &[[T; 5]], h: T, axis: usize) -> Vec<[T; 5]> {
+        let mut out = rhs.to_vec();
+        let (lines, len) = if axis == 1 {
+            (self.ny, self.nx)
+        } else {
+            (self.nx, self.ny)
+        };
+        let mut upper = vec![T::zero(); len];
+        let mut solution = vec![T::zero(); len];
+        for line in 0..lines {
+            for m in 0..5 {
+                for pos in 0..len {
+                    let (i, j) = if axis == 1 { (pos, line) } else { (line, pos) };
+                    let n = i * self.ny + j;
+                    let a = if axis == 1 { self.x[pos] } else { self.y[pos] };
+                    let (lower, diagonal, high, value) = if self.absorbing && j == 0 {
+                        (T::zero(), T::one(), T::zero(), self.boundary[i][m])
+                    } else {
+                        (
+                            -h * a[0],
+                            T::one()
+                                - h * (a[1]
+                                    - if m < 4 {
+                                        self.discount * 0.5
+                                    } else {
+                                        T::zero()
+                                    }),
+                            -h * a[2],
+                            rhs[n][m] - h * old[n][m],
+                        )
+                    };
+                    let pivot = diagonal
+                        - if pos > 0 {
+                            lower * upper[pos - 1]
+                        } else {
+                            T::zero()
+                        };
+                    assert!(
+                        pivot.val().is_finite() && pivot.val().abs() > 1e-14,
+                        "singular ADI sweep"
+                    );
+                    upper[pos] = high / pivot;
+                    solution[pos] = (value
+                        - if pos > 0 {
+                            lower * solution[pos - 1]
+                        } else {
+                            T::zero()
+                        })
+                        / pivot;
+                }
+                for pos in (0..len - 1).rev() {
+                    solution[pos] = solution[pos] - upper[pos] * solution[pos + 1];
+                }
+                for (pos, &value) in solution.iter().enumerate() {
+                    let n = if axis == 1 {
+                        pos * self.ny + line
+                    } else {
+                        line * self.ny + pos
+                    };
+                    out[n][m] = value;
+                }
+            }
+        }
+        self.pin(&mut out);
+        out
+    }
+}
+
+/// Continuously monitored log-spot/log-CET1 Craig–Sneyd solver (theta = 1/2).
+/// Mesh selection and coupon/MDA classification are piecewise differentiable.
+pub fn price_coupled_coco_mandatory_adi_pde<T: Real>(
+    spec: &CoupledCoCoMandatoryLatticeSpec<T>,
+    config: &CoupledCoCoMandatoryPdeConfig<T>,
+) -> CoupledCoCoMandatoryLatticeReport<T> {
+    validate_coupled_coco(spec);
+    assert!(
+        config.spot_nodes >= 7 && config.cet1_nodes >= 5 && config.time_steps >= 2,
+        "invalid PDE grid"
+    );
+    for v in [
+        config.cet1_idiosyncratic_vol,
+        config.cet1_mean_reversion_speed,
+    ] {
+        assert!(
+            v.val().is_finite() && v.val() >= 0.0,
+            "invalid CET1 dynamics"
+        );
+    }
+    assert!(config.cet1_long_run_ratio.val().is_finite() && config.cet1_long_run_ratio.val() > 0.0);
+    assert!(config.spot_std_devs.is_finite() && config.spot_std_devs >= 2.0);
+    assert!(config.cet1_upper_multiple.is_finite() && config.cet1_upper_multiple > 1.05);
+    let dt = spec.maturity / config.time_steps as f64;
+    let coupons = coupled_coco_coupons(spec, config.time_steps);
+    let payoff = |spot| coupled_coco_trigger_payoff(spec, spot);
+    let report = |v: [T; 5]| CoupledCoCoMandatoryLatticeReport {
+        total_price: v[0] + v[2] + v[3],
+        coupon_pv: v[0],
+        cancelled_coupon_pv: v[1],
+        trigger_settlement_pv: v[2],
+        terminal_conversion_pv: v[3],
+        trigger_probability: v[4],
+    };
+    if spec.ponv_declared || spec.initial_cet1_ratio.val() <= spec.cet1_trigger.val() {
+        return report([T::zero(), T::zero(), payoff(spec.spot), T::zero(), T::one()]);
+    }
+    let nx = config.spot_nodes;
+    let ny = config.cet1_nodes;
+    let variance = spec.vol * spec.vol;
+    let drift = spec.rate - spec.div_yield - variance * 0.5;
+    let abs_drift = if drift.val() < 0.0 { -drift } else { drift };
+    let xmax = (spec.vol * spec.maturity.sqrt() * config.spot_std_devs + abs_drift * spec.maturity)
+        .max_val(T::from_f64(0.5));
+    let yvariance = spec.cet1_equity_beta * spec.cet1_equity_beta * variance
+        + config.cet1_idiosyncratic_vol * config.cet1_idiosyncratic_vol;
+    let absorbing = spec.cet1_trigger.val() > 0.0;
+    // With no trigger, center a nonabsorbing log-capital mesh on current CET1.
+    let y0 = if absorbing {
+        (spec.initial_cet1_ratio / spec.cet1_trigger).ln()
+    } else {
+        let diffusion = if yvariance.val() > 0.0 {
+            (yvariance * spec.maturity).sqrt() * config.spot_std_devs
+        } else {
+            T::zero()
+        };
+        let capital_drift = spec.cet1_equity_beta * drift + spec.cet1_drift;
+        let absolute = if capital_drift.val() < 0.0 {
+            -capital_drift
+        } else {
+            capital_drift
+        };
+        (diffusion + absolute * spec.maturity).max_val(T::from_f64(0.5))
+    };
+    let target = y0 + (config.cet1_long_run_ratio / spec.initial_cet1_ratio).ln();
+    let ymax = if absorbing {
+        (y0 + T::from_f64(0.5)).max_val(
+            (spec.initial_cet1_ratio / spec.cet1_trigger * config.cet1_upper_multiple)
+                .max_val(T::from_f64(2.0))
+                .ln(),
+        )
+    } else {
+        y0 * 2.0
+    };
+    let dx = xmax * 2.0 / (nx - 1) as f64;
+    let dy = ymax / (ny - 1) as f64;
+    let mut x = vec![coco_stencil(variance, drift, dx); nx];
+    x[0] = [T::zero(), -drift / dx, drift / dx];
+    x[nx - 1] = [-drift / dx, drift / dx, T::zero()];
+    let mut y = Vec::with_capacity(ny);
+    for j in 0..ny {
+        let mu = spec.cet1_equity_beta * drift
+            + spec.cet1_drift
+            + config.cet1_mean_reversion_speed * (target - dy * j as f64);
+        y.push(if j == ny - 1 {
+            [-mu / dy, mu / dy, T::zero()]
+        } else if j == 0 {
+            [T::zero(), -mu / dy, mu / dy]
+        } else {
+            coco_stencil(yvariance, mu, dy)
+        });
+    }
+    let spots: Vec<T> = (0..nx)
+        .map(|i| spec.spot * (-xmax + dx * i as f64).exp())
+        .collect();
+    let adi = CocoAdi {
+        nx,
+        ny,
+        x,
+        y,
+        cross: spec.cet1_equity_beta * variance / (dx * dy) * 0.25,
+        discount: spec.rate + spec.credit_spread,
+        boundary: spots
+            .iter()
+            .map(|&s| [T::zero(), T::zero(), payoff(s), T::zero(), T::one()])
+            .collect(),
+        absorbing,
+    };
+    let mut u = vec![[T::zero(); 5]; nx * ny];
+    let add_coupon = |u: &mut [[T; 5]], coupon: T| {
+        for i in 0..nx {
+            for j in 0..ny {
+                if absorbing && j == 0 {
+                    continue;
+                }
+                let capital = spec.initial_cet1_ratio * (dy * j as f64 - y0).exp();
+                let m = if capital.val() < spec.mda_threshold.val() {
+                    1
+                } else {
+                    0
+                };
+                u[i * ny + j][m] += coupon;
+            }
+        }
+    };
+    for i in 0..nx {
+        for j in 0..ny {
+            u[i * ny + j][3] = coupled_coco_terminal_payoff(spec, spots[i]);
+        }
+    }
+    adi.pin(&mut u);
+    add_coupon(&mut u, coupons[config.time_steps]);
+    for k in (0..config.time_steps).rev() {
+        // Predictor followed by the two directional solves. Each solve subtracts
+        // theta * dt * A_j(u), using the same old state in both CS passes.
+        let a0 = adi.apply(&u, 0);
+        let a1 = adi.apply(&u, 1);
+        let a2 = adi.apply(&u, 2);
+        let mut predictor = u.clone();
+        for n in 0..u.len() {
+            for m in 0..5 {
+                predictor[n][m] += dt * (a0[n][m] + a1[n][m] + a2[n][m]);
+            }
+        }
+        adi.pin(&mut predictor);
+        let first = adi.sweep(&predictor, &a1, dt * 0.5, 1);
+        let mut next = adi.sweep(&first, &a2, dt * 0.5, 2);
+        if adi.cross.val() > 0.0 {
+            let corrected = adi.apply(&next, 0);
+            for n in 0..u.len() {
+                for m in 0..5 {
+                    predictor[n][m] += dt * 0.5 * (corrected[n][m] - a0[n][m]);
+                }
+            }
+            adi.pin(&mut predictor);
+            let first = adi.sweep(&predictor, &a1, dt * 0.5, 1);
+            next = adi.sweep(&first, &a2, dt * 0.5, 2);
+        }
+        add_coupon(&mut next, coupons[k]);
+        u = next;
+    }
+    let ix = (nx - 1) / 2;
+    let wx = T::from_f64((nx - 1) as f64 * 0.5 - ix as f64);
+    let jy = ((y0 / dy).val().floor() as usize).min(ny - 2);
+    let wy = y0 / dy - T::from_f64(jy as f64);
+    let v = std::array::from_fn(|m| {
+        let at = |i: usize| u[i * ny + jy][m] * (T::one() - wy) + u[i * ny + jy + 1][m] * wy;
+        at(ix) * (T::one() - wx) + at(ix + 1) * wx
+    });
+    assert!(
+        v.iter().all(|v| v.val().is_finite()),
+        "non-finite CoCo PDE value"
+    );
+    report(v)
+}
+
+fn coupled_coco_coupons<T: Real>(spec: &CoupledCoCoMandatoryLatticeSpec<T>, n: usize) -> Vec<T> {
     let dt = spec.maturity / n as f64;
-    let (up, down, p) =
-        crate::convertible_bond::validated_crr_step(spec.rate - spec.div_yield, spec.vol, dt);
-    let q = T::one() - p;
-    let discount = (-(spec.rate + spec.credit_spread) * dt).exp();
     let mut coupons = vec![T::zero(); n + 1];
     let mut previous = T::zero();
     for &time in &spec.coupon_times {
@@ -525,77 +930,31 @@ pub fn price_coupled_coco_mandatory_lattice<T: Real>(
         coupons[k] += spec.face_value * spec.coupon_rate * (time - previous);
         previous = time;
     }
-    // Columns: paid coupons, cancelled coupons, trigger payoff, terminal payoff,
-    // undiscounted trigger probability.
-    let mut values = vec![[T::zero(); 5]; n + 1];
-    for k in (0..=n).rev() {
-        let time = dt * k as f64;
-        for j in 0..=k {
-            let spot = spec.spot * up.powf((k - j) as f64) * down.powf(j as f64);
-            let capital = spec.initial_cet1_ratio
-                * (spec.cet1_equity_beta * (spot / spec.spot).ln() + spec.cet1_drift * time).exp();
-            let triggered = spec.ponv_declared || capital.val() <= spec.cet1_trigger.val();
-            let mut node = [T::zero(); 5];
-            if triggered {
-                node[2] = match spec.trigger_payoff {
-                    CocoTriggerPayoff::WriteDown { recovery_fraction } => {
-                        spec.face_value * recovery_fraction
-                    }
-                    CocoTriggerPayoff::EquityConversion { conversion_price } => {
-                        spec.face_value * (spot / conversion_price).min_val(T::one())
-                    }
-                };
-                node[4] = T::one();
-            } else {
-                if k == n {
-                    node[3] = match spec.collar {
-                        MandatoryLatticeCollar::Decs => {
-                            if spot.val() < spec.lower_strike.val() {
-                                spec.face_value * spot / spec.lower_strike
-                            } else if spot.val() > spec.upper_strike.val() {
-                                spec.face_value * spot / spec.upper_strike
-                            } else {
-                                spec.face_value
-                            }
-                        }
-                        MandatoryLatticeCollar::Percs => {
-                            spec.face_value * spot.min_val(spec.upper_strike) / spec.lower_strike
-                        }
-                    };
-                } else {
-                    for (column, value) in node.iter_mut().enumerate() {
-                        *value = p * values[j][column] + q * values[j + 1][column];
-                        if column != 4 {
-                            *value *= discount;
-                        }
-                    }
-                }
-                if capital.val() < spec.mda_threshold.val() {
-                    node[1] += coupons[k];
-                } else {
-                    node[0] += coupons[k];
-                }
-            }
-            assert!(
-                node.iter().all(|v| v.val().is_finite()),
-                "non-finite CoCo lattice value"
-            );
-            values[j] = node;
+    coupons
+}
+
+fn coupled_coco_trigger_payoff<T: Real>(spec: &CoupledCoCoMandatoryLatticeSpec<T>, spot: T) -> T {
+    match spec.trigger_payoff {
+        CocoTriggerPayoff::WriteDown { recovery_fraction } => spec.face_value * recovery_fraction,
+        CocoTriggerPayoff::EquityConversion { conversion_price } => {
+            spec.face_value * (spot / conversion_price).min_val(T::one())
         }
     }
-    let [
-        coupon_pv,
-        cancelled_coupon_pv,
-        trigger_settlement_pv,
-        terminal_conversion_pv,
-        trigger_probability,
-    ] = values[0];
-    CoupledCoCoMandatoryLatticeReport {
-        total_price: coupon_pv + trigger_settlement_pv + terminal_conversion_pv,
-        coupon_pv,
-        cancelled_coupon_pv,
-        trigger_settlement_pv,
-        terminal_conversion_pv,
-        trigger_probability,
+}
+
+fn coupled_coco_terminal_payoff<T: Real>(spec: &CoupledCoCoMandatoryLatticeSpec<T>, spot: T) -> T {
+    match spec.collar {
+        MandatoryLatticeCollar::Decs => {
+            if spot.val() < spec.lower_strike.val() {
+                spec.face_value * spot / spec.lower_strike
+            } else if spot.val() > spec.upper_strike.val() {
+                spec.face_value * spot / spec.upper_strike
+            } else {
+                spec.face_value
+            }
+        }
+        MandatoryLatticeCollar::Percs => {
+            spec.face_value * spot.min_val(spec.upper_strike) / spec.lower_strike
+        }
     }
 }
