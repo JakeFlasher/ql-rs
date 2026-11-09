@@ -1,3 +1,7 @@
+use crate::afv::{
+    AfvPdeConfig, AfvPdeIftGreeksReport, price_afv_pde_with_ift_greeks,
+    price_afv_pde_with_ift_greeks_and_bond_vega,
+};
 use crate::analytics::accrued_interest_per_100;
 use crate::diagnostics::DiagnosticsRequest;
 use crate::errors::CbPricingError;
@@ -109,6 +113,7 @@ pub struct CbCalibrator;
 
 #[derive(Clone, Debug)]
 struct JointEvaluation {
+    jacobian: Option<Vec<[f64; 2]>>,
     model_prices: Vec<f64>,
     residuals: Vec<f64>,
     weights: Vec<f64>,
@@ -731,6 +736,34 @@ impl CbCalibrator {
         quotes: &[CalibrationQuote],
         objective: &CbCalibrationObjective,
     ) -> Result<JointLmCalibrationReport, CbPricingError> {
+        Self::calibrate_joint_lm(contract, market, model, quotes, objective, false)
+    }
+
+    pub fn calibrate_joint_oas_and_volatility_afv_ift(
+        contract: &ResolvedConvertibleBond,
+        market: &ConvertibleMarketSnapshot,
+        afv_config: AfvPdeConfig,
+        quotes: &[CalibrationQuote],
+        objective: &CbCalibrationObjective,
+    ) -> Result<JointLmCalibrationReport, CbPricingError> {
+        Self::calibrate_joint_lm(
+            contract,
+            market,
+            CbModel::AfvPde(afv_config),
+            quotes,
+            objective,
+            true,
+        )
+    }
+
+    fn calibrate_joint_lm(
+        contract: &ResolvedConvertibleBond,
+        market: &ConvertibleMarketSnapshot,
+        model: CbModel,
+        quotes: &[CalibrationQuote],
+        objective: &CbCalibrationObjective,
+        use_ift: bool,
+    ) -> Result<JointLmCalibrationReport, CbPricingError> {
         if quotes.len() < 2 {
             return Err(CbPricingError::InvalidRequest(
                 "joint LM calibration requires at least two quotes".into(),
@@ -748,6 +781,19 @@ impl CbCalibrator {
         let has_oas_quote = quotes
             .iter()
             .any(|quote| quote.convention == QuoteConvention::Oas);
+        let price = |quote_market: &ConvertibleMarketSnapshot| -> Result<(f64, Option<[f64; 2]>), CbPricingError> {
+            if use_ift {
+                let CbModel::AfvPde(config) = model else { unreachable!() };
+                let ift = price_afv_pde_with_ift_greeks(contract, quote_market, &config, &DiagnosticsRequest::default())?;
+                let doas = match objective.oas_shift_mode {
+                    OasShiftMode::ParallelRatesAndCredit => ift.rho,
+                    OasShiftMode::CreditOnly => ift.omicron_credit,
+                };
+                Ok((ift.pde_result.total_price, Some([doas, ift.vega])))
+            } else {
+                Ok((try_price_cb(contract, quote_market, &base_request)?.model_price, None))
+            }
+        };
         let evaluate = |oas: f64, volatility: f64| -> Result<JointEvaluation, CbPricingError> {
             let oas = oas.clamp(-0.05, 0.50);
             let volatility = volatility.clamp(1e-4, 3.0);
@@ -755,12 +801,13 @@ impl CbCalibrator {
             let bumped = bump_volatility(&shifted, volatility);
             let anchor_pair = if !has_oas_quote {
                 let anchor_market = bump_volatility(&shifted, base_volatility);
-                let anchor_report = try_price_cb(contract, &anchor_market, &base_request)?;
+                let anchor_report = price(&anchor_market)?;
                 Some((anchor_report, anchor_market))
             } else {
                 None
             };
-            let candidate_report = try_price_cb(contract, &bumped, &base_request)?;
+            let candidate_report = price(&bumped)?;
+            let mut jacobian = use_ift.then(|| Vec::with_capacity(quotes.len()));
             let mut model_prices = Vec::with_capacity(quotes.len());
             let mut residuals = Vec::with_capacity(quotes.len());
             let mut weights = Vec::with_capacity(quotes.len());
@@ -780,12 +827,38 @@ impl CbCalibrator {
                         model_quote_value_with_market(
                             contract,
                             quote_market,
-                            report.model_price,
+                            report.0,
                             quote.convention,
                         )?,
                         quote.target,
                     )
                 };
+                if let Some(rows) = &mut jacobian {
+                    let [doas, dvol] = report.1.expect("IFT derivatives");
+                    let dvol = if !has_oas_quote && index == 0 {
+                        0.0
+                    } else {
+                        dvol
+                    };
+                    let row = match quote.convention {
+                        QuoteConvention::Oas => [1.0, 0.0],
+                        QuoteConvention::DirtyPrice | QuoteConvention::CleanPrice => {
+                            let scale = 100.0 / contract.spec.spec.face_per_unit;
+                            [scale * doas, scale * dvol]
+                        }
+                        QuoteConvention::Yield => {
+                            let slope = (model_quote_value_with_market(
+                                contract,
+                                quote_market,
+                                report.0 + 1e-4,
+                                QuoteConvention::Yield,
+                            )? - model_value)
+                                / 1e-4;
+                            [slope * doas, slope * dvol]
+                        }
+                    };
+                    rows.push(row);
+                }
                 let residual = model_value - target;
                 let spread_weight = if objective.bid_ask_weighting {
                     match (quote.bid, quote.ask) {
@@ -823,6 +896,7 @@ impl CbCalibrator {
                 return Err(CbPricingError::NonFiniteResult);
             }
             Ok(JointEvaluation {
+                jacobian,
                 model_prices,
                 residuals,
                 weights,
@@ -834,8 +908,9 @@ impl CbCalibrator {
         let mut volatility = base_volatility.clamp(0.05, 1.5);
         let mut current = evaluate(oas, volatility)?;
 
-        if let Ok(sequential) =
-            Self::joint_two_parameter(contract, market, model, quotes, objective)
+        if !use_ift
+            && let Ok(sequential) =
+                Self::joint_two_parameter(contract, market, model, quotes, objective)
         {
             let warm_oas = sequential.oas.clamp(-0.05, 0.50);
             let warm_volatility = sequential.volatility.clamp(1e-4, 3.0);
@@ -859,25 +934,30 @@ impl CbCalibrator {
                 converged = true;
                 break;
             }
-            let oas_plus = (oas + step_size).clamp(-0.05, 0.50);
-            let oas_minus = (oas - step_size).clamp(-0.05, 0.50);
-            let vol_plus = (volatility + step_size).clamp(1e-4, 3.0);
-            let vol_minus = (volatility - step_size).clamp(1e-4, 3.0);
-            let eval_oas_plus = evaluate(oas_plus, volatility)?;
-            let eval_oas_minus = evaluate(oas_minus, volatility)?;
-            let eval_vol_plus = evaluate(oas, vol_plus)?;
-            let eval_vol_minus = evaluate(oas, vol_minus)?;
-            let oas_denominator = (oas_plus - oas_minus).max(1e-12);
-            let vol_denominator = (vol_plus - vol_minus).max(1e-12);
-            let mut jacobian = vec![[0.0_f64; 2]; quotes.len()];
-            for index in 0..quotes.len() {
-                jacobian[index][0] = (eval_oas_plus.residuals[index]
-                    - eval_oas_minus.residuals[index])
-                    / oas_denominator;
-                jacobian[index][1] = (eval_vol_plus.residuals[index]
-                    - eval_vol_minus.residuals[index])
-                    / vol_denominator;
-            }
+            let jacobian = if let Some(rows) = &current.jacobian {
+                rows.clone()
+            } else {
+                let oas_plus = (oas + step_size).clamp(-0.05, 0.50);
+                let oas_minus = (oas - step_size).clamp(-0.05, 0.50);
+                let vol_plus = (volatility + step_size).clamp(1e-4, 3.0);
+                let vol_minus = (volatility - step_size).clamp(1e-4, 3.0);
+                let eval_oas_plus = evaluate(oas_plus, volatility)?;
+                let eval_oas_minus = evaluate(oas_minus, volatility)?;
+                let eval_vol_plus = evaluate(oas, vol_plus)?;
+                let eval_vol_minus = evaluate(oas, vol_minus)?;
+                let oas_denominator = (oas_plus - oas_minus).max(1e-12);
+                let vol_denominator = (vol_plus - vol_minus).max(1e-12);
+                let mut jacobian = vec![[0.0_f64; 2]; quotes.len()];
+                for index in 0..quotes.len() {
+                    jacobian[index][0] = (eval_oas_plus.residuals[index]
+                        - eval_oas_minus.residuals[index])
+                        / oas_denominator;
+                    jacobian[index][1] = (eval_vol_plus.residuals[index]
+                        - eval_vol_minus.residuals[index])
+                        / vol_denominator;
+                }
+                jacobian
+            };
             let (a00, a01, a11, g0, g1) =
                 assemble_normal_equations(&jacobian, &current.weights, &current.residuals);
             let damped_a00 = a00 + damping * a00.max(1e-6);
@@ -926,24 +1006,35 @@ impl CbCalibrator {
             }
         }
 
-        let final_evaluation = evaluate(oas, volatility)?;
-        let oas_plus = (oas + step_size).clamp(-0.05, 0.50);
-        let oas_minus = (oas - step_size).clamp(-0.05, 0.50);
-        let vol_plus = (volatility + step_size).clamp(1e-4, 3.0);
-        let vol_minus = (volatility - step_size).clamp(1e-4, 3.0);
-        let eval_oas_plus = evaluate(oas_plus, volatility)?;
-        let eval_oas_minus = evaluate(oas_minus, volatility)?;
-        let eval_vol_plus = evaluate(oas, vol_plus)?;
-        let eval_vol_minus = evaluate(oas, vol_minus)?;
-        let oas_denominator = (oas_plus - oas_minus).max(1e-12);
-        let vol_denominator = (vol_plus - vol_minus).max(1e-12);
-        let mut jacobian = vec![[0.0_f64; 2]; quotes.len()];
-        for index in 0..quotes.len() {
-            jacobian[index][0] = (eval_oas_plus.residuals[index] - eval_oas_minus.residuals[index])
-                / oas_denominator;
-            jacobian[index][1] = (eval_vol_plus.residuals[index] - eval_vol_minus.residuals[index])
-                / vol_denominator;
-        }
+        let final_evaluation = if use_ift {
+            current
+        } else {
+            evaluate(oas, volatility)?
+        };
+        let jacobian = if let Some(rows) = &final_evaluation.jacobian {
+            rows.clone()
+        } else {
+            let oas_plus = (oas + step_size).clamp(-0.05, 0.50);
+            let oas_minus = (oas - step_size).clamp(-0.05, 0.50);
+            let vol_plus = (volatility + step_size).clamp(1e-4, 3.0);
+            let vol_minus = (volatility - step_size).clamp(1e-4, 3.0);
+            let eval_oas_plus = evaluate(oas_plus, volatility)?;
+            let eval_oas_minus = evaluate(oas_minus, volatility)?;
+            let eval_vol_plus = evaluate(oas, vol_plus)?;
+            let eval_vol_minus = evaluate(oas, vol_minus)?;
+            let oas_denominator = (oas_plus - oas_minus).max(1e-12);
+            let vol_denominator = (vol_plus - vol_minus).max(1e-12);
+            let mut jacobian = vec![[0.0_f64; 2]; quotes.len()];
+            for index in 0..quotes.len() {
+                jacobian[index][0] = (eval_oas_plus.residuals[index]
+                    - eval_oas_minus.residuals[index])
+                    / oas_denominator;
+                jacobian[index][1] = (eval_vol_plus.residuals[index]
+                    - eval_vol_minus.residuals[index])
+                    / vol_denominator;
+            }
+            jacobian
+        };
         let (a00, a01, a11, _, _) = assemble_normal_equations(
             &jacobian,
             &final_evaluation.weights,
@@ -1008,7 +1099,12 @@ impl CbCalibrator {
                 jacobian_rank,
                 condition_number,
                 residuals: final_evaluation.residuals,
-                message: "simultaneous OAS/volatility Levenberg-Marquardt calibration".into(),
+                message: if use_ift {
+                    "simultaneous OAS/volatility IFT Levenberg-Marquardt calibration"
+                } else {
+                    "simultaneous OAS/volatility Levenberg-Marquardt calibration"
+                }
+                .into(),
             },
             quote_sensitivity_matrix,
         })
@@ -1235,4 +1331,172 @@ where
     let parameter = brent_solve(objective, lower_bound, upper_bound, 1e-10, 200)
         .map_err(|error| CbPricingError::Solver(error.to_string()))?;
     Ok((parameter, low, high))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AfvIftJointCalibrationConfig {
+    pub afv_config: AfvPdeConfig,
+    pub max_iterations: usize,
+    pub tolerance: f64,
+    pub initial_damping: f64,
+    pub min_volatility: f64,
+    pub max_volatility: f64,
+    pub min_hazard_shift: f64,
+    pub max_hazard_shift: f64,
+}
+
+impl Default for AfvIftJointCalibrationConfig {
+    fn default() -> Self {
+        Self {
+            afv_config: AfvPdeConfig::default(),
+            max_iterations: 25,
+            tolerance: 1e-6,
+            initial_damping: 1e-6,
+            min_volatility: 0.02,
+            max_volatility: 2.50,
+            min_hazard_shift: -0.05,
+            max_hazard_shift: 0.50,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AfvIftJointCalibrationReport {
+    pub implied_volatility: f64,
+    pub hazard_spread_shift: f64,
+    pub calibrated_market: ConvertibleMarketSnapshot,
+    pub ift_report: AfvPdeIftGreeksReport,
+    pub price_residual: f64,
+    pub bond_floor_residual: f64,
+    pub iterations: usize,
+    pub pde_solves: usize,
+    pub converged: bool,
+}
+
+/// Joint LM fit of implied volatility and credit hazard shift using single-pass IFT PDE sensitivities.
+pub fn calibrate_afv_joint_vol_hazard_with_ift(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    target_dirty_price: f64,
+    target_bond_floor: f64,
+    config: &AfvIftJointCalibrationConfig,
+) -> Result<AfvIftJointCalibrationReport, CbPricingError> {
+    if [
+        target_dirty_price,
+        target_bond_floor,
+        config.tolerance,
+        config.initial_damping,
+        config.min_volatility,
+        config.max_volatility,
+        config.min_hazard_shift,
+        config.max_hazard_shift,
+    ]
+    .iter()
+    .any(|x| !x.is_finite())
+        || target_dirty_price <= 0.0
+        || target_bond_floor <= 0.0
+        || target_dirty_price < target_bond_floor - 1e-8
+        || config.max_iterations == 0
+        || config.tolerance <= 0.0
+        || config.initial_damping <= 0.0
+        || config.min_volatility <= 0.0
+        || config.min_volatility >= config.max_volatility
+        || config.min_hazard_shift >= config.max_hazard_shift
+    {
+        return Err(CbPricingError::InvalidRequest(
+            "invalid AFV IFT joint calibration inputs".into(),
+        ));
+    }
+    market.validate().map_err(CbPricingError::Market)?;
+    let base_vol = market
+        .equity_surface
+        .as_ref()
+        .ok_or_else(|| {
+            CbPricingError::InvalidRequest(
+                "AFV IFT calibration requires an equity volatility surface".into(),
+            )
+        })?
+        .flat_volatility;
+    let candidate_market = |vol, hazard| {
+        bump_volatility(
+            &apply_oas_shift(market, hazard, OasShiftMode::CreditOnly),
+            vol,
+        )
+    };
+    let evaluate = |market: &ConvertibleMarketSnapshot| {
+        price_afv_pde_with_ift_greeks_and_bond_vega(
+            contract,
+            market,
+            &config.afv_config,
+            &DiagnosticsRequest::default(),
+        )
+    };
+    let residuals = |ift: &AfvPdeIftGreeksReport| {
+        [
+            ift.pde_result.total_price - target_dirty_price,
+            ift.pde_result.bond_floor - target_bond_floor,
+        ]
+    };
+    let converged = |r: [f64; 2]| r[0].abs().max(r[1].abs()) <= config.tolerance;
+    let mut vol = base_vol.clamp(config.min_volatility, config.max_volatility);
+    let mut hazard = 0.0_f64.clamp(config.min_hazard_shift, config.max_hazard_shift);
+    let mut calibrated_market = candidate_market(vol, hazard);
+    let (mut current_ift, mut current_bond_vega) = evaluate(&calibrated_market)?;
+    let mut r = residuals(&current_ift);
+    let mut pde_solves = 1;
+    let mut iterations = 0;
+    let mut damping = config.initial_damping;
+    let mut last_step = if converged(r) { 0.0 } else { f64::INFINITY };
+    for iteration in 0..config.max_iterations {
+        if converged(r) && last_step <= config.tolerance {
+            break;
+        }
+        iterations = iteration + 1;
+        let jacobian = [
+            [current_ift.vega, current_ift.omicron_credit],
+            [current_bond_vega, current_ift.bond_floor_omicron],
+        ];
+        let (a00, a01, a11, g0, g1) = assemble_normal_equations(&jacobian, &[1.0; 2], &r);
+        let d00 = a00 + damping * a00.max(1e-6);
+        let d11 = a11 + damping * a11.max(1e-6);
+        let determinant = d00 * d11 - a01 * a01;
+        if !determinant.is_finite() || determinant.abs() <= 1e-24 {
+            damping *= 5.0;
+            continue;
+        }
+        let dv = (-g0 * d11 + a01 * g1) / determinant;
+        let dh = (a01 * g0 - d00 * g1) / determinant;
+        if !dv.is_finite() || !dh.is_finite() {
+            return Err(CbPricingError::NonFiniteResult);
+        }
+        let trial_vol = (vol + dv).clamp(config.min_volatility, config.max_volatility);
+        let trial_hazard = (hazard + dh).clamp(config.min_hazard_shift, config.max_hazard_shift);
+        let trial_market = candidate_market(trial_vol, trial_hazard);
+        let (trial, trial_bond_vega) = evaluate(&trial_market)?;
+        pde_solves += 1;
+        let trial_r = residuals(&trial);
+        if trial_r[0].hypot(trial_r[1]) < r[0].hypot(r[1]) {
+            last_step = (trial_vol - vol).abs().max((trial_hazard - hazard).abs());
+            vol = trial_vol;
+            hazard = trial_hazard;
+            calibrated_market = trial_market;
+            current_ift = trial;
+            current_bond_vega = trial_bond_vega;
+            r = trial_r;
+            damping = (damping * 0.1).max(1e-12);
+        } else {
+            damping *= 5.0;
+        }
+    }
+    Ok(AfvIftJointCalibrationReport {
+        implied_volatility: vol,
+        hazard_spread_shift: hazard,
+        calibrated_market,
+        ift_report: current_ift,
+        price_residual: r[0],
+        bond_floor_residual: r[1],
+        iterations,
+        pde_solves,
+        converged: converged(r),
+    })
 }

@@ -4789,3 +4789,86 @@ pub fn price_convertible_asset_swap_schedule(
         ascot_effective_leverage_multiple,
     })
 }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AfvIftCbRiskReport {
+    pub valuation: ConvertibleBondReport,
+    pub ift_greeks: crate::afv::AfvPdeIftGreeksReport,
+    pub bond_floor_rho: f64,
+    pub bond_floor_cs01: f64,
+    pub pde_solves: usize,
+}
+
+/// Single-pass AFV risk, with an optional extra valuation for calendar theta.
+pub fn evaluate_afv_ift_cb_risk(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    afv_config: &AfvPdeConfig,
+    theta_days: Option<f64>,
+    diagnostics: &DiagnosticsRequest,
+) -> Result<AfvIftCbRiskReport, CbPricingError> {
+    if theta_days.is_some_and(|days| {
+        !days.is_finite()
+            || days <= 0.0
+            || days > f64::from(i32::MAX)
+            || (days - days.round()).abs() > 1e-12
+    }) {
+        return Err(CbPricingError::InvalidRequest(
+            "theta_days must be a positive whole number within the date range".into(),
+        ));
+    }
+    let ift_greeks =
+        crate::afv::price_afv_pde_with_ift_greeks(contract, market, afv_config, diagnostics)?;
+    let result = &ift_greeks.pde_result;
+    let mut pde_solves = 1;
+    let mut theta = 0.0;
+    if let Some(days) = theta_days {
+        if contract.valuation_date.add_days(days as i32) < contract.spec.spec.maturity_date {
+            let rolled_contract = shift_contract(contract, days as i32)?;
+            let rolled_market = shift_market(market, days as i32, days / 365.0)?;
+            let rolled = price_afv_pde(
+                &rolled_contract,
+                &rolled_market,
+                afv_config,
+                &DiagnosticsRequest::default(),
+            )?;
+            pde_solves += 1;
+            theta = (rolled.total_price - result.total_price) / days;
+        }
+    }
+    let parity =
+        contract.state.conversion_ratio * market.spot / contract.spec.spec.face_per_unit * 100.0;
+    let capability = match result.diagnostics.capability.status {
+        crate::diagnostics::CapabilityStatus::Supported => ModelCapability::Exact,
+        crate::diagnostics::CapabilityStatus::Approximation => ModelCapability::Approximate,
+        _ => ModelCapability::Unsupported,
+    };
+    let valuation = ConvertibleBondReport {
+        fair_value: None,
+        model_price: result.total_price,
+        parity,
+        premium: result.total_price - parity,
+        bond_floor: result.bond_floor,
+        equity_value: result.equity_value,
+        greeks: Greeks {
+            delta: ift_greeks.delta,
+            gamma: ift_greeks.gamma,
+            vega: ift_greeks.vega,
+            rho: ift_greeks.rho,
+            // Match the existing Greeks convention: derivative per unit hazard.
+            cs01: ift_greeks.omicron_credit,
+            theta,
+            key_rate_dv01: Vec::new(),
+        },
+        diagnostics: result.diagnostics.clone(),
+        parity_report: None,
+        capability,
+    };
+    Ok(AfvIftCbRiskReport {
+        valuation,
+        bond_floor_rho: ift_greeks.bond_floor_rho,
+        bond_floor_cs01: 1e-4 * ift_greeks.bond_floor_omicron,
+        ift_greeks,
+        pde_solves,
+    })
+}

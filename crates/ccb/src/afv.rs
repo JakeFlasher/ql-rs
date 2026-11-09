@@ -1568,7 +1568,16 @@ pub fn price_afv_pde_with_ift_greeks(
     config: &AfvPdeConfig,
     request: &DiagnosticsRequest,
 ) -> Result<AfvPdeIftGreeksReport, CbPricingError> {
-    let mut derivatives = ([0.0; 5], [0.0; 3], 0.0);
+    Ok(price_afv_pde_with_ift_greeks_and_bond_vega(contract, market, config, request)?.0)
+}
+
+pub(crate) fn price_afv_pde_with_ift_greeks_and_bond_vega(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    config: &AfvPdeConfig,
+    request: &DiagnosticsRequest,
+) -> Result<(AfvPdeIftGreeksReport, f64), CbPricingError> {
+    let mut derivatives = ([0.0; 5], [0.0; 4], 0.0);
     let pde_result = price_afv_pde_core(
         contract,
         market,
@@ -1585,18 +1594,21 @@ pub fn price_afv_pde_with_ift_greeks(
     {
         return Err(CbPricingError::NonFiniteResult);
     }
-    Ok(AfvPdeIftGreeksReport {
-        pde_result,
-        delta: v[0],
-        gamma,
-        vega: v[1],
-        rho: v[2],
-        omicron_credit: v[3],
-        upsilon_recovery: v[4],
-        bond_floor_delta: b[0],
-        bond_floor_rho: b[1],
-        bond_floor_omicron: b[2],
-    })
+    Ok((
+        AfvPdeIftGreeksReport {
+            pde_result,
+            delta: v[0],
+            gamma,
+            vega: v[1],
+            rho: v[2],
+            omicron_credit: v[3],
+            upsilon_recovery: v[4],
+            bond_floor_delta: b[0],
+            bond_floor_rho: b[2],
+            bond_floor_omicron: b[3],
+        },
+        b[1],
+    ))
 }
 
 pub fn price_afv_pde(
@@ -1618,7 +1630,7 @@ fn price_afv_pde_with_log_grid(
     price_afv_pde_core(contract, market, config, request, custom_log_grid, None)
 }
 
-type IftDerivatives = ([f64; 5], [f64; 3], f64);
+type IftDerivatives = ([f64; 5], [f64; 4], f64);
 
 fn price_afv_pde_core(
     contract: &ResolvedConvertibleBond,

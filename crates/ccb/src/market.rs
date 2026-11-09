@@ -9,12 +9,13 @@ use ql_time::Date;
 use ql_vol::{AdEssviSurface, AdSabrSmile, AdSviSmile};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum EquityVolSmileSource {
     Flat(f64),
-    Svi(AdSviSmile<f64>),
-    Sabr(AdSabrSmile<f64>),
+    Svi(#[serde(with = "svi_serde")] AdSviSmile<f64>),
+    Sabr(#[serde(with = "sabr_serde")] AdSabrSmile<f64>),
     Essvi {
+        #[serde(with = "essvi_serde")]
         surface: AdEssviSurface<f64>,
         expiry: f64,
     },
@@ -302,12 +303,14 @@ pub struct LiquiditySnapshot {
     pub quality_status: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConvertibleMarketSnapshot {
     pub valuation_date: Date,
     pub venue: Venue,
     pub currency: Currency,
+    #[serde(with = "discount_curve_serde")]
     pub discount_curve: DiscountCurve<f64>,
+    #[serde(with = "credit_curve_serde")]
     pub credit_curve: Option<SurvivalProbabilityCurve<f64>>,
     pub credit_recovery: Option<f64>,
     pub equity_surface: Option<EquityVolSnapshot>,
@@ -1633,5 +1636,128 @@ impl ConvertibleMarketSnapshot {
             reference_date: self.valuation_date,
             dividends: &self.dividends,
         }
+    }
+}
+
+mod discount_curve_serde {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(
+        curve: &DiscountCurve<f64>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        (&curve.reference_date, &curve.times, &curve.discounts).serialize(serializer)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<DiscountCurve<f64>, D::Error> {
+        let (date, times, discounts) = Deserialize::deserialize(deserializer)?;
+        DiscountCurve::try_new(date, times, discounts).map_err(serde::de::Error::custom)
+    }
+}
+
+mod credit_curve_serde {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(
+        curve: &Option<SurvivalProbabilityCurve<f64>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        curve
+            .as_ref()
+            .map(|c| (&c.reference_date, &c.pillar_times, &c.hazard_rates))
+            .serialize(serializer)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<SurvivalProbabilityCurve<f64>>, D::Error> {
+        let nodes: Option<(Date, Vec<f64>, Vec<f64>)> = Deserialize::deserialize(deserializer)?;
+        nodes
+            .map(|(date, times, hazards)| {
+                SurvivalProbabilityCurve::try_new(date, times, hazards)
+                    .map_err(serde::de::Error::custom)
+            })
+            .transpose()
+    }
+}
+
+mod svi_serde {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(
+        smile: &AdSviSmile<f64>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        [
+            smile.forward,
+            smile.expiry,
+            smile.a,
+            smile.b,
+            smile.rho,
+            smile.m,
+            smile.sigma,
+        ]
+        .serialize(serializer)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<AdSviSmile<f64>, D::Error> {
+        let [forward, expiry, a, b, rho, m, sigma] = Deserialize::deserialize(deserializer)?;
+        AdSviSmile::try_new(forward, expiry, a, b, rho, m, sigma).map_err(serde::de::Error::custom)
+    }
+}
+
+mod sabr_serde {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(
+        smile: &AdSabrSmile<f64>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        [
+            smile.forward,
+            smile.expiry,
+            smile.alpha,
+            smile.beta,
+            smile.rho,
+            smile.nu,
+        ]
+        .serialize(serializer)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<AdSabrSmile<f64>, D::Error> {
+        let [forward, expiry, alpha, beta, rho, nu] = Deserialize::deserialize(deserializer)?;
+        AdSabrSmile::try_new(forward, expiry, alpha, beta, rho, nu)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+mod essvi_serde {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(
+        surface: &AdEssviSurface<f64>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        surface
+            .slices
+            .iter()
+            .map(|s| [s.forward, s.expiry, s.theta, s.rho, s.psi])
+            .collect::<Vec<_>>()
+            .serialize(serializer)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<AdEssviSurface<f64>, D::Error> {
+        let slices: Vec<[f64; 5]> = Deserialize::deserialize(deserializer)?;
+        AdEssviSurface::try_new(
+            slices
+                .into_iter()
+                .map(|[forward, expiry, theta, rho, psi]| ql_vol::AdEssviSlice {
+                    forward,
+                    expiry,
+                    theta,
+                    rho,
+                    psi,
+                })
+                .collect(),
+        )
+        .map_err(serde::de::Error::custom)
     }
 }

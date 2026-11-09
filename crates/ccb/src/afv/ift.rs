@@ -552,9 +552,9 @@ impl Model<'_> {
 
 pub(super) struct Tangents {
     values: Vec<[f64; 5]>,
-    bonds: Vec<[f64; 3]>,
+    bonds: Vec<[f64; 4]>,
 }
-const BOND_LANES: [usize; 3] = [0, 2, 3];
+const BOND_LANES: [usize; 4] = [0, 1, 2, 3];
 impl Tangents {
     #[allow(clippy::too_many_arguments)]
     pub fn terminal(
@@ -571,7 +571,7 @@ impl Tangents {
     ) -> Result<Self, CbPricingError> {
         let mut result = Self {
             values: vec![[0.0; 5]; spots.len()],
-            bonds: vec![[0.0; 3]; spots.len()],
+            bonds: vec![[0.0; 4]; spots.len()],
         };
         for (i, s) in spots.iter().enumerate() {
             let spot = model.spot(*s);
@@ -694,8 +694,8 @@ impl Tangents {
         let mut rhs = vec![0.0; m];
         let mut solved = vec![0.0; m];
         let mut new_values = vec![[0.0; 5]; m];
-        let mut new_bonds = vec![[0.0; 3]; m];
-        for lane in 0..8 {
+        let mut new_bonds = vec![[0.0; 4]; m];
+        for lane in 0..9 {
             let is_bond = lane >= 5;
             let j = if is_bond { BOND_LANES[lane - 5] } else { lane };
             let old = if is_bond { bonds } else { values };
@@ -817,7 +817,7 @@ impl Tangents {
         }
         Ok(())
     }
-    pub fn result(&self, mid: usize) -> ([f64; 5], [f64; 3]) {
+    pub fn result(&self, mid: usize) -> ([f64; 5], [f64; 4]) {
         (self.values[mid], self.bonds[mid])
     }
 }

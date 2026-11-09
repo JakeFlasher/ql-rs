@@ -60566,3 +60566,333 @@ fn coupled_clause_partial_redemption_cash_recovery_and_conversion_limits() {
         result.total_price
     );
 }
+
+fn goal2_ift_fixture() -> (
+    ccb::ResolvedConvertibleBond,
+    ConvertibleMarketSnapshot,
+    AfvPdeConfig,
+) {
+    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut spec = fixture_spec();
+    spec.corporate_actions.clear();
+    spec.resets.clear();
+    spec.issuer_calls.clear();
+    spec.holder_puts.clear();
+    let contract = resolve_contract(
+        spec.validate().unwrap(),
+        &calendar,
+        Date::from_ymd(2024, 1, 3).unwrap(),
+        None,
+    )
+    .unwrap();
+    let mut market = fixture_market(0.27);
+    market.spot = 9.7;
+    market.equity_surface.as_mut().unwrap().spot = market.spot;
+    let config = AfvPdeConfig {
+        spot_nodes: 121,
+        time_steps: 120,
+        ..AfvPdeConfig::default()
+    };
+    (contract, market, config)
+}
+
+#[test]
+fn goal2_ift_joint_vol_hazard_recovers_parameters() {
+    let (contract, base, afv_config) = goal2_ift_fixture();
+    for absent_credit in [false, true] {
+        let mut market = base.clone();
+        if absent_credit {
+            market.credit_curve = None;
+        }
+        let mut target = ccb::apply_oas_shift(&market, 0.015, ccb::OasShiftMode::CreditOnly);
+        target.equity_surface.as_mut().unwrap().flat_volatility = 0.32;
+        let price = price_afv_pde(
+            &contract,
+            &target,
+            &afv_config,
+            &DiagnosticsRequest::default(),
+        )
+        .unwrap();
+        let config = ccb::AfvIftJointCalibrationConfig {
+            afv_config,
+            ..Default::default()
+        };
+        let report = ccb::calibrate_afv_joint_vol_hazard_with_ift(
+            &contract,
+            &market,
+            price.total_price,
+            price.bond_floor,
+            &config,
+        )
+        .unwrap();
+        assert!(
+            report.converged,
+            "price residual={}, floor residual={}, solves={}",
+            report.price_residual, report.bond_floor_residual, report.pde_solves
+        );
+        assert!(report.pde_solves < 10, "{}", report.pde_solves);
+        assert!(report.price_residual.abs() < 1e-6);
+        assert!(report.bond_floor_residual.abs() < 1e-6);
+        assert!((report.implied_volatility - 0.32).abs() < 1e-6);
+        assert!((report.hazard_spread_shift - 0.015).abs() < 1e-6);
+        assert_eq!(report.pde_solves, report.iterations + 1);
+        let json = serde_json::to_string(&report).unwrap();
+        let restored: ccb::AfvIftJointCalibrationReport = serde_json::from_str(&json).unwrap();
+        assert!((restored.implied_volatility - report.implied_volatility).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn goal2_ift_quote_lm_matches_finite_difference() {
+    let (contract, market, config) = goal2_ift_fixture();
+    for mode in [
+        ccb::OasShiftMode::CreditOnly,
+        ccb::OasShiftMode::ParallelRatesAndCredit,
+    ] {
+        for has_oas in [false, true] {
+            for convention in [
+                QuoteConvention::DirtyPrice,
+                QuoteConvention::CleanPrice,
+                QuoteConvention::Yield,
+            ] {
+                let shifted = ccb::apply_oas_shift(&market, 0.012, mode);
+                let mut candidate = shifted.clone();
+                candidate.equity_surface.as_mut().unwrap().flat_volatility = 0.32;
+                let quote_value = |m: &ConvertibleMarketSnapshot| {
+                    let p = price_afv_pde(&contract, m, &config, &DiagnosticsRequest::default())
+                        .unwrap();
+                    ccb::model_quote_value_with_market(&contract, m, p.total_price, convention)
+                        .unwrap()
+                };
+                let quote = |target, convention| CalibrationQuote {
+                    target,
+                    convention,
+                    bid: None,
+                    ask: None,
+                    weight: 1.0,
+                    stale: false,
+                    limit_hit: false,
+                };
+                let quotes = [
+                    if has_oas {
+                        quote(0.012, QuoteConvention::Oas)
+                    } else {
+                        quote(quote_value(&shifted), convention)
+                    },
+                    quote(quote_value(&candidate), convention),
+                ];
+                let objective = CbCalibrationObjective {
+                    oas_shift_mode: mode,
+                    ..Default::default()
+                };
+                let ift = CbCalibrator::calibrate_joint_oas_and_volatility_afv_ift(
+                    &contract, &market, config, &quotes, &objective,
+                )
+                .unwrap();
+                let fd = CbCalibrator::calibrate_joint_oas_and_volatility_lm(
+                    &contract,
+                    &market,
+                    ccb::CbModel::AfvPde(config),
+                    &quotes,
+                    &objective,
+                )
+                .unwrap();
+                assert!(ift.converged, "{mode:?} {convention:?} {has_oas}: {ift:?}");
+                assert!((ift.oas - fd.oas).abs() < 2e-5, "{ift:?} {fd:?}");
+                assert!(
+                    (ift.volatility - fd.volatility).abs() < 2e-5,
+                    "{ift:?} {fd:?}"
+                );
+                assert!(ift.residuals.iter().all(|r| r.abs() < 1e-6));
+                assert_eq!(ift.diagnostics.jacobian_rank, 2);
+                assert!(ift.diagnostics.message.contains("IFT"));
+            }
+        }
+    }
+}
+
+#[test]
+fn goal2_ift_risk_matches_bumps_and_counts_solves() {
+    let (contract, market, config) = goal2_ift_fixture();
+    let diagnostics = DiagnosticsRequest {
+        include_convergence: false,
+        ..Default::default()
+    };
+    let request = ccb::CbPricingRequest {
+        model: ccb::CbModel::AfvPde(config),
+        risk: ccb::RiskRequest {
+            spot_bump: 6.0 * config.log_half_width / (config.spot_nodes - 1) as f64,
+            vol_bump: 1e-4,
+            ..Default::default()
+        },
+        diagnostics,
+        clean_price: None,
+    };
+    let bumped = ccb::try_price_cb(&contract, &market, &request).unwrap();
+    for days in [None, Some(1.0)] {
+        let report =
+            ccb::evaluate_afv_ift_cb_risk(&contract, &market, &config, days, &diagnostics).unwrap();
+        assert_eq!(report.pde_solves, if days.is_some() { 2 } else { 1 });
+        assert_eq!(report.valuation.model_price, bumped.model_price);
+        let a = &report.valuation.greeks;
+        let b = &bumped.greeks;
+        for (name, x, y, tolerance) in [
+            ("delta", a.delta, b.delta, 0.05),
+            ("gamma", a.gamma, b.gamma, 0.2),
+            ("vega", a.vega, b.vega, 0.01),
+            ("rho", a.rho, b.rho, 0.01),
+            ("cs01", a.cs01, b.cs01, 0.01),
+        ] {
+            assert!(
+                (x - y).abs() <= tolerance * y.abs().max(1e-3),
+                "{name}: {x} vs {y}"
+            );
+        }
+        assert_eq!(a.theta, if days.is_some() { b.theta } else { 0.0 });
+        assert_eq!(report.bond_floor_rho, report.ift_greeks.bond_floor_rho);
+        assert_eq!(
+            report.bond_floor_cs01,
+            1e-4 * report.ift_greeks.bond_floor_omicron
+        );
+        assert!(a.key_rate_dv01.is_empty());
+    }
+    for days in [
+        0.0,
+        -1.0,
+        0.5,
+        f64::NAN,
+        f64::INFINITY,
+        f64::from(i32::MAX) + 1.0,
+    ] {
+        assert!(
+            ccb::evaluate_afv_ift_cb_risk(&contract, &market, &config, Some(days), &diagnostics)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn goal2_ift_joint_calibration_validates_inputs() {
+    let (contract, market, afv_config) = goal2_ift_fixture();
+    let base = ccb::AfvIftJointCalibrationConfig {
+        afv_config,
+        ..Default::default()
+    };
+    for (price, floor) in [
+        (f64::NAN, 90.0),
+        (100.0, f64::INFINITY),
+        (0.0, 90.0),
+        (100.0, -1.0),
+        (80.0, 90.0),
+    ] {
+        assert!(
+            ccb::calibrate_afv_joint_vol_hazard_with_ift(&contract, &market, price, floor, &base)
+                .is_err()
+        );
+    }
+    for config in [
+        ccb::AfvIftJointCalibrationConfig {
+            max_iterations: 0,
+            ..base
+        },
+        ccb::AfvIftJointCalibrationConfig {
+            tolerance: f64::NAN,
+            ..base
+        },
+        ccb::AfvIftJointCalibrationConfig {
+            tolerance: 0.0,
+            ..base
+        },
+        ccb::AfvIftJointCalibrationConfig {
+            initial_damping: -1.0,
+            ..base
+        },
+        ccb::AfvIftJointCalibrationConfig {
+            min_volatility: 0.0,
+            ..base
+        },
+        ccb::AfvIftJointCalibrationConfig {
+            max_volatility: 0.01,
+            ..base
+        },
+        ccb::AfvIftJointCalibrationConfig {
+            max_hazard_shift: -0.1,
+            ..base
+        },
+    ] {
+        assert!(
+            ccb::calibrate_afv_joint_vol_hazard_with_ift(&contract, &market, 100.0, 90.0, &config)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn goal2_ift_market_serialization_preserves_smiles_and_validates_curves() {
+    let (_, base, _) = goal2_ift_fixture();
+    let smiles = [
+        ccb::EquityVolSmileSource::Flat(0.3),
+        ccb::EquityVolSmileSource::Svi(
+            ql_vol::AdSviSmile::try_new(10.0, 1.0, 0.02, 0.1, -0.2, 0.0, 0.3).unwrap(),
+        ),
+        ccb::EquityVolSmileSource::Sabr(
+            ql_vol::AdSabrSmile::try_new(10.0, 1.0, 0.3, 1.0, -0.2, 0.4).unwrap(),
+        ),
+        ccb::EquityVolSmileSource::Essvi {
+            surface: ql_vol::AdEssviSurface::try_new(vec![ql_vol::AdEssviSlice {
+                forward: 10.0,
+                expiry: 1.0,
+                theta: 0.09,
+                rho: -0.2,
+                psi: 0.1,
+            }])
+            .unwrap(),
+            expiry: 1.0,
+        },
+    ];
+    for smile in smiles {
+        let mut market = base.clone();
+        market.equity_smile = Some(smile);
+        let json = serde_json::to_string(&market).unwrap();
+        let restored: ConvertibleMarketSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, market);
+    }
+    let mut invalid = serde_json::to_value(&base).unwrap();
+    invalid["discount_curve"][2][0] = serde_json::json!(-1.0);
+    assert!(serde_json::from_value::<ConvertibleMarketSnapshot>(invalid).is_err());
+}
+
+#[test]
+fn goal2_ift_joint_calibration_initial_solution_and_missing_credit() {
+    let (contract, mut market, afv_config) = goal2_ift_fixture();
+    market.credit_curve = None;
+    let active = ccb::apply_oas_shift(&market, 0.0, ccb::OasShiftMode::CreditOnly);
+    let target = price_afv_pde(
+        &contract,
+        &active,
+        &afv_config,
+        &DiagnosticsRequest::default(),
+    )
+    .unwrap();
+    let config = ccb::AfvIftJointCalibrationConfig {
+        afv_config,
+        ..Default::default()
+    };
+    let report = ccb::calibrate_afv_joint_vol_hazard_with_ift(
+        &contract,
+        &market,
+        target.total_price,
+        target.bond_floor,
+        &config,
+    )
+    .unwrap();
+    assert!(report.converged);
+    assert_eq!(report.iterations, 0);
+    assert_eq!(report.pde_solves, 1);
+    assert!(report.calibrated_market.credit_curve.is_some());
+    assert!(report.ift_report.omicron_credit.abs() > 1e-6);
+    assert!(report.ift_report.bond_floor_omicron.abs() > 1e-6);
+    let json = serde_json::to_string(&report).unwrap();
+    let restored: ccb::AfvIftJointCalibrationReport = serde_json::from_str(&json).unwrap();
+    assert_eq!(restored.calibrated_market, report.calibrated_market);
+}
