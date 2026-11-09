@@ -3193,3 +3193,502 @@ pub fn step_up_convertible_greeks_dual6(
         ],
     )
 }
+
+pub(crate) fn validated_crr_step<T: Real>(carry: T, vol: T, dt: T) -> (T, T, T) {
+    let growth = (carry * dt).exp();
+    if vol.val() == 0.0 {
+        return (growth, growth, T::from_f64(0.5));
+    }
+    let up = (vol * dt.sqrt()).exp();
+    let down = T::one() / up;
+    let p = (growth - down) / (up - down);
+    assert!(
+        p.val().is_finite() && (0.0..=1.0).contains(&p.val()),
+        "CRR probability outside [0, 1]; refine the time grid"
+    );
+    (up, down, p)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoticePeriodConvertibleSpec<T: Real = f64> {
+    pub bond: ConvertibleBondSpec<T>,
+    pub notice_period: T,
+    pub soft_call_trigger_spot: T,
+    /// One known cash dividend, in years from valuation.
+    pub dividend_time: Option<T>,
+    pub dividend_amount: T,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoticePeriodConvertibleReport<T: Real = f64> {
+    pub total_price: T,
+    pub bond_floor: T,
+    pub equity_option_value: T,
+    pub european_notice_price: T,
+    pub early_conversion_premium: T,
+}
+
+fn validate_notice_spec<T: Real>(spec: &NoticePeriodConvertibleSpec<T>) {
+    let b = &spec.bond;
+    for value in [
+        b.spot,
+        b.face_value,
+        b.maturity,
+        b.conversion_ratio,
+        spec.soft_call_trigger_spot,
+    ] {
+        assert!(
+            value.val().is_finite() && value.val() > 0.0,
+            "spot, principal, maturity, conversion ratio and trigger must be positive"
+        );
+    }
+    for value in [b.rate, b.div_yield] {
+        assert!(value.val().is_finite(), "rates must be finite");
+    }
+    for value in [
+        b.credit_spread,
+        b.vol,
+        b.coupon_rate,
+        spec.notice_period,
+        spec.dividend_amount,
+    ] {
+        assert!(
+            value.val().is_finite() && value.val() >= 0.0,
+            "spread, volatility, coupon, notice period and dividend must be non-negative"
+        );
+    }
+    for value in [b.call_price, b.put_price].into_iter().flatten() {
+        assert!(
+            value.val().is_finite() && value.val() >= 0.0,
+            "exercise prices must be finite and non-negative"
+        );
+    }
+    let mut previous = 0.0;
+    for time in &b.coupon_times {
+        assert!(
+            time.val().is_finite() && time.val() > previous && time.val() <= b.maturity.val(),
+            "coupon dates must increase within maturity"
+        );
+        previous = time.val();
+    }
+    if let Some(time) = spec.dividend_time {
+        assert!(
+            time.val().is_finite() && time.val() > 0.0 && time.val() < b.maturity.val(),
+            "dividend date must lie inside maturity"
+        );
+    } else {
+        assert!(
+            spec.dividend_amount.val() == 0.0,
+            "dividend amount requires a date"
+        );
+    }
+}
+
+fn notice_conversion<T: Real>(spot: T, ratio: T, continuation: (T, T)) -> (T, T) {
+    let conversion = spot * ratio;
+    if conversion.val() > continuation.0.val() {
+        (conversion, T::zero())
+    } else {
+        continuation
+    }
+}
+
+/// Roll back a dividend-free segment, retaining the TF cash component.
+fn notice_segment<T: Real>(
+    spec: &NoticePeriodConvertibleSpec<T>,
+    spot: T,
+    start: T,
+    end: T,
+    steps: usize,
+    terminal: &mut dyn FnMut(T, T) -> (T, T),
+    exercise: &mut dyn FnMut(T, T, (T, T)) -> (T, T),
+) -> (T, T) {
+    let b = &spec.bond;
+    let dt = (end - start) / steps as f64;
+    let (u, d, p) = validated_crr_step(b.rate - b.div_yield, b.vol, dt);
+    let q = T::one() - p;
+    let rf = (-b.rate * dt).exp();
+    let credit = (-(b.rate + b.credit_spread) * dt).exp();
+    let mut coupons = vec![T::zero(); steps + 1];
+    let mut previous = T::zero();
+    for &time in &b.coupon_times {
+        if time.val() > start.val() + 1e-12 && time.val() <= end.val() + 1e-12 {
+            let k = (((time - start) / dt).val().round() as usize).clamp(1, steps);
+            coupons[k] += b.face_value * b.coupon_rate * (time - previous);
+        }
+        previous = time;
+    }
+    let mut v = vec![(T::zero(), T::zero()); steps + 1];
+    for (j, value) in v.iter_mut().enumerate() {
+        let s = spot * u.powf((steps - j) as f64) * d.powf(j as f64);
+        *value = terminal(s, coupons[steps]);
+    }
+    for k in (0..steps).rev() {
+        for j in 0..=k {
+            let cash = credit * (p * v[j].1 + q * v[j + 1].1);
+            let equity = rf * (p * (v[j].0 - v[j].1) + q * (v[j + 1].0 - v[j + 1].1));
+            let s = spot * u.powf((k - j) as f64) * d.powf(j as f64);
+            let value = exercise(
+                s,
+                start + dt * k as f64,
+                (cash + equity + coupons[k], cash + coupons[k]),
+            );
+            assert!(
+                value.0.val().is_finite() && value.1.val().is_finite(),
+                "non-finite notice lattice value"
+            );
+            v[j] = value;
+        }
+    }
+    v[0]
+}
+
+// Splitting at the actual dividend date preserves the cash jump and the
+// pre-dividend American decision, rather than replacing notice with a European call.
+fn notice_window<T: Real>(
+    spec: &NoticePeriodConvertibleSpec<T>,
+    spot: T,
+    start: T,
+    end: T,
+    steps: usize,
+    american: bool,
+) -> (T, T) {
+    let b = &spec.bond;
+    let call = b.call_price.expect("notice requires a call price");
+    if end.val() <= start.val() + 1e-12 {
+        return notice_conversion(spot, b.conversion_ratio, (call, call));
+    }
+    let split = spec
+        .dividend_time
+        .filter(|t| t.val() > start.val() + 1e-12 && t.val() <= end.val() + 1e-12);
+    let stop = split.unwrap_or(end);
+    let mut terminal = |s: T, coupon: T| {
+        if split.is_some() {
+            let mut after = notice_window(
+                spec,
+                (s - spec.dividend_amount).max_val(T::zero()),
+                stop,
+                end,
+                steps,
+                american,
+            );
+            after.0 += coupon;
+            after.1 += coupon;
+            if american {
+                notice_conversion(s, b.conversion_ratio, after)
+            } else {
+                after
+            }
+        } else {
+            notice_conversion(s, b.conversion_ratio, (call + coupon, call + coupon))
+        }
+    };
+    let mut exercise = |s, _, value| {
+        if american {
+            notice_conversion(s, b.conversion_ratio, value)
+        } else {
+            value
+        }
+    };
+    notice_segment(spec, spot, start, stop, steps, &mut terminal, &mut exercise)
+}
+
+fn notice_main<T: Real>(
+    spec: &NoticePeriodConvertibleSpec<T>,
+    spot: T,
+    start: T,
+    main_steps: usize,
+    notice_steps: usize,
+    american_notice: bool,
+) -> (T, T) {
+    let b = &spec.bond;
+    let split = spec.dividend_time.filter(|t| t.val() > start.val() + 1e-12);
+    let end = split.unwrap_or(b.maturity);
+    let steps = (((end - start) / b.maturity).val() * main_steps as f64)
+        .ceil()
+        .max(1.0) as usize;
+    let mut terminal = |s: T, coupon: T| {
+        let mut value = if split.is_some() {
+            notice_main(
+                spec,
+                (s - spec.dividend_amount).max_val(T::zero()),
+                end,
+                main_steps,
+                notice_steps,
+                american_notice,
+            )
+        } else {
+            (b.face_value, b.face_value)
+        };
+        value.0 += coupon;
+        value.1 += coupon;
+        notice_conversion(s, b.conversion_ratio, value)
+    };
+    let mut exercise = |s: T, time: T, mut value: (T, T)| {
+        if b.call_price.is_some() && s.val() >= spec.soft_call_trigger_spot.val() {
+            let expiry = (time + spec.notice_period).min_val(b.maturity);
+            let ceiling = notice_window(spec, s, time, expiry, notice_steps, american_notice);
+            if ceiling.0.val() < value.0.val() {
+                value = ceiling;
+            }
+        }
+        if let Some(put) = b.put_price
+            && put.val() > value.0.val()
+        {
+            value = (put, put);
+        }
+        notice_conversion(s, b.conversion_ratio, value)
+    };
+    notice_segment(spec, spot, start, end, steps, &mut terminal, &mut exercise)
+}
+
+/// American notice-period conversion tree with an exact-date cash-dividend jump.
+/// Segment trees recombine; the dividend creates separate continuation subtrees.
+/// Panics on invalid terms or a time grid admitting CRR arbitrage.
+pub fn price_convertible_bond_with_notice_shout<T: Real>(
+    spec: &NoticePeriodConvertibleSpec<T>,
+    main_steps: usize,
+    notice_substeps: usize,
+) -> NoticePeriodConvertibleReport<T> {
+    validate_notice_spec(spec);
+    assert!(
+        main_steps > 0 && notice_substeps > 0,
+        "tree steps must be positive"
+    );
+    let (total_price, bond_floor) = notice_main(
+        spec,
+        spec.bond.spot,
+        T::zero(),
+        main_steps,
+        notice_substeps,
+        true,
+    );
+    let european_notice_price = notice_main(
+        spec,
+        spec.bond.spot,
+        T::zero(),
+        main_steps,
+        notice_substeps,
+        false,
+    )
+    .0;
+    NoticePeriodConvertibleReport {
+        total_price,
+        bond_floor,
+        equity_option_value: total_price - bond_floor,
+        european_notice_price,
+        early_conversion_premium: total_price - european_notice_price,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExchangeableBondPledgeTreeSpec<T: Real = f64> {
+    pub bond: ConvertibleBondSpec<T>,
+    pub pledged_shares: T,
+    pub escrow_cash: T,
+    pub maintenance_coverage: T,
+    pub replenishment_coverage: T,
+    pub replenishment_probability: T,
+    /// Cash dividend is paid at this lattice step and retained in escrow.
+    pub dividend_step: Option<usize>,
+    pub dividend_amount: T,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExchangeableBondPledgeTreeReport<T: Real = f64> {
+    pub total_price: T,
+    pub bond_floor: T,
+    pub equity_option_value: T,
+    pub liquidation_probability: T,
+    pub expected_replenishment_pv: T,
+}
+
+struct PledgeTree<'a, T: Real> {
+    spec: &'a ExchangeableBondPledgeTreeSpec<T>,
+    steps: usize,
+    dt: T,
+    up: T,
+    down: T,
+    probability: T,
+    coupons: Vec<T>,
+}
+
+impl<T: Real> PledgeTree<'_, T> {
+    // The strike and escrow are path-dependent. Do not merge equal equity nodes
+    // with different collateral histories.
+    fn node(&self, k: usize, mut spot: T, mut strike: T, mut cash: T) -> [T; 4] {
+        let s = self.spec;
+        let b = &s.bond;
+        let pre_div_conversion = b.face_value / strike * spot;
+        if s.dividend_step == Some(k) {
+            assert!(
+                spot.val() > s.dividend_amount.val(),
+                "dividend must remain below stock price on every path"
+            );
+            let after = spot - s.dividend_amount;
+            strike *= after / spot;
+            cash += s.pledged_shares * s.dividend_amount;
+            spot = after;
+        }
+        let collateral = s.pledged_shares * spot + cash;
+        let margin = collateral.val() < (s.maintenance_coverage * b.face_value).val();
+        let survival = if margin {
+            s.replenishment_probability
+        } else {
+            T::one()
+        };
+        let liquidation = collateral.min_val(b.face_value);
+        if survival.val() == 0.0 {
+            return [liquidation, liquidation, T::one(), T::zero()];
+        }
+        let topup = if margin {
+            (s.replenishment_coverage * b.face_value - collateral).max_val(T::zero())
+        } else {
+            T::zero()
+        };
+        cash += topup;
+        let conversion = b.face_value / strike * spot;
+        let mut value = if k == self.steps {
+            [b.face_value, b.face_value, T::zero(), T::zero()]
+        } else {
+            let rf = (-b.rate * self.dt).exp();
+            let credit = (-(b.rate + b.credit_spread) * self.dt).exp();
+            let future_cash = cash * (b.rate * self.dt).exp();
+            let up = self.node(k + 1, spot * self.up, strike, future_cash);
+            let down = self.node(k + 1, spot * self.down, strike, future_cash);
+            let p = self.probability;
+            let q = T::one() - p;
+            let bond = credit * (p * up[1] + q * down[1]);
+            let total = bond + rf * (p * (up[0] - up[1]) + q * (down[0] - down[1]));
+            [
+                total,
+                bond,
+                p * up[2] + q * down[2],
+                rf * (p * up[3] + q * down[3]),
+            ]
+        };
+        value[0] += self.coupons[k];
+        value[1] += self.coupons[k];
+        if let Some(call) = b.call_price {
+            let ceiling = call.max_val(conversion);
+            if value[0].val() > ceiling.val() {
+                value = [
+                    ceiling,
+                    if conversion.val() >= call.val() {
+                        T::zero()
+                    } else {
+                        call
+                    },
+                    T::zero(),
+                    T::zero(),
+                ];
+            }
+        }
+        if let Some(put) = b.put_price
+            && put.val() > value[0].val()
+        {
+            value = [put, put, T::zero(), T::zero()];
+        }
+        if conversion.val() > value[0].val() {
+            value = [conversion, T::zero(), T::zero(), T::zero()];
+        }
+        value[3] += topup;
+        let failure = T::one() - survival;
+        value[0] = survival * value[0] + failure * liquidation;
+        value[1] = survival * value[1] + failure * liquidation;
+        value[2] = survival * value[2] + failure;
+        value[3] *= survival;
+        if s.dividend_step == Some(k) && pre_div_conversion.val() > value[0].val() {
+            value = [pre_div_conversion, T::zero(), T::zero(), T::zero()];
+        }
+        assert!(
+            value.iter().all(|v| v.val().is_finite()),
+            "non-finite pledge tree value"
+        );
+        value
+    }
+}
+
+/// Path-dependent collateral tree. Escrow top-ups survive into subsequent nodes;
+/// failed replenishment absorbs into collateral liquidation. The exact tree is
+/// exponential and limited to 20 steps, rather than silently merging histories.
+/// Panics on invalid inputs or a grid admitting CRR arbitrage.
+pub fn price_exchangeable_bond_pledge_tree<T: Real>(
+    spec: &ExchangeableBondPledgeTreeSpec<T>,
+    steps: usize,
+) -> ExchangeableBondPledgeTreeReport<T> {
+    assert!(
+        (1..=20).contains(&steps),
+        "exact collateral tree requires 1..=20 steps"
+    );
+    validate_notice_spec(&NoticePeriodConvertibleSpec {
+        bond: spec.bond.clone(),
+        notice_period: T::zero(),
+        soft_call_trigger_spot: spec.bond.spot,
+        dividend_time: None,
+        dividend_amount: T::zero(),
+    });
+    for value in [spec.pledged_shares, spec.escrow_cash, spec.dividend_amount] {
+        assert!(
+            value.val().is_finite() && value.val() >= 0.0,
+            "collateral and dividends must be non-negative"
+        );
+    }
+    assert!(
+        spec.maintenance_coverage.val().is_finite()
+            && spec.maintenance_coverage.val() > 0.0
+            && spec.replenishment_coverage.val().is_finite()
+            && spec.replenishment_coverage.val() >= spec.maintenance_coverage.val(),
+        "replenishment coverage must be at least positive maintenance coverage"
+    );
+    assert!(
+        spec.replenishment_probability.val().is_finite()
+            && (0.0..=1.0).contains(&spec.replenishment_probability.val()),
+        "replenishment probability must be in [0, 1]"
+    );
+    assert!(
+        spec.dividend_step.is_none_or(|k| k > 0 && k <= steps),
+        "dividend step must lie in the tree"
+    );
+    assert!(
+        spec.dividend_step.is_some() || spec.dividend_amount.val() == 0.0,
+        "dividend amount requires a step"
+    );
+    let b = &spec.bond;
+    let dt = b.maturity / steps as f64;
+    let (up, down, probability) = validated_crr_step(b.rate - b.div_yield, b.vol, dt);
+    let mut coupons = vec![T::zero(); steps + 1];
+    let mut previous = T::zero();
+    for &time in &b.coupon_times {
+        let k = ((time / dt).val().round() as usize).clamp(1, steps);
+        coupons[k] += b.face_value * b.coupon_rate * (time - previous);
+        previous = time;
+    }
+    let tree = PledgeTree {
+        spec,
+        steps,
+        dt,
+        up,
+        down,
+        probability,
+        coupons,
+    };
+    let [
+        total_price,
+        bond_floor,
+        liquidation_probability,
+        expected_replenishment_pv,
+    ] = tree.node(
+        0,
+        b.spot,
+        b.face_value / b.conversion_ratio,
+        spec.escrow_cash,
+    );
+    ExchangeableBondPledgeTreeReport {
+        total_price,
+        bond_floor,
+        equity_option_value: total_price - bond_floor,
+        liquidation_probability,
+        expected_replenishment_pv,
+    }
+}

@@ -357,3 +357,274 @@ fn cat_bond_high_severity_threshold_stays_finite_for_f64_and_dual() {
     assert!(vd.price.val().is_finite() && vd.price.val() >= 0.0);
     assert!(vd.attachment_prob.val().is_finite() && vd.exhaustion_prob.val().is_finite());
 }
+
+fn coupled_coco_spec<T: Real>(spot: T) -> CoupledCoCoMandatoryLatticeSpec<T> {
+    CoupledCoCoMandatoryLatticeSpec {
+        spot,
+        face_value: T::from_f64(100.0),
+        maturity: T::one(),
+        rate: T::from_f64(0.03),
+        div_yield: T::zero(),
+        credit_spread: T::zero(),
+        vol: T::from_f64(0.2),
+        coupon_rate: T::from_f64(0.05),
+        coupon_times: vec![T::from_f64(0.5), T::one()],
+        initial_cet1_ratio: T::from_f64(0.14),
+        cet1_equity_beta: T::one(),
+        cet1_drift: T::zero(),
+        mda_threshold: T::from_f64(0.09),
+        cet1_trigger: T::from_f64(0.06),
+        ponv_declared: false,
+        trigger_payoff: CocoTriggerPayoff::EquityConversion {
+            conversion_price: T::from_f64(8.0),
+        },
+        lower_strike: T::from_f64(9.0),
+        upper_strike: T::from_f64(12.0),
+        collar: MandatoryLatticeCollar::Decs,
+    }
+}
+
+#[test]
+fn coupled_coco_absorption_mda_collar_and_ad() {
+    let spec = coupled_coco_spec(10.0);
+    let result = price_coupled_coco_mandatory_lattice(&spec, 40);
+    assert!((0.0..=1.0).contains(&result.trigger_probability));
+    assert!(result.total_price > 0.0);
+    assert!(
+        (result.total_price
+            - result.coupon_pv
+            - result.trigger_settlement_pv
+            - result.terminal_conversion_pv)
+            .abs()
+            < 1e-12
+    );
+    let mut absorbed = spec.clone();
+    absorbed.ponv_declared = true;
+    absorbed.spot = 4.0;
+    let r = price_coupled_coco_mandatory_lattice(&absorbed, 40);
+    assert_eq!(r.total_price, 50.0);
+    assert_eq!(r.trigger_probability, 1.0);
+    assert_eq!(r.coupon_pv, 0.0);
+    absorbed.trigger_payoff = CocoTriggerPayoff::WriteDown {
+        recovery_fraction: 0.25,
+    };
+    assert_eq!(
+        price_coupled_coco_mandatory_lattice(&absorbed, 40).total_price,
+        25.0
+    );
+
+    let mut deterministic = spec.clone();
+    deterministic.vol = 0.0;
+    deterministic.rate = 0.0;
+    deterministic.cet1_equity_beta = 0.0;
+    deterministic.initial_cet1_ratio = 0.08;
+    let r = price_coupled_coco_mandatory_lattice(&deterministic, 4);
+    assert_eq!(r.total_price, 100.0);
+    assert_eq!(r.coupon_pv, 0.0);
+    assert_eq!(r.cancelled_coupon_pv, 5.0);
+    deterministic.coupon_rate = 0.0;
+    deterministic.initial_cet1_ratio = 0.14;
+    for (spot, decs, percs) in [
+        (4.5, 50.0, 50.0),
+        (10.0, 100.0, 1000.0 / 9.0),
+        (18.0, 150.0, 1200.0 / 9.0),
+    ] {
+        deterministic.spot = spot;
+        deterministic.collar = MandatoryLatticeCollar::Decs;
+        assert!(
+            (price_coupled_coco_mandatory_lattice(&deterministic, 4).total_price - decs).abs()
+                < 1e-12
+        );
+        deterministic.collar = MandatoryLatticeCollar::Percs;
+        assert!(
+            (price_coupled_coco_mandatory_lattice(&deterministic, 4).total_price - percs).abs()
+                < 1e-12
+        );
+    }
+    let dual = coupled_coco_spec(Dual::<1>::variable(10.0, 0));
+    let ad = price_coupled_coco_mandatory_lattice(&dual, 40).total_price;
+    let bump = 1e-4;
+    let fd = (price_coupled_coco_mandatory_lattice(&coupled_coco_spec(10.0 + bump), 40)
+        .total_price
+        - price_coupled_coco_mandatory_lattice(&coupled_coco_spec(10.0 - bump), 40).total_price)
+        / (2.0 * bump);
+    assert!((ad.val() - result.total_price).abs() < 1e-10);
+    assert!((ad.d[0] - fd).abs() < 1e-7);
+}
+
+fn notice_bond<T: Real>(spot: T) -> ConvertibleBondSpec<T> {
+    ConvertibleBondSpec {
+        spot,
+        conversion_ratio: T::from_f64(10.0),
+        face_value: T::from_f64(100.0),
+        coupon_rate: T::zero(),
+        coupon_times: vec![],
+        maturity: T::one(),
+        rate: T::zero(),
+        div_yield: T::zero(),
+        credit_spread: T::zero(),
+        vol: T::from_f64(0.2),
+        call_price: Some(T::from_f64(100.0)),
+        put_price: None,
+    }
+}
+
+#[test]
+fn notice_shout_pre_dividend_protection_and_zero_notice_limit() {
+    let spec = NoticePeriodConvertibleSpec {
+        bond: notice_bond(12.0),
+        notice_period: 0.5,
+        soft_call_trigger_spot: 11.0,
+        dividend_time: Some(0.25),
+        dividend_amount: 2.0,
+    };
+    let r = price_convertible_bond_with_notice_shout(&spec, 12, 8);
+    assert!(r.total_price >= 120.0 - 1e-10);
+    assert!(r.early_conversion_premium >= -1e-10);
+    assert!(r.bond_floor >= 0.0 && r.bond_floor <= r.total_price);
+    let mut zero = spec.clone();
+    zero.notice_period = 0.0;
+    zero.dividend_time = None;
+    zero.dividend_amount = 0.0;
+    let r = price_convertible_bond_with_notice_shout(&zero, 12, 8);
+    assert!((r.total_price - 120.0).abs() < 1e-10);
+    assert_eq!(r.early_conversion_premium, 0.0);
+    zero.bond.call_price = None;
+    let r = price_convertible_bond_with_notice_shout(&zero, 12, 8);
+    let baseline = price_convertible_bond_tf(&zero.bond, 12);
+    assert!((r.total_price - baseline.0).abs() < 1e-10);
+}
+
+#[test]
+fn notice_and_pledge_dual_derivatives_and_collateral_limits() {
+    fn notice<T: Real>(spot: T) -> NoticePeriodConvertibleSpec<T> {
+        NoticePeriodConvertibleSpec {
+            bond: notice_bond(spot),
+            notice_period: T::from_f64(0.3),
+            soft_call_trigger_spot: T::from_f64(11.0),
+            dividend_time: Some(T::from_f64(0.25)),
+            dividend_amount: T::from_f64(0.5),
+        }
+    }
+    fn pledge<T: Real>(spot: T) -> ExchangeableBondPledgeTreeSpec<T> {
+        let mut bond = notice_bond(spot);
+        bond.call_price = None;
+        ExchangeableBondPledgeTreeSpec {
+            bond,
+            pledged_shares: T::from_f64(12.0),
+            escrow_cash: T::from_f64(10.0),
+            maintenance_coverage: T::from_f64(1.3),
+            replenishment_coverage: T::from_f64(1.5),
+            replenishment_probability: T::from_f64(0.8),
+            dividend_step: Some(2),
+            dividend_amount: T::from_f64(0.3),
+        }
+    }
+    let bump = 1e-4;
+    let ad = price_convertible_bond_with_notice_shout(&notice(Dual::<1>::variable(10.3, 0)), 8, 4)
+        .total_price;
+    let fd = (price_convertible_bond_with_notice_shout(&notice(10.3 + bump), 8, 4).total_price
+        - price_convertible_bond_with_notice_shout(&notice(10.3 - bump), 8, 4).total_price)
+        / (2.0 * bump);
+    assert!((ad.d[0] - fd).abs() < 1e-6);
+    let ad =
+        price_exchangeable_bond_pledge_tree(&pledge(Dual::<1>::variable(10.3, 0)), 6).total_price;
+    let fd = (price_exchangeable_bond_pledge_tree(&pledge(10.3 + bump), 6).total_price
+        - price_exchangeable_bond_pledge_tree(&pledge(10.3 - bump), 6).total_price)
+        / (2.0 * bump);
+    assert!((ad.d[0] - fd).abs() < 1e-6);
+    let mut spec = pledge(5.0);
+    spec.pledged_shares = 10.0;
+    spec.escrow_cash = 0.0;
+    spec.replenishment_probability = 0.0;
+    let liquidation = price_exchangeable_bond_pledge_tree(&spec, 6);
+    assert_eq!(liquidation.total_price, 50.0);
+    assert_eq!(liquidation.liquidation_probability, 1.0);
+    spec.replenishment_probability = 1.0;
+    let rescued = price_exchangeable_bond_pledge_tree(&spec, 6);
+    assert!(rescued.total_price >= liquidation.total_price);
+    assert_eq!(rescued.liquidation_probability, 0.0);
+    assert!(rescued.expected_replenishment_pv >= 100.0);
+    spec.pledged_shares = 1000.0;
+    spec.dividend_step = None;
+    spec.dividend_amount = 0.0;
+    let safe = price_exchangeable_bond_pledge_tree(&spec, 6);
+    assert!((safe.total_price - price_convertible_bond_tf(&spec.bond, 6).0).abs() < 1e-10);
+    assert_eq!(safe.expected_replenishment_pv, 0.0);
+}
+
+#[test]
+fn notice_american_premium_and_terminal_coupon_entitlement() {
+    let mut spec = NoticePeriodConvertibleSpec {
+        bond: notice_bond(10.0),
+        notice_period: 1.0,
+        soft_call_trigger_spot: 0.1,
+        dividend_time: Some(0.5),
+        dividend_amount: 2.0,
+    };
+    spec.bond.vol = 0.6;
+    let r = price_convertible_bond_with_notice_shout(&spec, 20, 16);
+    assert!(r.early_conversion_premium > 0.01, "{r:?}");
+    assert!(r.total_price >= r.european_notice_price);
+    spec.bond.call_price = None;
+    spec.bond.coupon_rate = 0.1;
+    spec.bond.coupon_times = vec![1.0];
+    spec.dividend_time = None;
+    spec.dividend_amount = 0.0;
+    let r = price_convertible_bond_with_notice_shout(&spec, 20, 16);
+    assert!((r.total_price - price_convertible_bond_tf(&spec.bond, 20).0).abs() < 1e-10);
+
+    let pledge = ExchangeableBondPledgeTreeSpec {
+        bond: spec.bond,
+        pledged_shares: 10_000.0,
+        escrow_cash: 0.0,
+        maintenance_coverage: 1.3,
+        replenishment_coverage: 1.5,
+        replenishment_probability: 1.0,
+        dividend_step: None,
+        dividend_amount: 0.0,
+    };
+    assert!(
+        (price_exchangeable_bond_pledge_tree(&pledge, 8).total_price
+            - price_convertible_bond_tf(&pledge.bond, 8).0)
+            .abs()
+            < 1e-10
+    );
+}
+
+#[test]
+fn new_security_trees_reject_nonfinite_inputs_and_arbitrage_grids() {
+    let mut coco = coupled_coco_spec(10.0);
+    coco.cet1_drift = f64::NAN;
+    assert!(std::panic::catch_unwind(|| price_coupled_coco_mandatory_lattice(&coco, 10)).is_err());
+    let mut notice = NoticePeriodConvertibleSpec {
+        bond: notice_bond(10.0),
+        notice_period: 0.1,
+        soft_call_trigger_spot: 13.0,
+        dividend_time: None,
+        dividend_amount: 0.0,
+    };
+    notice.bond.vol = 0.001;
+    notice.bond.rate = 1.0;
+    assert!(
+        std::panic::catch_unwind(|| price_convertible_bond_with_notice_shout(&notice, 2, 2))
+            .is_err()
+    );
+    notice.bond.spot = f64::INFINITY;
+    assert!(
+        std::panic::catch_unwind(|| price_convertible_bond_with_notice_shout(&notice, 2, 2))
+            .is_err()
+    );
+    let pledge = ExchangeableBondPledgeTreeSpec {
+        bond: notice_bond(10.0),
+        pledged_shares: -1.0,
+        escrow_cash: 0.0,
+        maintenance_coverage: 1.3,
+        replenishment_coverage: 1.5,
+        replenishment_probability: 1.0,
+        dividend_step: None,
+        dividend_amount: 0.0,
+    };
+    assert!(std::panic::catch_unwind(|| price_exchangeable_bond_pledge_tree(&pledge, 2)).is_err());
+    assert!(std::panic::catch_unwind(|| price_exchangeable_bond_pledge_tree(&pledge, 21)).is_err());
+}

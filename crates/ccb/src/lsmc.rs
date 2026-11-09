@@ -191,6 +191,116 @@ impl Default for LsmcConfig {
     }
 }
 
+/// Parameters for the backward issuer/holder reset policy.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LsmcBackwardResetGameConfig {
+    pub base_config: LsmcConfig,
+    /// Issuer dilution cost per unit of additional option value, in [0, 2].
+    pub issuer_dilution_cost_weight: f64,
+    /// Forward training dispersion probability, in [0, 1].
+    pub exploratory_reset_probability: f64,
+    /// Minimum put-counter progress outside the defense window, in [0, 1].
+    pub min_put_counter_progress_for_reset: f64,
+}
+
+impl Default for LsmcBackwardResetGameConfig {
+    fn default() -> Self {
+        Self {
+            base_config: LsmcConfig::default(),
+            issuer_dilution_cost_weight: 0.65,
+            exploratory_reset_probability: 0.35,
+            min_put_counter_progress_for_reset: 0.4,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LsmcBackwardResetGameReport {
+    pub base_report: CbPriceReport,
+    pub unreset_price: f64,
+    pub backward_reset_uplift: f64,
+    pub expected_reset_count: f64,
+    pub put_exercise_probability_without_reset: f64,
+    pub put_exercise_probability_with_reset: f64,
+    pub conversion_probability_with_reset: f64,
+}
+
+pub fn evaluate_lsmc_backward_reset_game(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    config: &LsmcBackwardResetGameConfig,
+) -> Result<LsmcBackwardResetGameReport, CbPricingError> {
+    for (value, upper, name) in [
+        (
+            config.issuer_dilution_cost_weight,
+            2.0,
+            "issuer dilution cost",
+        ),
+        (
+            config.exploratory_reset_probability,
+            1.0,
+            "exploratory reset probability",
+        ),
+        (
+            config.min_put_counter_progress_for_reset,
+            1.0,
+            "put counter progress",
+        ),
+    ] {
+        if !value.is_finite() || !(0.0..=upper).contains(&value) {
+            return Err(CbPricingError::InvalidRequest(format!(
+                "{name} is outside its domain"
+            )));
+        }
+    }
+    // Validate the original reset inputs too, before disabling them for the baseline.
+    if let Some(policy) = config.base_config.endogenous_reset {
+        policy.validate()?;
+    }
+    if !config.base_config.downward_reset_probability.is_finite()
+        || !(0.0..=1.0).contains(&config.base_config.downward_reset_probability)
+    {
+        return Err(CbPricingError::InvalidRequest(
+            "downward reset probability is outside its domain".into(),
+        ));
+    }
+    let baseline_config = LsmcConfig {
+        enable_auto_downward_reset: false,
+        downward_reset_probability: 0.0,
+        endogenous_reset: None,
+        ..config.base_config
+    };
+    let baseline = price_lsmc_cb(contract, market, &baseline_config)?;
+    let unreset_price = baseline.total_price;
+    let without_put = baseline.diagnostics.probabilities.holder_put;
+    let mut reset_count = 0.0;
+    let (candidate, _, _) = price_lsmc_cb_internal(
+        contract,
+        market,
+        &config.base_config,
+        false,
+        false,
+        Some((config, &mut reset_count)),
+    )?;
+    // The holder can retain the unreset strategy at inception. Select the whole
+    // policy/report, not a clipped price with inconsistent exercise diagnostics.
+    let base_report = if candidate.total_price >= unreset_price && reset_count > 0.0 {
+        candidate
+    } else {
+        reset_count = 0.0;
+        baseline
+    };
+    Ok(LsmcBackwardResetGameReport {
+        backward_reset_uplift: base_report.total_price - unreset_price,
+        unreset_price,
+        expected_reset_count: reset_count,
+        put_exercise_probability_without_reset: without_put,
+        put_exercise_probability_with_reset: base_report.diagnostics.probabilities.holder_put,
+        conversion_probability_with_reset: base_report.diagnostics.probabilities.conversion,
+        base_report,
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExerciseSummary {
     pub prob_conversion: f64,
@@ -290,6 +400,11 @@ struct PathState {
     outstanding_principal: Vec<f64>,
     soft_call: Vec<bool>,
     conditional_put: Vec<bool>,
+    reset_active: Vec<bool>,
+    put_progress: Vec<f64>,
+    soft_call_progress: Vec<f64>,
+    ma20_spots: Vec<f64>,
+    reset_executed: Vec<bool>,
     default_step: Option<usize>,
     default_cash: Option<f64>,
 }
@@ -444,7 +559,8 @@ pub fn price_lsmc_cb(
     market: &ConvertibleMarketSnapshot,
     config: &LsmcConfig,
 ) -> Result<CbPriceReport, CbPricingError> {
-    price_lsmc_cb_internal(contract, market, config, false, false).map(|(report, _, _)| report)
+    price_lsmc_cb_internal(contract, market, config, false, false, None)
+        .map(|(report, _, _)| report)
 }
 
 /// Evaluate LSMC Greeks with common-random-number pathwise/LR references.
@@ -462,7 +578,8 @@ pub fn evaluate_lsmc_pathwise_lr_greeks(
     request: &DiagnosticsRequest,
 ) -> Result<LsmcGreeksReport, CbPricingError> {
     let _ = request;
-    let (base, pathwise_stats, _) = price_lsmc_cb_internal(contract, market, config, false, true)?;
+    let (base, pathwise_stats, _) =
+        price_lsmc_cb_internal(contract, market, config, false, true, None)?;
     let pathwise_stats = pathwise_stats.ok_or(CbPricingError::NonFiniteResult)?;
     let base_price = base.total_price;
     if !base_price.is_finite() || !market.spot.is_finite() || market.spot <= 0.0 {
@@ -638,6 +755,7 @@ fn price_lsmc_cb_internal(
     config: &LsmcConfig,
     collect_dual_stats: bool,
     collect_pathwise_stats: bool,
+    mut reset_game: Option<(&LsmcBackwardResetGameConfig, &mut f64)>,
 ) -> Result<
     (
         CbPriceReport,
@@ -949,7 +1067,24 @@ fn price_lsmc_cb_internal(
     let equity_loss = contract.spec.spec.default_terms.equity_loss.clamp(0.0, 1.0);
     let default_policy = contract.spec.spec.default_terms.policy;
     let use_jdcev_path = config.jdcev.is_some() || (equity_loss - 1.0).abs() > 1e-12;
-    let simulate_paths = |rng: &PhiloxRng| {
+    let game_config = reset_game.as_ref().map(|(game, _)| *game);
+    let game_floors = if game_config.is_some() {
+        (0..=steps)
+            .map(|step| {
+                expected_game_floor(
+                    contract,
+                    market,
+                    step as f64 * dt,
+                    contract.state.outstanding_principal,
+                    recovery_rate,
+                    default_policy,
+                )
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let simulate_paths = |rng: &PhiloxRng, game_fit: Option<&[[f64; 17]]>| {
         let mut generated = Vec::with_capacity(config.num_paths);
 
         for path in 0..config.num_paths {
@@ -971,6 +1106,12 @@ fn price_lsmc_cb_internal(
             let mut outstanding_principal = vec![contract.state.outstanding_principal; steps + 1];
             let mut soft_call = vec![false; steps + 1];
             let mut conditional_put = vec![false; steps + 1];
+            let game_steps = if game_config.is_some() { steps + 1 } else { 0 };
+            let mut reset_active = vec![false; game_steps];
+            let mut put_progress = vec![0.0; game_steps];
+            let mut soft_call_progress = vec![0.0; game_steps];
+            let mut ma20_spots = vec![effective_spot; game_steps];
+            let mut reset_executed = vec![false; game_steps];
             let mut conversion_price = contract.state.conversion_price;
             let mut principal = contract.state.outstanding_principal;
             let mut soft_state = initial_call_trigger.clone();
@@ -1113,7 +1254,93 @@ fn price_lsmc_cb_internal(
                     }
                     if let Some(state) = reset_state.as_mut() {
                         let active = state.observe(close, conversion_price, status);
-                        if let Some(policy) = config.endogenous_reset {
+                        if let Some(game) = game_config {
+                            reset_active[step] = active;
+                            let (ma20, previous_close) = rolling_close_stats(
+                                &close_ring[..close_ring_len],
+                                last_weekday_close,
+                                spots[step],
+                            );
+                            ma20_spots[step] = ma20;
+                            let policy = config.endogenous_reset.unwrap_or_default();
+                            let target = policy
+                                .csrc_statutory_floor(ma20, previous_close)
+                                .max(config.downward_reset_floor.unwrap_or(auto_reset_floor))
+                                .max(auto_reset_floor);
+                            if let Some(put) = put_state.as_mut() {
+                                if schedule.put_win {
+                                    put.observe(close, conversion_price, status);
+                                } else {
+                                    put.reset();
+                                }
+                            }
+                            let progress = trigger_progress(put_state.as_ref());
+                            let call_progress = trigger_progress(soft_state.as_ref());
+                            let u = rng.uniform4(base_path, (step as u32).wrapping_add(0x8000))[2];
+                            let eligible = active
+                                && status == ObservationStatus::Traded
+                                && target < conversion_price
+                                && !(policy.forbid_reset_below_bps
+                                    && spots[step] < policy.audited_bps);
+                            let execute = if let Some(fit) = game_fit {
+                                let basis = reset_game_basis(
+                                    spots[step],
+                                    conversion_price,
+                                    contract.state.conversion_price,
+                                    progress,
+                                    call_progress,
+                                    config.basis_degree,
+                                );
+                                let new_basis = reset_game_basis(
+                                    spots[step],
+                                    target,
+                                    contract.state.conversion_price,
+                                    0.0,
+                                    call_progress,
+                                    config.basis_degree,
+                                );
+                                let old_excess = dot(&fit[step], &basis).max(0.0);
+                                let new_excess = dot(&fit[step], &new_basis).max(0.0);
+                                let floor = game_floors[step];
+                                let put_price =
+                                    schedule.put_event.as_ref().map_or(principal, |p| p.0);
+                                let in_defense = within_put_defense_horizon(
+                                    contract,
+                                    schedule.date,
+                                    policy.put_defense_horizon_days,
+                                );
+                                let benefit = (put_price - floor).max(new_excess - old_excess);
+                                let cost = game.issuer_dilution_cost_weight
+                                    * (new_excess - old_excess).max(0.0);
+                                let approval = config.endogenous_reset.map_or(1.0, |p| {
+                                    if spots[step] < p.audited_bps {
+                                        p.below_bps_approval_probability
+                                    } else {
+                                        p.normal_approval_probability
+                                    }
+                                });
+                                eligible
+                                    && (progress >= game.min_put_counter_progress_for_reset
+                                        || in_defense)
+                                    && (put_price > floor + old_excess
+                                        || principal * spots[step] / conversion_price
+                                            < policy.put_defense_parity_threshold)
+                                    && new_excess > 0.0
+                                    && new_excess >= old_excess
+                                    && cost < benefit
+                                    && u < approval
+                            } else {
+                                eligible && u < game.exploratory_reset_probability
+                            };
+                            if execute {
+                                conversion_price = target;
+                                reset_executed[step] = true;
+                                state.reset();
+                                if let Some(put) = put_state.as_mut() {
+                                    put.reset();
+                                }
+                            }
+                        } else if let Some(policy) = config.endogenous_reset {
                             if active {
                                 let put_defense_eligible = !policy.put_defense_only
                                     || schedule.put_win
@@ -1173,14 +1400,20 @@ fn price_lsmc_cb_internal(
                     }
                     if let Some(state) = put_state.as_mut() {
                         if schedule.put_win {
-                            state.observe(close, conversion_price, status);
+                            if game_config.is_none() {
+                                state.observe(close, conversion_price, status);
+                            }
                             conditional_put[step] = state.active();
                         } else {
                             state.reset();
                         }
                     }
                 }
-                if config.endogenous_reset.is_some()
+                if game_config.is_some() {
+                    put_progress[step] = trigger_progress(put_state.as_ref());
+                    soft_call_progress[step] = trigger_progress(soft_state.as_ref());
+                }
+                if (config.endogenous_reset.is_some() || game_config.is_some())
                     && schedule.distinct_weekday
                     && !suspended_today
                 {
@@ -1189,6 +1422,7 @@ fn price_lsmc_cb_internal(
                     close_ring_len = (close_ring_len + 1).min(19);
                 }
                 if (config.endogenous_reset.is_some()
+                    || game_config.is_some()
                     || config.daily_stock_price_limit_pct.is_some())
                     && schedule.distinct_weekday
                     && !suspended_today
@@ -1221,11 +1455,16 @@ fn price_lsmc_cb_internal(
                 conditional_put,
                 default_step,
                 default_cash,
+                reset_active,
+                put_progress,
+                soft_call_progress,
+                ma20_spots,
+                reset_executed,
             });
         }
         generated
     };
-    let mut path_states = simulate_paths(&PhiloxRng::new(config.seed));
+    let mut path_states = simulate_paths(&PhiloxRng::new(config.seed), None);
 
     let degree = config.basis_degree.saturating_add(1).min(16);
     let mut fitted_coefficients = vec![[0.0_f64; 17]; steps + 1];
@@ -1274,190 +1513,242 @@ fn price_lsmc_cb_internal(
         }
     }
 
-    let mut basis_cache = vec![[0.0_f64; 17]; config.num_paths];
-    let mut conversion_inverse_cache = vec![0.0_f64; config.num_paths];
-    for step in (1..steps).rev() {
-        let discount = step_dfs[step + 1] / step_dfs[step].max(1e-12);
-        values.iter_mut().for_each(|value| *value *= discount);
-        let schedule = &step_schedules[step];
-        for (index, path) in path_states.iter().enumerate() {
-            if path.default_step == Some(step) {
-                values[index] = recovery_value_at(
-                    path,
-                    step,
+    if game_config.is_some() {
+        fitted_coefficients = fit_reset_game(
+            contract,
+            config,
+            &path_states,
+            &step_schedules,
+            &step_bond_cash,
+            &step_dfs,
+            &game_floors,
+            &terminal_context,
+            recovery_rate,
+            equity_loss,
+            default_policy,
+            sigma,
+        )?;
+        path_states = simulate_paths(
+            &PhiloxRng::new(config.seed.wrapping_add(0x9E37_79B9_7F4A_7C15)),
+            Some(&fitted_coefficients),
+        );
+        (values, stopping, stopped_step) = evaluate_reset_game_paths(
+            contract,
+            config,
+            &path_states,
+            &step_schedules,
+            &step_bond_cash,
+            &step_dfs,
+            &game_floors,
+            &terminal_context,
+            &fitted_coefficients,
+            recovery_rate,
+            equity_loss,
+            default_policy,
+            sigma,
+        );
+        if let Some((_, count)) = reset_game.as_mut() {
+            **count = path_states
+                .iter()
+                .zip(&stopped_step)
+                .map(|(path, stop)| {
+                    path.reset_executed[..=*stop]
+                        .iter()
+                        .filter(|reset| **reset)
+                        .count() as f64
+                })
+                .sum::<f64>()
+                / config.num_paths as f64;
+        }
+    } else {
+        let mut basis_cache = vec![[0.0_f64; 17]; config.num_paths];
+        let mut conversion_inverse_cache = vec![0.0_f64; config.num_paths];
+        for step in (1..steps).rev() {
+            let discount = step_dfs[step + 1] / step_dfs[step].max(1e-12);
+            values.iter_mut().for_each(|value| *value *= discount);
+            let schedule = &step_schedules[step];
+            for (index, path) in path_states.iter().enumerate() {
+                if path.default_step == Some(step) {
+                    values[index] = recovery_value_at(
+                        path,
+                        step,
+                        recovery_rate,
+                        equity_loss,
+                        default_policy,
+                        config.dilution.as_ref(),
+                    );
+                    stopping[index] = StoppingAction::Default;
+                } else if path.default_step.is_some_and(|default| default < step) {
+                    values[index] = 0.0;
+                    stopping[index] = StoppingAction::Default;
+                }
+            }
+            let mut matrix = [[0.0_f64; 17]; 17];
+            let mut rhs = [0.0_f64; 17];
+            let mut target_sum = 0.0;
+            let mut alive_count = 0usize;
+            for (index, path) in path_states.iter().enumerate() {
+                if !path.default_step.is_none_or(|default| default > step) {
+                    continue;
+                }
+                let conversion_inverse = 1.0 / path.conversion_prices[step].max(1e-8);
+                let (basis, basis_len) =
+                    chebyshev_basis_stack(path.spots[step] * conversion_inverse, degree);
+                debug_assert_eq!(basis_len, degree);
+                basis_cache[index] = basis;
+                conversion_inverse_cache[index] = conversion_inverse;
+                let target = values[index];
+                target_sum += target;
+                alive_count += 1;
+                for i in 0..degree {
+                    rhs[i] += basis[i] * target;
+                    for j in i..degree {
+                        matrix[i][j] += basis[i] * basis[j];
+                    }
+                }
+            }
+            for i in 0..degree {
+                for j in (i + 1)..degree {
+                    matrix[j][i] = matrix[i][j];
+                }
+            }
+            for (index, row) in matrix.iter_mut().enumerate().take(degree) {
+                row[index] += 1e-8;
+            }
+            let mut coefficients = [0.0_f64; 17];
+            if !solve_dense_stack(&mut matrix, &mut rhs, degree) {
+                if degree > 0 {
+                    coefficients[0] = target_sum / alive_count.max(1) as f64;
+                }
+            } else {
+                coefficients[..degree].copy_from_slice(&rhs[..degree]);
+            }
+            fitted_coefficients[step] = coefficients;
+            let cash = step_bond_cash[step];
+            for (index, path) in path_states.iter().enumerate() {
+                if !path.default_step.is_none_or(|default| default > step) {
+                    continue;
+                }
+                values[index] += cash;
+                let basis = &basis_cache[index];
+                let continuation = (dot(&coefficients[..degree], &basis[..degree]) + cash).max(0.0);
+                let base_ratio = path.outstanding_principal[step] * conversion_inverse_cache[index];
+                let dilution_multiplier = config
+                    .dilution
+                    .as_ref()
+                    .map_or(1.0, |terms| terms.effective_ratio_multiplier(base_ratio));
+                let diluted_base_ratio =
+                    diluted_conversion_ratio(base_ratio, config.dilution.as_ref());
+                let make_whole_ratio = if schedule.has_make_whole_event {
+                    let remaining_years =
+                        ((contract.spec.spec.maturity_date - schedule.date) as f64 / 365.0)
+                            .max(0.0);
+                    match contract.spec.spec.make_whole.as_ref() {
+                        Some(rule) => rule.additional_ratio(remaining_years)?,
+                        None => 0.0,
+                    }
+                } else {
+                    0.0
+                };
+                let conversion = if config.mandatory_terms.is_none() && schedule.conv_avail {
+                    (diluted_base_ratio + make_whole_ratio * dilution_multiplier) * path.spots[step]
+                        + schedule.make_whole_cash
+                } else {
+                    f64::NEG_INFINITY
+                };
+                let local_sigma = config.jdcev.map_or(sigma, |params| {
+                    params.local_volatility(path.spots[step], sigma)
+                });
+                let local_hazard = config.jdcev.map_or(schedule.hazard, |params| {
+                    params.local_hazard(path.spots[step], schedule.hazard)
+                });
+                let put_value = schedule.put_event.as_ref().and_then(|(price, trigger)| {
+                    if trigger.is_none() || path.conditional_put[step] {
+                        Some(effective_put_floor_with_notice(
+                            *price,
+                            schedule.put_notice_days,
+                            schedule.rf,
+                            local_hazard,
+                        ))
+                    } else {
+                        None
+                    }
+                });
+                let mut best = continuation;
+                let mut action = None;
+                if conversion.is_finite() && conversion > best {
+                    best = conversion;
+                    action = Some(StoppingAction::Conversion);
+                }
+                if let Some(put_value) = put_value
+                    && put_value > best
+                {
+                    best = put_value;
+                    action = Some(StoppingAction::HolderPut);
+                }
+                if let Some((call_price, trigger)) = schedule.call_event.as_ref()
+                    && (trigger.is_none() || path.soft_call[step])
+                {
+                    let effective_call = effective_call_ceiling_with_notice(
+                        *call_price,
+                        schedule.call_notice_days,
+                        schedule.conv_avail,
+                        diluted_base_ratio + make_whole_ratio * dilution_multiplier,
+                        path.spots[step],
+                        schedule.rf,
+                        schedule.borrow,
+                        local_hazard,
+                        local_sigma,
+                    );
+                    if best > effective_call {
+                        if conversion.is_finite() && conversion >= effective_call {
+                            best = conversion;
+                            action = Some(StoppingAction::Conversion);
+                        } else {
+                            best = effective_call;
+                            action = Some(StoppingAction::IssuerCall);
+                        }
+                    }
+                }
+                if let Some(action) = action {
+                    values[index] = best;
+                    stopping[index] = action;
+                    stopped_step[index] = step;
+                }
+            }
+        }
+        let first_step_discount =
+            market.discount_factor(dt) / market.discount_factor(0.0).max(1e-12);
+        values
+            .iter_mut()
+            .for_each(|value| *value *= first_step_discount);
+        if config.out_of_sample_evaluation {
+            let evaluation_seed = config.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let evaluation_paths = simulate_paths(&PhiloxRng::new(evaluation_seed), None);
+            let (evaluation_values, evaluation_stopping, evaluation_stopped_step) =
+                evaluate_paths_with_coefficients(
+                    contract,
+                    config,
+                    &evaluation_paths,
+                    steps,
                     recovery_rate,
                     equity_loss,
                     default_policy,
                     config.dilution.as_ref(),
-                );
-                stopping[index] = StoppingAction::Default;
-            } else if path.default_step.is_some_and(|default| default < step) {
-                values[index] = 0.0;
-                stopping[index] = StoppingAction::Default;
-            }
+                    config.mandatory_terms.as_ref(),
+                    &terminal_context,
+                    &step_schedules,
+                    &step_bond_cash,
+                    &step_dfs,
+                    &fitted_coefficients,
+                    degree,
+                    sigma,
+                )?;
+            path_states = evaluation_paths;
+            values = evaluation_values;
+            stopping = evaluation_stopping;
+            stopped_step = evaluation_stopped_step;
         }
-        let mut matrix = [[0.0_f64; 17]; 17];
-        let mut rhs = [0.0_f64; 17];
-        let mut target_sum = 0.0;
-        let mut alive_count = 0usize;
-        for (index, path) in path_states.iter().enumerate() {
-            if !path.default_step.is_none_or(|default| default > step) {
-                continue;
-            }
-            let conversion_inverse = 1.0 / path.conversion_prices[step].max(1e-8);
-            let (basis, basis_len) =
-                chebyshev_basis_stack(path.spots[step] * conversion_inverse, degree);
-            debug_assert_eq!(basis_len, degree);
-            basis_cache[index] = basis;
-            conversion_inverse_cache[index] = conversion_inverse;
-            let target = values[index];
-            target_sum += target;
-            alive_count += 1;
-            for i in 0..degree {
-                rhs[i] += basis[i] * target;
-                for j in i..degree {
-                    matrix[i][j] += basis[i] * basis[j];
-                }
-            }
-        }
-        for i in 0..degree {
-            for j in (i + 1)..degree {
-                matrix[j][i] = matrix[i][j];
-            }
-        }
-        for (index, row) in matrix.iter_mut().enumerate().take(degree) {
-            row[index] += 1e-8;
-        }
-        let mut coefficients = [0.0_f64; 17];
-        if !solve_dense_stack(&mut matrix, &mut rhs, degree) {
-            if degree > 0 {
-                coefficients[0] = target_sum / alive_count.max(1) as f64;
-            }
-        } else {
-            coefficients[..degree].copy_from_slice(&rhs[..degree]);
-        }
-        fitted_coefficients[step] = coefficients;
-        let cash = step_bond_cash[step];
-        for (index, path) in path_states.iter().enumerate() {
-            if !path.default_step.is_none_or(|default| default > step) {
-                continue;
-            }
-            values[index] += cash;
-            let basis = &basis_cache[index];
-            let continuation = (dot(&coefficients[..degree], &basis[..degree]) + cash).max(0.0);
-            let base_ratio = path.outstanding_principal[step] * conversion_inverse_cache[index];
-            let dilution_multiplier = config
-                .dilution
-                .as_ref()
-                .map_or(1.0, |terms| terms.effective_ratio_multiplier(base_ratio));
-            let diluted_base_ratio = diluted_conversion_ratio(base_ratio, config.dilution.as_ref());
-            let make_whole_ratio = if schedule.has_make_whole_event {
-                let remaining_years =
-                    ((contract.spec.spec.maturity_date - schedule.date) as f64 / 365.0).max(0.0);
-                match contract.spec.spec.make_whole.as_ref() {
-                    Some(rule) => rule.additional_ratio(remaining_years)?,
-                    None => 0.0,
-                }
-            } else {
-                0.0
-            };
-            let conversion = if config.mandatory_terms.is_none() && schedule.conv_avail {
-                (diluted_base_ratio + make_whole_ratio * dilution_multiplier) * path.spots[step]
-                    + schedule.make_whole_cash
-            } else {
-                f64::NEG_INFINITY
-            };
-            let local_sigma = config.jdcev.map_or(sigma, |params| {
-                params.local_volatility(path.spots[step], sigma)
-            });
-            let local_hazard = config.jdcev.map_or(schedule.hazard, |params| {
-                params.local_hazard(path.spots[step], schedule.hazard)
-            });
-            let put_value = schedule.put_event.as_ref().and_then(|(price, trigger)| {
-                if trigger.is_none() || path.conditional_put[step] {
-                    Some(effective_put_floor_with_notice(
-                        *price,
-                        schedule.put_notice_days,
-                        schedule.rf,
-                        local_hazard,
-                    ))
-                } else {
-                    None
-                }
-            });
-            let mut best = continuation;
-            let mut action = None;
-            if conversion.is_finite() && conversion > best {
-                best = conversion;
-                action = Some(StoppingAction::Conversion);
-            }
-            if let Some(put_value) = put_value
-                && put_value > best
-            {
-                best = put_value;
-                action = Some(StoppingAction::HolderPut);
-            }
-            if let Some((call_price, trigger)) = schedule.call_event.as_ref()
-                && (trigger.is_none() || path.soft_call[step])
-            {
-                let effective_call = effective_call_ceiling_with_notice(
-                    *call_price,
-                    schedule.call_notice_days,
-                    schedule.conv_avail,
-                    diluted_base_ratio + make_whole_ratio * dilution_multiplier,
-                    path.spots[step],
-                    schedule.rf,
-                    schedule.borrow,
-                    local_hazard,
-                    local_sigma,
-                );
-                if best > effective_call {
-                    if conversion.is_finite() && conversion >= effective_call {
-                        best = conversion;
-                        action = Some(StoppingAction::Conversion);
-                    } else {
-                        best = effective_call;
-                        action = Some(StoppingAction::IssuerCall);
-                    }
-                }
-            }
-            if let Some(action) = action {
-                values[index] = best;
-                stopping[index] = action;
-                stopped_step[index] = step;
-            }
-        }
-    }
-    let first_step_discount = market.discount_factor(dt) / market.discount_factor(0.0).max(1e-12);
-    values
-        .iter_mut()
-        .for_each(|value| *value *= first_step_discount);
-    if config.out_of_sample_evaluation {
-        let evaluation_seed = config.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let evaluation_paths = simulate_paths(&PhiloxRng::new(evaluation_seed));
-        let (evaluation_values, evaluation_stopping, evaluation_stopped_step) =
-            evaluate_paths_with_coefficients(
-                contract,
-                config,
-                &evaluation_paths,
-                steps,
-                recovery_rate,
-                equity_loss,
-                default_policy,
-                config.dilution.as_ref(),
-                config.mandatory_terms.as_ref(),
-                &terminal_context,
-                &step_schedules,
-                &step_bond_cash,
-                &step_dfs,
-                &fitted_coefficients,
-                degree,
-                sigma,
-            )?;
-        path_states = evaluation_paths;
-        values = evaluation_values;
-        stopping = evaluation_stopping;
-        stopped_step = evaluation_stopped_step;
     }
     let stopped_equity_payoff = if collect_pathwise_stats {
         path_states
@@ -1715,7 +2006,7 @@ pub fn evaluate_lsmc_primal_dual_bounds(
     let mut evaluation_config = *config;
     evaluation_config.out_of_sample_evaluation = true;
     let (price, _, dual_stats) =
-        price_lsmc_cb_internal(contract, market, &evaluation_config, true, false)?;
+        price_lsmc_cb_internal(contract, market, &evaluation_config, true, false, None)?;
     let primal_lower_bound = price.total_price.max(price.bond_floor);
     let primal_standard_error = price
         .diagnostics
@@ -3278,4 +3569,324 @@ fn solve_dense_stack(matrix: &mut [[f64; 17]; 17], rhs: &mut [f64; 17], n: usize
 
 fn dot(left: &[f64], right: &[f64]) -> f64 {
     left.iter().zip(right).map(|(a, b)| a * b).sum()
+}
+
+fn trigger_progress(state: Option<&FutureTriggerPathState>) -> f64 {
+    state.map_or(0.0, |s| {
+        (s.qualifying_days() as f64 / s.rule.required_days as f64).min(1.0)
+    })
+}
+
+fn reset_game_basis(
+    spot: f64,
+    strike: f64,
+    initial_strike: f64,
+    put: f64,
+    call: f64,
+    degree: usize,
+) -> [f64; 17] {
+    let n = degree.min(6) + 1;
+    let (mut basis, _) = chebyshev_basis_stack(spot / strike.max(1e-12), n);
+    let x = ((spot / strike - 1.0) / (spot / strike + 1.0)).clamp(-1.0, 1.0);
+    let k = strike / initial_strike - 1.0;
+    basis[n] = k;
+    basis[n + 1] = k * k;
+    basis[n + 2] = x * k;
+    basis[n + 3] = put.clamp(0.0, 1.0);
+    basis[n + 4] = call.clamp(0.0, 1.0);
+    basis
+}
+
+/// Conditional cash floor used only for policy decisions (never future default information).
+fn expected_game_floor(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    time: f64,
+    principal: f64,
+    recovery: f64,
+    policy: DefaultResolutionPolicy,
+) -> f64 {
+    let mut floor = 0.0;
+    let mut previous = time;
+    let mut survival = 1.0;
+    let df = market.discount_factor(time).max(1e-12);
+    for event in &contract.event_book.events {
+        let t = (event.date - contract.valuation_date) as f64 / 365.0;
+        if t <= time || !matches!(event.kind, EventKind::Coupon | EventKind::Redemption) {
+            continue;
+        }
+        let next_survival =
+            survival * (-market.hazard_rate((previous + t) * 0.5).max(0.0) * (t - previous)).exp();
+        if policy != DefaultResolutionPolicy::StockSettlement {
+            floor += (survival - next_survival)
+                * recovery
+                * principal
+                * market.discount_factor((previous + t) * 0.5)
+                / df;
+        }
+        floor += next_survival * event.cash_amount * market.discount_factor(t) / df;
+        survival = next_survival;
+        previous = t;
+    }
+    floor
+}
+
+fn reset_game_action(continuation: f64, obstacles: StepObstacles) -> Option<(f64, StoppingAction)> {
+    let mut best = continuation;
+    let mut action = None;
+    if obstacles.conversion > best {
+        best = obstacles.conversion;
+        action = Some(StoppingAction::Conversion);
+    }
+    if let Some(put) = obstacles.put
+        && put > best
+    {
+        best = put;
+        action = Some(StoppingAction::HolderPut);
+    }
+    if let Some(call) = obstacles.call
+        && best > call
+    {
+        if obstacles.conversion >= call {
+            best = obstacles.conversion;
+            action = Some(StoppingAction::Conversion);
+        } else {
+            best = call;
+            action = Some(StoppingAction::IssuerCall);
+        }
+    }
+    action.map(|action| (best, action))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_reset_game(
+    contract: &ResolvedConvertibleBond,
+    config: &LsmcConfig,
+    paths: &[PathState],
+    schedules: &[LsmcStepSchedule<'_>],
+    cash: &[f64],
+    dfs: &[f64],
+    conditional_floors: &[f64],
+    terminal: &TerminalPayoffContext<'_>,
+    recovery: f64,
+    equity_loss: f64,
+    policy: DefaultResolutionPolicy,
+    sigma: f64,
+) -> Result<Vec<[f64; 17]>, CbPricingError> {
+    let steps = schedules.len() - 1;
+    let n = config.basis_degree.min(6) + 6;
+    let mut fits = vec![[0.0; 17]; steps + 1];
+    let mut values = vec![0.0; paths.len()];
+    let mut floors = vec![0.0; paths.len()];
+    for (i, path) in paths.iter().enumerate() {
+        if path.default_step.is_none() {
+            values[i] = terminal_payoff(
+                contract,
+                path,
+                steps,
+                terminal,
+                config.dilution.as_ref(),
+                config.mandatory_terms.as_ref(),
+                &schedules[steps],
+                sigma,
+            )
+            .0;
+            floors[i] = terminal.terminal_cash;
+        } else if path.default_step == Some(steps) {
+            values[i] = recovery_value_at(
+                path,
+                steps,
+                recovery,
+                equity_loss,
+                policy,
+                config.dilution.as_ref(),
+            );
+            floors[i] = recovery_bond_cash_at(path, steps, recovery, policy);
+        }
+    }
+    for step in (1..steps).rev() {
+        let discount = dfs[step + 1] / dfs[step].max(1e-12);
+        let mut matrix = [[0.0; 17]; 17];
+        let mut rhs = [0.0; 17];
+        let mut sums = [0.0; 17];
+        let mut count = 0.0;
+        for (i, path) in paths.iter().enumerate() {
+            debug_assert!(
+                !path.reset_executed[step]
+                    || (path.reset_active[step]
+                        && path.conversion_prices[step] >= path.ma20_spots[step])
+            );
+            values[i] *= discount;
+            floors[i] *= discount;
+            if path.default_step == Some(step) {
+                values[i] = recovery_value_at(
+                    path,
+                    step,
+                    recovery,
+                    equity_loss,
+                    policy,
+                    config.dilution.as_ref(),
+                );
+                floors[i] = recovery_bond_cash_at(path, step, recovery, policy);
+            }
+            if path.default_step.is_some_and(|d| d <= step) {
+                continue;
+            }
+            let basis = reset_game_basis(
+                path.spots[step],
+                path.conversion_prices[step],
+                contract.state.conversion_price,
+                path.put_progress[step],
+                path.soft_call_progress[step],
+                config.basis_degree,
+            );
+            let excess = (values[i] - floors[i]).max(0.0);
+            count += 1.0;
+            for j in 0..n {
+                sums[j] += basis[j];
+                rhs[j] += basis[j] * excess;
+                for k in 0..n {
+                    matrix[j][k] += basis[j] * basis[k];
+                }
+            }
+        }
+        if count > 0.0 {
+            let mean = rhs[0] / count;
+            for j in 1..n {
+                let variance = (matrix[j][j] / count - (sums[j] / count).powi(2)).max(0.0);
+                if variance <= 1e-10 {
+                    for k in 0..n {
+                        matrix[j][k] = 0.0;
+                        matrix[k][j] = 0.0;
+                    }
+                    matrix[j][j] = 1.0;
+                    rhs[j] = 0.0;
+                } else {
+                    matrix[j][j] += 1e-8;
+                }
+            }
+            if solve_dense_stack(&mut matrix, &mut rhs, n) {
+                fits[step] = rhs;
+            } else {
+                fits[step][0] = mean;
+            }
+        }
+        for (i, path) in paths.iter().enumerate() {
+            if path.default_step.is_some_and(|d| d <= step) {
+                continue;
+            }
+            let basis = reset_game_basis(
+                path.spots[step],
+                path.conversion_prices[step],
+                contract.state.conversion_price,
+                path.put_progress[step],
+                path.soft_call_progress[step],
+                config.basis_degree,
+            );
+            let continuation =
+                conditional_floors[step] + dot(&fits[step], &basis).max(0.0) + cash[step];
+            values[i] += cash[step];
+            floors[i] += cash[step];
+            if let Some((value, _)) = reset_game_action(
+                continuation,
+                step_obstacles(
+                    contract,
+                    config,
+                    path,
+                    step,
+                    path.spots[step],
+                    &schedules[step],
+                    sigma,
+                ),
+            ) {
+                values[i] = value;
+            }
+        }
+    }
+    Ok(fits)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_reset_game_paths(
+    contract: &ResolvedConvertibleBond,
+    config: &LsmcConfig,
+    paths: &[PathState],
+    schedules: &[LsmcStepSchedule<'_>],
+    cash: &[f64],
+    dfs: &[f64],
+    conditional_floors: &[f64],
+    terminal: &TerminalPayoffContext<'_>,
+    fits: &[[f64; 17]],
+    recovery: f64,
+    equity_loss: f64,
+    policy: DefaultResolutionPolicy,
+    sigma: f64,
+) -> EvaluatedPathSet {
+    let steps = schedules.len() - 1;
+    let mut values = vec![0.0; paths.len()];
+    let mut actions = vec![StoppingAction::Redemption; paths.len()];
+    let mut stops = vec![steps; paths.len()];
+    for (i, path) in paths.iter().enumerate() {
+        for step in 1..=steps {
+            let discount = dfs[step] / dfs[0].max(1e-12);
+            if path.default_step == Some(step) {
+                values[i] += discount
+                    * recovery_value_at(
+                        path,
+                        step,
+                        recovery,
+                        equity_loss,
+                        policy,
+                        config.dilution.as_ref(),
+                    );
+                actions[i] = StoppingAction::Default;
+                stops[i] = step;
+                break;
+            }
+            if step == steps {
+                let (payoff, action) = terminal_payoff(
+                    contract,
+                    path,
+                    step,
+                    terminal,
+                    config.dilution.as_ref(),
+                    config.mandatory_terms.as_ref(),
+                    &schedules[step],
+                    sigma,
+                );
+                values[i] += discount * payoff;
+                actions[i] = action;
+                break;
+            }
+            let basis = reset_game_basis(
+                path.spots[step],
+                path.conversion_prices[step],
+                contract.state.conversion_price,
+                path.put_progress[step],
+                path.soft_call_progress[step],
+                config.basis_degree,
+            );
+            let floor = conditional_floors[step];
+            let continuation = floor + dot(&fits[step], &basis).max(0.0) + cash[step];
+            if let Some((payoff, action)) = reset_game_action(
+                continuation,
+                step_obstacles(
+                    contract,
+                    config,
+                    path,
+                    step,
+                    path.spots[step],
+                    &schedules[step],
+                    sigma,
+                ),
+            ) {
+                values[i] += discount * payoff;
+                actions[i] = action;
+                stops[i] = step;
+                break;
+            }
+            values[i] += discount * cash[step];
+        }
+    }
+    (values, actions, stops)
 }

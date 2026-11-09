@@ -1,0 +1,823 @@
+//! Forward-mode differentiation of local AFV coefficients and projections.
+//! Linear-system tangents use the primal factors, not additional PDE solves.
+use super::*;
+use ql_ad::{Dual, Real};
+
+type Jet = Dual<5>;
+fn c(x: f64) -> Jet {
+    Jet::from_value(x)
+}
+fn bounded(x: Jet, lo: f64, hi: f64) -> Jet {
+    x.max_val(c(lo)).min_val(c(hi))
+}
+fn maximum(a: Jet, b: Jet, width: f64) -> Jet {
+    let weight = smooth_heaviside_weight(a.val - b.val, width);
+    Jet {
+        val: smooth_max(a.val, b.val, width),
+        d: std::array::from_fn(|j| weight * a.d[j] + (1.0 - weight) * b.d[j]),
+    }
+}
+fn minimum(a: Jet, b: Jet, width: f64) -> Jet {
+    -maximum(-a, -b, width)
+}
+fn smooth_heaviside_weight(difference: f64, width: f64) -> f64 {
+    if width <= 0.0 {
+        if difference > 0.0 {
+            1.0
+        } else if difference < 0.0 {
+            0.0
+        } else {
+            0.5
+        }
+    } else {
+        0.5 * (1.0 + difference / difference.hypot(width))
+    }
+}
+
+pub(super) struct Model<'a> {
+    pub contract: &'a ResolvedConvertibleBond,
+    pub market: &'a ConvertibleMarketSnapshot,
+    pub config: &'a AfvPdeConfig,
+    pub base_sigma: f64,
+    pub effective_spot: f64,
+    pub node_local: bool,
+}
+
+impl Model<'_> {
+    fn spot(&self, spot: f64) -> Jet {
+        Jet {
+            val: spot,
+            d: [spot / self.effective_spot, 0.0, 0.0, 0.0, 0.0],
+        }
+    }
+    fn sigma(&self, spot: Jet) -> Jet {
+        use crate::market::EquityVolSmileSource;
+        let mut sigma = Jet::variable(self.base_sigma, 1);
+        if self.config.use_volatility_smile
+            && let Some(smile) = self.market.equity_smile.as_ref()
+        {
+            sigma = match smile {
+                EquityVolSmileSource::Flat(v) => c(*v),
+                EquityVolSmileSource::Svi(s) => ql_vol::AdSviSmile {
+                    forward: c(s.forward),
+                    expiry: c(s.expiry),
+                    a: c(s.a),
+                    b: c(s.b),
+                    rho: c(s.rho),
+                    m: c(s.m),
+                    sigma: c(s.sigma),
+                }
+                .vol(spot.max_val(c(1e-8))),
+                EquityVolSmileSource::Sabr(s) => ql_vol::AdSabrSmile {
+                    forward: c(s.forward),
+                    expiry: c(s.expiry),
+                    alpha: c(s.alpha),
+                    beta: c(s.beta),
+                    rho: c(s.rho),
+                    nu: c(s.nu),
+                }
+                .vol(spot.max_val(c(1e-8))),
+                EquityVolSmileSource::Essvi { surface, expiry } => ql_vol::AdEssviSurface {
+                    slices: surface
+                        .slices
+                        .iter()
+                        .map(|s| ql_vol::AdEssviSlice {
+                            forward: c(s.forward),
+                            expiry: c(s.expiry),
+                            theta: c(s.theta),
+                            rho: c(s.rho),
+                            psi: c(s.psi),
+                        })
+                        .collect(),
+                }
+                .implied_vol(*expiry, spot.max_val(c(1e-8))),
+            };
+        }
+        if let Some(fx) = self.market.cross_currency
+            && fx.floating_fx_parity
+        {
+            sigma = (sigma * sigma
+                + fx.fx_volatility.powi(2)
+                + sigma * (2.0 * fx.fx_equity_correlation * fx.fx_volatility))
+                .max_val(c(0.0))
+                .sqrt();
+        }
+        if let Some(j) = self.config.jdcev {
+            let ratio = bounded(
+                spot.max_val(c(1e-12)) / j.reference_spot.max(1e-12),
+                1e-4,
+                1e4,
+            );
+            sigma = bounded(
+                sigma.max_val(c(0.0)) * ratio.powf(j.cev_exponent),
+                0.0,
+                j.max_local_volatility,
+            );
+        }
+        sigma
+    }
+    fn hazard(&self, spot: Jet, hazard: f64) -> Jet {
+        let mut h = Jet::variable(hazard, 3);
+        if let Some(j) = self.config.jdcev {
+            let ratio = bounded(
+                spot.max_val(c(1e-12)) / j.reference_spot.max(1e-12),
+                1e-4,
+                1e4,
+            );
+            h = bounded(
+                h * ratio.powf(j.hazard_equity_elasticity),
+                0.0,
+                j.max_local_hazard,
+            );
+        }
+        h
+    }
+    fn borrow(&self, borrow: f64) -> Jet {
+        let mut b = c(borrow);
+        if let Some(fx) = self.market.cross_currency
+            && !fx.floating_fx_parity
+        {
+            b.d[1] = fx.fx_equity_correlation * fx.fx_volatility;
+            b.d[2] = 1.0;
+        }
+        b
+    }
+    fn recovery(&self) -> Jet {
+        let spec = &self.contract.spec.spec;
+        let base = self
+            .market
+            .credit_recovery
+            .unwrap_or(spec.default_terms.recovery_rate);
+        let r = bounded(Jet::variable(base, 4), 0.0, 1.0);
+        if spec.credit_support.secured || spec.credit_support.guarantor.is_some() {
+            r * 0.75 + 0.25
+        } else {
+            r
+        }
+    }
+    fn diluted(&self, ratio: Jet) -> Jet {
+        use crate::contract::DilutionMode;
+        let Some(terms) = self.config.dilution.as_ref() else {
+            return ratio;
+        };
+        if terms.mode == DilutionMode::Undiluted
+            || ratio.val <= 0.0
+            || terms.total_issue_units <= 0.0
+        {
+            return ratio;
+        }
+        let net =
+            (ratio * terms.total_issue_units - terms.treasury_shares.max(0.0)).max_val(c(0.0));
+        let fraction = if terms.mode == DilutionMode::CompetitiveStrategic {
+            0.5
+        } else {
+            1.0
+        };
+        ratio * terms.existing_shares / (net * fraction + terms.existing_shares)
+    }
+
+    fn mandatory(&self, spot: Jet, ratio: f64) -> Jet {
+        let principal = self.contract.state.outstanding_principal.max(0.0);
+        let ratio = match self.config.mandatory_terms.as_ref() {
+            Some(MandatoryConversionTerms::Percs { cap_price }) => {
+                (c(*cap_price) / spot).min_val(c(1.0)) * ratio.max(0.0)
+            }
+            Some(MandatoryConversionTerms::Decs {
+                lower_conversion_price,
+                upper_conversion_price,
+            }) => {
+                if spot.val <= *lower_conversion_price {
+                    c(principal / lower_conversion_price)
+                } else if spot.val >= *upper_conversion_price {
+                    c(principal / upper_conversion_price)
+                } else {
+                    c(principal) / spot
+                }
+            }
+            None => c(ratio),
+        };
+        self.diluted(ratio) * spot
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn call(
+        &self,
+        price: f64,
+        days: u32,
+        available: bool,
+        ratio: f64,
+        spot: Jet,
+        rf: Jet,
+        borrow: Jet,
+        hazard: Jet,
+        sigma: Jet,
+    ) -> Jet {
+        if days == 0 || price <= 0.0 {
+            return c(price);
+        }
+        let tau = days as f64 / 252.0;
+        let pv = (-(rf + hazard.max_val(c(0.0))) * tau).exp() * price;
+        if !available || ratio <= 0.0 || spot.val <= 0.0 {
+            return pv;
+        }
+        let option = ql_vol::black_scholes_price(
+            spot,
+            c(price / ratio),
+            sigma.max_val(c(0.0)),
+            c(tau),
+            rf,
+            borrow,
+            true,
+        ) * ratio;
+        (pv + option).max_val(spot * ratio)
+    }
+    fn put(&self, price: f64, days: u32, rf: Jet, hazard: Jet) -> Jet {
+        if days == 0 {
+            c(price)
+        } else {
+            (-(rf + hazard.max_val(c(0.0))) * (days as f64 / 252.0)).exp() * price
+        }
+    }
+    fn activation(
+        &self,
+        trigger: Option<&crate::contract::TriggerRule>,
+        date: Date,
+        spot: Jet,
+        strike: f64,
+        carry: Jet,
+        sigma: Jet,
+    ) -> Jet {
+        let Some(rule) = trigger else { return c(1.0) };
+        let primal = trigger_event_probability_with_vol(
+            trigger,
+            self.contract,
+            date,
+            spot.val,
+            strike,
+            carry.val,
+            sigma.val,
+            self.config.future_trigger_mode,
+            afv_max_trigger_states(self.config),
+        );
+        if self.config.future_trigger_mode != FutureTriggerMode::ExactDiscreteState
+            || sigma.val <= 1e-12
+        {
+            return c(primal);
+        }
+        let Ok(space) = TriggerStateSpace::new(*rule, afv_max_trigger_states(self.config)) else {
+            return c(0.0);
+        };
+        let mut state = 0;
+        if let Some(counter) = self
+            .contract
+            .state
+            .trigger_counters
+            .iter()
+            .find(|s| s.rule == *rule)
+            && counter.window_qualifying_mask.len() <= rule.window_days
+        {
+            for code in &counter.window_qualifying_mask {
+                state = space.transition(state, *code == 3);
+            }
+        }
+        let elapsed = ((date - self.contract.valuation_date).max(0) as usize).min(rule.window_days);
+        if elapsed == 0 {
+            return c(primal);
+        }
+        let probability = crate::resolve::to_rolling_window_trigger(rule)
+            .step_qualifying_probability(spot, c(strike), sigma, carry, c(0.0), 1.0 / 252.0);
+        let kept = if elapsed >= rule.window_days {
+            0
+        } else {
+            ((state << elapsed) & (space.state_count - 1)).count_ones() as usize
+        };
+        let mut dp = vec![c(0.0); elapsed + 1];
+        dp[0] = c(1.0);
+        for step in 0..elapsed {
+            for k in (0..=step).rev() {
+                let mass = dp[k];
+                dp[k + 1] += mass * probability;
+                dp[k] = mass * (c(1.0) - probability);
+            }
+        }
+        let needed = rule.required_days.saturating_sub(kept);
+        let mut result = c(primal);
+        for mass in dp.iter().skip(needed) {
+            for j in 0..5 {
+                result.d[j] += mass.d[j];
+            }
+        }
+        result
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn project(
+        &self,
+        mut value: Jet,
+        mut bond: Jet,
+        spot: Jet,
+        date: Option<Date>,
+        rf: f64,
+        borrow: f64,
+        hazard: f64,
+        terminal: bool,
+        dividend: f64,
+    ) -> Result<(Jet, Jet), CbPricingError> {
+        let config = self.config;
+        let contract = self.contract;
+        let rf = Jet::variable(rf, 2);
+        let borrow = self.borrow(borrow);
+        let sigma = self.sigma(spot);
+        let hazard = self.hazard(spot, hazard);
+        let before = conversion_terms_at(contract, date, false);
+        let after = conversion_terms_at(contract, date, true);
+        let ratio = self.diluted(c(after.1)).val;
+        let available = contract.conversion_is_available(date.unwrap_or(contract.valuation_date));
+        let events = date.map_or(&[][..], |d| contract.events_on(d));
+        let winner = date.and_then(|d| {
+            exercise_winner(contract, d, spot.val, after.0, config.future_trigger_mode)
+        });
+        for event in events {
+            if event.kind.is_exercise() && exercise_priority(&event.kind) != winner {
+                continue;
+            }
+            match &event.kind {
+                EventKind::Coupon | EventKind::Redemption => {
+                    if !terminal {
+                        value = value + event.cash_amount;
+                        bond = bond + event.cash_amount;
+                    }
+                }
+                EventKind::IssuerCall {
+                    price,
+                    notice_days,
+                    trigger,
+                    ..
+                } => {
+                    let ceiling = self.call(
+                        *price,
+                        *notice_days,
+                        available,
+                        ratio,
+                        spot,
+                        rf,
+                        borrow,
+                        hazard,
+                        sigma,
+                    );
+                    let activation = self.activation(
+                        trigger.as_ref(),
+                        event.date,
+                        spot,
+                        after.0,
+                        rf - borrow,
+                        sigma,
+                    );
+                    if activation.val > 0.0 {
+                        if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
+                            && trigger.is_some()
+                        {
+                            value = activation * minimum(value, ceiling, config.smoothing_width)
+                                + (c(1.0) - activation) * value;
+                            bond =
+                                activation * bond.min_val(ceiling) + (c(1.0) - activation) * bond;
+                        } else {
+                            value = minimum(value, ceiling, config.smoothing_width);
+                            bond = bond.min_val(ceiling);
+                        }
+                    }
+                }
+                EventKind::HolderPut { price, trigger, .. } => {
+                    let floor =
+                        self.put(*price, put_notice_days_on(contract, event.date), rf, hazard);
+                    let activation =
+                        if config.future_trigger_mode == FutureTriggerMode::FrozenTriggerStatus {
+                            c(f64::from(put_trigger_is_active(
+                                trigger.as_ref(),
+                                contract,
+                                spot.val,
+                                after.0,
+                                config.future_trigger_mode,
+                            )))
+                        } else {
+                            self.activation(
+                                trigger.as_ref(),
+                                event.date,
+                                spot,
+                                after.0,
+                                rf - borrow,
+                                sigma,
+                            )
+                        };
+                    if activation.val > 0.0 {
+                        if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
+                            && trigger.is_some()
+                        {
+                            value = activation * maximum(value, floor, config.smoothing_width)
+                                + (c(1.0) - activation) * value;
+                            bond = activation * bond.max_val(floor) + (c(1.0) - activation) * bond;
+                        } else {
+                            value = maximum(value, floor, config.smoothing_width);
+                            bond = bond.max_val(floor);
+                        }
+                    }
+                }
+                EventKind::Default => {
+                    let recovery = c(default_settlement(contract, event.date, event.cash_amount));
+                    value = if terminal {
+                        recovery
+                    } else {
+                        maximum(value, recovery, config.smoothing_width)
+                    };
+                    bond = recovery;
+                }
+                EventKind::MandatoryConversion => {
+                    value = self.mandatory(spot, after.1);
+                    bond = c(0.0);
+                }
+                EventKind::Dividend => {
+                    let amount = if terminal {
+                        event.cash_amount
+                    } else {
+                        dividend.max(event.cash_amount)
+                    };
+                    let transformed = (spot - amount).max_val(c(0.0)) * ratio;
+                    if available && transformed.val > value.val {
+                        value = maximum(value, transformed, config.smoothing_width);
+                        bond = c(0.0);
+                    }
+                }
+                EventKind::CorporateAction(action) => {
+                    use crate::contract::CorporateAction;
+                    let (adjusted_spot, adjusted_ratio) =
+                        adjusted_equity_terms(&contract.spec, before.1, spot.val, action);
+                    let slope = match action {
+                        CorporateAction::Dividend {
+                            amount_per_share, ..
+                        } => f64::from(spot.val > *amount_per_share),
+                        CorporateAction::EquityDistribution {
+                            bonus_share_rate,
+                            new_share_rate,
+                            ..
+                        } => {
+                            if adjusted_spot > 0.0 {
+                                1.0 / (1.0 + bonus_share_rate + new_share_rate)
+                            } else {
+                                0.0
+                            }
+                        }
+                        CorporateAction::RightsIssue { rights_ratio, .. } => {
+                            1.0 / (1.0 + rights_ratio)
+                        }
+                        CorporateAction::AdditionalIssue {
+                            additional_ratio, ..
+                        } => 1.0 / (1.0 + additional_ratio),
+                        CorporateAction::BonusOrSplit { factor, .. }
+                        | CorporateAction::CapitalReduction { factor, .. } => 1.0 / factor,
+                        _ => 1.0,
+                    };
+                    // Rounded contractual conversion prices are locally constant.
+                    let adjusted = Jet {
+                        val: adjusted_spot,
+                        d: spot.d.map(|d| d * slope),
+                    };
+                    let transformed =
+                        adjusted * self.diluted(c(adjusted_ratio)) + event.cash_amount;
+                    if available && transformed.val > value.val {
+                        value = maximum(value, transformed, config.smoothing_width);
+                        bond = c(0.0);
+                    }
+                }
+                EventKind::Reset { price, trigger, .. } if *price > 0.0 => {
+                    let activation = if config.future_trigger_mode
+                        == FutureTriggerMode::ExactDiscreteState
+                        && trigger.is_some()
+                    {
+                        self.activation(
+                            trigger.as_ref(),
+                            event.date,
+                            spot,
+                            before.0,
+                            rf - borrow,
+                            sigma,
+                        )
+                    } else {
+                        c(f64::from(reset_trigger_is_active(
+                            trigger.as_ref(),
+                            contract,
+                            spot.val,
+                            before.0,
+                            config.future_trigger_mode,
+                        )))
+                    };
+                    let transformed =
+                        spot * self.diluted(c(contract.spec.spec.face_per_unit / price));
+                    if available && activation.val > 0.0 && transformed.val > value.val {
+                        value = activation * maximum(value, transformed, config.smoothing_width)
+                            + (c(1.0) - activation) * value;
+                        bond *= c(1.0) - activation;
+                    }
+                }
+                EventKind::MakeWhole => {
+                    let years =
+                        ((contract.spec.spec.maturity_date - event.date) as f64 / 365.0).max(0.0);
+                    let extra = contract
+                        .spec
+                        .spec
+                        .make_whole
+                        .as_ref()
+                        .map(|r| r.additional_ratio(years))
+                        .transpose()?
+                        .unwrap_or(0.0);
+                    let transformed =
+                        spot * self.diluted(c(after.1 + extra)) + event.cash_amount.max(0.0);
+                    if available && transformed.val > value.val {
+                        value = maximum(value, transformed, config.smoothing_width);
+                        bond = c(0.0);
+                    }
+                }
+                EventKind::Reset { .. } => {}
+            }
+        }
+        if !terminal && config.mandatory_terms.is_none() && available {
+            let conversion = spot * ratio;
+            if conversion.val > value.val {
+                bond = c(0.0);
+            }
+            value = maximum(value, conversion, config.smoothing_width);
+        }
+        value = value.max_val(c(0.0));
+        bond = bond.max_val(c(0.0)).min_val(value);
+        Ok((value, bond))
+    }
+}
+
+pub(super) struct Tangents {
+    values: Vec<[f64; 5]>,
+    bonds: Vec<[f64; 3]>,
+}
+const BOND_LANES: [usize; 3] = [0, 2, 3];
+impl Tangents {
+    #[allow(clippy::too_many_arguments)]
+    pub fn terminal(
+        model: &Model<'_>,
+        spots: &[f64],
+        cash: f64,
+        coupon: f64,
+        ratio: f64,
+        available: bool,
+        date: Option<Date>,
+        rf: f64,
+        borrow: f64,
+        hazard: f64,
+    ) -> Result<Self, CbPricingError> {
+        let mut result = Self {
+            values: vec![[0.0; 5]; spots.len()],
+            bonds: vec![[0.0; 3]; spots.len()],
+        };
+        for (i, s) in spots.iter().enumerate() {
+            let spot = model.spot(*s);
+            let conversion = spot * model.diluted(c(ratio));
+            let (value, bond) = if model.config.mandatory_terms.is_some() {
+                (model.mandatory(spot, ratio) + coupon, c(0.0))
+            } else {
+                let value = if available {
+                    let mut v = maximum(conversion, c(cash), model.config.smoothing_width);
+                    v.val = conversion.val.max(cash);
+                    v
+                } else {
+                    c(cash)
+                };
+                let bond = c(if available && conversion.val > cash {
+                    0.0
+                } else {
+                    cash
+                });
+                model.project(value, bond, spot, date, rf, borrow, hazard, true, 0.0)?
+            };
+            result.values[i] = value.d;
+            result.bonds[i] = BOND_LANES.map(|j| bond.d[j]);
+        }
+        Ok(result)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(
+        &mut self,
+        model: &Model<'_>,
+        spots: &[f64],
+        dx: f64,
+        dt: f64,
+        theta: f64,
+        rf: f64,
+        borrow: f64,
+        hazard: f64,
+        ratio: f64,
+        values: &[f64],
+        bonds: &[f64],
+        next: &[f64],
+        next_bond: &[f64],
+        tri_l: &[f64],
+        tri_d: &[f64],
+        scratch_c: &[f64],
+        scratch_d: &mut [f64],
+    ) -> Result<(), CbPricingError> {
+        let m = spots.len();
+        let mut coefficients = Vec::with_capacity(m);
+        let rf = Jet::variable(rf, 2);
+        let borrow = model.borrow(borrow);
+        let equity_loss = model
+            .contract
+            .spec
+            .spec
+            .default_terms
+            .equity_loss
+            .clamp(0.0, 1.0);
+        let policy = model.contract.spec.spec.default_terms.policy;
+        let cash = model.recovery() * model.contract.state.outstanding_principal;
+        for s in spots {
+            let spot = model.spot(*s);
+            let sigma = model.sigma(spot);
+            let hazard = model.hazard(spot, hazard);
+            let half_var = sigma * sigma * 0.5;
+            let diffusion = half_var / (dx * dx);
+            let compensation = if model
+                .config
+                .jdcev
+                .is_some_and(|j| j.compensate_default_drift)
+            {
+                hazard * equity_loss
+            } else {
+                c(0.0)
+            };
+            let mu = rf - borrow + compensation - half_var;
+            let advection = mu / (2.0 * dx);
+            let (left, right, diag) = if advection.val.abs() <= diffusion.val {
+                (
+                    diffusion - advection,
+                    diffusion + advection,
+                    -diffusion * 2.0 - rf - hazard,
+                )
+            } else if mu.val >= 0.0 {
+                (
+                    diffusion,
+                    diffusion + mu / dx,
+                    -diffusion * 2.0 - mu / dx - rf - hazard,
+                )
+            } else {
+                (
+                    diffusion - mu / dx,
+                    diffusion,
+                    -diffusion * 2.0 + mu / dx - rf - hazard,
+                )
+            };
+            let equity = spot * (ratio * (1.0 - equity_loss));
+            let payoff = if !model.node_local {
+                cash
+            } else if policy == DefaultResolutionPolicy::StockSettlement {
+                equity
+            } else {
+                cash.max_val(equity)
+            };
+            let bond_payoff =
+                if model.node_local && policy == DefaultResolutionPolicy::StockSettlement {
+                    c(0.0)
+                } else {
+                    cash
+                };
+            coefficients.push((
+                left,
+                right,
+                diag,
+                hazard * payoff,
+                hazard * bond_payoff,
+                rf + hazard,
+            ));
+        }
+        let mut rhs = vec![0.0; m];
+        let mut solved = vec![0.0; m];
+        let mut new_values = vec![[0.0; 5]; m];
+        let mut new_bonds = vec![[0.0; 3]; m];
+        for lane in 0..8 {
+            let is_bond = lane >= 5;
+            let j = if is_bond { BOND_LANES[lane - 5] } else { lane };
+            let old = if is_bond { bonds } else { values };
+            let new = if is_bond { next_bond } else { next };
+            let tangent = |i: usize| {
+                if is_bond {
+                    self.bonds[i][lane - 5]
+                } else {
+                    self.values[i][j]
+                }
+            };
+            for i in 0..m {
+                let (l, r, d, g, gb, discount) = coefficients[i];
+                if i == 0 || i + 1 == m {
+                    rhs[i] = match model.config.boundary_policy {
+                        AfvBoundaryPolicy::Absorbing | AfvBoundaryPolicy::Reflecting => 0.0,
+                        AfvBoundaryPolicy::Asymptotic => {
+                            (1.0 - (1.0 - theta) * dt * discount.val) * tangent(i)
+                                - dt * discount.d[j] * (theta * new[i] + (1.0 - theta) * old[i])
+                        }
+                    };
+                } else {
+                    let mix = |k: usize| theta * new[k] + (1.0 - theta) * old[k];
+                    rhs[i] = tangent(i)
+                        + (1.0 - theta)
+                            * dt
+                            * (l.val * tangent(i - 1)
+                                + d.val * tangent(i)
+                                + r.val * tangent(i + 1))
+                        + dt * (l.d[j] * mix(i - 1) + d.d[j] * mix(i) + r.d[j] * mix(i + 1))
+                        + dt * if is_bond { gb.d[j] } else { g.d[j] };
+                }
+            }
+            solve_tridiagonal_rhs(tri_l, tri_d, &rhs, scratch_c, scratch_d, &mut solved)?;
+            for i in 0..m {
+                if is_bond {
+                    new_bonds[i][lane - 5] = solved[i];
+                } else {
+                    new_values[i][j] = solved[i];
+                }
+            }
+        }
+        self.values = new_values;
+        self.bonds = new_bonds;
+        Ok(())
+    }
+    pub fn jump(
+        &mut self,
+        model: &Model<'_>,
+        spots: &[f64],
+        amount: f64,
+        values: &[f64],
+        bonds: &[f64],
+    ) {
+        let old_v = self.values.clone();
+        let old_b = self.bonds.clone();
+        let mut right = 1;
+        for i in 0..spots.len() {
+            let target = (model.spot(spots[i]) - amount).max_val(model.spot(spots[0]));
+            if target.val >= spots[spots.len() - 1] {
+                self.values[i] = old_v[spots.len() - 1];
+                self.bonds[i] = old_b[spots.len() - 1];
+                continue;
+            }
+            while right < spots.len() && spots[right] < target.val {
+                right += 1;
+            }
+            let upper = right.min(spots.len() - 1);
+            let lower = upper.saturating_sub(1);
+            let weight = (target - model.spot(spots[lower]))
+                / (model.spot(spots[upper]) - model.spot(spots[lower]));
+            for j in 0..5 {
+                self.values[i][j] = (1.0 - weight.val) * old_v[lower][j]
+                    + weight.val * old_v[upper][j]
+                    + weight.d[j] * (values[upper] - values[lower]);
+            }
+            for (j, lane) in BOND_LANES.iter().enumerate() {
+                self.bonds[i][j] = (1.0 - weight.val) * old_b[lower][j]
+                    + weight.val * old_b[upper][j]
+                    + weight.d[*lane] * (bonds[upper] - bonds[lower]);
+            }
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn project(
+        &mut self,
+        model: &Model<'_>,
+        spots: &[f64],
+        values: &[f64],
+        bonds: &[f64],
+        date: Option<Date>,
+        rf: f64,
+        borrow: f64,
+        hazard: f64,
+        dividend: f64,
+    ) -> Result<(), CbPricingError> {
+        for i in 0..spots.len() {
+            let value = Jet {
+                val: values[i],
+                d: self.values[i],
+            };
+            let mut bond = c(bonds[i]);
+            for (j, lane) in BOND_LANES.iter().enumerate() {
+                bond.d[*lane] = self.bonds[i][j];
+            }
+            let (v, b) = model.project(
+                value,
+                bond,
+                model.spot(spots[i]),
+                date,
+                rf,
+                borrow,
+                hazard,
+                false,
+                dividend,
+            )?;
+            self.values[i] = v.d;
+            self.bonds[i] = BOND_LANES.map(|j| b.d[j]);
+        }
+        Ok(())
+    }
+    pub fn result(&self, mid: usize) -> ([f64; 5], [f64; 3]) {
+        (self.values[mid], self.bonds[mid])
+    }
+}

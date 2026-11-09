@@ -279,6 +279,120 @@ pub fn evaluate_engine_capability(
         CbModel::TfLattice(config) => evaluate_tf_capability(contract, market, config, maturity),
         CbModel::AfvPde(config) => evaluate_afv_capability(contract, config),
         CbModel::Lsmc(config) => evaluate_lsmc_capability(contract, market, config, maturity),
+        CbModel::WillowTree(config) => {
+            if !(5..=255).contains(&config.spatial_nodes)
+                || config.spatial_nodes % 2 == 0
+                || config.steps_per_year == 0
+                || config.max_steps < 2
+                || !config.gamma_tail_exponent.is_finite()
+                || !(0.0..=1.0).contains(&config.gamma_tail_exponent)
+            {
+                return invalid_capability("invalid Willow Tree grid or tail exponent");
+            }
+            let proxy = TfLatticeConfig {
+                steps_per_year: config.steps_per_year,
+                max_steps: config.max_steps,
+                max_nodes: usize::MAX,
+                future_trigger_mode: config.future_trigger_mode,
+                enable_extended_clauses: config.enable_extended_clauses,
+                jdcev: config.jdcev,
+                dilution: config.dilution,
+                mandatory_terms: config.mandatory_terms,
+                use_volatility_smile: config.use_volatility_smile,
+                ..TfLatticeConfig::default()
+            };
+            numerical_capability(
+                evaluate_tf_capability(contract, market, &proxy, maturity),
+                "finite-width Willow transition moment approximation",
+            )
+        }
+        CbModel::Ctmc(config) => {
+            if config
+                .grid_concentration
+                .is_some_and(|a| !a.is_finite() || a <= 0.0 || a > 5.0)
+            {
+                return invalid_capability("CTMC grid_concentration must be in (0, 5]");
+            }
+            let proxy = AfvPdeConfig {
+                spot_nodes: config.state_count,
+                time_steps: config.time_steps,
+                log_half_width: config.log_half_width,
+                max_working_cells: config.max_working_cells,
+                future_trigger_mode: config.future_trigger_mode,
+                enable_extended_clauses: config.enable_extended_clauses,
+                jdcev: config.jdcev,
+                dilution: config.dilution,
+                mandatory_terms: config.mandatory_terms,
+                use_volatility_smile: config.use_volatility_smile,
+                ..AfvPdeConfig::default()
+            };
+            numerical_capability(
+                evaluate_afv_capability(contract, &proxy),
+                "finite-state CTMC generator approximation",
+            )
+        }
+        CbModel::TwoFactor(config) => {
+            if let Err(error) = crate::afv::validate_two_factor_config(config) {
+                return configuration_error_capability(error);
+            }
+            let proxy = AfvPdeConfig {
+                spot_nodes: config.spot_nodes,
+                time_steps: config.time_steps,
+                max_working_cells: 4_000_000,
+                future_trigger_mode: FutureTriggerMode::ImpliedBarrierApproximation,
+                enable_extended_clauses: true,
+                jdcev: config.jdcev,
+                dilution: config.dilution,
+                mandatory_terms: config.mandatory_terms,
+                ..AfvPdeConfig::default()
+            };
+            numerical_capability(
+                evaluate_afv_capability(contract, &proxy),
+                "finite equity/short-rate grid approximation",
+            )
+        }
+        CbModel::Heston(config) => {
+            if let Err(error) = crate::afv::validate_heston_config(config) {
+                return configuration_error_capability(error);
+            }
+            let proxy = AfvPdeConfig {
+                spot_nodes: config.spot_nodes,
+                time_steps: config.time_steps,
+                future_trigger_mode: config.future_trigger_mode,
+                enable_extended_clauses: config.enable_extended_clauses,
+                jdcev: config.jdcev,
+                dilution: config.dilution,
+                mandatory_terms: config.mandatory_terms,
+                ..AfvPdeConfig::default()
+            };
+            numerical_capability(
+                evaluate_afv_capability(contract, &proxy),
+                "finite equity/variance grid approximation",
+            )
+        }
+    }
+}
+
+fn configuration_error_capability(error: CbPricingError) -> ComputedEngineCapability {
+    match error {
+        CbPricingError::ResourceLimit(reason) => unsupported_capability(reason),
+        error => invalid_capability(error.to_string()),
+    }
+}
+
+fn numerical_capability(
+    capability: ComputedEngineCapability,
+    reason: &str,
+) -> ComputedEngineCapability {
+    match capability {
+        ComputedEngineCapability::SupportedExact => {
+            approximation_capability(&[reason.into()], None)
+        }
+        ComputedEngineCapability::SupportedWithApproximation {
+            reason: existing,
+            error_bound,
+        } => approximation_capability(&[existing, reason.into()], error_bound),
+        other => other,
     }
 }
 

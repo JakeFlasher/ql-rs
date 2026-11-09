@@ -92,6 +92,8 @@ pub struct ChinaExchangeCalendar {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CalendarHorizonPolicy {
     StrictReleasedOnly,
+    /// Scenario closures, not released exchange schedules; supported through 2035.
+    StatutoryProjectedHoliday { max_year: i32 },
     ProvisionalWeekdayBeyondReleased { max_year: i32 },
 }
 
@@ -233,6 +235,16 @@ impl ChinaExchangeCalendar {
         Self::exchange_2005_2026(Venue::Szse)
     }
 
+    pub fn sse_2005_2035() -> Result<Self, CbContractError> {
+        Self::for_horizon(Venue::Sse, 2005, 2035,
+            CalendarHorizonPolicy::StatutoryProjectedHoliday { max_year: 2035 })
+    }
+
+    pub fn szse_2005_2035() -> Result<Self, CbContractError> {
+        Self::for_horizon(Venue::Szse, 2005, 2035,
+            CalendarHorizonPolicy::StatutoryProjectedHoliday { max_year: 2035 })
+    }
+
     fn exchange_2024(venue: Venue) -> Result<Self, CbContractError> {
         let session = match venue {
             Venue::Sse => TradingSession::sse_default(),
@@ -363,6 +375,13 @@ impl ChinaExchangeCalendar {
         }
         let max_year = match policy {
             CalendarHorizonPolicy::StrictReleasedOnly => 2026,
+            CalendarHorizonPolicy::StatutoryProjectedHoliday { max_year } => {
+                if !(2026..=2035).contains(&max_year) || end_year > max_year {
+                    return Err(CbContractError::Calendar(
+                        "projected statutory calendar supports horizons through 2035".into()));
+                }
+                max_year
+            }
             CalendarHorizonPolicy::ProvisionalWeekdayBeyondReleased { max_year } => {
                 if max_year < 2026 || end_year > max_year {
                     return Err(CbContractError::Calendar(
@@ -386,8 +405,17 @@ impl ChinaExchangeCalendar {
             .into_iter()
             .filter(|date| *date >= start && *date <= end)
             .collect::<Vec<_>>();
+        let projected = provisional && matches!(policy,
+            CalendarHorizonPolicy::StatutoryProjectedHoliday { .. });
+        if projected {
+            holidays.extend(projected_holidays_2027_2035().into_iter()
+                .filter(|date| *date >= start && *date <= end));
+        }
         holidays.sort();
-        let id = if provisional {
+        holidays.dedup();
+        let id = if projected {
+            format!("cn-exchange-{start_year}-{end_year}-statutory-projected-v1")
+        } else if provisional {
             format!("cn-exchange-{start_year}-{end_year}-provisional-weekday-v1")
         } else {
             format!("cn-exchange-{start_year}-{end_year}-released-v1")
@@ -405,7 +433,9 @@ impl ChinaExchangeCalendar {
                     end
                 },
                 revision: 1,
-                source: if provisional {
+                source: if projected {
+                    "statutory-projected-not-released".into()
+                } else if provisional {
                     "provisional-weekday".into()
                 } else {
                     "released-embedded".into()
@@ -834,4 +864,38 @@ fn released_holidays_2012_2026() -> Vec<Date> {
         .into_iter()
         .filter(|date| date.year() >= 2012)
         .collect()
+}
+
+
+// Lunar anchors: HKO Gregorian-Lunar tables, https://www.hko.gov.hk/en/gts/time/conversion.htm.
+// Scenario windows start on lunar New Year (7 days), Dragon Boat and Mid-Autumn
+// (3 days each). They intentionally do not predict official makeup schedules.
+fn projected_holidays_2027_2035() -> Vec<Date> {
+    let anchors = [
+        (2027, (2, 6), (6, 9), (9, 15)),
+        (2028, (1, 26), (5, 28), (10, 3)),
+        (2029, (2, 13), (6, 16), (9, 22)),
+        (2030, (2, 3), (6, 5), (9, 12)),
+        (2031, (1, 23), (6, 24), (10, 1)),
+        (2032, (2, 11), (6, 12), (9, 19)),
+        (2033, (1, 31), (6, 1), (9, 8)),
+        (2034, (2, 19), (6, 20), (9, 27)),
+        (2035, (2, 8), (6, 10), (9, 16)),
+    ];
+    let mut holidays = Vec::new();
+    for (year, spring, dragon, autumn) in anchors {
+        for ((month, day), length) in [
+            ((1, 1), 3),
+            (spring, 7),
+            ((4, 4), 3),
+            ((5, 1), 5),
+            (dragon, 3),
+            (autumn, 3),
+            ((10, 1), 7),
+        ] {
+            let start = Date::from_ymd(year, month, day).expect("projected holiday anchor");
+            holidays.extend((0..length).map(|offset| start.add_days(offset)));
+        }
+    }
+    holidays
 }

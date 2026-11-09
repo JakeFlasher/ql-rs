@@ -407,3 +407,195 @@ pub fn price_despiegeleer_coco_and_mandatory_convertible<T: Real>(
         coco_implied_yield_spread_bps: spread,
     }
 }
+
+/// Terminal mandatory conversion: DECS retains upside above the upper strike;
+/// PERCS caps the value at par times upper/lower.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MandatoryLatticeCollar {
+    Decs,
+    Percs,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoupledCoCoMandatoryLatticeSpec<T: Real = f64> {
+    pub spot: T,
+    pub face_value: T,
+    pub maturity: T,
+    pub rate: T,
+    pub div_yield: T,
+    pub credit_spread: T,
+    pub vol: T,
+    pub coupon_rate: T,
+    pub coupon_times: Vec<T>,
+    pub initial_cet1_ratio: T,
+    pub cet1_equity_beta: T,
+    pub cet1_drift: T,
+    pub mda_threshold: T,
+    pub cet1_trigger: T,
+    /// An already declared point-of-non-viability event absorbs at time zero.
+    pub ponv_declared: bool,
+    /// EquityConversion.conversion_price is the minimum conversion price.
+    pub trigger_payoff: CocoTriggerPayoff<T>,
+    pub lower_strike: T,
+    pub upper_strike: T,
+    pub collar: MandatoryLatticeCollar,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CoupledCoCoMandatoryLatticeReport<T: Real = f64> {
+    pub total_price: T,
+    pub coupon_pv: T,
+    pub cancelled_coupon_pv: T,
+    pub trigger_settlement_pv: T,
+    pub terminal_conversion_pv: T,
+    pub trigger_probability: T,
+}
+
+/// Recombining equity/CET1 lattice. Trigger absorption precedes coupon payment;
+/// cancelled coupons never accrue. Coupon dates are rounded to lattice dates.
+/// Panics on invalid financial inputs or a CRR grid admitting arbitrage.
+pub fn price_coupled_coco_mandatory_lattice<T: Real>(
+    spec: &CoupledCoCoMandatoryLatticeSpec<T>,
+    steps: usize,
+) -> CoupledCoCoMandatoryLatticeReport<T> {
+    assert!(steps > 0, "steps must be positive");
+    for value in [
+        spec.spot,
+        spec.face_value,
+        spec.maturity,
+        spec.lower_strike,
+        spec.upper_strike,
+        spec.initial_cet1_ratio,
+    ] {
+        assert!(
+            value.val().is_finite() && value.val() > 0.0,
+            "spot, principal, maturity, strikes and initial CET1 must be positive"
+        );
+    }
+    for value in [spec.rate, spec.div_yield, spec.cet1_drift] {
+        assert!(value.val().is_finite(), "rates must be finite");
+    }
+    for value in [
+        spec.vol,
+        spec.credit_spread,
+        spec.coupon_rate,
+        spec.cet1_equity_beta,
+        spec.mda_threshold,
+        spec.cet1_trigger,
+    ] {
+        assert!(
+            value.val().is_finite() && value.val() >= 0.0,
+            "volatility, spread, coupon and capital parameters must be non-negative"
+        );
+    }
+    assert!(
+        spec.lower_strike.val() <= spec.upper_strike.val(),
+        "mandatory strikes must be ordered"
+    );
+    assert!(
+        spec.cet1_trigger.val() <= spec.mda_threshold.val(),
+        "MDA threshold must not be below the absorption trigger"
+    );
+    match spec.trigger_payoff {
+        CocoTriggerPayoff::WriteDown { recovery_fraction } => assert!(
+            recovery_fraction.val().is_finite() && (0.0..=1.0).contains(&recovery_fraction.val()),
+            "write-down recovery must be in [0, 1]"
+        ),
+        CocoTriggerPayoff::EquityConversion { conversion_price } => assert!(
+            conversion_price.val().is_finite() && conversion_price.val() > 0.0,
+            "conversion floor must be positive"
+        ),
+    }
+    let n = steps;
+    let dt = spec.maturity / n as f64;
+    let (up, down, p) =
+        crate::convertible_bond::validated_crr_step(spec.rate - spec.div_yield, spec.vol, dt);
+    let q = T::one() - p;
+    let discount = (-(spec.rate + spec.credit_spread) * dt).exp();
+    let mut coupons = vec![T::zero(); n + 1];
+    let mut previous = T::zero();
+    for &time in &spec.coupon_times {
+        assert!(
+            time.val().is_finite()
+                && time.val() > previous.val()
+                && time.val() <= spec.maturity.val(),
+            "coupon dates must increase within maturity"
+        );
+        let k = ((time / dt).val().round() as usize).clamp(1, n);
+        coupons[k] += spec.face_value * spec.coupon_rate * (time - previous);
+        previous = time;
+    }
+    // Columns: paid coupons, cancelled coupons, trigger payoff, terminal payoff,
+    // undiscounted trigger probability.
+    let mut values = vec![[T::zero(); 5]; n + 1];
+    for k in (0..=n).rev() {
+        let time = dt * k as f64;
+        for j in 0..=k {
+            let spot = spec.spot * up.powf((k - j) as f64) * down.powf(j as f64);
+            let capital = spec.initial_cet1_ratio
+                * (spec.cet1_equity_beta * (spot / spec.spot).ln() + spec.cet1_drift * time).exp();
+            let triggered = spec.ponv_declared || capital.val() <= spec.cet1_trigger.val();
+            let mut node = [T::zero(); 5];
+            if triggered {
+                node[2] = match spec.trigger_payoff {
+                    CocoTriggerPayoff::WriteDown { recovery_fraction } => {
+                        spec.face_value * recovery_fraction
+                    }
+                    CocoTriggerPayoff::EquityConversion { conversion_price } => {
+                        spec.face_value * (spot / conversion_price).min_val(T::one())
+                    }
+                };
+                node[4] = T::one();
+            } else {
+                if k == n {
+                    node[3] = match spec.collar {
+                        MandatoryLatticeCollar::Decs => {
+                            if spot.val() < spec.lower_strike.val() {
+                                spec.face_value * spot / spec.lower_strike
+                            } else if spot.val() > spec.upper_strike.val() {
+                                spec.face_value * spot / spec.upper_strike
+                            } else {
+                                spec.face_value
+                            }
+                        }
+                        MandatoryLatticeCollar::Percs => {
+                            spec.face_value * spot.min_val(spec.upper_strike) / spec.lower_strike
+                        }
+                    };
+                } else {
+                    for (column, value) in node.iter_mut().enumerate() {
+                        *value = p * values[j][column] + q * values[j + 1][column];
+                        if column != 4 {
+                            *value *= discount;
+                        }
+                    }
+                }
+                if capital.val() < spec.mda_threshold.val() {
+                    node[1] += coupons[k];
+                } else {
+                    node[0] += coupons[k];
+                }
+            }
+            assert!(
+                node.iter().all(|v| v.val().is_finite()),
+                "non-finite CoCo lattice value"
+            );
+            values[j] = node;
+        }
+    }
+    let [
+        coupon_pv,
+        cancelled_coupon_pv,
+        trigger_settlement_pv,
+        terminal_conversion_pv,
+        trigger_probability,
+    ] = values[0];
+    CoupledCoCoMandatoryLatticeReport {
+        total_price: coupon_pv + trigger_settlement_pv + terminal_conversion_pv,
+        coupon_pv,
+        cancelled_coupon_pv,
+        trigger_settlement_pv,
+        terminal_conversion_pv,
+        trigger_probability,
+    }
+}

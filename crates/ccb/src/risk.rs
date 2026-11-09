@@ -1,4 +1,7 @@
-use crate::afv::{AfvPdeConfig, AfvPdeResult, price_afv_pde};
+use crate::afv::{
+    AfvPdeConfig, CtmcConfig, HestonCbConfig, TwoFactorCbConfig, price_afv_pde, price_ctmc_cb,
+    price_heston_stochastic_vol_cb, price_two_factor_cb,
+};
 use crate::analytics::{
     ParityReport, ThreeLineZone, accrued_interest_per_100, bond_yield_analytics_with_tax,
     parity_report, three_line_safety_report,
@@ -8,8 +11,8 @@ use crate::contract::{ConvertibleBondSpec, CorporateAction, ValidatedConvertible
 use crate::diagnostics::{DiagnosticsRequest, ModelDiagnostics};
 use crate::errors::{CbMarketError, CbPricingError};
 use crate::events::EventKind;
-use crate::lattice::{TfLatticeConfig, TfLatticeResult, price_tf_lattice};
-use crate::lsmc::{CbPriceReport, LsmcConfig, price_lsmc_cb};
+use crate::lattice::{TfLatticeConfig, WillowTreeConfig, price_tf_lattice, price_willow_tree_cb};
+use crate::lsmc::{LsmcConfig, price_lsmc_cb};
 use crate::market::{ConvertibleMarketSnapshot, CurveSnapshot, EquityVolSnapshot};
 use crate::resolve::{ResolvedConvertibleBond, ResolvedEventGrid, resolve_contract};
 use crate::state::apply_corporate_action_terms;
@@ -27,6 +30,10 @@ pub enum CbModel {
     TfLattice(TfLatticeConfig),
     AfvPde(AfvPdeConfig),
     Lsmc(LsmcConfig),
+    WillowTree(WillowTreeConfig),
+    Ctmc(CtmcConfig),
+    TwoFactor(TwoFactorCbConfig),
+    Heston(HestonCbConfig),
 }
 
 impl Default for CbModel {
@@ -2203,37 +2210,8 @@ pub fn try_price_cb(
         ));
     }
     request.risk.validate()?;
-    let (model_price, bond_floor, equity_value, diagnostics) = match &request.model {
-        CbModel::TfLattice(config) => {
-            let result: TfLatticeResult =
-                price_tf_lattice(contract, market, config, &request.diagnostics)?;
-            (
-                result.total_price,
-                result.bond_floor,
-                result.equity_value,
-                result.diagnostics,
-            )
-        }
-        CbModel::AfvPde(config) => {
-            let result: AfvPdeResult =
-                price_afv_pde(contract, market, config, &request.diagnostics)?;
-            (
-                result.total_price,
-                result.bond_floor,
-                result.equity_value,
-                result.diagnostics,
-            )
-        }
-        CbModel::Lsmc(config) => {
-            let result: CbPriceReport = price_lsmc_cb(contract, market, config)?;
-            (
-                result.total_price,
-                result.bond_floor,
-                result.equity_value,
-                result.diagnostics,
-            )
-        }
-    };
+    let (model_price, bond_floor, equity_value, diagnostics) =
+        dispatch_cb_model(contract, market, &request.model, &request.diagnostics)?;
     if !model_price.is_finite() {
         return Err(CbPricingError::NonFiniteResult);
     }
@@ -2391,20 +2369,89 @@ fn bump_greeks(
     })
 }
 
+fn dispatch_cb_model(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    model: &CbModel,
+    diagnostics: &DiagnosticsRequest,
+) -> Result<(f64, f64, f64, ModelDiagnostics), CbPricingError> {
+    let result = match model {
+        CbModel::TfLattice(config) => {
+            let result = price_tf_lattice(contract, market, config, diagnostics)?;
+            (
+                result.total_price,
+                result.bond_floor,
+                result.equity_value,
+                result.diagnostics,
+            )
+        }
+        CbModel::AfvPde(config) => {
+            let result = price_afv_pde(contract, market, config, diagnostics)?;
+            (
+                result.total_price,
+                result.bond_floor,
+                result.equity_value,
+                result.diagnostics,
+            )
+        }
+        CbModel::Lsmc(config) => {
+            let result = price_lsmc_cb(contract, market, config)?;
+            (
+                result.total_price,
+                result.bond_floor,
+                result.equity_value,
+                result.diagnostics,
+            )
+        }
+        CbModel::WillowTree(config) => {
+            let result = price_willow_tree_cb(contract, market, config, diagnostics)?;
+            (
+                result.total_price,
+                result.bond_floor,
+                result.option_value,
+                result.diagnostics,
+            )
+        }
+        CbModel::Ctmc(config) => {
+            let result = price_ctmc_cb(contract, market, config, diagnostics)?;
+            (
+                result.total_price,
+                result.bond_floor,
+                result.equity_value,
+                result.diagnostics,
+            )
+        }
+        CbModel::TwoFactor(config) => {
+            let result = price_two_factor_cb(contract, market, config)?.report;
+            (
+                result.total_price,
+                result.bond_floor,
+                result.equity_value,
+                result.diagnostics,
+            )
+        }
+        CbModel::Heston(config) => {
+            let result = price_heston_stochastic_vol_cb(contract, market, config)?.report;
+            (
+                result.total_price,
+                result.bond_floor,
+                result.equity_value,
+                result.diagnostics,
+            )
+        }
+    };
+    if ![result.0, result.1, result.2].iter().all(|v| v.is_finite()) {
+        return Err(CbPricingError::NonFiniteResult);
+    }
+    Ok(result)
+}
+
 fn price_without_risk(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
     request: &CbPricingRequest,
 ) -> Result<f64, CbPricingError> {
-    match &request.model {
-        CbModel::TfLattice(config) => {
-            Ok(price_tf_lattice(contract, market, config, &request.diagnostics)?.total_price)
-        }
-        CbModel::AfvPde(config) => {
-            Ok(price_afv_pde(contract, market, config, &request.diagnostics)?.total_price)
-        }
-        CbModel::Lsmc(config) => Ok(price_lsmc_cb(contract, market, config)?.total_price),
-    }
+    Ok(dispatch_cb_model(contract, market, &request.model, &request.diagnostics)?.0)
 }
 
 /// Extract the point-in-time feature vector consumed by the offline

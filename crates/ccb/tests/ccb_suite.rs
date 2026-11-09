@@ -59410,3 +59410,902 @@ fn market_lowering_common_fields_and_error_precedence() {
         ccb::CbPricingError::Market(invalid.validate().unwrap_err())
     );
 }
+
+#[test]
+fn seven_backend_dispatch_matches_direct_prices_and_rejects_invalid_configs() {
+    let market = fixture_market(0.2);
+    let contract = resolve_contract(
+        fixture_spec().validate().unwrap(),
+        &ChinaExchangeCalendar::sse_2024().unwrap(),
+        market.valuation_date,
+        None,
+    )
+    .unwrap();
+    let diagnostics = DiagnosticsRequest {
+        include_convergence: false,
+        ..Default::default()
+    };
+    let models = [
+        CbModel::TfLattice(TfLatticeConfig {
+            steps_per_year: 12,
+            include_convergence: false,
+            ..Default::default()
+        }),
+        CbModel::AfvPde(AfvPdeConfig {
+            spot_nodes: 21,
+            time_steps: 12,
+            ..Default::default()
+        }),
+        CbModel::Lsmc(LsmcConfig {
+            num_paths: 128,
+            steps_per_year: 12,
+            ..Default::default()
+        }),
+        CbModel::WillowTree(WillowTreeConfig {
+            spatial_nodes: 11,
+            steps_per_year: 12,
+            ..Default::default()
+        }),
+        CbModel::Ctmc(CtmcConfig {
+            state_count: 21,
+            time_steps: 12,
+            ..Default::default()
+        }),
+        CbModel::TwoFactor(TwoFactorCbConfig {
+            spot_nodes: 15,
+            rate_states: 3,
+            time_steps: 8,
+            ..Default::default()
+        }),
+        CbModel::Heston(ccb::HestonCbConfig {
+            spot_nodes: 15,
+            variance_states: 3,
+            time_steps: 8,
+            ..Default::default()
+        }),
+    ];
+    for model in models {
+        let capability = evaluate_engine_capability(&contract, &market, &model);
+        assert!(
+            !matches!(
+                capability,
+                ComputedEngineCapability::InvalidInput { .. }
+                    | ComputedEngineCapability::Unsupported { .. }
+            ),
+            "{model:?}: {capability:?}"
+        );
+        let expected = match model {
+            CbModel::TfLattice(c) => {
+                price_tf_lattice(&contract, &market, &c, &diagnostics)
+                    .unwrap()
+                    .total_price
+            }
+            CbModel::AfvPde(c) => {
+                price_afv_pde(&contract, &market, &c, &diagnostics)
+                    .unwrap()
+                    .total_price
+            }
+            CbModel::Lsmc(c) => price_lsmc_cb(&contract, &market, &c).unwrap().total_price,
+            CbModel::WillowTree(c) => {
+                price_willow_tree_cb(&contract, &market, &c, &diagnostics)
+                    .unwrap()
+                    .total_price
+            }
+            CbModel::Ctmc(c) => {
+                price_ctmc_cb(&contract, &market, &c, &diagnostics)
+                    .unwrap()
+                    .total_price
+            }
+            CbModel::TwoFactor(c) => {
+                price_two_factor_cb(&contract, &market, &c)
+                    .unwrap()
+                    .report
+                    .total_price
+            }
+            CbModel::Heston(c) => {
+                ccb::price_heston_stochastic_vol_cb(&contract, &market, &c)
+                    .unwrap()
+                    .report
+                    .total_price
+            }
+        };
+        let request = CbPricingRequest {
+            model,
+            diagnostics,
+            risk: RiskRequest {
+                include_greeks: matches!(
+                    model,
+                    CbModel::WillowTree(_)
+                        | CbModel::Ctmc(_)
+                        | CbModel::TwoFactor(_)
+                        | CbModel::Heston(_)
+                ),
+                ..Default::default()
+            },
+            clean_price: None,
+        };
+        let actual = try_price_cb(&contract, &market, &request).unwrap();
+        assert_eq!(actual.model_price, expected, "{model:?}");
+        assert!(
+            [
+                actual.greeks.delta,
+                actual.greeks.gamma,
+                actual.greeks.vega,
+                actual.greeks.rho,
+                actual.greeks.cs01,
+                actual.greeks.theta
+            ]
+            .iter()
+            .all(|x| x.is_finite())
+        );
+        let encoded = serde_json::to_string(&model).unwrap();
+        assert_eq!(serde_json::from_str::<CbModel>(&encoded).unwrap(), model);
+    }
+    for model in [
+        CbModel::WillowTree(WillowTreeConfig {
+            spatial_nodes: 4,
+            ..Default::default()
+        }),
+        CbModel::Ctmc(CtmcConfig {
+            grid_concentration: Some(f64::NAN),
+            ..Default::default()
+        }),
+        CbModel::TwoFactor(TwoFactorCbConfig {
+            rate_volatility: -1.0,
+            ..Default::default()
+        }),
+        CbModel::Heston(ccb::HestonCbConfig {
+            vol_of_vol_xi: -1.0,
+            ..Default::default()
+        }),
+    ] {
+        assert!(matches!(
+            evaluate_engine_capability(&contract, &market, &model),
+            ComputedEngineCapability::InvalidInput { .. }
+        ));
+    }
+}
+
+#[test]
+fn statutory_calendar_2035_preserves_released_history_and_policy_separation() {
+    let released = ChinaExchangeCalendar::sse_2005_2026().unwrap();
+    let projected = ChinaExchangeCalendar::sse_2005_2035().unwrap();
+    let szse = ChinaExchangeCalendar::szse_2005_2035().unwrap();
+    let mut date = released.version.valid_from;
+    while date <= released.version.valid_to {
+        assert_eq!(
+            released.is_business_day(date),
+            projected.is_business_day(date)
+        );
+        date = date.add_days(1);
+    }
+    assert!(projected.version.source.contains("not-released"));
+    for (month, day) in [
+        (1, 1),
+        (2, 8),
+        (2, 12),
+        (4, 4),
+        (5, 1),
+        (6, 11),
+        (9, 17),
+        (10, 1),
+    ] {
+        let date = Date::from_ymd(2035, month, day).unwrap();
+        assert!(!projected.is_business_day(date).unwrap());
+        assert!(!szse.is_business_day(date).unwrap());
+    }
+    let ordinary = Date::from_ymd(2035, 3, 6).unwrap();
+    assert!(projected.is_business_day(ordinary).unwrap());
+    let weekday = ChinaExchangeCalendar::for_horizon(
+        Venue::Sse,
+        2005,
+        2035,
+        CalendarHorizonPolicy::ProvisionalWeekdayBeyondReleased { max_year: 2035 },
+    )
+    .unwrap();
+    assert!(
+        weekday
+            .is_business_day(Date::from_ymd(2035, 2, 8).unwrap())
+            .unwrap()
+    );
+    assert!(
+        ChinaExchangeCalendar::for_horizon(
+            Venue::Sse,
+            2005,
+            2035,
+            CalendarHorizonPolicy::StrictReleasedOnly
+        )
+        .is_err()
+    );
+    assert!(
+        ChinaExchangeCalendar::for_horizon(
+            Venue::Sse,
+            2005,
+            2036,
+            CalendarHorizonPolicy::StatutoryProjectedHoliday { max_year: 2036 }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn coupled_clause_pde_csrc_floor_lock_and_factored_states() {
+    let mut spec = fixture_spec();
+    spec.corporate_actions.clear();
+    spec.issuer_calls.clear();
+    spec.holder_puts.clear();
+    spec.resets.clear();
+    let market = fixture_market(0.25);
+    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
+    let make = |s: ConvertibleBondSpec| {
+        resolve_contract(
+            s.validate().unwrap(),
+            &calendar,
+            market.valuation_date,
+            None,
+        )
+        .unwrap()
+    };
+    let contract = make(spec.clone());
+    let config = ccb::CoupledClausePdeConfig {
+        spot_nodes: 31,
+        time_steps_per_year: 16,
+        soft_call_buckets: 3,
+        put_buckets: 3,
+        ..Default::default()
+    };
+    let base = ccb::price_coupled_clause_afv_pde(&contract, &market, &config).unwrap();
+    assert!(base.total_price >= base.bond_floor && base.bond_floor > 0.0);
+    assert_eq!(base.initial_clause_state_index, 0);
+    assert_eq!(base.strike_grid.len(), 5);
+    assert!(base.reset_option_value_uplift.abs() < 1e-10);
+    spec.resets.push(ResetRule {
+        effective_date: spec.maturity_date,
+        lower_bound: 2.5,
+        upper_bound: None,
+        reset_price: 8.0,
+        trigger: Some(TriggerRule {
+            threshold: 0.95,
+            required_days: 1,
+            window_days: 1,
+            direction: ccb::TriggerDirection::AtMost,
+            ..Default::default()
+        }),
+        floor_ratio: None,
+        statutory_floor: None,
+        source_id: "game".into(),
+    });
+    let contract = make(spec);
+    let locked = ccb::price_coupled_clause_afv_pde(
+        &contract,
+        &market,
+        &ccb::CoupledClausePdeConfig {
+            audited_bps_floor: 11.0,
+            ..config
+        },
+    )
+    .unwrap();
+    assert_eq!(locked.strike_grid, vec![10.0]);
+    assert_eq!(locked.reset_option_value_uplift, 0.0);
+    let active = ccb::price_coupled_clause_afv_pde(&contract, &market, &config).unwrap();
+    assert!(active.reset_option_value_uplift >= -1e-8);
+    assert!(active.bond_floor > 0.0 && active.total_price >= active.bond_floor);
+    let no_approval = ccb::price_coupled_clause_afv_pde(
+        &contract,
+        &market,
+        &ccb::CoupledClausePdeConfig {
+            reset_approval_probability: 0.0,
+            ..config
+        },
+    )
+    .unwrap();
+    assert!(no_approval.reset_option_value_uplift.abs() < 1e-10);
+    assert!(
+        ccb::price_coupled_clause_afv_pde(
+            &contract,
+            &market,
+            &ccb::CoupledClausePdeConfig {
+                ma20_anchor_multiplier: f64::NAN,
+                ..config
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn coupled_clause_call_waiver_and_counter_history_are_priced() {
+    let mut spec = fixture_spec();
+    spec.corporate_actions.clear();
+    spec.resets.clear();
+    spec.holder_puts.clear();
+    spec.conversion.window_start = spec.issue_date;
+    spec.conversion.window_end = spec.maturity_date;
+    let call = &mut spec.issuer_calls[0];
+    call.start_date = Date::from_ymd(2024, 1, 4).unwrap();
+    call.end_date = spec.maturity_date.add_days(-1);
+    call.clean_price = false;
+    call.price = 100.0;
+    let rule = TriggerRule {
+        threshold: 1.05,
+        required_days: 3,
+        window_days: 6,
+        ..Default::default()
+    };
+    call.trigger = Some(rule);
+    let mut market = fixture_market(0.25);
+    market.spot = 11.0;
+    market.equity_surface.as_mut().unwrap().spot = 11.0;
+    let mut contract = resolve_contract(
+        spec.validate().unwrap(),
+        &ChinaExchangeCalendar::sse_2024().unwrap(),
+        market.valuation_date,
+        None,
+    )
+    .unwrap();
+    let config = ccb::CoupledClausePdeConfig {
+        spot_nodes: 31,
+        time_steps_per_year: 16,
+        strike_layers: 1,
+        soft_call_buckets: 3,
+        put_buckets: 3,
+        ..Default::default()
+    };
+    let hard = ccb::price_coupled_clause_afv_pde(&contract, &market, &config).unwrap();
+    let waived = ccb::price_coupled_clause_afv_pde(
+        &contract,
+        &market,
+        &ccb::CoupledClausePdeConfig {
+            call_exercise_probability_when_active: 0.2,
+            ..config
+        },
+    )
+    .unwrap();
+    assert!(waived.call_waiver_value_uplift >= -1e-8);
+    assert!(waived.total_price >= hard.total_price - 1e-8);
+    contract.state.trigger_counters.push(ccb::TriggerCounterState {
+        rule,
+        qualifying_days: 3,
+        window_observations: 3,
+        active: true,
+        window_qualifying_mask: vec![1; 3],
+        audit: vec![],
+    });
+    let active = ccb::price_coupled_clause_afv_pde(&contract, &market, &config).unwrap();
+    assert_eq!(active.initial_clause_state_index, 3);
+    assert!(active.total_price <= hard.total_price + 1e-8);
+    assert!(active.total_price >= 110.0 - 1e-8);
+    let refined = ccb::price_coupled_clause_afv_pde(
+        &contract,
+        &market,
+        &ccb::CoupledClausePdeConfig {
+            time_steps_per_year: 32,
+            ..config
+        },
+    )
+    .unwrap();
+    assert!((refined.total_price - active.total_price).abs() < 1.0);
+}
+
+fn pillar_ift_bump(
+    market: &ConvertibleMarketSnapshot,
+    lane: usize,
+    bump: f64,
+) -> ConvertibleMarketSnapshot {
+    let mut m = market.clone();
+    match lane {
+        0 => {
+            m.spot += bump;
+            if let Some(s) = &mut m.equity_surface {
+                s.spot += bump;
+            }
+        }
+        1 => m.equity_surface.as_mut().unwrap().flat_volatility += bump,
+        2 => {
+            for (t, df) in m
+                .discount_curve
+                .times
+                .iter()
+                .zip(&mut m.discount_curve.discounts)
+            {
+                *df *= (-bump * t).exp();
+            }
+        }
+        3 => {
+            for h in &mut m.credit_curve.as_mut().unwrap().hazard_rates {
+                *h += bump;
+            }
+        }
+        4 => *m.credit_recovery.as_mut().unwrap() += bump,
+        _ => unreachable!(),
+    }
+    m
+}
+
+#[test]
+fn afv_ift_primal_and_tangents_match_central_differences() {
+    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
+    for secured_jdcev in [false, true] {
+        let mut spec = fixture_spec();
+        spec.resets.clear();
+        spec.credit_support.secured = secured_jdcev;
+        let contract = resolve_contract(
+            spec.validate().unwrap(),
+            &calendar,
+            Date::from_ymd(2024, 1, 3).unwrap(),
+            None,
+        )
+        .unwrap();
+        let mut market = fixture_market(0.3);
+        market.spot = 8.73;
+        market.equity_surface.as_mut().unwrap().spot = market.spot;
+        let config = AfvPdeConfig {
+            spot_nodes: 161,
+            time_steps: 160,
+            enable_extended_clauses: true,
+            jdcev: secured_jdcev.then_some(ccb::JdcevParams {
+                reference_spot: 10.0,
+                cev_exponent: -0.3,
+                hazard_equity_elasticity: -0.6,
+                ..ccb::JdcevParams::default()
+            }),
+            ..AfvPdeConfig::default()
+        };
+        let request = DiagnosticsRequest {
+            include_convergence: false,
+            ..DiagnosticsRequest::default()
+        };
+        let report =
+            ccb::price_afv_pde_with_ift_greeks(&contract, &market, &config, &request).unwrap();
+        assert_eq!(
+            report.pde_result,
+            price_afv_pde(&contract, &market, &config, &request).unwrap()
+        );
+        let greeks = [
+            report.delta,
+            report.vega,
+            report.rho,
+            report.omicron_credit,
+            report.upsilon_recovery,
+        ];
+        assert!(
+            greeks
+                .iter()
+                .chain(
+                    [
+                        report.gamma,
+                        report.bond_floor_delta,
+                        report.bond_floor_rho,
+                        report.bond_floor_omicron
+                    ]
+                    .iter()
+                )
+                .all(|g| g.is_finite())
+        );
+        assert!(
+            report.delta > 0.0
+                && report.vega > 0.0
+                && report.omicron_credit < 0.0
+                && report.upsilon_recovery >= 0.0
+        );
+        assert!(report.bond_floor_rho < 0.0 && report.bond_floor_omicron < 0.0);
+        for lane in 0..5 {
+            let bump = if lane == 0 { 1e-4 } else { 1e-5 };
+            let up = price_afv_pde(
+                &contract,
+                &pillar_ift_bump(&market, lane, bump),
+                &config,
+                &request,
+            )
+            .unwrap();
+            let down = price_afv_pde(
+                &contract,
+                &pillar_ift_bump(&market, lane, -bump),
+                &config,
+                &request,
+            )
+            .unwrap();
+            let fd = (up.total_price - down.total_price) / (2.0 * bump);
+            assert!(
+                (greeks[lane] - fd).abs() < 2e-3 * (1.0 + fd.abs()),
+                "secured={secured_jdcev} lane={lane}: tangent={} fd={fd}",
+                greeks[lane]
+            );
+            let bond = match lane {
+                0 => Some(report.bond_floor_delta),
+                2 => Some(report.bond_floor_rho),
+                3 => Some(report.bond_floor_omicron),
+                _ => None,
+            };
+            if let Some(tangent) = bond {
+                let fd = (up.bond_floor - down.bond_floor) / (2.0 * bump);
+                assert!(
+                    (tangent - fd).abs() < 2e-3 * (1.0 + fd.abs()),
+                    "bond lane={lane}: tangent={tangent} fd={fd}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn afv_ift_jump_notice_and_boundary_chain_rules() {
+    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut spec = fixture_spec();
+    spec.resets.clear();
+    spec.issuer_calls[0].notice_days = 12;
+    spec.holder_puts[0].notice_days = 7;
+    let contract = resolve_contract(
+        spec.validate().unwrap(),
+        &calendar,
+        Date::from_ymd(2024, 1, 3).unwrap(),
+        None,
+    )
+    .unwrap();
+    let mut market = fixture_market(0.27);
+    market.spot = 9.13;
+    market.equity_surface.as_mut().unwrap().spot = market.spot;
+    market.dividends.push(DiscreteDividend {
+        date: Date::from_ymd(2024, 6, 3).unwrap(),
+        amount: 0.3,
+    });
+    for boundary in [
+        ccb::AfvBoundaryPolicy::Asymptotic,
+        ccb::AfvBoundaryPolicy::Reflecting,
+        ccb::AfvBoundaryPolicy::Absorbing,
+    ] {
+        let config = AfvPdeConfig {
+            spot_nodes: 101,
+            time_steps: 80,
+            enable_extended_clauses: true,
+            scheme: ccb::AfvPdeScheme::CrankNicolsonRannacher,
+            boundary_policy: boundary,
+            fallback_to_implicit: false,
+            ..AfvPdeConfig::default()
+        };
+        let request = DiagnosticsRequest {
+            include_convergence: false,
+            ..DiagnosticsRequest::default()
+        };
+        let report =
+            ccb::price_afv_pde_with_ift_greeks(&contract, &market, &config, &request).unwrap();
+        assert_eq!(
+            report.pde_result,
+            price_afv_pde(&contract, &market, &config, &request).unwrap()
+        );
+        for (lane, tangent) in [
+            report.delta,
+            report.vega,
+            report.rho,
+            report.omicron_credit,
+            report.upsilon_recovery,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let bump = 1e-5;
+            let up = price_afv_pde(
+                &contract,
+                &pillar_ift_bump(&market, lane, bump),
+                &config,
+                &request,
+            )
+            .unwrap();
+            let down = price_afv_pde(
+                &contract,
+                &pillar_ift_bump(&market, lane, -bump),
+                &config,
+                &request,
+            )
+            .unwrap();
+            let fd = (up.total_price - down.total_price) / (2.0 * bump);
+            assert!(
+                (tangent - fd).abs() < 3e-3 * (1.0 + fd.abs()),
+                "{boundary:?} lane={lane} tangent={tangent} fd={fd}"
+            );
+        }
+    }
+}
+
+#[test]
+fn lsmc_backward_reset_game_defends_put_and_validates_inputs() {
+    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut spec = hand_spec();
+    spec.maturity_redemption_pct = 85.0;
+    spec.holder_puts.push(HolderPutWindow {
+        start_date: Date::from_ymd(2024, 7, 2).unwrap(),
+        end_date: Date::from_ymd(2024, 12, 31).unwrap(),
+        price: 95.0,
+        notice_days: 0,
+        clean_price: false,
+        trigger: Some(TriggerRule {
+            threshold: 0.8,
+            required_days: 5,
+            window_days: 10,
+            missing_policy: MissingObservationPolicy::Skip,
+            direction: ccb::TriggerDirection::Less,
+        }),
+    });
+    spec.resets.push(ResetRule {
+        effective_date: Date::from_ymd(2024, 12, 31).unwrap(),
+        lower_bound: 1.0,
+        upper_bound: Some(10.0),
+        reset_price: 10.0,
+        trigger: Some(TriggerRule {
+            threshold: 0.85,
+            required_days: 3,
+            window_days: 5,
+            missing_policy: MissingObservationPolicy::Skip,
+            direction: ccb::TriggerDirection::Less,
+        }),
+        floor_ratio: None,
+        source_id: "backward-reset".into(),
+        statutory_floor: None,
+    });
+    let contract = resolve_contract(
+        spec.validate().unwrap(),
+        &calendar,
+        Date::from_ymd(2024, 1, 3).unwrap(),
+        None,
+    )
+    .unwrap();
+    let market = hand_market(6.5, 0.18);
+    let config = ccb::LsmcBackwardResetGameConfig {
+        base_config: LsmcConfig {
+            num_paths: 512,
+            steps_per_year: 120,
+            enable_extended_clauses: true,
+            endogenous_reset: Some(ccb::EndogenousResetPolicy {
+                normal_approval_probability: 1.0,
+                ..ccb::EndogenousResetPolicy::default()
+            }),
+            ..LsmcConfig::default()
+        },
+        ..ccb::LsmcBackwardResetGameConfig::default()
+    };
+    let low = ccb::evaluate_lsmc_backward_reset_game(
+        &contract,
+        &market,
+        &ccb::LsmcBackwardResetGameConfig {
+            issuer_dilution_cost_weight: 0.0,
+            ..config.clone()
+        },
+    )
+    .unwrap();
+    let high = ccb::evaluate_lsmc_backward_reset_game(
+        &contract,
+        &market,
+        &ccb::LsmcBackwardResetGameConfig {
+            issuer_dilution_cost_weight: 2.0,
+            ..config.clone()
+        },
+    )
+    .unwrap();
+    assert!(low.backward_reset_uplift >= 0.0 && low.base_report.total_price >= low.unreset_price);
+    assert!(low.expected_reset_count > 0.0, "{low:?}");
+    assert!(low.put_exercise_probability_with_reset <= low.put_exercise_probability_without_reset);
+    assert!(low.expected_reset_count >= high.expected_reset_count);
+    assert_eq!(
+        low.backward_reset_uplift,
+        low.base_report.total_price - low.unreset_price
+    );
+    for lane in 0..3 {
+        for bad in [f64::NAN, f64::INFINITY, -0.1, 2.1] {
+            let mut invalid = config.clone();
+            match lane {
+                0 => invalid.issuer_dilution_cost_weight = bad,
+                1 => invalid.exploratory_reset_probability = bad,
+                _ => invalid.min_put_counter_progress_for_reset = bad,
+            }
+            assert!(matches!(
+                ccb::evaluate_lsmc_backward_reset_game(&contract, &market, &invalid),
+                Err(ccb::CbPricingError::InvalidRequest(_))
+            ));
+        }
+    }
+    let mut no_approval = config.clone();
+    no_approval
+        .base_config
+        .endogenous_reset
+        .as_mut()
+        .unwrap()
+        .normal_approval_probability = 0.0;
+    let blocked = ccb::evaluate_lsmc_backward_reset_game(&contract, &market, &no_approval).unwrap();
+    assert_eq!(blocked.expected_reset_count, 0.0);
+    assert_eq!(blocked.backward_reset_uplift, 0.0);
+    let mut blocked_floor = config.clone();
+    blocked_floor
+        .base_config
+        .endogenous_reset
+        .as_mut()
+        .unwrap()
+        .forbid_reset_below_bps = true;
+    blocked_floor
+        .base_config
+        .endogenous_reset
+        .as_mut()
+        .unwrap()
+        .audited_bps = 1000.0;
+    let blocked =
+        ccb::evaluate_lsmc_backward_reset_game(&contract, &market, &blocked_floor).unwrap();
+    assert_eq!(blocked.expected_reset_count, 0.0);
+    assert_eq!(blocked.base_report.total_price, blocked.unreset_price);
+    let serialized = serde_json::to_string(&low).unwrap();
+    assert_eq!(
+        low,
+        serde_json::from_str::<ccb::LsmcBackwardResetGameReport>(&serialized).unwrap()
+    );
+    // Zero dispersion and deterministic equity exercise the variance guard.
+    let deterministic = ccb::evaluate_lsmc_backward_reset_game(
+        &contract,
+        &hand_market(6.5, 0.0),
+        &ccb::LsmcBackwardResetGameConfig {
+            exploratory_reset_probability: 0.0,
+            ..config
+        },
+    )
+    .unwrap();
+    assert!(deterministic.base_report.total_price.is_finite());
+}
+
+#[test]
+fn afv_ift_gamma_is_spatial_stencil_and_agrees_with_resolved_bumps() {
+    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
+    let contract = resolve_contract(
+        hand_spec().validate().unwrap(),
+        &calendar,
+        Date::from_ymd(2024, 1, 3).unwrap(),
+        None,
+    )
+    .unwrap();
+    let market = hand_market(9.7, 0.3);
+    let config = AfvPdeConfig {
+        spot_nodes: 401,
+        time_steps: 300,
+        smoothing_width: 0.01,
+        ..AfvPdeConfig::default()
+    };
+    let request = DiagnosticsRequest {
+        include_convergence: false,
+        ..DiagnosticsRequest::default()
+    };
+    let r = ccb::price_afv_pde_with_ift_greeks(&contract, &market, &config, &request).unwrap();
+    let dx = 2.0 * config.log_half_width / (config.spot_nodes - 1) as f64;
+    let up = price_afv_pde(
+        &contract,
+        &pillar_ift_bump(&market, 0, market.spot * (dx.exp() - 1.0)),
+        &config,
+        &request,
+    )
+    .unwrap()
+    .total_price;
+    let down = price_afv_pde(
+        &contract,
+        &pillar_ift_bump(&market, 0, market.spot * ((-dx).exp() - 1.0)),
+        &config,
+        &request,
+    )
+    .unwrap()
+    .total_price;
+    let stencil = ((up - 2.0 * r.pde_result.total_price + down) / (dx * dx)
+        - (up - down) / (2.0 * dx))
+        / market.spot.powi(2);
+    assert!(
+        (r.gamma - stencil).abs() < 1e-4,
+        "gamma={} stencil={stencil}",
+        r.gamma
+    );
+    // Resolve several spatial cells: infinitesimal bumps of a moving grid
+    // differentiate a piecewise-linear terminal payoff, not its spatial gamma.
+    let bump = market.spot * dx * 3.0;
+    let up = price_afv_pde(
+        &contract,
+        &pillar_ift_bump(&market, 0, bump),
+        &config,
+        &request,
+    )
+    .unwrap()
+    .total_price;
+    let down = price_afv_pde(
+        &contract,
+        &pillar_ift_bump(&market, 0, -bump),
+        &config,
+        &request,
+    )
+    .unwrap()
+    .total_price;
+    let fd = (up - 2.0 * r.pde_result.total_price + down) / (bump * bump);
+    assert!(
+        r.gamma > 0.0 && (r.gamma - fd).abs() < 0.05 * (1.0 + fd.abs()),
+        "gamma={} fd={fd}",
+        r.gamma
+    );
+}
+
+#[test]
+fn afv_ift_smile_quanto_and_equity_default_sources() {
+    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
+    for policy in [
+        ccb::DefaultResolutionPolicy::StockSettlement,
+        ccb::DefaultResolutionPolicy::EquityAndBondRecovery,
+    ] {
+        let mut spec = hand_spec();
+        spec.default_terms.policy = policy;
+        spec.default_terms.equity_loss = 0.6;
+        let contract = resolve_contract(
+            spec.validate().unwrap(),
+            &calendar,
+            Date::from_ymd(2024, 1, 3).unwrap(),
+            None,
+        )
+        .unwrap();
+        let mut market = fixture_market(0.3);
+        market.spot = 9.21;
+        market.equity_surface.as_mut().unwrap().spot = market.spot;
+        market.cross_currency = Some(ccb::CrossCurrencyTerms {
+            fixed_fx_rate: 1.0,
+            spot_fx_rate: 1.0,
+            fx_volatility: 0.12,
+            fx_equity_correlation: 0.3,
+            foreign_interest_rate: 0.02,
+            floating_fx_parity: false,
+        });
+        market.equity_smile = Some(ccb::EquityVolSmileSource::Svi(ql_vol::AdSviSmile::new(
+            10.0, 1.0, 0.04, 0.1, -0.3, 0.0, 0.2,
+        )));
+        let config = AfvPdeConfig {
+            spot_nodes: 121,
+            time_steps: 120,
+            enable_extended_clauses: true,
+            use_volatility_smile: true,
+            jdcev: Some(ccb::JdcevParams {
+                reference_spot: 10.0,
+                cev_exponent: -0.2,
+                hazard_equity_elasticity: -0.4,
+                ..ccb::JdcevParams::default()
+            }),
+            ..AfvPdeConfig::default()
+        };
+        let request = DiagnosticsRequest {
+            include_convergence: false,
+            ..DiagnosticsRequest::default()
+        };
+        let report =
+            ccb::price_afv_pde_with_ift_greeks(&contract, &market, &config, &request).unwrap();
+        assert_eq!(
+            report.pde_result,
+            price_afv_pde(&contract, &market, &config, &request).unwrap()
+        );
+        for (lane, tangent) in [
+            report.delta,
+            report.vega,
+            report.rho,
+            report.omicron_credit,
+            report.upsilon_recovery,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let bump = 1e-5;
+            let up = price_afv_pde(
+                &contract,
+                &pillar_ift_bump(&market, lane, bump),
+                &config,
+                &request,
+            )
+            .unwrap();
+            let down = price_afv_pde(
+                &contract,
+                &pillar_ift_bump(&market, lane, -bump),
+                &config,
+                &request,
+            )
+            .unwrap();
+            let fd = (up.total_price - down.total_price) / (2.0 * bump);
+            assert!(
+                (tangent - fd).abs() < 3e-3 * (1.0 + fd.abs()),
+                "{policy:?} lane={lane} tangent={tangent} fd={fd}"
+            );
+        }
+    }
+}
