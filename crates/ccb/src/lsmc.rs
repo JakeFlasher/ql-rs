@@ -538,7 +538,7 @@ struct LsmcStepSchedule<'a> {
     hazard: f64,
     drift: f64,
     dividend_amounts: Vec<f64>,
-    distinct_weekday: bool,
+    distinct_session: bool,
     crossed_events: Vec<&'a crate::events::ResolvedEvent>,
     default_prob: f64,
     call_win: bool,
@@ -946,7 +946,7 @@ fn price_lsmc_cb_internal(
         hazard: 0.0,
         drift: 0.0,
         dividend_amounts: Vec::new(),
-        distinct_weekday: false,
+        distinct_session: false,
         crossed_events: Vec::new(),
         default_prob: 0.0,
         call_win: false,
@@ -985,7 +985,12 @@ fn price_lsmc_cb_internal(
             .iter()
             .filter(|dividend| {
                 let dividend_time = (dividend.date - contract.valuation_date) as f64 / 365.0;
-                dividend_time > left_time + 1e-12 && dividend_time <= time + 1e-12
+                dividend_time > left_time + 1e-12
+                    && dividend_time <= time + 1e-12
+                    && !contract
+                        .events_on(dividend.date)
+                        .iter()
+                        .any(|event| matches!(event.kind, EventKind::Dividend))
             })
             .map(|dividend| dividend.amount)
             .collect::<Vec<_>>();
@@ -1010,7 +1015,7 @@ fn price_lsmc_cb_internal(
             .find(|call| {
                 date >= call.start_date
                     && date <= call.end_date
-                    && call.hard_protection_until.is_none_or(|until| date >= until)
+                    && call.hard_protection_until.is_none_or(|until| date > until)
             })
             .map_or(0, |call| call.notice_days);
         let put_notice_days = put_notice_days_on(contract, date);
@@ -1024,7 +1029,8 @@ fn price_lsmc_cb_internal(
             hazard,
             drift: (rf - borrow - half_sigma2) * dt,
             dividend_amounts,
-            distinct_weekday: date != previous_schedule_date && !date.is_weekend(),
+            distinct_session: date != previous_schedule_date
+                && contract.calendar.is_business_day(date)?,
             crossed_events,
             default_prob: 1.0 - (-hazard * dt).exp(),
             call_win: if call_waiver {
@@ -1164,7 +1170,7 @@ fn price_lsmc_cb_internal(
                 }
                 let mut suspended_today = false;
                 if let Some(suspension_probability) = config.daily_suspension_probability
-                    && schedule.distinct_weekday
+                    && schedule.distinct_session
                 {
                     let u_suspension =
                         rng.uniform4(base_path, (step as u32).wrapping_add(0xC000))[3];
@@ -1175,7 +1181,7 @@ fn price_lsmc_cb_internal(
                 }
                 if !suspended_today && let Some(limit) = config.daily_stock_price_limit_pct {
                     let step_limit = (limit * (dt * 242.0).max(1.0 / 242.0).sqrt()).min(0.99);
-                    let ref_spot = if schedule.distinct_weekday {
+                    let ref_spot = if schedule.distinct_session {
                         last_weekday_close
                     } else {
                         prev_spot
@@ -1219,7 +1225,7 @@ fn price_lsmc_cb_internal(
                     }
                 }
                 if let Some(rule) = config.face_value_delisting
-                    && schedule.distinct_weekday
+                    && schedule.distinct_session
                     && !suspended_today
                 {
                     if spots[step] < rule.face_threshold {
@@ -1240,13 +1246,13 @@ fn price_lsmc_cb_internal(
                     ObservationStatus::Traded
                 };
                 let close = Some(spots[step]);
-                if schedule.distinct_weekday {
+                if schedule.distinct_session {
                     if let Some(state) = soft_state.as_mut() {
                         if schedule.call_win {
                             if schedule.call_waiver {
                                 state.reset();
                             } else {
-                                state.observe(close, conversion_price, status);
+                                state.try_observe(schedule.date, close, conversion_price, status)?;
                             }
                             soft_call[step] = state.active();
                         } else {
@@ -1254,7 +1260,8 @@ fn price_lsmc_cb_internal(
                         }
                     }
                     if let Some(state) = reset_state.as_mut() {
-                        let active = state.observe(close, conversion_price, status);
+                        let active =
+                            state.try_observe(schedule.date, close, conversion_price, status)?;
                         if let Some(game) = game_config {
                             reset_active[step] = active;
                             let (ma20, previous_close) = rolling_close_stats(
@@ -1270,7 +1277,12 @@ fn price_lsmc_cb_internal(
                                 .max(auto_reset_floor);
                             if let Some(put) = put_state.as_mut() {
                                 if schedule.put_win {
-                                    put.observe(close, conversion_price, status);
+                                    put.try_observe(
+                                        schedule.date,
+                                        close,
+                                        conversion_price,
+                                        status,
+                                    )?;
                                 } else {
                                     put.reset();
                                 }
@@ -1401,8 +1413,8 @@ fn price_lsmc_cb_internal(
                     }
                     if let Some(state) = put_state.as_mut() {
                         if schedule.put_win {
-                            if game_config.is_none() {
-                                state.observe(close, conversion_price, status);
+                            if game_config.is_none() || reset_state.is_none() {
+                                state.try_observe(schedule.date, close, conversion_price, status)?;
                             }
                             conditional_put[step] = state.active();
                         } else {
@@ -1415,7 +1427,7 @@ fn price_lsmc_cb_internal(
                     soft_call_progress[step] = trigger_progress(soft_state.as_ref());
                 }
                 if (config.endogenous_reset.is_some() || game_config.is_some())
-                    && schedule.distinct_weekday
+                    && schedule.distinct_session
                     && !suspended_today
                 {
                     close_ring[close_ring_pos] = spots[step];
@@ -1425,7 +1437,7 @@ fn price_lsmc_cb_internal(
                 if (config.endogenous_reset.is_some()
                     || game_config.is_some()
                     || config.daily_stock_price_limit_pct.is_some())
-                    && schedule.distinct_weekday
+                    && schedule.distinct_session
                     && !suspended_today
                 {
                     last_weekday_close = spots[step];
@@ -1463,9 +1475,9 @@ fn price_lsmc_cb_internal(
                 reset_executed,
             });
         }
-        generated
+        Ok::<_, CbPricingError>(generated)
     };
-    let mut path_states = simulate_paths(&PhiloxRng::new(config.seed), None);
+    let mut path_states = simulate_paths(&PhiloxRng::new(config.seed), None)?;
 
     let degree = config.basis_degree.saturating_add(1).min(16);
     let mut fitted_coefficients = vec![[0.0_f64; 17]; steps + 1];
@@ -1532,7 +1544,7 @@ fn price_lsmc_cb_internal(
         path_states = simulate_paths(
             &PhiloxRng::new(config.seed.wrapping_add(0x9E37_79B9_7F4A_7C15)),
             Some(&fitted_coefficients),
-        );
+        )?;
         (values, stopping, stopped_step) = evaluate_reset_game_paths(
             contract,
             config,
@@ -1725,7 +1737,7 @@ fn price_lsmc_cb_internal(
             .for_each(|value| *value *= first_step_discount);
         if config.out_of_sample_evaluation {
             let evaluation_seed = config.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let evaluation_paths = simulate_paths(&PhiloxRng::new(evaluation_seed), None);
+            let evaluation_paths = simulate_paths(&PhiloxRng::new(evaluation_seed), None)?;
             let (evaluation_values, evaluation_stopping, evaluation_stopped_step) =
                 evaluate_paths_with_coefficients(
                     contract,
@@ -3113,6 +3125,9 @@ fn apply_path_event(
             }
         },
         EventKind::Dividend => {
+            // Contract dividends are ordered with the other corporate actions;
+            // matching market entries were excluded from the separate cash jumps.
+            *spot = (*spot - event.cash_amount).max(1e-12);
             if let Some(action) = contract
                 .spec
                 .spec
@@ -3263,7 +3278,7 @@ fn active_call_event(
         .filter(|(_, call)| {
             date >= call.start_date
                 && date <= call.end_date
-                && call.hard_protection_until.is_none_or(|until| date >= until)
+                && call.hard_protection_until.is_none_or(|until| date > until)
         })
         .find_map(|(index, call)| {
             let matches_prefix = |source_id: &str| {

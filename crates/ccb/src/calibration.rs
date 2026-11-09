@@ -784,7 +784,7 @@ impl CbCalibrator {
         let price = |quote_market: &ConvertibleMarketSnapshot| -> Result<(f64, Option<[f64; 2]>), CbPricingError> {
             if use_ift {
                 let CbModel::AfvPde(config) = model else { unreachable!() };
-                let ift = price_afv_pde_with_ift_greeks(contract, quote_market, &config, &DiagnosticsRequest::default())?;
+                let ift = price_afv_pde_with_ift_greeks(contract, quote_market, &config, &DiagnosticsRequest { include_convergence: false, ..Default::default() })?;
                 let doas = match objective.oas_shift_mode {
                     OasShiftMode::ParallelRatesAndCredit => ift.rho,
                     OasShiftMode::CreditOnly => ift.omicron_credit,
@@ -1428,7 +1428,10 @@ pub fn calibrate_afv_joint_vol_hazard_with_ift(
             contract,
             market,
             &config.afv_config,
-            &DiagnosticsRequest::default(),
+            &DiagnosticsRequest {
+                include_convergence: false,
+                ..Default::default()
+            },
         )
     };
     let residuals = |ift: &AfvPdeIftGreeksReport| {
@@ -1441,9 +1444,8 @@ pub fn calibrate_afv_joint_vol_hazard_with_ift(
     let mut vol = base_vol.clamp(config.min_volatility, config.max_volatility);
     let mut hazard = 0.0_f64.clamp(config.min_hazard_shift, config.max_hazard_shift);
     let mut calibrated_market = candidate_market(vol, hazard);
-    let (mut current_ift, mut current_bond_vega) = evaluate(&calibrated_market)?;
+    let (mut current_ift, mut current_bond_vega, mut pde_solves) = evaluate(&calibrated_market)?;
     let mut r = residuals(&current_ift);
-    let mut pde_solves = 1;
     let mut iterations = 0;
     let mut damping = config.initial_damping;
     let mut last_step = if converged(r) { 0.0 } else { f64::INFINITY };
@@ -1472,8 +1474,8 @@ pub fn calibrate_afv_joint_vol_hazard_with_ift(
         let trial_vol = (vol + dv).clamp(config.min_volatility, config.max_volatility);
         let trial_hazard = (hazard + dh).clamp(config.min_hazard_shift, config.max_hazard_shift);
         let trial_market = candidate_market(trial_vol, trial_hazard);
-        let (trial, trial_bond_vega) = evaluate(&trial_market)?;
-        pde_solves += 1;
+        let (trial, trial_bond_vega, trial_solves) = evaluate(&trial_market)?;
+        pde_solves += trial_solves;
         let trial_r = residuals(&trial);
         if trial_r[0].hypot(trial_r[1]) < r[0].hypot(r[1]) {
             last_step = (trial_vol - vol).abs().max((trial_hazard - hazard).abs());

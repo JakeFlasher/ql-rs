@@ -1079,16 +1079,7 @@ pub(crate) fn trigger_event_probability_with_vol(
         .trigger_counters
         .iter()
         .find(|counter| counter.rule == *rule);
-    let mut state = 0usize;
-    if let Some(counter) = counter
-        && counter.rule == *rule
-        && counter.window_qualifying_mask.len() <= counter.rule.window_days
-        && !counter.window_qualifying_mask.is_empty()
-    {
-        for code in &counter.window_qualifying_mask {
-            state = space.transition(state, *code == 3);
-        }
-    }
+    let state = space.seed_state(counter);
     let elapsed = ((date - contract.valuation_date).max(0) as usize).min(rule.window_days);
     if elapsed == 0 {
         return f64::from(space.active(state));
@@ -1140,6 +1131,40 @@ pub(crate) fn diluted_conversion_ratio(ratio: f64, dilution: Option<&DilutionTer
     match dilution {
         Some(terms) => ratio * terms.effective_ratio_multiplier(ratio),
         None => ratio,
+    }
+}
+
+// A notice option premium is not immediate equity settlement. Preserve the
+// continuation cash component unless the issuer actually exercises the cap.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn call_cash_component<T: ql_ad::Real>(
+    value: T,
+    bond: T,
+    available: bool,
+    conversion: T,
+    call_price: f64,
+    notice_days: u32,
+    ceiling: T,
+) -> T {
+    if value.val() < ceiling.val() {
+        bond
+    } else if available
+        && conversion.val() > call_price
+        && conversion.val() >= ceiling.val() - 1e-12
+    {
+        T::zero()
+    } else if notice_days == 0 {
+        ceiling
+    } else {
+        bond.min_val(ceiling)
+    }
+}
+
+pub(crate) fn put_cash_component<T: ql_ad::Real>(value: T, bond: T, floor: T) -> T {
+    if floor.val() > value.val() {
+        floor
+    } else {
+        bond
     }
 }
 

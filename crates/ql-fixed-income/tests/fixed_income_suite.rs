@@ -1037,7 +1037,7 @@ fn dual_listed_marginals_exercise_and_credit_split() {
                 debt += p * (s.face_value + coupon);
             }
         }
-        debt = (debt + coupon) * (-(s.rate + s.credit_spread) * dt).exp();
+        debt *= (-(s.rate + s.credit_spread) * dt).exp();
         let expected = eq * (-s.rate * dt).exp() + debt;
         let r = price_dual_listed_basket_convertible_2d(&s, 1);
         assert!((r.total_price - expected.max(s.spot_1).max(s.spot_2)).abs() < 1e-12);
@@ -1322,7 +1322,7 @@ fn cross_currency_one_step_frechet_reference_and_exercise() {
                 debt += probability * (s.face_value + coupon);
             }
         }
-        debt = (debt + coupon) * (-(s.domestic_rate + s.credit_spread)).exp();
+        debt *= (-(s.domestic_rate + s.credit_spread)).exp();
         let total = debt + equity * (-s.domestic_rate).exp();
         let result = price_cross_currency_convertible_2d(&s, 1);
         assert!((result.total_price - total).abs() < 1e-12);
@@ -1474,8 +1474,8 @@ fn parisian_path_reference(
     let p = (((spec.rate - spec.div_yield) * dt).exp() - 1.0 / u) / (u - 1.0 / u);
     let up = parisian_path_reference(spec, steps, n + 1, (spot * u, tier, call, reset));
     let down = parisian_path_reference(spec, steps, n + 1, (spot / u, tier, call, reset));
-    let debt =
-        (p * up[1] + (1.0 - p) * down[1] + coupon) * (-(spec.rate + spec.credit_spread) * dt).exp();
+    let debt = (p * up[1] + (1.0 - p) * down[1]) * (-(spec.rate + spec.credit_spread) * dt).exp()
+        + if n > 0 { coupon } else { 0.0 };
     let mut value = [
         debt + (-spec.rate * dt).exp() * (p * (up[0] - up[1]) + (1.0 - p) * (down[0] - down[1])),
         debt,
@@ -1527,7 +1527,7 @@ fn parisian_matches_full_path_tree_and_observes_root_and_maturity() {
     spec.base_coupon_rate = 0.01;
     spec.max_reset_tiers = 2;
     spec.reset_floor_price = 80.0;
-    for (window, expected) in [(1, 110.0), (2, 106.0), (3, 102.0)] {
+    for (window, expected) in [(1, 105.0), (2, 105.0), (3, 101.0)] {
         spec.reset_excursion_steps = window;
         let report = price_parisian_step_up_reset_convertible(&spec, 1);
         assert!((report.total_price - expected).abs() < 1e-12);
@@ -1755,7 +1755,7 @@ fn bail_in_discounted_conservation_mda_and_probabilities() {
         let cancelled = price_bail_in_capital_waterfall(&s, steps);
         let df = (-(s.rate + s.credit_spread) / steps as f64).exp();
         let coupon_pv = s.at1_notional * s.at1_coupon_rate / steps as f64
-            * (0..=steps).map(|k| df.powi(k as i32)).sum::<f64>();
+            * (1..=steps).map(|k| df.powi(k as i32)).sum::<f64>();
         assert_eq!(paid.at1_trigger_probability, 0.0);
         assert_eq!(paid.ponv_trigger_probability, 0.0);
         assert!(
@@ -1894,5 +1894,173 @@ fn cycle3_goal2_invalid_inputs_are_rejected() {
         let mut s = bail_in.clone();
         mutate(&mut s);
         assert!(std::panic::catch_unwind(|| price_bail_in_capital_waterfall(&s, 2)).is_err());
+    }
+}
+
+#[test]
+fn adversarial_step_coupons_match_discounted_cash_flows() {
+    for steps in [1, 4, 17] {
+        let mut basket = dual_listed_spec(1e-8, 1e-8, 0.0);
+        basket.maturity = 1.0;
+        basket.call_price = None;
+        basket.put_price = None;
+        let cash_price = |face: f64, rate: f64, coupon_rate: f64| {
+            let dt = 1.0 / steps as f64;
+            face * (-rate).exp()
+                + face
+                    * coupon_rate
+                    * dt
+                    * (1..=steps)
+                        .map(|k| (-rate * dt * k as f64).exp())
+                        .sum::<f64>()
+        };
+        let result = price_dual_listed_basket_convertible_2d(&basket, steps);
+        let expected = cash_price(
+            basket.face_value,
+            basket.rate + basket.credit_spread,
+            basket.coupon_rate,
+        );
+        assert!((result.total_price - expected).abs() < 1e-10);
+        assert!((result.debt_component - expected).abs() < 1e-10);
+        assert!((result.single_leg_1_price - expected).abs() < 1e-10);
+        assert!((result.single_leg_2_price - expected).abs() < 1e-10);
+        let mut fx = cross_currency_spec(1e-8, 1.1, 0.0);
+        fx.maturity = 1.0;
+        fx.call_price = None;
+        fx.put_price = None;
+        for mode in [
+            fx.mode,
+            CrossCurrencyConvertibleMode::QuantoFixedFx { fixed_fx_rate: 1.1 },
+        ] {
+            fx.mode = mode;
+            let result = price_cross_currency_convertible_2d(&fx, steps);
+            let expected = cash_price(
+                fx.face_value,
+                fx.domestic_rate + fx.credit_spread,
+                fx.coupon_rate,
+            );
+            assert!((result.total_price - expected).abs() < 1e-10);
+            assert!((result.debt_component - expected).abs() < 1e-10);
+        }
+        let mut parisian = parisian_spec(1e-8, 0.0);
+        parisian.maturity = 1.0;
+        parisian.max_reset_tiers = 0;
+        parisian.put_price = None;
+        let result = price_parisian_step_up_reset_convertible(&parisian, steps);
+        let expected = cash_price(
+            parisian.face_value,
+            parisian.rate + parisian.credit_spread,
+            parisian.base_coupon_rate,
+        );
+        assert!((result.total_price - expected).abs() < 1e-10);
+        assert!((result.debt_component - expected).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn adversarial_quanto_is_one_dimensional_with_quanto_adjusted_carry() {
+    for fx_vol in [1e-12, 0.2] {
+        let mut spec = cross_currency_spec(90.7, 1.1, 0.35);
+        spec.maturity = 1.0;
+        spec.fx_vol = fx_vol;
+        spec.coupon_rate = 0.0;
+        spec.mode = CrossCurrencyConvertibleMode::QuantoFixedFx { fixed_fx_rate: 1.2 };
+        let reference = NoticePeriodConvertibleSpec {
+            bond: ConvertibleBondSpec {
+                spot: spec.foreign_spot,
+                conversion_ratio: spec.conversion_ratio * 1.2,
+                face_value: spec.face_value,
+                coupon_rate: 0.0,
+                coupon_times: vec![],
+                maturity: spec.maturity,
+                rate: spec.domestic_rate,
+                div_yield: spec.domestic_rate - spec.foreign_rate
+                    + spec.div_yield
+                    + spec.eq_fx_correlation * spec.equity_vol * spec.fx_vol,
+                credit_spread: spec.credit_spread,
+                vol: spec.equity_vol,
+                call_price: None,
+                put_price: None,
+            },
+            notice_period: 0.0,
+            soft_call_trigger_spot: 130.0,
+            dividend_time: None,
+            dividend_amount: 0.0,
+        };
+        let expected = price_convertible_bond_with_notice_shout(&reference, 12, 12);
+        let result = price_cross_currency_convertible_2d(&spec, 12);
+        assert!((result.total_price - expected.total_price).abs() < 1e-10);
+        assert!((result.debt_component - expected.bond_floor).abs() < 1e-10);
+        spec.fx_spot_dom_per_for = 3.0;
+        assert_eq!(price_cross_currency_convertible_2d(&spec, 12), result);
+    }
+}
+
+#[test]
+fn adversarial_pledge_pre_dividend_conversion_precedes_certain_liquidation() {
+    let mut spec = lattice_pledge(100.0, 0.0, 1.0);
+    spec.bond.maturity = 1.0;
+    spec.bond.rate = -0.2;
+    spec.bond.div_yield = -0.1;
+    spec.bond.conversion_ratio = 2.0;
+    spec.bond.coupon_rate = 0.0;
+    spec.bond.coupon_times.clear();
+    spec.bond.call_price = None;
+    spec.bond.put_price = None;
+    spec.pledged_shares = 1.0;
+    spec.escrow_cash = 0.0;
+    spec.maintenance_coverage = 0.95;
+    spec.replenishment_coverage = 1.0;
+    spec.replenishment_probability = 0.0;
+    spec.dividend_step = Some(1);
+    let expected = 200.0 * 0.1_f64.exp();
+    for result in [
+        price_exchangeable_bond_pledge_tree(&spec, 1),
+        price_exchangeable_bond_pledge_lattice(
+            &spec,
+            &ExchangeableBondPledgeLatticeConfig {
+                steps: 1,
+                escrow_buckets: 8,
+            },
+        ),
+    ] {
+        assert!((result.total_price - expected).abs() < 1e-10, "{result:?}");
+        assert_eq!(result.bond_floor, 0.0);
+        assert_eq!(result.liquidation_probability, 0.0);
+        assert_eq!(result.expected_replenishment_pv, 0.0);
+    }
+}
+
+#[test]
+fn adversarial_coco_outward_drift_boundaries_preserve_constant_claims() {
+    for (equity_carry, capital_drift) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+        let mut spec = coupled_coco_spec(10.0);
+        spec.maturity = 1.0;
+        spec.rate = 0.0;
+        spec.div_yield = -equity_carry;
+        spec.credit_spread = 0.0;
+        spec.vol = 0.0;
+        spec.cet1_equity_beta = 0.0;
+        spec.cet1_drift = capital_drift;
+        spec.cet1_trigger = 0.0;
+        spec.mda_threshold = 0.0;
+        spec.lower_strike = 1e-6;
+        spec.upper_strike = 1e6;
+        spec.collar = MandatoryLatticeCollar::Decs;
+        spec.coupon_rate = 0.02;
+        spec.coupon_times = vec![1.0];
+        let config = CoupledCoCoMandatoryPdeConfig {
+            spot_nodes: 9,
+            cet1_nodes: 9,
+            time_steps: 2,
+            cet1_mean_reversion_speed: 0.0,
+            ..coco_pde_config(0.0)
+        };
+        let result = price_coupled_coco_mandatory_adi_pde(&spec, &config);
+        assert!(
+            (result.total_price - spec.face_value * 1.02).abs() < 1e-10,
+            "{result:?}"
+        );
+        assert_eq!(result.trigger_probability, 0.0);
     }
 }

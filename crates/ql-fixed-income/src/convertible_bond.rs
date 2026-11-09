@@ -3555,7 +3555,11 @@ impl<T: Real> PledgeTree<'_, T> {
         };
         let liquidation = collateral.min_val(b.face_value);
         if survival.val() == 0.0 {
-            return [liquidation, liquidation, T::one(), T::zero()];
+            return if s.dividend_step == Some(k) && pre_div_conversion.val() > liquidation.val() {
+                [pre_div_conversion, T::zero(), T::zero(), T::zero()]
+            } else {
+                [liquidation, liquidation, T::one(), T::zero()]
+            };
         }
         let topup = if margin {
             (s.replenishment_coverage * b.face_value - collateral).max_val(T::zero())
@@ -3908,7 +3912,8 @@ fn tf_redemption<T: Real>(conversion: T, redemption: T) -> [T; 2] {
 }
 
 fn tf_discount<T: Real>(expected: [T; 2], coupon: T, rf: T, risky: T) -> [T; 2] {
-    let debt = risky * (expected[1] + coupon);
+    // The current observation's coupon is not a next-period cash flow.
+    let debt = risky * expected[1] + coupon;
     [rf * (expected[0] - expected[1]) + debt, debt]
 }
 
@@ -3983,9 +3988,9 @@ pub fn price_dual_listed_basket_convertible_2d<T: Real>(
     let risky = (-(spec.rate + spec.credit_spread) * dt).exp();
     let coupon = spec.face_value * spec.coupon_rate * dt;
     let terminal = |c: T| tf_redemption(c, spec.face_value + coupon);
-    let continuation = |e: [T; 2], c: T| {
+    let continuation = |e: [T; 2], c: T, k: usize| {
         tf_exercise(
-            tf_discount(e, coupon, rf, risky),
+            tf_discount(e, if k > 0 { coupon } else { T::zero() }, rf, risky),
             c,
             spec.call_price,
             spec.put_price,
@@ -4024,7 +4029,7 @@ pub fn price_dual_listed_basket_convertible_2d<T: Real>(
                             e[m] += *p * values[index + offset][m];
                         }
                     }
-                    continuation(e, c)
+                    continuation(e, c, k)
                 };
             }
             for (single, p, c) in [
@@ -4039,6 +4044,7 @@ pub fn price_dual_listed_basket_convertible_2d<T: Real>(
                             p * single[i][m] + (T::one() - p) * single[i + 1][m]
                         }),
                         c,
+                        k,
                     )
                 };
             }
@@ -4179,20 +4185,37 @@ fn cross_currency_convertible_value<T: Real>(
     let equity_carry =
         spec.foreign_rate - spec.div_yield - spec.eq_fx_correlation * spec.equity_vol * spec.fx_vol;
     let (us, ds, ps) = validated_crr_step(equity_carry, spec.equity_vol, dt);
-    let (ux, dx, px) = validated_crr_step(spec.domestic_rate - spec.foreign_rate, spec.fx_vol, dt);
-    let correlation = if spec.equity_vol.val() <= 1e-14 || spec.fx_vol.val() <= 1e-14 {
-        T::zero()
-    } else {
-        spec.eq_fx_correlation
+    // Fixed-FX conversion has only one state dimension; FX volatility still
+    // enters the domestic-measure equity carry above.
+    let (ux, dx, probabilities) = match spec.mode {
+        CrossCurrencyConvertibleMode::QuantoFixedFx { .. } => (T::one(), T::one(), None),
+        CrossCurrencyConvertibleMode::CompositeStochasticFx { .. } => {
+            let (ux, dx, px) =
+                validated_crr_step(spec.domestic_rate - spec.foreign_rate, spec.fx_vol, dt);
+            let correlation = if spec.fx_vol.val() <= 1e-14 {
+                T::zero()
+            } else {
+                spec.eq_fx_correlation
+            };
+            (
+                ux,
+                dx,
+                Some(correlated_crr_probabilities(ps, px, correlation)),
+            )
+        }
     };
-    let probabilities = correlated_crr_probabilities(ps, px, correlation);
     let rf = (-spec.domestic_rate * dt).exp();
     let risky = (-(spec.domestic_rate + spec.credit_spread) * dt).exp();
     let coupon = spec.face_value * spec.coupon_rate * dt;
-    let width = steps + 1;
-    let mut values = vec![[T::zero(); 2]; width * width];
+    let width = if probabilities.is_some() {
+        steps + 1
+    } else {
+        1
+    };
+    let mut values = vec![[T::zero(); 2]; (steps + 1) * width];
     for n in (0..=steps).rev() {
-        let fx: Vec<T> = (0..=n)
+        let fx_nodes = if probabilities.is_some() { n + 1 } else { 1 };
+        let fx: Vec<T> = (0..fx_nodes)
             .map(|j| match spec.mode {
                 CrossCurrencyConvertibleMode::CompositeStochasticFx { fx_floor, fx_cap } => {
                     let mut x =
@@ -4220,13 +4243,19 @@ fn cross_currency_convertible_value<T: Real>(
                     tf_redemption(conversion, spec.face_value + coupon)
                 } else {
                     let mut expected = [T::zero(); 2];
-                    for (p, offset) in probabilities.iter().zip([0, 1, width, width + 1]) {
-                        for m in 0..2 {
-                            expected[m] += *p * values[index + offset][m];
+                    if let Some(probabilities) = probabilities {
+                        for (p, offset) in probabilities.iter().zip([0, 1, width, width + 1]) {
+                            for m in 0..2 {
+                                expected[m] += *p * values[index + offset][m];
+                            }
                         }
+                    } else {
+                        expected = std::array::from_fn(|m| {
+                            ps * values[index][m] + (T::one() - ps) * values[index + 1][m]
+                        });
                     }
                     tf_exercise(
-                        tf_discount(expected, coupon, rf, risky),
+                        tf_discount(expected, if n > 0 { coupon } else { T::zero() }, rf, risky),
                         conversion,
                         spec.call_price,
                         spec.put_price,
@@ -4414,7 +4443,12 @@ fn parisian_step_up_reset_value<T: Real>(
                                 p * next[index][m] + q * next[index + states][m]
                             });
                             tf_exercise(
-                                tf_discount(expected, coupon, rf, risky),
+                                tf_discount(
+                                    expected,
+                                    if n > 0 { coupon } else { T::zero() },
+                                    rf,
+                                    risky,
+                                ),
                                 conversion,
                                 (active_call == spec.call_excursion_steps)
                                     .then_some(spec.call_price),

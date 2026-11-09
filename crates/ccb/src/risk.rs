@@ -3289,9 +3289,9 @@ fn shift_contract(
         coupon_amounts.push(contract.coupon_amounts[index]);
         outstanding_principal.push(contract.outstanding_principal[index]);
     }
-    if payment_times.is_empty() {
+    if times.iter().all(|time| *time <= 0.0) {
         return Err(CbPricingError::Solver(
-            "theta horizon leaves no future cashflows".into(),
+            "theta horizon leaves no future events".into(),
         ));
     }
     let conversion_available = event_dates
@@ -4825,27 +4825,38 @@ pub fn evaluate_afv_ift_cb_risk(
             || days <= 0.0
             || days > f64::from(i32::MAX)
             || (days - days.round()).abs() > 1e-12
+            || contract
+                .valuation_date
+                .days()
+                .checked_add(days as i32)
+                .is_none()
     }) {
         return Err(CbPricingError::InvalidRequest(
             "theta_days must be a positive whole number within the date range".into(),
         ));
     }
-    let ift_greeks =
-        crate::afv::price_afv_pde_with_ift_greeks(contract, market, afv_config, diagnostics)?;
+    let (ift_greeks, _, mut pde_solves) = crate::afv::price_afv_pde_with_ift_greeks_and_bond_vega(
+        contract,
+        market,
+        afv_config,
+        diagnostics,
+    )?;
     let result = &ift_greeks.pde_result;
-    let mut pde_solves = 1;
     let mut theta = 0.0;
     if let Some(days) = theta_days {
         if contract.valuation_date.add_days(days as i32) < contract.spec.spec.maturity_date {
             let rolled_contract = shift_contract(contract, days as i32)?;
             let rolled_market = shift_market(market, days as i32, days / 365.0)?;
-            let rolled = price_afv_pde(
+            let (rolled, rolled_solves) = crate::afv::price_afv_pde_with_solve_count(
                 &rolled_contract,
                 &rolled_market,
                 afv_config,
-                &DiagnosticsRequest::default(),
+                &DiagnosticsRequest {
+                    include_convergence: false,
+                    ..Default::default()
+                },
             )?;
-            pde_solves += 1;
+            pde_solves += rolled_solves;
             theta = (rolled.total_price - result.total_price) / days;
         }
     }

@@ -17,10 +17,62 @@ pub enum ObservationStatus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FutureTriggerMode {
+    /// Exact automaton transitions, but scalar TF/AFV pricing uses an independent-hit
+    /// probability mixture, not joint stock/history rollback or a certified bound.
     ExactDiscreteState,
     ImpliedBarrierApproximation,
     FrozenTriggerStatus,
     UnsupportedClause,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TriggerObservation {
+    Missing = 0,
+    NonTraded = 1,
+    NonQualifying = 2,
+    Qualifying = 3,
+}
+
+impl TriggerObservation {
+    fn classify(
+        close: Option<f64>,
+        conversion_price: f64,
+        status: ObservationStatus,
+        rule: TriggerRule,
+    ) -> Option<Self> {
+        if close.is_some_and(|value| !value.is_finite())
+            || !conversion_price.is_finite()
+            || conversion_price <= 0.0
+            || !rule.threshold.is_finite()
+            || rule.threshold <= 0.0
+            || !(conversion_price * rule.threshold).is_finite()
+        {
+            return None;
+        }
+        Some(match status {
+            ObservationStatus::Missing => Self::Missing,
+            // Explicit non-traded observations consume a slot, even without a close.
+            ObservationStatus::Suspended | ObservationStatus::NoTrade => Self::NonTraded,
+            ObservationStatus::Traded | ObservationStatus::LimitHit => match close {
+                None => Self::Missing,
+                Some(value) if rule.qualifies(value, conversion_price) => Self::Qualifying,
+                Some(_) => Self::NonQualifying,
+            },
+        })
+    }
+
+    fn reason(self, policy: MissingObservationPolicy) -> &'static str {
+        match self {
+            Self::Missing => match policy {
+                MissingObservationPolicy::Skip => "missing skipped",
+                MissingObservationPolicy::CountAsNonQualifying => "missing non-qualifying",
+                MissingObservationPolicy::Fail => "missing retained",
+            },
+            Self::NonTraded => "non-traded observation",
+            Self::NonQualifying => "trigger comparison not satisfied",
+            Self::Qualifying => "trigger comparison satisfied",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -112,24 +164,12 @@ impl TriggerStateDistribution {
 
     /// Seed a bounded distribution from a historical counter when the
     /// counter carries a compatible sliding-window mask.  The mask stores
-    /// one compact code per observation; only the qualifying bit is relevant
-    /// to the numerical state space.  An empty/incompatible mask deliberately
+    /// one compact code per observation; legacy missing codes are omitted under
+    /// Skip before shifting in qualifying bits. An empty/incompatible mask deliberately
     /// falls back to state zero so callers never invent prior observations.
     pub fn from_counter(space: TriggerStateSpace, counter: Option<&TriggerCounterState>) -> Self {
         let mut distribution = Self::new(space);
-        let Some(counter) = counter else {
-            return distribution;
-        };
-        if counter.rule != distribution.space.rule
-            || counter.window_qualifying_mask.len() > counter.rule.window_days
-            || counter.window_qualifying_mask.is_empty()
-        {
-            return distribution;
-        }
-        let mut state = 0usize;
-        for code in &counter.window_qualifying_mask {
-            state = distribution.space.transition(state, *code == 3);
-        }
+        let state = space.seed_state(counter);
         if let Some(initial) = distribution.masses.first_mut() {
             *initial = 0.0;
         }
@@ -185,6 +225,14 @@ impl TriggerStateDistribution {
 }
 
 impl TriggerStateSpace {
+    pub(crate) fn seed_state(&self, counter: Option<&TriggerCounterState>) -> usize {
+        counter.map_or(0, |counter| {
+            counter
+                .observations(self.rule)
+                .fold(0, |state, qualifying| self.transition(state, qualifying))
+        })
+    }
+
     pub fn new(rule: TriggerRule, max_states: usize) -> Result<Self, CbDataError> {
         if !rule.threshold.is_finite()
             || rule.threshold <= 0.0
@@ -277,31 +325,59 @@ impl FutureTriggerPathState {
             return;
         }
         self.reset();
-        for code in counter.window_qualifying_mask.iter().copied() {
-            if code == 0 && matches!(self.rule.missing_policy, MissingObservationPolicy::Skip) {
-                continue;
-            }
-            let qualifying = code == 3;
-            if self.observations_seen >= self.observations.len() && self.observations[self.cursor] {
-                self.qualifying_days = self.qualifying_days.saturating_sub(1);
-            }
-            self.observations[self.cursor] = qualifying;
-            if qualifying {
-                self.qualifying_days = self.qualifying_days.saturating_add(1);
-            }
-            self.cursor = (self.cursor + 1) % self.observations.len();
-            self.observations_seen = self.observations_seen.saturating_add(1);
+        for qualifying in counter.observations(self.rule) {
+            self.append(qualifying);
         }
     }
 
+    /// Observe transactionally, reporting invalid numbers or missing data under Fail.
+    /// Skip leaves the rolling window unchanged; explicit Suspended/NoTrade rows
+    /// remain nonqualifying observations, independently of missing-feed policy.
+    /// Closes must be finite; conversion price and its threshold product must be
+    /// finite and the conversion price positive. Finite close comparisons are unchanged.
+    pub fn try_observe(
+        &mut self,
+        date: Date,
+        close: Option<f64>,
+        conversion_price: f64,
+        status: ObservationStatus,
+    ) -> Result<bool, CbDataError> {
+        let observation = TriggerObservation::classify(close, conversion_price, status, self.rule)
+            .ok_or(CbDataError::InvalidObservation { date })?;
+        if observation == TriggerObservation::Missing
+            && self.rule.missing_policy == MissingObservationPolicy::Fail
+        {
+            return Err(CbDataError::MissingObservation { date });
+        }
+        self.observe_classified(observation);
+        Ok(self.active())
+    }
+
+    /// Compatibility route: on invalid numbers or missing data under Fail, returns
+    /// the unchanged active status without mutation. Use `try_observe` for errors.
     pub fn observe(
         &mut self,
         close: Option<f64>,
         conversion_price: f64,
         status: ObservationStatus,
     ) -> bool {
-        let qualifying = status == ObservationStatus::Traded
-            && close.is_some_and(|value| self.rule.qualifies(value, conversion_price));
+        if let Some(observation) =
+            TriggerObservation::classify(close, conversion_price, status, self.rule)
+        {
+            self.observe_classified(observation);
+        }
+        self.active()
+    }
+
+    fn observe_classified(&mut self, observation: TriggerObservation) {
+        if observation != TriggerObservation::Missing
+            || self.rule.missing_policy == MissingObservationPolicy::CountAsNonQualifying
+        {
+            self.append(observation == TriggerObservation::Qualifying);
+        }
+    }
+
+    fn append(&mut self, qualifying: bool) {
         if self.observations_seen >= self.observations.len() && self.observations[self.cursor] {
             self.qualifying_days = self.qualifying_days.saturating_sub(1);
         }
@@ -311,7 +387,6 @@ impl FutureTriggerPathState {
         }
         self.cursor = (self.cursor + 1) % self.observations.len();
         self.observations_seen = self.observations_seen.saturating_add(1);
-        self.active()
     }
 
     pub fn active(&self) -> bool {
@@ -422,6 +497,20 @@ impl ConvertibleState {
 }
 
 impl TriggerCounterState {
+    /// Decode oldest to newest; legacy Skip masks may still contain code zero.
+    fn observations(&self, rule: TriggerRule) -> impl Iterator<Item = bool> + '_ {
+        let mask = if self.rule == rule && self.window_qualifying_mask.len() <= rule.window_days {
+            &self.window_qualifying_mask[..]
+        } else {
+            &[]
+        };
+        mask.iter().filter_map(move |code| {
+            (!(*code == TriggerObservation::Missing as u8
+                && rule.missing_policy == MissingObservationPolicy::Skip))
+                .then_some(*code == TriggerObservation::Qualifying as u8)
+        })
+    }
+
     fn key(&self) -> TriggerCounterKey {
         TriggerCounterKey {
             qualifying_days: self.qualifying_days,
@@ -538,6 +627,7 @@ pub(crate) fn replay_historical_with_options(
             conversion_price: state.conversion_price,
             status: close.status,
         };
+        // Tape-level completeness remains stricter than per-rule observation eligibility.
         if (close.status == ObservationStatus::Missing || close.close.is_none())
             && matches!(
                 input.missing_observation_policy,
@@ -546,32 +636,23 @@ pub(crate) fn replay_historical_with_options(
         {
             return Err(CbDataError::MissingObservation { date: close.date });
         }
+        let classified = TriggerObservation::classify(
+            close.close,
+            state.conversion_price,
+            close.status,
+            TriggerRule::default(),
+        )
+        .ok_or(CbDataError::InvalidObservation { date: close.date })?;
         if record_audit {
-            let qualifying = close
-                .close
-                .is_some_and(|value| value >= state.conversion_price);
-            let reason = if close.status == ObservationStatus::Missing || close.close.is_none() {
-                match input.missing_observation_policy {
-                    MissingObservationPolicy::Skip => "missing skipped",
-                    MissingObservationPolicy::CountAsNonQualifying => "missing non-qualifying",
-                    MissingObservationPolicy::Fail => {
-                        unreachable!("missing observations fail above")
-                    }
-                }
-            } else if close.status != ObservationStatus::Traded {
-                "non-traded observation"
-            } else if qualifying {
-                "close at or above conversion price"
-            } else {
-                "close below conversion price"
-            };
             audit.push(TriggerAuditEntry {
                 date: close.date,
                 close: close.close,
                 conversion_price: state.conversion_price,
-                qualifying: qualifying && close.status == ObservationStatus::Traded,
+                qualifying: classified == TriggerObservation::Qualifying,
                 status: close.status,
-                reason: reason.to_owned(),
+                reason: classified
+                    .reason(input.missing_observation_policy)
+                    .to_owned(),
             });
         }
         observations.push(observation);
@@ -606,7 +687,17 @@ pub(crate) fn replay_historical_with_options(
         .flat_map(|call| call.call_waivers.iter().map(|window| window.end_date))
         .filter(|date| *date < valuation_date)
         .max();
-    let mut call_counters = spec
+    state.in_call_waiver = spec.spec.issuer_calls.iter().any(|call| {
+        call.call_waivers
+            .iter()
+            .any(|window| valuation_date >= window.start_date && valuation_date <= window.end_date)
+    });
+    let call_observations = if state.in_call_waiver {
+        &[][..]
+    } else {
+        &observations
+    };
+    let call_counters = spec
         .spec
         .issuer_calls
         .iter()
@@ -617,44 +708,47 @@ pub(crate) fn replay_historical_with_options(
         .map(|(rule, start, end)| {
             build_counter(
                 rule,
-                &observations,
+                call_observations,
                 latest_waiver_end.map(|date| date.add_days(1)),
                 Some((start, end)),
+                valuation_date,
                 record_audit,
             )
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, _>>()?;
     let reset_counters = spec
         .spec
         .resets
         .iter()
         .filter_map(|reset| reset.trigger)
-        .map(|rule| build_counter(rule, &observations, latest_reset, None, record_audit))
-        .collect::<Vec<_>>();
+        .map(|rule| {
+            build_counter(
+                rule,
+                &observations,
+                latest_reset,
+                None,
+                valuation_date,
+                record_audit,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let put_counters = spec
         .spec
         .holder_puts
         .iter()
         .filter_map(|put| put.trigger.map(|rule| (rule, put.start_date, put.end_date)))
         .map(|(rule, start, end)| {
-            build_counter(rule, &observations, None, Some((start, end)), record_audit)
+            build_counter(
+                rule,
+                &observations,
+                None,
+                Some((start, end)),
+                valuation_date,
+                record_audit,
+            )
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, _>>()?;
 
-    state.in_call_waiver = spec.spec.issuer_calls.iter().any(|call| {
-        call.call_waivers
-            .iter()
-            .any(|window| valuation_date >= window.start_date && valuation_date <= window.end_date)
-    });
-    if state.in_call_waiver {
-        for counter in &mut call_counters {
-            counter.qualifying_days = 0;
-            counter.window_observations = 0;
-            counter.active = false;
-            counter.window_qualifying_mask.clear();
-            counter.audit.clear();
-        }
-    }
     state.soft_call_active =
         !state.in_call_waiver && call_counters.iter().any(|counter| counter.active);
     state.reset_active = reset_counters.iter().any(|counter| counter.active);
@@ -814,88 +908,82 @@ fn build_counter(
     observations: &[HistoricalObservation],
     reset_after: Option<Date>,
     eligible_window: Option<(Date, Date)>,
+    valuation_date: Date,
     record_audit: bool,
-) -> TriggerCounterState {
-    let window = &observations[observations.len().saturating_sub(rule.window_days.max(1))..];
+) -> Result<TriggerCounterState, CbDataError> {
+    // Seed consumers use masks even when inactive: only live partial history
+    // belongs in numerical state, not observations from a different dated window.
+    if eligible_window.is_some_and(|(start, end)| valuation_date < start || valuation_date > end) {
+        return Ok(TriggerCounterState {
+            rule,
+            qualifying_days: 0,
+            window_observations: 0,
+            active: false,
+            window_qualifying_mask: Vec::new(),
+            audit: Vec::new(),
+        });
+    }
     let start_cutoff = reset_after
         .into_iter()
         .chain(eligible_window.map(|(start, _)| start))
         .max();
     let end_cutoff = eligible_window.map(|(_, end)| end);
-
-    let mut qualifying_days = 0_usize;
-    let mut window_observations = 0_usize;
+    let mut window = Vec::with_capacity(observations.len().min(rule.window_days));
+    // Select the eligible stream before taking its tail. Fail is checked only in
+    // this retained window; the independent tape-level validation has already run.
+    for entry in observations.iter().rev().filter(|entry| {
+        start_cutoff.is_none_or(|date| entry.date >= date)
+            && end_cutoff.is_none_or(|date| entry.date <= date)
+    }) {
+        let classified =
+            TriggerObservation::classify(entry.close, entry.conversion_price, entry.status, rule)
+                .ok_or(CbDataError::InvalidObservation { date: entry.date })?;
+        if classified == TriggerObservation::Missing
+            && rule.missing_policy == MissingObservationPolicy::Skip
+        {
+            continue;
+        }
+        window.push((entry, classified));
+        if window.len() >= rule.window_days {
+            break;
+        }
+    }
+    window.reverse();
     let mut window_qualifying_mask = Vec::with_capacity(window.len());
     let mut audit = if record_audit {
         Vec::with_capacity(window.len())
     } else {
         Vec::new()
     };
-    for entry in window.iter().filter(|entry| {
-        start_cutoff.is_none_or(|date| entry.date >= date)
-            && end_cutoff.is_none_or(|date| entry.date <= date)
-    }) {
-        let missing = entry.status == ObservationStatus::Missing;
-        let missing_observation = missing || entry.close.is_none();
-        let qualifying = !missing
-            && entry.status == ObservationStatus::Traded
-            && entry
-                .close
-                .is_some_and(|close| rule.qualifies(close, entry.conversion_price));
-        let mask = if missing {
-            0
-        } else if entry.status != ObservationStatus::Traded {
-            1
-        } else if qualifying {
-            3
-        } else {
-            2
-        };
-        window_qualifying_mask.push(mask);
-        if match rule.missing_policy {
-            MissingObservationPolicy::Skip => entry.status != ObservationStatus::Missing,
-            MissingObservationPolicy::CountAsNonQualifying | MissingObservationPolicy::Fail => true,
-        } {
-            window_observations += 1;
+    let mut qualifying_days = 0;
+    for (entry, classified) in window {
+        if classified == TriggerObservation::Missing
+            && rule.missing_policy == MissingObservationPolicy::Fail
+        {
+            return Err(CbDataError::MissingObservation { date: entry.date });
         }
-        if qualifying {
-            qualifying_days += 1;
-        }
+        let qualifying = classified == TriggerObservation::Qualifying;
+        qualifying_days += usize::from(qualifying);
+        window_qualifying_mask.push(classified as u8);
         if record_audit {
-            let reason = if missing_observation {
-                match rule.missing_policy {
-                    MissingObservationPolicy::Skip => "missing skipped",
-                    MissingObservationPolicy::CountAsNonQualifying => "missing non-qualifying",
-                    MissingObservationPolicy::Fail => "missing retained",
-                }
-            } else if entry.status != ObservationStatus::Traded {
-                "non-traded observation"
-            } else if entry
-                .close
-                .is_some_and(|close| close >= entry.conversion_price)
-            {
-                "close at or above conversion price"
-            } else {
-                "close below conversion price"
-            };
             audit.push(TriggerAuditEntry {
                 date: entry.date,
                 close: entry.close,
                 conversion_price: entry.conversion_price,
                 qualifying,
                 status: entry.status,
-                reason: reason.to_owned(),
+                reason: classified.reason(rule.missing_policy).to_owned(),
             });
         }
     }
-    TriggerCounterState {
+    Ok(TriggerCounterState {
         rule,
         qualifying_days,
-        window_observations,
+        window_observations: window_qualifying_mask.len(),
         active: qualifying_days >= rule.required_days,
         window_qualifying_mask,
         audit,
-    }
+    })
 }
 
 pub fn round_half_up_decimals(value: f64, decimals: u8) -> f64 {

@@ -53,6 +53,8 @@ use ccb::{
 use ql_curves::{DiscountCurve, DiscountCurveId, MarketContext};
 use ql_time::{BusinessDayConvention, Date};
 
+mod trigger_observations;
+
 #[test]
 fn schema_is_explicit() {
     assert_eq!(CB_SCHEMA_VERSION, "cb-schema/v1");
@@ -3403,7 +3405,7 @@ fn conformance_report_captures_prices_and_canonical_trace() {
     .expect("afv");
     let case = ccb::ConformanceCase::new(
         "conformance-fixture",
-        Some(107.9572059017381),
+        Some(107.86162672448691),
         Some(106.16776923011865),
         1e-10,
         conformance_expected_trace(),
@@ -8064,6 +8066,11 @@ fn spot_aware_exact_discrete_state_trigger_and_notice_period_exercise() {
     low_vol_market.spot = 11.5;
     let mut high_vol_market = fixture_market(0.45);
     high_vol_market.spot = 11.5;
+    // Isolate notice optionality from the discount/credit cost of delayed cash.
+    for market in [&mut low_vol_market, &mut high_vol_market] {
+        market.discount_curve.discounts.fill(1.0);
+        market.credit_curve.as_mut().unwrap().hazard_rates.fill(0.0);
+    }
     let request = DiagnosticsRequest {
         include_convergence: false,
         ..DiagnosticsRequest::default()
@@ -8542,7 +8549,8 @@ fn yield_quote_calibration_jdcev_elasticity_and_ql_market_bridge() {
 #[test]
 fn convertible_arbitrage_delta_gamma_credit_pnl_attribution() {
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
-    let validated = fixture_spec().validate().expect("spec");
+    // Convexity has a definite sign only without the issuer's call cap.
+    let validated = hand_spec().validate().expect("spec");
     let mut initial = fixture_market(0.20);
     initial.spot = 8.0;
     if let Some(surface) = &mut initial.equity_surface {
@@ -61292,7 +61300,12 @@ fn cycle3_coupled_greeks_match_vanilla_derivatives_without_repricing() {
         report.gamma >= 0.0 && (report.gamma - gamma).abs() < 0.03,
         "{report:?} gamma {gamma}"
     );
-    assert!(report.bond_floor_delta.abs() < 1e-8);
+    // B is the cash component, not a separately valued straight bond: the
+    // redemption claim disappears in the terminal conversion region.
+    let d2 = (0.03 - 0.5 * 0.25_f64.powi(2)) * t / (0.25 * t.sqrt());
+    let cash_delta = -100.0 * (-0.03 * t).exp() * (-0.5 * d2 * d2).exp()
+        / ((2.0 * std::f64::consts::PI).sqrt() * 10.0 * 0.25 * t.sqrt());
+    assert!((report.bond_floor_delta - cash_delta).abs() < 0.12);
     assert!(
         report.strike_sensitivity_chi < 0.0 && (report.strike_sensitivity_chi - chi).abs() < 0.15,
         "{report:?} chi {chi}"
@@ -61645,4 +61658,673 @@ fn cycle3_corporate_action_cash_is_added_to_continuation_once() {
     assert!((report.pde_result.total_price - 107.0).abs() < 1e-7);
     assert!((report.pde_result.bond_floor - 107.0).abs() < 1e-7);
     assert!(report.delta.abs() < 1e-8);
+}
+
+fn adversarial_coupled_config() -> ccb::CoupledClausePdeConfig {
+    ccb::CoupledClausePdeConfig {
+        spot_nodes: 81,
+        time_steps_per_year: 128,
+        strike_layers: 1,
+        soft_call_buckets: 2,
+        put_buckets: 2,
+        smoothing_width: 1e-8,
+        scheme: ccb::AfvPdeScheme::ImplicitEuler,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn adversarial_coupled_conversion_extinguishes_cash_claim() {
+    let mut market = fixture_market(0.0);
+    market.spot = 20.0;
+    market.equity_surface.as_mut().unwrap().spot = market.spot;
+    market.discount_curve.discounts.fill(1.0);
+    market.credit_curve.as_mut().unwrap().hazard_rates.fill(0.0);
+    let date = Date::from_ymd(2024, 6, 11).unwrap();
+    for action in [
+        None,
+        Some(CorporateAction::BonusOrSplit {
+            effective_date: date,
+            factor: 2.0,
+            source_id: "split".into(),
+        }),
+        Some(CorporateAction::PartialRedemption {
+            effective_date: date,
+            fraction: 0.3,
+            source_id: "partial".into(),
+        }),
+        Some(CorporateAction::Dividend {
+            ex_date: date,
+            amount_per_share: 3.0,
+            source_id: "dividend".into(),
+        }),
+    ] {
+        let mut spec = hand_spec();
+        if let Some(action) = action.clone() {
+            spec.corporate_actions.push(action);
+        }
+        let contract = cycle3_resolve(spec);
+        let result = ccb::price_coupled_clause_afv_pde(
+            &contract,
+            &market,
+            &ccb::CoupledClausePdeConfig {
+                strike_layers: 16,
+                audited_bps_floor: 10.0,
+                ..adversarial_coupled_config()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{action:?}: {e}"));
+        assert!(result.total_price >= 200.0 - 1e-7, "{action:?}: {result:?}");
+        assert!(result.bond_floor < 1e-7, "{action:?}: {result:?}");
+    }
+}
+
+#[test]
+fn adversarial_notice_option_premium_does_not_extinguish_cash() {
+    let mut market = fixture_market(0.8);
+    market.spot = 8.0;
+    market.equity_surface.as_mut().unwrap().spot = market.spot;
+    for (t, df) in market
+        .discount_curve
+        .times
+        .iter()
+        .zip(&mut market.discount_curve.discounts)
+    {
+        *df = (0.03 * t).exp();
+    }
+    market.credit_curve.as_mut().unwrap().hazard_rates.fill(0.0);
+    let diagnostics = DiagnosticsRequest {
+        include_convergence: false,
+        ..Default::default()
+    };
+    for available in [true, false] {
+        let mut spec = hand_spec();
+        spec.maturity_redemption_pct = 300.0;
+        if !available {
+            spec.conversion.window_start = spec.maturity_date;
+        }
+        let date = market.valuation_date.add_days(1);
+        spec.issuer_calls.push(IssuerCallWindow {
+            start_date: date,
+            end_date: date,
+            price: 100.0,
+            notice_days: 30,
+            trigger: None,
+            clean_price: false,
+            hard_protection_until: None,
+            call_waivers: vec![],
+        });
+        let contract = cycle3_resolve(spec);
+        let config = AfvPdeConfig {
+            spot_nodes: 81,
+            time_steps: 80,
+            enable_extended_clauses: true,
+            smoothing_width: 0.0,
+            fallback_to_implicit: false,
+            ..Default::default()
+        };
+        let afv =
+            ccb::price_afv_pde_with_ift_greeks(&contract, &market, &config, &diagnostics).unwrap();
+        let tf = price_tf_lattice(
+            &contract,
+            &market,
+            &TfLatticeConfig {
+                enable_extended_clauses: true,
+                include_convergence: false,
+                ..Default::default()
+            },
+            &diagnostics,
+        )
+        .unwrap();
+        let willow = price_willow_tree_cb(
+            &contract,
+            &market,
+            &WillowTreeConfig {
+                enable_extended_clauses: true,
+                ..Default::default()
+            },
+            &diagnostics,
+        )
+        .unwrap();
+        let coupled =
+            ccb::price_coupled_clause_afv_pde(&contract, &market, &adversarial_coupled_config())
+                .unwrap();
+        for (name, total, cash) in [
+            ("AFV", afv.pde_result.total_price, afv.pde_result.bond_floor),
+            ("TF", tf.total_price, tf.bond_floor),
+            ("Willow", willow.total_price, willow.bond_floor),
+            ("coupled", coupled.total_price, coupled.bond_floor),
+        ] {
+            assert!(
+                total > 100.0 && cash > 90.0 && cash <= total + 1e-8,
+                "available={available} {name}: total={total}, cash={cash}"
+            );
+        }
+        let bump = 1e-5;
+        let up = price_afv_pde(
+            &contract,
+            &pillar_ift_bump(&market, 2, bump),
+            &config,
+            &diagnostics,
+        )
+        .unwrap();
+        let down = price_afv_pde(
+            &contract,
+            &pillar_ift_bump(&market, 2, -bump),
+            &config,
+            &diagnostics,
+        )
+        .unwrap();
+        assert!(
+            (afv.bond_floor_rho - (up.bond_floor - down.bond_floor) / (2.0 * bump)).abs() < 1e-3
+        );
+    }
+}
+
+#[test]
+fn adversarial_unconditional_call_waiver_preserves_put_state_and_observation_order() {
+    let mut spec = hand_spec();
+    spec.maturity_date = Date::from_ymd(2024, 1, 5).unwrap();
+    spec.conversion.window_end = spec.maturity_date;
+    let date = Date::from_ymd(2024, 1, 4).unwrap();
+    let rule = TriggerRule {
+        threshold: 0.7,
+        required_days: 2,
+        window_days: 2,
+        direction: ccb::TriggerDirection::AtMost,
+        ..Default::default()
+    };
+    spec.holder_puts.push(HolderPutWindow {
+        start_date: date,
+        end_date: date,
+        price: 110.0,
+        notice_days: 0,
+        clean_price: false,
+        trigger: Some(rule),
+    });
+    let mut market = fixture_market(0.0);
+    market.spot = 5.0;
+    market.equity_surface.as_mut().unwrap().spot = market.spot;
+    market.discount_curve.discounts.fill(1.0);
+    market.credit_curve.as_mut().unwrap().hazard_rates.fill(0.0);
+    let config = ccb::CoupledClausePdeConfig {
+        call_exercise_probability_when_active: 0.3,
+        ..adversarial_coupled_config()
+    };
+    let price = |spec| {
+        let mut contract = cycle3_resolve(spec);
+        contract
+            .state
+            .trigger_counters
+            .push(ccb::TriggerCounterState {
+                rule,
+                qualifying_days: 1,
+                window_observations: 1,
+                active: false,
+                window_qualifying_mask: vec![3],
+                audit: vec![],
+            });
+        ccb::price_coupled_clause_afv_pde(&contract, &market, &config).unwrap()
+    };
+    let base = price(spec.clone());
+    assert!((base.total_price - 110.0).abs() < 1e-7, "{base:?}");
+    spec.issuer_calls.push(IssuerCallWindow {
+        start_date: date,
+        end_date: date,
+        price: 1000.0,
+        notice_days: 0,
+        trigger: None,
+        clean_price: false,
+        hard_protection_until: None,
+        call_waivers: vec![],
+    });
+    let waived = price(spec);
+    assert!((waived.total_price - base.total_price).abs() < 1e-7);
+    assert!((waived.bond_floor - base.bond_floor).abs() < 1e-7);
+}
+
+#[test]
+fn adversarial_ift_mandatory_principal_scaling_and_terminal_active_set() {
+    let diagnostics = DiagnosticsRequest {
+        include_convergence: false,
+        ..Default::default()
+    };
+    let mut contract = cycle3_resolve(hand_spec());
+    contract.state.outstanding_principal = 70.0;
+    let mut market = fixture_market(0.0);
+    market.discount_curve.discounts.fill(1.0);
+    market.credit_curve.as_mut().unwrap().hazard_rates.fill(0.0);
+    for terms in [
+        MandatoryConversionTerms::Percs { cap_price: 12.0 },
+        MandatoryConversionTerms::Decs {
+            lower_conversion_price: 8.0,
+            upper_conversion_price: 12.0,
+        },
+    ] {
+        for spot in [5.13, 10.13, 15.13] {
+            market.spot = spot;
+            market.equity_surface.as_mut().unwrap().spot = spot;
+            let config = AfvPdeConfig {
+                mandatory_terms: Some(terms),
+                smoothing_width: 0.0,
+                spot_nodes: 41,
+                time_steps: 16,
+                ..Default::default()
+            };
+            let report =
+                ccb::price_afv_pde_with_ift_greeks(&contract, &market, &config, &diagnostics)
+                    .unwrap();
+            let payoff = |s| terms.mandatory_payoff(70.0, 10.0, s, None);
+            assert!((report.pde_result.total_price - payoff(spot)).abs() < 1e-10);
+            let delta = (payoff(spot + 1e-5) - payoff(spot - 1e-5)) / 2e-5;
+            assert!((report.delta - delta).abs() < 1e-7);
+            assert_eq!(report.pde_result.bond_floor, 0.0);
+        }
+    }
+    // The primal DECS contract floors strike denominators, even for positive
+    // sub-picocurrency strikes; the tangent model must use the same floor.
+    let terms = MandatoryConversionTerms::Decs {
+        lower_conversion_price: 1e-13,
+        upper_conversion_price: 2e-13,
+    };
+    for spot in [5e-14, 3e-13] {
+        market.spot = spot;
+        market.equity_surface.as_mut().unwrap().spot = spot;
+        let config = AfvPdeConfig {
+            mandatory_terms: Some(terms),
+            spot_nodes: 41,
+            time_steps: 16,
+            smoothing_width: 0.0,
+            ..Default::default()
+        };
+        let result =
+            ccb::price_afv_pde_with_ift_greeks(&contract, &market, &config, &diagnostics).unwrap();
+        let expected = terms.mandatory_payoff(70.0, 10.0, spot, None);
+        assert!((result.pde_result.total_price - expected).abs() < 1e-10);
+        assert!((result.delta / (70.0 / 1e-12) - 1.0).abs() < 1e-12);
+    }
+    let mut spec = hand_spec();
+    spec.conversion.window_start = spec.maturity_date;
+    let contract = cycle3_resolve(spec);
+    market.spot = 10.1;
+    market.equity_surface.as_mut().unwrap().spot = market.spot;
+    let config = AfvPdeConfig {
+        spot_nodes: 41,
+        time_steps: 16,
+        smoothing_width: 2.0,
+        ..Default::default()
+    };
+    let report =
+        ccb::price_afv_pde_with_ift_greeks(&contract, &market, &config, &diagnostics).unwrap();
+    assert!((report.pde_result.total_price - 101.0).abs() < 1e-10);
+    assert!((report.delta - 10.0).abs() < 1e-10);
+}
+
+#[test]
+fn adversarial_coupled_uses_adjusted_terminal_cash_date() {
+    let mut spec = hand_spec();
+    spec.maturity_date = Date::from_ymd(2024, 1, 6).unwrap();
+    spec.conversion.window_end = spec.maturity_date;
+    spec.coupons.push(CouponPeriod {
+        start_date: spec.issue_date,
+        end_date: spec.maturity_date,
+        payment_date: spec.maturity_date,
+        kind: CouponKind::Fixed { rate: 0.1 },
+        day_count: DayCountConvention::Act365Fixed,
+        ex_coupon_days: 0,
+        fixing_date: None,
+    });
+    let contract = cycle3_resolve(spec);
+    let mut market = fixture_market(0.0);
+    market.spot = 0.1;
+    market.equity_surface.as_mut().unwrap().spot = market.spot;
+    market.discount_curve.discounts.fill(1.0);
+    market.credit_curve.as_mut().unwrap().hazard_rates.fill(0.0);
+    let expected: f64 = contract
+        .event_book
+        .events
+        .iter()
+        .filter(|e| matches!(e.kind, ccb::EventKind::Coupon | ccb::EventKind::Redemption))
+        .map(|e| e.cash_amount)
+        .sum();
+    assert!(expected > 100.0);
+    let result =
+        ccb::price_coupled_clause_afv_pde(&contract, &market, &adversarial_coupled_config())
+            .unwrap();
+    assert!(
+        (result.total_price - expected).abs() < 1e-8,
+        "{result:?} != {expected}"
+    );
+    assert!((result.bond_floor - expected).abs() < 1e-8);
+}
+
+#[test]
+fn adversarial_exercise_cash_components_follow_binding_decisions() {
+    let mut market = fixture_market(1.0);
+    market.spot = 8.0;
+    market.equity_surface.as_mut().unwrap().spot = market.spot;
+    market.discount_curve.discounts.fill(1.0);
+    market.credit_curve.as_mut().unwrap().hazard_rates.fill(0.0);
+    let config = AfvPdeConfig {
+        spot_nodes: 81,
+        time_steps: 64,
+        smoothing_width: 0.0,
+        ..Default::default()
+    };
+    let diagnostics = DiagnosticsRequest {
+        include_convergence: false,
+        ..Default::default()
+    };
+    let price =
+        |spec| price_afv_pde(&cycle3_resolve(spec), &market, &config, &diagnostics).unwrap();
+    let mut spec = hand_spec();
+    let base = price(spec.clone());
+    assert!(base.total_price > 100.0 && base.bond_floor < 90.0);
+    spec.holder_puts.push(HolderPutWindow {
+        start_date: market.valuation_date,
+        end_date: market.valuation_date,
+        price: 90.0,
+        notice_days: 0,
+        trigger: None,
+        clean_price: false,
+    });
+    let put = price(spec.clone());
+    assert_eq!(put.total_price, base.total_price);
+    assert_eq!(put.bond_floor, base.bond_floor);
+    spec.holder_puts.clear();
+    spec.issuer_calls.push(IssuerCallWindow {
+        start_date: market.valuation_date,
+        end_date: market.valuation_date,
+        price: 100.0,
+        notice_days: 0,
+        trigger: None,
+        clean_price: false,
+        hard_protection_until: None,
+        call_waivers: vec![],
+    });
+    let called = price(spec.clone());
+    assert_eq!(called.total_price, 100.0);
+    assert_eq!(called.bond_floor, 100.0);
+    let coupled = ccb::price_coupled_clause_afv_pde(
+        &cycle3_resolve(spec),
+        &market,
+        &adversarial_coupled_config(),
+    )
+    .unwrap();
+    assert!((coupled.total_price - 100.0).abs() < 1e-8);
+    assert!((coupled.bond_floor - 100.0).abs() < 1e-8);
+}
+
+#[test]
+fn adversarial_coupled_deterministic_default_absorbs_continuation() {
+    let mut market = fixture_market(0.0);
+    market.discount_curve.discounts.fill(1.0);
+    market.credit_curve.as_mut().unwrap().hazard_rates.fill(0.0);
+    for date in [
+        Date::from_ymd(2024, 6, 11).unwrap(),
+        hand_spec().maturity_date,
+    ] {
+        let mut spec = hand_spec();
+        spec.conversion.window_start = spec.maturity_date;
+        spec.default_terms.default_date = Some(date);
+        spec.default_terms.recovery_rate = 0.4;
+        let result = ccb::price_coupled_clause_afv_pde(
+            &cycle3_resolve(spec),
+            &market,
+            &adversarial_coupled_config(),
+        )
+        .unwrap();
+        assert!(
+            (result.total_price - 40.0).abs() < 1e-8,
+            "{date:?}: {result:?}"
+        );
+        assert!((result.bond_floor - 40.0).abs() < 1e-8);
+    }
+}
+
+#[test]
+fn adversarial_same_date_noncommuting_corporate_jumps_use_reverse_order() {
+    for dividend in [0.0, 1.0] {
+        let date = Date::from_ymd(2024, 6, 11).unwrap();
+        let mut spec = hand_spec();
+        spec.conversion.window_start = spec.maturity_date;
+        spec.corporate_actions = vec![
+            CorporateAction::BonusOrSplit {
+                effective_date: date,
+                factor: 2.0,
+                source_id: "a-split".into(),
+            },
+            CorporateAction::RightsIssue {
+                effective_date: date,
+                subscription_price: 2.0,
+                rights_ratio: 1.0,
+                source_id: "b-rights".into(),
+            },
+        ];
+        if dividend > 0.0 {
+            spec.corporate_actions.push(CorporateAction::Dividend {
+                ex_date: date,
+                amount_per_share: dividend,
+                source_id: "cash-dividend".into(),
+            });
+        }
+        let contract = cycle3_resolve(spec);
+        let mut market = fixture_market(0.0);
+        market.spot = 20.0;
+        market.equity_surface.as_mut().unwrap().spot = market.spot;
+        market.discount_curve.discounts.fill(1.0);
+        market.credit_curve.as_mut().unwrap().hazard_rates.fill(0.0);
+        let diagnostics = DiagnosticsRequest {
+            include_convergence: false,
+            ..Default::default()
+        };
+        let config = AfvPdeConfig {
+            spot_nodes: 161,
+            time_steps: 64,
+            smoothing_width: 0.0,
+            ..Default::default()
+        };
+        let result =
+            ccb::price_afv_pde_with_ift_greeks(&contract, &market, &config, &diagnostics).unwrap();
+        let final_strike = ((10.0 - dividend) / 2.0 + 2.0) / 2.0;
+        let expected = 100.0 / final_strike * (((20.0 - dividend) / 2.0 + 2.0) / 2.0);
+        assert!(
+            (result.pde_result.total_price - expected).abs() < 1e-7,
+            "{result:?}"
+        );
+        assert!((result.delta - 100.0 / final_strike / 4.0).abs() < 1e-7);
+        let lsmc = price_lsmc_cb(
+            &contract,
+            &market,
+            &LsmcConfig {
+                num_paths: 64,
+                steps_per_year: 64,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!((lsmc.total_price - expected).abs() < 1e-7);
+        if dividend > 0.0 {
+            let mut duplicate_market = market.clone();
+            duplicate_market.dividends.push(DiscreteDividend {
+                date,
+                amount: dividend,
+            });
+            let duplicated = price_lsmc_cb(
+                &contract,
+                &duplicate_market,
+                &LsmcConfig {
+                    num_paths: 64,
+                    steps_per_year: 64,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(duplicated.total_price, lsmc.total_price);
+        }
+        let two_factor = price_two_factor_cb(
+            &contract,
+            &market,
+            &TwoFactorCbConfig {
+                spot_nodes: 161,
+                rate_states: 3,
+                time_steps: 64,
+                rate_volatility: 1e-8,
+                equity_rate_correlation: 0.0,
+                equity_credit_correlation: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!((two_factor.report.total_price - expected).abs() < 0.01);
+    }
+}
+
+#[test]
+fn adversarial_ift_clamped_jumps_and_zero_coupon_theta_count_actual_solves() {
+    let diagnostics = DiagnosticsRequest {
+        include_convergence: false,
+        ..Default::default()
+    };
+    for upper in [false, true] {
+        let mut spec = hand_spec();
+        spec.conversion.window_start = spec.maturity_date;
+        let date = Date::from_ymd(2024, 6, 11).unwrap();
+        let mut market = fixture_market(0.0);
+        market.discount_curve.discounts.fill(1.0);
+        market.credit_curve.as_mut().unwrap().hazard_rates.fill(0.0);
+        if upper {
+            market.spot = 10000.0;
+            market.equity_surface.as_mut().unwrap().spot = market.spot;
+            spec.corporate_actions
+                .push(CorporateAction::CapitalReduction {
+                    effective_date: date,
+                    factor: 0.001,
+                    source_id: "upper-clamp".into(),
+                });
+        } else {
+            market.dividends.push(DiscreteDividend {
+                date,
+                amount: 1000.0,
+            });
+        }
+        let contract = cycle3_resolve(spec);
+        let config = AfvPdeConfig {
+            spot_nodes: 41,
+            time_steps: 40,
+            smoothing_width: 0.0,
+            ..Default::default()
+        };
+        let result =
+            ccb::price_afv_pde_with_ift_greeks(&contract, &market, &config, &diagnostics).unwrap();
+        let h = market.spot * 1e-5;
+        let price = |bump| {
+            price_afv_pde(
+                &contract,
+                &pillar_ift_bump(&market, 0, bump),
+                &config,
+                &diagnostics,
+            )
+            .unwrap()
+        };
+        let up = price(h);
+        let down = price(-h);
+        assert!((result.delta - (up.total_price - down.total_price) / (2.0 * h)).abs() < 1e-6);
+        assert!(
+            (result.bond_floor_delta - (up.bond_floor - down.bond_floor) / (2.0 * h)).abs() < 1e-6
+        );
+    }
+    let contract = cycle3_resolve(hand_spec());
+    let market = fixture_market(0.2);
+    let config = AfvPdeConfig {
+        spot_nodes: 41,
+        time_steps: 40,
+        fallback_to_implicit: false,
+        ..Default::default()
+    };
+    let report = ccb::evaluate_afv_ift_cb_risk(
+        &contract,
+        &market,
+        &config,
+        Some(1.0),
+        &DiagnosticsRequest::default(),
+    )
+    .unwrap();
+    assert!(report.valuation.greeks.theta.is_finite());
+    assert_eq!(report.pde_solves, 3); // Main, coarse convergence and rolled valuation.
+    assert!(
+        ccb::evaluate_afv_ift_cb_risk(
+            &contract,
+            &market,
+            &config,
+            Some(f64::from(i32::MAX)),
+            &diagnostics
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn adversarial_lsmc_respects_exchange_holidays_and_inclusive_call_protection() {
+    let valuation = Date::from_ymd(2024, 2, 8).unwrap();
+    let end = Date::from_ymd(2024, 2, 19).unwrap();
+    let mut market = fixture_market(0.0);
+    market.valuation_date = valuation;
+    market.discount_curve.reference_date = valuation;
+    market.discount_curve.discounts.fill(1.0);
+    let credit = market.credit_curve.as_mut().unwrap();
+    credit.reference_date = valuation;
+    credit.hazard_rates.fill(0.0);
+    let surface = market.equity_surface.as_mut().unwrap();
+    surface.valuation_date = valuation;
+    surface.spot = 20.0;
+    market.spot = 20.0;
+    for protected in [false, true] {
+        let mut spec = hand_spec();
+        spec.maturity_date = end.add_days(1);
+        spec.conversion.window_end = spec.maturity_date;
+        spec.conversion
+            .suspension_windows
+            .push(ConversionSuspension {
+                start_date: spec.issue_date,
+                end_date: spec.maturity_date,
+            });
+        spec.issuer_calls.push(IssuerCallWindow {
+            start_date: valuation.add_days(1),
+            end_date: end,
+            price: 80.0,
+            notice_days: 0,
+            clean_price: false,
+            trigger: (!protected).then_some(TriggerRule {
+                threshold: 1.3,
+                required_days: 3,
+                window_days: 3,
+                ..Default::default()
+            }),
+            hard_protection_until: protected.then_some(end),
+            call_waivers: vec![],
+        });
+        let contract = resolve_contract(
+            spec.validate().unwrap(),
+            &ChinaExchangeCalendar::sse_2024().unwrap(),
+            valuation,
+            None,
+        )
+        .unwrap();
+        let result = price_lsmc_cb(
+            &contract,
+            &market,
+            &LsmcConfig {
+                num_paths: 64,
+                steps_per_year: 365,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            (result.total_price - 100.0).abs() < 1e-8,
+            "protected={protected}: {result:?}"
+        );
+        assert_eq!(result.exercise_summary.prob_call, 0.0);
+    }
 }

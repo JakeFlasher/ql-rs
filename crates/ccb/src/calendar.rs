@@ -93,8 +93,12 @@ pub struct ChinaExchangeCalendar {
 pub enum CalendarHorizonPolicy {
     StrictReleasedOnly,
     /// Scenario closures, not released exchange schedules; supported through 2035.
-    StatutoryProjectedHoliday { max_year: i32 },
-    ProvisionalWeekdayBeyondReleased { max_year: i32 },
+    StatutoryProjectedHoliday {
+        max_year: i32,
+    },
+    ProvisionalWeekdayBeyondReleased {
+        max_year: i32,
+    },
 }
 
 impl ChinaExchangeCalendar {
@@ -236,13 +240,21 @@ impl ChinaExchangeCalendar {
     }
 
     pub fn sse_2005_2035() -> Result<Self, CbContractError> {
-        Self::for_horizon(Venue::Sse, 2005, 2035,
-            CalendarHorizonPolicy::StatutoryProjectedHoliday { max_year: 2035 })
+        Self::for_horizon(
+            Venue::Sse,
+            2005,
+            2035,
+            CalendarHorizonPolicy::StatutoryProjectedHoliday { max_year: 2035 },
+        )
     }
 
     pub fn szse_2005_2035() -> Result<Self, CbContractError> {
-        Self::for_horizon(Venue::Szse, 2005, 2035,
-            CalendarHorizonPolicy::StatutoryProjectedHoliday { max_year: 2035 })
+        Self::for_horizon(
+            Venue::Szse,
+            2005,
+            2035,
+            CalendarHorizonPolicy::StatutoryProjectedHoliday { max_year: 2035 },
+        )
     }
 
     fn exchange_2024(venue: Venue) -> Result<Self, CbContractError> {
@@ -378,7 +390,8 @@ impl ChinaExchangeCalendar {
             CalendarHorizonPolicy::StatutoryProjectedHoliday { max_year } => {
                 if !(2026..=2035).contains(&max_year) || end_year > max_year {
                     return Err(CbContractError::Calendar(
-                        "projected statutory calendar supports horizons through 2035".into()));
+                        "projected statutory calendar supports horizons through 2035".into(),
+                    ));
                 }
                 max_year
             }
@@ -405,11 +418,17 @@ impl ChinaExchangeCalendar {
             .into_iter()
             .filter(|date| *date >= start && *date <= end)
             .collect::<Vec<_>>();
-        let projected = provisional && matches!(policy,
-            CalendarHorizonPolicy::StatutoryProjectedHoliday { .. });
+        let projected = provisional
+            && matches!(
+                policy,
+                CalendarHorizonPolicy::StatutoryProjectedHoliday { .. }
+            );
         if projected {
-            holidays.extend(projected_holidays_2027_2035().into_iter()
-                .filter(|date| *date >= start && *date <= end));
+            holidays.extend(
+                projected_holidays_2027_2035()
+                    .into_iter()
+                    .filter(|date| *date >= start && *date <= end),
+            );
         }
         holidays.sort();
         holidays.dedup();
@@ -865,7 +884,6 @@ fn released_holidays_2012_2026() -> Vec<Date> {
         .filter(|date| date.year() >= 2012)
         .collect()
 }
-
 
 // Lunar anchors: HKO Gregorian-Lunar tables, https://www.hko.gov.hk/en/gts/time/conversion.htm.
 // Scenario windows start on lunar New Year (7 days), Dragon Boat and Mid-Autumn

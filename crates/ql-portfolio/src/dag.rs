@@ -907,7 +907,7 @@ impl PortfolioDag {
                 });
                 let spec = NoticePeriodConvertibleSpec {
                     bond: ConvertibleBondSpec {
-                        spot: Dual::<2>::variable(s.eq_spot.max(1e-4), 0),
+                        spot: Dual::<2>::variable(s.eq_spot, 0),
                         conversion_ratio: Dual::from_value(*conversion_ratio),
                         face_value: Dual::from_value(100.0),
                         coupon_rate: Dual::from_value(*coupon_rate),
@@ -1241,5 +1241,20 @@ mod tests {
             dag.value_trade(&original, &market, &curves),
             dag.value_trade(&clamped, &market, &curves)
         );
+    }
+    #[test]
+    fn convertible_rejects_nonpositive_and_nonfinite_market_spots() {
+        let mut snapshot = market();
+        let curves = build_curve_system(&snapshot);
+        let trade = convertible();
+        for spot in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            snapshot.eq_spot = spot;
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    PortfolioDag::new().value_trade(&trade, &snapshot, &curves)
+                }))
+                .is_err()
+            );
+        }
     }
 }

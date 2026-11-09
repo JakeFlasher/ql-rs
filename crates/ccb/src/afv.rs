@@ -13,10 +13,11 @@ use crate::events::EventKind;
 use crate::lsmc::{CbPriceReport, ExerciseSummary};
 use crate::market::{ConvertibleMarketSnapshot, JdcevParams};
 use crate::resolve::{
-    ResolvedConvertibleBond, adjusted_equity_terms, conversion_terms_at, default_settlement,
-    diluted_conversion_ratio, effective_call_ceiling_with_notice, effective_put_floor_with_notice,
-    exercise_priority, exercise_winner, put_notice_days_on, put_trigger_is_active,
-    reset_trigger_is_active, trigger_event_probability_with_vol, trigger_is_active,
+    ResolvedConvertibleBond, adjusted_equity_terms, call_cash_component, conversion_terms_at,
+    default_settlement, diluted_conversion_ratio, effective_call_ceiling_with_notice,
+    effective_put_floor_with_notice, exercise_priority, exercise_winner, put_cash_component,
+    put_notice_days_on, put_trigger_is_active, reset_trigger_is_active,
+    trigger_event_probability_with_vol, trigger_is_active,
 };
 use crate::state::{FutureTriggerMode, TriggerStateSpace};
 use ql_time::Date;
@@ -336,21 +337,6 @@ fn apply_two_factor_event_projection(
     };
     let carry_rate_for_slice = |rf_slice: f64| rf_slice - borrow;
     for (r, (values_r, bond_r)) in values.iter_mut().zip(bond_values.iter_mut()).enumerate() {
-        if remap {
-            for event in date_events {
-                if let Some(action) = continuation_action(&event.kind) {
-                    apply_corporate_action_jump(
-                        contract,
-                        ratio_before,
-                        action,
-                        event.cash_amount,
-                        spots,
-                        values_r,
-                        bond_r,
-                    );
-                }
-            }
-        }
         let rf_slice = (rf + grid[r]).max(-0.05);
         let carry_rate = carry_rate_for_slice(rf_slice);
         for i in 0..spots.len() {
@@ -436,12 +422,16 @@ fn apply_two_factor_event_projection(
                             )
                         });
                         if activation > 0.0 {
+                            bond = call_cash_component(
+                                value,
+                                bond,
+                                conversion_available,
+                                diluted_ratio_after * spot_i,
+                                *price,
+                                *notice_days,
+                                effective_call,
+                            );
                             value = smooth_min(value, effective_call, 1e-5);
-                            bond = if effective_call > *price {
-                                0.0
-                            } else {
-                                bond.min(effective_call)
-                            };
                         }
                     }
                     EventKind::HolderPut { price, trigger, .. } => {
@@ -463,8 +453,8 @@ fn apply_two_factor_event_projection(
                             )
                         });
                         if activation > 0.0 {
+                            bond = put_cash_component(value, bond, effective_put);
                             value = smooth_max(value, effective_put, 1e-5);
-                            bond = bond.max(effective_put);
                         }
                     }
                     EventKind::Default => {
@@ -962,6 +952,13 @@ fn two_factor_core_price(
                         _ => None,
                     })
                     .sum::<f64>();
+            }
+        }
+        if left_time > 0.0
+            && let Some(date) = date
+        {
+            for (values, bonds) in next_values.iter_mut().zip(&mut next_bonds) {
+                apply_corporate_action_jumps(contract, date, &spots, values, bonds);
             }
         }
         if left_time > 0.0 && div_amount > 0.0 {
@@ -1606,7 +1603,8 @@ pub(crate) fn price_afv_pde_with_ift_greeks_and_bond_vega(
     market: &ConvertibleMarketSnapshot,
     config: &AfvPdeConfig,
     request: &DiagnosticsRequest,
-) -> Result<(AfvPdeIftGreeksReport, f64), CbPricingError> {
+) -> Result<(AfvPdeIftGreeksReport, f64, usize), CbPricingError> {
+    let mut solve_count = 0;
     let mut derivatives = ([0.0; 5], [0.0; 4], 0.0);
     let pde_result = price_afv_pde_core(
         contract,
@@ -1615,6 +1613,7 @@ pub(crate) fn price_afv_pde_with_ift_greeks_and_bond_vega(
         request,
         None,
         Some(&mut derivatives),
+        &mut solve_count,
     )?;
     let (v, b, gamma) = derivatives;
     if v.iter()
@@ -1638,6 +1637,7 @@ pub(crate) fn price_afv_pde_with_ift_greeks_and_bond_vega(
             bond_floor_omicron: b[3],
         },
         b[1],
+        solve_count,
     ))
 }
 
@@ -1657,7 +1657,26 @@ fn price_afv_pde_with_log_grid(
     request: &DiagnosticsRequest,
     custom_log_grid: Option<&[f64]>,
 ) -> Result<AfvPdeResult, CbPricingError> {
-    price_afv_pde_core(contract, market, config, request, custom_log_grid, None)
+    price_afv_pde_core(
+        contract,
+        market,
+        config,
+        request,
+        custom_log_grid,
+        None,
+        &mut 0,
+    )
+}
+
+pub(crate) fn price_afv_pde_with_solve_count(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    config: &AfvPdeConfig,
+    request: &DiagnosticsRequest,
+) -> Result<(AfvPdeResult, usize), CbPricingError> {
+    let mut count = 0;
+    let result = price_afv_pde_core(contract, market, config, request, None, None, &mut count)?;
+    Ok((result, count))
 }
 
 type IftDerivatives = ([f64; 5], [f64; 4], f64);
@@ -1669,7 +1688,9 @@ fn price_afv_pde_core(
     request: &DiagnosticsRequest,
     custom_log_grid: Option<&[f64]>,
     mut ift_output: Option<&mut IftDerivatives>,
+    solve_count: &mut usize,
 ) -> Result<AfvPdeResult, CbPricingError> {
+    *solve_count += 1;
     if let Some(terms) = config.mandatory_terms.as_ref() {
         terms.validate()?;
     }
@@ -2156,6 +2177,15 @@ fn price_afv_pde_core(
                             config.future_trigger_mode,
                             afv_max_trigger_states(config),
                         );
+                        let called_bond = call_cash_component(
+                            value,
+                            bond,
+                            conversion_available,
+                            diluted_ratio_after * spots[i],
+                            *price,
+                            *notice_days,
+                            effective_call,
+                        );
                         if activation > 0.0 {
                             if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
                                 && trigger.is_some()
@@ -2163,20 +2193,10 @@ fn price_afv_pde_core(
                                 let called =
                                     smooth_min(value, effective_call, config.smoothing_width);
                                 value = activation * called + (1.0 - activation) * value;
-                                bond = activation
-                                    * if effective_call > *price {
-                                        0.0
-                                    } else {
-                                        bond.min(effective_call)
-                                    }
-                                    + (1.0 - activation) * bond;
+                                bond = activation * called_bond + (1.0 - activation) * bond;
                             } else {
                                 value = smooth_min(value, effective_call, config.smoothing_width);
-                                bond = if effective_call > *price {
-                                    0.0
-                                } else {
-                                    bond.min(effective_call)
-                                };
+                                bond = called_bond;
                             }
                         }
                     }
@@ -2212,16 +2232,16 @@ fn price_afv_pde_core(
                             )
                         };
                         if activation > 0.0 {
+                            let put_bond = put_cash_component(value, bond, effective_put);
                             if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
                                 && trigger.is_some()
                             {
                                 let put = smooth_max(value, effective_put, config.smoothing_width);
                                 value = activation * put + (1.0 - activation) * value;
-                                bond = activation * bond.max(effective_put)
-                                    + (1.0 - activation) * bond;
+                                bond = activation * put_bond + (1.0 - activation) * bond;
                             } else {
                                 value = smooth_max(value, effective_put, config.smoothing_width);
-                                bond = bond.max(effective_put);
+                                bond = put_bond;
                             }
                         }
                     }
@@ -2741,19 +2761,6 @@ fn price_afv_pde_core(
                 })
                 .sum::<f64>();
         }
-        if left_time > 0.0 && div_amount > 0.0 {
-            if let Some(tangents) = tangents.as_mut() {
-                tangents.jump(&ift_model, &spots, div_amount, &next, &next_bond);
-            }
-            apply_ex_dividend_jump(
-                &mut next,
-                &mut next_bond,
-                &mut jump_values,
-                &mut jump_bonds,
-                &spots,
-                div_amount,
-            );
-        }
         let terms_before = date
             .map(|date| conversion_terms_at(contract, Some(date), false))
             .unwrap_or((contract.state.conversion_price, initial_ratio));
@@ -2768,7 +2775,7 @@ fn price_afv_pde_core(
             .unwrap_or(&[]);
         let remap = left_time > 0.0;
         if remap {
-            for event in events {
+            for event in events.iter().rev() {
                 if let Some(action) = continuation_action(&event.kind) {
                     if let Some(tangents) = tangents.as_mut() {
                         tangents.corporate_action_jump(
@@ -2791,6 +2798,19 @@ fn price_afv_pde_core(
                     );
                 }
             }
+        }
+        if left_time > 0.0 && div_amount > 0.0 {
+            if let Some(tangents) = tangents.as_mut() {
+                tangents.jump(&ift_model, &spots, div_amount, &next, &next_bond);
+            }
+            apply_ex_dividend_jump(
+                &mut next,
+                &mut next_bond,
+                &mut jump_values,
+                &mut jump_bonds,
+                &spots,
+                div_amount,
+            );
         }
         // This grid is now pre-event: voluntary conversion uses pre-event terms.
         let conversion_ratio = if remap
@@ -2891,25 +2911,24 @@ fn price_afv_pde_core(
                                 )
                             })
                         };
+                        let called_bond = call_cash_component(
+                            value,
+                            bond,
+                            conversion_available,
+                            diluted_ratio_after * spots[i],
+                            *price,
+                            *notice_days,
+                            effective_call,
+                        );
                         if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
                             && trigger.is_some()
                         {
                             let called = smooth_min(value, effective_call, config.smoothing_width);
                             value = activation * called + (1.0 - activation) * value;
-                            bond = activation
-                                * if effective_call > *price {
-                                    0.0
-                                } else {
-                                    bond.min(effective_call)
-                                }
-                                + (1.0 - activation) * bond;
+                            bond = activation * called_bond + (1.0 - activation) * bond;
                         } else if activation > 0.0 {
                             value = smooth_min(value, effective_call, config.smoothing_width);
-                            bond = if effective_call > *price {
-                                0.0
-                            } else {
-                                bond.min(effective_call)
-                            };
+                            bond = called_bond;
                         }
                     }
                     EventKind::HolderPut { price, trigger, .. } => {
@@ -2942,16 +2961,16 @@ fn price_afv_pde_core(
                             })
                         };
                         if activation > 0.0 {
+                            let put_bond = put_cash_component(value, bond, effective_put);
                             if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
                                 && trigger.is_some()
                             {
                                 let put = smooth_max(value, effective_put, config.smoothing_width);
                                 value = activation * put + (1.0 - activation) * value;
-                                bond = activation * bond.max(effective_put)
-                                    + (1.0 - activation) * bond;
+                                bond = activation * put_bond + (1.0 - activation) * bond;
                             } else {
                                 value = smooth_max(value, effective_put, config.smoothing_width);
-                                bond = bond.max(effective_put);
+                                bond = put_bond;
                             }
                         }
                     }
@@ -3125,18 +3144,24 @@ fn price_afv_pde_core(
     if !total.is_finite() || !floor.is_finite() {
         return Err(CbPricingError::NonFiniteResult);
     }
+    let trigger_approximation =
+        crate::conformance::trigger_approximation_reason(contract, config.future_trigger_mode);
     let mut diagnostics = ModelDiagnostics::baseline(contract.state.event_version.clone());
     diagnostics.capability = CapabilityReport {
-        status: if has_future_trigger || has_notice_period || has_clean_exercise {
+        status: if trigger_approximation.is_some() || has_notice_period || has_clean_exercise {
             CapabilityStatus::Approximation
         } else {
             CapabilityStatus::Supported
         },
         mode: "event-adapter-fixed-coupon-hard-call".into(),
-        details: vec![
-            "future soft-call state uses the declared implied-barrier mode".into(),
-            "event transforms are applied on the resolved PDE time grid".into(),
-        ],
+        details: {
+            let mut details =
+                vec!["event transforms are applied on the resolved PDE time grid".into()];
+            if let Some(reason) = trigger_approximation {
+                details.push(reason.into());
+            }
+            details
+        },
     };
     if use_smile {
         diagnostics
@@ -3168,12 +3193,14 @@ fn price_afv_pde_core(
         };
         let coarse_grid = custom_log_grid
             .map(|grid| resample_log_grid(grid, coarse_config.spot_nodes.max(15) | 1));
-        let coarse = price_afv_pde_with_log_grid(
+        let coarse = price_afv_pde_core(
             contract,
             market,
             &coarse_config,
             &coarse_request,
             coarse_grid.as_deref(),
+            None,
+            solve_count,
         )?;
         let error = (total - coarse.total_price).abs();
         diagnostics
@@ -3205,6 +3232,7 @@ fn price_afv_pde_core(
             request,
             custom_log_grid,
             ift_output,
+            solve_count,
         )?;
         fallback.diagnostics.convergence.fallback_used = true;
         return Ok(fallback);
@@ -3330,6 +3358,30 @@ pub(crate) fn continuation_action(kind: &EventKind) -> Option<&CorporateAction> 
             Some(action)
         }
         _ => None,
+    }
+}
+
+pub(crate) fn apply_corporate_action_jumps(
+    contract: &ResolvedConvertibleBond,
+    date: Date,
+    spots: &[f64],
+    values: &mut [f64],
+    bonds: &mut [f64],
+) {
+    let ratio_before = conversion_terms_at(contract, Some(date), false).1;
+    // Pullbacks compose in the reverse of the resolved forward event order.
+    for event in contract.events_on(date).iter().rev() {
+        if let Some(action) = continuation_action(&event.kind) {
+            apply_corporate_action_jump(
+                contract,
+                ratio_before,
+                action,
+                event.cash_amount,
+                spots,
+                values,
+                bonds,
+            );
+        }
     }
 }
 
@@ -4080,6 +4132,13 @@ fn heston_core_price(
                     .sum::<f64>();
             }
         }
+        if left_time > 0.0
+            && let Some(date) = date
+        {
+            for (values, bonds) in next_values.iter_mut().zip(&mut next_bonds) {
+                apply_corporate_action_jumps(contract, date, &spots, values, bonds);
+            }
+        }
         if left_time > 0.0 && dividend_amount > 0.0 {
             for variance_index in 0..states {
                 apply_ex_dividend_jump(
@@ -4135,6 +4194,11 @@ fn heston_core_price(
             "implicit spot and variance slices with explicit mixed derivative".into(),
         ],
     };
+    if let Some(reason) =
+        crate::conformance::trigger_approximation_reason(contract, config.future_trigger_mode)
+    {
+        diagnostics.capability.details.push(reason.into());
+    }
     diagnostics.convergence.grid_sizes = vec![m, states];
     diagnostics.convergence.time_steps = vec![times.len().saturating_sub(1)];
     diagnostics.convergence.values = vec![total];
@@ -4585,7 +4649,11 @@ fn coupled_clause_core(
     let mp = config.put_buckets;
     let states = mc + mp + 1;
     let m = config.spot_nodes;
-    let maturity = (spec.maturity_date - contract.valuation_date) as f64 / 365.0;
+    let terminal_date = contract.calendar.adjust(
+        spec.maturity_date,
+        ql_time::BusinessDayConvention::Following,
+    )?;
+    let maturity = (terminal_date - contract.valuation_date) as f64 / 365.0;
     let sigma = market
         .equity_surface
         .as_ref()
@@ -4606,7 +4674,7 @@ fn coupled_clause_core(
     }
     let principal = contract.state.outstanding_principal;
     let terminal_cash: f64 = contract
-        .events_on(spec.maturity_date)
+        .events_on(terminal_date)
         .iter()
         .filter(|e| matches!(e.kind, EventKind::Coupon | EventKind::Redemption))
         .map(|e| e.cash_amount)
@@ -4622,20 +4690,33 @@ fn coupled_clause_core(
             .filter(|(d, _)| *d < date)
             .fold(principal, |p, (_, fraction)| p * (1.0 - fraction))
     };
-    let maturity_principal = principal_before(spec.maturity_date);
+    let maturity_principal = principal_before(terminal_date);
     let ratio = |k| diluted_conversion_ratio(spec.face_per_unit / k, config.dilution.as_ref());
     let mut v = vec![vec![0.0; m]; layers * states];
     let mut b = vec![vec![terminal_cash; m]; layers * states];
     for l in 0..layers {
         for state in 0..states {
             for i in 0..m {
-                v[l * states + state][i] = if contract.conversion_is_available(spec.maturity_date) {
-                    terminal_cash
-                        .max(maturity_principal / spec.face_per_unit * ratio(strikes[l]) * spots[i])
+                let conversion =
+                    maturity_principal / spec.face_per_unit * ratio(strikes[l]) * spots[i];
+                let index = l * states + state;
+                if contract.conversion_is_available(terminal_date) && conversion > terminal_cash {
+                    v[index][i] = conversion;
+                    b[index][i] = 0.0;
                 } else {
-                    terminal_cash
-                };
+                    v[index][i] = terminal_cash;
+                }
             }
+        }
+    }
+    if let Some(event) = contract
+        .events_on(terminal_date)
+        .iter()
+        .find(|event| matches!(event.kind, EventKind::Default))
+    {
+        let cash = default_settlement(contract, event.date, event.cash_amount);
+        for slice in v.iter_mut().chain(b.iter_mut()) {
+            slice.fill(cash);
         }
     }
     let rc = mc as f64 / call_rule.required_days as f64;
@@ -4752,59 +4833,22 @@ fn coupled_clause_core(
         // Iterate actual exchange sessions, never "one counter per PDE step".
         let left_day = (t * 365.0 + 1e-8).floor() as i32;
         let right_day = (next_t * 365.0 + 1e-8).floor() as i32;
-        for day in (left_day + 1..=right_day).rev() {
+        for day in (left_day + 1..=right_day)
+            .rev()
+            .chain((step == 0).then_some(0))
+        {
             let date = contract.valuation_date.add_days(day);
-            if !contract.calendar.is_business_day(date)? {
+            if !contract.calendar.is_business_day(date)?
+                || contract
+                    .events_on(date)
+                    .iter()
+                    .any(|event| matches!(event.kind, EventKind::Default))
+            {
                 continue;
             }
-            let old_v = v.clone();
-            let old_b = b.clone();
-            for l in 0..layers {
-                let strike = strikes[l];
-                for i in 0..m {
-                    let call_zone = call_rule.qualifies(spots[i], strike);
-                    let put_zone = put_rule.qualifies(spots[i], strike);
-                    for s in 0..states {
-                        let (target, weight) = if call_zone {
-                            let c = if s <= mc { s } else { 0 };
-                            ((c as f64 + rc).min(mc as f64), 1.0)
-                        } else if put_zone && (s == 0 || s > mc) {
-                            let p = s.saturating_sub(mc);
-                            (mc as f64 + (p as f64 + rp).min(mp as f64), 1.0)
-                        } else if s > 0 && s <= mc {
-                            let c = s as f64 / rc;
-                            (
-                                (s as f64 - rc).max(0.0),
-                                c / ((call_rule.window_days - call_rule.required_days) as f64 + c),
-                            )
-                        } else {
-                            (0.0, 1.0)
-                        };
-                        let raw_lo = target.floor() as usize;
-                        let raw_hi = target.ceil() as usize;
-                        let f = target - raw_lo as f64;
-                        let advancing_put = put_zone && !call_zone && (s == 0 || s > mc);
-                        let lo = if advancing_put && raw_lo == mc {
-                            0
-                        } else {
-                            raw_lo
-                        };
-                        let hi = if advancing_put && raw_hi == mc {
-                            0
-                        } else {
-                            raw_hi
-                        };
-                        for (dst, src) in [(&mut v, &old_v), (&mut b, &old_b)] {
-                            let transitioned =
-                                (1.0 - f) * src[l * states + lo][i] + f * src[l * states + hi][i];
-                            dst[l * states + s][i] =
-                                weight * transitioned + (1.0 - weight) * src[l * states + s][i];
-                        }
-                    }
-                }
-            }
             let principal_at_step = principal_before(date);
-            // Project each trading day's obstacles after its counter transition.
+            // Obstacles are functions of the post-observation counter; pull
+            // them back to the incoming counter only after projection.
             for l in (0..layers).rev() {
                 for i in 0..m {
                     let strike = strikes[l];
@@ -4854,15 +4898,29 @@ fn coupled_clause_core(
                         for s in eligible {
                             let index = l * states + s;
                             let p = config.call_exercise_probability_when_active;
+                            let waived_v = if call.trigger.is_some() {
+                                neutral_v
+                            } else {
+                                v[index][i]
+                            };
+                            let waived_b = if call.trigger.is_some() {
+                                neutral_b
+                            } else {
+                                b[index][i]
+                            };
+                            let called_bond = call_cash_component(
+                                v[index][i],
+                                b[index][i],
+                                contract.conversion_is_available(date),
+                                conv,
+                                call_price,
+                                call.notice_days,
+                                ceiling,
+                            );
                             v[index][i] =
                                 p * smooth_min(v[index][i], ceiling, config.smoothing_width)
-                                    + (1.0 - p) * neutral_v;
-                            let called_bond = if ceiling > call_price {
-                                0.0
-                            } else {
-                                b[index][i].min(ceiling)
-                            };
-                            b[index][i] = p * called_bond + (1.0 - p) * neutral_b;
+                                    + (1.0 - p) * waived_v;
+                            b[index][i] = p * called_bond + (1.0 - p) * waived_b;
                         }
                     }
                     for put in &spec.holder_puts {
@@ -4885,9 +4943,9 @@ fn coupled_clause_core(
                         };
                         for s in eligible {
                             let index = l * states + s;
+                            b[index][i] = put_cash_component(v[index][i], b[index][i], put_floor);
                             v[index][i] =
                                 smooth_max(v[index][i], put_floor, config.smoothing_width);
-                            b[index][i] = b[index][i].max(put_floor);
                         }
                     }
                     let reset_eligible = spec.resets.iter().any(|reset| {
@@ -4921,14 +4979,79 @@ fn coupled_clause_core(
                     for s in 0..states {
                         let index = l * states + s;
                         if contract.conversion_is_available(date) {
+                            if conv > v[index][i] {
+                                b[index][i] = 0.0;
+                            }
                             v[index][i] = smooth_max(v[index][i], conv, config.smoothing_width);
                         }
                         v[index][i] = v[index][i].max(b[index][i]);
                     }
                 }
             }
+            // The valuation-date observation is already in the supplied history.
+            if day == 0 {
+                continue;
+            }
+            let old_v = v.clone();
+            let old_b = b.clone();
+            for l in 0..layers {
+                let strike = strikes[l];
+                for i in 0..m {
+                    let call_zone = call_rule.qualifies(spots[i], strike);
+                    let put_zone = put_rule.qualifies(spots[i], strike);
+                    for s in 0..states {
+                        let (target, weight) = if call_zone {
+                            let c = if s <= mc { s } else { 0 };
+                            ((c as f64 + rc).min(mc as f64), 1.0)
+                        } else if put_zone && (s == 0 || s > mc) {
+                            let p = s.saturating_sub(mc);
+                            (mc as f64 + (p as f64 + rp).min(mp as f64), 1.0)
+                        } else if s > 0 && s <= mc {
+                            let c = s as f64 / rc;
+                            (
+                                (s as f64 - rc).max(0.0),
+                                c / ((call_rule.window_days - call_rule.required_days) as f64 + c),
+                            )
+                        } else {
+                            (0.0, 1.0)
+                        };
+                        let raw_lo = target.floor() as usize;
+                        let raw_hi = target.ceil() as usize;
+                        let f = target - raw_lo as f64;
+                        let advancing_put = put_zone && !call_zone && (s == 0 || s > mc);
+                        let lo = if advancing_put && raw_lo == mc {
+                            0
+                        } else {
+                            raw_lo
+                        };
+                        let hi = if advancing_put && raw_hi == mc {
+                            0
+                        } else {
+                            raw_hi
+                        };
+                        for (dst, src) in [(&mut v, &old_v), (&mut b, &old_b)] {
+                            let transitioned =
+                                (1.0 - f) * src[l * states + lo][i] + f * src[l * states + hi][i];
+                            dst[l * states + s][i] =
+                                weight * transitioned + (1.0 - weight) * src[l * states + s][i];
+                        }
+                    }
+                }
+            }
         }
         let event_date = date_at_time(contract, t).filter(|_| t > 0.0);
+        if let Some(event) = event_date.and_then(|date| {
+            contract
+                .events_on(date)
+                .iter()
+                .find(|event| matches!(event.kind, EventKind::Default))
+        }) {
+            let cash = default_settlement(contract, event.date, event.cash_amount);
+            for slice in v.iter_mut().chain(b.iter_mut()) {
+                slice.fill(cash);
+            }
+            continue;
+        }
         let mut contract_dividend = false;
         if let Some(date) = event_date {
             for event in contract.events_on(date).iter().rev() {
@@ -4990,6 +5113,9 @@ fn coupled_clause_core(
                                     )
                                     * spot
                                     + cash;
+                                if conversion > v[index][i] {
+                                    b[index][i] = 0.0;
+                                }
                                 v[index][i] = v[index][i].max(conversion);
                             }
                         }
@@ -5034,15 +5160,15 @@ fn coupled_clause_core(
                 for state in 0..states {
                     for i in 0..m {
                         let index = l * states + state;
-                        v[index][i] = smooth_max(
-                            v[index][i],
-                            event_date.map_or(principal_at_step, principal_before)
-                                / spec.face_per_unit
-                                * ratio(strikes[l])
-                                * spots[i],
-                            config.smoothing_width,
-                        )
-                        .max(b[index][i]);
+                        let conversion = event_date.map_or(principal_at_step, principal_before)
+                            / spec.face_per_unit
+                            * ratio(strikes[l])
+                            * spots[i];
+                        if conversion > v[index][i] {
+                            b[index][i] = 0.0;
+                        }
+                        v[index][i] = smooth_max(v[index][i], conversion, config.smoothing_width)
+                            .max(b[index][i]);
                     }
                 }
             }

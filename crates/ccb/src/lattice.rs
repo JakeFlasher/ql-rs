@@ -7,10 +7,11 @@ use crate::errors::CbPricingError;
 use crate::events::EventKind;
 use crate::market::{ConvertibleMarketSnapshot, JdcevParams};
 use crate::resolve::{
-    ResolvedConvertibleBond, adjusted_equity_terms, conversion_terms_at, default_settlement,
-    diluted_conversion_ratio, effective_call_ceiling_with_notice, effective_put_floor_with_notice,
-    exercise_priority, exercise_winner, put_notice_days_on, put_trigger_is_active,
-    reset_trigger_is_active, trigger_event_probability_with_vol, trigger_is_active,
+    ResolvedConvertibleBond, adjusted_equity_terms, call_cash_component, conversion_terms_at,
+    default_settlement, diluted_conversion_ratio, effective_call_ceiling_with_notice,
+    effective_put_floor_with_notice, exercise_priority, exercise_winner, put_cash_component,
+    put_notice_days_on, put_trigger_is_active, reset_trigger_is_active,
+    trigger_event_probability_with_vol, trigger_is_active,
 };
 use crate::state::{FutureTriggerMode, TriggerStateSpace};
 use serde::{Deserialize, Serialize};
@@ -540,27 +541,26 @@ pub fn price_tf_lattice(
                             } else {
                                 effective_call
                             };
+                            let called_bond = call_cash_component(
+                                value,
+                                bond,
+                                conversion_allowed,
+                                conversion,
+                                *price,
+                                *notice_days,
+                                call_cap,
+                            );
                             if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
                                 && trigger.is_some()
                             {
                                 value =
                                     activation * value.min(call_cap) + (1.0 - activation) * value;
-                                bond = activation
-                                    * if call_cap > *price {
-                                        0.0
-                                    } else {
-                                        bond.min(call_cap)
-                                    }
-                                    + (1.0 - activation) * bond;
+                                bond = activation * called_bond + (1.0 - activation) * bond;
                             } else if value >= call_cap {
                                 if value > call_cap {
                                     value = activation * call_cap + (1.0 - activation) * value;
                                 }
-                                let called_bond = if call_cap > *price {
-                                    0.0
-                                } else {
-                                    bond.min(call_cap)
-                                };
+
                                 bond = activation * called_bond + (1.0 - activation) * bond;
                             }
                         }
@@ -597,17 +597,16 @@ pub fn price_tf_lattice(
                             )
                         };
                         if activation > 0.0 {
+                            let put_bond = put_cash_component(value, bond, effective_put);
                             if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
                                 && trigger.is_some()
                             {
                                 value = activation * value.max(effective_put)
                                     + (1.0 - activation) * value;
-                                bond = activation * bond.max(effective_put)
-                                    + (1.0 - activation) * bond;
+                                bond = activation * put_bond + (1.0 - activation) * bond;
                             } else if value < effective_put {
                                 value = activation * effective_put + (1.0 - activation) * value;
-                                bond = activation * bond.max(effective_put)
-                                    + (1.0 - activation) * bond;
+                                bond = activation * put_bond + (1.0 - activation) * bond;
                             }
                         }
                     }
@@ -830,20 +829,14 @@ pub fn price_tf_lattice(
             jump_spots[j] = spot;
         }
         let remap = times[step] > 0.0;
-        if remap {
-            for event in events {
-                if let Some(action) = crate::afv::continuation_action(&event.kind) {
-                    crate::afv::apply_corporate_action_jump(
-                        contract,
-                        terms_before_step.1,
-                        action,
-                        event.cash_amount,
-                        &jump_spots[..=step],
-                        &mut next_values[..=step],
-                        &mut next_bonds[..=step],
-                    );
-                }
-            }
+        if remap && let Some(date) = step_date {
+            crate::afv::apply_corporate_action_jumps(
+                contract,
+                date,
+                &jump_spots[..=step],
+                &mut next_values[..=step],
+                &mut next_bonds[..=step],
+            );
         }
         let remapped = remap
             && events
@@ -958,19 +951,22 @@ pub fn price_tf_lattice(
                         } else {
                             effective_call
                         };
+                        let called_bond = call_cash_component(
+                            value,
+                            bond,
+                            conversion_available,
+                            conversion,
+                            *price,
+                            *notice_days,
+                            call_cap,
+                        );
                         if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
                             && trigger.is_some()
                         {
                             let pre_call_value = value;
                             let called = pre_call_value.min(call_cap);
                             value = trigger_mass * called + (1.0 - trigger_mass) * pre_call_value;
-                            bond = trigger_mass
-                                * if call_cap > *price {
-                                    0.0
-                                } else {
-                                    call_cap.min(bond.max(0.0))
-                                }
-                                + (1.0 - trigger_mass) * bond;
+                            bond = trigger_mass * called_bond + (1.0 - trigger_mass) * bond;
                             if pre_call_value > call_cap {
                                 call_mass += node_mass * trigger_mass;
                             }
@@ -981,11 +977,7 @@ pub fn price_tf_lattice(
                             }
                             // Conversion settlement extinguishes the debt component even
                             // when parity equals continuation and no value obstacle binds.
-                            let called_bond = if call_cap > *price {
-                                0.0
-                            } else {
-                                call_cap.min(bond.max(0.0))
-                            };
+
                             bond = trigger_mass * called_bond + (1.0 - trigger_mass) * bond;
                         }
                     }
@@ -1018,17 +1010,16 @@ pub fn price_tf_lattice(
                         };
                         if trigger_mass > 0.0 {
                             let pre_put_value = value;
+                            let put_bond = put_cash_component(value, bond, effective_put);
                             if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
                                 && trigger.is_some()
                             {
                                 let put = value.max(effective_put);
                                 value = trigger_mass * put + (1.0 - trigger_mass) * value;
-                                bond = trigger_mass * bond.max(effective_put)
-                                    + (1.0 - trigger_mass) * bond;
+                                bond = trigger_mass * put_bond + (1.0 - trigger_mass) * bond;
                             } else if pre_put_value < effective_put {
                                 value = trigger_mass * effective_put + (1.0 - trigger_mass) * value;
-                                bond = trigger_mass * bond.max(effective_put)
-                                    + (1.0 - trigger_mass) * bond;
+                                bond = trigger_mass * put_bond + (1.0 - trigger_mass) * bond;
                             }
                             if pre_put_value < effective_put {
                                 put_mass += node_mass * trigger_mass;
@@ -1168,9 +1159,11 @@ pub fn price_tf_lattice(
     }
     let total = values[0];
     let floor = bonds[0];
+    let trigger_approximation =
+        crate::conformance::trigger_approximation_reason(contract, config.future_trigger_mode);
     let mut diagnostics = ModelDiagnostics::baseline(contract.state.event_version.clone());
     diagnostics.capability = CapabilityReport {
-        status: if has_future_trigger
+        status: if trigger_approximation.is_some()
             || has_notice_period
             || has_clean_exercise
             || contract.spec.spec.make_whole.is_some()
@@ -1189,6 +1182,9 @@ pub fn price_tf_lattice(
         details: {
             let mut details = contract.capability_status.clone();
             details.push(format!("tree-strategy:{}", config.strategy.label()));
+            if let Some(reason) = trigger_approximation {
+                details.push(reason.into());
+            }
             details
         },
     };
@@ -2120,26 +2116,25 @@ pub fn price_willow_tree_cb(
                         } else {
                             effective_call
                         };
+                        let called_bond = call_cash_component(
+                            value,
+                            bond,
+                            conversion_available,
+                            conversion,
+                            *price,
+                            *notice_days,
+                            call_cap,
+                        );
                         if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
                             && trigger.is_some()
                         {
                             value = activation * value.min(call_cap) + (1.0 - activation) * value;
-                            bond = activation
-                                * if call_cap > *price {
-                                    0.0
-                                } else {
-                                    call_cap.min(bond.max(0.0))
-                                }
-                                + (1.0 - activation) * bond;
+                            bond = activation * called_bond + (1.0 - activation) * bond;
                         } else if value >= call_cap {
                             if value > call_cap {
                                 value = activation * call_cap + (1.0 - activation) * value;
                             }
-                            let called_bond = if call_cap > *price {
-                                0.0
-                            } else {
-                                call_cap.min(bond.max(0.0))
-                            };
+
                             bond = activation * called_bond + (1.0 - activation) * bond;
                         }
                     }
@@ -2171,15 +2166,16 @@ pub fn price_willow_tree_cb(
                             )
                         };
                     if activation > 0.0 {
+                        let put_bond = put_cash_component(value, bond, effective_put);
                         if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
                             && trigger.is_some()
                         {
                             let put = value.max(effective_put);
                             value = activation * put + (1.0 - activation) * value;
-                            bond = activation * bond.max(effective_put) + (1.0 - activation) * bond;
+                            bond = activation * put_bond + (1.0 - activation) * bond;
                         } else if value < effective_put {
                             value = activation * effective_put + (1.0 - activation) * value;
-                            bond = activation * bond.max(effective_put) + (1.0 - activation) * bond;
+                            bond = activation * put_bond + (1.0 - activation) * bond;
                         }
                     }
                 }
@@ -2455,20 +2451,13 @@ pub fn price_willow_tree_cb(
             step_spots[node] = spot;
         }
         if let Some(date) = step_date {
-            let ratio_before = conversion_terms_at(contract, Some(date), false).1;
-            for event in contract.events_on(date) {
-                if let Some(action) = crate::afv::continuation_action(&event.kind) {
-                    crate::afv::apply_corporate_action_jump(
-                        contract,
-                        ratio_before,
-                        action,
-                        event.cash_amount,
-                        &step_spots,
-                        &mut next_values,
-                        &mut next_bonds,
-                    );
-                }
-            }
+            crate::afv::apply_corporate_action_jumps(
+                contract,
+                date,
+                &step_spots,
+                &mut next_values,
+                &mut next_bonds,
+            );
         }
         for node in 0..nodes.len() {
             let spot = step_spots[node];

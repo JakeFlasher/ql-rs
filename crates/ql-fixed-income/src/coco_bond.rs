@@ -816,17 +816,21 @@ pub fn price_coupled_coco_mandatory_adi_pde<T: Real>(
     let dx = xmax * 2.0 / (nx - 1) as f64;
     let dy = ymax / (ny - 1) as f64;
     let mut x = vec![coco_stencil(variance, drift, dx); nx];
-    x[0] = [T::zero(), -drift / dx, drift / dx];
-    x[nx - 1] = [-drift / dx, drift / dx, T::zero()];
+    let lower_inward = drift.max_val(T::zero()) / dx;
+    let upper_inward = (-drift).max_val(T::zero()) / dx;
+    x[0] = [T::zero(), -lower_inward, lower_inward];
+    x[nx - 1] = [upper_inward, -upper_inward, T::zero()];
     let mut y = Vec::with_capacity(ny);
     for j in 0..ny {
         let mu = spec.cet1_equity_beta * drift
             + spec.cet1_drift
             + config.cet1_mean_reversion_speed * (target - dy * j as f64);
         y.push(if j == ny - 1 {
-            [-mu / dy, mu / dy, T::zero()]
+            let inward = (-mu).max_val(T::zero()) / dy;
+            [inward, -inward, T::zero()]
         } else if j == 0 {
-            [T::zero(), -mu / dy, mu / dy]
+            let inward = mu.max_val(T::zero()) / dy;
+            [T::zero(), -inward, inward]
         } else {
             coco_stencil(yvariance, mu, dy)
         });
@@ -886,7 +890,7 @@ pub fn price_coupled_coco_mandatory_adi_pde<T: Real>(
         adi.pin(&mut predictor);
         let first = adi.sweep(&predictor, &a1, dt * 0.5, 1);
         let mut next = adi.sweep(&first, &a2, dt * 0.5, 2);
-        if adi.cross.val() > 0.0 {
+        if adi.cross.val().abs() > 0.0 {
             let corrected = adi.apply(&next, 0);
             for n in 0..u.len() {
                 for m in 0..5 {
@@ -1005,7 +1009,7 @@ pub struct BailInCapitalWaterfallReport<T: Real = f64> {
 /// Coupled pre-/post-AT1 induction on 81 uniform log-CET1 nodes. Interpolation
 /// retains AD weights with a flat upper boundary. Recapitalization precedes
 /// post-AT1 PONV absorption.
-/// Step coupons are paid at every surviving observation, including time zero.
+/// Step coupons are paid at surviving observations 1..=steps, never at time zero.
 pub fn price_bail_in_capital_waterfall<T: Real>(
     spec: &BailInCapitalWaterfallSpec<T>,
     steps: usize,
@@ -1218,8 +1222,10 @@ fn bail_in_waterfall_value<T: Real>(
                         if i < 4 { discount * expected } else { expected }
                     })
                 };
-                value[0] += coupons[1];
-                value[1] += coupons[2];
+                if k > 0 {
+                    value[0] += coupons[1];
+                    value[1] += coupons[2];
+                }
                 value
             };
         }
@@ -1251,9 +1257,11 @@ fn bail_in_waterfall_value<T: Real>(
             } else {
                 3
             };
-            value[coupon_owner] += coupons[0];
-            value[1] += coupons[1];
-            value[2] += coupons[2];
+            if k > 0 {
+                value[coupon_owner] += coupons[0];
+                value[1] += coupons[1];
+                value[2] += coupons[2];
+            }
             value
         };
         if k == 0 {

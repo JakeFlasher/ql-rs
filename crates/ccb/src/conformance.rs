@@ -499,6 +499,26 @@ fn has_triggered_reset(contract: &ResolvedConvertibleBond) -> bool {
         .any(|reset| reset.trigger.is_some())
 }
 
+pub(crate) fn trigger_approximation_reason(
+    contract: &ResolvedConvertibleBond,
+    mode: FutureTriggerMode,
+) -> Option<&'static str> {
+    if !has_triggered_call_or_put(contract) && !has_triggered_reset(contract) {
+        return None;
+    }
+    match mode {
+        FutureTriggerMode::ExactDiscreteState => Some(
+            "ExactDiscreteState uses a scalar independent-hit probability-mixture approximation, \
+             not joint stock/history rollback; no certified error bound",
+        ),
+        FutureTriggerMode::ImpliedBarrierApproximation => {
+            Some("implied-barrier future trigger approximation")
+        }
+        FutureTriggerMode::FrozenTriggerStatus => Some("frozen future trigger status"),
+        FutureTriggerMode::UnsupportedClause => None,
+    }
+}
+
 fn has_notice_period(contract: &ResolvedConvertibleBond) -> bool {
     contract
         .spec
@@ -668,13 +688,12 @@ fn evaluate_tf_capability(
                     }
                 }
             }
-            FutureTriggerMode::FrozenTriggerStatus => {
-                reasons.push("frozen future trigger status".into());
-            }
-            FutureTriggerMode::ImpliedBarrierApproximation => {
-                reasons.push("implied-barrier future trigger approximation".into());
-            }
+            FutureTriggerMode::FrozenTriggerStatus
+            | FutureTriggerMode::ImpliedBarrierApproximation => {}
         }
+    }
+    if let Some(reason) = trigger_approximation_reason(contract, config.future_trigger_mode) {
+        reasons.push(reason.into());
     }
     if has_notice_period(contract) {
         reasons.push("delayed call/put notice payoff approximation".into());
@@ -753,11 +772,10 @@ fn evaluate_afv_capability(
                     );
                 }
             }
-        } else if config.future_trigger_mode == FutureTriggerMode::FrozenTriggerStatus {
-            reasons.push("frozen future trigger status".into());
-        } else {
-            reasons.push("implied-barrier future trigger approximation".into());
         }
+    }
+    if let Some(reason) = trigger_approximation_reason(contract, config.future_trigger_mode) {
+        reasons.push(reason.into());
     }
     if has_notice_period(contract) {
         reasons.push("delayed call/put notice payoff approximation".into());

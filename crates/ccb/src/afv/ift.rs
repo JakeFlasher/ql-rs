@@ -213,9 +213,9 @@ impl Model<'_> {
                 upper_conversion_price,
             }) => {
                 if spot.val <= *lower_conversion_price {
-                    c(principal / lower_conversion_price)
+                    c(principal / lower_conversion_price.max(1e-12))
                 } else if spot.val >= *upper_conversion_price {
-                    c(principal / upper_conversion_price)
+                    c(principal / upper_conversion_price.max(1e-12))
                 } else {
                     c(principal) / spot
                 }
@@ -299,19 +299,13 @@ impl Model<'_> {
         let Ok(space) = TriggerStateSpace::new(*rule, afv_max_trigger_states(self.config)) else {
             return c(0.0);
         };
-        let mut state = 0;
-        if let Some(counter) = self
+        let counter = self
             .contract
             .state
             .trigger_counters
             .iter()
-            .find(|s| s.rule == *rule)
-            && counter.window_qualifying_mask.len() <= rule.window_days
-        {
-            for code in &counter.window_qualifying_mask {
-                state = space.transition(state, *code == 3);
-            }
-        }
+            .find(|counter| counter.rule == *rule);
+        let state = space.seed_state(counter);
         let elapsed = ((date - self.contract.valuation_date).max(0) as usize).min(rule.window_days);
         if elapsed == 0 {
             return c(primal);
@@ -405,11 +399,15 @@ impl Model<'_> {
                         sigma,
                     );
                     if activation.val > 0.0 {
-                        let called_bond = if ceiling.val > *price {
-                            c(0.0)
-                        } else {
-                            bond.min_val(ceiling)
-                        };
+                        let called_bond = call_cash_component(
+                            value,
+                            bond,
+                            available,
+                            spot * ratio,
+                            *price,
+                            *notice_days,
+                            ceiling,
+                        );
                         if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
                             && trigger.is_some()
                         {
@@ -445,15 +443,16 @@ impl Model<'_> {
                             )
                         };
                     if activation.val > 0.0 {
+                        let put_bond = put_cash_component(value, bond, floor);
                         if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
                             && trigger.is_some()
                         {
                             value = activation * maximum(value, floor, config.smoothing_width)
                                 + (c(1.0) - activation) * value;
-                            bond = activation * bond.max_val(floor) + (c(1.0) - activation) * bond;
+                            bond = activation * put_bond + (c(1.0) - activation) * bond;
                         } else {
                             value = maximum(value, floor, config.smoothing_width);
-                            bond = bond.max_val(floor);
+                            bond = put_bond;
                         }
                     }
                 }
@@ -601,9 +600,7 @@ impl Tangents {
                 (model.mandatory(spot, ratio) + coupon, c(0.0))
             } else {
                 let value = if available {
-                    let mut v = maximum(conversion, c(cash), model.config.smoothing_width);
-                    v.val = conversion.val.max(cash);
-                    v
+                    conversion.max_val(c(cash))
                 } else {
                     c(cash)
                 };
@@ -775,7 +772,12 @@ impl Tangents {
         let old_b = self.bonds.clone();
         let mut right = 1;
         for i in 0..spots.len() {
-            let target = (model.spot(spots[i]) - amount).max_val(model.spot(spots[0]));
+            let target = model.spot(spots[i]) - amount;
+            if target.val <= spots[0] {
+                self.values[i] = old_v[0];
+                self.bonds[i] = old_b[0];
+                continue;
+            }
             if target.val >= spots[spots.len() - 1] {
                 self.values[i] = old_v[spots.len() - 1];
                 self.bonds[i] = old_b[spots.len() - 1];
@@ -818,9 +820,17 @@ impl Tangents {
             let target = Jet {
                 val: adjusted_spot,
                 d: model.spot(spots[i]).d.map(|d| d * slope),
+            };
+            if target.val <= spots[0] || target.val >= spots[spots.len() - 1] {
+                let boundary = if target.val <= spots[0] {
+                    0
+                } else {
+                    spots.len() - 1
+                };
+                self.values[i] = old_v[boundary];
+                self.bonds[i] = old_b[boundary];
+                continue;
             }
-            .max_val(model.spot(spots[0]))
-            .min_val(model.spot(spots[spots.len() - 1]));
             let upper = spots
                 .partition_point(|spot| *spot < target.val)
                 .min(spots.len() - 1);
