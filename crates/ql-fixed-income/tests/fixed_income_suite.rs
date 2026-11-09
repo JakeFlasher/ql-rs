@@ -1149,3 +1149,750 @@ fn coco_adi_discounted_first_passage_and_grid_refinement() {
     assert!((risky.trigger_probability - fine.trigger_probability).abs() < 1e-12);
     assert!(risky.trigger_settlement_pv < fine.trigger_settlement_pv);
 }
+
+fn cross_currency_spec<T: Real>(spot: T, fx: T, rho: T) -> CrossCurrencyConvertibleSpec<T> {
+    CrossCurrencyConvertibleSpec {
+        face_value: T::from_f64(100.0),
+        maturity: T::from_f64(2.0),
+        domestic_rate: T::from_f64(0.04),
+        foreign_rate: T::from_f64(0.025),
+        credit_spread: T::from_f64(0.015),
+        coupon_rate: T::from_f64(0.02),
+        foreign_spot: spot,
+        equity_vol: T::from_f64(0.26),
+        div_yield: T::from_f64(0.01),
+        conversion_ratio: T::one(),
+        fx_spot_dom_per_for: fx,
+        fx_vol: T::from_f64(0.18),
+        eq_fx_correlation: rho,
+        mode: CrossCurrencyConvertibleMode::CompositeStochasticFx {
+            fx_floor: None,
+            fx_cap: None,
+        },
+        call_price: None,
+        put_price: None,
+    }
+}
+
+#[test]
+fn cross_currency_correlation_fx_collar_and_dual3() {
+    for quanto in [false, true] {
+        let price = |spot, fx, rho| {
+            let mut spec = cross_currency_spec(spot, fx, rho);
+            if quanto {
+                spec.mode = CrossCurrencyConvertibleMode::QuantoFixedFx { fixed_fx_rate: 1.1 };
+            }
+            price_cross_currency_convertible_2d(&spec, 32)
+        };
+        let low = price(90.7, 1.1, -0.6);
+        let high = price(90.7, 1.1, 0.6);
+        assert_eq!(low.zero_correlation_price, high.zero_correlation_price);
+        if quanto {
+            assert!(low.total_price > high.total_price);
+            assert!(high.correlation_or_quanto_adjustment < 0.0);
+        } else {
+            assert!(high.total_price > low.total_price);
+            assert!(high.correlation_or_quanto_adjustment > 0.0);
+        }
+        let mut spec = cross_currency_spec(
+            Dual::<3>::variable(90.7, 0),
+            Dual::variable(1.1, 1),
+            Dual::variable(0.2, 2),
+        );
+        if quanto {
+            spec.mode = CrossCurrencyConvertibleMode::QuantoFixedFx {
+                fixed_fx_rate: Dual::from_value(1.1),
+            };
+        }
+        let ad = price_cross_currency_convertible_2d(&spec, 32);
+        let scalar = price(90.7, 1.1, 0.2);
+        assert!((ad.total_price.val() - scalar.total_price).abs() < 1e-11);
+        assert!(ad.total_price.d[0] > 0.0);
+        assert!(ad.zero_correlation_price.d[2].abs() < 1e-12);
+        for lane in 0..3 {
+            let bumped = |bump| {
+                let mut args = [90.7, 1.1, 0.2];
+                args[lane] += bump;
+                price(args[0], args[1], args[2])
+            };
+            let up = bumped(1e-5);
+            let down = bumped(-1e-5);
+            for (dual, a, b) in [
+                (ad.total_price, up.total_price, down.total_price),
+                (ad.debt_component, up.debt_component, down.debt_component),
+                (
+                    ad.correlation_or_quanto_adjustment,
+                    up.correlation_or_quanto_adjustment,
+                    down.correlation_or_quanto_adjustment,
+                ),
+            ] {
+                let fd = (a - b) / 2e-5;
+                assert!((dual.d[lane] - fd).abs() < 2e-6, "{dual:?} {fd}");
+            }
+        }
+        if quanto {
+            assert!(ad.total_price.d[1].abs() < 1e-12);
+        } else {
+            assert!(ad.total_price.d[1] > 0.0);
+        }
+    }
+    let mut spec = cross_currency_spec(90.7, 1.1, 0.2);
+    let price = |mode| {
+        price_cross_currency_convertible_2d(
+            &CrossCurrencyConvertibleSpec {
+                mode,
+                ..spec.clone()
+            },
+            32,
+        )
+        .total_price
+    };
+    let fixed = |fx| CrossCurrencyConvertibleMode::QuantoFixedFx { fixed_fx_rate: fx };
+    let collar =
+        |fx_floor, fx_cap| CrossCurrencyConvertibleMode::CompositeStochasticFx { fx_floor, fx_cap };
+    let collared = price(collar(Some(0.85), Some(1.35)));
+    assert!(price(fixed(0.85)) <= collared && collared <= price(fixed(1.35)));
+    assert!(price(collar(None, Some(1.35))) <= price(spec.mode));
+    assert!(price(collar(Some(0.85), None)) >= price(spec.mode));
+    assert!((price(collar(Some(1.11), Some(1.11))) - price(fixed(1.11))).abs() < 1e-11);
+    spec.fx_vol = 0.0;
+    spec.domestic_rate = spec.foreign_rate;
+    let composite = price_cross_currency_convertible_2d(&spec, 32);
+    assert_eq!(composite.correlation_or_quanto_adjustment, 0.0);
+    spec.mode = fixed(spec.fx_spot_dom_per_for);
+    let quanto = price_cross_currency_convertible_2d(&spec, 32);
+    assert!((composite.total_price - quanto.total_price).abs() < 1e-11);
+    let mut dual = cross_currency_spec(
+        Dual::<3>::variable(90.7, 0),
+        Dual::variable(1.1, 1),
+        Dual::variable(0.2, 2),
+    );
+    dual.fx_vol = Dual::zero();
+    let value = price_cross_currency_convertible_2d(&dual, 10).total_price;
+    assert!(value.d.iter().all(|d| d.is_finite()));
+    assert_eq!(value.d[2], 0.0);
+}
+
+#[test]
+fn cross_currency_one_step_frechet_reference_and_exercise() {
+    for rho in [-0.999, 0.999] {
+        let mut s = cross_currency_spec(90.7, 1.1, rho);
+        s.maturity = 1.0;
+        s.foreign_rate = 0.1;
+        s.domestic_rate = -0.05;
+        s.div_yield = 0.0;
+        s.equity_vol = 0.3;
+        s.fx_vol = 0.22;
+        let us = s.equity_vol.exp();
+        let ux = s.fx_vol.exp();
+        let ps =
+            ((s.foreign_rate - rho * s.equity_vol * s.fx_vol).exp() - 1.0 / us) / (us - 1.0 / us);
+        let px = ((s.domestic_rate - s.foreign_rate).exp() - 1.0 / ux) / (ux - 1.0 / ux);
+        let qs = 1.0 - ps;
+        let qx = 1.0 - px;
+        let raw = rho * (ps * qs * px * qx).sqrt();
+        let shift = raw.max(-(ps * px).min(qs * qx)).min((ps * qx).min(qs * px));
+        assert!(
+            (raw - shift).abs() > 1e-3,
+            "reference must exercise the clamp"
+        );
+        let probabilities = [
+            ps * px + shift,
+            ps * qx - shift,
+            qs * px - shift,
+            qs * qx + shift,
+        ];
+        assert!(probabilities.iter().all(|p| *p >= -1e-15));
+        assert!((probabilities.iter().sum::<f64>() - 1.0).abs() < 1e-15);
+        assert!((probabilities[0] + probabilities[1] - ps).abs() < 1e-15);
+        assert!((probabilities[0] + probabilities[2] - px).abs() < 1e-15);
+        let coupon = s.face_value * s.coupon_rate;
+        let mut debt = 0.0;
+        let mut equity = 0.0;
+        for (probability, (stock, fx)) in probabilities.into_iter().zip([
+            (us, ux),
+            (us, 1.0 / ux),
+            (1.0 / us, ux),
+            (1.0 / us, 1.0 / ux),
+        ]) {
+            let conversion = s.foreign_spot * stock * s.fx_spot_dom_per_for * fx;
+            if conversion >= s.face_value + coupon {
+                equity += probability * conversion;
+            } else {
+                debt += probability * (s.face_value + coupon);
+            }
+        }
+        debt = (debt + coupon) * (-(s.domestic_rate + s.credit_spread)).exp();
+        let total = debt + equity * (-s.domestic_rate).exp();
+        let result = price_cross_currency_convertible_2d(&s, 1);
+        assert!((result.total_price - total).abs() < 1e-12);
+        assert!((result.debt_component - debt).abs() < 1e-12);
+        assert!(
+            (result.total_price - result.debt_component - result.equity_option_component).abs()
+                < 1e-12
+        );
+    }
+    let mut s = cross_currency_spec(90.7, 1.1, 0.2);
+    s.call_price = Some(80.0);
+    let called = price_cross_currency_convertible_2d(&s, 20);
+    assert_eq!(called.total_price, s.foreign_spot * s.fx_spot_dom_per_for);
+    assert_eq!(called.debt_component, 0.0);
+    s.put_price = Some(150.0);
+    let put = price_cross_currency_convertible_2d(&s, 20);
+    assert_eq!(put.total_price, 150.0);
+    assert_eq!(put.debt_component, 150.0);
+    s.call_price = None;
+    s.put_price = None;
+    s.foreign_spot = 1e-6;
+    let debt_only = price_cross_currency_convertible_2d(&s, 150);
+    assert!(debt_only.equity_option_component.abs() < 1e-12);
+}
+
+fn parisian_spec<T: Real>(spot: T, boost: T) -> ParisianStepUpResetConvertibleSpec<T> {
+    ParisianStepUpResetConvertibleSpec {
+        face_value: T::from_f64(100.0),
+        maturity: T::from_f64(2.0),
+        rate: T::from_f64(0.03),
+        div_yield: T::from_f64(0.01),
+        credit_spread: T::from_f64(0.02),
+        vol: T::from_f64(0.28),
+        base_coupon_rate: T::from_f64(0.015),
+        step_up_coupon_boost: boost,
+        spot,
+        initial_conversion_price: T::from_f64(100.0),
+        reset_floor_price: T::from_f64(70.0),
+        call_trigger_ratio: T::from_f64(1.15),
+        reset_trigger_ratio: T::from_f64(0.9),
+        call_price: T::from_f64(104.0),
+        put_price: None,
+        call_excursion_steps: 3,
+        reset_excursion_steps: 2,
+        max_reset_tiers: 3,
+    }
+}
+
+#[test]
+fn parisian_excursion_monotonicity_baseline_and_dual2() {
+    let mut spec = parisian_spec(106.7, 0.03);
+    spec.call_trigger_ratio = 1.05;
+    spec.max_reset_tiers = 0;
+    let mut previous = 0.0;
+    for window in 1..=5 {
+        spec.call_excursion_steps = window;
+        let report = price_parisian_step_up_reset_convertible(&spec, 30);
+        assert!(report.total_price >= previous - 1e-11);
+        assert_eq!(report.reset_and_step_up_uplift, 0.0);
+        previous = report.total_price;
+    }
+    spec = parisian_spec(86.3, 0.03);
+    spec.call_trigger_ratio = 10.0;
+    previous = f64::INFINITY;
+    for window in 1..=5 {
+        spec.reset_excursion_steps = window;
+        let report = price_parisian_step_up_reset_convertible(&spec, 30);
+        assert!(report.total_price <= previous + 1e-11);
+        assert!(report.reset_and_step_up_uplift > 0.0);
+        assert!(
+            (report.total_price - report.debt_component - report.equity_option_component).abs()
+                < 1e-12
+        );
+        previous = report.total_price;
+    }
+    let dual = parisian_spec(Dual::<2>::variable(86.3, 0), Dual::variable(0.03, 1));
+    let ad = price_parisian_step_up_reset_convertible(&dual, 30);
+    assert!(ad.total_price.d[0] > 0.0 && ad.total_price.d[1] > 0.0);
+    assert_eq!(ad.no_reset_step_up_price.d[1], 0.0);
+    for lane in 0..2 {
+        let price = |bump| {
+            let mut args = [86.3, 0.03];
+            args[lane] += bump;
+            price_parisian_step_up_reset_convertible(&parisian_spec(args[0], args[1]), 30)
+        };
+        let up = price(1e-5);
+        let down = price(-1e-5);
+        for (dual, a, b) in [
+            (ad.total_price, up.total_price, down.total_price),
+            (ad.debt_component, up.debt_component, down.debt_component),
+            (
+                ad.reset_and_step_up_uplift,
+                up.reset_and_step_up_uplift,
+                down.reset_and_step_up_uplift,
+            ),
+        ] {
+            let fd = (a - b) / 2e-5;
+            assert!((dual.d[lane] - fd).abs() < 2e-6, "{dual:?} {fd}");
+        }
+    }
+}
+
+fn parisian_path_reference(
+    spec: &ParisianStepUpResetConvertibleSpec,
+    steps: usize,
+    n: usize,
+    state: (f64, usize, usize, usize),
+) -> [f64; 2] {
+    let (spot, mut tier, call, reset) = state;
+    let strike = |k| {
+        spec.initial_conversion_price
+            - (spec.initial_conversion_price - spec.reset_floor_price) * k as f64
+                / spec.max_reset_tiers.max(1) as f64
+    };
+    let mut call = if spot >= spec.call_trigger_ratio * strike(tier) {
+        (call + 1).min(spec.call_excursion_steps)
+    } else {
+        0
+    };
+    let mut reset =
+        if tier < spec.max_reset_tiers && spot <= spec.reset_trigger_ratio * strike(tier) {
+            reset + 1
+        } else {
+            0
+        };
+    if reset == spec.reset_excursion_steps {
+        tier += 1;
+        call = 0;
+        reset = 0;
+    }
+    let dt = spec.maturity / steps as f64;
+    let coupon = spec.face_value
+        * (spec.base_coupon_rate
+            + if tier > 0 {
+                spec.step_up_coupon_boost
+            } else {
+                0.0
+            })
+        * dt;
+    let conversion = spec.face_value / strike(tier) * spot;
+    if n == steps {
+        return if conversion >= spec.face_value + coupon {
+            [conversion, 0.0]
+        } else {
+            [spec.face_value + coupon; 2]
+        };
+    }
+    let u = (spec.vol * dt.sqrt()).exp();
+    let p = (((spec.rate - spec.div_yield) * dt).exp() - 1.0 / u) / (u - 1.0 / u);
+    let up = parisian_path_reference(spec, steps, n + 1, (spot * u, tier, call, reset));
+    let down = parisian_path_reference(spec, steps, n + 1, (spot / u, tier, call, reset));
+    let debt =
+        (p * up[1] + (1.0 - p) * down[1] + coupon) * (-(spec.rate + spec.credit_spread) * dt).exp();
+    let mut value = [
+        debt + (-spec.rate * dt).exp() * (p * (up[0] - up[1]) + (1.0 - p) * (down[0] - down[1])),
+        debt,
+    ];
+    if call == spec.call_excursion_steps && value[0] > spec.call_price.max(conversion) {
+        value = if conversion >= spec.call_price {
+            [conversion, 0.0]
+        } else {
+            [spec.call_price; 2]
+        };
+    }
+    if let Some(put) = spec.put_price
+        && put > value[0]
+    {
+        value = [put; 2];
+    }
+    if conversion > value[0] {
+        value = [conversion, 0.0];
+    }
+    value
+}
+
+#[test]
+fn parisian_matches_full_path_tree_and_observes_root_and_maturity() {
+    let mut spec = parisian_spec(98.7, 0.04);
+    spec.call_trigger_ratio = 1.05;
+    spec.reset_trigger_ratio = 0.95;
+    spec.reset_floor_price = 80.0;
+    spec.vol = 0.4;
+    for call_window in [1, 2, 3] {
+        for reset_window in [1, 2, 3] {
+            for put in [None, Some(115.0)] {
+                spec.call_excursion_steps = call_window;
+                spec.reset_excursion_steps = reset_window;
+                spec.put_price = put;
+                let expected = parisian_path_reference(&spec, 6, 0, (spec.spot, 0, 0, 0));
+                let result = price_parisian_step_up_reset_convertible(&spec, 6);
+                assert!((result.total_price - expected[0]).abs() < 1e-11);
+                assert!((result.debt_component - expected[1]).abs() < 1e-11);
+            }
+        }
+    }
+    spec = parisian_spec(50.0, 0.04);
+    spec.maturity = 1.0;
+    spec.rate = 0.0;
+    spec.div_yield = 0.0;
+    spec.credit_spread = 0.0;
+    spec.vol = 0.02;
+    spec.base_coupon_rate = 0.01;
+    spec.max_reset_tiers = 2;
+    spec.reset_floor_price = 80.0;
+    for (window, expected) in [(1, 110.0), (2, 106.0), (3, 102.0)] {
+        spec.reset_excursion_steps = window;
+        let report = price_parisian_step_up_reset_convertible(&spec, 1);
+        assert!((report.total_price - expected).abs() < 1e-12);
+        assert_eq!(report.equity_option_component, 0.0);
+    }
+    spec.reset_floor_price = spec.initial_conversion_price;
+    spec.max_reset_tiers = 6;
+    spec.call_excursion_steps = 30;
+    spec.reset_excursion_steps = 30;
+    let result = price_parisian_step_up_reset_convertible(&spec, 30);
+    assert!(result.reset_and_step_up_uplift > 0.0);
+    spec.max_reset_tiers = 0;
+    assert!(
+        price_parisian_step_up_reset_convertible(&spec, 120)
+            .total_price
+            .is_finite()
+    );
+}
+
+fn bail_in_spec<T: Real>(capital: T, efficiency: T) -> BailInCapitalWaterfallSpec<T> {
+    BailInCapitalWaterfallSpec {
+        initial_cet1_ratio: capital,
+        cet1_vol: T::from_f64(0.4),
+        cet1_drift: T::from_f64(-0.03),
+        risk_weighted_assets: T::from_f64(1000.0),
+        maturity: T::from_f64(3.0),
+        rate: T::from_f64(0.025),
+        credit_spread: T::from_f64(0.01),
+        mda_threshold: T::from_f64(0.09),
+        at1_trigger: T::from_f64(0.065),
+        ponv_trigger: T::from_f64(0.045),
+        at1_notional: T::from_f64(20.0),
+        at1_coupon_rate: T::from_f64(0.07),
+        at1_recapitalization_efficiency: efficiency,
+        at1_equity_dilution_share: T::from_f64(0.6),
+        tier2_notional: T::from_f64(40.0),
+        tier2_coupon_rate: T::from_f64(0.05),
+        senior_mrel_notional: T::from_f64(120.0),
+        senior_mrel_coupon_rate: T::from_f64(0.035),
+        resolution_deadweight_loss_fraction: T::from_f64(0.3),
+        allocation_rule: BailInAllocationRule::StatutoryAbsolutePriority,
+    }
+}
+
+fn bail_in_components<T: Real>(r: BailInCapitalWaterfallReport<T>) -> [T; 9] {
+    [
+        r.at1_value,
+        r.tier2_value,
+        r.senior_mrel_value,
+        r.common_equity_value,
+        r.deadweight_loss_pv,
+        r.total_capital_value,
+        r.at1_trigger_probability,
+        r.ponv_trigger_probability,
+        r.tier2_shielding_uplift_from_at1,
+    ]
+}
+
+#[test]
+fn bail_in_recapitalization_shielding_priority_and_dual2() {
+    let spec = bail_in_spec(0.0773, 0.63);
+    let statutory = price_bail_in_capital_waterfall(&spec, 60);
+    let pro_rata = price_bail_in_capital_waterfall(
+        &BailInCapitalWaterfallSpec {
+            allocation_rule: BailInAllocationRule::ProRataSubordinated,
+            ..spec.clone()
+        },
+        60,
+    );
+    assert!(statutory.tier2_shielding_uplift_from_at1 > 0.0);
+    assert!(pro_rata.tier2_shielding_uplift_from_at1 > 0.0);
+    assert!(statutory.tier2_value > pro_rata.tier2_value);
+    assert!(statutory.common_equity_value < pro_rata.common_equity_value);
+    assert!((statutory.senior_mrel_value - pro_rata.senior_mrel_value).abs() < 1e-12);
+    assert!((statutory.total_capital_value - pro_rata.total_capital_value).abs() < 1e-11);
+    for rule in [
+        BailInAllocationRule::StatutoryAbsolutePriority,
+        BailInAllocationRule::ProRataSubordinated,
+    ] {
+        let mut dual = bail_in_spec(Dual::<2>::variable(0.0773, 0), Dual::variable(0.63, 1));
+        dual.allocation_rule = rule;
+        let ad = bail_in_components(price_bail_in_capital_waterfall(&dual, 60));
+        let mut scalar = spec.clone();
+        scalar.allocation_rule = rule;
+        let scalar = bail_in_components(price_bail_in_capital_waterfall(&scalar, 60));
+        for (a, b) in ad.iter().zip(scalar) {
+            assert!((a.val() - b).abs() < 1e-10);
+        }
+        assert!(ad[1].d[1] > 0.0, "recapitalization must protect Tier 2");
+        for lane in 0..2 {
+            let price = |bump| {
+                let mut args = [0.0773, 0.63];
+                args[lane] += bump;
+                let mut s = bail_in_spec(args[0], args[1]);
+                s.allocation_rule = rule;
+                bail_in_components(price_bail_in_capital_waterfall(&s, 60))
+            };
+            let up = price(1e-6);
+            let down = price(-1e-6);
+            for ((dual, a), b) in ad.iter().zip(up).zip(down) {
+                let fd = (a - b) / 2e-6;
+                assert!((dual.d[lane] - fd).abs() < 2e-4, "{dual:?} {fd}");
+            }
+        }
+    }
+    let no_recap = price_bail_in_capital_waterfall(&bail_in_spec(0.0773, 0.0), 60);
+    assert_eq!(no_recap.tier2_shielding_uplift_from_at1, 0.0);
+    assert!(
+        (statutory.tier2_value - no_recap.tier2_value - statutory.tier2_shielding_uplift_from_at1)
+            .abs()
+            < 1e-12
+    );
+    assert!(statutory.ponv_trigger_probability < no_recap.ponv_trigger_probability);
+    let mut rescue = bail_in_spec(0.04, 0.8);
+    rescue.cet1_vol = 0.01;
+    let rescued = price_bail_in_capital_waterfall(&rescue, 200);
+    assert_eq!(rescued.at1_trigger_probability, 1.0);
+    assert!(rescued.ponv_trigger_probability < 1.0);
+    assert!(rescued.tier2_shielding_uplift_from_at1 > 0.0);
+}
+
+#[test]
+fn bail_in_immediate_resolution_conserves_capital_exactly() {
+    for rule in [
+        BailInAllocationRule::StatutoryAbsolutePriority,
+        BailInAllocationRule::ProRataSubordinated,
+    ] {
+        for efficiency in [0.0, 0.6, 1.0] {
+            for loss in [0.0, 0.2, 1.0] {
+                let mut s = bail_in_spec(0.02, efficiency);
+                s.allocation_rule = rule;
+                s.resolution_deadweight_loss_fraction = loss;
+                let r = price_bail_in_capital_waterfall(&s, 3);
+                let buffer =
+                    s.initial_cet1_ratio * s.risk_weighted_assets + efficiency * s.at1_notional;
+                let gross = s.senior_mrel_notional + s.tier2_notional + buffer;
+                let net = (1.0 - loss) * gross;
+                let senior = net.min(s.senior_mrel_notional);
+                let tier2 = match rule {
+                    BailInAllocationRule::StatutoryAbsolutePriority => {
+                        (net - senior).min(s.tier2_notional)
+                    }
+                    BailInAllocationRule::ProRataSubordinated => {
+                        ((net - senior) * s.tier2_notional / (s.tier2_notional + buffer))
+                            .min(s.tier2_notional)
+                    }
+                };
+                let equity = net - senior - tier2;
+                assert!((r.senior_mrel_value - senior).abs() < 1e-12);
+                assert!((r.tier2_value - tier2).abs() < 1e-12);
+                assert!((r.at1_value - s.at1_equity_dilution_share * equity).abs() < 1e-12);
+                assert!(
+                    (r.common_equity_value - (1.0 - s.at1_equity_dilution_share) * equity).abs()
+                        < 1e-12
+                );
+                assert!(
+                    (r.deadweight_loss_pv - loss * gross - (1.0 - efficiency) * s.at1_notional)
+                        .abs()
+                        < 1e-12
+                );
+                let initial_capital = s.at1_notional
+                    + s.tier2_notional
+                    + s.senior_mrel_notional
+                    + s.initial_cet1_ratio * s.risk_weighted_assets;
+                assert!(
+                    (r.total_capital_value + r.deadweight_loss_pv - initial_capital).abs() < 1e-12
+                );
+                assert_eq!(r.at1_trigger_probability, 1.0);
+                assert_eq!(r.ponv_trigger_probability, 1.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn bail_in_discounted_conservation_mda_and_probabilities() {
+    let base = bail_in_spec(0.0773, 0.63);
+    let reference = price_bail_in_capital_waterfall(&base, 40);
+    let conserved = reference.total_capital_value + reference.deadweight_loss_pv;
+    for rule in [
+        BailInAllocationRule::StatutoryAbsolutePriority,
+        BailInAllocationRule::ProRataSubordinated,
+    ] {
+        for loss in [0.0, 0.3, 1.0] {
+            for (dilution, mda) in [(0.0, 0.065), (0.6, 0.09), (1.0, 0.5)] {
+                let s = BailInCapitalWaterfallSpec {
+                    allocation_rule: rule,
+                    resolution_deadweight_loss_fraction: loss,
+                    at1_equity_dilution_share: dilution,
+                    mda_threshold: mda,
+                    ..base.clone()
+                };
+                let r = price_bail_in_capital_waterfall(&s, 40);
+                assert!((r.total_capital_value + r.deadweight_loss_pv - conserved).abs() < 1e-10);
+                assert!((0.0..=1.0).contains(&r.at1_trigger_probability));
+                assert!((0.0..=r.at1_trigger_probability).contains(&r.ponv_trigger_probability));
+            }
+        }
+    }
+    let risky = price_bail_in_capital_waterfall(
+        &BailInCapitalWaterfallSpec {
+            credit_spread: 0.2,
+            ..base.clone()
+        },
+        40,
+    );
+    assert_eq!(
+        risky.at1_trigger_probability,
+        reference.at1_trigger_probability
+    );
+    assert_eq!(
+        risky.ponv_trigger_probability,
+        reference.ponv_trigger_probability
+    );
+    assert!(risky.total_capital_value < reference.total_capital_value);
+
+    // Far from both barriers, only ownership of AT1 coupons changes at MDA.
+    let mut s = bail_in_spec(0.15, 0.63);
+    s.cet1_vol = 0.01;
+    s.maturity = 1.0;
+    for steps in [1, 5] {
+        s.mda_threshold = 0.09;
+        let paid = price_bail_in_capital_waterfall(&s, steps);
+        s.mda_threshold = 0.5;
+        let cancelled = price_bail_in_capital_waterfall(&s, steps);
+        let df = (-(s.rate + s.credit_spread) / steps as f64).exp();
+        let coupon_pv = s.at1_notional * s.at1_coupon_rate / steps as f64
+            * (0..=steps).map(|k| df.powi(k as i32)).sum::<f64>();
+        assert_eq!(paid.at1_trigger_probability, 0.0);
+        assert_eq!(paid.ponv_trigger_probability, 0.0);
+        assert!(
+            (paid.at1_value - s.at1_notional * df.powi(steps as i32) - coupon_pv).abs() < 1e-11
+        );
+        assert!((paid.at1_value - cancelled.at1_value - coupon_pv).abs() < 1e-11);
+        assert!(
+            (cancelled.common_equity_value - paid.common_equity_value - coupon_pv).abs() < 1e-11
+        );
+        assert!((paid.total_capital_value - cancelled.total_capital_value).abs() < 1e-11);
+    }
+}
+
+#[test]
+fn cycle3_goal2_invalid_inputs_are_rejected() {
+    let cross = cross_currency_spec(90.7, 1.1, 0.2);
+    for steps in [0, 151] {
+        assert!(
+            std::panic::catch_unwind(|| price_cross_currency_convertible_2d(&cross, steps))
+                .is_err()
+        );
+    }
+    let cross_mutations: &[fn(&mut CrossCurrencyConvertibleSpec)] = &[
+        |s| s.face_value = 0.0,
+        |s| s.maturity = -1.0,
+        |s| s.foreign_spot = f64::NAN,
+        |s| s.equity_vol = 0.0,
+        |s| s.conversion_ratio = -1.0,
+        |s| s.fx_spot_dom_per_for = 0.0,
+        |s| s.fx_vol = -0.1,
+        |s| s.credit_spread = -0.1,
+        |s| s.coupon_rate = f64::INFINITY,
+        |s| s.domestic_rate = f64::NAN,
+        |s| s.foreign_rate = f64::INFINITY,
+        |s| s.div_yield = f64::NEG_INFINITY,
+        |s| s.eq_fx_correlation = 1.0,
+        |s| s.eq_fx_correlation = f64::NAN,
+        |s| s.call_price = Some(0.0),
+        |s| s.put_price = Some(f64::INFINITY),
+        |s| s.mode = CrossCurrencyConvertibleMode::QuantoFixedFx { fixed_fx_rate: 0.0 },
+        |s| {
+            s.mode = CrossCurrencyConvertibleMode::CompositeStochasticFx {
+                fx_floor: Some(0.0),
+                fx_cap: None,
+            }
+        },
+        |s| {
+            s.mode = CrossCurrencyConvertibleMode::CompositeStochasticFx {
+                fx_floor: None,
+                fx_cap: Some(-1.0),
+            }
+        },
+        |s| {
+            s.mode = CrossCurrencyConvertibleMode::CompositeStochasticFx {
+                fx_floor: Some(1.2),
+                fx_cap: Some(1.1),
+            }
+        },
+        |s| s.domestic_rate = 10.0,
+    ];
+    for mutate in cross_mutations {
+        let mut s = cross.clone();
+        mutate(&mut s);
+        assert!(std::panic::catch_unwind(|| price_cross_currency_convertible_2d(&s, 2)).is_err());
+    }
+    let parisian = parisian_spec(86.3, 0.03);
+    for steps in [0, 121] {
+        assert!(
+            std::panic::catch_unwind(|| price_parisian_step_up_reset_convertible(&parisian, steps))
+                .is_err()
+        );
+    }
+    let parisian_mutations: &[fn(&mut ParisianStepUpResetConvertibleSpec)] = &[
+        |s| s.call_excursion_steps = 0,
+        |s| s.call_excursion_steps = 31,
+        |s| s.reset_excursion_steps = 0,
+        |s| s.reset_excursion_steps = 31,
+        |s| s.max_reset_tiers = 7,
+        |s| s.face_value = 0.0,
+        |s| s.maturity = f64::INFINITY,
+        |s| s.vol = 0.0,
+        |s| s.spot = f64::NAN,
+        |s| s.initial_conversion_price = 0.0,
+        |s| s.reset_floor_price = 0.0,
+        |s| s.reset_floor_price = 101.0,
+        |s| s.call_trigger_ratio = 1.0,
+        |s| s.reset_trigger_ratio = 0.0,
+        |s| s.reset_trigger_ratio = 1.0,
+        |s| s.call_price = -1.0,
+        |s| s.put_price = Some(f64::NAN),
+        |s| s.rate = f64::NAN,
+        |s| s.div_yield = f64::INFINITY,
+        |s| s.credit_spread = -0.1,
+        |s| s.base_coupon_rate = -0.01,
+        |s| s.step_up_coupon_boost = -0.01,
+        |s| s.rate = 10.0,
+    ];
+    for mutate in parisian_mutations {
+        let mut s = parisian.clone();
+        mutate(&mut s);
+        assert!(
+            std::panic::catch_unwind(|| price_parisian_step_up_reset_convertible(&s, 2)).is_err()
+        );
+    }
+    let bail_in = bail_in_spec(0.0773, 0.63);
+    for steps in [0, 201] {
+        assert!(
+            std::panic::catch_unwind(|| price_bail_in_capital_waterfall(&bail_in, steps)).is_err()
+        );
+    }
+    let bail_in_mutations: &[fn(&mut BailInCapitalWaterfallSpec)] = &[
+        |s| s.initial_cet1_ratio = 0.0,
+        |s| s.cet1_vol = 0.0,
+        |s| s.cet1_drift = f64::NAN,
+        |s| s.risk_weighted_assets = -1.0,
+        |s| s.maturity = 0.0,
+        |s| s.rate = f64::INFINITY,
+        |s| s.credit_spread = -0.1,
+        |s| s.ponv_trigger = 0.0,
+        |s| s.ponv_trigger = s.at1_trigger,
+        |s| s.at1_trigger = s.mda_threshold + 0.01,
+        |s| s.mda_threshold = f64::INFINITY,
+        |s| s.at1_notional = 0.0,
+        |s| s.tier2_notional = 0.0,
+        |s| s.senior_mrel_notional = 0.0,
+        |s| s.at1_coupon_rate = -0.01,
+        |s| s.tier2_coupon_rate = f64::NAN,
+        |s| s.senior_mrel_coupon_rate = -0.01,
+        |s| s.at1_recapitalization_efficiency = -0.1,
+        |s| s.at1_recapitalization_efficiency = 1.1,
+        |s| s.at1_equity_dilution_share = -0.1,
+        |s| s.at1_equity_dilution_share = f64::NAN,
+        |s| s.resolution_deadweight_loss_fraction = 1.1,
+    ];
+    for mutate in bail_in_mutations {
+        let mut s = bail_in.clone();
+        mutate(&mut s);
+        assert!(std::panic::catch_unwind(|| price_bail_in_capital_waterfall(&s, 2)).is_err());
+    }
+}

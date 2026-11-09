@@ -958,3 +958,319 @@ fn coupled_coco_terminal_payoff<T: Real>(spec: &CoupledCoCoMandatoryLatticeSpec<
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BailInAllocationRule {
+    StatutoryAbsolutePriority,
+    ProRataSubordinated,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BailInCapitalWaterfallSpec<T: Real = f64> {
+    pub initial_cet1_ratio: T,
+    pub cet1_vol: T,
+    pub cet1_drift: T,
+    pub risk_weighted_assets: T,
+    pub maturity: T,
+    pub rate: T,
+    pub credit_spread: T,
+    pub mda_threshold: T,
+    pub at1_trigger: T,
+    pub ponv_trigger: T,
+    pub at1_notional: T,
+    pub at1_coupon_rate: T,
+    pub at1_recapitalization_efficiency: T,
+    pub at1_equity_dilution_share: T,
+    pub tier2_notional: T,
+    pub tier2_coupon_rate: T,
+    pub senior_mrel_notional: T,
+    pub senior_mrel_coupon_rate: T,
+    pub resolution_deadweight_loss_fraction: T,
+    pub allocation_rule: BailInAllocationRule,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BailInCapitalWaterfallReport<T: Real = f64> {
+    pub at1_value: T,
+    pub tier2_value: T,
+    pub senior_mrel_value: T,
+    pub common_equity_value: T,
+    pub deadweight_loss_pv: T,
+    pub total_capital_value: T,
+    pub at1_trigger_probability: T,
+    pub ponv_trigger_probability: T,
+    pub tier2_shielding_uplift_from_at1: T,
+}
+
+/// Coupled pre-/post-AT1 induction on 81 uniform log-CET1 nodes. Interpolation
+/// retains AD weights with a flat upper boundary. Recapitalization precedes
+/// post-AT1 PONV absorption.
+/// Step coupons are paid at every surviving observation, including time zero.
+pub fn price_bail_in_capital_waterfall<T: Real>(
+    spec: &BailInCapitalWaterfallSpec<T>,
+    steps: usize,
+) -> BailInCapitalWaterfallReport<T> {
+    assert!((1..=200).contains(&steps), "steps must be in 1..=200");
+    for value in [
+        spec.initial_cet1_ratio,
+        spec.cet1_vol,
+        spec.risk_weighted_assets,
+        spec.maturity,
+        spec.at1_notional,
+        spec.tier2_notional,
+        spec.senior_mrel_notional,
+        spec.ponv_trigger,
+        spec.at1_trigger,
+        spec.mda_threshold,
+    ] {
+        assert!(
+            value.val().is_finite() && value.val() > 0.0,
+            "positive finite capital input required"
+        );
+    }
+    assert!(
+        spec.ponv_trigger.val() < spec.at1_trigger.val()
+            && spec.at1_trigger.val() <= spec.mda_threshold.val(),
+        "triggers must satisfy PONV < AT1 <= MDA"
+    );
+    for value in [spec.cet1_drift, spec.rate] {
+        assert!(value.val().is_finite(), "finite drift and rate required");
+    }
+    for value in [
+        spec.credit_spread,
+        spec.at1_coupon_rate,
+        spec.tier2_coupon_rate,
+        spec.senior_mrel_coupon_rate,
+    ] {
+        assert!(
+            value.val().is_finite() && value.val() >= 0.0,
+            "nonnegative finite coupon or spread required"
+        );
+    }
+    for value in [
+        spec.at1_recapitalization_efficiency,
+        spec.at1_equity_dilution_share,
+        spec.resolution_deadweight_loss_fraction,
+    ] {
+        assert!(
+            (0.0..=1.0).contains(&value.val()),
+            "fraction must be in [0, 1]"
+        );
+    }
+    let jump = spec.at1_recapitalization_efficiency * spec.at1_notional / spec.risk_weighted_assets;
+    // Use the same grid for the actual and zero-efficiency solves: shielding
+    // must not be an artefact of changing the interpolation grid.
+    let upper = (spec.initial_cet1_ratio * 3.0)
+        .max_val(spec.initial_cet1_ratio + jump * 2.0)
+        .max_val(spec.at1_trigger * 3.0);
+    let log_spacing = (upper / spec.ponv_trigger).ln() / 80.0;
+    assert!(
+        log_spacing.val().is_finite() && log_spacing.val() > 0.0,
+        "invalid CET1 grid range"
+    );
+    let capitals: Vec<T> = (0..81)
+        .map(|m| spec.ponv_trigger * (log_spacing * m as f64).exp())
+        .collect();
+    let value = bail_in_waterfall_value(
+        spec,
+        steps,
+        &capitals,
+        log_spacing,
+        spec.at1_recapitalization_efficiency,
+    );
+    let baseline = bail_in_waterfall_value(spec, steps, &capitals, log_spacing, T::zero());
+    let [
+        at1_value,
+        tier2_value,
+        senior_mrel_value,
+        common_equity_value,
+        deadweight_loss_pv,
+        at1_trigger_probability,
+        ponv_trigger_probability,
+    ] = value;
+    BailInCapitalWaterfallReport {
+        at1_value,
+        tier2_value,
+        senior_mrel_value,
+        common_equity_value,
+        deadweight_loss_pv,
+        total_capital_value: at1_value + tier2_value + senior_mrel_value + common_equity_value,
+        at1_trigger_probability,
+        ponv_trigger_probability,
+        tier2_shielding_uplift_from_at1: tier2_value - baseline[1],
+    }
+}
+
+fn bail_in_resolution<T: Real>(spec: &BailInCapitalWaterfallSpec<T>, capital: T) -> [T; 5] {
+    let equity_buffer = capital * spec.risk_weighted_assets;
+    let gross = spec.senior_mrel_notional + spec.tier2_notional + equity_buffer;
+    let loss = spec.resolution_deadweight_loss_fraction * gross;
+    let net = gross - loss;
+    let senior = net.min_val(spec.senior_mrel_notional);
+    let remainder = (net - senior).max_val(T::zero());
+    let tier2 = match spec.allocation_rule {
+        BailInAllocationRule::StatutoryAbsolutePriority => remainder.min_val(spec.tier2_notional),
+        BailInAllocationRule::ProRataSubordinated => (remainder * spec.tier2_notional
+            / (spec.tier2_notional + equity_buffer))
+            .min_val(spec.tier2_notional),
+    };
+    [
+        tier2,
+        senior,
+        (remainder - tier2).max_val(T::zero()),
+        loss,
+        T::one(),
+    ]
+}
+
+fn bail_in_grid_value<T: Real, const N: usize>(
+    values: &[[T; N]],
+    capital: T,
+    lower: T,
+    log_spacing: T,
+) -> [T; N] {
+    let coordinate = (capital / lower).ln() / log_spacing;
+    if coordinate.val() <= 0.0 {
+        return values[0];
+    }
+    if coordinate.val() >= (values.len() - 1) as f64 {
+        return values[values.len() - 1];
+    }
+    let index = coordinate.val().floor() as usize;
+    let weight = coordinate - T::from_f64(index as f64);
+    std::array::from_fn(|m| (T::one() - weight) * values[index][m] + weight * values[index + 1][m])
+}
+
+fn bail_in_waterfall_value<T: Real>(
+    spec: &BailInCapitalWaterfallSpec<T>,
+    steps: usize,
+    capitals: &[T],
+    log_spacing: T,
+    efficiency: T,
+) -> [T; 7] {
+    let dt = spec.maturity / steps as f64;
+    let root_dt = dt.sqrt();
+    let up = (spec.cet1_vol * root_dt).exp();
+    let probability = (T::from_f64(0.5)
+        + (spec.cet1_drift - spec.cet1_vol * spec.cet1_vol * 0.5) * root_dt
+            / (spec.cet1_vol * 2.0))
+        .max_val(T::from_f64(0.05))
+        .min_val(T::from_f64(0.95));
+    let down_probability = T::one() - probability;
+    let discount = (-(spec.rate + spec.credit_spread) * dt).exp();
+    let coupons = [
+        spec.at1_notional * spec.at1_coupon_rate * dt,
+        spec.tier2_notional * spec.tier2_coupon_rate * dt,
+        spec.senior_mrel_notional * spec.senior_mrel_coupon_rate * dt,
+    ];
+    let jump = efficiency * spec.at1_notional / spec.risk_weighted_assets;
+    let friction = (T::one() - efficiency) * spec.at1_notional;
+    let post_value = |values: &[[T; 5]], capital: T| {
+        if capital.val() <= spec.ponv_trigger.val() {
+            bail_in_resolution(spec, capital)
+        } else {
+            bail_in_grid_value(values, capital, spec.ponv_trigger, log_spacing)
+        }
+    };
+    let triggered_value = |post: &[[T; 5]], capital: T| {
+        let [tier2, senior, equity, loss, ponv] = post_value(post, capital + jump);
+        [
+            spec.at1_equity_dilution_share * equity,
+            tier2,
+            senior,
+            (T::one() - spec.at1_equity_dilution_share) * equity,
+            loss + friction,
+            T::one(),
+            ponv,
+        ]
+    };
+    let alive_value = |alive: &[[T; 7]], post: &[[T; 5]], capital: T| {
+        if capital.val() <= spec.at1_trigger.val() {
+            triggered_value(post, capital)
+        } else {
+            bail_in_grid_value(alive, capital, spec.ponv_trigger, log_spacing)
+        }
+    };
+    // Post columns: Tier 2, senior, equity pool, loss, PONV probability.
+    // Alive columns: AT1, Tier 2, senior, common, loss, AT1/PONV probabilities.
+    let mut post_next = vec![[T::zero(); 5]; capitals.len()];
+    let mut post = post_next.clone();
+    let mut alive_next = vec![[T::zero(); 7]; capitals.len()];
+    let mut alive = alive_next.clone();
+    for k in (0..=steps).rev() {
+        for (m, &capital) in capitals.iter().enumerate() {
+            post[m] = if capital.val() <= spec.ponv_trigger.val() {
+                bail_in_resolution(spec, capital)
+            } else {
+                let mut value = if k == steps {
+                    [
+                        spec.tier2_notional,
+                        spec.senior_mrel_notional,
+                        capital * spec.risk_weighted_assets,
+                        T::zero(),
+                        T::zero(),
+                    ]
+                } else {
+                    let u = post_value(&post_next, capital * up);
+                    let d = post_value(&post_next, capital / up);
+                    std::array::from_fn(|i| {
+                        let expected = probability * u[i] + down_probability * d[i];
+                        if i < 4 { discount * expected } else { expected }
+                    })
+                };
+                value[0] += coupons[1];
+                value[1] += coupons[2];
+                value
+            };
+        }
+        // The current post-AT1 regime must be complete before a same-date jump.
+        let node = |capital: T| {
+            if capital.val() <= spec.at1_trigger.val() {
+                return triggered_value(&post, capital);
+            }
+            let mut value = if k == steps {
+                [
+                    spec.at1_notional,
+                    spec.tier2_notional,
+                    spec.senior_mrel_notional,
+                    capital * spec.risk_weighted_assets,
+                    T::zero(),
+                    T::zero(),
+                    T::zero(),
+                ]
+            } else {
+                let u = alive_value(&alive_next, &post_next, capital * up);
+                let d = alive_value(&alive_next, &post_next, capital / up);
+                std::array::from_fn(|i| {
+                    let expected = probability * u[i] + down_probability * d[i];
+                    if i < 5 { discount * expected } else { expected }
+                })
+            };
+            let coupon_owner = if capital.val() >= spec.mda_threshold.val() {
+                0
+            } else {
+                3
+            };
+            value[coupon_owner] += coupons[0];
+            value[1] += coupons[1];
+            value[2] += coupons[2];
+            value
+        };
+        if k == 0 {
+            // Observe the actual initial ratio, rather than smearing a trigger
+            // across its two neighbouring grid nodes.
+            let root = node(spec.initial_cet1_ratio);
+            assert!(
+                root.iter().all(|v| v.val().is_finite()),
+                "non-finite bail-in waterfall value"
+            );
+            return root;
+        }
+        for (m, &capital) in capitals.iter().enumerate() {
+            alive[m] = node(capital);
+        }
+        std::mem::swap(&mut post, &mut post_next);
+        std::mem::swap(&mut alive, &mut alive_next);
+    }
+    unreachable!("positive number of steps validated by caller")
+}

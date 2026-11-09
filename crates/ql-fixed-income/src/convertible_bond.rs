@@ -3869,6 +3869,70 @@ pub struct DualListedBasketConvertibleReport<T: Real = f64> {
     pub multi_asset_switch_value: T,
 }
 
+fn tf_exercise<T: Real>(
+    mut value: [T; 2],
+    conversion: T,
+    call_price: Option<T>,
+    put_price: Option<T>,
+) -> [T; 2] {
+    if let Some(call) = call_price {
+        let ceiling = call.max_val(conversion);
+        if value[0].val() > ceiling.val() {
+            value = [
+                ceiling,
+                if conversion.val() >= call.val() {
+                    T::zero()
+                } else {
+                    call
+                },
+            ];
+        }
+    }
+    if let Some(put) = put_price
+        && put.val() > value[0].val()
+    {
+        value = [put, put];
+    }
+    if conversion.val() > value[0].val() {
+        value = [conversion, T::zero()];
+    }
+    value
+}
+
+fn tf_redemption<T: Real>(conversion: T, redemption: T) -> [T; 2] {
+    if conversion.val() >= redemption.val() {
+        [conversion, T::zero()]
+    } else {
+        [redemption; 2]
+    }
+}
+
+fn tf_discount<T: Real>(expected: [T; 2], coupon: T, rf: T, risky: T) -> [T; 2] {
+    let debt = risky * (expected[1] + coupon);
+    [rf * (expected[0] - expected[1]) + debt, debt]
+}
+
+fn correlated_crr_probabilities<T: Real>(p1: T, p2: T, correlation: T) -> [T; 4] {
+    let q1 = T::one() - p1;
+    let q2 = T::one() - p2;
+    let variance = p1 * q1 * p2 * q2;
+    // Avoid the singular AD derivative of sqrt at a deterministic marginal.
+    let raw = if variance.val() > 0.0 {
+        correlation * variance.sqrt()
+    } else {
+        T::zero()
+    };
+    let delta = raw
+        .max_val(-(p1 * p2).min_val(q1 * q2))
+        .min_val((p1 * q2).min_val(q1 * p2));
+    [
+        p1 * p2 + delta,
+        p1 * q2 - delta,
+        q1 * p2 - delta,
+        q1 * q2 + delta,
+    ]
+}
+
 /// Correlated CRR lattice with TF cash/equity splitting and a coupon each step.
 /// FX is fixed; conversion ratios incorporate any basket weights.
 pub fn price_dual_listed_basket_convertible_2d<T: Real>(
@@ -3914,62 +3978,18 @@ pub fn price_dual_listed_basket_convertible_2d<T: Real>(
     let dt = spec.maturity / steps as f64;
     let (u1, d1, p1) = validated_crr_step(spec.rate - spec.div_yield_1, spec.vol_1, dt);
     let (u2, d2, p2) = validated_crr_step(spec.rate - spec.div_yield_2, spec.vol_2, dt);
-    let q1 = T::one() - p1;
-    let q2 = T::one() - p2;
-    let variance = p1 * q1 * p2 * q2;
-    // Avoid the singular AD derivative of sqrt at a deterministic marginal.
-    let raw = if variance.val() > 0.0 {
-        spec.correlation * variance.sqrt()
-    } else {
-        T::zero()
-    };
-    let delta = raw
-        .max_val(-(p1 * p2).min_val(q1 * q2))
-        .min_val((p1 * q2).min_val(q1 * p2));
-    let probabilities = [
-        p1 * p2 + delta,
-        p1 * q2 - delta,
-        q1 * p2 - delta,
-        q1 * q2 + delta,
-    ];
+    let probabilities = correlated_crr_probabilities(p1, p2, spec.correlation);
     let rf = (-spec.rate * dt).exp();
     let risky = (-(spec.rate + spec.credit_spread) * dt).exp();
     let coupon = spec.face_value * spec.coupon_rate * dt;
-    let exercise = |mut v: [T; 2], conversion: T| {
-        if let Some(call) = spec.call_price {
-            let ceiling = call.max_val(conversion);
-            if v[0].val() > ceiling.val() {
-                v = [
-                    ceiling,
-                    if conversion.val() >= call.val() {
-                        T::zero()
-                    } else {
-                        call
-                    },
-                ];
-            }
-        }
-        if let Some(put) = spec.put_price
-            && put.val() > v[0].val()
-        {
-            v = [put, put];
-        }
-        if conversion.val() > v[0].val() {
-            v = [conversion, T::zero()];
-        }
-        v
-    };
-    let terminal = |c: T| {
-        let redemption = spec.face_value + coupon;
-        if c.val() >= redemption.val() {
-            [c, T::zero()]
-        } else {
-            [redemption; 2]
-        }
-    };
+    let terminal = |c: T| tf_redemption(c, spec.face_value + coupon);
     let continuation = |e: [T; 2], c: T| {
-        let debt = risky * (e[1] + coupon);
-        exercise([rf * (e[0] - e[1]) + debt, debt], c)
+        tf_exercise(
+            tf_discount(e, coupon, rf, risky),
+            c,
+            spec.call_price,
+            spec.put_price,
+        )
     };
     let leg1 = |k: usize, i: usize| {
         spec.conversion_ratio_1 * spec.spot_1 * u1.powf((k - i) as f64) * d1.powf(i as f64)
@@ -4037,4 +4057,380 @@ pub fn price_dual_listed_basket_convertible_2d<T: Real>(
         single_leg_2_price: single2[0][0],
         multi_asset_switch_value: total_price - single1[0][0].max_val(single2[0][0]),
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CrossCurrencyConvertibleMode<T: Real = f64> {
+    CompositeStochasticFx {
+        fx_floor: Option<T>,
+        fx_cap: Option<T>,
+    },
+    QuantoFixedFx {
+        fixed_fx_rate: T,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CrossCurrencyConvertibleSpec<T: Real = f64> {
+    pub face_value: T,
+    pub maturity: T,
+    pub domestic_rate: T,
+    pub foreign_rate: T,
+    pub credit_spread: T,
+    pub coupon_rate: T,
+    pub foreign_spot: T,
+    pub equity_vol: T,
+    pub div_yield: T,
+    pub conversion_ratio: T,
+    pub fx_spot_dom_per_for: T,
+    pub fx_vol: T,
+    pub eq_fx_correlation: T,
+    pub mode: CrossCurrencyConvertibleMode<T>,
+    pub call_price: Option<T>,
+    pub put_price: Option<T>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CrossCurrencyConvertibleReport<T: Real = f64> {
+    pub total_price: T,
+    pub debt_component: T,
+    pub equity_option_component: T,
+    pub zero_correlation_price: T,
+    pub correlation_or_quanto_adjustment: T,
+}
+
+/// Domestic-measure equity/FX CRR lattice with TF credit splitting.
+/// Coupons and exercise follow `price_dual_listed_basket_convertible_2d`.
+/// Panics on invalid inputs or marginal CRR probabilities outside [0, 1].
+pub fn price_cross_currency_convertible_2d<T: Real>(
+    spec: &CrossCurrencyConvertibleSpec<T>,
+    steps: usize,
+) -> CrossCurrencyConvertibleReport<T> {
+    assert!((1..=150).contains(&steps), "steps must be in 1..=150");
+    for value in [
+        spec.face_value,
+        spec.maturity,
+        spec.foreign_spot,
+        spec.equity_vol,
+        spec.conversion_ratio,
+        spec.fx_spot_dom_per_for,
+    ] {
+        assert!(
+            value.val().is_finite() && value.val() > 0.0,
+            "positive finite input required"
+        );
+    }
+    for value in [spec.fx_vol, spec.credit_spread, spec.coupon_rate] {
+        assert!(
+            value.val().is_finite() && value.val() >= 0.0,
+            "nonnegative finite input required"
+        );
+    }
+    for value in [spec.domestic_rate, spec.foreign_rate, spec.div_yield] {
+        assert!(value.val().is_finite(), "finite rate required");
+    }
+    assert!(
+        (-0.999..=0.999).contains(&spec.eq_fx_correlation.val()),
+        "invalid equity/FX correlation"
+    );
+    let fx_bounds = match spec.mode {
+        CrossCurrencyConvertibleMode::CompositeStochasticFx { fx_floor, fx_cap } => {
+            if let (Some(floor), Some(cap)) = (fx_floor, fx_cap) {
+                assert!(cap.val() >= floor.val(), "FX cap must not be below floor");
+            }
+            [fx_floor, fx_cap]
+        }
+        CrossCurrencyConvertibleMode::QuantoFixedFx { fixed_fx_rate } => {
+            [Some(fixed_fx_rate), None]
+        }
+    };
+    for value in [spec.call_price, spec.put_price]
+        .into_iter()
+        .chain(fx_bounds)
+        .flatten()
+    {
+        assert!(
+            value.val().is_finite() && value.val() > 0.0,
+            "positive finite exercise price or FX bound required"
+        );
+    }
+    let [total_price, debt_component] = cross_currency_convertible_value(spec, steps);
+    let zero_correlation_price = cross_currency_convertible_value(
+        &CrossCurrencyConvertibleSpec {
+            eq_fx_correlation: T::zero(),
+            ..spec.clone()
+        },
+        steps,
+    )[0];
+    CrossCurrencyConvertibleReport {
+        total_price,
+        debt_component,
+        equity_option_component: total_price - debt_component,
+        zero_correlation_price,
+        correlation_or_quanto_adjustment: total_price - zero_correlation_price,
+    }
+}
+
+fn cross_currency_convertible_value<T: Real>(
+    spec: &CrossCurrencyConvertibleSpec<T>,
+    steps: usize,
+) -> [T; 2] {
+    let dt = spec.maturity / steps as f64;
+    let equity_carry =
+        spec.foreign_rate - spec.div_yield - spec.eq_fx_correlation * spec.equity_vol * spec.fx_vol;
+    let (us, ds, ps) = validated_crr_step(equity_carry, spec.equity_vol, dt);
+    let (ux, dx, px) = validated_crr_step(spec.domestic_rate - spec.foreign_rate, spec.fx_vol, dt);
+    let correlation = if spec.equity_vol.val() <= 1e-14 || spec.fx_vol.val() <= 1e-14 {
+        T::zero()
+    } else {
+        spec.eq_fx_correlation
+    };
+    let probabilities = correlated_crr_probabilities(ps, px, correlation);
+    let rf = (-spec.domestic_rate * dt).exp();
+    let risky = (-(spec.domestic_rate + spec.credit_spread) * dt).exp();
+    let coupon = spec.face_value * spec.coupon_rate * dt;
+    let width = steps + 1;
+    let mut values = vec![[T::zero(); 2]; width * width];
+    for n in (0..=steps).rev() {
+        let fx: Vec<T> = (0..=n)
+            .map(|j| match spec.mode {
+                CrossCurrencyConvertibleMode::CompositeStochasticFx { fx_floor, fx_cap } => {
+                    let mut x =
+                        spec.fx_spot_dom_per_for * ux.powf((n - j) as f64) * dx.powf(j as f64);
+                    if let Some(floor) = fx_floor {
+                        x = x.max_val(floor);
+                    }
+                    if let Some(cap) = fx_cap {
+                        x = x.min_val(cap);
+                    }
+                    x
+                }
+                CrossCurrencyConvertibleMode::QuantoFixedFx { fixed_fx_rate } => fixed_fx_rate,
+            })
+            .collect();
+        for i in 0..=n {
+            let equity = spec.conversion_ratio
+                * spec.foreign_spot
+                * us.powf((n - i) as f64)
+                * ds.powf(i as f64);
+            for (j, &fx_rate) in fx.iter().enumerate() {
+                let conversion = equity * fx_rate;
+                let index = i * width + j;
+                values[index] = if n == steps {
+                    tf_redemption(conversion, spec.face_value + coupon)
+                } else {
+                    let mut expected = [T::zero(); 2];
+                    for (p, offset) in probabilities.iter().zip([0, 1, width, width + 1]) {
+                        for m in 0..2 {
+                            expected[m] += *p * values[index + offset][m];
+                        }
+                    }
+                    tf_exercise(
+                        tf_discount(expected, coupon, rf, risky),
+                        conversion,
+                        spec.call_price,
+                        spec.put_price,
+                    )
+                };
+            }
+        }
+    }
+    assert!(
+        values[0].iter().all(|v| v.val().is_finite()),
+        "non-finite cross-currency convertible value"
+    );
+    values[0]
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParisianStepUpResetConvertibleSpec<T: Real = f64> {
+    pub face_value: T,
+    pub maturity: T,
+    pub rate: T,
+    pub div_yield: T,
+    pub credit_spread: T,
+    pub vol: T,
+    pub base_coupon_rate: T,
+    pub step_up_coupon_boost: T,
+    pub spot: T,
+    pub initial_conversion_price: T,
+    pub reset_floor_price: T,
+    pub call_trigger_ratio: T,
+    pub reset_trigger_ratio: T,
+    pub call_price: T,
+    pub put_price: Option<T>,
+    pub call_excursion_steps: usize,
+    pub reset_excursion_steps: usize,
+    pub max_reset_tiers: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParisianStepUpResetConvertibleReport<T: Real = f64> {
+    pub total_price: T,
+    pub debt_component: T,
+    pub equity_option_component: T,
+    pub no_reset_step_up_price: T,
+    pub reset_and_step_up_uplift: T,
+}
+
+/// Consecutive-observation soft calls and one-tier resets on a TF lattice.
+/// Root and maturity are observation dates; a reset clears both counters before
+/// conversion, the active step coupon and any exercise are evaluated.
+pub fn price_parisian_step_up_reset_convertible<T: Real>(
+    spec: &ParisianStepUpResetConvertibleSpec<T>,
+    steps: usize,
+) -> ParisianStepUpResetConvertibleReport<T> {
+    assert!((1..=120).contains(&steps), "steps must be in 1..=120");
+    assert!(
+        (1..=30).contains(&spec.call_excursion_steps)
+            && (1..=30).contains(&spec.reset_excursion_steps),
+        "excursion windows must be in 1..=30"
+    );
+    assert!(spec.max_reset_tiers <= 6, "at most six reset tiers allowed");
+    for value in [
+        spec.face_value,
+        spec.maturity,
+        spec.vol,
+        spec.spot,
+        spec.initial_conversion_price,
+        spec.reset_floor_price,
+        spec.call_price,
+        spec.call_trigger_ratio,
+        spec.reset_trigger_ratio,
+    ]
+    .into_iter()
+    .chain(spec.put_price)
+    {
+        assert!(
+            value.val().is_finite() && value.val() > 0.0,
+            "positive finite input required"
+        );
+    }
+    assert!(
+        spec.reset_floor_price.val() <= spec.initial_conversion_price.val(),
+        "reset floor must not exceed initial conversion price"
+    );
+    assert!(
+        spec.reset_trigger_ratio.val() < 1.0 && spec.call_trigger_ratio.val() > 1.0,
+        "reset trigger must be below one and call trigger above one"
+    );
+    for value in [
+        spec.base_coupon_rate,
+        spec.step_up_coupon_boost,
+        spec.credit_spread,
+    ] {
+        assert!(
+            value.val().is_finite() && value.val() >= 0.0,
+            "nonnegative finite coupon or spread required"
+        );
+    }
+    for value in [spec.rate, spec.div_yield] {
+        assert!(value.val().is_finite(), "finite rate required");
+    }
+    let [total_price, debt_component] = parisian_step_up_reset_value(spec, steps);
+    let no_reset_step_up_price = parisian_step_up_reset_value(
+        &ParisianStepUpResetConvertibleSpec {
+            max_reset_tiers: 0,
+            step_up_coupon_boost: T::zero(),
+            ..spec.clone()
+        },
+        steps,
+    )[0];
+    ParisianStepUpResetConvertibleReport {
+        total_price,
+        debt_component,
+        equity_option_component: total_price - debt_component,
+        no_reset_step_up_price,
+        reset_and_step_up_uplift: total_price - no_reset_step_up_price,
+    }
+}
+
+fn parisian_step_up_reset_value<T: Real>(
+    spec: &ParisianStepUpResetConvertibleSpec<T>,
+    steps: usize,
+) -> [T; 2] {
+    let dt = spec.maturity / steps as f64;
+    let (up, down, p) = validated_crr_step(spec.rate - spec.div_yield, spec.vol, dt);
+    let q = T::one() - p;
+    let rf = (-spec.rate * dt).exp();
+    let risky = (-(spec.rate + spec.credit_spread) * dt).exp();
+    let strikes: Vec<T> = (0..=spec.max_reset_tiers)
+        .map(|tier| {
+            spec.initial_conversion_price
+                - (spec.initial_conversion_price - spec.reset_floor_price)
+                    * (tier as f64 / spec.max_reset_tiers.max(1) as f64)
+        })
+        .collect();
+    let call_width = spec.call_excursion_steps + 1;
+    let reset_width = if spec.max_reset_tiers == 0 {
+        1
+    } else {
+        spec.reset_excursion_steps + 1
+    };
+    let states = strikes.len() * call_width * reset_width;
+    let state_index = |tier, call, reset| (tier * call_width + call) * reset_width + reset;
+    let mut next = vec![[T::zero(); 2]; (steps + 1) * states];
+    let mut current = next.clone();
+    for n in (0..=steps).rev() {
+        for j in 0..=n {
+            let spot = spec.spot * up.powf((n - j) as f64) * down.powf(j as f64);
+            for (tier, &strike) in strikes.iter().enumerate() {
+                let above_call = spot.val() >= (spec.call_trigger_ratio * strike).val();
+                let below_reset = tier < spec.max_reset_tiers
+                    && spot.val() <= (spec.reset_trigger_ratio * strike).val();
+                for call in 0..call_width {
+                    for reset in 0..reset_width {
+                        let mut active_call = if above_call {
+                            (call + 1).min(spec.call_excursion_steps)
+                        } else {
+                            0
+                        };
+                        let mut active_reset = if below_reset {
+                            (reset + 1).min(spec.reset_excursion_steps)
+                        } else {
+                            0
+                        };
+                        let mut active_tier = tier;
+                        if below_reset && active_reset == spec.reset_excursion_steps {
+                            active_tier += 1;
+                            active_call = 0;
+                            active_reset = 0;
+                        }
+                        let conversion = spec.face_value / strikes[active_tier] * spot;
+                        let coupon = spec.face_value
+                            * (spec.base_coupon_rate
+                                + if active_tier > 0 {
+                                    spec.step_up_coupon_boost
+                                } else {
+                                    T::zero()
+                                })
+                            * dt;
+                        let value = if n == steps {
+                            tf_redemption(conversion, spec.face_value + coupon)
+                        } else {
+                            let index =
+                                j * states + state_index(active_tier, active_call, active_reset);
+                            let expected = std::array::from_fn(|m| {
+                                p * next[index][m] + q * next[index + states][m]
+                            });
+                            tf_exercise(
+                                tf_discount(expected, coupon, rf, risky),
+                                conversion,
+                                (active_call == spec.call_excursion_steps)
+                                    .then_some(spec.call_price),
+                                spec.put_price,
+                            )
+                        };
+                        current[j * states + state_index(tier, call, reset)] = value;
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut next, &mut current);
+    }
+    assert!(
+        next[0].iter().all(|v| v.val().is_finite()),
+        "non-finite Parisian convertible value"
+    );
+    next[0]
 }
