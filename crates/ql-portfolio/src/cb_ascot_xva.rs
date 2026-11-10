@@ -1906,6 +1906,332 @@ pub struct ConvertibleNettingSetXvaReport {
     pub cva_standard_error: Option<f64>,
 }
 
+/// Cash-component derivative per unit of the labelled risk factor (or signed face).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ConvertibleTradeXvaGreeks {
+    pub cva: f64,
+    pub dva: f64,
+    pub fca: f64,
+    pub fba: f64,
+    pub im_funding_cost: f64,
+    pub fva: f64,
+}
+pub type NettingXvaComponents = ConvertibleTradeXvaGreeks;
+impl ConvertibleTradeXvaGreeks {
+    pub fn components(self) -> [f64; 6] {
+        [
+            self.cva,
+            self.dva,
+            self.fca,
+            self.fba,
+            self.im_funding_cost,
+            self.fva,
+        ]
+    }
+    fn from_components(x: [f64; 6]) -> Self {
+        Self {
+            cva: x[0],
+            dva: x[1],
+            fca: x[2],
+            fba: x[3],
+            im_funding_cost: x[4],
+            fva: x[5],
+        }
+    }
+    fn combine(self, rhs: Self, f: impl Fn(f64, f64) -> f64) -> Self {
+        let a = self.components();
+        let b = rhs.components();
+        Self::from_components(std::array::from_fn(|i| f(a[i], b[i])))
+    }
+    pub fn scaled(self, scale: f64) -> Self {
+        Self::from_components(self.components().map(|x| x * scale))
+    }
+    fn finite(self) -> bool {
+        self.components().iter().all(|x| x.is_finite())
+    }
+    fn finish(&mut self) {
+        self.fva = self.fca - self.fba + self.im_funding_cost;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NettingXvaRiskFactor {
+    LogSpot { equity_id: String },
+    DomesticParallelZeroRate,
+    IssuerParallelHazard { issuer_id: String },
+    CounterpartyBaseHazard,
+    OwnHazardRate,
+    BorrowFundingSpread,
+    LendFundingSpread,
+    ImFundingSpread,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NettingXvaRiskScope {
+    ConditionalUnitClaims,
+    FrozenSurfacePathLaw,
+    RecalibratedModel,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NettingXvaDerivativeStatus {
+    Smooth,
+    BranchLocalMta,
+    AtKink,
+    OneSided,
+    Unavailable,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NettingXvaExerciseSemantics {
+    FrozenActions,
+}
+#[derive(Clone, Debug)]
+pub struct NettingXvaRiskConfig {
+    pub factors: Vec<NettingXvaRiskFactor>,
+    pub scope: NettingXvaRiskScope,
+    pub include_trade_marginals: bool,
+    pub include_removals: bool,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct NettingXvaSensitivity {
+    pub factor: NettingXvaRiskFactor,
+    pub derivative: Option<NettingXvaComponents>,
+    /// Conditional on the prepared fit; whole-component antithetic-cluster SEs.
+    pub standard_error: Option<NettingXvaComponents>,
+    pub status: NettingXvaDerivativeStatus,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConvertibleTradeXvaAllocation {
+    pub trade_id: String,
+    pub signed_face_notional: f64,
+    pub marginal_per_face: ConvertibleTradeXvaGreeks,
+    pub euler: Option<NettingXvaComponents>,
+    pub removal: Option<NettingXvaComponents>,
+    pub status: NettingXvaDerivativeStatus,
+}
+pub type NettingTradeXvaAllocation = ConvertibleTradeXvaAllocation;
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NettingXvaRiskWork {
+    pub value_gradient_queries: usize,
+    pub direct_fallback_calls: usize,
+    pub ledger_sweeps: usize,
+    pub bumped_full_evaluations: usize,
+    pub out_of_domain_queries: usize,
+}
+/// Typed financial binding, independent of display labels and aggregate notionals.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConvertibleNettingTradeBinding {
+    pub trade_id: String,
+    pub issuer_id: String,
+    pub equity_id: String,
+    pub signed_face_notional: f64,
+    pub contract: ccb::ResolvedConvertibleBond,
+    pub market: ccb::ConvertibleMarketSnapshot,
+    pub model: ccb::HwHazardCbModel,
+    pub payoff: ConvertibleExposurePayoff,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConvertibleNettingSetXvaRiskReport {
+    pub base: ConvertibleNettingSetXvaReport,
+    pub scope: NettingXvaRiskScope,
+    pub exercise_semantics: NettingXvaExerciseSemantics,
+    pub sensitivities: Vec<NettingXvaSensitivity>,
+    pub allocations: Vec<ConvertibleTradeXvaAllocation>,
+    pub euler_residual: Option<NettingXvaComponents>,
+    pub clean_value: f64,
+    pub bilateral_xva: f64,
+    pub total_xva: f64,
+    pub all_in_value: f64,
+    pub work: NettingXvaRiskWork,
+    pub trade_bindings: Vec<ConvertibleNettingTradeBinding>,
+}
+
+impl ConvertibleNettingSetXvaReport {
+    pub fn components(&self) -> NettingXvaComponents {
+        NettingXvaComponents {
+            cva: self.cva,
+            dva: self.dva,
+            fca: self.fca,
+            fba: self.fba,
+            im_funding_cost: self.im_funding_cost,
+            fva: self.fva,
+        }
+    }
+    pub fn total_xva(&self) -> f64 {
+        self.cva - self.dva + self.fva
+    }
+    /// Checked at producer and desk boundaries, including derived totals and aligned profiles.
+    pub fn validate(&self) -> Result<(), AscotXvaError> {
+        let n = self.horizon_times.len();
+        if n == 0
+            || self.horizon_times[0] != 0.0
+            || self
+                .horizon_times
+                .iter()
+                .any(|t| !t.is_finite() || *t < 0.0)
+            || self.horizon_times.windows(2).any(|w| w[0] >= w[1])
+            || [
+                &self.expected_exposure,
+                &self.expected_negative_exposure,
+                &self.pfe_95,
+            ]
+            .iter()
+            .any(|xs| xs.len() != n || xs.iter().any(|x| !nonnegative(*x)))
+            || [
+                &self.netting_set_id,
+                &self.counterparty_id,
+                &self.own_entity_id,
+            ]
+            .iter()
+            .any(|s| s.trim().is_empty())
+            || self.counterparty_id == self.own_entity_id
+            || !self.components().finite()
+            || !self.total_xva().is_finite()
+            || !(self.cva - self.dva).is_finite()
+            || !netting_near(self.fva, self.fca - self.fba + self.im_funding_cost)
+            || !self.net_face_notional.is_finite()
+            || !nonnegative(self.gross_face_notional)
+            || self.gross_face_notional < self.net_face_notional.abs()
+            || [
+                self.cva,
+                self.dva,
+                self.fca,
+                self.fba,
+                self.im_funding_cost,
+                self.standalone_cva,
+                self.uncollateralized_netting_cva,
+            ]
+            .iter()
+            .any(|x| !nonnegative(*x))
+            || [
+                self.cva_netting_benefit_ratio,
+                self.uncollateralized_netting_ratio,
+                self.cva_standard_error,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|x| !x.is_finite())
+            || self.cva_standard_error.is_some_and(|x| x < 0.0)
+        {
+            return Err(AscotXvaError::Numerical(
+                "invalid netting report totals/profiles",
+            ));
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for t in &self.trade_cva_contributions {
+            if t.trade_id.trim().is_empty()
+                || !ids.insert(&t.trade_id)
+                || [
+                    t.signed_face_notional,
+                    t.marginal_cva_per_face,
+                    t.removal_cva,
+                ]
+                .iter()
+                .any(|x| !x.is_finite())
+                || t.euler_cva.is_some_and(|x| !x.is_finite())
+            {
+                return Err(AscotXvaError::Numerical("invalid trade XVA contribution"));
+            }
+        }
+        if !self.trade_cva_contributions.is_empty() {
+            let net: f64 = self
+                .trade_cva_contributions
+                .iter()
+                .map(|t| t.signed_face_notional)
+                .sum();
+            let gross: f64 = self
+                .trade_cva_contributions
+                .iter()
+                .map(|t| t.signed_face_notional.abs())
+                .sum();
+            if !netting_near(net, self.net_face_notional)
+                || !netting_near(gross, self.gross_face_notional)
+            {
+                return Err(netting_input("contribution/book notional mismatch"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ConvertibleNettingSetXvaRiskReport {
+    pub fn validate(&self) -> Result<(), AscotXvaError> {
+        self.base.validate()?;
+        if [
+            self.clean_value,
+            self.bilateral_xva,
+            self.total_xva,
+            self.all_in_value,
+        ]
+        .iter()
+        .any(|x| !x.is_finite())
+            || !netting_near(self.bilateral_xva, self.base.cva - self.base.dva)
+            || !netting_near(self.total_xva, self.base.total_xva())
+            || !netting_near(self.all_in_value, self.clean_value - self.total_xva)
+            || self.euler_residual.is_some_and(|x| !x.finite())
+        {
+            return Err(AscotXvaError::Numerical("invalid derived XVA risk totals"));
+        }
+        if self.trade_bindings.is_empty()
+            || (!self.base.trade_cva_contributions.is_empty()
+                && self.trade_bindings.len() != self.base.trade_cva_contributions.len())
+            || (!self.allocations.is_empty() && self.allocations.len() != self.trade_bindings.len())
+        {
+            return Err(netting_input("risk trade identity lengths differ"));
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for (i, t) in self.trade_bindings.iter().enumerate() {
+            if t.trade_id.trim().is_empty()
+                || !ids.insert(&t.trade_id)
+                || !t.signed_face_notional.is_finite()
+                || self.base.trade_cva_contributions.get(i).is_some_and(|c| {
+                    t.trade_id != c.trade_id || t.signed_face_notional != c.signed_face_notional
+                })
+                || t.contract.valuation_date != self.base.as_of
+                || t.market.valuation_date != self.base.as_of
+                || t.market.currency != self.base.currency
+                || t.contract.spec.spec.currency != self.base.currency
+            {
+                return Err(netting_input("risk trade financial binding mismatch"));
+            }
+            if let Some(a) = self.allocations.get(i) {
+                if a.trade_id != t.trade_id
+                    || a.signed_face_notional != t.signed_face_notional
+                    || !a.marginal_per_face.finite()
+                    || a.euler.is_some_and(|x| !x.finite())
+                    || a.removal.is_some_and(|x| !x.finite())
+                {
+                    return Err(netting_input("invalid risk allocation"));
+                }
+            }
+        }
+        let net: f64 = self
+            .trade_bindings
+            .iter()
+            .map(|t| t.signed_face_notional)
+            .sum();
+        let gross: f64 = self
+            .trade_bindings
+            .iter()
+            .map(|t| t.signed_face_notional.abs())
+            .sum();
+        if !netting_near(net, self.base.net_face_notional)
+            || !netting_near(gross, self.base.gross_face_notional)
+        {
+            return Err(netting_input("risk binding/book notionals differ"));
+        }
+        for s in &self.sensitivities {
+            if s.derivative.is_some_and(|x| !x.finite())
+                || s.standard_error
+                    .is_some_and(|x| !x.finite() || x.components().iter().any(|v| *v < 0.0))
+                || (s.status == NettingXvaDerivativeStatus::Unavailable) != s.derivative.is_none()
+                || (s.derivative.is_none() && s.standard_error.is_some())
+            {
+                return Err(netting_input("invalid risk sensitivity/status"));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NettingAction {
     Live,
@@ -1946,6 +2272,7 @@ pub struct PreparedConvertibleNettingSetXva<'a> {
     trade_seed_indices: Vec<usize>,
     contexts: Vec<Vec<Option<ccb::ResolvedConvertibleBond>>>,
     paths: Vec<Vec<ccb::hybrid_amc::HybridCbJointPoint>>,
+    cp_path_tangents: Vec<Vec<f64>>,
     policy: Vec<Vec<AscotBasis>>,
     actions: Vec<Vec<Vec<NettingAction>>>,
 }
@@ -2156,22 +2483,9 @@ pub fn prepare_convertible_netting_set_xva<'a>(
             .map_err(|_| netting_input("surface financial provenance mismatch"))?;
         if let Some(&other) = issuers.get(t.issuer_id) {
             let q: &PreparedHybridCbModel = trades[other].prepared;
-            if m.credit_curve != q.market().credit_curve
-                || p.model().hazard_mean_reversion != q.model().hazard_mean_reversion
-                || p.model().hazard_log_volatility != q.model().hazard_log_volatility
-                || p.times()
-                    .iter()
-                    .chain(q.times())
-                    .copied()
-                    .filter(|time| {
-                        *time < p.times().last().unwrap().min(*q.times().last().unwrap())
-                    })
-                    .any(|time| !netting_near(p.hazard_scale_at(time), q.hazard_scale_at(time)))
-            {
-                return Err(netting_input(
-                    "conflicting same-issuer intensity law/calibration",
-                ));
-            }
+            p.validate_issuer_compatibility(q).map_err(|_| {
+                netting_input("conflicting same-issuer intensity law/calibration/recovery")
+            })?;
             if p.times().last() > q.times().last() {
                 issuers.insert(t.issuer_id, i);
             }
@@ -2417,6 +2731,7 @@ pub fn prepare_convertible_netting_set_xva<'a>(
         trade_seed_indices,
         contexts,
         paths: Vec::new(),
+        cp_path_tangents: Vec::new(),
         policy: vec![vec![AscotBasis::zeros(); marks.len()]; trades.len()],
         actions: Vec::new(),
     };
@@ -2487,7 +2802,19 @@ pub fn prepare_convertible_netting_set_xva<'a>(
     }
     let evaluation_seed = config.seed ^ 0x4556_414c_5541_5445;
     for p in 0..config.evaluation_paths {
-        let outer = sampler.sample_path(evaluation_seed, p)?;
+        let sampled = sampler.sample_path_with_tangents(
+            evaluation_seed,
+            p,
+            &[ccb::HybridCbRiskDirection::CounterpartyBaseHazard],
+        )?;
+        prepared.cp_path_tangents.push(
+            sampled
+                .tangents
+                .iter()
+                .map(|node| node[0].counterparty_hazard_integral)
+                .collect(),
+        );
+        let outer = sampled.points;
         let mut actions = Vec::new();
         for i in 0..trades.len() {
             let nodes = prepared.trade_path(
@@ -2736,12 +3063,11 @@ impl PreparedConvertibleNettingSetXva<'_> {
         Ok(nodes)
     }
 
-    /// Reprices the same states and frozen actions. All CSA transfers settle immediately;
-    /// default branches freeze VM at their left reporting node and close out forward.
-    pub fn evaluate(
+    /// Reuses the same unit paths and frozen actions for every ledger scenario.
+    pub fn prepare_unit_claims(
         &self,
         mode: ConvertibleNettingMarkMode,
-    ) -> Result<ConvertibleNettingSetXvaReport, AscotXvaError> {
+    ) -> Result<PreparedConvertibleXvaLedger<'_, '_>, AscotXvaError> {
         let mut counts = NettingQueries::default();
         let units = self
             .paths
@@ -2763,65 +3089,334 @@ impl PreparedConvertibleNettingSetXva<'_> {
                     .collect::<Result<Vec<_>, _>>()
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let notionals: Vec<_> = self.trades.iter().map(|t| t.signed_face_notional).collect();
-        let result = self.ledger(&units, &notionals)?;
-        let csa = &self.config.csa;
+        Ok(PreparedConvertibleXvaLedger {
+            prepared: self,
+            units,
+            counts,
+        })
+    }
+
+    pub fn evaluate(
+        &self,
+        mode: ConvertibleNettingMarkMode,
+    ) -> Result<ConvertibleNettingSetXvaReport, AscotXvaError> {
+        Ok(self
+            .evaluate_risk(
+                mode,
+                &NettingXvaRiskConfig {
+                    factors: Vec::new(),
+                    scope: NettingXvaRiskScope::ConditionalUnitClaims,
+                    include_trade_marginals: true,
+                    include_removals: true,
+                },
+            )?
+            .base)
+    }
+
+    pub fn evaluate_risk(
+        &self,
+        mode: ConvertibleNettingMarkMode,
+        risk: &NettingXvaRiskConfig,
+    ) -> Result<ConvertibleNettingSetXvaRiskReport, AscotXvaError> {
+        self.prepare_unit_claims(mode)?.evaluate_risk(risk)
+    }
+}
+
+/// Ephemeral unit-claim workspace. Notional bumps replay only the CSA, not pricing/training.
+pub struct PreparedConvertibleXvaLedger<'p, 'a> {
+    prepared: &'p PreparedConvertibleNettingSetXva<'a>,
+    units: Vec<Vec<Vec<NettingUnitNode>>>,
+    counts: NettingQueries,
+}
+#[derive(Clone, Copy, Default)]
+struct NetCash {
+    value: f64,
+    paid_pv: f64,
+}
+#[derive(Clone)]
+enum LedgerDirection {
+    Face(usize),
+    Factor(NettingXvaRiskFactor),
+}
+#[derive(Default)]
+struct NettingLedgerResult {
+    epe: Vec<f64>,
+    ene: Vec<f64>,
+    pfe: Vec<f64>,
+    path_components: Vec<NettingXvaComponents>,
+    components: NettingXvaComponents,
+    derivatives: Vec<NettingXvaComponents>,
+    derivative_se: Vec<Option<NettingXvaComponents>>,
+    kink: Vec<bool>,
+    standalone: f64,
+    unsecured: f64,
+    net_epe_time: f64,
+    gross_epe_time: f64,
+}
+
+fn annuity_derivative(rate: f64, dt: f64) -> f64 {
+    let x = rate * dt;
+    if x > 700.0 {
+        -1.0 / rate / rate
+    } else if x.abs() < 1e-3 {
+        dt * dt * (-0.5 + x / 3.0 - x * x / 8.0 + x.powi(3) / 30.0 - x.powi(4) / 144.0)
+    } else {
+        ((1.0 + x) * (-x).exp() - 1.0) / rate / rate
+    }
+}
+fn component_se(paths: &[NettingXvaComponents]) -> Option<NettingXvaComponents> {
+    if paths.len() < 4 || paths.len() % 2 != 0 {
+        return None;
+    }
+    let mut moments = [PairMoments::default(); 6];
+    for pair in paths.chunks_exact(2) {
+        for (m, value) in moments.iter_mut().zip(
+            pair[0]
+                .scaled(0.5)
+                .combine(pair[1].scaled(0.5), |a, b| a + b)
+                .components(),
+        ) {
+            m.push(value);
+        }
+    }
+    Some(NettingXvaComponents::from_components(
+        moments.map(|m| m.mean_se().1),
+    ))
+}
+
+impl PreparedConvertibleXvaLedger<'_, '_> {
+    fn notionals(&self) -> Vec<f64> {
+        self.prepared
+            .trades
+            .iter()
+            .map(|t| t.signed_face_notional)
+            .collect()
+    }
+    fn net_cash(&self, notionals: &[f64]) -> Result<Vec<Vec<NetCash>>, AscotXvaError> {
+        if notionals.len() != self.prepared.trades.len() || notionals.iter().any(|x| !x.is_finite())
+        {
+            return Err(netting_input("invalid ledger signed-face vector"));
+        }
+        let weights: Vec<_> = notionals
+            .iter()
+            .zip(&self.prepared.trades)
+            .map(|(n, t)| n / t.prepared.contract().spec.spec.face_per_unit)
+            .collect();
+        self.units
+            .iter()
+            .map(|path| {
+                (0..path[0].len())
+                    .map(|k| {
+                        let node = NetCash {
+                            value: path.iter().zip(&weights).map(|(t, w)| w * t[k].value).sum(),
+                            paid_pv: path
+                                .iter()
+                                .zip(&weights)
+                                .map(|(t, w)| w * t[k].paid_pv)
+                                .sum(),
+                        };
+                        if !node.value.is_finite() || !node.paid_pv.is_finite() {
+                            return Err(AscotXvaError::Numerical("netted unit claim overflow"));
+                        }
+                        Ok(node)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Strong cached-unit finite-difference baseline, with the complete collateral replay.
+    pub fn evaluate_components_with_notionals(
+        &self,
+        notionals: &[f64],
+    ) -> Result<NettingXvaComponents, AscotXvaError> {
+        Ok(self
+            .ledger(&self.net_cash(notionals)?, notionals, None, &[], false)?
+            .components)
+    }
+
+    pub fn evaluate_risk(
+        &self,
+        risk: &NettingXvaRiskConfig,
+    ) -> Result<ConvertibleNettingSetXvaRiskReport, AscotXvaError> {
+        use NettingXvaRiskFactor as F;
+        let p = self.prepared;
+        if risk.factors.len() > 256 {
+            return Err(netting_input("too many netting risk directions"));
+        }
+        for f in &risk.factors {
+            if match f {
+                F::LogSpot { equity_id } => !p.trades.iter().any(|t| t.equity_id == equity_id),
+                F::IssuerParallelHazard { issuer_id } => {
+                    !p.trades.iter().any(|t| t.issuer_id == issuer_id)
+                }
+                _ => false,
+            } {
+                return Err(netting_input("unknown risk entity ID"));
+            }
+        }
+        let supported = |f: &F| {
+            risk.scope != NettingXvaRiskScope::RecalibratedModel
+                && matches!(
+                    f,
+                    F::CounterpartyBaseHazard
+                        | F::OwnHazardRate
+                        | F::BorrowFundingSpread
+                        | F::LendFundingSpread
+                        | F::ImFundingSpread
+                )
+        };
+        // Spatial-only derivatives cannot identify root/fit/policy market risk; keep those unavailable.
+        let include_allocations = risk.include_trade_marginals || risk.include_removals;
+        let mut directions: Vec<_> = if include_allocations {
+            (0..p.trades.len()).map(LedgerDirection::Face).collect()
+        } else {
+            Vec::new()
+        };
+        let offset = directions.len();
+        directions.extend(
+            risk.factors
+                .iter()
+                .filter(|f| supported(f))
+                .cloned()
+                .map(LedgerDirection::Factor),
+        );
+        if self
+            .units
+            .len()
+            .checked_mul(directions.len())
+            .is_none_or(|n| n > 2_000_000)
+        {
+            return Err(netting_input(
+                "netting tangent workspace exceeds resource bound",
+            ));
+        }
+        let notionals = self.notionals();
+        let cash = self.net_cash(&notionals)?;
+        let result = self.ledger(&cash, &notionals, None, &directions, true)?;
+        let c = &p.config.csa;
         let homogeneous = [
-            csa.threshold_receive,
-            csa.threshold_post,
-            csa.mta_receive,
-            csa.mta_post,
-            csa.opening_vm_received,
-            csa.initial_margin_received,
-            csa.initial_margin_posted,
+            c.threshold_receive,
+            c.threshold_post,
+            c.mta_receive,
+            c.mta_post,
+            c.opening_vm_received,
+            c.initial_margin_received,
+            c.initial_margin_posted,
         ]
-        .into_iter()
-        .all(|x| x == 0.0);
+        .iter()
+        .all(|x| *x == 0.0);
+        let status = |kink: bool| {
+            if kink {
+                NettingXvaDerivativeStatus::AtKink
+            } else if c.mta_receive > 0.0 || c.mta_post > 0.0 {
+                NettingXvaDerivativeStatus::BranchLocalMta
+            } else {
+                NettingXvaDerivativeStatus::Smooth
+            }
+        };
+        let mut allocations = Vec::new();
         let mut contributions = Vec::new();
-        for (i, t) in self.trades.iter().enumerate() {
-            let bump = 1e-4
-                * t.signed_face_notional
-                    .abs()
-                    .max(t.prepared.contract().spec.spec.face_per_unit);
-            let mut shifted = notionals.clone();
-            shifted[i] += bump;
-            let up = self.ledger(&units, &shifted)?.cva;
-            shifted[i] = notionals[i] - bump;
-            let down = self.ledger(&units, &shifted)?.cva;
-            shifted[i] = 0.0;
-            let removal = result.cva - self.ledger(&units, &shifted)?.cva;
-            let derivative = (up - down) / (2.0 * bump);
-            contributions.push(NettingTradeCvaContribution {
-                trade_id: t.trade_id.into(),
-                signed_face_notional: t.signed_face_notional,
-                euler_cva: homogeneous.then_some(t.signed_face_notional * derivative),
-                marginal_cva_per_face: derivative,
-                removal_cva: removal,
+        let mut sum_euler = NettingXvaComponents::default();
+        for (i, t) in p.trades.iter().enumerate() {
+            let derivative = if include_allocations {
+                result.derivatives[i]
+            } else {
+                NettingXvaComponents::default()
+            };
+            let euler =
+                (include_allocations && homogeneous).then(|| derivative.scaled(notionals[i]));
+            let removal = if risk.include_removals {
+                Some(
+                    result.components.combine(
+                        self.ledger(&cash, &notionals, Some(i), &[], false)?
+                            .components,
+                        |a, b| a - b,
+                    ),
+                )
+            } else {
+                None
+            };
+            if let Some(x) = euler {
+                sum_euler = sum_euler.combine(x, |a, b| a + b);
+            }
+            if include_allocations {
+                allocations.push(ConvertibleTradeXvaAllocation {
+                    trade_id: t.trade_id.into(),
+                    signed_face_notional: notionals[i],
+                    marginal_per_face: derivative,
+                    euler,
+                    removal,
+                    status: status(result.kink[i]),
+                });
+            }
+            // The legacy contribution has no optional removal field: only populate complete rows.
+            if risk.include_removals {
+                contributions.push(NettingTradeCvaContribution {
+                    trade_id: t.trade_id.into(),
+                    signed_face_notional: notionals[i],
+                    euler_cva: euler.map(|x| x.cva),
+                    marginal_cva_per_face: derivative.cva,
+                    removal_cva: removal.unwrap().cva,
+                });
+            }
+        }
+        let mut sensitivities = Vec::new();
+        let mut d = offset;
+        for f in &risk.factors {
+            let (derivative, standard_error, mut derivative_status) = if supported(f) {
+                let out = (
+                    Some(result.derivatives[d]),
+                    result.derivative_se[d],
+                    status(result.kink[d]),
+                );
+                d += 1;
+                out
+            } else {
+                (None, None, NettingXvaDerivativeStatus::Unavailable)
+            };
+            if derivative_status == NettingXvaDerivativeStatus::Smooth
+                && match f {
+                    F::CounterpartyBaseHazard => p.config.factors.counterparty_base_hazard == 0.0,
+                    F::OwnHazardRate => p.config.factors.own_hazard_rate == 0.0,
+                    F::BorrowFundingSpread => p.config.funding_borrow_spread == 0.0,
+                    F::LendFundingSpread => p.config.funding_lend_spread == 0.0,
+                    F::ImFundingSpread => p.config.im_funding_spread == 0.0,
+                    _ => false,
+                }
+            {
+                derivative_status = NettingXvaDerivativeStatus::OneSided;
+            }
+            sensitivities.push(NettingXvaSensitivity {
+                factor: f.clone(),
+                derivative,
+                standard_error,
+                status: derivative_status,
             });
         }
-        let mut moments = PairMoments::default();
-        for pair in result.path_cva.chunks_exact(2) {
-            moments.push(0.5 * (pair[0] + pair[1]));
-        }
-        let standard_error = (moments.count >= 2).then(|| moments.mean_se().1);
-        Ok(ConvertibleNettingSetXvaReport {
-            as_of: self.trades[0].prepared.contract().valuation_date,
-            currency: csa.currency.clone(),
-            netting_set_id: csa.netting_set_id.into(),
-            counterparty_id: csa.counterparty_id.into(),
-            own_entity_id: csa.own_entity_id.into(),
+        let clean_value = cash
+            .iter()
+            .map(|path| path[0].value / cash.len() as f64)
+            .sum();
+        let x = result.components;
+        let base = ConvertibleNettingSetXvaReport {
+            as_of: p.trades[0].prepared.contract().valuation_date,
+            currency: c.currency.clone(),
+            netting_set_id: c.netting_set_id.into(),
+            counterparty_id: c.counterparty_id.into(),
+            own_entity_id: c.own_entity_id.into(),
             net_face_notional: notionals.iter().sum(),
             gross_face_notional: notionals.iter().map(|x| x.abs()).sum(),
-            horizon_times: self.config.horizon_times[..self.config.exposure_horizon_count].to_vec(),
+            horizon_times: p.config.horizon_times[..p.config.exposure_horizon_count].to_vec(),
             expected_exposure: result.epe,
             expected_negative_exposure: result.ene,
             pfe_95: result.pfe,
-            cva: result.cva,
-            dva: result.dva,
-            fca: result.fca,
-            fba: result.fba,
-            im_funding_cost: result.im,
-            fva: result.fca - result.fba + result.im,
+            cva: x.cva,
+            dva: x.dva,
+            fca: x.fca,
+            fba: x.fba,
+            im_funding_cost: x.im_funding_cost,
+            fva: x.fva,
             standalone_cva: result.standalone,
             uncollateralized_netting_cva: result.unsecured,
             cva_netting_benefit_ratio: (result.standalone > 0.0)
@@ -2829,166 +3424,336 @@ impl PreparedConvertibleNettingSetXva<'_> {
             uncollateralized_netting_ratio: (result.gross_epe_time > 0.0)
                 .then(|| result.net_epe_time / result.gross_epe_time),
             trade_cva_contributions: contributions,
-            surface_queries: counts.surface,
-            conditional_amc_calls: counts.conditional,
-            out_of_domain_count: counts.outside,
-            cva_standard_error: standard_error,
-        })
+            surface_queries: self.counts.surface,
+            conditional_amc_calls: self.counts.conditional,
+            out_of_domain_count: self.counts.outside,
+            cva_standard_error: component_se(&result.path_components).map(|x| x.cva),
+        };
+        let report = ConvertibleNettingSetXvaRiskReport {
+            bilateral_xva: x.cva - x.dva,
+            total_xva: base.total_xva(),
+            all_in_value: clean_value - base.total_xva(),
+            clean_value,
+            base,
+            scope: risk.scope,
+            exercise_semantics: NettingXvaExerciseSemantics::FrozenActions,
+            sensitivities,
+            allocations,
+            euler_residual: (homogeneous && include_allocations)
+                .then(|| sum_euler.combine(x, |a, b| a - b)),
+            work: NettingXvaRiskWork {
+                ledger_sweeps: 1 + if risk.include_removals {
+                    p.trades.len()
+                } else {
+                    0
+                },
+                direct_fallback_calls: self.counts.conditional,
+                out_of_domain_queries: self.counts.outside,
+                ..Default::default()
+            },
+            trade_bindings: p
+                .trades
+                .iter()
+                .map(|t| ConvertibleNettingTradeBinding {
+                    trade_id: t.trade_id.into(),
+                    issuer_id: t.issuer_id.into(),
+                    equity_id: t.equity_id.into(),
+                    signed_face_notional: t.signed_face_notional,
+                    contract: t.prepared.contract().clone(),
+                    market: t.prepared.market().clone(),
+                    model: *t.prepared.model(),
+                    payoff: t.payoff.clone(),
+                })
+                .collect(),
+        };
+        report.validate()?;
+        Ok(report)
     }
-}
 
-#[derive(Default)]
-struct NettingLedgerResult {
-    epe: Vec<f64>,
-    ene: Vec<f64>,
-    pfe: Vec<f64>,
-    path_cva: Vec<f64>,
-    cva: f64,
-    dva: f64,
-    fca: f64,
-    fba: f64,
-    im: f64,
-    standalone: f64,
-    unsecured: f64,
-    net_epe_time: f64,
-    gross_epe_time: f64,
-}
-
-impl PreparedConvertibleNettingSetXva<'_> {
+    // One primal VM history; every tangent follows precisely the same chosen branches.
     fn ledger(
         &self,
-        units: &[Vec<Vec<NettingUnitNode>>],
+        cash: &[Vec<NetCash>],
         notionals: &[f64],
+        removed: Option<usize>,
+        directions: &[LedgerDirection],
+        diagnostics: bool,
     ) -> Result<NettingLedgerResult, AscotXvaError> {
-        let c = &self.config.csa;
-        let f = self.config.factors;
-        let n = self.config.exposure_horizon_count;
-        let np = units.len() as f64;
-        let weights: Vec<_> = notionals
-            .iter()
-            .zip(&self.trades)
-            .map(|(n, t)| n / t.prepared.contract().spec.spec.face_per_unit)
-            .collect();
+        use NettingXvaRiskFactor as F;
+        let p = self.prepared;
+        let c = &p.config.csa;
+        let f = p.config.factors;
+        let n = p.config.exposure_horizon_count;
+        let np = self.units.len() as f64;
         let mut r = NettingLedgerResult {
             epe: vec![0.0; n],
             ene: vec![0.0; n],
             pfe: vec![0.0; n],
+            derivatives: vec![NettingXvaComponents::default(); directions.len()],
+            kink: vec![false; directions.len()],
             ..Default::default()
         };
-        let mut distribution = vec![Vec::with_capacity(units.len()); n];
-        for (p, trades) in units.iter().enumerate() {
-            let outer = &self.paths[p];
+        let mut distributions = vec![Vec::new(); n];
+        let mut derivative_paths = vec![Vec::with_capacity(self.units.len()); directions.len()];
+        for (path_index, trades) in self.units.iter().enumerate() {
+            let outer = &p.paths[path_index];
+            let at = |i: usize| {
+                let mut node = cash[path_index][i];
+                if let Some(t) = removed {
+                    let weight =
+                        notionals[t] / p.trades[t].prepared.contract().spec.spec.face_per_unit;
+                    node.value -= weight * trades[t][i].value;
+                    node.paid_pv -= weight * trades[t][i].paid_pv;
+                }
+                node
+            };
             let mut collateral = c.opening_vm_received;
+            let mut dcollateral = vec![0.0; directions.len()];
+            let mut hazard_tangent = vec![0.0; directions.len()];
             let mut previous_discount = 1.0;
             let mut alive = 1.0;
-            let mut path_cva = 0.0;
+            let mut path = NettingXvaComponents::default();
+            let mut tangents = vec![NettingXvaComponents::default(); directions.len()];
+            let mut dv = vec![0.0; directions.len()];
             for k in 0..n {
-                let i = self.report_indices[k];
-                let sim = self.mark_indices[i];
+                let i = p.report_indices[k];
+                let sim = p.mark_indices[i];
                 let df = outer[sim].discount;
-                let v: f64 = trades
-                    .iter()
-                    .zip(&weights)
-                    .map(|(t, w)| w * t[i].value)
-                    .sum();
+                let value = at(i).value;
                 collateral *= previous_discount / df;
+                for d in &mut dcollateral {
+                    *d *= previous_discount / df;
+                }
                 previous_discount = df;
-                if c.vm_enabled {
-                    let target = c.coverage_receive * (v - c.threshold_receive).max(0.0)
-                        - c.coverage_post * (-v - c.threshold_post).max(0.0);
-                    let transfer = target - collateral;
-                    if (transfer > 0.0 && transfer >= c.mta_receive)
-                        || (transfer < 0.0 && -transfer >= c.mta_post)
+                let target = c.coverage_receive * (value - c.threshold_receive).max(0.0)
+                    - c.coverage_post * (-value - c.threshold_post).max(0.0);
+                let transfer = target - collateral;
+                let transfer_active = c.vm_enabled
+                    && ((transfer > 0.0 && transfer >= c.mta_receive)
+                        || (transfer < 0.0 && -transfer >= c.mta_post));
+                // With zero directional MTAs the equality map is continuous: differentiate its target.
+                let continuous_tie =
+                    c.vm_enabled && transfer == 0.0 && c.mta_receive == 0.0 && c.mta_post == 0.0;
+                if transfer_active {
+                    collateral = target;
+                }
+                if diagnostics {
+                    let positive = (value - collateral - c.initial_margin_received).max(0.0);
+                    let negative = (-value + collateral - c.initial_margin_posted).max(0.0);
+                    r.epe[k] += positive / np;
+                    r.ene[k] += negative / np;
+                    distributions[k].push(positive);
+                }
+                for (d, direction) in directions.iter().enumerate() {
+                    dv[d] = match direction {
+                        LedgerDirection::Face(t) => {
+                            trades[*t][i].value
+                                / p.trades[*t].prepared.contract().spec.spec.face_per_unit
+                        }
+                        _ => 0.0,
+                    };
+                }
+                for (d, derivative) in dv.iter().enumerate() {
+                    let dtar = (if value > c.threshold_receive {
+                        c.coverage_receive
+                    } else {
+                        0.0
+                    } + if value < -c.threshold_post {
+                        c.coverage_post
+                    } else {
+                        0.0
+                    }) * derivative;
+                    if c.vm_enabled
+                        && ((value == c.threshold_receive || value == -c.threshold_post)
+                            && *derivative != 0.0
+                            || ((transfer == c.mta_receive && c.mta_receive > 0.0)
+                                || (-transfer == c.mta_post && c.mta_post > 0.0))
+                                && dtar != dcollateral[d])
                     {
-                        collateral = target;
+                        r.kink[d] = true;
+                    }
+                    if transfer_active || continuous_tie {
+                        dcollateral[d] = dtar;
                     }
                 }
-                let positive = (v - collateral - c.initial_margin_received).max(0.0);
-                let negative = (-v + collateral - c.initial_margin_posted).max(0.0);
-                r.epe[k] += positive / np;
-                r.ene[k] += negative / np;
-                distribution[k].push(positive);
-                if k + 1 >= self.config.horizon_times.len() {
+                if k + 1 >= p.config.horizon_times.len() {
                     continue;
                 }
-                let end = self.mark_indices[self.report_indices[k + 1]];
-                let dt = self.config.horizon_times[k + 1] - self.config.horizon_times[k];
+                let end = p.mark_indices[p.report_indices[k + 1]];
+                let dt = p.config.horizon_times[k + 1] - p.config.horizon_times[k];
                 let rate = -(outer[end].discount / df).ln() / dt;
                 let cp = outer[sim + 1..=end]
                     .iter()
                     .map(|p| p.counterparty_hazard_integral)
                     .sum::<f64>()
                     / dt;
+                let cp_tangent = p.cp_path_tangents[path_index][sim + 1..=end]
+                    .iter()
+                    .sum::<f64>()
+                    / dt;
                 let gamma = cp + f.own_hazard_rate;
-                let factor = alive * annuity(rate + gamma, dt);
-                let j = self.report_indices[k + c.margin_period_of_risk_steps];
-                let close_df = outer[self.mark_indices[j]].discount;
-                let close_claims: Vec<_> = trades
-                    .iter()
-                    .zip(&weights)
-                    .map(|(t, w)| w * (t[j].value + (t[j].paid_pv - t[i].paid_pv) / close_df))
-                    .collect();
-                let close: f64 = close_claims.iter().sum();
-                let frozen_collateral = collateral * df / close_df;
-                let eplus = (close - frozen_collateral - c.initial_margin_received).max(0.0);
-                let eminus = (-close + frozen_collateral - c.initial_margin_posted).max(0.0);
-                let credit_weight = close_df * factor;
-                let cp_weight = credit_weight * cp * (1.0 - f.counterparty_recovery);
-                path_cva += cp_weight * eplus;
-                r.dva += credit_weight * f.own_hazard_rate * (1.0 - f.own_recovery) * eminus / np;
-                r.unsecured += cp_weight * close.max(0.0) / np;
-                r.standalone +=
-                    cp_weight * close_claims.iter().map(|x| x.max(0.0)).sum::<f64>() / np;
-                let reuse = if collateral < 0.0 || c.received_vm_reusable {
-                    collateral
+                let funding_annuity = annuity(rate + gamma, dt);
+                let credit_rate = if c.margin_period_of_risk_steps > 0 {
+                    gamma
                 } else {
-                    0.0
+                    rate + gamma
                 };
-                let funding = v - reuse;
-                r.fca += df * factor * funding.max(0.0) * self.config.funding_borrow_spread / np;
-                r.fba += df * factor * (-funding).max(0.0) * self.config.funding_lend_spread / np;
-                r.im += df * factor * c.initial_margin_posted * self.config.im_funding_spread / np;
-                r.net_epe_time += dt * v.max(0.0) / np;
-                r.gross_epe_time += dt
-                    * trades
-                        .iter()
-                        .zip(&weights)
-                        .map(|(t, w)| (w * t[i].value).max(0.0))
-                        .sum::<f64>()
-                    / np;
+                let credit_annuity = annuity(credit_rate, dt);
+                let j = p.report_indices[k + c.margin_period_of_risk_steps];
+                let close_df = outer[p.mark_indices[j]].discount;
+                // Discounted closeout conserves coupons/default/redemption paid inside MPoR.
+                let close = close_df * at(j).value + (at(j).paid_pv - at(i).paid_pv);
+                let bplus = close - collateral * df - close_df * c.initial_margin_received;
+                let bminus = -close + collateral * df - close_df * c.initial_margin_posted;
+                let eplus = bplus.max(0.0);
+                let eminus = bminus.max(0.0);
+                let credit_weight = alive * credit_annuity;
+                let cp_weight = credit_weight * cp * (1.0 - f.counterparty_recovery);
+                let own_weight = credit_weight * f.own_hazard_rate * (1.0 - f.own_recovery);
+                path.cva += cp_weight * eplus;
+                path.dva += own_weight * eminus;
+                let reusable = collateral < 0.0 || c.received_vm_reusable;
+                let funding = value - if reusable { collateral } else { 0.0 };
+                let funding_weight = df * alive * funding_annuity;
+                path.fca += funding_weight * funding.max(0.0) * p.config.funding_borrow_spread;
+                path.fba += funding_weight * (-funding).max(0.0) * p.config.funding_lend_spread;
+                path.im_funding_cost +=
+                    funding_weight * c.initial_margin_posted * p.config.im_funding_spread;
+                if diagnostics {
+                    r.unsecured += cp_weight * close.max(0.0) / np;
+                    for (t, notional) in trades.iter().zip(notionals).enumerate() {
+                        let (nodes, face) = notional;
+                        let w = face / p.trades[t].prepared.contract().spec.spec.face_per_unit;
+                        r.standalone += cp_weight
+                            * (w * (close_df * nodes[j].value + nodes[j].paid_pv
+                                - nodes[i].paid_pv))
+                                .max(0.0)
+                            / np;
+                        r.gross_epe_time += dt * (w * nodes[i].value).max(0.0) / np;
+                    }
+                    r.net_epe_time += dt * value.max(0.0) / np;
+                }
+                for (d, direction) in directions.iter().enumerate() {
+                    let is = |f: F| matches!(direction, LedgerDirection::Factor(x) if *x == f);
+                    let dcp = if is(F::CounterpartyBaseHazard) {
+                        cp_tangent
+                    } else {
+                        0.0
+                    };
+                    let down = if is(F::OwnHazardRate) { 1.0 } else { 0.0 };
+                    let dgamma = dcp + down;
+                    let dweight = alive
+                        * (annuity_derivative(credit_rate, dt) * dgamma
+                            - credit_annuity * hazard_tangent[d]);
+                    let dcp_weight =
+                        (1.0 - f.counterparty_recovery) * (cp * dweight + credit_weight * dcp);
+                    let down_weight = (1.0 - f.own_recovery)
+                        * (f.own_hazard_rate * dweight + credit_weight * down);
+                    let dclose = match direction {
+                        LedgerDirection::Face(t) => {
+                            (close_df * trades[*t][j].value
+                                + (trades[*t][j].paid_pv - trades[*t][i].paid_pv))
+                                / p.trades[*t].prepared.contract().spec.spec.face_per_unit
+                        }
+                        _ => 0.0,
+                    };
+                    let db = dclose - df * dcollateral[d];
+                    let dfunding = dv[d] - if reusable { dcollateral[d] } else { 0.0 };
+                    r.kink[d] |= ((bplus == 0.0 || bminus == 0.0) && db != 0.0)
+                        || (funding == 0.0 && dfunding != 0.0)
+                        || (!c.received_vm_reusable && collateral == 0.0 && dcollateral[d] != 0.0);
+                    let dw = df
+                        * alive
+                        * (annuity_derivative(rate + gamma, dt) * dgamma
+                            - funding_annuity * hazard_tangent[d]);
+                    let x = &mut tangents[d];
+                    x.cva += dcp_weight * eplus + cp_weight * if bplus > 0.0 { db } else { 0.0 };
+                    x.dva +=
+                        down_weight * eminus + own_weight * if bminus > 0.0 { -db } else { 0.0 };
+                    x.fca += p.config.funding_borrow_spread
+                        * (dw * funding.max(0.0)
+                            + funding_weight * if funding > 0.0 { dfunding } else { 0.0 })
+                        + if is(F::BorrowFundingSpread) {
+                            funding_weight * funding.max(0.0)
+                        } else {
+                            0.0
+                        };
+                    x.fba += p.config.funding_lend_spread
+                        * (dw * (-funding).max(0.0)
+                            + funding_weight * if funding < 0.0 { -dfunding } else { 0.0 })
+                        + if is(F::LendFundingSpread) {
+                            funding_weight * (-funding).max(0.0)
+                        } else {
+                            0.0
+                        };
+                    x.im_funding_cost += c.initial_margin_posted
+                        * (dw * p.config.im_funding_spread
+                            + if is(F::ImFundingSpread) {
+                                funding_weight
+                            } else {
+                                0.0
+                            });
+                    hazard_tangent[d] += dgamma * dt;
+                }
                 alive *= (-gamma * dt).exp();
-                if [collateral, v, cp, rate, factor, eplus, eminus, path_cva]
-                    .iter()
-                    .any(|v| !v.is_finite())
+                if [
+                    collateral,
+                    value,
+                    cp,
+                    rate,
+                    credit_weight,
+                    funding_weight,
+                    eplus,
+                    eminus,
+                ]
+                .iter()
+                .any(|v| !v.is_finite())
                 {
                     return Err(AscotXvaError::Numerical("netting ledger overflow"));
                 }
             }
-            r.cva += path_cva / np;
-            r.path_cva.push(path_cva);
+            path.finish();
+            if !path.finite() {
+                return Err(AscotXvaError::Numerical("netting path total overflow"));
+            }
+            r.components = r.components.combine(path.scaled(1.0 / np), |a, b| a + b);
+            r.path_components.push(path);
+            for (d, mut tangent) in tangents.into_iter().enumerate() {
+                tangent.finish();
+                if !tangent.finite() {
+                    return Err(AscotXvaError::Numerical("netting derivative overflow"));
+                }
+                r.derivatives[d] = r.derivatives[d].combine(tangent.scaled(1.0 / np), |a, b| a + b);
+                derivative_paths[d].push(tangent);
+            }
         }
-        for (k, samples) in distribution.iter_mut().enumerate() {
-            samples.sort_by(f64::total_cmp);
-            r.pfe[k] = samples[((0.95 * np).ceil() as usize)
-                .saturating_sub(1)
-                .min(samples.len() - 1)];
+        // Derive totals after averaging, while retaining whole-path combinations for SEs.
+        r.components.finish();
+        for x in &mut r.derivatives {
+            x.finish();
         }
-        if [
-            r.cva,
-            r.dva,
-            r.fca,
-            r.fba,
-            r.im,
-            r.standalone,
-            r.unsecured,
-            r.net_epe_time,
-            r.gross_epe_time,
-        ]
-        .iter()
-        .chain(r.epe.iter())
-        .chain(r.ene.iter())
-        .chain(r.pfe.iter())
-        .any(|v| !v.is_finite())
+        r.derivative_se = derivative_paths
+            .iter()
+            .map(|paths| component_se(paths))
+            .collect();
+        if diagnostics {
+            for (k, samples) in distributions.iter_mut().enumerate() {
+                samples.sort_by(f64::total_cmp);
+                r.pfe[k] = samples[((0.95 * np).ceil() as usize)
+                    .saturating_sub(1)
+                    .min(samples.len() - 1)];
+            }
+        }
+        if !r.components.finite()
+            || !(r.components.cva - r.components.dva + r.components.fva).is_finite()
+            || r.derivatives.iter().any(|x| !x.finite())
+            || r.derivative_se.iter().flatten().any(|x| !x.finite())
+            || [r.standalone, r.unsecured, r.net_epe_time, r.gross_epe_time]
+                .iter()
+                .chain(&r.epe)
+                .chain(&r.ene)
+                .chain(&r.pfe)
+                .any(|v| !v.is_finite())
         {
             return Err(AscotXvaError::Numerical("netting report overflow"));
         }

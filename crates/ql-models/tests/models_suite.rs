@@ -557,3 +557,42 @@ fn andreasen_huge_validates_prior_and_preserves_zero_time_identity() {
         assert!((ad.call_prices[i].d[0] - (diffusion - 0.03 * prior[i])).abs() < 1e-12);
     }
 }
+
+#[test]
+fn fomc_bernoulli_standard_deviation_has_exact_deterministic_endpoints() {
+    use ql_ad::{Dual2, Real};
+    use ql_models::{
+        PiazzesiSwansonFomcFuturesHikeSpec,
+        evaluate_piazzesi_swanson_fomc_futures_hike_tree as evaluate,
+    };
+    for (futures, probability, std) in [(0.0, 0.0, 0.0), (0.00125, 1.0, 0.0), (0.000625, 0.5, 12.5)]
+    {
+        let s = PiazzesiSwansonFomcFuturesHikeSpec {
+            current_target_fed_funds_r0: 0.0,
+            futures_implied_month_avg_rate_f0: futures,
+            meeting_day_of_month_d: 15.0,
+            total_days_in_month_n: 30.0,
+            standard_hike_step_delta: 0.0025,
+            piazzesi_swanson_term_premium_bps: 0.0,
+            next_meeting_futures_rate_f1: 0.0025,
+        };
+        let r = evaluate(&s);
+        assert_eq!(r.physical_hike_probability_p, probability);
+        assert_eq!(r.policy_rate_bernoulli_std_bps, std);
+        if probability != 0.5 {
+            let ad = evaluate(&PiazzesiSwansonFomcFuturesHikeSpec {
+                current_target_fed_funds_r0: Dual2::zero(),
+                futures_implied_month_avg_rate_f0: Dual2::<1>::variable(futures, 0),
+                meeting_day_of_month_d: Dual2::from_value(15.0),
+                total_days_in_month_n: Dual2::from_value(30.0),
+                standard_hike_step_delta: Dual2::from_value(0.0025),
+                piazzesi_swanson_term_premium_bps: Dual2::zero(),
+                next_meeting_futures_rate_f1: Dual2::from_value(0.0025),
+            })
+            .policy_rate_bernoulli_std_bps;
+            assert_eq!(ad.val, 0.0);
+            assert_eq!(ad.d1, [0.0]);
+            assert_eq!(ad.d2, [[0.0]]);
+        }
+    }
+}

@@ -40,6 +40,8 @@ pub mod structural;
 pub use structural::*;
 pub mod hybrid_amc;
 pub use hybrid_amc::{
+    HybridCb3DValueGradient, HybridCbGradientBranch, HybridCbSurfaceValueGradientEval,
+    HybridCbRiskDirection, HybridCbPathTangents, HybridCbJointPathWithTangents,
     HwGaussianStep, HwHazardCbModel, HybridCb3DEval, HybridCbChebyshevSlice,
     HybridCbChebyshevSlice3D, HybridCbChebyshevSurface, HybridCbConditionalState,
     HybridCbEvaluatorValue, HybridCbEventSide, HybridCbHorizonRequest, HybridCbHorizonSlice,

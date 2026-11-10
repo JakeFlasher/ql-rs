@@ -1282,3 +1282,481 @@ fn amortization_collisions_reject_ambiguity_without_changing_dated_default() {
         ))
     ));
 }
+
+fn w7_reset(date: Date, floor: f64) -> ResetRule {
+    ResetRule {
+        effective_date: date,
+        lower_bound: 1.0,
+        upper_bound: None,
+        reset_price: 4.0,
+        trigger: None,
+        floor_ratio: None,
+        statutory_floor: Some(StatutoryResetFloor {
+            audited_bps: Some(floor),
+            ..Default::default()
+        }),
+        source_id: "w7-reset".into(),
+    }
+}
+fn w7_coupon(date: Date) -> CouponPeriod {
+    CouponPeriod {
+        start_date: d(1, 2),
+        end_date: date,
+        payment_date: date,
+        kind: CouponKind::Fixed {
+            rate: 3.65 / (date - d(1, 2)) as f64,
+        },
+        day_count: DayCountConvention::Act365Fixed,
+        ex_coupon_days: 0,
+        fixing_date: None,
+    }
+}
+fn w7_config() -> LsmcConfig {
+    LsmcConfig {
+        num_paths: 32,
+        steps_per_year: 1,
+        basis_degree: 0,
+        enable_extended_clauses: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn w7_f06_exact_floor_tick_projection_and_infeasible_caps() {
+    for (floor, expected) in [
+        (5.004, 5.01),
+        (5.0, 5.0),
+        (5.0_f64.next_up(), 5.01),
+        (5.0_f64.next_down(), 5.0),
+    ] {
+        assert_eq!(
+            project_reset_price(5.0, floor, None, 10.0, 2),
+            Some(expected)
+        );
+        let mut s = spec(d(1, 10));
+        s.conversion_settlement.price_decimals = 2;
+        s.resets.push(w7_reset(d(1, 9), floor));
+        let c = resolve(s, d(1, 8));
+        assert!(
+            c.events_on(d(1, 9))
+                .iter()
+                .any(|e| matches!(e.kind,EventKind::Reset {price,..} if price==expected))
+        );
+    }
+    assert_eq!(project_reset_price(4.0, 5.004, Some(5.005), 10.0, 2), None);
+    assert_eq!(project_reset_price(4.0, 10.001, None, 10.0, 2), None);
+    assert_eq!(
+        project_reset_price(10.0_f64.next_down(), 0.0, None, 20.0, 0),
+        Some(10.0)
+    );
+}
+
+#[test]
+fn w7_f07_root_and_next_session_reset_are_applied_once() {
+    for date in [d(1, 8), d(1, 9)] {
+        let mut s = spec(d(1, 9));
+        s.maturity_redemption_pct = 106.0;
+        s.resets.push(w7_reset(date, 5.0));
+        let c = resolve(s, d(1, 8));
+        let m = market(d(1, 8), 8.0, 0.0);
+        let r = price_lsmc_cb(&c, &m, &w7_config()).unwrap();
+        assert_eq!(r.total_price, 160.0);
+        assert_eq!(r.exercise_summary.prob_conversion, 1.0);
+        let mut anchored = c.clone();
+        anchored.state.conversion_price = 5.0;
+        anchored.state.conversion_ratio = 20.0;
+        assert_eq!(
+            price_lsmc_cb(&anchored, &m, &w7_config())
+                .unwrap()
+                .total_price,
+            160.0
+        );
+    }
+}
+
+#[test]
+fn w7_f08_terminal_options_compare_ex_distribution_and_priority() {
+    for kind in 0..4 {
+        let mut s = spec(d(1, 9));
+        s.maturity_redemption_pct = 106.0;
+        s.coupons.push(w7_coupon(d(1, 9)));
+        if kind == 0 || kind == 3 {
+            s.holder_puts.push(HolderPutWindow {
+                price: if kind == 3 { 120.0 } else { 95.0 },
+                trigger: None,
+                ..put(d(1, 9), d(1, 9), trigger(1.0, TriggerDirection::Less, 1))
+            });
+        }
+        if kind == 1 || kind == 3 {
+            s.issuer_calls.push(IssuerCallWindow {
+                price: 110.0,
+                trigger: None,
+                ..call(d(1, 9), d(1, 9), trigger(1.0, TriggerDirection::Greater, 1))
+            });
+        }
+        let mut c = resolve(s, d(1, 8));
+        let m = market(d(1, 8), if kind == 2 { 10.65 } else { 5.0 }, 0.0);
+        let expected = [107.0, 107.0, 107.5, 111.0][kind];
+        assert!(
+            (price_lsmc_cb(&c, &m, &w7_config()).unwrap().total_price - expected).abs() < 1e-10
+        );
+        if kind == 3 {
+            c.event_book.conflict_policy.priority.swap(1, 2);
+            assert_eq!(
+                price_lsmc_cb(&c, &m, &w7_config()).unwrap().total_price,
+                121.0
+            );
+        }
+    }
+}
+
+#[test]
+fn w7_f10_dated_default_preserves_contractual_coupon_and_policy() {
+    for accrued in [false, true] {
+        for policy in [
+            DefaultResolutionPolicy::BondRecovery,
+            DefaultResolutionPolicy::CashSettlement,
+        ] {
+            let mut s = spec(d(1, 10));
+            s.default_terms.default_date = Some(d(1, 9));
+            s.default_terms.accrued_coupon = accrued;
+            s.default_terms.policy = policy;
+            s.default_terms.recovery_rate = 0.4;
+            s.coupons.push(w7_coupon(d(1, 9)));
+            let c = resolve(s, d(1, 8));
+            let r = price_lsmc_cb(&c, &market(d(1, 8), 1.0, 0.0), &w7_config()).unwrap();
+            assert_eq!(r.total_price, 40.0 + f64::from(accrued));
+            assert_eq!(r.exercise_summary.prob_default, 1.0);
+        }
+    }
+}
+
+#[test]
+fn w7_f11_callable_policy_estimate_is_not_floored_by_straight_debt() {
+    let mut s = spec(d(1, 10));
+    s.maturity_redemption_pct = 106.0;
+    s.issuer_calls.push(IssuerCallWindow {
+        price: 95.0,
+        trigger: None,
+        ..call(
+            d(1, 8),
+            d(1, 10),
+            trigger(1.0, TriggerDirection::Greater, 1),
+        )
+    });
+    let c = resolve(s, d(1, 8));
+    let r = evaluate_lsmc_primal_dual_bounds(&c, &market(d(1, 8), 5.0, 0.0), &w7_config()).unwrap();
+    assert_eq!(r.primal_lower_bound, 95.0);
+    assert_eq!(r.dual_upper_bound, 95.0);
+    assert_eq!(r.duality_gap, 0.0);
+    assert_eq!(r.dual_standard_error, 0.0);
+    assert!(r.bond_floor > r.primal_lower_bound);
+}
+
+#[test]
+fn w7_f12_dual_child_history_and_coupon_have_deterministic_oracles() {
+    let mut s = spec(d(1, 10));
+    s.coupons.push(w7_coupon(d(1, 9)));
+    s.holder_puts.push(HolderPutWindow {
+        price: 150.0,
+        ..put(
+            d(1, 9),
+            d(1, 9),
+            TriggerRule {
+                threshold: 1.0,
+                required_days: 1,
+                window_days: 1,
+                direction: TriggerDirection::Less,
+                ..Default::default()
+            },
+        )
+    });
+    s.resets.push(w7_reset(d(1, 9), 5.0));
+    let c = resolve(s, d(1, 8));
+    let m = market(d(1, 8), 4.0, 0.0);
+    let r = evaluate_lsmc_primal_dual_bounds(&c, &m, &w7_config()).unwrap();
+    assert_eq!(r.primal_lower_bound, 151.0);
+    assert!((r.dual_upper_bound - 151.0).abs() < 1e-9);
+    assert!(
+        evaluate_lsmc_primal_dual_bounds(
+            &c,
+            &m,
+            &LsmcConfig {
+                daily_stock_price_limit_pct: Some(0.1),
+                ..w7_config()
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn w7_f13_f14_dividend_tangent_and_odd_antithetic_clusters() {
+    let c = resolve(spec(d(1, 10)), d(1, 8));
+    let mut m = market(d(1, 8), 20.0, 0.0);
+    m.dividends.push(DiscreteDividend {
+        date: d(1, 9),
+        amount: 1.0,
+    });
+    for count in [31, 32] {
+        let r = evaluate_lsmc_pathwise_lr_greeks(
+            &c,
+            &m,
+            &LsmcConfig {
+                num_paths: count,
+                ..w7_config()
+            },
+            &DiagnosticsRequest::default(),
+        )
+        .unwrap();
+        assert!((r.pathwise_delta - 10.0).abs() < 1e-12);
+        assert!((r.bump_delta - 10.0).abs() < 1e-10);
+        assert_eq!(r.pathwise_delta_se, 0.0);
+    }
+}
+
+#[test]
+fn w7_f18_effective_lag_uses_either_field_and_rejects_conflicts() {
+    let mut s = spec(d(1, 15));
+    s.conversion.window_start = d(1, 5);
+    let c = resolve(s, d(1, 5));
+    for (a, b) in [(2, 0), (0, 2), (2, 2)] {
+        let mut c = c.clone();
+        c.spec.spec.conversion.settlement_lag_days = a;
+        c.spec.spec.conversion_settlement.settlement_lag_days = b;
+        assert_eq!(c.conversion_settlement_date(d(1, 5)).unwrap(), d(1, 9));
+    }
+    let mut c = c;
+    c.spec.spec.conversion.settlement_lag_days = 1;
+    c.spec.spec.conversion_settlement.settlement_lag_days = 2;
+    assert!(c.conversion_settlement_date(d(1, 5)).is_err());
+}
+
+#[test]
+fn w7_f19_f20_event_groups_and_nested_terms_validate_on_creation_and_decode() {
+    let call = EventKind::IssuerCall {
+        price: 100.0,
+        clean_price: false,
+        notice_days: 0,
+        trigger: None,
+    };
+    let put = EventKind::HolderPut {
+        price: 100.0,
+        clean_price: false,
+        trigger: None,
+    };
+    let event = |kind, id: &str| ResolvedEvent {
+        date: d(1, 9),
+        phase: EventPhase::Exercise,
+        priority: EventPriority(300),
+        kind,
+        cash_amount: 100.0,
+        source_id: id.into(),
+    };
+    for ids in [["a", "b", "c"], ["c", "a", "b"], ["b", "c", "a"]] {
+        assert!(
+            ResolvedEventBook::new(
+                vec![
+                    event(call.clone(), ids[0]),
+                    event(put.clone(), ids[1]),
+                    event(call.clone(), ids[2])
+                ],
+                Default::default()
+            )
+            .is_err()
+        );
+    }
+    let book = ResolvedEventBook::new(
+        vec![event(call.clone(), "a"), event(put, "b")],
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::from_value::<ResolvedEventBook>(serde_json::to_value(&book).unwrap()).unwrap(),
+        book
+    );
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for kind in [
+            EventKind::IssuerCall {
+                price: bad,
+                clean_price: false,
+                notice_days: 0,
+                trigger: None,
+            },
+            EventKind::Reset {
+                price: 5.0,
+                lower_bound: 1.0,
+                upper_bound: Some(bad),
+                trigger: None,
+            },
+            EventKind::HolderPut {
+                price: 100.0,
+                clean_price: false,
+                trigger: Some(TriggerRule {
+                    threshold: bad,
+                    ..Default::default()
+                }),
+            },
+        ] {
+            assert!(ResolvedEventBook::new(vec![event(kind, "bad")], Default::default()).is_err());
+        }
+    }
+    let mut json = serde_json::to_value(book).unwrap();
+    json["events"][0]["kind"]["IssuerCall"]["price"] = serde_json::json!(-1.0);
+    assert!(serde_json::from_value::<ResolvedEventBook>(json).is_err());
+}
+
+#[test]
+fn w7_f21_serialized_trigger_invariants_fail_before_observation() {
+    let state = FutureTriggerPathState::new(TriggerRule {
+        window_days: 3,
+        ..Default::default()
+    })
+    .unwrap();
+    let json = serde_json::to_value(&state).unwrap();
+    assert_eq!(
+        serde_json::from_value::<FutureTriggerPathState>(json.clone()).unwrap(),
+        state
+    );
+    for (field, value) in [
+        ("observations", serde_json::json!([])),
+        ("cursor", serde_json::json!(30)),
+        ("qualifying_days", serde_json::json!(31)),
+        ("observations_seen", serde_json::json!(1)),
+    ] {
+        let mut bad = json.clone();
+        bad[field] = value;
+        assert!(serde_json::from_value::<FutureTriggerPathState>(bad).is_err());
+    }
+    let space = TriggerStateSpace::new(
+        TriggerRule {
+            window_days: 3,
+            required_days: 2,
+            ..Default::default()
+        },
+        8,
+    )
+    .unwrap();
+    let mut bad = serde_json::to_value(space).unwrap();
+    bad["state_count"] = serde_json::json!(1024);
+    assert!(serde_json::from_value::<TriggerStateSpace>(bad).is_err());
+}
+
+#[test]
+fn w7_f14_greek_errors_use_whole_antithetic_clusters_with_odd_singleton() {
+    let c = resolve(spec(d(1, 9)), d(1, 8));
+    let mut m = market(d(1, 8), 20.0, 0.2);
+    m.dividends.push(DiscreteDividend {
+        date: d(1, 9),
+        amount: 1.0,
+    });
+    let cfg = LsmcConfig {
+        num_paths: 31,
+        ..w7_config()
+    };
+    let report =
+        evaluate_lsmc_pathwise_lr_greeks(&c, &m, &cfg, &DiagnosticsRequest::default()).unwrap();
+    let rng = PhiloxRng::new(cfg.seed);
+    let dt = 1.0_f64 / 365.0;
+    let mut delta = Vec::new();
+    let mut gamma = Vec::new();
+    let mut vega = Vec::new();
+    for path in 0..31 {
+        let z = rng.normal4((path / 2) as u64, 1)[0] * if path % 2 == 0 { 1.0 } else { -1.0 };
+        let j = (-0.5 * 0.2 * 0.2 * dt + 0.2 * dt.sqrt() * z).exp();
+        delta.push(10.0 * j);
+        gamma.push(10.0 * j * (z / (20.0 * 0.2 * dt.sqrt()) - 1.0 / 20.0));
+        vega.push(200.0 * j * (-0.2 * dt + dt.sqrt() * z));
+    }
+    let stats = |samples: &[f64]| {
+        let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+        let clusters = samples.len().div_ceil(2);
+        let variance = samples
+            .chunks(2)
+            .map(|c| (c.iter().sum::<f64>() - c.len() as f64 * mean).powi(2))
+            .sum::<f64>();
+        (
+            mean,
+            (variance * clusters as f64 / (clusters - 1) as f64).sqrt() / samples.len() as f64,
+        )
+    };
+    for ((mean, se), actual, error) in [
+        (
+            stats(&delta),
+            report.pathwise_delta,
+            report.pathwise_delta_se,
+        ),
+        (stats(&gamma), report.lr_gamma, report.lr_gamma_se),
+        (
+            stats(&vega),
+            report.pathwise_lr_vega,
+            report.pathwise_lr_vega_se,
+        ),
+    ] {
+        assert!((mean - actual).abs() < 1e-10);
+        assert!((se - error).abs() < 1e-10);
+    }
+    let qmc = price_lsmc_cb(
+        &c,
+        &m,
+        &LsmcConfig {
+            sampling_method: LsmcSamplingMethod::HaltonQmc,
+            ..cfg
+        },
+    )
+    .unwrap();
+    assert!(
+        qmc.monte_carlo_confidence_interval()
+            .ci_95_half_width
+            .is_nan()
+    );
+    let single = price_lsmc_cb(
+        &c,
+        &m,
+        &LsmcConfig {
+            num_paths: 2,
+            ..cfg
+        },
+    )
+    .unwrap();
+    assert!(
+        single
+            .monte_carlo_confidence_interval()
+            .standard_error
+            .is_infinite()
+    );
+}
+
+#[test]
+fn w7_f12_nested_child_trigger_matches_one_step_digital_stock_oracle() {
+    let mut s = spec(d(1, 9));
+    s.holder_puts.push(HolderPutWindow {
+        price: 150.0,
+        ..put(
+            d(1, 9),
+            d(1, 9),
+            TriggerRule {
+                threshold: 1.0,
+                window_days: 1,
+                required_days: 1,
+                direction: TriggerDirection::Less,
+                ..Default::default()
+            },
+        )
+    });
+    let c = resolve(s, d(1, 8));
+    let sigma = 0.2 * 365.0_f64.sqrt();
+    let m = market(d(1, 8), 10.0, sigma);
+    let cfg = LsmcConfig {
+        num_paths: 2048,
+        ..w7_config()
+    };
+    let r = evaluate_lsmc_primal_dual_bounds(&c, &m, &cfg).unwrap();
+    // 150 below K, ten shares above K; both truncated lognormal probabilities are Phi(0.1).
+    let oracle = 250.0 * ql_math::norm_cdf(0.1);
+    assert!(
+        (r.dual_upper_bound - oracle).abs() < 5.0 * r.dual_standard_error + 0.05,
+        "{r:?}; oracle={oracle}"
+    );
+    assert!((r.primal_lower_bound - oracle).abs() < 5.0 * r.primal_standard_error + 0.05);
+}

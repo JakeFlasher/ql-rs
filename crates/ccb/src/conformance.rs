@@ -224,6 +224,15 @@ pub fn evaluate_engine_capability(
     market: &ConvertibleMarketSnapshot,
     engine: &CbEngineKind,
 ) -> ComputedEngineCapability {
+    match crate::pide::effective_conversion_lag(contract) {
+        Err(error) => return invalid_capability(error.to_string()),
+        Ok(lag) if lag != 0 => {
+            return unsupported_capability(
+                "delayed conversion requires an explicit conversion-delivery policy",
+            );
+        }
+        _ => {}
+    }
     if let Err(error) = market.validate() {
         return ComputedEngineCapability::InvalidInput {
             error: error.to_string(),
@@ -277,7 +286,7 @@ pub fn evaluate_engine_capability(
 
     match engine {
         CbModel::TfLattice(config) => evaluate_tf_capability(contract, market, config, maturity),
-        CbModel::AfvPde(config) => evaluate_afv_capability(contract, config),
+        CbModel::AfvPde(config) => evaluate_afv_capability(contract, market, config),
         CbModel::CoupledClauseAfv(config) => {
             match crate::afv::validate_coupled_clause_inputs(contract, market, config) {
                 Ok(()) => ComputedEngineCapability::SupportedWithApproximation {
@@ -350,7 +359,7 @@ pub fn evaluate_engine_capability(
                 ..AfvPdeConfig::default()
             };
             numerical_capability(
-                evaluate_afv_capability(contract, &proxy),
+                evaluate_afv_capability(contract, market, &proxy),
                 "finite-state CTMC generator approximation",
             )
         }
@@ -361,7 +370,7 @@ pub fn evaluate_engine_capability(
             let proxy = AfvPdeConfig {
                 spot_nodes: config.spot_nodes,
                 time_steps: config.time_steps,
-                max_working_cells: 4_000_000,
+                max_working_cells: 4_000_000 / config.rate_states,
                 future_trigger_mode: FutureTriggerMode::ImpliedBarrierApproximation,
                 enable_extended_clauses: true,
                 jdcev: config.jdcev,
@@ -370,7 +379,7 @@ pub fn evaluate_engine_capability(
                 ..AfvPdeConfig::default()
             };
             numerical_capability(
-                evaluate_afv_capability(contract, &proxy),
+                evaluate_afv_capability(contract, market, &proxy),
                 "finite equity/short-rate grid approximation",
             )
         }
@@ -381,6 +390,7 @@ pub fn evaluate_engine_capability(
             let proxy = AfvPdeConfig {
                 spot_nodes: config.spot_nodes,
                 time_steps: config.time_steps,
+                max_working_cells: 4_000_000 / config.variance_states,
                 future_trigger_mode: config.future_trigger_mode,
                 enable_extended_clauses: config.enable_extended_clauses,
                 jdcev: config.jdcev,
@@ -389,7 +399,7 @@ pub fn evaluate_engine_capability(
                 ..AfvPdeConfig::default()
             };
             numerical_capability(
-                evaluate_afv_capability(contract, &proxy),
+                evaluate_afv_capability(contract, market, &proxy),
                 "finite equity/variance grid approximation",
             )
         }
@@ -692,18 +702,8 @@ fn evaluate_tf_capability(
     {
         return unsupported_capability("discrete dividends are rejected by strict lattice policy");
     }
-    let steps = (maturity * config.steps_per_year as f64).ceil().max(1.0) as usize;
-    if steps > config.max_steps {
-        return unsupported_capability(format!(
-            "lattice requires {steps} steps but max_steps is {}",
-            config.max_steps
-        ));
-    }
-    let nodes = (steps + 1)
-        .checked_mul(steps + 2)
-        .and_then(|value| value.checked_div(2));
-    if nodes.is_none_or(|value| value > config.max_nodes) {
-        return unsupported_capability("lattice max_nodes resource limit is exceeded");
+    if let Err(error) = crate::lattice::check_tf_geometry(contract, market, config, maturity) {
+        return unsupported_capability(error.to_string());
     }
     let mut reasons = Vec::new();
     if has_triggered_call_or_put(contract) || has_triggered_reset(contract) {
@@ -750,6 +750,7 @@ fn evaluate_tf_capability(
 
 fn evaluate_afv_capability(
     contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
     config: &AfvPdeConfig,
 ) -> ComputedEngineCapability {
     if config.spot_nodes < 3
@@ -779,18 +780,8 @@ fn evaluate_afv_capability(
     ) {
         return capability;
     }
-    if config.spot_nodes.checked_mul(config.time_steps).is_none() {
-        return unsupported_capability("PDE working-cell grid overflows usize");
-    }
-    let cells = config
-        .spot_nodes
-        .max(15)
-        .saturating_mul(config.time_steps.max(8));
-    if cells > config.max_working_cells {
-        return unsupported_capability(format!(
-            "PDE requires {cells} cells but max_working_cells is {}",
-            config.max_working_cells
-        ));
+    if let Err(error) = crate::afv::afv_working_cells(contract, market, config) {
+        return unsupported_capability(error.to_string());
     }
     let mut reasons = Vec::new();
     if has_triggered_call_or_put(contract) || has_triggered_reset(contract) {
@@ -829,7 +820,7 @@ fn evaluate_afv_capability(
 
 fn evaluate_lsmc_capability(
     contract: &ResolvedConvertibleBond,
-    market: &ConvertibleMarketSnapshot,
+    _market: &ConvertibleMarketSnapshot,
     config: &LsmcConfig,
     maturity: f64,
 ) -> ComputedEngineCapability {
@@ -895,11 +886,7 @@ fn evaluate_lsmc_capability(
     if steps > 20_000 || cells.is_none_or(|value| value > 50_000_000) {
         return unsupported_capability("LSMC max_paths/working-grid resource limit is exceeded");
     }
-    let sigma = market
-        .equity_surface
-        .map(|surface| surface.flat_volatility)
-        .unwrap_or(0.0);
-    let error_bound = Some(sigma * market.spot / (config.num_paths as f64).sqrt());
+    let error_bound = None;
     let mut reasons = vec!["Monte Carlo sampling".to_owned()];
     if has_notice_period(contract) {
         reasons.push("delayed call/put notice payoff approximation".into());

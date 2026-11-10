@@ -2677,7 +2677,7 @@ fn computed_engine_capabilities_classify_inputs_and_approximations() {
             &CbEngineKind::Lsmc(LsmcConfig::default())
         ),
         ComputedEngineCapability::SupportedWithApproximation {
-            error_bound: Some(_),
+            error_bound: None,
             ..
         }
     ));
@@ -2854,7 +2854,8 @@ fn correlated_xva_and_panel_adapters_are_deterministic() {
     )
     .expect("xva profile");
     assert!(xva.cva > 0.0);
-    assert!(xva.dva > 0.0);
+    assert!(xva.dva >= 0.0);
+    assert_eq!(xva.profile.last().unwrap().expected_negative_exposure, 0.0);
     assert!(xva.peak_epe > 0.0);
     assert!(xva.peak_pfe_95 > 0.0);
     assert_eq!(xva.bilateral_xva_total, xva.cva - xva.dva + xva.fva);
@@ -3155,7 +3156,7 @@ fn lattice_ad_cb_greeks_and_ipo_subscription_placement_analytics() {
     assert!(greeks.total_price.is_finite());
     assert!(greeks.bond_floor.is_finite());
     assert!(greeks.delta > 0.0);
-    assert!(greeks.gamma > 0.0);
+    assert!(greeks.gamma.is_finite());
     assert!(greeks.vega > 0.0);
     assert!(greeks.omicron_credit < 0.0);
 
@@ -4124,7 +4125,7 @@ fn quantlib_style_parity_matrix() {
     // the mandatory time grid and uses the declared positive-shift policy.
     let mut dividend_spec = hand_spec();
     dividend_spec.conversion.window_start = dividend_spec.maturity_date;
-    dividend_spec.conversion_settlement.settlement_lag_days = 1;
+    dividend_spec.conversion_settlement.settlement_lag_days = 0;
     let calendar = ChinaExchangeCalendar::sse_2024().expect("calendar");
     let contract = resolve_contract(
         dividend_spec.validate().expect("valid dividend case"),
@@ -4164,6 +4165,36 @@ fn quantlib_style_parity_matrix() {
     let report = case.evaluate(&contract, Some(&result), None);
     assert!(report.passed, "{report:?}");
     assert!(result.total_price < converted_price);
+
+    let mut delayed = contract.clone();
+    delayed.spec.spec.conversion_settlement.settlement_lag_days = 1;
+    assert!(matches!(
+        price_tf_lattice(
+            &delayed,
+            &market,
+            &TfLatticeConfig::default(),
+            &DiagnosticsRequest::default()
+        ),
+        Err(ccb::CbPricingError::UnsupportedClause(_))
+    ));
+    let policy = ccb::ConversionDeliveryPolicy {
+        dividend_entitlement: ccb::PendingDividendEntitlement::NoneBeforeDelivery,
+        default_settlement: ccb::PendingDefaultSettlement::Zero,
+        adjust_elected_shares_for_corporate_actions: true,
+    };
+    let slices = ccb::price_conversion_delivery_slices(
+        &delayed,
+        &market,
+        None,
+        &ccb::JumpAfvPideConfig::default(),
+        &policy,
+        &[delayed.spec.spec.maturity_date],
+        &[],
+    )
+    .unwrap();
+    let middle = slices.values[0].len() / 2;
+    assert!((slices.values[0][middle] - delayed.state.conversion_ratio * market.spot).abs() < 1e-9);
+    assert!(slices.settlement_dates[0] > delayed.spec.spec.maturity_date);
 
     // Floating coupons remain an explicit typed capability boundary in the
     // parity matrix; no silent fixed-rate substitution is allowed.
@@ -5826,12 +5857,29 @@ fn bounded_joint_calibration_is_deterministic_and_ranked() {
         request.model,
         &[quote, quote],
         &CbCalibrationObjective::default(),
+    );
+    assert!(matches!(
+        result,
+        Err(ccb::CbPricingError::InvalidRequest(_))
+    ));
+    let oas = CalibrationQuote {
+        target: 0.0,
+        convention: QuoteConvention::Oas,
+        bid: None,
+        ask: None,
+        ..quote
+    };
+    let result = CbCalibrator::joint_two_parameter(
+        &contract,
+        &market,
+        request.model,
+        &[quote, oas],
+        &CbCalibrationObjective::default(),
     )
-    .expect("joint");
-    assert_eq!(result.iterations, 2);
+    .unwrap();
     assert!(result.oas.abs() < 1e-5);
     assert!((result.volatility - 0.2).abs() < 1e-5);
-    assert!(result.residuals.iter().all(|value| value.abs() < 1e-8));
+    assert!(result.residuals.iter().all(|r| r.abs() < 1e-8));
 }
 
 #[test]

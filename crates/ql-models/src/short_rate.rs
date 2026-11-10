@@ -291,6 +291,8 @@ pub struct PiazzesiSwansonFomcFuturesHikeReport<T: Real = f64> {
     pub physical_post_meeting_rate_p: T,
     pub physical_hike_probability_p: T,
     pub risk_premium_probability_wedge: T,
+    /// At p=0 or p=1 the value and jet are zero by boundary convention;
+    /// the standard deviation has no finite derivative with respect to p there.
     pub policy_rate_bernoulli_std_bps: T,
     pub cumulative_two_meeting_expected_hikes: T,
 }
@@ -320,8 +322,12 @@ pub fn evaluate_piazzesi_swanson_fomc_futures_hike_tree<T: Real>(
     let prob_p = ((r1_p - r0) / step).max_val(T::zero()).min_val(T::one());
     let wedge = prob_q - prob_p;
 
-    let var_bernoulli = (prob_p * (T::one() - prob_p)).max_val(T::from_f64(1e-8));
-    let std_bps = step * var_bernoulli.sqrt() * T::from_f64(1e4);
+    let var_bernoulli = prob_p * (T::one() - prob_p);
+    let std_bps = if var_bernoulli.val() == 0.0 {
+        T::zero()
+    } else {
+        step * var_bernoulli.sqrt() * T::from_f64(1e4)
+    };
     let two_meeting_hikes = (spec.next_meeting_futures_rate_f1 - xi - r0) / step;
 
     PiazzesiSwansonFomcFuturesHikeReport {

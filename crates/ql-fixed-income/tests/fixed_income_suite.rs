@@ -3527,7 +3527,8 @@ fn legacy_convertibles_refine_cfl_and_bound_work() {
                 vol,
                 ..equity.clone()
             };
-            for n in [0, 1, 37] {
+            assert!(try_price_convertible_bond_tf(&deterministic, 0).is_err());
+            for n in [1, 37] {
                 assert!((price_convertible_bond_tf(&deterministic, n).0 - expected).abs() < 2e-10);
             }
         }
@@ -3797,4 +3798,327 @@ fn coco_reflection_uses_combined_extreme_tails_and_retains_jets() {
             assert!((jet.d2[0][0] - (hi - 2.0 * mid + lo) / (h * h)).abs() < 1e-5);
         }
     }
+}
+
+#[test]
+fn bk_hard_cap_rows_preserve_probability_mass_and_conditional_moments() {
+    for (a, dt, steps) in [(0.05_f64, 1.0 / 12.0, 60), (0.15, 0.5, 12), (0.0, 0.1, 10)] {
+        let cap = if a == 0.0 {
+            steps
+        } else {
+            (0.184 / (a * dt)).ceil() as isize
+        };
+        let mut mass = vec![1.0];
+        for level in 0..steps {
+            let width = level.min(cap);
+            let next_width = (level + 1).min(cap);
+            let mut next = vec![0.0; (2 * next_width + 1) as usize];
+            for j in -width..=width {
+                let row = black_karasinski_transition(a, dt, j, cap).unwrap();
+                assert!(row.iter().all(|(_, p)| *p >= 0.0 && p.is_finite()));
+                assert!((row.iter().map(|(_, p)| p).sum::<f64>() - 1.0).abs() < 1e-14);
+                let mean = j as f64 * (1.0 - a * dt);
+                let actual = row.iter().map(|(k, p)| *k as f64 * p).sum::<f64>();
+                let variance = row
+                    .iter()
+                    .map(|(k, p)| (*k as f64 - mean).powi(2) * p)
+                    .sum::<f64>();
+                assert!((actual - mean).abs() < 2e-14);
+                assert!((variance - 1.0 / 3.0).abs() < 2e-14);
+                if j.abs() < cap {
+                    assert_eq!(row.map(|(k, _)| k), [j + 1, j, j - 1]);
+                }
+                for (k, p) in row {
+                    assert!(k.abs() <= next_width);
+                    next[(k + next_width) as usize] += mass[(j + width) as usize] * p;
+                }
+            }
+            assert!(next.iter().all(|q| *q >= 0.0));
+            assert!((next.iter().sum::<f64>() - 1.0).abs() < 3e-14);
+            mass = next;
+        }
+    }
+    assert_eq!(
+        black_karasinski_transition(5.0, 1.0, 1, 1),
+        Err(CallableBondError::InadmissibleGrid)
+    );
+    let mut s = BlackKarasinskiCallableFrnSpec {
+        face_amount: 100.0,
+        quoted_margin: 0.0,
+        cap_rate: 1.0,
+        floor_rate: 0.0,
+        maturity: 1.0,
+        coupon_steps: 12,
+        mean_reversion: 0.05,
+        log_rate_vol: 0.0,
+        flat_zero_rate: 0.03,
+        call_price: 100.0,
+        first_call_time: 2.0,
+        target_market_price: 100.0,
+        smoothing_eps: 1e-4,
+    };
+    let straight = try_black_karasinski_frn_prices(&s, 0.0).unwrap().2;
+    let expected = 100.0 * (-0.03_f64).exp()
+        + (1..=12)
+            .map(|i| 0.25 * (-0.03 * i as f64 / 12.0).exp())
+            .sum::<f64>();
+    assert!((straight - expected).abs() < 1e-10);
+    s.mean_reversion = 50.0;
+    assert_eq!(
+        try_black_karasinski_frn_prices(&s, 0.0),
+        Err(CallableBondError::InadmissibleGrid)
+    );
+    let a = Dual2::<1>::variable(0.15, 0);
+    for j in [-3, -2, 0, 2, 3] {
+        let row = black_karasinski_transition(a, 0.5, j, 3).unwrap();
+        let mean = (Dual2::one() - a * 0.5) * j as f64;
+        let first = row
+            .iter()
+            .fold(Dual2::zero(), |sum, (k, p)| sum + *p * *k as f64);
+        let variance = row.iter().fold(Dual2::zero(), |sum, (k, p)| {
+            let centered = Dual2::from_f64(*k as f64) - mean;
+            sum + *p * centered * centered
+        });
+        assert!((first.d1[0] + j as f64 * 0.5).abs() < 1e-14);
+        assert!(first.d2[0][0].abs() < 1e-14);
+        assert!(variance.d1[0].abs() < 1e-14 && variance.d2[0][0].abs() < 1e-14);
+    }
+}
+
+#[test]
+fn callable_terminal_exercise_preserves_coupon_phase_and_schedule_precedence() {
+    let mut b = CallableFixedRateBond {
+        face_amount: 100.0,
+        coupon_rate: 0.1,
+        coupon_times: vec![0.96, 1.0],
+        maturity: 1.0,
+        schedule: vec![],
+    };
+    for time in [0.96, 1.0] {
+        for (is_call, strike, terminal) in [(true, 90.0, 100.0), (false, 120.0, 130.0)] {
+            b.schedule = vec![BondCallability {
+                exercise_time: time,
+                clean_strike: strike,
+                is_call,
+            }];
+            let price = b.try_tree_callable_bond_price(0.03, 0.02, 0.0, 10).unwrap();
+            assert!((price - terminal * (-0.03_f64).exp()).abs() < 1e-11);
+        }
+    }
+    b.schedule.push(BondCallability {
+        exercise_time: 1.0,
+        clean_strike: 90.0,
+        is_call: true,
+    });
+    assert!((b.tree_callable_bond_price(0.0, 0.0, 0.0, 10) - 100.0).abs() < 1e-12);
+    b.schedule.reverse();
+    assert!((b.tree_callable_bond_price(0.0, 0.0, 0.0, 10) - 130.0).abs() < 1e-12);
+    for time in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
+        b.schedule[0].exercise_time = time;
+        assert!(b.try_tree_callable_bond_price(0.0, 0.0, 0.0, 10).is_err());
+    }
+    b.maturity = 0.0;
+    b.coupon_times.clear();
+    b.schedule = vec![BondCallability {
+        exercise_time: 0.0,
+        clean_strike: 120.0,
+        is_call: false,
+    }];
+    assert_eq!(b.try_tree_callable_bond_price(0.0, 0.0, 0.0, 0), Ok(120.0));
+    assert!(std::panic::catch_unwind(|| b.solve_callable_bond_oas(120.0, 0.0, 0.0, 0)).is_err());
+}
+
+#[test]
+fn callable_oas_expands_brackets_checks_residuals_and_preserves_ift_jets() {
+    fn spec<T: Real>(target: T) -> CallableBondOasSpec<T> {
+        CallableBondOasSpec {
+            market_dirty_price: target,
+            face_amount: T::from_f64(100.0),
+            coupon_rate: T::zero(),
+            payment_times: vec![1.0],
+            call_price: None,
+            put_price: None,
+            short_rate: T::zero(),
+            short_rate_vol: T::zero(),
+            tree_steps: 4,
+            smoothing_eps: 1e-8,
+        }
+    }
+    for target in [1.0, 10_000.0] {
+        let s = spec(target);
+        let report = try_analyze_callable_bond_oas_ad(&s).unwrap();
+        assert!((report.oas - (100.0 / target).ln()).abs() < 1e-10);
+        assert!(
+            (price_callable_tree_generic(&s, report.oas).0 - target).abs()
+                <= 1e-6 * target.max(1.0)
+        );
+    }
+    let ad = try_analyze_callable_bond_oas_ad(&spec(Dual2::<1>::variable(1.0, 0)))
+        .unwrap()
+        .oas;
+    assert!((ad.d1[0] + 1.0).abs() < 1e-8);
+    assert!((ad.d2[0][0] - 1.0).abs() < 3e-5);
+    for target in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(try_analyze_callable_bond_oas_ad(&spec(target)).is_err());
+    }
+    let mut impossible = spec(1.0);
+    impossible.face_amount = 0.0;
+    assert!(try_analyze_callable_bond_oas_ad(&impossible).is_err());
+    impossible.payment_times.clear();
+    assert!(try_analyze_callable_bond_oas_ad(&impossible).is_err());
+}
+
+#[test]
+fn coupon_annuities_preserve_zero_negative_rates_and_dual2_limits() {
+    fn coupon<T: Real>(rate: T) -> T {
+        evaluate_despiegeleer_mandatory_convertible_decs_and_percs(
+            &DeSpiegeleerMandatoryConvertibleDecsSpec {
+                par_amount: T::from_f64(100.0),
+                spot_price: T::from_f64(100.0),
+                lower_strike_kl: T::from_f64(90.0),
+                upper_strike_ku: T::from_f64(110.0),
+                decs_coupon_rate: T::from_f64(0.05),
+                risk_free_rate: rate,
+                credit_spread: T::zero(),
+                dividend_yield: T::zero(),
+                lower_strike_vol: T::from_f64(0.2),
+                upper_strike_vol: T::from_f64(0.2),
+                maturity_years: T::from_f64(2.0),
+            },
+        )
+        .fixed_coupon_strip_pv
+    }
+    let jet = coupon(Dual2::<1>::variable(0.0, 0));
+    assert_eq!(jet.val, 10.0);
+    assert_eq!(jet.d1[0], -10.0);
+    assert!((jet.d2[0][0] - 40.0 / 3.0).abs() < 1e-13);
+    for r in [-0.1_f64, -1e-8, 1e-8, 0.1] {
+        assert!((coupon(r) - 5.0 * -(-2.0 * r).exp_m1() / r).abs() < 1e-12);
+    }
+    let zero = Dual2::<1>::variable(0.0, 0);
+    let free = evaluate_fabozzi_tuckman_effective_duration_and_convexity_oas(
+        &FabozziEffectiveDurationOasSpec {
+            benchmark_yield_y0: zero,
+            option_adjusted_spread_oas: Dual2::zero(),
+            coupon_rate_c: Dual2::from_f64(0.05),
+            call_price_k: Dual2::from_f64(110.0),
+            bond_price_volatility_sigma: Dual2::from_f64(0.1),
+            parallel_yield_shift_dy: Dual2::from_f64(0.001),
+            maturity_years_t: Dual2::from_f64(2.0),
+        },
+    )
+    .option_free_bond_price;
+    assert!((free.val - 110.0).abs() < 1e-12);
+    assert!((free.d1[0] + 210.0).abs() < 1e-12);
+    assert!((free.d2[0][0] - (400.0 + 40.0 / 3.0)).abs() < 1e-12);
+    for (r, spread) in [(0.0, 0.0), (-0.01, 0.01), (-0.02, 0.01)] {
+        let floor = evaluate_tsiveriotis_fernandes_split_discount_convertible(
+            &TsiveriotisFernandesSplitConvertibleSpec {
+                stock_price_s0: 100.0,
+                conversion_ratio_cr: 1.0,
+                par_redemption_value: 100.0,
+                annual_coupon_rate_c: 0.05,
+                risk_free_rate_r: r,
+                credit_spread_sc: spread,
+                dividend_yield_q: 0.0,
+                equity_volatility_sigma: 0.2,
+                maturity_years_t: 2.0,
+            },
+        )
+        .risky_straight_bond_floor;
+        let rate: f64 = r + spread;
+        let integral = if rate == 0.0 {
+            2.0
+        } else {
+            -(-rate * 2.0).exp_m1() / rate
+        };
+        assert!((floor - 100.0 * (-rate * 2.0).exp() - 5.0 * integral).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn checked_tf_and_coco_reject_invalid_financial_inputs_before_terminal_shortcuts() {
+    let base = notice_bond(10.0);
+    let mutations: [fn(&mut ConvertibleBondSpec<f64>); 12] = [
+        |s| s.spot = -1.0,
+        |s| s.spot = f64::NAN,
+        |s| s.face_value = -1.0,
+        |s| s.conversion_ratio = -1.0,
+        |s| s.coupon_rate = -0.01,
+        |s| s.credit_spread = -0.01,
+        |s| s.vol = -0.1,
+        |s| s.rate = f64::INFINITY,
+        |s| s.div_yield = f64::NAN,
+        |s| s.maturity = -1.0,
+        |s| s.call_price = Some(-1.0),
+        |s| s.put_price = Some(f64::NAN),
+    ];
+    for mutate in mutations {
+        let mut s = base.clone();
+        mutate(&mut s);
+        assert!(try_price_convertible_bond_tf(&s, 10).is_err());
+        assert!(std::panic::catch_unwind(|| price_convertible_bond_tf(&s, 10)).is_err());
+    }
+    assert!(try_price_convertible_bond_tf(&base, 0).is_err());
+    assert!(try_price_convertible_bond_tf(&base, usize::MAX).is_err());
+    let equity = ConvertibleBondSpec {
+        face_value: 0.0,
+        coupon_rate: 0.0,
+        maturity: 0.0,
+        ..base
+    };
+    assert_eq!(
+        try_price_convertible_bond_tf(&equity, 0).unwrap(),
+        (100.0, 0.0)
+    );
+    let mut coco = CocoBondSpec {
+        face_value: 100.0,
+        coupon_rate: 0.0,
+        coupon_times: vec![],
+        maturity: 1.0,
+        rate: 0.0,
+        credit_spread: 0.0,
+        spot: 40.0,
+        trigger_barrier: 50.0,
+        div_yield: 0.0,
+        eq_vol: 0.2,
+        trigger_payoff: CocoTriggerPayoff::WriteDown {
+            recovery_fraction: 0.4,
+        },
+    };
+    for recovery in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
+        coco.trigger_payoff = CocoTriggerPayoff::WriteDown {
+            recovery_fraction: recovery,
+        };
+        assert!(try_price_coco_bond_ds(&coco).is_err());
+        assert!(std::panic::catch_unwind(|| price_coco_bond_ds(&coco)).is_err());
+    }
+    coco.trigger_payoff = CocoTriggerPayoff::WriteDown {
+        recovery_fraction: 0.4,
+    };
+    let mutations: [fn(&mut CocoBondSpec<f64>); 8] = [
+        |s| s.trigger_barrier = 0.0,
+        |s| s.spot = 0.0,
+        |s| s.eq_vol = -0.1,
+        |s| s.credit_spread = -0.1,
+        |s| s.face_value = -1.0,
+        |s| s.maturity = -1.0,
+        |s| s.coupon_times = vec![1.1],
+        |s| {
+            s.trigger_payoff = CocoTriggerPayoff::EquityConversion {
+                conversion_price: 0.0,
+            }
+        },
+    ];
+    for mutate in mutations {
+        let mut s = coco.clone();
+        mutate(&mut s);
+        assert!(try_price_coco_bond_ds(&s).is_err());
+    }
+    coco.maturity = 0.0;
+    assert_eq!(try_price_coco_bond_ds(&coco).unwrap().dirty_price, 40.0);
+    coco.spot = 100.0;
+    assert_eq!(try_price_coco_bond_ds(&coco).unwrap().dirty_price, 100.0);
+    coco.face_value = 0.0;
+    assert_eq!(try_price_coco_bond_ds(&coco).unwrap().dirty_price, 0.0);
 }

@@ -19,12 +19,42 @@ pub struct ConvertibleBondSpec<T: Real> {
 /// TF lattice with clean call/put strikes; conversion forfeits the current coupon.
 /// Refines inadmissible CRR grids; panics if more than 4096 steps are required.
 pub fn price_convertible_bond_tf<T: Real>(s: &ConvertibleBondSpec<T>, steps: usize) -> (T, T) {
-    validate_coupon_times(&s.coupon_times, s.maturity);
+    try_price_convertible_bond_tf(s, steps).expect("invalid TF convertible")
+}
+
+pub fn try_price_convertible_bond_tf<T: Real>(
+    s: &ConvertibleBondSpec<T>,
+    steps: usize,
+) -> Result<(T, T), ConvertibleBondError> {
+    check_coupon_times(s.coupon_times.iter().map(|t| t.val()), s.maturity.val())?;
+    if !s.spot.val().is_finite()
+        || s.spot.val() <= 0.0
+        || [s.rate, s.div_yield].iter().any(|x| !x.val().is_finite())
+        || [
+            s.face_value,
+            s.conversion_ratio,
+            s.coupon_rate,
+            s.credit_spread,
+            s.vol,
+        ]
+        .into_iter()
+        .chain(s.call_price)
+        .chain(s.put_price)
+        .any(|x| !x.val().is_finite() || x.val() < 0.0)
+        || (s.maturity.val() > 0.0 && !(1..=4096).contains(&steps))
+    {
+        return Err(ConvertibleBondError::InvalidInput(
+            "TF financial inputs or step count",
+        ));
+    }
     if s.maturity.val() == 0.0 {
         let [value, cash] = tf_redemption(s.conversion_ratio * s.spot, s.face_value);
-        return (value, cash);
+        if !value.val().is_finite() {
+            return Err(ConvertibleBondError::NonFiniteValue);
+        }
+        return Ok((value, cash));
     }
-    let (n, u, d, p) = refined_crr_step(s.rate - s.div_yield, s.vol, s.maturity, steps);
+    let (n, u, d, p) = try_refined_crr_step(s.rate - s.div_yield, s.vol, s.maturity, steps)?;
     let dt = s.maturity / n as f64;
     let (df_rf, df_credit) = tf_step_discounts(s.rate, s.credit_spread, dt);
     let u_pows: Vec<T> = (0..=n).map(|m| u.powf(m as f64)).collect();
@@ -98,7 +128,10 @@ pub fn price_convertible_bond_tf<T: Real>(s: &ConvertibleBondSpec<T>, steps: usi
             b[i] = bb;
         }
     }
-    (v[0], b[0])
+    if !v[0].val().is_finite() || !b[0].val().is_finite() {
+        return Err(ConvertibleBondError::NonFiniteValue);
+    }
+    Ok((v[0], b[0]))
 }
 pub fn convertible_bond_greeks_dual4(
     s: &ConvertibleBondSpec<f64>,
@@ -420,8 +453,7 @@ pub fn evaluate_koziol_asquith_fasb_strategic_convertible<T: Real>(
             .max_val(T::from_f64(1e-10))
             .pow(T::one() / beta.max_val(T::from_f64(1e-10)));
     let wedge = (coop - pre).abs();
-    let annuity = (T::one() - (-s.risk_free_rate * s.maturity).exp())
-        / s.risk_free_rate.max_val(T::from_f64(1e-10));
+    let annuity = annuity(s.risk_free_rate, s.maturity);
     let tax_adv = (s.dividend_yield * s.base_conversion_ratio * s.stock_price
         - (T::one() - s.corporate_tax_rate) * s.coupon_rate * s.debt_face_value)
         * annuity;
@@ -879,8 +911,7 @@ pub fn evaluate_despiegeleer_mandatory_convertible_decs_and_percs<T: Real>(
     let s_df_q = s.spot_price * df_q;
     let df_r = (-s.risk_free_rate * s.maturity_years).exp();
     let r_minus_q = s.risk_free_rate - s.dividend_yield;
-    let coup = s.decs_coupon_rate * s.par_amount * (T::one() - (-z * s.maturity_years).exp())
-        / z.max_val(T::from_f64(1e-12));
+    let coup = s.decs_coupon_rate * s.par_amount * annuity(z, s.maturity_years);
     let fwd = nmax * s_df_q;
     let call = |k: T, v: T| {
         let d1 = ((s.spot_price / k).ln()
@@ -1135,7 +1166,8 @@ pub fn evaluate_tsiveriotis_fernandes_split_discount_convertible<T: Real>(
     let par = spec.par_redemption_value.max_val(T::from_f64(10.0));
     let c = spec.annual_coupon_rate_c.max_val(T::zero());
     let r = spec.risk_free_rate_r;
-    let sc = spec.credit_spread_sc.max_val(T::from_f64(1e-4));
+    let sc = spec.credit_spread_sc;
+    assert_nonnegative([sc], "finite nonnegative credit spread required");
     let q = spec.dividend_yield_q;
     let sig = spec.equity_volatility_sigma.max_val(T::from_f64(0.05));
     let t = spec.maturity_years_t.max_val(T::from_f64(0.25));
@@ -1143,7 +1175,7 @@ pub fn evaluate_tsiveriotis_fernandes_split_discount_convertible<T: Real>(
     let parity = cr * s0;
     let r_risky = r + sc;
     let df_risky = (-r_risky * t).exp();
-    let coupon_pv_risky = par * c * (T::one() - df_risky) / r_risky.max_val(T::from_f64(1e-4));
+    let coupon_pv_risky = par * c * annuity(r_risky, t);
     let bond_floor = coupon_pv_risky + par * df_risky;
 
     let k_conv = par / cr;
@@ -3252,29 +3284,41 @@ pub fn step_up_convertible_greeks_dual6(
 
 // Grid selection uses primal inputs; derivatives are conditional on this grid.
 fn refined_crr_step<T: Real>(carry: T, vol: T, maturity: T, steps: usize) -> (usize, T, T, T) {
-    assert!(
-        carry.val().is_finite()
-            && vol.val().is_finite()
-            && vol.val() >= 0.0
-            && maturity.val().is_finite()
-            && maturity.val() >= 0.0,
-        "finite carry, nonnegative volatility and maturity required"
-    );
+    try_refined_crr_step(carry, vol, maturity, steps).expect("invalid CRR grid")
+}
+
+fn try_refined_crr_step<T: Real>(
+    carry: T,
+    vol: T,
+    maturity: T,
+    steps: usize,
+) -> Result<(usize, T, T, T), ConvertibleBondError> {
+    if !carry.val().is_finite()
+        || !vol.val().is_finite()
+        || vol.val() < 0.0
+        || !maturity.val().is_finite()
+        || maturity.val() < 0.0
+        || steps > 4096
+    {
+        return Err(ConvertibleBondError::InvalidInput(
+            "CRR inputs or grid exceeds 4096 steps",
+        ));
+    }
     let sigma = if vol.val().abs() < 1e-14 {
         T::zero()
     } else {
         vol
     };
     let mut n = steps.max(1);
-    assert!(n <= 4096, "CRR grid exceeds 4096 steps");
     let admissible = |p: T| p.val().is_finite() && p.val() > 0.0 && p.val() < 1.0;
     let mut step = crr_step(carry, sigma, maturity / n as f64);
     if !admissible(step.2) {
         let required = (maturity.val() * (carry.val() / sigma.val()).powi(2)).ceil();
-        assert!(
-            required.is_finite() && required < 4096.0,
-            "CRR refinement exceeds 4096 steps"
-        );
+        if !required.is_finite() || required >= 4096.0 {
+            return Err(ConvertibleBondError::InvalidInput(
+                "CRR refinement exceeds 4096 steps",
+            ));
+        }
         n = n.max(required as usize + 1);
         step = crr_step(carry, sigma, maturity / n as f64);
         // Roundoff can put the sufficient mathematical bound on an endpoint.
@@ -3282,12 +3326,13 @@ fn refined_crr_step<T: Real>(carry: T, vol: T, maturity: T, steps: usize) -> (us
             n += 1;
             step = crr_step(carry, sigma, maturity / n as f64);
         }
-        assert!(
-            admissible(step.2),
-            "CRR probability must be strictly between zero and one"
-        );
+        if !admissible(step.2) {
+            return Err(ConvertibleBondError::InvalidInput(
+                "inadmissible CRR probability",
+            ));
+        }
     }
-    (n, step.0, step.1, step.2)
+    Ok((n, step.0, step.1, step.2))
 }
 
 fn crr_step<T: Real>(carry: T, vol: T, dt: T) -> (T, T, T) {
@@ -3367,14 +3412,29 @@ pub(crate) fn ex_coupon_accrued_interest<T: Real>(
 }
 
 pub(crate) fn validate_coupon_times<T: Real>(times: &[T], maturity: T) {
+    check_coupon_times(times.iter().map(|t| t.val()), maturity.val())
+        .expect("invalid coupon schedule");
+}
+
+pub(crate) fn check_coupon_times(
+    times: impl IntoIterator<Item = f64>,
+    maturity: f64,
+) -> Result<(), ConvertibleBondError> {
+    if !maturity.is_finite() || maturity < 0.0 {
+        return Err(ConvertibleBondError::InvalidInput(
+            "nonnegative finite maturity required",
+        ));
+    }
     let mut previous = 0.0;
     for time in times {
-        assert!(
-            time.val().is_finite() && time.val() > previous && time.val() <= maturity.val(),
-            "coupon dates must increase within maturity"
-        );
-        previous = time.val();
+        if !time.is_finite() || time <= previous || time > maturity {
+            return Err(ConvertibleBondError::InvalidInput(
+                "coupon dates must increase within maturity",
+            ));
+        }
+        previous = time;
     }
+    Ok(())
 }
 
 pub(crate) fn assert_positive<T: Real>(values: impl IntoIterator<Item = T>, message: &str) {
@@ -4941,10 +5001,14 @@ pub enum ConvertibleBondError {
 }
 
 // Integral of exp(-rate * t), with its AD derivative intact at rate = 0.
-fn discounted_time<T: Real>(rate: T, time: f64) -> T {
+pub(crate) fn annuity<T: Real>(rate: T, time: T) -> T {
     let z = rate * time;
-    if z.val().abs() < 1e-5 {
-        (T::one() - z * 0.5 + z * z / 6.0 - z * z * z / 24.0) * time
+    if z.val().abs() < 1e-3 {
+        (T::one()
+            + z * (-T::from_f64(0.5)
+                + z * (T::from_f64(1.0 / 6.0)
+                    + z * (-T::from_f64(1.0 / 24.0) + z * (T::from_f64(1.0 / 120.0) - z / 720.0)))))
+            * time
     } else {
         (T::one() - (-z).exp()) / rate
     }
@@ -5030,7 +5094,7 @@ impl<T: Real> JumpDistributionSpec<T> {
                         } else {
                             (
                                 (-lo).exp() * (1.0 - (-width).exp()),
-                                (discounted_time(alpha, width) / (1.0 - (-width).exp())).ln(),
+                                (annuity(alpha, T::from_f64(width)) / (1.0 - (-width).exp())).ln(),
                             )
                         };
                         nodes.push((
@@ -5374,7 +5438,7 @@ fn jump_convertible_solve<T: Real>(
             for (value, &hazard) in values.iter_mut().zip(hazards) {
                 let rate = spec.risk_free_rate + hazard;
                 let discount = (-rate * (h * 0.5)).exp();
-                let source = recovery * (hazard * discounted_time(rate, h * 0.5));
+                let source = recovery * (hazard * annuity(rate, T::from_f64(h * 0.5)));
                 value[0] *= equity_discount;
                 for component in &mut value[1..] {
                     *component = *component * discount + source;

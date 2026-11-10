@@ -355,6 +355,49 @@ fn bates_cf<T: Real>(
     let kappa = inv.kappa;
     let sigv = inv.sigv;
     let iu = Cx::new(-u.im, u.re);
+    if sigv.val().abs() < 1e-5 {
+        // Riccati form avoids the closed form's sigma_v^-2 cancellation and
+        // retains volatility/correlation jets in the deterministic-variance limit.
+        let forcing = iu.add(u.mul(u)).scale(T::from_f64(-0.5));
+        let linear = iu.scale(s.rho * sigv).sub(Cx::new(kappa, T::zero()));
+        let rhs = |d: Cx<T>| {
+            forcing
+                .add(linear.mul(d))
+                .add(d.mul(d).scale(sigv * sigv * 0.5))
+        };
+        let steps = 256_usize.max((kappa.val() * t.val() * 32.0).ceil() as usize);
+        let dt = t / steps as f64;
+        let mut d = Cx::new(T::zero(), T::zero());
+        let mut a = d;
+        for _ in 0..steps {
+            let k1 = rhs(d);
+            let d2 = d.add(k1.scale(dt * 0.5));
+            let k2 = rhs(d2);
+            let d3 = d.add(k2.scale(dt * 0.5));
+            let k3 = rhs(d3);
+            let d4 = d.add(k3.scale(dt));
+            let k4 = rhs(d4);
+            a = a.add(
+                d.add(d2.scale(T::from_f64(2.0)))
+                    .add(d3.scale(T::from_f64(2.0)))
+                    .add(d4)
+                    .scale(kappa * s.theta * dt / 6.0),
+            );
+            d = d.add(
+                k1.add(k2.scale(T::from_f64(2.0)))
+                    .add(k3.scale(T::from_f64(2.0)))
+                    .add(k4)
+                    .scale(dt / 6.0),
+            );
+        }
+        let jump = iu
+            .scale(s.jump_mean_mu_j)
+            .add(u.mul(u).scale(-inv.half_sigj2))
+            .exp()
+            .sub(Cx::new(T::one(), T::zero()))
+            .scale(lambda * t);
+        return iu.scale(drift_x).add(a).add(d.scale(s.v0)).add(jump).exp();
+    }
     let ku = Cx::new(kappa, T::zero()).sub(Cx::new(T::zero(), s.rho * sigv).mul(u));
     let d = ku.mul(ku).add(iu.add(u.mul(u)).scale(sigv * sigv)).sqrt();
     let g = ku.sub(d).div(ku.add(d));
@@ -381,18 +424,109 @@ fn bates_cf<T: Real>(
         .add(Cx::new(lambda * t, T::zero()).mul(jump_arg.sub(one)));
     exponent.exp()
 }
+
+// K(z,t)=A(z,t)+v0 D(z,t). Ordinary z coefficients through degree four obey
+// D'=(z²-z)/2+(rho*sigma*z-kappa)D+sigma²D²/2, A'=kappa*theta*D.
+// Step-doubled RK4 controls integration error without finite differences of a CF.
+fn bates_heston_log_cumulants<T: Real>(s: &ContTankovBatesSvjPideSpec<T>) -> [T; 4] {
+    let scale = s.kappa.val() * s.maturity.val();
+    assert!(
+        scale.is_finite() && scale <= 512.0,
+        "Bates cumulant time scale too large"
+    );
+    let rhs = |state: [T; 8]| {
+        let mut out = [T::zero(); 8];
+        for n in 0..4 {
+            out[n] = -s.kappa * state[n];
+            if n == 0 {
+                out[n] -= T::from_f64(0.5);
+            }
+            if n == 1 {
+                out[n] += T::from_f64(0.5);
+            }
+            if n > 0 {
+                out[n] += s.rho * s.sigma_v * state[n - 1];
+                for j in 0..n {
+                    out[n] += s.sigma_v * s.sigma_v * state[j] * state[n - 1 - j] * 0.5;
+                }
+            }
+            out[n + 4] = s.kappa * s.theta * state[n];
+        }
+        out
+    };
+    let integrate = |steps: usize| {
+        let dt = s.maturity / steps as f64;
+        let mut state = [T::zero(); 8];
+        for _ in 0..steps {
+            let a = rhs(state);
+            let b = rhs(std::array::from_fn(|i| state[i] + dt * a[i] * 0.5));
+            let c = rhs(std::array::from_fn(|i| state[i] + dt * b[i] * 0.5));
+            let d = rhs(std::array::from_fn(|i| state[i] + dt * c[i]));
+            for i in 0..8 {
+                state[i] += dt * (a[i] + b[i] * 2.0 + c[i] * 2.0 + d[i]) / 6.0;
+            }
+        }
+        std::array::from_fn::<_, 4, _>(|i| {
+            (state[i + 4] + s.v0 * state[i]) * [1.0, 2.0, 6.0, 24.0][i]
+        })
+    };
+    let mut steps = 256_usize.max((scale * 32.0).ceil() as usize);
+    let mut coarse = integrate(steps);
+    loop {
+        steps *= 2;
+        assert!(steps <= 131_072, "Bates Riccati cumulants did not converge");
+        let fine = integrate(steps);
+        assert!(
+            fine.iter().all(|x| x.val().is_finite()),
+            "non-finite Bates cumulants"
+        );
+        if (0..4)
+            .all(|i| (fine[i].val() - coarse[i].val()).abs() <= 1e-13 * (1.0 + fine[i].val().abs()))
+        {
+            return std::array::from_fn(|i| fine[i] + (fine[i] - coarse[i]) / 15.0);
+        }
+        coarse = fine;
+    }
+}
+
 pub fn evaluate_cont_tankov_bates_svj_characteristic_and_pide<T: Real>(
     s: &ContTankovBatesSvjPideSpec<T>,
 ) -> ContTankovBatesSvjPideReport<T> {
-    let t = s.maturity.max_val(T::from_f64(1e-8));
-    let kappa = s.kappa.max_val(T::from_f64(1e-8));
-    let sigv = s.sigma_v.max_val(T::from_f64(1e-8));
+    assert!(
+        [
+            s.maturity,
+            s.v0,
+            s.kappa,
+            s.theta,
+            s.sigma_v,
+            s.jump_intensity_lambda,
+            s.jump_std_sigma_j
+        ]
+        .iter()
+        .all(|x| x.val().is_finite() && x.val() >= 0.0)
+            && [s.spot, s.strike]
+                .iter()
+                .all(|x| x.val().is_finite() && x.val() > 0.0)
+            && [s.risk_free_rate, s.dividend_yield, s.jump_mean_mu_j]
+                .iter()
+                .all(|x| x.val().is_finite())
+            && (-1.0..=1.0).contains(&s.rho.val()),
+        "invalid Bates inputs"
+    );
+    let heston_cumulants = bates_heston_log_cumulants(s);
+    let t = s.maturity;
+    let kappa = s.kappa;
+    let sigv = s.sigma_v;
     let bates_inv = BatesInvariants {
         t,
         kappa,
         sigv,
         sigv_sq: sigv * sigv,
-        a_coeff: s.kappa * s.theta / (sigv * sigv),
+        a_coeff: if sigv.val().abs() < 1e-5 {
+            T::zero()
+        } else {
+            s.kappa * s.theta / (sigv * sigv)
+        },
         half_sigj2: T::from_f64(0.5) * s.jump_std_sigma_j * s.jump_std_sigma_j,
         spot_ln: s.spot.ln(),
         rate_minus_div: s.risk_free_rate - s.dividend_yield,
@@ -439,15 +573,15 @@ pub fn evaluate_cont_tankov_bates_svj_characteristic_and_pide<T: Real>(
     let disc_s = s.spot * (-s.dividend_yield * t).exp();
     let disc_k = s.strike * (-s.risk_free_rate * t).exp();
     let price = |lambda: T| -> (T, T) {
+        if t.val() == 0.0 {
+            return (
+                (s.spot - s.strike).max_val(T::zero()),
+                (s.strike - s.spot).max_val(T::zero()),
+            );
+        }
         let omega = lambda * bates_inv.jump_exp - lambda;
         let drift_x = bates_inv.spot_ln + (bates_inv.rate_minus_div - omega) * bates_inv.t;
-        let phi_mi = bates_cf(
-            s,
-            &bates_inv,
-            drift_x,
-            Cx::new(T::zero(), T::from_f64(-1.0)),
-            lambda,
-        );
+        let phi_mi = Cx::new(s.spot * (bates_inv.rate_minus_div * t).exp(), T::zero());
         let mut p1 = T::from_f64(0.5);
         let mut p2 = T::from_f64(0.5);
         let nseg = 4usize;
@@ -488,27 +622,24 @@ pub fn evaluate_cont_tankov_bates_svj_characteristic_and_pide<T: Real>(
     let (pure_call, _) = price(T::zero());
     let omega = s.jump_intensity_lambda
         * ((s.jump_mean_mu_j + s.jump_std_sigma_j * s.jump_std_sigma_j * 0.5).exp() - 1.0);
-    let bar_v = s.theta + (s.v0 - s.theta) * (T::one() - (-kappa * t).exp()) / (kappa * t);
-    let c1 = (s.risk_free_rate - s.dividend_yield - omega - bar_v / 2.0) * t
+    let c1 = heston_cumulants[0]
+        + (s.risk_free_rate - s.dividend_yield - omega) * t
         + s.jump_intensity_lambda * s.jump_mean_mu_j * t;
-    let c2 = (bar_v
+    let c2 = heston_cumulants[1]
         + s.jump_intensity_lambda
-            * (s.jump_std_sigma_j * s.jump_std_sigma_j + s.jump_mean_mu_j * s.jump_mean_mu_j))
-        * t;
+            * (s.jump_std_sigma_j * s.jump_std_sigma_j + s.jump_mean_mu_j * s.jump_mean_mu_j)
+            * t;
     let mu2 = s.jump_mean_mu_j * s.jump_mean_mu_j;
     let mu3 = mu2 * s.jump_mean_mu_j;
     let mu4 = mu2 * mu2;
     let del2 = s.jump_std_sigma_j * s.jump_std_sigma_j;
     let del4 = del2 * del2;
-    let c3 = (s.rho * s.sigma_v / kappa * bar_v
-        + s.jump_intensity_lambda * (mu3 + T::from_f64(3.0) * s.jump_mean_mu_j * del2))
-        * t;
-    let c4 = (s.sigma_v * s.sigma_v / (kappa * kappa)
-        * bar_v
-        * (T::one() + T::from_f64(4.0) * s.rho * s.rho)
+    let c3 = heston_cumulants[2]
+        + s.jump_intensity_lambda * (mu3 + T::from_f64(3.0) * s.jump_mean_mu_j * del2) * t;
+    let c4 = heston_cumulants[3]
         + s.jump_intensity_lambda
-            * (mu4 + T::from_f64(6.0) * mu2 * del2 + T::from_f64(3.0) * del4))
-        * t;
+            * (mu4 + T::from_f64(6.0) * mu2 * del2 + T::from_f64(3.0) * del4)
+            * t;
     ContTankovBatesSvjPideReport {
         martingale_jump_compensator_omega: omega,
         cumulant_c1_mean: c1,

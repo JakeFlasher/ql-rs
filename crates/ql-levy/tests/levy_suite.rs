@@ -939,3 +939,415 @@ fn vg_shifted_zero_nu_retains_analytic_curvature_and_one_sided_limits() {
         );
     }
 }
+
+#[test]
+fn checked_fft_rejects_grid_escape_and_keeps_black_prices_and_parity() {
+    use ql_levy::{QlError, try_carr_madan_fft_levy_price_strip as price};
+    let m = MertonJumpDiffusion {
+        sigma: 0.2,
+        lambda_j: 0.0,
+        mu_j: 0.0,
+        delta_j: 0.0,
+    };
+    for strike in [1e-300, 1e-12, 1e12, 1e300] {
+        assert!(matches!(
+            price(
+                &m,
+                100.0,
+                &[strike],
+                0.0,
+                0.0,
+                1.0,
+                OptionType::Call,
+                10,
+                1.5
+            ),
+            Err(QlError::InvalidArgument(
+                "strike outside Carr-Madan interpolation stencil"
+            ))
+        ));
+    }
+    let n = 1024.0;
+    let lambda = std::f64::consts::TAU / (n * 0.15);
+    let b = n * lambda / 2.0;
+    for (x, accepted) in [
+        (-b + 1.01 * lambda, true),
+        (-b + 0.99 * lambda, false),
+        (-b + (n - 2.01) * lambda, true),
+        (-b + (n - 1.99) * lambda, false),
+    ] {
+        assert_eq!(
+            price(
+                &m,
+                1.0,
+                &[x.exp()],
+                0.0,
+                0.0,
+                1.0,
+                OptionType::Call,
+                10,
+                1.5
+            )
+            .is_ok(),
+            accepted
+        );
+    }
+    let strikes = [60.0, 80.0, 100.0, 120.0, 150.0];
+    let calls = price(
+        &m,
+        100.0,
+        &strikes,
+        0.03,
+        0.01,
+        1.0,
+        OptionType::Call,
+        13,
+        1.5,
+    )
+    .unwrap();
+    let puts = price(
+        &m,
+        100.0,
+        &strikes,
+        0.03,
+        0.01,
+        1.0,
+        OptionType::Put,
+        13,
+        1.5,
+    )
+    .unwrap();
+    for (i, &k) in strikes.iter().enumerate() {
+        let bs = ql_vol::black_scholes_price(100.0, k, 0.2, 1.0, 0.03, 0.01, true);
+        assert!((calls[i] - bs).abs() < 1e-4, "{k}: {} {bs}", calls[i]);
+        assert!(
+            (calls[i] - puts[i] - 100.0 * (-0.01_f64).exp() + k * (-0.03_f64).exp()).abs() < 2e-14
+        );
+    }
+}
+
+#[test]
+fn checked_cos_validates_inputs_and_bounds_union_work_before_allocation() {
+    use ql_levy::{cos_levy_price, try_cos_levy_price as price};
+    let m = MertonJumpDiffusion {
+        sigma: 0.2,
+        lambda_j: 0.0,
+        mu_j: 0.0,
+        delta_j: 0.0,
+    };
+    for terms in [0, 65_537, usize::MAX] {
+        assert!(price(&m, 100.0, 200.0, 0.0, 0.0, 1.0, OptionType::Call, terms).is_err());
+    }
+    assert!(
+        std::panic::catch_unwind(|| cos_levy_price(
+            &m,
+            100.0,
+            200.0,
+            0.0,
+            0.0,
+            1.0,
+            OptionType::Call,
+            0
+        ))
+        .is_err()
+    );
+    for input in [
+        [0.0, 100.0, 0.0, 0.0, 1.0],
+        [100.0, -1.0, 0.0, 0.0, 1.0],
+        [100.0, 100.0, f64::NAN, 0.0, 1.0],
+        [100.0, 100.0, 0.0, f64::INFINITY, 1.0],
+        [100.0, 100.0, 0.0, 0.0, -1.0],
+    ] {
+        assert!(
+            price(
+                &m,
+                input[0],
+                input[1],
+                input[2],
+                input[3],
+                input[4],
+                OptionType::Call,
+                128
+            )
+            .is_err()
+        );
+    }
+    let tiny = MertonJumpDiffusion { sigma: 1e-10, ..m };
+    assert!(price(&tiny, 100.0, 200.0, 0.0, 0.0, 1.0, OptionType::Call, 128).is_err());
+    let deterministic = MertonJumpDiffusion { sigma: 0.0, ..m };
+    let expected = 100.0 * (-0.01_f64).exp() - 90.0 * (-0.03_f64).exp();
+    assert!(
+        (price(
+            &deterministic,
+            100.0,
+            90.0,
+            0.03,
+            0.01,
+            1.0,
+            OptionType::Call,
+            1
+        )
+        .unwrap()
+            - expected)
+            .abs()
+            < 1e-13
+    );
+    assert_eq!(
+        price(&m, 100.0, 90.0, 0.0, 0.0, 0.0, OptionType::Call, 0),
+        Ok(10.0)
+    );
+    assert!(
+        price(
+            &MertonJumpDiffusion { sigma: -0.1, ..m },
+            100.0,
+            90.0,
+            0.0,
+            0.0,
+            1.0,
+            OptionType::Call,
+            128
+        )
+        .is_err()
+    );
+}
+
+fn bates_spec<T: Real>(sigma: T, time: T) -> ql_levy::ContTankovBatesSvjPideSpec<T> {
+    ql_levy::ContTankovBatesSvjPideSpec {
+        spot: T::from_f64(100.0),
+        strike: T::from_f64(100.0),
+        maturity: time,
+        risk_free_rate: T::from_f64(0.03),
+        dividend_yield: T::from_f64(0.01),
+        v0: T::from_f64(0.04),
+        kappa: T::zero(),
+        theta: T::from_f64(0.04),
+        sigma_v: sigma,
+        rho: T::zero(),
+        jump_intensity_lambda: T::zero(),
+        jump_mean_mu_j: T::from_f64(-0.1),
+        jump_std_sigma_j: T::from_f64(0.25),
+    }
+}
+
+fn bates_cumulants<T: Real>(s: &ql_levy::ContTankovBatesSvjPideSpec<T>) -> [T; 4] {
+    let r = ql_levy::evaluate_cont_tankov_bates_svj_characteristic_and_pide(s);
+    assert!(r.bates_svj_call_price.val().is_finite());
+    [
+        r.cumulant_c1_mean,
+        r.cumulant_c2_variance,
+        r.cumulant_c3_skewness_term,
+        r.cumulant_c4_excess_kurtosis_term,
+    ]
+}
+
+#[test]
+fn bates_cumulants_match_integrated_cir_law_and_compound_poisson_moments() {
+    // At kappa=rho=0, log M_I(z)=v0*sqrt(2z)/sigma*tan(sigma*T*sqrt(z/2)).
+    // Substitution z=(u²-u)/2 gives independent exact log-return cumulants.
+    for t in [1e-4, 0.5, 2.0] {
+        let s = bates_spec(0.8, t);
+        let m1 = s.v0 * t;
+        let m2 = s.v0 * s.sigma_v.powi(2) * t.powi(3) / 3.0;
+        let m3 = s.v0 * s.sigma_v.powi(4) * t.powi(5) / 5.0;
+        let m4 = 17.0 / 105.0 * s.v0 * s.sigma_v.powi(6) * t.powi(7);
+        let expected = [
+            0.02 * t - m1 / 2.0,
+            m1 + m2 / 4.0,
+            -1.5 * m2 - m3 / 8.0,
+            3.0 * m2 + 1.5 * m3 + m4 / 16.0,
+        ];
+        for (a, b) in bates_cumulants(&s).into_iter().zip(expected) {
+            assert!((a - b).abs() < 2e-12, "{a} {b}");
+        }
+        let mut jumps = s;
+        jumps.jump_intensity_lambda = 0.3;
+        let mu = jumps.jump_mean_mu_j;
+        let v = jumps.jump_std_sigma_j.powi(2);
+        let jump_cumulants = [
+            mu - (mu + v / 2.0).exp_m1(),
+            mu * mu + v,
+            mu.powi(3) + 3.0 * mu * v,
+            mu.powi(4) + 6.0 * mu * mu * v + 3.0 * v * v,
+        ];
+        for (i, a) in bates_cumulants(&jumps).into_iter().enumerate() {
+            assert!((a - expected[i] - 0.3 * t * jump_cumulants[i]).abs() < 2e-12);
+        }
+    }
+    let mut s = bates_spec(0.8, 1.0);
+    s.kappa = 1.0;
+    let variance_i = 0.04
+        * 0.8_f64.powi(2)
+        * (1.0 - 2.0 * (1.0 - (-1.0_f64).exp()) + (1.0 - (-2.0_f64).exp()) / 2.0);
+    let c = bates_cumulants(&s);
+    assert!((c[1] - 0.04 - variance_i / 4.0).abs() < 1e-12);
+    assert!(c[2] < -1.5 * variance_i);
+    // Independent 90-digit differentiation of the closed Heston CGF plus jumps.
+    s.v0 = 0.07;
+    s.kappa = 1.3;
+    s.rho = -0.6;
+    s.maturity = 1.7;
+    s.jump_intensity_lambda = 0.2;
+    let reference = [
+        -0.021683098736638747,
+        0.13749767736957265,
+        -0.11058444824949331,
+        0.1831480021814126,
+    ];
+    for (a, b) in bates_cumulants(&s).into_iter().zip(reference) {
+        assert!((a - b).abs() < 3e-12, "{a} {b}");
+    }
+    s.maturity = 0.0;
+    assert_eq!(bates_cumulants(&s), [0.0; 4]);
+}
+
+#[test]
+fn bates_cumulants_retain_gaussian_limit_and_first_second_parameter_jets() {
+    type D = Dual2<2>;
+    for sigma in [0.0, 0.4] {
+        let sig = D::variable(sigma, 0);
+        let t = D::variable(0.7, 1);
+        let s = bates_spec(sig, t);
+        let m1 = t * 0.04;
+        let m2 = sig * sig * t.powf(3.0) * (0.04 / 3.0);
+        let m3 = sig.powf(4.0) * t.powf(5.0) * (0.04 / 5.0);
+        let m4 = sig.powf(6.0) * t.powf(7.0) * (0.04 * 17.0 / 105.0);
+        let expected = [
+            t * 0.02 - m1 / 2.0,
+            m1 + m2 / 4.0,
+            -m2 * 1.5 - m3 / 8.0,
+            m2 * 3.0 + m3 * 1.5 + m4 / 16.0,
+        ];
+        for (a, b) in bates_cumulants(&s).into_iter().zip(expected) {
+            assert!((a.val - b.val).abs() < 2e-12);
+            for i in 0..2 {
+                assert!((a.d1[i] - b.d1[i]).abs() < 2e-11);
+                for j in 0..2 {
+                    assert!((a.d2[i][j] - b.d2[i][j]).abs() < 2e-10, "{a:?} {b:?}");
+                }
+            }
+        }
+        if sigma == 0.0 {
+            let scalar = bates_cumulants(&bates_spec(0.0, 0.7));
+            assert_eq!(scalar[2], 0.0);
+            assert_eq!(scalar[3], 0.0);
+        }
+    }
+}
+
+#[test]
+fn cgmy_chirp_z_matches_direct_independent_spacing_quadrature_and_jets() {
+    use ql_levy::{
+        CgmyFractionalFftAndPideSpec, evaluate_cgmy_fractional_fft_and_pide as evaluate,
+        try_evaluate_cgmy_fractional_fft_and_pide as checked,
+    };
+    let mut s = CgmyFractionalFftAndPideSpec {
+        process: cgmy(1.0),
+        spot: 100.0,
+        strikes: vec![100.0 * 0.1234_f64.exp()],
+        risk_free_rate: 0.03,
+        dividend_yield: 0.01,
+        expiry: 1.0,
+        damping_alpha: 1.5,
+        fourier_step_eta: 0.1,
+        log_strike_step_lambda: 0.04,
+        small_jump_cutoff_eps: 0.01,
+    };
+    // Independent O(N) Fourier sums at the four interpolation nodes, not an FFT.
+    let direct = |s: &CgmyFractionalFftAndPideSpec<f64>| {
+        let eta = s.fourier_step_eta;
+        let lambda = s.log_strike_step_lambda;
+        let n = ((std::f64::consts::TAU / (eta * lambda)).max(256.0).ceil() as usize)
+            .next_power_of_two();
+        let b = n as f64 * lambda / 2.0;
+        let x = s.strikes[0].ln() - s.spot.ln();
+        let position = (x + b) / lambda;
+        let idx = position.floor();
+        let t = position - idx;
+        let alpha = s.damping_alpha;
+        let drift = s.risk_free_rate - s.dividend_yield + s.process.martingale_compensator();
+        let y: [f64; 4] = std::array::from_fn(|i| {
+            let k = -b + (idx + i as f64 - 1.0) * lambda;
+            let sum = (0..n)
+                .map(|j| {
+                    let u = j as f64 * eta;
+                    let (re, im) = s.process.char_exponent_shifted(u, alpha + 1.0);
+                    let amp = (-s.risk_free_rate * s.expiry
+                        + (drift * (alpha + 1.0) + re) * s.expiry)
+                        .exp();
+                    let phase = (u * drift + im) * s.expiry - u * k;
+                    let dr = alpha * alpha + alpha - u * u;
+                    let di = (2.0 * alpha + 1.0) * u;
+                    let weight = eta / 3.0
+                        * if j == 0 {
+                            1.0
+                        } else if j % 2 == 1 {
+                            4.0
+                        } else {
+                            2.0
+                        };
+                    amp * (phase.cos() * dr + phase.sin() * di) / (dr * dr + di * di) * weight
+                })
+                .sum::<f64>();
+            sum * (-alpha * k).exp() / std::f64::consts::PI
+        });
+        let c1 = (y[2] - y[0]) / 2.0;
+        let c2 = y[0] - 2.5 * y[1] + 2.0 * y[2] - 0.5 * y[3];
+        let c3 = (y[3] - y[0]) / 2.0 + 1.5 * (y[1] - y[2]);
+        s.spot * (y[1] + t * (c1 + t * (c2 + t * c3)))
+    };
+    let mut results = vec![];
+    for (eta, lambda) in [(0.1, 0.04), (0.1, 0.05), (0.6, 0.07), (0.7, 0.07)] {
+        s.fourier_step_eta = eta;
+        s.log_strike_step_lambda = lambda;
+        let actual = evaluate(&s).frft_call_prices[0];
+        assert!(
+            (actual - direct(&s)).abs() < 2e-9,
+            "{eta} {lambda}: {actual} {}",
+            direct(&s)
+        );
+        results.push(actual);
+    }
+    assert!((results[0] - results[1]).abs() > 1e-7);
+    assert!((results[2] - results[3]).abs() > 1e-7);
+    for (eta, lambda, alpha) in [
+        (0.0, 0.05, 1.5),
+        (0.1, -0.05, 1.5),
+        (0.1, 0.05, f64::NAN),
+        (0.1, 0.05, s.process.m - 1.0),
+        (1e-10, 1e-10, 1.5),
+    ] {
+        let bad = CgmyFractionalFftAndPideSpec {
+            fourier_step_eta: eta,
+            log_strike_step_lambda: lambda,
+            damping_alpha: alpha,
+            ..s.clone()
+        };
+        assert!(checked(&bad).is_err());
+    }
+    fn quote<T: Real>(rate: T) -> T {
+        evaluate(&CgmyFractionalFftAndPideSpec {
+            process: CgmyProcess {
+                sigma: T::from_f64(0.1),
+                c: T::from_f64(0.1),
+                g: T::from_f64(5.0),
+                m: T::from_f64(5.0),
+                y: T::from_f64(0.7),
+            },
+            spot: T::from_f64(100.0),
+            strikes: vec![T::from_f64(110.0)],
+            risk_free_rate: rate,
+            dividend_yield: T::zero(),
+            expiry: T::one(),
+            damping_alpha: 1.5,
+            fourier_step_eta: 0.1,
+            log_strike_step_lambda: 0.04,
+            small_jump_cutoff_eps: T::from_f64(0.01),
+        })
+        .frft_call_prices[0]
+    }
+    let ad = quote(Dual2::<1>::variable(0.03, 0));
+    let h = 1e-4;
+    let (up, mid, down) = (quote(0.03 + h), quote(0.03), quote(0.03 - h));
+    assert!((ad.d1[0] - (up - down) / (2.0 * h)).abs() < 2e-6);
+    assert!((ad.d2[0][0] - (up - 2.0 * mid + down) / (h * h)).abs() < 2e-4);
+}

@@ -115,6 +115,17 @@ impl ResolvedConvertibleBond {
         Ok(try_conversion_terms_at(self, Some(date), true)?.0)
     }
 
+    pub fn effective_conversion_settlement_lag(&self) -> Result<u32, CbContractError> {
+        let a = self.spec.spec.conversion.settlement_lag_days;
+        let b = self.spec.spec.conversion_settlement.settlement_lag_days;
+        if a != 0 && b != 0 && a != b {
+            return Err(CbContractError::UnsupportedClause(
+                "contradictory conversion settlement lags".into(),
+            ));
+        }
+        Ok(a.max(b))
+    }
+
     pub fn conversion_settlement_date(
         &self,
         conversion_date: Date,
@@ -127,10 +138,8 @@ impl ResolvedConvertibleBond {
         let adjusted = self
             .calendar
             .adjust(conversion_date, BusinessDayConvention::Following)?;
-        self.calendar.advance_business_days(
-            adjusted,
-            self.spec.spec.conversion_settlement.settlement_lag_days,
-        )
+        self.calendar
+            .advance_business_days(adjusted, self.effective_conversion_settlement_lag()?)
     }
 
     pub fn event_state_key(&self, calendar: &ChinaExchangeCalendar) -> crate::state::EventStateKey {

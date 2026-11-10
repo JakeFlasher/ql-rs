@@ -215,6 +215,18 @@ fn pow_real<T: Real>(base: T, exp: T) -> T {
     (base.max_val(T::from_f64(1e-12)).ln() * exp).exp()
 }
 
+fn sinhc<T: Real>(x: T) -> T {
+    if x.val().abs() < 1e-2 {
+        let x2 = x * x;
+        T::one()
+            + x2 * (T::from_f64(1.0 / 6.0)
+                + x2 * (T::from_f64(1.0 / 120.0)
+                    + x2 * (T::from_f64(1.0 / 5040.0) + x2 / 362880.0)))
+    } else {
+        (x.exp() - (-x).exp()) / (x * 2.0)
+    }
+}
+
 pub fn evaluate_zabr_smile<T: Real>(
     p: &ZabrParams<T>,
     forward: T,
@@ -227,18 +239,18 @@ pub fn evaluate_zabr_smile<T: Real>(
     let alpha = p.alpha.max_val(T::from_f64(1e-8));
     let beta = p.beta;
     let one_m_beta = T::one() - beta;
-    let f_mid = (f * k).sqrt();
-    let log_fk = (f / k).ln();
+    let f_mid = ((f.ln() + k.ln()) * 0.5).exp();
+    let log_fk = f.ln() - k.ln();
     let f_mid_beta = pow_real(f_mid, beta);
-    let f_mid_neg_beta = T::one() / f_mid_beta;
     let f_mid_one_m_beta = f_mid / f_mid_beta;
     let alpha_gm1 = pow_real(alpha, p.gamma - T::one());
     let alpha_gm2 = alpha_gm1 / alpha;
 
-    // CEV integral I_CEV = \int_K^F u^{-\beta} du using smooth 3rd-order expansion in log(F/K)
+    // Exact CEV distance and divided difference, smooth at beta=1 and F=K.
     let u = one_m_beta * log_fk * 0.5;
-    let sinh_over_u = T::one() + u * u / 6.0 + u * u * u * u / 120.0;
-    let i_cev = f_mid_neg_beta * (f - k) / sinh_over_u;
+    let sinh_over_u = sinhc(u);
+    let log_sinhc = sinhc(log_fk * 0.5);
+    let i_cev = f_mid_one_m_beta * log_fk * sinh_over_u;
 
     let y = alpha_gm2 * i_cev;
     let nu_tilde = (T::from_f64(2.0) - p.gamma).max_val(T::from_f64(0.05)) * p.nu * alpha_gm1;
@@ -253,7 +265,7 @@ pub fn evaluate_zabr_smile<T: Real>(
         z / x_z
     };
 
-    let f_m_over_i = f_mid_beta * sinh_over_u;
+    let f_m_over_i = f_mid_beta * log_sinhc / sinh_over_u;
     let sig_atm_n = alpha * f_mid_beta;
     let time_corr = T::one()
         + (beta * (beta - T::from_f64(2.0)) * sig_atm_n * sig_atm_n / (f_mid * f_mid * 24.0)
@@ -261,11 +273,7 @@ pub fn evaluate_zabr_smile<T: Real>(
             + (T::from_f64(2.0) - p.rho * p.rho * 3.0) * nu_tilde * nu_tilde / 24.0)
             * t;
     let normal_vol = (alpha * f_m_over_i * y_over_x * time_corr).max_val(T::from_f64(1e-8));
-    let fk_ratio = if log_fk.val().abs() < 1e-5 {
-        T::one() / f_mid
-    } else {
-        log_fk / (f - k)
-    };
+    let fk_ratio = T::one() / (f_mid * log_sinhc);
     let black_vol = (normal_vol * fk_ratio).max_val(T::from_f64(1e-8));
     let st = black_vol * t.sqrt();
     let d1 = (log_fk + black_vol * black_vol * t * 0.5) / st;

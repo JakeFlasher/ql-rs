@@ -3620,6 +3620,7 @@ pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
         benchmark_ccb_hybrid_chebyshev_surrogate(scale),
         benchmark_ccb_panel_ift_calibration(scale),
         benchmark_ccb_netting_set_surface_xva(scale),
+        benchmark_ccb_netting_set_xva_greeks_and_allocation(scale),
     ]
 }
 
@@ -27410,6 +27411,530 @@ pub fn benchmark_ccb_netting_set_surface_xva(scale: usize) -> ComparisonRow {
         || surface().cva / total_notional,
     );
     row.max_abs_diff = row.max_abs_diff.max(max_notional_error);
+    row.parity_diff = row.max_abs_diff;
+    row.parity_ok = row.max_abs_diff <= row.parity_tol;
+    row
+}
+
+/// Warm, frozen-unit-claim CSA allocation. Fits/calibration/outer sampling are excluded on both sides.
+pub fn benchmark_ccb_netting_set_xva_greeks_and_allocation(scale: usize) -> ComparisonRow {
+    use ql_portfolio::*;
+    let start = std::time::Instant::now();
+    let (base, market) = ccb_afv_benchmark_inputs();
+    let amc = ccb::LsmcConfig {
+        num_paths: 2048,
+        steps_per_year: 128,
+        basis_degree: 0,
+        antithetic_control_variate: true,
+        seed: 156,
+        ..Default::default()
+    };
+    let model = ccb::HwHazardCbModel {
+        rate_volatility: 0.0,
+        hazard_log_volatility: 0.0,
+        ..Default::default()
+    };
+    let mut prepared = Vec::new();
+    for i in 0..8 {
+        let mut spec = base.spec.spec.clone();
+        spec.id = ccb::InstrumentId::new(format!("bench-156-{i}")).unwrap();
+        spec.maturity_date = base.valuation_date.add_days(28);
+        spec.coupons.clear();
+        spec.conversion.window_start = spec.maturity_date;
+        spec.conversion.window_end = spec.maturity_date;
+        spec.face_per_unit = if i % 2 == 0 { 100.0 } else { 250.0 };
+        spec.conversion.initial_ratio = spec.face_per_unit / spec.conversion.initial_price;
+        let contract = ccb::resolve_contract(
+            spec.validate().unwrap(),
+            &base.calendar,
+            base.valuation_date,
+            None,
+        )
+        .unwrap();
+        let mut m = market.clone();
+        m.spot = 6.0;
+        m.equity_surface.as_mut().unwrap().spot = 6.0;
+        m.equity_surface.as_mut().unwrap().flat_volatility = 0.0;
+        m.credit_curve
+            .as_mut()
+            .unwrap()
+            .hazard_rates
+            .fill(0.04 + 0.02 * (i / 2) as f64);
+        prepared.push(ccb::prepare_hybrid_cb_model(&contract, &m, &model, &amc).unwrap());
+    }
+    let calibration_time = start.elapsed();
+    let last = prepared[0].times().len() - 1;
+    assert!(last >= 8);
+    let times: Vec<_> = (0..=8).map(|i| prepared[0].times()[i * last / 8]).collect();
+    let fit_start = std::time::Instant::now();
+    let surfaces: Vec<_> = prepared
+        .iter()
+        .map(|p| {
+            let trajectory = p
+                .sample_path_trajectory(
+                    ccb::HybridCbConditionalState {
+                        horizon_time: 0.0,
+                        log_spot: p.market().spot.ln(),
+                        rate_z: 0.0,
+                        hazard_y: 0.0,
+                    },
+                    1,
+                    0,
+                )
+                .unwrap();
+            let horizons = times
+                .iter()
+                .map(|&time| {
+                    let k = p.times().binary_search_by(|x| x.total_cmp(&time)).unwrap();
+                    let x = trajectory[k].state.log_spot;
+                    ccb::HybridCbHorizonRequest {
+                        horizon_time: time,
+                        bounds: [(x, x), (0.0, 0.0), (0.0, 0.0)],
+                        degrees: [0; 3],
+                    }
+                })
+                .collect();
+            ccb::fit_hybrid_cb_chebyshev_surface(
+                p,
+                &ccb::HybridCbSurfaceRequest {
+                    horizons,
+                    config: amc,
+                },
+            )
+            .unwrap()
+        })
+        .collect();
+    let fit_time = fit_start.elapsed();
+    let ids: Vec<_> = (0..16).map(|i| format!("trade-{i:02}")).collect();
+    let issuers = ["issuer-a", "issuer-b", "issuer-c", "issuer-d"];
+    let equities = ["equity-a", "equity-b", "equity-c", "equity-d"];
+    let faces: Vec<_> = (0..16)
+        .map(|i| [100.0, -70.0, 50.0, -20.0][i % 4])
+        .collect();
+    let trades: Vec<_> = (0..16)
+        .map(|i| {
+            let p = 2 * (i / 4) + i % 2;
+            ConvertibleNettingSetTradeSpec {
+                trade_id: &ids[i],
+                issuer_id: issuers[i / 4],
+                equity_id: equities[i / 4],
+                signed_face_notional: faces[i],
+                prepared: &prepared[p],
+                surface: &surfaces[p],
+                payoff: ConvertibleExposurePayoff::CbLinkedClaim,
+            }
+        })
+        .collect();
+    let factors = ConvertibleNettingFactorConfig {
+        rate_loadings: vec![],
+        issuer_loadings: issuers.iter().map(|id| (id.to_string(), vec![])).collect(),
+        equity_loadings: equities.iter().map(|id| (id.to_string(), vec![])).collect(),
+        counterparty_loadings: vec![],
+        counterparty_base_hazard: 0.12,
+        counterparty_mean_reversion: 0.4,
+        counterparty_log_volatility: 0.1,
+        counterparty_recovery: 0.4,
+        own_hazard_rate: 0.06,
+        own_recovery: 0.4,
+    };
+    let cfg = ConvertibleNettingSetXvaConfig {
+        csa: ConvertibleNettingSetCsaConfig {
+            netting_set_id: "benchmark-156",
+            counterparty_id: "cp",
+            own_entity_id: "own",
+            currency: &ccb::Currency::Cny,
+            vm_enabled: true,
+            threshold_receive: 0.0,
+            threshold_post: 0.0,
+            mta_receive: 0.0,
+            mta_post: 0.0,
+            coverage_receive: 0.4,
+            coverage_post: 0.6,
+            margin_period_of_risk_steps: 1,
+            opening_vm_received: 0.0,
+            initial_margin_received: 0.0,
+            initial_margin_posted: 0.0,
+            received_vm_reusable: true,
+        },
+        factors: &factors,
+        horizon_times: &times,
+        exposure_horizon_count: 8,
+        training_paths: 2048,
+        evaluation_paths: 1024,
+        seed: 156,
+        mark_mode: ConvertibleNettingMarkMode::SurfaceOnly,
+        conditional_lsmc: amc,
+        domain_policy: HybridAscotDomainPolicy::Clamp,
+        funding_borrow_spread: 0.015,
+        funding_lend_spread: 0.005,
+        im_funding_spread: 0.01,
+    };
+    let prepare_start = std::time::Instant::now();
+    let paths = prepare_convertible_netting_set_xva(&trades, &cfg).unwrap();
+    let outer_time = prepare_start.elapsed();
+    let mark_start = std::time::Instant::now();
+    let cached = paths.prepare_unit_claims(cfg.mark_mode).unwrap();
+    let mark_time = mark_start.elapsed();
+    let risk = NettingXvaRiskConfig {
+        factors: Vec::new(),
+        scope: NettingXvaRiskScope::ConditionalUnitClaims,
+        include_trade_marginals: true,
+        include_removals: false,
+    };
+    let optimized = || cached.evaluate_risk(&risk).unwrap();
+    let baseline = |h: f64| -> Vec<NettingXvaComponents> {
+        (0..16)
+            .map(|i| {
+                let mut up = faces.clone();
+                let mut down = faces.clone();
+                up[i] += h;
+                down[i] -= h;
+                let u = cached
+                    .evaluate_components_with_notionals(&up)
+                    .unwrap()
+                    .components();
+                let d = cached
+                    .evaluate_components_with_notionals(&down)
+                    .unwrap()
+                    .components();
+                let x: [f64; 6] = std::array::from_fn(|k| (u[k] - d[k]) / (2.0 * h));
+                NettingXvaComponents {
+                    cva: x[0],
+                    dva: x[1],
+                    fca: x[2],
+                    fba: x[3],
+                    im_funding_cost: x[4],
+                    fva: x[5],
+                }
+            })
+            .collect()
+    };
+    let fast = optimized();
+    assert_eq!(fast.allocations.len(), 16);
+    assert_eq!(fast.base.horizon_times.len(), 8);
+    assert_eq!(fast.work.bumped_full_evaluations, 0);
+    assert_eq!(fast.work.ledger_sweeps, 1);
+    let mut max_error = 0.0_f64;
+    for h in [0.001, 0.0005, 0.002] {
+        let reference = baseline(h);
+        assert_eq!(reference.len(), fast.allocations.len());
+        for (i, (a, b)) in fast.allocations.iter().zip(&reference).enumerate() {
+            assert_eq!(a.trade_id, ids[i]);
+            assert_eq!(a.signed_face_notional, faces[i]);
+            for (a, b) in a
+                .marginal_per_face
+                .components()
+                .into_iter()
+                .zip(b.components())
+            {
+                max_error = max_error.max((a - b).abs());
+            }
+        }
+    }
+    for k in 0..6 {
+        let actual = fast.base.components().components()[k];
+        let sum: f64 = fast
+            .allocations
+            .iter()
+            .map(|a| a.euler.unwrap().components()[k])
+            .sum();
+        let gross: f64 = fast
+            .allocations
+            .iter()
+            .map(|a| a.euler.unwrap().components()[k].abs())
+            .sum();
+        assert!((sum - actual).abs() <= 512.0 * f64::EPSILON * gross.max(1.0));
+    }
+    // Near-offset and exact-offset oracles use the same claim, not standalone CVA bumps.
+    let pair: Vec<_> = [100.0, -99.995]
+        .into_iter()
+        .enumerate()
+        .map(|(i, n)| ConvertibleNettingSetTradeSpec {
+            trade_id: &ids[i],
+            signed_face_notional: n,
+            ..trades[0].clone()
+        })
+        .collect();
+    let small = ConvertibleNettingSetXvaConfig {
+        evaluation_paths: 32,
+        ..cfg.clone()
+    };
+    let mut pair_factors = factors.clone();
+    pair_factors
+        .issuer_loadings
+        .retain(|id, _| id == issuers[0]);
+    pair_factors
+        .equity_loadings
+        .retain(|id, _| id == equities[0]);
+    let pair_config = ConvertibleNettingSetXvaConfig {
+        factors: &pair_factors,
+        ..small.clone()
+    };
+    let near_paths = prepare_convertible_netting_set_xva(&pair, &pair_config).unwrap();
+    let near_cache = near_paths.prepare_unit_claims(small.mark_mode).unwrap();
+    let near = near_cache.evaluate_risk(&risk).unwrap();
+    assert!(near.allocations[1].euler.unwrap().cva < 0.0);
+    for k in 0..6 {
+        let sum: f64 = near
+            .allocations
+            .iter()
+            .map(|a| a.euler.unwrap().components()[k])
+            .sum();
+        let gross: f64 = near
+            .allocations
+            .iter()
+            .map(|a| a.euler.unwrap().components()[k].abs())
+            .sum();
+        assert!(
+            (sum - near.base.components().components()[k]).abs()
+                <= 256.0 * f64::EPSILON * gross.max(1.0)
+        );
+    }
+    assert_eq!(
+        near_cache
+            .evaluate_components_with_notionals(&[100.0, -100.0])
+            .unwrap(),
+        NettingXvaComponents::default()
+    );
+    // Independent deterministic fixed-closeout oracle, including coupon/redemption in MPoR.
+    for rate in [-0.1_f64, 0.0, 0.1] {
+        for face in [100.0, 250.0] {
+            let mut spec = prepared[0].contract().spec.spec.clone();
+            spec.face_per_unit = face;
+            spec.conversion.initial_ratio = face / spec.conversion.initial_price;
+            spec.coupons = vec![ccb::CouponPeriod {
+                start_date: base.valuation_date,
+                end_date: base.valuation_date.add_days(14),
+                payment_date: base.valuation_date.add_days(14),
+                kind: ccb::CouponKind::Fixed { rate: 0.12 },
+                day_count: ccb::DayCountConvention::Act365Fixed,
+                ex_coupon_days: 0,
+                fixing_date: None,
+            }];
+            let contract = ccb::resolve_contract(
+                spec.validate().unwrap(),
+                &base.calendar,
+                base.valuation_date,
+                None,
+            )
+            .unwrap();
+            let mut market = prepared[0].market().clone();
+            market.credit_curve.as_mut().unwrap().hazard_rates.fill(0.0);
+            for (t, d) in market
+                .discount_curve
+                .times
+                .iter()
+                .zip(&mut market.discount_curve.discounts)
+            {
+                *d = (-rate * t).exp();
+            }
+            let ac = ccb::LsmcConfig {
+                num_paths: 256,
+                ..amc
+            };
+            let p = ccb::prepare_hybrid_cb_model(&contract, &market, &model, &ac).unwrap();
+            let trajectory = p
+                .sample_path_trajectory(
+                    ccb::HybridCbConditionalState {
+                        horizon_time: 0.0,
+                        log_spot: market.spot.ln(),
+                        rate_z: 0.0,
+                        hazard_y: 0.0,
+                    },
+                    1,
+                    0,
+                )
+                .unwrap();
+            let horizons = trajectory
+                .iter()
+                .map(|pt| {
+                    let x = pt.state.log_spot;
+                    ccb::HybridCbHorizonRequest {
+                        horizon_time: pt.state.horizon_time,
+                        bounds: [(x, x), (0.0, 0.0), (0.0, 0.0)],
+                        degrees: [0; 3],
+                    }
+                })
+                .collect();
+            let surface = ccb::fit_hybrid_cb_chebyshev_surface(
+                &p,
+                &ccb::HybridCbSurfaceRequest {
+                    horizons,
+                    config: ac,
+                },
+            )
+            .unwrap();
+            let end = *p.times().last().unwrap();
+            let times = [0.0, end];
+            let mut f = pair_factors.clone();
+            f.counterparty_log_volatility = 0.0;
+            let mut c = pair_config.clone();
+            c.factors = &f;
+            c.horizon_times = &times;
+            c.exposure_horizon_count = 1;
+            c.evaluation_paths = 4;
+            c.conditional_lsmc = ac;
+            c.csa.vm_enabled = false;
+            c.csa.opening_vm_received = 5.0;
+            let trade = ConvertibleNettingSetTradeSpec {
+                trade_id: "oracle",
+                issuer_id: issuers[0],
+                equity_id: equities[0],
+                signed_face_notional: 100.0,
+                prepared: &p,
+                surface: &surface,
+                payoff: ConvertibleExposurePayoff::CbLinkedClaim,
+            };
+            let pv = 100.0 * (-rate * end).exp()
+                + 100.0 * 0.12 * (14.0 / 365.0) * (-rate * 14.0 / 365.0).exp();
+            let annuity = |a: f64| {
+                if a == 0.0 {
+                    end
+                } else {
+                    -(-a * end).exp_m1() / a
+                }
+            };
+            let gamma = f.counterparty_base_hazard + f.own_hazard_rate;
+            for sign in [1.0, -1.0] {
+                c.csa.opening_vm_received = 5.0 * sign;
+                let t = ConvertibleNettingSetTradeSpec {
+                    signed_face_notional: 100.0 * sign,
+                    ..trade.clone()
+                };
+                let r = evaluate_convertible_netting_set_xva(&[t], &c).unwrap();
+                let credit = (pv - 5.0) * annuity(gamma);
+                let expected = if sign > 0.0 {
+                    credit * f.counterparty_base_hazard * (1.0 - f.counterparty_recovery)
+                } else {
+                    credit * f.own_hazard_rate * (1.0 - f.own_recovery)
+                };
+                assert!((if sign > 0.0 { r.cva } else { r.dva } - expected).abs() < 1e-10);
+                let funding = (pv - 5.0) * annuity(rate + gamma);
+                assert!(
+                    (if sign > 0.0 { r.fca } else { r.fba }
+                        - funding
+                            * if sign > 0.0 {
+                                c.funding_borrow_spread
+                            } else {
+                                c.funding_lend_spread
+                            })
+                    .abs()
+                        < 1e-10
+                );
+            }
+            c.csa.opening_vm_received = 0.0;
+            let mut zero = f.clone();
+            zero.counterparty_base_hazard = 0.0;
+            zero.own_recovery = 1.0;
+            c.factors = &zero;
+            let cp_risk = NettingXvaRiskConfig {
+                factors: vec![NettingXvaRiskFactor::CounterpartyBaseHazard],
+                ..risk.clone()
+            };
+            let r = prepare_convertible_netting_set_xva(&[trade], &c)
+                .unwrap()
+                .evaluate_risk(c.mark_mode, &cp_risk)
+                .unwrap();
+            assert_eq!(r.base.cva, 0.0);
+            assert_eq!(r.base.dva, 0.0);
+            assert!(
+                (r.sensitivities[0].derivative.unwrap().cva
+                    - pv * (1.0 - zero.counterparty_recovery) * annuity(zero.own_hazard_rate))
+                .abs()
+                    < 1e-9
+            );
+        }
+    }
+    // Nonhomogeneous CSA and removals are separate, untimed correctness work.
+    let mut nonhom = small.clone();
+    nonhom.csa.threshold_receive = 5.0;
+    nonhom.csa.threshold_post = 3.0;
+    nonhom.csa.mta_receive = 1.0;
+    nonhom.csa.mta_post = 2.0;
+    nonhom.csa.opening_vm_received = 1.0;
+    nonhom.csa.initial_margin_posted = 2.0;
+    nonhom.csa.initial_margin_received = 1.0;
+    nonhom.csa.received_vm_reusable = false;
+    let npaths = prepare_convertible_netting_set_xva(&trades, &nonhom).unwrap();
+    let nc = npaths.prepare_unit_claims(cfg.mark_mode).unwrap();
+    let mut nrisk = risk.clone();
+    nrisk.include_removals = true;
+    let nr = nc.evaluate_risk(&nrisk).unwrap();
+    assert!(nr.euler_residual.is_none());
+    for (i, a) in nr.allocations.iter().enumerate() {
+        assert!(a.euler.is_none());
+        let mut without = faces.clone();
+        without[i] = 0.0;
+        let minus = nc.evaluate_components_with_notionals(&without).unwrap();
+        for ((v, m), r) in nr
+            .base
+            .components()
+            .components()
+            .into_iter()
+            .zip(minus.components())
+            .zip(a.removal.unwrap().components())
+        {
+            assert!((v - m - r).abs() < 1e-10);
+        }
+    }
+    // Integrated hazard/funding directions: matched full-netting-set rebuilds, not issuer threshold FDs.
+    nrisk.factors = vec![
+        NettingXvaRiskFactor::CounterpartyBaseHazard,
+        NettingXvaRiskFactor::OwnHazardRate,
+        NettingXvaRiskFactor::BorrowFundingSpread,
+        NettingXvaRiskFactor::LendFundingSpread,
+        NettingXvaRiskFactor::ImFundingSpread,
+    ];
+    let market_risk = nc.evaluate_risk(&nrisk).unwrap();
+    for (i, sensitivity) in market_risk.sensitivities.iter().enumerate() {
+        for h in [1e-5, 5e-6, 2e-5] {
+            let bump = |sign: f64| {
+                let mut f = factors.clone();
+                let mut c = nonhom.clone();
+                match i {
+                    0 => f.counterparty_base_hazard += sign * h,
+                    1 => f.own_hazard_rate += sign * h,
+                    2 => c.funding_borrow_spread += sign * h,
+                    3 => c.funding_lend_spread += sign * h,
+                    _ => c.im_funding_spread += sign * h,
+                }
+                c.factors = &f;
+                evaluate_convertible_netting_set_xva(&trades, &c)
+                    .unwrap()
+                    .components()
+            };
+            let up = bump(1.0);
+            let down = bump(-1.0);
+            for ((u, d), a) in up
+                .components()
+                .into_iter()
+                .zip(down.components())
+                .zip(sensitivity.derivative.unwrap().components())
+            {
+                assert!(((u - d) / (2.0 * h) - a).abs() < 2e-7);
+            }
+        }
+    }
+    assert!(max_error < 1e-7, "cached ledger marginal error {max_error}");
+    eprintln!(
+        "156 conditional warm ledger: 16 trades, 4 issuers, 512 antithetic pairs, 2048 fit paths, 8 reporting nodes, degree-zero cash-claim surfaces; calibration={calibration_time:?}, fit={fit_time:?}, outer={outer_time:?}, marks={mark_time:?}; queries={}, direct calls={}, counted clamps={}; 1 analytic sweep vs 32 cached FD sweeps; recalibrated market/policy risk unavailable",
+        fast.base.surface_queries, fast.work.direct_fallback_calls, fast.work.out_of_domain_queries
+    );
+    let mut row = run_comparison(
+        "156_ccb_netting_set_xva_greeks_and_allocation",
+        "16 signed claims/4 issuers: warm cached-unit FD vs branch-exact CSA marginal/Euler (conditional, frozen actions)",
+        config(scale),
+        1e-7,
+        || baseline(0.001).iter().map(|x| x.cva).sum(),
+        || {
+            optimized()
+                .allocations
+                .iter()
+                .map(|a| a.marginal_per_face.cva)
+                .sum()
+        },
+    );
+    row.max_abs_diff = row.max_abs_diff.max(max_error);
     row.parity_diff = row.max_abs_diff;
     row.parity_ok = row.max_abs_diff <= row.parity_tol;
     row

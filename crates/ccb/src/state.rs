@@ -123,7 +123,7 @@ pub struct TriggerCounterState {
 ///
 /// The ring buffer is allocated once at construction and then updated in
 /// place, so trigger evolution does not allocate in a numerical time loop.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct FutureTriggerPathState {
     pub rule: TriggerRule,
     observations: Vec<bool>,
@@ -134,10 +134,83 @@ pub struct FutureTriggerPathState {
 
 /// Compact bit-mask state space for exact bounded N-of-M trigger dynamics.
 /// A state stores the most recent `window_days` qualifying observations.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct TriggerStateSpace {
     pub rule: TriggerRule,
     pub state_count: usize,
+}
+
+fn deserialize_trigger_ring<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<bool>, D::Error> {
+    struct Ring;
+    impl<'de> serde::de::Visitor<'de> for Ring {
+        type Value = Vec<bool>;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a bounded trigger ring")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut sequence: A,
+        ) -> Result<Self::Value, A::Error> {
+            if sequence.size_hint().is_some_and(|size| size > 1_000_000) {
+                return Err(serde::de::Error::custom(
+                    "trigger ring exceeds observation limit",
+                ));
+            }
+            let mut values = Vec::with_capacity(sequence.size_hint().unwrap_or(0));
+            while let Some(value) = sequence.next_element()? {
+                if values.len() == 1_000_000 {
+                    return Err(serde::de::Error::custom(
+                        "trigger ring exceeds observation limit",
+                    ));
+                }
+                values.push(value);
+            }
+            Ok(values)
+        }
+    }
+    deserializer.deserialize_seq(Ring)
+}
+
+impl<'de> Deserialize<'de> for FutureTriggerPathState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            rule: TriggerRule,
+            #[serde(deserialize_with = "deserialize_trigger_ring")]
+            observations: Vec<bool>,
+            cursor: usize,
+            qualifying_days: usize,
+            observations_seen: usize,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let state = Self {
+            rule: raw.rule,
+            observations: raw.observations,
+            cursor: raw.cursor,
+            qualifying_days: raw.qualifying_days,
+            observations_seen: raw.observations_seen,
+        };
+        state.validate().map_err(serde::de::Error::custom)?;
+        Ok(state)
+    }
+}
+
+impl<'de> Deserialize<'de> for TriggerStateSpace {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            rule: TriggerRule,
+            state_count: usize,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let state = Self::new(raw.rule, 1_048_576).map_err(serde::de::Error::custom)?;
+        if state.state_count != raw.state_count {
+            return Err(serde::de::Error::custom("inconsistent trigger state count"));
+        }
+        Ok(state)
+    }
 }
 
 /// Probability mass over a bounded trigger state space. The vector is
@@ -151,11 +224,13 @@ pub struct TriggerStateDistribution {
 
 impl TriggerStateDistribution {
     pub fn new(space: TriggerStateSpace) -> Self {
-        let mut masses = vec![0.0; space.state_count];
+        let valid =
+            TriggerStateSpace::new(space.rule, 1_048_576).is_ok_and(|checked| checked == space);
+        let mut masses = vec![0.0; if valid { space.state_count } else { 0 }];
         if let Some(initial) = masses.first_mut() {
             *initial = 1.0;
         }
-        let scratch = vec![0.0; space.state_count];
+        let scratch = vec![0.0; masses.len()];
         Self {
             space,
             masses,
@@ -295,6 +370,29 @@ impl TriggerStateSpace {
 }
 
 impl FutureTriggerPathState {
+    fn validate(&self) -> Result<(), CbDataError> {
+        let n = self.rule.window_days;
+        if !self.rule.threshold.is_finite()
+            || self.rule.threshold <= 0.0
+            || n == 0
+            || n > 1_000_000
+            || self.rule.required_days == 0
+            || self.rule.required_days > n
+            || self.observations.len() != n
+            || self.cursor >= n
+            || self.cursor != self.observations_seen % n
+            || self.qualifying_days != self.observations.iter().filter(|x| **x).count()
+            || self.qualifying_days > self.observations_seen.min(n)
+            || (self.observations_seen < n
+                && self.observations[self.observations_seen..]
+                    .iter()
+                    .any(|x| *x))
+        {
+            return Err(CbDataError::InvalidTriggerRule);
+        }
+        Ok(())
+    }
+
     pub fn new(rule: TriggerRule) -> Result<Self, CbDataError> {
         if !rule.threshold.is_finite()
             || rule.threshold <= 0.0
@@ -343,6 +441,7 @@ impl FutureTriggerPathState {
         conversion_price: f64,
         status: ObservationStatus,
     ) -> Result<bool, CbDataError> {
+        self.validate()?;
         let observation = TriggerObservation::classify(close, conversion_price, status, self.rule)
             .ok_or(CbDataError::InvalidObservation { date })?;
         if observation == TriggerObservation::Missing
@@ -362,6 +461,9 @@ impl FutureTriggerPathState {
         conversion_price: f64,
         status: ObservationStatus,
     ) -> bool {
+        if self.validate().is_err() {
+            return self.active();
+        }
         if let Some(observation) =
             TriggerObservation::classify(close, conversion_price, status, self.rule)
         {
@@ -565,15 +667,17 @@ pub(crate) fn reset_conversion_price(
     reset: &crate::contract::ResetRule,
     prevailing: f64,
 ) -> f64 {
-    round_half_up_decimals(
-        reset.adjusted_conversion_price_with_reference(
-            prevailing,
-            spec.spec.conversion.initial_price,
-        ),
+    project_reset_price(
+        reset.reset_price,
+        reset
+            .lower_bound
+            .max(reset.effective_floor())
+            .max(reset.floor_ratio.unwrap_or(0.0) * spec.spec.conversion.initial_price),
+        reset.upper_bound,
+        prevailing,
         spec.spec.conversion_settlement.price_decimals,
     )
-    .min(prevailing)
-    .max(f64::MIN_POSITIVE)
+    .unwrap_or(prevailing)
 }
 
 pub fn replay_historical(
@@ -983,10 +1087,14 @@ pub(crate) fn apply_corporate_action_terms_with_spot(
         CorporateAction::DownwardReset { new_price, .. }
             if new_price.is_finite() && *new_price > 0.0 =>
         {
-            *conversion_price = round_half_up_decimals(conversion_price.min(*new_price), decimals)
-                .max(statutory_floor_for(spec))
-                .min(*conversion_price)
-                .max(f64::MIN_POSITIVE);
+            *conversion_price = project_reset_price(
+                *new_price,
+                statutory_floor_for(spec),
+                None,
+                *conversion_price,
+                decimals,
+            )
+            .unwrap_or(*conversion_price);
             *conversion_ratio = ratio_multiplier * (face / *conversion_price);
         }
         CorporateAction::RightsIssue {
@@ -1191,4 +1299,73 @@ fn anti_dilution_floor(spec: &ValidatedContractSpec) -> f64 {
     } else {
         f64::MIN_POSITIVE
     }
+}
+
+/// Exact quotient/remainder of the shortest round-trip decimal representation.
+/// Unlike an epsilon, this preserves inputs immediately below a monetary tick.
+pub(crate) fn decimal_ratio(value: f64) -> Option<(u128, u128)> {
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let text = value.to_string();
+    let (mantissa, exponent) = text
+        .split_once('e')
+        .map_or(Some((text.as_str(), 0i32)), |(m, e)| {
+            e.parse::<i32>().ok().map(|e| (m, e))
+        })?;
+    let places = mantissa.split_once('.').map_or(0, |(_, f)| f.len() as i32);
+    let digits = mantissa.replace('.', "").parse::<u128>().ok()?;
+    let power = places - exponent;
+    if power >= 0 {
+        Some((digits, 10u128.checked_pow(power as u32)?))
+    } else {
+        Some((digits.checked_mul(10u128.checked_pow((-power) as u32)?)?, 1))
+    }
+}
+
+pub(crate) fn tick_quotient(value: f64, decimals: u8) -> Option<(u128, u128, u128)> {
+    let (n, d) = decimal_ratio(value)?;
+    let n = n.checked_mul(10u128.checked_pow(u32::from(decimals))?)?;
+    Some((n / d, n % d, d))
+}
+
+/// Nearest candidate, upward legal floor, downward cap. None means no lawful reduction.
+pub fn project_reset_price(
+    candidate: f64,
+    floor: f64,
+    cap: Option<f64>,
+    prevailing: f64,
+    decimals: u8,
+) -> Option<f64> {
+    let scale = 10u128.checked_pow(u32::from(decimals))?;
+    let (q, r, _) = tick_quotient(floor, decimals)?;
+    let floor_ticks = q.checked_add(u128::from(r != 0))?;
+    let (q, r, d) = tick_quotient(candidate, decimals)?;
+    let rounded = q.checked_add(u128::from(r >= d.div_ceil(2)))?;
+    let (cap_ticks, _, _) = tick_quotient(cap.unwrap_or(prevailing).min(prevailing), decimals)?;
+    if floor_ticks > cap_ticks {
+        return None;
+    }
+    let ticks = rounded.max(floor_ticks).min(cap_ticks);
+    let price = ticks as f64 / scale as f64;
+    (price > 0.0 && price < prevailing).then_some(price)
+}
+
+pub(crate) fn whole_share_entitlement(
+    units: f64,
+    principal: f64,
+    strike: f64,
+) -> Option<(u64, f64)> {
+    let (un, ud) = decimal_ratio(units)?;
+    let (pn, pd) = decimal_ratio(principal)?;
+    let (kn, kd) = decimal_ratio(strike)?;
+    let numerator = un.checked_mul(pn)?.checked_mul(kd)?;
+    let denominator = ud.checked_mul(pd)?.checked_mul(kn)?;
+    if denominator == 0 {
+        return None;
+    }
+    let shares = u64::try_from(numerator / denominator).ok()?;
+    let money_scale = ud.checked_mul(pd)?.checked_mul(kd)?;
+    let residual = (numerator % denominator) as f64 / money_scale as f64;
+    Some((shares, residual))
 }

@@ -514,3 +514,246 @@ fn dupire_small_positive_times_use_one_sided_parameter_jets() {
         "zero total variance has no assumed analytic limit"
     );
 }
+
+#[test]
+fn slv_calendar_time_interpolation_and_nonuniform_expiry_mesh_match_addressed_oracles() {
+    let mut model = CalibratedSlvModel {
+        heston: HestonParams {
+            v0: 0.04,
+            kappa: 0.0,
+            theta: 0.04,
+            sigma_v: 0.0,
+            rho: 0.0,
+        },
+        mixing_fraction: 0.0,
+        slices: [(0.0, 1.0), (0.1, 2.0), (0.9, 0.5)]
+            .into_iter()
+            .map(|(time, l)| SlvLeverageSlice {
+                time,
+                log_moneyness_grid: vec![0.0],
+                leverage: vec![l],
+            })
+            .collect(),
+    };
+    for (time, expected) in [
+        (0.0, 1.0),
+        (0.05, 1.5),
+        (0.1, 2.0),
+        (0.5, 1.25),
+        (0.9, 0.5),
+        (2.0, 0.5),
+    ] {
+        assert!((model.leverage_at_time(time, 0.2) - expected).abs() < 1e-14);
+    }
+    assert_eq!(model.leverage_at(1, 0.0), 2.0);
+    let leverage = |time: f64| {
+        if time <= 0.1 {
+            1.0 + 10.0 * time
+        } else if time < 0.9 {
+            2.0 - 1.5 * (time - 0.1) / 0.8
+        } else {
+            0.5
+        }
+    };
+    for grid in [
+        vec![0.0, 0.05 / 3.0, 0.1 / 3.0, 0.05],
+        vec![0.0, 0.1, 0.1 + 0.8 / 3.0, 0.1 + 1.6 / 3.0, 0.9, 1.0],
+        vec![0.0, 0.1, 0.5, 0.9, 1.2, 1.5],
+    ] {
+        let expiry = *grid.last().unwrap();
+        let expected = (0..11)
+            .map(|p| {
+                let sign = if p % 2 == 0 { 1.0 } else { -1.0 };
+                let mut x = 0.0;
+                for (step, times) in grid.windows(2).enumerate() {
+                    let dt = times[1] - times[0];
+                    let sigma = 0.2 * leverage(times[0]);
+                    x += -0.5 * sigma * sigma * dt
+                        + sigma * dt.sqrt() * sign * slv_particle_shock(17, step as u64, p / 2, 0);
+                }
+                (100.0 * (0.01 * expiry + x).exp() - 100.0).max(0.0)
+            })
+            .sum::<f64>()
+            / 11.0
+            * (-0.02 * expiry).exp();
+        let actual = price_slv_european_mc(&model, 100.0, 100.0, 0.02, 0.01, expiry, 11, true, 17);
+        assert!(
+            (actual - expected).abs() < 1e-12,
+            "{expiry}: {actual} {expected}"
+        );
+    }
+    let before = price_slv_european_mc(&model, 100.0, 100.0, 0.0, 0.0, 1.0, 1024, true, 17);
+    model.slices[1].time = 0.5;
+    let after = price_slv_european_mc(&model, 100.0, 100.0, 0.0, 0.0, 1.0, 1024, true, 17);
+    assert!((after - before).abs() > 0.01);
+    let ad_model = CalibratedSlvModel {
+        heston: HestonParams {
+            v0: Dual2::from_value(0.04),
+            kappa: Dual2::zero(),
+            theta: Dual2::from_value(0.04),
+            sigma_v: Dual2::zero(),
+            rho: Dual2::zero(),
+        },
+        mixing_fraction: Dual2::zero(),
+        slices: vec![
+            SlvLeverageSlice {
+                time: 0.0,
+                log_moneyness_grid: vec![-1.0, 1.0],
+                leverage: vec![Dual2::one(), Dual2::from_value(3.0)],
+            },
+            SlvLeverageSlice {
+                time: 1.0,
+                log_moneyness_grid: vec![-2.0, 2.0],
+                leverage: vec![Dual2::from_value(2.0), Dual2::from_value(4.0)],
+            },
+        ],
+    };
+    let value = ad_model.leverage_at_time(0.5, Dual2::<1>::variable(0.0, 0));
+    assert_eq!(value.val, 2.5);
+    assert_eq!(value.d1[0], 0.75);
+    assert_eq!(value.d2[0][0], 0.0);
+}
+
+#[test]
+fn slv_pricing_validates_model_shape_financial_inputs_and_work_sizes() {
+    use ql_models::try_price_slv_european_mc as price;
+    let model = CalibratedSlvModel {
+        heston: HestonParams {
+            v0: 0.04,
+            kappa: 1.0,
+            theta: 0.04,
+            sigma_v: 0.3,
+            rho: -0.5,
+        },
+        mixing_fraction: 0.5,
+        slices: vec![
+            SlvLeverageSlice {
+                time: 0.0,
+                log_moneyness_grid: vec![-0.1, 0.1],
+                leverage: vec![1.0, 1.0],
+            },
+            SlvLeverageSlice {
+                time: 0.5,
+                log_moneyness_grid: vec![0.0],
+                leverage: vec![1.0],
+            },
+        ],
+    };
+    let mutations: [fn(&mut CalibratedSlvModel<f64>); 12] = [
+        |m| m.slices[1].time = 0.0,
+        |m| m.slices[1].time = f64::NAN,
+        |m| m.slices[0].time = -0.1,
+        |m| m.slices[0].leverage.truncate(1),
+        |m| m.slices[0].log_moneyness_grid.reverse(),
+        |m| m.slices[0].log_moneyness_grid[0] = f64::NAN,
+        |m| m.slices[1].leverage[0] = 0.0,
+        |m| m.slices[1].leverage[0] = f64::INFINITY,
+        |m| m.heston.v0 = -0.1,
+        |m| m.heston.sigma_v = -0.1,
+        |m| m.heston.rho = 1.1,
+        |m| m.mixing_fraction = f64::NAN,
+    ];
+    for mutate in mutations {
+        let mut bad = model.clone();
+        mutate(&mut bad);
+        assert!(price(&bad, 100.0, 100.0, 0.0, 0.0, 1.0, 10, true, 7).is_err());
+    }
+    for (spot, strike, rate, expiry, paths) in [
+        (0.0, 100.0, 0.0, 1.0, 10),
+        (100.0, -1.0, 0.0, 1.0, 10),
+        (100.0, 100.0, f64::NAN, 1.0, 10),
+        (100.0, 100.0, 0.0, -1.0, 10),
+        (100.0, 100.0, 0.0, 1.0, 0),
+        (100.0, 100.0, 0.0, 1.0, usize::MAX),
+    ] {
+        assert!(price(&model, spot, strike, rate, 0.0, expiry, paths, true, 7).is_err());
+    }
+    assert_eq!(
+        price(&model, 110.0, 100.0, 0.0, 0.0, 0.0, 0, true, 7),
+        Ok(10.0)
+    );
+}
+
+#[test]
+fn zabr_exact_normal_and_log_distance_limits_preserve_parameter_jets() {
+    use ql_models::{ZabrParams, evaluate_zabr_smile};
+    for (f, k) in [(4.0, 1.0), (100.0, 100.0), (1.0, 4.0), (100.000001, 100.0)] {
+        let p = ZabrParams {
+            alpha: Dual2::<1>::variable(0.7, 0),
+            beta: Dual2::zero(),
+            nu: Dual2::zero(),
+            rho: Dual2::zero(),
+            gamma: Dual2::one(),
+        };
+        let v = evaluate_zabr_smile(&p, Dual2::from_value(f), Dual2::from_value(k), Dual2::one())
+            .normal_vol;
+        assert!((v.val - 0.7).abs() < 1e-14);
+        assert!((v.d1[0] - 1.0).abs() < 1e-14);
+        assert!(v.d2[0][0].abs() < 1e-14);
+    }
+    let p = ZabrParams {
+        alpha: 0.3,
+        beta: 1.0,
+        nu: 0.0,
+        rho: 0.0,
+        gamma: 1.0,
+    };
+    let scale = 0.3 * (1.0 - 0.3 * 0.3 * 0.7 / 24.0);
+    assert!(
+        (evaluate_zabr_smile(&p, 4.0, 1.0, 0.7).normal_vol - scale * 3.0 / 4.0_f64.ln()).abs()
+            < 1e-14
+    );
+    let pd = ZabrParams {
+        alpha: Dual2::from_value(0.3),
+        beta: Dual2::one(),
+        nu: Dual2::zero(),
+        rho: Dual2::zero(),
+        gamma: Dual2::one(),
+    };
+    let atm = evaluate_zabr_smile(
+        &pd,
+        Dual2::<1>::variable(4.0, 0),
+        Dual2::from_value(4.0),
+        Dual2::from_value(0.7),
+    );
+    assert!((atm.normal_vol.val - scale * 4.0).abs() < 1e-14);
+    assert!((atm.normal_vol.d1[0] - scale / 2.0).abs() < 1e-14);
+    assert!((atm.normal_vol.d2[0][0] + scale / 24.0).abs() < 1e-14);
+    assert!(atm.black_vol.d1[0].abs() < 1e-14 && atm.black_vol.d2[0][0].abs() < 1e-14);
+    for beta in [1.0 - 1e-7, 1.0, 1.0 + 1e-7] {
+        let pd = ZabrParams {
+            alpha: Dual2::from_value(0.3),
+            beta: Dual2::<1>::variable(beta, 0),
+            nu: Dual2::from_value(0.2),
+            rho: Dual2::from_value(-0.3),
+            gamma: Dual2::one(),
+        };
+        let ad = evaluate_zabr_smile(
+            &pd,
+            Dual2::from_value(4.0),
+            Dual2::one(),
+            Dual2::from_value(0.7),
+        )
+        .normal_vol;
+        let value = |b| {
+            evaluate_zabr_smile(
+                &ZabrParams {
+                    beta: b,
+                    nu: 0.2,
+                    rho: -0.3,
+                    ..p
+                },
+                4.0,
+                1.0,
+                0.7,
+            )
+            .normal_vol
+        };
+        let h = 1e-4;
+        assert!((ad.d1[0] - (value(beta + h) - value(beta - h)) / (2.0 * h)).abs() < 1e-8);
+        assert!(
+            (ad.d2[0][0] - (value(beta + h) - 2.0 * value(beta) + value(beta - h)) / (h * h)).abs()
+                < 2e-6
+        );
+    }
+}

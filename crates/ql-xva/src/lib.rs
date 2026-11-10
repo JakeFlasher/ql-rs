@@ -6,8 +6,8 @@ pub mod saccr;
 pub mod simm;
 pub use chebyshev::{
     AlbaneseCrepeyZeronBalanceSheetXvaReport, AlbaneseCrepeyZeronBalanceSheetXvaSpec,
-    Chebyshev3DEval, ChebyshevInterpolant1D, ChebyshevTensor2D, ChebyshevTensor3D, DimMvaReport,
-    compute_bruteforce_dim_and_mva, compute_chebyshev_dim_and_mva,
+    Chebyshev3DEval, Chebyshev3DValueGradient, ChebyshevInterpolant1D, ChebyshevTensor2D,
+    ChebyshevTensor3D, DimMvaReport, compute_bruteforce_dim_and_mva, compute_chebyshev_dim_and_mva,
     evaluate_albanese_crepey_zeron_balance_sheet_xva,
 };
 pub use cube::*;

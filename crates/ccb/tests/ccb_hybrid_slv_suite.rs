@@ -2185,6 +2185,25 @@ fn w5_surface_collapsed_factors_and_exact_conversion_obstacle_are_not_smoothed()
         110.0,
         1e-10,
     );
+    let fused = surface
+        .eval_value_gradients_at_horizon(
+            point,
+            slice.value.event_state_key(),
+            HybridCbEventSide::PostEvent,
+        )
+        .unwrap();
+    assert_close(fused.value.value, e.value.value, 1e-12);
+    assert_eq!(fused.value.branch, ccb::HybridCbGradientBranch::Conversion);
+    assert_eq!(fused.value.gradient, [point.log_spot.exp(), 0.0, 0.0]);
+    assert!(
+        surface
+            .eval_value_gradients_at_horizon(
+                point,
+                slice.value.event_state_key(),
+                HybridCbEventSide::PreEvent
+            )
+            .is_err()
+    );
     assert_close(e.value.value, 110.0, 1e-10);
     assert_eq!(e.value.delta, 1.0);
     assert_eq!(e.value.gamma, 0.0);
@@ -2617,4 +2636,388 @@ fn w6_joint_counterparty_log_ou_is_calibrated_to_survival_not_mean_intensity() {
         (mean - expected).abs() < 5.0 * 2.0_f64.sqrt() * se,
         "survival {mean} versus {expected}, SE {se}"
     );
+}
+
+#[test]
+fn w7_fused_slice_gradient_chain_rule_and_checked_identity() {
+    use ccb::*;
+    let key = event_state();
+    let s = fit_hybrid_cb_chebyshev_slice_3d(
+        0.5,
+        key.clone(),
+        [(3.0, 5.0), (-0.1, 0.1), (-0.5, 0.5)],
+        [2, 2, 2],
+        |x, z, y| 10.0 + x * x + 3.0 * x * z - 2.0 * x * y + z * y,
+    )
+    .unwrap();
+    let state = HybridCbConditionalState {
+        horizon_time: 0.5,
+        log_spot: 4.1,
+        rate_z: 0.02,
+        hazard_y: 0.3,
+    };
+    let g = s.eval_value_gradient(state, &key).unwrap();
+    let old = s.eval(state, &key).unwrap();
+    assert!((g.value - s.eval_value(state, &key).unwrap()).abs() < 1e-12);
+    for (a, b) in
+        g.gradient
+            .into_iter()
+            .zip([old.delta * state.log_spot.exp(), old.dv_dz, old.dv_dy])
+    {
+        assert!((a - b).abs() < 1e-11);
+    }
+    let hazard = 0.2 * state.hazard_y.exp();
+    let mapped = g
+        .market_gradient(state.log_spot.exp(), 2.0, hazard)
+        .unwrap();
+    assert!((mapped[0] - old.delta).abs() < 1e-12);
+    assert!((mapped[1] - 2.0 * old.dv_dz).abs() < 1e-12);
+    assert!((mapped[2] - old.dv_dy / hazard).abs() < 1e-11);
+    assert!(g.market_gradient(state.log_spot.exp(), 1.0, 0.0).is_err());
+    assert!(
+        s.eval_value_gradient(
+            HybridCbConditionalState {
+                horizon_time: 0.6,
+                ..state
+            },
+            &key
+        )
+        .is_err()
+    );
+    assert!(
+        s.eval_value_gradient(
+            HybridCbConditionalState {
+                rate_z: 0.2,
+                ..state
+            },
+            &key
+        )
+        .is_err()
+    );
+    let root = fit_hybrid_cb_chebyshev_slice_3d(
+        0.0,
+        key.clone(),
+        [(4.0, 4.0), (0.0, 0.0), (0.0, 0.0)],
+        [0; 3],
+        |_, _, _| 100.0,
+    )
+    .unwrap();
+    let g = root
+        .eval_value_gradient(
+            HybridCbConditionalState {
+                horizon_time: 0.0,
+                log_spot: 4.0,
+                rate_z: 0.0,
+                hazard_y: 0.0,
+            },
+            &key,
+        )
+        .unwrap();
+    assert_eq!(g.gradient, [0.0; 3]);
+    assert!(g.market_gradient(4.0_f64.exp(), 1.0, 0.2).is_err());
+}
+
+fn w7_joint<'a>(
+    p: &'a ccb::PreparedHybridCbModel,
+    equity: &'a ccb::PreparedHybridCbModel,
+    cp: f64,
+) -> Result<ccb::HybridCbJointSampler<'a>, CbPricingError> {
+    ccb::HybridCbJointSampler::new(
+        p.times(),
+        &[0.0],
+        vec![ccb::HybridCbJointIssuer {
+            prepared: p,
+            loadings: vec![0.0],
+        }],
+        vec![ccb::HybridCbJointEquity {
+            prepared: equity,
+            issuer_index: 0,
+            loadings: vec![0.0],
+        }],
+        ccb::HybridCbJointCounterparty {
+            base_hazard: cp,
+            mean_reversion: 0.4,
+            log_volatility: 0.2,
+            loadings: vec![0.0],
+        },
+        17,
+    )
+}
+
+#[test]
+fn w7_joint_rejects_conflicting_issuer_credit_recovery_and_accepts_shorter_equity() {
+    let contract = simple_contract(false);
+    let cfg = LsmcConfig {
+        num_paths: 256,
+        steps_per_year: 4,
+        ..Default::default()
+    };
+    let model = HwHazardCbModel {
+        rate_volatility: 0.0,
+        hazard_log_volatility: 0.0,
+        ..Default::default()
+    };
+    let m = market(Some(0.1));
+    let p = ccb::prepare_hybrid_cb_model(&contract, &m, &model, &cfg).unwrap();
+    for field in 0..4 {
+        let mut bad = m.clone();
+        let mut model_bad = model;
+        match field {
+            0 => bad.credit_curve.as_mut().unwrap().hazard_rates.fill(0.0),
+            1 => bad.credit_recovery = Some(0.2),
+            2 => model_bad.hazard_mean_reversion += 0.2,
+            _ => model_bad.hazard_log_volatility = 0.1,
+        }
+        let q = ccb::prepare_hybrid_cb_model(&contract, &bad, &model_bad, &cfg).unwrap();
+        assert!(
+            matches!(
+                w7_joint(&p, &q, 0.2),
+                Err(CbPricingError::InvalidRequest(_))
+            ),
+            "field={field}"
+        );
+    }
+    let mut spec = contract.spec.spec.clone();
+    spec.maturity_date = contract.valuation_date.add_days(60);
+    spec.conversion.window_end = spec.maturity_date;
+    let short = ccb::resolve_contract(
+        spec.validate().unwrap(),
+        &contract.calendar,
+        contract.valuation_date,
+        None,
+    )
+    .unwrap();
+    let q = ccb::prepare_hybrid_cb_model(&short, &m, &model, &cfg).unwrap();
+    let mut times = p.times().to_vec();
+    times.extend(q.times());
+    times.sort_by(f64::total_cmp);
+    times.dedup();
+    ccb::HybridCbJointSampler::new(
+        &times,
+        &[0.0],
+        vec![ccb::HybridCbJointIssuer {
+            prepared: &p,
+            loadings: vec![0.0],
+        }],
+        vec![ccb::HybridCbJointEquity {
+            prepared: &q,
+            issuer_index: 0,
+            loadings: vec![0.0],
+        }],
+        ccb::HybridCbJointCounterparty {
+            base_hazard: 0.2,
+            mean_reversion: 0.4,
+            log_volatility: 0.0,
+            loadings: vec![0.0],
+        },
+        17,
+    )
+    .unwrap();
+}
+
+#[test]
+fn w7_joint_path_tangents_match_calibrated_crn_bumps_and_default_scores() {
+    use ccb::*;
+    let contract = simple_contract(false);
+    let cfg = LsmcConfig {
+        num_paths: 256,
+        steps_per_year: 4,
+        seed: 17,
+        ..Default::default()
+    };
+    let model = HwHazardCbModel {
+        rate_volatility: 0.01,
+        hazard_log_volatility: 0.2,
+        default_stock_jump_fraction: 0.5,
+        ..Default::default()
+    };
+    let m = market(Some(0.1));
+    let p = prepare_hybrid_cb_model(&contract, &m, &model, &cfg).unwrap();
+    let sampler = w7_joint(&p, &p, 0.2).unwrap();
+    let directions = [
+        HybridCbRiskDirection::InitialLogSpot { equity_index: 0 },
+        HybridCbRiskDirection::DomesticParallelZeroRate,
+        HybridCbRiskDirection::IssuerParallelHazard { issuer_index: 0 },
+        HybridCbRiskDirection::CounterpartyBaseHazard,
+    ];
+    let path = sampler
+        .sample_path_with_tangents(29, 0, &directions)
+        .unwrap();
+    let plain = sampler.sample_path(29, 0).unwrap();
+    for (a, b) in path.points.iter().zip(&plain) {
+        assert_eq!(a.discount, b.discount);
+        assert_eq!(a.equity_states, b.equity_states);
+        assert_eq!(a.issuer_defaulted, b.issuer_defaulted);
+    }
+    let h = 1e-5;
+    for lane in 0..4 {
+        let bumped = |sign: f64| {
+            let mut market = m.clone();
+            match lane {
+                0 => {
+                    market.spot *= (sign * h).exp();
+                    market.equity_surface.as_mut().unwrap().spot = market.spot;
+                }
+                1 => {
+                    for (t, d) in market
+                        .discount_curve
+                        .times
+                        .iter()
+                        .zip(&mut market.discount_curve.discounts)
+                    {
+                        *d *= (-sign * h * t).exp();
+                    }
+                }
+                2 => market
+                    .credit_curve
+                    .as_mut()
+                    .unwrap()
+                    .hazard_rates
+                    .iter_mut()
+                    .for_each(|x| *x += sign * h),
+                _ => {}
+            }
+            let pp = prepare_hybrid_cb_model(&contract, &market, &model, &cfg).unwrap();
+            w7_joint(&pp, &pp, 0.2 + if lane == 3 { sign * h } else { 0.0 })
+                .unwrap()
+                .sample_path(29, 0)
+                .unwrap()
+        };
+        let up = bumped(1.0);
+        let down = bumped(-1.0);
+        for k in 0..plain.len() {
+            assert_eq!(up[k].issuer_defaulted, down[k].issuer_defaulted);
+            let t = &path.tangents[k][lane];
+            assert!(
+                ((up[k].discount.ln() - down[k].discount.ln()) / (2.0 * h) - t.log_discount).abs()
+                    < 2e-8
+            );
+            assert!(
+                ((up[k].equity_states[0].log_spot - down[k].equity_states[0].log_spot) / (2.0 * h)
+                    - t.equity_coordinates[0][0])
+                    .abs()
+                    < 2e-7
+            );
+            assert!(
+                ((up[k].counterparty_hazard_integral - down[k].counterparty_hazard_integral)
+                    / (2.0 * h)
+                    - t.counterparty_hazard_integral)
+                    .abs()
+                    < 2e-8
+            );
+        }
+    }
+    // One independent antithetic cluster per observation; E[score]=0 and E[1_survive*score]=Q'.
+    let mut means = Vec::new();
+    let mut survival = Vec::new();
+    for pair in 0..2048 {
+        let mut score = 0.0;
+        let mut survival_score = 0.0;
+        for lane in 0..2 {
+            let x = sampler
+                .sample_path_with_tangents(91, 2 * pair + lane, &directions[2..3])
+                .unwrap();
+            let score_last = x.tangents.last().unwrap()[0].issuer_default_score;
+            score += 0.5 * score_last;
+            if !x.points.last().unwrap().issuer_defaulted[0] {
+                survival_score += 0.5 * score_last;
+            }
+        }
+        means.push(score);
+        survival.push(survival_score);
+    }
+    let check = |xs: &[f64], expected: f64| {
+        let n = xs.len() as f64;
+        let mean = xs.iter().sum::<f64>() / n;
+        let se = (xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0) / n).sqrt();
+        assert!(
+            (mean - expected).abs() < 5.0 * se + 0.002,
+            "mean {mean}, expected {expected}, SE {se}"
+        );
+    };
+    check(&means, 0.0);
+    let t = *p.times().last().unwrap();
+    check(&survival, -t * (-0.1 * t).exp());
+    let zero = prepare_hybrid_cb_model(&contract, &market(Some(0.0)), &model, &cfg).unwrap();
+    assert!(
+        w7_joint(&zero, &zero, 0.0)
+            .unwrap()
+            .sample_path_with_tangents(1, 0, &directions[2..3])
+            .is_err()
+    );
+    assert!(
+        w7_joint(&zero, &zero, 0.0)
+            .unwrap()
+            .sample_path_with_tangents(1, 0, &directions[3..])
+            .is_ok()
+    );
+}
+
+#[test]
+fn w7_cash_dividend_path_jacobian_and_unique_shared_issuer_score() {
+    use ccb::*;
+    let c = simple_contract(false);
+    let mut m = market(Some(0.01));
+    m.equity_surface.as_mut().unwrap().flat_volatility = 0.0;
+    let date = c.valuation_date.add_days(60);
+    m.dividends = vec![DiscreteDividend { date, amount: 2.0 }];
+    let model = HwHazardCbModel {
+        rate_volatility: 0.0,
+        hazard_log_volatility: 0.0,
+        ..Default::default()
+    };
+    let config = LsmcConfig {
+        num_paths: 256,
+        steps_per_year: 4,
+        ..Default::default()
+    };
+    let p = prepare_hybrid_cb_model(&c, &m, &model, &config).unwrap();
+    let one = w7_joint(&p, &p, 0.2).unwrap();
+    let two = HybridCbJointSampler::new(
+        p.times(),
+        &[0.0],
+        vec![HybridCbJointIssuer {
+            prepared: &p,
+            loadings: vec![0.0],
+        }],
+        vec![
+            HybridCbJointEquity {
+                prepared: &p,
+                issuer_index: 0,
+                loadings: vec![0.0]
+            };
+            2
+        ],
+        HybridCbJointCounterparty {
+            base_hazard: 0.2,
+            mean_reversion: 0.4,
+            log_volatility: 0.2,
+            loadings: vec![0.0],
+        },
+        17,
+    )
+    .unwrap();
+    let dirs = [
+        HybridCbRiskDirection::InitialLogSpot { equity_index: 0 },
+        HybridCbRiskDirection::IssuerParallelHazard { issuer_index: 0 },
+    ];
+    for path in 0..64 {
+        let a = one.sample_path_with_tangents(77, path, &dirs).unwrap();
+        let b = two.sample_path_with_tangents(77, path, &dirs).unwrap();
+        for k in 0..a.points.len() {
+            assert_eq!(a.points[k].issuer_defaulted, b.points[k].issuer_defaulted);
+            assert_eq!(
+                a.tangents[k][1].issuer_default_score,
+                b.tangents[k][1].issuer_default_score
+            );
+            if p.times()[k] >= 60.0 / 365.0 && !a.points[k].issuer_defaulted[0] {
+                let before = m.spot * ((0.02_f64 + 0.01) * 60.0 / 365.0).exp();
+                assert!(
+                    (a.tangents[k][0].equity_coordinates[0][0] - before / (before - 2.0)).abs()
+                        < 1e-12
+                );
+            }
+            assert_eq!(b.tangents[k][0].equity_coordinates[1], [0.0; 3]);
+        }
+    }
 }

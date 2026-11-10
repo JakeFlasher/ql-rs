@@ -120,8 +120,17 @@ pub struct CbScenarioPerturbation {
     pub credit_spread_shift: f64,
 }
 
+/// Frozen training-family inputs. Only the four declared scalar directions may vary.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CbSurrogateFrozenInputs {
+    pub spec: crate::contract::ConvertibleBondSpec,
+    pub market: ConvertibleMarketSnapshot,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CbFeatureRecord {
+    #[serde(default)]
+    pub frozen_inputs: Option<Box<CbSurrogateFrozenInputs>>,
     pub spot: f64,
     pub moneyness: f64,
     pub flat_volatility: f64,
@@ -156,6 +165,8 @@ pub struct CbSurrogateDataset {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CbChebyshevSurrogate {
+    #[serde(default)]
+    pub frozen_inputs: Option<Box<CbSurrogateFrozenInputs>>,
     pub model_version: String,
     pub event_state_version: String,
     #[serde(default)]
@@ -170,6 +181,7 @@ pub struct CbChebyshevSurrogate {
     pub bond_floor_coefficients: Vec<f64>,
     pub in_sample_rmse: f64,
     pub held_out_max_abs_error: f64,
+    /// Empirical sample error only; not a mathematical domain or Greek bound.
     pub certified_error_envelope: f64,
     pub max_allowed_envelope: f64,
     pub fallback_model: CbModel,
@@ -429,12 +441,28 @@ fn canonical_debug<T: std::fmt::Debug>(value: &T) -> String {
     let mut output = String::with_capacity(text.len() + 32);
     let mut index = 0;
     while index < bytes.len() {
+        if matches!(bytes[index], b'"' | b'\'') {
+            let quote = bytes[index];
+            let start = index;
+            index += 1;
+            while index < bytes.len() {
+                let ch = bytes[index];
+                index += 1;
+                if ch == b'\\' {
+                    index = (index + 1).min(bytes.len());
+                } else if ch == quote {
+                    break;
+                }
+            }
+            output.push_str(&text[start..index]);
+            continue;
+        }
         let mut end = index;
         while end < bytes.len()
             && !bytes[end].is_ascii_whitespace()
             && !matches!(
                 bytes[end],
-                b',' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b':'
+                b',' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b':' | b'"' | b'\''
             )
         {
             end += 1;
@@ -762,7 +790,7 @@ fn price_and_extended_cb_greeks(
     // Credit sensitivity is conventionally reported as the loss in value for
     // a one-unit increase in hazard/spread, hence the non-positive sign even
     // when a backend's raw bump orientation is reversed.
-    let omicron_credit = -((up_credit - down_credit).abs() / (credit_bump + credit_down));
+    let omicron_credit = (up_credit - down_credit) / (credit_bump + credit_down);
     let recovery_center = market
         .credit_recovery
         .unwrap_or(contract.spec.spec.default_terms.recovery_rate);
@@ -1195,7 +1223,14 @@ pub(crate) fn clause_attribution_with(
     let total_model_price = price(contract, market, false)?;
     let mut terms = contract.spec.spec.clone();
     terms.resets.clear();
-    let call_price = if contract.spec.spec.resets.is_empty() {
+    terms.corporate_actions.retain(|action| {
+        !matches!(action,
+        crate::contract::CorporateAction::DownwardReset { effective_date, .. }
+        if *effective_date > contract.valuation_date)
+    });
+    let call_price = if contract.spec.spec.resets.is_empty()
+        && terms.corporate_actions.len() == contract.spec.spec.corporate_actions.len()
+    {
         total_model_price
     } else {
         price(&resolve_variant(terms.clone())?, market, false)?
@@ -1445,27 +1480,11 @@ pub fn evaluate_cb_xva_exposure_profile(
         let time = maturity * step_index as f64 / time_grid_steps as f64;
         let dt = (time - previous_time).max(0.0);
         previous_time = time;
-        // Revalue on a genuinely rolled horizon.  The final grid point can
-        // be closer than one day to maturity, in which case the shifted
-        // resolver has no remaining cashflow and we retain a small,
-        // time-scaled fallback instead of manufacturing a survival haircut.
-        let max_shift_days =
-            (contract.spec.spec.maturity_date - contract.valuation_date - 1).max(1);
-        let shift_days = ((time * 365.0).round() as i32).clamp(1, max_shift_days);
-        let shift_years = shift_days as f64 / 365.0;
-        let near_maturity = shift_days >= max_shift_days;
-        let (horizon_contract, horizon_market, horizon_scale) = match (
-            shift_contract(contract, shift_days),
-            shift_market(market, shift_days, shift_years),
-        ) {
-            (Ok(shifted_contract), Ok(shifted_market)) if !near_maturity => {
-                (shifted_contract, shifted_market, 1.0)
-            }
-            _ => {
-                let scale = ((maturity - time).max(1.0 / 365.0) / maturity).clamp(0.0, 1.0);
-                (contract.clone(), market.clone(), scale)
-            }
-        };
+        let shift_days = (time * 365.0).round() as i32;
+        let horizon_contract = shift_contract(contract, shift_days)?;
+        let settled = claims_settled(&horizon_contract);
+        let horizon_market = shift_market(market, shift_days, shift_days as f64 / 365.0)?;
+        let exchange_cash = if settled { 0.0 } else { par };
         let mut scenario_values = Vec::with_capacity(z_values.len());
         for (z, weight) in z_values.iter().copied().zip(weights.iter().copied()) {
             let drift = (rate - borrow - 0.5 * sigma * sigma) * time;
@@ -1475,15 +1494,18 @@ pub fn evaluate_cb_xva_exposure_profile(
             if let Some(surface) = scenario_market.equity_surface.as_mut() {
                 surface.spot = scenario_spot;
             }
-            let value =
-                price_without_risk(&horizon_contract, &scenario_market, &request)? * horizon_scale;
-            let positive = (value - par - xva_spec.collateral_threshold).max(0.0);
-            let negative = (par - value - xva_spec.collateral_threshold).max(0.0);
+            let value = if settled {
+                0.0
+            } else {
+                price_without_risk(&horizon_contract, &scenario_market, &request)?
+            };
+            let positive = (value - exchange_cash - xva_spec.collateral_threshold).max(0.0);
+            let negative = (exchange_cash - value - xva_spec.collateral_threshold).max(0.0);
             scenario_values.push((value, positive, negative, weight));
         }
         let expected_mark_to_market = scenario_values
             .iter()
-            .map(|(value, _, _, weight)| weight * (value - par))
+            .map(|(value, _, _, weight)| weight * (value - exchange_cash))
             .sum::<f64>();
         let expected_positive_exposure = scenario_values
             .iter()
@@ -1499,18 +1521,21 @@ pub fn evaluate_cb_xva_exposure_profile(
             .collect::<Vec<_>>();
         let potential_future_exposure_95 = weighted_percentile(&percentile_values, 0.95);
         let discount_factor = market.discount_factor(time);
-        let cp_survival_previous =
-            (-xva_spec.counterparty_hazard_rate * (time - dt).max(0.0)).exp();
-        let cp_survival = (-xva_spec.counterparty_hazard_rate * time).exp();
-        let own_survival_previous = (-xva_spec.own_hazard_rate * (time - dt).max(0.0)).exp();
-        let own_survival = (-xva_spec.own_hazard_rate * time).exp();
+        let joint_hazard = xva_spec.counterparty_hazard_rate + xva_spec.own_hazard_rate;
+        let joint_default_annuity = if joint_hazard == 0.0 {
+            dt
+        } else {
+            (-joint_hazard * (time - dt)).exp() * -(-joint_hazard * dt).exp_m1() / joint_hazard
+        };
         cva += xva_spec.counterparty_lgd
             * expected_positive_exposure
-            * (cp_survival_previous - cp_survival).max(0.0)
+            * xva_spec.counterparty_hazard_rate
+            * joint_default_annuity
             * discount_factor;
         dva += xva_spec.own_lgd
             * expected_negative_exposure
-            * (own_survival_previous - own_survival).max(0.0)
+            * xva_spec.own_hazard_rate
+            * joint_default_annuity
             * discount_factor;
         fva += xva_spec.funding_spread
             * (expected_positive_exposure + expected_negative_exposure)
@@ -2105,7 +2130,11 @@ fn eval_smooth_tf_lattice<T: Real>(
     let mut values = vec![T::zero(); steps + 1];
     let mut debt = vec![T::zero(); steps + 1];
     for index in 0..=steps {
-        let conversion = conversion_value(node_spot(steps, index));
+        let conversion = if contract.conversion_is_available(contract.spec.spec.maturity_date) {
+            conversion_value(node_spot(steps, index))
+        } else {
+            T::from_f64(-1e100)
+        };
         values[index] = smooth_max_lattice(terminal_cash, conversion, smoothing_width);
         let conversion_weight =
             (conversion - terminal_cash).smooth_heaviside(T::zero(), smoothing_width);
@@ -2159,7 +2188,15 @@ fn eval_smooth_tf_lattice<T: Real>(
                 adjusted_value += cash;
                 adjusted_debt += cash;
             }
-            let conversion = conversion_value(node);
+            let eligible = crate::afv::conversion_eligibility_date(
+                contract,
+                maturity * step as f64 / steps as f64,
+            );
+            let conversion = if contract.conversion_is_available(eligible) {
+                conversion_value(node)
+            } else {
+                T::from_f64(-1e100)
+            };
             let conversion_weight =
                 (conversion - adjusted_value).smooth_heaviside(T::zero(), smoothing_width);
             values[index] = smooth_max_lattice(adjusted_value, conversion, smoothing_width);
@@ -2175,6 +2212,7 @@ pub fn lattice_ad_cb_greeks(
     steps: usize,
     smoothing_width: f64,
 ) -> Result<LatticeAdCbGreeks, CbPricingError> {
+    crate::pide::require_immediate_conversion(contract)?;
     market.validate_for_pricing()?;
     if steps < 2 {
         return Err(CbPricingError::InvalidRequest(
@@ -2302,6 +2340,7 @@ pub fn smooth_ad_cb_greeks(
     market: &ConvertibleMarketSnapshot,
     smoothing_width: f64,
 ) -> Result<SmoothAdCbGreeks, CbPricingError> {
+    crate::pide::require_immediate_conversion(contract)?;
     market.validate_for_pricing()?;
     if !smoothing_width.is_finite() || smoothing_width <= 0.0 {
         return Err(CbPricingError::InvalidRequest(
@@ -2400,6 +2439,7 @@ pub fn try_price_cb(
     market: &ConvertibleMarketSnapshot,
     request: &CbPricingRequest,
 ) -> Result<ConvertibleBondReport, CbPricingError> {
+    crate::pide::require_immediate_conversion(contract)?;
     price_with_callback(contract, market, request, &|c, m, d| {
         dispatch_cb_model(c, m, &request.model, d)
     })
@@ -2534,6 +2574,7 @@ pub fn price_resolved_with_calibrated_slv(
     risk: &RiskRequest,
     diagnostics: &DiagnosticsRequest,
 ) -> Result<ConvertibleBondReport, CbPricingError> {
+    crate::pide::require_immediate_conversion(contract)?;
     let request = CbPricingRequest {
         risk: *risk,
         diagnostics: *diagnostics,
@@ -2714,6 +2755,7 @@ fn dispatch_cb_model(
     model: &CbModel,
     diagnostics: &DiagnosticsRequest,
 ) -> Result<(f64, f64, f64, ModelDiagnostics), CbPricingError> {
+    crate::pide::require_immediate_conversion(contract)?;
     let result = match model {
         CbModel::TfLattice(config) => {
             let result = price_tf_lattice(contract, market, config, diagnostics)?;
@@ -2860,6 +2902,10 @@ pub fn extract_cb_feature_record(
             .iter()
             .any(|reset| contract.valuation_date >= reset.effective_date);
     CbFeatureRecord {
+        frozen_inputs: Some(Box::new(CbSurrogateFrozenInputs {
+            spec: contract.spec.spec.clone(),
+            market: market.clone(),
+        })),
         spot,
         moneyness: spot / conversion_price,
         flat_volatility,
@@ -2977,6 +3023,7 @@ pub fn train_cb_chebyshev_surrogate(
         || !max_allowed_envelope.is_finite()
         || max_allowed_envelope < 0.0
         || dataset.records.is_empty()
+        || held_out_records.is_empty()
     {
         return Err(CbPricingError::InvalidRequest(
             "Chebyshev degree, ridge, envelope, or dataset is outside its domain".into(),
@@ -3006,6 +3053,28 @@ pub fn train_cb_chebyshev_surrogate(
     {
         return Err(CbPricingError::InvalidRequest(
             "surrogate records have inconsistent event-state keys or versions".into(),
+        ));
+    }
+    let frozen = dataset
+        .records
+        .first()
+        .and_then(|record| record.frozen_inputs.as_ref())
+        .ok_or_else(|| {
+            CbPricingError::InvalidRequest("surrogate training requires frozen typed inputs".into())
+        })?;
+    if dataset
+        .records
+        .iter()
+        .chain(held_out_records)
+        .any(|record| {
+            record.frozen_inputs.as_ref().is_none_or(|inputs| {
+                inputs.spec != frozen.spec
+                    || !surrogate_market_matches(&frozen.market, &inputs.market)
+            })
+        })
+    {
+        return Err(CbPricingError::InvalidRequest(
+            "surrogate samples mix different frozen input families".into(),
         ));
     }
     let multi_indices = chebyshev_multi_indices(max_degree);
@@ -3048,6 +3117,10 @@ pub fn train_cb_chebyshev_surrogate(
         .fold(0.0, f64::max);
     let certified_error_envelope = in_sample_rmse.max(held_out_max_abs_error);
     Ok(CbChebyshevSurrogate {
+        frozen_inputs: dataset
+            .records
+            .first()
+            .and_then(|r| r.frozen_inputs.clone()),
         model_version: "cb-chebyshev/v1".into(),
         event_state_version: dataset.event_state_version.clone(),
         event_state_key: dataset.event_state_key.clone(),
@@ -3067,7 +3140,7 @@ pub fn train_cb_chebyshev_surrogate(
     })
 }
 
-/// Evaluate the certified expansion with second-order AD, or delegate to the
+/// Evaluate the empirically validated expansion with second-order AD, or delegate to the
 /// trusted fallback whenever state, domain, or certification checks fail.
 pub fn price_cb_with_certified_surrogate(
     surrogate: &CbChebyshevSurrogate,
@@ -3075,6 +3148,7 @@ pub fn price_cb_with_certified_surrogate(
     market: &ConvertibleMarketSnapshot,
     request: &CbPricingRequest,
 ) -> Result<CbSurrogateValuationReport, CbPricingError> {
+    crate::pide::require_immediate_conversion(contract)?;
     market.validate_for_pricing()?;
     if market.valuation_date != contract.valuation_date
         || market.venue != contract.spec.spec.venue
@@ -3113,7 +3187,11 @@ pub fn price_cb_with_certified_surrogate(
         .iter()
         .zip(bounds.iter())
         .all(|(value, (lower, upper))| *value >= *lower - 1e-12 && *value <= *upper + 1e-12);
-    let state_matches = surrogate.event_state_key.is_some()
+    let frozen_matches = surrogate.frozen_inputs.as_ref().is_some_and(|inputs| {
+        inputs.spec == contract.spec.spec && surrogate_market_matches(&inputs.market, market)
+    });
+    let state_matches = frozen_matches
+        && surrogate.event_state_key.is_some()
         && feature.event_state_key == surrogate.event_state_key
         && feature.event_state_version == surrogate.event_state_version;
     let envelope_ok = surrogate.certified_error_envelope.is_finite()
@@ -3188,7 +3266,14 @@ pub fn price_cb_with_certified_surrogate(
         &surrogate.multi_indices,
         &chebyshev,
     );
-    if !price.val.is_finite() || !bond_floor.val.is_finite() {
+    if !price.val.is_finite()
+        || !bond_floor.val.is_finite()
+        || price
+            .d1
+            .iter()
+            .chain(price.d2.iter().flatten())
+            .any(|x| !x.is_finite())
+    {
         return Err(CbPricingError::NonFiniteResult);
     }
     Ok(CbSurrogateValuationReport {
@@ -3235,12 +3320,7 @@ fn scenario_market(
     {
         *discount *= (-perturbation.rate_shift * time).exp();
     }
-    if let Some(curve) = &mut market.credit_curve {
-        for hazard in &mut curve.hazard_rates {
-            *hazard = (*hazard + perturbation.credit_spread_shift).max(0.0);
-        }
-    }
-    Ok(market)
+    Ok(bump_credit(&market, perturbation.credit_spread_shift))
 }
 
 fn chebyshev_multi_indices(max_degree: usize) -> Vec<[usize; 4]> {
@@ -3535,9 +3615,7 @@ fn bump_conversion_price(contract: &ResolvedConvertibleBond, bump: f64) -> Resol
 }
 
 fn smooth_max<T: Real>(a: T, b: T, width: f64) -> T {
-    let w = width.max(1e-12);
-    let diff = (a - b) / w;
-    b + T::from_f64(w) * (T::one() + diff.exp()).ln()
+    smooth_max_lattice(a, b, width)
 }
 
 fn smooth_min<T: Real>(a: T, b: T, width: f64) -> T {
@@ -4364,6 +4442,7 @@ pub fn price_with_ql_step_up_ad_bridge(
     use_goldman_sachs_discounting: bool,
     steps: usize,
 ) -> Result<(ql_fixed_income::StepUpConvertibleValuation<f64>, [f64; 6]), CbPricingError> {
+    crate::pide::require_immediate_conversion(contract)?;
     let spec = to_ql_step_up_convertible_spec(
         contract,
         market,
@@ -4513,6 +4592,7 @@ pub fn price_jlt_rating_migration_cb(
     request: &CbPricingRequest,
     migration_spec: &RatingMigrationMatrixSpec,
 ) -> Result<MultiStateCreditCbReport, CbPricingError> {
+    crate::pide::require_immediate_conversion(contract)?;
     market.validate_for_pricing()?;
     validate_rating_migration_spec(migration_spec)?;
     let maturity = contract.event_grid.times.last().copied().ok_or_else(|| {
@@ -4793,9 +4873,18 @@ pub fn evaluate_capital_structure_arbitrage_hedge(
             (units * cb_spot_delta_per_unit, cds)
         }
         CapitalStructureHedgeMode::DeltaAndJumpToDefaultNeutral => {
-            let shares = units * cb_total_equity_delta_per_unit;
-            let cds = (-units * cb_jump_to_default_loss_per_unit - shares * equity_loss * spot)
-                / cds_loss_given_default;
+            let e = equity_loss * spot;
+            let alpha = 1e-4 * arb_spec.cds_risky_pv01 * spread_sensitivity_bps;
+            let denominator = cds_loss_given_default + e * alpha;
+            if denominator.abs() <= 1e-10 * (cds_loss_given_default.abs() + (e * alpha).abs()) {
+                return Err(CbPricingError::Solver(
+                    "singular delta/default hedge system".into(),
+                ));
+            }
+            let cds = -units
+                * (cb_jump_to_default_loss_per_unit + e * cb_total_equity_delta_per_unit)
+                / denominator;
+            let shares = units * cb_total_equity_delta_per_unit + alpha * cds;
             (shares, cds)
         }
     };
@@ -5163,10 +5252,9 @@ pub fn price_convertible_asset_swap_schedule(
             }
         }
 
-        let mut option_value = ascot_values[0];
-        if (spot_override - spot).abs() <= 1e-10 {
-            option_value = option_value.max(intrinsic_ascot_option_value);
-        }
+        // The observed CB quote is frozen for this spot Greek. Its immediate
+        // exercise floor therefore has zero spot derivative at every bump.
+        let option_value = ascot_values[0].max(intrinsic_ascot_option_value);
         if !option_value.is_finite() || !underlying_cb_model_price.is_finite() {
             return Err(CbPricingError::NonFiniteResult);
         }
@@ -5247,6 +5335,7 @@ pub fn evaluate_afv_ift_cb_risk(
     theta_days: Option<f64>,
     diagnostics: &DiagnosticsRequest,
 ) -> Result<AfvIftCbRiskReport, CbPricingError> {
+    crate::pide::require_immediate_conversion(contract)?;
     market.validate_for_pricing()?;
     if !contract.spec.spec.face_per_unit.is_finite() || contract.spec.spec.face_per_unit <= 0.0 {
         return Err(CbPricingError::InvalidRequest(
@@ -5277,21 +5366,22 @@ pub fn evaluate_afv_ift_cb_risk(
     let result = &ift_greeks.pde_result;
     let mut theta = 0.0;
     if let Some(days) = theta_days {
-        if contract.valuation_date.add_days(days as i32) < contract.spec.spec.maturity_date {
-            let rolled_contract = shift_contract(contract, days as i32)?;
-            let rolled_market = shift_market(market, days as i32, days / 365.0)?;
-            let (rolled, rolled_solves) = crate::afv::price_afv_pde_with_solve_count(
-                &rolled_contract,
-                &rolled_market,
+        let count = std::cell::Cell::new(0);
+        let rolled = rolled_price_with(contract, market, days as i32, &|c, m| {
+            let (result, solves) = crate::afv::price_afv_pde_with_solve_count(
+                c,
+                m,
                 afv_config,
                 &DiagnosticsRequest {
                     include_convergence: false,
                     ..Default::default()
                 },
             )?;
-            pde_solves += rolled_solves;
-            theta = (rolled.total_price - result.total_price) / days;
-        }
+            count.set(count.get() + solves);
+            Ok(result.total_price)
+        })?;
+        pde_solves += count.get();
+        theta = (rolled - result.total_price) / days;
     }
     let parity =
         contract.state.conversion_ratio * market.spot / contract.spec.spec.face_per_unit * 100.0;
@@ -5327,5 +5417,111 @@ pub fn evaluate_afv_ift_cb_risk(
         bond_floor_cs01: 1e-4 * ift_greeks.bond_floor_omicron,
         ift_greeks,
         pde_solves,
+    })
+}
+
+fn surrogate_market_matches(
+    base: &ConvertibleMarketSnapshot,
+    market: &ConvertibleMarketSnapshot,
+) -> bool {
+    let vol = |m: &ConvertibleMarketSnapshot| m.equity_surface.map_or(0.0, |v| v.flat_volatility);
+    let perturbation = CbScenarioPerturbation {
+        spot_multiplier: market.spot / base.spot,
+        vol_shift: vol(market) - vol(base),
+        rate_shift: -market.discount_factor(1.0).ln() + base.discount_factor(1.0).ln(),
+        credit_spread_shift: market.hazard_rate(1.0) - base.hazard_rate(1.0),
+    };
+    let Ok(mut expected) = scenario_market(base, &perturbation) else {
+        return false;
+    };
+    let close = |a: f64, b: f64| (a - b).abs() <= 2e-12 * (1.0 + a.abs().max(b.abs()));
+    if expected.discount_curve.times != market.discount_curve.times
+        || expected.discount_curve.discounts.len() != market.discount_curve.discounts.len()
+        || !expected
+            .discount_curve
+            .discounts
+            .iter()
+            .zip(&market.discount_curve.discounts)
+            .all(|(&a, &b)| close(a, b))
+    {
+        return false;
+    }
+    expected.discount_curve = market.discount_curve.clone();
+    match (&expected.credit_curve, &market.credit_curve) {
+        (Some(a), Some(b))
+            if a.pillar_times == b.pillar_times
+                && a.hazard_rates.len() == b.hazard_rates.len()
+                && a.hazard_rates
+                    .iter()
+                    .zip(&b.hazard_rates)
+                    .all(|(&a, &b)| close(a, b)) => {}
+        (None, None) => {}
+        (Some(a), None) if a.hazard_rates.iter().all(|h| *h == 0.0) => {}
+        _ => return false,
+    }
+    expected.credit_curve = market.credit_curve.clone();
+    expected.spot = market.spot;
+    if let (Some(a), Some(b)) = (&mut expected.equity_surface, market.equity_surface) {
+        if !close(a.flat_volatility, b.flat_volatility) {
+            return false;
+        }
+        a.flat_volatility = b.flat_volatility;
+        a.spot = b.spot;
+    }
+    expected == *market
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConversionDeliveryRiskReport {
+    pub value: f64,
+    pub parameter_tangents: Vec<f64>,
+    /// Ex-claim price change per calendar day; paid delivery/default cash is excluded.
+    pub theta_per_day: Option<f64>,
+}
+
+/// Roll an explicitly elected receivable, not an expired unconverted bond.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_conversion_delivery_risk(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    pending: &crate::pide::ResolvedConversionDelivery,
+    jumps: Option<crate::pide::CcbJumpModel>,
+    config: &crate::pide::JumpAfvPideConfig,
+    policy: &crate::pide::ConversionDeliveryPolicy,
+    parameters: &[crate::pide::JumpRiskParameter],
+    theta_days: Option<u32>,
+) -> Result<ConversionDeliveryRiskReport, CbPricingError> {
+    if theta_days.is_some_and(|d| {
+        d == 0
+            || d > i32::MAX as u32
+            || market.valuation_date.days().checked_add(d as i32).is_none()
+    }) {
+        return Err(CbPricingError::InvalidRequest(
+            "invalid pending-delivery theta days".into(),
+        ));
+    }
+    let (value, parameter_tangents) = crate::pide::price_resolved_conversion_delivery(
+        contract, market, pending, jumps, config, policy, parameters,
+    )?;
+    let theta_per_day = theta_days
+        .map(|days| {
+            let rolled = shift_market(market, days as i32, days as f64 / 365.0)?;
+            let next = crate::pide::price_resolved_conversion_delivery(
+                contract,
+                &rolled,
+                pending,
+                jumps,
+                config,
+                policy,
+                &[],
+            )?
+            .0;
+            Ok::<_, CbPricingError>((next - value) / days as f64)
+        })
+        .transpose()?;
+    Ok(ConversionDeliveryRiskReport {
+        value,
+        parameter_tangents,
+        theta_per_day,
     })
 }

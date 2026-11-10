@@ -2120,3 +2120,469 @@ fn w6_pfe_keeps_sampled_issuer_default_zero_mass_before_maturity() {
     );
     assert_eq!(report.surface_queries, cfg.evaluation_paths);
 }
+
+fn w7_risk_config() -> ql_portfolio::NettingXvaRiskConfig {
+    use ql_portfolio::*;
+    NettingXvaRiskConfig {
+        factors: vec![
+            NettingXvaRiskFactor::CounterpartyBaseHazard,
+            NettingXvaRiskFactor::OwnHazardRate,
+            NettingXvaRiskFactor::BorrowFundingSpread,
+            NettingXvaRiskFactor::LendFundingSpread,
+            NettingXvaRiskFactor::ImFundingSpread,
+        ],
+        scope: NettingXvaRiskScope::ConditionalUnitClaims,
+        include_trade_marginals: true,
+        include_removals: true,
+    }
+}
+
+fn w7_cash_fixture(
+    rate: f64,
+    face: f64,
+    coupon: bool,
+) -> (ccb::PreparedHybridCbModel, ccb::HybridCbChebyshevSurface) {
+    let (base, _) = netting_fixture(face, 0.0, false);
+    let mut spec = base.contract().spec.spec.clone();
+    if coupon {
+        spec.coupons.push(ccb::CouponPeriod {
+            start_date: spec.issue_date,
+            end_date: spec.issue_date.add_days(30),
+            payment_date: spec.issue_date.add_days(30),
+            ex_coupon_days: 0,
+            fixing_date: None,
+            kind: ccb::CouponKind::Fixed { rate: 0.12 },
+            day_count: ccb::DayCountConvention::Act365Fixed,
+        });
+    }
+    let c = ccb::resolve_contract(
+        spec.validate().unwrap(),
+        &base.contract().calendar,
+        base.contract().valuation_date,
+        None,
+    )
+    .unwrap();
+    let mut market = base.market().clone();
+    for (t, d) in market
+        .discount_curve
+        .times
+        .iter()
+        .zip(&mut market.discount_curve.discounts)
+    {
+        *d = (-rate * t).exp();
+    }
+    let cfg = ccb::LsmcConfig {
+        num_paths: 256,
+        steps_per_year: 12,
+        antithetic_control_variate: true,
+        ..Default::default()
+    };
+    let p = ccb::prepare_hybrid_cb_model(&c, &market, base.model(), &cfg).unwrap();
+    let horizons = p
+        .times()
+        .iter()
+        .map(|&t| ccb::HybridCbHorizonRequest {
+            horizon_time: t,
+            bounds: [
+                (market.spot.ln() + rate * t, market.spot.ln() + rate * t),
+                (0.0, 0.0),
+                (0.0, 0.0),
+            ],
+            degrees: [0; 3],
+        })
+        .collect();
+    let s = ccb::fit_hybrid_cb_chebyshev_surface(
+        &p,
+        &ccb::HybridCbSurfaceRequest {
+            horizons,
+            config: cfg,
+        },
+    )
+    .unwrap();
+    (p, s)
+}
+
+#[test]
+fn w7_forward_mpor_credit_and_funding_have_distinct_discount_integrals() {
+    use ql_portfolio::*;
+    for rate in [-0.1, 0.0, 0.1] {
+        for coupon in [false, true] {
+            let (p, s) = w7_cash_fixture(rate, 250.0, coupon);
+            let end = *p.times().last().unwrap();
+            let times = [0.0, end];
+            let f = netting_factors(&[("i", "e")]);
+            let mut cfg = netting_config(&times, &f);
+            cfg.csa.margin_period_of_risk_steps = 1;
+            cfg.exposure_horizon_count = 1;
+            cfg.csa.opening_vm_received = 5.0;
+            cfg.csa.initial_margin_received = 3.0;
+            cfg.csa.initial_margin_posted = 2.0;
+            let trade = ConvertibleNettingSetTradeSpec {
+                trade_id: "cash",
+                issuer_id: "i",
+                equity_id: "e",
+                signed_face_notional: 100.0,
+                prepared: &p,
+                surface: &s,
+                payoff: ConvertibleExposurePayoff::CbLinkedClaim,
+            };
+            let a = |r: f64| {
+                if r == 0.0 {
+                    end
+                } else {
+                    -(-r * end).exp_m1() / r
+                }
+            };
+            let coupon_pv = if coupon {
+                100.0 * 0.12 * 30.0 / 365.0 * (-rate * 30.0 / 365.0).exp()
+            } else {
+                0.0
+            };
+            let pv = 100.0 * (-rate * end).exp() + coupon_pv;
+            let report = prepare_convertible_netting_set_xva(&[trade.clone()], &cfg)
+                .unwrap()
+                .evaluate_risk(cfg.mark_mode, &w7_risk_config())
+                .unwrap();
+            close(report.clean_value, pv, 2e-9);
+            close(
+                report.base.cva,
+                (pv - 5.0 - 3.0 * (-rate * end).exp()) * 0.2 * 0.6 * a(0.3),
+                2e-10,
+            );
+            close(report.base.fca, (pv - 5.0) * 0.03 * a(rate + 0.3), 2e-10);
+            close(
+                report.base.im_funding_cost,
+                2.0 * 0.02 * a(rate + 0.3),
+                1e-13,
+            );
+            assert!(report.allocations[0].euler.is_none());
+            let short = ConvertibleNettingSetTradeSpec {
+                signed_face_notional: -100.0,
+                ..trade
+            };
+            cfg.csa.opening_vm_received = -5.0;
+            let r = evaluate_convertible_netting_set_xva(&[short], &cfg).unwrap();
+            close(
+                r.dva,
+                (pv - 5.0 - 2.0 * (-rate * end).exp()) * 0.1 * 0.6 * a(0.3),
+                2e-10,
+            );
+        }
+    }
+}
+
+#[test]
+fn w7_exact_signed_face_marginals_conserve_every_homogeneous_component_near_kinks() {
+    use ql_portfolio::*;
+    for face in [100.0, 250.0] {
+        let (p, s) = netting_fixture(face, 0.0, false);
+        let times: Vec<_> = s.slices().iter().map(|s| s.value.horizon_time()).collect();
+        let f = netting_factors(&[("i", "e")]);
+        let mut cfg = netting_config(&times, &f);
+        cfg.csa.vm_enabled = true;
+        cfg.csa.coverage_receive = 0.3;
+        cfg.csa.coverage_post = 0.6;
+        for reusable in [true, false] {
+            cfg.csa.received_vm_reusable = reusable;
+            for faces in [
+                [100.0, -99.995],
+                [100.0, -100.0],
+                [-100.0, 99.995],
+                [1e8, -99_995_000.0],
+            ] {
+                let trades: Vec<_> = faces
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &n)| ConvertibleNettingSetTradeSpec {
+                        trade_id: if i == 0 { "long" } else { "short" },
+                        issuer_id: "i",
+                        equity_id: "e",
+                        signed_face_notional: n,
+                        prepared: &p,
+                        surface: &s,
+                        payoff: ConvertibleExposurePayoff::CbLinkedClaim,
+                    })
+                    .collect();
+                let prepared = prepare_convertible_netting_set_xva(&trades, &cfg).unwrap();
+                let cached = prepared.prepare_unit_claims(cfg.mark_mode).unwrap();
+                let r = cached.evaluate_risk(&w7_risk_config()).unwrap();
+                for component in 0..6 {
+                    let base = r.base.components().components()[component];
+                    let total: f64 = r
+                        .allocations
+                        .iter()
+                        .map(|a| a.euler.unwrap().components()[component])
+                        .sum();
+                    let gross: f64 = r
+                        .allocations
+                        .iter()
+                        .map(|a| a.euler.unwrap().components()[component].abs())
+                        .sum();
+                    close(total, base, 128.0 * f64::EPSILON * gross.max(1.0));
+                }
+                if faces[0] + faces[1] > 0.0 {
+                    assert!(r.allocations[1].euler.unwrap().cva < 0.0);
+                    close(
+                        r.allocations[0].marginal_per_face.cva,
+                        r.base.cva / (faces[0] + faces[1]),
+                        1e-10,
+                    );
+                } else if faces[0] + faces[1] == 0.0 {
+                    assert_eq!(r.base.components(), NettingXvaComponents::default());
+                    assert_eq!(r.allocations[0].status, NettingXvaDerivativeStatus::AtKink);
+                }
+                for (i, a) in r.allocations.iter().enumerate() {
+                    let mut removed = faces;
+                    removed[i] = 0.0;
+                    let without = cached.evaluate_components_with_notionals(&removed).unwrap();
+                    for ((x, y), z) in r
+                        .base
+                        .components()
+                        .components()
+                        .into_iter()
+                        .zip(without.components())
+                        .zip(a.removal.unwrap().components())
+                    {
+                        close(x - y, z, 1e-8);
+                    }
+                }
+                assert_eq!(r.work.bumped_full_evaluations, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn w7_ledger_risk_matches_full_netting_bump_ladders_and_nonhomogeneous_replays() {
+    use ql_portfolio::*;
+    let (p, s) = netting_fixture(250.0, 0.0, false);
+    let times: Vec<_> = s.slices().iter().map(|s| s.value.horizon_time()).collect();
+    let mut factors = netting_factors(&[("i", "e")]);
+    factors.counterparty_log_volatility = 0.2;
+    let mut cfg = netting_config(&times, &factors);
+    cfg.csa.vm_enabled = true;
+    cfg.csa.coverage_receive = 0.6;
+    cfg.csa.coverage_post = 0.4;
+    cfg.csa.threshold_receive = 10.0;
+    cfg.csa.threshold_post = 7.0;
+    cfg.csa.mta_receive = 2.0;
+    cfg.csa.mta_post = 3.0;
+    cfg.csa.opening_vm_received = 4.0;
+    cfg.csa.initial_margin_received = 2.0;
+    cfg.csa.initial_margin_posted = 5.0;
+    let trades: Vec<_> = [100.0, -60.0]
+        .into_iter()
+        .enumerate()
+        .map(|(i, n)| ConvertibleNettingSetTradeSpec {
+            trade_id: if i == 0 { "a" } else { "b" },
+            issuer_id: "i",
+            equity_id: "e",
+            signed_face_notional: n,
+            prepared: &p,
+            surface: &s,
+            payoff: ConvertibleExposurePayoff::CbLinkedClaim,
+        })
+        .collect();
+    let prepared = prepare_convertible_netting_set_xva(&trades, &cfg).unwrap();
+    let cached = prepared.prepare_unit_claims(cfg.mark_mode).unwrap();
+    let r = cached.evaluate_risk(&w7_risk_config()).unwrap();
+    assert!(r.euler_residual.is_none());
+    assert!(r.allocations.iter().all(|a| a.euler.is_none()));
+    assert!(
+        r.allocations
+            .iter()
+            .all(|a| a.status == NettingXvaDerivativeStatus::BranchLocalMta)
+    );
+    for (i, a) in r.allocations.iter().enumerate() {
+        for h in [1e-3, 5e-4, 2e-3] {
+            let mut up = [100.0, -60.0];
+            let mut down = up;
+            up[i] += h;
+            down[i] -= h;
+            let u = cached.evaluate_components_with_notionals(&up).unwrap();
+            let d = cached.evaluate_components_with_notionals(&down).unwrap();
+            for ((u, d), expected) in u
+                .components()
+                .into_iter()
+                .zip(d.components())
+                .zip(a.marginal_per_face.components())
+            {
+                close((u - d) / (2.0 * h), expected, 2e-9);
+            }
+        }
+    }
+    for (lane, sensitivity) in r.sensitivities.iter().enumerate() {
+        assert!(sensitivity.standard_error.is_some());
+        for h in [1e-5, 5e-6, 2e-5] {
+            let bump = |sign: f64| {
+                let mut f = factors.clone();
+                let mut c = cfg.clone();
+                match lane {
+                    0 => f.counterparty_base_hazard += sign * h,
+                    1 => f.own_hazard_rate += sign * h,
+                    2 => c.funding_borrow_spread += sign * h,
+                    3 => c.funding_lend_spread += sign * h,
+                    _ => c.im_funding_spread += sign * h,
+                }
+                c.factors = &f;
+                evaluate_convertible_netting_set_xva(&trades, &c)
+                    .unwrap()
+                    .components()
+            };
+            let u = bump(1.0);
+            let d = bump(-1.0);
+            for ((u, d), expected) in u
+                .components()
+                .into_iter()
+                .zip(d.components())
+                .zip(sensitivity.derivative.unwrap().components())
+            {
+                close((u - d) / (2.0 * h), expected, 2e-8);
+            }
+        }
+    }
+    let mut risk = w7_risk_config();
+    risk.factors.push(NettingXvaRiskFactor::LogSpot {
+        equity_id: "e".into(),
+    });
+    let unavailable = cached.evaluate_risk(&risk).unwrap();
+    assert_eq!(
+        unavailable.sensitivities.last().unwrap().status,
+        NettingXvaDerivativeStatus::Unavailable
+    );
+    assert!(
+        unavailable
+            .sensitivities
+            .last()
+            .unwrap()
+            .derivative
+            .is_none()
+    );
+    risk.scope = NettingXvaRiskScope::RecalibratedModel;
+    assert!(
+        cached
+            .evaluate_risk(&risk)
+            .unwrap()
+            .sensitivities
+            .iter()
+            .all(|s| s.derivative.is_none())
+    );
+}
+
+#[test]
+fn w7_zero_hazard_one_sided_risk_and_finite_derived_report_guards() {
+    use ql_portfolio::*;
+    let (p, s) = netting_fixture(100.0, 0.0, false);
+    let times: Vec<_> = s.slices().iter().map(|s| s.value.horizon_time()).collect();
+    let mut f = netting_factors(&[("i", "e")]);
+    f.counterparty_base_hazard = 0.0;
+    f.own_hazard_rate = 0.0;
+    let mut cfg = netting_config(&times, &f);
+    let t = ConvertibleNettingSetTradeSpec {
+        trade_id: "a",
+        issuer_id: "i",
+        equity_id: "e",
+        signed_face_notional: 100.0,
+        prepared: &p,
+        surface: &s,
+        payoff: ConvertibleExposurePayoff::CbLinkedClaim,
+    };
+    let r = prepare_convertible_netting_set_xva(&[t.clone()], &cfg)
+        .unwrap()
+        .evaluate_risk(cfg.mark_mode, &w7_risk_config())
+        .unwrap();
+    assert_eq!(r.base.cva, 0.0);
+    assert_eq!(
+        r.sensitivities[0].status,
+        NettingXvaDerivativeStatus::OneSided
+    );
+    close(
+        r.sensitivities[0].derivative.unwrap().cva,
+        100.0 * 0.6 * times.last().unwrap(),
+        1e-10,
+    );
+    assert!(r.sensitivities[1].derivative.unwrap().fca < 0.0); // survival affects funding even at zero own hazard
+    cfg.csa.initial_margin_posted = 100.0;
+    cfg.funding_borrow_spread = 4e306;
+    cfg.im_funding_spread = 4e306;
+    assert!(matches!(
+        evaluate_convertible_netting_set_xva(&[t], &cfg),
+        Err(AscotXvaError::Numerical(_))
+    ));
+    let mut bad = r.base.clone();
+    bad.fca = 1e308;
+    bad.im_funding_cost = 1e308;
+    bad.fva = f64::INFINITY;
+    assert!(bad.validate().is_err());
+    let mut bad = r.clone();
+    bad.all_in_value = f64::INFINITY;
+    assert!(bad.validate().is_err());
+}
+
+#[test]
+fn w7_antithetic_cluster_error_and_exact_mta_boundary_are_explicit() {
+    use ql_portfolio::*;
+    let (p, s) = netting_fixture(100.0, 0.8, false);
+    let end = *p.times().last().unwrap();
+    let times = [0.0, end];
+    let f = netting_factors(&[("i", "e")]);
+    let mut cfg = netting_config(&times, &f);
+    cfg.evaluation_paths = 128;
+    cfg.exposure_horizon_count = 1;
+    cfg.csa.margin_period_of_risk_steps = 1;
+    let trade = ConvertibleNettingSetTradeSpec {
+        trade_id: "cash",
+        issuer_id: "i",
+        equity_id: "e",
+        signed_face_notional: 100.0,
+        prepared: &p,
+        surface: &s,
+        payoff: ConvertibleExposurePayoff::CbLinkedClaim,
+    };
+    let r = prepare_convertible_netting_set_xva(&[trade], &cfg)
+        .unwrap()
+        .evaluate_risk(cfg.mark_mode, &w7_risk_config())
+        .unwrap();
+    let a = -(-0.3 * end).exp_m1() / 0.3;
+    let da = ((1.0 + 0.3 * end) * (-0.3 * end).exp() - 1.0) / 0.09;
+    let coefficient = 0.6 * (a + 0.2 * da);
+    let derivative = r.sensitivities[0].derivative.unwrap().cva;
+    // With p(default)<1/2 an antithetic pair has either no default (100 cash)
+    // or exactly one default (70 average cash). Infer the observed pair fraction.
+    let fraction = (100.0 - derivative / coefficient) / 30.0;
+    assert!(fraction > 0.0 && fraction < 1.0);
+    let expected_se = 30.0 * coefficient * (fraction * (1.0 - fraction) / 63.0).sqrt();
+    close(
+        r.sensitivities[0].standard_error.unwrap().cva,
+        expected_se,
+        2e-12,
+    );
+    let (p, s) = netting_fixture(100.0, 0.0, false);
+    let times = [0.0, *p.times().last().unwrap()];
+    let mut cfg = netting_config(&times, &f);
+    cfg.csa.vm_enabled = true;
+    cfg.csa.coverage_receive = 0.5;
+    cfg.csa.mta_receive = 50.0;
+    let trade = ConvertibleNettingSetTradeSpec {
+        trade_id: "mta",
+        issuer_id: "i",
+        equity_id: "e",
+        signed_face_notional: 100.0,
+        prepared: &p,
+        surface: &s,
+        payoff: ConvertibleExposurePayoff::CbLinkedClaim,
+    };
+    let prepared = prepare_convertible_netting_set_xva(&[trade], &cfg).unwrap();
+    let r = prepared
+        .evaluate_risk(cfg.mark_mode, &w7_risk_config())
+        .unwrap();
+    assert_eq!(r.allocations[0].status, NettingXvaDerivativeStatus::AtKink);
+    assert!(r.allocations[0].euler.is_none());
+    let mut risk = w7_risk_config();
+    risk.include_trade_marginals = false;
+    risk.include_removals = false;
+    let no_allocations = prepared.evaluate_risk(cfg.mark_mode, &risk).unwrap();
+    assert!(no_allocations.allocations.is_empty());
+    assert!(no_allocations.base.trade_cva_contributions.is_empty());
+    assert_eq!(no_allocations.work.ledger_sweeps, 1);
+}

@@ -239,3 +239,116 @@ fn value_only_contraction_allocates_nothing() {
     let allocations = ALLOCATION_COUNT.with(|c| c.replace(None).unwrap());
     assert_eq!(allocations, 0);
 }
+
+#[test]
+fn fused_clenshaw_gradients_are_allocation_free_through_degree_256() {
+    for degrees in [[3, 2, 2], [32, 2, 1], [256, 2, 1]] {
+        let bounds = [(-2.0, 3.0), (-0.3, 0.2), (-1.0, 2.0)];
+        let [nx, nz, ny] = degrees;
+        let f = |x: f64, z: f64, y: f64| 2.0 + x * x + x * z + x * y + z * y + z * z;
+        let tensor = ChebyshevTensor3D::fit(nx, nz, ny, bounds, f).unwrap();
+        for x in [-2.0, -0.7, 3.0] {
+            let [z, y] = [0.07, 0.37];
+            ALLOCATION_COUNT.with(|c| c.set(Some(0)));
+            let result = tensor.eval_clenshaw(std::hint::black_box([x, z, y]));
+            let allocations = ALLOCATION_COUNT.with(|c| c.replace(None).unwrap());
+            assert_eq!(allocations, 0);
+            let expected = [2.0 * x + z + y, x + y + 2.0 * z, x + z];
+            let old = tensor.eval_with_derivatives(x, z, y);
+            assert!((result.value - f(x, z, y)).abs() < 1e-11);
+            assert!((result.value - tensor.eval_value_clenshaw(x, z, y)).abs() < 1e-12);
+            for ((a, b), c) in result
+                .gradient
+                .into_iter()
+                .zip(expected)
+                .zip([old.dv_dx, old.dv_dz, old.dv_dy])
+            {
+                // High-degree endpoint differentiation amplifies DCT rounding by n^2.
+                let tolerance = 2e-12 * (nx as f64).powi(2).max(1.0);
+                assert!((a - b).abs() < tolerance, "degree={nx}: {a} != {b}");
+                assert!((a - c).abs() < tolerance);
+            }
+        }
+    }
+    let tensor = ChebyshevTensor3D::fit(
+        2,
+        0,
+        0,
+        [(0.0, 1e-50), (0.0, 0.0), (0.0, 0.0)],
+        |x, _, _| (x / 1e-50).powi(2),
+    )
+    .unwrap();
+    let v = tensor.eval_clenshaw([0.3e-50, 0.0, 0.0]);
+    assert!((v.value - 0.09).abs() < 1e-15);
+    assert!((v.gradient[0] * 1e-50 - 0.6).abs() < 1e-14);
+    assert_eq!(&v.gradient[1..], &[0.0, 0.0]);
+    assert!(
+        tensor
+            .eval_clenshaw([f64::NAN, 0.0, 0.0])
+            .gradient
+            .iter()
+            .all(|x| x.is_nan())
+    );
+}
+
+#[test]
+fn collapsed_legacy_axes_are_constant_and_reject_nonconstant_coefficients() {
+    use ql_xva::{ChebyshevInterpolant1D, ChebyshevTensor2D};
+    let mut one = ChebyshevInterpolant1D::from_fn(1.0, 1.0, 5, |_| 7.0);
+    assert_eq!(one.eval_clenshaw(1.0), 7.0);
+    assert_eq!(one.eval_barycentric(1.0), 7.0);
+    one.coeffs.push(0.1);
+    assert!(one.eval_clenshaw(1.0).is_nan());
+    assert!(one.eval_barycentric(1.0).is_nan());
+    for collapse_x in [false, true] {
+        let (ax, bx, ay, by) = if collapse_x {
+            (1.0, 1.0, -2.0, 2.0)
+        } else {
+            (-2.0, 2.0, 1.0, 1.0)
+        };
+        let mut two = ChebyshevTensor2D::from_fn(ax, bx, ay, by, 4, |x, y| x * x + 2.0 * y * y);
+        let (x, y) = if collapse_x { (1.0, 0.3) } else { (0.3, 1.0) };
+        assert!((two.eval_clenshaw(x, y) - (x * x + 2.0 * y * y)).abs() < 1e-13);
+        assert!((two.eval_barycentric(x, y) - (x * x + 2.0 * y * y)).abs() < 1e-13);
+        if collapse_x {
+            two.coeffs.push(vec![1.0; two.coeffs[0].len()]);
+        } else {
+            two.coeffs[0].push(1.0);
+        }
+        assert!(two.eval_clenshaw(x, y).is_nan());
+        assert!(two.eval_barycentric(x, y).is_nan());
+    }
+}
+
+#[test]
+fn malformed_legacy_chebyshev_storage_is_rejected_without_panics() {
+    let constant = ql_xva::ChebyshevTensor2D::from_fn(0.0, 1e-100, 0.0, 1e-100, 0, |_, _| 7.0);
+    assert_eq!(constant.eval_clenshaw(f64::MAX, f64::MAX), 7.0);
+    let one = ql_xva::ChebyshevInterpolant1D::from_fn(1.0, 1.0, 0, |_| 7.0);
+    assert!(one.eval_clenshaw(f64::NAN).is_nan());
+    let large = ql_xva::ChebyshevInterpolant1D::from_fn(1e308, 1e308, 0, |x| x);
+    assert_eq!(large.eval_clenshaw(1e308), 1e308);
+    for field in 0..4 {
+        let mut bad = one.clone();
+        match field {
+            0 => bad.coeffs.clear(),
+            1 => bad.nodes.clear(),
+            2 => bad.weights.clear(),
+            _ => bad.values.clear(),
+        }
+        assert!(bad.eval_clenshaw(1.0).is_nan());
+        assert!(bad.eval_barycentric(1.0).is_nan());
+    }
+    let two = ql_xva::ChebyshevTensor2D::from_fn(0.0, 1.0, 0.0, 1.0, 2, |x, y| x * y);
+    for field in 0..4 {
+        let mut bad = two.clone();
+        match field {
+            0 => bad.coeffs.clear(),
+            1 => bad.coeffs[0].clear(),
+            2 => bad.values.clear(),
+            _ => bad.y.nodes.clear(),
+        }
+        assert!(bad.eval_clenshaw(0.5, 0.5).is_nan());
+        assert!(bad.eval_barycentric(0.5, 0.5).is_nan());
+    }
+}

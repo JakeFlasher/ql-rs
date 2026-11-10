@@ -78,8 +78,11 @@ fn inlined_catalog_workloads_have_finite_ad_fd_partials() {
 fn all_benchmark_suites_have_numerical_parity() {
     let rows = ql_benches::run_all_benchmark_suites_with_config(0, 1);
     assert!(!rows.is_empty());
-    assert_eq!(rows.len(), 155);
-    assert_eq!(rows.last().unwrap().id, "155_ccb_netting_set_surface_xva");
+    assert_eq!(rows.len(), 156);
+    assert_eq!(
+        rows.last().unwrap().id,
+        "156_ccb_netting_set_xva_greeks_and_allocation"
+    );
     for row in rows {
         assert!(row.parity_ok, "{} parity flag is false", row.id);
         assert!(row.max_abs_diff.is_finite());
@@ -107,4 +110,13 @@ fn netting_surface_xva_checks_each_component_against_conditional_amc() {
     });
     assert_eq!(row.id, "155_ccb_netting_set_surface_xva");
     assert!(row.parity_ok && row.max_abs_diff <= row.parity_tol);
+}
+
+#[test]
+fn netting_greeks_and_allocation_have_componentwise_cached_ledger_parity() {
+    let row = ql_benches::harness::with_config_override(0, 1, || {
+        ql_benches::benchmark_ccb_netting_set_xva_greeks_and_allocation(1)
+    });
+    assert_eq!(row.id, "156_ccb_netting_set_xva_greeks_and_allocation");
+    assert!(row.parity_ok && row.max_abs_diff <= 1e-7);
 }

@@ -2509,7 +2509,7 @@ fn malformed_exported_policy_returns_errors_without_indexing_invalid_nodes() {
                     value,
                 );
             }
-            1 => bad.policy.get_mut(&key).unwrap().action_index = 1,
+            1 => bad.policy.get_mut(&key).unwrap().action_index = bad.actions.len(),
             _ => bad.actions[0].cb_units = 1.0,
         }
         assert!(replay_cb_t0_t1_optimal_policy(&bad, &tape, T0T1ReplayMode::OnGridExact).is_err());
@@ -2618,5 +2618,442 @@ fn tail_minimum_conversion_lot_and_zero_stock_do_not_erase_senior_put_rights() {
             .unwrap(),
         0.0,
         1e-12,
+    );
+}
+
+fn w7_institutional_config(
+    _c: &ResolvedConvertibleBond,
+    closes: &[f64],
+) -> CbInstitutionalGameConfig {
+    let policy = CbResetHistoryPolicy {
+        call: CounterRestart::PreserveContemporaneousComparisons,
+        reset: CounterRestart::NextEligibleClose,
+        put: CounterRestart::AtEffectiveClose,
+    };
+    let averages = (1..=20)
+        .map(|i| TradingAverageObservation {
+            date: d(8).add_days(i - 21),
+            close: 8.0,
+            turnover_minor_units: 400,
+            volume_shares: 1,
+        })
+        .collect();
+    let nodes = closes
+        .iter()
+        .enumerate()
+        .map(|(i, spot)| CbInstitutionalMarketNode {
+            observation: TradingAverageObservation {
+                date: d(8 + i as u8),
+                close: *spot,
+                turnover_minor_units: 400,
+                volume_shares: 1,
+            },
+            audited_bps_update: None,
+            asset_gross_return: 1.0,
+            stock_trading_open: true,
+            conversion_service_open: true,
+            successors: if i + 1 < closes.len() {
+                vec![(i + 1, 1.0)]
+            } else {
+                vec![]
+            },
+            interval_default_probability: 0.0,
+        })
+        .collect();
+    CbInstitutionalGameConfig {
+        initial_state: CbInstitutionalState {
+            market_node: 0,
+            strike_ticks: 100000,
+            principal_per_unit: 100.0,
+            issue_cb_units: 1.0,
+            existing_shares: 1_000_000.0,
+            economic_book_equity: 1_000_000.0,
+            audited_bps: Some(1.0),
+            firm_assets: 1_000_000.0,
+            histories: Default::default(),
+            averages,
+            call_decision_due: false,
+            reset_decision_due: false,
+            noncall_through: None,
+            nonreset_through: None,
+            pending_vote: None,
+            interest_year: 0,
+            annual_put: AnnualPutState::NotTriggered,
+            pending: vec![],
+        },
+        market_nodes: nodes,
+        issuance_regime: CbIssuanceRegime::Public,
+        conversion_eligible_from: d(8),
+        delivered_shares_transferable_from: d(8),
+        history_policy: policy,
+        adjustment_history_policy: policy,
+        average_normalizations: vec![],
+        shareholders: ShareholderVoteStructure::default(),
+        objective: IssuerGovernanceObjective::MaximizeExistingShareholderValue,
+        candidate_reset_ticks: vec![],
+        board_to_meeting_dates: vec![],
+        lawful_decline_call_end_dates: vec![],
+        lawful_decline_reset_end_dates: vec![],
+        call_notice_dates: vec![],
+        put_declaration_windows: vec![],
+        par_floor: Some(1.0),
+        max_joint_states: 10_000,
+    }
+}
+
+#[test]
+fn w7_f01_turnover_floor_has_exact_rational_and_publication_cutoff_oracles() {
+    let c = resolve(spec(2));
+    let config = w7_institutional_config(&c, &[8.0, 8.0, 8.0]);
+    let mut tape = config.initial_state.averages;
+    assert_eq!(
+        cb_institutional_floor_ticks(&tape, d(8), Some(1.0), Some(1.0), 0.0, 2).unwrap(),
+        400
+    );
+    for o in &mut tape {
+        o.turnover_minor_units *= 3;
+        o.volume_shares *= 3;
+    }
+    assert_eq!(
+        cb_institutional_floor_ticks(&tape, d(8), None, None, 0.0, 2).unwrap(),
+        400
+    );
+    tape[19].turnover_minor_units = 3600;
+    assert_eq!(
+        cb_institutional_floor_ticks(&tape, d(8), None, None, 0.0, 2).unwrap(),
+        1200
+    );
+    tape.push(TradingAverageObservation {
+        date: d(10),
+        close: 8.0,
+        turnover_minor_units: 99999,
+        volume_shares: 1,
+    });
+    assert_eq!(
+        cb_institutional_floor_ticks(&tape, d(8), None, None, 0.0, 2).unwrap(),
+        1200
+    );
+    assert!(cb_institutional_floor_ticks(&tape[..19], d(8), None, None, 0.0, 2).is_err());
+    tape[0].volume_shares = 0;
+    assert!(cb_institutional_floor_ticks(&tape, d(8), None, None, 0.0, 2).is_err());
+}
+
+#[test]
+fn w7_k3a_fixed_proposal_is_rechecked_at_egm_with_recusal_and_regime() {
+    let mut s = spec(2);
+    s.conversion.window_start = d(10);
+    s.resets.push(reset(d(8), 5.0, None));
+    let c = resolve(s);
+    let m = market(8.0, 0.0, 0.0, 0.0);
+    let mut config = w7_institutional_config(&c, &[8.0, 8.0, 8.0]);
+    config.candidate_reset_ticks = vec![50000];
+    config.board_to_meeting_dates = vec![(d(8), d(9))];
+    let r = solve_cb_institutional_governance_game(&c, &m, &config).unwrap();
+    close(r.holder_price_per_unit, 160.0, 1e-10);
+    assert_eq!(r.reset_approval_probability, 1.0);
+    assert!(matches!(
+        r.initial_board_action,
+        CbInstitutionalBoardAction::ProposeFixedReset { .. }
+    ));
+    let mut later = config.clone();
+    later.market_nodes[1].audited_bps_update = Some(6.0);
+    close(
+        solve_cb_institutional_governance_game(&c, &m, &later)
+            .unwrap()
+            .holder_price_per_unit,
+        106.0,
+        1e-10,
+    );
+    config.shareholders.controlling_holds_cb = true;
+    config.shareholders.minority_holds_cb_fraction = 1.0;
+    assert_eq!(
+        solve_cb_institutional_governance_game(&c, &m, &config)
+            .unwrap()
+            .reset_approval_probability,
+        0.0
+    );
+    config.issuance_regime = CbIssuanceRegime::OrdinaryListedTargeted;
+    assert!(solve_cb_institutional_governance_game(&c, &m, &config).is_err());
+    config.issuance_regime = CbIssuanceRegime::RestructuringException {
+        reset_eligible_from: d(10),
+    };
+    let mut private = c.clone();
+    private.spec.spec.instrument_class = InstrumentClass::PrivatePlacement;
+    assert_eq!(
+        solve_cb_institutional_governance_game(&private, &m, &config)
+            .unwrap()
+            .reset_approval_probability,
+        0.0
+    );
+    config.issuance_regime = CbIssuanceRegime::Public;
+    config.initial_state.nonreset_through = Some(d(10));
+    assert_eq!(
+        solve_cb_institutional_governance_game(&c, &m, &config)
+            .unwrap()
+            .reset_approval_probability,
+        0.0
+    );
+}
+
+#[test]
+fn w7_f02_binding_refusal_matches_independent_two_branch_enumeration() {
+    let mut s = spec(2);
+    s.issuer_calls.push(IssuerCallWindow {
+        price: 120.0,
+        ..call(d(10), None)
+    });
+    let c = resolve(s);
+    let m = market(5.0, 0.0, 0.0, 0.0);
+    let mut config = w7_institutional_config(&c, &[5.0, 5.0, 20.0]);
+    config.objective = IssuerGovernanceObjective::MinimizeFinancingCost;
+    config.market_nodes[0].successors = vec![(1, 0.9), (2, 0.1)];
+    config.market_nodes[1].observation.date = d(10);
+    config.market_nodes[1].successors.clear();
+    config.market_nodes[2].observation.date = d(10);
+    config.lawful_decline_call_end_dates = vec![(d(8), d(10)), (d(10), d(11))];
+    config.call_notice_dates = vec![
+        CbResolvedNoticeDates {
+            announcement: d(8),
+            last_trade: d(8),
+            last_conversion: d(8),
+            registration: d(8),
+            payment: d(8),
+        },
+        CbResolvedNoticeDates {
+            announcement: d(10),
+            last_trade: d(10),
+            last_conversion: d(10),
+            registration: d(10),
+            payment: d(10),
+        },
+    ];
+    let r = solve_cb_institutional_governance_game(&c, &m, &config).unwrap();
+    close(r.holder_price_per_unit, 0.9 * 106.0 + 0.1 * 200.0, 1e-10);
+    assert_eq!(
+        r.initial_board_action,
+        CbInstitutionalBoardAction::DeclineCall { through: d(10) }
+    );
+    assert_eq!(r.call_announcement_probability, 0.0);
+    config.max_joint_states = 1;
+    assert!(matches!(
+        solve_cb_institutional_governance_game(&c, &m, &config),
+        Err(CbPricingError::ResourceLimit(_))
+    ));
+}
+
+#[test]
+fn w7_f04_restart_profiles_keep_order_and_distinguish_effective_close() {
+    for (policy, expected) in [
+        (
+            CounterRestart::PreserveContemporaneousComparisons,
+            vec![true, false, true],
+        ),
+        (CounterRestart::AtEffectiveClose, vec![false]),
+        (CounterRestart::NextEligibleClose, vec![]),
+    ] {
+        let mut h = vec![true, false, true];
+        restart_cb_clause_history(&mut h, policy, false);
+        assert_eq!(h, expected);
+    }
+    let mut s = spec(2);
+    s.resets.push(reset(d(8), 5.0, None));
+    let c = resolve(s);
+    let mut config = w7_institutional_config(&c, &[8.0, 8.0, 8.0]);
+    config.initial_state.histories[0] = vec![true];
+    assert!(
+        solve_cb_institutional_governance_game(&c, &market(8.0, 0.0, 0.0, 0.0), &config).is_err()
+    );
+}
+
+#[test]
+fn w7_f05_put_window_forfeits_and_does_not_reopen_same_interest_year() {
+    let mut s = spec(2);
+    s.conversion.window_start = d(10);
+    s.holder_puts.push(HolderPutWindow {
+        price: 120.0,
+        ..put(d(10), None)
+    });
+    let c = resolve(s);
+    let m = market(5.0, 0.0, 0.0, 0.0);
+    let mut config = w7_institutional_config(&c, &[5.0, 5.0, 5.0]);
+    config.initial_state.annual_put = AnnualPutState::DeclarationOpen {
+        first: d(7),
+        last: d(7),
+    };
+    config.put_declaration_windows = vec![(d(9), d(9), d(10))];
+    close(
+        solve_cb_institutional_governance_game(&c, &m, &config)
+            .unwrap()
+            .holder_price_per_unit,
+        106.0,
+        1e-10,
+    );
+    config.initial_state.annual_put = AnnualPutState::NotTriggered;
+    close(
+        solve_cb_institutional_governance_game(&c, &m, &config)
+            .unwrap()
+            .holder_price_per_unit,
+        120.0,
+        1e-10,
+    );
+}
+
+#[test]
+fn w7_f15_f16_nested_execution_and_unused_locate_have_replay_oracles() {
+    let initial = CbHedgeInventoryState {
+        locked_today_shares: 10.0,
+        locate_capacity_shares: 10.0,
+        ..Default::default()
+    };
+    let config = policy_config(
+        CbConstrainedHedgeGridConfig {
+            annual_stock_volatility: 0.0,
+            horizon_sessions: 1,
+            periods_per_session: 1,
+            stock_trade_sizes: vec![-10.0, 0.0],
+            target_cash: 90.0,
+            execution: CbHedgeExecutionConfig {
+                annual_borrow_rate: 25.2,
+                ..no_fees()
+            },
+            ..Default::default()
+        },
+        10.0,
+    );
+    let r = solve_cb_t0_t1_constrained_hedge_with_policy(&initial, &config).unwrap();
+    assert_eq!(r.t1_relaxed_expected_squared_error, 0.0);
+    assert_eq!(r.no_proxy_expected_squared_error, 0.0);
+    let replay =
+        replay_cb_t0_t1_optimal_policy(&r, &policy_tape(&config, 0).0, T0T1ReplayMode::OnGridExact)
+            .unwrap();
+    assert_eq!(replay.realized_squared_errors, [0.0; 3]);
+    let initial = CbHedgeInventoryState {
+        short_borrowed_shares: 5.0,
+        locate_capacity_shares: 10.0,
+        ..Default::default()
+    };
+    let mut config = policy_config(
+        CbConstrainedHedgeGridConfig {
+            annual_stock_volatility: 0.0,
+            horizon_sessions: 1,
+            periods_per_session: 1,
+            stock_trade_sizes: vec![-5.0, 0.0],
+            execution: no_fees(),
+            ..Default::default()
+        },
+        10.0,
+    );
+    config.node_inputs[0][0].borrow_recall_shares = 2.0;
+    let r = solve_cb_t0_t1_constrained_hedge_with_policy(&initial, &config).unwrap();
+    let index = r
+        .actions
+        .iter()
+        .position(|a| a.stock_shares == -5.0)
+        .unwrap();
+    assert!(
+        r.no_proxy_policy[&T0T1PolicyStateKey::new(0, 0, &initial).unwrap()].action_values[index]
+            .is_some()
+    );
+}
+
+#[test]
+fn w7_f17_decimal_entitlement_never_uses_an_epsilon_to_deliver_shares() {
+    let mut s = spec(4);
+    s.conversion.initial_price = 1.08;
+    s.conversion.initial_ratio = 100.0 / 1.08;
+    let c = resolve(s);
+    let m = market(2.0, 0.0, 0.0, 0.0);
+    let mut cfg = tail_config();
+    cfg.cb_units = 81.0;
+    let r = evaluate_cb_forced_redemption_tail_unwind(&c, &m, &cfg).unwrap();
+    assert_eq!(r.integer_share_entitlement, 7500);
+    assert_eq!(r.residual_cash_entitlement, 0.0);
+    cfg.cb_units = 81.0_f64.next_down();
+    let r = evaluate_cb_forced_redemption_tail_unwind(&c, &m, &cfg).unwrap();
+    assert_eq!(r.integer_share_entitlement, 7499);
+    assert!(r.residual_cash_entitlement > 1.07);
+}
+
+#[test]
+fn w7_k3a_pending_coupon_default_and_calendar_eligibility_are_separate() {
+    let mut s = spec(1);
+    s.conversion.window_start = d(9);
+    let c = resolve(s);
+    let mut cfg = w7_institutional_config(&c, &[5.0, 5.0]);
+    let m = market(5.0, 0.0, 0.0, 0.0);
+    cfg.initial_state
+        .pending
+        .push(CbPendingInstitutionalClaim::EarnedCoupon {
+            payment: d(8),
+            cash_per_unit: 2.0,
+        });
+    close(
+        solve_cb_institutional_governance_game(&c, &m, &cfg)
+            .unwrap()
+            .holder_price_per_unit,
+        108.0,
+        1e-12,
+    );
+    cfg.market_nodes[0].interval_default_probability = 1.0;
+    close(
+        solve_cb_institutional_governance_game(&c, &m, &cfg)
+            .unwrap()
+            .holder_price_per_unit,
+        42.0,
+        1e-12,
+    );
+    cfg.market_nodes[0].interval_default_probability = f64::NAN;
+    assert!(solve_cb_institutional_governance_game(&c, &m, &cfg).is_err());
+}
+
+#[test]
+fn w7_f16_failed_recall_is_not_an_unused_locate_withdrawal() {
+    let initial = CbHedgeInventoryState {
+        short_borrowed_shares: 5.0,
+        locate_capacity_shares: 10.0,
+        ..Default::default()
+    };
+    let mut config = policy_config(
+        CbConstrainedHedgeGridConfig {
+            annual_stock_volatility: 0.0,
+            horizon_sessions: 1,
+            periods_per_session: 1,
+            stock_trade_sizes: vec![0.0],
+            execution: no_fees(),
+            ..Default::default()
+        },
+        10.0,
+    );
+    config.node_inputs[0][0].borrow_recall_shares = 2.0;
+    config.node_inputs[0][0].limit_up_locked = true;
+    for node in &mut config.node_inputs[1] {
+        node.locate_capacity_shares = 20.0;
+        node.limit_up_locked = true;
+    }
+    let solved = solve_cb_t0_t1_constrained_hedge_with_policy(&initial, &config).unwrap();
+    let after = CbHedgeInventoryState {
+        locate_capacity_shares: 8.0,
+        ..initial
+    };
+    assert!(
+        solved
+            .no_proxy_policy
+            .contains_key(&T0T1PolicyStateKey::new(1, 0, &after).unwrap())
+    );
+    let report = replay_cb_t0_t1_optimal_policy(
+        &solved,
+        &policy_tape(&config, 0).0,
+        T0T1ReplayMode::OnGridExact,
+    )
+    .unwrap();
+    for state in report.final_inventories {
+        assert_eq!(state.locate_capacity_shares, 20.0);
+        assert_eq!(state.short_borrowed_shares, 5.0);
+    }
+    assert!(
+        report
+            .executions
+            .iter()
+            .all(|e| e.blocked_recall_shares == 2.0)
     );
 }

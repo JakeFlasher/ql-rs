@@ -133,11 +133,11 @@ pub struct ChebyshevInterpolant1D {
 }
 impl ChebyshevInterpolant1D {
     pub fn from_fn(a: f64, b: f64, degree: usize, f: impl Fn(f64) -> f64) -> Self {
-        let n = degree;
+        let n = if a == b { 0 } else { degree };
         let mut nodes = Vec::with_capacity(n + 1);
         let mut values = Vec::with_capacity(n + 1);
         if n == 0 {
-            let x = 0.5 * (a + b);
+            let x = a + 0.5 * (b - a);
             nodes.push(x);
             values.push(f(x));
             return Self {
@@ -150,8 +150,7 @@ impl ChebyshevInterpolant1D {
             };
         }
         for j in 0..=n {
-            let x =
-                (a + b) * 0.5 + (b - a) * 0.5 * (std::f64::consts::PI * j as f64 / n as f64).cos();
+            let x = a + (b - a) * 0.5 * (1.0 + (std::f64::consts::PI * j as f64 / n as f64).cos());
             nodes.push(x);
             values.push(f(x));
         }
@@ -182,9 +181,9 @@ impl ChebyshevInterpolant1D {
         }
     }
     fn empty_grid(a: f64, b: f64, degree: usize) -> Self {
-        let n = degree;
+        let n = if a == b { 0 } else { degree };
         if n == 0 {
-            let x = 0.5 * (a + b);
+            let x = a + 0.5 * (b - a);
             return Self {
                 a,
                 b,
@@ -195,9 +194,7 @@ impl ChebyshevInterpolant1D {
             };
         }
         let nodes = (0..=n)
-            .map(|j| {
-                (a + b) * 0.5 + (b - a) * 0.5 * (std::f64::consts::PI * j as f64 / n as f64).cos()
-            })
+            .map(|j| a + (b - a) * 0.5 * (1.0 + (std::f64::consts::PI * j as f64 / n as f64).cos()))
             .collect::<Vec<_>>();
         let weights = (0..=n)
             .map(|j| {
@@ -214,11 +211,53 @@ impl ChebyshevInterpolant1D {
             coeffs: vec![0.0; n + 1],
         }
     }
+    fn valid_shape(&self) -> bool {
+        let n = self.coeffs.len();
+        n != 0
+            && self.nodes.len() == n
+            && self.values.len() == n
+            && self.weights.len() == n
+            && self.a.is_finite()
+            && self.b.is_finite()
+            && self.a <= self.b
+            && (self.b - self.a).is_finite()
+            && self
+                .nodes
+                .iter()
+                .chain(&self.values)
+                .chain(&self.weights)
+                .chain(&self.coeffs)
+                .all(|v| v.is_finite())
+            && self.nodes.iter().all(|x| *x >= self.a && *x <= self.b)
+            && if self.a == self.b {
+                self.coeffs.iter().skip(1).all(|c| *c == 0.0)
+                    && self.values.iter().all(|v| *v == self.coeffs[0])
+            } else {
+                self.nodes.windows(2).all(|w| w[0] > w[1])
+            }
+    }
     pub fn eval_barycentric(&self, x: f64) -> f64 {
+        if !self.valid_shape() || !x.is_finite() {
+            return f64::NAN;
+        }
+        if self.a == self.b {
+            return self.coeffs[0];
+        }
         barycentric_eval_slice(&self.nodes, &self.weights, &self.values, x)
     }
     pub fn eval_clenshaw<T: Real>(&self, x: T) -> T {
-        let u = (x - T::from_f64((self.a + self.b) * 0.5)) / T::from_f64((self.b - self.a) * 0.5);
+        if !self.valid_shape() || !x.val().is_finite() {
+            return T::from_f64(f64::NAN);
+        }
+        if self.a == self.b || self.coeffs.len() == 1 {
+            return T::from_f64(if self.coeffs.iter().skip(1).any(|c| *c != 0.0) {
+                f64::NAN
+            } else {
+                self.coeffs[0]
+            });
+        }
+        let u =
+            (x - T::from_f64(self.a)) / T::from_f64(self.b - self.a) * T::from_f64(2.0) - T::one();
         let n = self.coeffs.len() - 1;
         let mut b1 = T::zero();
         let mut b2 = T::zero();
@@ -256,43 +295,12 @@ impl ChebyshevTensor2D {
             .collect();
         let nx = x.nodes.len() - 1;
         let ny = y.nodes.len() - 1;
-        let mut coeffs = vec![vec![0.; ny + 1]; nx + 1];
-        if nx == 0 || ny == 0 {
-            coeffs[0][0] = values[0][0];
-        } else {
-            let cos_x: Vec<Vec<f64>> = (0..=nx)
-                .map(|k| {
-                    (0..=nx)
-                        .map(|i| (std::f64::consts::PI * k as f64 * i as f64 / nx as f64).cos())
-                        .collect()
-                })
-                .collect();
-            let cos_y: Vec<Vec<f64>> = (0..=ny)
-                .map(|l| {
-                    (0..=ny)
-                        .map(|j| (std::f64::consts::PI * l as f64 * j as f64 / ny as f64).cos())
-                        .collect()
-                })
-                .collect();
-            let mut row_sum_y = vec![vec![0.0; ny + 1]; nx + 1];
-            for (i, row) in row_sum_y.iter_mut().enumerate() {
-                let ai = if i == 0 || i == nx { 0.5 } else { 1. };
-                for (l, sum) in row.iter_mut().enumerate() {
-                    let mut sum_j = 0.0;
-                    for j in 0..=ny {
-                        let aj = if j == 0 || j == ny { 0.5 } else { 1. };
-                        sum_j += aj * values[i][j] * cos_y[l][j];
-                    }
-                    *sum = ai * sum_j;
-                }
-            }
-            for (k, coeff_row) in coeffs.iter_mut().enumerate() {
-                for (l, coeff) in coeff_row.iter_mut().enumerate() {
-                    let ak = if k == 0 || k == nx { 0.5 } else { 1. };
-                    let al = if l == 0 || l == ny { 0.5 } else { 1. };
-                    *coeff = 4. * ak * al / (nx as f64 * ny as f64)
-                        * (0..=nx).map(|i| row_sum_y[i][l] * cos_x[k][i]).sum::<f64>();
-                }
+        let mut coeffs: Vec<Vec<f64>> =
+            values.iter().map(|row| lobatto_coefficients(row)).collect();
+        for j in 0..=ny {
+            let column: Vec<_> = (0..=nx).map(|i| coeffs[i][j]).collect();
+            for (i, c) in lobatto_coefficients(&column).into_iter().enumerate() {
+                coeffs[i][j] = c;
             }
         }
         Self {
@@ -302,7 +310,27 @@ impl ChebyshevTensor2D {
             coeffs,
         }
     }
+    fn valid_collapsed_axes(&self) -> bool {
+        self.x.valid_shape()
+            && self.y.valid_shape()
+            && self.coeffs.len() == self.x.nodes.len()
+            && self.values.len() == self.x.nodes.len()
+            && self
+                .coeffs
+                .iter()
+                .chain(&self.values)
+                .all(|row| row.len() == self.y.nodes.len() && row.iter().all(|v| v.is_finite()))
+            && !self.coeffs.iter().enumerate().any(|(i, row)| {
+                row.iter().enumerate().any(|(j, c)| {
+                    *c != 0.0
+                        && ((self.x.a == self.x.b && i != 0) || (self.y.a == self.y.b && j != 0))
+                })
+            })
+    }
     pub fn eval_barycentric(&self, x: f64, y: f64) -> f64 {
+        if !self.valid_collapsed_axes() || !x.is_finite() || !y.is_finite() {
+            return f64::NAN;
+        }
         let n = self.x.nodes.len();
         if n <= 32 {
             let mut vals = [0.0_f64; 32];
@@ -319,10 +347,21 @@ impl ChebyshevTensor2D {
         }
     }
     pub fn eval_clenshaw<T: Real>(&self, x: T, y: T) -> T {
-        let uy = (y - T::from_f64((self.y.a + self.y.b) * 0.5))
-            / T::from_f64((self.y.b - self.y.a) * 0.5);
-        let ux = (x - T::from_f64((self.x.a + self.x.b) * 0.5))
-            / T::from_f64((self.x.b - self.x.a) * 0.5);
+        if !x.val().is_finite() || !y.val().is_finite() {
+            return T::from_f64(f64::NAN);
+        }
+        if !self.valid_collapsed_axes() {
+            return T::from_f64(f64::NAN);
+        }
+        let coordinate = |v: T, a: f64, b: f64, constant: bool| {
+            if constant || a == b {
+                T::zero()
+            } else {
+                (v - T::from_f64(a)) / T::from_f64(b - a) * T::from_f64(2.0) - T::one()
+            }
+        };
+        let uy = coordinate(y, self.y.a, self.y.b, self.coeffs[0].len() == 1);
+        let ux = coordinate(x, self.x.a, self.x.b, self.coeffs.len() == 1);
         let two_uy = T::from_f64(2.) * uy;
         let two_ux = T::from_f64(2.) * ux;
         let eval_row = |row: &[f64]| {
@@ -347,6 +386,59 @@ impl ChebyshevTensor2D {
         let row0 = eval_row(&self.coeffs[0]);
         ux * outer_b1 - outer_b2 + row0
     }
+}
+
+fn lobatto_coefficients(values: &[f64]) -> Vec<f64> {
+    let n = values.len() - 1;
+    if n == 0 {
+        return values.to_vec();
+    }
+    (0..=n)
+        .map(|k| {
+            let sum: f64 = values
+                .iter()
+                .enumerate()
+                .map(|(j, v)| {
+                    let w = if j == 0 || j == n { 0.5 } else { 1.0 };
+                    w * v * (std::f64::consts::PI * (j * k) as f64 / n as f64).cos()
+                })
+                .sum();
+            sum * if k == 0 || k == n { 1.0 } else { 2.0 } / n as f64
+        })
+        .collect()
+}
+
+/// Physical coordinate derivatives, in the tensor's [x, z, y] order.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Chebyshev3DValueGradient {
+    pub value: f64,
+    pub gradient: [f64; 3],
+}
+
+// Full-weight Clenshaw, carrying inner-contraction derivatives without buffers.
+fn clenshaw_gradient(
+    degree: usize,
+    u: f64,
+    scale: f64,
+    axis: usize,
+    coefficient: impl Fn(usize) -> Chebyshev3DValueGradient,
+) -> Chebyshev3DValueGradient {
+    let mut b1 = Chebyshev3DValueGradient::default();
+    let mut b2 = b1;
+    for k in (0..=degree).rev() {
+        let c = coefficient(k);
+        let multiplier = if k == 0 { 1.0 } else { 2.0 };
+        let mut b0 = Chebyshev3DValueGradient {
+            value: multiplier * u * b1.value - b2.value + c.value,
+            gradient: std::array::from_fn(|d| {
+                multiplier * u * b1.gradient[d] - b2.gradient[d] + c.gradient[d]
+            }),
+        };
+        b0.gradient[axis] += multiplier * scale * b1.value;
+        b2 = b1;
+        b1 = b0;
+    }
+    b1
 }
 
 /// Dense Lobatto tensor, with y contiguous, then z, then x.
@@ -555,6 +647,39 @@ impl ChebyshevTensor3D {
         u[0] * b1 - b2 + plane(0)
     }
 
+    /// Full-coefficient value and physical gradient, with constant scratch at every admitted degree.
+    pub fn eval_clenshaw(&self, x: [f64; 3]) -> Chebyshev3DValueGradient {
+        if !self.contains(x[0], x[1], x[2]) {
+            return Chebyshev3DValueGradient {
+                value: f64::NAN,
+                gradient: [f64::NAN; 3],
+            };
+        }
+        let scale: [f64; 3] = std::array::from_fn(|d| {
+            if self.degrees[d] == 0 {
+                0.0
+            } else {
+                2.0 / (self.bounds[d].1 - self.bounds[d].0)
+            }
+        });
+        let u: [f64; 3] = std::array::from_fn(|d| {
+            if self.degrees[d] == 0 {
+                0.0
+            } else {
+                2.0 * ((x[d] - self.bounds[d].0) / (self.bounds[d].1 - self.bounds[d].0)) - 1.0
+            }
+        });
+        let [nx, nz, ny] = self.degrees;
+        clenshaw_gradient(nx, u[0], scale[0], 0, |i| {
+            clenshaw_gradient(nz, u[1], scale[1], 1, |j| {
+                clenshaw_gradient(ny, u[2], scale[2], 2, |k| Chebyshev3DValueGradient {
+                    value: self.coefficients[(i * (nz + 1) + j) * (ny + 1) + k],
+                    gradient: [0.0; 3],
+                })
+            })
+        })
+    }
+
     /// Degree-zero axes have zero interpolation derivatives, not inferred model Greeks.
     pub fn eval_with_derivatives(&self, x: f64, z: f64, y: f64) -> Chebyshev3DEval {
         if !self.contains(x, z, y) {
@@ -611,6 +736,9 @@ impl ChebyshevTensor3D {
 
 #[inline]
 fn barycentric_eval_slice(nodes: &[f64], weights: &[f64], values: &[f64], u: f64) -> f64 {
+    if nodes.len() == 1 && u.is_finite() {
+        return values[0];
+    }
     for (j, &node) in nodes.iter().enumerate() {
         if (u - node).abs() < 1e-14 {
             return values[j];

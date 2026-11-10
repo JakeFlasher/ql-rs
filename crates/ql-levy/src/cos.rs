@@ -1,4 +1,4 @@
-use crate::LevyModel;
+use crate::{LevyModel, QlError};
 use ql_ad::Real;
 use ql_instruments::OptionType;
 
@@ -48,11 +48,65 @@ pub fn cos_levy_price_strip<T: Real, M: LevyModel<T>>(
     option_type: OptionType,
     n_terms: usize,
 ) -> Vec<T> {
+    try_cos_levy_price_strip(
+        model,
+        spot,
+        strikes,
+        rate,
+        div_yield,
+        expiry,
+        option_type,
+        n_terms,
+    )
+    .expect("invalid COS pricing inputs")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn try_cos_levy_price<T: Real, M: LevyModel<T>>(
+    model: &M,
+    spot: T,
+    strike: T,
+    rate: T,
+    div_yield: T,
+    expiry: T,
+    option_type: OptionType,
+    n_terms: usize,
+) -> Result<T, QlError> {
+    Ok(try_cos_levy_price_strip(
+        model,
+        spot,
+        &[strike],
+        rate,
+        div_yield,
+        expiry,
+        option_type,
+        n_terms,
+    )?[0])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn try_cos_levy_price_strip<T: Real, M: LevyModel<T>>(
+    model: &M,
+    spot: T,
+    strikes: &[T],
+    rate: T,
+    div_yield: T,
+    expiry: T,
+    option_type: OptionType,
+    n_terms: usize,
+) -> Result<Vec<T>, QlError> {
+    crate::fft::validate_fft_inputs(spot, strikes, rate, div_yield, expiry)?;
+    if expiry.val() > 0.0 && !(1..=65_536).contains(&n_terms) {
+        return Err(QlError::InvalidArgument("COS requires 1..=65536 terms"));
+    }
+    if model.exponential_moment_is_finite(1.0)? == Some(false) {
+        return Err(QlError::InvalidArgument("Levy process has no stock moment"));
+    }
     if strikes.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if expiry.val() <= 0.0 {
-        return strikes
+        return Ok(strikes
             .iter()
             .map(|&k| {
                 if option_type.is_call() {
@@ -61,14 +115,22 @@ pub fn cos_levy_price_strip<T: Real, M: LevyModel<T>>(
                     (k - spot).max_val(T::zero())
                 }
             })
-            .collect();
+            .collect());
     }
     let (c1, c2, c4) = model.cumulants(rate, div_yield, expiry);
+    if [c1, c2, c4].iter().any(|x| !x.val().is_finite()) || c2.val() < 0.0 {
+        return Err(QlError::InvalidArgument("invalid COS cumulants"));
+    }
     let width = T::from_f64(12.0) * (c2 + c4.max_val(T::zero()).sqrt()).sqrt();
     if width.val() < 1e-12 {
         let forward = spot * ((rate - div_yield) * expiry).exp();
         let discount = (-rate * expiry).exp();
-        return strikes
+        if !forward.val().is_finite() || !discount.val().is_finite() {
+            return Err(QlError::InvalidArgument(
+                "non-finite COS forward or discount",
+            ));
+        }
+        return Ok(strikes
             .iter()
             .map(|&k| {
                 let intrinsic = if option_type.is_call() {
@@ -78,21 +140,36 @@ pub fn cos_levy_price_strip<T: Real, M: LevyModel<T>>(
                 };
                 discount * intrinsic
             })
-            .collect();
+            .collect());
     }
     // One grid covers every strike-shifted density and the exercise boundary.
     // Moving endpoints stay in T so the discretization has consistent Greeks.
     let mut a = T::zero();
     let mut b = T::zero();
     for &k in strikes {
-        let center = (spot / k).ln() + c1;
+        let center = spot.ln() - k.ln() + c1;
         a = a.min_val(center - width);
         b = b.max_val(center + width);
     }
     let w = b - a;
     // Preserve the requested frequency resolution when the union is wider.
-    let count = ((n_terms as f64 * (w / (width * 2.0)).val()).ceil() as usize).max(n_terms);
+    let required = (n_terms as f64 * (w / (width * 2.0)).val()).ceil();
+    if !required.is_finite() || required > 65_536.0 {
+        return Err(QlError::InvalidArgument(
+            "COS union grid exceeds 65536 terms",
+        ));
+    }
+    let count = (required as usize).max(n_terms);
+    if count
+        .checked_mul(strikes.len())
+        .is_none_or(|work| work > 16_777_216)
+    {
+        return Err(QlError::InvalidArgument("COS strip work limit exceeded"));
+    }
     let drift = rate - div_yield + model.martingale_compensator();
+    if !drift.val().is_finite() {
+        return Err(QlError::InvalidArgument("non-finite COS drift"));
+    }
     let mut terms = Vec::with_capacity(count);
     for n in 0..count {
         let u = T::from_f64(n as f64 * std::f64::consts::PI) / w;
@@ -108,10 +185,10 @@ pub fn cos_levy_price_strip<T: Real, M: LevyModel<T>>(
     }
     let df_r = (-rate * expiry).exp();
     let spot_df_q = spot * (-div_yield * expiry).exp();
-    strikes
+    let prices: Vec<T> = strikes
         .iter()
         .map(|&k| {
-            let x0 = (spot / k).ln();
+            let x0 = spot.ln() - k.ln();
             let mut sum = T::zero();
             for (n, &(u, pr, pi, coeff)) in terms.iter().enumerate() {
                 let phase = u * (x0 - a);
@@ -125,5 +202,9 @@ pub fn cos_levy_price_strip<T: Real, M: LevyModel<T>>(
                 put
             }
         })
-        .collect()
+        .collect();
+    if prices.iter().any(|p| !p.val().is_finite()) {
+        return Err(QlError::InvalidArgument("non-finite COS price"));
+    }
+    Ok(prices)
 }

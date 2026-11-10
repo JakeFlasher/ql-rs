@@ -75,6 +75,11 @@ pub struct ConvertibleDeskSnapshot {
     /// Typed, position-ordered detail behind the optional frontier display labels.
     pub frontier_analysis: Option<std::sync::Arc<ql_portfolio::ConvertibleBookFrontierValuation>>,
     pub netting_set_xva: Option<std::sync::Arc<ql_portfolio::ConvertibleNettingSetXvaReport>>,
+    pub netting_set_xva_risk:
+        Option<std::sync::Arc<ql_portfolio::ConvertibleNettingSetXvaRiskReport>>,
+    /// Financial identity supplied by the desk's resolved book, not inferred from aggregate faces.
+    pub netting_trade_bindings:
+        Option<std::sync::Arc<Vec<ql_portfolio::ConvertibleNettingTradeBinding>>>,
     pub dirty_price_per_100: f64,
     pub clean_price_per_100: f64,
     pub accrued_interest_per_100: f64,
@@ -92,6 +97,26 @@ impl ConvertibleDeskSnapshot {
         mut self,
         report: std::sync::Arc<ql_portfolio::ConvertibleNettingSetXvaReport>,
     ) -> Result<Self, &'static str> {
+        report
+            .validate()
+            .map_err(|_| "invalid netting XVA report")?;
+        if !(self.total_cash_pv - report.total_xva()).is_finite() {
+            return Err("netting all-in desk value overflow");
+        }
+        if let Some(bindings) = &self.netting_trade_bindings {
+            if !report.trade_cva_contributions.is_empty()
+                && (bindings.len() != report.trade_cva_contributions.len()
+                    || bindings
+                        .iter()
+                        .zip(&report.trade_cva_contributions)
+                        .any(|(a, b)| {
+                            a.trade_id != b.trade_id
+                                || a.signed_face_notional != b.signed_face_notional
+                        }))
+            {
+                return Err("netting trade identities do not match the bound book");
+            }
+        }
         let near = |a: f64, b: f64| {
             a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-12 * a.abs().max(b.abs()).max(1.0)
         };
@@ -103,8 +128,134 @@ impl ConvertibleDeskSnapshot {
         {
             return Err("netting XVA does not match snapshot date, currency or book notionals");
         }
+        self.netting_set_xva_risk = None;
         self.netting_set_xva = Some(report);
         Ok(self)
+    }
+
+    /// Bind the ordered live book before attaching model risk; changing it invalidates XVA payloads.
+    pub fn with_netting_set_trades(
+        mut self,
+        trades: &[ql_portfolio::ConvertibleNettingSetTradeSpec<'_>],
+    ) -> Result<Self, &'static str> {
+        let net: f64 = trades.iter().map(|t| t.signed_face_notional).sum();
+        let gross: f64 = trades.iter().map(|t| t.signed_face_notional.abs()).sum();
+        if trades.is_empty()
+            || !net.is_finite()
+            || !gross.is_finite()
+            || net != self.net_face_notional
+            || gross != self.gross_face_notional
+            || trades.iter().any(|t| {
+                t.prepared.contract().valuation_date != self.as_of
+                    || t.prepared.market().currency != self.currency
+            })
+        {
+            return Err("netting book does not match desk identity/notionals");
+        }
+        self.netting_trade_bindings = Some(std::sync::Arc::new(
+            trades
+                .iter()
+                .map(|t| ql_portfolio::ConvertibleNettingTradeBinding {
+                    trade_id: t.trade_id.into(),
+                    issuer_id: t.issuer_id.into(),
+                    equity_id: t.equity_id.into(),
+                    signed_face_notional: t.signed_face_notional,
+                    contract: t.prepared.contract().clone(),
+                    market: t.prepared.market().clone(),
+                    model: *t.prepared.model(),
+                    payoff: t.payoff.clone(),
+                })
+                .collect(),
+        ));
+        self.netting_set_xva = None;
+        self.netting_set_xva_risk = None;
+        Ok(self)
+    }
+
+    pub fn with_netting_set_xva_risk(
+        mut self,
+        report: std::sync::Arc<ql_portfolio::ConvertibleNettingSetXvaRiskReport>,
+    ) -> Result<Self, &'static str> {
+        report
+            .validate()
+            .map_err(|_| "invalid netting XVA risk report")?;
+        if self
+            .netting_trade_bindings
+            .as_deref()
+            .is_none_or(|b| *b != report.trade_bindings)
+        {
+            return Err("netting risk requires the same typed resolved book binding");
+        }
+        if self
+            .netting_set_xva
+            .as_ref()
+            .is_some_and(|base| **base != report.base)
+        {
+            return Err("netting risk base differs from attached XVA");
+        }
+        self = self.with_netting_set_xva(std::sync::Arc::new(report.base.clone()))?;
+        self.netting_set_xva_risk = Some(report);
+        Ok(self)
+    }
+
+    /// Frozen, separately labelled diagnostics; never added to legacy DAG Greeks or totals.
+    pub fn netting_risk_rows(&self) -> Vec<(String, String)> {
+        let Some(r) = &self.netting_set_xva_risk else {
+            return Vec::new();
+        };
+        let mut rows = vec![
+            (
+                "Frozen netting CVA / DVA / FVA (cash)".into(),
+                format!("{} / {} / {}", r.base.cva, r.base.dva, r.base.fva),
+            ),
+            (
+                "Risk scope / exercise".into(),
+                format!("{:?} / {:?}", r.scope, r.exercise_semantics),
+            ),
+            (
+                "Direct calls / outside-domain queries".into(),
+                format!(
+                    "{} / {}",
+                    r.work.direct_fallback_calls, r.work.out_of_domain_queries
+                ),
+            ),
+        ];
+        for s in &r.sensitivities {
+            use ql_portfolio::NettingXvaRiskFactor as F;
+            let (unit, scale) = match s.factor {
+                F::IssuerParallelHazard { .. } | F::CounterpartyBaseHazard | F::OwnHazardRate => {
+                    ("per hazard bp", 1e-4)
+                }
+                F::DomesticParallelZeroRate
+                | F::BorrowFundingSpread
+                | F::LendFundingSpread
+                | F::ImFundingSpread => ("per rate/spread bp", 1e-4),
+                F::LogSpot { .. } => ("per log spot", 1.0),
+            };
+            rows.push((
+                format!("{:?} ({unit}, {:?})", s.factor, s.status),
+                format!(
+                    "CVA/DVA/FCA/FBA/IMFC/FVA: {:?}; conditional SE: {:?}",
+                    s.derivative.map(|x| x.scaled(scale).components()),
+                    s.standard_error.map(|x| x.scaled(scale).components())
+                ),
+            ));
+        }
+        for a in &r.allocations {
+            rows.push((
+                format!(
+                    "{} per-face marginal / signed Euler / removal ({:?})",
+                    a.trade_id, a.status
+                ),
+                format!(
+                    "{:?} / {:?} / {:?}",
+                    a.marginal_per_face.components(),
+                    a.euler.map(|x| x.components()),
+                    a.removal.map(|x| x.components())
+                ),
+            ));
+        }
+        rows
     }
 
     pub(crate) fn set_frontier_analysis(
@@ -189,6 +340,8 @@ impl ConvertibleDeskSnapshot {
             total_cash_pv: dirty_price_per_100 / 100.0 * signed_face_notional,
             frontier_analysis: None,
             netting_set_xva: None,
+            netting_set_xva_risk: None,
+            netting_trade_bindings: None,
             dirty_price_per_100,
             clean_price_per_100: dirty_price_per_100 - accrued_interest_per_100,
             accrued_interest_per_100,

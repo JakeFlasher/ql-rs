@@ -707,13 +707,22 @@ fn checked_netting_snapshot_installation_is_atomic_and_preserves_zero_net_books(
         .unwrap();
     desk.try_install_convertible_desk_snapshot(attached.clone())
         .unwrap();
-    for field in 0..4 {
+    for field in 0..9 {
         let mut bad = report.clone();
         match field {
             0 => bad.as_of = bad.as_of.add_days(1),
             1 => bad.currency = ccb::Currency::Usd,
             2 => bad.net_face_notional = 1.0,
-            _ => bad.gross_face_notional = 999.0,
+            3 => bad.gross_face_notional = 999.0,
+            4 => bad.fva = f64::INFINITY,
+            5 => bad.expected_exposure[0] = f64::NAN,
+            6 => bad.expected_negative_exposure.clear(),
+            7 => bad.cva_standard_error = Some(-1.0),
+            _ => {
+                bad.cva = 1e308;
+                bad.fca = 1e308;
+                bad.fva = 1e308;
+            }
         }
         assert!(
             snapshot
@@ -734,4 +743,194 @@ fn checked_netting_snapshot_installation_is_atomic_and_preserves_zero_net_books(
     );
     assert_eq!(desk.convertible_desk_snapshot(), Some(&attached));
     assert_eq!(attached.total_cash_pv, 25.0);
+}
+
+#[test]
+fn w7_risk_snapshot_binds_typed_book_validates_atomically_and_labels_units() {
+    use ql_portfolio::*;
+    use ql_terminal::ConvertibleDeskSnapshot;
+    use std::sync::Arc;
+    let mut desk = DeskWorkstation::new();
+    desk.base_market.ref_date = frontier_fixture::d(1, 3);
+    let mut spec = frontier_fixture::spec(250.0);
+    spec.conversion.window_start = spec.maturity_date;
+    let contract = frontier_fixture::resolve(spec);
+    let market = frontier_fixture::market(8.0, 0.0, 0.0, 0.0, 0.0);
+    let amc = ccb::LsmcConfig {
+        num_paths: 256,
+        steps_per_year: 12,
+        ..Default::default()
+    };
+    let prepared = ccb::prepare_hybrid_cb_model(
+        &contract,
+        &market,
+        &ccb::HwHazardCbModel {
+            rate_volatility: 0.0,
+            hazard_log_volatility: 0.0,
+            ..Default::default()
+        },
+        &amc,
+    )
+    .unwrap();
+    let times = [0.0, *prepared.times().last().unwrap()];
+    let surface = ccb::fit_hybrid_cb_chebyshev_surface(
+        &prepared,
+        &ccb::HybridCbSurfaceRequest {
+            config: amc,
+            horizons: times
+                .iter()
+                .map(|&t| ccb::HybridCbHorizonRequest {
+                    horizon_time: t,
+                    bounds: [(8.0_f64.ln(), 8.0_f64.ln()), (0.0, 0.0), (0.0, 0.0)],
+                    degrees: [0; 3],
+                })
+                .collect(),
+        },
+    )
+    .unwrap();
+    let trades = vec![
+        ConvertibleNettingSetTradeSpec {
+            trade_id: "long",
+            issuer_id: "i",
+            equity_id: "e",
+            signed_face_notional: 100.0,
+            prepared: &prepared,
+            surface: &surface,
+            payoff: ConvertibleExposurePayoff::CbLinkedClaim,
+        },
+        ConvertibleNettingSetTradeSpec {
+            trade_id: "short",
+            issuer_id: "i",
+            equity_id: "e",
+            signed_face_notional: -50.0,
+            prepared: &prepared,
+            surface: &surface,
+            payoff: ConvertibleExposurePayoff::CbLinkedClaim,
+        },
+    ];
+    let f = ConvertibleNettingFactorConfig {
+        rate_loadings: vec![],
+        equity_loadings: [("e".into(), vec![])].into(),
+        issuer_loadings: [("i".into(), vec![])].into(),
+        counterparty_loadings: vec![],
+        counterparty_base_hazard: 0.2,
+        counterparty_mean_reversion: 0.0,
+        counterparty_log_volatility: 0.0,
+        counterparty_recovery: 0.4,
+        own_hazard_rate: 0.1,
+        own_recovery: 0.4,
+    };
+    let cfg = ConvertibleNettingSetXvaConfig {
+        csa: ConvertibleNettingSetCsaConfig {
+            netting_set_id: "n",
+            counterparty_id: "cp",
+            own_entity_id: "own",
+            currency: &ccb::Currency::Cny,
+            vm_enabled: false,
+            threshold_receive: 0.0,
+            threshold_post: 0.0,
+            mta_receive: 0.0,
+            mta_post: 0.0,
+            coverage_receive: 1.0,
+            coverage_post: 1.0,
+            margin_period_of_risk_steps: 1,
+            opening_vm_received: 0.0,
+            initial_margin_received: 0.0,
+            initial_margin_posted: 0.0,
+            received_vm_reusable: true,
+        },
+        factors: &f,
+        horizon_times: &times,
+        exposure_horizon_count: 1,
+        training_paths: 32,
+        evaluation_paths: 4,
+        seed: 7,
+        mark_mode: ConvertibleNettingMarkMode::SurfaceOnly,
+        conditional_lsmc: amc,
+        domain_policy: HybridAscotDomainPolicy::Clamp,
+        funding_borrow_spread: 0.01,
+        funding_lend_spread: 0.0,
+        im_funding_spread: 0.0,
+    };
+    let risk = NettingXvaRiskConfig {
+        factors: vec![
+            NettingXvaRiskFactor::CounterpartyBaseHazard,
+            NettingXvaRiskFactor::LogSpot {
+                equity_id: "e".into(),
+            },
+        ],
+        scope: NettingXvaRiskScope::ConditionalUnitClaims,
+        include_trade_marginals: true,
+        include_removals: true,
+    };
+    let report = prepare_convertible_netting_set_xva(&trades, &cfg)
+        .unwrap()
+        .evaluate_risk(cfg.mark_mode, &risk)
+        .unwrap();
+    let snapshot = ConvertibleDeskSnapshot::try_from_book_cash(
+        market.valuation_date,
+        ScenarioKind::Normal,
+        "hybrid",
+        "conditional XVA",
+        ccb::Currency::Cny,
+        250.0,
+        50.0,
+        150.0,
+        53.0,
+        0.0,
+        0.0,
+    )
+    .unwrap();
+    assert!(
+        snapshot
+            .clone()
+            .with_netting_set_xva_risk(Arc::new(report.clone()))
+            .is_err()
+    ); // gross/net alone are insufficient
+    let attached = snapshot
+        .with_netting_set_trades(&trades)
+        .unwrap()
+        .with_netting_set_xva_risk(Arc::new(report.clone()))
+        .unwrap();
+    let mut reference = DeskWorkstation::new();
+    reference.base_market.ref_date = desk.base_market.ref_date;
+    let before = reference.step_tick();
+    desk.try_install_convertible_netting_risk_snapshot(attached.clone())
+        .unwrap();
+    let after = desk.step_tick();
+    assert_eq!(before.total_npv, after.total_npv);
+    assert_eq!(before.cva, after.cva);
+    assert_eq!(before.fva, after.fva);
+    let rows = attached.netting_risk_rows();
+    assert!(
+        rows.iter()
+            .any(|(label, value)| label.contains("per hazard bp")
+                && value.contains(&format!(
+                    "{}",
+                    report.sensitivities[0].derivative.unwrap().cva * 1e-4
+                )))
+    );
+    assert!(
+        rows.iter()
+            .any(|(label, value)| label.contains("Unavailable") && value.contains("None"))
+    );
+    for field in 0..5 {
+        let mut bad = report.clone();
+        match field {
+            0 => bad.all_in_value = f64::NAN,
+            1 => bad.allocations[0].trade_id = "other".into(),
+            2 => bad.trade_bindings[0].market.spot += 1.0,
+            3 => bad.sensitivities[0].standard_error.as_mut().unwrap().fva = -1.0,
+            _ => bad.base.netting_set_id = "different".into(),
+        }
+        let mut rejected = attached.clone();
+        rejected.netting_set_xva_risk = Some(Arc::new(bad));
+        assert!(
+            desk.try_install_convertible_netting_risk_snapshot(rejected)
+                .is_err()
+        );
+        assert_eq!(desk.convertible_desk_snapshot(), Some(&attached));
+    }
+    desk.set_scenario(ScenarioKind::RatesPlus50Bp);
+    assert!(desk.convertible_desk_snapshot().is_none());
 }

@@ -2,6 +2,25 @@ use crate::LevyModel;
 use ql_ad::Real;
 use ql_instruments::OptionType;
 
+/// Checked Fourier/COS input and numerical-domain errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QlError {
+    InvalidArgument(&'static str),
+}
+impl From<&'static str> for QlError {
+    fn from(message: &'static str) -> Self {
+        Self::InvalidArgument(message)
+    }
+}
+impl std::fmt::Display for QlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidArgument(message) => f.write_str(message),
+        }
+    }
+}
+impl std::error::Error for QlError {}
+
 #[allow(clippy::too_many_arguments)]
 pub fn lewis_levy_price_strip<T: Real, M: LevyModel<T>>(
     model: &M,
@@ -102,7 +121,39 @@ fn radix2_fft_in_place<T: Real>(buf: &mut [(T, T)]) {
     }
 }
 
-fn validate_fft_inputs<T: Real>(
+// Sum_j f_j exp(-i * spacing * j * m), with independent Fourier/strike spacing.
+fn chirp_z_in_place<T: Real>(values: &mut [(T, T)], spacing: f64) {
+    let n = values.len();
+    let size = (2 * n - 1).next_power_of_two();
+    let mut a = vec![(T::zero(), T::zero()); size];
+    let mut b = a.clone();
+    let phase = |j: usize| {
+        let angle = 0.5 * spacing * (j as f64).powi(2);
+        (T::from_f64(angle.cos()), T::from_f64(angle.sin()))
+    };
+    for j in 0..n {
+        let (c, s) = phase(j);
+        let (re, im) = values[j];
+        a[j] = (re * c + im * s, im * c - re * s);
+        b[j] = (c, s);
+        if j != 0 {
+            b[size - j] = (c, s);
+        }
+    }
+    radix2_fft_in_place(&mut a);
+    radix2_fft_in_place(&mut b);
+    for (a, b) in a.iter_mut().zip(b) {
+        *a = (a.0 * b.0 - a.1 * b.1, -(a.0 * b.1 + a.1 * b.0));
+    }
+    radix2_fft_in_place(&mut a);
+    for j in 0..n {
+        let (c, s) = phase(j);
+        let (re, im) = (a[j].0 / size as f64, -a[j].1 / size as f64);
+        values[j] = (re * c + im * s, im * c - re * s);
+    }
+}
+
+pub(crate) fn validate_fft_inputs<T: Real>(
     spot: T,
     strikes: &[T],
     rate: T,
@@ -187,15 +238,68 @@ pub fn try_carr_madan_fft_levy_price_strip<T: Real, M: LevyModel<T>>(
     option_type: OptionType,
     fft_power_of_two: usize,
     damping_alpha: f64,
-) -> Result<Vec<T>, &'static str> {
+) -> Result<Vec<T>, QlError> {
+    let n = 1usize << fft_power_of_two.clamp(8, 13);
+    let eta = 0.15;
+    let lambda = std::f64::consts::TAU / (n as f64 * eta);
+    try_carr_madan_on_grid(
+        model,
+        spot,
+        strikes,
+        rate,
+        div_yield,
+        expiry,
+        option_type,
+        n,
+        damping_alpha,
+        eta,
+        lambda,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_carr_madan_on_grid<T: Real, M: LevyModel<T>>(
+    model: &M,
+    spot: T,
+    strikes: &[T],
+    rate: T,
+    div_yield: T,
+    expiry: T,
+    option_type: OptionType,
+    n: usize,
+    damping_alpha: f64,
+    eta: f64,
+    lambda: f64,
+    fractional: bool,
+) -> Result<Vec<T>, QlError> {
+    if !eta.is_finite()
+        || eta <= 0.0
+        || !lambda.is_finite()
+        || lambda <= 0.0
+        || !(256..=8192).contains(&n)
+        || !n.is_power_of_two()
+    {
+        return Err(QlError::InvalidArgument("invalid Carr-Madan grid"));
+    }
     validate_fft_inputs(spot, strikes, rate, div_yield, expiry)?;
     if !damping_alpha.is_finite() || damping_alpha <= 0.0 {
-        return Err("Carr-Madan damping alpha must be finite and positive");
+        return Err(QlError::InvalidArgument(
+            "Carr-Madan damping alpha must be finite and positive",
+        ));
     }
     match model.exponential_moment_is_finite(damping_alpha + 1.0)? {
         Some(true) => (),
-        Some(false) => return Err("Carr-Madan damping lies outside the open moment strip"),
-        None => return Err("Carr-Madan requires a known exponential-moment strip"),
+        Some(false) => {
+            return Err(QlError::InvalidArgument(
+                "Carr-Madan damping lies outside the open moment strip",
+            ));
+        }
+        None => {
+            return Err(QlError::InvalidArgument(
+                "Carr-Madan requires a known exponential-moment strip",
+            ));
+        }
     }
     if expiry.val() <= 0.0 {
         return Ok(strikes
@@ -209,15 +313,27 @@ pub fn try_carr_madan_fft_levy_price_strip<T: Real, M: LevyModel<T>>(
             })
             .collect());
     }
-    let p = fft_power_of_two.clamp(8, 13);
-    let n = 1usize << p;
     let alpha = damping_alpha;
-    let eta = 0.15_f64;
-    let lambda = std::f64::consts::TAU / (n as f64 * eta);
     let b = 0.5 * n as f64 * lambda;
+    // Four-point Catmull-Rom interpolation needs nodes i-1 through i+2.
+    let lower = -b + lambda;
+    let upper = -b + (n - 2) as f64 * lambda;
+    if !b.is_finite()
+        || !lower.is_finite()
+        || !upper.is_finite()
+        || strikes.iter().any(|k| {
+            let x = k.val().ln() - spot.val().ln();
+            !x.is_finite() || x < lower || x > upper
+        })
+    {
+        return Err(QlError::InvalidArgument(
+            "strike outside Carr-Madan interpolation stencil",
+        ));
+    }
+
     let drift = rate - div_yield + model.martingale_compensator();
     if !drift.val().is_finite() {
-        return Err("non-finite Levy drift");
+        return Err(QlError::InvalidArgument("non-finite Levy drift"));
     }
     let beta = T::from_f64(alpha + 1.0);
     let drift_beta = drift * beta;
@@ -231,7 +347,7 @@ pub fn try_carr_madan_fft_levy_price_strip<T: Real, M: LevyModel<T>>(
         let amp = df_r * ((drift_beta + re_psi) * expiry).exp();
         let ph = (v * drift + im_psi) * expiry + T::from_f64(b * v_f);
         if !amp.val().is_finite() || !ph.val().is_finite() {
-            return Err("non-finite Carr-Madan transform");
+            return Err(QlError::InvalidArgument("non-finite Carr-Madan transform"));
         }
         let phi_r = amp * ph.cos();
         let phi_i = amp * ph.sin();
@@ -251,7 +367,11 @@ pub fn try_carr_madan_fft_levy_price_strip<T: Real, M: LevyModel<T>>(
         let qi = (phi_i * T::from_f64(den_r) - phi_r * T::from_f64(den_i)) * scale;
         *slot = (qr, qi);
     }
-    radix2_fft_in_place(&mut buf);
+    if fractional {
+        chirp_z_in_place(&mut buf, eta * lambda);
+    } else {
+        radix2_fft_in_place(&mut buf);
+    }
     let inv_pi = 1.0 / std::f64::consts::PI;
     let grid_calls: Vec<T> = (0..n)
         .map(|m| {
@@ -259,11 +379,14 @@ pub fn try_carr_madan_fft_levy_price_strip<T: Real, M: LevyModel<T>>(
             buf[m].0 * T::from_f64((-alpha * km).exp() * inv_pi)
         })
         .collect();
+    if grid_calls.iter().any(|v| !v.val().is_finite()) {
+        return Err(QlError::InvalidArgument("non-finite Carr-Madan price grid"));
+    }
     let spot_df_q = spot * df_q;
     let prices: Vec<T> = strikes
         .iter()
         .map(|&k| {
-            let log_k = (k / spot).ln();
+            let log_k = k.ln() - spot.ln();
             let u = (log_k + T::from_f64(b)) / T::from_f64(lambda);
             let idx = (u.val().floor() as isize).clamp(1, n as isize - 3) as usize;
             let t = u - T::from_f64(idx as f64);
@@ -275,16 +398,16 @@ pub fn try_carr_madan_fft_levy_price_strip<T: Real, M: LevyModel<T>>(
             let c1 = (y2 - y0) * 0.5;
             let c2 = y0 - y1 * 2.5 + y2 * 2.0 - y3 * 0.5;
             let c3 = (y3 - y0) * 0.5 + (y1 - y2) * 1.5;
-            let call = (spot * (c0 + t * (c1 + t * (c2 + t * c3)))).max_val(T::zero());
+            let call = spot * (c0 + t * (c1 + t * (c2 + t * c3)));
             if option_type.is_call() {
                 call
             } else {
-                (call - spot_df_q + k * df_r).max_val(T::zero())
+                call - spot_df_q + k * df_r
             }
         })
         .collect();
     if prices.iter().any(|p| !p.val().is_finite()) {
-        return Err("non-finite Carr-Madan price");
+        return Err(QlError::InvalidArgument("non-finite Carr-Madan price"));
     }
     Ok(prices)
 }

@@ -236,7 +236,7 @@ impl<T: Real> SlvLeverageSlice<T> {
             .saturating_sub(1);
         let x0 = self.log_moneyness_grid[i];
         let x1 = self.log_moneyness_grid[i + 1];
-        let w = (log_moneyness - T::from_f64(x0)) / T::from_f64((x1 - x0).max(1e-12));
+        let w = (log_moneyness - T::from_f64(x0)) / T::from_f64(x1 - x0);
         self.leverage[i] * (T::one() - w) + self.leverage[i + 1] * w
     }
 }
@@ -247,6 +247,49 @@ pub struct CalibratedSlvModel<T: Real> {
     pub slices: Vec<SlvLeverageSlice<T>>,
 }
 impl<T: Real> CalibratedSlvModel<T> {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let h = &self.heston;
+        if [h.v0, h.kappa, h.theta, h.sigma_v]
+            .iter()
+            .any(|v| !v.val().is_finite() || v.val() < 0.0)
+            || !(-1.0..=1.0).contains(&h.rho.val())
+            || !(0.0..=1.0).contains(&self.mixing_fraction.val())
+        {
+            return Err("invalid SLV variance parameters");
+        }
+        if self.slices.len() > 4096 {
+            return Err("too many SLV time slices");
+        }
+        let mut previous = -1.0;
+        let mut nodes = 0usize;
+        for slice in &self.slices {
+            if !slice.time.is_finite()
+                || slice.time < 0.0
+                || slice.time <= previous
+                || slice.leverage.is_empty()
+                || slice.leverage.len() != slice.log_moneyness_grid.len()
+                || slice
+                    .leverage
+                    .iter()
+                    .any(|l| !l.val().is_finite() || l.val() <= 0.0)
+                || slice.log_moneyness_grid.iter().any(|x| !x.is_finite())
+                || slice.log_moneyness_grid.windows(2).any(|x| x[0] >= x[1])
+            {
+                return Err(
+                    "SLV slices require ordered times, aligned sorted grids and positive leverage",
+                );
+            }
+            nodes = nodes
+                .checked_add(slice.leverage.len())
+                .ok_or("SLV grid size overflow")?;
+            if nodes > 1_000_000 {
+                return Err("SLV leverage grid too large");
+            }
+            previous = slice.time;
+        }
+        Ok(())
+    }
+
     pub fn leverage_at(&self, step_idx: usize, log_moneyness: T) -> T {
         let Some(s) = self
             .slices
@@ -255,6 +298,29 @@ impl<T: Real> CalibratedSlvModel<T> {
             return T::one();
         };
         s.eval(log_moneyness)
+    }
+
+    /// Linear calendar-time interpolation of spatially interpolated leverage,
+    /// with constant tails. The second coordinate is log(S / forward(t)).
+    /// Call `validate` once before repeated queries of a user-constructed model.
+    pub fn leverage_at_time(&self, time: f64, log_moneyness: T) -> T {
+        assert!(
+            time.is_finite() && time >= 0.0 && log_moneyness.val().is_finite(),
+            "invalid SLV leverage query"
+        );
+        let Some(first) = self.slices.first() else {
+            return T::one();
+        };
+        if time <= first.time {
+            return first.eval(log_moneyness);
+        }
+        let upper = self.slices.partition_point(|s| s.time <= time);
+        if upper == self.slices.len() {
+            return self.slices[upper - 1].eval(log_moneyness);
+        }
+        let (a, b) = (&self.slices[upper - 1], &self.slices[upper]);
+        let weight = (time - a.time) / (b.time - a.time);
+        a.eval(log_moneyness) * (1.0 - weight) + b.eval(log_moneyness) * weight
     }
 }
 /// Shared calibration/pricing shock, independent of particle count and traversal
@@ -392,10 +458,75 @@ pub fn price_slv_european_mc<T: Real>(
     is_call: bool,
     seed: u64,
 ) -> T {
-    let n = n_paths.max(2);
-    let steps = model.slices.len().max(1);
-    let dt = expiry / steps as f64;
-    let sqdt = dt.sqrt();
+    try_price_slv_european_mc(
+        model, spot, strike, rate, div, expiry, n_paths, is_call, seed,
+    )
+    .expect("invalid SLV pricing inputs")
+}
+
+/// Euler simulation on calibration knots clipped at expiry, subdividing gaps
+/// to at most expiry / slice_count. Uniform calibrated grids retain RNG addresses.
+#[allow(clippy::too_many_arguments)]
+pub fn try_price_slv_european_mc<T: Real>(
+    model: &CalibratedSlvModel<T>,
+    spot: T,
+    strike: T,
+    rate: T,
+    div: T,
+    expiry: f64,
+    n_paths: usize,
+    is_call: bool,
+    seed: u64,
+) -> Result<T, &'static str> {
+    model.validate()?;
+    if [spot, strike]
+        .iter()
+        .any(|x| !x.val().is_finite() || x.val() <= 0.0)
+        || [rate, div].iter().any(|x| !x.val().is_finite())
+        || !expiry.is_finite()
+        || expiry < 0.0
+    {
+        return Err("finite SLV inputs, positive spot/strike and nonnegative expiry required");
+    }
+    if expiry == 0.0 {
+        return Ok(if is_call {
+            (spot - strike).max_val(T::zero())
+        } else {
+            (strike - spot).max_val(T::zero())
+        });
+    }
+    if n_paths < 2 {
+        return Err("SLV pricing requires at least two paths");
+    }
+    let n = n_paths;
+    let max_dt = expiry / model.slices.len().max(1) as f64;
+    if max_dt <= 0.0 {
+        return Err("SLV time step underflow");
+    }
+    let mut grid = Vec::with_capacity(2 * model.slices.len().max(1));
+    let mut left = 0.0;
+    for right in model
+        .slices
+        .iter()
+        .map(|s| s.time)
+        .filter(|t| *t > 0.0 && *t < expiry)
+        .chain(std::iter::once(expiry))
+    {
+        let ratio = (right - left) / max_dt;
+        let pieces = (ratio - 8.0 * f64::EPSILON * ratio.max(1.0))
+            .ceil()
+            .max(1.0) as usize;
+        let dt = (right - left) / pieces as f64;
+        for i in 0..pieces {
+            grid.push((left + i as f64 * dt, dt, dt.sqrt()));
+        }
+        left = right;
+    }
+    if n.checked_mul(grid.len())
+        .is_none_or(|work| work > 100_000_000)
+    {
+        return Err("SLV simulation work limit exceeded");
+    }
     let rc = (T::one() - model.heston.rho * model.heston.rho)
         .max_val(T::zero())
         .sqrt();
@@ -406,18 +537,21 @@ pub fn price_slv_european_mc<T: Real>(
         let sign = if p % 2 == 0 { 1. } else { -1. };
         let mut x = T::zero();
         let mut v = model.heston.v0;
-        for m in 0..steps {
+        for (m, &(time, dt, sqdt)) in grid.iter().enumerate() {
             let z1 = slv_particle_shock(seed, m as u64, (p / 2) as u64, 0) * sign;
             let z2 = slv_particle_shock(seed, m as u64, (p / 2) as u64, 1) * sign;
             let zv = model.heston.rho * z1 + rc * z2;
             let vv = v.max_val(T::zero());
             let sqrt_vv = vv.sqrt();
-            let l = model.leverage_at(m, x);
+            let l = model.leverage_at_time(time, x);
             x += -l * l * vv * (dt * 0.5) + l * sqrt_vv * T::from_f64(sqdt * z1);
             v = (vv
                 + model.heston.kappa * (model.heston.theta - vv) * dt
                 + model.mixing_fraction * model.heston.sigma_v * sqrt_vv * T::from_f64(sqdt) * zv)
                 .max_val(T::zero());
+            if !x.val().is_finite() || !v.val().is_finite() {
+                return Err("non-finite SLV path");
+            }
         }
         let st = spot * (drift_expiry + x).exp();
         sum += if is_call {
@@ -426,7 +560,11 @@ pub fn price_slv_european_mc<T: Real>(
             (strike - st).max_val(T::zero())
         };
     }
-    sum / n as f64 * (-rate * T::from_f64(expiry)).exp()
+    let price = sum / n as f64 * (-rate * T::from_f64(expiry)).exp();
+    if !price.val().is_finite() {
+        return Err("non-finite SLV price");
+    }
+    Ok(price)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

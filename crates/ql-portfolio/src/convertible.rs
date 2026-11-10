@@ -705,6 +705,25 @@ pub fn evaluate_convertible_book_netting_set_xva(
     trades: &[crate::ConvertibleNettingSetTradeSpec<'_>],
     config: &crate::ConvertibleNettingSetXvaConfig<'_>,
 ) -> Result<crate::ConvertibleNettingSetXvaReport, ConvertibleBookError> {
+    validate_netting_book(positions, trades)?;
+    Ok(crate::evaluate_convertible_netting_set_xva(trades, config)?)
+}
+
+pub fn evaluate_convertible_book_netting_set_xva_risk(
+    positions: &[ResolvedConvertiblePosition<'_>],
+    trades: &[crate::ConvertibleNettingSetTradeSpec<'_>],
+    config: &crate::ConvertibleNettingSetXvaConfig<'_>,
+    risk: &crate::NettingXvaRiskConfig,
+) -> Result<crate::ConvertibleNettingSetXvaRiskReport, ConvertibleBookError> {
+    validate_netting_book(positions, trades)?;
+    Ok(crate::prepare_convertible_netting_set_xva(trades, config)?
+        .evaluate_risk(config.mark_mode, risk)?)
+}
+
+fn validate_netting_book(
+    positions: &[ResolvedConvertiblePosition<'_>],
+    trades: &[crate::ConvertibleNettingSetTradeSpec<'_>],
+) -> Result<(), ConvertibleBookError> {
     if positions.is_empty() {
         return Err(ConvertibleBookError::EmptyBook);
     }
@@ -726,5 +745,5 @@ pub fn evaluate_convertible_book_netting_set_xva(
             });
         }
     }
-    Ok(crate::evaluate_convertible_netting_set_xva(trades, config)?)
+    Ok(())
 }

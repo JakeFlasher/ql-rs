@@ -336,8 +336,21 @@ impl DeskWorkstation {
         if let Some(report) = &snapshot.netting_set_xva {
             snapshot.clone().with_netting_set_xva(report.clone())?;
         }
+        if let Some(report) = &snapshot.netting_set_xva_risk {
+            snapshot.clone().with_netting_set_xva_risk(report.clone())?;
+        }
         self.install_convertible_desk_snapshot(snapshot);
         Ok(())
+    }
+
+    pub fn try_install_convertible_netting_risk_snapshot(
+        &mut self,
+        snapshot: ConvertibleDeskSnapshot,
+    ) -> Result<(), &'static str> {
+        if snapshot.netting_set_xva_risk.is_none() {
+            return Err("missing netting risk payload");
+        }
+        self.try_install_convertible_desk_snapshot(snapshot)
     }
 
     /// Alias retained for integrations that use the shorter name.

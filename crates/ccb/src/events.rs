@@ -47,6 +47,46 @@ pub enum EventKind {
 }
 
 impl EventKind {
+    fn validate(&self) -> Result<(), CbContractError> {
+        let invalid = || CbContractError::InvalidNumber {
+            field: "event terms".into(),
+            rule: "finite positive prices and ordered bounds/trigger dimensions".into(),
+        };
+        let trigger = match self {
+            Self::CorporateAction(action) => {
+                action.validate()?;
+                None
+            }
+            Self::IssuerCall { price, trigger, .. } | Self::HolderPut { price, trigger, .. } => {
+                if !price.is_finite() || *price <= 0.0 {
+                    return Err(invalid());
+                }
+                *trigger
+            }
+            Self::Reset {
+                price,
+                lower_bound,
+                upper_bound,
+                trigger,
+            } => {
+                if !price.is_finite()
+                    || *price <= 0.0
+                    || !lower_bound.is_finite()
+                    || *lower_bound <= 0.0
+                    || upper_bound.is_some_and(|u| !u.is_finite() || u < *lower_bound)
+                {
+                    return Err(invalid());
+                }
+                *trigger
+            }
+            _ => None,
+        };
+        if let Some(rule) = trigger {
+            crate::state::FutureTriggerPathState::new(rule).map_err(|_| invalid())?;
+        }
+        Ok(())
+    }
+
     pub fn is_exercise(&self) -> bool {
         matches!(
             self,
@@ -146,11 +186,23 @@ impl Default for ExerciseConflictPolicy {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct EventLedgerVersion(pub String);
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ResolvedEventBook {
     pub events: Vec<ResolvedEvent>,
     pub conflict_policy: ExerciseConflictPolicy,
     pub version: EventLedgerVersion,
+}
+
+impl<'de> Deserialize<'de> for ResolvedEventBook {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            events: Vec<ResolvedEvent>,
+            conflict_policy: ExerciseConflictPolicy,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        Self::new(raw.events, raw.conflict_policy).map_err(serde::de::Error::custom)
+    }
 }
 
 impl ResolvedEventBook {
@@ -168,6 +220,17 @@ impl ResolvedEventBook {
                 rule: "finite and identified".into(),
             });
         }
+        for event in &events {
+            event.kind.validate()?;
+        }
+        let expected = ExerciseConflictPolicy::default().priority;
+        if conflict_policy.priority.len() != expected.len()
+            || expected
+                .iter()
+                .any(|p| conflict_policy.priority.iter().filter(|q| *q == p).count() != 1)
+        {
+            return Err(CbContractError::ConflictingEvents);
+        }
         events.sort_by(|left, right| {
             left.date
                 .cmp(&right.date)
@@ -175,17 +238,19 @@ impl ResolvedEventBook {
                 .then(left.priority.cmp(&right.priority))
                 .then(left.source_id.cmp(&right.source_id))
         });
-        for window in events.windows(2) {
-            let left = &window[0];
-            let right = &window[1];
-            if left.date == right.date
-                && left.phase == right.phase
-                && left.priority == right.priority
-                && left.kind.is_exercise()
-                && right.kind.is_exercise()
-                && exercise_class(&left.kind) == exercise_class(&right.kind)
-            {
-                return Err(CbContractError::ConflictingEvents);
+        let mut group = None;
+        let mut classes = [false; 4];
+        for event in &events {
+            let key = (event.date, event.phase, event.priority);
+            if group != Some(key) {
+                group = Some(key);
+                classes.fill(false);
+            }
+            if let Some(class) = exercise_class(&event.kind) {
+                if classes[class as usize] {
+                    return Err(CbContractError::ConflictingEvents);
+                }
+                classes[class as usize] = true;
             }
         }
         let version = EventLedgerVersion(build_version(&events, &conflict_policy));

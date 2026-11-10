@@ -219,13 +219,55 @@ pub struct CgmyFractionalFftAndPideReport<T: Real = f64> {
 pub fn evaluate_cgmy_fractional_fft_and_pide<T: Real>(
     s: &CgmyFractionalFftAndPideSpec<T>,
 ) -> CgmyFractionalFftAndPideReport<T> {
+    try_evaluate_cgmy_fractional_fft_and_pide(s).expect("invalid CGMY fractional FFT inputs")
+}
+
+pub fn try_evaluate_cgmy_fractional_fft_and_pide<T: Real>(
+    s: &CgmyFractionalFftAndPideSpec<T>,
+) -> Result<CgmyFractionalFftAndPideReport<T>, crate::QlError> {
+    s.process.validate_martingale_domain()?;
+    if !s.fourier_step_eta.is_finite()
+        || s.fourier_step_eta <= 0.0
+        || !s.log_strike_step_lambda.is_finite()
+        || s.log_strike_step_lambda <= 0.0
+        || !s.small_jump_cutoff_eps.val().is_finite()
+        || s.small_jump_cutoff_eps.val() <= 0.0
+        || s.small_jump_cutoff_eps.val() > 3.0
+    {
+        return Err(crate::QlError::InvalidArgument(
+            "invalid CGMY spacings or jump cutoff",
+        ));
+    }
+    let eta = s.fourier_step_eta;
+    let lambda = s.log_strike_step_lambda;
+    let target_n = (std::f64::consts::TAU / (eta * lambda)).max(256.0);
+    if !target_n.is_finite() || target_n > 8192.0 {
+        return Err(crate::QlError::InvalidArgument(
+            "CGMY fractional FFT exceeds 8192 nodes",
+        ));
+    }
+    let n = (target_n.ceil() as usize).next_power_of_two();
+    let frft = crate::fft::try_carr_madan_on_grid(
+        &s.process,
+        s.spot,
+        &s.strikes,
+        s.risk_free_rate,
+        s.dividend_yield,
+        s.expiry,
+        OptionType::Call,
+        n,
+        s.damping_alpha,
+        eta,
+        lambda,
+        true,
+    )?;
     let p = &s.process;
     let two_m_y = T::from_f64(2.0) - p.y;
     let gy = CgmyProcess::<T>::gamma_lanczos(two_m_y);
     let (c1, c2, c4) = p.cumulants(s.risk_free_rate, s.dividend_yield, s.expiry);
     let mg_ym2 = p.m.pow(p.y - 2.0) + p.g.pow(p.y - 2.0);
     let c3 = s.expiry * p.c * two_m_y * gy * (p.m.pow(p.y - 3.0) - p.g.pow(p.y - 3.0));
-    let cos = crate::cos_levy_price_strip(
+    let cos = crate::try_cos_levy_price_strip(
         p,
         s.spot,
         &s.strikes,
@@ -234,28 +276,7 @@ pub fn evaluate_cgmy_fractional_fft_and_pide<T: Real>(
         s.expiry,
         OptionType::Call,
         256,
-    );
-    // Damped Carr--Madan/Fractional FFT quadrature.  The user supplied
-    // damping and grid spacings determine the FFT resolution.
-    let alpha = s.damping_alpha.clamp(0.25, 2.5);
-    let eta = s.fourier_step_eta.clamp(0.02, 0.25);
-    let lambda = s.log_strike_step_lambda.abs().max(1e-4);
-    let target_n = (std::f64::consts::TAU / (eta * lambda)).max(256.0);
-    let mut pow = 8usize;
-    while ((1usize << pow) as f64) < target_n && pow < 13 {
-        pow += 1;
-    }
-    let frft = crate::carr_madan_fft_levy_price_strip(
-        p,
-        s.spot,
-        &s.strikes,
-        s.risk_free_rate,
-        s.dividend_yield,
-        s.expiry,
-        OptionType::Call,
-        pow,
-        alpha,
-    );
+    )?;
     let max_err = frft
         .iter()
         .zip(cos.iter())
@@ -313,7 +334,7 @@ pub fn evaluate_cgmy_fractional_fft_and_pide<T: Real>(
         non += (comp_p * nu_p + comp_m * nu_m) * (zmax - eps) * T::from_f64(0.5 * w);
     }
     let c2_safe = c2.max_val(T::from_f64(1e-12));
-    CgmyFractionalFftAndPideReport {
+    Ok(CgmyFractionalFftAndPideReport {
         cumulant_c1: c1,
         cumulant_c2: c2,
         cumulant_c3: c3,
@@ -326,5 +347,5 @@ pub fn evaluate_cgmy_fractional_fft_and_pide<T: Real>(
         return_excess_kurtosis: c4 / (c2_safe * c2_safe),
         small_jump_diffusion_variance: sj,
         pide_nonlocal_jump_generator_atm: non,
-    }
+    })
 }

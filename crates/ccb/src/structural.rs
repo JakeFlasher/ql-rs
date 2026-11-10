@@ -1047,18 +1047,22 @@ impl<'a> Grid<'a> {
             }
             observation_counts.push(seen.clone());
         }
-        let carry = if horizon > 0.0 {
-            -market.discount_factor(horizon).ln() / horizon - market.borrow_rate(horizon)?
-        } else {
-            0.0
-        };
-        let width = (6.0 * surface.flat_volatility * horizon.sqrt() + carry.abs() * horizon + 0.35)
-            .max(0.5);
-        if !width.is_finite() || width > 30.0 {
+        let mut carry_min = 0.0_f64;
+        let mut carry_max = 0.0_f64;
+        let mut accumulated_borrow = 0.0;
+        for pair in points.windows(2) {
+            accumulated_borrow += interval_borrow_rate(market, pair[0].time, pair[1].time)?
+                * (pair[1].time - pair[0].time);
+            let drift = -market.discount_factor(pair[1].time).ln() - accumulated_borrow;
+            carry_min = carry_min.min(drift);
+            carry_max = carry_max.max(drift);
+        }
+        let width = (6.0 * surface.flat_volatility * horizon.sqrt() + 0.35).max(0.5);
+        if !width.is_finite() || width + carry_max - carry_min > 60.0 {
             return Err(invalid("spot grid range is too large"));
         }
-        let log_low = low.ln() - width;
-        let log_high = high.ln() + width;
+        let log_low = low.ln() + carry_min - width;
+        let log_high = high.ln() + carry_max + width;
         let mut spots: Vec<_> = (0..nodes)
             .map(|i| (log_low + (log_high - log_low) * i as f64 / (nodes - 1) as f64).exp())
             .collect();
@@ -1343,6 +1347,33 @@ fn apply_exercise(
             c.small_balance_threshold > 0.0 && feature < c.small_balance_threshold
         });
     let conversion = scenario.conversion(grid, point, spot, feature, lock, v.hit);
+    let is_partial = |e: &crate::events::ResolvedEvent| {
+        matches!(e.kind, EventKind::Redemption)
+            && grid.contract.spec.spec.corporate_actions.iter().any(|a| {
+                a.source_id() == e.source_id
+                    && matches!(a, CorporateAction::PartialRedemption { .. })
+            })
+    };
+    let step_cash = events
+        .iter()
+        .filter(|e| matches!(e.kind, EventKind::Coupon) || is_partial(e))
+        .map(|e| e.cash_amount)
+        .sum::<f64>();
+    let principal_scale = grid
+        .contract
+        .spec
+        .spec
+        .corporate_actions
+        .iter()
+        .filter_map(|a| match a {
+            CorporateAction::PartialRedemption {
+                effective_date,
+                fraction,
+                ..
+            } if *effective_date == point.date => Some(1.0 - fraction),
+            _ => None,
+        })
+        .product::<f64>();
     for e in events {
         if let EventKind::IssuerCall {
             trigger: Some(rule),
@@ -1352,7 +1383,7 @@ fn apply_exercise(
         {
             v.hit = 1.0;
         }
-        if matches!(e.kind, EventKind::Coupon | EventKind::Redemption) {
+        if matches!(e.kind, EventKind::Redemption) && !is_partial(e) {
             v.cash += e.cash_amount;
         }
     }
@@ -1386,7 +1417,7 @@ fn apply_exercise(
                     EventKind::IssuerCall { price, trigger, .. },
                     ExerciseConflictPriority::IssuerCall,
                 ) if small || grid.counters.active(*trigger, counter) => {
-                    let mut ceiling = Value::cash(*price, v.hit);
+                    let mut ceiling = Value::cash(*price * principal_scale, v.hit);
                     if available {
                         ceiling = ceiling.max(conversion);
                     }
@@ -1396,7 +1427,7 @@ fn apply_exercise(
                     EventKind::HolderPut { price, trigger, .. },
                     ExerciseConflictPriority::HolderPut,
                 ) if grid.counters.active(*trigger, counter) => {
-                    v = v.max(Value::cash(*price, v.hit));
+                    v = v.max(Value::cash(*price * principal_scale, v.hit));
                 }
                 (EventKind::MandatoryConversion, ExerciseConflictPriority::MandatoryConversion) => {
                     v = conversion;
@@ -1405,6 +1436,7 @@ fn apply_exercise(
             }
         }
     }
+    v.cash += step_cash;
     v
 }
 
@@ -1421,15 +1453,12 @@ pub(crate) fn interval_borrow_rate(
 }
 
 pub(crate) fn legal_reset_tick(raw: f64, decimals: u8) -> Result<f64, CbError> {
-    let scale = 10.0_f64.powi(i32::from(decimals));
-    let ticks = raw * scale;
-    finite(&[scale, ticks])?;
-    let nearest = ticks.round();
-    let projected = if (ticks - nearest).abs() <= 8.0 * f64::EPSILON * ticks.abs().max(1.0) {
-        nearest
-    } else {
-        ticks.ceil()
-    } / scale;
+    let (q, r, _) = crate::state::tick_quotient(raw, decimals)
+        .ok_or_else(|| invalid("reset floor exceeds exact tick domain"))?;
+    let ticks = q
+        .checked_add(u128::from(r != 0))
+        .ok_or_else(|| invalid("reset floor overflow"))?;
+    let projected = ticks as f64 / 10.0_f64.powi(i32::from(decimals));
     finite(&[projected])?;
     Ok(projected)
 }
@@ -1666,13 +1695,43 @@ fn rollback(
                     // the resulting capital separately in effective_spot.
                     let capital_per_share =
                         scenario.conversion_capital_per_share(point, feature, next_feature);
+                    let reference = grid.corporate_transition(i + 1, spot, strike).0;
+                    let expected = grid
+                        .corporate_transition(
+                            i + 1,
+                            spot * (carry * dt).exp() + capital_per_share,
+                            strike,
+                        )
+                        .0;
+                    let limited = if let Some(config) = scenario.limits {
+                        if reference > 0.0 && expected > 0.0 {
+                            Some(
+                                limited_step(
+                                    (expected / reference).ln() / dt,
+                                    grid.sigma,
+                                    dt,
+                                    config,
+                                    &gh,
+                                )?
+                                .outcomes,
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let node_outcomes = limited.as_ref().unwrap_or(&outcomes);
                     jumps.clear();
-                    jumps.extend(outcomes.iter().map(|outcome| {
-                        let (next_spot, next_strike) = grid.corporate_transition(
+                    jumps.extend(node_outcomes.iter().map(|outcome| {
+                        let (mut next_spot, next_strike) = grid.corporate_transition(
                             i + 1,
                             spot * outcome.gross_return + capital_per_share,
                             strike,
                         );
+                        if limited.is_some() {
+                            next_spot = reference * outcome.gross_return;
+                        }
                         let (target, trigger_strike) = if matches!(scenario.axis, Axis::Strike(_)) {
                             (next_strike, next_strike)
                         } else {
@@ -3226,5 +3285,990 @@ pub(crate) fn notice_window_with_cash_rate(
         supply_impact_haircut: lagged.price - impacted.price,
         forced_conversion_probability: impacted.conversion,
         redemption_cash_probability: impacted.cash,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EbTrancheTerms {
+    pub id: String,
+    pub units: u64,
+    pub principal_minor_units: u128,
+    pub exchange_price_minor_units: u64,
+    pub conversion_start: Date,
+    pub conversion_end: Date,
+    pub maturity_date: Date,
+    pub delivery_lag_sessions: u32,
+    pub waterfall_rank: u16,
+}
+
+/// Restriction, judicial freeze and covenant weighting are independent predicates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EbShareLot {
+    pub id: String,
+    pub pledged_shares: u64,
+    pub reserved_shares: u64,
+    pub unlock_date: Option<Date>,
+    pub judicially_frozen: bool,
+    pub freeze_release_date: Option<Date>,
+    pub covenant_weight: f64,
+}
+
+impl EbShareLot {
+    pub fn deliverable_on(&self, date: Date) -> bool {
+        !self.judicially_frozen && self.unlock_date.is_none_or(|d| date >= d)
+    }
+    pub fn saleable_on(&self, date: Date) -> bool {
+        self.deliverable_on(date)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum EbAllocationRule {
+    TranchePriority(Vec<usize>),
+    ProRata { remainder_priority: Vec<usize> },
+    SubmissionFifo,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EbExchangeSubmission {
+    pub date: Date,
+    pub sequence: u64,
+    pub tranche: usize,
+    pub units: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EbPendingDelivery {
+    pub tranche: usize,
+    pub units: u64,
+    pub lot_shares: Vec<(usize, u64)>,
+    pub delivery_date: Date,
+    pub residual_minor_units: u128,
+    pub residual_payment_date: Date,
+    pub shares_delivered: bool,
+    pub residual_paid: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum EbLegalEvent {
+    Freeze { date: Date, lot: usize },
+    ReleaseFreeze { date: Date, lot: usize },
+    Unlock { date: Date, lot: usize },
+    SuspendExchange { first: Date, last: Date },
+    StartLiquidation { date: Date },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EbPledgePoolState {
+    pub lots: Vec<EbShareLot>,
+    pub active_units: Vec<u64>,
+    pub collateral_cash_minor_units: u128,
+    pub sponsor_free_shares: u64,
+    pub sponsor_free_cash_minor_units: u128,
+    pub cure_deadline: Option<Date>,
+    pub pending_deliveries: Vec<EbPendingDelivery>,
+    pub liquidation_started: bool,
+    pub underlying_defaulted: bool,
+    /// Remaining active-debt claims after liquidation starts; pending exchanges
+    /// remain separate reserved delivery/residual liabilities, never reinstated debt.
+    pub liquidation_claims_minor_units: Vec<u128>,
+    /// Each session is transactional and may be advanced only once.
+    pub last_session: Option<Date>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EbPoolSession {
+    pub date: Date,
+    /// Ex-distribution stock mark, supplied by the common scenario law.
+    pub stock_price: f64,
+    pub max_sale_shares: u64,
+    pub liquidation_haircut: f64,
+    pub impact_per_float: f64,
+    pub free_float_shares: u64,
+    pub dividend_minor_units_per_share: u128,
+    /// External issuer cash, not another estimate of collateral recovery.
+    pub unsecured_cash_minor_units: u128,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EbPoolTransition {
+    pub state: EbPledgePoolState,
+    pub cash_paid_by_tranche: Vec<f64>,
+    pub shares_delivered_by_tranche: Vec<u64>,
+    pub newly_reserved_shares_by_tranche: Vec<u64>,
+    pub rejected_units_by_tranche: Vec<u64>,
+    pub sponsor_cash_topup: f64,
+    pub sponsor_share_topup: u64,
+    pub sold_shares: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EbPledgePoolConfig {
+    pub tranches: Vec<EbTrancheTerms>,
+    pub initial: EbPledgePoolState,
+    pub legal_events: Vec<EbLegalEvent>,
+    pub allocation: EbAllocationRule,
+    pub maintenance_ratio: f64,
+    pub liquidation_ratio: f64,
+    pub topup_target_ratio: f64,
+    pub cure_sessions: u32,
+    pub topup_lot: usize,
+    /// Reserved shares remain protected delivery property in liquidation.
+    /// Their residual cash claim has this explicit waterfall rank.
+    pub pending_exchange_rank: u16,
+    pub include_reserved_in_coverage: bool,
+    pub pass_reserved_dividends_to_holders: bool,
+    pub max_joint_states: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EbPoolScenarioNode {
+    pub session: EbPoolSession,
+    pub submissions: Vec<EbExchangeSubmission>,
+    pub issuer_default: bool,
+    pub underlying_default: bool,
+    pub successors: Vec<(usize, f64)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EbPledgePoolReport {
+    pub price_per_unit_by_tranche: Vec<f64>,
+    pub total_active_and_pending_value: f64,
+    pub expected_sponsor_topup_value: f64,
+    pub exchange_shortfall_probability: f64,
+    /// PV of share deliveries delayed beyond their scheduled delivery date.
+    pub delayed_frozen_recovery_value: f64,
+    pub joint_state_count: usize,
+}
+
+fn eb_add(a: u128, b: u128) -> Result<u128, CbPricingError> {
+    a.checked_add(b)
+        .ok_or_else(|| invalid("EB monetary overflow"))
+}
+fn eb_mul(a: u128, b: u128) -> Result<u128, CbPricingError> {
+    a.checked_mul(b)
+        .ok_or_else(|| invalid("EB monetary product overflow"))
+}
+fn eb_entitlement(terms: &EbTrancheTerms, units: u64) -> Result<(u64, u128), CbPricingError> {
+    let amount = eb_mul(u128::from(units), terms.principal_minor_units)?;
+    let strike = u128::from(terms.exchange_price_minor_units);
+    if strike == 0 {
+        return Err(invalid("zero EB exchange price"));
+    }
+    Ok((
+        u64::try_from(amount / strike).map_err(|_| invalid("EB share entitlement overflow"))?,
+        amount % strike,
+    ))
+}
+fn eb_validate(
+    config: &EbPledgePoolConfig,
+    state: &EbPledgePoolState,
+) -> Result<(), CbPricingError> {
+    let n = config.tranches.len();
+    if n == 0
+        || n > 256
+        || state.lots.is_empty()
+        || state.lots.len() > 4096
+        || state.active_units.len() != n
+        || state.liquidation_claims_minor_units.len() != n
+        || config.topup_lot >= state.lots.len()
+        || config.max_joint_states == 0
+        || state.pending_deliveries.len() > config.max_joint_states.min(100_000)
+    {
+        return Err(invalid("invalid EB pool dimensions"));
+    }
+    finite(&[
+        config.maintenance_ratio,
+        config.liquidation_ratio,
+        config.topup_target_ratio,
+    ])?;
+    if config.liquidation_ratio < 0.0
+        || config.maintenance_ratio <= 0.0
+        || config.liquidation_ratio > config.maintenance_ratio
+        || config.topup_target_ratio < config.maintenance_ratio
+    {
+        return Err(invalid("issue-supplied EB covenant ratios are not ordered"));
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for (i, t) in config.tranches.iter().enumerate() {
+        if t.id.is_empty()
+            || !ids.insert(&t.id)
+            || t.units == 0
+            || state.active_units[i] > t.units
+            || t.principal_minor_units == 0
+            || t.exchange_price_minor_units == 0
+            || t.conversion_start > t.conversion_end
+            || t.conversion_end > t.maturity_date
+        {
+            return Err(invalid("invalid EB tranche terms"));
+        }
+        let original = eb_mul(u128::from(t.units), t.principal_minor_units)?;
+        if state.liquidation_claims_minor_units[i] > original
+            || (state.liquidation_started
+                && state.active_units[i] > 0
+                && state.liquidation_claims_minor_units[i] > 0)
+        {
+            return Err(invalid("duplicate active/liquidation EB claims"));
+        }
+    }
+    ids.clear();
+    for lot in &state.lots {
+        if lot.id.is_empty()
+            || !ids.insert(&lot.id)
+            || lot.reserved_shares > lot.pledged_shares
+            || !lot.covenant_weight.is_finite()
+            || !(0.0..=1.0).contains(&lot.covenant_weight)
+        {
+            return Err(invalid("invalid EB lot/reservation"));
+        }
+    }
+    let mut reserved = vec![0u64; state.lots.len()];
+    let mut claim_units = state.active_units.clone();
+    for claim in &state.pending_deliveries {
+        if claim.tranche >= n
+            || claim.units == 0
+            || claim.residual_minor_units
+                >= u128::from(config.tranches[claim.tranche].exchange_price_minor_units)
+        {
+            return Err(invalid("invalid pending exchange claim"));
+        }
+        claim_units[claim.tranche] = claim_units[claim.tranche]
+            .checked_add(claim.units)
+            .ok_or_else(|| invalid("pending unit overflow"))?;
+        if claim_units[claim.tranche] > config.tranches[claim.tranche].units {
+            return Err(invalid("duplicated active/pending tranche units"));
+        }
+        let mut lots = std::collections::BTreeSet::new();
+        for &(lot, shares) in &claim.lot_shares {
+            if lot >= reserved.len() || !lots.insert(lot) {
+                return Err(invalid("invalid pending lot index"));
+            }
+            if !claim.shares_delivered {
+                reserved[lot] = reserved[lot]
+                    .checked_add(shares)
+                    .ok_or_else(|| invalid("reserved shares overflow"))?;
+            }
+        }
+        let entitled = eb_entitlement(&config.tranches[claim.tranche], claim.units)?.0;
+        if claim
+            .lot_shares
+            .iter()
+            .try_fold(0u64, |a, (_, q)| a.checked_add(*q))
+            != Some(entitled)
+        {
+            return Err(invalid(
+                "pending exchange reservation differs from entitlement",
+            ));
+        }
+    }
+    if reserved
+        .iter()
+        .zip(&state.lots)
+        .any(|(r, l)| *r != l.reserved_shares)
+    {
+        return Err(invalid("pending/live reservation mismatch"));
+    }
+    if let EbAllocationRule::TranchePriority(order)
+    | EbAllocationRule::ProRata {
+        remainder_priority: order,
+    } = &config.allocation
+    {
+        let unique = order
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        if order.len() != n || unique.len() != n || order.iter().any(|i| *i >= n) {
+            return Err(invalid("allocation priority must name each tranche once"));
+        }
+    }
+    for event in &config.legal_events {
+        match event {
+            EbLegalEvent::Freeze { lot, .. }
+            | EbLegalEvent::ReleaseFreeze { lot, .. }
+            | EbLegalEvent::Unlock { lot, .. }
+                if *lot >= state.lots.len() =>
+            {
+                return Err(invalid("legal event lot index"));
+            }
+            EbLegalEvent::SuspendExchange { first, last } if last < first => {
+                return Err(invalid("suspension chronology"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn eb_coverage(
+    config: &EbPledgePoolConfig,
+    state: &EbPledgePoolState,
+    spot: f64,
+) -> Result<(f64, f64), CbPricingError> {
+    let mut liability = 0u128;
+    for (i, t) in config.tranches.iter().enumerate() {
+        liability = eb_add(
+            liability,
+            eb_mul(u128::from(state.active_units[i]), t.principal_minor_units)?,
+        )?;
+        liability = eb_add(liability, state.liquidation_claims_minor_units[i])?;
+    }
+    if config.include_reserved_in_coverage {
+        for p in &state.pending_deliveries {
+            let shares = if p.shares_delivered {
+                0
+            } else {
+                eb_entitlement(&config.tranches[p.tranche], p.units)?.0
+            };
+            liability = eb_add(
+                liability,
+                eb_mul(
+                    u128::from(shares),
+                    u128::from(config.tranches[p.tranche].exchange_price_minor_units),
+                )?,
+            )?;
+            if !p.residual_paid {
+                liability = eb_add(liability, p.residual_minor_units)?;
+            }
+        }
+    }
+    let value = state.collateral_cash_minor_units as f64 / 100.0
+        + spot
+            * state
+                .lots
+                .iter()
+                .map(|lot| {
+                    let q = if config.include_reserved_in_coverage {
+                        lot.pledged_shares
+                    } else {
+                        lot.pledged_shares - lot.reserved_shares
+                    };
+                    lot.covenant_weight * q as f64
+                })
+                .sum::<f64>();
+    let debt = liability as f64 / 100.0;
+    finite(&[value, debt])?;
+    Ok((value, debt))
+}
+
+/// Claim-capped exact-fen waterfall. Equal ranks share pro rata, with rounding
+/// remainders in explicit stable ID order, never physical vector order.
+fn eb_waterfall(
+    config: &EbPledgePoolConfig,
+    state: &mut EbPledgePoolState,
+    paid: &mut [u128],
+    date: Date,
+) -> Result<(), CbPricingError> {
+    let mut groups =
+        std::collections::BTreeMap::<u16, Vec<(String, usize, Option<usize>, u128)>>::new();
+    for (i, t) in config.tranches.iter().enumerate() {
+        if state.liquidation_claims_minor_units[i] > 0 {
+            groups.entry(t.waterfall_rank).or_default().push((
+                t.id.clone(),
+                i,
+                None,
+                state.liquidation_claims_minor_units[i],
+            ));
+        }
+    }
+    for (i, p) in state.pending_deliveries.iter().enumerate() {
+        if !p.residual_paid && p.residual_payment_date <= date {
+            groups
+                .entry(config.pending_exchange_rank)
+                .or_default()
+                .push((
+                    format!(
+                        "{}:{:020}:{}",
+                        config.tranches[p.tranche].id,
+                        p.delivery_date.days(),
+                        i
+                    ),
+                    p.tranche,
+                    Some(i),
+                    p.residual_minor_units,
+                ));
+        }
+    }
+    for group in groups.values_mut() {
+        group.sort_by(|a, b| a.0.cmp(&b.0));
+        let total = group.iter().try_fold(0u128, |a, c| eb_add(a, c.3))?;
+        if total == 0 {
+            continue;
+        }
+        let available = state.collateral_cash_minor_units.min(total);
+        let mut allocations = group
+            .iter()
+            .map(|c| eb_mul(available, c.3).map(|x| x / total))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut remainder = available - allocations.iter().sum::<u128>();
+        for (a, c) in allocations.iter_mut().zip(group.iter()) {
+            if remainder > 0 && *a < c.3 {
+                *a += 1;
+                remainder -= 1;
+            }
+        }
+        for ((_, tranche, pending, _), amount) in group.iter().zip(allocations) {
+            paid[*tranche] = eb_add(paid[*tranche], amount)?;
+            if let Some(index) = pending {
+                let p = &mut state.pending_deliveries[*index];
+                p.residual_minor_units -= amount;
+                p.residual_paid = p.residual_minor_units == 0;
+            } else {
+                state.liquidation_claims_minor_units[*tranche] -= amount;
+            }
+        }
+        state.collateral_cash_minor_units -= available;
+    }
+    Ok(())
+}
+
+/// Shared transactional resource transition. Frozen reservations survive until
+/// actual release/delivery. Unaccepted elections are rejected, never reinstated twice.
+pub fn advance_eb_pledge_pool(
+    terms: &EbPledgePoolConfig,
+    input: &EbPledgePoolState,
+    session: &EbPoolSession,
+    submissions: &[EbExchangeSubmission],
+    calendar: &crate::ChinaExchangeCalendar,
+) -> Result<EbPoolTransition, CbPricingError> {
+    eb_validate(terms, input)?;
+    finite(&[
+        session.stock_price,
+        session.liquidation_haircut,
+        session.impact_per_float,
+    ])?;
+    if session.stock_price < 0.0
+        || !(0.0..=1.0).contains(&session.liquidation_haircut)
+        || session.impact_per_float < 0.0
+        || (session.impact_per_float > 0.0 && session.free_float_shares == 0)
+        || input.last_session.is_some_and(|d| session.date <= d)
+        || !calendar.is_business_day(session.date)?
+    {
+        return Err(invalid("invalid or repeated EB session"));
+    }
+    if input.underlying_defaulted && session.stock_price != 0.0 {
+        return Err(invalid("defaulted underlying is absorbing"));
+    }
+    if let Some(previous) = input.last_session {
+        if terms.legal_events.iter().any(|e| {
+            let date = match e {
+                EbLegalEvent::Freeze { date, .. }
+                | EbLegalEvent::ReleaseFreeze { date, .. }
+                | EbLegalEvent::Unlock { date, .. }
+                | EbLegalEvent::StartLiquidation { date } => *date,
+                EbLegalEvent::SuspendExchange { first, .. } => *first,
+            };
+            date > previous && date < session.date
+        }) {
+            return Err(invalid("EB scenario skips a mandatory legal event date"));
+        }
+    }
+    let n = terms.tranches.len();
+    let mut state = input.clone();
+    state.last_session = Some(session.date);
+    let mut paid = vec![0u128; n];
+    let mut delivered = vec![0u64; n];
+    let mut reserved = vec![0u64; n];
+    let mut rejected = vec![0u64; n];
+    let mut topup_cash = 0u128;
+    let mut topup_shares = 0u64;
+    for lot in &mut state.lots {
+        if lot.freeze_release_date.is_some_and(|d| session.date >= d) {
+            lot.judicially_frozen = false;
+            lot.freeze_release_date = None;
+        }
+    }
+    // Explicit release precedes a same-day new freeze; vector order has no effect.
+    for event in &terms.legal_events {
+        match event {
+            EbLegalEvent::ReleaseFreeze { date, lot } if *date == session.date => {
+                state.lots[*lot].judicially_frozen = false
+            }
+            EbLegalEvent::Unlock { date, lot } if *date == session.date => {
+                state.lots[*lot].unlock_date = None
+            }
+            EbLegalEvent::StartLiquidation { date } if *date == session.date => {
+                state.liquidation_started = true
+            }
+            _ => {}
+        }
+    }
+    for event in &terms.legal_events {
+        if let EbLegalEvent::Freeze { date, lot } = event
+            && *date == session.date
+        {
+            state.lots[*lot].judicially_frozen = true;
+            state.lots[*lot].freeze_release_date = None;
+        }
+    }
+    let total_shares = state
+        .lots
+        .iter()
+        .try_fold(0u128, |a, l| eb_add(a, u128::from(l.pledged_shares)))?;
+    let mut pool_dividend = eb_mul(total_shares, session.dividend_minor_units_per_share)?;
+    if terms.pass_reserved_dividends_to_holders {
+        for p in &state.pending_deliveries {
+            if !p.shares_delivered {
+                let q = eb_entitlement(&terms.tranches[p.tranche], p.units)?.0;
+                let amount = eb_mul(u128::from(q), session.dividend_minor_units_per_share)?;
+                paid[p.tranche] = eb_add(paid[p.tranche], amount)?;
+                pool_dividend -= amount;
+            }
+        }
+    }
+    state.collateral_cash_minor_units = eb_add(state.collateral_cash_minor_units, pool_dividend)?;
+    state.collateral_cash_minor_units = eb_add(
+        state.collateral_cash_minor_units,
+        session.unsecured_cash_minor_units,
+    )?;
+    let settle_shares =
+        |state: &mut EbPledgePoolState, delivered: &mut [u64]| -> Result<(), CbPricingError> {
+            for p in &mut state.pending_deliveries {
+                if !p.shares_delivered
+                    && p.delivery_date <= session.date
+                    && p.lot_shares
+                        .iter()
+                        .all(|(lot, _)| state.lots[*lot].deliverable_on(session.date))
+                {
+                    for &(lot, q) in &p.lot_shares {
+                        state.lots[lot].reserved_shares -= q;
+                        state.lots[lot].pledged_shares -= q;
+                        delivered[p.tranche] = delivered[p.tranche]
+                            .checked_add(q)
+                            .ok_or_else(|| invalid("delivery overflow"))?;
+                    }
+                    p.shares_delivered = true;
+                }
+            }
+            Ok(())
+        };
+    settle_shares(&mut state, &mut delivered)?;
+    let suspended = state.liquidation_started || terms.legal_events.iter().any(|e| matches!(e,
+        EbLegalEvent::SuspendExchange { first, last } if session.date >= *first && session.date <= *last));
+    let mut order = submissions.iter().collect::<Vec<_>>();
+    let mut sequences = std::collections::BTreeSet::new();
+    let mut request = vec![0u64; n];
+    for submission in &order {
+        if submission.date != session.date
+            || submission.tranche >= n
+            || !sequences.insert(submission.sequence)
+        {
+            return Err(invalid("invalid/duplicate EB submission sequence"));
+        }
+        request[submission.tranche] = request[submission.tranche]
+            .checked_add(submission.units)
+            .ok_or_else(|| invalid("submission overflow"))?;
+    }
+    let mut available = state
+        .lots
+        .iter()
+        .filter(|l| l.deliverable_on(session.date))
+        .try_fold(0u64, |a, l| {
+            a.checked_add(l.pledged_shares - l.reserved_shares)
+        })
+        .ok_or_else(|| invalid("pool share overflow"))?;
+    let mut accepted = vec![0u64; n];
+    let eligible = |i: usize| {
+        !suspended
+            && session.date >= terms.tranches[i].conversion_start
+            && session.date <= terms.tranches[i].conversion_end
+    };
+    match &terms.allocation {
+        EbAllocationRule::ProRata { remainder_priority } => {
+            let demands = (0..n)
+                .map(|i| {
+                    if eligible(i) {
+                        request[i].min(state.active_units[i])
+                    } else {
+                        0
+                    }
+                })
+                .collect::<Vec<_>>();
+            let shares = demands
+                .iter()
+                .enumerate()
+                .map(|(i, q)| eb_entitlement(&terms.tranches[i], *q).map(|x| u128::from(x.0)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let total = shares.iter().try_fold(0u128, |a, q| eb_add(a, *q))?;
+            if total <= u128::from(available) {
+                accepted.clone_from(&demands);
+            } else {
+                for i in 0..n {
+                    accepted[i] = u64::try_from(
+                        eb_mul(u128::from(demands[i]), u128::from(available))? / total,
+                    )
+                    .map_err(|_| invalid("pro-rata overflow"))?;
+                }
+                let used = accepted.iter().enumerate().try_fold(0u64, |a, (i, q)| {
+                    a.checked_add(eb_entitlement(&terms.tranches[i], *q)?.0)
+                        .ok_or_else(|| invalid("share allocation overflow"))
+                })?;
+                let mut left = available - used;
+                let mut work = 0usize;
+                loop {
+                    let mut changed = false;
+                    for &i in remainder_priority {
+                        if accepted[i] >= demands[i] {
+                            continue;
+                        }
+                        let extra = eb_entitlement(&terms.tranches[i], accepted[i] + 1)?.0
+                            - eb_entitlement(&terms.tranches[i], accepted[i])?.0;
+                        if extra <= left {
+                            accepted[i] += 1;
+                            left -= extra;
+                            changed = true;
+                        }
+                        work += 1;
+                        if work > terms.max_joint_states {
+                            return Err(CbPricingError::ResourceLimit(
+                                "pro-rata whole-unit remainder budget".into(),
+                            ));
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+            }
+        }
+        rule => {
+            order.sort_by_key(|s| match rule {
+                EbAllocationRule::TranchePriority(priority) => (
+                    priority.iter().position(|i| *i == s.tranche).unwrap_or(n),
+                    s.sequence,
+                ),
+                _ => (0, s.sequence),
+            });
+            for submission in order {
+                let i = submission.tranche;
+                if !eligible(i) {
+                    continue;
+                }
+                let requested = submission.units.min(state.active_units[i] - accepted[i]);
+                // Largest whole-unit election fitting the exact share quotient.
+                let mut low = 0u64;
+                let mut high = requested;
+                while low < high {
+                    let mid = low + (high - low).div_ceil(2);
+                    if eb_entitlement(&terms.tranches[i], mid)?.0 <= available {
+                        low = mid;
+                    } else {
+                        high = mid - 1;
+                    }
+                }
+                // Aggregate each tranche into one submission entitlement.
+                let before = eb_entitlement(&terms.tranches[i], accepted[i])?.0;
+                let mut units = low;
+                while units > 0
+                    && eb_entitlement(&terms.tranches[i], accepted[i] + units)?.0 - before
+                        > available
+                {
+                    units -= 1;
+                }
+                available -= eb_entitlement(&terms.tranches[i], accepted[i] + units)?.0 - before;
+                accepted[i] += units;
+            }
+        }
+    }
+    let mut lot_order = (0..state.lots.len()).collect::<Vec<_>>();
+    lot_order.sort_by(|a, b| state.lots[*a].id.cmp(&state.lots[*b].id));
+    let mut tranche_order = (0..n).collect::<Vec<_>>();
+    tranche_order.sort_by(|a, b| terms.tranches[*a].id.cmp(&terms.tranches[*b].id));
+    for i in tranche_order {
+        rejected[i] = request[i] - accepted[i];
+        if accepted[i] == 0 {
+            continue;
+        }
+        let (shares, residual) = eb_entitlement(&terms.tranches[i], accepted[i])?;
+        let mut remaining = shares;
+        let mut lots = Vec::new();
+        for &lot in &lot_order {
+            let l = &mut state.lots[lot];
+            if !l.deliverable_on(session.date) {
+                continue;
+            }
+            let take = remaining.min(l.pledged_shares - l.reserved_shares);
+            if take > 0 {
+                l.reserved_shares += take;
+                remaining -= take;
+                lots.push((lot, take));
+            }
+        }
+        if remaining != 0 {
+            return Err(invalid("exchange allocation exceeds shared pool"));
+        }
+        state.active_units[i] -= accepted[i];
+        reserved[i] = shares;
+        let delivery = calendar
+            .advance_business_days(session.date, terms.tranches[i].delivery_lag_sessions)?;
+        state.pending_deliveries.push(EbPendingDelivery {
+            tranche: i,
+            units: accepted[i],
+            lot_shares: lots,
+            delivery_date: delivery,
+            residual_minor_units: residual,
+            residual_payment_date: delivery,
+            shares_delivered: false,
+            residual_paid: residual == 0,
+        });
+    }
+    settle_shares(&mut state, &mut delivered)?;
+    let (value, debt) = eb_coverage(terms, &state, session.stock_price)?;
+    if !state.liquidation_started && debt > 0.0 && value < terms.maintenance_ratio * debt {
+        if state.cure_deadline.is_none() {
+            state.cure_deadline =
+                Some(calendar.advance_business_days(session.date, terms.cure_sessions)?);
+        }
+        let deficit = (terms.topup_target_ratio * debt - value).max(0.0);
+        let (q, r, _) = crate::state::tick_quotient(deficit, 2)
+            .ok_or_else(|| invalid("cure amount overflow"))?;
+        topup_cash = eb_add(q, u128::from(r != 0))?.min(state.sponsor_free_cash_minor_units);
+        state.sponsor_free_cash_minor_units -= topup_cash;
+        state.collateral_cash_minor_units = eb_add(state.collateral_cash_minor_units, topup_cash)?;
+        let weight = state.lots[terms.topup_lot].covenant_weight;
+        if session.stock_price > 0.0 && weight > 0.0 {
+            let needed = ((deficit - topup_cash as f64 / 100.0).max(0.0)
+                / (session.stock_price * weight))
+                .ceil();
+            finite(&[needed])?;
+            topup_shares = (needed as u64).min(state.sponsor_free_shares);
+            state.sponsor_free_shares -= topup_shares;
+            state.lots[terms.topup_lot].pledged_shares = state.lots[terms.topup_lot]
+                .pledged_shares
+                .checked_add(topup_shares)
+                .ok_or_else(|| invalid("top-up share overflow"))?;
+        }
+    }
+    let (value, debt) = eb_coverage(terms, &state, session.stock_price)?;
+    if debt == 0.0 || value >= terms.maintenance_ratio * debt {
+        state.cure_deadline = None;
+    }
+    if debt > 0.0
+        && (value < terms.liquidation_ratio * debt
+            || state.cure_deadline.is_some_and(|d| session.date >= d))
+    {
+        state.liquidation_started = true;
+    }
+    let mut sold = 0u64;
+    if state.liquidation_started {
+        for (i, t) in terms.tranches.iter().enumerate() {
+            state.liquidation_claims_minor_units[i] = eb_add(
+                state.liquidation_claims_minor_units[i],
+                eb_mul(u128::from(state.active_units[i]), t.principal_minor_units)?,
+            )?;
+            state.active_units[i] = 0;
+        }
+        let mut depth = session.max_sale_shares;
+        for &i in &lot_order {
+            let lot = &mut state.lots[i];
+            if !lot.saleable_on(session.date) {
+                continue;
+            }
+            let quantity = depth.min(lot.pledged_shares - lot.reserved_shares);
+            lot.pledged_shares -= quantity;
+            depth -= quantity;
+            sold += quantity;
+        }
+        let impact = if session.impact_per_float == 0.0 {
+            1.0
+        } else {
+            (-session.impact_per_float * sold as f64 / session.free_float_shares as f64).exp()
+        };
+        let proceeds =
+            sold as f64 * session.stock_price * (1.0 - session.liquidation_haircut) * impact;
+        let (fen, _, _) = crate::state::tick_quotient(proceeds, 2)
+            .ok_or_else(|| invalid("liquidation cash overflow"))?;
+        state.collateral_cash_minor_units = eb_add(state.collateral_cash_minor_units, fen)?;
+    }
+    eb_waterfall(terms, &mut state, &mut paid, session.date)?;
+    state
+        .pending_deliveries
+        .retain(|p| !p.shares_delivered || !p.residual_paid);
+    eb_validate(terms, &state)?;
+    Ok(EbPoolTransition {
+        state,
+        cash_paid_by_tranche: paid.into_iter().map(|x| x as f64 / 100.0).collect(),
+        shares_delivered_by_tranche: delivered,
+        newly_reserved_shares_by_tranche: reserved,
+        rejected_units_by_tranche: rejected,
+        sponsor_cash_topup: topup_cash as f64 / 100.0,
+        sponsor_share_topup: topup_shares,
+        sold_shares: sold,
+    })
+}
+
+struct EbPoolPricer<'a> {
+    config: &'a EbPledgePoolConfig,
+    nodes: &'a [EbPoolScenarioNode],
+    market: &'a ConvertibleMarketSnapshot,
+    calendar: &'a crate::ChinaExchangeCalendar,
+    count: usize,
+}
+
+impl EbPoolPricer<'_> {
+    fn value(
+        &mut self,
+        index: usize,
+        mut state: EbPledgePoolState,
+        depth: usize,
+    ) -> Result<(Vec<f64>, f64, f64, f64), CbPricingError> {
+        self.count += 1;
+        if self.count > self.config.max_joint_states || depth > 128 {
+            return Err(CbPricingError::ResourceLimit(
+                "EB scenario state/depth budget".into(),
+            ));
+        }
+        let node = &self.nodes[index];
+        let mut session = node.session.clone();
+        state.underlying_defaulted |= node.underlying_default;
+        if state.underlying_defaulted {
+            session.stock_price = 0.0;
+        }
+        state.liquidation_started |= node.issuer_default;
+        // Principal is due at maturity; realization continues through the tail.
+        for (i, t) in self.config.tranches.iter().enumerate() {
+            if session.date >= t.maturity_date && state.active_units[i] > 0 {
+                state.liquidation_started = true;
+            }
+        }
+        let delayed = state
+            .pending_deliveries
+            .iter()
+            .filter(|p| !p.shares_delivered && session.date > p.delivery_date)
+            .map(|p| p.tranche)
+            .collect::<std::collections::BTreeSet<_>>();
+        let transition = advance_eb_pledge_pool(
+            self.config,
+            &state,
+            &session,
+            &node.submissions,
+            self.calendar,
+        )?;
+        let mut values = transition
+            .cash_paid_by_tranche
+            .iter()
+            .zip(&transition.shares_delivered_by_tranche)
+            .map(|(c, q)| c + *q as f64 * session.stock_price)
+            .collect::<Vec<_>>();
+        let mut topup = transition.sponsor_cash_topup
+            + transition.sponsor_share_topup as f64 * session.stock_price;
+        let short = transition.rejected_units_by_tranche.iter().any(|q| *q > 0);
+        let mut shortfall = f64::from(short);
+        let mut frozen = delayed.iter().map(|i| values[*i]).sum::<f64>();
+        if node.successors.is_empty() {
+            let remaining = &transition.state;
+            if remaining.active_units.iter().any(|n| *n != 0)
+                || !remaining.pending_deliveries.is_empty()
+                || (remaining
+                    .liquidation_claims_minor_units
+                    .iter()
+                    .any(|c| *c > 0)
+                    && (remaining.lots.iter().any(|l| l.pledged_shares > 0)
+                        || remaining.collateral_cash_minor_units > 0))
+            {
+                return Err(CbPricingError::UnsupportedClause("EB scenario ends with unrealized collateral or pending claims; extend the legal realization tail".into()));
+            }
+        }
+        for &(next, probability) in &node.successors {
+            if probability == 0.0 {
+                continue;
+            }
+            let df = self.market.discount_factor(
+                (self.nodes[next].session.date - self.market.valuation_date) as f64 / 365.0,
+            ) / self
+                .market
+                .discount_factor((session.date - self.market.valuation_date) as f64 / 365.0);
+            let (child, cure, missed, delay) =
+                self.value(next, transition.state.clone(), depth + 1)?;
+            for (v, c) in values.iter_mut().zip(child) {
+                *v += probability * df * c;
+            }
+            topup += probability * df * cure;
+            if !short {
+                shortfall += probability * missed;
+            }
+            frozen += probability * df * delay;
+        }
+        Ok((values, topup, shortfall, frozen))
+    }
+}
+
+/// Conditional prices under supplied submissions, mandatory cure and one common
+/// issuer/stock scenario law. This is not independent optimal tranche exercise.
+pub fn price_eb_multi_tranche_pledge_pool(
+    contracts: &[ResolvedConvertibleBond],
+    market: &ConvertibleMarketSnapshot,
+    config: &EbPledgePoolConfig,
+    scenario_nodes: &[EbPoolScenarioNode],
+) -> Result<EbPledgePoolReport, CbPricingError> {
+    eb_validate(config, &config.initial)?;
+    if contracts.len() != config.tranches.len()
+        || scenario_nodes.is_empty()
+        || scenario_nodes.len() > 4096
+        || scenario_nodes[0].session.date != market.valuation_date
+    {
+        return Err(invalid("EB contracts/scenario dimensions or root date"));
+    }
+    for (contract, terms) in contracts.iter().zip(&config.tranches) {
+        if contract.spec.spec.instrument_class != InstrumentClass::Exchangeable
+            || contract.valuation_date != market.valuation_date
+            || contract.spec.spec.currency != contracts[0].spec.spec.currency
+            || contract.calendar != contracts[0].calendar
+            || contract.spec.spec.maturity_date != terms.maturity_date
+            || contract.spec.spec.maturity_redemption_pct != 100.0
+            || contract.state.outstanding_principal != terms.principal_minor_units as f64 / 100.0
+            || contract.state.conversion_price != terms.exchange_price_minor_units as f64 / 100.0
+        {
+            return Err(invalid(
+                "inconsistent EB common stock/calendar/tranche identity",
+            ));
+        }
+        if !contract.spec.spec.coupons.is_empty()
+            || !contract.spec.spec.corporate_actions.is_empty()
+            || !contract.spec.spec.resets.is_empty()
+            || !market.dividends.is_empty()
+        {
+            return Err(CbPricingError::UnsupportedClause("resolve EB distributions into session fen inputs; corporate price/share adjustments require a normalized pool".into()));
+        }
+    }
+    for node in scenario_nodes {
+        if !node.successors.is_empty()
+            && (node.successors.iter().map(|(_, p)| p).sum::<f64>() - 1.0).abs() > 1e-12
+        {
+            return Err(invalid("EB scenario probabilities must sum to one"));
+        }
+        for &(i, p) in &node.successors {
+            if !p.is_finite()
+                || p < 0.0
+                || scenario_nodes
+                    .get(i)
+                    .is_none_or(|n| n.session.date <= node.session.date)
+            {
+                return Err(invalid("EB scenarios must be date-ordered and acyclic"));
+            }
+        }
+    }
+    let mut pricer = EbPoolPricer {
+        config,
+        nodes: scenario_nodes,
+        market,
+        calendar: &contracts[0].calendar,
+        count: 0,
+    };
+    let (values, topup, shortfall, frozen) = pricer.value(0, config.initial.clone(), 0)?;
+    let total = values.iter().sum();
+    let prices = values
+        .iter()
+        .zip(&config.tranches)
+        .map(|(v, t)| v / t.units as f64)
+        .collect::<Vec<_>>();
+    finite(&[total, topup, shortfall, frozen])?;
+    finite(&prices)?;
+    Ok(EbPledgePoolReport {
+        price_per_unit_by_tranche: prices,
+        total_active_and_pending_value: total,
+        expected_sponsor_topup_value: topup,
+        exchange_shortfall_probability: shortfall,
+        delayed_frozen_recovery_value: frozen,
+        joint_state_count: pricer.count,
     })
 }

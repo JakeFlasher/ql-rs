@@ -155,6 +155,7 @@ fn validate_lattice_inputs(
     config: &TfLatticeConfig,
     request: &DiagnosticsRequest,
 ) -> Result<(bool, bool), CbPricingError> {
+    crate::pide::require_immediate_conversion(contract)?;
     market.validate_for_pricing()?;
     if let Some(terms) = config.mandatory_terms.as_ref() {
         terms.validate()?;
@@ -319,6 +320,8 @@ struct LatticeGeometry {
     carries: Vec<f64>,
     centers: Vec<f64>,
     spacing: Option<f64>,
+    widths: Vec<usize>,
+    offsets: Vec<usize>,
 }
 
 impl LatticeGeometry {
@@ -361,11 +364,15 @@ impl LatticeGeometry {
             carries,
             centers,
             spacing,
+            widths: Vec::new(),
+            offsets: Vec::new(),
         })
     }
 
     fn count(&self, step: usize) -> usize {
-        if self.spacing.is_some() {
+        if !self.widths.is_empty() {
+            2 * self.widths[step] + 1
+        } else if self.spacing.is_some() {
             2 * step + 1
         } else {
             step + 1
@@ -373,7 +380,9 @@ impl LatticeGeometry {
     }
 
     fn offset(&self, step: usize) -> usize {
-        if self.spacing.is_some() {
+        if !self.offsets.is_empty() {
+            self.offsets[step]
+        } else if self.spacing.is_some() {
             step * step
         } else {
             step * (step + 1) / 2
@@ -382,7 +391,10 @@ impl LatticeGeometry {
 
     fn spot(&self, step: usize, node: usize) -> f64 {
         if let Some(h) = self.spacing {
-            self.spot * (self.centers[step] + (node as f64 - step as f64) * h).exp()
+            self.spot
+                * (self.centers[step]
+                    + (node as f64 - self.widths.get(step).copied().unwrap_or(step) as f64) * h)
+                    .exp()
         } else if self.sigma <= 1e-8 {
             self.spot * self.centers[step].exp()
         } else {
@@ -404,37 +416,42 @@ impl LatticeGeometry {
             let center = self.centers[step + 1] - self.centers[step];
             let mean = (carry * dt - center).exp_m1();
             let second = ((2.0 * carry + sigma * sigma) * dt - 2.0 * center).exp_m1() - 2.0 * mean;
-            let up = h.exp_m1();
-            let down = (-h).exp_m1();
-            let pu = (second - down * mean) / (up * (up - down));
-            let pd = (second - up * mean) / (down * (down - up));
-            if pu >= 0.0 && pd >= 0.0 && pu + pd <= 1.0 {
-                Ok([(node, pd), (node + 1, 1.0 - pu - pd), (node + 2, pu)])
-            } else {
-                // An out-of-domain local volatility uses the widest admissible
-                // two-point row, retaining the conditional stock mean.
-                let p = (mean - down) / (up - down);
-                if !p.is_finite() || !(0.0..=1.0).contains(&p) {
-                    // Strong state-dependent default compensation can move the
-                    // mean beyond adjacent nodes, but still inside the next row.
-                    let mean_spot = self.spot(step, node) * (carry * dt).exp();
-                    let count = self.count(step + 1);
-                    if !mean_spot.is_finite()
-                        || mean_spot < self.spot(step + 1, 0)
-                        || mean_spot > self.spot(step + 1, count - 1)
-                    {
-                        return Err(CbPricingError::Solver("local-vol lattice mean is outside destination support; refine the time grid".into()));
-                    }
-                    let mut hi = 1;
-                    while hi + 1 < count && self.spot(step + 1, hi) < mean_spot {
-                        hi += 1;
-                    }
-                    let low = self.spot(step + 1, hi - 1);
-                    let high = self.spot(step + 1, hi);
-                    let weight = (mean_spot - low) / (high - low);
-                    return Ok([(hi - 1, 1.0 - weight), (hi, weight), (hi, 0.0)]);
+            let width = self.widths.get(step).copied().unwrap_or(step);
+            let next_width = self.widths.get(step + 1).copied().unwrap_or(step + 1);
+            let center_node = node + next_width - width;
+            let max_k = center_node.min(2 * next_width - center_node);
+            for k in 1..=max_k {
+                let up = (k as f64 * h).exp_m1();
+                let down = (-(k as f64) * h).exp_m1();
+                let pu = (second - down * mean) / (up * (up - down));
+                let pd = (second - up * mean) / (down * (down - up));
+                if pu >= 0.0 && pd >= 0.0 && pu + pd <= 1.0 {
+                    return Ok([
+                        (center_node - k, pd),
+                        (center_node, 1.0 - pu - pd),
+                        (center_node + k, pu),
+                    ]);
                 }
-                Ok([(node, 1.0 - p), (node + 1, 0.0), (node + 2, p)])
+            }
+            let target = self.spot(step, node) * (carry * dt).exp();
+            let mut hi = 1;
+            let count = self.count(step + 1);
+            while hi + 1 < count && self.spot(step + 1, hi) < target {
+                hi += 1;
+            }
+            let lo = self.spot(step + 1, hi - 1);
+            let high = self.spot(step + 1, hi);
+            let weight = (target - lo) / (high - lo);
+            let min_second = (1.0 - weight) * (lo / self.spot(step, node)).powi(2)
+                + weight * (high / self.spot(step, node)).powi(2);
+            if (0.0..=1.0).contains(&weight)
+                && min_second >= ((2.0 * carry + sigma * sigma) * dt).exp()
+            {
+                Ok([(hi - 1, 1.0 - weight), (hi, weight), (hi, 0.0)])
+            } else {
+                Err(CbPricingError::Solver(
+                    "local variance moments are infeasible on the admitted stencil".into(),
+                ))
             }
         } else {
             let p = if self.sigma <= 1e-8 {
@@ -521,51 +538,25 @@ pub fn price_tf_lattice(
     } else {
         flat_sigma
     };
+    let canonical_dividends = canonical_dividends(contract, market);
+    let mut canonical_market = market.clone();
+    canonical_market.dividends = canonical_dividends;
+    let market = &canonical_market;
     let principal_schedule = crate::afv::IntervalPrincipal::new(contract)?;
-    let mut times = build_time_grid(
+    let (mut times, geometry) = prepare_tf_geometry(
         contract,
         market,
+        config,
         maturity,
-        config.steps_per_year.max(1),
-        config.max_exercise_steps_per_year,
-    );
-    if times.len() < 2 {
-        return Err(CbPricingError::Solver(
-            "event grid has no rollback interval".into(),
-        ));
-    }
-    let steps = times.len() - 1;
-    if steps > config.max_steps {
-        return Err(CbPricingError::ResourceLimit(format!(
-            "{} lattice steps exceed {}",
-            steps, config.max_steps
-        )));
-    }
-    let geometry = LatticeGeometry::new(
-        &times,
         sigma,
         effective_spot,
         base_sigma,
-        market,
-        config.strategy,
-        (use_smile
-            && !matches!(
-                market.equity_smile,
-                Some(crate::market::EquityVolSmileSource::Flat(_))
-            ))
-            || config.jdcev.is_some_and(|p| {
-                p.cev_exponent != 0.0
-                    || (p.compensate_default_drift && p.hazard_equity_elasticity != 0.0)
-            }),
+        use_smile,
+        node_base_sigma,
     )?;
+    let steps = times.len() - 1;
     let terminal_nodes = geometry.count(steps);
     let total_nodes = geometry.offset(steps + 1);
-    if total_nodes > config.max_nodes {
-        return Err(CbPricingError::ResourceLimit(format!(
-            "{} lattice nodes exceed {}",
-            total_nodes, config.max_nodes
-        )));
-    }
     let mut dividend_pv = dividend_adjustments(contract, market, &times, config.dividend_policy)?;
     if sigma <= 1e-8 {
         // A collapsed tree cannot interpolate a cash jump. Carry past dividends
@@ -582,6 +573,9 @@ pub fn price_tf_lattice(
         }
     }
     let initial_ratio = contract.state.conversion_ratio;
+    let mut stopping = request
+        .include_probabilities
+        .then(|| vec![[0.0; 4]; total_nodes]);
     let mut values = vec![0.0; terminal_nodes];
     let mut bonds = vec![0.0; terminal_nodes];
     // These terminal quantities do not depend on the node.  Compute them once
@@ -642,6 +636,15 @@ pub fn price_tf_lattice(
         } else {
             f64::NEG_INFINITY
         };
+        if let Some(event) = terminal_events
+            .iter()
+            .find(|e| matches!(e.kind, EventKind::Default))
+        {
+            values[j] = default_settlement(contract, event.date, event.cash_amount);
+            bonds[j] = values[j];
+            record_stop(&mut stopping, geometry.offset(steps) + j, 3, 1.0);
+            continue;
+        }
         let mut value = terminal_cash;
         let mut bond = terminal_cash;
         if let Some(terms) = config.mandatory_terms.as_ref() {
@@ -653,6 +656,7 @@ pub fn price_tf_lattice(
                     config.dilution.as_ref(),
                 );
             bond = 0.0;
+            record_stop(&mut stopping, geometry.offset(steps) + j, 0, 1.0);
         } else if let Some(date) = terminal_date {
             let winner = if has_terminal_exercise_event {
                 exercise_winner(
@@ -678,6 +682,7 @@ pub fn price_tf_lattice(
                             if transformed > value {
                                 value = transformed;
                                 bond = 0.0;
+                                record_stop(&mut stopping, geometry.offset(steps) + j, 0, 1.0);
                             }
                         }
                     }
@@ -710,6 +715,14 @@ pub fn price_tf_lattice(
                             config.max_trigger_states,
                         );
                         if activation > 0.0 {
+                            if value > effective_call {
+                                record_stop(
+                                    &mut stopping,
+                                    geometry.offset(steps) + j,
+                                    1,
+                                    activation,
+                                );
+                            }
                             let called_bond = call_cash_component(
                                 value,
                                 bond,
@@ -767,6 +780,14 @@ pub fn price_tf_lattice(
                             )
                         };
                         if activation > 0.0 {
+                            if value < effective_put {
+                                record_stop(
+                                    &mut stopping,
+                                    geometry.offset(steps) + j,
+                                    2,
+                                    activation,
+                                );
+                            }
                             let put_bond = put_cash_component(value, bond, effective_put);
                             if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
                                 && trigger.is_some()
@@ -797,6 +818,7 @@ pub fn price_tf_lattice(
                             },
                         );
                         bond = 0.0;
+                        record_stop(&mut stopping, geometry.offset(steps) + j, 0, 1.0);
                     }
                     EventKind::CorporateAction(action) => {
                         let (adjusted_spot, adjusted_ratio) = adjusted_equity_terms(
@@ -811,6 +833,7 @@ pub fn price_tf_lattice(
                         if conversion_allowed && transformed > value {
                             value = transformed;
                             bond = 0.0;
+                            record_stop(&mut stopping, geometry.offset(steps) + j, 0, 1.0);
                         }
                     }
                     EventKind::Reset { price, trigger, .. }
@@ -830,6 +853,7 @@ pub fn price_tf_lattice(
                         if transformed > value {
                             value = transformed;
                             bond = 0.0;
+                            record_stop(&mut stopping, geometry.offset(steps) + j, 0, 1.0);
                         }
                     }
                     EventKind::MakeWhole => {
@@ -842,6 +866,7 @@ pub fn price_tf_lattice(
                         if transformed > value {
                             value = transformed;
                             bond = 0.0;
+                            record_stop(&mut stopping, geometry.offset(steps) + j, 0, 1.0);
                         }
                     }
                     EventKind::Reset { .. } => {}
@@ -851,6 +876,7 @@ pub fn price_tf_lattice(
         if config.mandatory_terms.is_none() && conversion_allowed && conversion > value {
             value = conversion;
             bond = 0.0;
+            record_stop(&mut stopping, geometry.offset(steps) + j, 0, 1.0);
         }
         values[j] = value;
         bonds[j] = bond;
@@ -860,14 +886,6 @@ pub fn price_tf_lattice(
     let mut jump_values = vec![0.0; terminal_nodes];
     let mut jump_bonds = vec![0.0; terminal_nodes];
     let mut jump_spots = vec![0.0; terminal_nodes];
-    let node_masses = request
-        .include_probabilities
-        .then(|| forward_node_masses(&geometry))
-        .transpose()?;
-    let mut conversion_mass = 0.0;
-    let mut call_mass = 0.0;
-    let mut put_mass = 0.0;
-    let mut default_mass = 0.0;
     let node_counts = if request.include_lattice_summary {
         (0..=steps)
             .map(|step| geometry.count(step))
@@ -896,6 +914,7 @@ pub fn price_tf_lattice(
             DefaultResolutionPolicy::EquityAndBondRecovery
                 | DefaultResolutionPolicy::StockSettlement
         );
+    let mut max_second_moment_error = 0.0_f64;
     for step in (0..steps).rev() {
         let dt = times[step + 1] - times[step];
         let rf = market.instantaneous_rate(times[step], times[step + 1]);
@@ -916,15 +935,14 @@ pub fn price_tf_lattice(
         let events = step_date
             .map(|date| contract.events_on(date))
             .unwrap_or(&[]);
-        let has_dividend_event = events
-            .iter()
-            .any(|event| matches!(&event.kind, EventKind::Dividend));
         let has_exercise_event = events.iter().any(|event| event.kind.is_exercise());
-        let conversion_date = crate::afv::numerical_date(contract, times[step]);
+        let conversion_date = crate::afv::conversion_eligibility_date(contract, times[step]);
         let terms_before_step =
             conversion_terms_at(contract, Some(conversion_date), step_date.is_none());
         let terms_after_step = conversion_terms_at(contract, Some(conversion_date), true);
-        let conversion_available = contract.conversion_is_available(conversion_date);
+        let conversion_available = contract.conversion_is_available(
+            crate::afv::conversion_eligibility_date(contract, times[step]),
+        );
         for j in 0..nodes {
             let spot = (geometry.spot(step, j) - dividend_pv[step]).max(1e-12);
             let base_s = node_base_sigma(spot);
@@ -953,6 +971,16 @@ pub fn price_tf_lattice(
                     0.0
                 };
                 let row = geometry.row(step, j, carry_rate + comp_drift, local_sigma)?;
+                let actual_second = row
+                    .iter()
+                    .map(|(k, p)| {
+                        p * (geometry.spot(step + 1, *k) / geometry.spot(step, j)).powi(2)
+                    })
+                    .sum::<f64>();
+                let target_second =
+                    ((2.0 * (carry_rate + comp_drift) + local_sigma * local_sigma) * dt).exp();
+                max_second_moment_error =
+                    max_second_moment_error.max((actual_second - target_second).abs());
                 let expected_value = row.iter().map(|(k, p)| p * values[*k]).sum::<f64>();
                 let expected_bond = row.iter().map(|(k, p)| p * bonds[*k]).sum::<f64>();
                 let df_credit_local = (-(rf + local_hazard) * dt).exp();
@@ -968,7 +996,12 @@ pub fn price_tf_lattice(
                     _ => cash_rec,
                 };
                 let ce_bond = df_credit_local * expected_bond;
-                let value = df_rf * (expected_value - expected_bond)
+                let equity_df = if config.jdcev.is_some_and(|p| p.compensate_default_drift) {
+                    df_credit_local
+                } else {
+                    df_rf
+                };
+                let value = equity_df * (expected_value - expected_bond)
                     + ce_bond
                     + df_rf * def_prob_local * default_payoff_val;
                 let bond = ce_bond + df_rf * def_prob_local * default_payoff_bond;
@@ -980,7 +1013,6 @@ pub fn price_tf_lattice(
         }
         if sigma > 1e-8
             && config.dividend_policy == DiscreteDividendPolicy::JumpInterpolation
-            && !has_dividend_event
             && times[step] > 0.0
             && !market.dividends.is_empty()
         {
@@ -1043,6 +1075,12 @@ pub fn price_tf_lattice(
             let ratio_after = terms_after.1;
             let current_conversion_price_before = terms_before.0;
             let current_conversion_price_after = terms_after.0;
+            if let Some(event) = events.iter().find(|e| matches!(e.kind, EventKind::Default)) {
+                next_values[j] = default_settlement(contract, event.date, event.cash_amount);
+                next_bonds[j] = next_values[j];
+                record_stop(&mut stopping, geometry.offset(step) + j, 3, 1.0);
+                continue;
+            }
             let (mut value, mut bond) = (next_values[j], next_bonds[j]);
             let exercise_winner = if has_exercise_event {
                 date.and_then(|date| {
@@ -1057,10 +1095,6 @@ pub fn price_tf_lattice(
             } else {
                 None
             };
-            let node_mass = node_masses
-                .as_ref()
-                .map(|masses| masses[geometry.offset(step) + j])
-                .unwrap_or(0.0);
             for event in events {
                 if event.kind.is_exercise() && exercise_priority(&event.kind) != exercise_winner {
                     continue;
@@ -1077,7 +1111,7 @@ pub fn price_tf_lattice(
                             if conversion > value {
                                 value = conversion;
                                 bond = 0.0;
-                                conversion_mass += node_mass;
+                                record_stop(&mut stopping, geometry.offset(step) + j, 0, 1.0);
                             }
                         }
                     }
@@ -1139,13 +1173,23 @@ pub fn price_tf_lattice(
                             value = trigger_mass * called + (1.0 - trigger_mass) * pre_call_value;
                             bond = trigger_mass * called_bond + (1.0 - trigger_mass) * bond;
                             if pre_call_value > effective_call {
-                                call_mass += node_mass * trigger_mass;
+                                record_stop(
+                                    &mut stopping,
+                                    geometry.offset(step) + j,
+                                    1,
+                                    trigger_mass,
+                                );
                             }
                         } else if trigger_mass > 0.0 && value >= effective_call {
                             if value > effective_call {
                                 value =
                                     trigger_mass * effective_call + (1.0 - trigger_mass) * value;
-                                call_mass += node_mass * trigger_mass;
+                                record_stop(
+                                    &mut stopping,
+                                    geometry.offset(step) + j,
+                                    1,
+                                    trigger_mass,
+                                );
                             }
                             // Conversion settlement extinguishes the debt component even
                             // when parity equals continuation and no value obstacle binds.
@@ -1194,7 +1238,12 @@ pub fn price_tf_lattice(
                                 bond = trigger_mass * put_bond + (1.0 - trigger_mass) * bond;
                             }
                             if pre_put_value < effective_put {
-                                put_mass += node_mass * trigger_mass;
+                                record_stop(
+                                    &mut stopping,
+                                    geometry.offset(step) + j,
+                                    2,
+                                    trigger_mass,
+                                );
                             }
                         }
                     }
@@ -1211,7 +1260,7 @@ pub fn price_tf_lattice(
                         if conversion_available && conversion > value {
                             value = conversion;
                             bond = 0.0;
-                            conversion_mass += node_mass;
+                            record_stop(&mut stopping, geometry.offset(step) + j, 0, 1.0);
                         }
                     }
                     EventKind::Reset { price, trigger, .. } => {
@@ -1247,7 +1296,12 @@ pub fn price_tf_lattice(
                                     value =
                                         trigger_mass * conversion + (1.0 - trigger_mass) * value;
                                     bond *= 1.0 - trigger_mass;
-                                    conversion_mass += node_mass * trigger_mass;
+                                    record_stop(
+                                        &mut stopping,
+                                        geometry.offset(step) + j,
+                                        0,
+                                        trigger_mass,
+                                    );
                                 }
                             }
                         }
@@ -1262,7 +1316,7 @@ pub fn price_tf_lattice(
                         if conversion > value {
                             value = conversion;
                             bond = 0.0;
-                            conversion_mass += node_mass;
+                            record_stop(&mut stopping, geometry.offset(step) + j, 0, 1.0);
                         }
                     }
                     EventKind::MandatoryConversion => {
@@ -1279,12 +1333,12 @@ pub fn price_tf_lattice(
                         );
                         value = conversion;
                         bond = 0.0;
-                        conversion_mass += node_mass;
+                        record_stop(&mut stopping, geometry.offset(step) + j, 0, 1.0);
                     }
                     EventKind::Default => {
                         value = default_settlement(contract, event.date, event.cash_amount);
                         bond = value;
-                        default_mass += node_mass;
+                        record_stop(&mut stopping, geometry.offset(step) + j, 3, 1.0);
                     }
                 }
             }
@@ -1293,7 +1347,7 @@ pub fn price_tf_lattice(
                 if conversion > value {
                     value = conversion;
                     bond = 0.0;
-                    conversion_mass += node_mass;
+                    record_stop(&mut stopping, geometry.offset(step) + j, 0, 1.0);
                 }
             }
             if !value.is_finite() || !bond.is_finite() {
@@ -1305,6 +1359,82 @@ pub fn price_tf_lattice(
         std::mem::swap(&mut values, &mut next_values);
         std::mem::swap(&mut bonds, &mut next_bonds);
     }
+    let mut outcomes = [0.0; 4];
+    if let Some(stopping) = stopping.as_ref() {
+        let mut masses = vec![0.0; terminal_nodes];
+        masses[0] = 1.0;
+        for step in 0..=steps {
+            let count = geometry.count(step);
+            let mut live_mass = vec![0.0; count];
+            for node in 0..count {
+                let policy = stopping[geometry.offset(step) + node];
+                for k in 0..4 {
+                    outcomes[k] += masses[node] * policy[k];
+                }
+                live_mass[node] = masses[node] * (1.0 - policy.iter().sum::<f64>()).max(0.0);
+            }
+            if step == steps {
+                break;
+            }
+            let spots: Vec<_> = (0..count)
+                .map(|node| (geometry.spot(step, node) - dividend_pv[step]).max(1e-12))
+                .collect();
+            if step > 0 {
+                if let Some(date) = crate::afv::exact_event_date(contract, times[step]) {
+                    // Transpose the same pullback composition in forward order.
+                    for event in contract.events_on(date) {
+                        if let Some(action) = crate::afv::continuation_action(&event.kind) {
+                            live_mass = forward_pullback_mass(&spots, &live_mass, |s| {
+                                crate::resolve::corporate_action_spot(s, action)
+                            });
+                        }
+                    }
+                }
+                if sigma > 1e-8
+                    && config.dividend_policy == DiscreteDividendPolicy::JumpInterpolation
+                {
+                    let dividend: f64 = market
+                        .dividends
+                        .iter()
+                        .filter(|d| {
+                            (d.date - contract.valuation_date) as f64 / 365.0 == times[step]
+                        })
+                        .map(|d| d.amount)
+                        .sum();
+                    if dividend > 0.0 {
+                        live_mass =
+                            forward_pullback_mass(&spots, &live_mass, |s| (s - dividend).max(0.0));
+                    }
+                }
+            }
+            let mut next_mass = vec![0.0; terminal_nodes];
+            let dt = times[step + 1] - times[step];
+            let h0 = market.average_hazard_rate(times[step], times[step + 1]);
+            for (node, &live) in live_mass.iter().enumerate() {
+                if live == 0.0 {
+                    continue;
+                }
+                let spot = spots[node];
+                let h = config.jdcev.map_or(h0, |p| p.local_hazard(spot, h0));
+                let base = node_base_sigma(spot);
+                let vol = config
+                    .jdcev
+                    .map_or(base, |p| p.local_volatility(spot, base));
+                let comp = if config.jdcev.is_some_and(|p| p.compensate_default_drift) {
+                    h * equity_loss
+                } else {
+                    0.0
+                };
+                let survival = (-h * dt).exp();
+                outcomes[3] += live * (1.0 - survival);
+                for (j, p) in geometry.row(step, node, geometry.carries[step] + comp, vol)? {
+                    next_mass[j] += live * survival * p;
+                }
+            }
+            masses = next_mass;
+        }
+    }
+    let [conversion_mass, call_mass, put_mass, default_mass] = outcomes;
     let total = values[0];
     let floor = bonds[0];
     let trigger_approximation =
@@ -1338,8 +1468,11 @@ pub fn price_tf_lattice(
     };
     if use_smile || config.jdcev.is_some_and(|p| p.cev_exponent != 0.0) {
         diagnostics.capability.status = CapabilityStatus::Approximation;
-        diagnostics.capability.details.push("local-volatility trinomial moments; out-of-grid variance uses a mean-preserving two-point closure".into());
+        diagnostics.capability.details.push("local-volatility moments on widened stencils; sub-grid advection uses stock-linear interpolation".into());
     }
+    diagnostics.capability.details.push(format!(
+        "max-transition-second-moment-defect:{max_second_moment_error:.6e}"
+    ));
     if use_smile {
         diagnostics
             .capability
@@ -1351,11 +1484,17 @@ pub fn price_tf_lattice(
             .warnings
             .push("discrete dividends use the declared lattice mapping policy".into());
     }
+    if request.include_probabilities {
+        diagnostics
+            .capability
+            .details
+            .push("probabilities:absorbing-forward-policy".into());
+    }
     diagnostics.probabilities = ProbabilityDiagnostics {
-        conversion: conversion_mass.min(1.0),
-        issuer_call: call_mass.min(1.0),
-        holder_put: put_mass.min(1.0),
-        default: default_mass.min(1.0),
+        conversion: conversion_mass,
+        issuer_call: call_mass,
+        holder_put: put_mass,
+        default: default_mass,
     };
     diagnostics.boundaries = BoundaryDiagnostics {
         policy: "tree-terminal".into(),
@@ -1434,7 +1573,13 @@ fn build_time_grid(
 ) -> Vec<f64> {
     let n = (maturity * steps_per_year as f64).ceil().max(1.0) as usize;
     let mut times = (0..=n)
-        .map(|index| maturity * index as f64 / n as f64)
+        .map(|index| {
+            if index == n {
+                maturity
+            } else {
+                maturity * index as f64 / n as f64
+            }
+        })
         .collect::<Vec<_>>();
     match max_exercise_steps_per_year {
         None => times.extend(contract.event_grid.times.iter().copied()),
@@ -1615,21 +1760,60 @@ fn make_whole_conversion(
     Ok((ratio + additional_ratio) * spot)
 }
 
-fn forward_node_masses(geometry: &LatticeGeometry) -> Result<Vec<f64>, CbPricingError> {
-    let steps = geometry.times.len() - 1;
-    let mut masses = vec![0.0; geometry.offset(steps + 1)];
-    masses[0] = 1.0;
-    for step in 0..steps {
-        for node in 0..geometry.count(step) {
-            let mass = masses[geometry.offset(step) + node];
-            for (next, probability) in
-                geometry.row(step, node, geometry.carries[step], geometry.sigma)?
-            {
-                masses[geometry.offset(step + 1) + next] += mass * probability;
-            }
+fn forward_pullback_mass(spots: &[f64], masses: &[f64], target: impl Fn(f64) -> f64) -> Vec<f64> {
+    let mut output = vec![0.0; masses.len()];
+    for (i, &mass) in masses.iter().enumerate() {
+        let x = target(spots[i]);
+        if x <= spots[0] {
+            output[0] += mass;
+        } else if x >= spots[spots.len() - 1] {
+            output[spots.len() - 1] += mass;
+        } else {
+            let hi = spots.partition_point(|s| *s < x).max(1);
+            let w = (x - spots[hi - 1]) / (spots[hi] - spots[hi - 1]);
+            output[hi - 1] += mass * (1.0 - w);
+            output[hi] += mass * w;
         }
     }
-    Ok(masses)
+    output
+}
+
+fn record_stop(
+    stopping: &mut Option<Vec<[f64; 4]>>,
+    index: usize,
+    outcome: usize,
+    probability: f64,
+) {
+    if let Some(stopping) = stopping {
+        for weight in &mut stopping[index] {
+            *weight *= 1.0 - probability;
+        }
+        stopping[index][outcome] += probability;
+    }
+}
+
+impl TfLatticeResult {
+    /// Mutually exclusive [conversion, call, put, default, redemption] outcomes.
+    /// `None` when probability diagnostics were not requested.
+    pub fn outcome_probabilities(&self) -> Option<[f64; 5]> {
+        if !self
+            .diagnostics
+            .capability
+            .details
+            .iter()
+            .any(|detail| detail == "probabilities:absorbing-forward-policy")
+        {
+            return None;
+        }
+        let p = self.diagnostics.probabilities;
+        Some([
+            p.conversion,
+            p.issuer_call,
+            p.holder_put,
+            p.default,
+            (1.0 - p.conversion - p.issuer_call - p.holder_put - p.default).max(0.0),
+        ])
+    }
 }
 
 /// Fixed-width spatial Willow Tree configuration.
@@ -1841,7 +2025,22 @@ pub fn price_willow_tree_cb(
     if !maturity.is_finite() || maturity <= 0.0 {
         return Err(CbPricingError::Solver("non-positive maturity".into()));
     }
+    let canonical_dividends = canonical_dividends(contract, market);
+    let mut canonical_market = market.clone();
+    canonical_market.dividends = canonical_dividends;
+    let market = &canonical_market;
     let principal_schedule = crate::afv::IntervalPrincipal::new(contract)?;
+    check_time_count(maturity, config.steps_per_year, config.max_steps)?;
+    let uniform_steps = (maturity * config.steps_per_year as f64).ceil().max(1.0) as usize;
+    if uniform_steps
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(config.spatial_nodes))
+        .is_none_or(|n| n > 4_000_000)
+    {
+        return Err(CbPricingError::ResourceLimit(
+            "Willow time/state grid exceeds resource bound before allocation".into(),
+        ));
+    }
     let times = build_time_grid(contract, market, maturity, config.steps_per_year, None);
     let time_steps = times.len().saturating_sub(1);
     if time_steps == 0 {
@@ -1939,9 +2138,17 @@ pub fn price_willow_tree_cb(
         DiscreteDividendPolicy::PositiveShift,
     )?;
     let mut spot_params = vec![(0.0_f64, 0.0_f64); times.len()];
+    let mut default_center = 0.0_f64;
     for step in 1..times.len() {
         let time = times[step].max(0.0);
-        let carry = lattice_carry_rate(market, 0.0, time, base_sigma)?;
+        if config.jdcev.is_some_and(|p| p.compensate_default_drift) {
+            let left = times[step - 1];
+            let h = market.average_hazard_rate(left, time);
+            let reference = effective_spot * default_center.exp();
+            let h = config.jdcev.map_or(h, |p| p.local_hazard(reference, h));
+            default_center += h * contract.spec.spec.default_terms.equity_loss * (time - left);
+        }
+        let carry = lattice_carry_rate(market, 0.0, time, base_sigma)? + default_center / time;
         spot_params[step] = (
             carry - 0.5 * flat_sigma * flat_sigma,
             flat_sigma * time.sqrt(),
@@ -2022,15 +2229,20 @@ pub fn price_willow_tree_cb(
                                local_hazard: f64,
                                local_sigma: f64|
      -> Result<(f64, f64), CbPricingError> {
-        let date = crate::afv::numerical_date(contract, time);
+        let date = crate::afv::conversion_eligibility_date(contract, time);
         let events = event_date.map_or(&[][..], |date| contract.events_on(date));
+        if let Some(event) = events.iter().find(|e| matches!(e.kind, EventKind::Default)) {
+            let cash = default_settlement(contract, event.date, event.cash_amount);
+            return Ok((cash, cash));
+        }
         let has_exercise_event = events.iter().any(|event| event.kind.is_exercise());
         let terms_before_step = conversion_terms_at(contract, Some(date), false);
         let terms_after_step = conversion_terms_at(contract, Some(date), true);
         let conversion_available = if terminal {
             conversion_allowed
         } else {
-            contract.conversion_is_available(date)
+            contract
+                .conversion_is_available(crate::afv::conversion_eligibility_date(contract, time))
         };
         let ratio_before_step = terms_before_step.1;
         let ratio_after_step = terms_after_step.1;
@@ -2301,7 +2513,7 @@ pub fn price_willow_tree_cb(
         } else {
             (terminal_cash, terminal_cash)
         };
-        if config.mandatory_terms.is_none() {
+        {
             (value, bond) = apply_willow_events(
                 terminal_date,
                 maturity,
@@ -2315,7 +2527,12 @@ pub fn price_willow_tree_cb(
                 local_sigma,
             )?;
         }
-        if config.mandatory_terms.is_none() && conversion_allowed {
+        if config.mandatory_terms.is_none()
+            && conversion_allowed
+            && !terminal_events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::Default))
+        {
             let conversion = diluted(ratio_after) * spot;
             if conversion > value {
                 value = conversion;
@@ -2395,20 +2612,13 @@ pub fn price_willow_tree_cb(
                 } else {
                     0.0
                 };
-                let local_mean = if flat_sigma > 1e-12 {
-                    mean + comp_drift * dt.sqrt() / flat_sigma
-                } else {
-                    mean
-                };
-                let local_variance = if flat_sigma > 1e-12 {
-                    variance * (local_sigma / flat_sigma).powi(2)
-                } else {
-                    variance
-                };
+                let destinations: Vec<_> =
+                    (0..nodes.len()).map(|j| willow_spot(step + 1, j)).collect();
+                let forward = spot * ((rf - borrow + comp_drift) * dt).exp();
                 let local_row = willow_three_point_row(
-                    &nodes,
-                    local_mean,
-                    local_mean * local_mean + local_variance,
+                    &destinations,
+                    forward,
+                    forward * forward * (local_sigma * local_sigma * dt).exp(),
                 );
                 let expected_value_local = local_row
                     .iter()
@@ -2432,7 +2642,11 @@ pub fn price_willow_tree_cb(
                 };
                 let ce_bond = df_credit_local * expected_bond_local;
                 (
-                    df_rf * (expected_value_local - expected_bond_local)
+                    (if config.jdcev.is_some_and(|p| p.compensate_default_drift) {
+                        df_credit_local
+                    } else {
+                        df_rf
+                    }) * (expected_value_local - expected_bond_local)
                         + ce_bond
                         + df_rf * def_prob_local * default_payoff_val,
                     ce_bond + df_rf * def_prob_local * default_payoff_bond,
@@ -2493,8 +2707,6 @@ pub fn price_willow_tree_cb(
     let df_credit = (-(rf + hazard) * dt).exp();
     let default_probability = 1.0 - (-hazard * dt).exp();
     let recovery_cash = df_rf * default_probability * principal_schedule.at(times[0]) * recovery;
-    let expected_value = values.iter().sum::<f64>() / nodes.len() as f64;
-    let expected_bond = bonds.iter().sum::<f64>() / nodes.len() as f64;
     let spot = (effective_spot - dividend_pv[0]).max(1e-12);
     let base_s = node_base_sigma(spot);
     let local_sigma = config
@@ -2503,6 +2715,24 @@ pub fn price_willow_tree_cb(
     let local_hazard = config
         .jdcev
         .map_or(hazard, |params| params.local_hazard(spot, hazard));
+    let compensation = if config.jdcev.is_some_and(|p| p.compensate_default_drift) {
+        local_hazard * equity_loss
+    } else {
+        0.0
+    };
+    let forward = spot * ((rf - borrow + compensation) * dt).exp();
+    let destinations: Vec<_> = (0..nodes.len()).map(|j| willow_spot(1, j)).collect();
+    let root_row = if flat_sigma > 1e-12 {
+        willow_three_point_row(
+            &destinations,
+            forward,
+            forward * forward * (local_sigma * local_sigma * dt).exp(),
+        )
+    } else {
+        vec![(nodes.len() / 2, 1.0)]
+    };
+    let expected_value = root_row.iter().map(|(j, p)| p * values[*j]).sum::<f64>();
+    let expected_bond = root_row.iter().map(|(j, p)| p * bonds[*j]).sum::<f64>();
     let step_date = crate::afv::exact_event_date(contract, times[0]);
     let ratio_after_step = step_date
         .map(|date| conversion_terms_at(contract, Some(date), true).1)
@@ -2528,7 +2758,11 @@ pub fn price_willow_tree_cb(
         };
         let ce_bond = df_credit_local * expected_bond;
         (
-            df_rf * (expected_value - expected_bond)
+            (if config.jdcev.is_some_and(|p| p.compensate_default_drift) {
+                df_credit_local
+            } else {
+                df_rf
+            }) * (expected_value - expected_bond)
                 + ce_bond
                 + df_rf * def_prob_local * default_payoff_val,
             ce_bond + df_rf * def_prob_local * default_payoff_bond,
@@ -2548,7 +2782,9 @@ pub fn price_willow_tree_cb(
     )?;
     let total_price = value;
     let bond_floor = bond.clamp(0.0, total_price.max(0.0));
-    let clean_price = total_price - crate::analytics::accrued_interest_per_100(contract);
+    let clean_price = total_price
+        - crate::analytics::accrued_interest_per_100(contract) * contract.spec.spec.face_per_unit
+            / 100.0;
     let mut diagnostics = ModelDiagnostics::baseline(contract.state.event_version.clone());
     diagnostics.capability.status = CapabilityStatus::Approximation;
     diagnostics.capability.details = contract.capability_status.clone();
@@ -2592,4 +2828,218 @@ pub fn price_willow_tree_cb(
         max_transition_moment_error,
         diagnostics,
     })
+}
+
+fn check_time_count(
+    maturity: f64,
+    steps_per_year: usize,
+    max_steps: usize,
+) -> Result<(), CbPricingError> {
+    let count = (maturity * steps_per_year as f64).ceil().max(1.0);
+    if !count.is_finite() || count >= usize::MAX as f64 || count > max_steps as f64 {
+        return Err(CbPricingError::ResourceLimit(
+            "uniform lattice steps exceed max_steps before allocation".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn canonical_dividends(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+) -> Vec<crate::market::DiscreteDividend> {
+    let mut dividends = market.dividends.clone();
+    for event in &contract.event_book.events {
+        if matches!(event.kind, EventKind::Dividend)
+            && !market.dividends.iter().any(|d| d.date == event.date)
+        {
+            dividends.push(crate::market::DiscreteDividend {
+                date: event.date,
+                amount: event.cash_amount,
+            });
+        }
+    }
+    dividends.sort_by_key(|d| d.date);
+    dividends
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_tf_geometry(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    config: &TfLatticeConfig,
+    maturity: f64,
+    sigma: f64,
+    effective_spot: f64,
+    base_sigma: f64,
+    use_smile: bool,
+    node_base_sigma: impl Fn(f64) -> f64,
+) -> Result<(Vec<f64>, LatticeGeometry), CbPricingError> {
+    check_time_count(maturity, config.steps_per_year, config.max_steps)?;
+    let uniform_steps = (maturity * config.steps_per_year as f64).ceil().max(1.0) as usize;
+    if uniform_steps
+        .checked_add(1)
+        .and_then(|n| uniform_steps.checked_add(2).and_then(|m| n.checked_mul(m)))
+        .and_then(|n| n.checked_div(2))
+        .is_none_or(|n| n > config.max_nodes)
+    {
+        return Err(CbPricingError::ResourceLimit(
+            "uniform lattice nodes exceed max_nodes before allocation".into(),
+        ));
+    }
+    let times = build_time_grid(
+        contract,
+        market,
+        maturity,
+        config.steps_per_year.max(1),
+        config.max_exercise_steps_per_year,
+    );
+    if times.len() < 2 {
+        return Err(CbPricingError::Solver(
+            "event grid has no rollback interval".into(),
+        ));
+    }
+    let steps = times.len() - 1;
+    if steps > config.max_steps {
+        return Err(CbPricingError::ResourceLimit(format!(
+            "{} lattice steps exceed {}",
+            steps, config.max_steps
+        )));
+    }
+    let mut geometry = LatticeGeometry::new(
+        &times,
+        sigma,
+        effective_spot,
+        base_sigma,
+        market,
+        config.strategy,
+        (use_smile
+            && !matches!(
+                market.equity_smile,
+                Some(crate::market::EquityVolSmileSource::Flat(_))
+            ))
+            || config.jdcev.is_some(),
+    )?;
+    if sigma <= 1e-8 && config.jdcev.is_some_and(|p| p.compensate_default_drift) {
+        for step in 0..steps {
+            let dt = times[step + 1] - times[step];
+            let h = market.average_hazard_rate(times[step], times[step + 1]);
+            let spot = geometry.spot(step, 0);
+            let h = config.jdcev.map_or(h, |p| p.local_hazard(spot, h));
+            geometry.centers[step + 1] = geometry.centers[step]
+                + (geometry.carries[step] + h * contract.spec.spec.default_terms.equity_loss) * dt;
+        }
+    }
+    if let Some(h) = geometry.spacing {
+        geometry.widths.push(0);
+        geometry.offsets.push(0);
+        for step in 0..steps {
+            let dt = times[step + 1] - times[step];
+            let hazard = market.average_hazard_rate(times[step], times[step + 1]);
+            let center = geometry.centers[step + 1] - geometry.centers[step];
+            let mut needed = 1usize;
+            for node in 0..geometry.count(step) {
+                let spot = geometry.spot(step, node);
+                let base = node_base_sigma(spot);
+                let vol = config
+                    .jdcev
+                    .map_or(base, |p| p.local_volatility(spot, base));
+                let local_h = config
+                    .jdcev
+                    .map_or(hazard, |p| p.local_hazard(spot, hazard));
+                let comp = if config.jdcev.is_some_and(|p| p.compensate_default_drift) {
+                    local_h * contract.spec.spec.default_terms.equity_loss
+                } else {
+                    0.0
+                };
+                let mean = ((geometry.carries[step] + comp) * dt - center).exp_m1();
+                let second = ((2.0 * (geometry.carries[step] + comp) + vol * vol) * dt
+                    - 2.0 * center)
+                    .exp_m1()
+                    - 2.0 * mean;
+                let mut k = ((vol * (3.0 * dt).sqrt()) / h).ceil().max(1.0) as usize;
+                loop {
+                    if k > config.max_steps || !second.is_finite() {
+                        return Err(CbPricingError::ResourceLimit(
+                            "local-variance stencil exceeds grid bound".into(),
+                        ));
+                    }
+                    let up = (k as f64 * h).exp_m1();
+                    let down = (-(k as f64) * h).exp_m1();
+                    let pu = (second - down * mean) / (up * (up - down));
+                    let pd = (second - up * mean) / (down * (down - up));
+                    if pu >= 0.0 && pd >= 0.0 && pu + pd <= 1.0 {
+                        break;
+                    }
+                    if pu < 0.0 || pd < 0.0 {
+                        k = (mean.ln_1p().abs() / h).ceil() as usize + 1;
+                        break;
+                    }
+                    k += 1;
+                }
+                needed = needed.max(k);
+            }
+            let next_width = geometry.widths[step]
+                .checked_add(needed)
+                .ok_or_else(|| CbPricingError::ResourceLimit("lattice width overflow".into()))?;
+            let offset = geometry.offsets[step]
+                .checked_add(geometry.count(step))
+                .ok_or_else(|| {
+                    CbPricingError::ResourceLimit("lattice node count overflow".into())
+                })?;
+            if next_width
+                .saturating_mul(2)
+                .saturating_add(1)
+                .saturating_add(offset)
+                > config.max_nodes
+            {
+                return Err(CbPricingError::ResourceLimit(
+                    "widened lattice exceeds max_nodes".into(),
+                ));
+            }
+            geometry.widths.push(next_width);
+            geometry.offsets.push(offset);
+        }
+        geometry
+            .offsets
+            .push(geometry.offsets[steps] + geometry.count(steps));
+    }
+    let total_nodes = geometry.offset(steps + 1);
+    if total_nodes > config.max_nodes {
+        return Err(CbPricingError::ResourceLimit(format!(
+            "{} lattice nodes exceed {}",
+            total_nodes, config.max_nodes
+        )));
+    }
+    Ok((times, geometry))
+}
+
+pub(crate) fn check_tf_geometry(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    config: &TfLatticeConfig,
+    maturity: f64,
+) -> Result<(), CbPricingError> {
+    let mut market = market.clone();
+    market.dividends = canonical_dividends(contract, &market);
+    let base = market.equity_surface.map_or(0.0, |s| s.flat_volatility);
+    let flat = market.effective_volatility(base);
+    let spot = market.effective_spot();
+    let smile = config.use_volatility_smile && market.equity_smile.is_some();
+    let local = |spot| {
+        if smile {
+            market.local_smile_volatility(spot, base)
+        } else {
+            flat
+        }
+    };
+    let sigma = if smile {
+        local(contract.state.conversion_price.max(spot * 1e-4))
+    } else {
+        flat
+    };
+    prepare_tf_geometry(
+        contract, &market, config, maturity, sigma, spot, base, smile, local,
+    )
+    .map(|_| ())
 }
